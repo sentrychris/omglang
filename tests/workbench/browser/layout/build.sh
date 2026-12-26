@@ -1,0 +1,1 @@
+cd /tmp/w/psl && for f in paint layout; do bin/omg --check tools/browser/$f.omg || exit 1; done; bin/omg --build tools/browser/browser.omg /tmp/w/svg/browser.new | tail -1 && mv -f /tmp/w/svg/browser.new /tmp/w/svg/browser

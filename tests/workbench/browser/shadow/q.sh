@@ -1,0 +1,1 @@
+cd /tmp/w/shd; (NODE_PATH=$(npm root -g) node $1.js > $1.a &); timeout 40 bash /mnt/project-files/browser-sites/compare/layout/desk.sh /tmp/w/shd/$1.script > $1.b 2>&1; wc -l < $1.a; diff $1.a $1.b | cut -c1-${2:-400} | head -40

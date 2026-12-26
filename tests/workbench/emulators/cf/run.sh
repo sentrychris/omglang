@@ -1,0 +1,1 @@
+cd /tmp/w/cf; for r in ${*:-mbc1 mbc1s mbc1k mbc1m mbc2 mbc3 mbc30 mbc5 mbc5r huc1 mmm01a mmm01b rtc huc3 mbc7 cam}; do ./ref $r > $r.ref; ./our $r | sed 's/^\(.\)$/0\1/' > $r.our; grep "^r" $r.ops | paste - $r.ref $r.our | awk -F'\t' -v n=$r '$2!=$3{b++; if(b<4)s=s"  "$0"(#"NR")"} END{print n, NR" reads, "b+0" differ" s}' | tr '\t' ' '; done

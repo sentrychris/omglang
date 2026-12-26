@@ -1,0 +1,1 @@
+./ref $(cat $1) > r.t; ./our $(cat $1) > o.t; paste -d' ' r.t o.t | awk '{d=$5-$2; k=($3==$6||1); if(d!=0){n++; s=s " " $1 ":" $2 "/" $5} } END{print NR " roms, " n+0 " differ in time:" substr(s,1,2600)}' | sed 's/\.gba//g'

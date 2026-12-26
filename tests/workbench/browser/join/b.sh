@@ -1,0 +1,1 @@
+cd /tmp/w/stack; (bin/omg --build tools/browser/browser.omg /tmp/w/jb/browser > /tmp/w/jb/b.log 2>&1 || tail -5 /tmp/w/jb/b.log) & (bin/omg --build tests/browser/check.omg /tmp/w/jb/check > /tmp/w/jb/c.log 2>&1 || tail -5 /tmp/w/jb/c.log) & wait

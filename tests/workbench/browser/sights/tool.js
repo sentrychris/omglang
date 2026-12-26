@@ -1,0 +1,1 @@
+const { chromium } = require("playwright"); (async () => { const b = await chromium.launch(), p = await b.newPage(); p.on("console", m => { if (m.text().startsWith("DBG")) console.log("C " + m.text()); }); p.on("pageerror", e => console.log("C " + e)); await p.goto("file:///tmp/w/see/g/dbg.html"); await p.waitForTimeout(+(process.argv[2] || 900)); await b.close(); })();

@@ -1,0 +1,3 @@
+# st.sh SEED [ONLY] [LINES] [WIDTH]: made-up forms, what :valid and the like say of each element
+sed "s/SEED/$1/;s/ONLYR/${2:--1}/" /tmp/w/idl/t/st.html > /tmp/w/idl/t/st_$1.html; bash /tmp/w/idl/tool/two.sh /tmp/w/idl/t/st_$1.html 0 > /dev/null
+cd /tmp/w/idl; diff <(grep -v "^The specified value" qa.txt | sed -E 's/(b\.[a-z]+:[a-z]*)n/\1/g;s/(i\.(month|week|date|time|datetime-local|number):[a-z]*)c/\1/g' ) <(grep -v "^The specified value" qb.txt | sed -E 's/(b\.[a-z]+:[a-z]*)n/\1/g;s/(i\.(month|week|date|time|datetime-local|number):[a-z]*)c/\1/g' ) > qe.txt; head -${3:-12} qe.txt | cut -c1-${4:-400}; wc -l < qe.txt; wc -l < qa.txt

@@ -1,0 +1,3 @@
+# ft.sh ROM FRAME LINE: where the fetches of a line differ, ours beside SameBoy, with the row before
+cd /tmp/w/dma; bash our.sh $1 $2 $3 | grep "write\|obj"|cut -c1-110; bash our.sh $1 $2 $3 | grep fetch | cut -d' ' -f5- |sed 's/true/1/g;s/false/0/g' | grep -v "st 6"> ../cb/oo/f1; (cd /tmp/w/cb; DBG3=1 NOCABLE=1 ./refpair_y ../dma/r/$1 ../dma/r/$1 $(($2+2)) oo/y "" "" 999) | grep "^$2 fetch line $3 " | cut -d' ' -f5- | grep -v "st 6"> ../cb/oo/f2
+paste -d'|' ../cb/oo/f1 ../cb/oo/f2 | awk -F'|' '{a=$1;b=$2;sub(/addr.*/,"",a);sub(/addr.*/,"",b); if(a!=b){ if(!k) print p; k=1; print; if(++n>'${4:-6}') exit} else k=0; p=$0}'

@@ -1,0 +1,2 @@
+# rr.sh SEED SHOW: random pages of tests/browser/pages/js/inner.html
+cd /tmp/w/inn; for m in plain styled tables; do sed "s/if (location.hash)/if (true)/; s/location.hash.slice(1)/'$1,800,$m'/; s/^for (const page of pages)/for (const page of [])/" /tmp/w/psl/tests/browser/pages/js/inner.html > s$m.html; (bash two.sh s$m 2000 3000 0; python3 cmp.py s$m $2 > s$m.d) & done; wait; cut -c1-400 splain.d sstyled.d stables.d

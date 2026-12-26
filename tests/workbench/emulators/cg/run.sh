@@ -1,0 +1,1 @@
+cd /tmp/w/cg; for r in ${*:-rtc ee6 ee14 fl64 fl128 sram light gyro rumb tilt}; do TZ=UTC ./ref $r 1735689599000 2>$r.err >$r.ref; ./our $r > $r.our; grep "^[BHWRSGL]" $r.ops | paste - $r.ref $r.our | awk -F'\t' -v n=$r '$2!=$3{b++; if(b<5)s=s"  "$0"(#"NR")"} END{print n, NR" reads, "b+0" differ" s}' | tr '\t' ' '; cat $r.err; done

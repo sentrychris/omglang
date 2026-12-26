@@ -1,0 +1,2 @@
+cd /tmp/w; one(){ f=$1; n=$(basename $f .gb); timeout 30 ./run22 $f 900 --play --sgb --dmg --raw --shot 300 sg/o/$n.300.ppm --shot 600 sg/o/$n.600.ppm --shot 900 sg/o/$n.900.ppm >/dev/null 2>&1; timeout 50 ./refsg $f 900 --play --shot 300 sg/r/$n.300.ppm --shot 600 sg/r/$n.600.ppm --shot 900 sg/r/$n.900.ppm >/dev/null 2>&1; }; export -f one
+mkdir -p sg/r; rm -f sg/o/* sg/r/*; awk '{print $1}' sg/list | xargs -P4 -I{} bash -c "one {}"

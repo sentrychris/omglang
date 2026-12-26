@@ -1,0 +1,1 @@
+cd /home/user/omglang; bash /tmp/w/mom/go.sh; rm -f /tmp/w/mom/r/*; bin/omg tests/gb/moments.omg roms /tmp/w/mom/r; python3 /tmp/w/mom/ref.py | cut -c1-200; bin/omg /tmp/w/mom/pic.omg /tmp/w/mom/r/picture*.gb;  python3 /tmp/w/mom/dp.py $(seq 0 29) | grep -v "dots 0"

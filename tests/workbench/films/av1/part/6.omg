@@ -1,0 +1,1039 @@
+
+# --- vectors -------------------------------------------------------------------------------------
+#
+# A vector is kept as one number of 32 bits: how far down, in eighths of a sample, in the lower 16, and how far to the
+# right in the upper ones.
+
+proc packed(down, right) {
+    if down <= -16384 or down >= 16384 or right <= -16384 or right >= 16384 { fail("a damaged picture") }
+    return down & 0xFFFF | (right & 0xFFFF) << 16
+}
+proc down_of(v) { return (v & 0xFFFF ^ 0x8000) - 0x8000 }
+proc right_of(v) { return (v >> 16 ^ 0x8000) - 0x8000 }
+proc vector_at(o) { return mvs[o] | mvs[o + 1] << 8 | mvs[o + 2] << 16 | mvs[o + 3] << 24 }
+proc turned_round(v) { return 0 - down_of(v) & 0xFFFF | (0 - right_of(v) & 0xFFFF) << 16 }
+
+# How the picture before went on: for each square of 8 samples the vector that passes there, and over how many
+# pictures it goes (0: none does). (7.9)
+alloc field := bytes_repeat(0, 0)
+alloc hints := list_repeat(0, 8)            # when the pictures that it refers to are shown
+alloc spans := list_repeat(0, 8)            # how many pictures lie between them and this one
+alloc PART_OF := [0, 16384, 8192, 5461, 4096, 3276, 2730, 2340, 2048, 1820, 1638, 1489, 1365, 1260, 1170, 1092, 1024, 963, 910, 862, 819, 780, 744, 712, 682, 655, 630, 606, 585, 564, 546, 528]
+
+proc over(n, pictures, of) {                # a part of a vector, for another number of pictures (get_mv_projection)
+    alloc v := n * pictures * PART_OF[of]
+    v := v < 0 ? 0 - (8192 - v >> 14) : v + 8192 >> 14
+    return v > 16383 ? 16383 : (v < -16383 ? -16383 : v)
+}
+proc open_field(h) {                        # motion_field_estimation, and what is known of the pictures it refers to
+    for i in 0..7 {
+        hints[i + 1] := slots[h.refs[i]].hint
+        alloc d := later(h.hint, hints[i + 1])
+        spans[i + 1] := d > 31 ? 31 : (d < -31 ? -31 : d)
+        later_one[i + 1] := d < 0
+        turns[i + 1] := h.moves[i + 1] > TRANSLATION ? mover.sheared(h.move[i + 1]) : false
+    }
+    if not h.ref_mvs { return none }
+    field := bytes_repeat(0, (rows >> 1) * (cols >> 1) * 8)
+    if slots[h.refs[0]].hints[7] != hints[4] { project(h, 1, -1) }
+    alloc more := 1
+    for r in 5..8 { if later(hints[r], h.hint) > 0 and more >= 0 and project(h, r, 1) { more -= 1 } }
+    if more >= 0 { project(h, 2, -1) }
+    return none
+}
+proc project(h, src, sign) {
+    alloc from := slots[h.refs[src - 1]]
+    if from.rows != rows or from.cols != cols or from.kind & 1 == 0 { return false }
+    alloc far := later(hints[src], h.hint)
+    if far > 31 or far < -31 { return true }
+    alloc w := cols >> 1
+    alloc t := rows >> 1
+    alloc list := from.info
+    alloc vectors := from.mvs
+    alloc ago := [0, 0, 0, 0, 0, 0, 0, 0]    # how many pictures before that one each of its own was
+    for r in 1..8 {
+        alloc d := later(from.hint, from.hints[r])
+        ago[r] := d > 0 and d <= 31 ? d : 0
+        if d <= 0 { ago[r] := -1 }          # it comes later: its vectors do not count
+    }
+    for y in 0..t {
+        for x in 0..w {
+            alloc o := ((y * 2 + 1) * cols + x * 2 + 1) * 8
+            alloc v := 0
+            alloc n := 0
+            for k in 0..2 {
+                alloc r := k == 0 ? int(list[o + 2]) : list[o + 3] - 1
+                if r <= 0 { continue }
+                if ago[r] < 0 { continue }
+                alloc a := o + k * 4
+                alloc u := vectors[a] | vectors[a + 1] << 8 | vectors[a + 2] << 16 | vectors[a + 3] << 24
+                alloc du := down_of(u)
+                alloc ru := right_of(u)
+                if du > 4095 or du < -4095 or ru > 4095 or ru < -4095 { continue }
+                v := u
+                n := ago[r]
+            }
+            if n == 0 { continue }
+            alloc py := y + sign * nearer(over(down_of(v), far * sign, n))
+            alloc px := x + sign * nearer(over(right_of(v), far * sign, n))
+            if py < 0 or py >= t or px < 0 or px >= w or py >> 3 != y >> 3 { continue }
+            alloc begin := x & ~7
+            if px < begin - 8 or px >= begin + 16 { continue }
+            alloc to := (py * w + px) * 8
+            field[to] := v & 255
+            field[to + 1] := v >> 8 & 255
+            field[to + 2] := v >> 16 & 255
+            field[to + 3] := v >> 24
+            field[to + 4] := n
+        }
+    }
+    return true
+}
+proc nearer(v) { return v < 0 ? 0 - (0 - v >> 6) : v >> 6 }
+
+# --- foretelling vectors (7.10) -----------------------------------------------------------------------
+#
+# Blocks nearby that refer to the same pictures give their vectors. They are put into a list, the most
+# likely first.
+
+alloc near0 := list_repeat(0, 10)
+alloc near1 := list_repeat(0, 10)
+alloc near_weight := list_repeat(0, 10)
+alloc near_n := 0
+alloc near_new := 0                         # how many of them were written out, not foretold
+alloc matched := false
+alloc global0 := 0
+alloc global1 := 0
+alloc zero_ctx := 0
+alloc new_ctx := 0
+alloc ref_ctx := 0
+alloc precise := false
+alloc whole := false
+
+proc lowered(v) {                           # as fine as the vectors of this picture are
+    if precise { return v }
+    alloc d := down_of(v)
+    alloc r := right_of(v)
+    if whole {
+        d := d < 0 ? 0 - (3 - d >> 3 << 3) : d + 3 >> 3 << 3
+        r := r < 0 ? 0 - (3 - r >> 3 << 3) : r + 3 >> 3 << 3
+    } else {
+        if d & 1 == 1 { d := d > 0 ? d - 1 : d + 1 }
+        if r & 1 == 1 { r := r > 0 ? r - 1 : r + 1 }
+    }
+    return d & 0xFFFF | (r & 0xFFFF) << 16
+}
+proc rounded(v, by) { return v < 0 ? 0 - (0 - v + (1 << by >> 1) >> by) : v + (1 << by >> 1) >> by }
+proc global_for(h, ref) {                   # setup_global_mv
+    alloc kind := ref > 0 ? h.moves[ref] : 0
+    if kind == 0 { return 0 }
+    alloc m := h.move[ref]
+    if kind == TRANSLATION { return lowered(packed(m[0] >> 13, m[1] >> 13)) }
+    alloc x := bcol * 4 + bw * 2 - 1
+    alloc y := brow * 4 + bh * 2 - 1
+    alloc xc := (m[2] - 65536) * x + m[3] * y + m[0]
+    alloc yc := m[4] * x + (m[5] - 65536) * y + m[1]
+    if precise { return packed(rounded(yc, 13), rounded(xc, 13)) }
+    return lowered(packed(rounded(yc, 14) * 2, rounded(xc, 14) * 2))
+}
+
+proc inside(r, c) { return c >= tx0 and c < tx1 and r >= ty0 and r < ty1 }
+
+proc offer(v, u, weight) {                  # one more vector, or two
+    alloc i := 0
+    loop i < near_n {
+        if near0[i] == v and near1[i] == u { break }
+        i += 1
+    }
+    if i < near_n { near_weight[i] += weight } elif near_n < 8 {
+        near0[i] := v
+        near1[i] := u
+        near_weight[i] := weight
+        near_n += 1
+    }
+    return none
+}
+proc written_out(mode) { return mode == 16 or mode == 24 or mode >= 19 and mode <= 22 }
+proc look_at(h, r, c, weight) {             # add_ref_mv_candidate
+    alloc o := (r * cols + c) * 8
+    if info[o + 4] & MOVED == 0 { return none }
+    alloc mode := info[o + 1]
+    if ref1 > 0 {
+        if info[o + 2] != ref0 or info[o + 3] != ref1 + 1 { return none }
+        alloc v := vector_at(o)
+        alloc u := vector_at(o + 4)
+        if mode == 23 {
+            if h.moves[ref0] > TRANSLATION { v := global0 }
+            if h.moves[ref1] > TRANSLATION { u := global1 }
+        }
+        matched := true
+        offer(lowered(v), lowered(u), weight)
+        if written_out(mode) { near_new += 1 }
+        return none
+    }
+    alloc size := info[o]
+    alloc from_global := (mode == 15 or mode == 23) and h.moves[ref0] > TRANSLATION and WIDE[size] > 0 and HIGH[size] > 0
+    for k in 0..2 {
+        if (k == 0 ? info[o + 2] == ref0 : info[o + 3] == ref0 + 1) {
+            if written_out(mode) { near_new += 1 }
+            matched := true
+            offer(lowered(from_global ? global0 : vector_at(o + k * 4)), 0, weight)
+        }
+    }
+    return none
+}
+proc look_up(h, far) {                      # scan_row
+    alloc end := bin_w < 16 ? bin_w : 16
+    alloc r := brow - far
+    alloc c := bcol
+    if far > 1 {
+        r += brow & 1
+        c += 1 - (bcol & 1)
+    }
+    alloc i := 0
+    loop i < end {
+        if not inside(r, c + i) { return none }
+        alloc n := 1 << WIDE[info[(r * cols + c + i) * 8]]
+        if n > bw { n := bw }
+        if far > 1 and n < 2 { n := 2 }
+        if bw >= 16 and n < 4 { n := 4 }
+        look_at(h, r, c + i, n * 2)
+        i += n
+    }
+    return none
+}
+proc look_left(h, far) {                    # scan_col
+    alloc end := bin_h < 16 ? bin_h : 16
+    alloc r := brow
+    alloc c := bcol - far
+    if far > 1 {
+        c += bcol & 1
+        r += 1 - (brow & 1)
+    }
+    alloc i := 0
+    loop i < end {
+        if not inside(r + i, c) { return none }
+        alloc n := 1 << HIGH[info[((r + i) * cols + c) * 8]]
+        if n > bh { n := bh }
+        if far > 1 and n < 2 { n := 2 }
+        if bh >= 16 and n < 4 { n := 4 }
+        look_at(h, r + i, c, n * 2)
+        i += n
+    }
+    return none
+}
+proc is_there(r, c) { return inside(r, c) and info[(r * cols + c) * 8 + 4] & WRITTEN > 0 }
+
+proc look_back(h, dr, dc) {                 # add_tpl_ref_mv: vectors of the pictures before
+    alloc r := brow + dr | 1
+    alloc c := bcol + dc | 1
+    if not inside(r, c) { return none }
+    alloc first := dr == 0 and dc == 0
+    if first { zero_ctx := 1 }
+    alloc o := ((r >> 1) * (cols >> 1) + (c >> 1)) * 8
+    alloc n := int(field[o + 4])
+    if n == 0 { return none }
+    alloc v := field[o] | field[o + 1] << 8 | field[o + 2] << 16 | field[o + 3] << 24
+    alloc a := lowered(over(down_of(v), spans[ref0], n) & 0xFFFF | (over(right_of(v), spans[ref0], n) & 0xFFFF) << 16)
+    alloc b := ref1 > 0 ? lowered(over(down_of(v), spans[ref1], n) & 0xFFFF | (over(right_of(v), spans[ref1], n) & 0xFFFF) << 16) : 0
+    if first { zero_ctx := far_from(a, global0) or ref1 > 0 and far_from(b, global1) ? 1 : 0 }
+    offer(a, b, 2)
+    return none
+}
+proc far_from(v, u) {
+    alloc d := down_of(v) - down_of(u)
+    alloc r := right_of(v) - right_of(u)
+    return d >= 16 or d <= -16 or r >= 16 or r <= -16
+}
+proc sort_near(from, to) {
+    alloc end := to
+    loop end > from {
+        alloc last := from
+        for i in from + 1..end {
+            if near_weight[i - 1] < near_weight[i] {
+                for list in [near_weight, near0, near1] {
+                    alloc v := list[i]
+                    list[i] := list[i - 1]
+                    list[i - 1] := v
+                }
+                last := i
+            }
+        }
+        end := last
+    }
+    return none
+}
+
+alloc same_n := [0, 0]                      # for two pictures: vectors to the same ones, and to others
+alloc other_n := [0, 0]
+alloc same_v := [0, 0, 0, 0]
+alloc other_v := [0, 0, 0, 0]
+alloc later_one := list_repeat(false, 8)    # whether a picture is shown after this one
+
+proc look_wider(o) {                        # add_extra_mv_candidate
+    for k in 0..2 {
+        alloc r := k == 0 ? int(info[o + 2]) : info[o + 3] - 1
+        if r <= 0 { continue }
+        alloc v := vector_at(o + k * 4)
+        if ref1 > 0 {
+            for i in 0..2 {
+                alloc to := i == 0 ? ref0 : ref1
+                if r == to and same_n[i] < 2 {
+                    same_v[i * 2 + same_n[i]] := v
+                    same_n[i] += 1
+                } elif other_n[i] < 2 {
+                    other_v[i * 2 + other_n[i]] := later_one[r] != later_one[to] ? turned_round(v) : v
+                    other_n[i] += 1
+                }
+            }
+        } else {
+            if later_one[r] != later_one[ref0] { v := turned_round(v) }
+            alloc i := 0
+            loop i < near_n {
+                if near0[i] == v { break }
+                i += 1
+            }
+            if i == near_n {
+                near0[i] := v
+                near1[i] := 0
+                near_weight[i] := 2
+                near_n += 1
+            }
+        }
+    }
+    return none
+}
+proc look_for_more() {                      # extra_search_process
+    for i in 0..2 {
+        same_n[i] := 0
+        other_n[i] := 0
+    }
+    alloc end := bin_w < bin_h ? bin_w : bin_h
+    if end > 16 { end := 16 }
+    for pass in 0..2 {
+        alloc i := 0
+        loop i < end and near_n < 2 {
+            if pass == 0 ? not have_up : not have_left { break }
+            alloc o := pass == 0 ? at_up + i * 8 : at_left + i * cols * 8
+            look_wider(o)
+            i += pass == 0 ? 1 << WIDE[info[o]] : 1 << HIGH[info[o]]
+        }
+    }
+    if ref1 <= 0 {
+        for i in near_n..2 { near0[i] := global0 }
+        return none
+    }
+    alloc both := [0, 0, 0, 0]
+    for i in 0..2 {
+        alloc n := 0
+        for j in 0..same_n[i] {
+            both[n * 2 + i] := same_v[i * 2 + j]
+            n += 1
+        }
+        for j in 0..other_n[i] {
+            if n < 2 {
+                both[n * 2 + i] := other_v[i * 2 + j]
+                n += 1
+            }
+        }
+        loop n < 2 {
+            both[n * 2 + i] := i == 0 ? global0 : global1
+            n += 1
+        }
+    }
+    if near_n == 1 {
+        alloc k := both[0] == near0[0] and both[1] == near1[0] ? 2 : 0
+        near0[1] := both[k]
+        near1[1] := both[k + 1]
+        near_weight[1] := 2
+    } else {
+        for i in 0..2 {
+            near0[i] := both[i * 2]
+            near1[i] := both[i * 2 + 1]
+            near_weight[i] := 2
+        }
+    }
+    near_n := 2
+    return none
+}
+proc kept_near(v) {                         # not further outside of the picture than a block and some samples
+    alloc d := down_of(v)
+    alloc r := right_of(v)
+    alloc low := 0 - brow * 32 - (128 + bh * 32)
+    alloc high := (rows - bh - brow) * 32 + 128 + bh * 32
+    d := d < low ? low : (d > high ? high : d)
+    low := 0 - bcol * 32 - (128 + bw * 32)
+    high := (cols - bw - bcol) * 32 + 128 + bw * 32
+    r := r < low ? low : (r > high ? high : r)
+    return d & 0xFFFF | (r & 0xFFFF) << 16
+}
+proc foretell(h) {                          # find_mv_stack
+    near_n := 0
+    near_new := 0
+    global0 := global_for(h, ref0)
+    global1 := ref1 > 0 ? global_for(h, ref1) : 0
+    matched := false
+    look_up(h, 1)
+    alloc above := matched
+    matched := false
+    look_left(h, 1)
+    alloc beside := matched
+    matched := false
+    if bw <= 16 and bh <= 16 and is_there(brow - 1, bcol + bw) { look_at(h, brow - 1, bcol + bw, 4) }
+    if matched { above := true }
+    alloc close := (above ? 1 : 0) + (beside ? 1 : 0)
+    alloc nearest := near_n
+    alloc new_ones := near_new
+    for i in 0..nearest { near_weight[i] += 640 }
+    zero_ctx := 0
+    if h.ref_mvs {
+        alloc dx := bw >= 16 ? 4 : 2
+        alloc dy := bh >= 16 ? 4 : 2
+        alloc y := 0
+        loop y < bh and y < 16 {
+            alloc x := 0
+            loop x < bw and x < 16 {
+                look_back(h, y, x)
+                x += dx
+            }
+            y += dy
+        }
+        if bw >= 2 and bh >= 2 and bw < 16 and bh < 16 {
+            alloc r := brow & 15
+            alloc c := bcol & 15
+            if r + bh < 16 and c >= 2 { look_back(h, bh, -2) }
+            if r + bh < 16 and c + bw < 16 { look_back(h, bh, bw) }
+            if r + bh - 2 < 16 and c + bw < 16 { look_back(h, bh - 2, bw) }
+        }
+    }
+    matched := false
+    if is_there(brow - 1, bcol - 1) { look_at(h, brow - 1, bcol - 1, 4) }
+    if matched { above := true }
+    matched := false
+    look_up(h, 3)
+    if matched { above := true }
+    matched := false
+    look_left(h, 3)
+    if matched { beside := true }
+    matched := false
+    if bh > 1 { look_up(h, 5) }
+    if matched { above := true }
+    matched := false
+    if bw > 1 { look_left(h, 5) }
+    if matched { beside := true }
+    alloc all := (above ? 1 : 0) + (beside ? 1 : 0)
+    sort_near(0, nearest)
+    sort_near(nearest, near_n)
+    if near_n < 2 { look_for_more() }
+    for i in 0..near_n {
+        near0[i] := kept_near(near0[i])
+        if ref1 > 0 { near1[i] := kept_near(near1[i]) }
+    }
+    if close == 0 {
+        new_ctx := all > 1 ? 1 : all
+        ref_ctx := all
+    } elif close == 1 {
+        new_ctx := new_ones > 0 ? 2 : 3
+        ref_ctx := 2 + all
+    } else {
+        new_ctx := new_ones > 0 ? 4 : 5
+        ref_ctx := 5
+    }
+    return none
+}
+proc further(i) {                           # drl_mode: whether it is not this one of the list
+    alloc a := near_weight[i]
+    alloc b := near_weight[i + 1]
+    alloc ctx := a >= 640 ? (b < 640 ? 1 : 0) : 2
+    return bit(DRL + ctx * 8) == 1
+}
+
+# --- a block of a picture that refers to others ----------------------------------------------------
+
+alloc grouped := false                      # how two pictures are mixed is written in one way (comp_group_idx)
+alloc evenly := true                        # both count the same (compound_idx)
+alloc interp := 0                           # the filters between samples: down, and across in the upper 4 bits
+alloc mv0 := 0
+alloc mv1 := 0
+alloc motion := 0                           # 0: simple, 1: overlapped, 2: warped
+alloc inter_intra := false                  # mixed with a guess from what is around it
+alloc ii_mode := 0
+alloc MIX_WEDGE := 0
+alloc MIX_BY_DIFFERENCE := 1
+alloc MIX_EVENLY := 2
+alloc MIX_INTRA := 3
+alloc MIX_BY_DISTANCE := 4
+alloc mix := 2
+alloc wedge := 0
+alloc wedge_sign := 0
+alloc mask_kind := 0
+alloc up0 := 0                              # the pictures that the blocks above and on the left refer to
+alloc up1 := -1
+alloc left0 := 0
+alloc left1 := -1
+alloc refer := list_repeat(0, 8)            # how often each picture was used by them
+
+proc part_has(h, j) { return h.parts and h.part_on[part * 8 + j] }
+
+proc read_moved_part(h, first) {            # inter_segment_id
+    alloc guess := 0
+    if old_parts != false {
+        guess := 7
+        for y in 0..bin_h {
+            for x in 0..bin_w {
+                alloc v := int(old_parts[(at >> 3) + y * cols + x])
+                if v < guess { guess := v }
+            }
+        }
+    }
+    if not h.part_map {
+        part := guess
+        return none
+    }
+    if first and not h.parts_first {
+        part := 0
+        return none
+    }
+    alloc same := 0
+    if not first and skipped { read_part(h) } elif h.part_guess {
+        same := bit(SEGMENT_SAME + (up_same[bcol] + left_same[brow & 31]) * 8)
+        if same == 1 { part := guess } else { read_part(h) }
+    } else {
+        read_part(h)
+        return none
+    }
+    fill(up_same, bcol, bw, same)
+    fill(left_same, brow & 31, bh, same)
+    return none
+}
+
+proc read_block(h) {                        # inter_frame_mode_info
+    up0 := have_up ? int(info[at_up + 2]) : 0
+    up1 := have_up ? info[at_up + 3] - 1 : -1
+    left0 := have_left ? int(info[at_left + 2]) : 0
+    left1 := have_left ? info[at_left + 3] - 1 : -1
+    alloc up_flags := have_up ? int(info[at_up + 4]) : 0
+    alloc left_flags := have_left ? int(info[at_left + 4]) : 0
+    part := 0
+    if h.parts { read_moved_part(h, true) }
+    if h.skip_mode and bw > 1 and bh > 1 and not (part_has(h, 5) or part_has(h, 6) or part_has(h, 7)) { skip_mode := bit(SKIP_MODE + ((up_flags >> 2 & 1) + (left_flags >> 2 & 1)) * 8) == 1 }
+    if skip_mode { skipped := true } else { read_skipped(h) }
+    if h.parts and not h.parts_first { read_moved_part(h, false) }
+    exact := h.exact[part]
+    read_square_steps(h)
+    grouped := false
+    evenly := true
+    if skip_mode { moved := true } elif part_has(h, 5) { moved := h.part_data[part * 8 + 5] != 0 } elif part_has(h, 7) { moved := true } else {
+        alloc ctx := 0
+        if have_up and have_left { ctx := up0 == 0 and left0 == 0 ? 3 : (up0 == 0 or left0 == 0 ? 1 : 0) } elif have_up or have_left { ctx := (have_up ? up0 : left0) == 0 ? 2 : 0 }
+        moved := bit(IS_INTER + ctx * 8) == 1
+    }
+    if moved { read_moved(h) } else {
+        mode := many(Y_MODE + GROUP[bsize] * 32, 12)
+        read_intra(h)
+    }
+    return none
+}
+
+proc versus(a, b) { return a < b ? 0 : (a == b ? 1 : 2) }       # ref_count_ctx
+proc backward(r) { return r >= 5 }
+proc read_refs(h) {                         # read_ref_frames
+    ref1 := -1
+    if skip_mode {
+        ref0 := h.skip_refs[0]
+        ref1 := h.skip_refs[1]
+        return none
+    }
+    if part_has(h, 5) {
+        ref0 := h.part_data[part * 8 + 5]
+        return none
+    }
+    if part_has(h, 6) or part_has(h, 7) {
+        ref0 := 1
+        return none
+    }
+    for i in 0..8 { refer[i] := 0 }
+    if have_up {
+        refer[up0] += 1
+        if up1 >= 0 { refer[up1] += 1 }
+    }
+    if have_left {
+        refer[left0] += 1
+        if left1 >= 0 { refer[left1] += 1 }
+    }
+    alloc up_two := up1 > 0
+    alloc left_two := left1 > 0
+    alloc two := false
+    if h.select and bw > 1 and bh > 1 {
+        alloc ctx := 1
+        if have_up and have_left {
+            if not up_two and not left_two { ctx := backward(up0) != backward(left0) ? 1 : 0 } elif not up_two { ctx := backward(up0) or up0 == 0 ? 3 : 2 } elif not left_two { ctx := backward(left0) or left0 == 0 ? 3 : 2 } else { ctx := 4 }
+        } elif have_up { ctx := up_two ? 3 : (backward(up0) ? 1 : 0) } elif have_left { ctx := left_two ? 3 : (backward(left0) ? 1 : 0) }
+        two := bit(COMP_MODE + ctx * 8) == 1
+    }
+    alloc forth := refer[1] + refer[2] + refer[3] + refer[4]
+    alloc back := refer[5] + refer[6] + refer[7]
+    alloc c1 := versus(forth, back)
+    alloc c_bwd := versus(refer[5] + refer[6], refer[7])
+    alloc c_ref := versus(refer[1] + refer[2], refer[3] + refer[4])
+    alloc c_12 := versus(refer[1], refer[2])
+    alloc c_34 := versus(refer[3], refer[4])
+    alloc c_56 := versus(refer[5], refer[6])
+    if two {
+        if bit(COMP_REF_TYPE + pair_context() * 8) == 0 {       # both from before, or both from later
+            if bit(UNI_REF + c1 * 24) == 1 {
+                ref0 := 5
+                ref1 := 7
+                return none
+            }
+            ref0 := 1
+            ref1 := 2
+            if bit(UNI_REF + versus(refer[2], refer[3] + refer[4]) * 24 + 8) == 1 { ref1 := 3 + bit(UNI_REF + c_34 * 24 + 16) }
+            return none
+        }
+        if bit(COMP_REF + c_ref * 24) == 0 { ref0 := 1 + bit(COMP_REF + c_12 * 24 + 8) } else { ref0 := 3 + bit(COMP_REF + c_34 * 24 + 16) }
+        if bit(COMP_BWD + c_bwd * 16) == 0 { ref1 := 5 + bit(COMP_BWD + c_56 * 16 + 8) } else { ref1 := 7 }
+        return none
+    }
+    if bit(SINGLE_REF + c1 * 48) == 1 {
+        if bit(SINGLE_REF + c_bwd * 48 + 8) == 0 { ref0 := 5 + bit(SINGLE_REF + c_56 * 48 + 40) } else { ref0 := 7 }
+    } elif bit(SINGLE_REF + c_ref * 48 + 16) == 1 { ref0 := 3 + bit(SINGLE_REF + c_34 * 48 + 32) } else { ref0 := 1 + bit(SINGLE_REF + c_12 * 48 + 24) }
+    return none
+}
+proc pair_context() {                       # for comp_ref_type
+    alloc up_two := have_up and up1 > 0
+    alloc left_two := have_left and left1 > 0
+    alloc up_uni := up_two and backward(up0) == backward(up1)
+    alloc left_uni := left_two and backward(left0) == backward(left1)
+    if have_up and have_left and up0 > 0 and left0 > 0 {
+        alloc same := backward(up0) == backward(left0) ? 1 : 0
+        if not up_two and not left_two { return 1 + 2 * same }
+        if not up_two { return left_uni ? 3 + same : 1 }
+        if not left_two { return up_uni ? 3 + same : 1 }
+        if not up_uni and not left_uni { return 0 }
+        if not up_uni or not left_uni { return 2 }
+        return (up0 == 5) == (left0 == 5) ? 4 : 3
+    }
+    if have_up and have_left {
+        if up_two { return up_uni ? 3 : 1 }
+        if left_two { return left_uni ? 3 : 1 }
+        return 2
+    }
+    if up_two { return up_uni ? 4 : 0 }
+    if left_two { return left_uni ? 4 : 0 }
+    return 2
+}
+
+alloc PAIR_CONTEXT := [0, 1, 1, 1, 1, 1, 2, 3, 4, 4, 4, 4, 5, 6, 7]
+# What each part of a pair does: 0 as the nearest, 1 as one near, 2 as the whole picture moves, 3 written out.
+alloc PAIR_FIRST := [0, 1, 0, 3, 1, 3, 2, 3]
+alloc PAIR_SECOND := [0, 1, 3, 0, 3, 1, 2, 3]
+
+proc read_moved(h) {                        # inter_block_mode_info
+    mode_uv := 0
+    read_refs(h)
+    alloc two := ref1 > 0
+    foretell(h)
+    if skip_mode { mode := 17 } elif part_has(h, 6) or part_has(h, 7) { mode := 15 } elif two {
+        mode := 17 + many(COMPOUND_MODE + PAIR_CONTEXT[(ref_ctx >> 1) * 5 + (new_ctx < 4 ? new_ctx : 4)] * 24, 7)
+    } elif bit(NEW_MV + new_ctx * 8) == 0 { mode := 16 } elif bit(ZERO_MV + zero_ctx * 8) == 0 { mode := 15 } else { mode := 13 + bit(REF_MV + ref_ctx * 8) }
+    alloc which := 0                        # of the list
+    if mode == 16 or mode == 24 {
+        loop which < 2 and near_n > which + 1 {
+            if not further(which) { break }
+            which += 1
+        }
+    } elif mode == 14 or mode == 18 or mode == 21 or mode == 22 {
+        which := 1
+        loop which < 3 and near_n > which + 1 {
+            if not further(which) { break }
+            which += 1
+        }
+    }
+    mv0 := vector_for(two ? PAIR_FIRST[mode - 17] : mode - 13, which, near0, global0)
+    mv1 := two ? vector_for(PAIR_SECOND[mode - 17], which, near1, global1) : 0
+    # mixed with a guess from what is around it
+    inter_intra := false
+    alloc wedged := false
+    if not skip_mode and film.interintra and not two and bsize >= 3 and bsize <= 9 {
+        alloc ctx := GROUP[bsize] - 1
+        if bit(INTERINTRA + ctx * 8) == 1 {
+            inter_intra := true
+            ii_mode := few(II_MODE + ctx * 8, 12)
+            ref1 := 0
+            wedged := bit(WEDGE_II + bsize * 8) == 1
+            if wedged {
+                wedge := many(WEDGE + bsize * 40, 15)
+                wedge_sign := 0
+            }
+        }
+    }
+    read_overlap(h, two)
+    # how two guesses are mixed
+    mix := MIX_EVENLY
+    if two and not skip_mode {
+        if film.masked { grouped := bit(COMP_GROUP + group_context() * 8) == 1 }
+        if not grouped {
+            if film.distance {
+                evenly := bit(COMP_IDX + even_context(h) * 8) == 1
+                if not evenly { mix := MIX_BY_DISTANCE }
+            }
+        } else { mix := WEDGED[bsize] ? bit(COMP_TYPE + bsize * 8) : MIX_BY_DIFFERENCE }
+        if mix == MIX_WEDGE {
+            wedge := many(WEDGE + bsize * 40, 15)
+            wedge_sign := bits(1)
+        } elif mix == MIX_BY_DIFFERENCE { mask_kind := bits(1) }
+    } elif inter_intra { mix := wedged ? MIX_WEDGE : MIX_INTRA }
+    # the filters between samples
+    if h.interp == 4 {
+        alloc ask := true
+        if skip_mode or motion == 2 { ask := false } elif bw > 1 and bh > 1 and mode == 15 { ask := h.moves[ref0] == TRANSLATION } elif bw > 1 and bh > 1 and mode == 23 { ask := h.moves[ref0] == TRANSLATION or h.moves[ref1] == TRANSLATION }
+        alloc down := ask ? few(INTERP + between_context(0) * 8, 8) : 0
+        alloc across := down
+        if film.dual { across := ask ? few(INTERP + between_context(1) * 8, 8) : 0 }
+        interp := down | across << 4
+    } else { interp := h.interp * 17 }
+    return none
+}
+alloc WEDGED := [i >= 3 and i <= 9 or i == 18 or i == 19 for i in 0..22]
+proc vector_for(what, which, list, whole_picture) {
+    if what == 2 { return whole_picture }
+    if what == 0 { return list[0] }
+    if what == 1 { return list[which] }
+    return read_vector(near_n <= 1 ? list[0] : list[which], 0)
+}
+proc read_vector(from, ctx) {               # read_mv
+    alloc joint := few(MV_JOINT + ctx * 8, 12)
+    alloc down := down_of(from)
+    alloc right := right_of(from)
+    if joint >= 2 { down += read_far(ctx * 2) }
+    if joint & 1 == 1 { right += read_far(ctx * 2 + 1) }
+    return packed(down, right)
+}
+proc read_far(i) {                          # read_mv_component
+    alloc below := bit(MV_SIGN + i * 8) == 1
+    alloc size := many(MV_CLASS + i * 32, 10)
+    alloc far := 0
+    if size == 0 {
+        alloc one := bit(MV_CLASS0 + i * 8)
+        alloc part := whole ? 3 : few(MV_CLASS0_FR + (i * 2 + one) * 8, 12)
+        far := (one << 3 | part << 1 | (precise ? bit(MV_CLASS0_HP + i * 8) : 1)) + 1
+    } else {
+        alloc d := 0
+        for j in 0..size { d := d | bit(MV_BIT + (i * 10 + j) * 8) << j }
+        alloc part := whole ? 3 : few(MV_FR + i * 8, 12)
+        far := (2 << size + 2) + (d << 3 | part << 1 | (precise ? bit(MV_HP + i * 8) : 1)) + 1
+    }
+    return below ? 0 - far : far
+}
+proc group_context() {
+    alloc ctx := 0
+    if have_up { if up1 > 0 { ctx += info[at_up + 4] >> 3 & 1 } elif up0 == 7 { ctx += 3 } }
+    if have_left { if left1 > 0 { ctx += info[at_left + 4] >> 3 & 1 } elif left0 == 7 { ctx += 3 } }
+    return ctx > 5 ? 5 : ctx
+}
+proc even_context(h) {
+    alloc a := later(hints[ref0], h.hint)
+    alloc b := later(hints[ref1], h.hint)
+    alloc ctx := a == b or a == 0 - b ? 3 : 0
+    if have_up { if up1 > 0 { ctx += info[at_up + 4] >> 4 & 1 } elif up0 == 7 { ctx += 1 } }
+    if have_left { if left1 > 0 { ctx += info[at_left + 4] >> 4 & 1 } elif left0 == 7 { ctx += 1 } }
+    return ctx
+}
+proc between_context(way) {
+    alloc a := 3
+    alloc b := 3
+    if have_left and (left0 == ref0 or left1 == ref0) { a := info[at_left + 5] >> way * 4 & 15 }
+    if have_up and (up0 == ref0 or up1 == ref0) { b := info[at_up + 5] >> way * 4 & 15 }
+    alloc ctx := way * 8 + (ref1 > 0 ? 4 : 0)
+    if a == b { return ctx + a }
+    if a == 3 { return ctx + b }
+    if b == 3 { return ctx + a }
+    return ctx + 3
+}
+
+# Whether the block is warped, or mixed with the guesses that the vectors of its neighbours give (read_motion_mode).
+alloc samples := []                         # where blocks nearby lie, and where their vectors lead
+alloc seen := 0
+alloc doubtful := false                     # the only one so far is too different
+proc read_overlap(h, two) {
+    motion := 0
+    if skip_mode or not h.motions or bw < 2 or bh < 2 { return none }
+    if not h.whole and (mode == 15 or mode == 23) and h.moves[ref0] > TRANSLATION { return none }
+    if two or inter_intra or not has_moved_near() { return none }
+    find_samples()
+    if h.whole or length(samples) == 0 or not h.warps or is_scaled(h, ref0) { motion := bit(OBMC + bsize * 8) } else { motion := few(MOTION + bsize * 8, 8) }
+    return none
+}
+proc has_moved_near() {
+    if have_up {
+        alloc x := bcol
+        loop x < bcol + bin_w {
+            if info[((brow - 1) * cols + (x | 1)) * 8 + 2] > 0 { return true }
+            x += 2
+        }
+    }
+    if have_left {
+        alloc y := brow
+        loop y < brow + bin_h {
+            if info[((y | 1) * cols + bcol - 1) * 8 + 2] > 0 { return true }
+            y += 2
+        }
+    }
+    return false
+}
+proc is_scaled(h, ref) {
+    alloc p := slots[h.refs[ref - 1]]
+    return p.up_w != h.w or p.h != h.h
+}
+proc find_samples() {
+    samples := []
+    seen := 0
+    doubtful := false
+    alloc corner := true
+    alloc beyond := true
+    if have_up {
+        alloc w := 1 << WIDE[info[at_up]]
+        if bw <= w {
+            alloc off := bcol & w - 1
+            if off > 0 { corner := false }
+            if w - off > bw { beyond := false }
+            add_sample(brow - 1, bcol)
+        } else {
+            alloc i := 0
+            loop i < bin_w {
+                alloc n := 1 << WIDE[info[at_up + i * 8]]
+                add_sample(brow - 1, bcol + i)
+                i += n < bw ? n : bw
+            }
+        }
+    }
+    if have_left {
+        alloc t := 1 << HIGH[info[at_left]]
+        if bh <= t {
+            if brow & t - 1 > 0 { corner := false }
+            add_sample(brow, bcol - 1)
+        } else {
+            alloc i := 0
+            loop i < bin_h {
+                alloc n := 1 << HIGH[info[at_left + i * cols * 8]]
+                add_sample(brow + i, bcol - 1)
+                i += n < bh ? n : bh
+            }
+        }
+    }
+    if corner { add_sample(brow - 1, bcol - 1) }
+    if beyond and bw <= 16 and bh <= 16 { add_sample(brow - 1, bcol + bw) }
+    return none
+}
+proc add_sample(r, c) {
+    if seen >= 8 or not is_there(r, c) { return none }
+    alloc o := (r * cols + c) * 8
+    if info[o + 2] != ref0 or info[o + 3] != 0 { return none }
+    alloc w := 1 << WIDE[info[o]]
+    alloc t := 1 << HIGH[info[o]]
+    alloc y := (r & ~(t - 1)) * 4 + t * 2 - 1
+    alloc x := (c & ~(w - 1)) * 4 + w * 2 - 1
+    alloc v := vector_at(o)
+    alloc far := bw > bh ? bw * 4 : bh * 4
+    far := far < 16 ? 16 : (far > 112 ? 112 : far)
+    alloc d := down_of(v) - down_of(mv0)
+    alloc e := right_of(v) - right_of(mv0)
+    alloc fits := (d < 0 ? 0 - d : d) + (e < 0 ? 0 - e : e) <= far
+    seen += 1
+    if not fits and seen > 1 { return none }
+    alloc one := [y * 8, x * 8, y * 8 + down_of(v), x * 8 + right_of(v)]
+    if doubtful {                           # the first one was too far away: this one takes its place
+        samples[0] := one
+    } else { append(samples, one) }
+    doubtful := not fits
+    return none
+}
+
+# --- a copy of another place in the same picture --------------------------------------------------------
+
+proc read_copied(h) {
+    moved := true
+    copied := true
+    mode := 0
+    mode_uv := 0
+    interp := 0x33
+    motion := 0
+    mix := MIX_EVENLY
+    inter_intra := false
+    foretell(h)
+    alloc v := near0[0] == 0 ? near0[1] : near0[0]
+    alloc side := big_squares ? 32 : 16
+    if v == 0 { v := brow - side < ty0 ? packed(0, 0 - (side * 4 + 256) * 8) : packed(0 - side * 32, 0) }
+    mv0 := read_vector(v, 1)
+    # it has to lie in the part of the tile that is there already
+    alloc d := down_of(mv0)
+    alloc r := right_of(mv0)
+    if d & 7 != 0 or r & 7 != 0 { fail("a damaged picture") }
+    alloc top := brow * 4 + (d >> 3)
+    alloc begin := bcol * 4 + (r >> 3)
+    alloc bottom := top + bh * 4
+    alloc end := begin + bw * 4
+    if coloured {
+        if bw == 1 and SSX == 1 { begin -= 4 }
+        if bh == 1 and SSY == 1 { top -= 4 }
+    }
+    if top < ty0 * 4 or begin < tx0 * 4 or bottom > ty1 * 4 or end > tx1 * 4 { fail("a damaged picture") }
+    alloc row := brow // side
+    alloc from_row := (bottom - 1) // (side * 4)
+    alloc col := bcol >> 4
+    alloc from_col := end - 1 >> 6
+    alloc across := (tx1 - tx0 - 1 >> 4) + 1
+    if from_row > row or from_row * across + from_col >= row * across + col - 4 or from_col >= col - 4 + (big_squares ? 6 : 5) * (row - from_row) { fail("a damaged picture") }
+    return none
+}
+
+# --- guessing the samples of a block from other pictures (7.11.3) ------------------------------------------
+
+alloc local := false                        # how the block is warped
+alloc turns := list_repeat(false, 8)        # how each whole picture moves, if blocks can be warped like that
+
+proc guess_moved(h) {                       # compute_prediction
+    local := false
+    if motion == 2 { local := mover.fitted(samples, brow * 4 + bh * 2 - 1, bcol * 4 + bw * 2 - 1, down_of(mv0), right_of(mv0)) }
+    for i in 0..(coloured ? 3 : 1) {
+        alloc sx := i > 0 ? SSX : 0
+        alloc sy := i > 0 ? SSY : 0
+        alloc w := bw * 4 >> sx
+        alloc t := bh * 4 >> sy
+        alloc x := (bcol >> sx) * 4
+        alloc y := (brow >> sy) * 4
+        if inter_intra { guess_around(i, x, y, sx, sy) }
+        if w >= 4 and t >= 4 {
+            guess_from(h, i, x, y, w, t, sx, sy, at)
+            continue
+        }
+        # colours of several small blocks
+        alloc r0 := brow >> sy << sy
+        alloc c0 := bcol >> sx << sx
+        alloc all := true
+        for r in r0..brow + bin_h { for c in c0..bcol + bin_w { if info[(r * cols + c) * 8 + 2] == 0 { all := false } } }
+        alloc pw := w < 4 ? 4 : w
+        alloc pt := t < 4 ? 4 : t
+        if not all {
+            guess_from(h, i, x, y, pw, pt, sx, sy, at)
+            continue
+        }
+        for r in 0..pt // t { for c in 0..pw // w { guess_from(h, i, x + c * w, y + r * t, w, t, sx, sy, ((r0 + r) * cols + c0 + c) * 8) } }
+    }
+    return none
+}
+proc guess_around(i, x, y, sx, sy) {        # the part of the guess that comes from what is around it
+    alloc lw := WIDE[bsize] - sx
+    alloc lt := HIGH[bsize] - sy
+    alloc w := 1 << lw
+    alloc t := 1 << lt
+    alloc mask := big_squares ? 31 : 15
+    alloc on := there[i]
+    alloc cell := ((brow & mask) >> sy) * 36 + ((bcol & mask) >> sx) + 37
+    alloc in_w := (cols >> sx) * 4 - x
+    alloc in_h := (rows >> sy) * 4 - y
+    alloc n_up := 0
+    alloc n_side := 0
+    if i == 0 ? have_up : have_up_uv { n_up := least_of(on[cell - 36 + w] == 1 ? w * 8 : w * 4, in_w) }
+    if i == 0 ? have_left : have_left_uv { n_side := least_of(on[cell + t * 36 - 1] == 1 ? t * 8 : t * 4, in_h) }
+    guesser.alone(planes[i], y * lines[i] + x * 2, lines[i], lw + 2, lt + 2, n_up, n_side, in_w, in_h, [0, 1, 2, 9][ii_mode], 0, -1, false, false, BITS)
+    return none
+}
+proc least_of(a, b) { return a < b ? a : b }
+
+proc guess_from(h, i, x, y, w, t, sx, sy, o) {      # predict_inter, with the vectors of the unit at o
+    alloc two := info[o + 3] > 1
+    alloc first := BITS == 12 ? 5 : 3
+    alloc second := two ? 7 : 14 - first
+    for k in 0..(two ? 2 : 1) {
+        alloc ref := k == 0 ? int(info[o + 2]) : info[o + 3] - 1
+        alloc m := false
+        if w >= 8 and t >= 8 and not h.whole {
+            if motion == 2 and local != false { m := local } elif (mode == 15 or mode == 23) and turns[ref] != false and not is_scaled(h, ref) { m := turns[ref] }
+        }
+        if m != false {
+            alloc from := slots[h.refs[ref - 1]]
+            mover.warp(k, from.planes[i], from.lines[i], (from.up_w + sx >> sx) - 1, (from.h + sy >> sy) - 1, m, x, y, w, t, sx, sy, first, second)
+        } else { fetch(h, k, i, x, y, w, t, sx, sy, ref, vector_at(o + k * 4), int(info[o + 5]), first, second) }
+    }
+    alloc p := planes[i]
+    alloc line := lines[i]
+    alloc to := y * line + x * 2
+    alloc more := 14 - first - second
+    if inter_intra {
+        if mix == MIX_INTRA { mover.around(ii_mode, w, t) } elif i == 0 { mover.by_wedge(bsize, 0, wedge) }
+        mover.put_around(p, to, line, w, t, mix == MIX_INTRA ? 0 : sx, mix == MIX_INTRA ? 0 : sy, BITS)
+    } elif not two { mover.put_one(p, to, line, w, t, BITS) } elif mix == MIX_EVENLY { mover.put_even(p, to, line, w, t, more, BITS) } elif mix == MIX_BY_DISTANCE {
+        alloc part := distance_part(h)
+        mover.put_weighed(p, to, line, w, t, part, 16 - part, more, BITS)
+    } else {
+        if i == 0 { if mix == MIX_WEDGE { mover.by_wedge(bsize, wedge_sign, wedge) } else { mover.by_difference(w, t, more + BITS - 8, mask_kind) } }
+        mover.put_masked(p, to, line, w, t, sx, sy, more, BITS)
+    }
+    if motion == 1 { overlap(h, i, w, t, sx, sy, first) }
+    return none
+}
+proc fetch(h, k, i, x, y, w, t, sx, sy, ref, v, between, first, second) {
+    if copied {
+        mover.fetch(k, planes[i], lines[i], (cols * 4 + sx >> sx) - 1, (rows * 4 + sy >> sy) - 1, mover.start(x, right_of(v), sx, 16384), mover.start(y, down_of(v), sy, 16384), 1024, 1024, w, t, between >> 4, between & 15, first, second)
+        return none
+    }
+    alloc from := slots[h.refs[ref - 1]]
+    alloc by_x := ((from.up_w << 14) + (h.w >> 1)) // h.w
+    alloc by_y := ((from.h << 14) + (h.h >> 1)) // h.h
+    mover.fetch(k, from.planes[i], from.lines[i], (from.up_w + sx >> sx) - 1, (from.h + sy >> sy) - 1, mover.start(x, right_of(v), sx, by_x), mover.start(y, down_of(v), sy, by_y), by_x + 8 >> 4, by_y + 8 >> 4, w, t, between >> 4, between & 15, first, second)
+    return none
+}
+alloc NEARNESS := [[2, 3, 9, 7], [2, 5, 11, 5], [2, 7, 12, 4]]
+proc distance_part(h) {                     # how much the first picture counts, of 16
+    alloc a := spans[ref1]
+    alloc b := spans[ref0]
+    if a < 0 { a := 0 - a }
+    if b < 0 { b := 0 - b }
+    alloc order := a <= b
+    if a == 0 or b == 0 { return order ? 3 : 13 }
+    for n in NEARNESS {
+        if order ? a * n[1] > b * n[0] : a * n[0] < b * n[1] { return order ? n[3] : n[2] }
+    }
+    return order ? 3 : 13
+}
+proc overlap(h, i, w, t, sx, sy, first) {   # with what the vectors above and on the left would have given
+    alloc lw := WIDE[bsize] - sx > 0 ? WIDE[bsize] - sx : 0
+    alloc lt := HIGH[bsize] - sy > 0 ? HIGH[bsize] - sy : 0
+    if have_up and SIZE[lw][lt] >= 3 {
+        alloc n := 0
+        alloc c := bcol
+        loop n < 4 and n < WIDE[bsize] and c < bcol + bin_w {
+            alloc o := ((brow - 1) * cols + (c | 1)) * 8
+            alloc step := 1 << WIDE[info[o]]
+            step := step < 2 ? 2 : (step > 16 ? 16 : step)
+            if info[o + 2] > 0 {
+                n += 1
+                alloc pw := least_of(w, step * 4 >> sx)
+                alloc pt := least_of(t >> 1, 32 >> sy)
+                fetch(h, 0, i, c * 4 >> sx, brow * 4 >> sy, pw, pt, sx, sy, int(info[o + 2]), vector_at(o), int(info[o + 5]), first, 14 - first)
+                mover.put_over(planes[i], (brow * 4 >> sy) * lines[i] + (c * 4 >> sx) * 2, lines[i], pw, pt, false, BITS)
+            }
+            c += step
+        }
+    }
+    if have_left {
+        alloc n := 0
+        alloc r := brow
+        loop n < 4 and n < HIGH[bsize] and r < brow + bin_h {
+            alloc o := ((r | 1) * cols + bcol - 1) * 8
+            alloc step := 1 << HIGH[info[o]]
+            step := step < 2 ? 2 : (step > 16 ? 16 : step)
+            if info[o + 2] > 0 {
+                n += 1
+                alloc pw := least_of(w >> 1, 32 >> sx)
+                alloc pt := least_of(t, step * 4 >> sy)
+                fetch(h, 0, i, bcol * 4 >> sx, r * 4 >> sy, pw, pt, sx, sy, int(info[o + 2]), vector_at(o), int(info[o + 5]), first, 14 - first)
+                mover.put_over(planes[i], (r * 4 >> sy) * lines[i] + (bcol * 4 >> sx) * 2, lines[i], pw, pt, true, BITS)
+            }
+            r += step
+        }
+    }
+    return none
+}

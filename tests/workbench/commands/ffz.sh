@@ -1,0 +1,1 @@
+cd /tmp/uf; for i in 0 1 2 3; do (timeout 110 python3 findfuzz.py $(($1+i)) $2 ${3:-3} >/tmp/ffz.$i 2>&1) & done; wait; grep -h "^find cases" /tmp/ffz.?; cat /tmp/ffz.? | grep -v "^find cases" | cut -c1-900

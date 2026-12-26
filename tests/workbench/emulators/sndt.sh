@@ -1,0 +1,1 @@
+cd /tmp/w; R=$1; SNDT=1 ./refsndt $R $2 --play 2>&1 | grep -v "^-1" | sed 's/^[0-9]* //;s/ 0\([0-9a-f]\) / \1 /;s/=0\([0-9a-f]\) /=\1 /' > t.ref; ./s7t $R $2 --play --raw | grep "^T" | sed 's/^T //' > t.our; wc -l t.ref t.our | head -2 | tr '\n' ' '; echo; diff <(sed "s,c[-0-9]* ,," t.ref) <(sed "s,c[-0-9]* ,," t.our) | head -${3:-14}

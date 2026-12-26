@@ -1,0 +1,1 @@
+cd /home/user/omglang; bin/omg --build tests/gameboy/gameboy_test.omg /tmp/w/cb/gbt | grep -v built; mkdir -p /tmp/w/cb/gf /tmp/w/cb/gh; env -u OMG_SCALE -u OMG_THEME OMG_FONTS=tools/draw/fonts HOME=/tmp/w/cb/gh /tmp/w/cb/gbt /tmp/w/cb/gf --quick 2>&1 | tail -${1:-20}

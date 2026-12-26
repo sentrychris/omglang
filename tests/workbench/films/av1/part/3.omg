@@ -1,0 +1,814 @@
+
+# --- sizes ------------------------------------------------------------------------------------
+#
+# Everything is counted in units of 4 x 4 samples. Blocks have 22 sizes and transforms 19, numbered as in the
+# standard; these are the logarithms of their widths and heights in units.
+
+alloc WIDE := [0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 5, 0, 2, 1, 3, 2, 4]
+alloc HIGH := [0, 1, 0, 1, 2, 1, 2, 3, 2, 3, 4, 3, 4, 5, 4, 5, 2, 0, 3, 1, 4, 2]
+alloc TWIDE := [0, 1, 2, 3, 4, 0, 1, 1, 2, 2, 3, 3, 4, 0, 2, 1, 3, 2, 4]
+alloc THIGH := [0, 1, 2, 3, 4, 1, 0, 2, 1, 3, 2, 4, 3, 2, 0, 3, 1, 4, 2]
+proc numbered(wide, high, n) {          # which size has this width and height
+    alloc out := [list_repeat(-1, n) for i in 0..n]
+    for i in 0..length(wide) { out[wide[i]][high[i]] := i }
+    return out
+}
+proc fill(p, o, n, v) {                     # n bytes
+    alloc end := o + n
+    loop o < end {
+        p[o] := v
+        o += 1
+    }
+    return none
+}
+alloc SIZE := numbered(WIDE, HIGH, 6)
+alloc TSIZE := numbered(TWIDE, THIGH, 5)
+alloc BIGGEST := [0, 5, 6, 1, 7, 8, 2, 9, 10, 3, 11, 12, 4, 4, 4, 4, 13, 14, 15, 16, 17, 18]    # transform for a block
+alloc HALVED := [0, 0, 1, 2, 3, 0, 0, 1, 1, 2, 2, 3, 3, 5, 6, 7, 8, 9, 10]                      # the next smaller one
+alloc DEPTH := [0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 4, 4, 4, 2, 2, 3, 3, 4, 4]
+alloc GROUP := [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 0, 0, 1, 1, 2, 2]
+
+# --- the picture that is being decoded -----------------------------------------------------
+#
+# What later blocks, the filters and later pictures want to know of a block is written down for each of its units:
+# info has 8 bytes for one: the size, how it was guessed, the first picture and the second one plus 1, these flags,
+# the filters between samples (or how the colours were guessed if it was from what is around it), the size of the
+# transforms, and how many colours it has if they are listed.
+
+alloc SKIPPED := 1
+alloc MOVED := 2
+alloc SKIP_MODE_ON := 4
+alloc GROUPED := 8
+alloc EVEN := 16
+alloc WRITTEN := 32
+
+alloc cols := 0
+alloc rows := 0
+alloc info := bytes_repeat(0, 0)
+alloc mvs := bytes_repeat(0, 0)
+alloc parts := bytes_repeat(0, 0)           # which part of the picture each unit belongs to
+alloc old_parts := false
+alloc edge_y := bytes_repeat(0, 0)          # sizes of transforms for the filter of edges
+alloc edge_uv := bytes_repeat(0, 0)
+alloc edge_by := bytes_repeat(0, 0)         # steps for the filter of edges plus 64, four for a unit
+alloc cdefs := bytes_repeat(0, 0)           # for each square of 64 samples: which strengths, or 255
+alloc cdef_line := 0
+alloc units := [[], [], []]                 # what restores each part of the picture
+alloc unit_cols := [0, 0, 0]
+alloc unit_rows := [0, 0, 0]
+
+alloc pic := {}
+alloc planes := [bytes_repeat(0, 0), bytes_repeat(0, 0), bytes_repeat(0, 0)]
+alloc lines := [0, 0, 0]                    # bytes in a row of samples
+
+proc open_picture(h) {
+    cols := h.cols
+    rows := h.rows
+    alloc n := cols * rows
+    info := bytes_repeat(0, n * 8)
+    mvs := bytes_repeat(0, n * 8)
+    parts := bytes_repeat(0, n)
+    edge_y := bytes_repeat(0, n)
+    edge_uv := bytes_repeat(0, n)
+    edge_by := bytes_repeat(64, h.edge_steps ? n * 4 : 0)
+    cdef_line := (cols + 31 >> 5) * 2
+    cdefs := bytes_repeat(255, cdef_line * (rows + 31 >> 5) * 2)
+    alloc wide := (cols * 4 + 127 & ~127) * 2
+    alloc high := rows * 4 + 127 & ~127
+    lines := [wide, wide >> SSX, wide >> SSX]
+    planes := [bytes_repeat(0, wide * high), bytes_repeat(0, PLANES > 1 ? (wide >> SSX) * (high >> SSY) : 0), bytes_repeat(0, PLANES > 1 ? (wide >> SSX) * (high >> SSY) : 0)]
+    for i in 0..PLANES {
+        alloc size := h.restore_size[i]
+        alloc w := i > 0 ? h.up_w + SSX >> SSX : h.up_w
+        alloc t := i > 0 ? h.h + SSY >> SSY : h.h
+        unit_cols[i] := w + (size >> 1) >= size * 2 ? (w + (size >> 1)) // size : 1
+        unit_rows[i] := t + (size >> 1) >= size * 2 ? (t + (size >> 1)) // size : 1
+        units[i] := h.restore[i] > 0 ? [false for j in 0..unit_cols[i] * unit_rows[i]] : []
+    }
+    old_parts := false
+    if h.parts and h.before != false {
+        if h.before.cols == cols and h.before.rows == rows { old_parts := h.before.parts }
+    }
+    precise := h.precise
+    whole := h.whole
+    if not h.intra { open_field(h) }
+    return none
+}
+
+# --- a tile -----------------------------------------------------------------------------------
+
+alloc tx0 := 0                              # where it begins and ends, in units
+alloc tx1 := 0
+alloc ty0 := 0
+alloc ty1 := 0
+# What is known of the units above and on the left, for each plane: how much the numbers there come to (up to 63), and the sign
+# of the first one (64: below 0, 128: above).
+alloc up := [bytes_repeat(0, 0), bytes_repeat(0, 0), bytes_repeat(0, 0)]
+alloc left := [bytes_repeat(0, 48), bytes_repeat(0, 48), bytes_repeat(0, 48)]
+alloc up_same := bytes_repeat(0, 0)         # whether the part of the picture was as foretold
+alloc left_same := bytes_repeat(0, 48)
+alloc up_colours := [bytes_repeat(0, 0), bytes_repeat(0, 0)]        # eight listed colours for a unit
+alloc left_colours := [bytes_repeat(0, 48 * 16), bytes_repeat(0, 48 * 16)]
+# Which units of the square are there already, for each plane: 34 x 35 bytes, the first row and column lie outside.
+alloc there := [bytes_repeat(0, 36 * 36), bytes_repeat(0, 36 * 36), bytes_repeat(0, 36 * 36)]
+alloc steps_now := 0                        # the steps of the numbers, by their place in the table
+alloc edges_now := [0, 0, 0, 0]
+alloc steps_open := false                   # the next block may change them
+alloc wiener_near := [[], [], []]
+alloc guided_near := [[], [], []]
+
+proc read_tile(h, row, col, from, to) {
+    tx0 := h.tile_x[col]
+    tx1 := h.tile_x[col + 1]
+    ty0 := h.tile_y[row]
+    ty1 := h.tile_y[row + 1]
+    b_open(from, to)
+    learning := not h.frozen
+    alloc n := cols + 32
+    for i in 0..3 {
+        up[i] := bytes_repeat(0, n)
+        wiener_near[i] := [3, -7, 15, 3, -7, 15]
+        guided_near[i] := [-32, 31]
+    }
+    up_same := bytes_repeat(0, n)
+    up_colours := [bytes_repeat(0, n * 16), bytes_repeat(0, n * 16)]
+    steps_now := h.base
+    edges_now := [0, 0, 0, 0]
+    alloc size := big_squares ? 32 : 16
+    alloc r := ty0
+    loop r < ty1 {
+        for i in 0..3 { left[i] := bytes_repeat(0, 48) }
+        left_same := bytes_repeat(0, 48)
+        alloc c := tx0
+        loop c < tx1 {
+            steps_open := h.steps
+            open_square(r, c, size)
+            if not h.intrabc { read_units(h, r, c, size) }
+            split(h, r, c, big_squares ? 15 : 12)
+            c += size
+        }
+        r += size
+    }
+    return none
+}
+
+proc open_square(r, c, size) {              # clear_block_decoded_flags
+    for i in 0..PLANES {
+        alloc sx := i > 0 ? SSX : 0
+        alloc sy := i > 0 ? SSY : 0
+        alloc w := tx1 - c >> sx
+        alloc h := ty1 - r >> sy
+        alloc t := there[i]
+        fill(t, 0, length(t), 0)
+        for x in 0..(size >> sx) + 2 { if x - 1 < w { t[x] := 1 } }
+        for y in 0..(size >> sy) + 1 { if y - 1 < h { t[y * 36] := 1 } }
+    }
+    return none
+}
+
+# What restores the parts of the picture that begin in this square (read_lr).
+proc read_units(h, r, c, size) {
+    for i in 0..PLANES {
+        if h.restore[i] == 0 { continue }
+        alloc sx := i > 0 ? SSX : 0
+        alloc sy := i > 0 ? SSY : 0
+        alloc wide := h.restore_size[i]
+        alloc y0 := (r * (4 >> sy) + wide - 1) // wide
+        alloc y1 := ((r + size) * (4 >> sy) + wide - 1) // wide
+        alloc by := 4 >> sx
+        alloc all := wide
+        if h.denom != 8 {
+            by := by * h.denom
+            all := all * 8
+        }
+        alloc x0 := (c * by + all - 1) // all
+        alloc x1 := ((c + size) * by + all - 1) // all
+        if y1 > unit_rows[i] { y1 := unit_rows[i] }
+        if x1 > unit_cols[i] { x1 := unit_cols[i] }
+        for y in y0..y1 { for x in x0..x1 { units[i][y * unit_cols[i] + x] := read_unit(i, h.restore[i]) } }
+    }
+    return none
+}
+proc read_unit(i, kind) {                   # read_lr_unit: [1, six numbers] or [2, which strengths, two numbers]
+    if kind == 1 { kind := bit(USE_WIENER) } elif kind == 2 { kind := bit(USE_SGR) * 2 } else { kind := few(RESTORE, 8) }
+    if kind == 1 {
+        alloc near := wiener_near[i]
+        alloc out := [1]
+        for pass in 0..2 {
+            for j in 0..3 {
+                if i > 0 and j == 0 {
+                    append(out, 0)
+                    continue
+                }
+                alloc v := near_coded([-5, -23, -17][j], [10, 8, 46][j] + 1, j + 1, near[pass * 3 + j])
+                near[pass * 3 + j] := v
+                append(out, v)
+            }
+        }
+        return out
+    }
+    if kind == 2 {
+        alloc set := bits(4)
+        alloc near := guided_near[i]
+        for j in 0..2 {
+            alloc v := 0
+            alloc low := [-96, -32][j]
+            alloc high := [31, 95][j]
+            if tables.GUIDED[set * 4 + j * 2] > 0 { v := near_coded(low, high + 1, 4, near[j]) } elif j == 1 {
+                v := 128 - near[0]
+                v := v < low ? low : (v > high ? high : v)
+            }
+            near[j] := v
+        }
+        return [2, set, near[0], near[1]]
+    }
+    return false
+}
+
+# --- dividing a square into blocks -------------------------------------------------------------
+
+alloc PARTS_AT := [0, PART8, PART16, PART32, PART64, PART128]
+alloc PARTS_EACH := [0, 8, 24, 24, 24, 24]
+alloc PARTS_MANY := [0, 3, 9, 9, 9, 7]
+
+proc likely(p, k) {                         # how likely the answer k is, of 32768
+    alloc o := p + k // 3 * 8 + k % 3 * 2
+    alloc before := 32768
+    if k > 0 {
+        alloc q := p + (k - 1) // 3 * 8 + (k - 1) % 3 * 2
+        before := chances[q] | chances[q + 1] << 8
+    }
+    return k == 9 ? before : before - (chances[o] | chances[o + 1] << 8)
+}
+proc bit_of(likely_so) {                    # yes or no, with a chance that is not kept
+    alloc low := ((br >> 8) * (likely_so >> 6) >> 1) + 4
+    alloc yes := bv >> bb < low
+    if yes { br := low } else {
+        bv -= low << bb
+        br -= low
+    }
+    alloc by := br >= 256 ? NORM[br >> 8] : 8 + NORM[br]
+    br := br << by
+    bb -= by
+    if bb < 0 { b_more() }
+    return yes
+}
+
+proc split(h, r, c, size) {                 # decode_partition
+    if r >= rows or c >= cols { return none }
+    alloc log := WIDE[size]
+    alloc n := 1 << log
+    alloc half := n >> 1
+    alloc below := r + half < rows
+    alloc beside := c + half < cols
+    alloc how := 0
+    if log > 0 {
+        alloc ctx := 0
+        if r > ty0 and WIDE[info[((r - 1) * cols + c) * 8]] < log { ctx := 1 }
+        if c > tx0 and HIGH[info[(r * cols + c - 1) * 8]] < log { ctx += 2 }
+        alloc p := PARTS_AT[log] + ctx * PARTS_EACH[log]
+        if below and beside { how := many(p, PARTS_MANY[log]) } elif beside {
+            alloc sum := likely(p, 2) + likely(p, 3) + likely(p, 4) + likely(p, 6) + likely(p, 7)
+            if log < 5 { sum += likely(p, 9) }
+            how := bit_of(sum) ? 3 : 1
+        } elif below {
+            alloc sum := likely(p, 1) + likely(p, 3) + likely(p, 4) + likely(p, 5) + likely(p, 6)
+            if log < 5 { sum += likely(p, 8) }
+            how := bit_of(sum) ? 3 : 2
+        } else { how := 3 }
+    }
+    alloc wide := log > 0 ? SIZE[log][log - 1] : 0        # the halves, and a quarter
+    alloc high := log > 0 ? SIZE[log - 1][log] : 0
+    alloc small := log > 0 ? SIZE[log - 1][log - 1] : 0
+    if how == 0 { block(h, r, c, size) } elif how == 1 {
+        block(h, r, c, wide)
+        if below { block(h, r + half, c, wide) }
+    } elif how == 2 {
+        block(h, r, c, high)
+        if beside { block(h, r, c + half, high) }
+    } elif how == 3 {
+        split(h, r, c, small)
+        split(h, r, c + half, small)
+        split(h, r + half, c, small)
+        split(h, r + half, c + half, small)
+    } elif how == 4 {
+        block(h, r, c, small)
+        block(h, r, c + half, small)
+        block(h, r + half, c, wide)
+    } elif how == 5 {
+        block(h, r, c, wide)
+        block(h, r + half, c, small)
+        block(h, r + half, c + half, small)
+    } elif how == 6 {
+        block(h, r, c, small)
+        block(h, r + half, c, small)
+        block(h, r, c + half, high)
+    } elif how == 7 {
+        block(h, r, c, high)
+        block(h, r, c + half, small)
+        block(h, r + half, c + half, small)
+    } elif how == 8 {
+        alloc flat := SIZE[log][log - 2]
+        for i in 0..4 { if r + i * (half >> 1) < rows { block(h, r + i * (half >> 1), c, flat) } }
+    } else {
+        alloc thin := SIZE[log - 2][log]
+        for i in 0..4 { if c + i * (half >> 1) < cols { block(h, r, c + i * (half >> 1), thin) } }
+    }
+    return none
+}
+
+# --- a block ----------------------------------------------------------------------------------
+
+alloc bsize := 0
+alloc brow := 0
+alloc bcol := 0
+alloc bw := 0                               # in units
+alloc bh := 0
+alloc bin_w := 0                            # how much of it is in the picture
+alloc bin_h := 0
+alloc at := 0                               # its first unit in info, and those above and on the left
+alloc at_up := 0
+alloc at_left := 0
+alloc have_up := false
+alloc have_left := false
+alloc have_up_uv := false
+alloc have_left_uv := false
+alloc coloured := false                     # the colours come with this block
+alloc skipped := false                      # it has no numbers
+alloc skip_mode := false
+alloc part := 0
+alloc exact := false
+alloc moved := false                        # guessed from other pictures
+alloc copied := false                       # guessed from another place of this one
+alloc mode := 0
+alloc mode_uv := 0
+alloc turned := 0                           # how far from the angle of the mode
+alloc turned_uv := 0
+alloc filter := -1
+alloc alpha_u := 0
+alloc alpha_v := 0
+alloc listed := 0                           # how many colours are listed
+alloc listed_uv := 0
+alloc colours_y := list_repeat(0, 8)
+alloc colours_u := list_repeat(0, 8)
+alloc colours_v := list_repeat(0, 8)
+alloc map_y := bytes_repeat(0, 64 * 64)
+alloc map_uv := bytes_repeat(0, 64 * 64)
+alloc tx := 0
+alloc ref0 := 0
+alloc ref1 := -1
+alloc bright_x := 0                         # how far the bright samples of this block are there
+alloc bright_y := 0
+alloc kinds := bytes_repeat(0, 32 * 32)     # of the transforms in this square
+
+proc block(h, r, c, size) {                 # decode_block
+    bsize := size
+    brow := r
+    bcol := c
+    bw := 1 << WIDE[size]
+    bh := 1 << HIGH[size]
+    bin_w := c + bw > cols ? cols - c : bw
+    bin_h := r + bh > rows ? rows - r : bh
+    at := (r * cols + c) * 8
+    at_up := at - cols * 8
+    at_left := at - 8
+    have_up := r > ty0
+    have_left := c > tx0
+    coloured := PLANES > 1 and not (bh == 1 and SSY == 1 and r & 1 == 0) and not (bw == 1 and SSX == 1 and c & 1 == 0)
+    have_up_uv := coloured and (SSY == 1 and bh == 1 ? r - 2 >= ty0 : have_up)
+    have_left_uv := coloured and (SSX == 1 and bw == 1 ? c - 2 >= tx0 : have_left)
+    skipped := false
+    skip_mode := false
+    copied := false
+    turned := 0
+    turned_uv := 0
+    filter := -1
+    listed := 0
+    listed_uv := 0
+    ref0 := 0
+    ref1 := -1
+    if h.intra { read_still_block(h) } else { read_block(h) }
+    if listed > 0 { read_map(map_y, listed, PAL_COLOURS_Y, bw * 4, bh * 4, bin_w * 4, bin_h * 4) }
+    if listed_uv > 0 {
+        alloc w := bw * 4 >> SSX
+        alloc t := bh * 4 >> SSY
+        alloc iw := bin_w * 4 >> SSX
+        alloc it := bin_h * 4 >> SSY
+        if w < 4 {
+            w += 2
+            iw += 2
+        }
+        if t < 4 {
+            t += 2
+            it += 2
+        }
+        read_map(map_uv, listed_uv, PAL_COLOURS_UV, w, t, iw, it)
+    }
+    read_tx_sizes(h)
+    if skipped {
+        for i in 0..(coloured ? 3 : 1) {
+            alloc sx := i > 0 ? SSX : 0
+            alloc sy := i > 0 ? SSY : 0
+            fill(up[i], c >> sx, (c + bw - 1 >> sx) - (c >> sx) + 1, 0)
+            fill(left[i], (r & 31) >> sy, ((r & 31) + bh - 1 >> sy) - ((r & 31) >> sy) + 1, 0)
+        }
+    }
+    write_down(h)
+    if moved { guess_moved(h) }
+    residual(h)
+    return none
+}
+
+# What others want to know of this block.
+proc write_down(h) {
+    alloc flags := (skipped ? SKIPPED : 0) + (moved ? MOVED : 0) + (skip_mode ? SKIP_MODE_ON : 0) + (grouped ? GROUPED : 0) + (evenly ? EVEN : 0) + WRITTEN
+    alloc y := 0
+    loop y < bin_h {
+        alloc o := at + y * cols * 8
+        alloc end := o + bin_w * 8
+        loop o < end {
+            info[o] := bsize
+            info[o + 1] := mode
+            info[o + 2] := ref0
+            info[o + 3] := ref1 + 1
+            info[o + 4] := flags
+            if moved { info[o + 5] := interp } elif coloured { info[o + 5] := mode_uv }
+            info[o + 7] := listed | listed_uv << 4
+            if moved {
+                mvs[o] := mv0 & 255
+                mvs[o + 1] := mv0 >> 8 & 255
+                mvs[o + 2] := mv0 >> 16 & 255
+                mvs[o + 3] := mv0 >> 24
+                mvs[o + 4] := mv1 & 255
+                mvs[o + 5] := mv1 >> 8 & 255
+                mvs[o + 6] := mv1 >> 16 & 255
+                mvs[o + 7] := mv1 >> 24
+            }
+            o += 8
+        }
+        fill(parts, (at >> 3) + y * cols, bin_w, part)
+        y += 1
+    }
+    if h.edge_steps {
+        for y in 0..bin_h {
+            for x in 0..bin_w {
+                alloc o := ((at >> 3) + y * cols + x) * 4
+                for i in 0..4 { edge_by[o + i] := edges_now[i] + 64 }
+            }
+        }
+    }
+    if listed > 0 { keep_colours(0, colours_y, listed) }
+    if listed_uv > 0 { keep_colours(1, colours_u, listed_uv) }
+    return none
+}
+proc keep_colours(i, colours, n) {
+    alloc a := up_colours[i]
+    alloc l := left_colours[i]
+    for j in 0..n {
+        alloc v := colours[j]
+        for x in 0..bw {
+            a[(bcol + x) * 16 + j * 2] := v & 255
+            a[(bcol + x) * 16 + j * 2 + 1] := v >> 8
+        }
+        for y in 0..bh {
+            l[((brow & 31) + y) * 16 + j * 2] := v & 255
+            l[((brow & 31) + y) * 16 + j * 2 + 1] := v >> 8
+        }
+    }
+    return none
+}
+
+# --- a block that is guessed from what is around it ----------------------------------------------
+
+alloc INTRA_CONTEXT := [0, 1, 2, 3, 4, 4, 4, 4, 3, 0, 1, 2, 0]
+
+proc read_still_block(h) {                  # intra_frame_mode_info
+    part := 0
+    if h.parts and h.parts_first { read_part(h) }
+    read_skipped(h)
+    if h.parts and not h.parts_first { read_part(h) }
+    exact := h.exact[part]
+    read_square_steps(h)
+    if h.intrabc and bit(INTRABC) == 1 {
+        read_copied(h)
+        return none
+    }
+    moved := false
+    alloc a := have_up ? INTRA_CONTEXT[info[at_up + 1]] : 0
+    alloc l := have_left ? INTRA_CONTEXT[info[at_left + 1]] : 0
+    mode := many(INTRA_FRAME_Y_MODE + (a * 5 + l) * 32, 12)
+    read_intra(h)
+    return none
+}
+
+proc read_intra(h) {                        # what follows the mode, in all kinds of pictures
+    if bsize >= 3 and mode >= 1 and mode <= 8 { turned := many(ANGLE + (mode - 1) * 16, 6) - 3 }
+    mode_uv := 0
+    if coloured {
+        alloc allowed := exact ? (bw >> SSX) <= 1 and (bh >> SSY) <= 1 : bw <= 8 and bh <= 8
+        mode_uv := allowed ? many(UV_MODE_CFL + mode * 40, 13) : many(UV_MODE + mode * 32, 12)
+        if mode_uv == 13 {
+            alloc signs := many(CFL_SIGN, 7) + 1
+            alloc su := signs // 3
+            alloc sv := signs % 3
+            alpha_u := su > 0 ? many(CFL_ALPHA + ((su - 1) * 3 + sv) * 40, 15) + 1 : 0
+            if su == 1 { alpha_u := 0 - alpha_u }
+            alpha_v := sv > 0 ? many(CFL_ALPHA + ((sv - 1) * 3 + su) * 40, 15) + 1 : 0
+            if sv == 1 { alpha_v := 0 - alpha_v }
+        }
+        if bsize >= 3 and mode_uv >= 1 and mode_uv <= 8 { turned_uv := many(ANGLE + (mode_uv - 1) * 16, 6) - 3 }
+    }
+    if h.screen and bsize >= 3 and bw <= 16 and bh <= 16 { read_colours() }
+    if film.filter_intra and mode == 0 and listed == 0 and bw <= 8 and bh <= 8 {
+        if bit(FILTER_USE + bsize * 8) == 1 { filter := many(FILTER_MODE, 4) }
+    }
+    return none
+}
+
+proc read_part(h) {                         # read_segment_id
+    alloc o := at >> 3
+    alloc u := have_up ? int(parts[o - cols]) : -1
+    alloc l := have_left ? int(parts[o - 1]) : -1
+    alloc ul := have_up and have_left ? int(parts[o - cols - 1]) : -1
+    alloc guess := u < 0 ? (l < 0 ? 0 : l) : (l < 0 ? u : (ul == u ? u : l))
+    if skipped {
+        part := guess
+        return none
+    }
+    alloc ctx := ul < 0 ? 0 : (ul == u and ul == l ? 2 : (ul == u or ul == l or u == l ? 1 : 0))
+    alloc d := many(SEGMENT + ctx * 24, 7)
+    alloc n := h.last_part + 1
+    if guess == 0 { part := d } elif guess >= n - 1 { part := n - d - 1 } elif 2 * guess < n { part := d <= 2 * guess ? (d & 1 == 1 ? guess + (d + 1 >> 1) : guess - (d >> 1)) : d } else { part := d <= 2 * (n - guess - 1) ? (d & 1 == 1 ? guess + (d + 1 >> 1) : guess - (d >> 1)) : n - (d + 1) }
+    if part < 0 or part > 7 { fail("a damaged picture") }
+    return none
+}
+
+proc read_skipped(h) {                      # read_skip
+    if h.parts_first and h.part_on[part * 8 + 6] { skipped := true } else { skipped := bit(SKIP + ((have_up ? info[at_up + 4] & 1 : 0) + (have_left ? info[at_left + 4] & 1 : 0)) * 8) == 1 }
+    return none
+}
+
+# What is said once for each square: the strengths of a filter, the steps of the numbers and those of the filter of edges.
+proc read_square_steps(h) {                 # read_cdef, read_delta_qindex, read_delta_lf
+    if h.cdef and not skipped {
+        alloc o := (brow >> 4) * cdef_line + (bcol >> 4)
+        if cdefs[o] == 255 {
+            alloc v := bits(h.cdef_bits)
+            alloc y := 0
+            loop y < bh {
+                alloc x := 0
+                loop x < bw {
+                    cdefs[o + (y >> 4) * cdef_line + (x >> 4)] := v
+                    x += 16
+                }
+                y += 16
+            }
+        }
+    }
+    if steps_open and not (skipped and bsize == (big_squares ? 15 : 12)) {
+        alloc d := read_step(DELTA_Q)
+        if d != 0 {
+            steps_now += d << h.steps_by
+            steps_now := steps_now < 1 ? 1 : (steps_now > 255 ? 255 : steps_now)
+        }
+        if h.edge_steps {
+            for i in 0..(h.edge_steps_many ? (PLANES > 1 ? 4 : 2) : 1) {
+                alloc v := edges_now[i] + (read_step(DELTA_LF + (h.edge_steps_many ? 8 + i * 8 : 0)) << h.edge_steps_by)
+                edges_now[i] := v < -63 ? -63 : (v > 63 ? 63 : v)
+            }
+        }
+    }
+    steps_open := false
+    return none
+}
+proc read_step(p) {
+    alloc v := few(p, 12)
+    if v == 3 {
+        alloc n := bits(3) + 1
+        v := bits(n) + (1 << n) + 1
+    }
+    return v > 0 and bits(1) == 1 ? 0 - v : v
+}
+
+# --- colours that are listed -----------------------------------------------------------------------
+
+alloc PAL_COLOURS_Y := [0, 0, PAL_Y2, PAL_Y3, PAL_Y4, PAL_Y5, PAL_Y6, PAL_Y7, PAL_Y8]
+alloc PAL_COLOURS_UV := [0, 0, PAL_UV2, PAL_UV3, PAL_UV4, PAL_UV5, PAL_UV6, PAL_UV7, PAL_UV8]
+
+proc read_colours() {                       # palette_mode_info
+    alloc ctx := WIDE[bsize] + HIGH[bsize] - 2
+    if mode == 0 {
+        alloc near := (have_up and info[at_up + 7] & 15 > 0 ? 1 : 0) + (have_left and info[at_left + 7] & 15 > 0 ? 1 : 0)
+        if bit(PAL_Y + (ctx * 3 + near) * 8) == 1 {
+            listed := many(PAL_Y_SIZE + ctx * 16, 6) + 2
+            read_list(0, colours_y, listed)
+        }
+    }
+    if coloured and mode_uv == 0 {
+        if bit(PAL_UV + (listed > 0 ? 8 : 0)) == 1 {
+            listed_uv := many(PAL_UV_SIZE + ctx * 16, 6) + 2
+            read_list(1, colours_u, listed_uv)
+            if bits(1) == 1 {
+                alloc n := BITS - 4 + bits(2)
+                alloc v := bits(BITS)
+                colours_v[0] := v
+                for i in 1..listed_uv {
+                    alloc d := bits(n)
+                    if d > 0 and bits(1) == 1 { d := 0 - d }
+                    v := v + d & (1 << BITS) - 1
+                    colours_v[i] := v
+                }
+            } else { for i in 0..listed_uv { colours_v[i] := bits(BITS) } }
+        }
+    }
+    return none
+}
+proc read_list(i, colours, n) {             # those of the blocks above and beside may come again
+    alloc near := []
+    alloc na := brow & 15 > 0 ? info[at_up + 7] >> i * 4 & 15 : 0
+    alloc nl := have_left ? info[at_left + 7] >> i * 4 & 15 : 0
+    alloc ia := 0
+    alloc il := 0
+    alloc a := up_colours[i]
+    alloc l := left_colours[i]
+    loop ia < na or il < nl {
+        alloc oa := bcol * 16 + ia * 2
+        alloc ol := (brow & 31) * 16 + il * 2
+        alloc va := ia < na ? a[oa] | a[oa + 1] << 8 : 65536
+        alloc vl := il < nl ? l[ol] | l[ol + 1] << 8 : 65536
+        alloc v := va < vl ? va : vl
+        if va <= vl { ia += 1 }
+        if vl <= va { il += 1 }
+        if length(near) == 0 or near[length(near) - 1] != v { append(near, v) }
+    }
+    alloc got := []
+    for v in near {
+        if length(got) == n { break }
+        if bits(1) == 1 { append(got, v) }
+    }
+    if length(got) < n {
+        alloc most := (1 << BITS) - 1
+        alloc v := bits(BITS)
+        append(got, v)
+        if length(got) < n {
+            alloc wide := BITS - 3 + bits(2)
+            loop length(got) < n {
+                v += bits(wide) + (i == 0 ? 1 : 0)
+                if v > most { v := most }
+                append(got, v)
+                alloc range := most + 1 - v - (i == 0 ? 1 : 0)
+                alloc need := 0
+                loop 1 << need < range { need += 1 }
+                if need < wide { wide := need }
+            }
+        }
+    }
+    for j in 1..n {                         # put them in order
+        alloc v := got[j]
+        alloc k := j
+        loop k > 0 and got[k - 1] > v {
+            got[k] := got[k - 1]
+            k -= 1
+        }
+        got[k] := v
+    }
+    for j in 0..n { colours[j] := got[j] }
+    return none
+}
+
+# Which of the listed colours each sample has, one slanted row after the other (palette_tokens).
+alloc HASH := [0, 0, 0, 0, 0, 4, 3, 2, 1]
+proc read_map(map, n, where, w, h, iw, ih) {
+    alloc at_n := where[n]
+    alloc each := n > 7 ? 24 : (n > 4 ? 16 : 8)
+    alloc scores := list_repeat(0, 8)
+    alloc order := list_repeat(0, 8)
+    map[0] := bits_below(n)
+    for i in 1..ih + iw - 1 {
+        alloc x := i < iw ? i : iw - 1
+        alloc last := i - ih + 1 > 0 ? i - ih + 1 : 0
+        loop x >= last {
+            alloc y := i - x
+            for j in 0..8 {
+                scores[j] := 0
+                order[j] := j
+            }
+            alloc o := y * 64 + x
+            if x > 0 { scores[map[o - 1]] += 2 }
+            if x > 0 and y > 0 { scores[map[o - 65]] += 1 }
+            if y > 0 { scores[map[o - 64]] += 2 }
+            for j in 0..3 {
+                alloc best := j
+                for k in j + 1..n { if scores[k] > scores[best] { best := k } }
+                if best != j {
+                    alloc s := scores[best]
+                    alloc c := order[best]
+                    alloc k := best
+                    loop k > j {
+                        scores[k] := scores[k - 1]
+                        order[k] := order[k - 1]
+                        k -= 1
+                    }
+                    scores[j] := s
+                    order[j] := c
+                }
+            }
+            alloc ctx := HASH[scores[0] + scores[1] * 2 + scores[2] * 2]
+            map[o] := order[many(at_n + ctx * each, n - 1)]
+            x -= 1
+        }
+    }
+    for y in 0..ih { fill(map, y * 64 + iw, w - iw, map[y * 64 + iw - 1]) }
+    for y in ih..h { bytes_copy(map, (ih - 1) * 64, map, y * 64, w) }
+    return none
+}
+
+# --- sizes of the transforms -------------------------------------------------------------------------
+
+proc up_width(o, first) {                   # in units; o is the unit in question
+    if first {
+        if not have_up { return 16 }
+        if info[o - cols * 8 + 4] & 3 == 3 { return 1 << WIDE[info[o - cols * 8]] }
+    }
+    return 1 << TWIDE[info[o - cols * 8 + 6]]
+}
+proc left_height(o, first) {
+    if first {
+        if not have_left { return 16 }
+        if info[o - 4] & 3 == 3 { return 1 << HIGH[info[o - 8]] }
+    }
+    return 1 << THIGH[info[o - 2]]
+}
+proc read_tx_sizes(h) {                     # read_block_tx_size
+    if h.tx_select and bsize > 0 and moved and not skipped and not exact {
+        alloc most := BIGGEST[bsize]
+        alloc w := 1 << TWIDE[most]
+        alloc t := 1 << THIGH[most]
+        alloc y := 0
+        loop y < bh {
+            alloc x := 0
+            loop x < bw {
+                read_tx_split(brow + y, bcol + x, most, 0)
+                x += w
+            }
+            y += t
+        }
+        return none
+    }
+    tx := 0
+    if not exact {
+        tx := BIGGEST[bsize]
+        if h.tx_select and bsize > 0 and not (skipped and moved) {
+            alloc w := 1 << TWIDE[tx]
+            alloc t := 1 << THIGH[tx]
+            alloc a := 0
+            alloc l := 0
+            if have_up { a := info[at_up + 4] & MOVED > 0 ? 1 << WIDE[info[at_up]] : up_width(at, true) }
+            if have_left { l := info[at_left + 4] & MOVED > 0 ? 1 << HIGH[info[at_left]] : left_height(at, true) }
+            alloc ctx := (a >= w ? 1 : 0) + (l >= t ? 1 : 0)
+            alloc deep := DEPTH[bsize]
+            alloc n := deep == 4 ? few(TX64 + ctx * 8, 8) : (deep == 3 ? few(TX32 + ctx * 8, 8) : (deep == 2 ? few(TX16 + ctx * 8, 8) : bit(TX8 + ctx * 8)))
+            loop n > 0 {
+                tx := HALVED[tx]
+                n -= 1
+            }
+        }
+    }
+    put_tx(at, bin_w, bin_h, tx)
+    return none
+}
+proc put_tx(o, w, t, size) {
+    for y in 0..t { for x in 0..w { info[o + (y * cols + x) * 8 + 6] := size } }
+    return none
+}
+proc read_tx_split(r, c, size, deep) {      # read_var_tx_size
+    if r >= rows or c >= cols { return none }
+    alloc w := 1 << TWIDE[size]
+    alloc t := 1 << THIGH[size]
+    alloc o := (r * cols + c) * 8
+    if size > 0 and deep < 2 {
+        alloc ctx := (up_width(o, r == brow) < w ? 1 : 0) + (left_height(o, c == bcol) < t ? 1 : 0)
+        alloc biggest := WIDE[bsize] > HIGH[bsize] ? WIDE[bsize] : HIGH[bsize]
+        if biggest > 4 { biggest := 4 }
+        alloc longer := TWIDE[size] > THIGH[size] ? TWIDE[size] : THIGH[size]
+        ctx += (longer != biggest ? 3 : 0) + (4 - biggest) * 6
+        if bit(TX_SPLIT + ctx * 8) == 1 {
+            alloc next := HALVED[size]
+            alloc nw := 1 << TWIDE[next]
+            alloc nt := 1 << THIGH[next]
+            alloc y := 0
+            loop y < t {
+                alloc x := 0
+                loop x < w {
+                    read_tx_split(r + y, c + x, next, deep + 1)
+                    x += nw
+                }
+                y += nt
+            }
+            return none
+        }
+    }
+    put_tx(o, c + w > cols ? cols - c : w, r + t > rows ? rows - r : t, size)
+    tx := size
+    return none
+}

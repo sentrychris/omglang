@@ -1,0 +1,1 @@
+cd /tmp/w/stack; /tmp/w/jb/check ways tests/browser/ways.txt tests/browser $2 > /tmp/w/jb/ways.out 2>&1; diff <(tr -d '\r' < tests/browser/want/ways.txt) /tmp/w/jb/ways.out > /tmp/w/jb/ways.diff; wc -l < /tmp/w/jb/ways.diff; head -${1:-30} /tmp/w/jb/ways.diff | cut -c1-200

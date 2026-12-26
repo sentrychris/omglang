@@ -1,0 +1,313 @@
+;;;omg
+
+# tools/video/av1.omg
+#
+# Decodes films in AV1, which came after VP9 and is made to be free for all.
+#
+#     import "av1.omg" as av1
+#     alloc s := av1.Stream()
+#     s.set_config(track.config)         # the box av1C of an MP4 file, the same in Matroska; may be left out
+#     alloc pic := s.decode(packet)      # false: nothing to be shown came of it
+#     ... pic.y, pic.u, pic.v, pic.look
+#     s.release(pic)                     # once for each time that it was given
+#
+# "AV1 Bitstream & Decoding Process Specification" describes the format, and the names in
+# its text are given here where a proc does what one of its sections says. The samples are
+# the same as those of libaom and dav1d, to the last bit.
+#
+# A picture is made of squares of 64 or 128 samples, each of which is divided into
+# smaller blocks, down to 4 x 4. A block is guessed from what is around it, or from one
+# or two of the eight pictures that the film keeps (av1guess.omg). What the guess is
+# wrong by comes as numbers, which are turned into differences (av1turn.omg). Then
+# three filters go over the picture (av1smooth.omg), and grain is put on what is shown (av1grain.omg).
+#
+# Everything in a tile is an answer to a question with two to sixteen answers, coded with
+# the chances of each. The chances change with every answer.
+
+import "std/bytes" as text
+import "std/str" as str
+import "av1tables.omg" as tables
+import "av1guess.omg" as guesser
+import "av1turn.omg" as turner
+import "av1smooth.omg" as smoother
+import "av1move.omg" as mover
+import "av1grain.omg" as grainer
+
+alloc LARGEST := 1 << 26       # pixels that a film may have; a Stream can be told another number, `largest`
+
+proc fail(what) { raise(f"av1: {what}") }
+
+# --- reading the plain bits of a head --------------------------------------------------------
+
+alloc packet := bytes_repeat(0, 0)
+alloc hp := 0                  # the next bit of the head is this one of the packet
+alloc hend := 0                # behind the last byte of it
+
+proc plain(n) {
+    alloc v := 0
+    loop n > 0 {
+        if hp >> 3 >= hend { fail("a damaged picture") }
+        v := v << 1 | packet[hp >> 3] >> 7 - (hp & 7) & 1
+        hp += 1
+        n -= 1
+    }
+    return v
+}
+proc plain_signed(n) {                       # su(n)
+    alloc v := plain(n)
+    return v >= 1 << n - 1 ? v - (1 << n) : v
+}
+proc plain_below(n) {                        # ns(n)
+    alloc w := 0
+    loop 1 << w <= n { w += 1 }
+    alloc m := (1 << w) - n
+    alloc v := plain(w - 1)
+    if v < m { return v }
+    return (v << 1) - m + plain(1)
+}
+proc plain_long() {                          # uvlc()
+    alloc zeros := 0
+    loop plain(1) == 0 {
+        zeros += 1
+        if zeros == 32 { return 0xFFFFFFFF }
+    }
+    return plain(zeros) + (1 << zeros) - 1
+}
+
+# --- reading the answers ----------------------------------------------------------------
+#
+# The chances of a question are kept as three numbers of 16 bits in each eight bytes:
+# the first says how likely it is (of 32768) that the answer is not 0, the next that it is
+# neither 0 nor 1, and so on. The two bytes that are left in the first eight
+# count how often the question was asked, up to 32: the chances change more quickly at first.
+#
+# The bits of a tile are taken the other way round, a 0 for a 1, as this saves the
+# decoder some work. bv has the bits that were read and not used, and bb says how many
+# there are more than the 16 that are looked at.
+
+alloc chances := bytes_repeat(0, 0)
+alloc bp := 0
+alloc be := 0
+alloc bv := 0
+alloc bb := 0
+alloc br := 0
+alloc learning := true
+
+alloc NORM := bytes_repeat(7, 256)           # how far a number of 8 bits is from having its highest bit set
+for i in 1..256 {
+    alloc n := 0
+    loop i << n < 128 { n += 1 }
+    NORM[i] := n
+}
+# How far the chances move, by how often the question was asked: by 1/16 with two or three
+# answers at first, by 1/128 with more of them in the end.
+alloc PACE := bytes_repeat(5, 33)
+alloc PACE_FEW := bytes_repeat(4, 33)
+for i in 16..33 {
+    PACE[i] := i < 32 ? 6 : 7
+    PACE_FEW[i] := i < 32 ? 5 : 6
+}
+alloc BEFORE := [0, 0xFFFF, 0xFFFFFFFF, 0xFFFFFFFFFFFF]    # the numbers in front of an answer
+alloc ALL_THREE := 0xFFFFFFFFFFFF
+alloc HALVES := 0x800080008000
+alloc ONES := 0x000100010001
+
+proc b_more() {
+    alloc p := bp
+    bp := p + 4
+    if p + 4 <= be {
+        bv := bv << 32 | (packet[p] << 24 | packet[p + 1] << 16 | packet[p + 2] << 8 | packet[p + 3]) ^ 0xFFFFFFFF
+    } else {
+        alloc v := 0
+        for i in 0..4 { v := v << 8 | (p + i < be ? packet[p + i] : 0) }
+        bv := bv << 32 | v ^ 0xFFFFFFFF
+    }
+    bb += 32
+    return none
+}
+proc b_open(from, to) {
+    if from >= to { fail("a part of the picture is missing") }
+    bp := from
+    be := to
+    bv := 0
+    bb := -15
+    b_more()
+    br := 32768
+    return none
+}
+
+# An answer out of two to four. n is four times the highest one.
+proc few(p, n) {
+    alloc v := chances[p] | chances[p + 1] << 8 | chances[p + 2] << 16 | chances[p + 3] << 24 | chances[p + 4] << 32 | chances[p + 5] << 40 | chances[p + 6] << 48 | chances[p + 7] << 56
+    alloc s := bv >> bb
+    alloc r := br >> 8
+    alloc high := br
+    alloc low := (r * (v >> 6 & 1023) >> 1) + n
+    alloc k := 0
+    if s < low {
+        high := low
+        low := (r * (v >> 22 & 1023) >> 1) + n - 4
+        k := 1
+        if s < low {
+            high := low
+            low := (r * (v >> 38 & 1023) >> 1) + n - 8
+            k := 2
+            if s < low {
+                high := low
+                low := 0
+                k := 3
+            }
+        }
+    }
+    bv -= low << bb
+    r := high - low
+    alloc by := r >= 256 ? NORM[r >> 8] : 8 + NORM[r]
+    br := r << by
+    bb -= by
+    if bb < 0 { b_more() }
+    if learning {
+        alloc asked := v >> 48
+        alloc pace := n >= 12 ? PACE[asked] : PACE_FEW[asked]
+        alloc some := (0xFFFF >> pace) * ONES
+        alloc before := BEFORE[k]
+        v := v + ((HALVES - (v & ALL_THREE) & before) >> pace & some) - ((v & ALL_THREE ^ v & before) >> pace & some)
+        if asked < 32 { v += 1 << 48 }
+        chances[p] := v & 255
+        chances[p + 1] := v >> 8 & 255
+        chances[p + 2] := v >> 16 & 255
+        chances[p + 3] := v >> 24 & 255
+        chances[p + 4] := v >> 32 & 255
+        chances[p + 5] := v >> 40 & 255
+        chances[p + 6] := v >> 48 & 255
+        chances[p + 7] := v >> 56 & 255
+    }
+    return k
+}
+
+# Yes or no.
+proc bit(p) { return few(p, 4) }
+
+# An answer out of many, n being the highest one.
+proc many(p, n) {
+    alloc s := bv >> bb
+    alloc r := br >> 8
+    alloc high := br
+    alloc low := 0
+    alloc k := 0
+    alloc o := p
+    loop k < n {
+        low := (r * (chances[o] >> 6 | (chances[o + 1] & 127) << 2) >> 1) + (n - k << 2)
+        if s >= low { break }
+        high := low
+        low := 0
+        k += 1
+        o += k % 3 == 0 ? 4 : 2
+    }
+    bv -= low << bb
+    r := high - low
+    alloc by := r >= 256 ? NORM[r >> 8] : 8 + NORM[r]
+    br := r << by
+    bb -= by
+    if bb < 0 { b_more() }
+    if learning {
+        alloc asked := chances[p + 6]
+        alloc pace := n >= 3 ? PACE[asked] : PACE_FEW[asked]
+        alloc some := (0xFFFF >> pace) * ONES
+        alloc left := k
+        o := p
+        alloc to := p + (n + 2) // 3 * 8
+        loop o < to {
+            alloc v := chances[o] | chances[o + 1] << 8 | chances[o + 2] << 16 | chances[o + 3] << 24 | chances[o + 4] << 32 | chances[o + 5] << 40 | chances[o + 6] << 48 | chances[o + 7] << 56
+            alloc before := left >= 3 ? ALL_THREE : (left > 0 ? BEFORE[left] : 0)
+            v := v + ((HALVES - (v & ALL_THREE) & before) >> pace & some) - ((v & ALL_THREE ^ v & before) >> pace & some)
+            chances[o] := v & 255
+            chances[o + 1] := v >> 8 & 255
+            chances[o + 2] := v >> 16 & 255
+            chances[o + 3] := v >> 24 & 255
+            chances[o + 4] := v >> 32 & 255
+            chances[o + 5] := v >> 40 & 255
+            chances[o + 6] := v >> 48 & 255
+            chances[o + 7] := v >> 56 & 255
+            left -= 3
+            o += 8
+        }
+        if asked < 32 { chances[p + 6] := asked + 1 }
+    }
+    return k
+}
+
+# Bits that are as likely 0 as 1.
+proc bits(n) {
+    alloc v := 0
+    loop n > 0 {
+        alloc low := (br >> 8 << 7) + 4
+        v := v << 1
+        if bv >> bb >= low {
+            bv -= low << bb
+            low := br - low
+        } else { v += 1 }
+        alloc by := NORM[low >> 8]
+        br := low << by
+        bb -= by
+        if bb < 0 { b_more() }
+        n -= 1
+    }
+    return v
+}
+proc bits_below(n) {                         # NS(n)
+    alloc w := 0
+    loop 1 << w <= n { w += 1 }
+    alloc m := (1 << w) - n
+    alloc v := bits(w - 1)
+    if v < m { return v }
+    return (v << 1) - m + bits(1)
+}
+
+# --- numbers near another one ------------------------------------------------------------
+
+proc back_from(r, v) {                       # inverse_recenter
+    if v > 2 * r { return v }
+    return v & 1 == 1 ? r - (v + 1 >> 1) : r + (v >> 1)
+}
+proc near_plain(low, high, r) {              # decode_signed_subexp_with_ref
+    alloc many := high - low
+    alloc from := r - low
+    alloc i := 0
+    alloc past := 0
+    alloc v := 0
+    loop true {
+        alloc wide := i > 0 ? 2 + i : 3
+        if many <= past + (3 << wide) {
+            v := plain_below(many - past) + past
+            break
+        }
+        if plain(1) == 0 {
+            v := plain(wide) + past
+            break
+        }
+        i += 1
+        past += 1 << wide
+    }
+    return low + (from * 2 <= many ? back_from(from, v) : many - 1 - back_from(many - 1 - from, v))
+}
+proc near_coded(low, high, k, r) {           # decode_signed_subexp_with_ref_bool
+    alloc many := high - low
+    alloc from := r - low
+    alloc i := 0
+    alloc past := 0
+    alloc v := 0
+    loop true {
+        alloc wide := i > 0 ? k + i - 1 : k
+        if many <= past + (3 << wide) {
+            v := bits_below(many - past) + past
+            break
+        }
+        if bits(1) == 0 {
+            v := bits(wide) + past
+            break
+        }
+        i += 1
+        past += 1 << wide
+    }
+    return low + (from * 2 <= many ? back_from(from, v) : many - 1 - back_from(many - 1 - from, v))
+}

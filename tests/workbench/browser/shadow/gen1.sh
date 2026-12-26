@@ -1,0 +1,2 @@
+i=0
+while IFS= read -r l; do i=$((i+1)); echo "<!DOCTYPE html><meta charset=utf-8><style>*{margin:0}body{font:10px Liberation Mono;width:600px}</style>$l<script>for(const e of document.querySelectorAll('span,i,q,b,u')){const r=e.getBoundingClientRect();console.log(e.outerHTML.slice(1,60),[r.x,r.y,r.width,r.height].map(x=>Math.round(x)).join(),e.getClientRects().length)}</script>" > /tmp/w/shd/v$i.html; echo "--- $l"; bash /tmp/w/shd/pg.sh v$i; done

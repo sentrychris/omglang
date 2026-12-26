@@ -1,0 +1,2 @@
+# cc.sh URL [LINES] [OPTS]: console of a page in Chromium and in the joined browser
+u=$1; l=${2:-10}; shift 2; (cd /tmp/w/j3; timeout 60 node chr.js "$u" 2>&1 | tr -d '\r' > /tmp/w/jb/cc.chr) & OMG_FONTS=/tmp/w/stack/tools/draw/fonts timeout 60 /tmp/w/jb/browser --profile /tmp/w/jb/prof --console --dump --wait 3000 --page-only "$@" "$u" 2>&1 | tr -d '\r' | sed '/^<!DOCTYPE/,$d;/^<html>/,$d' > /tmp/w/jb/cc.our; wait; diff /tmp/w/jb/cc.chr /tmp/w/jb/cc.our | head -$l | cut -c1-600

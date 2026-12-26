@@ -1,0 +1,1 @@
+cd /tmp/w/inn; for m in plain styles tables; do python3 gen.py $1 600 $m > r$m.html; (bash two.sh r$m 3000 6000 0; python3 cmp.py r$m $2 > r$m.d) & done; wait; cut -c1-500 rplain.d rstyles.d rtables.d

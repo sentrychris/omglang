@@ -1,0 +1,5 @@
+r('proc irq_look(now) {\n    if (reg_ie & reg_if) != 0 and irq_at == INF_CYC {\n        irq_at := now + 7','proc irq_look(now) { irq_look_in(now, 6) }\nproc irq_look_in(now, d) {\n    if (reg_ie & reg_if) != 0 and irq_at == INF_CYC {\n        irq_at := now + d'); r('notice <= 7','notice <= 30'); r('notice >= 1','notice >= 0')
+r('    cpu_halted := false\n    cpu_cyc += tm_b32[0]','    cpu_halted := false\n    cpu_cyc += tm_b32[0] + 4')
+r('((cpu_cyc - 2 - tmr_base_cyc[t])','((cpu_cyc - 1 - tmr_base_cyc[t])')
+r('            tmr_base_cyc[t] := (cpu_cyc >> sh) << sh\n','            tmr_base_cyc[t] := ((cpu_cyc + 1) >> sh) << sh\n')
+r('if was_dis and not irq_disable { irq_look(cpu_cyc) }','if was_dis and not irq_disable { irq_look_in(cpu_cyc, 0) }')

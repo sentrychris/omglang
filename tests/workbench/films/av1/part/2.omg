@@ -1,0 +1,623 @@
+
+# --- what a film says about itself -----------------------------------------------------------
+
+alloc BITS := 8                 # in a sample
+alloc PLANES := 3
+alloc SSX := 1                  # colours have half as many samples in a row, and half as many rows
+alloc SSY := 1
+alloc big_squares := false      # 128 samples wide, not 64
+alloc hint_bits := 0            # pictures are numbered in the order in which they are shown, with so many bits
+
+proc read_film() {              # sequence_header_obu
+    alloc q := {reduced: false, timed: false, equal: false, model: false, model_bits: 0, model_time: 0, time_bits: 0, points: [0], point_model: [false], ids: false, id_delta: 0, id_bits: 0}
+    q.profile := plain(3)
+    if q.profile > 2 { fail(f"films of profile {q.profile} are not known") }
+    q.still := plain(1) == 1
+    q.reduced := plain(1) == 1
+    if q.reduced { plain(5) } else {
+        if plain(1) == 1 {
+            q.timed := true
+            plain(32)
+            plain(32)
+            q.equal := plain(1) == 1
+            if q.equal { plain_long() }
+            q.model := plain(1) == 1
+            if q.model {
+                q.model_bits := plain(5) + 1
+                plain(32)
+                q.model_time := plain(5) + 1
+                q.time_bits := plain(5) + 1
+            }
+        }
+        alloc delay := plain(1)
+        alloc many := plain(5) + 1
+        q.points := []
+        q.point_model := []
+        for i in 0..many {
+            append(q.points, plain(12))
+            if plain(5) > 7 { plain(1) }
+            alloc model := q.model and plain(1) == 1
+            append(q.point_model, model)
+            if model {
+                plain(q.model_bits)
+                plain(q.model_bits)
+                plain(1)
+            }
+            if delay == 1 and plain(1) == 1 { plain(4) }
+        }
+    }
+    alloc wide := plain(4) + 1
+    alloc high := plain(4) + 1
+    q.w_bits := wide
+    q.h_bits := high
+    q.w := plain(wide) + 1
+    q.h := plain(high) + 1
+    if not q.reduced {
+        q.ids := plain(1) == 1
+        if q.ids {
+            q.id_delta := plain(4) + 2
+            q.id_bits := plain(3) + 1 + q.id_delta
+        }
+    }
+    q.big := plain(1) == 1
+    q.filter_intra := plain(1) == 1
+    q.intra_edge := plain(1) == 1
+    q.interintra := false
+    q.masked := false
+    q.warped := false
+    q.dual := false
+    q.ordered := false
+    q.distance := false
+    q.ref_mvs := false
+    q.screen := 2                 # each picture says so itself
+    q.whole := 2
+    q.hint_bits := 0
+    if not q.reduced {
+        q.interintra := plain(1) == 1
+        q.masked := plain(1) == 1
+        q.warped := plain(1) == 1
+        q.dual := plain(1) == 1
+        q.ordered := plain(1) == 1
+        if q.ordered {
+            q.distance := plain(1) == 1
+            q.ref_mvs := plain(1) == 1
+        }
+        if plain(1) == 0 { q.screen := plain(1) }
+        if q.screen > 0 and plain(1) == 0 { q.whole := plain(1) }
+        if q.ordered { q.hint_bits := plain(3) + 1 }
+    }
+    q.superres := plain(1) == 1
+    q.cdef := plain(1) == 1
+    q.restore := plain(1) == 1
+    # color_config
+    alloc deep := plain(1) == 1
+    q.bits := q.profile == 2 and deep ? (plain(1) == 1 ? 12 : 10) : (deep ? 10 : 8)
+    q.mono := q.profile != 1 and plain(1) == 1
+    q.primaries := 2
+    q.curve := 2
+    q.matrix := 2
+    if plain(1) == 1 {
+        q.primaries := plain(8)
+        q.curve := plain(8)
+        q.matrix := plain(8)
+    }
+    q.ssx := 1
+    q.ssy := 1
+    q.separate := false
+    if q.mono { q.full := plain(1) == 1 } elif q.primaries == 1 and q.curve == 13 and q.matrix == 0 {
+        q.full := true
+        q.ssx := 0
+        q.ssy := 0
+        q.separate := plain(1) == 1
+    } else {
+        q.full := plain(1) == 1
+        if q.profile == 1 {
+            q.ssx := 0
+            q.ssy := 0
+        } elif q.profile == 2 {
+            q.ssy := 0
+            if q.bits == 12 {
+                q.ssx := plain(1)
+                if q.ssx == 1 { q.ssy := plain(1) }
+            }
+        }
+        if q.ssx == 1 and q.ssy == 1 { plain(2) }
+        q.separate := plain(1) == 1
+    }
+    q.grain := plain(1) == 1
+    return q
+}
+
+# --- what a picture says about itself --------------------------------------------------------
+
+alloc film := {}                # what the film says
+alloc head := {}                # what the picture says
+alloc slots := [false, false, false, false, false, false, false, false]    # the pictures that are kept
+alloc IDENTITY := 0
+alloc TRANSLATION := 1
+alloc ROTZOOM := 2
+alloc AFFINE := 3
+
+# How much later a is shown than b.
+proc later(a, b) {               # get_relative_dist
+    if hint_bits == 0 { return 0 }
+    alloc d := a - b
+    alloc m := 1 << hint_bits - 1
+    return (d & m - 1) - (d & m)
+}
+
+proc log_for(size, target) {     # tile_log2
+    alloc k := 0
+    loop size << k < target { k += 1 }
+    return k
+}
+
+proc read_size(h) {              # frame_size, with superres_params
+    if h.other_size {
+        h.up_w := plain(film.w_bits) + 1
+        h.h := plain(film.h_bits) + 1
+    } else {
+        h.up_w := film.w
+        h.h := film.h
+    }
+    read_superres(h)
+    h.show_w := h.up_w
+    h.show_h := h.h
+    if plain(1) == 1 {           # render_size
+        h.show_w := plain(16) + 1
+        h.show_h := plain(16) + 1
+    }
+    return none
+}
+proc read_superres(h) {
+    h.denom := film.superres and plain(1) == 1 ? plain(3) + 9 : 8
+    h.w := (h.up_w * 8 + h.denom // 2) // h.denom
+    h.cols := 2 * (h.w + 7 >> 3)
+    h.rows := 2 * (h.h + 7 >> 3)
+    return none
+}
+
+proc one_step() { return plain(1) == 1 ? plain_signed(7) : 0 }
+
+# Only two of the seven pictures are named; the others follow from when they are shown.
+proc find_refs(h, last, gold) {  # set_frame_refs
+    alloc refs := [last, -1, -1, gold, -1, -1, -1]
+    alloc used := [i == last or i == gold for i in 0..8]
+    alloc when := [later(slots[i] == false ? 0 : slots[i].hint, h.hint) for i in 0..8]
+    alloc want := [[6, 1], [4, 2], [5, 2], [1, 0], [2, 0], [4, 0], [5, 0], [6, 0]]    # 1: the latest that comes after, 2: the next one, 0: the latest before
+    for [to, how] in want {
+        if refs[to] >= 0 { continue }
+        alloc best := -1
+        for i in 0..8 {
+            if used[i] or (when[i] >= 0) != (how > 0) { continue }
+            if best < 0 or (how == 2 ? when[i] < when[best] : when[i] >= when[best]) { best := i }
+        }
+        if best >= 0 {
+            refs[to] := best
+            used[best] := true
+        }
+    }
+    alloc first := 0
+    for i in 1..8 { if when[i] < when[first] { first := i } }
+    return [r < 0 ? first : r for r in refs]
+}
+
+proc read_tiles(h) {             # tile_info
+    alloc shift := film.big ? 5 : 4
+    alloc cols := h.cols + (1 << shift) - 1 >> shift
+    alloc rows := h.rows + (1 << shift) - 1 >> shift
+    alloc widest := 4096 >> shift + 2
+    alloc largest := 4096 * 2304 >> 2 * (shift + 2)
+    alloc least := log_for(widest, cols)
+    alloc least_all := log_for(largest, rows * cols)
+    if least_all < least { least_all := least }
+    alloc xs := []
+    alloc ys := []
+    alloc log_x := least
+    alloc log_y := 0
+    if plain(1) == 1 {
+        alloc most := log_for(1, cols < 64 ? cols : 64)
+        loop log_x < most and plain(1) == 1 { log_x += 1 }
+        alloc step := cols + (1 << log_x) - 1 >> log_x
+        alloc at := 0
+        loop at < cols {
+            append(xs, at << shift)
+            at += step
+        }
+        log_y := least_all > log_x ? least_all - log_x : 0
+        most := log_for(1, rows < 64 ? rows : 64)
+        loop log_y < most and plain(1) == 1 { log_y += 1 }
+        step := rows + (1 << log_y) - 1 >> log_y
+        at := 0
+        loop at < rows {
+            append(ys, at << shift)
+            at += step
+        }
+    } else {
+        alloc widest_here := 0
+        alloc at := 0
+        loop at < cols {
+            append(xs, at << shift)
+            alloc n := plain_below(cols - at < widest ? cols - at : widest) + 1
+            if n > widest_here { widest_here := n }
+            at += n
+        }
+        log_x := log_for(1, length(xs))
+        alloc area := least_all > 0 ? rows * cols >> least_all + 1 : rows * cols
+        alloc highest := area // widest_here
+        if highest < 1 { highest := 1 }
+        at := 0
+        loop at < rows {
+            append(ys, at << shift)
+            at += plain_below(rows - at < highest ? rows - at : highest) + 1
+        }
+        log_y := log_for(1, length(ys))
+    }
+    if length(xs) > 64 or length(ys) > 64 { fail("too many tiles") }
+    append(xs, h.cols)
+    append(ys, h.rows)
+    h.tile_x := xs
+    h.tile_y := ys
+    h.tile_log_x := log_x
+    h.tile_log_y := log_y
+    h.tile_learn := 0
+    h.tile_size := 0
+    if log_x + log_y > 0 {
+        h.tile_learn := plain(log_x + log_y)
+        h.tile_size := plain(2) + 1
+        if h.tile_learn >= (length(xs) - 1) * (length(ys) - 1) { fail("a damaged picture") }
+    }
+    return none
+}
+
+alloc PART_BITS := [8, 6, 6, 6, 6, 3, 0, 0]
+alloc PART_MOST := [255, 63, 63, 63, 63, 7, 0, 0]
+proc read_parts(h, before) {     # segmentation_params
+    h.parts := plain(1) == 1
+    h.part_map := false
+    h.part_guess := false
+    h.part_on := list_repeat(false, 64)
+    h.part_data := list_repeat(0, 64)
+    if h.parts {
+        alloc data := true
+        if h.primary == 7 { h.part_map := true } else {
+            h.part_map := plain(1) == 1
+            if h.part_map { h.part_guess := plain(1) == 1 }
+            data := plain(1) == 1
+        }
+        if data {
+            for i in 0..64 {
+                alloc j := i & 7
+                if plain(1) == 0 { continue }
+                h.part_on[i] := true
+                alloc v := j < 5 ? plain_signed(1 + PART_BITS[j]) : plain(PART_BITS[j])
+                alloc most := PART_MOST[j]
+                h.part_data[i] := v > most ? most : (v < -most ? -most : v)
+            }
+        } elif before != false {
+            h.part_on := before.part_on
+            h.part_data := before.part_data
+        }
+    }
+    h.parts_first := false       # the part is said before the block says whether it has numbers
+    h.last_part := 0
+    for i in 0..64 {
+        if h.part_on[i] {
+            h.last_part := i >> 3
+            if i & 7 >= 5 { h.parts_first := true }
+        }
+    }
+    return none
+}
+
+# get_qindex without the steps of blocks
+proc step_of(h, part, base) {
+    if h.parts and h.part_on[part * 8] {
+        alloc v := base + h.part_data[part * 8]
+        return v < 0 ? 0 : (v > 255 ? 255 : v)
+    }
+    return base
+}
+
+proc read_edges(h, before) {     # loop_filter_params
+    h.edge := [0, 0, 0, 0]
+    h.edge_refs := [1, 0, 0, 0, -1, 0, -1, -1]
+    h.edge_modes := [0, 0]
+    h.edge_sharp := 0
+    h.edge_vary := true
+    if h.lossless or h.intrabc { return none }
+    if before != false {
+        h.edge_refs := before.edge_refs[:]
+        h.edge_modes := before.edge_modes[:]
+    }
+    h.edge[0] := plain(6)
+    h.edge[1] := plain(6)
+    if PLANES > 1 and h.edge[0] + h.edge[1] > 0 {
+        h.edge[2] := plain(6)
+        h.edge[3] := plain(6)
+    }
+    h.edge_sharp := plain(3)
+    h.edge_vary := plain(1) == 1
+    if h.edge_vary and plain(1) == 1 {
+        for i in 0..8 { if plain(1) == 1 { h.edge_refs[i] := plain_signed(7) } }
+        for i in 0..2 { if plain(1) == 1 { h.edge_modes[i] := plain_signed(7) } }
+    }
+    return none
+}
+
+proc read_cdef_head(h) {              # cdef_params
+    h.cdef := false
+    h.cdef_bits := 0
+    h.cdef_damp := 3
+    h.cdef_y := [0]
+    h.cdef_uv := [0]
+    if h.lossless or h.intrabc or not film.cdef { return none }
+    h.cdef := true
+    h.cdef_damp := plain(2) + 3
+    h.cdef_bits := plain(2)
+    h.cdef_y := []
+    h.cdef_uv := []
+    for i in 0..1 << h.cdef_bits {
+        append(h.cdef_y, plain(6))
+        append(h.cdef_uv, PLANES > 1 ? plain(6) : 0)
+    }
+    return none
+}
+
+proc read_restore(h) {           # lr_params
+    h.restore := [0, 0, 0]       # 0: nothing, 1: Wiener, 2: guided, 3: each part says so itself
+    h.restore_size := [64, 64, 64]
+    h.restores := false
+    if h.all_lossless or h.intrabc or not film.restore { return none }
+    alloc colour := false
+    for i in 0..PLANES {
+        h.restore[i] := [0, 3, 1, 2][plain(2)]
+        if h.restore[i] > 0 {
+            h.restores := true
+            if i > 0 { colour := true }
+        }
+    }
+    if h.restores {
+        alloc shift := plain(1)
+        if film.big { shift += 1 } elif shift == 1 { shift += plain(1) }
+        alloc size := 64 << shift
+        alloc less := SSX == 1 and SSY == 1 and colour ? plain(1) : 0
+        h.restore_size := [size, size >> less, size >> less]
+    }
+    return none
+}
+
+proc read_skip_mode(h) {         # skip_mode_params
+    h.skip_mode := false
+    h.skip_refs := [0, 0]
+    if h.intra or not h.select or not film.ordered { return none }
+    alloc before := -1
+    alloc after := -1
+    alloc hints := [slots[r].hint for r in h.refs]
+    for i in 0..7 {
+        alloc d := later(hints[i], h.hint)
+        if d < 0 { if before < 0 or later(hints[i], hints[before]) > 0 { before := i } } elif d > 0 { if after < 0 or later(hints[i], hints[after]) < 0 { after := i } }
+    }
+    if before < 0 { return none }
+    if after < 0 {
+        for i in 0..7 { if later(hints[i], hints[before]) < 0 and (after < 0 or later(hints[i], hints[after]) > 0) { after := i } }
+        if after < 0 { return none }
+    }
+    h.skip_refs := before < after ? [before + 1, after + 1] : [after + 1, before + 1]
+    h.skip_mode := plain(1) == 1
+    return none
+}
+
+alloc STILL := [0, 0, 1 << 16, 0, 0, 1 << 16]
+proc read_motion(h, before) {    # global_motion_params
+    h.moves := [0, 0, 0, 0, 0, 0, 0, 0]
+    h.move := [STILL[:] for i in 0..8]
+    if h.intra { return none }
+    for r in 1..8 {
+        if plain(1) == 0 { continue }
+        alloc kind := plain(1) == 1 ? ROTZOOM : (plain(1) == 1 ? TRANSLATION : AFFINE)
+        h.moves[r] := kind
+        alloc m := h.move[r]
+        alloc old := before == false ? STILL : before.move[r]
+        if kind >= ROTZOOM {
+            m[2] := one_move(h, kind, old, 2)
+            m[3] := one_move(h, kind, old, 3)
+            if kind == AFFINE {
+                m[4] := one_move(h, kind, old, 4)
+                m[5] := one_move(h, kind, old, 5)
+            } else {
+                m[4] := 0 - m[3]
+                m[5] := m[2]
+            }
+        }
+        m[0] := one_move(h, kind, old, 0)
+        m[1] := one_move(h, kind, old, 1)
+    }
+    return none
+}
+proc one_move(h, kind, old, i) { # read_global_param
+    alloc wide := 12
+    alloc fine := 15
+    if i < 2 {
+        wide := kind == TRANSLATION ? (h.precise ? 9 : 8) : 12
+        fine := kind == TRANSLATION ? (h.precise ? 3 : 2) : 6
+    }
+    alloc by := 16 - fine
+    alloc middle := i % 3 == 2
+    return (near_plain(-(1 << wide), (1 << wide) + 1, (old[i] >> by) - (middle ? 1 << fine : 0)) << by) + (middle ? 1 << 16 : 0)
+}
+
+proc read_grain(h) {             # film_grain_params
+    h.grain := false
+    if not film.grain or not h.shown and not h.showable { return none }
+    if plain(1) == 0 { return none }
+    alloc seed := plain(16)
+    if h.kind == 1 and plain(1) == 0 {
+        alloc r := slots[plain(3)]
+        if r == false { fail("a picture that it needs is missing") }
+        if r.grain != false { h.grain := {**r.grain, seed: seed} }
+        return none
+    }
+    alloc g := {seed: seed}
+    g.y := [[plain(8), plain(8)] for i in 0..plain(4)]
+    g.from_y := not film.mono and plain(1) == 1
+    g.u := []
+    g.v := []
+    if not (film.mono or g.from_y or SSX == 1 and SSY == 1 and length(g.y) == 0) {
+        g.u := [[plain(8), plain(8)] for i in 0..plain(4)]
+        g.v := [[plain(8), plain(8)] for i in 0..plain(4)]
+    }
+    if length(g.y) > 14 or length(g.u) > 10 or length(g.v) > 10 { fail("a damaged picture") }
+    g.scale := plain(2) + 8
+    g.lag := plain(2)
+    alloc n := 2 * g.lag * (g.lag + 1)
+    alloc nc := length(g.y) > 0 ? n + 1 : n
+    g.ar_y := length(g.y) > 0 ? [plain(8) - 128 for i in 0..n] : []
+    g.ar_u := g.from_y or length(g.u) > 0 ? [plain(8) - 128 for i in 0..nc] : []
+    g.ar_v := g.from_y or length(g.v) > 0 ? [plain(8) - 128 for i in 0..nc] : []
+    g.ar_shift := plain(2) + 6
+    g.shift := plain(2)
+    g.mix_u := length(g.u) > 0 ? [plain(8), plain(8), plain(9)] : [0, 0, 0]
+    g.mix_v := length(g.v) > 0 ? [plain(8), plain(8), plain(9)] : [0, 0, 0]
+    g.overlap := plain(1) == 1
+    g.limited := plain(1) == 1
+    h.grain := g
+    return none
+}
+
+# The head of a picture. temporal and spatial say which layer it belongs to.
+proc read_head(temporal, spatial) {      # uncompressed_header
+    alloc h := {again: -1, kind: 0, intra: true, shown: true, showable: false, robust: true, id: 0, grain: false, refresh: 255, refs: [], precise: false, ref_mvs: false, intrabc: false}
+    if not film.reduced {
+        if plain(1) == 1 {
+            h.again := plain(3)
+            if film.model and not film.equal { plain(film.time_bits) }
+            if film.ids { plain(film.id_bits) }
+            return h
+        }
+        h.kind := plain(2)               # 0: key, 1: usual, 2: only guessed from itself, 3: switch
+        h.intra := h.kind & 1 == 0
+        h.shown := plain(1) == 1
+        if h.shown and film.model and not film.equal { plain(film.time_bits) }
+        h.showable := h.shown ? h.kind != 0 : plain(1) == 1
+        h.robust := h.kind == 3 or h.kind == 0 and h.shown or plain(1) == 1
+    }
+    alloc afresh := h.kind == 0 and h.shown
+    if afresh { for s in slots { if s != false { s.valid := false s.hint := 0 } } }
+    h.frozen := plain(1) == 1            # the chances stay as they are
+    h.screen := film.screen == 2 ? plain(1) == 1 : film.screen == 1
+    h.whole := h.screen and (film.whole == 2 ? plain(1) == 1 : film.whole == 1)     # vectors go in whole samples
+    if h.intra { h.whole := true }
+    if film.ids {
+        h.id := plain(film.id_bits)
+        alloc far := 1 << film.id_delta
+        for s in slots {
+            if s == false { continue }
+            if h.id > far ? s.id > h.id or s.id < h.id - far : s.id > h.id and s.id < (1 << film.id_bits) + h.id - far { s.valid := false }
+        }
+    }
+    h.other_size := h.kind == 3 or not film.reduced and plain(1) == 1
+    h.hint := plain(film.hint_bits)
+    h.primary := h.intra or h.robust ? 7 : plain(3)      # whose chances it begins with
+    if film.model and plain(1) == 1 {
+        for i in 0..length(film.points) {
+            if not film.point_model[i] { continue }
+            alloc p := film.points[i]
+            if p == 0 or p >> temporal & 1 == 1 and p >> spatial + 8 & 1 == 1 { plain(film.model_time) }
+        }
+    }
+    if h.kind != 3 and not afresh { h.refresh := plain(8) }
+    if (not h.intra or h.refresh != 255) and h.robust and film.ordered {
+        for i in 0..8 {
+            alloc hint := plain(film.hint_bits)
+            if slots[i] == false or slots[i].hint != hint { slots[i] := grey_slot(hint) }
+        }
+    }
+    if h.intra {
+        read_size(h)
+        h.intrabc := h.screen and h.up_w == h.w and plain(1) == 1
+    } else {
+        alloc short := film.ordered and plain(1) == 1
+        if short {
+            alloc last := plain(3)
+            h.refs := find_refs(h, last, plain(3))
+        }
+        for i in 0..7 {
+            if not short { append(h.refs, plain(3)) }
+            if film.ids { plain(film.id_delta) }
+        }
+        for r in h.refs { if slots[r] == false { fail("a picture that it needs is missing") } }
+        alloc found := false
+        if h.other_size and not h.robust {               # frame_size_with_refs
+            for i in 0..7 {
+                if plain(1) == 0 { continue }
+                alloc s := slots[h.refs[i]]
+                h.up_w := s.up_w
+                h.h := s.h
+                h.show_w := s.show_w
+                h.show_h := s.show_h
+                read_superres(h)
+                found := true
+                break
+            }
+        }
+        if not found { read_size(h) }
+        h.precise := not h.whole and plain(1) == 1
+        h.interp := plain(1) == 1 ? 4 : plain(2)
+        h.motions := plain(1) == 1
+        h.ref_mvs := not h.robust and film.ref_mvs and plain(1) == 1
+    }
+    if h.up_w * h.h > LARGEST { fail(f"a picture of {h.up_w} x {h.h}") }
+    h.learned := not film.reduced and not h.frozen and plain(1) == 0       # the chances at its end are kept
+    alloc before := false
+    if h.primary != 7 {
+        before := slots[h.refs[h.primary]]
+        if before == false { fail("a picture that it needs is missing") }
+    }
+    h.before := before
+    read_tiles(h)
+    h.base := plain(8)                   # quantization_params
+    h.dc_y := one_step()
+    h.dc_u := 0
+    h.ac_u := 0
+    h.dc_v := 0
+    h.ac_v := 0
+    if PLANES > 1 {
+        alloc apart := film.separate and plain(1) == 1
+        h.dc_u := one_step()
+        h.ac_u := one_step()
+        h.dc_v := apart ? one_step() : h.dc_u
+        h.ac_v := apart ? one_step() : h.ac_u
+    }
+    h.weights := [15, 15, 15]
+    if plain(1) == 1 {
+        alloc y := plain(4)
+        alloc u := plain(4)
+        h.weights := [y, u, film.separate ? plain(4) : u]
+    }
+    read_parts(h, before)
+    h.steps := h.base > 0 and plain(1) == 1              # delta_q_params: squares can change the steps of the numbers
+    h.steps_by := h.steps ? plain(2) : 0
+    h.edge_steps := h.steps and not h.intrabc and plain(1) == 1
+    h.edge_steps_by := h.edge_steps ? plain(2) : 0
+    h.edge_steps_many := h.edge_steps and plain(1) == 1
+    h.exact := []                        # parts of the picture whose samples are written exactly
+    h.lossless := true
+    for i in 0..8 {
+        alloc exact := step_of(h, i, h.base) == 0 and h.dc_y == 0 and h.dc_u == 0 and h.ac_u == 0 and h.dc_v == 0 and h.ac_v == 0
+        append(h.exact, exact)
+        if not exact { h.lossless := false }
+    }
+    h.all_lossless := h.lossless and h.w == h.up_w
+    read_edges(h, before)
+    read_cdef_head(h)
+    read_restore(h)
+    h.tx_select := not h.lossless and plain(1) == 1
+    h.select := not h.intra and plain(1) == 1            # blocks can be guessed from two pictures
+    read_skip_mode(h)
+    h.warps := not h.intra and not h.robust and film.warped and plain(1) == 1
+    h.few_tx := plain(1) == 1
+    read_motion(h, before)
+    read_grain(h)
+    return h
+}
