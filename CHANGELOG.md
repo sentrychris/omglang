@@ -8,6 +8,9 @@ larger changes are listed; the pull requests have the rest.
 
 - OMG OS: the computer goes to sleep also when a program has an alarm that
   rings all the time. Before, that could be refused after five seconds.
+- The file manager: a disk that is chosen with the arrow keys stays chosen
+  when something is plugged in, and two seconds after the start. On Windows,
+  closing a window whose helper is just ending is no error any more.
 
 ## 0.2.0 (2026-12-26)
 
