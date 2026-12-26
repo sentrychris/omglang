@@ -150,7 +150,7 @@ Where the expected answers come from:
 | `rolling.script`, `pages/js/rolling.html` | the same user with a wheel, keys and the bars of boxes that scroll in boxes that scroll | Chromium, with the same steps; by hand for the bars, which look different on each system |
 | `sending.script`, `pages/js/sending.html` | a user who fills in a form, forgets a field, clicks labels, presses Enter, and chooses files | Chromium, with the same steps; by hand for the files |
 | `login.script` | a user whom servers ask for a name and a password: wrong ones, right ones, none, another window, going elsewhere; what the server heard | by hand |
-| `pointing.script`, `pages/js/pointing.html` | the mouse over a menu that opens, buttons, a field, a slider that catches it: which rules hold, and what the page hears | Chromium, with the same steps |
+| `pointing.script`, `pages/js/pointing.html` | the mouse over a menu that opens, buttons, a field, a slider that catches it. F8 asks for the events since the last report | Chromium on Linux, with the same steps. Chrome on Windows sends `contextmenu` after `auxclick` |
 | `trouble.script`, `pages/js/trouble.html` | a user who goes elsewhere, types and closes windows while files come, and pages that want more than they may have | by hand; each step is a mistake that a review has found |
 | `bookmarks.sh`, `bookmarks.script`, `pages/bookmarks.html` | bookmarks, and a file with them as other browsers write it | by hand |
 
