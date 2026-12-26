@@ -37,6 +37,8 @@ General rules for all of them:
 | `tools/lib/inflate.omg`, `deflate.omg` | unpack and pack gzip and zlib, as a whole or a piece at a time |
 | `tools/lib/brotli.omg` | unpacks Brotli, for web pages ("br") and WOFF2 fonts. Its dictionary, `brotli_words.omg`, is made by `make_brotli_words.omg` and adds 120 KB to a program |
 | `tools/lib/archives.omg` | whole archives for programs with a window. Under it `packed.omg` (unpacks gzip, bzip2, xz and Zstandard: `gz.omg`, `bz2.omg`, `xz.omg`, `zstd.omg`), `tar.omg`, `zip.omg`, and `place.omg`, which keeps what comes out inside one directory |
+| `tools/lib/lzo.omg` | unpacks LZO1X, which btrfs has |
+| `tools/lib/aes.omg`, `xts.omg`, `cbc.omg`, `argon2.omg`, `pbkdf2.omg`, `sha256.omg` | what encrypted disks need. For files and passwords of our own use `std/crypto` and `tools/lib/crypt.omg` |
 | `tools/lib/charset.omg` | about 60 character sets to Unicode and back, a piece at a time. `charset_tables.omg` is made by `make_charsets.omg` |
 | `tools/lib/kinds.omg` | what a file is by its bytes: words for people, and a mime type |
 | `tools/lib/own.omg` | how a program starts itself once more, for a second process that does the long or risky part |
@@ -610,6 +612,10 @@ computer that you work on: on any system but OMG OS both refuse.
 be a lie: check every number before it is used, and end with a `panic` that begins
 with `damaged:`. Never give zeros for contents that cannot be read. Suite:
 `foreign`, which works without OMG OS; `tests/foreign/make.sh` makes its disks.
+`open.omg` finds what is inside of what (LUKS, LVM, BitLocker) and asks for a key,
+which must never be stored, logged, or put into arguments. Change a format
+only with a disk of the real system beside it, and say in the README what was tried
+and what was not.
 
 Updates are `tools/os/update/` (ADR 12). What chooses between the two systems of
 a disk is written twice, `build_chooser` in `build_os.omg` for a BIOS and
@@ -621,7 +627,7 @@ are links into `/system/now`, which `fs_child` in `kernel/fs.omg` resolves.
 Encrypted disks are `tools/os/crypt/` and `tools/os/unlock/` (ADR 15, which says
 what was checked and that nobody outside reviewed it: keep that true). The kernel
 only has AES and knows keys, `kernel/crypt.omg`; the header, passwords and the
-screen are programs. AES-XTS exists twice, `tools/lib/xts.omg` for programs and
+screen are programs. AES exists twice, `tools/lib/aes.omg` (with `xts.omg` and `cbc.omg`) for programs and
 `kernel/aes.omg`, and `tests/os.sh` compares them. The format is LUKS2, so try a
 change to `luks.omg` with `cryptsetup` (`apt-get install cryptsetup-bin`), in both
 directions. `unlock.omg` runs before there is a system: it may use only what is on

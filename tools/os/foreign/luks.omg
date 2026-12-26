@@ -1,0 +1,257 @@
+;;;omg
+
+# tools/os/foreign/luks.omg
+#
+# Disks that Linux has encrypted, for reading: LUKS1 and LUKS2, as cryptsetup and the
+# installers of Ubuntu, Debian and Fedora make them. ../crypt/luks.omg has those of OMG OS, which
+# it writes as well and which are of one kind; here is what others have made in all the years.
+#
+#     alloc v := luks.look(d)                  # what is written in front of the files
+#     alloc r := luks.unlock(v, password)      # a disk.Disk, or a sentence why not
+#
+# The files are encrypted with a key that never changes. For each password it is there once more,
+# encrypted with what a slow calculation makes of the password, and spread over 4000 times its
+# size. LUKS2 says all that in a text (JSON), LUKS1 in a table.
+#
+# From "LUKS1 On-Disk Format Specification" and "LUKS2 On-Disk Format Specification".
+
+import "../../lib/aes.omg" as aes
+import "../../lib/argon2.omg" as argon2
+import "../../lib/cbc.omg" as cbc
+import "../../lib/pbkdf2.omg" as pbkdf2
+import "../../lib/xts.omg" as xts
+import "../crypt/luks.omg" as ours
+import "disk.omg" as disk
+import "std/bytes" as bytes
+import "std/json" as json
+import "std/str" as str
+
+alloc damaged := disk.damaged
+alloc MAGIC := to_bytes([0x4C, 0x55, 0x4B, 0x53, 0xBA, 0xBE])       # "LUKS" and two more
+alloc IN_USE := 0x00AC71F3              # a password of LUKS1
+alloc STRIPES := 4000
+# What a password may cost to try, all places for one together, or a disk could keep us busy for
+# days: passes times KiB of Argon2, and turns of PBKDF2 for each 32 bytes.
+alloc LIMITS := {work: 100_663_296, turns: 200_000_000}
+alloc WRONG := "That is not its password."
+
+proc is_at(d) {
+    if d.size < 65536 { return false }
+    alloc b := d.read(0, 8)
+    return b[:6] == MAGIC and b[6] == 0 and b[7] in [1, 2] or ours.is_at(d, 0)
+}
+
+proc _text(b, at, n) {
+    alloc end := at
+    loop end < at + n and b[end] != 0 { end += 1 }
+    try { return bytes_to_string(b[at:end]) } except e { damaged("what is written about the encryption") }
+}
+
+# {disk, version, name, notes, first, sector, size, cipher, slots, digest}. A slot is a place for
+# a password: {nr, kdf, cipher, size, wrap, at, stripes, hash}. There the key of the files has
+# `size` bytes and the one around it `wrap`; kdf is {type, salt, ...} as in LUKS2.
+proc look(d) {
+    alloc b := d.read(0, 592)
+    if b[:6] == MAGIC and b[7] == 1 { return _first(d, b) }
+    alloc copy := proc(place, magic) { try { return ours._copy(d, 0, place, magic) } except e { return none } }
+    # The second copy lies where the first one ends, and that says how long it is. If it does not,
+    # there are nine places where it can be.
+    alloc h := copy(0, ours.MAGIC)
+    for place in h != none ? [h.size] : [ours.COPY << i for i in 0..9] {
+        alloc one := copy(place, ours.MAGIC_2)
+        if one != none and (h == none or one.number > h.number) { h := one }
+    }
+    if h == none { damaged("what is written about the encryption") }
+    alloc name := ""
+    try { name := _text(d.read(0, 128), 24, 48) } except e { }
+    return _second(d, h, name)
+}
+
+proc _first(d, b) {
+    alloc be := disk.be32
+    alloc hash := _text(b, 72, 32)
+    alloc cipher := _text(b, 8, 32) + "-" + _text(b, 40, 32)
+    alloc n := be(b, 108)
+    alloc v := {disk: d, version: 1, name: "", notes: [], first: be(b, 104) * 512, sector: 512, size: n, cipher: cipher, slots: [],
+        digest: {hash: hash, salt: b[132:164], turns: be(b, 164), mark: b[112:132]}}
+    for i in 0..8 {
+        alloc at := 208 + i * 48
+        if be(b, at) != IN_USE { continue }
+        append(v.slots, {nr: i, kdf: {type: "pbkdf2", hash: hash, iterations: be(b, at + 4), salt: b[at + 8:at + 40]},
+            cipher: cipher, size: n, wrap: n, at: be(b, at + 40) * 512, stripes: be(b, at + 44), hash: hash})
+    }
+    return v
+}
+
+proc _second(d, h, name) {
+    alloc text := none
+    try {
+        text := json.parse(h.text)
+        ours._look_at(text)
+    } except e { damaged("what is written about the encryption") }
+    if length(text.segments) != 1 or "requirements" in text.config {
+        panic("not supported: Linux is not ready with encrypting this disk, or does it in a way that is not known here")
+    }
+    alloc id := dict_keys(text.segments)[0]
+    alloc part := text.segments[id]
+    if part.type != "crypt" { panic("not supported: this disk is encrypted in a way that is not known here") }
+    alloc v := {disk: d, version: 2, name: name, notes: [], first: 0, sector: 512, size: 0, cipher: "", slots: [], digest: none}
+    try {
+        v.first := ours._number(part.offset)
+        v.sector := part.sector_size
+        v.cipher := part.encryption
+        if ours._number(part.iv_tweak) != 0 { panic("") }
+        # A digest is for the key of the files if it is for this part.
+        for nr, g in text.digests {
+            if g.type != "pbkdf2" or not (id in g.segments) { continue }
+            v.digest := {hash: g.hash, salt: bytes.base64_decode(g.salt), turns: g.iterations, mark: bytes.base64_decode(g.digest)}
+            for k in g.keyslots {
+                if not (k in text.keyslots) or text.keyslots[k].type != "luks2" { continue }
+                alloc s := text.keyslots[k]
+                append(v.slots, {nr: int(k), kdf: {**s.kdf, salt: bytes.base64_decode(s.kdf.salt)}, cipher: s.area.encryption, size: s.key_size, wrap: s.area.key_size,
+                    at: ours._number(s.area.offset), stripes: s.af.stripes, hash: s.af.hash})
+                v.size := s.key_size
+            }
+        }
+    } except e { damaged("what is written about the encryption") }
+    if v.digest == none { panic("not supported: this disk is encrypted in a way that is not known here") }
+    return v
+}
+
+# --- opening it ----------------------------------------------------------------------------
+
+proc _is_number(v) { return type_of(v) == ours.INT and v > 0 }
+
+# AES with XTS is what everybody has made since 2013, and CBC what was usual before. For each the
+# sizes of a key.
+alloc CIPHERS := {"aes-xts-plain64": [32, 64], "aes-xts-plain": [32, 64], "aes-cbc-essiv:sha256": [16, 32], "aes-cbc-plain64": [16, 32], "aes-cbc-plain": [16, 32]}
+
+proc _must_be_known(name, size, sector) {
+    if not (name in CIPHERS) or not (size in CIPHERS[name]) or sector != 512 and (sector != 4096 or name != "aes-xts-plain64") {
+        panic(f"not supported: this disk is encrypted with {name}, {size * 8} bits, {sector} bytes at once")
+    }
+    return none
+}
+
+# A proc(b, n, first) that decrypts n bytes which begin with sector `first`. The number of a
+# sector has 32 bits in "plain", and begins again after 2 TiB.
+proc _cipher(name, key, sector) {
+    _must_be_known(name, length(key), sector)
+    alloc [mode, start] := str.split(name, "-")[1:]
+    alloc last := start == "plain" ? (1 << 32) - 1 : -1
+    if mode == "xts" {
+        alloc k := xts.key(key)
+        if sector != 512 { k := xts.large(k) }
+        return proc(b, n, first) {
+            if first & last == first and (first + n // 512 - 1) & last == first + n // 512 - 1 { return xts.open(k, b, 0, n, first) }
+            for i in 0..n // 512 { xts.open(k, b, i * 512, 512, (first + i) & last) }
+            return none
+        }
+    }
+    alloc k := aes.key(key, 0, length(key))
+    alloc other := start == "essiv:sha256" ? aes.key(pbkdf2.hash("sha256", key), 0, 32).there : none
+    return proc(b, n, first) {
+        for i in 0..n // 512 {
+            alloc nr := (first + i) & last
+            alloc words := [nr & 0xFFFFFFFF, nr >> 32, 0, 0]
+            if other != none { aes.block(other, words[0], words[1], 0, 0, true, words) }
+            cbc.open(k.back, b, i * 512, 512, words)
+        }
+        return none
+    }
+}
+
+# What `password` (a text) opens: a Disk, or a sentence why it does not.
+proc unlock(v, password) {
+    _must_be_known(v.cipher, v.size, v.sector)
+    if v.first <= 0 or v.first % 512 != 0 or v.first >= v.disk.size { damaged("where the files begin") }
+    alloc left := {**LIMITS}
+    alloc wrong := none
+    for s in v.slots {
+        alloc key := none
+        try { key := _try(v, s, string_bytes(password), left) } except e { wrong := e }
+        if key != none { return _plain(v, key) }
+    }
+    # Somebody whose password is right has to hear that something else is not.
+    if wrong != none { panic(disk.reason(wrong)) }
+    return WRONG
+}
+
+proc _try(v, s, password, left) {
+    _must_be_known(s.cipher, s.wrap, 512)
+    if not (s.hash in pbkdf2.HASHES) or not (v.digest.hash in pbkdf2.HASHES) { panic(f"not supported: a password that is kept with {s.hash}") }
+    if s.size != v.size or s.stripes != STRIPES { panic("not supported: a password that is kept in a way that is not known here") }
+    alloc n := s.size * STRIPES
+    if s.at <= 0 or s.at % 512 != 0 or s.at + n > v.disk.size { damaged("the place of a password") }
+    alloc b := v.disk.read(s.at, (n + 511) // 512 * 512)
+    alloc decrypt := _cipher(s.cipher, _hides(s, password, left), 512)
+    decrypt(b, length(b), 0)
+    alloc key := _merged(b, s.size, s.hash)
+    alloc g := v.digest
+    if not _is_number(g.turns) or length(g.mark) == 0 or length(g.mark) > 64 { damaged("the digest of the key") }
+    _spend(left, g.turns, length(g.mark), g.hash)
+    return ours._same(pbkdf2.derive(g.hash, key, g.salt, g.turns, length(g.mark)), g.mark) ? key : none
+}
+
+proc _spend(left, turns, size, hash) {
+    alloc all := turns * ((size + pbkdf2.HASHES[hash].size - 1) // pbkdf2.HASHES[hash].size)
+    if all > left.turns { panic("not supported: it would take too long to try this password") }
+    left.turns -= all
+    return none
+}
+
+# What the slow calculation makes of the password.
+proc _hides(s, password, left) {
+    alloc k := s.kdf
+    if k.type == "pbkdf2" {
+        if not ("hash" in k and "iterations" in k) or not _is_number(k.iterations) { damaged("how a password is kept") }
+        if not (k.hash in pbkdf2.HASHES) { panic(f"not supported: a password that is kept with {k.hash}") }
+        _spend(left, k.iterations, s.wrap, k.hash)
+        return pbkdf2.derive(k.hash, password, k.salt, k.iterations, s.wrap)
+    }
+    if not (k.type in ["argon2i", "argon2id"]) { panic("not supported: a password that is kept in a way that is not known here") }
+    for name in ["time", "memory", "cpus"] { if not (name in k) or not _is_number(k[name]) { damaged("how a password is kept") } }
+    if k.memory > 4_194_304 or k.time > 10_000 or k.cpus > 64 or k.memory < 8 * k.cpus or length(k.salt) < 8 { damaged("how a password is kept") }
+    # Our Argon2 takes twice as much memory as the one of Linux. A program that wants more than
+    # there is ends at once.
+    alloc has := ours.computer_memory()
+    alloc wants := k.memory * 2 + 65_536
+    if has > 0 and wants > has { panic(f"it takes {wants // 1024} MiB of memory to try a password of this disk, and this computer has {has // 1024}") }
+    if k.time * k.memory > left.work { panic("not supported: it would take too long to try this password") }
+    left.work -= k.time * k.memory
+    alloc make := k.type == "argon2i" ? argon2.i : argon2.id
+    return make(password, k.salt, k.time, k.memory, k.cpus, s.wrap)
+}
+
+# The key that is spread over `b`: STRIPES pieces of its size. After each, every byte is mixed
+# with the others of the same hash.
+proc _merged(b, size, hash) {
+    alloc each := pbkdf2.HASHES[hash].size
+    alloc d := bytes_repeat(0, size)
+    for i in 0..STRIPES - 1 {
+        d := bytes.xor(d, b[i * size:i * size + size])
+        alloc out := to_bytes([])
+        alloc k := 0
+        loop k * each < size {
+            alloc piece := d[k * each:k * each + each > size ? size : k * each + each]
+            out := out + pbkdf2.hash(hash, to_bytes([0, 0, 0, k]) + piece)[:length(piece)]
+            k += 1
+        }
+        d := out
+    }
+    return bytes.xor(d, b[(STRIPES - 1) * size:STRIPES * size])
+}
+
+# The files, as a disk. Whole pieces of `sector` bytes are encrypted, and numbered in 512 bytes.
+proc _plain(v, key) {
+    alloc decrypt := _cipher(v.cipher, key, v.sector)
+    alloc [d, first, each] := [v.disk, v.first, v.sector]
+    return disk.Disk(proc(at, n) {
+        alloc skip := at % each
+        alloc all := (skip + n + each - 1) // each * each
+        alloc b := d.raw(first + at - skip, all)
+        if length(b) != all { panic("the disk cannot be read") }
+        decrypt(b, all, (at - skip) // 512)
+        return skip == 0 and all == n ? b : b[skip:skip + n]
+    }, (d.size - first) // each * each)
+}

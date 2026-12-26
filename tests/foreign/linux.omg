@@ -1,0 +1,125 @@
+;;;omg
+
+# tests/foreign/linux.omg
+#
+# Encrypts a disk as Linux has done it over the years, for tests of tools/os/foreign/luks.omg.
+# cryptsetup opens what it makes, and tests/foreign.sh asks it where it is installed.
+#
+#   linux IMAGE OUT VERSION CIPHER KEY HASH KDF SECTOR PASSWORD...
+#
+# VERSION is 1 or 2, CIPHER as in "aes-xts-plain64", KEY its bytes, HASH "sha1", "sha256" or
+# "sha512", and KDF "pbkdf2", "argon2i" or "argon2id". It is made so that trying a password takes
+# no time, and everything that Linux takes from chance is always the same here.
+
+import "../../tools/lib/aes.omg" as aes
+import "../../tools/lib/argon2.omg" as argon2
+import "../../tools/lib/pbkdf2.omg" as pbkdf2
+import "../../tools/lib/xts.omg" as xts
+import "../../tools/os/crypt/luks.omg" as ours
+import "../../tools/os/foreign/disk.omg" as disk
+import "std/bytes" as bytes
+
+alloc STRIPES := 4000
+alloc ID := "3f1e0c52-6d0e-4d1b-9a51-0d2b7f6c8e11"
+
+proc be(n, size) { return to_bytes([(n >> (8 * (size - 1 - i))) & 255 for i in 0..size]) }
+proc put(b, at, what) { return bytes_copy(what, 0, b, at, length(what)) }
+proc text(s, n) { return string_bytes(s) + bytes_repeat(0, n - length(string_bytes(s))) }
+proc up(n, to) { return (n + to - 1) // to * to }
+
+# n bytes that look like chance.
+proc chance(what, n) {
+    alloc parts := []
+    for i in 0..(n + 63) // 64 { append(parts, pbkdf2.hash("sha512", string_bytes(f"{what} {i}"))) }
+    return disk.joined(parts)[:n]
+}
+
+# Encrypts b in place, which begins with sector number `first`.
+proc seal(cipher, key, sector, b, first) {
+    if cipher[:7] == "aes-xts" {
+        alloc k := xts.key(key)
+        return xts.seal(sector == 4096 ? xts.large(k) : k, b, 0, length(b), first)
+    }
+    alloc w := aes.key(key, 0, length(key)).there
+    alloc other := cipher == "aes-cbc-essiv:sha256" ? aes.key(pbkdf2.hash("sha256", key), 0, 32).there : none
+    alloc x := [0, 0, 0, 0]
+    for i in 0..length(b) // 16 {
+        if i % 32 == 0 {
+            x := [first + i // 32, 0, 0, 0]
+            if other != none { aes.block(other, x[0], 0, 0, 0, true, x) }
+        }
+        alloc v := [disk.u32(b, i * 16 + k * 4) ^ x[k] for k in 0..4]
+        aes.block(w, v[0], v[1], v[2], v[3], true, x)
+        for k in 0..16 { b[i * 16 + k] := (x[k >> 2] >> (8 * (k & 3))) & 255 }
+    }
+    return none
+}
+
+# The key, spread over STRIPES pieces.
+proc spread(key, hash, name) {
+    alloc n := length(key)
+    alloc each := length(pbkdf2.hash(hash, key))
+    alloc out := chance(name, n * (STRIPES - 1))
+    alloc d := bytes_repeat(0, n)
+    for i in 0..STRIPES - 1 {
+        d := bytes.xor(d, out[i * n:i * n + n])
+        alloc parts := [pbkdf2.hash(hash, be(k, 4) + d[k * each:n < k * each + each ? n : k * each + each]) for k in 0..(n + each - 1) // each]
+        parts[length(parts) - 1] := parts[length(parts) - 1][:n - (length(parts) - 1) * each]
+        d := disk.joined(parts)
+    }
+    return out + bytes.xor(d, key)
+}
+
+proc main(from, to, version, cipher, size, hash, kdf, sector, passwords) {
+    alloc plain := to_bytes(file_read(file_open(from, "rb")))
+    if length(plain) % 4096 != 0 { panic("the image has an odd size") }
+    alloc key := chance("the key of the files", size)
+    alloc salt := chance("the salt of the digest", 32)
+    alloc room := up(size * STRIPES, 4096)
+    alloc start := version == 1 ? 4096 : 32768              # of the places for passwords
+    alloc first := up(start + 8 * room, 1_048_576)
+    alloc image := bytes_repeat(0, first + length(plain))
+    put(image, first, plain)
+    alloc files := image[first:]
+    seal(cipher, key, sector, files, 0)
+    put(image, first, files)
+
+    alloc slots := []
+    for i, password in passwords {
+        alloc one := {salt: chance(f"salt {i}", 32), at: start + i * room, turns: 1000 + i}
+        alloc make := kdf == "argon2i" ? argon2.i : argon2.id
+        alloc hides := kdf == "pbkdf2" ? pbkdf2.derive(hash, string_bytes(password), one.salt, one.turns, size) : make(string_bytes(password), one.salt, 4, 64, 1, size)
+        alloc b := spread(key, hash, f"place {i}")
+        b := b + bytes_repeat(0, up(length(b), 512) - length(b))
+        seal(cipher, hides, 512, b, 0)
+        put(image, one.at, b)
+        append(slots, one)
+    }
+    if version == 1 {
+        alloc dash := str_find(cipher, "-")
+        put(image, 0, disk.joined([to_bytes([*ours.MAGIC, 0, 1]), text(cipher[:dash], 32), text(cipher[dash + 1:], 32), text(hash, 32), be(first // 512, 4), be(size, 4),
+            pbkdf2.derive(hash, key, salt, 1000, 20), salt, be(1000, 4), text(ID, 40)]))
+        for i in 0..8 {
+            alloc has := i < length(slots)
+            put(image, 208 + i * 48, be(has ? 0x00AC71F3 : 0xDEAD, 4) + be(has ? slots[i].turns : 0, 4) + (has ? slots[i].salt : bytes_repeat(0, 32)) + be((start + i * room) // 512, 4) + be(STRIPES, 4))
+        }
+    } else {
+        alloc text := {keyslots: {}, tokens: {}, segments: {}, digests: {}, config: {json_size: "12288", keyslots_size: f"{first - start}"}}
+        for i, one in slots {
+            alloc how := {type: kdf, salt: bytes.base64_encode(one.salt)}
+            if kdf == "pbkdf2" { how := {**how, hash: hash, iterations: one.turns} } else { how := {**how, time: 4, memory: 64, cpus: 1} }
+            text.keyslots[f"{i}"] := {type: "luks2", key_size: size, af: {type: "luks1", stripes: STRIPES, hash: hash},
+                area: {type: "raw", offset: f"{one.at}", size: f"{room}", encryption: cipher, key_size: size}, kdf: how}
+        }
+        text.segments["0"] := {type: "crypt", offset: f"{first}", size: "dynamic", iv_tweak: "0", encryption: cipher, sector_size: sector}
+        text.digests["0"] := {type: "pbkdf2", keyslots: [f"{i}" for i in 0..length(slots)], segments: ["0"], hash: hash, iterations: 1000, salt: bytes.base64_encode(salt),
+            digest: bytes.base64_encode(pbkdf2.derive(hash, key, salt, 1000, 32))}
+        ours._write({number: 0, uuid: ID, size: ours.COPY, text: text, second: false, hurt: false, at: 0, disk: {
+            read: proc(at, n) { return image[at:at + n] }, write: proc(at, b) { return put(image, at, b) }}})
+    }
+    alloc h := file_open(to, "wb")
+    file_write(h, image)
+    return file_close(h)
+}
+
+main(args[1], args[2], int(args[3]), args[4], int(args[5]), args[6], args[7], int(args[8]), args[9:])

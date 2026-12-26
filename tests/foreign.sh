@@ -1,8 +1,10 @@
 #!/bin/bash
-# Disks of Linux (ext4, ext3, ext2) and Windows (NTFS), which tools/os/foreign reads.
+# Disks of Linux (ext4, ext3, ext2, btrfs) and Windows (NTFS, FAT, exFAT, BitLocker), which
+# tools/os/foreign reads.
 #
-# The disks in tests/foreign/disks were made by the real Linux and by ntfs-3g, with
-# tests/foreign/make.sh, and the lists beside them are what those say is on them. Where
+# The disks in tests/foreign/disks were made by the real Linux, ntfs-3g, exfat-fuse and mtools, with
+# tests/foreign/make.sh, and the lists beside them are what those say is on them. BitLocker is
+# put around some of them by tests/foreign/lock.omg. Where
 # there is a root and FUSE, omg-mount shows them as ordinary files to the real Linux as well.
 
 set -u
@@ -18,7 +20,7 @@ mkdir -p "$FG_W"
 FG_DISKS=$PWD/tests/foreign/disks
 
 assert_eq "omg --check finds nothing wrong with them" "" "$("$OMG_NATIVE" --check tools/os/foreign/mount.omg 2>&1)"
-for fg_pair in "tests/foreign/foreign_test.omg test" "tools/os/foreign/mount.omg omg-mount"; do
+for fg_pair in "tests/foreign/foreign_test.omg test" "tests/foreign/lock.omg lock" "tests/foreign/linux.omg linux" "tools/os/foreign/mount.omg omg-mount"; do
     read -r fg_file fg_name <<< "$fg_pair"
     if build_for_test "$fg_file" "$FG_W/$fg_name" > /dev/null 2>&1; then
         pass "$fg_file builds"
@@ -34,23 +36,55 @@ fg_what() {
         ext2) echo "an ext2 with lists of blocks" ;;
         crash) echo "an ext4 after a crash, with changes that are only in its journal" ;;
         clusters) echo "the same with checksums, and with clusters of blocks" ;;
+        btrfs) echo "a btrfs with subvolumes, a snapshot and packed files" ;;
+        btrfs-old) echo "a btrfs with everything twice, small nodes and other sums" ;;
         ntfs) echo "an NTFS" ;;
         asleep) echo "an NTFS with clusters of 512 bytes, whose Windows is asleep" ;;
+        fat12) echo "a floppy disk with FAT12" ;;
+        fat16) echo "a FAT16" ;;
+        fat32) echo "a FAT32" ;;
+        exfat) echo "an exFAT" ;;
+        exfat-4k) echo "an exFAT on a disk with sectors of 4096 bytes" ;;
     esac
 }
-for fg_name in ext4 inline ext2 crash clusters ntfs asleep; do
+FG_ALL="ext4 inline ext2 crash clusters btrfs btrfs-old ntfs asleep fat12 fat16 fat32 exfat exfat-4k"
+for fg_name in $FG_ALL; do
     gzip -dc "$FG_DISKS/$fg_name.img.gz" > "$FG_W/$fg_name.img"
-    "$FG_W/test" list "$FG_W/$fg_name.img" 2>&1 | tr -d '\r' > "$FG_W/$fg_name.got"
+    "$FG_W/test" list "$FG_W/$fg_name.img" 2>&1 | tr -d '\r' > "$FG_W/$fg_name.got" &
+done
+wait
+for fg_name in $FG_ALL; do
     assert_eq "$(fg_what "$fg_name"): every file is the same" "" "$(diff "$FG_DISKS/$fg_name.txt" "$FG_W/$fg_name.got" 2>&1 | head -8)"
 done
+for fg_name in $FG_ALL; do "$FG_W/test" short "$FG_W/$fg_name.img" 2>&1 | tr -d '\r' > "$FG_W/$fg_name.short" & done
+wait
+assert_eq "and still is when next to nothing of a disk is remembered" "" \
+    "$(for n in $FG_ALL; do diff -q "$FG_W/$n.got" "$FG_W/$n.short" > /dev/null || echo "$n"; done)"
 assert_eq "it says when Windows is only asleep" "1" "$("$FG_W/test" notes "$FG_W/asleep.img" 2>&1 | grep -c '^Windows is only asleep')"
-assert_eq "and nothing when all is well" "" "$(for n in ext4 inline ext2 crash clusters ntfs; do "$FG_W/test" notes "$FG_W/$n.img" 2>&1; done)"
+assert_eq "and nothing when all is well" "" "$(for n in ${FG_ALL/asleep/}; do "$FG_W/test" notes "$FG_W/$n.img" 2>&1; done)"
 
 assert_eq "what is wrong or strange on an ext2" "short: this is no file
 a: this is no file
 pipe: this is no file
 dev: this is no file" "$("$FG_W/test" linux "$FG_W/ext2.img" "$FG_W/harm.img" 2>&1 | tr -d '\r')"
 assert_eq "it says when a part of the journal is wrong" "1" "$("$FG_W/test" journal "$FG_W/clusters.img" 2>&1 | grep -c 'Its latest changes may be missing')"
+assert_eq "what is wrong or strange on a btrfs" "copies: 2, true
+one is wrong: true
+both are: damaged: file N: its sum is wrong
+the other one is: true
+places that cannot be read: true, the disk cannot be read
+the top of the trees: true
+an old one: damaged: a part of one of its trees
+as it is: nothing
+something new: not supported: this btrfs has something new in it that is not known here (0x10000000000)
+a new kind of sums: not supported: this btrfs has sums of a kind that is not known here
+after a crash: Linux was not shut down. What programs have saved in the last half minute before that may be missing here.
+two disks: This is one of 2 disks of a btrfs. What is only on the others cannot be read.
+another one of them: not supported: this is on another disk of this btrfs, or on several of them
+without its files: not supported: this is the image of a btrfs without its files
+half changed: not supported: btrfstune had begun to change this btrfs, and has not finished
+too large: damaged: it is larger than the disk
+blocks: damaged: the size of a block" "$("$FG_W/test" btrfs "$FG_W/btrfs-old.img" 2>&1 | tr -d '\r')"
 assert_eq "what is wrong or strange on an NTFS" "notes: 0
 Windows is only asleep or was not shut down properly
 closed: 0
@@ -61,9 +95,128 @@ in the cloud: not here: only the name of this file is on this disk
 here as well: no error
 remembered: true" "$("$FG_W/test" windows "$FG_W/ntfs.img" 2>&1 | tr -d '\r' | sed 's/,.*//; s/file [0-9]* is/file is/')"
 
+assert_eq "what is wrong or strange on an exFAT" "two bytes were written: [104, 101, 0, 0, 0, 0]
+more than there are: damaged: the size of a file
+somewhere else: damaged: where a file is
+two hours east of London: -7200 s
+a wrong checksum: damaged: the names in a directory
+This disk was pulled out while something was written to it. Its latest files can be damaged.
+without an end: damaged: a directory has no end" "$("$FG_W/test" exfat "$FG_W/exfat.img" 2>&1 | tr -d '\r')"
+
+# --- disks that Windows has encrypted ---
+
+# Each password takes some seconds, for whoever makes the disk and for whoever opens it.
+FG_KEY=363770-230505-096371-652674-567006-579150-291038-408111
+# locked NAME IMAGE METHOD SECTOR SECRET WAY...
+fg_locked() {
+    local name=$1 image=$2 secret=$5
+    "$FG_W/lock" "$FG_W/$image.img" "$FG_W/$name.img" "$3" "$4" "${@:6}" &&
+        "$FG_W/test" list "$FG_W/$name.img" "$secret" 2>&1 | tr -d '\r' > "$FG_W/$name.got"
+}
+fg_locked bit-xts asleep 32773 512 größe "recovery=$FG_KEY" password=größe "file=$FG_W/key.BEK" &
+fg_locked bit-4k exfat-4k 32772 4096 "$FG_KEY" "recovery=$FG_KEY" &
+fg_locked bit-togo exfat 32770 512 secret togo password=secret &
+fg_locked bit-old fat16 32769 512 secret password=secret &
+"$FG_W/lock" "$FG_W/ntfs.img" "$FG_W/bit-open.img" 32771 512 open &
+wait
+for fg_pair in "bit-xts asleep a disk of today with its password" "bit-4k exfat-4k with sectors of 4096 bytes and its recovery key" \
+    "bit-togo exfat a stick" "bit-old fat16 a disk of Windows 7"; do
+    read -r fg_name fg_image fg_text <<< "$fg_pair"
+    assert_eq "BitLocker, $fg_text: every file is the same" "" "$(diff "$FG_DISKS/$fg_image.txt" "$FG_W/$fg_name.got" 2>&1 | head -8)"
+done
+"$FG_W/test" list "$FG_W/bit-xts.img" "@$FG_W/key.BEK" 2>&1 | tr -d '\r' > "$FG_W/key.got"
+assert_eq "BitLocker, with a file that has the key" "" "$(diff "$FG_DISKS/asleep.txt" "$FG_W/key.got" 2>&1 | head -8)"
+"$FG_W/test" list "$FG_W/bit-open.img" 2>&1 | tr -d '\r' > "$FG_W/open.got"
+assert_eq "BitLocker, before it is locked" "" "$(diff "$FG_DISKS/ntfs.txt" "$FG_W/open.got" 2>&1 | head -8)"
+assert_eq "what is wrong or strange with BitLocker" "two copies are damaged: []
+The list of BitLocker's keys on this disk is damaged. Copy what you need, and do not go on using the disk.
+a place that cannot be read: 1
+damaged: the checksum of BitLocker's keys
+not supported: Windows is not ready with encrypting this disk. Start it, and let it finish
+c59af9f73ccb4749
+c59af9f73ccb4749
+c59af9f73ccb4749
+There is a slip in group 3 of the recovery key, 096372.
+A recovery key has 8 groups of 6 digits, and this has 7.
+no recovery key
+no recovery key" "$("$FG_W/test" locked "$FG_W/bit-open.img" 2>&1 | tr -d '\r')"
+assert_eq "a list of keys with wrong numbers in it" "open, or an error" "$("$FG_W/test" keys "$FG_W/bit-open.img" "${OMG_FOREIGN_SEED:-1}" 1000 2>&1 | tr -d '\r')"
+
+# --- LVM, and disks that Linux has encrypted ---
+
+# fg_volume DISK IMAGE PIECE...: into these pieces of 1 MiB. make.sh says which are whose.
+fg_volume() {
+    local disk=$1 image=$2 i=0 piece
+    shift 2
+    for piece in "$@"; do
+        dd if="$FG_W/$image.img" of="$FG_W/$disk.img" bs=1M count=1 skip=$i seek=$((piece + 1)) conv=notrunc 2> /dev/null
+        i=$((i + 1))
+    done
+}
+FG_ROOT="0 1 2 3 4 5 6 7 13 14 17 18"
+gzip -dc "$FG_DISKS/lvm.img.gz" > "$FG_W/lvm.img"
+cp "$FG_W/lvm.img" "$FG_W/nothing.img"
+fg_volume lvm ext4 $FG_ROOT
+cp "$FG_W/lvm.img" "$FG_W/lvm-one.img"
+fg_volume lvm inline 8 9 10 11 15 16
+"$FG_W/test" list "$FG_W/lvm-one.img" 2>&1 | tr -d '\r' > "$FG_W/lvm-one.got"
+assert_eq "LVM with one volume: every file is the same" "" "$(diff "$FG_DISKS/ext4.txt" "$FG_W/lvm-one.got" 2>&1 | head -8)"
+"$FG_W/test" list "$FG_W/lvm.img" 2>&1 | tr -d '\r' > "$FG_W/lvm.got"
+assert_eq "LVM with two: each is a directory" "$(cat "$FG_DISKS/ext4.txt" "$FG_DISKS/inline.txt" | cksum)" \
+    "$( (sed -n 's/^\/root\//\//p' "$FG_W/lvm.got"; sed -n 's/^\/home\//\//p' "$FG_W/lvm.got") | cksum)"
+assert_eq "and there is nothing else" "2" "$(grep -v -c '^/\(root\|home\)/' "$FG_W/lvm.got")"
+assert_eq "volumes that cannot be read" "server fine: 16777216 bytes, [2] first
+server far: not supported: a part of this volume of LVM is on another disk
+server both: not supported: a part of this volume of LVM is on another disk
+server safe: not supported: a volume of LVM of the kind raid1
+server behind: damaged: what LVM has written about this disk
+Linux files: true, [The volume root is not shown (what is on it is nothing that omg-mount can read).]
+numbers: [true, true, true], 4, true" "$("$FG_W/test" volumes "$FG_W/ext2.img" 2>&1 | tr -d '\r')"
+
+# fg_encrypted NAME IMAGE VERSION CIPHER KEY HASH KDF SECTOR PASSWORD...: with the last password
+fg_encrypted() {
+    "$FG_W/linux" "$FG_W/$2.img" "$FG_W/$1.img" "${@:3}" && "$FG_W/test" list "$FG_W/$1.img" "${@: -1}" 2>&1 | tr -d '\r' > "$FG_W/$1.got"
+}
+fg_encrypted luks-new lvm-one 2 aes-xts-plain64 64 sha256 argon2id 4096 größe &
+fg_encrypted luks-2018 ext2 2 aes-xts-plain64 64 sha256 argon2i 512 first größe &
+fg_encrypted luks-1 inline 1 aes-xts-plain64 64 sha256 pbkdf2 512 first second größe &
+fg_encrypted luks-old ext2 1 aes-cbc-essiv:sha256 32 sha1 pbkdf2 512 größe &
+fg_encrypted luks-grub ext2 2 aes-xts-plain64 32 sha512 pbkdf2 512 größe &
+fg_encrypted luks-cbc ext2 2 aes-cbc-plain64 16 sha256 argon2id 512 größe &
+wait
+for fg_pair in "luks-new ext4 as Ubuntu does it, with LVM inside" "luks-2018 ext2 LUKS2 with Argon2i, the second password" "luks-1 inline LUKS1, the third password" \
+    "luks-old ext2 LUKS1 from before 2013" "luks-grub ext2 LUKS2 with PBKDF2, for GRUB" "luks-cbc ext2 LUKS2 with CBC"; do
+    read -r fg_name fg_image fg_text <<< "$fg_pair"
+    assert_eq "$fg_text: every file is the same" "" "$(diff "$FG_DISKS/$fg_image.txt" "$FG_W/$fg_name.got" 2>&1 | head -8)"
+    if command -v cryptsetup > /dev/null; then
+        printf größe | cryptsetup open --type luks --test-passphrase --key-file - "$FG_W/$fg_name.img" 2>&1
+        assert_eq "cryptsetup opens that, too" "0" "$?"
+    fi
+done
+for fg_name in lvm luks-new luks-2018 luks-1; do
+    "$FG_W/test" keys "$FG_W/$fg_name.img" "${OMG_FOREIGN_SEED:-1}" 300 größe 2>&1 | tr -d '\r' > "$FG_W/$fg_name.got" &
+done
+wait
+for fg_name in lvm luks-new luks-2018 luks-1; do
+    assert_eq "$fg_name: with wrong numbers in what it begins with" "open, or an error" "$(cat "$FG_W/$fg_name.got")"
+done
+
 # --- the command, without mounting anything ---
 
 fg_mount() { "$FG_W/omg-mount" "$@" 2>&1 | tr -d '\r'; }
+# The first byte is wrong, so only the second copy of what is in front of the files is right.
+cp "$FG_W/luks-2018.img" "$FG_W/luks-hurt.img"
+printf X | dd of="$FG_W/luks-hurt.img" bs=1 conv=notrunc 2> /dev/null
+assert_eq "LUKS2 with a damaged beginning" "$(fg_mount --list "$FG_W/ext2.img")" "$(echo größe | fg_mount --input --list "$FG_W/luks-hurt.img")"
+# The disk is not encrypted, but the only volume on it is.
+cp "$FG_W/nothing.img" "$FG_W/lvm-in.img"
+fg_volume lvm-in luks-1 $FG_ROOT
+assert_eq "--look asks nothing, however deep the question is" '{"kind":"luks","label":"","size":12582912,"free":0,"notes":[],"locked":true,"ways":["password"],"ids":[]}' \
+    "$(within 20 "$FG_W/omg-mount" --look "$FG_W/lvm-in.img" 2>&1 < /dev/null | tr -d '\r')"
+assert_eq "and the password opens that" "$(fg_mount --list "$FG_W/inline.img")" "$(echo größe | fg_mount --input --list "$FG_W/lvm-in.img")"
+cp "$FG_W/bit-togo.img" "$FG_W/bit-begun.img"
+printf '\x3b\x4d\xa8\x92\x80\xdd\x0e\x4d\x9e\x4e\xb1\xe3\x28\x4e\xae\xd8' | dd of="$FG_W/bit-begun.img" bs=1 seek=424 conv=notrunc 2> /dev/null
+assert_eq "a stick that Windows is still encrypting" "omg-mount: not supported: Windows is not ready with encrypting this disk. Start it, and let it finish" "$(fg_mount --look "$FG_W/bit-begun.img")"
 assert_eq "--look says what it is" '{"kind":"ext4","label":"Linux files"' "$(fg_mount --look "$FG_W/ext4.img" | cut -d, -f1,2)"
 assert_eq "--list shows a directory" "             4  tiny" "$(fg_mount --list "$FG_W/ntfs.img" | grep ' tiny$')"
 fg_mount --get "$FG_W/ntfs.img" packed/numbers "$FG_W/numbers"
@@ -83,22 +236,54 @@ head -c 100000 /dev/zero > "$FG_W/zeros"
 assert_eq "a disk that is none of these" "omg-mount: on $FG_W/zeros is nothing that omg-mount can read" "$(fg_mount --look "$FG_W/zeros")"
 : > "$FG_W/empty"
 assert_eq "an empty file" "omg-mount: on $FG_W/empty is nothing that omg-mount can read" "$(fg_mount --look "$FG_W/empty")"
-{ printf '\353\130\220-FVE-FS-'; head -c 8192 /dev/zero; } > "$FG_W/bitlocker"
-assert_eq "BitLocker is called that" "1" "$(fg_mount --look "$FG_W/bitlocker" | grep -c BitLocker)"
+assert_eq "an encrypted disk: --look says what opens it" '{"kind":"bitlocker","label":"Größe 1","size":'"$(wc -c < "$FG_W/bit-xts.img" | tr -d ' ')"',"free":0,"notes":[],"locked":true,"ways":["recovery","password","file"],"ids":["459F8573-55E7-F656-3FDE-8E0BA1BAA156"]}' \
+    "$(fg_mount --look "$FG_W/bit-xts.img")"
+assert_eq "one that is not locked yet is like any other" '{"kind":"ntfs","label":"Windows Daten"' "$(fg_mount --look "$FG_W/bit-open.img" | cut -d, -f1,2)"
+assert_eq "the password from the input" "             4  tiny" "$(echo secret | fg_mount --input --list "$FG_W/bit-togo.img" | grep ' tiny$')"
+assert_eq "a wrong one" "omg-mount: encrypted: That is not its password." "$(echo Secret | fg_mount --input --list "$FG_W/bit-togo.img" /)"
+assert_eq "none" "omg-mount: encrypted: its recovery key or password is needed" "$(fg_mount --list "$FG_W/bit-xts.img" / < /dev/null)"
+fg_mount --key "$FG_W/key.BEK" --get "$FG_W/bit-xts.img" packed/numbers "$FG_W/numbers"
+assert_eq "--key takes a file" "$(seq 15000 | cksum)" "$(cksum < "$FG_W/numbers")"
+assert_eq "a file with something else" "omg-mount: encrypted: That is no file with a key of BitLocker." "$(fg_mount --key "$FG_W/ntfs.img" --list "$FG_W/bit-xts.img" /)"
+assert_eq "a file where a password is needed" "omg-mount: encrypted: no file with a key opens this disk" "$(fg_mount --key "$FG_W/key.BEK" --list "$FG_W/bit-togo.img" /)"
+if [ "$(uname -s)" = Linux ]; then
+    assert_eq "asked on the terminal" "This disk is encrypted with BitLocker: Größe 1.
+Password: 
+           512  a/" "$("$FG_W/test" typed secret "$FG_W/omg-mount" --list "$FG_W/bit-togo.img" / 2>&1 | head -3)"
+    assert_eq "and asked again" "This disk is encrypted with BitLocker: Größe 1.
+Its recovery key has 48 digits and the ID 459F8573-55E7-F656-3FDE-8E0BA1BAA156.
+Microsoft may have it for you: https://aka.ms/myrecoverykey
+Recovery key: 
+There is a slip in group 1 of the recovery key, 363771.
+Recovery key: 
+There is a slip in group 1 of the recovery key, 363771.
+Recovery key: 
+omg-mount: encrypted: There is a slip in group 1 of the recovery key, 363771.
+exit 2" "$("$FG_W/test" typed "${FG_KEY/363770/363771}" "$FG_W/omg-mount" --list "$FG_W/bit-4k.img" / 2>&1)"
+fi
 head -c 3000000 "$FG_W/ntfs.img" > "$FG_W/cut"
 assert_eq "a disk of which the end is missing" "omg-mount: damaged: it is larger than the disk" "$(fg_mount --look "$FG_W/cut")"
 
 # --- damage and nonsense: errors, nothing else, and soon ---
 
-for fg_name in ext4 inline ext2 crash clusters ntfs asleep; do
+for fg_name in $FG_ALL bit-open; do
     "$FG_W/test" change "$FG_W/$fg_name.img" "${OMG_FOREIGN_SEED:-1}" "${OMG_FOREIGN_TIMES:-300}" > "$FG_W/$fg_name.changed" 2>&1 &
 done
 wait
-for fg_name in ext4 inline ext2 crash clusters ntfs asleep; do
+for fg_name in $FG_ALL bit-open; do
     assert_eq "$fg_name: a damaged disk gives only errors" "only errors" "$(tr -d '\r' < "$FG_W/$fg_name.changed")"
 done
-for fg_name in ext4 ntfs; do
-    assert_eq "$fg_name: questions with nonsense in them" "answers and errors" "$("$FG_W/test" ask "$FG_W/$fg_name.img" 1 20000 2>&1 | tr -d '\r')"
+for fg_name in btrfs btrfs-old; do
+    "$FG_W/test" nodes "$FG_W/$fg_name.img" "${OMG_FOREIGN_SEED:-1}" "${OMG_FOREIGN_TIMES:-300}" > "$FG_W/$fg_name.nodes" 2>&1 &
+done
+wait
+for fg_name in btrfs btrfs-old; do
+    assert_eq "$fg_name: wrong trees with sums that are right" "only errors" "$(tr -d '\r' < "$FG_W/$fg_name.nodes")"
+done
+for fg_name in ext4 btrfs ntfs fat32 exfat; do "$FG_W/test" ask "$FG_W/$fg_name.img" 1 20000 > "$FG_W/$fg_name.asked" 2>&1 & done
+wait
+for fg_name in ext4 btrfs ntfs fat32 exfat; do
+    assert_eq "$fg_name: questions with nonsense in them" "answers and errors" "$(tr -d '\r' < "$FG_W/$fg_name.asked")"
 done
 
 # --- as ordinary files, through the real Linux ---
@@ -123,7 +308,7 @@ fg_gone() {
     return 1
 }
 
-for fg_name in ext4 crash asleep; do
+for fg_name in ext4 crash btrfs asleep; do
     fg_said=$($fg_root "$FG_W/omg-mount" "$FG_W/$fg_name.img" "$fg_dir" 2>&1)
     assert_eq "$fg_name is mounted" "$([ "$fg_name" = asleep ] && echo "Windows is only asleep" || :)" "${fg_said%%,*}"
     # Links of Windows are where the disk is. The kernel counts the length of a link itself.
@@ -177,6 +362,21 @@ if [ "$(uname -m)" = x86_64 ]; then
             "$(cd "$FG_W/$fg_p.d" && $fg_root timeout 60 "$FG_W/$fg_p" 2>&1 | diff "$REPO_ROOT/tests/fixtures/os/$fg_p.out" - | head -8)"
     done
 fi
+
+# Two volumes of LVM. What is in different ones can have the same number there, but not here.
+$fg_root "$FG_W/omg-mount" "$FG_W/lvm.img" "$fg_dir"
+for fg_pair in "root ext4" "home inline"; do
+    read -r fg_name fg_image <<< "$fg_pair"
+    assert_eq "LVM: every file of $fg_name is the same through the kernel" "" "$($fg_root "$FG_W/test" tree "$fg_dir/$fg_name" 2>&1 | diff "$FG_DISKS/$fg_image.txt" - | head -8)"
+done
+assert_eq "no two files have the same number" "" "$($fg_root find "$fg_dir" -type d -printf '%i\n' | sort | uniq -d | head -3)"
+$fg_root umount "$fg_dir"
+
+# An encrypted one. The password is in nobody's arguments, and nowhere else in /proc.
+echo secret | $fg_root "$FG_W/omg-mount" --input "$FG_W/bit-togo.img" "$fg_dir"
+assert_eq "an encrypted stick is mounted" "" "$($fg_root "$FG_W/test" tree "$fg_dir" 2>&1 | diff "$FG_DISKS/exfat.txt" - | head -8)"
+assert_eq "its password is not to be seen" "0" "$(pgrep -f -- "--serve $FG_W/bit-togo.img" | while read -r p; do $fg_root cat "/proc/$p/cmdline" "/proc/$p/environ"; done | grep -c secret)"
+$fg_root umount "$fg_dir"
 
 # From a place where nobody else may go, and through the C back end.
 mkdir -m 700 "$FG_W/closed"

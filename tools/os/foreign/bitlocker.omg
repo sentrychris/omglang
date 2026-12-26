@@ -1,0 +1,483 @@
+;;;omg
+
+# tools/os/foreign/bitlocker.omg
+#
+# Disks that Windows has encrypted (BitLocker, "device encryption", BitLocker To Go), for
+# reading. The key of the disk is on it several times, each time encrypted with something else:
+# the recovery key, a password, a key in a file, or the chip in the computer. The last way is
+# not for us.
+#
+#     alloc v := bitlocker.look(d)               # what is on it, none if it is no such disk
+#     v.ways                                     # how it can be opened: "recovery", "password",
+#                                                # "file", and "open" if it needs nothing
+#     bitlocker.unlock(v, "123456-...")          # the disk without the encryption, for ntfs.omg,
+#     bitlocker.unlock(v, bytes_of_a_file)       # or a text that says why that is wrong
+#
+# Where things are is from the documentation of libbde (Joachim Metz), and the cipher from
+# "AES-CBC + Elephant diffuser" (Niels Ferguson, 2006). It hides, and mostly does not notice when
+# somebody has changed something: what is read is believed no more than any other disk.
+
+import "std/str" as str
+import "../../lib/aes.omg" as aes
+import "../../lib/cbc.omg" as cbc
+import "../../lib/sha256.omg" as sha256
+import "../../lib/xts.omg" as xts
+import "disk.omg" as disk
+
+alloc [u16, u32, u64] := [disk.u16, disk.u32, disk.u64]
+alloc M32 := 0xFFFF_FFFF
+
+alloc SIGNED := "-FVE-FS-"
+alloc FINISHED := "4967d63b-2e29-4ad8-8399-f6a339e3d001"
+alloc BEGUN := "92a84d3b-dd80-4d0e-9e4e-b1e3284eaed8"       # what is in use is encrypted, bit by bit
+alloc AREA := 65536                     # what each of the three copies of the metadata takes
+alloc TIMES := 0x10_0000                # how often a password is hashed
+
+# Kinds of entries, and of what is in them.
+alloc MASTER := 2
+alloc SECTORS := 3
+alloc NAME := 7
+alloc HEADER := 15
+alloc IS_KEY := 1
+alloc IS_TEXT := 2
+alloc IS_STRETCHED := 3
+alloc IS_SEALED := 5
+alloc IS_MASTER := 8
+alloc IS_FILE := 9
+
+# How the sectors are encrypted: the bytes of the key, and in which way.
+alloc METHODS := {
+    "32768": {key: 16, how: "elephant"}, "32769": {key: 32, how: "elephant"},
+    "32770": {key: 16, how: "cbc"}, "32771": {key: 32, how: "cbc"},
+    "32772": {key: 32, how: "xts"}, "32773": {key: 64, how: "xts"}
+}
+alloc WAYS := {"0": "open", "256": "chip", "512": "file", "1280": "chip", "2048": "recovery", "4096": "card", "8192": "password"}
+
+# --- what is on the disk ------------------------------------------------------------------
+
+proc _is_text(v) { return type_of(v) == 4 }
+
+proc _guid(b, at) {
+    alloc out := ""
+    for i in [3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15] {
+        if length(out) in [8, 13, 18, 23] { out += "-" }
+        out += "0123456789abcdef"[b[at + i] >> 4] + "0123456789abcdef"[b[at + i] & 15]
+    }
+    return out
+}
+
+# Text in UTF-16 up to its end, or a zero.
+proc _text(b, at, end) {
+    alloc out := []
+    loop at + 2 <= end and u16(b, at) != 0 {
+        alloc c := u16(b, at)
+        at += 2
+        if c & 0xFC00 == 0xD800 and at + 2 <= end and u16(b, at) & 0xFC00 == 0xDC00 {
+            c := 0x1_0000 + ((c & 0x3FF) << 10) + (u16(b, at) & 0x3FF)
+            at += 2
+        }
+        append(out, c & 0x1F_F800 == 0xD800 ? "?" : chr(c))
+    }
+    return str.join(out, "")
+}
+
+# The entries in b[at:end]: {kind, holds, at, end}, with the place of what is in each.
+proc _entries(b, at, end) {
+    alloc out := []
+    loop at + 8 <= end {
+        alloc n := u16(b, at)
+        if n == 0 { break }
+        if n < 8 or at + n > end { disk.damaged("the list of BitLocker's keys") }
+        append(out, {kind: u16(b, at + 2), holds: u16(b, at + 4), at: at + 8, end: at + n})
+        at += n
+    }
+    return out
+}
+
+# The first entry that holds that, or none.
+proc _first(entries, holds) {
+    for e in entries { if e.holds == holds { return e } }
+    return none
+}
+
+proc _crc32(b, at, n) {
+    alloc c := M32
+    for i in at..at + n {
+        c := c ^ b[i]
+        for k in 0..8 { c := c & 1 == 1 ? (c >> 1) ^ 0xEDB8_8320 : c >> 1 }
+    }
+    return c ^ M32
+}
+
+# Whether one of these disks begins here. A stick has its own first sector, which old versions of
+# Windows take for a FAT with a program on it that opens the rest.
+proc _identity(d) {
+    if d.size < 4096 { return none }
+    alloc b := d.read(0, 512)
+    if b[3:11] == string_bytes(SIGNED) { return 160 }
+    if b[3:11] == string_bytes("MSWIN4.1") and _guid(b, 424) in [FINISHED, BEGUN] { return 424 }
+    return none
+}
+proc is_at(d) { return _identity(d) != none }
+
+proc look(d) {
+    alloc at := _identity(d)
+    if at == none { return none }
+    alloc b := d.read(0, 512)
+    alloc sector := u16(b, 11)
+    if at == 160 and b[1] == 0x52 { panic("not supported: BitLocker of Windows Vista") }
+    if not (sector in [512, 1024, 2048, 4096]) { disk.damaged("the size of a sector") }
+    alloc id := _guid(b, at)
+    if id == BEGUN { panic("not supported: Windows is not ready with encrypting this disk. Start it, and let it finish") }
+    if id != FINISHED { panic("not supported: a kind of BitLocker that nobody here knows") }
+    # Three copies. One is enough, but a damaged one has to be passed over. If the checksum is
+    # wrong in all of them, there is still a proof with each of the keys.
+    alloc why := none
+    for i in 0..6 {
+        try {
+            alloc v := _metadata(d, u64(b, at + 16 + i % 3 * 8), sector, i < 3)
+            if i >= 3 { append(v.notes, "The list of BitLocker's keys on this disk is damaged. Copy what you need, and do not go on using the disk.") }
+            return v
+        } except e { why := why ?? e }
+    }
+    panic(disk.reason(why))
+    return none
+}
+
+# With `strict`, only one whose checksum is right.
+proc _metadata(d, at, sector, strict) {
+    if at % 512 != 0 { disk.damaged("where BitLocker's keys are") }
+    alloc b := d.read(at, AREA)
+    if b[:8] != string_bytes(SIGNED) { disk.damaged("BitLocker's keys are not where they should be") }
+    if u16(b, 10) != 2 { panic(f"not supported: version {u16(b, 10)} of BitLocker") }
+    alloc size := u16(b, 8) * 16
+    if size < 112 or size + 8 > AREA { disk.damaged("the length of BitLocker's keys") }
+    if strict and _crc32(b, 0, size) != u32(b, size + 4) { disk.damaged("the checksum of BitLocker's keys") }
+    alloc end := 64 + u32(b, 64)
+    if u32(b, 68) != 1 or u32(b, 72) != 48 or end > size { disk.damaged("the list of BitLocker's keys") }
+    alloc method := f"{u16(b, 100)}"
+    if not (method in METHODS) { panic(f"not supported: way {method} of BitLocker to encrypt") }
+    alloc v := {
+        disk: d, sector: sector, b: b, id: _guid(b, 80), method: METHODS[method],
+        encrypted: u64(b, 16),                          # so many bytes, and the rest is not
+        header: {at: u64(b, 56), size: u32(b, 28) * sector},
+        areas: [u64(b, 32), u64(b, 40), u64(b, 48)],
+        name: "", masters: [], ways: [], ids: [], key: none, notes: []
+    }
+    for e in _entries(b, 112, end) {
+        if e.kind == NAME and e.holds == IS_TEXT { v.name := _text(b, e.at, e.end) }
+        if e.kind == SECTORS and e.holds == IS_SEALED { v.key := e }
+        if e.kind == MASTER and e.holds == IS_MASTER {
+            if e.end - e.at < 28 { disk.damaged("one of BitLocker's keys") }
+            alloc way := f"{u16(b, e.at + 26)}"
+            alloc m := {id: _guid(b, e.at), way: way in WAYS ? WAYS[way] : "other", parts: _entries(b, e.at + 28, e.end)}
+            append(v.masters, m)
+            if not (m.way in v.ways) { append(v.ways, m.way) }
+            if m.way == "recovery" { append(v.ids, str.to_upper(m.id)) }
+        }
+    }
+    if v.key == none { disk.damaged("the key of the disk is not there") }
+    if v.header.size == 0 or v.header.size % 512 != 0 or v.header.size > 64 * 1_048_576 { disk.damaged("where the beginning of the disk went") }
+    # Whether a part of that cannot be read is found out by whoever needs it.
+    for [at, n] in [[v.header.at, v.header.size], *[[a, AREA] for a in v.areas]] {
+        if at > d.size - n { disk.damaged("something of BitLocker lies behind the end of the disk") }
+    }
+    return v
+}
+
+# --- keys ---------------------------------------------------------------------------------
+
+proc _word(b, at) { return at < length(b) ? b[at] | (b[at + 1] << 8) | (b[at + 2] << 16) | (b[at + 3] << 24) : 0 }
+
+# Opens what is sealed with AES-CCM (RFC 3610): a nonce of 12 bytes, 16 that prove that it is the
+# right key, and then the rest. Returns what is behind the first 12 bytes, which say how much it is
+# and what it is for, or none: the key was wrong.
+proc _unsealed(b, e, key) {
+    alloc n := e.end - e.at - 28
+    if n < 12 or n > 256 { disk.damaged("one of BitLocker's keys") }
+    alloc k := aes.key(key, 0, 32).there
+    alloc nonce := b[e.at:e.at + 12]
+    alloc text := bytes_repeat(0, (n + 15) & -16)
+    bytes_copy(b, e.at + 28, text, 0, n)
+    # Counter blocks: how many bytes the counter has less one, the nonce, and the counter.
+    alloc c := to_bytes([2]) + nonce + bytes_repeat(0, 3)
+    alloc out := [0, 0, 0, 0]
+    aes.block(k, _word(c, 0), _word(c, 4), _word(c, 8), _word(c, 12), true, out)
+    alloc proof := [out[i] ^ _word(b, e.at + 12 + i * 4) for i in 0..4]
+    alloc plain := bytes_repeat(0, length(text))
+    for i in 0..length(text) // 16 {
+        aes.block(k, _word(c, 0), _word(c, 4), _word(c, 8), _word(c, 12) | ((i + 1) << 24), true, out)
+        for j in i * 16..i * 16 + 16 { if j < n { plain[j] := text[j] ^ ((out[(j & 15) >> 2] >> ((j & 3) * 8)) & 255) } }
+    }
+    # The proof is made of the length and all of it.
+    alloc h := to_bytes([58]) + nonce + to_bytes([0, n >> 8, n & 255])
+    alloc y := [0, 0, 0, 0]
+    for i in 0..=length(plain) // 16 {
+        alloc [from, at] := i == 0 ? [h, 0] : [plain, i * 16 - 16]
+        aes.block(k, y[0] ^ _word(from, at), y[1] ^ _word(from, at + 4), y[2] ^ _word(from, at + 8), y[3] ^ _word(from, at + 12), true, out)
+        for j in 0..4 { y[j] := out[j] }
+    }
+    alloc wrong := 0
+    for i in 0..4 { wrong := wrong | (y[i] ^ proof[i]) }
+    if wrong != 0 { return none }
+    if u32(plain, 0) != n { disk.damaged("one of BitLocker's keys") }
+    return plain[12:n]
+}
+
+proc _sha(b) {
+    alloc s := sha256.Sum()
+    s.add(b, 0, length(b))
+    return s.end()
+}
+
+# A million rounds, so that trying many passwords takes long. What is hashed each time: the last
+# hash, the first one, the salt, and the number of the round.
+proc _stretched(first, salt) {
+    alloc b := bytes_repeat(0, 32) + first + salt + bytes_repeat(0, 48)
+    b[88] := 0x80
+    b[126] := 704 >> 8                                  # bits
+    b[127] := 704 & 255
+    alloc begin := sha256.Sum().h
+    alloc h := begin[:]
+    alloc n := 0
+    loop n < TIMES {
+        b[80] := n & 255
+        b[81] := (n >> 8) & 255
+        b[82] := n >> 16
+        alloc i := 0
+        loop i < 8 {
+            h[i] := begin[i]
+            i += 1
+        }
+        sha256.blocks(h, b, 0, 128)
+        i := 0
+        loop i < 8 {
+            alloc w := h[i]
+            alloc at := i << 2
+            b[at] := w >> 24
+            b[at + 1] := (w >> 16) & 255
+            b[at + 2] := (w >> 8) & 255
+            b[at + 3] := w & 255
+            i += 1
+        }
+        n += 1
+    }
+    return b[:32]
+}
+
+# The 16 bytes that the 48 digits of a recovery key stand for. Each group of six is a number of
+# 16 bits times 11, so most slips are noticed. If it is none, a sentence that says why, or none if
+# it does not look like one at all.
+proc digits(text) {
+    alloc groups := []
+    alloc now := ""
+    for c in text + " " {
+        if c >= "0" and c <= "9" {
+            now += c
+            if length(now) < 6 { continue }
+        } elif not (c in [" ", "-", "\t", "\r", "\n"]) { return none }
+        if now != "" { append(groups, now) }
+        now := ""
+    }
+    if length(groups) < 5 { return none }
+    if length(groups) != 8 { return f"A recovery key has 8 groups of 6 digits, and this has {length(groups)}." }
+    alloc out := to_bytes([])
+    for i, g in groups {
+        alloc n := int(g)
+        if length(g) != 6 or n % 11 != 0 or n // 11 > 0xFFFF { return f"There is a slip in group {i + 1} of the recovery key, {g}." }
+        out := out + to_bytes([(n // 11) & 255, n // 11 >> 8])
+    }
+    return out
+}
+
+proc _utf16(text) {
+    alloc out := []
+    for c in text {
+        alloc n := ascii(c)
+        alloc units := n < 0x1_0000 ? [n] : [0xD800 + ((n - 0x1_0000) >> 10), 0xDC00 + ((n - 0x1_0000) & 0x3FF)]
+        for u in units {
+            append(out, u & 255)
+            append(out, u >> 8)
+        }
+    }
+    return to_bytes(out)
+}
+
+# What a file of Windows for this holds, "4381F759-....BEK": {id, key}, or a sentence why it does not.
+proc _in_file(b) {
+    alloc wrong := "That is no file with a key of BitLocker."
+    if length(b) < 48 or length(b) > AREA or u32(b, 4) != 1 or u32(b, 8) != 48 or u32(b, 0) > length(b) { return wrong }
+    for e in _entries(b, 48, u32(b, 0)) {
+        if e.holds != IS_FILE or e.end - e.at < 24 { continue }
+        alloc key := _first(_entries(b, e.at + 24, e.end), IS_KEY)
+        if key != none and key.end - key.at == 36 { return {id: _guid(b, e.at), key: b[key.at + 4:key.end]} }
+    }
+    return wrong
+}
+
+# The key of the disk, from one of the keys that open it.
+proc _with(v, master, key) {
+    alloc sealed := _first(master.parts, IS_SEALED)
+    if sealed == none { return none }
+    alloc k := _unsealed(v.b, sealed, key)
+    if k == none { return none }
+    if length(k) != 32 { disk.damaged("one of BitLocker's keys") }
+    alloc all := _unsealed(v.b, v.key, k)
+    if all == none { disk.damaged("the key of the disk") }
+    return Plain(v, all)
+}
+
+# `secret` is a text, the bytes of a file, or none for a disk that needs nothing. Returns the disk as
+# in disk.omg, or a sentence: why that does not open it.
+proc unlock(v, secret) {
+    alloc clear := secret == none
+    alloc file := clear or _is_text(secret) ? none : _in_file(secret)
+    if _is_text(file) { return file }
+    alloc text := clear or file != none ? "" : secret
+    alloc number := text == "" ? none : digits(text)
+    alloc numbered := number != none and not _is_text(number)
+    # Hashing takes seconds, so what looks like a recovery key is tried as one first.
+    alloc order := clear ? ["open"] : (file != none ? ["file"] : (numbered ? ["recovery", "password"] : ["password"]))
+    for way in order {
+        for m in v.masters {
+            if m.way != way { continue }
+            alloc key := none
+            if way == "open" {
+                alloc k := _first(m.parts, IS_KEY)
+                if k != none and k.end - k.at == 36 { key := v.b[k.at + 4:k.end] }
+            } elif way == "file" {
+                if m.id == file.id { key := file.key }
+            } else {
+                alloc salted := _first(m.parts, IS_STRETCHED)
+                if salted != none and salted.end - salted.at >= 20 {
+                    key := _stretched(way == "recovery" ? _sha(number) : _sha(_sha(_utf16(text))), v.b[salted.at + 4:salted.at + 20])
+                }
+            }
+            alloc found := key == none ? none : _with(v, m, key)
+            if found != none { return found.disk() }
+        }
+    }
+    if file != none { return "That file belongs to another disk." }
+    if _is_text(number) { return number }
+    if not ("password" in v.ways) { return "That is not its recovery key." }
+    return "recovery" in v.ways ? "That is neither its password nor its recovery key." : "That is not its password."
+}
+
+# --- the sectors --------------------------------------------------------------------------
+
+# The disk as it was before it was encrypted.
+class Plain {
+    proc init(v, key) {
+        alloc [n, how] := [v.method.key, v.method.how]
+        if length(key) < (how == "elephant" ? 64 : n) { disk.damaged("the key of the disk") }
+        self.v := v
+        self.d := v.disk
+        self.sector := v.sector
+        self.how := how
+        self.k := none
+        self.diffuse := none
+        if how == "xts" {
+            self.k := xts.key(key[:n])
+            if v.sector != 512 {
+                if v.sector != 4096 { panic(f"not supported: BitLocker with sectors of {v.sector} bytes") }
+                self.k := xts.counted(self.k)
+            }
+        } else {
+            self.k := aes.key(key, 0, n)
+            if how == "elephant" { self.diffuse := aes.key(key, 32, n).there }
+        }
+        self.size := v.disk.size // v.sector * v.sector
+    }
+
+    proc disk() { return disk.Disk(proc(at, n) { return self.read(at, n) }, self.size) }
+
+    # What is at `at`: {from, end, what}. The first sectors are somewhere else, and where they and the
+    # lists of keys are, Windows sees zeros.
+    proc _part(at) {
+        alloc v := self.v
+        if at < v.header.size { return {from: 0, end: v.header.size, what: "header"} }
+        alloc end := self.size
+        for [from, n] in [[v.header.at, v.header.size], *[[a, AREA] for a in v.areas]] {
+            if at >= from and at < from + n { return {from: from, end: from + n, what: "nothing"} }
+            if from > at and from < end { end := from }
+        }
+        if at >= v.encrypted { return {from: at, end: end, what: "plain"} }
+        return {from: at, end: end < v.encrypted ? end : v.encrypted, what: "sectors"}
+    }
+
+    proc read(at, n) {
+        alloc first := at // self.sector * self.sector
+        alloc last := (at + n + self.sector - 1) // self.sector * self.sector
+        alloc out := bytes_repeat(0, last - first)
+        alloc now := first
+        loop now < last {
+            alloc p := self._part(now)
+            alloc many := (p.end < last ? p.end : last) - now
+            if p.what != "nothing" {
+                alloc where := p.what == "header" ? self.v.header.at + now : now
+                alloc b := self.d.raw(where, many)
+                if length(b) != many { panic("the disk cannot be read") }
+                if p.what != "plain" { self._open(b, many, where) }
+                bytes_copy(b, 0, out, now - first, many)
+            }
+            now += many
+        }
+        return first == at and last == at + n ? out : out[at - first:at - first + n]
+    }
+
+    # Decrypts what was read from `where`.
+    proc _open(b, n, where) {
+        if self.how == "xts" { return xts.open(self.k, b, 0, n, where // self.sector) }
+        alloc at := 0
+        alloc sector := self.sector
+        loop at < n {
+            _cbc(self.k, b, at, sector, where + at)
+            if self.diffuse != none { _diffuse(self.diffuse, b, at, sector, where + at) }
+            at += sector
+        }
+        return none
+    }
+}
+
+# One sector in the mode CBC, which begins with its place on the disk, encrypted.
+proc _cbc(k, b, at, n, where) {
+    alloc start := [0, 0, 0, 0]
+    aes.block(k.there, where & M32, where >> 32, 0, 0, true, start)
+    return cbc.open(k.back, b, at, n, start)
+}
+
+# Undoes what Windows Vista and 7 do before CBC, so that one changed bit changes all of a sector:
+# two ways to mix its words, and a key for each sector.
+proc _diffuse(k, b, at, n, where) {
+    alloc many := n // 4
+    alloc last := many - 1
+    alloc w := [_word(b, at + i * 4) for i in 0..many]
+    for turn in 0..3 {
+        alloc i := 0
+        loop i < many {
+            alloc x := w[(i + 5) & last]
+            alloc by := i & 1 == 0 ? 0 : (i & 2 == 0 ? 10 : 25)
+            w[i] := (w[i] + (w[(i + 2) & last] ^ (((x << by) | (x >> (32 - by))) & M32))) & M32
+            i += 1
+        }
+    }
+    for turn in 0..5 {
+        alloc i := 0
+        loop i < many {
+            alloc x := w[(i - 5) & last]
+            alloc by := i & 1 == 1 ? 0 : (i & 2 == 0 ? 9 : 13)
+            w[i] := (w[i] + (w[(i - 2) & last] ^ (((x << by) | (x >> (32 - by))) & M32))) & M32
+            i += 1
+        }
+    }
+    alloc one := [0, 0, 0, 0]
+    alloc two := [0, 0, 0, 0]
+    aes.block(k, where & M32, where >> 32, 0, 0, true, one)
+    aes.block(k, where & M32, where >> 32, 0, 0x8000_0000, true, two)
+    alloc i := 0
+    loop i < many {
+        cbc.put(b, at + i * 4, w[i] ^ (i & 4 == 0 ? one[i & 3] : two[i & 3]))
+        i += 1
+    }
+    return none
+}
