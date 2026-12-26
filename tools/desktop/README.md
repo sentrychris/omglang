@@ -184,6 +184,13 @@ desktops on X11 share (EWMH):
   when the lowest row was read it is gone, and after a minute in any case,
   because a shell can be waiting for a slow disk. `_NET_FRAME_EXTENTS` says how wide the
   frame of a window is on each side.
+- `x11.awake` (`ForceScreenSaver` in the protocol, as film players everywhere send it)
+  says that somebody watches though nothing is touched: the minutes in `_OMG_IDLE`,
+  after which the shell locks the screen, begin again. A window that fills the
+  screen has the same effect as long as it is in front.
+- A pointer that is made of an empty picture is not seen, which is how programs on X11
+  hide it: `x11.pointer(x, id, "none")`. Pictures that programs keep in the server
+  (pixmaps) are good for nothing else.
 - `x11.bare` makes a window without a frame that lies over the others and
   is in no list, for a menu. It gets the keyboard only when it asks with
   `_NET_ACTIVE_WINDOW`, and hears that it lost it (`x11.FOCUS`) when the
