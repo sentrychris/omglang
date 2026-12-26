@@ -1,0 +1,254 @@
+# tools/os/kernel/ipc.omg
+#
+# What shared memory, semaphores and messages of System V have in common (raw-mode x86-64):
+# segments.omg, semaphores.omg and letters.omg. Things of these kinds are found by a key that
+# programs agree on, or by a number. They belong to a user, have a mode as a file has, and
+# stay when nobody uses them, until somebody removes them.
+#
+# The number says where the thing is in the table of its kind, and how many have been removed
+# before it was made, so an old number does not mean a new thing.
+
+alloc IPC_SEGMENTS     := 0               # the kinds
+alloc IPC_SEMAPHORES   := 1
+alloc IPC_LETTERS      := 2
+
+alloc IPC_NEW          := 0x200           # IPC_CREAT, IPC_EXCL and IPC_NOWAIT
+alloc IPC_ONLY_NEW     := 0x400
+alloc IPC_AT_ONCE      := 0x800
+
+alloc IPC_REMOVE       := 0               # what the calls with "ctl" can do
+alloc IPC_SET          := 1
+alloc IPC_STAT         := 2
+alloc IPC_INFO         := 3
+
+alloc IPC_MOST         := 32000           # of semaphores and queues, as on Linux
+alloc IPC_PLACES       := 32768
+alloc IPC_ROOM         := 64              # places of the first table
+alloc IPC_TELL_SIZE    := 48              # struct ipc64_perm
+
+# How each of these things begins.
+alloc Ipc := __layout({
+    id: 8,
+    key: 8,                                 # 0: found by its number only
+    mode: 8,
+    uid: 8, gid: 8,                         # who it belongs to
+    made_uid: 8, made_gid: 8,
+    changed: 8                              # when, in seconds
+})
+
+alloc IpcKind := __layout({ table: 8, room: 8, count: 8, most: 8, removed: 8 })
+
+alloc ipc_kinds        := 0               # one IpcKind for each. Interrupts are off for these
+alloc ipc_bytes        := 0               # what semaphores and messages take of the memory
+
+proc ipc_init() {
+    ipc_kinds := kcalloc(3 * __sizeof(IpcKind))
+    if ipc_kinds == 0 { return 0 }
+    alloc i := 0
+    loop i < 3 {
+        alloc k := IpcKind(ipc_kind(i))
+        k.most := i == IPC_SEGMENTS ? SEGMENTS_MOST : IPC_MOST
+        i += 1
+    }
+    return 1
+}
+
+proc ipc_kind(kind) { return ipc_kinds + kind * __sizeof(IpcKind) }
+proc ipc_count(kind) { return IpcKind(ipc_kind(kind)).count }
+proc ipc_now() { return __udiv(wall_ns(), 1_000_000_000) }
+
+# Whether `n` more bytes fit into the eighth of the memory that all of them may take.
+proc ipc_fits(n) { return ipc_bytes + n <= pmm_total_pages << 9 }
+
+# The thing at a place of the table, or 0.
+proc ipc_at(kind, place) {
+    alloc k := IpcKind(ipc_kind(kind))
+    if place < 0 or place >= k.room { return 0 }
+    return __peek64(k.table + place * 8)
+}
+
+# The one with this number, or 0.
+proc ipc_find(kind, id) {
+    if id < 0 { return 0 }
+    alloc o := Ipc(ipc_at(kind, id & (IPC_PLACES - 1)))
+    if o == 0 { return 0 }
+    return o.id == id ? o : 0
+}
+
+# What the calls with "get" find for a key: the thing, 0 when a new one is to be made, or an
+# error.
+proc ipc_known(kind, key, flags) {
+    if key == 0 { return 0 }
+    alloc k := IpcKind(ipc_kind(kind))
+    alloc i := 0
+    loop i < k.room {
+        alloc o := Ipc(__peek64(k.table + i * 8))
+        i += 1
+        if o == 0 { continue }
+        if o.key != key { continue }
+        return (flags & (IPC_NEW | IPC_ONLY_NEW)) == (IPC_NEW | IPC_ONLY_NEW) ? 0 - EEXIST : o
+    }
+    return (flags & IPC_NEW) == 0 ? 0 - ENOENT : 0
+}
+
+# Give a new one its number, and to program p. Returns the number or an error.
+proc ipc_add(p, kind, o, key, flags) {
+    alloc k := IpcKind(ipc_kind(kind))
+    if k.count >= k.most { return 0 - ENOSPC }
+    alloc place := 0
+    loop ipc_at(kind, place) != 0 { place += 1 }
+    if place >= k.room {
+        alloc room := max2(k.room * 2, IPC_ROOM)
+        alloc table := kcalloc(room * 8)
+        if table == 0 { return 0 - ENOMEM }
+        __memcpy(table, k.table, k.room * 8)
+        kfree(k.table)
+        k.table := table
+        k.room := room
+    }
+    o := Ipc(o)
+    o.id := (k.removed & 0xFFFF) << 15 | place
+    o.key := key
+    o.mode := flags & 0x1FF
+    o.uid := __peek64(p + P_EUID)
+    o.gid := __peek64(p + P_EGID)
+    o.made_uid := o.uid
+    o.made_gid := o.gid
+    o.changed := ipc_now()
+    __poke64(k.table + place * 8, o)
+    k.count += 1
+    return o.id
+}
+
+# Nobody finds it any more.
+proc ipc_take_out(kind, o) {
+    alloc k := IpcKind(ipc_kind(kind))
+    __poke64(k.table + (Ipc(o).id & (IPC_PLACES - 1)) * 8, 0)
+    k.count -= 1
+    k.removed += 1
+    # A table that has grown is given back with the last of them.
+    if k.count == 0 and k.room > IPC_ROOM {
+        kfree(k.table)
+        k.table := 0
+        k.room := 0
+    }
+    return 0
+}
+
+# The highest place that is taken, which is what the calls with "ctl" return for IPC_INFO.
+proc ipc_last(kind) {
+    alloc place := IpcKind(ipc_kind(kind)).room - 1
+    loop place > 0 and ipc_at(kind, place) == 0 { place -= 1 }
+    return max2(place, 0)
+}
+
+# May the program do with it what `want` says, in one of the three places of a mode?
+proc ipc_may(p, o, want) {
+    o := Ipc(o)
+    alloc me := __peek64(p + P_EUID)
+    alloc mode := o.mode
+    if me == o.uid or me == o.made_uid {
+        mode := mode >> 6
+    } elif user_in_group(p, o.gid) != 0 or user_in_group(p, o.made_gid) != 0 {
+        mode := mode >> 3
+    }
+    want := (want >> 6) | (want >> 3) | want
+    return (want & (-1 ^ mode) & 7) == 0 or user_can(p, CAP_IPC_OWNER)
+}
+
+# May it change or remove it?
+proc ipc_is_mine(p, o) {
+    alloc me := __peek64(p + P_EUID)
+    return me == Ipc(o).uid or me == Ipc(o).made_uid or user_can(p, CAP_SYS_ADMIN)
+}
+
+# struct ipc64_perm, with which all the answers to IPC_STAT begin.
+proc ipc_tell(o, buf) {
+    o := Ipc(o)
+    __memset(buf, 0, IPC_TELL_SIZE)
+    __poke32(buf, o.key)
+    __poke32(buf + 4, o.uid)
+    __poke32(buf + 8, o.gid)
+    __poke32(buf + 12, o.made_uid)
+    __poke32(buf + 16, o.made_gid)
+    __poke32(buf + 20, o.mode)
+    return __poke16(buf + 24, o.id >> 15)
+}
+
+# And the same for IPC_SET: who it belongs to from now on, and the mode.
+proc ipc_put(o, buf) {
+    if __peek32(buf + 4) > 0xFFFF or __peek32(buf + 8) > 0xFFFF { return 0 - EINVAL }
+    o := Ipc(o)
+    o.uid := __peek32(buf + 4)
+    o.gid := __peek32(buf + 8)
+    o.mode := (o.mode & (-512)) | (__peek32(buf + 20) & 0x1FF)
+    o.changed := ipc_now()
+    return 0
+}
+
+# === /proc/sysvipc ==========================================================
+
+proc text_octal(t, n, width) {
+    alloc at := (width - 1) * 3
+    alloc begun := 0
+    loop at >= 0 {
+        alloc digit := (n >> at) & 7
+        if digit != 0 or at == 0 { begun := 1 }
+        text_char(t, begun ? 48 + digit : 32)
+        at -= 3
+    }
+    return 0
+}
+
+# The three files, which the command ipcs reads.
+proc ipc_text(t, name) {
+    alloc kind := -1
+    if cstr_eq_omg(name, "shm") != 0 {
+        kind := IPC_SEGMENTS
+        text_say(t, "       key      shmid perms                  size  cpid  lpid nattch   uid   gid  cuid  cgid      atime      dtime      ctime                   rss                  swap\n")
+    }
+    if cstr_eq_omg(name, "sem") != 0 {
+        kind := IPC_SEMAPHORES
+        text_say(t, "       key      semid perms      nsems   uid   gid  cuid  cgid      otime      ctime\n")
+    }
+    if cstr_eq_omg(name, "msg") != 0 {
+        kind := IPC_LETTERS
+        text_say(t, "       key      msqid perms      cbytes       qnum lspid lrpid   uid   gid  cuid  cgid      stime      rtime      ctime\n")
+    }
+    if kind < 0 { return 0 - ENOENT }
+    if kind == IPC_SEGMENTS { fs_enter() }
+    alloc place := 0
+    loop place < IpcKind(ipc_kind(kind)).room {
+        text_room(t, 512)                       # before interrupts are off
+        alloc flags := hal_irq_save()
+        alloc o := Ipc(ipc_at(kind, place))
+        if o != 0 {
+            text_dec_wide(t, to_int(o.key), 10, 32)
+            text_char(t, 32)
+            text_dec_wide(t, o.id, 10, 32)
+            text_say(t, "  ")
+            text_octal(t, o.mode, 4)
+            if kind == IPC_SEGMENTS { segment_text(t, o) }
+            if kind == IPC_SEMAPHORES { semaphores_text(t, o) }
+            if kind == IPC_LETTERS { letters_text(t, o) }
+            text_char(t, 10)
+        }
+        hal_irq_restore(flags)
+        place += 1
+    }
+    if kind == IPC_SEGMENTS { fs_leave() }
+    return 0
+}
+
+proc ipc_word(t, n, width) {
+    text_char(t, 32)
+    return text_dec_wide(t, n, width, 32)
+}
+
+proc ipc_owners_text(t, o) {
+    o := Ipc(o)
+    ipc_word(t, o.uid, 5)
+    ipc_word(t, o.gid, 5)
+    ipc_word(t, o.made_uid, 5)
+    return ipc_word(t, o.made_gid, 5)
+}

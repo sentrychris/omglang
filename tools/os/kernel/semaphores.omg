@@ -1,0 +1,530 @@
+# tools/os/kernel/semaphores.omg
+#
+# Semaphores of System V: semget, semop, semtimedop, semctl (raw-mode x86-64). Newer programs
+# use those of the C library, which are a word in shared memory and futex. These are for old
+# ones, and for what only they can do: change several numbers in one step, and have the
+# kernel take a change back when the program ends (SEM_UNDO).
+#
+# A set has up to 32,000 numbers from 0 to 32,767. A call brings a list of changes. Either all
+# of them are possible and happen at once, or the program waits, and nothing has happened.
+# Those that wait are in a line. Whoever changes a number goes through that line and does for
+# each what it waits for, if that is possible now. So nobody who comes later can take
+# something away from one that has just been woken.
+#
+# Interrupts are off for all of this.
+
+alloc SEM_NUMBERS_MOST := 32000           # in a set,
+alloc SEM_CHANGES_MOST := 500             # in one call,
+alloc SEM_LARGEST      := 32767           # and what each can be, as on Linux
+alloc SEM_TELL_SIZE    := 104             # struct semid64_ds
+
+alloc SEM_UNDO         := 0x1000
+alloc SEM_CHANGE_SIZE  := 6               # struct sembuf: which, how much, how
+
+alloc SemSet := __layout({
+    id: 8, key: 8, mode: 8, uid: 8, gid: 8, made_uid: 8, made_gid: 8, changed: 8,       # as Ipc
+    count: 8,
+    values: 8,                              # 4 bytes each, and then the programs that changed
+                                            # them last
+    used: 8,                                # when
+    waits: "SemWait",                       # the first in line
+    undos: "SemUndo"
+})
+
+alloc SemWait := __layout({
+    next: "SemWait",
+    result: 8,                              # SEM_WAITS until there is one
+    p: 8,
+    undo: 8,
+    count: 8,                               # of the changes, which are behind this
+    at: 8, zero: 8                          # which number it waits for, and whether for a 0
+})
+
+alloc SEM_WAITS        := 1
+
+# What a program has changed with SEM_UNDO, the other way round: 2 bytes for each number
+# behind this.
+alloc SemUndo := __layout({
+    next: "SemUndo",                        # of the same program (P_UNDO),
+    beside: "SemUndo",                      # and of the same set
+    set: 8,
+    p: 8
+})
+
+alloc sem_at           := 0               # where sems_try has got stuck,
+alloc sem_zero         := 0               # and whether it wanted a 0 there
+
+proc int16(v) { return v > 32767 ? v - 65536 : v }
+
+proc sem_which(changes, i) { return __peek16(changes + i * SEM_CHANGE_SIZE) }
+proc sem_by(changes, i) { return int16(__peek16(changes + i * SEM_CHANGE_SIZE + 2)) }
+proc sem_how(changes, i) { return __peek16(changes + i * SEM_CHANGE_SIZE + 4) }
+
+# Do all of these changes, or none. Returns 0, SEM_WAITS, or an error.
+proc sems_try(set, changes, n, p, undo) {
+    alloc s := SemSet(set)
+    alloc i := 0
+    alloc r := 0
+    loop i < n {
+        alloc which := sem_which(changes, i)
+        alloc by := sem_by(changes, i)
+        alloc v := __peek32(s.values + which * 4)
+        sem_at := which
+        sem_zero := by == 0
+        if by == 0 ? v != 0 : v + by < 0 {
+            r := (sem_how(changes, i) & IPC_AT_ONCE) != 0 ? 0 - EAGAIN : SEM_WAITS
+            break
+        }
+        if v + by > SEM_LARGEST {
+            r := 0 - ERANGE
+            break
+        }
+        if (sem_how(changes, i) & SEM_UNDO) != 0 {
+            alloc back := undo + __sizeof(SemUndo) + which * 2
+            alloc sum := int16(__peek16(back)) - by
+            if sum < -32768 or sum > SEM_LARGEST {
+                r := 0 - ERANGE
+                break
+            }
+            __poke16(back, sum)
+        }
+        __poke32(s.values + which * 4, v + by)
+        i += 1
+    }
+    if r == 0 {
+        alloc pid := prog_pid(p)
+        loop i > 0 {
+            i -= 1
+            __poke32(s.values + (s.count + sem_which(changes, i)) * 4, pid)
+        }
+        s.used := ipc_now()
+        return 0
+    }
+    loop i > 0 {                                # as if nothing had happened
+        i -= 1
+        alloc which := sem_which(changes, i)
+        alloc by := sem_by(changes, i)
+        __poke32(s.values + which * 4, __peek32(s.values + which * 4) - by)
+        if (sem_how(changes, i) & SEM_UNDO) != 0 {
+            alloc back := undo + __sizeof(SemUndo) + which * 2
+            __poke16(back, int16(__peek16(back)) + by)
+        }
+    }
+    return r
+}
+
+proc sems_change(changes, n) {
+    alloc i := 0
+    loop i < n and sem_by(changes, i) == 0 { i += 1 }
+    return i < n
+}
+
+# Something in the set has changed: who can go on now?
+proc sems_go_on(set) {
+    alloc s := SemSet(set)
+    alloc w := SemWait(s.waits)
+    loop w != 0 {
+        alloc next := w.next
+        alloc changes := w + __sizeof(SemWait)
+        alloc r := sems_try(s, changes, w.count, w.p, w.undo)
+        if r == SEM_WAITS {
+            w.at := sem_at
+            w.zero := sem_zero
+        } else {
+            sem_leave_line(s, w)
+            w.result := r
+            sched_wake(w)
+            if r == 0 and sems_change(changes, w.count) { next := s.waits }     # once more from the start
+        }
+        w := SemWait(next)
+    }
+    return 0
+}
+
+proc sem_leave_line(set, w) {
+    alloc s := SemSet(set)
+    if s.waits == w {
+        s.waits := SemWait(w).next
+        return 0
+    }
+    alloc at := SemWait(s.waits)
+    loop at.next != w { at := SemWait(at.next) }
+    at.next := SemWait(w).next
+    return 0
+}
+
+proc sem_join_line(set, w) {
+    alloc s := SemSet(set)
+    w := SemWait(w)
+    w.next := 0
+    if s.waits == 0 {
+        s.waits := w
+        return 0
+    }
+    alloc at := SemWait(s.waits)
+    loop at.next != 0 { at := SemWait(at.next) }
+    at.next := w
+    return 0
+}
+
+# === What Is Taken Back =====================================================
+
+# What program p has to take back in this set: made if there is nothing yet, or 0.
+proc sem_undo_of(p, set) {
+    alloc lead := __peek64(p + P_LEAD)
+    alloc s := SemSet(set)
+    alloc u := SemUndo(__peek64(lead + P_UNDO))
+    loop u != 0 {
+        if u.set == set { return u }
+        u := SemUndo(u.next)
+    }
+    alloc size := __sizeof(SemUndo) + s.count * 2
+    if ipc_fits(size) == 0 { return 0 }
+    u := SemUndo(kcalloc(size))
+    if u == 0 { return 0 }
+    ipc_bytes += size
+    u.set := set
+    u.p := lead
+    u.next := __peek64(lead + P_UNDO)
+    __poke64(lead + P_UNDO, u)
+    u.beside := s.undos
+    s.undos := u
+    return u
+}
+
+# With the set, or when the program has ended.
+proc sem_undo_free(undo) {
+    alloc u := SemUndo(undo)
+    alloc s := SemSet(u.set)
+    ipc_bytes -= __sizeof(SemUndo) + s.count * 2
+    if __peek64(u.p + P_UNDO) == u {
+        __poke64(u.p + P_UNDO, u.next)
+    } else {
+        alloc at := SemUndo(__peek64(u.p + P_UNDO))
+        loop at.next != u { at := SemUndo(at.next) }
+        at.next := u.next
+    }
+    if s.undos == u {
+        s.undos := u.beside
+    } else {
+        alloc at := SemUndo(s.undos)
+        loop at.beside != u { at := SemUndo(at.beside) }
+        at.beside := u.beside
+    }
+    return kfree(u)
+}
+
+# The whole program p has ended.
+proc sems_undo(p) {
+    alloc flags := hal_irq_save()
+    loop __peek64(p + P_UNDO) != 0 {
+        alloc u := SemUndo(__peek64(p + P_UNDO))
+        alloc s := SemSet(u.set)
+        alloc i := 0
+        loop i < s.count {
+            alloc by := int16(__peek16(u + __sizeof(SemUndo) + i * 2))
+            if by != 0 {
+                __poke32(s.values + i * 4, max2(min2(__peek32(s.values + i * 4) + by, SEM_LARGEST), 0))
+                __poke32(s.values + (s.count + i) * 4, __peek64(p + P_PID))
+            }
+            i += 1
+        }
+        s.used := ipc_now()
+        sem_undo_free(u)
+        sems_go_on(s)
+        hal_irq_restore(flags)
+        flags := hal_irq_save()
+    }
+    return hal_irq_restore(flags)
+}
+
+# === The Calls ==============================================================
+
+proc sys_semget(p, key, n, flags) {
+    key := to_int(key)
+    n := to_int(n)
+    if n < 0 or n > SEM_NUMBERS_MOST { return 0 - EINVAL }
+    # Made before it is known whether it is needed, because a large one takes a while.
+    alloc s := SemSet(kcalloc(__sizeof(SemSet)))
+    alloc values := kcalloc(max2(n, 1) * 8)
+    alloc flags_were := hal_irq_save()
+    alloc known := SemSet(ipc_known(IPC_SEMAPHORES, key, flags))
+    alloc r := known
+    if known > 0 {
+        r := 0 - EINVAL
+        if n <= known.count { r := ipc_may(p, known, flags) ? known.id : 0 - EACCES }
+    } elif known == 0 {
+        if n == 0 {
+            r := 0 - EINVAL
+        } elif s == 0 or values == 0 {
+            r := 0 - ENOMEM
+        } elif ipc_fits(n * 8) == 0 {
+            r := 0 - ENOSPC
+        } else {
+            s.count := n
+            s.values := values
+            r := ipc_add(p, IPC_SEMAPHORES, s, key, flags)
+            if r >= 0 {
+                ipc_bytes += n * 8
+                s := 0
+                values := 0
+            }
+        }
+    }
+    hal_irq_restore(flags_were)
+    kfree(s)
+    kfree(values)
+    return r
+}
+
+# Nobody has it any more, and all who wait for it hear of that.
+proc sems_free(set) {
+    alloc s := SemSet(set)
+    loop s.waits != 0 {
+        alloc w := SemWait(s.waits)
+        s.waits := w.next
+        w.result := 0 - EIDRM
+        sched_wake(w)
+    }
+    loop s.undos != 0 { sem_undo_free(s.undos) }
+    ipc_take_out(IPC_SEMAPHORES, s)
+    ipc_bytes -= s.count * 8
+    kfree(s.values)
+    return kfree(s)
+}
+
+# With a time in `utime` that is the longest it waits.
+proc sys_semop(p, id, uchanges, n, utime) {
+    id := to_int(id)
+    n := n & 0xFFFFFFFF
+    alloc end_ns := wait_deadline(p, utime, 1)
+    if end_ns < -1 { return end_ns }
+    if n > SEM_CHANGES_MOST { return 0 - E2BIG }
+    if n < 1 or id < 0 { return 0 - EINVAL }
+    alloc w := SemWait(kcalloc(__sizeof(SemWait) + n * SEM_CHANGE_SIZE))
+    if w == 0 { return 0 - ENOMEM }
+    alloc r := 0 - EFAULT
+    if copy_from_user(__peek64(p + P_AS), w + __sizeof(SemWait), uchanges, n * SEM_CHANGE_SIZE) != 0 {
+        w.p := p
+        w.count := n
+        alloc flags := hal_irq_save()
+        r := sems_do(p, id, w, end_ns)
+        hal_irq_restore(flags)
+    }
+    kfree(w)
+    return r
+}
+
+proc sems_do(p, id, w, end_ns) {
+    alloc s := SemSet(ipc_find(IPC_SEMAPHORES, id))
+    if s == 0 { return 0 - EINVAL }
+    w := SemWait(w)
+    alloc n := w.count
+    alloc changes := w + __sizeof(SemWait)
+    alloc undoes := 0
+    alloc i := 0
+    loop i < n {
+        if sem_which(changes, i) >= s.count { return 0 - EFBIG }
+        undoes := undoes | (sem_how(changes, i) & SEM_UNDO)
+        i += 1
+    }
+    alloc alters := sems_change(changes, n)
+    if ipc_may(p, s, alters ? 0x92 : 0x124) == 0 { return 0 - EACCES }
+    if undoes != 0 {
+        w.undo := sem_undo_of(p, s)
+        if w.undo == 0 { return 0 - ENOMEM }
+    }
+    alloc r := sems_try(s, changes, n, p, w.undo)
+    if r != SEM_WAITS {
+        if r == 0 and alters { sems_go_on(s) }
+        return r
+    }
+    w.at := sem_at
+    w.zero := sem_zero
+    w.result := SEM_WAITS
+    sem_join_line(s, w)
+    # Whoever takes it out of the line says how it has ended. The set can be gone then.
+    loop w.result == SEM_WAITS and r == SEM_WAITS {
+        if called_away(p) != 0 {
+            r := 0 - EINTR                      # never made again, as on Linux
+        } elif end_ns >= 0 and clock_ns() >= end_ns {
+            r := 0 - EAGAIN
+        } else {
+            wait_till(w, end_ns)
+        }
+    }
+    if w.result != SEM_WAITS { return w.result }
+    sem_leave_line(s, w)
+    return r
+}
+
+alloc SEM_GET_PID      := 11
+alloc SEM_GET          := 12
+alloc SEM_GET_ALL      := 13
+alloc SEM_WAIT_MORE    := 14              # how many wait for a number to grow,
+alloc SEM_WAIT_ZERO    := 15              # and how many for it to be 0
+alloc SEM_SET          := 16
+alloc SEM_SET_ALL      := 17
+alloc SEM_STAT         := 18              # by its place in the table and not its number
+alloc SEM_INFO         := 19
+alloc SEM_STAT_ANY     := 20
+
+proc sys_semctl(p, id, which, what, arg) {
+    id := to_int(id)
+    which := to_int(which)
+    what := to_int(what)
+    if id < 0 or what < 0 or what > SEM_STAT_ANY or (what > IPC_INFO and what < SEM_GET_PID) { return 0 - EINVAL }
+    alloc buf := __peek64(p + P_BUF)
+    alloc space := __peek64(p + P_AS)
+    if what == IPC_INFO or what == SEM_INFO {
+        __memset(buf, 0, 40)
+        alloc flags := hal_irq_save()
+        __poke32(buf + 4, IPC_MOST)
+        __poke32(buf + 8, IPC_MOST * SEM_NUMBERS_MOST)
+        __poke32(buf, IPC_MOST * SEM_NUMBERS_MOST)
+        __poke32(buf + 12, IPC_MOST * SEM_NUMBERS_MOST)
+        __poke32(buf + 16, SEM_NUMBERS_MOST)
+        __poke32(buf + 20, SEM_CHANGES_MOST)
+        __poke32(buf + 24, SEM_CHANGES_MOST)
+        __poke32(buf + 28, 20)
+        __poke32(buf + 32, SEM_LARGEST)
+        __poke32(buf + 36, SEM_LARGEST)
+        alloc last := ipc_last(IPC_SEMAPHORES)
+        if what == SEM_INFO {
+            alloc sum := 0
+            alloc place := 0
+            loop place <= last {
+                alloc one := SemSet(ipc_at(IPC_SEMAPHORES, place))
+                if one != 0 { sum += one.count }
+                place += 1
+            }
+            __poke32(buf + 28, ipc_count(IPC_SEMAPHORES))
+            __poke32(buf + 36, sum)
+        }
+        hal_irq_restore(flags)
+        return copy_to_user(space, arg, buf, 40) == 0 ? 0 - EFAULT : last
+    }
+    if what == IPC_SET {
+        if copy_from_user(space, buf, arg, SEM_TELL_SIZE) == 0 { return 0 - EFAULT }
+    }
+    if what == SEM_SET {
+        arg := to_int(arg)
+        if arg < 0 or arg > SEM_LARGEST { return 0 - ERANGE }
+    }
+    if what == SEM_GET_ALL or what == SEM_SET_ALL { return sems_all(p, id, what, arg) }
+    alloc flags := hal_irq_save()
+    alloc r := sem_control(p, id, which, what, arg)
+    hal_irq_restore(flags)
+    if r >= 0 and (what == IPC_STAT or what == SEM_STAT or what == SEM_STAT_ANY) {
+        if copy_to_user(space, arg, buf, SEM_TELL_SIZE) == 0 { return 0 - EFAULT }
+    }
+    return r
+}
+
+proc sem_control(p, id, which, what, arg) {
+    alloc buf := __peek64(p + P_BUF)
+    alloc by_place := what == SEM_STAT or what == SEM_STAT_ANY
+    alloc s := SemSet(by_place ? ipc_at(IPC_SEMAPHORES, id) : ipc_find(IPC_SEMAPHORES, id))
+    if s == 0 { return 0 - EINVAL }
+    if what == IPC_REMOVE or what == IPC_SET {
+        if ipc_is_mine(p, s) == 0 { return 0 - EPERM }
+        return what == IPC_SET ? ipc_put(s, buf) : sems_free(s) * 0
+    }
+    if what != SEM_STAT_ANY and ipc_may(p, s, what == SEM_SET ? 0x92 : 0x124) == 0 { return 0 - EACCES }
+    if what == IPC_STAT or by_place {
+        __memset(buf, 0, SEM_TELL_SIZE)
+        ipc_tell(s, buf)
+        __poke64(buf + 48, s.used)
+        __poke64(buf + 64, s.changed)
+        __poke64(buf + 80, s.count)
+        return by_place ? s.id : 0
+    }
+    if which < 0 or which >= s.count { return 0 - EINVAL }
+    if what == SEM_GET { return __peek32(s.values + which * 4) }
+    if what == SEM_GET_PID { return __peek32(s.values + (s.count + which) * 4) }
+    if what == SEM_SET {
+        __poke32(s.values + which * 4, arg)
+        __poke32(s.values + (s.count + which) * 4, prog_pid(p))
+        sems_forget(s, which, which + 1)
+        s.changed := ipc_now()
+        return sems_go_on(s)
+    }
+    alloc n := 0
+    alloc w := SemWait(s.waits)
+    loop w != 0 {
+        n += w.at == which and w.zero == (what == SEM_WAIT_ZERO)
+        w := SemWait(w.next)
+    }
+    return n
+}
+
+# These numbers have been set, so nothing about them is taken back any more.
+proc sems_forget(set, from, to) {
+    alloc u := SemUndo(SemSet(set).undos)
+    loop u != 0 {
+        __memset(u + __sizeof(SemUndo) + from * 2, 0, (to - from) * 2)
+        u := SemUndo(u.beside)
+    }
+    return 0
+}
+
+# All numbers of a set at once, 2 bytes each.
+proc sems_all(p, id, what, uat) {
+    alloc want := what == SEM_SET_ALL ? 0x92 : 0x124
+    alloc space := __peek64(p + P_AS)
+    alloc flags := hal_irq_save()
+    alloc s := SemSet(ipc_find(IPC_SEMAPHORES, id))
+    alloc n := s == 0 ? 0 : s.count
+    alloc may := s == 0 ? 0 : ipc_may(p, s, want)
+    hal_irq_restore(flags)
+    if n == 0 { return 0 - EINVAL }
+    if may == 0 { return 0 - EACCES }
+    alloc list := kmalloc(n * 2)
+    if list == 0 { return 0 - ENOMEM }
+    alloc r := 0
+    alloc i := 0
+    if what == SEM_SET_ALL {
+        if copy_from_user(space, list, uat, n * 2) == 0 { r := 0 - EFAULT }
+        loop i < n and r == 0 {
+            if __peek16(list + i * 2) > SEM_LARGEST { r := 0 - ERANGE }
+            i += 1
+        }
+    }
+    if r == 0 {
+        flags := hal_irq_save()
+        if ipc_find(IPC_SEMAPHORES, id) != s {
+            r := 0 - EIDRM                      # by somebody else, meanwhile
+        } else {
+            i := 0
+            loop i < n {
+                if what == SEM_SET_ALL {
+                    __poke32(s.values + i * 4, __peek16(list + i * 2))
+                    __poke32(s.values + (n + i) * 4, prog_pid(p))
+                } else {
+                    __poke16(list + i * 2, __peek32(s.values + i * 4))
+                }
+                i += 1
+            }
+            if what == SEM_SET_ALL {
+                sems_forget(s, 0, n)
+                s.changed := ipc_now()
+                sems_go_on(s)
+            }
+        }
+        hal_irq_restore(flags)
+    }
+    if r == 0 and what == SEM_GET_ALL {
+        if copy_to_user(space, uat, list, n * 2) == 0 { r := 0 - EFAULT }
+    }
+    kfree(list)
+    return r
+}
+
+# Its line in /proc/sysvipc/sem.
+proc semaphores_text(t, set) {
+    alloc s := SemSet(set)
+    ipc_word(t, s.count, 10)
+    ipc_owners_text(t, s)
+    ipc_word(t, s.used, 10)
+    return ipc_word(t, s.changed, 10)
+}
