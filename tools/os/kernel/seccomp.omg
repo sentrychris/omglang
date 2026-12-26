@@ -1,0 +1,519 @@
+# tools/os/kernel/seccomp.omg
+#
+# Programs that give up system calls for good (raw-mode x86-64), as on Linux: before a
+# program looks at something that a stranger has made, it says which calls it still needs,
+# and whoever takes it over has no others.
+#
+# In the strict mode those are read, write, exit and the return from a handler. Else the
+# program hands over a filter: a small program for the BSD packet filter's machine, which has
+# two registers (A and X), sixteen words of memory and only jumps forwards, so it always comes
+# to an end. For each call it gets
+#
+#   0   u32      the number of the call
+#   4   u32      the kind of processor, SC_ARCH
+#   8   u64      where the program was
+#   16  u64[6]   the arguments, but not what they point to
+#
+# and says what becomes of the call. Filters add up: a new one is asked before those that are
+# there, all are asked, and the strictest answer counts. Children, threads and what a program
+# is replaced with keep them. Nobody can take one away.
+#
+# Most calls of a filtered program are allowed whatever their arguments are. For which numbers
+# that is so is found out once, when a filter comes (as Linux does it too), and those cost no
+# more than a look at a bit.
+#
+# Not there: filters that ask another program (SECCOMP_FILTER_FLAG_NEW_LISTENER). The kernel
+# says so when it is asked.
+
+alloc SC_STRICT        := 1               # P_FILTER: nothing (0), the strict mode, or the newest Filter
+alloc SC_ARCH          := 0xC000_003E
+
+alloc Filter := __layout({
+    before: "Filter",                     # the one that was there first, or 0
+    users: 8,                             # threads and newer filters that have it
+    total: 8,                             # instructions of all from here on, and 4 for each
+    count: 8,
+    log: 8                                # 1: what is not simply allowed goes to the log
+})
+alloc FILTER_ALWAYS    := __sizeof(Filter) # a bit for each of the calls that are always allowed
+alloc FILTER_CODE      := FILTER_ALWAYS + 64 # u16 what, u8 and u8 how far to jump, u32 number
+alloc FILTER_CALLS     := 512
+alloc FILTER_LONGEST   := 4096
+alloc FILTER_ALL       := 32768
+
+alloc SC_KILL_PROCESS  := 0x8000_0000     # the upper half of the answer, the strictest first
+alloc SC_KILL_THREAD   := 0
+alloc SC_TRAP          := 0x0003_0000     # SIGSYS
+alloc SC_ERRNO         := 0x0005_0000     # the call fails, the lower half says how
+alloc SC_ASK           := 0x7FC0_0000     # another program decides: there is none
+alloc SC_TRACE         := 0x7FF0_0000     # a debugger decides
+alloc SC_LOG           := 0x7FFC_0000
+alloc SC_ALLOW         := 0x7FFF_0000
+alloc SC_UNKNOWN       := -1              # filter_run: that depends on the arguments
+
+alloc FILTER_TSYNC     := 1               # flags: for all threads of the program
+alloc FILTER_LOG       := 2
+alloc FILTER_SPEC      := 4               # about guesses of the processor
+alloc FILTER_ESRCH     := 16              # an error instead of a PID, when a thread cannot
+alloc FILTER_FLAGS     := 23
+
+alloc SC_LINES         := 10              # how many lines in a second go to the log
+alloc sc_told          := 0
+alloc sc_second        := 0
+
+# === The Machine ============================================================
+
+# Whether the machine can run this. Each instruction must be known, stay inside of the filter
+# and the call, not divide by 0, and read only words of memory that were written on every way
+# there. `seen` has 2 bytes for each instruction: the words that are written when it is reached.
+proc filter_good(code, count, seen) {
+    __memset(seen, 255, count * 2)
+    alloc have := 0
+    alloc i := 0
+    loop i < count {
+        alloc at := code + i * 8
+        alloc what := __peek16(at)
+        alloc k := __peek32(at + 4)
+        alloc left := count - i - 1             # instructions behind this one
+        have := have & __peek16(seen + i * 2)
+        if what == 0x20 {                       # A = a word of the call
+            if k >= 64 or (k & 3) != 0 { return 0 }
+        } elif what == 0x15 or what == 0x35 or what == 0x25 or what == 0x45 or what == 0x1D or what == 0x3D or what == 0x2D or what == 0x4D {
+            # ==, >=, > and & with a number or with X
+            alloc yes := __peek8(at + 2)
+            alloc no := __peek8(at + 3)
+            if yes >= left or no >= left { return 0 }
+            alloc there := seen + (i + 1 + yes) * 2
+            __poke16(there, __peek16(there) & have)
+            there := seen + (i + 1 + no) * 2
+            __poke16(there, __peek16(there) & have)
+            have := 0xFFFF
+        } elif what == 0x05 {                   # jump
+            if k >= left { return 0 }
+            alloc there := seen + (i + 1 + k) * 2
+            __poke16(there, __peek16(there) & have)
+            have := 0xFFFF
+        } elif what == 0x02 or what == 0x03 {   # a word of memory = A, or X
+            if k >= 16 { return 0 }
+            have := have | (1 << k)
+        } elif what == 0x60 or what == 0x61 {   # and the other way round
+            if k >= 16 { return 0 }
+            if (have & (1 << k)) == 0 { return 0 }
+        } elif what == 0x34 {                   # A / number
+            if k == 0 { return 0 }
+        } elif what == 0x64 or what == 0x74 {   # A << number, A >> number
+            if k >= 32 { return 0 }
+        } elif filter_simple(what) == 0 {
+            return 0
+        }
+        i += 1
+    }
+    alloc last := __peek16(code + count * 8 - 8)
+    return last == 0x06 or last == 0x16
+}
+
+# The instructions that are right whatever is in them.
+proc filter_simple(what) {
+    if what == 0x06 or what == 0x16 { return 1 }                        # the answer: a number, or A
+    if what == 0x00 or what == 0x01 { return 1 }                        # A or X = a number
+    if what == 0x80 or what == 0x81 { return 1 }                        # or the size of the call, 64
+    if what == 0x07 or what == 0x87 or what == 0x84 { return 1 }        # X = A, A = X, A = -A
+    if what == 0x04 or what == 0x14 or what == 0x24 { return 1 }        # + - * with a number
+    if what == 0x44 or what == 0x54 or what == 0xA4 { return 1 }        # | & ^
+    if what == 0x0C or what == 0x1C or what == 0x2C or what == 0x3C { return 1 }    # + - * / with X
+    if what == 0x4C or what == 0x5C or what == 0xAC { return 1 }        # | & ^
+    return what == 0x6C or what == 0x7C                                 # << >>
+}
+
+# What the filter says about the call at `data`, behind which the machine has its memory. With
+# `sure`, only the number and the kind of processor are known: if it looks at anything else, the
+# result is SC_UNKNOWN.
+proc filter_run(f, data, sure) {
+    alloc at := f + FILTER_CODE
+    alloc a := 0
+    alloc x := 0
+    loop 1 {
+        alloc what := __peek16(at)
+        alloc k := __peek32(at + 4)
+        if what == 0x15 {
+            at += (a == k ? __peek8(at + 2) : __peek8(at + 3)) * 8
+        } elif what == 0x20 {
+            if sure and k > 4 { return SC_UNKNOWN }
+            a := __peek32(data + k)
+        } elif what == 0x06 {
+            return k
+        } elif what == 0x35 {
+            at += (a >= k ? __peek8(at + 2) : __peek8(at + 3)) * 8
+        } elif what == 0x25 {
+            at += (a > k ? __peek8(at + 2) : __peek8(at + 3)) * 8
+        } elif what == 0x45 {
+            at += ((a & k) != 0 ? __peek8(at + 2) : __peek8(at + 3)) * 8
+        } elif what == 0x05 {
+            at += k * 8
+        } elif what == 0x54 {
+            a := a & k
+        } elif what == 0x1D {
+            at += (a == x ? __peek8(at + 2) : __peek8(at + 3)) * 8
+        } elif what == 0x3D {
+            at += (a >= x ? __peek8(at + 2) : __peek8(at + 3)) * 8
+        } elif what == 0x2D {
+            at += (a > x ? __peek8(at + 2) : __peek8(at + 3)) * 8
+        } elif what == 0x4D {
+            at += ((a & x) != 0 ? __peek8(at + 2) : __peek8(at + 3)) * 8
+        } elif what == 0x16 {
+            return a
+        } elif what == 0x00 {
+            a := k
+        } elif what == 0x01 {
+            x := k
+        } elif what == 0x80 {
+            a := 64
+        } elif what == 0x81 {
+            x := 64
+        } elif what == 0x60 {
+            a := __peek32(data + 64 + k * 4)
+        } elif what == 0x61 {
+            x := __peek32(data + 64 + k * 4)
+        } elif what == 0x02 {
+            __poke32(data + 64 + k * 4, a)
+        } elif what == 0x03 {
+            __poke32(data + 64 + k * 4, x)
+        } elif what == 0x07 {
+            x := a
+        } elif what == 0x87 {
+            a := x
+        } elif what == 0x84 {
+            a := (0 - a) & 0xFFFF_FFFF
+        } else {
+            if (what & 8) != 0 { k := x }
+            alloc how := what & 0xF0
+            if how == 0x00 {
+                a := a + k
+            } elif how == 0x10 {
+                a := a - k
+            } elif how == 0x20 {
+                a := a * k
+            } elif how == 0x30 {
+                if k == 0 { return SC_KILL_THREAD }
+                a := __udiv(a, k)
+            } elif how == 0x40 {
+                a := a | k
+            } elif how == 0x50 {
+                a := a & k
+            } elif how == 0x60 {
+                a := a << (k & 31)
+            } elif how == 0x70 {
+                a := __lsr(a, k & 31)
+            } else {
+                a := a ^ k
+            }
+            a := a & 0xFFFF_FFFF
+        }
+        at += 8
+    }
+    return 0
+}
+
+# How strict an answer is: the least is the strictest.
+proc filter_rank(answer) { return to_int(answer & 0xFFFF_0000) }
+
+# === Filters of a Thread ====================================================
+
+proc filter_mode(p) {
+    alloc f := __peek64(p + P_FILTER)
+    return f > SC_STRICT ? 2 : f
+}
+
+proc filter_keep(f) {
+    if f > SC_STRICT {
+        alloc g := Filter(f)
+        alloc flags := hal_irq_save()
+        g.users += 1
+        hal_irq_restore(flags)
+    }
+    return f
+}
+
+proc filter_drop(f) {
+    loop f > SC_STRICT {
+        alloc g := Filter(f)
+        alloc flags := hal_irq_save()
+        g.users -= 1
+        alloc last := g.users == 0
+        hal_irq_restore(flags)
+        if last == 0 { return 0 }
+        f := g.before
+        kfree(g)
+    }
+    return 0
+}
+
+# How many there are, for /proc/N/status.
+proc filter_count(p) {
+    alloc flags := hal_irq_save()
+    alloc f := Filter(__peek64(p + P_FILTER))
+    alloc n := 0
+    loop __ult(SC_STRICT, f) {
+        n += 1
+        f := f.before
+    }
+    hal_irq_restore(flags)
+    return n
+}
+
+# Whether filter `old` is `new` or one that was there before it.
+proc filter_leads_to(old, new) {
+    loop __ult(SC_STRICT, new) and new != old { new := Filter(new).before }
+    return new == old
+}
+
+# The new filter of this thread: `at` is a struct sock_fprog of the program.
+proc filter_new(p, at, flags) {
+    alloc space := __peek64(p + P_AS)
+    alloc buf := __peek64(p + P_BUF)
+    if copy_from_user(space, buf, at, 16) == 0 { return 0 - EFAULT }
+    alloc count := __peek16(buf)
+    alloc from := __peek64(buf + 8)
+    if count == 0 or count > FILTER_LONGEST { return 0 - EINVAL }
+    if (__peek64(p + P_SAYS) & SAYS_NO_MORE) == 0 and user_can(p, CAP_SYS_ADMIN) == 0 { return 0 - EACCES }
+    alloc f := Filter(kmalloc(FILTER_CODE + count * 8))
+    alloc seen := kmalloc(count * 2)
+    alloc r := 0
+    if f == 0 or seen == 0 {
+        r := 0 - ENOMEM
+    } elif copy_from_user(space, f + FILTER_CODE, from, count * 8) == 0 {
+        r := 0 - EFAULT
+    } elif filter_good(f + FILTER_CODE, count, seen) == 0 {
+        r := 0 - EINVAL
+    } elif filter_mode(p) == SC_STRICT {
+        r := 0 - EINVAL
+    }
+    kfree(seen)
+    if r != 0 {
+        kfree(f)
+        return r
+    }
+    f.users := 1
+    f.count := count
+    f.log := (flags & FILTER_LOG) != 0
+    # Another thread may give this one a filter at any time until then.
+    loop 1 {
+        f.before := __peek64(p + P_FILTER)
+        f.total := count + 4
+        if f.before != 0 { f.total += f.before.total }
+        if f.total - 4 > FILTER_ALL {
+            kfree(f)
+            return 0 - ENOMEM
+        }
+        filter_find_always(f, buf)
+        alloc flags_now := hal_irq_save()
+        if __peek64(p + P_FILTER) == f.before {
+            r := filter_begin(p, f, flags)
+            hal_irq_restore(flags_now)
+            if r != 0 { kfree(f) }
+            return r
+        }
+        hal_irq_restore(flags_now)
+    }
+    return 0
+}
+
+# Which calls the new filter always allows, together with those that were there before it.
+proc filter_find_always(f, buf) {
+    f := Filter(f)
+    __memset(f + FILTER_ALWAYS, 0, 64)
+    alloc nr := 0
+    loop nr < FILTER_CALLS {
+        if f.before == 0 or filter_always(f.before, nr) {
+            __poke32(buf, nr)
+            __poke32(buf + 4, SC_ARCH)
+            if filter_run(f, buf, 1) == SC_ALLOW {
+                alloc word := f + FILTER_ALWAYS + (nr >> 6) * 8
+                __poke64(word, __peek64(word) | (1 << (nr & 63)))
+            }
+        }
+        nr += 1
+    }
+    return 0
+}
+
+proc filter_always(f, nr) {
+    return (__peek64(f + FILTER_ALWAYS + (nr >> 6) * 8) & (1 << (nr & 63))) != 0
+}
+
+# It counts from now on, for this thread or for all of its program. The latter only if none of
+# them has a filter that this thread does not have: else the PID of one that has. Interrupts
+# are off.
+proc filter_begin(p, f, flags) {
+    if (flags & FILTER_TSYNC) != 0 {
+        alloc t := __peek64(p + P_LEAD)
+        loop t != 0 {
+            alloc theirs := __peek64(t + P_FILTER)
+            if t != p and thread_ending(t) == 0 and theirs != 0 and (theirs == SC_STRICT or filter_leads_to(theirs, __peek64(p + P_FILTER)) == 0) {
+                return (flags & FILTER_ESRCH) != 0 ? 0 - ESRCH : __peek64(t + P_PID)
+            }
+            t := __peek64(t + P_NEXT_THREAD)
+        }
+        t := __peek64(p + P_LEAD)
+        loop t != 0 {
+            if t != p and thread_ending(t) == 0 {
+                # What it has had is still there: f leads to it.
+                filter_drop(__peek64(t + P_FILTER))
+                __poke64(t + P_FILTER, filter_keep(f))
+                __poke64(t + P_SAYS, __peek64(t + P_SAYS) | (__peek64(p + P_SAYS) & SAYS_NO_MORE))
+            }
+            t := __peek64(t + P_NEXT_THREAD)
+        }
+    }
+    __poke64(p + P_FILTER, f)                   # f has the place of the old one in f.before
+    return 0
+}
+
+proc filter_strict(p) {
+    alloc flags := hal_irq_save()
+    alloc mode := filter_mode(p)
+    if mode != 2 { __poke64(p + P_FILTER, SC_STRICT) }
+    hal_irq_restore(flags)
+    return mode == 2 ? 0 - EINVAL : 0
+}
+
+# === The Calls ==============================================================
+
+# prctl(PR_SET_SECCOMP)
+proc filter_prctl(p, mode, at) {
+    if mode == 1 { return filter_strict(p) }
+    if mode == 2 { return filter_new(p, at, 0) }
+    return 0 - EINVAL
+}
+
+proc sys_seccomp(p, what, flags, at) {
+    what := what & 0xFFFF_FFFF
+    flags := flags & 0xFFFF_FFFF
+    if what == 0 {                              # SECCOMP_SET_MODE_STRICT
+        if flags != 0 or at != 0 { return 0 - EINVAL }
+        return filter_strict(p)
+    }
+    if what == 1 {                              # SECCOMP_SET_MODE_FILTER
+        if (flags & (-1 ^ FILTER_FLAGS)) != 0 { return 0 - EINVAL }
+        return filter_new(p, at, flags)
+    }
+    if what == 2 {                              # SECCOMP_GET_ACTION_AVAIL
+        if flags != 0 { return 0 - EINVAL }
+        alloc buf := __peek64(p + P_BUF)
+        if copy_from_user(__peek64(p + P_AS), buf, at, 4) == 0 { return 0 - EFAULT }
+        alloc answer := __peek32(buf)
+        if answer == SC_KILL_PROCESS or answer == SC_KILL_THREAD or answer == SC_TRAP or answer == SC_ERRNO { return 0 }
+        if answer == SC_TRACE or answer == SC_LOG or answer == SC_ALLOW { return 0 }
+        return 0 - EOPNOTSUPP
+    }
+    return 0 - EINVAL
+}
+
+# A line for the log about a call that was not simply allowed.
+proc filter_tell(p, nr, answer) {
+    alloc flags := hal_irq_save()
+    alloc second := __udiv(clock_ns(), SECOND)
+    if second != sc_second {
+        sc_second := second
+        sc_told := 0
+    }
+    sc_told += 1
+    alloc tell := sc_told <= SC_LINES
+    hal_irq_restore(flags)
+    if tell == 0 { return 0 }
+    ser_turn()
+    ser_puts("[PROGRAM] ")
+    ser_puts_cstr(p + P_NAME)
+    ser_puts(" (pid ")
+    ser_dec(prog_pid(p))
+    ser_puts(") has made system call ")
+    ser_dec(nr)
+    alloc how := answer & 0xFFFF_0000
+    if how == SC_LOG {
+        ser_puts(", which its filter tells")
+    } elif how == SC_ERRNO or how == SC_TRAP or how == SC_TRACE {
+        ser_puts(", which its filter refuses")
+    } else {
+        ser_puts(", which it has given up, and is ended")
+    }
+    ser_nl()
+    return 1
+}
+
+# This thread has a filter and makes call `nr`. Returns the call that is to be made, or -1 for
+# none: then the result is in the frame already. Interrupts are on.
+proc filter_call(p, frame, nr) {
+    alloc f := Filter(__peek64(p + P_FILTER))
+    if f == SC_STRICT {
+        if nr == 0 or nr == 1 or nr == 60 or nr == 15 { return nr }
+        filter_tell(p, nr, SC_KILL_THREAD)
+        return thread_exit(SIGKILL)
+    }
+    if __ult(nr, FILTER_CALLS) {
+        if filter_always(f, nr) { return nr }
+    }
+    alloc asked := 0                            # 1: a debugger has seen the call
+    loop 1 {
+        alloc data := __peek64(p + P_BUF)
+        __poke32(data, nr)
+        __poke32(data + 4, SC_ARCH)
+        __poke64(data + 8, __peek64(frame + IFRAME_RIP))
+        __poke64(data + 16, __peek64(frame + IFRAME_RDI))
+        __poke64(data + 24, __peek64(frame + IFRAME_RSI))
+        __poke64(data + 32, __peek64(frame + IFRAME_RDX))
+        __poke64(data + 40, __peek64(frame + IFRAME_R10))
+        __poke64(data + 48, __peek64(frame + IFRAME_R8))
+        __poke64(data + 56, __peek64(frame + IFRAME_R9))
+        alloc answer := SC_ALLOW
+        alloc log := 0
+        alloc g := f
+        loop g != 0 {
+            alloc says := filter_run(g, data, 0)
+            if filter_rank(says) < filter_rank(answer) {
+                answer := says
+                log := g.log
+            }
+            g := g.before
+        }
+        alloc how := answer & 0xFFFF_0000
+        alloc why := answer & 0xFFFF
+        if how == SC_ALLOW { return nr }
+        if how == SC_LOG {
+            filter_tell(p, nr, answer)
+            return nr
+        }
+        if how == SC_TRACE and asked { return nr }
+        if log { filter_tell(p, nr, answer) }
+        if how == SC_ERRNO {
+            __poke64(frame + IFRAME_RAX, 0 - min2(why, 4095))
+            return -1
+        }
+        if how == SC_TRAP {
+            # The handler finds the registers as they were, and may put a result there.
+            __poke64(frame + IFRAME_RAX, nr)
+            if signal_must(p, SIGSYS) == 0 { return proc_exit(SIGSYS) }
+            alloc flags := hal_irq_save()
+            signal_put(__peek64(p + P_LEAD), p, 1, SIGSYS, SYS_SECCOMP, nr, SC_ARCH, why, __peek64(frame + IFRAME_RIP))
+            hal_irq_restore(flags)
+            return -1
+        }
+        if how == SC_TRACE {
+            __poke64(frame + IFRAME_RAX, 0 - ENOSYS)
+            if trace_wants(p, EVENT_SECCOMP) == 0 { return -1 }
+            trace_event(p, EVENT_SECCOMP, why)
+            trace_event_now(p, frame)
+            nr := trace_call_now(p)
+            if nr < 0 { return -1 }
+            asked := 1
+            f := Filter(__peek64(p + P_FILTER))
+        } elif how == SC_ASK {
+            __poke64(frame + IFRAME_RAX, 0 - ENOSYS)
+            return -1
+        } else {
+            if log == 0 { filter_tell(p, nr, answer) }
+            if how == SC_KILL_THREAD { return thread_exit(SIGSYS) }
+            return proc_exit(SIGSYS)
+        }
+    }
+    return -1
+}
