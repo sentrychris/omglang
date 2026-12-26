@@ -1,0 +1,406 @@
+# Does the driver for sound through USB find its way through what a device says about
+# itself, and does it stay where it may be when that is nonsense? tests/os.sh puts
+# tools/os/kernel/pcm.omg and usb_sound.omg in front of this file, with the numbers from
+# usb.omg and xhci.omg, and builds a Linux program of it. Here are the rest of the kernel, a
+# controller that looks at each transfer, and devices with random damage.
+#
+#     usb_sound FILE ROUNDS SEED
+#
+# FILE is from `usb_card --describe`. Behind everything that the driver reads or writes
+# comes a page that nobody may touch.
+
+alloc PAGE_SIZE        := 4096
+alloc SND_NONE         := 0
+alloc SND_USB          := 3
+alloc UR_SET_SETTING   := 11
+
+alloc snd_card         := 0
+alloc synth_rate       := 0
+alloc synth_mix_buf    := 0
+alloc seed             := 1
+
+alloc heap             := 0               # small pieces, all of them given back with a round
+alloc heap_at          := 0
+alloc pages            := 0               # pieces with a page behind them that is not there
+alloc pages_at         := 0
+alloc given            := 0               # what has not been given back
+
+alloc device           := 0
+alloc controller       := 0
+alloc asks             := 0               # requests in this round
+alloc plays            := 0               # rounds that came to playing
+alloc transfers        := 0
+alloc faults           := 0
+alloc honest           := 0               # the device answers as it should
+alloc irqs_off         := 0
+alloc pulling          := 0               # somebody has the plug in their hand
+alloc place_of         := 0               # the last buffer that dma_alloc gave, and its length
+alloc place_len        := 0
+
+proc pick(n) {
+    seed := (seed * 1103515245 + 12345) & 0x7FFFFFFF
+    return __umod(__lsr(seed, 8), n)
+}
+
+proc wrong(what) {
+    faults += 1
+    if faults < 20 {
+        put("WRONG: ")
+        put(what)
+        put("\n")
+    }
+    return 0
+}
+
+# === The Rest of the Kernel =================================================
+
+# The device can be pulled out wherever interrupts are on.
+proc hal_irq_save() {
+    if irqs_off == 0 { interrupt() }
+    irqs_off += 1
+    return irqs_off - 1
+}
+
+proc hal_irq_restore(flags) {
+    irqs_off := flags
+    if irqs_off == 0 { interrupt() }
+    return 0
+}
+
+proc interrupt() {
+    if pulling == 0 or pick(3) > 0 { return 0 }
+    pulling := 0
+    irqs_off := 1
+    ua_forget(device)
+    irqs_off := 0
+    return 0
+}
+
+proc sched_wake(chan) { return 0 }
+proc poll_wake_at(chan) { return 0 }
+proc ser_puts(text) { return 0 }
+proc ser_nl() { return 0 }
+proc synth_busy() { return 0 }
+proc synth_mix(count) { return 0 }
+proc min2(a, b) { return a < b ? a : b }
+proc max2(a, b) { return a > b ? a : b }
+proc virt_to_phys(at) { return at }
+proc xhci_ring_bell(hc, slot, target) { return 0 }
+proc omg_cstr(text) { return text + STR_DATA }
+proc cstr_copy(to, from, most) { return 0 }
+proc cstr_copy_omg(to, text, most) { return 0 }
+proc text_dec(t, n) { return 0 }
+proc text_say(t, text) { return 0 }
+
+proc kcalloc(n) {
+    alloc at := heap + heap_at
+    heap_at := heap_at + n + 15 & ~15
+    given += 1
+    if heap_at > 1 << 20 { heap_full() }
+    __memset(at, 0, n)
+    return at
+}
+
+proc heap_full() {
+    put("WRONG: too much memory\n")
+    return __syscall(60, 1, 0, 0, 0, 0, 0)
+}
+
+proc kmalloc(n) { return kcalloc(n) }
+
+proc kfree(at) {
+    if at != 0 { given -= 1 }
+    return 0
+}
+
+proc dma_alloc(n) {
+    alloc size := n + PAGE_SIZE - 1 & ~(PAGE_SIZE - 1)
+    alloc at := pages + pages_at
+    pages_at += size + PAGE_SIZE
+    if pages_at > 1 << 24 { heap_full() }
+    __syscall(10, at, size, 3, 0, 0, 0)         # mprotect: what lies behind it stays closed
+    given += 1
+    place_of := at
+    place_len := size
+    return at
+}
+
+proc dma_free(at, n) {
+    if at != 0 { given -= 1 }
+    return 0
+}
+
+proc usb_open(dev, endpoint, kind, size, burst, exponent, ring, again) {
+    if endpoint < 2 or endpoint > 31 or size > 1024 * 2 - 1 or burst > 3 or exponent > 18 { wrong("an endpoint that cannot be") }
+    return honest != 0 or pick(10) > 0
+}
+
+# What the device answers. One with damage says anything.
+proc usb_control(dev, to, request, value, index, n, buf) {
+    asks += 1
+    __poke64(dev + UD_CC, CC_OK)
+    if n > 2048 { return wrong("a request that is too long") }
+    if honest == 0 and pick(8) == 0 {
+        __poke64(dev + UD_CC, pick(4) == 0 ? CC_NONE : CC_STALL)
+        return -1
+    }
+    if (to & 0x80) == 0 { return n }
+    alloc i := 0
+    loop i < n {
+        __poke8(buf + i, pick(256))
+        i += 1
+    }
+    if request == 2 and __lsr(index, 8) >= 9 {
+        # The rates of a clock.
+        __poke16(buf, 2)
+        if n >= 26 {
+            __poke32(buf + 2, 44_100)
+            __poke32(buf + 6, 44_100)
+            __poke32(buf + 14, 48_000)
+            __poke32(buf + 18, 96_000)
+        }
+    }
+    if request == 1 and n == 4 { __poke32(buf, honest != 0 or pick(3) > 0 ? 48_000 : pick(200_000)) }
+    if request == 1 and n == 1 { __poke8(buf, 1 + pick(2)) }
+    return honest != 0 or pick(8) > 0 ? n : pick(n + 1)
+}
+
+# === A Controller ===========================================================
+
+# Look at a transfer that the driver has put into a ring.
+proc look(ua, trb, inward) {
+    alloc at := __peek64(trb)
+    alloc length := __peek32(trb + 8) & 0x1FFFF
+    alloc control := __peek32(trb + 12)
+    transfers += 1
+    if (__lsr(control, 10) & 63) != TRB_ISOCH { return wrong("a record that is no isochronous transfer") }
+    if (at & 0xFFFF) + length > 0x10000 { return wrong("a buffer across a border of 64 KiB") }
+    if inward != 0 {
+        if at < ua_news_at(ua, 0) or at + length > __peek64(ua + UA_PAGES) + PAGE_SIZE { return wrong("news to another place") }
+        return length
+    }
+    if length > ua_fits(ua) { return wrong("more than the endpoint takes in an interval") }
+    if length % ua_frame(ua) != 0 { return wrong("a part of a frame") }
+    if at < __peek64(ua + UA_BUFS) or at + length > __peek64(ua + UA_BUFS) + __peek64(ua + UA_BUFS_LEN) { return wrong("a transfer from another place") }
+    alloc packets := (__lsr(control, 16) & 15) + 1
+    if length > packets * __peek64(ua + UA_PACKET) or (packets > 1 and length <= (packets - 1) * __peek64(ua + UA_PACKET)) { return wrong("the number of packets") }
+    return length
+}
+
+# How a transfer ends. An empty ring is not about one of them.
+proc ending() {
+    alloc cc := pick(9) > 0 ? CC_OK : 1 + pick(36)
+    return cc == CC_DRY or cc == CC_FULL ? CC_OK : cc
+}
+
+# Play for a while: the tick fills the rings, and the controller takes some out again.
+proc play(ua) {
+    alloc card := __peek64(ua + UA_CARD)
+    alloc ring := ua + UA_RING
+    alloc news := ua + UA_NEWS_RING
+    alloc at := 0
+    alloc news_at := 0
+    alloc quiet := 0                            # that it has played, and not said so yet
+    alloc have := pick(PCM_RING // 4) * 4
+    pcm_start(card)
+    __poke64(card + SC_HAVE, have)
+    alloc round := 0
+    loop round < 60 {
+        alloc there := __peek64(card + SC_HAVE)
+        alloc made := __peek64(ua + UA_QUEUED)
+        ua_tick()
+        made := __peek64(ua + UA_QUEUED) - made
+        if made > there and __peek64(ua + UA_COUNT) >= __peek64(ua + UA_LEAST) + __peek64(ua + UA_GROUP) { return wrong("silence although there was time") }
+        if __peek64(ua + UA_COUNT) > __peek64(ua + UA_MOST) or __peek64(ua + UA_COUNT) >= __peek64(ua + UA_PLACES) { return wrong("too many transfers wait") }
+        alloc n := pick(__peek64(ua + UA_COUNT) - quiet + 1)
+        loop n > 0 {
+            alloc trb := __peek64(ring + XR_TRBS) + at * 16
+            look(ua, trb, 0)
+            quiet += 1
+            if (__peek32(trb + 12) & TRB_IOC) != 0 {
+                ua_on_transfer(ua, ua_number(ua, UA_ADDRESS), trb, ending(), 0)
+                quiet := 0
+            }
+            at := __umod(at + 1, __peek64(ua + UA_PLACES))
+            n -= 1
+        }
+        if __peek64(ua + UA_NEWS) != 0 and __peek64(ua + UA_LISTENS) > 0 {
+            alloc t := __peek64(news + XR_TRBS) + news_at * 16
+            alloc size := look(ua, t, 1)
+            alloc usual := __udiv(__peek64(ua + UA_RATE) << 14, 1000)
+            __poke32(__peek64(t), pick(3) > 0 ? usual + pick(usual // 50 + 1) : pick(1 << 31))
+            ua_on_transfer(ua, ua_number(ua, UA_NEWS), t, ending(), pick(9) > 0 ? 0 : pick(size + 1))
+            news_at := __umod(news_at + 1, UA_NEWS_PLACES)
+        }
+        if pick(20) == 0 { ua_on_transfer(ua, ua_number(ua, UA_ADDRESS), 0, CC_DRY, 0) }
+        if pick(50) == 0 { ua_on_transfer(ua, 1 + pick(31), pick(1 << 30), pick(40), pick(100)) }
+        if pick(9) == 0 { __poke64(card + SC_HAVE, pick(PCM_RING // 4) * 4) }
+        round += 1
+    }
+    if __peek64(ua + UA_QUEUED) < 0 { wrong("less than nothing waits") }
+    alloc end := pick(4)
+    if end > 1 { return 0 }
+    __poke64(card + SC_OPEN, 1)
+    if end == 1 {
+        # Pulled out while the program closes the file, or after that.
+        pulling := 1
+        snd_closed(card)
+        pulling := 0
+        if __peek64(ua + UA_CARD) != 0 { ua_forget(device) }
+        return 1
+    }
+    # From here on nothing is played any more.
+    __poke64(card + SC_HAVE, 4000)
+    round := 0
+    loop round < UA_STUCK + 60 {
+        ua_tick()
+        round += 1
+    }
+    if __peek64(card + SC_GONE) == 0 or ua_first != 0 { wrong("a card that does not play is not given up") }
+    if pcm_put(card, pages, 4) != -1 { wrong("a card that was given up takes samples") }
+    snd_closed(card)
+    return 1
+}
+
+# === One Device =============================================================
+
+proc plug(config, length, say) {
+    heap_at := 0
+    if pages_at > 0 { __syscall(10, pages, pages_at, 0, 0, 0, 0) }
+    pages_at := 0
+    given := 0
+    asks := 0
+    snd_card := SND_NONE
+    snd_table := 0
+    ua_first := 0
+    __memset(device, 0, UD_SIZE)
+    __poke64(device + UD_HC, controller)
+    __poke64(device + UD_SPEED, say >> 1)
+    say := say & 1
+    ua_worth(device, config, length)
+    alloc r := ua_add(device, config, length)
+    alloc ua := __peek64(device + UD_SOUND)
+    if say != 0 {
+        if r != 1 {
+            put(r == 0 ? "nothing to play on\n" : "does not work\n")
+        } else {
+            put("setting ")
+            put_int(__peek64(ua + UA_SETTING))
+            put(", ")
+            put_int(__peek64(ua + UA_RATE))
+            put(" Hz, ")
+            put_int(__peek64(ua + UA_CHANNELS))
+            put(" x ")
+            put_int(__peek64(ua + UA_BYTES))
+            put(" bytes, an interval of ")
+            put_int(125 << __peek64(ua + UA_EXPONENT))
+            put(__peek64(ua + UA_NEWS) != 0 ? " us, news, " : " us, ")
+            put_int(__peek64(ua + UA_STEPS))
+            put(" units\n")
+        }
+    }
+    if asks > UA_ASKED_MOST { wrong("it asks too much") }
+    if r == 1 {
+        plays += 1
+        if play(ua) == 0 {
+            ua_about(0, __peek64(ua + UA_CARD))
+            ua_forget(device)
+        }
+    }
+    ua_free(device)
+    if given != 1 and given != 0 { wrong("not all memory is given back") }     # the table of cards stays
+    return r
+}
+
+# Damage: other bytes, a part twice or not at all, or the end is missing. Returns the length.
+proc damage(b, length) {
+    alloc n := 1 + pick(5)
+    loop n > 0 {
+        alloc how := pick(12)
+        alloc at := pick(length)
+        if how < 9 {
+            alloc v := pick(256)
+            if how < 3 { v := pick(16) }
+            if how == 3 { v := __peek8(b + at) ^ (1 << pick(8)) }
+            if how == 4 { v := 255 }
+            __poke8(b + at, v)
+        } elif how < 11 {
+            alloc size := min2(pick(40), length - at)
+            alloc to := pick(length - size + 1)
+            __memcpy(b + 4096, b + at, size)
+            __memcpy(b + to, b + 4096, size)
+        } elif length > 40 {
+            length -= pick(length - 20)
+        }
+        n -= 1
+    }
+    return length
+}
+
+proc number(text) {
+    alloc v := 0
+    loop __peek8(text) >= 48 and __peek8(text) <= 57 {
+        v := v * 10 + __peek8(text) - 48
+        text += 1
+    }
+    return v
+}
+
+proc room(size, open) { return __syscall(9, 0, size, open, 0x22, -1, 0) }
+
+proc main(stack) {
+    heap := room(1 << 21, 3)
+    pages := room(1 << 25, 0)
+    device := room(PAGE_SIZE, 3)
+    controller := room(PAGE_SIZE, 3)
+    synth_mix_buf := room(PAGE_SIZE, 3)
+    # What the device says, at the end of a page, and answers to requests, too.
+    alloc edge := room(4 * PAGE_SIZE, 3) + 2 * PAGE_SIZE
+    __syscall(10, edge, PAGE_SIZE, 0, 0, 0, 0)
+    alloc answers := room(3 * PAGE_SIZE, 3)
+    __syscall(10, answers + PAGE_SIZE, PAGE_SIZE, 0, 0, 0, 0)
+    __poke64(controller + HC_BUF, answers)
+
+    alloc args := stack + 8
+    alloc file := room(1 << 16, 3)
+    alloc fd := __syscall(2, __peek64(args + 8), 0, 0, 0, 0, 0)
+    alloc size := __syscall(0, fd, file, 1 << 16, 0, 0, 0)
+    alloc rounds := number(__peek64(args + 16))
+    seed := number(__peek64(args + 24))
+
+    honest := 1
+    alloc at := 0
+    alloc devices := 0
+    loop at < size {
+        alloc n := __peek16(file + at + 1)
+        __memcpy(edge - n, file + at + 3, n)
+        plug(edge - n, n, (1 + __peek8(file + at) * 2) * 2 + 1)
+        devices += 1
+        at += 3 + n
+    }
+    honest := 0
+    plays := 0
+    transfers := 0
+    alloc work := room(4 * PAGE_SIZE, 3)
+    loop rounds > 0 {
+        alloc which := pick(devices)
+        at := 0
+        loop which > 0 {
+            at += 3 + __peek16(file + at + 1)
+            which -= 1
+        }
+        alloc n := __peek16(file + at + 1)
+        __memcpy(work, file + at + 3, n)
+        if pick(8) > 0 { n := damage(work, n) }
+        __memcpy(edge - n, work, n)
+        plug(edge - n, n, 2 * (pick(20) == 0 ? 1 + pick(4) : 1 + __peek8(file + at) * 2))
+        rounds -= 1
+    }
+    put_int(plays)
+    put(" of them play, with ")
+    put_int(transfers)
+    put(" transfers, ")
+    put_int(faults)
+    put(" faults\n")
+    return 0
+}

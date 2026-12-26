@@ -1,0 +1,259 @@
+# tools/os/kernel/pcm.omg
+#
+# What all sound cards have in common: a record for each, and the ring of samples
+# between the program that plays and the driver that takes them to the card.
+#
+# Cards have numbers, as on Linux. The first is /dev/dsp, the next /dev/dsp1. One on
+# USB comes and goes (usb_sound.omg), and its number is given to the next one that
+# comes. When a program still has the file of a card that is gone, the record stays
+# until it closes it.
+#
+# Samples in the ring are 16-bit little-endian stereo, 48,000 frames a second.
+# One program at a time plays on a card; the sound server mixes for the others. It
+# writes until there is no room, sleeps on CHAN_SOUND, and goes on. The channel also
+# wakes when the last sample has been played.
+
+alloc SND_MOST         := 4               # cards
+alloc PCM_FRAME        := 4               # bytes: left, right
+alloc PCM_RATE         := 48_000
+alloc PCM_RING         := 32_768          # bytes: 170 ms
+alloc CHAN_SOUND       := 50              # there is room in one of the rings again
+
+alloc SC_NUMBER        := 0
+alloc SC_KIND          := 8               # SND_HDA or SND_USB
+alloc SC_GONE          := 16              # it does not play any more
+alloc SC_RING          := 24
+alloc SC_STARTED       := 32              # somebody puts samples in
+alloc SC_HEAD          := 40              # the next byte to play
+alloc SC_HAVE          := 48              # how many there are
+alloc SC_MARK          := 56              # bytes until the last of them is heard, once
+                                          # the driver has it
+# The rest is sound.omg's.
+alloc SC_OPEN          := 64              # a program has its file
+alloc SC_OWNER         := 72              # the PID that opened it
+alloc SC_RATE          := 80
+alloc SC_CHANNELS      := 88
+alloc SC_FORMAT        := 96
+alloc SC_WRITTEN       := 104             # frames, since it was opened
+alloc SC_BUSY          := 112             # a program is converting
+alloc SC_PAGE          := 120             # where it does that
+alloc SC_AT            := 128             # where the next sample lies between the last
+                                          # two frames, in 48,000ths
+alloc SC_LEFT          := 136             # the last frame
+alloc SC_RIGHT         := 144
+alloc SC_ID            := 152             # 16 bytes: a short name, as in /proc/asound/cards
+alloc SC_NAME          := 168             # 80 bytes: a name for people
+alloc SC_DRIVER        := 248             # the driver's own record of it, or 0
+alloc SC_SIZE          := 256
+
+alloc SC_ID_MOST       := 16
+alloc SC_NAME_MOST     := 80
+
+alloc snd_table        := 0               # SND_MOST records, 0 where there is none
+
+# === The Cards ==============================================================
+
+# Card number n, or 0 when there is none or it is gone.
+proc snd_nth(n) {
+    if snd_table == 0 or n < 0 or n >= SND_MOST { return 0 }
+    alloc c := __peek64(snd_table + n * 8)
+    if c == 0 or __peek64(c + SC_GONE) != 0 { return 0 }
+    return c
+}
+
+# A new card. `name` is a C string. Returns its record, or 0. Only for tasks that no
+# other one can interrupt here: the kernel's start, and the USB task.
+proc snd_add(kind, id_s, name) {
+    if snd_table == 0 { snd_table := kcalloc(SND_MOST * 8) }
+    alloc c := kcalloc(SC_SIZE)
+    alloc ring := dma_alloc(PCM_RING)
+    if snd_table == 0 or c == 0 or ring == 0 {
+        kfree(c)
+        dma_free(ring, PCM_RING)
+        return 0
+    }
+    __poke64(c + SC_KIND, kind)
+    __poke64(c + SC_RING, ring)
+    cstr_copy_omg(c + SC_ID, id_s, SC_ID_MOST)
+    cstr_copy(c + SC_NAME, name, SC_NAME_MOST)
+    alloc flags := hal_irq_save()
+    alloc n := 0
+    loop n < SND_MOST and __peek64(snd_table + n * 8) != 0 { n += 1 }
+    if n < SND_MOST {
+        __poke64(c + SC_NUMBER, n)
+        __poke64(snd_table + n * 8, c)
+    }
+    hal_irq_restore(flags)
+    if n == SND_MOST {
+        snd_free(c)
+        return 0
+    }
+    return c
+}
+
+proc snd_free(c) {
+    dma_free(__peek64(c + SC_RING), PCM_RING)
+    if __peek64(c + SC_PAGE) != 0 { kfree(__peek64(c + SC_PAGE)) }
+    return kfree(c)
+}
+
+# The card is gone. Whoever waits for room learns it from pcm_put. The driver must not
+# use the record afterwards.
+proc snd_gone(c) {
+    alloc flags := hal_irq_save()
+    __poke64(c + SC_GONE, 1)
+    pcm_stop(c)
+    pcm_news()
+    alloc over := snd_over(c)
+    hal_irq_restore(flags)
+    if over { snd_free(c) }
+    return 0
+}
+
+# No program has the card's file any more.
+proc snd_closed(c) {
+    alloc flags := hal_irq_save()
+    __poke64(c + SC_OPEN, 0)
+    alloc over := snd_over(c)
+    hal_irq_restore(flags)
+    if over { snd_free(c) }
+    return 0
+}
+
+# Is the card gone and its file closed? Then its number is free, and whoever asked frees
+# the record. Interrupts have been off since that one changed either of the two, or the
+# other could find the same and free it as well.
+proc snd_over(c) {
+    if __peek64(c + SC_GONE) == 0 or __peek64(c + SC_OPEN) != 0 { return false }
+    __poke64(snd_table + __peek64(c + SC_NUMBER) * 8, 0)
+    return true
+}
+
+proc pcm_news() {
+    sched_wake(CHAN_SOUND)
+    return poll_wake_at(CHAN_SOUND)
+}
+
+# === For Whoever Plays ======================================================
+
+# Forget what has not been played yet, and begin. Returns 0 when the card is gone.
+proc pcm_start(c) {
+    if __peek64(c + SC_GONE) != 0 { return 0 }
+    alloc flags := hal_irq_save()
+    pcm_stop(c)
+    __poke64(c + SC_STARTED, 1)
+    hal_irq_restore(flags)
+    return 1
+}
+
+# Forget what has not been played yet. Wait until pcm_waiting is 0 to hear the end
+# first.
+proc pcm_stop(c) {
+    alloc flags := hal_irq_save()
+    __poke64(c + SC_STARTED, 0)
+    __poke64(c + SC_HEAD, 0)
+    __poke64(c + SC_HAVE, 0)
+    __poke64(c + SC_MARK, 0)
+    hal_irq_restore(flags)
+    return 0
+}
+
+# How many bytes pcm_put takes now.
+proc pcm_room(c) {
+    if __peek64(c + SC_STARTED) == 0 { return 0 }
+    return PCM_RING - __peek64(c + SC_HAVE)
+}
+
+# Queue up to `bytes` bytes, whole frames. Returns how many it took, or -1 when the
+# card is gone.
+proc pcm_put(c, from, bytes) {
+    if __peek64(c + SC_STARTED) == 0 or __peek64(c + SC_GONE) != 0 { return -1 }
+    alloc n := min2(pcm_room(c), bytes) & (0 - PCM_FRAME)
+    alloc ring := __peek64(c + SC_RING)
+    alloc flags := hal_irq_save()
+    alloc at := (__peek64(c + SC_HEAD) + __peek64(c + SC_HAVE)) & (PCM_RING - 1)
+    hal_irq_restore(flags)
+    # The driver takes from the other end, so it can go on during the copy.
+    alloc part := min2(n, PCM_RING - at)
+    __memcpy(ring + at, from, part)
+    __memcpy(ring, from + part, n - part)
+    flags := hal_irq_save()
+    if __peek64(c + SC_STARTED) != 0 { __poke64(c + SC_HAVE, __peek64(c + SC_HAVE) + n) }
+    hal_irq_restore(flags)
+    return n
+}
+
+# How many bytes have been put in that cannot be heard yet.
+proc pcm_waiting(c) {
+    alloc flags := hal_irq_save()
+    alloc n := __peek64(c + SC_HAVE) + __peek64(c + SC_MARK)
+    hal_irq_restore(flags)
+    return n
+}
+
+# === For the Drivers ========================================================
+#
+# With interrupts off. `ahead` is what the card has been given and not played yet, in
+# bytes of this format.
+
+# Take up to `bytes` bytes to `to`. With `over`, they come on top of what is there.
+# Returns how many there were.
+proc pcm_take(c, to, bytes, over, ahead) {
+    alloc n := min2(__peek64(c + SC_HAVE), bytes)
+    if n <= 0 { return 0 }
+    alloc ring := __peek64(c + SC_RING)
+    alloc head := __peek64(c + SC_HEAD)
+    if over == 0 {
+        alloc part := min2(n, PCM_RING - head)
+        __memcpy(to, ring + head, part)
+        __memcpy(to + part, ring, n - part)
+    } else {
+        alloc i := 0
+        loop i < n {
+            alloc v := pcm_signed16(ring + ((head + i) & (PCM_RING - 1))) + pcm_signed16(to + i)
+            if v > 32767 {
+                v := 32767
+            } elif v < -32768 {
+                v := -32768
+            }
+            __poke16(to + i, v & 0xFFFF)
+            i += 2
+        }
+    }
+    __poke64(c + SC_HEAD, (head + n) & (PCM_RING - 1))
+    __poke64(c + SC_HAVE, __peek64(c + SC_HAVE) - n)
+    __poke64(c + SC_MARK, ahead + n)
+    pcm_news()
+    return n
+}
+
+# The card has played so many bytes more.
+proc pcm_heard(c, bytes) {
+    alloc mark := __peek64(c + SC_MARK)
+    if mark <= 0 { return 0 }
+    __poke64(c + SC_MARK, max2(mark - bytes, 0))
+    if mark <= bytes { pcm_news() }
+    return 0
+}
+
+proc pcm_signed16(p) {
+    alloc v := __peek16(p)
+    if v >= 32768 { return v - 65536 }
+    return v
+}
+
+# Put `count` frames of the kernel's own notes at `to`, or silence. Returns whether
+# there was a note.
+proc pcm_notes(to, count) {
+    if synth_mix(count) == 0 {
+        __memset(to, 0, count * PCM_FRAME)
+        return 0
+    }
+    alloc i := 0
+    loop i < count {
+        alloc m := __peek64(synth_mix_buf + i * 8) & 0xFFFF
+        __poke32(to + i * PCM_FRAME, (m << 16) | m)
+        i += 1
+    }
+    return 1
+}

@@ -663,6 +663,28 @@ else
     assert_contains "the microphone stays out, a pin without a socket is left alone" "1 0 192" "$codec_out"
 fi
 
+# The same for what a sound card on USB says about itself: first each card that
+# tests/fixtures/os/usb_card.omg imitates, then as many with random damage.
+{
+    cat tests/raw/lib.omg
+    grep -h '^alloc \(UD_\|USB_\(FULL\|LOW\|HIGH\|ANSWER\|IS_SOUND\)\|XR_\|TRB_\|CC_\|HC_\)' \
+        tools/os/kernel/usb.omg tools/os/kernel/xhci.omg
+    sed -n '/^proc ring_reset/,/^}/p; /^proc trb_put/,/^}/p' tools/os/kernel/xhci.omg
+    cat tools/os/kernel/pcm.omg tools/os/kernel/usb_sound.omg tests/os/usb_sound.omg
+} > "$OS_W/usb_sound.omg"
+sound_out=$("$OMG_NATIVE" --build --raw --target linux-x64 "$OS_W/usb_sound.omg" "$OS_W/usb_sound" 2>&1)
+if [ "$(file_magic "$OS_W/usb_sound")" != 7f454c46 ]; then
+    fail "tests/os/usb_sound.omg builds" "$sound_out"
+elif [ "$(uname -s)-$(uname -m)" != Linux-x86_64 ]; then
+    pass "tests/os/usb_sound.omg builds (not run here)"
+else
+    "$OMG_NATIVE" tests/fixtures/os/usb_card.omg --describe "$OS_W/usb_cards"
+    sound_out=$("$OS_W/usb_sound" "$OS_W/usb_cards" 20000 1 2>&1)
+    assert_eq "sound cards on USB: what is found in what they say" "$(cat tests/fixtures/os/usb_sound.expected)" \
+        "$(printf '%s\n' "$sound_out" | sed '$d')"
+    assert_contains "and nothing goes wrong when that is damaged" " transfers, 0 faults" "$sound_out"
+fi
+
 
 # === The Clock ==============================================================
 section "OMG-OS: how fast the processor counts"

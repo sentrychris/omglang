@@ -3171,13 +3171,6 @@ assert_contains "tasks that share SSE registers are noticed" "FAIL fpu-switch" "
 }
 
 # === Sound ==================================================================
-osb_part_sound() {
-section "OMG-OS: HD Audio"
-
-# QEMU writes what the machine plays into a file, while it plays: when the computer
-# under it stands still for a moment, a part of a note is not in the recording, and
-# the machine's clock is behind. That says nothing about the kernel, so up to three
-# machines play, until one recording is whole.
 osb_hda=(-M q35 -device ich9-intel-hda)
 
 # osb_notes <recording>: how many of the six notes it has, in their order. Both the
@@ -3189,6 +3182,13 @@ osb_notes() {
         END { print n - 1 }'
 }
 
+osb_part_sound() {
+section "OMG-OS: HD Audio"
+
+# QEMU writes what the machine plays into a file, while it plays: when the computer
+# under it stands still for a moment, a part of a note is not in the recording, and
+# the machine's clock is behind. That says nothing about the kernel, so up to three
+# machines play, until one recording is whole.
 # The self-test plays 440 Hz for 300 ms on the left side only, and then the shell
 # beeps.
 for osb_i in 1 2 3; do
@@ -3272,6 +3272,70 @@ wait
 osb_check hda-second
 osb_check hda-old
 assert_contains "and HD Audio is the one that plays" "HD Audio (codec=" "$(cat "$OSB_W/hda-old.log")"
+}
+
+# Sound through USB. QEMU has a loudspeaker with 48,000 Hz and 16-bit stereo, on a machine
+# that has no other card.
+osb_part_usbsound() {
+section "OMG-OS: sound through USB"
+for osb_i in 1 2 3; do
+    osb_start usbdsp "$OSB_W/spawn.img" -snapshot -M q35 -device qemu-xhci "${osb_full[@]}" \
+        -device usb-audio,audiodev=snd0 -audiodev "wav,id=snd0,path=$OSB_W/usbdsp.wav,out.frequency=48000"
+    osb_wait '^\[OMG-OS\] Desktop ready'
+    osb_wait 'QEMU USB Audio.*, sound'
+    sleep 1.2
+    osb_type "usound"
+    osb_wait '^\[TERM\] sound done$'
+    sleep 0.5
+    osb_stop
+    osb_log="$OSB_W/usbdsp.log"
+    osb_said=$(osb_shown usound | sed '/^usound (pid/d')
+    osb_heard=$(osb_notes "$OSB_W/usbdsp.wav")
+    [ "$osb_said $osb_heard" = "$(cat tests/fixtures/os/usound.expected) 6" ] && break
+done
+assert_eq "a loudspeaker on USB is /dev/dsp" "$(cat tests/fixtures/os/usound.expected)" "$osb_said"
+assert_eq "and its notes are heard" "6" "$osb_heard"
+
+# Cards that tests/fixtures/os/usb_card.omg imitates, as the second one of a machine. Each
+# checks every sample that it gets. Then some come that are no good, and after them one
+# that is.
+if ! "$OSB_QEMU" -device help 2>/dev/null | grep -q '"usb-redir"'; then
+    if [ -n "${OMG_OS_REQUIRE_QEMU:-}" ]; then
+        fail "QEMU has usb-redir" "OMG_OS_REQUIRE_QEMU is set and this QEMU cannot do that"
+    else
+        echo "  (skipped: this QEMU has no usb-redir)"
+    fi
+    return
+fi
+local cards=(headset adapter desk odd studio mono old high stubborn third maze torn) pid
+"$OMG_NATIVE" --build tests/fixtures/os/usb_card.omg "$OSB_W/usb_card" >/dev/null 2>&1
+"$OMG_NATIVE" --build tests/fixtures/os/uplug.omg "$OSB_W/uplug" >/dev/null 2>&1
+osb_build=$("$OSB_W/build_os" --add "$OSB_W/uplug=bin/uplug" "$OSB_W/uplug-os" 2>&1)
+assert_contains "the disk with a program that plays on each card builds" "11 files" "$osb_build"
+osb_start usbcards "$OSB_W/uplug-os.img" -snapshot "${osb_hda[@]}" -device qemu-xhci,id=usb \
+    -device hda-output,audiodev=snd0 -audiodev none,id=snd0 \
+    -fw_cfg "name=opt/omgos/cmdline,string=console=serial" \
+    -chardev "socket,id=card,path=$OSB_W/card.sock,server=on,wait=off" -device usb-redir,chardev=card,bus=usb.0
+osb_wait '^\[OMG-OS\] Desktop ready'
+osb_type "uplug 1 24000"
+osb_wait '^\[TERM\] uplug: ready'
+timeout $((OSB_TIMEOUT * 10)) "$OSB_W/usb_card" "$OSB_W/card.sock" 24000 "${cards[@]}" crowd bent:3 bent:101 headset recorder \
+    > "$OSB_W/cards.txt" 2>&1 &
+pid=$!
+osb_says "^recorder: plugged in" "$OSB_W/cards.txt"
+assert_eq "one card after the other is plugged in" "0" "$?"
+osb_wait 'Test recorder .*, not used$'
+assert_eq "one that only records is not used" "0" "$?"
+kill "$pid" 2>/dev/null
+wait "$pid" 2>/dev/null
+osb_stop
+assert_eq "each is told what it has to know, and hears every sample" \
+    "$(cat tests/fixtures/os/usb_card.expected)" "$(sed '/: plugged in$/d; /^crowd/,$d' "$OSB_W/cards.txt")"
+assert_eq "one that is good still plays after some that are not" "$(head -n 1 tests/fixtures/os/usb_card.expected)" \
+    "$(sed '/: plugged in$/d; /^bent/,$!d' "$OSB_W/cards.txt" | tail -n 1)"
+assert_eq "and the program knows what it plays on, and when it is gone" "$(cat tests/fixtures/os/uplug.expected)" \
+    "$(tr -d '\r' < "$OSB_LOG" | sed -n 's/^\[TERM\] uplug: //p' | head -n $((2 * ${#cards[@]} + 1)))"
+assert_eq "nothing else went wrong" "" "$(grep 'PANIC\|BUG' "$OSB_LOG")"
 }
 
 # === Encrypted disks ========================================================
@@ -3621,7 +3685,7 @@ osb_stop
 }
 
 osb_part() { "osb_part_$1"; }
-side_by_side osb_part main programs spawn storm maps threads calls clock screen first terminal files machines sata nvme virtio vscsi usb sticks liar fat large foreign gpt install choose update beside crypt cryptupdate power acpi network cores uefi sound panic broken
+side_by_side osb_part main programs spawn storm maps threads calls clock screen first terminal files machines sata nvme virtio vscsi usb sticks liar fat large foreign gpt install choose update beside crypt cryptupdate power acpi network cores uefi sound usbsound panic broken
 
 trap - PIPE
 fi

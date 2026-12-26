@@ -427,7 +427,7 @@ every stack, a faulting task is ended), 8259A PIC + 256-vector IDT + 100 Hz PIT 
 multitasking on up to 16 processor cores (one kernel lock that goes with the
 interrupt flag, see `docs/adr/0006-several-cores.md`: use `hal_irq_save`,
 `hal_irq_restore`, `hal_irq_off` and `hal_irq_on`, never `__cli` and `__sti`), E820 PMM + coalescing heap, real CPUID + PIT/RDTSC MHz
-calibration, PCI bus scanner, HD Audio and Sound Blaster 16 sound with a
+calibration, PCI bus scanner, HD Audio, USB and Sound Blaster 16 sound with a
 4-voice synthesizer (+ PC speaker fallback), PS/2 and USB (xHCI) keyboards
 and mice, CMOS RTC, ATA PIO, AHCI (SATA), NVMe and USB disks + OMGFS,
 and a console on the screen. The desktop and its applications are programs.
@@ -488,6 +488,12 @@ what people use are programs (`tools/desktop`). With `console=serial`
 every finished line goes to COM1 as `[TERM] ...`, and F12 prints the whole
 screen as `[SCREEN] ...`, which is how `osb_look` in `tests/os-boot.sh` sees
 what a full-screen program has drawn.
+
+Sound is `pcm.omg` (the cards, each with a ring of samples), `hda.omg` and
+`usb_sound.omg` (the drivers, both fed by the timer tick), `sound.omg`
+(`/dev/dsp`) and `synth.omg` (the kernel's own notes). USB sound is tested with
+`tests/fixtures/os/usb_card.omg`, which imitates devices for QEMU, and
+`tests/os/usb_sound.omg`, which runs the driver on Linux with damaged ones.
 
 The network is `random.omg`, `pci.omg`, `e1000.omg` and `igb.omg` (Intel),
 `realtek.omg`, `virtio.omg` (what all virtio devices share),
