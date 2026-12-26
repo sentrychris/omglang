@@ -155,7 +155,8 @@ proc timing_init() {
 # === The Clock ==============================================================
 
 alloc clock_tick_at    := 0               # the TSC at the last tick
-alloc clock_last       := 0               # what clock_raw_ns has said last
+alloc clock_last       := 0               # what clock_raw_ns has said last,
+alloc clock_read_at    := 0               # and the TSC when it did
 
 # Every half second, by the ticks: what timing_init has measured can be wrong all the
 # same, too much if the machine stood still all the while. Twice the same in a row, or
@@ -207,8 +208,8 @@ proc clock_measure() {
 # counted a second time.
 #
 # After more than a second, somebody has stopped the machine, or closed the lid of the
-# computer that it runs on. Programs could do nothing in that time, so it is for these
-# clocks as if the computer had been at rest.
+# computer that it runs on. Programs could do nothing in that time, so for these clocks it
+# is from the end of that second on as if the computer had been at rest.
 
 alloc CLOCK_MOST       := 100             # ticks that are made up for at once
 alloc CLOCK_ENOUGH     := 20              # for clock_right
@@ -227,6 +228,7 @@ proc clock_tick(now) {
     clock_came_at := now
     alloc period := 10_000 * tsc_per_us
     alloc gap := now - clock_tick_at
+    if gap < 0 { line_end() }
     if clock_sure == 0 or gap < 0 {
         pit_ticks += 1
         clock_tick_at := now
@@ -246,9 +248,9 @@ proc clock_tick(now) {
             pit_ticks += due
             clock_tick_at += due * period
         } else {
-            clock_stood(gap - period)
+            clock_stood(gap - CLOCK_MOST * period)
             clock_came_at := now
-            pit_ticks += 1
+            pit_ticks += CLOCK_MOST
             clock_tick_at := now
         }
         clock_ahead += due - 1
@@ -257,6 +259,180 @@ proc clock_tick(now) {
         clock_ahead_till := now + CLOCK_LATER * period
     }
     if clock_ticks - clock_from_tick >= 50 { clock_measure() }
+    return line_tick(now)
+}
+
+# === A Straight Line ========================================================
+#
+# No tick is early, but some are late: there was another interrupt, or a virtual machine did
+# not run. A clock that begins anew at each of them is wrong by that much, now too slow and
+# now too fast. So once it is known how fast the TSC counts, the clock is a straight line
+# over it, which programs can also look at by themselves (vdso.omg).
+#
+# Twice a second the line is compared with the tick that was the least late since the last
+# time. From two such ticks, up to 16 seconds apart, comes how fast it has to go. What it is
+# off by goes away slowly. So this clock neither jumps nor stands still.
+#
+# TSC here is without the cycles that the computer was at rest: cycles_rested.
+
+alloc LINE_TICKS       := 50              # from one comparison to the next
+alloc LINE_KEEPS       := 16              # comparisons for which a tick is remembered
+alloc LINE_FAR         := 5_000_000       # nanoseconds: something else has happened
+alloc LINE_BENDS       := 800_000         # so many of them count at most, and are gone
+alloc LINE_SOON        := 4_000_000_000   # after so many: 200 ppm
+
+alloc line_on          := 0
+alloc line_tsc         := 0               # from here on
+alloc line_ns          := 0               # when clock_raw_ns said this,
+alloc line_rate        := 0               # so many nanoseconds in a cycle, in 2^-32
+alloc line_shift       := 0               # what the clock says at a tick, besides the ticks
+alloc line_period      := 0               # cycles in a tick, in 2^-8
+alloc line_since       := 0               # the tick of the last comparison
+alloc line_from_tick   := 0               # how late ticks are is counted from this one
+alloc line_from_tsc    := 0
+alloc line_best        := 0               # the least late one since then, or 0
+alloc line_best_tsc    := 0
+alloc line_best_late   := 0
+alloc line_old         := 0               # the one to measure from, or 0
+alloc line_old_tsc     := 0
+alloc line_next        := 0               # and the one that takes its place
+alloc line_next_tsc    := 0
+alloc line_kept        := 0
+
+# What the line says at `tsc`, up to four seconds from line_tsc.
+proc line_at(tsc) {
+    if tsc < line_tsc { return line_ns - __lsr((line_tsc - tsc) * line_rate, 32) }
+    return line_ns + __lsr((tsc - line_tsc) * line_rate, 32)
+}
+
+# How many cycles it takes for `ns` nanoseconds.
+proc line_cycles(ns) {
+    alloc seconds := __udiv(ns, 1_000_000_000)
+    return seconds * __udiv(1_000_000_000 << 32, line_rate) + __udiv((ns - seconds * 1_000_000_000) << 32, line_rate)
+}
+
+# And how many until the clock says `ns`, when it says `now`: less than half of a minute.
+proc line_cycles_till(now, ns) {
+    if line_on == 0 {
+        return 0
+    }
+    return line_cycles(max2(ns - now, 0))
+}
+
+# The ticks do not come where they came before.
+proc line_forget() {
+    line_old := 0
+    line_best := 0
+    line_from_tick := pit_ticks
+    line_from_tsc := clock_tick_at - cycles_rested
+    return 0
+}
+
+# Nobody knows any more how fast the TSC counts.
+proc line_end() {
+    line_forget()
+    line_period := 0
+    if line_on == 0 {
+        return 0
+    }
+    alloc at := vdso_close() - cycles_rested
+    if at > line_tsc { clock_last := max2(clock_last, line_at(min2(at, clock_stands_at() - cycles_rested)) + 1) }
+    line_on := 0
+    return 0
+}
+
+# From now on it goes at this rate.
+proc line_bend(rate) {
+    # Nobody may still read the time from the old one, and not find what comes before that.
+    alloc at := vdso_close() - cycles_rested
+    line_ns := line_at(at) + 1
+    line_tsc := at
+    line_rate := rate
+    return 0
+}
+
+proc line_tick(now) {
+    if clock_sure == 0 {
+        return line_end()
+    }
+    alloc at := now - cycles_rested
+    if line_period == 0 {
+        line_period := 10_000 * tsc_per_us << 8
+        line_since := pit_ticks
+        line_forget()
+    }
+    # Not one that was made up.
+    if clock_tick_at == now {
+        alloc late := ((at - line_from_tsc) << 8) - (pit_ticks - line_from_tick) * line_period
+        if line_best == 0 or late < line_best_late {
+            line_best := pit_ticks
+            line_best_tsc := at
+            line_best_late := late
+        }
+    }
+    if pit_ticks - line_since < LINE_TICKS {
+        return 0
+    }
+    line_since := pit_ticks
+    line_compare(line_best, line_best_tsc)
+    line_best := 0
+    line_from_tick := pit_ticks
+    line_from_tsc := clock_tick_at - cycles_rested
+    return 0
+}
+
+proc line_compare(tick, tsc) {
+    alloc rate := line_rate
+    alloc off := 0
+    if tick != 0 and line_old == 0 {
+        # The first one, or the first after a rest: the clock does not go by that.
+        line_old := tick
+        line_old_tsc := tsc
+        line_next := tick
+        line_next_tsc := tsc
+        line_kept := 0
+        if line_on != 0 { line_shift := line_at(tsc) - tick * 10_000_000 }
+    } elif tick != 0 and tick != line_old {
+        alloc period := __udiv((tsc - line_old_tsc) << 8, tick - line_old)
+        if timing_near(period, 10_000 * tsc_per_us << 8) == 0 {
+            line_forget()
+        } else {
+            line_period := period
+            rate := __udiv(10_000_000 << 40, period)
+            if line_on == 0 {
+                line_begin(rate)
+                line_shift := line_at(tsc) - tick * 10_000_000
+            }
+            off := tick * 10_000_000 + line_shift - line_at(tsc)
+        }
+        line_kept += 1
+        if line_kept >= LINE_KEEPS {
+            line_old := line_next
+            line_old_tsc := line_next_tsc
+            line_next := tick
+            line_next_tsc := tsc
+            line_kept := 0
+        }
+    }
+    if line_on == 0 {
+        return 0
+    }
+    if off > LINE_FAR or off < 0 - LINE_FAR {
+        line_shift -= off
+        off := 0
+    }
+    off := max2(min2(off, LINE_BENDS), 0 - LINE_BENDS)
+    if off < 0 {
+        return line_bend(rate - __udiv(rate * (0 - off), LINE_SOON))
+    }
+    return line_bend(rate + __udiv(rate * off, LINE_SOON))
+}
+
+proc line_begin(rate) {
+    line_ns := max2(clock_raw_ns(), clock_last + 1)
+    line_tsc := clock_read_at - cycles_rested
+    line_rate := rate
+    line_on := 1
     return 0
 }
 
@@ -274,33 +450,57 @@ proc clock_look() {
 # goes by is clock_ns in walltime.omg: this one, a little faster or slower when somebody
 # has found out that the machine counts wrong.
 #
-# The ticks count, and the TSC says how far it is to the next one. If that is late, time
-# goes on where the clock would make up for it, and nearly stands still where not, one
-# nanosecond for each look: it must never go back, and a program that waits for a moment
-# must not see it too early. But two looks never give the same.
+# Until there is a line, the ticks count, and the TSC says how far it is to the next one. If
+# that is late, time goes on where the clock would make up for it, and nearly stands still
+# where not, one nanosecond for each look: it must never go back, and a program that waits for
+# a moment must not see it too early. But two looks never give the same.
 proc clock_raw_ns() {
     alloc flags := hal_irq_save()
-    alloc past := 0
-    if clock_tick_at != 0 { past := __rdtsc() - clock_tick_at }
-    if past < 0 { past := 0 }
-    alloc us := __udiv(past, tsc_per_us)
-    alloc most := clock_sure != 0 ? CLOCK_MOST * 10_000 : 10_000
-    alloc ns := most * 1000 - 1
-    if us < most { ns := us * 1000 + __udiv((past - us * tsc_per_us) * 1000, tsc_per_us) }
-    ns += pit_ticks * 10_000_000
+    alloc now := tsc_now()
+    clock_read_at := now
+    alloc ns := 0
+    if line_on != 0 {
+        ns := line_at(min2(now, clock_stands_at()) - cycles_rested)
+    } else {
+        alloc past := 0
+        if clock_tick_at != 0 { past := now - clock_tick_at }
+        if past < 0 { past := 0 }
+        alloc us := __udiv(past, tsc_per_us)
+        alloc most := clock_sure != 0 ? CLOCK_MOST * 10_000 : 10_000
+        ns := most * 1000 - 1
+        if us < most { ns := us * 1000 + __udiv((past - us * tsc_per_us) * 1000, tsc_per_us) }
+        ns += pit_ticks * 10_000_000 + line_shift
+    }
     if ns <= clock_last { ns := clock_last + 1 }
     clock_last := ns
     hal_irq_restore(flags)
     return ns
 }
 
+# Where the TSC is when the clock has made up for as many ticks as it can, and stands still
+# until one comes.
+proc clock_stands_at() {
+    return clock_tick_at + CLOCK_MOST * 10_000 * tsc_per_us
+}
+
 # Where the TSC will be when clock_ns says `ns`, or a few nanoseconds later. For less
 # than an hour from now.
 proc clock_tsc(ns) {
     alloc flags := hal_irq_save()
-    alloc at := clock_tick_at + __udiv((clock_raw_at(ns) - pit_ticks * 10_000_000 + 10) * tsc_per_us, 1000) + 2
+    alloc raw := clock_raw_at(ns) + 10
+    alloc at := line_tsc + cycles_rested
+    if line_on == 0 {
+        at := clock_tick_at + __udiv((raw - pit_ticks * 10_000_000 - line_shift) * tsc_per_us, 1000) + 2
+    } elif raw > line_ns {
+        at += line_cycles(raw - line_ns) + 2
+    }
     hal_irq_restore(flags)
     return at
+}
+
+# The tick at which clock_ns says `ns` or more.
+proc clock_tick_of(ns) {
+    return __udiv(clock_raw_at(ns) - line_shift + 9_999_999, 10_000_000)
 }
 
 # Whether the next tick should have come already, so that the clock stands still.
@@ -326,7 +526,7 @@ proc cycles_awake() {
 
 # Interrupts are off, and nobody else runs, here nor on another core.
 proc clock_stop() {
-    clock_stands := __rdtsc()
+    clock_stands := vdso_close()
     return 0
 }
 
@@ -338,6 +538,7 @@ proc clock_goes_on() {
 
 # So many cycles have gone by that were no time.
 proc clock_stood(lost) {
+    vdso_close()
     clock_ahead := 0
     clock_tick_at += lost
     clock_came_at += lost
@@ -348,6 +549,7 @@ proc clock_stood(lost) {
     alloc ns := us * 1000 + __udiv((lost - us * tsc_per_us) * 1000, tsc_per_us)
     cycles_rested += lost
     clock_rested += ns
+    line_forget()
     timers_rested(ns)
     return wall_rested(ns)
 }

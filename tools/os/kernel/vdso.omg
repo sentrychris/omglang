@@ -1,0 +1,591 @@
+# tools/os/kernel/vdso.omg
+#
+# The clock that programs read without a system call (raw-mode x86-64).
+#
+# Programs look at the clock very often, and a system call for each look costs more than
+# all the rest of it. So every program finds two pages of the kernel's in its memory, as on
+# Linux, and learns from AT_SYSINFO_EHDR where the second one is:
+#
+#   [vvar]   what the time was at some moment, where the TSC stood then, how fast the
+#            clock goes over it, and until when that holds
+#   [vdso]   a small ELF library with clock_gettime, gettimeofday, time, clock_getres and
+#            getcpu, which read the first page
+#
+# C libraries, Go and Java look for it at their start and use it instead of the calls.
+#
+# What the page says is the time, for the kernel too (clock_ns). When it says nothing, because
+# the clock was just set, say, or a second is over and the pace may change, the library makes
+# the system call, and the kernel writes the page anew. Where the TSC does not always count
+# equally fast, or not the same on all cores, the page never says anything.
+#
+# The time never goes back, neither from one core to another nor between the page and a
+# system call:
+#
+#   * A reader takes the number at the start of the page before and after. It is odd while
+#     somebody writes, and another one afterwards, so nobody goes by half of each.
+#   * The writer first makes the number odd and then looks at the TSC. Whoever still reads
+#     what was there before has looked at the TSC earlier. What the page says next begins
+#     after what it said then.
+#
+# Whoever writes has the kernel lock.
+
+alloc Vvar := __layout({
+    number   : 4,                         # changes with each write, and is odd while one goes on
+    has_core : 4,                         # 1: RDTSCP says on which core it runs
+    tsc      : 8,                         # what follows is true at this moment
+    span     : 8,                         # and can be used for so many cycles. 0: not at all
+    zone     : 8,                         # what settimeofday has set, two times 4 bytes
+    unused   : [8, 4],
+    seconds  : [8, 8],                    # by the number of the clock: 0 the time of day, 1 since
+    part     : [8, 8],                    # the start, 4 as the machine counts, 7 with the time at
+    rate     : [8, 8],                    # rest, 5 and 6 as 0 and 1 at the last tick. 2 and 3 are
+})                                        # not here. The rate is in nanoseconds, 2^-32 for a cycle
+
+alloc vdso_vars        := 0               # the first page
+alloc vdso_image       := 0               # and the second
+alloc vdso_off         := 0               # 1: the cores do not agree about the TSC
+alloc vdso_mono        := 0               # clock 1 at the start of the span, as one number
+alloc vdso_raw         := 0               # and clock 4
+
+alloc OP_TSC           := 3776            # in CPU_OPS
+
+# The TSC, not before everything that comes before this has happened.
+proc tsc_now() {
+    if vdso_vars == 0 { return __rdtsc() }
+    return __icall0(CPU_OPS + OP_TSC)
+}
+
+# === What the Page Says =====================================================
+
+# What clock_ns is by the page, or 0 when it does not say.
+proc vdso_ns() {
+    if vdso_vars == 0 {
+        return 0
+    }
+    alloc span := Vvar(vdso_vars).span
+    if span == 0 {
+        return 0
+    }
+    alloc past := tsc_now() - Vvar(vdso_vars).tsc
+    if __ult(past, span) != 0 { return vdso_mono + __lsr(past * __peek64(vdso_vars + Vvar.rate + 8), 32) }
+    vdso_close()
+    return 0
+}
+
+# From now on programs have to ask. The clocks go on after everything that anybody can have
+# read until then. Returns the TSC.
+proc vdso_close() {
+    alloc v := vdso_vars
+    if v == 0 {
+        return tsc_now()
+    }
+    alloc span := Vvar(v).span
+    if span == 0 {
+        return tsc_now()
+    }
+    __xadd(v + Vvar.number, 1)
+    alloc now := tsc_now()
+    alloc past := now - Vvar(v).tsc
+    if __ult(span, past) != 0 { past := span }
+    steer_last := max2(steer_last, vdso_mono + __lsr(past * __peek64(v + Vvar.rate + 8), 32) + 1)
+    clock_last := max2(clock_last, vdso_raw + __lsr(past * __peek64(v + Vvar.rate + 32), 32) + 1)
+    __poke64(v + Vvar.span, 0)
+    __xadd(v + Vvar.number, 1)
+    return now
+}
+
+proc vdso_clock(which, ns, rate) {
+    alloc seconds := __udiv(ns, SECOND)
+    __poke64(vdso_vars + Vvar.seconds + which * 8, seconds)
+    __poke64(vdso_vars + Vvar.part + which * 8, ns - seconds * SECOND)
+    return __poke64(vdso_vars + Vvar.rate + which * 8, rate)
+}
+
+# When the TSC was at clock_read_at, clock_raw_ns has said `raw` and clock_ns `ns`: say so, if
+# there is a line that the clock goes by. It is `ahead` nanoseconds ahead of where it should
+# be, and does without them in the next second.
+proc vdso_open(raw, ns, ahead) {
+    alloc v := vdso_vars
+    alloc span := min2(clock_stands_at() - clock_read_at, line_cycles_till(raw, steer_end_raw))
+    if v == 0 or line_on == 0 or vdso_off != 0 or clock_stands != 0 or ns + wall_off < 0 or span <= 0 {
+        return 0
+    }
+    alloc rate := line_rate + ((line_rate * steer_pace) >> 32)
+    rate -= __udiv(rate * min2(ahead, 500_000), SECOND)
+    vdso_mono := ns
+    vdso_raw := raw
+    __xadd(v + Vvar.number, 1)
+    __poke64(v + Vvar.tsc, clock_read_at)
+    vdso_clock(0, ns + wall_off, rate)
+    vdso_clock(1, ns, rate)
+    vdso_clock(4, raw, line_rate)
+    vdso_clock(7, ns + clock_rested, rate)
+    vdso_ticked()
+    __poke64(v + Vvar.span, span)
+    __xadd(v + Vvar.number, 1)
+    return 1
+}
+
+proc vdso_ticked() {
+    vdso_clock(5, clock_at_tick + wall_off, 0)
+    return vdso_clock(6, clock_at_tick, 0)
+}
+
+# There was a tick: the clocks that go with them.
+proc vdso_tick() {
+    if vdso_vars == 0 {
+        return 0
+    }
+    if Vvar(vdso_vars).span == 0 {
+        return 0
+    }
+    __xadd(vdso_vars + Vvar.number, 1)
+    vdso_ticked()
+    return __xadd(vdso_vars + Vvar.number, 1)
+}
+
+proc vdso_zone() {
+    return __poke64(vdso_vars + Vvar.zone, (wall_tz_west & 0xFFFFFFFF) | (wall_tz_dst << 32))
+}
+
+# The TSC of two cores differs by `cycles`.
+proc vdso_never(cycles) {
+    vdso_close()
+    vdso_off := 1
+    ser_puts("[OMG-OS] The time stamp counters differ by ")
+    ser_dec(cycles)
+    ser_puts(" cycles: programs ask the kernel for the time")
+    return ser_nl()
+}
+
+# RDTSCP tells programs what is in this register: the number of the core.
+alloc MSR_TSC_AUX      := 0xC0000103
+
+proc vdso_core(core) {
+    if Vvar(vdso_vars).has_core != 0 { cpu_wrmsr(MSR_TSC_AUX, core) }
+    return 0
+}
+
+# === The Library ============================================================
+#
+# An ELF file as a linker would write it, but it is made here, from the bottom up: tables
+# of names first, then the code, and last the headers, which say where everything is.
+
+alloc vd_at            := 0               # where the next byte goes
+alloc vd_names         := 0               # the names of the symbols
+alloc vd_symbols       := 0
+alloc vd_n             := 0               # how many symbols there are
+alloc vd_sections      := 0
+alloc vd_nsections     := 0
+alloc vd_section_names := 0
+
+alloc VD_BUCKETS       := 4
+alloc VD_SYMBOLS       := 12              # the empty one, the version, and each function twice
+alloc VD_VERSION       := "LINUX_2.6"     # which C libraries ask for
+alloc VD_NAME          := "linux-vdso.so.1"
+
+proc vd_here() { return vd_at - vdso_image }
+
+proc vd_align(n) {
+    vd_at := (vd_at + n - 1) & (0 - n)
+    return vd_here()
+}
+
+proc vd_put(value, size) {
+    if size == 1 { __poke8(vd_at, value) } elif size == 2 { __poke16(vd_at, value) } elif size == 4 { __poke32(vd_at, value) } else { __poke64(vd_at, value) }
+    vd_at += size
+    return 0
+}
+
+proc vd_text(s) {
+    alloc at := vd_at
+    vd_at += cstr_copy_omg(vd_at, s, 64) + 1
+    return at
+}
+
+# The hash of a name in ELF files.
+proc vd_hash(name) {
+    alloc h := 0
+    loop __peek8(name) != 0 {
+        h := (h << 4) + __peek8(name)
+        alloc top := h & 0xF0000000
+        h := (h ^ __lsr(top, 24)) & (-1 ^ top) & 0xFFFFFFFF
+        name += 1
+    }
+    return h
+}
+
+# One more symbol: 24 bytes. The hash table leads to it.
+proc vd_symbol(name, info, section, value, size) {
+    alloc s := vd_symbols + vd_n * 24
+    __poke32(s, name - vd_names)
+    __poke8(s + 4, info)
+    __poke16(s + 6, section)
+    __poke64(s + 8, value)
+    __poke64(s + 16, size)
+    alloc bucket := vd_hash_table + 8 + __umod(vd_hash(name), VD_BUCKETS) * 4
+    __poke32(vd_hash_table + 8 + VD_BUCKETS * 4 + vd_n * 4, __peek32(bucket))
+    __poke32(bucket, vd_n)
+    vd_n += 1
+    return 0
+}
+
+alloc vd_hash_table    := 0
+
+# The function from `code` to vd_at, under both of its names.
+proc vd_function(name, code) {
+    alloc size := vd_at - code
+    vd_symbol(name, 0x12, VD_TEXT, code - vdso_image, size)             # STB_GLOBAL, STT_FUNC
+    vd_symbol(name + 7, 0x22, VD_TEXT, code - vdso_image, size)         # STB_WEAK, without __vdso_
+    loop (vd_at & 15) != 0 { vd_put(0xCC, 1) }
+    return 0
+}
+
+proc vd_code(hex_s) {
+    vd_at := cpu_asm(vd_at - CPU_OPS, hex_s)
+    return vd_at
+}
+
+# lea r8,[the page before this one]
+proc vd_code_page() {
+    vd_at := cpu_asm_to(vd_code("4c8d05"), vdso_image - PAGE_SIZE, 0)
+    return 0
+}
+
+# A system call instead, with its number: mov eax,nr; syscall; ret
+proc vd_code_call(nr) {
+    vd_at := cpu_asm32(vd_code("b8"), nr)
+    return vd_code("0f05 c3")
+}
+
+# Read clock r10: the seconds into r9, the rest into rax. Carry is set if the page does not
+# say. r8 is where the page is. rcx, rsi and rdi stay as they are.
+proc vd_code_read() {
+    alloc code := vd_at
+    # mov r11d,[r8+number]; test r11b,1; jnz none; lfence; rdtsc; shl rdx,32; or rax,rdx
+    vd_code("458b18 41f6c301 754d 0faee8 0f31 48c1e220 4809d0")
+    # mov edx,edx: that is 0, and only known when the TSC has been read
+    vd_code("89d2")
+    # sub rax,[r8+tsc]; cmp rax,[r8+span]; jae none
+    vd_code("492b4008 493b4010 7335")
+    # imul rax,[r8+r10*8+rate]; shr rax,32; add rax,[r8+r10*8+part]; mov r9,[r8+r10*8+seconds]
+    vd_code("4b0faf84d0c0000000 48c1e820 4b0384d080000000 4f8b4cd040")
+    # cmp r11d,[r8+rdx+number]; jne to the start
+    vd_code("453b1c10 75bf")
+    # more: cmp rax,1000000000; jb done; sub rax,1000000000; inc r9; jmp more
+    vd_code("483d00ca9a3b 720b 482d00ca9a3b 49ffc1 ebed")
+    # done: clc; ret; none: stc; ret
+    vd_code("f8c3 f9c3")
+    loop (vd_at & 15) != 0 { vd_put(0xCC, 1) }
+    return code
+}
+
+proc vd_code_all(names) {
+    alloc read := vd_code_read()
+
+    # int clock_gettime(which, struct timespec *t)
+    alloc code := vd_at
+    # mov r10d,edi; cmp r10d,7; ja call; mov eax,the clocks that are here; bt eax,r10d; jnc call
+    vd_code("4189fa 4183fa07 7723 b8f3000000 440fa3d0 7318")
+    vd_code_page()
+    # call read; jc call; mov [rsi],r9; mov [rsi+8],rax; xor eax,eax; ret
+    vd_at := cpu_asm_to(vd_code("e8"), read, 0)
+    vd_code("720a 4c890e 48894608 31c0 c3")
+    vd_code_call(228)
+    vd_function(__peek64(names), code)
+
+    # int gettimeofday(struct timeval *t, struct timezone *zone)
+    code := vd_at
+    vd_code_page()
+    # test rdi,rdi; jz zone; xor r10d,r10d; call read; jc call
+    vd_at := cpu_asm_to(vd_code("4885ff 741c 4531d2 e8"), read, 0)
+    # mov [rdi],r9; imul rax,rax,274877907; shr rax,38 (that is / 1000); mov [rdi+8],rax
+    vd_code("7221 4c890f 4869c0d34d6210 48c1e826 48894708")
+    # zone: test rsi,rsi; jz done; mov rax,[r8+zone]; mov [rsi],rax; done: xor eax,eax; ret
+    vd_code("4885f6 7407 498b4018 488906 31c0 c3")
+    vd_code_call(96)
+    vd_function(__peek64(names + 8), code)
+
+    # time_t time(time_t *t)
+    code := vd_at
+    vd_code_page()
+    # xor r10d,r10d; call read; jc call; test rdi,rdi; jz done; mov [rdi],r9
+    vd_at := cpu_asm_to(vd_code("4531d2 e8"), read, 0)
+    # done: mov rax,r9; ret
+    vd_code("720c 4885ff 7403 4c890f 4c89c8 c3")
+    vd_code_call(201)
+    vd_function(__peek64(names + 16), code)
+
+    # int clock_getres(which, struct timespec *t)
+    code := vd_at
+    # cmp edi,7; ja call; mov eax,the clocks that are here; bt eax,edi; jnc call
+    vd_code("83ff07 7732 b8f3000000 0fa3f8 7328")
+    # test rsi,rsi; jz done; mov eax,1; mov ecx,10000000; mov edx,the clocks that go with the
+    # ticks; bt edx,edi; cmovc eax,ecx; mov qword [rsi],0; mov [rsi+8],rax; done: xor eax,eax; ret
+    vd_code("4885f6 7420 b801000000 b980969800 ba60000000 0fa3fa 0f42c1 48c70600000000 48894608 31c0 c3")
+    vd_code_call(229)
+    vd_function(__peek64(names + 24), code)
+
+    # int getcpu(unsigned *core, unsigned *node, void *)
+    code := vd_at
+    vd_code_page()
+    # cmp dword [r8+has_core],0; je call; rdtscp; test rdi,rdi; jz node; mov [rdi],ecx
+    vd_code("4183780400 7418 0f01f9 4885ff 7402 890f")
+    # node: test rsi,rsi; jz done; mov dword [rsi],0; done: xor eax,eax; ret
+    vd_code("4885f6 7406 c70600000000 31c0 c3")
+    vd_code_call(309)
+    vd_function(__peek64(names + 32), code)
+    return 0
+}
+
+# What debuggers and exceptions in C++ need to find who has called: no function here moves
+# the stack pointer. A table with one entry leads to it (.eh_frame_hdr).
+proc vd_frames(text, size) {
+    alloc header := vd_at
+    alloc cie := header + 20
+    alloc fde := cie + 24
+    # Version 1; how the next three are written: from here, 4 bytes; 4 bytes; from the header
+    vd_put(0x3B031B01, 4)
+    vd_put(cie - header - 4, 4)
+    vd_put(1, 4)
+    vd_put(text - header, 4)
+    vd_put(fde - header, 4)
+    # The part that is the same for all: "zR", steps of 1 and -8, 16 is the address to return
+    # to, addresses as 4 bytes from here. It is at rsp + 8, less 8.
+    vd_put(20, 4)
+    vd_put(0, 4)
+    vd_put(0x00527A01, 4)
+    vd_put(0x01107801, 4)
+    vd_put(0x08070C1B, 4)
+    vd_put(0x00000190, 4)
+    vd_put(16, 4)
+    vd_put(fde + 4 - cie, 4)
+    vd_put(text - vd_at, 4)
+    vd_put(size, 4)
+    vd_put(0, 4)
+    vd_put(0, 4)                                # and no more
+    return header - vdso_image
+}
+
+# The headers of the sections, 64 bytes each. Programs do without, debuggers do not.
+proc vd_section(name, kind, flags, at, size, link, info, align, entry) {
+    alloc s := vd_sections + vd_nsections * 64
+    __poke32(s, vd_text(name) - vd_section_names)
+    __poke32(s + 4, kind)
+    __poke64(s + 8, flags)
+    __poke64(s + 16, flags != 0 ? at : 0)
+    __poke64(s + 24, at)
+    __poke64(s + 32, size)
+    __poke32(s + 40, link)
+    __poke32(s + 44, info)
+    __poke64(s + 48, align)
+    __poke64(s + 56, entry)
+    vd_nsections += 1
+    return 0
+}
+
+alloc VD_DYNSTR        := 3               # the numbers of some sections
+alloc VD_TEXT          := 10
+alloc VD_SECTIONS      := 12
+
+proc vd_segment(at, kind, flags, from, size, align) {
+    __poke32(at, kind)
+    __poke32(at + 4, flags)
+    __poke64(at + 8, from)
+    __poke64(at + 16, from)
+    __poke64(at + 24, from)
+    __poke64(at + 32, size)
+    __poke64(at + 40, size)
+    return __poke64(at + 48, align)
+}
+
+proc vdso_build(image) {
+    vdso_image := image
+    vd_n := 1
+    vd_at := image + 64 + 4 * 56
+    vd_hash_table := vd_at
+    vd_put(VD_BUCKETS, 4)
+    vd_put(VD_SYMBOLS, 4)
+    vd_at += (VD_BUCKETS + VD_SYMBOLS) * 4
+    alloc hash_size := vd_at - vd_hash_table
+    vd_align(8)
+    vd_symbols := vd_at
+    vd_at += VD_SYMBOLS * 24
+
+    vd_names := vd_at
+    vd_put(0, 1)
+    alloc names := vdso_vars                    # not in use yet
+    __poke64(names, vd_text("__vdso_clock_gettime"))
+    __poke64(names + 8, vd_text("__vdso_gettimeofday"))
+    __poke64(names + 16, vd_text("__vdso_time"))
+    __poke64(names + 24, vd_text("__vdso_clock_getres"))
+    __poke64(names + 32, vd_text("__vdso_getcpu"))
+    alloc soname := vd_text(VD_NAME)
+    alloc version := vd_text(VD_VERSION)
+    alloc names_size := vd_at - vd_names
+    vd_symbol(version, 0x11, 0xFFF1, 0, 0)      # STB_GLOBAL, STT_OBJECT, SHN_ABS
+
+    # Which version each symbol has: 2, and the empty one none.
+    vd_align(8)
+    alloc versions := vd_at
+    vd_put(0, 2)
+    loop vd_at < versions + VD_SYMBOLS * 2 { vd_put(2, 2) }
+
+    # Version 1 is the file's own name, 2 the one that is asked for.
+    vd_align(8)
+    alloc defined := vd_at
+    vd_put(0x00010001, 4)                       # the format, and VER_FLG_BASE
+    vd_put(0x00010001, 4)                       # number 1, with one name
+    vd_put(vd_hash(soname), 4)
+    vd_put(20, 4)
+    vd_put(28, 4)
+    vd_put(soname - vd_names, 4)
+    vd_put(0, 4)
+    vd_put(0x00000001, 4)
+    vd_put(0x00010002, 4)
+    vd_put(vd_hash(version), 4)
+    vd_put(20, 4)
+    vd_put(0, 4)
+    vd_put(version - vd_names, 4)
+    vd_put(0, 4)
+
+    # The system's version, for old C libraries, and a number of its own for debuggers.
+    vd_align(4)
+    alloc notes := vd_at
+    vd_put(6, 4)
+    vd_put(4, 4)
+    vd_put(0, 4)
+    vd_text("Linux")
+    vd_align(4)
+    vd_put(0x00030200, 4)                       # as HOST_RELEASE
+    alloc note := vd_at
+    vd_put(4, 4)
+    vd_put(20, 4)
+    vd_put(3, 4)                                # NT_GNU_BUILD_ID
+    vd_text("GNU")
+    alloc id := vd_at
+    vd_at += 20
+    alloc notes_size := vd_at - notes
+
+    alloc dynamic := image + vd_align(16)
+    alloc dynamic_size := 10 * 16
+    vd_at += dynamic_size
+    alloc frames := image + vd_align(4)
+    vd_at += 20 + 24 + 24
+    alloc text := image + vd_align(16)
+    vd_code_all(names)
+    alloc text_size := vd_at - text
+    vd_at := frames
+    vd_frames(text, text_size)
+    alloc end := text + text_size
+
+    vd_at := dynamic
+    vd_put(14, 8)                               # DT_SONAME
+    vd_put(soname - vd_names, 8)
+    vd_put(4, 8)                                # DT_HASH
+    vd_put(vd_hash_table - image, 8)
+    vd_put(5, 8)                                # DT_STRTAB
+    vd_put(vd_names - image, 8)
+    vd_put(6, 8)                                # DT_SYMTAB
+    vd_put(vd_symbols - image, 8)
+    vd_put(10, 8)                               # DT_STRSZ
+    vd_put(names_size, 8)
+    vd_put(11, 8)                               # DT_SYMENT
+    vd_put(24, 8)
+    vd_put(0x6FFFFFFC, 8)                       # DT_VERDEF
+    vd_put(defined - image, 8)
+    vd_put(0x6FFFFFFD, 8)                       # DT_VERDEFNUM
+    vd_put(2, 8)
+    vd_put(0x6FFFFFF0, 8)                       # DT_VERSYM
+    vd_put(versions - image, 8)
+    vd_put(0, 8)
+    vd_put(0, 8)
+
+    vd_at := end
+    vd_align(8)
+    vd_sections := vd_at
+    vd_nsections := 0
+    vd_at += VD_SECTIONS * 64
+    vd_section_names := vd_at
+    vd_section("", 0, 0, 0, 0, 0, 0, 0, 0)
+    vd_section(".hash", 5, 2, vd_hash_table - image, hash_size, 2, 0, 8, 4)
+    vd_section(".dynsym", 11, 2, vd_symbols - image, VD_SYMBOLS * 24, VD_DYNSTR, 1, 8, 24)
+    vd_section(".dynstr", 3, 2, vd_names - image, names_size, 0, 0, 1, 0)
+    vd_section(".gnu.version", 0x6FFFFFFF, 2, versions - image, VD_SYMBOLS * 2, 2, 0, 2, 2)
+    vd_section(".gnu.version_d", 0x6FFFFFFD, 2, defined - image, 56, VD_DYNSTR, 2, 8, 0)
+    vd_section(".dynamic", 6, 2, dynamic - image, dynamic_size, VD_DYNSTR, 0, 8, 16)
+    vd_section(".note", 7, 2, notes - image, notes_size, 0, 0, 4, 0)
+    vd_section(".eh_frame_hdr", 1, 2, frames - image, 20, 0, 0, 4, 0)
+    vd_section(".eh_frame", 1, 2, frames + 20 - image, 48, 0, 0, 4, 0)
+    vd_section(".text", 1, 6, text - image, text_size, 0, 0, 16, 0)
+    alloc names_at := vd_section_names - image
+    vd_section(".shstrtab", 3, 0, names_at, 0, 0, 0, 1, 0)
+    __poke64(vd_sections + 11 * 64 + 32, vd_here() - names_at)
+    if vd_nsections != VD_SECTIONS or vd_n != VD_SYMBOLS or vd_here() > PAGE_SIZE {
+        kernel_panic("the library for the clock is not what its headers say")
+    }
+
+    # The file's own header.
+    vd_at := image
+    vd_put(0x00010102464C457F, 8)               # 64 bits, the lowest first
+    vd_put(0, 8)
+    vd_put(0x003E0003, 4)                       # a shared library, for x86-64
+    vd_put(1, 4)
+    vd_put(0, 8)
+    vd_put(64, 8)
+    vd_put(vd_sections - image, 8)
+    vd_put(0, 4)
+    vd_put(64, 2)
+    vd_put(56, 2)
+    vd_put(4, 2)
+    vd_put(64, 2)
+    vd_put(VD_SECTIONS, 2)
+    vd_put(VD_SECTIONS - 1, 2)
+    vd_segment(image + 64, 1, 5, 0, PAGE_SIZE, PAGE_SIZE)               # PT_LOAD
+    vd_segment(image + 120, 2, 4, dynamic - image, dynamic_size, 8)     # PT_DYNAMIC
+    vd_segment(image + 176, 4, 4, notes - image, notes_size, 4)         # PT_NOTE
+    vd_segment(image + 232, 0x6474E550, 4, frames - image, 20, 4)       # PT_GNU_EH_FRAME
+
+    # Whatever is different makes this number another one.
+    alloc i := 0
+    loop i < 20 {
+        __poke32(id + i, name_hash(i + 1, image, PAGE_SIZE))
+        i += 4
+    }
+    return __memset(names, 0, 40)
+}
+
+# After the page tables, before anything runs that asks for the time without them.
+proc vdso_init() {
+    alloc vars := pmm_alloc_page()
+    alloc image := pmm_alloc_page()
+    if vars == 0 or image == 0 {
+        kernel_panic("not enough memory for the clock of programs")
+    }
+    __memset(vars, 0, PAGE_SIZE)
+    __memset(image, 0, PAGE_SIZE)
+    alloc has := 0
+    if __ult(cpu_cpuid_reg(0x8000_0000, 0, 0), 0x8000_0001) == 0 { has := __lsr(cpu_cpuid_reg(0x8000_0001, 0, 3), 27) & 1 }
+    __poke32(vars + Vvar.has_core, has)
+    vdso_vars := vars
+    vdso_build(image)
+    vdso_zone()
+    return vdso_core(0)
+}
+
+# === In the Memory of Programs ==============================================
+
+# Show both to a program that starts, somewhere behind its stack. Returns where the library
+# is, or 0. It can do without.
+proc vdso_show(space) {
+    alloc at := __peek64(space + AS_VDSO)
+    if at == 0 or as_add(space, at, at + PAGE_SIZE, AREA_FIXED | AREA_VVAR) == 0 {
+        return 0
+    }
+    alloc library := at + PAGE_SIZE
+    if as_share(space, at, vdso_vars) == 0 or as_add(space, library, library + PAGE_SIZE, AREA_EXEC | AREA_VDSO) == 0 or as_share(space, library, vdso_image) == 0 {
+        as_unmap(space, at, library + PAGE_SIZE)
+        return 0
+    }
+    return library
+}
