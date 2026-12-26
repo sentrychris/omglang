@@ -351,6 +351,8 @@ br_page() {
 if [ "$(br fonts)" = "found" ]; then
     assert_eq "scripts read and change the page as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-dom.txt)" "$(br_page tests/browser/pages/js/dom.html)"
+    assert_eq "crypto.getRandomValues() fills typed arrays, and nothing around them" \
+        "$(tr -d '\r' < tests/browser/want/js-random.txt)" "$(br_page tests/browser/pages/js/random.html)"
     assert_eq "events, forms, timers, styles and sizes as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-events.txt)" "$(br_page tests/browser/pages/js/events.html)"
     # the test server hands the page out, so that its scripts may ask
