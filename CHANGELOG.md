@@ -16,6 +16,9 @@ larger changes are listed; the pull requests have the rest.
   to look for it. Still nobody has tried a real adapter.
 - The licence of AV1's patents lies
   [beside the decoder](tools/video/AV1-PATENTS.txt) and is on the disk of OMG OS.
+- JavaScript: a proc with some hundreds of tests of one name can be read by
+  browsers with a small stack. The playground stopped with "Maximum call stack
+  size exceeded" in Chrome on Windows.
 
 ## 0.2.0 (2026-12-26)
 
