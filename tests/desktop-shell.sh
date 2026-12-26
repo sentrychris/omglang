@@ -13,7 +13,7 @@
 #   follow    what the window server makes of them: frames, keys, pointer;
 #             and the window to change them with (tools/apps/settings)
 #   volume    the loudspeaker in the bar and the page of the settings, with
-#             the sound server tools/desktop/sound
+#             the sound server tools/desktop/sound; a second sound card, and none
 #   songs     the keys for music are told to the program for them
 #   keyboards two alphabets on one, and digits that need Shift
 #   crash     the shell is killed and comes back
@@ -63,7 +63,8 @@ ds_run() {
     fi | sed -e "s|DIR|$at|g" -e "s|BIN|$DS/bin|g" > "$at/script"
     local sound=""
     if [ "$1" = volume ]; then
-        "$DS/bin/soundd" --socket "$at/pulse" --out none > /dev/null 2>&1 &
+        bash "$DS/bin/do.sh" "$at" cards one
+        "$DS/bin/soundd" --socket "$at/pulse" --out "cards:$at/cards" > /dev/null 2>&1 &
         sound=$!
         echo "$sound" > "$at/pulse.pid"
     fi
