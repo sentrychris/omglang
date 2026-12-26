@@ -1,0 +1,138 @@
+# tools/os/kernel/tcp_info.omg
+#
+# What a program can ask about one of its connections (TCP_INFO, raw-mode x86-64): how
+# long an answer takes, how much is on its way, what was lost. ss shows it, and servers
+# write it down.
+#
+# It is Linux's struct tcp_info. These stay 0 because we do not measure them: how fast
+# data arrives there, how long the other side or the program held us up, and how long the
+# way takes seen from the side that receives.
+
+alloc TCP_INFO_SIZE     := 248
+
+# A segment has gone out. As on Linux the answer to a call belongs to nobody yet.
+proc ti_sent(sk, seq, len, flags) {
+    alloc call := (flags & TF_SYN) != 0
+    if call and (flags & TF_ACK) != 0 {
+        return 0
+    }
+    tk_set(sk, TI_SEGS_OUT, tk(sk, TI_SEGS_OUT) + 1)
+    alloc again := call and tk(sk, TK_RTX_TRIES) > 0
+    if len > 0 {
+        tk_set(sk, TI_DATA_OUT, tk(sk, TI_DATA_OUT) + 1)
+        tk_set(sk, TI_SENT, tk(sk, TI_SENT) + len)
+        again := seq_diff(seq, tk(sk, TK_SND_MAX)) < 0
+    }
+    if again {
+        tk_set(sk, TI_RESENT, tk(sk, TI_RESENT) + len)
+        tk_set(sk, TI_RESENDS, tk(sk, TI_RESENDS) + 1)
+    }
+    return 0
+}
+
+# Linux's numbers for the states.
+proc ti_state(sk) {
+    alloc st := tk(sk, TK_STATE)
+    if st == TS_LISTEN { return 10 }
+    if st == TS_SYN_SENT { return 2 }
+    if st == TS_SYN_RCVD { return 3 }
+    if st == TS_ESTABLISHED { return 1 }
+    if st == TS_FIN_WAIT1 { return 4 }
+    if st == TS_FIN_WAIT2 { return 5 }
+    if st == TS_CLOSE_WAIT { return 8 }
+    if st == TS_CLOSING { return 11 }
+    if st == TS_LAST_ACK { return 9 }
+    if st == TS_TIME_WAIT { return 6 }
+    return 7
+}
+
+proc ti_segments(bytes, mss) {
+    return __udiv(bytes + mss - 1, mss)
+}
+
+# How many milliseconds ago that tick was, 0 if it never was.
+proc ti_ago(tick) {
+    return tick == 0 ? 0 : __udiv(max2(pit_ticks - tick, 0) * 1000, pit_hz)
+}
+
+# Under the lock: write all of it to `at`.
+proc ti_fill(sk, at) {
+    __memset(at, 0, TCP_INFO_SIZE)
+    alloc st := tk(sk, TK_STATE)
+    alloc mss := tk(sk, TK_MSS)
+    __poke8(at, ti_state(sk))
+    __poke64(at + 112, tk(sk, SK_SAID + SD_PACE) ^ -1)
+    __poke32(at + 88, 3)
+    __poke32(at + 80, st >= TS_ESTABLISHED ? ti_segments(tk(sk, TK_CWND), mss) : RATE_FIRST)
+    if st == TS_LISTEN {
+        __poke32(at + 24, tk(sk, TK_CALLS + QU_COUNT))
+        __poke32(at + 28, tk(sk, TK_BACKLOG))
+        return 0
+    }
+    alloc us := __udiv(1_000_000, pit_hz)
+    alloc mode := tk(sk, TK_MODE)
+    __poke8(at + 1, mode == TM_FAST ? 3 : (mode == TM_SLOW ? 4 : tk(sk, TK_SEG_SACKED) > 0))
+    __poke8(at + 2, min2(tk(sk, TK_RTX_TRIES), 255))
+    __poke8(at + 3, min2(tk(sk, TK_KEEP_ASKED), 255))
+    __poke8(at + 4, min2(tk(sk, TK_RTX_TRIES), 255))
+    __poke8(at + 5, (tk(sk, TK_SACK_OK) != 0) * 2 + (tk(sk, TK_RCV_SCALE) != 0) * 4)
+    __poke8(at + 6, tk(sk, TK_SND_SCALE) | (tk(sk, TK_RCV_SCALE) << 4))
+    __poke32(at + 8, tk(sk, TK_RTO) * us)
+    __poke32(at + 12, TCP_ACK_DELAY * us)
+    __poke32(at + 16, mss)
+    __poke32(at + 20, mss)
+    __poke32(at + 24, tk(sk, TK_SEG_COUNT))
+    __poke32(at + 28, tk(sk, TK_SEG_SACKED))
+    __poke32(at + 32, tk(sk, TK_SEG_LOST))
+    __poke32(at + 36, ti_again(sk))
+    alloc sent := tk(sk, TK_SENT_AT)
+    if sent != 0 { __poke32(at + 44, __udiv(max2(tcp_us() - sent, 0), 1000)) }
+    if tk(sk, TI_DATA_IN) > 0 { __poke32(at + 52, ti_ago(tk(sk, TK_DATA_AT))) }
+    __poke32(at + 56, ti_ago(tk(sk, TK_ACK_HEARD)))
+    alloc header := addr_is_v4(sk + SK_RADDR) ? IP_HDR : IP6_HDR
+    if st != TS_CLOSED { __poke32(at + 60, min2(ip_room(sk + SK_RADDR) + header, IP_MOST)) }
+    __poke32(at + 64, max2(tcp_offer(sk), 0))
+    __poke32(at + 68, __lsr(tk(sk, TK_SRTT), 3))
+    __poke32(at + 72, __lsr(tk(sk, TK_RTTVAR), 2))
+    alloc slow := tk(sk, TK_SSTHRESH)
+    __poke32(at + 76, slow == RATE_NO_LOSS or slow == 0 ? 0x7FFFFFFF : ti_segments(slow, mss))
+    __poke32(at + 84, st == TS_CLOSED ? TCP_MSS_DEFAULT : tcp_want(sk, sk + SK_RADDR))
+    __poke32(at + 96, tk(sk, TK_READ_BEST))
+    __poke32(at + 100, tk(sk, TI_RESENDS))
+    if tcp_paces(sk) { __poke64(at + 104, tk(sk, SK_SAID + SD_PACE) ^ -1) }
+    __poke64(at + 120, tk(sk, TI_ACKED))
+    __poke64(at + 128, tk(sk, TI_GOT))
+    __poke32(at + 136, tk(sk, TI_SEGS_OUT))
+    __poke32(at + 140, tk(sk, TI_SEGS_IN))
+    __poke32(at + 144, tcp_unsent(sk))
+    __poke32(at + 148, tk(sk, TK_MIN_RTT) != 0 ? tk(sk, TK_MIN_RTT) : 0xFFFFFFFF)
+    __poke32(at + 152, tk(sk, TI_DATA_IN))
+    __poke32(at + 156, tk(sk, TI_DATA_OUT))
+    alloc busy := tk(sk, TI_BUSY)
+    if tk(sk, TI_BUSY_SINCE) != 0 { busy += tcp_us() - tk(sk, TI_BUSY_SINCE) }
+    __poke64(at + 168, busy)
+    __poke32(at + 192, tk(sk, TI_DELIVERED))
+    __poke64(at + 200, tk(sk, TI_SENT))
+    __poke64(at + 208, tk(sk, TI_RESENT))
+    __poke32(at + 216, tk(sk, TI_TWICE))
+    __poke32(at + 220, tk(sk, TI_REORDERS))
+    __poke32(at + 224, tk(sk, TI_GAPS))
+    __poke32(at + 228, tk(sk, TK_SND_WND))
+    __poke32(at + 232, max2(seq_diff(tk(sk, TK_RCV_ADV), tk(sk, TK_RCV_NXT)), 0))
+    __poke16(at + 240, tk(sk, TI_TIMEOUTS))
+    return 0
+}
+
+# How many segments that were sent more than once are on their way.
+proc ti_again(sk) {
+    alloc n := 0
+    if tk(sk, TK_SEG_FLAGGED) > 0 {
+        alloc i := 0
+        loop i < tk(sk, TK_SEG_COUNT) {
+            alloc flags := __peek64(seg_at(sk, i) + SG_FLAGS)
+            n += (flags & (SGF_AGAIN | SGF_SACKED | SGF_LOST)) == SGF_AGAIN
+            i += 1
+        }
+    }
+    return n
+}

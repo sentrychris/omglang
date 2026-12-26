@@ -697,6 +697,14 @@ proc net_is_broadcast(ip) {
     return net_ip != 0 and net_mask != 0 and ip == (net_ip | (net_mask ^ 0xFFFFFFFF))
 }
 
+# Whether it is one that never leaves this machine.
+proc addr_is_inside(a) {
+    if addr_is_v4(a) {
+        return __lsr(addr_v4(a), 24) == 127
+    }
+    return addr_same(a, ip6_self)
+}
+
 # The address that packets to `dst` come from. None of ours may fit.
 proc net_source_for(dst) {
     if addr_is_v4(dst) == 0 {
@@ -717,9 +725,7 @@ proc ip_cannot(src, dst) {
         return NET_ENETUNREACH
     }
     # Nobody else could answer to these.
-    alloc inside := addr_same(src, ip6_self)
-    if addr_is_v4(src) { inside := __lsr(addr_v4(src), 24) == 127 }
-    if inside and addr_is_ours(dst) == 0 {
+    if addr_is_inside(src) and addr_is_ours(dst) == 0 {
         return NET_EINVAL
     }
     return 0
@@ -736,19 +742,38 @@ proc ip_send(proto, src, dst, len) {
     return ip6_send(proto, src, dst, len, hops)
 }
 
-# The same for a socket, which can have its own idea of two fields in the header.
+# The same for a socket, which can have its own idea of two fields in the header, and of
+# the way that a packet takes.
 proc sk_send(sk, proto, src, dst, len) {
-    return ip_send_with(__peek64(sk + SK_CUT), __peek64(sk + SK_HOPS), __peek64(sk + SK_TOS), proto, src, dst, len)
+    net_only := __peek64(sk + SK_CARD)
+    net_near := (__peek64(sk + SK_OPTIONS) & SKO_NEAR) != 0
+    alloc r := ip_send_with(__peek64(sk + SK_CUT), __peek64(sk + SK_HOPS), __peek64(sk + SK_TOS), proto, src, dst, len)
+    net_only := 0
+    net_near := 0
+    return r
 }
 
 # A datagram, with what dg_begin has found out.
 proc dg_send(proto, addr, len) {
     net_via := dg_via
     net_us := dg_us
+    net_only := dg_only
+    net_near := dg_near
     alloc r := ip_send_with(dg_cut, dg_hops, dg_tos, proto, dg_src, addr, len)
     net_via := NET_IFACE
     net_us := 0
+    net_only := 0
+    net_near := 0
     return r
+}
+
+# Whether a packet does not leave this machine: it is for us, unless the socket only uses
+# the network card, or the socket only uses the inside.
+proc ip_stays(ours, inside) {
+    if net_only == IFACE_LO {
+        return 1
+    }
+    return ours != 0 and (net_only == 0 or inside == 0)
 }
 
 proc ip_send_with(cut, hops, tos, proto, src, dst, len) {
@@ -797,7 +822,7 @@ proc ip4_send(proto, src, dst, len) {
 # One packet, whose data is at `at`. Before that is room for the headers. `split` is what
 # the header says about pieces.
 proc ip4_put(at, proto, src, dst, len, id, split) {
-    alloc ours := net_is_ours(dst)
+    alloc ours := ip_stays(net_is_ours(dst), __lsr(dst, 24) == 127)
     if len > LO_ROOM or (len > IP_MTU - IP_HDR and ours == 0) {
         return NET_EMSGSIZE
     }
@@ -858,7 +883,9 @@ proc ip4_put(at, proto, src, dst, len, id, split) {
     }
     if net_is_local(dst) == 0 {
         hop := net_gateway
-        if hop == 0 {
+        if hop == 0 and net_only != 0 {
+            hop := dst                      # the program has said that it is at this card
+        } elif hop == 0 or net_near != 0 {
             return NET_ENETUNREACH
         }
     }
@@ -1135,7 +1162,23 @@ proc ip_too_big(proto, src, dst, p, room) {
 
 # === Sockets ================================================================
 
-alloc SK_SIZE           := 1712
+# What the program has set and what local sockets have too, from SK_SAID or LS_SAID on.
+alloc SD_IN_WAIT        := 0               # how many ticks a read waits, 0: for ever
+alloc SD_OUT_WAIT       := 8               # and a write
+alloc SD_OPTIONS        := 16              # SKO_*
+alloc SD_LINGER         := 24              # seconds that closing waits for the data to get there
+alloc SD_PRIORITY       := 32              # these two are only kept
+alloc SD_MARK           := 40
+alloc SD_LEAST          := 48              # so many bytes are worth waking it for, 0: any
+alloc SD_CARD           := 56              # it only talks through this card, 0: any
+alloc SD_BUSY           := 64              # only kept, because we never wait in a loop
+alloc SD_PACE           := 72              # bytes in a second at most, all bits turned over
+alloc SD_TX_MOST        := 80              # how much may wait, 0: the usual (TCP: TK_TX_MOST)
+alloc SD_RX_MOST        := 88
+alloc SD_FIXED          := 96              # as TK_FIXED
+alloc SD_SIZE           := 104
+
+alloc SK_SIZE           := 2104
 
 alloc SK_KIND           := 0
 alloc SK_LPORT          := 8
@@ -1150,12 +1193,7 @@ alloc SK_RPORT          := 88              # the other side's port and address, 
 alloc SK_IN_FILE        := 928             # 1: an open file has it, and closes it
 alloc SK_RADDR          := 936
 alloc SK_SPEAKS         := 952             # SPEAKS_*
-alloc SK_IN_WAIT        := 968             # how many ticks a program's read waits, 0: for ever
-alloc SK_OUT_WAIT       := 976             # and its write
-alloc SK_OPTIONS        := 984             # SKO_*
-alloc SK_LINGER         := 992             # seconds that closing waits for the data to get there
-alloc SK_HOPS           := 1000            # 1 more than how many routers a packet may pass, 0: the usual
-alloc SK_TOS            := 1008            # the byte in the IP header that says how urgent it is
+alloc SK_SHUT           := 968             # datagrams: 1: reads no more, 2: writes no more, 3: both
 
 alloc SK_PROTO          := 1056            # for SK_PING and SK_RAW: IP_ICMP or IP6_ICMP
 alloc SK_FILTER         := 1064            # 32 bytes: a bit for each type of ICMP message not to get
@@ -1179,6 +1217,24 @@ alloc SK_BY_WAY         := 1272            # and in the one for its connection
 alloc SK_CLOCK          := 1288            # and among those with a timer (tcp.omg)
                                            # from 1304 to 1415: tcp.omg
 alloc SK_NEWS           := 1416            # counts what happens to it, to miss nothing
+                                           # from 1424 to 1863: tcp.omg
+
+# From here on is what the program has set (sockopt.omg). It stays when a connection ends,
+# and one that is accepted begins with what the listening socket has.
+alloc SK_SAID           := 1864
+alloc SK_OPTIONS        := SK_SAID + SD_OPTIONS
+alloc SK_LINGER         := SK_SAID + SD_LINGER
+alloc SK_CARD           := SK_SAID + SD_CARD
+alloc SK_HOPS           := 1968            # 1 more than how many routers a packet may pass, 0: the usual
+alloc SK_TOS            := 1976            # the byte in the IP header that says how urgent it is
+alloc SK_LEAST_HOPS     := 1984            # TCP: a packet that could pass fewer has come too far
+alloc SK_LEAST_HOPS6    := 1992
+alloc SK_CARD_ONE       := 2000            # at which card go out datagrams to one machine, 0: the usual
+alloc SK_CARD_ONE6      := 2008
+alloc SK_PORTS          := 2016            # from which ports it gets one: the first, the last << 16
+alloc SK_SPLIT          := 2024            # datagrams: UDP_SEGMENT, and what is put together with
+alloc SK_HELD           := 2032            # several calls (dgheld.omg). TCP has other things here
+                                           # from 2024 on: tcp.omg
 
 alloc SK_UDP            := 1               # SK_TCP is in tcp.omg
 alloc SK_PING           := 3               # and these two in icmp.omg
@@ -1214,12 +1270,41 @@ alloc SKO_ONLY_MINE     := 262144          # it gets nothing for groups that oth
 alloc SKO_ONLY_MINE6    := 524288
 alloc SKO_OUR_ADDR      := 1048576         # bind chose its address,
 alloc SKO_OUR_PORT      := 2097152         # and its port: they stay when it forgets the other side
+alloc SKO_DEBUG         := 1 << 22         # only kept
+alloc SKO_NEAR          := 1 << 23         # no router: the other side is on our own line
+alloc SKO_URGENT_IN     := 1 << 24         # only kept
+alloc SKO_NO_SUM        := 1 << 25         # datagrams of IPv4 go without a checksum
+alloc SKO_SAY_WHO       := 1 << 26         # only kept: nobody knows it of a packet
+alloc SKO_SAY_LABEL     := 1 << 27         # only kept: we have no labels
+alloc SKO_SAY_TIME      := 1 << 28         # when a datagram came, in microseconds,
+alloc SKO_TIME_NS       := 1 << 29         # or in nanoseconds,
+alloc SKO_TIME_NEW      := 1 << 30         # with the newer numbers for that
+alloc SKO_SAY_LOST      := 1 << 31         # how many did not fit
+alloc SKO_WHY_FIRST     := 1 << 32         # poll tells it apart that a packet did not arrive
+alloc SKO_SAY_PARTS     := 1 << 33         # the options in the IP header: only kept,
+alloc SKO_SAY_BACK      := 1 << 34         # because we never look at them
+alloc SKO_FREE          := 1 << 35         # it may take an address that is not ours
+alloc SKO_CLEAR         := 1 << 36         # the same, for root
+alloc SKO_SAY_PLACE     := 1 << 37         # to which address and port a datagram came,
+alloc SKO_SAY_PLACE6    := 1 << 38         # and with IPv6
+alloc SKO_LATE_PORT     := 1 << 39         # bind chooses no port, only connect or listen
+alloc SKO_THIN          := 1 << 40         # TCP: with little on its way do not wait longer each time
+alloc SKO_SAY_LEFT      := 1 << 41         # TCP: how much is left to read
+alloc SKO_FAST_CALL     := 1 << 42         # TCP: data with the call. Kept, as the call without is
+alloc SKO_FAST_FREE     := 1 << 43         # always right (RFC 7413)
+alloc SKO_NO_SUM6       := 1 << 44         # as SKO_NO_SUM, for IPv6,
+alloc SKO_NO_SUM6_IN    := 1 << 45         # and it takes such datagrams
+alloc SKO_JOINED        := 1 << 46         # only kept: we never join datagrams that came in
+alloc SKO_CORK          := 1 << 47         # datagrams wait until the program says so
 
 # What one datagram can be sent with, instead of what its socket has.
 alloc ONCE_FROM         := 0
 alloc ONCE_HOPS         := 16
 alloc ONCE_TOS          := 24
 alloc ONCE_CARD         := 32
+alloc ONCE_NEAR         := 40              # 1: not through a router
+alloc ONCE_SPLIT        := 48              # UDP: as many bytes in each datagram, 0 for one
+alloc ONCE_SIZE         := 56
 
 # A datagram: the next one, its length, and then
 alloc DG_PORT           := 16              # who sent it
@@ -1230,7 +1315,9 @@ alloc DG_HOPS           := 64              # how many routers it could still hav
 alloc DG_TOS            := 72
 alloc DG_WHY            := 80              # only in SK_WHY: a struct sock_extended_err,
 alloc DG_BY             := 96              # and who said so
-alloc DG_HDR            := 112
+alloc DG_TIME           := 112             # when it came, in nanoseconds of the clock on the wall
+alloc DG_LOST           := 120             # how many had been lost until then
+alloc DG_HDR            := 128
 alloc UDP_QUEUE_MAX     := 212992          # bytes that may wait in one socket, as with Linux
 
 alloc net_events        := 0               # counts them, to miss none
@@ -1339,6 +1426,7 @@ proc sk_reap() {
 
 # Free a socket and everything that waits in it.
 proc sk_destroy(sk) {
+    corked_drop(sk)
     dg_free_all(__peek64(sk + SK_RX_HEAD))
     dg_free_all(__peek64(sk + SK_WHY))
     mg_leave_all(sk)
@@ -1413,9 +1501,34 @@ proc sk_forget_way(sk) {
 
 proc udp_name(sk) {
     if __peek64(sk + SK_LPORT) == 0 {
-        sk_take_port(sk, sk_free_port(__peek64(sk + SK_KIND)))
+        alloc port := sk_free_port(__peek64(sk + SK_KIND), __peek64(sk + SK_PORTS))
+        if port == 0 {
+            return NET_EAGAIN
+        }
+        sk_take_port(sk, port)
     }
     return 0
+}
+
+# Whether it may take this address: one of ours, or any if the program has said so.
+proc sk_may_take(sk, addr) {
+    if addr_is_none(addr) or addr_is_ours(addr) or addr_is_many(addr) {
+        return 1
+    }
+    return (__peek64(sk + SK_OPTIONS) & (SKO_FREE | SKO_CLEAR)) != 0
+}
+
+# Whether two sockets never get the same packet, because each only has one card.
+proc sk_apart(a, b) {
+    alloc one := __peek64(a + SK_CARD)
+    alloc other := __peek64(b + SK_CARD)
+    return one != 0 and other != 0 and one != other
+}
+
+# Whether the packet that is looked at has come in at a card that it listens to.
+proc sk_at_card(sk) {
+    alloc card := __peek64(sk + SK_CARD)
+    return card == 0 or card == net_in_card
 }
 
 # Open a socket on `port`, or on a free one when that is 0. Returns the socket,
@@ -1424,7 +1537,7 @@ proc udp_open(port, speaks) {
     net_acquire()
     alloc r := NET_ENOMEM
     if port == 0 {
-        port := sk_free_port(SK_UDP)
+        port := sk_free_port(SK_UDP, 0)
     }
     if port <= 0 or port > 65535 {
         r := NET_EINVAL
@@ -1444,7 +1557,7 @@ proc udp_open(port, speaks) {
 # Give it a port (0: any that is free), and the address to listen at (::, every one
 # we have). Only once, and before it has sent anything.
 proc udp_bind(sk, addr, port) {
-    if port < 0 or port > 65535 or (addr_is_none(addr) == 0 and addr_is_ours(addr) == 0 and addr_is_many(addr) == 0) {
+    if port < 0 or port > 65535 or sk_may_take(sk, addr) == 0 {
         return NET_EINVAL
     }
     alloc r := 0
@@ -1458,8 +1571,10 @@ proc udp_bind(sk, addr, port) {
             sk_take_port(sk, port)
         }
     }
+    if r == 0 and (port != 0 or (__peek64(sk + SK_OPTIONS) & SKO_LATE_PORT) == 0) {
+        if udp_name(sk) != 0 { r := NET_EADDRINUSE }
+    }
     if r == 0 {
-        udp_name(sk)
         addr_copy(sk + SK_LADDR, addr)
         sk_was_bound(sk, addr, port)
         udp_bound += 1
@@ -1480,7 +1595,7 @@ proc udp_in_the_way(sk, addr, port) {
     loop next != 0 {
         alloc other := next
         next := sk_port_next(other)
-        if other == sk {
+        if other == sk or sk_apart(sk, other) {
             continue
         }
         if __peek64(other + SK_KIND) != SK_UDP or __peek64(other + SK_LPORT) != port {
@@ -1526,9 +1641,10 @@ proc udp_connect(sk, addr, port) {
         if addr_is_none(src) { r := NET_ENETUNREACH }
     }
     if r == 0 and udp_may(sk, addr) == 0 { r := NET_EACCES }
-    if r == 0 and addr_is_group(addr) == 0 { r := ip_cannot(src, addr) }
+    if r == 0 and addr_is_group(addr) == 0 and __peek64(sk + SK_CARD) != IFACE_LO { r := ip_cannot(src, addr) }
+    if r == 0 { r := sk_no_way(sk, addr, __peek64(sk + SK_CARD), 0) }
+    if r == 0 { r := udp_name(sk) }
     if r == 0 {
-        udp_name(sk)
         if keep == 0 { addr_copy(sk + SK_LADDR, src) }
         addr_copy(sk + SK_RADDR, addr)
         __poke64(sk + SK_RPORT, port)
@@ -1549,6 +1665,9 @@ proc udp_fits(sk, src, sport, dst, dport) {
     if __peek64(sk + SK_LPORT) != dport or __peek64(sk + SK_KIND) != SK_UDP or sk_is_at(sk, dst) == 0 {
         return 0
     }
+    if sk_at_card(sk) == 0 {
+        return 0
+    }
     return addr_is_none(sk + SK_RADDR) or (addr_same(sk + SK_RADDR, src) and __peek64(sk + SK_RPORT) == sport)
 }
 
@@ -1562,8 +1681,8 @@ proc udp_find(src, sport, dst, dport) {
     alloc sk := sk_port_first(dport)
     loop sk != 0 {
         if udp_fits(sk, src, sport, dst, dport) {
-            alloc fits := (addr_is_none(sk + SK_LADDR) == 0) * 4 + (addr_is_none(sk + SK_RADDR) == 0) * 2
-            fits += __peek64(sk + SK_SPEAKS) == SPEAKS_4
+            alloc fits := (addr_is_none(sk + SK_LADDR) == 0) * 8 + (addr_is_none(sk + SK_RADDR) == 0) * 4
+            fits += (__peek64(sk + SK_CARD) != 0) * 2 + (__peek64(sk + SK_SPEAKS) == SPEAKS_4)
             alloc spread := (__peek64(sk + SK_OPTIONS) & SKO_SPREAD) != 0
             alloc better := fits > most
             if fits == most {
@@ -1615,16 +1734,23 @@ alloc dg_tos            := 0
 alloc dg_cut            := 0               # CUT_*,
 alloc dg_via            := 0               # from which card, when it is for a group,
 alloc dg_us             := 0               # and whether it comes back to us
+alloc dg_only           := 0               # through this card and no other, 0: any
+alloc dg_near           := 0               # 1: not through a router
 alloc dg_from           := 0               # an address
 
-# The last two, for ip4_put and ip6_put.
+# The last four, for ip4_put and ip6_put.
 alloc net_via           := NET_IFACE
 alloc net_us            := 0
+alloc net_only          := 0
+alloc net_near          := 0
 
-# From which card a socket sends to `addr`, 0: the usual one. Only for groups it can say so.
+# From which card a socket sends to `addr` if that is a group, 0: the usual one.
 proc sk_group_card(sk, addr) {
     if addr_is_group(addr) == 0 {
         return 0
+    }
+    if __peek64(sk + SK_CARD) != 0 {
+        return __peek64(sk + SK_CARD)
     }
     if addr_is_v4(addr) {
         return __peek64(sk + SK_GROUP_CARD)
@@ -1642,7 +1768,28 @@ proc sk_source_for(sk, addr, card) {
             return addr_self                # else, as on Linux, the one that others know
         }
     }
+    if __peek64(sk + SK_CARD) == NET_IFACE and addr_is_v4(addr) and addr_is_inside(addr) {
+        return net_ip_addr
+    }
     return net_source_for(addr)
+}
+
+# Whether nothing leads to `addr` when it has to be through this card, or without a router:
+# 0 or the error.
+proc sk_no_way(sk, addr, card, near) {
+    if card > NET_IFACE {
+        return 0 - ENODEV
+    }
+    if addr_is_v4(addr) == 0 {
+        return card == NET_IFACE and addr_is_inside(addr) ? NET_ENETUNREACH : 0
+    }
+    if near == 0 and (__peek64(sk + SK_OPTIONS) & SKO_NEAR) == 0 {
+        return 0
+    }
+    if addr_is_ours(addr) or addr_is_many(addr) or net_is_local(addr_v4(addr)) {
+        return 0
+    }
+    return NET_ENETUNREACH
 }
 
 # Under the lock: before a datagram of `size` bytes behind the IP header is put together.
@@ -1668,17 +1815,25 @@ proc dg_begin(sk, once, addr, port, size) {
     }
     # Every piece needs a place in the card's queue.
     if size > room and room != LO_ROOM { net_wait_for_card(__udiv(size, room - 16) + 2) }
-    if __peek64(sk + SK_KIND) != SK_RAW { udp_name(sk) }
     alloc err := udp_take_error(sk)
+    if err == 0 and __peek64(sk + SK_KIND) != SK_RAW { err := udp_name(sk) }
     if err != 0 {
         return err
+    }
+    if (__peek64(sk + SK_SHUT) & 2) != 0 {
+        return NET_EPIPE
     }
     dg_src := sk + SK_LADDR
     dg_hops := __peek64(sk + SK_HOPS)
     dg_tos := __peek64(sk + SK_TOS)
     dg_via := sk_group_card(sk, addr)
     dg_us := 1
+    dg_only := __peek64(sk + SK_CARD)
+    dg_near := (__peek64(sk + SK_OPTIONS) & SKO_NEAR) != 0
     alloc group := addr_is_group(addr)
+    if dg_only == 0 and group == 0 {
+        dg_only := __peek64(sk + (addr_is_v4(addr) ? SK_CARD_ONE : SK_CARD_ONE6))
+    }
     if group {
         alloc four := addr_is_v4(addr)
         dg_hops := __peek64(sk + SK_GROUP_HOPS6)
@@ -1690,7 +1845,15 @@ proc dg_begin(sk, once, addr, port, size) {
         dg_src := once + ONCE_FROM
         if __peek64(once + ONCE_HOPS) != 0 { dg_hops := __peek64(once + ONCE_HOPS) }
         dg_tos := __peek64(once + ONCE_TOS)
-        if __peek64(once + ONCE_CARD) != 0 { dg_via := __peek64(once + ONCE_CARD) }
+        if __peek64(once + ONCE_CARD) != 0 {
+            dg_via := __peek64(once + ONCE_CARD)
+            dg_only := dg_via
+        }
+        if __peek64(once + ONCE_NEAR) != 0 { dg_near := 1 }
+    }
+    err := sk_no_way(sk, addr, dg_only, dg_near)
+    if err != 0 {
+        return err
     }
     if group and dg_via == IFACE_LO and addr_is_v4(addr) == 0 {
         return NET_ENETUNREACH              # as on Linux
@@ -1702,7 +1865,7 @@ proc dg_begin(sk, once, addr, port, size) {
         }
         return 0
     }
-    if group and dg_via == IFACE_LO {
+    if (group and dg_via == IFACE_LO) or dg_only == IFACE_LO {
         return 0
     }
     return ip_cannot(dg_src, addr)
@@ -1738,7 +1901,8 @@ proc udp_send_with(sk, once, addr, port, data, len) {
     put_be16(u + 4, UDP_HDR + len)
     __poke16(u + 6, 0)
     mem_copy(u + UDP_HDR, data, len)
-    if addr_is_ours(addr) == 0 {
+    alloc bare := __peek64(sk + SK_OPTIONS) & (addr_is_v4(addr) ? SKO_NO_SUM : SKO_NO_SUM6)
+    if bare == 0 and (addr_is_ours(addr) == 0 or dg_only != 0) {
         alloc sum := net_sum_end(net_sum(net_sum_pseudo(src, addr, IP_UDP, UDP_HDR + len), u, UDP_HDR + len))
         if sum == 0 {
             sum := 0xFFFF                   # 0 would mean "no checksum"
@@ -1820,13 +1984,18 @@ proc udp_recv(sk, buf, max, from, ticks) {
     return 0
 }
 
+# How many bytes of datagrams may wait in it.
+proc udp_room(sk) {
+    alloc most := __peek64(sk + SK_SAID + SD_RX_MOST)
+    return most != 0 ? most : UDP_QUEUE_MAX
+}
+
 # Put a datagram that came in into the queue of a socket (under the lock): `n`
 # bytes at p, from that port and address, to `dst`.
 proc dg_put(sk, src, port, dst, p, n) {
+    # As on Linux there is room as long as what waits is not more than what may wait.
     alloc d := 0
-    if __peek64(sk + SK_RX_BYTES) + n + DG_HDR <= UDP_QUEUE_MAX {
-        d := kmalloc(DG_HDR + n)
-    }
+    if __peek64(sk + SK_RX_BYTES) <= udp_room(sk) { d := kmalloc(DG_HDR + n) }
     if d == 0 {
         __poke64(sk + SK_RX_LOST, __peek64(sk + SK_RX_LOST) + 1)
         return 0
@@ -1840,6 +2009,8 @@ proc dg_put(sk, src, port, dst, p, n) {
     __poke64(d + DG_HOPS, net_in_hops)
     __poke64(d + DG_TOS, net_in_tos)
     __poke64(d + DG_WHY, 0)
+    __poke64(d + DG_TIME, wall_ns())
+    __poke64(d + DG_LOST, __peek64(sk + SK_RX_LOST))
     mem_copy(d + DG_HDR, p, n)
     alloc tail := __peek64(sk + SK_RX_TAIL)
     if tail != 0 {
@@ -1865,17 +2036,24 @@ proc udp_input(src, dst, u, len) {
         ip_rx_bad += 1
         return 1
     }
-    # Only with IPv4 it may be without a checksum.
-    if lo_now == 0 and (__peek16(u + 6) != 0 or addr_is_v4(dst) == 0) {
-        if __peek16(u + 6) == 0 or net_sum_end(net_sum(net_sum_pseudo(src, dst, IP_UDP, ulen), u, ulen)) != 0 {
+    # Only with IPv4 it may be without a checksum, unless the program has said that it is
+    # fine with IPv6 too.
+    alloc bare := lo_now == 0 and __peek16(u + 6) == 0 and addr_is_v4(dst) == 0
+    if lo_now == 0 and __peek16(u + 6) != 0 {
+        if net_sum_end(net_sum(net_sum_pseudo(src, dst, IP_UDP, ulen), u, ulen)) != 0 {
             ip_rx_bad += 1
             return 1
         }
     }
+    alloc sk := 0
+    if addr_is_many(dst) == 0 { sk := udp_find(src, get_be16(u), dst, get_be16(u + 2)) }
+    if bare and (sk == 0 or (__peek64(sk + SK_OPTIONS) & SKO_NO_SUM6_IN) == 0) {
+        ip_rx_bad += 1
+        return 1
+    }
     if addr_is_many(dst) {
         return udp_to_many(src, get_be16(u), dst, get_be16(u + 2), u + UDP_HDR, ulen - UDP_HDR)
     }
-    alloc sk := udp_find(src, get_be16(u), dst, get_be16(u + 2))
     if sk == 0 {
         return fw_silent(IP_UDP, src, get_be16(u + 2))
     }
