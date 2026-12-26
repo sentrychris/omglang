@@ -53,6 +53,10 @@ desktop.
 | `--run COMMAND ...` | Start this program too. Must come last |
 | `--session COMMAND ...` | The same for the program that the desktop is there for, its shell. It is started again when it crashes, and when it ends with 0 the server ends too. Must come last |
 
+**A new window** goes to the middle of the screen, or to the free place
+next to it when others are there. Without a free place it goes on the
+others, so that the beginnings of their titles stay in sight.
+
 **With the mouse:** drag a title to move a window, an edge or a corner to
 give it another size, and click the title twice to fill the screen or
 come back. **With the keyboard:** Alt+Tab goes to the window used before,
@@ -165,6 +169,7 @@ loop around `tcp_poll`.
 | `windows.omg` | Where windows are, what lies on what, which has the keyboard, and the picture made of them all |
 | `frames.omg` | Title bars, buttons, pointers, drawn with [`tools/draw`](../draw/README.md) |
 | `screen.omg` | The picture on the screen and which parts of it changed |
+| `places.omg` | Where a new window goes: beside the others, or so that their titles stay in sight |
 | `input.omg` | Who hears of a key or a click; dragging; shortcuts |
 | `pulse.omg` | Which programs do not answer |
 | `hands.omg` | Shift and its like one after the other, the number pad as a mouse, keys that bounce |
