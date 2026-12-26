@@ -213,6 +213,7 @@ alloc cpu_mode := 0x1F
 alloc cpu_pc := 0x08000000
 alloc cpu_branched := false
 alloc cpu_halted := false
+alloc cpu_stopped := false     # halted, and nothing else goes on either: games call it sleep
 alloc cpu_cyc := 0
 alloc next_event_cyc := 1008
 alloc irq_check_pending := false
@@ -2963,6 +2964,8 @@ proc io_write8(off, val) {
     }
     if a == 0x301 {
         cpu_halted := true
+        # with nothing that could end it a console would stay off; here it goes on
+        cpu_stopped := (v & 0x80) != 0 and (reg_ie & 0x3080) != 0
         return none
     }
     if a == 0x202 {
@@ -4706,6 +4709,10 @@ proc bios_atan(i) {
     return s32((i * b) & 0xFFFFFFFF) >> 16
 }
 
+# Where the last of the calls that unpack stopped reading and writing.
+alloc bios_read_to := 0
+alloc bios_wrote_to := 0
+
 proc bios_lz77(src, dst, vram_mode) {
     alloc hdr := read32(src)
     alloc decomp_size := hdr >> 8
@@ -4768,6 +4775,8 @@ proc bios_lz77(src, dst, vram_mode) {
             bit -= 1
         }
     }
+    bios_read_to := sp
+    bios_wrote_to := dst + out_pos
     # Plain bytes, copies, bytes copied and the flags before each eight.
     alloc load := bios_load(src)
     alloc cost := 29 + groups * (14 + load) + (out_pos - copied) * (32 + load) + copy_n * (32 + load * 2)
@@ -4850,6 +4859,8 @@ proc bios_huff(src, dst) {
             node_addr := child
         }
     }
+    bios_read_to := sp
+    bios_wrote_to := dp
     # A bit is a step in the tree, and 32 of them are read at a time.
     alloc load := bios_load(src)
     return 29 + steps * (14 + load) + (steps >> 5) * (10 + load * 2) + (written >> 2) * (30 + load * 4 + bios_store(dst) * 2)
@@ -4900,6 +4911,8 @@ proc bios_rle(src, dst, vram_mode) {
             }
         }
     }
+    bios_read_to := sp
+    bios_wrote_to := dst + out_pos
     return 29 + groups * (20 + bios_load(src)) + out_pos * (10 + bios_store(dst)) + plain * (4 + bios_load(src))
 }
 
@@ -4920,6 +4933,8 @@ proc bios_diff8(src, dst, vram_mode) {
         }
         out_pos += 1
     }
+    bios_read_to := sp
+    bios_wrote_to := dst + out_pos
     return 29 + out_pos * (10 + bios_load(src) + bios_store(dst))
 }
 
@@ -4936,6 +4951,8 @@ proc bios_diff16(src, dst) {
         dp := (dp + 2) & 0xFFFFFFFF
         out_pos += 2
     }
+    bios_read_to := sp
+    bios_wrote_to := dp
     return 29 + (out_pos >> 1) * (10 + bios_load(src) + bios_store(dst))
 }
 
@@ -5121,6 +5138,7 @@ proc bios_cpu_set() {
     # The save memory has 8 lines: there every address counts.
     alloc bent := 0
     if not wide { bent := (src & 1) << 3 }
+    reg_set(3, 0x170)                      # where in the BIOS it came back to
     if (src >> 25) != 7 { src &= 0x100000000 - step }
     if (dst >> 25) != 7 { dst &= 0x100000000 - step }
     alloc a := (src >> 24) & 15
@@ -5177,6 +5195,7 @@ proc bios_cpu_fast_set() {
     alloc i := 0
     if (reg_get(2) & 0x01000000) != 0 {
         alloc v := read32(src)
+        reg_set(3, v)
         once := 58 + ws_n32[(src >> 24) & 15]
         write32(dst, v)
         if not fill_run(dst, size) {
@@ -5193,9 +5212,46 @@ proc bios_cpu_fast_set() {
                 i += 4
             }
         }
+        reg_set(0, (src + size) & 0xFFFFFFFF)
+        reg_set(3, read32(src + size - 32))
     }
+    reg_set(1, (dst + size) & 0xFFFFFFFF)
     return once + (n >> 3) * each
 }
+
+# LZ77, Huffman, runs and differences. The registers show how far they came: r0 and r1
+# are not kept by the BIOS, and there are games that go on with them.
+proc bios_unpack(swi_num) {
+    alloc src := reg_get(0)
+    alloc dst := reg_get(1)
+    if (src & 0x0E000000) == 0 { return 20 }
+    bios_read_to := src
+    bios_wrote_to := dst
+    alloc cycles := 0
+    if swi_num == 0x11 { cycles := bios_lz77(src, dst, false) }
+    else if swi_num == 0x12 { cycles := bios_lz77(src, dst, true) }
+    else if swi_num == 0x13 { cycles := bios_huff(src, dst) }
+    else if swi_num == 0x14 { cycles := bios_rle(src, dst, false) }
+    else if swi_num == 0x15 { cycles := bios_rle(src, dst, true) }
+    else if swi_num == 0x16 { cycles := bios_diff8(src, dst, false) }
+    else if swi_num == 0x17 { cycles := bios_diff8(src, dst, true) }
+    else { cycles := bios_diff16(src, dst) }
+    reg_set(0, bios_read_to & 0xFFFFFFFF)
+    reg_set(1, bios_wrote_to & 0xFFFFFFFF)
+    if swi_num <= 0x12 { reg_set(3, 0) }
+    return cycles
+}
+
+# The sine of an angle in 256 steps, 14 bits behind the point, cut off as in the BIOS.
+alloc bios_sines := list_repeat(0, 256)
+proc fill_sines() {
+    for i in 0..128 {
+        alloc v := int(sin(float(i) * (6.283185307179586 / 256.0)) * 16384.0 + 0.0001)
+        bios_sines[i] := v
+        bios_sines[i + 128] := 0 - v
+    }
+}
+fill_sines()
 
 proc exec_swi(swi_num, cur_pc, is_thumb) {
     if use_real_bios {
@@ -5341,7 +5397,7 @@ proc exec_swi(swi_num, cur_pc, is_thumb) {
     if swi_num == 0x02 or swi_num == 0x03 {
         # Halt / Stop
         bios_go(0x00000134, ret_pc)
-        reg_set(2, 0)
+        reg_set(2, swi_num == 0x03 ? 0x80 : 0)
         reg_set(12, 0x04000000)
         return none
     }
@@ -5383,6 +5439,7 @@ proc exec_swi(swi_num, cur_pc, is_thumb) {
     if swi_num == 0x0D {
         # GetBiosChecksum
         reg_set(0, 0xBAAE187F)
+        reg_set(3, 0x4000)
         return none
     }
 
@@ -5401,13 +5458,12 @@ proc exec_swi(swi_num, cur_pc, is_thumb) {
             alloc sx := s16(read16((src + 12) & 0xFFFFFFFF))
             alloc sy := s16(read16((src + 14) & 0xFFFFFFFF))
             alloc ang := (read16((src + 16) & 0xFFFFFFFF) >> 8) & 0xFF
-            alloc rad := float(ang) * (6.283185307179586 / 256.0)
-            alloc c := cos(rad)
-            alloc s := sin(rad)
-            alloc pa := int(c * float(sx))
-            alloc pb := int(-s * float(sx))
-            alloc pc := int(s * float(sy))
-            alloc pd := int(c * float(sy))
+            alloc c := bios_sines[(ang + 64) & 255]
+            alloc s := bios_sines[ang]
+            alloc pa := (c * sx) >> 14
+            alloc pb := 0 - ((s * sx) >> 14)
+            alloc pc := (s * sy) >> 14
+            alloc pd := (c * sy) >> 14
             alloc rx := ox - (pa * dx + pb * dy)
             alloc ry := oy - (pc * dx + pd * dy)
             write16(dst, pa & 0xFFFF)
@@ -5436,13 +5492,12 @@ proc exec_swi(swi_num, cur_pc, is_thumb) {
             alloc sx := s16(read16(src))
             alloc sy := s16(read16((src + 2) & 0xFFFFFFFF))
             alloc ang := (read16((src + 4) & 0xFFFFFFFF) >> 8) & 0xFF
-            alloc rad := float(ang) * (6.283185307179586 / 256.0)
-            alloc c := cos(rad)
-            alloc s := sin(rad)
-            alloc pa := int(c * float(sx))
-            alloc pb := int(-s * float(sx))
-            alloc pc := int(s * float(sy))
-            alloc pd := int(c * float(sy))
+            alloc c := bios_sines[(ang + 64) & 255]
+            alloc s := bios_sines[ang]
+            alloc pa := (c * sx) >> 14
+            alloc pb := 0 - ((s * sx) >> 14)
+            alloc pc := (s * sy) >> 14
+            alloc pd := (c * sy) >> 14
             write16(dst, pa & 0xFFFF)
             write16((dst + step) & 0xFFFFFFFF, pb & 0xFFFF)
             write16((dst + step * 2) & 0xFFFFFFFF, pc & 0xFFFF)
@@ -5466,7 +5521,7 @@ proc exec_swi(swi_num, cur_pc, is_thumb) {
         alloc doff_raw := read32((info + 4) & 0xFFFFFFFF)
         alloc doff := doff_raw & 0x7FFFFFFF
         alloc zflag := (doff_raw & 0x80000000) != 0
-        if sw == 0 or dw == 0 or sw > 8 or dw > 32 { return none }
+        if (src & 0x0E000000) == 0 or sw == 0 or dw == 0 or sw > 8 or dw > 32 { return none }
         alloc smask := (1 << sw) - 1
         alloc out_word := 0
         alloc out_bits := 0
@@ -5491,19 +5546,14 @@ proc exec_swi(swi_num, cur_pc, is_thumb) {
             }
             i += 1
         }
+        reg_set(0, (src + slen) & 0xFFFFFFFF)
+        reg_set(1, dst)
         alloc units := slen * 8 // sw
         bios_wait(29 + slen * (8 + bios_load(src)) + units * 14 + (units * dw >> 5) * (4 + bios_store(dst) * 2), ret_pc)
         return none
     }
 
-    if swi_num == 0x11 { bios_wait(bios_lz77(reg_get(0), reg_get(1), false), ret_pc) return none }
-    if swi_num == 0x12 { bios_wait(bios_lz77(reg_get(0), reg_get(1), true), ret_pc) return none }
-    if swi_num == 0x13 { bios_wait(bios_huff(reg_get(0), reg_get(1)), ret_pc) return none }
-    if swi_num == 0x14 { bios_wait(bios_rle(reg_get(0), reg_get(1), false), ret_pc) return none }
-    if swi_num == 0x15 { bios_wait(bios_rle(reg_get(0), reg_get(1), true), ret_pc) return none }
-    if swi_num == 0x16 { bios_wait(bios_diff8(reg_get(0), reg_get(1), false), ret_pc) return none }
-    if swi_num == 0x17 { bios_wait(bios_diff8(reg_get(0), reg_get(1), true), ret_pc) return none }
-    if swi_num == 0x18 { bios_wait(bios_diff16(reg_get(0), reg_get(1)), ret_pc) return none }
+    if swi_num >= 0x11 and swi_num <= 0x18 { bios_wait(bios_unpack(swi_num), ret_pc) return none }
 
     if swi_num == 0x19 {
         # SoundBias
@@ -5541,6 +5591,7 @@ proc cpu_enter_irq() {
     cpu_pc := 0x00000018
     pipe_pc := -1
     cpu_halted := false
+    cpu_stopped := false
     cpu_cyc += tm_b32[0] + 4
 }
 
@@ -8836,6 +8887,12 @@ proc step_frame_opts(render_video, render_audio) {
     audio_len := 0
     run_end := frame_end_cyc()
     loop cpu_cyc < run_end {
+        if cpu_stopped {
+            # Only a button, the port or the cartridge ends this. Until then the picture
+            # stays as it is, there is no sound, and no time goes by in the game.
+            if (reg_ie & reg_if & 0x3080) == 0 { break }
+            cpu_stopped := false
+        }
         if cpu_halted {
             if (reg_ie & reg_if) != 0 and irq_at == INF_CYC {
                 cpu_halted := false
@@ -8856,6 +8913,7 @@ proc step_frame_opts(render_video, render_audio) {
     }
     apu_sync()
     apu_flush()
+    if cpu_stopped and opt_render_audio { loop audio_len < 1476 { audio_buf[audio_len] := 0 audio_len += 1 } }
     opt_render_video := true
     opt_render_audio := true
 }
@@ -8919,6 +8977,7 @@ proc reset() {
     thumb_mode := false
     cpu_branched := false
     cpu_halted := false
+    cpu_stopped := false
     cpu_cyc := 0
     irq_check_pending := false
     irq_at := INF_CYC
@@ -8962,6 +9021,7 @@ proc reset() {
     reg_memctrl := 0x0D000020
     reg_keyinput := 0x03FF
     reg_keycnt := 0
+    key_asks := false
     io[0x134] := 0x00
     io[0x135] := 0x80 # RCNT = 0x8000
 
@@ -9132,23 +9192,20 @@ proc get_fb() { return fb }
 proc get_audio_buf() { return audio_buf }
 proc get_audio_len() { return audio_len }
 
+# The buttons ask for an interrupt when what KEYCNT wants becomes true: any of them,
+# or all with bit 15. Holding them does not ask again.
+alloc key_asks := false
+proc key_wanted() {
+    alloc sel := reg_keycnt & 0x03FF
+    if (reg_keycnt & 0x4000) == 0 or sel == 0 { return false }
+    alloc pressed := (reg_keyinput ^ 0x03FF) & sel
+    if (reg_keycnt & 0x8000) != 0 { return pressed == sel }
+    return pressed != 0
+}
 proc check_key_irq() {
-    # Check KEYCNT Keypad IRQ (bit 14 = enable, bit 15 = AND/OR).
-    if (reg_keycnt & 0x4000) != 0 {
-        alloc sel := reg_keycnt & 0x03FF
-        if sel != 0 {
-            alloc pressed := (reg_keyinput ^ 0x03FF) & 0x03FF
-            alloc fire := false
-            if (reg_keycnt & 0x8000) != 0 {
-                fire := (pressed & sel) == sel
-            } else {
-                fire := (pressed & sel) != 0
-            }
-            if fire {
-                irq_raise(0x1000, cpu_cyc)
-            }
-        }
-    }
+    alloc wanted := key_wanted()
+    if wanted and not key_asks { irq_raise(0x1000, cpu_cyc) }
+    key_asks := wanted
 }
 
 proc set_button(btn_id, down) {
@@ -9166,6 +9223,7 @@ proc set_button(btn_id, down) {
 
 proc clear_buttons() {
     reg_keyinput := 0x03FF
+    check_key_irq()
 }
 
 proc set_palette(mode) {
@@ -9526,6 +9584,7 @@ proc load_state(state_bytes) {
     cpu_pc := ss_get_u32(data, pos) pos += 4
     if thumb_mode { cpu_pc &= 0xFFFFFFFE } else { cpu_pc &= 0xFFFFFFFC }
     cpu_halted := data[pos] != 0 pos += 1
+    cpu_stopped := false
     cpu_cyc := ss_get_i64(data, pos) pos += 8
     dma_end_pc := -1
     bios_last_read := ss_get_u32(data, pos) pos += 4
@@ -9552,6 +9611,7 @@ proc load_state(state_bytes) {
     reg_memctrl := ss_get_u32(data, pos) pos += 4
     reg_keyinput := ss_get_u16(data, pos) & 0x03FF pos += 2
     reg_keycnt := ss_get_u16(data, pos) pos += 2
+    key_asks := key_wanted()
 
     # PPU & affine
     reg_dispcnt := ss_get_u16(data, pos) pos += 2
