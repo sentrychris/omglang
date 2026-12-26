@@ -1223,6 +1223,97 @@ proc activate_pps(p) {
     return none
 }
 
+# --- several programs that decode one film ---
+#
+# team.omg starts copies of the program and hands every packet to all of them.
+# All read the heads of the pictures and keep the same books, so they agree on
+# which picture lies where; only one decodes it. The pictures lie in memory
+# that all of them see. What a picture takes from others may not be there yet:
+# it waits for them row by row.
+alloc tm_count := 1            # how many share the pictures
+alloc tm_me := 0               # which of them this one is; -1: it decodes none
+alloc tm_mine := true          # the current picture is decoded here
+alloc tm_next := 0             # pictures are numbered in the order of decoding
+alloc tm_floor := -1           # the last one before everything began anew
+alloc tm_wait := false         # tm_wait(no, rows): wait for so many rows of a picture, and say how many there are
+alloc tm_tell := false         # tm_tell(no, rows): so many are there
+alloc tm_y := []               # room for pictures
+alloc tm_u := []
+alloc tm_v := []
+alloc tm_motion := []
+alloc tm_outgrown := false
+alloc ALL_ROWS := 1 << 20
+
+# What was wrong with the picture that was decoded last. The books have to be
+# kept all the same, or this copy would not agree with the others any more.
+alloc tm_error := ""
+proc went_wrong(why) {
+    if tm_error == "" { tm_error := why }
+    return none
+}
+proc fault() {
+    alloc e := tm_error
+    tm_error := ""
+    return e
+}
+# Nobody shall wait for a picture whose heads could not be read to the end.
+proc abandon() {
+    if cur_pic != false and tm_count > 1 and tm_mine { tm_tell(cur_pic.no, ALL_ROWS) }
+    return none
+}
+
+# How many lines of a reference are there, for each in rl0 and rl1. The lines
+# next to a row that is still to come are not finished.
+alloc rl0_have := []
+alloc rl1_have := []
+proc lines_of(rows) { return rows >= mbh ? 1 << 30 : rows * 16 - 6 }
+proc have_of(refs) {
+    alloc out := []
+    for p in refs { append(out, tm_count == 1 ? 1 << 30 : lines_of(tm_wait(p.no, 0))) }
+    return out
+}
+# Wait until the lines above `line` can be read, or as many as there are.
+proc wait_lines(refs, have, r, line) {
+    alloc rows := (line + 6 + 15) // 16
+    if rows < 1 { rows := 1 }
+    have[r] := lines_of(tm_wait(refs[r].no, rows > mbh ? mbh : rows))
+    return none
+}
+
+# Room for so many pictures of the size that the first parameter set has, in
+# memory that copies of this program share.
+proc room(many) {
+    alloc s := info()
+    alloc size := s.coded_width * s.coded_height
+    tm_y := []
+    tm_u := []
+    tm_v := []
+    tm_motion := []
+    for i in 0..many {
+        append(tm_y, bytes_shared(size + 16))
+        append(tm_u, bytes_shared(size // 4 + 16))
+        append(tm_v, bytes_shared(size // 4 + 16))
+        append(tm_motion, bytes_shared(size // 2))
+        append(tm_motion, bytes_shared(size // 2))
+    }
+    return none
+}
+proc share(me, count, wait, tell) {
+    tm_me := me
+    tm_count := count
+    tm_wait := wait
+    tm_tell := tell
+    return none
+}
+
+# From now on there is only this one again.
+proc alone() {
+    tm_outgrown := false
+    return share(0, 1, false, false)
+}
+# Was the last error that a picture has another size than there is room for?
+proc outgrown() { return tm_outgrown }
+
 proc activate_sps(s) {
     if s.frame_mbs_only == 0 {
         fail("interlaced video is not supported")
@@ -1234,6 +1325,10 @@ proc activate_sps(s) {
         fail("only 8-bit video is supported")
     }
     if s.mbw != mbw or s.mbh != mbh {
+        if tm_count > 1 and int(s.mbw) * int(s.mbh) * 256 + 16 != length(tm_y[0]) {
+            tm_outgrown := true
+            fail("the size of the pictures changes")
+        }
         mbw := int(s.mbw)
         mbh := int(s.mbh)
         mb_count := mbw * mbh
@@ -1274,28 +1369,44 @@ proc activate_sps(s) {
 }
 
 proc pic_alloc() {
+    # the one that nobody has read for the longest time
     alloc p := false
     for q in pic_all {
-        if q.ref == 0 and q.hold == 0 {
-            p := q
-            break
-        }
+        if q.ref == 0 and q.hold == 0 and (p == false or q.last < p.last) { p := q }
     }
+    # others may still be at pictures that read it
+    if p != false and tm_count > 1 and p.last > tm_next - 2 * tm_count and length(pic_all) < length(tm_y) { p := false }
     if p == false {
         p := {}
         p.n := length(pic_all)
-        # the loops over eight samples look at a few behind the last one
-        append(pic_y, bytes_repeat(0, ystride * pic_h + 16))
-        append(pic_u, bytes_repeat(128, cstride * (pic_h // 2) + 16))
-        append(pic_v, bytes_repeat(128, cstride * (pic_h // 2) + 16))
+        p.last := tm_floor
+        p.used1 := false       # a B slice has written the second list of motion
+        if tm_count > 1 {
+            if p.n == length(tm_y) { fail("too many pictures are held") }
+            append(pic_y, tm_y[p.n])
+            append(pic_u, tm_u[p.n])
+            append(pic_v, tm_v[p.n])
+            append(pic_motion, tm_motion[2 * p.n])
+            append(pic_motion, tm_motion[2 * p.n + 1])
+            p.used1 := true    # it may be from before everything began anew
+        } else {
+            # the loops over eight samples look at a few behind the last one
+            append(pic_y, bytes_repeat(0, ystride * pic_h + 16))
+            append(pic_u, bytes_repeat(128, cstride * (pic_h // 2) + 16))
+            append(pic_v, bytes_repeat(128, cstride * (pic_h // 2) + 16))
+            append(pic_motion, bytes_repeat(0, mb_count * 128))
+            append(pic_motion, bytes_repeat(0, mb_count * 128))
+        }
         p.y := pic_y[p.n]
         p.u := pic_u[p.n]
         p.v := pic_v[p.n]
-        append(pic_motion, bytes_repeat(0, mb_count * 128))
-        append(pic_motion, bytes_repeat(0, mb_count * 128))
-        p.used1 := false       # a B slice has written the second one
         append(pic_all, p)
     }
+    if tm_mine and tm_count > 1 {
+        for no in p.last - tm_count + 1..p.last + 1 { if no >= 0 { tm_wait(no, ALL_ROWS) } }
+    }
+    p.no := tm_next
+    p.last := tm_next
     p.ref := 0                 # 0 not a reference, 1 short-term, 2 long-term
     p.hold := 1
     p.lt := -1
@@ -1340,6 +1451,8 @@ alloc sl_cabac_init := 0       # which table the CABAC contexts start from
 
 alloc slice_num := 0           # counts every slice ever decoded
 alloc pic_slice0 := 0          # the first slice number of this picture
+alloc addr_next := 0           # the macroblock that follows on those that came in order
+alloc row_next := 0            # the first row that is not filtered yet
 alloc pic_dbk := []            # per slice of the picture: idc, alpha offset, beta offset
 alloc max_frame_num := 16
 
@@ -1849,6 +1962,7 @@ proc build_ref_lists() {
         append(rl0_v, pic_v[p.n])
         append(rl0_mo, (p.n + 1) << 40 | length(rl0_mo) + 1 << 32)
     }
+    rl0_have := have_of(rl0)
     if sl_type != 1 {
         return none
     }
@@ -1863,6 +1977,7 @@ proc build_ref_lists() {
         append(rl1_v, pic_v[p.n])
         append(rl1_mo, (p.n + 1) << 40 | length(rl1_mo) + 1 << 32)
     }
+    rl1_have := have_of(rl1)
     alloc col := rl1[0]
     col_mo0 := pic_motion[col.n * 2]
     col_mo1 := pic_motion[col.n * 2 + 1]
@@ -2038,6 +2153,8 @@ proc mb_setup(addr) {
     mb_addr := addr
     mb_x := addr % mbw
     mb_y := addr // mbw
+    if mb_x == 0 { row_begins() }
+    if addr == addr_next { addr_next := addr + 1 }
     av_a := mb_x > 0 and mb_slice[addr - 1] == slice_num
     av_b := mb_y > 0 and mb_slice[addr - mbw] == slice_num
     av_c := mb_y > 0 and mb_x < mbw - 1 and mb_slice[addr - mbw + 1] == slice_num
@@ -4526,6 +4643,7 @@ proc pred_piece(bx, by, w4, h4) {
         }
         alloc mx := v0 << 48 >> 48
         alloc my := v0 << 32 >> 48
+        if y + (my >> 2) + h > rl0_have[r0] { wait_lines(rl0, rl0_have, r0, y + (my >> 2) + h) }
         mc_luma(rl0_y[r0], cur_y, o, ystride, x, y, w, h, mx, my)
         mc_chroma(rl0_u[r0], cur_u, co, cstride, cx, cy, cw, ch, mx, my)
         mc_chroma(rl0_v[r0], cur_v, co, cstride, cx, cy, cw, ch, mx, my)
@@ -4537,6 +4655,7 @@ proc pred_piece(bx, by, w4, h4) {
     if r0 < 0 {
         alloc mx := v1 << 48 >> 48
         alloc my := v1 << 32 >> 48
+        if y + (my >> 2) + h > rl1_have[r1] { wait_lines(rl1, rl1_have, r1, y + (my >> 2) + h) }
         mc_luma(rl1_y[r1], cur_y, o, ystride, x, y, w, h, mx, my)
         mc_chroma(rl1_u[r1], cur_u, co, cstride, cx, cy, cw, ch, mx, my)
         mc_chroma(rl1_v[r1], cur_v, co, cstride, cx, cy, cw, ch, mx, my)
@@ -4550,6 +4669,8 @@ proc pred_piece(bx, by, w4, h4) {
     alloc ay := v0 << 32 >> 48
     alloc bvx := v1 << 48 >> 48
     alloc bvy := v1 << 32 >> 48
+    if y + (ay >> 2) + h > rl0_have[r0] { wait_lines(rl0, rl0_have, r0, y + (ay >> 2) + h) }
+    if y + (bvy >> 2) + h > rl1_have[r1] { wait_lines(rl1, rl1_have, r1, y + (bvy >> 2) + h) }
     alloc plain := wp_mode == 0
     alloc w0 := 32
     alloc w1 := 32
@@ -5979,14 +6100,23 @@ proc deblock_mb(addr) {
     return none
 }
 
-proc deblock_picture() {
-    alloc addr := 0
-    loop addr < mb_count {
-        if mb_slice[addr] >= pic_slice0 {
-            deblock_mb(addr)
+# Filter the rows up to this one. What lies below a row is predicted from it
+# as it is before that, so it has to be there already.
+proc deblock_rows(end) {
+    loop row_next < end {
+        for addr in row_next * mbw..(row_next + 1) * mbw {
+            if mb_slice[addr] >= pic_slice0 { deblock_mb(addr) }
         }
-        addr += 1
+        row_next += 1
+        if tm_count > 1 and row_next < mbh { tm_tell(cur_pic.no, row_next) }
     }
+    return none
+}
+# The first macroblock of a row is next: the one above it is whole, if all came
+# in order.
+proc row_begins() {
+    if mb_addr == addr_next and mb_y > row_next + 1 { deblock_rows(mb_y - 1) }
+    if sl_type == 1 and tm_count > 1 and mb_y * 16 + 16 > rl1_have[0] { wait_lines(rl1, rl1_have, 0, mb_y * 16 + 16) }
     return none
 }
 
@@ -6001,7 +6131,10 @@ proc picture_start() {
         idr_count += 1
     }
     alloc poc := compute_poc()
+    tm_mine := tm_count == 1 or tm_next % tm_count == tm_me
+    for q in dpb { q.last := tm_next }
     alloc p := pic_alloc()
+    tm_next += 1
     p.frame_num := sl_frame_num
     p.poc := poc
     p.seq := idr_count
@@ -6011,10 +6144,12 @@ proc picture_start() {
     cur_v := pic_v[p.n]
     mo0 := pic_motion[p.n * 2]
     mo1 := pic_motion[p.n * 2 + 1]
-    if p.used1 {
+    if p.used1 and tm_mine {
         bytes_copy(bytes_repeat(0, mb_count * 128), 0, mo1, 0, mb_count * 128)
-        p.used1 := false
     }
+    p.used1 := false
+    addr_next := 0
+    row_next := 0
     pic_slice0 := slice_num + 1
     pic_dbk := []
     return none
@@ -6023,10 +6158,11 @@ proc picture_start() {
 # What no slice of the picture has, in a film with wrong bytes, is as it was in
 # the last picture that others may use, or grey.
 proc fill_gaps() {
-    alloc gaps := [addr for addr in 0..mb_count if mb_slice[addr] < pic_slice0]
+    alloc gaps := [addr for addr in addr_next..mb_count if mb_slice[addr] < pic_slice0]
     if length(gaps) == 0 { return none }
     alloc from := false
     for p in dpb { if p.ref != 0 and (from == false or p.id > from.id) { from := p } }
+    if from != false and tm_count > 1 { tm_wait(from.no, ALL_ROWS) }
     alloc grey := bytes_repeat(128, 16)
     # they are a slice of their own that is not filtered
     slice_num += 1
@@ -6063,9 +6199,19 @@ proc fill_gaps() {
 }
 
 proc picture_finish() {
-    fill_gaps()
-    deblock_picture()
     alloc p := cur_pic
+    if tm_count == 1 {
+        fill_gaps()
+        deblock_rows(mbh)
+    } elif tm_mine {
+        if tm_error == "" {
+            try {
+                fill_gaps()
+                deblock_rows(mbh)
+            } except e { went_wrong(f"{e}") }
+        }
+        tm_tell(p.no, ALL_ROWS)
+    }
     if sl_ref_idc != 0 {
         mark_references()
     }
@@ -6085,11 +6231,17 @@ proc decode_slice(nal_type, ref_idc) {
     append(pic_dbk, sl_dbk_idc)
     append(pic_dbk, sl_dbk_a)
     append(pic_dbk, sl_dbk_b)
-    if sl_type != 2 {
-        build_ref_lists()
-    }
     if sl_type == 1 {
         cur_pic.used1 := true
+    }
+    if not tm_mine { return none }
+    if tm_count == 1 { return slice_data() }
+    try { slice_data() } except e { went_wrong(f"{e}") }
+    return none
+}
+proc slice_data() {
+    if sl_type != 2 {
+        build_ref_lists()
     }
     qp := sl_qp
     alloc addr := sl_first_mb
@@ -6198,6 +6350,8 @@ proc decode_nal(data, from, to) {
     alloc hdr := data[from]
     alloc nt := hdr & 0x1F
     if nt == 1 or nt == 5 {
+        # of a picture that another copy decodes only the head is of use
+        if tm_count > 1 and to > from + 2048 and (cur_pic == false ? tm_next % tm_count != tm_me : not tm_mine) { to := from + 2048 }
         br_load(data, from + 1, to)
         decode_slice(nt, (hdr >> 5) & 3)
     } elif nt == 7 {
@@ -6219,6 +6373,7 @@ proc reset() {
     # an error may have left coefficients of its block here
     blk := list_repeat(0, 16)
     blk8 := list_repeat(0, 64)
+    tm_floor := tm_next - 1
     sps_tab := {}
     pps_tab := {}
     act_sps := -1
@@ -6418,6 +6573,12 @@ proc info() {
         colours: s.colours,
         full: s.full
     }
+}
+
+# How many pictures others may be predicted from at a time.
+proc references() {
+    for k in sps_tab { return int(sps_tab[k].num_ref_frames) }
+    return 16
 }
 
 # A checksum of a picture as planar 4:2:0 bytes (Y, then U, then V,

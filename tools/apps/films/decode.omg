@@ -27,16 +27,22 @@
 #
 # It decodes as fast as its pictures are taken: a pipe takes no more than it has
 # room for. When it is late it leaves out pictures that no other one needs, and
-# when it is very late it goes on at the next one that needs no others.
+# when it is very late it goes on at the next one that needs no others. Films
+# that are not small it decodes on all processors (tools/video/team.omg).
 
 import "../../video/film.omg" as film
 import "../../video/h264.omg" as h264
+import "../../video/team.omg" as team
+import "std/workers" as workers
 
 alloc HEAD := 64                       # bytes in front of each picture
 alloc AHEAD := 17                      # packets that are looked at to know the order of pictures
 alloc FAR := 1000                      # packets that are looked through for one that needs no others
 alloc LATE := 1500000                  # us after which that is done
 alloc MOST := 1 << 27                  # bytes of a picture
+alloc SMALL := 300000                  # pixels that one processor has no trouble with
+alloc CREW := 6                        # more would not find enough to do
+alloc crew := [0]                      # how many to use; 0: what suits the film. For tests
 alloc clock := [proc() { return time_ms() }]    # tests have one of their own
 
 # Whether pictures of a track can be decoded.
@@ -54,6 +60,20 @@ proc put64(b, p, v) {
 }
 proc get32(b, p) { return b[p] | b[p + 1] << 8 | b[p + 2] << 16 | b[p + 3] << 24 }
 proc get64(b, p) { return get32(b, p) | get32(b, p + 4) << 32 }
+
+# Decoding here and now. team.Team is the same for several processors.
+class Alone {
+    alloc deep := 1
+    alloc gone := false
+    proc give(data) { return h264.decode(data) }
+    proc finish(pic) { return "" }
+    proc release(pic) { return h264.release(pic) }
+    proc again(config) {
+        h264.reset()
+        return h264.set_config(config)
+    }
+    proc close() { return none }
+}
 
 class Decoder {
     proc init(path, id, from, to) {
@@ -74,13 +94,35 @@ class Decoder {
         self.good := 0                 # how many could be decoded
         self.trouble := ""
         self.out := bytes_repeat(0, 0)
+        self.work := Alone()
         self.begin()
+        self.hire()
     }
 
+    # Every picture is forgotten, and what was given out has to be done again.
     proc begin() {
-        h264.reset()
-        h264.set_config(self.track.config)
+        for p in self.queue { p.given := false }
+        return self.work.again(self.track.config)
+    }
+
+    # Get help, if the pictures are large and there are other processors.
+    proc hire() {
+        try {
+            alloc s := h264.info()
+            alloc many := crew[0] > 0 ? crew[0] : s.width * s.height < SMALL ? 1 : workers.count()
+            if many > CREW { many := CREW }
+            if many > 1 and team.can() { self.work := team.Team(self.track.config, many) }
+        } except e {
+            # not every film says before the first picture how large they are
+            self.dismiss()
+        }
         return none
+    }
+    proc dismiss() {
+        self.work.close()
+        self.work := Alone()
+        h264.alone()
+        return self.begin()
     }
 
     # Everything that was said, waiting for it so many milliseconds. False:
@@ -120,7 +162,7 @@ class Decoder {
 
     # Give back the pictures that were not sent.
     proc drop() {
-        for h in self.held { h264.release(h[2]) }
+        for h in self.held { self.work.release(h[2]) }
         self.held := []
         return none
     }
@@ -128,7 +170,10 @@ class Decoder {
     proc fill(many) {
         loop length(self.queue) < many and not self.all {
             alloc p := self.film.next()
-            if p == false { self.all := true } else { append(self.queue, p) }
+            if p == false { self.all := true } else {
+                p.given := false
+                append(self.queue, p)
+            }
         }
         return none
     }
@@ -136,7 +181,7 @@ class Decoder {
     # Where the film is now, or -1 when it stands still.
     proc now() { return self.clock[2] ? self.clock[0] + (clock[0]() - self.clock[1]) * 1000 : -1 }
 
-    # One packet, or a picture that can go. False when all is done.
+    # One packet, or a picture that can go.
     proc step() {
         self.fill(AHEAD)
         # the first of the pictures that are held can go when nothing earlier
@@ -150,7 +195,7 @@ class Decoder {
             if not earlier or self.single or length(self.held) > AHEAD {
                 alloc h := list_pop(self.held, first)
                 if h[0] + h[1] > self.target or self.single or length(self.held) == 0 and length(self.queue) == 0 { self.send(h) }
-                h264.release(h[2])
+                self.work.release(h[2])
                 if self.single {
                     self.drop()
                     self.busy := false
@@ -165,19 +210,60 @@ class Decoder {
         }
         alloc now := self.now()
         if now >= 0 and self.queue[0].at + self.queue[0].long < now - LATE { self.hurry(now) }
-        alloc p := list_pop(self.queue, 0)
-        alloc end := p.at + p.long
-        try {
-            # nobody would see it, and nothing needs it
-            if (end < self.target or now >= 0 and end < now) and h264.droppable(p.data) { return none }
-            alloc pic := h264.decode(p.data)
-            if pic == false { return none }
-            self.good += 1
-            if p.skip > 0 and p.skip >= p.long { h264.release(pic) } else { append(self.held, [p.at, p.long - p.skip, pic, h264.info()]) }
-        } except e {
-            self.broken(f"{e}")
+        self.give(now)
+        alloc p := self.queue[0]
+        if p.larger {
+            # there is no room for such pictures: from here on without help
+            self.dismiss()
+            self.give(now)
+        }
+        alloc wrong := p.wrong
+        if wrong == "" and p.pic != false { wrong := self.work.finish(p.pic) }
+        if self.work.gone { return self.deserted() }
+        list_pop(self.queue, 0)
+        if wrong != "" { return self.broken(wrong) }
+        if p.pic == false { return none }
+        self.good += 1
+        if p.skip > 0 and p.skip >= p.long { self.work.release(p.pic) } else { append(self.held, [p.at, p.long - p.skip, p.pic, p.look]) }
+        return none
+    }
+
+    # Have the next packets decoded, so many that everybody has something to do.
+    proc give(now) {
+        for i, p in self.queue {
+            if i == (self.single ? 1 : self.work.deep) { break }
+            if not p.given {
+                p.given := true
+                p.pic := false
+                p.wrong := ""
+                p.larger := false
+                alloc end := p.at + p.long
+                try {
+                    # nobody would see it, and nothing needs it
+                    if (end < self.target or now >= 0 and end < now) and h264.droppable(p.data) { continue }
+                    p.pic := self.work.give(p.data)
+                    p.look := h264.info()
+                } except e {
+                    p.wrong := f"{e}"
+                    p.larger := h264.outgrown()
+                }
+            }
+            if p.wrong != "" { break }
         }
         return none
+    }
+
+    # One of those who help has ended, which it should not. Alone again, from
+    # the first picture that was not sent.
+    proc deserted() {
+        alloc at := self.queue[0].at
+        for l in [[p.at for p in self.queue], [h[0] for h in self.held]] { for t in l { if t < at { at := t } } }
+        if at > self.target { self.target := at }
+        self.held := []
+        self.queue := []
+        self.all := false
+        self.film.seek(self.target // 1000)
+        return self.dismiss()
     }
 
     # Go on at a later picture that needs no others, if it is time for it.
@@ -313,6 +399,7 @@ proc serve(args) {
     } except e {
         # nobody reads what is written any more
     }
+    d.work.close()
     return true
 }
 

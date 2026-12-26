@@ -494,7 +494,7 @@ it makes sense or refused with an error.
 
 ## Decoding H.264
 
-`tools/video/h264.omg`, 6,400 lines, decodes the three profiles of
+`tools/video/h264.omg`, 6,600 lines, decodes the three profiles of
 H.264 that video is usually made in: Baseline, Main and High. That
 covers what cameras, phones, screen recorders and `ffmpeg` write by
 default, as long as it is progressive (not interlaced) and 8 bits a
@@ -563,6 +563,41 @@ the bits in between masked out. The six-tap filter, the means of two predictions
 the smoothing of edges and the prediction from neighbours are written like that. The
 compiler makes one load out of `b[i] | b[i + 1] << 8 | ... | b[i + 7] << 56`, and
 one store out of eight, so this is still ordinary OMG.
+
+### On several processors
+
+`tools/video/team.omg` decodes one film with several copies of the program (`fork`):
+
+```omg
+import "team.omg" as team
+
+alloc t := team.Team(config, 4)             # if team.can()
+alloc pic := t.give(packet)                 # as h264.decode, but the picture is still to come
+alloc wrong := t.finish(pic)                # wait for it: "", or what is wrong with it
+t.release(pic)
+t.close()
+```
+
+Copy number `n` of `k` decodes every `k`-th picture. Nearly every picture is built from
+others, which are being decoded at the same time, so the copies work like people who
+paint one long wall: each keeps far enough behind the one before.
+
+- **All of them read everything**, but of the pictures of others only the heads. So all
+  keep the same books, which picture lies where and who may still need it, and nobody
+  has to be told.
+- **The pictures lie in memory that all of them see**: `bytes_shared(n)`, a
+  [byte list](03-language-tour.md#byte-lists) that a program and its copies have together.
+- **For each row of blocks that is finished a copy sends eight bytes to each of the
+  others**: which picture, how many rows. A block whose motion points below the rows that
+  are there waits for the next message. That message is also what makes certain that the
+  memory it speaks of has arrived.
+- **A row is told when its edges are smooth**, and that is one row later, because the row
+  below is predicted from it as it was before.
+
+What comes out is the same to the bit, whoever decodes it. If a copy ends that should
+not, `t.gone` says so, and the film player goes on with one process. Pictures only come
+faster when several are given out before the first is waited for; `t.deep` says how
+many. Windows has no `fork`; there a film is decoded by one.
 
 ## Colours
 
@@ -648,8 +683,20 @@ with one sample at a time and the compiler of then, the same films took 2.1 to 2
 times as long.
 
 `play` does everything in one process, so 1280x720 is about its limit at 30 pictures
-a second. [OMG Films](../tools/apps/films/README.md) decodes in another one. In
-1920x1080 it shows all of the easy film and three pictures in four of the hard one.
+a second. [OMG Films](../tools/apps/films/README.md) decodes in others, and on [several
+processors](#on-several-processors). The same films on the same computer with one to
+four copies, in milliseconds a picture (the best of four runs, with the copying of the
+pictures; at 30 pictures a second there are 33 for each):
+
+| Video | One | Two | Three | Four |
+| ----- | --- | --- | ----- | ---- |
+| 1280x720, hard | 19 | 9.8 | 6.7 | 5.6 |
+| 1280x720, easy | 11 | 5.9 | 4.1 | 3.8 |
+| 1920x1080, hard | 40 | 21 | 15 | 13 |
+| 1920x1080, easy | 26 | 14 | 10 | 7.5 |
+
+The computer has four processors, and with four copies nothing is left for the window
+and the desktop, so the last column is what is there when they need little.
 
 ffmpeg, on one core too, is four to five times as fast, with inner loops written by
 hand in assembly for instructions that work on 32 bytes at once. The OMG decoder is
