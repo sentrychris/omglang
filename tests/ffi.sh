@@ -647,9 +647,14 @@ ValueError
 ValueError
 ValueError"
 
-if omg_linux; then
-    section "FFI: the C library on Linux, without a C compiler"
-    cat > "$TMPDIR_TEST/ffi_linux.omg" <<'EOF'
+FFI_LIBC=""
+case "$FFI_DEFAULT_TARGET" in
+    linux-*) FFI_LIBC=libc.so.6 ;;
+    macos-*) FFI_LIBC=/usr/lib/libSystem.B.dylib ;;
+esac
+if [ -n "$FFI_LIBC" ]; then
+    section "FFI: the C library of the system, without a C compiler"
+    sed "s#LIBC#$FFI_LIBC#" > "$TMPDIR_TEST/ffi_libc.omg" <<'EOF'
 ;;;omg
 proc err_kind(e) {
     alloc i := str_find(e, ":")
@@ -658,7 +663,7 @@ proc err_kind(e) {
 }
 alloc libc := none
 try {
-    libc := ffi_open("libc.so.6")
+    libc := ffi_open("LIBC")
 } except e {
     emit err_kind(e)
     exit(4)
@@ -685,24 +690,34 @@ ValueError
 [2, one]
 the end 3"
     if [ -n "$FFI_LIBRARIES" ]; then
-        got=$("$OMG_NATIVE" "$TMPDIR_TEST/ffi_linux.omg" one 2>&1; echo " $?")
+        got=$("$OMG_NATIVE" "$TMPDIR_TEST/ffi_libc.omg" one 2>&1; echo " $?")
         assert_eq "libc in a program that omg runs" "$ffi_wanted" "$got"
-        "$OMG_NATIVE" --build "$TMPDIR_TEST/ffi_linux.omg" "$TMPDIR_TEST/ffi_linux" >/dev/null 2>&1
-        got=$("$TMPDIR_TEST/ffi_linux" one 2>&1; echo " $?")
+        "$OMG_NATIVE" --build "$TMPDIR_TEST/ffi_libc.omg" "$TMPDIR_TEST/ffi_libc" >/dev/null 2>&1
+        got=$("$TMPDIR_TEST/ffi_libc" one 2>&1; echo " $?")
         assert_eq "libc in an executable" "$ffi_wanted" "$got"
-        "$OMG_NATIVE" --build --debug "$TMPDIR_TEST/ffi_linux.omg" "$TMPDIR_TEST/ffi_linux_debug" >/dev/null 2>&1
-        got=$("$TMPDIR_TEST/ffi_linux_debug" one 2>&1; echo " $?")
-        assert_eq "libc in an executable with debug information" "$ffi_wanted" "$got"
-        got=$("$TMPDIR_TEST/ffi_linux" panic 2>/dev/null | tail -1; echo " ${PIPESTATUS[0]}")
+        if omg_linux; then
+            "$OMG_NATIVE" --build --debug "$TMPDIR_TEST/ffi_libc.omg" "$TMPDIR_TEST/ffi_libc_debug" >/dev/null 2>&1
+            got=$("$TMPDIR_TEST/ffi_libc_debug" one 2>&1; echo " $?")
+            assert_eq "libc in an executable with debug information" "$ffi_wanted" "$got"
+        fi
+        got=$("$TMPDIR_TEST/ffi_libc" panic 2>/dev/null | tail -1; echo " ${PIPESTATUS[0]}")
         assert_eq "C's buffers are written after an error too" "the end 1" "$got"
     else
-        got=$("$OMG_NATIVE" "$TMPDIR_TEST/ffi_linux.omg" 2>&1; echo " $?")
+        got=$("$OMG_NATIVE" "$TMPDIR_TEST/ffi_libc.omg" 2>&1; echo " $?")
         assert_eq "no C library here: a ValueError that can be caught" "ValueError
  4" "$got"
     fi
-    got=$("$OMG_NATIVE" --vm "$TMPDIR_TEST/ffi_linux.omg" 2>&1; echo " $?")
-    assert_eq "the VM has no C library: a ValueError that can be caught" "ValueError
+    if omg_linux; then
+        got=$("$OMG_NATIVE" --vm "$TMPDIR_TEST/ffi_libc.omg" 2>&1; echo " $?")
+        assert_eq "the VM has no C library: a ValueError that can be caught" "ValueError
  4" "$got"
+    else
+        got=$("$OMG_NATIVE" --vm "$TMPDIR_TEST/ffi_libc.omg" one 2>&1; echo " $?")
+        assert_eq "libc on the VM" "$ffi_wanted" "$got"
+    fi
+fi
+
+if omg_linux; then
     # A program that loads no library stays one that needs nothing.
     printf ';;;omg\nalloc p := ffi_alloc(8)\nemit ffi_read(p, "i64", 0)\n' > "$TMPDIR_TEST/ffi_static.omg"
     "$OMG_NATIVE" --build "$TMPDIR_TEST/ffi_static.omg" "$TMPDIR_TEST/ffi_static" >/dev/null 2>&1

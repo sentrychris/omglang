@@ -962,7 +962,7 @@ Platform notes:
   FFI including callbacks (`LoadLibraryW`/`dlopen` with `-ldl` on POSIX;
   zero-`libffi` dispatch and static trampoline pools for Windows x64,
   System V AMD64, and AArch64).
-- **Linux x86-64 (`omg foo.omg` and `--build`)**: full C FFI with the
+- **Linux (`omg foo.omg` and `--build`)**: full C FFI with the
   C library of the system, and no C compiler. A program with `ffi_open`
   or `ffi_sym` in it (or in what it imports, such as `std/ffi`) is
   started by the system's dynamic linker, so it needs a C library
@@ -970,6 +970,8 @@ Platform notes:
   needs nothing. The VM (`omg --vm`, the REPL) and a system without a C
   library raise a catchable `ValueError` in `ffi_open` and `ffi_sym`;
   the other eight builtins work there too.
+- **macOS on ARM (`omg foo.omg`, `--build` and `--vm`)**: full C FFI. The C
+  library is `/usr/lib/libSystem.B.dylib`.
 - **JavaScript (`--emit-js` / browser)**: all 10 `ffi_*` builtins raise a
   catchable `ValueError`.
 - Higher-level OOP wrappers (`Library`, `Buffer`, ABI-aligned `Struct`,
