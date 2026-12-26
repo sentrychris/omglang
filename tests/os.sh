@@ -892,8 +892,10 @@ fi
     kernel_files changes
     kernel_procs users ID_MAX ID_SAME files_uid files_gid user_in_group user_may vol_may ent_may fs_may fs_owns \
         fs_may_share fs_may_remove fs_may_link fs_new_owner fs_chown_entry fs_chown_locked id_is_bad
-    kernel_procs syscall S_IFREG S_IFDIR S_IFLNK DIRENT_NAME DIR_VOLUMES OPEN_GO_ON dir_next dir_type dir_ino \
-        sys_open_look sys_open_locked sys_open_file file_move file_fill file_set_len file_cut stat_fill stat_time stat_give stat_entry \
+    kernel_procs privileges CAP_CHOWN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_FSETID CAPS_LAST CAPS_ALL \
+        CAPS_NOW user_can
+    kernel_procs syscall O_NOATIME S_IFREG S_IFDIR S_IFLNK DIRENT_NAME DIR_VOLUMES OPEN_GO_ON dir_next dir_type \
+        dir_ino sys_open_look sys_open_locked sys_open_file file_move file_fill file_set_len file_cut stat_fill stat_time stat_give stat_entry \
         dirent_put dir_look dir_read sys_fsync
     kernel_procs dev open_wants
     kernel_procs linux utimes_set
