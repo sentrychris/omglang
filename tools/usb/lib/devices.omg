@@ -1,0 +1,151 @@
+;;;omg
+# tools/usb/lib/devices.omg: which USB devices there are, and what they say about themselves
+#
+#     for d in devices.all() { emit f"{d.maker} {d.model}" }
+#
+# Each one is {path, place, vendor, product, cls, maker, model, serial, speed, interfaces}:
+# `path` for link.omg, `place` where it is plugged in ("1-4.2": controller 1, port 4, and
+# port 2 of the hub there), `speed` in Mbit/s, and the texts "" when it does not say them.
+#
+# An interface is {number, setting, cls, subclass, protocol, name, endpoints}, with one entry
+# for each of its settings. An endpoint is {address, comes_in, kind, size}: kind 0 control,
+# 1 isochronous, 2 bulk, 3 interrupt; `size` is that of its packets.
+
+import "std/bytes" as bytes
+import "std/str" as str
+
+alloc WHERE := "/sys/bus/usb/devices"
+alloc FILES := "/dev/bus/usb"
+
+alloc BULK := 2
+alloc INTERRUPT := 3
+
+alloc IMAGE := 6                        # cameras and phones
+alloc PRINTER := 7
+alloc OWN := 255
+
+# All that are plugged in, without the controllers and the hubs.
+proc all() { return all_at(WHERE, FILES) }
+proc all_at(where, files) {
+    alloc out := []
+    alloc names := []
+    try { names := read_dir(where) } except e { return out }
+    for name in names {
+        # "usb1" is a controller and "1-4:1.0" an interface of "1-4"
+        if str.starts_with(name, "usb") or str.contains(name, ":") { continue }
+        alloc d := none
+        try { d := _device(where, files, name) } except e { d := none }     # pulled out just now
+        if d != none and d.cls != 9 { append(out, d) }
+    }
+    return out
+}
+
+# A text that is another one as soon as something was plugged in or pulled out. It takes less
+# than all(), for those who look every second.
+proc mark() { return mark_at(WHERE) }
+proc mark_at(where) {
+    try {
+        alloc names := read_dir(where)
+        # What comes to the same place is counted on.
+        return list_join([str.contains(n, ":") ? n : f"{n}={_line(f"{where}/{n}", "devnum")}" for n in names], " ")
+    } except e { return "" }
+}
+
+proc _device(where, files, name) {
+    alloc at := f"{where}/{name}"
+    alloc said := parse(_bytes(f"{at}/descriptors"))
+    if said == none { return none }
+    alloc now := _number(_line(at, "bConfigurationValue"))
+    alloc chosen := []
+    for c in said.configurations { if c.number == now { chosen := c.interfaces } }
+    for i in chosen { i.name := _line(at, f"{name}:{now}.{i.number}/interface") }
+    return {
+        path: f"{files}/{_three(_number(_line(at, "busnum")))}/{_three(_number(_line(at, "devnum")))}",
+        place: name, vendor: said.vendor, product: said.product, cls: said.cls,
+        maker: _line(at, "manufacturer"), model: _line(at, "product"), serial: _line(at, "serial"),
+        speed: _number(_line(at, "speed")), interfaces: chosen,
+    }
+}
+proc _bytes(path) {
+    alloc h := file_open(path, "rb")
+    try { return file_read(h, 1 << 20) } finally { file_close(h) }
+}
+# What a device says goes to terminals and into windows, so signs that would do something there
+# are taken out.
+proc _line(at, name) {
+    try { return str.trim(list_join([c < " " or (c >= chr(127) and c < chr(160)) ? "?" : c for c in str.trim(bytes_to_string(_bytes(f"{at}/{name}")))], "")) } except e { return "" }
+}
+proc _number(s) {
+    try { return int(s) } except e { return 0 }
+}
+proc _three(n) { return str.pad_left(f"{n}", 3, "0") }
+
+# The descriptors of a device as it has sent them: {vendor, product, cls, configurations}, or
+# none when that is not what they are. They come from the other side, so nothing in them is
+# taken for granted.
+proc parse(b) {
+    if length(b) < 18 or b[1] != 1 { return none }
+    alloc out := {vendor: bytes.read_u16_le(b, 8), product: bytes.read_u16_le(b, 10), cls: b[4], configurations: []}
+    alloc at := b[0] < 18 ? 18 : b[0]
+    alloc interface := none
+    loop at + 2 <= length(b) and b[at] >= 2 and at + b[at] <= length(b) {
+        alloc size := b[at]
+        alloc kind := b[at + 1]
+        if kind == 2 and size >= 9 {
+            append(out.configurations, {number: b[at + 5], interfaces: []})
+            interface := none
+        } elif kind == 4 and size >= 9 and length(out.configurations) > 0 {
+            interface := {
+                number: b[at + 2], setting: b[at + 3], cls: b[at + 5], subclass: b[at + 6], protocol: b[at + 7],
+                name: "", endpoints: [],
+            }
+            append(out.configurations[-1].interfaces, interface)
+        } elif kind == 5 and size >= 7 and interface != none {
+            append(interface.endpoints, {
+                address: b[at + 2], comes_in: b[at + 2] >= 128, kind: b[at + 3] & 3, size: bytes.read_u16_le(b, at + 4) & 0x7FF,
+            })
+        }
+        at += size
+    }
+    return out
+}
+
+# The first endpoint of this kind and direction, or none.
+proc endpoint(interface, kind, comes_in) {
+    for e in interface.endpoints { if e.kind == kind and e.comes_in == comes_in { return e } }
+    return none
+}
+
+# The interface with which a camera or a phone gives its files away, or none. Phones with
+# Android have either the class of cameras or one of their own, with a name.
+proc media(d) {
+    for i in d.interfaces {
+        if (i.cls == IMAGE and i.subclass == 1 and i.protocol == 1) or (i.cls == OWN and i.subclass == OWN and i.name == "MTP") {
+            if endpoint(i, BULK, true) != none and endpoint(i, BULK, false) != none { return i }
+        }
+    }
+    return none
+}
+
+# The cameras and phones among all: [{place, path, name, kind}, ...], kind "phone" or "camera",
+# and `name` what people call it.
+proc with_files() { return with_files_at(WHERE) }
+proc with_files_at(where) { return [f for f in [_with_files(d) for d in all_at(where, FILES)] if f != none] }
+proc _with_files(d) {
+    alloc i := media(d)
+    if i == none { return none }
+    # Cameras say what they are with the class. Phones do so as well, but have a name for it.
+    return {place: d.place, path: d.path, name: called(d), kind: str.contains(i.name, "MTP") ? "phone" : "camera"}
+}
+# Many have the maker in both texts.
+proc called(d) {
+    alloc [maker, model] := [str.trim(d.maker), str.trim(d.model)]
+    if model == "" { return maker == "" ? "USB " + d.place : maker }
+    return maker == "" or str.starts_with(str.to_lower(model), str.to_lower(maker)) ? model : maker + " " + model
+}
+
+# The interfaces with which a printer speaks IPP over USB (class 7, 1, 4): each one is a
+# connection of its own. [] for one that does not.
+proc printers(d) {
+    return [i for i in d.interfaces if i.cls == PRINTER and i.subclass == 1 and i.protocol == 4 and endpoint(i, BULK, true) != none and endpoint(i, BULK, false) != none]
+}

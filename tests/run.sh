@@ -37,6 +37,7 @@ BESIDE=(
     cycles
     memory
     sound
+    usb
     shell
     unix
     tools

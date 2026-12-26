@@ -1,0 +1,387 @@
+;;;omg
+# omg-usb-talk: what a program and a USB device say to each other
+#
+#   omg-usb-talk /dev/bus/usb/001/005
+#
+# A program in raw mode (docs/12-raw-mode.md), because the language has nothing for the calls
+# that this takes. tools/usb/lib/link.omg starts it and talks to it through its standard input
+# and output, in records. All numbers are little endian. What comes in:
+#
+#   u32 bytes that follow these 12, u32 number, u8 what, u8 which, u16 setting, then the bytes
+#
+#   what            which            bytes that follow
+#    1 control      0                the 8 of the request, then what goes out with it
+#    2 out          the endpoint     what goes out
+#    3 in           the endpoint     u32, how many may come in
+#    4 claim        the interface    (from a driver of the kernel as well, but not from a program)
+#    5 release      the interface
+#    6 setting      the interface    (`setting` is the one that is wanted)
+#    7 go on        the endpoint     (after it has stopped with EPIPE)
+#    8 reset        0
+#    9 call off     0                u32, the number of a transfer
+#   10 configure    the configuration
+#
+# and what goes out, once for each record, in the order in which things are done:
+#
+#   u32 bytes that follow these 12, u32 number, i32 how many bytes went or -errno, the bytes
+#
+# The bytes are what came in, also those that came before an error. The number 0 is not for
+# transfers: the first record has it and the descriptors of the device, or says why it cannot
+# be opened, and the last one has it when the device is gone (-ENODEV).
+#
+# It ends when its input ends, and gives everything back. Up to 32 records are being looked
+# after at a time; the next one is read when one of those is through.
+
+alloc STR_DATA         := 32              # where the bytes of a text begin
+
+alloc MOST             := 262144          # bytes in one transfer
+alloc SLOTS            := 32
+alloc HEAD             := 12              # bytes in front of each record
+
+alloc CONTROL          := 1
+alloc OUT              := 2
+alloc IN               := 3
+alloc CLAIM            := 4
+alloc RELEASE          := 5
+alloc SETTING          := 6
+alloc GO_ON            := 7
+alloc RESET            := 8
+alloc CALL_OFF         := 9
+alloc CONFIGURE        := 10
+
+# Numbers of Linux
+alloc SYS_READ         := 0
+alloc SYS_WRITE        := 1
+alloc SYS_OPEN         := 2
+alloc SYS_POLL         := 7
+alloc SYS_MMAP         := 9
+alloc SYS_IOCTL        := 16
+alloc SYS_FCNTL        := 72
+alloc EIO              := 5
+alloc EINTR            := 4
+alloc EAGAIN           := 11
+alloc ENOMEM           := 12
+alloc EBUSY            := 16
+alloc ENODEV           := 19
+alloc EINVAL           := 22
+alloc ENOTTY           := 25
+alloc O_RDWR           := 2
+alloc O_NONBLOCK       := 2048
+alloc O_CLOEXEC        := 0x80000
+alloc POLLIN           := 1
+alloc POLLOUT          := 4
+alloc POLLERR          := 8
+alloc POLLHUP          := 16
+
+alloc SET_INTERFACE    := 0x80085504
+alloc SET_CONFIG       := 0x80045505
+alloc SUBMIT           := 0x8038550A
+alloc DISCARD          := 0x550B
+alloc REAP             := 0x4008550D      # and do not wait
+alloc CLAIM_ONE        := 0x8004550F
+alloc CLAIM_FROM       := 0x8108551B      # from the driver of the kernel that has it
+alloc RELEASE_ONE      := 0x80045510
+alloc RESET_ALL        := 0x5514
+alloc CLEAR_HALT       := 0x80045515
+
+alloc Urb := __layout({
+    type: 1, endpoint: 1, _: 2, status: 4, flags: 4, _: 4, data: 8, length: 4, moved: 4,
+    start: 4, packets: 4, errors: 4, signal: 4, context: 8,
+}, 56)
+
+# A record that is being looked after. It is read into its slot, and its answer is written
+# from there.
+alloc FREE             := 0
+alloc COMING           := 1               # being read
+alloc MOVING           := 2               # with the kernel
+alloc READY            := 3               # to be written
+alloc Slot := __layout({
+    urb: Urb, state: 8, id: 8, what: 8, which: 8, setting: 8,
+    size: 8,                              # bytes of the record behind its head
+    out: 8, left: 8,                      # what is to be written: where, and how many bytes
+    next: 8,                              # the one to be written after this one
+    head: [1, 16],                        # of the record that came in
+}, 144)
+alloc SLOT_BYTES       := 4096 + 262144 + 4096
+
+alloc slots            := 0
+alloc device           := 0
+alloc gone             := 0
+alloc moving           := 0               # how many records are with the kernel
+alloc coming           := 0               # the slot that is being read
+alloc got              := 0               # how much of it there is
+alloc first            := 0               # the queue of those to be written
+alloc last             := 0
+alloc number           := 0               # room for a number
+alloc claimed          := 0               # room for the call that claims
+
+proc ioctl(what, arg) { return __syscall(SYS_IOCTL, device, what, arg, 0, 0, 0) }
+proc bytes_of(s) { return s + __sizeof(Slot) + 64 }
+
+# A free slot, or 0.
+proc slot_free() {
+    alloc i := 0
+    loop i < SLOTS {
+        alloc s := Slot(slots + i * SLOT_BYTES)
+        if s.state == FREE { return s }
+        i += 1
+    }
+    return 0
+}
+
+# The record in `slot` is through: `moved` bytes or -errno, and `n` bytes at `at` go with it.
+proc answer(slot, moved, at, n) {
+    alloc s := Slot(slot)
+    s.out := at - HEAD
+    __poke32(at - HEAD, n)
+    __poke32(at - HEAD + 4, s.id)
+    __poke32(at - HEAD + 8, moved)
+    s.left := HEAD + n
+    s.state := READY
+    s.next := 0
+    if last != 0 {
+        alloc before := Slot(last)
+        before.next := s
+    } else {
+        first := s
+    }
+    last := s
+    return 0
+}
+
+proc done(slot, code) { return answer(slot, code, bytes_of(slot), 0) }
+
+# Hand a transfer to the kernel.
+proc submit(slot, type, endpoint, at, n) {
+    alloc s := Slot(slot)
+    alloc u := Urb(s.urb)
+    __memset(u, 0, __sizeof(Urb))
+    u.type := type
+    u.endpoint := endpoint
+    u.data := at
+    u.length := n
+    alloc err := gone != 0 ? 0 - ENODEV : ioctl(SUBMIT, u)
+    if err < 0 { return done(s, err) }
+    s.state := MOVING
+    moving += 1
+    return 0
+}
+
+# Take what the kernel is through with.
+proc reap() {
+    loop moving > 0 {
+        alloc err := ioctl(REAP, number)
+        if err == 0 - EINTR { continue }
+        if err < 0 { return 0 }
+        alloc u := Urb(__peek64(number))
+        # The transfer is the first thing in its slot.
+        alloc s := Slot(u)
+        alloc n := u.moved
+        alloc code := (u.status ^ 0x80000000) - 0x80000000
+        moving -= 1
+        alloc at := bytes_of(s)
+        alloc comes := s.what == IN
+        if s.what == CONTROL {
+            comes := __peek8(at) & 0x80
+            at += 8
+        }
+        answer(s, code < 0 ? code : n, at, comes ? n : 0)
+    }
+    return 0
+}
+
+# Everything that was with the kernel has ended, whatever it says about that.
+proc lose() {
+    if gone != 0 { return 0 }
+    reap()
+    gone := 1
+    alloc i := 0
+    loop i < SLOTS {
+        alloc s := Slot(slots + i * SLOT_BYTES)
+        if s.state == MOVING { done(s, 0 - ENODEV) }
+        i += 1
+    }
+    moving := 0
+    return 0
+}
+
+proc claim(which) {
+    __memset(claimed, 0, 264)
+    __poke32(claimed, which)
+    __poke32(claimed + 4, 2)                      # not from a program: its driver is called
+    __memcpy(claimed + 8, "usbfs" + STR_DATA, 5)
+    alloc err := ioctl(CLAIM_FROM, claimed)
+    if err != 0 - ENOTTY { return err }
+    __poke32(number, which)
+    return ioctl(CLAIM_ONE, number)
+}
+
+proc call_off(id) {
+    alloc i := 0
+    loop i < SLOTS {
+        alloc s := Slot(slots + i * SLOT_BYTES)
+        if s.state == MOVING and s.id == id { return ioctl(DISCARD, s.urb) }
+        i += 1
+    }
+    return 0                                      # it was through before
+}
+
+# Do what the record in `slot` says.
+proc begin(slot) {
+    alloc s := Slot(slot)
+    alloc at := bytes_of(s)
+    alloc n := s.size
+    alloc what := s.what
+    if what == CONTROL {
+        if n < 8 { return done(s, 0 - EINVAL) }
+        alloc length := __peek16(at + 6)
+        if __peek8(at) & 0x80 {
+            if n != 8 { return done(s, 0 - EINVAL) }
+        } elif n != 8 + length {
+            return done(s, 0 - EINVAL)
+        }
+        return submit(s, 2, 0, at, 8 + length)
+    }
+    if what == OUT { return submit(s, 3, s.which & 0x7F, at, n) }
+    if what == IN {
+        if n != 4 or __peek32(at) > MOST { return done(s, 0 - EINVAL) }
+        return submit(s, 3, s.which | 0x80, at, __peek32(at))
+    }
+    if gone != 0 { return done(s, 0 - ENODEV) }
+    __poke32(number, s.which)
+    __poke32(number + 4, s.setting)
+    if what == CLAIM { return done(s, claim(s.which)) }
+    if what == RELEASE { return done(s, ioctl(RELEASE_ONE, number)) }
+    if what == SETTING { return done(s, ioctl(SET_INTERFACE, number)) }
+    if what == GO_ON { return done(s, ioctl(CLEAR_HALT, number)) }
+    if what == RESET { return done(s, ioctl(RESET_ALL, 0)) }
+    if what == CALL_OFF and n == 4 { return done(s, call_off(__peek32(at))) }
+    if what == CONFIGURE { return done(s, ioctl(SET_CONFIG, number)) }
+    return done(s, 0 - EINVAL)
+}
+
+# Read on in the input. 0 when it has ended, or makes no sense.
+proc take() {
+    if coming == 0 {
+        coming := slot_free()
+        if coming == 0 { return 1 }
+        alloc fresh := Slot(coming)
+        fresh.state := COMING
+        got := 0
+    }
+    alloc s := Slot(coming)
+    alloc n := 0
+    if got < HEAD {
+        n := __syscall(SYS_READ, 0, s.head + got, HEAD - got, 0, 0, 0)
+    } else {
+        n := __syscall(SYS_READ, 0, bytes_of(s) + got - HEAD, HEAD + s.size - got, 0, 0, 0)
+    }
+    if n == 0 - EAGAIN or n == 0 - EINTR { return 1 }
+    if n <= 0 { return 0 }
+    got += n
+    if got < HEAD { return 1 }
+    if got == n or got - n < HEAD {
+        s.size := __peek32(s.head)
+        s.id := __peek32(s.head + 4)
+        s.what := __peek8(s.head + 8)
+        s.which := __peek8(s.head + 9)
+        s.setting := __peek16(s.head + 10)
+        if s.size > MOST + 8 { return 0 }
+    }
+    if got < HEAD + s.size { return 1 }
+    coming := 0
+    begin(s)
+    return 1
+}
+
+# Write what is ready. 0 when nobody listens any more.
+proc give() {
+    loop first != 0 {
+        alloc s := Slot(first)
+        alloc n := __syscall(SYS_WRITE, 1, s.out, s.left, 0, 0, 0)
+        if n == 0 - EAGAIN or n == 0 - EINTR { return 1 }
+        if n <= 0 { return 0 }
+        s.out := s.out + n
+        s.left := s.left - n
+        if s.left == 0 {
+            first := s.next
+            if first == 0 { last := 0 }
+            s.state := FREE
+        }
+    }
+    return 1
+}
+
+# The first record: what the device says about itself, or why there is none. 1 if it is there.
+proc hello(err) {
+    alloc s := Slot(slot_free())
+    alloc n := 0
+    loop err >= 0 and n < MOST {
+        alloc more := __syscall(SYS_READ, device, bytes_of(s) + n, MOST - n, 0, 0, 0)
+        if more <= 0 {
+            err := more
+            break
+        }
+        n += more
+    }
+    # an empty file is no device
+    if err >= 0 and n == 0 { err := 0 - ENODEV }
+    s.id := 0
+    answer(s, err < 0 ? err : n, bytes_of(s), err < 0 ? 0 : n)
+    return err >= 0
+}
+
+proc goodbye() {
+    alloc s := Slot(slot_free())
+    if s == 0 { return 0 }
+    s.id := 0
+    done(s, 0 - ENODEV)
+    return 1
+}
+
+proc main(stack) {
+    if __peek64(stack) != 2 {
+        alloc usage := "omg-usb-talk /dev/bus/usb/BUS/DEVICE\n"
+        __syscall(SYS_WRITE, 2, usage + STR_DATA, 37, 0, 0, 0)
+        return 2
+    }
+    # Memory that is never touched costs nothing.
+    slots := __syscall(SYS_MMAP, 0, SLOTS * SLOT_BYTES + 4096, 3, 0x4022, -1, 0)
+    if slots < 0 and slots > -4096 { return 1 }
+    number := slots + SLOTS * SLOT_BYTES
+    claimed := number + 64
+    alloc polls := number + 1024
+    device := __syscall(SYS_OPEN, __peek64(stack + 16), O_RDWR | O_CLOEXEC, 0, 0, 0, 0)
+    if hello(device) == 0 {
+        give()
+        return 1
+    }
+    __syscall(SYS_FCNTL, 0, 4, __syscall(SYS_FCNTL, 0, 3, 0, 0, 0, 0) | O_NONBLOCK, 0, 0, 0)
+    __syscall(SYS_FCNTL, 1, 4, __syscall(SYS_FCNTL, 1, 3, 0, 0, 0, 0) | O_NONBLOCK, 0, 0, 0)
+    alloc said := 0
+    loop 1 {
+        if gone != 0 and said == 0 { said := goodbye() }
+        if said != 0 and first == 0 { return 0 }
+        __poke32(polls, 0)
+        __poke32(polls + 4, coming != 0 or slot_free() != 0 ? POLLIN : 0)
+        __poke32(polls + 8, 1)
+        __poke32(polls + 12, first != 0 ? POLLOUT : 0)
+        __poke32(polls + 16, gone != 0 ? -1 : device)
+        __poke32(polls + 20, moving != 0 ? POLLOUT : 0)
+        alloc n := __syscall(SYS_POLL, polls, 3, -1, 0, 0, 0)
+        if n < 0 {
+            if n == 0 - EINTR { continue }
+            return 1
+        }
+        alloc events := __peek16(polls + 22)
+        # Nobody listens any more, or has more to say when there is no room for it: with
+        # nothing to read or write that would be said again and again.
+        if __peek16(polls + 14) & POLLERR { return 0 }
+        if __peek16(polls + 4) == 0 and __peek16(polls + 6) & (POLLERR | POLLHUP) { return 0 }
+        if events & POLLOUT { reap() }
+        if events & (POLLERR | POLLHUP) { lose() }
+        if __peek16(polls + 14) { if give() == 0 { return 0 } }
+        if __peek16(polls + 6) { if take() == 0 { return 0 } }
+    }
+    return 0
+}
