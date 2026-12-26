@@ -1,0 +1,581 @@
+;;;omg
+# An adapter for Wi-Fi that does not exist, for a machine in QEMU (usb_redir.omg):
+#
+#     usb_wifi SOCKET PORT [OPTION...]
+#
+# It has the registers of a MediaTek MT7601U as far as drivers use them, and Linux's own
+# driver takes it for one. Its radio is a TCP port of this computer: whoever connects to it is
+# within reach. An access point is one of those, see wifi_air.omg. Options:
+#
+#     lose=N       N of 100 frames get lost, in each direction
+#     signal=N     how strong it hears the others, in dBm, whatever they say
+#     quiet        say nothing about frames
+#
+# A real one is pickier than this. But it complains (a line with "complaint:") when a driver
+# does what a real one would not survive, and a test looks for those.
+
+import "usb_redir.omg" as redir
+import "wifi_air.omg" as wifi
+
+# --- the chip ---
+
+# Endpoints, in the order in which a real one names them.
+alloc HEARS := 0x84
+alloc ANSWERS := 0x85
+alloc ORDERS := 8
+
+# Its requests.
+alloc MODE := 1
+alloc WRITE := 2
+alloc WRITE_MANY := 6
+alloc READ_MANY := 7
+alloc WRITE_LOAD := 0x42            # the two that say where a piece of the firmware goes:
+alloc WRITE_CFG := 0x46             # Linux and OpenBSD do not agree on the number
+alloc READ_CFG := 0x47
+
+# Registers that do something.
+alloc VERSION := 0x0000
+alloc CLOCKS := 0x0020
+alloc EFUSE := 0x0024
+alloc POWER := 0x0080
+alloc DMA := 0x0208
+alloc LOAD_AT := 0x0230
+alloc LOAD_SIZE := 0x0234
+alloc USB_DMA := 0x0238
+alloc RF := 0x0500
+alloc RUNS := 0x0730
+alloc LOADED := 0x0734
+alloc MAC_VERSION := 0x1000
+alloc MAC_CONTROL := 0x1004
+alloc MAC_ADDRESS := 0x1008
+alloc BBP := 0x101C
+alloc TSF := 0x111C
+alloc FILTER := 0x1400
+alloc COUNTS := 0x1700
+alloc PLACES := 0x1800              # addresses of others, their keys, the numbers of frames
+alloc KEYS := 0x8000                # with those keys, and what kind they are
+alloc NUMBERS := 0xA000
+alloc ABOUT := 0xA800
+alloc SHARED := 0xAC00              # four keys for everybody, and their kinds
+alloc SHARED_KINDS := 0xB000
+alloc SENT := 0x1718
+
+proc hex(b) { return bytes_to_string(to_bytes([ascii("0123456789abcdef"[(b[i // 2] >> (i % 2 == 0 ? 4 : 0)) & 15]) for i in 0..length(b) * 2])) }
+
+class Adapter extends redir.Device {
+    alloc numbers := [0x148F, 0x7601]
+    alloc texts := ["OMG", "Not a real MT7601U", "1"]
+
+    alloc air := none
+    alloc lose := 0
+    alloc signal := none
+    alloc quiet := false
+
+    alloc regs := bytes_repeat(0, 65536)
+    alloc load := {}                    # the registers that are only for loading firmware
+    alloc bbp := bytes_repeat(0, 256)
+    alloc rf := bytes_repeat(0, 1024)
+    alloc rom := none
+    alloc firmware := 0                 # how many bytes of it have come,
+    alloc sum := 0                      # and something that tells whether they are the right ones
+    alloc runs_at := 0
+    alloc heard := []                   # what the radio has heard and QEMU has not asked for yet
+    alloc reports := []                 # what became of frames
+    alloc on_the_way := {}              # number: a frame that waits for its answers
+    alloc next := 1
+    alloc complaints := 0
+    alloc sent := 0
+    alloc got := 0
+    alloc sequence := 0
+    alloc keys := {}
+
+    proc init(air, options) {
+        self.air := air
+        for o in options {
+            if str_find(o, "lose=") == 0 { self.lose := int(o[5:]) }
+            elif str_find(o, "signal=") == 0 { self.signal := int(o[7:]) }
+            elif o == "quiet" { self.quiet := true }
+            else { panic("no option " + o) }
+        }
+        alloc ends := to_bytes([])
+        for e in [0x84, 0x85, 8, 4, 5, 6, 7, 9] { ends := ends + redir.bulk(e, 512) }
+        self.configs := [redir.configuration(1, redir.interface(0, 0, 8, 255, 255, 255) + ends)]
+        self.rom := self.burned()
+        self.put(VERSION, 0x76010500)
+        self.put(MAC_VERSION, 0x76010500)
+        self.put(CLOCKS, 0x00C00000)
+        self.put(EFUSE, 0x80000000)
+        self.put(0x13B0, 0x2F2F0000)            # how much power there may be
+        self.bbp[0] := 0x76
+        self.bbp[21] := 0
+        self.bbp[49] := 0x19
+        self.bbp[66] := 0x14
+        self.bbp[159] := 0x0C                   # "the direct current is measured"
+        self.rf[4] := 0x30
+        self.others := air.handles()
+        return none
+    }
+
+    # What was burned into it when it was made: 512 bytes, 0xFF where nothing is.
+    proc burned() {
+        alloc r := bytes_repeat(255, 512)
+        alloc parts := [
+            [0x00, [0x01, 0x76, 0x00, 0x0D]],
+            [0x04, [0x02, 0x0A, 0x0B, 0x76, 0x01, 0x01]],     # its address
+            [0x34, [0x11, 0x20, 0x00, 0x00]],                 # one antenna, no control of its power
+            [0x39, [0x01]],                                   # channels 1 to 13
+            [0x3A, [0x40]],
+            [0x42, [0x11, 0x00]],
+            [0x44, [0x00, 0x00, 0x00, 0x00]],
+            [0x50, [0x00]],
+            [0x52, [0x10 for i in 0..14]],
+            [0xD0, [0x20, 0x19]],
+            [0xDB, [0x00]],
+            [0xDE, [i % 2 == 0 ? 0x02 : 0x01 for i in 0..18]],
+        ]
+        for p in parts {
+            for i, v in p[1] { r[p[0] + i] := v }
+        }
+        return r
+    }
+
+    proc complain(what) {
+        self.complaints += 1
+        emit "complaint: " + what
+        return none
+    }
+
+    proc get(at) { return redir.from_little(self.regs, at, 4) }
+
+    proc put(at, v) {
+        for i in 0..4 { self.regs[at + i] := v >> (8 * i) & 255 }
+        return none
+    }
+
+    proc works() { return self.get(POWER) & 3 == 3 }
+
+    # MHz in the middle of the channel: 40 MHz times the number that the loop divides by.
+    proc mhz() {
+        alloc v := self.rf[17] | (self.rf[18] << 8) | (self.rf[19] << 16)
+        return (30 * (self.rf[20] * 262144 + v) + 131072) // 262144 - 60
+    }
+
+    # Whether a channel of 20 MHz is inside of what it listens to.
+    proc hears(mhz) {
+        alloc wide := self.bbp[4] & 0x18 == 0x10
+        alloc off := mhz - self.mhz()
+        return wide ? off == 10 or off == -10 : off == 0
+    }
+
+    # --- registers ---
+
+    proc asked(kind, request, value, index, len, data) {
+        if kind & 0x60 != 0x40 { return none }
+        if request == MODE {
+            if value == 1 { self.runs_at := 0 }
+            if value == 0x12 { self.start(data) }
+            return to_bytes([])
+        }
+        if request == WRITE {
+            self.regs[index] := value & 255
+            self.regs[index + 1] := value >> 8
+            # The upper half comes last and starts what there is to start.
+            if index & 2 != 0 { self.written(index & ~3) }
+            return to_bytes([])
+        }
+        if request == WRITE_MANY {
+            for i, v in data { self.regs[index + i] := v }
+            for i in 0..length(data) // 4 { self.written(index + 4 * i) }
+            return to_bytes([])
+        }
+        if request == READ_MANY {
+            alloc out := to_bytes([])
+            loop length(out) < len { out := out + redir.little(self.read(index + length(out)), 4) }
+            return out
+        }
+        if request == WRITE_LOAD or request == WRITE_CFG {
+            alloc at := index & ~3
+            alloc old := has_key(self.load, at) ? self.load[at] : 0
+            self.load[at] := index & 2 != 0 ? (old & 0xFFFF) | (value << 16) : (old & 0xFFFF0000) | value
+            return to_bytes([])
+        }
+        if request == READ_CFG {
+            if index == LOAD_AT { return redir.little(self.running() ? 1 : 0, 4) }
+            return redir.little(has_key(self.load, index) ? self.load[index] : 0, 4)
+        }
+        self.complain("no request " + request)
+        return none
+    }
+
+    proc running() { return self.runs_at > 0 and time_ms() >= self.runs_at }
+
+    proc read(at) {
+        if at == RUNS { return self.running() ? 1 : 0 }
+        if at == SENT {
+            if length(self.reports) == 0 { return 0 }
+            return list_pop(self.reports, 0)
+        }
+        if at == TSF { return time_ms() * 1000 & 0xFFFFFFFF }
+        if at == TSF + 4 { return (time_ms() * 1000) >> 32 }
+        alloc v := self.get(at)
+        if at >= COUNTS and at < SENT { self.put(at, 0) }
+        return v
+    }
+
+    proc written(at) {
+        alloc v := self.get(at)
+        if at == EFUSE and v & 0x40000000 != 0 {
+            alloc from := (v >> 16) & 0x3F0
+            alloc block := bytes_repeat(255, 16)
+            if v & 0xC0 == 0x40 {
+                # How it is really kept: only the part that says how much is free matters.
+                block := bytes_repeat(from >= 0x1E0 ? 0 : 255, 16)
+                if from == 0x1E0 { for i in 0..12 { block[i] := 1 } }
+            } elif from < 512 { block := self.rom[from:from + 16] }
+            bytes_copy(block, 0, self.regs, EFUSE + 4, 16)
+            alloc empty := v & 0xC0 == 0 and block == bytes_repeat(255, 16)
+            self.put(at, (v & 0xBFFFFFC0) | (empty ? 0x3F : 0))
+        } elif at == BBP and v & 0x20000 != 0 {
+            if not self.works() { return self.complain("the baseband is used without power") }
+            alloc which := v >> 8 & 255
+            if v & 0x10000 != 0 { v := (v & ~255) | self.get_bbp(which) } else { self.set_bbp(which, v & 255) }
+            self.put(at, v & ~0x20000)
+        } elif at == RF and v & 0x80000000 != 0 {
+            if not self.works() { return self.complain("the radio is used without power") }
+            alloc which := (v >> 14 & 15) * 64 + (v >> 8 & 63)
+            if v & 0x40000000 != 0 { self.rf[which] := v & 255 } else { v := (v & ~255) | self.rf[which] }
+            self.put(at, v & 0x7FFFFFFF)
+        } elif at == USB_DMA { self.put(at, v & 0x3FFFFFFF) }
+        elif at == DMA { self.put(at, v & ~0x0A) }
+        elif at == VERSION or at == MAC_VERSION { self.put(at, 0x76010500) }
+        elif at == POWER { self.put(CLOCKS, 0x00C00000) }
+        return none
+    }
+
+    # Register 49 is what was measured: how warm it is, or how strong its own signal.
+    proc get_bbp(which) {
+        if which == 49 and self.bbp[47] & 15 != 4 { return self.bbp[244] == 0x31 ? 0x40 : 0x10 }
+        return self.bbp[which]
+    }
+
+    proc set_bbp(which, v) {
+        if which == 0 or which == 159 or which == 49 { return none }
+        # A measurement that somebody starts is done at once.
+        self.bbp[which] := which == 47 ? v & ~0x10 : v
+        return none
+    }
+
+    # --- its processor ---
+
+    proc start(first) {
+        if length(first) != 64 { return self.complain("the firmware begins with " + length(first) + " bytes") }
+        if self.firmware == 0 { return self.complain("there is no firmware to start") }
+        for b in first { self.sum := (self.sum * 31 + b) & 0xFFFFFFFF }
+        self.runs_at := time_ms() + 30
+        emit "firmware: " + (self.firmware + 64) + " bytes, sum " + self.sum
+        return none
+    }
+
+    proc piece(b) {
+        alloc n := redir.from_little(b, 0, 2)
+        alloc want := has_key(self.load, LOAD_SIZE) ? self.load[LOAD_SIZE] >> 16 : 0
+        if want != (n + 3) // 4 * 4 { self.complain("a piece of " + n + " bytes is announced as " + want) }
+        if length(b) < 4 + n { return self.complain("a piece of the firmware is too short") }
+        if self.runs_at > 0 { return self.complain("firmware for a processor that runs") }
+        if not has_key(self.load, LOAD_AT) or self.load[LOAD_AT] == 64 {
+            self.firmware := 0
+            self.sum := 0
+        }
+        for v in b[4:4 + n] { self.sum := (self.sum * 31 + v) & 0xFFFFFFFF }
+        self.firmware += n
+        self.put(LOADED, self.get(LOADED) | 0x80000000)
+        return none
+    }
+
+    proc order(b) {
+        if length(b) < 8 { return self.complain("an order of " + length(b) + " bytes") }
+        alloc about := redir.from_little(b, 2, 2)
+        if about >> 11 & 7 != 2 { return self.complain("an order for port " + (about >> 11 & 7)) }
+        if about >> 14 == 0 { return self.piece(b) }
+        if not self.running() { return self.complain("an order without firmware") }
+        alloc n := redir.from_little(b, 0, 2)
+        alloc what := about >> 4 & 127
+        if n % 4 != 0 or length(b) < n + 4 { return self.complain("an order of a strange length") }
+        alloc words := [redir.from_little(b, 4 + 4 * i, 4) for i in 0..n // 4]
+        if what == 12 {
+            for i in 0..length(words) // 2 { self.write_for(words[2 * i], words[2 * i + 1]) }
+        } elif what == 8 {
+            for i in 1..length(words) { self.write_for(words[0] + 4 * (i - 1), words[i]) }
+        }
+        if about & 15 != 0 {
+            if has_key(self.has, ANSWERS) and length(self.has[ANSWERS]) > 8 { list_pop(self.has[ANSWERS], 0) }
+            self.say(ANSWERS, redir.little(8, 2) + redir.little(about & 15, 2) + bytes_repeat(0, 12))
+        }
+        return none
+    }
+
+    # A register, as its processor counts them.
+    proc write_for(at, v) {
+        if at >> 28 == 4 { return self.set_bbp(at & 255, v & 255) }
+        if at >> 28 == 8 {
+            self.rf[(at >> 16 & 15) * 64 + (at & 63)] := v & 255
+            return none
+        }
+        if at < 0x410000 or at > 0x41FFFC { return self.complain("a register at " + at) }
+        self.put(at - 0x410000, v)
+        return self.written(at - 0x410000)
+    }
+
+    # --- frames that go out ---
+
+    proc told(address, b) {
+        if address == ORDERS {
+            self.order(b)
+            return redir.OK
+        }
+        alloc at := 0
+        loop at + 8 <= length(b) {
+            alloc n := redir.from_little(b, at, 2)
+            if n == 0 { break }
+            if at + 4 + n > length(b) {
+                self.complain("a frame of " + n + " bytes in " + length(b))
+                break
+            }
+            self.go_out(redir.from_little(b, at + 2, 2), b[at + 4:at + 4 + n])
+            at += 4 + (n + 3) // 4 * 4
+        }
+        if at + 4 > length(b) { self.complain("there are no 4 bytes behind a frame") }
+        return redir.OK
+    }
+
+    proc go_out(about, b) {
+        if about >> 11 != 0 { return self.complain("a frame for port " + (about >> 11)) }
+        if about & 8 == 0 { return self.complain("a frame that is none of 802.11") }
+        if length(b) < 30 { return self.complain("a frame of " + length(b) + " bytes") }
+        alloc rate := redir.from_little(b, 2, 2)
+        alloc ack := b[4]
+        alloc whose := b[5]
+        alloc n := redir.from_little(b, 6, 2) & 0xFFF
+        alloc report := b[7] >> 4
+        alloc f := b[20:]
+        alloc head := wifi.header_length(f)
+        if head == 0 { return self.complain("a frame with no header") }
+        if head % 4 != 0 {
+            if f[head] != 0 or f[head + 1] != 0 { self.complain("no gap behind the header") }
+            f := f[:head] + f[head + 2:]
+        }
+        if n > length(f) or length(f) - n > 3 { self.complain("a frame of " + length(f) + " bytes says it has " + n) }
+        f := f[:n]
+        if self.get(MAC_CONTROL) & 4 == 0 or not self.works() {
+            return self.complain("a frame for a transmitter that is off")
+        }
+        if ack & 2 != 0 and f[0] >> 2 & 3 != 1 {
+            self.sequence := (self.sequence + 1) & 0xFFF
+            f[22] := (f[22] & 15) | (self.sequence << 4 & 0xF0)
+            f[23] := self.sequence >> 4
+        }
+        # Without this bit it takes the key and the next number from its tables, for data that
+        # says it is protected.
+        if about & 0x100 == 0 and f[0] >> 2 & 3 == 2 and f[1] & 0x40 != 0 {
+            alloc k := self.key_of(whose)
+            if k == none { return self.complain("there is no key for frame " + hex(f[:24])) }
+            f := wifi.close(k, f, self.regs[NUMBERS + 8 * whose + 3] >> 6, self.count(whose))
+        }
+        self.sent += 1
+        alloc id := self.next
+        self.next += 1
+        alloc one := {frame: f, wants: ack & 1 != 0, waits: 0, tries: 0, end: 0, mhz: self.middle(), rate: self.rate_of(rate), report: report == 0 ? 0 : 1 | (report << 1) | (ack & 1) << 7 | (whose << 8) | (rate << 16)}
+        if not self.quiet { emit "out " + one.mhz + " " + length(f) + " " + hex(f[:n < 40 ? n : 40]) }
+        self.on_the_way[id] := one
+        return self.try_it(id)
+    }
+
+    # Keys for one other: 32 bytes for each, and the kind of cipher (4 is CCMP).
+    proc key_of(whose) {
+        alloc about := self.get(ABOUT + 4 * whose)
+        if (about >> 1 & 7) | (about >> 7 & 8) != 4 { return none }
+        return self.key_at(KEYS + 32 * whose)
+    }
+
+    # Making the tables of a key takes a while, so they are kept.
+    proc key_at(at) {
+        alloc b := self.regs[at:at + 16]
+        alloc name := hex(b)
+        if not has_key(self.keys, name) { self.keys[name] := wifi.key(b) }
+        return self.keys[name]
+    }
+
+    # The number of the next frame with that key: bytes 0, 1, 4, 5, 6 and 7 of its place.
+    proc count(whose) {
+        alloc at := NUMBERS + 8 * whose
+        alloc v := redir.from_little(self.regs, at, 2) | (redir.from_little(self.regs, at + 4, 4) << 16)
+        alloc then := v + 1
+        for i in 0..2 { self.regs[at + i] := then >> (8 * i) & 255 }
+        for i in 0..4 { self.regs[at + 4 + i] := then >> (8 * i + 16) & 255 }
+        return v
+    }
+
+    # Which of the others has that address.
+    proc place_of(address) {
+        for i in 0..128 { if self.regs[PLACES + 8 * i:PLACES + 8 * i + 6] == address { return i } }
+        return 255
+    }
+
+    # MHz of the channel that it sends on.
+    proc middle() {
+        if self.bbp[4] & 0x18 != 0x10 { return self.mhz() }
+        return self.mhz() + (self.bbp[3] & 0x20 != 0 ? 10 : -10)
+    }
+
+    # Of the 12 rates that every radio for 2.4 GHz has: what comes closest.
+    proc rate_of(rate) {
+        alloc kind := rate >> 14
+        if kind == 0 { return rate & 3 }
+        if kind == 1 { return 4 + (rate & 7) }
+        return 4 + (rate & 7)
+    }
+
+    proc lost() { return self.lose > 0 and random_bytes(1)[0] * 100 < self.lose * 256 }
+
+    proc try_it(id) {
+        alloc one := self.on_the_way[id]
+        loop true {
+            one.tries += 1
+            if self.lost() {
+                if not one.wants or one.tries > 7 { return self.ended(id, not one.wants) }
+                one.frame[1] := one.frame[1] | 8
+                continue
+            }
+            one.waits := self.air.send(id, one.mhz, one.rate, -30, one.frame)
+            if one.waits == 0 or not one.wants { return self.ended(id, not one.wants) }
+            one.end := time_ms() + 300
+            return none
+        }
+    }
+
+    proc ended(id, well) {
+        alloc one := self.on_the_way[id]
+        dict_delete(self.on_the_way, id)
+        if one.report != 0 and length(self.reports) < 16 { append(self.reports, one.report | (well ? 0x20 : 0)) }
+        return none
+    }
+
+    proc answered(id, well) {
+        if not has_key(self.on_the_way, id) { return none }
+        alloc one := self.on_the_way[id]
+        if well { return self.ended(id, true) }
+        one.waits -= 1
+        if one.waits > 0 { return none }
+        if self.lose > 0 and one.tries <= 7 { return self.try_it(id) }
+        return self.ended(id, false)
+    }
+
+    proc tick() {
+        if length(dict_keys(self.on_the_way)) == 0 { return none }
+        alloc now := time_ms()
+        for k in dict_keys(self.on_the_way) {
+            if self.on_the_way[k].end < now { self.ended(int(k), false) }
+        }
+        return none
+    }
+
+    # --- frames that come in ---
+
+    proc other(h) {
+        for m in self.air.take(h) {
+            if m[1] == wifi.ANSWER { self.answered(m[2], m[3][0] == 1) }
+            if m[1] == wifi.FRAME { self.air.say(m[0], wifi.ANSWER, m[2], to_bytes([self.comes_in(m[3]) ? 1 : 0])) }
+        }
+        self.others := self.air.handles()
+        return none
+    }
+
+    # Returns whether it acknowledges the frame.
+    proc comes_in(b) {
+        alloc mhz := redir.from_little(b, 0, 2)
+        alloc f := b[4:]
+        if self.get(MAC_CONTROL) & 8 == 0 or not self.works() or not self.hears(mhz) or length(f) < 16 { return false }
+        if self.lost() { return false }
+        alloc mine := f[4:10] == self.regs[MAC_ADDRESS:MAC_ADDRESS + 6]
+        alloc everybody := f[4] & 1 != 0
+        alloc no := self.get(FILTER)
+        if not mine and not everybody and no & 4 != 0 { return false }
+        if everybody and no & (f[4] == 255 ? 0x40 : 0x20) != 0 { return mine }
+        # Of the control frames only a request for an acknowledgement of a block passes.
+        alloc control := f[0] >> 2 & 3 == 1
+        if control and (f[0] >> 4 != 8 or no & 0x8000 != 0) { return mine }
+        self.got += 1
+        if not self.quiet { emit "in " + mhz + " " + length(f) + " " + hex(f[:length(f) < 40 ? length(f) : 40]) }
+        alloc head := wifi.header_length(f)
+        if head == 0 { return mine }
+        alloc about := (mine ? 0x10 : 0) | (everybody ? (f[4] == 255 ? 0x40 : 0x20) : 0) | (f[0] >> 2 & 3 == 2 ? 2 : 0)
+        alloc place := self.place_of(f[10:16])
+        # Frames with data that it has the key for come out as if there were none.
+        if f[0] >> 2 & 3 == 2 and f[1] & 0x40 != 0 and length(f) > head + 16 {
+            alloc which := f[head + 3] >> 6
+            alloc k := none
+            if everybody {
+                if self.get(SHARED_KINDS) >> (4 * which) & 15 == 4 { k := self.key_at(SHARED + 32 * which) }
+            } elif place < 255 { k := self.key_of(place) }
+            if k != none {
+                alloc clear := wifi.open(k, f)
+                if clear == none { return mine }
+                f := clear[0]
+                about := about | 0x10000
+            }
+        }
+        alloc n := length(f)
+        if head % 4 != 0 {
+            about := about | 0x4000
+            f := f[:head] + to_bytes([0, 0]) + f[head:]
+        }
+        alloc rate := b[2] < 4 ? b[2] : 0x4000 | (b[2] - 4 & 7)
+        alloc strong := self.signal != none ? self.signal : (b[3] > 127 ? b[3] - 256 : b[3])
+        # How strong it is, as this chip says it: what the amplifier did is in it.
+        alloc raw := -strong - 8
+        if raw < 0 { raw := 0 }
+        if raw > 63 { raw := 63 }
+        alloc wi := redir.little(about, 4) + redir.little(place | (n << 16), 4) + (control ? to_bytes([0, 0]) : f[22:24]) + redir.little(rate, 2) + to_bytes([0, 0, 0, 0, 40, raw, raw, 0]) + bytes_repeat(0, 8)
+        alloc all := wi + f
+        loop length(all) % 4 != 0 { append(all, 0) }
+        append(self.heard, redir.little(length(all), 4) + all + redir.little(length(all), 2) + redir.little(8, 2))
+        if length(self.heard) > 512 { list_pop(self.heard, 0) }
+        self.give(HEARS)
+        return mine
+    }
+
+    # As many frames in one transfer as there are and fit.
+    proc give(address) {
+        if address == HEARS and has_key(self.waits, address) and length(self.waits[address]) > 0 and length(self.heard) > 0 {
+            if not has_key(self.has, address) { self.has[address] := [] }
+            if length(self.has[address]) == 0 {
+                alloc all := to_bytes([])
+                alloc most := self.waits[address][0][1]
+                loop length(self.heard) > 0 and length(all) + length(self.heard[0]) <= most and length(all) < 16384 {
+                    all := all + list_pop(self.heard, 0)
+                }
+                if length(all) > 0 { append(self.has[address], all) } else { list_pop(self.heard, 0) }
+            }
+        }
+        return super.give(address)
+    }
+
+    proc changed() {
+        self.heard := []
+        return none
+    }
+}
+
+proc main() {
+    if length(args) < 3 {
+        emit "usage: usb_wifi SOCKET PORT [lose=N] [signal=N] [quiet]"
+        exit(2)
+    }
+    alloc air := wifi.Air(int(args[2]))
+    alloc one := Adapter(air, args[3:])
+    emit "the air is at " + tcp_local(air.listener)
+    one.run(args[1])
+    emit "pulled out: " + one.sent + " frames sent, " + one.got + " heard, " + one.complaints + " complaints"
+}
+
+main()

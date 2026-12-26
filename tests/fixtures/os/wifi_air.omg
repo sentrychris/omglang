@@ -1,0 +1,187 @@
+;;;omg
+# What the programs in tests that do Wi-Fi have in common: the air between them, the headers of
+# 802.11, and the cipher of WPA2 (CCMP). None of it is shared with OMG OS, on purpose: the same
+# mistake on both sides would not be seen.
+
+import "../../../tools/lib/aes.omg" as aes
+
+proc little(v, n) { return to_bytes([(v >> (8 * i)) & 255 for i in 0..n]) }
+
+proc from_little(b, at, n) {
+    alloc v := 0
+    for i in 0..n { v := v | (b[at + i] << (8 * i)) }
+    return v
+}
+
+# --- the air ---
+#
+# Messages in both directions: how long the rest is (4 bytes, the lowest first), the kind (1),
+# a number (4), and
+#
+#     kind 1, a frame:    MHz (2), rate (1), how strong in dBm (1), the 802.11 frame without its
+#                         checksum
+#     kind 2, an answer:  1 when the frame with this number was for somebody there and is
+#                         acknowledged, otherwise 0 (1 byte)
+#
+# Every frame gets an answer, also one for everybody.
+
+alloc FRAME := 1
+alloc ANSWER := 2
+
+class Air {
+    alloc listener := none
+    alloc there := {}               # handle: [handle, what has come and is no whole message yet]
+
+    proc init(port) {
+        self.listener := tcp_listen("127.0.0.1", port)
+        tcp_nonblocking(self.listener, true)
+    }
+
+    proc handles() { return [self.listener] + [self.there[k][0] for k in dict_keys(self.there)] }
+
+    proc gone(h) {
+        dict_delete(self.there, h)
+        tcp_close(h)
+        return none
+    }
+
+    proc say(h, kind, id, body) {
+        alloc b := little(5 + length(body), 4) + to_bytes([kind]) + little(id, 4) + body
+        alloc at := 0
+        try {
+            loop at < length(b) { at += tcp_write(h, b, at) }
+        } except e { self.gone(h) }
+        return none
+    }
+
+    # To everybody. Returns how many there are.
+    proc send(id, mhz, rate, signal, frame) {
+        alloc body := little(mhz, 2) + to_bytes([rate, signal & 255]) + frame
+        for k in dict_keys(self.there) { self.say(self.there[k][0], FRAME, id, body) }
+        return length(dict_keys(self.there))
+    }
+
+    # Something to read at `h`: the messages that are whole, each [h, kind, id, body].
+    proc take(h) {
+        if h == self.listener {
+            alloc more := tcp_accept(h)
+            self.there[more] := [more, to_bytes([])]
+            return []
+        }
+        if not has_key(self.there, h) { return [] }
+        alloc more := to_bytes([])
+        try { more := tcp_read(h, 65536) } except e { more := to_bytes([]) }
+        if length(more) == 0 {
+            self.gone(h)
+            return []
+        }
+        alloc b := self.there[h][1] + more
+        alloc at := 0
+        alloc out := []
+        loop at + 4 <= length(b) {
+            alloc n := from_little(b, at, 4)
+            if at + 4 + n > length(b) { break }
+            append(out, [h, b[at + 4], from_little(b, at + 5, 4), b[at + 9:at + 4 + n]])
+            at += 4 + n
+        }
+        self.there[h][1] := b[at:]
+        return out
+    }
+}
+
+# --- frames ---
+
+# How long the header of a frame is, or 0 for one that has no such header.
+proc header_length(f) {
+    if length(f) < 10 { return 0 }
+    alloc kind := f[0] >> 2 & 3
+    if kind == 1 { return f[0] >> 4 == 12 or f[0] >> 4 == 13 ? 10 : 16 }
+    alloc n := 24
+    if kind == 2 {
+        if f[1] & 3 == 3 { n += 6 }
+        if f[0] & 0x80 != 0 { n += 2 }
+        if f[0] & 0x80 != 0 and f[1] & 0x80 != 0 { n += 4 }
+    } elif kind == 0 and f[1] & 0x80 != 0 { n += 4 }
+    return n > length(f) ? 0 : n
+}
+
+# --- CCMP ---
+
+# The start of the nonce, and what of the header is protected.
+proc _ccm_start(f, head, pn, n) {
+    alloc four := f[1] & 3 == 3
+    alloc data := f[0] >> 2 & 3 == 2
+    alloc qos := data and f[0] & 0x80 != 0
+    alloc at := four ? 30 : 24
+    alloc tid := qos ? f[at] & 15 : 0
+    alloc nonce := to_bytes([data ? tid : 0x10]) + f[10:16] + pn
+    alloc about := to_bytes([data ? f[0] & 0x8F : f[0], (f[1] & (qos ? 0x47 : 0xC7)) | 0x40]) + f[4:22] + to_bytes([f[22] & 15, 0])
+    if four { about := about + f[24:30] }
+    if qos { about := about + to_bytes([tid, 0]) }
+    alloc first := to_bytes([0x59]) + nonce + to_bytes([n >> 8, n & 255])
+    alloc second := to_bytes([length(about) >> 8, length(about) & 255]) + about
+    loop length(second) % 16 != 0 { append(second, 0) }
+    return [nonce, first + second]
+}
+
+proc _mix(k, sum, b, at) {
+    alloc w := [from_little(b, at + 4 * i, 4) for i in 0..4]
+    aes.block(k.there, sum[0] ^ w[0], sum[1] ^ w[1], sum[2] ^ w[2], sum[3] ^ w[3], true, sum)
+    return none
+}
+
+proc _stream(k, nonce, count, out) {
+    alloc b := to_bytes([1]) + nonce + to_bytes([count >> 8, count & 255])
+    aes.block(k.there, from_little(b, 0, 4), from_little(b, 4, 4), from_little(b, 8, 4), from_little(b, 12, 4), true, out)
+    return none
+}
+
+# `text` there or back, and the eight bytes that prove it.
+proc _ccm(k, start, nonce, text, there) {
+    alloc sum := [0, 0, 0, 0]
+    for i in 0..length(start) // 16 { _mix(k, sum, start, 16 * i) }
+    alloc out := bytes_repeat(0, length(text))
+    alloc pad := [0, 0, 0, 0]
+    alloc block := bytes_repeat(0, 16)
+    for i in 0..(length(text) + 15) // 16 {
+        _stream(k, nonce, i + 1, pad)
+        alloc at := 16 * i
+        alloc n := length(text) - at < 16 ? length(text) - at : 16
+        for j in 0..n { out[at + j] := text[at + j] ^ (pad[j >> 2] >> (8 * (j & 3)) & 255) }
+        for j in 0..16 { block[j] := j < n ? (there ? text[at + j] : out[at + j]) : 0 }
+        _mix(k, sum, block, 0)
+    }
+    _stream(k, nonce, 0, pad)
+    return [out, little(sum[0] ^ pad[0], 4) + little(sum[1] ^ pad[1], 4)]
+}
+
+# A frame that nobody else can read. `number` never comes twice with one key.
+proc close(k, f, which, number) {
+    alloc head := header_length(f)
+    alloc text := f[head:]
+    alloc pn := to_bytes([number >> (8 * (5 - i)) & 255 for i in 0..6])
+    alloc [nonce, start] := _ccm_start(f, head, pn, length(text))
+    alloc [body, proof] := _ccm(k, start, nonce, text, true)
+    alloc h := f[:head]
+    h[1] := h[1] | 0x40
+    return h + to_bytes([pn[5], pn[4], 0, 0x20 | (which << 6), pn[3], pn[2], pn[1], pn[0]]) + body + proof
+}
+
+# And read again: [frame, number], or none when it is not what the other one has sent.
+proc open(k, f) {
+    alloc head := header_length(f)
+    if length(f) < head + 16 { return none }
+    alloc p := f[head:head + 8]
+    alloc pn := to_bytes([p[7], p[6], p[5], p[4], p[1], p[0]])
+    alloc text := f[head + 8:length(f) - 8]
+    alloc [nonce, start] := _ccm_start(f, head, pn, length(text))
+    alloc [body, proof] := _ccm(k, start, nonce, text, false)
+    if proof != f[length(f) - 8:] { return none }
+    alloc h := f[:head]
+    h[1] := h[1] & ~0x40
+    alloc number := 0
+    for b in pn { number := (number << 8) | b }
+    return [h + body, number]
+}
+
+proc key(b) { return aes.key(b, 0, 16) }
