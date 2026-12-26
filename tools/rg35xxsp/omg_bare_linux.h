@@ -255,7 +255,7 @@ static void bare_open_mixer(void) {
     on += bare_set_control("Line Out Source Playback Route", 0);
     on += bare_set_control("Speaker Switch", 100);
     bare_say("sound controls set: %d of 4", on);
-    bare_volume(0);
+    bare_volume(bare_snd.volume);
 }
 
 static void bare_hw_any(struct snd_pcm_hw_params *p) {

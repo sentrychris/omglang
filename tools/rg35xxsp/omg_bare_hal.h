@@ -248,6 +248,7 @@ static struct {
     struct { int down; const char *name; } q[BARE_QUEUE];
     int head, len;
     int menu, start, escape, lid, lid_due;
+    int used;               /* another button was pressed while MENU was held */
     int64_t opened;         /* when, in us */
 } bare_in;
 
@@ -305,16 +306,44 @@ static void bare_push(int down, const char *name) {
     bare_in.q[at].name = name;
 }
 
-static void bare_volume(int step) {
-    bare_snd.volume += step;
-    if (bare_snd.volume < 0) bare_snd.volume = 0;
-    if (bare_snd.volume > 10) bare_snd.volume = 10;
+/* How loud and how bright it is goes to the program as a key, "volume7" or "light8": it
+ * shows that, and keeps it for the next start. */
+static void bare_tell(const char *what, int step) {
+    static char names[2][11][12];
+    char *name = names[what[0] == 'l'][step];
+    snprintf(name, sizeof names[0][0], "%s%d", what, step);
+    bare_push(1, name);
+    bare_push(0, name);
+}
+
+static int bare_between(int v, int least, int most) { return v < least ? least : v > most ? most : v; }
+
+static void bare_volume(int to) {
+    bare_snd.volume = bare_between(to, 0, 10);
     bare_set_volume(bare_snd.volume);
+}
+
+/* Both systems make the light grow as the eye sees it, so these are nearly even. */
+static int bare_light_step = 8;
+
+static void bare_set_light(int to) {
+    static const unsigned char percent[11] = { 10, 10, 19, 28, 37, 46, 55, 65, 75, 87, 100 };
+    bare_light_step = bare_between(to, 1, 10);
+    bare_brightness(percent[bare_light_step]);
 }
 
 static void bare_key(int code, int down) {
     if (code == KEY_VOLUMEUP || code == KEY_VOLUMEDOWN) {
-        if (down) bare_volume(code == KEY_VOLUMEUP ? 1 : -1);
+        int step = code == KEY_VOLUMEUP ? 1 : -1;
+        if (!down) return;
+        if (bare_in.menu) {
+            bare_in.used = 1;
+            bare_set_light(bare_light_step + step);
+            bare_tell("light", bare_light_step);
+        } else {
+            bare_volume(bare_snd.volume + step);
+            bare_tell("volume", bare_snd.volume);
+        }
         return;
     }
     if (code == KEY_POWER) {            /* save the game, back to the list, switch off */
@@ -325,9 +354,13 @@ static void bare_key(int code, int down) {
     }
     const char *name = bare_button(code);
     if (!name) return;
-    if (code == BTN_MODE) bare_in.menu = down;
     if (code == BTN_START) bare_in.start = down;
+    if (code == BTN_MODE) {
+        bare_in.menu = down;
+        if (down) bare_in.used = 0;
+    }
     if (down && bare_in.menu && bare_in.start && (code == BTN_MODE || code == BTN_START)) {
+        bare_in.used = 1;
         if (!bare_in.escape) { bare_in.escape = 1; bare_push(1, "escape"); }
         return;
     }
@@ -335,6 +368,9 @@ static void bare_key(int code, int down) {
         bare_in.escape = 0;
         bare_push(0, "escape");
     }
+    /* MENU counts when it is let go, and nothing else was pressed with it. */
+    if (code == BTN_MODE && (down || bare_in.used)) return;
+    if (code == BTN_MODE) bare_push(1, name);
     bare_push(down, name);
 }
 
@@ -485,11 +521,18 @@ static Value omg_builtin_window_close(Value win) {
     return omg_none();
 }
 
-/* "OMG_HUD:fps|message" is written over the game; other titles go nowhere. */
+/* "OMG_HUD:fps|message" is written over the game, "OMG_SET:volume 7" and "OMG_SET:light 8"
+ * are what the player chose the last time; other titles go nowhere. */
 static Value omg_builtin_window_title(Value win, Value title) {
     bare_check_win(win, "window_title()");
     if (title.tag != OMG_STR) omg_panic("TypeError", "window_title() expects (window, title: str)");
     const char *s = omg_str_data(title);
+    if (omg_str_len(title) > 8 && memcmp(s, "OMG_SET:", 8) == 0) {
+        int to;
+        if (sscanf(s + 8, "volume %d", &to) == 1) bare_volume(to);
+        if (sscanf(s + 8, "light %d", &to) == 1) bare_set_light(to);
+        return omg_none();
+    }
     if (omg_str_len(title) < 8 || memcmp(s, "OMG_HUD:", 8) != 0) return omg_none();
     s += 8;
     const char *bar = strchr(s, '|');
