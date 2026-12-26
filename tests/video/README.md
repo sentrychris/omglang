@@ -68,6 +68,38 @@ same as a border for "less than nothing"), and some are in what x264 never write
 The same can be done after a large change of the decoder: make many clips, compare all
 of them, and see which mistakes nobody would notice.
 
+## VP8
+
+`vp8/` has 27 tiny films, 1 to 40 pixels wide and high, and `sums.txt` the Adler-32 of
+each of their pictures. `vp8_test.omg` decodes them, then once more without the
+pictures that no other one needs, and then with some bytes changed: whatever comes out
+of those has to be the same the second time, with other films in between.
+
+They are made at random. `vp8/make.py FOLDER SEED FILMS [LARGEST SIDE]` chooses all
+that stands in the head of a picture, and lets the macroblocks be random bytes, which
+always mean something. So these films have what encoders do not write. To compare a
+thousand others after a change of the decoder:
+
+```sh
+python3 tests/video/vp8/make.py many 1 1000
+bin/omg --build tests/video/vp8_test.omg vp8_test
+python3 tests/video/vp8/sums.py libvpx many/*.ivf > many/sums.txt
+./vp8_test many
+./vp8_test tests/video/vp8 --broken 1 10000          # and damaged ones
+```
+
+Two kinds of difference are not mistakes of ours. Films with large steps have numbers
+that do not fit into 16 bits, about one film in twenty; every decoder makes something else
+of those. And in films of kind 3 (the fourth, with chroma only by whole samples)
+libvpx leaves out the chroma of some macroblocks that lie just outside of the picture:
+one film in 25 of this kind.
+ffmpeg differs from libvpx, and so from ours, where a step or a level of smoothing is
+out of range before the last thing is added to it.
+
+The 27 were chosen from 600 as [the clips of H.264](#clips-at-random) were: 1,500 small
+mistakes in the decoder, one at a time. 1,314 of them changed something in some film,
+and all of those are noticed by the 27. The bytes that nothing reads were cut off.
+
 ## Matroska files at random
 
 `mkv/make.py FOLDER FROM TO` writes Matroska files that use what the format allows, and

@@ -30,6 +30,7 @@ five that give it sound, then the video tools built on them.
 - [Reading an MP4 file](#reading-an-mp4-file)
 - [Films of any kind](#films-of-any-kind)
 - [Decoding H.264](#decoding-h264)
+- [Decoding VP8](#decoding-vp8)
 - [Colours](#colours)
 - [Decoding AAC](#decoding-aac)
 - [How fast it is](#how-fast-it-is)
@@ -480,9 +481,23 @@ loop true {
 f.close()
 ```
 
+`decoder.omg` has the decoders for the pictures, all used in the same way:
+
+```omg
+import "decoder.omg" as decoder
+
+alloc track := film.choose(f, "video", decoder.can)
+alloc d := decoder.of(track)
+f.want([track.id])
+alloc pic := d.give(f.next().data)  # {y, u, v}, or false: there is none to show
+emit d.info()                       # its size, and what its numbers mean
+d.release(pic)
+d.close()
+```
+
 | File | What it does |
 | ---- | ------------ |
-| `film.omg` | the above. Its first lines list what a track and a packet hold |
+| `film.omg` | the first of the two. Its first lines list what a track and a packet hold |
 | `mkv.omg` | Matroska and WebM: a tree of elements, in which the packets of all tracks lie one after the other. It is read from front to back, and a jump uses the list of places that most files have |
 | `words.omg` | subtitles: SubRip, WebVTT, SubStation, and those of MP4 files; from a file or a track |
 | [`tools/audio/packets.omg`](../tools/audio/README.md) | the sound of a track: AAC, MP3, Opus, Vorbis, FLAC, Apple Lossless, AC-3 and E-AC-3, and samples that are not packed |
@@ -599,6 +614,41 @@ not, `t.gone` says so, and the film player goes on with one process. Pictures on
 faster when several are given out before the first is waited for; `t.deep` says how
 many. Windows has no `fork`; there a film is decoded by one.
 
+## Decoding VP8
+
+`tools/video/vp8.omg` decodes VP8, which WebM films had before VP9. A picture that
+needs no others is the same as a WebP picture, so that half of it is shared with the
+[drawing library](../tools/draw/README.md): `tools/draw/vp8.omg`.
+
+```omg
+import "vp8.omg" as vp8
+
+alloc s := vp8.Stream()
+alloc pic := s.decode(packet)       # {y, u, v}, or false when it is not to be shown
+emit s.info()                       # as h264.info()
+s.release(pic)                      # its memory can be used again
+emit vp8.droppable(packet)          # no other picture is built from this one
+```
+
+It is smaller than H.264, but made of the same steps: guess a block from what is
+around it or from another picture, add what the guess was wrong by, smooth the edges.
+What is different:
+
+- **One way of writing bits**, an arithmetic coder whose chances stand in the head of
+  each picture. They do not change while the picture is read, so nothing has to be kept
+  up to date, and the numbers of its rows can lie in up to eight streams.
+- **Three pictures to build from**: the last one, a "golden" one and an "alternate"
+  one. Each picture says which of the three it takes the place of. One that
+  is never shown, only built from, is how VP8 does without B pictures.
+- **Vectors in quarters of a pixel**, with a filter of six samples, or of two in the
+  kinds of film that are for slow computers. They may point far outside: there the
+  picture goes on with its last samples.
+
+The standard is RFC 6386. Where it, libvpx and ffmpeg do not agree (what happens to
+steps that are out of range, and to the golden and the alternate picture when they
+change places) it does as libvpx, which nearly all films were made with. Samples whose
+numbers do not fit into 16 bits, which no encoder writes, come out otherwise.
+
 ## Colours
 
 A decoded picture is brightness in one plane and colour in two planes of a quarter
@@ -709,6 +759,17 @@ Ints until one is not; the samples are kept in
 list spends sixteen; eight of them that are read side by side are one load; and a block
 that is taken unchanged from an earlier picture is copied by `bytes_copy`.
 
+VP8, the same two sources at the quality of `ffmpeg -c:v libvpx -crf 23 -b:v 20M`, on
+one processor (the best of three runs):
+
+| Video | Decoding, hard | Decoding, easy | ffmpeg decoding, hard and easy |
+| ----- | -------------- | -------------- | ------------------------------ |
+| 640x360 | 7.4 | 2.4 | 1.7, 0.8 |
+| 1280x720 | 25 | 8.3 | 5.3, 2.7 |
+| 1920x1080 | 49 | 17 | 9.4, 5.4 |
+
+VP8 is decoded by one processor only, so a hard film of 1920x1080 loses pictures.
+
 Sound costs little next to that. A second of stereo at 48000 Hz
 decodes in 22 to 26 ms, so playing it takes a fortieth of one core.
 
@@ -744,6 +805,13 @@ are therefore decoded by code that has not met a stream: weights sent
 for a prediction from two pictures, motion derived per 4x4 block
 (streams that say so in their header), and macroblocks sent as plain
 samples under CABAC.
+
+VP8 is just as exact. The 17 test films of the standard come out as from ffmpeg, and
+so do films made at random that use all of the format, which an encoder does not
+([`tests/video/vp8/make.py`](../tests/video/README.md#vp8)); these are compared with
+libvpx. They found two mistakes that the official films had not shown. 27 tiny ones
+are checked in. Of 1,500 small mistakes put into the decoder, one at a time, 1,314
+changed a picture of some random film, and these 27 notice all of those.
 
 The window is tested on Linux with Xvfb, an X server that draws into
 memory, when it is installed: a program opens a window, draws, polls
@@ -786,7 +854,7 @@ the count) but not heard.
 - **Speed for large pictures.** See [above](#how-fast-it-is): beyond
   1280x720 `play` shows only a part of the pictures, and gives up the sound when
   they fall too far behind it. OMG Films gets to 1920x1080.
-- **Other codecs** (H.265, VP8, VP9, AV1). `film.open` reads the file and
+- **Other codecs** (H.265, VP9, AV1). `film.open` reads the file and
   names the codec; nothing decodes it.
 - **Other sound.** DTS tracks are named and not played, and `play` knows
   only AAC. Of AAC, the Main, SSR and LTP profiles are refused by name. HE-AAC,
