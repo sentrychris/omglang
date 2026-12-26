@@ -12,6 +12,7 @@
 # length; the ones here are those that must give a typed array back.
 
 import "core.omg" as c
+import "../charsets.omg" as charsets
 
 alloc X := c.exports()
 alloc H := X["H"]
@@ -450,68 +451,100 @@ proc n_encoder(this, args) {
 }
 
 proc n_encode(this, args) {
-    alloc s := ""
-    if type_of(arg(args, 0)) != 0 {
-        s := to_str(args[0])
-    }
-    return bytes_typed(string_bytes(s))
+    return bytes_typed(string_bytes(type_of(arg(args, 0)) == 0 ? "" : to_str(args[0])))
 }
+
+# As much of a text as there is room for: whole characters only.
+proc n_encode_into(this, args) {
+    alloc text := string_bytes(to_str(arg(args, 0)))
+    alloc into := arg(args, 1)
+    if class_of(into) != 19 or H[into][3][3] != 1 {
+        throw_type("Failed to execute 'encodeInto' on 'TextEncoder': parameter 2 is not of type 'Uint8Array'.")
+    }
+    alloc x := H[into][3]
+    alloc b := x[0]
+    alloc at := 0
+    alloc read := 0
+    loop at < length(text) {
+        alloc c := text[at]
+        alloc size := c < 0x80 ? 1 : (c < 0xE0 ? 2 : (c < 0xF0 ? 3 : 4))
+        if at + size > x[2] {
+            break
+        }
+        alloc stop := at + size
+        loop at < stop {
+            b[x[1] + at] := text[at]
+            at += 1
+        }
+        read += size == 4 ? 2 : 1    # counted as other engines store text
+    }
+    alloc out := new_obj(0, I[1])
+    X["put"](out, "read", read * 1.0)
+    X["put"](out, "written", at * 1.0)
+    return out
+}
+
+# A decoder keeps [what charsets.omg knows, name, does it begin anew].
+alloc DECODER := 24
 
 proc n_decoder(this, args) {
     if type_of(new_target()) == 0 {
         throw_type("Constructor TextDecoder requires 'new'")
     }
-    alloc label := "utf-8"
-    if type_of(arg(args, 0)) != 0 {
-        label := to_str(args[0])
+    alloc label := type_of(arg(args, 0)) == 0 ? "utf-8" : to_str(args[0])
+    alloc name := charsets.name_of(label)
+    if name == "" or name == "replacement" {
+        throw_range(f"Failed to construct 'TextDecoder': The encoding label provided ('{label}') is invalid.")
     }
-    alloc h := new_obj(0, get(X["native_fn"](), "prototype"))
-    define_hidden(h, "@@label", label)
+    alloc more := arg(args, 1)
+    alloc asked := proc(key) { return type_of(more) == 2 and more != 0 and to_bool(get(more, key)) }
+    alloc h := new_obj(DECODER, get(X["native_fn"](), "prototype"))
+    H[h][3] := [none, name, asked("fatal"), asked("ignoreBOM")]
     return h
 }
 
-proc n_decoder_encoding(this, args) {
-    alloc l := get(this, "@@label")
-    if type_of(l) != 4 {
-        return U
+proc decoder_of(this) {
+    if class_of(this) != DECODER {
+        throw_type("Illegal invocation")
     }
-    if l == "utf8" or l == "UTF-8" or l == "unicode-1-1-utf-8" {
-        return "utf-8"
-    }
-    return l
+    return H[this][3]
 }
 
-proc latin1(b) {
-    alloc parts := []
-    for v in b {
-        append(parts, chr(v))
+proc n_decoder_encoding(this, args) {
+    alloc name := decoder_of(this)[1]
+    alloc low := []
+    for c in string_bytes(name) {
+        append(low, chr(c >= 65 and c <= 90 ? c + 32 : c))
     }
-    return list_join(parts, "")
+    return list_join(low, "")
 }
+
+proc n_decoder_fatal(this, args) { return decoder_of(this)[2] }
+
+proc n_decoder_mark(this, args) { return decoder_of(this)[3] }
 
 proc n_decode(this, args) {
+    alloc x := decoder_of(this)
     alloc v := arg(args, 0)
-    if type_of(v) == 0 {
-        return ""
-    }
-    alloc b := bytes_of(v)
+    alloc b := type_of(v) == 0 ? to_bytes([]) : bytes_of(v)
     if b == false {
-        throw_type("The argument of decode must be an ArrayBuffer or a view of one")
+        throw_type("Failed to execute 'decode' on 'TextDecoder': parameter 1 is not of type 'ArrayBuffer'.")
     }
-    alloc enc := n_decoder_encoding(this, [])
-    if enc != "utf-8" {
-        return latin1(b)
+    alloc more := arg(args, 1)
+    alloc last := not (type_of(more) == 2 and more != 0 and to_bool(get(more, "stream")))
+    if type_of(x[0]) == 0 {
+        x[0] := charsets.begin(x[1], x[2])
+        x[0].mark := x[3]
     }
-    if length(b) >= 3 and b[0] == 239 and b[1] == 187 and b[2] == 191 {
-        b := b[3:]
+    alloc d := x[0]
+    alloc out := charsets.feed(d, b, last)
+    if last or (d.bad and d.strict) {
+        x[0] := none
     }
-    alloc s := ""
-    try {
-        s := bytes_to_string(b)
-    } except e {
-        s := latin1(b)
+    if d.bad and d.strict {
+        throw_type("Failed to execute 'decode' on 'TextDecoder': The encoded data was not valid.")
     }
-    return s
+    return bytes_to_string(out)
 }
 
 # --- setting up -----------------------------------------------------------------------------
@@ -588,11 +621,16 @@ proc setup() {
 
     alloc ep := new_obj(0, op)
     X["def_ctor"]("TextEncoder", n_encoder, 0, ep)
-    def(ep, "encode", n_encode, 1)
-    define_hidden(ep, "encoding", "utf-8")
+    def(ep, "encode", n_encode, 0)
+    def(ep, "encodeInto", n_encode_into, 2)
+    def_getter(ep, "encoding", proc(this, args) { return "utf-8" })
+    define_hidden(ep, "@@toStringTag", "TextEncoder")
     alloc dp := new_obj(0, op)
     X["def_ctor"]("TextDecoder", n_decoder, 0, dp)
-    def(dp, "decode", n_decode, 1)
+    def(dp, "decode", n_decode, 0)
     def_getter(dp, "encoding", n_decoder_encoding)
+    def_getter(dp, "fatal", n_decoder_fatal)
+    def_getter(dp, "ignoreBOM", n_decoder_mark)
+    define_hidden(dp, "@@toStringTag", "TextDecoder")
     return true
 }

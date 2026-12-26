@@ -53,6 +53,7 @@
 
 import "std/path" as path
 import "util.omg" as u
+import "charsets.omg" as charsets
 import "../lib/utf8.omg" as utf8
 import "../lib/clock.omg" as local
 import "../draw/font.omg" as font
@@ -891,7 +892,10 @@ proc show_document(bytes, charset, address, policy, says, boxes) {
     unstyled := true
     csp.begin(url.parse(address), boxes)
     csp.add(says, false)
-    alloc d := tree.begin(html.to_utf8(bytes, charset), may_script())
+    alloc [name, told] := charsets.of_page(bytes, charset)
+    alloc d := tree.begin(charsets.decoded(name, bytes), may_script())
+    d.charset := name
+    d.told := told
     # with scripts the page is read as far as the first of them, and dom.omg
     # goes on from there
     loop not tree.is_done() {
@@ -963,7 +967,7 @@ proc learn() {
     base_url := url.without_frag(page_url)
     for b in html.find_all(doc, "base", []) {
         if has_key(b.attrs, "href") {
-            alloc bu := url.resolve(base_url, b.attrs["href"])
+            alloc bu := in_page(b.attrs["href"])
             if bu != "" and csp.may_have("base", url.parse(bu), b, false) {
                 base_url := bu
             }
@@ -972,6 +976,9 @@ proc learn() {
     }
     return base_url
 }
+
+# An address as it stands in the page.
+proc in_page(ref) { return url.resolve_in(base_url, ref, doc.charset) }
 
 alloc sheet_count := 0
 
@@ -1045,19 +1052,21 @@ proc sheet_key(where, w) {
 }
 
 # Fetch a style sheet, the sheets it imports first. `w` says how. `layer`
-# is the name of the layer that it belongs into, or false.
-proc load_sheet(address, media, depth, w, layer) {
+# is the name of the layer that it belongs into, or false; `set` the encoding
+# it is in if nobody says otherwise ("" if that is not known).
+proc load_sheet(address, media, depth, w, layer, set) {
     if sheet_count >= 60 or depth > 4 or halt {
         return false
     }
     sheet_count += 1
-    alloc had := have_sheet(address, w)
-    return had != false and add_sheet(had[0], had[1], media, depth, had[2], layer)
+    alloc had := have_sheet(address, w, set)
+    return had != false and add_sheet(had[0], had[1], media, depth, had[2], layer, had[3])
 }
 
-# A sheet as [bytes, where it is from, what others may hear of that], or
-# false. Scripts change pages, and then it is asked for again.
-proc have_sheet(address, w) {
+# A sheet as [bytes in UTF-8, where it is from, what others may hear of that,
+# the encoding it came in], or false. Scripts change pages, and then it is
+# asked for again.
+proc have_sheet(address, w, set) {
     alloc key := sheet_key(address, w)
     if has_key(sheet_cache, key) {
         return sheet_cache[key]
@@ -1073,14 +1082,21 @@ proc have_sheet(address, w) {
     }
     alloc policy := has_key(r.headers, "referrer-policy") ? site.policy(r.headers["referrer-policy"], site.USUAL) : site.USUAL
     # what calls itself something else has come, but does not count
-    sheet_cache[key] := [is_sheet(r) ? r.body : to_bytes([]), r.url, policy]
+    alloc said := has_key(r.headers, "content-type") ? charsets.name_of(charsets.label_in(r.headers["content-type"])) : ""
+    if said == "" {
+        said := charsets.of_sheet(r.body)
+    }
+    if said == "" {
+        said := set
+    }
+    sheet_cache[key] := [is_sheet(r) ? charsets.text_of(r.body, said, "") : to_bytes([]), r.url, policy, said]
     return sheet_cache[key]
 }
 
 # `policy` is what others may hear of the address of the sheet when it asks
 # for more; false for one that stands in the page itself. Gives whether all
 # that it asks for has come.
-proc add_sheet(bytes, address, media, depth, policy, layer) {
+proc add_sheet(bytes, address, media, depth, policy, layer, set) {
     alloc all := true
     for imp in css.imports_of(bytes) {
         if imp[0] == "" {
@@ -1105,7 +1121,7 @@ proc add_sheet(bytes, address, media, depth, policy, layer) {
                 w.source := url.parse(address)
                 w.policy := policy
             }
-            all := load_sheet(where, m, depth + 1, w, into) and all
+            all := load_sheet(where, m, depth + 1, w, into, set) and all
         }
     }
     css.set_base(address)
@@ -1120,6 +1136,7 @@ proc load_styles() {
         css.add_sheet(string_bytes("noscript { display: none !important }"), 0, -1, false)
     }
     sheet_count := 0
+    alloc set := has_key(doc, "told") and doc.told ? doc.charset : ""
     alloc nodes := []
     collect_styles(doc, nodes)
     for node in nodes {
@@ -1140,14 +1157,16 @@ proc load_styles() {
                 # (sheet.insertRule): its rules are the sheet now
                 text := u.join(node.rules, "\n")
             }
-            node.sheet := may_style(node) and add_sheet(string_bytes(text), base_url, media, 0, false, false)
+            node.sheet := may_style(node) and add_sheet(string_bytes(text), base_url, media, 0, false, false, set)
         } else {
-            alloc where := url.resolve(base_url, node.attrs["href"])
+            alloc where := in_page(node.attrs["href"])
+            alloc label := has_key(node.attrs, "charset") ? charsets.name_of(node.attrs["charset"]) : ""
+            alloc its := label == "" ? set : label
             node.sheet := false
             if where != "" and "stylesheet" in u.words(u.lower(node.attrs["rel"])) {
-                node.sheet := load_sheet(where, media, 0, ask_for("style", node), false)
+                node.sheet := load_sheet(where, media, 0, ask_for("style", node), false, its)
             } elif where != "" {
-                node.sheet := have_sheet(where, ask_for("style", node)) != false
+                node.sheet := have_sheet(where, ask_for("style", node), its) != false
             }
         }
     }
@@ -1209,7 +1228,7 @@ proc picture_address(node) {
     if src == "" {
         return ""
     }
-    return url.resolve(base_url, src)
+    return in_page(src)
 }
 
 # Pictures are kept for the site they were fetched for. Another one could
@@ -1478,7 +1497,7 @@ proc import_bookmarks(file) {
         alloc h := file_open(sys.typed(file, sys.typed(current_dir, "/", ""), env_get("HOME") ?? env_get("USERPROFILE") ?? ""), "rb")
         alloc bytes := file_read(h, 50000000)
         file_close(h)
-        alloc links := html.find_all(html.parse(html.to_utf8(bytes, "utf-8")), "a", [])
+        alloc links := html.find_all(html.parse(charsets.decoded("UTF-8", bytes)), "a", [])
         for a in links[:5000] {
             alloc where := has_key(a.attrs, "href") ? url.parse(u.trim(a.attrs["href"])) : false
             if where != false and profile.may_mark(url.to_string(where)) and not profile.is_marked(url.to_string(where)) {
@@ -1565,20 +1584,6 @@ proc about_download(address) {
         }
         return none
     }
-}
-
-proc charset_of(ctype) {
-    alloc low := u.lower(ctype)
-    alloc i := u.find(low, "charset=")
-    if i < 0 {
-        return ""
-    }
-    alloc cs := low[i + 8:]
-    alloc semi := u.find(cs, ";")
-    if semi >= 0 {
-        cs := cs[:semi]
-    }
-    return u.trim(u.replace(u.replace(cs, "\"", ""), "'", ""))
 }
 
 # Load an address and show it. `w` says who asks for it, and how (see
@@ -1677,7 +1682,7 @@ proc load(address, w, how, scroll_to) {
                 charset := ""
                 if has_key(r.headers, "content-type") {
                     alloc ct := r.headers["content-type"]
-                    charset := charset_of(ct)
+                    charset := charsets.label_in(ct)
                     alloc semi := u.find(ct, ";")
                     if semi >= 0 {
                         ct := ct[:semi]
@@ -1693,7 +1698,7 @@ proc load(address, w, how, scroll_to) {
                     charset := "utf-8"
                 } elif kind != "text/html" and kind != "application/xhtml+xml" and kind != "" {
                     if saving.is_shown(kind) or u.starts_with(kind, "text/") {
-                        alloc text := bytes_to_string(html.to_utf8(bytes, charset))
+                        alloc text := bytes_to_string(charsets.text_of(bytes, charset, ""))
                         alloc esc_text := u.replace(net.html_escape(text), ">", "&gt;")
                         bytes := string_bytes(f"<!DOCTYPE html><title>{net.html_escape(final)}</title><pre style=\"white-space:pre-wrap;word-break:break-all\">{esc_text}</pre>")
                         charset := "utf-8"
@@ -1770,7 +1775,7 @@ proc sent_on() {
         if length(target) > 1 and (target[:1] == "'" or target[:1] == "\"") {
             target := target[1:length(target) - 1]
         }
-        return url.resolve(base_url, target)
+        return in_page(target)
     }
     return ""
 }
@@ -2550,14 +2555,15 @@ proc send_form(form, by) {
     if method == "dialog" {
         return end_dialog(form, by)
     }
-    alloc entries := js_on ? js_do(proc() { return dom.entries_for(form, by) }) : forms.entries(doc, form, by)
+    alloc set := forms.charset(form, doc.charset)
+    alloc entries := js_on ? js_do(proc() { return dom.entries_for(form, by, set) }) : forms.entries(doc, form, by, set)
     if entries == false {
         return false
     }
     # a form that does not say where it goes goes to its page, not to what
     # <base> has
     alloc action := u.trim(forms.asked(form, by, "action"))
-    action := action == "" ? url.without_frag(page_url) : url.resolve(base_url, action)
+    action := action == "" ? url.without_frag(page_url) : in_page(action)
     alloc to := url.parse(action)
     if to == false {
         return false
@@ -2576,7 +2582,7 @@ proc send_form(form, by) {
     alloc there := wants_window(form, by == false ? {attrs: {}} : by) and not csp.is_said("form") ? open_window : proc(where, w) { return go(where, w, 0, 0) }
     if method == "post" and to.scheme in ["http", "https"] {
         alloc kind := forms.enctype(form, by)
-        alloc [body, named] := kind == "multipart/form-data" ? forms.multipart(entries) : [string_bytes(kind == "text/plain" ? forms.plain(entries) : forms.encoded(entries)), kind]
+        alloc [body, named] := kind == "multipart/form-data" ? forms.multipart(entries, set) : [kind == "text/plain" ? forms.plain(entries, set) : string_bytes(forms.encoded(entries, set)), kind]
         w.method := "POST"
         w.body := body
         w.headers := [["Content-Type", named]]
@@ -2584,10 +2590,10 @@ proc send_form(form, by) {
         return true
     }
     if method == "get" and to.scheme in ["http", "https", "file"] {
-        to.query := "?" + forms.encoded(entries)
+        to.query := "?" + forms.encoded(entries, set)
         to.frag := ""
     } elif method == "get" {
-        to.path := u.split(to.path, "?")[0] + "?" + forms.encoded(entries)
+        to.path := u.split(to.path, "?")[0] + "?" + forms.encoded(entries, set)
     }
     there(url.to_string(to), w)
     return true
@@ -3185,7 +3191,7 @@ proc under(x, y) {
 
 proc href_of(node) {
     if node != false and node.tag == "a" and has_key(node.attrs, "href") {
-        return url.resolve(base_url, node.attrs["href"])
+        return in_page(node.attrs["href"])
     }
     return ""
 }
