@@ -1,0 +1,133 @@
+# tools/os/kernel/tcp_urgent.omg
+#
+# Urgent data of TCP (raw-mode x86-64). It was meant for telling the other side to stop
+# (telnet, rlogin, FTP), and old programs still use it so.
+#
+# In the stream it is an ordinary byte. A segment only says where it is, and says so
+# until it has been acknowledged. The program that sends calls with MSG_OOB, and its last
+# byte is the urgent one. The one that reads gets a signal (SIGURG) and POLLPRI, and it
+# has three ways to go on: read that one byte with MSG_OOB, read up to the mark where it
+# was (a read stops there, and SIOCATMARK says so) and go on behind it, or have it in its
+# place in the stream (SO_OOBINLINE). There is only one at a time: with a new one the old
+# one becomes ordinary. All of this is as on Linux.
+
+# In TK_URGENT, or 0 when there is none.
+alloc URGENT_HERE       := 0x100           # and the byte
+alloc URGENT_COMES      := 0x200           # we know where it will be
+alloc URGENT_READ       := 0x400
+
+# The number of the byte that a read gets next.
+proc tcp_read_at(sk) {
+    return seq_add(tk(sk, TK_RCV_NXT), 0 - tk(sk, TK_RX_LEN) - (tk(sk, TK_EOF) != 0))
+}
+
+# Whether the urgent byte is the next one, so that it is passed over.
+proc tcp_at_mark(sk) {
+    return tk(sk, TK_URGENT) != 0 and tk(sk, TK_URGENT_SEQ) == tcp_read_at(sk)
+}
+
+# 1 if the first byte that waits is not for an ordinary read.
+proc tcp_hole(sk) {
+    if tk(sk, TK_URGENT) == 0 or (tk(sk, SK_OPTIONS) & SKO_URGENT_IN) != 0 {
+        return 0
+    }
+    return tk(sk, TK_RX_LEN) > 0 and tk(sk, TK_URGENT_SEQ) == tcp_read_at(sk)
+}
+
+# How many bytes there are from `skip` further on to the mark. A read stops there. At the
+# mark itself, or behind it, it is not in the way.
+proc tcp_urgent_after(sk, skip) {
+    if tk(sk, TK_URGENT) == 0 {
+        return TCP_BUF_MOST
+    }
+    alloc n := seq_diff(tk(sk, TK_URGENT_SEQ), seq_add(tcp_read_at(sk), skip))
+    return n > 0 ? n : TCP_BUF_MOST
+}
+
+# Whether a read that has `done` bytes already ends here. With `skip` they are still there.
+proc stream_stops(sk, done, peek) {
+    if tk(sk, TK_URGENT) == 0 or done == 0 {
+        return 0
+    }
+    return seq_add(tcp_read_at(sk), peek ? done : 0) == tk(sk, TK_URGENT_SEQ)
+}
+
+# Leave out the byte at the mark.
+proc tcp_urgent_past(sk) {
+    tk_set(sk, TK_RX_START, (tk(sk, TK_RX_START) + 1) & (TCP_BUF_MOST - 1))
+    tk_set(sk, TK_RX_LEN, tk(sk, TK_RX_LEN) - 1)
+    return tk_set(sk, TK_URGENT, 0)
+}
+
+# In the header at `p` of a segment that begins with `seq`: where our last urgent byte is.
+proc tcp_urgent_say(sk, p, seq) {
+    alloc n := seq_diff(tk(sk, TK_URGENT_TO), seq)
+    if n <= 0 {
+        return 0
+    }
+    __poke8(p + 13, __peek8(p + 13) | TF_URG)
+    return put_be16(p + 18, min2(n, 65535))
+}
+
+# The segment that has come says where one is, or it may have the one that we wait for.
+proc tcp_urgent_take(sk) {
+    if (sg_flags & TF_URG) != 0 {
+        alloc at := seq_add(sg_seq, max2(sg_urgent - 1, 0))
+        alloc old := tk(sk, TK_URGENT)
+        # One that is known, or that has been read as an ordinary byte, does not count.
+        if seq_diff(at, tk(sk, TK_RCV_NXT)) >= 0 and (old == 0 or seq_diff(at, tk(sk, TK_URGENT_SEQ)) > 0) {
+            if tk(sk, TK_ASK) != 0 { ask_urgent(tk(sk, TK_ASK)) }
+            if tcp_hole(sk) != 0 { tcp_urgent_past(sk) }        # nobody has asked for that one
+            tk_set(sk, TK_URGENT, URGENT_COMES)
+            tk_set(sk, TK_URGENT_SEQ, at)
+        }
+    }
+    if tk(sk, TK_URGENT) == URGENT_COMES {
+        alloc n := seq_diff(tk(sk, TK_URGENT_SEQ), sg_seq)
+        if n >= 0 and n < sg_len {
+            tk_set(sk, TK_URGENT, URGENT_HERE | __peek8(sg_data + n))
+            net_event_for(sk, POLL_IN | POLL_URGENT)
+        }
+    }
+    return 0
+}
+
+# How much an ordinary read finds up to the mark, for FIONREAD.
+proc stream_waiting(sk) {
+    net_acquire()
+    alloc n := tk(sk, TK_RX_LEN)
+    if tk(sk, TK_URGENT) != 0 and (tk(sk, SK_OPTIONS) & SKO_URGENT_IN) == 0 {
+        alloc to := seq_diff(tk(sk, TK_URGENT_SEQ), tcp_read_at(sk))
+        if to >= 0 { n := min2(n, to) }
+    }
+    net_release()
+    return n
+}
+
+proc stream_at_mark(sk) {
+    net_acquire()
+    alloc r := tcp_at_mark(sk) != 0
+    net_release()
+    return r
+}
+
+# The urgent byte itself, which stays with `peek`. Returns it, or an error; -1 is that
+# there will be none any more.
+proc stream_urgent(sk, peek) {
+    net_acquire()
+    alloc st := tk(sk, TK_STATE)
+    alloc has := tk(sk, TK_URGENT)
+    alloc r := NET_EAGAIN
+    if st == TS_LISTEN {
+        r := NET_ENOTCONN
+    } elif has == 0 or has == URGENT_READ or (tk(sk, SK_OPTIONS) & SKO_URGENT_IN) != 0 {
+        r := NET_EINVAL
+    } elif (has & URGENT_HERE) != 0 {
+        r := has & 255
+        if peek == 0 { tk_set(sk, TK_URGENT, URGENT_READ) }
+    } elif st == TS_CLOSED or tk(sk, TK_EOF) != 0 {
+        r := 0 - ENODATA
+    }
+    net_release()
+    return r
+}
