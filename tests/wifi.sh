@@ -43,7 +43,7 @@ section "Wi-Fi: the service and the command"
 mkdir -p "$WF_W/root/run"
 wf_do() {
     echo "\$ omg-wifi $*"
-    timeout 60 "$WF_W/omg-wifi" "$@" --root "$WF_W/root" 2>&1
+    (cd "$WF_W" && exec timeout 60 ./omg-wifi "$@" --root "$WF_W/root" 2>&1)
 }
 # wf_until <text>: until the command says that.
 wf_until() {
@@ -60,16 +60,25 @@ wf_until() {
     wf_pid=$!
     for wf_i in $(seq 100); do [ -S "$WF_W/root/run/wifi" ] && break; sleep 0.1; done
     wf_do
-    echo "== an adapter whose firmware is missing, and then is there"
+    echo "== an adapter that needs a file of its maker"
     touch "$WF_W/root/plugged"
     wf_until "needs a file"
-    wf_do | sed "s#$WF_W##"
-    printf 'Home|wpa2|6|-50|a good password\nCafe|open|1|-70|\nOld|wpa3|11|-80|short\n' > "$WF_W/root/points"
-    touch "$WF_W/root/firmware"
-    wf_until "None of the networks"
-    echo "== somebody who does not sit at the computer"
     wf_do
+    printf 'Home|wpa2|6|-50|a good password\nCafe|open|1|-70|\nOld|wpa3|11|-80|short\n' > "$WF_W/root/points"
+    { echo good; head -c 300000 /dev/urandom; } > "$WF_W/good"
+    echo "of another adapter" > "$WF_W/bad"
+    echo "== somebody who does not sit at the computer"
     wf_do off
+    wf_do firmware good
+    touch "$WF_W/root/may"
+    echo "== somebody who does, with that file"
+    wf_do firmware bad
+    wf_do firmware good
+    wf_until "None of the networks"
+    wf_do firmware good
+    rm "$WF_W/root/may"
+    echo "== and one who does not, now that it works"
+    wf_do
     echo x | wf_do join Home
     touch "$WF_W/root/may"
     echo "== joining"
