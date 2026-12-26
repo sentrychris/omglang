@@ -1,0 +1,147 @@
+;;;omg
+# tools/crash/core.omg: what is in a core file, the memory and the registers of a program
+# that a signal has ended: from a file, or as the kernel hands it over while the program
+# still stands there (tools/os/kernel/coredump.omg). Its format is Linux's.
+
+import "elf.omg" as elf
+
+alloc MOST_HEAD   := 0x1000000          # bytes of the headers, and of the notes
+alloc STACK       := 0x10000            # so much of the stack of each thread
+alloc RED_ZONE    := 128                # below the stack pointer there can still be something
+alloc MOST_STACKS := 64
+
+alloc NT_PRSTATUS := 1
+alloc NT_PRPSINFO := 3
+alloc NT_AUXV     := 6
+alloc NT_FILE     := 0x46494C45
+alloc NT_SIGINFO  := 0x53494749
+alloc AT_PHDR     := 3
+alloc RSP         := 19                 # in Linux's list of registers
+
+# `next(n)` gives the next n bytes of it. The result:
+#
+#   threads   {tid, regs} of each, the one that the signal hit first
+#   signal    {number, code, words}: the words are what comes behind that, 8 bytes each
+#   name, said, uid, pid        as the kernel knows them, `said` is how it was started
+#   files     {start, end, off, path} of what files are in its memory
+#   program   the path of its own file, "" if that is not known
+#   areas     {start, end, off, size}: all of its memory, and where that is in the core file
+proc head(next) {
+    alloc b := next(64)
+    if elf.u32(b, 0) != 0x464C457F or b[4] != 2 or elf.u16(b, 16) != 4 or elf.u16(b, 18) != 62 or elf.u64(b, 32) != 64 {
+        panic("this is not a core file of a program for x86-64")
+    }
+    # Of more than 65,534 parts the number is somewhere else. The notes come first.
+    alloc count := elf.u16(b, 56)
+    alloc parts := next(count * 56)
+    alloc out := {threads: [], signal: none, name: "", said: "", uid: -1, pid: 0, files: [], program: "", areas: []}
+    alloc notes := none
+    for i in 0..count {
+        alloc at := i * 56
+        alloc one := {start: elf.u64(parts, at + 16), end: elf.u64(parts, at + 16) + elf.u64(parts, at + 40), off: elf.u64(parts, at + 8), size: elf.u64(parts, at + 32)}
+        if elf.u32(parts, at) == 4 { notes := notes ?? one } else { append(out.areas, one) }
+    }
+    if notes == none { panic("there is nothing in it about the program") }
+    if notes.size < 0 or notes.size > MOST_HEAD or notes.off < 64 + count * 56 { panic("it is damaged") }
+    next(notes.off - 64 - count * 56)
+    read_notes(next(notes.size), out)
+    return out
+}
+
+proc read_notes(b, out) {
+    alloc at := 0
+    alloc aux := none
+    loop at + 12 <= length(b) {
+        alloc named := elf.u32(b, at)
+        alloc size := elf.u32(b, at + 4)
+        alloc kind := elf.u32(b, at + 8)
+        alloc from := at + 12 + (named + 3) // 4 * 4
+        if from + size > length(b) { panic("it is damaged") }
+        alloc d := b[from:from + size]
+        if kind == NT_PRSTATUS and size >= 328 {
+            append(out.threads, {tid: elf.u32(d, 32), regs: [elf.u64(d, 112 + i * 8) for i in 0..27]})
+        } elif kind == NT_PRPSINFO and size >= 136 {
+            out.uid := elf.u32(d, 16)
+            out.pid := elf.u32(d, 24)
+            out.name := elf.text_at(d[40:56], 0)
+            out.said := elf.text_at(d[56:136], 0)
+        } elif kind == NT_SIGINFO and size >= 128 {
+            out.signal := {number: elf.u32(d, 0), code: elf.s32(d, 8), words: [elf.u64(d, 16), elf.u64(d, 24)]}
+        } elif kind == NT_FILE {
+            read_files(d, out)
+        } elif kind == NT_AUXV {
+            aux := d
+        }
+        at := from + (size + 3) // 4 * 4
+    }
+    # Its own file is the one that its headers are in.
+    if aux != none {
+        for i in 0..length(aux) // 16 {
+            if elf.u64(aux, i * 16) == AT_PHDR {
+                alloc place := elf.u64(aux, i * 16 + 8)
+                for f in out.files {
+                    if place >= f.start and place < f.end { out.program := f.path }
+                }
+            }
+        }
+    }
+    return none
+}
+
+proc read_files(d, out) {
+    alloc count := elf.u64(d, 0)
+    alloc unit := elf.u64(d, 8)
+    if count < 0 or count > length(d) // 24 { panic("it is damaged") }
+    alloc at := 16 + count * 24
+    for i in 0..count {
+        alloc end := at
+        loop d[end] != 0 { end += 1 }
+        alloc row := 16 + i * 24
+        append(out.files, {start: elf.u64(d, row), end: elf.u64(d, row + 8), off: elf.u64(d, row + 16) * unit, path: bytes_to_string(d[at:end])})
+        at := end + 1
+    }
+    return none
+}
+
+# What the stacks of the threads have, as `memory(area, at, n)` gives it, for chain.omg.
+proc stacks(core, memory) {
+    alloc out := []
+    for t in core.threads[:MOST_STACKS] {
+        alloc top := t.regs[RSP]
+        for a in core.areas {
+            if top >= a.start and top < a.end {
+                alloc from := top - RED_ZONE < a.start ? a.start : top - RED_ZONE
+                alloc n := a.end - from < STACK ? a.end - from : STACK
+                try { append(out, {start: from, bytes: memory(a, from, n)}) } except e { }
+            }
+        }
+    }
+    return out
+}
+
+# === From a File ============================================================
+
+proc read(path) {
+    alloc h := file_open(path, "rb")
+    try {
+        alloc core := head(proc(n) { return all(h, n) })
+        core.stacks := stacks(core, proc(a, at, n) {
+            # What the limit for core files has cut off is not there.
+            file_seek(h, a.off + at - a.start)
+            return file_read(h, n)
+        })
+        return core
+    } finally { file_close(h) }
+}
+
+# n bytes, or an error.
+proc all(h, n) {
+    if n < 0 or n > MOST_HEAD { panic("it is damaged") }
+    alloc out := file_read(h, n)
+    loop length(out) < n {
+        alloc more := file_read(h, n - length(out))
+        if length(more) == 0 { panic("it ends too early") }
+        out := out + more
+    }
+    return out
+}

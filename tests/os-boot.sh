@@ -3168,8 +3168,8 @@ assert_eq "and so does the screen" "panic box" "$(osb_screen "$OSB_W/panic.ppm")
 { cat tests/fixtures/os/rawlib.omg; tail -n +2 tests/fixtures/os/ustops.omg; } > "$OSB_W/ustops.omg"
 "$OMG_NATIVE" --build --raw "$OSB_W/ustops.omg" "$OSB_W/ustops" >/dev/null 2>&1
 "$OMG_NATIVE" --build tools/crash/crash.omg "$OSB_W/omg-crash" >/dev/null 2>&1
-osb_build=$("$OSB_W/build_os" --add "$OSB_W/ustops=bin/ustops" --add "$OSB_W/omg-crash=bin/omg-crash" "$OSB_W/stops" 2>&1)
-assert_contains "a disk with programs that look for that builds" "12 files" "$osb_build"
+osb_build=$("$OSB_W/build_os" --add "$OSB_W/ustops=bin/ustops" --add "$OSB_W/omg-crash=bin/omg-crash" --add tests/crash/stopped=bin/stopped "$OSB_W/stops" 2>&1)
+assert_contains "a disk with programs that look for that builds" "13 files" "$osb_build"
 
 # osb_again <pattern> <how often>: as osb_wait, but a panic is what is wanted here.
 osb_again() {
@@ -3213,6 +3213,22 @@ osb_stops() {
     osb_again '^\[TERM\] stops done' 5
     osb_stop
 }
+# osb_reported <name> [qemu options...]: a program goes wrong, and omg-crash tells why
+osb_reported() {
+    local name="$1"
+    shift
+    osb_start "$name" "$OSB_W/stops.img" -snapshot "$@" -fw_cfg "name=opt/omgos/cmdline,string=console=serial"
+    osb_wait '^\[OMG-OS\] Console ready'
+    osb_type "stopped"
+    osb_type "omg-crash --service"
+    osb_type "omg-crash"
+    osb_wait '^\[TERM\] nothing has crashed'
+    osb_type "stopped"
+    osb_wait 'omg-crash: /var/log/crash/'
+    osb_type "omg-crash show"
+    osb_wait '^\[TERM\] 000000400000'
+    osb_stop
+}
 # osb_locked <name> <processors>: one of them takes the kernel lock and keeps it.
 osb_locked() {
     osb_start "$1" "$osb_img" -snapshot -smp "$2" -fw_cfg "name=opt/omgos/cmdline,string=fault=lock watchdog_thresh=2"
@@ -3221,6 +3237,8 @@ osb_locked() {
 }
 (osb_stops stops_bios -smp 2) &
 if [ -n "$osb_ovmf" ]; then (osb_stops stops_uefi -M q35 -m 256M -bios "$osb_ovmf") & fi
+(osb_reported reported_one) &
+(osb_reported reported_four -M q35 -cpu max -smp 4) &
 (osb_locked locked_two 2) &
 (osb_locked locked_four 4) &
 wait
@@ -3234,6 +3252,12 @@ for osb_m in bios ${osb_ovmf:+uefi}; do
 The last time the machine came to no end: /sys/fs/pstore/console-ramoops-0
 The kernel stopped with a fault the last time: /sys/fs/pstore/dmesg-ramoops-0" \
         "$(tr -d '\r' < "$OSB_W/stops_$osb_m.log" | sed -n 's/^\[OMG-OS\] \(The .*last time.*\)/\1/p')"
+done
+for osb_m in one four; do
+    osb_log="$OSB_W/reported_$osb_m.log"
+    assert_eq "a program that a signal has ended gets a report: $osb_m" "$(grep '^#\|^Why' tests/crash/stopped.expected)" \
+        "$(tr -d '\r' < "$osb_log" | sed -n 's/^\[TERM\] //p' | awk '/^Why/ && length == 127 { getline more; $0 = $0 more } /^#|^Why/')"
+    assert_eq "no fault was the kernel's: reported_$osb_m" "" "$(grep '^\[PANIC\]\|^\[FAULT\]\|^BUG' "$osb_log")"
 done
 for osb_m in two four; do
     assert_contains "a core that keeps the kernel lock says so, with $osb_m" \

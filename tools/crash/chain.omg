@@ -1,0 +1,270 @@
+;;;omg
+# tools/crash/chain.omg: which procs had called each other, for each thread of a program that
+# was ended: from its registers and its stack, and from what the files say that it was made
+# of (elf.omg).
+#
+# `look` is what is known of the program (core.omg):
+#
+#   threads   for each {tid, regs}, the registers in the order that Linux has for debuggers
+#   stacks    pieces of its memory: {start, bytes}
+#   files     where files are in it: {start, end, off, path}, sorted
+#
+# The answer has a list for each thread, of {pc, name, plus, path, off, again}: the place in
+# the file is `off`, `plus` how far it is behind the start of proc `name`, "" if nobody knows,
+# and `again` how often that comes in a row.
+
+import "elf.omg" as elf
+
+alloc MOST_FRAMES  := 200               # of one thread
+alloc MOST_THREADS := 64
+alloc AFTER_CALL   := 1                 # where it goes on is behind the call, maybe in the next proc
+
+# Where the registers are in Linux's list, by the numbers that compilers give them, the last
+# one is the place in the program.
+alloc PLACES := [10, 12, 11, 5, 13, 14, 4, 19, 9, 8, 7, 6, 3, 2, 1, 0, 16]
+alloc RBP    := 6
+alloc RSP    := 7
+alloc PC     := 16
+
+proc memory(look, at, size) {
+    for s in look.stacks {
+        if at >= s.start and at - s.start <= length(s.bytes) - size {
+            alloc i := at - s.start
+            if size == 8 { return elf.u64(s.bytes, i) }
+            alloc v := 0
+            loop size > 0 {
+                size -= 1
+                v := (v << 8) | s.bytes[i + size]
+            }
+            return v
+        }
+    }
+    return panic("this memory is not known")
+}
+
+# The file that is at this address, or none.
+proc file_at(look, pc) {
+    for f in look.files {
+        if pc >= f.start and pc < f.end { return f }
+    }
+    return none
+}
+
+# It as a program's file, or none. Each is opened once.
+proc opened(st, path) {
+    if not has_key(st.open, path) {
+        st.open[path] := none
+        try { st.open[path] := elf.open(st.root + path) } except e { }
+    }
+    return st.open[path]
+}
+
+# === One Step ===============================================================
+
+# What an expression of the rules gives: a small machine with a stack. `begin` is on it at
+# the start, unless that is none.
+proc worked_out(look, regs, b, begin) {
+    alloc r := elf.reader(b, 0)
+    alloc on := begin == none ? [] : [begin]
+    alloc left := 1000
+    loop r.i < length(b) {
+        left -= 1
+        if left < 0 or length(on) > 64 { panic("too long") }
+        alloc op := elf.number(r, 1)
+        if op >= 0x30 and op < 0x50 {
+            append(on, op - 0x30)
+        } elif op >= 0x70 and op < 0x90 {
+            alloc v := op - 0x70 <= PC ? regs[op - 0x70] : none
+            append(on, v + elf.sleb(r))
+        } elif op == 0x06 {
+            append(on, memory(look, list_pop(on), 8))
+        } elif op == 0x94 {
+            alloc size := elf.number(r, 1)
+            append(on, memory(look, list_pop(on), size))
+        } elif op == 0x08 {
+            append(on, elf.number(r, 1))
+        } elif op == 0x0A {
+            append(on, elf.number(r, 2))
+        } elif op == 0x0C {
+            append(on, elf.number(r, 4))
+        } elif op == 0x10 {
+            append(on, elf.uleb(r))
+        } elif op == 0x11 {
+            append(on, elf.sleb(r))
+        } elif op == 0x12 {
+            append(on, on[length(on) - 1])
+        } elif op == 0x13 {
+            list_pop(on)
+        } elif op == 0x23 {
+            append(on, list_pop(on) + elf.uleb(r))
+        } else {
+            alloc b2 := list_pop(on)
+            alloc a := list_pop(on)
+            if op == 0x1A { append(on, a & b2) }
+            elif op == 0x1C { append(on, a - b2) }
+            elif op == 0x21 { append(on, a | b2) }
+            elif op == 0x22 { append(on, a + b2) }
+            elif op == 0x24 { append(on, a << (b2 & 63)) }
+            elif op == 0x29 { append(on, a == b2 ? 1 : 0) }
+            elif op == 0x2A { append(on, a >= b2 ? 1 : 0) }
+            elif op == 0x2B { append(on, a > b2 ? 1 : 0) }
+            elif op == 0x2C { append(on, a <= b2 ? 1 : 0) }
+            elif op == 0x2D { append(on, a < b2 ? 1 : 0) }
+            elif op == 0x2E { append(on, a != b2 ? 1 : 0) }
+            else { panic("an unknown step") }
+        }
+    }
+    return list_pop(on)
+}
+
+# The registers of whoever called this, as a rule says, or none if there is nobody.
+proc by_rule(look, regs, row) {
+    if row.base == none { return none }
+    alloc base := row.base[0] == none ? worked_out(look, regs, row.base[1], none) : regs[row.base[0]] + row.base[1]
+    alloc out := regs[:]
+    out[RSP] := base
+    out[PC] := none
+    for k in row.saved {
+        alloc reg := int(k)
+        if reg <= PC {
+            alloc how := row.saved[k]
+            if how[0] == "at" {
+                out[reg] := memory(look, base + how[1], 8)
+            } elif how[0] == "is" {
+                out[reg] := base + how[1]
+            } elif how[0] == "in" {
+                out[reg] := regs[how[1]]
+            } elif how[0] == "said at" {
+                out[reg] := memory(look, worked_out(look, regs, how[1], base), 8)
+            } elif how[0] == "said is" {
+                out[reg] := worked_out(look, regs, how[1], base)
+            } else {
+                out[reg] := none
+            }
+        }
+    }
+    return out[PC] == none ? none : out
+}
+
+# Without one: programs of OMG and many others begin each proc by putting the caller's rbp on
+# the stack, and have the address of that in rbp.
+proc by_rbp(look, regs) {
+    alloc at := regs[RBP]
+    if at == none { return none }
+    if at < regs[RSP] or at % 8 != 0 { return none }
+    alloc out := [none for r in regs]
+    out[RBP] := memory(look, at, 8)
+    out[PC] := memory(look, at + 8, 8)
+    out[RSP] := at + 16
+    return file_at(look, out[PC]) == none ? none : out
+}
+
+# One frame of the chain, and the registers of the next, or none.
+proc step(look, st, regs, first) {
+    alloc pc := regs[PC]
+    alloc f := file_at(look, pc)
+    if f == none {
+        # It has gone to where no program is: who sent it there is what counts.
+        if not first { return [{pc: pc, path: "", off: 0, at: -1}, by_rbp(look, regs)] }
+        alloc next := regs[:]
+        next[PC] := memory(look, regs[RSP], 8)
+        next[RSP] := regs[RSP] + 8
+        return [{pc: pc, path: "", off: 0, at: -1}, file_at(look, next[PC]) == none ? by_rbp(look, regs) : next]
+    }
+    alloc frame := {pc: pc, path: f.path, off: pc - f.start + f.off, at: -1}
+    alloc file := opened(st, f.path)
+    alloc next := none
+    alloc known := false
+    if file != none {
+        alloc back := first ? 0 : AFTER_CALL
+        alloc at := elf.address_of(file, frame.off - back)
+        if at >= 0 {
+            frame.at := at
+            try {
+                alloc rule := elf.rule_at(file, at)
+                if rule == none and back == 1 { rule := elf.rule_at(file, at + 1) }        # behind a signal
+                if rule != none {
+                    known := true
+                    if rule.common.signal {
+                        frame.signal := true
+                        frame.at := at + back
+                    }
+                    next := by_rule(look, regs, elf.row_at(rule, frame.at))
+                }
+            } except e { }
+        }
+    }
+    if not known {
+        try { next := by_rbp(look, regs) } except e { }
+    }
+    return [frame, next]
+}
+
+proc chain(look, st, thread) {
+    alloc regs := [thread.regs[i] for i in PLACES]
+    alloc out := []
+    alloc first := true
+    loop regs != none and length(out) < MOST_FRAMES {
+        alloc frame := {pc: regs[PC], path: "", off: 0, at: -1}
+        alloc next := none
+        try {
+            alloc r := step(look, st, regs, first)
+            frame := r[0]
+            next := r[1]
+        } except e { }
+        append(out, frame)
+        # Each caller has more of the stack, so this comes to an end.
+        if next != none {
+            if next[RSP] <= regs[RSP] or next[PC] == 0 { next := none }
+        }
+        first := has_key(frame, "signal")
+        regs := next
+    }
+    return out
+}
+
+# === All of Them ============================================================
+
+# `root` is where the files are, if they are those of another system.
+proc chains(look, root) {
+    alloc st := {open: {}, root: root}
+    alloc all := [chain(look, st, t) for t in look.threads[:MOST_THREADS]]
+    # The names of each file are looked for once, for all places in it.
+    alloc wanted := {}
+    for frames in all {
+        for f in frames {
+            f.name := ""
+            f.plus := 0
+            f.again := 1
+            if f.at >= 0 {
+                if not has_key(wanted, f.path) { wanted[f.path] := [] }
+                append(wanted[f.path], f)
+            }
+        }
+    }
+    for path in wanted {
+        try {
+            alloc found := elf.names(st.open[path], [f.at for f in wanted[path]])
+            for i, f in wanted[path] {
+                if found[i] != none {
+                    f.name := found[i][0]
+                    # As debuggers count: from the place that it goes back to.
+                    f.plus := found[i][1] + (f.at == elf.address_of(st.open[path], f.off) ? 0 : AFTER_CALL)
+                }
+            }
+        } except e { }
+    }
+    for path in st.open { if st.open[path] != none { elf.close(st.open[path]) } }
+    return [shorter(frames) for frames in all]
+}
+
+# A proc that calls itself is in there many times: one line for all of them.
+proc shorter(frames) {
+    alloc out := []
+    for f in frames {
+        alloc one := {pc: f.pc, name: f.name, plus: f.plus, path: f.path, off: f.off, again: 1}
+        alloc last := length(out) == 0 ? none : out[length(out) - 1]
+        if last != none and last.pc == one.pc { last.again += 1 } else { append(out, one) }
+    }
+    return out
+}
