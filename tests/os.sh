@@ -737,6 +737,34 @@ else
     assert_contains "nothing is lost, comes twice, or is waited for in vain" "faults 0" "$uf_out"
 fi
 
+# === USB Controllers from before xHCI =======================================
+section "OMG-OS: older USB controllers"
+
+# They are imitated, with a hub that translates for slow devices, which QEMU does not have.
+# Each access to memory that a controller can see is a moment for it to come in between.
+{
+    cat tests/raw/lib.omg
+    echo 'alloc XH_RING := 64'
+    grep -h '^alloc \(USB_\(FULL\|LOW\|HIGH\) \|XR_\|TRB_\|CC_\|HC_\|PORT_\|XH_SLOT_MOST\|CHAN_USB \)' \
+        tools/os/kernel/usb.omg tools/os/kernel/xhci.omg tools/os/kernel/usb_files.omg
+    sed -n '/^proc \(ring_[a-z]*\|trb_put\)(/,/^}/p' tools/os/kernel/xhci.omg
+    sed -n '/^proc uf_take_back(/,/^}/p' tools/os/kernel/usb_files.omg
+    sed 's/__peek32(/get32(/g; s/__poke32(/set32(/g; s/__inw(/get16(/g; s/__out[wl](/set16(/g
+        s/__rdtsc()/get_time()/g; s/__pause()/step()/g' tools/os/kernel/usb_old.omg \
+        tools/os/kernel/ehci.omg tools/os/kernel/ohci.omg tools/os/kernel/uhci.omg
+    cat tests/os/usb_around.omg tests/os/usb_old.omg
+} > "$OS_W/usb_old.omg"
+old_out=$("$OMG_NATIVE" --build --raw --target linux-x64 "$OS_W/usb_old.omg" "$OS_W/usb_old" 2>&1)
+if [ "$(file_magic "$OS_W/usb_old")" != 7f454c46 ]; then
+    fail "tests/os/usb_old.omg builds" "$old_out"
+elif [ "$(uname -s)-$(uname -m)" != Linux-x86_64 ]; then
+    pass "tests/os/usb_old.omg builds (not run here)"
+else
+    old_out=$("$OS_W/usb_old" 3000 1 2>&1)
+    assert_contains "EHCI, OHCI and UHCI: every byte arrives once, whatever goes wrong on its way" \
+        "rounds 3000 faults 0" "$old_out"
+fi
+
 # === Filters ================================================================
 section "OMG-OS: filters of sockets"
 
