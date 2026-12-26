@@ -111,7 +111,7 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `css.omg` | 4,730 | Style sheets: parsing, matching, the cascade, computing values. |
 | `layout.omg` | 4,280 | Where everything goes: blocks, lines, floats, tables, flexbox, grid. |
 | `../draw/font.omg`, `shape.omg` | 1,930 | TrueType files: finding them, reading them, turning outlines into pixels. |
-| `../draw/image.omg`, `jpeg.omg`, `webp.omg` | 4,270 | PNG, JPEG, GIF and WebP decoders. |
+| `../draw/image.omg`, `jpeg.omg`, `webp.omg`, `vp8.omg` | 4,400 | PNG, JPEG, GIF and WebP decoders. |
 | `paint.omg`, `../draw/canvas.omg` | 2,360 | From boxes to a list of things to draw, and drawing them. |
 | `dom.omg` | 7,500 | The page as scripts know it: `document`, elements, events, timers, requests. |
 | `js/` | 19,100 | The JavaScript engine, twelve files. See [JavaScript](#javascript). |
