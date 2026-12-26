@@ -6,8 +6,10 @@
 #   2. The commands with a printer that is made up (tests/print/printer.omg): one for
 #      black and white, one for photos, one that only takes PDF, one that needs a driver.
 #   3. What printers do to people: no paper, hanging up, silence, switched off.
-#   4. The window (tests/print/dialog_test.omg), without a screen, and then the program.
-#   5. PDF read by poppler, where it is installed.
+#   4. On USB (tests/print/usb_test.omg), without a cable: how the service of tools/print/usb
+#      gets on with printers that are odd in many ways, and the commands with two of them.
+#   5. The window (tests/print/dialog_test.omg), without a screen, and then the program.
+#   6. PDF read by poppler, where it is installed.
 #
 # Nothing here has ever been near a real printer.
 #
@@ -30,6 +32,7 @@ W="$TMPDIR_TEST/print"
 mkdir -p "$W/bin" "$W/pages" "$W/home"
 export HOME="$W/home" OMG_PRINT_STATE="$W/queue" OMG_NAMES_PORT=9
 unset XDG_CONFIG_HOME XDG_STATE_HOME LPDEST PRINTER DISPLAY
+export OMG_PRINT_USB="$W/cables"
 PRINTER_PIDS=""
 
 # All at once, because the fonts in them make it slow.
@@ -37,7 +40,7 @@ build_part() {
     "$OMG_NATIVE" --check "$1.omg" > "$2.check" 2>&1
     "$OMG_NATIVE" --build "$1.omg" "$2" > "$2.build" 2>&1
 }
-PARTS=(tools/print/print tests/print/{parts,printer,raster,dialog_test,names})
+PARTS=(tools/print/print tools/print/usb/usb_printers tests/print/{parts,printer,raster,dialog_test,names,usb_test,cable_test} tests/usb/stand_in)
 JOBS=""
 for part in "${PARTS[@]}"; do
     build_part "$part" "$W/bin/${part##*/}" &
@@ -122,7 +125,7 @@ printer_start office office; OFFICE_PORT=$PORT
 printer_start photo photo; PHOTO_PORT=$PORT
 printer_start pdf pdf; PDF_PORT=$PORT
 printer_start driver driver; DRIVER_PORT=$PORT
-assert_eq "without a printer" "lp: no printer is chosen, and none is found on this network. Choose one with: printers default NAME" "$(echo x | "$LP" 2>&1)"
+assert_eq "without a printer" "lp: no printer is chosen, and none is found, neither on this network nor on USB. Choose one with: printers default NAME" "$(echo x | "$LP" 2>&1)"
 # Only Linux has all addresses that begin with 127.
 if [ "$(uname -s)" = "Linux" ]; then
     "$W/bin/names" > "$W/names.out" 2>&1 < /dev/null &
@@ -324,6 +327,88 @@ assert_eq "nothing is left after cancel -a" "" "$("$LPSTAT")"
 wait_for_all
 assert_eq "and nobody stays behind" "" "$(ls "$OMG_PRINT_STATE" | grep sender)"
 assert_eq "all questions to the printers were good" "" "$(cat "$W"/{office,photo,pdf,driver,trouble}/log | grep "WRONG\|broken")"
+
+# === On USB =================================================================
+section "Printing: on USB"
+# usb_ways <moods>: a printer that is odd in these ways, with everything of its own
+usb_ways() {
+    local dir="$W/usb-${1//:/-}"
+    mkdir -p "$dir/cables"
+    PRINTER_PIDS="" printer_start "usb-${1//:/-}" office
+    OMG_PRINT_USB="$dir/cables" timeout 100 "$W/bin/usb_test" ways "$dir" "$PORT" "$W/bin/usb_printers" "$W/bin/stand_in" "$1" > "$dir/said.txt" 2>&1
+    echo "exit code $?" >> "$dir/said.txt"
+    kill "$PRINTER_PID"
+}
+USB_WAYS=("" one three alt second chunks endless empty crumbs full early left halfway proud deaf nameless twin slow one:deaf left:halfway:proud one:halfway:proud alt:chunks:empty:three)
+JOBS=""
+for way in "${USB_WAYS[@]}"; do
+    usb_ways "$way" &
+    JOBS="$JOBS $!"
+    while [ "$(jobs -rp | grep -cFx "$(printf '%s\n' $JOBS)")" -ge 4 ]; do sleep 0.1; done
+done
+wait $JOBS
+for way in "${USB_WAYS[@]}"; do
+    assert_eq "a printer on USB${way:+ that is \"$way\"}" "exit code 0" "$(grep "FAILED\|rror\|exit code" "$W/usb-${way//:/-}/said.txt" | cut -c1-300)"
+done
+mkdir -p "$W/usb-by-itself"
+while IFS= read -r line; do
+    case "$line" in
+        *FAILED*|*Error*|*Traceback*|*"exit code "[1-9]*) fail "the service: ${line%%: FAILED*}" "$line" ;;
+        *) pass "the service: $line" ;;
+    esac
+done < <("$W/bin/cable_test" "$W/usb-by-itself" 2> "$W/usb-by-itself.txt"; echo "it got to the end, exit code $?")
+assert_eq "whoever speaks with one that is nobody's printer" "" "$(cat "$W"/usb-*/log | grep "WRONG\|broken")"
+
+# Two that say the same about themselves, behind one service, which is told when something
+# changes. The first is printed on with the commands.
+U="$W/usb"
+mkdir -p "$U/sys" "$OMG_PRINT_USB"
+mkfifo "$U/news"
+printer_start usb-first office; FIRST_PORT=$PORT
+printer_start usb-second photo; SECOND_PORT=$PORT
+printf '#!/bin/bash\necho\nexec cat "%s"\n' "$U/news" > "$U/news.sh"
+printf '#!/bin/bash\ncase "$1" in */005|*/007) port=%s ;; *) port=%s ;; esac\nexec "%s" "printer:twin:port=$port" "$1"\n' "$FIRST_PORT" "$SECOND_PORT" "$W/bin/stand_in" > "$U/talk.sh"
+chmod +x "$U"/*.sh
+"$W/bin/usb_printers" --dir "$OMG_PRINT_USB" --talk "$U/talk.sh" --news "$U/news.sh" --sys "$U/sys" --dev /none 2> "$U/said.txt" &
+USB_PID=$!
+exec 7> "$U/news"
+"$W/bin/usb_test" plug "$U/sys" 1-2 5 twin; echo >&7
+wait_for made-up-1000 ls "$OMG_PRINT_USB"
+"$W/bin/usb_test" plug "$U/sys" 1-3 6 twin; echo >&7
+wait_for made-up-1000-2 ls "$OMG_PRINT_USB"
+assert_eq "two of the same kind, one with the name of another on the network" "  Office Laser (USB)  on USB  Made Up 1000
+  Photo & Ink         on USB  Made Up 1000" "$("$PRINTERS" 2> /dev/null | tail -n 2)"
+assert_eq "it can have a name of my choice" "Cable: ipp+usb://made-up-1000/ipp/print" "$("$PRINTERS" add "Office Laser (USB)" Cable 2>&1)"
+assert_eq "and is there once" "Office Laser, Photos, Archive, Trouble, Cable, Photo & Ink" "$("$LP" -d nobody "$W/one.txt" 2>&1 | sed 's/.*only //')"
+assert_eq "nobody else gets to it" "srw-rw----" "$(stat -c %A "$OMG_PRINT_USB/made-up-1000")"
+export OMG_PRINT_STATE="$W/usb-queue"
+echo "over the cable" | "$LP" -s -d cable
+wait_for "done" state 1
+assert_eq "it is printed" "done , it has all of document 1" "$(state 1), $(grep -o "it has all of document 1" "$W/usb-first/log")"
+echo paper > "$W/usb-first/mood"
+"$LP" -s -d cable "$W/long.txt"
+wait_for "no paper" state 2
+assert_eq "without paper the other interface says so" "sending there is no paper in it" "$(state 2)"
+"$CANCEL" 2
+echo > "$W/usb-first/mood"
+"$W/bin/usb_test" pull "$U/sys" 1-2; echo >&7
+"$W/bin/usb_test" pull "$U/sys" 1-3; echo >&7
+echo "later" | "$LP" -s -d cable 2>&1
+wait_for "answer" state 3
+assert_eq "pulled out: what is printed waits" "waiting the printer does not answer" "$(state 3)"
+assert_eq "and there is nothing left of it" "" "$(ls "$OMG_PRINT_USB")"
+assert_contains "one hears why" "does not answer: it is not plugged in, or switched off" "$("$LPSTAT" -p cable)"
+"$W/bin/usb_test" plug "$U/sys" 2-1 7 twin; echo >&7
+wait_for "done" state 3
+assert_eq "it goes on when it is there again, in another place" "done " "$(state 3)"
+kill "$USB_PID"
+wait "$USB_PID"
+assert_eq "the service ends when it is told to" "0 " "$? $(ls "$OMG_PRINT_USB")"
+assert_eq "without a word" "" "$(cat "$U/said.txt")"
+exec 7>&-
+wait_for_all
+"$OMG_NATIVE" --build --raw tools/usb/raw/news.omg "$W/bin/omg-usb-news" > /dev/null 2>&1
+assert_eq "the program that hears of news says that it listens, and ends with its input" "1" "$(sleep 0.5 | "$W/bin/omg-usb-news" | wc -l)"
 
 # === The window =============================================================
 # With printers, a home and a queue of its own.

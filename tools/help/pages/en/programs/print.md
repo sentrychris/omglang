@@ -22,8 +22,9 @@ whether something of it is cut off.
 
 ## Printers
 
-The program "Printers" in the launcher lists them. One that is on your network joins
-the list by itself, if it was made after about 2012: nothing has to be installed.
+The program "Printers" in the launcher lists them. One that is on your network or on a
+USB cable joins the list by itself, if it was made after about 2012: nothing has to be
+installed.
 
 - "Add…": one that is not found, by its address. Many printers show it in their
   menu, or print it on a page about themselves
@@ -37,5 +38,5 @@ The list says what is wrong: no paper, no ink, an open door, or that the printer
 not answer. Then your print job waits, also when you switch the computer off, and is
 printed as soon as the printer is ready again.
 
-Printers that need a driver of their own do not work, and neither do printers on a USB
-cable.
+A printer on a USB cable that is not in the list may be switched off, or may be one that
+needs a driver of its own. Those do not work.

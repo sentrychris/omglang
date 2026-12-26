@@ -1,0 +1,372 @@
+;;;omg
+
+# tools/print/usb/service.omg: a local socket for each printer that is plugged in
+#
+# A printer called "MU 1000" with the number 17 is DIR/mu-1000-17, a socket on which it answers
+# questions in HTTP as on a network, and DIR/mu-1000-17.json is what find.omg wants to know of
+# it. Both are there as long as it is plugged in.
+
+import "../../unix/lib/cmd.omg" as cmd
+import "../../usb/lib/devices.omg" as devices
+import "../../usb/lib/link.omg" as link
+import "../lib/ipp.omg" as ipp
+import "../lib/printer.omg" as printer
+import "client.omg" as client
+import "lane.omg" as lane
+import "std/crypto" as crypto
+import "std/json" as json
+import "std/list" as lists
+import "std/str" as str
+
+alloc LANES := 3                        # of one printer, at most
+alloc CLIENTS := 64
+alloc LONGEST := 60                     # letters in a name
+# When to ask it again what it is, after it did not say it twice, for lane.times(). It may just
+# be waking up.
+alloc CURIOUS := [5, 15, 60, 300, 900]
+alloc AGAIN := [1000, 2000, 5000, 10_000, 30_000]       # when one cannot be opened
+alloc LOOK := 3000                      # how often one has to look when nobody tells us
+
+class Printer {
+    proc init(d, service) {
+        self.d := d                     # as devices.omg says it
+        self.service := service
+        self.ways := devices.printing(d)
+        self.link := none
+        self.lanes := []
+        self.clients := []
+        self.name := none               # when it is there for others
+        self.door := none
+        self.about := none              # what it says of itself
+        self.knows := false             # and that is enough
+        self.refusals := 0              # how often it was not
+        self.ask_at := none             # when to ask it for that again, or none
+        self.show_at := none            # when to try again to make its files
+        self.tries := 0
+        self.at := clock_ms()           # when to open it, or none
+        self.anew := false              # it was reset because it did not answer
+        self.pulled := false
+        self.told := ""                 # why it could not be shown
+    }
+
+    proc open() {
+        self.at := none
+        self.lanes := []
+        self.link := link.Link(self.service.talk, self.d.path, {
+            begun: proc(b) {
+                if not self.ways.other { return self.begin() }
+                # It speaks IPP in another configuration than the one it is in. The kernel only
+                # changes that when nobody has an interface, and on Linux its own drivers have
+                # some. After claim() they have them no more, and nor does anybody after
+                # release(). The second time it is in the other one already.
+                for number in self.numbers() {
+                    self.link.claim(number, proc(code, b) { return none })
+                    self.link.release(number, proc(code, b) { return none })
+                }
+                self.link.configure(self.ways.configuration, proc(code, b) { return code < 0 ? self.shut(code) : self.begin() })
+            },
+            lost: proc(code) { return self.lost(code) }
+        })
+        return none
+    }
+    # Of all interfaces, in every configuration.
+    proc numbers() {
+        alloc out := []
+        for c in self.d.configurations { out := out + [i.number for i in c.interfaces] }
+        return lists.unique(out)
+    }
+    proc begin() {
+        self.tries := 0
+        for i in self.ways.interfaces[:LANES] { append(self.lanes, lane.Lane(self.link, i, self)) }
+        return self.lanes[0].open()
+    }
+    proc shut(code) {
+        self.link.end()
+        return self.lost(code)
+    }
+    # It cannot be opened, or is not there any more. In the second case the list of devices
+    # says so as well, soon.
+    proc lost(code) {
+        self.link := none
+        self.lanes := []
+        for c in self.clients { if c.lane != none { c.broken(link.why(code)) } }
+        self.at := clock_ms() + AGAIN[self.tries < length(AGAIN) ? self.tries : length(AGAIN) - 1]
+        self.tries += 1
+        if self.tries == 3 { self.service.note(f"{devices.called(self.d)}: {link.why(code)}") }
+        return none
+    }
+
+    # --- what the lanes want to know, and say ---
+
+    # The first one that answers is asked for everything that is used here. Some old printers
+    # do not like to be asked for so much, only for all that there is, which is none here.
+    proc wanted() { return self.knows ? ["printer-state"] : self.refusals % 2 == 0 ? printer.WANTED : none }
+    # `has` is what it said, or none when that made no sense.
+    proc learned(has) {
+        if self.knows { return none }
+        if has != none and length([key for key in ["printer-make-and-model", "printer-name", "printer-info", "document-format-supported"] if ipp.first(has, key, "") != ""]) > 0 {
+            self.about := has
+            self.knows := true
+            self.ask_at := none
+            return self.offer()
+        }
+        alloc n := self.refusals
+        self.refusals += 1
+        self.ask_at := n == 0 ? clock_ms() : n <= length(CURIOUS) ? clock_ms() + lane.times(CURIOUS[n - 1]) : none
+        # then it is there for others as it is
+        if n > 0 and (self.about == none or has != none and length(dict_keys(has)) > length(dict_keys(self.about))) {
+            self.about := has ?? {}
+            self.offer()
+        }
+        return none
+    }
+    proc offer() {
+        self.show_at := none
+        try { self.service.offer(self) } except e {
+            if self.told != f"{e}" { self.service.note(f"{devices.called(self.d)}: {cmd.why(e)}") }
+            self.told := f"{e}"
+            self.show_at := clock_ms() + LOOK
+        }
+        return none
+    }
+    # The next moment at which there is something to do, or none.
+    proc due() {
+        alloc at := self.at
+        for x in [self.show_at, self.ask_at] { if x != none and (at == none or x < at) { at := x } }
+        return at
+    }
+    proc tick() {
+        alloc now := clock_ms()
+        if self.at != none and now >= self.at { self.open() }
+        if self.show_at != none and now >= self.show_at { self.offer() }
+        if self.ask_at != none and now >= self.ask_at {
+            alloc free := [l for l in self.lanes if l.free()]
+            self.ask_at := length(free) > 0 ? none : now + LOOK
+            if length(free) > 0 { free[0].ask() }
+        }
+        return none
+    }
+    proc changed(l) {
+        if l.state == lane.STUCK and length(self.alive()) == 0 {
+            # Not one of them answers, so everything begins again. Once: then it is there for
+            # others as it is.
+            if not self.anew { return self.reset() }
+            if self.about == none {
+                self.about := {}
+                self.offer()
+            }
+            return none
+        }
+        # a client whose question is through
+        for c in self.clients { if c.lane != none and c.lane.number == l.number and l.state == lane.FREE { c.done() } }
+        return self.share()
+    }
+    proc alive() { return [l for l in self.lanes if l.state != lane.STUCK] }
+    proc reset() {
+        self.anew := true
+        self.service.note(f"{devices.called(self.d)} does not answer and is reset")
+        return self.link.reset(proc(code, b) { return self.shut(code < 0 ? code : link.RESET_NOW) })
+    }
+
+    # Give the lanes to those who wait.
+    proc share() {
+        for c in self.clients {
+            if c.state != client.WAITING or c.closed { continue }
+            alloc free := [l for l in self.lanes if l.free()]
+            if length(free) == 0 { break }
+            # One is not for documents, if there are several.
+            alloc alive := length(self.alive())
+            if c.big and alive > 1 and length([x for x in self.clients if x.lane != none and x.big]) >= alive - 1 { continue }
+            if not c.still_there() { continue }
+            self.anew := false
+            c.take(free[0])
+        }
+        return self.more()
+    }
+    # Another lane is opened when it is needed: some printers do not like to have several.
+    proc more() {
+        alloc waits := self.about == none or length([c for c in self.clients if c.state == client.WAITING]) > 0
+        if not waits or length([l for l in self.lanes if l.state in [lane.OPENING, lane.TRYING, lane.CLEANING, lane.FREE]]) > 0 { return none }
+        for l in self.lanes { if l.state == lane.NEW { return l.open() } }
+        return none
+    }
+
+    # --- clients ---
+
+    proc come() {
+        alloc h := false
+        try { h := tcp_accept(self.door) } except e { }
+        if h == false { return none }
+        tcp_nonblocking(h, true)
+        append(self.clients, client.Client(h, {changed: proc() { return self.share() }}))
+        return none
+    }
+}
+
+class Service {
+    # `o` has dir, talk (how the program for a device is started), news (the one that tells us
+    # when something changes, or none), sys and dev (where the devices are).
+    proc init(o) {
+        self.o := o
+        self.talk := o.talk
+        self.printers := []
+        self.news := none
+        self.look_at := 0
+        self.mark := none
+    }
+    proc note(text) { return cmd.warn(text) }
+
+    proc run() {
+        # what is left of one that was cut off
+        for name in read_dir(self.o.dir) { if file_info(f"{self.o.dir}/{name}").special == "socket" { self.remove(name) } }
+        interrupted()
+        if self.o.news != none {
+            try { self.news := process_start([self.o.news], {stdin: "pipe", stdout: "pipe", group: true}) } except e { }
+        }
+        loop interrupted() == 0 { self.turn() }
+        for p in self.printers { self.gone(p) }
+        self.deaf()
+        return none
+    }
+    proc remove(name) {
+        for file in [name, name + ".json"] { try { file_remove(f"{self.o.dir}/{file}") } except e { } }
+        return none
+    }
+    proc deaf() {
+        if self.news == none { return none }
+        tcp_close(self.news.stdin)
+        tcp_close(self.news.stdout)
+        process_wait(self.news.process, 1000)
+        self.news := none
+        return none
+    }
+
+    proc turn() {
+        alloc now := clock_ms()
+        if self.look_at != none and now >= self.look_at { self.look() }
+        alloc reads := []
+        alloc writes := []
+        alloc until := self.look_at
+        proc soon(at) { if at != none and (until == none or at < until) { until := at } }
+        if self.news != none { append(reads, self.news.stdout) }
+        for p in self.printers {
+            soon(p.due())
+            if p.link != none {
+                alloc [r, w, ms] := p.link.wants()
+                reads := reads + r
+                writes := writes + w
+            }
+            if p.door != none and length(p.clients) < CLIENTS { append(reads, p.door) }
+            for l in p.lanes { soon(l.due()) }
+            for c in p.clients {
+                if c.wants_to_read() { append(reads, c.h) }
+                if length(c.out) > 0 { append(writes, c.h) } elif c.state == client.ENDING { soon(now) }
+                soon(c.due())
+            }
+        }
+        alloc left := until == none ? -1 : until - clock_ms()
+        alloc [r, w] := tcp_poll(reads, writes, until == none ? -1 : left < 0 ? 0 : left)
+        if self.news != none and self.news.stdout in r {
+            if length(tcp_read(self.news.stdout, 4096)) == 0 { self.deaf() }
+            self.look_at := clock_ms()
+        }
+        for p in self.printers {
+            if p.door != none and p.door in r { p.come() }
+            for c in p.clients {
+                if not c.closed and c.h in r { c.read() }
+                if not c.closed and c.h in w { c.write() }
+            }
+            if p.link != none { p.link.turn(r, w) }
+            for l in p.lanes { if p.link != none { l.tick() } }
+            for c in p.clients { if not c.closed { c.tick() } }
+            p.clients := [c for c in p.clients if not c.closed]
+            p.tick()
+        }
+        return none
+    }
+
+    # Which printers are there now?
+    proc look() {
+        self.look_at := self.news == none ? clock_ms() + LOOK : none
+        alloc mark := devices.mark_at(self.o.sys)
+        if mark == self.mark and self.news == none { return none }
+        self.mark := mark
+        alloc there := [d for d in devices.all_at(self.o.sys, self.o.dev) if devices.printing(d) != none]
+        for p in self.printers { if length([d for d in there if d.path == p.d.path and d.place == p.d.place]) == 0 { self.gone(p) } }
+        self.printers := [p for p in self.printers if not p.pulled]
+        for d in there { if length([p for p in self.printers if d.path == p.d.path and d.place == p.d.place]) == 0 { append(self.printers, Printer(d, self)) } }
+        return none
+    }
+    proc gone(p) {
+        p.pulled := true
+        if p.link != none { p.link.end() }
+        for c in p.clients {
+            c.lane := none
+            c.close()
+        }
+        if p.door != none {
+            tcp_close(p.door)
+            self.remove(p.name)
+        }
+        return none
+    }
+
+    # Now others may see it, or what is known of it by now. Raises when there is no place.
+    proc offer(p) {
+        if p.door != none { return self.describe(p) }
+        alloc base := name_of(p.d)
+        alloc name := base
+        alloc n := 1
+        loop length([x for x in self.printers if x.name == name]) > 0 {
+            n += 1
+            name := f"{base}-{n}"
+        }
+        alloc at := f"{self.o.dir}/{name}"
+        p.name := name
+        try {
+            self.describe(p)
+            p.door := tcp_listen("unix:" + at, 0)
+            tcp_nonblocking(p.door, true)
+            # who may use printers is in the group of this program
+            chmod(at, 0o660)
+        } except e {
+            if p.door != none { tcp_close(p.door) }
+            p.door := none
+            self.remove(name)
+            p.name := none
+            raise(cmd.why(e))
+        }
+        return none
+    }
+    # In one go, because somebody may be reading it.
+    proc describe(p) {
+        alloc at := f"{self.o.dir}/{p.name}.json"
+        alloc h := file_open(at + ".new", "wb", 0o644)
+        try { file_write(h, to_bytes(json.stringify(told(p.d, p.about)))) } finally { file_close(h) }
+        file_rename(at + ".new", at)
+        return none
+    }
+}
+
+# What others see of it, from its answer about itself (or {}).
+proc told(d, about) {
+    alloc p := printer.read("", about)
+    return {
+        name: p.name == "" ? devices.called(d) : p.name, model: p.model == "" ? devices.called(d) : p.model,
+        place: p.place, color: p.color, sides: length(p.sides) > 1, id: p.id,
+        serves: length(p.formats) == 0 or length([f for f in [printer.PWG, printer.URF, printer.PDF] if f in p.formats]) > 0
+    }
+}
+
+# A name for the address, which stays the same wherever it is plugged in: "mu-1000-17". When it
+# is too long, its end is a number made from all of it: what tells two of the same kind apart
+# is behind their names.
+proc name_of(d) {
+    alloc out := ""
+    for c in str.to_lower(devices.called(d) + " " + d.serial) {
+        if (c >= "a" and c <= "z") or (c >= "0" and c <= "9") { out := out + c } elif out != "" and out[-1:] != "-" { out := out + "-" }
+    }
+    if length(out) > LONGEST { out := out[:LONGEST - 9] + "-" + f"{crypto.crc32(out):08x}" }
+    loop str.ends_with(out, "-") { out := out[:-1] }
+    return out == "" ? "printer" : out
+}

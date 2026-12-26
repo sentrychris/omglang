@@ -1,0 +1,181 @@
+;;;omg
+
+# tools/print/usb/http.omg: where questions and answers of HTTP/1.1 begin and end
+#
+# What goes over a cable has no end of its own: neither side can hang up. So whoever stands
+# between two sides has to know which byte is the last one of a message (RFC 9112, 6 and 7).
+
+import "std/bytes" as bytes
+import "std/str" as str
+
+alloc MOST_HEAD := 65536
+alloc NOTHING := to_bytes([])
+
+# What is only for the connection on which it comes, and not for the other side of a proxy.
+alloc OWN := ["connection", "proxy-connection", "keep-alive", "te", "upgrade", "expect", "host", "proxy-authorization", "proxy-authenticate"]
+
+# The first lines of a message: {first, headers: [[name, value], ...], size}, where `size` is
+# how many bytes they have. None when not all of them are there. Raises when they are none.
+proc head(b) {
+    alloc end := ends_at(b)
+    if end < 0 {
+        if length(b) > MOST_HEAD { raise("the first lines have no end") }
+        return none
+    }
+    alloc lines := [str.trim_right(l) for l in str.split(bytes_to_string(b[:end]), "\n")]
+    # empty lines in front do no harm
+    loop length(lines) > 1 and lines[0] == "" { list_pop(lines, 0) }
+    alloc headers := []
+    for l in lines[1:] {
+        if l == "" { continue }
+        alloc at := str_find(l, ":")
+        if at < 1 or l[0] in [" ", "\t"] or l[at - 1] in [" ", "\t"] { raise(f"{l} is no header") }
+        append(headers, [l[:at], str.trim(l[at + 1:])])
+    }
+    return {first: lines[0], headers: headers, size: end}
+}
+# Behind the empty line, or -1.
+proc ends_at(b) {
+    alloc seen := false                 # a line that is not empty
+    alloc from := 0
+    for i, c in b {
+        if c != 10 { continue }
+        alloc empty := i == from or (i == from + 1 and b[from] == 13)
+        if empty and seen { return i + 1 }
+        if not empty { seen := true }
+        from := i + 1
+    }
+    return -1
+}
+
+proc said(h, name) { return [v for [n, v] in h.headers if str.to_lower(n) == name] }
+
+# How long what follows is.
+alloc COUNTED := 1                      # so many bytes
+alloc CHUNKS := 2                       # pieces that say how long they are, until an empty one
+alloc UNKNOWN := 3                      # nobody has said it
+
+class Body {
+    # Raises when what the lines say makes no sense. `answer` is whether it is one: a question
+    # that says nothing about it has none.
+    proc init(h, answer) {
+        self.kind := COUNTED
+        self.left := 0                  # of the piece or of everything
+        self.over := false
+        self.line := NOTHING            # between the pieces: the line that is not whole yet
+        self.last := false              # the empty piece was there: some lines may follow
+        self.within := false
+        self.keep := none               # with a list what it says is collected there
+        self.first := NOTHING           # its first four bytes
+        alloc ways := said(h, "transfer-encoding")
+        alloc sizes := said(h, "content-length")
+        if length(ways) > 0 {
+            if length(sizes) > 0 and not answer { raise("two ways to say how long it is") }
+            if str.to_lower(ways[length(ways) - 1]) != "chunked" { raise(f"{ways[0]} is not known here") }
+            self.kind := CHUNKS
+        } elif length(sizes) > 0 {
+            for s in sizes { if s != sizes[0] or not digits(s) { raise("it does not say how long it is") } }
+            self.left := int(sizes[0])
+        } elif answer {
+            self.kind := UNKNOWN
+        }
+        if self.kind == COUNTED and self.left == 0 { self.over := true }
+    }
+
+    # How many of the bytes from b[at] on belong to it. `over` is true when the last one was
+    # among them.
+    proc take(b, at) {
+        if self.over { return 0 }
+        alloc here := length(b) - at
+        if self.kind == UNKNOWN {
+            self.kept(b, at, here)
+            return here
+        }
+        if self.kind == COUNTED {
+            alloc n := here < self.left ? here : self.left
+            self.kept(b, at, n)
+            self.left -= n
+            self.over := self.left == 0
+            return n
+        }
+        alloc from := at
+        loop at < length(b) and not self.over {
+            if self.left > 0 {
+                alloc n := length(b) - at < self.left ? length(b) - at : self.left
+                self.kept(b, at, n)
+                self.left -= n
+                at += n
+                continue
+            }
+            # up to the end of the line
+            alloc end := at
+            loop end < length(b) and b[end] != 10 { end += 1 }
+            alloc whole := end < length(b)
+            self.line := self.line + b[at:end]
+            at := whole ? end + 1 : end
+            if length(self.line) > MOST_HEAD { raise("a line without an end") }
+            if whole {
+                alloc text := str.trim(bytes_to_string(self.line))
+                self.line := NOTHING
+                self.next(text)
+            }
+        }
+        return at - from
+    }
+    proc kept(b, at, n) {
+        if self.keep != none and n > 0 { append(self.keep, b[at:at + n]) }
+        alloc more := 4 - length(self.first)
+        if more > 0 and n > 0 { self.first := self.first + b[at:at + (n < more ? n : more)] }
+        return none
+    }
+    proc next(text) {
+        if self.last {
+            self.over := text == ""
+            return none
+        }
+        if self.within {
+            # behind each piece there is the end of a line
+            if text != "" { raise("a piece is longer than it says") }
+            self.within := false
+            return none
+        }
+        alloc size := str.trim(str.split(text, ";")[0])
+        self.left := hex(size)
+        self.within := self.left > 0
+        self.last := self.left == 0
+        return none
+    }
+}
+
+proc digits(s) {
+    for c in s { if c < "0" or c > "9" { return false } }
+    return s != "" and length(s) < 16
+}
+proc hex(s) {
+    if s == "" or length(s) > 12 { raise("a piece does not say how long it is") }
+    alloc n := 0
+    for c in str.to_lower(s) {
+        alloc d := str_find("0123456789abcdef", c)
+        if d < 0 { raise("a piece does not say how long it is") }
+        n := n * 16 + d
+    }
+    return n
+}
+
+# The first lines as they go on: without what was only for this connection, and with `more`.
+proc written(h, first, more) {
+    alloc lines := [first]
+    alloc named := []                   # headers that `Connection` calls its own
+    for v in said(h, "connection") { named := named + [str.to_lower(str.trim(w)) for w in str.split(v, ",")] }
+    for [name, value] in h.headers {
+        alloc low := str.to_lower(name)
+        if low in OWN or low in named { continue }
+        append(lines, f"{name}: {value}")
+    }
+    return list_join(lines + more, "\r\n") + "\r\n\r\n"
+}
+
+# A whole answer of our own.
+proc answer(code, words, text) {
+    return to_bytes(f"HTTP/1.1 {code} {words}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {length(string_bytes(text))}\r\nConnection: close\r\n\r\n{text}")
+}

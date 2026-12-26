@@ -1,0 +1,262 @@
+;;;omg
+
+# tests/print/usb_test.omg: printers on USB (tools/print/usb), with ones that do not exist
+#
+#     usb_test ways DIR PORT SERVICE STAND_IN MOODS     # every question, to one that is odd
+#     usb_test plug SYS PLACE NUMBER MOODS              # as if it was plugged in: files in SYS
+#     usb_test pull SYS PLACE
+#     usb_test real SERVICE MOODS                       # one that is plugged in, as in QEMU
+#     usb_test document FILE                            # what is printed on it, to compare
+#
+# MOODS is "" or some of those in tests/fixtures/os/usb_printer.omg with colons between them.
+# On PORT listens tests/print/printer.omg with its files in DIR, SERVICE is omg-usb-printers,
+# and STAND_IN (tests/usb/stand_in.omg) is the device and the program that speaks with it.
+# Prints a line for each check; one that has "FAILED" in it says what was seen instead.
+
+import "../../tools/print/lib/find.omg" as find
+import "../../tools/print/lib/ipp.omg" as ipp
+import "../../tools/print/lib/printer.omg" as printer
+import "../../tools/unix/lib/cmd.omg" as cmd
+import "../../tools/unix/lib/web.omg" as web
+import "../fixtures/os/usb_printer.omg" as imitated
+import "std/bytes" as bytes
+import "std/str" as str
+
+proc same(what, wanted, seen) {
+    emit f"{wanted}" == f"{seen}" ? what : f"{what}: FAILED, {seen} and not {wanted}"
+    return none
+}
+proc check(what, ok, seen) {
+    emit ok ? what : f"{what}: FAILED, {seen}"
+    return none
+}
+
+proc put(file, b) {
+    alloc h := file_open(file, "wb")
+    file_write(h, type_of(b) == type_of("") ? string_bytes(b) : b)
+    return file_close(h)
+}
+
+# What the kernel has to say about it.
+proc plug(sys, place, number, moods) {
+    alloc p := imitated.Printer()
+    for mood in str.split(moods, ":") { if mood != "" { p.mood(mood) } }
+    p.start_over(1)
+    alloc at := f"{sys}/{place}"
+    make_dir(at)
+    put(at + "/descriptors", bytes.concat([p.about(0x100)] + p.configs))
+    for [name, text] in [["busnum", "1"], ["devnum", f"{number}"], ["bConfigurationValue", "1"], ["speed", "480"], ["manufacturer", p.texts[0]], ["product", p.texts[1]], ["serial", p.texts[2]]] { put(f"{at}/{name}", text + "\n") }
+    return none
+}
+proc pull(sys, place) {
+    for name in read_dir(f"{sys}/{place}") { file_remove(f"{sys}/{place}/{name}") }
+    return remove_dir(f"{sys}/{place}")
+}
+
+proc until(ms, is_so) {
+    alloc end := clock_ms() + ms
+    loop clock_ms() < end {
+        if is_so() { return true }
+        sleep_ms(20)
+    }
+    return false
+}
+
+# What a question leads to: an answer in words, or why there is none.
+proc ask(name, text, more) {
+    alloc h := tcp_connect(f"unix:{ipp.CABLES}/{name}", 0)
+    try {
+        tcp_write(h, to_bytes(text))
+        if more != none { more(h) }
+        alloc out := ""
+        loop true {
+            if length(tcp_poll([h], [], 20_000)[0]) == 0 { return out + "(nothing more)" }
+            alloc b := tcp_read(h, 65536)
+            if length(b) == 0 { return out }
+            out := out + bytes_to_string(b)
+        }
+    } finally { tcp_close(h) }
+}
+
+alloc PROGRAM := "User-Agent: test\r\nContent-Type: application/ipp\r\n"
+
+proc question(n) {
+    return ipp.packed(ipp.PRINTER_ATTRIBUTES, n, [[ipp.ABOUT, [
+        ["attributes-charset", ipp.CHARSET, ["utf-8"]], ["attributes-natural-language", ipp.LANGUAGE, ["en"]],
+        ["printer-uri", ipp.ADDRESS, ["ipp://localhost/ipp/print"]], ["requested-attributes", ipp.WORD, ["printer-state"]]]]])
+}
+# A program beside this one: what work() returns can be read when it is through.
+proc beside(work) {
+    alloc [here, there] := tcp_pair()
+    if fork() == 0 {
+        tcp_close(here)
+        alloc says := ""
+        try { says := f"{work()}" } except e { says := f"{e}" }
+        tcp_write(there, to_bytes(says))
+        exit(0)
+    }
+    tcp_close(there)
+    return here
+}
+proc what_it_says(h) {
+    alloc out := ""
+    loop true {
+        alloc b := tcp_read(h, 65536)
+        if length(b) == 0 { break }
+        out := out + bytes_to_string(b)
+    }
+    tcp_close(h)
+    return out
+}
+# Several at once, which ask one question after the other. Each has to get its own answers.
+# What went wrong, which is hopefully nothing.
+proc crowd(uri, programs, questions) {
+    proc one(i) {
+        return beside(proc() {
+            for n in 0..questions {
+                ipp.st.number := i * 1000 + n
+                if ipp.ask(ipp.question(ipp.PRINTER_ATTRIBUTES, uri), none).number != i * 1000 + n + 1 { return "somebody else's answer" }
+            }
+            return ""
+        })
+    }
+    alloc all := [one(i) for i in 0..programs]
+    return [says for says in [what_it_says(h) for h in all] if says != ""]
+}
+
+proc document(n) {
+    alloc b := bytes_repeat(0, n)
+    alloc x := 7
+    for i in 0..n {
+        x := (x * 1103515245 + 12345) & 0x7FFFFFFF
+        b[i] := x >> 16 & 255
+    }
+    return b
+}
+proc whole(file) {
+    alloc h := file_open(file, "rb")
+    try { return file_read(h, 1 << 24) } finally { file_close(h) }
+}
+
+proc ways(dir, port, service, stand_in, moods) {
+    alloc sys := dir + "/sys"
+    make_dir(sys)
+    make_dir(ipp.CABLES)
+    alloc feels := proc(word) { return word in str.split(moods, ":") }
+    alloc talk := f"{stand_in} printer:port={port}:once={dir}/begun{moods == "" ? "" : ":" + moods}"
+    alloc s := process_start([service, "--dir", ipp.CABLES, "--talk", talk, "--news", "none", "--sys", sys, "--dev", "/none", "--patience", "1500"], {stdin: "null", stdout: "null", stderr: ">" + dir + "/service.txt"})
+    sleep_ms(200)
+    plug(sys, "1-2", 5, moods)
+    alloc name := feels("nameless") ? "usb-1-2" : feels("twin") ? "made-up-1000" : "made-up-1000-mu-0001-x"
+    alloc uri := f"ipp+usb://{name}/ipp/print"
+    if not until(25_000, proc() { return file_exists(f"{ipp.CABLES}/{name}") }) {
+        emit f"it is there for others: FAILED, only {read_dir(ipp.CABLES)}"
+        process_stop(s.process, true)
+        return none
+    }
+    alloc f := find.printers()
+    alloc silent := feels("deaf") and feels("one")
+    same("it is found", [silent ? "Made Up 1000" : "Office Laser", uri, true, true], [f[0].name, f[0].uri, f[0].usb, f[0].serves])
+    if silent {
+        web.st.quiet := 1000
+        alloc why := ""
+        try { printer.look(uri) } except e { why := cmd.why(e) }
+        same("one that never answers", "nothing came for too long", why)
+    } else { talks(dir, uri, name, feels) }
+
+    pull(sys, "1-2")
+    check("it is not there any more when it is pulled out", until(5000, proc() { return length(read_dir(ipp.CABLES)) == 0 }), read_dir(ipp.CABLES))
+    alloc why := ""
+    try { printer.look(uri) } except e { why := cmd.why(e) }
+    same("what one hears then", "it is not plugged in, or switched off", why)
+    process_stop(s.process, false)
+    same("the service ends", 0, process_wait(s.process, 3000))
+    alloc wrong := [l for l in str.split(read_file(dir + "/service.txt") + read_file(dir + "/log"), "\n") if str.contains(l, "WRONG") or str.contains(l, "rror") or str.contains(l, "broken")]
+    same("nobody has done what one must not do", [], wrong)
+    return none
+}
+
+# With one that the kernel shows. Whoever has started this pulls it out at the end, and looks
+# at the documents.
+proc real(service, moods) {
+    alloc s := process_start([service], {stdin: "null", stdout: "null"})
+    alloc there := []
+    check("it is there for others", until(30_000, proc() {
+        # without the service for names nobody can say what there is on the network
+        try { there := find.printers() } except e { }
+        return length(there) > 0
+    }), there)
+    alloc f := there[0]
+    same("it is found", ["Office Laser", "ipp+usb://made-up-1000-mu-0001-x/ipp/print", true, true], [f.name, f.uri, f.usb, f.serves])
+    talks(none, f.uri, "made-up-1000-mu-0001-x", proc(word) { return word in str.split(moods, ":") })
+    emit "pull it out"
+    check("it is not there any more when it is pulled out", until(30_000, proc() { return length(read_dir(ipp.CABLES)) == 0 }), read_dir(ipp.CABLES))
+    process_stop(s.process, false)
+    same("the service ends", 0, process_wait(s.process, 5000))
+    return none
+}
+
+# `dir` is where the documents arrive, or none when that is somewhere else.
+proc talks(dir, uri, name, feels) {
+    web.st.quiet := 20_000
+    alloc p := printer.look(uri)
+    same("what it says about itself", ["Office Laser", "2nd floor", true], [p.name, p.place, p.takes])
+    same("eight programs ask at the same time", [], crowd(uri, 8, feels("slow") ? 1 : 6))
+
+    # the head of a question can have any length, also one that fills a packet
+    alloc q := question(5)
+    alloc codes := []
+    for n in 380..396 {
+        alloc said := ask(name, f"POST /ipp/print HTTP/1.1\r\nHost: x\r\n{PROGRAM}X-More: {str.repeat("m", n)}\r\nConnection: close\r\nContent-Length: {length(q)}\r\n\r\n", proc(h) { tcp_write(h, q) })
+        append(codes, str.split(said + "  ", " ")[1])
+    }
+    same("questions of all lengths", ["200"], [c for i, c in codes if i == 0 or c != "200"])
+    alloc one := to_bytes(f"POST /ipp/print HTTP/1.1\r\nHost: x\r\n{PROGRAM}Expect: 100-continue\r\nContent-Length: {length(q)}\r\n\r\n") + q
+    alloc last := to_bytes(f"POST /ipp/print HTTP/1.1\r\nHost: x\r\n{PROGRAM}Connection: close\r\nContent-Length: {length(q)}\r\n\r\n") + q
+    alloc several := ask(name, "\r\n", proc(h) { tcp_write(h, one + one + last) })
+    same("several questions on one connection", feels("endless") ? [1, 1] : [3, 2], [length(str.split(several, "HTTP/1.1 200 OK")) - 1, length(str.split(several, "HTTP/1.1 100 Continue")) - 1])
+    same("old and wrong questions", ["505", "400", "400", "400", "405"], [str.split(ask(name, x, none) + "  ", " ")[1] for x in [
+        "GET / HTTP/1.0\r\n\r\n", "hello\r\n\r\n", "GET / HTTP/1.1\r\nno header\r\n\r\n", "POST / HTTP/1.1\r\nContent-Length: -5\r\n\r\n", "CONNECT a:1 HTTP/1.1\r\n\r\n"]])
+    same("a page that is not there", "404", str.split(ask(name, "GET /x HTTP/1.1\r\nConnection: close\r\n\r\n", none), " ")[1])
+
+    # documents
+    alloc big := document(700_001)
+    if feels("early") {
+        alloc why := ""
+        try { printer.send(p, "image/pwg-raster", [], {title: "Letter", user: "ada"}, [big], proc(n) { return none }) } except e { why := cmd.why(e) }
+        check("it says no before it has everything", str.contains(why, "413"), why)
+        same("and can be asked again", "Office Laser", printer.look(uri).name)
+        return none
+    }
+    # somebody else looks how it is going
+    alloc other := beside(proc() { return [printer.look(uri).name for i in 0..5] == ["Office Laser" for i in 0..5] })
+    alloc n := printer.send(p, "image/pwg-raster", [], {title: "Letter", user: "ada"}, [big], proc(n) { return none })
+    check("a document arrives as it was", dir == none or whole(f"{dir}/{n}") == big, "something else")
+    same("while others ask", "true", what_it_says(other))
+    check("it is printed", until(5000, proc() { return printer.follow(p, n).state == "done" }), printer.follow(p, n))
+
+    # one that comes in chunks, whose length nobody knows
+    alloc head := ipp.packed(ipp.PRINT_JOB, 77, [[ipp.ABOUT, [
+        ["attributes-charset", ipp.CHARSET, ["utf-8"]], ["attributes-natural-language", ipp.LANGUAGE, ["en"]],
+        ["printer-uri", ipp.ADDRESS, ["ipp://localhost/ipp/print"]], ["document-format", ipp.FORMAT, ["image/urf"]]]]])
+
+    # somebody hangs up in the middle, and after asking
+    for i in 0..4 {
+        alloc h := tcp_connect(f"unix:{ipp.CABLES}/{name}", 0)
+        tcp_write(h, to_bytes(f"POST /ipp/print HTTP/1.1\r\nHost: x\r\n{PROGRAM}Content-Length: 500000\r\n\r\n") + head + big[:100_000])
+        if i % 2 == 1 { sleep_ms(50) }
+        tcp_close(h)
+    }
+    for i in 0..4 {
+        alloc h := tcp_connect(f"unix:{ipp.CABLES}/{name}", 0)
+        tcp_write(h, last)
+        if i % 2 == 1 { sleep_ms(20) }
+        tcp_close(h)
+    }
+    same("after eight that hung up", [], crowd(uri, 4, 2))
+    n := printer.send(p, "image/pwg-raster", [], {title: "Letter", user: "ada"}, [big], proc(n) { return none })
+    check("the next document is whole", dir == none or whole(f"{dir}/{n}") == big, "something else")
+    return none
+}
+
+if args[1] == "plug" { plug(args[2], args[3], int(args[4]), args[5]) } elif args[1] == "pull" { pull(args[2], args[3]) } elif args[1] == "ways" { ways(args[2], args[3], args[4], args[5], args[6]) } elif args[1] == "real" { real(args[2], args[3]) } elif args[1] == "document" { put(args[2], document(700_001)) }

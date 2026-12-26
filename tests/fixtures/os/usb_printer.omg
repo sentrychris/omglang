@@ -1,0 +1,371 @@
+;;;omg
+# A printer on USB that does not exist: IPP over USB (class 7, subclass 1, protocol 4). What is
+# asked on one of its interfaces goes to a printer that listens on a port of this computer
+# (tests/print/printer.omg, or another one), and the answers go back:
+#
+#     usb_thing SOCKET printer:port=6310
+#
+# It insists on what the standard wants of whoever asks ("USB Print Interface Class IPP Protocol
+# Specification", 2012): HTTP/1.1 and "Host: localhost". What is wrong is written to the
+# standard error. More parts say what is odd about it:
+#
+#     one, three   so many interfaces (two otherwise)
+#     alt          each is an old printer in setting 0, and speaks IPP in setting 1
+#     second       it speaks IPP only in its second configuration
+#     chunks       answers come in chunks
+#     endless      they do not say how long they are
+#     empty        there are empty packets in front of an answer and in it
+#     crumbs       an answer comes in packets of 40 bytes
+#     full         an answer that fills its last packet has no end that one could see
+#     early        an answer to a document comes before all of that is there
+#     left         an answer that somebody else has asked for is still there
+#     halfway      somebody else has stopped in the middle of a document: until it is told to
+#                  forget that, it takes everything for the rest
+#     proud        it does not know the request with which one makes it forget
+#     deaf         the first interface never answers, not even after that
+#     nameless     it says nothing about itself
+#     twin         another one of the same kind and without a number
+#     slow         it is late with every answer
+#     once=FILE    this program ends and begins again and again, but the printer is the same
+#                  one: "left" and "halfway" are over when it was reset (FILE is made then)
+
+import "usb_redir.omg" as redir
+import "std/bytes" as bytes
+import "std/str" as str
+
+alloc HALF := 100_000                   # what is missing of the document of somebody else
+alloc NOTHING := to_bytes([])
+
+# One interface.
+class Lane {
+    proc init(number) {
+        self.number := number
+        self.setting := 0
+        self.h := none                  # the connection to the printer
+        self.head := NOTHING            # of a question, as far as it is there
+        self.left := 0                  # bytes of its document that are missing,
+        self.chunked := false           # or it has chunks:
+        self.tail := NOTHING            # its last bytes
+        self.outs := []                 # transfers that are not through: [id, bytes, how many went]
+        self.answer := NOTHING
+        self.late := []                 # [when, message]
+        self.asked := 0                 # how many questions there are without an answer
+        self.swallows := 0
+        self.answered := false          # before all of the question was there
+    }
+}
+
+class Printer extends redir.Device {
+    alloc texts := ["Made Up", "Made Up 1000", "MU 0001/x"]
+
+    proc init() {
+        self.port := 0
+        self.moods := []
+        self.lanes := []
+        self.count := 2                 # interfaces
+        self.begun := false
+        self.once := none
+    }
+    proc mood(word) {
+        if str.starts_with(word, "port=") {
+            self.port := int(word[5:])
+            return none
+        }
+        if str.starts_with(word, "once=") {
+            self.once := word[5:]
+            self.begun := file_exists(self.once)
+            return none
+        }
+        if word == "one" { self.count := 1 } elif word == "three" { self.count := 3 } elif word == "nameless" { self.texts := ["", "", ""] } elif word == "twin" { self.texts := ["Made Up", "Made Up 1000", ""] } elif not (word in ["alt", "second", "chunks", "endless", "empty", "crumbs", "full", "early", "left", "halfway", "proud", "deaf", "slow"]) { panic("there is no " + word) }
+        append(self.moods, word)
+        return none
+    }
+    proc feels(word) { return word in self.moods }
+
+    proc describe() {
+        alloc all := NOTHING
+        alloc old := NOTHING
+        for i in 0..self.count {
+            alloc ends := redir.bulk(0x81 + i, 512) + redir.bulk(i + 1, 512)
+            all := all + redir.interface(i, 0, 2, 7, 1, self.feels("alt") ? 2 : 4)
+            if not self.feels("alt") { all := all + redir.says([10, 0x21, 1, 1, 0, 4, [1, 2], 0, 0]) }
+            all := all + ends
+            if self.feels("alt") { all := all + redir.interface(i, 1, 2, 7, 1, 4) + ends }
+            old := old + redir.interface(i, 0, 2, 7, 1, 2) + ends
+        }
+        return self.feels("second") ? [redir.configuration(1, old), redir.configuration(2, all)] : [redir.configuration(1, all)]
+    }
+
+    # Plugged in, or reset: nothing is left of what was before.
+    proc start_over(config) {
+        if length(self.configs) == 0 { self.configs := self.describe() }
+        super.start_over(config)
+        for l in self.lanes { self.forget_all(l) }
+        self.lanes := [Lane(i) for i in 0..self.count]
+        if config == 0 or self.begun { return none }
+        self.begun := true
+        if self.once != none { file_close(file_open(self.once, "w")) }
+        if self.feels("left") { for l in self.lanes { self.say(0x81 + l.number, string_bytes("HTTP/1.1 200 OK\r\nContent-Type: application/ipp\r\nContent-Length: 9\r\n\r\n") + to_bytes([1, 1, 0, 0, 0, 0, 0, 1, 3])) } }
+        if self.feels("halfway") { self.lanes[0].swallows := HALF }
+        return none
+    }
+    # An interface has got another setting.
+    proc changed() {
+        for i, l in self.lanes { if l.setting != self.setting(l.number) { self.fresh(i) } }
+        return none
+    }
+    proc fresh(i) {
+        alloc l := self.lanes[i]
+        self.forget_all(l)
+        self.lanes[i] := Lane(l.number)
+        self.lanes[i].setting := self.setting(l.number)
+        self.has[0x81 + l.number] := []
+        return none
+    }
+    proc forget_all(l) {
+        if l.h != none {
+            tcp_close(l.h)
+            self.others := [h for h in self.others if h != l.h]
+        }
+        l.h := none
+        for o in l.outs { self.send(redir.BULK, o[0], self.bulk_head(l.number + 1, redir.REFUSED, 0)) }
+        l.outs := []
+        return none
+    }
+
+    proc asked(kind, request, value, index, len, data) {
+        if kind != 0x21 or request != 2 or self.feels("proud") { return none }
+        # SOFT_RESET
+        if index < length(self.lanes) { self.fresh(index) }
+        return NOTHING
+    }
+
+    proc ready(l) {
+        if self.feels("alt") and self.setting(l.number) != 1 { return false }
+        return not self.feels("second") or self.config == 2
+    }
+
+    proc on_bulk(id, b) {
+        alloc address := b[0]
+        if address >= 0x80 { return super.on_bulk(id, b) }
+        alloc l := self.lanes[address - 1]
+        if not self.ready(l) { return self.send(redir.BULK, id, self.bulk_head(address, redir.REFUSED, 0)) }
+        append(l.outs, [id, b[10:], 0])
+        return self.push(l)
+    }
+    proc forget(id) {
+        for l in self.lanes {
+            for i, o in l.outs {
+                if o[0] == id {
+                    list_pop(l.outs, i)
+                    return self.send(redir.BULK, id, self.bulk_head(l.number + 1, redir.CANCELLED, 0))
+                }
+            }
+        }
+        return super.forget(id)
+    }
+
+    proc wrong(what) {
+        file_write(file_open("/dev/stderr", "w"), f"WRONG: {what}\n")
+        return none
+    }
+
+    # Take what has come, as far as the printer takes it.
+    proc push(l) {
+        loop length(l.outs) > 0 {
+            alloc o := l.outs[0]
+            alloc n := length(o[1])
+            if o[2] < n {
+                alloc went := self.eat(l, o[1], o[2])
+                if went == 0 { return none }
+                o[2] += went
+                continue
+            }
+            list_pop(l.outs, 0)
+            self.send(redir.BULK, o[0], self.bulk_head(l.number + 1, redir.OK, n))
+        }
+        return none
+    }
+    # How many bytes of b[at:] were taken.
+    proc eat(l, b, at) {
+        alloc n := length(b) - at
+        if self.feels("deaf") and l.number == 0 { return n }
+        if l.swallows > 0 {
+            alloc some := n < l.swallows ? n : l.swallows
+            l.swallows -= some
+            return some
+        }
+        if l.left == 0 and not l.chunked {
+            # the head of a question
+            alloc from := length(l.head)
+            alloc text := l.head + b[at:]
+            alloc end := str_find(latin(text[:8000]), "\r\n\r\n")
+            if end < 0 {
+                l.head := text
+                return n
+            }
+            l.head := NOTHING
+            self.begins(l, str.split(latin(text[:end]), "\r\n"))
+            self.pass(l, text[:end + 4], 0, true)
+            return end + 4 - from
+        }
+        # What still comes of a document that was answered already is not wanted.
+        alloc some := not l.chunked and n > l.left ? l.left : n
+        alloc went := l.answered ? some : self.pass(l, b[at:at + some], 0, false)
+        if l.chunked {
+            # it ends with "0\r\n\r\n"
+            l.tail := l.tail + b[at:at + went]
+            if length(l.tail) > 7 { l.tail := l.tail[length(l.tail) - 7:] }
+            if str.ends_with(latin(l.tail), "\r\n0\r\n\r\n") { self.all_there(l) }
+        } else {
+            l.left -= went
+            if l.left == 0 { self.all_there(l) }
+        }
+        return went
+    }
+    proc all_there(l) {
+        l.chunked := false
+        l.left := 0
+        l.answered := false
+        return none
+    }
+
+    proc begins(l, lines) {
+        alloc said := {}
+        for line in lines[1:] { said[str.to_lower(line[:str_find(line, ":")])] := str.trim(line[str_find(line, ":") + 1:]) }
+        if not str.ends_with(lines[0], " HTTP/1.1") { self.wrong(f"a question that begins with {lines[0]}") }
+        if not has_key(said, "host") or str.split(said.host, ":")[0] != "localhost" { self.wrong("the name of the host is not localhost") }
+        for name in ["connection", "expect", "upgrade", "proxy-connection", "te"] { if has_key(said, name) { self.wrong(f"{name} is nothing for a cable") } }
+        l.left := has_key(said, "content-length") ? int(said["content-length"]) : 0
+        l.chunked := has_key(said, "transfer-encoding")
+        l.tail := NOTHING
+        l.asked += 1
+        l.answered := false
+        if self.feels("early") and (l.left > 60_000 or l.chunked) {
+            l.answered := true
+            l.asked -= 1
+            self.speak(l, string_bytes("HTTP/1.1 413 Too Large\r\nContent-Length: 6\r\n\r\nno, no"))
+        }
+        return none
+    }
+
+    # To the printer. All of it, or as much as it takes at the moment.
+    proc pass(l, b, at, all) {
+        if l.h == none {
+            l.h := tcp_connect("127.0.0.1", self.port)
+            tcp_nonblocking(l.h, true)
+            append(self.others, l.h)
+        }
+        if l.answered { return length(b) }
+        try {
+            loop at < length(b) {
+                alloc n := tcp_write(l.h, b, at)
+                if n == 0 {
+                    if not all { return at }
+                    tcp_poll([], [l.h], 100)
+                }
+                at += n
+            }
+        } except e { return length(b) }     # it has hung up: other() sees that
+        return length(b)
+    }
+
+    # The printer says something. It goes on when all of the answer is there.
+    proc other(h) {
+        for l in self.lanes {
+            if l.h != h { continue }
+            alloc b := to_bytes([])
+            try { b := tcp_read(h, 65536) } except e { }
+            if b == false { return none }
+            if length(b) == 0 {
+                # Somebody on a cable cannot hang up: it just says nothing any more.
+                tcp_close(h)
+                l.h := none
+                self.others := [o for o in self.others if o != h]
+                return none
+            }
+            l.answer := l.answer + b
+            loop length(l.answer) > 0 {
+                alloc text := latin(l.answer)
+                alloc end := str_find(text, "\r\n\r\n")
+                if end < 0 { return none }
+                alloc size := 0
+                for line in str.split(text[:end], "\r\n") { if str.starts_with(str.to_lower(line), "content-length:") { size := int(str.trim(line[15:])) } }
+                if length(l.answer) < end + 4 + size { return none }
+                alloc message := l.answer[:end + 4 + size]
+                l.answer := l.answer[end + 4 + size:]
+                if text[:12] != "HTTP/1.1 100" { l.asked -= 1 }
+                self.speak(l, message)
+            }
+        }
+        return none
+    }
+
+    proc speak(l, message) {
+        if self.feels("slow") {
+            append(l.late, [time_ms() + 700, message])
+            return none
+        }
+        return self.speak_now(l, message)
+    }
+    proc speak_now(l, message) {
+        alloc address := 0x81 + l.number
+        alloc end := str_find(latin(message), "\r\n\r\n") + 4
+        alloc [head, body] := [message[:end], message[end:]]
+        if self.feels("chunks") or self.feels("endless") {
+            alloc lines := [line for line in str.split(latin(head[:end - 4]), "\r\n") if not str.starts_with(str.to_lower(line), "content-length:")]
+            if self.feels("chunks") {
+                append(lines, "Transfer-Encoding: chunked")
+                alloc parts := []
+                loop length(body) > 0 {
+                    alloc n := length(body) > 100 ? 100 : length(body)
+                    append(parts, string_bytes(f"{hex(n)};x=\"1\"\r\n") + body[:n] + string_bytes("\r\n"))
+                    body := body[n:]
+                }
+                body := bytes.concat(parts + [string_bytes("0\r\nX-Last: yes\r\n\r\n")])
+            }
+            head := string_bytes(list_join(lines, "\r\n") + "\r\n\r\n")
+        }
+        if self.feels("full") and length(head) + length(body) > 512 {
+            # as many bytes as fill the last packet, in the head
+            alloc short := (-(length(head) + length(body) + 5)) % 512
+            head := string_bytes("HTTP/1.1 200 OK\r\n" + "X: " + str.repeat("x", short) + "\r\n") + head[str_find(latin(head), "\r\n") + 2:]
+        }
+        if self.feels("full") or self.feels("early") {
+            self.say(address, head + body)
+            return none
+        }
+        for part in [head, body] {
+            alloc size := self.feels("crumbs") ? 40 : length(part)
+            loop length(part) > 0 {
+                if self.feels("empty") { self.say(address, NOTHING) }
+                alloc n := length(part) > size ? size : length(part)
+                self.say(address, part[:n])
+                part := part[n:]
+            }
+        }
+        return none
+    }
+
+    # On a real cable a transfer ends when it is full or a packet is not. So one that wants more
+    # than a message with whole packets has goes on waiting.
+    proc give(address) {
+        if self.feels("full") and has_key(self.waits, address) and has_key(self.has, address) and length(self.waits[address]) > 0 and length(self.has[address]) == 1 {
+            alloc n := length(self.has[address][0])
+            if n > 0 and n % 512 == 0 and self.waits[address][0][1] > n { return none }
+        }
+        return super.give(address)
+    }
+
+    proc tick() {
+        for l in self.lanes {
+            self.push(l)
+            loop length(l.late) > 0 and l.late[0][0] <= time_ms() { self.speak_now(l, list_pop(l.late, 0)[1]) }
+        }
+        return none
+    }
+}
+
+# Bytes as letters, one for one.
+proc latin(b) { return list_join([chr(x) for x in b], "") }
+proc hex(n) { return n < 16 ? "0123456789abcdef"[n] : hex(n // 16) + hex(n % 16) }
