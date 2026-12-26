@@ -109,6 +109,8 @@ assert_eq "what it knows of itself" "$USER $(getent passwd "$USER" | cut -d: -f6
 assert_eq "nothing of the service's own" "" "$(SECRET=1 $S 127.0.0.1 'echo $SECRET$OMG_NATIVE' < /dev/null)"
 assert_eq "what somebody types" "got words, and then the end" "$(echo words | $S 127.0.0.1 'read a; read b || echo "got $a, and then the end"')"
 assert_eq "a command that a signal ends" "255 KILL" "$($S 127.0.0.1 'kill -KILL $$' < /dev/null > "$W/out" 2>&1; echo "$?" "$(grep -o 'KILL' "$W/out")")"
+assert_eq "that is said after all that the command has said" "aassh: over there the command was ended by the signal KILL" \
+    "$($S 127.0.0.1 'head -c 300000 /dev/zero | tr "\0" a; kill -KILL $$' < /dev/null 2>&1 | { sleep 1; tail -c 59; })"
 assert_eq "only words about the language come along" "de " "$(LC_WORDS=de EVIL=x $S -o SendEnv=LC_WORDS -o SetEnv=EVIL=y 127.0.0.1 'echo $LC_WORDS $EVIL' < /dev/null) "
 head -c 8000000 /dev/urandom > "$W/data"
 SUM=$(md5sum < "$W/data")
