@@ -192,6 +192,7 @@ int memcmp(const void *a, const void *b, __SIZE_TYPE__ n) { return (int)(S)i__me
 
 #define WORD(p) ((W *)(uintptr_t)(p))
 ALWAYS W i__mfence(void) { __atomic_thread_fence(__ATOMIC_SEQ_CST); return 0; }
+ALWAYS W i__sync_code(W p, W n) { __builtin___clear_cache((char *)p, (char *)p + n); return 0; }
 #if defined(__aarch64__)
 /* A load-acquire and a store-release still let what is around them pass
  * into the middle; a lock of x86-64 does not. */
