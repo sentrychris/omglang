@@ -386,6 +386,7 @@ proc tcp_end(sk, err) {
     tk_set(sk, TK_ACK_NOW, 0)
     tk_set(sk, TK_END_AT, 0)
     chain_out(sk, SK_BY_WAY)
+    if (tk(sk, SK_OPTIONS) & SKO_OUR_PORT) == 0 { chain_out(sk, SK_BY_PORT) }
     net_event_at(sk)
     # One that waits to be accepted still is, as on Linux: the program finds out then.
     alloc parent := tk(sk, TK_PARENT)
@@ -1536,7 +1537,8 @@ proc tcp_place(here, port, there, rport) {
     return rng_name(place, (port << 16) | rport)
 }
 
-proc tcp_begin(sk, state) {
+# A connection begins, with this number, or if it is 0 with the next that it can have.
+proc tcp_begin(sk, state, iss) {
     # Between the same two places the numbers go up all the time (RFC 6528), by 16 every
     # microsecond, so that a new call cannot be taken for the rest of an earlier one, and
     # the other side can tell that it is new.
@@ -1545,7 +1547,7 @@ proc tcp_begin(sk, state) {
     if cpu_mhz > 0 {
         us := __udiv(__rdtsc(), cpu_mhz)
     }
-    alloc iss := (place + us * 16) & 0xFFFFFFFF
+    if iss == 0 { iss := (place + us * 16) & 0xFFFFFFFF }
     tcp_begin_at(sk, state, iss, place)
     return tcp_send_syn(sk)
 }
@@ -1592,7 +1594,7 @@ proc tcp_on_listen(parent) {
         return tcp_no_place(0)
     }
     tcp_take_syn(sk)
-    return tcp_begin(sk, TS_SYN_RCVD)
+    return tcp_begin(sk, TS_SYN_RCVD, 0)
 }
 
 # A call is lost: `full` says that the program does not accept as fast as they come.
@@ -1616,7 +1618,7 @@ proc tcp_child(parent) {
         return 0
     }
     tk_set(sk, SK_OWNER, tk(parent, SK_OWNER))
-    tk_set(sk, SK_LPORT, sg_dport)
+    sk_be_guest(sk, sg_dport)
     tk_set(sk, SK_SPEAKS, tk(parent, SK_SPEAKS))
     addr_copy(sk + SK_LADDR, sg_dst)
     addr_copy(sk + SK_RADDR, sg_src)
@@ -1646,6 +1648,9 @@ proc tcp_on_syn_sent(sk) {
             return tcp_refuse()
         }
         good_ack := 1
+    }
+    if tk(sk, TK_STAMP_AT) != 0 and sg_stamped and seq_diff(sg_stamp, tk(sk, TK_STAMP)) < 0 and (sg_flags & TF_RST) == 0 {
+        return 0                            # from the connection before this one
     }
     if (sg_flags & TF_RST) != 0 {
         if good_ack != 0 {
@@ -1958,32 +1963,62 @@ proc stream_open(speaks) {
     return sk
 }
 
-# Whether another socket listens there already, or will, at the same address or at any.
-# Two that say that they do not mind can have the same port as long as none listens.
+# Whether another socket has the port already, at the same address or at any. Two that say
+# that they do not mind can have the same as long as none listens. What is left of a
+# connection that has ended counts too, as everywhere: a server that is started again soon
+# has to say that it does not mind.
 proc tcp_port_used(sk, addr, port) {
+    return tcp_in_way(sk, addr, port, sk_port_first(port)) or tcp_in_way(sk, addr, port, sk_guest_first(port))
+}
+
+# The same for those in the chain that begins with `next`.
+proc tcp_in_way(sk, addr, port, next) {
     alloc hears := sk_hears(tk(sk, SK_SPEAKS), addr)
-    alloc next := sk_port_first(port)
     loop next != 0 {
         alloc other := next
         next := sk_port_next(other)
-        if other == sk or sk_apart(sk, other) {
+        if other == sk or tk(other, SK_LPORT) != port or tk(other, SK_KIND) != SK_TCP or sk_apart(sk, other) {
             continue
         }
-        if tk(other, SK_KIND) != SK_TCP or tk(other, SK_LPORT) != port {
+        if tk(other, TK_STATE) != TS_LISTEN and (tk(sk, SK_OPTIONS) & tk(other, SK_OPTIONS) & SKO_REUSE) != 0 {
             continue
         }
-        alloc st := tk(other, TK_STATE)
         alloc there := other + SK_LADDR
-        if st != TS_LISTEN and (tk(sk, SK_OPTIONS) & tk(other, SK_OPTIONS) & SKO_REUSE) != 0 {
+        if (sk_hears(tk(other, SK_SPEAKS), there) & hears) == 0 {
             continue
         }
-        if (st == TS_LISTEN or (st == TS_CLOSED and tk(other, TK_ERROR) == 0)) and (sk_hears(tk(other, SK_SPEAKS), there) & hears) != 0 {
-            if (addr_is_none(addr) or addr_is_none(there) or addr_same(addr, there)) and sk_spread(sk, other) == 0 {
-                return 1
-            }
+        if (addr_is_none(addr) or addr_is_none(there) or addr_same(addr, there)) and sk_spread(sk, other) == 0 {
+            return 1
         }
     }
     return 0
+}
+
+# Whether a call may have the place of `old`, a connection between the same two ports. It
+# may if that has ended and only waits for stragglers, because the time stamps of the new
+# one are newer than all of those (RFC 6191). A program that has chosen the port wants just
+# that. What connect chooses has to be a second old, and tcp_tw_reuse says where it may
+# be: 1 everywhere, 2 inside this machine.
+proc tcp_may_follow(old, chosen) {
+    if tk(old, TK_STATE) != TS_TIME_WAIT or tk(old, TK_STAMPS) == 0 {
+        return 0
+    }
+    if chosen {
+        return 1
+    }
+    alloc where := setting(Setting.again)
+    if where == 2 and addr_is_ours(old + SK_RADDR) == 0 { where := 0 }
+    return where != 0 and pit_ticks - tk(old, TK_STAMP_AT) > pit_hz
+}
+
+# Take the place of `old`. Returns the number to begin with, which is beyond all of its.
+proc tcp_follow(sk, old) {
+    alloc iss := seq_add(tk(old, TK_SND_NXT), 65535 + 2)
+    tk_set(sk, TK_STAMP, tk(old, TK_STAMP))
+    tk_set(sk, TK_STAMP_AT, tk(old, TK_STAMP_AT))
+    tally(AT_TCP + TcpCount.time_waits_reused)
+    tcp_end(old, 0)
+    return max2(iss, 1)
 }
 
 proc stream_any_port(sk) {
@@ -2094,19 +2129,18 @@ proc stream_connect(sk, addr, port, ticks) {
         if r == NET_ENETUNREACH { tally(ip_at(addr) + IpCount.out_no_routes) }
         if r == 0 { r := fw_out(IP_TCP, addr, port) }
         if r == 0 {
-            if tk(sk, SK_LPORT) == 0 {
-                tk_set(sk, SK_LPORT, sk_free_way(tk(sk, SK_PORTS), here, addr, port))
-                if tk(sk, SK_LPORT) == 0 { r := NET_EADDRNOTAVAIL }
-            } elif tcp_find(here, tk(sk, SK_LPORT), addr, port) != 0 {
-                r := NET_EADDRNOTAVAIL
-            }
+            alloc chosen := tk(sk, SK_LPORT) != 0
+            alloc from := chosen ? tk(sk, SK_LPORT) : sk_free_way(tk(sk, SK_PORTS), here, addr, port)
+            alloc old := tcp_find(here, from, addr, port)
+            if from == 0 or (old != 0 and tcp_may_follow(old, chosen) == 0) { r := NET_EADDRNOTAVAIL }
             if r == 0 {
+                if chosen == 0 { sk_be_guest(sk, from) }
                 tk_set(sk, TK_ERROR, 0)
                 addr_copy(sk + SK_LADDR, here)
                 addr_copy(sk + SK_RADDR, addr)
                 tk_set(sk, SK_RPORT, port)
                 tally(AT_TCP + TcpCount.active_opens)
-                tcp_begin(sk, TS_SYN_SENT)
+                tcp_begin(sk, TS_SYN_SENT, old != 0 ? tcp_follow(sk, old) : 0)
                 tk_set(sk, TK_WAITS_SINCE, pit_ticks)
                 if ticks == 0 {
                     r := NET_EINPROGRESS    # even if the answer is there already
