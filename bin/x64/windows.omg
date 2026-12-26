@@ -125,6 +125,7 @@ proc os_leave() {
 
 proc os_exit(code) {
     os_leave()
+    os_profile_over()
     __wincall1(__import("kernel32.dll!ExitProcess"), code)
     return 0
 }
@@ -556,6 +557,10 @@ proc os_umask(mask) {
 proc os_close(fd) {
     __wincall1(__import("kernel32.dll!CloseHandle"), fd)
     return 0
+}
+
+proc os_close_lost(code) {
+    return 1
 }
 
 # Read up to n bytes: the count, 0 at the end, or minus the error code.
@@ -2977,7 +2982,10 @@ proc ow_rest() {
 # (x and y in out), 6 a mouse button went down and 7 up (x, y and the
 # button: 1 left, 2 middle, 3 right), 8 the wheel turned (x, y, and
 # the notches: positive away from the user). With 5 to 8 the fourth word
-# is what was held down, as with a key. Any window that has to be painted
+# is what was held down, as with a key. With 1 and 9 the third is the number of
+# the key itself, from 1 to 511, or 0 when nobody knows, and then a key let go
+# need not have a name. 10: the keyboard is another window's now, which
+# matters while a key is down. Any window that has to be painted
 # again is, whichever the program asks about.
 proc os_win_event(win, out) {
     alloc msg := ow_msg
@@ -3003,6 +3011,15 @@ proc os_win_event(win, out) {
                 return 3
             }
         }
+        # That the keyboard is another window's is sent past the program, to the
+        # class. While a key is down it is asked for.
+        alloc keys := __peek64(win + WIN_KEYS)
+        if keys != 0 and __peek64(keys + KEYS_HERE) != 0 {
+            if __wincall0(__import("user32.dll!GetFocus")) != hwnd {
+                __poke64(keys + KEYS_HERE, 0)
+                return 10
+            }
+        }
         if os_u32(__wincall5(__import("user32.dll!PeekMessageW"), msg, hwnd, 0, 0, 1)) == 0 {
             if ow_rest() {
                 continue
@@ -3013,6 +3030,9 @@ proc os_win_event(win, out) {
         alloc wparam := __peek64(msg + 16)
         alloc lparam := __peek64(msg + 24)
         alloc kind := 0
+        # Which key it is, also for the character that comes of it: the number
+        # that the keyboard has for it, and whether it is one of the added keys.
+        __poke64(out + 16, (lparam >> 16) & 511)
         if what == 256 or what == 260 {                      # WM_KEYDOWN, WM_SYSKEYDOWN
             alloc mods := ow_mods()
             alloc key := ow_key(wparam & 65535)
@@ -3034,7 +3054,7 @@ proc os_win_event(win, out) {
                     key := ow_ctrl_key(vk)
                 }
             }
-            if key != 0 {
+            if key != 0 or __peek64(out + 16) != 0 {
                 __poke64(out, key)
                 __poke64(out + 8, ow_mods())
                 kind := 9
@@ -3445,6 +3465,7 @@ proc os_ffi_free(ptr) {
 
 alloc PROFILE_WORDS := 1000                # the most of one sample
 alloc PROFILE_SHORT := 5000000             # ns without a place that are told at once
+alloc PROFILE_MARK := 5715713291107648077  # beside the place of a Profile: see os_profile_over()
 
 alloc Profile := __layout({
     fd: 8,
@@ -3455,6 +3476,8 @@ alloc Profile := __layout({
     cycles: 8,                             # of the processor: the program's by then
     counter: 8,                            # and all of them
     short: 8,                              # ns without a place, not told yet
+    looking: 8,                            # 1 while a sample is taken and told
+    over: 8,                               # 1 when the program ends
     cell: [8, 4],
     out: [8, 1001],
     room: [1, 16],
@@ -3467,6 +3490,10 @@ proc os_profile_start(fd, top) {
     p.fd := fd
     p.top := top
     p.short := 0
+    p.looking := 0
+    p.over := 0
+    __poke64(top + 8, p)
+    __poke64(top + 16, p ^ PROFILE_MARK)
     alloc me := __wincall0(__import("kernel32.dll!GetCurrentProcess"))
     alloc thread := __wincall0(__import("kernel32.dll!GetCurrentThread"))
     if os_u32(__wincall7(__import("kernel32.dll!DuplicateHandle"), me, thread, me, p + Profile.thread, 0, 0, 2)) == 0 {
@@ -3481,6 +3508,26 @@ proc os_profile_start(fd, top) {
     p.counter := __rdtsc()
     if __wincall6(__import("kernel32.dll!CreateThread"), 0, 0, __sym("profile_tick"), p, 0, 0) == 0 {
         return -1
+    }
+    return 0
+}
+
+# The program ends. ExitProcess ends the other threads first; if ours has just
+# asked for the program to be stopped, the program stands still from then on,
+# with nobody left to let it go on. And Wine keeps the connection open if it was
+# just being used. So the sample that is being taken has to be over before.
+#
+# The program does not know the Profile, which was made before it began. Its
+# address is in the 32 bytes above the first return address: Windows leaves
+# them to the first proc of a process, and says nothing about what they hold.
+proc os_profile_over() {
+    alloc p := Profile(__peek64(rt_entry_rsp + 8))
+    if __peek64(rt_entry_rsp + 16) != p ^ PROFILE_MARK {
+        return 0
+    }
+    __xchg(p + Profile.over, 1)
+    loop p.looking != 0 {
+        __wincall1(__import("kernel32.dll!Sleep"), 0)
     }
     return 0
 }
@@ -3521,7 +3568,9 @@ proc os_profile_tick(b) {
     alloc context := (p.context + 15) & -16
     loop true {
         __wincall1(__import("kernel32.dll!Sleep"), 1)
-        if os_u32(__wincall1(__import("kernel32.dll!SuspendThread"), p.thread)) == 4294967295 {
+        __xchg(p + Profile.looking, 1)
+        if p.over != 0 or os_u32(__wincall1(__import("kernel32.dll!SuspendThread"), p.thread)) == 4294967295 {
+            p.looking := 0
             return 0
         }
         __poke32(context + 48, 1048579)    # CONTEXT_CONTROL | CONTEXT_INTEGER
@@ -3564,7 +3613,9 @@ proc os_profile_tick(b) {
                 p.short := 0
             }
         }
-        if out[0] > 0 and os_profile_say(p) < 0 {
+        alloc heard := out[0] == 0 or os_profile_say(p) >= 0
+        p.looking := 0
+        if heard == false {
             return 0
         }
     }
