@@ -60,7 +60,9 @@ alloc AS_LOW           := 240                     # memory that a program asks f
 alloc AS_TOP           := 248                     # and its stack ends here
 alloc AS_NO_CODE       := 256                     # MDWE_*: what prctl(PR_SET_MDWE) has set
 alloc AS_HIDDEN        := 264                     # 1: pages may be there that it must not touch, see as_protect
-alloc AS_SIZE          := 272
+alloc AS_PAST          := 272                     # as_find_gap has been here: there is no gap before it
+alloc AS_GAP           := 280                     # of more than this
+alloc AS_SIZE          := 288
 
 alloc MDWE_ON          := 1                       # nothing new can be run
 alloc MDWE_ONLY_HERE   := 2                       # that is not for its children
@@ -72,9 +74,10 @@ alloc AREA_FILE        := 24                      # the open file object that it
 alloc AREA_OFF         := 32                      # from where on
 alloc AREA_SIZE        := 40
 
-# More than this many separate areas is refused, so that no program can use up
-# the kernel's heap with them.
-alloc AS_MAX_AREAS     := 1024
+# More than this many separate areas is refused, so that no program can use up the
+# kernel's heap with them. As on Linux, where it is /proc/sys/vm/max_map_count: ffmpeg has
+# more than a thousand, for its libraries, and Java many thousands.
+alloc as_most_areas    := 65530
 
 alloc AREA_WRITE       := 1
 alloc AREA_EXEC        := 2
@@ -257,11 +260,13 @@ proc as_range_ok(start, end) {
 
 proc as_insert_at(space, at, start, end, flags) {
     alloc n := __peek64(space + AS_NAREAS)
-    if n == AS_MAX_AREAS {
+    if n >= as_most_areas {
         return 0
     }
-    if n == __peek64(space + AS_CAP) {
-        alloc bigger := kcalloc(n * 2 * AREA_SIZE)
+    alloc cap := __peek64(space + AS_CAP)
+    if n + 1 + __lsr(n, 3) >= cap {             # as_make_room needs some of it
+        cap := cap * 2
+        alloc bigger := kcalloc(cap * AREA_SIZE)
         if bigger == 0 {
             return 0
         }
@@ -269,13 +274,9 @@ proc as_insert_at(space, at, start, end, flags) {
         alloc old := __peek64(space + AS_AREAS)
         __poke64(space + AS_AREAS, bigger)      # first: others may be looking, see procfs_maps
         kfree(old)
-        __poke64(space + AS_CAP, n * 2)
+        __poke64(space + AS_CAP, cap)
     }
-    alloc i := n
-    loop i > at {
-        __memcpy(as_area(space, i), as_area(space, i - 1), AREA_SIZE)
-        i -= 1
-    }
+    as_make_room(space, at, n)
     alloc a := as_area(space, at)
     __poke64(a + AREA_START, start)
     __poke64(a + AREA_END, end)
@@ -286,14 +287,20 @@ proc as_insert_at(space, at, start, end, flags) {
     return 1
 }
 
-proc as_remove_at(space, at) {
-    alloc n := __peek64(space + AS_NAREAS) - 1
-    alloc i := at
-    loop i < n {
-        __memcpy(as_area(space, i), as_area(space, i + 1), AREA_SIZE)
-        i += 1
+# Move the areas from `at` to the last, which is the one before `n`, one place on. From the
+# end, in pieces, by way of the places behind them that nobody uses.
+proc as_make_room(space, at, n) {
+    alloc areas := __peek64(space + AS_AREAS)
+    alloc unused := areas + (n + 1) * AREA_SIZE
+    alloc most := __peek64(space + AS_CAP) - n - 1
+    if most > 100 { most := 100 }
+    loop n > at {
+        alloc k := n - at
+        if k > most { k := most }
+        n -= k
+        __memcpy(unused, areas + n * AREA_SIZE, k * AREA_SIZE)
+        __memcpy(areas + (n + 1) * AREA_SIZE, unused, k * AREA_SIZE)
     }
-    __poke64(space + AS_NAREAS, n)
     return 0
 }
 
@@ -351,8 +358,8 @@ proc as_add_now(space, start, end, flags) {
         }
     }
     if before != 0 and after != 0 {
-        __poke64(before + AREA_END, __peek64(after + AREA_END))
-        as_remove_at(space, at)
+        __poke64(before + AREA_END, end)
+        as_tidy(space, start, end)              # and with the one behind
     } elif before != 0 {
         __poke64(before + AREA_END, end)
     } elif after != 0 {
@@ -365,18 +372,28 @@ proc as_add_now(space, start, end, flags) {
 }
 
 # The lowest free range of `size` bytes at or above AS_LOW, or 0. One page is left free
-# below the stack.
+# below the stack. A program may have thousands of areas without a gap that is large enough,
+# so those that the last search has passed are not looked at again.
 proc as_find_gap(space, size) {
     alloc limit := __peek64(space + AS_TOP) - USER_STACK_MAX - PAGE_SIZE
     alloc at := __peek64(space + AS_LOW)
     alloc n := __peek64(space + AS_NAREAS)
     alloc i := 0
+    alloc widest := 0
+    if __peek64(space + AS_PAST) > at and size > __peek64(space + AS_GAP) {
+        at := __peek64(space + AS_PAST)
+        widest := __peek64(space + AS_GAP)
+        i := as_begun(space, at)
+        if i > 0 { i -= 1 }
+    }
     loop i < n {
         alloc a := as_area(space, i)
         if __peek64(a + AREA_END) > at {
-            if __peek64(a + AREA_START) - at >= size {
+            alloc gap := __peek64(a + AREA_START) - at
+            if gap >= size {
                 break
             }
+            if gap > widest { widest := gap }
             at := __peek64(a + AREA_END)
         }
         i += 1
@@ -384,6 +401,8 @@ proc as_find_gap(space, size) {
     if size > limit or at > limit - size {
         return 0
     }
+    __poke64(space + AS_PAST, at)
+    __poke64(space + AS_GAP, widest)
     return at
 }
 
@@ -805,16 +824,8 @@ proc as_share(space, va, page) {
 
 # Whether nothing is in [start, end).
 proc as_is_free(space, start, end) {
-    alloc n := __peek64(space + AS_NAREAS)
-    alloc i := 0
-    loop i < n {
-        alloc a := as_area(space, i)
-        if __peek64(a + AREA_START) < end and __peek64(a + AREA_END) > start {
-            return 0
-        }
-        i += 1
-    }
-    return 1
+    alloc n := as_begun(space, end - 1)
+    return n == 0 or __peek64(as_area(space, n - 1) + AREA_END) <= start
 }
 
 # Make area i end at `at`, and another one go on from `from`.
@@ -837,17 +848,14 @@ proc as_split(space, i, at, from) {
 
 # Make an area end at `at`, and another one go on from there.
 proc as_cut(space, at) {
-    alloc n := __peek64(space + AS_NAREAS)
-    alloc i := 0
-    loop i < n {
-        alloc a := as_area(space, i)
-        alloc end := __peek64(a + AREA_END)
-        if __peek64(a + AREA_START) < at and at < end {
-            return as_split(space, i, at, at)
-        }
-        i += 1
+    alloc a := as_find(space, at)
+    if a == 0 {
+        return 1
     }
-    return 1
+    if __peek64(a + AREA_START) == at {
+        return 1
+    }
+    return as_split(space, as_begun(space, at) - 1, at, at)
 }
 
 # Change what the program may do in [start, end). All of it has to be there.
@@ -873,18 +881,17 @@ proc as_protect_now(space, start, end, flags) {
         va := __peek64(a + AREA_END)
     }
     if as_cut(space, start) == 0 or as_cut(space, end) == 0 {
-        as_join(space)
+        as_tidy(space, start, end)
         return 0 - ENOMEM
     }
-    alloc i := 0
+    alloc i := as_begun(space, start - 1)
     loop i < __peek64(space + AS_NAREAS) {
         alloc a := as_area(space, i)
-        if __peek64(a + AREA_START) >= start and __peek64(a + AREA_END) <= end {
-            __poke64(a + AREA_FLAGS, (__peek64(a + AREA_FLAGS) & (-1 ^ AREA_ACCESS)) | flags)
-        }
+        if __peek64(a + AREA_START) >= end { break }
+        __poke64(a + AREA_FLAGS, (__peek64(a + AREA_FLAGS) & (-1 ^ AREA_ACCESS)) | flags)
         i += 1
     }
-    as_join(space)
+    as_tidy(space, start, end)
     # The pages that are there already. One that can be written from now on gets
     # that when it is: two programs may have it, see as_own_page.
     va := start
@@ -907,20 +914,39 @@ proc as_protect_now(space, start, end, flags) {
     return as_forget(space)
 }
 
-# Make one area of those that touch and allow the same.
-proc as_join(space) {
-    alloc i := 0
-    loop i + 1 < __peek64(space + AS_NAREAS) {
-        alloc a := as_area(space, i)
-        alloc b := as_area(space, i + 1)
-        if as_same(a, b) != 0 {
-            alloc file := __peek64(a + AREA_FILE)
+# After a change in [start, end): take out the areas there that have no length any more, and
+# make one of those that touch and allow the same, also of the last before and the first
+# behind. All of the list is moved once only.
+proc as_tidy(space, start, end) {
+    alloc n := __peek64(space + AS_NAREAS)
+    alloc to := as_begun(space, start - 1) - 1
+    if to < 0 { to := 0 }
+    alloc i := to + 1
+    loop i < n {
+        alloc a := as_area(space, to)
+        alloc b := as_area(space, i)
+        if __peek64(b + AREA_START) > end { break }
+        i += 1
+        if __peek64(b + AREA_START) == __peek64(b + AREA_END) { continue }
+        if __peek64(a + AREA_START) == __peek64(a + AREA_END) {
+            __memcpy(a, b, AREA_SIZE)
+        } elif as_same(a, b) != 0 {
             __poke64(a + AREA_END, __peek64(b + AREA_END))
-            as_remove_at(space, i + 1)
-            if file != 0 { map_drop(space, file, __peek64(a + AREA_FLAGS)) }
+            alloc file := __peek64(b + AREA_FILE)
+            if file != 0 { map_drop(space, file, __peek64(b + AREA_FLAGS)) }
         } else {
-            i += 1
+            to += 1
+            __memcpy(as_area(space, to), b, AREA_SIZE)
         }
+    }
+    if i > n {
+        return 0                                # there is none
+    }
+    alloc last := as_area(space, to)
+    if __peek64(last + AREA_START) != __peek64(last + AREA_END) { to += 1 }
+    if to < i {
+        __memcpy(as_area(space, to), as_area(space, i), (n - i) * AREA_SIZE)
+        __poke64(space + AS_NAREAS, n - (i - to))
     }
     return 0
 }
@@ -935,24 +961,25 @@ proc as_unmap(space, start, end) {
 }
 
 proc as_unmap_now(space, start, end) {
-    alloc i := 0
+    alloc i := as_begun(space, start)
+    if i > 0 { i -= 1 }
+    alloc past := __peek64(space + AS_LOW)      # a gap may begin there now
     loop i < __peek64(space + AS_NAREAS) {
         alloc a := as_area(space, i)
         alloc s := __peek64(a + AREA_START)
         alloc e := __peek64(a + AREA_END)
         alloc flags := __peek64(a + AREA_FLAGS)
         alloc file := __peek64(a + AREA_FILE)
-        if e <= start or s >= end {
-            i += 1
-            continue
-        }
+        if s >= end { break }
+        i += 1
+        if e <= start { continue }
         alloc lo := s
         if lo < start { lo := start }
         alloc hi := e
         if hi > end { hi := end }
         if lo > s and hi < e {
             # A hole in the middle: the area becomes two.
-            if as_split(space, i, lo, hi) == 0 {
+            if as_split(space, i - 1, lo, hi) == 0 {
                 return 0
             }
             file := 0
@@ -964,14 +991,18 @@ proc as_unmap_now(space, start, end) {
             __poke64(a + AREA_OFF, __peek64(a + AREA_OFF) + hi - s)
             file := 0
         } else {
-            as_remove_at(space, i)
-            i -= 1
+            __poke64(a + AREA_FILE, 0)
+            __poke64(a + AREA_END, s)           # nothing, until as_tidy
         }
         __poke64(space + AS_BYTES, __peek64(space + AS_BYTES) - (hi - lo))
         as_drop_pages(space, lo, hi)
         if file != 0 { map_drop(space, file, flags) }
-        i += 1
     }
+    as_tidy(space, start, end)
+    # The next search for a gap begins where the one that is there now begins.
+    i := as_begun(space, start - 1)
+    if i > 0 { past := __peek64(as_area(space, i - 1) + AREA_END) }
+    if past < __peek64(space + AS_PAST) { __poke64(space + AS_PAST, past) }
     return 1
 }
 

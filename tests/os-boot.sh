@@ -319,13 +319,13 @@ assert_contains "and with files in memory on it" "11 files" "$osb_build"
 
 # With those that have to print the same several times: see osb_same.
 osb_add=()
-for osb_p in uthreads uepoll ufine ucpu ushares ulocks urest unames ufds ufifo unotify ulimits userve uasync uclock ucopy; do
+for osb_p in uthreads uepoll ufine ucpu ushares ulocks urest unames ufds ufifo unotify ulimits userve uasync uclock ucopy uareas; do
     { cat tests/fixtures/os/rawlib.omg; tail -n +2 "tests/fixtures/os/$osb_p.omg"; } > "$OSB_W/$osb_p.omg"
     "$OMG_NATIVE" --build --raw "$OSB_W/$osb_p.omg" "$OSB_W/$osb_p" >/dev/null 2>&1
     osb_add+=(--add "$OSB_W/$osb_p=bin/$osb_p")
 done
 osb_build=$("$OSB_W/build_os" "${osb_add[@]}" "$OSB_W/same" 2>&1)
-assert_contains "and with threads, and calls that programs seldom make" "26 files" "$osb_build"
+assert_contains "and with threads, and calls that programs seldom make" "27 files" "$osb_build"
 
 # And with a program that takes the place of /bin/init, for the one of osb_first.
 { cat tests/fixtures/os/rawlib.omg; tail -n +2 tests/fixtures/os/uinit.omg; } > "$OSB_W/uinit.omg"
@@ -2623,6 +2623,7 @@ osb_last() {
         userve) echo "serve done" ;;
         uasync) echo "async done" ;;
         ucopy) echo "copy done" ;;
+        uareas) echo "areas done" ;;
         *) echo "the end" ;;
     esac
 }
@@ -2687,9 +2688,10 @@ wait
 (osb_same async_two uasync 2 -M q35 -smp 2) &
 (osb_same copy_one ucopy 2) &
 (osb_same copy_four ucopy 3 -cpu max -smp 4) &
+(osb_same areas_one uareas 2 -m 96M) &
 wait
 local osb_p
-for osb_p in uepoll ufine ucpu ulocks urest unames ufds ufifo unotify ulimits userve uasync ucopy; do
+for osb_p in uepoll ufine ucpu ulocks urest unames ufds ufifo unotify ulimits userve uasync ucopy uareas; do
     (cd "$OSB_W" && timeout 20 "./$osb_p" > "$osb_p.linux" 2>&1)
 done
 osb_as_linux uepoll epoll_two:2
@@ -2706,6 +2708,7 @@ osb_as_linux unotify notify_one:2
 osb_as_linux ulimits limits_two:2
 osb_as_linux userve serve_two:2
 osb_as_linux uasync async_two:2
+osb_as_linux uareas areas_one:2
 osb_as_linux ucopy copy_one:2 copy_four:3
 }
 
