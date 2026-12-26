@@ -309,7 +309,11 @@ Two rules for sprites were found by comparing, and both are now as in mGBA, in
   cost a console something too.
 - A sprite whose priority is nearer leaves this priority, where it is empty, to
   the sprite under it. One of 209 free games shows it (Forever Witch Fighter: 8 dots
-  that now are as in mGBA).
+  that now are as in mGBA). Whether it also leaves that it is half-transparent is
+  not settled: mGBA 0.10.2 says yes, a [description of the line
+  buffer](https://raddad772.github.io/2025/02/19/notes-on-GBA-PPU-how-mosaic-works.html)
+  says no, and so do we. Of 500 crowded screens with blending, 85 show it; none of
+  627 pictures of the free games does.
 
 Those are still pictures. In 2,000 more, DMA changes registers after every line:
 scrolling, turning, windows, blending, mosaic, palettes, BGCNT or DISPCNT. Ours

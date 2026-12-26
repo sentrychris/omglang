@@ -93,7 +93,8 @@ the way of the picture to the window server.
   a file: one of another game stops this one, and Ctrl+Z brings it back.
 - What the emulators themselves cannot do is in
   [`ACCURACY.md`](../../gb/ACCURACY.md).
-- On Windows it has only been built, not tried.
+- On Windows it has only been built, not tried. There a button whose key is down
+  when the window loses the keyboard stays down until the key is pushed again.
 
 ## Files
 
