@@ -73,7 +73,7 @@ scanner_start() {
     mkdir -p "$W/$1"
     echo "$3" > "$W/$1/paper"
     for try in 1 2 3 4 5; do
-        PORT=$((20000 + RANDOM % 20000))
+        PORT=$((20000 + RANDOM % 12000))
         "$W/bin/scanner" "$PORT" "$W/$1" "$2" > "$W/$1.out" 2>&1 < /dev/null &
         SCANNER_PID=$!
         for ((i = 0; i < 100; i++)); do
@@ -254,7 +254,7 @@ U="$W/usb"
 mkdir -p "$U/sys" "$OMG_PRINT_USB" "$W/office"
 mkfifo "$U/news"
 for try in 1 2 3 4 5; do
-    PRINTER_PORT=$((20000 + RANDOM % 20000))
+    PRINTER_PORT=$((20000 + RANDOM % 12000))
     "$W/bin/printer" "$PRINTER_PORT" "$W/office" office > "$W/office.out" 2>&1 < /dev/null &
     wait_for ready cat "$W/office/log" && break
 done
