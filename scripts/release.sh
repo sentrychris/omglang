@@ -2,9 +2,10 @@
 # Make the files of a release in dist/, from the last commit:
 #
 #   omg-VERSION-linux-x64.tar.gz      omg for Linux on x86-64
+#   omg-VERSION-linux-arm64.tar.gz    omg for Linux on 64-bit ARM
 #   omg-VERSION-windows-x64.zip       omg.exe for Windows on x86-64
-#   omg-VERSION-c.tar.gz              omg as one C file, for macOS, ARM
-#                                     and anything else with a compiler
+#   omg-VERSION-c.tar.gz              omg as one C file, for macOS and
+#                                     anything else with a compiler
 #   omg-os-VERSION.zip                disk images of OMG OS
 #   omg-language-support-VERSION.vsix the VS Code extension, which has a
 #                                     version of its own
@@ -75,6 +76,7 @@ cd "$SOURCE"
 echo "== omg $VERSION, from $(git -C "$DIST" rev-parse --short HEAD)"
 scripts/build.sh
 bin/omg --emit-c src/omg.omg "$WORK/omg.c"
+bin/omg --build src/omg.omg "$WORK/omg-arm64" --target linux-arm64
 
 # What every archive of omg holds beside omg itself: it reads these from
 # the folder it is in.
@@ -127,15 +129,24 @@ pack_zip() {
     (cd "$WORK" && find "$1" | LC_ALL=C sort | TZ=UTC zip -q -9 -X "$DIST/$1.zip" -@)
 }
 
-echo "== Linux x86-64"
-dir=$(folder "omg-$VERSION-linux-x64")
-cp bin/omg "$dir/bin/omg"
-readme "$dir" "Nothing has to be installed. Put \`bin\` on your PATH:
+# linux MACHINE OMG: the archive for Linux on this kind of machine.
+linux() {
+    local dir
+    dir=$(folder "omg-$VERSION-linux-$1")
+    cp "$2" "$dir/bin/omg"
+    chmod +x "$dir/bin/omg"
+    readme "$dir" "Nothing has to be installed. Put \`bin\` on your PATH:
 
 \`\`\`sh
 export PATH=\"\$PWD/bin:\$PATH\"
 \`\`\`"
-pack_tar "omg-$VERSION-linux-x64"
+    pack_tar "omg-$VERSION-linux-$1"
+}
+echo "== Linux x86-64"
+linux x64 bin/omg
+
+echo "== Linux on 64-bit ARM"
+linux arm64 "$WORK/omg-arm64"
 
 echo "== Windows x86-64"
 dir=$(folder "omg-$VERSION-windows-x64")
@@ -150,9 +161,8 @@ pack_zip "omg-$VERSION-windows-x64"
 echo "== C source, for other systems"
 dir=$(folder "omg-$VERSION-c")
 cp "$WORK/omg.c" "$dir/omg.c"
-readme "$dir" "Here it is one C file, for macOS, Linux on ARM and other systems with a C
-compiler. Compile it once, which takes a few minutes, and put \`bin\` on
-your PATH:
+readme "$dir" "Here it is one C file, for macOS and other systems with a C compiler.
+Compile it once, which takes a few minutes, and put \`bin\` on your PATH:
 
 \`\`\`sh
 cc -O3 -w omg.c -o bin/omg -lm          # add -ldl if the linker asks for dlopen

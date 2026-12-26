@@ -60,6 +60,7 @@ KIND=c
 EXE=
 case "$(uname -sm)" in
     "Linux x86_64") KIND=linux-x64 ;;
+    "Linux aarch64") KIND=linux-arm64 ;;
     MINGW*x86_64|MSYS*x86_64) KIND=windows-x64 EXE=.exe ;;
 esac
 [ "${1:-}" != --c ] || KIND=c
@@ -103,6 +104,7 @@ if command -v node >/dev/null 2>&1; then
 fi
 if [ "$KIND" != c ]; then
     if omg --build hello.omg other --target windows-x64 >other.log 2>&1 &&
+        omg --build hello.omg other-arm --target linux-arm64 >>other.log 2>&1 &&
         omg --build hello.omg other-linux --target linux-x64 >>other.log 2>&1; then
         ok "it builds for Windows and Linux"
     else

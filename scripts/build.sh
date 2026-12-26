@@ -15,14 +15,19 @@
 # Windows (run this from Git Bash, or use scripts/build.ps1 from
 # PowerShell) it rebuilds omg.exe.
 #
-# On every other system (macOS, Linux on ARM, ...) the build goes
-# through C and needs a C compiler installed as `cc`:
+# On Linux on 64-bit ARM the same happens, for a bin/omg that is not
+# checked in: any other omg writes the first one.
+#
+#     omg --build src/omg.omg omg-arm64 --target linux-arm64
+#
+# On every other system (macOS, ...) the build goes through C and
+# needs a C compiler installed as `cc`:
 #
 #     omg --emit-c src/omg.omg omg.c     # OMG -> C
 #     cc -O3 omg.c -o bin/omg -lm        # C -> executable
 #
 # `scripts/build.sh --target c` takes that route on Linux and Windows
-# x86-64 too. A binary built through C is for this machine; don't
+# too. A binary built through C, or for ARM, is for this machine; don't
 # commit it back.
 #
 # The only question is which `omg` does the building:
@@ -52,11 +57,12 @@ case "$(uname -s)" in
     *) WINDOWS= ;;
 esac
 
-# What to build for. The x86-64 back end covers Linux and Windows;
+# What to build for. There is machine code for Linux and Windows;
 # everything else goes through C.
 TARGET=c
 case "$(uname -sm)" in
     "Linux x86_64") TARGET=linux-x64 ;;
+    "Linux aarch64") TARGET=linux-arm64 ;;
     MINGW*x86_64|MSYS*x86_64) TARGET=windows-x64 ;;
 esac
 if [ "$1" = "--target" ]; then
@@ -122,7 +128,7 @@ can_do() {
 if [ "$TARGET" = c ]; then
     NEEDS=--emit-c
 else
-    NEEDS=--target
+    NEEDS=$TARGET
 fi
 
 if can_do "$OMG_BIN" "$NEEDS"; then
@@ -137,8 +143,9 @@ elif [ -x "$RUST_OMG" ]; then
     OMG=("$RUST_OMG" --rust "$SRC_DIR/omg.omg")
 else
     echo "There is no $OMG_BIN that runs on this host ($(uname -sm))."
-    echo "On a system other than Linux or Windows x86-64, make a first one"
-    echo "from generated C: docs/01-quickstart.md, \"Other systems\"."
+    echo "On Linux on ARM let another computer write a first one, and on other"
+    echo "systems make it from generated C: docs/01-quickstart.md, \"Linux on"
+    echo "ARM\" and \"Other systems\"."
     echo "(Or build the frozen Rust runtime: rust/README.md.)"
     exit 1
 fi
@@ -149,7 +156,7 @@ trap 'rm -rf "$WORK"' EXIT
 # The driver reads the runtime files from the directory it lives in and
 # builds them into what it generates. Those for C and JavaScript are
 # copied now, so that the C route below has the new ones. Those for
-# x86-64 wait until the build is through: until then the driver at hand
+# machine code wait until the build is through: until then the driver at hand
 # goes with the ones beside it, because the new ones may need a back end
 # that it does not have yet. (When bootstrapping, the driver runs from
 # src/ and reads the originals there.)

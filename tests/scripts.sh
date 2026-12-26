@@ -2,11 +2,11 @@
 
 section "Which systems CI tests a change on (scripts/ci-systems.sh)"
 
-ci_all='["ubuntu-latest", "macos-latest", "windows-latest"]'
+ci_all='["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest", "windows-latest"]'
 ci_some='["ubuntu-latest", "windows-latest"]'
 ci_systems() { printf '%s\n' "$@" | "$REPO_ROOT/scripts/ci-systems.sh"; }
 
-assert_eq "pages alone do without macOS"      "$ci_some" "$(ci_systems README.md docs/adr/README.md)"
+assert_eq "pages alone do without macOS and ARM" "$ci_some" "$(ci_systems README.md docs/adr/README.md)"
 assert_eq "OMG OS alone does without macOS"   "$ci_some" "$(ci_systems tools/os/kernel/gui.omg tests/os-boot.sh)"
 assert_eq "and so do its test programs"       "$ci_some" "$(ci_systems tests/fixtures/os/utest.omg tests/os-net/usys.omg tests/os/fat.omg)"
 assert_eq "one other file brings macOS back"  "$ci_all"  "$(ci_systems README.md src/vm.omg docs/README.md)"

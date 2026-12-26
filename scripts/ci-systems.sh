@@ -3,18 +3,19 @@
 # the changed files, one to a line, and prints a JSON list for the
 # matrix in .github/workflows/ci.yml.
 #
-# Linux and Windows always. macOS machines are scarce: a job can wait a
-# quarter of an hour for one and then be given up. So macOS is left out
-# when every changed file is one that no macOS check reads any
-# differently: pages, OMG OS (an x86-64 image, built and booted by the
-# Linux jobs), measurements, and the editor extension, which has a job
-# of its own. Anything not on the list brings macOS back, and so does an
-# empty list. A push to main does not ask: it is tested everywhere.
+# Linux and Windows on x86-64 always. macOS machines are scarce: a job
+# can wait a quarter of an hour for one and then be given up. So macOS is
+# left out, and Linux on ARM with it, when every changed file is one that
+# no check reads any differently there: pages, OMG OS (an x86-64 image,
+# built and booted by the Linux job on x86-64), measurements, and the
+# editor extension, which has a job of its own. Anything not on the list
+# brings both back, and so does an empty list. A push to main does not
+# ask: it is tested everywhere.
 #
 # Usage: git diff --name-only BASE HEAD | scripts/ci-systems.sh
 set -u
 
-all='["ubuntu-latest", "macos-latest", "windows-latest"]'
+all='["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest", "windows-latest"]'
 some='["ubuntu-latest", "windows-latest"]'
 
 seen=
