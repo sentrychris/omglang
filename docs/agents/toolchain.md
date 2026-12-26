@@ -366,9 +366,10 @@ every run, so the back ends leave out the tests that it answers.
   an index is a multiplication and nothing has to be loaded first.
 - `shorter(...)` gives the program once more, with constants in place of
   variables and two instructions that only back ends know. `SWITCH` stands
-  for a row of tests that compare one Int variable with four numbers or more
-  (`find_switches` does not look for a shape: it follows the program once for
-  each number). `JOIN` and `SPLIT` stand for 2, 4 or 8 items of a byte list
+  for a row of tests that compare one variable with four numbers or more, when
+  it certainly holds an Int, or with four texts or more, whatever it holds
+  (`rows.omg` does not look for a shape: it follows the program once for
+  each of them). `JOIN` and `SPLIT` stand for 2, 4 or 8 items of a byte list
   that are put together into a number or made of one. Every instruction stays
   where it was, and what nothing leads to any more becomes `NOP`.
 
@@ -553,7 +554,7 @@ their calls (`MOST` instructions, `MOST_WORK` of them more than reading a
 name), with their variables renamed (`name$3`), and `SETTLE` in front of a
 body that changes anything: what was read before it has to be loaded by
 then. [`rows.omg`](../../src/backends/rows.omg), which `kinds.omg` uses as
-well, turns rows of tests into a `SWITCH`. Only procs the
+well, turns rows of tests of numbers into a `SWITCH`. Only procs the
 program reaches are linked. All the rules and intrinsics: [`docs/12-raw-mode.md`](../12-raw-mode.md).
 `omg --build --raw` builds a program of your own in it (`generate_raw`);
 `generate_bare` makes a kernel image.
