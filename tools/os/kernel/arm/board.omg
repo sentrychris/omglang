@@ -1,0 +1,231 @@
+# tools/os/kernel/arm/board.omg
+#
+# Which machine this is and what it has: from the device tree that the loader
+# gives. Two are known: QEMU's `virt`, for tests, and handhelds with the chip
+# Allwinner H700 (H616 and H618 are the same in this).
+
+alloc BOARD_VIRT       := 1
+alloc BOARD_H700       := 2
+
+alloc board            := 0
+alloc uart_at          := 0
+alloc gic_dist         := 0
+alloc gic_cpu          := 0
+alloc board_disk       := 0               # an image of a disk that the loader has put in RAM
+alloc board_disk_bytes := 0
+
+# === The Device Tree ========================================================
+
+alloc fdt              := 0
+alloc fdt_words        := 0
+alloc fdt_names        := 0
+
+proc be32(p) {
+    return (__peek8(p) << 24) | (__peek8(p + 1) << 16) | (__peek8(p + 2) << 8) | __peek8(p + 3)
+}
+
+proc be_cells(p, n) {
+    if n == 2 { return (be32(p) << 32) | be32(p + 4) }
+    return be32(p)
+}
+
+# Whether one of the strings in the `n` bytes at `p` is `want`.
+proc fdt_has(p, n, want) {
+    alloc end := p + n
+    loop p < end {
+        if cstr_eq_omg(p, want) != 0 { return 1 }
+        p += cstr_len(p) + 1
+    }
+    return 0
+}
+
+proc fdt_open(at) {
+    if be32(at) != 0xD00DFEED { return 0 }
+    fdt := at
+    fdt_words := at + be32(at + 8)
+    fdt_names := at + be32(at + 12)
+    return 1
+}
+
+# Goes through all of it once: RAM, the machine's name, and what the loader says
+# under /chosen.
+proc fdt_read() {
+    alloc p := fdt_words
+    alloc depth := 0
+    alloc node := 0
+    alloc size_cells := 1
+    alloc address_cells := 2
+    loop 1 {
+        alloc word := be32(p)
+        p += 4
+        if word == 1 {
+            depth += 1
+            node := p
+            p += (cstr_len(p) + 4) & (-4)
+        } elif word == 2 {
+            depth -= 1
+            node := 0
+        } elif word == 3 {
+            alloc n := be32(p)
+            alloc name := fdt_names + be32(p + 4)
+            p += 8
+            if depth == 1 {
+                if cstr_eq_omg(name, "#address-cells") != 0 { address_cells := be32(p) }
+                if cstr_eq_omg(name, "#size-cells") != 0 { size_cells := be32(p) }
+                if cstr_eq_omg(name, "compatible") != 0 {
+                    if fdt_has(p, n, "linux,dummy-virt") != 0 { board := BOARD_VIRT }
+                    if fdt_has(p, n, "allwinner,sun50i-h700") != 0 or fdt_has(p, n, "allwinner,sun50i-h616") != 0 or fdt_has(p, n, "allwinner,sun50i-h618") != 0 { board := BOARD_H700 }
+                }
+            }
+            if depth == 3 and node != 0 and cstr_starts_omg(node, "cpu@") != 0 and cstr_eq_omg(name, "reg") != 0 and board_cores < 8 {
+                board_core_ids := board_core_ids | ((be32(p + n - 4) & 255) << (board_cores * 8))
+                board_cores += 1
+            }
+            if depth == 2 and node != 0 {
+                if (cstr_starts_omg(node, "memory@") != 0 or cstr_eq_omg(node, "memory") != 0) and cstr_eq_omg(name, "reg") != 0 {
+                    alloc at := be_cells(p, address_cells)
+                    alloc bytes := be_cells(p + address_cells * 4, size_cells)
+                    if at <= arm_ram and at + bytes > arm_ram { arm_ram_bytes := at + bytes - arm_ram }
+                }
+                if cstr_eq_omg(node, "chosen") != 0 {
+                    if cstr_eq_omg(name, "bootargs") != 0 { cstr_copy(BOOT_CMDLINE, p, BOOT_CMDLINE_MAX) }
+                    if cstr_eq_omg(name, "linux,initrd-start") != 0 { board_disk := be_cells(p, n >> 2) - arm_ram }
+                    if cstr_eq_omg(name, "linux,initrd-end") != 0 { board_disk_bytes := be_cells(p, n >> 2) - arm_ram }
+                }
+            }
+            p += (n + 3) & (-4)
+        } elif word == 9 {
+            break
+        }
+    }
+    board_disk_bytes -= board_disk
+    return 0
+}
+
+# === The Serial Line ========================================================
+
+proc uart_room() {
+    if uart_at == 0 { return 1 }
+    if board == BOARD_VIRT { return (__peek32(uart_at + 0x18) & 0x20) == 0 }    # PL011
+    return (__peek32(uart_at + 0x14) & 0x20) != 0                               # 8250, a word for each register
+}
+
+proc uart_put(ch) {
+    say_put(ch)
+    last_put(ch)
+    if uart_at != 0 { __poke32(uart_at, ch) }
+    return 0
+}
+
+proc ser_init() { return 0 }
+
+# === Interrupts: ARM's GIC, the second kind =================================
+
+alloc GICD_CTLR        := 0x000
+alloc GICD_ISENABLER   := 0x100
+alloc GICD_ICENABLER   := 0x180
+alloc GICD_IPRIORITYR  := 0x400
+alloc GICD_ITARGETSR   := 0x800
+alloc GICD_SGIR        := 0xF00
+alloc GICC_CTLR        := 0x000
+alloc GICC_PMR         := 0x004
+alloc GICC_IAR         := 0x00C
+alloc GICC_EOIR        := 0x010
+
+alloc IRQ_CORE         := 0               # from another core
+alloc IRQ_TICK         := 27              # the virtual timer: a hundredth of a second
+alloc IRQ_DEADLINE     := 30              # the physical timer: once
+alloc IRQ_NONE         := 1020            # this and above: nothing there
+
+alloc IRQ_MAX          := 256
+alloc irq_procs        := 0               # for each interrupt the proc that looks after it
+
+proc gic_map() {
+    gic_dist := vmm_map_device(board == BOARD_H700 ? 0x03021000 : 0x08000000, 0x1000)
+    gic_cpu := vmm_map_device(board == BOARD_H700 ? 0x03022000 : 0x08010000, 0x2000)
+    return gic_dist != 0 and gic_cpu != 0
+}
+
+proc gic_init() {
+    irq_procs := kcalloc(IRQ_MAX * 8)
+    __poke32(gic_dist + GICD_CTLR, 0)
+    alloc i := 32
+    loop i < IRQ_MAX {
+        __poke32(gic_dist + GICD_ICENABLER + __lsr(i, 5) * 4, -1)
+        alloc k := 0
+        loop k < 32 {
+            __poke32(gic_dist + GICD_IPRIORITYR + i + k, 0xA0A0A0A0)
+            __poke32(gic_dist + GICD_ITARGETSR + i + k, 0x01010101)     # to the first core
+            k += 4
+        }
+        i += 32
+    }
+    __poke32(gic_dist + GICD_CTLR, 1)
+    return gic_core_init()
+}
+
+# What each core has for itself.
+proc gic_core_init() {
+    alloc i := 0
+    loop i < 32 {
+        __poke32(gic_dist + GICD_IPRIORITYR + i, 0xA0A0A0A0)
+        i += 4
+    }
+    __poke32(gic_dist + GICD_ISENABLER, (1 << IRQ_CORE) | (1 << IRQ_TICK) | (1 << IRQ_DEADLINE))
+    __poke32(gic_cpu + GICC_PMR, 0xF0)
+    __poke32(gic_cpu + GICC_CTLR, 1)
+    # The first of these registers says which bit this core is there.
+    __poke64(core_here() + CO_APIC, __peek32(gic_dist + GICD_ITARGETSR) & 255)
+    return 0
+}
+
+proc gic_enable(irq, handler) {
+    __poke64(irq_procs + irq * 8, handler)
+    __mfence()
+    __poke32(gic_dist + GICD_ISENABLER + __lsr(irq, 5) * 4, 1 << (irq & 31))
+    return 0
+}
+
+# === The Clock ==============================================================
+
+alloc tick_at          := 0               # when the next hundredth of a second is
+alloc tick_long        := 0
+
+proc timing_init() {
+    alloc hz := __mrs("cntfrq_el0")
+    tsc_per_us := max2(__udiv(hz, 1_000_000), 1)
+    tick_long := __udiv(hz, 100)
+    return tsc_per_us
+}
+
+# The counter's rate is known, there is nothing to measure.
+proc clock_measure() { return 0 }
+
+proc clock_init() {
+    pit_hz := 100
+    tick_at := __rdtsc() + tick_long
+    __msr("cntv_cval_el0", tick_at)
+    __msr("cntv_ctl_el0", 1)
+    return 0
+}
+
+proc clock_check() { return 1 }
+
+proc tick_again() {
+    tick_at += tick_long
+    if tick_at - __rdtsc() < 0 { tick_at := __rdtsc() + tick_long }
+    __msr("cntv_cval_el0", tick_at)
+    __asm0("isb")
+    return 0
+}
+
+proc lapic_init() { return 0 }
+proc lapic_read(reg) { return 0 }
+proc lapic_write(reg, value) { return 0 }
+proc lapic_can_arm() { return 1 }
+proc lapic_arm_oneshot(us) {
+    __msr("cntp_cval_el0", __mrs("cntpct_el0") + max2(us, 1) * tsc_per_us)
+    __msr("cntp_ctl_el0", 1)
+    __asm0("isb")
+    return 0
+}

@@ -1,0 +1,83 @@
+# tools/os/kernel/arm/cores.omg
+#
+# The other processor cores. The device tree names them, the firmware starts each at
+# arm_core_in (start.S), and an interrupt of the GIC takes the place of those that
+# local APICs send each other. All else is as on x86-64 (../cores.omg); that memory is
+# read and written in the same order too is the work of raw_rt.h, see RAW_ORDERED.
+
+alloc PSCI_CORE_ON     := 0xC4000003
+
+alloc board_cores      := 0               # how many the device tree has
+alloc board_core_ids   := 0               # eight of 8 bits: more there are not on any board that we know
+alloc core_arrived     := 0
+alloc core_joins       := 0
+
+# `row`'s CO_APIC is the core's bit in the GIC.
+proc lapic_send(bit, what) {
+    __asm0("dsb ish")
+    __poke32(gic_dist + GICD_SGIR, IRQ_CORE | ((what & ICR_ALL_OTHERS) != 0 ? 1 << 24 : bit << 16))
+    return 0
+}
+
+proc core_main() {
+    klock_take()
+    __msr("cntv_ctl_el0", 0)                  # the clock is the first core's
+    __msr("cntp_ctl_el0", 0)
+    __msr("tpidr_el0", 0)
+    gic_core_init()
+    klock_drop()
+    core_arrived := 1
+    loop core_joins == 0 { __pause() }
+    klock_take()
+    hal_irq_on()
+    return sched_idle()
+}
+
+proc core_start(core, id) {
+    alloc row := core_row(core)
+    if sched_idle_init(core) == 0 { return 0 }
+    alloc slot := TASK_IDLE_SLOT + core
+    __poke64(row + CO_TASK, slot)
+    __poke64(sched_slot_ptr(slot) + TASK_CORE, core + 1)
+    alloc words := __sym("core_words")
+    __poke64(words, virt_to_phys(vmm_kernel_pml4) + arm_ram)
+    __poke64(words + 8, kstack_top(slot))
+    __poke64(words + 16, core)
+    __poke64(words + 24, core_main)
+    core_arrived := 0
+    core_joins := 0
+    __asm0("dsb ish")
+    if psci(PSCI_CORE_ON, id, virt_to_phys(__sym("arm_core_in")) + arm_ram, 0) != 0 { return 0 }
+    alloc deadline := deadline_us(1_000_000)
+    loop core_arrived == 0 {
+        if deadline_passed(deadline) != 0 { return 0 }
+        __pause()
+    }
+    return 1
+}
+
+proc cores_start() {
+    cores_found := max2(board_cores, 1)
+    alloc want := min2(min2(cores_found, 8), boot_opt_number("cpus=", 8))
+    alloc mine := __mrs("mpidr_el1") & 255
+    alloc i := 0
+    loop i < cores_found and core_count < want {
+        alloc id := __lsr(board_core_ids, i * 8) & 255
+        i += 1
+        if id == mine { continue }
+        if core_start(core_count, id) == 0 {
+            core_say(core_count, " does not start")
+            break
+        }
+        alloc flags := hal_irq_save()
+        core_count += 1
+        core_joins := 1
+        hal_irq_restore(flags)
+    }
+    ser_puts("[OMG-OS] Processor cores: ")
+    ser_dec(core_count)
+    ser_puts(" of ")
+    ser_dec(cores_found)
+    ser_nl()
+    return core_count
+}

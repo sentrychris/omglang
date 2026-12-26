@@ -1,0 +1,160 @@
+# tools/os/kernel/arm/vmm.omg
+#
+# Page tables. The kernel writes entries as x86-64 has them, and a physical
+# address is counted from where RAM begins for us (arm_ram). What the processor
+# reads is made here.
+
+proc pte_at(at) {
+    alloc e := __peek64(at)
+    if e == 0 { return 0 }
+    alloc v := (((e & ARM_ADDRESS) - arm_ram) & PTE_ADDR_MASK) | (e & ARM_VALID)
+    if (e & ARM_READ_ONLY) == 0 { v := v | PTE_W }
+    if (e & ARM_NOT_GLOBAL) == 0 { v := v | PTE_G }
+    if (e & ARM_TABLE) == 0 { v := v | PTE_PS }
+    if (e & ARM_FILE) != 0 { v := v | PTE_FILE }
+    if (e & ARM_DEVICE) != 0 { v := v | PTE_UC }
+    if (e & ARM_GATHERED) != 0 { v := v | PTE_WC }
+    if (e & ARM_USER) != 0 {
+        v := v | PTE_U
+        if (e & ARM_UXN) != 0 { v := v | vmm_nx }
+    } elif (e & ARM_PXN) != 0 {
+        v := v | vmm_nx
+    }
+    return v
+}
+
+proc pte_put(at, v) {
+    if v == 0 {
+        __poke64(at, 0)
+        return 0
+    }
+    alloc e := (((v & PTE_ADDR_MASK) + arm_ram) & ARM_ADDRESS) | ARM_SHARED | ARM_USED | (v & PTE_P)
+    if (v & PTE_W) == 0 { e := e | ARM_READ_ONLY }
+    if (v & PTE_G) == 0 { e := e | ARM_NOT_GLOBAL }
+    if (v & PTE_PS) == 0 { e := e | ARM_TABLE }
+    if (v & PTE_FILE) != 0 { e := e | ARM_FILE }
+    if (v & PTE_UC) == PTE_UC { e := e | ARM_DEVICE } elif (v & PTE_WC) != 0 { e := e | ARM_GATHERED }
+    if (v & PTE_U) != 0 {
+        e := e | ARM_USER | ARM_PXN
+        if (v & vmm_nx) != 0 {
+            e := e | ARM_UXN
+        } elif (v & PTE_P) != 0 {
+            # What was written there may still be on its way to where code is read.
+            arm_code_written(phys_to_virt(v & PTE_ADDR_MASK), PAGE_SIZE)
+        }
+    } else {
+        e := e | ARM_UXN
+        if (v & vmm_nx) != 0 { e := e | ARM_PXN }
+    }
+    __asm0("dsb ishst")
+    # Another core may use this entry now. It must not have two that lead to
+    # different places at the same time: nothing in between.
+    alloc old := __peek64(at)
+    if core_count > 1 and (old & e & ARM_VALID) != 0 and ((old ^ e) & ARM_ADDRESS) != 0 {
+        __poke64(at, 0)
+        __asm0("dsb ish")
+        __asm0("tlbi vmalle1is")
+        __asm0("dsb ish")
+    }
+    __poke64(at, e)
+    __asm0("dsb ishst")
+    __asm0("isb")
+    return 0
+}
+
+# The processor reads code past the cache that the kernel has written it to.
+proc arm_code_written(at, n) {
+    alloc p := at & (-64)
+    loop p < at + n {
+        __asm1("dc cvau, %0", p)
+        p += 64
+    }
+    __asm0("dsb ish")
+    __asm0("ic ialluis")
+    __asm0("dsb ish")
+    __asm0("isb")
+    return 0
+}
+
+proc arm__write_cr3(phys) {
+    __asm0("dsb ishst")
+    __msr("ttbr0_el1", phys + arm_ram)
+    __asm0("isb")
+    __asm1("tlbi aside1, %0", 0)              # all that is not global
+    __asm0("dsb nsh")
+    __asm0("isb")
+    return 0
+}
+
+proc arm__read_cr3() { return (__mrs("ttbr0_el1") & ARM_ADDRESS) - arm_ram }
+
+# For this core, as on x86-64: core_forget and the like see to the others.
+proc arm__invlpg(va) {
+    __asm0("dsb ishst")
+    __asm1("tlbi vaae1, %0", __lsr(va, 12) & 0xFFFFFFFFFFF)
+    __asm0("dsb nsh")
+    __asm0("isb")
+    return 0
+}
+
+# start.S has done it.
+proc vmm_early_init() { return 0 }
+
+# A device, by its real address.
+proc vmm_map_io(phys, nbytes, caching) {
+    alloc skip := phys & (PAGE_SIZE - 1)
+    alloc size := (skip + nbytes + PAGE_SIZE - 1) & (0 - PAGE_SIZE)
+    if nbytes <= 0 or size > DEVICE_SPACE - vmm_device_next { return 0 }
+    alloc va := DEVICE_BASE + vmm_device_next
+    alloc off := 0
+    loop off < size {
+        if vmm_map(vmm_kernel_pml4, va + off, (phys - skip + off - arm_ram) & PTE_ADDR_MASK, PTE_W | PTE_G | caching | vmm_nx) == 0 { return 0 }
+        off += PAGE_SIZE
+    }
+    vmm_device_next += size
+    return va + skip
+}
+
+# What a device has to be told about memory of the kernel.
+proc arm_bus(va) {
+    return virt_to_phys(va) + arm_ram
+}
+
+proc vmm_init() {
+    vmm_nx := 1 << 63
+    alloc rw := PTE_W | vmm_nx
+    alloc ro := vmm_nx
+    alloc rx := 0
+    vmm_kernel_pml4 := pmm_alloc_page()
+    if vmm_kernel_pml4 == 0 { return 0 }
+
+    # Only what is RAM: the processor reads ahead where it likes.
+    alloc pdpt := vmm_table_at(vmm_kernel_pml4 + PML4_DIRECT * 8, PTE_P | PTE_W)
+    if pdpt == 0 { return 0 }
+    alloc phys := 0x400000
+    loop phys + 0x200000 <= arm_ram_bytes {
+        alloc pd := vmm_table_at(pdpt + __lsr(phys, 30) * 8, PTE_P | PTE_W)
+        if pd == 0 { return 0 }
+        pte_put(pd + (__lsr(phys, 21) & 511) * 8, phys | PTE_P | PTE_PS | PTE_G | rw)
+        phys += 0x200000
+    }
+
+    alloc data_start := __sym("kernel_data")
+    alloc code_start := DIRECT_BASE + 0x100000
+    vmm_map_low(DIRECT_BASE + 0x5000, DIRECT_BASE + 0x7000, ro)     # E820, BootInfo, command line
+    vmm_map_low(CPU_ZERO & (-4096), (CPU_ZERO & (-4096)) + PAGE_SIZE, rw)
+    vmm_map_low(KLOG_ADDR, KLOG_ADDR + KLOG_BYTES, rw)
+    vmm_map_low(BOOT_STACK_LOW, BOOT_STACK_TOP, rw)
+    vmm_map_low(code_start, data_start, rx)
+    vmm_map_low(data_start, __sym("_end"), rw)
+    alloc uart := vmm_map_device(uart_at, PAGE_SIZE)
+    if vmm_oom != 0 or uart == 0 or gic_map() == 0 { return 0 }
+
+    arm__write_cr3(virt_to_phys(vmm_kernel_pml4))
+    __asm0("tlbi vmalle1")
+    __asm0("dsb nsh")
+    __asm0("isb")
+    uart_at := uart
+    vmm_ready := 1
+    return 1
+}

@@ -757,6 +757,13 @@ in the suite if it has to be driven from outside. Kernel options for
 tests come from the command line (`boot_opt("...")` in `hal.omg`).
 Docs: `tools/os/README.md`.
 
+The shared files are also the kernel for 64-bit ARM (`kernel/arm`), so run
+`tests/run.sh os-arm` too (80 s). Without a compiler for ARM and
+`qemu-system-aarch64` it still joins the files and finds a proc that is gone,
+has other parameters, or has a name that `kernel/arm` uses for something else.
+What only one processor can do belongs into a proc of its own, which
+`kernel/arm` can replace: name it in `replaced.txt`.
+
 ## Anbernic RG35XXSP handheld OS & emulator: `tools/rg35xxsp/`
 
 `omgos_sp.omg` is **OMG-OS Handheld Edition** (`640×480` IPS), a native

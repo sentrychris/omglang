@@ -1,0 +1,245 @@
+;;;omg
+# join.omg OUT.c replaced.txt SHARED.omg... -- ARM.omg...
+#
+# The kernel of OMG OS for 64-bit ARM: the files of tools/os/kernel as they
+# are, with the files of this directory over them, written as C.
+#
+# A proc or a variable that both have is the one from here, in the place of
+# the other. So a file here holds only what is different on ARM, and the
+# rest stays one kernel. A constant of its own comes before all shared ones,
+# unless it is made from one of them: then it comes last.
+#
+# An entry of a page table is the field `word` of the layout Pte there. Reading it
+# is a call of pte_at here, and writing it one of pte_put.
+#
+# replaced.txt has the names of those that both have, behind the shared file that
+# they come from. So nobody takes the place of a shared one by chance, or of
+# another one than they mean, and nobody misses that a shared one is gone.
+#
+# `arm__outb` here is what `__outb` means everywhere: the same for every
+# instruction that ARM does not have. `shared__uart_open`, called here, is the
+# proc uart_open that the one from here takes the place of.
+
+import "../../../../src/compiler.omg" as cc
+import "../../../../src/bytecode.omg" as bc
+import "../../../../src/backends/raw-c.omg" as rc
+import "std/str" as text
+
+alloc starts := []             # [first line, file]
+alloc next_line := 1
+
+proc header_off(text) {
+    alloc mark := ";;;omg"
+    return length(text) >= length(mark) and text[0:length(mark)] == mark ? text[length(mark):] : text
+}
+
+# The statements of a file. Their lines go on where the file before it ended.
+proc read_part(path) {
+    alloc bytes := string_bytes(header_off(read_file(path)))
+    append(starts, [next_line, path])
+    alloc tree := cc.parse_program(path, cc.tokenize_at(bytes, path, 0, next_line))
+    for b in bytes { if b == 10 { next_line := next_line + 1 } }
+    next_line := next_line + 1
+    return tree
+}
+
+proc place(line) {
+    alloc best := starts[0]
+    for s in starts { if s[0] <= line { best := s } }
+    return best[1] + ":" + (line - best[0] + 1)
+}
+
+# A number after a colon in an error message is one of those lines.
+proc with_places(text) {
+    alloc out := ""
+    alloc i := 0
+    loop i < length(text) {
+        if text[i] == ":" {
+            alloc j := i + 1
+            alloc n := 0
+            loop j < length(text) and text[j] >= "0" and text[j] <= "9" {
+                n := n * 10 + int(text[j])
+                j := j + 1
+            }
+            if j > i + 1 {
+                out := out + " at " + place(n)
+                i := j
+                continue
+            }
+        }
+        out := out + text[i]
+        i := i + 1
+    }
+    return out
+}
+
+proc named(node) { return node[0] == "decl" or node[0] == "func" }
+
+# Every string in `node` that is a key of `table` becomes what is there.
+proc rename(node, table) {
+    for i in 0..length(node) {
+        alloc x := node[i]
+        if is_list(x) {
+            rename(x, table)
+        } elif is_string(x) and i > 0 and has_key(table, x) {
+            node[i] := table[x]
+        }
+    }
+}
+
+# Every use of the field `word` becomes a call.
+proc entries_as_calls(node) {
+    for i in 0..length(node) {
+        alloc x := node[i]
+        if is_list(x) == false { continue }
+        entries_as_calls(x)
+        if length(x) == 4 and x[0] == "dot" and x[2] == "word" {
+            node[i] := ["call", ["id", "pte_at", x[3]], [x[1]], x[3]]
+        } elif length(x) == 5 and x[0] == "attr_assign" and x[2] == "word" {
+            node[i] := ["expr_stmt", ["call", ["id", "pte_put", x[4]], [x[1], x[3]], x[4]], x[4]]
+        } elif length(x) > 3 and x[2] == "word" {
+            panic("join: an entry of a page table is read with a dot and written with := only: " + place(x[length(x) - 1]))
+        }
+    }
+}
+
+proc mentions(node, table) {
+    if node[0] == "id" and length(node) == 3 { return has_key(table, node[1]) }
+    for x in node {
+        if is_list(x) and length(x) > 0 and mentions(x, table) { return true }
+    }
+    return false
+}
+
+# The shared procs that are still called by their old name are kept under it.
+proc find_kept(node, into) {
+    for x in node {
+        if is_list(x) {
+            find_kept(x, into)
+        } elif is_string(x) and length(x) > 8 and x[0:8] == "shared__" {
+            into[x[8:]] := x
+        }
+    }
+}
+
+proc is_list(x) { return type_of(x) == 5 }
+proc is_string(x) { return type_of(x) == 4 }
+
+alloc shared := []
+alloc own := []
+alloc for_arm := false
+alloc file_of := {}            # name: the shared file that has it, without ".omg"
+for path in args[3:] {
+    if path == "--" {
+        for_arm := true
+        continue
+    }
+    alloc file := text.split(path, "/")
+    file := text.replace_all(file[length(file) - 1], ".omg", "")
+    for node in read_part(path) {
+        append(for_arm ? own : shared, node)
+        if for_arm == false and named(node) { file_of[node[1]] := file }
+    }
+}
+
+alloc ours := {}
+alloc others := {}
+alloc renamed := {}
+for node in shared { if named(node) { others[node[1]] := node } }
+for node in own {
+    if named(node) == false { panic("join: only procs and variables can be here: " + node[0]) }
+    if has_key(ours, node[1]) { panic("join: twice in the files for ARM: " + node[1]) }
+    ours[node[1]] := node
+    if length(node[1]) > 5 and node[1][0:5] == "arm__" { renamed[node[1][3:]] := node[1] }
+}
+
+alloc wrong := []
+alloc meant := {}
+for line in text.split_lines(read_file(args[2])) {
+    alloc words := text.split(line, " ")
+    for name in words[1:] { meant[name] := text.replace_all(words[0], ":", "") }
+}
+for name in ours {
+    if has_key(others, name) == false { continue }
+    alloc a := ours[name]
+    alloc b := others[name]
+    if has_key(meant, name) == false {
+        append(wrong, f"{name} is in tools/os/kernel/{file_of[name]}.omg as well. If this one is meant to take its place, name it in replaced.txt")
+    } elif meant[name] != file_of[name] {
+        append(wrong, f"{name} is in {file_of[name]}.omg, and replaced.txt means another one, from {meant[name]}.omg")
+    } elif a[0] != b[0] {
+        append(wrong, name + " is a proc in one place and a variable in the other")
+    } elif a[0] == "func" and length(a[2]) != length(b[2]) {
+        append(wrong, f"{name} has {length(a[2])} parameters here and {length(b[2])} in tools/os/kernel")
+    }
+}
+for name in meant {
+    if has_key(ours, name) == false or has_key(others, name) == false { append(wrong, name + " is in replaced.txt, but not in both places any more") }
+}
+if length(wrong) > 0 {
+    for line in wrong { emit "join: " + line }
+    exit(1)
+}
+
+alloc kept := {}
+find_kept(own, kept)
+
+alloc front := []
+alloc middle := []
+alloc last := []
+alloc placed := {}
+alloc replaced := 0
+for node in own {
+    if has_key(others, node[1]) { continue }
+    if node[0] == "decl" and mentions(node[2], others) == false {
+        append(front, node)
+    } else {
+        append(last, node)
+    }
+}
+for node in shared {
+    if named(node) and has_key(ours, node[1]) {
+        if has_key(kept, node[1]) and node[0] == "func" {
+            alloc name := node[1]
+            node[1] := kept[name]
+            append(middle, node)
+            if has_key(placed, name) == false {
+                append(middle, ours[name])
+                placed[name] := true
+                replaced := replaced + 1
+            }
+            continue
+        }
+        if has_key(placed, node[1]) == false {
+            append(middle, ours[node[1]])
+            placed[node[1]] := true
+            replaced := replaced + 1
+        }
+        continue
+    }
+    append(middle, node)
+}
+alloc tree := front + middle + last
+alloc with_word := 0
+for node in tree {
+    if node[0] != "decl" or node[2][0] != "call" or node[2][1][1] != "__layout" { continue }
+    for field in node[2][2][0][1] { if field[0] == "word" { with_word := with_word + 1 } }
+}
+if with_word != 1 { panic(f"join: {with_word} layouts have a field `word`. Only Pte can: see the top of this file") }
+entries_as_calls(tree)
+rename(tree, renamed)
+
+alloc made_c := ""
+try {
+    cc.compile_reset()
+    alloc made := cc.compile_program_node(tree, "kernel")
+    alloc parsed := bc.parse_bytecode(cc.write_bytecode(made[0], made[1], made[2], made[3]))
+    made_c := rc.generate(parsed, ["arm_main", "arm_trap"], "", "#include \"raw_rt.h\"")
+} except err {
+    emit "join: " + with_places("" + err)
+    exit(1)
+}
+alloc f := file_open(args[1], "wb")
+file_write(f, string_bytes(made_c))
+file_close(f)
+emit "join: " + length(shared) + " shared, " + replaced + " replaced, " + (length(own) - replaced) + " more"

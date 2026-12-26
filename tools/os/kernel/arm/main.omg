@@ -1,0 +1,265 @@
+# tools/os/kernel/arm/main.omg
+#
+# The start on ARM, and what follows an interrupt.
+
+# === Interrupts and Exceptions ==============================================
+
+alloc VEC_YIELD        := 0x81
+alloc VEC_DEVICE       := 0x82
+
+alloc TRAP_SYNC        := 0               # which way start.S came in
+alloc TRAP_IRQ         := 1
+alloc TRAP_FIQ         := 2
+alloc TRAP_ERROR       := 3
+alloc TRAP_OLD         := 4
+
+# What happened, as the vector and the error code that x86-64 has for it.
+proc arm_vector(frame, kind) {
+    if kind == TRAP_IRQ { return VEC_DEVICE }
+    if kind == TRAP_ERROR { return VEC_MC }
+    if kind != TRAP_SYNC { return 13 }
+    alloc why := __mrs("esr_el1")
+    alloc what := __lsr(why, 26) & 63
+    alloc user := __peek64(frame + IFRAME_CS) & 3
+    __poke64(frame + IFRAME_ERR, why)
+    if what == 0x15 {                                          # svc
+        if user == 0 { return VEC_YIELD }
+        return VEC_SYSCALL
+    }
+    if what == 0x20 or what == 0x21 or what == 0x24 or what == 0x25 {
+        alloc fetch := what < 0x24
+        __poke64(frame + IFRAME_ADDRESS, __mrs("far_el1"))
+        alloc fault := __lsr(why, 2) & 15
+        if (why & 63) == 0x21 { return 17 }                     # not at a multiple of its size
+        alloc err := (user != 0) * 4 + fetch * 16
+        if fault == 3 or fault == 2 { err := err | 1 }          # there, but not allowed
+        if fetch == 0 and (why & 0x40) != 0 and (why & 0x100) == 0 { err := err | 2 }
+        __poke64(frame + IFRAME_ERR, err)
+        if fault > 3 { return VEC_MC }
+        return VEC_PF
+    }
+    if what == 0x3C or what == 0x30 or what == 0x31 { return 3 }
+    if what == 0x32 or what == 0x33 { return 1 }
+    if what == 0x22 or what == 0x26 { return 17 }
+    if what == 0x2C { return 16 }
+    return 6
+}
+
+proc arm_trap(frame, kind) {
+    alloc vec := arm_vector(frame, kind)
+    __poke64(frame + IFRAME_VEC, vec)
+    if (__peek64(frame + IFRAME_CS) & 3) == 3 {
+        arm_keep_thread()
+        if vec == VEC_SYSCALL { arm_call_begins(frame) }
+    }
+    return isr_dispatch(frame)
+}
+
+proc kernel_isr_dispatch(frame) {
+    alloc vec := __peek64(frame + IFRAME_VEC)
+    if vec == VEC_SYSCALL { return syscall_dispatch(frame) }
+    if vec == VEC_YIELD { return sched_on_tick(frame, WHY_GIVES) }
+    if vec != VEC_DEVICE { return fault_on_exception(frame) }
+
+    alloc ack := __peek32(gic_cpu + GICC_IAR)
+    alloc irq := ack & 0x3FF
+    if irq >= IRQ_NONE { return frame }
+    if irq == IRQ_TICK {
+        tick_again()
+        pad_tick()
+        __poke32(gic_cpu + GICC_EOIR, ack)
+        return kernel_tick(frame)
+    }
+    if irq == IRQ_DEADLINE {
+        __msr("cntp_ctl_el0", 0)
+        __asm0("isb")
+        __poke32(gic_cpu + GICC_EOIR, ack)
+        return deadline_on_irq(frame)
+    }
+    if irq == IRQ_CORE {
+        __poke32(gic_cpu + GICC_EOIR, ack)
+        return core_on_asked(frame)
+    }
+    sched_irq_enter()
+    alloc handler := irq < IRQ_MAX ? __peek64(irq_procs + irq * 8) : 0
+    if handler != 0 { __icall1(handler, irq) }
+    __poke32(gic_cpu + GICC_EOIR, ack)
+    return sched_irq_leave(frame)
+}
+
+# === The Start ==============================================================
+
+proc boot_cmdline_init() { return 0 }
+
+# What a loader on x86-64 leaves at BOOT_INFO.
+proc arm_boot_info() {
+    __memset(BOOT_INFO, 0, 256)
+    __poke64(BOOT_INFO, BOOT_MAGIC)
+    __poke64(BOOT_INFO + 0x28, __sym("__file_end") - DIRECT_BASE - 0x100000)
+    __poke64(BOOT_INFO + 0x30, __sym("_end") - __sym("__file_end"))
+    __poke64(BOOT_INFO + 0x38, 8)                   # where root.omg puts the filesystem
+    __poke64(BOOT_INFO + 0x40, __lsr(board_disk_bytes, 9) - 8)
+    alloc n := arm_ram_piece(0, 0, arm_ram_bytes, 1)
+    if words_at != 0 { n := arm_ram_piece(n, words_at - DIRECT_BASE, LAST_BYTES, 2) }
+    if board_disk_bytes != 0 { n := arm_ram_piece(n, board_disk, board_disk_bytes, 2) }
+    __poke32(BOOT_INFO + 0x20, n)
+    return 0
+}
+
+proc arm_ram_piece(i, at, bytes, kind) {
+    alloc e := E820_ADDR + i * E820_ENTRY_SIZE
+    __poke64(e, at)
+    __poke64(e + 8, bytes)
+    __poke32(e + 16, kind)
+    __poke32(e + 20, 1)
+    return i + 1
+}
+
+proc arm_main(tree, ram) {
+    arm_ram := ram
+    # Interrupts are off: this core has the kernel lock.
+    __poke32(__sym("klock_word"), 1)
+    __memset(BOOT_CMDLINE, 0, BOOT_CMDLINE_MAX)
+    if fdt_open(tree - ram + DIRECT_BASE) == 0 {
+        loop 1 { __hlt() }
+    }
+    fdt_read()
+    last_begin()
+    uart_at := board == BOARD_H700 ? 0x05000000 : 0x09000000
+    arm_boot_info()
+    hal_init()
+    boot_has_cmdline := __peek8(BOOT_CMDLINE) != 0
+    con_serial := boot_opt("console=serial")
+    ser_puts("[OMG-OS] Booting on 64-bit ARM: ")
+    ser_puts(board == BOARD_H700 ? "Allwinner H700" : board == BOARD_VIRT ? "QEMU virt" : "a machine that is not known")
+    ser_puts(", ")
+    ser_dec(__lsr(arm_ram_bytes, 20))
+    ser_puts(" MiB from 0x")
+    ser_hex(ram)
+    ser_puts(", exception level ")
+    ser_dec(__lsr(__mrs("CurrentEL"), 2) & 3)
+    ser_nl()
+
+    timing_init()
+    wall_init()
+    pmm_init()
+    heap_init()
+    fault_init()
+    cpu_fpu_init()
+    aes_init()
+    cores_init()
+    if vmm_init() == 0 { kernel_panic("not enough memory for the kernel's page tables") }
+    gic_init()
+    clock_init()
+    cpu_init()
+    ser_puts("[OMG-OS] Memory: ")
+    ser_dec(__lsr(pmm_free_pages, 8))
+    ser_puts(" MiB free, processor: ")
+    ser_puts_cstr(cpu_brand_str)
+    ser_puts(", clock: ")
+    ser_dec(tsc_per_us)
+    ser_puts(" MHz")
+    ser_nl()
+
+    h700_init()
+    sched_init()
+    proc_init()
+    notify_init()
+    pty_init()
+    calls_init()
+    disk_init()
+    if fs_init() == 0 { kernel_panic("there is no memory for a filesystem") }
+    host_read()
+    ser_puts("[OMG-OS] Files: ")
+    ser_dec(fs_count(ENT_FILE))
+    ser_nl()
+    hal_irq_on()
+    rng_init()
+    # There is no network card, but programs talk to each other through sockets.
+    net_init()
+    cores_start()
+    lcd_init()
+    codec_init()
+    cards_init()
+    pad_init()
+    if wdt_at != 0 { sched_spawn("sys/watch", daemon_last) }
+    sched_spawn("sys/clockd", daemon_clock)
+    net_start()
+    mount_init()
+    term_run_init()
+    return arm_look_after()
+}
+
+alloc first_program := 0
+
+proc term_run_init() {
+    alloc path := omg_cstr("/bin/init")
+    if boot_opt("init=none") != 0 or fs_find(FS_ROOT, path) < 0 { kernel_panic("there is no /bin/init") }
+    ser_puts("[OMG-OS] Starting /bin/init\n")
+    alloc r := proc_spawn(FS_ROOT, path, omg_cstr("/bin/init --boot"), SPAWN_INIT)
+    if r < 0 {
+        ser_puts("[OMG-OS] Error ")
+        ser_dec(0 - r)
+        ser_nl()
+        kernel_panic("/bin/init cannot be started")
+    }
+    first_program := r
+    return 1
+}
+
+alloc ARM_LINE_MOST := 1024
+alloc arm_line := 0
+alloc arm_line_len := 0
+
+# What programs print goes out a line at a time, or the kernel's own would be in the
+# middle of it.
+proc arm_print(ch) {
+    if ch != 10 and arm_line_len < ARM_LINE_MOST - 1 {
+        __poke8(arm_line + arm_line_len, ch)
+        arm_line_len += 1
+        return 0
+    }
+    __poke8(arm_line + arm_line_len, 0)
+    alloc flags := ser_turn()
+    ser_puts("[TERM] ")
+    ser_puts_cstr(arm_line)
+    ser_nl()
+    hal_irq_restore(flags)
+    arm_line_len := 0
+    # The line was full.
+    if ch != 10 { arm_print(ch) }
+    return 0
+}
+
+# What the console does on x86-64 besides drawing: what programs print
+# goes out, and disks that come and go are taken note of.
+proc arm_look_after() {
+    arm_line := kcalloc(ARM_LINE_MOST)
+    if arm_line == 0 { con_serial := 0 }
+    loop 1 {
+        alloc ended := __peek64(first_program + P_STATE) == P_ENDED
+        alloc ch := con_next()
+        loop ch >= 0 {
+            if con_serial != 0 { arm_print(ch) }
+            ch := con_next()
+        }
+        if mount_news != 0 { mount_tidy(arm_say) }
+        if disk_news != 0 or mount_look != 0 {
+            mount_look := 0
+            if disk_news != 0 { disk_on_news() }
+            mount_new_disks(arm_say)
+        }
+        if ended {
+            ser_puts("[OMG-OS] /bin/init has ended with ")
+            ser_dec(proc_exit_code(first_program))
+            ser_nl()
+            kernel_panic("/bin/init has ended")
+        }
+        sched_wait(CHAN_CONSOLE, 10)
+    }
+    return 0
+}
+
+proc arm_say(line) {
+    return ser_line(line)
+}

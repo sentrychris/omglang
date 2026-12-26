@@ -1,0 +1,425 @@
+# tools/os/kernel/arm/h700.omg
+#
+# The chip Allwinner H700 and what an Anbernic RG35XXSP has around it: pins,
+# clocks, the power chip, the clock with a battery, switching off.
+#
+# The values are those that Linux 7.3 writes with the device tree of the
+# handheld (traced in an emulator); names are those of the chip's manual.
+
+alloc ccu_at           := 0               # clocks and resets
+alloc pio_at           := 0               # pins
+alloc sys_at           := 0
+alloc wdt_at           := 0
+alloc twi_at           := 0               # the slow bus to the power chip
+alloc r_ccu_at         := 0
+alloc r_pio_at         := 0
+
+proc h700_map() {
+    ccu_at := vmm_map_device(0x03001000, 0x1000)
+    pio_at := vmm_map_device(0x0300B000, 0x1000)
+    sys_at := vmm_map_device(0x03000000, 0x1000)
+    wdt_at := vmm_map_device(0x03009000, 0x1000)
+    twi_at := vmm_map_device(0x07081000, 0x1000)
+    r_ccu_at := vmm_map_device(0x07010000, 0x1000)
+    r_pio_at := vmm_map_device(0x07022000, 0x1000)
+    if twi_at != 0 { twi_at += 0x400 }
+    return ccu_at != 0 and pio_at != 0 and sys_at != 0 and wdt_at != 0 and twi_at != 0 and r_ccu_at != 0 and r_pio_at != 0
+}
+
+# === Clocks =================================================================
+
+# In one go: several drivers have pins in the same register.
+proc reg_change(at, clear, set) {
+    alloc save := hal_irq_save()
+    __poke32(at, (__peek32(at) & (-1 ^ clear)) | set)
+    return hal_irq_restore(save)
+}
+
+# Lets a device's registers be reached (`on`: its bits for that) and ends its reset.
+proc ccu_open(off, bit) {
+    reg_change(ccu_at + off, 0, 1 << bit)
+    udelay(2)
+    reg_change(ccu_at + off, 0, 0x10000 << bit)
+    udelay(10)
+    return 0
+}
+
+# Sets a PLL to `value` (its factors) and waits until it is steady.
+proc ccu_pll(off, value) {
+    alloc at := ccu_at + off
+    __poke32(at, 0xA0000000 | value)
+    if poll_reg32(at, 0x10000000, 0x10000000, 2000) == 0 {
+        ser_puts("[OMG-OS] A clock does not become steady: 0x")
+        ser_hex(off)
+        ser_nl()
+    }
+    udelay(20)
+    __poke32(at, 0xA8000000 | value)
+    return 0
+}
+
+# May this processor run at 1416 MHz? The factory sorts them into kinds and says which
+# in fuses. From Linux: sun50i_h616_efuse_xlate (drivers/cpufreq/sun50i-cpufreq-nvmem.c)
+# for the kinds, opp-supported-hw in sun50i-h616-cpu-opp.dtsi for what each may do: 1416
+# MHz are for the kinds 0, 2, 3 and 5. One that Linux doesn't know stays slow here.
+alloc cpu_fast_ok      := 0
+
+proc cpu_may_be_fast() {
+    alloc fuses := vmm_map_device(0x03006000, 0x1000)
+    if fuses == 0 { return 0 }
+    alloc kind := __peek32(fuses + 0x200) & 0xFFFF
+    alloc may := 0
+    if kind == 0x2000 or kind == 0x5D00 or kind == 0x6C00 { may := 1 }
+    if kind == 0x5000 or kind == 0x5400 or kind == 0x6000 { may := 1 }
+    # These are kind 2 only from the third version of the chip on, and kind 1 before.
+    if kind == 0x2400 or kind == 0x7400 or kind == 0x2C00 or kind == 0x7C00 {
+        may := (__peek32(sys_at + 0x24) & 0xFF) >= 2
+    }
+    ser_puts("[OMG-OS] Processor of kind 0x")
+    ser_hex(kind)
+    ser_puts(may ? ", may run at 1416 MHz\n" : ", stays at the loader's clock\n")
+    cpu_fast_ok := may != 0 and boot_opt("cpu=slow") == 0
+    return cpu_fast_ok
+}
+
+alloc arm_mhz          := 1008
+
+# The processor's clock: 1416 MHz at 1.1 V, or 1008 MHz at 1.02 V. Both pairs are from
+# Linux's table, sun50i-h616-cpu-opp.dtsi. For 1008 MHz 1.02 V is what the kind needs
+# that needs most. The voltage is DCDC1 (reg_dcdc1 in Linux's file for this handheld):
+# 0.5 V and 10 mV for each step.
+proc cpu_speed(fast) {
+    if fast and axp_write(0x83, 0x3C) == 0 { return 0 }
+    udelay(1000)
+    alloc save := hal_irq_save()
+    reg_change(ccu_at + 0x500, 0x07000000, 0x04000000)      # from the clock for devices meanwhile
+    udelay(2)
+    ccu_pll(0x000, fast ? 0x3A00 : 0x2900)
+    reg_change(ccu_at + 0x500, 0x07000000, 0x03000000)
+    udelay(2)
+    hal_irq_restore(save)
+    arm_mhz := fast ? 1416 : 1008
+    if fast == 0 { axp_write(0x83, 0x34) }
+    return 1
+}
+
+# === Pins ===================================================================
+
+alloc PIN_A            := 0
+alloc PIN_C            := 2
+alloc PIN_D            := 3
+alloc PIN_E            := 4
+alloc PIN_F            := 5
+alloc PIN_I            := 8
+
+alloc PIN_IN           := 0
+alloc PIN_OUT          := 1
+
+proc pin_use(bank, pin, what) {
+    reg_change(pio_at + bank * 0x24 + __lsr(pin, 3) * 4, 15 << ((pin & 7) * 4), what << ((pin & 7) * 4))
+    return 0
+}
+
+proc pin_pull_up(bank, pin) {
+    reg_change(pio_at + bank * 0x24 + 0x1C + __lsr(pin, 4) * 4, 3 << ((pin & 15) * 2), 1 << ((pin & 15) * 2))
+    return 0
+}
+
+# How strongly it pulls: 0 to 3.
+proc pin_drive(bank, pin, level) {
+    reg_change(pio_at + bank * 0x24 + 0x14 + __lsr(pin, 4) * 4, 3 << ((pin & 15) * 2), level << ((pin & 15) * 2))
+    return 0
+}
+
+proc pin_put(bank, pin, on) {
+    reg_change(pio_at + bank * 0x24 + 0x10, 1 << pin, (on != 0) << pin)
+    return 0
+}
+
+proc pins_get(bank) {
+    return __peek32(pio_at + bank * 0x24 + 0x10)
+}
+
+proc pin_out(bank, pin, on) {
+    pin_put(bank, pin, on)
+    pin_use(bank, pin, PIN_OUT)
+    return 0
+}
+
+# The two lights beside the screen say how far it got when nothing else does. Both
+# are on while the loader reads. The green one alone: the kernel has begun. The other
+# one blinks beside it: the kernel runs, and no program has shown a picture yet. The
+# other one alone: the kernel stopped (fault.omg).
+alloc LIGHT_OTHER      := 11              # on PIN_I
+alloc LIGHT_GREEN      := 12
+
+proc lights(green, other) {
+    pin_out(PIN_I, LIGHT_GREEN, green)
+    pin_out(PIN_I, LIGHT_OTHER, other)
+    return 0
+}
+
+# === The Slow Bus (I2C) =====================================================
+
+alloc TWI_DATA         := 0x08
+alloc TWI_CTL          := 0x0C
+alloc TWI_STATE        := 0x10
+alloc TWI_CLOCK        := 0x14
+alloc TWI_RESET        := 0x18
+
+alloc TWI_ON           := 0x40
+alloc TWI_START        := 0x20
+alloc TWI_STOP         := 0x10
+alloc TWI_NEWS         := 0x08
+alloc TWI_ACK          := 0x04
+
+alloc twi_busy         := 0
+
+proc twi_init() {
+    reg_change(r_ccu_at + 0x19C, 0, 0x00001)
+    udelay(2)
+    reg_change(r_ccu_at + 0x19C, 0, 0x10001)
+    reg_change(r_pio_at, 0xFF, 0x33)
+    __poke32(twi_at + TWI_RESET, 0)
+    udelay(10)
+    __poke32(twi_at + TWI_CLOCK, (11 << 3) | 1)             # 100,000 bits a second from 24 MHz
+    __poke32(twi_at + TWI_CTL, TWI_ON)
+    return 0
+}
+
+# One step: what to do, and the state that has to follow.
+proc twi_step(what, state) {
+    __poke32(twi_at + TWI_CTL, TWI_ON | TWI_NEWS | what)
+    if poll_reg32(twi_at + TWI_CTL, TWI_NEWS, TWI_NEWS, 5000) == 0 { return 0 }
+    return (__peek32(twi_at + TWI_STATE) & 0xFF) == state
+}
+
+proc twi_send(byte, state) {
+    __poke32(twi_at + TWI_DATA, byte)
+    return twi_step(0, state)
+}
+
+# One task at a time.
+proc twi_take() {
+    loop 1 {
+        alloc save := hal_irq_save()
+        alloc free := twi_busy == 0
+        twi_busy := 1
+        hal_irq_restore(save)
+        if free { return 0 }
+        sched_sleep(1)
+    }
+    return 0
+}
+
+proc twi_end(result) {
+    __poke32(twi_at + TWI_CTL, TWI_ON | TWI_NEWS | TWI_STOP)
+    udelay(20)
+    twi_busy := 0
+    return result
+}
+
+# The register `reg` of the chip `chip`: -1 when it does not answer.
+proc twi_read(chip, reg) {
+    twi_take()
+    if twi_step(TWI_START, 0x08) == 0 or twi_send(chip * 2, 0x18) == 0 or twi_send(reg, 0x28) == 0 { return twi_end(-1) }
+    if twi_step(TWI_START, 0x10) == 0 or twi_send(chip * 2 + 1, 0x40) == 0 { return twi_end(-1) }
+    if twi_step(0, 0x58) == 0 { return twi_end(-1) }
+    return twi_end(__peek32(twi_at + TWI_DATA) & 0xFF)
+}
+
+proc twi_write(chip, reg, value) {
+    twi_take()
+    if twi_step(TWI_START, 0x08) == 0 or twi_send(chip * 2, 0x18) == 0 or twi_send(reg, 0x28) == 0 or twi_send(value, 0x28) == 0 {
+        return twi_end(0)
+    }
+    return twi_end(1)
+}
+
+# === The Power Chip (AXP717) ================================================
+
+alloc AXP              := 0x34
+alloc AXP_STATE        := 0x00            # bit 5: a charger is there, bit 3: a battery
+alloc AXP_CHARGE       := 0x01            # bits 5 and 6: 1 charging, 2 the battery is used
+alloc AXP_OFF          := 0x27
+alloc AXP_NEWS         := 0x48            # five registers; what is seen is written back
+alloc AXP_PERCENT      := 0xA4
+
+proc axp_read(reg) { return twi_read(AXP, reg) }
+proc axp_write(reg, value) { return twi_write(AXP, reg, value) }
+
+# One of the supplies: its voltage in tenths of a volt, and on.
+proc axp_supply(reg, tenths, switch_reg, bit) {
+    alloc on := axp_read(switch_reg)
+    if on < 0 or axp_write(reg, tenths - 5) == 0 { return 0 }
+    return axp_write(switch_reg, on | (1 << bit))
+}
+
+# The analog part of the sound (ALDO4, 1.8 V) and its amplifier (CLDO1, 3.3 V): from
+# Linux's file for this handheld, sun50i-h700-anbernic-rg35xx-2024.dts.
+proc axp_sound_on() {
+    return axp_supply(0x96, 18, 0x90, 3) and axp_supply(0x9B, 33, 0x91, 0)
+}
+
+proc axp_say(reg) {
+    ser_puts(" 0x")
+    ser_hex(axp_read(reg))
+}
+
+# Charge with 1024 mA to 4.2 V, and there is no sensor for the battery's heat. From
+# Linux's file for this handheld, sun50i-h700-anbernic-rg35xx-2024.dts:
+# constant-charge-current-max-microamp, voltage-max-design-microvolt and
+# x-powers,no-thermistor. How much a charger can give the power chip finds out itself
+# (0x0B); register 0x17 holds that, and Linux doesn't write it either. The registers
+# are those of axp20x_battery.c and axp20x_usb_power.c. Never more than that here.
+proc axp_charge_init() {
+    alloc v := axp_read(0x50)
+    if v < 0 { return 0 }
+    axp_write(0x50, (v & 0xEF) | 0x10)
+    v := axp_read(0x62)
+    axp_write(0x62, (v & 0xC0) | 16)
+    v := axp_read(0x64)
+    axp_write(0x64, (v & 0xF8) | 2)
+    v := axp_read(0x0B)
+    axp_write(0x0B, v | 0x10)                    # find out what kind of charger it is
+    ser_puts("[OMG-OS] Charging: registers 17, 50, 62, 64 and 0B are")
+    axp_say(0x17)
+    axp_say(0x50)
+    axp_say(0x62)
+    axp_say(0x64)
+    axp_say(0x0B)
+    ser_nl()
+    return 1
+}
+
+alloc battery_percent  := -1              # -1: there is none, or nobody has asked yet
+alloc battery_charges  := 0
+alloc battery_said     := -1              # what the last line about it was made from
+
+proc battery_look() {
+    alloc state := axp_read(AXP_STATE)
+    if state < 0 or (state & 8) == 0 {
+        battery_percent := -1
+        return 0
+    }
+    alloc percent := axp_read(AXP_PERCENT)
+    if percent >= 0 and percent <= 100 { battery_percent := percent }
+    alloc charge := axp_read(AXP_CHARGE)
+    battery_charges := ((charge >> 5) & 3) == 1
+    # Said when a charger comes or goes or is done, and for every tenth of the battery:
+    # what the chip's lowest three bits of 0x01 mean is in its manual.
+    alloc news := (state & 0x20) | ((charge & 0x67) << 8) | (__udiv(battery_percent + 5, 10) << 16)
+    if news != battery_said {
+        battery_said := news
+        ser_puts((state & 0x20) != 0 ? "[OMG-OS] Charger: there, " : "[OMG-OS] Charger: none, ")
+        ser_puts(battery_charges ? "it charges, battery " : "it does not charge, battery ")
+        ser_dec(battery_percent)
+        ser_puts(" %, state")
+        axp_say(0x00)
+        axp_say(0x01)
+        ser_nl()
+    }
+    return 1
+}
+
+# === The Clock With a Battery (PCF8563) =====================================
+
+alloc RTC_CHIP         := 0x51
+
+proc rtc_read() {
+    if twi_at == 0 { return 0 }
+    alloc second := twi_read(RTC_CHIP, 2)
+    if second < 0 or (second & 0x80) != 0 { return 0 }          # it has stood still
+    alloc minute := twi_read(RTC_CHIP, 3)
+    alloc hour := twi_read(RTC_CHIP, 4)
+    alloc day := twi_read(RTC_CHIP, 5)
+    alloc month := twi_read(RTC_CHIP, 7)
+    alloc year := twi_read(RTC_CHIP, 8)
+    if twi_read(RTC_CHIP, 2) != second { return rtc_read() }
+    rtc_sec := bcd_value(second & 0x7F)
+    rtc_min := bcd_value(minute & 0x7F)
+    rtc_hour := bcd_value(hour & 0x3F)
+    rtc_day := bcd_value(day & 0x3F)
+    rtc_mon := bcd_value(month & 0x1F)
+    rtc_year := 2000 + bcd_value(year)
+    return 1
+}
+
+proc bcd_value(v) { return __lsr(v, 4) * 10 + (v & 15) }
+proc bcd_of(v) { return (__udiv(v, 10) << 4) | __umod(v, 10) }
+
+proc rtc_write(year, month, day, weekday, hour, minute, second) {
+    if twi_at == 0 { return 0 }
+    twi_write(RTC_CHIP, 0, 0x20)                                # stand still
+    twi_write(RTC_CHIP, 2, bcd_of(second))
+    twi_write(RTC_CHIP, 3, bcd_of(minute))
+    twi_write(RTC_CHIP, 4, bcd_of(hour))
+    twi_write(RTC_CHIP, 5, bcd_of(day))
+    twi_write(RTC_CHIP, 6, weekday - 1)
+    twi_write(RTC_CHIP, 7, bcd_of(month))
+    twi_write(RTC_CHIP, 8, bcd_of(year - 2000))
+    twi_write(RTC_CHIP, 0, 0)
+    return 1
+}
+
+# The bus is slow, so the chip is only written when somebody has set the time.
+proc rtc_look_after() {
+    if rtc_due == 0 { return 0 }
+    rtc_due := 0
+    return rtc_store()
+}
+
+# === Off and Restart ========================================================
+
+alloc PSCI_OFF         := 0x84000008
+alloc PSCI_RESET       := 0x84000009
+
+proc psci(what, a, b, c) {
+    if board == BOARD_VIRT { return __icall4(__sym("arm_hvc"), what, a, b, c) }
+    return __icall4(__sym("arm_smc"), what, a, b, c)
+}
+
+proc acpi_power_off() {
+    last_words()
+    if board == BOARD_H700 {
+        lcd_off()
+        twi_busy := 0
+        axp_write(AXP_OFF, 1)
+        udelay(500_000)
+    }
+    return psci(PSCI_OFF, 0, 0, 0)
+}
+
+proc acpi_reset() {
+    last_words()
+    return psci(PSCI_RESET, 0, 0, 0)
+}
+
+# === The Start ==============================================================
+
+proc h700_init() {
+    if board != BOARD_H700 or h700_map() == 0 { return 0 }
+    lights(1, 0)
+    # The clock's registers can be reached, and no power goes out through the USB socket
+    # (PI16): both as Linux has it.
+    reg_change(r_ccu_at + 0x20C, 0, 1)
+    pin_out(PIN_I, 16, 0)
+    watchdog_init()
+    twi_init()
+    alloc who := axp_read(AXP_STATE)
+    ser_puts("[OMG-OS] Power chip: ")
+    if who < 0 {
+        ser_puts("does not answer\n")
+    } else {
+        ser_puts("answers, state 0x")
+        ser_hex(who)
+        ser_puts(", switched on by 0x")
+        ser_hex(axp_read(0x20))
+        ser_nl()
+        battery_look()
+        axp_charge_init()
+    }
+    wall_init()
+    if cpu_may_be_fast() and cpu_speed(1) != 0 { ser_puts("[OMG-OS] The processor runs at 1416 MHz\n") }
+    return 1
+}
