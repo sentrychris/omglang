@@ -85,6 +85,10 @@ the guide. Dates of scripts are all in UTC; `DateTimeFormat` needs `tools/lib/zo
 
 - `tests/browser.sh` takes some minutes. Two runs at once disturb each other
   (fixed ports `BR_PORT`, `BR_TLS_PORT` at its top): give a second one others.
+- For mouse tests, `pointing.script` sends F8 to report the events so far.
+  Keep that boundary explicit. With a 60 ms timer, two presses 140 ms
+  apart produced separate reports even though they made one double click.
+  The expected order of the right-click events is Chromium's on Linux.
 - One page: `browser --console --dump --wait 3000 tests/browser/pages/js/NAME.html`, compared
   with `tests/browser/want/js-NAME.txt`. What stands there was printed by Chromium;
   never write our own output there without asking it.
