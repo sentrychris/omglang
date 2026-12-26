@@ -29,7 +29,7 @@ and waiting for its pull request. Finished items move to
 
 | Lane | Now | Then |
 | ---- | --- | ---- |
-| L | L35, L41 | L22, L37 |
+| L | L37 | L22 |
 | K | K34, K35, K40 to K42 | K29 |
 | D | K37 to K39 | K27 |
 | G | G32, G33, G35, G37, G39 | G26 |
@@ -61,11 +61,8 @@ has to pass on top of the one before. In this order:
 | L29 | S | open | **Comparing texts** is 17% of the time that `omg` takes to build itself. The rest of this item is done: sorting with a proc that compares is 8% faster than before, and loops outside of a proc have a fast version (#167) |
 | L31 | S | open | **Dead keys in windows of the runtime.** On other X servers `´` and `e` make `e` in a program that uses `window_open`, such as the browser. Windows of the toolkit have them, and so does everything on the desktop of OMG |
 | L33 | M | open | **Debug information for Windows**, and lines for the runtime's own procs |
-| L35 | M | begun | **Programs without what they do not use.** What can never run of a proc is left out now: the calculator went from 6.26 to 5.91 MB (#167). Leaving out whole procs that nothing can call would save 13 to 17% of a program with the toolkit, measured; most of it is reached through values |
 | L37 | M | open | **Types in the toolchain itself.** `src/` and `std/` say what their procs take and give, once the checked-in `omg` knows types. Then in `tools/lib` and `tools/ui`, which most programs import |
 | L38 | S | open | **Workers on Windows**, where a program cannot be copied: a new one that is given its work. And a profiler that sees into shared libraries |
-| L41 | L | taken | **Machine code for 64-bit ARM**, for the handheld and for computers that have no `omg` of their own |
-| L42 | M | open | **Whole numbers in JavaScript as plain numbers** up to 2^53, not as BigInt. A rough trial ran the interpreter 1.7 times faster still |
 
 ## OMG OS
 
@@ -118,6 +115,7 @@ server, types and clicks, and compares pictures.
 | G38 | M | finished, with G26 | **Tasks at set times**: `crontab`, `at`, `batch` and the service that runs them |
 | G39 | L | taken | **git**, written in OMG: to clone, commit, look at changes, branch, merge and push, and judged by git itself |
 | G40 | M | finished, with G26 | **vi**, with `ex` and `view`, compared with vim |
+| G41 | M | open | **What the Game Boy emulators still lack**: the link cable of the Advance, the exact timing of its cartridges (232 of mGBA's checks fail, mGBA itself fails 252), its limit of sprites in a line, and the frame that the Super Game Boy draws ([list](tools/gb/ACCURACY.md)) |
 
 ## Installing
 

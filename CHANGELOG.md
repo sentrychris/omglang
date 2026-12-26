@@ -59,6 +59,18 @@ requests have the rest.
   clock. `files.save` replaces a file as a whole, so that a power cut leaves
   the old one or the new one (#167).
 - Raw mode can be translated to C, for x86-64 and 64-bit ARM (#167).
+- Machine code for Linux on 64-bit ARM and for macOS on Apple's processors,
+  made on any system and without a C compiler: `--target linux-arm64`,
+  `--target macos-arm64`. `omg` itself runs there and builds itself
+  ([ADR 32](docs/adr/0032-machine-code-for-arm.md),
+  [ADR 33](docs/adr/0033-machine-code-for-macos.md), #174).
+- `bytes_shared` makes a byte list that a program and its copies have
+  together, `window_draw` takes a picture in bytes, and `pty_resize` takes
+  every terminal (#174).
+- The Game Boy emulators know the colours of the Super Game Boy, the rarer
+  cartridges, and light, tilt, gyroscope and rumble. They are the whole
+  system of an Anbernic RG35XXSP that starts from
+  [a card made here](tools/rg35xxsp/README.md) (#175).
 - Archives: the commands `gzip`, `gunzip`, `zcat`, `tar`, `zip` and `unzip`
   ([`tools/unix`](tools/unix/README.md#archives)), and the file manager
   unpacks and makes them. `.xz`, `.bz2` and `.zst`, alone or around a tar,
@@ -185,6 +197,17 @@ requests have the rest.
 
 ### Changed
 
+- Programs leave out procs that nothing in them can call: the calculator is
+  13% smaller, `ls` 17%. The kernel of OMG OS needs 18% fewer instructions
+  for the same work, because small procs in raw mode go in place of their
+  calls (#174).
+- JavaScript made from OMG keeps whole numbers as Numbers: a loop of 30
+  million steps takes 190 ms instead of 900. A page that hands values to OMG
+  gives a Number for an Int and `new OmgFloat(x)` for a Float (#174).
+- The Game Boy Advance emulator runs large games at full speed on one core
+  of a Cortex-A53, and all three behave much more like the consoles
+  ([what passes](tools/gb/ACCURACY.md)). EEPROM saves of the Advance that
+  older versions wrote have to be started anew (#175).
 - Programs are faster: against the version before, `sha256` takes 53% of the
   time, `errors` 71%, `dicts` 75%, `sort` 92%. The compiler knows what
   most variables hold, a row of `if op == 1 … elif op == 2 …` is a jump
@@ -223,6 +246,11 @@ requests have the rest.
 
 ### Fixed
 
+- A name of a proc's own that was never set there could mean that of the
+  proc around it; programs built through C ended when 257 `try` were open;
+  machine code kept two small values after a caught error (#174).
+- `admin` and `passwd` tell the terminal not to show the password before
+  they ask for it (#174).
 - `sin`, `cos` and `tan` are right for numbers of any size on x86-64, and
   numbers with many digits are read as the nearest one there is (#167).
 - `omg` compiled a second program in the same process with addresses of the

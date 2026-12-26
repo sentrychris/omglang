@@ -5,7 +5,7 @@ rests on. Last full audit: 2026-12-24, at commit `ab3afbc`, on Linux
 x86-64 and QEMU 8.2 without KVM. How each figure was obtained is in
 [the audit journal](docs/engineering/2026-12-24-audit.md). Rows that
 changed since then rest on the suites they name; the last of them came
-with the faster compiler on 2026-12-26 (#167).
+with the machine code for ARM on 2026-12-26 (#174).
 
 | Level | Name | Means |
 | ----: | ---- | ----- |
@@ -42,16 +42,17 @@ else can repeat: a suite in CI, a benchmark, a boot log.
 | Diagnostics | 3 | A syntax error shows the line, a marker under the place and often a hint, up to ten at once; `syntax` suite | Errors that are found when a program runs have a line and no column |
 | Errors and tracebacks | 4 | `try` / `except` / `finally` and tracebacks agree on every back end | |
 | Bytecode VM | 4 | Runs the whole corpus and the REPL; `omg --vm` | Slow on loops, which matters little since `omg foo.omg` runs machine code |
-| x86-64 back end and runtime | 4 | Corpus, self-rebuild, second rebuild byte-identical; Linux and Windows in CI; 47,000 random procedures gave the same as on the VM. Faster than the C route on `nbody` and `matmul`, 1.2 to 1.9 times slower on `mandelbrot`, `gcd` and `sieve` | Only x86-64 (L41) |
+| x86-64 back end and runtime | 4 | Corpus, self-rebuild, second rebuild byte-identical; Linux and Windows in CI; 47,000 random procedures gave the same as on the VM. Faster than the C route on `nbody` and `matmul`, 1.2 to 1.9 times slower on `mandelbrot`, `gcd` and `sieve`. `memory` suite: a runtime that watches what it hands out and gets back | No debug information on Windows (L33) |
+| ARM back end: Linux and macOS | 3 | The same optimiser and runtime as for x86-64 ([ADR 32](docs/adr/0032-machine-code-for-arm.md), [ADR 33](docs/adr/0033-machine-code-for-macos.md)). CI runs the suites on a real ARM machine and a real Mac, and `omg` builds itself there; every instruction is compared with the GNU assembler's | On macOS no windows, no sound and no `--debug`; no kernel for ARM in machine code |
 | C back end and runtime | 3 | Corpus passes under AddressSanitizer and UndefinedBehaviorSanitizer in CI; strings, lists and dicts are given back | A caught error leaves 111 to 1,081 bytes behind (L22); `omg` itself took gcc five minutes at `-O1` (L24) |
-| JavaScript back end and runtime | 3 | Corpus passes under node; 3,866 random programs did the same as on the other back ends; runs the web playground, where `fib(25)` takes 1.1 s instead of 17 since #167 | No sockets, windows or sound; whole numbers are BigInt, which is slow (L42) |
+| JavaScript back end and runtime | 3 | Corpus passes under node; 3,866 random programs did the same as on the other back ends; runs the web playground. Whole numbers are Numbers since #174: the interpreter in the playground takes a quarter of the time | No sockets, windows or sound |
 | Memory management | 4 | Reference counting, and a search for values that hold each other ([ADR 18](docs/adr/0018-values-that-hold-each-other.md)); an error that is caught leaves nothing behind in machine code. The `cycles` suite runs the language's tests with a search at every 7th chance | The program stands still during a search: 28 ms with 100,000 values in use |
 | Concurrency | 2 | One event loop over `tcp_poll`; `std/workers` shares a list of work out to copies of the program ([ADR 16](docs/adr/0016-workers-are-copies.md)): four of them take 81 ms for what takes one 272 | One after the other on Windows (L38) and in JavaScript; no threads, by design |
 | Foreign function interface | 3 | All ten builtins, callbacks included, on Linux, Windows and in C builds; tried with SQLite and SDL2 | Not in the interpreter and the REPL |
 | Standard library | 3 | 20 modules with conformance programs, processes and files among them | No dates, no compression, no TLS as a module |
 | Compile-time evaluation | 1 | Constants are folded | Nothing the programmer can ask for |
 | Low-level code (raw mode) | 3 | The runtime and the OS kernel are written in it; [layouts](docs/adr/0008-layouts-in-raw-mode.md) name the fields of what is in memory | The kernel still reads most of its fields by adding offsets |
-| Building and cross-compiling | 4 | Builds itself in about 1.2 s; Linux and Windows build for each other | ARM and macOS need a C compiler |
+| Building and cross-compiling | 4 | Builds itself in about 1.2 s; Linux, Windows and macOS, on x86-64 and ARM, build for each other | Macs from Intel's time need a C compiler |
 | Formatter and test runner | 3 | `omg --fmt`, `omg --test`, `std/test` | |
 | Debugging and profiling | 3 | `omg --profile`; `--build --debug` for gdb and perf, the kernel of OMG OS included; `gdb` suite | Nothing for Windows (L33) |
 | Editor support | 4 | VS Code extension with a language server, 61 tests in CI | Written in TypeScript as a second front end, so every syntax change is made twice |
@@ -107,21 +108,21 @@ reference: the same file runs on both and must print the same.
 | Web browser, JavaScript engine, TLS | 2 | 118 checks offline against reference vectors, 6,320 questions of Project Wycheproof, Node and Chromium. Pages of different sites are kept apart, and certificates that were taken back are refused | Nobody outside has reviewed the cryptography, so do not log in with it where a stolen password would hurt; [the manual](docs/11-browser.md) lists which sums take a time that depends on secrets. Of 20 well-known public pages, opened next to Chromium by hand, all load and 9 look much as they should: many public pages can be read, few look right (T17 to T24). That was through a proxy, so TLS with the sites themselves is still untried. No Content-Security-Policy yet (T15) |
 | Music player, and readers of MP3, FLAC, Vorbis, Opus, AAC and M4A | 3 | `audio` and `music` suites; FLAC and ALAC to the bit as the reference programs, the others at most 1 of 32,768 beside but for 42 of 4,600 files ([figures](tests/audio/README.md)); on OMG OS in `os-system` | Compared as numbers: nobody has listened to it. In English only |
 | Video player (H.264, AAC, MP4) | 4 | Matches ffmpeg's checksums; 42 checks |
-| Game Boy, Color and Advance emulator | 4 | 62 checks, hardware test programs among them |
+| Game Boy, Color and Advance emulator | 4 | [What passes and what does not](tools/gb/ACCURACY.md): 5,639 of 6,130 free test programs for the Game Boy, 932 of 940 free games look as in SameBoy; the timing of the Advance's cartridge is the weak side (G41) |
 | SQL database | 3 | 19 checks; no indexes, joins or transactions |
 | Command shell | 3 | `shell` suite: 312 scripts and 494 made up ones do the same as under `dash`; somebody types at it, with Ctrl-Z, `fg` and `bg`, on Linux and on OMG OS | bash's additions are mistakes in it, by design |
 | Commands (`ls`, `cp`, `grep`, `ps`, `less`, `patch` ...) | 3 | `unix` suite: about 2,400 calls must print what GNU's commands (for a few, Debian's) printed for them; `os-unix` asks the same on OMG OS | [What differs](tools/unix/README.md) is listed |
 | JSON, Markdown, `nano` | 3 | `tools` suite |
 | Pulse, OMG-GPT, OMG-Craft | 3 | 119, 108 and 170 checks of their own, in the `apps` suite |
 | OMG-DOOM | 3 | 227 checks of its own in the `apps` suite, random games among them; its window and sound are not covered |
-| RG35XXSP edition | 1 | Passes `--check`. Needs the device, and was not run for this audit |
+| RG35XXSP edition | 2 | Starts from a card by itself and plays three games at full speed on one real device. `handheld-saves` and `handheld-card` on Linux: saves survive a power cut after each of 711 writes. Pulling the card, charging and other versions of the device were not tried on a real one |
 
 ## The project itself
 
 | Thing | Level | Evidence |
 | ----- | ----: | -------- |
 | Tests | 4 | 57 suites, about 2,000 checks, about ten minutes on four processors, half of it for OMG OS in QEMU |
-| Continuous integration | 3 | Linux, Windows, macOS and bare systems, all green on #160. Machines for macOS are scarce, so changes that cannot affect it skip it until they are on main |
+| Continuous integration | 3 | Linux on x86-64 and ARM, Windows, macOS and bare systems, all green on #174. Machines for macOS are scarce, so changes that cannot affect it skip it until they are on main |
 | Bootstrap | 4 | `bin/omg` rebuilds itself to the same bytes; the frozen Rust seed was not tried in this audit |
 | Benchmarks | 3 | [`benchmarks/`](benchmarks/README.md); a workflow compares a changed toolchain with the one on `main` |
 | Fuzzing, sanitizers | 3 | [`tests/fuzz`](tests/fuzz/README.md) with a fixed seed in every run, random ones by hand; a CI job for the sanitizers. It found 11 bugs, all fixed |
