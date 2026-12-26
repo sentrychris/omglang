@@ -1,4 +1,4 @@
-<!-- Translated from English page dac49683. -->
+<!-- Translated from English page 819b29d5. -->
 
 # Erste Schritte
 
@@ -15,6 +15,7 @@ auch. Tippen Sie einen Teil eines Namens oder was Sie tun möchten, etwa „Foto
 - [Tasten](keys.md): was ohne Maus geht
 - [Einstellungen](settings.md): Farben, die Größe von allem, die Tastatur, die Uhr
 - [Sehen, Hören und Hände](access.md): größer, vorgelesen, ohne Maus
+- [Braille](braille.md): lesen und schreiben mit den Fingern
 - [Sprachen und Tastaturen](languages.md): der Schreibtisch in Ihrer Sprache, Buchstaben und
   Zeichen, die nicht auf den Tasten sind
 - [Chinesisch, Japanisch, Koreanisch und mehr schreiben](typing.md)

@@ -1,4 +1,4 @@
-<!-- Translated from English page 3f740e69. -->
+<!-- Translated from English page 8f18c236. -->
 
 # Paramètres
 
@@ -6,8 +6,8 @@ Une fenêtre pour l’apparence du bureau, sa langue, le clavier, l’horloge, l
 et les personnes.
 
 - **Apparence**: clair ou sombre, la taille de tout, le fond
-- **Accessibilité**: des couleurs fortes, une loupe, une voix qui lit l’écran, de l’aide
-  pour les touches et la souris
+- **Accessibilité**: des couleurs fortes, une loupe, une voix qui lit l’écran, les
+  afficheurs braille, de l’aide pour les touches et la souris
 - **Langue**: celle du bureau, 19 au choix
 - **Clavier**: ce qui est imprimé sur vos touches, et des programmes que la touche au logo
   lance

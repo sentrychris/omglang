@@ -1,4 +1,4 @@
-<!-- Translated from English page d6fada8d. -->
+<!-- Translated from English page 0f64cedc. -->
 
 # Görme, işitme ve eller
 
@@ -26,7 +26,11 @@ değişenleri söyler: yazdığınız harfleri ve sözcükleri, gittiğiniz sat�
 - `Ctrl+Alt+Home`, `Ctrl+Alt+End`: pencerenin adı; içindeki iletiler
 - `Ctrl+Alt+Page Up`, `Ctrl+Alt+Page Down`: daha hızlı, daha yavaş
 
-Ses, masaüstünün bütün dillerini konuşur: pencereleri masaüstünün dilinde, web sayfalarını kendi dillerinde okur. Arapça ve İbranicede ünlülerin çoğu yazılmaz, bu yüzden seyrek kelimelerin nasıl okunduğunu orada tahmin eder. Başka dilleri henüz okuyamaz, Braille ekranlar için de bir şey yoktur.
+Ses, masaüstünün bütün dillerini konuşur: pencereleri masaüstünün dilinde, web sayfalarını kendi
+dillerinde okur. Arapça ve İbranicede ünlülerin çoğu yazılmaz, bu yüzden seyrek kelimelerin nasıl
+okunduğunu orada tahmin eder. Başka dilleri henüz okuyamaz.
+
+Her şey parmaklarla da okunabilir, bir [Braille ekranda](braille.md).
 
 Yeni bir bilgisayarda okuyucu ilk adımlarda da yardım eder: OMG OS adınızı sorduğunda bu tuşlara basın.
 

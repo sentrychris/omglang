@@ -1,4 +1,4 @@
-<!-- Translated from English page dac49683. -->
+<!-- Translated from English page 819b29d5. -->
 
 # Primeiros passos
 
@@ -13,6 +13,7 @@ Digite parte de um nome, ou o que quer fazer, como “foto” ou “filme”, e 
 - [Teclas](keys.md): o que funciona sem o mouse
 - [Configurações](settings.md): as cores, o tamanho de tudo, o teclado, o relógio
 - [Ver, ouvir e manusear](access.md): maior, lido em voz alta, sem mouse
+- [Braille](braille.md): ler e escrever com os dedos
 - [Idiomas e teclados](languages.md): a área de trabalho no seu idioma, letras e sinais que não estão
   nas teclas
 - [Escrever em chinês, japonês, coreano e outros](typing.md)

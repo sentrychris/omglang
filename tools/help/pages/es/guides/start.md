@@ -1,4 +1,4 @@
-<!-- Translated from English page dac49683. -->
+<!-- Translated from English page 819b29d5. -->
 
 # Primeros pasos
 
@@ -14,6 +14,7 @@ lo abre. Escriba parte de un nombre, o lo que quiere hacer, como «foto» o «pe
 - [Teclas](keys.md): lo que funciona sin el ratón
 - [Configuración](settings.md): los colores, el tamaño de todo, el teclado, el reloj
 - [Ver, oír y manejar](access.md): más grande, leído en voz alta, sin ratón
+- [Braille](braille.md): leer y escribir con los dedos
 - [Idiomas y teclados](languages.md): el escritorio en su idioma, letras y signos que no están
   en las teclas
 - [Escribir en chino, japonés, coreano y otros](typing.md)

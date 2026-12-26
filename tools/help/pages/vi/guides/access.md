@@ -1,4 +1,4 @@
-<!-- Translated from English page d6fada8d. -->
+<!-- Translated from English page 0f64cedc. -->
 
 # Nhìn, nghe và đôi tay
 
@@ -26,7 +26,10 @@ và từ khi bạn gõ, dòng bạn đi đến, các thông báo. Mật khẩu k
 - `Ctrl+Alt+Home`, `Ctrl+Alt+End`: tên cửa sổ; các thông báo trong đó
 - `Ctrl+Alt+Page Up`, `Ctrl+Alt+Page Down`: nhanh hơn, chậm hơn
 
-Giọng đọc nói được mọi ngôn ngữ của màn hình nền: cửa sổ được đọc bằng ngôn ngữ của màn hình nền, trang web bằng ngôn ngữ của trang. Tiếng Ả Rập và tiếng Do Thái không viết phần lớn nguyên âm, nên ở đó nó đoán cách đọc các từ hiếm. Nó chưa đọc được các ngôn ngữ khác, và chưa có gì cho màn hình chữ nổi.
+Giọng đọc nói được mọi ngôn ngữ của màn hình nền: cửa sổ được đọc bằng ngôn ngữ của màn hình nền, trang web bằng ngôn ngữ của trang. Tiếng Ả Rập và
+tiếng Do Thái không viết phần lớn nguyên âm, nên ở đó nó đoán cách đọc các từ hiếm. Nó chưa đọc được các ngôn ngữ khác.
+
+Mọi thứ cũng có thể đọc bằng ngón tay, trên một [màn hình chữ nổi](braille.md).
 
 Trên máy tính mới, trình đọc cũng giúp trong những bước đầu tiên: nhấn các phím này khi OMG OS hỏi tên bạn.
 

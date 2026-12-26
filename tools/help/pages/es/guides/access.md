@@ -1,4 +1,4 @@
-<!-- Translated from English page d6fada8d. -->
+<!-- Translated from English page 0f64cedc. -->
 
 # Ver, oír y manejar
 
@@ -30,7 +30,11 @@ Una contraseña nunca se lee en voz alta.
 - `Ctrl+Alt+Home`, `Ctrl+Alt+End`: el nombre de la ventana; los mensajes que hay en ella
 - `Ctrl+Alt+Page Up`, `Ctrl+Alt+Page Down`: más rápido, más despacio
 
-La voz habla todos los idiomas del escritorio: una ventana en el idioma del escritorio y una página web en el suyo. El árabe y el hebreo se escriben sin la mayoría de las vocales, así que ahí adivina cómo suenan las palabras poco frecuentes. Otros idiomas todavía no los sabe leer, y no hay nada para líneas braille.
+La voz habla todos los idiomas del escritorio: una ventana en el idioma del escritorio y una página
+web en el suyo. El árabe y el hebreo se escriben sin la mayoría de las vocales, así que ahí adivina
+cómo suenan las palabras poco frecuentes. Otros idiomas todavía no los sabe leer.
+
+Todo se puede leer también con los dedos, en una [línea braille](braille.md).
 
 En un ordenador nuevo el lector también ayuda con los primeros pasos: pulse las teclas cuando OMG OS le
 pregunte su nombre.

@@ -1,4 +1,4 @@
-<!-- Translated from English page dac49683. -->
+<!-- Translated from English page 819b29d5. -->
 
 # Premiers pas
 
@@ -15,6 +15,7 @@ puis appuyez sur `Enter`.
 - [Touches](keys.md) : ce qui se fait sans la souris
 - [Paramètres](settings.md) : les couleurs, la taille de tout, le clavier, l’horloge
 - [Voir, entendre et manipuler](access.md) : plus grand, lu à voix haute, sans souris
+- [Braille](braille.md) : lire et écrire avec les doigts
 - [Langues et claviers](languages.md) : le bureau dans votre langue, les lettres et les
   signes qui ne sont pas sur les touches
 - [Écrire le chinois, le japonais, le coréen et d’autres langues](typing.md)

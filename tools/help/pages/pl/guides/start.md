@@ -1,4 +1,4 @@
-<!-- Translated from English page dac49683. -->
+<!-- Translated from English page 819b29d5. -->
 
 # Pierwsze kroki
 
@@ -12,6 +12,7 @@ zrobić, na przykład „zdjęcie” lub „film”, i naciśnij `Enter`.
 - [Klawisze](keys.md): co działa bez myszy
 - [Ustawienia](settings.md): kolory, rozmiar wszystkiego, klawiatura, zegar
 - [Wzrok, słuch i ręce](access.md): większe, czytane na głos, bez myszy
+- [Brajl](braille.md): czytanie i pisanie palcami
 - [Języki i klawiatury](languages.md): pulpit w twoim języku, litery i znaki, których nie ma na klawiszach
 - [Pisanie po chińsku, japońsku, koreańsku i nie tylko](typing.md)
 - [Sieć](network.md): jak się w niej znaleźć i kto może się łączyć

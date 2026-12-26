@@ -1,4 +1,4 @@
-<!-- Translated from English page d6fada8d. -->
+<!-- Translated from English page 0f64cedc. -->
 
 # Wzrok, słuch i ręce
 
@@ -26,7 +26,11 @@ się zmienia: litery i słowa w trakcie pisania, wiersz, do którego przechodzis
 - `Ctrl+Alt+Home`, `Ctrl+Alt+End`: nazwa okna; komunikaty w nim
 - `Ctrl+Alt+Page Up`, `Ctrl+Alt+Page Down`: szybciej, wolniej
 
-Głos mówi we wszystkich językach pulpitu: okna czyta w języku pulpitu, a strony internetowe w ich własnym. Po arabsku i hebrajsku nie zapisuje się większości samogłosek, więc brzmienia rzadkich słów się tam domyśla. Innych języków jeszcze nie umie czytać, a dla monitorów brajlowskich nie ma nic.
+Głos mówi we wszystkich językach pulpitu: okna czyta w języku pulpitu, a strony internetowe w ich
+własnym. Po arabsku i hebrajsku nie zapisuje się większości samogłosek, więc brzmienia rzadkich słów
+się tam domyśla. Innych języków jeszcze nie umie czytać.
+
+Wszystko można też czytać palcami, na [monitorze brajlowskim](braille.md).
 
 Na nowym komputerze czytnik pomaga też w pierwszych krokach: naciśnij te klawisze, gdy OMG OS zapyta o twoje imię.
 
