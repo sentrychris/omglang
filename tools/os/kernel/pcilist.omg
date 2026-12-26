@@ -1,0 +1,197 @@
+# tools/os/kernel/pcilist.omg
+#
+# The devices on the PCI bus as files, as on Linux, for lspci and programs that look after
+# hardware (raw-mode x86-64): /sys/bus/pci/devices/0000:00:1f.2/vendor and so on. The
+# directories are sysfs.omg's, and "config" is rawio.omg's.
+
+# How long the pieces of memory and ports of each device are, 0 for those that it does not
+# have: six, and its ROM.
+alloc PCI_BARS         := 7
+alloc pci_sizes        := 0
+
+proc pci_size_at(ent, n) {
+    return pci_sizes + (__udiv(ent - pci_table, PCI_ENTRY_SIZE) * PCI_BARS + n) * 8
+}
+
+proc pci_bar_reg(n) { return n == 6 ? 0x30 : PCI_REG_BAR0 + n * 4 }
+
+# A device tells by which bits of an address can be changed. While that is asked it must not
+# answer at the wrong place, so this is done once, before any driver uses it. The bridge to
+# the memory is left alone: some of them cannot be told to be quiet.
+proc pci_measure() {
+    if pci_sizes == 0 { pci_sizes := kcalloc(PCI_MAX_DEVS * PCI_BARS * 8) }
+    alloc i := 0
+    loop i < pci_dev_count and pci_sizes != 0 {
+        alloc ent := pci_entry_ptr(i)
+        alloc plain := (__peek8(ent + PCI_OFF_HDRTYPE) & 0x7F) == 0
+        if plain != 0 and (__peek8(ent + PCI_OFF_CLASS) != 6 or __peek8(ent + PCI_OFF_SUBCLASS) != 0) { pci_measure_one(ent) }
+        i += 1
+    }
+    return 0
+}
+
+proc pci_measure_one(ent) {
+    alloc flags := hal_irq_save()
+    alloc cmd := pci_ent_read32(ent, PCI_REG_COMMAND) & 0xFFFF
+    pci_ent_write32(ent, PCI_REG_COMMAND, cmd & (0xFFFF ^ (PCI_CMD_IO | PCI_CMD_MEMORY)))
+    alloc n := 0
+    loop n < PCI_BARS {
+        alloc reg := pci_bar_reg(n)
+        alloc was := pci_ent_read32(ent, reg)
+        pci_ent_write32(ent, reg, n == 6 ? 0xFFFFF800 : 0xFFFFFFFF)
+        alloc bits := pci_ent_read32(ent, reg)
+        pci_ent_write32(ent, reg, was)
+        alloc wide := 0
+        if n == 6 {
+            bits := bits & 0xFFFFF800
+        } elif (was & 1) != 0 {
+            bits := bits & 0xFFFC
+        } else {
+            wide := n < 5 and (was & 6) == 4
+            bits := bits & 0xFFFFFFF0
+        }
+        if wide != 0 {
+            was := pci_ent_read32(ent, reg + 4)
+            pci_ent_write32(ent, reg + 4, 0xFFFFFFFF)
+            bits := bits | (pci_ent_read32(ent, reg + 4) << 32)
+            pci_ent_write32(ent, reg + 4, was)
+        }
+        __poke64(pci_size_at(ent, n), bits & (0 - bits))        # the lowest bit that stuck
+        n += 1 + wide
+    }
+    pci_ent_write32(ent, PCI_REG_COMMAND, cmd)
+    hal_irq_restore(flags)
+    return 0
+}
+
+# A line for each: where it starts, its last byte, and what it is in Linux's bits.
+proc pci_say_resource(t, ent) {
+    alloc n := 0
+    loop n < PCI_BARS {
+        alloc size := pci_sizes == 0 ? 0 : __peek64(pci_size_at(ent, n))
+        alloc v := size == 0 ? 0 : pci_ent_read32(ent, pci_bar_reg(n))
+        alloc at := v & 0xFFFFFFF0
+        alloc what := 0x40200 | (v & 15)
+        if n == 6 {
+            at := v & 0xFFFFF800
+            what := 0x46200
+        } elif (v & 1) != 0 {
+            at := v & 0xFFFC
+            what := 0x40100 | (v & 3)
+        } else {
+            if (v & 8) != 0 { what := what | 0x2000 }
+            if (v & 6) == 4 {
+                at := at | (pci_ent_read32(ent, pci_bar_reg(n) + 4) << 32)
+                what := what | 0x100000
+            }
+        }
+        if at == 0 { size := 0 }
+        pci_say_wide(t, size == 0 ? 0 : at, 32)
+        pci_say_wide(t, size == 0 ? 0 : at + size - 1, 32)
+        pci_say_wide(t, size == 0 ? 0 : what, 10)
+        n += 1
+    }
+    return 0
+}
+
+proc pci_say_wide(t, n, behind) {
+    text_say(t, "0x")
+    text_hex(t, n, 16, HEX_LOWER)
+    return text_char(t, behind)
+}
+
+# "0000:00:1f.2"
+proc pci_name(ent, out) {
+    cstr_copy_omg(out, "0000:", 16)
+    fmt_low(out + 5, __peek8(ent + PCI_OFF_BUS), 2)
+    __poke8(out + 7, 58)
+    fmt_low(out + 8, __peek8(ent + PCI_OFF_DEV), 2)
+    __poke8(out + 10, 46)
+    __poke8(out + 11, 48 + __peek8(ent + PCI_OFF_FN))
+    __poke8(out + 12, 0)
+    return 12
+}
+
+# In small letters.
+proc fmt_low(out, n, digits) {
+    loop digits > 0 {
+        digits -= 1
+        __poke8(out, klog_digit(n >> (digits * 4) & 15))
+        out += 1
+    }
+    return out
+}
+
+proc pci_named(at) {
+    alloc name := kmalloc(16)
+    alloc i := 0
+    loop name != 0 and i < pci_dev_count {
+        pci_name(pci_entry_ptr(i), name)
+        if __memcmp(name, at, 12) == 0 { break }
+        i += 1
+    }
+    kfree(name)
+    return name == 0 or i >= pci_dev_count ? -1 : i
+}
+
+# The device whose "config" this path is, for dev_find, or 0.
+proc pci_config_of(path) {
+    alloc found := sysfs_kind(path)
+    if (found & 0xFF) != SYS_PCI { return 0 }
+    alloc at := path + (found >> 8)
+    alloc i := sysfs_entry(SYS_PCI, at)
+    return i >= 0 and cstr_eq_omg(cardinfo_rest(at), "/config") != 0 ? DEV_PCI + i : 0
+}
+
+proc pci_say(t, ent, name) {
+    alloc kind := __peek8(ent + PCI_OFF_CLASS) << 16 | __peek8(ent + PCI_OFF_SUBCLASS) << 8 | __peek8(ent + PCI_OFF_PROGIF)
+    # Bridges have others there, and no subsystem at this place.
+    alloc sub := (__peek8(ent + PCI_OFF_HDRTYPE) & 0x7F) == 0 ? pci_ent_read32(ent, 0x2C) : 0
+    if cstr_eq_omg(name, "vendor") { return cardinfo_hex(t, __peek16(ent + PCI_OFF_VENDOR), 4) }
+    if cstr_eq_omg(name, "device") { return cardinfo_hex(t, __peek16(ent + PCI_OFF_DEVICE), 4) }
+    if cstr_eq_omg(name, "subsystem_vendor") { return cardinfo_hex(t, sub & 0xFFFF, 4) }
+    if cstr_eq_omg(name, "subsystem_device") { return cardinfo_hex(t, sub >> 16 & 0xFFFF, 4) }
+    if cstr_eq_omg(name, "class") { return cardinfo_hex(t, kind, 6) }
+    if cstr_eq_omg(name, "revision") { return cardinfo_hex(t, __peek8(ent + PCI_OFF_REV), 2) }
+    if cstr_eq_omg(name, "irq") {
+        alloc line := __peek8(ent + PCI_OFF_IRQ)
+        text_dec(t, line == 255 ? 0 : line)
+        return text_char(t, 10)
+    }
+    if cstr_eq_omg(name, "resource") { return pci_say_resource(t, ent) }
+    if cstr_eq_omg(name, "modalias") { return pci_say_alias(t, ent, kind, sub) }
+    if cstr_eq_omg(name, "uevent") == 0 { return 0 - ENOENT }
+    text_say(t, "PCI_CLASS=")
+    text_hex(t, kind, kind > 0xFFFFF ? 6 : 5, HEX_UPPER)
+    text_say(t, "\nPCI_ID=")
+    text_hex(t, __peek16(ent + PCI_OFF_VENDOR), 4, HEX_UPPER)
+    text_char(t, 58)
+    text_hex(t, __peek16(ent + PCI_OFF_DEVICE), 4, HEX_UPPER)
+    text_say(t, "\nPCI_SUBSYS_ID=")
+    text_hex(t, sub & 0xFFFF, 4, HEX_UPPER)
+    text_char(t, 58)
+    text_hex(t, sub >> 16 & 0xFFFF, 4, HEX_UPPER)
+    text_say(t, "\nPCI_SLOT_NAME=")
+    pci_name(ent, t + T_DIGITS)
+    text_cstr(t, t + T_DIGITS)
+    text_say(t, "\nMODALIAS=")
+    return pci_say_alias(t, ent, kind, sub)
+}
+
+proc pci_say_alias(t, ent, kind, sub) {
+    text_say(t, "pci:v")
+    text_hex(t, __peek16(ent + PCI_OFF_VENDOR), 8, HEX_UPPER)
+    text_char(t, 100)
+    text_hex(t, __peek16(ent + PCI_OFF_DEVICE), 8, HEX_UPPER)
+    text_say(t, "sv")
+    text_hex(t, sub & 0xFFFF, 8, HEX_UPPER)
+    text_say(t, "sd")
+    text_hex(t, sub >> 16 & 0xFFFF, 8, HEX_UPPER)
+    text_say(t, "bc")
+    text_hex(t, kind >> 16, 2, HEX_UPPER)
+    text_say(t, "sc")
+    text_hex(t, kind >> 8 & 0xFF, 2, HEX_UPPER)
+    text_char(t, 105)
+    text_hex(t, kind & 0xFF, 2, HEX_UPPER)
+    return text_char(t, 10)
+}

@@ -1,0 +1,345 @@
+# tools/os/kernel/acpidev.omg
+#
+# What the firmware has to tell, for the program that understands it (raw-mode x86-64).
+#
+# A lid that is closed, a battery that gets empty, a mains cable, the keys for the
+# brightness: on each model of a computer these are wired in another way, and only procs in
+# the firmware's tables know how, written in a machine language of their own (AML). The
+# kernel does not run them: a program does (tools/power), and this is what it needs for
+# that. /dev/acpi can be opened by one program at a time, by root.
+#
+# Each read gives one line, and waits for it:
+#
+#   button power      somebody has pressed it. Without such a program the kernel switches the
+#   button sleep      machine off
+#   event 23          one of the "general purpose events" that the program has asked for.
+#                     The next one with this number comes when it has said "done"
+#
+# and these can be written, each with a write of its own:
+#
+#   level 23, edge 23 tell me about this event. In the first kind the device goes on asking
+#                     until somebody has looked after it, in the second it does so once
+#   off 23            no more
+#   done 23           what event 23 was about has been seen to
+#   lock, unlock      the lock that the firmware and the system share for what both use.
+#                     EAGAIN: the firmware has it now
+#   supply BAT0       and below that lines as in /sys/class/power_supply/BAT0/uevent, which
+#                     they become, with all the files beside it. No lines: it is gone
+#                     (supply.omg)
+#
+# When the program ends all of this ends too.
+
+alloc FD_ACPI          := 28              # FD_FILE: 1
+alloc DEV_ACPI         := 21
+alloc CHAN_ACPI        := 55              # there is something to read
+
+alloc PM1_SLPBTN       := 0x0200          # in status and enable
+alloc PM1_GBL_RLS      := 0x0004          # in the control register: we have let go of the lock
+alloc FADT_SLP_BUTTON  := 0x00000020      # the button is not a fixed one
+
+alloc GPE_MOST         := 256
+alloc GPE_WORDS        := 4
+
+alloc acpi_open        := 0               # 1: a program has it
+alloc acpi_sleep_key   := 0               # 1: somebody pressed it
+alloc acpi_locked      := 0               # 1: we have the lock
+
+# A bit for each event.
+alloc Events := __layout({
+    asked: [8, 4],              # the program wants to know
+    edge: [8, 4],
+    come: [8, 4]                # and has not read yet
+})
+
+alloc acpi_events      := 0
+
+# === The Registers ==========================================================
+
+# Each block of events has a byte for every eight of them, first those that say what has
+# happened, a one there is taken back by writing it, then those that say what interrupts.
+# The first block begins with event 0, the second where the table says. For event `n` the
+# port, 16 bits from there how far the second half is behind it, and 32 bits from there its
+# bit; 0 when there is no such event.
+proc gpe_place(n) {
+    alloc block := acpi_port(80, 220)
+    alloc half := __lsr(__peek8(acpi_fadt + 92), 1)
+    if block == 0 or n >= half * 8 {
+        block := acpi_port(84, 232)
+        half := __lsr(__peek8(acpi_fadt + 93), 1)
+        n -= __peek8(acpi_fadt + 94)
+        if block == 0 or n < 0 or n >= half * 8 { return 0 }
+    }
+    return (block + __lsr(n, 3)) | (half << 16) | (1 << ((n & 7) + 32))
+}
+
+proc gpe_port(place) { return place & 0xFFFF }
+proc gpe_enable(place) { return (place & 0xFFFF) + (place >> 16 & 0xFF) }
+proc gpe_bit(place) { return place >> 32 }
+
+# What has happened is forgotten.
+proc gpe_forget(n) {
+    alloc at := gpe_place(n)
+    __outb(gpe_port(at), gpe_bit(at))
+    return 0
+}
+
+# Whether it interrupts.
+proc gpe_let(n, on) {
+    alloc at := gpe_place(n)
+    alloc was := __inb(gpe_enable(at))
+    __outb(gpe_enable(at), on != 0 ? was | gpe_bit(at) : was & (gpe_bit(at) ^ 0xFF))
+    return 0
+}
+
+proc gpe_asks(n) {
+    alloc at := gpe_place(n)
+    return (__inb(gpe_port(at)) & __inb(gpe_enable(at)) & gpe_bit(at)) != 0
+}
+
+proc event_has(list, n) { return __peek64(list + __lsr(n, 6) * 8) >> (n & 63) & 1 }
+
+proc event_set(list, n, on) {
+    alloc at := list + __lsr(n, 6) * 8
+    alloc bit := 1 << (n & 63)
+    return __poke64(at, on != 0 ? __peek64(at) | bit : __peek64(at) & (bit ^ -1))
+}
+
+# === What the Hardware Says =================================================
+
+# From the interrupt, after the power button. Returns whether anything was for us.
+proc acpi_look() {
+    if acpi_open == 0 { return 0 }
+    alloc e := Events(acpi_events)
+    alloc seen := 0
+    alloc event := acpi_event_a()
+    if event != 0 and (__inw(event) & PM1_SLPBTN) != 0 {
+        __outw(event, PM1_SLPBTN)
+        acpi_sleep_key := 1
+        seen := 1
+    }
+    alloc w := 0
+    loop w < GPE_WORDS {
+        alloc left := __peek64(e.asked + w * 8) & (__peek64(e.come + w * 8) ^ -1)
+        alloc n := w * 64
+        loop left != 0 {
+            if (left & 1) != 0 {
+                if gpe_asks(n) != 0 {
+                    # It is quiet until the program has done its part, or a device that goes
+                    # on asking would never let anybody run again.
+                    gpe_let(n, 0)
+                    if event_has(e.edge, n) != 0 { gpe_forget(n) }
+                    event_set(e.come, n, 1)
+                    seen := 1
+                }
+            }
+            left := __lsr(left, 1)
+            n += 1
+        }
+        w += 1
+    }
+    if seen != 0 { acpi_tell() }
+    return seen
+}
+
+proc acpi_tell() {
+    sched_wake(CHAN_ACPI)
+    return poll_wake_at(CHAN_ACPI)
+}
+
+proc acpi_ready() {
+    alloc e := Events(acpi_events)
+    alloc some := acpi_button | acpi_sleep_key
+    alloc w := 0
+    loop w < GPE_WORDS {
+        some := some | __peek64(e.come + w * 8)
+        w += 1
+    }
+    return some != 0 ? POLL_IN | POLL_OUT : POLL_OUT
+}
+
+# === The Program ============================================================
+
+proc acpidev_open(p, flags) {
+    if acpi_event_a() == 0 { return 0 - ENODEV }
+    alloc irq := hal_irq_save()
+    alloc r := acpi_open != 0 ? 0 - EBUSY : 0
+    if r == 0 { acpi_open := 1 }
+    hal_irq_restore(irq)
+    if r < 0 { return r }
+    if acpi_events == 0 { acpi_events := kcalloc(__sizeof(Events)) }
+    alloc fd := acpi_events == 0 ? 0 - ENOMEM : fd_open(p, FD_ACPI, flags, 1)
+    if fd < 0 {
+        acpi_open := 0
+        return fd
+    }
+    __memset(acpi_events, 0, __sizeof(Events))
+    acpi_sleep_key := 0
+    if (__peek32(acpi_fadt + 112) & FADT_SLP_BUTTON) == 0 { acpi_let_fixed(PM1_SLPBTN, 1) }
+    return fd
+}
+
+# The events of the fixed register: whether this one interrupts.
+proc acpi_let_fixed(bit, on) {
+    alloc at := acpi_event_a() + __lsr(__peek8(acpi_fadt + 88), 1)
+    alloc flags := hal_irq_save()
+    if on != 0 { __outw(acpi_event_a(), bit) }
+    alloc was := __inw(at)
+    __outw(at, on != 0 ? was | bit : was & (bit ^ 0xFFFF))
+    return hal_irq_restore(flags)
+}
+
+proc acpidev_close() {
+    alloc flags := hal_irq_save()
+    alloc e := Events(acpi_events)
+    alloc n := 0
+    loop n < GPE_MOST {
+        if event_has(e.asked, n) != 0 { gpe_let(n, 0) }
+        n += 1
+    }
+    __memset(acpi_events, 0, __sizeof(Events))
+    acpi_let_fixed(PM1_SLPBTN, 0)
+    if acpi_locked != 0 { acpi_unlock() }
+    acpi_open := 0
+    hal_irq_restore(flags)
+    # Somebody may have pressed the button just before, and now that is the kernel's again.
+    if acpi_button != 0 { sched_wake(CHAN_CONSOLE) }
+    return supply_none()
+}
+
+proc acpidev_read(p, d, ubuf, n) {
+    alloc buf := __peek64(p + P_BUF)
+    alloc flags := hal_irq_save()
+    loop (acpi_ready() & POLL_IN) == 0 {
+        if (__peek64(d + FD_FLAGS) & O_NONBLOCK) != 0 {
+            hal_irq_restore(flags)
+            return 0 - EAGAIN
+        }
+        if called_away(p) != 0 {
+            hal_irq_restore(flags)
+            return CALL_AGAIN
+        }
+        sched_wait(CHAN_ACPI, -1)
+    }
+    if n < 32 {
+        hal_irq_restore(flags)
+        return 0 - EINVAL
+    }
+    alloc e := Events(acpi_events)
+    if acpi_button != 0 {
+        acpi_button := 0
+        cstr_copy_omg(buf, "button power", 64)
+    } elif acpi_sleep_key != 0 {
+        acpi_sleep_key := 0
+        cstr_copy_omg(buf, "button sleep", 64)
+    } else {
+        alloc i := 0
+        loop event_has(e.come, i) == 0 { i += 1 }
+        event_set(e.come, i, 0)
+        cstr_copy_omg(buf, "event ", 64)
+        fmt_dec(buf + 6, i)
+    }
+    hal_irq_restore(flags)
+    alloc len := cstr_len(buf)
+    __poke8(buf + len, 10)
+    return copy_to_user(__peek64(p + P_AS), ubuf, buf, len + 1) == 0 ? 0 - EFAULT : len + 1
+}
+
+# The number behind the first word, or -1.
+proc acpi_number(buf) {
+    loop __peek8(buf) != 32 and __peek8(buf) != 0 { buf += 1 }
+    if __peek8(buf) == 0 { return -1 }
+    buf += 1
+    alloc n := 0
+    alloc digits := 0
+    loop __peek8(buf) >= 48 and __peek8(buf) <= 57 and digits < 4 {
+        n := n * 10 + __peek8(buf) - 48
+        buf += 1
+        digits += 1
+    }
+    return digits == 0 or __peek8(buf) != 0 ? -1 : n
+}
+
+proc acpidev_write(p, ubuf, n) {
+    alloc buf := __peek64(p + P_BUF)
+    if n >= PAGE_SIZE { return 0 - EINVAL }
+    if copy_from_user(__peek64(p + P_AS), buf, ubuf, n) == 0 { return 0 - EFAULT }
+    __poke8(buf + n, 0)
+    if cstr_starts_omg(buf, "supply ") {
+        alloc r := supply_set(buf + 7)
+        return r < 0 ? r : n
+    }
+    if n > 0 and __peek8(buf + n - 1) == 10 { __poke8(buf + n - 1, 0) }
+    alloc r := acpidev_do(buf)
+    return r < 0 ? r : n
+}
+
+proc acpidev_do(buf) {
+    if cstr_eq_omg(buf, "lock") { return acpi_lock() }
+    if cstr_eq_omg(buf, "unlock") { return acpi_unlock() }
+    alloc e := Events(acpi_events)
+    alloc n := acpi_number(buf)
+    if n < 0 or n >= GPE_MOST or gpe_place(n) == 0 { return 0 - EINVAL }
+    alloc flags := hal_irq_save()
+    alloc r := 0
+    if cstr_starts_omg(buf, "level ") or cstr_starts_omg(buf, "edge ") {
+        # What was before is over, but a level that is there still comes at once.
+        event_set(e.asked, n, 1)
+        event_set(e.edge, n, __peek8(buf) == 101)
+        event_set(e.come, n, 0)
+        gpe_forget(n)
+        gpe_let(n, 1)
+    } elif cstr_starts_omg(buf, "off ") {
+        gpe_let(n, 0)
+        event_set(e.asked, n, 0)
+        event_set(e.come, n, 0)
+    } elif cstr_starts_omg(buf, "done ") and event_has(e.asked, n) != 0 {
+        if event_has(e.edge, n) == 0 { gpe_forget(n) }
+        gpe_let(n, 1)
+    } else {
+        r := 0 - EINVAL
+    }
+    hal_irq_restore(flags)
+    return r
+}
+
+# === The Lock Shared with the Firmware ======================================
+
+# In a table of its own (FACS): bit 1 says that somebody has it, bit 0 that somebody waits.
+proc acpi_lock_at() {
+    alloc facs := __peek32(acpi_fadt + 36)
+    if facs == 0 { facs := acpi_field64(132) }
+    alloc at := acpi_at(facs, 64)
+    return at == 0 or __peek32(at) != 0x53434146 ? 0 : at + 16
+}
+
+proc acpi_lock() {
+    alloc at := acpi_lock_at()
+    if at == 0 { return 0 }                     # a firmware that shares nothing
+    if acpi_locked != 0 { return 0 - EDEADLK }
+    loop 1 {
+        alloc was := __peek64(at)
+        alloc want := (was & (-1 ^ 3)) | 2 | (__lsr(was, 1) & 1)
+        if __cmpxchg(at, was, want) == was {
+            if (was & 2) != 0 { return 0 - EAGAIN }
+            acpi_locked := 1
+            return 0
+        }
+    }
+}
+
+proc acpi_unlock() {
+    alloc at := acpi_lock_at()
+    if at == 0 { return 0 }
+    if acpi_locked == 0 { return 0 - EINVAL }
+    acpi_locked := 0
+    loop 1 {
+        alloc was := __peek64(at)
+        if __cmpxchg(at, was, was & (-1 ^ 3)) == was {
+            if (was & 1) != 0 {
+                alloc control := acpi_control_a()
+                if control != 0 { __outw(control, __inw(control) | PM1_GBL_RLS) }
+            }
+            return 0
+        }
+    }
+}
