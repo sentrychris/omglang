@@ -32,7 +32,8 @@ look() {
     done
 } &
 
-[ -e /home/ada/note.txt ] && say "note: $(head -n 1 /home/ada/note.txt)"
+again=
+[ -e /home/ada/note.txt ] && again=yes && say "note: $(head -n 1 /home/ada/note.txt)"
 
 until grep -q -e 'dialog "Welcome"' -e 'textbox "Password" \[focused\]' /tmp/said-desktop 2> /dev/null; do sleep 0.2; done
 ls -ld "/media/ADAS_STICK" > /check/stick 2> /dev/null
@@ -40,6 +41,11 @@ say login
 
 until_said 'button "Programs"'
 say desktop
+if [ -n "$again" ]; then
+    until_said 'button "Volume" = 90 %'
+    say softer
+    exit
+fi
 
 # The stick is hers from now on, a second later at most.
 if [ -d "/media/ADAS_STICK" ]; then
