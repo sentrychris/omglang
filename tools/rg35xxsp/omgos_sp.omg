@@ -31,6 +31,8 @@ alloc FRAME_US_NUM := 16743        # 59.7275 FPS (Game Boy / GBA exact frame per
 alloc SAVE_QUIET_MS := 500
 alloc SAVE_PAUSE_MS := 3000
 alloc SAVE_NEVER_QUIET_MS := 10000
+alloc SAVE_QUIET_FRAMES := 30           # the same half second in the game's own time
+alloc SAVE_MOST_FRAMES := 300
 alloc BATT_REFRESH_MS := 10000     # Refresh sysfs battery every 10 s
 alloc BATT_LOW := 5                # From here on the place in the game is kept every
 alloc CARRY_AGAIN_MS := 120000     # two minutes
@@ -373,6 +375,7 @@ alloc cur_sav_ms := 0             # when it was written last
 alloc cur_sav_due := false        # the game has saved something that is not there yet
 alloc cur_sav_since := 0          # since when
 alloc cur_sav_wrote := 0          # when the game wrote the last of it
+alloc cur_sav_restless := false   # it writes all the time
 alloc cur_sram_enabled := false
 alloc cur_palette := 0
 alloc cur_turbo_toggle := false
@@ -2407,13 +2410,58 @@ proc look_at_game_sram(now) {
         if now - cur_sav_since < SAVE_NEVER_QUIET_MS {
             return none
         }
+        cur_sav_restless := true
     } else if not cur_sav_due or now - cur_sav_wrote < SAVE_QUIET_MS {
         return none
+    } else {
+        cur_sav_restless := false
     }
     if now - cur_sav_ms >= SAVE_PAUSE_MS {
         flush_game_sram()
     }
     return none
+}
+
+# Before the player goes away from the game, to the menu, the list or out: a game that is
+# in the middle of its save would leave half of one on the card. So it runs ahead unseen
+# until it has written nothing for half a second of its own time, that save goes to the
+# card, and then the game is back where the player left it. A game that never stops
+# writing has no such moment: its memory is saved as it is.
+proc finish_game_save() {
+    if cur_sav_path == "" or cur_sav_restless or not (cur_sav_due or emu_sram_dirty()) {
+        return flush_game_sram()
+    }
+    alloc place := false
+    try {
+        place := emu_save_state()
+    } except {
+        return flush_game_sram()
+    }
+    alloc faults := emu_faults_all
+    alloc frames := 0
+    alloc quiet := 0
+    emu_clear_buttons()
+    loop quiet < SAVE_QUIET_FRAMES and frames < SAVE_MOST_FRAMES and emu_faults_all == faults {
+        emu_clear_sram_dirty()
+        emu_step_frame_opts(false, false)
+        frames += 1
+        quiet += 1
+        if emu_sram_dirty() { quiet := 0 }
+    }
+    cur_sav_due := true
+    cur_sav_restless := quiet < SAVE_QUIET_FRAMES
+    if frames > SAVE_QUIET_FRAMES { emit f"the game was saving: {frames} pictures ahead, finished: {not cur_sav_restless}" }
+    if cur_sav_restless {
+        emu_load_state(place)
+        return flush_game_sram()
+    }
+    alloc wrote := flush_game_sram()
+    # A save that the card did not take is tried again, from the game's memory.
+    if not cur_sav_due {
+        emu_load_state(place)
+        emu_clear_sram_dirty()
+    }
+    return wrote
 }
 
 proc flush_game_sram() {
@@ -2965,7 +3013,7 @@ proc look_at_battery(entry) {
     refresh_battery(false)
     if not batt_present or batt_charging or batt_pct > BATT_LOW { return none }
     if carry_ms == 0 or time_ms() - carry_ms >= CARRY_AGAIN_MS {
-        flush_game_sram()
+        finish_game_save()
         if carry_keep(entry) { set_game_toast(f"Battery {batt_pct}%") }
     }
     return none
@@ -2999,9 +3047,9 @@ proc qm_save_screenshot() {
 proc run_quick_menu() {
     # Returns true to continue playing, false to return to OMG-OS Home
     clear_game_hud()
-    emu_clear_buttons()
     set_audio_paused(true)
-    flush_game_sram()
+    finish_game_save()
+    emu_clear_buttons()
     refresh_save_slots()
     clear_held_keys()
     qm_sel := 0
@@ -3112,6 +3160,8 @@ proc run_quick_menu() {
                 } else if qm_sel == 9 {
                     flush_game_sram()
                     emu_reset()
+                    # It may have been in the middle of a save that the card has whole.
+                    if not cur_sav_due and cur_sav_last != false { emu_load_sram(cur_sav_last) }
                     emu_clear_buttons()
                     set_game_toast("Reset")
                     clear_held_keys()
@@ -3340,6 +3390,7 @@ proc load_rom_entry(entry) {
     cur_sav_last := false
     cur_sav_ms := 0
     cur_sav_due := false
+    cur_sav_restless := false
     alloc init_sram := emu_get_sram()
     cur_sram_enabled := (init_sram != false and length(init_sram) > 0) or file_exists(cur_sav_path)
     if cur_sram_enabled {
@@ -3400,7 +3451,7 @@ proc launch_and_play_rom(entry) {
                     if k == "f1" {
                         open_menu := true
                     } else if k == "lid" {
-                        flush_game_sram()
+                        finish_game_save()
                     } else if k == "escape" {
                         playing := false
                     } else if k == "p" {
@@ -3534,7 +3585,7 @@ proc launch_and_play_rom(entry) {
 
     hud_last_key := ""
     safe_set_hud_raw("OMG_HUD:|")
-    flush_game_sram()
+    finish_game_save()
     if app_quit {
         carry_keep(entry)
     } else if carry_ms != 0 {
@@ -5020,6 +5071,9 @@ proc run_interactive() {
     alloc again := carry_find()
     if again != false {
         carry_forget()
+        for i in 0..length(filtered_roms) {
+            if filtered_roms[i].path == again.path and filtered_roms[i].builtin == again.builtin { rom_sel := i }
+        }
         launch_and_play_rom(again)
     } else {
         run_boot_splash()
@@ -5109,6 +5163,63 @@ proc run_gen_assets(out_dir) {
     emit f"OMG-OS_Boot_Logo.png: {n_icon2} bytes"
     emit f"STAR BOY.gbc: {n_gbc} bytes"
     emit f"HYPER STAR ADVANCE.gba: {n_gba} bytes"
+    return none
+}
+
+# A game that is left in the middle of its save: the card gets a whole one, and the game
+# stays where it was. This one writes a byte with each picture, 100 of them or without
+# an end, and then the card gets what there is.
+proc test_leaving_in_a_save(out_dir) {
+    for ends in [true, false] {
+        alloc rom := bytes_repeat(0, 32768)
+        alloc start := [0x00, 0xC3, 0x50, 0x01]     # nop / jp 0x150
+        alloc code := [
+            0xF3, 0x3E, 0x0A, 0xEA, 0x00, 0x00,     # di / the save memory on
+            0x21, 0x00, 0xA0, 0x06, 0x01,           # ld hl, 0xA000 / ld b, 1
+            0xF0, 0x44, 0xFE, 0x90, 0x20, 0xFA,     # wait for line 144
+            0x78, 0x22, 0x04,                       # ld a, b / ld [hl+], a / inc b
+            0xF0, 0x44, 0xFE, 0x90, 0x28, 0xFA,     # wait for its end
+            0x78, 0xFE, 0x65, 0x20, 0xEC,           # b = 101? jr nz, to the first wait
+            0x18, 0xFE,                             # stay here
+        ]
+        if not ends { code[29] := 0x18 }            # jr, always
+        for i in 0..length(start) { rom[0x100 + i] := start[i] }
+        for i in 0..length(code) { rom[0x150 + i] := code[i] }
+        rom[0x147] := 3                             # MBC1 with a battery, 8 KiB
+        rom[0x149] := 2
+        alloc name := ends ? "SAVES ONCE" : "SAVES ALWAYS"
+        alloc path := join_path(out_dir, name + ".gb")
+        write_bytes_file(path, rom)
+        alloc game := {title: name, sort_key: name, sys: "GB", path: path, builtin: "", source: "test", size: 32768, size_text: "32 KB"}
+        facts load_rom_entry(game)
+        if file_exists(cur_sav_path) { file_remove(cur_sav_path) }
+        facts load_rom_entry(game)
+        alloc now := time_ms()
+        for i in 0..20 {
+            emu_step_frame_opts(true, true)
+            look_at_game_sram(now + i * 17)
+        }
+        # All but the clock, which has gone on.
+        alloc place := [f"{gb.get_regs()}", emu_get_sram()]
+        alloc there := 0
+        loop emu_get_sram()[there] == there + 1 { there += 1 }
+        facts there > 10 and there < 30 and not file_exists(cur_sav_path)
+        facts finish_game_save()
+        facts [f"{gb.get_regs()}", emu_get_sram()] == place
+        alloc data := read_bytes_file(cur_sav_path)
+        alloc saved := 0
+        loop data[saved] == saved + 1 { saved += 1 }
+        facts saved == (ends ? 100 : there)
+        facts cur_sav_restless != ends
+        # Once more, as when POWER is pressed in the menu: nothing is left to do.
+        facts not finish_game_save() and f"{gb.get_regs()}" == place[0]
+        for i in 0..120 { emu_step_frame_opts(false, false) }
+        facts emu_get_sram()[99] == 100 and (emu_get_sram()[100] == 101) != ends
+        facts finish_game_save() != ends            # the same save is not written twice
+        emit f"leaving in a save: OK ({name}: {there} of its bytes were there, {saved} saved)"
+        file_remove(cur_sav_path)
+        file_remove(path)
+    }
     return none
 }
 
@@ -5209,6 +5320,8 @@ proc run_smoke_test(out_dir) {
     facts not carry_go()
     carry_forget()
     emit f"carry_on: OK (the same picture after it, CRC 0x{hex_pad(carry_crc, 8)})"
+
+    test_leaving_in_a_save(out_dir)
 
     # 3. Boot HYPER STAR ADVANCE (GBA), run 30 frames, assert non-zero CRCs, render Quick Menu, verify save-state
     alloc gba_rom := gba_demo.build_demo_rom()

@@ -88,7 +88,10 @@ it, also when it was pulled out and put back, and the screen says so as long. Wh
 `X.sav.new` is the only whole one, so nothing writes over it before that is finished.
 
 The program writes a save once the game has not touched its save memory for half a
-second, or every ten seconds with games that never stop. `X.sav.bak` is the save from
+second, or every ten seconds with games that never stop. Who opens the menu, closes the
+lid or presses the power key in the middle of a save does not get half of one: the game
+runs ahead unseen until its save is finished, five seconds of its time at most, the card
+gets that, and the game stands again where it was left. `X.sav.bak` is the save from
 before the game was started, `X.sav.before-fault` the one from before the emulator had a
 fault: nobody knows what a game does after that.
 `tests/run.sh handheld-saves` tries all this with a folder as the card.
