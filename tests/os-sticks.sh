@@ -23,6 +23,7 @@ cd "$REPO_ROOT"
 OSK_W="$TMPDIR_TEST/os-sticks"
 OSK_QEMU="${QEMU:-qemu-system-x86_64}"
 OSK_TIMEOUT="${OMG_OS_BOOT_TIMEOUT:-150}"
+OSK_KEY=363770-230505-096371-652674-567006-579150-291038-408111
 mkdir -p "$OSK_W"
 PATH="$PATH:/usr/sbin:/sbin"
 
@@ -54,8 +55,14 @@ assert_eq "the disk with the system is built" "0" "$?"
 truncate -s 64M "$OSK_W/empty.img"
 gzip -dc tests/foreign/disks/ntfs.img.gz > "$OSK_W/windows.img"
 cp "$OSK_W/windows.img" "$OSK_W/windows.was"
-gzip -dc tests/foreign/disks/asleep.img.gz > "$OSK_W/inside.img"
+# Windows has encrypted the disk of the computer, and one more stick.
+"$OMG_NATIVE" --build tests/foreign/lock.omg "$OSK_W/lock" > /dev/null
+for osk_p in asleep exfat; do gzip -dc "tests/foreign/disks/$osk_p.img.gz" > "$OSK_W/$osk_p.img"; done
+"$OSK_W/lock" "$OSK_W/asleep.img" "$OSK_W/inside.img" 32773 512 "recovery=$OSK_KEY" password=engine &
+"$OSK_W/lock" "$OSK_W/exfat.img" "$OSK_W/togo.img" 32772 512 togo password=secret
+wait $!
 cp "$OSK_W/inside.img" "$OSK_W/inside.was"
+cp "$OSK_W/togo.img" "$OSK_W/togo.was"
 mkfifo "$OSK_W/monitor"
 
 OSK_LOG="$OSK_W/os-sticks.log"
@@ -82,6 +89,12 @@ osk_keys() {
         echo "sendkey $key 20" 2> /dev/null >&9
         sleep 0.05
     done
+}
+
+# osk_plug <image> <name> <port>: put a stick in
+osk_plug() {
+    echo "drive_add 0 if=none,id=$2,format=raw,file=$OSK_W/$1.img" 2> /dev/null >&9
+    echo "device_add usb-storage,bus=usb.0,port=$3,drive=$2,removable=on" 2> /dev/null >&9
 }
 
 # osk_check <word> <what>: wait until the scripts inside say it
@@ -115,11 +128,20 @@ osk_steps() {
     osk_keys shift-tab shift-tab end ret
     osk_check "sticks: a question about the disk" "the disk of a Windows in the computer needs her password" || return
     osk_keys e n g i n e ret
+    osk_check "sticks: a question of Windows" "and what opens it, because Windows has encrypted it" || return
+    osk_keys tab spc shift-tab
+    osk_keys $(sed 's/-/ minus /g; s/[0-9]/& /g' <<< "$OSK_KEY") ret
     osk_check "sticks: files of the disk, for Ada and nobody else" "and then shows its files to her, and that Windows is only asleep" || return
     osk_keys ret
     sleep 1
+    osk_plug togo five 4
+    osk_check "sticks: another message" "a stick that Windows has encrypted is plugged in" || return
+    osk_keys meta_l-m shift-tab spc
+    osk_check "sticks: another question" "which wants to be opened, too" || return
+    osk_keys s e c r e t ret
+    osk_check "sticks: files of the other one, for Ada and nobody else" "its files are for her alone, too" || return
     osk_keys meta_l
-    osk_check launcher "she opens the launcher" || return
+    osk_check "sticks: the launcher" "she opens the launcher" || return
     osk_keys b a c k u p s ret
     osk_check "sticks: the window for backups" "and the window for backups" || return
     osk_keys tab spc
@@ -130,7 +152,7 @@ osk_steps() {
     sleep 2
     osk_keys u s b spc s t i c k s ret
     osk_check "sticks: all sticks" "and the window for sticks" || return
-    osk_keys end up
+    osk_keys end up up
     osk_check "sticks: chosen" "she takes the empty one" || return
     osk_keys tab tab spc
     osk_check "sticks: erase" "it asks before it erases one" || return
@@ -140,7 +162,7 @@ osk_steps() {
     osk_keys ret
     sleep 1
     osk_keys tab tab tab tab spc
-    osk_check "sticks: ejected, and 3 with 1 left" "she ejects it" || return
+    osk_check "sticks: ejected, and 4 with 1 left" "she ejects it" || return
     osk_check "sticks: in use" "a program has a file of the other one open" || return
     osk_check "sticks: another password" "which gets another password all the same" || return
     osk_keys ret
@@ -165,6 +187,8 @@ cmp "$OSK_W/windows.img" "$OSK_W/windows.was" > /dev/null
 assert_eq "windows.img: not a byte was written to it" "0" "$?"
 cmp "$OSK_W/inside.img" "$OSK_W/inside.was" > /dev/null
 assert_eq "nor to the disk in the computer" "0" "$?"
+cmp "$OSK_W/togo.img" "$OSK_W/togo.was" > /dev/null
+assert_eq "nor to the other stick" "0" "$?"
 osk_open locked.img "close sesame"
 assert_eq "locked.img: fsck.fat finds nothing wrong" "0" "$(fsck.fat -n "$OSK_W/plain" > /dev/null 2>&1; echo $?)"
 assert_eq "locked.img: what Ada wrote is in there" "LOCKED: from Ada" \

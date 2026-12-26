@@ -50,7 +50,9 @@ computer with files of Windows or Linux are there as well, such as "Windows
 (512 GB)". A click on one, or Enter, asks for the password of somebody who may
 change the system, and then its files can be read until that user logs out:
 [`omg-mount`](../../os/foreign/README.md) shows them. If Windows is only asleep,
-as after "Shut down", it says that the latest changes are missing.
+as after "Shut down", it says that the latest changes are missing. A disk that
+Windows or Linux has encrypted asks for its recovery key or password as well,
+each time: nobody stores it.
 
 ## Keys
 

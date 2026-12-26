@@ -5,7 +5,8 @@ programs on OMG OS and makes sense nowhere else.
 
 - **Show files** opens the file manager. **Eject** writes everything and
   says when the stick can be pulled out, or that a program still uses it.
-- **Open…** asks for the password of an encrypted stick. The desktop also
+- **Open…** asks for the password of an encrypted stick, or for the recovery
+  key if Windows has encrypted it. The desktop also
   offers that when one is plugged in, and then only the question appears
   and the files after it.
 - **Password…** asks for the password that an encrypted stick has and for
@@ -25,6 +26,7 @@ everything again. It needs no password:
 | ---- | ---------- |
 | `sticks.omg` | The program: `sticks`, or `sticks sda1` for one password |
 | `window.omg` | What is in the window |
+| `key.omg` | The question for a password or a recovery key, for the file manager as well |
 | `helper.omg` | Requests to `omg-sticks`, and its answers |
 | `eject.omg` | "Eject" for other programs, such as the file manager |
 

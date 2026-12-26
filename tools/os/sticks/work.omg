@@ -13,7 +13,9 @@
 #   opened()                the open encrypted partitions: {name, on, count}, as in
 #                           {name: "crypt1", on: "sda1", count: 2048}
 #   crypt(line)             tells the kernel something about those: ../kernel/crypt.omg
-#   show(name)              the files of a disk of Windows or Linux: runs omg-mount. "" or why not
+#   show(name, secret)      the files of a disk of Windows or Linux: runs omg-mount. `secret` opens it,
+#                           or is none. Returns {wrong, why}: "" twice when they are there
+#   about(name)             what omg-mount says about such a disk
 #   unmount(directory, force)   "" or why not. With `force` also when it is in use
 #   cost()                  what it costs to try a password: ../crypt/passwords.omg
 #   now()                   in seconds; now_ms() and wait(ms) are for waiting
@@ -45,8 +47,10 @@ alloc OTHER := 0x83                      # Windows leaves these alone, and offer
 # --- what there is ------------------------------------------------------------------
 
 # The sticks: {name, model, size, sector, use, parts}. `use` is why this one is not to be touched,
-# or "". Each of the parts is {name, first, size, what, locked, open, at}: what is in it, for
+# or "". Each of the parts is {name, first, size, what, locked, open, at, key}: what is in it, for
 # people; whether it waits for a password, or somebody has said it; and where its files are, or "".
+# `key` is none, or for one that Windows has encrypted {ways, ids}: what opens it, "recovery" and
+# "password", and the numbers of its recovery keys.
 proc sticks(o) {
     alloc out := []
     for d in o.disks() {
@@ -90,7 +94,7 @@ proc parts(o, d) {
         if length(found) == 0 { found := [{nr: 0, first: 0, count: d.size // SECTOR, use: ""}] }
         for p in found { append(out, part(o, d, disk, p)) }
     } except e {
-        append(out, {name: d.name, first: 0, size: d.size, what: "cannot be read", locked: false, open: false, at: ""})
+        append(out, {name: d.name, first: 0, size: d.size, what: "cannot be read", locked: false, open: false, at: "", key: none, apart: false})
     }
     if disk != none { disk.close() }
     return out
@@ -104,10 +108,17 @@ proc part(o, d, disk, p) {
     if inside { what := look.content(disk, p.first * SECTOR, size) }
     alloc at := place(o, name)
     alloc open := length([c for c in o.opened() if c.on == name]) > 0
-    alloc locked := inside and what == look.LOCKED and not open
+    alloc encrypted := what == look.BITLOCKER or what == look.LOCKED
+    alloc locked := encrypted and not open and at == ""
+    alloc key := none
+    # What the kernel cannot open, omg-mount can read: BitLocker, and old ways of Linux.
+    if locked and (what == look.BITLOCKER or not luks.is_usable(disk, p.first * SECTOR)) {
+        try { key := o.about(name) } except e { }
+        if key == none or not ("ways" in key) { key := {ways: what == look.LOCKED ? ["password"] : ["recovery", "password"], ids: []} }
+    }
     if what == look.LOCKED { what := "encrypted" }
     if what == "" { what := "empty" }
-    return {name: name, first: p.first, size: size, what: what, locked: locked, open: open, at: at}
+    return {name: name, first: p.first, size: size, what: what, locked: locked, open: open, at: at, key: key, apart: encrypted and not open and at != ""}
 }
 
 # The directory with the files of a partition, or "".
@@ -125,19 +136,42 @@ proc locked(o) {
 
 # --- opening ------------------------------------------------------------------------
 
+# What to ask for: "recovery key or password". `key` is that of a part.
+proc key_name(key) {
+    if key == none or not ("recovery" in key.ways) { return "password" }
+    return "password" in key.ways ? "recovery key or password" : "recovery key"
+}
+
 # Open an encrypted partition. Returns where its files are, and none when that is not the
 # password.
 proc open(o, name, password) {
+    alloc r := attempt(o, name, password)
+    return r.wrong == "" ? r.at : none
+}
+
+# The same, but returns {at, wrong}: `wrong` is a sentence, or "".
+proc attempt(o, name, password) {
     alloc found := find(o, name)
     if not found.part.locked { panic(f"{name} does not wait for a password") }
+    alloc apart := proc() {
+        alloc r := o.show(name, password)
+        if r.wrong != "" { return {at: "", wrong: r.wrong} }
+        if r.why != "" { panic(r.why) }
+        return {at: place(o, name), wrong: ""}
+    }
+    if found.part.key != none { return apart() }
     alloc disk := o.look(found.stick.name, found.stick.size)
     alloc h := none
     alloc key := none
+    alloc fault := none
     try {
         h := luks.read(disk, found.part.first * SECTOR)
-        key := recovery.open(h, password)
+        try { key := recovery.open(h, password) } except e { fault := e }
     } finally { disk.close() }
-    if key == none { return none }
+    # Linux may have added a password in a way that only omg-mount knows.
+    if key == none and luks.has_others(h) { return apart() }
+    if fault != none { panic(reason(fault)) }
+    if key == none { return {at: "", wrong: "That is not the password."} }
     alloc inside := unlock(o, name, h.first, key.key, h.sector)
     alloc why := ""
     alloc at := ""
@@ -150,7 +184,7 @@ proc open(o, name, password) {
         try { o.crypt("close " + inside) } except e { }
         panic("that is the password, but " + (why == "" ? "there are no files in it that can be used here" : why))
     }
-    return at
+    return {at: at, wrong: ""}
 }
 
 # If there are files of Windows or Linux in it, which the kernel does not know: show them.
@@ -159,7 +193,7 @@ proc show_foreign(o, name, size) {
     alloc what := ""
     alloc disk := o.look(name, size)
     try { what := look.content(disk, 0, size) } finally { disk.close() }
-    for each in ["NTFS", "ext4", "ext2"] { if str.starts_with(what, each) { return o.show(name) } }
+    for each in ["NTFS", "ext4", "ext2", "btrfs", look.LVM] { if str.starts_with(what, each) { return o.show(name, none).why } }
     return ""
 }
 
@@ -261,7 +295,8 @@ proc let_go(o, name, force) {
 proc close_all(o) {
     alloc left := []
     for s in sticks(o) {
-        if s.use != "" or length([c for c in o.opened() if targets.is_on("/dev/" + c.on, s.name)]) == 0 { continue }
+        alloc open := [c for c in o.opened() if targets.is_on("/dev/" + c.on, s.name)] + [p for p in s.parts if p.apart]
+        if s.use != "" or length(open) == 0 { continue }
         try { let_go(o, s.name, true) } except e { append(left, f"{s.name}: {reason(e)}") }
     }
     return left
