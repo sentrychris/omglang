@@ -8,7 +8,8 @@
  *   COM3, port 0x3EF    1: the lid is closed, 2: there is no cable
  *
  * What says that something has moved is QEMU's event for a card that is plugged in: into
- * slot 4 for the lid (device_add ...,addr=4) and slot 5 for the cable.
+ * slot 4 or 6 for the lid (device_add ...,addr=4), and slot 5 for the cable. Each slot
+ * can say it once.
  *
  *     iasl -oa qemu.asl
  */
@@ -17,6 +18,7 @@ DefinitionBlock ("qemu.aml", "SSDT", 2, "OMG", "QEMU", 1)
     External (\_SB.PCI0, DeviceObj)
     External (\_SB.PCI0.S20, DeviceObj)
     External (\_SB.PCI0.S28, DeviceObj)
+    External (\_SB.PCI0.S30, DeviceObj)
 
     Scope (\_SB)
     {
@@ -40,6 +42,11 @@ DefinitionBlock ("qemu.aml", "SSDT", 2, "OMG", "QEMU", 1)
         }
     }
     Scope (\_SB.PCI0.S20)
+    {
+        Name (_HID, EisaId ("PNP0C0D"))
+        Method (_LID) { Return (SHUT ^ 1) }
+    }
+    Scope (\_SB.PCI0.S30)
     {
         Name (_HID, EisaId ("PNP0C0D"))
         Method (_LID) { Return (SHUT ^ 1) }
