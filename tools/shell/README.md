@@ -46,6 +46,15 @@ goes on in the next line.
   not set, which only you can read. The last `$HISTSIZE` commands stay,
   2,000 without it. `history` lists them, `history 10` the last ten. A
   line that starts with a blank is not kept.
+- **Again**: `!!` in a line stands for the last command, `!$` for its last
+  word, `!ls` for the last command that began so, `!?txt` for one with this in
+  it, `!12` and `!-2` for one by number. A part of it comes after a colon
+  (`!ls:2`, `!!:1-3`, `!!:*`), and so does a change: `:h` and `:t` for the folder
+  and the name of a file, `:r` without its ending, `:s/old/new/`, `:p` to look
+  only. `^old^new` is the last command with another word. What it means is
+  shown before it runs. `\!`, single quotes, and `set +H` turn it off.
+  `fc -s old=new ls` does the same as a command, `fc` opens the last command in
+  `$FCEDIT`, `$EDITOR` or `nano` and runs what you save, and `fc -l` lists the last 16.
 - **The prompt** is `PS1`, and `PS2` for the lines that follow, with
   `$variables` and `$(commands)` in them.
 - **The window** of a terminal is called after the folder while the shell
@@ -75,7 +84,7 @@ goes on in the next line.
 - `set -e`, `-u`, `-x`, `-f`, `-n`, `-v`, `-a`, `-C`, `-m`; `trap` for
   `EXIT` and every signal that can be caught.
 - Built in: `.` `:` `[` `alias` `bg` `break` `cd` `command` `continue`
-  `echo` `eval` `exec` `exit` `export` `false` `fg` `getopts` `hash`
+  `echo` `eval` `exec` `exit` `export` `false` `fc` `fg` `getopts` `hash`
   `history` `jobs` `kill` `local` `printf` `pwd` `read` `readonly`
   `return` `set` `shift` `test` `trap` `true` `type` `umask` `unalias`
   `unset` `wait`.
@@ -126,6 +135,7 @@ owner can read; above 100,000 bytes in a file with a random name in
 | `streams.omg` | The table of descriptors |
 | `signals.omg` | Signals: their names, those that came, sending them |
 | `state.omg` | Everything the shell knows, and how it is copied and packed |
+| `past.omg` | `!!`, `!$` and `^old^new`: earlier commands in what is typed |
 | `terminal.omg` | A session at a terminal: prompts, history, messages about jobs |
 | `line.omg` | Editing a line |
 | `complete.omg` | What Tab offers |

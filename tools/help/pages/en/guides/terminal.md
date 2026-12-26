@@ -26,6 +26,7 @@ it says more: `ls -l Pictures` lists the folder Pictures with sizes and dates.
 
 - `Tab` completes a name, and twice shows what is possible
 - `Up` brings back the command from before, `Ctrl+R` looks for an older one
+- `!!` stands for the last command: `admin !!` runs it again as administrator
 - `*` stands for any letters: `ls *.jpg`
 - Files can be dragged from the program Files into the terminal
 

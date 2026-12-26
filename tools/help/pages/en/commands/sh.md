@@ -9,6 +9,10 @@ The shell: what you type commands into, and what runs scripts.
 
 - `Tab`: completes commands and names of files; twice lists what is possible
 - `Up`, `Down`: the commands from before; `Ctrl+R` looks for one
+- `!!`: the last command again, as in `admin !!`; `!$` its last word, `!ls` the
+  last one that began with `ls`, and `^old^new` the last one with another word
+- `fc`: opens the last command in an editor and runs what you save; `fc -l` lists
+  the last 16
 - `Ctrl+C`: ends the program that runs
 - `Ctrl+Z`: halts it. `fg` lets it go on, `bg` too, but behind, and `jobs` lists
   all of them
@@ -49,7 +53,7 @@ last command ended.
 
 It knows the language of POSIX, not what bash adds. These are built in: `.`
 `:` `[` `alias` `bg` `break` `cd` `command` `continue` `echo` `eval` `exec` `exit`
-`export` `false` `fg` `getopts` `hash` `history` `jobs` `kill` `local` `printf`
+`export` `false` `fc` `fg` `getopts` `hash` `history` `jobs` `kill` `local` `printf`
 `pwd` `read` `readonly` `return` `set` `shift` `test` `trap` `true` `type`
 `umask` `unalias` `unset` `wait`.
 

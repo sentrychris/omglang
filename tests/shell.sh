@@ -76,6 +76,12 @@ fi
 
 section "Shell: its own ways"
 
+if typed=$("$OMG_NATIVE" "$REPO_ROOT/tests/shell/past.omg" "$REPO_ROOT/tests/shell/past.txt" 2>&1); then
+    pass "what !! and the like stand for ($typed)"
+else
+    fail "what !! and the like stand for" "$typed"
+fi
+
 # What a part of a script is started with can be longer than an
 # environment may be. It then goes through a file, which must not stay.
 mkdir "$WORK/tmp"
