@@ -5,6 +5,11 @@
 # there has come in at the card. A VPN is that: a program that takes packets, sends them
 # through one connection to another computer, and gets others from there.
 #
+# Or it is a program that talks to a chip, for Wi-Fi for example, and knows how frames get
+# through the air. Such a card can be the computer's connection to the outside
+# (TUNSETOUTSIDE): eth0 is then what goes through it, with our addresses and all that belongs
+# to them, as it is with a card that the kernel has a driver for.
+#
 # There are two kinds. TUN has packets of IP, and nobody else on the line, so that needs no
 # Ethernet addresses. TAP has whole frames, like a cable with a switch behind it.
 #
@@ -50,7 +55,8 @@ alloc Tun := __layout({
     room: 8,                                # TUNSETSNDBUF, which is only kept
     files: "TunFile",                       # those that packets go to,
     count: 8,
-    idle: 8                                 # and how many have said that they want none
+    idle: 8,                                # and how many have said that they want none
+    outside: 8                              # 1: it can be the computer's connection (tc_*)
 })
 
 # What a program has open.
@@ -144,6 +150,7 @@ proc tun_news(f) {
 # The card is gone, and whoever has a file for it finds that out.
 proc tun_delete(iface) {
     alloc t := Tun(Iface(iface).tun)
+    if t.outside { card_remove(t) }
     loop t.files != 0 {
         alloc f := t.files
         t.files := f.next
@@ -417,6 +424,10 @@ proc tun_came(t, frame, len, tap, summed) {
     iface.rx_bytes := iface.rx_bytes + len - (tap ? 0 : ETH_HDR)
     alloc kind := tap ? frame_kind(frame, iface.mac) : FRAME_OURS
     if packet_first != 0 { packet_seen(frame, len, iface.number, kind, frame_proto(frame, len), 0) }
+    if Tun(t).outside {
+        if t == tc_now { net_input(frame, len) }
+        return 0
+    }
     if kind == FRAME_OTHER {
         return 0
     }
@@ -463,6 +474,7 @@ alloc TUNSETIFINDEX    := 0x400454DA
 alloc TUNSETVNETLE     := 0x400454DC
 alloc TUNGETVNETLE     := 0x800454DD
 alloc TUNSETCARRIER    := 0x400454E2
+alloc TUNSETOUTSIDE    := 0x400454F0      # not on Linux: 1, and it can be the computer's connection
 
 proc tun_ioctl(p, d, request, uarg) {
     alloc f := TunFile(__peek64(d + FD_FILE))
@@ -478,7 +490,7 @@ proc tun_ioctl(p, d, request, uarg) {
     if request == TUNGETFEATURES { return num_give(p, uarg, IFF_TUN | IFF_TAP | IFF_NO_CARRIER | TUN_FEATURES, 4) != 0 ? 0 : 0 - EFAULT }
     # These read a number from the program.
     alloc number := 0
-    if request == TUNSETIFINDEX or request == TUNSETSNDBUF or request == TUNSETVNETHDRSZ or request == TUNSETVNETLE or request == TUNSETCARRIER {
+    if request == TUNSETIFINDEX or request == TUNSETSNDBUF or request == TUNSETVNETHDRSZ or request == TUNSETVNETLE or request == TUNSETCARRIER or request == TUNSETOUTSIDE {
         if copy_from_user(space, at + 32, uarg, 4) != 0 { number := to_int(__peek32(at + 32)) } else { number := -1 << 40 }
     }
     net_acquire()
@@ -491,6 +503,8 @@ proc tun_ioctl(p, d, request, uarg) {
     } elif request == TUNSETIFINDEX {
         r := f.tun != 0 ? 0 - EPERM : (number < 0 ? 0 - EINVAL : 0)
         if r == 0 { f.number := number }
+    } elif request == TUNSETOUTSIDE and f.tun != 0 {
+        r := user_can(p, CAP_NET_ADMIN) ? tc_offer(f.tun, number) : 0 - EPERM
     } elif f.tun != 0 {
         r := tun_ask(f.tun, request, uarg, number, b, at)
     }
@@ -732,6 +746,79 @@ proc tun_ask(t, request, arg, number, b, at) {
     }
     if request == SIOCSIFHWADDR { return __peek16(at) != iface.type ? 0 - EINVAL : link_mac(iface, at + 2, 6) }
     return 0 - EINVAL
+}
+
+# === As the Computer's Connection ===========================================
+#
+# A driver for card.omg. The frames of eth0 go to the program and come from it, and the card
+# with its own name has nothing but its flags and its address: no IP address, and nobody asks
+# for one there.
+
+alloc tc_now           := 0               # the Tun that is in use as that, or 0
+
+proc tc_driver(d) {
+    __poke64(d + CD_MODEL, tc_model_omg)
+    __poke64(d + CD_START, tc_start)
+    __poke64(d + CD_STOP, tc_stop)
+    __poke64(d + CD_LISTEN, tc_nothing)
+    __poke64(d + CD_ON_IRQ, tc_nothing)
+    __poke64(d + CD_LINK_UP, tc_link_up)
+    __poke64(d + CD_NAME, tc_name_omg)
+    __poke64(d + CD_HAS_ROOM, tc_has_room)
+    __poke64(d + CD_SEND, tc_send)
+    __poke64(d + CD_FLUSH, tc_nothing)
+    __poke64(d + CD_POLL, tc_poll)
+    return 0
+}
+
+# The program says whether its card can be that.
+proc tc_offer(t, yes) {
+    t := Tun(t)
+    if (t.flags & IFF_TAP) == 0 or yes < 0 or yes > 1 {
+        return 0 - EINVAL
+    }
+    if yes == t.outside { return 0 }
+    if yes and card_add(t, card_made) == 0 {
+        return 0 - ENFILE
+    }
+    if yes == 0 { card_remove(t) }
+    t.outside := yes
+    if yes {
+        t.iface.no6 := 1
+        rt6_card_off(t.iface.number)
+    }
+    return 0
+}
+
+proc tc_works(t) {
+    alloc iface := Tun(t).iface
+    return iface.carrier != 0 and (iface.flags & IFF_UP) != 0
+}
+
+proc tc_model_omg(t) { return "card of a program" }
+proc tc_name_omg(t) { return "tun" }
+proc tc_nothing() { return 0 }
+proc tc_poll(sink) { return 0 }           # tun_came gives us what comes in
+proc tc_link_up() { return tc_now != 0 and tc_works(tc_now) }
+
+proc tc_start(t, mac) {
+    __memcpy(mac, Tun(t).iface.mac, 6)
+    tc_now := t
+    return 1
+}
+
+proc tc_stop() {
+    tc_now := 0
+    return 1
+}
+
+proc tc_has_room(frames) {
+    if tc_now == 0 or Tun(tc_now).files == 0 { return 0 }
+    return Tun(tc_now).files.count + frames <= Tun(tc_now).iface.queue
+}
+
+proc tc_send(frame, len) {
+    return tc_now == 0 ? 0 : tun_send(Tun(tc_now).iface, frame, len)
 }
 
 # === What Others Are Told ===================================================
