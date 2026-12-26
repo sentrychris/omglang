@@ -360,6 +360,8 @@ How many connections there can be is a question of memory: an eighth of it at mo
 
 Segments of TCP carry time stamps (RFC 7323) when the other side wants them too. What is older than a segment that has arrived already is thrown away, and when an answer was only late, TCP notices that nothing was lost and goes on as fast as before. Where the clock begins is different for each connection. `/proc/sys/net/ipv4/tcp_timestamps` turns them off, or with 2 leaves that out.
 
+Who may have which port follows the rules of Linux. Connections to different places can come from the same port, so there can be more of them than ports. What is left of a connection that has ended keeps its port for a minute, and a server that is started again within that time has to set `SO_REUSEADDR`, as OMG programs do by themselves. A new call to the same place can use such a port, when the time stamps of both show which segment belongs to which connection (`tcp_tw_reuse`).
+
 Not there yet: DHCPv6 and redirects from routers.
 
 The address comes from DHCP, or from the text file `/etc/network`:
