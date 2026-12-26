@@ -1,0 +1,127 @@
+# The kernel of OMG OS: handoff, 2026-12-26
+
+[`tools/os/README.md`](../../tools/os/README.md) says what the kernel does and what each file is
+for. This page has what it does not say: the rules inside, how mistakes were found, what nobody
+has tried, and what comes next.
+
+## State
+
+- Programs are Linux's x86-64 ELF files with Linux's system call numbers. Linux 6.8 is the
+  reference: a difference that is not listed below is a mistake.
+- Unmodified and with the same output as on Linux, by hand: Python, git, Perl, Ruby, PHP, gcc,
+  clang, Go, Rust, gdb, strace, tmux, ffmpeg, Redis, nginx, PostgreSQL, Node.js 22, OpenJDK 21,
+  tcpdump, nmap. Those files are too large, or GPL, so no suite has them. The Open POSIX test suite
+  (1,640 programs) differs in one: access times stay as with `noatime`.
+- **Nothing of this has run on a real PC by us.** Everything was seen in QEMU, some in Bochs. In
+  particular nobody has tried on real machines: the protection against Meltdown, Spectre 2 and MDS
+  (`apart.omg`, `guesses.omg`; no emulator can show that nothing leaks), sleep, battery and lid
+  (`tools/power`), whether the kernel's last words survive the firmware of a real PC
+  (`laststop.omg`), and headsets on USB (`usb_sound.omg`). The kernel for ARM has run on one
+  handheld ([its page](handheld.md)); its sound moved to `pcm.omg` after that and played without
+  gaps in the emulated one only.
+
+## Rules inside
+
+Locks
+- Interrupts off means having the one kernel lock. With interrupts on, two cores run kernel code at
+  the same time. Never loop waiting for another core with interrupts off: it may need the lock.
+- "I was the last one" is decided in the same moment with interrupts off in which the count goes
+  down.
+- Never take a lock for tasks (`net_acquire`, `fs_enter`, `tl_take`) with interrupts off. `fs_enter`
+  is also the lock for the memory of programs that show files or have threads.
+- Whoever looks up a program by its number (`proc_find`, `thread_find`) keeps interrupts off until
+  done with it, and copies from and to the caller's memory before or after.
+
+Waiting
+- A wait asks `called_away(p)` each time it wakes and returns `cut_short(done)`, or signals do not
+  get through. What can be polled says so with `poll_wake_at(object)`, or epoll never tells.
+- Who makes a task ready calls `turn_ready(slot)`. Setting `TASK_STATE` alone loses it.
+- `pit_ticks` can go up by 100 at once or not at all: compare with `>=`, never `==`. While the
+  computer rests (`rest.omg`) ticks and timeouts stand still. What keeps a value of the TSC over
+  time uses `cycles_awake()`.
+- A call that has to ask a program (FUSE), or that got no memory (`P_SHORT`), is made again as a
+  whole. What must not happen twice clears `P_SHORT` first (see `pinned_new`).
+
+Memory
+- The kernel lives at `DIRECT_BASE`. What the firmware or a device gives is physical:
+  `phys_to_virt` first.
+- Pages of a program that shows a file can go away: their addresses are good only while interrupts
+  are off (`uvm_there`, `uvm_bring_all`). Who puts a page in looks again with interrupts off first.
+- Never the bare instructions: `tables_use` for `__write_cr3`, `address_forget` for `__invlpg`,
+  `stack_use` for `tss_set_rsp0`, `vmm_global` for `PTE_G`, and an entry of a page table is the field
+  `word` of `Pte` (ARM has another form).
+- The pages 0x812 and 0x813 stay empty with UEFI: newer firmware reads them after a restart
+  (`firm_claim` in `pmm.omg`).
+
+Files of the kernel
+- All share one name space, and two procs of one name are not reported between files: the later one
+  counts for both, silently. A new file goes into `DEFAULT_KERNEL_PARTS` (`build_os.omg`) and the
+  table in `tools/os/README.md`. Numbers that several files hand out (`CHAN_*`, `DEV_*`, `FD_*`,
+  `P_*`): look for the highest in all of them; after joining two branches look for doubles.
+- ARM uses the same files. After any change here run `tests/run.sh os-arm`. What is x86-64 code, or
+  touches `CPU_OPS`, needs a proc of the same name in `kernel/arm`, named in `arm/replaced.txt`.
+- `__icallN` exists for N = 0 to 6, 8 and 10. `(x & y) == z` needs its parentheses.
+
+## How to test
+
+- `tests/run.sh os` runs parts of the kernel as Linux programs, `os-boot` whole machines, one for
+  each part: `OS_BOOT="calls clock" tests/run.sh os-boot` runs only those. `os-processors` needs Bochs.
+  Nothing else should run beside them.
+- **Compare with Linux.** `tests/os/beside-linux.sh KERNEL FIXTURE...` runs programs of
+  `tests/fixtures/os` as root on a Linux kernel and on OMG OS and shows the differences. A new call
+  gets a fixture first; Linux says what is right, `NAME.expected` keeps it.
+- **Random system calls** found most mistakes: `tests/fixtures/os/ustorm.omg` (SEED ROUNDS), with
+  other seeds, on 1 to 4 cores, also while the computer rests (`urests.omg`) and with core files.
+  One mistake came once in seventy runs.
+- **Slow and halting machines**, as in CI: `QEMU=tests/os/qemu-stops.sh` and `qemu-slow.sh`,
+  `tests/os/slow-flush.c` for disks. They fail at once what CI fails rarely.
+- A machine that hangs: start QEMU with `-monitor` and `-gdb` on sockets, read the registers of
+  each core and look the addresses up in the map (`build_os.omg --map`).
+- "BUG: memory at ..." on the serial line is the heap's report of a wrong user, with the callers.
+  It fails the part it happens in.
+- Counting instructions instead of time: `tests/os/instructions.c`. One GET of Redis took 51,800
+  instructions in the kernel, Linux 46,300.
+- Neither QEMU nor Bochs keeps page addresses when CR3 is written with bit 63 (PCID), so forgetting
+  to forget looks right in both. For changes to `tables_use` or `core_forget`, change Bochs 2.7 to
+  keep a copy of its TLBs for each PCID in `MOV_CR3Rq`: two of eight mistakes made on purpose
+  showed only there.
+- CI's Ubuntu 26.04 has QEMU 10.2 and UEFI firmware of November 2025. Its packages, unpacked into a
+  directory, run on older systems with `QEMU=` and `OMG_OS_OVMF=`.
+
+## Known faults and differences
+
+- No checks are known to fail. On a very busy computer a check of time still can. Before
+  repeating a run, read what it waited for.
+- Not there: io_uring, landlock, extended attributes, SCHED_DEADLINE, futexes with priority
+  inheritance, seccomp filters that ask another program, hardware watchdogs, `reboot` as a call
+  (programs write to `/proc/sysrq-trigger`), `splice`, access times.
+- Spectre 1 is open everywhere. AMD's processors before Zen 4 are not protected against Spectre 2
+  inside the kernel; that needs help from the compiler.
+- The installer flushes the disk 501 times, once for each write to `/dev/sdX`.
+- A program that an OMG program starts inherits its large stack limit. That is the language's.
+- On ARM: no ptrace, no seccomp, no core files, no clock without a system call; see
+  [its page](handheld.md).
+
+## What a crash leaves behind (K49)
+
+- The kernel writes its log to a fixed place in memory; after a restart the next one shows it in
+  `/sys/fs/pstore` under Linux's names. A panic starts again after `/proc/sys/kernel/panic` seconds.
+- `tools/crash/crash.omg` (`omg-crash`, `show N`, `read FILE`) makes reports in `/var/log/crash`:
+  `DATE-kernel.txt`, `DATE-hang.txt`, `DATE-UID-NAME.PID.txt`. They begin with `When:`, `Why:` and
+  `Program:`, appear by renaming a `.part`, and those of programs belong to the program's user.
+- Not built: a notice in the desktop. A program could watch the directory with inotify
+  (`IN_MOVED_TO`), say "NAME has stopped", and open the report. Programs of `omg --build` have no
+  names of procs in the file; a `.symtab` from the compiler would put them into the reports.
+
+## What comes next, in this order
+
+1. The first try on a real PC, from a stick, with nothing written to its disks. Then look at the
+   last words, sleep and sound there.
+2. stress-ng beside Linux: the lists and runners were ready, the runs on OMG OS were not made. Then
+   fio and pgbench.
+3. Small calls that are missing: 78 getdents, 153 to 156, 163, 167 to 171, 216, 236 to 239, 251,
+   252, 275, 276, 278, 303, 304, 312, 322, 438, 449. Then io_uring and landlock.
+4. `(deleted)` in `/proc/N/exe` and `cwd`; a core file for those who set `ulimit -c` while
+   `omg-crash` is the reader; a help page for `omg-crash`.
+5. K48: deeper idle states, the processor's frequency, the keys for the brightness.
+6. Storms with `pti=on` on several cores, and one with core files, as parts of `os-boot`.
