@@ -19,6 +19,8 @@
 #   music     albums, and one of them opened
 #   long      a page with more in it than can be told at once
 #   kept      the keys, where the settings cannot be written
+#   tongues   the settings in German, then in each language down to Japanese
+#   foreign   a page in French with a few words in German: foreign.html
 #   trouble   a program that does not answer, a full disk and what takes the
 #             room on it (tools/apps/space), a battery
 #   spy       what other programs cannot find out, and programs that say
@@ -59,6 +61,7 @@ rd_run() {
     mkdir -p "$at/home/.config/omg" "$at/data/applications" "$at/run" "$at/trouble"
     [ "$1" = kept ] && mkdir "$at/home/.config/omg/desktop.toml.new"
     printf 'reader = %s\npinned = ["editor"]\n' "${reader:-true}" > "$at/home/.config/omg/desktop.toml"
+    [ -z "${language:-}" ] || echo "language = \"$language\"" >> "$at/home/.config/omg/desktop.toml"
     rd_app editor "Text Editor" "Write a letter" "$RD/bin/gallery"
     rd_app toolkit Toolkit "" "$RD/bin/gallery"
     cp tests/reader/letter.txt "$at/letter"
@@ -78,7 +81,7 @@ rd_run() {
     chmod +x "$at/sh" "$at/more"
     sed -e "s|DIR|$at|g" -e "s|BIN|$RD/bin|g" -e "s|PAGE|$REPO_ROOT/tests/reader/page.html|" \
         -e "s|TODAY|$(date -u '+%A, %-d %B %Y')|" -e "s|LASTMONTH|$(date -u -d "$(date -u +%Y-%m-15) -1 month" '+%B %Y')|" "tests/reader/$1.script" > "$at/script"
-    HOME="$at/home" SHELL="$at/sh" XDG_RUNTIME_DIR="$at/run" XDG_DATA_HOME="$at/data" XDG_DATA_DIRS=/nowhere PULSE_SERVER="unix:$at/none" OMG_TROUBLE="$at/trouble" USER=ada TZ=UTC \
+    HOME="$at/home" SHELL="$at/sh" XDG_RUNTIME_DIR="$at/run" XDG_DATA_HOME="$at/data" XDG_DATA_DIRS=/nowhere OMG_LANGUAGE="${language:-}" PULSE_SERVER="unix:$at/none" OMG_TROUBLE="$at/trouble" USER=ada TZ=UTC \
         timeout 200 "$RD/bin/omg-desktop" --script "$at/script" --reader "$RD/bin/omg-reader --log $at/heard --patience 5000" --run "${@:2}" > "$at/log" 2>&1
     # the time is another one every time, and a file takes another room on
     # each kind of disk
@@ -173,6 +176,8 @@ else
     reader=false rd_run kept "$RD/bin/gallery" &
     rd_run spy "$RD/bin/gallery" &
     rd_run trouble "$RD/bin/omg-shell" &
+    language=de rd_run tongues "$RD/bin/settings" &
+    reader=false rd_run foreign "$RD/bin/browser" "$REPO_ROOT/tests/reader/foreign.html" &
     wait
     rd_check toolkit "every control says what it is, and what happens to it"
     rd_check shell "the launcher, the bar and messages; the reader's own keys"
@@ -190,6 +195,8 @@ else
     rd_check kept "what the keys have changed stays, also where it cannot be written down"
     assert_eq "the voice goes on when there is a sound server again" \
         $'it speaks\nthe sound is gone\nit speaks again\nall is said\nand the sound is let go' "$(cat "$RD/speaking.out" 2>&1)"
+    rd_check tongues "the reader speaks the language of the desktop, also when that changes"
+    rd_check foreign "a page in another language, and words of a third one in it"
     rd_check trouble "a program that hangs, a full disk, what is on it, a battery"
     rd_check spy "programs that say nonsense are only named"
     [ -z "${READER_KEEP:-}" ] || cp "$RD/spy/spied" tests/reader/spied.expected
