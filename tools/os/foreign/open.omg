@@ -1,0 +1,207 @@
+;;;omg
+
+# tools/os/foreign/open.omg
+#
+# What is on a disk, whichever of the readers here has to say that. Things can be inside of
+# others: an installed Ubuntu has ext4 in a volume of LVM in what LUKS has encrypted.
+#
+#     alloc fs := open.open(d, "/dev/sda3", ask)     # a filesystem as in ext4.omg
+#
+# When something is encrypted, ask(says) gets what is known about it, and gives what opens it:
+# {text: ...} or {file: its bytes}. When that was wrong it is asked again, and says.wrong is a
+# sentence about that. `says` is {kind, label, size, free, notes, locked, ways, ids, wrong}, where
+# `ways` are of "recovery", "password" and "file".
+
+import "bitlocker.omg" as bitlocker
+import "btrfs.omg" as btrfs
+import "disk.omg" as disk
+import "ext4.omg" as ext4
+import "fat.omg" as fat
+import "luks.omg" as luks
+import "lvm.omg" as lvm
+import "ntfs.omg" as ntfs
+
+alloc KINDS := [ntfs, ext4, fat, btrfs]
+alloc DEEPEST := 4
+
+proc _is_plain(d) {
+    for kind in KINDS { if kind.is_at(d) { return true } }
+    return false
+}
+
+# What is known of an encrypted disk: {says, unlock(secret), is_open}, or none if it is not
+# encrypted.
+proc lock_of(d) {
+    alloc made := proc(kind, name, notes, ways, ids) {
+        return {kind: kind, label: name, size: d.size, free: 0, notes: notes, locked: true, ways: ways, ids: ids, wrong: ""}
+    }
+    if bitlocker.is_at(d) {
+        alloc v := bitlocker.look(d)
+        alloc ways := [w for w in ["recovery", "password", "file"] if w in v.ways]
+        return {says: made("bitlocker", v.name, v.notes, ways, v.ids), is_open: "open" in v.ways, unlock: proc(s) {
+            return bitlocker.unlock(v, s == none ? none : ("file" in s ? to_bytes(s.file) : s.text))
+        }}
+    }
+    if luks.is_at(d) {
+        alloc v := luks.look(d)
+        return {says: made("luks", v.name, v.notes, ["password"], []), is_open: false, unlock: proc(s) { return luks.unlock(v, s["text"]) }}
+    }
+    return none
+}
+
+proc open(d, path, ask) { return _open(d, path, ask, 0) }
+
+proc _open(d, path, ask, deep) {
+    alloc lock := lock_of(d)
+    if lock == none {
+        for kind in KINDS { if kind.is_at(d) { return kind.open(d) } }
+        if lvm.is_at(d) and deep < DEEPEST { return _volumes(lvm.open(d), path, ask, deep) }
+        panic(deep == 0 ? f"on {path} is nothing that omg-mount can read" : "not supported: it is open, but what is in it is nothing that omg-mount can read")
+    }
+    if deep >= DEEPEST { panic("not supported: too many things inside of each other") }
+    alloc says := lock.says
+    alloc unlock := lock.unlock
+    alloc inside := none
+    if lock.is_open {
+        inside := unlock(none)
+        if type_of(inside) == 4 { disk.damaged("the key that is on it") }
+        append(says.notes, "Windows has encrypted this disk, but not locked it yet: its key is on it, for everybody.")
+    } elif length(says.ways) == 0 {
+        panic("encrypted: only the computer that this disk belongs to can open it. It has neither a recovery key nor a password")
+    }
+    loop inside == none {
+        alloc r := unlock(ask(says))
+        if type_of(r) == 4 { says.wrong := r } else { inside := r }
+    }
+    alloc fs := _open(inside, path, ask, deep + 1)
+    fs.notes := says.notes + fs.notes
+    return fs
+}
+
+# --- several filesystems on one disk ---------------------------------------------------------
+
+alloc MOST := 60
+
+# Room for swapping, or nothing at all.
+proc _has_no_files(d) {
+    alloc b := d.read(0, d.size < 131072 ? d.size : 131072)
+    for page in [4096, 16384, 65536] {
+        if length(b) >= page and bytes_to_string(b[page - 10:page]) in ["SWAPSPACE2", "SWAP-SPACE"] { return true }
+    }
+    return b == bytes_repeat(0, length(b))
+}
+
+# If only one volume has files on it, they are shown as if it were all of the disk.
+proc _volumes(group, path, ask, deep) {
+    alloc found := []
+    alloc locked := []
+    alloc notes := group.notes
+    for v in group.volumes {
+        if v.disk == none {
+            append(notes, f"The volume {v.name} is not shown ({v.why}).")
+            continue
+        }
+        try {
+            if _is_plain(v.disk) { append(found, [v.name, _open(v.disk, path, ask, deep + 1)]) } elif lock_of(v.disk) != none { append(locked, v) } elif not _has_no_files(v.disk) {
+                append(notes, f"The volume {v.name} is not shown (what is on it is nothing that omg-mount can read).")
+            }
+        } except e { append(notes, f"The volume {v.name} is not shown ({disk.reason(e)}).") }
+    }
+    if length(found) == 0 and length(locked) == 1 { found := [[locked[0].name, _open(locked[0].disk, path, ask, deep + 1)]] } else {
+        for v in locked { append(notes, f"The volume {v.name} is encrypted by itself, and is not shown.") }
+    }
+    if length(found) == 0 { panic(list_join(["not supported: there are no files that can be shown in the volumes of LVM on this disk.", *notes], " ")) }
+    if length(found) == 1 {
+        alloc fs := found[0][1]
+        if fs.label == "" { fs.label := group.name }
+        fs.notes := notes + fs.notes
+        return fs
+    }
+    if length(found) > MOST {
+        append(notes, f"Only {MOST} of {length(found)} volumes are shown.")
+        found := found[:MOST]
+    }
+    return Several(group.name, found, notes)
+}
+
+alloc ROOT := 1
+alloc BITS := 56                        # of a number in one of them; above that is which one it is,
+alloc LARGE := 64                       # and this, if it needs more and is in a list: some of NTFS do
+
+# `all` are [name, filesystem]. Each is a directory with its name.
+class Several {
+    proc init(label, all, notes) {
+        self.kind := "lvm"
+        self.root := ROOT
+        self.label := label
+        self.all := all
+        self.size := 0
+        self.free := 0
+        self.notes := notes
+        self.changed := 0
+        self.large := [{list: [], of: {}} for one in all]
+        for [name, fs] in all {
+            self.size += fs.size
+            self.free += fs.free
+            for n in fs.notes { append(self.notes, f"{name}: {n}") }
+            alloc at := fs.info(fs.root).mtime
+            if at > self.changed { self.changed := at }
+        }
+    }
+
+    proc _number(i, nr) {
+        if nr < 0 { disk.damaged("the number of a file") }
+        if nr >> BITS == 0 { return ((i + 1) << BITS) | nr }
+        alloc l := self.large[i]
+        if not (nr in l.of) {
+            if length(l.list) >= 4 * disk.MOST_NAMES { panic("not supported: too many files") }
+            l.of[nr] := length(l.list)
+            append(l.list, nr)
+        }
+        return ((LARGE | (i + 1)) << BITS) | l.of[nr]
+    }
+    # [filesystem, number in there, which one]
+    proc _in(nr) {
+        alloc i := ((nr >> BITS) & (LARGE - 1)) - 1
+        alloc there := nr & ((1 << BITS) - 1)
+        if nr < 0 or i < 0 or i >= length(self.all) { disk.damaged("the number of a file") }
+        if (nr >> BITS) & LARGE != 0 {
+            if there >= length(self.large[i].list) { disk.damaged("the number of a file") }
+            there := self.large[i].list[there]
+        }
+        return [self.all[i][1], there, i]
+    }
+
+    proc info(nr) {
+        if nr == ROOT {
+            alloc at := self.changed
+            return {nr: ROOT, kind: "dir", mode: 0o555, size: 0, uid: 0, gid: 0, mtime: at, ctime: at, atime: at, blocks: 0, links: length(self.all) + 2, type: 0, rdev: 0}
+        }
+        alloc [fs, there, i] := self._in(nr)
+        return {**fs.info(there), nr: nr}
+    }
+    proc list(nr) {
+        if nr == ROOT { return [[self.all[i][0], self._number(i, self.all[i][1].root), "dir"] for i in 0..length(self.all)] }
+        alloc [fs, there, i] := self._in(nr)
+        return [[name, self._number(i, child), kind] for [name, child, kind] in fs.list(there)]
+    }
+    proc look(nr, name) {
+        if nr == ROOT {
+            for i, one in self.all { if one[0] == name { return self._number(i, one[1].root) } }
+            return none
+        }
+        alloc [fs, there, i] := self._in(nr)
+        alloc child := fs.look(there, name)
+        return child == none ? none : self._number(i, child)
+    }
+    proc read(nr, at, n) {
+        if nr == ROOT { panic("this is a directory") }
+        alloc [fs, there, i] := self._in(nr)
+        return fs.read(there, at, n)
+    }
+    proc target(nr) {
+        if nr == ROOT { panic("this is no link") }
+        alloc [fs, there, i] := self._in(nr)
+        return fs.target(there)
+    }
+}

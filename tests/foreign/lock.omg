@@ -1,0 +1,213 @@
+;;;omg
+
+# tests/foreign/lock.omg
+#
+# Encrypts a disk as BitLocker does it, for tests of tools/os/foreign/bitlocker.omg. What it makes was
+# compared by hand with what Windows 7, 10 and 11 have made (the test disks of cryptsetup), and
+# cryptsetup and dislocker open it.
+#
+#   lock IMAGE OUT METHOD SECTOR WAY...
+#
+# METHOD is a number as on such disks, 32768 to 32773, and a WAY one of
+#
+#   open                 the key is on the disk
+#   password=TEXT
+#   recovery=111111-...
+#   file=FILE            makes the file with the key as well
+#   togo                 no way, but a stick: BitLocker To Go
+#
+# Everything that Windows takes from chance is always the same here.
+
+import "../../tools/lib/aes.omg" as aes
+import "../../tools/lib/sha256.omg" as sha256
+import "../../tools/lib/xts.omg" as xts
+import "../../tools/os/foreign/bitlocker.omg" as bitlocker
+import "../../tools/os/foreign/disk.omg" as disk
+
+alloc AREA := 65536
+alloc HEADER := 8192
+alloc PROTECTED := {"open": 0, "file": 0x200, "recovery": 0x800, "password": 0x2000}
+alloc KEYS := {"32768": 16, "32769": 32, "32770": 16, "32771": 32, "32772": 32, "32773": 64}
+
+proc le(n, size) { return to_bytes([(n >> (8 * i)) & 255 for i in 0..size]) }
+proc put(b, at, what) { return bytes_copy(what, 0, b, at, length(what)) }
+proc sha(b) {
+    alloc s := sha256.Sum()
+    s.add(b, 0, length(b))
+    return s.end()
+}
+proc chance(what, n) { return (sha(string_bytes(what)) + sha(string_bytes(what + "!")) + sha(string_bytes(what + "?")))[:n] }
+proc word(b, at) { return b[at] | (b[at + 1] << 8) | (b[at + 2] << 16) | (b[at + 3] << 24) }
+proc utf16(text) {
+    alloc out := to_bytes([])
+    for c in text { out := out + le(ascii(c), 2) }
+    return out + le(0, 2)
+}
+proc entry(kind, holds, b) { return le(8 + length(b), 2) + le(kind, 2) + le(holds, 2) + le(1, 2) + b }
+
+# AES-CCM (RFC 3610) with 12 bytes of nonce and 16 of proof: nonce, proof, what was encrypted.
+proc sealed(key, nonce, plain) {
+    alloc k := aes.key(key, 0, 32).there
+    alloc n := length(plain)
+    alloc one := proc(a, b) {
+        alloc x := bytes_repeat(0, 16)
+        for i in 0..16 { x[i] := a[i] ^ (i < length(b) ? b[i] : 0) }
+        alloc out := [0, 0, 0, 0]
+        aes.block(k, word(x, 0), word(x, 4), word(x, 8), word(x, 12), true, out)
+        return le(out[0], 4) + le(out[1], 4) + le(out[2], 4) + le(out[3], 4)
+    }
+    alloc zero := bytes_repeat(0, 16)
+    alloc sum := one(to_bytes([58]) + nonce + to_bytes([0, n >> 8, n & 255]), zero)
+    alloc count := proc(i) { return one(to_bytes([2]) + nonce + to_bytes([0, i >> 8, i & 255]), zero) }
+    alloc out := to_bytes([])
+    for i in 0..(n + 15) // 16 {
+        alloc b := plain[i * 16:(i + 1) * 16 < n ? (i + 1) * 16 : n]
+        sum := one(sum, b)
+        alloc c := count(i + 1)
+        for j in 0..length(b) { append(out, b[j] ^ c[j]) }
+    }
+    alloc c := count(0)
+    return nonce + to_bytes([sum[j] ^ c[j] for j in 0..16]) + out
+}
+# A key in there says how long it is and what it is for.
+proc sealed_key(kind, what, with, key, use) { return entry(kind, 5, sealed(with, chance(what + " nonce", 12), le(12 + length(key), 4) + le(1, 4) + le(use, 4) + key)) }
+
+# --- sectors --------------------------------------------------------------------------------
+
+# Encrypts b, which will be at `where`.
+proc encrypt(k, b, where) {
+    if k.xts != none { return xts.seal(k.xts, b, 0, length(b), where // k.sector) }
+    alloc at := 0
+    loop at < length(b) {
+        if k.mix != none { mix(k.mix, b, at, k.sector, where + at) }
+        alloc x := [0, 0, 0, 0]
+        aes.block(k.cbc, (where + at) & 0xFFFF_FFFF, (where + at) >> 32, 0, 0, true, x)
+        for i in 0..k.sector // 16 {
+            alloc from := at + i * 16
+            aes.block(k.cbc, word(b, from) ^ x[0], word(b, from + 4) ^ x[1], word(b, from + 8) ^ x[2], word(b, from + 12) ^ x[3], true, x)
+            for j in 0..16 { b[from + j] := (x[j // 4] >> (j % 4 * 8)) & 255 }
+        }
+        at += k.sector
+    }
+    return none
+}
+
+# The two diffusers of Windows Vista and 7, forwards: from the last word to the first.
+proc mix(k, b, at, n, where) {
+    alloc many := n // 4
+    alloc [one, two] := [[0, 0, 0, 0], [0, 0, 0, 0]]
+    aes.block(k, where & 0xFFFF_FFFF, where >> 32, 0, 0, true, one)
+    aes.block(k, where & 0xFFFF_FFFF, where >> 32, 0, 0x8000_0000, true, two)
+    alloc keys := one + two
+    alloc w := [word(b, at + i * 4) ^ keys[i % 8] for i in 0..many]
+    for [turns, step, by] in [[5, many - 1, [9, 0, 13, 0]], [3, 1, [0, 10, 0, 25]]] {
+        for t in 0..turns {
+            for left in 1..=many {
+                alloc i := many - left
+                alloc x := w[(i + 5 * step) % many]
+                alloc turned := ((x << by[i % 4]) | (x >> (32 - by[i % 4]))) & 0xFFFF_FFFF
+                w[i] := (w[i] - (w[(i + 2 * step) % many] ^ turned)) & 0xFFFF_FFFF
+            }
+        }
+    }
+    for i in 0..many { put(b, at + i * 4, le(w[i], 4)) }
+    return none
+}
+
+# --- the disk -------------------------------------------------------------------------------
+
+# `ways` are [kind, what] as above. Returns {image, file}.
+proc make(plain, method, sector, ways) {
+    alloc size := length(plain)
+    if size % 4096 != 0 { panic("the image has an odd size") }
+    alloc togo := "togo" in [w[0] for w in ways]
+    alloc n := KEYS[f"{method}"]
+    alloc key := chance("the key of the sectors", method < 32770 ? 64 : n)
+    alloc k := {sector: sector, xts: none, cbc: none, mix: none}
+    if method >= 32772 {
+        k.xts := xts.key(key)
+        if sector == 4096 { k.xts := xts.counted(k.xts) }
+    } else {
+        k.cbc := aes.key(key, 0, n).there
+        if method < 32770 { k.mix := aes.key(key, 32, n).there }
+    }
+    alloc master := chance("the master key", 32)
+
+    # The list of keys.
+    alloc file := none
+    alloc list := entry(7, 2, utf16("Größe 1"))
+    for [way, what] in ways {
+        if way == "togo" { continue }
+        alloc id := chance("the id of " + way, 16)
+        alloc parts := none
+        if way == "open" {
+            alloc own := chance("the clear key", 32)
+            parts := entry(0, 1, le(0x2000, 4) + own) + sealed_key(0, way, own, master, 0x2003)
+        } elif way == "file" {
+            alloc own := chance("the key in the file", 32)
+            parts := entry(0, 2, utf16("ExternalKey")) + sealed_key(0, way, own, master, 0x2003)
+            alloc inside := entry(6, 9, id + bytes_repeat(0, 8) + entry(0, 2, utf16("ExternalKey")) + entry(0, 1, le(0x2002, 4) + own))
+            file := le(48 + length(inside), 4) + le(1, 4) + le(48, 4) + le(48 + length(inside), 4) + id + le(1, 4) + bytes_repeat(0, 12) + inside
+        } else {
+            alloc salt := chance("salt for " + way, 16)
+            alloc first := way == "recovery" ? sha(bitlocker.digits(what)) : sha(sha(utf16(what)[:length(what) * 2]))
+            alloc own := bitlocker._stretched(first, salt)
+            parts := entry(0, 3, le(way == "recovery" ? 0x1000 : 0x1001, 4) + salt) + sealed_key(0, way, own, master, 0x2003)
+        }
+        list := list + entry(2, 8, id + bytes_repeat(0, 8) + le(0, 2) + le(PROTECTED[way], 2) + parts)
+    }
+    list := list + sealed_key(3, "sectors", master, key, method) + entry(15, 15, le(size + 3 * AREA, 8) + le(HEADER, 8))
+
+    # The three copies of it, behind what was on the disk, and then its beginning.
+    alloc areas := [size, size + AREA, size + 2 * AREA]
+    alloc places := le(areas[0], 8) + le(areas[1], 8) + le(areas[2], 8)
+    alloc all := size + 4 * AREA
+    alloc blocks := (64 + 48 + length(list) + 15) // 16
+    alloc b := disk.joined([string_bytes("-FVE-FS-"), le(blocks, 2), le(2, 2), le(4, 2), le(4, 2), le(all, 8), le(0, 4), le(HEADER // sector, 4),
+        places, le(size + 3 * AREA, 8), le(48 + length(list), 4), le(1, 4), le(48, 4), le(48 + length(list), 4),
+        chance("the id of the disk", 16), le(100, 4), le(method, 4), bytes_repeat(0, 8), list])
+    b := b + bytes_repeat(0, blocks * 16 - length(b))
+    b := b + le(AREA - length(b), 2) + le(2, 2) + le(bitlocker._crc32(b, 0, length(b)), 4) + entry(0, 5, sealed(master, chance("proof", 12), le(44, 4) + le(1, 4) + le(5, 4) + sha(b)))
+
+    alloc image := plain + bytes_repeat(0, all - size)
+    put(image, size + 3 * AREA, plain[:HEADER])
+    encrypt(k, image, 0)
+    alloc begin := plain[:HEADER]
+    encrypt(k, begin, size + 3 * AREA)
+    put(image, size + 3 * AREA, begin)
+    for a in areas { put(image, a, b + bytes_repeat(0, AREA - length(b))) }
+    alloc head := bytes_repeat(0, HEADER)
+    put(head, 0, to_bytes([0xEB, 0x58, 0x90]) + string_bytes(togo ? "MSWIN4.1" : "-FVE-FS-") + le(sector, 2) + to_bytes([4096 // sector, 0, 0]))
+    put(head, 510, to_bytes([0x55, 0xAA]))
+    if togo {
+        # Such a stick shows itself as one with FAT32 to versions of Windows that cannot open it.
+        put(head, 13, disk.joined([to_bytes([1]), le(32, 2), to_bytes([1]), bytes_repeat(0, 5), to_bytes([0xF8, 0, 0]), le(63, 2), le(255, 2), le(0, 4),
+            le(all // 512, 4), le(all // 512 // 128 + 1, 4), le(0, 4), le(2, 4), le(1, 2), le(6, 2)]))
+        put(head, 71, string_bytes("NO NAME    FAT32   "))
+    }
+    put(head, togo ? 424 : 160, to_bytes([0x3B, 0xD6, 0x67, 0x49, 0x29, 0x2E, 0xD8, 0x4A, 0x83, 0x99, 0xF6, 0xA3, 0x39, 0xE3, 0xD0, 0x01]) + places)
+    put(image, 0, head)
+    return {image: image, file: file}
+}
+
+proc write(path, b) {
+    alloc h := file_open(path, "wb")
+    file_write(h, b)
+    return file_close(h)
+}
+
+proc main(from, to, method, sector, words) {
+    alloc ways := []
+    alloc file := ""
+    for w in words {
+        alloc at := str_find(w, "=")
+        append(ways, at < 0 ? [w, ""] : [w[:at], w[at + 1:]])
+        if w[:5] == "file=" { file := w[5:] }
+    }
+    alloc made := make(file_read(file_open(from, "rb")), int(method), int(sector), ways)
+    write(to, made.image)
+    if file != "" { write(file, made.file) }
+    return none
+}
+
+if length(args) > 4 { main(args[1], args[2], args[3], args[4], args[5:]) }

@@ -1,0 +1,281 @@
+;;;omg
+
+# tools/os/foreign/lvm.omg
+#
+# LVM, which the installers of many Linux systems put between a partition and the files: a
+# partition is a "physical volume", and "logical volumes" with names, like "root" and "home", are
+# made of pieces of it. Where these are is written in a text at the beginning.
+#
+#     alloc g := lvm.open(d)      # {name, volumes: [{name, disk, why}], notes}
+#
+# `disk` is a disk.Disk, or none, and then `why` says why it cannot be read. Only volumes that are
+# on this one partition and nowhere else are read, and no snapshots, thin pools, caches or RAID.
+#
+# From the sources of LVM2, lib/format_text and lib/label.
+
+import "disk.omg" as disk
+
+alloc u32 := disk.u32
+alloc u64 := disk.u64
+alloc damaged := disk.damaged
+alloc SECTOR := 512
+alloc LONGEST := 16 * 1_048_576         # bytes of the text
+alloc DEEPEST := 16
+alloc WHAT := "what LVM has written about this disk"
+
+proc _place(d) {
+    if d.size < 65536 { return none }
+    alloc b := d.read(0, 4 * SECTOR)
+    for i in 0..4 {
+        alloc at := i * SECTOR
+        if b[at:at + 8] == string_bytes("LABELONE") and b[at + 24:at + 32] == string_bytes("LVM2 001") { return at }
+    }
+    return none
+}
+
+proc is_at(d) { return _place(d) != none }
+
+proc _table() {
+    alloc out := []
+    for n in 0..256 {
+        for _ in 0..8 { n := n & 1 == 1 ? (n >> 1) ^ 0xEDB88320 : n >> 1 }
+        append(out, n)
+    }
+    return out
+}
+alloc _TABLE := _table()
+
+# A CRC-32 with a beginning of their own.
+proc crc(b, from, to) {
+    alloc c := 0xF597A6CF
+    for i in from..to { c := (c >> 8) ^ _TABLE[(c ^ b[i]) & 255] }
+    return c
+}
+
+# The places of the lists of what is where: pairs of numbers, up to one that is 0.
+proc _areas(b, at) {
+    alloc out := []
+    loop at + 16 <= SECTOR and u64(b, at) != 0 {
+        append(out, [u64(b, at), u64(b, at + 8)])
+        at += 16
+    }
+    return [out, at + 16]
+}
+
+proc open(d) {
+    alloc b := d.read(_place(d), SECTOR)
+    if crc(b, 20, SECTOR) != u32(b, 16) { damaged(WHAT) }
+    alloc at := u32(b, 20)
+    if at < 32 or at > SECTOR - 72 { damaged(WHAT) }
+    alloc id := bytes_to_string(b[at:at + 32])
+    alloc [data, next] := _areas(b, at + 40)
+    alloc [places, end] := _areas(b, next)
+    if length(places) == 0 { panic("not supported: what belongs to this disk is written on another disk") }
+    alloc wrong := none
+    for place in places {
+        alloc text := ""
+        try { text := _text(d, place) } except e {
+            wrong := e
+            continue
+        }
+        if text == "" { return {name: "", volumes: [], notes: ["LVM has no volumes on this disk."]} }
+        return _group(d, id, parse(text))
+    }
+    panic(wrong)
+    return none
+}
+
+# One of the copies, or "" when nothing has been written there yet. It is in a ring: at the
+# end it goes on behind the first 512 bytes, which say where it is.
+proc _text(d, place) {
+    alloc [start, size] := place
+    alloc h := d.read(start, SECTOR)
+    if crc(h, 4, SECTOR) != u32(h, 0) or h[4:20] != string_bytes(" LVM2 x[5A%r0N*>") or u32(h, 20) != 1 or u64(h, 24) != start { damaged(WHAT) }
+    alloc [from, n] := [u64(h, 40), u64(h, 48)]
+    if from == 0 or u32(h, 60) & 1 != 0 { return "" }
+    size := u64(h, 32)
+    if from < SECTOR or from >= size or n < 1 or n > LONGEST or n > size - SECTOR { damaged(WHAT) }
+    alloc first := from + n > size ? size - from : n
+    alloc b := d.read(start + from, first)
+    if first < n { b := b + d.read(start + SECTOR, n - first) }
+    if crc(b, 0, n) != u32(h, 56) { damaged(WHAT) }
+    alloc end := 0
+    loop end < n and b[end] != 0 { end += 1 }
+    try { return bytes_to_string(b[:end]) } except e { damaged(WHAT) }
+}
+
+# --- the text ------------------------------------------------------------------------------
+#
+#     name { key = value ... name { ... } }        a value is a number, "text", or [value, ...]
+
+alloc SPACE := " \t\r\n"
+
+proc parse(text) {
+    alloc p := {text: string_bytes(text), at: 0}
+    alloc out := _inside(p, 0)
+    if p.at < length(p.text) { damaged(WHAT) }
+    return out
+}
+
+proc _skip(p) {
+    alloc [b, n] := [p.text, length(p.text)]
+    loop p.at < n {
+        alloc c := b[p.at]
+        if c == 35 {                                    # "#": the rest of the line
+            loop p.at < n and b[p.at] != 10 { p.at += 1 }
+        } elif c == 32 or c >= 9 and c <= 13 { p.at += 1 } else { return c }
+    }
+    return -1
+}
+
+# Names and numbers.
+proc _word(p) {
+    alloc [b, from] := [p.text, p.at]
+    loop p.at < length(b) {
+        alloc c := b[p.at]
+        if not (c >= 48 and c <= 57 or c >= 65 and c <= 90 or c >= 97 and c <= 122 or c == 95 or c == 45 or c == 46 or c == 43) { break }
+        p.at += 1
+    }
+    if p.at == from { damaged(WHAT) }
+    return bytes_to_string(b[from:p.at])
+}
+
+proc _inside(p, deep) {
+    if deep > DEEPEST { damaged(WHAT) }
+    alloc out := {}
+    loop true {
+        alloc c := _skip(p)
+        if c == -1 or c == 125 { return out }           # "}"
+        alloc name := _word(p)
+        c := _skip(p)
+        p.at += 1
+        if c == 123 {                                   # "{"
+            out[name] := _inside(p, deep + 1)
+            if _skip(p) != 125 { damaged(WHAT) }
+            p.at += 1
+        } elif c == 61 { out[name] := _value(p, deep + 1) } else { damaged(WHAT) }
+    }
+}
+
+proc _value(p, deep) {
+    if deep > DEEPEST { damaged(WHAT) }
+    alloc c := _skip(p)
+    alloc b := p.text
+    if c == 34 {
+        alloc out := []
+        p.at += 1
+        loop p.at < length(b) and b[p.at] != 34 {
+            if b[p.at] == 92 { p.at += 1 }              # "\\"
+            if p.at < length(b) { append(out, b[p.at]) }
+            p.at += 1
+        }
+        if p.at >= length(b) { damaged(WHAT) }
+        p.at += 1
+        return bytes_to_string(to_bytes(out))
+    }
+    if c == 91 {
+        alloc out := []
+        p.at += 1
+        loop _skip(p) != 93 {
+            append(out, _value(p, deep + 1))
+            if _skip(p) == 44 { p.at += 1 } elif _skip(p) != 93 { damaged(WHAT) }
+        }
+        p.at += 1
+        return out
+    }
+    alloc word := _word(p)
+    if length(word) > 18 { damaged(WHAT) }
+    for d in word { if str_find("0123456789", d) < 0 { return word } }
+    return int(word)
+}
+
+# --- what it says ---------------------------------------------------------------------------
+
+alloc INT := 2
+alloc STRING := 4
+alloc LIST := 5
+alloc DICT := 6
+
+proc _has(v, name, kind) {
+    if type_of(v) != DICT or not (name in v) or type_of(v[name]) != kind or kind == INT and v[name] < 0 { damaged(WHAT) }
+    return v[name]
+}
+
+proc _group(d, id, text) {
+    # The group is the only thing with something inside.
+    alloc names := [k for k, v in text if type_of(v) == DICT]
+    if length(names) != 1 { damaged(WHAT) }
+    alloc g := text[names[0]]
+    alloc extent := _has(g, "extent_size", INT) * SECTOR
+    if extent < SECTOR or extent > 1 << 40 { damaged(WHAT) }
+    # This partition has a name in there, "pv0". Its id is written with lines in between.
+    alloc me := ""
+    alloc first := 0
+    alloc all := _has(g, "physical_volumes", DICT)
+    for name, pv in all {
+        if _plain(_has(pv, "id", STRING)) != id { continue }
+        me := name
+        first := _has(pv, "pe_start", INT) * SECTOR
+    }
+    if me == "" { damaged(WHAT) }
+    alloc out := []
+    if "logical_volumes" in g {
+        for name, lv in _has(g, "logical_volumes", DICT) {
+            # Those that belong to others, and are no volumes for people.
+            if not ("VISIBLE" in _has(lv, "status", LIST)) { continue }
+            if name in [".", ".."] { damaged(WHAT) }
+            alloc one := {name: name, disk: none, why: ""}
+            try { one.disk := _volume(d, lv, me, first, extent) } except e { one.why := disk.reason(e) }
+            append(out, one)
+        }
+    }
+    return {name: names[0], volumes: out, notes: []}
+}
+
+proc _plain(id) {
+    alloc out := ""
+    for c in id { if c != "-" { out += c } }
+    return out
+}
+
+alloc MOST_PIECES := 100_000
+
+# A volume, as a disk of its own.
+proc _volume(d, lv, me, first, extent) {
+    alloc pieces := []                  # [from, to, where], in bytes, one behind the other
+    alloc size := 0
+    alloc count := _has(lv, "segment_count", INT)
+    if count < 1 or count > MOST_PIECES { damaged(WHAT) }
+    for i in 1..=count {
+        alloc s := _has(lv, f"segment{i}", DICT)
+        alloc type := _has(s, "type", STRING)
+        if type != "striped" and type != "linear" { panic(f"not supported: a volume of LVM of the kind {type}") }
+        alloc n := _has(s, "extent_count", INT) * extent
+        if _has(s, "start_extent", INT) * extent != size or n < 1 { damaged(WHAT) }
+        # "Striped" with one stripe is what lies in one place.
+        alloc on := _has(s, "stripes", LIST)
+        if _has(s, "stripe_count", INT) != 1 or length(on) != 2 or on[0] != me { panic("not supported: a part of this volume of LVM is on another disk") }
+        if type_of(on[1]) != INT { damaged(WHAT) }
+        alloc where := first + on[1] * extent
+        if where + n > d.size { damaged(WHAT) }
+        append(pieces, [size, size + n, where])
+        size += n
+    }
+    return disk.Disk(proc(at, n) {
+        alloc parts := []
+        alloc [low, high] := [0, length(pieces) - 1]
+        loop low < high {
+            alloc mid := (low + high + 1) // 2
+            if pieces[mid][0] <= at { low := mid } else { high := mid - 1 }
+        }
+        loop n > 0 {
+            alloc [from, to, where] := pieces[low]
+            alloc more := to - at < n ? to - at : n
+            append(parts, d.raw(where + at - from, more))
+            at += more
+            n -= more
+            low += 1
+        }
+        return disk.joined(parts)
+    }, size)
+}

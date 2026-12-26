@@ -1,0 +1,658 @@
+;;;omg
+
+# tools/os/foreign/btrfs.omg
+#
+# btrfs, as Linux writes it. The rest of what a filesystem has to have here is said in ext4.omg.
+#
+# Everything on it is an item in one of its trees, under a key of three numbers: whose it is (the
+# number of a file), what it is, and one more, such as where in the file it belongs. The
+# items are in the leaves, in the order of their keys. A place on it is a number in a space of
+# its own, and the tree of the "chunks" says where on the disk each part of that is, which can
+# be in two places. All that is read is compared with a sum that is somewhere else, and
+# when it is wrong, the other place is read.
+#
+# There can be many trees of files, called subvolumes, and each is a directory somewhere in
+# another one. Fedora and openSUSE have what is "/" and what is "/home" there in two of them.
+# What is shown here is the one that has all others in it, even if somebody has told Linux to
+# take another one.
+#
+# After a crash all is as it was at most half a minute before, without a journal. Only what a
+# program had wanted to be safe since then (fsync) is in a tree of its own. That is not
+# read, and the person gets told so.
+#
+# What the numbers mean: the documentation of btrfs, "On-disk format".
+
+import "std/list" as lists
+import "disk.omg" as disk
+import "../../lib/blake2b.omg" as blake2b
+import "../../lib/inflate.omg" as inflate
+import "../../lib/lzo.omg" as lzo
+import "../../lib/sha256.omg" as sha256
+import "../../lib/xxh64.omg" as xxh64
+import "../../lib/zstd.omg" as zstd
+
+alloc u16 := disk.u16
+alloc u32 := disk.u32
+alloc u64 := disk.u64
+alloc damaged := disk.damaged
+
+alloc FIRST := 65536                    # where the first block with the numbers of the whole is
+alloc FIRST_SIZE := 4096
+alloc MAGIC := "_BHRfS_M"
+alloc HEAD := 101                       # bytes at the beginning of a node
+
+# Those, and: several generations of references to extents, another subvolume for Linux to take, files
+# and trees in the same chunks, LZO, Zstandard, large nodes, long lists of names, stripes with
+# parity, small items for trees, no items for holes, another identifier in the nodes, three and
+# four copies, and simple quotas.
+alloc IN_KNOWN := 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800 | 0x10000
+alloc IN_OTHER_ID := 0x400
+# A copy of the trees without the files, and changes to the whole of it that did not end.
+alloc IS_DUMP := 0x2_0000_0000 | 0x4_0000_0000
+alloc IS_CHANGING := 0x8_0000_0000 | 0x10_0000_0000 | 0x40_0000_0000 | 0x80_0000_0000 | 0x100_0000_0000
+
+alloc SUM_SIZES := [4, 8, 32, 32]       # CRC-32C, xxHash, SHA-256, BLAKE2b
+
+# What an item is.
+alloc INODE := 1
+alloc NAME := 96
+alloc EXTENT := 108
+alloc SUMS := 128
+alloc ROOT := 132
+alloc ROOT_REF := 156
+alloc CHUNK := 228
+
+alloc FILES := 5                        # the tree that has all others in it
+alloc SUM_TREE := 7
+alloc OF_SUMS := -10                    # whose the sums are
+alloc TOP := 256                        # the number of the topmost directory in each of them
+alloc LAST := 0x7FFF_FFFF_FFFF_FFFF
+alloc SIGN := 1 << 63
+
+alloc STRIPED := 0x8 | 0x40 | 0x80 | 0x100       # RAID0, 10, 5, 6
+alloc NO_SUMS := 1                      # a flag of a file
+
+# Which tree a file is in is above its number there.
+alloc BITS := 40
+alloc MOST_TREES := 65000
+alloc EMPTY := 65535                    # directories where a subvolume was when somebody made a snapshot
+alloc MOST_PACKED := 1_048_576          # bytes that are packed together. Linux takes 128 KiB
+
+alloc KINDS := ["", "other", "other", "", "dir", "", "other", "", "file", "", "link", "", "other", "", "", ""]    # mode >> 12
+alloc TYPES := ["other", "file", "dir", "other", "other", "other", "other", "link", "other"]
+alloc SECOND := 1_000_000_000
+
+# Is there one?
+proc is_at(d) { return d.size >= FIRST + FIRST_SIZE and bytes_to_string(d.read(FIRST + 0x40, 8)) == MAGIC }
+proc open(d) { return Btrfs(d) }
+
+proc text_of(b) {
+    alloc n := 0
+    loop n < length(b) and b[n] != 0 { n += 1 }
+    return bytes_to_string(b[:n])
+}
+
+# Numbers in keys have no sign: -10 comes after all that are not below 0. With the first bit
+# turned around they are in the right order.
+proc _place(b, at) { return ((u32(b, at + 4) ^ 0x8000_0000) << 32) | u32(b, at) }
+proc _key(nr, what, more) { return [nr ^ SIGN, what, more ^ SIGN] }
+proc _key_at(b, at) { return [_place(b, at), b[at + 8], _place(b, at + 9)] }
+
+# Below 0 when the key in b is before `key`, 0 when it is the same.
+proc _compare(b, at, key) {
+    alloc n := _place(b, at)
+    if n != key[0] { return n < key[0] ? -1 : 1 }
+    if b[at + 8] != key[1] { return b[at + 8] < key[1] ? -1 : 1 }
+    n := _place(b, at + 9)
+    return n == key[2] ? 0 : (n < key[2] ? -1 : 1)
+}
+
+# ns since 1970. In 64 bits they last from 1677 to 2262.
+proc _time(b, at) {
+    alloc t := (disk.s32(b, at + 4) << 32) | u32(b, at)
+    if t > 9_200_000_000 { return 9_200_000_000 * SECOND }
+    if t < -9_200_000_000 { return -9_200_000_000 * SECOND }
+    alloc part := u32(b, at + 8)
+    return t * SECOND + (part < SECOND ? part : 0)
+}
+
+class Btrfs {
+    alloc root := TOP
+    alloc kind := "btrfs"
+
+    proc init(d) {
+        self.d := d
+        self.notes := []
+        self.nodes := disk.Memory(256)
+        self.files := disk.Memory(1024)
+        self.dirs := disk.Names(disk.KEPT_NAMES)
+        self.unpacked := disk.Memory(16)
+        self.empty := []                # what is known about each of the empty directories
+        self.empty_of := {}
+        alloc sb := d.read(FIRST, FIRST_SIZE)
+        if sb[0x40:0x48] != string_bytes(MAGIC) { panic("this is no btrfs") }
+        self.sum_kind := u16(sb, 0xC4)
+        if self.sum_kind >= length(SUM_SIZES) { panic("not supported: this btrfs has sums of a kind that is not known here") }
+        self.sum_size := SUM_SIZES[self.sum_kind]
+        if self._sum(sb, 0x20, FIRST_SIZE - 0x20) != sb[:self.sum_size] { damaged("its first block") }
+        alloc has := u64(sb, 0xBC)
+        if has & ~IN_KNOWN != 0 { panic(f"not supported: this btrfs has something new in it that is not known here (0x{hex(has & ~IN_KNOWN)})") }
+        alloc flags := u64(sb, 0x38)
+        if flags & IS_DUMP != 0 { panic("not supported: this is the image of a btrfs without its files") }
+        if flags & IS_CHANGING != 0 { panic("not supported: btrfstune had begun to change this btrfs, and has not finished") }
+        self.sector := u32(sb, 0x90)
+        self.node := u32(sb, 0x94)
+        for n in [self.sector, self.node] {
+            if n < 4096 or n > 65536 or n & (n - 1) != 0 { damaged("the size of a block") }
+        }
+        if self.node < self.sector { damaged("the size of a node") }
+        self.id := has & IN_OTHER_ID != 0 ? sb[0x23B:0x24B] : sb[0x20:0x30]
+        self.label := text_of(sb[0x12B:0x22B])
+        self.size := u64(sb, 0x70)
+        alloc used := u64(sb, 0x78)
+        self.free := used > self.size ? 0 : self.size - used
+        self.device := u64(sb, 0xC9)
+        if u64(sb, 0xD1) > d.size { damaged("it is larger than the disk") }
+        alloc disks := u64(sb, 0x88)
+        if disks > 1 { append(self.notes, f"This is one of {disks} disks of a btrfs. What is only on the others cannot be read.") }
+        if u64(sb, 0x60) != 0 { append(self.notes, "Linux was not shut down. What programs have saved in the last half minute before that may be missing here.") }
+        self._find_chunks(sb)
+        self.trees := {at: u64(sb, 0x50), level: sb[0xC6], made: u64(sb, 0x48)}
+        self.volumes := []              # {nr, tree}: the trees with files that were met
+        self.volume_of := {}
+        self._volume(FILES)
+        self.sums := none
+        self._tree(0)
+    }
+
+    # --- where things are ---
+
+    # What Linux writes down in the first block is enough to read the tree of all of them.
+    proc _find_chunks(sb) {
+        self.chunks := []
+        alloc size := u32(sb, 0xA0)
+        if size > 2048 { damaged("the list of its chunks") }
+        alloc at := 0x32B
+        alloc end := at + size
+        alloc found := []
+        loop at < end {
+            if at + 17 + 80 > end or sb[at + 8] != CHUNK { damaged("the list of its chunks") }
+            alloc n := 48 + 32 * u16(sb, at + 17 + 44)
+            if at + 17 + n > end { damaged("the list of its chunks") }
+            append(found, self._chunk(u64(sb, at + 9), sb, at + 17, n))
+            at += 17 + n
+        }
+        # They do not have to be in order there.
+        self.chunks := lists.sort_by(found, proc(a, b) { return a.first - b.first })
+        found := []
+        self.each({at: u64(sb, 0x58), level: sb[0xC7], made: u64(sb, 0xA4)}, 0, 0, 0, proc(nr, what, more, b, at, size) {
+            if what == CHUNK {
+                alloc c := self._chunk(more, b, at, size)
+                if length(found) > 0 and found[-1].first + found[-1].size > c.first { damaged("the list of its chunks") }
+                append(found, c)
+            }
+            return true
+        })
+        self.chunks := found
+    }
+
+    # {first, size, at: where it is on this disk, none or several times}
+    proc _chunk(first, b, at, size) {
+        alloc long := u64(b, at)
+        alloc type := u64(b, at + 24)
+        alloc n := u16(b, at + 44)
+        if long == 0 or first > LAST - long or n == 0 or size != 48 + 32 * n { damaged("one of its chunks") }
+        alloc found := []
+        for i in 0..n {
+            alloc e := at + 48 + 32 * i
+            if u64(b, e) != self.device { continue }
+            alloc there := u64(b, e + 8)
+            if type & STRIPED == 0 or n == 1 {
+                if there > self.d.size or long > self.d.size - there { damaged("one of its chunks lies behind the end of the disk") }
+                append(found, there)
+            }
+        }
+        return {first: first, size: long, at: found}
+    }
+
+    # The places on the disk of n bytes that lie together.
+    proc _places(at, n) {
+        alloc [low, high] := [0, length(self.chunks)]
+        loop low < high {
+            alloc mid := (low + high) // 2
+            if self.chunks[mid].first <= at { low := mid + 1 } else { high := mid }
+        }
+        if low == 0 { damaged("something is nowhere on the disk") }
+        alloc c := self.chunks[low - 1]
+        if at - c.first >= c.size or n > c.size - (at - c.first) { damaged("something is nowhere on the disk") }
+        if length(c.at) == 0 { panic("not supported: this is on another disk of this btrfs, or on several of them") }
+        return [there + at - c.first for there in c.at]
+    }
+
+    proc _sum(b, at, n) {
+        if self.sum_kind == 0 {
+            alloc c := disk.crc32c(0xFFFF_FFFF, b, at, n) ^ 0xFFFF_FFFF
+            return to_bytes([c & 255, (c >> 8) & 255, (c >> 16) & 255, c >> 24])
+        }
+        if self.sum_kind == 1 {
+            alloc s := xxh64.Sum()
+            s.add(b, at, at + n)
+            alloc [high, low] := s.whole()
+            return to_bytes([([low, high][i // 4] >> (8 * (i % 4))) & 255 for i in 0..8])
+        }
+        if self.sum_kind == 2 {
+            alloc s := sha256.Sum()
+            s.add(b, at, at + n)
+            return s.end()
+        }
+        return blake2b.hash(b[at:at + n], 32)
+    }
+
+    # --- trees: {at, level, made} ---
+
+    # A node: {b, count}. `made` is which change of the disk it has to be from: an older one there
+    # means that a write was lost.
+    proc _node(at, level, made) {
+        alloc known := self.nodes.get(at)
+        if known == none {
+            alloc why := none
+            for there in self._places(at, self.node) {
+                alloc b := none
+                try { b := self.d.read(there, self.node) } except e {
+                    why := disk.reason(e)
+                    continue
+                }
+                if self._sum(b, 0x20, self.node - 0x20) != b[:self.sum_size] or u64(b, 0x30) != at or u64(b, 0x50) != made { continue }
+                known := {b: b, count: self._count(b), level: b[0x64], made: made}
+                break
+            }
+            if known == none and why != none { panic(why) }
+            if known == none { damaged("a part of one of its trees") }
+            self.nodes.put(at, known)
+        }
+        if known.level != level or known.made != made { damaged("a part of one of its trees") }
+        return known
+    }
+
+    # How much is in a node, which has to be in order and to lie in it.
+    proc _count(b) {
+        alloc count := u32(b, 0x60)
+        alloc leaf := b[0x64] == 0
+        alloc each := leaf ? 25 : 33
+        if b[0x20:0x30] != self.id or b[0x64] > 7 or HEAD + count * each > length(b) { damaged("a part of one of its trees") }
+        alloc before := none
+        for i in 0..count {
+            alloc e := HEAD + i * each
+            alloc key := _key_at(b, e)
+            if before != none and _compare(b, e, before) <= 0 { damaged("a part of one of its trees") }
+            before := key
+            if leaf and u32(b, e + 17) + u32(b, e + 21) > length(b) - HEAD { damaged("a part of one of its trees") }
+        }
+        return count
+    }
+
+    # How many keys in a node are before `key`, or the same if `same`.
+    proc _before(node, key, same) {
+        alloc each := node.level == 0 ? 25 : 33
+        alloc [low, high] := [0, node.count]
+        loop low < high {
+            alloc mid := (low + high) // 2
+            alloc c := _compare(node.b, HEAD + mid * each, key)
+            if c < 0 or same and c == 0 { low := mid + 1 } else { high := mid }
+        }
+        return low
+    }
+
+    # The part of a tree that begins with the key `first` and ends before `end`. With none for
+    # both it is the whole one. Since that is true for all of them, nobody can be led around
+    # in circles, or twice to the same part.
+    proc _part(at, level, made, first, end) {
+        alloc node := self._node(at, level, made)
+        alloc each := level == 0 ? 25 : 33
+        if first != none and (node.count == 0 or _compare(node.b, HEAD, first) != 0) { damaged("a part of one of its trees") }
+        if end != none and node.count > 0 and _compare(node.b, HEAD + (node.count - 1) * each, end) >= 0 { damaged("a part of one of its trees") }
+        return node
+    }
+
+    # Calls take(nr, what, more, b, at, size) for the items from a key on, until it says false.
+    # The item is in b[at:at + size].
+    proc each(tree, nr, what, more, take) { return self._each(tree.at, tree.level, tree.made, none, none, _key(nr, what, more), take) }
+
+    proc _each(at, level, made, first, end, key, take) {
+        alloc node := self._part(at, level, made, first, end)
+        alloc b := node.b
+        alloc from := self._before(node, key, level > 0)
+        if level == 0 {
+            for i in from..node.count {
+                alloc e := HEAD + i * 25
+                if not take(_place(b, e) ^ SIGN, b[e + 8], _place(b, e + 9) ^ SIGN, b, HEAD + u32(b, e + 17), u32(b, e + 21)) { return false }
+            }
+            return true
+        }
+        for i in (from > 0 ? from - 1 : 0)..node.count {
+            alloc e := HEAD + i * 33
+            alloc next := i + 1 < node.count ? _key_at(b, e + 33) : end
+            if not self._each(u64(b, e + 17), level - 1, u64(b, e + 25), _key_at(b, e), next, key, take) { return false }
+        }
+        return true
+    }
+
+    # The last item that is not behind a key: [nr, what, more, b, at, size], or none.
+    proc last(tree, nr, what, more) {
+        alloc key := _key(nr, what, more)
+        alloc [at, level, made, first, end] := [tree.at, tree.level, tree.made, none, none]
+        loop true {
+            alloc node := self._part(at, level, made, first, end)
+            alloc b := node.b
+            alloc i := self._before(node, key, true) - 1
+            if i < 0 { return none }
+            if level == 0 {
+                alloc e := HEAD + i * 25
+                return [_place(b, e) ^ SIGN, b[e + 8], _place(b, e + 9) ^ SIGN, b, HEAD + u32(b, e + 17), u32(b, e + 21)]
+            }
+            alloc e := HEAD + i * 33
+            if i + 1 < node.count { end := _key_at(b, e + 33) }
+            [at, level, made, first] := [u64(b, e + 17), level - 1, u64(b, e + 25), _key_at(b, e)]
+        }
+    }
+
+    # The item with exactly this key: [b, at, size], or none.
+    proc item(tree, nr, what, more) {
+        alloc i := self.last(tree, nr, what, more)
+        return i != none and i[0] == nr and i[1] == what and i[2] == more ? i[3:] : none
+    }
+
+    # --- subvolumes ---
+
+    # Where in self.volumes the tree `nr` is.
+    proc _volume(nr) {
+        if nr in self.volume_of { return self.volume_of[nr] }
+        if length(self.volumes) >= MOST_TREES { panic("not supported: too many subvolumes") }
+        self.volume_of[nr] := length(self.volumes)
+        append(self.volumes, {nr: nr, tree: none})
+        return length(self.volumes) - 1
+    }
+
+    proc _root_of(nr) {
+        # A snapshot has the number of a change of the disk behind it.
+        alloc i := self.last(self.trees, nr, ROOT, LAST)
+        if i == none or i[0] != nr or i[1] != ROOT or i[5] < 239 { damaged(f"there is no tree {nr}") }
+        alloc [b, at] := i[3:5]
+        return {at: u64(b, at + 176), level: b[at + 238], made: u64(b, at + 160)}
+    }
+
+    proc _tree(which) {
+        if which >= length(self.volumes) { damaged("the number of a file") }
+        alloc v := self.volumes[which]
+        if v.tree == none { v.tree := self._root_of(v.nr) }
+        return v.tree
+    }
+
+    proc _number(which, nr) {
+        if nr <= 0 or nr >> BITS != 0 { damaged("the number of a file") }
+        return (which << BITS) | nr
+    }
+
+    # The number of a directory that is the top of another tree. Who makes a snapshot gets a
+    # copy of the names, too, but subvolumes stay where they are. Such a directory is empty.
+    proc _other(which, dir, nr, name) {
+        alloc i := self.item(self.trees, self.volumes[which].nr, ROOT_REF, nr)
+        if i != none {
+            alloc [b, at, size] := i
+            if size >= 18 and u64(b, at) == dir and b[at + 18:at + size] == string_bytes(name) { return self._number(self._volume(nr), TOP) }
+        }
+        alloc key := f"{which}/{dir}/{name}"
+        if not (key in self.empty_of) {
+            if length(self.empty) >= disk.MOST_NAMES { disk.too_many() }
+            append(self.empty, self._number(which, dir))
+            self.empty_of[key] := (EMPTY << BITS) | length(self.empty)
+        }
+        return self.empty_of[key]
+    }
+
+    # --- files ---
+
+    proc inode(nr) {
+        alloc known := self.files.get(nr)
+        if known != none { return known }
+        alloc which := nr >> BITS
+        alloc there := nr & ((1 << BITS) - 1)
+        if which == EMPTY {
+            if there < 1 or there > length(self.empty) { damaged("the number of a file") }
+            return self.files.put(nr, {**self.inode(self.empty[there - 1]), nr: nr, mode: 0o755, size: 0, blocks: 0, links: 1})
+        }
+        alloc tree := self._tree(which)
+        alloc i := self.item(tree, there, INODE, 0)
+        if i == none or i[2] < 160 { damaged(f"there is no file {there}") }
+        alloc [b, at, long] := i
+        alloc mode := u32(b, at + 52)
+        alloc kind := KINDS[(mode >> 12) & 15]
+        if kind == "" { damaged(f"the kind of file {there}") }
+        alloc rdev := u32(b, at + 56)
+        alloc minor := rdev & 0xF_FFFF
+        return self.files.put(nr, {
+            nr: nr, tree: tree, there: there, kind: kind, mode: mode & 0xFFF, size: u64(b, at + 16), flags: u64(b, at + 64),
+            uid: u32(b, at + 44), gid: u32(b, at + 48), links: u32(b, at + 40), type: mode & 0xF000,
+            # Written here as Linux has it inside: the lower 20 bits are the minor number.
+            rdev: kind == "other" ? (minor & 0xFF) | ((rdev >> 20) << 8) | ((minor & ~0xFF) << 12) : 0,
+            blocks: (u64(b, at + 24) + self.sector - 1) // self.sector * (self.sector // 512),
+            atime: _time(b, at + 112), ctime: _time(b, at + 124), mtime: _time(b, at + 136)
+        })
+    }
+
+    proc info(nr) { return self.inode(nr) }
+
+    proc list(nr) {
+        alloc node := self.inode(nr)
+        if node.kind != "dir" { panic("this is no directory") }
+        alloc out := []
+        alloc which := nr >> BITS
+        if which == EMPTY { return out }
+        self.each(node.tree, node.there, NAME, 0, proc(whose, what, more, b, at, size) {
+            if whose != node.there or what != NAME { return false }
+            alloc n := size < 30 ? 0 : u16(b, at + 27)
+            if n == 0 or 30 + n + u16(b, at + 25) > size { damaged("the names in a directory") }
+            alloc name := bytes_to_string(b[at + 30:at + 30 + n])
+            if name == "." or name == ".." or str_find(name, "/") >= 0 or str_find(name, chr(0)) >= 0 { damaged("a name in a directory") }
+            alloc child := u64(b, at)
+            if b[at + 8] == ROOT { child := self._other(which, node.there, child, name) } elif b[at + 8] == INODE { child := self._number(which, child) } else {
+                damaged("the names in a directory")
+            }
+            append(out, [name, child, b[at + 29] < length(TYPES) ? TYPES[b[at + 29]] : "other"])
+            if length(out) > disk.MOST_NAMES { disk.too_many() }
+            return true
+        })
+        return out
+    }
+
+    proc look(nr, name) {
+        alloc names := self.dirs.get(nr)
+        if names == none {
+            names := {}
+            for [n, child, kind] in self.list(nr) { names[n] := child }
+            self.dirs.put(nr, names)
+        }
+        return name in names ? names[name] : none
+    }
+
+    proc read(nr, at, n) {
+        alloc node := self.inode(nr)
+        if node.kind != "file" { panic("this is no file") }
+        return self._read(node, at, n)
+    }
+
+    proc target(nr) {
+        alloc node := self.inode(nr)
+        if node.kind != "link" { panic("this is no link") }
+        if node.size > 4096 { damaged(f"the link {node.there}") }
+        return self._read(node, 0, node.size)
+    }
+
+    proc _read(node, at, n) {
+        if at >= node.size or n <= 0 { return to_bytes([]) }
+        if n > node.size - at { n := node.size - at }
+        alloc out := bytes_repeat(0, n)
+        alloc from := at
+        alloc end := at + n
+        loop at < end {
+            alloc x := self._extent(node, at)
+            alloc some := (x.end < end ? x.end : end) - at
+            alloc b := self._bytes(node, x, at - x.first, some)
+            # What nobody wrote is zeros.
+            if b != none { bytes_copy(b, 0, out, at - from, length(b)) }
+            at += some
+        }
+        return out
+    }
+
+    # The part of a file that has the byte `at`: {first, end, what}. `what` is none for a hole.
+    proc _extent(node, at) {
+        alloc i := self.last(node.tree, node.there, EXTENT, at)
+        if i != none and i[0] == node.there and i[1] == EXTENT {
+            alloc x := self._extent_in(node, i)
+            if at < x.end { return x }
+        }
+        # A hole, until the next one begins.
+        alloc st := {end: node.size}
+        self.each(node.tree, node.there, EXTENT, at, proc(whose, what, more, b, p, size) {
+            if whose == node.there and what == EXTENT and more < st.end { st.end := more }
+            return false
+        })
+        if st.end <= at { damaged(f"where file {node.there} is") }
+        return {first: at, end: st.end, what: none}
+    }
+
+    # {packed, all: its bytes when it is unpacked}, and for one that is in the tree itself `b`, for
+    # one somewhere else {at, size} there and `skip`, what is before our part of it.
+    proc _extent_in(node, i) {
+        alloc [whose, kind, first, b, at, size] := i
+        alloc wrong := proc() { return damaged(f"where file {node.there} is") }
+        if first < 0 or size < 21 { wrong() }
+        alloc all := u64(b, at + 8)
+        alloc packed := b[at + 16]
+        if packed > 3 or b[at + 17] != 0 or u16(b, at + 18) != 0 { panic("not supported: a file is packed in a way that is not known here") }
+        if packed != 0 and all > MOST_PACKED { wrong() }
+        if b[at + 20] == 0 {
+            if first != 0 or all > self.node or packed == 0 and all != size - 21 { wrong() }
+            return {first: 0, end: (all + self.sector - 1) // self.sector * self.sector, what: {packed: packed, all: all, b: b[at + 21:at + size]}}
+        }
+        if size < 53 or b[at + 20] > 2 { wrong() }
+        alloc [there, long, skip, n] := [u64(b, at + 21), u64(b, at + 29), u64(b, at + 37), u64(b, at + 45)]
+        alloc most := packed == 0 ? long : all
+        if n == 0 or n > LAST - first or there % self.sector != 0 or long % self.sector != 0 or skip % self.sector != 0 or first % self.sector != 0 { wrong() }
+        # Room that was reserved has nothing in it yet.
+        if there == 0 or b[at + 20] == 2 { return {first: first, end: first + n, what: none} }
+        if skip > most or n > most - skip or packed != 0 and long > MOST_PACKED { wrong() }
+        return {first: first, end: first + n, what: {packed: packed, all: all, at: there, size: long, skip: skip}}
+    }
+
+    # n bytes of such a part, or fewer when the others are zeros, or none.
+    proc _bytes(node, x, from, n) {
+        alloc w := x.what
+        if w == none { return none }
+        if "b" in w {
+            alloc b := w.packed == 0 ? w.b : self._unpack(w, w.b)
+            return b[from:from + n]
+        }
+        from += w.skip
+        if w.packed == 0 { return self._data(node, w.at + from, n) }
+        alloc b := self.unpacked.get(w.at)
+        if b == none or length(b) != w.all { b := self.unpacked.put(w.at, self._unpack(w, self._data(node, w.at, w.size))) }
+        return b[from:from + n]
+    }
+
+    proc _unpack(w, b) {
+        alloc out := bytes_repeat(0, w.all)
+        alloc st := {at: 0}
+        alloc take := proc(some, from, to) {
+            # Linux packs whole blocks. What is more than was said is of nobody.
+            if to - from > w.all - st.at { to := from + w.all - st.at }
+            bytes_copy(some, from, out, st.at, to - from)
+            st.at += to - from
+            return none
+        }
+        alloc fine := true
+        try {
+            if w.packed == 1 {
+                fine := length(b) > 2 and b[0] & 15 == 8 and inflate.stream(b, 2, proc() { return to_bytes([]) }, take) != false
+            } elif w.packed == 2 { self._unpack_lzo(b, out) } else { zstd.frame(b, take) }
+        } except e { fine := false }
+        if not fine { damaged("a file that is packed") }
+        return out
+    }
+
+    # The length of all, and then each block of the file by itself, with its length before it. That
+    # number is never in two blocks of the disk.
+    proc _unpack_lzo(b, out) {
+        alloc end := u32(b, 0)
+        if end < 8 or end > length(b) { panic("too short") }
+        alloc at := 4
+        alloc to := 0
+        loop at + 4 <= end and to < length(out) {
+            alloc n := u32(b, at)
+            at += 4
+            if n > end - at { panic("too short") }
+            alloc some := bytes_repeat(0, self.sector)
+            alloc got := lzo.unpack(b, at, at + n, some, 0)
+            if got > length(out) - to { got := length(out) - to }
+            bytes_copy(some, 0, out, to, got)
+            to += got
+            at += n
+            if self.sector - at % self.sector < 4 { at := (at // self.sector + 1) * self.sector }
+        }
+        return none
+    }
+
+    # --- bytes of files, and their sums ---
+
+    proc _data(node, at, n) {
+        alloc first := at // self.sector * self.sector
+        alloc all := (at + n + self.sector - 1) // self.sector * self.sector - first
+        alloc places := self._places(first, all)
+        alloc sums := node.flags & NO_SUMS == 0 ? self._sums(first, all) : none
+        alloc is_right := proc(b, at, i) { return sums == none or self._sum(b, at, self.sector) == sums[i * self.sum_size:(i + 1) * self.sum_size] }
+        alloc b := none
+        try { b := self.d.read(places[0], all) } except e { }
+        # If all of it cannot be read at once, or a block of it is wrong: block by block, from
+        # wherever it is.
+        alloc one_by_one := b == none
+        if one_by_one { b := bytes_repeat(0, all) }
+        for i in 0..all // self.sector {
+            if not one_by_one and is_right(b, i * self.sector, i) { continue }
+            alloc why := none
+            alloc found := false
+            for there in places {
+                try {
+                    alloc again := self.d.read(there + i * self.sector, self.sector)
+                    if not is_right(again, 0, i) { continue }
+                    bytes_copy(again, 0, b, i * self.sector, self.sector)
+                    found := true
+                    break
+                } except e { why := why ?? e }
+            }
+            if not found and why != none { panic(disk.reason(why)) }
+            if not found { damaged(f"file {node.there}: its sum is wrong") }
+        }
+        return all == n ? b : b[at - first:at - first + n]
+    }
+
+    # The sums of n bytes that lie together, one for each block.
+    proc _sums(at, n) {
+        if self.sums == none { self.sums := self._root_of(SUM_TREE) }
+        alloc out := bytes_repeat(0, n // self.sector * self.sum_size)
+        alloc to := 0
+        alloc end := at + n
+        loop at < end {
+            alloc i := self.last(self.sums, OF_SUMS, SUMS, at)
+            if i == none or i[0] != OF_SUMS or i[1] != SUMS { damaged("a file has no sums") }
+            alloc skip := (at - i[2]) // self.sector * self.sum_size
+            if skip >= i[5] or i[5] % self.sum_size != 0 { damaged("a file has no sums") }
+            alloc some := i[5] - skip
+            if some > length(out) - to { some := length(out) - to }
+            bytes_copy(i[3], i[4] + skip, out, to, some)
+            to += some
+            at += some // self.sum_size * self.sector
+        }
+        return out
+    }
+}

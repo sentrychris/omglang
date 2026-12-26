@@ -29,6 +29,15 @@ understood, not written.
 cloud or packed in a way that we do not know gives an error. It never gives
 zeros, which a copy would take for the contents.
 
+**An encrypted disk is opened by the program without rights as well.** Windows
+encrypts the disks of new computers by itself, and Ubuntu and Fedora offer it, so
+most disks that are worth reading are encrypted. The recovery key or the password
+comes from the person every time. It is not stored, because then whoever has the
+computer has the disk. It goes over pipes, never through arguments, which every
+user can read, and it is in nobody's log. Root's part passes it on and forgets it.
+The kernel knows nothing of this: what is behind the key is one more disk to the
+program that reads it.
+
 **A program can hang or die**, so nobody waits for it without a way out:
 whoever is killed stops waiting, after the program's end every question gives an
 error at once, and `umount -f` ends it all.
@@ -51,6 +60,9 @@ writes in its memory. We do not, and a program that wants to can do so itself.
   other filesystems exist.
 - **Copying files with a command, without mounting.** `omg-mount --get` does
   that. But then no program can open such a file.
+- **Encrypted disks of Linux in the kernel**, which can do that for our own. It
+  knows one cipher and one way to keep a key, those that we write. A disk of
+  another system would need all of them there, and LVM.
 - **Writing, too.** Microsoft has never described NTFS completely, and the
   people who write to it with other systems took many years. Files can go to
   Windows and Linux on a stick with exFAT, and both can read that.

@@ -1,6 +1,7 @@
 #!/bin/bash
-# Makes the disks in tests/foreign/disks with the real Linux and ntfs-3g, and writes down what
-# those say is on them. Only by hand, as root on Linux, with e2fsprogs, ntfs-3g and attr:
+# Makes the disks in tests/foreign/disks with the real Linux, ntfs-3g, exfat-fuse and mtools, and
+# writes down what those say is on them. Only by hand, as root on Linux, with e2fsprogs, ntfs-3g,
+# attr, dosfstools, mtools, exfatprogs, exfat-fuse, btrfs-progs and lvm2:
 #
 #   tests/foreign/make.sh [NAME...]
 #
@@ -99,6 +100,58 @@ crash() {
     mount -o loop "$W/repaired.img" "$D"
     finished "$name"
 }
+# btrfs_disk NAME SIZE NAMES mkfs.btrfs options. As Fedora has it, with what is packed in "home", and
+# with another subvolume for Linux to take if nobody says which.
+btrfs_disk() {
+    local name=$1 size=$2 names=$3
+    shift 3
+    truncate -s "$size" "$W/$name.img"
+    mkfs.btrfs -q -L "Linux files" "$@" "$W/$name.img"
+    mount -o loop "$W/$name.img" "$D"
+    # Everything twice. mkfs.btrfs can do that only on larger disks.
+    [ "$name" = btrfs ] || btrfs -q balance start -f -sconvert=dup -mconvert=dup -dconvert=dup "$D"
+    (
+        cd "$D"
+        for made in root home root/inner; do btrfs -q subvolume create $made; done
+        cd root
+        fill "$names"
+        fill_linux
+        mknod large b 259 70000
+        echo in > inner/file
+        btrfs subvolume set-default .
+        cd ../home
+        for how in zlib lzo zstd; do
+            mkdir $how
+            btrfs property set $how compression $how
+            (
+                cd $how
+                seq 15000 > numbers
+                seq 150 > small
+                { head -c 200000 /dev/zero; seq 3000; head -c 5000 /dev/urandom; } > mixed
+                sync -f .
+                printf x | dd of=mixed bs=1 seek=70001 conv=notrunc status=none
+                truncate -s 63457 numbers
+                echo more >> numbers
+            )
+        done
+        touch plain
+        chattr +C plain
+        seq 9000 >> plain
+        cp --reflink=always zlib/numbers "the same"
+        printf new | dd of="the same" bs=1 seek=50000 conv=notrunc status=none
+        for i in $(seq 40); do ln plain "one of many names for the same file, number $i"; done
+        cd ..
+        btrfs -q subvolume snapshot -r root home/before
+        echo late > root/late
+        rm root/a/short
+    )
+    umount "$D"
+    mount -o loop,ro,subvolid=5 "$W/$name.img" "$D"
+    finished "$name"
+    # Where a subvolume was is an empty directory in a snapshot. Linux says "now" for its time.
+    awk '$1 == "/home/before" { t = $7 } $1 == "/home/before/inner" { sub($7, t) } { print }' "$here/disks/$name.txt" > "$W/list"
+    cp "$W/list" "$here/disks/$name.txt"
+}
 # windows NAME SIZE NAMES mkfs.ntfs options
 windows() {
     local name=$1 size=$2 names=$3
@@ -123,15 +176,117 @@ windows() {
     finished "$name"
 }
 
+# What FAT and exFAT can have. The characters of the last name take two units of UTF-16 each.
+fill_fat() {
+    mkdir -p a/b/c "with space" many
+    echo hello > a/hello.txt
+    seq 6000 > a/numbers
+    printf tiny > tiny
+    printf 1 > CAPITALS.TXT
+    printf 2 > Both.Txt
+    printf 3 > small.TXT
+    printf 4 > two.dots.txt
+    printf 5 > "$(printf 'long%.0s' $(seq 50))"
+    printf 6 > 'größe 漢字'
+    : > empty
+    for i in $(seq 1 "$1"); do echo "$i" > "many/file number $i"; done
+    # Clusters that others have left are in no order.
+    for i in $(seq 20); do yes "hole $i" | head -c 5000 > "many/hole$i"; done
+    printf 7 > many/last
+}
+gaps() { for i in $(seq 1 2 20); do echo "many/hole$i"; done; }
+# fat NAME SIZE NAMES mkfs.vfat options. mtools writes it, and what is on it is what went there:
+# times are even seconds.
+fat() {
+    local name=$1 size=$2 names=$3
+    shift 3
+    export TZ=UTC MTOOLS_SKIP_CHECK=1 LC_ALL=C.UTF-8
+    truncate -s "$size" "$W/$name.img"
+    mkfs.vfat -n "FAT DISK" "$@" "$W/$name.img" > /dev/null
+    rm -rf "$W/files"
+    mkdir "$W/files"
+    (
+        cd "$W/files"
+        fill_fat "$names"
+        find . -exec touch -d '2026-03-01 04:05:06' {} +
+        touch -d '1980-01-01' tiny
+        touch -d '2107-12-31 23:59:58' a/hello.txt
+        mcopy -s -m -i "$W/$name.img" * ::/
+        gaps | while read -r f; do
+            rm "$f"
+            mdel -i "$W/$name.img" "::/$f"
+        done
+        yes piece | head -c 60000 > pieces
+        touch -d '2026-03-01 04:05:06' pieces many
+        mcopy -m -i "$W/$name.img" pieces ::/
+    )
+    "$W/foreign_test" tree "$W/files" | sed -E 's/ dir [0-9]+ [0-9:]+ / dir 365 0:0 /; s/ file [0-9]+ [0-9:]+ / file 292 0:0 /' > "$here/disks/$name.txt"
+    gzip -9 -n < "$W/$name.img" > "$here/disks/$name.img.gz"
+    ls -l "$here/disks/$name".*
+}
+# exfat NAME SIZE NAMES SECTOR mkfs.exfat options
+exfat() {
+    local name=$1 size=$2 names=$3 sector=$4 loop
+    shift 4
+    truncate -s "$size" "$W/$name.img"
+    loop=$(losetup --find --show --sector-size "$sector" "$W/$name.img")
+    mkfs.exfat "$@" "$loop" > /dev/null
+    mount.exfat-fuse "$loop" "$D" > /dev/null
+    (
+        cd "$D"
+        fill_fat "$names"
+        printf 8 > '😀 𝄞'
+        gaps | xargs rm
+        yes piece | head -c 60000 > pieces
+        # The end of this one was never written.
+        printf begin > unwritten
+        truncate -s 200000 unwritten
+        touch -d '2100-01-02 03:04:05.12' a/hello.txt
+        touch -d '1980-01-01' tiny
+    )
+    umount "$D"
+    mount.exfat-fuse -o ro "$loop" "$D" > /dev/null
+    "$W/foreign_test" tree "$D" | sed -E 's/ dir [0-9]+ / dir 365 /; s/ file [0-9]+ / file 292 /' > "$here/disks/$name.txt"
+    umount "$D"
+    losetup -d "$loop"
+    gzip -9 -n < "$W/$name.img" > "$here/disks/$name.img.gz"
+    ls -l "$here/disks/$name".*
+}
+
+# Volumes of LVM, with nothing in them yet: foreign.sh fills them, and knows from this where they
+# are. In pieces of 1 MiB, of which the first one begins at 1 MiB: "root" has 0 to 7, 13, 14, 17
+# and 18, "home" 8 to 11, 15 and 16, and "swap" 12. Nothing is ever activated.
+volumes() {
+    local loop how=(--config "devices { use_devicesfile=0 filter=[\"a|^/dev/loop.*|\", \"r|.*|\"] } backup { backup=0 archive=0 }" -qq)
+    truncate -s 21M "$W/$1.img"
+    loop=$(losetup --show -f "$W/$1.img")
+    vgcreate "${how[@]}" -s 1m --metadatasize 1020k Fedora "$loop"
+    for made in root=8 home=4 swap=1; do lvcreate "${how[@]}" --driverloaded n -y -an -Zn -Wn -L "${made#*=}m" -n "${made%=*}" Fedora; done
+    for made in root home root; do lvextend "${how[@]}" --driverloaded n -L +2m "Fedora/$made"; done
+    vgcfgbackup "${how[@]}" -f "$W/$1.vg" Fedora
+    grep 'pe_start\|"pv0", ' "$W/$1.vg"
+    losetup -d "$loop"
+    gzip -9 -n < "$W/$1.img" > "$here/disks/$1.img.gz"
+    ls -l "$here/disks/$1".*
+}
+
 mkdir -p disks
-for name in ${*:-ext4 inline ext2 crash clusters ntfs asleep}; do
+for name in ${*:-ext4 inline ext2 crash clusters btrfs btrfs-old ntfs asleep fat12 fat16 fat32 exfat exfat-4k lvm}; do
     case $name in
         ext4) linux ext4 12M 400 -b 4096 -J size=4 ;;
         inline) linux inline 6M 150 -b 1024 -I 256 -O ^metadata_csum,^has_journal,inline_data,meta_bg,^resize_inode ;;
         ext2) linux ext2 6M 150 -b 1024 -I 128 -O none ;;
         crash) crash crash 5M -O ^metadata_csum ;;
         clusters) crash clusters 6M -O bigalloc -C 4096 ;;
+        btrfs) btrfs_disk btrfs 48M 200 -m single ;;
+        btrfs-old) btrfs_disk btrfs-old 48M 60 --mixed --csum xxhash -O ^no-holes,^skinny-metadata,^extref,^free-space-tree ;;
         ntfs) windows ntfs 12M 300 -c 4096 ;;
         asleep) windows asleep 6M 60 -c 512 ;;
+        fat12) fat fat12 1440K 60 -F 12 ;;
+        fat16) fat fat16 5M 150 -F 16 -s 2 ;;
+        fat32) fat fat32 34M 150 -F 32 -s 1 ;;
+        exfat) exfat exfat 5M 150 512 -L "Größe 漢字" -c 512 ;;
+        lvm) volumes lvm ;;
+        exfat-4k) exfat exfat-4k 8M 60 4096 -c 4096 ;;
     esac
 done

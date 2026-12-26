@@ -1,0 +1,470 @@
+;;;omg
+
+# tools/os/foreign/fat.omg
+#
+# FAT (FAT32, FAT16, FAT12) and exFAT, for reading. The kernel has both, and reads and writes them
+# itself (../kernel/fat.omg). This is for where it cannot: inside of a stick that Windows has
+# encrypted, and in a file on another system.
+#
+#     alloc fs := fat.open(disk)                # as in ext4.omg
+#
+# The number of a file is where its entry is on the disk, counted in slots of 32 bytes.
+
+import "disk.omg" as disk
+import "ntfs.omg" as ntfs
+
+alloc [u16, u32, u64, damaged] := [disk.u16, disk.u32, disk.u64, disk.damaged]
+
+alloc ROOT := 1
+alloc SLOT := 32
+alloc END := -1                         # of a chain of clusters
+alloc PIECE := 65536                    # of the FAT
+alloc LARGEST_DIR := 2_097_152
+alloc LARGEST_DIR_EX := 256 * 1_048_576
+alloc MOST_COUNTED := 8_388_608         # bytes of FAT that it is worth to read for the free space
+alloc SECOND := 1_000_000_000
+
+# Names without a long one are in the characters of the PC of 1981.
+alloc CP437 := "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■ "
+
+alloc IS_LABEL := 8
+alloc IS_DIR := 16
+alloc IS_LONG := 15
+
+proc is_exfat(d) { return d.size >= 4096 and d.read(3, 8) == string_bytes("EXFAT   ") }
+
+# FAT has nothing that says so for sure. All of this together is as good.
+proc is_at(d) {
+    if d.size < 4096 { return false }
+    if is_exfat(d) { return true }
+    alloc b := d.read(0, 512)
+    alloc per := b[13]
+    if per == 0 or per & (per - 1) != 0 or not (u16(b, 11) in [512, 1024, 2048, 4096]) { return false }
+    return b[0] in [0xEB, 0xE9] and u16(b, 14) != 0 and b[16] in [1, 2] and b[21] >= 0xF0
+}
+
+# A day and a time as FAT has them. They are local time there, and nobody knows of where.
+proc _time(date, time) {
+    alloc [y, m, d] := [(date >> 9) + 1980, (date >> 5) & 15, date & 31]
+    if m < 1 or m > 12 or d < 1 { return 0 }
+    if m <= 2 {
+        y -= 1
+        m += 12
+    }
+    alloc days := 365 * y + y // 4 - y // 100 + y // 400 + (153 * (m - 3) + 2) // 5 + d - 719_469
+    return (days * 86400 + (time >> 11) * 3600 + ((time >> 5) & 63) * 60 + (time & 31) * 2) * SECOND
+}
+
+# With the 10 ms that exFAT has, and how far that is from UTC, in quarters of an hour.
+proc _exact(b, at, tenth, zone) {
+    alloc t := _time(u16(b, at + 2), u16(b, at))
+    if t == 0 { return 0 }
+    if tenth < 200 { t += tenth * 10_000_000 }
+    if zone & 0x80 == 0 { return t }
+    alloc quarters := zone & 0x7F
+    return t - (quarters >= 64 ? quarters - 128 : quarters) * 900 * SECOND
+}
+
+# A name as others can use it, or "" if there is none.
+proc _name(text) {
+    if text in [".", ".."] or str_find(text, "/") >= 0 { return "" }
+    alloc out := ""
+    for c in text { out += c < " " ? "\u{FFFD}" : c }
+    return out
+}
+
+# The name of a file that has no long one. Two bits say that the capitals are none.
+proc _short(b, at) {
+    alloc out := ""
+    for [from, n, small] in [[0, 8, b[at + 12] & 8], [8, 3, b[at + 12] & 16]] {
+        loop n > 0 and b[at + from + n - 1] == 32 { n -= 1 }
+        if from == 8 and n > 0 { out += "." }
+        for i in from..from + n {
+            alloc c := b[at + i]
+            if i == 0 and c == 5 { c := 0xE5 }
+            if small != 0 and c >= 65 and c <= 90 { c += 32 }
+            out += c < 32 or c in [46, 47, 127] ? "_" : (c < 128 ? chr(c) : CP437[c - 128])
+        }
+    }
+    return out
+}
+
+proc _sum(b, at) {
+    alloc sum := 0
+    for i in 0..11 { sum := (((sum & 1) << 7) + (sum >> 1) + b[at + i]) & 255 }
+    return sum
+}
+
+class Fat {
+    alloc root := ROOT
+
+    proc init(d) {
+        self.d := d
+        self.notes := []
+        self.label := ""
+        self.nodes := disk.Memory(1024)
+        self.dirs := disk.Names(disk.KEPT_NAMES)
+        self.runs := disk.Memory(64)            # where the contents of files are
+        self.apart := {}                        # exFAT: second slots that are not behind the first
+        self.piece := none                      # of the FAT, and which one it is
+        self.nr := -1
+        alloc b := d.read(0, 512)
+        self.kind := is_exfat(d) ? "exfat" : "fat"
+        alloc unclean := self.kind == "exfat" ? self._begin_ex(b) : self._begin(b)
+        if self.last < 2 { damaged("it has no room for files") }
+        self.size := (self.last - 1) * self.cluster
+        self.topmost := self._made(ROOT, true, 0, 0)        # it is nowhere on the disk
+        self.map := none
+        self.list(ROOT)                         # it has the name of the disk as well
+        self.free := self._free(b)
+        if unclean { append(self.notes, "This disk was pulled out while something was written to it. Its latest files can be damaged.") }
+    }
+
+    # What is where. Returns whether it was not closed properly.
+    proc _begin(b) {
+        alloc sector := u16(b, 11)
+        alloc reserved := u16(b, 14)
+        alloc old := u16(b, 22)
+        alloc per_fat := old != 0 ? old : u32(b, 36)
+        alloc slots := u16(b, 17)
+        alloc total := u16(b, 19) != 0 ? u16(b, 19) : u32(b, 32)
+        alloc data := reserved + b[16] * per_fat + (slots * SLOT + sector - 1) // sector
+        if per_fat == 0 or total <= data { damaged("where its files begin") }
+        if total > self.d.size // sector { damaged("it is larger than the disk") }
+        self.cluster := b[13] * sector
+        self.data := data * sector
+        alloc count := (total - data) // b[13]
+        self.bits := old == 0 ? 32 : (count < 4085 ? 12 : 16)
+        alloc fits := per_fat * sector * 8 // self.bits
+        self.last := (count + 2 < fits ? count + 2 : fits) - 1
+        # FAT32 can say that only one of the copies is in use.
+        alloc used := self.bits == 32 and u16(b, 40) & 0x80 != 0 ? u16(b, 40) & 15 : 0
+        if used >= b[16] { damaged("which of its lists is in use") }
+        self.fat := (reserved + used * per_fat) * sector
+        self.fat_size := per_fat * sector
+        self.first := self.bits == 32 ? u32(b, 44) : 0
+        if self.bits == 32 and self.first < 2 { damaged("where its files begin") }
+        self.top := [self.data - (slots * SLOT + sector - 1) // sector * sector, slots * SLOT]
+        self.info_at := self.bits == 32 ? u16(b, 48) * sector : 0
+        if b[self.bits == 32 ? 65 : 37] & 1 != 0 { return true }
+        # Bits in the second number, which stands for no cluster.
+        if self.bits == 12 { return false }
+        return self.bits == 16 ? u16(self.d.read(self.fat + 2, 2), 0) & 0x8000 == 0 : u32(self.d.read(self.fat + 4, 4), 0) & 0x0800_0000 == 0
+    }
+
+    proc _begin_ex(b) {
+        if b[108] < 9 or b[108] > 12 or b[108] + b[109] > 25 { damaged("the size of a cluster") }
+        alloc sector := 1 << b[108]
+        self.cluster := sector << b[109]
+        self.bits := 64
+        self.data := u32(b, 88) * sector
+        self.fat_size := u32(b, 84) * sector
+        self.fat := u32(b, 80) * sector + (b[110] == 2 and u16(b, 106) & 1 != 0 ? self.fat_size : 0)
+        self.last := u32(b, 92) + 1
+        self.first := u32(b, 96)
+        if self.first < 2 { damaged("where its files begin") }
+        if self.data + (self.last - 1) * self.cluster > self.d.size or self.fat + self.fat_size > self.d.size { damaged("it is larger than the disk") }
+        if (self.last + 1) * 4 > self.fat_size { damaged("the list of its clusters") }
+        return u16(b, 106) & 2 != 0
+    }
+
+    # --- clusters ---
+
+    # The one after cluster c, or END.
+    proc _next(c) {
+        if self.bits == 12 {
+            alloc v := u16(self.d.read(self.fat + c + c // 2, 2), 0)
+            return self._link(c & 1 == 1 ? v >> 4 : v & 0xFFF, 0xFF7)
+        }
+        alloc at := self.bits == 16 ? c * 2 : c * 4
+        alloc nr := at // PIECE
+        if nr != self.nr {
+            alloc from := nr * PIECE
+            self.piece := self.d.read(self.fat + from, self.fat_size - from < PIECE ? self.fat_size - from : PIECE)
+            self.nr := nr
+        }
+        at -= nr * PIECE
+        if self.bits == 16 { return self._link(u16(self.piece, at), 0xFFF7) }
+        return self.bits == 32 ? self._link(u32(self.piece, at) & 0x0FFF_FFFF, 0x0FFF_FFF7) : self._link(u32(self.piece, at), 0xFFFF_FFF7)
+    }
+    proc _link(v, bad) {
+        if v > bad { return END }
+        if v < 2 or v > self.last { damaged("a piece of a file is missing") }
+        return v
+    }
+
+    # Where the clusters from `first` on are: [which cluster of the file, where, how many], all in
+    # bytes. `size` is how much is needed, or none for all up to the end of the chain.
+    proc _chain(first, size, limit) {
+        alloc out := []
+        alloc want := size == none ? limit // self.cluster + 1 : (size + self.cluster - 1) // self.cluster
+        if want > self.last { want := self.last }
+        if want == 0 { return out }
+        if first < 2 or first > self.last { damaged("where a file begins") }
+        alloc [c, from, count, at] := [first, first, 0, 0]
+        loop true {
+            count += 1
+            alloc next := at + count < want ? self._next(c) : END
+            if next != c + 1 {
+                append(out, [at * self.cluster, self.data + (from - 2) * self.cluster, count * self.cluster])
+                at += count
+                from := next
+                count := 0
+                if next == END { break }
+            }
+            c := next
+        }
+        if size != none and at < want { damaged("the end of a file is missing") }
+        if size == none and (at * self.cluster > limit or at >= self.last) { damaged("a directory has no end") }
+        return out
+    }
+
+    proc _runs_of(node) {
+        alloc known := self.runs.get(node.nr)
+        if known != none { return known }
+        alloc runs := []
+        if node.nr == ROOT and self.first == 0 {
+            runs := [[0, *self.top]]
+        } elif node.whole and node.size > 0 {
+            if node.first < 2 or node.first - 2 + (node.size + self.cluster - 1) // self.cluster > self.last - 1 { damaged("where a file is") }
+            runs := [[0, self.data + (node.first - 2) * self.cluster, node.size]]
+        } elif node.kind == "dir" and node.length == none {
+            runs := self._chain(node.first, none, self.kind == "exfat" ? LARGEST_DIR_EX : LARGEST_DIR)
+        } else { runs := self._chain(node.first, node.kind == "dir" ? node.length : node.size, 0) }
+        return self.runs.put(node.nr, runs)
+    }
+
+    # Which clusters are free. Of FAT32 it is on the disk, as a hint.
+    proc _free(b) {
+        alloc count := self.last - 1
+        try {
+            if self.kind == "exfat" {
+                if self.map == none { return 0 }
+                alloc runs := self._chain(self.map[0], self.map[1], 0)
+                alloc used := disk.bits_set(count // 8, proc(at, n) { return self._stretch(runs, at, n) })
+                return (count - used) * self.cluster
+            }
+            if self.info_at != 0 {
+                alloc i := self.d.read(self.info_at, 512)
+                if u32(i, 0) == 0x4161_5252 and u32(i, 484) == 0x6141_7272 and u32(i, 488) <= count { return u32(i, 488) * self.cluster }
+            }
+            if self.fat_size > MOST_COUNTED { return 0 }
+            alloc free := 0
+            alloc all := self.d.read(self.fat, self.fat_size)
+            for c in 2..=self.last {
+                alloc v := self.bits == 32 ? u32(all, c * 4) & 0x0FFF_FFFF : (self.bits == 16 ? u16(all, c * 2) : (u16(all, c + c // 2) >> (c & 1) * 4) & 0xFFF)
+                if v == 0 { free += 1 }
+            }
+            return free * self.cluster
+        } except e { return 0 }
+    }
+
+    proc _stretch(runs, at, n) {
+        alloc parts := []
+        alloc end := at + n
+        alloc [low, high] := [0, length(runs)]
+        loop high - low > 1 {
+            alloc mid := (low + high) // 2
+            if runs[mid][0] <= at { low := mid } else { high := mid }
+        }
+        loop at < end {
+            if low >= length(runs) { damaged("a piece of a file is missing") }
+            alloc [first, where, size] := runs[low]
+            alloc skip := at - first
+            alloc take := size - skip < end - at ? size - skip : end - at
+            append(parts, self.d.read(where + skip, take))
+            at += take
+            low += 1
+        }
+        return disk.joined(parts)
+    }
+
+    # --- files ---
+
+    proc _made(nr, is_dir, size, mtime) {
+        return {nr: nr, kind: is_dir ? "dir" : "file", mode: is_dir ? 0o555 : 0o444, size: size, uid: 0, gid: 0,
+            mtime: mtime, ctime: mtime, atime: mtime, blocks: (size + self.cluster - 1) // self.cluster * (self.cluster // 512),
+            links: 1, type: 0, rdev: 0,
+            first: nr == ROOT ? self.first : 0,     # cluster
+            whole: false,                           # all of them are in a row, and the FAT does not say so
+            valid: size,                            # what was written, and the rest is zeros
+            length: none}                           # of a directory, when that is known
+    }
+
+    # From its slots: the one at b[at:], and for exFAT the second one at c[to:].
+    proc _node(nr, b, at, c, to) {
+        if self.kind == "fat" {
+            alloc is_dir := b[at + 11] & IS_DIR != 0
+            alloc node := self._made(nr, is_dir, is_dir ? 0 : u32(b, at + 28), _time(u16(b, at + 24), u16(b, at + 22)))
+            node.first := u16(b, at + 26) | (self.bits == 32 ? u16(b, at + 20) << 16 : 0)
+            return self.nodes.put(nr, node)
+        }
+        if b[at] != 0x85 or c[to] != 0xC0 { damaged("a file") }
+        alloc is_dir := u16(b, at + 4) & IS_DIR != 0
+        alloc size := u64(c, to + 24)
+        if size > self.size or is_dir and size > LARGEST_DIR_EX { damaged("the size of a file") }
+        alloc node := self._made(nr, is_dir, size, _exact(b, at + 12, b[at + 21], b[at + 23]))
+        node.first := u32(c, to + 20)
+        node.whole := c[to + 1] & 2 != 0
+        node.valid := u64(c, to + 8)
+        if node.valid > size { damaged("the size of a file") }
+        node.length := size
+        return self.nodes.put(nr, node)
+    }
+
+    proc info(nr) {
+        if nr == ROOT { return self.topmost }
+        alloc known := self.nodes.get(nr)
+        if known != none { return known }
+        if nr < ROOT or nr > self.d.size // SLOT { damaged("there is no such file") }
+        alloc b := self.d.read(nr * SLOT, SLOT)
+        if self.kind == "fat" { return self._node(nr, b, 0, none, 0) }
+        alloc key := f"{nr}"
+        return self._node(nr, b, 0, self.d.read(key in self.apart ? self.apart[key] : nr * SLOT + SLOT, SLOT), 0)
+    }
+
+    proc target(nr) {
+        panic("this is no link")
+        return none
+    }
+
+    proc read(nr, at, n) {
+        alloc node := self.info(nr)
+        if node.kind != "file" { panic("this is no file") }
+        if at >= node.size or n <= 0 { return to_bytes([]) }
+        if n > node.size - at { n := node.size - at }
+        alloc have := at >= node.valid ? 0 : (n > node.valid - at ? node.valid - at : n)
+        alloc parts := []
+        if have > 0 { append(parts, self._stretch(self._runs_of(node), at, have)) }
+        if have < n { append(parts, bytes_repeat(0, n - have)) }
+        return disk.joined(parts)
+    }
+
+    # --- directories ---
+
+    proc list(nr) {
+        alloc node := self.info(nr)
+        if node.kind != "dir" { panic("this is no directory") }
+        alloc runs := self._runs_of(node)
+        alloc size := length(runs) == 0 ? 0 : runs[-1][0] + runs[-1][2]
+        alloc out := []
+        alloc b := self._stretch(runs, 0, size)
+        # Where slot i is on the disk. They are asked for one after the other.
+        alloc now := {run: 0}
+        alloc place := proc(i) {
+            loop i * SLOT >= runs[now.run][0] + runs[now.run][2] { now.run += 1 }
+            return runs[now.run][1] + i * SLOT - runs[now.run][0]
+        }
+        if self.kind == "exfat" { self._names_ex(nr, b, place, out) } else { self._names(nr, b, place, out) }
+        return out
+    }
+
+    proc _add(out, name, child, node) {
+        if length(out) >= disk.MOST_NAMES { disk.too_many() }
+        return append(out, [name, child, node.kind])
+    }
+
+    # The slots of a long name come first, its end before its beginning.
+    proc _names(nr, b, place, out) {
+        alloc [long, due, sum] := [none, 0, 0]
+        for i in 0..length(b) // SLOT {
+            alloc at := i * SLOT
+            if b[at] == 0 { return none }
+            alloc attr := b[at + 11]
+            if b[at] == 0xE5 {
+                long := none
+            } elif attr & 0x3F == IS_LONG {
+                alloc part := b[at] & 0x3F
+                if b[at] & 0x40 != 0 {
+                    long := bytes_repeat(0, 20 * 26)
+                    due := part
+                    sum := b[at + 13]
+                }
+                if part == 0 or part > 20 or part != due or b[at + 13] != sum { long := none }
+                if long != none {
+                    alloc to := part * 26 - 26
+                    bytes_copy(b, at + 1, long, to, 10)
+                    bytes_copy(b, at + 14, long, to + 10, 12)
+                    bytes_copy(b, at + 28, long, to + 22, 4)
+                    due -= 1
+                }
+            } else {
+                alloc name := ""
+                if attr & IS_LABEL != 0 {
+                    if nr == ROOT and self.label == "" { self.label := bytes_to_string(_cut(b, at, 11)) }
+                } elif b[at] != 46 {
+                    if long != none and due == 0 and _sum(b, at) == sum { name := _name(ntfs.utf8(long, 0, _length(long))) }
+                    if name == "" { name := _short(b, at) }
+                    alloc child := place(i) // SLOT
+                    if name != "" { self._add(out, name, child, self._node(child, b, at, none, 0)) }
+                }
+                long := none
+            }
+        }
+        return none
+    }
+
+    # A file has a slot with its times, one with its place, and then those with its name.
+    proc _names_ex(nr, b, place, out) {
+        alloc [i, count] := [0, length(b) // SLOT]
+        loop i < count {
+            alloc at := i * SLOT
+            alloc what := b[at]
+            if what == 0 { return none }
+            alloc here := place(i)
+            i += 1
+            if nr == ROOT and what == 0x83 and b[at + 1] <= 11 { self.label := ntfs.utf8(b, at + 2, b[at + 1]) }
+            if nr == ROOT and what == 0x81 and b[at + 1] & 1 == 0 { self.map := [u32(b, at + 20), u64(b, at + 24)] }
+            if what != 0x85 { continue }
+            alloc more := b[at + 1]
+            if more < 2 or more > 18 or i + more > count { damaged("the names in a directory") }
+            alloc sum := 0
+            for k in at..at + SLOT + more * SLOT {
+                if k != at + 2 and k != at + 3 { sum := (((sum & 1) << 15) | (sum >> 1)) + b[k] & 0xFFFF }
+            }
+            alloc units := b[at + SLOT + 3]
+            if sum != u16(b, at + 2) or b[at + SLOT] != 0xC0 or units == 0 or units > (more - 1) * 15 { damaged("the names in a directory") }
+            alloc text := bytes_repeat(0, units * 2)
+            for k in 0..units {
+                alloc from := at + SLOT * (2 + k // 15) + 2 + k % 15 * 2
+                text[k * 2] := b[from]
+                text[k * 2 + 1] := b[from + 1]
+            }
+            alloc child := here // SLOT
+            alloc second := place(i)
+            if second != here + SLOT { self.apart[f"{child}"] := second }
+            i += more
+            alloc name := _name(ntfs.utf8(text, 0, units))
+            if name == "" { damaged("a name in a directory") }
+            self._add(out, name, child, self._node(child, b, at, b, at + SLOT))
+        }
+        return none
+    }
+
+    proc look(nr, name) {
+        alloc names := self.dirs.get(nr)
+        if names == none {
+            names := {}
+            for [n, child, kind] in self.list(nr) { names[n] := child }
+            self.dirs.put(nr, names)
+        }
+        return name in names ? names[name] : none
+    }
+}
+
+# Units of UTF-16 before the first zero.
+proc _length(b) {
+    alloc n := 0
+    loop n < length(b) // 2 and u16(b, n * 2) != 0 { n += 1 }
+    return n
+}
+
+# A label without the spaces at its end. What is not ASCII there depends on the country.
+proc _cut(b, at, n) {
+    loop n > 0 and b[at + n - 1] == 32 { n -= 1 }
+    alloc out := b[at:at + n]
+    for i in 0..n { if out[i] < 32 or out[i] > 126 { out[i] := 95 } }
+    return out
+}
+
+proc open(d) { return Fat(d) }

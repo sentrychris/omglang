@@ -11,9 +11,10 @@
 
 import "std/json" as json
 import "std/str" as str
+import "../../unix/lib/cmd.omg" as cmd
+import "../../unix/lib/secret.omg" as hidden
 import "disk.omg" as disk
-import "ext4.omg" as ext4
-import "ntfs.omg" as ntfs
+import "open.omg" as opening
 import "serve.omg" as serve
 
 alloc USAGE := "Usage: omg-mount DISK [DIR]        show the files on a disk in a directory
@@ -21,20 +22,98 @@ alloc USAGE := "Usage: omg-mount DISK [DIR]        show the files on a disk in a
        omg-mount --list DISK [DIR]
        omg-mount --get DISK PATH FILE
 
-For disks of Windows (NTFS) and Linux (ext4, ext3, ext2), which are only read. DISK is
-a partition like /dev/sda3, or a file with one in it. \"umount DIR\" ends it. On OMG OS the
-files are in /media, under the name of the disk, if you do not say where.
+For disks of Windows (NTFS, FAT, exFAT) and Linux (ext4, ext3, ext2, btrfs, also with LVM),
+which are only read. DISK is a partition like /dev/sda3, or a file with one in it. \"umount DIR\"
+ends it. On OMG OS the files are in /media, under the name of the disk, if you do not say
+where.
+
+An encrypted disk needs its password, or the recovery key of BitLocker if Windows has
+encrypted it. You are asked for it each time, and it is not stored.
 
   --owner UID:GID  everything belongs to this user, who may read all of it
-  --stay           do not go on in the background"
+  --stay           do not go on in the background
+  --key FILE       open an encrypted disk with a file that Windows has made for that (.BEK)
+  --input          read the password from the input, without asking
+  --talk           for other programs: say as JSON what is needed, and read a line"
 
 alloc NOBODY := {uid: 65534, gid: 65534, groups: []}
 
-proc open_disk(d, path) {
-    if ntfs.is_at(d) or ntfs.is_bitlocker(d) { return ntfs.open(d) }
-    if ext4.is_at(d) { return ext4.open(d) }
-    panic(f"on {path} is nothing that omg-mount can read")
+# --- what opens an encrypted disk --------------------------------------------------------
+
+alloc TRIES := 3
+alloc REFUSED := 2                      # the exit code when it does not
+alloc st := {code: 1}
+
+proc refused(says) {
+    st.code := REFUSED
+    panic(f"encrypted: {says.wrong}")
     return none
+}
+
+# From the person, or from where they have said. `says` is as in open.omg, and `o` has the options and
+# counts how often that was.
+proc secret_for(o, says) {
+    o.asked += 1
+    if o.key != "" {
+        if says.wrong != "" { refused(says) }
+        if not ("file" in says.ways) { panic("encrypted: no file with a key opens this disk") }
+        return {file: [x for x in file_read(file_open(o.key, "rb"), 65536)]}
+    }
+    alloc ways := []
+    if "recovery" in says.ways { append(ways, "recovery key") }
+    if "password" in says.ways { append(ways, "password") }
+    if length(ways) == 0 { panic("encrypted: this disk needs the file with its key. Say where that is with --key") }
+    alloc what := list_join(ways, " or ")
+    if o.talk {
+        emit json.stringify(says)
+        alloc line := stdin_readline()
+        if line == false or line == "" { panic(f"encrypted: its {what} is needed") }
+        return {text: line}
+    }
+    if o.input {
+        if says.wrong != "" { refused(says) }
+        alloc line := stdin_readline()
+        if line == false or line == "" { panic(f"encrypted: its {what} is needed") }
+        return {text: line}
+    }
+    if not cmd.is_terminal(0) { panic(f"encrypted: its {what} is needed") }
+    if says.wrong != "" {
+        if o.asked > TRIES { refused(says) }
+        cmd.to_stderr(says.wrong + "\n")
+    } else {
+        cmd.to_stderr(f"This disk is encrypted{says.kind == "bitlocker" ? " with BitLocker" : ""}{says.label == "" ? "" : ": " + shown(says.label)}.\n")
+        if length(says.ids) > 0 {
+            cmd.to_stderr(f"Its recovery key has 48 digits and the ID {list_join(says.ids, " or ")}.\nMicrosoft may have it for you: https://aka.ms/myrecoverykey\n")
+        }
+    }
+    cmd.st.name := "omg-mount"
+    loop true {
+        alloc text := hidden.ask(f"{str.to_upper(what[:1])}{what[1:]}: ")
+        if text != "" { return {text: text} }
+    }
+}
+
+# Root's part talks with the one without rights, which has the disk: hear() gives a line from it,
+# or "" at the end, and tell(line) goes to it. Returns what that says when the disk is open.
+proc opened(o, hear, tell) {
+    loop true {
+        alloc line := hear()
+        if line == "" { panic("the part that reads the disk has ended") }
+        alloc said := json.parse(line)
+        if "fault" in said { panic(said.fault) }
+        if not ("wrong" in said) { return said }
+        tell(json.stringify(secret_for(o, said)) + "\n")
+    }
+}
+
+# And the other side of that: `ask` for opening it. When nobody answers any more, that is the end.
+proc asking(say) {
+    return proc(says) {
+        say(json.stringify(says))
+        alloc line := stdin_readline()
+        if line == false or line == "" { exit(1) }
+        return json.parse(line)
+    }
 }
 
 # The number of what is at a path, without following links.
@@ -116,16 +195,37 @@ class Writer {
     }
 }
 
-# What the part without rights does, or all of it when there are none.
-proc look(what, fs, rest, take) {
-    if what == "--look" { emit about(fs) } elif what == "--list" { list(fs, length(rest) > 0 ? rest[0] : "/") } else { copy(fs, rest[0], take) }
+# What is on it is not worth a question: this says what would be asked.
+proc look_at(d, path) {
+    alloc st := {says: none}
+    alloc lock := opening.lock_of(d)
+    if lock != none and not lock.is_open { st.says := lock.says } else {
+        try {
+            emit about(opening.open(d, path, proc(says) {
+                st.says := says
+                panic("encrypted: it is not open")
+            }))
+        } except e { if st.says == none { panic(disk.reason(e)) } }
+    }
+    if st.says == none { return none }
+    dict_delete(st.says, "wrong")
+    emit json.stringify(st.says)
     return none
 }
 
-proc look_alone(what, path, rest) {
+# What the part without rights does, or all of it when there are none.
+proc look(what, d, path, rest, ask, ready, take) {
+    if what == "--look" { return look_at(d, path) }
+    alloc fs := opening.open(d, path, ask)
+    ready()
+    if what == "--list" { list(fs, length(rest) > 0 ? rest[0] : "/") } else { copy(fs, rest[0], take) }
+    return none
+}
+
+proc look_alone(o, what, path, rest) {
     alloc w := what == "--get" ? Writer(rest[1]) : none
     try {
-        look(what, open_disk(disk.open_file(path), path), rest, proc(b) { return w.take(b) })
+        look(what, disk.open_file(path), path, rest, proc(says) { return secret_for(o, says) }, proc() { return none }, proc(b) { return w.take(b) })
     } except e {
         if w == none { panic(disk.reason(e)) }
         w.failed(disk.reason(e))
@@ -133,11 +233,14 @@ proc look_alone(what, path, rest) {
     return w == none or w.h == none ? none : file_close(w.h)
 }
 
-proc look_as_root(what, path, rest) {
+# What the other part says about the disk, and what goes wrong, comes through its stderr, and the
+# contents of files through its stdout.
+proc look_as_root(o, what, path, rest) {
     alloc copies := what == "--get"
-    alloc how := {stdin: "null", stderr: "pipe", dir: "/", user: NOBODY, fds: {"3": file_open(path, "rb")}}
+    alloc how := {stdin: "pipe", stderr: "pipe", dir: "/", user: NOBODY, fds: {"3": file_open(path, "rb")}}
     if copies { how.stdout := "pipe" }
     alloc p := process_start([myself(), "--read", path, f"{disk.size_of(path)}", what, *rest], how)
+    if what != "--look" { opened(o, proc() { return _line(p.stderr) }, proc(line) { return tcp_write(p.stdin, line) }) }
     alloc w := copies ? Writer(rest[1]) : none
     if copies {
         # The first byte says that there is a file, even if it is empty.
@@ -151,9 +254,9 @@ proc look_as_root(what, path, rest) {
             w.take(b)
         }
     }
-    alloc why := _line(p.stderr)
+    alloc line := _line(p.stderr)
     if process_wait(p.process, -1) != 0 {
-        if why == "" { why := "the part that reads the disk has ended" }
+        alloc why := line == "" ? "the part that reads the disk has ended" : json.parse(line).fault
         if copies { w.failed(why) }
         panic(why)
     }
@@ -223,10 +326,7 @@ proc mount_at(o, path, dir) {
     alloc how := {stdin: "pipe", stdout: "pipe", stderr: "null", group: true, dir: "/", fds: {"3": image, "4": h}}
     if user_ids().uid == 0 { how.user := NOBODY }
     alloc p := process_start([myself(), "--serve", path, f"{size}", uid, o.stay ? "tell" : ""], how)
-    alloc line := _line(p.stdout)
-    if line == "" { panic("the part that reads the disk has ended") }
-    alloc said := json.parse(line)
-    if "fault" in said { panic(said.fault) }
+    alloc said := opened(o, proc() { return _line(p.stdout) }, proc(line) { return tcp_write(p.stdin, line) })
     alloc owner := o.owner ?? [0, 0]
     alloc m := process_start(["/bin/mount", "-i", "-t", "fuse.omg", "-o",
         f"ro,nosuid,nodev,fd=0,rootmode=40000,user_id={owner[0]},group_id={owner[1]},default_permissions,allow_other{named ? ",label=" + name_of(said.label, path) : ""}", path, dir],
@@ -270,7 +370,9 @@ proc _line(pipe) {
 # It has the disk as descriptor 3 and /dev/fuse as 4.
 proc answer_for(path, size, owner, tell) {
     alloc fs := none
-    try { fs := open_disk(disk.open_handle(file_open("/dev/fd/3", "rb"), size), path) } except e {
+    try {
+        fs := opening.open(disk.open_handle(file_open("/dev/fd/3", "rb"), size), path, asking(proc(line) { emit line }))
+    } except e {
         emit json.stringify({fault: disk.reason(e)})
         return none
     }
@@ -288,10 +390,17 @@ proc answer_for(path, size, owner, tell) {
 }
 
 proc look_for(path, size, what, rest) {
+    alloc err := file_open("/dev/stderr", "w")
+    alloc say := proc(line) { return file_write(err, line + "\n") }
     try {
-        alloc fs := open_disk(disk.open_handle(file_open("/dev/fd/3", "rb"), size), path)
-        alloc o := {out: none}
-        look(what, fs, rest, proc(b) {
+        alloc o := {out: none, ready: what == "--look"}
+        # It is open: nobody has to answer any more.
+        alloc ready := proc() {
+            if not o.ready { say("{}") }
+            o.ready := true
+            return none
+        }
+        look(what, disk.open_handle(file_open("/dev/fd/3", "rb"), size), path, rest, asking(say), ready, proc(b) {
             if o.out == none {
                 o.out := file_open("/dev/stdout", "wb")
                 file_write(o.out, string_bytes("+"))
@@ -299,7 +408,7 @@ proc look_for(path, size, what, rest) {
             return file_write(o.out, b)
         })
     } except e {
-        file_write(file_open("/dev/stderr", "w"), disk.reason(e) + "\n")
+        say(json.stringify({fault: disk.reason(e)}))
         exit(1)
     }
     return none
@@ -317,7 +426,7 @@ proc main(words) {
         return answer_for(words[1], int(words[2]), words[3] == "" ? none : _owner(words[3]), words[4] != "")
     }
     if length(words) > 3 and words[0] == "--read" { return look_for(words[1], int(words[2]), words[3], words[4:]) }
-    alloc o := {what: "", rest: [], owner: none, stay: false}
+    alloc o := {what: "", rest: [], owner: none, stay: false, key: "", input: false, talk: false, asked: 0}
     alloc i := 0
     loop i < length(words) {
         alloc w := words[i]
@@ -326,6 +435,13 @@ proc main(words) {
             o.what := w
         } elif w == "--stay" {
             o.stay := true
+        } elif w == "--input" {
+            o.input := true
+        } elif w == "--talk" {
+            o.talk := true
+        } elif w == "--key" and i < length(words) {
+            o.key := words[i]
+            i += 1
         } elif w == "--owner" and i < length(words) {
             o.owner := _owner(words[i])
             i += 1
@@ -338,11 +454,11 @@ proc main(words) {
     if not (o.what == "--look" and n == 1 or o.what == "--list" and n in [1, 2] or o.what == "--get" and n == 3) { panic(USAGE) }
     alloc is_root := false
     try { is_root := user_ids().uid == 0 } except e { }         # Windows has no numbers for them
-    return is_root ? look_as_root(o.what, rest[0], rest[1:]) : look_alone(o.what, rest[0], rest[1:])
+    return is_root ? look_as_root(o, o.what, rest[0], rest[1:]) : look_alone(o, o.what, rest[0], rest[1:])
 }
 
 try { main(args[1:]) } except e {
     alloc why := disk.reason(e)
     emit why == USAGE ? why : f"omg-mount: {why}"
-    exit(1)
+    exit(st.code)
 }

@@ -3504,14 +3504,31 @@ done
 "$OMG_NATIVE" --build tests/foreign/foreign_test.omg "$osb_d/uforeign" >/dev/null 2>&1
 osb_add=(--add "$osb_d/mount=bin/umount")
 for osb_p in ufuse ufwrite mount omg-mount uforeign; do osb_add+=(--add "$osb_d/$osb_p=bin/$osb_p"); done
-for osb_p in ext4 inline ext2 crash clusters ntfs asleep; do
+for osb_p in ext4 inline ext2 crash clusters ntfs asleep btrfs; do
     gzip -dc "tests/foreign/disks/$osb_p.img.gz" > "$osb_d/$osb_p.img"
     # Users and groups have 16 bits here. Who does not fit in there is nobody.
     sed 's/:70000 /:65534 /' "tests/foreign/disks/$osb_p.txt" > "$osb_d/$osb_p.txt"
     osb_add+=(--add "$osb_d/$osb_p.txt=want/$osb_p")
 done
+# Two that Windows has encrypted: a disk, and a whole stick. A file with the key opens both,
+# because a password takes a minute in here.
+"$OMG_NATIVE" --build tests/foreign/lock.omg "$osb_d/lock" >/dev/null 2>&1
+gzip -dc tests/foreign/disks/exfat.img.gz > "$osb_d/exfat.img"
+"$osb_d/lock" "$osb_d/asleep.img" "$osb_d/bit.img" 32773 512 "file=$osb_d/key.BEK" &
+"$osb_d/lock" "$osb_d/exfat.img" "$osb_d/togo.img" 32772 512 togo password=secret "file=$osb_d/same.BEK"
+wait $!
+# And one as Ubuntu encrypts it, with LVM inside. foreign.sh says where the volume is.
+"$OMG_NATIVE" --build tests/foreign/linux.omg "$osb_d/linux" >/dev/null 2>&1
+gzip -dc tests/foreign/disks/lvm.img.gz > "$osb_d/lvm.img"
+osb_i=0
+for osb_p in 0 1 2 3 4 5 6 7 13 14 17 18; do
+    dd if="$osb_d/ext4.img" of="$osb_d/lvm.img" bs=1M count=1 skip=$osb_i seek=$((osb_p + 1)) conv=notrunc 2>/dev/null
+    osb_i=$((osb_i + 1))
+done
+"$osb_d/linux" "$osb_d/lvm.img" "$osb_d/luks.img" 2 aes-xts-plain64 64 sha256 argon2id 512 secret
+osb_add+=(--add "$osb_d/key.BEK=want/key" --add tests/foreign/disks/exfat.txt=want/exfat)
 osb_build=$("$OSB_W/build_os" --size 40 "${osb_add[@]}" "$osb_d/os" 2>&1)
-assert_contains "an image with programs for that" "30 files" "$osb_build"
+assert_contains "an image with programs for that" "26 files" "$osb_build"
 
 # A stick with FAT, which the kernel mounts by itself, beside them.
 osb_fat=()
@@ -3519,6 +3536,7 @@ if command -v mkfs.fat >/dev/null; then
     mkfs.fat -C -n PLAIN "$osb_d/fat.img" 4096 >/dev/null 2>&1
     osb_fat=(-drive "if=none,id=d9,format=raw,file=$osb_d/fat.img" -device usb-storage,id=st2,drive=d9,bus=usb.0)
 fi
+osb_togo=sd$([ "${#osb_fat[@]}" -eq 0 ] && echo h || echo i)
 osb_start foreign "$osb_d/os.img" -M q35 -smp 2 -nic none -fw_cfg "name=opt/omgos/cmdline,string=console=serial" \
     -drive "if=none,id=d1,format=raw,snapshot=on,file=$osb_d/ext4.img" -device ide-hd,drive=d1,bus=ide.1 \
     -drive "if=none,id=d2,format=raw,snapshot=on,file=$osb_d/inline.img" -device ide-hd,drive=d2,bus=ide.2 \
@@ -3527,7 +3545,11 @@ osb_start foreign "$osb_d/os.img" -M q35 -smp 2 -nic none -fw_cfg "name=opt/omgo
     -drive "if=none,id=d5,format=raw,snapshot=on,file=$osb_d/clusters.img" -device ide-hd,drive=d5,bus=ide.5 \
     -drive "if=none,id=d6,format=raw,snapshot=on,file=$osb_d/ntfs.img" -device virtio-blk-pci,drive=d6 \
     -drive "if=none,id=d7,format=raw,snapshot=on,file=$osb_d/asleep.img" -device virtio-blk-pci,drive=d7 \
-    -device qemu-xhci,id=usb -drive "if=none,id=d8,format=raw,snapshot=on,file=$osb_d/clusters.img" -device usb-storage,id=st1,drive=d8,bus=usb.0 "${osb_fat[@]}"
+    -device qemu-xhci,id=usb -drive "if=none,id=d8,format=raw,snapshot=on,file=$osb_d/clusters.img" -device usb-storage,id=st1,drive=d8,bus=usb.0 "${osb_fat[@]}" \
+    -drive "if=none,id=d10,format=raw,snapshot=on,file=$osb_d/bit.img" -device virtio-blk-pci,drive=d10 \
+    -drive "if=none,id=d11,format=raw,snapshot=on,file=$osb_d/togo.img" -device usb-storage,id=st3,drive=d11,bus=usb.0 \
+    -drive "if=none,id=d12,format=raw,snapshot=on,file=$osb_d/luks.img" -device virtio-blk-pci,drive=d12 \
+    -drive "if=none,id=d13,format=raw,snapshot=on,file=$osb_d/btrfs.img" -device virtio-blk-pci,drive=d13
 osb_wait '^\[OMG-OS\] Desktop ready'
 
 # osb_printed <command> <last line>: run it, and show what it has printed on the terminal
@@ -3536,7 +3558,7 @@ osb_printed() {
     seen=$(grep -c "^\\[TERM\\] $2" "$OSB_LOG")
     osb_type "$1"
     osb_wait "^\\[TERM\\] $2" $((seen + 1))
-    tr -d '\r' < "$OSB_LOG" | sed -n "/^\\[TERM\\] .*\\\$ $1\$/,/^\\[TERM\\] $2/p" | sed -n '1d; s/^\[TERM\] //p' | grep -v '^Stopped: '
+    tr -d '\r' < "$OSB_LOG" | sed -n "/^\\[TERM\\] .*\\\$ ${1//\//\\/}\$/,/^\\[TERM\\] $2/p" | sed -n '1d; s/^\[TERM\] //p' | grep -v '^Stopped: '
 }
 osb_type "mkdir mnt"
 osb_wait '^\[TERM\] Created'
@@ -3547,6 +3569,15 @@ for osb_p in "ext4: all 382" "inline: all 157" "ext2: all 157" "crash: all 69" "
     assert_eq "${osb_p%%:*}: every file is the same" "1" "$(grep -c "^\[TERM\] $osb_p are the same" "$OSB_LOG")"
 done
 assert_eq "and after umount none of them is there" "1" "$(grep -c '^\[TERM\] mounts done, 0 left' "$OSB_LOG")"
+osb_locked=$(osb_printed "uforeign mounts /mnt vdc-asleep-/want/key $osb_togo-exfat-/want/key" "mounts done")
+assert_eq "a disk and a stick that Windows has encrypted, with the file that has their key" "asleep: (Windows is only asleep, an) all 81 are the same
+exfat: all $(wc -l < tests/foreign/disks/exfat.txt) are the same
+mounts done, 0 left" "$osb_locked"
+assert_eq "one that Linux has encrypted, with its password" "ext4: all 382 are the same
+mounts done, 0 left" "$(osb_printed "uforeign mounts /mnt vdd-ext4-secret" "mounts done")"
+
+assert_eq "one with btrfs, its subvolumes and a snapshot" "btrfs: all $(wc -l < tests/foreign/disks/btrfs.txt) are the same
+mounts done, 0 left" "$(osb_printed "uforeign mounts /mnt vde-btrfs" "mounts done")"
 
 assert_eq "without saying where, they are in /media, each of them once" "$(cat tests/fixtures/os/uforeign.media)" \
     "$(osb_printed "uforeign media vda vdb" "media done" | grep -v PLAIN)"
