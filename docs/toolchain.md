@@ -215,7 +215,7 @@ check that fails when they drift:
 | Builtins and value semantics: `vm.omg`, `runtime/x64/`, `omg_rt.h`, `omg_rt.js` | the conformance corpus (every program states what it must print, and runs every way), `tests/builtins.sh`, `tests/parity.sh` |
 | Opcode numbers and the format version: the tables in `compiler.omg`, `vm.omg` and `bytecode.omg` | `tests/driver.sh` compares the three tables line for line, and `omg --disasm` against a fixed listing |
 | The compiler against itself: `omg` compiling `compiler.omg`, and that compiler (run from source) compiling it again, must give the same bytes | `tests/parity.sh` |
-| The checked-in `bin/omg` and `bin/omg.exe` against their sources | `scripts/check-bin.sh`, in CI |
+| The checked-in `bin/omg` and `bin/omg.exe` against their sources, byte for byte | `scripts/check-bin.sh`, in CI on Linux; `tests/rebuild.sh` with what each other system writes; `scripts/check-bin.sh --since COMMIT` from an older binary on ([ADR 39](adr/0039-binaries-anybody-can-check.md)) |
 | The browser bundles against the page that loads them, which is in another repository | `tests/web.sh` loads and runs them the way the site does; `scripts/update-site.sh` does it with the site's own loader before it copies anything |
 | The toolchain against itself: rebuilding `omg` twice must give the same file | `tests/rebuild.sh`, `tests/standalone.sh` |
 

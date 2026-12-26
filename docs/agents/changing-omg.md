@@ -11,7 +11,7 @@ checklist that goes with them.
 - `bin/omg` must run (`bin/omg --version`). If it does not, nothing
   else works; see [Bootstrapping](#bootstrapping-from-nothing).
 - `scripts/check-bin.sh` tells you whether `bin/` was built from the
-  `src/` you have.
+  `src/` you have: it builds both binaries again and compares the bytes.
 - Decide which kind of change it is: a program in `tools/` or
   `examples/` (no lockstep, no rebuild), a fix inside one back end or
   runtime, a new builtin, a new opcode, or new syntax.
@@ -244,9 +244,13 @@ fixed ports (19876 to 19882): do not run two copies at once.
   own commit after the source commit (`bin: rebuild with ...`). CI's
   `check-bin.sh` fails on a stale stamp. Comment-only changes to
   `src/` still change the stamp.
-- If you changed nothing under `src/`, do not commit `bin/` (a rebuild
-  still rewrites `bin/omg.exe`, because built files embed absolute
-  source paths): `git checkout bin/`.
+- The binaries are the same bytes whoever builds them, on whichever system
+  ([ADR 39](../adr/0039-binaries-anybody-can-check.md)), and each has to be
+  what the one before it makes of the source:
+  `scripts/check-bin.sh --since origin/main` goes through your commits as CI
+  does. So nothing that the compiler or a back end writes may depend on the
+  folder, the time, the system or an address. In a pull request with several
+  commits that change `bin/`, each holds what its own `src/` gives.
 - The web bundles are never committed. After a change that affects
   them, the product site is refreshed by the maintainer with
   `scripts/update-site.sh` (the site lives in another repository).
@@ -258,6 +262,7 @@ fixed ports (19876 to 19882): do not run two copies at once.
 | Job | What it does |
 | --- | ------------ |
 | `seed-c` | writes `omg` for ARM and for macOS, and `omg.c`, the seed for all other systems |
+| `binaries` | builds each `bin/` since `main` with the one before it, and compares the bytes |
 | `native` (ubuntu on x86-64 and ARM, macos, windows) | `check-bin.sh`; on macOS tries the `omg` that `cc` makes of `omg.c`; rebuilds with `build.sh` (and `build.ps1` on Windows); runs `tests/run.sh` |
 | `standalone-linux`, `standalone-windows` | `tests/standalone.sh` with every compiler removed from `PATH` |
 | `editor` | the VS Code extension's tests and package |

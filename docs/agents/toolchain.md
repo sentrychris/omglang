@@ -735,6 +735,10 @@ working. The product site rewrites five `let` header lines of
 - `scripts/build.sh` builds twice (the old `bin/omg` builds stage 1,
   stage 1 builds the result), and `tests/standalone.sh` checks that a
   further rebuild is byte-identical.
+- `omg` writes the same `bin/omg` and `bin/omg.exe` in every folder and on
+  every system (`tests/rebuild.sh`), because the table of source files has
+  names from the program's own folder (`names_for_others` in
+  `compiler.omg`) wherever the output is kept.
 
 ## Debugging a wrong answer
 
