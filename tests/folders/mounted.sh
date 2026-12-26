@@ -80,6 +80,8 @@ cut_again() {
 
 mkdir -p "$D/m"
 in_memory() { # ARGS...: a folder at $D/m
+    # The one before has said "ready" there as well.
+    rm -f "$D/memory.log"
     "$BIN/inmemory" "$D/m" "$@" > "$D/memory.log" 2>&1 &
     MEMORY=$!
     # Without it the calls would only compare two ordinary directories.
@@ -222,7 +224,7 @@ mkdir -p "$S"/{private,lock,state,cache,pid} "$D/ft-share"
 samba() {
     local name=$1 line
     shift
-    SMB=$((20000 + RANDOM % 20000))
+    SMB=$((20000 + RANDOM % 12000))
     mkdir -p "$S/$name"/{lock,state,cache,pid}
     {
         echo "[global]"

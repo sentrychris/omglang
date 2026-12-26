@@ -84,7 +84,7 @@ mkdir "$OSS_W/songs" "$OSS_W/silence"
 "$OMG_NATIVE" --build tests/print/raster.omg "$OSS_W/raster" > /dev/null
 mkdir "$OSS_W/paper"
 for ((oss_i = 0; oss_i < 20; oss_i++)); do
-    oss_port=$((20000 + RANDOM % 20000))
+    oss_port=$((20000 + RANDOM % 12000))
     "$OSS_W/printer" "$oss_port" "$OSS_W/paper" office > "$OSS_W/printer.out" 2>&1 < /dev/null &
     OSS_PRINTER=$!
     for ((oss_j = 0; oss_j < 100; oss_j++)); do
@@ -462,7 +462,7 @@ fi
 # one here, and then QEMU ends at once.
 "$OMG_NATIVE" --build tools/ssh/ssh.omg "$OSS_W/ssh" > /dev/null
 for oss_i in 1 2 3 4 5; do
-    oss_ssh=$((20000 + RANDOM % 20000))
+    oss_ssh=$((20000 + RANDOM % 12000))
     oss_start uefi -bios "$OSS_OVMF" -device qemu-xhci,id=usb -device usb-kbd -acpitable file=tests/power/qemu.aml \
         -device intel-hda -device hda-output,audiodev=snd0 -audiodev none,id=snd0 \
         -chardev "socket,id=adapter,server=on,wait=off,path=$OSS_W/adapter.sock" -device usb-redir,chardev=adapter,bus=usb.0 \

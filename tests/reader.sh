@@ -186,7 +186,7 @@ else
     export OMG_NAMES_PORT=9
     mkdir -p "$RD/printer"
     for try in 1 2 3 4 5; do
-        PRINTER_PORT=$((20000 + RANDOM % 20000))
+        PRINTER_PORT=$((20000 + RANDOM % 12000))
         "$RD/bin/printer" "$PRINTER_PORT" "$RD/printer" office > /dev/null 2>&1 < /dev/null &
         PRINTER_PID=$!
         disown "$PRINTER_PID"                  # not one that `wait` waits for

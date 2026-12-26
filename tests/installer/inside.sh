@@ -3,7 +3,7 @@
 # how far the window is. /tmp/said-installer has what it shows, as a screen reader would
 # read it.
 
-say() { echo "test: $*" > /dev/kmsg; }
+say() { echo "test: $*" > /dev/kmsg; echo "$*" > /tmp/word; }
 until_said() { until grep -q -e "$1" /tmp/said-installer 2> /dev/null; do sleep 0.2; done; }
 
 # progress <who>: until it is installed. How long that takes is up to the disk, so it is
@@ -23,7 +23,7 @@ progress() {
 
 until_said 'textbox "Your password" \[focused\]'
 say "installer: the password"
-until_said 'sdb, 1[.]0 GB'
+until_said 'sdb, 2[.]1 GB'
 say "installer: the disks"
 until_said 'textbox "Name of the computer".*\[focused\]'
 say "installer: the computer"
@@ -44,7 +44,7 @@ bar_said 'textbox "Search" \[focused\]'
 say "launcher again"
 until_said 'textbox "Your password" \[focused\]'
 say "installer again: the password"
-until_said 'sdc, 964 MB'
+until_said 'sdc, 1[.]5 GB'
 say "installer again: the disks"
 until_said 'textbox "Name of the computer".*\[focused\]'
 say "installer again: the computer"

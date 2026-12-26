@@ -332,7 +332,7 @@ ost_handover() {
 # --- a stick that was copied badly ------------------------------------------------------------------
 
 ost_damaged() {
-    local n=damaged
+    local n=damaged i
     cp "$OST_W/small-stick.img" "$OST_P/$n.stick"
     mtype -i "$OST_P/$n.stick@@1M" ::/OMGOS/SYSTEM.BIN > "$OST_P/system.bin"
     printf 'x' | dd of="$OST_P/system.bin" bs=1 seek=1000000 conv=notrunc status=none
@@ -344,6 +344,12 @@ ost_damaged() {
     else
         fail "a stick that was copied badly says so" "$(ost_tail)"
     fi
+    # it is on the screen first, and then on the stick
+    for ((i = 0; i < OST_TIMEOUT * 2; i++)); do
+        ost_read "$n" /REPORT/001/1-FIRMW.TXT | grep -q "SYSTEM.BIN has changed" && break
+        kill -0 "$OST_PID" 2>/dev/null || break
+        sleep 0.5
+    done
     ost_stop
     assert_contains "also in the report" "SYSTEM.BIN has changed" "$(ost_read "$n" /REPORT/001/1-FIRMW.TXT)"
 }
@@ -376,18 +382,23 @@ ost_desktop() {
     else
         fail "the desktop is there, and the report says so" "$(ost_tail)"
     fi
-    # The window "First try" is open by itself. Its second page, the first answer, a remark.
-    # On a slow machine it may take a while: until the answer has come, begin again.
-    for ((i = 0; i < 6; i++)); do
-        sleep 3
-        for key in down tab spc tab h i; do
-            ost_tell "sendkey $key"
-            sleep 0.7
-        done
-        sleep 3
+    # The window "First try" is open by itself, and says so in the report. Keys that come
+    # before it would leave the rest at the wrong places.
+    for ((i = 0; i < OST_TIMEOUT * 2; i++)); do
+        [ -n "$(ost_read "$n" /REPORT/001/5-ANSWERS.TXT)" ] && break
+        kill -0 "$OST_PID" 2>/dev/null || break
+        sleep 0.5
+    done
+    # Its second page, the first answer, a remark
+    sleep 2
+    for key in down tab spc tab h i; do
+        ost_tell "sendkey $key"
+        sleep 0.7
+    done
+    for ((i = 0; i < 60; i++)); do
         case "$(ost_read "$n" /REPORT/001/5-ANSWERS.TXT)" in *": It works"*hi*) break ;; esac
-        ost_tell "sendkey shift-tab"
-        ost_tell "sendkey shift-tab"
+        kill -0 "$OST_PID" 2>/dev/null || break
+        sleep 0.5
     done
     assert_contains "what somebody answers in the window is in the report" ": It works" "$(ost_read "$n" /REPORT/001/5-ANSWERS.TXT)"
     assert_contains "and what they add" "hi" "$(ost_read "$n" /REPORT/001/5-ANSWERS.TXT)"

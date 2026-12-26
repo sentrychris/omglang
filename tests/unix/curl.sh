@@ -1,14 +1,14 @@
 # curl asks a small web server (webserver.omg), which writes down what it was asked.
 unset http_proxy https_proxy all_proxy
 try() { tries=0; until "$@"; do [ $tries -lt 100 ] || return 1; sleep 0.1; tries=$((tries+1)); done; }
-webserver 47021 log > /dev/null &
-at=http://127.0.0.1:47021
+webserver 17021 log > /dev/null &
+at=http://127.0.0.1:17021
 try curl -s -o ready $at/empty; rm -f ready log
 t() { printf '%s\n' "\$ curl $*"; curl -sS "$@"; echo "= $?"; if [ -f log ]; then cat log; rm log; fi; }
 
 echo "-- showing"
 t $at/text
-t 127.0.0.1:47021/text
+t 127.0.0.1:17021/text
 t -i $at/text
 t -I $at/text
 t -i $at/hello
@@ -56,7 +56,7 @@ t -H 'X-A: b' -H 'Accept: text/html' -H 'Empty;' -H 'Host: other' $at/text
 t -H 'Accept:' $at/text
 t -A me -e http://from/ $at/text
 t -u me:secret $at/text
-t http://you:p%40ss@127.0.0.1:47021/text
+t http://you:p%40ss@127.0.0.1:17021/text
 t --oauth2-bearer abc $at/text
 t -r 4-6 $at/range
 t -H 'Content-Type: x/y' -d a $at/echo
@@ -101,7 +101,7 @@ t $at/cut
 t $at/cutchunk
 t $at/silent
 t $at/junk
-t http://127.0.0.1:47029/
+t http://127.0.0.1:17029/
 t foo://127.0.0.1/
 t "$at/a b"
 t
@@ -109,23 +109,23 @@ t --nosuch $at/text
 t -m 1 $at/slow
 t -o /nosuch/dir/x $at/text
 t -d @nosuch $at/echo
-t $at/text http://127.0.0.1:47029/ 
-t http://127.0.0.1:47029/ $at/text
-t --fail-early http://127.0.0.1:47029/ $at/text
+t $at/text http://127.0.0.1:17029/ 
+t http://127.0.0.1:17029/ $at/text
+t --fail-early http://127.0.0.1:17029/ $at/text
 echo "-- once more"
 t --retry 2 --retry-delay 1 $at/twice
 t --retry 1 --retry-delay 1 $at/broken
 echo "-- through another one"
-t -x 127.0.0.1:47021 http://example.com/echo
-t -x http://me:pw@127.0.0.1:47021 'http://example.com:81/echo?x'
+t -x 127.0.0.1:17021 http://example.com/echo
+t -x http://me:pw@127.0.0.1:17021 'http://example.com:81/echo?x'
 http_proxy=$at t http://example.com/echo
 http_proxy=$at no_proxy=example.org,127.0.0.1 t $at/echo
-t -x 127.0.0.1:47021 --noproxy 127.0.0.1 $at/echo
-t --resolve example.com:47021:127.0.0.1 http://example.com:47021/echo
+t -x 127.0.0.1:17021 --noproxy 127.0.0.1 $at/echo
+t --resolve example.com:17021:127.0.0.1 http://example.com:17021/echo
 echo "-- what -w tells"
 t -o /dev/null -w '%{http_code} %{response_code} %{size_download} %{size_header} %{url_effective} %{num_redirects} [%{content_type}] [%{redirect_url}] %{method} %{http_version} %{remote_ip} %{remote_port} %{scheme} %{exitcode} %{num_connects} %% %header{location}\n\t.\n' $at/to
 t -L -o b1 -w '%{http_code} %{num_redirects} %{num_connects} %{filename_effective} %{size_download}\n' $at/to
-t -w '%{http_code} %{exitcode}\n' http://127.0.0.1:47029/
+t -w '%{http_code} %{exitcode}\n' http://127.0.0.1:17029/
 t -d abc -w '%{size_upload} %{method}\n' $at/echo
 t -D heads -o /dev/null $at/to; cat heads
 t -D - $at/echo

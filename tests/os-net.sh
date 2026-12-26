@@ -386,7 +386,7 @@ assert_contains "the web server builds" "built:" "$osn_build"
 mkdir "$OSN_W/www"
 { echo "Hello from the host"; head -c 50000 /dev/zero | tr '\0' 'x'; } > "$OSN_W/www/page.txt"
 for osn_try in 1 2 3 4 5; do
-    osn_http_port=$((20000 + RANDOM % 20000))
+    osn_http_port=$((20000 + RANDOM % 12000))
     "$OSN_W/http_server" "$OSN_W/www" "$osn_http_port" --quiet > "$OSN_W/http.out" 2>&1 &
     osn_http=$!
     sleep 0.3
@@ -419,7 +419,7 @@ if command -v openssl >/dev/null 2>&1; then
             -keyout "$OSN_W/$osn_p.key" -out "$OSN_W/$osn_p.pem" -subj "/CN=$osn_p" \
             -addext "subjectAltName=IP:10.0.2.2" >/dev/null 2>&1
         for osn_try in 1 2 3 4 5; do
-            osn_https_port=$((20000 + RANDOM % 20000))
+            osn_https_port=$((20000 + RANDOM % 12000))
             (cd "$OSN_W/www" && exec openssl s_server -accept "$osn_https_port" -WWW -quiet \
                 -cert "$OSN_W/$osn_p.pem" -key "$OSN_W/$osn_p.key") >/dev/null 2>&1 &
             osn_pid=$!
@@ -450,7 +450,7 @@ for osn_p in tools/wifi/raw/tap.omg:omg-tap tools/usb/raw/talk.omg:omg-usb-talk;
 done
 # As long as a real one: 45064 bytes, 1024 bytes, and what they are does not matter here.
 { printf '\x08\xb0\0\0\0\x04\0\0'; head -c 46112 /dev/urandom; } > "$OSN_W/mt7601u.bin"
-osn_build=$("$OSN_W/build_os" --add "$OSN_W/sh=bin/sh" --add "$OSN_W/mkdir=bin/mkdir" --add "$OSN_W/sleep=bin/sleep" --add "$OSN_W/grep=bin/grep" --add "$OSN_W/omg-wifi=bin/omg-wifi" --add "$OSN_W/omg-tap=bin/omg-tap" --add "$OSN_W/omg-usb-talk=bin/omg-usb-talk" \
+osn_build=$("$OSN_W/build_os" --size 32 --add "$OSN_W/sh=bin/sh" --add "$OSN_W/mkdir=bin/mkdir" --add "$OSN_W/sleep=bin/sleep" --add "$OSN_W/grep=bin/grep" --add "$OSN_W/omg-wifi=bin/omg-wifi" --add "$OSN_W/omg-tap=bin/omg-tap" --add "$OSN_W/omg-usb-talk=bin/omg-usb-talk" \
     --add "$OSN_W/mt7601u.bin=usr/lib/firmware/mt7601u.bin" --add tests/os-net/wifi.sh=check/wifi.sh "$OSN_W/wifi-disk" 2>&1)
 assert_contains "and one for Wi-Fi" "OMG-OS Image Build Complete" "$osn_build"
 
@@ -729,7 +729,7 @@ osn_programs() {
     trap '' PIPE
     mkfifo "$OSN_W/programs.mon"
     for try in 1 2 3 4 5; do
-        port=$((20000 + RANDOM % 20000))
+        port=$((20000 + RANDOM % 12000))
         : > "$log"
         "$OSN_QEMU" -m 256M -smp 4 -display none -snapshot -drive "format=raw,file=$OSN_W/programs-disk.img" \
             -serial "file:$log" -monitor stdio \

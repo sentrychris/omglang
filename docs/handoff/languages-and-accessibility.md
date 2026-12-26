@@ -111,9 +111,10 @@ display or a screen reader every day, and one reader for each language.
   fixed directory to get the same bytes. Changing `archive.pack` or
   `tools/lib/deflate.omg` changes the hashes of newly packed archives.
 - File names on OMG OS have at most 63 bytes; packages keep to that.
-- With all languages the system takes about 345 MB. Its disk has 512 MiB, and
-  the installer wants 840 MB, because it keeps room for a second system.
-  Tests that install need disks larger than that.
+- The whole system takes about 460 MiB. Its disk has 640 MiB, and the installer
+  wants about 1.1 GB, because it keeps room for a second system. Tests that
+  install need disks larger than that: on a smaller one the installer does not
+  go on, and the test only says that the next page never came.
 
 ## How mistakes were found
 

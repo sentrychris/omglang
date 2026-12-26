@@ -110,7 +110,7 @@ osk_check() {
         kill -0 "$OSK_PID" 2> /dev/null || break
         sleep 0.1
     done
-    fail "$2" "$(tail -n 15 "$OSK_LOG" | tr -d '\r')"
+    fail "$2" "$(tail -n 80 "$OSK_LOG" | tr -d '\r')"
     return 1
 }
 
