@@ -1,0 +1,388 @@
+;;;omg
+
+# tools/vi/text.omg: the text that is edited
+#
+# Lines are byte lists without their newline, counted from 1. Nobody writes
+# into one: a line that changes is replaced by another. All changes go through
+# `set`, `add` and `cut` here, which remember what was there before, so that
+# it can be undone, and move the marks along.
+#
+# The lines are in two heaps with a gap between them: those before it in
+# order, those after it from the last to the first. The gap goes where lines
+# are added or taken away, which costs nothing as long as this happens at
+# about the same place, however long the text is.
+
+import "chars.omg" as chars
+
+alloc t := {
+    front: [to_bytes([])], back: [],
+    empty: true,                    # no line at all, not even an empty one: a new file
+    marks: {},                      # name: [line, place]
+    jumps: [], jump: 0,             # places that were left for others far away, for Ctrl-O
+    undo: [], redo: [],             # steps, the newest last
+    open: none,                     # the step that is being done
+    keep_open: 0,                   # above 0: what comes now belongs to one step
+    serial: 0, now: 0, saved: 0,    # the number of the last step, of the one the text is at, and of the one in the file
+    line: 0, before: none, before_at: 0,        # for U: a line, and what it was before its changes
+    watch: true,                    # may a change make another line the one for U?
+    changes: 0,                     # counts, for who keeps something about the text
+    picked: none,                   # for :g, which lines it still has to go to: {front, back, low}, like the lines
+    others: []                      # lists of places [line, place] of other parts, which move along as well
+}
+
+# A text of these lines, with nothing to undo.
+proc begin(lines) {
+    alloc none_at_all := length(lines) == 0
+    t.front := none_at_all ? [to_bytes([])] : lines
+    t.back := []
+    t.empty := none_at_all
+    t.marks := {}
+    t.jumps := []
+    t.jump := 0
+    t.undo := []
+    t.redo := []
+    t.open := none
+    t.keep_open := 0
+    t.serial := 0
+    t.now := 0
+    t.saved := 0
+    t.line := 0
+    t.before := none
+    t.changes += 1
+}
+
+proc count() { return length(t.front) + length(t.back) }
+
+proc line(n) {
+    alloc k := length(t.front)
+    return n <= k ? t.front[n - 1] : t.back[length(t.back) - (n - k)]
+}
+
+# The lines a to b.
+proc lines(a, b) {
+    alloc out := []
+    for n in a..=b { append(out, line(n)) }
+    return out
+}
+
+# === changing ================================================================
+
+# Lets `old` lines after line `top` go and puts `new` in their place. Returns
+# the ones that went.
+proc swap(top, old, new) {
+    alloc gap := top + old
+    alloc front := t.front
+    alloc back := t.back
+    if t.picked != none { swap_picked(top, old, length(new)) }
+    loop length(front) > gap { append(back, list_pop(front)) }
+    loop length(front) < gap { append(front, list_pop(back)) }
+    alloc gone := []
+    if old == 1 {
+        append(gone, list_pop(front))
+    } elif old > 1 {
+        gone := front[top:]
+        list_truncate(front, top)
+    }
+    for one in new { append(front, one) }
+    t.changes += 1
+    return gone
+}
+
+# --- lines that :g goes to ---------------------------------------------------
+
+# From now on it is known of each line whether it was picked, wherever it
+# goes. `which` says it for all lines, with 1 for yes. New lines are not.
+proc pick(which) {
+    alloc gap := length(t.front)
+    t.picked := {front: which[:gap], back: which[gap:][::-1], low: 1}
+}
+
+proc swap_picked(top, old, new) {
+    alloc p := t.picked
+    alloc front := p.front
+    alloc back := p.back
+    loop length(front) > top + old { append(back, list_pop(front)) }
+    loop length(front) < top + old { append(front, list_pop(back)) }
+    # Lines that become others stay picked: of more than there were the last.
+    alloc was := front[top:]
+    list_truncate(front, top)
+    for n in old..new { append(front, 0) }
+    for n in 0..(old < new ? old : new) { append(front, was[n]) }
+    # Before the line `low` there is none.
+    if p.low > top + old { p.low += new - old } elif p.low > top { p.low := top + 1 }
+}
+
+# The first line that is still picked, which it then is no more, or none.
+proc next_picked() {
+    alloc p := t.picked
+    alloc size := length(p.front)
+    alloc all := size + length(p.back)
+    alloc n := p.low
+    loop n <= all {
+        if n <= size {
+            if p.front[n - 1] == 1 {
+                p.front[n - 1] := 0
+                break
+            }
+        } elif p.back[all - n] == 1 {
+            p.back[all - n] := 0
+            break
+        }
+        n += 1
+    }
+    p.low := n
+    return n <= all ? n : none
+}
+
+# The lines a to b are not picked any more.
+proc not_picked(a, b) {
+    alloc p := t.picked
+    if p == none { return none }
+    alloc size := length(p.front)
+    for n in a..=b { if n <= size { p.front[n - 1] := 0 } else { p.back[size + length(p.back) - n] := 0 } }
+}
+
+proc pick_none() { t.picked := none }
+
+# Where the cursor is when a step begins; vi.omg sets it.
+alloc cursor := {line: 1, at: 0}
+
+proc step() {
+    if t.open == none {
+        t.serial += 1
+        t.open := {line: cursor.line, at: cursor.at, entries: [], from: t.now, number: t.serial, empty: t.empty}
+        t.now := t.serial
+        append(t.undo, t.open)
+        t.redo := []
+    }
+    return t.open
+}
+
+# What comes next is a step of its own.
+proc close_step() {
+    if t.keep_open == 0 { t.open := none }
+}
+
+# Remembers that `old` lines after `top` were replaced by `many` others.
+proc remember(top, gone, many) {
+    append(step().entries, [top, gone, many])
+}
+
+# Remembers for U what a line is before it changes.
+proc keep_line(n) {
+    if n == t.line or not t.watch { return none }
+    t.line := n
+    t.before := line(n)
+    t.before_at := n == cursor.line ? cursor.at : 0
+}
+
+# Line n becomes b.
+proc set(n, b) {
+    alloc entries := step().entries
+    alloc known := false
+    alloc k := length(entries) - 1
+    alloc tries := 0
+    loop k >= 0 and tries < 10 and not known {
+        alloc [top, gone, many] := entries[k]
+        if length(gone) != many or (many > 1 and n > top and n <= top + many) { break }
+        known := many == 1 and top == n - 1
+        k -= 1
+        tries += 1
+    }
+    keep_line(n)
+    alloc was := swap(n - 1, 1, [b])
+    if not known { remember(n - 1, was, 1) }
+    t.empty := false
+    t.marks["."] := [n, 0]
+}
+
+# New lines after line n (0: before all others).
+proc add(n, new) {
+    alloc many := length(new)
+    if many == 0 { return none }
+    remember(n, swap(n, 0, new), many)
+    shift(n + 1, 0x7FFFFFFF, many)
+    t.empty := false
+    t.marks["."] := [n + 1, 0]
+}
+
+# Takes the lines a to b away. There is always a line: the last one becomes
+# empty instead.
+proc cut(a, b) {
+    alloc many := b - a + 1
+    if many >= count() {
+        remember(0, swap(0, count(), [to_bytes([])]), 1)
+        t.empty := true
+    } else {
+        remember(a - 1, swap(a - 1, many, []), 0)
+    }
+    t.line := 0
+    lose(a, b)
+    t.marks["."] := [min_of(a, count()), 0]
+}
+
+# The lines a to b go behind the line `to`, which is none of them, and their
+# marks with them.
+proc move(a, b, to) {
+    alloc many := b - a + 1
+    alloc lines := lines(a, b)
+    alloc kept := {}
+    for name in dict_keys(t.marks) {
+        alloc one := t.marks[name]
+        if one[0] >= a and one[0] <= b { kept[name] := [one[0] - a, one[1]] }
+    }
+    cut(a, b)
+    alloc after := to > b ? to - many : to
+    add(after, lines)
+    for name in dict_keys(kept) { t.marks[name] := [after + 1 + kept[name][0], kept[name][1]] }
+}
+
+# The lines a to b become others, of which there is at least one. As one
+# change, so that the cursor is where it was when it is undone.
+proc replace(a, b, new) {
+    alloc was := b - a + 1
+    alloc now := length(new)
+    if was == 1 and now == 1 { return set(a, new[0]) }
+    if was == 1 { keep_line(a) }
+    remember(a - 1, swap(a - 1, was, new), now)
+    t.empty := false
+    if now != was and t.line > a and t.line <= b { t.line := 0 }
+    if now < was { lose(a + now, b) } elif now > was { shift(b + 1, 0x7FFFFFFF, now - was) }
+    t.marks["."] := [a, 0]
+}
+
+proc min_of(a, b) { return a < b ? a : b }
+
+# --- marks -------------------------------------------------------------------
+
+# Those that stay near when their line goes.
+alloc STAY := ["[", "]", "<", ">", "\""]
+
+# The marks in the lines from..to move by `by` lines.
+proc shift(from, to, by) {
+    for name in dict_keys(t.marks) {
+        alloc one := t.marks[name]
+        if one[0] >= from and one[0] <= to { t.marks[name] := [one[0] + by, one[1]] }
+    }
+    for list in [t.jumps, *t.others] {
+        for one in list {
+            if one[0] >= from and one[0] <= to { one[0] += by }
+        }
+    }
+    if t.line >= from { t.line += by }
+}
+
+# The lines a to b are gone, with the marks in them.
+proc lose(a, b) {
+    for name in dict_keys(t.marks) {
+        alloc one := t.marks[name]
+        if one[0] >= a and one[0] <= b {
+            if name in STAY {
+                t.marks[name] := [a > 1 ? a - 1 : 1, one[1]]
+            } elif name == "'" {
+                t.marks[name] := [0, 0]
+            } else { dict_delete(t.marks, name) }
+        }
+    }
+    for list in [t.jumps, *t.others] {
+        for one in list {
+            if one[0] >= a and one[0] <= b { one[0] := a > 1 ? a - 1 : 1 }
+        }
+    }
+    shift(b + 1, 0x7FFFFFFF, a - b - 1)
+}
+
+# === undoing =================================================================
+
+# Takes the newest step back, or does the last one that was taken back again.
+# Returns [line, place or none, lines that are there now, lines that were]:
+# without a place the cursor goes to the first sign of the line. None when
+# there is nothing to do.
+proc back() { return turn(t.undo, t.redo, true) }
+
+proc again() { return turn(t.redo, t.undo, false) }
+
+proc turn(from, to, undoing) {
+    t.open := none
+    if length(from) == 0 { return none }
+    alloc one := list_pop(from)
+    alloc marks := {**t.marks}
+    alloc best := none              # the first line of what changed, less one
+    alloc goes := one.line
+    alloc turned := []
+    alloc first := count()
+    alloc end := 0
+    alloc more := 0
+    alloc fewer := 0
+    alloc was_empty := t.empty
+    for k in 0..length(one.entries) {
+        alloc entry := one.entries[length(one.entries) - 1 - k]
+        alloc [top, old, many] := entry
+        alloc size := length(old)
+        if best == none or top < best {
+            if one.line >= top and one.line <= top + size + 1 {
+                best := one.line - 1
+                goes := one.line
+            } else {
+                # The first line that is not the same.
+                alloc i := 0
+                loop i < size and i < many and line(top + 1 + i) == old[i] { i += 1 }
+                if i < size or (best == none and k == length(one.entries) - 1) {
+                    best := top + (i < size ? i : 0)
+                    goes := best + 1
+                }
+            }
+        }
+        append(turned, [top, swap(top, many, old), size])
+        if many != size { t.marks := marks_after(t.marks, top + 1, top + many, size - many) }
+        if top + 1 < first { first := top + 1 }
+        if size == 0 and top + 1 > end { end := top + 1 } elif top + size > end { end := top + size }
+        more += size
+        fewer += many
+    }
+    t.empty := one.empty
+    one.empty := was_empty
+    one.entries := turned
+    append(to, one)
+    t.now := undoing ? one.from : one.number
+    # Marks that went with their lines come back.
+    for name in dict_keys(marks) {
+        if undoing and has_key(one, "marks") and not has_key(t.marks, name) and has_key(one.marks, name) { t.marks[name] := one.marks[name] }
+    }
+    t.marks["["] := [min_of(first, count()), 0]
+    t.marks["]"] := [min_of(end, count()), 0]
+    if goes > count() { goes := count() }
+    if one.line + 1 == goes and goes > 1 { goes -= 1 }
+    return [goes, goes == one.line ? one.at : none, more, fewer]
+}
+
+proc marks_after(marks, a, b, by) {
+    t.marks := marks
+    if b >= a and by < 0 and b - a + 1 == -by { lose(a, b) } else { shift(b + 1, 0x7FFFFFFF, by) }
+    return t.marks
+}
+
+# There is no line that U could bring back.
+proc forget_line() { t.line := 0 }
+
+# U: the line whose changes came last, as it was before them. Returns the
+# place of the cursor, or none.
+proc line_back() {
+    if t.line == 0 or t.line > count() { return none }
+    alloc n := t.line
+    alloc [was, at] := [t.before, t.before_at]
+    alloc now := line(n)
+    set(n, was)
+    t.line := n
+    t.before := now
+    t.before_at := cursor.line == n ? cursor.at : at
+    return [n, at]
+}
+
+# Is there something that the file does not have?
+proc is_changed() { return t.now != t.saved }
+
+proc is_saved() { t.saved := t.now }
+
+# The file is not what the text began as, or will not be after undoing.
+proc never_saved() { t.saved := -1 }

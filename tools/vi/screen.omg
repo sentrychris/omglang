@@ -1,0 +1,469 @@
+;;;omg
+
+# tools/vi/screen.omg: drawing
+#
+# draw() makes the whole picture anew, as a list of rows, and sends those
+# that are not what they were. It is called before a key is waited for, so
+# nothing else has to know that there is a screen.
+
+import "state.omg" as state
+import "text.omg" as text
+import "chars.omg" as chars
+import "keys.omg" as keys
+import "view.omg" as view
+import "moves.omg" as moves
+import "objects.omg" as objects
+import "expr.omg" as expr
+import "prompt.omg" as prompt
+import "term.omg" as term
+import "../unix/lib/cmd.omg" as cmd
+
+alloc ed := state.ed
+alloc set := state.set
+
+alloc PLAIN := 0
+alloc FOUND := 1
+alloc CHOSEN := 2
+alloc SPECIAL := 3
+alloc NUMBER := 4
+alloc WRONG := 5
+alloc MODE := 6
+alloc LOOKS := [to_bytes("\x1b[0m"), to_bytes("\x1b[0;30;43m"), to_bytes("\x1b[0;7m"), to_bytes("\x1b[0;34m"), to_bytes("\x1b[0;33m"), to_bytes("\x1b[0;37;41m"), to_bytes("\x1b[0;1m")]
+
+alloc s := {
+    rows: [],                       # what is on the screen
+    hit: none,                      # a match to be shown while it is typed, or while :s asks: [line, from, to]
+    asks: "",                       # a question at the bottom
+    last_match: [none, none]        # an expression, and what it was made from
+}
+
+# --- one line of the text ----------------------------------------------------
+
+# Which bytes of line n are selected: [from, to, the end of the line as well],
+# or cells for a block, or none.
+proc chosen(n) {
+    if not state.selecting() { return none }
+    alloc [a, b] := state.is_before(state.place(), ed.from) ? [state.place(), ed.from] : [ed.from, state.place()]
+    if n < a[0] or n > b[0] { return none }
+    alloc line := text.line(n)
+    if ed.mode == "lines" { return [0, length(line), true] }
+    if ed.mode == "visual" { return [n == a[0] ? a[1] : 0, n == b[0] ? chars.after(line, b[1]) : length(line), n < b[0] or b[1] >= length(line)] }
+    # The cells of a block
+    alloc cells := proc(place) {
+        alloc one := text.line(place[0])
+        alloc from := chars.cell_at(one, place[1], set.tabstop)
+        return [from, from + (place[1] < length(one) ? chars.cells(one, place[1], from, set.tabstop) : 1)]
+    }
+    alloc [p, q] := [cells(a), cells(b)]
+    alloc left := p[0] < q[0] ? p[0] : q[0]
+    alloc right := ed.want < 0 ? 0x7FFFFFFF : p[1] > q[1] ? p[1] : q[1]
+    alloc [from, _] := chars.at_cell(line, left, set.tabstop)
+    alloc to := right == 0x7FFFFFFF ? length(line) : chars.after(line, chars.at_cell(line, right - 1, set.tabstop)[0])
+    return [from, to, false]
+}
+
+# The matches in a line, as [from, to].
+proc found(n) {
+    if s.hit != none and s.hit[0] == n { return [[s.hit[1], s.hit[2]]] }
+    if not set.hlsearch or not ed.bright or ed.look == none or s.hit != none { return [] }
+    alloc key := [ed.look.bytes, set.ignorecase, set.smartcase and not ed.look.no_smart, set.magic]
+    if s.last_match[1] != key {
+        alloc re := none
+        try { re := moves.compile(ed.look.bytes, ed.look.no_smart) } except e { }
+        s.last_match := [re, key]
+    }
+    if s.last_match[0] == none { return [] }
+    alloc out := []
+    moves.prepare()
+    try {
+        for hit in moves.matches(s.last_match[0], n) {
+            if hit[0] == n { append(out, [hit[1], hit[2] > n ? length(text.line(n)) : hit[3]]) }
+        }
+    } except e { }
+    return out
+}
+
+# The rows of line n, `most` of them after the first `skip`, and where the
+# cursor is in them: [rows, row, column].
+proc rows_of(n, skip, most) {
+    alloc b := text.line(n)
+    alloc width := view.columns()
+    alloc marks := found(n)
+    alloc area := chosen(n)
+    alloc rows := []
+    alloc row := to_bytes([])
+    alloc column := 0
+    alloc look := PLAIN
+    alloc cursor := none
+    alloc here := n == ed.line
+    alloc cell := 0
+    alloc left := set.wrap ? 0 : ed.left
+    alloc full := false
+    alloc margin := view.margin()
+
+    proc begin() {
+        row := to_bytes([])
+        if margin > 0 {
+            alloc number := set.relativenumber and not (here and set.number) ? (n > ed.line ? n - ed.line : ed.line - n) : n
+            alloc words := length(rows) == 0 ? f"{number}" : ""
+            words := here and set.number and set.relativenumber ? cmd.pad_right(words, margin - 1) : cmd.pad_left(words, margin - 1)
+            row := LOOKS[NUMBER] + to_bytes(words + " ") + LOOKS[PLAIN]
+        }
+        look := PLAIN
+        column := 0
+    }
+    proc end() {
+        if look != PLAIN { row := row + LOOKS[PLAIN] }
+        append(rows, [row, column + margin])
+        if not set.wrap { full := true }
+        begin()
+    }
+    proc put(sign, wide, how) {
+        if not set.wrap {
+            if cell < left {
+                cell += wide
+                return none
+            }
+            if column + wide > width {
+                full := true
+                return none
+            }
+        } elif column + wide > width { end() }
+        if how != look {
+            row := row + LOOKS[how]
+            look := how
+        }
+        for c in sign { append(row, c) }
+        column += wide
+        cell += wide
+    }
+    proc note() { cursor := [length(rows), column] }
+
+    begin()
+    alloc i := 0
+    alloc k := 0
+    alloc size := length(b)
+    alloc at_end := state.cursor_cell()
+    loop i < size and not full and length(rows) <= skip + most {
+        alloc c := b[i]
+        loop k < length(marks) and i >= marks[k][1] { k += 1 }
+        alloc how := area != none and i >= area[0] and i < area[1] ? CHOSEN : k < length(marks) and i >= marks[k][0] ? FOUND : PLAIN
+        if here and i == ed.at {
+            # A character of two cells that does not fit begins the next row.
+            if set.wrap and column + 1 >= width and c >= 0x80 and chars.cells(b, i, cell, set.tabstop) == 2 and column > 0 { end() }
+            if set.wrap and column >= width { end() }
+            note()
+        }
+        if c >= 32 and c < 0x7F {
+            alloc sign := bytes_repeat(c, 1)
+            put(sign, 1, how)
+            i += 1
+        } elif c == 9 and not set.list {
+            alloc wide := set.tabstop - cell % set.tabstop
+            for turn in 0..wide {
+                put(BLANK, 1, how)
+                if here and i == ed.at and cell == at_end + 1 and turn > 0 {
+                    # The cursor stands at the end of a tab.
+                    cursor := [length(rows), column - 1]
+                }
+            }
+            i += 1
+        } else {
+            alloc sign := chars.shown(b, i)
+            alloc next := chars.after(b, i)
+            if c >= 0x80 and sign == b[i:next] {
+                put(sign, chars.cells(b, i, cell, set.tabstop), how)
+            } else {
+                for one in sign { put(bytes_repeat(one, 1), 1, how == PLAIN ? SPECIAL : how) }
+            }
+            i := next
+        }
+    }
+    if here and ed.at >= size and cursor == none {
+        if set.wrap and column >= width and state.inserting() { end() }
+        note()
+    }
+    if set.list and not full { put(to_bytes("$"), 1, SPECIAL) }
+    if area != none and area[2] and not full and column < width { put(BLANK, 1, CHOSEN) }
+    if set.wrap or length(rows) == 0 { end() }
+    if cursor == none { cursor := [0, 0] }
+    if cursor[1] >= width { cursor[1] := width - 1 }
+    return [rows, cursor[0], cursor[1]]
+}
+
+alloc BLANK := to_bytes(" ")
+
+# --- the whole screen --------------------------------------------------------
+
+proc size() {
+    alloc now := terminal_size(1) ?? terminal_size(0) ?? [24, 80]
+    alloc [lines, columns] := [now[0] > 1 ? now[0] : 2, now[1] > 0 ? now[1] : 80]
+    if lines == ed.lines and columns == ed.columns { return false }
+    ed.lines := lines
+    ed.columns := columns
+    forget()
+    return true
+}
+
+# What is on the screen is not known any more.
+proc forget() { s.rows := [] }
+
+proc bright(words, look) { return LOOKS[look] + to_bytes(words) + LOOKS[PLAIN] }
+
+proc draw() {
+    size()
+    alloc kept := none
+    alloc typing := prompt.p.sign != ""
+    if typing and set.incsearch and (prompt.p.sign == "/" or prompt.p.sign == "?") and length(prompt.p.text) > 0 {
+        kept := [ed.line, ed.at, ed.top, ed.message, ed.is_wrong]
+        show_match()
+    }
+    view.fit()
+    alloc height := view.height()
+    if not set.wrap { slide() }
+    # A line that is longer than the screen: the rows around the cursor.
+    alloc rows := []
+    alloc at := [0, 0]
+    alloc n := ed.top
+    loop length(rows) < height and n <= text.count() {
+        alloc skip := n == ed.top ? ed.skip : 0
+        alloc room := height - length(rows)
+        alloc one := rows_of(n, n == ed.line and n == ed.top ? 0x7FFFFFF : skip, room)
+        if n == ed.line and n == ed.top {
+            if one[1] < skip { skip := one[1] } elif one[1] >= skip + height { skip := one[1] - height + 1 }
+            if length(one[0]) <= height { skip := 0 }
+            ed.skip := skip
+        }
+        alloc fits := length(one[0]) - skip <= room
+        if not fits and n > ed.top {
+            loop length(rows) < height { append(rows, [bright("@", SPECIAL), 1]) }
+            break
+        }
+        if n == ed.line { at := [length(rows) + one[1] - skip, one[2] + view.margin()] }
+        for k in skip..length(one[0]) { if length(rows) < height { append(rows, one[0][k]) } }
+        n += 1
+    }
+    alloc below := n > text.count()
+    loop length(rows) < height { append(rows, [bright("~", SPECIAL), 1]) }
+    alloc bottom := last_row(below)
+    append(rows, bottom[0])
+    if typing or s.asks != "" { at := [height, bottom[1]] }
+    send(rows, at)
+    if kept != none {
+        state.put(kept)
+        ed.top := kept[2]
+        ed.message := kept[3]
+        ed.is_wrong := kept[4]
+        s.hit := none
+    }
+}
+
+# Without `wrap` the text moves sideways so that the cursor is seen.
+proc slide() {
+    alloc cell := state.cursor_cell()
+    alloc width := view.columns()
+    if cell < ed.left or cell >= ed.left + width {
+        alloc left := cell - width // 2
+        ed.left := left < 0 ? 0 : left
+    }
+}
+
+# While something to look for is typed, the first match is shown already.
+proc show_match() {
+    alloc [ahead, sign] := prompt.p.sign == "/" ? [true, 47] : [false, 63]
+    alloc typed := prompt.p.text
+    alloc b := moves.without_escape(typed[:moves.end_of_pattern(typed, 0, sign)], sign)
+    if length(b) == 0 { return none }
+    try {
+        alloc hit := moves.find(moves.compile(b, false), state.place(), ahead, false)
+        if hit != none and hit[0] <= text.count() {
+            ed.line := hit[0]
+            ed.at := hit[1]
+            s.hit := [hit[0], hit[1], hit[2] > hit[0] ? length(text.line(hit[0])) : hit[3]]
+        }
+    } except e { if state.words_of(e) == none { raise(f"{e}") } }
+}
+
+alloc MODES := {insert: "INSERT", replace: "REPLACE", visual: "VISUAL", lines: "VISUAL LINE", block: "VISUAL BLOCK"}
+
+# The last row: what is typed, or a message, or the mode, and on the right the
+# keys of a command that is not complete and where the cursor is. Returns it
+# with the column of the cursor, if that is there.
+proc last_row(below) {
+    alloc width := ed.columns
+    if s.asks != "" {
+        alloc b := cut(to_bytes(s.asks), width - 1)
+        return [b, b[1]]
+    }
+    if prompt.p.sign != "" {
+        # The end of a line that is too long.
+        alloc front := to_bytes(prompt.p.sign)
+        alloc shown := front
+        alloc cursor := 1
+        alloc cell := 1
+        alloc i := 0
+        alloc b := prompt.p.text
+        alloc from := 0
+        loop chars.cell_at(b[from:], prompt.p.at - from, 1) > width - 3 { from := chars.after(b, from) }
+        i := from
+        loop i < length(b) and cell < width - 1 {
+            if i == prompt.p.at { cursor := cell }
+            alloc sign := b[i] == 9 ? to_bytes("^I") : chars.shown(b, i)
+            alloc wide := b[i] == 9 ? 2 : chars.cells(b, i, 0, 1)
+            shown := shown + sign
+            cell += wide
+            i := chars.after(b, i)
+        }
+        if i == prompt.p.at { cursor := cell }
+        return [[shown, cell], cursor]
+    }
+    alloc right := ""
+    alloc room := width
+    if set.ruler and width >= 40 {
+        room := width - 19
+        right := cmd.pad_right(ruler(below), 18)
+    }
+    if set.showcmd and width >= 60 {
+        room -= 11
+        right := cmd.pad_right(ed.pending[length(ed.pending) > 10 ? -10 : 0:], 11) + right
+    }
+    alloc words := ed.message
+    alloc look := ed.is_wrong ? WRONG : PLAIN
+    if words == "" or state.inserting() and not ed.is_wrong {
+        look := MODE
+        words := set.showmode and has_key(MODES, ed.mode) ? f"-- {MODES[ed.mode]} --" : ""
+        if keys.k.register != "" { words += f"recording @{keys.k.register}" }
+    }
+    alloc left := cut(to_bytes(words), words == "" ? room : width - 1)
+    if left[1] > room - 1 { return [[LOOKS[look] + left[0] + LOOKS[PLAIN], left[1]], 0] }
+    alloc all := (words == "" ? to_bytes([]) : LOOKS[look] + left[0] + LOOKS[PLAIN])
+    if right == "" { return [[all, left[1]], 0] }
+    # Nothing in the last cell, where some terminals would scroll.
+    alloc end := length(right)
+    loop end > 0 and right[end - 1] == " " { end -= 1 }
+    return [[all + bytes_repeat(32, room - left[1]) + to_bytes(right[:end]), room + end], 0]
+}
+
+# As much of it as fits into so many cells: [bytes, cells].
+proc cut(b, width) {
+    alloc out := to_bytes([])
+    alloc cell := 0
+    alloc i := 0
+    loop i < length(b) {
+        alloc sign := b[i] == 9 ? to_bytes(" ") : chars.shown(b, i)
+        alloc wide := b[i] == 9 ? 1 : chars.cells(b, i, 0, 1)
+        if cell + wide > width { break }
+        out := out + sign
+        cell += wide
+        i := chars.after(b, i)
+    }
+    return [out, cell]
+}
+
+proc ruler(below) {
+    alloc b := state.line()
+    alloc cell := state.cursor_cell() + 1
+    alloc where := length(b) == 0 and not state.inserting() ? "0-1" : ed.at + 1 == cell ? f"{cell}" : f"{ed.at + 1}-{cell}"
+    alloc part := ""
+    if ed.top == 1 { part := below ? "All" : "Top" } elif below { part := "Bot" } else {
+        alloc before := ed.top - 1
+        alloc after := text.count() - view.bottom()
+        part := f"{before * 100 // (before + (after > 0 ? after : 0))}%"
+    }
+    return cmd.pad_right(f"{text.t.empty ? 0 : ed.line},{where}", 14) + part
+}
+
+# --- to the terminal ---------------------------------------------------------
+
+proc send(rows, at) {
+    alloc out := ["\x1b[?25l"]
+    if length(s.rows) != length(rows) {
+        s.rows := list_repeat(none, length(rows))
+        append(out, "\x1b[0m\x1b[H\x1b[2J")
+    }
+    for k in 0..length(rows) {
+        if s.rows[k] == rows[k] { continue }
+        # What is behind a row goes first, since behind a full one there is
+        # no place from which to clear.
+        append(out, f"\x1b[{k + 1};1H")
+        cmd.text(list_join(out, ""))
+        out := []
+        if rows[k][1] >= ed.columns { cmd.text("\x1b[K") }
+        cmd.put(rows[k][0])
+        if rows[k][1] < ed.columns { append(out, "\x1b[K") }
+    }
+    s.rows := rows
+    append(out, f"\x1b[{at[0] + 1};{at[1] + 1}H\x1b[?25h")
+    cmd.text(list_join(out, ""))
+    cmd.flush()
+}
+
+# --- more than fits into the last row ----------------------------------------
+
+# Shows lines that a command said, a screen at a time, and waits for a key at
+# the end. A key that is not only there to go on is the next command.
+proc pages(lines, heading) {
+    size()
+    alloc rows := []
+    if heading != "" { append(rows, to_bytes(heading)) }
+    for line in lines {
+        alloc rest := line
+        loop true {
+            alloc [part, _] := cut(rest, ed.columns - 1)
+            append(rows, part)
+            if length(rest) == 0 { break }
+            alloc used := bytes_that_fit(rest, ed.columns - 1)
+            if used >= length(rest) { break }
+            rest := rest[used:]
+        }
+    }
+    alloc height := ed.lines - 1
+    alloc from := 0
+    alloc before := term.t.before
+    term.t.before := none
+    loop true {
+        alloc to := from + height < length(rows) ? from + height : length(rows)
+        cmd.text("\x1b[0m\x1b[H\x1b[2J")
+        for k in from..to {
+            cmd.put(rows[k])
+            cmd.text("\r\n")
+        }
+        alloc last := to == length(rows)
+        alloc hint := last ? "Press Enter to go on" : ed.columns > 46 ? "-- more --  space: further, b: back, q: enough" : "-- more --"
+        cmd.text(f"\x1b[{ed.lines};1H\x1b[32m" + hint[:ed.columns < length(hint) ? ed.columns - 1 : length(hint)] + "\x1b[0m")
+        cmd.flush()
+        alloc key := term.key()
+        if key == none { break }
+        alloc name := keys.shown(key)
+        if name in ["b", "u", "k", "^B", "<up>", "<pageup>"] and from > 0 {
+            alloc by := name in ["k", "<up>"] ? 1 : height
+            from := from > by ? from - by : 0
+            continue
+        }
+        if last {
+            if not (name in ["^M", " ", "^[", "q", "^C", "<down>", "<pagedown>"]) { keys.push([key], false) }
+            break
+        }
+        if name in ["q", "^[", "^C"] { break }
+        if name == ":" {
+            keys.push([key], false)
+            break
+        }
+        from += name in ["^M", "j", "<down>"] ? 1 : height
+        if from + height > length(rows) { from := length(rows) - height }
+    }
+    term.t.before := before
+    forget()
+}
+
+proc bytes_that_fit(b, width) {
+    alloc cell := 0
+    alloc i := 0
+    loop i < length(b) {
+        alloc wide := b[i] == 9 ? 1 : chars.cells(b, i, 0, 1)
+        if cell + wide > width { break }
+        cell += wide
+        i := chars.after(b, i)
+    }
+    return i == 0 ? length(b) : i
+}

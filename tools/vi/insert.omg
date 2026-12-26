@@ -1,0 +1,651 @@
+;;;omg
+
+# tools/vi/insert.omg: typing text
+#
+# run() takes keys until Escape and puts them into the text at the cursor, or
+# over the text in replace mode.
+
+import "state.omg" as state
+import "text.omg" as text
+import "chars.omg" as chars
+import "keys.omg" as keys
+import "registers.omg" as registers
+import "changes.omg" as changes
+import "moves.omg" as moves
+import "view.omg" as view
+
+alloc ed := state.ed
+alloc set := state.set
+alloc line := state.line
+alloc is_before := state.is_before
+
+alloc AGAIN := -98              # stands behind keys that are typed once more
+
+alloc s := {
+    start: [1, 0],                  # where the typing began, or went on after a move
+    stop: [1, 0],                   # the same, but deleting before it does not change it
+    indented: false,                # the line has nothing but the indentation that came by itself
+    moved: false,                   # the cursor went elsewhere, so that this cannot be repeated
+    old: [],                        # replace mode: the bytes under each typed character
+    from: 0,                        # the first of its keys in keys.k.done
+    command: none,                  # does one command, for Ctrl-O
+    abbreviations: {},              # what a word becomes when it was typed: {word: keys}
+    choice: none                    # Ctrl-N: [what was typed, the words that fit, which of them is there]
+}
+
+proc put_bytes(b) {
+    alloc now := line()
+    alloc at := ed.at
+    text.set(ed.line, now[:at] + b + now[at:])
+    ed.at := at + length(b)
+}
+
+# === opening lines ===========================================================
+
+# A new line under this one or above it, with the same indentation if that is
+# wanted.
+proc open(below) {
+    alloc fill := set.autoindent ? changes.blanks(changes.indent_of(line())) : to_bytes([])
+    text.add(below ? ed.line : ed.line - 1, [fill])
+    text.forget_line()
+    if below { ed.line += 1 }
+    ed.at := length(fill)
+    return length(fill) > 0
+}
+
+# Enter: the rest of the line goes to the next one.
+proc break_line() {
+    alloc now := line()
+    alloc rest := now[ed.at:]
+    alloc first := now[:ed.at]
+    alloc fill := to_bytes([])
+    if set.autoindent {
+        fill := changes.blanks(changes.indent_of(first))
+        rest := rest[chars.first_sign(rest):]
+        if s.indented { first := without_blanks(first) }
+    }
+    if first != now { text.set(ed.line, first) }
+    text.add(ed.line, [fill + rest])
+    text.forget_line()
+    if ed.mode == "replace" { append(s.old, none) }
+    ed.line += 1
+    ed.at := length(fill)
+    s.indented := length(fill) > 0
+}
+
+proc without_blanks(b) {
+    alloc end := length(b)
+    loop end > 0 and chars.is_blank(b[end - 1]) { end -= 1 }
+    return b[:end]
+}
+
+# Takes the indentation away again that came by itself, if nothing followed it.
+proc drop_indent() {
+    if not s.indented { return none }
+    s.indented := false
+    alloc now := line()
+    if ed.at < length(now) and not chars.is_blank(now[ed.at]) { return none }
+    alloc from := length(without_blanks(now))
+    if from < length(now) {
+        text.set(ed.line, now[:from])
+        ed.at := from
+    }
+}
+
+# === typing ==================================================================
+
+proc type_char(c) {
+    alloc b := c < 0x80 ? to_bytes([c]) : chars.bytes_of(c)
+    if set.textwidth > 0 and c != 32 and c != 9 { wrap(c) }
+    s.indented := false
+    if ed.mode == "replace" { replace_with(b) } else { put_bytes(b) }
+}
+
+proc replace_with(b) {
+    alloc now := line()
+    alloc end := ed.at < length(now) ? chars.after(now, ed.at) : ed.at
+    append(s.old, now[ed.at:end])
+    text.set(ed.line, now[:ed.at] + b + now[end:])
+    ed.at += length(b)
+}
+
+# Goes on in a new line when this one gets longer than the text width.
+proc wrap(c) {
+    loop chars.cell_at(line(), ed.at, set.tabstop) + chars.cells_of(c, 0, 1) > set.textwidth {
+        alloc now := line()
+        alloc first := chars.first_sign(now)
+        alloc at := ed.at
+        alloc from := -1
+        alloc to := -1
+        loop at > first {
+            if chars.is_blank(now[at - 1]) {
+                alloc end := at
+                loop at > first and chars.is_blank(now[at - 1]) { at -= 1 }
+                if at <= first { break }
+                from := at
+                to := end
+                if chars.cell_at(now, at, set.tabstop) <= set.textwidth { break }
+            } else {
+                at -= 1
+            }
+        }
+        if from < 0 { return none }
+        alloc fill := set.autoindent ? changes.blanks(changes.indent_of(now[:from])) : to_bytes([])
+        alloc place := ed.at - to
+        alloc rest := now[to:]
+        if set.autoindent { rest := rest[chars.first_sign(rest):] }
+        text.set(ed.line, now[:from])
+        text.add(ed.line, [fill + rest])
+        ed.line += 1
+        ed.at := length(fill) + place
+        s.start := [ed.line, length(fill)]
+    }
+}
+
+proc type_tab() {
+    alloc stop := set.softtabstop < 0 ? state.indent_by() : set.softtabstop
+    if not set.expandtab and stop == 0 { return type_char(9) }
+    s.indented := false
+    alloc cell := chars.cell_at(line(), ed.at, set.tabstop)
+    alloc wide := stop > 0 ? stop - cell % stop : set.tabstop - cell % set.tabstop
+    if ed.mode == "replace" {
+        replace_with(changes.spaces(wide))
+        return none
+    }
+    put_bytes(changes.spaces(wide))
+    if set.expandtab { return none }
+    # Blanks before the cursor become tabs where they reach a tab stop.
+    alloc now := line()
+    alloc from := ed.at
+    loop from > 0 and chars.is_blank(now[from - 1]) { from -= 1 }
+    alloc begin := chars.cell_at(now, from, set.tabstop)
+    alloc goal := cell + wide
+    alloc fill := to_bytes([])
+    alloc at := begin
+    loop at - at % set.tabstop + set.tabstop <= goal {
+        append(fill, 9)
+        at := at - at % set.tabstop + set.tabstop
+    }
+    fill := fill + changes.spaces(goal - at)
+    text.set(ed.line, now[:from] + fill + now[ed.at:])
+    ed.at := from + length(fill)
+}
+
+# === deleting ================================================================
+
+# Backspace, Ctrl-W ("word") and Ctrl-U ("line"). One that finds nothing to
+# delete is not done again with a count or with the full stop.
+proc delete(sort) {
+    if ed.mode == "replace" {
+        if not take_back(sort) { list_pop(keys.k.done) }
+    } elif not delete_before(sort) { list_pop(keys.k.done) }
+}
+
+proc delete_before(sort) {
+    alloc now := line()
+    alloc allowed := set.backspace
+    alloc over_start := str_find(allowed, "start") >= 0 or str_find(allowed, "nostop") >= 0 or allowed == "2" or allowed == "3"
+    if (ed.line == 1 and ed.at == 0) or (not over_start and place_is(s.start)) { return false }
+    if ed.at == 0 {
+        s.indented := false
+        if not (str_find(allowed, "eol") >= 0 or allowed in ["1", "2", "3"]) { return false }
+        alloc before := text.line(ed.line - 1)
+        text.replace(ed.line - 1, ed.line, [before + now])
+        if s.start[0] == ed.line { s.start := [ed.line - 1, length(before)] }
+        if s.stop[0] == ed.line { s.stop := [ed.line - 1, length(before)] }
+        ed.line -= 1
+        ed.at := length(before)
+        return true
+    }
+    alloc from := ed.at
+    # The first time they stop where the typing began.
+    alloc start := s.stop[0] == ed.line and s.stop[1] < from ? s.stop[1] : 0
+    match sort {
+        case "char" {
+            from := chars.before(now, from)
+            alloc stop := set.softtabstop < 0 ? state.indent_by() : set.softtabstop
+            if stop > 0 and chars.is_blank(now[from]) {
+                # Back to the last stop, over blanks only.
+                alloc cell := chars.cell_at(now, ed.at, set.tabstop)
+                alloc goal := (cell - 1) // stop * stop
+                from := ed.at
+                loop from > 0 and chars.is_blank(now[from - 1]) and chars.cell_at(now, from, set.tabstop) > goal { from -= 1 }
+                alloc have := chars.cell_at(now, from, set.tabstop)
+                text.set(ed.line, now[:from] + changes.spaces(goal - have) + now[ed.at:])
+                ed.at := from + (goal > have ? goal - have : 0)
+                if s.start[0] == ed.line and s.start[1] > ed.at { s.start := [ed.line, ed.at] }
+                return true
+            }
+        }
+        case "word" {
+            loop from > 0 and from != start and chars.kind(now, chars.before(now, from)) == chars.BLANK { from := chars.before(now, from) }
+            if from > 0 and from != start {
+                alloc kind := chars.kind(now, chars.before(now, from))
+                loop from > 0 and from != start and chars.kind(now, chars.before(now, from)) == kind { from := chars.before(now, from) }
+            }
+        }
+        case "line" {
+            alloc first := set.autoindent ? chars.first_sign(now) : 0
+            loop from > 0 and from != start { from := chars.before(now, from) }
+            if first < ed.at and first > from { from := first }
+        }
+    }
+    text.set(ed.line, now[:from] + now[ed.at:])
+    ed.at := from
+    if s.start[0] == ed.line and s.start[1] > from { s.start := [ed.line, from] }
+    return true
+}
+
+proc place_is(one) { return one[0] == ed.line and one[1] == ed.at }
+
+# In replace mode what was there comes back.
+proc take_back(sort) {
+    if ed.line == 1 and ed.at == 0 { return false }
+    alloc again := true
+    alloc kind := -1
+    loop again {
+        again := sort != "char"
+        if ed.at == 0 {
+            if sort != "char" and kind != -1 { break }
+            if length(s.old) > 0 and s.old[length(s.old) - 1] == none {
+                list_pop(s.old)
+                alloc before := text.line(ed.line - 1)
+                text.replace(ed.line - 1, ed.line, [before + line()])
+                ed.line -= 1
+                ed.at := length(before)
+            } else {
+                ed.line -= 1
+                ed.at := length(line())
+            }
+            break
+        }
+        alloc now := line()
+        alloc from := chars.before(now, ed.at)
+        if sort == "word" {
+            alloc here := chars.kind(now, from)
+            if kind > 0 and here != kind { break }
+            kind := here
+        }
+        kind := kind == -1 ? 0 : kind
+        if length(s.old) > 0 and s.old[length(s.old) - 1] != none {
+            alloc was := list_pop(s.old)
+            # A tab can have been more than one space.
+            text.set(ed.line, now[:from] + was + now[ed.at:])
+        }
+        ed.at := from
+        if place_is(s.start) { break }
+    }
+    return true
+}
+
+# === moving ==================================================================
+
+# The cursor goes elsewhere: what follows is like a new command.
+proc leave() {
+    drop_indent()
+    finish_text()
+    text.close_step()
+    state.note_cursor()
+}
+
+proc arrive() {
+    text.t.watch := true
+    s.start := state.place()
+    s.stop := s.start
+    s.old := []
+    s.moved := true
+    state.note_cursor()
+    keys.k.done := [105]
+    s.from := 1
+    ed.fresh := false
+}
+
+proc go(name) {
+    leave()
+    match name {
+        case "<left>" {
+            if ed.at > 0 { ed.at := chars.before(line(), ed.at) } elif ed.line > 1 and str_find(set.whichwrap, "[") >= 0 {
+                ed.line -= 1
+                ed.at := length(line())
+            }
+            ed.fresh := true
+            state.find_want()
+        }
+        case "<right>" {
+            if ed.at < length(line()) { ed.at := chars.after(line(), ed.at) } elif ed.line < text.count() and str_find(set.whichwrap, "]") >= 0 {
+                ed.line += 1
+                ed.at := 0
+            }
+            ed.fresh := true
+            state.find_want()
+        }
+        case "<up>" { if ed.line > 1 { state.to_line(ed.line - 1) } }
+        case "<down>" { if ed.line < text.count() { state.to_line(ed.line + 1) } }
+        case "<home>" {
+            state.go(ed.line, 0)
+            state.find_want()
+        }
+        case "<end>" {
+            ed.want := -1
+            ed.at := length(line())
+        }
+        case "<pageup>" { state.to_line(ed.line > view.height() - 2 ? ed.line - view.height() + 2 : 1) }
+        case "<pagedown>" { state.to_line(moves.clamped(ed.line + view.height() - 2)) }
+        case "<c-left>" {
+            moves.word_back(1, false, false)
+            ed.fresh := true
+            state.find_want()
+        }
+        case "<c-right>" {
+            moves.word_on(1, false, false)
+            ed.fresh := true
+            state.find_want()
+        }
+    }
+    arrive()
+}
+
+# === special keys ============================================================
+
+# Ctrl-V: the next key as it is, or a character by its number.
+proc type_literally() {
+    alloc key := keys.next("")
+    alloc base := key == 120 or key == 88 or key == 117 or key == 85 ? 16 : key == 111 or key == 79 ? 8 : 10
+    alloc most := key == 120 or key == 88 ? 2 : key == 117 ? 4 : key == 85 ? 8 : 3
+    if base == 10 and not (key >= 48 and key <= 57) { return type_char(key < 0 ? 0 : key == 10 ? 0 : key) }
+    alloc value := base == 10 ? key - 48 : 0
+    alloc n := base == 10 ? 1 : 0
+    loop n < most {
+        alloc more := keys.next("")
+        if more < 0 or more > 127 or changes.digit(more) >= base {
+            keys.push([more], true)
+            list_pop(keys.k.done)
+            break
+        }
+        value := value * base + changes.digit(more)
+        n += 1
+    }
+    if n == 0 { return type_char(key) }
+    if value > 0x10FFFF { value := 0xFFFD }
+    if value == 10 { value := 0 }
+    type_char(value)
+}
+
+# Text that is put in as if it were typed, without its keys meaning anything.
+proc type_text(b) {
+    alloc i := 0
+    loop i < length(b) {
+        if b[i] == 10 { break_line() } elif b[i] == 9 { type_char(9) } else { type_char(chars.code(b, i)) }
+        i += chars.size(b, i)
+    }
+}
+
+proc shift_line(amount) {
+    alloc now := line()
+    alloc was := changes.indent_of(now)
+    alloc first := chars.first_sign(now)
+    alloc new := changes.indented(now, changes.shifted(was, amount, true))
+    alloc moved := chars.first_sign(new)
+    text.set(ed.line, new)
+    alloc at := ed.at
+    ed.at := at >= first ? at - first + moved : moved
+    if s.start[0] == ed.line { s.start := [ed.line, s.start[1] >= first ? s.start[1] - first + moved : 0] }
+    s.indented := false
+}
+
+# Ctrl-E and Ctrl-Y: the character that stands under or over the cursor.
+proc type_neighbour(n) {
+    if n < 1 or n > text.count() { return none }
+    alloc b := text.line(n)
+    alloc [at, _] := chars.at_cell(b, chars.cell_at(line(), ed.at, set.tabstop), set.tabstop)
+    if at < length(b) { type_char(chars.code(b, at)) }
+}
+
+# Ctrl-N and Ctrl-P: words of the text that begin with what was typed.
+proc complete(by) {
+    alloc now := line()
+    if s.choice == none {
+        alloc from := ed.at
+        loop from > 0 and chars.kind(now, chars.before(now, from)) >= chars.WORD { from := chars.before(now, from) }
+        alloc begun := now[from:ed.at]
+        s.choice := {from: from, words: [begun, *words_with(begun, by)], at: 0}
+    }
+    alloc c := s.choice
+    if length(c.words) == 1 {
+        state.complain("Nothing begins like this")
+        s.choice := none
+        return none
+    }
+    c.at := (c.at + (by > 0) - (by < 0) + length(c.words)) % length(c.words)
+    text.set(ed.line, now[:c.from] + c.words[c.at] + now[ed.at:])
+    ed.at := c.from + length(c.words[c.at])
+    s.indented := false
+    state.say(c.at == 0 ? "back at what was typed" : f"word {c.at} of {length(c.words) - 1}")
+}
+
+# In the order in which they come after the cursor. The list is walked the
+# other way for Ctrl-P, which begins with its last one.
+proc words_with(begun, by) {
+    alloc known := {}
+    alloc out := []
+    alloc count := text.count()
+    alloc size := length(begun)
+    alloc order := by > 0 ? [*(ed.line..=count), *(1..=ed.line)] : [*[ed.line - k for k in 0..ed.line], *[count - k for k in 0..=count - ed.line]]
+    for n in order {
+        alloc b := text.line(n)
+        alloc found := []
+        alloc i := 0
+        loop i < length(b) {
+            if chars.kind(b, i) < chars.WORD {
+                i := chars.after(b, i)
+                continue
+            }
+            alloc from := i
+            loop i < length(b) and chars.kind(b, i) >= chars.WORD { i := chars.after(b, i) }
+            if i - from > size and b[from:from + size] == begun { append(found, b[from:i]) }
+        }
+        if by < 0 { found := found[::-1] }
+        for word in found {
+            alloc name := bytes_to_string(word)
+            if not has_key(known, name) {
+                known[name] := true
+                append(out, word)
+            }
+        }
+        if length(out) > 2000 { break }
+    }
+    return by > 0 ? out : out[::-1]
+}
+
+# A word that was typed as a whole and stands for something else.
+proc abbreviated(key) {
+    if length(dict_keys(s.abbreviations)) == 0 or not keys.is_typing() { return false }
+    alloc now := line()
+    alloc from := ed.at
+    alloc least := s.start[0] == ed.line ? s.start[1] : 0
+    loop from > least and chars.kind(now, chars.before(now, from)) >= chars.WORD { from := chars.before(now, from) }
+    if from == ed.at { return false }
+    if from > 0 and from == least and chars.kind(now, chars.before(now, from)) >= chars.WORD { return false }
+    alloc word := bytes_to_string(now[from:ed.at])
+    if not has_key(s.abbreviations, word) { return false }
+    text.set(ed.line, now[:from] + now[ed.at:])
+    ed.at := from
+    list_pop(keys.k.done)
+    for n in 0..length(word) { list_pop(keys.k.done) }
+    keys.push([*s.abbreviations[word], *(key == 29 ? [] : [key])], true)
+    return true
+}
+
+# === the loop ================================================================
+
+# Remembers what was typed, for the register . and Ctrl-A.
+proc finish_text() {
+    alloc [n, at] := s.start
+    alloc here := state.place()
+    if n > ed.line or (n == ed.line and at > ed.at) {
+        ed.typed := to_bytes([])
+        return none
+    }
+    if n == ed.line { ed.typed := line()[at:ed.at] } else {
+        alloc out := text.line(n)[at:]
+        for k in n + 1..ed.line { out := out + to_bytes([10]) + text.line(k) }
+        ed.typed := out + to_bytes([10]) + line()[:ed.at]
+    }
+}
+
+# Handles a key; false after the one that ends it.
+proc handle(key) {
+    alloc name := keys.shown(key)
+    if s.choice != none and name != "^N" and name != "^P" { s.choice := none }
+    if key >= 32 and key != 127 {
+        if key < 128 and chars.kind(to_bytes([key]), 0) < chars.WORD and abbreviated(key) { return true }
+        type_char(key)
+        return true
+    }
+    match name {
+        case "^[" { return false }
+        case "^C" { return false }
+        case "^M" { if not abbreviated(13) { break_line() } }
+        case "^J" { break_line() }
+        case "^I" { if not abbreviated(9) { type_tab() } }
+        case "^H" { delete("char") }
+        case "^?" { delete("char") }
+        case "^W" { delete("word") }
+        case "^U" { delete("line") }
+        case "<del>" {
+            alloc now := line()
+            if ed.at < length(now) {
+                text.set(ed.line, now[:ed.at] + now[chars.after(now, ed.at):])
+            } elif ed.line < text.count() and str_find(set.backspace, "eol") >= 0 {
+                text.replace(ed.line, ed.line + 1, [now + text.line(ed.line + 1)])
+            }
+        }
+        case "^V" { type_literally() }
+        case "^Q" { type_literally() }
+        case "^T" { shift_line(1) }
+        case "^D" { shift_line(-1) }
+        case "^E" { type_neighbour(ed.line + 1) }
+        case "^Y" { type_neighbour(ed.line - 1) }
+        case "^N" { complete(1) }
+        case "^P" { complete(-1) }
+        case "^R" {
+            alloc which := keys.next("")
+            alloc plain := false
+            if which in [18, 15, 16] {
+                plain := true
+                which := keys.next("")
+            }
+            alloc b := which > 32 and which < 127 ? registers.bytes(chr(which)) : none
+            if b != none { type_text(b) }
+        }
+        case "^A" { type_text(ed.typed) }
+        case "^@" {
+            type_text(ed.typed)
+            return false
+        }
+        case "^]" { abbreviated(29) }
+        case "^O" { one_command() }
+        case "<insert>" { ed.mode := ed.mode == "insert" ? "replace" : "insert" }
+        case "<paste>" { paste() }
+        case "<pasted>" { }
+        case "<focus>" { list_pop(keys.k.done) }
+        else {
+            if key < 0 { go(name) }
+        }
+    }
+    return true
+}
+
+# What the terminal says was pasted goes in as it is.
+proc paste() {
+    alloc out := to_bytes([])
+    loop true {
+        alloc key := keys.next("")
+        if key == keys.PASTED or keys.k.ended { break }
+        if key == 13 { append(out, 10) } elif key >= 0 { out := out + chars.bytes_of(key) }
+    }
+    alloc indent := set.autoindent
+    alloc width := set.textwidth
+    set.autoindent := false
+    set.textwidth := 0
+    type_text(out)
+    set.autoindent := indent
+    set.textwidth := width
+}
+
+# Ctrl-O: one command, and then typing goes on.
+proc one_command() {
+    alloc mode := ed.mode
+    alloc saved := {**s}
+    leave()
+    ed.mode := "normal"
+    alloc behind := ed.at > 0 and ed.at >= length(line())
+    if behind { ed.at := chars.last(line()) }
+    alloc command := s.command
+    command()
+    if behind and ed.at > 0 and ed.at == chars.last(line()) { ed.at := length(line()) }
+    ed.mode := mode
+    arrive()
+}
+
+# U knows a line as it was before the first change, not after each key.
+proc watched(key) {
+    alloc before := text.t.changes
+    alloc more := handle(key)
+    if text.t.changes != before { text.t.watch := false }
+    return more
+}
+
+# Takes keys until Escape. `opened` is "o" or "O" when a line was opened for
+# it, which happens once more for each repetition.
+proc run(mode, count, opened, indented) {
+    text.t.watch := true
+    ed.mode := mode
+    ed.message := ""
+    ed.is_wrong := false
+    ed.pending := ""
+    s.start := state.place()
+    s.stop := opened == "" ? s.start : [ed.line, 0]
+    s.indented := indented
+    s.moved := false
+    s.old := []
+    s.choice := none
+    s.from := length(keys.k.done)
+    alloc first := state.place()
+    loop true {
+        alloc key := keys.next("i")
+        if not watched(key) { break }
+        if ed.done != none { return none }
+    }
+    if count > 1 and not s.moved {
+        # Once more for each count, from the same keys.
+        alloc typed := keys.k.done[s.from:length(keys.k.done) - 1]
+        alloc done := keys.k.done[:]
+        for n in 1..count {
+            if opened != "" {
+                alloc left := s.indented
+                s.indented := open(true)
+                if left { text.set(ed.line - 1, without_blanks(text.line(ed.line - 1))) }
+                s.start := state.place()
+            }
+            keys.push([AGAIN], true)
+            keys.push(typed, true)
+            loop true {
+                alloc key := keys.next("i")
+                if key == AGAIN or not watched(key) { break }
+            }
+        }
+        keys.k.done := done
+    }
+    text.t.watch := true
+    drop_indent()
+    finish_text()
+    ed.inserted := state.place()
+    text.t.marks["^"] := state.place()
+    text.t.marks["["] := first
+    text.t.marks["]"] := state.place()
+    ed.mode := "normal"
+    if ed.at > 0 { ed.at := chars.before(line(), ed.at) }
+    ed.fresh := true
+    state.keep_inside()
+}

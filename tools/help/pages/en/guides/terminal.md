@@ -19,7 +19,7 @@ it says more: `ls -l Pictures` lists the folder Pictures with sizes and dates.
 - [cp](../commands/cp.md), [mv](../commands/mv.md), [rm](../commands/rm.md): copies, moves, deletes; there is no bin here
 - [mkdir](../commands/mkdir.md): makes a folder
 - [grep](../commands/grep.md): lines with a word in them
-- [nano](../commands/nano.md): changes a text, right here
+- [nano](../commands/nano.md): changes a text, right here; [vi](../commands/vi.md) is there, too
 - [man](../commands/man.md): the page about a command: `man cp`
 
 ## Less typing

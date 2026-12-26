@@ -36,4 +36,4 @@ These are the options:
 
     printf '%s\n' '/^port/s/80/8080/' w q | ed -s settings
 
-See also [sed](sed.md), [nano](nano.md), and the program Text editor on the desktop.
+See also [ex](ex.md), [vi](vi.md), [sed](sed.md), [nano](nano.md), and the program Text editor on the desktop.

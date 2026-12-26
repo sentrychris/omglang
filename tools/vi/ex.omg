@@ -1,0 +1,1622 @@
+;;;omg
+
+# tools/vi/ex.omg: the commands behind the colon
+#
+# run() does a line of them: a range of lines, a name, which may be short,
+# and what belongs to it. "|" stands between two commands. ex and vi -e do
+# nothing else; see main.omg for that.
+
+import "state.omg" as state
+import "text.omg" as text
+import "chars.omg" as chars
+import "keys.omg" as keys
+import "registers.omg" as registers
+import "expr.omg" as expr
+import "moves.omg" as moves
+import "changes.omg" as changes
+import "insert.omg" as insert
+import "normal.omg" as normal
+import "prompt.omg" as prompt
+import "view.omg" as view
+import "swap.omg" as swap
+import "sorted.omg" as sorted
+import "files.omg" as files
+import "opened.omg" as opened
+import "options.omg" as options
+import "programs.omg" as programs
+import "../unix/lib/cmd.omg" as cmd
+
+alloc ed := state.ed
+alloc set := state.set
+alloc stop := state.stop
+
+alloc x := {
+    show: none,                     # (line of bytes) puts it on the screen
+    input: none,                    # () -> the next line of what is typed, for :a, or none at its end
+    rest: [],                       # lines that belong to the command that is being done, as in :g/x/a\
+    ex: false,                      # there are only such commands
+    quiet: false,                   # -s
+    inside: 0,                      # how many files with commands are being read
+    global: false,                  # :g is at work, and `first` says that
+    first: false,                   # the cursor belongs to the first sign after it
+    copies: none,                   # () -> lines about the copies of texts that were not saved
+    copy: none,                     # () makes one now
+    recover: none,                  # (name) takes one back
+    suspend: none,
+    redraw: none,
+    help: []
+}
+
+# === the line that is read ===================================================
+
+alloc p := {b: to_bytes([]), at: 0}
+
+proc peek() { return p.at < length(p.b) ? p.b[p.at] : -1 }
+
+proc skip() { loop p.at < length(p.b) and chars.is_blank(p.b[p.at]) { p.at += 1 } }
+
+proc is_digit(c) { return c >= 48 and c <= 57 }
+
+proc is_letter(c) { return c >= 65 and c <= 90 or c >= 97 and c <= 122 }
+
+proc read_number() {
+    alloc n := 0
+    loop is_digit(peek()) {
+        n := n * 10 + peek() - 48
+        if n > 1000000000 { n := 1000000000 }
+        p.at += 1
+    }
+    return n
+}
+
+# === lines ===================================================================
+
+# One line, as in 5, ., $, 'x, /text/, ?text?, +3, or none.
+proc address() {
+    skip()
+    alloc c := peek()
+    alloc n := none
+    if is_digit(c) {
+        n := read_number()
+    } elif c == 46 {
+        p.at += 1
+        n := ed.line
+    } elif c == 36 {
+        p.at += 1
+        n := text.count()
+    } elif c == 39 or c == 96 {
+        p.at += 1
+        alloc name := chr(peek())
+        p.at += 1
+        if name == "`" { name := "'" }
+        if name in ["<", ">"] and ed.last_area == none and not has_key(text.t.marks, name) { stop("Nothing was selected so far") }
+        if not has_key(text.t.marks, name) or text.t.marks[name][0] < 1 { stop(f"There is no mark {name}") }
+        n := text.t.marks[name][0]
+    } elif c == 47 or c == 63 {
+        p.at += 1
+        alloc end := moves.end_of_pattern(p.b, p.at, c)
+        alloc b := moves.without_escape(p.b[p.at:end], c)
+        p.at := end < length(p.b) ? end + 1 : end
+        n := looked_for(b, c == 47)
+    } elif c == 92 {
+        p.at += 1
+        alloc sign := peek()
+        p.at += 1
+        if sign == 38 {
+            if ed.swap == none { stop("Nothing was replaced so far") }
+            n := looked_for(ed.swap.bytes, true)
+        } elif sign == 47 or sign == 63 {
+            n := looked_for(to_bytes([]), sign == 47)
+        } else {
+            stop("A \\ in front of a command has / ? or & behind it")
+        }
+    }
+    loop true {
+        skip()
+        c := peek()
+        if c != 43 and c != 45 and not (n != none and is_digit(c)) { return n }
+        if n == none { n := ed.line }
+        if not is_digit(c) { p.at += 1 }
+        alloc by := is_digit(peek()) ? read_number() : 1
+        n += c == 45 ? -by : by
+    }
+}
+
+proc looked_for(b, ahead) {
+    if length(b) == 0 {
+        if ed.look == none { stop("Nothing was looked for so far") }
+        b := ed.look.bytes
+    }
+    ed.look := {bytes: b, offset: none, ahead: ahead, no_smart: false, re: none, key: none}
+    ed.bright := true
+    alloc re := moves.compile(b, false)
+    # From the next line on, or before this one.
+    alloc from := ahead ? [ed.line, 0x7FFFFFFF] : [ed.line, 0]
+    alloc hit := moves.find(re, from, ahead, false)
+    if hit == none { stop(f"Not found: {bytes_to_string(b)}") }
+    return hit[0]
+}
+
+# The lines before a command: [how many were given, the last two of them].
+proc range() {
+    alloc given := 0
+    alloc [a, b] := [ed.line, ed.line]
+    alloc here := ed.line
+    loop true {
+        skip()
+        if peek() == 37 {
+            p.at += 1
+            a := 1
+            b := text.count()
+            given := 2
+        } elif peek() == 42 and given == 0 {
+            p.at += 1
+            if ed.last_area == none { stop("Nothing was selected so far") }
+            a := text.t.marks["<"][0]
+            b := text.t.marks[">"][0]
+            given := 2
+        } else {
+            alloc n := address()
+            skip()
+            if n == none and peek() != 44 and peek() != 59 and given == 0 { break }
+            a := b
+            b := n == none ? ed.line : n
+            given += 1
+            if n == none and peek() != 44 and peek() != 59 and given == 1 { given := 0 }
+        }
+        skip()
+        if peek() != 44 and peek() != 59 { break }
+        if peek() == 59 { ed.line := b < 1 ? 1 : b > text.count() ? text.count() : b }
+        p.at += 1
+        if given == 0 { given := 1 }
+    }
+    if given == 1 { a := b }
+    ed.line := here
+    return [given > 2 ? 2 : given, a, b]
+}
+
+# === the names ===============================================================
+
+# name: the least letters it needs, how it is used, what it does. `how` has:
+# r for a range, 0 if the line 0 has a meaning, w if all lines are meant
+# without a range, ! if that may stand behind it, a if what follows is taken
+# as it is, with | and ".
+alloc NAMES := {}
+
+proc name(whole, least, how, does) { NAMES[whole] := [least, how, does] }
+
+# The command whose name begins at the place: [whole name, how, does].
+proc read_name() {
+    alloc c := peek()
+    if c == 107 and not (p.at + 2 < length(p.b) and p.b[p.at + 1] == 101 and p.b[p.at + 2] == 101) {
+        p.at += 1
+        return "k"
+    }
+    if not is_letter(c) {
+        p.at += 1
+        if c == 38 and peek() == 38 {
+            p.at += 1
+            return "&&"
+        }
+        return c == 126 ? "~" : c < 128 ? chr(c) : "?"
+    }
+    alloc end := p.at
+    loop end < length(p.b) and is_letter(p.b[end]) { end += 1 }
+    alloc typed := bytes_to_string(p.b[p.at:end])
+    for whole in dict_keys(NAMES) {
+        if length(typed) >= NAMES[whole][0] and length(typed) <= length(whole) and whole[:length(typed)] == typed {
+            p.at := end
+            return whole
+        }
+    }
+    # Flags directly behind an s, a letter behind a d.
+    if typed[0] == "s" and only(typed[1:], "&cegiInpr") {
+        p.at += 1
+        return "s"
+    }
+    if typed[0] == "d" and length(typed) == 2 and typed[1] in ["l", "p"] {
+        p.at += 1
+        return "delete"
+    }
+    # A command that has its first argument directly behind it, as in noh or g
+    for whole in ["global", "vglobal", "substitute"] {
+        if typed == whole[:1] { return whole }
+    }
+    stop(f"There is no command {typed}")
+}
+
+proc only(word, letters) {
+    for c in word { if str_find(letters, c) < 0 { return false } }
+    return true
+}
+
+# To the first sign of a line: other than the keys, commands do that even with
+# nostartofline.
+proc first_of(n) {
+    ed.line := n
+    state.to_first()
+}
+
+# === doing it ================================================================
+
+# Does a line of commands.
+proc run(typed) {
+    alloc before := {b: p.b, at: p.at}
+    alloc outer := text.t.keep_open == 0
+    if outer {
+        text.close_step()
+        state.note_cursor()
+    }
+    text.t.keep_open += 1
+    try {
+        alloc b := to_bytes(typed)
+        loop b != none { b := one(b) }
+    } finally {
+        text.t.keep_open -= 1
+        p.b := before.b
+        p.at := before.at
+        if outer { text.close_step() }
+    }
+}
+
+# Does the first command of the line, and returns what follows it, or none.
+proc one(b) {
+    p.b := b
+    p.at := 0
+    if not set.startofline { state.find_want() }
+    loop peek() == 58 or (peek() >= 0 and chars.is_blank(peek())) { p.at += 1 }
+    if peek() == 34 or peek() < 0 {
+        # In ex an empty line goes to the next one.
+        if peek() < 0 and x.ex and not x.global and x.inside == 0 and length(b) == 0 {
+            if ed.line >= text.count() { stop("This is the end of the text") }
+            ed.line += 1
+            show(ed.line)
+        }
+        return none
+    }
+    alloc [given, a, z] := range()
+    skip()
+    if peek() < 0 or peek() == 124 or peek() == 34 {
+        if given > 0 {
+            state.leave_mark()
+            if x.ex {
+                if z > text.count() { stop("The text has no such line") }
+                for n in moves.clamped(a)..=moves.clamped(z) { show(n) }
+                state.to_start_of(moves.clamped(z))
+            } else {
+                ed.fresh := true
+                state.to_start_of(moves.clamped(z))
+            }
+        }
+        if peek() != 124 { return none }
+        p.at += 1
+        return p.b[p.at:]
+    }
+    alloc whole := read_name()
+    if not has_key(NAMES, whole) { stop(f"There is no command {whole}") }
+    alloc [_, how, does] := NAMES[whole]
+    alloc c := {name: whole, given: given, a: a, b: z, bang: false, args: to_bytes([]), next: none}
+    if peek() == 33 and str_find(how, "!") >= 0 {
+        c.bang := true
+        p.at += 1
+    }
+    if given > 0 and str_find(how, "r") < 0 { stop(f"{whole} takes no lines") }
+    if given == 0 and str_find(how, "w") >= 0 {
+        c.a := 1
+        c.b := text.count()
+    }
+    if c.a > c.b { stop("The first line comes behind the last one") }
+    if given > 0 and c.a < 0 or c.b > text.count() { stop("The text has no such line") }
+    if str_find(how, "0") < 0 {
+        if c.a == 0 { c.a := 1 }
+        if c.b == 0 { c.b := 1 }
+    }
+    if str_find(how, "a") >= 0 {
+        c.args := p.b[p.at:]
+    } else {
+        split_off(c, str_find(how, "\"") >= 0)
+    }
+    does(c)
+    return c.next
+}
+
+# Cuts the arguments off at a | or a comment.
+proc split_off(c, quotes) {
+    alloc out := to_bytes([])
+    alloc i := p.at
+    loop i < length(p.b) {
+        alloc one := p.b[i]
+        if (one == 92 or one == 22) and i + 1 < length(p.b) and p.b[i + 1] == 124 {
+            append(out, 124)
+            i += 2
+            continue
+        }
+        if one == 22 and i + 1 < length(p.b) {
+            append(out, 22)
+            append(out, p.b[i + 1])
+            i += 2
+            continue
+        }
+        if one == 124 {
+            c.next := p.b[i + 1:]
+            break
+        }
+        if one == 34 and not quotes { break }
+        append(out, one)
+        i += 1
+    }
+    c.args := out
+}
+
+# --- arguments ---------------------------------------------------------------
+
+proc trimmed(b) {
+    alloc from := chars.first_sign(b)
+    alloc end := length(b)
+    loop end > from and chars.is_blank(b[end - 1]) { end -= 1 }
+    return b[from:end]
+}
+
+proc words(c) { return bytes_to_string(trimmed(c.args)) }
+
+proc nothing_more(b) {
+    alloc rest := trimmed(b)
+    if length(rest) > 0 { stop(f"This is too much: {bytes_to_string(rest)}") }
+}
+
+# A register, how many lines, and how they are shown, each if it is there,
+# as in :d x 3 p. Returns the register.
+proc read_rest(c, takes_register) {
+    alloc b := c.args
+    alloc i := chars.first_sign(b)
+    alloc register := ""
+    if takes_register and i < length(b) and not is_digit(b[i]) {
+        register := chr(b[i])
+        if b[i] == 34 and i + 1 < length(b) and not chars.is_blank(b[i + 1]) {
+            i += 1
+            register := chr(b[i])
+        }
+        if not registers.is_name(register) { stop(f"There is no register {register}") }
+        i += 1
+    }
+    loop i < length(b) and chars.is_blank(b[i]) { i += 1 }
+    if i < length(b) and is_digit(b[i]) {
+        alloc n := 0
+        loop i < length(b) and is_digit(b[i]) {
+            n := n * 10 + b[i] - 48
+            if n > 1000000000 { n := 1000000000 }
+            i += 1
+        }
+        if n == 0 { stop("A number of lines is above 0") }
+        c["count"] := n
+        c.a := c.b
+        c.b := c.a + n - 1 > text.count() ? text.count() : c.a + n - 1
+    }
+    i := read_flags(c, b, i)
+    nothing_more(b[i:])
+    return register
+}
+
+# p, l and # behind a command show the line at the end.
+proc read_flags(c, b, i) {
+    alloc flags := ""
+    loop i < length(b) and (chars.is_blank(b[i]) or b[i] in [112, 108, 35]) {
+        if not chars.is_blank(b[i]) { flags += chr(b[i]) }
+        i += 1
+    }
+    c["flags"] := flags
+    return i
+}
+
+proc show_flags(c) {
+    if has_key(c, "flags") and c.flags != "" { show_as(ed.line, str_find(c.flags, "l") >= 0, set.number or str_find(c.flags, "#") >= 0) }
+}
+
+# === showing =================================================================
+
+proc tell(line) {
+    alloc show := x.show
+    show(line)
+}
+
+proc show(n) { show_as(n, false, set.number) }
+
+proc show_as(n, exact, numbered) {
+    alloc b := text.line(n)
+    alloc out := to_bytes([])
+    if numbered { out := to_bytes(cmd.pad_left(f"{n}", 6) + "  ") }
+    tell(out + (exact ? exactly(b) : visible(b)))
+}
+
+# A line for people: signs that do something are written out, and tabs are
+# the blanks that they stand for.
+proc visible(b) {
+    if x.ex { return b }
+    alloc out := to_bytes([])
+    alloc cell := 0
+    alloc i := 0
+    loop i < length(b) {
+        alloc wide := chars.cells(b, i, cell, set.tabstop)
+        out := out + (b[i] == 9 ? changes.spaces(wide) : chars.shown(b, i))
+        cell += wide
+        i += chars.size(b, i)
+    }
+    return out
+}
+
+proc exactly(b) {
+    alloc out := to_bytes([])
+    alloc i := 0
+    loop i < length(b) {
+        out := out + (b[i] == 9 ? to_bytes("^I") : chars.shown(b, i))
+        i += chars.size(b, i)
+    }
+    append(out, 36)
+    return out
+}
+
+proc print(c) {
+    read_rest(c, false)
+    alloc numbered := set.number or c.name == "number" or c.name == "#" or str_find(c.flags, "#") >= 0
+    alloc exact := c.name == "list" or str_find(c.flags, "l") >= 0
+    for n in c.a..=c.b { show_as(n, exact, numbered) }
+    state.leave_mark()
+    state.to_start_of(c.b)
+}
+
+name("print", 1, "r", print)
+name("Print", 1, "r", print)
+name("list", 1, "r", print)
+name("number", 2, "r", print)
+name("#", 1, "r", print)
+
+name("=", 1, "rw", proc(c) {
+    read_flags(c, c.args, 0)
+    tell(to_bytes(f"{c.b}"))
+    show_flags(c)
+})
+
+# :z, a screen of the text around a line
+name("z", 1, "r", proc(c) {
+    alloc b := trimmed(c.args)
+    alloc signs := 0
+    alloc sign := 43
+    loop signs < length(b) and b[signs] in [43, 45, 46, 61, 94] {
+        sign := b[signs]
+        signs += 1
+    }
+    alloc rest := b[signs:]
+    alloc i := 0
+    alloc n := 0
+    loop i < length(rest) and is_digit(rest[i]) {
+        n := n * 10 + rest[i] - 48
+        i += 1
+    }
+    alloc size := i > 0 ? n : (set.scroll > 0 ? set.scroll : (view.height() + 1) // 2) * 2
+    if size < 1 { size := 1 }
+    i := read_flags(c, rest, i)
+    nothing_more(rest[i:])
+    alloc first := c.b
+    if signs == 0 and c.given == 0 { first := c.b + 1 }
+    alloc to := 0
+    alloc stay := 0
+    match sign {
+        case 45 {
+            first := c.b - size * signs + 1
+            to := first + size - 1
+        }
+        case 94 {
+            first := c.b - size * 2 + 1
+            to := first + size - 1
+        }
+        case 46 {
+            first := c.b - size // 2
+            to := first + size - 1
+        }
+        case 61 {
+            first := c.b - (size - 1) // 2
+            to := c.b + (size - 1) // 2
+            stay := c.b
+        }
+        else {
+            if signs > 0 { first := c.b + size * (signs - 1) }
+            to := first + size - 1
+        }
+    }
+    if first > text.count() { stop("This is the end of the text") }
+    if first < 1 { first := 1 }
+    if to > text.count() { to := text.count() }
+    if to < 1 { to := 1 }
+    for k in first..=to {
+        if stay == k { tell(bytes_repeat(45, 40)) }
+        show_as(k, str_find(c.flags, "l") >= 0, set.number or str_find(c.flags, "#") >= 0)
+        if stay == k { tell(bytes_repeat(45, 40)) }
+    }
+    ed.fresh := true
+    state.to_start_of(stay > 0 ? stay : to)
+})
+
+# === changing lines ==========================================================
+
+# The lines of a command as an area. When it is undone the cursor goes to the
+# first of them.
+proc whole_lines(c) {
+    alloc here := state.place()
+    ed.line := c.a
+    state.to_first()
+    state.note_cursor()
+    state.put(here)
+    return as_area(c)
+}
+
+proc as_area(c) { return {kind: "lines", from: [c.a, 0], to: [c.b, 0], visual: false, many: false, forced: false} }
+
+name("delete", 1, "r\"", proc(c) {
+    alloc register := read_rest(c, true)
+    if register != "" and not registers.may_be_written(register) { stop(f"The register {register} cannot be changed") }
+    if text.t.empty { return none }
+    changes.delete(whole_lines(c), register, false)
+    state.to_first()
+    show_flags(c)
+})
+
+name("yank", 1, "r\"", proc(c) {
+    alloc register := read_rest(c, true)
+    if register != "" and not registers.may_be_written(register) { stop(f"The register {register} cannot be changed") }
+    changes.copy(as_area(c), register)
+})
+
+name("put", 2, "r0!\"", proc(c) {
+    alloc register := read_rest({**c}, true)
+    alloc what := registers.get(register)
+    alloc behind := not c.bang and c.b > 0
+    ed.line := c.b < 1 ? 1 : c.b
+    changes.put(what, behind, 1, {lines: true, last: true})
+    ed.fresh := true
+})
+
+name("join", 1, "r!", proc(c) {
+    read_rest(c, false)
+    state.find_want()
+    state.to_line(c.b)
+    if c.a == c.b and not has_key(c, "count") {
+        if c.given == 2 { return none }
+        if c.b == text.count() { stop("There is no line behind it") }
+        c.b += 1
+    } elif has_key(c, "count") {
+        if c.a == text.count() { stop("There is no line behind it") }
+        if c.count == 1 { c.b := c.a + 1 }
+    }
+    ed.line := c.a
+    state.note_cursor()
+    changes.join(c.a, c.b, not c.bang)
+    state.to_first()
+    show_flags(c)
+})
+
+# Where :m and :t go: a line, or 0 for the front.
+proc target(c) {
+    alloc before := {b: p.b, at: p.at}
+    p.b := c.args
+    p.at := 0
+    alloc to := address()
+    alloc rest := p.b[p.at:]
+    p.b := before.b
+    p.at := before.at
+    if to == none { stop("Where to?") }
+    if to < 0 or to > text.count() { stop("The text has no such line") }
+    alloc i := read_flags(c, rest, 0)
+    nothing_more(rest[i:])
+    return to
+}
+
+name("move", 1, "r", proc(c) {
+    alloc to := target(c)
+    if to >= c.a and to < c.b { stop("Lines cannot be moved into themselves") }
+    alloc many := c.b - c.a + 1
+    if to != c.b and to != c.a - 1 { text.move(c.a, c.b, to) }
+    alloc last := to < c.a ? to + many : to
+    if to == c.a - 1 { last := c.b }
+    changes.mark_change([last - many + 1, 0], [last, 0])
+    changes.tell(many, "moved")
+    ed.fresh := true
+    state.to_start_of(last)
+    show_flags(c)
+})
+
+proc copy_lines(c) {
+    alloc to := target(c)
+    alloc lines := text.lines(c.a, c.b)
+    text.add(to, lines)
+    alloc last := to + length(lines)
+    changes.mark_change([to + 1, 0], [last, 0])
+    changes.tell(length(lines), "copied")
+    ed.fresh := true
+    state.to_start_of(last)
+    show_flags(c)
+}
+name("copy", 2, "r", copy_lines)
+name("t", 1, "r", copy_lines)
+
+proc shift_lines(c) {
+    alloc sign := c.name == ">" ? 62 : 60
+    alloc amount := 1
+    loop length(c.args) > 0 and c.args[0] == sign {
+        amount += 1
+        c.args := c.args[1:]
+    }
+    read_rest(c, false)
+    changes.shift(whole_lines(c), c.name == ">" ? amount : -amount)
+    ed.fresh := true
+    first_of(c.b)
+    show_flags(c)
+}
+name(">", 1, "r", shift_lines)
+name("<", 1, "r", shift_lines)
+
+# :a, :i and :c take lines up to one that is only a dot.
+proc typed_lines() {
+    alloc out := []
+    loop true {
+        alloc line := none
+        if length(x.rest) > 0 {
+            line := x.rest[0]
+            x.rest := x.rest[1:]
+        } elif not x.global {
+            alloc input := x.input
+            line := input == none ? none : input()
+        }
+        if line == none { break }
+        alloc plain := trimmed(line)
+        if length(plain) == 1 and plain[0] == 46 { break }
+        append(out, line)
+    }
+    return out
+}
+
+proc take_lines(c, after) {
+    alloc indent := set.autoindent
+    if c.bang { set.autoindent := not indent }
+    alloc lines := typed_lines()
+    set.autoindent := indent
+    if length(lines) > 0 {
+        alloc was_empty := text.t.empty
+        text.add(after, lines)
+        if was_empty { text.cut(length(lines) + 1, length(lines) + 1) }
+        changes.mark_change([after + 1, 0], [after + length(lines), 0])
+    }
+    ed.fresh := true
+    first_of(moves.clamped(after + length(lines)))
+}
+
+name("append", 1, "r0!", proc(c) { take_lines(c, text.t.empty ? 0 : c.b) })
+name("insert", 1, "r0!", proc(c) { take_lines(c, c.b > 0 ? c.b - 1 : 0) })
+name("change", 1, "r!", proc(c) {
+    read_rest(c, false)
+    alloc lines := typed_lines()
+    if text.t.empty {
+        text.add(0, lines)
+        if length(lines) > 0 { text.cut(length(lines) + 1, length(lines) + 1) }
+    } else {
+        registers.deleted("", changes.content(as_area(c)), false)
+        if length(lines) == 0 { text.cut(c.a, c.b) } else { text.replace(c.a, c.b, lines) }
+    }
+    ed.fresh := true
+    first_of(moves.clamped(length(lines) == 0 ? c.a : c.a + length(lines) - 1))
+})
+
+# --- more words of Vim -------------------------------------------------------
+
+name("sort", 3, "rw!a", proc(c) {
+    if sorted.run(c) {
+        ed.fresh := true
+        first_of(c.a)
+    }
+})
+
+name("retab", 3, "rw!", proc(c) {
+    alloc typed := words(c)
+    alloc new := set.tabstop
+    if typed != "" {
+        if not only(typed, "0123456789") or length(typed) > 4 or int(typed) < 1 { stop("How many cells is a tab?") }
+        new := int(typed)
+    }
+    alloc old := set.tabstop
+    state.find_want()
+    for n in c.a..=c.b {
+        alloc line := text.line(n)
+        alloc now := sorted.with_tabs(line, old, new, c.bang)
+        if now != line { text.set(n, now) }
+    }
+    set.tabstop := new
+    state.to_cell(ed.want)
+})
+
+proc place_lines(c) {
+    alloc typed := words(c)
+    if typed != "" and (not only(typed, "0123456789") or length(typed) > 6) { stop("How many cells?") }
+    alloc n := typed == "" ? -1 : int(typed)
+    alloc width := n > 0 ? n : set.textwidth > 0 ? set.textwidth : 80
+    alloc new := []
+    for k in c.a..=c.b {
+        alloc line := text.line(k)
+        alloc plain := trimmed(line)
+        # Tabs in the line are as wide as the place where they begin makes them.
+        alloc cells := proc(indent) { return chars.cell_at(changes.spaces(indent) + plain, indent + length(plain), set.tabstop) }
+        alloc indent := n > 0 ? n : 0
+        if c.name == "center" {
+            alloc before := changes.indent_of(line)
+            indent := (width - cells(before) + before) // 2
+        } elif c.name == "right" {
+            indent := width
+            loop indent > 0 and cells(indent) > width { indent -= 1 }
+        }
+        if length(plain) == 0 and c.name != "left" {
+            append(new, line)
+            continue
+        }
+        append(new, changes.blanks(indent > 0 ? indent : 0) + line[chars.first_sign(line):])
+    }
+    text.replace(c.a, c.b, new)
+    state.to_first()
+}
+name("left", 2, "r", place_lines)
+name("right", 2, "r", place_lines)
+name("center", 2, "r", place_lines)
+
+# === putting something else in its place =====================================
+
+proc swap_flags(c, b, i, old) {
+    alloc flags := {all: false, ask: false, count: false, quiet: false, last: false, ic: none, shown: ""}
+    if i < length(b) and b[i] == 38 {
+        flags := {**old, shown: ""}
+        i += 1
+    }
+    loop i < length(b) {
+        match b[i] {
+            case 103 { flags.all := not flags.all }
+            case 99 { flags.ask := not flags.ask }
+            case 110 { flags.count := true }
+            case 101 { flags.quiet := true }
+            case 114 { flags.last := true }
+            case 105 { flags.ic := true }
+            case 73 { flags.ic := false }
+            case 112 { flags.shown += "p" }
+            case 108 { flags.shown += "l" }
+            case 35 { flags.shown += "#" }
+            else { break }
+        }
+        i += 1
+    }
+    loop i < length(b) and chars.is_blank(b[i]) { i += 1 }
+    if i < length(b) and is_digit(b[i]) {
+        alloc n := 0
+        loop i < length(b) and is_digit(b[i]) {
+            n := n * 10 + b[i] - 48
+            if n > 1000000000 { n := 1000000000 }
+            i += 1
+        }
+        if n == 0 { stop("A number of lines is above 0") }
+        c.a := c.b
+        c.b := c.a + n - 1 > text.count() ? text.count() : c.a + n - 1
+    }
+    loop i < length(b) and chars.is_blank(b[i]) { i += 1 }
+    if i < length(b) and b[i] == 124 { c.next := b[i + 1:] } elif i < length(b) and b[i] != 34 { stop(f"This is too much: {bytes_to_string(b[i:])}") }
+    return flags
+}
+
+alloc PLAIN := {all: false, ask: false, count: false, quiet: false, last: false, ic: none, shown: ""}
+
+proc substitute(c) {
+    alloc b := c.args
+    alloc i := 0
+    alloc old := ed.swap
+    alloc pattern := none
+    alloc with := none
+    if c.name == "s" or c.name == "substitute" {
+        loop i < length(b) and chars.is_blank(b[i]) { i += 1 }
+        if i < length(b) and not is_letter(b[i]) and not is_digit(b[i]) and not chars.is_blank(b[i]) and not (b[i] in [34, 124, 38, 35] and not (b[i] == 35 and i + 1 < length(b) and moves.end_of_pattern(b, i + 1, 35) < length(b))) {
+            alloc sign := b[i]
+            if sign == 92 {
+                # :s\/new/ takes what was looked for last
+                i += 1
+                if i >= length(b) or not (b[i] in [47, 63, 38]) { stop("A \\ in front of a command has / ? or & behind it") }
+                sign := b[i]
+                if sign == 38 {
+                    if old == none { stop("Nothing was replaced so far") }
+                    pattern := old.bytes
+                } else {
+                    if ed.look == none { stop("Nothing was looked for so far") }
+                    pattern := ed.look.bytes
+                }
+                i += 1
+            } else {
+                i += 1
+                alloc end := moves.end_of_pattern(b, i, sign)
+                pattern := without_sign(b[i:end], sign)
+                i := end < length(b) ? end + 1 : end
+                if length(pattern) == 0 {
+                    if ed.look == none { stop("Nothing was looked for so far") }
+                    pattern := ed.look.bytes
+                }
+            }
+            alloc r := swap.read(b, i, sign)
+            i := r[1]
+            with := swap.with_last(without_sign_in_text(r[0], sign))
+        }
+    } elif c.name == "~" {
+        if ed.look == none { stop("Nothing was looked for so far") }
+        pattern := ed.look.bytes
+    } elif c.name == "&&" {
+        b := to_bytes("&") + b
+    }
+    alloc flag := trimmed(b[i:])
+    alloc joins := with != none and (length(flag) == 0 or length(flag) == 1 and flag[0] in [103, 112, 108, 35])
+    alloc flags := swap_flags(c, b, i, old == none ? PLAIN : old.flags)
+    if with == none {
+        if old == none { stop("Nothing was replaced so far") }
+        with := old.with
+        if pattern == none { pattern := flags.last and ed.look != none ? ed.look.bytes : old.bytes }
+    }
+    ed.look := {bytes: pattern, offset: none, ahead: true, no_smart: false, re: none, key: none}
+    ed.bright := true
+    alloc was := [set.ignorecase, set.smartcase]
+    alloc re := none
+    if flags.ic != none {
+        set.ignorecase := flags.ic
+        set.smartcase := false
+    }
+    try { re := moves.compile(pattern, false) } finally {
+        set.ignorecase := was[0]
+        set.smartcase := was[1]
+    }
+    ed.swap := {bytes: pattern, with: with, flags: flags}
+    ed.swapped := with
+    if not x.global { swap.begin() }
+    alloc before := swap.w.times
+    alloc before_lines := swap.w.lines
+    if joins and bytes_to_string(pattern) == "\\n" and length(with) == 0 {
+        # Only to make one line of them all.
+        alloc end := c.b < text.count() ? c.b + 1 : c.b
+        ed.line := c.a
+        if end > c.a { changes.join(c.a, end, false) }
+        ed.fresh := true
+        return none
+    }
+    alloc last := swap.run(re, with, flags, c.a, c.b)
+    alloc times := swap.w.times - before
+    if times == 0 {
+        if not x.global and not flags.quiet { stop(f"Not found: {bytes_to_string(pattern)}") }
+        return none
+    }
+    if flags.count {
+        if not x.global { state.say(f"{times} {times == 1 ? "match" : "matches"} in {swap.w.lines - before_lines} {swap.w.lines - before_lines == 1 ? "line" : "lines"}") }
+        return none
+    }
+    ed.fresh := true
+    x.first := true
+    if x.global { state.go(last, 0) } else {
+        first_of(last)
+        said_swapped()
+    }
+    c["flags"] := flags.shown
+    show_flags(c)
+}
+
+proc said_swapped() {
+    alloc [times, lines] := [swap.w.times, swap.w.lines]
+    if times > set.report { state.say(f"{times} replaced in {lines} {lines == 1 ? "line" : "lines"}") }
+}
+
+# \# in :s#a\#b#c# is a plain #, but the signs with a meaning keep it.
+proc without_sign(b, sign) {
+    if sign == 47 { return b }
+    alloc out := to_bytes([])
+    alloc i := 0
+    loop i < length(b) {
+        if b[i] == 92 and i + 1 < length(b) {
+            if b[i + 1] != sign { append(out, 92) }
+            i += 1
+        }
+        append(out, b[i])
+        i += 1
+    }
+    return out
+}
+
+proc without_sign_in_text(b, sign) {
+    return sign == 38 or sign == 126 ? b : without_sign(b, sign == 47 ? 0 : sign)
+}
+
+name("substitute", 1, "ra", substitute)
+name("s", 1, "ra", substitute)
+name("&", 1, "ra", substitute)
+name("&&", 2, "ra", substitute)
+name("~", 1, "ra", substitute)
+
+# === for all lines with something in them ====================================
+
+proc for_all(c) {
+    if x.global { stop(":g cannot stand inside of another one") }
+    alloc b := c.args
+    alloc fits := not (c.bang or c.name == "vglobal")
+    alloc i := chars.first_sign(b)
+    if i >= length(b) or is_letter(b[i]) or is_digit(b[i]) or b[i] in [34, 124] { stop("Which lines? As in :g/text/command") }
+    alloc sign := b[i]
+    i += 1
+    alloc pattern := none
+    if sign == 92 {
+        if ed.look == none { stop("Nothing was looked for so far") }
+        pattern := ed.look.bytes
+        i += 1
+    } else {
+        alloc end := moves.end_of_pattern(b, i, sign)
+        pattern := without_sign(b[i:end], sign)
+        i := end < length(b) ? end + 1 : end
+        if length(pattern) == 0 {
+            if ed.look == none { stop("Nothing was looked for so far") }
+            pattern := ed.look.bytes
+        }
+    }
+    alloc re := moves.compile(pattern, false)
+    ed.look := {bytes: pattern, offset: none, ahead: true, no_smart: false, re: none, key: none}
+    ed.bright := true
+    alloc command := b[i:]
+    if length(trimmed(command)) == 0 { command := to_bytes("p") }
+    moves.prepare()
+    alloc which := bytes_repeat(0, text.count())
+    alloc any := false
+    for n in c.a..=c.b {
+        if (expr.find(re, text, n, 0) != none) == fits {
+            which[n - 1] := 1
+            any := true
+        }
+    }
+    if ed.swap != none { ed.swap.bytes := pattern }
+    if not any { stop(f"{fits ? "Not found" : "In every line"}: {bytes_to_string(pattern)}") }
+    alloc lines := swap.split(command)
+    alloc before := text.count()
+    swap.begin()
+    state.leave_mark()
+    text.pick(which)
+    x.global := true
+    x.first := false
+    alloc rest := x.rest
+    try {
+        loop true {
+            alloc n := text.next_picked()
+            if n == none { break }
+            ed.line := n
+            ed.at := 0
+            x.rest := lines[:]
+            loop length(x.rest) > 0 {
+                alloc next := x.rest[0]
+                x.rest := x.rest[1:]
+                run(next)
+            }
+            if ed.done != none { break }
+        }
+    } finally {
+        x.global := false
+        x.rest := rest
+        text.pick_none()
+    }
+    state.keep_inside()
+    if x.first { state.to_first() }
+    alloc diff := text.count() - before
+    if swap.w.times > 0 { said_swapped() } elif diff > set.report { state.say(f"{diff} more lines") } elif -diff > set.report { state.say(f"{-diff} fewer lines") }
+}
+name("global", 1, "rw!a", for_all)
+name("vglobal", 1, "rwa", for_all)
+
+# Keys, as if they were typed: for each line of a range from its beginning.
+name("normal", 4, "r!a", proc(c) {
+    alloc typed := c.args
+    if length(typed) > 0 and chars.is_blank(typed[0]) { typed := typed[1:] }
+    if length(typed) == 0 { stop("Which keys?") }
+    alloc all := keys.from_text(typed)
+    if c.given == 0 { return type_keys(all, c.bang) }
+    # As with :g, the lines are known before any of them changes.
+    alloc n := c.a
+    alloc many := c.b - c.a + 1
+    for k in 0..many {
+        if n > text.count() { break }
+        ed.line := n
+        ed.at := 0
+        ed.fresh := true
+        alloc before := text.count()
+        type_keys(all, c.bang)
+        n += 1
+        if ed.done != none { break }
+    }
+})
+
+proc type_keys(all, plain) {
+    alloc k := keys.k
+    alloc was := {front: k.front, typed: k.typed, ended: k.ended, done: k.done, register: k.register, last: normal.n.last}
+    alloc before := {b: p.b, at: p.at}
+    alloc deep := x.global
+    k.front := []
+    k.ended := false
+    k.register := ""
+    k.typed := proc() { return none }
+    keys.push(all, plain)
+    try {
+        loop keys.has_more() and ed.done == none { normal.command() }
+    } except e {
+        alloc why := state.words_of(e)
+        if why == none { raise(f"{e}") }
+        if why != "" { state.complain(why) }
+    } finally {
+        k.front := was.front
+        k.typed := was.typed
+        k.ended := was.ended
+        k.done := was.done
+        k.register := was.register
+        p.b := before.b
+        p.at := before.at
+        x.global := deep
+    }
+    if state.selecting() { normal.leave_selection() }
+    state.keep_inside()
+}
+
+# === marks, registers and what was done ======================================
+
+name("k", 1, "r", proc(c) { set_mark(c) })
+name("mark", 2, "r", proc(c) { set_mark(c) })
+
+proc set_mark(c) {
+    alloc which := words(c)
+    if which == "`" { which := "'" }
+    if length(which) != 1 or not (which >= "a" and which <= "z" or which in ["'", "<", ">", "[", "]"]) { stop("A mark is a letter from a to z") }
+    text.t.marks[which] := [c.b, chars.first_sign(text.line(c.b))]
+}
+
+name("marks", 5, "", proc(c) {
+    tell(to_bytes("mark  line  text"))
+    alloc names := ["'"]
+    for code in 97..=122 { append(names, chr(code)) }
+    for which in [*names, "\"", "[", "]", "^", ".", "<", ">"] {
+        if not has_key(text.t.marks, which) or text.t.marks[which][0] < 1 or text.t.marks[which][0] > text.count() { continue }
+        alloc n := text.t.marks[which][0]
+        tell(to_bytes(f" {which}{cmd.pad_left(f"{n}", 9)}  ") + visible(text.line(n)))
+    }
+})
+
+name("jumps", 2, "", proc(c) {
+    tell(to_bytes("      line  text"))
+    alloc jumps := text.t.jumps
+    for k in 0..length(jumps) {
+        alloc n := moves.clamped(jumps[k][0])
+        tell(to_bytes((k == text.t.jump ? ">" : " ") + cmd.pad_left(f"{n}", 9) + "  ") + visible(text.line(n)))
+    }
+    if text.t.jump >= length(jumps) { tell(to_bytes(">")) }
+})
+
+proc show_registers(c) {
+    alloc wanted := words(c)
+    for one in "\"0123456789-abcdefghijklmnopqrstuvwxyz.:%#/" {
+        if wanted != "" and str_find(wanted, one) < 0 { continue }
+        alloc r := registers.get(one)
+        if r == none { continue }
+        alloc b := registers.bytes(one)
+        alloc out := to_bytes(f"\"{one}   ")
+        alloc i := 0
+        loop i < length(b) and length(out) < 1000 {
+            out := out + (b[i] == 10 ? to_bytes("^J") : chars.shown(b, i))
+            i += chars.size(b, i)
+        }
+        tell(out)
+    }
+}
+name("registers", 3, "\"", show_registers)
+name("display", 2, "\"", show_registers)
+
+name("history", 3, "", proc(c) {
+    alloc which := words(c)
+    for one in which in ["/", "?", "search", "s"] ? prompt.p.past["/"] : prompt.p.past[":"] { tell(one) }
+})
+
+name("undo", 1, "", proc(c) { turn_back(1, true) })
+name("redo", 3, "", proc(c) { turn_back(1, false) })
+
+proc turn_back(count, back) {
+    alloc open := text.t.keep_open
+    text.t.keep_open := 0
+    text.close_step()
+    try { normal.undo(count, back) } finally {
+        text.t.keep_open := open
+        text.close_step()
+        state.note_cursor()
+    }
+}
+
+name("nohlsearch", 3, "", proc(c) { ed.bright := false })
+
+# === files ===================================================================
+
+# :w !command and :w >> name, as [what, the rest]
+proc file_words(c) {
+    alloc b := c.args
+    alloc i := chars.first_sign(b)
+    if i < length(b) and b[i] == 33 { return ["!", b[i + 1:]] }
+    if i + 1 < length(b) and b[i] == 62 and b[i + 1] == 62 { return [">>", b[i + 2:]] }
+    return ["", b[i:]]
+}
+
+proc write(c) {
+    alloc [how, rest] := file_words(c)
+    if how == "!" and not c.bang or how == "!" and c.name == "write" {
+        alloc command := programs.expanded(shell_words(rest))
+        send(command, files.pieces(c.a, c.b, c.a == 1 and c.b == text.count()))
+        return none
+    }
+    alloc file := files.name(rest)
+    opened.save(file, c.bang, c.a, c.b, c.given == 0 or c.a == 1 and c.b == text.count(), how == ">>")
+}
+
+# To a program that has the screen for what it says.
+proc send(command, input) {
+    alloc [said, code] := programs.through(command, input)
+    for line in cmd.lines_of(said) { tell(x.ex ? line : visible(line)) }
+    if code != 0 { state.complain(f"The command ended with {code}") }
+}
+
+# What a command says, to be put into the text. A command that does not exist
+# changes nothing.
+proc said_by(command, input) {
+    alloc [said, code] := programs.through(command, input)
+    if code == 126 or code == 127 {
+        alloc lines := cmd.lines_of(said)
+        stop(length(lines) == 0 ? f"The command ended with {code}" : bytes_to_string(visible(lines[0])))
+    }
+    return [said, code]
+}
+
+# % and # are files in a command as well.
+proc shell_words(b) {
+    alloc out := to_bytes([])
+    alloc i := chars.first_sign(b)
+    loop i < length(b) {
+        if b[i] == 92 and i + 1 < length(b) and b[i + 1] in [37, 35] {
+            append(out, b[i + 1])
+            i += 2
+        } elif b[i] == 37 or b[i] == 35 and i + 1 >= length(b) or b[i] == 35 and i > 0 and chars.is_blank(b[i - 1]) and chars.is_blank(b[i + 1]) {
+            alloc end := i + 1
+            loop end + 1 < length(b) and b[end] == 58 and b[end + 1] in [104, 116, 114, 101, 112] { end += 2 }
+            for one in to_bytes(files.name(b[i:end])) { append(out, one) }
+            i := end
+        } else {
+            append(out, b[i])
+            i += 1
+        }
+    }
+    return bytes_to_string(out)
+}
+
+name("write", 1, "rw!\"a", proc(c) {
+    # A command takes the whole line, a name ends at a |.
+    if file_words(c)[0] != "!" { split_off(c, true) }
+    write(c)
+})
+
+proc leave(code) { ed.done := code }
+
+# May vi end? Files of the command line that were not seen are mentioned once.
+proc may_leave(c) {
+    if c.bang or ed.arg + 1 >= length(ed.args) or length(ed.args) < 2 { return none }
+    if normal.n.ends == ed.arg { return none }
+    normal.n.ends := ed.arg
+    stop(f"There are {length(ed.args) - ed.arg - 1} more files: :n goes on, and the same command once more ends vi")
+}
+
+proc quit(c) {
+    if not c.bang and text.is_changed() and not (set.autowrite and ed.path != "" and not set.readonly) { stop("The text has changes that are not saved: :wq saves them and ends vi, :q! gives them up") }
+    may_leave(c)
+    opened.must_be_saved(c.bang)
+    leave(0)
+}
+name("quit", 1, "!", quit)
+name("qall", 2, "!", quit)
+name("quitall", 5, "!", quit)
+name("cquit", 2, "!", proc(c) { leave(1) })
+
+proc write_and_quit(c) {
+    write(c)
+    may_leave(c)
+    leave(0)
+}
+name("wq", 2, "rw!\"", write_and_quit)
+name("wqall", 3, "!", write_and_quit)
+
+proc save_and_quit(c) {
+    if text.is_changed() or length(trimmed(c.args)) > 0 or c.given > 0 { write(c) }
+    may_leave(c)
+    leave(0)
+}
+name("xit", 1, "rw!\"", save_and_quit)
+name("exit", 3, "rw!\"", save_and_quit)
+name("xall", 2, "!", save_and_quit)
+
+name("wall", 2, "!", proc(c) {
+    c.a := 1
+    c.b := text.count()
+    if text.is_changed() { write(c) }
+})
+
+name("update", 2, "rw!\"", proc(c) { if text.is_changed() { write(c) } })
+
+name("saveas", 3, "!\"", proc(c) {
+    alloc file := files.name(c.args)
+    if file == "" { stop("Which name?") }
+    opened.save(file, c.bang, 1, text.count(), true, false)
+    if file != ed.path {
+        ed.other := ed.path
+        ed.path := file
+        files.f.about := files.about(file)
+        text.is_saved()
+        set.readonly := false
+    }
+})
+
+# +command in front of a name is done when the file is there.
+proc first_command(c) {
+    alloc b := trimmed(c.args)
+    if length(b) == 0 or b[0] != 43 { return none }
+    alloc end := 1
+    loop end < length(b) and not chars.is_blank(b[end]) { end += b[end] == 92 and end + 1 < length(b) ? 2 : 1 }
+    c.args := b[end:]
+    if end == 1 { return to_bytes("$") }
+    alloc out := to_bytes([])
+    alloc i := 1
+    loop i < end {
+        if b[i] == 92 and i + 1 < end { i += 1 }
+        append(out, b[i])
+        i += 1
+    }
+    return out
+}
+
+proc edit(c) {
+    alloc first := first_command(c)
+    alloc file := files.name(c.args)
+    if file == "" {
+        if ed.path == "" { stop("The text has no name yet") }
+        # The same file once more, as it is on the disk.
+        if not c.bang and text.is_changed() { stop("The text has changes that are not saved; :e! gives them up") }
+        opened.open(ed.path, true)
+    } else {
+        opened.open(file, c.bang)
+    }
+    if first != none { run(first) }
+}
+name("edit", 1, "!\"", edit)
+name("ex", 2, "!\"", edit)
+name("enew", 3, "!", proc(c) { opened.open("", c.bang) })
+
+name("visual", 2, "r!\"", proc(c) {
+    if x.ex {
+        x.ex := false
+        if c.given > 0 { ed.line := c.b }
+        if length(trimmed(c.args)) == 0 { return none }
+    }
+    if length(trimmed(c.args)) > 0 { edit(c) }
+})
+
+name("view", 3, "!\"", proc(c) {
+    edit(c)
+    set.readonly := true
+})
+
+name("read", 1, "r0a", proc(c) {
+    alloc b := c.args
+    if length(b) > 0 and b[0] == 33 or length(trimmed(b)) > 0 and trimmed(b)[0] == 33 {
+        alloc command := programs.expanded(shell_words(trimmed(b)[1:]))
+        alloc [said, code] := said_by(command, none)
+        put_in(c, files.into_lines(said).lines)
+        if code != 0 { state.complain(f"The command ended with {code}") }
+        return none
+    }
+    split_off(c, true)
+    alloc file := files.name(c.args)
+    if file == "" { file := ed.path }
+    if file == "" { stop("The text has no name yet") }
+    alloc got := files.load(file)
+    if got == none { stop(f"There is no file {file}") }
+    put_in(c, got.lines)
+    if ed.path == "" and length(trimmed(c.args)) > 0 and text.t.serial <= 1 { ed.other := file }
+    state.say(opened.described(file, length(got.lines), got.bytes, ""))
+})
+
+proc put_in(c, lines) {
+    if length(lines) == 0 { return none }
+    alloc after := c.b
+    text.add(after, lines)
+    changes.mark_change([after + 1, 0], [after + length(lines), 0])
+    ed.fresh := true
+    first_of(after + 1)
+}
+
+name("file", 1, "!\"", proc(c) {
+    alloc file := files.name(c.args)
+    if file != "" {
+        if ed.path != "" { ed.other := ed.path }
+        ed.path := file
+        files.f.about := none
+    }
+    state.say(opened.about())
+})
+
+name("args", 2, "!\"", proc(c) {
+    if length(trimmed(c.args)) > 0 { return next_file(c) }
+    if length(ed.args) == 0 { stop("No files were named") }
+    alloc out := []
+    for k in 0..length(ed.args) { append(out, k == ed.arg ? f"[{ed.args[k]}]" : ed.args[k]) }
+    tell(to_bytes(list_join(out, " ")))
+})
+
+proc next_file(c) {
+    alloc first := first_command(c)
+    alloc named := files.names(c.args)
+    if length(named) > 0 {
+        opened.must_be_saved(c.bang)
+        ed.args := named
+        opened.go_to(0, true)
+    } else {
+        opened.go_to(ed.arg + (c.given > 0 ? c.b : 1), c.bang)
+    }
+    if first != none { run(first) }
+}
+name("next", 1, "!\"", next_file)
+name("previous", 4, "!", proc(c) { opened.go_to(ed.arg - 1, c.bang) })
+name("Next", 1, "!", proc(c) { opened.go_to(ed.arg - 1, c.bang) })
+name("rewind", 3, "!", proc(c) { opened.go_to(0, c.bang) })
+name("first", 3, "!", proc(c) { opened.go_to(0, c.bang) })
+name("last", 2, "!", proc(c) { opened.go_to(length(ed.args) - 1, c.bang) })
+name("wnext", 2, "!", proc(c) {
+    opened.save("", c.bang, 1, text.count(), true, false)
+    opened.go_to(ed.arg + 1, c.bang)
+})
+name("wNext", 2, "!", proc(c) {
+    opened.save("", c.bang, 1, text.count(), true, false)
+    opened.go_to(ed.arg - 1, c.bang)
+})
+
+proc go_to_folder(c) {
+    alloc folder := files.name(c.args)
+    if folder == "" { folder := files.home() }
+    files.enter(folder)
+}
+name("cd", 2, "!\"", go_to_folder)
+name("chdir", 3, "!\"", go_to_folder)
+name("pwd", 2, "", proc(c) { tell(to_bytes(files.absolute("."))) })
+
+# --- copies of what is not saved ---------------------------------------------
+
+name("preserve", 3, "", proc(c) {
+    alloc copy := x.copy
+    if copy == none or not copy() { stop("There is no place for a copy") }
+    state.say("There is a copy now, which vi -r brings back")
+})
+name("recover", 3, "!\"", proc(c) {
+    opened.must_be_saved(c.bang)
+    alloc recover := x.recover
+    if recover == none { stop("There are no copies") }
+    recover(files.name(c.args))
+})
+
+# === other programs ==========================================================
+
+name("!", 1, "ra", proc(c) {
+    alloc command := programs.expanded(shell_words(c.args))
+    if c.given == 0 {
+        if set.autowrite and text.is_changed() and ed.path != "" { opened.must_be_saved(false) }
+        if x.ex and not cmd.is_terminal(0) {
+            # Nobody types, so the command has nothing to read either.
+            send(command, [])
+        } else {
+            programs.run(command, true)
+        }
+        return none
+    }
+    alloc [said, code] := said_by(command, text.t.empty ? [] : files.pieces(c.a, c.b, false))
+    alloc lines := files.into_lines(said).lines
+    alloc many := c.b - c.a + 1
+    if length(lines) == 0 { text.cut(c.a, c.b) } else { text.replace(c.a, c.b, lines) }
+    changes.mark_change([moves.clamped(c.a), 0], [moves.clamped(c.a + length(lines) - 1), 0])
+    ed.fresh := true
+    first_of(moves.clamped(c.a))
+    changes.tell(many, "went through the command")
+    if code != 0 { state.complain(f"The command ended with {code}") }
+})
+
+name("shell", 2, "", proc(c) { programs.run("", false) })
+
+proc go_to_sleep(c) {
+    if not c.bang and set.autowrite and text.is_changed() and ed.path != "" { opened.must_be_saved(false) }
+    alloc suspend := x.suspend
+    if suspend == none { stop("This is not possible here") }
+    suspend()
+}
+name("stop", 2, "!", go_to_sleep)
+name("suspend", 3, "!", go_to_sleep)
+
+# === settings and keys =======================================================
+
+name("set", 2, "\"", proc(c) { for line in options.run(bytes_to_string(c.args)) { tell(to_bytes(line)) } })
+name("setlocal", 4, "\"", proc(c) { for line in options.run(bytes_to_string(c.args)) { tell(to_bytes(line)) } })
+
+# Which mappings a command is for.
+alloc MODES := {map: "nvo", nmap: "n", vmap: "v", xmap: "v", omap: "o", imap: "i", cmap: "c"}
+
+proc modes_of(c, base) {
+    if base == "map" and c.bang { return "ic" }
+    return MODES[base]
+}
+
+proc map(c, base, plain) {
+    alloc modes := modes_of(c, base)
+    alloc b := c.args
+    alloc from := chars.first_sign(b)
+    loop from < length(b) and b[from] == 60 {
+        # <silent> and its like in front
+        alloc end := from
+        loop end < length(b) and b[end] != 62 { end += 1 }
+        alloc word := bytes_to_string(b[from:end + 1 > length(b) ? length(b) : end + 1])
+        if not (keys.small(word) in ["<silent>", "<nowait>", "<unique>"]) { break }
+        from := end + 1
+        loop from < length(b) and chars.is_blank(b[from]) { from += 1 }
+    }
+    alloc end := from
+    loop end < length(b) and not chars.is_blank(b[end]) { end += b[end] == 22 and end + 1 < length(b) ? 2 : 1 }
+    alloc typed := keys.from_names(b[from:end])
+    alloc rest := b[end:]
+    alloc what := rest[chars.first_sign(rest):]
+    if length(what) == 0 {
+        alloc any := false
+        for mode in modes { for one in mapped_keys(mode) {
+            if length(typed) > 0 and one[0][:length(typed)] != typed { continue }
+            tell(to_bytes(f"{mode}  {cmd.pad_right(shown_keys(one[0]), 12)} {one[2] ? "* " : "  "}{shown_keys(one[1])}"))
+            any := true
+        } }
+        if not any { stop("There is no mapping") }
+        return none
+    }
+    for mode in modes {
+        if not has_key(keys.k.maps, mode) { keys.k.maps[mode] := {} }
+        alloc of_mode := keys.k.maps[mode]
+        alloc key := f"{typed[0]}"
+        alloc others := has_key(of_mode, key) ? [one for one in of_mode[key] if one[0] != typed] : []
+        of_mode[key] := [*others, [typed, keys.from_names(what), plain]]
+    }
+}
+
+proc mapped_keys(mode) {
+    alloc out := []
+    if not has_key(keys.k.maps, mode) { return out }
+    for key in dict_keys(keys.k.maps[mode]) { out := [*out, *keys.k.maps[mode][key]] }
+    return out
+}
+
+proc shown_keys(all) {
+    alloc out := ""
+    for key in all { out += key == 32 ? "<Space>" : keys.shown(key) }
+    return out
+}
+
+proc unmap(c, base) {
+    alloc typed := keys.from_names(trimmed(c.args))
+    if length(typed) == 0 { stop("Which keys?") }
+    alloc any := false
+    for mode in modes_of(c, base) {
+        if not has_key(keys.k.maps, mode) { continue }
+        alloc of_mode := keys.k.maps[mode]
+        alloc key := f"{typed[0]}"
+        if not has_key(of_mode, key) { continue }
+        alloc left := [one for one in of_mode[key] if one[0] != typed]
+        if length(left) < length(of_mode[key]) { any := true }
+        if length(left) == 0 { dict_delete(of_mode, key) } else { of_mode[key] := left }
+    }
+    if not any { stop("There is no such mapping") }
+}
+
+proc name_maps(base) {
+    alloc all := base == "map"
+    alloc front := all ? "" : base[:1]
+    name(base, all ? 3 : 2, "!\"", proc(c) { map(c, base, false) })
+    name(front + "noremap", all ? 2 : 3, "!\"", proc(c) { map(c, base, true) })
+    name(front + "unmap", 3, "!\"", proc(c) { unmap(c, base) })
+}
+for base in dict_keys(MODES) { name_maps(base) }
+
+proc abbreviate(c) {
+    alloc b := trimmed(c.args)
+    alloc end := 0
+    loop end < length(b) and not chars.is_blank(b[end]) { end += 1 }
+    alloc word := bytes_to_string(b[:end])
+    alloc what := trimmed(b[end:])
+    alloc all := insert.s.abbreviations
+    if length(what) == 0 {
+        for one in dict_keys(all) { if one[:length(word)] == word { tell(to_bytes(f"{cmd.pad_right(one, 12)} {shown_keys(all[one])}")) } }
+        return none
+    }
+    all[word] := keys.from_names(what)
+}
+name("abbreviate", 2, "\"", abbreviate)
+name("noreabbrev", 4, "\"", abbreviate)
+name("iabbrev", 2, "\"", abbreviate)
+name("unabbreviate", 3, "\"", proc(c) {
+    alloc word := words(c)
+    if not has_key(insert.s.abbreviations, word) { stop(f"There is no abbreviation {word}") }
+    dict_delete(insert.s.abbreviations, word)
+})
+
+# A register as commands.
+proc run_register(c) {
+    alloc which := words(c)
+    if which == "" or which == "@" or which == "*" { which := normal.n.macro == "" ? "\"" : normal.n.macro }
+    if which == ":" {
+        if registers.r.command == "" { stop("No command was given so far") }
+        return run(registers.r.command)
+    }
+    alloc r := registers.get(which)
+    if r == none { stop("There is nothing in this register") }
+    normal.n.macro := which
+    if c.given > 0 { ed.line := c.b }
+    for line in r[1] { run(line) }
+}
+name("@", 1, "r", run_register)
+name("*", 1, "r", run_register)
+
+# --- files with commands -----------------------------------------------------
+
+proc read_commands(file) {
+    alloc got := files.load(file)
+    if got == none { stop(f"There is no file {file}") }
+    if x.inside > 100 { stop("This file reads itself") }
+    follow(file, got.lines)
+}
+
+# Does the lines one after the other. A mistake is said with its place, and
+# the rest is done all the same.
+proc follow(file, lines) {
+    alloc at := [0]
+    alloc input := x.input
+    alloc wrong := none
+    x.inside += 1
+    x.input := proc() {
+        at[0] += 1
+        return at[0] <= length(lines) ? lines[at[0] - 1] : none
+    }
+    try {
+        loop at[0] < length(lines) and ed.done == none {
+            at[0] += 1
+            alloc number := at[0]
+            try { run(lines[number - 1]) } except e {
+                alloc why := state.words_of(e)
+                if why == none { raise(f"{e}") }
+                if wrong == none { wrong := f"{file}, line {number}: {why}" }
+            }
+        }
+    } finally {
+        x.input := input
+        x.inside -= 1
+    }
+    if wrong != none { stop(wrong) }
+}
+
+name("source", 2, "!\"", proc(c) {
+    alloc file := files.name(c.args)
+    if file == "" { stop("Which file?") }
+    read_commands(file)
+})
+
+name("echo", 2, "a", proc(c) {
+    alloc said := words(c)
+    if length(said) > 1 and said[0] in ["\"", "'"] and said[length(said) - 1] == said[0] { said := said[1:length(said) - 1] }
+    tell(to_bytes(said))
+})
+
+name("version", 2, "", proc(c) { tell(to_bytes("vi of OMG OS, written in OMG")) })
+name("help", 1, "!\"", proc(c) { for line in x.help { tell(to_bytes(line)) } })
