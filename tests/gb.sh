@@ -9,6 +9,7 @@
 #    vs AOT parity on cpu_alu. tests/gb/verify_cheats.omg: codes of GameShark,
 #    Game Genie, Action Replay and CodeBreaker, for both emulators.
 #    tests/gb/verify_cable.omg: the link cable between two programs, for both.
+#    tests/gb/moments.omg: what happens at which moment of a line.
 # 2. Builds tools/gb/omggb.omg and tests CLI modes (--info, --demo, --dump-demo,
 #    --dmg, --crc, --screenshot) and live two-process TCP Game Link Cable exchange.
 # 3. Builds tests/gb/verify_ui.omg and verifies OMG Boy's headless Desktop GUI
@@ -73,6 +74,16 @@ if [ -n "$gb_summary" ]; then
 else
     fail "Cheats: files, encrypted codes, questions, changes of the ROM" "$(printf '%s\n' "$gb_cheats" | tail -n 25)"
 fi
+
+# What happens at which moment of a line: the same in one go, in many steps, and
+# with a state saved and loaded all the time.
+"$OMG_NATIVE" --build tests/gb/moments.omg "$GB_W/moments" >/dev/null 2>&1
+for how in whole steps saved; do "$GB_W/moments" $how 2>&1 | tr -d '\r' > "$GB_W/moments.$how" & done
+wait
+gb_want=$(grep -v '^#' tests/gb/moments.txt)
+assert_eq "121 programs that do one thing at each moment of a line" "$gb_want" "$(cat "$GB_W/moments.whole")"
+assert_eq "The same in many steps" "$gb_want" "$(cat "$GB_W/moments.steps")"
+assert_eq "The same with a state saved and loaded all the time" "$gb_want" "$(cat "$GB_W/moments.saved")"
 
 "$OMG_NATIVE" --build tests/gb/verify_cable.omg "$GB_W/verify_cable" >/dev/null 2>&1
 gb_cable=$("$GB_W/verify_cable" 2>&1 | tr -d '\r')
