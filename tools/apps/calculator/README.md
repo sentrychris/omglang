@@ -45,6 +45,13 @@ bin/omg --build tools/apps/calculator/calculator.omg omg-calculator
 | `0xff 0b1010 0o17` | numbers to the bases 16, 2 and 8 |
 | `and or xor not << >>` | for whole numbers of up to 64 bits. `not` and negative numbers go as in OMG: `not 5` is -6 |
 
+In a language that writes numbers with a comma, such as German, French or
+Russian, the calculator does too: `1,5 + 1` is `2,5`, and a `;` stands
+between the numbers for a function: `root(27; 3)`. `1.234.567` is then
+read with dots between groups of digits, and `1.5` still as one and a
+half; about `1.234`, which can be both, it asks. Sums given as arguments
+are always written with a point.
+
 A function of one number needs no brackets: `sin 30 + 1` is 1.5. Brackets
 that are still open at the end are closed there. `^` comes before a minus
 sign, so `-2^2` is -4, and goes from the right: `2^3^2` is 2^9.
@@ -66,8 +73,6 @@ angles are measured, in `~/.local/state/omg/calculator.json`
 
 ## Limits
 
-- The point is `.`, and `,` only stands between the numbers for a
-  function.
 - No complex numbers: `sqrt -1` is told to have no answer.
 - Numbers may have 5,000 digits, before and behind the point together.
   A sum that takes more than ten seconds is given up.
