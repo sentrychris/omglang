@@ -32,6 +32,15 @@ bin/omg --build tools/apps/gameboy/gameboy.omg omg-gameboy
   game beside it is put on when the game is opened. The game on the disk is not
   changed. UPS and BPS files say which game they are for, and are not put on
   another one.
+- **Cheats** (Ctrl+H): codes of GameShark and Game Genie for the Game Boy, of
+  GameShark, Action Replay, CodeBreaker and Xploder for the Advance. Type them, or
+  open a file with codes; one with the name of the game (`puzzle.cht`, as RetroArch
+  has them) is found by itself. A code that is not understood says why. What codes
+  do stays in the save of the game, and with some codes a save cannot be used any
+  more: keep a copy.
+- **Colours**: a game without colours can be shown grey, green as on the first
+  Game Boy, in the colours it has for a Super Game Boy, or in those that a Game Boy
+  Color gives it (menu "View").
 - **Full screen** with F11 or two clicks. The menus come when the pointer is at the
   upper edge.
 - **Keys**, which can be changed (Ctrl+K), two for each button:
@@ -44,7 +53,7 @@ bin/omg --build tools/apps/gameboy/gameboy.omg omg-gameboy
 | Start | Enter | | back in time | R |
 | Select | Backspace | | louder, quieter, mute | Ctrl+Up, Ctrl+Down, Ctrl+M |
 
-It never changes a game, and it does not look for games on the network.
+It never changes a game on the disk, and it does not look for games on the network.
 
 ## How it works
 
@@ -73,7 +82,7 @@ the way of the picture to the window server.
 
 - No game pads yet: only the keyboard. No link cable: that has
   [`omggb`](../../gb/README.md), the same emulators for a terminal.
-- No cheats, no border and no sound of the Super Game Boy.
+- No border and no sound of the Super Game Boy.
 - An IPS file does not say which game it is for, and neither does a saved state from
   a file: one of another game stops this one, and Ctrl+Z brings it back.
 - What the emulators themselves cannot do is in
