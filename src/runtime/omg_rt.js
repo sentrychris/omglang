@@ -548,7 +548,13 @@ function omg_uncaught(e) {
     throw e;
 }
 
-function omg_raise(message, kind) { omg_panic(kind, omg_to_string(message)); }
+// No kind: an error that comes again after `finally`, with its kind in front.
+function omg_raise(message, kind) {
+    const text = omg_to_string(message);
+    if (kind !== '') omg_panic(kind, text);
+    const at = text.indexOf(': ');
+    omg_panic(text.slice(0, at), text.slice(at + 2));
+}
 
 function omg_assert(v) {
     if (!omg_truthy(v)) omg_panic('AssertionError', 'assertion failed');

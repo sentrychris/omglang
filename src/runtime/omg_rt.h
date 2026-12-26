@@ -807,7 +807,8 @@ OMG_NORETURN static void omg_raise(int kind, Value msg) {
     char buf[64];
     size_t mlen = 0;
     const char *m = omg_value_to_bytes(msg, buf, sizeof(buf), &mlen);
-    OmgStr *full = omg_format_error_n(omg_kind_prefix(kind), m, mlen);
+    /* 6: an error that comes again after `finally`, with its kind in front. */
+    OmgStr *full = kind == 6 ? omg_str_n(m, mlen).v.s : omg_format_error_n(omg_kind_prefix(kind), m, mlen);
     omg_bytes_done(msg, m);
     omg_dec(msg);
     omg_throw(full);
