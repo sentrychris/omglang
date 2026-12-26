@@ -108,7 +108,7 @@ osn_build=$("$OMG_NATIVE" --build tools/os/build_os.omg "$OSN_W/build_os" 2>&1 \
     && cp -r tools/os/kernel "$OSN_W/kernel" \
     && "$OSN_W/build_os" "$OSN_W/omgos" 2>&1)
 assert_contains "the disk image builds" "OMG-OS Image Build Complete" "$osn_build"
-for osn_peer_name in peer_ip peer_ip6 peer_frag peer_tcp peer_addr peer_fire; do
+for osn_peer_name in peer_ip peer_ip6 peer_frag peer_tcp peer_addr peer_fire peer_hear; do
     osn_build=$("$OMG_NATIVE" --build "tests/os-net/$osn_peer_name.omg" "$OSN_W/$osn_peer_name" 2>&1)
     assert_contains "the test network $osn_peer_name builds" "built:" "$osn_build"
 done
@@ -324,7 +324,7 @@ for osn_p in usys udns; do
     osn_build=$("$OMG_NATIVE" --build --raw "tests/os-net/$osn_p.omg" "$OSN_W/$osn_p" 2>&1)
     assert_contains "and $osn_p, which makes its own system calls" "built:" "$osn_build"
 done
-for osn_p in umsg uicmp urights upackets unet uroute ulong ugroup ucalls uleave ushut uscript uready ucaps uopts ueffects uurgent udiag ucounts usettings uraw uframes ufire; do
+for osn_p in umsg uicmp urights upackets unet uroute ulong ugroup ucalls uleave ushut uscript uready ucaps uopts ueffects uurgent udiag ucounts usettings uraw uframes ucard uhear ufire; do
     { cat tests/fixtures/os/rawlib.omg; tail -n +2 "tests/os-net/$osn_p.omg"; } > "$OSN_W/$osn_p.omg"
     osn_build=$("$OMG_NATIVE" --build --raw "$OSN_W/$osn_p.omg" "$OSN_W/$osn_p" 2>&1)
     assert_contains "and $osn_p too" "built:" "$osn_build"
@@ -354,7 +354,7 @@ osn_build=$("$OMG_NATIVE" --build tools/unix/firewall.omg "$OSN_W/firewall-comma
 assert_contains "the command firewall builds" "built:" "$osn_build"
 osn_build=$("$OSN_W/build_os" --add "$osn_ca" --add "$OSN_W/firewall-command=bin/firewall" --add tools/desktop/usr/lib/firewall=usr/lib/firewall \
     --add "$OSN_W/http_server=bin/http_server" --add "$OSN_W/usock=bin/usock" \
-    --add "$OSN_W/usys=bin/usys" --add "$OSN_W/umsg=bin/umsg" --add "$OSN_W/uicmp=bin/uicmp" --add "$OSN_W/urights=bin/urights" --add "$OSN_W/upackets=bin/upackets" --add "$OSN_W/unet=bin/unet" --add "$OSN_W/uroute=bin/uroute" --add "$OSN_W/ulong=bin/ulong" --add "$OSN_W/ugroup=bin/ugroup" --add "$OSN_W/ucalls=bin/ucalls" --add "$OSN_W/uleave=bin/uleave" --add "$OSN_W/ushut=bin/ushut" --add "$OSN_W/uscript=bin/uscript" --add "$OSN_W/uready=bin/uready" --add "$OSN_W/ucaps=bin/ucaps" --add "$OSN_W/uopts=bin/uopts" --add "$OSN_W/ueffects=bin/ueffects" --add "$OSN_W/uurgent=bin/uurgent" --add "$OSN_W/udiag=bin/udiag" --add "$OSN_W/ucounts=bin/ucounts" --add "$OSN_W/usettings=bin/usettings" --add "$OSN_W/uraw=bin/uraw" --add "$OSN_W/uframes=bin/uframes" --add "$OSN_W/udns=bin/udns" --add "$OSN_W/motd=etc/motd" \
+    --add "$OSN_W/usys=bin/usys" --add "$OSN_W/umsg=bin/umsg" --add "$OSN_W/uicmp=bin/uicmp" --add "$OSN_W/urights=bin/urights" --add "$OSN_W/upackets=bin/upackets" --add "$OSN_W/unet=bin/unet" --add "$OSN_W/uroute=bin/uroute" --add "$OSN_W/ulong=bin/ulong" --add "$OSN_W/ugroup=bin/ugroup" --add "$OSN_W/ucalls=bin/ucalls" --add "$OSN_W/uleave=bin/uleave" --add "$OSN_W/ushut=bin/ushut" --add "$OSN_W/uscript=bin/uscript" --add "$OSN_W/uready=bin/uready" --add "$OSN_W/ucaps=bin/ucaps" --add "$OSN_W/uopts=bin/uopts" --add "$OSN_W/ueffects=bin/ueffects" --add "$OSN_W/uurgent=bin/uurgent" --add "$OSN_W/udiag=bin/udiag" --add "$OSN_W/ucounts=bin/ucounts" --add "$OSN_W/usettings=bin/usettings" --add "$OSN_W/uraw=bin/uraw" --add "$OSN_W/uframes=bin/uframes" --add "$OSN_W/ucard=bin/ucard" --add "$OSN_W/uhear=bin/uhear" --add "$OSN_W/udns=bin/udns" --add "$OSN_W/motd=etc/motd" \
     --add "$OSN_W/network=etc/network" \
     --add "$OSN_W/www/page.txt=www/page.txt" --add "$OSN_W/www/big.bin=www/big.bin" "$OSN_W/programs-disk" 2>&1)
 assert_contains "a disk image with programs builds" "OMG-OS Image Build Complete" "$osn_build"
@@ -429,11 +429,41 @@ osn_alone() {
     osn_wait "$run.log" '^\[TERM\] raw done\|^\[TERM\] uraw .* ended'
     osn_type "uframes"
     osn_wait "$run.log" '^\[TERM\] frame done\|^\[TERM\] uframes .* ended'
+    osn_type "ucard"
+    osn_wait "$run.log" '^\[TERM\] card done\|^\[TERM\] ucard .* ended'
     echo quit >&8 2>/dev/null
     exec 8>&-
     wait "$qemu"
 }
 osn_later osn_alone
+
+# osn_hear <card>: the program uhear wants to see what is for other machines, and
+# tests/os-net/peer_hear.omg looks whether this card shows it.
+osn_hear() {
+    local run="$OSN_W/peer_hear-$1" port peer qemu
+    trap '' PIPE
+    timeout $((OSN_TIMEOUT * 4)) "$OSN_W/peer_hear" > "$run.out" 2>&1 &
+    peer=$!
+    osn_wait "$run.out" '^port '
+    port=$(sed -n 's/^port //p' "$run.out" | tr -d '\r')
+    mkfifo "$run.mon"
+    "$OSN_QEMU" -m 256M -display none -snapshot -drive "format=raw,file=$OSN_W/programs-disk.img" \
+        -serial "file:$run.log" -monitor stdio \
+        -fw_cfg "name=opt/omgos/cmdline,string=console=serial" \
+        -netdev "socket,id=n0,connect=127.0.0.1:$port" -device "$1,netdev=n0" \
+        < "$run.mon" > "$run.qemu" 2>&1 &
+    qemu=$!
+    exec 8> "$run.mon"
+    osn_wait "$run.log" '^\[OMG-OS\] Desktop ready'
+    osn_type "uhear"
+    wait "$peer"
+    echo quit >&8 2>/dev/null
+    exec 8>&-
+    wait "$qemu"
+}
+osn_later osn_hear e1000
+osn_later osn_hear rtl8139
+osn_later osn_hear virtio-net-pci
 
 # osn_fire: a machine with a firewall. The program ufire on it does what peer_fire says.
 "$OSN_W/peer_fire" rules > "$OSN_W/firewall"
@@ -819,6 +849,14 @@ assert_eq "raw sockets for every protocol, with headers of their own, do the sam
     "$(cat tests/os-net/uraw.expected)" "$(sed -n 's/^\[TERM\] raw /raw /p' "$OSN_W/alone.log" | tr -d '\r')"
 assert_eq "programs that listen to all frames, with filters and rings in memory, get the same as on Linux" \
     "$(cat tests/os-net/uframes.expected)" "$(sed -n 's/^\[TERM\] frame /frame /p' "$OSN_W/alone.log" | tr -d '\r')"
+
+assert_eq "programs learn the same about a card as on Linux (ethtool, /sys/class/net)" \
+    "$(cat tests/os-net/ucard.expected)" "$(sed -n 's/^\[TERM\] card /card /p' "$OSN_W/alone.log" | tr -d '\r')"
+
+section "OMG-OS: a program that listens to what is for other machines"
+osn_report peer_hear e1000
+osn_report peer_hear rtl8139
+osn_report peer_hear virtio-net-pci
 
 section "OMG-OS: a phone that shares its connection, and an adapter"
 assert_eq "the machine uses the phone, then the adapter, and in the end has none" \

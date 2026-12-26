@@ -1,0 +1,405 @@
+# tools/os/kernel/cardinfo.omg
+#
+# What programs can find out about a network card besides its addresses (raw-mode x86-64),
+# in the two places where Linux has it:
+#
+#   ioctl(SIOCETHTOOL)    how fast the line is, which driver and which card it is, and what
+#                         the card does by itself: ethtool, tcpdump and psutil ask there.
+#                         ethtool tries netlink first, and comes here when there is none
+#   /sys/class/net        one directory for each card, with a file for each number
+#
+# Nothing can be changed. The names of the drivers are those of Linux, because that is what
+# programs know them by.
+
+# === ioctl ==================================================================
+
+alloc ETH_COPPER       := 0xC0            # agrees on the speed, over a cable with copper
+alloc ETH_UP_TO_100    := 0x0F            # 10 and 100 Mbit/s, one way at a time or both
+alloc ETH_1000         := 0x20
+alloc ETH_ANY_SPEED    := 0xFFFFFFFF      # nobody knows
+
+alloc ETH_WORDS        := 4
+
+alloc CardSpeed := __layout({
+    command:    4,
+    speed:      4,                        # Mbit/s
+    duplex:     1,                        # 0 one way at a time, 1 both, 255 not known
+    port:       1,                        # 0 twisted pair, 255 something else
+    address:    1,
+    agrees:     1,                        # on the speed, with whoever is at the other end
+    mdio:       1,
+    mdix:       1,
+    mdix_wish:  1,
+    words:      1,                        # how long each mask behind this is, in 4 bytes
+    _: [8, 4],
+    can:        [4, ETH_WORDS],
+    offers:     [4, ETH_WORDS],
+    other_can:  [4, ETH_WORDS]
+}, 96)
+
+alloc CardSpeedOld := __layout({
+    command:    4,
+    can:        4,
+    offers:     4,
+    speed:      2,
+    duplex:     1,
+    port:       1,
+    address:    1,
+    inside:     1,
+    agrees:     1,
+    mdio:       1,
+    packets:    8,
+    speed_high: 2,
+    mdix:       2,
+    other_can:  4,
+    _: 8
+}, 44)
+
+alloc CardDriver := __layout({
+    command:    4,
+    name:       [1, 32],
+    version:    [1, 32],
+    firmware:   [1, 32],
+    place:      [1, 32],
+    rom:        [1, 32],
+    _: [4, 3],
+    flags:      4,
+    numbers:    4,
+    tests:      4,
+    memory:     4,
+    registers:  4
+}, 196)
+
+alloc CardClock := __layout({
+    command:    4,
+    can:        4,
+    clock:      4,
+    sends:      [4, 4],
+    receives:   [4, 4]
+}, 44)
+
+alloc CARD_SPEED_SIZE  := __sizeof(CardSpeed)
+alloc CARD_SPEED_OLD   := __sizeof(CardSpeedOld)
+alloc CARD_DRIVER_SIZE := __sizeof(CardDriver)
+alloc CARD_CLOCK_SIZE  := __sizeof(CardClock)
+
+alloc ETOOSMALL        := 525
+
+proc iface_ethtool(p, uarg) {
+    alloc space := __peek64(p + P_AS)
+    alloc b := __peek64(p + P_BUF)
+    if copy_from_user(space, b, uarg, IFREQ_SIZE) == 0 {
+        return 0 - EFAULT
+    }
+    alloc uvalue := __peek64(b + IFREQ_VALUE)
+    alloc q := b + IFREQ_SIZE
+    __memset(q, 0, 256)
+    if copy_from_user(space, q, uvalue, 4) == 0 {
+        return 0 - EFAULT
+    }
+    __poke8(b + 15, 0)
+    alloc iface := iface_named(b)
+    if iface == 0 {
+        return 0 - ENODEV
+    }
+    alloc size := ethtool_answer(p, iface, q, uvalue)
+    if size < 0 {
+        return size
+    }
+    return copy_to_user(space, uvalue, q, size) != 0 ? 0 : 0 - EFAULT
+}
+
+# Puts the answer to q, where the number of the question is. Returns how long it is, or an
+# error.
+proc ethtool_answer(p, iface, q, uvalue) {
+    alloc what := __peek32(q)
+    if what == 0xA {                            # ETHTOOL_GLINK
+        __poke32(q + 4, iface == IFACE_LO or net_link_up() != 0)
+        return 8
+    }
+    if what == 0x41 {                           # ETHTOOL_GET_TS_INFO
+        alloc c := CardClock(q)
+        c.can := 0x18                           # the kernel says when something came
+        c.clock := -1
+        return CARD_CLOCK_SIZE
+    }
+    # What a card, or the kernel in its place, could do about checksums and long packets.
+    if what == 0x14 or what == 0x16 or what == 0x18 or what == 0x1E or what == 0x21 or what == 0x23 or what == 0x25 or what == 0x2B {
+        return 8                                # nothing
+    }
+    if what == 0x20 {                           # ETHTOOL_GPERMADDR
+        if copy_from_user(__peek64(p + P_AS), q, uvalue, 8) == 0 {
+            return 0 - EFAULT
+        }
+        if __peek32(q + 4) < 6 {
+            return 0 - ETOOSMALL
+        }
+        __poke32(q + 4, 6)
+        if iface != IFACE_LO { __memcpy(q + 8, net_mac, 6) }
+        return 14
+    }
+    if ethtool_is_secret(what) and user_can(p, CAP_NET_ADMIN) == 0 {
+        return 0 - EPERM
+    }
+    if iface == IFACE_LO {
+        return 0 - EOPNOTSUPP
+    }
+    if what == 3 {                              # ETHTOOL_GDRVINFO
+        alloc d := CardDriver(q)
+        cstr_copy_omg(d.name, card_driver_omg(), 32)
+        cstr_copy_omg(d.version, HOST_RELEASE, 32)
+        card_place(d.place)
+        return CARD_DRIVER_SIZE
+    }
+    alloc speed := card_speed()
+    alloc can := card_speeds()
+    alloc full := speed == 0 ? 255 : speed > 0
+    speed := speed == 0 ? ETH_ANY_SPEED : (speed < 0 ? 0 - speed : speed)
+    if what == 1 {                              # ETHTOOL_GSET
+        alloc o := CardSpeedOld(q)
+        o.can := can
+        o.offers := can
+        o.speed := speed & 0xFFFF
+        o.speed_high := __lsr(speed, 16)
+        o.duplex := full
+        o.port := can != 0 ? 0 : 255
+        o.agrees := can != 0
+        return CARD_SPEED_OLD
+    }
+    if what == 0x4C {                           # ETHTOOL_GLINKSETTINGS
+        alloc s := CardSpeed(q)
+        if copy_from_user(__peek64(p + P_AS), q, uvalue, 48) == 0 {
+            return 0 - EFAULT
+        }
+        alloc words := s.words
+        __memset(q + 4, 0, __sizeof(CardSpeed) - 4)
+        if words != ETH_WORDS {
+            s.words := 256 - ETH_WORDS          # ask again, with masks as long as this
+            return 48
+        }
+        s.speed := speed
+        s.duplex := full
+        s.port := can != 0 ? 0 : 255
+        s.agrees := can != 0
+        s.words := ETH_WORDS
+        s.can[0] := can
+        s.offers[0] := can
+        return CARD_SPEED_SIZE
+    }
+    return 0 - EOPNOTSUPP
+}
+
+# The questions that not everybody may ask: what the memory of the card holds, and all that
+# are no questions but change something. One bit for each that is for everybody.
+proc ethtool_is_secret(what) {
+    if what >= 128 { return 1 }
+    if what >= 64 { return (__lsr(0x15552, what - 64) & 1) == 0 }
+    return (__lsr(0x1581EAAB6955448A, what) & 1) == 0
+}
+
+# === The Card in Use ========================================================
+
+# Where it is plugged in, as Linux writes it.
+proc card_place(out) {
+    alloc row := card_row(card_now)
+    if card_driver == card_usb { return cstr_copy_omg(out, "usb", 32) }
+    alloc ent := __peek64(row + CT_ENT)
+    cstr_copy_omg(out, "0000:", 32)
+    fmt_hex(out + 5, __peek8(ent + PCI_OFF_BUS), 2)
+    __poke8(out + 7, 58)
+    fmt_hex(out + 8, __peek8(ent + PCI_OFF_DEV), 2)
+    __poke8(out + 10, 46)
+    return fmt_hex(out + 11, __peek8(ent + PCI_OFF_FN), 1)
+}
+
+# The speeds that it can agree on, as bits of ethtool, or 0 when nobody says.
+proc card_speeds() {
+    if card_driver == 0 or card_driver == card_usb { return 0 }
+    alloc device := __peek16(__peek64(card_row(card_now) + CT_ENT) + PCI_OFF_DEVICE)
+    if __peek64(card_driver + CD_SPEED) == 0 or card_speed() == 0 { return 0 }
+    if device == 0x8139 or device == 0x8136 { return ETH_COPPER | ETH_UP_TO_100 }
+    return ETH_COPPER | ETH_UP_TO_100 | ETH_1000
+}
+
+# === Files ==================================================================
+
+alloc CLASS_NET        := "/sys/class/net"
+
+# The directories below /sys/class/net, for listing.omg: 0 for any other path, 1 for itself,
+# and for each card its number << 4 with 2 for its own, 3 for "statistics" in there and 4 for
+# "device".
+proc cardinfo_dir(path) {
+    if cstr_starts_omg(path, CLASS_NET) == 0 {
+        return 0
+    }
+    path += 14
+    if __peek8(path) == 0 or cstr_eq_omg(path, "/") { return 1 }
+    if __peek8(path) != 47 { return 0 }
+    alloc iface := cardinfo_card(path + 1)
+    if iface == 0 { return 0 }
+    path := cardinfo_rest(path + 1)
+    if __peek8(path) == 0 or cstr_eq_omg(path, "/") { return iface << 4 | 2 }
+    if cstr_eq_omg(path, "/statistics") or cstr_eq_omg(path, "/statistics/") { return iface << 4 | 3 }
+    if iface != IFACE_LO and (cstr_eq_omg(path, "/device") or cstr_eq_omg(path, "/device/")) { return iface << 4 | 4 }
+    return 0
+}
+
+# What is behind the first name in a path.
+proc cardinfo_rest(path) {
+    loop __peek8(path) != 47 and __peek8(path) != 0 { path += 1 }
+    return path
+}
+
+# The number of the card whose name is first in the path, or 0.
+proc cardinfo_card(path) {
+    alloc n := cardinfo_rest(path) - path
+    if n == 2 and cstr_starts_omg(path, "lo") { return IFACE_LO }
+    if net_present != 0 and n == 4 and cstr_starts_omg(path, "eth0") { return NET_IFACE }
+    return 0
+}
+
+# The path of the one that cardinfo_dir has called `which`.
+proc cardinfo_path(which, out) {
+    cstr_copy_omg(out, CLASS_NET, PATH_MAX)
+    if which == 1 { return cstr_len(out) }
+    cstr_cat_omg(out, "/", PATH_MAX)
+    iface_name(__lsr(which, 4), out + 15)
+    if (which & 15) == 3 { cstr_cat_omg(out, "/statistics", PATH_MAX) }
+    if (which & 15) == 4 { cstr_cat_omg(out, "/device", PATH_MAX) }
+    return cstr_len(out)
+}
+
+# Name number i in one of them: its type, or 0 when there are no more.
+proc cardinfo_name(which, i, out) {
+    if which == 1 {
+        if i >= iface_count() { return 0 }
+        iface_name(i + 1, out)
+        return DIRENT_DIR
+    }
+    alloc names := "statistics device address addr_len broadcast carrier dormant duplex flags ifalias ifindex iflink link_mode mtu operstate speed tx_queue_len type uevent "
+    if (which & 15) == 3 { names := "collisions multicast rx_bytes rx_dropped rx_errors rx_packets tx_bytes tx_dropped tx_errors tx_packets " }
+    if (which & 15) == 4 { names := card_driver == card_usb ? "uevent " : "device uevent vendor " }
+    alloc at := omg_cstr(names)
+    if (which & 15) == 2 and __lsr(which, 4) == IFACE_LO and i > 0 { i += 1 }        # it is no device
+    alloc k := i
+    loop k > 0 {
+        if __peek8(at) == 0 { return 0 }
+        loop __peek8(at) != 32 { at += 1 }
+        at += 1
+        k -= 1
+    }
+    if __peek8(at) == 0 { return 0 }
+    alloc n := 0
+    loop __peek8(at + n) != 32 {
+        __poke8(out + n, __peek8(at + n))
+        n += 1
+    }
+    __poke8(out + n, 0)
+    return (which & 15) == 2 and i < 2 ? DIRENT_DIR : DIRENT_FILE
+}
+
+proc cardinfo_mac(t, byte, iface) {
+    alloc i := 0
+    loop i < 6 {
+        if i > 0 { text_char(t, 58) }
+        alloc v := byte >= 0 ? byte : __peek8(net_mac + i)
+        if iface == IFACE_LO { v := 0 }
+        text_char(t, klog_digit(__lsr(v, 4)))
+        text_char(t, klog_digit(v & 15))
+        i += 1
+    }
+    return text_char(t, 10)
+}
+
+proc cardinfo_hex(t, v, digits) {
+    text_say(t, "0x")
+    loop digits > 0 {
+        digits -= 1
+        text_char(t, klog_digit(__lsr(v, digits * 4) & 15))
+    }
+    return text_char(t, 10)
+}
+
+# One of the files. `path` is what comes behind /sys/class/net/.
+proc cardinfo_text(t, path) {
+    alloc iface := cardinfo_card(path)
+    if iface == 0 { return 0 - ENOENT }
+    alloc name := cardinfo_rest(path)
+    if __peek8(name) != 47 { return 0 - ENOENT }
+    name += 1
+    if cstr_starts_omg(name, "statistics/") { return cardinfo_count(t, iface, name + 11) }
+    if cstr_starts_omg(name, "device/") and iface != IFACE_LO { return cardinfo_device(t, name + 7) }
+    alloc up := iface == IFACE_LO or net_link_up() != 0
+    if cstr_eq_omg(name, "address")   { return cardinfo_mac(t, -1, iface) }
+    if cstr_eq_omg(name, "broadcast") { return cardinfo_mac(t, 0xFF, iface) }
+    if cstr_eq_omg(name, "operstate") {
+        return text_line(t, iface == IFACE_LO ? "unknown" : (up ? "up" : "down"))
+    }
+    if cstr_eq_omg(name, "speed") or cstr_eq_omg(name, "duplex") {
+        # As on Linux only a card that is there has them.
+        if iface == IFACE_LO { return 0 - EINVAL }
+        alloc speed := card_speed()
+        if cstr_eq_omg(name, "duplex") { return text_line(t, speed == 0 ? "unknown" : (speed > 0 ? "full" : "half")) }
+        if speed == 0 { return text_line(t, "-1") }
+        text_dec(t, speed < 0 ? 0 - speed : speed)
+        return text_char(t, 10)
+    }
+    if cstr_eq_omg(name, "flags") {
+        alloc flags := iface_flags(iface) & (-1 ^ IFF_RUNNING)
+        return cardinfo_hex(t, flags, flags > 0xFFF ? 4 : (flags > 0xF ? 2 : 1))
+    }
+    if cstr_eq_omg(name, "ifalias") { return 0 }                    # it has no other name
+    if cstr_eq_omg(name, "uevent") {
+        text_say(t, "INTERFACE=")
+        iface_name(iface, t + T_DIGITS)
+        text_cstr(t, t + T_DIGITS)
+        text_say(t, "\nIFINDEX=")
+        text_dec(t, iface)
+        return text_char(t, 10)
+    }
+    alloc v := -1
+    if cstr_eq_omg(name, "addr_len")     { v := 6 }
+    if cstr_eq_omg(name, "carrier")      { v := up }
+    if cstr_eq_omg(name, "dormant")      { v := 0 }
+    if cstr_eq_omg(name, "ifindex")      { v := iface }
+    if cstr_eq_omg(name, "iflink")       { v := iface }
+    if cstr_eq_omg(name, "link_mode")    { v := 0 }
+    if cstr_eq_omg(name, "mtu")          { v := iface_mtu(iface) }
+    if cstr_eq_omg(name, "tx_queue_len") { v := IFACE_QUEUE }
+    if cstr_eq_omg(name, "type")         { v := iface_type(iface) }
+    if v < 0 { return 0 - ENOENT }
+    text_dec(t, v)
+    return text_char(t, 10)
+}
+
+proc cardinfo_count(t, iface, name) {
+    alloc lo := iface == IFACE_LO
+    alloc v := -1
+    if cstr_eq_omg(name, "collisions") or cstr_eq_omg(name, "rx_dropped") or cstr_eq_omg(name, "tx_errors") { v := 0 }
+    if cstr_eq_omg(name, "multicast")  { v := 0 }
+    if cstr_eq_omg(name, "rx_bytes")   { v := lo ? lo_bytes : net_rx_bytes }
+    if cstr_eq_omg(name, "tx_bytes")   { v := lo ? lo_bytes : net_tx_bytes }
+    if cstr_eq_omg(name, "rx_packets") { v := lo ? lo_packets : net_rx_frames }
+    if cstr_eq_omg(name, "tx_packets") { v := lo ? lo_packets : net_tx_frames }
+    if cstr_eq_omg(name, "rx_errors")  { v := lo ? 0 : net_rx_errors }
+    if cstr_eq_omg(name, "tx_dropped") { v := lo ? 0 : net_tx_dropped }
+    if v < 0 { return 0 - ENOENT }
+    text_dec(t, v)
+    return text_char(t, 10)
+}
+
+proc cardinfo_device(t, name) {
+    alloc usb := card_driver == card_usb
+    alloc ent := __peek64(card_row(card_now) + CT_ENT)
+    if cstr_eq_omg(name, "vendor") and usb == 0 { return cardinfo_hex(t, __peek16(ent + PCI_OFF_VENDOR), 4) }
+    if cstr_eq_omg(name, "device") and usb == 0 { return cardinfo_hex(t, __peek16(ent + PCI_OFF_DEVICE), 4) }
+    if cstr_eq_omg(name, "uevent") == 0 { return 0 - ENOENT }
+    text_say(t, "DRIVER=")
+    text_say(t, card_driver_omg())
+    if usb == 0 {
+        text_say(t, "\nPCI_SLOT_NAME=")
+        card_place(t + T_DIGITS)
+        text_cstr(t, t + T_DIGITS)
+    }
+    return text_char(t, 10)
+}
