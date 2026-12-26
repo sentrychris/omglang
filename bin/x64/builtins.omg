@@ -723,6 +723,19 @@ proc bi_bytes_repeat(t, v, ct, count) {
     return b
 }
 
+# bytes_shared(count): `count` zeros in memory that this program and the copies
+# that fork() makes of it from then on have together.
+proc bi_bytes_shared(t, count) {
+    if t != T_INT {
+        return rt_type_error("bytes_shared() expects an int")
+    }
+    if count < 0 {
+        return rt_throw2("ValueError", "bytes_shared() count must be non-negative, got ", T_INT, count)
+    }
+    rt_tag := T_BYTES
+    return rt_bytes_shared(count)
+}
+
 # bytes_copy(src, from, dst, to, count): `count` bytes of one byte list,
 # from index `from` on, written into another at index `to` on. The two
 # may be the same list, and the runs may overlap. Nothing grows: both
@@ -1176,6 +1189,7 @@ proc rt_list_pop(lt, l, idx) {
     alloc real := rt_norm_index(idx, len)
     alloc items := __peek64(l + L_ITEMS)
     if lt == T_BYTES {
+        rt_bytes_fixed(l)
         alloc b := __peek8(items + real)
         if real < len - 1 {
             __memcpy(items + real, items + real + 1, len - 1 - real)
@@ -1224,6 +1238,9 @@ proc bi_list_truncate(lt, l, nt, n) {
     }
     alloc len := __peek64(l + L_LEN)
     if n < len {
+        if lt == T_BYTES {
+            rt_bytes_fixed(l)
+        }
         __poke64(l + L_LEN, n)
         if lt == T_LIST {
             alloc items := __peek64(l + L_ITEMS)
@@ -1364,6 +1381,8 @@ proc bi_platform() {
 # How far apart two places may be for one instruction to name the other,
 # with something to spare.
 alloc NATIVE_REACH := 2013265920
+alloc NATIVE_STEP := 268435456     # places to try are so far apart
+alloc NATIVE_PAGE := 4096
 
 # [address of the code, address of rt_tag, procs, globals], or none in a
 # program that was built without the table (gen_host_table in
@@ -1406,7 +1425,7 @@ proc bi_native_place(t, size) {
         return rt_value_error("native_place(): bad size")
     }
     alloc here := __addr(rt_tag)
-    alloc at := (here & -268435456) + 268435456
+    alloc at := (here & 0 - NATIVE_STEP) + NATIVE_STEP
     loop at + size - __sym("code") < NATIVE_REACH {
         alloc p := os_place(at, size)
         if p != 0 {
@@ -1416,9 +1435,47 @@ proc bi_native_place(t, size) {
             }
             os_free(p, size)
         }
-        at := at + 268435456
+        at := at + NATIVE_STEP
     }
     return rt_value_error("native_place(): no memory within reach")
+}
+
+# A block that was mapped on its own.
+proc rt_give_big(p, size) {
+    if size >= BIG_BLOCK { os_free(p, rt_block_size(size)) }
+    return 0
+}
+
+# Everything that this program has asked for goes, but for texts and byte lists
+# of 256 KiB or more; the two largest of these are `code` and `data`.
+proc rt_give_back(code, data) {
+    rt_give_big(__peek64(code + L_ITEMS), __peek64(code + L_CAP))
+    if data != code { rt_give_big(__peek64(data + L_ITEMS), __peek64(data + L_CAP)) }
+    alloc page := rt_pages
+    loop page != 0 {
+        alloc tag := __peek32(page + PAGE_TAG)
+        alloc v := page + PAGE_NODES
+        alloc end := __peek64(page + PAGE_END)
+        loop v != end and (tag == T_LIST or tag == T_DICT) {
+            if __peek64(v + NODE_FREE) != -1 {
+                if tag == T_LIST {
+                    rt_give_big(__peek64(v + L_ITEMS), __peek64(v + L_CAP) * 16)
+                } else {
+                    rt_give_big(__peek64(v + D_ENTRIES), __peek64(v + D_CAP) * 32)
+                    if __peek64(v + D_INDEX) != 0 { rt_give_big(__peek64(v + D_INDEX), (__peek64(v + D_MASK) + 1) * 4) }
+                }
+            }
+            v := v + __peek64(page + PAGE_STEP)
+        }
+        page := __peek64(page)
+    }
+    alloc chunk := rt_chunks
+    loop chunk != 0 {
+        alloc before := __peek64(chunk)
+        os_free(chunk, __peek64(chunk + 8))
+        chunk := before
+    }
+    return 0
 }
 
 # Start the program that was linked for the address `at`: `code`, from
@@ -1430,19 +1487,15 @@ proc bi_native_start(at_t, at, ct, code, dt, data, et, entry) {
     }
     alloc code_len := __peek64(code + L_LEN)
     __memcpy(at, __peek64(code + L_ITEMS), code_len)
-    alloc code_size := (code_len + 4095) & -4096
+    alloc code_size := code_len + NATIVE_PAGE - 1 & 0 - NATIVE_PAGE
     __memcpy(at + code_size, __peek64(data + L_ITEMS), __peek64(data + L_LEN))
+    __sync_code(at, code_len)
     if os_make_code(at, code_size) == 0 {
         return rt_value_error("native_start(): this system does not allow it")
     }
     rt_out_flush()
     os_leave()
-    alloc chunk := rt_chunks
-    loop chunk != 0 {
-        alloc before := __peek64(chunk)
-        os_free(chunk, __peek64(chunk + 8))
-        chunk := before
-    }
+    rt_give_back(code, data)
     __unwind(rt_entry_rsp, 0, at + entry, 0, 0)
     return 0
 }
@@ -2392,9 +2445,6 @@ proc bi_process_event(pt, h, tt, timeout) {
 
 # --- signals -----------------------------------------------------------------------
 
-# The signals from 1 on, as Linux numbers them.
-alloc SIGNAL_NAMES := "HUP INT QUIT ILL TRAP ABRT BUS FPE KILL USR1 SEGV USR2 PIPE ALRM TERM STKFLT CHLD CONT STOP TSTP TTIN TTOU URG XCPU XFSZ VTALRM PROF WINCH IO PWR SYS "
-
 # What can happen at one.
 alloc SIG_USUAL := 0
 alloc SIG_IGNORE := 1
@@ -2402,8 +2452,9 @@ alloc SIG_COUNT := 2
 
 # The name of signal n; one that has none is its number. Owned.
 proc rt_signal_name(n) {
-    alloc p := SIGNAL_NAMES + S_DATA
-    alloc end := p + __peek64(SIGNAL_NAMES + S_BYTES)
+    alloc names := os_signal_names()
+    alloc p := names + S_DATA
+    alloc end := p + __peek64(names + S_BYTES)
     alloc from := p
     alloc at := 1
     loop p < end {
@@ -2437,7 +2488,11 @@ proc rt_signal_number(name, what) {
         }
         n := n + 1
     }
-    return rt_throw2("ValueError", rt_str_concat(what, ": there is no signal "), T_STR, name)
+    alloc b := rt_buf_new()
+    rt_buf_str(b, what)
+    rt_buf_str(b, ": there is no signal ")
+    rt_buf_str(b, name)
+    return rt_throw("ValueError", rt_buf_finish(b))
 }
 
 # process_signal(pid, name): send any signal to any process, by its number;
@@ -4173,11 +4228,22 @@ proc bi_pty_close(t, h) {
     return 0
 }
 
+# pty_resize(terminal, rows, columns): one that this program made, or another
+# as terminal_size takes them. Nothing happens to one that is closed already.
 proc bi_pty_resize(t, h, rt, rows, ct, cols) {
-    if t != T_INT or rt != T_INT or ct != T_INT {
-        return rt_type_error("pty_resize() expects (terminal: int, rows: int, columns: int)")
+    if rt != T_INT or ct != T_INT {
+        return rt_type_error("pty_resize() expects (terminal, rows: int, columns: int)")
     }
-    os_pty_resize(rt_pty(h), rows, cols)
+    rt_tag := T_NONE
+    if t == T_INT and (h < 0 or h > 2) {
+        os_pty_resize(rt_pty(h), rows, cols)
+        return 0
+    }
+    alloc r := os_pty_resize(rt_terminal(t, h, "pty_resize()"), rows, cols)
+    rt_terminal_done()
+    if r < 0 {
+        return rt_os_error("pty_resize", 0, 0 - r)
+    }
     rt_tag := T_NONE
     return 0
 }
@@ -4325,6 +4391,8 @@ proc rt_port_check(port, what) {
     return 0
 }
 
+alloc SOCKET_PATH_MAX := 107
+
 # The path in a host of the form "unix:<path>", resolved and owned, or 0
 # for any other host. The port of such a socket means nothing.
 proc rt_unix_path(host, what) {
@@ -4336,9 +4404,14 @@ proc rt_unix_path(host, what) {
     alloc bad := n == 5 or rt_str_has_nul(path)
     alloc full := rt_resolve(path)
     rt_drop(T_STR, path)
-    if bad or __peek64(full + S_BYTES) > 107 {
+    if bad or __peek64(full + S_BYTES) > SOCKET_PATH_MAX {
         rt_drop(T_STR, full)
-        return rt_throw("ValueError", rt_str_concat(what, ": the path of a socket has 1 to 107 bytes"))
+        alloc b := rt_buf_new()
+        rt_buf_str(b, what)
+        rt_buf_str(b, ": the path of a socket has 1 to ")
+        rt_buf_int(b, SOCKET_PATH_MAX)
+        rt_buf_str(b, " bytes")
+        return rt_throw("ValueError", rt_buf_finish(b))
     }
     return full
 }
@@ -5227,14 +5300,22 @@ proc bi_window_open(tt, title, wt, w, ht, h) {
 # window_draw(win, pixels, width): show a picture. `pixels` is a list
 # of numbers, one per pixel, row after row from the top, each
 # red * 65536 + green * 256 + blue; `width` says how long a row is.
+# Or it is a byte list with four for each pixel: blue, green, red and one
+# that means nothing, as the screen wants them.
 # The picture is scaled to fit the window, keeping its shape, and
 # centred, with black around it.
 proc bi_window_draw(t, h, pt, pixels, wt, sw) {
     alloc win := rt_win_get(t, h, "window_draw()")
-    if pt != T_LIST or wt != T_INT {
-        return rt_type_error("window_draw() expects (window, pixels: [int], width: int)")
+    if (pt != T_LIST and pt != T_BYTES) or wt != T_INT {
+        return rt_type_error("window_draw() expects (window, pixels: [int] or bytes, width: int)")
     }
     alloc n := __peek64(pixels + L_LEN)
+    alloc each := 16           # bytes that a pixel takes in memory
+    if pt == T_BYTES {
+        each := 4
+        if n % 4 != 0 { return rt_value_error("window_draw: a pixel is four bytes") }
+        n := n // 4
+    }
     if sw < 1 or n < sw or n % sw != 0 {
         return rt_value_error("window_draw: the pixels do not make whole rows of the given width")
     }
@@ -5266,14 +5347,28 @@ proc bi_window_draw(t, h, pt, pixels, wt, sw) {
         __memset(buf, 0, size)
     }
     alloc items := __peek64(pixels + L_ITEMS)
-    alloc step := (sw << 16) // dw
+    # How far one pixel of the window is in a row, as a number with 32 bits
+    # behind its point: a little too much, so that none is met too late.
+    alloc step := (sw << 32) // dw + 1
     alloc bad := 0
     alloc y := 0
     loop y < dh {
-        alloc src := items + (y * sh // dh) * sw * 16
+        alloc src := items + (y * sh // dh) * sw * each
         alloc dst := buf + ((oy + y) * ww + ox) * 4
         alloc x := 0
-        if dw == sw {
+        if pt == T_BYTES {
+            if dw == sw {
+                rt_copy(dst, src, dw * 4)
+            } else {
+                alloc fx := 0
+                loop x < dw {
+                    __poke32(dst, __peek32(src + (fx >> 32) * 4))
+                    fx := fx + step
+                    dst := dst + 4
+                    x := x + 1
+                }
+            }
+        } elif dw == sw {
             loop x < dw {
                 bad := bad | __peek64(src + 8)
                 __poke32(dst, __peek64(src))
@@ -5284,7 +5379,7 @@ proc bi_window_draw(t, h, pt, pixels, wt, sw) {
         } else {
             alloc fx := 0
             loop x < dw {
-                alloc it := src + (fx >> 16) * 16
+                alloc it := src + (fx >> 32) * 16
                 bad := bad | __peek64(it + 8)
                 __poke32(dst, __peek64(it))
                 fx := fx + step
@@ -6685,6 +6780,7 @@ proc rt_bi_init() {
     rt_bi_add("list_truncate", bi_list_truncate, 2)
     rt_bi_add("list_join", bi_list_join, 2)
     rt_bi_add("bytes_repeat", bi_bytes_repeat, 2)
+    rt_bi_add("bytes_shared", bi_bytes_shared, 1)
     rt_bi_add("to_bytes", bi_to_bytes, 1)
     rt_bi_add("bytes_copy", bi_bytes_copy, 5)
     rt_bi_add("value_to_bytes", bi_value_to_bytes, 1)

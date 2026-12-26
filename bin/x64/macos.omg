@@ -1,0 +1,857 @@
+
+# runtime/x64/macos.omg
+#
+# What linux.omg asks of the kernel, on macOS. The kernel there may not be called
+# directly: its numbers change from one version to the next. What stays is the
+# library that every process has, libSystem, whose functions the loader puts into
+# a table (macho.omg). So this file has a proc for each system call of linux.omg,
+# with the name of the call: mac_openat for SYS_OPENAT. It gets the arguments that
+# the kernel of Linux would, and gives back what that would: a negative errno when
+# it fails.
+#
+# The numbers of errors, signals, flags and terminal settings are macOS's own
+# here: macho.omg gives those values to the constants of linux.omg. What has
+# another layout is translated: struct stat, the addresses of sockets, times.
+# Raw mode; the C headers of macOS are what all of it is from.
+
+# What a function gives back that says -1 when it fails and why in errno: an int,
+proc mac_int(r) {
+    r := (r << 32) >> 32
+    return r == -1 ? 0 - __peek32(__ccall(__import("__error"), 0, 0, 0, 0, 0, 0, 0)) : r
+}
+
+# or 64 bits.
+proc mac_long(r) {
+    return r == -1 ? 0 - __peek32(__ccall(__import("__error"), 0, 0, 0, 0, 0, 0, 0)) : r
+}
+
+# The start: at sp are the three things that the loader calls a program with.
+proc mac_init(sp) {
+    os_nargs := __peek32(sp)
+    os_argv := __peek64(sp + 8)
+    os_envp := __peek64(sp + 16)
+    alloc me := __ccall(__import("pthread_self"), 0, 0, 0, 0, 0, 0, 0)
+    # Its size is written into the program: see macho.omg.
+    os_set_stack(sp, __ccall(__import("pthread_get_stacksize_np"), me, 0, 0, 0, 0, 0, 0))
+    return 0
+}
+
+# What the system says about an error. The text for each number is made once and
+# stays, as the ones in linux.omg do.
+alloc MAC_TEXTS := 128
+alloc mac_texts := 0
+proc mac_error_text(code) {
+    if code < 0 or code >= MAC_TEXTS { code := 0 }
+    if mac_texts == 0 {
+        mac_texts := rt_alloc(8 * MAC_TEXTS)
+        __memset(mac_texts, 0, 8 * MAC_TEXTS)
+    }
+    alloc text := __peek64(mac_texts + 8 * code)
+    if text == 0 {
+        text := rt_str_from_c(__ccall(__import("strerror"), code, 0, 0, 0, 0, 0, 0))
+        __poke64(text, FOREVER)
+        __poke64(mac_texts + 8 * code, text)
+    }
+    return text
+}
+
+# --- memory --------------------------------------------------------------------
+
+proc mac_mmap(at, size, rights, how, fd, offset) {
+    # MAP_SHARED or MAP_PRIVATE, as on Linux, and MAP_ANON; an address is a hint.
+    return mac_long(__ccall(__import("mmap"), at, size, rights, how & 3 | 0x1000, -1, 0, 0))
+}
+
+proc mac_munmap(p, size) {
+    return mac_int(__ccall(__import("munmap"), p, size, 0, 0, 0, 0, 0))
+}
+
+proc mac_mprotect(p, size, rights) {
+    return mac_int(__ccall(__import("mprotect"), p, size, rights, 0, 0, 0, 0))
+}
+
+# --- files ---------------------------------------------------------------------
+
+# It takes no more than this at once, and more is an error, where Linux does a
+# part.
+alloc MAC_MOST := 0x7FFFF000
+
+proc mac_read(fd, p, n) {
+    return mac_long(__ccall(__import("read"), fd, p, n > MAC_MOST ? MAC_MOST : n, 0, 0, 0, 0))
+}
+
+proc mac_write(fd, p, n) {
+    return mac_long(__ccall(__import("write"), fd, p, n > MAC_MOST ? MAC_MOST : n, 0, 0, 0, 0))
+}
+
+# The permissions are what C calls a variable argument, which goes to the stack.
+proc mac_openat(at, path, flags, allowed) {
+    return mac_int(__ccall(__import("openat"), at, path, flags, 0, 0, 0, allowed))
+}
+
+proc mac_close(fd) {
+    return mac_int(__ccall(__import("close"), fd, 0, 0, 0, 0, 0, 0))
+}
+
+proc mac_lseek(fd, offset, from) {
+    return mac_long(__ccall(__import("lseek"), fd, offset, from, 0, 0, 0, 0))
+}
+
+# F_DUPFD_CLOEXEC and the other flags have macOS's numbers already.
+proc mac_fcntl(fd, what, value) {
+    return mac_int(__ccall(__import("fcntl"), fd, what, 0, 0, 0, 0, value))
+}
+
+proc mac_dup3(fd, to, flags) {
+    alloc r := mac_int(__ccall(__import("dup2"), fd, to, 0, 0, 0, 0, 0))
+    if r >= 0 and flags & O_CLOEXEC { mac_fcntl(to, 2, 1) }          # F_SETFD, FD_CLOEXEC
+    return r
+}
+
+# What a new descriptor is to be: O_CLOEXEC, and with O_NONBLOCK not to wait.
+proc mac_set_up(fd, flags) {
+    if fd < 0 { return fd }
+    if flags & O_CLOEXEC { mac_fcntl(fd, 2, 1) }
+    if flags & O_NONBLOCK { mac_fcntl(fd, 4, O_NONBLOCK) }           # F_SETFL
+    return fd
+}
+
+proc mac_pipe2(both, flags) {
+    alloc r := mac_int(__ccall(__import("pipe"), both, 0, 0, 0, 0, 0, 0))
+    if r == 0 {
+        mac_set_up(__peek32(both), flags)
+        mac_set_up(__peek32(both + 4), flags)
+    }
+    return r
+}
+
+proc mac_flock(fd, how) {
+    return mac_int(__ccall(__import("flock"), fd, how, 0, 0, 0, 0, 0))
+}
+
+# fsync leaves it in the memory of the disk. F_FULLFSYNC does not, but not every
+# filesystem has it.
+proc mac_fsync(fd) {
+    if mac_fcntl(fd, 51, 0) >= 0 { return 0 }
+    return mac_int(__ccall(__import("fsync"), fd, 0, 0, 0, 0, 0, 0))
+}
+
+proc mac_sync() {
+    __ccall(__import("sync"), 0, 0, 0, 0, 0, 0, 0)
+    return 0
+}
+
+proc mac_ftruncate(fd, size) {
+    return mac_int(__ccall(__import("ftruncate"), fd, size, 0, 0, 0, 0, 0))
+}
+
+proc mac_umask(mask) {
+    return mac_int(__ccall(__import("umask"), mask, 0, 0, 0, 0, 0, 0)) & 0xFFFF
+}
+
+# A struct stat as Linux has it on ARM (ST_MODE and the others), at `out`.
+proc mac_stat(r, from, out) {
+    if r == 0 {
+        __memset(out, 0, 128)
+        __poke64(out, __peek32(from))                                # st_dev
+        __poke64(out + 8, __peek64(from + 8))                        # st_ino
+        __poke32(out + 16, __peek16(from + 4))                       # st_mode
+        __poke32(out + 20, __peek16(from + 6))                       # st_nlink
+        __poke64(out + 24, __peek64(from + 16))                      # st_uid, st_gid
+        __poke64(out + 32, __peek32(from + 24))                      # st_rdev
+        __poke64(out + 48, __peek64(from + 96))                      # st_size
+        __poke32(out + 56, __peek32(from + 112))                     # st_blksize
+        __poke64(out + 64, __peek64(from + 104))                     # st_blocks
+        __memcpy(out + 72, from + 32, 48)                            # read, written, changed
+    }
+    rt_free(from, 144)
+    return r
+}
+
+proc mac_fstat(fd, out) {
+    alloc st := rt_alloc(144)
+    return mac_stat(mac_int(__ccall(__import("fstat"), fd, st, 0, 0, 0, 0, 0)), st, out)
+}
+
+proc mac_newfstatat(at, path, out, flags) {
+    alloc st := rt_alloc(144)
+    return mac_stat(mac_int(__ccall(__import("fstatat"), at, path, st, flags, 0, 0, 0)), st, out)
+}
+
+# A struct statfs as Linux has it, at `out`.
+proc mac_disk(r, from, out) {
+    if r == 0 {
+        alloc unit := __peek32(from)
+        __poke64(out + 8, unit)
+        __poke64(out + 72, unit)
+        __memcpy(out + 16, from + 8, 40)                             # blocks, files
+    }
+    rt_free(from, 2168)
+    return r
+}
+
+proc mac_statfs(path, out) {
+    alloc st := rt_alloc(2168)
+    return mac_disk(mac_int(__ccall(__import("statfs"), path, st, 0, 0, 0, 0, 0)), st, out)
+}
+
+proc mac_fstatfs(fd, out) {
+    alloc st := rt_alloc(2168)
+    return mac_disk(mac_int(__ccall(__import("fstatfs"), fd, st, 0, 0, 0, 0, 0)), st, out)
+}
+
+# What os_list_dir does with the folder that is open as fd, and closes it.
+proc mac_list_dir(fd, list) {
+    alloc dir := __ccall(__import("fdopendir"), fd, 0, 0, 0, 0, 0, 0)
+    if dir == 0 {
+        alloc why := mac_long(-1)
+        mac_close(fd)
+        return why
+    }
+    alloc errors := __ccall(__import("__error"), 0, 0, 0, 0, 0, 0, 0)
+    alloc result := 0
+    loop true {
+        __poke32(errors, 0)
+        alloc entry := __ccall(__import("readdir"), dir, 0, 0, 0, 0, 0, 0)
+        if entry == 0 {
+            result := 0 - __peek32(errors)
+            break
+        }
+        alloc name := entry + 21
+        alloc dot := __peek8(name) == 46
+        alloc skip := dot and (__peek8(name + 1) == 0 or (__peek8(name + 1) == 46 and __peek8(name + 2) == 0))
+        if skip == 0 { rt_list_push(list, T_STR, rt_str_from_c(name)) }
+    }
+    __ccall(__import("closedir"), dir, 0, 0, 0, 0, 0, 0)
+    return result
+}
+
+proc mac_mkdirat(at, path, allowed) {
+    return mac_int(__ccall(__import("mkdirat"), at, path, allowed, 0, 0, 0, 0))
+}
+
+# Only pipes are made with it. Before macOS 13 that cannot be done in a folder.
+proc mac_mknodat(at, path, what) {
+    if at != OS_HERE { return 0 - ENOTSUP }
+    return mac_int(__ccall(__import("mkfifo"), path, what & 4095, 0, 0, 0, 0, 0))
+}
+
+proc mac_unlinkat(at, path, flags) {
+    return mac_int(__ccall(__import("unlinkat"), at, path, flags, 0, 0, 0, 0))
+}
+
+proc mac_renameat(at, path, to_at, to) {
+    return mac_int(__ccall(__import("renameat"), at, path, to_at, to, 0, 0, 0))
+}
+
+proc mac_linkat(at, path, to_at, to, flags) {
+    return mac_int(__ccall(__import("linkat"), at, path, to_at, to, flags, 0, 0))
+}
+
+proc mac_symlinkat(target, at, path) {
+    return mac_int(__ccall(__import("symlinkat"), target, at, path, 0, 0, 0, 0))
+}
+
+proc mac_readlinkat(at, path, out, size) {
+    return mac_long(__ccall(__import("readlinkat"), at, path, out, size, 0, 0, 0))
+}
+
+proc mac_fchmod(fd, mode) {
+    return mac_int(__ccall(__import("fchmod"), fd, mode, 0, 0, 0, 0, 0))
+}
+
+proc mac_fchmodat(at, path, mode) {
+    return mac_int(__ccall(__import("fchmodat"), at, path, mode, 0, 0, 0, 0))
+}
+
+# A name in a folder that is a link: macOS changes the mode of the link itself,
+# which nothing ever looks at, and Linux refuses.
+proc mac_fchmodat2(at, path, mode, flags) {
+    alloc st := rt_alloc(128)
+    alloc r := mac_newfstatat(at, path, st, flags)
+    alloc link := r == 0 and (__peek32(st + ST_MODE) & 61440) == 40960
+    rt_free(st, 128)
+    if link { return 0 - ELOOP }
+    return mac_int(__ccall(__import("fchmodat"), at, path, mode, flags, 0, 0, 0))
+}
+
+proc mac_fchown(fd, uid, gid) {
+    return mac_int(__ccall(__import("fchown"), fd, uid, gid, 0, 0, 0, 0))
+}
+
+proc mac_fchownat(at, path, uid, gid, flags) {
+    return mac_int(__ccall(__import("fchownat"), at, path, uid, gid, flags, 0, 0))
+}
+
+proc mac_utimensat(at, path, times, flags) {
+    return mac_int(__ccall(__import("utimensat"), at, path, times, flags, 0, 0, 0))
+}
+
+proc mac_getcwd(out, size) {
+    return __ccall(__import("getcwd"), out, size, 0, 0, 0, 0, 0) == 0 ? mac_long(-1) : 0
+}
+
+proc mac_chdir(path) {
+    return mac_int(__ccall(__import("chdir"), path, 0, 0, 0, 0, 0, 0))
+}
+
+proc mac_fchdir(fd) {
+    return mac_int(__ccall(__import("fchdir"), fd, 0, 0, 0, 0, 0, 0))
+}
+
+# --- terminals -------------------------------------------------------------------
+
+# A struct termios is shorter at `t` than there: four numbers of 32 bits, a byte
+# that nobody uses, the characters, and at +40 the two speeds.
+alloc MAC_TERMIOS := 72
+
+proc mac_ioctl(fd, what, t) {
+    if what == TCGETS {
+        alloc own := rt_alloc(MAC_TERMIOS)
+        alloc r := mac_int(__ccall(__import("tcgetattr"), fd, own, 0, 0, 0, 0, 0))
+        if r == 0 {
+            __memset(t, 0, TERMIOS_ROOM)
+            alloc i := 0
+            loop i < 4 {
+                __poke32(t + 4 * i, __peek32(own + 8 * i))
+                i := i + 1
+            }
+            # Not a setting: that something typed is still to be looked at again.
+            # The kernel sets it when a terminal becomes an ordinary one once more.
+            __poke32(t + 12, __peek32(t + 12) & ~536870912)          # PENDIN
+            __memcpy(t + TERMIOS_CHARS, own + 32, TERMIOS_MANY)
+            __poke64(t + 40, __peek64(own + 56))
+            __poke64(t + 48, __peek64(own + 64))
+        }
+        rt_free(own, MAC_TERMIOS)
+        return r
+    }
+    if what == TCSETS or what == TCSETSW {
+        alloc own := rt_alloc(MAC_TERMIOS)
+        __memset(own, 0, MAC_TERMIOS)
+        alloc i := 0
+        loop i < 4 {
+            __poke64(own + 8 * i, __peek32(t + 4 * i))
+            i := i + 1
+        }
+        __memcpy(own + 32, t + TERMIOS_CHARS, TERMIOS_MANY)
+        __poke64(own + 56, __peek64(t + 40))
+        __poke64(own + 64, __peek64(t + 48))
+        alloc r := mac_int(__ccall(__import("tcsetattr"), fd, what == TCSETSW, own, 0, 0, 0, 0))     # TCSANOW, TCSADRAIN
+        rt_free(own, MAC_TERMIOS)
+        return r
+    }
+    if what == SIOCGIFINDEX {                                        # a name, and at +16 its number
+        alloc number := __ccall(__import("if_nametoindex"), t, 0, 0, 0, 0, 0, 0) & 0xFFFFFFFF
+        __poke32(t + 16, number)
+        return number == 0 ? mac_long(-1) : 0
+    }
+    return mac_int(__ccall(__import("ioctl"), fd, what, 0, 0, 0, 0, t))
+}
+
+# See os_pty_name.
+proc mac_pty_name(master) {
+    os_pty_number := mac_int(__ccall(__import("grantpt"), master, 0, 0, 0, 0, 0, 0))
+    if os_pty_number == 0 { os_pty_number := mac_int(__ccall(__import("unlockpt"), master, 0, 0, 0, 0, 0, 0)) }
+    if os_pty_number < 0 { return 0 }
+    alloc name := __ccall(__import("ptsname"), master, 0, 0, 0, 0, 0, 0)
+    if name == 0 {
+        os_pty_number := mac_long(-1)
+        return 0
+    }
+    return rt_str_from_c(name)
+}
+
+# In a program that is about to start in a terminal of its own. macOS throws away
+# what such a program wrote last when it ends before that was read, unless it has
+# opened its terminal by this name once: then it ends when all is read, or when
+# nobody has the other side any more.
+proc mac_keep_terminal() {
+    alloc fd := mac_openat(OS_HERE, "/dev/tty" + S_DATA, 1, 0)
+    if fd >= 0 { mac_close(fd) }
+}
+
+# --- time ------------------------------------------------------------------------
+
+# The clocks of Linux by number: the time of day, one that nobody sets, the
+# processor time of the process and of the thread, and the second, not steered.
+proc mac_clock_gettime(which, out) {
+    if which == 1 { which := 6 }
+    if which == 2 { which := 12 }
+    if which == 3 { which := 16 }
+    return mac_int(__ccall(__import("clock_gettime"), which, out, 0, 0, 0, 0, 0))
+}
+
+proc mac_clock_settime(which, time) {
+    return mac_int(__ccall(__import("clock_settime"), which, time, 0, 0, 0, 0, 0))
+}
+
+proc mac_adjtimex(p) { return 0 - ENOSYS }
+
+proc mac_nanosleep(time, left) {
+    return mac_int(__ccall(__import("nanosleep"), time, left, 0, 0, 0, 0, 0))
+}
+
+proc mac_poll(p, n, ms) {
+    return mac_int(__ccall(__import("poll"), p, n, ms, 0, 0, 0, 0))
+}
+
+# 256 bytes at once are the most.
+proc mac_getrandom(p, n) {
+    if n > 256 { n := 256 }
+    alloc r := mac_int(__ccall(__import("getentropy"), p, n, 0, 0, 0, 0, 0))
+    return r < 0 ? r : n
+}
+
+# --- processes ---------------------------------------------------------------------
+
+proc mac_getpid() { return mac_int(__ccall(__import("getpid"), 0, 0, 0, 0, 0, 0, 0)) }
+
+proc mac_exit_group(code) {
+    __ccall(__import("_exit"), code, 0, 0, 0, 0, 0, 0)
+    return 0
+}
+
+# The path of the running program, with all links followed, owned. Or 0.
+proc mac_exe_path() {
+    alloc cell := rt_alloc(16)
+    alloc path := rt_alloc(4096)
+    alloc whole := rt_alloc(4096)
+    __poke64(cell, 4096)
+    alloc s := 0
+    if mac_int(__ccall(__import("_NSGetExecutablePath"), path, cell, 0, 0, 0, 0, 0)) == 0 {
+        alloc found := __ccall(__import("realpath"), path, whole, 0, 0, 0, 0, 0)
+        s := rt_str_from_c(found == 0 ? path : whole)
+    }
+    rt_free(whole, 4096)
+    rt_free(path, 4096)
+    rt_free(cell, 16)
+    return s
+}
+
+proc mac_clone() { return mac_int(__ccall(__import("fork"), 0, 0, 0, 0, 0, 0, 0)) }
+
+proc mac_execve(path, argv, envp) {
+    return mac_int(__ccall(__import("execve"), path, argv, envp, 0, 0, 0, 0))
+}
+
+# What it says about the process is as Linux says it, but for the number of the
+# signal and for one that goes on (STATUS_CONTINUED).
+proc mac_wait4(pid, status, how) {
+    return mac_int(__ccall(__import("wait4"), pid, status, how, 0, 0, 0, 0))
+}
+
+proc mac_waitid(kind, pid, info, how) {
+    return mac_int(__ccall(__import("waitid"), kind, pid, info, how, 0, 0, 0))
+}
+
+proc mac_kill(pid, sig) {
+    return mac_int(__ccall(__import("kill"), pid, sig, 0, 0, 0, 0, 0))
+}
+
+proc mac_setpgid(pid, group) {
+    return mac_int(__ccall(__import("setpgid"), pid, group, 0, 0, 0, 0, 0))
+}
+
+proc mac_getpgid(pid) {
+    return mac_int(__ccall(__import("getpgid"), pid, 0, 0, 0, 0, 0, 0))
+}
+
+proc mac_setsid() { return mac_int(__ccall(__import("setsid"), 0, 0, 0, 0, 0, 0, 0)) }
+
+proc mac_getuid() { return __ccall(__import("getuid"), 0, 0, 0, 0, 0, 0, 0) & 0xFFFFFFFF }
+proc mac_geteuid() { return __ccall(__import("geteuid"), 0, 0, 0, 0, 0, 0, 0) & 0xFFFFFFFF }
+proc mac_getegid() { return __ccall(__import("getegid"), 0, 0, 0, 0, 0, 0, 0) & 0xFFFFFFFF }
+
+proc mac_setuid(uid) {
+    return mac_int(__ccall(__import("setuid"), uid, 0, 0, 0, 0, 0, 0))
+}
+
+proc mac_setgid(gid) {
+    return mac_int(__ccall(__import("setgid"), gid, 0, 0, 0, 0, 0, 0))
+}
+
+# os_become then takes the two before.
+proc mac_setresuid(real, uid, saved) { return 0 - ENOSYS }
+proc mac_setresgid(real, gid, saved) { return 0 - ENOSYS }
+
+proc mac_getgroups(n, out) {
+    return mac_int(__ccall(__import("getgroups"), n, out, 0, 0, 0, 0, 0))
+}
+
+proc mac_setgroups(n, groups) {
+    return mac_int(__ccall(__import("setgroups"), n, groups, 0, 0, 0, 0, 0))
+}
+
+# -1 can be an answer here: the errno tells.
+proc mac_getpriority(which, who) {
+    alloc errors := __ccall(__import("__error"), 0, 0, 0, 0, 0, 0, 0)
+    __poke32(errors, 0)
+    alloc r := __ccall(__import("getpriority"), which, who, 0, 0, 0, 0, 0)
+    alloc why := __peek32(errors)
+    return why != 0 ? 0 - why : 20 - ((r << 32) >> 32)
+}
+
+proc mac_setpriority(which, who, nice) {
+    return mac_int(__ccall(__import("setpriority"), which, who, nice, 0, 0, 0, 0))
+}
+
+# The limits by the numbers of Linux. The last ones are not there, and what
+# stands for no limit is another number.
+alloc MAC_NO_LIMIT := 0x7FFFFFFFFFFFFFFF
+
+proc mac_limit(from, to, no_limit, other) {
+    alloc now := __peek64(from)
+    alloc most := __peek64(from + 8)
+    __poke64(to, now == no_limit ? other : now)
+    __poke64(to + 8, most == no_limit ? other : most)
+}
+
+proc mac_prlimit64(pid, which, new, before) {
+    if which > 9 { return 0 - EINVAL }
+    if which >= 6 { which := which == 6 ? 7 : which == 7 ? 8 : which == 8 ? 6 : 5 }
+    alloc pair := rt_alloc(16)
+    alloc r := 0
+    if before != 0 {
+        r := mac_int(__ccall(__import("getrlimit"), which, pair, 0, 0, 0, 0, 0))
+        mac_limit(pair, before, MAC_NO_LIMIT, -1)
+    }
+    if r == 0 and new != 0 {
+        mac_limit(new, pair, -1, MAC_NO_LIMIT)
+        r := mac_int(__ccall(__import("setrlimit"), which, pair, 0, 0, 0, 0, 0))
+    }
+    rt_free(pair, 16)
+    return r
+}
+
+# --- signals ---------------------------------------------------------------------------
+#
+# There is no descriptor that signals come to. So one that is to be counted is let
+# through to a proc, which writes to a pipe what such a descriptor would give:
+# 128 bytes with the number of the signal. All else is as in linux.omg then.
+
+alloc mac_signals_out := 0     # the end to write to + 1
+alloc mac_signal_texts := 0    # what is written for each signal
+
+# Called by the system between any two instructions, by way of gen_signal_stub in
+# native-x64.omg: it may touch nothing else of the runtime.
+proc mac_signal_came(sig) {
+    if mac_signals_out == 0 { return 0 }
+    alloc errors := __ccall(__import("__error"), 0, 0, 0, 0, 0, 0, 0)
+    alloc before := __peek32(errors)
+    __ccall(__import("write"), mac_signals_out - 1, mac_signal_texts + 128 * sig, 128, 0, 0, 0, 0)
+    __poke32(errors, before)
+    return 0
+}
+
+# A new pipe for them, in place of the one that is there.
+proc mac_signalfd4(fd, mask, size, flags) {
+    if fd >= 0 { return fd }
+    if mac_signals_out != 0 { mac_close(mac_signals_out - 1) }
+    mac_signals_out := 0
+    if mac_signal_texts == 0 {
+        mac_signal_texts := rt_alloc(SIG_KINDS * 128)
+        __memset(mac_signal_texts, 0, SIG_KINDS * 128)
+        alloc i := 0
+        loop i < SIG_KINDS {
+            __poke32(mac_signal_texts + 128 * i, i)
+            i := i + 1
+        }
+    }
+    alloc both := rt_alloc(16)
+    alloc r := mac_pipe2(both, flags)
+    if r == 0 {
+        r := __peek32(both)
+        mac_signals_out := __peek32(both + 4) + 1
+    }
+    rt_free(both, 16)
+    return r
+}
+
+proc mac_rt_sigaction(sig, new, before) {
+    return mac_int(__ccall(__import("sigaction"), sig, new, before, 0, 0, 0, 0))
+}
+
+# What happens at a signal: see os_sig_action. A call of the system that it
+# interrupts goes on by itself afterwards, but for a wait.
+proc mac_signal_action(sig, how) {
+    alloc act := rt_alloc(16)
+    __poke64(act, how == SIG_COUNT ? __sym("signal_came") : how == SIG_IGNORE)
+    __poke32(act + 8, 0)                                             # sa_mask
+    __poke32(act + 12, 2)                                            # SA_RESTART
+    alloc r := mac_rt_sigaction(sig, act, 0)
+    rt_free(act, 16)
+    return r
+}
+
+# Masks have 32 bits there, and the three ways of changing one begin with 1.
+proc mac_rt_sigprocmask(how, new, before) {
+    alloc cell := rt_alloc(16)
+    __poke64(cell, new == 0 ? 0 : __peek64(new) & 0xFFFFFFFF)
+    alloc r := mac_int(__ccall(__import("sigprocmask"), how + 1, new == 0 ? 0 : cell, cell + 8, 0, 0, 0, 0))
+    if before != 0 { __poke64(before, __peek32(cell + 8)) }
+    rt_free(cell, 16)
+    return r
+}
+
+# Only to take away one that has come and is held back.
+proc mac_rt_sigtimedwait(set, info, time) {
+    alloc cell := rt_alloc(16)
+    alloc r := 0 - EAGAIN
+    __poke64(cell, 0)
+    __ccall(__import("sigpending"), cell, 0, 0, 0, 0, 0, 0)
+    if __peek32(cell) & __peek32(set) {
+        __poke32(cell, __peek32(set))
+        __ccall(__import("sigwait"), cell, cell + 8, 0, 0, 0, 0, 0)
+        r := __peek32(cell + 8)
+    }
+    rt_free(cell, 16)
+    return r
+}
+
+# --- sockets ------------------------------------------------------------------------------
+#
+# The address of a socket begins with its size in one byte and the family in
+# another, where Linux has two bytes for the family; and IPv6 is number 30.
+
+# `sa` as the system wants it, 128 bytes at `out`. How long it is.
+proc mac_address(sa, size, out) {
+    alloc family := __peek16(sa)
+    __memset(out, 0, 128)
+    if size > 106 { size := 106 }                                    # a struct sockaddr_un
+    __memcpy(out, sa, size)
+    __poke8(out, size)
+    __poke8(out + 1, family == 10 ? 30 : family)
+    return size
+}
+
+# And back, in its place.
+proc mac_address_back(sa) {
+    alloc family := __peek8(sa + 1)
+    __poke16(sa, family == 30 ? 10 : family)
+}
+
+# Nobody gets a signal for writing to a connection that the other side has closed:
+# MSG_NOSIGNAL is an option of the socket here, SO_NOSIGPIPE.
+proc mac_socket_ready(s, flags) {
+    if s < 0 { return s }
+    alloc one := rt_alloc(16)
+    __poke32(one, 1)
+    __ccall(__import("setsockopt"), s, 0xFFFF, 0x1022, one, 4, 0, 0)
+    rt_free(one, 16)
+    return mac_set_up(s, flags)
+}
+
+proc mac_socket(family, kind, protocol) {
+    alloc s := mac_int(__ccall(__import("socket"), family == 10 ? 30 : family, kind & 3, protocol, 0, 0, 0, 0))
+    s := mac_socket_ready(s, kind)
+    if s >= 0 and (kind & 3) == 2 {
+        # No packet can be larger than this, which is 9216 bytes at first.
+        alloc room := rt_alloc(16)
+        __poke32(room, 65536)
+        __ccall(__import("setsockopt"), s, 0xFFFF, 0x1001, room, 4, 0, 0)       # SO_SNDBUF
+        rt_free(room, 16)
+    }
+    return s
+}
+
+proc mac_socketpair(family, kind, protocol, both) {
+    alloc r := mac_int(__ccall(__import("socketpair"), family, kind & 3, protocol, both, 0, 0, 0))
+    if r == 0 {
+        mac_socket_ready(__peek32(both), kind)
+        mac_socket_ready(__peek32(both + 4), kind)
+    }
+    return r
+}
+
+# A connection has what its listener was set to, not to wait among it.
+proc mac_accept4(s, from, size, flags) {
+    alloc r := mac_int(__ccall(__import("accept"), s, 0, 0, 0, 0, 0, 0))
+    if r >= 0 { mac_fcntl(r, 4, 0) }                                 # F_SETFL
+    return mac_socket_ready(r, flags)
+}
+
+proc mac_connect(s, sa, size) {
+    alloc to := rt_alloc(128)
+    size := mac_address(sa, size, to)
+    alloc r := mac_int(__ccall(__import("connect"), s, to, size, 0, 0, 0, 0))
+    rt_free(to, 128)
+    return r
+}
+
+# The file of a local socket is for its owner alone from the start.
+proc mac_bind(s, sa, size) {
+    alloc to := rt_alloc(128)
+    size := mac_address(sa, size, to)
+    alloc local := __peek16(sa) == 1
+    alloc before := local ? mac_umask(127) : 0
+    alloc r := mac_int(__ccall(__import("bind"), s, to, size, 0, 0, 0, 0))
+    if local { mac_umask(before) }
+    rt_free(to, 128)
+    return r
+}
+
+proc mac_listen(s, most) {
+    return mac_int(__ccall(__import("listen"), s, most, 0, 0, 0, 0, 0))
+}
+
+proc mac_shutdown(s, how) {
+    return mac_int(__ccall(__import("shutdown"), s, how, 0, 0, 0, 0, 0))
+}
+
+proc mac_getsockname(s, sa, size) {
+    alloc r := mac_int(__ccall(__import("getsockname"), s, sa, size, 0, 0, 0, 0))
+    if r == 0 { mac_address_back(sa) }
+    return r
+}
+
+proc mac_getpeername(s, sa, size) {
+    alloc r := mac_int(__ccall(__import("getpeername"), s, sa, size, 0, 0, 0, 0))
+    if r == 0 { mac_address_back(sa) }
+    return r
+}
+
+# Of the flags only MSG_DONTWAIT is one here, and it is another number.
+proc mac_message_flags(flags) { return flags & 64 ? 128 : 0 }
+
+proc mac_sendto(s, p, n, flags, sa, size) {
+    alloc how := mac_message_flags(flags)
+    if n > MAC_MOST { n := MAC_MOST }
+    if sa == 0 { return mac_long(__ccall(__import("sendto"), s, p, n, how, 0, 0, 0)) }
+    alloc to := rt_alloc(128)
+    size := mac_address(sa, size, to)
+    alloc r := mac_long(__ccall(__import("sendto"), s, p, n, how, to, size, 0))
+    rt_free(to, 128)
+    return r
+}
+
+proc mac_recvfrom(s, p, n, flags, sa, size) {
+    alloc r := mac_long(__ccall(__import("recvfrom"), s, p, n, mac_message_flags(flags), sa, size, 0))
+    if r >= 0 and sa != 0 { mac_address_back(sa) }
+    return r
+}
+
+# What comes with a packet beside its bytes: only Linux tells it (os_udp_set).
+proc mac_recvmsg(s, m, flags) { return 0 - ENOTSUP }
+
+# An option by the numbers of Linux, as macOS has it: the level times 65536 and
+# the number. -1 for one that it does not have.
+proc mac_option(level, name) {
+    if level == 1 {
+        level := 0xFFFF0000
+        if name == 2 { return level | 4 }                            # SO_REUSEADDR
+        if name == 4 { return level | 0x1007 }                       # SO_ERROR
+        if name == 6 { return level | 32 }                           # SO_BROADCAST
+        if name == 15 { return level | 0x200 }                       # SO_REUSEPORT
+    } elif level == 6 {
+        if name == 1 { return 6 << 16 | 1 }                          # TCP_NODELAY
+    } elif level == 0 {
+        if name == 2 { return 4 }                                    # IP_TTL
+        if name == 10 { return 28 }                                  # IP_DONTFRAG
+        if name == 33 { return 10 }                                  # IP_MULTICAST_TTL
+        if name == 35 { return 12 }                                  # IP_ADD_MEMBERSHIP
+    } elif level == 41 {
+        level := 41 << 16
+        if name == 16 { return level | 4 }                           # IPV6_UNICAST_HOPS
+        if name == 17 { return level | 9 }                           # IPV6_MULTICAST_IF
+        if name == 18 { return level | 10 }                          # IPV6_MULTICAST_HOPS
+        if name == 20 { return level | 12 }                          # IPV6_JOIN_GROUP
+        if name == 23 { return level | 62 }                          # IPV6_DONTFRAG
+        if name == 26 { return level | 27 }                          # IPV6_V6ONLY
+    }
+    return -1
+}
+
+proc mac_setsockopt(s, level, name, p, size) {
+    alloc to := mac_option(level, name)
+    if to < 0 { return 0 - ENOTSUP }
+    return mac_int(__ccall(__import("setsockopt"), s, to >> 16, to & 0xFFFF, p, size, 0, 0))
+}
+
+proc mac_getsockopt(s, level, name, out, size) {
+    if level == 1 and name == 17 {
+        # Who is at the other end: the process with LOCAL_PEERPID of SOL_LOCAL, or 0.
+        alloc wanted := __peek32(size)
+        __poke32(out, 0)
+        __poke32(size, 4)
+        __ccall(__import("getsockopt"), s, 0, 2, out, size, 0, 0)
+        __poke32(size, wanted)
+        return mac_int(__ccall(__import("getpeereid"), s, out + 4, out + 8, 0, 0, 0, 0))
+    }
+    alloc to := mac_option(level, name)
+    if to < 0 { return 0 - ENOTSUP }
+    return mac_int(__ccall(__import("getsockopt"), s, to >> 16, to & 0xFFFF, out, size, 0, 0))
+}
+
+# The addresses of one family that the system knows for a name, wherever it has
+# them from: see os_dns_lookup.
+proc mac_dns_lookup(host, family, port) {
+    alloc hints := rt_alloc(64)
+    __memset(hints, 0, 64)
+    __poke32(hints + 4, family == 10 ? 30 : family)
+    __poke32(hints + 8, 1)                                           # SOCK_STREAM: each address once
+    alloc r := __ccall(__import("getaddrinfo"), host + S_DATA, 0, hints, hints + 48, 0, 0, 0)
+    r := (r << 32) >> 32
+    alloc found := 0
+    if r == 0 {
+        alloc first := __peek64(hints + 48)
+        alloc info := first
+        loop info != 0 {
+            alloc sa := __peek64(info + 32)
+            if __peek32(info + 4) == __peek32(hints + 4) and sa != 0 {
+                # The number of the network card is behind the address of IPv6.
+                found := found + os_addr_add(family, sa + (family == 10 ? 8 : 4), port)
+            }
+            info := __peek64(info + 40)
+        }
+        __ccall(__import("freeaddrinfo"), first, 0, 0, 0, 0, 0, 0)
+    }
+    rt_free(hints, 64)
+    if found { return DNS_FOUND }
+    return r == 0 or r == 8 or r == 7 ? DNS_NONE : DNS_NO_ANSWER     # EAI_NONAME, EAI_NODATA
+}
+
+# --- libraries ---------------------------------------------------------------------------
+
+proc mac_library(which, a, b) {
+    if which == LIBC_DLOPEN { return __ccall(__import("dlopen"), a, b, 0, 0, 0, 0, 0) }
+    if which == LIBC_DLSYM { return __ccall(__import("dlsym"), a == 0 ? -2 : a, b, 0, 0, 0, 0, 0) }     # RTLD_DEFAULT
+    if which == LIBC_DLCLOSE { return __ccall(__import("dlclose"), a, 0, 0, 0, 0, 0, 0) }
+    if which == LIBC_DLERROR { return __ccall(__import("dlerror"), 0, 0, 0, 0, 0, 0, 0) }
+    return __ccall(__import("exit"), a, 0, 0, 0, 0, 0, 0)
+}
+
+# A program is never made in memory alone (os_exec_image): there is no need.
+proc mac_memfd_create(name, flags) { return 0 - ENOSYS }
+proc mac_execveat(fd, path, argv, envp, flags) { return 0 - ENOSYS }
+
+# --- where the time goes ------------------------------------------------------------------
+
+# The timer is one for the whole process and says nothing with its signal, so the
+# address of the block is in a word that no start of the runtime empties.
+proc mac_profile_start(p) {
+    __poke64(__sym("kept"), p)
+    alloc act := rt_alloc(16)
+    __poke64(act, __sym("profile_tick"))
+    __poke32(act + 8, 0)
+    __poke32(act + 12, 66)                                           # SA_SIGINFO | SA_RESTART
+    alloc r := mac_rt_sigaction(SIGPROF, act, 0)
+    if r >= 0 {
+        alloc b := Profile(p)
+        b.last := os_profile_now(act)
+        r := mac_profile_every(p, PROFILE_FIRST)
+    }
+    rt_free(act, 16)
+    return r
+}
+
+proc mac_profile_every(b, ns) {
+    alloc p := Profile(b)
+    p.spec[0] := 0
+    p.spec[1] := ns // 1000                                          # it counts microseconds
+    p.spec[2] := 0
+    p.spec[3] := ns // 1000
+    alloc r := mac_int(__ccall(__import("setitimer"), 2, p.spec, 0, 0, 0, 0, 0))      # ITIMER_PROF
+    p.spec[1] := ns
+    return r
+}
