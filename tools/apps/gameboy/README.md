@@ -47,6 +47,15 @@ bin/omg --build tools/apps/gameboy/gameboy.omg omg-gameboy
   because the slow screens of the consoles made them half transparent. They are
   mixed here too ("What flickers" in the menu "View"); the rest stays sharp. All
   pictures can be mixed with the one before, or none.
+- **Two players** ("Two players" in the menu "Play"): a second window with the same
+  game, and a link cable between the two, for trading and playing against each other.
+  Another game can be opened in either of them, for example the second colour of a pair,
+  as long as both are for the Advance or neither is. The second player has a save of
+  their own beside the game, `puzzle.sa2`, which begins as a copy of `puzzle.sav`. Both
+  can play in the first window with one keyboard (below), or each in a window. The two
+  consoles run in step, so pausing one makes the other wait. Meanwhile there is no going
+  back in time, no fast forward and no loading of states, since the other one would not
+  take part. States can be saved.
 - **Full screen** with F11 or two clicks. The menus come when the pointer is at the
   upper edge.
 - **Keys**, which can be changed (Ctrl+K), two for each button:
@@ -58,6 +67,10 @@ bin/omg --build tools/apps/gameboy/gameboy.omg omg-gameboy
 | L, R | A, S | | fast forward | Tab |
 | Start | Enter | | back in time | R |
 | Select | Backspace | | louder, quieter, mute | Ctrl+Up, Ctrl+Down, Ctrl+M |
+
+The second player of two has these in the first window, and the usual ones in the
+second: I, K, J, L are the cross, O and U are A and B, 7 and 9 are L and R, P is Start
+and 0 is Select. They can be changed too.
 
 It never changes a game on the disk, and it does not look for games on the network.
 
@@ -74,6 +87,11 @@ It never changes a game on the disk, and it does not look for games on the netwo
   the Advance, in 0.2 ms.
 - **The picture** is enlarged with sharp edges, only where it has changed, and goes
   to the window without being drawn into it first.
+- **The second window** is the same program once more. The two talk through a socket that
+  only the same user can reach (on Windows a port of this computer), and the second one
+  has to show a key that it was given in its environment. What they say to each other,
+  and why nothing gets lost however slow one of them is, is described with
+  [the cable](../../gb/README.md) of the emulators.
 - What it remembers is in `$XDG_STATE_HOME/omg/gameboy`, which is
   `~/.local/state/omg/gameboy` (`%LOCALAPPDATA%\omg\gameboy` on Windows):
   `settings.json`, `games.json`, and a folder for each game, whose name comes from
@@ -86,8 +104,8 @@ the way of the picture to the window server.
 
 ## Limits
 
-- No game pads yet: only the keyboard. No link cable: that has
-  [`omggb`](../../gb/README.md), the same emulators for a terminal.
+- No game pads yet: only the keyboard.
+- Two players only, and both at this computer. Four Advances at one cable are not there.
 - No sound effects of the Super Game Boy.
 - An IPS file does not say which game it is for, and neither does a saved state from
   a file: one of another game stops this one, and Ctrl+Z brings it back.
@@ -107,6 +125,7 @@ the way of the picture to the window server.
 | [`cartridge.omg`](cartridge.omg) | reads games, also out of ZIP files, and puts changes on |
 | [`keep.omg`](keep.omg) | what the program remembers |
 | [`keys.omg`](keys.omg) | which key is which button, and the dialog for that |
+| [`second.omg`](second.omg) | the window for a second player |
 | [`screen.omg`](screen.omg) | the picture, and how the window is divided |
 
 Tests: `tests/run.sh gameboy`, see [`tests/gameboy/`](../../../tests/gameboy/README.md).

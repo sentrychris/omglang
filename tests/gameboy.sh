@@ -61,6 +61,14 @@ Other - OMG Boy front" "$(
     env -u OMG_SCALE -u OMG_THEME -u DISPLAY OMG_FONTS="$REPO_ROOT/tools/draw/fonts" HOME="$GP_W/home" XDG_RUNTIME_DIR="$GP_W" PULSE_SERVER="unix:$GP_W/sound" \
         OMG_GAMEBOY_STATE="$GP_W/state" "$GP_W/omg-server" --size 1280x800 --script "$GP_W/play.script" 2>&1 |
         grep -v '^DISPLAY=' | sed -n -e 's/: [0-9]*x[0-9]* at [0-9,]* front$/ front/' -e '/ - Files: /!p')"
+sed -e "s|PROGRAM|$GP_W/omg-gameboy|" -e "s|GAMES|$GP_W/games|" tests/gameboy/two.script > "$GP_W/two.script"
+assert_eq "two players in two windows, joined by a cable" "two windows: seen
+the first one heard by the second: seen
+the keys of both in the first window: seen
+without the second one: seen" "$(
+    env -u OMG_SCALE -u OMG_THEME -u DISPLAY OMG_FONTS="$REPO_ROOT/tools/draw/fonts" HOME="$GP_W/home" XDG_RUNTIME_DIR="$GP_W" PULSE_SERVER="unix:$GP_W/sound" \
+        OMG_GAMEBOY_STATE="$GP_W/state-two" "$GP_W/omg-server" --size 1500x800 --script "$GP_W/two.script" 2>&1 |
+        grep -v '^DISPLAY=')"
 kill $gp_sound
 wait $gp_sound 2>/dev/null
 # the button A went down twice, and a new memory has 255 in it
