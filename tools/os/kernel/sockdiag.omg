@@ -26,6 +26,8 @@ alloc UNIX_ASK         := 24
 alloc UNIX_SAY         := 16
 alloc LINK_ASK         := 20
 alloc LINK_SAY         := 28
+alloc FRAME_ASK        := 20
+alloc FRAME_SAY        := 16
 
 # Attributes of the question, and of an answer about the network. The bit for number n in
 # what a program wants to know (ext) is 1 << (n - 1).
@@ -54,6 +56,19 @@ alloc SAY_LS_MEMORY    := 5
 alloc SAY_LS_SHUT      := 6
 alloc SAY_LS_USER      := 7
 alloc WANT_LS_USER     := 0x40
+
+# And for those that see whole frames, with the bits that ask for them.
+alloc SAY_PK_INFO      := 0
+alloc SAY_PK_MEMBERS   := 1
+alloc SAY_PK_RING      := 2
+alloc SAY_PK_USER      := 5
+alloc SAY_PK_MEMORY    := 6
+alloc SAY_PK_CODE      := 7
+alloc WANT_PK_INFO     := 1
+alloc WANT_PK_MEMBERS  := 2
+alloc WANT_PK_RING     := 4
+alloc WANT_PK_MEMORY   := 16
+alloc WANT_PK_CODE     := 32
 
 # What a little program that chooses sockets can do.
 alloc CODE_NOTHING     := 0
@@ -121,6 +136,7 @@ proc diag_answer(p, q, msg, len, type, all) {
     if family == AF_INET or family == AF_INET6 { least := INET_ASK }
     if family == AF_LOCAL { least := UNIX_ASK }
     if family == AF_NETLINK { least := LINK_ASK }
+    if family == AF_PACKET { least := FRAME_ASK }
     if least == 0 {
         return 0 - ENOENT
     }
@@ -130,7 +146,10 @@ proc diag_answer(p, q, msg, len, type, all) {
     if size < least {
         return 0 - EINVAL
     }
-    if family == AF_NETLINK and all == 0 {
+    if family == AF_PACKET and __peek8(msg + NLMSG_HDR + 1) != 0 {
+        return 0 - EINVAL
+    }
+    if (family == AF_NETLINK or family == AF_PACKET) and all == 0 {
         return 0 - EOPNOTSUPP
     }
     alloc s := __peek64(q + NK_SOCK)
@@ -153,9 +172,9 @@ proc diag_answer(p, q, msg, len, type, all) {
         a.want := __peek32(a + __sizeof(Query) + 12)
         a.after := __lsr(-1, 1)                 # the newest comes first there
     }
-    if least == LINK_ASK {
+    if family == AF_NETLINK or family == AF_PACKET {
         a.want := __peek32(a + __sizeof(Query) + 8)
-        a.after := __lsr(-1, 1)
+        a.after := family == AF_NETLINK ? __lsr(-1, 1) : 0
     }
     if r == 0 and all {
         __poke64(s + LS_ASK, a)
@@ -236,6 +255,8 @@ proc diag_go_on(s) {
             over := 1
             if a.family == AF_INET or a.family == AF_INET6 {
                 if a.kind != 0 { over := diag_sockets(a, q) }
+            } elif a.family == AF_PACKET {
+                over := diag_frames(a, q)
             } else {
                 over := diag_locals(a, q)
             }
@@ -248,7 +269,7 @@ proc diag_go_on(s) {
             if a.family == AF_NETLINK {
                 alloc proto := __peek8(a + __sizeof(Query) + 1)
                 if proto >= 32 and proto != 255 { r := 0 - ENOENT }
-            } elif a.family != AF_LOCAL and a.kind == 0 {
+            } elif (a.family == AF_INET or a.family == AF_INET6) and a.kind == 0 {
                 r := 0 - ENOENT
             }
             nl_begin(q, NLMSG_DONE)
@@ -877,4 +898,108 @@ proc diag_tell_link(a, q, s) {
     if (a.want & 1) != 0 { diag_local_memory(q, 0, s) }
     if (a.want & 8) != 0 { nl_attr_num(q, 4, __peek64(s + LS_ASK) != 0, 4) }
     return nl_end(q)
+}
+
+# === Sockets for Whole Frames ===============================================
+
+# Under the lock of the network. Returns 1 at the end of the list.
+proc diag_frames(a, q) {
+    a := Query(a)
+    net_acquire()
+    alloc n := 0
+    alloc sk := sk_first()
+    loop sk != 0 and n < DIAG_AT_ONCE {
+        if tk(sk, SK_KIND) == SK_PACKET and tk(sk, SK_SERIAL) > a.after {
+            diag_tell_frames(a, q, sk)
+            a.after := tk(sk, SK_SERIAL)
+            n += 1
+        }
+        sk := sk_after(sk)
+    }
+    net_release()
+    return sk == 0
+}
+
+proc diag_tell_frames(a, q, sk) {
+    a := Query(a)
+    nl_begin(q, DIAG_ASK)
+    alloc at := nl_space(q, FRAME_SAY)
+    alloc b := kcalloc(64)
+    if at == 0 or b == 0 {
+        if b != 0 { kfree(b) }
+        return nl_end(q)
+    }
+    alloc has := tk(sk, PK_HAS)
+    alloc ring := Ring(tk(sk, PK_RING))
+    __poke8(at, AF_PACKET)
+    __poke8(at + 1, (has & PKO_COOKED) != 0 ? SOCK_DGRAM : SOCK_RAW)
+    __poke16(at + 2, tk(sk, PK_PROTO))
+    __poke32(at + 4, tk(sk, SK_NUMBER))
+    __poke64(at + 8, tk(sk, SK_SERIAL))
+    if (a.want & WANT_PK_INFO) != 0 {
+        alloc flags := tk(sk, PK_PROTO) != 0
+        if (has & PKO_SAY_MORE) != 0 { flags := flags | 2 }
+        if (has & PKO_FIRST_CARD) != 0 { flags := flags | 4 }
+        if (has & PKO_LOSS) != 0 { flags := flags | 16 }
+        __poke32(b, tk(sk, PK_CARD))
+        __poke32(b + 4, tk(sk, PK_VERSION))
+        __poke32(b + 8, tk(sk, PK_RESERVE))
+        __poke32(b + 16, tk(sk, PK_TIMES))
+        __poke32(b + 20, flags)
+        nl_attr(q, SAY_PK_INFO, b, 24)
+        nl_attr_num(q, SAY_PK_USER, owner_uid(tk(sk, SK_USER)), 4)
+    }
+    if (a.want & WANT_PK_MEMBERS) != 0 { diag_members(q, sk) }
+    if (a.want & WANT_PK_RING) != 0 and ring != 0 {
+        __memset(b, 0, 64)
+        __poke32(b, ring.block)
+        __poke32(b + 4, ring.blocks)
+        __poke32(b + 8, ring.frame)
+        __poke32(b + 12, ring.frames)
+        if ring.version == RING_BLOCKS {
+            __poke32(b + 16, ring.ms)
+            __poke32(b + 20, ring.own)
+        }
+        nl_attr(q, SAY_PK_RING, b, 28)
+    }
+    if (a.want & WANT_PK_MEMORY) != 0 {
+        __memset(b, 0, 64)
+        nl_attr(q, SAY_PK_MEMORY, b, ask_memory(sk, b))
+    }
+    if (a.want & WANT_PK_CODE) != 0 {
+        alloc code := tk(sk, SK_CODE)
+        if a.admin == 0 {
+            nl_attr(q, SAY_PK_CODE, b, 0)
+        } elif code != 0 {
+            nl_attr(q, SAY_PK_CODE, code + BPF_CODE, __peek64(code) * BI_SIZE)
+        }
+    }
+    kfree(b)
+    return nl_end(q)
+}
+
+# What it wants its card to listen to: for each thing a struct packet_diag_mclist.
+proc diag_members(q, sk) {
+    alloc n := 0
+    alloc m := tk(sk, PK_MEMBERS)
+    loop m != 0 {
+        n += 1
+        m := __peek64(m + PM_NEXT)
+    }
+    nl_num(q, 4 + n * 44, 2)
+    nl_num(q, SAY_PK_MEMBERS, 2)
+    m := tk(sk, PK_MEMBERS)
+    loop m != 0 {
+        alloc at := nl_space(q, 44)
+        if at == 0 {
+            return 0
+        }
+        __poke32(at, __peek64(m + PM_CARD))
+        __poke32(at + 4, __peek64(m + PM_TIMES))
+        __poke16(at + 8, __peek64(m + PM_TYPE))
+        __poke16(at + 10, __peek64(m + PM_LEN))
+        __poke64(at + 12, __peek64(m + PM_ADDR))
+        m := __peek64(m + PM_NEXT)
+    }
+    return 0
 }
