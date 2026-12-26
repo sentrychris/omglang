@@ -394,7 +394,8 @@ sensors, `"OGAS"` save states), `asm.omg` & `gba_asm.omg` (two-pass SM83 and
 ARM/THUMB assemblers), `demo.omg` & `gba_demo.omg` (bundled playable
 games **"STAR BOY"** for GBC and **"HYPER STAR ADVANCE"** for GBA),
 `png.omg` (standalone PNG encoder), `patch.omg` (IPS, UPS and BPS changes to a
-game), `cheats.omg` (codes that change a game while it runs) and `history.omg` (the last minutes of a game as saved states, to go back in).
+game), `cheats.omg` (codes that change a game while it runs), `blend.omg` (mixes what
+flickers) and `history.omg` (the last minutes of a game as saved states, to go back in).
 The last two know nothing of the consoles and are for every program that plays games.
 
 ```sh

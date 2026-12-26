@@ -41,6 +41,10 @@ bin/omg --build tools/apps/gameboy/gameboy.omg omg-gameboy
 - **Colours**: a game without colours can be shown grey, green as on the first
   Game Boy, in the colours it has for a Super Game Boy, or in those that a Game Boy
   Color gives it (menu "View").
+- **What flickers**: many games show shadows or shields in every other picture only,
+  because the slow screens of the consoles made them half transparent. They are
+  mixed here too ("What flickers" in the menu "View"); the rest stays sharp. All
+  pictures can be mixed with the one before, or none.
 - **Full screen** with F11 or two clicks. The menus come when the pointer is at the
   upper edge.
 - **Keys**, which can be changed (Ctrl+K), two for each button:
