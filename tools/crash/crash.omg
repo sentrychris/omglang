@@ -4,7 +4,9 @@
 #   omg-crash                  the reports there are, the latest first
 #   omg-crash show [NUMBER]    one of them, the latest without a number
 #   omg-crash remove NUMBER    or "all": for root
+#   omg-crash read FILE        what a core file says
 #   omg-crash --service        run by the first program when the computer starts, as root
+#   omg-crash --program ...    run by the kernel when a signal has ended a program
 #   --root DIRECTORY           before all of these: the files of another system
 #
 # When the kernel stops with a fault, or the computer hangs and somebody restarts it, what
@@ -18,18 +20,48 @@
 #   restart = 30       after so many seconds, in which one can read what is on the screen;
 #                      0: it stays there until somebody comes
 #   keep = 20          so many reports. The oldest ones go
+#   programs = 50      and so many of programs, 0: none are made
+#
+# What a program is ended for by a signal, such as SIGSEGV, gets a report as well, which only
+# its user and root can read. For that the service tells the kernel to start this program
+# then, with the memory of the other one on its standard input (core_pattern).
+#
+#   1. As root, while the other one still stands there: the registers and the stacks of its
+#      threads are taken, and what the kernel knows of it. That is a few hundred KiB, in a
+#      file NAME.part. Then the kernel can let go of the program.
+#   2. The files that it was made of are read for the names of its procs. They are the
+#      program's and can hold anything, so this is done with the rights of its user only, and
+#      not for longer than LONGEST.
+#   3. As root again, the report is written.
 
+import "std/bytes" as bytes
 import "std/dict" as dict
 import "std/list" as list
+import "std/process" as process
 import "std/str" as str
 import "std/toml" as toml
 import "../lib/clock.omg" as clock
+import "../lib/users.omg" as users
+import "chain.omg" as chain
+import "core.omg" as core
+import "report.omg" as report
 
 alloc LEFT        := "/sys/fs/pstore"
 alloc REPORTS     := "/var/log/crash"
 alloc SETTINGS    := "/etc/crash.toml"
 alloc AGAIN       := "/proc/sys/kernel/panic"
-alloc CHOICES     := {restart: [30, 0, 86400], keep: [20, 1, 1000]}      # without the file, least, most
+alloc CHOICES     := {restart: [30, 0, 86400], keep: [20, 1, 1000], programs: [50, 0, 10000]}      # without the file, least, most
+
+# How the kernel is told, and how many programs may stand and wait for us at a time.
+alloc PATTERN     := "/proc/sys/kernel/core_pattern"
+alloc READERS     := "/proc/sys/kernel/core_pipe_limit"
+alloc HIDDEN      := "/proc/sys/fs/suid_dumpable"
+alloc AT_A_TIME   := 8
+
+alloc OF_ONE      := 3                  # reports of the same program for the same user
+alloc AT_ONCE     := 60000              # ms: when there are as many from so short a time, no more
+alloc LONGEST     := 20000              # ms
+alloc NOBODY      := 65534
 
 alloc st := {root: ""}
 
@@ -54,35 +86,62 @@ proc wanted(name) {
 
 # === The Reports ============================================================
 
-# Their names begin with the time in UTC, so they are in the order in which it happened.
+# Their names begin with the time in UTC, so they are in the order in which it happened:
+# 2026-12-26-110312-kernel.txt, -hang.txt, or -1000-NAME.26.txt for program NAME of user 1000,
+# which had the number 26.
 proc name_of(ms, what) {
     alloc t := clock.fields(ms // 1000, 0, "UTC")
-    return f"{t.year}-{clock.two(t.month)}-{clock.two(t.day)}-{clock.two(t.hour)}{clock.two(t.minute)}{clock.two(t.second)}-{what}.txt"
+    return f"{t.year}-{clock.two(t.month)}-{clock.two(t.day)}-{clock.two(t.hour)}{clock.two(t.minute)}{clock.two(t.second)}-{what}"
 }
+
+# "1000-NAME" if it is one of a program, otherwise "".
+proc whose(name) {
+    alloc what := name[18:]
+    if what == "kernel.txt" or what == "hang.txt" { return "" }
+    alloc dots := str.split(what, ".")
+    return list_join(dots[:length(dots) - 2], ".")
+}
+
+proc user_of(name) { return str.split(whose(name), "-")[0] }
 
 proc when(ms) {
     alloc t := clock.local(ms)
     return f"{t.year}-{clock.two(t.month)}-{clock.two(t.day)} {clock.two(t.hour)}:{clock.two(t.minute)}"
 }
 
-# The latest first.
-proc reports() {
+proc all_reports(end) {
     if not is_dir(at(REPORTS)) { return [] }
-    alloc names := list.sort([n for n in read_dir(at(REPORTS)) if str.ends_with(n, ".txt")])
+    alloc names := list.sort([n for n in read_dir(at(REPORTS)) if str.ends_with(n, end) and length(n) > 22])
     return [names[length(names) - 1 - i] for i in 0..length(names)]
 }
 
+proc can_read(name) {
+    try { file_close(file_open(f"{at(REPORTS)}/{name}", "rb")) } except e { return false }
+    return true
+}
+
+# The latest first, without those of others.
+proc reports() { return [n for n in all_reports(".txt") if can_read(n)] }
+
+# Below /var there may be nothing yet.
+proc folder() {
+    for part in ["/var", "/var/log", REPORTS] { if not is_dir(at(part)) { make_dir(at(part)) } }
+    return at(REPORTS)
+}
+
 # There is the whole report after a power cut, or none.
-proc keep(name, text, ms) {
-    alloc dir := at(REPORTS)
-    # Below /var there may be nothing yet.
-    for part in [at("/var"), at("/var/log"), dir] { if not is_dir(part) { make_dir(part) } }
+# `owner` is [user, group] if only they are to read it, or none.
+proc keep(name, text, ms, owner) {
+    alloc dir := folder()
     alloc path := f"{dir}/{name}"
-    alloc h := file_open(path + ".new", "wb")
+    # From the last time, when there was a power cut.
+    if file_exists(path + ".new") { file_remove(path + ".new") }
+    alloc h := file_open(path + ".new", "xb", owner == none ? 0o644 : 0o600)
     try {
         file_write(h, string_bytes(text))
         file_sync(h)
     } finally { file_close(h) }
+    if owner != none { file_set_owner(path + ".new", owner[0], owner[1]) }
     file_set_mtime(path + ".new", ms)
     file_rename(path + ".new", path)
     alloc d := open_dir(dir)
@@ -90,9 +149,35 @@ proc keep(name, text, ms) {
     return none
 }
 
+proc drop(name) {
+    # Two of us may be at it.
+    try { file_remove(f"{at(REPORTS)}/{name}") } except e { }
+    return none
+}
+
 proc fewer() {
-    alloc all := reports()
-    for name in all[wanted("keep"):] { file_remove(at(REPORTS) + "/" + name) }
+    alloc all := all_reports(".txt")
+    for name in [n for n in all if whose(n) == ""][wanted("keep"):] { drop(name) }
+    alloc of := {}
+    alloc left := []
+    for name in [n for n in all if whose(n) != ""] {
+        alloc same := dict.get(of, whose(name), 0)
+        of[whose(name)] := same + 1
+        if same >= OF_ONE { drop(name) } else { append(left, name) }
+    }
+    # Nobody can push those of all others out.
+    alloc most := wanted("programs")
+    of := {}
+    alloc kept := 0
+    for name in left {
+        alloc his := dict.get(of, user_of(name), 0)
+        if kept >= most or his >= (most + 1) // 2 {
+            drop(name)
+        } else {
+            of[user_of(name)] := his + 1
+            kept += 1
+        }
+    }
     return none
 }
 
@@ -134,8 +219,8 @@ proc take(name) {
     alloc panicked := str.starts_with(name, "dmesg")
     alloc ms := file_mtime(path)
     alloc text := read(path)
-    alloc file := name_of(ms, panicked ? "kernel" : "hang")
-    keep(file, kernel_report(ms, text, panicked), ms)
+    alloc file := name_of(ms, panicked ? "kernel.txt" : "hang.txt")
+    keep(file, kernel_report(ms, text, panicked), ms, none)
     # Not before the report is on the disk.
     file_remove(path)
     emit f"{REPORTS}/{file}: {panicked ? "the kernel stopped with a fault" : "the computer came to no proper end"} at {when(ms)}"
@@ -149,23 +234,154 @@ proc serve() {
         }
     }
     try { fewer() } except e { emit f"{REPORTS}: {e}" }
-    if file_exists(at(AGAIN)) {
-        try {
-            alloc h := file_open(at(AGAIN), "w")
-            try { file_write(h, f"{wanted("restart")}\n") } finally { file_close(h) }
-        } except e { emit f"{AGAIN}: {e}" }
+    # Of programs that had crashed when the power went.
+    for name in all_reports(".part") { finish(name) }
+    tell(AGAIN, wanted("restart"))
+    if wanted("programs") == 0 {
+        tell(PATTERN, "core")
+    } else {
+        tell(READERS, AT_A_TIME)
+        tell(HIDDEN, 2)                         # those that were root before: their reports are for root
+        tell(PATTERN, f"|{own_path()} --program %P %u %g %d %t")
     }
+    return none
+}
+
+proc tell(path, value) {
+    if not file_exists(at(path)) { return none }
+    try {
+        alloc h := file_open(at(path), "w")
+        try { file_write(h, f"{value}\n") } finally { file_close(h) }
+    } except e { emit f"{path}: {e}" }
+    return none
+}
+
+proc own_path() { return str.starts_with(args[0], "/") ? args[0] : "/bin/omg-crash" }
+
+proc with_root() { return st.root == "" ? [] : ["--root", st.root] }
+
+# === Programs That a Signal Has Ended =======================================
+
+# A file of the kernel about program `pid`, or "".
+proc of_program(pid, what) {
+    try { return read(at(f"/proc/{pid}/{what}")) } except e { return "" }
+}
+
+proc first_line(text) { return str.split(text, "\n")[0] }
+
+# "a\0b c\0" as the kernel gives it.
+proc words(text) {
+    if text == "" { return [] }
+    alloc all := str.split(text[:20000], chr(0))
+    return all[length(all) - 1] == "" ? all[:length(all) - 1] : all
+}
+
+proc safe_name(text) {
+    alloc out := [(c >= "a" and c <= "z") or (c >= "A" and c <= "Z") or (c >= "0" and c <= "9") or c == "_" or c == "+" or c == "." ? c : "_" for c in text[:32]]
+    return length(out) == 0 ? "_" : list_join(out, "")
+}
+
+# So many of the same in so short a time: the next one says nothing new.
+proc enough(kind, ms) {
+    alloc same := [n for n in all_reports(".txt") if whose(n) == kind]
+    if length(same) < OF_ONE { return false }
+    return ms - file_mtime(f"{at(REPORTS)}/{same[OF_ONE - 1]}") < AT_ONCE
+}
+
+proc about_program(given) {
+    alloc [pid, uid, gid, hides] := [int(n) for n in given[:4]]
+    alloc ms := int(given[4]) * 1000
+    alloc h := file_open("/dev/stdin", "rb")
+    alloc look := core.head(proc(n) { return core.all(h, n) })
+    alloc memory := -1
+    try { memory := file_open(at(f"/proc/{pid}/mem"), "rb") } except e { }
+    look.stacks := memory == -1 ? [] : core.stacks(look, proc(area, from, n) {
+        file_seek(memory, from)
+        return file_read(memory, n)
+    })
+    look.command := words(of_program(pid, "cmdline"))
+    look.called := {}
+    for t in look.threads[:core.MOST_STACKS] { look.called[t.tid] := first_line(of_program(pid, f"task/{t.tid}/comm")) }
+    look.system := first_line(of_program("sys", "kernel/ostype")) + " " + first_line(of_program("sys", "kernel/osrelease"))
+    look.pid := pid
+    # One that was somebody else before can have secrets of that one in its memory.
+    look.owner := hides == 2 ? [0, 0] : [uid, gid]
+    look.uid := uid
+    look.gid := gid
+    look.ms := ms
+    alloc leaf := str.split(look.program != "" ? look.program : look.name, "/")
+    alloc kind := f"{uid}-{safe_name(leaf[length(leaf) - 1])}"
+    if enough(kind, ms) or length(all_reports(".part")) >= AT_A_TIME { return none }
+    alloc name := name_of(ms, f"{kind}.{pid}.part")
+    alloc out := file_open(f"{folder()}/{name}", "xb", 0o600)
+    try { file_write(out, value_to_bytes(look)) } finally { file_close(out) }
+    # With another standard input: the kernel sees that we are done with the program.
+    process_exec([own_path()] + with_root() + ["--finish", name], {stdin: "null", stdout: "null", stderr: "null"})
+    return none
+}
+
+# Who had called what, found out with no more rights than the program had itself.
+proc chains_of(look) {
+    alloc small := {threads: look.threads, stacks: look.stacks, files: look.files}
+    alloc how := {input: value_to_bytes(small), stderr: "null", timeout_ms: LONGEST}
+    if user_ids().uid == 0 {
+        alloc root := look.uid == 0 or look.owner[0] == 0
+        how.user := {uid: root ? NOBODY : look.uid, gid: root ? NOBODY : look.gid, groups: []}
+    }
+    alloc r := process.run([own_path()] + with_root() + ["--explain"], how)
+    return r.code == 0 ? bytes_to_value(bytes.from_hex(r.stdout)) : []
+}
+
+proc finish(name) {
+    alloc path := f"{at(REPORTS)}/{name}"
+    try {
+        alloc h := file_open(path, "rb")
+        alloc look := none
+        try { look := bytes_to_value(file_read(h)) } finally { file_close(h) }
+        alloc chains := []
+        try { chains := chains_of(look) } except e { }
+        look.user := users.name_of(users.read(st.root), look.uid)
+        alloc text := list_join(report.lines(look, chains, when(look.ms)), "\n") + "\n"
+        alloc file := name[:length(name) - 5] + ".txt"
+        keep(file, text, look.ms, look.owner)
+        tell("/dev/kmsg", f"omg-crash: {REPORTS}/{file}")
+    } except e { tell("/dev/kmsg", f"omg-crash: {name}: {e}") }
+    drop(name)
+    return fewer()
+}
+
+proc explain() {
+    print(bytes.to_hex(value_to_bytes(chain.chains(bytes_to_value(stdin_read_bytes()), st.root))))
+    return none
+}
+
+# For a core file that somebody has.
+proc read_core(path) {
+    alloc look := none
+    try { look := core.read(path) } except e { exit_with_error(f"omg-crash: {path}: {e}") }
+    look.command := []
+    look.called := {}
+    look.user := users.name_of(users.read(st.root), look.uid)
+    look.system := " "
+    print(list_join(report.lines(look, chain.chains(look, st.root), when(file_mtime(path))), "\n") + "\n")
     return none
 }
 
 # === The Command ============================================================
 
+proc after_word(lines, word) {
+    for l in lines { if str.starts_with(l, word) { return str.trim(l[length(word):]) } }
+    return ""
+}
+
 proc short(name) {
     alloc path := f"{at(REPORTS)}/{name}"
-    alloc text := read(path)
-    alloc said := [str.trim(l[5:]) for l in str.split_lines(text)[:6] if str.starts_with(l, "Why: ")]
-    alloc what := str.ends_with(name, "-hang.txt") ? "the computer came to no proper end" : "the kernel stopped with a fault"
-    return f"{when(file_mtime(path))}  {what}{length(said) > 0 ? ": " + said[0] : ""}"
+    alloc lines := str.split_lines(read(path))[:9]
+    alloc what := "the kernel stopped with a fault"
+    if str.ends_with(name, "-hang.txt") { what := "the computer came to no proper end" }
+    if whose(name) != "" { what := after_word(lines, "Program:") }
+    alloc why := after_word(lines, "Why:")
+    return f"{when(file_mtime(path))}  {what}{why != "" ? ": " + why : ""}"
 }
 
 proc show_all() {
@@ -191,6 +407,10 @@ proc main() {
     }
     if given == [] { return show_all() }
     if given == ["--service"] { return serve() }
+    if given[0] == "--program" and length(given) == 6 { return about_program(given[1:]) }
+    if given[0] == "--finish" and length(given) == 2 { return finish(given[1]) }
+    if given == ["--explain"] { return explain() }
+    if given[0] == "read" and length(given) == 2 { return read_core(given[1]) }
     if given[0] == "show" and length(given) <= 2 {
         print(read(which(length(given) == 2 ? given[1] : "1")))
         return none
@@ -199,7 +419,7 @@ proc main() {
         for path in given[1] == "all" ? [f"{at(REPORTS)}/{n}" for n in reports()] : [which(given[1])] { file_remove(path) }
         return none
     }
-    return exit_with_error("usage: omg-crash [show [NUMBER] | remove NUMBER | remove all | --service]")
+    return exit_with_error("usage: omg-crash [show [NUMBER] | remove NUMBER | remove all | read FILE | --service]")
 }
 
 main()
