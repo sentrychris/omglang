@@ -74,7 +74,8 @@ this for files whose names end in `.update`.
 - The date and the time themselves cannot be set.
 - Updates come from a file. Nothing looks for new ones, and there are no
   official ones yet.
-- Programs that are open keep their theme and scale until they are
+- Programs that are open follow the theme and the scale if they are made
+  with [`tools/ui`](../../ui/README.md). Others keep them until they are
   started again.
 - Time zones come from the system's own list where it has one, and from
   a table in [`tools/lib/zones.omg`](../../lib/zones.omg) where not. The
