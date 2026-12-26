@@ -57,6 +57,9 @@ ffmpeg(*inputs, *both, *h264, "-c:a", "alac", "-c:s", "mov_text", "film.mp4")
 # (without pictures that need a later one: ffmpeg moves the times of those)
 ffmpeg(*picture, *SAMPLES, up, "-map", "0:v", "-map", "1:a", *h264, "-bf", "0", "-c:a", "alac", f"{work}/phone.mp4")
 ffmpeg("-display_rotation", "270", "-i", f"{work}/phone.mp4", "-c", "copy", "-movflags", "frag_keyframe+empty_moov+default_base_moof", "phone.mp4")
+# as from the web: VP8, with pictures that are only there for others to be built from
+web = ["-c:v", "libvpx", "-crf", "4", "-b:v", "2M", "-g", "25", "-auto-alt-ref", "1", "-lag-in-frames", "12", "-arnr-maxframes", "3", "-threads", "1"]
+ffmpeg(*inputs, *both, *web, "-c:a", "flac", "-c:s", "srt", "-metadata", "title=A film of the web", "web.mkv")
 # the sound begins a second later than the pictures, and is over before them
 ffmpeg(*picture, "-itsoffset", "1", *SAMPLES, half, "-map", "0:v", "-map", "1:a", *h264, "-c:a", "flac", "late.mkv")
 # nothing here can be shown
@@ -72,7 +75,7 @@ for name, codec in [("aac.mp4", ["aac", "-b:a", "96k"]), ("mp3.mkv", ["libmp3lam
     ffmpeg("-f", "s16le", "-ar", "48000", "-ac", "1", "-i", clicks, "-t", "0.6", "-ar", "8000" if codec[0][:3] == "pcm" else "48000", "-c:a", *codec, f"sound/{name}")
 
 with open(f"{here}/films.txt", "w", newline="\n") as out:
-    for name in ["film.mkv", "film.mp4", "phone.mp4", "late.mkv"]:
+    for name in ["film.mkv", "film.mp4", "phone.mp4", "web.mkv", "late.mkv"]:
         said = subprocess.run(["ffprobe", "-v", "error", "-of", "json", "-show_packets", "-show_data_hash", "adler32", name], capture_output=True, text=True, cwd=here, check=True).stdout
         print(name, file=out)
         for p in sorted(json.loads(said)["packets"], key=lambda p: p["stream_index"]):
