@@ -216,7 +216,10 @@ does both.
 A game wants to know how long a key stays down. A widget with `holds: true` is
 asked with `key_down(name, held, code)` first, once for each key, and what it
 says true to is no letter and no shortcut any more. `key_up(name, code)` follows
-when it comes up, or when the keyboard goes to another widget or window.
+when it comes up, or when the keyboard goes to another widget or window. On Windows
+only named keys, letters, digits and `, . + -` can be held, since the system's events
+do not say when others come up, and none of them is told when the window loses the
+keyboard.
 
 ### For who does not see it
 
