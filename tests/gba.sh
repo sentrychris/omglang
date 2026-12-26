@@ -11,7 +11,7 @@
 #    SRAM/Flash64/Flash128/EEPROM/RTC + KEYCNT + OGAS save states, kinds of
 #    save + sensors of game paks, cycles of BIOS calls, DMA and interrupts,
 #    HYPER STAR ADVANCE + PNG), random programs on the fast path of the
-#    processor and in single steps, plus VM vs AOT parity on arm_alu.
+#    processor and in single steps, damaged files and wild values, plus VM vs AOT parity on arm_alu.
 # 2. Builds tools/gb/omggb.omg and tests its GBA CLI / headless modes
 #    (--demo-gba --info, --frames 60 --crc --screenshot, --dump-demo-gba, and
 #    auto-detected .gba ROM playback parity).
@@ -65,6 +65,11 @@ run_gba_subsystem demo       "HYPER STAR ADVANCE GBA demo ROM, controls, HUD, pa
 random_out=$("$GBA_W/random_code" 1 300 2>&1 | tr -d '\r')
 assert_eq "300 random programs end the same on the fast path and in single steps" \
     "300 programs end the same in single steps and on the fast path" "$random_out"
+
+# Damaged ROMs, saves and saved states, and any value in any register (both consoles)
+"$OMG_NATIVE" --build tests/gb/broken.omg "$GBA_W/broken" >/dev/null 2>&1
+broken_out=$("$GBA_W/broken" 1 60 2>&1 | tr -d '\r')
+assert_eq "60 rounds of damaged files and wild values stop neither emulator" "60 rounds, 0 errors" "$broken_out"
 
 # VM vs AOT parity check on ARM ALU
 aot_alu=$(gba_verify arm_alu)
