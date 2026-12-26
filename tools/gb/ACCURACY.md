@@ -194,7 +194,7 @@ emulators and comparing every answer.
 | GBA: SRAM, flash 64 and 128 KB, EEPROM 512 bytes and 8 KB | work, no differences found |
 | GBA: clock, light, gyro, tilt, rumble | work; the clock differs from mGBA in the PM flag of the 12-hour mode |
 | GBA: NES Classics | work with their EEPROM (tested by jsmolka's `nes` and our own checks) |
-| GBA: e-Reader, Play-Yan, wireless adapter, link cable | **missing** |
+| GBA: e-Reader, Play-Yan, wireless adapter | **missing** |
 
 What kind of save memory a GBA game has is guessed from a text in the ROM and
 corrected by the first thing the game does with it.
@@ -359,10 +359,50 @@ slower, and those that change the device's keys (DEADFACE), whose table neither
 description has. No code for a commercial game was tried, because we have no such
 game.
 
+## The link cable
+
+Two consoles run in two programs ([`cable.omg`](cable.omg)), in step to the clock.
+`tests/gb/verify_cable.omg` has two of them exchange 1,024 bytes on the Game Boy, at
+both speeds of the Game Boy Color, and 500 values in each of the GBA's eight modes for
+two consoles: 8 and 32 bits at both speeds, and the mode for several players at all
+four. Every value and every register has to be what was sent.
+
+Eight free games for the Game Boy use the port. Each was joined to itself with random
+buttons on both sides, five times, for 1,400 pictures, and the same pair ran in two
+SameBoys with SameBoy's cable. Five pictures of each side were compared, 50 of a game. A dot counts as the same up to
+24 steps of 255, because the two mix colours differently:
+
+| Game | Bytes that one side sends in a run | Pictures that differ |
+| ---- | ---------------------------------- | -------------------- |
+| FGB (fast mode) | 900 to 6,700 | 2, both while a picture fades in |
+| GB Snake | 1 to 240 | none |
+| Pelmanism | 1,781 | none |
+| gbcshell, Blarble 1290 | up to 50 | none |
+| S World 2 | 0 to 5,884 | 1, by a few dots |
+| Super Connard | 10, to a printer | 8, all of one side |
+| Robotech | 0 or 1 | 19, and as many without a cable |
+
+Super Connard looks for a printer, on both consoles in the same moment. In SameBoy one
+of the two then hears zeros, which is what a printer says, and goes on sending; here
+both hear ones.
+
+A port that is switched off sends zeros, as in SameBoy, and one that gives a clock itself
+sends ones. A byte that begins before the other side is ready is lost as a whole; on the
+console the other one gets some of its bits.
+
+For the GBA there was nothing to compare with but its description in GBATEK. Of 209 free
+games only one uses the port, Klokpack 6: with two consoles it shows two players, each
+with a number of its own. In the modes for two consoles the first one always receives 0,
+because its wire is tied to ground in the usual cable; mGBA gives ones. How long a console
+with two players takes for one transfer nobody has written down; ours takes 36 bits and
+the 520 clocks that mGBA's suite found for one.
+
+No commercial game was tried with the cable, because we have no such game.
+
 ## Not there
 
-- The link cable of the GBA, and four players on the Game Boy. The port of the GBA
-  is there, with nothing plugged in.
+- More than two consoles at the link cable, a GBA beside a Game Boy, the GBA's port as
+  a plain serial line (UART), and the GameCube.
 - The sounds of the Super Game Boy, its programs for the Super Nintendo, and the
   way in which one frame fades into the next.
 - Infrared.

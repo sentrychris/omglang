@@ -1,0 +1,324 @@
+;;;omg
+
+# tools/gb/cable.omg
+#
+# The link cable between two consoles, each of them in a program of its own.
+# Whatever carries bytes in both directions can be the cable:
+#
+#     alloc c := cable.Cable(0, send)          # which plug (0 or 1), and proc(bytes)
+#     c.insert(gba, true, "PUZZLE")            # the core, is it an Advance, the name of the game
+#     loop true {
+#         c.take(what_has_come())              # raises when that makes no sense
+#         gba.frame_begin(true, true)
+#         loop not c.go() { c.take(what_comes_next()) }    # false: it waits for the other one
+#         gba.frame_end()
+#     }
+#
+# Line, below, is a connection between two programs for it.
+#
+# As long as only one side has a game, or the other one has one for another console,
+# nothing is plugged in and go() just finishes the frame. As soon as both have one
+# (c.on), each counts the clocks from there on and tells the other how far it has come.
+# Neither goes further ahead than the core allows (`cable_ahead`), which for the Game
+# Boy, and for the Advance when both ports are set for several players, is as long as a
+# transfer takes: then what the other one sends comes at the clock where it has to be.
+# The side that gives the clock for a transfer says so when it begins, and does not go
+# past its end before the other one has answered. One that sleeps can also say until
+# when it will not begin one (`cable_quiet`). A transfer from the other side can wake it
+# earlier, so such a word counts no longer when one begins.
+#
+# The messages, numbers with the lowest byte first:
+#
+#     1  "OMG cable 1", game, console (0 Game Boy, 1 Advance), n, n bytes: the name
+#     2  clock (6 bytes)                              before this I begin no transfer
+#     3  clock, mode, line                            my port is set to this
+#     4  clock, number, mode, data (4), clocks (4)    a transfer begins
+#     5  number, yes (0 or 1), data (4)               my answer to that
+#     6                                               my game is out
+#     7  game, yours                                  I count from 0 for these two games
+#
+# `game` counts the games of one side: 1 to 255 and around. What comes between a game and
+# the 7 that names both games as they are now is about games that are gone.
+
+alloc HELLO := "OMG cable 1"
+alloc SIZES := [0, 0, 7, 9, 17, 7, 1, 3] # of the messages, but for the first
+alloc LONGEST := 100                     # bytes of a name
+alloc MOST := 1 << 24                    # clocks that one can be behind, more is a mistake
+alloc MOST_DUE := 4096
+alloc FAR := 1 << 60
+
+proc put(out, v, n) {
+    for i in 0..n { append(out, v >> (8 * i) & 255) }
+    return none
+}
+proc number(b, at, n) {
+    alloc v := 0
+    for i in 0..n { v |= b[at + i] << (8 * i) }
+    return v
+}
+proc joined(parts) {
+    alloc n := 0
+    for p in parts { n += length(p) }
+    alloc out := bytes_repeat(0, n)
+    alloc at := 0
+    for p in parts {
+        bytes_copy(p, 0, out, at, length(p))
+        at += length(p)
+    }
+    return out
+}
+proc strange() { raise("the other side of the cable speaks another language") }
+
+class Cable {
+    proc init(me, send) {
+        self.me := me
+        self.send := send
+        self.core := none                # of our game
+        self.game := 0                   # its number
+        self.advance := false
+        self.other := none               # {game, advance, name} of the other side
+        self.on := false                 # both consoles are joined
+        self.met := false                # ... and the other one counts from the same moment
+        self.come := to_bytes([])        # bytes that are no whole message yet
+        self.base := 0                   # the clock of the core when they were joined
+        self.heard := 0                  # before this the other one begins no transfer
+        self.last := 0                   # when it did something last
+        self.asked := 0                  # when our last transfer began
+        self.said := -1                  # before what we said that we do not
+        self.due := []                   # what the other one did, and when: [clock, what, ...]
+        self.count := 0                  # transfers of ours
+    }
+
+    # --- games ---
+
+    proc insert(core, advance, name) {
+        self.unplug()
+        self.core := core
+        self.advance := advance
+        self.game := self.game % 255 + 1
+        alloc n := string_bytes(name)
+        if length(n) > LONGEST { n := n[:LONGEST] }
+        self.send(joined([to_bytes([1]), string_bytes(HELLO), to_bytes([self.game, advance ? 1 : 0, length(n)]), n]))
+        return self.plug()
+    }
+    # The game was taken out.
+    proc remove() {
+        if self.core == none { return none }
+        self.unplug()
+        self.core := none
+        return self.send(to_bytes([6]))
+    }
+    # Has the other one a game that this one can't play with?
+    proc unlike() { return self.core != none and self.other != none and self.other.advance != self.advance }
+
+    proc plug() {
+        if self.core == none or self.other == none or self.unlike() { return none }
+        self.on := true
+        self.met := false
+        self.base := self.core.get_clock()
+        self.heard := -MOST              # nothing goes on before its first word
+        self.last := 0
+        self.asked := 0
+        self.said := -1
+        self.due := []
+        self.send(to_bytes([7, self.game, self.other.game]))
+        return self.core.cable_plug(self.me)
+    }
+    proc unplug() {
+        if self.on { self.core.cable_plug(-1) }
+        self.on := false
+        return none
+    }
+
+    # --- time ---
+
+    # The clocks since they were joined.
+    proc time() { return self.on ? self.core.get_clock() - self.base : 0 }
+    # The clock of the core has jumped, because the console was reset. `was` is what time()
+    # said before.
+    proc again(was) {
+        if self.on { self.base := self.core.get_clock() - was }
+        return none
+    }
+
+    # Goes on with the frame. True when it is complete, false when it has to wait for
+    # the other one.
+    proc go() {
+        alloc core := self.core
+        loop self.on {
+            self.tell_news()
+            alloc now := self.time()
+            loop length(self.due) > 0 and self.due[0][0] <= now {
+                self.happen(self.due[0], now)
+                self.due := self.due[1:]
+            }
+            alloc limit := self.heard + core.cable_ahead()
+            if length(self.due) > 0 and self.due[0][0] < limit { limit := self.due[0][0] }
+            if core.cable_waits() and core.cable_end() - self.base < limit { limit := core.cable_end() - self.base }
+            if limit <= now {
+                self.tell()
+                return false
+            }
+            if core.frame_go(limit + self.base) {
+                self.base -= core.cable_slept()
+                self.tell_news()
+                self.tell()
+                return true
+            }
+        }
+        loop not core.frame_go(FAR) { }
+        return true
+    }
+
+    proc happen(e, now) {
+        if e[1] == 3 { return self.core.cable_other(e[2], e[3]) }
+        alloc mine := self.core.cable_begin(e[3], e[4], e[0] + self.base, e[5])
+        alloc out := to_bytes([5, e[2], mine < 0 ? 0 : 1])
+        put(out, mine < 0 ? 0 : mine, 4)
+        self.said := -1
+        return self.send(out)
+    }
+
+    proc tell_news() {
+        for e in self.core.cable_news() {
+            alloc t := e[1] - self.base
+            alloc out := to_bytes([e[0] == "port" ? 3 : 4])
+            put(out, t, 6)
+            if e[0] == "port" {
+                append(out, e[2])
+                append(out, e[3])
+            } else {
+                self.count := (self.count + 1) & 255
+                append(out, self.count)
+                append(out, e[2])
+                put(out, e[3], 4)
+                put(out, e[4], 4)
+                self.asked := t
+                if self.heard > t { self.heard := t }
+            }
+            self.said := t
+            self.send(out)
+        }
+        return none
+    }
+    proc tell() {
+        alloc t := self.core.cable_quiet() - self.base
+        if t == self.said { return none }
+        self.said := t
+        alloc out := to_bytes([2])
+        put(out, t, 6)
+        return self.send(out)
+    }
+
+    # --- the other one ---
+
+    # What it has sent.
+    proc take(bytes) {
+        if length(bytes) == 0 { return none }
+        self.come := length(self.come) == 0 ? bytes : joined([self.come, bytes])
+        alloc b := self.come
+        alloc at := 0
+        loop at < length(b) {
+            alloc what := b[at]
+            alloc size := 0
+            if what == 1 {
+                size := length(HELLO) + 4
+                if at + size <= length(b) { size += b[at + size - 1] }
+            } elif what < length(SIZES) { size := SIZES[what] }
+            if size == 0 { strange() }
+            if at + size > length(b) { break }
+            self.message(what, b[at:at + size])
+            at += size
+        }
+        self.come := b[at:]
+        return none
+    }
+
+    proc message(what, b) {
+        if what == 1 {
+            alloc n := length(HELLO) + 1
+            if b[1:n] != string_bytes(HELLO) or b[n] == 0 or b[n + 1] > 1 { strange() }
+            alloc name := ""
+            try { name := bytes_to_string(b[n + 3:]) } except e { }
+            self.unplug()
+            self.other := {game: b[n], advance: b[n + 1] == 1, name: name}
+            return self.plug()
+        }
+        if what == 6 {
+            self.unplug()
+            self.other := none
+            return none
+        }
+        if what == 7 {
+            self.met := self.on and b[1] == self.other.game and b[2] == self.game
+            return none
+        }
+        if not self.on or not self.met { return none }
+        if what == 5 {
+            # to an older one, which the game has given up
+            if b[1] != self.count { return none }
+            return self.core.cable_answer(b[2] == 1 ? number(b, 3, 4) : -1)
+        }
+        alloc t := number(b, 1, 6)
+        if t < self.last or t > self.time() + MOST or length(self.due) >= MOST_DUE { raise("the other side of the cable is out of step") }
+        # Until it has answered to our transfer it does not know of that.
+        self.heard := self.core.cable_waits() and t > self.asked ? self.asked : t
+        if what != 2 { self.last := t }
+        if what == 3 {
+            if b[7] > 4 or b[8] > 7 { strange() }
+            append(self.due, [t, 3, b[7], b[8]])
+        }
+        if what == 4 {
+            alloc left := number(b, 13, 4)
+            if b[8] > 4 or left > MOST { strange() }
+            append(self.due, [t, 4, b[7], b[8], number(b, 9, 4), left])
+        }
+        return none
+    }
+}
+
+# A connection to another program, which tcp_connect() or tcp_accept() gave.
+class Line {
+    proc init(h) {
+        self.h := h
+        self.open := true
+        self.rest := to_bytes([])        # what could not be sent yet
+        tcp_nonblocking(h, true)
+    }
+    proc put(b) {
+        if not self.open { return none }
+        if length(self.rest) > 0 { b := joined([self.rest, b]) }
+        alloc at := 0
+        try {
+            loop at < length(b) {
+                alloc n := tcp_write(self.h, b, at)
+                if n <= 0 { break }
+                at += n
+            }
+        } except e { self.close() }
+        self.rest := b[at:]
+        return none
+    }
+    # What has come. If that is nothing it waits for it, `ms` at most. See `open`
+    # afterwards: it is false when the other one has gone.
+    proc get(ms) {
+        if not self.open { return to_bytes([]) }
+        if length(self.rest) > 0 { self.put(to_bytes([])) }
+        try {
+            alloc b := tcp_read(self.h, 65536)
+            if b == false and ms > 0 {
+                tcp_poll([self.h], length(self.rest) > 0 ? [self.h] : [], ms)
+                b := tcp_read(self.h, 65536)
+            }
+            if b == false { return to_bytes([]) }
+            if length(b) > 0 { return b }
+        } except e { }
+        self.close()
+        return to_bytes([])
+    }
+    proc close() {
+        if self.open { try { tcp_close(self.h) } except e { } }
+        self.open := false
+        return none
+    }
+}

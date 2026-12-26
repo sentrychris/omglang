@@ -220,7 +220,8 @@ alloc next_event_cyc := 1008
 alloc irq_check_pending := false
 alloc irq_at := INF_CYC                  # when the processor notices an interrupt
 alloc bios_last_read := 0xE129F000
-alloc run_end := 0                     # where the frame ends, for run_limit
+alloc run_end := 0                     # where to stop, for run_limit
+alloc frame_stop := 0                  # where the frame ends
 
 # Interrupt, keypad, system control registers.
 alloc reg_ie := 0
@@ -1660,17 +1661,40 @@ proc timer_write_ctrl(t, val) {
 # takes as long as there ("SIO timing tests") and brings in ones, because the line
 # is high. `io` holds what was written, and in 0x12C, which nobody can read, whether
 # there has been a transfer for several players.
+#
+# With a cable to another console (see cable.omg) one of the two has the plug that makes
+# it the first: only that one can begin a transfer for several players. In the modes for
+# two (SIO_BYTE and SIO_WORD) this cable leads from the first to the second only: the pin
+# that the first listens on is tied to 0.
 
 alloc sio_at := INF_CYC                  # when the transfer ends
 # For several players at 9600, 38400, 57600 and 115200 bits in a second: the 18 bits
 # of one player and about 520 cycles more.
 alloc SIO_MULTI_CYCLES := [31981, 8383, 5755, 3145]
 
+# And for two: 36 bits and the same 520, since nobody knows how long it is between them.
+alloc CABLE_CYCLES := [63439, 16253, 11010, 5767]
+
 alloc SIO_BYTE := 0
 alloc SIO_WORD := 1
 alloc SIO_MULTI := 2
 alloc SIO_UART := 3
 alloc SIO_OTHER := 4                     # the pins by hand, or a GameCube
+
+alloc cable_me := -1                     # which plug: 0 or 1, or -1 for no cable
+alloc cable_mode := SIO_OTHER            # what the port of the other one is set to
+alloc cable_line := 0                    # and its pin SO, when a transfer is not on
+alloc cable_said := -1                   # what the other one knows of ours
+alloc cable_out := []                    # what it has to be told: [what, when, ...]
+alloc cable_waiting := false             # it has not answered to a transfer of ours yet
+alloc cable_late := false                # ... which would be over
+alloc cable_got := -1                    # what it sends in this transfer, -1 for nothing
+alloc cable_sent := 0                    # and what we do
+alloc cable_data := [0, 0, 0, 0]         # the registers for the players
+alloc cable_known := false               # there was a transfer, so the number is right
+alloc cable_armed := 0                   # since when it is ready for a transfer of this mode
+alloc cable_word_at := 0                 # the last write to what is sent to the players
+alloc cable_words := [0, 0]              # ... what stood there before and what does now
 
 proc sio_mode() {
     if (io[0x135] & 0x80) != 0 { return SIO_OTHER }
@@ -1680,6 +1704,17 @@ proc sio_mode() {
 proc sio_read(a) {
     alloc v := io[a] | (io[a + 1] << 8)
     alloc mode := sio_mode()
+    if cable_me >= 0 and a <= 0x134 {
+        if mode == SIO_MULTI {
+            alloc ready := cable_mode == SIO_MULTI
+            alloc busy := sio_at != INF_CYC
+            if a < 0x128 { return cable_data[(a - 0x120) >> 1] }
+            if a == 0x128 { return (v & 0x7F03) | (busy ? 0x80 : 0) | (ready ? 8 : 0) | (cable_me << 2) | (cable_known ? cable_me << 4 : 0) }
+            if a == 0x134 { return (v & 0x01F0) | (busy ? 0 : 1) | (ready ? 2 : 0) | (cable_me << 2) | 8 }
+        } else if (mode == SIO_BYTE or mode == SIO_WORD) and a == 0x128 {
+            return (v & 0x7F8B) | (cable_me == 1 and (cable_line & 1) != 0 ? 4 : 0)
+        }
+    }
     if a < 0x128 {
         if mode == SIO_MULTI and io[0x12C] != 0 { return 0xFFFF }
         if mode == SIO_WORD and a < 0x124 { return v }
@@ -1709,6 +1744,7 @@ proc sio_read(a) {
 # After a write to SIOCNT or RCNT.
 proc sio_start() {
     alloc mode := sio_mode()
+    if cable_me >= 0 { return cable_start(mode) }
     alloc cycles := 0
     if (io[0x128] & 0x80) != 0 {
         if mode == SIO_MULTI {
@@ -1724,11 +1760,175 @@ proc sio_start() {
     reschedule()
 }
 
+# The same with a cable.
+proc cable_start(mode) {
+    # Pin SO, and whether there is a clock in it, and how fast.
+    alloc say := mode << 3 | (io[0x128] >> 3 & 1) | (io[0x128] & 3) << 1
+    if mode == SIO_MULTI { say &= 0xF9 }
+    if mode != cable_said >> 3 or (mode != SIO_MULTI and (io[0x128] & 0x81) == 0x80 and sio_at == INF_CYC) { cable_armed := cpu_cyc }
+    if say != cable_said {
+        cable_said := say
+        append(cable_out, ["port", cpu_cyc, mode, say & 7])
+        run_end := cpu_cyc
+    }
+    alloc on := (io[0x128] & 0x80) != 0
+    alloc cycles := 0
+    alloc asks := false
+    if mode == SIO_MULTI {
+        # The second one can't begin one, and nobody can stop one.
+        if cable_me == 1 or sio_at != INF_CYC { return none }
+        if on {
+            asks := cable_mode == SIO_MULTI
+            cycles := asks ? CABLE_CYCLES[io[0x128] & 3] : SIO_MULTI_CYCLES[io[0x128] & 3]
+            cable_sent := io[0x12A] | io[0x12B] << 8
+            for i in 0..4 { cable_data[i] := 0xFFFF }
+        }
+    } else if (mode == SIO_BYTE or mode == SIO_WORD) and on {
+        # Without a clock of its own it waits for that of the other one.
+        if sio_at != INF_CYC or (io[0x128] & 1) == 0 { return none }
+        asks := cable_mode == mode
+        cycles := cable_shift(mode, io[0x128] & 2)
+        cable_sent := cable_word(mode)
+    }
+    cable_waiting := asks
+    cable_late := false
+    cable_got := -1
+    sio_at := cycles == 0 ? INF_CYC : cpu_cyc + cycles
+    if asks {
+        append(cable_out, ["start", cpu_cyc, mode, cable_sent, cycles])
+        run_end := cpu_cyc
+    }
+    reschedule()
+    return none
+}
+
+# What stands in the registers to be sent.
+proc cable_word(mode) {
+    if mode == SIO_BYTE { return io[0x12A] }
+    if mode == SIO_WORD { return io[0x120] | io[0x121] << 8 | io[0x122] << 16 | io[0x123] << 24 }
+    return io[0x12A] | io[0x12B] << 8
+}
+
+proc cable_done(mode) {
+    if mode == SIO_MULTI {
+        cable_known := true
+        cable_data[cable_me] := cable_sent
+        cable_data[1 - cable_me] := cable_got < 0 ? 0xFFFF : cable_got & 0xFFFF
+        return none
+    }
+    alloc v := cable_me == 0 ? 0 : cable_got < 0 ? 0xFFFFFFFF : cable_got
+    if mode == SIO_BYTE { io[0x12A] := v & 255 }
+    if mode == SIO_WORD { for i in 0..4 { io[0x120 + i] := v >> (8 * i) & 255 } }
+    return none
+}
+
+# `me` is 0 or 1, or -1 to pull the cable out. The other one hears of our port anew.
+proc cable_plug(me) {
+    cable_out := []
+    if cable_waiting { cable_answer(-1) }
+    cable_me := me
+    cable_mode := SIO_OTHER
+    cable_line := 0
+    cable_known := false
+    cable_said := -1
+    for i in 0..4 { cable_data[i] := 0 }
+    cable_words[1] := cable_word(SIO_MULTI)
+    cable_word_at := 0
+    if me >= 0 {
+        io[0x12C] := 0
+        cable_start(sio_mode())
+    }
+    return none
+}
+# The registers have changed without a write: the console was reset.
+proc cable_anew() {
+    cable_waiting := false
+    cable_late := false
+    cable_known := false
+    cable_armed := 0
+    cable_words[1] := cable_word(SIO_MULTI)
+    cable_word_at := 0
+    for i in 0..4 { cable_data[i] := 0 }
+    sio_at := INF_CYC
+    if cable_me >= 0 { cable_start(sio_mode()) }
+    return none
+}
+proc cable_news() {
+    alloc out := cable_out
+    cable_out := []
+    return out
+}
+proc cable_other(mode, line) {
+    cable_mode := mode
+    cable_line := line
+    return none
+}
+# The other one has begun a transfer at `start`, which this one can have passed. What
+# this one sends in it, or -1 if it was not ready for one.
+proc cable_begin(kind, data, start, cycles) {
+    if sio_mode() != kind or sio_at != INF_CYC or cable_armed > start { return -1 }
+    if kind == SIO_MULTI {
+        if cable_me != 1 { return -1 }
+        for i in 0..4 { cable_data[i] := 0xFFFF }
+    } else if (io[0x128] & 0x81) != 0x80 { return -1 }
+    cable_sent := kind == SIO_MULTI and cable_word_at > start ? cable_words[0] : cable_word(kind)
+    cable_got := data
+    sio_at := start + cycles
+    if sio_at <= cpu_cyc { sio_at := cpu_cyc + 1 }
+    reschedule()
+    return cable_sent
+}
+# ... and its answer to one of ours, -1 for none.
+proc cable_answer(data) {
+    if not cable_waiting { return none }
+    cable_waiting := false
+    cable_got := data
+    if cable_late {
+        cable_late := false
+        sio_at := cpu_cyc
+        reschedule()
+    }
+    return none
+}
+proc cable_waits() { return cable_waiting }
+# So long has the clock stood still in this frame: a console that sleeps.
+proc cable_slept() { return cpu_stopped and frame_stop > cpu_cyc ? frame_stop - cpu_cyc : 0 }
+# When the transfer is over.
+proc cable_end() { return cable_late ? cpu_cyc : sio_at }
+# So far may this one be ahead of the other. While it is ready for a transfer that is
+# as long as one takes, so that it comes at its time.
+proc cable_ahead() {
+    alloc mode := sio_mode()
+    if cable_mode == mode {
+        if mode == SIO_MULTI { return CABLE_CYCLES[io[0x128] & 3] }
+        if (mode == SIO_BYTE or mode == SIO_WORD) and (io[0x128] & 0x81) == 0x80 and (cable_line & 2) != 0 { return cable_shift(mode, cable_line >> 2) }
+    }
+    return CYCLES_FRAME // 8
+}
+# So long do the modes for two take.
+proc cable_shift(mode, fast) {
+    alloc bits := mode == SIO_WORD ? 32 : 8
+    return (fast != 0 ? bits << 3 : bits << 6) + 5
+}
+# Before this clock it does not begin a transfer.
+proc cable_quiet() { return cpu_cyc }
+
 proc sio_end() {
     alloc at := sio_at
     alloc mode := sio_mode()
     sio_at := INF_CYC
+    if cable_waiting {
+        # Nothing goes on before the other one has answered.
+        cable_late := true
+        run_end := cpu_cyc
+        return none
+    }
     io[0x128] := io[0x128] & 0x7F
+    if cable_me >= 0 {
+        cable_done(mode)
+        if (io[0x129] & 0x40) != 0 { irq_raise(0x0080, at) }
+        return none
+    }
     if mode == SIO_BYTE { io[0x12A] := 0xFF }
     if mode == SIO_MULTI { io[0x12C] := 1 }
     if mode == SIO_WORD { for i in 0x120..0x124 { io[i] := 0xFF } }
@@ -2920,6 +3120,12 @@ proc io_write16(off, val) {
 
     if a == 0x128 or a == 0x134 {
         sio_start()
+        return none
+    }
+    if a == 0x12A {
+        cable_words[0] := cable_words[1]
+        cable_words[1] := v
+        cable_word_at := cpu_cyc
         return none
     }
     if a == 0x132 {
@@ -5357,7 +5563,7 @@ proc exec_swi(swi_num, cur_pc, is_thumb) {
             loop a <= 0x15A { io[a] := 0 a += 1 }
             io[0x134] := 0x00
             io[0x135] := 0x80
-            sio_at := INF_CYC
+            cable_anew()
         }
         if (fl & 0x40) != 0 {
             apu_write8(0x84, 0)
@@ -8906,15 +9112,30 @@ proc frame_end_cyc() {
 }
 
 proc step_frame_opts(render_video, render_audio) {
+    frame_begin(render_video, render_audio)
+    frame_go(INF_CYC)
+    frame_end()
+}
+
+proc get_clock() { return cpu_cyc }
+
+# The same in parts, for two consoles that are joined by a cable: after frame_begin(),
+# frame_go(limit) runs until the clock of get_clock() says `limit` or there is something
+# to be told to the other one. When it gives true, frame_end() is next.
+proc frame_begin(render_video, render_audio) {
     opt_render_video := not (not render_video)
     opt_render_audio := not (not render_audio)
     audio_len := 0
-    run_end := frame_end_cyc()
+    frame_stop := frame_end_cyc()
+}
+
+proc frame_go(limit) {
+    run_end := limit < frame_stop ? limit : frame_stop
     loop cpu_cyc < run_end {
         if cpu_stopped {
             # Only a button, the port or the cartridge ends this. Until then the picture
             # stays as it is, there is no sound, and no time goes by in the game.
-            if (reg_ie & reg_if & 0x3080) == 0 { break }
+            if (reg_ie & reg_if & 0x3080) == 0 { return true }
             cpu_stopped := false
         }
         if cpu_halted {
@@ -8935,6 +9156,10 @@ proc step_frame_opts(render_video, render_audio) {
         }
         if cpu_cyc >= next_event_cyc { process_events() }
     }
+    return cpu_cyc >= frame_stop
+}
+
+proc frame_end() {
     apu_sync()
     apu_flush()
     if cpu_stopped and opt_render_audio { loop audio_len < 1476 { audio_buf[audio_len] := 0 audio_len += 1 } }
@@ -9158,6 +9383,7 @@ proc reset() {
     obj_ready := false
     rebuild_palettes()
     reschedule()
+    cable_anew()
 }
 
 # A program that another console sends through the cable ("multiboot", files with the

@@ -8,6 +8,7 @@
 #    Joypad / Serial / Save States, Super Game Boy, STAR BOY + PNG), plus VM
 #    vs AOT parity on cpu_alu. tests/gb/verify_cheats.omg: codes of GameShark,
 #    Game Genie, Action Replay and CodeBreaker, for both emulators.
+#    tests/gb/verify_cable.omg: the link cable between two programs, for both.
 # 2. Builds tools/gb/omggb.omg and tests CLI modes (--info, --demo, --dump-demo,
 #    --dmg, --crc, --screenshot) and live two-process TCP Game Link Cable exchange.
 # 3. Builds tests/gb/verify_ui.omg and verifies OMG Boy's headless Desktop GUI
@@ -71,6 +72,15 @@ if [ -n "$gb_summary" ]; then
     pass "Cheats: files, encrypted codes, questions, changes of the ROM ($gb_summary checks)"
 else
     fail "Cheats: files, encrypted codes, questions, changes of the ROM" "$(printf '%s\n' "$gb_cheats" | tail -n 25)"
+fi
+
+"$OMG_NATIVE" --build tests/gb/verify_cable.omg "$GB_W/verify_cable" >/dev/null 2>&1
+gb_cable=$("$GB_W/verify_cable" 2>&1 | tr -d '\r')
+gb_summary=$(printf '%s\n' "$gb_cable" | sed -n 's/^PASS cable (\([0-9]*\) checks, 0 failed)$/\1/p')
+if [ -n "$gb_summary" ]; then
+    pass "Link cable: two consoles exchange values in all modes, games change, nonsense ($gb_summary checks)"
+else
+    fail "Link cable: two consoles exchange values in all modes, games change, nonsense" "$(printf '%s\n' "$gb_cable" | tail -n 25)"
 fi
 
 # === omggb CLI & Two-Process TCP Game Link Cable =============================
