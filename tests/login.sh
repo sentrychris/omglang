@@ -24,7 +24,7 @@ LG="$TMPDIR_TEST/login"
 
 section "Users and logging in (tools/login)"
 
-if [ "$(uname -s)-$(uname -m)" != "Linux-x86_64" ]; then
+if ! omg_linux; then
     echo "  - skipped (Linux only)"
     end_suite
 fi

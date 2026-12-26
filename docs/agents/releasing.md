@@ -2,7 +2,7 @@
 
 A release is a tag `vX.Y.Z` on `main`. Pushing the tag starts
 [`.github/workflows/release.yml`](../../.github/workflows/release.yml),
-which builds the files, tries them on Linux, Windows and macOS, and only
+which builds the files, tries them on Linux (x86-64 and ARM), Windows and macOS, and only
 then puts them on a GitHub release.
 
 **Pushing a version tag publishes.** People can download the result
@@ -16,6 +16,7 @@ only when the maintainer has said so for this version.
 | File | For |
 | ---- | --- |
 | `omg-VERSION-linux-x64.tar.gz` | Linux x86-64: `bin/omg`, the runtime and standard library it needs beside it, the examples |
+| `omg-VERSION-linux-arm64.tar.gz` | Linux on 64-bit ARM: the same |
 | `omg-VERSION-windows-x64.zip` | Windows x86-64: the same with `bin/omg.exe` |
 | `omg-VERSION-c.tar.gz` | everything else: the same with `omg.c`, one file to compile |
 | `omg-os-VERSION.zip` | OMG OS: `omgos.img`, `omgos.vhd` and the scripts that start them |
@@ -62,7 +63,7 @@ the same `tar`, `gzip` and `zip`. The extension is the exception.
 The workflow stops before it builds anything if the tag is not the
 version in `src/omg.omg`, is not on `main`, or if CI has not passed on
 `main` for that commit. It stops before it publishes if a file does not
-work on one of the three systems, or if the changelog has nothing for the
+work on one of the four systems, or if the changelog has nothing for the
 version. A version with a dash, such as `0.3.0-beta.1`, becomes a
 pre-release.
 

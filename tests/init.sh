@@ -50,7 +50,7 @@ it_said() {
 
 section "The first program (tools/init)"
 
-if [ "$(uname -s)-$(uname -m)" != "Linux-x86_64" ]; then
+if ! omg_linux; then
     echo "  - skipped (Linux only)"
     end_suite
 fi
