@@ -198,6 +198,11 @@ mouse and the keys. Compare widgets by `id`, never with `==`, which
 would compare all that is in them. A class can hold the names `x`, `y`,
 `w` and `h` only for its place, which `put()` sets.
 
+A game wants to know how long a key stays down. A widget with `holds: true` is
+asked with `key_down(name, held, code)` first, once for each key, and what it
+says true to is no letter and no shortcut any more. `key_up(name, code)` follows
+when it comes up, or when the keyboard goes to another widget or window.
+
 `role`, `name`, `value()` and `states()` are what a screen reader would
 say, with the roles of [ARIA](https://www.w3.org/TR/wai-aria/).
 `win.outline()` gives them as text for the whole window. Nothing passes
