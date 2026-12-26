@@ -104,6 +104,7 @@ alloc save_kind := 0           # one of the SAVE_ kinds
 alloc save_size := 0
 alloc save_type_name := "None"
 alloc save_open := false       # the kind is a guess that the first access may change
+alloc save_rest := bytes_repeat(0, 0)   # what the file has beyond the kind that was guessed
 alloc sram_dirty_flag := false
 
 # Flash state machine.
@@ -682,6 +683,15 @@ proc init_hle_bios() {
     for n in 0..5 { bios_put32(hle_bios, 0x0138 + (n << 2), 0xE1A00000) }
     bios_put32(hle_bios, 0x014C, 0xEAFFFFE1)
 
+    # 0x0180: IntrWait as it stood at 0x0080 in older versions of this program. A
+    # saved state of theirs is mostly in the middle of it, see load_state.
+    alloc old_code := [
+        0xE3A02404, 0xE3A03001, 0xE5823208, 0xE321F093, 0xE3500000, 0x0A000002,
+        0xE15230B8, 0xE1C33001, 0xE14230B8, 0xE321F093, 0xE15230B8, 0xE0130001,
+        0x1A000003, 0xE3A03000, 0xE5C23301, 0xE321F013, 0xEAFFFFF7, 0xE1C33001,
+        0xE14230B8, 0xE1B0F00E]
+    for n in 0..length(old_code) { bios_put32(hle_bios, 0x0180 + (n << 2), old_code[n]) }
+
     hle_bios_ready := true
 }
 
@@ -1072,6 +1082,13 @@ proc set_save_kind(kind) {
     alloc n := length(old)
     if n > save_size { n := save_size }
     if n > 0 { bytes_copy(old, 0, save_mem, 0, n) }
+    # A larger chip than was thought: the rest of the file belongs to it too.
+    alloc more := save_size - n
+    if more > length(save_rest) { more := length(save_rest) }
+    if more > 0 {
+        bytes_copy(save_rest, 0, save_mem, n, more)
+        save_rest := save_rest[more:]
+    }
 }
 
 proc save_read8(addr) {
@@ -4111,7 +4128,11 @@ proc draw_bitmap(mode, y, from, to, pairs) {
         # Not turned, which is nearly always so: one line of the picture.
         alloc ty := py >> 8
         if ty < 0 or ty >= h { return none }
-        loop x < to and (px >> 8) < 0 and pa > 0 {
+        loop x < to and pa > 0 and (px >> 8) < 0 {
+            px += pa
+            x += 1
+        }
+        loop x < to and pa < 0 and (px >> 8) >= w {
             px += pa
             x += 1
         }
@@ -8850,6 +8871,7 @@ proc load_rom(rom_bytes) {
     }
 
     save_mem := bytes_repeat(0, 0)
+    save_rest := bytes_repeat(0, 0)
     set_save_kind(hdr.save_kind)
     save_open := not hdr.save_known
     eeprom_bits := 0
@@ -8919,22 +8941,35 @@ proc set_palette(mode) {
     rebuild_palettes()
 }
 
+# What a file has beyond the chip goes back into it: other emulators write the
+# time there, and the chip may turn out to be a larger one.
 proc get_sram() {
-    return save_mem[:save_size]
+    if length(save_rest) == 0 { return save_mem[:save_size] }
+    alloc out := bytes_repeat(0, save_size + length(save_rest))
+    bytes_copy(save_mem, 0, out, 0, save_size)
+    bytes_copy(save_rest, 0, out, save_size, length(save_rest))
+    return out
 }
 
 proc load_sram(data) {
     alloc src := to_bytes(data)
     alloc n := length(src)
     if n == 0 { return save_kind != SAVE_NONE }
-    if save_kind == SAVE_NONE {
-        if not save_open { return false }
-        if n >= 131072 { set_save_kind(SAVE_FLASH128) }
-        else if n >= 65536 { set_save_kind(SAVE_FLASH64) }
-        else if n == 512 or n == 8192 { set_save_kind(SAVE_EEPROM) }
-        else { set_save_kind(SAVE_SRAM) }
+    if save_kind == SAVE_NONE and not save_open { return false }
+    save_rest := bytes_repeat(0, 0)
+    if save_open {
+        # A file too large for the kind that was guessed says more than the guess.
+        alloc kind := save_kind
+        if n >= 131072 { kind := SAVE_FLASH128 }
+        else if n >= 65536 and kind != SAVE_FLASH128 { kind := SAVE_FLASH64 }
+        else if kind == SAVE_NONE and (n == 512 or n == 8192) { kind := SAVE_EEPROM }
+        else if kind == SAVE_NONE or (kind == SAVE_EEPROM and n >= 32768) { kind := SAVE_SRAM }
+        if kind != save_kind { set_save_kind(kind) }
     }
-    if n > length(save_mem) { n := length(save_mem) }
+    if n > length(save_mem) {
+        n := length(save_mem)
+        save_rest := src[n:]
+    }
     bytes_copy(src, 0, save_mem, 0, n)
     sram_dirty_flag := false
     return true
@@ -9168,6 +9203,12 @@ proc save_state() {
         bytes_copy(save_mem, 0, out, pos, cur_save_sz)
     }
     return out
+}
+
+# Where an address in IntrWait of the BIOS of version 1 is now.
+proc old_wait(a) {
+    if a >= 0x80 and a <= 0xD0 and (a & 3) == 0 { return a + 0x100 }
+    return a
 }
 
 proc load_state(state_bytes) {
@@ -9496,6 +9537,14 @@ proc load_state(state_bytes) {
     bytes_copy(data, pos, wave_ram, 0, 32) pos += 32
     bytes_copy(data, pos, fifo_a, 0, 32) pos += 32
     bytes_copy(data, pos, fifo_b, 0, 32) pos += 32
+    if version == 1 and not use_real_bios {
+        # The program itself, or an interrupt that goes back there: the address is in
+        # its register or on its stack.
+        cpu_pc := old_wait(cpu_pc)
+        if cpu_mode == 0x12 { reg_set(14, old_wait(reg_get(14))) }
+        bank_irq[1] := old_wait(bank_irq[1])
+        bios_put32(iwram, 0x7F9C, old_wait(ss_get_u32(iwram, 0x7F9C)))
+    }
 
     # Ensure canonical save_mem backing size for sk and restore saved bytes.
     if sk != save_kind { set_save_kind(sk) }
