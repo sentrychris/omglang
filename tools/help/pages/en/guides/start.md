@@ -21,6 +21,7 @@ opens it too. Type a part of a name, or what you want to do, such as "photo" or
 - [The network](network.md): getting on it, and who may call
 - [People and passwords](people.md): several people on one computer
 - [The terminal](terminal.md): typing commands, from the beginning
+- [Doing things at set times](times.md): once, or again and again
 - [Writing programs](programming.md): in OMG, on this computer
 - [What is where](system.md): the folders of the system, services, logs
 - [Installing](install.md): OMG OS on a disk of its own

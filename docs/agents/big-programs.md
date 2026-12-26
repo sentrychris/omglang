@@ -497,6 +497,17 @@ The desktop speaks 19 languages ([its README](../../tools/lang/README.md),
 - Building it takes `omg` ten seconds. `omg --check tools/unix/git.omg` is quick.
 - Suite: `tests/run.sh git`.
 
+## Tasks at set times: `tools/cron/`
+
+- `crond.omg` is the service, `table.omg` reads a crontab and says when a line
+  comes next, `moment.omg` reads the times of `at`. The commands are in
+  `tools/unix/` and talk to it over a socket.
+- `tests/run.sh cron` gives the service a clock that stands still until the
+  script moves it. Whatever has to do with time is tested that way, not by
+  waiting.
+- It runs as root, so it opens no file of a user: `tools/lib/theirs.omg`.
+- Docs: its [`README.md`](../../tools/cron/README.md).
+
 ## The first program of OMG OS: `tools/init/`
 
 Process 1 and the `service` command
