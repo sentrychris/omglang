@@ -40,6 +40,7 @@ General rules for all of them:
 | `tools/lib/lzo.omg` | unpacks LZO1X, which btrfs has |
 | `tools/lib/aes.omg`, `xts.omg`, `cbc.omg`, `argon2.omg`, `pbkdf2.omg`, `sha256.omg` | what encrypted disks need. For files and passwords of our own use `std/crypto` and `tools/lib/crypt.omg` |
 | `tools/lib/charset.omg` | about 60 character sets to Unicode and back, a piece at a time. `charset_tables.omg` is made by `make_charsets.omg` |
+| `tools/lib/charset_guess.omg` | which old character set a text without a mark is in, for the editor and the names in zip files. `charset_letters.omg` is made by `make_letters.omg` |
 | `tools/lib/kinds.omg` | what a file is by its bytes: words for people, and a mime type |
 | `tools/lib/own.omg` | how a program starts itself once more, for a second process that does the long or risky part |
 | `tools/lib/keep.omg` | names and values on the disk that survive a crash and that several running programs share; only the owner can read them |

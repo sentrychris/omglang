@@ -1,4 +1,4 @@
-<!-- Translated from English page 78ca654a. -->
+<!-- Translated from English page 259e975d. -->
 
 # Języki i klawiatury
 
@@ -44,3 +44,8 @@ Wietnam.
 
 Po arabsku i hebrajsku wszędzie pisze się od prawej do lewej, także w środku polskiego tekstu. Taki wiersz zaczyna się po prawej, a
 strzałka w lewo przesuwa się w nim dalej.
+
+## Szukanie chińskich i koreańskich nazw
+
+Gdy pulpit jest po chińsku, `wenjian` znajduje 文件, a `wj`, czyli pierwsze litery, także: na
+liście programów, na innych listach i przy szukaniu plików. Po koreańsku `ㅍㅇ` znajduje 파일.

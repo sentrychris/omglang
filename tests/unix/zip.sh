@@ -31,3 +31,10 @@ echo "-- the time of now"
 mkdir -p old/dir; echo f > old/dir/f; touch -d 2001-02-03 old/dir/f old/dir; zip -qr old old; touch mark
 unzip -q -d as old; unzip -q -D -d dirs old; unzip -q -DD -d all old
 for f in as dirs all; do for g in old/dir old/dir/f; do [ $f/$g -ot mark ] && echo "$f/$g is old" || echo "$f/$g is new"; done; done
+echo "-- names from Windows"
+# one empty file, Отчёт.txt in code page 866
+name='\216\342\347\361\342.txt'
+{ printf 'PK\003\004\024\0\0\0\0\0\0\140\041\130\0\0\0\0\0\0\0\0\0\0\0\0\011\0\0\0'"$name"
+printf 'PK\001\002\024\0\024\0\0\0\0\0\0\140\041\130\0\0\0\0\0\0\0\0\0\0\0\0\011\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0'"$name"
+printf 'PK\005\006\0\0\0\0\001\0\001\0\067\0\0\0\047\0\0\0\0\0'; } > windows.zip
+LC_ALL=ru_RU.UTF-8 unzip -l windows | sed -n 's/.*  *//p' | grep txt; unzip -O CP866 -q windows; ls *.txt; unzip -O nonsense -l windows 2> /dev/null; echo "$?"

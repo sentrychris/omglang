@@ -1,4 +1,4 @@
-<!-- Translated from English page 2e9cc0fd. -->
+<!-- Translated from English page 42d7c2e2. -->
 
 # Metin düzenleyici
 
@@ -30,3 +30,10 @@ kendisi ancak `Ctrl+S` ile kaydettiğinizde değişir.
 - `Ctrl+B`: öteki paranteze
 
 Aradığınız bir kalıptır: `.` herhangi bir harftir, `[0-9]+` bir sayı, `\.` ise bir noktadır.
+
+## Eski bilgisayarlardan dosyalar
+
+Eski bir program UTF-8 yerine Windows-1251 gibi başka bir karakter kümesiyle yazmış
+olabilir. Düzenleyici hangisi olduğunu bulur, altta gösterir ve dosyayı yine öyle kaydeder.
+Harfler yanlışsa “Dosya” menüsünde “Karakterler”i, orada da harflerin doğru göründüğü kümeyi
+seçin.

@@ -28,6 +28,8 @@ import "std/list" as list
 import "inflate.omg" as inflate
 import "deflate.omg" as deflate
 import "sum32.omg" as sum32
+import "charset.omg" as charset
+import "charset_guess.omg" as guess
 import "clock.omg" as clock
 import "utf8.omg" as utf8
 
@@ -47,18 +49,49 @@ proc _eight(b, at) {
 
 # --- names ------------------------------------------------------------------------------------
 
-# The upper half of code page 437, which names are in when nobody says
-# that they are in UTF-8.
-alloc OLD := "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■ "
+# A name is in UTF-8 when its entry says so. Of all others the format says that
+# they are in code page 437, but Windows writes them in the set of its language.
+#
+# Who reads the archive: their locale, such as "ru_RU.UTF-8", which helps to
+# guess the set of the names; and the set, if they know it.
+alloc reader := {locale: "", set: ""}
 
-proc _name(b, marked) {
-    alloc plain := true
-    for c in b { if c > 127 { plain := false } }
-    # Info-ZIP on Unix and others write UTF-8 without saying so
-    if plain or marked or string_bytes(utf8.clean(b)) == b { return bytes_to_string(b) }
-    alloc out := []
-    for c in b { append(out, c < 128 ? chr(c) : OLD[c - 128]) }
-    return list_join(out, "")
+# Is this name in some old set? Info-ZIP on Unix and others write UTF-8
+# without saying so.
+proc _is_old(b, marked) {
+    if marked { return false }
+    for c in b { if c > 127 { return string_bytes(utf8.clean(b)) != b } }
+    return false
+}
+
+# The set that these names are in, as charset.omg opens it.
+proc _set_of(names) {
+    alloc lines := []
+    for n in names {
+        for c in n { append(lines, c) }
+        append(lines, 10)
+    }
+    alloc b := to_bytes(lines)
+    for name in reader.set != "" ? [reader.set] : guess.sets(b, guess.language_of(reader.locale), guess.NAMES) {
+        alloc set := charset.open(name)
+        if set != none and charset.decode(set, b, 0, length(b), []) == length(b) { return set }
+    }
+    return charset.open("CP437")
+}
+
+proc _name(b, old, set) { return old ? utf8.encode(charset.to_points(set, b)) : bytes_to_string(b) }
+
+# The name in UTF-8 that some programs put beside the old one, or none. It
+# counts only while the old one is the same.
+proc _beside(b, bare, at) {
+    alloc end := at + _two(b, at - length(bare) - 16)
+    loop at + 9 < end {
+        alloc stop := at + 4 + _two(b, at + 2)
+        if stop > end { return none }
+        if _two(b, at) == 0x7075 and stop > at + 9 and b[at + 4] == 1 and _four(b, at + 5) == sum32.add(0, bare, 0, length(bare)) { return utf8.clean(b[at + 9:stop]) }
+        at := stop
+    }
+    return none
 }
 
 # --- reading ----------------------------------------------------------------------------------
@@ -124,13 +157,20 @@ class Zip {
         self.start := start + off
         alloc table := self.at(start + off, long)
         alloc p := 0
+        alloc places := []
+        alloc old := []
         for k in 0..count {
             if p + 46 > long or _four(table, p) != 0x02014B50 { wrong("the archive is damaged: its list") }
             alloc next := p + 46 + _two(table, p + 28) + _two(table, p + 30) + _two(table, p + 32)
             if next > long { wrong("the archive is damaged: its list") }
-            append(self.entries, self.entry(table, p, off))
+            append(places, p)
+            alloc name := table[p + 46:p + 46 + _two(table, p + 28)]
+            if _is_old(name, (_two(table, p + 8) & 0x800) != 0) { append(old, name) }
             p := next
         }
+        # all of them are in the same set
+        alloc set := length(old) == 0 ? none : _set_of(old)
+        for q in places { append(self.entries, self.entry(table, q, off, set)) }
         return self.apart()
     }
 
@@ -138,6 +178,8 @@ class Zip {
     # on. An entry that does not say how long it is ends that, and so does damage.
     proc walk() {
         alloc at := 0
+        alloc names := []
+        alloc old := []
         loop at + 30 <= self.size {
             alloc b := self.at(at, 30)
             if _four(b, 0) != 0x04034B50 { break }
@@ -145,26 +187,32 @@ class Zip {
             alloc packed := _four(b, 18)
             alloc next := at + 30 + _two(b, 26) + _two(b, 28) + packed
             if (flags & 8) != 0 or packed == 0xFFFFFFFF or next > self.size { break }
+            alloc name := self.at(at + 30, _two(b, 26))
+            append(names, [name, _is_old(name, (flags & 0x800) != 0)])
+            if names[-1][1] { append(old, name) }
             append(self.entries, {
-                name: _name(self.at(at + 30, _two(b, 26)), (flags & 0x800) != 0), kind: "file", size: _four(b, 22), packed: packed,
+                name: "", kind: "file", size: _four(b, 22), packed: packed,
                 method: _two(b, 8), sum: _four(b, 14), secret: (flags & 1) != 0, place: at,
                 mode: none, uid: -1, gid: -1, user: "", group: "", mtime: _time(_two(b, 12), _two(b, 10)), to: "", local: true
             })
             at := next
         }
+        alloc set := length(old) == 0 ? none : _set_of(old)
+        for k in 0..length(names) { self.entries[k].name := _name(names[k][0], names[k][1], set) }
         self.start := at
         return none
     }
 
-    proc entry(b, p, off) {
+    proc entry(b, p, off, set) {
         alloc from := p + 46
         alloc name_end := from + _two(b, p + 28)
         alloc flags := _two(b, p + 8)
+        alloc bare := b[from:name_end]
         alloc system := b[p + 5]
         alloc outer := _four(b, p + 38)
         alloc mode := (outer >> 16) & 0xFFFF
         alloc e := {
-            name: _name(b[from:name_end], (flags & 0x800) != 0), kind: "file", size: _four(b, p + 24), packed: _four(b, p + 20),
+            name: _beside(b, bare, name_end) ?? _name(bare, _is_old(bare, (flags & 0x800) != 0), set), kind: "file", size: _four(b, p + 24), packed: _four(b, p + 20),
             method: _two(b, p + 10), sum: _four(b, p + 16), secret: (flags & 1) != 0, place: _four(b, p + 42),
             mode: none, uid: -1, gid: -1, user: "", group: "", mtime: _time(_two(b, p + 14), _two(b, p + 12)), to: "", local: true
         }
