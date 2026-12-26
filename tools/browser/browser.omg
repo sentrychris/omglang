@@ -65,6 +65,8 @@ import "paint.omg" as paint
 import "controls.omg" as controls
 import "checks.omg" as checks
 import "forms.omg" as forms
+import "states.omg" as states
+import "mouse.omg" as mouse
 import "picker.omg" as picker
 import "url.omg" as url
 import "io.omg" as io
@@ -122,12 +124,13 @@ alloc stale_styles := false    # for the next reflow: the subtrees to do again, 
 alloc layout_stale := false    # styles are up to date (a script asked for one) but the layout is not
 alloc style_fresh := false     # for the next reflow: leave the styles alone
 alloc js_stale := false        # scripts changed the page since it was last laid out
+alloc fields_due := false      # the user may have changed what is in a field
+alloc laid_out := 0            # how often a page was laid out: the mouse may be over something else now
+alloc mouse_was := []          # and where it was, on which page, when that was last looked at
 alloc pictures_due := false    # and since its pictures were last looked for
 alloc console_out := false     # --console: what scripts log goes to the terminal
 alloc sheet_cache := {}        # see sheet_key: -> [bytes, where they came from, referrer policy], for this page
 alloc js_down := false         # the element the mouse went down on
-alloc js_over := false         # the element the mouse is over
-alloc js_moved := 0            # when the page was last told the mouse moved
 alloc js_hist := 0             # history.back() and its like: steps to take
 alloc rolling := {}            # the elements that have scrolled since it was told, by their numbers; "page" for that
 alloc js_sx := 0               # the scroll the page was last told about
@@ -177,6 +180,7 @@ alloc star_for := ""           # the page that this is about
 alloc star_seen := 0
 alloc held := false            # the mouse is down on a slider or a list: [node, where it is, what it was set to]
 alloc drag := -1               # dragging the scroll bar: where in the thumb it was caught
+alloc moves := 0               # how often the mouse has moved: not at all when there is none
 alloc mx := 0
 alloc my := 0
 alloc dragged := false         # the thumb of a box that scrolls: {node, i, spot, was}, see press_bar()
@@ -595,10 +599,13 @@ proc reflow_inner() {
         }
     } else {
         css.style_tree(doc, view_w(), view_h())
+        states.changes()             # (they have been seen)
         styled := true
     }
     stale_styles := false
+    fields_again()
     layout_stale := false
+    laid_out += 1
     alloc t1 := time_ms()
     root := lay.build(doc)
     alloc t2 := time_ms()
@@ -635,6 +642,171 @@ proc reflow() {
     clamp_scroll()
     dirty := true
     return true
+}
+
+# --- what style sheets ask about the user and about fields
+
+# Now these elements are in the state `name` ("hover"), and no others.
+proc in_state(name, nodes) {
+    alloc changed := states.set(name, nodes)
+    if css.asks_state(name) and length(changed) > 0 {
+        style_again([[node, css.reach_of(name, node)] for node in changed])
+    }
+}
+
+# Work out the styles of these elements again, each with how far that reaches
+# (see css.reach_of), and show what has changed.
+proc style_again(due) {
+    if doc == false or styled == false or tripped != "" {
+        return false
+    }
+    due := [it for it in due if it[1] > 0]
+    alloc everything := length([1 for it in due if it[1] == 3]) > 0
+    if in_script > 0 or js_on and dom.is_dirty() {
+        # that is laid out soon anyway
+        for it in due {
+            alloc up := it[1] == 2 ? dom.parent_of(it[0]) : false
+            dom.styles_due(up == false ? it[0] : up, everything)
+        }
+        js_after()
+        return true
+    }
+    alloc much := 0
+    try {
+        for way in everything ? [way_to(doc.root)] : ways_to(due) {
+            much := u.max(much, css.renew(way[0], way[1]))
+        }
+    } except e {
+        trip(e)
+    }
+    if much == 2 or tripped != "" {
+        style_fresh := true
+        reflow()
+        style_fresh := false
+    } elif much == 1 {
+        repaint()
+    }
+}
+
+# The ways to these elements, or to what is around them; without those that
+# lie inside of others.
+proc ways_to(due) {
+    alloc ways := []
+    for it in due {
+        alloc way := way_to(it[0])
+        if it[1] == 2 and length(way[0]) > 1 {
+            way := [part[:-1] for part in way]
+        }
+        if length(way[0]) > 0 {
+            append(ways, way)
+        }
+    }
+    alloc last := {uid_of(way[0][-1]): true for way in ways}
+    alloc out := []
+    for way in ways {
+        alloc uid := uid_of(way[0][-1])
+        if has_key(last, uid) and length([1 for node in way[0][:-1] if has_key(node, "uid") and has_key(last, node.uid)]) == 0 {
+            append(out, way)
+            dict_delete(last, uid)
+        }
+    }
+    return out
+}
+
+# The elements from the root down to this one, and where each stands among the
+# children of what is around it.
+proc way_to(node) {
+    if js_on and has_key(node, "nid") {
+        return dom.chain_of(node)
+    }
+    alloc way := line_of(node)[::-1]
+    alloc places := []
+    alloc kids := doc.kids
+    for up in way {
+        alloc i := 0
+        loop i < length(kids) and not (has_key(kids[i], "uid") and kids[i].uid == uid_of(up)) {
+            i += 1
+        }
+        append(places, i)
+        kids := up.kids
+    }
+    return [way, places]
+}
+
+# What is right in fields may have changed with the page: the styles that
+# depend on it are worked out before it is laid out.
+proc fields_again() {
+    fields_due := false
+    if not css.asks_fields() {
+        return false
+    }
+    for way in ways_to(field_changes()) {
+        css.restyle(way[0], way[1])
+    }
+}
+
+proc field_changes() {
+    states.mark(doc)
+    alloc due := []
+    for [node, names] in states.changes() {
+        alloc far := 0
+        for name in names {
+            alloc one := node
+            if name == "picked" {
+                # rules ask that of the options
+                alloc options := html.find_all(node, "option", [])
+                one := length(options) > 0 ? options[0] : node
+                name := "checked"
+            }
+            far := u.max(far, css.reach_of(name, one))
+        }
+        append(due, [far == 3 ? doc.root : node, far])
+    }
+    return [it for it in due if it[1] > 0]
+}
+
+# What is hidden or switched off cannot keep the keyboard.
+proc keep_focus() {
+    alloc node := js_on ? dom.focused() : focus
+    if node == false or doc == false or root == false or not styled {
+        return false
+    }
+    alloc way := way_to(node)[0]
+    alloc gone := length([1 for up in way if not has_key(up, "style") or css.get(up.style, "display") == "none"]) > 0
+    if gone or css.get(node.style, "visibility") != "visible" or (js_on ? not dom.focusable(node) : is_off(node)) {
+        if js_on {
+            js_do(proc() { return dom.move_focus(false) })
+        } else {
+            set_focus(false)
+        }
+    }
+}
+
+# Before the page is drawn: does what the user did, or what has moved under the
+# mouse, matter to its rules?
+proc settle_states() {
+    if busy or in_script > 0 or doc == false or root == false or not styled {
+        return false
+    }
+    if fields_due {
+        fields_due := false
+        if css.asks_fields() {
+            style_again(field_changes())
+        }
+        keep_focus()
+    }
+    if moves != 0 and mouse_was != [sx, sy, laid_out] {
+        mouse_was := [sx, sy, laid_out]
+        mouse_over(mx, my)
+    }
+}
+
+# :hover, for the mouse at this place in the window. With a button down it
+# stays with what was pressed.
+proc mouse_over(x, y) {
+    if press == false and held == false and (js_on or css.asks_state("hover")) {
+        in_state("hover", popup != false or picker.is_open() ? [] : line_at_mouse(x, y))
+    }
 }
 
 # A page this browser trips over: say so and stay up. While its scripts
@@ -713,7 +885,7 @@ proc show_document(bytes, charset, address, policy, says, boxes) {
     held := false
     dragged := false
     last_in := false
-    js_over := false
+    mouse.forget()
     acted := 0                       # what the user did was on the page before
     whole := false
     unstyled := true
@@ -751,6 +923,7 @@ proc show_document(bytes, charset, address, policy, says, boxes) {
     focus := false
     popup := false
     note := false
+    states.forget()
     end_picker()
     hover := false
     paint.set_focus(0)
@@ -1676,12 +1849,16 @@ proc complete(again, scroll_to) {
 }
 
 proc goto_fragment(address) {
-    alloc hash := u.find(address, "#")
-    if hash < 0 or hash == length(address) - 1 or root == false {
+    if root == false {
         return false
     }
-    alloc name := bytes_to_string(url.unescape_bytes(address[hash + 1:]))
-    alloc node := anchor(doc, name)
+    alloc hash := u.find(address, "#")
+    alloc name := hash < 0 ? "" : bytes_to_string(url.unescape_bytes(address[hash + 1:]))
+    alloc node := name == "" ? false : anchor(doc, name)
+    in_state("target", node == false ? [] : [node])
+    if name == "" {
+        return false
+    }
     if node != false {
         return show(node, "nearest", "start")
     }
@@ -2325,7 +2502,7 @@ proc send_from(field) {
         return alone ? send(form, false, true) : false
     }
     if js_on {
-        return js_do(proc() { return dom.click_on(by, true) })
+        return js_do(proc() { return dom.click_on(by, true, false) })
     }
     return submit(by)
 }
@@ -2338,6 +2515,9 @@ proc send(form, by, asking) {
             return false
         }
         form.sending := true
+        for it in forms.fields_of(doc, form) {
+            it.node.tried := true
+        }
         alloc goes := forms.is_lax(form, by) or is_right(form)
         if goes and js_on {
             # also when a script is what pressed the button
@@ -2516,6 +2696,10 @@ proc draw_note() {
 proc set_focus(node) {
     alloc old := focus
     alloc same := old != false and node != false and uid_of(old) == uid_of(node)
+    if old != false and same == false and has_key(old, "value") and old.value != focus_value {
+        old.tried := true
+        fields_due := true
+    }
     if js_on and same == false {
         dom.set_focus(node)
         if old != false and js_live() {
@@ -2529,8 +2713,10 @@ proc set_focus(node) {
     focus := node
     if node == false {
         paint.set_focus(0)
+        focus_shows(false)
     } else {
         paint.set_focus(uid_of(node))
+        focus_shows(node)
         if has_key(node, "value") == false {
             node.value := lay.control_text(node)
         }
@@ -2548,6 +2734,15 @@ proc set_focus(node) {
     blink_at := time_ms()
     dirty := true
     return true
+}
+
+# :focus and its relatives. Fields where text goes always show that they have
+# the keyboard.
+proc focus_shows(node) {
+    alloc on := node == false ? [] : [node]
+    in_state("focus", on)
+    in_state("focus-visible", on)
+    in_state("focus-within", node == false ? [] : line_of(node))
 }
 
 proc is_text_field(node) {
@@ -2984,7 +3179,8 @@ proc under(x, y) {
     if y < BAR or x >= W - SB or y >= strip_top() {
         return false
     }
-    return paint.hit(x, y - BAR, sx, sy)
+    alloc node := paint.hit(x, y - BAR, sx, sy)
+    return node != false and has_key(node, "style") and css.get(node.style, "visibility") != "visible" ? false : node
 }
 
 proc href_of(node) {
@@ -2997,6 +3193,7 @@ proc href_of(node) {
 proc moved(x, y) {
     mx := x
     my := y
+    moves += 1
     if drag >= 0 {
         alloc t := thumb()
         if t != false {
@@ -3012,7 +3209,7 @@ proc moved(x, y) {
     }
     if held != false {
         if js_live() {
-            js_move(x, y)
+            mouse.moved(js_target(x, y), x, y)
         }
         return held == false or held_at(held, x, y)
     }
@@ -3022,6 +3219,7 @@ proc moved(x, y) {
         return true
     }
     if y < BAR {
+        mouse_over(x, y)
         if star != none and x >= W - 10 - STAR and x < W - 10 {
             set_cursor("hand")
         } elif x >= 108 {
@@ -3033,12 +3231,15 @@ proc moved(x, y) {
         return true
     }
     if y >= strip_top() {
+        mouse_over(x, y)
         dirty := true                # its buttons show where the mouse is
         set_cursor("arrow")
         return true
     }
+    alloc target := js_target(x, y)        # (before its styles change, which may take it away)
+    mouse_over(x, y)
     if js_live() {
-        js_move(x, y)
+        mouse.moved(target, x, y)
     }
     alloc node := bar_at(x, y) != false ? false : under(x, y)
     hover := node
@@ -3078,10 +3279,7 @@ proc wheel(x, y, turns) {
     if js_live() {
         alloc jt := js_target(x, y)
         if jt != false {
-            alloc props := mouse_props(x, y, 0, 0)
-            props.deltaX := i == 0 ? by * 1.0 : 0.0
-            props.deltaY := i == 0 ? 0.0 : by * 1.0
-            if js_event(jt, "wheel", true, true, props, "WheelEvent") == false or pending != false or js_on == false {
+            if mouse.wheel(jt, x, y, i == 0 ? by : 0, i == 0 ? 0 : by) == false or pending != false or js_on == false {
                 return true
             }
         }
@@ -3362,6 +3560,10 @@ proc mouse_down(x, y, button) {
         press := under(x, y)
     }
     if button != 1 {
+        if js_live() and on_page and popup == false {
+            js_down := js_target(x, y)
+            mouse.pressed(js_down, x, y, button)
+        }
         return true
     }
     if popup != false {
@@ -3468,11 +3670,12 @@ proc mouse_down(x, y, button) {
         return true
     }
     js_down := false
+    alloc jt := js_live() ? js_target(x, y) : false
+    in_state("active", line)
     if js_live() {
-        alloc jt := js_target(x, y)
-        if jt != false and hears_mouse(jt) {
+        if jt != false {
             js_down := jt
-            alloc may := js_event(jt, "mousedown", true, true, mouse_props(x, y, button, 1), "MouseEvent")
+            alloc may := mouse.pressed(jt, x, y, button)
             if pending != false or js_on == false {
                 return true
             }
@@ -3495,6 +3698,10 @@ proc mouse_down(x, y, button) {
 proc mouse_up(x, y, button) {
     mx := x
     my := y
+    alloc over := js_live() ? js_target(x, y) : false
+    if button == 1 {
+        in_state("active", [])
+    }
     if drag >= 0 {
         drag := -1
         dirty := true
@@ -3517,29 +3724,37 @@ proc mouse_up(x, y, button) {
         on_line := (l == false or not l.option or not l.off) and x + sx >= r[0] and x + sx < r[2] and y - BAR + sy >= r[1] and y - BAR + sy < r[3]
     }
     if js_live() and (y >= BAR or let_go != false) {
-        alloc jt := let_go == false ? js_target(x, y) : let_go.node
+        alloc jt := let_go == false ? over : let_go.node
         alloc down := js_down
         js_down := false
-        if jt != false and hears_mouse(jt) {
-            js_event(jt, "mouseup", true, true, mouse_props(x, y, button, 0), "MouseEvent")
+        if jt != false {
+            alloc on := mouse.released(jt, down, x, y, button)
             if let_go != false and js_live() and set_to(jt) != let_go.was {
                 if jt.tag == "select" {
                     js_event(jt, "input", true, false, {}, "Event")
                 }
                 js_event(jt, "change", true, false, {}, "Event")
             }
-            if pending == false and js_on and button == 2 and js_event(jt, "auxclick", true, true, mouse_props(x, y, button, 0), "MouseEvent") == false {
-                press := false
-                return true
+            if button != 1 and pending == false and js_on {
+                alloc goes := on == false or mouse.tell_click(on, "auxclick", x, y, button)
+                if js_live() {
+                    mouse.settle(over, x, y, button)
+                }
+                if not goes {
+                    press := false
+                    return true
+                }
             }
             if button == 1 and pending == false and js_on {
                 # what it does is up to the scripts and then to dom.omg, which
                 # comes back with js_activate()
-                alloc on := on_line ? both_in(down, jt) : false
-                if on != false {
+                if on != false and on_line {
                     by_hand := true
-                    js_event(on, "click", true, true, mouse_props(x, y, button, 0), "MouseEvent")
+                    mouse.tell_click(on, "click", x, y, button)
                     by_hand := false
+                }
+                if js_live() {
+                    mouse.settle(over, x, y, button)
                 }
                 press := false
                 return true
@@ -3736,6 +3951,7 @@ proc handle(ev) {
     if kind == "down" or kind == "up" or kind == "key" {
         mods := ev[length(ev) - 1]
         # what is meant for the browser itself is not for the page
+        fields_due := true
         if kind == "down" {
             on_page := ev[1] < W - SB and ev[2] >= BAR and ev[2] < strip_top()
         }
@@ -3815,6 +4031,7 @@ proc tick() {
     alloc n := 0
     loop ev != false and running {
         js_settle()
+        settle_states()
         handle(ev)
         n := n + 1
         if win == false {
@@ -3827,6 +4044,7 @@ proc tick() {
         js_pump()
     }
     js_settle()
+    settle_states()
     save_on()
     alloc now := time_ms()
     remember(now)
@@ -3947,6 +4165,7 @@ proc js_restyle() {
         for r in d[2] {
             css.restyle(r[0], r[1])
         }
+        fields_again()
         layout_stale := true
     } except e {
         reflow()
@@ -3971,6 +4190,7 @@ proc js_settle() {
     in_after := true
     # a script that has measured something has had the page laid out already
     js_refresh()
+    keep_focus()
     if pictures_due and halt == false and pending == false {
         load_pictures()
         if busy == false {
@@ -4089,7 +4309,7 @@ proc js_hold_load() {
 # The nodes this file holds on to, which must stay known to the page
 # although no script may reach them.
 proc js_held() {
-    alloc out := [js_down, js_over, hover, focus, last_in]
+    alloc out := [js_down, *mouse.kept(), hover, focus, last_in]
     for uid in details {
         append(out, details[uid])
     }
@@ -4163,18 +4383,6 @@ proc js_target(x, y) {
     return node
 }
 
-proc mouse_props(x, y, button, held) {
-    alloc b := 0.0
-    if button == 2 {
-        b := 1.0
-    } elif button == 3 {
-        b := 2.0
-    }
-    return {clientX: x * 1.0, clientY: (y - BAR) * 1.0, pageX: (x + sx) * 1.0, pageY: (y - BAR + sy) * 1.0,
-            screenX: x * 1.0, screenY: y * 1.0, offsetX: 0.0, offsetY: 0.0, button: b, buttons: held * 1.0,
-            detail: 1.0, which: b + 1.0,
-            shiftKey: (mods & 1) != 0, ctrlKey: (mods & 2) != 0, altKey: (mods & 4) != 0}
-}
 
 alloc KEYS := {enter: ["Enter", "Enter", 13], escape: ["Escape", "Escape", 27], space: [" ", "Space", 32],
                left: ["ArrowLeft", "ArrowLeft", 37], up: ["ArrowUp", "ArrowUp", 38],
@@ -4214,29 +4422,6 @@ proc key_props(name, held) {
             shiftKey: (held & 1) != 0, ctrlKey: (held & 2) != 0, altKey: (held & 4) != 0}
 }
 
-# The mouse moved over the page.
-proc js_move(x, y) {
-    alloc jt := js_target(x, y)
-    alloc props := mouse_props(x, y, 0, 0)
-    alloc same := jt != false and js_over != false and jt.nid == js_over.nid
-    if same == false {
-        alloc old := js_over
-        js_over := jt
-        if old != false and has_key(old, "nid") {
-            js_event(old, "mouseout", true, true, props, "MouseEvent")
-            js_event(old, "mouseleave", false, false, mouse_props(x, y, 0, 0), "MouseEvent")
-        }
-        if jt != false and js_live() {
-            js_event(jt, "mouseover", true, true, mouse_props(x, y, 0, 0), "MouseEvent")
-            js_event(jt, "mouseenter", false, false, mouse_props(x, y, 0, 0), "MouseEvent")
-        }
-    }
-    if jt != false and js_live() and time_ms() - js_moved >= 30 {
-        js_moved := time_ms()
-        js_event(jt, "mousemove", true, true, mouse_props(x, y, 0, 0), "MouseEvent")
-    }
-    return true
-}
 
 # -- what the page asks the browser for
 
@@ -4447,7 +4632,7 @@ proc js_alert(text) {
 proc js_focus(node) {
     if node == false {
         set_focus(false)
-    } elif node.t == 1 and is_text_field(node) and has_key(node, "style") {
+    } elif node.t == 1 and is_text_field(node) {
         set_focus(node)
     }
     return true
@@ -4622,6 +4807,8 @@ proc main() {
     }
     saving.set_folder(into != "" or shot != "" or dump ? into : saving.usual())
     JS_HOST := js_host()
+    css.lend(states.mark)
+    mouse.begin({tell: js_event, live: js_live, view: proc() { return {x: sx, y: sy, top: BAR, keys: mods} }})
     css.set_may_count(proc(text, node) { return csp.may_run("attribute", text, node) })
     if shot != "" or dump {
         headless := true

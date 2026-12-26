@@ -211,7 +211,7 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 
 | File | Lines | What it is |
 | ---- | ----- | ---------- |
-| `browser.omg` | 4,430 | The window: the bar, history, scrolling, the mouse and keys, forms; what scripts ask of the window. |
+| `browser.omg` | 4,910 | The window: the bar, history, scrolling, the mouse and keys, forms; what scripts ask of the window. |
 | `url.omg` | 650 | Addresses: taking them apart, one way to write each host, resolving a relative one, percent escapes. |
 | `net.omg`, `io.omg` | 1,170 | The HTTP/1.1 client; `file:` and `data:` addresses. |
 | `site.omg` | 380 | What a page may do outside of itself, and what it says about where it is. |
@@ -232,7 +232,7 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `../lib/inflate.omg` | 400 | Unpacking gzip and zlib. |
 | `html.omg`, `entities.omg` | 740 | The calls for documents, from a tree back to text, encodings, named characters. |
 | `tree.omg` | 2,740 | The parser: from the text of a page to a tree of elements. |
-| `css.omg` | 6,140 | Style sheets: parsing, matching, the cascade, computing values. |
+| `css.omg` | 6,430 | Style sheets: parsing, matching, the cascade, computing values. |
 | `sums.omg` | 610 | `calc()` and the other functions that count, and the units. |
 | `computed.omg` | 540 | What scripts are told about the style of an element. |
 | `moves.omg` | 290 | What `transform` and its relatives do to a box. |
@@ -249,12 +249,14 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `paint.omg`, `../draw/canvas.omg` | 4,070 | From boxes to a list of things to draw, and drawing them. |
 | `backdrop.omg` | 320 | What is behind the text of a box: its layers of pictures and gradients, its shadows. |
 | `../draw/gradients.omg`, `shadows.omg`, `filters.omg` | 750 | Colours that run into one another, shadows of boxes, blurring and changing the colours of what is drawn. |
-| `dom.omg` | 10,070 | The page as scripts know it: `document`, elements, events, timers, requests. |
+| `dom.omg` | 10,230 | The page as scripts know it: `document`, elements, events, timers, requests. |
 | `faces.omg` | 360 | Which interface each element has, which properties stand on it, and those that are an attribute under another name. |
 | `lists.omg` | 140 | Lists of nodes, most of which follow what happens to the page. |
 | `rows.omg` | 250 | Tables for scripts: rows, cells, `insertRow()` and the like. |
 | `checks.omg` | 650 | What is wrong with a field: `required`, `pattern`, `min`, dates, addresses. |
 | `forms.omg` | 380 | What a form sends: which fields count, their values, and how all of it is written for the server. |
+| `states.omg` | 160 | Which elements the mouse is over, which has the keyboard, which fields are right: what `:hover` and the like ask. |
+| `mouse.omg` | 230 | What scripts hear of the mouse: pointer events and mouse events, clicks in a row, who has caught it. |
 | `picker.omg` | 300 | The panel in which the user chooses files. |
 | `blobs.omg` | 310 | `Blob`, `File` and `FileReader` for scripts. |
 | `loader.omg` | 360 | Modules: fetching them, and the names a page gives them. |
@@ -556,10 +558,14 @@ Rules may stand inside of rules, with `&`.
 family, `:root`, `:scope`, `:empty`, `:not()`, `:is()`, `:where()`,
 `:has()`, `:lang()`, `:dir()`, `:link`, `:checked`, `:disabled`,
 `:enabled`, `:required`, `:optional`, `:read-only`, `:read-write`,
-`:placeholder-shown`, `:open`, `:defined`, and `::before`, `::after`
+`:placeholder-shown`, `:open`, `:modal`, `:defined`, `:valid`, `:invalid`,
+`:user-valid`, `:user-invalid`, `:in-range`, `:out-of-range`,
+`:indeterminate`, `:default`, `:hover`, `:active`, `:focus`,
+`:focus-visible`, `:focus-within`, `:target`, and `::before`, `::after`
 (with `content`: texts, pictures, `attr()`, counters, quotation marks)
 and `::marker`. `selector()` in `@supports` and `CSS.supports()` in a
-script say what this browser knows.
+script say what this browser knows. `:visited` is understood and never
+true, so that no page finds out where you have been.
 
 **At-rules**: `@media` (width, height, orientation,
 `prefers-color-scheme` and the common others), `@supports`, `@import`
@@ -608,6 +614,17 @@ digits after that.
 Matching does not try every rule on every element. Rules are indexed
 by the id, class or tag at the right end of their selector, and an
 element looks only at the rules filed under its own.
+
+**States** such as `:hover` change while nothing else does. `states.omg`
+notes on the elements which of them hold. For each state the sheets are
+asked about, `css.omg` keeps the compounds that ask (`a.item` of
+`a.item:hover > b`), so that the mouse can cross a page without any work as
+long as no rule cares for what it is over. When one does, the styles of that
+element and of what is below it are worked out again (`css.renew()`), of
+those beside it too when the state stands before `+` or `~`, and of the
+whole page when it stands in `:has()`. If only colours, shadows, outlines and
+the like have changed, the new ones are written into the boxes that are there,
+and the page is not laid out again.
 
 ## Layout
 
@@ -925,6 +942,15 @@ the place acts, after everybody has heard of the click. A box is ticked
 before that, and unticked again when somebody says no. For links and buttons
 `dom.omg` asks the browser to act (`activate`).
 
+For each thing the mouse does, scripts hear of a pointer event and then of the
+older mouse event (`mouse.omg`); if they say no to `pointerdown`, the second
+kind stays away until the button is let go. `setPointerCapture()` gives
+everything to one element until then. There are no events for touches, and
+none when the mouse leaves the window.
+
+What has the keyboard loses it when it is taken out of the page, hidden or
+switched off.
+
 A form that is to be sent goes through `send()` in `browser.omg`: is
 anything wrong (`invalid`), do the scripts agree (`submit`), what does it
 send (`formdata`), and where to. `forms.omg` knows the fields without the
@@ -1205,8 +1231,7 @@ suite is under [What has been run](#what-has-been-run).
   policies, no session resumption, no client certificates, and arithmetic whose time
   [depends on its secrets](#what-takes-a-time-that-depends-on-secrets).
   IPv6 addresses are not understood.
-- **In CSS**: `:hover` and the other states that change as the page is
-  used never match; no `@container` and `@scope`; no animations or
+- **In CSS**: no `@container` and `@scope`; no animations or
   transitions; no perspective; what is scaled up is enlarged as a
   picture, letters too; no `@font-face` (letters come from the system's fonts);
   no `border-image`; a background with `fixed` moves with its box; no

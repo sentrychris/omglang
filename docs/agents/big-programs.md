@@ -166,6 +166,7 @@ bin/omg --build tools/browser/js/run.omg jsrun
 | documents | `html.omg`, `tree.omg` (the parser), `entities.omg`, `css.omg`, `sums.omg` (`calc()`), `moves.omg` (`transform`), `computed.omg` (`getComputedStyle`) |
 | elements for scripts | `faces.omg` (interfaces and their properties), `lists.omg` (lists that are alive), `rows.omg` (tables), `checks.omg` (what is wrong with a field), `blobs.omg` (Blob, File, FileReader) |
 | forms | `forms.omg` (what they send), `picker.omg` (the panel for files); sending starts at `send()` in `browser.omg` |
+| the mouse, `:hover` and the like | `mouse.omg` (events for scripts), `states.omg` (what sheets ask about); `in_state()` in `browser.omg` works out styles again |
 | layout | `layout.omg` (blocks, lines, floats, positions), `flex.omg`, `grid.omg` with `tracks.omg`, `tables.omg`, `align.omg` (sharing out room), `controls.omg` (how controls look), `menus.omg` (which options are chosen), `counters.omg` (numbers of lists, `content`, quotation marks), `rolls.omg` (boxes that scroll, what sticks) |
 | drawing | `paint.omg`, `backdrop.omg` (backgrounds, masks, shadows), `clips.omg` (`clip-path`), `pictures.omg` (pictures and drawings in their places), and the shared library [`tools/draw/`](#drawing-library-toolsdraw) |
 | scripts | `dom.omg` (document, events, timers, fetch, storage), `loader.omg` (modules and import maps: fetching them), `js/` (`parse`, `compile`, `core` with the heap and collector, `lib_*`, among them `lib_module` for linking and running modules, `engine` to import, `run` for the command line) |
