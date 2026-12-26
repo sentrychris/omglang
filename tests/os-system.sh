@@ -76,6 +76,7 @@ mkdir "$OSS_W/songs" "$OSS_W/silence"
 "$OMG_NATIVE" --build tools/unix/sleep.omg "$OSS_W/sleep" > /dev/null
 "$OMG_NATIVE" --build tests/os-system/as.omg "$OSS_W/as" > /dev/null
 "$OMG_NATIVE" --build tests/desktop/hang.omg "$OSS_W/hang" > /dev/null
+"$OMG_NATIVE" --build tests/os-system/eat.omg "$OSS_W/eat" > /dev/null
 "$OMG_NATIVE" --build tests/timed/server.omg "$OSS_W/server" > /dev/null
 timeout 1200 "$OSS_W/server" 0 > "$OSS_W/server.out" 2>&1 &
 OSS_SERVER=$!
@@ -86,7 +87,7 @@ echo "servers = [\"10.0.2.2:$(sed -n 's/^port //p' "$OSS_W/server.out")\"]" > "$
 # as long as the maker's file for that adapter, and nothing else of it
 { printf '\x08\xb0\0\0\0\x04\0\0'; head -c 46112 /dev/urandom; } > "$OSS_W/mt7601u.bin"
 oss_said=$("$OMG_NATIVE" tools/os/build_system.omg --omg "$OMG_NATIVE" --add "$OSS_W/time.toml=etc/time.toml" \
-    --add "$OSS_W/pattern=check/pattern" --add "$OSS_W/songs=check/songs" --add "$OSS_W/silence=check/silence" --add tests/films/film.mkv=check/film.mkv --add "$OSS_W/sleep=check/sleep-long" --add "$OSS_W/as=check/as" --add "$OSS_W/hang=check/hang" --add "$OSS_W/mt7601u.bin=usr/lib/firmware/mt7601u.bin" --add tests/os-system/inside.sh=check/inside.sh --add tests/unix/files.sh=check/files.sh \
+    --add "$OSS_W/pattern=check/pattern" --add "$OSS_W/songs=check/songs" --add "$OSS_W/silence=check/silence" --add tests/films/film.mkv=check/film.mkv --add "$OSS_W/sleep=check/sleep-long" --add "$OSS_W/as=check/as" --add "$OSS_W/hang=check/hang" --add "$OSS_W/eat=check/eat" --add "$OSS_W/mt7601u.bin=usr/lib/firmware/mt7601u.bin" --add tests/os-system/inside.sh=check/inside.sh --add tests/unix/files.sh=check/files.sh \
     --add tests/os-system/check.toml=etc/services/check.toml --add tests/os-system/desktop.toml=etc/services/desktop.toml \
     "$OSS_W/os" 2>&1)
 assert_eq "the disk is built" "0" "$?"
@@ -248,6 +249,9 @@ oss_keys tab
 oss_check end "Tab goes to its buttons"
 oss_keys ret
 oss_check ended "and the program can be ended"
+oss_check full "she is told when the disk is nearly full"
+oss_check little "she is told when memory is nearly used up"
+oss_check eaten "and which program the kernel has ended then"
 oss_check copied "files are copied, also to a stick"
 oss_check compiled "a program is compiled and runs"
 oss_check heard "two programs play at once"
@@ -352,6 +356,9 @@ if [ ${#oss_stick[@]} -gt 0 ]; then
     assert_eq "and she can write on it" "from Ada" "$(mcopy -n -i "$OSS_W/stick.img@@1M" ::/ada.txt - 2>&1)"
 fi
 assert_contains "she is told that the disk is nearly full" "MB of 52" "$(oss_file check/disk)"
+assert_contains "and that a program has nearly all of the memory" "eat has the most" "$(oss_file check/memory)"
+assert_eq "programs that all others need would have to end last" "init 0 omg-login -900 omg-desktop -900 omg-shell -500 soundd -500 settings 0" \
+    "$(oss_file check/ranks | tr '\n' ' ' | sed 's/ $//')"
 assert_contains "the password is not in the file" "ada:\$6\$rounds=" "$(oss_file etc/shadow)"
 assert_eq "the sound server knows two programs that play" "all 100 % 1 100 % pattern 2 100 % pattern" \
     "$(oss_file check/volumes | tr -s ' \t\n' ' ' | sed 's/ $//')"
