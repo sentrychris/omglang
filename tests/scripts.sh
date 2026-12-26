@@ -12,6 +12,7 @@ assert_eq "and so do its test programs"       "$ci_some" "$(ci_systems tests/fix
 assert_eq "one other file brings macOS back"  "$ci_all"  "$(ci_systems README.md src/vm.omg docs/README.md)"
 assert_eq "the tests themselves need macOS"   "$ci_all"  "$(ci_systems tests/run.sh)"
 assert_eq "a file nobody thought of does too" "$ci_all"  "$(ci_systems something/new)"
+assert_eq "a long list is read to its end"   "$ci_all 0" "$(set -o pipefail; seq -f 'src/a-file-with-number-%g.omg' 20000 | "$REPO_ROOT/scripts/ci-systems.sh" | tr '\n' ' '; echo "$?")"
 assert_eq "so does a change with no files"    "$ci_all"  "$(ci_systems)"
 
 section "Tests side by side (side_by_side in tests/lib.sh)"
