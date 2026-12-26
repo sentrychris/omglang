@@ -1,4 +1,4 @@
-<!-- Translated from English page 654df2c0. -->
+<!-- Translated from English page cd50ace4. -->
 
 # Cuando algo va mal
 
@@ -34,6 +34,7 @@ La página «Red» de la configuración dice lo que el ordenador sabe. En el ter
 
 - `card none`: no hay tarjeta de red, o es una que OMG OS no conoce.
 - `link down`: mire el cable.
+- Wifi: [omg-wifi](../commands/omg-wifi.md) dice cómo está y qué falló la última vez.
 - `state asking`: el router aún no ha dado una dirección. ¿Está encendido?
 - `state taken`: otro ordenador tiene la dirección que se escribió a mano.
 - Una página no se abre por su nombre, pero otras sí: lo que falta es el servidor, no su red.

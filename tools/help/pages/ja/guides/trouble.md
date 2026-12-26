@@ -1,4 +1,4 @@
-<!-- Translated from English page 654df2c0. -->
+<!-- Translated from English page cd50ace4. -->
 
 # うまくいかないとき
 
@@ -28,6 +28,7 @@
 
 - `card none`: ネットワークカードがないか、OMG OS の知らないものです。
 - `link down`: ケーブルを確かめてください。
+- Wi-Fi: [omg-wifi](../commands/omg-wifi.md)で、いまの状態と最後に起きた問題がわかります。
 - `state asking`: ルーターがまだアドレスを出していません。電源は入っていますか。
 - `state taken`: 手で入力したアドレスを、別のコンピューターが使っています。
 - あるページが名前で開けないのに、ほかのページは開ける: 自分のネットワークではなく、サーバーの側の問題です。

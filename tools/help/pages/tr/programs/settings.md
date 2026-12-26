@@ -1,4 +1,4 @@
-<!-- Translated from English page 785e1e64. -->
+<!-- Translated from English page 049a1ab5. -->
 
 # Ayarlar
 
@@ -11,7 +11,8 @@ Masaüstünün görünümü, dili, klavye, saat, ses, ağ ve kişiler için bir 
 - **Klavye**: tuşlarınızın üzerinde ne yazdığı ve logolu tuşun başlattığı programlar
 - **Tarih ve saat**: 24 ya da 12 saat ve bulunduğunuz yer
 - **Ses**: her şeyin ve ses çıkaran her programın yüksekliği
-- **Ağ**: bilgisayarın nasıl bağlı olduğu; adres yönlendiriciden gelir ya da siz yazarsınız
+- **Ağ**: bilgisayarın nasıl bağlı olduğu ve kablosuz ağlar; adres yönlendiriciden gelir ya da
+  siz yazarsınız
 - **Kişiler**: adınız ve parolanız, bilgisayarı başka kimin kullandığı
 - **Şifreli disk**: bilgisayar başlarken diski açan parolalar ve bir kurtarma anahtarı.
   Yalnızca dosyaların şifreli olduğu yerde

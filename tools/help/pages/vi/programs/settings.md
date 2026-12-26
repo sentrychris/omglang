@@ -1,4 +1,4 @@
-<!-- Translated from English page 785e1e64. -->
+<!-- Translated from English page 049a1ab5. -->
 
 # Cài đặt
 
@@ -12,7 +12,8 @@ dùng.
   chạy
 - **Ngày và giờ**: 24 hay 12 giờ, và nơi bạn ở
 - **Âm thanh**: độ lớn, cho mọi thứ và cho từng chương trình phát tiếng
-- **Mạng**: máy tính được nối mạng ra sao; địa chỉ đến từ bộ định tuyến, hoặc bạn tự gõ
+- **Mạng**: máy tính được nối mạng ra sao, và các mạng không dây; địa chỉ đến từ bộ định tuyến,
+  hoặc bạn tự gõ
 - **Người dùng**: tên và mật khẩu của bạn, và ai khác dùng máy tính
 - **Đĩa đã mã hóa**: các mật khẩu mở đĩa khi máy tính khởi động, và một khóa khôi phục. Chỉ có
   khi các tệp được mã hóa

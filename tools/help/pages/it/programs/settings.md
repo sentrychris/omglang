@@ -1,4 +1,4 @@
-<!-- Translated from English page 785e1e64. -->
+<!-- Translated from English page 049a1ab5. -->
 
 # Impostazioni
 
@@ -12,7 +12,8 @@ la rete e le persone.
 - **Tastiera**: ciò che è stampato sui tasti, e i programmi che il tasto con il logo avvia
 - **Data e ora**: 24 o 12 ore, e il luogo
 - **Audio**: il volume, per tutto e per ogni programma che suona
-- **Rete**: come è collegato il computer; l’indirizzo viene dal router, oppure lo scrive Lei
+- **Rete**: come è collegato il computer, e le reti senza fili; l’indirizzo viene dal router,
+  oppure lo scrive Lei
 - **Persone**: il Suo nome e la Sua password, e chi altro usa il computer
 - **Disco cifrato**: le password che aprono il disco all’avvio del computer, e una chiave di
   ripristino. Solo dove i file sono cifrati

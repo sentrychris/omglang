@@ -1,4 +1,4 @@
-<!-- Translated from English page 654df2c0. -->
+<!-- Translated from English page cd50ace4. -->
 
 # Kiedy coś nie działa
 
@@ -32,6 +32,7 @@ Strona „Sieć” w ustawieniach mówi, co wie komputer. W terminalu:
 
 - `card none`: nie ma karty sieciowej albo OMG OS jej nie zna.
 - `link down`: sprawdź kabel.
+- Wi-Fi: [omg-wifi](../commands/omg-wifi.md) mówi, jaki jest stan i co ostatnio się nie udało.
 - `state asking`: router nie przydzielił jeszcze adresu. Czy jest włączony?
 - `state taken`: inny komputer ma adres, który wpisano ręcznie.
 - Strona nie otwiera się po nazwie, ale inne tak: nie działa serwer, a nie twoja sieć.
