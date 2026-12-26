@@ -1,4 +1,4 @@
-<!-- Translated from English page 819b29d5. -->
+<!-- Translated from English page 26e62cf3. -->
 
 # Premiers pas
 
@@ -22,6 +22,7 @@ puis appuyez sur `Enter`.
 - [Le réseau](network.md) : s’y connecter, et qui peut appeler
 - [Personnes et mots de passe](people.md) : à plusieurs sur un même ordinateur
 - [Le terminal](terminal.md) : taper des commandes, depuis le début
+- [Planifier une tâche ponctuelle ou répétée](times.md)
 - [Écrire des programmes](programming.md) : en OMG, sur cet ordinateur
 - [Ce qui se trouve où](system.md) : les dossiers du système, les services, les journaux
 - [Installer](install.md) : OMG OS sur son propre disque
@@ -39,9 +40,14 @@ puis appuyez sur `Enter`.
 
 ## Partir
 
-Le bouton en bas du lanceur ferme la session, verrouille l’écran, redémarre l’ordinateur ou
-l’éteint. Toutes les fenêtres sont d’abord fermées, et vous êtes interrogé si l’une d’elles
-a quelque chose à dire.
+Le bouton en bas du lanceur propose « Verrouiller » et, si le [service de gestion de
+l’énergie](../commands/omg-power.md) fonctionne, « Mettre en veille ». Dans les deux
+cas, vos fenêtres restent ouvertes. Si vous avez un mot de passe, il vous sera demandé
+au réveil.
+
+Quand vous fermez la session, redémarrez ou éteignez l’ordinateur, toutes les fenêtres
+sont d’abord invitées à se fermer. Celles qui ont besoin de votre accord vous le
+demandent.
 
 ## Cette aide
 

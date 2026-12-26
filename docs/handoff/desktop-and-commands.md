@@ -12,7 +12,7 @@ State on 2026-12-26. The guides beside the programs say how things work:
   without hardware virtualization: with it, or on Windows, VirtualBox was
   never tried.
 - A real keyboard, and any keyboard layout by somebody who writes with it.
-- The battery and disk warnings on a real laptop.
+- The battery and disk warnings, sleep and the locked screen on waking on a real laptop.
 - Real printers for PDF pages; they were sent to made-up printers only.
 - Daily work with `git`, `vi` or the text editor over weeks.
 - The login, `admin` and the locked screen by an attacker from outside. Two
@@ -52,6 +52,19 @@ State on 2026-12-26. The guides beside the programs say how things work:
 - The kernel's own console belongs to root and asks nobody, so it takes no keys
   while `/bin/init` runs.
 
+**Sleep**
+- During a session the login service sends `{"wait": true}` to `/run/power`.
+  At `{"sleep": "soon"}` it asks the window server directly to lock. The shell
+  may be starting again, so do not wait for it or the greeter. Only the
+  server that the service started may confirm the lock, after drawing it.
+  The login service then sends `{"ready": true}`. A user without a password
+  needs no lock. The [power service](../../tools/power/README.md) waits at
+  most two seconds, even if a listener is stuck.
+- The shell asks the login service to sleep. It listens separately for the
+  battery and cable through `OMG_POWER`. Without the service there is no
+  Sleep item and the files in `/sys/class/power_supply` still work.
+  `tests/run.sh login` uses a stand-in that starts late and restarts.
+
 **Commands**
 - Compare after every change: `tests/unix/compare.py` makes up calls and asks
   GNU's commands of the machine too. For the shell, `tests/shell/compare.omg
@@ -77,19 +90,13 @@ State on 2026-12-26. The guides beside the programs say how things work:
 
 Most useful first. None of it is begun unless it says so.
 
-1. **Sleep in the desktop.** The kernel and `tools/power` can do it, the desktop
-   does not offer it yet. The login service has to listen on `/run/power`, send
-   `{"wait": true}` once, lock the screen at `{"sleep": "soon"}` and answer
-   `{"ready": true}` within two seconds. "Sleep" beside "Switch off" goes from the
-   shell to the login service, which writes `{"do": "sleep"}`. Battery and
-   cable in the bar come from `{"mains", "lid", "percent", "used"}`.
-2. **A word when a program crashed.** `/var/log/crash` gets a file for each
+1. **A word when a program crashed.** `/var/log/crash` gets a file for each
    crash: watch it with inotify, tell the person, and open the report.
-3. **Signatures in git**, through `gpg` or `ssh-keygen -Y` as programs of
+2. **Signatures in git**, through `gpg` or `ssh-keygen -Y` as programs of
    their own. Until then the settings that ask for them are ignored
    ([what else git lacks](../../tools/git/README.md)).
-4. **`git daemon` and `git shell`**, and a quarantine for what is pushed.
-5. A window for tasks at set times; `lex`, `yacc` and `m4`; more than one
+3. **`git daemon` and `git shell`**, and a quarantine for what is pushed.
+4. A window for tasks at set times; `lex`, `yacc` and `m4`; more than one
    window and colours in `vi`; notes and signing in PDF documents.
-6. The file manager could follow changes with inotify. The last step of an
+5. The file manager could follow changes with inotify. The last step of an
    archive, and counting in Disk space, still happen in the window.

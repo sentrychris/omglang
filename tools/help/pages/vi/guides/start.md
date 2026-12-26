@@ -1,4 +1,4 @@
-<!-- Translated from English page 819b29d5. -->
+<!-- Translated from English page 26e62cf3. -->
 
 # Những bước đầu tiên
 
@@ -18,6 +18,7 @@ hay “phim”, rồi nhấn `Enter`.
 - [Mạng](network.md): cách kết nối, và ai được kết nối đến
 - [Người dùng và mật khẩu](people.md): nhiều người trên một máy tính
 - [Cửa sổ dòng lệnh](terminal.md): gõ lệnh, từ những điều đầu tiên
+- [Hẹn giờ thực hiện công việc một lần hoặc định kỳ](times.md)
 - [Viết chương trình](programming.md): bằng OMG, trên máy tính này
 - [Cái gì ở đâu](system.md): các thư mục của hệ thống, dịch vụ, nhật ký
 - [Cài đặt hệ thống](install.md): OMG OS trên một đĩa riêng
@@ -33,8 +34,12 @@ hay “phim”, rồi nhấn `Enter`.
 
 ## Kết thúc
 
-Nút ở cuối danh sách chương trình dùng để đăng xuất, khóa màn hình, khởi động lại hoặc tắt máy tính. Trước đó mọi cửa sổ được
-đóng lại, và bạn sẽ được hỏi về những cửa sổ có điều cần nói.
+Nút ở cuối danh sách chương trình có mục “Khóa” và, khi [dịch vụ nguồn
+điện](../commands/omg-power.md) đang chạy, cả mục “Ngủ”. Cả hai đều giữ các cửa sổ đang
+mở. Nếu có mật khẩu, bạn sẽ cần nhập lại khi máy tính thức dậy.
+
+Khi bạn đăng xuất, khởi động lại hoặc tắt máy tính, trước tiên mọi cửa sổ đều được yêu
+cầu đóng lại. Cửa sổ nào cần bạn xác nhận sẽ hỏi bạn.
 
 ## Phần trợ giúp này
 

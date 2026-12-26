@@ -24,6 +24,7 @@
 #   --reader PROGRAM  what reads the screen aloud when the user wants that, with
 #                     its options: omg-reader beside this program if left out
 #   --aloud on        read it aloud, or `off`: this changes the settings
+#   --login           listen to the login service for requests to lock before sleep
 #   --script FILE     do what the file says (see script.omg); without
 #                     --window the picture stays in memory
 #   --run COMMAND ... start this program once the server is up; must come last
@@ -32,6 +33,7 @@
 #                     when it crashes, and when it ends, the server does
 
 import "std/path" as path
+import "../../login/ask.omg" as login
 import "std/str" as str
 import "../../lang/say.omg" as say
 import "../settings.omg" as settings
@@ -55,10 +57,10 @@ import "devices.omg" as devices
 
 alloc FRAME := 8                     # the least time between two pictures, in ms
 
-alloc opt := {display: -1, w: 1024, h: 768, kind: "none", script: false, run: [], devices: "", reader: "", reader_options: [], usb: "", aloud: ""}
+alloc opt := {login: false, display: -1, w: 1024, h: 768, kind: "none", script: false, run: [], devices: "", reader: "", reader_options: [], usb: "", aloud: ""}
 
 proc usage(why) {
-    exit_with_error(f"omg-desktop: {why}\nusage: omg-desktop [--window | --screen] [--size WxH] [--display N] [--layout NAME] [--reader PROGRAM] [--usb DIR] [--aloud on|off] [--script FILE] [--run COMMAND ... | --session COMMAND ...]")
+    exit_with_error(f"omg-desktop: {why}\nusage: omg-desktop [--window | --screen] [--login] [--size WxH] [--display N] [--layout NAME] [--reader PROGRAM] [--usb DIR] [--aloud on|off] [--script FILE] [--run COMMAND ... | --session COMMAND ...]")
 }
 
 proc number(text, low, high) {
@@ -75,6 +77,7 @@ proc read_options() {
     loop i < length(args) {
         alloc a := args[i]
         i += 1
+        if a == "--login" { opt.login := true continue }
         if a == "--window" or a == "--screen" {
             opt.kind := a[2:]
             continue
@@ -401,6 +404,12 @@ proc main() {
     input.setup()
     alloc listener := listen()
     tcp_nonblocking(listener, true)
+    alloc seat := none
+    alloc ticket := 0
+    if opt.login {
+        seat := login.Link(login.address())
+        seat.send({"do": "screen"})
+    }
     alloc secret := make_secret()
     output.setup(opt.kind)
     if opt.script != false {
@@ -431,11 +440,25 @@ proc main() {
             wait := session.again > now ? session.again - now : 0
         }
         alloc reads := [listener] + output.handles()
+        if seat != none { append(reads, seat.h) }
         for p in peers.all() {
             append(reads, p.fd)
         }
         alloc [readable, writable] := tcp_poll(reads, peers.waiting(), wait)
+        # Before reading the next key. Do not depend on the shell being
+        # responsive or even running. It will find the lock on its next turn.
+        if seat != none and seat.h in readable {
+            loop true {
+                alloc m := seat.heard(0)
+                if m == none { break }
+                if has_key(m, "lock") {
+                    ticket := m.lock
+                    requests.sleeping(ticket != 0)
+                }
+            }
+        }
         for fd in readable {
+            if seat != none and fd == seat.h { continue }
             if fd == listener {
                 let_in(listener)
             } elif output.has(fd) {
@@ -475,13 +498,18 @@ proc main() {
                 break
             }
         }
-        if time_ms() - drawn >= FRAME {
+        if ticket != 0 or time_ms() - drawn >= FRAME {
             input.drag_now()
             if screen.changed() {
                 alloc [picture, parts] := zoom.show(windows.compose())
                 output.present(picture, parts)
                 drawn := time_ms()
             }
+        }
+        # Wait until the old picture has actually been covered.
+        if ticket != 0 and windows.locked() {
+            seat.send({"do": "locked", ticket: ticket})
+            ticket := 0
         }
         input.tidy()
         windows.publish()
@@ -494,6 +522,7 @@ proc main() {
     for p in peers.all() {
         tcp_close(p.fd)
     }
+    if seat != none { seat.close() }
     # In this order: once nobody answers there, the next server takes the name
     # for itself, and then the file is no longer ours to remove.
     file_remove(f"{SOCKETS}/X{opt.display}")

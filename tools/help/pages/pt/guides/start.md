@@ -1,4 +1,4 @@
-<!-- Translated from English page 819b29d5. -->
+<!-- Translated from English page 26e62cf3. -->
 
 # Primeiros passos
 
@@ -20,6 +20,7 @@ Digite parte de um nome, ou o que quer fazer, como “foto” ou “filme”, e 
 - [A rede](network.md): como entrar nela, e quem pode chamar
 - [Pessoas e senhas](people.md): várias pessoas num só computador
 - [O terminal](terminal.md): digitar comandos, desde o começo
+- [Agendar tarefas únicas ou recorrentes](times.md)
 - [Escrever programas](programming.md): em OMG, neste computador
 - [O que está onde](system.md): as pastas do sistema, os serviços, os registros
 - [Instalar](install.md): o OMG OS num disco próprio
@@ -36,8 +37,13 @@ Digite parte de um nome, ou o que quer fazer, como “foto” ou “filme”, e 
 
 ## Sair
 
-O botão embaixo do menu de programas encerra a sessão, bloqueia a tela, reinicia o computador ou o desliga.
-Antes, todas as janelas são fechadas, e você é consultado sobre as que têm algo a dizer.
+O botão embaixo do menu de programas oferece “Bloquear” e, se o [serviço de
+energia](../commands/omg-power.md) estiver funcionando, “Suspender”. Nos dois casos as
+janelas ficam abertas. Se você tem uma senha, precisará dela de novo quando o computador
+acordar.
+
+Ao encerrar a sessão, reiniciar ou desligar o computador, primeiro é pedido que todas as
+janelas se fechem. Se alguma precisar de confirmação, ela perguntará.
 
 ## Esta ajuda
 

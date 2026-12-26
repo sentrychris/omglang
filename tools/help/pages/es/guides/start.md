@@ -1,4 +1,4 @@
-<!-- Translated from English page 819b29d5. -->
+<!-- Translated from English page 26e62cf3. -->
 
 # Primeros pasos
 
@@ -21,6 +21,7 @@ lo abre. Escriba parte de un nombre, o lo que quiere hacer, como «foto» o «pe
 - [La red](network.md): cómo entrar en ella y quién puede llamar
 - [Personas y contraseñas](people.md): varias personas en un ordenador
 - [El terminal](terminal.md): escribir órdenes, desde el principio
+- [Programar tareas únicas o periódicas](times.md)
 - [Escribir programas](programming.md): en OMG, en este ordenador
 - [Qué hay y dónde](system.md): las carpetas del sistema, los servicios, los registros
 - [Instalar](install.md): OMG OS en un disco propio
@@ -37,8 +38,12 @@ lo abre. Escriba parte de un nombre, o lo que quiere hacer, como «foto» o «pe
 
 ## Terminar
 
-El botón de abajo del lanzador cierra la sesión, bloquea la pantalla, reinicia el ordenador o lo
-apaga. Antes se cierran todas las ventanas, y se le pregunta por las que tengan algo que decir.
+El botón de abajo del lanzador ofrece «Bloquear» y, si funciona el [servicio de
+energía](../commands/omg-power.md), «Suspender». Las dos opciones dejan abiertas las
+ventanas. Si tiene contraseña, tendrá que escribirla al reactivar el ordenador.
+
+Al cerrar la sesión, reiniciar o apagar el ordenador, se pide primero a todas las
+ventanas que se cierren. Se le preguntará si alguna necesita su confirmación.
 
 ## Esta ayuda
 

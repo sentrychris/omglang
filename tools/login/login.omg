@@ -30,6 +30,7 @@ import "../lang/say.omg" as lang
 import "../lib/theirs.omg" as theirs
 import "../lib/users.omg" as users
 import "../os/firmware/menu.omg" as firmware
+import "../power/client.omg" as power
 import "../lib/shortage.omg" as shortage
 import "../unix/lib/proc.omg" as processes
 import "asroot.omg" as asroot
@@ -57,6 +58,8 @@ alloc st := {
     who: none,                        # the person whose session it is; none for the login screen
     server: none, program: none,      # processes
     listener: false, path: "", clients: [],
+    power: none, screen: none,        # connections to the power service and the window server
+    server_pid: 0, sleep: 0, waiting: false,   # who can confirm the lock, and for which sleep
     wrong: 0, until: 0,               # passwords in a row that did not fit, and when the next may come
     chosen: none,                     # who has just logged in
     was_aloud: false, aloud: none,    # was the login screen read aloud at first, and have they changed that
@@ -78,7 +81,7 @@ proc start(p, more, command, dir, env, rank) {
     if not st.same { how.user := {uid: p.uid, gid: p.gid, groups: more} }
     alloc made := process_start(command, how)
     shortage.rank(made.pid, rank)
-    return made.process
+    return made
 }
 
 proc own(p, paths) {
@@ -243,7 +246,10 @@ proc open_server(p, env) {
     alloc aloud := st.who == none or st.aloud == none ? [] : ["--aloud", st.aloud ? "on" : "off"]
     st.aloud := none
     try {
-        st.server := start(p, more, [st.bin + "/omg-desktop", "--screen", "--display", f"{st.display}", *aloud], "/", env, shortage.SERVER)
+        alloc seat_options := st.who == none ? [] : ["--login"]
+        alloc server := start(p, more, [st.bin + "/omg-desktop", "--screen", "--display", f"{st.display}", *aloud, *seat_options], "/", env, shortage.SERVER)
+        st.server := server.process
+        st.server_pid := server.pid
     } except e {
         say(f"the window server cannot be started: {e}")
         return none
@@ -334,7 +340,7 @@ proc seat(p, groups, command, home, env) {
             crash := none
             since := time_ms()
             try {
-                st.program := start(p, groups, command, home, env, shortage.PART)
+                st.program := start(p, groups, command, home, env, shortage.PART).process
                 env.OMG_SESSION := "again"
             } except e {
                 say(f"{command[0]} cannot be started: {e}")
@@ -396,6 +402,8 @@ proc session(p) {
     remember_look(p)
     listen(p)
     alloc env := environment(p, st.root + p.home, runtime_dir(p))
+    env.OMG_POWER := st.root + "/run/power"
+    st.power := power.Feed(env.OMG_POWER, true)
     add_sound(env)
     say(f"{p.name} has logged in")
     alloc well := seat(p, groups, [st.bin + "/omg-shell"], st.root + p.home, env)
@@ -506,6 +514,39 @@ proc close_folders(p) {
     return none
 }
 
+# --- sleep --------------------------------------------------------------------------------
+
+# The window server runs as the user. Root never reads the user's XAUTHORITY
+# file. Only the server we just started can confirm that the screen is locked.
+# A ticket keeps a late reply to a cancelled sleep from counting for another.
+proc tell_server() {
+    if st.screen == none { return none }
+    alloc b := string_bytes(json.stringify({lock: st.waiting ? st.sleep : 0}) + "\n")
+    try {
+        if tcp_write(st.screen.h, b) == length(b) { return none }
+    } except { }
+    st.screen.open := false
+    st.screen := none
+    return none
+}
+
+proc power_event(m) {
+    if has_key(m, "sleep") and m.sleep == "soon" {
+        if users.kept(st.root, st.who.name) == "" {
+            st.power.send({ready: true})
+        } else {
+            st.sleep += 1
+            st.waiting := true
+            tell_server()
+        }
+    }
+    if has_key(m, "awake") and m.awake and st.waiting {
+        st.waiting := false
+        tell_server()
+    }
+    return none
+}
+
 # --- requests -----------------------------------------------------------------------------
 
 # A socket that only `p` can open, so whoever is there is `p`.
@@ -521,6 +562,10 @@ proc listen(p) {
 }
 
 proc hang_up() {
+    if st.power != none { st.power.close() }
+    st.power := none
+    st.waiting := false
+    st.screen := none
     for c in st.clients { drop(c) }
     st.clients := []
     if st.listener != false { tcp_close(st.listener) }
@@ -647,6 +692,23 @@ proc greeter_wants(r, what) {
 
 # From somebody who has logged in.
 proc person_wants(c, r, what) {
+    if what == "screen" {
+        alloc who := tcp_peer_user(c.h)
+        if who == none or who.pid != st.server_pid { return no("not the window server") }
+        st.screen := c
+        if st.waiting { tell_server() }
+        return {ok: true}
+    }
+    if what == "locked" {
+        if st.screen == none or st.screen.h != c.h or not st.waiting or not has_key(r, "ticket") or r.ticket != st.sleep {
+            return no("not waiting for that screen")
+        }
+        return {ok: st.power.send({ready: true})}
+    }
+    if what == "sleep" {
+        if st.screen == none or st.waiting or not st.power.send({"do": "sleep"}) { return no("Sleep is unavailable") }
+        return {ok: true}
+    }
     alloc db := users.read(st.root)
     alloc name := st.who.name
     if what == "me" {
@@ -826,6 +888,7 @@ proc answer(c, r) {
 }
 
 proc drop(c) {
+    if st.screen != none and c.h == st.screen.h { st.screen := none }
     if c.work != none {
         c.work.end()
         # it is told to end, and the system wants to be asked how it did
@@ -877,7 +940,13 @@ proc serve(ms) {
     for c4 in st.clients {
         if c4.work != none and ms > QUICK { ms := QUICK }
     }
-    alloc ready := tcp_poll([h for h in [st.listener] if h != false] + [c.h for c in st.clients if c.work == none or not c.work.full()], [], ms)[0]
+    alloc extra := []
+    if st.power != none {
+        st.power.turn(power_event)
+        if st.power.h == none and st.waiting { power_event({awake: true}) }
+        extra := st.power.handles()
+    }
+    alloc ready := tcp_poll(extra + [h for h in [st.listener] if h != false] + [c.h for c in st.clients if c.work == none or not c.work.full()], [], ms)[0]
     for h in ready {
         if h == st.listener {
             try {

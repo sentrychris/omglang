@@ -1,4 +1,4 @@
-<!-- Translated from English page 819b29d5. -->
+<!-- Translated from English page 26e62cf3. -->
 
 # Erste Schritte
 
@@ -22,6 +22,7 @@ auch. Tippen Sie einen Teil eines Namens oder was Sie tun möchten, etwa „Foto
 - [Das Netzwerk](network.md): wie man hineinkommt und wer anrufen darf
 - [Benutzer und Passwörter](people.md): mehrere Menschen an einem Computer
 - [Das Terminal](terminal.md): Befehle tippen, von Anfang an
+- [Einmalige und wiederkehrende Aufgaben planen](times.md)
 - [Programme schreiben](programming.md): in OMG, auf diesem Computer
 - [Was wo ist](system.md): die Ordner des Systems, Dienste, Protokolle
 - [Installieren](install.md): OMG OS auf einer eigenen Platte
@@ -39,9 +40,13 @@ auch. Tippen Sie einen Teil eines Namens oder was Sie tun möchten, etwa „Foto
 
 ## Aufhören
 
-Mit dem Knopf unten im Starter melden Sie sich ab, sperren den Bildschirm, starten den
-Computer neu oder schalten ihn aus. Vorher werden alle Fenster geschlossen, und Sie werden
-gefragt, wenn eines noch etwas zu sagen hat.
+Der Knopf unten im Starter bietet „Sperren“ an und, wenn der
+[Energiedienst](../commands/omg-power.md) läuft, auch „Energiesparen“. In beiden Fällen
+bleiben Ihre Fenster offen. Wenn Sie ein Passwort haben, brauchen Sie es nach dem
+Aufwachen wieder.
+
+Wenn Sie sich abmelden, den Computer neu starten oder ausschalten, werden zuerst alle
+Fenster gebeten, sich zu schließen. Wer noch eine Frage hat, meldet sich.
 
 ## Diese Hilfe
 

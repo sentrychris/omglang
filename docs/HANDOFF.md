@@ -79,6 +79,9 @@ that comes out in QEMU.
   `os-system`, `os-install`, `os-unix`, `os-self`) need `qemu-system-x86`,
   `ovmf`, `dosfstools`, `mtools`, `fdisk` and `cryptsetup-bin`; what is
   missing is skipped, unless `OMG_OS_REQUIRE_QEMU=1`. Run them alone.
+- `tests/run.sh login desktop-shell` exercises the [desktop](handoff/desktop-and-commands.md)
+  with a stand-in for the power service and with battery readings from
+  files. Sleep and wake on a real notebook still need to be tried.
 - `OMG_NATIVE=/path/to/omg` lets the suites use another compiler. The
   suites for OMG OS use `bin/` of the tree they are in.
 - CI runs on pull requests: about 15 minutes for Linux and OMG OS, 25 for Windows;

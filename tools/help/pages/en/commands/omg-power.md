@@ -5,6 +5,9 @@ Tells how the battery, the cable and the lid are, and has the computer rest.
     omg-power
     admin omg-power sleep
 
+You can also choose "Sleep" beside "Switch off" in the launcher. If you have a
+password, the screen locks before the computer rests.
+
 While the computer rests, nothing runs, and it needs very little power. A key, the power
 button or the lid wakes it up, and everything goes on as it was.
 

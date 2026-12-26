@@ -1,4 +1,4 @@
-<!-- Translated from English page 819b29d5. -->
+<!-- Translated from English page 26e62cf3. -->
 
 # Primi passi
 
@@ -20,6 +20,7 @@ Digiti una parte di un nome, o ciò che vuole fare, come «foto» o «film», e 
 - [La rete](network.md): come entrarci, e chi può chiamare
 - [Persone e password](people.md): più persone su un solo computer
 - [Il terminale](terminal.md): digitare comandi, dall’inizio
+- [Pianificare attività singole o ricorrenti](times.md)
 - [Scrivere programmi](programming.md): in OMG, su questo computer
 - [Che cosa sta dove](system.md): le cartelle del sistema, i servizi, i registri
 - [Installare](install.md): OMG OS su un disco tutto suo
@@ -36,8 +37,13 @@ Digiti una parte di un nome, o ciò che vuole fare, come «foto» o «film», e 
 
 ## Finire
 
-Il pulsante in fondo al menu dei programmi termina la sessione, blocca lo schermo, riavvia il computer o
-lo spegne. Prima si chiudono tutte le finestre, e se una ha qualcosa da dire le viene chiesto.
+Il pulsante in fondo al menu dei programmi offre «Blocca» e, se è attivo il [servizio di
+gestione dell’energia](../commands/omg-power.md), «Sospendi». In entrambi i casi le
+finestre restano aperte. Se ha una password, dovrà inserirla di nuovo al risveglio del
+computer.
+
+Quando termina la sessione, riavvia o spegne il computer, prima si chiede a tutte le
+finestre di chiudersi. Se serve una conferma, le verrà chiesta.
 
 ## Questo aiuto
 
