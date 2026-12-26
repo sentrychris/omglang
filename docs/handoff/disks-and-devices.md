@@ -93,6 +93,10 @@ Nobody but the owner of a stick writes to it, and it is not a release: both were
   Phones without Android's additions take a file only as a whole, when it is closed, so an
   original may go only after `close` has said yes. A folder with something in it that the device
   does not describe is not empty.
+- On unplug, the kernel can drop a FUSE mount between the watcher's read of
+  `/proc/mounts` and `umount`. After a failed unmount, look again for a folder
+  of **any** user before taking the empty directory away. The `folders` suite
+  forces this order of events. `OS_BOOT=phones tests/run.sh os-boot` tries it in QEMU.
 - Printers say no with HTTP 200, and scanners with 409, which means busy or no paper: ask for the
   state. One cable has a few lanes, and nobody can hang up on it (`tools/print/usb/lane.omg`).
 
