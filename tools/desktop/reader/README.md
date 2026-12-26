@@ -25,6 +25,10 @@ all of it at once. It never reads out a password.
 | Ctrl+Alt + End | The messages in it, and how far something is |
 | Ctrl+Alt + Page Up, Page Down | Faster, slower |
 
+A dialog is read when it opens, and so is a page of a window that has several
+one after the other, such as the installer: its name, and what stands above
+the thing that has the keyboard.
+
 In the terminal it reads what programs write, and Ctrl+Shift+M goes
 through what was written before. In the [browser](../../../docs/11-browser.md)
 it knows the names of links, buttons and fields as pages give them
