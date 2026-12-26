@@ -11,7 +11,7 @@ bin/omg --build tools/apps/films/films.omg omg-films
 ```
 
 - **Pictures** in H.264, which is what cameras, phones and most files have, and in
-  VP8 and VP9, as films from the web, in the colours the film names, turned as the
+  VP8, VP9 and AV1, as films from the web, in the colours the film names, turned as the
   phone was held, in any size of the window.
 - **Sound** in AAC, AC-3 and E-AC-3 (Dolby Digital), MP3, Opus, Vorbis, FLAC, Apple
   Lossless or not packed at all. More than two channels are mixed to two.
@@ -107,9 +107,10 @@ that costs nothing.
 
 ## What is not there
 
-- H.265, which newer cameras and phones write, and AV1. The player says so and
+- H.265, which newer cameras and phones write. The player says so and
   plays the sound.
-- VP9 with 10 bits a sample (HDR).
+- VP9 with 10 bits a sample. AV1 with 10 bits plays, but HDR films look grey.
+- AV1 at full speed when it is large: see [how fast it is](../../../docs/10-video.md#how-fast-it-is).
 - DTS, which some films from discs have for sound; the upper half of HE-AAC.
 - Subtitles that are pictures (those of DVD and Blu-ray); the movements and shapes
   that SubStation can draw.

@@ -9,14 +9,14 @@ State of 26 December 2026. The guides say how things work: [films](../10-video.m
 
 | Part | Where | Suite |
 | ---- | ----- | ----- |
-| Films: H.264, VP8, VP9 (8 bits); MP4, MOV, MKV, WebM; subtitles | `tools/video/`, `tools/apps/films/` | `video`, `films` |
+| Films: H.264, VP8, VP9 (8 bits), AV1; MP4, MOV, MKV, WebM; subtitles | `tools/video/`, `tools/apps/films/` | `video`, `films` |
 | Sound of films and songs: AAC-LC, AC-3, E-AC-3, MP3, Opus, Vorbis, FLAC, Apple Lossless, WAV, AIFF | `tools/audio/`, `tools/video/aac.omg` | `audio` |
 | Music player | `tools/apps/music/` | `music` |
 | Sound server | `tools/desktop/sound/` | `sound` |
 | PNG, JPEG, GIF, WebP; a large JPEG at an eighth of its size (`jpeg.eighth`) | `tools/draw/image.omg` and beside it | `draw`, `pictures` |
 | Fonts: TrueType, CFF, sliding weights, WOFF, WOFF2 | `tools/draw/font.omg`, `cff.omg`, `slide.omg`, `woff.omg` | `draw`, `archives` |
 
-The film player and VP8 and VP9 came last, in the commits just before this page. Everything
+The film player and VP8 and VP9 came last, in the commits just before this page, and AV1 after it. Everything
 passed on Linux x86-64, and `os-system` plays a song and a film in OMG OS in QEMU.
 
 ## What is not on main
@@ -28,7 +28,6 @@ passed on Linux x86-64, and `os-system` plays a song and a film in OMG OS in QEM
 - **Sound over USB**, several sound cards and volumes that are remembered: with the kernel's
   pull requests.
 - **`@font-face` in the browser**: with the browser's.
-- **AV1.** See below.
 - **H.265 (films) and HEIC (photos of newer phones).** Written, tested, and held back on
   purpose: patents on H.265 are licensed actively, so whether it comes with OMG OS, and how, is
   the owner's decision, which was open when this was written. The choices were: a program of its
@@ -45,10 +44,18 @@ passed on Linux x86-64, and `os-system` plays a song and a film in OMG OS in QEM
 
 ## AV1
 
-A decoder in plain OMG, written from the standard of the Alliance for Open Media, was close to its
-end when work stopped. If `tools/video/av1.omg` is here, it came in with its tests and its guide,
-and [Films](../10-video.md) says what it can do. If it is not, look at the last commits of the
-branch `claude/project-thread-j4261a`, where it waits by itself, and see their messages.
+[The guide](../10-video.md#decoding-av1) says what it can do. 120 films of three encoders are the same as from dav1d.
+What it lacks, most useful first:
+
+1. **Speed.** 1280x720 takes 27 to 41 ms a picture on one processor. A picture that no other one needs could be left
+   out when it is late (`refresh_frame_flags` 0 in all heads of a packet; `droppable` in `decoder.omg` says no today).
+   Then several processors, as `team.omg` does for H.264.
+2. **Films made at random**, which found nearly all mistakes in the other decoders. The parts that no film
+   went through are listed in [tests/video/README.md](../../tests/video/README.md#av1).
+3. **The light of HDR films**, which look grey now; the same is needed for VP9 with 10 bits.
+4. **AVIF photos**: a picture of AV1 in a box like that of HEIC.
+5. The licence of the makers' patents asks that its text lies beside the program
+   ([Patents](../10-video.md#patents)). Whether OMG does that is for its owner to decide.
 
 ## Traps
 
@@ -101,7 +108,7 @@ for the line `Cpus_allowed_list` in `/proc/self/status`, which the kernel does n
 
 ## What comes next, most useful first
 
-1. AV1, and AVIF photos with it, if it is not there yet; the decision about H.265.
+1. The decision about H.265; what AV1 lacks.
 2. The film player in the languages of the desktop, with help.
 3. VP9 with 10 bits (films in HDR), VP8 and VP9 on several processors.
 4. The upper half of HE-AAC: such files play, but dull. DTS. Chapters. Subtitles that are pictures.

@@ -5,11 +5,16 @@
 # Decodes films in AV1, which came after VP9 and is made to be free for all.
 #
 #     import "av1.omg" as av1
-#     alloc s := av1.Stream()
+#     alloc make := av1.Stream           # not av1.Stream() on one line, see decoder.omg
+#     alloc s := make()
 #     s.set_config(track.config)         # the box av1C of an MP4 file, the same in Matroska; may be left out
 #     alloc pic := s.decode(packet)      # false: nothing to be shown came of it
-#     ... pic.y, pic.u, pic.v, pic.look
-#     s.release(pic)                     # once for each time that it was given
+#     s.close()                          # when the film is over
+#
+# A picture is there until the next packet is decoded. Its samples have two bytes each, whatever the film has, the
+# lower one first: that of column x in row y of pic.planes[i] is at y * pic.lines[i] + 2 * x. It is pic.up_w samples
+# wide and pic.h high, planes 1 and 2 as s.info() says ({bits, mono, ssx, ssy, ...}), and should be shown as large as
+# pic.show_w x pic.show_h. av1film.omg makes of it what a player wants to have.
 #
 # "AV1 Bitstream & Decoding Process Specification" describes the format, and the names in
 # its text are given here where a proc does what one of its sections says. The samples are
@@ -33,7 +38,8 @@ import "av1smooth.omg" as smoother
 import "av1move.omg" as mover
 import "av1grain.omg" as grainer
 
-alloc LARGEST := 1 << 26       # pixels that a film may have; a Stream can be told another number, `largest`
+alloc LARGEST := 1 << 26       # pixels that a picture may have; a Stream can be told another number, `largest`
+alloc largest := LARGEST
 
 proc fail(what) { raise(f"av1: {what}") }
 
@@ -944,8 +950,9 @@ proc read_head(temporal, spatial) {      # uncompressed_header
     if h.kind != 3 and not afresh { h.refresh := plain(8) }
     if (not h.intra or h.refresh != 255) and h.robust and film.ordered {
         for i in 0..8 {
+            # Another picture than the film counts on is none: whatever is guessed from it fails.
             alloc hint := plain(film.hint_bits)
-            if slots[i] == false or slots[i].hint != hint { slots[i] := grey_slot(hint) }
+            if slots[i] != false { if slots[i].hint != hint { slots[i] := false } }
         }
     }
     if h.intra {
@@ -977,12 +984,17 @@ proc read_head(temporal, spatial) {      # uncompressed_header
             }
         }
         if not found { read_size(h) }
+        for r in h.refs {
+            alloc s := slots[r]
+            if s.bits != BITS or s.ssx != SSX or s.ssy != SSY or s.mono != film.mono { fail("a picture that it needs has other samples") }
+            if h.w * 2 < s.up_w or h.h * 2 < s.h or h.w > s.up_w * 16 or h.h > s.h * 16 { fail("a picture that it needs has another size") }
+        }
         h.precise := not h.whole and plain(1) == 1
         h.interp := plain(1) == 1 ? 4 : plain(2)
         h.motions := plain(1) == 1
         h.ref_mvs := not h.robust and film.ref_mvs and plain(1) == 1
     }
-    if h.up_w * h.h > LARGEST { fail(f"a picture of {h.up_w} x {h.h}") }
+    if h.up_w * h.h > largest { fail(f"there is no room for a picture of {h.up_w} x {h.h}") }
     h.learned := not film.reduced and not h.frozen and plain(1) == 0       # the chances at its end are kept
     alloc before := false
     if h.primary != 7 {
@@ -1915,7 +1927,9 @@ proc tx_for_colours() {                     # get_tx_size
     alloc t := HIGH[bsize] - SSY
     if w > 3 { w := 3 } elif w < 0 { w := 0 }
     if t > 3 { t := 3 } elif t < 0 { t := 0 }
-    return TSIZE[w][t]
+    alloc size := int(TSIZE[w][t])
+    if size < 0 { fail("a damaged picture") }       # 4:2:2 has no colours for such a block
+    return size
 }
 proc tx_tree(h, x, y, w, t) {               # transform_tree, all in units
     if x >= cols or y >= rows { return none }
@@ -3262,7 +3276,7 @@ proc guess_from(h, i, x, y, w, t, sx, sy, o) {      # predict_inter, with the ve
         if m != false {
             alloc from := slots[h.refs[ref - 1]]
             mover.warp(k, int(from.slot), i, int(from.lines[i]), (from.up_w + sx >> sx) - 1, (from.h + sy >> sy) - 1, m, x, y, w, t, sx, sy, BITS, not two)
-        } else { fetch(h, k, i, x, y, w, t, sx, sy, ref, vector_at(o + k * 4), int(info[o + 5]), not two) }
+        } else { fetch_for(h, k, i, x, y, w, t, sx, sy, ref, vector_at(o + k * 4), int(info[o + 5]), not two) }
     }
     alloc p := planes[i]
     alloc line := lines[i]
@@ -3287,7 +3301,7 @@ proc by_itself(h, i, x, y, w, t, sx, sy, o) {
     alloc from := slots[h.refs[ref - 1]]
     return mover.copied(int(from.slot), i, int(from.lines[i]), x + (right_of(v) * 2 >> sx + 4), y + (down_of(v) * 2 >> sy + 4), w, t, (from.up_w + sx >> sx) - 1, (from.h + sy >> sy) - 1, planes[i], y * lines[i] + x * 2, lines[i])
 }
-proc fetch(h, k, i, x, y, w, t, sx, sy, ref, v, between, only) {
+proc fetch_for(h, k, i, x, y, w, t, sx, sy, ref, v, between, only) {
     if copied {
         mover.fetch(k, pic_slot, i, lines[i], (cols * 4 + sx >> sx) - 1, (rows * 4 + sy >> sy) - 1, mover.start(x, right_of(v), sx, 16384), mover.start(y, down_of(v), sy, 16384), 1024, 1024, w, t, between, BITS, only)
         return none
@@ -3325,7 +3339,7 @@ proc overlap(h, i, w, t, sx, sy) {   # with what the vectors above and on the le
                 n += 1
                 alloc pw := least_of(w, step * 4 >> sx)
                 alloc pt := least_of(t >> 1, 32 >> sy)
-                fetch(h, 0, i, c * 4 >> sx, brow * 4 >> sy, pw, pt, sx, sy, int(info[o + 2]), vector_at(o), int(info[o + 5]), true)
+                fetch_for(h, 0, i, c * 4 >> sx, brow * 4 >> sy, pw, pt, sx, sy, int(info[o + 2]), vector_at(o), int(info[o + 5]), true)
                 mover.put_over(planes[i], (brow * 4 >> sy) * lines[i] + (c * 4 >> sx) * 2, lines[i], pw, pt, false, BITS)
             }
             c += step
@@ -3342,7 +3356,7 @@ proc overlap(h, i, w, t, sx, sy) {   # with what the vectors above and on the le
                 n += 1
                 alloc pw := least_of(w >> 1, 32 >> sx)
                 alloc pt := least_of(t, step * 4 >> sy)
-                fetch(h, 0, i, bcol * 4 >> sx, r * 4 >> sy, pw, pt, sx, sy, int(info[o + 2]), vector_at(o), int(info[o + 5]), true)
+                fetch_for(h, 0, i, bcol * 4 >> sx, r * 4 >> sy, pw, pt, sx, sy, int(info[o + 2]), vector_at(o), int(info[o + 5]), true)
                 mover.put_over(planes[i], (r * 4 >> sy) * lines[i] + (bcol * 4 >> sx) * 2, lines[i], pw, pt, true, BITS)
             }
             r += step
@@ -3402,7 +3416,6 @@ class Picture {
         self.ssx := SSX
         self.ssy := SSY
         self.mono := PLANES == 1
-        self.users := 0
     }
 }
 
@@ -3418,14 +3431,13 @@ proc copy_of(pic) {
 }
 class Shown { proc init() { self.planes := [] } }
 
-proc grey_slot(hint) { return false }
-
 class Stream {
-    alloc largest := LARGEST
     proc init() {
+        self.largest := LARGEST
         self.film := false
         self.slots := [false, false, false, false, false, false, false, false]
         self.kept_places := []              # of pictures that may still be needed
+        self.about := false
         self.head := false                  # of the picture whose tiles are still to come
         self.next := 0
         self.point := 0
@@ -3437,10 +3449,11 @@ class Stream {
         return none
     }
     # One packet: a picture to be shown, or false.
-    proc decode(p) { return self.read(bytes_of(p), 0, length(p)) }
+    proc decode(p) { return self.read(p, 0, length(p)) }
     proc read(p, from, to) {
         packet := p
         slots := self.slots
+        largest := int(self.largest)
         self.head := false                  # all of a picture comes in one packet
         self.tidy()
         alloc shown := false
@@ -3474,7 +3487,11 @@ class Stream {
             if size > to - o { fail("a damaged packet") }
             if type == 1 or type == 2 or not layered or self.point == 0 or self.point >> self.temporal & 1 == 1 and self.point >> self.spatial + 8 & 1 == 1 {
                 alloc got := self.unit(type, o, o + size)
-                if got != false { shown := got }
+                if got != false {
+                    shown := got
+                    self.about := {bits: BITS, mono: PLANES == 1, ssx: SSX, ssy: SSY, matrix: film.matrix, primaries: film.primaries,
+                        curve: film.curve, full: film.full}
+                }
             }
             o += size
         }
@@ -3555,9 +3572,10 @@ class Stream {
         pic.mvs := mvs
         pic.parts := h.parts and not h.part_map ? (old_parts == false ? bytes_repeat(0, cols * rows) : old_parts) : parts
         pic.chances := h.learned ? self.kept : self.chances
-        list_pop(self.kept_places)
         filtered(h)
+        list_pop(self.kept_places)
         append(self.kept_places, pic_slot)
+        working := []
         pic.slot := pic_slot
         pic.planes := [planes[0], planes[1], planes[2]]     # others may do what they want with these lists
         pic.lines := [lines[0], lines[1], lines[2]]
@@ -3567,6 +3585,8 @@ class Stream {
     # The places of pictures that nothing refers to any more are free for new ones. What was shown last is among them
     # until the next packet comes.
     proc tidy() {
+        for s in working { mover.give_back(s) }
+        working := []
         alloc kept := []
         for s in self.kept_places {
             alloc needed := self.head != false and s == pic_slot
@@ -3576,7 +3596,7 @@ class Stream {
         self.kept_places := kept
         return none
     }
-    proc release() {                        # the film is over
+    proc close() {                          # the film is over
         self.head := false
         self.slots := [false, false, false, false, false, false, false, false]
         self.tidy()
@@ -3592,12 +3612,14 @@ class Stream {
     proc show(i) {
         alloc pic := self.slots[i]
         if pic == false { fail("a picture that it needs is missing") }
+        if pic.bits != BITS or pic.ssx != SSX or pic.ssy != SSY or pic.mono != film.mono { fail("a picture that it needs has other samples") }
         if pic.kind == 0 { for j in 0..8 { self.slots[j] := pic } }
         return self.grained(pic)
     }
+    # What is to be known of the picture that was given last.
     proc info() {
-        alloc f := self.film
-        return {width: f.w, height: f.h, bits: f.bits, mono: f.mono, ssx: f.ssx, ssy: f.ssy}
+        if self.about == false { fail("no picture yet") }
+        return self.about
     }
 }
 proc bytes_slice_of(p) {
@@ -3605,7 +3627,12 @@ proc bytes_slice_of(p) {
     bytes_copy(p, 0, out, 0, length(p))
     return out
 }
-proc bytes_of(p) { return p }
+alloc working := []                         # places that the filters have taken: if one fails they are given back later
+proc another() {
+    alloc slot := mover.take()
+    append(working, slot)
+    return slot
+}
 # The four filters, one after the other. Those that need to know what was there before write to another place.
 proc filtered(h) {
     if h.edge[0] + h.edge[1] > 0 {
@@ -3615,7 +3642,7 @@ proc filtered(h) {
     alloc before := planes                  # what CDEF had to work with
     alloc spare := []                       # places to be given back
     if h.cdef {
-        alloc to := mover.take()
+        alloc to := another()
         alloc after := [mover.make(to, i, length(before[i])) for i in 0..3]
         for i in 0..PLANES { bytes_copy(before[i], 0, after[i], 0, length(before[i])) }
         smoother.rings(h, after, before, lines, PLANES, SSX, SSY, BITS, info, cdefs, cdef_line)
@@ -3626,11 +3653,11 @@ proc filtered(h) {
     if h.w != h.up_w {
         alloc wide := (int(h.up_w) + 7 >> 3) * 16
         alloc high := int(h.h) + 7 & ~7
-        alloc to := mover.take()
+        alloc to := another()
         alloc spread := made(to, wide, high)
         for i in 0..PLANES { widen(h, spread[i], planes[i], i, wide, high) }
         if h.cdef and h.restores {
-            alloc other := mover.take()
+            alloc other := another()
             alloc old := made(other, wide, high)
             for i in 0..PLANES { widen(h, old[i], before[i], i, wide, high) }
             before := old
@@ -3642,7 +3669,7 @@ proc filtered(h) {
         lines := [wide, wide >> SSX, wide >> SSX]
     }
     if h.restores {
-        alloc to := mover.take()
+        alloc to := another()
         alloc after := [mover.make(to, i, length(planes[i])) for i in 0..3]
         for i in 0..PLANES {
             alloc sx := i > 0 ? SSX : 0
