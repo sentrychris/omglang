@@ -274,7 +274,9 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/dev.omg`](kernel/dev.omg) | The names in `/dev`, and the simple devices |
 | [`tools/os/kernel/screen.omg`](kernel/screen.omg) | The screen as a file, and who has it: the console or a program |
 | [`tools/os/kernel/memfs.omg`](kernel/memfs.omg) | `/dev/shm`: files that are only in memory |
-| [`tools/os/kernel/fuse.omg`](kernel/fuse.omg) | `/dev/fuse`: volumes that a program looks after, and waiting for what it says |
+| [`tools/os/kernel/fuse.omg`](kernel/fuse.omg) | Volumes that a program looks after, and waiting for what it says |
+| [`tools/os/kernel/fuse_change.omg`](kernel/fuse_change.omg) | The same volumes: open files, names, permissions, and what is written |
+| [`tools/os/kernel/fuse_dev.omg`](kernel/fuse_dev.omg) | `/dev/fuse` itself: what the program reads there, and taking in its answers |
 | [`tools/os/kernel/events.omg`](kernel/events.omg) | The keyboard and the mouse as files |
 | [`tools/os/kernel/text.omg`](kernel/text.omg) | Files that the kernel writes when they are read, such as the size of the screen |
 | [`tools/os/kernel/efi.omg`](kernel/efi.omg) | The variables of a UEFI firmware as files in `/sys/firmware/efi/efivars`: calling the firmware from a running kernel, and what may be written there |
@@ -300,7 +302,8 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/segments.omg`](kernel/segments.omg) | Shared memory of the old kind: `shmget`, `shmat`, `shmdt`, `shmctl` |
 | [`tools/os/kernel/privileges.omg`](kernel/privileges.omg) | What a program may do beyond its user, and says about itself: capabilities (`capget`, `capset`) and `prctl` |
 | [`tools/os/kernel/pidfd.omg`](kernel/pidfd.omg) | Descriptors that stand for a program: `pidfd_open`, `pidfd_send_signal` |
-| [`tools/os/kernel/trace.omg`](kernel/trace.omg), [`ptrace.omg`](kernel/ptrace.omg) | Programs that look into others, as `gdb` and `strace` do: where a traced thread stops, who hears of it and how it goes on, and in the second file what the other one can ask for (`ptrace`, `process_vm_readv`), and who may |
+| [`tools/os/kernel/trace.omg`](kernel/trace.omg) | Programs that others look into, as `gdb` and `strace` do: where a traced thread stops, who hears of it and how it goes on |
+| [`tools/os/kernel/ptrace.omg`](kernel/ptrace.omg) | What those others can ask for: `ptrace`, `process_vm_readv`, and who may |
 | [`tools/os/kernel/sigio.omg`](kernel/sigio.omg) | A signal when a file has something to say: `O_ASYNC`, `F_SETOWN`, `F_SETSIG` |
 | [`tools/os/kernel/shares.omg`](kernel/shares.omg) | `setpriority`, `sched_setscheduler` and `sched_setaffinity` with their opposites: how much of the processor a program gets, and which cores |
 | [`tools/os/kernel/main.omg`](kernel/main.omg) | `kernel_main` initialization sequence, `isr_dispatch` (spurious-IRQ-safe PIC dispatch for IRQ 0/1/5/12), the task `sys/clockd`, which keeps the clock right, the chime at the start, and automated COM1 boot self-test |
