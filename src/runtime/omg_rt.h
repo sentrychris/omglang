@@ -1602,6 +1602,11 @@ static inline int omg_compare(Value a, Value b) {
     if (__builtin_expect(a.tag == OMG_INT && b.tag == OMG_INT, 1)) {
         return (a.v.i > b.v.i) - (a.v.i < b.v.i);
     }
+    if (a.tag == OMG_STR && b.tag == OMG_STR) {
+        /* Most differ at once; an empty one begins with its zero. */
+        int d = (unsigned char)a.v.s->data[0] - (unsigned char)b.v.s->data[0];
+        if (d != 0) return d < 0 ? -1 : 1;
+    }
     return omg_compare_slow(a, b);
 }
 
