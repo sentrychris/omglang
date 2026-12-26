@@ -114,7 +114,7 @@ The sound of 117 Game Boy games was compared with SameBoy's as well: 109 are
 close.
 
 The sound of the 209 Game Boy Advance games was compared with mGBA's, each half
-second on its own. Of the 156 that make a sound, 109 have a middle correlation
+second on its own. Of the 156 that make a sound, 113 have a middle correlation
 above 0.95. The ones below that we looked at played the same sounds at other
 moments. In a few games mGBA puts out other volumes where ours follows the
 description of the hardware.
