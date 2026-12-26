@@ -16,7 +16,7 @@ mouse button on the background.
 | Look (`look`) | Light or dark, the size of everything from 100 % to 300 % or what suits the screen, a colour or a picture for the background |
 | Keyboard (`keys`) | What is printed on the keys ([39 keyboards](../../desktop/README.md#keyboards)), and which programs the logo key starts together with another one |
 | Date and time (`time`) | 24 or 12 hours, and the time zone, by the name of a place |
-| Network (`network`) | How the computer is connected, and its address: given out by the network, or set by hand. Only on OMG OS |
+| Network (`network`) | How the computer is connected, and its address: given out by the network, or set by hand. With an adapter for them, also the [wireless networks](../../wifi/README.md). Only on OMG OS |
 | People (`people`) | Another name and password for yourself, who uses the computer, and who may change the system. Only where the [login service](../../login/) runs |
 | Encrypted disk (`disk`) | The [passwords](../../os/crypt/README.md) that open the disk when the computer starts: another one, one more, a recovery key. Only where the files are encrypted |
 | Updates (`updates`) | Which [two systems](../../os/update/README.md) are on the disk; install an update from a file, go back to the other one, restart. Only on OMG OS |
@@ -36,6 +36,12 @@ the same rules first. Then the page shows what the kernel says:
 that it is checking whether another computer has the address, that one
 has, or that all is well ([both files](../../os/README.md)).
 
+Wireless networks are another matter: a [service](../../wifi/README.md)
+knows them and their passwords, and it takes orders from whoever sits at
+the computer, without asking for a password of the system. The list is
+the same as in the bar
+([`wireless.omg`](../../desktop/wireless.omg)).
+
 The same goes for the last two pages before "This computer". `omg-update`
 and `omg-disk` do the work as root, with `--talk`, and check everything
 again; the window only asks. What is in an update and who has signed it
@@ -53,6 +59,7 @@ this for files whose names end in `.update`.
 | [`window.omg`](window.omg) | The pages, and what a change does |
 | [`colors.omg`](colors.omg) | Squares of colour to choose from |
 | [`../../desktop/sound/controls.omg`](../../desktop/sound/controls.omg) | The volumes, the same as in the bar |
+| [`../../desktop/wireless.omg`](../../desktop/wireless.omg) | The list of wireless networks, the same as in the bar |
 | [`network.omg`](network.omg) | Reads and writes the network's files, and knows which addresses can be right |
 | [`people.omg`](people.omg) | The page about people |
 | [`disk.omg`](disk.omg) | The page about the passwords of the disk |
