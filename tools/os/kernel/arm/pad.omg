@@ -1,0 +1,211 @@
+# tools/os/kernel/arm/pad.omg
+#
+# The handheld's buttons, its lid and its power key, as the records of
+# /dev/input/event0 with the codes that Linux has for them.
+#
+# A button is a pin that goes down to 0. The first change of one counts at
+# once and starts an interrupt; for the next hundredth of a second its contacts
+# may still bounce, so it is only looked at again after that.
+
+alloc PAD_SHAKES       := 8000            # microseconds
+alloc EV_SW            := 5
+
+alloc PAD_COUNT        := 19
+alloc PAD_PINS_A       := 0x1FFF          # PA0 to PA12
+alloc PAD_PINS_E       := 0x8F            # PE0 to PE3, PE7
+
+alloc pad_down         := 0               # a bit for each: as last told
+alloc pad_since        := 0               # for each: when that changed
+alloc pad_on           := 0
+
+# Pin 0 to 12 of A, then 0 to 3 of E. The letters on the RG35XXSP: A is on the
+# right, B at the bottom, X at the top, Y on the left.
+proc pad_code(i) {
+    if i == 0 { return 0x131 }                  # A
+    if i == 1 { return 0x130 }                  # B
+    if i == 2 { return 0x134 }                  # Y
+    if i == 3 { return 0x133 }                  # X
+    if i == 4 { return 0x13B }                  # start
+    if i == 5 { return 0x13A }                  # select
+    if i == 6 { return 0x220 }                  # up
+    if i == 7 { return 0x139 }                  # R2
+    if i == 8 { return 0x222 }                  # left
+    if i == 9 { return 0x223 }                  # right
+    if i == 10 { return 0x136 }                 # L1
+    if i == 11 { return 0x138 }                 # L2
+    if i == 12 { return 0x137 }                 # R1
+    if i == 13 { return 0x221 }                 # down
+    if i == 14 { return 115 }                   # louder
+    if i == 15 { return 114 }                   # softer
+    return 0x13C                                # menu
+}
+
+alloc PAD_LID          := 17
+
+proc pad_tell(i, down) {
+    ev_time := clock_unix_ms()
+    if i == PAD_LID {
+        ev_add(DEV_KEYBOARD, EV_SW, 0, down)
+    } else {
+        ev_add(DEV_KEYBOARD, EV_KEY, pad_code(i), down)
+    }
+    return ev_done(DEV_KEYBOARD)
+}
+
+# With interrupts off.
+proc pad_look() {
+    alloc a := pins_get(PIN_A) & PAD_PINS_A
+    alloc e := pins_get(PIN_E)
+    alloc now := ((a ^ PAD_PINS_A) | ((((e & 15) ^ 15) | (((__lsr(e, 7) & 1) ^ 1) << 4)) << 13))
+    alloc news := now ^ pad_down
+    alloc i := 0
+    loop news != 0 {
+        if (news & 1) != 0 and deadline_passed(__peek64(pad_since + i * 8)) {
+            __poke64(pad_since + i * 8, deadline_us(PAD_SHAKES))
+            pad_down := pad_down ^ (1 << i)
+            pad_tell(i, (pad_down >> i) & 1)
+        }
+        news := news >> 1
+        i += 1
+    }
+    return 0
+}
+
+proc pad_on_irq(irq) {
+    __poke32(pio_at + 0x214, PAD_PINS_A)
+    __poke32(pio_at + 0x294, PAD_PINS_E)
+    return pad_look()
+}
+
+# A hundredth of a second is over: what bounced is quiet now.
+proc pad_tick() {
+    if pad_on != 0 { pad_look() }
+    return 0
+}
+
+proc pad_init() {
+    if board != BOARD_H700 { return 0 }
+    pad_since := kcalloc(PAD_COUNT * 8)
+    if pad_since == 0 { return 0 }
+    alloc i := 0
+    loop i < 13 {
+        pin_use(PIN_A, i, 6)                    # a pin that can interrupt
+        i += 1
+    }
+    i := 0
+    loop i < 8 {
+        if (PAD_PINS_E >> i) & 1 { pin_use(PIN_E, i, 6) }
+        i += 1
+    }
+    alloc save := hal_irq_save()
+    pad_on := 1
+    # At both edges, looked at 24 million times a second by 64.
+    __poke32(pio_at + 0x200, 0x44444444)
+    __poke32(pio_at + 0x204, 0x00044444)
+    __poke32(pio_at + 0x218, 0x61)
+    __poke32(pio_at + 0x280, 0x40004444)
+    __poke32(pio_at + 0x298, 0x61)
+    __poke32(pio_at + 0x214, -1)
+    __poke32(pio_at + 0x294, -1)
+    gic_enable(83, pad_on_irq)
+    gic_enable(75, pad_on_irq)
+    __poke32(pio_at + 0x210, PAD_PINS_A)
+    __poke32(pio_at + 0x290, PAD_PINS_E)
+    pad_look()
+    hal_irq_restore(save)
+    return sched_spawn("sys/power", daemon_power)
+}
+
+# === The Power Key and the Battery ==========================================
+
+alloc AXP_KEY_DOWN     := 2               # in the second register of its news
+alloc AXP_KEY_UP       := 1
+
+proc power_key(down) {
+    alloc save := hal_irq_save()
+    ev_time := clock_unix_ms()
+    ev_add(DEV_KEYBOARD, EV_KEY, 116, down)
+    ev_done(DEV_KEYBOARD)
+    hal_irq_restore(save)
+    return 0
+}
+
+# The chip keeps in mind that its key was pressed, so asking it ten times a second
+# misses nothing.
+proc daemon_power() {
+    alloc round := 0
+    axp_write(0x41, 3)
+    axp_write(AXP_NEWS + 1, 0xFF)
+    heat_init()
+    loop 1 {
+        alloc news := axp_read(AXP_NEWS + 1)
+        if news > 0 {
+            axp_write(AXP_NEWS + 1, news)
+            if (news & AXP_KEY_DOWN) != 0 { power_key(1) }
+            if (news & AXP_KEY_UP) != 0 { power_key(0) }
+        }
+        codec_phones()
+        if __umod(round, 100) == 0 { battery_look() }
+        if __umod(round, 10) == 5 { heat_look() }
+        round += 1
+        sched_sleep(10)
+    }
+    return 0
+}
+
+# What Linux has in a directory of its own for each supply, and how warm and how
+# fast the processor is.
+proc text_write(t, path) {
+    if board != BOARD_H700 { return shared__text_write(t, path) }
+    if cstr_eq_omg(path, "/sys/class/power_supply/battery/capacity") != 0 {
+        if battery_percent < 0 { return 0 - ENOENT }
+        text_dec(t, battery_percent)
+        return text_char(t, 10)
+    }
+    if cstr_eq_omg(path, "/sys/class/power_supply/battery/status") != 0 {
+        if battery_percent < 0 { return 0 - ENOENT }
+        text_say(t, battery_charges ? "Charging" : battery_percent == 100 ? "Full" : "Discharging")
+        return text_char(t, 10)
+    }
+    if cstr_eq_omg(path, "/sys/class/thermal/thermal_zone0/temp") != 0 {
+        if heat_now < 0 { return 0 - ENOENT }
+        text_dec(t, heat_now)
+        return text_char(t, 10)
+    }
+    if cstr_eq_omg(path, "/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq") != 0 {
+        text_dec(t, arm_mhz * 1000)
+        return text_char(t, 10)
+    }
+    return shared__text_write(t, path)
+}
+
+# How bright the screen is, from 0 to 100: only to be written.
+alloc DEV_LIGHT        := 40
+alloc DEV_VOLUME       := 41              # and how loud the sound: the same
+
+proc dev_find(path) {
+    if board == BOARD_H700 and cstr_eq_omg(path, "/sys/class/backlight/panel/brightness") != 0 { return DEV_LIGHT }
+    if snd_card == SND_HDA and cstr_eq_omg(path, "/sys/class/sound/card0/volume") != 0 { return DEV_VOLUME }
+    return shared__dev_find(path)
+}
+
+proc dev_mode(dev) {
+    return dev == DEV_LIGHT or dev == DEV_VOLUME ? 0x8080 : shared__dev_mode(dev)
+}
+
+proc dev_write(p, d, ubuf, n) {
+    alloc dev := __peek64(d + FD_FILE)
+    if dev != DEV_LIGHT and dev != DEV_VOLUME { return shared__dev_write(p, d, ubuf, n) }
+    alloc buf := __peek64(p + P_BUF)
+    alloc count := min2(n, 8)
+    if copy_from_user(__peek64(p + P_AS), buf, ubuf, count) == 0 { return 0 - EFAULT }
+    alloc value := 0
+    alloc i := 0
+    loop i < count and __peek8(buf + i) >= 48 and __peek8(buf + i) <= 57 {
+        value := value * 10 + __peek8(buf + i) - 48
+        i += 1
+    }
+    if i == 0 or value > 100 { return 0 - EINVAL }
+    if dev == DEV_LIGHT { lcd_light(value) } else { codec_volume(value) }
+    return n
+}

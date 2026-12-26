@@ -1,0 +1,213 @@
+# tools/os/kernel/arm/codec.omg
+#
+# The handheld's sound: 44,100 times a second two samples of 16 bits, which the
+# chip's DMA engine takes from a ring in memory and gives to its converter.
+#
+# It takes the place of HD Audio. What a program writes waits in the ring that every
+# sound card has (../pcm.omg). From there it goes into the engine's own, a little ahead
+# of what is being played, whenever the engine has come to the end of a piece.
+
+alloc PCM_RATE         := 44_100
+alloc PCM_RING         := 8192            # 46 ms
+alloc CODEC_RING       := 16384
+alloc CODEC_AHEAD      := 6144            # so much of it is filled: 35 ms
+alloc CODEC_PIECE      := 1024            # an interrupt after each: 5.8 ms
+alloc CODEC_PIECES     := 16
+alloc DMA_IRQ          := 74
+
+alloc dma_at           := 0
+alloc codec_at         := 0
+alloc codec_card       := 0               # its record in pcm.omg
+alloc codec_ring       := 0
+alloc codec_plan       := 0               # what the engine does: 32 bytes for each piece, in a circle
+alloc codec_runs       := 0
+alloc codec_pos        := 0               # how far it had come, as last seen
+alloc codec_next       := 0               # where the next samples go
+alloc codec_have       := 0               # between them
+alloc codec_late       := 0               # how often a program was too slow
+alloc codec_quiet      := 0               # pieces of nothing since the last sound
+alloc codec_loud       := 80
+alloc codec_plugged    := -1
+
+proc codec_map() {
+    dma_at := vmm_map_device(0x03002000, 0x1000)
+    codec_at := vmm_map_device(0x05096000, 0x1000)
+    codec_ring := dma_alloc(CODEC_RING)
+    codec_plan := dma_alloc(CODEC_PIECES * 32)
+    return dma_at != 0 and codec_at != 0 and codec_ring != 0 and codec_plan != 0
+}
+
+proc codec_init() {
+    if board != BOARD_H700 or codec_map() == 0 { return 0 }
+    axp_sound_on()
+    ccu_open(0x70C, 0)
+    reg_change(ccu_at + 0x804, 0, 1)
+    __poke32(dma_at + 0x28, 4)
+    ccu_open(0xA5C, 0)
+    __poke32(ccu_at + 0x178, 0xC001288D)                # 90.3168 MHz are 2048 times 44,100: a fraction
+    ccu_pll(0x078, 0x01021501)
+    __poke32(ccu_at + 0xA54, 0)
+    __poke32(ccu_at + 0xA60, 0)
+    __poke32(ccu_at + 0xA50, 0x81000000)
+
+    __poke32(codec_at + 0x314, 0x00220000)              # left to the left, right to the right
+    __poke32(codec_at + 0x310, 0x2800)
+    __poke32(codec_at + 0x010, 0x01600001)
+    __poke32(codec_at + 0x010, 0x01600F00)
+    __poke32(codec_at + 0x000, 0x80000000)
+    __poke32(codec_at + 0x31C, 1)
+    codec_volume(codec_loud)
+
+    alloc i := 0
+    loop i < CODEC_PIECES {
+        alloc e := codec_plan + i * 32
+        __poke32(e, 0x03860481)
+        __poke32(e + 4, arm_bus(codec_ring + i * CODEC_PIECE))
+        __poke32(e + 8, 0x05096020)
+        __poke32(e + 12, CODEC_PIECE)
+        __poke32(e + 16, 8)
+        __poke32(e + 20, arm_bus(codec_plan + ((i + 1) & (CODEC_PIECES - 1)) * 32))
+        i += 1
+    }
+    cache_clean(codec_plan, CODEC_PIECES * 32)
+    pin_out(PIN_I, 5, 0)
+    pin_use(PIN_I, 3, PIN_IN)
+    gic_enable(DMA_IRQ, codec_on_irq)
+    codec_card := snd_add(SND_HDA, "codec", omg_cstr("Allwinner H700"))
+    if codec_card == 0 { return 0 }
+    hda_codec_id := 0x1F700000
+    snd_card := SND_HDA
+    codec_phones()
+    return 1
+}
+
+# 0 to 100. The converter's own steps are 1.5 dB each and its lower half is
+# nearly silent, so 1 begins at 40 of 100.
+proc codec_volume(percent) {
+    codec_loud := percent
+    alloc on := percent > 0 and codec_runs != 0
+    __poke32(codec_at + 0x310, (percent > 0 ? 0xE800 : 0xC000) | __udiv((40 + __udiv(percent * 6, 10)) * 31, 100))
+    __poke32(codec_at + 0x314, 0x00220C00)
+    pin_put(PIN_I, 5, on and codec_plugged <= 0)
+    return 0
+}
+
+# The speakers are off while headphones are plugged in. Ten times a second.
+proc codec_phones() {
+    if snd_card != SND_HDA { return 0 }
+    alloc now := (pins_get(PIN_I) >> 3) & 1
+    if now != codec_plugged {
+        codec_plugged := now
+        codec_volume(codec_loud)
+    }
+    return 0
+}
+
+# === The Ring ===============================================================
+
+proc codec_run() {
+    __memset(codec_ring, 0, CODEC_RING)
+    cache_clean(codec_ring, CODEC_RING)
+    codec_pos := 0
+    codec_have := 0
+    codec_quiet := 0
+    __poke32(codec_at + 0x010, 0x01600F01)              # forget what it still had
+    __poke32(codec_at + 0x010, 0x01600F11)
+    __poke32(dma_at + 0x10, 7)
+    reg_change(dma_at, 7, 2)
+    __poke32(dma_at + 0x108, arm_bus(codec_plan))
+    __poke32(dma_at + 0x100, 1)
+    codec_runs := 1
+    return codec_volume(codec_loud)
+}
+
+proc codec_halt() {
+    if codec_at == 0 { return 0 }
+    pin_put(PIN_I, 5, 0)
+    __poke32(codec_at + 0x010, 0x01600F00)
+    __poke32(dma_at + 0x100, 0)
+    __poke32(dma_at + 0x104, 0)
+    codec_runs := 0
+    codec_have := 0
+    return 0
+}
+
+# How far the engine has come. With interrupts off.
+proc codec_look() {
+    if codec_runs == 0 { return 0 }
+    alloc now := __peek32(dma_at + 0x110) - (arm_bus(codec_ring) & 0xFFFFFFFF)
+    if now == CODEC_RING { now := 0 }
+    if now < 0 or now > CODEC_RING { return 0 }           # between two pieces it says nothing
+    now := now & (-4)
+    alloc played := (now - codec_pos) & (CODEC_RING - 1)
+    codec_pos := now
+    pcm_heard(codec_card, played)
+    if codec_have > 0 {
+        codec_have -= played
+        if codec_have <= 0 {
+            codec_have := 0
+            codec_late += 1
+        }
+    }
+    return 0
+}
+
+# A piece has been played. It becomes silence, so that a program that is late
+# makes a gap and does not play an old sound again.
+proc codec_on_irq(irq) {
+    alloc why := __peek32(dma_at + 0x10)
+    __poke32(dma_at + 0x10, why)
+    if codec_runs == 0 { return 0 }
+    alloc before := codec_pos & (0 - CODEC_PIECE)
+    codec_look()
+    alloc now := codec_pos & (0 - CODEC_PIECE)
+    if codec_have == 0 { codec_quiet += 1 } else { codec_quiet := 0 }
+    loop before != now {
+        __memset(codec_ring + before, 0, CODEC_PIECE)
+        cache_clean(codec_ring + before, CODEC_PIECE)
+        before := (before + CODEC_PIECE) & (CODEC_RING - 1)
+    }
+    codec_feed()
+    if __peek64(codec_card + SC_STARTED) == 0 and codec_quiet > 32 { codec_halt() }
+    return 0
+}
+
+# Give the engine what programs have written, as far ahead as it should have it. With
+# interrupts off.
+proc codec_feed() {
+    if codec_have == 0 and __peek64(codec_card + SC_HAVE) > 0 {
+        # The engine reads a little ahead of what is heard.
+        codec_next := (codec_pos + 512) & (CODEC_RING - 1)
+        codec_have := 512
+    }
+    loop codec_have < CODEC_AHEAD {
+        alloc at := codec_next
+        alloc n := pcm_take(codec_card, codec_ring + at, min2(CODEC_AHEAD - codec_have, CODEC_RING - at), 0, codec_have)
+        if n <= 0 { return 0 }
+        cache_clean(codec_ring + at, n)
+        codec_next := (at + n) & (CODEC_RING - 1)
+        codec_have += n
+    }
+    return 0
+}
+
+# === What the Kernel Calls ==================================================
+
+# Every hundredth of a second, with interrupts off: begin when a program has written.
+proc hda_tick() {
+    if snd_card != SND_HDA { return 0 }
+    if __peek64(codec_card + SC_HAVE) == 0 { return 0 }
+    if codec_runs == 0 { codec_run() } else { codec_look() }
+    return codec_feed()
+}
+
+proc hda_silence() { return codec_halt() }
+
+proc hda_shutdown() {
+    if snd_card != SND_HDA { return 0 }
+    alloc save := hal_irq_save()
+    codec_halt()
+    snd_card := SND_NONE
+    hal_irq_restore(save)
+    return 0
+}

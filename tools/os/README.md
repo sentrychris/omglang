@@ -498,6 +498,12 @@ A core stays off when it does not start, or when its clock differs from the firs
 
 This is tested in QEMU with up to 16 cores, started by a BIOS, and with 4, started by UEFI. QEMU ran on a computer without hardware virtualisation, where its cores are threads of an emulator. **It has not been tried on a real machine**, where memory is shared between cores in ways that an emulator does not show in full.
 
+### 64-bit ARM
+
+The same kernel runs on 64-bit ARM, in QEMU's machine `virt` and on one real computer, the handheld [Anbernic RG35XXSP](../rg35xxsp/README.md#omg-oss-own-kernel-on-this-processor). `kernel/arm` holds what differs there: the start, interrupts and exceptions, page tables, the numbers of system calls, signal frames, and the drivers of the handheld (screen, sound, buttons, card, power). `kernel/arm/build.sh OUT` joins it with the shared files and writes them as C, which `clang` compiles. A proc or a constant in `kernel/arm` that has the name of a shared one takes its place, and only those listed in `replaced.txt`, each behind the file that it comes from, may do that.
+
+What it does not have there: starting from a disk or UEFI, the desktop, USB and network cards (programs can talk to each other over 127.0.0.1), debuggers (`ptrace`), copying from programs without the kernel's own look at their pages (`usercopy.omg`), and sleep. Its memory accesses are ordered as on x86-64, one by one, which costs time on ARM and was not measured by itself. It has run on the handheld for minutes at a time.
+
 ### Memory Protection
 
 The bootloader maps the first 4 GiB twice, onto itself and from `0x0000_4000_0000_0000` (`DIRECT_BASE`) on, all of it writable and executable, and starts the kernel at its address in the second map. `vmm_init` replaces both early in the boot:

@@ -1,0 +1,223 @@
+# tools/os/kernel/arm/cpu.omg
+#
+# The processor: a Cortex-A53, or any with the 64-bit instructions of ARMv8.0.
+
+# === The Kernel Lock ========================================================
+#
+# 0, or the number of the core that has it and 1 more. start.S gives it back at
+# the way out of an interrupt.
+#
+# Everything written before it is given back has to be seen by the next one that
+# takes it: x86-64 sees to that by itself, here xchg and the like do it.
+
+proc klock_mine() {
+    return core_self() + 1
+}
+
+proc klock_take() {
+    if arm_cmpxchg32_at(__sym("klock_word"), 0, klock_mine()) == 0 {
+        return 0
+    }
+    return klock_wait()
+}
+
+proc klock_have() {
+    if __peek32(__sym("klock_word")) != klock_mine() { klock_take() }
+    return 0
+}
+
+proc klock_drop() {
+    if __peek32(__sym("klock_word")) != klock_mine() {
+        kernel_panic("this core gave back the kernel lock without having it")
+    }
+    __asm0("dmb ish")
+    __poke32(__sym("klock_word"), 0)
+    return 0
+}
+
+proc klock_wait() {
+    if __peek32(__sym("klock_word")) == klock_mine() {
+        kernel_panic("this core waits for the kernel lock, and has it")
+    }
+    alloc t0 := __rdtsc()
+    loop 1 {
+        loop __peek32(__sym("klock_word")) != 0 { __pause() }
+        if arm_cmpxchg32_at(__sym("klock_word"), 0, klock_mine()) == 0 { break }
+    }
+    alloc me := core_here()
+    alloc t := __rdtsc() - t0
+    __poke64(me + CO_WAITS, __peek64(me + CO_WAITS) + 1)
+    __poke64(me + CO_WAITED, __peek64(me + CO_WAITED) + t)
+    if t > __peek64(me + CO_WAIT_MAX) { __poke64(me + CO_WAIT_MAX, t) }
+    return 0
+}
+
+proc arm_cmpxchg32_at(at, old, new) {
+    return __icall3(__sym("arm_cmpxchg32"), at, old, new)
+}
+
+proc cpu_cmpxchg32(at, old, new) {
+    return arm_cmpxchg32_at(at, old, new)
+}
+
+proc core_self() {
+    return __mrs("tpidr_el1")
+}
+
+# The addresses of who called whom begin at x29. Each pair looks as on x86-64.
+proc callers_say(bp) {
+    return shared__callers_say(bp != 0 ? bp : __icall0(__sym("arm_frame")))
+}
+
+# There are no registers for watchpoints: calls.omg has no ptrace.
+proc debug_load(row, debug) { return 0 }
+
+# === Registers That x86-64 Has ==============================================
+
+proc cpu_rdmsr(msr) { return 0 }
+proc cpu_wrmsr(msr, value) { return 0 }
+proc cpu_read_cr0() { return 0 }
+proc cpu_write_cr0(value) { return 0 }
+proc cpu_read_cr4() { return 0 }
+proc cpu_write_cr4(value) { return 0 }
+proc cpu_ltr(sel) { return 0 }
+proc cpu_clac() { return 0 }
+proc cpu_rdrand(dst) { return 0 }
+# Programs are told that there are registers for fractions and the instruction for CRC-32.
+proc cpu_cpuid_reg(leaf, sub, reg) { return leaf == 1 and reg == 3 ? 0x83 : 0 }
+proc cpu_has_nx() { return 1 }
+proc cpu_sum_code() { return 0 }
+proc cpu_ops_init() { return 0 }
+proc cpu_isr_init() { return 1 }
+proc cpu_isr_common() { return 0 }
+proc cpu_isr_patch(buf, at, n) { return 0 }
+proc cpu_user_guards() { return 0 }
+# Without it, uvm_copy looks each page up.
+proc usercopy_can(space) { return 0 }
+proc usercopy_was(frame, cr2) { return 0 }
+proc cpu_syscall_stub_init(core) { return 0 }
+proc syscall_init(core) { return 0 }
+proc gdt_init() { return 0 }
+proc tss_set_ist(core, ist, top) { return 0 }
+proc tss_set_rsp0(core, top) { return 0 }
+
+proc arm__cpuid(leaf, sub, to) {
+    __memset(to, 0, 16)
+    return 0
+}
+
+proc arm__lgdt(at) { return 0 }
+proc arm__lidt(at) { return 0 }
+proc arm__read_cr2() { return __mrs("far_el1") }
+
+# A task gives way: arm_trap sees that the kernel itself has asked.
+proc arm__yield() {
+    __asm0("svc #0")
+    return 0
+}
+
+# === Fractions ==============================================================
+#
+# 32 registers of 16 bytes and two of 4. The kernel never touches them itself.
+
+proc cpu_fpu_on() { return 0 }
+proc cpu_fpu_init() {
+    fpu_size := 528
+    return 0
+}
+proc cpu_fxsave(area) { return __icall1(__sym("arm_fpu_save"), area) }
+proc cpu_fxrstor(area) { return __icall1(__sym("arm_fpu_load"), area) }
+proc fpu_area_clear(area) {
+    __memset(area, 0, fpu_size)
+    return 0
+}
+
+# === What Else Runs There ===================================================
+
+# A program changes this register by itself, so it is looked at on the way in.
+proc sched_set_fs(at) {
+    __poke64(core_here() + CO_FS, at)
+    __msr("tpidr_el0", at)
+    return 0
+}
+
+proc arm_keep_thread() {
+    alloc at := __mrs("tpidr_el0")
+    alloc me := core_here()
+    if at != __peek64(me + CO_FS) {
+        __poke64(me + CO_FS, at)
+        __poke64(sched_slot_ptr(__peek64(me + CO_TASK)) + TASK_FS, at)
+    }
+    return 0
+}
+
+# The stack pointer has to be a multiple of 16.
+proc sched_make_frame(slot, top, entry_fn) {
+    alloc fr := top - 16 - IFRAME_SIZE
+    __memset(fr, 0, IFRAME_SIZE + 16)
+    __poke64(fr + IFRAME_X30, sched_task_exit)
+    __poke64(fr + IFRAME_RIP, entry_fn)
+    __poke64(fr + IFRAME_CS, SEL_KCODE)
+    __poke64(fr + IFRAME_RFLAGS, 0x202)
+    __poke64(fr + IFRAME_RSP, top - 16)
+    __poke64(slot + TASK_RSP, fr)
+    __poke64(slot + TASK_STACK, top)
+    __poke64(slot + TASK_CR3, virt_to_phys(vmm_kernel_pml4))
+    return 0
+}
+
+proc cpu_init() {
+    if cpu_vendor_str == 0 { cpu_vendor_str := kcalloc(16) }
+    if cpu_brand_str == 0 { cpu_brand_str := kcalloc(64) }
+    if cpu_vendor_str == 0 or cpu_brand_str == 0 { return 0 }
+    alloc part := __mrs("midr_el1")
+    cstr_copy_omg(cpu_vendor_str, (__lsr(part, 24) & 255) == 0x41 ? "ARM" : "unknown", 16)
+    alloc name := "64-bit ARM processor"
+    if (part & 0xFFF0) == 0xD030 { name := "Cortex-A53" }
+    if (part & 0xFFF0) == 0xD070 { name := "Cortex-A57" }
+    if (part & 0xFFF0) == 0xD080 { name := "Cortex-A72" }
+    cstr_copy_omg(cpu_brand_str, name, 64)
+    return 1
+}
+
+proc aes_init() { return 0 }
+
+# === What a Processor Guesses ===============================================
+
+# A program that takes the place of another one: x86-64 has the processor forget what it has
+# learnt from the last one here. These have nothing to be told.
+proc guess_other(core, task) { return 0 }
+
+# /sys/devices/system/cpu/vulnerabilities/..., as Linux has it for the kinds that cpu_init knows
+# (arch/arm64/kernel/proton-pack.c and cpufeature.c). Nothing is done against any of it.
+proc guess_text(t, name) {
+    alloc kind := __mrs("midr_el1") & 0xFFF0
+    alloc known := kind == 0xD030 or kind == 0xD070 or kind == 0xD080
+    if cstr_eq_omg(name, "l1tf") != 0 or cstr_eq_omg(name, "mds") != 0 { return text_line(t, "Not affected") }
+    if cstr_eq_omg(name, "meltdown") != 0 { return text_line(t, known ? "Not affected" : "Vulnerable") }
+    if cstr_eq_omg(name, "spectre_v1") != 0 { return text_line(t, "Vulnerable") }
+    if cstr_eq_omg(name, "spectre_v2") != 0 { return text_line(t, kind == 0xD030 ? "Not affected" : "Vulnerable") }
+    return 0 - ENOENT
+}
+
+# === The Clock of Programs ==================================================
+
+# The library that programs read it from (../vdso.omg) is x86-64 code, so they ask the kernel.
+proc vdso_show(space) { return 0 }
+proc vdso_zone() { return 0 }
+
+# === No Ports ===============================================================
+
+proc arm__inb(port) {
+    if port == COM1_PORT + 5 { return uart_room() != 0 ? 0x20 : 0 }
+    return 0xFF
+}
+proc arm__inw(port) { return 0xFFFF }
+proc arm__inl(port) { return 0xFFFFFFFF }
+proc arm__outb(port, value) {
+    if port == COM1_PORT { return uart_put(value) }
+    return 0
+}
+proc arm__outw(port, value) { return 0 }
+proc arm__outl(port, value) { return 0 }
+proc arm__io_wait() { return 0 }
