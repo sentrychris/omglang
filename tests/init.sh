@@ -77,6 +77,8 @@ assert_eq "what the last run left behind is gone, but not what a link leads to" 
     "$(cat "$IT/mine/file"; find "$R/tmp" -type f -o -type l)"
 assert_eq "the machine's file wins over the system's, key by key" "a red desktop, large" \
     "$(it_service "$R" log desktop | cut -c21-)"
+assert_eq "the directories of its own that a service names are there" "drwxr-x--- drwxr-x---" \
+    "$(ls -ld "$R/run/clock" "$R/var/lib/clock/deep" | cut -c1-10 | tr '\n' ' ' | sed 's/ $//')"
 assert_eq "a service waits until the one before it is ready" "there is a desktop" \
     "$(it_service "$R" log shell | cut -c21-)"
 assert_contains "a mistake in a file is explained" "typo.toml: there is no 'afetr' in a service" "$(it_service "$R")"
@@ -92,6 +94,7 @@ mkdir -p "$R/etc/services"
 echo 'run = ["/bin/sh", "-c", "echo oh no >&2; exit 7"]' > "$R/etc/services/crash.toml"
 printf '%s\n' '# do not lose this' 'run = ["sleep", "60"]' > "$R/etc/services/calm.toml"
 printf '%s\n' "run = [\"/bin/sh\", \"-c\", \"trap '' TERM; while :; do sleep 0.05; done\"]" 'stop_ms = 200' > "$R/etc/services/stubborn.toml"
+printf '%s\n' 'run = ["/bin/true"]' 'keeps = "/etc"' > "$R/etc/services/greedy.toml"
 printf '%s\n' 'run = ["/bin/nothing"]' 'restart = "never"' > "$R/etc/services/missing.toml"
 it_start "$R"
 tries=0
@@ -102,6 +105,7 @@ done
 assert_eq "after a crash it waits, longer each time" "200 400 800" \
     "$(sed -n 's/.*crash: ended with exit code 7, next try in \([0-9]*\) ms/\1/p' "$R.out" | head -3 | tr '\n' ' ' | sed 's/ $//')"
 assert_eq "a program that is not there has failed" failed "$(it_state "$R" missing)"
+assert_contains "a service gets no directory that is another one's" "greedy.toml: keeps is a directory below /var/lib" "$(it_service "$R")"
 before="$(it_state "$R" calm 5)"
 it_service "$R" restart calm > "$IT/said"
 assert_eq "restart gives a service a new process" "calm: running yes" \

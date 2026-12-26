@@ -41,9 +41,10 @@ or `/etc/services/NAME.toml` for one of your own. Where both exist, the
 second one only has to have what is different:
 
 ```toml
-run = ["/bin/soundd", "--out", "/dev/dsp", "--socket", "/run/pulse/native", "--shared"]
+run = ["/bin/soundd", "--out", "/dev/dsp", "--socket", "/run/pulse/native", "--shared", "--state", "/var/lib/sound/cards.json"]
 user = "sound"
 owns = "/run/pulse"
+keeps = "/var/lib/sound"
 ready = "/run/pulse/native"
 restart = "failure"
 ```
@@ -61,7 +62,8 @@ wrong kind of value is an error: the service is not started, and
   0.2 again.
 - A service runs as root unless it names a `user` from `/etc/passwd`.
   `owns` is a directory below `/run` that is made for that user before
-  the service starts.
+  the service starts, and `keeps` one below `/var/lib`, where things are
+  still there after the computer was off.
 - `service off NAME` writes `enabled = false` into the file in
   `/etc/services`, and leaves the rest of it alone.
 
