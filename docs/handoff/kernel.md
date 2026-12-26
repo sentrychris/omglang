@@ -70,6 +70,12 @@ Files of the kernel
 - **Compare with Linux.** `tests/os/beside-linux.sh KERNEL FIXTURE...` runs programs of
   `tests/fixtures/os` as root on a Linux kernel and on OMG OS and shows the differences. A new call
   gets a fixture first; Linux says what is right, `NAME.expected` keeps it.
+- For `os-boot`, use a Linux host where the fixtures can make their system calls. A container's
+  seccomp filter can return `EPERM` when `ulocal` asks for an unknown socket family. The host
+  may use swap. `uinfo` checks the figures on Linux and expects zero swap on OMG OS.
+- In `os`, the tests of filesystems use a guard page after each allocation. Keep the addresses
+  of freed pages inaccessible. `fence_drop` in `tests/os/around.omg` maps those pages afresh
+  so a long run on Linux does not use up `vm.max_map_count`.
 - **Random system calls** found most mistakes: `tests/fixtures/os/ustorm.omg` (SEED ROUNDS), with
   other seeds, on 1 to 4 cores, also while the computer rests (`urests.omg`) and with core files.
   One mistake came once in seventy runs.
