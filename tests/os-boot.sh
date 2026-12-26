@@ -3477,6 +3477,69 @@ assert_eq "louder, softer and mute on a headset, also when it is pulled out with
     "+115 -115 +114 =114 -114 +113 -113 +115 -115,+115 =115 -115 +114 -114 +113 -113" "$osb_said"
 }
 
+# USB devices for programs: one that tests/fixtures/os/usb_thing.omg imitates. The answers that
+# uusb gets are those of Linux 6.8 with the same device. Only the eleven lines about transfers
+# that are called off (called_off there) could not be compared: Linux waits for ever for what
+# QEMU 8.2 forgets then.
+osb_part_usbfiles() {
+section "OMG-OS: programs that use USB devices themselves"
+if ! "$OSB_QEMU" -device help 2>/dev/null | grep -q '"usb-redir"'; then
+    if [ -n "${OMG_OS_REQUIRE_QEMU:-}" ]; then
+        fail "QEMU has usb-redir" "OMG_OS_REQUIRE_QEMU is set and this QEMU cannot do that"
+    else
+        echo "  (skipped: this QEMU has no usb-redir)"
+    fi
+    return
+fi
+local prog pid
+"$OMG_NATIVE" --build tests/fixtures/os/usb_thing.omg "$OSB_W/usb_thing" >/dev/null 2>&1
+osb_add=()
+for prog in uusb utree; do
+    { cat tests/fixtures/os/rawlib.omg; tail -n +2 "tests/fixtures/os/$prog.omg"; } > "$OSB_W/$prog.omg"
+    "$OMG_NATIVE" --build --raw "$OSB_W/$prog.omg" "$OSB_W/$prog" >/dev/null 2>&1
+    osb_add+=(--add "$OSB_W/$prog=bin/$prog")
+done
+osb_build=$("$OSB_W/build_os" "${osb_add[@]}" "$OSB_W/things-os" 2>&1)
+assert_contains "the disk with programs that use USB devices builds" "12 files" "$osb_build"
+osb_start things "$OSB_W/things-os.img" -snapshot -M q35 -smp 4 -device qemu-xhci,id=usb \
+    -fw_cfg "name=opt/omgos/cmdline,string=console=serial" \
+    -chardev "socket,id=thing,path=$OSB_W/thing.sock,server=on,wait=off" -device usb-redir,chardev=thing,bus=usb.0
+osb_wait '^\[OMG-OS\] Desktop ready'
+osb_type "uusb"
+osb_wait '^\[TERM\] uusb: ready'
+timeout $((OSB_TIMEOUT * 4)) "$OSB_W/usb_thing" "$OSB_W/thing.sock" echo > "$OSB_W/things.txt" 2>&1 &
+pid=$!
+osb_wait '^\[TERM\] uusb: over'
+kill "$pid" 2>/dev/null
+wait "$pid" 2>/dev/null
+osb_type "utree 2 /sys/devices/usb1/1-5 /sys/devices/usb1/devpath /dev/bus/usb"
+osb_wait '^\[TERM\] utree: ready'
+timeout $((OSB_TIMEOUT * 4)) "$OSB_W/usb_thing" "$OSB_W/thing.sock" echo >> "$OSB_W/things.txt" 2>&1 &
+pid=$!
+osb_wait '^\[TERM\] the second part'
+kill "$pid" 2>/dev/null
+wait "$pid" 2>/dev/null
+osb_wait '^\[TERM\] utree: over'
+# The same device with USB 3: it says more about itself, and is reset in another way.
+osb_type "uusb"
+osb_wait '^\[TERM\] uusb: ready' 2
+timeout $((OSB_TIMEOUT * 4)) "$OSB_W/usb_thing" "$OSB_W/thing.sock" fast >> "$OSB_W/things.txt" 2>&1 &
+pid=$!
+osb_wait '^\[TERM\] uusb: over' 2
+kill "$pid" 2>/dev/null
+wait "$pid" 2>/dev/null
+osb_stop
+tr -d '\r' < "$OSB_LOG" | sed -n 's/^\[TERM\] //p' > "$OSB_W/things.said"
+assert_eq "transfers, what a program may do, and a device that is pulled out: as on Linux" \
+    "$(cat tests/fixtures/os/uusb.expected)" "$(sed -n '/^uusb: ready/,/^uusb: over/p; /^uusb: over/q' "$OSB_W/things.said")"
+assert_eq "what /sys and /dev say about a device, and news when it comes and goes" \
+    "$(cat tests/fixtures/os/utree.expected)" "$(sed -n '/^utree: ready/,/^utree: over/p' "$OSB_W/things.said")"
+assert_eq "the same with USB 3" \
+    "$(sed 's/^read = 114$/read = 138/; s/^sum of it = 6847564$/sum of it = 11478248/; s/^speed = 3$/speed = 5/' tests/fixtures/os/uusb.expected)" \
+    "$(sed '1,/^utree: over/d' "$OSB_W/things.said" | sed -n '/^uusb: ready/,/^uusb: over/p')"
+assert_eq "nothing else went wrong" "" "$(grep 'PANIC\|BUG' "$OSB_LOG")"
+}
+
 # === Encrypted disks ========================================================
 # osb_password <count> <password>: type it when the computer asks for the <count>th time.
 osb_password() {
@@ -3824,7 +3887,7 @@ osb_stop
 }
 
 osb_part() { "osb_part_$1"; }
-side_by_side osb_part main programs spawn storm maps threads calls clock screen first terminal files machines sata nvme virtio vscsi usb sticks liar fat large foreign gpt install choose update beside crypt cryptupdate power acpi rest network cores uefi sound usbsound panic broken
+side_by_side osb_part main programs spawn storm maps threads calls clock screen first terminal files machines sata nvme virtio vscsi usb sticks liar fat large foreign gpt install choose update beside crypt cryptupdate power acpi rest network cores uefi sound usbsound usbfiles panic broken
 
 trap - PIPE
 fi

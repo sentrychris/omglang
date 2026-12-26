@@ -214,6 +214,9 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/usb_net.omg`](kernel/usb_net.omg) | Network adapters on USB and phones that share their connection: which standard one follows (ECM, NCM or RNDIS), its transfers, news about its cable, and putting right what went wrong |
 | [`tools/os/kernel/usb_rndis.omg`](kernel/usb_rndis.omg) | The messages of RNDIS, which phones want to be set up with |
 | [`tools/os/kernel/usb_sound.omg`](kernel/usb_sound.omg) | Headsets, loudspeakers and adapters on USB (USB Audio 1.0 and 2.0): the way through a device, the best of its settings, its volume, and its own clock |
+| [`tools/os/kernel/usb_files.omg`](kernel/usb_files.omg) | USB devices for programs: what a device says about itself, a line of transfers for each endpoint, and mending it after an error or when something is called off |
+| [`tools/os/kernel/usb_calls.omg`](kernel/usb_calls.omg) | What programs ask of a device that they have open, with the numbers and records of Linux (`usbdevfs`) |
+| [`tools/os/kernel/usb_tree.omg`](kernel/usb_tree.omg) | Which devices there are, in `/dev/bus/usb` and `/sys/bus/usb`, and news when one comes or goes |
 | [`tools/os/kernel/kinds.omg`](kernel/kinds.omg) | The kinds of filesystems: for each a table of the procs that open, name, read and change files on such a volume, which the rest of the kernel calls |
 | [`tools/os/kernel/writes.omg`](kernel/writes.omg) | Writing to disks in the background: a queue for each disk and the task `sys/writer` that empties it, in an order that keeps every state of the files whole |
 | [`tools/os/kernel/disk.omg`](kernel/disk.omg) | The list of disks, whichever driver runs them, finding the one that has the files, and `disk_read` / `disk_write` for the file system |
@@ -599,6 +602,23 @@ Its keys for the volume work like those of a keyboard.
 Not there: microphones, devices that know only version 3.0, and those that say how fast they are only through what they record.
 
 **Nobody has tried a real one.** The tests use QEMU's loudspeaker (`-device qemu-xhci -device usb-audio,audiodev=snd0`) and a program that imitates others, whose descriptions have the shape that real devices have and which check every sample they get. Please tell us how it goes with yours.
+
+#### USB Devices for Programs
+
+For a USB device that the kernel has no driver for, a program can be the driver. That is how printers, cameras and phones are used on Linux too, and here it works the same way, so programs made for Linux with `libusb` or `libudev` find what they know:
+
+- Each device is a file, `/dev/bus/usb/001/002` for the second one at the first controller, and what can be done with it are Linux's `ioctl` calls (`usbdevfs`): requests, transfers that the program waits for or not, and choosing interfaces, settings and configurations. One program has an interface for itself.
+- `/sys/bus/usb/devices` says which devices there are and what each says about itself, with the names that Linux has for the files. Ubuntu's `lsusb`, also with `-t` and `-v`, shows it. Computers have several controllers, and hubs behind them, so a device is called `1-6.2` after the ports on the way to it.
+- When a device is plugged in or pulled out, all who listen are told (`NETLINK_KOBJECT_UEVENT`, `add` and `remove`). A program that has it open gets back what was still under way, with `ESHUTDOWN`, and after that `ENODEV`.
+- Printers, cameras and phones belong to root and the group `plugdev` (46), who can use them. All others are only for root: a program could read passwords from a keyboard, or change a key that one logs in with.
+
+It differs from Linux in this:
+
+- A driver of the kernel never gives a device away (`USBDEVFS_DISCONNECT` says `EBUSY`), so keyboards, sticks, network adapters and sound cards are only to be looked at. A device that the kernel uses cannot be reset by a program, and the controller itself, which looks like a hub, cannot be opened.
+- There are no isochronous transfers, which webcams and microphones need, no streams, no `mmap` of memory for transfers, and no device ever sleeps.
+- The news are only about USB, and only `add` and `remove`.
+
+This was compared with Linux 6.8 on the same machine in QEMU, with a program that imitates a device with USB 2 and with USB 3. **Nobody has tried a real device.**
 
 #### Options of Sockets
 

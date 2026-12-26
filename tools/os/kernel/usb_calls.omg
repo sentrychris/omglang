@@ -1,0 +1,772 @@
+# tools/os/kernel/usb_calls.omg
+#
+# What programs ask of a USB device that they have open (raw-mode x86-64). See
+# usb_files.omg, which does it. The numbers and records are those of Linux
+# (linux/usbdevice_fs.h), and so are the errors.
+
+# struct usbdevfs_urb.
+alloc URB_TYPE         := 0
+alloc URB_ENDPOINT     := 1
+alloc URB_STATUS       := 4
+alloc URB_FLAGS        := 8
+alloc URB_BUFFER       := 16
+alloc URB_LENGTH       := 24
+alloc URB_ACTUAL       := 28
+alloc URB_ERRORS       := 40
+alloc URB_SIGNAL       := 44
+alloc URB_SIZE         := 56
+
+alloc URB_INTERRUPT    := 1
+alloc URB_CONTROL      := 2
+alloc URB_BULK         := 3
+
+# Empty packets, transfers of any length, in pieces of memory anywhere, and what is over can
+# be had after the device is gone. A program can also give away what it may do.
+alloc UF_CAN           := 0x5D
+
+alloc UF_FOREVER       := -1
+
+# Classes of interfaces.
+alloc UF_CLASS_IMAGE   := 6               # cameras and phones
+alloc UF_CLASS_PRINTER := 7
+
+# === Open and Closed ========================================================
+
+# The device that a name behind "/dev/bus/usb/" means: DEV_USB and more, or an error.
+proc uf_find(name) {
+    alloc bus := uf_three_digits(name)
+    if bus < 1 or __peek8(name + 3) != 47 or __peek8(name + 7) != 0 { return 0 - ENOENT }
+    alloc number := uf_three_digits(name + 4)
+    alloc flags := hal_irq_save()
+    alloc dev := uf_device(bus, number)
+    hal_irq_restore(flags)
+    return dev == 0 ? 0 - ENOENT : DEV_USB + (bus << 7) + number
+}
+
+proc uf_three_digits(name) {
+    alloc n := 0
+    alloc i := 0
+    loop i < 3 {
+        alloc c := __peek8(name + i)
+        if c < 48 or c > 57 { return -1 }
+        n := n * 10 + c - 48
+        i += 1
+    }
+    return n
+}
+
+proc uf_put_digits(out, n) {
+    __poke8(out, 48 + __umod(__udiv(n, 100), 10))
+    __poke8(out + 1, 48 + __umod(__udiv(n, 10), 10))
+    return __poke8(out + 2, 48 + __umod(n, 10))
+}
+
+proc uf_is_dev(dev) {
+    return dev >= DEV_USB and dev < 2 * DEV_USB
+}
+
+# Interrupts are off. A device that is not ready yet has no number.
+proc uf_device(bus, number) {
+    if number == 0 { return 0 }
+    if number == 1 { return ut_hub_of(bus) }
+    alloc n := 0
+    alloc dev := usb_nth(0)
+    loop dev != 0 {
+        if uf_bus(dev) == bus and __peek64(dev + UD_NUMBER) == number { return dev }
+        n += 1
+        dev := usb_nth(n)
+    }
+    return 0
+}
+
+# Who may use a device: root, and people in the group for that when it is a printer, a camera
+# or a phone. The key for logging in and the keyboard are none of a program's business.
+proc uf_owner_of(which) {
+    alloc flags := hal_irq_save()
+    alloc dev := uf_device((which - DEV_USB) >> 7, which & 127)
+    alloc group := dev != 0 and __peek64(dev + UD_IS_PHONE) != 0 ? GROUP_USB : 0
+    alloc at := dev == 0 ? 0 : __peek64(dev + UD_CONFIG)
+    alloc end := dev == 0 ? 0 : at + __peek64(dev + UD_CONFIG_LEN)
+    alloc size := uf_step(at, end)
+    loop size != 0 {
+        if __peek8(at + 1) == 4 and size >= 9 {
+            alloc kind := __peek8(at + 5)
+            if kind == UF_CLASS_IMAGE or kind == UF_CLASS_PRINTER { group := GROUP_USB }
+        }
+        at += size
+        size := uf_step(at, end)
+    }
+    hal_irq_restore(flags)
+    return owner_pack(0, group)
+}
+
+# Buses count from 1.
+proc uf_bus(dev) {
+    return __peek64(__peek64(dev + UD_HC) + HC_NUM) + 1
+}
+
+proc uf_dev_of(f) {
+    alloc flags := hal_irq_save()
+    alloc dev := UsbFile(f).dev
+    alloc r := 0
+    if dev != 0 { r := DEV_USB + (uf_bus(dev) << 7) + __peek64(dev + UD_NUMBER) }
+    hal_irq_restore(flags)
+    return r
+}
+
+proc uf_open(p, which, flags) {
+    if (which & 127) == 1 { return 0 - EACCES }     # the controller itself: only to be looked at
+    alloc f := UsbFile(kcalloc(__sizeof(UsbFile)))
+    if f == 0 { return 0 - ENOMEM }
+    f.users := 1
+    f.may := -1
+    alloc save := hal_irq_save()
+    alloc dev := uf_device((which - DEV_USB) >> 7, which & 127)
+    if dev != 0 {
+        f.dev := dev
+        f.next := UsbFile(__peek64(dev + UD_FILES))
+        __poke64(dev + UD_FILES, f)
+    }
+    hal_irq_restore(save)
+    if dev == 0 {
+        kfree(f)
+        return 0 - ENODEV
+    }
+    alloc fd := fd_open(p, FD_USB, flags, f)
+    if fd < 0 { uf_close(f) }
+    return fd
+}
+
+# Nobody has it open any more. What is under way is called off, and the USB task ends it.
+proc uf_close(f) {
+    f := UsbFile(f)
+    alloc flags := hal_irq_save()
+    f.closed := 1
+    alloc dev := f.dev
+    if dev != 0 {
+        if __peek64(dev + UD_FILES) == f {
+            __poke64(dev + UD_FILES, f.next)
+        } else {
+            alloc before := UsbFile(__peek64(dev + UD_FILES))
+            loop before.next != f { before := before.next }
+            before.next := f.next
+        }
+        uf_cancel_all(f, -1)
+        alloc i := 0
+        loop i < UF_IFACES {
+            if ((f.mine >> i) & 1) != 0 { uf_reset_setting(f, i) }
+            i += 1
+        }
+    }
+    f.dev := 0
+    f.mine := 0
+    alloc u := f.first
+    f.first := 0
+    uf_let_go(f)
+    hal_irq_restore(flags)
+    loop u != 0 {
+        alloc next := u.next
+        uf_urb_free(u)
+        u := next
+    }
+    return 0
+}
+
+# Whoever has the interface next finds it as it was in the beginning. Nobody waits for that.
+# Interrupts are off, and the device is there.
+proc uf_reset_setting(f, number) {
+    alloc job := UsbJob(uf_job(f, JOB_BACK, number, 0))
+    if job != 0 { job.left := 1 }
+    return 0
+}
+
+# === Jobs ===================================================================
+
+# Something for the USB task. Interrupts are off.
+proc uf_job(f, what, number, value) {
+    f := UsbFile(f)
+    alloc job := UsbJob(kcalloc(__sizeof(UsbJob)))
+    if job == 0 { return 0 }
+    job.dev := f.dev
+    job.file := f
+    job.what := what
+    job.number := number
+    job.value := value
+    f.users += 1
+    if uf_jobs == 0 { uf_jobs := job } else { uf_jobs_last.next := job }
+    uf_jobs_last := job
+    uf_want()
+    return job
+}
+
+# The same, and wait until it is done. A signal does not end that, as on Linux, but
+# whoever is to be ended does not wait.
+proc uf_ask(p, f, what, number, value) {
+    alloc flags := hal_irq_save()
+    alloc r := 0 - ENODEV
+    if UsbFile(f).dev != 0 and usb_task_slot > 0 {
+        alloc job := UsbJob(uf_job(f, what, number, value))
+        r := 0 - ENOMEM
+        if job != 0 {
+            loop job.over == 0 and __peek64(p + P_KILL) == 0 { sched_wait(job, 100) }
+            r := job.result
+            if job.over != 0 {
+                kfree(job)
+            } else {
+                job.left := 1
+                r := 0 - EINTR
+            }
+        }
+    }
+    hal_irq_restore(flags)
+    return r
+}
+
+# === Which Interface ========================================================
+
+# The program wants to use this interface. Returns 0, or an error. If it has not asked for
+# it before, that is done now.
+proc uf_has(p, f, number) {
+    f := UsbFile(f)
+    if number < 0 or number >= UF_IFACES { return 0 - EINVAL }
+    if ((f.mine >> number) & 1) != 0 { return 0 }
+    return uf_claim(p, f, number)
+}
+
+proc uf_claim(p, f, number) {
+    f := UsbFile(f)
+    if number < 0 or number >= UF_IFACES { return 0 - EINVAL }
+    if ((f.may >> number) & 1) == 0 { return 0 - EACCES }
+    return uf_ask(p, f, JOB_CLAIM, number, 0)
+}
+
+proc uf_release(f, number) {
+    f := UsbFile(f)
+    if number < 0 or number >= UF_IFACES { return 0 - EINVAL }
+    alloc bit := 1 << number
+    alloc flags := hal_irq_save()
+    alloc dev := f.dev
+    alloc had := dev != 0 and (f.mine & bit) != 0
+    if had {
+        # What was asked for on this interface is over.
+        uf_cancel_all(f, number)
+        uf_reset_setting(f, number)
+        f.mine := f.mine & (-1 ^ bit)
+    }
+    hal_irq_restore(flags)
+    return had ? 0 : 0 - EINVAL
+}
+
+# The interface of an endpoint, or -ENOENT.
+proc uf_iface_of(f, address) {
+    if (address & 0x70) != 0 { return 0 - EINVAL }
+    alloc flags := hal_irq_save()
+    alloc r := 0 - ENOENT
+    alloc dev := UsbFile(f).dev
+    if dev != 0 {
+        alloc found := uf_endpoint(dev, address)
+        if found >= 0 { r := found }
+    }
+    hal_irq_restore(flags)
+    return r
+}
+
+# Whether a program may make this request: one that is for an interface or an endpoint
+# only when it has that. All may ask a printer what it is.
+proc uf_may_ask(p, f, setup) {
+    alloc to := setup & 0xFF
+    alloc index := __lsr(setup, 32) & 0xFFFF
+    if (to & 0x60) == 0x40 { return 0 }         # its maker's own
+    if to == 0xA1 and (__lsr(setup, 8) & 0xFF) == 0 {
+        alloc flags := hal_irq_save()
+        alloc dev := UsbFile(f).dev
+        alloc at := 0
+        if dev != 0 { at := uf_interface(dev, __lsr(index, 8), index & 0xFF) }
+        alloc printer := at != 0
+        if printer { printer := __peek8(at + 5) == 7 }
+        hal_irq_restore(flags)
+        if printer { return 0 }
+    }
+    index := index & 0xFF
+    if (to & 31) == 1 { return uf_has(p, f, index) }
+    if (to & 31) != 2 or (index & 0x7F) == 0 { return 0 }
+    alloc number := uf_iface_of(f, index)
+    if number == 0 - ENOENT { number := uf_iface_of(f, index ^ 0x80) }      # as Linux allows
+    return number < 0 ? number : uf_has(p, f, number)
+}
+
+# === Transfers ==============================================================
+
+# Something that is not over. Interrupts are off.
+proc uf_going(f, serial) {
+    alloc pipe := UsbPipe(__peek64(UsbFile(f).dev + UD_PIPES))
+    loop pipe != 0 {
+        alloc u := pipe.first
+        loop u != 0 {
+            if u.serial == serial { return u }
+            u := u.next
+        }
+        pipe := pipe.next
+    }
+    return 0
+}
+
+# The number of the oldest that is not over and has this record of the program, or 0.
+proc uf_with(f, user) {
+    alloc best := 0
+    alloc dev := UsbFile(f).dev
+    if dev == 0 { return 0 }
+    alloc pipe := UsbPipe(__peek64(dev + UD_PIPES))
+    loop pipe != 0 {
+        alloc u := pipe.first
+        loop u != 0 {
+            if u.file == f and u.user == user and u.cancel == 0 and u.waits == 0 and (best == 0 or u.serial < best) { best := u.serial }
+            u := u.next
+        }
+        pipe := pipe.next
+    }
+    return best
+}
+
+# Make one, with our own memory for its data. What goes to the device is copied now.
+# Returns it, or an error.
+proc uf_urb(p, f, buffer, len, inward) {
+    alloc n := __lsr(len + PAGE_SIZE - 1, 12)
+    alloc u := Urb(kcalloc(__sizeof(Urb)))
+    if u == 0 { return 0 - ENOMEM }
+    alloc cost := n * PAGE_SIZE + UF_COST
+    alloc flags := hal_irq_save()
+    alloc fits := uf_memory + cost <= UF_MEMORY + UF_COST       # one of the largest does
+    if fits { uf_memory += cost }
+    hal_irq_restore(flags)
+    if fits == 0 {
+        kfree(u)
+        return 0 - ENOMEM
+    }
+    u.file := f
+    u.buffer := buffer
+    u.len := len
+    u.inward := inward
+    uf_asker(u + Urb.who, p)
+    if n == 0 { return u }
+    u.pages := kcalloc(n * 8)
+    if u.pages == 0 {
+        uf_urb_free(u)
+        return 0 - ENOMEM
+    }
+    alloc i := 0
+    alloc r := 0
+    loop i < n and r == 0 {
+        alloc page := dma_alloc(PAGE_SIZE)
+        __poke64(u.pages + i * 8, page)
+        if page == 0 {
+            r := 0 - ENOMEM
+        } elif inward != 0 {
+            __memset(page, 0, PAGE_SIZE)
+        } elif copy_from_user(__peek64(p + P_AS), page, buffer + i * PAGE_SIZE, min2(len - i * PAGE_SIZE, PAGE_SIZE)) == 0 {
+            r := 0 - EFAULT
+        }
+        i += 1
+    }
+    if r != 0 {
+        uf_urb_free(u)
+        return r
+    }
+    return u
+}
+
+# Give the program what has come.
+proc uf_copy_out(p, u) {
+    u := Urb(u)
+    alloc at := 0
+    alloc most := u.inward != 0 ? min2(u.moved, u.len) : 0
+    loop at < most {
+        if copy_to_user(__peek64(p + P_AS), u.buffer + at, __peek64(u.pages + (at >> 12) * 8), min2(most - at, PAGE_SIZE)) == 0 { return 0 }
+        at += PAGE_SIZE
+    }
+    return 1
+}
+
+# Put it into the line of its endpoint. With an error it is still the caller's.
+proc uf_start(u, number) {
+    u := Urb(u)
+    alloc f := u.file
+    alloc flags := hal_irq_save()
+    alloc dev := f.dev
+    alloc r := 0 - ENODEV
+    if dev != 0 {
+        alloc pipe := UsbPipe(uf_pipe(dev, number))
+        r := 0 - ENOENT
+        if pipe != 0 {
+            if pipe.kind == 0 or ((f.mine >> pipe.iface) & 1) != 0 { r := 0 }
+        }
+        if r == 0 {
+            uf_serial += 1
+            u.serial := uf_serial
+            u.pipe := pipe
+            u.zero := (u.flags & URB_ZERO_PACKET) != 0 and pipe.kind == 2 and u.inward == 0 and u.len > 0 and __umod(u.len, pipe.packet) == 0
+            f.users += 1
+            f.going += 1
+            if pipe.first == 0 { pipe.first := u } else { pipe.last.next := u }
+            pipe.last := u
+            uf_feed(pipe)
+        }
+    }
+    hal_irq_restore(flags)
+    return r
+}
+
+# Do one, and wait for it at most `ms`, 0 for as long as it takes. Returns how many bytes
+# were moved, or an error.
+proc uf_run(p, u, number, ms) {
+    u := Urb(u)
+    u.waits := 1
+    alloc r := uf_start(u, number)
+    if r == 0 {
+        alloc end := ms == 0 ? UF_FOREVER : clock_ns() + ms * 1_000_000
+        alloc why := 0
+        alloc flags := hal_irq_save()
+        loop u.over == 0 and why == 0 {
+            if called_away(p) {
+                why := 0 - EINTR
+            } elif end != UF_FOREVER and clock_ns() >= end {
+                why := 0 - ETIMEDOUT
+            } else {
+                wait_till(u, end)
+            }
+        }
+        if u.over == 0 {
+            uf_cancel(u)
+            loop u.over == 0 { sched_wait(u, 100) }
+        }
+        hal_irq_restore(flags)
+        r := u.status == 0 - ENOENT and why != 0 ? why : u.status
+        if r == 0 { r := u.moved }
+        if r > 0 and uf_copy_out(p, u) == 0 { r := 0 - EFAULT }
+    }
+    uf_urb_free(u)
+    return r
+}
+
+# USBDEVFS_CONTROL: the request, for how long, and where the data is.
+proc uf_control(p, f, uarg) {
+    alloc buf := __peek64(p + P_BUF)
+    if copy_from_user(__peek64(p + P_AS), buf, uarg, 24) == 0 { return 0 - EFAULT }
+    alloc setup := __peek64(buf)
+    alloc ms := __peek32(buf + 8)
+    alloc data := __peek64(buf + 16)
+    alloc len := __lsr(setup, 48)
+    if len > PAGE_SIZE { return 0 - EINVAL }
+    alloc r := uf_may_ask(p, f, setup)
+    if r < 0 { return r }
+    alloc u := Urb(uf_urb(p, f, data, len, (setup & 0x80) != 0 and len > 0))
+    if u < 0 { return u }
+    u.setup := setup
+    return uf_run(p, u, 1, ms)
+}
+
+# USBDEVFS_BULK, which also does for interrupt endpoints.
+proc uf_bulk(p, f, uarg) {
+    alloc buf := __peek64(p + P_BUF)
+    if copy_from_user(__peek64(p + P_AS), buf, uarg, 24) == 0 { return 0 - EFAULT }
+    alloc address := __peek32(buf)
+    alloc len := __peek32(buf + 4)
+    alloc ms := __peek32(buf + 8)
+    alloc data := __peek64(buf + 16)
+    alloc iface := uf_iface_of(f, address & 0xFFFFFFFF)
+    if iface < 0 { return iface }
+    alloc r := uf_has(p, f, iface)
+    if r < 0 { return r }
+    if len > UF_MEMORY { return 0 - EINVAL }
+    alloc u := Urb(uf_urb(p, f, data, len, address >> 7))
+    if u < 0 { return u }
+    r := uf_run(p, u, (address & 15) * 2 + (address >> 7), ms)
+    return r == 0 - ENOENT ? 0 - EINVAL : r     # not in the setting that it has
+}
+
+proc uf_submit(p, f, uarg) {
+    alloc buf := __peek64(p + P_BUF)
+    alloc space := __peek64(p + P_AS)
+    if copy_from_user(space, buf, uarg, URB_SIZE) == 0 { return 0 - EFAULT }
+    alloc type := __peek8(buf + URB_TYPE)
+    alloc address := __peek8(buf + URB_ENDPOINT)
+    alloc flags := __peek32(buf + URB_FLAGS)
+    alloc buffer := __peek64(buf + URB_BUFFER)
+    alloc len := __peek32(buf + URB_LENGTH)
+    alloc signal := __peek32(buf + URB_SIGNAL)
+    if (flags & ~0xE7) != 0 or len > UF_MEMORY or (len > 0 and buffer == 0) or signal > 64 { return 0 - EINVAL }
+    alloc inward := address >> 7
+    alloc setup := 0
+    alloc number := (address & 15) * 2 + inward
+    if type != URB_CONTROL or (address & 15) != 0 {
+        alloc iface := uf_iface_of(f, address)
+        if iface < 0 { return iface }
+        alloc r := uf_has(p, f, iface)
+        if r < 0 { return r }
+    }
+    if type == URB_CONTROL {
+        if (address & 15) != 0 or len < 8 { return 0 - EINVAL }
+        if copy_from_user(space, buf, buffer, 8) == 0 { return 0 - EFAULT }
+        setup := __peek64(buf)
+        if len < __lsr(setup, 48) + 8 { return 0 - EINVAL }
+        alloc r := uf_may_ask(p, f, setup)
+        if r < 0 { return r }
+        len := __lsr(setup, 48)
+        buffer += 8
+        inward := (setup & 0x80) != 0 and len > 0
+        number := 1
+    } else {
+        alloc save := hal_irq_save()
+        alloc kind := -1
+        if UsbFile(f).dev != 0 {
+            alloc pipe := UsbPipe(uf_pipe(UsbFile(f).dev, number))
+            if pipe != 0 { kind := pipe.kind }
+        }
+        hal_irq_restore(save)
+        # An interrupt endpoint takes what is for a bulk endpoint too.
+        if kind < 0 or (type != URB_BULK and type != URB_INTERRUPT) or (type == URB_INTERRUPT and kind != 3) { return 0 - EINVAL }
+    }
+    alloc u := Urb(uf_urb(p, f, buffer, len, inward))
+    if u < 0 { return u }
+    u.setup := setup
+    u.flags := inward != 0 ? flags : flags & ~URB_SHORT_NOT_OK
+    u.user := uarg
+    u.signal := signal
+    alloc r := uf_start(u, number)
+    if r < 0 { uf_urb_free(u) }
+    return r
+}
+
+# The program does not want it any more. When this returns, it is among those that are over.
+proc uf_discard(p, f, uarg) {
+    alloc flags := hal_irq_save()
+    alloc r := 0 - EINVAL
+    alloc serial := uf_with(f, uarg)
+    if serial != 0 {
+        r := 0
+        uf_cancel(uf_going(f, serial))
+        loop __peek64(p + P_KILL) == 0 {
+            alloc still := 0
+            if UsbFile(f).dev != 0 { still := uf_going(f, serial) }
+            if still == 0 { break }
+            sched_wait(f, 100)
+        }
+    }
+    hal_irq_restore(flags)
+    return r
+}
+
+# Give the program one that is over. When the device is gone, it gets all of them back before
+# it is told that.
+proc uf_reap(p, f, uarg, wait) {
+    f := UsbFile(f)
+    alloc flags := hal_irq_save()
+    loop f.first == 0 and (f.dev != 0 or f.going > 0) and wait != 0 and called_away(p) == 0 { sched_wait(f, -1) }
+    alloc u := f.first
+    alloc there := f.dev != 0 or f.going > 0
+    if u != 0 { f.first := u.next }
+    hal_irq_restore(flags)
+    if u == 0 {
+        if there == 0 { return 0 - ENODEV }
+        return wait != 0 ? 0 - EINTR : 0 - EAGAIN
+    }
+    alloc space := __peek64(p + P_AS)
+    alloc buf := __peek64(p + P_BUF)
+    alloc good := uf_copy_out(p, u)
+    __poke32(buf, u.status)
+    __poke32(buf + 4, u.moved)
+    __poke32(buf + 8, 0)
+    __poke64(buf + 16, u.user)
+    if good { good := copy_to_user(space, u.user + URB_STATUS, buf, 4) }
+    if good { good := copy_to_user(space, u.user + URB_ACTUAL, buf + 4, 4) }
+    if good { good := copy_to_user(space, u.user + URB_ERRORS, buf + 8, 4) }
+    if good { good := copy_to_user(space, uarg, buf + 16, 8) }
+    uf_urb_free(u)
+    return good ? 0 : 0 - EFAULT
+}
+
+# === The Calls ==============================================================
+
+proc uf_ioctl(p, d, request, uarg) {
+    alloc f := UsbFile(__peek64(d + FD_FILE))
+    alloc space := __peek64(p + P_AS)
+    alloc buf := __peek64(p + P_BUF)
+    if (__peek64(d + FD_FLAGS) & O_ACCMODE) == O_RDONLY { return 0 - EPERM }
+    if request == 0x4008550C { return uf_reap(p, f, uarg, 1) }              # REAPURB
+    if request == 0x4008550D { return uf_reap(p, f, uarg, 0) }              # REAPURBNDELAY
+    if f.dev == 0 { return 0 - ENODEV }
+    if request == 0xC0185500 { return uf_control(p, f, uarg) }
+    if request == 0xC0185502 { return uf_bulk(p, f, uarg) }
+    if request == 0x8038550A { return uf_submit(p, f, uarg) }
+    if request == 0x550B { return uf_discard(p, f, uarg) }
+    if request == 0x5514 {                                                  # RESET
+        return f.may != -1 ? 0 - EACCES : uf_ask(p, f, JOB_RESET, 0, 0)
+    }
+    if request == 0x551F { return uf_speed(f) }                             # GET_SPEED
+    if request == 0x5521 { return 0 }           # FORBID_SUSPEND: it never sleeps
+    # CONNINFO_EX, which may want less or more than there is
+    if (request & 0xC000FFFF) == 0x80005520 { return uf_tell_place(p, f, uarg, __lsr(request, 16) & 0x3FFF) }
+
+    # What has a number or two.
+    alloc size := __lsr(request, 16) & 0x3FFF
+    alloc writes := request == 0x80045503 or request == 0x80085504 or request == 0x80045505
+    if writes or request == 0x8010550E or request == 0x8004550F or request == 0x80045510 or request == 0xC0105512 or request == 0x80045515 or request == 0x8108551B or request == 0x4004551E or request == 0x41045508 {
+        if copy_from_user(space, buf, uarg, min2(size, 16)) == 0 { return 0 - EFAULT }
+    }
+    alloc first := __peek32(buf)
+    alloc second := __peek32(buf + 4)
+    if request == 0x8004550F { return uf_claim(p, f, first) }
+    if request == 0x80045510 { return uf_release(f, first) }
+    if request == 0x80085504 {                                              # SETINTERFACE
+        alloc r := uf_has(p, f, first)
+        return r < 0 ? r : uf_ask(p, f, JOB_SETTING, first, second)
+    }
+    if request == 0x80045505 {                                              # SETCONFIGURATION
+        return f.may != -1 ? 0 - EACCES : uf_ask(p, f, JOB_CONFIG, first, 0)
+    }
+    if request == 0x80045515 or request == 0x80045503 {                     # CLEAR_HALT, RESETEP
+        alloc number := uf_iface_of(f, first)
+        if number < 0 { return number }
+        alloc r := uf_has(p, f, number)
+        return r < 0 ? r : uf_ask(p, f, JOB_CLEAR, first, 0)
+    }
+    if request == 0x4004551E {                                              # DROP_PRIVILEGES
+        f.may := f.may & first & 0xFFFFFFFF
+        return 0
+    }
+    if request == 0x8010550E {                                              # DISCSIGNAL
+        if first > 64 { return 0 - EINVAL }
+        uf_asker(f + UsbFile.who, p)
+        f.context := __peek64(buf + 8)
+        f.signal := first
+        return 0
+    }
+    if request == 0x41045508 { return uf_driver(p, f, first, uarg) }
+    if request == 0x40085511 {                                              # CONNECTINFO
+        __memset(buf, 0, 8)
+        __poke32(buf, uf_dev_of(f) & 127)
+        __poke8(buf + 4, uf_speed(f) == 1)
+        return copy_to_user(space, uarg, buf, 8) == 0 ? 0 - EFAULT : 0
+    }
+    if request == 0x8004551A {                                              # GET_CAPABILITIES
+        __poke32(buf, UF_CAN)
+        return copy_to_user(space, uarg, buf, 4) == 0 ? 0 - EFAULT : 0
+    }
+    if request == 0xC0105512 {                  # IOCTL: DISCONNECT and CONNECT
+        if second != 0x5516 and second != 0x5517 { return 0 - ENOTTY }
+        alloc has := uf_driver_of(f, first)
+        if has < 0 { return has }
+        if has != 0 { return 0 - EBUSY }
+        return second == 0x5516 ? 0 - ENODATA : 0
+    }
+    if request == 0x8108551B { return uf_claim(p, f, first) }               # DISCONNECT_CLAIM
+    return 0 - ENOTTY
+}
+
+# As Linux counts them.
+proc uf_speed(f) {
+    alloc flags := hal_irq_save()
+    alloc speed := 0
+    if UsbFile(f).dev != 0 { speed := __peek64(UsbFile(f).dev + UD_SPEED) }
+    hal_irq_restore(flags)
+    if speed == USB_LOW { return 1 }
+    if speed == USB_FULL { return 2 }
+    return speed > USB_HIGH ? speed + 1 : speed
+}
+
+# struct usbdevfs_conninfo_ex.
+proc uf_tell_place(p, f, uarg, size) {
+    alloc buf := __peek64(p + P_BUF)
+    __memset(buf, 0, 24)
+    alloc speed := uf_speed(f)
+    alloc flags := hal_irq_save()
+    alloc dev := UsbFile(f).dev
+    if dev != 0 {
+        alloc depth := __peek64(dev + UD_DEPTH)
+        __poke32(buf, min2(size, 24))
+        __poke32(buf + 4, uf_bus(dev))
+        __poke32(buf + 8, __peek64(dev + UD_NUMBER))
+        __poke32(buf + 12, speed)
+        __poke8(buf + 16, depth + 1)
+        __poke8(buf + 17, __peek64(dev + UD_ROOT))
+        alloc i := 0
+        loop i < depth {
+            __poke8(buf + 18 + i, __lsr(__peek64(dev + UD_ROUTE), i * 4) & 15)
+            i += 1
+        }
+    }
+    hal_irq_restore(flags)
+    if dev == 0 { return 0 - ENODEV }
+    return copy_to_user(__peek64(p + P_AS), uarg, buf, min2(size, 24)) == 0 ? 0 - EFAULT : 0
+}
+
+# The driver of ours that has the interface, 0 when none has, or an error.
+proc uf_driver_of(f, number) {
+    alloc flags := hal_irq_save()
+    alloc dev := UsbFile(f).dev
+    alloc r := 0 - EINVAL
+    if dev != 0 and number < UF_IFACES {
+        if uf_interface(dev, number, -1) != 0 { r := __peek8(dev + UD_DRIVERS + number) }
+    }
+    hal_irq_restore(flags)
+    return r
+}
+
+proc uf_driver(p, f, number, uarg) {
+    alloc buf := __peek64(p + P_BUF)
+    alloc driver := uf_driver_of(f, number)
+    if driver < 0 { return 0 - ENODATA }
+    __memset(buf, 0, 260)
+    __poke32(buf, number)
+    if driver != 0 {
+        cstr_copy_omg(buf + 4, uf_driver_name(driver), 256)
+    } elif uf_taken(f, number) {
+        cstr_copy_omg(buf + 4, "usbfs", 256)
+    } else {
+        return 0 - ENODATA
+    }
+    return copy_to_user(__peek64(p + P_AS), uarg, buf, 260) == 0 ? 0 - EFAULT : 0
+}
+
+# Whether a program has the interface.
+proc uf_taken(f, number) {
+    alloc flags := hal_irq_save()
+    alloc dev := UsbFile(f).dev
+    alloc r := 0
+    if dev != 0 { r := uf_owner(dev, number) != 0 }
+    hal_irq_restore(flags)
+    return r
+}
+
+# Reading gives the device's descriptor and those of its configurations.
+proc uf_read(p, d, ubuf, n) {
+    alloc f := UsbFile(__peek64(d + FD_FILE))
+    alloc buf := __peek64(p + P_BUF)
+    alloc done := 0
+    loop done < n {
+        alloc pos := __peek64(d + FD_POS)
+        alloc part := 0
+        alloc flags := hal_irq_save()
+        alloc dev := f.dev
+        if dev != 0 {
+            part := min2(min2(n - done, PAGE_SIZE), __peek64(dev + UD_SAID_LEN) - pos)
+            if part > 0 { __memcpy(buf, __peek64(dev + UD_SAID) + pos, part) }
+        }
+        hal_irq_restore(flags)
+        if dev == 0 { return done > 0 ? done : 0 - ENODEV }
+        if part <= 0 { break }
+        if copy_to_user(__peek64(p + P_AS), ubuf + done, buf, part) == 0 { return done > 0 ? done : 0 - EFAULT }
+        __poke64(d + FD_POS, pos + part)
+        done += part
+    }
+    return done
+}
+
+# As on Linux: something is over when one can write. Without locks, for epoll.
+proc uf_poll(d) {
+    alloc f := UsbFile(__peek64(d + FD_FILE))
+    alloc ready := 0
+    if f.first != 0 and (__peek64(d + FD_FLAGS) & O_ACCMODE) != O_RDONLY { ready := POLL_OUT }
+    if f.dev == 0 { ready := ready | POLL_HANG_UP | POLL_ERROR }
+    return ready
+}
