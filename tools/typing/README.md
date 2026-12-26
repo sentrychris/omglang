@@ -143,7 +143,7 @@ Nobody who writes these languages every day has tried them yet.
 | [`ethiopic.omg`](ethiopic.omg), [`tamil.omg`](tamil.omg) | Tables of keys, and which of them go together |
 | [`pinyin.omg`](pinyin.omg) | Chinese: every way to cut the letters into syllables, and the cheapest row of words |
 | [`kana.omg`](kana.omg), [`romaji.omg`](romaji.omg) | Japanese: letters to syllables, the cheapest row of words, and its parts |
-| [`files.omg`](files.omg) | Finds the words, and keeps the user's own |
+| [`files.omg`](files.omg) | Finds the words, and keeps the user's own; the Chinese and Japanese [voices](../speech/README.md) look theirs up with it |
 | [`names.omg`](names.omg) | Emoji and signs, and what they are called; the [voice](../speech/README.md) asks it too |
 | [`signs.omg`](signs.omg) | Looks for them by these names: a method for one sign |
 | [`make_pinyin.omg`](make_pinyin.omg), [`make_kana.omg`](make_kana.omg), [`make_signs.omg`](make_signs.omg) | Write the files in `data/`, and say from what and how |
