@@ -18,6 +18,8 @@ export PULSE_SERVER=unix:/tmp/sound/socket
 ./volume                   # who is playing, and how loud
 ./volume 1 40              # program 1 at 40 %
 ./volume mute
+./volume cards             # which sound cards there are
+./volume card usb-headset  # play on that one
 ```
 
 Build it: interpreted, it is too slow for more than one program.
@@ -41,7 +43,7 @@ Build it: interpreted, it is too slow for more than one program.
 | `--out`    | |
 | ---------- | --- |
 | `none`     | Nowhere; time passes all the same. The default. |
-| `/dev/dsp` | The sound card of OMG OS ([how it works there](../../os/README.md)). |
+| `/dev/dsp` | The [sound cards](#several-sound-cards) of OMG OS ([how they work there](../../os/README.md#programs)). |
 | `play`     | Through the `audio_` builtins: to the sound server of a Linux desktop, or to another one of these. |
 | `FILE.wav` | A sound file with everything that was played. |
 | `FILE`     | Bare samples, for a device or a pipe: `./soundd --out /dev/stdout \| aplay -f S16_LE -c 2 -r 48000`. |
@@ -50,11 +52,40 @@ The output is kept 40 milliseconds ahead of what is heard, the card 60
 and `play` 200 (`--lead` changes it). That is how long a change of volume or a pause
 takes to be heard.
 
+`--state FILE` keeps the volume of each sound card in a file, so that it
+is the same after a restart.
+
 Without `--socket` it listens where programs look by themselves:
 `$PULSE_SERVER`, `$PULSE_RUNTIME_PATH/native` or
 `$XDG_RUNTIME_DIR/pulse/native`. Only its owner can open the socket, and
 that is all the protection there is: the secret ("cookie") that programs
 send is not looked at. Stop it with Ctrl-C or SIGTERM.
+
+## Several sound cards
+
+With `--out /dev/dsp` it plays on one card at a time and looks once a
+second for others (`/proc/asound/cards`). Programs notice nothing of a
+change: they go on playing, and what the old card had not played yet,
+less than a tenth of a second, is lost.
+
+- **A new card** that it has never seen is played on at once, because
+  somebody has just plugged it in. It begins at half volume, or lower if
+  the sound was lower, since nobody knows how loud it is. If the sound
+  was muted, it stays so.
+- **A card that it knows** has the volume that it had. The one chosen
+  last comes before all others, whenever it is there: a headset that was
+  played on before is played on again when it is plugged in, unless
+  another card has been chosen since.
+- **When the card that plays is pulled out**, the one chosen before it
+  takes over. If the sound was muted, that one is muted too: a meeting
+  should not hear music because a cable came loose.
+- **`volume card NAME`**, or the window behind the loudspeaker in the bar,
+  chooses one. That is remembered as well.
+- **Without a card** it goes on as if it played, and `volume cards` says
+  that there is none. It looks for one all the same.
+
+To PulseAudio's programs each card is a sink, and the one that plays is
+the default: `pactl set-default-sink NAME` works.
 
 ## The files
 
@@ -64,8 +95,9 @@ send is not looked at. Stop it with Ctrl-C or SIGTERM.
 | `wire.omg`   | The packets of PulseAudio's protocol, written and read |
 | `mixer.omg`  | Streams, other rates, volumes, the sum. No sockets and no clock in it |
 | `out.omg`    | The outputs |
-| `client.omg` | For programs that show or set volumes, such as a control on the desktop: `connect`, `programs`, `set_volume`, `set_muted`, and `changed` to hear of changes |
-| `controls.omg` | Sliders for all volumes, for windows made with [`tools/ui`](../../ui/README.md). The bar of the desktop and the settings show them |
+| `cards.omg`  | Several sound cards: which one plays, and the volume of each |
+| `client.omg` | For programs that show or set volumes, such as a control on the desktop: `connect`, `programs`, `set_volume`, `set_muted`, `outputs` and `choose` for the cards, and `changed` to hear of changes |
+| `controls.omg` | Sliders for all volumes, and the choice of a card, for windows made with [`tools/ui`](../../ui/README.md). The bar of the desktop and the settings show them |
 | `volume.omg` | The command, made with `client.omg` |
 
 `client.omg` and `volume.omg` work with a real PulseAudio as well.
@@ -102,11 +134,14 @@ With nothing playing it wakes up once a second.
 
 ## What is missing
 
-- **Real cards.** `/dev/dsp` was tried with QEMU's HD Audio on OMG OS and
-  never on a real machine. `--out FILE` was tried with files and pipes,
+- **Real cards.** `/dev/dsp` was tried on OMG OS with QEMU's HD Audio and
+  with imitated USB headsets, and never on a real machine. `--out FILE` was tried with files and pipes,
   and goes by the computer's clock: a device whose clock is faster will
   run dry for a moment now and then.
-- **Volumes are forgotten** when a program ends and when the server does.
+- **Volumes of programs are forgotten** when they end. Those of the cards
+  are kept with `--state`.
+- **One card at a time.** A program cannot have a card of its own, and
+  two cards cannot play the same.
 - Too much at once is cut off at 16 bits, without a limiter.
 
 ## Tests
@@ -114,7 +149,7 @@ With nothing playing it wakes up once a second.
 `tests/run.sh sound`, see [`tests/sound.sh`](../../../tests/sound.sh):
 the mixer by itself on three back ends, and the server for real, with
 programs whose every sample is found again in the sum, one that is
-killed half way, and 3,000 damaged conversations
+killed half way, sound cards that come and go, and 3,000 damaged conversations
 (`OMG_FUZZ_SEED=7 tests/run.sh sound` for others).
 `OMG_TEST_SOUND=omg tests/run.sh video` runs the video player's checks
 against this server in place of PulseAudio.
