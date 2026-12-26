@@ -376,7 +376,8 @@ bin/omg --build tools/desktop/shell/shell.omg omg-shell
   with OMG OS go to `tools/desktop/usr/share/applications`.
 - What programs tell the screen reader (`_OMG_ACCESS`, `_OMG_WHOLE`) and
   the magnifier (`_OMG_FOCUS`) is secret: `server/reader.omg` decides who
-  may read it. A new property of that kind is added to its list.
+  may read it. A new property of that kind is added to its list. The
+  reader alone may type for the user (`_OMG_TYPE`).
 - What the reader says is decided in one place, `reader/words.omg`, and
   every line of it is tested: `tests/run.sh reader`
   ([how](../../tests/reader/README.md)).
@@ -395,6 +396,25 @@ What the screen reader speaks with
   long as there is sound. Whether it can be understood is measured by
   hand, before and after: `tests/speech/hear.py`.
 - Suite: `tests/run.sh speech`.
+
+## Braille: `tools/braille/`
+
+Texts in Braille and back, and displays on USB
+([its README](../../tools/braille/README.md),
+[ADR 35](../adr/0035-braille-displays.md)). The screen reader uses it:
+`reader/fingers.omg` decides what a display shows, `reader/keys.omg` what
+its keys mean.
+
+- `codes/` has a file for each language. The rules are facts; the tables
+  of liblouis are under the LGPL and may be compared with, not copied.
+- `typing.omg` has no tables of its own: a reading of cells counts when
+  `braille.omg` writes it with the same cells. A mistake in what comes
+  back is mostly one of the order in which readings are tried.
+- Devices are imitated by `tests/braille/things.omg`. A new kind of
+  display goes in there as well, with everything that it does oddly.
+- What a user does with a display is a script of the suite `reader`, with
+  the steps of `tests/braille/user.omg`.
+- Suites: `tests/run.sh braille reader`.
 
 ## Input methods: `tools/typing/`
 
