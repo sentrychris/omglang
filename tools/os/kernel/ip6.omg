@@ -74,7 +74,7 @@ proc ip6_send(proto, src, dst, len, hops) {
     alloc room := len
     if proto != IP_TCP { room := ip_room_for(net_cut, dst) }
     if len <= room {
-        return ip6_put(at, proto, src, dst, len, hops)
+        return ip6_sent(proto, len, ip6_put(at, proto, src, dst, len, hops))
     }
     room := (room - 8) & (-8)
     alloc id := rng_next() & 0xFFFFFFFF
@@ -87,11 +87,21 @@ proc ip6_send(proto, src, dst, len, hops) {
         put_be32(f + 4, id)
         alloc r := ip6_put(f, IP6_FRAGMENT, src, dst, n + 8, hops)
         if r != 1 {
-            return r
+            return ip6_sent(proto, len, r)
         }
+        tally(AT_IP6 + IpCount.frag_creates)
         done += n
     }
-    return 1
+    tally(AT_IP6 + IpCount.frag_oks)
+    return ip6_sent(proto, len, 1)
+}
+
+# As ip4_sent. What is about groups has a header with an option before the message.
+proc ip6_sent(proto, len, r) {
+    if (proto == IP6_ICMP or proto == IP6_HOP_OPTIONS) and r != NET_ENETUNREACH {
+        tally_icmp_out(AT_ICMP6, __peek8(net_tx + IP_PAYLOAD + (proto == IP6_HOP_OPTIONS) * 8))
+    }
+    return tally_sent(AT_IP6, IP6_HDR, len, r)
 }
 
 # One packet, whose data is at `at`. Before that is room for the headers.
@@ -112,12 +122,13 @@ proc ip6_put(at, proto, src, dst, len, hops) {
         return lo_send(h, IP6_HDR + len, IFACE_LO)
     }
     if net_present == 0 {
-        return NET_ENETDOWN
+        return NET_ENETUNREACH
     }
     __memcpy(frame + 6, net_mac, 6)
     put_be16(frame + 12, ETH_IP6)
     alloc total := ETH_HDR + IP6_HDR + len
     if __peek8(dst) == 0xFF {
+        tally_many(AT_IP6 + IpCount.out_mcast, IP6_HDR + len)
         ip6_group_mac(frame, dst)
         if net_us != 0 and mg_is_ours(NET_IFACE, dst) { lo_send(h, IP6_HDR + len, NET_IFACE) }
         if hops == 0 {
@@ -146,12 +157,12 @@ proc ip6_frame(h, len) {
     }
     if ip6_is_ours(h + 8) != 0 or addr_same(h + 24, ip6_self) {
         ip_rx_bad += 1
-        return 0
+        return tally_came(AT_IP6, len)
     }
     # Nor what is for a group inside one machine.
     if __peek8(h + 24) == 0xFF and (__peek8(h + 25) & 15) <= 1 {
         ip_rx_bad += 1
-        return 0
+        return tally_came(AT_IP6, len)
     }
     return ip6_input(h, len)
 }
@@ -184,23 +195,37 @@ proc ip6_options_ok(h, p, size) {
     return 1
 }
 
+# A packet whose headers make no sense.
+proc ip6_bad() {
+    ip_rx_bad += 1
+    return tally(AT_IP6 + IpCount.in_hdr_errors)
+}
+
 proc ip6_input(h, len) {
+    tally_came(AT_IP6, len)
     if len < IP6_HDR {
-        ip_rx_bad += 1
-        return 0
+        return ip6_bad()
     }
     alloc left := get_be16(h + 4)
     alloc src := h + 8
     alloc dst := h + 24
     # An IPv4 address in here could get around every check that IPv4 has.
-    if __lsr(__peek8(h), 4) != 6 or IP6_HDR + left > len or __peek8(src) == 0xFF or addr_is_v4(src) or addr_is_v4(dst) {
+    if __lsr(__peek8(h), 4) != 6 {
+        return ip6_bad()
+    }
+    if fr_whole == 0 { tally(AT_IP6 + IpCount.in_no_ect + (__lsr(__peek8(h + 1), 4) & 3) * 8) }
+    if IP6_HDR + left > len {
         ip_rx_bad += 1
-        return 0
+        return tally(AT_IP6 + IpCount.in_truncated)
+    }
+    if __peek8(src) == 0xFF or addr_is_v4(src) or addr_is_v4(dst) {
+        return ip6_bad()
     }
     alloc ours := ip6_is_ours(dst)
-    if ours == 0 and (__peek8(dst) != 0xFF or mg_is_ours(net_in_card, dst) == 0) {
-        ip_rx_other += 1
-        return 0
+    alloc group := __peek8(dst) == 0xFF
+    if group and fr_whole == 0 { tally_many(AT_IP6 + IpCount.in_mcast, IP6_HDR + left) }
+    if ours == 0 and (group == 0 or mg_is_ours(net_in_card, dst) == 0) {
+        return group ? 0 : tally(AT_IP6 + IpCount.in_addr_errors)
     }
     net_in_hops := __peek8(h + 7)
     net_in_tos := (get_be16(h) >> 4) & 255
@@ -209,8 +234,7 @@ proc ip6_input(h, len) {
     alloc p := h + IP6_HDR
     loop next == IP6_HOP_OPTIONS or next == IP6_ROUTING or next == IP6_FRAGMENT or next == IP6_OPTIONS {
         if left < 8 {
-            ip_rx_bad += 1
-            return 0
+            return ip6_bad()
         }
         alloc size := (__peek8(p + 1) + 1) * 8
         if next == IP6_FRAGMENT {
@@ -219,13 +243,11 @@ proc ip6_input(h, len) {
                 if addr_is_none(src) {
                     return 0
                 }
-                ip_rx_fragments += 1
                 return fr_input6(h, p + 8 - h, p + left - h)
             }                               # otherwise it is the first and the last one
         }
         if size > left or (next == IP6_HOP_OPTIONS and p != h + IP6_HDR) {
-            ip_rx_bad += 1
-            return 0
+            return ip6_bad()
         }
         if next == IP6_ROUTING and __peek8(p + 3) != 0 {
             icmp6_complain(h, ICMP6_PROBLEM, 0, p + 2 - h)
@@ -233,14 +255,18 @@ proc ip6_input(h, len) {
         }
         if next == IP6_HOP_OPTIONS or next == IP6_OPTIONS {
             if ip6_options_ok(h, p, size) == 0 {
-                ip_rx_bad += 1
-                return 0
+                return ip6_bad()
             }
         }
         next := __peek8(p)
         said := p
         p += size
         left -= size
+    }
+    if next == IP6_ICMP or next == IP_UDP or next == IP_TCP {
+        tally(AT_IP6 + IpCount.in_delivers)
+    } elif next != IP6_NOTHING {
+        tally(AT_IP6 + IpCount.in_unknown_protos)
     }
     if next == IP6_ICMP {
         return icmp6_input(h, p, left)
@@ -305,7 +331,7 @@ proc icmp6_complain(h, type, code, about) {
         return 0
     }
     if icmp_may_complain() == 0 {
-        return 0
+        return tally(AT_ICMP6 + IcmpCount.out_limited)
     }
     alloc src := h + 24
     if __peek8(src) == 0xFF {
@@ -323,11 +349,18 @@ proc icmp6_complain(h, type, code, about) {
 proc icmp6_input(h, p, len) {
     alloc src := h + 8
     alloc dst := h + 24
-    if len < 8 or net_sum_end(net_sum(net_sum_pseudo(src, dst, IP6_ICMP, len), p, len)) != 0 {
+    tally(AT_ICMP6 + IcmpCount.in_msgs)
+    if net_sum_end(net_sum(net_sum_pseudo(src, dst, IP6_ICMP, len), p, len)) != 0 {
         ip_rx_bad += 1
-        return 0
+        tally(AT_ICMP6 + IcmpCount.in_csum_errors)
+        return tally(AT_ICMP6 + IcmpCount.in_errors)
+    }
+    if len < 8 {
+        ip_rx_bad += 1
+        return tally(AT_ICMP6 + IcmpCount.in_errors)
     }
     alloc type := __peek8(p)
+    tally(AT_ICMP6 + IcmpCount.in_types + type * 8)
     raw_input(IP6_ICMP, src, dst, type, p, len)
     if type >= ND_FIRST and type <= ND_LAST {
         # A router lowers the 255 when it passes a packet on. So these come from

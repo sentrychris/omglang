@@ -287,6 +287,7 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/procfs.omg`](kernel/procfs.omg) | The files in `/proc`, and the counting of processor time and load for them |
 | [`tools/os/kernel/procfd.omg`](kernel/procfd.omg) | The open files and the memory of a program in `/proc/N/fd` and `/proc/N/maps`, and `/dev/fd`, `/dev/stdin` and so on |
 | [`tools/os/kernel/nettab.omg`](kernel/nettab.omg) | Those of them that tell about the network: open sockets, routes, neighbours, addresses |
+| [`tools/os/kernel/counters.omg`](kernel/counters.omg) | And about what has happened there how often, for `netstat -s`, `nstat` and `ss -s` |
 | [`tools/os/kernel/listing.omg`](kernel/listing.omg) | The directories of all these files |
 | [`tools/os/kernel/local.omg`](kernel/local.omg) | Sockets between programs on the same machine |
 | [`tools/os/kernel/rights.omg`](kernel/rights.omg) | Open files that programs hand to each other through these, and who has sent something |

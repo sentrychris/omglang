@@ -39,7 +39,6 @@ alloc NET_EINVAL        := -22
 alloc NET_EMSGSIZE      := -90
 alloc NET_EAFNOSUPPORT  := -97
 alloc NET_EADDRINUSE    := -98
-alloc NET_ENETDOWN      := -100
 alloc NET_ENETUNREACH   := -101
 alloc NET_ENOBUFS       := -105
 alloc NET_ETIMEDOUT     := -110
@@ -66,9 +65,6 @@ alloc net_in_hops       := 0               # from the one that is looked at
 alloc net_in_tos        := 0
 
 alloc ip_rx_bad         := 0               # broken headers and checksums
-alloc ip_rx_fragments   := 0               # pieces of packets: frag.omg
-alloc ip_rx_other       := 0               # not for us
-alloc ip_tx_unreachable := 0
 
 # === Bytes in Network Order =================================================
 
@@ -551,7 +547,6 @@ proc arp_tick() {
             alloc tries := __peek64(e + ARP_TRIES) + 1
             if st == 2 or tries >= ARP_TRIES_MAX {
                 if st == 1 {
-                    ip_tx_unreachable += 1
                     alloc held := __peek64(e + ARP_HELD)
                     loop held != 0 {
                         fail_4(ICMP_UNREACHABLE, 1, net_ip_addr, __peek64(held + HE_LEN) - ETH_HDR - IP_HDR)
@@ -804,7 +799,7 @@ proc ip4_send(proto, src, dst, len) {
     if len <= room {
         # Whether routers may split it.
         alloc keep := net_cut >= CUT_HERE and net_cut <= CUT_PROBE
-        return ip4_put(at, proto, from, to, len, id, keep * 0x4000)
+        return ip4_sent(proto, len, ip4_put(at, proto, from, to, len, id, keep * 0x4000))
     }
     room := room & (-8)
     alloc done := 0
@@ -813,11 +808,20 @@ proc ip4_send(proto, src, dst, len) {
         alloc more := done + n < len
         alloc r := ip4_put(at + done, proto, from, to, n, id, __lsr(done, 3) | (more * 0x2000))
         if r != 1 {
-            return r
+            return ip4_sent(proto, len, r)
         }
+        tally(AT_IP4 + IpCount.frag_creates)
         done += n
     }
-    return 1
+    tally(AT_IP4 + IpCount.frag_oks)
+    return ip4_sent(proto, len, 1)
+}
+
+proc ip4_sent(proto, len, r) {
+    if proto == IP_ICMP and r != NET_ENETUNREACH {
+        tally_icmp_out(AT_ICMP4, __peek8(net_tx + IP_PAYLOAD))
+    }
+    return tally_sent(AT_IP4, proto == IP_IGMP ? IP_HDR + 4 : IP_HDR, len, r)
 }
 
 # One packet, whose data is at `at`. Before that is room for the headers. `split` is what
@@ -851,11 +855,12 @@ proc ip4_put(at, proto, src, dst, len, id, split) {
         return lo_send(h, size + len, IFACE_LO)
     }
     alloc group := __lsr(dst, 28) == 14
+    if group { tally_many(AT_IP4 + IpCount.out_mcast, size + len) }
     if group and net_via == IFACE_LO {
         return lo_send(h, size + len, IFACE_LO)
     }
     if net_present == 0 {
-        return NET_ENETDOWN
+        return NET_ENETUNREACH
     }
     __memcpy(frame + 6, net_mac, 6)
     put_be16(frame + 12, ETH_IP)
@@ -866,6 +871,8 @@ proc ip4_put(at, proto, src, dst, len, id, split) {
         if group {
             mg_mac_of(frame, addr_set_v4(mg_scratch, dst))
             if back { back := mg_is_ours4(NET_IFACE, dst) }
+        } else {
+            tally_many(AT_IP4 + IpCount.out_bcast, size + len)
         }
         if back { lo_send(h, size + len, NET_IFACE) }
         if __peek8(h + 8) == 0 {
@@ -960,20 +967,33 @@ proc held_send(at, mac) {
 
 # === IPv4: Receiving ========================================================
 
+# A packet whose header makes no sense.
+proc ip4_bad() {
+    ip_rx_bad += 1
+    return tally(AT_IP4 + IpCount.in_hdr_errors)
+}
+
 proc ip_input(h, len) {
+    tally_came(AT_IP4, len)
     if len < IP_HDR {
-        ip_rx_bad += 1
-        return 0
+        return ip4_bad()
     }
     alloc hlen := (__peek8(h) & 15) * 4
     alloc total := get_be16(h + 2)
-    if __lsr(__peek8(h), 4) != 4 or hlen < IP_HDR or total < hlen or total > len {
-        ip_rx_bad += 1
-        return 0
+    if __lsr(__peek8(h), 4) != 4 or hlen < IP_HDR {
+        return ip4_bad()
     }
+    if fr_whole == 0 { tally(AT_IP4 + IpCount.in_no_ect + (__peek8(h + 1) & 3) * 8) }
     if net_sum_end(net_sum(0, h, hlen)) != 0 {
+        tally(AT_IP4 + IpCount.in_csum_errors)
+        return ip4_bad()
+    }
+    if total > len {
         ip_rx_bad += 1
-        return 0
+        return tally(AT_IP4 + IpCount.in_truncated)
+    }
+    if total < hlen {
+        return ip4_bad()
     }
     alloc src := get_be32(h + 12)
     alloc dst := get_be32(h + 16)
@@ -982,12 +1002,10 @@ proc ip_input(h, len) {
     alloc bcast := net_is_broadcast(dst)
     if __lsr(dst, 28) == 14 {
         if mg_is_ours4(net_in_card, dst) == 0 {
-            ip_rx_other += 1
             return 0
         }
     } elif ours == 0 and bcast == 0 and net_ip != 0 {
-        ip_rx_other += 1
-        return 0
+        return tally(AT_IP4 + IpCount.in_addr_errors)
     }
     # Nobody can be answered at no address, a group's or everybody's. Some switches have
     # none, and ask which groups we want.
@@ -998,14 +1016,21 @@ proc ip_input(h, len) {
     }
     addr_set_v4(ip_src, src)
     addr_set_v4(ip_dst, dst)
+    if fr_whole == 0 and ours == 0 {
+        tally_many(AT_IP4 + (bcast ? IpCount.in_bcast : IpCount.in_mcast), total)
+    }
     if (get_be16(h + 6) & 0x3FFF) != 0 {
-        ip_rx_fragments += 1
         return fr_input(h, hlen, total)
     }
     alloc p := h + hlen
     alloc plen := total - hlen
     net_in_hops := __peek8(h + 8)
     net_in_tos := __peek8(h + 1)
+    if proto == IP_UDP or proto == IP_TCP or proto == IP_ICMP or proto == IP_IGMP {
+        tally(AT_IP4 + IpCount.in_delivers)
+    } else {
+        tally(AT_IP4 + IpCount.in_unknown_protos)
+    }
     if proto == IP_UDP {
         if udp_input(ip_src, ip_dst, p, plen) == 0 and ours != 0 {
             icmp_complain(h, ICMP_UNREACHABLE, 3)
@@ -1043,7 +1068,7 @@ proc eth_input(frame, len) {
             alloc src := get_be32(frame + ETH_HDR + 12)
             if net_is_ours(src) != 0 or __peek8(frame + ETH_HDR + 16) == 127 {
                 ip_rx_bad += 1
-                return 0
+                return tally_came(AT_IP4, len - ETH_HDR)
             }
         }
         return ip_input(frame + ETH_HDR, len - ETH_HDR)
@@ -1819,7 +1844,11 @@ proc dg_begin(sk, once, addr, port, size) {
     # Every piece needs a place in the card's queue.
     if size > room and room != LO_ROOM { net_wait_for_card(__udiv(size, room - 16) + 2) }
     alloc err := udp_take_error(sk)
-    if err == 0 and __peek64(sk + SK_KIND) != SK_RAW { err := udp_name(sk) }
+    if err != 0 {
+        tally(ip_at(addr) + IpCount.out_discards)
+        return err
+    }
+    if __peek64(sk + SK_KIND) != SK_RAW { err := udp_name(sk) }
     if err != 0 {
         return err
     }
@@ -1855,15 +1884,18 @@ proc dg_begin(sk, once, addr, port, size) {
         if __peek64(once + ONCE_NEAR) != 0 { dg_near := 1 }
     }
     err := sk_no_way(sk, addr, dg_only, dg_near)
+    if err == NET_ENETUNREACH { tally(ip_at(addr) + IpCount.out_no_routes) }
     if err != 0 {
         return err
     }
     if group and dg_via == IFACE_LO and addr_is_v4(addr) == 0 {
+        tally(AT_IP6 + IpCount.out_no_routes)
         return NET_ENETUNREACH              # as on Linux
     }
     if addr_is_none(dg_src) or addr_is_many(dg_src) {
         dg_src := sk_source_for(sk, addr, dg_via)
         if group and addr_is_none(dg_src) {
+            tally(ip_at(addr) + IpCount.out_no_routes)
             return NET_ENETUNREACH
         }
         return 0
@@ -1913,6 +1945,11 @@ proc udp_send_with(sk, once, addr, port, data, len) {
         __poke16(u + 6, sum)
     }
     r := dg_send(IP_UDP, addr, UDP_HDR + len)
+    if r == 1 {
+        tally(udp_at(addr) + UdpCount.out_datagrams)
+    } elif r == NET_ENOBUFS {
+        tally(udp_at(addr) + UdpCount.sndbuf_errors)
+    }
     lo_settle()
     net_release()
     if r == 1 {
@@ -1943,6 +1980,7 @@ proc udp_next(sk, keep) {
                 }
                 __poke64(sk + SK_RX_COUNT, __peek64(sk + SK_RX_COUNT) - 1)
                 __poke64(sk + SK_RX_BYTES, __peek64(sk + SK_RX_BYTES) - len - DG_HDR)
+                if __peek64(sk + SK_KIND) == SK_UDP { tally(udp_at(d + DG_ADDR) + UdpCount.in_datagrams) }
             }
         }
     }
@@ -1998,9 +2036,11 @@ proc udp_room(sk) {
 proc dg_put(sk, src, port, dst, p, n) {
     # As on Linux there is room as long as what waits is not more than what may wait.
     alloc d := 0
-    if __peek64(sk + SK_RX_BYTES) <= udp_room(sk) { d := kmalloc(DG_HDR + n) }
+    alloc room := __peek64(sk + SK_RX_BYTES) <= udp_room(sk)
+    if room { d := kmalloc(DG_HDR + n) }
     if d == 0 {
         __poke64(sk + SK_RX_LOST, __peek64(sk + SK_RX_LOST) + 1)
+        if __peek64(sk + SK_KIND) == SK_UDP { tally_udp_lost(udp_at(src), room) }
         return 0
     }
     __poke64(d, 0)
@@ -2030,13 +2070,11 @@ proc dg_put(sk, src, port, dst, p, n) {
 # A UDP packet from the network (under the lock). Returns 0 when there is nobody at
 # its port.
 proc udp_input(src, dst, u, len) {
-    if len < UDP_HDR {
-        ip_rx_bad += 1
-        return 1
-    }
-    alloc ulen := get_be16(u + 4)
+    alloc at := udp_at(dst)
+    alloc ulen := len < UDP_HDR ? 0 : get_be16(u + 4)
     if ulen < UDP_HDR or ulen > len {
         ip_rx_bad += 1
+        tally(at + UdpCount.in_errors)
         return 1
     }
     # Only with IPv4 it may be without a checksum, unless the program has said that it is
@@ -2045,6 +2083,7 @@ proc udp_input(src, dst, u, len) {
     if lo_now == 0 and __peek16(u + 6) != 0 {
         if net_sum_end(net_sum(net_sum_pseudo(src, dst, IP_UDP, ulen), u, ulen)) != 0 {
             ip_rx_bad += 1
+            tally_udp_sum(at)
             return 1
         }
     }
@@ -2052,12 +2091,14 @@ proc udp_input(src, dst, u, len) {
     if addr_is_many(dst) == 0 { sk := udp_find(src, get_be16(u), dst, get_be16(u + 2)) }
     if bare and (sk == 0 or (__peek64(sk + SK_OPTIONS) & SKO_NO_SUM6_IN) == 0) {
         ip_rx_bad += 1
+        tally_udp_sum(at)
         return 1
     }
     if addr_is_many(dst) {
         return udp_to_many(src, get_be16(u), dst, get_be16(u + 2), u + UDP_HDR, ulen - UDP_HDR)
     }
     if sk == 0 {
+        tally(at + UdpCount.no_ports)
         return fw_silent(IP_UDP, src, get_be16(u + 2))
     }
     alloc verdict := fw_datagram(sk, src, get_be16(u))
@@ -2071,14 +2112,17 @@ proc udp_input(src, dst, u, len) {
 # The `n` bytes at p are for a group, or for everybody: each socket gets them.
 proc udp_to_many(src, sport, dst, dport, p, n) {
     alloc sk := sk_port_first(dport)
+    alloc some := 0
     loop sk != 0 {
         if udp_fits(sk, src, sport, dst, dport) {
             if mg_wants(sk, dst) {
+                some := 1
                 if fw_datagram(sk, src, sport) == FW_ALLOW { dg_put(sk, src, sport, dst, p, n) }
             }
         }
         sk := sk_port_next(sk)
     }
+    if some == 0 { tally(udp_at(dst) + UdpCount.ignored_multi) }
     return 1
 }
 
@@ -2101,7 +2145,7 @@ proc ip_init() {
     fail_by := addrs + 80
     dg_from := addrs + 96
     way_table := kcalloc(WAY_MAX * WAY_SIZE)
-    if way_table == 0 or sk_init() == 0 or tcp_init() == 0 or fr_init() == 0 or mg_init() == 0 {
+    if way_table == 0 or counters_init() == 0 or sk_init() == 0 or tcp_init() == 0 or fr_init() == 0 or mg_init() == 0 {
         return 0
     }
     return ip6_init()
