@@ -107,7 +107,7 @@ osu_machine() {
 
 # Two machines beside each other, with about the same work.
 osu_one=(awk calc curl dates deep diff edit host lines list names patch pdf ping ss sums typing unpack vi)
-osu_two=(bytes extras find modes nc net network pages raw signals sort space swap system text traceroute wget xargs)
+osu_two=(bytes calls extras find modes nc net network pages raw signals sort space swap system text traceroute wget xargs)
 if [ -n "${OS_UNIX:-}" ]; then
     read -ra osu_one <<< "$OS_UNIX"
     osu_two=()
