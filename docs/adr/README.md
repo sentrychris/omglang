@@ -34,6 +34,7 @@ replaced it.
 | [30](0030-filesystems-as-programs.md) | Filesystems of other systems are programs, which speak FUSE | accepted; the programs are built |
 | [32](0032-machine-code-for-arm.md) | Machine code for ARM comes from the same back end, with its instructions apart | accepted; built |
 | [33](0033-machine-code-for-macos.md) | Programs for macOS call its C library, and `omg` writes and signs the file | accepted; built |
+| [34](0034-sleep.md) | Sleep is standing still, and a program decides when | accepted; built, on no real notebook yet |
 
 To add one, copy the headings of a page here: *Context*, *Decision*,
 *Why not something else*, *Consequences*. Keep it to a page.
