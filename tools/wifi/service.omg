@@ -11,7 +11,8 @@
 #    "why": "", "how": "", "about": null}
 #
 # `adapter` is "" when there is none. `state` is
-#   "absent"    no adapter, or none that works: `why`, and `firmware` when only that file is missing
+#   "absent"    no adapter, or none that works: `why`. When only a file of its maker is missing
+#               `firmware` is its name and `source` where it can be had
 #   "starting"  there is one, and it is being switched on
 #   "off"       the radio is off because somebody wanted that
 #   "looking", "joining", "in"
@@ -34,14 +35,18 @@
 #   {"do": "known"}                  {"known": [{id, name, protected}, ...]}, the last one first
 #   {"do": "forget", "id": "..."}    {"ok": true}
 #   {"do": "on"}, {"do": "off"}      {"ok": true}
+#   {"do": "firmware", "bytes": "..."}    that file, in base64: {"ok": true} when it is one for this
+#                                    adapter. It is kept, and the adapter is switched on
 #
 # Everybody may listen. Asking is for root and for who sits at the computer, as they could also
 # plug in a cable. Passwords never come out of here.
 
+import "std/bytes" as bytes
 import "std/dict" as dict
 import "std/json" as json
 import "std/list" as list
 import "std/str" as str
+import "lib/firmware.omg" as firmware
 import "lib/jobs.omg" as jobs
 import "lib/keeper.omg" as keeper
 import "lib/known.omg" as known
@@ -51,13 +56,16 @@ alloc BROKEN := 5000                    # and until one that did not work is tri
 alloc BROKEN_MOST := 300000             # which gets longer up to this
 alloc POWER := 60000                    # between two tries to hear when the computer sleeps
 alloc MOST := 32                        # programs that listen
-alloc LONGEST := 4096                   # bytes in what one of them says
+alloc LONGEST := 4096                   # bytes in what one of them says,
+alloc LONGEST_FILE := firmware.MOST * 4 // 3 + 100      # and when it may hand in a file
 
 # `world` is the computer:
 #   socket, file                   where we listen, and where the networks are
 #   mark()                         a text that is another one when something was plugged in or out
 #   find()                         an adapter, or none
 #   name(found)                    what it is called
+#   needs(found)                   the file of its maker: {name, source, fits(bytes)}
+#   store                          where such files are: lib/firmware.omg
 #   open(found, on)                begin with it: lib/adapter.omg
 #   may(user)                      whether this one may ask, {uid, ...} or none
 #   power                          the socket that says when the computer sleeps, or ""
@@ -69,6 +77,7 @@ class Service {
         self.adapter := none
         self.keeper := none
         self.name := ""
+        self.found := none
         self.trouble := {why: "", firmware: ""}
         self.mark := ""
         self.pause := BROKEN
@@ -107,6 +116,7 @@ class Service {
             return self.changed()
         }
         self.name := self.world.name(found)
+        self.found := found
         emit f"{self.name}: found"
         self.trouble := {why: "", firmware: ""}
         # It can end before we have it.
@@ -122,12 +132,12 @@ class Service {
         return self.changed()
     }
     proc gone(why, how) {
-        emit f"{self.name}: {how == "firmware" ? why + " is missing" : why}"
+        emit f"{self.name}: {why}"
         alloc k := self.keeper
         self.adapter := none
         self.keeper := none
         if k != none { k.lost() }
-        self.trouble := how == "firmware" ? {why: "a file of its maker is missing", firmware: why} : {why: why, firmware: ""}
+        self.trouble := {why: why, firmware: how == "firmware" ? self.world.needs(self.found).name : ""}
         if how == "unplugged" {
             self.name := ""
             self.trouble := {why: "", firmware: ""}
@@ -137,7 +147,7 @@ class Service {
             self.jobs.at(self.pause, proc() { return self._begin() })
             self.pause := self.pause * 2 > BROKEN_MOST ? BROKEN_MOST : self.pause * 2
         } else {
-            self._wait_for(why)
+            self._wait_for(self.trouble.firmware)
         }
         return self.changed()
     }
@@ -145,7 +155,8 @@ class Service {
     proc _wait_for(file) {
         return self.jobs.at(LOOKS * 2, proc() {
             if self.adapter != none or self.trouble.firmware != file { return none }
-            return file_exists(file) ? self._begin() : self._wait_for(file)
+            alloc b := self.world.store.read(file)
+            return b != none and self.world.needs(self.found).fits(b) == "" ? self._begin() : self._wait_for(file)
         })
     }
     # From the station, by way of the adapter.
@@ -177,7 +188,10 @@ class Service {
         if self.keeper != none { return {**n, **self.keeper.now()} }
         n.state := self.name == "" or self.trouble.why != "" ? "absent" : "starting"
         n.why := self.trouble.why
-        if self.trouble.firmware != "" { n.firmware := self.trouble.firmware }
+        if self.trouble.firmware != "" {
+            n.firmware := self.trouble.firmware
+            n.source := self.world.needs(self.found).source
+        }
         return {**n, id: "", name: "", strength: 0, channel: 0, kind: "", how: "", about: none}
     }
 
@@ -235,7 +249,7 @@ class Service {
             return none
         }
         tcp_nonblocking(h, true)
-        alloc l := {h: h, part: "", user: tcp_peer_user(h)}
+        alloc l := {h: h, part: "", deaf: false, user: tcp_peer_user(h)}
         append(self.listeners, l)
         return self._say(l, json.stringify(self.now()) + "\n")
     }
@@ -247,6 +261,7 @@ class Service {
         return none
     }
     proc _answer(l, m) { return l in self.listeners ? self._say(l, json.stringify(m) + "\n") : none }
+    proc _refuse(l) { return self._answer(l, {ok: false, how: "refused", why: "only somebody who sits at the computer may do that"}) }
     proc _hang_up(l) {
         if not (l in self.listeners) { return none }
         self.listeners := [x for x in self.listeners if x.h != l.h]
@@ -255,18 +270,30 @@ class Service {
     }
     proc _listen(l) {
         alloc b := to_bytes([])
-        try { b := tcp_read(l.h, LONGEST) } except e { }
+        try { b := tcp_read(l.h, 65536) } except e { }
         if length(b) == 0 { return self._hang_up(l) }
         alloc all := str.split(l.part + bytes_to_string(b), "\n")
+        if l.deaf {
+            if length(all) == 1 { return none }
+            all[0] := ""
+            l.deaf := false
+        }
         l.part := all[length(all) - 1]
-        if length(l.part) > LONGEST { return self._hang_up(l) }
+        if length(l.part) > LONGEST_FILE { return self._hang_up(l) }
+        if length(l.part) > LONGEST and not self.world.may(l.user) {
+            # The answer is the same whatever comes, so the rest of it need not be kept.
+            l.part := ""
+            l.deaf := true
+            self._refuse(l)
+        }
         for line in all[:length(all) - 1] {
+            if line == "" { continue }
             alloc m := none
             try {
                 m := json.parse(line)
                 m := {
                     what: dict.get(m, "do", ""), id: f"{dict.get(m, "id", "")}", hidden: dict.get(m, "hidden", false) == true,
-                    password: dict.get(m, "password", none) == none ? none : f"{m.password}",
+                    password: dict.get(m, "password", none) == none ? none : f"{m.password}", bytes: dict.get(m, "bytes", ""),
                 }
             } except e { return self._hang_up(l) }
             self._do(l, m)
@@ -275,7 +302,7 @@ class Service {
     }
     proc _do(l, m) {
         if m.what == "" { return none }
-        if not self.world.may(l.user) { return self._answer(l, {ok: false, how: "refused", why: "only somebody who sits at the computer may do that"}) }
+        if not self.world.may(l.user) { return self._refuse(l) }
         alloc k := self.keeper
         if m.what == "look" {
             if k == none { return self._answer(l, {networks: [], done: true}) }
@@ -285,6 +312,10 @@ class Service {
         if m.what == "join" {
             if k == none { return self._answer(l, {ok: false, how: "absent", why: "there is no adapter for Wi-Fi that works"}) }
             return k.join(m.id, m.password, m.hidden, proc(r) { return self._answer(l, r) })
+        }
+        if m.what == "firmware" {
+            alloc why := self._take_file(m.bytes)
+            return self._answer(l, why == "" ? {ok: true} : {ok: false, how: "refused", why: why})
         }
         if m.what == "known" {
             alloc all := list.sort_by(self.known.networks, proc(a, b) { return b.used - a.used })
@@ -299,6 +330,21 @@ class Service {
             self.changed()
         } else { return self._answer(l, {ok: false, how: "refused", why: "nobody knows how to do that"}) }
         return self._answer(l, self.known.trouble == "" ? {ok: true} : {ok: false, how: "refused", why: self.known.trouble})
+    }
+
+    # The file of the maker, from somebody who has got it. Why it is of no use, or "".
+    proc _take_file(text) {
+        if self.name == "" { return "there is no adapter that it could be for" }
+        if self.keeper != none or self.adapter != none { return f"{self.name} works already" }
+        alloc needs := self.world.needs(self.found)
+        try {
+            alloc b := bytes.base64_decode(text)
+            if needs.fits(b) != "" { return needs.fits(b) }
+            self.world.store.keep(needs.name, b)
+        } except e { return f"it cannot be kept: {e}" }
+        emit f"{self.name}: somebody has handed in {needs.name}"
+        self._begin()
+        return ""
     }
 
     # --- the loop -------------------------------------------------------------------
