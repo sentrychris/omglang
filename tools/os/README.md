@@ -261,7 +261,7 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/tcp_urgent.omg`](kernel/tcp_urgent.omg) | Urgent data: `MSG_OOB`, `SIOCATMARK`, `SO_OOBINLINE`, `SIGURG` |
 | [`tools/os/kernel/dns.omg`](kernel/dns.omg) | The address behind a name: asks the DNS servers that DHCP, an IPv6 router or `/etc/network` named, over UDP and, for long answers, TCP, and remembers 16 names |
 | [`tools/os/kernel/net_test.omg`](kernel/net_test.omg) | The network's part of the boot self-test, and the services that `tests/os-net` talks to with `net=echo` |
-| [`tools/os/kernel/dhcp.omg`](kernel/dhcp.omg) | DHCP client: asks for an address when the link comes up, renews the lease, and gives the address up when it ends |
+| [`tools/os/kernel/dhcp.omg`](kernel/dhcp.omg) | DHCP client: asks for an address when the link comes up, renews the lease, asks after a sleep whether the address is still right, and gives it up when its time ends |
 | [`tools/os/kernel/netcfg.omg`](kernel/netcfg.omg) | Where the address comes from: the `sys/address` task does what `/etc/network` says, or asks by DHCP, and checks that nobody else has the address |
 | [`tools/os/kernel/firewall.omg`](kernel/firewall.omg) | Who may call this machine and whom it may call: the rules in `/etc/firewall`, and answers to datagrams, which need no rule |
 | [`tools/os/kernel/vt.omg`](kernel/vt.omg) | What is on the console: lines of characters with colours, scrollback, a second screen for full-screen programs, and xterm's escape sequences |
@@ -393,6 +393,8 @@ dns 192.168.1.1
 `address dhcp` is the same as no address. With DHCP the file can still name the DNS server; the gateway comes from DHCP. When a line makes no sense, nothing in the file counts, and `net` says which line it is. Changing the file is all it takes to change the network: the kernel reads it again within a second or so after something was written to the disk. The command `net` with an address writes it. Connections survive when the address stays the same.
 
 Before it uses an address, the kernel asks the network three times, in 0.6 seconds, whether somebody has it. If so, it refuses the address (to the DHCP server, too) and tries again after 10 seconds. When another machine takes the address later, the kernel keeps it, contradicts at most every 10 seconds, and `net` names the other one.
+
+While the computer sleeps, its network card is off, so that packets for others do not wake it. Afterwards it may be in another place. The kernel asks whoever gives out the addresses there whether its own is still right, and all connections go on meanwhile: the time of the sleep does not count for them. For the address it does. If its time has run out, or this is another network, the kernel gives it up and asks for a new one, and says that it would like to have the same again. With IPv6 it looks for routers and checks its addresses, as when somebody plugs in the cable. When nobody answers, everything stays as it was for as long as it was granted.
 
 With IPv6 nobody has to set anything up. The kernel makes an address for this network out of the number of the card (`fe80::…`) and asks for a router. If one says which network this is, the kernel takes one more address there. Its second half is random and changes with every start, so that nobody can recognise the machine by it. The router can name DNS servers too. A second one is used when the first does not answer, and so are other routers. Before it uses an address, the kernel asks for a second whether somebody has it. It makes up another random one in that case, up to three times. `/etc/network` can say more, on lines of their own:
 
@@ -878,7 +880,7 @@ tools/os/run-qemu.sh omgos.img -fw_cfg 'name=opt/omgos/cmdline,string=console=se
 | ------ | ------ |
 | `console=serial` | Every line on the console also goes to COM1, as `[TERM] ...` |
 | `selftest=full` | The boot self-test may write to the disk (it creates, copies, renames and deletes files, and uses the space of the last two if nothing is there), cuts the power to a small filesystem in memory at every one of its writes, sets the clock chip to other years for a moment, and starts seven tasks that break the rules to see that each is stopped |
-| `net=echo` | For tests: send back what arrives on UDP and TCP port 7, call whoever asks for it on UDP port 8 (and send the way BBR does if they want that), and look up the names that arrive on UDP port 9 |
+| `net=echo` | For tests: send back what arrives on UDP and TCP port 7, call whoever asks for it on UDP port 8 (and send the way BBR does if they want that), look up the names that arrive on UDP port 9, and let the network sleep for as long as somebody says on UDP port 10 |
 | `net=deaf` | For tests: a network card that never interrupts |
 | `init=none` | `/bin/init` is not started, if there is one |
 | `terminal=root` | For tests: the console takes commands also while `/bin/init` runs. All of them are root's |

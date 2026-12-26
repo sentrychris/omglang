@@ -34,6 +34,9 @@ alloc net_tx_frames     := 0
 alloc net_tx_bytes      := 0
 alloc net_tx_dropped    := 0
 alloc net_tx_waiting    := 0               # frames that the card has not been told of
+alloc net_resting       := 0               # 1: the computer sleeps, 2: and there was no cable
+alloc net_waking        := 0               # until then there is a cable, whatever the card says
+alloc net_slept         := 0               # ticks, see net_life
 alloc NET_IRQ_MISSED    := 8               # after so many its interrupts do not arrive
 alloc NET_CABLE_WAIT    := 500             # ticks: a card needs up to 4 s to find out who is there
 alloc NET_TX_BATCH      := 16              # so many at the most
@@ -141,8 +144,60 @@ proc net_input(frame, len) {
     return eth_input(frame, len)
 }
 
+# Whether there is a cable, as far as our address is concerned. After a sleep the card
+# needs some seconds to find out.
 proc net_link_up() {
+    return net_present != 0 and (card_link_up() != 0 or net_resting == 1 or pit_ticks < net_waking)
+}
+
+# And whether anything can go over it now.
+proc net_cable() {
     return net_present != 0 and card_link_up() != 0
+}
+
+# === Sleep ==================================================================
+#
+# While the computer sleeps, pit_ticks stands still (and so do all the timers of TCP), but
+# what a server or a router has promised ends all the same. That goes by this clock.
+
+proc net_life() {
+    return pit_ticks + net_slept
+}
+
+# The programs stand still. Now the card has to be quiet too, or every packet on the line
+# would wake the processor. For a task, as is the next one.
+proc net_rest() {
+    net_acquire()
+    if net_present != 0 and net_resting == 0 {
+        net_flush()
+        net_resting := net_link_up() ? 1 : 2
+        card_stop()
+    }
+    net_release()
+    return 0
+}
+
+# The computer has slept for `ns` nanoseconds. It may be in another place now: what we
+# know about the network has to be asked again, but until somebody says otherwise it is
+# still true, and connections go on at once.
+proc net_wake(ns) {
+    net_acquire()
+    net_slept += __udiv(ns * pit_hz, 1_000_000_000)
+    alloc before := net_resting
+    net_resting := 0
+    # An adapter on USB can be gone: then sys/netd looks for the next card.
+    if before != 0 and card_now >= 0 and card_start(card_now, net_mac) != 0 {
+        net_irq_line := card_irq_on()
+        net_waking := before == 1 ? pit_ticks + NET_CABLE_WAIT : 0
+        nd_link := 0
+        mg_new_card()
+        arp_clear()
+        dhcp_look := 1
+    }
+    net_work := 1
+    sched_wake(CHAN_NET)
+    net_release()
+    return 0
 }
 
 # === Task ===================================================================
@@ -189,8 +244,9 @@ proc daemon_net() {
             fr_tick()
             if net_link_up() {
                 unplugged := pit_ticks
+                if card_link_up() != 0 { net_waking := 0 }
                 if net_card_said != net_card_no { net_say_card() }
-            } elif card_driver == 0 or pit_ticks - unplugged >= NET_CABLE_WAIT {
+            } elif net_resting == 0 and (card_driver == 0 or pit_ticks - unplugged >= NET_CABLE_WAIT) {
                 # None is in use, or one without a cable.
                 if card_count > 0 { net_look_for_cable() }
                 unplugged := pit_ticks
@@ -275,6 +331,7 @@ proc net_start() {
         sched_spawn("sys/echo", daemon_echo)
         sched_spawn("sys/echo-tcp", daemon_echo_tcp)
         sched_spawn("sys/ask", daemon_ask)
+        sched_spawn("sys/rest", daemon_rest)
     }
     return 1
 }

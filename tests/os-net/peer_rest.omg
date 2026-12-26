@@ -1,0 +1,253 @@
+;;;omg
+# The computer at the other end sleeps for a while (net_rest and net_wake in
+# tools/os/kernel/net.omg) and may wake up on another network. Prints "ok <check>" or
+# "FAIL <check>: <what happened>", and "done" at the end. The kernel runs with net=echo:
+# UDP port 10 puts it to sleep.
+#
+# It does not really sleep here, only its network does, and it is told how long that was.
+
+import "wire.omg" as w
+
+alloc OS_IP := 0xC0A80732           # 192.168.7.50, what DHCP hands out
+alloc OTHER := 0xC0A80746           # 192.168.7.70, and what it hands out later
+alloc ME := 0xC0A80701              # 192.168.7.1
+alloc ALL := 0xFFFFFFFF
+alloc SYN := 2
+alloc PSH := 8
+alloc ACK := 16
+alloc LEASE := 86400                # seconds, half of it until the machine asks again
+alloc NONE := to_bytes([])
+
+alloc net := w.listen(20000)
+
+proc check(name, good, detail) {
+    if good {
+        emit f"ok {name}"
+    } else {
+        emit f"FAIL {name}: {detail}"
+    }
+    return good
+}
+
+proc ping(dst) {
+    net.send_ip(w.ip(ME, dst, w.P_ICMP, w.icmp(8, 0, 9, 1, w.pattern(32, 1))))
+    return none
+}
+
+proc answers(dst, ms) {
+    alloc until := time_ms() + ms
+    loop time_ms() < until {
+        ping(dst)
+        if net.expect(proc(r) { return r.kind == "icmp" and r.op == 0 and r.sip == dst }, 300) != none { return true }
+    }
+    return false
+}
+
+# === One Connection =========================================================
+
+alloc c := {me: 30001, seq: 1000, ack: 0}
+
+proc send(flags, data) {
+    net.send_ip(w.ip(ME, OS_IP, w.P_TCP, w.tcp(ME, OS_IP, c.me, 7, c.seq, c.ack, flags, 65535, NONE, data)))
+    return none
+}
+
+proc next(ms) {
+    return net.expect(proc(r) { return r.kind == "tcp" and r.dport == c.me and r.sport == 7 }, ms)
+}
+
+proc call() {
+    send(SYN, NONE)
+    alloc r := next(w.LONG)
+    if r == none or r.flags != SYN | ACK { return false }
+    c.seq += 1
+    c.ack := r.seq + 1
+    send(ACK, NONE)
+    return true
+}
+
+# Whether what we send still comes back.
+proc alive() {
+    alloc data := w.pattern(50, c.seq & 255)
+    alloc back := NONE
+    for i in 0..10 {
+        send(ACK | PSH, data)
+        alloc r := next(1000)
+        loop r != none and length(r.data) == 0 { r := next(1000) }
+        if r != none and r.seq == c.ack {
+            back := r.data
+            break
+        }
+    }
+    c.seq += 50
+    c.ack += length(back)
+    send(ACK, NONE)
+    return back == data
+}
+
+# === DHCP ===================================================================
+
+proc question(type, ms) {
+    alloc r := net.expect(proc(r) {
+        return r.kind == "udp" and r.dport == 67 and w.dhcp_options(r.data)["53"][0] == type
+    }, ms)
+    if r != none {
+        r.opt := w.dhcp_options(r.data)
+        r.held := w.r32(r.data, 12)
+    }
+    return r
+}
+
+proc says(q, type, ip) {
+    alloc options := w.lease_options(ME, LEASE, LEASE // 2, LEASE // 8 * 7)
+    return net.send_ip(w.ip(ME, ALL, w.P_UDP, w.udp(ME, ALL, 67, 68, w.dhcp_answer(ME, q, w.r32(q.data, 4), type, ip, options))))
+}
+
+# Whether it asks if its address is right, as after a start: to everybody, and without
+# naming a server or saying that it has one (RFC 2131, 4.3.2).
+proc is_confirm(q) {
+    return q != none and has_key(q.opt, "50") and q.opt["50"] == w.be32(OS_IP) and not has_key(q.opt, "54") and q.held == 0 and q.dip == ALL
+}
+
+# === Sleeping ===============================================================
+
+proc sleeps(ms, seconds) {
+    loop net.recv(50) != none { }
+    net.send_ip(w.ip(ME, OS_IP, w.P_UDP, w.udp(ME, OS_IP, 5555, 10, w.be32(ms) + w.be32(seconds))))
+    loop net.recv(200) != none { }
+    return none
+}
+
+proc test_same() {
+    sleeps(1500, 3600)
+    ping(OS_IP)
+    alloc r := net.recv(1000)
+    check("while the computer sleeps, its card says nothing", r == none, "a frame came")
+    r := question(3, w.LONG)
+    check("afterwards it asks whether its address is still right", is_confirm(r), "no question, or another one")
+    if r == none { return none }
+    says(r, 5, OS_IP)
+    check("it still has it", answers(OS_IP, w.LONG), "no answer to a ping")
+    check("and connections go on", alive(), "no echo")
+    r := net.expect(proc(r) { return r.kind == "udp" and r.dport == 67 }, 3000)
+    check("then it is quiet", r == none, "it asks again")
+    return none
+}
+
+proc test_nobody() {
+    sleeps(300, 60)
+    alloc n := 0
+    loop n < 4 {
+        alloc r := question(3, w.LONG)
+        if not is_confirm(r) { break }
+        n += 1
+    }
+    check("when nobody answers it asks four times", n == 4, f"{n} times")
+    alloc r := net.expect(proc(r) { return r.kind == "udp" and r.dport == 67 }, 12000)
+    check("and then waits until its time is over", r == none, "it goes on asking")
+    check("and keeps its address, and the connection", answers(OS_IP, w.LONG) and alive(), "it does not")
+    return none
+}
+
+# Half of the time that it may have its address goes by while it sleeps.
+proc test_half() {
+    sleeps(300, LEASE // 2)
+    alloc r := none
+    for i in 0..5 {
+        r := question(3, w.LONG)
+        if not is_confirm(r) { break }
+    }
+    check("when it has slept for long it asks its server for more time", r != none and r.held == OS_IP and r.dip == ME, "it does not")
+    if r != none { says(r, 5, OS_IP) }
+    check("and gets it", alive(), "no echo")
+    return none
+}
+
+proc test_late() {
+    sleeps(300, LEASE + 10)
+    # It may ask one more time whether somebody has it, but not use it.
+    alloc r := net.expect(proc(r) { return r.kind == "udp" and r.dport == 67 }, w.LONG)
+    alloc opt := {}
+    if r != none { opt := w.dhcp_options(r.data) }
+    check("when it has slept for too long, it has no address any more", r != none and opt["53"][0] == 1 and r.sip == 0, "no DHCPDISCOVER")
+    check("and would like the same one again", has_key(opt, "50") and opt["50"] == w.be32(OS_IP), "it does not say so")
+    check("but does not use it before it gets it", not answers(OS_IP, 1000), "it answers a ping")
+    r := question(1, w.LONG)
+    if r == none { return none }
+    says(r, 2, OS_IP)
+    r := question(3, w.LONG)
+    if r == none { return none }
+    says(r, 5, OS_IP)
+    check("then connections go on", answers(OS_IP, w.LONG) and alive(), "they do not")
+    return none
+}
+
+proc test_elsewhere() {
+    sleeps(300, 60)
+    alloc r := question(3, w.LONG)
+    if r == none { return none }
+    says(r, 6, 0)
+    r := question(1, w.LONG)
+    check("on another network it asks for another address", r != none and not has_key(r.opt, "50"), "no DHCPDISCOVER, or for the old one")
+    check("and does not use the old one", not answers(OS_IP, 700), "it answers a ping")
+    r := question(1, w.LONG)
+    if r == none { return none }
+    says(r, 2, OTHER)
+    r := question(3, w.LONG)
+    if r == none { return none }
+    says(r, 5, OTHER)
+    check("and uses that", answers(OTHER, w.LONG), "no answer to a ping")
+    return none
+}
+
+# It is put to sleep again before anybody has answered.
+proc test_again() {
+    sleeps(300, 60)
+    question(3, w.LONG)
+    sleeps(300, 60)
+    alloc r := question(3, w.LONG)
+    if r != none { says(r, 5, OS_IP) }
+    check("when it sleeps again before it knows that, it asks again", is_confirm(r) and alive(), "it does not")
+    return none
+}
+
+# Its addresses of IPv6 are checked again, and it looks for routers.
+proc test_six() {
+    net.me.six := true
+    sleeps(300, 60)
+    alloc asked := false
+    alloc routers := false
+    alloc until := time_ms() + w.LONG
+    alloc right := false
+    loop time_ms() < until and not (asked and routers and right) {
+        alloc r := net.recv(200)
+        if r != none and r.kind == "icmp6" {
+            if r.op == 135 and r.sip == w.ANY6 { asked := true }
+            if r.op == 133 { routers := true }
+        }
+        if r != none and r.kind == "udp" and r.dport == 67 {
+            says(r, 5, OS_IP)
+            right := true
+        }
+    }
+    net.me.six := false
+    check("IPv6: it asks whether somebody has its address", asked, "it does not")
+    check("IPv6: and who is a router here", routers, "it does not")
+    return none
+}
+
+alloc begun := w.give_address(net, ME, OS_IP)
+net.me.answers_for := [ME]
+if begun and call() {
+    check("a connection works", alive(), "no echo")
+    test_same()
+    test_nobody()
+    test_half()
+    test_six()
+    test_again()
+    test_late()
+    test_elsewhere()
+} else {
+    check("takes an address and a call", false, "it does not")
+}
+emit "done"
