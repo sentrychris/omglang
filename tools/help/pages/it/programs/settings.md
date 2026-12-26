@@ -1,4 +1,4 @@
-<!-- Translated from English page bdc83863. -->
+<!-- Translated from English page 3f740e69. -->
 
 # Impostazioni
 
@@ -8,7 +8,7 @@ la rete e le persone.
 - **Aspetto**: chiaro o scuro, la grandezza di tutto, lo sfondo
 - **Accessibilità**: colori forti, una lente, una voce che legge lo schermo, aiuti per i
   tasti e il mouse
-- **Lingua**: quella della scrivania, 18 in tutto
+- **Lingua**: quella della scrivania, 19 in tutto
 - **Tastiera**: ciò che è stampato sui tasti, e i programmi che il tasto con il logo avvia
 - **Data e ora**: 24 o 12 ore, e il luogo
 - **Audio**: il volume, per tutto e per ogni programma che suona

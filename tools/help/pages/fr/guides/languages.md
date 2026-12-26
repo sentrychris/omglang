@@ -1,4 +1,4 @@
-<!-- Translated from English page 259e975d. -->
+<!-- Translated from English page 367526b4. -->
 
 # Langues et claviers
 
@@ -6,10 +6,11 @@ Le bureau dans votre langue, et les lettres dont vous avez besoin.
 
 ## La langue du bureau
 
-La page « Langue » des [paramètres](../programs/settings.md) en a 18 : anglais, arabe, chinois,
-néerlandais, français, allemand, hébreu, hindi, italien, japonais, coréen, polonais, portugais,
-russe, espagnol, turc, ukrainien et vietnamien. Les dates, les nombres et l’ordre des noms la
-suivent. En arabe et en hébreu, les fenêtres commencent à droite.
+La page « Langue » des [paramètres](../programs/settings.md) en a 19 : anglais, arabe, chinois
+(simplifié et traditionnel), néerlandais, français, allemand, hébreu, hindi, italien, japonais,
+coréen, polonais, portugais, russe, espagnol, turc, ukrainien et vietnamien. Les dates, les
+nombres et l’ordre des noms la suivent. En arabe et en hébreu, les fenêtres commencent à
+droite.
 
 Le bureau change tout de suite, et un programme quand il est relancé. Dans le terminal,
 `OMG_LANGUAGE=de files` lance un seul programme en allemand.
@@ -20,7 +21,7 @@ de cette aide sont dans votre langue dans la mesure où quelqu’un les a tradui
 ## Le clavier
 
 Choisissez à la page « Clavier » ce qui est imprimé sur vos touches, et essayez dans le champ
-en dessous. Il y en a 116, de l’Albanie au Viêt Nam.
+en dessous. Il y en a 118, de l’Albanie au Viêt Nam.
 
 - **Un second alphabet** : les claviers grecs, russes, arabes, hindis et d’autres ont aussi les
   lettres latines, et commencent par elles. `Logo+Space` passe de l’un à l’autre, tout comme un clic

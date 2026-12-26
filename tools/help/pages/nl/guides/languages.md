@@ -1,4 +1,4 @@
-<!-- Translated from English page 259e975d. -->
+<!-- Translated from English page 367526b4. -->
 
 # Talen en toetsenborden
 
@@ -6,9 +6,10 @@ Het bureaublad in uw taal, en de letters die u nodig hebt.
 
 ## De taal van het bureaublad
 
-De pagina ‘Taal’ van de [instellingen](../programs/settings.md) heeft er 18: Engels, Arabisch, Chinees, Nederlands, Frans,
-Duits, Hebreeuws, Hindi, Italiaans, Japans, Koreaans, Pools, Portugees, Russisch, Spaans, Turks, Oekraïens en Vietnamees.
-Datums, getallen en de volgorde van namen volgen die. In het Arabisch en Hebreeuws beginnen de vensters rechts.
+De pagina ‘Taal’ van de [instellingen](../programs/settings.md) heeft er 19: Engels, Arabisch, Chinees (vereenvoudigd en
+traditioneel), Nederlands, Frans, Duits, Hebreeuws, Hindi, Italiaans, Japans, Koreaans, Pools, Portugees, Russisch,
+Spaans, Turks, Oekraïens en Vietnamees. Datums, getallen en de volgorde van namen volgen die. In het Arabisch en Hebreeuws
+beginnen de vensters rechts.
 
 Het bureaublad verandert meteen, een programma als het opnieuw wordt gestart. In de terminal start `OMG_LANGUAGE=de files` één
 programma in het Duits.
@@ -18,7 +19,7 @@ zover iemand ze heeft vertaald.
 
 ## Het toetsenbord
 
-Kies op de pagina ‘Toetsenbord’ wat er op uw toetsen staat, en probeer het in het veld eronder. Er zijn er 116, van Albanië
+Kies op de pagina ‘Toetsenbord’ wat er op uw toetsen staat, en probeer het in het veld eronder. Er zijn er 118, van Albanië
 tot Vietnam.
 
 - **Een tweede alfabet**: toetsenborden voor Grieks, Russisch, Arabisch, Hindi en andere hebben ook de Latijnse letters, en

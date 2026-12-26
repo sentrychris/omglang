@@ -1,4 +1,4 @@
-<!-- Translated from English page 35c74f95. -->
+<!-- Translated from English page 18d5f27d. -->
 
 # Chinees, Japans, Koreaans en meer schrijven
 
@@ -22,7 +22,15 @@ Typ de klanken in pinyin: `nihao`. De waarschijnlijkste tekst staat boven aan ee
 - `Enter`: laat de letters zoals ze zijn
 - `Escape`: vergeet ze
 
-De beginletters zijn vaak genoeg: `nh`. De tekens zijn de vereenvoudigde.
+De beginletters zijn vaak genoeg: `nh`. ‘Chinees (Pinyin)’ geeft vereenvoudigde tekens,
+‘Chinees (Pinyin, traditioneel)’ die van Taiwan en Hongkong.
+
+Bij ‘Chinees (Zhuyin)’ zitten de tekens waar toetsenborden uit Taiwan ze hebben. De toets
+van de toon sluit een lettergreep af: `Space`, `6`, `3`, `4` of `7`.
+
+- `Down`: andere woorden voor deze plek
+- `Left`, `Right`: naar een andere plek in de tekst
+- `Enter`: schrijft de tekst
 
 ## Japans
 

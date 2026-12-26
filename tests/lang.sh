@@ -40,9 +40,9 @@ fi
 # A new text has to be written into the files of all languages (see
 # tools/lang/README.md): `omg tools/lang/collect.omg` puts it there.
 la_out=$(la "$OMG_NATIVE" tools/lang/collect.omg --check)
-la_left=$(printf '%s\n' "$la_out" | grep -vE '^[a-z]{2}: ([0-9]+) of \1 texts$|^[0-9]+ texts$')
+la_left=$(printf '%s\n' "$la_out" | grep -vE '^[a-z]{2}(-Hant)?: ([0-9]+) of \2 texts$|^[0-9]+ texts$')
 assert_eq "all texts are there in all languages, with their forms and gaps" "" "$la_left"
-assert_eq "there are 17 of them, beside English" 17 "$(printf '%s\n' "$la_out" | grep -c '^[a-z][a-z]: ')"
+assert_eq "there are 18 of them, beside English" 18 "$(printf '%s\n' "$la_out" | grep -cE '^[a-z]{2}(-Hant)?: ')"
 
 if build_for_test tests/ui/ui_test.omg "$LA_W/ui_test" >/dev/null 2>&1; then
     for la_code in ar he; do

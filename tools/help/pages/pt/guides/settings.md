@@ -1,4 +1,4 @@
-<!-- Translated from English page 744ff60f. -->
+<!-- Translated from English page aa11021e. -->
 
 # Configurações
 
@@ -13,7 +13,7 @@ pede a sua senha.
   [Ver, ouvir e manusear](access.md).
 - **O idioma errado**: a página “Idioma”. A área de trabalho muda na hora, e um programa quando é aberto de novo.
 - **Claro ou escuro**, e uma cor ou uma imagem para o fundo: também “Aparência”.
-- **Aparecem as letras erradas**: a página “Teclado” tem uma lista de 116 teclados. Veja
+- **Aparecem as letras erradas**: a página “Teclado” tem uma lista de 118 teclados. Veja
   [Idiomas e teclados](languages.md).
 - **O relógio erra por horas**: escolha o seu lugar na página “Data e hora”. Quando a própria hora está errada,
   `admin date -s "2026-12-25 18:30"` no terminal a acerta.

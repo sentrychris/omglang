@@ -1,4 +1,4 @@
-<!-- Translated from English page bdc83863. -->
+<!-- Translated from English page 3f740e69. -->
 
 # Configuración
 
@@ -8,7 +8,7 @@ red y las personas.
 - **Aspecto**: claro u oscuro, el tamaño de todo, el fondo
 - **Accesibilidad**: colores fuertes, una lupa, una voz que lee la pantalla, ayuda con las
   teclas y el ratón
-- **Idioma**: el del escritorio, 18 en total
+- **Idioma**: el del escritorio, 19 en total
 - **Teclado**: lo que está impreso en sus teclas, y programas que inicia la tecla del
   logotipo
 - **Fecha y hora**: 24 o 12 horas, y su lugar
