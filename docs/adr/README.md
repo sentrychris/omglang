@@ -36,6 +36,7 @@ replaced it.
 | [33](0033-machine-code-for-macos.md) | Programs for macOS call its C library, and `omg` writes and signs the file | accepted; built |
 | [34](0034-sleep.md) | Sleep is standing still, and a program decides when | accepted; built, on no real notebook yet |
 | [37](0037-wifi-as-a-program.md) | Wi-Fi is a program, not a part of the kernel | accepted; built, with no real adapter yet |
+| [38](0038-a-guest-from-a-stick.md) | OMG OS from a stick is a guest: all in memory, and nothing else is written to | accepted; built, on no real computer yet |
 
 To add one, copy the headings of a page here: *Context*, *Decision*,
 *Why not something else*, *Consequences*. Keep it to a page.
