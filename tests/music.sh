@@ -23,13 +23,18 @@ else
     fail "the tests build"
 fi
 # Only the fonts that come with OMG, and nobody's own scale, theme or music.
-mu_out=$(env -u OMG_SCALE -u OMG_THEME OMG_FONTS=tools/draw/fonts HOME="$MU_W/home" "$MU_W/music_test" "$MU_W/files" $QUICK 2>&1 | tr -d '\r')
+mu_out=$(env -u OMG_SCALE -u OMG_THEME OMG_LANGUAGES=tools/lang/data OMG_FONTS=tools/draw/fonts HOME="$MU_W/home" "$MU_W/music_test" "$MU_W/files" $QUICK 2>&1 | tr -d '\r')
 mu_summary=$(printf '%s\n' "$mu_out" | sed -n 's/^PASS \[music\]: \([0-9]*\/[0-9]*\) checks passed$/\1/p')
 if [ -n "$mu_summary" ]; then
     pass "lists, library, playing, the window and random users: $mu_summary checks"
 else
     fail "lists, library, playing, the window and random users" "$(printf '%s\n' "$mu_out" | tail -n 25)"
 fi
+mu_out=$(env -u OMG_SCALE -u OMG_THEME OMG_LANGUAGE=ar OMG_LANGUAGES=tools/lang/data OMG_FONTS=tools/draw/fonts HOME="$MU_W/home" "$MU_W/music_test" "$MU_W/arabic" --random 11 300 2>&1 | tr -d '\r')
+case $mu_out in
+    "PASS [music]"*) pass "a random user in Arabic, in a window from right to left" ;;
+    *) fail "a random user in Arabic, in a window from right to left" "$(printf '%s\n' "$mu_out" | tail -n 25)" ;;
+esac
 
 if [ "$(omg_default_target)" != linux-x64 ]; then
     echo "  (the process that plays is not run here: that needs Linux on x86-64)"
