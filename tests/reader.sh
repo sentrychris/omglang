@@ -96,7 +96,7 @@ rd_run() {
         "$RD/bin/user" script "$at/steps" "$at/usb" "$RD/bin/user" > "$at/script"
         touch "$at/heard"
     fi
-    HOME="$at/home" SHELL="$at/sh" XDG_RUNTIME_DIR="$at/run" XDG_DATA_HOME="$at/data" XDG_DATA_DIRS=/nowhere OMG_LANGUAGE="${language:-}" PULSE_SERVER="unix:$at/none" OMG_TROUBLE="$at/trouble" USER=ada TZ=UTC \
+    HOME="$at/home" SHELL="$at/sh" XDG_RUNTIME_DIR="$at/run" XDG_DATA_HOME="$at/data" XDG_DATA_DIRS=/nowhere XDG_CONFIG_DIRS=/nowhere OMG_LANGUAGE="${language:-}" PULSE_SERVER="unix:$at/none" OMG_TROUBLE="$at/trouble" USER=ada TZ=UTC \
         timeout 200 "$RD/bin/omg-desktop" --script "$at/script" "${usb[@]}" --reader "$RD/bin/omg-reader --log $at/heard --patience 5000" --run "${@:2}" > "$at/log" 2>&1
     # the time is another one every time, and a file takes another room on
     # each kind of disk
