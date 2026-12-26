@@ -7,7 +7,7 @@
 
 alloc TASK_MAX            := 1024
 alloc TASK_IDLE_SLOT      := 1024          # from here on, one for each core that has nothing to do
-alloc TASK_STRIDE         := 304
+alloc TASK_STRIDE         := 352
 alloc TASK_ALWAYS         := 64            # more than these only while there is enough memory
 alloc TASK_STACK_SIZE     := 16384
 
@@ -54,6 +54,11 @@ alloc TASK_LOCK_NEXT      := 272           # who waits for a lock behind it, slo
 alloc TASK_LOCK_SINCE     := 280           # since when it waits, or 0
 alloc TASK_LOCK_AT        := 288           # and for which one
 alloc TASK_DEBUG          := 296           # what a debugger has put into its debug registers, or 0: trace.omg
+alloc TASK_URGENT         := 304           # 0, or from 1 to 99 how urgent it is: urgent.omg
+alloc TASK_OWN            := 312           # the same without what others lend it
+alloc TASK_LEFT           := 320           # of its turn with POLICY_RR, in cycles
+alloc TASK_STINT          := 328           # how long it has run without sleeping
+alloc TASK_FRESH          := 336           # 1: a task that it starts is an ordinary one
 alloc WAIT_NBUCKET        := 256           # wake-list buckets, a power of two (see sched_wait_hash)
 
 # Why sched_on_tick is called.
@@ -395,7 +400,14 @@ proc sched_on_tick(frame_ptr, why) {
     if sched_enabled == 0 or sched_table == 0 {
         return frame_ptr
     }
+    urgent_deciding := 1
+    frame_ptr := sched_decide(frame_ptr, why)
+    if queue_count(QUEUE_URGENT) != 0 { urgent_spread() }
+    urgent_deciding := 0
+    return frame_ptr
+}
 
+proc sched_decide(frame_ptr, why) {
     alloc core := core_self()
     alloc me := core_row(core)
     alloc cur := __peek64(me + CO_TASK)
@@ -403,6 +415,7 @@ proc sched_on_tick(frame_ptr, why) {
     alloc now := __rdtsc()
     turn_charge(me, cur, now)
     if why == WHY_TICK {
+        urgent_tick(cur_slot)
         account_tick(me, cur_slot, __peek64(frame_ptr + IFRAME_CS))
     }
     if __peek64(cur_slot + TASK_DOOMED) != 0 and net_lock != cur + 1 {
@@ -421,7 +434,7 @@ proc sched_on_tick(frame_ptr, why) {
     if turn_news != 0 { far := TURN_NEWS_US }
     turn_news := 0
     alloc pick := turn_next(core)
-    alloc ready := queue_count(QUEUE_READY)
+    alloc ready := turns_ready()
     if __peek64(cur_slot + TASK_STATE) != TASK_RUNNING {
         core_share(ready - (pick >= 0))
     } elif cur >= TASK_IDLE_SLOT {
@@ -430,12 +443,22 @@ proc sched_on_tick(frame_ptr, why) {
         }
         core_share(ready - 1)
         __poke64(cur_slot + TASK_STATE, TASK_READY)
-    } elif turn_may_run_on(cur, core) != 0 {
-        if pick < 0 {
-            turn_reached(me, __peek64(cur_slot + TASK_TURN))
-            core_share(ready)
+    } elif turn_may_run_on(cur, core) == 0 {
+        turn_ready(cur)
+        core_share(ready + 1)
+    } elif pick < 0 {
+        if __peek64(cur_slot + TASK_URGENT) == 0 { turn_reached(me, __peek64(cur_slot + TASK_TURN)) }
+        core_share(ready)
+        return frame_ptr
+    } elif __peek64(cur_slot + TASK_URGENT) != 0 or urgent_of(pick) != 0 {
+        core_share(ready)
+        alloc gives := urgent_gives_way(me, cur, pick, why)
+        if gives == 0 {
             return frame_ptr
         }
+        queue_drop(pick)
+        turn_queue(cur, gives - 1)
+    } else {
         # If cores that have nothing to do take all the others, this one can go on.
         alloc taken := core_share(ready)
         alloc ahead := __peek64(cur_slot + TASK_TURN) - __peek64(sched_slot_ptr(pick) + TASK_TURN)
@@ -446,16 +469,13 @@ proc sched_on_tick(frame_ptr, why) {
         if ahead < 0 { __poke64(cur_slot + TASK_TURN, __peek64(cur_slot + TASK_TURN) - ahead) }
         queue_drop(pick)
         turn_ready(cur)
-    } else {
-        turn_ready(cur)
-        core_share(ready + 1)
     }
 
     if pick < 0 {
         pick := TASK_IDLE_SLOT + core
     } else {
         queue_drop(pick)
-        turn_reached(me, __peek64(sched_slot_ptr(pick) + TASK_TURN))
+        if urgent_of(pick) == 0 { turn_reached(me, __peek64(sched_slot_ptr(pick) + TASK_TURN)) }
     }
     turn_news := 0
     alloc next := sched_slot_ptr(pick)
@@ -759,9 +779,14 @@ proc sched_sleep(ticks) {
     return sched_wait(CHAN_NONE, ticks)
 }
 
+# Let others run, for somebody in the kernel who waits for what one of them does. An urgent
+# task has to sleep for that, or no ordinary one would come.
 proc sched_yield() {
     if sched_enabled == 0 or sched_table == 0 {
         return 0
+    }
+    if urgent_of(sched_self()) != 0 {
+        return sched_wait(CHAN_NONE, 1)
     }
     __yield()
     return 0

@@ -1,0 +1,184 @@
+# tools/os/kernel/urgent.omg
+#
+# Tasks that have to run at once (raw-mode x86-64): SCHED_FIFO and SCHED_RR. Each has a
+# number from 1 to 99, how urgent it is, and goes before all that are less urgent, and
+# before all ordinary tasks, whose turns turns.omg counts. It runs until it sleeps, gives
+# way, or a more urgent one can run. With SCHED_RR those that are equally urgent take turns,
+# URGENT_TURN_US each. Sound and machines that have to be steered need that: what matters is
+# not how much time they get, but when.
+#
+# Such a task would have the computer for itself if it never slept, and nobody could end it.
+# So on each core they get no more than 950 ms of a second when ordinary tasks are ready to
+# run there, as on Linux; /proc/sys/kernel/sched_rt_runtime_us and sched_rt_period_us say how
+# much. Without others they can have it all.
+#
+# Those that are ready are in a queue of their own, the most urgent first, and those equally
+# urgent in the order in which they came. One that had to give way to a more urgent one goes
+# before its equals again.
+#
+# When one becomes ready that is more urgent than what a core runs, that core is asked to
+# look at once: the one with the least urgent task. That can be this core itself, which then
+# sends the interrupt to itself, and takes it when the kernel is done here.
+#
+# Interrupts are off in all of this.
+
+alloc URGENT_MOST       := 99
+alloc URGENT_TURN_US    := 100_000
+
+alloc urgent_period_us  := 1_000_000      # /proc/sys/kernel/sched_rt_*
+alloc urgent_runtime_us := 950_000        # -1: all of it
+
+alloc urgent_last       := 0              # how many have been put behind their equals,
+alloc urgent_front      := 0              # and how many before them
+alloc urgent_deciding   := 0              # sched_on_tick is at work and sees who is ready here
+
+proc urgent_of(slot) {
+    return __peek64(sched_slot_ptr(slot) + TASK_URGENT)
+}
+
+# What a core runs: 1 to 99, 0 for an ordinary task, -1 for nothing.
+proc urgent_on(row) {
+    alloc slot := __peek64(row + CO_TASK)
+    return slot >= TASK_IDLE_SLOT ? -1 : urgent_of(slot)
+}
+
+# Put a task into the queue, behind its equals or before them.
+proc urgent_put(slot, front) {
+    alloc at := 1 << 49
+    if front != 0 {
+        urgent_front += 1
+        at -= urgent_front
+    } else {
+        urgent_last += 1
+        at += urgent_last
+    }
+    return queue_put(QUEUE_URGENT, slot, ((URGENT_MOST - urgent_of(slot)) << 50) + at)
+}
+
+# The first that may run on this core, or -1.
+proc urgent_next(core) {
+    if turn_bound == 0 or queue_count(QUEUE_URGENT) == 0 {
+        return queue_first(QUEUE_URGENT)
+    }
+    return queue_first_on(QUEUE_URGENT, core)
+}
+
+# One is ready: have the best core look at it, unless none runs anything less urgent.
+proc urgent_call(slot) {
+    alloc cores := __peek64(sched_slot_ptr(slot) + TASK_CORES)
+    alloc mine := core_self()
+    alloc best := -1
+    alloc least := urgent_of(slot)
+    alloc c := 0
+    loop c < core_count {
+        alloc row := core_row(c)
+        # One that has been asked already will take somebody else.
+        if (cores == 0 or (__lsr(cores, c) & 1) != 0) and (__peek64(row + CO_ASKED) & ASK_LOOK) == 0 and (c != mine or urgent_deciding == 0) {
+            alloc runs := urgent_on(row)
+            if runs < least and (runs < 0 or urgent_held(row) == 0) {
+                least := runs
+                best := c
+            }
+        }
+        c += 1
+    }
+    if best < 0 { return 0 }
+    if best != mine or lapic_on != 0 { core_ask(best, ASK_LOOK) }
+    return 1
+}
+
+# This core has found something to do: is there more for the others?
+proc urgent_spread() {
+    alloc q := queue_at(QUEUE_URGENT)
+    alloc k := __peek64(q)
+    if core_count == 1 { return 0 }
+    loop k > 0 {
+        urgent_call(__peek64(q + k * 16 + QUEUE_SLOT))
+        k -= 1
+    }
+    return 0
+}
+
+# Such a task ran for `ran` cycles. A new period begins with the first charge after its end,
+# whoever ran.
+proc urgent_charge(row, s, ran, now) {
+    if now - __peek64(row + CO_PERIOD) >= urgent_period_us * tsc_per_us {
+        __poke64(row + CO_PERIOD, now)
+        __poke64(row + CO_URGENT, 0)
+    }
+    if __peek64(s + TASK_URGENT) == 0 { return 0 }
+    __poke64(row + CO_URGENT, __peek64(row + CO_URGENT) + ran)
+    __poke64(s + TASK_LEFT, __peek64(s + TASK_LEFT) - ran)
+    return __poke64(s + TASK_STINT, __peek64(s + TASK_STINT) + ran)
+}
+
+# Whether they have had their time on this core.
+proc urgent_held(row) {
+    return urgent_runtime_us >= 0 and __peek64(row + CO_URGENT) >= urgent_runtime_us * tsc_per_us
+}
+
+proc urgent_new_turn(s) {
+    return __poke64(s + TASK_LEFT, URGENT_TURN_US * tsc_per_us)
+}
+
+# A core runs `cur` and has found `pick` for the time after it. One of them is urgent. Whether
+# cur has to give way: 0, or 1 and it goes behind its equals, or 2 and it goes before them.
+proc urgent_gives_way(row, cur, pick, why) {
+    alloc s := sched_slot_ptr(cur)
+    alloc mine := __peek64(s + TASK_URGENT)
+    alloc other := urgent_of(pick)
+    alloc over := __peek64(s + TASK_POLICY) == POLICY_RR and __peek64(s + TASK_LEFT) <= 0
+    if over { urgent_new_turn(s) }
+    if other == 0 { return urgent_held(row) ? 2 : 0 }
+    # With no time left for them, turn_next has found no ordinary task but this one.
+    if mine == 0 { return urgent_held(row) == 0 }
+    if other != mine { return other > mine ? 2 : 0 }
+    return over or why == WHY_GIVES
+}
+
+# What a task is from now on, and what it asked for, which is less when somebody lends it more.
+proc urgent_set(slot, policy, own) {
+    alloc s := sched_slot_ptr(slot)
+    __poke64(s + TASK_POLICY, policy)
+    __poke64(s + TASK_OWN, own)
+    urgent_new_turn(s)
+    turn_set_nice(slot, __peek64(s + TASK_NICE))
+    return urgent_become(slot, own)
+}
+
+proc urgent_become(slot, urgent) {
+    alloc s := sched_slot_ptr(slot)
+    alloc was := __peek64(s + TASK_URGENT)
+    if was == urgent { return 0 }
+    alloc ready := __peek64(s + TASK_STATE) == TASK_READY
+    if ready { queue_drop(slot) }
+    __poke64(s + TASK_URGENT, urgent)
+    if was != 0 and urgent == 0 { __poke64(s + TASK_TURN, turn_among(__peek64(s + TASK_CORES))) }
+    if ready { turn_queue(slot, urgent < was) }
+    # Somebody else may be the more urgent one now, there or here.
+    if urgent < was { return urgent_call_first() }
+    if ready and urgent != 0 { return urgent_call(slot) }
+    return 0
+}
+
+proc urgent_call_first() {
+    alloc first := queue_first(QUEUE_URGENT)
+    return first < 0 ? 0 : urgent_call(first)
+}
+
+# === How Long at Most =======================================================
+
+# RLIMIT_RTTIME: how long such a task may run without ever sleeping, in microseconds. At a
+# tick of the clock, with the limits of its program.
+proc urgent_tick(s) {
+    alloc p := __peek64(s + TASK_PROC)
+    if p == 0 or __peek64(s + TASK_URGENT) == 0 { return 0 }
+    alloc soft := limit_of(p, LIMIT_RTTIME)
+    if soft == LIMIT_NONE { return 0 }
+    alloc ran := __udiv(__peek64(s + TASK_STINT), tsc_per_us)
+    if __ult(ran, soft) != 0 { return 0 }
+    alloc lead := __peek64(p + P_LEAD)
+    if __ult(ran, __peek64(limit_at(p, LIMIT_RTTIME) + 8)) == 0 { return proc_kill(lead) }
+    __poke64(limit_at(p, LIMIT_RTTIME), soft + 1_000_000)
+    return proc_signal(lead, SIGXCPU)
+}
