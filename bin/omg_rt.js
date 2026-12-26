@@ -548,7 +548,13 @@ function omg_uncaught(e) {
     throw e;
 }
 
-function omg_raise(message, kind) { omg_panic(kind, omg_to_string(message)); }
+// No kind: an error that comes again after `finally`, with its kind in front.
+function omg_raise(message, kind) {
+    const text = omg_to_string(message);
+    if (kind !== '') omg_panic(kind, text);
+    const at = text.indexOf(': ');
+    omg_panic(text.slice(0, at), text.slice(at + 2));
+}
 
 function omg_assert(v) {
     if (!omg_truthy(v)) omg_panic('AssertionError', 'assertion failed');
@@ -964,6 +970,7 @@ function _omg_joined(high, low) {
 function omg_band(a, b) {
     if (typeof a === 'number' && typeof b === 'number') {
         if ((a | 0) === a && (b | 0) === b) return a & b;
+        if ((a >>> 0) === a && (b >>> 0) === b) return (a & b) >>> 0;
         return _omg_joined(Math.floor(a / _OMG_2_32) & Math.floor(b / _OMG_2_32), a & b);
     }
     return omg_int_of(_omg_big_operand(a, '&') & _omg_big_operand(b, '&'));
@@ -971,6 +978,7 @@ function omg_band(a, b) {
 function omg_bor(a, b) {
     if (typeof a === 'number' && typeof b === 'number') {
         if ((a | 0) === a && (b | 0) === b) return a | b;
+        if ((a >>> 0) === a && (b >>> 0) === b) return (a | b) >>> 0;
         return _omg_joined(Math.floor(a / _OMG_2_32) | Math.floor(b / _OMG_2_32), a | b);
     }
     return omg_int_of(_omg_big_operand(a, '|') | _omg_big_operand(b, '|'));
@@ -978,6 +986,7 @@ function omg_bor(a, b) {
 function omg_bxor(a, b) {
     if (typeof a === 'number' && typeof b === 'number') {
         if ((a | 0) === a && (b | 0) === b) return a ^ b;
+        if ((a >>> 0) === a && (b >>> 0) === b) return (a ^ b) >>> 0;
         return _omg_joined(Math.floor(a / _OMG_2_32) ^ Math.floor(b / _OMG_2_32), a ^ b);
     }
     return omg_int_of(_omg_big_operand(a, '^') ^ _omg_big_operand(b, '^'));
@@ -1013,6 +1022,51 @@ function omg_shr(a, b) {
     }
     const big = _omg_big_operand(a, '>>'), n = _omg_shift_count(b, '>>');
     return omg_int_of(big >> BigInt(n));
+}
+
+// The low 32 bits of an Int as JavaScript's own operators give them, and of
+// what an operator gives for two. `(a * b + c) & 0xffffffff` and the like are
+// written with these (see low_bits in native-js.omg), so that numbers that are
+// too large for a Number on the way need no BigInt. Math.imul has the low 32
+// bits of any product; the product itself, rounded, says whether 64 bits
+// were enough for it.
+const _OMG_SURE = 9.2e18;
+
+function omg_low(a) {
+    return typeof a === 'number' ? a | 0 : Number(BigInt.asIntN(32, _omg_big_operand(a, '&')));
+}
+function omg_low_add(a, b) {
+    if (typeof a === 'number' && typeof b === 'number') return (a | 0) + (b | 0) | 0;
+    return omg_low(omg_add(a, b));
+}
+function omg_low_sub(a, b) {
+    if (typeof a === 'number' && typeof b === 'number') return (a | 0) - (b | 0) | 0;
+    return omg_low(omg_sub(a, b));
+}
+function omg_low_mul(a, b) {
+    if (typeof a === 'number' && typeof b === 'number') {
+        const r = a * b;
+        if (r < _OMG_SURE && r > -_OMG_SURE) return Math.imul(a, b);
+    }
+    return omg_low(omg_mul(a, b));
+}
+function omg_low_mul_add(a, b, c) {
+    if (typeof a === 'number' && typeof b === 'number' && typeof c === 'number') {
+        const r = a * b;
+        if (r < _OMG_SURE && r > -_OMG_SURE) return Math.imul(a, b) + (c | 0) | 0;
+    }
+    return omg_low(omg_add(omg_mul(a, b), c));
+}
+function omg_low_shl(a, b) {
+    if (typeof a === 'number' && b >= 0 && b < 32 && typeof b === 'number') return a << b;
+    return omg_low(omg_shl(a, b));
+}
+function omg_low_shr(a, b) {
+    if (typeof a === 'number' && b >= 0 && b < 32 && typeof b === 'number') {
+        if ((a | 0) === a) return a >> b;
+        if ((a >>> 0) === a) return a >>> b | 0;
+    }
+    return omg_low(omg_shr(a, b));
 }
 
 // === Indexing / slicing ====================================================
@@ -1063,11 +1117,19 @@ function _omg_index_others(base, idx) {
 }
 
 function omg_index_set(base, idx, val) {
-    if (typeof idx === 'number' && Array.isArray(base)) {
-        const i = idx < 0 ? idx + base.length : idx;
-        if (i >= 0 && i < base.length) {
-            base[i] = val;
-            return;
+    if (typeof idx === 'number') {
+        if (Array.isArray(base)) {
+            const i = idx < 0 ? idx + base.length : idx;
+            if (i >= 0 && i < base.length) {
+                base[i] = val;
+                return;
+            }
+        } else if (base instanceof OmgBytes) {
+            const i = idx < 0 ? idx + base.n : idx;
+            if (i >= 0 && i < base.n && typeof val === 'number' && val >= 0 && val <= 255) {
+                base.a[i] = val;
+                return;
+            }
         }
     }
     _omg_index_set_others(base, idx, val);
@@ -2211,9 +2273,14 @@ function omg_file_truncate(handle, size) {
 
 function omg_file_close(handle) {
     const h = _omg_file_of(handle, 'file_close');
-    _omg_file_flush(h);
-    if (h.made !== undefined) _omg_fs.closeSync(h.made);
     _omg_handles.delete(Number(handle));
+    try { _omg_file_flush(h); }
+    finally {
+        if (h.made !== undefined) {
+            try { _omg_fs.closeSync(h.made); }
+            catch (e) { if (e.code !== 'EBADF' && e.code !== 'EINTR') omg_panic('ValueError', 'file_close: ' + (e.code || 'error')); }
+        }
+    }
     return null;
 }
 
@@ -2915,8 +2982,8 @@ class OmgProc {
     }
 }
 
-// Every proc without cells by its full name. The procs of an imported
-// module are texts in the value of the module.
+// The procs of the program's own file by name, but not those in another proc:
+// this is how JavaScript around it can call them.
 const omg_func_table = new Map();
 
 function omg_arity_error(f, got) {
@@ -2951,11 +3018,8 @@ function omg_callable(v) {
         if (!(m instanceof OmgProc)) omg_panic('TypeError', 'cannot call non-function value');
         return omg_bind(v, m);
     }
-    if (v instanceof OmgProc) return v;
-    if (typeof v !== 'string') omg_panic('TypeError', 'cannot call non-function value');
-    const p = omg_func_table.get(v);
-    if (!p) omg_panic('UndefinedIdentError', v);
-    return p;
+    if (!(v instanceof OmgProc)) omg_panic('TypeError', 'cannot call non-function value');
+    return v;
 }
 
 function omg_call(f, ...args) {
