@@ -1218,7 +1218,21 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         returns: 'An int.',
         returnType: 'int',
         example: 'alloc born := 946684800000    # 2000-01-01\nemit time_ms() > born    # → true',
-        see: ['clock_ms', 'sleep_ms']
+        see: ['clock_ms', 'sleep_ms', 'time_zone']
+    }),
+    b({
+        name: 'time_zone',
+        category: 'Time and process',
+        signatures: ['time_zone()'],
+        params: [],
+        minArgs: 0, maxArgs: 0,
+        summary: 'The time zone of this machine, as the variable `TZ` would say it.',
+        details: 'A name (`Europe/Berlin`), a rule (`CET-1CEST,M3.5.0,M10.5.0/3`), or a colon and the file that has it (`:/etc/localtime`). The variable `TZ` itself is not looked at. The module `std/time` turns all of them into dates.',
+        returns: 'A string.',
+        returnType: 'string',
+        example: 'emit time_zone()',
+        runnable: false,
+        see: ['time_ms', 'env_get']
     }),
     b({
         name: 'time_set',
