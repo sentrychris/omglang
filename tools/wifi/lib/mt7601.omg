@@ -1,0 +1,738 @@
+;;;omg
+
+# tools/wifi/lib/mt7601.omg
+#
+# The MediaTek MT7601U, a chip in many small and cheap adapters for USB: 2.4 GHz, 802.11b, g
+# and n with one antenna. It is a radio as station.omg wants one.
+#
+# How it is switched on, and all of its tables, are those of the driver mtw(4) of OpenBSD:
+#
+# Copyright (c) 2008-2010 Damien Bergamini <damien.bergamini@free.fr>
+# Copyright (c) 2013-2014 Kevin Lo
+# Copyright (c) 2021 James Hastings
+#
+# Permission to use, copy, modify, and distribute this software for any
+# purpose with or without fee is hereby granted, provided that the above
+# copyright notice and this permission notice appear in all copies.
+#
+# THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+# WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+# MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+# ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+# WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+# ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+# OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#
+# It has a small processor of its own, and what that one runs is not in this repository: a
+# file of MediaTek that every Linux has as mt7601u.bin. Whoever starts this gives its bytes.
+#
+# Nobody has tried this driver with a real adapter yet, only with one that is imitated
+# (tests/fixtures/os/usb_wifi.omg), which Linux's own driver takes for a real one.
+
+import "std/bytes" as bytes
+import "frames.omg" as frames
+import "jobs.omg" as jobs
+import "work.omg" as work
+
+# Who sells it under which numbers.
+alloc DEVICES := [
+    [0x0B05, 0x17D3], [0x0E8D, 0x760A], [0x0E8D, 0x760B], [0x13D3, 0x3431], [0x13D3, 0x3434], [0x148F, 0x7601],
+    [0x148F, 0x760A], [0x148F, 0x760B], [0x148F, 0x760C], [0x148F, 0x760D], [0x2001, 0x3D04], [0x2717, 0x4106],
+    [0x2955, 0x0001], [0x2955, 0x1001], [0x2A5F, 0x1000], [0x7392, 0x7710],
+]
+alloc FIRMWARE := "mt7601u.bin"
+
+# --- registers ----------------------------------------------------------------------
+
+alloc VERSION := 0x0000
+alloc COMBINED := 0x0020
+alloc ROM := 0x0024                     # what was burned into it: which 16 bytes, and there they are
+alloc ROM_BYTES := 0x0028
+alloc CRYSTAL := 0x0038
+alloc SUPPLY := 0x006C
+alloc POWER := 0x0080
+alloc MOVES := 0x0208                   # how frames go between USB and the radio
+alloc USB := 0x0238
+alloc MICROSECOND := 0x02A4
+alloc RF := 0x0500                      # the way to the registers of the radio itself
+alloc RF_BYPASS := 0x0504
+alloc RF_SETTING := 0x050C
+alloc LOAD_ON := 0x0800                 # for loading the firmware
+alloc STUFFING := 0x080C
+alloc LOAD_FROM := 0x09A0
+alloc LOAD_MOST := 0x09A4
+alloc LOAD_NEXT := 0x09A8
+alloc LOAD_PATH := 0x09C4
+alloc LOAD_SKIP := 0x0A6C
+alloc MAC_VERSION := 0x1000
+alloc CONTROL := 0x1004                 # what of it is on
+alloc ADDRESS := 0x1008
+alloc NETWORK := 0x1010
+alloc BB := 0x101C                      # the way to the registers of the baseband
+alloc SLOT := 0x1104
+alloc BEACONS := 0x1114
+alloc STATUS := 0x1200
+alloc POWER_OF := 0x1314                # for each rate
+alloc BAND := 0x132C
+alloc TXOP := 0x1340
+alloc RTS := 0x1344
+alloc SLOWER := 0x135C                  # which rate comes next when a frame is not acknowledged
+alloc POWER_7 := 0x13D4
+alloc POWER_9 := 0x13DC
+alloc LEVEL := 0x13B0
+alloc FILTER := 0x1400
+alloc AUTO := 0x1648
+alloc BECAME := 0x1718                  # what became of frames
+alloc OTHERS := 0x1800                  # addresses
+alloc MAILBOX := 0x7010
+alloc NUMBERS := 0xA000
+alloc ABOUT := 0xA800
+alloc SHARED := 0xAC00
+alloc SHARED_KINDS := 0xB000
+
+# Those for its firmware are apart.
+alloc LOAD_AT := 0x0230                 # where a piece goes. Reads as 1 when the firmware runs
+alloc LOAD_SIZE := 0x0234
+alloc LOAD_DATA := 0x80000              # where the second part belongs
+
+alloc RECEIVES := 8                     # in CONTROL
+alloc SENDS := 4
+
+# Endpoints
+alloc HEARS := 0x84
+alloc ANSWERS := 0x85
+alloc ORDERS := 0x08
+alloc QUEUE := [4, 5, 5, 4, 6, 6, 7, 7] # for each kind of traffic: ordinary, in the background, pictures, voice
+alloc MANAGES := 7
+
+alloc PIECE := 8192                     # bytes of firmware at once
+alloc BATCH := 16384                    # bytes that come in with one transfer, at most
+alloc LISTENERS := 8                    # so many transfers wait for frames
+alloc MOST_OUT := 16                    # and so many go out at a time
+
+# How long the acknowledgement of a frame takes, in microseconds, for each of frames.RATES. The
+# others keep silent for as long as the frame says.
+alloc ACKED := [314, 258, 258, 258, 60, 60, 48, 48, 44, 44, 44, 44]
+
+# The part that speaks 802.11.
+alloc REGISTERS := [
+    [0x041C, 0x18100800], [0x0420, 0x38302820], [0x0424, 0x58504840], [0x0428, 0x78706860],
+    [0x1004, 0x0000000C], [0x1018, 0x000A3FFF], [0x1030, 0x77777777], [0x1034, 0x77777777],
+    [0x1038, 0x77777777], [0x103C, 0x77777777], [0x1100, 0x33A41010], [0x1104, 0x00000209],
+    [0x1118, 0x00422010], [0x1128, 0x00000000], [0x1204, 0x00000000], [0x1208, 0x00000014],
+    [0x1300, 0x000A4360], [0x1304, 0x000A4700], [0x1308, 0x00043338], [0x130C, 0x0003222F],
+    [0x1328, 0x33150F0F], [0x132C, 0x00000005], [0x1330, 0x00000402], [0x1334, 0x00000000],
+    [0x1338, 0x00000000], [0x1340, 0x0000583F], [0x1344, 0x01100020], [0x1348, 0x000A2090],
+    [0x134C, 0x47D01F0F], [0x1350, 0x007F1820], [0x1358, 0xEDCBA980], [0x1364, 0x07F40000],
+    [0x1368, 0x07F60000], [0x136C, 0x01750003], [0x1370, 0x03F50003], [0x1374, 0x01750003],
+    [0x1378, 0x03F50003], [0x1380, 0x002400CA], [0x1384, 0x00000000], [0x1388, 0x01010101],
+    [0x13A0, 0x003B0005], [0x13A4, 0x00000000], [0x13A8, 0x00006969], [0x13AC, 0x6C6C6C6C],
+    [0x13B0, 0x2F2F0005], [0x13C0, 0x00000400], [0x13C8, 0x00060006], [0x1400, 0x00015F97],
+    [0x1404, 0x00000003], [0x1408, 0x0000015F], [0x140C, 0x00008003], [0x040C, 0x0000009F],
+    [0x0208, 0x00000030], [0x0214, 0x00002273], [0x0218, 0x00002344], [0x021C, 0x000034AA],
+    [0x0250, 0x00000000], [0x0400, 0x00080C00], [0x0800, 0x00000001], [0x120C, 0x00000000],
+    [0x1214, 0x010055FF], [0x1218, 0x00550055], [0x121C, 0x010055FF], [0x1220, 0x00550055],
+    [0x0A38, 0x00000000], [0x101C, 0x00000000], [0x0404, 0x7F723C1F],
+]
+# The part between that and the radio. Registers 195 and 196 are the way to many more.
+alloc BASEBAND := [
+    [1, 0x04], [4, 0x40], [20, 0x06], [31, 0x08], [178, 0xFF], [66, 0x14], [68, 0x8B], [69, 0x12], [70, 0x09],
+    [73, 0x11], [75, 0x60], [76, 0x44], [84, 0x9A], [86, 0x38], [91, 0x07], [92, 0x02], [99, 0x50], [101, 0x00],
+    [103, 0xC0], [104, 0x92], [105, 0x3C], [106, 0x03], [128, 0x12], [142, 0x04], [143, 0x37], [142, 0x03],
+    [143, 0x99], [160, 0xEB], [161, 0xC4], [162, 0x77], [163, 0xF9], [164, 0x88], [165, 0x80], [166, 0xFF],
+    [167, 0xE4], [195, 0x00], [196, 0x00], [195, 0x01], [196, 0x04], [195, 0x02], [196, 0x20], [195, 0x03],
+    [196, 0x0A], [195, 0x06], [196, 0x16], [195, 0x07], [196, 0x05], [195, 0x08], [196, 0x37], [195, 0x0A],
+    [196, 0x15], [195, 0x0B], [196, 0x17], [195, 0x0C], [196, 0x06], [195, 0x0D], [196, 0x09], [195, 0x0E],
+    [196, 0x05], [195, 0x0F], [196, 0x09], [195, 0x10], [196, 0x20], [195, 0x20], [196, 0x17], [195, 0x21],
+    [196, 0x06], [195, 0x22], [196, 0x09], [195, 0x23], [196, 0x17], [195, 0x24], [196, 0x06], [195, 0x25],
+    [196, 0x09], [195, 0x26], [196, 0x17], [195, 0x27], [196, 0x06], [195, 0x28], [196, 0x09], [195, 0x29],
+    [196, 0x05], [195, 0x2A], [196, 0x09], [195, 0x80], [196, 0x8B], [195, 0x81], [196, 0x12], [195, 0x82],
+    [196, 0x09], [195, 0x83], [196, 0x17], [195, 0x84], [196, 0x11], [195, 0x85], [196, 0x00], [195, 0x86],
+    [196, 0x00], [195, 0x87], [196, 0x18], [195, 0x88], [196, 0x60], [195, 0x89], [196, 0x44], [195, 0x8A],
+    [196, 0x8B], [195, 0x8B], [196, 0x8B], [195, 0x8C], [196, 0x8B], [195, 0x8D], [196, 0x8B], [195, 0x8E],
+    [196, 0x09], [195, 0x8F], [196, 0x09], [195, 0x90], [196, 0x09], [195, 0x91], [196, 0x09], [195, 0x92],
+    [196, 0x11], [195, 0x93], [196, 0x11], [195, 0x94], [196, 0x11], [195, 0x95], [196, 0x11], [47, 0x80],
+    [60, 0x80], [150, 0xD2], [151, 0x32], [152, 0x23], [153, 0x41], [154, 0x00], [155, 0x4F], [253, 0x7E],
+    [195, 0x30], [196, 0x32], [195, 0x31], [196, 0x23], [195, 0x32], [196, 0x45], [195, 0x35], [196, 0x4A],
+    [195, 0x36], [196, 0x5A], [195, 0x37], [196, 0x5A],
+]
+# Bank 0 of the radio.
+alloc RADIO_0 := [
+    [0, 0x02], [1, 0x01], [2, 0x11], [3, 0xFF], [4, 0x0A], [5, 0x20], [6, 0x00], [7, 0x00], [8, 0x00],
+    [9, 0x00], [10, 0x00], [11, 0x21], [13, 0x00], [14, 0x7C], [15, 0x22], [16, 0x80], [17, 0x99], [18, 0x99],
+    [19, 0x09], [20, 0x50], [21, 0xB0], [22, 0x00], [23, 0xC5], [24, 0xFC], [25, 0x40], [26, 0x4D], [27, 0x02],
+    [28, 0x72], [29, 0x01], [30, 0x00], [31, 0x00], [32, 0x00], [33, 0x00], [34, 0x23], [35, 0x01], [36, 0x00],
+    [37, 0x00], [38, 0x00], [39, 0x20], [40, 0x00], [41, 0xD0], [42, 0x1B], [43, 0x02], [44, 0x00],
+]
+# Bank 4 of the radio.
+alloc RADIO_4 := [
+    [0, 0x01], [1, 0x00], [2, 0x00], [3, 0x00], [4, 0x00], [5, 0x08], [6, 0x00], [7, 0x5B], [8, 0x52],
+    [9, 0xB6], [10, 0x57], [11, 0x33], [12, 0x22], [13, 0x3D], [14, 0x3E], [15, 0x13], [16, 0x22], [17, 0x23],
+    [18, 0x02], [19, 0xA4], [20, 0x01], [21, 0x12], [22, 0x80], [23, 0xB3], [24, 0x00], [25, 0x00], [26, 0x00],
+    [27, 0x00], [28, 0x18], [29, 0xEE], [30, 0x6B], [31, 0x31], [32, 0x5D], [33, 0x00], [34, 0x96], [35, 0x55],
+    [36, 0x08], [37, 0xBB], [38, 0xB3], [39, 0xB3], [40, 0x03], [41, 0x00], [42, 0x00], [43, 0xC5], [44, 0xC5],
+    [45, 0xC5], [46, 0x07], [47, 0xA8], [48, 0xEF], [49, 0x1A], [54, 0x07], [55, 0xA7], [56, 0xCC], [57, 0x14],
+    [58, 0x07], [59, 0xA8], [60, 0xD7], [61, 0x10], [62, 0x1C], [63, 0x00],
+]
+# Bank 5 of the radio.
+alloc RADIO_5 := [
+    [0, 0x47], [1, 0x00], [2, 0x00], [3, 0x08], [4, 0x04], [5, 0x20], [6, 0x3A], [7, 0x3A], [8, 0x00],
+    [9, 0x00], [10, 0x10], [11, 0x10], [12, 0x10], [13, 0x10], [14, 0x10], [15, 0x20], [16, 0x22], [17, 0x7C],
+    [18, 0x00], [19, 0x00], [20, 0x00], [21, 0xF1], [22, 0x11], [23, 0x02], [24, 0x41], [25, 0x20], [26, 0x00],
+    [27, 0xD7], [28, 0xA2], [29, 0x20], [30, 0x49], [31, 0x20], [32, 0x04], [33, 0xF1], [34, 0xA1], [35, 0x01],
+    [41, 0x00], [42, 0x00], [43, 0x00], [44, 0x00], [45, 0x00], [46, 0x00], [47, 0x00], [48, 0x00], [49, 0x00],
+    [50, 0x00], [51, 0x00], [52, 0x00], [53, 0x00], [54, 0x00], [55, 0x00], [56, 0x00], [57, 0x00], [58, 0x31],
+    [59, 0x31], [60, 0x0A], [61, 0x02], [62, 0x00], [63, 0x00],
+]
+# Registers 17 to 20 of bank 0 for channels 1 to 14: how often the clock of 40 MHz goes into the wave.
+alloc CHANNELS := [
+    [0x99, 0x99, 0x09, 0x50], [0x46, 0x44, 0x0A, 0x50], [0xEC, 0xEE, 0x0A, 0x50], [0x99, 0x99, 0x0B, 0x50],
+    [0x46, 0x44, 0x08, 0x51], [0xEC, 0xEE, 0x08, 0x51], [0x99, 0x99, 0x09, 0x51], [0x46, 0x44, 0x0A, 0x51],
+    [0xEC, 0xEE, 0x0A, 0x51], [0x99, 0x99, 0x0B, 0x51], [0x46, 0x44, 0x08, 0x52], [0xEC, 0xEE, 0x08, 0x52],
+    [0x99, 0x99, 0x09, 0x52], [0x33, 0x33, 0x0B, 0x52],
+]
+
+# --- the radio ----------------------------------------------------------------------
+
+class Radio {
+    # `link` is the device (tools/usb/lib/link.omg), and it has been opened. `on` has ready(),
+    # and broken(why) for a chip that does not do what it should.
+    proc init(link, firmware, on) {
+        self.link := link
+        self.firmware := firmware
+        self.told := on
+        self.jobs := jobs.Jobs()
+        self.work := work.Work(link, self.jobs, proc(why) { return on.broken(why) })
+        self.address := none
+        self.channels := [i for i in 1..14]
+        self.on := none                 # the station
+        self.rom := to_bytes([])
+        self.count := 0                 # of our orders
+        self.order_waits := none
+        self.out := 0                   # frames on their way to it
+        self.waits := {}                # frames of which we want to know what became: [then, rate, when]
+        self.last := 0
+        self.asking := false
+    }
+
+    proc wait() { return self.jobs.wait() }
+    proc tick() { return self.jobs.tick() }
+
+    # Whether it has as many frames as it can take.
+    proc full() { return self.out >= MOST_OUT }
+
+    # --- switching it on ------------------------------------------------------------
+
+    proc start() {
+        alloc w := self.work
+        self.link.claim(0, proc(code, b) {
+            if code < 0 { return w.fail(code == -16 ? "another program has it" : f"it cannot be had (number {-code})") }
+            return none
+        })
+        w.read(VERSION, proc(v) {
+            if v >> 16 != 0x7601 { return w.fail(f"this is a chip of the kind {v >> 16}, not {0x7601}") }
+            return none
+        })
+        self._supply()
+        self._load()
+        w.change(USB, 0, 0x00C00000)
+        w.until(MAC_VERSION, 0xFFFF0000, 0x76010000, 1000, proc() { return w.fail("its radio does not say what it is") })
+        self._burned()
+        self._begin()
+        return none
+    }
+
+    proc _supply() {
+        alloc w := self.work
+        w.change(POWER, 2, 1)
+        w.pause(2)
+        w.change(POWER, 0, 2)
+        w.pause(2)
+        w.change(CRYSTAL, 0, 0x80000000)
+        return w.change(CRYSTAL, 0, 0x40000000)
+    }
+
+    # Its firmware: 32 bytes that say how long the two parts are, 64 bytes with which it starts,
+    # the rest of the first part, and the second.
+    proc _load() {
+        alloc w := self.work
+        alloc f := self.firmware
+        w.read_load(LOAD_AT, proc(v) {
+            if v & 1 != 0 { return none }                       # it runs already
+            if f == none { return w.fail("its firmware is missing, a file with the name " + FIRMWARE) }
+            alloc first := length(f) < 32 + 64 ? 0 : bytes.read_u32_le(f, 0)
+            alloc second := first == 0 ? 0 : bytes.read_u32_le(f, 4)
+            if first <= 64 or first % 4 != 0 or second % 4 != 0 or 32 + first + second > length(f) { return w.fail("the file " + FIRMWARE + " is none for this chip") }
+            w.write(LOAD_PATH, 0)
+            w.write(LOAD_ON, 0)
+            w.write_all([[USB, 0x00C00000], [LOAD_ON, 1], [LOAD_FROM, 0x400230], [LOAD_MOST, 1], [LOAD_NEXT, 1], [LOAD_PATH, 0x44], [LOAD_SKIP, 3]])
+            self._pieces(f[32 + 64:32 + first], 64)
+            self._pieces(f[32 + first:32 + first + second], LOAD_DATA)
+            w.control(1, 0x12, 0, f[32:32 + 64])
+            w.pause(10)
+            return self._runs(clock_ms() + 10000)
+        })
+        return w.call(proc() {
+            for i in 0..2 { self._answers() }
+            return none
+        })
+    }
+    proc _pieces(b, to) {
+        alloc w := self.work
+        alloc at := 0
+        loop at < length(b) {
+            alloc n := length(b) - at < PIECE ? length(b) - at : PIECE
+            w.write_load(LOAD_AT, to + at)
+            w.write_load(LOAD_SIZE, n << 16)
+            w.send(ORDERS, bytes.u32_le(n | 0x10000000) + b[at:at + n] + bytes_repeat(0, 4))
+            w.read(LOAD_NEXT, proc(v) { return w.write(LOAD_NEXT, v + 1) })
+            at += n
+        }
+        return none
+    }
+    proc _runs(end) {
+        alloc w := self.work
+        return w.read_load(LOAD_AT, proc(v) {
+            if v & 1 != 0 { return none }
+            if clock_ms() > end { return w.fail("its firmware does not start") }
+            w.pause(50)
+            return self._runs(end)
+        })
+    }
+
+    # What was burned into it when it was made: its address and how its parts came out.
+    proc _burned() {
+        alloc w := self.work
+        for at in [16 * i for i in 0..16] {
+            w.change(ROM, 0x03FF00C0, 0x40000000 | (at << 16))
+            w.until(ROM, 0x40000000, 0, 100, proc() { return w.fail("what was burned into it cannot be read") })
+            w.read(ROM, proc(v) {
+                if v & 0x3F == 0x3F {
+                    self.rom := self.rom + bytes_repeat(255, 16)
+                    return none
+                }
+                return w.read_many(ROM_BYTES, 16, proc(b) {
+                    self.rom := self.rom + b
+                    return none
+                })
+            })
+        }
+        return w.call(proc() {
+            self.address := self.rom[4:10]
+            alloc nothing := bytes_repeat(0, 6)
+            if self.address[0] & 1 != 0 or self.address == nothing {
+                # It has none, or lost it. One of our own is as good.
+                self.address := random_bytes(6)
+                self.address[0] := self.address[0] & 0xFC | 2
+            }
+            return none
+        })
+    }
+    # A byte of it, or `other` where nothing was burned.
+    proc _rom(at, other) { return self.rom[at] == 255 ? other : self.rom[at] }
+    proc _rom_signed(at) {
+        alloc v := self.rom[at]
+        v := v > 127 ? v - 256 : v
+        return v < -10 or v > 10 ? 0 : v
+    }
+
+    proc _begin() {
+        alloc w := self.work
+        w.until(MOVES, 0x0A, 0, 200, proc() { return w.fail("it does not come to rest") })
+        w.change(MOVES, 0xFFFFF00F, 0x40)
+        w.write_all([[CONTROL, 3], [USB, 0], [CONTROL, 0]])
+        w.write_all(REGISTERS)
+        w.until(STATUS, 3, 0, 200, proc() { return w.fail("its radio does not come to rest") })
+        w.call(proc() {
+            alloc a := self.address
+            w.write(ADDRESS, bytes.read_u32_le(a, 0))
+            return w.write(ADDRESS + 4, a[4] | (a[5] << 8) | 0xFF0000)
+        })
+        # No others, no keys: what is locked is locked by us.
+        w.fill(ABOUT, 1, 256)
+        w.write(AUTO, 0x00830083)
+        w.change(STUFFING, 0x10, 0)
+        w.change(RTS, 0xFFFF00, 0x100000)
+        w.write(BB, 0)
+        w.write(MAILBOX, 0)
+        w.fill(OTHERS, 0xFFFFFFFF, 512)
+        w.change(BEACONS, 0x190000, 0)
+        w.change(MICROSECOND, 0xFF, 0x1E)
+        w.fill(SHARED, 0, 256)
+        w.fill(NUMBERS, 0, 256)
+        w.write_all([[SHARED_KINDS, 0], [SHARED_KINDS + 4, 0], [TXOP, 0x583F]])
+        w.call(proc() {
+            for i in 0..5 {
+                alloc v := bytes.read_u32_le(self.rom, 0xDE + 4 * i)
+                if v != 0xFFFFFFFF { w.write(POWER_OF + 4 * i, v) }
+            }
+            return none
+        })
+        w.write_all([[POWER_7, 0], [POWER_9, 0]])
+        w.change(COMBINED, 0x44000, 0)
+        w.write(USB, 0x02F80000)
+        w.pause(50)
+        w.change(USB, 0x02180000, 0)
+        self._order(20, [0x31, 0, 0, 0])
+        self._radio_begin()
+        self._baseband_begin()
+        self._measure()
+        # From the fastest rate to the slowest, and those of 802.11b.
+        w.write_all([[SLOWER, 0xEDCBA988], [SLOWER + 4, 0x2100]])
+        self._first_channel()
+        self._tune(1)
+        w.call(proc() {
+            for i in 0..LISTENERS { self._listen() }
+            return none
+        })
+        w.write(CONTROL, SENDS)
+        w.until(MOVES, 0x0A, 0, 200, proc() { return w.fail("it does not begin") })
+        w.pause(1)
+        w.change(MOVES, 0, 0x45)
+        # Several frames in one transfer: until 8 KB are there or nothing more comes.
+        w.write(USB, 0x00E00000 | (8 << 8) | 128)
+        # What does not concern us: damaged frames, those for others, and all control frames
+        # but one, which asks for an acknowledgement of several.
+        w.write(FILTER, 0x17F97)
+        w.write(CONTROL, SENDS | RECEIVES)
+        self._light(0)
+        return w.call(proc() { return self.told.ready() })
+    }
+
+    # --- its processor --------------------------------------------------------------
+
+    # An order to it, with numbers. It says when it has done that. If it does not, we go on.
+    proc _order(what, words) {
+        alloc w := self.work
+        self.count := self.count % 15 + 1
+        alloc mine := self.count
+        alloc b := bytes.u32_le(4 * length(words) | ((0x5000 | (what << 4) | mine) << 16))
+        for v in words { b := b + bytes.u32_le(v) }
+        w.send(ORDERS, b + bytes_repeat(0, 4))
+        return w.add(proc() {
+            w.busy := true
+            alloc late := none
+            self.order_waits := proc(which) {
+                if which != -1 and which != mine { return none }
+                self.order_waits := none
+                self.jobs.off(late)
+                return w._back(proc() { return none })
+            }
+            late := self.jobs.at(300, proc() { return self.order_waits == none ? none : self.order_waits(-1) })
+            return none
+        })
+    }
+    proc _answers() {
+        return self.link.take(ANSWERS, 1024, proc(code, b) {
+            if code < 0 { return none }
+            self._answers()
+            if length(b) >= 4 and self.order_waits != none { self.order_waits(b[2] & 15) }
+            return none
+        })
+    }
+    proc _calibrate(what, v) { return self._order(31, [what, v]) }
+    proc _light(how) { return self._order(16, [1, how]) }
+
+    # --- the baseband and the radio -------------------------------------------------
+
+    proc _free(at, busy) {
+        alloc w := self.work
+        return w.until(at, busy, 0, 100, proc() { return w.fail("its radio does not answer") })
+    }
+    proc _bb(which, v) {
+        self._free(BB, 0x20000)
+        return self.work.write(BB, 0x20000 | (which << 8) | v)
+    }
+    proc _bb_read(which, then) {
+        self._free(BB, 0x20000)
+        self.work.write(BB, 0x30000 | (which << 8))
+        self._free(BB, 0x20000)
+        return self.work.read(BB, proc(v) { return then(v & 255) })
+    }
+    proc _bb_change(which, off, on) { return self._bb_read(which, proc(v) { return self._bb(which, v & ~off | on) }) }
+    # Behind register 195 there are more of them.
+    proc _bb_more(which, v) {
+        self._bb(195, which)
+        return self._bb(196, v)
+    }
+    proc _rf(bank, which, v) {
+        self._free(RF, 0x80000000)
+        return self.work.write(RF, 0xC0000000 | (bank << 14) | (which << 8) | v)
+    }
+    proc _rf_read(bank, which, then) {
+        self._free(RF, 0x80000000)
+        self.work.write(RF, 0x80000000 | (bank << 14) | (which << 8))
+        self._free(RF, 0x80000000)
+        return self.work.read(RF, proc(v) { return then(v & 255) })
+    }
+
+    proc _radio_begin() {
+        for bank, table in {"0": RADIO_0, "4": RADIO_4, "5": RADIO_5} {
+            for one in table { self._rf(int(bank), one[0], one[1]) }
+        }
+        return none
+    }
+    proc _baseband_begin() {
+        alloc w := self.work
+        alloc end := clock_ms() + 1000
+        alloc again := none
+        again := proc() {
+            return self._bb_read(0, proc(v) {
+                if v != 0 and v != 255 { return none }
+                if clock_ms() > end { return w.fail("its baseband does not wake up") }
+                w.pause(1)
+                return w.add(again)
+            })
+        }
+        w.add(proc() {
+            end := clock_ms() + 1000
+            return again()
+        })
+        self._bb(3, 0)
+        self._bb(105, 0)
+        for one in BASEBAND { self._bb(one[0], one[1]) }
+        return none
+    }
+
+    # It measures itself, and sets itself so that its errors cancel out.
+    proc _measure() {
+        alloc w := self.work
+        w.call(proc() { return self._rf(0, 12, self._rom(0x3A, 0)) })
+        self._calibrate(1, 0)
+        w.pause(100)
+        self._oscillator()
+        self._calibrate(9, 0)
+        self._direct_current()
+        self._calibrate(6, 1)
+        self._calibrate(6, 0)
+        self._calibrate(4, 0)
+        self._calibrate(5, 0)
+        w.change(SUPPLY, 0x10, 4)
+        self._calibrate(8, 0)
+        return self._direct_current()
+    }
+    proc _oscillator() {
+        self._rf(0, 4, 0x0A)
+        self._rf(0, 5, 0x20)
+        return self._rf_read(0, 4, proc(v) { return self._rf(0, 4, v | 0x80) })
+    }
+    proc _direct_current() {
+        alloc w := self.work
+        w.write(CONTROL, RECEIVES)
+        self._bb(158, 0x8D)
+        self._bb(159, 0xFC)
+        self._bb(158, 0x8C)
+        self._bb(159, 0x4C)
+        alloc left := 20
+        alloc again := none
+        again := proc() {
+            w.pause(1)
+            self._bb(158, 0x8C)
+            return self._bb_read(159, proc(v) {
+                left -= 1
+                # When it does not come to an end, it hears a little worse. That is all.
+                if v == 0x0C or left <= 0 { return none }
+                return w.add(again)
+            })
+        }
+        w.add(again)
+        w.write(CONTROL, 0)
+        self._bb(158, 0x8D)
+        self._bb(159, 0xE0)
+        return w.write(CONTROL, SENDS | RECEIVES)
+    }
+
+    # --- channels -------------------------------------------------------------------
+
+    # Channels of 20 MHz between 2.4 and 2.5 GHz.
+    proc _first_channel() {
+        self.work.change(BAND, 7, 4)
+        self._bb_change(4, 0x18, 0x40)
+        self._bb(69, 0x12)
+        self._bb(91, 0x07)
+        self._bb_more(0x23, 0x17)
+        self._bb_more(0x24, 0x06)
+        self._bb_more(0x81, 0x12)
+        self._bb_more(0x83, 0x17)
+        self._rf(5, 8, 0)
+        self._calibrate(6, 0x10001)
+        self._bb(66, 0x14)
+        return self._bb_more(0x87, 0x18)
+    }
+    proc _tune(channel) {
+        alloc w := self.work
+        return w.add(proc() {
+            for i, v in CHANNELS[channel - 1] { self._rf(0, 17 + i, v) }
+            alloc power := self.rom[0x52 + channel - 1]
+            w.change(LEVEL, 0x3F3F, power > 27 ? 5 : power)
+            alloc gain := 0x37 - self._gain()
+            self._bb(62, gain)
+            self._bb(63, gain)
+            self._bb(64, gain)
+            self._oscillator()
+            self._bb_change(4, 0x18, 0x40)
+            self._bb(178, 0xFF)
+            return w.pause(1)
+        })
+    }
+    proc _gain() {
+        alloc v := self._rom(0x44, 0)
+        return v > 0x37 ? 0 : v
+    }
+
+    proc tune(channel, then) {
+        self._tune(channel)
+        return self.work.call(then)
+    }
+
+    # The access point that we belong to, or none.
+    proc network(net) {
+        alloc w := self.work
+        alloc a := net == none ? bytes_repeat(0, 6) : net.address
+        w.write(NETWORK, bytes.read_u32_le(a, 0))
+        w.write(NETWORK + 4, a[4] | (a[5] << 8))
+        # How long a radio waits at least before it speaks. Old ones need 20 microseconds.
+        w.change(SLOT, 0xFF, net == none or net.short ? 9 : 20)
+        self._light(net == none ? 0 : 2)
+        return none
+    }
+
+    # --- frames that go out ---------------------------------------------------------
+
+    proc send(f, rate, then) {
+        alloc head := frames.header(f)
+        alloc all := f[4] & 1 != 0
+        if not all { bytes.write_u16_le(f, 2, ACKED[rate]) }
+        alloc id := then == none ? 0 : self._follow(then, rate)
+        alloc n := length(f)
+        alloc b := bytes_repeat(0, 4 + 20)
+        # 802.11, for the queues of the radio, with the number of its cipher already in it
+        bytes.write_u16_le(b, 2, 0x0508)
+        b[5] := 3
+        bytes.write_u16_le(b, 6, rate < 4 ? rate : 0x4000 | (rate - 4))
+        b[8] := all ? 0 : 1
+        b[9] := 0xFF
+        bytes.write_u16_le(b, 10, n | (id << 12))
+        # What is behind the header begins at a multiple of 4.
+        b := head % 4 == 0 ? b + f : b + f[:head] + to_bytes([0, 0]) + f[head:]
+        b := b + bytes_repeat(0, -length(b) & 3)
+        bytes.write_u16_le(b, 0, length(b) - 4)
+        self.out += 1
+        return self.link.send(f[0] & 0x0C == 8 ? QUEUE[frames.traffic(f) & 7] : MANAGES, b + bytes_repeat(0, 4), proc(code, back) {
+            self.out -= 1
+            if code < 0 and id != 0 { self._became(id, false) }
+            return none
+        })
+    }
+
+    # It says what became of a frame that has a number from 1 to 15. Of others we do not know.
+    proc _follow(then, rate) {
+        alloc now := clock_ms()
+        for i in 0..15 {
+            alloc id := (self.last + i) % 15 + 1
+            alloc key := f"{id}"
+            if has_key(self.waits, key) {
+                if now - self.waits[key][2] < 1000 { continue }
+                self._became(id, none)
+            }
+            self.last := id
+            self.waits[key] := [then, rate, now]
+            if not self.asking {
+                self.asking := true
+                self.jobs.at(5, proc() { return self._ask() })
+            }
+            return id
+        }
+        return 0
+    }
+    proc _became(id, there) {
+        alloc key := f"{id}"
+        if not has_key(self.waits, key) { return none }
+        alloc w := self.waits[key]
+        dict_delete(self.waits, key)
+        return w[0](there)
+    }
+    proc _ask() {
+        return self.link.control(work.FROM, work.READ, 0, BECAME, 4, none, proc(code, b) {
+            if code != 4 {
+                self.asking := false
+                return none
+            }
+            alloc v := bytes.read_u32_le(b, 0)
+            if v & 1 != 0 {
+                alloc id := v >> 1 & 15
+                alloc key := f"{id}"
+                if has_key(self.waits, key) {
+                    alloc rate := v >> 16
+                    # When it had to become slower, it did not arrive as we wanted it to.
+                    alloc same := self.waits[key][1] == (rate >> 14 == 0 ? rate & 3 : 4 + (rate & 7))
+                    self._became(id, v & 0x20 != 0 and same)
+                }
+                return self._ask()
+            }
+            if length(dict_keys(self.waits)) == 0 {
+                self.asking := false
+                return none
+            }
+            self.jobs.at(5, proc() { return self._ask() })
+            return none
+        })
+    }
+
+    # --- frames that come in --------------------------------------------------------
+
+    proc _listen() {
+        return self.link.take(HEARS, BATCH, proc(code, b) {
+            if code < 0 {
+                if code != -32 { return self.on == none ? none : self.work.fail(code == -19 or code == -108 ? "it was unplugged" : f"it does not listen any more (number {-code})") }
+                return self.link.go_on(HEARS, proc(code, b) { return self._listen() })
+            }
+            self._listen()
+            return self._heard(b)
+        })
+    }
+
+    # Several frames, each with 4 bytes in front that say how long it is, 28 about it, and 4 behind.
+    proc _heard(b) {
+        alloc at := 0
+        loop at + 8 < length(b) {
+            alloc n := bytes.read_u16_le(b, at) & 0x3FFF
+            if n < 28 + 10 or n % 4 != 0 or at + 8 + n > length(b) { return none }
+            self._frame(b, at + 4, n)
+            at += 8 + n
+        }
+        return none
+    }
+    proc _frame(b, at, n) {
+        alloc about := bytes.read_u32_le(b, at)
+        if about & 0x700 != 0 or self.on == none { return none }        # damaged
+        alloc size := bytes.read_u32_le(b, at + 4) >> 16 & 0xFFF
+        alloc from := at + 28
+        alloc gap := about & 0x4000 != 0 ? 2 : 0
+        if 28 + size + gap > n { return none }
+        alloc f := none
+        if gap == 0 { f := b[from:from + size] } else {
+            alloc head := frames.header(b[from:from + (size < 36 ? size : 36)])
+            if head == 0 { return none }
+            f := b[from:from + head] + b[from + head + 2:from + size + 2]
+        }
+        # Its amplifier has levels, and the two highest bits say which one it was at. The steps
+        # are about that high.
+        alloc raw := b[at + 18]
+        alloc strength := 10 - (raw & 63) - [0, 0, 17, 35][raw >> 6] - self._gain() - self._rom_signed(0x46)
+        return self.on.heard(f, self.on.channel, strength)
+    }
+
+    # --- the end --------------------------------------------------------------------
+
+    # Leave it as quiet as it was. `then` is called when the last frames are out.
+    proc stop(then) {
+        alloc w := self.work
+        self.on := none
+        w.pause(20)
+        w.write(CONTROL, 0)
+        self._light(1)
+        self._order(20, [0x30, 1, 0, 0])
+        return w.call(then)
+    }
+}
