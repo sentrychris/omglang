@@ -37,6 +37,7 @@ alloc SHAKE := 8000                     # and for the whole handshake
 alloc ASKING := 70                      # ms on a channel where we have asked who is there,
 alloc LISTENING := 130                  # and where we only listen: longer than from beacon to beacon
 alloc SILENT := 3000                    # without a beacon the access point is asked,
+alloc CHANGING := 3000                  # an old key still opens frames for this long
 alloc IDLE := 20000                     # and it hears of us at least that often
 alloc OLD := 20000                      # what we know of a network after that long means nothing
 alloc KEPT := 256                       # networks that we remember, whatever somebody makes up
@@ -240,7 +241,7 @@ class Station {
             return self._ask(proc() { return self._auth(3, 2, 0, self.sae.confirm()) })
         }
         if step == 2 and self.step == 2 {
-            if status != 0 { return self._fail(_reason(status), "password") }
+            if status != 0 { return self._fail("the password is wrong", "password") }
             if not self.sae.confirmed(body) { return self._fail("the password is wrong", "password") }
             self.pmk := self.sae.pmk
             return self._assoc()
@@ -278,10 +279,19 @@ class Station {
     }
 
     # For the handshake. What it says goes the way that the question came: before the access
-    # point has our answer, it does not know the key.
-    proc say(b) { return self._data(self.radio.address, self.net.address, to_bytes([]), self.net.address + self.radio.address + security.KIND + b, not self.locked_ask) }
+    # point has our answer, it does not take the new key.
+    proc say(b) { return self._data(self.radio.address, self.net.address, to_bytes([]), self.net.address + self.radio.address + security.KIND + b, self.asked_with) }
+    # The old key is good for a moment longer. It only opens what is still on its way.
     proc give_pair(key) {
+        alloc old := self.pair
         self.pair := ccmp.Key(key, 0)
+        self.before := old
+        if old != none {
+            self.at(CHANGING, proc() {
+                if self.before == old { self.before := none }
+                return none
+            })
+        }
         return none
     }
     proc give_all(which, key, number) {
@@ -342,17 +352,19 @@ class Station {
     }
     proc _end() {
         self.jobs := self.scan == none ? [] : self.jobs
+        self.moving := false
         self.asking := none
         self.asks := none
         self.unheard := 0
         self.state := "off"
         self.net := none
         self.pair := none
+        self.before := none
         self.all := {}
         self.proofs := {}
         self.shake := none
         self.last := {}
-        self.locked_ask := false
+        self.asked_with := none         # the key that the last question of the handshake came with
         self.radio.network(none)
         return none
     }
@@ -379,13 +391,13 @@ class Station {
     # An Ethernet frame of the computer. Returns whether it is on its way.
     proc send(e) {
         if self.state != "up" or length(e) < 14 { return false }
-        self._data(self.radio.address, self.net.address, e[0:6], e, false)
+        self._data(self.radio.address, self.net.address, e[0:6], e, self.pair)
         return true
     }
-    proc _data(us, ap, to, e, plain) {
+    proc _data(us, ap, to, e, key) {
         alloc sort := self.net.wmm ? _sort(e) : -1
         alloc f := self._number(frames.from_ethernet(e, us, ap, sort), sort < 0 ? 16 : sort)
-        if self.pair != none and not plain { f := ccmp.lock(self.pair, f) }
+        if key != none { f := ccmp.lock(key, f) }
         self.said_at := clock_ms()
         self.stats.sent += 1
         alloc rate := length(to) == 0 ? self.pace.lowest : self.pace.rate(length(f))
@@ -468,7 +480,7 @@ class Station {
             alloc why := bytes.read_u16_le(f, 24)
             # Anybody can send this one, unless it is locked. Then we ask the access point.
             if self.state == "up" and self.way != none and self.way.protect and not locked { return self._still_in() }
-            return self._fail(_goodbye(why), self.state == "keys" and why != 3 ? "password" : "refused")
+            return self._fail(_goodbye(why, self.state == "up"), self.state == "keys" and why != 3 ? "password" : "refused")
         }
         if kind == frames.ACTION and ours and length(f) >= 26 { return self._on_action(f, locked) }
         return none
@@ -531,9 +543,9 @@ class Station {
             if e[6:12] == self.radio.address { continue }                   # our own, for everybody
             if e[12:14] == security.KIND {
                 if self.shake == none or e[0:6] != self.radio.address or not ours { continue }
-                self.locked_ask := locked
+                self.asked_with := locked ? self.opened_with : none
                 alloc before := self.shake.done
-                alloc why := self.shake.message(e[14:])
+                alloc why := self.shake.message(e[14:], locked)
                 if why != none { return self._fail(why, "password") }
                 if self.shake == none { return none }
                 if self.shake.done and not before { self._up() }
@@ -554,7 +566,16 @@ class Station {
     }
     proc _open(f, head, ours, sort) {
         if self.way == none { return none }
-        if ours { return self.pair == none ? none : ccmp.open(self.pair, f, sort) }
+        if ours {
+            if self.pair == none { return none }
+            self.opened_with := self.pair
+            alloc out := ccmp.open(self.pair, f, sort)
+            if out == none and self.before != none {
+                self.opened_with := self.before
+                out := ccmp.open(self.before, f, sort)
+            }
+            return out
+        }
         alloc which := f"{ccmp.wants(f, head)}"
         if not has_key(self.all, which) { return none }
         return self.way.all == security.TKIP ? tkip.open(self.all[which], f, 0) : ccmp.open(self.all[which], f, 0)
@@ -579,8 +600,8 @@ proc _reason(status) {
     if status == 40 or status == 43 { return "the access point does not know this way to join" }
     return f"the access point refuses (number {status})"
 }
-proc _goodbye(why) {
-    if why == 2 or why == 14 or why == 15 { return "the password is wrong" }
+proc _goodbye(why, up) {
+    if why == 2 or why == 14 or why == 15 or why == 16 { return up ? "the access point wants to begin from the start" : "the password is wrong" }
     if why == 3 or why == 8 { return "the access point switches off" }
     if why == 4 { return "the access point has heard nothing of us for too long" }
     if why == 5 { return "the access point has too many others" }
