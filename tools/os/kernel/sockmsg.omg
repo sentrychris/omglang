@@ -12,12 +12,14 @@
 alloc MSG_OOB           := 1
 alloc MSG_PEEK          := 2               # look at it and leave it there
 alloc MSG_CTRUNC        := 8               # there was no room for all control messages
+alloc MSG_DONTROUTE     := 4
 alloc MSG_TRUNC         := 32              # there was more than the program has room for
 alloc MSG_WAITALL       := 256             # wait until all of the memory is full
 alloc MSG_ERRQUEUE      := 8192
 alloc MSG_NOSIGNAL      := 16384           # an error instead of SIGPIPE
 alloc MSG_MORE          := 0x8000          # more will follow, so a part of a segment can wait
 alloc MSG_WAITFORONE    := 65536           # recvmmsg: wait for the first one only
+alloc MSG_FASTOPEN      := 0x20000000      # connect, and then send
 alloc MSG_CMSG_CLOEXEC  := 0x40000000      # files that come with it are closed by execve
 
 alloc IOV_MAX           := 1024
@@ -160,9 +162,18 @@ proc sock_send_with(p, d, at, n, list, msg_flags, uaddr, addr_len, uctl, ctl_len
         return r
     }
     if sock_is_stream(d) {
+        if (msg_flags & MSG_FASTOPEN) != 0 {
+            if uaddr == 0 {
+                return 0 - EINVAL
+            }
+            alloc r := sock_connect(p, d, uaddr, addr_len)
+            if r < 0 {
+                return r
+            }
+        }
         return send_pieces(p, d, at, n, list, msg_flags, until)
     }
-    return send_datagram(p, d, at, n, list, uaddr, addr_len, uctl, ctl_len)
+    return send_datagram(p, d, at, n, list, uaddr, addr_len, uctl, ctl_len, msg_flags)
 }
 
 # To another program on this machine. Several pieces are put together first, so that they
@@ -318,7 +329,8 @@ proc send_file(p, f, at, d, n) {
     return total_or(done, r)
 }
 
-proc send_datagram(p, d, at, n, list, uaddr, addr_len, uctl, ctl_len) {
+proc send_datagram(p, d, at, n, list, uaddr, addr_len, uctl, ctl_len, msg_flags) {
+    alloc near := (msg_flags & MSG_DONTROUTE) != 0
     alloc sk := __peek64(d + FD_FILE)
     alloc buf := __peek64(p + P_BUF)
     alloc size := pieces_size(p, at, n, list)
@@ -330,7 +342,8 @@ proc send_datagram(p, d, at, n, list, uaddr, addr_len, uctl, ctl_len) {
     }
     alloc addr := sk + SK_RADDR
     alloc port := __peek64(sk + SK_RPORT)
-    if uaddr != 0 {
+    alloc held := __peek64(sk + SK_HELD) != 0
+    if uaddr != 0 and held == 0 {
         alloc r := sock_addr_get(p, d, uaddr, addr_len, 1)
         if r < 0 {
             return r
@@ -342,16 +355,17 @@ proc send_datagram(p, d, at, n, list, uaddr, addr_len, uctl, ctl_len) {
             return 0 - ENETUNREACH
         }
     }
-    if addr_is_none(addr) {
+    if addr_is_none(addr) and held == 0 {
         return 0 - EDESTADDRREQ
     }
     alloc once := 0
-    if ctl_len > 0 {
+    if ctl_len > 0 or near {
         once := buf + ONCE_AT
         alloc r := once_get(p, d, once, uctl, ctl_len)
         if r < 0 {
             return r
         }
+        __poke64(once + ONCE_NEAR, near)
     }
     alloc mem := buf + SOCK_DATA
     if size > SOCK_DATA_MAX {
@@ -362,10 +376,14 @@ proc send_datagram(p, d, at, n, list, uaddr, addr_len, uctl, ctl_len) {
     }
     alloc r := pieces_copy(p, at, n, list, mem, size, 0)
     if r == 0 {
-        if __peek64(sk + SK_KIND) == SK_UDP {
-            r := udp_send_with(sk, once, addr, port, mem, size)
+        if corked_wants(sk, msg_flags) {
+            r := corked_add(sk, once, addr, port, mem, size)
+            if r >= 0 and (msg_flags & MSG_MORE) == 0 and (__peek64(sk + SK_OPTIONS) & SKO_CORK) == 0 {
+                alloc all := corked_send(sk)
+                if all < 0 { r := all }
+            }
         } else {
-            r := icmp_send_with(sk, once, addr, mem, size)
+            r := dg_say(sk, once, addr, port, mem, size)
         }
     }
     if size > SOCK_DATA_MAX {
@@ -382,6 +400,7 @@ proc once_get(p, d, once, uctl, ctl_len) {
     addr_copy(once + ONCE_FROM, __peek64(d + FD_FILE) + SK_LADDR)
     __poke64(once + ONCE_HOPS, 0)
     __poke64(once + ONCE_CARD, 0)
+    __poke64(once + ONCE_SPLIT, __peek64(__peek64(d + FD_FILE) + SK_SPLIT))
     __poke64(once + ONCE_TOS, __peek64(__peek64(d + FD_FILE) + SK_TOS))
     alloc said := 0                         # 1: it names an address
     alloc at := 0
@@ -420,6 +439,15 @@ proc once_get(p, d, once, uctl, ctl_len) {
             __poke64(once + ONCE_TOS, max2(v, 0))                               # IPV6_TCLASS
         } elif level == 0 or (level == IPPROTO_IPV6 and six) {
             return 0 - EINVAL
+        } elif level == IP_UDP and __peek64(__peek64(d + FD_FILE) + SK_KIND) == SK_UDP {
+            if type != UDP_SEGMENT or len != 2 {
+                return 0 - EINVAL
+            }
+            __poke64(once + ONCE_SPLIT, __peek16(one + 16))
+        } elif level == SOL_SOCKET and type == SO_MARK and len == 4 {
+            if opt_may_net(p) == 0 {
+                return 0 - EPERM
+            }
         } elif level == SOL_SOCKET and type != SCM_RIGHTS and type != SCM_CREDENTIALS {
             return 0 - EINVAL               # those two only mean something to local sockets
         }
@@ -484,11 +512,25 @@ proc sock_recv_with(p, d, at, n, list, msg_flags, uaddr, ulen, umsg) {
         }
     }
     if umsg != 0 {
-        if num_give(p, umsg + MH_CONTROL_LEN, 0, 8) == 0 or num_give(p, umsg + MH_FLAGS, msg_flags & MSG_CMSG_CLOEXEC, 4) == 0 {
-            return 0 - EFAULT
+        alloc bad := left_give(p, __peek64(d + FD_FILE), umsg, msg_flags & MSG_CMSG_CLOEXEC)
+        if bad < 0 {
+            return bad
         }
     }
     return r
+}
+
+# How much is left to read (TCP_INQ). After the end there is one more thing: the end.
+proc left_give(p, sk, umsg, flags) {
+    alloc r := controls_begin(p, umsg)
+    if r == 0 and tk(sk, TK_GOT_AT) != 0 { r := time_give(p, tk(sk, SK_OPTIONS), tk(sk, TK_GOT_AT)) }
+    if r == 0 and (tk(sk, SK_OPTIONS) & SKO_SAY_LEFT) != 0 {
+        alloc left := tk(sk, TK_RX_LEN)
+        if left == 0 and tk(sk, TK_EOF) != 0 { left := 1 }
+        __poke32(__peek64(p + P_BUF) + CTL_ONE + 16, left)
+        r := control_give(p, IP_TCP, TCP_INQ, 4)
+    }
+    return r < 0 ? r : controls_end(p, umsg, flags)
 }
 
 # From another program on this machine: also its name, who it is and the files that it
@@ -536,6 +578,9 @@ proc recv_pieces(p, d, at, n, list, msg_flags, until) {
     if size < 0 {
         return size
     }
+    # The call comes back with that many, if nothing else ends it.
+    alloc least := size
+    if (msg_flags & MSG_WAITALL) == 0 { least := min2(max2(__peek64(sock_said(d) + SD_LEAST), 1), size) }
     alloc total := 0
     alloc i := 0
     alloc count := piece_count(n, list)
@@ -551,9 +596,9 @@ proc recv_pieces(p, d, at, n, list, msg_flags, until) {
             continue
         }
         if sock_is_local(d) {
-            r := recv_local(p, sk, where, len, msg_flags, until, total)
+            r := recv_local(p, sk, where, len, msg_flags, until, total, least)
         } else {
-            r := recv_piece(p, sk, where, len, msg_flags, until, total)
+            r := recv_piece(p, sk, where, len, msg_flags, until, total, least)
         }
         if r < 0 {
             return total_or(total, r)
@@ -566,9 +611,9 @@ proc recv_pieces(p, d, at, n, list, msg_flags, until) {
     return total
 }
 
-# One piece, from TCP. `before` is how many bytes of the same call are in others.
-proc recv_piece(p, sk, ubuf, n, msg_flags, until, before) {
-    alloc all := (msg_flags & MSG_WAITALL) != 0
+# One piece, from TCP. `before` is how many bytes of the same call are in others, and with
+# `least` it need not wait any longer.
+proc recv_piece(p, sk, ubuf, n, msg_flags, until, before, least) {
     alloc drop := (msg_flags & MSG_TRUNC) != 0
     alloc done := 0
     loop 1 {
@@ -578,7 +623,7 @@ proc recv_piece(p, sk, ubuf, n, msg_flags, until, before) {
         alloc r := NET_EAGAIN
         if before + done == 0 or stream_has(sk, max2(skip, 0)) {
             r := stream_take(sk, drop ? 0 : __peek64(p + P_AS), drop ? 0 : ubuf + done, n - done, 0, skip)
-        } elif all == 0 or stream_ended(sk) {
+        } elif before + done >= least or stream_ended(sk) {
             return done                     # how it ended is for the next call
         }
         if r == NET_EAGAIN {
@@ -586,7 +631,7 @@ proc recv_piece(p, sk, ubuf, n, msg_flags, until, before) {
             if left == 0 and before + done == 0 {
                 return r
             }
-            if left == 0 or (before + done > 0 and all == 0) {
+            if left == 0 or (before + done > 0 and before + done >= least) {
                 return done
             }
             if called_away(p) != 0 {
@@ -616,13 +661,12 @@ proc recv_piece(p, sk, ubuf, n, msg_flags, until, before) {
 }
 
 # And one from another program on this machine.
-proc recv_local(p, s, ubuf, n, msg_flags, until, before) {
-    alloc all := (msg_flags & MSG_WAITALL) != 0
+proc recv_local(p, s, ubuf, n, msg_flags, until, before, least) {
     alloc got := __peek64(p + P_BUF) + GOT_AT
     alloc done := 0
     loop done < n and __peek64(got + GOT_STOP) == 0 {
         alloc wait := until
-        if before + done > 0 and all == 0 { wait := 0 }
+        if before + done > 0 and before + done >= least { wait := 0 }
         alloc skip := -1
         if (msg_flags & MSG_PEEK) != 0 { skip := before + done }
         alloc r := local_recv(p, s, wait, ubuf + done, n - done, skip, got)
@@ -633,7 +677,7 @@ proc recv_local(p, s, ubuf, n, msg_flags, until, before) {
             return r
         }
         done += r
-        if all == 0 {
+        if before + done >= least {
             return done
         }
     }
@@ -650,6 +694,9 @@ proc recv_datagram(p, d, at, n, list, msg_flags, until, uaddr, ulen, umsg) {
             alloc left := wait_left(until)
             if left == 0 {
                 return NET_EAGAIN
+            }
+            if (tk(sk, SK_SHUT) & 1) != 0 {
+                return 0
             }
             if called_away(p) != 0 {
                 return wait_cut(until)
@@ -733,6 +780,20 @@ proc controls_end(p, umsg, flags) {
     return 0
 }
 
+# When something came, as the program has asked for it.
+proc time_give(p, has, ns) {
+    if (has & SKO_SAY_TIME) == 0 {
+        return 0
+    }
+    alloc data := __peek64(p + P_BUF) + CTL_ONE + 16
+    alloc fine := (has & SKO_TIME_NS) != 0
+    alloc name := fine ? SO_TIMESTAMPNS : SO_TIMESTAMP
+    if (has & SKO_TIME_NEW) != 0 { name := fine ? SO_TIMESTAMPNS_NEW : SO_TIMESTAMP_NEW }
+    __poke64(data, ns // SECOND)
+    __poke64(data + 8, (ns % SECOND) // (fine ? 1 : 1000))
+    return control_give(p, SOL_SOCKET, name, 16)
+}
+
 # What it wants to know about a datagram besides what is in it.
 proc controls_give(p, d, dg, umsg, flags) {
     alloc buf := __peek64(p + P_BUF)
@@ -744,7 +805,12 @@ proc controls_give(p, d, dg, umsg, flags) {
     if r < 0 {
         return r
     }
-    if (wants & SKO_SAY_TO6) != 0 and six {
+    r := time_give(p, wants, __peek64(dg + DG_TIME))
+    if (wants & SKO_SAY_LOST) != 0 and __peek64(dg + DG_LOST) != 0 and r == 0 {
+        __poke32(data, __peek64(dg + DG_LOST))
+        r := control_give(p, SOL_SOCKET, SO_RXQ_OVFL, 4)
+    }
+    if (wants & SKO_SAY_TO6) != 0 and six and r == 0 {
         addr_copy(data, dg + DG_TO)
         __poke32(data + 16, __peek64(dg + DG_IFACE))
         r := control_give(p, IPPROTO_IPV6, 50, 20)
@@ -768,6 +834,10 @@ proc controls_give(p, d, dg, umsg, flags) {
         __poke32(data, __peek64(dg + DG_HOPS))
         r := control_give(p, IPPROTO_IPV6, 52, 4)
     }
+    if (wants & SKO_SAY_TOS6) != 0 and four == 0 and r == 0 {
+        __poke32(data, __peek64(dg + DG_TOS))
+        r := control_give(p, IPPROTO_IPV6, 67, 4)
+    }
     if (wants & SKO_SAY_TO6_OLD) != 0 and four == 0 and r == 0 {
         addr_copy(data, dg + DG_TO)
         __poke32(data + 16, __peek64(dg + DG_IFACE))
@@ -781,9 +851,20 @@ proc controls_give(p, d, dg, umsg, flags) {
         __poke32(data, __peek64(dg + DG_TOS))
         r := control_give(p, 0, 1, 1)
     }
-    if (wants & SKO_SAY_TOS6) != 0 and four == 0 and r == 0 {
-        __poke32(data, __peek64(dg + DG_TOS))
-        r := control_give(p, IPPROTO_IPV6, 67, 4)
+    if (wants & SKO_SAY_PLACE) != 0 and four and r == 0 {
+        __memset(data, 0, 16)
+        __poke16(data, AF_INET)
+        put_be16(data + 2, tk(__peek64(d + FD_FILE), SK_LPORT))
+        put_be32(data + 4, addr_v4(dg + DG_TO))
+        r := control_give(p, 0, IP_RECVORIGDSTADDR, 16)
+    }
+    if (wants & SKO_SAY_PLACE6) != 0 and four == 0 and r == 0 {
+        __memset(data, 0, 28)
+        __poke16(data, AF_INET6)
+        put_be16(data + 2, tk(__peek64(d + FD_FILE), SK_LPORT))
+        addr_copy(data + 8, dg + DG_TO)
+        if addr6_needs_card(dg + DG_TO) { __poke32(data + 24, __peek64(dg + DG_IFACE)) }
+        r := control_give(p, IPPROTO_IPV6, IPV6_RECVORIGDSTADDR, 28)
     }
     if __peek32(dg + DG_WHY) != 0 and r == 0 {
         # A struct sock_extended_err, and who said it.

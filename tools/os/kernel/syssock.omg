@@ -82,10 +82,12 @@ proc sock_until(d, msg_flags, writes) {
 
 # Where that limit is kept.
 proc sock_wait_at(d, writes) {
-    if sock_is_local(d) {
-        return __peek64(d + FD_FILE) + LS_IN_WAIT + writes * 8
-    }
-    return __peek64(d + FD_FILE) + SK_IN_WAIT + writes * 8
+    return sock_said(d) + SD_IN_WAIT + writes * 8
+}
+
+# Where the first of the fields SD_* is, which both kinds of sockets have.
+proc sock_said(d) {
+    return __peek64(d + FD_FILE) + (sock_is_local(d) ? LS_SAID : SK_SAID)
 }
 
 # Sleep until something happens to the socket that was not counted in `seen` yet
@@ -260,6 +262,7 @@ proc sys_socket(p, domain, type, proto) {
         sk := stream_open(speaks)
     } elif kind == SOCK_RAW {
         sk := icmp_open(SK_RAW, speaks)
+        if sk > 0 { __poke64(sk + SK_OPTIONS, SKO_REUSE) }
     } elif icmp != 0 {
         sk := icmp_open(SK_PING, speaks)
     } else {
@@ -349,7 +352,7 @@ proc sys_bind(p, fd, uaddr, len) {
     if many != 0 and sock_is_stream(d) and addr_is_v4(addr) == 0 {
         return 0 - EINVAL
     }
-    if addr_is_none(addr) == 0 and addr_is_ours(addr) == 0 and many == 0 {
+    if sk_may_take(sk, addr) == 0 {
         return 0 - EADDRNOTAVAIL
     }
     alloc port := __peek64(addr + 16)
@@ -376,11 +379,7 @@ proc sys_listen(p, fd, backlog) {
     if sock_is_stream(d) == 0 {
         return 0 - EOPNOTSUPP
     }
-    alloc sk := __peek64(d + FD_FILE)
-    if tk(sk, SK_LPORT) == 0 {
-        stream_bind(sk, addr_any, 0)
-    }
-    return stream_listen(sk, backlog)
+    return stream_listen(__peek64(d + FD_FILE), backlog)
 }
 
 proc sys_getsockname(p, fd, uaddr, ulen) {
@@ -432,6 +431,10 @@ proc sys_connect(p, fd, uaddr, len) {
     if d < 0 {
         return d
     }
+    return sock_connect(p, d, uaddr, len)
+}
+
+proc sock_connect(p, d, uaddr, len) {
     if sock_is_local(d) {
         if sock_is_netlink(__peek64(d + FD_FILE)) {
             return netlink_connect(p, __peek64(d + FD_FILE), uaddr, len)
@@ -565,7 +568,10 @@ proc sock_shutdown(p, fd, how) {
         return local_shutdown(sk, how)
     }
     if sock_is_stream(d) == 0 {
-        return 0 - EOPNOTSUPP
+        # As on Linux it counts even if the call fails.
+        tk_set(sk, SK_SHUT, tk(sk, SK_SHUT) | (how + 1))
+        net_event_at(sk)
+        return addr_is_none(sk + SK_RADDR) ? 0 - ENOTCONN : 0
     }
     if tk(sk, TK_STATE) < TS_ESTABLISHED {
         return 0 - ENOTCONN
@@ -597,7 +603,10 @@ proc sock_ready(d) {
     }
     if __peek64(sk + UK_ERROR) != 0 or __peek64(sk + SK_WHY) != 0 {
         r := r | POLL_ERROR
+        if (tk(sk, SK_OPTIONS) & SKO_WHY_FIRST) != 0 { r := r | POLL_URGENT }
     }
+    if (tk(sk, SK_SHUT) & 1) != 0 { r := r | POLL_IN | POLL_READ_OVER }
+    if tk(sk, SK_SHUT) == 3 { r := r | POLL_HANG_UP }
     return r | POLL_OUT
 }
 

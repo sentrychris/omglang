@@ -1,0 +1,112 @@
+# tools/os/kernel/dgheld.omg
+#
+# Datagrams that are not sent as the program gave them (raw-mode x86-64).
+#
+# With MSG_MORE or UDP_CORK a program puts one datagram together with several calls. What
+# there is so far is held here, with the address of the first call, and goes out with the
+# first call that does not say MSG_MORE.
+#
+# With UDP_SEGMENT it is the other way round: one call gives many datagrams of the same
+# size, and only the last can be shorter. Programs that speak QUIC do that.
+
+alloc HELD_ADDR         := 0
+alloc HELD_PORT         := 16
+alloc HELD_SIZE         := 24
+alloc HELD_ROOM         := 32
+alloc HELD_HAS_ONCE     := 40
+alloc HELD_ONCE         := 48              # ONCE_*, like the first call had it
+alloc HELD_DATA         := 112
+
+alloc HELD_MOST         := 65507           # with the headers a packet of IPv4 is full
+alloc SPLIT_MOST        := 64              # datagrams in one call
+
+# Send `size` bytes at `mem`, in as many datagrams as the program wants.
+proc dg_say(sk, once, addr, port, mem, size) {
+    if __peek64(sk + SK_KIND) != SK_UDP {
+        return icmp_send_with(sk, once, addr, mem, size)
+    }
+    alloc split := __peek64(once != 0 ? once + ONCE_SPLIT : sk + SK_SPLIT)
+    if split == 0 {
+        return udp_send_with(sk, once, addr, port, mem, size)
+    }
+    alloc four := addr_is_v4(addr)
+    alloc bare := (__peek64(sk + SK_OPTIONS) & (four ? SKO_NO_SUM : SKO_NO_SUM6)) != 0
+    if min2(split, size) + UDP_HDR > ip_room(addr) or size > split * SPLIT_MOST or bare {
+        return 0 - EINVAL
+    }
+    alloc done := 0
+    loop done < size or done == 0 {
+        alloc r := udp_send_with(sk, once, addr, port, mem + done, min2(split, size - done))
+        if r < 0 {
+            return done > 0 ? done : r
+        }
+        done += r
+        if size == 0 {
+            return 0
+        }
+    }
+    return done
+}
+
+# Whether what a program sends now has to wait for more, or belongs to what waits.
+proc corked_wants(sk, msg_flags) {
+    return (msg_flags & MSG_MORE) != 0 or __peek64(sk + SK_HELD) != 0 or (__peek64(sk + SK_OPTIONS) & SKO_CORK) != 0
+}
+
+# Put `size` bytes at `mem` behind what there is. The first call says where it all goes.
+proc corked_add(sk, once, addr, port, mem, size) {
+    net_acquire()
+    alloc h := __peek64(sk + SK_HELD)
+    alloc had := h != 0 ? __peek64(h + HELD_SIZE) : 0
+    if h == 0 or had + size > __peek64(h + HELD_ROOM) {
+        alloc room := max2(2 * (had + size), 1500)
+        alloc new := had + size > HELD_MOST ? 0 : kmalloc(HELD_DATA + room)
+        if new == 0 {
+            corked_drop(sk)
+            net_release()
+            return had + size > HELD_MOST ? NET_EMSGSIZE : 0 - ENOMEM
+        }
+        if h != 0 {
+            __memcpy(new, h, HELD_DATA + had)
+            kfree(h)
+        } else {
+            __memset(new, 0, HELD_DATA)
+            addr_copy(new + HELD_ADDR, addr)
+            __poke64(new + HELD_PORT, port)
+            if once != 0 {
+                __poke64(new + HELD_HAS_ONCE, 1)
+                __memcpy(new + HELD_ONCE, once, ONCE_SIZE)
+            }
+        }
+        __poke64(new + HELD_ROOM, room)
+        __poke64(sk + SK_HELD, new)
+        h := new
+    }
+    mem_copy(h + HELD_DATA + had, mem, size)
+    __poke64(h + HELD_SIZE, had + size)
+    net_release()
+    return size
+}
+
+# Send what is held. Nobody else sees it any more from the first moment on.
+proc corked_send(sk) {
+    net_acquire()
+    alloc h := __peek64(sk + SK_HELD)
+    __poke64(sk + SK_HELD, 0)
+    net_release()
+    if h == 0 {
+        return 0
+    }
+    alloc once := __peek64(h + HELD_HAS_ONCE) != 0 ? h + HELD_ONCE : 0
+    alloc r := dg_say(sk, once, h + HELD_ADDR, __peek64(h + HELD_PORT), h + HELD_DATA, __peek64(h + HELD_SIZE))
+    kfree(h)
+    return r
+}
+
+# Forget it, under the lock of the network.
+proc corked_drop(sk) {
+    alloc h := __peek64(sk + SK_HELD)
+    __poke64(sk + SK_HELD, 0)
+    if h != 0 { kfree(h) }
+    return 0
+}
