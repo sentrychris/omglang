@@ -35,6 +35,7 @@ BESIDE=(
     kinds
     regression
     cycles
+    memory
     sound
     shell
     unix
