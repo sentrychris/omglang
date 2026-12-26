@@ -73,6 +73,10 @@ proc pty_new() {
     __poke64(t + PTY_IN, kmalloc(PTY_IN_MAX * 2))
     __poke64(t + PTY_OUT, kmalloc(PTY_OUT_MAX))
     __poke64(t + PTY_LINE, kmalloc(PTY_LINE_MAX))
+    __poke64(t + PTY_MASTER, 1)             # before others can find it: see pty_over
+    __poke64(t + PTY_ROWS, 24)
+    __poke64(t + PTY_COLS, 80)
+    termios_init(t + PTY_TERMIOS)
     alloc r := 0 - ENOMEM
     if __peek64(t + PTY_IN) != 0 and __peek64(t + PTY_OUT) != 0 and __peek64(t + PTY_LINE) != 0 {
         alloc flags := hal_irq_save()
@@ -90,13 +94,8 @@ proc pty_new() {
     }
     if r < 0 {
         pty_free(t)
-        return r
     }
-    __poke64(t + PTY_MASTER, 1)
-    __poke64(t + PTY_ROWS, 24)
-    __poke64(t + PTY_COLS, 80)
-    termios_init(t + PTY_TERMIOS)
-    return t
+    return r
 }
 
 proc pty_free(t) {
@@ -106,23 +105,19 @@ proc pty_free(t) {
     return kfree(t)
 }
 
-# Forget it when both ends are closed.
-proc pty_maybe_free(t) {
-    alloc flags := hal_irq_save()
-    alloc over := __peek64(t + PTY_MASTER) == 0 and __peek64(t + PTY_OPEN) == 0
-    if over != 0 {
-        __poke64(pty_table + __peek64(t + PTY_NUMBER) * 8, 0)
-        alloc p := proc_list
-        loop p != 0 {
-            if __peek64(p + P_TTY) == t { prog_put(p, P_TTY, 0) }
-            p := __peek64(p + P_NEXT)
-        }
+# Forget it when both ends are closed. With interrupts off since one of them was: the other
+# one may be closed at the same moment, and only one of the two is the last.
+proc pty_over(t) {
+    if __peek64(t + PTY_MASTER) != 0 or __peek64(t + PTY_OPEN) != 0 {
+        return 0
     }
-    hal_irq_restore(flags)
-    if over != 0 {
-        pty_free(t)
+    __poke64(pty_table + __peek64(t + PTY_NUMBER) * 8, 0)
+    alloc p := proc_list
+    loop p != 0 {
+        if __peek64(p + P_TTY) == t { prog_put(p, P_TTY, 0) }
+        p := __peek64(p + P_NEXT)
     }
-    return 0
+    return pty_free(t)
 }
 
 # The terminal emulator has gone: its programs are told to hang up.
@@ -135,8 +130,8 @@ proc pty_close_master(t) {
     group_signal(__peek64(t + PTY_GROUP), SIGHUP)
     sched_wake(t)
     poll_wake_at(t)
-    hal_irq_restore(flags)
-    return pty_maybe_free(t)
+    pty_over(t)
+    return hal_irq_restore(flags)
 }
 
 proc pty_close_slave(t) {
@@ -144,8 +139,8 @@ proc pty_close_slave(t) {
     __poke64(t + PTY_OPEN, __peek64(t + PTY_OPEN) - 1)
     sched_wake(t)
     poll_wake_at(t)
-    hal_irq_restore(flags)
-    return pty_maybe_free(t)
+    pty_over(t)
+    return hal_irq_restore(flags)
 }
 
 # The pty with this number, if its emulator is there.
@@ -669,6 +664,9 @@ proc pty_ioctl(p, d, request, uarg) {
     }
     if request == 0x40045431 and master != 0 {  # TIOCSPTLCK: they are never locked
         return 0
+    }
+    if request == 0x5441 and master != 0 {      # TIOCGPTPEER: the other end, without its path
+        return pty_open(p, __peek64(t + PTY_NUMBER), uarg & (O_ACCMODE | O_NOCTTY | O_NONBLOCK | O_CLOEXEC))
     }
     if request == 0x540E and master == 0 {      # TIOCSCTTY
         return pty_adopt(p, t)
