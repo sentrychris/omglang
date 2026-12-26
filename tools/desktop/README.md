@@ -10,7 +10,7 @@ What comes next: lane G of the [backlog](../../BACKLOG.md).
 | ---- | ---------- |
 | [`server/`](server/) | The window server |
 | [`shell/`](shell/) | Bar, launcher, background and messages |
-| [`reader/`](reader/README.md) | The screen reader: says what is on the screen, with the voice of [`tools/speech`](../speech/README.md) |
+| [`reader/`](reader/README.md) | The screen reader: says what is on the screen, with the voice of [`tools/speech`](../speech/README.md), and writes it on a [Braille](../braille/README.md) display |
 | [`settings.omg`](settings.omg) | What the user wants: read by the server and the shell, written by [`tools/apps/settings`](../apps/settings/README.md) |
 | [`usr/`](usr/) | The desktop's part of `/usr` on OMG OS: its programs for the launcher with their pictures, and the service that starts it |
 | [`icons/`](icons/make_icons.omg) | Draws those pictures |
@@ -46,6 +46,7 @@ desktop.
 | `--size WxH` | How large the screen is, 1024x768 unless said otherwise. With `--screen` the machine decides |
 | `--layout NAME` | What is printed on the keys: `us`, `gb`, `de` and [many more](#keyboards). One in the [settings](#settings) goes before |
 | `--reader PROGRAM` | What reads the screen aloud when the user wants it: `omg-reader` beside the server, unless said otherwise. With options in one argument: `"./omg-reader --log said"` |
+| `--usb DIR` | Where Braille displays are looked for, for tests ([how](../../tests/braille/README.md)). Without it that is the system with `--screen`, and nowhere otherwise |
 | `--aloud on`, `--aloud off` | Write that into the settings first. The [login](../login/README.md) uses it: who had the login screen read aloud goes on that way |
 | `--display N` | The number of the display; the first free one from 20 on |
 | `--script FILE` | Take mouse and keyboard from a file. [`script.omg`](server/script.omg) lists the steps |
@@ -188,7 +189,9 @@ loop around `tcp_poll`.
   off; and it cannot look into the windows of another, change them, send
   them keys, watch what is typed, or see the screen (but for [the one with
   the key Print](#for-a-shell)). What programs tell the screen reader
-  can only be read by the one that the server started.
+  can only be read by the one that the server started, and only that one
+  may type for the user, who may have nothing but the keys of a Braille
+  display.
 - Programs have to know a secret, which the server writes to a file that
   only its own user can read and deletes when it ends.
 
@@ -359,6 +362,9 @@ magnifier = 1.0                  # the screen, up to 8 times as large
 reader    = false                # read the screen aloud
 pace      = 1.0                  # how fast, 0.5 to 4.0
 pitch     = 110                  # of its voice, 60 to 250 vibrations a second
+braille   = true                 # write on a Braille display when one is plugged in,
+contracted = false               # with the short forms of English and German
+braille_view = false             # and a picture of it at the top of the screen
 sticky    = false                # Shift, Ctrl and Alt one after the other with keys
 pad       = false                # the number pad moves the pointer
 steady    = 0                    # ms after which the same key counts again, to 1000
