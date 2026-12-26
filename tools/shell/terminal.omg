@@ -13,6 +13,7 @@ import "signals.omg" as signals
 import "complete.omg" as complete
 import "line.omg" as line
 import "run.omg" as run
+import "past.omg" as past
 
 alloc LONGEST_TITLE := 80      # letters, of the name of the terminal's window
 
@@ -99,12 +100,25 @@ proc write_history(file, lines) {
     file_close(h)
 }
 
+# The entry of the line that runs now, or none if it is not kept. An `fc` that
+# runs others gives way to them, so it is not in the file either.
+alloc current := {entry: none, held: false}
+
 proc remember(sh, text) {
     alloc n := length(sh.history)
-    if text == "" or text[0] == " " or (n > 0 and sh.history[n - 1] == text) {
+    current.entry := none
+    if text == "" or text[0] == " " {
+        return none
+    }
+    if n > 0 and sh.history[n - 1] == text {
+        current.entry := n - 1
+        current.held := false
         return none
     }
     append(sh.history, text)
+    current.entry := n
+    current.held := runs_others(text)
+    if current.held { return none }
     alloc file := history_file(sh)
     if file == none {
         return none
@@ -151,6 +165,106 @@ proc history(sh, argv) {
         }
     }
     return builtins.say(sh, list_join(out, ""))
+}
+
+proc runs_others(text) {
+    alloc list := past.words(text)
+    if length(list) == 0 or list[0] != "fc" { return false }
+    for w in list[1:] { if w[:1] == "-" and "l" in w { return false } }
+    return true
+}
+
+# fc -l [-nr] [first [last]]       show commands, the last 16 if none are named
+# fc -s [old=new] [first]          run one again, with another word in it
+# fc [-e editor] [first [last]]    change some in an editor, and run them
+proc fc(sh, argv) {
+    if sh.history == none or not sh.at_terminal { return builtins.wrong(sh, argv, "there is no history here") }
+    alloc on := {l: false, n: false, r: false, s: false}
+    alloc editor := expand.get(sh, "FCEDIT") ?? expand.get(sh, "EDITOR") ?? (builtins.find_command(sh, "nano") == none ? "ed" : "nano")
+    alloc i := 1
+    loop i < length(argv) and argv[i][:1] == "-" and length(argv[i]) > 1 and not syntax.is_number(argv[i][1:]) {
+        alloc word := argv[i]
+        i += 1
+        if word == "--" { break }
+        if word[:2] == "-e" {
+            if word == "-e" and i == length(argv) { return builtins.wrong(sh, argv, "-e: the editor is missing") }
+            editor := word == "-e" ? argv[i] : word[2:]
+            i += word == "-e" ? 1 : 0
+            continue
+        }
+        for c in syntax.chars(word[1:]) {
+            if not has_key(on, c) { return builtins.wrong(sh, argv, f"-{c}: no such option") }
+            on[c] := true
+        }
+    }
+    alloc names := argv[i:]
+    alloc list := sh.history[:current.entry ?? length(sh.history)]
+    alloc change := ""
+    if on.s and length(names) > 0 and "=" in names[0] { change := list_pop(names, 0) }
+    if length(names) > (on.s ? 1 : 2) { return builtins.wrong(sh, argv, "too many arguments") }
+    if length(list) == 0 { return on.l ? 0 : failed(sh, "there is no command in the history yet") }
+
+    alloc spots := []
+    for name in names {
+        alloc at := past.find(list, name)
+        # there may be fewer than one asks to see
+        if at == none and on.l and syntax.is_number(name[name[:1] == "-" ? 1 : 0:]) { at := name[:1] == "-" or name == "0" ? 0 : length(list) - 1 }
+        if at == none { return failed(sh, f"{name}: no such command in the history") }
+        append(spots, at)
+    }
+    alloc end := length(list) - 1
+    alloc from := length(spots) > 0 ? spots[0] : (on.l ? (end > 15 ? end - 15 : 0) : end)
+    alloc to := length(spots) > 1 ? spots[1] : (on.l ? end : from)
+    if from > to {
+        on.r := not on.r
+        [from, to] := [to, from]
+    }
+    alloc order := [n for n in from..=to]
+    if on.r { order := [to + from - n for n in order] }
+
+    if on.l {
+        return builtins.say(sh, list_join([(on.n ? "" : n + 1) + "\t" + list_join(expand.cut(list[n], "\n"), "\n\t") + "\n" for n in order], ""))
+    }
+    alloc text := list_join([list[n] for n in order], "\n")
+    if on.s {
+        alloc cut := str_find(change, "=")
+        if change != "" {
+            alloc at := cut == 0 ? -1 : str_find(text, change[:cut])
+            if at < 0 { return failed(sh, f"\"{change[:cut]}\" is not in the command") }
+            text := text[:at] + change[cut + 1:] + text[at + cut:]
+        }
+    } else {
+        text := edited(sh, editor, text)
+        if text == none { return 1 }
+    }
+    if current.held {
+        list_pop(sh.history)
+        current.held := false
+    }
+    if text == "" { return 0 }
+    streams.write(sh.fds[2], text + "\n")
+    remember(sh, text)
+    run.run_text(sh, text)
+    return none
+}
+
+proc failed(sh, what) {
+    expand.complain(sh, f"fc: {what}")
+    return 1
+}
+
+# The text after the user has had it in an editor, or none when that has failed.
+proc edited(sh, editor, text) {
+    alloc file := run.secret_file(sh, string_bytes(text + "\n"))
+    if file == none { return none }
+    alloc new := none
+    try {
+        run.run_text(sh, f"{editor} {past.quoted(file)}")
+        if sh.status == 0 and sh.jump == "" { new := read_file(file) }
+    } except err { expand.complain(sh, f"fc: {streams.reason(err)}") }
+    try { file_remove(file) } except { }
+    loop new != none and new[length(new) - 1:] == "\n" { new := new[:length(new) - 1] }
+    return new
 }
 
 # --- prompts ------------------------------------------------------------------------------
@@ -237,6 +351,7 @@ proc raw(on) {
 proc session(sh) {
     sh.at_terminal := true
     sh.opts.i := true
+    sh.opts.H := true
     sh.has_terminal := terminal_group() != none
     sh.opts.m := sh.opts.m or sh.has_terminal
     for name in ["INT", "HUP", "TERM", "QUIT", "TSTP", "TTIN", "TTOU"] { builtins.treat(sh, name) }
@@ -260,16 +375,32 @@ proc session(sh) {
 
     proc next_line() {
         if length(p.src) == 0 { call_window(sh, where(sh)) }
-        raw(true)
-        alloc text := none
-        try {
-            text := line.read(ed, prompt(sh, length(p.src) == 0 ? "PS1" : "PS2"))
-        } finally { raw(false) }
-        if text == none {
-            return none
+        loop true {
+            raw(true)
+            alloc text := none
+            try {
+                text := line.read(ed, prompt(sh, length(p.src) == 0 ? "PS1" : "PS2"))
+            } finally { raw(false) }
+            if text == none {
+                return none
+            }
+            if sh.opts.H and length(p.src) == 0 {
+                # what stands for an earlier command is shown before it runs
+                alloc meant := past.expand(sh.history, text)
+                if meant.wrong != "" {
+                    expand.complain(sh, meant.wrong)
+                    continue
+                }
+                if meant.changed { streams.write(sh.fds[2], meant.text + "\n") }
+                text := meant.text
+                if meant.only {
+                    remember(sh, text)
+                    continue
+                }
+            }
+            append(typed, text)
+            return text + "\n"
         }
-        append(typed, text)
-        return text + "\n"
     }
 
     builtins.load_environment(sh)
