@@ -1,0 +1,1077 @@
+;;;omg
+
+# tests/music/music_test.omg
+#
+# Tests of the music player, tools/apps/music, without a window and
+# without a loudspeaker: how it plays a list, what it knows of songs, and
+# the whole of it with the keys and the mouse of a user. Run from the root
+# of the repository:
+#
+#     omg --build tests/music/music_test.omg music_test
+#     OMG_FONTS=tools/draw/fonts ./music_test FOLDER
+#
+# FOLDER is where it may write. With --quick the users who do things at
+# random take fewer steps. With --engine SEED STEPS or --random SEED STEPS
+# one of them does nothing else, for a longer hunt.
+#
+# The program is its own helper: the player starts it to look for songs
+# and to unpack covers, as omg-music starts itself.
+
+import "std/test" as test
+import "std/json" as json
+import "../../tools/apps/music/covers.omg" as covers
+import "../../tools/apps/music/engine.omg" as engine
+import "../../tools/apps/music/library.omg" as library
+import "../../tools/apps/music/lists.omg" as lists
+import "../../tools/apps/music/pages.omg" as pages
+import "../../tools/apps/music/player.omg" as player
+import "../../tools/apps/music/scan.omg" as scan
+import "../../tools/apps/files/sys.omg" as sys
+import "../../tools/draw/canvas.omg" as canvas
+import "../../tools/draw/image.omg" as image
+import "../../tools/draw/png.omg" as png
+import "../../tools/lib/own.omg" as own
+import "../../tools/ui/theme.omg" as theme
+import "../../tools/ui/ui.omg" as ui
+import "made.omg" as made
+
+# A helper that dies when it comes to a file called "deadly.wav", unless it
+# is told to pass that one over.
+if length(args) == 3 and args[1] == "--deadly" and args[2] == "--look" {
+    alloc text := stdin_read()
+    alloc job := json.parse(text)
+    alloc skips := false
+    for p in job.skip { if str_find(p, "deadly.wav") > 0 { skips := true } }
+    if not skips {
+        for f in job.folders { print(json.stringify({reading: f + "/deadly.wav"}) + "\n") }
+        exit(3)
+    }
+    scan.look_through(job)
+    print("{\"done\": true}\n")
+    exit(0)
+}
+if scan.serve(args) or covers.serve(args) { exit(0) }
+
+alloc t := test.suite("music")
+alloc folder := args[1]
+alloc now := [1000]                    # the clock of everything, in ms
+
+proc same(what, got, want) { return t.eq(got, want, what) }
+proc holds(what, yes) { return t.check(yes, what) }
+
+alloc seed := [1]
+proc random(n) {
+    seed[0] := (seed[0] * 1103515245 + 12345) & 0x7FFFFFFF
+    return (seed[0] >> 8) % n
+}
+
+proc fresh_folder(name) {
+    alloc p := f"{folder}/{name}"
+    empty(p)
+    make_dir(p)
+    return p
+}
+proc empty(p) {
+    alloc info := file_info(p)
+    if info == none { return none }
+    if info.kind != "dir" { return file_remove(p) }
+    for name in read_dir(p) { empty(p + "/" + name) }
+    return remove_dir(p)
+}
+
+# --- playing a list -------------------------------------------------------------------------
+
+# An engine with a loudspeaker that notes everything.
+proc new_engine() {
+    alloc s := made.Speaker(now)
+    alloc e := engine.Engine(s)
+    e.level := "no"
+    e.seed := 77
+    return e
+}
+# So many ms go by, in steps of 50.
+proc pass(e, ms) {
+    alloc end := now[0] + ms
+    loop now[0] < end {
+        e.step()
+        now[0] := now[0] + 50 > end ? end : now[0] + 50
+    }
+    return e.step()
+}
+proc heard(e) { return made.pieces(e.speaker.sound()) }
+
+proc test_engine() {
+    alloc dir := fresh_folder("engine")
+    alloc rate := 8000
+    alloc p := [made.make(f"{dir}/{i}.wav", made.wav(i, 8000 + i * 100, rate, [["INAM", f"Song {i}"]])) for i in 1..6]
+    alloc other := made.make(f"{dir}/other.wav", made.wav(9, 4410, 11025, []))
+    alloc text := made.make(f"{dir}/text.mp3", string_bytes("Hello, this is a text and no music at all."))
+
+    alloc e := new_engine()
+    e.play(p[0:3], 0)
+    pass(e, 500)
+    same("it plays, and knows where", [e.at, e.playing, floor(e.position() * 10), e.told.title], [0, true, 5, "Song 1"])
+    pass(e, 5000)
+    same("one after the other, with no gap", heard(e), [[1, 0, 8100], [2, 0, 8200], [3, 0, 8300]])
+    same("in the end it stands at the first", [e.at, e.playing, e.position()], [0, false, 0.0])
+    same("the loudspeaker was opened once, and closed", [e.speaker.opened, e.speaker.open_at], [1, none])
+
+    # other rates wait until all was heard, files that are none are passed over
+    e := new_engine()
+    e.play([p[0], text, dir + "/gone.mp3", other, p[1]], 0)
+    pass(e, 5000)
+    same("another rate", heard(e), [[1, 0, 8100], [9, 0, 4410], [2, 0, 8200]])
+    same("it was opened for each", [a.rate for a in e.speaker.all], [8000, 11025, 8000])
+    same("it says what was wrong", [e.troubles, e.trouble], [2, "gone.mp3: The file is gone."])
+    e.play([text, dir + "/gone.mp3"], 0)
+    pass(e, 500)
+    same("nothing that can be played", [e.playing, e.troubles, e.trouble], [false, 4, "gone.mp3: The file is gone."])
+    e.set_repeat("all")
+    e.go_on()
+    pass(e, 500)
+    same("... again and again: it gives up", [e.playing, e.troubles], [false, 6])
+
+    # holding, jumping
+    e := new_engine()
+    e.play(p, 1)
+    pass(e, 300)
+    e.pause()
+    pass(e, 700)
+    alloc at := e.position()
+    pass(e, 700)
+    same("held, it stands still", [e.position() == at, e.speaker.held], [true, true])
+    e.go_on()
+    pass(e, 300)
+    e.seek(0.9)
+    same("to another place", e.position(), 0.9)
+    pass(e, 200)
+    e.next()
+    pass(e, 200)
+    e.previous()
+    pass(e, 100)
+    e.previous()
+    pass(e, 100)
+    same("on and back", heard(e), [[2, 0, 4800], [2, 7200, 8200], [3, 0, 600], [4, 0, 1600], [3, 0, 800], [2, 0, 800]])
+    alloc far := made.make(f"{dir}/long.wav", made.wav(7, 40000, rate, []))
+    e := new_engine()
+    e.play([p[0], far], 1)
+    pass(e, 3500)
+    e.previous()
+    pass(e, 100)
+    same("late in a song, back is its beginning", [e.at, heard(e)], [1, [[7, 0, 28000], [7, 0, 800]]])
+    e.pause()
+    e.seek(1.5)
+    same("somewhere else while it is held", [e.playing, e.position()], [false, 1.5])
+    e.next()
+    same("there is no next one", [e.at, e.position()], [1, 1.5])
+    e.go_on()
+    pass(e, 100)
+    same("it goes on from there", heard(e)[2], [7, 12000, 12800])
+
+    # repeating
+    e := new_engine()
+    e.play(p[0:2], 0)
+    e.set_repeat("all")
+    pass(e, 4500)
+    same("all, again and again", heard(e), [[1, 0, 8100], [2, 0, 8200], [1, 0, 8100], [2, 0, 8200], [1, 0, 3400]])
+    e := new_engine()
+    e.set_repeat("one")
+    e.play(p[0:2], 0)
+    pass(e, 2500)
+    same("one, again and again", heard(e), [[1, 0, 8100], [1, 0, 8100], [1, 0, 3800]])
+    e.next()
+    pass(e, 100)
+    same("but the next is the next", heard(e)[3], [2, 0, 800])
+
+    # what is put in, taken out and moved when the next song has begun to
+    # be unpacked, a moment before the end
+    for what in ["next", "remove", "move", "repeat", "end"] {
+        e := new_engine()
+        e.play(p[0:3], 0)
+        pass(e, 900)
+        holds(f"{what}: the next one is coming already", length(e.marks) == 2)
+        if what == "next" { e.add([p[4]], engine.NEXT) }
+        if what == "remove" { e.remove([e.list[1].id]) }
+        if what == "move" { e.move([e.list[2].id], 1) }
+        if what == "repeat" { e.set_repeat("one") }
+        if what == "end" { e.add([p[4]], engine.END) }
+        pass(e, 600)
+        alloc second := what == "next" ? 5 : what == "remove" or what == "move" ? 3 : what == "repeat" ? 1 : 2
+        same("... the right one comes, and nothing is lost before", heard(e), [[1, 0, 8100], [second, 0, 3900]])
+    }
+    e := new_engine()
+    e.play(p[0:3], 0)
+    pass(e, 200)
+    e.remove([e.list[0].id])
+    pass(e, 200)
+    same("the one that is heard is taken out", [heard(e), length(e.list), e.at], [[[1, 0, 1600], [2, 0, 1600]], 2, 0])
+    e.remove([x.id for x in e.list])
+    pass(e, 200)
+    same("and all of them", [e.list, e.at, e.playing, e.speaker.open_at], [[], -1, false, none])
+
+    # in any order, and back
+    e := new_engine()
+    alloc many := [f"/song/{i}" for i in 0..40]
+    e.play(many, 7)
+    e.playing := false
+    e.shuffle(true)
+    alloc mixed := [x.path for x in e.list]
+    same("shuffled, this one is the first", [e.at, mixed[0], length(mixed)], [0, many[7], 40])
+    holds("and the others are in another order", mixed[1:] != [m for m in many if m != many[7]])
+    same("all are still there", sorted_texts(mixed), sorted_texts(many))
+    e.add(["/new/1"], engine.NEXT)
+    e.add(["/new/2"], engine.END)
+    e.shuffle(false)
+    same("back in order", [x.path for x in e.list], [*many[0:8], "/new/1", *many[8:], "/new/2"])
+    same("and it is at the same one", e.at, 7)
+
+    # loudness
+    same("powers of ten", [floor(engine.ten_to(x) * 100000 + 0.5) for x in [-1.0, -0.3, 0.0, 0.25, 1.0, -3.0]], [10000, 50119, 100000, 177828, 1000000, 100])
+    e := new_engine()
+    e.says := {gain: -6.0, album_gain: -12.0}
+    e.strength := -1
+    same("as it is", e.made_louder([1000, -1000, 32767]), [1000, -1000, 32767])
+    e.set_volume(50)
+    e.strength := -1
+    same("half is an eighth", e.made_louder([1000, -1000, 32767]), [125, -125, 4096])
+    e.set_volume(100)
+    e.set_level("song")
+    e.strength := -1
+    same("6 decibels less", e.made_louder([10000]), [5012])
+    e.set_level("album")
+    e.strength := -1
+    same("12 for the album", e.made_louder([10000]), [2512])
+    e.says := {gain: 9.0, album_gain: 0.0}
+    e.strength := -1
+    same("never louder than it is", e.made_louder([32767, -32768]), [32767, -32768])
+    e.strength := 65536
+    e.set_volume(0)
+    e.set_level("no")
+    same("little by little", e.made_louder([10000, 10000, 10000, 10000]), [10000, 7500, 5000, 2500])
+    same("then nothing", e.made_louder([10000]), [0])
+
+    # a loudspeaker that is not there, goes away, or stands still
+    e := new_engine()
+    e.speaker.broken := "audio_open: no sound server answers"
+    e.play([p[0], far], 1)
+    pass(e, 200)
+    same("no loudspeaker", [e.playing, e.at, e.trouble], [false, 1, "There is no sound: no sound server answers"])
+    e.speaker.broken := ""
+    e.go_on()
+    pass(e, 500)
+    same("later there is one", [e.playing, heard(e)], [true, [[7, 0, 4000]]])
+    e.speaker.gone := true
+    pass(e, 1000)
+    same("it goes away", [e.playing, e.trouble, e.at], [false, "There is no sound: the sound server has gone", 1])
+    holds("and the place is known", e.position() > 0.5 and e.position() < 1.5)
+    e.speaker.gone := false
+    e.go_on()
+    pass(e, 200)
+    e.speaker.stuck := true
+    pass(e, 4000)
+    same("it stands still", [e.playing, e.trouble], [false, "There is no sound: the loudspeaker stands still"])
+
+    # another time
+    e := new_engine()
+    e.play(p, 3)
+    e.shuffle(true)
+    e.set_repeat("all")
+    e.set_volume(40)
+    e.set_level("album")
+    pass(e, 1200)
+    alloc kept := json.parse(json.stringify(e.saved()))
+    alloc e2 := new_engine()
+    e2.remember(kept)
+    same("everything is as it was", [[x.path for x in e2.list], [x.home for x in e2.list], e2.at, e2.shuffled, e2.repeat, e2.volume, e2.level, e2.playing],
+        [[x.path for x in e.list], [x.home for x in e.list], e.at, true, "all", 40, "album", false])
+    same("... and at the same place", e2.position(), floor(e.position()) * 1.0)
+    for bad in [none, 5, [], {}, {paths: 5}, {paths: [1, 2]}, {paths: ["/a"], at: 7, homes: ["x"], position: -5, volume: "loud", repeat: 3}, {at: 5}, {paths: ["/a"], at: "x", homes: [1, 2, 3]}] {
+        alloc e3 := new_engine()
+        e3.remember(bad)
+        e3.step()
+        holds("anything may be in the file", e3.playing == false and length(e3.list) <= 1)
+    }
+    e.stop()
+}
+# Messages that make no sense. The player hears from its own programs
+# only, but one that is older or newer may say anything.
+proc test_messages(steps) {
+    seed[0] := 3
+    alloc dir := fresh_folder("messages")
+    alloc p := [made.make(f"{dir}/{i}.wav", made.wav(i, 3000, 8000, [])) for i in 1..5]
+    alloc e := new_engine()
+    alloc some := ["play", "add", "remove", "move", "jump", "toggle", "go on", "pause", "next", "previous", "seek", "skip", "volume", "louder", "shuffle", "repeat", "level", "show", "hello", "", 5, none]
+    alloc keys := ["paths", "at", "to", "ids", "id", "by", "on"]
+    alloc wrong := ""
+    for i in 0..steps {
+        alloc m := {}
+        if random(20) > 0 { m["do"] := some[random(length(some))] }
+        for k in 0..random(5) {
+            alloc ids := [x.id for x in e.list]
+            alloc values := [p, [p[random(5) % length(p)]], ids, [1, "a", none], [[]], random(9) - 3, random(9) - 3, random(3000) / 1000.0, -5.5, 1 << 62, 0 - (1 << 62), 1.0e300, -1.0e300, "one", "all", "song", "album", "", true, false, none, {}, 101]
+            m[keys[random(length(keys))]] := values[random(length(values))]
+        }
+        try {
+            player.act(e, random(50) == 0 ? values_of_no_use()[random(4)] : m)
+            pass(e, random(300))
+            json.stringify(player.state_of(e))
+            json.stringify(e.saved())
+        } except err {
+            wrong := f"{json.stringify(m)}: {err}"
+            break
+        }
+        if e.volume < 0 or e.volume > 100 or e.at >= length(e.list) or not (e.repeat in engine.REPEATS) or not (e.level in engine.LEVELS) { wrong := json.stringify(m) }
+        if wrong != "" { break }
+    }
+    e.stop()
+    same(f"{steps} messages without sense", wrong, "")
+}
+proc values_of_no_use() { return [none, 5, "do", ["do"]] }
+proc sorted_texts(list) { return [k[1] for k in lists.sorted([[x, x] for x in list])] }
+
+# Somebody who presses everything. What is heard has to be what the engine
+# says that is heard, at the place that it says.
+proc test_engine_random(steps, start) {
+    seed[0] := start
+    alloc dir := fresh_folder("random")
+    alloc p := []
+    for i in 1..9 { append(p, made.make(f"{dir}/{i}.wav", made.wav(i, 200 + random(9000), i % 4 == 0 ? 11025 : 8000, []))) }
+    append(p, dir + "/gone.wav")
+    alloc e := new_engine()
+    alloc s := e.speaker
+    alloc wrong := ""
+    alloc what := ""
+    for k in 0..steps {
+        alloc n := length(e.list)
+        alloc do := random(26)
+        alloc some := [p[random(length(p))] for i in 0..random(4)]
+        alloc ids := [e.list[random(n)].id for i in 0..(n == 0 ? 0 : random(3))]
+        what := f"{do}"
+        if do == 0 and random(4) == 0 { e.play(some, random(5) - 1) }
+        if do == 1 { e.add(some, engine.NEXT) }
+        if do == 2 { e.add(some, engine.END) }
+        if do == 3 { e.add(some, random(n + 1)) }
+        if do == 4 { e.remove(ids) }
+        if do == 5 { e.move(ids, random(n + 1)) }
+        if do == 6 { e.toggle() }
+        if do == 7 { e.next() }
+        if do == 8 { e.previous() }
+        if do == 9 { e.seek(random(1300) / 1000.0) }
+        if do == 10 { e.shuffle(random(2) == 0) }
+        if do == 11 { e.set_repeat(engine.REPEATS[random(3)]) }
+        if do == 12 and n > 0 { e.jump(e.list[random(n)].id) }
+        if do == 13 and random(6) == 0 { s.gone := true }
+        alloc homes := {}
+        for x in e.list { homes[x.home] := true }
+        if length(dict_keys(homes)) != length(e.list) { wrong := "two have one home" }
+        if length(e.list) > 0 and (e.at < 0 or e.at >= length(e.list)) { wrong := f"at {e.at} of {length(e.list)}" }
+        pass(e, random(400))
+        s.gone := false
+        if not e.playing and random(3) == 0 { e.go_on() }
+        if s.open_at != none and length(e.marks) > 0 {
+            alloc h := s.played()
+            if h > e.marks[0].from {
+                alloc pair := s.taken[h - 1]
+                alloc want := e.list[e.at].path
+                if f"{dir}/{pair[0]}.wav" != want { wrong := f"{pair[0]} is heard, not {want}" }
+                alloc moment := e.position() * s.open_at.rate
+                if abs(moment - pair[1] - 1) > 1.5 { wrong := f"it is at {pair[1]}, not at {moment}" }
+            }
+        }
+        if wrong != "" { break }
+        if k % 200 == 0 { s.all := [] }
+    }
+    same(f"{steps} things at random, seed {start}", wrong == "" ? "" : f"{wrong} after {what}", "")
+    e.stop()
+    return wrong
+}
+
+# --- lists and names ----------------------------------------------------------------------
+
+proc test_lists() {
+    alloc dir := fresh_folder("lists")
+    same("names in order", lists.in_order(["b", "Track 10", "track 2", "Ärger", "azur", "Zoë", "zob", "Ørsted", "10", "9"]), ["9", "10", "Ärger", "azur", "b", "Ørsted", "track 2", "Track 10", "zob", "Zoë"])
+    same("without accents", lists.plain("Björk – Jóga “ß” Αθήνα 東京"), "bjork - joga \"ss\" Αθήνα 東京")
+    same("an artist without The", [library.name_key(n) for n in ["The Beatles", "Theo", "The", "the the"]], ["beatles", "theo", "the", "the"])
+
+    proc back(text) {
+        made.make(dir + "/a.m3u", string_bytes(text))
+        return lists.read(dir + "/a.m3u")
+    }
+    same("a list", back("#EXTM3U\r\n#EXTINF:12,Somebody - Something\r\nb.mp3\r\n\r\n  sub/c d.ogg  \r\n/x/y.flac"), [dir + "/b.mp3", dir + "/sub/c d.ogg", "/x/y.flac"])
+    same("written on Windows", back("\u{FEFF}Pop\\a.mp3\n..\\b.mp3"), [dir + "/Pop/a.mp3", folder + "/b.mp3"])
+    same("with addresses", back("file:///m/a%20b%2Fc%zz.mp3\nhttp://radio.example/stream\nd.mp3"), ["/m/a b/c%zz.mp3", dir + "/d.mp3"])
+    made.make(dir + "/a.pls", string_bytes("[playlist]\nFile1=a.mp3\nTitle1=Ha\nLength1=5\nFile2=/b.mp3\nNumberOfEntries=2\n"))
+    same("another kind of list", lists.read(dir + "/a.pls"), [dir + "/a.mp3", "/b.mp3"])
+    same("one that is not there", lists.read(dir + "/none.m3u"), [])
+    same("from where it lies", [lists.seen_from("/h/a/Music/Lists", p) for p in ["/h/a/Music/Pop/x.mp3", "/h/a/Music/Lists/x.mp3", "/mnt/x.mp3", "/h/b/x.mp3"]], ["../Pop/x.mp3", "x.mp3", "/mnt/x.mp3", "/h/b/x.mp3"])
+    alloc wrong := ""
+    alloc bits := ["a", "b c", "ü", "#x", "..y", "%41", "東", "File1=z", "\\n", "x:y"]
+    for k in 0..200 {
+        alloc paths := []
+        for i in 0..random(6) {
+            alloc p := random(3) == 0 ? "" : dir
+            for j in 0..random(3) { p := p + "/" + bits[random(length(bits))] }
+            append(paths, p + "/" + bits[random(length(bits))] + ".mp3")
+        }
+        try { make_dir(dir + "/Mine") } except e { }
+        lists.write(dir + "/Mine/x.m3u8", paths, [random(2) == 0 ? none : {seconds: 3.4, text: "a\nb"} for q in paths])
+        if lists.read(dir + "/Mine/x.m3u8") != paths { wrong := f"{paths}" }
+    }
+    same("what is written is read", wrong, "")
+}
+
+# --- the library ------------------------------------------------------------------------------
+
+proc song(p, title, artist, album, more) {
+    alloc s := pages.stranger(p)
+    s.title := title
+    s.artist := artist
+    s.album := album
+    s.seconds := 60.0
+    for k in dict_keys(more) { s[k] := more[k] }
+    return s
+}
+proc test_library() {
+    alloc l := library.Library()
+    same("nothing", [l.all(), l.albums(""), l.artists(""), l.search("x"), l.inside("/")], [[], [], [], [], {folders: [], songs: []}])
+    l.take([
+        song("/m/B/One/02 b.mp3", "Second", "Bé", "One", {track: 2, year: 1990}),
+        song("/m/B/One/01 a.mp3", "First", "Bé", "One", {track: 1, year: 1990, cover: true}),
+        song("/m/B/Two/CD 1/1.mp3", "Two one", "Bé", "Two", {track: 1, disc: 1, year: 1980}),
+        song("/m/B/Two/CD 2/1.mp3", "Two two", "Bé", "Two", {track: 1, disc: 2, year: 1980}),
+        song("/m/Hits/1.mp3", "Hit one", "Ann", "Hits", {track: 1}),
+        song("/m/Hits/2.mp3", "Hit two", "The Zed", "Hits", {track: 2}),
+        song("/m/Other/1.mp3", "Other", "Ann", "Hits", {track: 1}),
+        song("/m/C/1.mp3", "With friends", "Ann & Bob", "Three", {album_artist: "Ann"}),
+        song("/m/C/2.mp3", "Alone", "Ann", "Three", {album_artist: "Ann"}),
+        song("/m/no name.mp3", "", "", "", {added: 99999999}),
+        song("/m/broken.mp3", "", "", "", {bad: true})
+        ], [])
+    same("albums by artist and year, those of many at the end", [[a.artist, a.title, a.year, length(a.songs)] for a in l.albums("")],
+        [["Ann", "Hits", 0, 1], ["Ann", "Three", 0, 2], ["Bé", "Two", 1980, 2], ["Bé", "One", 1990, 2], ["", "Hits", 0, 2]])
+    same("their songs by number", [s.title for s in l.albums("one")[0].songs], ["First", "Second"])
+    same("the picture is that of the song that has one", l.albums("one be")[0].cover, "/m/B/One/01 a.mp3")
+    same("of several discs", [s.title for s in l.albums("two")[0].songs], ["Two one", "Two two"])
+    same("the artists", [[a.title, length(a.songs), a.albums] for a in l.artists("")], [["Ann", 4, 2], ["Ann & Bob", 1, 1], ["Bé", 4, 2], ["The Zed", 1, 1]])
+    same("looked for", [library.title_of(s) for s in l.search("  be TWO ")], ["Two one", "Two two"])
+    same("and without accents or a title", [length(l.search("bé")), [library.title_of(s) for s in l.search("no name")]], [4, ["no name"]])
+    same("everything, by artist, year, album and number", [library.title_of(s) for s in l.all()], ["no name", "Hit one", "Other", "With friends", "Alone", "Two one", "Two two", "First", "Second", "Hit two"])
+    same("what came last", library.title_of(l.newest()[0]), "no name")
+    alloc here := l.inside("/m")
+    same("a folder", [[[f.title, f.count] for f in here.folders], [library.title_of(s) for s in here.songs]], [[["B", 4], ["C", 2], ["Hits", 2], ["Other", 1]], ["no name"]])
+    same("all below one", [library.title_of(s) for s in l.below("/m/B")], ["First", "Second", "Two one", "Two two"])
+    same("the album of a song", l.album_with(l.get("/m/Other/1.mp3")).songs[0].path, "/m/Other/1.mp3")
+    l.take([song("/m/B/One/01 a.mp3", "Premier", "Bé", "One", {track: 1})], ["/m/B/One/02 b.mp3", "/not/there.mp3"])
+    same("it changes", [[s.title for s in l.album(l.albums("one")[0].key).songs], length(l.all())], [["Premier"], 9])
+    same("times", [library.time_text(x) for x in [0.0, 59.9, 60.0, 3599.0, 3600.0, 36061.5, -1.0]], ["0:00", "0:59", "1:00", "59:59", "1:00:00", "10:01:01", "0:00"])
+    same("long times", [pages.long_text(x) for x in [20.0, 60.0, 3000.0, 3600.0, 7500.0, 201600.0, 172800.0]], ["0 minutes", "1 minute", "50 minutes", "1 hour", "2 hours 5 minutes", "2 days 8 hours", "2 days"])
+    same("numbers", [pages.counted(n, "song", "songs") for n in [0, 1, 999, 1000, 1234567]], ["0 songs", "1 song", "999 songs", "1,000 songs", "1,234,567 songs"])
+}
+
+# --- finding songs ------------------------------------------------------------------------------
+
+proc finished(s) {
+    for k in 0..4000 {
+        if s.step(10) { return s }
+        sleep_ms(5)
+    }
+    raise("it takes too long")
+}
+proc test_scan() {
+    alloc helper := own.again(args)
+    alloc dir := fresh_folder("found")
+    for d in ["a", "a/deep", ".hidden", "folder.mp3"] { make_dir(f"{dir}/{d}") }
+    alloc one := made.wav(1, 8000, 8000, [["INAM", "One"], ["IART", "Me"], ["IPRD", "All"], ["ICRD", "1999-05-01"], ["ITRK", "7"]])
+    for name in ["a/1.wav", "a/deep/2.WAV", ".hidden/3.wav", "folder.mp3/4.wav", ".5.wav"] { made.make(f"{dir}/{name}", one) }
+    made.make(dir + "/a/text.mp3", string_bytes("no music"))
+    made.make(dir + "/a/notes.txt", string_bytes("nothing"))
+    made.make(dir + "/a/list.m3u", string_bytes("1.wav\ndeep/2.WAV\n"))
+    if env_get("SystemRoot") == none {
+        try { make_link("..", dir + "/a/round") } except e { }
+    }
+    alloc index := dir + "/index/songs.json"
+    alloc s := finished(scan.Scan(helper, {folders: [dir], index: index}))
+    alloc n := length(dir)
+    alloc names := sorted_texts([x.path[n:] for x in s.songs])
+    same("the songs in folders", names, ["/a/1.wav", "/a/deep/2.WAV", "/a/text.mp3", "/folder.mp3/4.wav"])
+    same("which are no music", [x.path[n:] for x in s.songs if x.bad], ["/a/text.mp3"])
+    alloc first := [x for x in s.songs if x.path == dir + "/a/1.wav"][0]
+    same("what it says", [first.title, first.artist, first.album, first.year, first.track, first.seconds, first.cover, first.size], ["One", "Me", "All", 1999, 7, 1.0, false, length(one)])
+    same("the lists", s.sheets, [dir + "/a/list.m3u"])
+
+    s := finished(scan.Scan(helper, {folders: [dir], index: index}))
+    same("nothing new the next time", [s.songs, s.gone, s.count], [[], [], 0])
+    file_remove(dir + "/a/deep/2.WAV")
+    made.make(dir + "/a/1.wav", made.wav(1, 4000, 8000, [["INAM", "Uno"]]))
+    s := finished(scan.Scan(helper, {folders: [dir], index: index}))
+    same("one has changed, one is gone", [[[x.title, x.seconds, x.added] for x in s.songs], s.gone], [[["Uno", 0.5, first.added]], [dir + "/a/deep/2.WAV"]])
+    made.make(index, string_bytes("{\"form\": 1, \"songs\": 5"))
+    s := finished(scan.Scan(helper, {folders: [dir, dir + "/a", "/not/there"], index: index}))
+    same("a broken index is made anew, and no song comes twice", [length(s.songs), length(json.parse(bytes_to_string(bytes_of(index))).songs)], [3, 3])
+
+    made.make(dir + "/deadly.wav", one)
+    s := finished(scan.Scan([*helper, "--deadly"], {folders: [dir], index: ""}))
+    same("one that kills the helper is passed over", [s.skip, length(s.songs), [x.bad for x in s.songs if x.path == dir + "/deadly.wav"]], [[dir + "/deadly.wav"], 4, [true]])
+    same("a helper that is none", finished(scan.Scan(["/not/there"], {folders: [dir], index: ""})).songs, [])
+    s := scan.Scan(helper, {folders: [dir], index: ""})
+    alloc p := s.p.process
+    s.stop()
+    holds("one that is stopped leaves no dead process behind", taken(p))
+
+    s := finished(scan.Scan(helper, {paths: [dir + "/a/list.m3u", dir + "/folder.mp3", dir + "/a/1.wav", dir + "/gone.ogg"]}))
+    same("what somebody has opened", [p[n:] for p in s.order], ["/a/1.wav", "/a/deep/2.WAV", "/folder.mp3/4.wav", "/a/1.wav", "/gone.ogg"])
+    same("... and what is known of it", sorted_texts([x.path[n:] for x in s.songs]), ["/a/1.wav", "/folder.mp3/4.wav"])
+}
+# Has somebody asked already how it ended? The system keeps it until then.
+proc taken(p) {
+    try { process_wait(p, 0) } except e { return true }
+    return false
+}
+proc bytes_of(p) {
+    alloc h := file_open(p, "rb")
+    try { return file_read(h) } finally { file_close(h) }
+}
+
+# One colour, so that the test sees whose cover it is.
+proc plain_picture(color, w, h) {
+    alloc d := bytes_repeat(255, w * h * 4)
+    for i in 0..w * h { for k in 0..3 { d[i * 4 + k] := (color >> (16 - k * 8)) & 255 } }
+    return png.encode([w, h, d])
+}
+proc test_covers() {
+    alloc dir := fresh_folder("covers")
+    alloc p := made.make(dir + "/a.wav", made.wav(1, 100, 8000, []))
+    for helper in [own.again(args), none] {
+        for name in ["cover.png", "Folder.PNG"] { if file_exists(dir + "/" + name) { file_remove(dir + "/" + name) } }
+        alloc c := covers.Covers(helper)
+        proc got(q, size) {
+            c.ask(q, size)
+            for k in 0..2000 {
+                c.step()
+                if c.get(q, size) != none { return c.get(q, size) }
+                sleep_ms(3)
+            }
+            raise("it takes too long")
+        }
+        same("no picture", got(p, 50), false)
+        made.make(dir + "/Folder.PNG", plain_picture(0x112233, 200, 100))
+        c.forget()
+        alloc im := got(p, 50).im
+        same("one beside it, made small", [im[0], im[1], im[2][0], im[2][1], im[2][2]], [50, 25, 17, 34, 51])
+        made.make(dir + "/cover.png", plain_picture(0x445566, 20, 20))
+        same("a better name counts", got(p, 40).im[2][0], 0x44)
+        same("a real file with one", got("tests/audio/real/stereo.mp3", 64) == none, false)
+        c.stop()
+    }
+    alloc c := covers.Covers(own.again(args))
+    c.ask(p, 10)
+    alloc process := c.jobs[0].p.process
+    c.stop()
+    holds("... and neither does one that looks for a cover", taken(process))
+    c := covers.Covers(["/not/there"])
+    c.ask(p, 10)
+    c.step()
+    holds("a helper that is none", c.get(p, 10) == false or length(c.jobs) > 0)
+    c.stop()
+    for bad in ["", "5", "5 5", "5 5\nabc", "0 0\n", "-1 5\n", "1 1\nabcde", "99999999999999999999 1\n"] { same("half a picture", covers.unpacked(string_bytes(bad)), false) }
+}
+
+# --- the window -------------------------------------------------------------------------------
+
+proc find_in(d, role, name) {
+    if d.role == role and d.name == name { return d }
+    for k in d.kids {
+        alloc r := find_in(k, role, name)
+        if r != none { return r }
+    }
+    return none
+}
+proc spot(win, role, name) {
+    alloc d := find_in(win.describe(), role, name)
+    if d == none { raise(f"there is no {role} {name} in\n{win.outline()}") }
+    return d
+}
+# One key, such as "a", "f5" or "Ctrl+Shift+z".
+proc press(win, text) {
+    alloc held := 0
+    for m in [["Shift+", 1], ["Ctrl+", 2], ["Alt+", 4]] {
+        if str_find(text, m[0]) == 0 {
+            held |= m[1]
+            text := text[length(m[0]):]
+        }
+    }
+    win.handle(["key", text, held])
+    return win.tick()
+}
+proc type(win, text) {
+    for c in text { press(win, c == " " ? "space" : c) }
+    return none
+}
+proc click(win, role, name) { return click_with(win, role, name, 1, 1) }
+proc click_with(win, role, name, button, times) {
+    now[0] := now[0] + 1000                    # or it would be a double click
+    alloc r := spot(win, role, name).rect
+    alloc x := r[0] + r[2] // 2
+    alloc y := r[1] + r[3] // 2
+    win.handle(["move", x, y])
+    for i in 0..times {
+        win.handle(["down", x, y, button, 0])
+        win.handle(["up", x, y, button, 0])
+        now[0] := now[0] + 50
+    }
+    return win.tick()
+}
+# From the menu that a click with the right button opens.
+proc choose(win, role, name, items) {
+    click_with(win, role, name, 3, 1)
+    for it in items { click(win, "menuitem", it) }
+    return none
+}
+proc drag(win, from, to) {
+    now[0] := now[0] + 1000
+    alloc a := spot(win, from[0], from[1]).rect
+    alloc b := spot(win, to[0], to[1]).rect
+    alloc x := a[0] + a[2] // 3
+    alloc y := a[1] + a[3] // 2
+    win.handle(["move", x, y])
+    win.handle(["down", x, y, 1, 0])
+    win.handle(["move", x + 20, y + 3, 0])
+    win.handle(["move", b[0] + b[2] // 2, b[1] + 4, 0])
+    win.tick()
+    win.handle(["up", b[0] + b[2] // 2, b[1] + 4, 1, 0])
+    return win.tick()
+}
+# Let time go by, and what the helpers do be done.
+proc go_by(m, ms) {
+    alloc end := now[0] + ms
+    loop now[0] < end {
+        now[0] := now[0] + 20
+        m.win.tick()
+    }
+    return none
+}
+proc settle(m) {
+    alloc n := 0
+    alloc quiet := 0
+    loop quiet < 5 {
+        now[0] := now[0] + 70
+        m.win.tick()
+        quiet := m.scan != none or length(m.looks) > 0 or length(m.covers.jobs) > 0 ? 0 : quiet + 1
+        if quiet == 0 { sleep_ms(2) }
+        n += 1
+        if n > 5000 { raise(f"it does not come to an end\n{m.win.outline()}") }
+    }
+    now[0] := now[0] + 300
+    return m.win.tick()
+}
+proc pixel(win, x, y) { return hex(win.pic.px[y * win.w + x] + 0x1000000)[1:] }
+proc middle_of(win, role, name) {
+    alloc r := spot(win, role, name).rect
+    return pixel(win, r[0] + r[2] // 2, r[1] + r[3] // 3)
+}
+proc rows(m) { return [m.table.text_of(i) for i in m.table.order] }
+proc column_of(m, k) { return [m.table.shown_text(i, k) for i in m.table.order] }
+proc queue(m) { return [i.text for i in m.queue.items] }
+proc tiles(m) { return [i.title for i in m.tiles.items] }
+
+# Some albums. Every song lasts two seconds and more.
+proc some_music(name) {
+    alloc home := fresh_folder(name)
+    alloc n := 0
+    make_dir(home + "/Music")
+    for a in [["Ann Ash", "Air", "1999", 0xC03020, ["Alpha", "Beta", "Gamma"]], ["Ann Ash", "Earth", "2004", 0x20A040, ["Delta", "Epsilon"]], ["Björk B", "Fire", "2001", 0, ["Zeta", "Eta", "Theta", "Iota"]], ["", "Hits", "2010", 0x2040C0, ["One/Ann Ash", "Two/Cy", "Three/Dee"]]] {
+        alloc dir := f"{home}/Music/{a[1]}"
+        make_dir(dir)
+        if a[3] != 0 { made.make(dir + "/cover.png", plain_picture(a[3], 40, 40)) }
+        for i, title in a[4] {
+            n += 1
+            alloc by := a[0]
+            alloc cut := str_find(title, "/")
+            if cut > 0 {
+                by := title[cut + 1:]
+                title := title[0:cut]
+            }
+            # WAV files have Latin letters only
+            made.make(f"{dir}/{i + 1}.wav", made.wav(n, 16000 + n * 100, 8000, [["INAM", title], ["IART", by == "Björk B" ? "Bjork B" : by], ["IPRD", a[1]], ["ICRD", a[2]], ["ITRK", f"{i + 1}"]]))
+        }
+    }
+    return home
+}
+proc open_window(home, w, h, helper) {
+    alloc win := ui.Window("test", w, h)
+    win.clock := proc() { return now[0] }
+    alloc e := new_engine()
+    alloc link := player.Link("", none)
+    link.use(e)
+    player.chosen[0] := home + "/state"
+    alloc m := pages.Music(win, {link: link, helper: helper, home: home})
+    win.show(m.root)
+    win.tick()
+    return m
+}
+
+proc test_window() {
+    alloc helper := own.again(args)
+    alloc home := fresh_folder("empty")
+    alloc m := open_window(home, 1000, 640, helper)
+    alloc win := m.win
+    settle(m)
+    holds("no music at all", str_find(win.outline(), "There is no music in Music yet.") > 0)
+    holds("then one can choose a folder", spot(win, "button", "Choose a folder...") != none)
+    alloc rest := some_music("home")
+    m.asks_folder := proc(w, o, fn) { fn(rest + "/Music") }
+    click(win, "button", "Choose a folder...")
+    settle(m)
+    same("... and it is there", tiles(m), ["Air", "Earth", "Fire", "Hits"])
+    m.leave()
+
+    home := rest
+    m := open_window(home, 1000, 640, helper)
+    win := m.win
+    settle(m)
+    same("the albums", [[i.title, i.note] for i in m.tiles.items], [["Air", "Ann Ash"], ["Earth", "Ann Ash"], ["Fire", "Bjork B"], ["Hits", "Several artists"]])
+    same("with their pictures", [middle_of(win, "option", n) for n in ["Air, Ann Ash", "Earth, Ann Ash", "Hits, Several artists"]], ["c03020", "20a040", "2040c0"])
+    same("nothing plays", [spot(win, "button", "Play").states, m.link.state.count, win.title], [spot(win, "button", "Play").states, 0, "Music"])
+
+    # into an album, and a song
+    click(win, "option", "Air, Ann Ash")
+    same("an album", [m.title.text, m.note.text, rows(m), column_of(m, 0)], ["Air", "Ann Ash · 1999 · 3 songs · 0 minutes", ["Alpha", "Beta", "Gamma"], ["1", "2", "3"]])
+    click_with(win, "row", "Beta", 1, 2)
+    go_by(m, 500)
+    same("two clicks play it, with those behind it", [queue(m), m.link.state.at, m.link.state.playing, win.title], [["Alpha", "Beta", "Gamma"], 1, true, "Beta · Ann Ash"])
+    same("what is heard", heard(m.link.e)[0][0:2], [2, 0])
+    same("it is said below", [m.now_title.text, m.now_note.text, m.time.text, m.length.text], ["Beta", "Ann Ash", "0:00", "0:02"])
+    same("with the cover", [m.cover.pic == false, middle_of(win, "img", "")], [false, "c03020"])
+    go_by(m, 2000)
+    same("the next one comes by itself", [m.now_title.text, m.queue.items[2].icon, m.queue.items[1].icon, m.next_says.text], ["Gamma", "sound", "blank", "Last song"])
+    press(win, "space")
+    same("Space holds it", [m.link.state.playing, m.pause.icon], [false, "play"])
+    press(win, "Ctrl+left")
+    same("back", m.now_title.text, "Beta")
+    press(win, "Shift+right")
+    press(win, "space")
+    go_by(m, 200)
+    same("ten seconds on are more than it has: the next", m.now_title.text, "Gamma")
+    press(win, "space")
+    press(win, "alt+left")
+    press(win, "Alt+left")
+    same("back to the albums", [m.tiles.shown, m.table.shown, m.tiles.at], [true, false, 0])
+
+    # looking for something
+    press(win, "Ctrl+f")
+    type(win, "EARTH ann")
+    same("words find albums", tiles(m), ["Earth"])
+    press(win, "Ctrl+3")
+    same("... and songs in the same words", [m.title.text, rows(m)], ["Songs", ["Delta", "Epsilon"]])
+    press(win, "escape")
+    same("Escape forgets them", [m.search.text(), length(rows(m)), m.note.text], ["", 12, "12 songs · 0 minutes"])
+    press(win, "Ctrl+f")
+    type(win, "xyzzy")
+    holds("nothing has these", str_find(win.outline(), "Nothing has \"xyzzy\" in it.") > 0)
+    press(win, "escape")
+
+    # sorted by a column, and played like this
+    click(win, "columnheader", "Title")
+    same("songs by title", rows(m)[0:4], ["Alpha", "Beta", "Delta", "Epsilon"])
+    click(win, "columnheader", "Title")
+    same("the other way", rows(m)[0:3], ["Zeta", "Two", "Three"])
+    click(win, "button", "Play")
+    same("the page is played as it is seen", queue(m)[0:3], ["Zeta", "Two", "Three"])
+
+    # artists and folders
+    press(win, "Ctrl+2")
+    same("artists", [rows(m), column_of(m, 1), column_of(m, 2)], [["Ann Ash", "Bjork B", "Cy", "Dee"], ["3", "1", "1", "1"], ["6", "4", "1", "1"]])
+    click_with(win, "row", "Ann Ash", 1, 2)
+    same("one of them", [m.title.text, m.note.text, rows(m)], ["Ann Ash", "3 albums · 6 songs · 0 minutes", ["Alpha", "Beta", "Gamma", "Delta", "Epsilon", "One"]])
+    choose(win, "row", "One", ["Show the album"])
+    same("from a song to its album", [m.title.text, rows(m)], ["Hits", ["One", "Two", "Three"]])
+    press(win, "backspace")
+    press(win, "backspace")
+    same("and back again", m.title.text, "Artists")
+    press(win, "Ctrl+4")
+    same("folders", [rows(m), column_of(m, 1)[0]], [["Air", "Earth", "Fire", "Hits"], "3 songs"])
+    click_with(win, "row", "Fire", 1, 2)
+    same("into one", [m.title.text, m.note.text, rows(m)], ["Fire", "Music/Fire", ["Zeta", "Eta", "Theta", "Iota"]])
+
+    # the next songs
+    click_with(win, "row", "Theta", 1, 2)
+    same("it begins there", [queue(m), m.link.state.at], [["Zeta", "Eta", "Theta", "Iota"], 2])
+    press(win, "Ctrl+1")
+    choose(win, "option", "Earth, Ann Ash", ["Play next"])
+    choose(win, "option", "Hits, Several artists", ["Play at the end"])
+    same("next, and at the end", queue(m), ["Zeta", "Eta", "Theta", "Delta", "Epsilon", "Iota", "One", "Two", "Three"])
+    drag(win, ["option", "Two"], ["option", "Delta"])
+    same("moved with the mouse", queue(m), ["Zeta", "Eta", "Theta", "Two", "Delta", "Epsilon", "Iota", "One", "Three"])
+    drag(win, ["option", "Air, Ann Ash"], ["option", "Two"])
+    same("an album put in between", queue(m)[2:8], ["Theta", "Alpha", "Beta", "Gamma", "Two", "Delta"])
+    click(win, "option", "Alpha")
+    win.handle(["key", "down", 1])
+    press(win, "delete")
+    same("some taken out", queue(m)[2:5], ["Theta", "Gamma", "Two"])
+    alloc heard_now := m.now_title.text
+    click(win, "button", "Shuffle")
+    same("shuffled: the song that is heard is the first", [m.link.state.shuffled, queue(m)[0], length(queue(m))], [true, heard_now, 10])
+    holds("the button says so", "pressed" in spot(win, "button", "Shuffle").states)
+    click(win, "button", "Shuffle")
+    same("and back", queue(m)[0:4], ["Zeta", "Eta", "Theta", "Gamma"])
+    click(win, "button", "Empty the list")
+    same("nothing left", [queue(m), m.link.state.playing, m.now_title.text, win.title], [[], false, "", "Music"])
+
+    # loud and quiet, again and again
+    click(win, "button", "Repeat")
+    click(win, "button", "Repeats all songs")
+    same("repeat", [m.link.state.repeat, m.repeat.icon], ["one", "repeat-one"])
+    press(win, "Ctrl+down")
+    press(win, "Ctrl+down")
+    same("quieter", [m.link.state.volume, m.volume.at], [90, 90])
+    click(win, "button", "Mute")
+    same("nothing", [m.link.state.volume, m.quiet.icon], [0, "sound-off"])
+    click(win, "button", "Sound on")
+    same("as before", m.link.state.volume, 90)
+
+    # the place in the song: while it is held nothing jumps
+    press(win, "Ctrl+1")
+    click(win, "option", "Fire, Bjork B")
+    click_with(win, "row", "Iota", 1, 2)
+    go_by(m, 100)
+    alloc r := spot(win, "slider", "Place in the song").rect
+    now[0] := now[0] + 1000
+    win.handle(["down", r[0] + 10, r[1] + 10, 1, 0])
+    win.handle(["move", r[0] + r[2] // 2, r[1] + 10, 0])
+    go_by(m, 100)
+    same("held", [m.line.holding, m.time.text], [true, "0:01"])
+    win.handle(["up", r[0] + r[2] // 2, r[1] + 10, 1, 0])
+    holds("let go, it is there", m.link.position() >= 1.0 and m.link.position() < 1.2)
+
+    test_playlists(m, home)
+    m.leave()
+
+    # as it was the next time
+    m := open_window(home, 1000, 640, helper)
+    same("the page is remembered, and the songs are there at once", [m.where.kind, length(m.lib.all())], ["songs", 12])
+    settle(m)
+    file_remove(home + "/Music/Air/1.wav")
+    press(m.win, "f5")
+    settle(m)
+    same("one that is gone goes from the page", [length(rows(m)), m.note.text], [11, "11 songs · 0 minutes"])
+    # files that are others now: mtimes have whole seconds in some places
+    press(m.win, "Ctrl+1")
+    settle(m)
+    made.make(home + "/Music/Earth/cover.png", plain_picture(0xD0C010, 30, 30))
+    made.make(home + "/Music/Fire/1.wav", made.wav(3, 9000, 8000, [["INAM", "Zeta again"], ["IART", "Bjork B"], ["IPRD", "Fire"]]))
+    press(m.win, "f5")
+    settle(m)
+    same("another cover", middle_of(m.win, "option", "Earth, Ann Ash"), "d0c010")
+    press(m.win, "Ctrl+3")
+    holds("another title", "Zeta again" in rows(m))
+    # opened from elsewhere
+    m.open([home + "/Music/Hits", home + "/Music/Earth/1.wav"])
+    settle(m)
+    same("a folder and a file", [queue(m), m.link.state.at], [["One", "Two", "Three", "Delta"], 0])
+    m.open([home + "/Music/none.txt"])
+    settle(m)
+    go_by(m, 200)
+    same("one that is not there", m.says.text, "none.txt: The file is gone.")
+    go_by(m, 9000)
+    same("that goes by itself", [m.says.text, m.panel.shown], ["", false])
+    press(m.win, "Ctrl+l")
+    same("without the next songs", [m.side.shown, find_in(m.win.describe(), "listbox", "Next songs")], [false, none])
+    m.win.handle(["resize", 420, 300])
+    m.win.tick()
+    same("a narrow window has less", [m.volume.shown, m.cover.shown, m.side.shown], [false, false, false])
+    m.leave()
+
+    # without a helper there is no library, and files play all the same
+    m := open_window(fresh_folder("alone"), 800, 500, none)
+    m.open([home + "/Music/Fire/2.wav"])
+    go_by(m, 100)
+    same("alone", [m.now_title.text, m.link.state.playing], ["Eta", true])
+    m.leave()
+}
+
+proc test_playlists(m, home) {
+    alloc win := m.win
+    alloc dir := home + "/Music/Playlists"
+    press(win, "Ctrl+3")
+    click(win, "columnheader", "Title")
+    choose(win, "row", "Eta", ["Add to playlist", "New playlist..."])
+    same("a name is asked for", win.top().root.label(), "New playlist")
+    type(win, "Good/ones")
+    press(win, "enter")
+    same("a new one", [m.where.key, rows(m), m.title.text], [dir + "/Good-ones.m3u8", ["Eta"], "Good-ones"])
+    press(win, "Ctrl+3")
+    choose(win, "row", "Alpha", ["Add to playlist", "Good-ones"])
+    same("it says so", m.says.text, "1 song added to Good-ones.")
+    drag(win, ["row", "Gamma"], ["option", "Good-ones"])
+    click(win, "option", "Good-ones")
+    same("songs are added with the menu and the mouse", rows(m), ["Eta", "Alpha", "Gamma"])
+    drag(win, ["row", "Gamma"], ["row", "Eta"])
+    same("in another order", rows(m), ["Gamma", "Eta", "Alpha"])
+    same("in the file as well", lists.read(dir + "/Good-ones.m3u8"), [f"{home}/Music/{p}.wav" for p in ["Air/3", "Fire/2", "Air/1"]])
+    alloc text := bytes_to_string(bytes_of(dir + "/Good-ones.m3u8"))
+    same("as other programs write it", text[0:51], "#EXTM3U\n#EXTINF:2,Ann Ash - Gamma\n../Air/3.wav\n#EXT")
+    press(win, "Ctrl+f")
+    type(win, "alpha")
+    click(win, "row", "Alpha")
+    press(win, "delete")
+    press(win, "escape")
+    same("one taken out while something is looked for", rows(m), ["Gamma", "Eta"])
+    choose(win, "option", "Good-ones", ["Rename..."])
+    type(win, "Better")
+    press(win, "enter")
+    same("renamed", [[i.text for i in m.own.items], m.title.text, file_exists(dir + "/Good-ones.m3u8")], [["Better"], "Better", false])
+    made.make(home + "/Music/other.pls", string_bytes("[playlist]\nFile1=Air/2.wav\nFile2=gone/x.wav\n"))
+    press(win, "f5")
+    settle(m)
+    same("one of another program", [i.text for i in m.own.items], ["Better", "other"])
+    click(win, "option", "other")
+    settle(m)
+    same("is read", rows(m), ["Beta", "x"])
+    click(win, "row", "Beta")
+    press(win, "delete")
+    same("but not changed", [rows(m), m.is_ours(m.where.key)], [["Beta", "x"], false])
+    choose(win, "option", "Better", ["Delete..."])
+    click(win, "button", "Delete")
+    same("deleted", [[i.text for i in m.own.items], file_exists(dir + "/Better.m3u8")], [["other"], false])
+    file_remove(home + "/Music/other.pls")
+    press(win, "Ctrl+3")
+    press(win, "f5")
+    settle(m)
+}
+
+# All that is in the window and can be pointed at: {role, name, rect}.
+proc parts_of(d, out) {
+    if d.rect[2] > 0 and d.rect[3] > 0 and not (d.role in ["group", "window", "dialog", "table", "list", "listbox"]) { append(out, d) }
+    for k in d.kids { parts_of(k, out) }
+    return out
+}
+# Every file below a folder.
+proc files_in(dir, out) {
+    for name in read_dir(dir) {
+        alloc p := dir + "/" + name
+        if is_dir(p) { files_in(p, out) } else { append(out, p) }
+    }
+    return out
+}
+
+# A user who does things at random. What the window shows has to be what
+# it shows when all of it is drawn anew, and what the engine plays; and no
+# song may ever be lost.
+proc test_random(steps, start) {
+    seed[0] := start
+    alloc home := some_music("rnd")
+    alloc music := home + "/Music"
+    make_dir(home + "/other")
+    make_dir(music + "/Playlists")
+    made.make(home + "/other/more.wav", made.wav(40, 9000, 8000, [["INAM", "More"], ["IART", "Someone else"]]))
+    made.make(music + "/Fire/bad.wav", string_bytes("this is no song"))
+    lists.write(music + "/Playlists/Mine.m3u8", [f"{music}/Air/{i}.wav" for i in 1..4], [none, none, none])
+    made.make(music + "/theirs.m3u", string_bytes("Hits/1.wav\nHits/3.wav\nno/such.wav\n"))
+    alloc songs := [f for f in files_in(home, []) if str_find(f, ".wav") > 0]
+    alloc m := open_window(home, 900, 560, own.again(args))
+    alloc win := m.win
+    # not the dialogs for files, which can make folders anywhere
+    m.asks_file := proc(w, o, fn) { fn(songs[random(length(songs))]) }
+    m.asks_folder := proc(w, o, fn) { fn(random(3) == 0 ? home + "/other" : music) }
+    # the user stays, even after a click on "Quit"
+    win.quit := proc() { return none }
+    alloc keys := [
+        "tab", "Shift+tab", "up", "down", "down", "left", "right", "enter", "enter", "escape", "space", "backspace", "home", "end", "pageup", "pagedown", "delete",
+        "Ctrl+1", "Ctrl+2", "Ctrl+3", "Ctrl+4", "Ctrl+5", "Ctrl+f", "Ctrl+l", "Ctrl+a", "Ctrl+left", "Ctrl+right", "Shift+left", "Shift+right", "Ctrl+up", "Ctrl+down",
+        "Alt+left", "Alt+right", "Shift+down", "Shift+up", "f5", "f10", "Shift+f10", "Ctrl+o", "a", "e", "n", "o", "/"
+    ]
+    alloc wrong := ""
+    for i2 in 0..steps {
+        alloc what := "a key"
+        alloc do := random(10)
+        if do < 6 {
+            # something that is there, or any place
+            alloc all := parts_of(win.describe(), [])
+            alloc a := all[random(length(all))]
+            alloc x := random(8) == 0 ? random(win.w) : a.rect[0] + random(a.rect[2])
+            alloc y := random(8) == 0 ? random(win.h) : a.rect[1] + random(a.rect[3])
+            what := f"{a.role} {a.name}"
+            win.handle(["move", x, y])
+            alloc button := random(6) == 0 ? 3 : 1
+            alloc held := random(8) == 0 ? 1 + random(2) : 0
+            for times in 0..(random(4) == 0 ? 2 : 1) {
+                win.handle(["down", x, y, button, held])
+                if do == 0 {
+                    alloc b := all[random(length(all))]
+                    what := f"{what}, to {b.role} {b.name}"
+                    win.handle(["move", x + 20, y + 5, 0])
+                    x := b.rect[0] + random(b.rect[2])
+                    y := b.rect[1] + random(b.rect[3])
+                    win.handle(["move", x, y, 0])
+                    if random(3) == 0 { win.tick() }
+                }
+                win.handle(["up", x, y, button, held])
+            }
+        } elif do == 6 {
+            win.handle(["wheel", random(win.w), random(win.h), random(2) == 0 ? 1 : -1])
+            what := "the wheel"
+        } else {
+            what := keys[random(length(keys))]
+            press(win, what)
+        }
+        if random(60) == 0 {
+            win.handle(["resize", 300 + random(800), 200 + random(500)])
+            what := "another size"
+        }
+        if random(80) == 0 {
+            m.link.e.speaker.gone := not m.link.e.speaker.gone
+            what := "the loudspeaker"
+        }
+        if random(80) == 0 {
+            alloc p := music + "/Air/new.wav"
+            if file_exists(p) { file_remove(p) } else { made.make(p, made.wav(50, 8000, 8000, [["INAM", "New"], ["IPRD", "Air"]])) }
+            what := "a file that comes or goes"
+        }
+        now[0] := now[0] + random(400)
+        win.tick()
+        if random(20) == 0 { settle(m) }
+        if i2 % 4 != 3 { continue }
+        alloc seen := win.pic.px
+        win.pic.px := list_repeat(0, win.w * win.h)
+        win.damage_all()
+        win.draw_all()
+        if win.pic.px != seen {
+            alloc k := [i for i, c in seen if c != win.pic.px[i]]
+            wrong := f"the picture, {length(k)} pixels from {k[0] % win.w}, {k[0] // win.w} to {k[length(k) - 1] % win.w}, {k[length(k) - 1] // win.w},"
+        }
+        alloc e := m.link.e
+        if e.changes == m.link.state.changes {
+            if [x.path for x in e.list] != [q[1] for q in m.link.list] or length(m.queue.items) != length(e.list) { wrong := "the next songs" }
+            for i, it in m.queue.items { if it.icon == "sound" and i != e.at { wrong := "the song that is heard" } }
+        }
+        if m.where.kind == "list" and m.search.text() == "" and (m.table.shown ? length(m.table.rows) : 0) != length(lists.read(m.where.key)) { wrong := "the playlist" }
+        if wrong != "" {
+            wrong := f"{wrong} after step {i2}, {what}, seed {start}\n{win.outline()}"
+            break
+        }
+    }
+    m.leave()
+    same(f"{steps} things at random in the window", wrong, "")
+    same("no song is lost", [f for f in songs if not file_exists(f)], [])
+    same("files are only made where they belong", [f for f in files_in(home, []) if not (f in songs) and str_find(f, home + "/state/") != 0 and str_find(f, music + "/Playlists/") != 0 and str_find(f, home + "/other/Playlists/") != 0 and not (sys.leaf(f) in ["cover.png", "theirs.m3u", "new.wav"])], [])
+}
+
+ui.apply(1.0, "light")
+alloc quick := length(args) > 2 and args[2] == "--quick"
+if length(args) > 2 and args[2] == "--engine" {
+    test_engine_random(int(args[4]), int(args[3]))
+} elif length(args) > 2 and args[2] == "--random" {
+    test_random(int(args[4]), int(args[3]))
+} else {
+    test_lists()
+    test_library()
+    test_scan()
+    test_covers()
+    test_engine()
+    test_messages(quick ? 300 : 5000)
+    test_window()
+    test_engine_random(quick ? 300 : 3000, 5)
+    test_random(quick ? 150 : 1000, 6)
+}
+t.finish()

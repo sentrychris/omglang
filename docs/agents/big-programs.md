@@ -345,6 +345,21 @@ the calculator ([`calculator/`](../../tools/apps/calculator/README.md)):
   as one.
 - Suites: `tests/run.sh pictures calculator`.
 
+The music player ([`music/`](../../tools/apps/music/README.md)):
+
+- What plays is a process of its own (`player.omg`), and the window talks to it
+  in lines of JSON. A new order goes into `act()`, what the window has to know
+  into `state_of()`, and both must work with messages of an older or newer
+  program.
+- `engine.omg` decides what is heard. Its tests use a loudspeaker that notes
+  every sample: run `music_test FOLDER --engine SEED STEPS` after a change.
+- Paths go through `tools/apps/files/sys.omg`, not `std/path`, which takes a
+  backslash in a name for a slash.
+- A format is added in `tools/audio/`; the player asks `audio.ENDS` which files
+  are music. Its endings also go into `tools/apps/files/kinds.omg`, and its type
+  into `music.desktop`.
+- Suites: `tests/run.sh music audio`.
+
 The installer ([`installer/`](../../tools/apps/installer/README.md)) is
 only the window. `omg-install --talk` does the work as root and must
 never trust it: whatever has to be checked before a disk is erased is
