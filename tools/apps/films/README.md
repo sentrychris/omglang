@@ -107,7 +107,7 @@ that costs nothing.
 
 ## What is not there
 
-- H.265, VP8, VP9 and AV1: many files from web sites have them. The player says
+- H.265, VP9 and AV1: many files from web sites have them. The player says
   so and plays the sound.
 - DTS, which some films from discs have for sound; the upper half of HE-AAC.
 - Subtitles that are pictures (those of DVD and Blu-ray); the movements and shapes
