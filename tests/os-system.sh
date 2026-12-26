@@ -95,6 +95,7 @@ for ((oss_i = 0; oss_i < 20; oss_i++)); do
 done
 echo "ipp://10.0.2.2:$oss_port/ipp/print" > "$OSS_W/address"
 "$OMG_NATIVE" --build tests/os-system/eat.omg "$OSS_W/eat" > /dev/null
+"$OMG_NATIVE" tests/os-system/form.omg make "$OSS_W/form.pdf"
 "$OMG_NATIVE" --build tests/timed/server.omg "$OSS_W/server" > /dev/null
 timeout 1200 "$OSS_W/server" 0 > "$OSS_W/server.out" 2>&1 &
 OSS_SERVER=$!
@@ -105,7 +106,7 @@ echo "servers = [\"10.0.2.2:$(sed -n 's/^port //p' "$OSS_W/server.out")\"]" > "$
 # as long as the maker's file for that adapter, and nothing else of it
 { printf '\x08\xb0\0\0\0\x04\0\0'; head -c 46112 /dev/urandom; } > "$OSS_W/mt7601u.bin"
 oss_said=$("$OMG_NATIVE" tools/os/build_system.omg --omg "$OMG_NATIVE" --add "$OSS_W/time.toml=etc/time.toml" \
-    --add "$OSS_W/address=check/printer" --add "$OSS_W/pattern=check/pattern" --add "$OSS_W/songs=check/songs" --add "$OSS_W/silence=check/silence" --add tests/films/film.mkv=check/film.mkv --add "$OSS_W/sleep=check/sleep-long" --add "$OSS_W/as=check/as" --add "$OSS_W/hang=check/hang" --add "$OSS_W/eat=check/eat" --add "$OSS_W/mt7601u.bin=usr/lib/firmware/mt7601u.bin" --add tests/os-system/inside.sh=check/inside.sh --add tests/unix/files.sh=check/files.sh \
+    --add "$OSS_W/address=check/printer" --add "$OSS_W/pattern=check/pattern" --add "$OSS_W/songs=check/songs" --add "$OSS_W/silence=check/silence" --add tests/films/film.mkv=check/film.mkv --add "$OSS_W/sleep=check/sleep-long" --add "$OSS_W/as=check/as" --add "$OSS_W/hang=check/hang" --add "$OSS_W/eat=check/eat" --add tests/pdf/files/paper.pdf=check/paper.pdf --add "$OSS_W/form.pdf=check/form.pdf" --add "$OSS_W/mt7601u.bin=usr/lib/firmware/mt7601u.bin" --add tests/os-system/inside.sh=check/inside.sh --add tests/unix/files.sh=check/files.sh \
     --add tests/os-system/check.toml=etc/services/check.toml --add tests/os-system/desktop.toml=etc/services/desktop.toml \
     "$OSS_W/os" 2>&1)
 assert_eq "the disk is built" "0" "$?"
@@ -178,6 +179,19 @@ oss_pixel() {
         kill -0 "$OSS_PID" 2> /dev/null || return 1
     done
     echo "$got"
+    return 1
+}
+
+# oss_colour <three bytes>: wait until 100 pixels beside each other have this
+# colour, wherever the window is
+oss_colour() {
+    local i
+    for ((i = 0; i < OSS_TIMEOUT * 2; i++)); do
+        echo "screendump $OSS_W/pixels.ppm" 2> /dev/null >&9
+        sleep 0.5
+        LC_ALL=C grep -aqP "($1){100}" "$OSS_W/pixels.ppm" 2> /dev/null && return 0
+        kill -0 "$OSS_PID" 2> /dev/null || return 1
+    done
     return 1
 }
 
@@ -256,6 +270,19 @@ echo "screendump $OSS_W/help.ppm" 2> /dev/null >&9
 oss_keys ctrl-q
 oss_keys print
 oss_check pictured "the key Print saves a picture"
+oss_check files "the file manager opens a folder"
+oss_keys p ret
+oss_check document "Enter opens a document in it"
+oss_keys f5
+assert_eq "a presentation: the page is on all of the screen" "" "$(oss_pixel 704 390 7eb1e5)$(oss_pixel 100 100 000000)"
+oss_keys esc ctrl-q
+oss_check read "the document is closed"
+oss_keys ctrl-q
+oss_check form "a document with a form is opened"
+oss_keys tab a d a spc shift-l tab tab 1 2 3 tab spc ctrl-s
+oss_check filled "what is typed into the form is saved"
+oss_keys ctrl-q
+oss_check closed "and closing it asks nothing"
 oss_check terminal "a terminal opens"
 oss_keys a d m i n ret
 oss_check password "admin asks for the password"
@@ -293,7 +320,8 @@ oss_keys audiostop
 oss_check stopped "until a key stops it"
 oss_check film "a film is played"
 # the last of its pictures has one colour but for a corner
-assert_eq "until its last picture" "" "$(oss_pixel 700 450 c8c8c8)"
+oss_colour '\xc8\xc8\xc8'
+assert_eq "until its last picture" "0" "$?"
 sleep 1
 oss_keys f
 assert_eq "on all of the screen" "" "$(oss_pixel 5 600 c8c8c8)"
@@ -333,6 +361,11 @@ assert_eq "the file from the editor" "$(printf 'written Here\nfirst')" "$(oss_fi
 assert_eq "it was found, and took the text" "Office: $(cat "$OSS_W/address")
 request id is Office-1 (1 file(s))" "$(oss_file check/printers.out)"
 assert_contains "the page has two lines at the top" "1 pages, iso_a4_210x297mm; ink from " "$("$OSS_W/raster" "$OSS_W/paper/1" 2>&1)"
+assert_eq "a document is read by a process of its own" "2 ada" "$(oss_file check/reading | awk '{ print $1 }' | uniq -c | sed 's/^ *//')"
+oss_file home/ada/form.pdf > "$OSS_W/filled.pdf"
+assert_eq "the form has what was typed" "name: ada L code: 123 agree: yes" \
+    "$("$OMG_NATIVE" tests/os-system/form.omg read "$OSS_W/filled.pdf" | tr '\n' ' ' | sed 's/ $//')"
+assert_eq "and is still hers alone, with nothing left beside it" "-rw-r----- ada form.pdf" "$(oss_file check/form | awk '{ print $1, $3, $NF }')"
 assert_eq "the picture is of the whole screen, and hers" "1024x768 ada" \
     "$(oss_file check/screen.png | od -An -tu1 -j 16 -N 8 | awk '{ print $3 * 256 + $4 "x" $7 * 256 + $8 }') $(oss_file check/pictures | awk '{ print $3 }')"
 assert_eq "the commands about files do what GNU's do on Linux" "" \
@@ -384,7 +417,7 @@ if [ ${#oss_stick[@]} -gt 0 ]; then
         "$(oss_file check/stick.out | sed 's/^\(-rw[^ ]*\) .*/\1/' | tr '\n' ' ' | sed 's/ $//')"
     assert_eq "and she can write on it" "from Ada" "$(mcopy -n -i "$OSS_W/stick.img@@1M" ::/ada.txt - 2>&1)"
 fi
-assert_contains "she is told that the disk is nearly full" "MB of 52" "$(oss_file check/disk)"
+assert_contains "she is told that the disk is nearly full" "MB of 66" "$(oss_file check/disk)"
 assert_contains "and that a program has nearly all of the memory" "eat has the most" "$(oss_file check/memory)"
 assert_eq "programs that all others need would have to end last" "init 0 omg-login -900 omg-desktop -900 omg-shell -500 soundd -500 settings 0" \
     "$(oss_file check/ranks | tr '\n' ' ' | sed 's/ $//')"
