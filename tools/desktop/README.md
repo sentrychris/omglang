@@ -378,6 +378,11 @@ lists and menus.
 
 - The shell can crash without harm: the server starts it again, and it
   finds the windows in the server's lists.
+- It starts the programs that have a file in `~/.config/autostart` or
+  `/etc/xdg/autostart`, as other desktops do, but not again after a
+  crash of its own: whoever starts it, the server or the
+  [login service](../login/README.md), says `OMG_SESSION=first` or
+  `again` to it.
 - With `--outline FILE` it writes down what a screen reader would say
   about its windows, whenever that changes. The tests wait for that
   instead of comparing pictures. With `OMG_TROUBLE=FOLDER` it looks there
