@@ -95,10 +95,6 @@ read by the built one and back).
   the half of it that WebP pictures need too is `tools/draw/vp8.omg`), `vp9.omg` (VP9 with
   8 bits, bit-exact with libvpx, in five files `vp9*.omg`), `av1film.omg` (AV1, bit-exact with
   dav1d for all films that were tried, in ten files `av1*.omg`), `decoder.omg` (all
-  pixels of a picture. `h264.omg` (H.264 Baseline, Main and High decoder, 8-bit
-  4:2:0 progressive, bit-exact with ffmpeg), `vp8.omg` (VP8, bit-exact with libvpx;
-  the half of it that WebP pictures need too is `tools/draw/vp8.omg`), `vp9.omg` (VP9 with
-  8 bits, bit-exact with libvpx, in five files `vp9*.omg`), `decoder.omg` (all
   of them used in one way), `team.omg` (the same on several
   processors: copies of the program that share the pictures; whatever changes the
   books of `h264.omg` has to do so in all of them alike, also for pictures that they do
@@ -114,14 +110,6 @@ read by the built one and back).
   eight loads and stores: it does if it is certain that the list is a byte list and
   the place an Int, all of it on one line, no offset negative. What comes out of a
   dict is never certain, nor what `for i, x in lists` gives, so planes and tables are lists of the module that begin as
-  `bytes_repeat(0, 0)`, or parameters.
-- `mp4.omg` (MP4 index and samples; no fragmented MP4), `h264.omg`
-  (H.264 Baseline, Main and High decoder, 8-bit 4:2:0 progressive,
-  bit-exact with ffmpeg), `aac.omg` (AAC-LC), `play.omg` (the player:
-  window, sound, keys), `mp4info.omg` and `aacinfo.omg` (checksums per
-  picture or per block of sound).
-- Uses byte lists heavily; `bytes_copy` for motion compensation.
-  dict is never certain, so planes and tables are lists of the module that begin as
   `bytes_repeat(0, 0)`, or parameters.
 - Checking a change: decoding is exact, so `mp4info.omg --frames`
   must match ffmpeg's frame CRCs. Fixtures and their checksums are in

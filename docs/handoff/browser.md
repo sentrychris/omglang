@@ -1,0 +1,134 @@
+# The browser: where this work stands
+
+Written on 2026-12-26, when the work went to other hands. It covers
+`tools/browser`, its tests, `tools/lib/keep.omg` and the parts of `tools/draw`
+that were made for it (`svg`, `path`, `layer`, `gradients`, `shadows`,
+`filters`, `round`, `colors`). How it works stands in
+[the guide](../11-browser.md), what it lacks in its
+[last section](../11-browser.md#what-is-not-there), and rules for whoever changes
+it in [the pages for agents](../agents/big-programs.md). This page has what those
+do not say.
+
+## Is it safe to log in to a site?
+
+**Do not promise it.** What such a promise needs is built and tested:
+
+- Certificates are checked with the whole chain, names and revocation (stapled OCSP
+  answers and lists), and a server that asked for HTTPS is never asked without it. There is
+  no look into transparency logs. All of it: [the guide](../11-browser.md#https).
+- Sites are kept apart as the standards say: same origin, CORS, cookies,
+  mixed content, `Content-Security-Policy`
+  ([17](../adr/0017-pages-kept-apart.md)). `tests/browser.sh` tries to break these rules, one by one.
+- Cookies and storage lie in files that only the user can read
+  ([20](../adr/0020-what-the-browser-remembers.md)); private windows write nothing.
+
+What is missing, in this order:
+
+1. Nobody outside has reviewed any of it: not the cryptography, not the rules
+   about sites, not the JavaScript engine.
+2. A page is not locked in. Its scripts run in our own engine, in the same
+   process that holds the user's cookies and can read their files. A mistake in the
+   engine, or in the reader of a font or picture, is enough. Every window is a
+   process ([41](../adr/0041-a-window-is-a-program.md)), but one with all rights of the user.
+3. The arithmetic of TLS takes a time that
+   [depends on its secrets](../11-browser.md#what-takes-a-time-that-depends-on-secrets).
+4. Passwords are not stored, and nothing warns of a site that imitates another.
+
+Point 2 is the most useful next work: the process that runs pages without
+rights (seccomp, which Linux and OMG OS have),
+and a small one beside it that has the network, cookies and files.
+
+## What came last, and how far it was checked
+
+The last large pieces were SVG, flex, grid and tables, boxes that scroll, the
+standard's HTML parser, modules, fetch and streams, custom elements and shadow
+trees, fonts of pages, forms, and choosing text. The two lines of work (pages, and
+text from right to left with choosing) were joined by hand on the last day.
+
+- All suites of `tests/browser.sh` pass on the joined state. 136 pages made up at
+  random with flex, grid, tables and floats, in both directions, stand
+  as in Chromium.
+- **No second reader** has gone through the commits from "boxes that scroll" on. They
+  were tested against Chromium, not reviewed.
+- Windows of the browser were only tried on Linux with our own X server
+  (`omg-desktop --script`). Not on Windows, macOS, or a real screen with OMG OS.
+- About 20 live sites were opened with it. They looked as in Chromium but for their
+  fonts. nodejs.org and archive.org stop without `Intl`, openstreetmap.org
+  without workers.
+
+## Not on main
+
+`Intl` for scripts is half done, on the branch `claude/project-thread-2auooj`
+(files `tools/browser/intl/`, `js/lib_intl.omg`, `tests/browser/mkintl.js`).
+There: `NumberFormat`, `PluralRules`, `RelativeTimeFormat`, `ListFormat`, `DisplayNames`,
+`getCanonicalLocales`. Missing: `Locale`, `Collator`, `Segmenter`, `DateTimeFormat`,
+`DurationFormat`, `supportedValuesOf`, `toLocaleString()` and `localeCompare()` through them, tests,
+the guide. Dates of scripts are all in UTC; `DateTimeFormat` needs `tools/lib/zones.omg` first.
+
+## Small things that are known and left
+
+- The dialogs for a password (`asking.omg`) and for files (`picker.omg`) speak
+  English in every language and have fixed light colours.
+- Right to left: `<caption>`, how far a box scrolls (`scrollLeft` is below 0 in
+  Chromium), equally strong borders that meet in a table.
+- With a page enlarged (Ctrl +) background pictures without a size keep their own, and
+  some fixed distances of menus and counters stay as they are.
+- The Tab key (`reach.omg`) goes through `node.kids`, not through what shadow
+  trees show, and radio buttons that belong to a form by `form="..."` count as strangers.
+- The marks of "find" do not move with a box that is scrolled afterwards.
+- No password for a proxy (407). `showModal()` does not lie above everything.
+  No `document.evaluate`, `elementsFromPoint`, `XMLSerializer`, `DOMMatrix`.
+- Letters are a whole number of pixels wide and not kerned; fonts that write pictures for
+  words (Material Icons) show the words.
+
+## Working on it
+
+- `tests/browser.sh` takes some minutes. Two runs at once disturb each other
+  (fixed ports `BR_PORT`, `BR_TLS_PORT` at its top): give a second one others.
+- One page: `browser --console --dump --wait 3000 tests/browser/pages/js/NAME.html`, compared
+  with `tests/browser/want/js-NAME.txt`. What stands there was printed by Chromium;
+  never write our own output there without asking it.
+- **Chromium decides.** Pages made up at random found far more than reading the
+  standards did. Every kind of thing needs a generator of its own, and every new thing in a
+  generator found mistakes. With Playwright installed:
+
+| `tests/browser/` | compares |
+| ---------------- | -------- |
+| `layouts.js`, `whole.js`, `written.js` | where boxes stand; whole pages, old ones too; lists and counters |
+| `ways.js`, `breaks.js` | letters in lines of both directions; where lines end |
+| `rolls.js` | boxes that scroll, with a wheel |
+| `shown/chromium.js` | pictures of pages |
+| `values.js`, `sheets.js` | values of CSS, and style sheets with mistakes in them |
+| `texts.js` | HTML with mistakes in it |
+| `keys.js` | what is chosen, and keys in fields |
+| `letters.js`, `charsets.js` | regular expressions; old encodings |
+
+- Use Liberation Mono at 10 or 20 pixels in pages made to be compared: other fonts have widths in fractions there.
+- When laying out or painting raises an error, `trip()` in `browser.omg` shows a page that
+  says so, and all later measurements of scripts are 0. A test full of zeros has this cause.
+- Before a commit: `omg --check` on the changed files and `npm test` in `vscode/`, which finds
+  calls with too few arguments and writes to imported modules.
+
+## Traps that cost hours
+
+- `==` on dicts compares what is in them. Two nodes are the same when their `nid` is.
+- Values that refer to each other in a ring are never freed. A box names the one around it by number.
+- An imported module is a frozen copy: ask for what changes through a proc.
+- `node.kids` is what scripts see, `flat.kids_of(node)` what is shown.
+- A closure of OMG that holds numbers of heap objects is invisible to the engine's collector:
+  `c.add_roots`, or a class with a line in `host_trace`.
+- A new CSS property needs a line in `grammar.omg`, or it is refused.
+- `css.zoomed()`: layout and paint count in pixels of the screen, scripts in those of the page.
+- The window layer (`tools/ui/xwindow.omg`) says `closing` when somebody wants to close, and
+  `close` when it is gone. Handle both.
+- A forgotten page in a request means "the user asked for it", who may do everything. Everything that
+  fetches for a page has to name it ([17](../adr/0017-pages-kept-apart.md)).
+- The list of public suffixes ages: `omg tools/browser/mksuffixes.omg` before a release.
+- Do not run `omg --fmt` over the old files (`dom`, `browser`, `css`, `paint`, `layout`, `html`): it rewrites all of them.
+
+## What comes next
+
+1. Lock in the process that runs pages (above). 2. A review of `site.omg`, `net.omg`, `tls.omg`,
+`cookies.omg` by somebody who did not write them. 3. `Intl` with time zones. 4. Several requests at once: a
+page with 50 pictures waits for each. 5. Frames, since many logins and all payment pages use them.
+6. Text in SVG, text in columns, animations.
