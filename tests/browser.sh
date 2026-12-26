@@ -19,6 +19,10 @@ require_native_toolchain
 
 cd "$REPO_ROOT"
 
+# The same letters on every machine: the fonts of the repository, and none of
+# the system's.
+export OMG_FONTS=tools/draw/fonts
+
 BR_W="$TMPDIR_TEST/browser"
 BR_PORT=19971
 BR_TLS_PORT=19972
