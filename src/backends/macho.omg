@@ -1,0 +1,367 @@
+;;;omg
+
+# macho.omg
+#
+# Executables for macOS on Apple's processors: what goes round the code and the
+# data that native-x64.omg made. The kernel starts nothing that has no signature
+# and no loader, so there is more of it than for Linux:
+#
+#   __TEXT       the headers and the code
+#   __DATA       the data, behind it a table with an address for each function of
+#                the system that the program calls, and then what begins as zero
+#   __LINKEDIT   how to fill the table (the loader, dyld, does that), and the
+#                signature
+#
+# The signature is one that names nobody ("ad hoc"), as the system's linker
+# makes them: hashes of all pages of the file, which the kernel compares when it
+# reads them.
+#
+# The addresses are where the program would like to be. The loader moves it as a
+# whole, which is no trouble, because neither code nor data holds an address.
+
+alloc BASE := 0x100000000
+alloc PAGE := 16384
+
+proc u32(out, n) {
+    append(out, n & 255)
+    append(out, n >> 8 & 255)
+    append(out, n >> 16 & 255)
+    append(out, n >> 24 & 255)
+}
+
+proc u64(out, n) {
+    u32(out, n)
+    u32(out, n >> 32)
+}
+
+# The signature has its numbers the other way round.
+proc big32(out, n) {
+    append(out, n >> 24 & 255)
+    append(out, n >> 16 & 255)
+    append(out, n >> 8 & 255)
+    append(out, n & 255)
+}
+
+proc uleb(out, n) {
+    loop n >= 128 {
+        append(out, n & 127 | 128)
+        n := n >> 7
+    }
+    append(out, n)
+}
+
+proc pad(out, size) {
+    alloc more := size - length(out)
+    return more > 0 ? out + bytes_repeat(0, more) : out
+}
+
+proc up(n, to) { return (n + to - 1) // to * to }
+
+# A text with zeros behind it, `size` bytes in all.
+proc text(out, s, size) {
+    alloc bytes := string_bytes(s)
+    for i in 0..size { append(out, i < length(bytes) ? bytes[i] : 0) }
+}
+
+# --- SHA-256 ----------------------------------------------------------------
+
+alloc sha_k := none
+alloc sha_start := none
+
+# The first 32 bits behind the point of the square roots of the first 8 primes
+# and of the cube roots of the first 64, by whole numbers alone.
+proc sha_tables() {
+    alloc primes := []
+    alloc n := 2
+    loop length(primes) < 64 {
+        alloc prime := true
+        for p in primes { if n % p == 0 { prime := false } }
+        if prime { append(primes, n) }
+        n += 1
+    }
+    sha_start := []
+    sha_k := []
+    for i, p in primes {
+        if i < 8 { append(sha_start, sha_root(p, 2)) }
+        append(sha_k, sha_root(p, 3))
+    }
+}
+
+# 32 bits behind the point of the n-th root of p: bit after bit, as long as
+# r ** n stays below p. The powers are lists of digits of 16 bits.
+proc sha_root(p, n) {
+    alloc r := 0
+    alloc bit := 1 << 36
+    loop bit > 0 {
+        alloc try_it := r | bit
+        # try_it is r * 2 ** 32, below 2 ** 37.
+        alloc power := [1]
+        for i in 0..n { power := sha_times(power, try_it) }
+        # Below p * 2 ** (32 * n)? The digits from 2 * n on are the whole part.
+        alloc whole := 0
+        for k in 0..length(power) { if k >= 2 * n { whole := whole | power[k] << 16 * (k - 2 * n) } }
+        if whole < p { r := try_it }
+        bit := bit >> 1
+    }
+    return r & 0xFFFFFFFF
+}
+
+proc sha_times(digits, by) {
+    alloc out := []
+    alloc carry := 0
+    for d in digits {
+        carry += d * by
+        append(out, carry & 65535)
+        carry := carry >> 16
+    }
+    loop carry > 0 {
+        append(out, carry & 65535)
+        carry := carry >> 16
+    }
+    return out
+}
+
+proc turn(x, n) { return (x >> n | x << 32 - n) & 0xFFFFFFFF }
+
+# The hash of data[from:to], put behind `out`.
+proc sha256(out, data, from, to) {
+    if sha_k == none { sha_tables() }
+    alloc size := to - from
+    alloc rest := data[from + (size >> 6 << 6):to]
+    append(rest, 128)
+    loop length(rest) % 64 != 56 { append(rest, 0) }
+    big32(rest, size * 8 >> 32)
+    big32(rest, size * 8)
+    alloc h := sha_start[:]
+    alloc w := list_repeat(0, 64)
+    alloc at := from
+    loop at + 64 <= to {
+        sha_block(h, w, data, at)
+        at += 64
+    }
+    at := 0
+    loop at < length(rest) {
+        sha_block(h, w, rest, at)
+        at += 64
+    }
+    for v in h { big32(out, v) }
+}
+
+proc sha_block(h, w, data, at) {
+    for i in 0..16 {
+        alloc p := at + 4 * i
+        w[i] := data[p] << 24 | data[p + 1] << 16 | data[p + 2] << 8 | data[p + 3]
+    }
+    for i in 16..64 {
+        alloc x := w[i - 15]
+        alloc y := w[i - 2]
+        # x and y twice in a row: a shift then is a turn.
+        alloc xx := x | x << 32
+        alloc yy := y | y << 32
+        w[i] := w[i - 16] + w[i - 7] + ((xx >> 7 ^ xx >> 18) & 0xFFFFFFFF ^ x >> 3) + ((yy >> 17 ^ yy >> 19) & 0xFFFFFFFF ^ y >> 10) & 0xFFFFFFFF
+    }
+    alloc [a, b, c, d, e, f, g, last] := h
+    for i in 0..64 {
+        alloc ee := e | e << 32
+        alloc aa := a | a << 32
+        alloc one := last + ((ee >> 6 ^ ee >> 11 ^ ee >> 25) & 0xFFFFFFFF) + (e & f ^ (e ^ 0xFFFFFFFF) & g) + sha_k[i] + w[i]
+        alloc two := ((aa >> 2 ^ aa >> 13 ^ aa >> 22) & 0xFFFFFFFF) + (a & b ^ a & c ^ b & c)
+        last := g
+        g := f
+        f := e
+        e := d + one & 0xFFFFFFFF
+        d := c
+        c := b
+        b := a
+        a := one + two & 0xFFFFFFFF
+    }
+    for i, v in [a, b, c, d, e, f, g, last] { h[i] := h[i] + v & 0xFFFFFFFF }
+}
+
+# --- the signature ------------------------------------------------------------
+
+alloc HASHED := 4096           # bytes to a hash
+
+proc signature_size(end, name) {
+    return 20 + 88 + length(string_bytes(name)) + 1 + 32 * (up(end, HASHED) // HASHED)
+}
+
+# What belongs behind `out`: a table of contents with one entry, and that is the
+# list of hashes with a head that says of what. `code_end` is where the first
+# segment ends in the file.
+proc signature(out, name, code_end) {
+    alloc end := length(out)
+    alloc pages := up(end, HASHED) // HASHED
+    alloc name_size := length(string_bytes(name)) + 1
+    alloc size := signature_size(end, name)
+    alloc sign := to_bytes([])
+    big32(sign, 0xFADE0CC0)
+    big32(sign, size)
+    big32(sign, 1)
+    big32(sign, 0)
+    big32(sign, 20)
+    big32(sign, 0xFADE0C02)
+    big32(sign, size - 20)
+    big32(sign, 0x20400)
+    big32(sign, 0x20002)               # ad hoc, and made by a linker
+    big32(sign, 88 + name_size)        # where the hashes are,
+    big32(sign, 88)                    # and the name
+    big32(sign, 0)
+    big32(sign, pages)
+    big32(sign, end)
+    append(sign, 32)                   # bytes in a hash
+    append(sign, 2)                    # SHA-256
+    append(sign, 0)
+    append(sign, 12)                   # HASHED, as a power of two
+    for i in 0..4 { big32(sign, 0) }
+    big32(sign, 0)
+    big32(sign, 0)
+    big32(sign, 0)                     # where the first segment is, and its size
+    big32(sign, 0)
+    big32(sign, 0)
+    big32(sign, code_end)
+    big32(sign, 0)
+    big32(sign, 1)                     # it is a program and no library
+    text(sign, name, name_size)
+    for i in 0..pages {
+        alloc from := i * HASHED
+        sha256(sign, out, from, from + HASHED < end ? from + HASHED : end)
+    }
+    return sign
+}
+
+# --- the file -------------------------------------------------------------------
+
+# Room for the header and what follows it, before the code.
+alloc HEADERS := 1024
+
+proc data_at(code_size) { return BASE + up(HEADERS + code_size, PAGE) }
+
+# How the loader fills the table: a program for a machine of its own, whose
+# steps are "from library 1", "a name", "an address goes to segment 2 there" and
+# "do it", which also goes 8 bytes on.
+proc bindings(names, table_at) {
+    alloc out := to_bytes([0x11, 0x51, 0x72])
+    uleb(out, table_at)
+    for name in names {
+        append(out, 0x40)
+        for b in string_bytes("_" + name) { append(out, b) }
+        append(out, 0)
+        append(out, 0x90)
+    }
+    append(out, 0)
+    return pad(out, up(length(out), 8))
+}
+
+proc segment(out, name, at, size, offset, file_size, rights, sections) {
+    u32(out, 0x19)
+    u32(out, 72 + 80 * sections)
+    text(out, name, 16)
+    u64(out, at)
+    u64(out, size)
+    u64(out, offset)
+    u64(out, file_size)
+    u32(out, rights)
+    u32(out, rights)
+    u32(out, sections)
+    u32(out, 0)
+}
+
+proc section(out, name, segment_name, at, size, offset, flags) {
+    text(out, name, 16)
+    text(out, segment_name, 16)
+    u64(out, at)
+    u64(out, size)
+    u32(out, offset)
+    u32(out, 4)                        # aligned to 16
+    u32(out, 0)
+    u32(out, 0)
+    u32(out, flags)
+    u32(out, 0)
+    u32(out, 0)
+    u32(out, 0)
+}
+
+# A load command that holds a text.
+proc with_text(out, kind, numbers, what) {
+    alloc head := 8 + 4 * length(numbers)
+    alloc size := up(head + length(string_bytes(what)) + 1, 8)
+    u32(out, kind)
+    u32(out, size)
+    for n in numbers { u32(out, n) }
+    text(out, what, size - head)
+}
+
+# The whole file. The code is linked for BASE + HEADERS and the data for
+# data_at(), where behind `data` there is room for a table of the functions with
+# these names, 8 bytes each, and then for `zeros` bytes. `entry` is where the
+# program begins in the code; `stack` is how large its stack may become.
+proc image(code, data, names, zeros, entry, stack, name) {
+    alloc data_offset := up(HEADERS + length(code), PAGE)
+    alloc data_size := length(data) + 8 * length(names)
+    alloc data_end := up(data_offset + data_size, PAGE)
+    alloc all_data := up(data_size + zeros, PAGE)
+    alloc links := bindings(names, length(data))
+    # One name in the table of names, because some tools want a table.
+    alloc names_at := data_end + length(links)
+    alloc sign_at := up(names_at + 8, 16)
+    alloc sign_size := signature_size(sign_at, name)
+    alloc links_size := sign_at + sign_size - data_end
+
+    alloc loads := []
+    proc add() {
+        append(loads, to_bytes([]))
+        return loads[length(loads) - 1]
+    }
+    segment(add(), "__PAGEZERO", 0, BASE, 0, 0, 0, 0)
+    alloc c := add()
+    segment(c, "__TEXT", BASE, data_offset, 0, data_offset, 5, 1)
+    section(c, "__text", "__TEXT", BASE + HEADERS, length(code), HEADERS, 0x80000400)
+    c := add()
+    segment(c, "__DATA", BASE + data_offset, all_data, data_offset, data_end - data_offset, 3, 2)
+    section(c, "__data", "__DATA", BASE + data_offset, data_size, data_offset, 0)
+    section(c, "__bss", "__DATA", BASE + data_offset + up(data_size, 16), all_data - up(data_size, 16), 0, 1)
+    segment(add(), "__LINKEDIT", BASE + data_offset + all_data, up(links_size, PAGE), data_end, links_size, 1, 0)
+    # LC_DYLD_INFO_ONLY: nothing moves, and these are the bindings.
+    c := add()
+    for n in [0x80000022, 48, 0, 0, data_end, length(links), 0, 0, 0, 0, 0, 0] { u32(c, n) }
+    c := add()
+    for n in [2, 24, names_at, 0, names_at, 8] { u32(c, n) }
+    c := add()
+    for n in [11, 80] { u32(c, n) }
+    for i in 0..18 { u32(c, 0) }
+    with_text(add(), 14, [12], "/usr/lib/dyld")
+    # A number that is this program's alone, here by what is in it.
+    alloc id := to_bytes([])
+    sha256(id, code, 0, length(code))
+    alloc own := id[0:16]
+    own[6] := own[6] & 15 | 0x50
+    own[8] := own[8] & 63 | 128
+    c := add()
+    for n in [27, 24] { u32(c, n) }
+    for b in own { append(c, b) }
+    # For macOS, from version 11 on.
+    c := add()
+    for n in [50, 24, 1, 11 << 16, 11 << 16, 0] { u32(c, n) }
+    c := add()
+    for n in [0x80000028, 24] { u32(c, n) }
+    u64(c, HEADERS + entry)
+    u64(c, stack)
+    with_text(add(), 12, [24, 2, 0x10000, 0x10000], "/usr/lib/libSystem.B.dylib")
+    c := add()
+    for n in [29, 16, sign_at, sign_size] { u32(c, n) }
+
+    alloc size := 0
+    for load in loads { size += length(load) }
+    alloc out := to_bytes([])
+    # ARM, a program; nothing is left undefined, for dyld, names belong to
+    # libraries, and it can be anywhere.
+    for n in [0xFEEDFACF, 0x100000C, 0, 2, length(loads), size, 0x200085, 0] { u32(out, n) }
+    for load in loads { out := out + load }
+    if length(out) > HEADERS { panic("macho: the headers need more room") }
+    out := pad(out, HEADERS) + code
+    out := pad(out, data_offset) + data
+    out := pad(out, data_end) + links
+    text(out, " ", sign_at - names_at)
+    return out + signature(out, name, data_offset)
+}
