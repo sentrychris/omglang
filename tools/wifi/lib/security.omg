@@ -163,7 +163,8 @@ class Handshake {
         self.on := on
         self.ours := random_bytes(32)
         self.theirs := none
-        self.keys := none               # those of the handshake that is going on
+        self.fresh := none              # keys that have not been proven yet,
+        self.keys := none               # and those that have
         self.last := -1                 # the number of the last message with a good proof
         self.has := none                # the pair key that is in use
         self.done := false
@@ -173,8 +174,9 @@ class Handshake {
         self.kept := {}
     }
 
-    # A message from the access point. Returns none, or why this cannot go on.
-    proc message(b) {
+    # A message from the access point. `locked` says that it came with our pair key. Returns
+    # none, or why this cannot go on.
+    proc message(b, locked) {
         if length(b) < 4 + 95 or b[1] != 3 { return none }
         alloc n := bytes.read_u16_be(b, 2)
         if n < 95 or length(b) < 4 + n { return none }
@@ -185,11 +187,18 @@ class Handshake {
         alloc more := bytes.read_u16_be(b, 4 + 93)
         if 4 + 95 + more > length(b) or about & ACK == 0 { return none }
         if about & PROOF == 0 {
-            if about & PAIR != 0 and not self.done { return self._first(b, number) }
+            if about & PAIR == 0 { return none }
+            if not self.done { return self._first(b, number) }
+            # New keys for the two of us. Nothing in this message proves who has sent it, so it
+            # has to come with the old key.
+            if locked and number > self.last { self._again(b, number) }
             return none
         }
-        if self.keys == none or number <= self.last { return none }
-        if not self._proven(b) { return none }
+        if number <= self.last { return none }
+        if self.fresh != none and self._proven(b, self.fresh) {
+            self.keys := self.fresh
+            self.fresh := none
+        } elif self.keys == none or not self._proven(b, self.keys) { return none }
         self.last := number
         alloc data := b[4 + 95:4 + 95 + more]
         if about & LOCKED != 0 { data := ccmp.unwrap(data, self.keys[16:32]) } elif more > 0 { data := none }
@@ -201,10 +210,17 @@ class Handshake {
     proc _first(b, number) {
         self.wrong += 1
         if self.wrong > 3 { return "the password is wrong" }
-        self.theirs := b[17:49]
-        self.keys := _pair_keys(self.way.how, self.main, _lower(self.us, self.them) + _lower(self.ours, self.theirs))
-        self._answer(PAIR, number, self.ours, self.said)
+        self._second(b, number)
         return none
+    }
+    proc _again(b, number) {
+        if b[17:49] != self.theirs { self.ours := random_bytes(32) }
+        return self._second(b, number)
+    }
+    proc _second(b, number) {
+        self.theirs := b[17:49]
+        self.fresh := _pair_keys(self.way.how, self.main, _lower(self.us, self.them) + _lower(self.ours, self.theirs))
+        return self._answer(PAIR, number, self.ours, self.said, self.fresh)
     }
 
     # 3: it knows the main key as well, and here are the keys for everybody. What it says about
@@ -216,7 +232,7 @@ class Handshake {
         if frames.find(all, frames.E_RSN) != self.heard[0] or frames.find(all, frames.E_RSNX) != self.heard[1] { return "the access point is not the one that it said it was" }
         alloc given := _given(all)
         if given.all == none or (self.way.protect and given.proofs == none) { return "the access point keeps a key back" }
-        self._answer(PAIR | SECURE, number, bytes_repeat(0, 32), to_bytes([]))
+        self._answer(PAIR | SECURE, number, bytes_repeat(0, 32), to_bytes([]), self.keys)
         if self.has != self.keys[32:48] {
             self.has := self.keys[32:48]
             self.on.give_pair(self.has)
@@ -230,7 +246,7 @@ class Handshake {
     # Later: new keys for everybody.
     proc _group(number, data) {
         if not self.done { return none }
-        self._answer(SECURE, number, bytes_repeat(0, 32), to_bytes([]))
+        self._answer(SECURE, number, bytes_repeat(0, 32), to_bytes([]), self.keys)
         self._take(_given(frames.elements(data, 0)), bytes_repeat(0, 8))
         return none
     }
@@ -247,18 +263,20 @@ class Handshake {
         return what == "all" ? self.on.give_all(which, key, number) : self.on.give_proofs(which, key, number)
     }
 
-    proc _proven(b) {
+    proc _proven(b, keys) {
         alloc proof := b[4 + 77:4 + 93]
         for i in 0..16 { b[4 + 77 + i] := 0 }
-        return crypto.constant_time_eq(self._proof(b), proof)
+        alloc good := crypto.constant_time_eq(self._proof(b, keys), proof)
+        bytes_copy(proof, 0, b, 4 + 77, 16)
+        return good
     }
-    proc _proof(b) {
-        alloc k := self.keys[:16]
+    proc _proof(b, keys) {
+        alloc k := keys[:16]
         if self.way.how == PSK { return sha1_with(k, b)[:16] }
         return ccmp.cmac(aes.key(k, 0, 16).there, b)
     }
 
-    proc _answer(about, number, random, data) {
+    proc _answer(about, number, random, data, keys) {
         alloc version := self.way.how == PSK ? 2 : (self.way.how == PSK_NEW ? 3 : 0)
         alloc b := bytes_repeat(0, 4 + 95)
         b[0] := 1
@@ -270,7 +288,7 @@ class Handshake {
         bytes_copy(random, 0, b, 17, 32)
         bytes.write_u16_be(b, 4 + 93, length(data))
         b := b + data
-        bytes_copy(self._proof(b), 0, b, 4 + 77, 16)
+        bytes_copy(self._proof(b, keys), 0, b, 4 + 77, 16)
         return self.on.say(b)
     }
 }
