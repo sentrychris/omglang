@@ -1,12 +1,12 @@
 #!/bin/bash
 # Game Boy (DMG) and Game Boy Color (GBC) emulator test suite (tools/gb/).
 #
-# 1. Builds tests/gb/verify.omg once and runs all 11 hardware subsystem suites
+# 1. Builds tests/gb/verify.omg once and runs all 12 hardware subsystem suites
 #    (SM83 ALU + 4096-case DAA, CB prefix, control flow / EI / HALT / HALT bug /
 #    IRQ priority, Timer, MBC0/1/2/3+RTC/5, saved clocks and rarer
-#    cartridges, DMG PPU, GBC PPU + double speed +
-#    GDMA/HDMA, 4-channel APU, Joypad / Serial / Save States, STAR BOY + PNG),
-#    plus VM vs AOT parity on cpu_alu.
+#    cartridges, DMG PPU, GBC PPU + double speed + GDMA/HDMA, 4-channel APU,
+#    Joypad / Serial / Save States, Super Game Boy, STAR BOY + PNG), plus VM
+#    vs AOT parity on cpu_alu.
 # 2. Builds tools/gb/omggb.omg and tests CLI modes (--info, --demo, --dump-demo,
 #    --dmg, --crc, --screenshot) and live two-process TCP Game Link Cable exchange.
 # 3. Builds tests/gb/verify_ui.omg and verifies OMG Boy's headless Desktop GUI
