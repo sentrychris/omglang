@@ -3004,11 +3004,19 @@ osb_off "and when it has ended, the power button is the kernel's again"
 # A notebook, as far as QEMU can be one: tests/power/qemu.asl.
 osb_start notebook "$OSB_W/notebook.img" -snapshot -M pc -fw_cfg "name=opt/omgos/cmdline,string=console=serial" \
     -serial null -serial null -acpitable file=tests/power/qemu.aml
-osb_wait '^\[TERM\] press lid$' && osb_monitor "device_add e1000,id=lid,addr=4"
+osb_wait '^\[TERM\] press lid$' && osb_monitor "o /b 0x3ef 1" && osb_monitor "device_add e1000,id=lid,addr=4"
+# Long enough for the clocks to stand still.
+osb_wait '^\[OMG-OS\] At rest' && sleep 2
+osb_monitor "o /b 0x3ef 0"
+osb_monitor "device_add e1000,id=lid2,addr=6"
+osb_wait '^\[TERM\] press power$' && osb_wait '^\[OMG-OS\] At rest' 2 && osb_monitor "system_powerdown"
+osb_wait '^\[TERM\] press key$' && osb_wait '^\[OMG-OS\] At rest' 3 && osb_monitor "sendkey a"
 osb_wait '^\[TERM\] press cable$' && osb_monitor "device_add e1000,id=cable,addr=5"
 osb_wait '^\[TERM\] press button$' && osb_monitor "system_powerdown"
+osb_wait '^\[TERM\] press button and empty$' && osb_monitor "system_powerdown"
+osb_wait '^\[OMG-OS\] At rest' 4 && osb_monitor "o /b 0x2ff 1"
 osb_wait '^\[TERM\] power done$'
-assert_eq "its lid, its cable and its battery are known, and it is switched off in time" \
+assert_eq "its lid, its cable and its battery are known, it rests, and it is switched off in time" \
     "$(cat tests/power/onboard.expected)" "$(tr -d '\r' < "$OSB_LOG" | sed -n 's/^\[TERM\] //p' | sed -n '/^at first$/,/^power done$/p')"
 osb_stop
 }
