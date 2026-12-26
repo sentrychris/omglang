@@ -1,0 +1,1 @@
+S=/tmp/os/wifi/sys; cd /tmp/os/wf; bin/omg tools/os/build_system.omg --omg $PWD/bin/omg --list $S/own.toml --add $S/check.toml=etc/services/check.toml --add tests/os-system/desktop.toml=etc/services/desktop.toml --add $S/inside.sh=check/inside.sh --add ${FW:-$S/mt7601u.bin=usr/lib/firmware/mt7601u.bin} --add $S/as=check/as $S/os > $S/build.txt 2>&1 || tail $S/build.txt
