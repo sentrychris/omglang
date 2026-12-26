@@ -475,6 +475,7 @@ oss_keys volumedown volumedown
 oss_check softer "the volume keys of a USB keyboard change the volume"
 oss_check battery "the battery is in the bar"
 oss_check joined "she joins a wireless network, and the bar says so"
+oss_check folder "a folder of another computer opens and closes"
 for ((oss_i = 0; oss_i < OSS_TIMEOUT * 10; oss_i++)); do
     grep -q '^\[OMG-OS\] At rest' "$OSS_LOG" && break
     sleep 0.1
@@ -506,4 +507,9 @@ fi
 oss_quit
 assert_eq "after the service has asked for it" "The power button was pressed: the computer is switched off" \
     "$(oss_file var/log/power.log | tr -d '\r' | sed -n 's/^.*\(The power button\)/\1/p')"
+assert_eq "in the folder of another computer she reads and writes, nobody else looks into it, and then it is gone" "omg-folder: from now on 127.0.0.1 is known by its ED25519 key.
+/net/127.0.0.1-ada
+written Here
+from far
+not for others" "$(oss_file check/folder)"
 assert_contains "and nothing is wrong with the disk" "0 problems" "$(oss_image check "$OSS_W/os.img" 2>&1)"
