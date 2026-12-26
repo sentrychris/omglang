@@ -27,6 +27,8 @@
 #     --console           print what scripts log (console.log) on the terminal
 #     --wait MS           with --screenshot or --dump: how long scripts
 #                         may go on at most, in ms (3000)
+#     --script-limit MS   with --screenshot or --dump: how long one script
+#                         may take (60000)
 #     --dump              load the page, print it as HTML as its scripts
 #                         left it, and leave (alone, or with --screenshot)
 #     --private           remember nothing, and use nothing of earlier runs
@@ -117,6 +119,14 @@ alloc next_uid := 1
 # Scripts.
 alloc scripting := true        # --no-js: pages get no engine
 alloc js_on := false           # the page on show has one
+alloc js_dead := false          # its scripts have been stopped, for they did not end
+alloc js_told := false          # the user knows that one does not end
+alloc js_looked := 0            # when js_watch() last looked at the window
+alloc script_limit := 60_000    # without a window: how many milliseconds one may take
+alloc has_statm := file_exists("/proc/self/statm")
+alloc memory_most := 0          # what scripts may take, see memory_limit()
+alloc memory_before := 0        # what the program had before the page
+alloc waiting := []             # what the user did meanwhile
 alloc in_script := 0           # scripts are running: the page must stay where it is
 alloc tripped := ""            # why the page cannot be shown, which it says once its scripts are done
 alloc in_after := false
@@ -4041,7 +4051,7 @@ proc tick() {
         }
         return true
     }
-    alloc ev := window_poll(win)
+    alloc ev := next_event()
     alloc n := 0
     loop ev != false and running {
         js_settle()
@@ -4052,7 +4062,7 @@ proc tick() {
             return true
         }
         # what comes after the last one is for the next time
-        ev := n < 200 ? window_poll(win) : false
+        ev := n < 200 ? next_event() : false
     }
     if js_on and busy == false and in_script == 0 and in_after == false {
         js_pump()
@@ -4060,6 +4070,10 @@ proc tick() {
     js_settle()
     settle_states()
     save_on()
+    if js_told and not js_dead and in_script == 0 {
+        js_told := false           # it did end
+        set_status("")
+    }
     alloc now := time_ms()
     remember(now)
     if busy or addr_focus or focus != false {
@@ -4083,11 +4097,93 @@ proc tick() {
 
 # May the page be told about what the user does?
 proc js_live() {
-    return js_on and in_script == 0 and busy == false
+    return js_on and not js_dead and in_script == 0 and busy == false
 }
 
 proc js_stopped() {
-    return halt or pending != false or running == false
+    return halt or js_dead or pending != false or running == false
+}
+
+# How much memory this program has, in bytes. 0 where the system has no file that
+# says so (Windows, macOS): there only the limits of the engine hold (room() in
+# js/core.omg).
+proc memory_used() {
+    if not has_statm {
+        return 0
+    }
+    return u.to_int(u.split(read_file("/proc/self/statm"), " ")[1], 0) * 4096
+}
+
+# Scripts may take half of the computer's memory, but no more than 4 GB, and what
+# the program had before them does not count.
+proc memory_limit() {
+    if memory_most == 0 {
+        alloc all := 4_000_000_000
+        for line in u.split(read_file("/proc/meminfo"), "\n") {
+            if u.starts_with(line, "MemTotal:") {
+                all := u.to_int(u.trim(u.replace(line[9:], "kB", "")), 8_000_000) * 512
+            }
+        }
+        memory_most := all < 300_000_000 ? 300_000_000 : all > 4_000_000_000 ? 4_000_000_000 : all
+    }
+    return memory_most + memory_before
+}
+
+# The engine asks from time to time whether a script that has been running for so
+# many milliseconds is to go on. The window only looks here for Escape and for the
+# wish to close it: whatever else the user does waits until the script ends.
+proc js_watch(ran) {
+    if js_dead {
+        return false
+    }
+    if memory_used() > memory_limit() {
+        js_dead := true
+        dom.complain("Stopped the scripts of this page: they take too much memory")
+        set_status("The scripts of this page were stopped, they took too much memory.")
+        dirty := true
+        return false
+    }
+    if win == false {
+        if ran > script_limit {
+            js_dead := true
+            dom.complain("Stopped the scripts of this page: one did not end")
+        }
+        return not js_dead
+    }
+    alloc now := time_ms()
+    if ran < 500 or now - js_looked < 100 {
+        return true
+    }
+    js_looked := now
+    alloc ev := window_poll(win)
+    loop ev != false {
+        append(waiting, ev)
+        if ev[0] == "close" {
+            js_dead := true
+        }
+        ev := window_poll(win)
+    }
+    if ran > 3000 {
+        # an Escape from before that counts too
+        alloc others := [e for e in waiting if e[0] != "key" or e[1] != "escape"]
+        js_dead := js_dead or length(others) < length(waiting)
+        waiting := others
+    }
+    if js_dead {
+        dom.complain("Stopped the scripts of this page: one did not end")
+        set_status("The scripts of this page were stopped. F5 loads it again.")
+        dirty := true
+    } elif ran > 3000 and not js_told {
+        js_told := true
+        set_status("A script of this page does not end. Escape stops it.")
+        redraw()
+    }
+    return not js_dead
+}
+
+# The next thing the user did, those first that a script has kept waiting.
+proc next_event() {
+    return length(waiting) > 0 ? list_pop(waiting, 0) : window_poll(win)
 }
 
 proc js_title() {
@@ -4224,6 +4320,10 @@ proc js_boot(address) {
     alloc how := came
     came := "navigate"
     JS_HOST.came := proc() { return how }
+    JS_HOST.watch := js_watch
+    memory_before := memory_used()
+    js_dead := false
+    js_told := false
     dom.attach(doc, address, base_url, JS_HOST)
     js_on := true
     return js_scripts()
@@ -4258,7 +4358,7 @@ proc js_scripts() {
 # Tell the page about something that happened to one of its nodes.
 # True when no script cancelled it.
 proc js_event(node, name, bubbles, cancelable, props, kind) {
-    if not js_on {
+    if not js_on or js_dead {
         return true
     }
     in_script += 1
@@ -4780,6 +4880,9 @@ proc main() {
             dump := true
         } elif a == "--wait" and i + 1 < length(args) {
             patience := u.to_int(args[i + 1], patience)
+            i += 1
+        } elif a == "--script-limit" and i + 1 < length(args) {
+            script_limit := u.to_int(args[i + 1], script_limit)
             i += 1
         } elif a == "--page-only" {
             page_only := true
