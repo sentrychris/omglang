@@ -14,14 +14,14 @@ emulators of `tools/gb`.
 ## A card that starts the handheld by itself
 
 **State on 2026-12-26:** it runs on a real RG35XXSP with the small Linux kernel:
-screen, buttons, sound and games. It was on for nine minutes without a crash, about
-five of them in Pokemon Emerald, at 1416 MHz and 37 to 45 degrees. A picture took
-4.0 to 5.2 ms of work at normal speed, the longest 9 ms; it may take 16.7 ms. Before
-that it had crashed within seconds, because the memory got too little voltage
-(below).
+screen, buttons, sound and games, seven to nine minutes at a time without a crash,
+at 1416 MHz and 37 to 46 degrees. A picture may take 16.7 ms. At normal speed Pokemon
+Emerald (GBA) took 4.7 to 5.2 ms of work for one, Pokemon Gold (GBC) 2.6 to 3.1, and
+none came late. In the first tries it had crashed within seconds, because the memory
+got too little voltage (below).
 
-Nobody has tried on a real one yet: Game Boy Color games, charging with this card
-in, and a start with a handheld that has the other kind of memory (LPDDR4). These
+Nobody has tried on a real one yet: a game saved from its own menu, charging with this
+card in, and a handheld that has the other kind of memory (LPDDR4) or of screen. These
 were only tried in QEMU with a model of the handheld (`card/qemu`).
 
 What is on it, in the order in which it runs:
@@ -40,7 +40,9 @@ answer is kept in `omgos/screen.txt`.
 
 Each start leaves three files in `omgos/logs`: what the program did and how
 long frames took, the kernel's messages, and the state of the hardware
-(registers, clocks, voltages), which is what OMG OS's own kernel needs to know.
+(registers, clocks, voltages), which is what OMG OS's own kernel needs to know. With a
+file `omgos/measure-linux` on the card, the next start also measures itself once: memory,
+calls of the system, and four games (`omg_bare_measure.h`).
 
 ### Voltages, clocks and charging
 
@@ -88,7 +90,7 @@ which only has a machine code back end for x86-64. `raw-c.omg` is another way
 to build raw mode: it writes C, and a C compiler makes code for 64-bit ARM of
 it. `raw-to-c.omg` is the program for it, `raw_rt.h` has the intrinsics, and
 `tests/run.sh raw-c` runs the programs of `tests/raw` through it on both
-processors. The kernel itself does not run here yet.
+processors. The kernel's part for this processor is not in the repository yet.
 
 | File in `card/` | What it is |
 | --------------- | ---------- |
