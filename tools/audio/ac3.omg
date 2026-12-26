@@ -1,0 +1,1516 @@
+;;;omg
+
+# tools/audio/ac3.omg
+#
+# Plays AC-3 and E-AC-3, the sound of most films in Matroska files (their
+# makers call them Dolby Digital and Dolby Digital Plus).
+#
+#     import "ac3.omg" as ac3
+#     alloc d := ac3.start(first)      # the first packet; false: not such sound
+#     alloc pcm := d.decode(packet)     # whole numbers of 16 bits, left and right in turn
+#     d.reset()                         # after a jump to somewhere else
+#
+# There may be up to five channels around the listener and one for the deep
+# notes. They are mixed for two loudspeakers here, as the maker of the film
+# says it in the packets: the middle to both sides, what is behind to its own
+# side. The deep notes are left out.
+#
+# How it works: a packet holds one or more frames, and a frame one to six
+# blocks of 256 moments. In a block there are for each channel up to 253
+# frequencies: first how loud each is, roughly (a power of two), then the
+# numbers themselves. How many bits each of these has is written nowhere: it
+# follows from how loud everything around it is and what an ear can hear
+# (`share`). What two or more channels have in common in the high pitches is
+# there once only (`couple`). E-AC-3 can also make the highest pitches out of
+# lower ones (`extend`) and pack six blocks that sound alike together (`six`).
+#
+# From ETSI TS 102 366 V1.4.1. Two things of the standard are not done: the
+# more than five channels of some films (they are in further frames, and the
+# first ones hold everything too), and taking away the noise in front of
+# sudden sounds.
+#
+# The arithmetic is + - * / only, so the output is the same on every machine
+# and back end.
+
+import "ac3_tables.omg" as tables
+import "sums.omg" as sums
+import "waves.omg" as waves
+
+# --- bits, the highest first --------------------------------------------------------------------
+
+alloc data := bytes_repeat(0, 4104)       # a frame has 4,096 at most
+alloc pos := 0
+alloc end := 0
+
+# The next n bits, 0 to 25.
+proc bits(n) {
+    alloc o := pos >> 3
+    alloc s := 32 - n - (pos & 7)
+    pos += n
+    if pos > end { raise("ended") }
+    return (data[o] << 24 | data[o + 1] << 16 | data[o + 2] << 8 | data[o + 3]) >> s & ((1 << n) - 1)
+}
+
+proc flag() { return bits(1) == 1 }
+
+proc skip(n) {
+    pos += n
+    if pos > end { raise("ended") }
+    return none
+}
+
+# A number of n bits that is there only if the bit in front of it says so.
+proc maybe(n) { return flag() ? bits(n) : -1 }
+
+# Whether the sum over a frame is right. The two bytes in front are not in it.
+alloc CRC := [0]
+
+proc whole(size) {
+    if length(CRC) == 1 {
+        CRC := []
+        for i in 0..256 {
+            alloc v := i << 8
+            for k in 0..8 { v := v & 0x8000 == 0 ? v << 1 : (v << 1) ^ 0x18005 }
+            append(CRC, v)
+        }
+    }
+    alloc sum := 0
+    for i in 2..size { sum := (sum << 8 & 0xFFFF) ^ CRC[sum >> 8 ^ data[i]] }
+    return sum == 0
+}
+
+# --- the head of a frame -------------------------------------------------------------------------
+
+alloc RATES := [48000, 44100, 32000]
+alloc SPEEDS := [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 576, 640]
+alloc BLOCKS := [1, 2, 3, 6]
+
+# The channels in each of the eight ways: left, middle, right, left, right or
+# all behind; m is a channel for both sides.
+alloc PLACES := ["lr", "m", "lr", "lcr", "lrs", "lcrs", "lrab", "lcrab"]
+
+# How loud the middle and what is behind are on the sides: steps of 1.5 dB from 3
+# dB on. The last is nothing.
+alloc LEVELS := [1.4142135623730951, 1.189207115002721, 1.0, 0.8408964152537145, 0.7071067811865476, 0.5946035575013605, 0.5, 0.0]
+
+class Head {
+    alloc more := false                # E-AC-3?
+    alloc kind := 0                    # there: 0 the main sound, 1 more channels for it, 2 was AC-3 before
+    alloc size := 0                    # in bytes
+    alloc rate := 0
+    alloc ear := 0                     # which of the lists in EAR
+    alloc half := 0                    # 1 for the rates below 32,000, 2 for those below 16,000
+    alloc blocks := 6
+    alloc way := 0                     # which of PLACES
+    alloc deep := false                # a channel for deep notes?
+    alloc first := true                # the main sound, with all of its channels?
+    alloc middle := 5                  # which of LEVELS
+    alloc behind := 6
+}
+
+# What is at `pos`. Raises when it is no frame. The first 6 bytes are enough to
+# know its size; with `all` it goes on to what is behind the head.
+proc head(all) {
+    alloc h := Head()
+    if bits(16) != 0x0B77 { raise("no frame") }
+    # which of the two it is comes only after what differs
+    alloc at := pos
+    skip(24)
+    alloc version := bits(5)
+    pos := at
+    if version > 16 { raise("unknown") }
+    if version > 10 {
+        h.more := true
+        alloc kind := bits(2)
+        alloc number := bits(3)
+        if kind == 3 { raise("unknown") }
+        h.kind := kind
+        h.first := kind != 1 and number == 0
+        h.size := 2 * bits(11) + 2
+        alloc rate := bits(2)
+        if rate == 3 {
+            rate := bits(2)
+            if rate == 3 { raise("unknown") }
+            h.half := 1
+        } else {
+            h.blocks := BLOCKS[bits(2)]
+        }
+        h.ear := rate
+        h.rate := RATES[rate] >> h.half
+        h.way := bits(3)
+        h.deep := flag()
+        skip(5)
+        if all { more_head(h) }
+        return h
+    }
+    skip(16)
+    alloc rate := bits(2)
+    alloc speed := bits(6)
+    if rate == 3 or speed > 37 { raise("unknown") }
+    alloc kilo := SPEEDS[speed >> 1]
+    # so many times two bytes; at 44,100 it does not come out even
+    h.size := 2 * (rate == 0 ? 2 * kilo : rate == 2 ? 3 * kilo : kilo * 96000 // 44100 + (speed & 1))
+    h.half := version > 8 ? version - 8 : 0
+    h.ear := rate
+    h.rate := RATES[rate] >> h.half
+    skip(8)
+    h.way := bits(3)
+    alloc middle := h.way & 1 == 1 and h.way > 1 ? bits(2) : 3
+    alloc behind := h.way & 4 == 4 ? bits(2) : 3
+    if h.way == 2 { skip(2) }
+    h.deep := flag()
+    if not all { return h }
+    h.middle := [4, 5, 6, 5][middle]
+    h.behind := [4, 6, 7, 6][behind]
+    for i in 0..(h.way == 0 ? 2 : 1) {
+        skip(5)
+        maybe(8)
+        maybe(8)
+        maybe(7)
+    }
+    skip(2)
+    if version == 6 {
+        # newer: finer steps in place of the time
+        if flag() {
+            skip(8)
+            h.middle := bits(3)
+            h.behind := bits(3)
+            if h.behind < 3 { h.behind := 3 }
+        }
+        maybe(14)
+    } else {
+        maybe(14)
+        maybe(14)
+    }
+    if flag() { skip(8 * bits(6) + 8) }
+    return h
+}
+
+proc more_head(h) {
+    alloc kind := h.kind
+    alloc way := h.way
+    alloc twice := way == 0 ? 2 : 1
+    for i in 0..twice {
+        skip(5)
+        maybe(8)
+    }
+    if kind == 1 { maybe(16) }
+    if flag() {
+        # how it is to be mixed
+        if way > 2 { skip(2) }
+        if way & 1 == 1 and way > 2 {
+            skip(3)
+            h.middle := bits(3)
+        }
+        if way & 4 == 4 {
+            skip(3)
+            h.behind := bits(3)
+            if h.behind < 3 { h.behind := 3 }
+        }
+        if h.deep { maybe(5) }
+        if kind == 0 {
+            # all this is for a second voice that explains the film
+            for i in 0..twice + 1 { maybe(6) }
+            alloc what := bits(2)
+            if what == 1 {
+                skip(5)
+            } elif what == 2 {
+                skip(12)
+            } elif what == 3 {
+                skip(8 * bits(5) + 16)
+            }
+            if way < 2 {
+                for i in 0..twice { maybe(14) }
+            }
+            if flag() {
+                if h.blocks == 1 {
+                    skip(5)
+                } else {
+                    for i in 0..h.blocks { maybe(5) }
+                }
+            }
+        }
+    }
+    if flag() {
+        skip(5)
+        if way == 2 { skip(4) }
+        if way > 5 { skip(2) }
+        for i in 0..twice { maybe(8) }
+        if h.half == 0 { skip(1) }
+    }
+    if kind == 0 and h.blocks != 6 { skip(1) }
+    if kind == 2 {
+        if h.blocks == 6 or flag() { skip(6) }
+    }
+    if flag() { skip(8 * bits(6) + 8) }
+    return none
+}
+
+# --- how many bits for each number ----------------------------------------------------------------
+
+# 50 bands: where each begins, and in which each frequency is.
+alloc EDGE := []
+alloc BAND := []
+
+# Which kind of number for how far a pitch is above what is heard: the kinds of the
+# short blocks, and those of six together.
+alloc KINDS := tables.often(0, 1, [1, 5, 2, 3, 2, 2, 4, 4, 4, 4, 4, 4, 4, 4, 8, 9])
+alloc KINDS6 := tables.often(0, 1, [1, 1, 1, 1, 1, 1, 1, 1, 4, 3, 4, 4, 4, 4, 4, 4, 4, 4, 8, 9])
+
+alloc SLOW := [15, 17, 19, 21]
+alloc FAST := [63, 83, 103, 123]
+alloc SLOW_GAIN := [0x540, 0x4D8, 0x478, 0x410]
+alloc KNEE := [0, 0x700, 0x900, 0xB00]
+alloc FLOOR := [0x2F0, 0x2B0, 0x270, 0x230, 0x1F0, 0x170, 0xF0, -2048]
+
+# What a loud low band does to those beside it.
+proc low(a, here, next, band) {
+    if band < 20 {
+        if here + 256 == next { return band < 7 ? 384 : 320 }
+        if here > next { return a > 64 ? a - 64 : 0 }
+        return a
+    }
+    return a > 128 ? a - 128 : 0
+}
+
+# --- the numbers ----------------------------------------------------------------------------------
+
+alloc SCALE := [1.0]                    # 2 to the power -i
+alloc THREES := []                      # what the groups stand for: 3 numbers of 3 steps,
+alloc FIVES := []                       # 3 of 5 steps
+alloc ELEVENS := []                     # and 2 of 11 steps
+alloc SEVENS := []
+alloc FIFTEENS := []
+alloc SIZES := [0, 0, 0, 0, 0, 0, 5, 6, 7, 8, 9, 10, 11, 12, 14, 16]
+alloc UNITS := []
+
+# How many are left of a group, and where the next is.
+alloc left3 := 0
+alloc left5 := 0
+alloc left11 := 0
+alloc at3 := 0
+alloc at5 := 0
+alloc at11 := 0
+
+# Noise takes the place of what is too quiet to have bits. It begins with the
+# sum of the frame, so that a frame always sounds the same.
+alloc seed := 0
+alloc NOISE := 0.7071067811865476 / 32768.0
+
+proc ready() {
+    if length(EDGE) > 0 { return none }
+    for i in 0..29 { append(EDGE, i) }
+    for step in [[7, 3], [6, 6], [4, 12], [5, 24]] {
+        for i in 0..step[0] { append(EDGE, EDGE[length(EDGE) - 1] + step[1]) }
+    }
+    for i in 0..50 {
+        for k in EDGE[i]..EDGE[i + 1] { append(BAND, i) }
+    }
+    for i in 0..80 { append(SCALE, SCALE[i] * 0.5) }
+    for i in 0..32 {
+        for v in [i // 9, i % 9 // 3, i % 3] { append(THREES, (2 * v - 2) / 3.0) }
+    }
+    for i in 0..128 {
+        for v in [i // 25, i % 25 // 5, i % 5] { append(FIVES, (2 * v - 4) / 5.0) }
+        for v in [i // 11, i % 11] { append(ELEVENS, (2 * v - 10) / 11.0) }
+    }
+    for i in 0..8 { append(SEVENS, (2 * i - 6) / 7.0) }
+    for i in 0..16 { append(FIFTEENS, (2 * i - 14) / 15.0) }
+    for n in SIZES { append(UNITS, n == 0 ? 0.0 : SCALE[n - 1]) }
+    return none
+}
+
+# Read the numbers of one channel. `noise` is 0.0 for silence in place of those
+# without bits.
+proc read(kinds, loud, x, from, to, noise) {
+    alloc p := pos
+    alloc s := seed
+    for i in from..to {
+        alloc k := kinds[i]
+        alloc v := 0.0
+        alloc o := p >> 3
+        if k > 5 {
+            alloc n := SIZES[k]
+            # the shift to the right keeps the sign
+            v := ((data[o] << 24 | data[o + 1] << 16 | data[o + 2] << 8 | data[o + 3]) << 32 + (p & 7) >> 64 - n) * UNITS[k]
+            p += n
+        } elif k == 0 {
+            if noise != 0.0 {
+                s := s * 1103515245 + 12345 & 0x7FFFFFFF
+                v := ((s >> 14) - 65536) * 0.5 * noise
+            }
+        } elif k == 1 {
+            if left3 == 0 {
+                at3 := 3 * ((data[o] << 8 | data[o + 1]) >> 11 - (p & 7) & 31)
+                left3 := 3
+                p += 5
+            }
+            v := THREES[at3]
+            at3 += 1
+            left3 -= 1
+        } elif k == 2 {
+            if left5 == 0 {
+                at5 := 3 * ((data[o] << 8 | data[o + 1]) >> 9 - (p & 7) & 127)
+                left5 := 3
+                p += 7
+            }
+            v := FIVES[at5]
+            at5 += 1
+            left5 -= 1
+        } elif k == 3 {
+            v := SEVENS[(data[o] << 8 | data[o + 1]) >> 13 - (p & 7) & 7]
+            p += 3
+        } elif k == 4 {
+            if left11 == 0 {
+                at11 := 2 * ((data[o] << 8 | data[o + 1]) >> 9 - (p & 7) & 127)
+                left11 := 2
+                p += 7
+            }
+            v := ELEVENS[at11]
+            at11 += 1
+            left11 -= 1
+        } else {
+            v := FIFTEENS[(data[o] << 8 | data[o + 1]) >> 12 - (p & 7) & 15]
+            p += 4
+        }
+        x[i] := v * SCALE[loud[i]]
+        # a broken frame must not run away
+        if p > end { raise("ended") }
+    }
+    pos := p
+    seed := s
+    return none
+}
+
+# --- the decoder ------------------------------------------------------------------------------------
+
+# In the lists for each channel the first five are around the listener.
+alloc DEEP := 5
+alloc SHARED := 6                       # what several channels have in common
+
+# New numbers for how loud everything is come for each frequency, for two or for four
+# together: 1, 2, 3. 0: those of the block before. E-AC-3 has a number for what
+# happens in six blocks.
+alloc SIX_WAYS := ["100000", "100003", "100020", "100033", "200200", "200203", "200320", "200333", "201000", "202003", "202020",
+    "202033", "203200", "203203", "203320", "203333", "310000", "310003", "320020", "320033", "320200", "320203", "320320", "320333",
+    "331000", "332003", "332020", "332033", "333200", "333203", "333320", "333333"]
+
+# Where a band goes on in the next one, if a frame does not say it.
+alloc JOINED := "000000001011011111"
+alloc JOINED_FINE := "0000000001010101110111"
+alloc JOINED_TOP := "00000000101010101"
+
+# Where the parts begin that the finer way to share is made of.
+alloc FINE := [13, 19, 25, 31, 37, 49, 61, 73, 85, 97, 109, 121, 133, 145, 157, 169, 181, 193, 205, 217, 229, 241, 253]
+alloc FINE_LOUD := [32, 27, 23, 19, 16]
+
+proc ones(s) { return [c - 48 for c in to_bytes(s)] }
+
+class Coder {
+    alloc channels := 2
+    alloc wrong := 0
+
+    proc init(h) {
+        self.rate := h.rate
+        self.x := [list_repeat(0.0, 256) for i in 0..7]
+        self.loud := [list_repeat(0, 256) for i in 0..7]
+        self.kinds := [list_repeat(0, 256) for i in 0..7]
+        self.from := list_repeat(0, 7)
+        self.to := list_repeat(0, 7)
+        self.six := [false for i in 0..7]       # six blocks together: lists of numbers
+        self.long := waves.plan(256, 1.0)
+        self.short := waves.plan(128, 1.0)
+        self.window := rise()
+        self.sums := [list_repeat(0.0, 256) for i in 0..4]
+        self.wave := list_repeat(0.0, 256)
+        self.pair := [list_repeat(0.0, 128) for i in 0..2]
+        self.late := [list_repeat(0.0, 256) for i in 0..2]
+        self.sound := false                    # did a frame have the right sum before?
+        self.h := h
+    }
+
+    proc reset() {
+        for list in self.late {
+            for i in 0..256 { list[i] := 0.0 }
+        }
+        return none
+    }
+
+    # The sound of a packet: numbers of 16 bits, left and right in turn.
+    proc decode(b) {
+        alloc out := []
+        alloc at := 0
+        alloc size := length(b)
+        loop at + 8 <= size {
+            alloc h := false
+            alloc many := size - at < 4096 ? size - at : 4096
+            bytes_copy(b, at, data, 0, many)
+            for i in many..many + 8 { data[i] := 0 }
+            pos := 0
+            end := 8 * many
+            try { h := head(false) } except e { break }
+            if h.size > many or h.size < 8 { break }
+            for i in h.size..h.size + 8 { data[i] := 0 }
+            at += h.size
+            if h.first { out := self.frame(h, out) }
+        }
+        # nothing in it could be read: as long as most packets are
+        if length(out) == 0 { self.silence(6, out) }
+        return out
+    }
+
+    proc silence(blocks, out) {
+        for i in 0..blocks { self.play(false, out) }
+        return none
+    }
+
+    proc frame(h, out) {
+        alloc right := whole(h.size)
+        # some programs write no sums. They count from the first right one on.
+        if right { self.sound := true }
+        alloc done := 0
+        if (right or not self.sound) and h.rate == self.rate {
+            pos := 0
+            end := 8 * h.size
+            try {
+                h := head(true)
+                self.begin(h)
+                for i in 0..h.blocks {
+                    self.block(h, i, out)
+                    done += 1
+                }
+            } except e {
+                if str_find(f"{e}", "ended") < 0 and str_find(f"{e}", "broken") < 0 and str_find(f"{e}", "unknown") < 0 { raise(f"{e}") }
+                self.wrong += 1
+            }
+        } else {
+            self.wrong += 1
+        }
+        if done < h.blocks { self.silence(h.blocks - done, out) }
+        return out
+    }
+
+    # Before the first block of a frame.
+    proc begin(h) {
+        self.h := h
+        seed := data[2] << 24 ^ data[3] << 16 ^ data[h.size - 2] << 8 ^ data[h.size - 1]
+        alloc n := length(PLACES[h.way])
+        self.count := n
+        self.share_out(h)
+        self.gains := [1.0, 1.0]
+        self.common := false               # is something shared?
+        self.fine := false                 # ... in the finer way?
+        self.shares := list_repeat(false, n)
+        self.parts := [list_repeat(0.0, 22) for i in 0..n]
+        self.have := list_repeat(false, n)      # were the parts of a channel there?
+        self.begins := 0                   # the first piece that is shared
+        self.ends := 0                     # behind the last
+        self.joined := ones(JOINED)
+        self.joined_fine := ones(JOINED_FINE)
+        self.turned := list_repeat(0, 22)
+        self.may_turn := false
+        self.leaks := false
+        self.mixed := list_repeat(false, 4)    # left and right as sum and difference
+        self.model := false
+        self.coarse := 0
+        self.fines := list_repeat(0, 7)
+        self.near := list_repeat(4, 7)
+        self.changes := list_repeat(false, 7)      # what the calculation is wrong by
+        self.changed := list_repeat(false, 7)      # ... if it is used now
+        self.fresh := list_repeat(true, 7)
+        self.known := list_repeat(false, 7)
+        self.six := list_repeat(false, 7)
+        self.top := false                  # are the highest pitches made of lower ones?
+        self.tops := list_repeat(false, n)
+        self.joined_top := ones(JOINED_TOP)
+        self.top_have := list_repeat(false, n)
+        self.top_parts := list_repeat(false, n)
+        self.softer := list_repeat(-1, n)
+        self.top_from := 0
+        self.top_to := 0
+        self.top_copy := 0
+        self.top_code := 0
+        self.top_bands := []
+        for c in 0..7 { self.to[c] := c == DEEP ? 7 : 0 }
+        if h.more { self.plan(h) }
+        return none
+    }
+
+    # How much of each channel goes to the left and to the right.
+    proc share_out(h) {
+        self.left := []
+        self.right := []
+        alloc places := PLACES[h.way]
+        for place in places {
+            alloc l := 1.0
+            alloc r := 1.0
+            if place == "l" {
+                r := 0.0
+            } elif place == "r" {
+                l := 0.0
+            } elif place == "c" {
+                l := LEVELS[h.middle]
+                r := l
+            } elif place == "s" {
+                l := LEVELS[h.behind] * LEVELS[4]
+                r := l
+            } elif place == "a" {
+                l := LEVELS[h.behind]
+                r := 0.0
+            } elif place == "b" {
+                l := 0.0
+                r := LEVELS[h.behind]
+            }
+            append(self.left, l)
+            append(self.right, r)
+        }
+        # both sides together never get louder than one channel can be
+        alloc sum := 0.0
+        for v in self.left { sum += v }
+        for c in 0..length(places) {
+            self.left[c] := self.left[c] / sum
+            self.right[c] := self.right[c] / sum
+        }
+        return none
+    }
+
+    # E-AC-3 says in front of the blocks what happens in them.
+    proc plan(h) {
+        alloc n := self.count
+        alloc blocks := h.blocks
+        alloc each := blocks != 6 or flag()
+        alloc together := blocks == 6 and flag()
+        self.offsets := bits(2)
+        if self.offsets == 3 { raise("broken") }
+        alloc sudden := flag()
+        self.has_short := flag()
+        self.has_noise := flag()
+        self.has_model := flag()
+        self.has_near := flag()
+        self.has_changes := flag()
+        self.has_skip := flag()
+        alloc soft := flag()
+        self.news := list_repeat(false, blocks)      # is there anything new about sharing?
+        self.shared := list_repeat(false, blocks)
+        alloc many := 0
+        if h.way > 1 {
+            for b in 0..blocks {
+                self.news[b] := b == 0 or flag()
+                self.shared[b] := self.news[b] ? flag() : self.shared[b - 1]
+                if self.shared[b] { many += 1 }
+            }
+        }
+        self.ways := [list_repeat(0, blocks) for c in 0..7]
+        if each {
+            for b in 0..blocks {
+                if self.shared[b] { self.ways[SHARED][b] := bits(2) }
+                for c in 0..n { self.ways[c][b] := bits(2) }
+            }
+        } else {
+            if many > 0 { self.ways[SHARED] := ones(SIX_WAYS[bits(5)]) }
+            for c in 0..n { self.ways[c] := ones(SIX_WAYS[bits(5)]) }
+        }
+        if h.deep {
+            for b in 0..blocks { self.ways[DEEP][b] := bits(1) }
+        }
+        # for a program that makes AC-3 of this
+        if h.kind == 0 and (blocks == 6 or flag()) { skip(5 * n) }
+        if together {
+            for c in [SHARED, 0, 1, 2, 3, 4, DEEP] {
+                if c < n or c == DEEP and h.deep or c == SHARED and many == 6 {
+                    alloc times := 0
+                    for b in 0..6 {
+                        if self.ways[c][b] != 0 or c == SHARED and self.news[b] { times += 1 }
+                    }
+                    if times == 1 and flag() { self.six[c] := true }
+                }
+            }
+        }
+        if self.offsets == 0 {
+            self.coarse := bits(6)
+            self.fines := list_repeat(bits(4), 7)
+        }
+        if sudden {
+            for c in 0..n {
+                if flag() { skip(18) }
+            }
+        }
+        if soft {
+            for c in 0..n { self.softer[c] := maybe(5) }
+        }
+        if blocks != 1 and flag() {
+            alloc wide := 0
+            loop 1 << wide < h.size // 2 { wide += 1 }
+            skip((blocks - 1) * (4 + wide))
+        }
+        return none
+    }
+
+    # One block of 256 moments.
+    proc block(h, b, out) {
+        alloc n := self.count
+        alloc more := h.more
+        alloc short := list_repeat(false, n)
+        alloc noise := list_repeat(true, n)
+        if not more or self.has_short {
+            for c in 0..n { short[c] := flag() }
+        }
+        if not more or self.has_noise {
+            for c in 0..n { noise[c] := flag() }
+        }
+        # softer or louder, so that a film can be understood at a low volume
+        for i in 0..(h.way == 0 ? 2 : 1) {
+            alloc v := maybe(8)
+            if v >= 0 { self.gains[i] := gain(v) }
+        }
+        if more and (b == 0 or flag()) { self.new_top(h) }
+        if more and self.top { self.new_top_parts() }
+        alloc news := more ? self.news[b] : flag()
+        if news {
+            self.new_sharing(h, more ? self.shared[b] : flag())
+        } elif b == 0 and not more {
+            raise("broken")
+        }
+        if self.common { self.new_parts(h, b) }
+        if h.way == 2 {
+            if more and b == 0 or flag() {
+                alloc there := self.mixed_bands()
+                for i in 0..4 { self.mixed[i] := i < there and flag() }
+            } elif b == 0 {
+                raise("broken")
+            }
+        }
+        self.new_loudness(h, b)
+        self.new_model(h, b)
+        # nothing of use
+        if (not more or self.has_skip) and flag() { skip(8 * bits(9)) }
+        self.numbers(h, b, noise)
+        if h.way == 2 { self.apart() }
+        for c in 0..n {
+            if self.top and self.tops[c] { self.extend(c) }
+        }
+        self.mix(h, short)
+        self.play(true, out)
+        return none
+    }
+
+    # --- the highest pitches ---
+
+    proc new_top(h) {
+        alloc n := self.count
+        self.top := flag()
+        if not self.top {
+            for c in 0..n {
+                self.tops[c] := false
+                self.top_have[c] := false
+            }
+            return none
+        }
+        for c in 0..n { self.tops[c] := h.way == 1 or flag() }
+        alloc copy := bits(2)
+        alloc code := bits(3)
+        alloc from := code < 6 ? code + 2 : 2 * code - 3
+        alloc to := bits(3)
+        to := to < 3 ? to + 5 : 2 * to + 3
+        if from >= to or copy >= from { raise("broken") }
+        if flag() {
+            for i in from + 1..to { self.joined_top[i] := bits(1) }
+        }
+        self.top_code := code
+        self.top_from := 25 + 12 * from
+        self.top_to := 25 + 12 * to
+        self.top_copy := 25 + 12 * copy
+        self.top_bands := [12]
+        for i in from + 1..to {
+            alloc last := length(self.top_bands) - 1
+            if self.joined_top[i] == 1 {
+                self.top_bands[last] := self.top_bands[last] + 12
+            } else {
+                append(self.top_bands, 12)
+            }
+        }
+        return none
+    }
+
+    proc new_top_parts() {
+        for c in 0..self.count {
+            if not self.tops[c] {
+                self.top_have[c] := false
+                continue
+            }
+            if self.top_have[c] and not flag() { continue }
+            self.top_have[c] := true
+            alloc blend := bits(5) / 32.0
+            alloc main := 3 * bits(2)
+            alloc parts := []
+            alloc at := self.top_from
+            for size in self.top_bands {
+                alloc power := bits(4)
+                alloc v := bits(2)
+                v := (power == 15 ? 2 * v : v + 4) * 4.0 * SCALE[power + main]
+                alloc rough := (at + 0.5 * size) / self.top_to - blend
+                rough := rough < 0.0 ? 0.0 : rough > 1.0 ? 1.0 : rough
+                # of the lower pitches, and of noise
+                append(parts, [size, v * sums.root(1.0 - rough), v * sums.root(3.0 * rough)])
+                at += size
+            }
+            self.top_parts[c] := parts
+        }
+        return none
+    }
+
+    # Make the highest pitches of a channel out of lower ones and noise, as loud
+    # as they were.
+    proc extend(c) {
+        alloc x := self.x[c]
+        alloc first := self.top_copy
+        alloc from := self.top_from
+        alloc copy := first
+        alloc at := from
+        alloc parts := self.top_parts[c]
+        if length(parts) != length(self.top_bands) { raise("broken") }
+        alloc soft := self.softer[c]
+        alloc power := []
+        alloc edges := [from]
+        for part in parts {
+            alloc size := part[0]
+            if copy + size > from {
+                copy := first
+                if at > from { append(edges, at) }
+            }
+            alloc sum := 0.0
+            for i in at..at + size {
+                if copy == from { copy := first }
+                alloc v := x[copy]
+                x[i] := v
+                sum += v * v
+                copy += 1
+            }
+            append(power, sums.root(sum / size))
+            at += size
+        }
+        if soft >= 0 {
+            # no sharp edge where they meet
+            alloc step := sums.power(-0.046209812037329684 * (soft + 1))
+            for e in edges {
+                for i in 0..5 {
+                    alloc k := i < 3 ? i + 1 : 5 - i
+                    alloc v := x[e - 2 + i]
+                    for turn in 0..k { v *= step }
+                    x[e - 2 + i] := v
+                }
+            }
+        }
+        at := from
+        alloc s := seed
+        for i, part in parts {
+            alloc same := part[1]
+            alloc rough := part[2] * power[i] / 65536.0
+            for k in at..at + part[0] {
+                s := s * 1103515245 + 12345 & 0x7FFFFFFF
+                x[k] := x[k] * same + ((s >> 14) - 65536) * rough
+            }
+            at += part[0]
+        }
+        seed := s
+        return none
+    }
+
+    # --- what channels have in common ---
+
+    proc new_sharing(h, common) {
+        alloc n := self.count
+        alloc before := self.common
+        self.common := common
+        self.fine := false
+        for c in 0..7 { self.fresh[c] := true }
+        if not common {
+            for c in 0..n {
+                self.shares[c] := false
+                self.have[c] := false
+            }
+            self.leaks := false
+            self.may_turn := false
+            return none
+        }
+        if h.way < 2 { raise("broken") }
+        if not before {
+            self.leaks := false
+            self.known[SHARED] := false
+        }
+        if h.more { self.fine := flag() }
+        if h.more and h.way == 2 {
+            self.shares := [true, true]
+        } else {
+            for c in 0..n { self.shares[c] := flag() }
+        }
+        alloc from := 0
+        alloc to := 0
+        if self.fine {
+            from := bits(4)
+            self.code := from
+            from := from < 3 ? 2 * from : from < 13 ? from + 2 : 2 * from - 10
+            to := not self.top ? bits(4) + 7 : self.top_code < 6 ? self.top_code + 5 : 2 * self.top_code
+            if from >= to { raise("broken") }
+            if flag() {
+                for i in (from + 1 > 9 ? from + 1 : 9)..to { self.joined_fine[i] := bits(1) }
+            }
+            self.from[SHARED] := FINE[from]
+            self.to[SHARED] := FINE[to]
+        } else {
+            if h.way == 2 { self.may_turn := flag() }
+            from := bits(4)
+            self.code := from
+            to := (not self.top ? bits(4) : self.top_code < 6 ? self.top_code - 2 : 2 * self.top_code - 7) + 3
+            if from >= to { raise("broken") }
+            if not h.more or flag() {
+                for i in from + 1..to { self.joined[i] := bits(1) }
+            }
+            self.from[SHARED] := 37 + 12 * from
+            self.to[SHARED] := 37 + 12 * to
+        }
+        self.begins := from
+        self.ends := to
+        return none
+    }
+
+    # How much of what is shared each channel gets, for each piece.
+    proc new_parts(h, b) {
+        alloc more := h.more
+        alloc any := false
+        alloc joined := self.fine ? self.joined_fine : self.joined
+        alloc before := false                  # was there a channel in front of this one?
+        if self.fine { skip(1) }
+        alloc bands := 0
+        for i in self.begins..self.ends {
+            if i == self.begins or joined[i] == 0 { bands += 1 }
+        }
+        for c in 0..self.count {
+            if not self.shares[c] {
+                self.have[c] := false
+                continue
+            }
+            alloc new := more and not self.have[c]
+            alloc sent := new or flag()
+            if not sent and not self.have[c] { raise("broken") }
+            alloc parts := self.parts[c]
+            alloc v := 0.0
+            if self.fine {
+                alloc rest := before and (new or flag())
+                if sent {
+                    for i in self.begins..self.ends {
+                        # the finer pieces at the bottom are never joined
+                        if i == self.begins or i < 9 or joined[i] == 0 {
+                            alloc k := bits(5)
+                            v := k == 31 ? 0.0 : k == 0 ? 1.0 : FINE_LOUD[(k - 1) % 4 + 1] / 32.0 * SCALE[(k - 1) // 4]
+                        }
+                        parts[i] := v
+                    }
+                }
+                if rest { skip(9 * (bands - 1)) }
+                if before { skip(1) }
+            } elif sent {
+                any := true
+                alloc main := 3 * bits(2)
+                for i in self.begins..self.ends {
+                    if i == self.begins or joined[i] == 0 {
+                        alloc power := bits(4)
+                        v := bits(4)
+                        v := (power == 15 ? 2 * v : v + 16) * 0.25 * SCALE[power + main]
+                    }
+                    parts[i] := v
+                }
+            }
+            self.have[c] := true
+            before := true
+        }
+        if any and h.way == 2 and not self.fine {
+            alloc v := 0
+            for i in self.begins..self.ends {
+                if self.may_turn and (i == self.begins or joined[i] == 0) { v := bits(1) }
+                self.turned[i] := v
+            }
+        }
+        return none
+    }
+
+    proc couple(noise) {
+        alloc from := self.from[SHARED]
+        alloc to := self.to[SHARED]
+        alloc kinds := self.kinds[SHARED]
+        alloc loud := self.loud[SHARED]
+        alloc y := self.x[SHARED]
+        for c in 0..self.count {
+            if not self.shares[c] { continue }
+            alloc x := self.x[c]
+            alloc parts := self.parts[c]
+            alloc rough := noise[c] ? NOISE * 0.5 : 0.0
+            alloc s := seed
+            for piece in self.begins..self.ends {
+                alloc v := parts[piece]
+                alloc at := self.fine ? FINE[piece] : 37 + 12 * piece
+                alloc stop := self.fine ? FINE[piece + 1] : at + 12
+                if c == 1 and self.may_turn and self.turned[piece] == 1 { v := 0.0 - v }
+                for i in at..stop {
+                    if kinds[i] == 0 {
+                        # each channel has noise of its own
+                        s := s * 1103515245 + 12345 & 0x7FFFFFFF
+                        x[i] := ((s >> 14) - 65536) * rough * v * SCALE[loud[i]]
+                    } else {
+                        x[i] := y[i] * v
+                    }
+                }
+            }
+            seed := s
+        }
+        return none
+    }
+
+    # --- left and right as sum and difference ---
+
+    proc mixed_bands() {
+        if self.common {
+            if self.fine { return self.code < 3 ? self.code : self.code < 5 ? 3 : 4 }
+            return self.code == 0 ? 2 : self.code < 3 ? 3 : 4
+        }
+        return self.top and self.top_code < 2 ? 3 : 4
+    }
+
+    proc apart() {
+        alloc stop := self.to[0] < self.to[1] ? self.to[0] : self.to[1]
+        alloc edges := [13, 25, 37, 61, 253]
+        alloc x := self.x[0]
+        alloc y := self.x[1]
+        for i in 0..self.mixed_bands() {
+            if self.mixed[i] {
+                for k in edges[i]..(edges[i + 1] < stop ? edges[i + 1] : stop) {
+                    alloc a := x[k]
+                    alloc b := y[k]
+                    x[k] := a + b
+                    y[k] := a - b
+                }
+            }
+        }
+        return none
+    }
+
+    # --- how loud everything is ---
+
+    proc new_loudness(h, b) {
+        alloc n := self.count
+        alloc ways := list_repeat(0, 7)
+        if h.more {
+            for c in 0..7 { ways[c] := self.ways[c][b] }
+        } else {
+            if self.common { ways[SHARED] := bits(2) }
+            for c in 0..n { ways[c] := bits(2) }
+            if h.deep { ways[DEEP] := bits(1) }
+        }
+        for c in 0..n {
+            if ways[c] == 0 {
+                if not self.known[c] { raise("broken") }
+                continue
+            }
+            if self.shares[c] {
+                self.to[c] := self.from[SHARED]
+            } elif self.top and self.tops[c] {
+                self.to[c] := self.top_from
+            } else {
+                alloc code := bits(6)
+                if code > 60 { raise("broken") }
+                self.to[c] := 73 + 3 * code
+            }
+        }
+        if self.common {
+            if ways[SHARED] != 0 {
+                alloc start := 2 * bits(4)
+                alloc size := 3 << (ways[SHARED] - 1)
+                alloc from := self.from[SHARED]
+                self.read_loudness(SHARED, start, ways[SHARED], (self.to[SHARED] - from) // size, from)
+            } elif not self.known[SHARED] {
+                raise("broken")
+            }
+        }
+        for c in 0..n {
+            if ways[c] != 0 {
+                alloc start := bits(4)
+                alloc size := 3 << (ways[c] - 1)
+                self.loud[c][0] := start
+                self.read_loudness(c, start, ways[c], (self.to[c] - 4 + size) // size, 1)
+                skip(2)
+            }
+        }
+        if h.deep {
+            if ways[DEEP] != 0 {
+                alloc start := bits(4)
+                self.loud[DEEP][0] := start
+                self.read_loudness(DEEP, start, 1, 2, 1)
+            } elif not self.known[DEEP] {
+                raise("broken")
+            }
+        }
+        return none
+    }
+
+    # Each is told from the one before it: five steps, three of them in 7 bits.
+    proc read_loudness(c, v, way, groups, at) {
+        alloc list := self.loud[c]
+        alloc wide := 1 << (way - 1)
+        if at + 3 * wide * groups > 256 { raise("broken") }
+        for i in 0..groups {
+            alloc three := bits(7)
+            if three > 124 { raise("broken") }
+            for step in [three // 25, three % 25 // 5, three % 5] {
+                v += step - 2
+                if v < 0 or v > 24 { raise("broken") }
+                for k in 0..wide { list[at + k] := v }
+                at += wide
+            }
+        }
+        self.known[c] := true
+        self.fresh[c] := true
+        return none
+    }
+
+    # --- how many bits there are for each number ---
+
+    proc new_model(h, b) {
+        alloc n := self.count
+        alloc more := h.more
+        alloc all := false
+        if more and not self.has_model {
+            if b == 0 { self.model := [2, 1, 1, 2, 7] }
+        } elif flag() {
+            self.model := [bits(2), bits(2), bits(2), bits(2), bits(3)]
+            all := true
+        } elif b == 0 {
+            raise("broken")
+        }
+        alloc near := false
+        if not more or self.offsets != 0 {
+            if more and b == 0 or flag() {
+                self.coarse := bits(6)
+                all := true
+                if not more {
+                    near := true
+                } elif self.offsets == 1 {
+                    self.fines := list_repeat(bits(4), 7)
+                }
+                if not more or self.offsets == 2 {
+                    for c in [SHARED, 0, 1, 2, 3, 4, DEEP] {
+                        if self.has(h, c) {
+                            self.fines[c] := bits(4)
+                            if near { self.near[c] := bits(3) }
+                        }
+                    }
+                }
+            } elif b == 0 {
+                raise("broken")
+            }
+        }
+        if more {
+            near := self.has_near and flag()
+            for c in [SHARED, 0, 1, 2, 3, 4, DEEP] {
+                if self.has(h, c) {
+                    alloc v := near ? bits(3) : 4
+                    if v != self.near[c] {
+                        self.near[c] := v
+                        self.fresh[c] := true
+                    }
+                }
+            }
+            if h.kind == 0 { maybe(10) }
+        }
+        if self.common {
+            if more and self.leaks == false or flag() {
+                self.leaks := [bits(3), bits(3)]
+                self.fresh[SHARED] := true
+            } elif self.leaks == false {
+                raise("broken")
+            }
+        }
+        if (not more or self.has_changes) and flag() {
+            alloc what := list_repeat(0, 7)
+            for c in [SHARED, 0, 1, 2, 3, 4] {
+                if self.has(h, c) {
+                    what[c] := bits(2)
+                    if what[c] == 3 { raise("broken") }
+                }
+            }
+            for c in [SHARED, 0, 1, 2, 3, 4] {
+                if not self.has(h, c) { continue }
+                # 0: the last ones again, also after a time without any
+                self.changed[c] := what[c] == 1 or what[c] == 0 and self.changes[c] != false
+                self.fresh[c] := true
+                if what[c] == 1 {
+                    alloc list := []
+                    alloc band := 0
+                    for i in 0..bits(3) + 1 {
+                        band += bits(5)
+                        alloc many := bits(4)
+                        alloc v := bits(3)
+                        append(list, [band, band + many, (v > 3 ? v - 3 : v - 4) << 7])
+                        band += many
+                    }
+                    if band > 50 { raise("broken") }
+                    self.changes[c] := list
+                }
+            }
+        }
+        for c in [SHARED, 0, 1, 2, 3, 4, DEEP] {
+            # what is six blocks at once has all its numbers in the first
+            if self.has(h, c) and (all or self.fresh[c]) and (b == 0 or self.six[c] == false) {
+                self.share(h, c)
+                self.fresh[c] := false
+            }
+        }
+        return none
+    }
+
+    proc has(h, c) {
+        return c < self.count or c == DEEP and h.deep or c == SHARED and self.common
+    }
+
+    proc share(h, c) {
+        alloc from := c == SHARED ? self.from[c] : 0
+        alloc to := self.to[c]
+        alloc loud := self.loud[c]
+        alloc kinds := self.kinds[c]
+        # no bits at all
+        alloc none_left := self.coarse == 0
+        for k in [SHARED, 0, 1, 2, 3, 4, DEEP] {
+            if self.has(h, k) and self.fines[k] != 0 { none_left := false }
+        }
+        if none_left {
+            for i in from..to { kinds[i] := 0 }
+            return none
+        }
+        alloc half := h.half
+        alloc slow := SLOW[self.model[0]] >> half
+        alloc fast := FAST[self.model[1]] >> half
+        alloc slow_gain := SLOW_GAIN[self.model[2]]
+        alloc knee := KNEE[self.model[3]]
+        alloc floor := FLOOR[self.model[4]]
+        alloc fast_gain := 128 * (self.near[c] + 1)
+        alloc offset := ((self.coarse - 15 << 4) + self.fines[c]) << 2
+        # how loud each band is
+        alloc ADD := tables.ADD
+        alloc bands := list_repeat(0, 51)
+        alloc first := BAND[from]
+        alloc behind := BAND[to - 1] + 1
+        alloc i := from
+        for band in first..behind {
+            alloc stop := EDGE[band + 1] < to ? EDGE[band + 1] : to
+            alloc sum := 3072 - (loud[i] << 7)
+            i += 1
+            loop i < stop {
+                alloc v := 3072 - (loud[i] << 7)
+                alloc d := sum - v
+                if d < 0 {
+                    sum := v
+                    d := 0 - d
+                }
+                d >>= 1
+                if d < 256 { sum += ADD[d] }
+                i += 1
+            }
+            bands[band] := sum
+        }
+        # what it covers up in the bands above it
+        alloc covers := list_repeat(0, 50)
+        alloc quick := 0
+        alloc calm := 0
+        alloc begin := first
+        if first == 0 {
+            alloc a := 0
+            for band in 0..2 {
+                a := low(a, bands[band], bands[band + 1], band)
+                covers[band] := bands[band] - fast_gain - a
+            }
+            begin := 7
+            for band in 2..7 {
+                alloc last := behind == 7 and band == 6
+                if not last { a := low(a, bands[band], bands[band + 1], band) }
+                quick := bands[band] - fast_gain
+                calm := bands[band] - slow_gain
+                covers[band] := quick - a
+                if not last and bands[band] <= bands[band + 1] {
+                    begin := band + 1
+                    break
+                }
+            }
+            for band in begin..(behind < 22 ? behind : 22) {
+                if behind != 7 or band != 6 { a := low(a, bands[band], bands[band + 1], band) }
+                alloc v := bands[band]
+                quick -= fast
+                if v - fast_gain > quick { quick := v - fast_gain }
+                calm -= slow
+                if v - slow_gain > calm { calm := v - slow_gain }
+                covers[band] := quick - a > calm ? quick - a : calm
+            }
+            begin := 22
+        } else {
+            quick := (self.leaks[0] << 8) + 768
+            calm := (self.leaks[1] << 8) + 768
+        }
+        for band in begin..behind {
+            alloc v := bands[band]
+            quick -= fast
+            if v - fast_gain > quick { quick := v - fast_gain }
+            calm -= slow
+            if v - slow_gain > calm { calm := v - slow_gain }
+            covers[band] := quick > calm ? quick : calm
+        }
+        alloc ear := tables.EAR[h.ear]
+        for band in first..behind {
+            alloc v := covers[band]
+            if bands[band] < knee { v += knee - bands[band] >> 2 }
+            covers[band] := v > ear[band >> half] ? v : ear[band >> half]
+        }
+        if self.changed[c] {
+            for change in self.changes[c] {
+                for band in change[0]..change[1] { covers[band] := covers[band] + change[2] }
+            }
+        }
+        alloc table := self.six[c] == false ? KINDS : KINDS6
+        i := from
+        for band in first..behind {
+            alloc stop := EDGE[band + 1] < to ? EDGE[band + 1] : to
+            alloc v := covers[band] - offset - floor
+            v := (v < 0 ? 0 : v & 0x1FE0) + floor
+            loop i < stop {
+                alloc k := 3072 - (loud[i] << 7) - v >> 5
+                kinds[i] := table[k < 0 ? 0 : k > 63 ? 63 : k]
+                i += 1
+            }
+        }
+        return none
+    }
+
+    # --- the numbers ---
+
+    proc numbers(h, b, noise) {
+        alloc read_shared := not self.common
+        left3 := 0
+        left5 := 0
+        left11 := 0
+        for c in 0..self.count {
+            self.channel(c, b, noise[c] ? NOISE : 0.0)
+            if not read_shared and self.shares[c] {
+                self.channel(SHARED, b, 0.0)
+                read_shared := true
+            }
+        }
+        if h.deep { self.channel(DEEP, b, 0.0) }
+        if self.common { self.couple(noise) }
+        return none
+    }
+
+    proc channel(c, b, noise) {
+        alloc x := self.x[c]
+        alloc from := c == SHARED ? self.from[c] : 0
+        alloc to := self.to[c]
+        alloc kinds := self.kinds[c]
+        alloc loud := self.loud[c]
+        if self.six[c] == false {
+            read(kinds, loud, x, from, to, noise)
+        } else {
+            if self.six[c] == true { self.six[c] := six(kinds, from, to) }
+            alloc list := self.six[c][b]
+            alloc s := seed
+            for i in from..to {
+                alloc v := list[i]
+                if kinds[i] == 0 and noise != 0.0 {
+                    s := s * 1103515245 + 12345 & 0x7FFFFFFF
+                    v := ((s >> 14) - 65536) * 0.5 * noise
+                }
+                x[i] := v * SCALE[loud[i]]
+            }
+            seed := s
+        }
+        for i in to..256 { x[i] := 0.0 }
+        return none
+    }
+
+    # --- sound ---
+
+    # Two loudspeakers. A transform is made of the sum of all channels that have
+    # one long block, and one for those with two short ones.
+    proc mix(h, short) {
+        alloc sums := self.sums
+        self.used := [false, false]
+        for c in 0..self.count {
+            alloc x := self.x[c]
+            alloc pair := short[c] ? 2 : 0
+            alloc gain := h.way == 0 ? self.gains[c] : self.gains[0]
+            for side in 0..2 {
+                alloc g := gain * (side == 0 ? self.left[c] : self.right[c])
+                alloc y := sums[pair + side]
+                if self.used[pair >> 1] {
+                    if g != 0.0 {
+                        for i in 0..253 { y[i] := y[i] + x[i] * g }
+                    }
+                } else {
+                    for i in 0..253 { y[i] := x[i] * g }
+                }
+            }
+            self.used[pair >> 1] := true
+        }
+        return none
+    }
+
+    # The end of the block before this one fades out while this one fades in.
+    proc play(any, out) {
+        alloc window := self.window
+        alloc at := length(out)
+        for i in 0..512 { append(out, 0) }
+        alloc y := self.wave
+        for side in 0..2 {
+            alloc late := self.late[side]
+            alloc now := list_repeat(0.0, 256)
+            alloc next := list_repeat(0.0, 256)
+            if any and self.used[0] {
+                waves.back(self.long, self.sums[side], 0, 1, y)
+                for i in 0..128 {
+                    now[i] := y[128 + i]
+                    now[128 + i] := 0.0 - y[255 - i]
+                    next[i] := 0.0 - y[127 - i]
+                    next[128 + i] := 0.0 - y[i]
+                }
+            }
+            if any and self.used[1] {
+                alloc [a, b] := self.pair
+                waves.back(self.short, self.sums[2 + side], 0, 2, a)
+                waves.back(self.short, self.sums[2 + side], 1, 2, b)
+                for i in 0..128 {
+                    now[i] := now[i] + a[i]
+                    now[128 + i] := now[128 + i] - a[127 - i]
+                    next[i] := next[i] - b[127 - i]
+                    next[128 + i] := next[128 + i] - b[i]
+                }
+            }
+            alloc o := at + side
+            for i in 0..256 {
+                alloc v := now[i] * window[i] + late[i]
+                out[o] := v > 32767.0 ? 32767 : v < -32768.0 ? -32768 : int(v + 32768.5) - 32768
+                o += 2
+                late[i] := next[i] * window[255 - i]
+            }
+        }
+        return none
+    }
+}
+
+# Six blocks of a channel at once: for each frequency the numbers are how it changes
+# (a small cosine transform). Six lists of 256.
+proc six(kinds, from, to) {
+    alloc out := [list_repeat(0.0, 256) for i in 0..6]
+    alloc way := bits(2)
+    alloc last := way < 2 ? 12 : 17           # the kinds below it can be louder than usual
+    alloc many := 0
+    for i in from..to {
+        if kinds[i] > 7 and kinds[i] < last { many += 1 }
+    }
+    alloc louder := []
+    if way == 3 {
+        for i in 0..(many + 2) // 3 {
+            alloc three := bits(5)
+            for v in [three // 9, three % 9 // 3, three % 3] { append(louder, v > 2 ? 2 : v) }
+        }
+    } elif way > 0 {
+        for i in 0..many { append(louder, way * bits(1)) }
+    }
+    alloc at := 0
+    alloc v := list_repeat(0.0, 6)
+    for i in from..to {
+        alloc k := kinds[i]
+        if k == 0 { continue }
+        if k < 8 {
+            alloc list := tables.SIXES[k]
+            alloc o := 6 * bits([0, 2, 3, 4, 5, 7, 8, 9][k])
+            for j in 0..6 { v[j] := list[o + j] * SCALE[15] }
+        } else {
+            alloc n := k < 18 ? k - 5 : k == 18 ? 14 : 16
+            alloc more := 0
+            if way > 0 and k < last {
+                more := louder[at]
+                at += 1
+            }
+            alloc size := n - more
+            for j in 0..6 {
+                alloc x := bits(size)
+                if x >> (size - 1) == 1 { x -= 1 << size }
+                if more == 0 {
+                    # steps with nothing in the middle of two
+                    v[j] := x * 2.0 / ((1 << n) - 1)
+                } elif x != 0 - (1 << (size - 1)) {
+                    v[j] := x * SCALE[n - 1]
+                } else {
+                    # a loud one: it is written once more, in larger steps
+                    size := more == 1 ? n - 1 : n
+                    x := bits(size)
+                    if x >> (size - 1) == 1 { x -= 1 << size }
+                    v[j] := large(x, n, more)
+                    size := n - more
+                }
+            }
+        }
+        alloc a := v[2] * 1.224744871391589
+        alloc b := v[4] * 1.4142135623730951
+        alloc c := (v[1] + v[5]) * 0.3660254037844386
+        alloc d := v[0] + 0.5 * b
+        alloc e := v[1] - v[3] - v[5]
+        out[0][i] := d + a + c + v[1] + v[3]
+        out[5][i] := d + a - c - v[1] - v[3]
+        out[1][i] := v[0] - b + e
+        out[4][i] := v[0] - b - e
+        out[2][i] := d - a + c + v[5] - v[3]
+        out[3][i] := d - a - c - v[5] + v[3]
+    }
+    return out
+}
+
+# The loud ones begin where the others end.
+proc large(x, n, more) {
+    alloc from := more == 1 ? 0.5 : 0.25
+    alloc step := more == 1 ? 1.0 / ((1 << (n - 1)) - 1) : 3.0 / ((1 << (n + 1)) - 2)
+    return x >= 0 ? from + x * step : (x + 1) * step - from
+}
+
+# How much louder or softer: a power of two and the rest in 32 steps.
+proc gain(v) {
+    alloc power := v >> 5
+    return (32 + (v & 31)) / 32.0 * SCALE[power > 3 ? 8 - power : 0] * (power < 4 ? 1 << power : 1)
+}
+
+# How a block fades in, with the numbers of a second in it: times 32,768. The way
+# out is the same backwards.
+proc rise() {
+    # the window of Kaiser and Bessel, alpha 5: the root of the sum so far
+    alloc parts := []
+    alloc sum := 0.0
+    for i in 0..257 {
+        alloc x := i * (256 - i) * (5.0 * sums.PI / 256) * (5.0 * sums.PI / 256)
+        alloc bessel := 1.0
+        for k in 0..50 { bessel := bessel * x / ((50 - k) * (50 - k)) + 1.0 }
+        sum += bessel
+        append(parts, sum)
+    }
+    return [sums.root(parts[i] / sum) * -65536.0 for i in 0..256]
+}
+
+# A decoder for the sound that begins with this packet, or false.
+proc start(first) {
+    ready()
+    alloc h := about(first)
+    return h == false ? false : Coder(h)
+}
+
+# What the first 8 bytes of a frame say (Head), or false when it is none.
+proc about(b) {
+    if length(b) < 8 { return false }
+    bytes_copy(b, 0, data, 0, 8)
+    pos := 0
+    end := 64
+    try { return head(false) } except e { return false }
+}
