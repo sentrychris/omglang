@@ -351,6 +351,95 @@ assert_contains "unknown extension reports type"  "unknown file type" "$unknown_
 [ "$unknown_rc" != 0 ] && pass "unknown extension exits non-zero" || \
     fail "unknown extension should exit non-zero"
 
+# === Files that are not there ==========================================
+section "Driver: a file that cannot be read or written"
+
+# One line that says so, and no traceback through omg itself.
+one_line() {
+    local label="$1" expected="$2" out rc=0; shift 2
+    out=$("$OMG_NATIVE" "$@" 2>&1) || rc=$?
+    assert_eq "$label" "$expected, 1 line, 1" \
+        "$(printf '%s\n' "$out" | sed -n 's/^\(omg: .*\)$/\1/p' | sed "s|'[^']*/not-there|'not-there|; s/': .*/'/" | tr -d '\r'), $(printf '%s\n' "$out" | wc -l | tr -d ' ') line, $rc"
+}
+NOT_THERE="$TMPDIR_TEST/not-there"
+one_line "omg FILE"                "omg: cannot read 'not-there.omg'"   "$NOT_THERE.omg"
+one_line "omg --vm FILE"           "omg: cannot read 'not-there.omg'"   --vm "$NOT_THERE.omg"
+one_line "omg FILE.omgb"           "omg: cannot read 'not-there.omgb'"  "$NOT_THERE.omgb"
+one_line "omg --check"             "omg: cannot read 'not-there.omg'"   --check "$NOT_THERE.omg"
+one_line "omg --disasm"            "omg: cannot read 'not-there.omg'"   --disasm "$NOT_THERE.omg"
+one_line "omg --build"             "omg: cannot read 'not-there.omg'"   --build "$NOT_THERE.omg" "$TMPDIR_TEST/never"
+one_line "omg --compile"           "omg: cannot read 'not-there.omg'"   --compile "$NOT_THERE.omg" "$TMPDIR_TEST/never"
+one_line "omg --build, no folder"  "omg: cannot write 'not-there/x.exe'" --build "$TMPDIR_TEST/fixture.omg" "$NOT_THERE/x.exe"
+one_line "omg --compile, no folder" "omg: cannot write 'not-there/x'"   --compile "$TMPDIR_TEST/fixture.omg" "$NOT_THERE/x"
+one_line "omg --emit-c, no folder" "omg: cannot write 'not-there/x'"    --emit-c "$TMPDIR_TEST/fixture.omg" "$NOT_THERE/x"
+head -c 40 "$TMPDIR_TEST/fixture.omgb" > "$TMPDIR_TEST/cut.omgb"
+assert_eq "a .omgb that was cut off" "cut.omgb' is damaged, or no bytecode that this omg knows" \
+    "$("$OMG_NATIVE" "$TMPDIR_TEST/cut.omgb" 2>&1 | tr -d '\r' | sed "s|^omg: '.*/||")"
+if [ -c /dev/full ] && [ -z "$OMG_WINDOWS" ]; then
+    one_line "omg --build, disk full" "omg: cannot write '/dev/full'" --build "$TMPDIR_TEST/fixture.omg" /dev/full
+fi
+
+# === What a program that is made for later calls its files =============
+section "Driver: a built program does not say where it was made"
+
+# The same program in two folders that lie at different depths.
+for place in ada-lovelace ada-lovelace/below; do
+    mkdir -p "$TMPDIR_TEST/$place/app/parts" "$TMPDIR_TEST/$place/shared"
+    cat > "$TMPDIR_TEST/$place/app/main.omg" <<'EOF'
+import "parts/one.omg" as one
+import "../shared/two.omg" as two
+import "std/json.omg" as json
+proc attempt(what) {
+    try { what() } except e { emit "caught" }
+}
+attempt(proc() { return json.parse("[") })
+one.go(two.fail)
+EOF
+    echo 'proc go(f) { return f([1]) }' > "$TMPDIR_TEST/$place/app/parts/one.omg"
+    printf '\nproc fail(xs) { return xs[4] }\n' > "$TMPDIR_TEST/$place/shared/two.omg"
+done
+traced="main.omg 8
+parts/one.omg 1
+../shared/two.omg 2"
+frames() { tr -d '\r' | sed -n 's/^  File "\(.*\)", line \([0-9]*\),.*/\1 \2/p'; }
+made_twice() {
+    local label="$1" out="$2" place; shift 2
+    for place in ada-lovelace ada-lovelace/below; do
+        (cd "$TMPDIR_TEST" && "$OMG_NATIVE" "$@" "$place/app/main.omg" "$TMPDIR_TEST/$place/$out" >/dev/null 2>&1)
+    done
+    if [ -s "$TMPDIR_TEST/ada-lovelace/$out" ] && cmp -s "$TMPDIR_TEST/ada-lovelace/$out" "$TMPDIR_TEST/ada-lovelace/below/$out"; then
+        pass "$label: the same bytes from two folders"
+    else
+        fail "$label: the same bytes from two folders"
+    fi
+    if grep -a -q ada-lovelace "$TMPDIR_TEST/ada-lovelace/$out"; then
+        fail "$label: and the folder is not in them"
+    else
+        pass "$label: and the folder is not in them"
+    fi
+}
+for target in linux-x64 linux-arm64 macos-arm64 windows-x64; do
+    made_twice "$target" "main-$target.exe" --build --target "$target"
+done
+made_twice "--compile" main.omgb --compile
+made_twice "--emit-c"  main.c    --emit-c
+made_twice "--emit-js" main.js   --emit-js
+if [ "$default_target" != c ]; then
+    assert_eq "its traceback names the files from its own" "$traced" \
+        "$("$TMPDIR_TEST/ada-lovelace/main-$default_target.exe" 2>&1 >/dev/null | frames)"
+fi
+assert_eq "so does that of a .omgb" "$traced" "$("$OMG_NATIVE" "$TMPDIR_TEST/ada-lovelace/main.omgb" 2>&1 >/dev/null | frames)"
+if command -v node >/dev/null 2>&1; then
+    assert_eq "and in JavaScript" "$traced" "$(node "$TMPDIR_TEST/ada-lovelace/main.js" 2>&1 >/dev/null | frames)"
+fi
+if grep -a -q '^std/json.omg' <(tr '\0' '\n' < "$TMPDIR_TEST/ada-lovelace/main.js" | sed -n 's/^ *"\(std[^"]*\)".*/\1/p'); then
+    pass "a module of std is std/NAME"
+else
+    fail "a module of std is std/NAME" "$(grep -a -m3 'json.omg' "$TMPDIR_TEST/ada-lovelace/main.js")"
+fi
+assert_eq "omg FILE names them by whole paths" "3" \
+    "$("$OMG_NATIVE" "$TMPDIR_TEST/ada-lovelace/app/main.omg" 2>&1 >/dev/null | frames | grep -c "^/.*/ada-lovelace/\|^[A-Za-z]:/.*/ada-lovelace/")"
+
 # === One stage at a time (--compile, --emit-c, --emit-js) ======
 section "Driver: one stage at a time"
 

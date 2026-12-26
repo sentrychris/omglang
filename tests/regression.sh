@@ -148,7 +148,7 @@ expected="first
 second
 third
 Traceback (most recent call last):
-  File \"$TMPDIR_TEST/buffer_order.omg\", line 5, in <top-level>
+  File \"buffer_order.omg\", line 5, in <top-level>
 RuntimeError: boom"
 assert_eq "AOT stdout flushes before stderr" "$expected" "$actual"
 
