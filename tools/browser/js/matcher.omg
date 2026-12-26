@@ -1,0 +1,1112 @@
+;;;omg
+
+# tools/browser/js/matcher.omg
+#
+# Finds what a regular expression stands for. The tree that pattern.omg makes
+# is written out as a small program; the program is run by a loop that tries
+# the first way and comes back for the others, in the order the language says.
+#
+# What there is to come back to is on a stack of its own, four numbers for each
+# thing, together with what has to be undone on the way. So no pattern can make
+# procs call each other deeply, and one that has too many ways ends with an error.
+#
+# The text is a list of characters, or of bytes when it has only ASCII, which
+# costs nothing to get. Places are the same as in strings.
+
+import "core.omg" as c
+import "pattern.omg" as pattern
+import "../classes.omg" as classes
+
+alloc X := c.exports()
+alloc throw_syntax := X["throw_syntax"]
+alloc throw_error := X["throw_error"]
+alloc throw_range := X["throw_range"]
+alloc turn := X["turn"]
+alloc room := X["room"]
+
+# The instructions. Those whose names end with B go from right to left, for
+# what looks behind.
+alloc R_CHAR := 0              # character
+alloc R_SET := 1               # number of a set
+alloc R_SPLIT := 2             # a b: go on at a, and if that fails at b
+alloc R_JMP := 3               # a
+alloc R_SAVE := 4              # slot: note the place, for a group
+alloc R_RUN := 5               # way least most kind what next: many times one character, see write_run()
+alloc R_RESET := 6             # from to: forget the slots before `to`
+alloc R_MARK := 7              # r: note where a turn of a loop begins
+alloc R_CHECK := 8             # r count least: fail if a turn that need not be has matched nothing
+alloc R_EDGE := 9              # which, see pattern.omg
+alloc R_AGAIN := 10            # how, how many, groups: what a group has matched
+alloc R_LOOK := 11             # not, r, end
+alloc R_FOUND := 12            # not, r: what a look looks for is there
+alloc R_SWITCH := 13           # number of a dict: go on where it says for this character
+alloc R_MATCH := 14
+alloc R_ZERO := 15             # r: a loop that counts begins
+alloc R_LOOP := 16             # r least most as-many-as-possible end
+alloc R_NEXT := 17             # r: one turn more
+alloc R_CHARB := 18
+alloc R_SETB := 19
+alloc R_RUNB := 20
+alloc R_AGAINB := 21
+alloc R_SWITCHB := 22
+
+alloc RUN_LENGTH := 7
+
+# Flags.
+alloc FL_G := 1
+alloc FL_I := 2
+alloc FL_M := 4
+alloc FL_S := 8
+alloc FL_U := 16
+alloc FL_Y := 32
+alloc FL_D := 64
+alloc FL_V := 128
+alloc BIT := {d: FL_D, g: FL_G, i: FL_I, m: FL_M, s: FL_S, u: FL_U, v: FL_V, y: FL_Y}
+
+alloc TOO_LARGE := 1_000_000   # instructions
+
+# --- writing the program ----------------------------------------------------------------
+
+alloc P := []
+alloc SETS := []               # [128 answers for ASCII, the set above, all of the set]
+alloc SET_AT := {}             # {the set as text: its number}
+alloc SWITCHES := []           # [{character: where to go on}]
+alloc NREGS := 0               # places that instructions note things in
+alloc RUNS := []               # where the runs are
+
+proc put(numbers) {
+    for n in numbers {
+        append(P, n)
+    }
+}
+
+proc new_register() {
+    NREGS += 1
+    return NREGS - 1
+}
+
+proc number_of_set(set) {
+    alloc name := f"{set}"
+    if not has_key(SET_AT, name) {
+        alloc table := list_repeat(false, 128)
+        alloc high := []
+        for i in 0..length(set) // 2 {
+            alloc [from, to] := [set[2 * i], set[2 * i + 1]]
+            loop from < 128 and from <= to {
+                table[from] := true
+                from += 1
+            }
+            if to >= 128 {
+                append(high, from)
+                append(high, to)
+            }
+        }
+        append(SETS, [table, high, set])
+        SET_AT[name] := length(SETS) - 1
+    }
+    return SET_AT[name]
+}
+
+# Can the node match nothing at all?
+proc may_be_empty(node) {
+    match node[0] {
+        case 0 { return false }
+        case 1 { return false }
+        case 2 {
+            for each in node[1] {
+                if not may_be_empty(each) {
+                    return false
+                }
+            }
+            return true
+        }
+        case 3 {
+            for each in node[1] {
+                if may_be_empty(each) {
+                    return true
+                }
+            }
+            return false
+        }
+        case 4 { return may_be_empty(node[1]) }
+        case 5 { return node[2] == 0 or may_be_empty(node[1]) }
+        case 9 { return false }
+        else { return true }
+    }
+}
+
+# About how many numbers a node takes in the program.
+proc size_of(node) {
+    alloc size := 0
+    match node[0] {
+        case 2 {
+            for each in node[1] {
+                size += size_of(each)
+            }
+        }
+        case 3 {
+            for each in node[1] {
+                size += 5 + size_of(each)
+            }
+        }
+        case 4 { size := 4 + size_of(node[1]) }
+        case 5 {
+            size := 16 + size_of(node[1])
+            if is_unrolled(node, size) {
+                size := size * times_written(node)
+            }
+        }
+        case 8 { size := 7 + size_of(node[1]) }
+        case 9 { size := 4 * length(node[1]) }
+        else { size := 3 }
+    }
+    return size > TOO_LARGE ? TOO_LARGE : size
+}
+
+proc times_written(node) { return node[3] < 0 ? node[2] + 1 : node[3] }
+
+# A short loop is written as often as it turns, a longer one counts.
+proc is_unrolled(node, size) { return times_written(node) == 1 or times_written(node) * size <= 500 }
+
+# The node, from left to right or (`back`) from right to left.
+proc write(node, back) {
+    if length(P) >= TOO_LARGE {
+        return
+    }
+    match node[0] {
+        case 0 { put([back ? R_CHARB : R_CHAR, node[1]]) }
+        case 1 { put([back ? R_SETB : R_SET, number_of_set(node[1])]) }
+        case 2 {
+            alloc nodes := node[1]
+            for i in 0..length(nodes) {
+                write(nodes[back ? length(nodes) - 1 - i : i], back)
+            }
+        }
+        case 3 {
+            alloc ends := []
+            for i, each in node[1] {
+                if i == length(node[1]) - 1 {
+                    write(each, back)
+                    break
+                }
+                alloc at := length(P)
+                put([R_SPLIT, at + 3, 0])
+                write(each, back)
+                put([R_JMP, 0])
+                append(ends, length(P) - 1)
+                P[at + 2] := length(P)
+            }
+            for at in ends {
+                P[at] := length(P)
+            }
+        }
+        case 4 {
+            alloc slot := 2 * node[2]
+            put([R_SAVE, back ? slot + 1 : slot])
+            write(node[1], back)
+            put([R_SAVE, back ? slot : slot + 1])
+        }
+        case 5 { write_times(node, back) }
+        case 6 { put([R_EDGE, node[1]]) }
+        case 7 { put([back ? R_AGAINB : R_AGAIN, node[2] ? (node[3] ? 2 : 1) : 0, length(node[1]), *node[1]]) }
+        case 8 {
+            alloc r := new_register()
+            alloc at := length(P)
+            put([R_LOOK, node[3], r, 0])
+            write(node[1], node[2])
+            put([R_FOUND, node[3], r])
+            P[at + 3] := length(P)
+        }
+        case 9 { write_texts(node[1], node[2], back) }
+    }
+}
+
+proc write_times(node, back) {
+    alloc [_, body, least, most, greedy, from, to] := node
+    if most == 0 {
+        return
+    }
+    if body[0] == pattern.CHAR or body[0] == pattern.SET {
+        append(RUNS, length(P))
+        alloc what := body[0] == pattern.CHAR ? body[1] : number_of_set(body[1])
+        put([back ? R_RUNB : R_RUN, greedy ? 1 : 0, least, most, body[0], what, -1])
+        return
+    }
+    alloc again := may_be_empty(body) ? new_register() : -1
+    if not is_unrolled(node, 16 + size_of(body)) {
+        alloc count := new_register()
+        put([R_ZERO, count])
+        alloc top := length(P)
+        put([R_LOOP, count, least, most, greedy, 0])
+        write_turn(node, back, again, count)
+        put([R_NEXT, count, R_JMP, top])
+        P[top + 5] := length(P)
+        return
+    }
+    for _ in 0..least {
+        write_turn(node, back, -1, -1)
+    }
+    alloc ends := []
+    for _ in least..(most < 0 ? least + 1 : most) {
+        alloc at := length(P)
+        put([R_SPLIT, at + 3, at + 3])
+        append(ends, at + (greedy ? 2 : 1))
+        write_turn(node, back, again, -1)
+        if most < 0 {
+            put([R_JMP, at])
+        }
+    }
+    for at in ends {
+        P[at] := length(P)
+    }
+}
+
+# One turn of a loop. What the groups in it have matched before is forgotten.
+proc write_turn(node, back, again, count) {
+    if again >= 0 {
+        put([R_MARK, again])
+    }
+    if node[5] < node[6] {
+        put([R_RESET, 2 * node[5], 2 * node[6]])
+    }
+    write(node[1], back)
+    if again >= 0 {
+        put([R_CHECK, again, count, node[2]])
+    }
+}
+
+# Many texts, the longest first: they are joined where they begin the same.
+proc write_texts(texts, any_case, back) {
+    alloc tree := [{}, false]                    # [{character: tree}, whether a text ends here]
+    for text in texts {
+        alloc at := tree
+        for i in 0..length(text) {
+            alloc ch := text[back ? length(text) - 1 - i : i]
+            ch := any_case ? classes.fold(ch) : ch
+            if not has_key(at[0], ch) {
+                at[0][ch] := [{}, false]
+            }
+            at := at[0][ch]
+        }
+        at[1] := true
+    }
+    write_tree(tree, any_case, back, 0)
+}
+
+proc write_tree(tree, any_case, back, depth) {
+    alloc ends := []
+    if length(tree[0]) == 0 or depth > pattern.DEEPEST {
+        return
+    }
+    if tree[1] {
+        put([R_SPLIT, length(P) + 3, 0])
+        append(ends, length(P) - 1)
+    }
+    alloc to := {}
+    append(SWITCHES, to)
+    put([back ? R_SWITCHB : R_SWITCH, length(SWITCHES) - 1])
+    for key, more in tree[0] {
+        for ch in any_case ? forms_of(int(key)) : [int(key)] {
+            to[ch] := length(P)
+        }
+        write_tree(more, any_case, back, depth + 1)
+        put([R_JMP, 0])
+        append(ends, length(P) - 1)
+    }
+    for at in ends {
+        P[at] := length(P)
+    }
+}
+
+proc forms_of(ch) {
+    alloc all := classes.alike(true)
+    return has_key(all, ch) ? all[ch] : [ch]
+}
+
+# --- what makes it quicker ------------------------------------------------------------------
+
+# The instruction that decides what can follow the one at `at`.
+proc deciding(at) {
+    loop at < length(P) {
+        match P[at] {
+            case 3 { at := P[at + 1] }
+            case 4 { at += 2 }
+            case 7 { at += 2 }
+            case 15 { at += 2 }
+            else { return at }
+        }
+    }
+    return -1
+}
+
+# A run that is followed by a character only has to stop before that one. And
+# when nothing in the run can be what follows it, it never has to give back.
+proc finish_runs() {
+    for at in RUNS {
+        alloc then := at + RUN_LENGTH < length(P) ? deciding(at + RUN_LENGTH) : -1
+        alloc back := P[at] == R_RUNB
+        if then < 0 or P[then] != (back ? R_CHARB : R_CHAR) and P[then] != (back ? R_SETB : R_SET) {
+            continue
+        }
+        alloc one := P[then] == R_CHAR or P[then] == R_CHARB
+        alloc set := one ? [P[then + 1], P[then + 1]] : SETS[P[then + 1]][2]
+        alloc run := P[at + 4] == pattern.CHAR ? [P[at + 5], P[at + 5]] : SETS[P[at + 5]][2]
+        if one and not back {
+            P[at + 6] := P[then + 1]
+        }
+        if P[at + 1] == 1 and length(classes.in_both(set, run)) == 0 {
+            P[at + 1] := 2
+        }
+    }
+}
+
+# Adds the characters a match of the node can begin with to `all`. Gives whether the
+# node may be empty, or none when nobody can tell what it begins with.
+proc beginning(node, all) {
+    match node[0] {
+        case 0 {
+            append(all, node[1])
+            append(all, node[1])
+            return false
+        }
+        case 1 {
+            for x in node[1] {
+                append(all, x)
+            }
+            return false
+        }
+        case 2 {
+            for each in node[1] {
+                alloc empty := beginning(each, all)
+                if empty != true {
+                    return empty
+                }
+            }
+            return true
+        }
+        case 3 {
+            alloc may := false
+            for each in node[1] {
+                alloc empty := beginning(each, all)
+                if empty == none {
+                    return none
+                }
+                may := may or empty
+            }
+            return may
+        }
+        case 4 { return beginning(node[1], all) }
+        case 5 {
+            alloc empty := beginning(node[1], all)
+            return empty == none ? none : empty or node[2] == 0
+        }
+        case 6 { return true }
+        case 8 { return true }
+        case 9 {
+            for text in node[1] {
+                for ch in node[2] ? forms_of(classes.fold(text[0])) : [text[0]] {
+                    append(all, ch)
+                    append(all, ch)
+                }
+            }
+            return false
+        }
+        else { return none }
+    }
+}
+
+# Can it only match at the start of the text?
+proc is_anchored(node) {
+    match node[0] {
+        case 2 { return length(node[1]) > 0 and is_anchored(node[1][0]) }
+        case 3 {
+            for each in node[1] {
+                if not is_anchored(each) {
+                    return false
+                }
+            }
+            return true
+        }
+        case 4 { return is_anchored(node[1]) }
+        case 5 { return node[2] > 0 and is_anchored(node[1]) }
+        case 6 { return node[1] == pattern.START }
+        else { return false }
+    }
+}
+
+# The text that every match begins with, when it is ASCII.
+proc first_text(node) {
+    alloc out := ""
+    for each in node[0] == pattern.ROW ? node[1] : [node] {
+        if each[0] != pattern.CHAR or each[1] >= 128 {
+            break
+        }
+        out += chr(each[1])
+    }
+    return out
+}
+
+# --- programs ---------------------------------------------------------------------------------
+
+alloc CACHE := {}
+alloc NCACHE := 0
+
+proc forget() {
+    CACHE := {}
+    NCACHE := 0
+    LAST_TEXT := ""
+    LAST_INPUT := []
+}
+
+# The bits of flags, or -1.
+proc parse_flags(flags) {
+    alloc bits := 0
+    for ch in flags {
+        if not has_key(BIT, ch) or (bits & BIT[ch]) != 0 {
+            return -1
+        }
+        bits := bits | BIT[ch]
+    }
+    return (bits & FL_U) != 0 and (bits & FL_V) != 0 ? -1 : bits
+}
+
+# The program of a pattern: [program, sets, how many groups, {name: numbers of
+# groups}, bits of the flags, registers, set a match begins with or false,
+# whether it is only at the start, text it begins with, switches].
+proc compile(source, flags) {
+    alloc key := flags + "/" + source
+    if has_key(CACHE, key) {
+        return CACHE[key]
+    }
+    alloc bits := parse_flags(flags)
+    if bits < 0 {
+        throw_syntax("Invalid flags supplied to RegExp constructor '" + flags + "'")
+    }
+    alloc read := pattern.read(source, flags)
+    if read.wrong != "" {
+        throw_syntax(f"Invalid regular expression: /{source}/{flags}: {read.wrong}")
+    }
+    P := []
+    SETS := []
+    SET_AT := {}
+    SWITCHES := []
+    RUNS := []
+    NREGS := 0
+    write(read.tree, false)
+    put([R_MATCH])
+    if length(P) >= TOO_LARGE {
+        P := []
+        throw_syntax(f"Invalid regular expression: /{source}/{flags}: Regular expression too large")
+    }
+    finish_runs()
+    alloc set := []
+    alloc first := beginning(read.tree, set) == false ? SETS[number_of_set(classes.set_of(set))] : false
+    alloc prog := [
+        P,
+        SETS,
+        read.groups,
+        length(read.names) == 0 ? false : read.names,
+        bits,
+        NREGS,
+        first,
+        is_anchored(read.tree),
+        first_text(read.tree),
+        SWITCHES
+    ]
+    if NCACHE > 2000 {
+        CACHE := {}
+        NCACHE := 0
+    }
+    CACHE[key] := prog
+    NCACHE += 1
+    P := []
+    SETS := []
+    SET_AT := {}
+    SWITCHES := []
+    return prog
+}
+
+# --- running a program ---------------------------------------------------------------------
+
+# On the stack: a kind and three numbers.
+alloc K_WAY := 0               # another way: instruction, place
+alloc K_SLOT := 1              # to undo: slot, what was in it
+alloc K_REGISTER := 2          # to undo: register, what was in it
+alloc K_RUN := 3               # a run that can give back: its instruction, place, the last place
+alloc K_LAZY := 4              # a run that can take more: its instruction, place, the last place
+alloc K_LOOK := 5              # where a look began: where to go on when it finds nothing or -1, place
+
+alloc MOST_STACK := 16_000_000
+alloc MOST_WORK := 30_000_000
+
+alloc INPUT := []              # the text, as characters
+alloc STACK := []
+alloc WORK := 0                # what one search has done, in failures or so
+alloc LEFT := 0                # so much more until work() is told
+alloc LAST_TEXT := ""
+alloc LAST_INPUT := []
+alloc LAST_ASCII := false
+
+proc is_word_at(i, more) {
+    if i < 0 or i >= length(INPUT) {
+        return false
+    }
+    alloc ch := INPUT[i]
+    return (ch >= 97 and ch <= 122) or (ch >= 65 and ch <= 90) or (ch >= 48 and ch <= 57) or ch == 95 or (more and (ch == 0x17F or ch == 0x212A))
+}
+
+proc is_line_end(ch) { return ch == 10 or ch == 13 or ch == 0x2028 or ch == 0x2029 }
+
+proc is_edge(which, pos) {
+    match which {
+        case 0 { return pos == 0 }
+        case 1 { return pos == length(INPUT) }
+        case 2 { return pos == 0 or is_line_end(INPUT[pos - 1]) }
+        case 3 { return pos == length(INPUT) or is_line_end(INPUT[pos]) }
+        else {
+            alloc more := which >= 6
+            return (is_word_at(pos - 1, more) != is_word_at(pos, more)) == (which == 4 or which == 6)
+        }
+    }
+}
+
+proc grow(stack) {
+    alloc more := length(stack) + 1024
+    if more > MOST_STACK {
+        STACK := []
+        throw_range("Maximum call stack size exceeded")
+    }
+    room(8 * more)
+    loop more > 0 {
+        append(stack, 0)
+        more -= 1
+    }
+    return length(stack)
+}
+
+# So much has been done since the last time.
+proc work(done) {
+    WORK += done
+    if WORK > MOST_WORK {
+        throw_error("a regular expression took too long (it keeps trying the same text in other ways)")
+    }
+    turn()
+}
+
+# How often at most from `pos` on the characters fit, up to the place `end`.
+proc run_to(kind, what, sets, pos, end) {
+    alloc input := INPUT
+    if kind == 0 {
+        loop pos < end and input[pos] == what {
+            pos += 1
+        }
+        return pos
+    }
+    alloc [table, high, all] := sets[what]
+    if length(all) == 2 and all[0] == 0 and all[1] == 0x10FFFF {
+        return end
+    }
+    loop pos < end {
+        alloc ch := input[pos]
+        if ch < 128 ? not table[ch] : not classes.has(high, ch) {
+            return pos
+        }
+        pos += 1
+    }
+    return pos
+}
+
+proc run_back(kind, what, sets, pos, end) {
+    alloc input := INPUT
+    loop pos > end {
+        alloc ch := input[pos - 1]
+        if kind == 0 ? ch != what : (ch < 128 ? not sets[what][0][ch] : not classes.has(sets[what][1], ch)) {
+            return pos
+        }
+        pos -= 1
+    }
+    return pos
+}
+
+# Where a run that takes as little as possible may stop, from `pos` on: before
+# the character `then`, when only that can follow. -1 when nowhere.
+proc lazy_stop(kind, what, sets, pos, end, then) {
+    if then < 0 {
+        return pos
+    }
+    alloc input := INPUT
+    alloc n := length(input)
+    alloc sure := pos                            # so far the run fits
+    loop pos < n {
+        if input[pos] == then {
+            return run_to(kind, what, sets, sure, pos) < pos ? -1 : pos
+        }
+        if pos >= end {
+            break
+        }
+        pos += 1
+    }
+    if pos - sure > 64 {
+        work((pos - sure) >> 5)
+    }
+    return -1
+}
+
+# Does what a group has matched stand here too? Gives the place after it (or
+# before it), or -1.
+proc same_again(p, pc, slots, pos, back) {
+    alloc input := INPUT
+    alloc how := p[pc + 1]
+    for i in 0..p[pc + 2] {
+        alloc from := slots[2 * p[pc + 3 + i]]
+        alloc to := slots[2 * p[pc + 3 + i] + 1]
+        if from < 0 or to < 0 {
+            continue
+        }
+        alloc n := to - from
+        alloc at := back ? pos - n : pos
+        if at < 0 or at + n > length(input) {
+            return -1
+        }
+        if n > 16 {
+            work(n >> 3)
+        }
+        for k in 0..n {
+            alloc [x, y] := [input[from + k], input[at + k]]
+            if x != y and (how == 0 or classes.canon(x, how == 2) != classes.canon(y, how == 2)) {
+                return -1
+            }
+        }
+        return back ? at : at + n
+    }
+    return pos
+}
+
+# Run the program from place `pos`. Gives whether it matches; the places of the
+# groups are in `slots` then. Else all there is as before.
+proc run(p, sets, switches, slots, registers, pos) {
+    alloc input := INPUT
+    alloc n := length(input)
+    alloc stack := STACK
+    alloc most := length(stack)
+    alloc sp := 0
+    alloc pc := 0
+    alloc left := LEFT
+    alloc ok := true
+    loop true {
+        alloc op := p[pc]
+        if op < 5 {
+            if op == 0 {
+                if pos < n and input[pos] == p[pc + 1] {
+                    pos += 1
+                    pc += 2
+                } else {
+                    ok := false
+                }
+            } elif op == 1 {
+                if pos < n {
+                    alloc ch := input[pos]
+                    if ch < 128 ? sets[p[pc + 1]][0][ch] : classes.has(sets[p[pc + 1]][1], ch) {
+                        pos += 1
+                        pc += 2
+                    } else {
+                        ok := false
+                    }
+                } else {
+                    ok := false
+                }
+            } elif op == 2 {
+                if sp + 4 > most {
+                    most := grow(stack)
+                }
+                stack[sp] := 0
+                stack[sp + 1] := p[pc + 2]
+                stack[sp + 2] := pos
+                sp += 4
+                pc := p[pc + 1]
+            } elif op == 3 {
+                pc := p[pc + 1]
+            } else {
+                if sp + 4 > most {
+                    most := grow(stack)
+                }
+                alloc slot := p[pc + 1]
+                stack[sp] := 1
+                stack[sp + 1] := slot
+                stack[sp + 2] := slots[slot]
+                sp += 4
+                slots[slot] := pos
+                pc += 2
+            }
+        } elif op < 10 {
+            if op == 5 {
+                alloc way := p[pc + 1]
+                alloc least := p[pc + 2]
+                alloc end := p[pc + 3] < 0 or pos + p[pc + 3] > n ? n : pos + p[pc + 3]
+                alloc then := p[pc + 6]
+                alloc from := pos
+                if way == 0 {
+                    # as few as possible
+                    pos := least == 0 ? pos : (pos + least > n ? -1 : run_to(p[pc + 4], p[pc + 5], sets, pos, pos + least))
+                    if pos < from + least {
+                        ok := false
+                    } else {
+                        pos := lazy_stop(p[pc + 4], p[pc + 5], sets, pos, end, then)
+                        if pos < 0 {
+                            ok := false
+                        } elif pos < end {
+                            if sp + 4 > most {
+                                most := grow(stack)
+                            }
+                            stack[sp] := 4
+                            stack[sp + 1] := pc
+                            stack[sp + 2] := pos
+                            stack[sp + 3] := end
+                            sp += 4
+                        }
+                    }
+                } else {
+                    pos := run_to(p[pc + 4], p[pc + 5], sets, pos, end)
+                    left -= (pos - from) >> 5
+                    if pos < from + least {
+                        ok := false
+                    } elif way == 1 {
+                        if then >= 0 {
+                            loop pos >= from + least and (pos == n or input[pos] != then) {
+                                pos -= 1
+                            }
+                        }
+                        if pos < from + least {
+                            ok := false
+                        } elif pos > from + least {
+                            if sp + 4 > most {
+                                most := grow(stack)
+                            }
+                            stack[sp] := 3
+                            stack[sp + 1] := pc
+                            stack[sp + 2] := pos
+                            stack[sp + 3] := from + least
+                            sp += 4
+                        }
+                    }
+                }
+                pc += 7
+            } elif op == 6 {
+                alloc slot := p[pc + 1]
+                loop slot < p[pc + 2] {
+                    if slots[slot] >= 0 {
+                        if sp + 4 > most {
+                            most := grow(stack)
+                        }
+                        stack[sp] := 1
+                        stack[sp + 1] := slot
+                        stack[sp + 2] := slots[slot]
+                        sp += 4
+                        slots[slot] := -1
+                    }
+                    slot += 1
+                }
+                pc += 3
+            } elif op == 9 {
+                if is_edge(p[pc + 1], pos) {
+                    pc += 2
+                } else {
+                    ok := false
+                }
+            } elif op == 7 {
+                if sp + 4 > most {
+                    most := grow(stack)
+                }
+                stack[sp] := 2
+                stack[sp + 1] := p[pc + 1]
+                stack[sp + 2] := registers[p[pc + 1]]
+                sp += 4
+                registers[p[pc + 1]] := pos
+                pc += 2
+            } else {
+                alloc count := p[pc + 2]
+                if registers[p[pc + 1]] != pos {
+                    pc += 4
+                } elif count < 0 or registers[count] >= p[pc + 3] {
+                    ok := false
+                } else {
+                    # the other turns that have to be would match nothing as well
+                    if sp + 4 > most {
+                        most := grow(stack)
+                    }
+                    stack[sp] := 2
+                    stack[sp + 1] := count
+                    stack[sp + 2] := registers[count]
+                    sp += 4
+                    registers[count] := p[pc + 3] - 1
+                    pc += 4
+                }
+            }
+        } elif op < 14 {
+            if op == 10 {
+                pos := same_again(p, pc, slots, pos, false)
+                ok := pos >= 0
+                pc += 3 + p[pc + 2]
+            } elif op == 11 {
+                if sp + 4 > most {
+                    most := grow(stack)
+                }
+                registers[p[pc + 2]] := sp
+                stack[sp] := 5
+                stack[sp + 1] := p[pc + 1] ? p[pc + 3] : -1
+                stack[sp + 2] := pos
+                sp += 4
+                pc += 4
+            } elif op == 12 {
+                # The other ways to find it do not matter any more.
+                alloc from := registers[p[pc + 2]]
+                pos := stack[from + 2]
+                if p[pc + 1] {
+                    loop sp > from {
+                        sp -= 4
+                        if stack[sp] == 1 {
+                            slots[stack[sp + 1]] := stack[sp + 2]
+                        } elif stack[sp] == 2 {
+                            registers[stack[sp + 1]] := stack[sp + 2]
+                        }
+                    }
+                    ok := false
+                } else {
+                    alloc to := from
+                    loop from < sp {
+                        if stack[from] == 1 or stack[from] == 2 {
+                            stack[to] := stack[from]
+                            stack[to + 1] := stack[from + 1]
+                            stack[to + 2] := stack[from + 2]
+                            to += 4
+                        }
+                        from += 4
+                    }
+                    sp := to
+                    pc += 3
+                }
+            } else {
+                if pos < n and has_key(switches[p[pc + 1]], input[pos]) {
+                    pc := switches[p[pc + 1]][input[pos]]
+                    pos += 1
+                } else {
+                    ok := false
+                }
+            }
+        } elif op < 18 {
+            if op == 14 {
+                slots[1] := pos
+                return true
+            }
+            alloc r := p[pc + 1]
+            if op == 16 {
+                alloc done := registers[r]
+                left -= 1
+                if done < p[pc + 2] {
+                    pc += 6
+                } elif p[pc + 3] >= 0 and done >= p[pc + 3] {
+                    pc := p[pc + 5]
+                } else {
+                    if sp + 4 > most {
+                        most := grow(stack)
+                    }
+                    stack[sp] := 0
+                    stack[sp + 1] := p[pc + 4] ? p[pc + 5] : pc + 6
+                    stack[sp + 2] := pos
+                    sp += 4
+                    pc := p[pc + 4] ? pc + 6 : p[pc + 5]
+                }
+                if left <= 0 {
+                    work(256 - left)
+                    left := 256
+                }
+            } else {
+                if sp + 4 > most {
+                    most := grow(stack)
+                }
+                stack[sp] := 2
+                stack[sp + 1] := r
+                stack[sp + 2] := registers[r]
+                sp += 4
+                registers[r] := op == 15 ? 0 : registers[r] + 1
+                pc += 2
+            }
+        } elif op == 18 {
+            if pos > 0 and input[pos - 1] == p[pc + 1] {
+                pos -= 1
+                pc += 2
+            } else {
+                ok := false
+            }
+        } elif op == 19 {
+            if run_back(1, p[pc + 1], sets, pos, pos > 0 ? pos - 1 : 0) < pos {
+                pos -= 1
+                pc += 2
+            } else {
+                ok := false
+            }
+        } elif op == 20 {
+            alloc least := p[pc + 2]
+            alloc end := p[pc + 3] < 0 or p[pc + 3] > pos ? 0 : pos - p[pc + 3]
+            alloc from := pos
+            pos := run_back(p[pc + 4], p[pc + 5], sets, pos, p[pc + 1] == 0 ? (least > pos ? 0 : pos - least) : end)
+            if pos > from - least {
+                ok := false
+            } elif p[pc + 1] == 0 ? pos > end : p[pc + 1] == 1 and pos < from - least {
+                if sp + 4 > most {
+                    most := grow(stack)
+                }
+                stack[sp] := p[pc + 1] == 0 ? 4 : 3
+                stack[sp + 1] := pc
+                stack[sp + 2] := pos
+                stack[sp + 3] := p[pc + 1] == 0 ? end : from - least
+                sp += 4
+            }
+            left -= (from - pos) >> 5
+            pc += 7
+        } elif op == 21 {
+            pos := same_again(p, pc, slots, pos, true)
+            ok := pos >= 0
+            pc += 3 + p[pc + 2]
+        } else {
+            if pos > 0 and has_key(switches[p[pc + 1]], input[pos - 1]) {
+                pc := switches[p[pc + 1]][input[pos - 1]]
+                pos -= 1
+            } else {
+                ok := false
+            }
+        }
+        if ok {
+            continue
+        }
+
+        # It does not go on here: back to the last place where there was another way.
+        left -= 1
+        if left <= 0 {
+            work(256 - left)
+            left := 256
+        }
+        loop not ok {
+            if sp == 0 {
+                LEFT := left
+                return false
+            }
+            sp -= 4
+            alloc kind := stack[sp]
+            if kind == 0 {
+                pc := stack[sp + 1]
+                pos := stack[sp + 2]
+                ok := true
+            } elif kind == 1 {
+                slots[stack[sp + 1]] := stack[sp + 2]
+            } elif kind == 2 {
+                registers[stack[sp + 1]] := stack[sp + 2]
+            } elif kind == 5 {
+                if stack[sp + 1] >= 0 {
+                    pc := stack[sp + 1]
+                    pos := stack[sp + 2]
+                    ok := true
+                }
+            } else {
+                pc := stack[sp + 1]
+                pos := stack[sp + 2]
+                alloc end := stack[sp + 3]
+                if p[pc] == 20 {
+                    if kind == 3 {
+                        pos += 1
+                        ok := true
+                    } else {
+                        ok := run_back(p[pc + 4], p[pc + 5], sets, pos, pos - 1) < pos
+                        pos -= 1
+                    }
+                } elif kind == 3 {
+                    alloc then := p[pc + 6]
+                    pos -= 1
+                    if then >= 0 {
+                        loop pos >= end and input[pos] != then {
+                            pos -= 1
+                        }
+                    }
+                    ok := pos >= end
+                } elif run_to(p[pc + 4], p[pc + 5], sets, pos, pos + 1) > pos {
+                    pos := lazy_stop(p[pc + 4], p[pc + 5], sets, pos + 1, end, p[pc + 6])
+                    ok := pos >= 0
+                }
+                if ok and pos != end {
+                    stack[sp + 2] := pos
+                    sp += 4
+                }
+                pc += 7
+            }
+        }
+    }
+}
+
+# Make `text` the one that is searched.
+proc set_input(text) {
+    if text == LAST_TEXT and length(LAST_INPUT) > 0 {
+        INPUT := LAST_INPUT
+        return
+    }
+    alloc bytes := string_bytes(text)
+    LAST_ASCII := length(bytes) == length(text)
+    if LAST_ASCII {
+        INPUT := bytes
+    } else {
+        INPUT := [ascii(ch) for ch in text]
+    }
+    LAST_TEXT := text
+    LAST_INPUT := INPUT
+}
+
+# Search `text` from place `from` on, or (`sticky`) only there. Gives the places
+# of the match and its groups (a list: start, end, start of group 1, ..., -1 for
+# those that have not matched) or false.
+proc search(prog, text, from, sticky) {
+    set_input(text)
+    alloc n := length(INPUT)
+    alloc input := INPUT
+    alloc slots := list_repeat(-1, (prog[2] + 1) * 2)
+    alloc registers := list_repeat(-1, prog[5] + 1)
+    alloc first := prog[6]
+    if prog[7] and from > 0 {
+        return false
+    }
+    if prog[7] {
+        sticky := true
+    }
+    alloc begin := not sticky and LAST_ASCII ? prog[8] : ""
+    WORK := 0
+    LEFT := 256
+    alloc start := from
+    loop start <= n {
+        if not sticky {
+            if begin != "" {
+                start := str_find(text, begin, start)
+                if start < 0 {
+                    break
+                }
+            } elif first != false {
+                alloc [table, high, _] := first
+                loop start < n and (input[start] < 128 ? not table[input[start]] : not classes.has(high, input[start])) {
+                    start += 1
+                }
+                if start == n {
+                    break
+                }
+            }
+        }
+        if run(prog[0], prog[1], prog[9], slots, registers, start) {
+            slots[0] := start
+            if length(STACK) > 1_000_000 {
+                STACK := []
+            }
+            return slots
+        }
+        if sticky {
+            break
+        }
+        start += 1
+    }
+    return false
+}
