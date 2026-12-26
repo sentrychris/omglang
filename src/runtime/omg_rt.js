@@ -2466,6 +2466,7 @@ const _omg_builtins = {
     stdin_read_key: omg_stdin_read_key,
     stdin_set_raw: omg_stdin_set_raw,
     time_ms: omg_time_ms,
+    time_zone: omg_time_zone,
     clock_ms: omg_clock_ms,
     time_us: omg_time_us,
     clock_us: omg_clock_us,
@@ -2550,6 +2551,15 @@ const _omg_builtins = {
 // nothing. Synchronous sleep in Node is faked with a busy wait on
 // Date.now(); fine for short pauses (50-100 ms frame ticks) and avoids
 // needing Atomics + SharedArrayBuffer.
+
+// time_zone(): where this machine is, as the variable TZ would say it.
+function omg_time_zone() {
+    try {
+        return new Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC0';
+    } catch (e) {
+        return 'UTC0';
+    }
+}
 
 function omg_time_ms() {
     return Date.now();
