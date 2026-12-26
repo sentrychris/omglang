@@ -33,7 +33,7 @@ alloc PTE_U            := 0x004
 alloc PTE_UC           := 0x018           # PWT and PCD: not cached
 alloc PTE_WC           := 0x008           # PWT: writes are gathered; see vmm_init
 alloc PTE_PS           := 0x080
-alloc PTE_G            := 0x100
+alloc PTE_G            := 0x100           # stays known when the tables change; see vmm_global
 alloc PTE_ADDR_MASK    := 0x000FFFFFFFFFF000
 
 alloc MSR_PAT          := 0x277
@@ -49,14 +49,15 @@ alloc DEVICE_SPACE     := 0x0000008000000000      # one PML4 entry
 # Slot n owns KSTACK_STRIDE bytes of address space with its stack at the top
 # and nothing mapped below, so running off the end faults at once. Slots
 # 0..TASK_MAX-1 belong to the tasks, one for each core from TASK_IDLE_SLOT on to
-# the idle tasks, and IST_COUNT for each from KSTACK_FAULT on to the fault stacks. A
-# slot keeps its pages once it has them.
+# the idle tasks, and IST_COUNT for each from KSTACK_FAULT on to the fault stacks. Those
+# from KSTACK_GATE on are for apart.omg. A slot keeps its pages once it has them.
 
 alloc KSTACK_BASE      := 0x0000408000000000
 alloc KSTACK_STRIDE    := 0x10000
 alloc KSTACK_SHIFT     := 16              # of KSTACK_STRIDE
 alloc KSTACK_FAULT     := 1040            # TASK_MAX + CORE_MAX
-alloc KSTACK_SLOTS     := 1104            # and CORE_MAX * IST_COUNT
+alloc KSTACK_GATE      := 1104            # and CORE_MAX * IST_COUNT
+alloc KSTACK_SLOTS     := 1120
 
 # The stack kernel_main runs on: the boot loader sets RSP to 0x9F000, and the
 # page below 0x60000 is its guard.
@@ -67,6 +68,7 @@ alloc BOOT_STACK_TOP   := DIRECT_BASE + 0x9F000
 
 alloc vmm_nx           := 0               # the no-execute bit, or 0 without NX
 alloc vmm_kernel_pml4  := 0               # virtual address of the kernel's PML4
+alloc vmm_global       := PTE_G           # for pages that are the same in all tables, or 0: see apart.omg
 alloc vmm_ready        := 0
 alloc vmm_oom          := 0
 alloc vmm_device_next  := 0               # how much of DEVICE_SPACE is used
@@ -102,14 +104,19 @@ proc vmm_map(pml4, va, phys, flags) {
     alloc t := pml4
     alloc level := 3
     loop level > 0 {
-        t := vmm_table_at(t + vmm_index(va, level) * 8, dir_flags)
+        alloc at := t + vmm_index(va, level) * 8
+        t := vmm_table_at(at, dir_flags)
         if t == 0 {
             return 0
         }
+        if level == 3 and apart_on != 0 and (flags & PTE_U) != 0 { apart_top(pml4, at) }
         level -= 1
     }
-    __poke64(t + vmm_index(va, 0) * 8, phys | flags | PTE_P)
-    __invlpg(va)
+    alloc entry := t + vmm_index(va, 0) * 8
+    alloc was := __peek64(entry)
+    __poke64(entry, phys | flags | PTE_P)
+    # A processor does not remember that nothing was there.
+    if (was & PTE_P) != 0 { address_forget(va) }
     return 1
 }
 
@@ -134,7 +141,7 @@ proc vmm_map_io(phys, nbytes, caching) {
         return 0
     }
     alloc va := DEVICE_BASE + vmm_device_next
-    if vmm_map_range(vmm_kernel_pml4, va, phys - skip, size, PTE_W | PTE_G | caching | vmm_nx) == 0 {
+    if vmm_map_range(vmm_kernel_pml4, va, phys - skip, size, PTE_W | vmm_global | caching | vmm_nx) == 0 {
         return 0
     }
     vmm_device_next += size
@@ -196,7 +203,7 @@ proc kstack_get(slot) {
                 hal_irq_restore(flags)
                 return 0
             }
-            if vmm_map(vmm_kernel_pml4, va, virt_to_phys(pg), PTE_W | PTE_G | vmm_nx) == 0 {
+            if vmm_map(vmm_kernel_pml4, va, virt_to_phys(pg), PTE_W | vmm_global | vmm_nx) == 0 {
                 pmm_free_page(pg)
                 hal_irq_restore(flags)
                 return 0
@@ -219,7 +226,7 @@ proc fault_stacks_get(core) {
         tss_set_ist(core, IST_DF + i, top)
         i += 1
     }
-    return 1
+    return apart_core(core)
 }
 
 # Whether an address is in the unmapped part below some kernel stack.
@@ -236,7 +243,7 @@ proc kstack_is_guard(va) {
 # === Setup ==================================================================
 
 proc vmm_map_low(from, to, flags) {
-    return vmm_map_range(vmm_kernel_pml4, from, virt_to_phys(from), to - from, flags | PTE_G)
+    return vmm_map_range(vmm_kernel_pml4, from, virt_to_phys(from), to - from, flags | vmm_global)
 }
 
 # The memory above 4 GiB, in the same direct map: only what the firmware calls
@@ -260,7 +267,7 @@ proc vmm_map_high(pdpt, rw) {
             if pd == 0 {
                 return 0
             }
-            __poke64(pd + (__lsr(pg, 9) & 511) * 8, (pg << 12) | PTE_P | PTE_PS | PTE_G | rw)
+            __poke64(pd + (__lsr(pg, 9) & 511) * 8, (pg << 12) | PTE_P | PTE_PS | vmm_global | rw)
             pg += 512
         }
     }
@@ -301,7 +308,7 @@ proc vmm_init() {
         }
         loop i < 512 {
             alloc phys := (g << 30) + (i << 21)
-            __poke64(pd + i * 8, phys | PTE_P | PTE_PS | PTE_G | rw)
+            __poke64(pd + i * 8, phys | PTE_P | PTE_PS | vmm_global | rw)
             i += 1
         }
         g += 1
@@ -327,7 +334,7 @@ proc vmm_init() {
     vmm_map_low(code_start, data_start, rx)
     vmm_map_low(data_start, image_end, rw)
 
-    if fault_stacks_get(0) == 0 or vmm_oom != 0 {
+    if apart_init() == 0 or fault_stacks_get(0) == 0 or vmm_oom != 0 {
         return 0
     }
     idt_set_ist(VEC_DF, IST_DF)
@@ -339,7 +346,7 @@ proc vmm_init() {
     __poke8(IDT_ADDR + 3 * 16 + 5, 0xEE)
 
     __write_cr3(virt_to_phys(vmm_kernel_pml4))
-    cpu_write_cr4(cpu_read_cr4() | CR4_PGE)
+    cpu_write_cr4(cpu_read_cr4() | CR4_PGE | (apart_pcid != 0 ? CR4_PCIDE : 0))
     # Without WP, ring 0 ignores the read-only bit.
     cpu_write_cr0(cpu_read_cr0() | CR0_WP | CR0_NE)
     vmm_ready := 1

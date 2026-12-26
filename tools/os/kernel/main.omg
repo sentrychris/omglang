@@ -1143,6 +1143,72 @@ proc selftest_fs_kept() {
     return ok
 }
 
+# How many pages of the kernel's a program's tables have in them, or -1 if one is not where the
+# kernel has it or if ring 3 may use it.
+proc st_shown(twin) {
+    alloc n := 0
+    alloc top := PML4_DIRECT
+    loop top < 512 {
+        alloc e := __peek64(twin + top * 8)
+        if (e & PTE_P) != 0 {
+            alloc inside := st_shown_in(phys_to_virt(e & PTE_ADDR_MASK), 2, top << 39)
+            if inside < 0 or (e & PTE_U) != 0 { return -1 }
+            n += inside
+        }
+        top += 1
+    }
+    return n
+}
+
+proc st_shown_in(table, level, va) {
+    alloc n := 0
+    alloc i := 0
+    loop i < 512 {
+        alloc e := __peek64(table + i * 8)
+        alloc at := va + (i << (12 + level * 9))
+        i += 1
+        if (e & PTE_P) == 0 { continue }
+        if (e & PTE_U) != 0 { return -1 }
+        if level == 0 {
+            if ((vmm_entry(vmm_kernel_pml4, at) ^ e) & PTE_ADDR_MASK) != 0 { return -1 }
+            n += 1
+        } else {
+            if (e & PTE_PS) != 0 { return -1 }
+            alloc inside := st_shown_in(phys_to_virt(e & PTE_ADDR_MASK), level - 1, at)
+            if inside < 0 { return -1 }
+            n += inside
+        }
+    }
+    return n
+}
+
+# What a program's own page tables have in them (apart.omg): its memory, and of the kernel only
+# the few pages that the way in needs.
+proc selftest_apart() {
+    alloc space := as_new()
+    if space == 0 { return 0 }
+    alloc ok := 1
+    alloc base := USER_MMAP_BASE
+    if as_add(space, base, base + 0x4000, AREA_WRITE) == 0 or copy_to_user(space, base, CPU_OPS, 8) == 0 { ok := 0 }
+    alloc pml4 := __peek64(space + AS_PML4)
+    alloc twin := phys_to_virt(__peek64(pml4 + APART_TWIN))
+    if vmm_entry(twin, base) != vmm_entry(pml4, base) or vmm_entry(twin, base) == 0 { ok := 0 }
+    # The kernel's tables do not let it run anything there.
+    if vmm_nx != 0 and __peek64(pml4 + vmm_index(base, 3) * 8) >= 0 { ok := 0 }
+    if __peek64(twin + vmm_index(base, 3) * 8) < 0 { ok := 0 }
+    # A page that comes later is in both.
+    if copy_to_user(space, base + 0x1000, CPU_OPS, 8) == 0 or vmm_entry(twin, base + 0x1000) == 0 { ok := 0 }
+    # Not the heap, nor other memory, nor the kernel's data and code, nor any task's stack.
+    if vmm_entry(twin, space) != 0 or vmm_entry(twin, twin) != 0 or vmm_entry(twin, __sym("kernel_data")) != 0 { ok := 0 }
+    if vmm_entry(twin, selftest_apart) != 0 or vmm_entry(twin, BOOT_INFO) != 0 { ok := 0 }
+    if vmm_entry(twin, kstack_top(1) - 8) != 0 or vmm_entry(twin, BOOT_STACK_TOP - 8) != 0 or vmm_entry(twin, DIRECT_BASE + 0x400000) != 0 { ok := 0 }
+    # GDT, IDT, CPU_OPS and TSS, one or two for the stubs, and five stacks for each core.
+    alloc n := st_shown(twin)
+    if n < 5 + 5 * core_count or n > 6 + 5 * core_count { ok := 0 }
+    as_free(space)
+    return ok
+}
+
 # An address space: areas join, split and refuse to overlap; memory comes on
 # first use and goes back; and nothing outside the areas can be reached.
 proc selftest_uvm() {
@@ -1648,6 +1714,9 @@ proc kernel_boot_selftest() {
 
     st_check("fpu-switch", selftest_fpu())
     st_check("address-space", st_try(selftest_uvm))
+    if apart_on != 0 {
+        st_check("apart", st_try(selftest_apart))
+    }
     st_report("elf-loader", st_try(selftest_elf))
     st_report("program", st_try(selftest_program))
 
@@ -1778,6 +1847,7 @@ proc kernel_main() {
     fault_init()
     cpu_ops_init()
     cpu_fpu_init()
+    apart_decide()
     core_ops_init()
     aes_init()
     efi_asm()
@@ -1800,6 +1870,12 @@ proc kernel_main() {
     ser_dec(vmm_nx != 0)
     ser_puts(")")
     ser_nl()
+    if apart_on != 0 {
+        ser_puts("[OMG-OS] The kernel is not in the page tables of programs (pcid=")
+        ser_dec(apart_pcid)
+        ser_puts(")")
+        ser_nl()
+    }
 
     # From here on, a kernel that has to stop can say so on the screen.
     draw_init()
