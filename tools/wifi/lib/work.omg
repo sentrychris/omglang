@@ -1,0 +1,199 @@
+;;;omg
+
+# tools/wifi/lib/work.omg
+#
+# The registers of a chip behind USB, and what is to be done with them, in its order. Every
+# answer of a USB device comes later, and still a driver can be read from top to bottom:
+#
+#     w.read(POWER, proc(v) { if v & 1 == 0 { w.write(POWER, v | 1) } })
+#     w.pause(2)
+#     w.write(CLOCK, 5)
+#
+# Each of these only says what is to be done. What is said inside of a proc that got an answer
+# comes before everything else that is still waiting, so the clock comes last here. Nobody waits
+# for one write before the next: USB keeps what goes to one endpoint in its order. Between two
+# endpoints it does not, so there everything has to be through first.
+#
+# The requests are those of the chips of Ralink and MediaTek.
+
+import "std/bytes" as bytes
+
+alloc TO := 0x40                        # a request of the maker's own, to the device
+alloc FROM := 0xC0
+alloc WRITE := 2
+alloc READ := 7
+alloc WRITE_LOAD := 0x46                # other registers, which are for its firmware
+alloc READ_LOAD := 0x47
+
+alloc NOTHING := to_bytes([])
+
+class Work {
+    # `broken(why)` is called once, when the chip does not do what it should.
+    proc init(link, jobs, broken) {
+        self.link := link
+        self.jobs := jobs
+        self.broken := broken
+        self.list := []
+        self.first := none              # what is said right now, inside of an answer
+        self.busy := false              # something waits for an answer or for some time
+        self.open := 0                  # writes that are on their way,
+        self.way := 0                   # to which endpoint,
+        self.quiet := none              # and what waits until they have come
+        self.over := false
+    }
+
+    # --- the order ------------------------------------------------------------------
+
+    proc add(step) {
+        if self.first != none {
+            append(self.first, step)
+            return none
+        }
+        append(self.list, step)
+        return self._go()
+    }
+    proc _go() {
+        loop not self.busy and not self.over and self.first == none and length(self.list) > 0 {
+            self._now(list_pop(self.list, 0))
+        }
+        return none
+    }
+    proc _now(what) {
+        alloc outer := self.first
+        self.first := []
+        what()
+        alloc more := self.first
+        self.first := outer
+        if length(more) > 0 { self.list := more + self.list }
+        return none
+    }
+    # What a step has waited for is there.
+    proc _back(what) {
+        if self.over { return none }
+        self.busy := false
+        self._now(what)
+        return self._go()
+    }
+    # Do this when nothing is on its way to another endpoint any more.
+    proc _to(way, what) {
+        if self.open == 0 or self.way == way {
+            self.way := way
+            return what()
+        }
+        self.busy := true
+        return self._when_quiet(proc() { return self._back(proc() { return self._to(way, what) }) })
+    }
+    proc _add_to(way, what) { return self.add(proc() { return self._to(way, what) }) }
+    proc fail(why) {
+        if self.over { return none }
+        self.over := true
+        self.list := []
+        return self.broken(why)
+    }
+
+    # --- what can be done -----------------------------------------------------------
+
+    proc write(at, v) { return self._add_to(0, proc() { return self._write(at, v) }) }
+    proc _write(at, v) {
+        self._send(TO, WRITE, v & 0xFFFF, at, NOTHING)
+        return self._send(TO, WRITE, v >> 16 & 0xFFFF, at + 2, NOTHING)
+    }
+    proc _send(kind, request, value, index, b) {
+        self.open += 1
+        return self.link.control(kind, request, value, index, 0, b, proc(code, back) { return self._sent(code) })
+    }
+    proc _sent(code) {
+        self.open -= 1
+        if code < 0 { return self.fail(f"it does not take what we write (number {-code})") }
+        if self.open == 0 and self.quiet != none {
+            alloc then := self.quiet
+            self.quiet := none
+            return then()
+        }
+        return none
+    }
+    # [[register, value], ...]
+    proc write_all(list) {
+        return self._add_to(0, proc() {
+            for one in list { self._write(one[0], one[1]) }
+            return none
+        })
+    }
+    # The same in `n` registers one after the other.
+    proc fill(at, v, n) {
+        return self._add_to(0, proc() {
+            for i in 0..n { self._write(at + 4 * i, v) }
+            return none
+        })
+    }
+
+    # then(value)
+    proc read(at, then) { return self.read_many(at, 4, proc(b) { return then(bytes.read_u32_le(b, 0)) }) }
+    # then(bytes)
+    proc read_many(at, n, then) {
+        return self._add_to(0, proc() {
+            self.busy := true
+            return self.link.control(FROM, READ, 0, at, n, none, proc(code, b) {
+                if code != n { return self.fail(f"register {at} cannot be read (number {-code})") }
+                return self._back(proc() { return then(b) })
+            })
+        })
+    }
+    proc change(at, off, on) { return self.read(at, proc(v) { return self.write(at, v & ~off | on) }) }
+
+    proc write_load(at, v) { return self._add_to(0, proc() { return self._send(TO, WRITE_LOAD, 0, at, bytes.u32_le(v)) }) }
+    proc read_load(at, then) {
+        return self._add_to(0, proc() {
+            self.busy := true
+            return self.link.control(FROM, READ_LOAD, 0, at, 4, none, proc(code, b) {
+                if code != 4 { return self.fail(f"it does not say how its firmware is (number {-code})") }
+                return self._back(proc() { return then(bytes.read_u32_le(b, 0)) })
+            })
+        })
+    }
+    proc control(request, value, index, b) { return self._add_to(0, proc() { return self._send(TO, request, value, index, b) }) }
+
+    # Bytes to another endpoint.
+    proc send(endpoint, b) {
+        return self._add_to(endpoint, proc() {
+            self.open += 1
+            return self.link.send(endpoint, b, proc(code, back) { return self._sent(code) })
+        })
+    }
+
+    # Call this when everything before it has been done.
+    proc call(then) {
+        return self.add(proc() {
+            self.busy := true
+            return self._when_quiet(proc() { return self._back(then) })
+        })
+    }
+    proc _when_quiet(then) {
+        if self.open == 0 { return then() }
+        self.quiet := then
+        return none
+    }
+    proc pause(ms) {
+        return self.add(proc() {
+            self.busy := true
+            return self._when_quiet(proc() { return self.jobs.at(ms, proc() { return self._back(proc() { return none }) }) })
+        })
+    }
+
+    # Read until the bits of `mask` are `want`, at most so long. Otherwise `else_do()`.
+    proc until(at, mask, want, ms, else_do) {
+        return self.add(proc() {
+            alloc end := clock_ms() + ms
+            alloc again := none
+            again := proc() {
+                return self.read(at, proc(v) {
+                    if v & mask == want { return none }
+                    if clock_ms() > end { return else_do() }
+                    self.pause(1)
+                    return self.add(again)
+                })
+            }
+            return again()
+        })
+    }
+}
