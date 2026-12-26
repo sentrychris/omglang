@@ -1,4 +1,4 @@
-<!-- Translated from English page 8f18c236. -->
+<!-- Translated from English page 785e1e64. -->
 
 # Impostazioni
 
@@ -14,6 +14,10 @@ la rete e le persone.
 - **Audio**: il volume, per tutto e per ogni programma che suona
 - **Rete**: come è collegato il computer; l’indirizzo viene dal router, oppure lo scrive Lei
 - **Persone**: il Suo nome e la Sua password, e chi altro usa il computer
+- **Disco cifrato**: le password che aprono il disco all’avvio del computer, e una chiave di
+  ripristino. Solo dove i file sono cifrati
+- **Aggiornamenti**: una nuova versione del sistema da un file, o ritorno a quella precedente.
+  Vedi [Aggiornamenti](updates.md)
 - **Questo computer**: il sistema, il processore, la memoria
 
 Una modifica vale subito. Per la rete e le altre persone viene chiesta la Sua password.

@@ -13,6 +13,10 @@ network and the people.
 - **Network**: how the computer is connected; the address comes from the router, or
   you type it
 - **People**: your name and password, and who else uses the computer
+- **Encrypted disk**: the passwords that open the disk when the computer starts, and a recovery
+  key. Only where the files are encrypted
+- **Updates**: a new version of the system from a file, or back to the one before it. See
+  [Updates](updates.md)
 - **This computer**: the system, the processor, the memory
 
 A change counts at once. For the network and other people it asks for your password.

@@ -1,4 +1,4 @@
-<!-- Translated from English page 8f18c236. -->
+<!-- Translated from English page 785e1e64. -->
 
 # Einstellungen
 
@@ -15,6 +15,10 @@ Ton, das Netzwerk und die Benutzer.
 - **Netzwerk**: wie der Computer verbunden ist; die Adresse kommt vom Router, oder Sie
   tippen sie ein
 - **Benutzer**: Ihr Name und Passwort, und wer den Computer sonst benutzt
+- **Verschlüsselter Datenträger**: die Passwörter, die ihn öffnen, wenn der Computer startet,
+  und ein Wiederherstellungsschlüssel. Nur wo die Dateien verschlüsselt sind
+- **Aktualisierungen**: eine neue Version des Systems aus einer Datei oder zurück zur vorigen.
+  Siehe [Aktualisierungen](updates.md)
 - **Dieser Computer**: das System, der Prozessor, der Arbeitsspeicher
 
 Eine Änderung gilt sofort. Für das Netzwerk und andere Benutzer werden Sie nach Ihrem

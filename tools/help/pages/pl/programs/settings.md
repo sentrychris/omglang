@@ -1,4 +1,4 @@
-<!-- Translated from English page 8f18c236. -->
+<!-- Translated from English page 785e1e64. -->
 
 # Ustawienia
 
@@ -14,6 +14,10 @@ Okno do ustawiania wyglądu pulpitu, jego języka, klawiatury, zegara, dźwięku
 - **Dźwięk**: jak głośno, dla wszystkiego i dla każdego programu, który coś odtwarza
 - **Sieć**: jak komputer jest połączony; adres przychodzi z routera albo wpisujesz go
 - **Osoby**: twoje imię i hasło oraz kto jeszcze używa komputera
+- **Zaszyfrowany dysk**: hasła, które otwierają dysk przy uruchamianiu komputera, i klucz
+  odzyskiwania. Tylko tam, gdzie pliki są zaszyfrowane
+- **Aktualizacje**: nowa wersja systemu z pliku albo powrót do poprzedniej. Zobacz
+  [Aktualizacje](updates.md)
 - **Ten komputer**: system, procesor, pamięć
 
 Zmiana działa od razu. Przy sieci i innych osobach trzeba podać swoje hasło.

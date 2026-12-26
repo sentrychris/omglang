@@ -1,4 +1,4 @@
-<!-- Translated from English page ca6f91c3. -->
+<!-- Translated from English page 204f2ce8. -->
 
 # Archivos y carpetas
 
@@ -22,11 +22,21 @@ la representa. Los textos nuevos, las imágenes de la pantalla y lo que extrae t
 
 ## Memorias USB
 
-Una memoria USB aparece un momento después de conectarla: Archivos la muestra a la izquierda, y sus
-archivos están en `/media`. Antes de sacarla, espere a que todo esté copiado y unos segundos más:
-entonces todo está en la memoria.
+Una memoria USB aparece un momento después de conectarla: Archivos la muestra a la izquierda, y
+sus archivos están en `/media`. Antes de sacarla, haga clic allí en su nombre con el botón
+derecho y elija «Expulsar»: un mensaje dice cuándo está todo escrito.
 
-Las memorias y tarjetas de hasta 32 GB suelen tener FAT32, que se lee y se escribe.
+Las memorias y tarjetas tienen FAT32 o exFAT, que se leen y se escriben. Los archivos de
+Windows (NTFS) y Linux (ext4, btrfs) solo se pueden leer. Si una memoria está cifrada, el
+escritorio pide su contraseña.
+
+[Memorias USB](../programs/sticks.md) borra una memoria y la cifra.
+
+## Copias de seguridad
+
+Un disco puede estropearse y un equipo puede ser robado. [Copias de
+seguridad](../programs/backup.md) guarda versiones anteriores de sus archivos en una memoria,
+también por sí solo cada vez que se conecta, y recupera archivos sueltos.
 
 ## Archivos ocultos
 

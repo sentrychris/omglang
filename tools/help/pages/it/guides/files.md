@@ -1,4 +1,4 @@
-<!-- Translated from English page ca6f91c3. -->
+<!-- Translated from English page 204f2ce8. -->
 
 # File e cartelle
 
@@ -19,13 +19,23 @@ Ci sono anche i testi nuovi, le immagini dello schermo e ciò che estrae.
 - **Fare posto**: [Spazio su disco](../programs/space.md) mostra che cosa ne occupa di più. Ciò che è nel
   cestino occupa posto finché il cestino non viene svuotato.
 
-## Chiavette
+## Chiavette USB
 
-Una chiavetta USB appare un momento dopo che è stata inserita: File la mostra a sinistra, e i suoi file sono in
-`/media`. Prima di toglierla aspetti che tutto sia copiato, e ancora qualche secondo: allora è tutto sulla
-chiavetta.
+Una chiavetta USB appare un momento dopo che è stata inserita: File la mostra a sinistra, e i
+suoi file sono in `/media`. Prima di toglierla, faccia clic lì sul suo nome con il pulsante
+destro e scelga «Espelli»: un messaggio dice quando tutto è scritto.
 
-Le chiavette e le schede di memoria fino a 32 GB hanno per lo più FAT32, che viene letto e scritto.
+Le chiavette e le schede di memoria hanno FAT32 o exFAT, che vengono letti e scritti. I file di
+Windows (NTFS) e Linux (ext4, btrfs) si possono solo leggere. Se una chiavetta è cifrata, il
+desktop chiede la sua password.
+
+[Chiavette USB](../programs/sticks.md) cancella una chiavetta e la cifra.
+
+## Backup
+
+Un disco si può rompere e un computer può essere rubato. [Backup](../programs/backup.md)
+conserva versioni precedenti dei Suoi file su una chiavetta, anche da solo ogni volta che viene
+inserita, e recupera singoli file.
 
 ## File nascosti
 
