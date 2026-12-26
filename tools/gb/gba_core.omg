@@ -573,7 +573,7 @@ proc init_hle_bios() {
     #   0x00C0: STRHNE r2, [r12, #-8]
     #   0x00C4: MOV  r2, #1
     #   0x00C8: STRB r2, [r12, #0x208]      ; IME = 1
-    #   0x00CC: BNE  0x00D8
+    #   0x00CC: BNE  0x0108
     #   0x00D0: STRB r3, [r12, #0x301]      ; HALTCNT: sleep until an interrupt
     #   0x00D4: B    0x00B0
     #   0x00D8: MSR  cpsr_c, #0x93
@@ -586,15 +586,30 @@ proc init_hle_bios() {
     # the cycles in r12 pass.
     #   0x0100: SWI  0xF00000
     #   0x0104: B    0x00D8
+    #
+    # 0x0108: ten instructions that do nothing, because the real IntrWait takes
+    # that much longer from the interrupt to its end. Games that count in cycles
+    # after it would see the difference.
+    #   0x0130: B    0x00D8
+    #
+    # 0x0134: Halt, with 0x04000000 in r12, and as long a way out as there.
+    #   0x0134: STRB r2, [r12, #0x301]
+    #   0x0138: five instructions that do nothing
+    #   0x014C: B    0x00D8
     alloc code := [
         0xE92D5004, 0xE14F2000, 0xE92D0004, 0xE3A0C404, 0xE3A03000, 0xE321F013,
         0xE3500000, 0x0A000003, 0xE5CC3208, 0xE15C20B8, 0xE1C22001, 0xE14C20B8,
         0xE5CC3208, 0xE15C20B8, 0xE0120001, 0x11C22001, 0x114C20B8, 0xE3A02001,
-        0xE5CC2208, 0x1A000001, 0xE5CC3301, 0xEAFFFFF5, 0xE321F093, 0xE8BD0004,
+        0xE5CC2208, 0x1A00000D, 0xE5CC3301, 0xEAFFFFF5, 0xE321F093, 0xE8BD0004,
         0xE16FF002, 0xE8BD5004, 0xE1B0F00E]
     for n in 0..length(code) { bios_put32(hle_bios, 0x0080 + (n << 2), code[n]) }
     bios_put32(hle_bios, 0x0100, 0xEFF00000)
     bios_put32(hle_bios, 0x0104, 0xEAFFFFF3)
+    for n in 0..10 { bios_put32(hle_bios, 0x0108 + (n << 2), 0xE1A00000) }
+    bios_put32(hle_bios, 0x0130, 0xEAFFFFE8)
+    bios_put32(hle_bios, 0x0134, 0xE5CC2301)
+    for n in 0..5 { bios_put32(hle_bios, 0x0138 + (n << 2), 0xE1A00000) }
+    bios_put32(hle_bios, 0x014C, 0xEAFFFFE1)
 
     hle_bios_ready := true
 }
@@ -922,7 +937,7 @@ proc set_cpsr(val) {
     fiq_disable := (val & 0x40) != 0
     thumb_mode := (val & 0x20) != 0
     cpu_switch_mode(val & 0x1F)
-    if was_dis and not irq_disable { irq_look(cpu_cyc) }
+    if was_dis and not irq_disable { irq_look_in(cpu_cyc, 0) }
 }
 
 proc get_spsr() {
@@ -1519,7 +1534,7 @@ proc timer_read_cnt(t) {
         if (ctrl & 0x84) != 0x80 { return tmr_cnt[t] & 0xFFFF }
     }
     # A program sees the counter as it was 2 cycles ago.
-    return (tmr_cnt[t] + ((cpu_cyc - 2 - tmr_base_cyc[t]) >> TMR_SHIFT[ctrl & 3])) & 0xFFFF
+    return (tmr_cnt[t] + ((cpu_cyc - 1 - tmr_base_cyc[t]) >> TMR_SHIFT[ctrl & 3])) & 0xFFFF
 }
 
 proc timer_write_reload(t, val) {
@@ -1537,7 +1552,7 @@ proc timer_write_ctrl(t, val) {
         if (was & 0x87) != (nv & 0x87) {
             # The dividers run all the time, whether a timer uses them or not.
             alloc sh := TMR_SHIFT[nv & 3]
-            tmr_base_cyc[t] := (cpu_cyc >> sh) << sh
+            tmr_base_cyc[t] := ((cpu_cyc + 1) >> sh) << sh
         }
     }
     timer_next(t)
@@ -1618,13 +1633,17 @@ proc fill_run(dst, n) {
     return true
 }
 
-# What a transfer costs, as DMA does it: 2 cycles for each unit and the waits
-# of both sides.
+# What a transfer costs, as DMA does it: 2 cycles to take over the bus, 2 for
+# each unit and the waits of both sides. From cartridge to cartridge the first
+# store goes on where the load was.
 proc timing_dma(src, dst, n, wide) {
     alloc a := (src >> 24) & 15
     alloc b := (dst >> 24) & 15
-    if wide { return (n << 1) + ws_n32[a] + ws_n32[b] + (n - 1) * (ws_s32[a] + ws_s32[b]) }
-    return (n << 1) + ws_n16[a] + ws_n16[b] + (n - 1) * (ws_s16[a] + ws_s16[b])
+    alloc cost := 2 + (n << 1)
+    if wide { cost += ws_n32[a] + ws_n32[b] + (n - 1) * (ws_s32[a] + ws_s32[b]) }
+    else { cost += ws_n16[a] + ws_n16[b] + (n - 1) * (ws_s16[a] + ws_s16[b]) }
+    if a >= 8 and b >= 8 { cost += ws_s16[b] - ws_n16[b] }
+    return cost
 }
 
 proc dma_run(ch) {
@@ -4262,7 +4281,7 @@ proc bios_lz77(src, dst, vram_mode) {
     }
     # Plain bytes, copies, bytes copied and the flags before each eight.
     alloc load := bios_load(src)
-    alloc cost := 45 + groups * (14 + load) + (out_pos - copied) * (32 + load) + copy_n * (32 + load * 2)
+    alloc cost := 29 + groups * (14 + load) + (out_pos - copied) * (32 + load) + copy_n * (32 + load * 2)
     if vram_mode { return cost + copied * (14 + bios_load(dst)) + (out_pos >> 1) * bios_store(dst) }
     return cost + copied * (10 + bios_load(dst)) + out_pos * bios_store(dst)
 }
@@ -4344,7 +4363,7 @@ proc bios_huff(src, dst) {
     }
     # A bit is a step in the tree, and 32 of them are read at a time.
     alloc load := bios_load(src)
-    return 45 + steps * (14 + load) + (steps >> 5) * (10 + load * 2) + (written >> 2) * (30 + load * 4 + bios_store(dst) * 2)
+    return 29 + steps * (14 + load) + (steps >> 5) * (10 + load * 2) + (written >> 2) * (30 + load * 4 + bios_store(dst) * 2)
 }
 
 proc bios_rle(src, dst, vram_mode) {
@@ -4392,7 +4411,7 @@ proc bios_rle(src, dst, vram_mode) {
             }
         }
     }
-    return 45 + groups * (20 + bios_load(src)) + out_pos * (10 + bios_store(dst)) + plain * (4 + bios_load(src))
+    return 29 + groups * (20 + bios_load(src)) + out_pos * (10 + bios_store(dst)) + plain * (4 + bios_load(src))
 }
 
 proc bios_diff8(src, dst, vram_mode) {
@@ -4412,7 +4431,7 @@ proc bios_diff8(src, dst, vram_mode) {
         }
         out_pos += 1
     }
-    return 45 + out_pos * (10 + bios_load(src) + bios_store(dst))
+    return 29 + out_pos * (10 + bios_load(src) + bios_store(dst))
 }
 
 proc bios_diff16(src, dst) {
@@ -4428,7 +4447,7 @@ proc bios_diff16(src, dst) {
         dp := (dp + 2) & 0xFFFFFFFF
         out_pos += 2
     }
-    return 45 + (out_pos >> 1) * (10 + bios_load(src) + bios_store(dst))
+    return 29 + (out_pos >> 1) * (10 + bios_load(src) + bios_store(dst))
 }
 
 # === Built-in BIOS Calls ======================================================
@@ -4443,17 +4462,29 @@ proc bios_load(a) { return 2 + ws_n16[(a >> 24) & 15] }
 proc bios_store(a) { return 1 + ws_n16[(a >> 24) & 15] }
 
 proc bios_wait(cycles, ret_pc) {
+    # Entering and leaving: the BIOS reads the number of the call out of the
+    # program, and at the end the processor fetches from there again.
+    alloc at := (ret_pc >> 24) & 15
+    alloc refill := ws_n32[at] + ws_s32[at]
+    if thumb_mode { refill := ws_n16[at] + ws_s16[at] }
     # int(): without it the compiler loses the type of every cycle count.
-    alloc n := int(cycles) + 45            # entering and leaving
+    alloc n := int(cycles) + 45 + ws_n16[at] + refill
     if cpu_cyc + n <= next_event_cyc {
         cpu_cyc += n
         return none
     }
     # Something happens before the call ends, an interrupt perhaps, and that
     # must not be late. So the processor waits at 0x0100 with the rest in r12.
-    alloc old := get_cpsr()
-    n -= 22                                # what the way through 0x0100 takes
+    n -= 19 + refill                       # what the way through 0x0100 takes
     if n < 1 { n := 1 }
+    bios_go(0x00000100, ret_pc)
+    reg_set(12, n)
+}
+
+# Goes on in the code of the BIOS, which leaves through 0x00D8 and finds there on
+# the stack what the program had.
+proc bios_go(pc, ret_pc) {
+    alloc old := get_cpsr()
     cpu_switch_mode(0x13)
     alloc sp := (reg_get(13) - 16) & 0xFFFFFFFF
     write32(sp, old)
@@ -4461,22 +4492,24 @@ proc bios_wait(cycles, ret_pc) {
     write32(sp + 8, reg_get(12))
     write32(sp + 12, ret_pc)
     reg_set(13, sp)
-    reg_set(12, n)
     thumb_mode := false
-    cpu_pc := 0x00000100
+    cpu_pc := pc
     cpu_branched := true
 }
 
 proc bios_wait_more() {
     alloc n := next_event_cyc - cpu_cyc
     if n < 1 { n := 1 }
-    if n > reg_get(12) { n := reg_get(12) }
-    cpu_cyc += n
-    reg_set(12, reg_get(12) - n)
-    if reg_get(12) > 0 {
-        cpu_pc := 0x00000100
-        cpu_branched := true
+    alloc rest := reg_get(12) - n
+    if rest <= 3 {
+        cpu_cyc += reg_get(12)
+        reg_set(12, 0)
+        return none
     }
+    cpu_cyc += n
+    reg_set(12, rest - 3)                  # coming here again takes 3
+    cpu_pc := 0x00000100
+    cpu_branched := true
 }
 
 proc bit_length(v) {
@@ -4510,32 +4543,38 @@ proc bios_div(num, den) {
 proc bios_atan2(x, y) {
     reg_set(3, 0x170)
     if y == 0 {
-        if x < 0 { return 0x8000 }
-        return 0
+        if x < 0 { reg_set(0, 0x8000) } else { reg_set(0, 0) }
+        return 11
     }
     if x == 0 {
-        if y < 0 { return 0xC000 }
-        return 0x4000
+        if y < 0 { reg_set(0, 0xC000) } else { reg_set(0, 0x4000) }
+        return 11
     }
     alloc ax := x
     alloc ay := y
     if ax < 0 { ax := -ax }
     if ay < 0 { ay := -ay }
     alloc res := 0
+    alloc quotient := 0
     if ax > ay or (ax == ay and (x > 0 or y > 0)) {
-        res := bios_atan(bios_div_trunc(s32((y << 14) & 0xFFFFFFFF), x))
+        quotient := bios_div_trunc(s32((y << 14) & 0xFFFFFFFF), x)
+        res := bios_atan(quotient)
         if x < 0 { res += 0x8000 }
     } else {
-        res := 0x4000 - bios_atan(bios_div_trunc(s32((x << 14) & 0xFFFFFFFF), y))
+        quotient := bios_div_trunc(s32((x << 14) & 0xFFFFFFFF), y)
+        res := 0x4000 - bios_atan(quotient)
         if y < 0 { res += 0x8000 }
     }
     reg_set(1, atan_a & 0xFFFFFFFF)
-    return res & 0xFFFF
+    reg_set(0, res & 0xFFFF)
+    if quotient < 0 { quotient := -quotient }
+    # What ArcTan takes, a division, and the way to them.
+    return 53 + 11 + 13 * bit_length(quotient) + 37
 }
 
 # The square root, found as the BIOS finds it to know how long that takes.
 proc bios_sqrt(x) {
-    alloc cycles := 53
+    alloc cycles := 15
     alloc upper := x
     alloc bound := 1
     loop bound < upper {
@@ -4545,7 +4584,7 @@ proc bios_sqrt(x) {
     }
     if x == 0 {
         reg_set(0, 0)
-        return cycles
+        return 53
     }
     loop true {
         cycles += 6
@@ -4597,13 +4636,14 @@ proc bios_cpu_set() {
     if (dst >> 25) != 7 { dst &= 0x100000000 - step }
     alloc a := (src >> 24) & 15
     alloc b := (dst >> 24) & 15
+    alloc once := 45
     alloc each := 6
     if wide {
         each += ws_n32[b]
-        if not fill { each += 3 + ws_n32[a] }
+        if fill { once := 46 + ws_n32[a] } else { each += 3 + ws_n32[a] once := 46 }
     } else {
         each += ws_n16[b]
-        if not fill { each += 3 + ws_n16[a] }
+        if fill { once := 50 + ws_n16[a] } else { each += 3 + ws_n16[a] }
     }
     alloc i := 0
     if fill {
@@ -4620,7 +4660,7 @@ proc bios_cpu_set() {
                 write16(dst + 2, v)
                 ok := fill_run(dst, size)
             }
-            if ok { return 30 + n * each }
+            if ok { return once + n * each }
         }
         loop i < size {
             if wide { write32(dst + i, v) } else { write16(dst + i, v) }
@@ -4632,7 +4672,7 @@ proc bios_cpu_set() {
             i += step
         }
     }
-    return 30 + n * each
+    return once + n * each
 }
 
 proc bios_cpu_fast_set() {
@@ -4643,10 +4683,12 @@ proc bios_cpu_fast_set() {
     if n == 0 or (src & 0x0E000000) == 0 or ((src + size) & 0x0E000000) == 0 { return 20 }
     if (src >> 25) != 7 { src &= 0xFFFFFFFC }
     if (dst >> 25) != 7 { dst &= 0xFFFFFFFC }
+    alloc once := 48
     alloc each := 13 + timing_block_more((dst >> 24) & 15, 8)
     alloc i := 0
     if (reg_get(2) & 0x01000000) != 0 {
         alloc v := read32(src)
+        once := 58 + ws_n32[(src >> 24) & 15]
         write32(dst, v)
         if not fill_run(dst, size) {
             loop i < size {
@@ -4663,7 +4705,7 @@ proc bios_cpu_fast_set() {
             }
         }
     }
-    return 40 + (n >> 3) * each
+    return once + (n >> 3) * each
 }
 
 proc exec_swi(swi_num, cur_pc, is_thumb) {
@@ -4806,7 +4848,9 @@ proc exec_swi(swi_num, cur_pc, is_thumb) {
 
     if swi_num == 0x02 or swi_num == 0x03 {
         # Halt / Stop
-        cpu_halted := true
+        bios_go(0x00000134, ret_pc)
+        reg_set(2, 0)
+        reg_set(12, 0x04000000)
         return none
     }
 
@@ -4838,8 +4882,7 @@ proc exec_swi(swi_num, cur_pc, is_thumb) {
         return none
     }
     if swi_num == 0x0A {
-        reg_set(0, bios_atan2(s32(reg_get(0)), s32(reg_get(1))))
-        bios_wait(170, ret_pc)
+        bios_wait(bios_atan2(s32(reg_get(0)), s32(reg_get(1))), ret_pc)
         return none
     }
     if swi_num == 0x0B { bios_wait(bios_cpu_set(), ret_pc) return none }
@@ -4884,7 +4927,7 @@ proc exec_swi(swi_num, cur_pc, is_thumb) {
             dst := (dst + 16) & 0xFFFFFFFF
             i += 1
         }
-        bios_wait(45 + cnt * (110 + bios_load(src) * 9 + bios_store(dst) * 8), ret_pc)
+        bios_wait(29 + cnt * (110 + bios_load(src) * 9 + bios_store(dst) * 8), ret_pc)
         return none
     }
 
@@ -4914,7 +4957,7 @@ proc exec_swi(swi_num, cur_pc, is_thumb) {
             dst := (dst + step * 4) & 0xFFFFFFFF
             i += 1
         }
-        bios_wait(45 + cnt * (70 + bios_load(src) * 3 + bios_store(dst) * 4), ret_pc)
+        bios_wait(29 + cnt * (70 + bios_load(src) * 3 + bios_store(dst) * 4), ret_pc)
         return none
     }
 
@@ -4955,7 +4998,7 @@ proc exec_swi(swi_num, cur_pc, is_thumb) {
             i += 1
         }
         alloc units := slen * 8 // sw
-        bios_wait(45 + slen * (8 + bios_load(src)) + units * 14 + (units * dw >> 5) * (4 + bios_store(dst) * 2), ret_pc)
+        bios_wait(29 + slen * (8 + bios_load(src)) + units * 14 + (units * dw >> 5) * (4 + bios_store(dst) * 2), ret_pc)
         return none
     }
 
@@ -5004,7 +5047,7 @@ proc cpu_enter_irq() {
     cpu_pc := 0x00000018
     pipe_pc := -1
     cpu_halted := false
-    cpu_cyc += tm_b32[0]
+    cpu_cyc += tm_b32[0] + 4
 }
 
 # === Memory Timing ===========================================================
@@ -8225,9 +8268,10 @@ proc process_events() {
 }
 
 # The processor notices an interrupt 7 cycles after it was raised or allowed.
-proc irq_look(now) {
+proc irq_look(now) { irq_look_in(now, 6) }
+proc irq_look_in(now, d) {
     if (reg_ie & reg_if) != 0 and irq_at == INF_CYC {
-        irq_at := now + 7
+        irq_at := now + d
         if irq_at < next_event_cyc { next_event_cyc := irq_at }
     }
 }
@@ -8954,7 +8998,7 @@ proc load_state(state_bytes) {
     cpu_branched := false
     irq_check_pending := notice == 16
     irq_at := INF_CYC
-    if notice >= 1 and notice <= 7 { irq_at := cpu_cyc + notice }
+    if notice >= 0 and notice <= 30 { irq_at := cpu_cyc + notice }
 
     # Interrupts & system
     reg_ie := ss_get_u16(data, pos) & 0x3FFF pos += 2
