@@ -93,6 +93,7 @@ that system measure itself once.
 2. Sleep with the lid closed. Neither start has it: the screen is dark, the game stands still, and
    it switches off after ten minutes.
 3. Make the own kernel the normal start once it has run for hours.
-4. For ARM: `usercopy.omg` (`usercopy_can` returns 0), `ptrace`, `coredump.omg` and
-   `laststop.omg`, which know the registers of x86-64 only; USB; accesses that are ordered only
+4. For ARM: `usercopy.omg` (`usercopy_can` returns 0), `ptrace`, core files and the report of
+   `laststop.omg`, which know the registers of x86-64 only, seccomp (its filters would have to
+   see ARM's numbers of the calls); USB; accesses that are ordered only
    where the kernel needs it.
