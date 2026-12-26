@@ -35,6 +35,9 @@ case $2 in
         mv "$DIR/trouble/power.new" "$DIR/trouble/power" ;;
     space)
         printf '[Desktop Entry]\nType=Application\nName=Disk space\nExec=%s/other "Disk space" 300 200 886644 %s/space\n' "$BIN" "$DIR" > "$DIR/data/applications/space.desktop" ;;
+    own) OMG_THEME=light OMG_SCALE=1 exec "$BIN/looks" Own "$DIR/own" ;;
+    light)
+        settings <<< 'pinned = ["echo"]' ;;
     dark)
         settings <<< 'theme = "dark"
 scale = 1.5

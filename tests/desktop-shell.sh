@@ -9,7 +9,7 @@
 #   launcher  which programs it lists, how one is found, what closes it
 #   bar       buttons, menus, the logo key, more windows than have room
 #   messages  from commands and programs, also nonsense
-#   settings  that change while it runs
+#   settings  that change while it runs, also for programs that are open
 #   follow    what the window server makes of them: frames, keys, pointer;
 #             and the window to change them with (tools/apps/settings)
 #   volume    the loudspeaker in the bar and the page of the settings, with
@@ -107,6 +107,7 @@ else
         ds_build speak tests/desktop-shell/speak.omg &
         ds_build settings tools/apps/settings/settings.omg &
         ds_build many tests/desktop-shell/many.omg &
+        ds_build looks tests/desktop-shell/looks.omg &
         ds_build soundd tools/desktop/sound/soundd.omg &
         ds_build tone tests/desktop-shell/tone.omg &
         ds_build shots tests/desktop-shell/shots.omg &

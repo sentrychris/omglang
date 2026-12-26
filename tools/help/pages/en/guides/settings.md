@@ -7,7 +7,7 @@ What you change counts at once, and only for you. The network and the list of
 people belong to the computer, so the program asks for your password there.
 
 - **Everything is too small**: the page "Look" makes it larger, up to three times.
-  Programs that are open have the new size when they are started again.
+  Programs that are open follow at once.
 - **Light or dark**, and a colour or a picture for the background: also "Look".
 - **The wrong letters** appear: the page "Keyboard" has a list of 39 keyboards.
 - **The clock is wrong by hours**: choose your place on the page "Date and time".

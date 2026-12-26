@@ -36,6 +36,9 @@ requests have the rest.
 - [A window for the settings](tools/apps/settings/README.md) of the
   desktop and of OMG OS's network, and window frames that follow theme
   and scale.
+- A new window comes up beside the others where there is room. Programs that
+  are open follow at once when the user chooses another theme or scale, and
+  their windows grow with their letters.
 - `tools/lib/clock.omg`: the date and the time where the user is, with
   the time zones of the world built in.
 - Optional types, `proc add(a: Int, b: Int): Int`, which hold on every back

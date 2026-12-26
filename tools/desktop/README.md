@@ -327,7 +327,14 @@ of OMG OS's own programs are drawn by
 them or to add one; a test compares. [`apps.omg`](shell/apps.omg)
 says which keys count. A program finds the theme and the scale of the
 user in `OMG_THEME` and `OMG_SCALE`; the [toolkit](../ui/README.md)
-takes care of that.
+takes care of that. When the user chooses others, programs that are open
+follow at once: the server has both in the property `_OMG_LOOK` of the
+screen (`1.25 dark`), and tells each window when it changes. The program
+answers for each of its windows with the scale it had and the one it has now
+(`_OMG_LOOK`, in thousandths), and the server makes the window as much larger
+or smaller, as far as there is room. A program that
+was started with a theme or a scale of its own (`OMG_THEME=dark edit`)
+keeps it.
 
 Those of OMG OS itself are in [`usr/`](usr/), together with the service
 that starts the desktop. That directory is `/usr` of the system
@@ -402,8 +409,8 @@ Tests: `tests/run.sh desktop-shell`.
 - As on X11, every program that is let in can see the titles of all
   windows, read the clipboard, and ask for a window to be closed.
 - One screen, at one size that is set at the start, 96 dots to an inch.
-- Programs that are open keep their theme and scale until they are
-  started again.
+- Programs that are not made with [`tools/ui`](../ui/README.md) and do not
+  read `_OMG_LOOK` keep their theme and scale until they are started again.
 - Which program a window belongs to is known from its title, or because
   the program was just started: the runtime does not tell the server a
   name yet (L26 in the backlog). A guess can be wrong.

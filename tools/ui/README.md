@@ -117,8 +117,10 @@ each class.
   between its own calls of `win.turn()`, which is what `run()` repeats.
 - `win.shortcut("Ctrl+F", fn)` for keys that are in no menu.
 - `win.restyle(scale, theme)` changes the scale and the theme of the
-  whole program at once. `ui.use_wishes()` takes them from `OMG_SCALE` and
-  `OMG_THEME` before the window is made.
+  whole program at once. On the desktop of OMG its windows get as much
+  larger or smaller, as far as there is room. `ui.use_wishes()` takes them from `OMG_SCALE` and
+  `OMG_THEME` before the window is made. On the desktop of OMG the program
+  then follows whatever the user chooses in the settings.
 - `win.copy(text)` and `win.paste()` are the clipboard.
 - `win.set_focus(widget)` gives the keyboard to a widget.
 - `win.may_close := proc() { ... }` is asked when the user closes the

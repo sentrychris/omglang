@@ -49,8 +49,9 @@ has, or that all is well ([both files](../../os/README.md)).
 - The date and the time themselves cannot be set.
 - There is no page for users yet. It comes with the part of the system
   that it is about.
-- Programs that are open keep their theme and scale until they are
-  started again.
+- Programs that are open follow the theme and the scale if they are made
+  with [`tools/ui`](../../ui/README.md) and were not started with a look
+  of their own. Others keep them until they are started again.
 - Time zones come from the system's own list where it has one, and from
   a table in [`tools/lib/zones.omg`](../../lib/zones.omg) where not. The
   table knows how clocks go from now on, not how they went in the past.
