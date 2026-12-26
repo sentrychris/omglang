@@ -75,8 +75,8 @@ it writes to its save memory, next to those of mGBA 0.10.2 in the same tests:
 | Multiply long | 20 | 20 |
 | BIOS math | 0 | 24 |
 | DMA | 0 | 16 |
-| Serial registers | 65 | 64 |
-| Serial timing | 4 | 4 |
+| Serial registers | 0 | 64 |
+| Serial timing | 0 | 4 |
 | Others | 8 | 9 |
 
 Its seven video tests hold pictures of what a console draws. Ours were compared
@@ -247,7 +247,8 @@ A register that changes in the middle of a line counts for the whole line.
 
 - The GBA's limit of sprites on a line: all are drawn, where a console runs
   out of time.
-- The link cable of the GBA, and four players on the Game Boy.
+- The link cable of the GBA, and four players on the Game Boy. The port of the GBA
+  is there, with nothing plugged in.
 - The frame that a Super Game Boy draws around the picture, and over its edges
   in a few games; its sounds and its programs for the Super Nintendo.
 - Infrared.
