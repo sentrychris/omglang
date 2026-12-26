@@ -287,10 +287,11 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `sources.omg` | 190 | Which of several files an `<img>` shows: `srcset`, `sizes`, `<picture>`. |
 | `backdrop.omg` | 320 | What is behind the text of a box: its layers of pictures and gradients, its shadows. |
 | `../draw/gradients.omg`, `shadows.omg`, `filters.omg` | 750 | Colours that run into one another, shadows of boxes, blurring and changing the colours of what is drawn. |
-| `dom.omg` | 8,850 | The page as scripts know it: `document`, elements, events, timers, requests. |
+| `dom.omg` | 8,930 | The page as scripts know it: `document`, elements, events, timers, requests. |
 | `faces.omg` | 370 | Which interface each element has, which properties stand on it, and those that are an attribute under another name. |
 | `lists.omg` | 140 | Lists of nodes, most of which follow what happens to the page. |
-| `customs.omg` | 680 | Elements that scripts define (`customElements`): the registry, making them, what they are told and when. |
+| `customs.omg` | 780 | Elements that scripts define (`customElements`): the registry, making them, what they are told and when. |
+| `internals.omg` | 270 | What only the class of such an element sees (`attachInternals`): its value and faults as a field of a form, its states for style sheets. |
 | `tokenlist.omg` | 200 | `classList`, `relList` and the like: the words of an attribute as a list. |
 | `children.omg` | 540 | What scripts do to children and texts (`appendChild` to `replaceChildren`, `splitText`), and why it cannot be done. |
 | `images.omg` | 330 | What scripts see of an `<img>`: `complete`, `currentSrc`, `decode()`, the events `load` and `error`. |
@@ -1049,6 +1050,15 @@ a page get such a line only when a page defines its first element, so that
 other pages pay nothing. An element whose constructor throws stays an
 `HTMLUnknownElement`, and the page's `onerror` hears of it.
 
+A class that says `static formAssociated = true` makes fields of forms
+(`internals.omg`). `node.field` holds what such an element sends and what is
+wrong with it, as it said through its `ElementInternals`, and `forms.omg`
+reads that wherever it goes through the fields of a form: for `FormData`,
+for sending, for `:invalid` and for `form.elements`. After each change of
+the tree the fields that were moved are asked again which form they are in and
+whether they are out of use, and so are those that name their form
+(`form="..."`), wherever they stand.
+
 Every change of the tree goes through a few procs in `dom.omg`
 (`settle()` puts nodes somewhere, `take_out()` and `empty()` take them
 away, `set_words()` changes a text), whoever asks for it: a method of a
@@ -1491,8 +1501,10 @@ suite is under [What has been run](#what-has-been-run).
 - **For scripts in a page**: no canvas, WebSocket, workers, service
   workers or IndexedDB. `crypto.subtle` has no Ed25519 and no X25519, and
   no AES keys of 192 bits (as Chromium). Elements that scripts define have no shadow trees
-  (`attachShadow`) and cannot be fields of a form (`attachInternals`), and
-  there is one registry for all, not one for a part of the page. There are
+  (`attachShadow`), and there is one registry for all, not one for a part of
+  the page; `formStateRestoreCallback` is never called, and the
+  properties that name other elements for a screen reader
+  (`ariaLabelledByElements` and its like) are missing. There are
   no documents of XML: `DOMParser` reads them as HTML. There is no
   `rejectionhandled` event. Requests are carried out one at a
   time while the page waits. There are no `storage` events: a page does
