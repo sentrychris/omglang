@@ -95,9 +95,10 @@ which is the way of Windows. Whoever says nothing can be opened by its address.
 
 ## Limits
 
-- **Only tried with** OpenSSH 9.6, our own `sshd`, and Samba 4.19 on Linux. Never with Windows, a
+- **Only tried with** OpenSSH 9.6, our own `sshd` and Samba 4.19, from Linux and from OMG OS in
+  QEMU, there with `omg-folder` as root and not through the login service. Never with Windows, a
   NAS, a Mac, or over a slow or real network. Finding was tried with Avahi, wsdd and our own
-  `namesd`.
+  `namesd`, on Linux.
 - **No outsider has reviewed the cryptography** of SMB here. It gives the numbers of
   Microsoft's documents, of the RFCs and of OpenSSL, and Samba understands it.
 - Not there: SMB 1, on purpose; Kerberos, for companies; folders that lead on to another server
