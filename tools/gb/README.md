@@ -61,7 +61,7 @@ Export **HYPER STAR ADVANCE** as a genuine standalone `.gba` ROM with valid Nint
 
 ### Run Your Own `.gb`, `.gbc`, or `.gba` ROMs
 
-`omggb` automatically detects Game Boy, Game Boy Color, and Game Boy Advance cartridges (by `.gba` extension or GBA cartridge header/Nintendo logo) and adjusts resolution (`160×144` at default `4×` scale → `640×626` with GUI chrome or `640×576` with `--no-ui` for GB/GBC; `240×160` at default `3×` scale → `720×530` with GUI chrome or `720×480` with `--no-ui` for GBA):
+`omggb` automatically detects Game Boy, Game Boy Color, and Game Boy Advance cartridges (by `.gba` extension or GBA cartridge header/Nintendo logo) and adjusts resolution (`160×144` at default `4×` scale → `640×626` with GUI chrome or `640×576` with `--no-ui` for GB/GBC; `240×160` at default `3×` scale → `720×530` with GUI chrome or `720×480` with `--no-ui` for GBA). Files with the ending `.mb` are programs for the same console that were made to be sent through the link cable:
 
 ```sh
 ./omggb path/to/game.gba
