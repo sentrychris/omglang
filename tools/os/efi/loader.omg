@@ -14,7 +14,8 @@
 # machine code (build_efi_stub in build_os.omg) that needs no stack.
 #
 # On an installed disk chooser.omg starts this, and says which of the two copies of
-# the system it belongs to. build_os.omg compiles it together with firmware.omg.
+# the system it belongs to. On a stick for a computer that keeps its own system,
+# stick.omg does its part before. build_os.omg compiles both, with firmware.omg.
 
 # === What build_os.omg Tells Us =============================================
 #
@@ -27,35 +28,40 @@ alloc IN_KERNEL_BSS    := 24
 alloc IN_JUMP          := 32            # ... of the code that copies and jumps
 alloc IN_FS_LBA        := 40
 alloc IN_FS_SECTORS    := 48
+alloc IN_GUEST         := 56            # 1: from a stick, as a guest: stick.omg
 
 # === What the Kernel Expects ================================================
 
 alloc K_E820           := 0x5000
 alloc K_BOOTINFO       := 0x6000
 alloc K_FIRMWARE       := 0x6400        # BOOT_FIRMWARE in kernel/hal.omg
+alloc K_MORE           := 0x7000        # MORE_INFO in kernel/guest.omg
+alloc K_LOW_END        := 0x8000
 alloc REGION_MAX       := 128
 alloc K_TABLES         := 0x20000       # to the GDT at 0x28000 and its page
 alloc K_GDT            := 0x28000
 alloc K_CODE           := 0x100000
-alloc K_LOW            := 0x1F000       # from SB_DMA_ADDR in kernel/hw_ext.omg to the end of
-alloc K_LOW_TOP        := 0x30000       # the kernel's log. Behind that some firmware has memory
+alloc K_DIRECT         := 0x0000400000000000    # DIRECT_BASE in kernel/hal.omg
+alloc K_DMA            := 0x1F000       # from SB_DMA_ADDR in kernel/hw_ext.omg to the end of
+alloc K_DMA_TOP        := 0x30000       # the kernel's log. Behind that some firmware has memory
                                         # that it does not give up (QEMU's, with Secure Boot).
                                         # The page before it is for the other processor cores,
                                         # and kernel/cores.omg does without it
 alloc K_STACK_LOW      := 0x60000
-alloc K_STACK_TOP      := 0x9D000       # build_efi_stub in build_os.omg uses it too
-alloc K_LOW_END        := 0x410000      # from here on it looks at the memory map
+alloc K_STACK_TOP      := 0x9D000
+alloc K_CODE_END       := 0x410000      # from here on it looks at the memory map
 alloc E820_MAX         := 128
 alloc BOOT_MAGIC       := 0x3436534F474D4F21
 
 # The memory we put it together in, as offsets.
 alloc WK_PLAN          := 0x0000        # what to copy where: to, from, length
-alloc WK_LOW           := 0x1000        # goes to 0x5000..0x6FFF
-alloc WK_TABLES        := 0x3000        # goes to 0x20000..0x28FFF
-alloc WK_TABLES2       := 0xC000        # the same tables, to use while copying
-alloc WK_MAP           := 0x14000       # the firmware's memory map
+alloc PLAN_STACK       := 0x800         # and behind that where the stack begins
+alloc WK_LOW           := 0x1000        # goes to 0x5000..0x7FFF
+alloc WK_TABLES        := 0x4000        # goes to 0x20000..0x28FFF
+alloc WK_TABLES2       := 0xD000        # the same tables, to use while copying
+alloc WK_MAP           := 0x15000       # the firmware's memory map
 alloc WK_MAP_SIZE      := 0x20000
-alloc WK_KERNEL        := 0x34000
+alloc WK_KERNEL        := 0x35000
 
 alloc e_info           := 0
 alloc e_work           := 0
@@ -96,6 +102,18 @@ proc e820_type(t) {
 
 # Whether the kernel can have [from, to) for itself: all of it is listed as free.
 proc is_free(from, to) {
+    if has_free(from, to) != 0 {
+        return 1
+    }
+    say("[BOOT] The kernel needs 0x")
+    say_hex(from)
+    say(" to 0x")
+    say_hex(to)
+    say_nl()
+    return 0
+}
+
+proc has_free(from, to) {
     alloc covered := 0
     alloc off := 0
     loop off + e_map_step <= e_map_size {
@@ -113,15 +131,29 @@ proc is_free(from, to) {
         }
         off += e_map_step
     }
-    if covered == to - from {
-        return 1
+    return covered == to - from
+}
+
+# The kernel's stack is where a BIOS has it, below 640 KiB. Much firmware keeps some of
+# that for itself, and then it can be anywhere below 4 GiB, in memory that the kernel does
+# not see as free.
+proc place_stack(more) {
+    alloc top := K_STACK_TOP
+    if has_free(K_STACK_LOW, K_STACK_TOP) == 0 {
+        alloc size := K_STACK_TOP - K_STACK_LOW
+        alloc at := alloc_kept(size)
+        if at == 0 {
+            give_up("no memory below 4 GiB")
+        }
+        __memset(at, 0, size)
+        top := at + size
+        __poke64(more + G_STACK, at)
+        __poke64(more + G_STACK_TOP, top)
+        say("[BOOT] The stack is at 0x")
+        say_hex(at)
+        say_nl()
     }
-    say("[BOOT] The kernel needs 0x")
-    say_hex(from)
-    say(" to 0x")
-    say_hex(to)
-    say_nl()
-    return 0
+    return __poke64(e_work + WK_PLAN + PLAN_STACK, K_DIRECT + top)
 }
 
 # Write the map the way the BIOS gives it: a count, then 24 bytes for each piece.
@@ -418,8 +450,9 @@ proc screen_init(bi) {
 # === Tables =================================================================
 
 # Page tables that map the first 4 GiB onto itself, and from DIRECT_BASE (kernel/hal.omg)
-# on, for use at `home`, like the ones of the BIOS boot loader. If this loader is above 4 GiB, the 2 MiB around
-# the code that switches to them are in there too, or it could not go on.
+# on, for use at `home`, like the ones of the BIOS boot loader. If this loader is above
+# 4 GiB, the 2 MiB around the code that switches to them are in there too, or it could
+# not go on.
 proc write_tables(at, home, jump) {
     alloc rw := 0x03
     __poke64(at, (home + 0x1000) | rw)
@@ -556,32 +589,42 @@ proc efi_main() {
     if e_work == 0 {
         give_up("no memory below 4 GiB")
     }
-    if e_work < K_LOW_END or base < K_LOW_END or __lsr(jump, 39) != 0 {
+    if e_work < K_CODE_END or base < K_CODE_END or __lsr(jump, 39) != 0 {
         give_up("the firmware put the loader where the kernel has to go")
     }
 
     alloc bi := e_work + WK_LOW + (K_BOOTINFO - K_E820)
+    alloc more := e_work + WK_LOW + (K_MORE - K_E820)
+    __poke64(more, G_MAGIC)
+    alloc guest := __peek64(e_info + IN_GUEST) != 0
+    if guest {
+        stick_begin(more, frame, find_rsdp(systab))
+        __poke16(bi + 0x6A, GUEST_TRIAL)
+    }
     screen_init(bi)
     fill_bootinfo(bi, find_rsdp(systab))
-    find_partition(bi)
-    find_runtime(bi, e_work + WK_LOW + (K_FIRMWARE - K_E820), systab)
+    if guest == 0 {
+        find_partition(bi)
+        find_runtime(bi, e_work + WK_LOW + (K_FIRMWARE - K_E820), systab)
+    }
     __memcpy(e_work + WK_KERNEL, base + __peek64(e_info + IN_KERNEL), ksize)
     write_tables(e_work + WK_TABLES, K_TABLES, jump)
     write_gdt(e_work + WK_TABLES + (K_GDT - K_TABLES))
     write_tables(e_work + WK_TABLES2, e_work + WK_TABLES2, jump)
-    plan(0, K_E820, e_work + WK_LOW, 0x2000)
+    logs_uncached(e_work + WK_TABLES, more)
+    logs_uncached(e_work + WK_TABLES2, more)
+    plan(0, K_E820, e_work + WK_LOW, 0x3000)
     plan(1, K_TABLES, e_work + WK_TABLES, 0x9000)
     plan(2, K_CODE, e_work + WK_KERNEL, kmem)
 
     if read_map() == 0 {
         give_up("no memory map")
     }
-    if is_free(K_E820, 0x7000) == 0 or is_free(K_LOW, K_LOW_TOP) == 0 {
+    if is_free(K_E820, K_LOW_END) == 0 or is_free(K_DMA, K_DMA_TOP) == 0 or is_free(K_CODE, K_CODE_END) == 0 {
         give_up("the firmware does not give up that memory")
     }
-    if is_free(K_STACK_LOW, K_STACK_TOP) == 0 or is_free(K_CODE, K_LOW_END) == 0 {
-        give_up("the firmware does not give up that memory")
-    }
+    place_stack(more)
+    stick_end(more)
     say("[BOOT] Kernel loaded -> leaving UEFI")
     say_nl()
 
