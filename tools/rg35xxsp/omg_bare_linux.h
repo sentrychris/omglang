@@ -646,6 +646,21 @@ static void bare_last_time(const char *base) {
         bare_option("omg.memory", kind, sizeof kind);
         bare_say("memory: %s at %u mV", kind, volts <= 70 ? 500 + volts * 10 : 1220 + (volts - 71) * 20);
     }
+    /* The loader says how far OMG OS's own kernel got when that was started the last
+     * time and did not end as it should: tools/os/kernel/arm/last.omg. */
+    char own[8] = "0";
+    bare_read_cmdline();
+    bare_option("omg.own", own, sizeof own);
+    if (strcmp(own, "0")) {
+        const char *how = own[0] == '1' ? "the loader went to it, and that was all" :
+                          own[0] == '2' ? "it began, and did not get to its place in memory" :
+                          own[0] == '3' ? "it was at its place in memory, and did not say anything" :
+                          own[0] == '4' ? "it said something, and there was no picture yet" :
+                          own[0] == '5' ? "it ran, and then everything stood still" : "it stopped by itself and said why";
+        bare_say("OMG OS'S OWN KERNEL DID NOT END AS IT SHOULD (%s): %s", own, how);
+        snprintf(bare.notice, sizeof bare.notice, "THE OTHER SYSTEM STOPPED (%s). THIS IS THE NORMAL ONE", own);
+        bare.notice_until = bare_us() + 20 * 1000000LL;
+    }
     DIR *d = opendir("/sys/fs/pstore");
     if (!d) return;
     snprintf(path, sizeof path, "%s-crash.txt", base);
@@ -684,3 +699,5 @@ static void bare_end(int again) {
     reboot(again ? RB_AUTOBOOT : RB_POWER_OFF);
     for (;;) pause();
 }
+
+static void bare_give_up(void) { bare_end(0); }

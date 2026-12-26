@@ -84,6 +84,8 @@ static struct {
     char hud[2][96];
     int hud_new;                        /* other words than before */
     char alarm[96];                     /* a save failed; until one succeeds */
+    char notice[96];                    /* shown for the first moments */
+    int64_t notice_until;
 
     /* What it cost, for the log. */
     int64_t shown_count, dropped, scale_us, scale_max;
@@ -211,6 +213,7 @@ static void *bare_show(void *arg) {
             own_room = own ? bare.pic_room : 0;
         }
         if (own) memcpy(own, bare.pic[0], (size_t)pw * (size_t)ph * 4);
+        if (bare.notice[0] && bare_us() > bare.notice_until) { bare.notice[0] = 0; bare.hud_new = 1; }
         int words = bare.hud_new;
         bare.pic_new = bare.hud_new = 0;
         pthread_mutex_unlock(&bare.lock);

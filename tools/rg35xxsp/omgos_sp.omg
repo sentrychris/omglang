@@ -32,6 +32,8 @@ alloc SAVE_QUIET_MS := 500
 alloc SAVE_PAUSE_MS := 3000
 alloc SAVE_NEVER_QUIET_MS := 10000
 alloc BATT_REFRESH_MS := 10000     # Refresh sysfs battery every 10 s
+alloc BATT_LOW := 5                # From here on the place in the game is kept every
+alloc CARRY_AGAIN_MS := 120000     # two minutes
 
 alloc DMG_PAL_NAMES := [
     "Classic Olive",
@@ -392,6 +394,9 @@ alloc EMU_FAULTS_MS := 10000
 alloc emu_faults := 0
 alloc emu_faults_ms := 0
 alloc emu_faults_all := 0
+alloc carry_sav := ""              # What the save has to be for the kept place to fit
+alloc carry_state := false         # The place itself, for the game that starts next
+alloc carry_ms := 0                # When it was last kept during this game, 0: not at all
 alloc qm_sel := 0
 alloc qm_toast := ""
 alloc qm_toast_until := 0
@@ -2856,6 +2861,116 @@ proc load_state_from_slot(slot_num, in_menu) {
     return false
 }
 
+# === Carrying On After Switching Off =========================================
+
+# When the handheld is switched off during a game (with its key, or ten minutes after
+# the lid was closed), the game goes on at the same place with the next start. The
+# place is kept only once: whoever comes from there and loses power starts from the
+# list, so a game that stops the program cannot do so at every start. It is dropped
+# when the game was saved anywhere else since: that save is newer.
+
+proc carry_path(ending) {
+    return join_path(save_dir, "carry_on." + ending)
+}
+
+proc carry_sum(data) {
+    if data == false { return "none" }
+    return f"{length(data)}-{png.crc32_range(data, 0, length(data))}"
+}
+
+# After flush_game_sram: the save on the card is what the place is compared with.
+proc carry_keep(entry) {
+    if emu_faults_all > 0 { return false }
+    make_save_dir()
+    try {
+        alloc data := emu_save_state()
+        alloc what := entry.path
+        if entry.builtin != "" { what := ":" + entry.builtin }
+        write_safely(carry_path("state"), data)
+        write_safely(carry_path("txt"), string_bytes(f"1 {carry_sum(cur_sav_last)} {carry_sum(data)} {what}\n"))
+        carry_ms := time_ms()
+        emit f"carry on: {length(data)} bytes kept"
+        return true
+    } except err {
+        emit f"carry on: not kept: {err}"
+    }
+    return false
+}
+
+proc carry_forget() {
+    try {
+        if file_exists(carry_path("txt")) { file_remove(carry_path("txt")) }
+    } except err {
+        emit f"carry on: {err}"
+    }
+    carry_ms := 0
+    return none
+}
+
+# The game that was on when the handheld was switched off, or false.
+proc carry_find() {
+    try {
+        if not file_exists(carry_path("txt")) { return false }
+        # "1", what the save has to be, what the place has to be, the game
+        alloc line := trim_ws(read_file(carry_path("txt")))
+        alloc a := str_find(line, " ", 2)
+        alloc b := str_find(line, " ", a + 1)
+        if line[0:2] != "1 " or a < 0 or b < 0 { return false }
+        alloc what := line[b + 1:]
+        for entry in all_roms {
+            if entry.path == what and entry.builtin == "" or ":" + entry.builtin == what {
+                alloc data := read_bytes_file(carry_path("state"))
+                if carry_sum(data) != line[a + 1:b] {
+                    emit "carry on: the kept place is damaged"
+                    return false
+                }
+                carry_sav := line[2:a]
+                carry_state := data
+                return entry
+            }
+        }
+        emit f"carry on: {what} is not there"
+    } except err {
+        emit f"carry on: {err}"
+    }
+    return false
+}
+
+# With the game that carry_find has found, after load_rom_entry.
+proc carry_go() {
+    alloc data := carry_state
+    carry_state := false
+    if data == false { return false }
+    if carry_sum(cur_sav_last) != carry_sav {
+        emit "carry on: the game was saved since"
+        return false
+    }
+    try {
+        if emu_load_state(data) {
+            emu_clear_buttons()
+            set_game_toast("Welcome back")
+            emit "carry on: here we are"
+            return true
+        }
+        emit "carry on: the emulator does not take the kept place"
+    } except err {
+        emit f"carry on: {err}"
+        emu_reset()
+    }
+    return false
+}
+
+# An empty battery switches the handheld off without a word.
+proc look_at_battery(entry) {
+    refresh_battery(false)
+    if not batt_present or batt_charging or batt_pct > BATT_LOW { return none }
+    if carry_ms == 0 or time_ms() - carry_ms >= CARRY_AGAIN_MS {
+        flush_game_sram()
+        if carry_keep(entry) { set_game_toast(f"Battery {batt_pct}%") }
+    }
+    return none
+}
+
 proc toggle_qm_audio() {
     muted := not muted
     if not muted and au == 0 {
@@ -3257,6 +3372,9 @@ proc launch_and_play_rom(entry) {
     cur_fps_frames := 0
     cur_fps_last_ms := cur_pace_origin
 
+    carry_ms := 0
+    carry_go()
+
     alloc turbo_burst := 4
     if active_gba { turbo_burst := 3 }
     alloc skip_next := false
@@ -3377,6 +3495,7 @@ proc launch_and_play_rom(entry) {
             cur_fps_text := format_tenths(cur_fps_frames * 1000, now_fps - cur_fps_last_ms)
             cur_fps_frames := 0
             cur_fps_last_ms := now_fps
+            if now_fps - batt_last_ms >= BATT_REFRESH_MS { look_at_battery(entry) }
         }
 
         look_at_game_sram(now_fps)
@@ -3416,6 +3535,11 @@ proc launch_and_play_rom(entry) {
     hud_last_key := ""
     safe_set_hud_raw("OMG_HUD:|")
     flush_game_sram()
+    if app_quit {
+        carry_keep(entry)
+    } else if carry_ms != 0 {
+        carry_forget()
+    }
     emu_clear_buttons()
     set_audio_paused(true)
     clear_held_keys()
@@ -4893,7 +5017,13 @@ proc run_interactive() {
     }
 
     open_audio_device()
-    run_boot_splash()
+    alloc again := carry_find()
+    if again != false {
+        carry_forget()
+        launch_and_play_rom(again)
+    } else {
+        run_boot_splash()
+    }
 
     ui_dirty := true
     alloc prev_batt_pct := batt_pct
@@ -5044,6 +5174,41 @@ proc run_smoke_test(out_dir) {
     }
     facts gb.fb_crc32() == gb_crc_ref
     emit f"starboy_savestate: OK ({length(gb_st)} bytes, deterministic CRC 0x{hex_pad(gb_crc_ref, 8)})"
+
+    # The place that a game goes on at after switching off
+    alloc star := false
+    for entry in all_roms {
+        if entry.builtin == "gbc" { star := entry }
+    }
+    facts load_rom_entry(star)
+    f := 0
+    loop f < 90 {
+        gb.step_frame()
+        f += 1
+    }
+    flush_game_sram()
+    facts carry_keep(star)
+    facts load_rom_entry(star)
+    alloc found := carry_find()
+    facts found != false and found.builtin == "gbc"
+    carry_forget()
+    facts carry_go()
+    gb.step_frame()
+    alloc carry_crc := gb.fb_crc32()
+    facts carry_find() == false
+    facts load_rom_entry(star)
+    f := 0
+    loop f < 91 {
+        gb.step_frame()
+        f += 1
+    }
+    facts gb.fb_crc32() == carry_crc
+    # Not when the game was saved anywhere else since
+    facts carry_keep(star) and carry_find() != false
+    carry_sav := "1-0"
+    facts not carry_go()
+    carry_forget()
+    emit f"carry_on: OK (the same picture after it, CRC 0x{hex_pad(carry_crc, 8)})"
 
     # 3. Boot HYPER STAR ADVANCE (GBA), run 30 frames, assert non-zero CRCs, render Quick Menu, verify save-state
     alloc gba_rom := gba_demo.build_demo_rom()

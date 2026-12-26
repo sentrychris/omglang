@@ -250,6 +250,8 @@ static void vsync(void *o)
         wr(s, TCON_LCD + 4, i);
         qemu_set_irq(s->spi[64], i >> 31 && i >> 15 & 1);
     }
+    /* `eject -f sd0` in the monitor pulls the card out, `change sd0 FILE raw` puts it in. */
+    pin_set(s, 5, 6, !s->card || !blk_is_inserted(s->card));
     timer_mod(s->vsync, now + NANOSECONDS_PER_SECOND / 60);
 }
 

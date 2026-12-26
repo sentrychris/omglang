@@ -20,9 +20,11 @@ Emerald (GBA) took 4.7 to 5.2 ms of work for one, Pokemon Gold (GBC) 2.6 to 3.1,
 none came late. In the first tries it had crashed within seconds, because the memory
 got too little voltage (below).
 
-Nobody has tried on a real one yet: a game saved from its own menu, charging with this
-card in, and a handheld that has the other kind of memory (LPDDR4) or of screen. These
-were only tried in QEMU with a model of the handheld (`card/qemu`).
+A save made inside of Pokemon Emerald was whole on the card afterwards, and with the
+second system the handheld took charge from a cable; the log covers about a minute of
+that. Nobody has charged it from empty to full this way, or tried the card in a handheld
+that has the other kind of memory (LPDDR4) or of screen: those two were only tried in
+QEMU with a model of the handheld (`card/qemu`).
 
 What is on it, in the order in which it runs:
 
@@ -41,8 +43,9 @@ answer is kept in `omgos/screen.txt`.
 Each start leaves three files in `omgos/logs`: what the program did and how
 long frames took, the kernel's messages, and the state of the hardware
 (registers, clocks, voltages), which is what OMG OS's own kernel needs to know. With a
-file `omgos/measure-linux` on the card, the next start also measures itself once: memory,
-calls of the system, and four games (`omg_bare_measure.h`).
+file `omgos/measure-linux` or `omgos/measure-own` on the card, the next start with that
+system also measures itself once: memory, calls of the system, and four games
+(`omg_bare_measure.h`).
 
 ### Voltages, clocks and charging
 
@@ -59,6 +62,17 @@ The loader finds out by training which kind of memory is there and notes it in
 register `0x07000114`. U-Boot then sets 1.1 V for both, as its device tree says;
 `start.cmd` sets 1.2 V again when the note says LPDDR3. The log has a line
 `memory: lpddr3 at 1200 mV`.
+
+### Lid, power key and battery
+
+Closing the lid makes the handheld dark, quiet and slow; it does not sleep yet, with
+neither system. After ten minutes, and with the power key, the program saves the game and
+switches off. It also keeps the place in the game (`save/omgos/carry_on.state`), and the
+next start goes on there, once. From 5 % of the battery on it keeps the place every two
+minutes. When the save has changed since, the place is dropped: the save counts.
+
+A card that is pulled out during a game can be put back, and what was not saved
+meanwhile is saved then.
 
 ### Saves
 
@@ -103,10 +117,32 @@ up to 14 seconds.
 
 ### OMG OS's own kernel on this processor
 
-The kernel in `tools/os/kernel` is written in [raw mode](../../docs/12-raw-mode.md),
-which `omg` also writes as C (`omg --emit-c --raw`), and a C compiler makes code for
-64-bit ARM of that. The program is ready for it: `omg_bare_os.h` is its side for that
-kernel. The kernel's own part for this processor is not in the repository yet.
+The kernel in `tools/os/kernel` is written in [raw mode](../../docs/12-raw-mode.md). For
+this processor it is written as C, as `omg --emit-c --raw` does it, and clang makes the
+machine code. `tests/run.sh os-arm` starts it in QEMU's general ARM machine with one, two
+and four cores, and compares what 16 programs print with what they print on Linux.
+
+What the kernel has of its own on ARM is in `tools/os/kernel/arm`: `build.sh` there joins
+it with the files that x86-64 has as well. It runs the same program as the small Linux
+does, with games, sound, saves and the second to fourth core. It runs on a real RG35XXSP
+since 2026-12-26 and was as fast there as the small Linux: the same 200 pictures took it
+2.73 ms each in Pokemon Emerald and 2.09 ms in Pokemon Gold, and the small Linux 2.73 and
+2.10. It has run for minutes, not for days, so it is the second system on the card
+(SELECT held while switching on), and it is on trial:
+
+- A register that keeps its value over a restart says how far it got.
+- What it says also goes to a piece of memory that nobody else uses.
+- A watchdog starts the handheld again when it stands still for 16 seconds. It starts
+  it again itself after a panic, and when there is no picture after 45 seconds.
+
+After any of these `start.cmd` takes the small Linux, which says so on the screen and
+writes the last words to `omgos/logs/start-NNN-crash.txt`. `last.omg` has the numbers for
+how far it got. In the emulator this was tried with a kernel whose first instruction is an
+endless loop, one that stands still in a game, one without a first program, one whose first
+program ends, and one without a screen.
+
+Its values for clocks, pins, the screen and its light were compared with what Linux had
+set on a real RG35XXSP (`start-NNN-machine.txt`): they are the same where both use a part.
 
 | File in `card/` | What it is |
 | --------------- | ---------- |
