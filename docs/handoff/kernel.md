@@ -54,8 +54,8 @@ Memory
   (`firm_claim` in `pmm.omg`).
 
 Files of the kernel
-- All share one name space, and two procs of one name are not reported between files: the later one
-  counts for both, silently. A new file goes into `DEFAULT_KERNEL_PARTS` (`build_os.omg`) and the
+- All share one name space, and the compiler does not report two procs of one name in two files: the
+  later one counts for both. The suite `os` finds them. A new file goes into `DEFAULT_KERNEL_PARTS` (`build_os.omg`) and the
   table in `tools/os/README.md`. Numbers that several files hand out (`CHAN_*`, `DEV_*`, `FD_*`,
   `P_*`): look for the highest in all of them; after joining two branches look for doubles.
 - ARM uses the same files. After any change here run `tests/run.sh os-arm`. What is x86-64 code, or
