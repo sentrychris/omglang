@@ -144,7 +144,7 @@ rm -f "$LG/screen/said" "$LG/screen/bar"
 exec "$LG/bin/omg-desktop" --display "\$3" --script "$LG/screen/script-\$n"
 EOF
 lg_wrapper "$LG/screen" omg-greeter <<< "exec '$LG/bin/omg-greeter' --outline '$LG/screen/said'"
-lg_wrapper "$LG/screen" omg-shell <<< "XDG_DATA_DIRS=/nowhere OMG_OUTLINE='$LG/screen/locked' exec '$LG/bin/omg-shell' --outline '$LG/screen/bar'"
+lg_wrapper "$LG/screen" omg-shell <<< "XDG_DATA_DIRS=/nowhere XDG_CONFIG_DIRS=/nowhere OMG_OUTLINE='$LG/screen/locked' exec '$LG/bin/omg-shell' --outline '$LG/screen/bar'"
 # The program that has locked the screen, and no other, ends in the middle.
 cat > "$LG/bin/crash" <<EOF
 #!/bin/bash
