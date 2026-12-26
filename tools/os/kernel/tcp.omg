@@ -252,10 +252,6 @@ alloc NET_ECONNABORTED  := -103
 
 alloc tcp_late          := 0               # the queue of those that only wait for stragglers,
 alloc tcp_orphans       := 0               # and of others that no task holds any more
-alloc tcp_segs_in       := 0
-alloc tcp_segs_out      := 0
-alloc tcp_retransmits   := 0
-alloc tcp_bad           := 0
 alloc tcp_challenges    := 0               # left in this second
 alloc tcp_challenge_at  := 0
 
@@ -355,9 +351,22 @@ proc tcp_destroy(sk) {
     return sk_free(sk)
 }
 
+# Count what becomes of a connection that is over now.
+proc tcp_lost(sk, err) {
+    alloc st := tk(sk, TK_STATE)
+    if st == TS_ESTABLISHED or st == TS_CLOSE_WAIT {
+        tally(AT_TCP + TcpCount.estab_resets)
+    } elif st == TS_SYN_SENT or (st == TS_SYN_RCVD and err != NET_ETIMEDOUT) {
+        tally(AT_TCP + TcpCount.attempt_fails)
+    }
+    if err == NET_ETIMEDOUT and st != TS_SYN_RCVD { tally(AT_TCP + TcpCount.abort_on_timeout) }
+    return 0
+}
+
 # The connection is over. A task that still holds the socket finds out why.
 proc tcp_end(sk, err) {
     if err != 0 { tk_set(sk, TK_ERROR, err) }       # before the state: see stream_poll
+    tcp_lost(sk, err)
     tk_set(sk, TK_STATE, TS_CLOSED)
     tk_set(sk, TK_RTX_AT, 0)
     tk_set(sk, TK_LOSS_AT, 0)
@@ -560,7 +569,6 @@ proc tcp_segment(sk, seq, len, flags) {
             tk_set(sk, TK_ACK_NOW, 1)
         }
     } else {
-        tcp_segs_out += 1
         ti_sent(sk, seq, len, flags)
     }
     return r
@@ -597,12 +605,14 @@ proc tcp_say(seq, ack, flags, window, most) {
     put_be16(p + 14, window)
     alloc sum := net_sum_pseudo(sg_dst, sg_src, IP_TCP, len)
     __poke16(p + 16, net_sum_end(net_sum(sum, p, len)))
-    tcp_segs_out += 1
+    tally(AT_TCP + TcpCount.out_segs)
+    if (flags & TF_RST) != 0 { tally(AT_TCP + TcpCount.out_rsts) }
     return ip_send(IP_TCP, sg_dst, sg_src, len)
 }
 
 # Tell the other side that the connection is gone.
 proc tcp_reset(sk) {
+    tally(AT_TCP + TcpCount.out_rsts)
     return tcp_segment(sk, tk(sk, TK_SND_NXT), 0, TF_RST | TF_ACK)
 }
 
@@ -857,7 +867,7 @@ proc tcp_on_timer(sk) {
         if tk(sk, TK_ACKED) != 0 and tries < tk(sk, TK_DEFER) {
             return tcp_start_timer(sk)      # it is there, and we wait for its data
         }
-        tcp_retransmits += 1
+        if st == TS_SYN_SENT { tally(AT_TCP + TcpCount.timeouts) }
         return tcp_send_syn(sk)
     }
     if tries > TCP_TRIES {
@@ -878,6 +888,7 @@ proc tcp_on_timer(sk) {
         # are. It may go on for as long as it answers (tcp_on_ack).
         if tk(sk, TK_TX_LEN) > 0 {
             alloc n := min2(max2(min2(wnd, mss), 1), tk(sk, TK_TX_LEN))
+            tally(AT_TCP + TcpCount.win_probe)
             tcp_segment(sk, una, n, TF_ACK)
             tcp_go_back(sk)
             if tk(sk, TK_SEG_COUNT) == 0 {
@@ -895,7 +906,7 @@ proc tcp_on_timer(sk) {
         }
     }
     # Lost. Start again from the oldest byte, slowly.
-    tcp_retransmits += 1
+    tally(AT_TCP + TcpCount.timeouts)
     if tries == 1 {
         tcp_slow_down(sk, TM_SLOW)
     }
@@ -930,6 +941,7 @@ proc tcp_keep(sk) {
         return tcp_end(sk, NET_ETIMEDOUT)
     }
     tk_set(sk, TK_KEEP_ASKED, asked + 1)
+    tally(AT_TCP + TcpCount.keep_alive)
     return tcp_segment(sk, seq_add(tk(sk, TK_SND_UNA), -1), 0, TF_ACK)
 }
 
@@ -1020,10 +1032,12 @@ proc tcp_on_clock(sk, now) {
         tcp_output(sk)
     }
     if tk(sk, TK_END_AT) != 0 and now >= tk(sk, TK_END_AT) {
+        if tk(sk, TK_STATE) == TS_TIME_WAIT { tally(AT_TCP + TcpCount.time_waits) }
         return tcp_end(sk, 0)
     }
     if tk(sk, TK_ACK_AT) != 0 and now >= tk(sk, TK_ACK_AT) {
         tk_set(sk, TK_ACK_NOW, 1)
+        tally(AT_TCP + TcpCount.delayed_acks)
         tcp_output(sk)
     }
     if tk(sk, TK_CALM_AT) != 0 and now >= tk(sk, TK_CALM_AT) {
@@ -1096,6 +1110,7 @@ proc tcp_on_ack(sk) {
     alloc acked := seq_diff(sg_ack, una)
     alloc out := seq_diff(tk(sk, TK_SND_MAX), una)
     if acked > out or acked < 0 - max2(tk(sk, TK_SND_WND_MAX), 65535) {
+        tally(AT_TCP + TcpCount.challenge_ack)
         tcp_challenge(sk)                   # for something we never sent
         return 0
     }
@@ -1214,6 +1229,7 @@ proc tcp_tell_room(sk) {
 proc tcp_wait_end(sk) {
     alloc sec := tk(sk, TK_LINGER2)
     if sec < 0 {
+        tally(AT_TCP + TcpCount.abort_on_linger)
         tcp_reset(sk)
         tcp_end(sk, 0)
         return 0
@@ -1330,7 +1346,10 @@ proc tcp_on_data(sk) {
     # because the other side sends more with each. But whoever answers what comes in
     # needs no other acknowledgement.
     if sg_len > 0 {
-        if off > 0 { tk_set(sk, TI_GAPS, tk(sk, TI_GAPS) + 1) }
+        if off > 0 {
+            tk_set(sk, TI_GAPS, tk(sk, TI_GAPS) + 1)
+            tally(AT_TCP + TcpCount.ofo_queue)
+        }
         if pit_ticks - tk(sk, TK_DATA_AT) > tk(sk, TK_RTO) {
             tk_set(sk, TK_QUICK, min2(max2(__udiv(tk(sk, TK_RX_MOST), 2 * tk(sk, TK_MSS)), 2), TCP_QUICK))
         }
@@ -1447,7 +1466,10 @@ proc tcp_open_established(sk) {
     }
     tcp_fresh_rto(sk)
     if tcp_keeps(sk) { tcp_look_again(sk) }
-    if tk(sk, TK_PARENT) != 0 { net_event_for(tk(sk, TK_PARENT), POLL_IN) }    # it can accept
+    if tk(sk, TK_PARENT) != 0 {
+        tally(AT_TCP + TcpCount.passive_opens)
+        net_event_for(tk(sk, TK_PARENT), POLL_IN)       # it can accept
+    }
     return net_event_at(sk)
 }
 
@@ -1495,7 +1517,7 @@ proc tcp_on_listen(parent) {
     }
     # When too many wait already, say nothing: the other side asks again.
     if tcp_is_full(parent) {
-        return 0
+        return tcp_no_place(1)
     }
     # One that does not answer costs memory for a minute, and who calls may be forged.
     # So only as many are remembered as may wait. The others get everything about their
@@ -1505,10 +1527,17 @@ proc tcp_on_listen(parent) {
     }
     alloc sk := tcp_child(parent)
     if sk == 0 {
-        return 0
+        return tcp_no_place(0)
     }
     tcp_take_syn(sk)
     return tcp_begin(sk, TS_SYN_RCVD)
+}
+
+# A call is lost: `full` says that the program does not accept as fast as they come.
+proc tcp_no_place(full) {
+    if full { tally(AT_TCP + TcpCount.listen_overflows) }
+    tally(AT_TCP + TcpCount.listen_drops)
+    return 0
 }
 
 # Whether as many wait to be accepted as may. As on Linux that is one more than the
@@ -1579,20 +1608,18 @@ proc tcp_on_syn_sent(sk) {
 # === Receiving ==============================================================
 
 proc tcp_input(src, dst, p, len) {
+    tally(AT_TCP + TcpCount.in_segs)
     if len < TCP_HDR {
-        tcp_bad += 1
-        return 0
+        return tally(AT_TCP + TcpCount.in_errs)
     }
     alloc hlen := __lsr(__peek8(p + 12), 4) * 4
     if hlen < TCP_HDR or hlen > len {
-        tcp_bad += 1
-        return 0
+        return tally(AT_TCP + TcpCount.in_errs)
     }
     if lo_now == 0 and net_sum_end(net_sum(net_sum_pseudo(src, dst, IP_TCP, len), p, len)) != 0 {
-        tcp_bad += 1
-        return 0
+        tally(AT_TCP + TcpCount.in_csum_errors)
+        return tally(AT_TCP + TcpCount.in_errs)
     }
-    tcp_segs_in += 1
     sg_src := src
     sg_dst := dst
     sg_sport := get_be16(p)
@@ -1610,7 +1637,7 @@ proc tcp_input(src, dst, p, len) {
     if sk != 0 and sk_at_card(sk) == 0 { sk := 0 }
     if sk != 0 {
         if tcp_from_far(sk) {
-            return 0
+            return tally(AT_TCP + TcpCount.min_ttl_drop)
         }
         # A new call from the same place ends the wait for stragglers.
         if tk(sk, TK_STATE) == TS_TIME_WAIT and (sg_flags & (TF_SYN | TF_ACK | TF_RST)) == TF_SYN {
@@ -1623,7 +1650,7 @@ proc tcp_input(src, dst, p, len) {
     if sk == 0 {
         alloc parent := tcp_find_listener(dst, sg_dport, src, sg_sport)
         if parent != 0 and tcp_from_far(parent) {
-            return 0
+            return tally(AT_TCP + TcpCount.min_ttl_drop)
         }
         if parent != 0 and (sg_flags & (TF_SYN | TF_ACK | TF_RST)) == TF_ACK {
             sk := tcp_take_cookie(parent)
@@ -1743,6 +1770,7 @@ proc tcp_on_segment(sk) {
             # what brings something cannot be part of an endless exchange of
             # answers. Its own acknowledgement still counts.
             if off <= 0 and (sg_flags & (TF_ACK | TF_SYN)) == TF_ACK and st >= TS_ESTABLISHED {
+                if sg_len > 0 { tally(AT_TCP + TcpCount.delayed_ack_lost) }
                 tcp_note_twice(sk, sg_seq, sg_len)
                 sg_len := 0
                 sg_flags := sg_flags & (TF_FIN ^ 0xFF)
@@ -1761,8 +1789,10 @@ proc tcp_on_segment(sk) {
     }
     if (sg_flags & TF_RST) != 0 {
         if off != 0 {
+            tally(AT_TCP + TcpCount.challenge_ack)
             return tcp_challenge(sk)        # a guess, or an old one
         }
+        if st == TS_SYN_RCVD { tally(AT_TCP + TcpCount.embryonic_rsts) }
         if st == TS_SYN_RCVD and tk(sk, TK_PARENT) == 0 {
             return tcp_end(sk, NET_ECONNREFUSED)
         }
@@ -1774,6 +1804,8 @@ proc tcp_on_segment(sk) {
         return tcp_end(sk, NET_ECONNRESET)
     }
     if (sg_flags & TF_SYN) != 0 {
+        tally(AT_TCP + TcpCount.challenge_ack)
+        tally(AT_TCP + TcpCount.syn_challenge)
         return tcp_challenge(sk)
     }
     if (sg_flags & TF_ACK) == 0 {
@@ -1791,7 +1823,7 @@ proc tcp_on_segment(sk) {
         if parent != 0 {
             # No room for it: it gets our answer once more, and then says again that it
             # is there.
-            if tcp_is_full(parent) { return 0 }
+            if tcp_is_full(parent) { return tcp_no_place(1) }
             queue_leave(sk, SK_QUEUE)
             queue_join(parent + TK_CALLS, sk, SK_QUEUE)
         }
@@ -1809,6 +1841,7 @@ proc tcp_on_segment(sk) {
         st := tk(sk, TK_STATE)
         if tk(sk, TK_DETACHED) != 0 and sg_len > 0 and off + sg_len > 0 and st != TS_TIME_WAIT {
             # Data for a task that has closed the socket: say that it is lost.
+            if st != TS_FIN_WAIT2 { tally(AT_TCP + TcpCount.abort_on_data) }
             tcp_reset(sk)
             return tcp_end(sk, NET_ECONNRESET)
         }
@@ -1977,6 +2010,7 @@ proc stream_connect(sk, addr, port, ticks) {
         r := NET_ENETUNREACH
         if addr_is_none(here) == 0 { r := ip_cannot(here, addr) }
         if r == 0 { r := sk_no_way(sk, addr, tk(sk, SK_CARD), 0) }
+        if r == NET_ENETUNREACH { tally(ip_at(addr) + IpCount.out_no_routes) }
         if r == 0 { r := fw_out(IP_TCP, addr, port) }
         if r == 0 {
             if tk(sk, SK_LPORT) == 0 {
@@ -1990,6 +2024,7 @@ proc stream_connect(sk, addr, port, ticks) {
                 addr_copy(sk + SK_LADDR, here)
                 addr_copy(sk + SK_RADDR, addr)
                 tk_set(sk, SK_RPORT, port)
+                tally(AT_TCP + TcpCount.active_opens)
                 tcp_begin(sk, TS_SYN_SENT)
                 tk_set(sk, TK_WAITS_SINCE, pit_ticks)
                 if ticks == 0 {
@@ -2359,6 +2394,7 @@ proc stream_close(sk) {
     net_acquire()
     if (tk(sk, SK_OPTIONS) & SKO_LINGER) != 0 and tk(sk, SK_LINGER) == 0 and tk(sk, TK_STATE) >= TS_ESTABLISHED and tk(sk, TK_STATE) != TS_TIME_WAIT {
         # The program wants it to be gone at once, with whatever is on its way.
+        tally(AT_TCP + TcpCount.abort_on_data)
         tcp_reset(sk)
         tcp_end(sk, 0)
     }
@@ -2372,6 +2408,7 @@ proc tcp_hang_up(sk) {
     loop tk(sk, TK_CALLS) != 0 {
         alloc waits := tk(sk, TK_CALLS)
         if tk(waits, TK_STATE) >= TS_ESTABLISHED { tcp_reset(waits) }
+        tcp_lost(waits, 0)
         tcp_destroy(waits)
     }
     loop tk(sk, TK_CALLERS) != 0 { tcp_destroy(tk(sk, TK_CALLERS)) }
@@ -2390,6 +2427,7 @@ proc stream_leave(sk) {
     } elif st == TS_SYN_SENT {
         tk_set(sk, TK_ERROR, NET_ECONNRESET)
     }
+    if st == TS_ESTABLISHED or st == TS_CLOSE_WAIT { tally(AT_TCP + TcpCount.estab_resets) }
     tk_set(sk, TK_STATE, TS_CLOSED)
     tcp_rx_drop(sk)
     tcp_tx_drop(sk)
@@ -2445,6 +2483,7 @@ proc tcp_detach(sk) {
     tk_set(sk, SK_NUMBER, 0)
     if tk(sk, TK_RX_LEN) > 0 or st == TS_SYN_RCVD {
         # Data that nobody has read is lost, and the other side should know.
+        if st != TS_SYN_RCVD { tally(AT_TCP + TcpCount.abort_on_close) }
         tcp_reset(sk)
         return tcp_end(sk, 0)
     }

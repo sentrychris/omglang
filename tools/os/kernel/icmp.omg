@@ -12,6 +12,7 @@ alloc ICMP_UNREACHABLE  := 3
 alloc ICMP_ECHO         := 8
 alloc ICMP_TIME         := 11
 alloc ICMP_PROBLEM      := 12
+alloc ICMP_CLOCK        := 13
 
 # The ping that is under way. One at a time: ping_lock is the task's PID + 1.
 alloc ping_lock         := 0
@@ -26,11 +27,18 @@ alloc ping_when         := 0               # time stamp counter at the answer
 
 # The message of `len` bytes at p, in the IPv4 packet h.
 proc icmp_input(h, p, len) {
-    if len < 8 or net_sum_end(net_sum(0, p, len)) != 0 {
+    tally(AT_ICMP4 + IcmpCount.in_msgs)
+    if net_sum_end(net_sum(0, p, len)) != 0 {
         ip_rx_bad += 1
-        return 0
+        tally(AT_ICMP4 + IcmpCount.in_csum_errors)
+        return tally(AT_ICMP4 + IcmpCount.in_errors)
+    }
+    if len < 8 {
+        ip_rx_bad += 1
+        return tally(AT_ICMP4 + IcmpCount.in_errors)
     }
     alloc type := __peek8(p)
+    tally(AT_ICMP4 + IcmpCount.in_types + type * 8)
     alloc code := __peek8(p + 1)
     raw_input(IP_ICMP, ip_src, ip_dst, type, h, get_be16(h + 2))
     if type == ICMP_ECHO {
@@ -44,10 +52,26 @@ proc icmp_input(h, p, len) {
         __poke16(r + 2, net_sum_end(net_sum(0, r, len)))
         return ip4_send(IP_ICMP, ip_dst, ip_src, len)
     }
+    if type == ICMP_CLOCK and len >= 20 {
+        # What our clock says, in milliseconds since midnight, twice.
+        if fw_in(IP_ICMP, ip_src, 0) != FW_ALLOW {
+            return 0
+        }
+        alloc now := __umod(__udiv(wall_ns(), 1_000_000), 86_400_000)
+        alloc a := net_tx + IP_PAYLOAD
+        mem_copy(a, p, 12)
+        __poke8(a, ICMP_CLOCK + 1)
+        put_be32(a + 12, now)
+        put_be32(a + 16, now)
+        __poke16(a + 2, 0)
+        __poke16(a + 2, net_sum_end(net_sum(0, a, 20)))
+        return ip4_send(IP_ICMP, ip_dst, ip_src, 20)
+    }
     if type == ICMP_ECHO_REPLY {
         ping_input(IP_ICMP, ip_src, ip_dst, p, len)
         return ping_answered(p, 1)
     }
+    if type > 18 { tally(AT_ICMP4 + IcmpCount.in_errors) }
     if type != ICMP_UNREACHABLE and type != ICMP_TIME and type != ICMP_PROBLEM {
         return 0
     }
@@ -321,8 +345,11 @@ proc icmp_is_error(h) {
 # protocol, 3 for the port), or the rest of it did not come. The start of the packet goes
 # back with it, as much as makes 576 bytes (RFC 1812, 4.3.2.3).
 proc icmp_complain(h, type, code) {
-    if icmp_is_error(h) or icmp_may_complain() == 0 {
+    if icmp_is_error(h) {
         return 0
+    }
+    if icmp_may_complain() == 0 {
+        return tally(AT_ICMP4 + IcmpCount.out_limited)
     }
     alloc n := min2(get_be16(h + 2), 576 - IP_HDR - 8)
     alloc r := net_tx + IP_PAYLOAD
