@@ -1,6 +1,7 @@
 #!/bin/bash
 # Makes the files in tests/archives/packed with the programs xz, bzip2 and
-# zstd. What is in them comes from data() in packed_test.omg, and their
+# zstd, and those in tests/archives/lzo with the library liblzo2, for which
+# there is no program that writes only that. What is in them comes from data() in packed_test.omg, and their
 # names say which: NAME[-NAME...].HOW.KIND. Needed only when one is to be
 # added; the files are in the repository.
 #
@@ -41,4 +42,16 @@ zstd -q -19 -c < words > "$to/words.stream.zst"
 zstd -q -c x86 > "$to/x86.usual.zst"
 zstd -q -19 -c sound > "$to/sound.best.zst"
 for kind in xz bz2 zst; do cat "$to/small.usual.$kind" "$to/noise.usual.$kind" "$to/empty.usual.$kind" > "$to/small-noise-empty.three.$kind"; done
-ls -l "$to"
+mkdir -p "$to/../lzo"
+python3 - "$to/../lzo" one small words noise runs << 'EOF'
+import ctypes, sys
+lib = ctypes.CDLL("liblzo2.so.2")
+for name in sys.argv[2:]:
+    data = open(name, "rb").read()
+    for how, call in (("usual", lib.lzo1x_1_compress), ("best", lib.lzo1x_999_compress)):
+        out = ctypes.create_string_buffer(len(data) + len(data) // 16 + 100)
+        size = ctypes.c_ulong(len(out))
+        call(data, ctypes.c_ulong(len(data)), out, ctypes.byref(size), ctypes.create_string_buffer(1 << 20))
+        open(f"{sys.argv[1]}/{name}.{how}.lzo", "wb").write(out.raw[:size.value])
+EOF
+ls -l "$to" "$to/../lzo"
