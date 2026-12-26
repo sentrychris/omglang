@@ -39,11 +39,20 @@
 #
 # A file with sound and no video opens too: codec is "" and count 0.
 #
-# The file is never read whole: only the index (the moov box) is kept
-# in memory, and read_sample() seeks.
+# look(path) opens a file and says what is in it, in m.tracks, for all of its
+# tracks: what is above for the pictures or the sound, and kind ("video",
+# "sound" or "words"), id, language (three letters, "" when the file does not
+# say), name, chosen (it is played when nobody chooses), wait (how long after
+# the film it begins, in ticks of the whole file); for pictures shape (that of
+# a pixel), turned (by how much to turn them to the right: 0, 90, 180, 270),
+# colours and full (as H.264 counts them, 2: not said); for sound that is not
+# packed numbers (how they are written: "little", "big", "plain" for those from
+# 0 on, and "real") and depth (how many bits each has). index(m, track) reads
+# the tables with its samples, which may be large.
 #
-# Not supported: fragmented files (moof boxes), which keep their index
-# in pieces throughout the file.
+# The file is never read whole: only the index (the moov box) is kept
+# in memory, and read_sample() seeks. Files in pieces have an index in each
+# of them (moof boxes); all are read when the file is opened.
 
 proc u16(b, p) {
     return (b[p] << 8) | b[p + 1]
@@ -289,17 +298,79 @@ proc read_tables(b, stbl, m, total) {
     return none
 }
 
+# Sound that is not packed: how many bits a number has, and how it is written.
+alloc PLAIN := {
+    "sowt": [16, "little"], "twos": [16, "big"], "raw ": [8, "plain"], "in24": [24, "big"],
+    "in32": [32, "big"], "fl32": [32, "real big"], "fl64": [64, "real big"], "lpcm": [0, ""]
+}
+
+# The tables of such a track count every moment of it, thousands in a second.
+# Here a sample is some 4,096 of them.
+proc read_plain(b, stbl, t, total) {
+    alloc each := t.channels * t.depth // 8
+    alloc x := find(b, stbl[1], stbl[2], "stsz")
+    alloc runs := find(b, stbl[1], stbl[2], "stsc")
+    alloc places := find(b, stbl[1], stbl[2], "stco")
+    alloc wide := 4
+    if places == false {
+        places := find(b, stbl[1], stbl[2], "co64")
+        wide := 8
+    }
+    if x == false or runs == false or places == false or each < 1 {
+        raise("mp4: a track has no tables")
+    }
+    alloc left := u32(b, x[1] + 8)
+    alloc time := 0
+    alloc run := -1
+    alloc next := 1
+    alloc many := 0
+    for i in 0..u32(b, places[1] + 4) {
+        # how many moments this chunk has
+        loop i + 1 >= next and run + 1 < u32(b, runs[1] + 4) {
+            run += 1
+            many := u32(b, runs[1] + 12 + run * 12)
+            next := run + 1 < u32(b, runs[1] + 4) ? u32(b, runs[1] + 20 + run * 12) : 1 << 40
+        }
+        alloc at := wide == 4 ? u32(b, places[1] + 8 + i * 4) : u64(b, places[1] + 8 + i * 8)
+        alloc some := many < left ? many : left
+        left -= some
+        loop some > 0 and at >= 0 and at < total {
+            alloc now := some < 4096 ? some : 4096
+            append(t.offsets, at)
+            append(t.sizes, now * each)
+            append(t.dts, time)
+            time += now
+            at += now * each
+            some -= now
+        }
+        time += some
+    }
+    t.count := length(t.sizes)
+    t.pts := t.dts
+    t.sync := list_repeat(1, t.count)
+    t.order := [i for i in 0..t.count]
+    return none
+}
+
 # When a track's time is counted: its ticks per second, its length, and
 # from its edit list the time at which the film begins.
 proc read_times(b, trak, t) {
     alloc mdhd := descend(b, trak[1], trak[2], ["mdia", "mdhd"])
     if mdhd != false {
-        if b[mdhd[1]] == 1 {
-            t.timescale := u32(b, mdhd[1] + 20)
-            t.duration := u64(b, mdhd[1] + 24)
+        alloc p := mdhd[1]
+        alloc code := 0
+        if b[p] == 1 {
+            t.timescale := u32(b, p + 20)
+            t.duration := u64(b, p + 24)
+            code := u16(b, p + 32)
         } else {
-            t.timescale := u32(b, mdhd[1] + 12)
-            t.duration := u32(b, mdhd[1] + 16)
+            t.timescale := u32(b, p + 12)
+            t.duration := u32(b, p + 16)
+            code := u16(b, p + 20)
+        }
+        # three letters of five bits; small numbers are from old Macintoshes
+        if code >= 0x400 and code != 0x7FFF {
+            t.language := chr((code >> 10 & 31) + 96) + chr((code >> 5 & 31) + 96) + chr((code & 31) + 96)
         }
     }
     if t.timescale < 1 {
@@ -331,46 +402,366 @@ proc read_times(b, trak, t) {
                 t.shown := long
                 break
             }
+            # nothing is shown for so long
+            if long < 1 << 40 {
+                t.wait += long
+            }
             i += 1
         }
     }
     return none
 }
 
-# The sound track: what open() keeps of it.
-proc read_sound_track(b, trak, stbl, entry, entry_end, codec, total) {
-    alloc s := {codec: codec, config: [], channels: u16(b, entry + 24), rate: u16(b, entry + 32),
-                timescale: 1, duration: 0, start: 0, shown: 0, count: 0, sizes: [], offsets: [],
-                dts: [], pts: [], sync: [], order: []}
-    # the codec's own box follows the sample entry, which comes in
-    # three lengths; QuickTime wraps it in a "wave" box
-    alloc from := entry + 36
-    alloc version := u16(b, entry + 16)
-    if version == 1 {
-        from += 16
-    } elif version == 2 {
-        from += 36
-    }
-    for x in boxes(b, from, entry_end) {
-        if x[0] == "esds" or x[0] == "alac" {
-            s.config := b[x[1]:x[2]]
-        } elif x[0] == "wave" {
-            alloc inner := find(b, x[1], x[2], "esds")
-            if inner == false {
-                inner := find(b, x[1], x[2], "alac")
+# What an esds box holds: [the kind of sound, what its decoder has to know].
+# Descriptors stand inside of descriptors; each has a kind and a length in up
+# to four bytes.
+proc read_esds(b) {
+    alloc kind := 0
+    alloc p := 4
+    loop p < length(b) {
+        alloc what := b[p]
+        p += 1
+        alloc size := 0
+        alloc k := 0
+        loop k < 4 and p < length(b) {
+            size := size << 7 | b[p] & 127
+            p += 1
+            if b[p - 1] < 128 {
+                break
             }
-            if inner != false {
-                s.config := b[inner[1]:inner[2]]
+            k += 1
+        }
+        if what == 3 and p + 3 <= length(b) {
+            alloc flags := b[p + 2]
+            p += 3
+            if flags & 0x80 != 0 {
+                p += 2
+            }
+            if flags & 0x40 != 0 and p < length(b) {
+                p += 1 + b[p]
+            }
+            if flags & 0x20 != 0 {
+                p += 2
+            }
+        } elif what == 4 and p < length(b) {
+            kind := b[p]
+            p += 13
+        } elif what == 5 {
+            return [kind, b[p:p + size > length(b) ? length(b) : p + size]]
+        } else {
+            p += size
+        }
+    }
+    return [kind, b[0:0]]
+}
+
+# What a trak box says of a track, or false. The tables with its samples are
+# read by index().
+proc read_track(b, trak) {
+    alloc hdlr := descend(b, trak[1], trak[2], ["mdia", "hdlr"])
+    alloc stbl := descend(b, trak[1], trak[2], ["mdia", "minf", "stbl"])
+    if hdlr == false or stbl == false {
+        return false
+    }
+    alloc handler := fourcc(b, hdlr[1] + 8)
+    alloc stsd := find(b, stbl[1], stbl[2], "stsd")
+    if stsd == false or stsd[2] - stsd[1] < 16 or u32(b, stsd[1] + 4) < 1 {
+        return false
+    }
+    alloc entry := stsd[1] + 8
+    alloc entry_end := entry + u32(b, entry)
+    if entry_end > stsd[2] {
+        entry_end := stsd[2]
+    }
+    alloc t := {
+        kind: "", codec: fourcc(b, entry + 4), id: 0, chosen: true, language: "", name: "",
+        config: [], esds: 0,
+        width: 0, height: 0, shape: [1, 1], turned: 0, colours: 2, full: false,
+        channels: 0, rate: 0, depth: 0, numbers: "",
+        timescale: 1, duration: 0, start: 0, shown: 0, wait: 0,
+        stbl: stbl, last: 0, count: 0, sizes: [], offsets: [], dts: [], pts: [], sync: [], order: []
+    }
+    alloc tkhd := find(b, trak[1], trak[2], "tkhd")
+    if tkhd != false {
+        alloc p := tkhd[1]
+        alloc q := p + (b[p] == 1 ? 52 : 40)
+        t.id := u32(b, b[p] == 1 ? p + 20 : p + 12)
+        t.chosen := b[p + 3] & 1 == 1
+        if q + 36 <= tkhd[2] {
+            # how the picture lies: from left to right goes along (a, b)
+            alloc across := s32(b, q)
+            alloc down := s32(b, q + 4)
+            if across == 0 and down != 0 {
+                t.turned := down > 0 ? 90 : 270
+            } elif across < 0 and down == 0 and s32(b, q + 16) < 0 {
+                t.turned := 180
             }
         }
     }
-    read_times(b, trak, s)
-    read_tables(b, stbl, s, total)
-    return s
+    alloc name := descend(b, trak[1], trak[2], ["udta", "name"])
+    if name != false {
+        t.name := bytes_to_string(b[name[1]:name[2]])
+    }
+    if handler == "vide" {
+        t.kind := "video"
+        t.width := u16(b, entry + 32)
+        t.height := u16(b, entry + 34)
+        # the codec's own box follows the 78 bytes of the sample entry
+        for x in boxes(b, entry + 86, entry_end) {
+            alloc p := x[1]
+            alloc size := x[2] - p
+            if x[0] == "avcC" or x[0] == "hvcC" or x[0] == "av1C" or x[0] == "esds" or x[0] == "vpcC" {
+                t.config := b[p:x[2]]
+            } elif x[0] == "pasp" and size >= 8 and u32(b, p) > 0 and u32(b, p + 4) > 0 {
+                t.shape := [u32(b, p), u32(b, p + 4)]
+            } elif x[0] == "colr" and size >= 10 and b[p] == 0x6E and b[p + 1] == 0x63 and b[p + 2] == 0x6C {
+                t.colours := u16(b, p + 8)
+                t.full := size >= 11 and b[p + 3] == 0x78 and b[p + 10] >= 128
+            }
+        }
+    } elif handler == "soun" {
+        t.kind := "sound"
+        t.channels := u16(b, entry + 24)
+        t.depth := u16(b, entry + 26)
+        t.rate := u16(b, entry + 32)
+        if has_key(PLAIN, t.codec) and t.esds == 0 {
+            t.numbers := PLAIN[t.codec][1]
+            # these two may have other sizes than they are meant for
+            if t.codec != "twos" and t.codec != "sowt" or t.depth != 8 {
+                t.depth := PLAIN[t.codec][0]
+            } else {
+                t.numbers := "big"
+            }
+        }
+        # the codec's own box follows the sample entry, which comes in
+        # three lengths; QuickTime wraps it in a "wave" box
+        alloc from := entry + 36
+        alloc version := u16(b, entry + 16)
+        if version == 1 {
+            from += 16
+        } elif version == 2 {
+            from += 36
+            t.rate := int(bits_to_float(u64(b, entry + 40)))
+            t.channels := u32(b, entry + 48)
+            if t.codec == "lpcm" {
+                alloc flags := u32(b, entry + 60)
+                t.depth := u32(b, entry + 56)
+                t.numbers := (flags & 1 != 0 ? "real " : "") + (flags & 2 != 0 ? "big" : "little")
+            }
+        }
+        if t.numbers != "" and t.depth != 8 and t.depth != 16 and t.depth != 24 and t.depth != 32 and t.depth != 64 {
+            return false
+        }
+        alloc own := boxes(b, from, entry_end)
+        for x in own[:] {
+            if x[0] == "wave" {
+                for y in boxes(b, x[1], x[2]) {
+                    append(own, y)
+                }
+            }
+        }
+        for x in own {
+            if x[0] == "enda" and x[2] - x[1] >= 2 and u16(b, x[1]) == 1 and t.numbers != "" {
+                t.numbers := t.numbers == "big" ? "little" : "real little"
+            }
+            if x[0] == "esds" or x[0] == "alac" and x[2] - x[1] >= 24 or x[0] == "dOps" or x[0] == "dfLa" {
+                t.config := b[x[1]:x[2]]
+                if x[0] == "esds" {
+                    t.esds := read_esds(t.config)[0]
+                }
+                break
+            }
+        }
+    } elif handler == "sbtl" or handler == "subt" or handler == "text" {
+        t.kind := "words"
+        t.config := b[entry + 16:entry_end]
+    } else {
+        return false
+    }
+    read_times(b, trak, t)
+    return t
 }
 
-# Open a file and index its video track and its sound track.
-proc open(path) {
+# Read the tables with the samples of one of m.tracks, if that has not been
+# done.
+proc index(m, t) {
+    if t.stbl != false {
+        alloc stbl := t.stbl
+        t.stbl := false
+        if t.numbers != "" {
+            read_plain(m.index, stbl, t, m.size)
+        } else {
+            read_tables(m.index, stbl, t, m.size)
+        }
+    }
+    return none
+}
+
+# --- files in pieces -----------------------------------------------------------
+
+# A file that was written, or is sent, while the film goes on has an index for
+# each second or two of it (moof boxes). Their samples are added to the tables.
+proc read_pieces(m, places) {
+    alloc by_id := {}
+    alloc usual := {}
+    for t in m.tracks {
+        try {
+            index(m, t)
+        } except {
+            t.count := 0
+        }
+        if t.count == 0 {
+            for table in ["sizes", "offsets", "dts", "pts", "sync"] {
+                t[table] := []
+            }
+        }
+        if t.count > 1 {
+            t.last := t.dts[t.count - 1] - t.dts[t.count - 2]
+        }
+        by_id[f"{t.id}"] := t
+    }
+    alloc mvex := find(m.index, 0, length(m.index), "mvex")
+    if mvex != false {
+        for x in boxes(m.index, mvex[1], mvex[2]) {
+            if x[0] == "trex" and x[2] - x[1] >= 24 {
+                usual[f"{u32(m.index, x[1] + 4)}"] := [u32(m.index, x[1] + 12), u32(m.index, x[1] + 16), u32(m.index, x[1] + 20)]
+            }
+        }
+    }
+    for place in places {
+        file_seek(m.file, place[0] + place[1])
+        alloc b := file_read(m.file, place[2] - place[1])
+        alloc end := place[0]
+        for traf in boxes(b, 0, length(b)) {
+            if traf[0] != "traf" {
+                continue
+            }
+            try {
+                end := read_piece(b, traf, m.size, place[0], end, by_id, usual)
+            } except {
+                # what is broken is left out
+            }
+        }
+    }
+    for t in m.tracks {
+        t.count := length(t.sizes)
+        t.order := sort_by_pts(t.pts)
+        if t.count > 0 {
+            alloc last := t.dts[t.count - 1] + (t.count > 1 ? t.dts[t.count - 1] - t.dts[t.count - 2] : 0)
+            if last > t.duration {
+                t.duration := last
+            }
+        }
+    }
+    return none
+}
+
+# The samples of one track in one piece, which begins at `at` in the file.
+# Gives where the last of them ends.
+proc read_piece(b, traf, total, at, end, by_id, usual) {
+    alloc x := find(b, traf[1], traf[2], "tfhd")
+    if x == false {
+        return end
+    }
+    alloc p := x[1]
+    alloc flags := u32(b, p) & 0xFFFFFF
+    alloc id := f"{u32(b, p + 4)}"
+    if not has_key(by_id, id) {
+        return end
+    }
+    alloc t := by_id[id]
+    alloc [long, size, about] := has_key(usual, id) ? usual[id] : [0, 0, 0]
+    p += 8
+    alloc base := flags & 0x20000 != 0 ? at : end
+    if flags & 1 != 0 {
+        base := u64(b, p)
+        p += 8
+    }
+    if flags & 2 != 0 {
+        p += 4
+    }
+    if flags & 8 != 0 {
+        long := u32(b, p)
+        p += 4
+    }
+    if flags & 16 != 0 {
+        size := u32(b, p)
+        p += 4
+    }
+    if flags & 32 != 0 {
+        about := u32(b, p)
+    }
+    alloc many := length(t.dts)
+    alloc time := many > 0 ? t.dts[many - 1] + t.last : 0
+    x := find(b, traf[1], traf[2], "tfdt")
+    if x != false {
+        time := b[x[1]] == 1 ? u64(b, x[1] + 4) : u32(b, x[1] + 4)
+    }
+    alloc place := base
+    for run in boxes(b, traf[1], traf[2]) {
+        if run[0] != "trun" {
+            continue
+        }
+        p := run[1]
+        flags := u32(b, p) & 0xFFFFFF
+        alloc count := u32(b, p + 4)
+        p += 8
+        if flags & 1 != 0 {
+            place := base + s32(b, p)
+            p += 4
+        }
+        alloc first := about
+        if flags & 4 != 0 {
+            first := u32(b, p)
+            p += 4
+        }
+        alloc each := (flags >> 8 & 1) * 4 + (flags >> 9 & 1) * 4 + (flags >> 10 & 1) * 4 + (flags >> 11 & 1) * 4
+        # a broken file may say anything
+        if count * each > run[2] - p or each == 0 and count * (size > 0 ? size : 1) > total {
+            return place
+        }
+        for i in 0..count {
+            alloc step := long
+            alloc much := size
+            alloc what := i == 0 ? first : about
+            alloc later := 0
+            if flags & 0x100 != 0 {
+                step := u32(b, p)
+                p += 4
+            }
+            if flags & 0x200 != 0 {
+                much := u32(b, p)
+                p += 4
+            }
+            if flags & 0x400 != 0 {
+                what := u32(b, p)
+                p += 4
+            }
+            if flags & 0x800 != 0 {
+                later := s32(b, p)
+                p += 4
+            }
+            if place < 0 or place + much > total or time < 0 or time >= 1 << 60 {
+                # the end of the file is missing
+                return place
+            }
+            append(t.sizes, much)
+            append(t.offsets, place)
+            append(t.dts, time)
+            append(t.pts, time + later)
+            append(t.sync, what & 0x10000 == 0 ? 1 : 0)
+            place += much
+            time += step
+            t.last := step
+        }
+    }
+    return place
+}
+
+# --- the file ------------------------------------------------------------------
+
+# Open a file and see what tracks it has; index() reads the tables of one.
+proc look(path) {
     if not file_exists(path) {
         raise(f"mp4: no such file: {path}")
     }
@@ -379,7 +770,8 @@ proc open(path) {
     # Walk the top-level boxes for moov, reading only their headers.
     alloc pos := 0
     alloc moov := false
-    alloc fragmented := false
+    alloc pieces := []
+    alloc in_pieces := false
     alloc first := true
     loop pos + 8 <= total {
         file_seek(f, pos)
@@ -404,82 +796,91 @@ proc open(path) {
             raise(f"mp4: {path} does not look like an MP4 file")
         }
         first := false
-        if kind == "moov" {
+        alloc end := size > total - pos ? total : pos + size
+        if kind == "moov" and moov == false {
             file_seek(f, pos + head)
-            moov := file_read(f, pos + size > total ? total - pos - head : size - head)
+            moov := file_read(f, end - pos - head)
+            in_pieces := find(moov, 0, length(moov), "mvex") != false
         } elif kind == "moof" {
-            fragmented := true
+            in_pieces := true
+            append(pieces, [pos, head, end])
         }
-        if moov != false {
+        if moov != false and not in_pieces {
             break
         }
-        pos += size
+        pos := end
     }
     if moov == false {
         file_close(f)
         raise(f"mp4: {path} has no index (moov box)")
     }
-
-    alloc m := {file: f, path: path, codec: "", config: [], width: 0, height: 0,
-                timescale: 1, duration: 0, count: 0, sizes: [], offsets: [],
-                dts: [], pts: [], sync: [], order: [], start: 0, shown: 0, clock: 1, audio: "", sound: false}
+    alloc m := {file: f, path: path, size: total, index: moov, clock: 1, long: 0, pieces: length(pieces), tracks: []}
     alloc mvhd := find(moov, 0, length(moov), "mvhd")
     if mvhd != false {
-        m.clock := u32(moov, mvhd[1] + (moov[mvhd[1]] == 1 ? 20 : 12))
+        alloc p := mvhd[1]
+        m.clock := u32(moov, p + (moov[p] == 1 ? 20 : 12))
+        m.long := moov[p] == 1 ? u64(moov, p + 24) : u32(moov, p + 16)
         if m.clock < 1 {
             m.clock := 1
         }
     }
-    alloc found := false
     for trak in boxes(moov, 0, length(moov)) {
-        if trak[0] != "trak" {
-            continue
+        if trak[0] == "trak" {
+            alloc t := false
+            try {
+                t := read_track(moov, trak)
+            } except {
+                # a track that cannot be read does not stop the others
+            }
+            if t != false {
+                append(m.tracks, t)
+            }
         }
-        alloc hdlr := descend(moov, trak[1], trak[2], ["mdia", "hdlr"])
-        alloc stbl := descend(moov, trak[1], trak[2], ["mdia", "minf", "stbl"])
-        if hdlr == false or stbl == false {
-            continue
-        }
-        alloc handler := fourcc(moov, hdlr[1] + 8)
-        alloc stsd := find(moov, stbl[1], stbl[2], "stsd")
-        if stsd == false or u32(moov, stsd[1] + 4) < 1 {
-            continue
-        }
-        alloc entry := stsd[1] + 8
-        alloc entry_end := entry + u32(moov, entry)
-        alloc codec := fourcc(moov, entry + 4)
-        if handler == "soun" and m.audio == "" {
-            m.audio := codec
+    }
+    if length(pieces) > 0 {
+        read_pieces(m, pieces)
+    }
+    return m
+}
+
+# Open a file and index its video track and its sound track.
+proc open(path) {
+    alloc m := look(path)
+    alloc video := false
+    m.audio := ""
+    m.sound := false
+    for t in m.tracks {
+        if t.kind == "video" and video == false {
+            video := t
+        } elif t.kind == "sound" and m.audio == "" {
+            m.audio := t.codec
             # a sound track that cannot be read does not stop the pictures
             try {
-                m.sound := read_sound_track(moov, trak, stbl, entry, entry_end, codec, total)
+                index(m, t)
+                m.sound := t
             } except {
                 m.sound := false
             }
         }
-        if handler != "vide" or found {
-            continue
-        }
-        found := true
-        m.codec := codec
-        m.width := u16(moov, entry + 32)
-        m.height := u16(moov, entry + 34)
-        # the codec's own box follows the 78 bytes of the sample entry
-        for x in boxes(moov, entry + 86, entry_end) {
-            if x[0] == "avcC" or x[0] == "hvcC" or x[0] == "av1C" or x[0] == "esds" or x[0] == "vpcC" {
-                m.config := moov[x[1]:x[2]]
-            }
-        }
-        read_times(moov, trak, m)
-        read_tables(moov, stbl, m, total)
     }
-    if not found and m.sound == false {
-        file_close(f)
+    if video == false and m.sound == false {
+        close(m)
         raise(f"mp4: {path} has no video track")
     }
-    if m.count == 0 and m.sound == false and (fragmented or find(moov, 0, length(moov), "mvex") != false) {
-        file_close(f)
-        raise(f"mp4: {path} is a fragmented MP4 file, which is not supported")
+    alloc like := {codec: "", config: [], width: 0, height: 0, timescale: 1, duration: 0, count: 0, sizes: [], offsets: [],
+                   dts: [], pts: [], sync: [], order: [], start: 0, shown: 0}
+    if video != false {
+        try {
+            index(m, video)
+        } except e {
+            close(m)
+            raise(f"{e}")
+        }
+        like := video
+    }
+    for name in ["codec", "config", "width", "height", "timescale", "duration", "count", "sizes", "offsets",
+                 "dts", "pts", "sync", "order", "start", "shown"] {
+        m[name] := like[name]
     }
     return m
 }
