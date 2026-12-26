@@ -124,7 +124,7 @@ oss_start() {
     shift
     : > "$OSS_LOG"
     "$OSS_QEMU" -m 256M -display none -vga std -drive "format=raw,file=$OSS_W/os.img" "$@" \
-        -serial "file:$OSS_LOG" -serial null -serial null -monitor stdio < "$OSS_W/monitor" > "$OSS_W/qemu.out" 2>&1 &
+        -serial "file:$OSS_LOG" -serial null -serial null -monitor stdio < "$OSS_W/monitor" > "${OSS_LOG%.log}-qemu.out" 2>&1 &
     OSS_PID=$!
     exec 9> "$OSS_W/monitor"
 }
@@ -444,6 +444,11 @@ assert_eq "programs that all others need would have to end last" "init 0 omg-log
 assert_contains "the password is not in the file" "ada:\$6\$rounds=" "$(oss_file etc/shadow)"
 assert_eq "the sound server knows two programs that play" "all 100 % 1 100 % pattern 2 100 % pattern" \
     "$(oss_file check/volumes | tr -s ' \t\n' ' ' | sed 's/ $//')"
+# Check what reached the server separately from what QEMU recorded. A
+# short recording otherwise gives no clue which side lost the samples.
+assert_eq "both players finished successfully" "0 0" "$(oss_file check/players)"
+assert_eq "the server played the whole low pattern" "low: 144000 written, 144000 heard" "$(oss_file check/low.out)"
+assert_eq "the server played the whole high pattern" "high: 96000 written, 96000 heard" "$(oss_file check/high.out)"
 # The first two seconds are the kernel's own chime, and silence after it.
 { head -c 44 "$OSS_W/heard.wav"; tail -c "+$((45 + 2 * 192000))" "$OSS_W/heard.wav"; } > "$OSS_W/played.wav"
 # The low one was played once by itself and once more by the music player.

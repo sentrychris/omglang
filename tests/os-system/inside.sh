@@ -282,7 +282,10 @@ until ada /bin/volume > /check/volumes; [ "$(grep -c pattern /check/volumes)" = 
     tries=$((tries + 1))
     sleep 0.1
 done
-wait $low $high
+wait $low
+low_status=$?
+wait $high
+echo "$low_status $?" > /check/players
 say heard
 
 # The music player: three files that are one pattern. Then longer ones, and

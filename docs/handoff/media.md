@@ -19,6 +19,11 @@ State of 26 December 2026. The guides say how things work: [films](../10-video.m
 The film player, VP8, VP9 and AV1 came last. Everything
 passed on Linux x86-64, and `os-system` plays a song and a film in OMG OS in QEMU.
 
+If the recording is short, compare the two players' exit codes and sample
+counts in `os-system` with the recording check. The players report what the
+sound server acknowledged. The recording measures what came out of the
+emulated card. Each boot has its own QEMU log.
+
 Both players have their texts in all 18 languages and a page of help. All of it is on `main`.
 
 ## H.265 and HEIC
