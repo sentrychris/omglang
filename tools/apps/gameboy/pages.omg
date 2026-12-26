@@ -1,0 +1,741 @@
+;;;omg
+
+# tools/apps/gameboy/pages.omg
+#
+# What the window shows and does, apart from gameboy.omg so that
+# tests/gameboy/gameboy_test.omg can drive it with no window on a screen:
+#
+#     alloc p := pages.Pages(win, {engine: engine.Engine(speaker, keep), keep: keep, home: "/home/ada"})
+#     win.show(p.root)
+#     p.open("/home/ada/Games/puzzle.gba")
+
+import "../../draw/canvas.omg" as canvas
+import "../../draw/image.omg" as image
+import "../../ui/core.omg" as core
+import "../../ui/files.omg" as files
+import "../../ui/theme.omg" as theme
+import "../../ui/ui.omg" as ui
+import "../files/sys.omg" as sys
+import "../music/widgets.omg" as widgets
+import "cartridge.omg" as cartridge
+import "keep.omg" as keeping
+import "keys.omg" as keys
+import "machine.omg" as machine
+import "screen.omg" as screen
+
+alloc NAME := "OMG Boy"
+alloc SAID := 4000                     # ms that a message stays
+alloc QUIET := 2000                    # ms without the pointer after which the menus go, in full screen
+alloc AWAKE := 30000                   # ms after which the desktop is told again that somebody plays
+alloc SPEEDS := [["Twice as fast", 2], ["3 times", 3], ["4 times", 4], ["As fast as it goes", 0]]
+alloc CONSOLES := {gb: "Game Boy", gbc: "Game Boy Color", gba: "Game Boy Advance"}
+alloc PLACES := 9
+alloc DEEP := 3                        # how many folders inside one another are looked through
+alloc MANY := 3000                     # and how many games shown
+
+class Pages {
+    proc init(win, o) {
+        self.win := win
+        self.engine := o.engine
+        self.keep := o.keep
+        self.home := o.home
+        self.asks_file := ui.open_file
+        self.asks_name := ui.save_file
+        self.asks_folder := ui.choose_folder
+        self.full := false
+        self.paused := false           # by the user; the engine is held for menus too
+        self.said_until := 0
+        self.seen_troubles := 0
+        self.moved := 0                # when the pointer was moved last
+        self.stirred := 0              # when the desktop was told that somebody plays
+        self.over := false
+        self.timer := 0
+        self.pictures := {}            # of games, for the list
+        alloc k := self.keep
+        self.volume := k.get("volume", 100, proc(v) { return v >= 0 and v <= 100 })
+        self.muted := false
+        self.shades := k.get("shades", -1, proc(v) { return v >= -1 and v < length(machine.SHADES) })
+        self.pale := k.get("pale", true, proc(v) { return true })
+        self.goes_on := k.get("goes_on", true, proc(v) { return true })
+        self.place := k.get("place", 1, proc(v) { return v >= 1 and v <= PLACES })
+        self.folder := k.get("folder", "", proc(v) { return true })
+        self.keys := keys.Keys(has_key(k.settings, "keys") ? k.settings.keys : {})
+        self.engine.quick := k.get("quick", 4, proc(v) { return v in [0, 2, 3, 4] })
+        self.engine.volume := self.volume
+        self.make()
+        self.screen.whole := k.get("whole", false, proc(v) { return true })
+        self.win.on_close := proc() { self.leave() }
+        self.win.on_resize := proc(w, h) { self.resized() }
+        self.look()
+        self.turn()
+    }
+
+    # --- what is in the window ---
+
+    proc make() {
+        self.screen := ui.set(screen.Screen("The game"), {shown: false})
+        self.screen.on_key := proc(name, held, code, down) { return self.key(name, held, code, down) }
+        self.screen.on_move := proc(y) { self.stir(y) }
+        self.screen.on_double := proc() { self.set_full(not self.full) }
+        self.screen.menu := proc() { return self.game_items() }
+        alloc drop := {
+            offer: proc(k, load, part, held) { return load.kind == "paths" and length(load.data) == 1 ? "Play" : "" },
+            take: proc(k, load, part, held) { return self.open(load.data[0]) },
+            wait: none
+        }
+        self.screen.takes := drop
+
+        self.tiles := ui.set(Games("Games", proc(i) { self.open(self.tiles.items[i].path) }), {grow: 1, takes: drop})
+        self.tiles.picture := proc(it) { return self.picture_of(it) }
+        self.tiles.about := proc(i) { return self.tile_items(self.tiles.items[i]) }
+        self.list := ui.set(ui.Box(ui.set(ui.Column([
+            ui.set(ui.Row([
+                ui.set(ui.Label("Games"), {kind: "heading", grow: 1}),
+                ui.Button("Folder with games...", proc() { self.ask_folder() }),
+                ui.set(ui.Button("Open a game...", proc() { self.ask() }), {icon: "open"})
+            ]), {gap: 8}),
+            self.tiles
+        ]), {gap: 10})), {pad: 12, grow: 1})
+
+        self.says := ui.set(ui.Label(""), {grow: 1, role: "status"})
+        self.how := ui.set(ui.Label(""), {color: "muted"})
+        self.line := ui.set(ui.Box(ui.set(ui.Row([self.says, self.how]), {gap: 12})), {pad: 5, fill: "head"})
+
+        self.bar := ui.MenuBar([
+            ["Game", proc() { return self.game_items() }],
+            ["Play", proc() { return self.play_items() }],
+            ["States", proc() { return self.state_items() }],
+            ["View", proc() { return self.view_items() }]
+        ])
+        self.root := screen.Stage(self.bar, self.screen, self.list, self.line)
+        self.win.shortcut("Escape", proc() { self.set_full(false) })
+        return none
+    }
+
+    proc some() { return self.engine.game != none }
+
+    proc game_items() {
+        alloc some := self.some()
+        alloc last := [g for g in self.keep.games if not (some and g.id == self.engine.id) and self.is_there(g.path)][:8]
+        return [
+            ui.set(ui.item("Open a game...", "Ctrl+O", proc() { self.ask() }), {icon: "open"}),
+            ui.set(ui.more("Played last", [self.last_item(g) for g in last]), {enabled: length(last) > 0}),
+            ui.line(),
+            ui.set(ui.item("Start again", "Ctrl+R", proc() { self.restart() }), {icon: "refresh", enabled: some}),
+            ui.set(ui.item("Save a picture", "F12", proc() { self.save_picture() }), {enabled: some}),
+            ui.set(ui.item("About this game", "Ctrl+I", proc() { self.about() }), {icon: "info", enabled: some}),
+            ui.line(),
+            ui.set(ui.item("All games", "Ctrl+W", proc() { self.shut() }), {enabled: some}),
+            ui.item("Close", "Ctrl+Q", proc() { self.finish() })
+        ]
+    }
+    proc last_item(g) { return ui.item(g.name, "", proc() { self.open(g.path) }) }
+
+    proc play_items() {
+        alloc some := self.some()
+        alloc e := self.engine
+        return [
+            ui.set(ui.item(self.paused ? "Go on" : "Pause", "Space", proc() { self.toggle() }), {icon: self.paused ? "play" : "pause", enabled: some}),
+            ui.set(ui.item("Next picture", ".", proc() { self.advance() }), {enabled: some and self.paused}),
+            ui.line(),
+            ui.set(ui.item("Fast forward", "Ctrl+F", proc() { self.set_speed(e.speed == 1) }), {on: e.speed != 1, enabled: some}),
+            ui.more("How fast", [self.speed_item(s) for s in SPEEDS]),
+            ui.set(ui.item("10 seconds back", "Ctrl+Left", proc() { self.go_back(10) }), {icon: "undo", enabled: some and e.past.count() > 0}),
+            ui.line(),
+            ui.item("Louder", "Ctrl+Up", proc() { self.louder(10) }),
+            ui.item("Quieter", "Ctrl+Down", proc() { self.louder(-10) }),
+            ui.set(ui.item("Mute", "Ctrl+M", proc() { self.mute() }), {on: self.muted}),
+            ui.line(),
+            ui.set(ui.item("Keys...", "Ctrl+K", proc() { self.ask_keys() }), {icon: "settings"}),
+            ui.tick("Go on where I stopped", self.goes_on, proc(on) {
+                self.goes_on := on
+                self.keep.set("goes_on", on)
+            })
+        ]
+    }
+    proc speed_item(s) {
+        return ui.set(ui.item(s[0], "", proc() {
+            self.keep.set("quick", s[1])
+            self.engine.quick := s[1]
+            if self.engine.speed != 1 { self.set_speed(true) }
+        }), {on: self.engine.quick == s[1]})
+    }
+
+    proc state_items() {
+        alloc some := self.some()
+        alloc e := self.engine
+        return [
+            ui.set(ui.item("Save", "F5", proc() { self.save_state(self.place) }), {icon: "save", enabled: some}),
+            ui.set(ui.item("Load", "F8", proc() { self.load_state(self.place) }), {enabled: some and self.keep.has(e.id, f"{self.place}.state")}),
+            ui.set(ui.item("Undo the last step", "Ctrl+Z", proc() { self.undo() }), {icon: "undo", enabled: some and e.before != none}),
+            ui.line(),
+            ui.set(ui.more("Place", [self.place_item(n) for n in 1..PLACES + 1]), {enabled: some}),
+            ui.set(ui.item("See all...", "F6", proc() { self.see_states() }), {enabled: some}),
+            ui.line(),
+            ui.set(ui.item("Save as a file...", "", proc() { self.export_state() }), {enabled: some}),
+            ui.set(ui.item("Load from a file...", "", proc() { self.import_state() }), {enabled: some})
+        ]
+    }
+    proc place_item(n) {
+        return ui.set(ui.item(self.place_name(n), "", proc() { self.choose_place(n) }), {on: self.place == n})
+    }
+    proc place_name(n) {
+        alloc at := self.keep.time(self.engine.id, f"{n}.state")
+        return at == 0 ? f"{n}: empty" : f"{n}: {files.when_text(at, time_ms())}"
+    }
+
+    proc view_items() {
+        alloc some := self.some()
+        alloc m := self.engine.machine
+        alloc out := [
+            ui.set(ui.item("Full screen", "F11", proc() { self.set_full(not self.full) }), {on: self.full, enabled: some}),
+            ui.set(ui.item("Whole pixels only", "", proc() { self.set_whole(not self.screen.whole) }), {on: self.screen.whole}),
+            ui.line()
+        ]
+        if some and m.kind != "gb" {
+            append(out, ui.set(ui.item("Colours of the console's screen", "", proc() { self.set_pale(not self.pale) }), {on: self.pale}))
+            return out
+        }
+        if not some or m.has_own() { append(out, self.shade_item(-1, "Those of the game, if it has some")) }
+        for i, name in machine.SHADES { append(out, self.shade_item(i, name)) }
+        return out
+    }
+    proc shade_item(i, name) {
+        # without colours of its own a game has the first ones
+        alloc now := self.shades < 0 and self.some() and not self.engine.machine.has_own() ? 0 : self.shades
+        return ui.set(ui.item(name, "", proc() { self.set_shades(i) }), {on: now == i})
+    }
+
+    # --- the list of games ---
+
+    proc is_there(path) {
+        for own in cartridge.OWN { if own.path == path { return true } }
+        return file_exists(path)
+    }
+    proc usual_folder() {
+        if self.folder != "" { return self.folder }
+        alloc p := sys.join(self.home, "Games")
+        return is_dir(p) ? p : ""
+    }
+    # Look for games again: those that were played, the last one first, then
+    # those in the folder, then the two that come with the program.
+    proc look() {
+        alloc items := []
+        alloc seen := {}
+        for g in self.keep.games {
+            if not self.is_there(g.path) or has_key(seen, g.path) { continue }
+            seen[g.path] := true
+            append(items, {title: g.name, note: CONSOLES[g.kind], path: g.path, id: g.id, kind: g.kind})
+        }
+        alloc found := []
+        alloc dir := self.usual_folder()
+        if dir != "" { search(dir, DEEP, found) }
+        for p in found {
+            if has_key(seen, p) { continue }
+            alloc end := cartridge.ending(p)
+            alloc kind := end in cartridge.ADVANCE ? "gba" : end == "gbc" or end == "cgb" ? "gbc" : end == "zip" ? "" : "gb"
+            append(items, {title: sys.stem(sys.leaf(p))[0], note: kind == "" ? "ZIP" : CONSOLES[kind], path: p, id: "", kind: kind})
+        }
+        for own in cartridge.OWN {
+            if not has_key(seen, own.path) { append(items, {title: own.title, note: "Made with OMG", path: own.path, id: "", kind: own.kind}) }
+        }
+        self.tiles.set_items(items)
+        return none
+    }
+    proc picture_of(it) {
+        alloc key := it.id == "" ? "kind " + it.kind : it.id
+        if has_key(self.pictures, key) { return self.pictures[key] }
+        alloc pic := none
+        if it.id != "" {
+            alloc b := self.keep.load(it.id, "last.png")
+            if b != none { try { pic := ui.icon_of(large(image.png(b))) } except e { pic := none } }
+        }
+        if pic == none { pic := sleeve(it.kind) }
+        self.pictures[key] := pic
+        return pic
+    }
+    proc tile_items(it) {
+        alloc out := [
+            ui.set(ui.item("Play", "", proc() { self.open(it.path) }), {icon: "play"}),
+            ui.set(ui.item("Play from the beginning", "", proc() { self.open_with(it.path, false) }), {enabled: it.id != ""})
+        ]
+        if it.id != "" {
+            append(out, ui.line())
+            append(out, ui.item("Take it off the list", "", proc() {
+                self.keep.forget(it.id)
+                self.look()
+            }))
+        }
+        return out
+    }
+    proc ask_folder() {
+        alloc now := self.usual_folder()
+        self.asks_folder(self.win, {title: "Folder with games", folder: now == "" ? self.home : now}, proc(path) {
+            self.folder := path
+            self.keep.set("folder", path)
+            self.look()
+        })
+        return none
+    }
+
+    # --- a game ---
+
+    proc ask() {
+        alloc folder := self.usual_folder()
+        if self.some() and self.engine.game.save != "" { folder := sys.parent(self.engine.game.path) }
+        self.asks_file(self.win, {title: "Open a game", folder: folder, kinds: [["Games", cartridge.endings()], ["All files", []]]}, proc(path) { self.open(path) })
+        return none
+    }
+    proc open(path) { return self.open_with(path, self.goes_on) }
+    proc open_with(path, resume) {
+        alloc e := self.engine
+        alloc went := false
+        try {
+            alloc c := cartridge.read(path)
+            went := e.insert(c, resume)
+        } except err {
+            if not self.some() { self.show_list() }
+            return self.say(f"{sys.leaf(path)}: {err}")
+        }
+        self.paused := false
+        self.say("")
+        alloc m := e.machine
+        self.keep.played(e.id, e.game.name, path, m.kind, time_ms())
+        m.colours(self.shades, self.pale)
+        self.win.set_title(f"{e.game.name} - {NAME}")
+        self.list.show(false)
+        self.screen.show(true)
+        self.root.changed()
+        self.win.set_focus(self.screen)
+        self.tell()
+        if went { self.say("It goes on where you stopped. Ctrl+R starts it again.") } elif e.game.patched != "" { self.say(f"With the changes in {e.game.patched}") }
+        return self.again(0)
+    }
+    # Back to the list.
+    proc shut() {
+        if not self.some() { return none }
+        alloc id := self.engine.id
+        self.engine.close()
+        if has_key(self.pictures, id) { dict_delete(self.pictures, id) }
+        self.set_full(false)
+        return self.show_list()
+    }
+    proc show_list() {
+        self.look()
+        self.win.set_title(NAME)
+        self.screen.show(false)
+        self.list.show(true)
+        self.root.changed()
+        self.win.set_focus(self.tiles)
+        return self.tell()
+    }
+    proc restart() {
+        self.engine.restart()
+        self.paused := false
+        self.say("From the beginning. Ctrl+Z takes that back.")
+        return self.again(0)
+    }
+    proc leave() {
+        if self.over { return none }
+        self.over := true
+        if self.timer != 0 { self.win.cancel(self.timer) }
+        return self.engine.close()
+    }
+    proc finish() {
+        self.leave()
+        return self.win.quit()
+    }
+
+    # --- what the user does ---
+
+    # A key, for the game or not.
+    proc key(name, held, code, down) {
+        # Ctrl and Alt with another key are for the window, unless Ctrl is one of the game
+        if down and (held & core.ALT) != 0 { return false }
+        if down and (held & core.CTRL) != 0 and self.keys.action("ctrl", 0) == "" { return false }
+        alloc a := self.keys.action(name, code)
+        if a == "" or not self.some() { return false }
+        if a == "fast" { self.engine.set_fast(down) } elif a == "back" { self.engine.set_back(down) } else { self.engine.press(a, down) }
+        if down and self.paused and a != "back" { self.say("The game is paused. Space goes on.") }
+        self.tell()
+        self.again(0)
+        return true
+    }
+    proc toggle() {
+        self.paused := not self.paused
+        self.tell()
+        return self.again(0)
+    }
+    proc advance() {
+        self.engine.advance()
+        return self.again(0)
+    }
+    proc set_speed(fast) {
+        self.engine.set_speed(fast ? self.engine.quick : 1)
+        return self.tell()
+    }
+    proc go_back(seconds) {
+        if not self.engine.back_by(seconds) { return self.say("There is nothing to go back to yet.") }
+        return self.again(0)
+    }
+    proc louder(by) {
+        alloc v := self.volume + by
+        self.volume := v < 0 ? 0 : v > 100 ? 100 : v
+        self.muted := false
+        self.keep.set("volume", self.volume)
+        self.set_sound()
+        return self.say(f"Volume: {self.volume} %")
+    }
+    proc mute() {
+        self.muted := not self.muted
+        return self.set_sound()
+    }
+    proc set_sound() {
+        self.engine.volume := self.muted ? 0 : self.volume
+        self.engine.listen()
+        return self.tell()
+    }
+    proc set_whole(yes) {
+        self.keep.set("whole", yes)
+        self.screen.whole := yes
+        self.screen.fit()
+        return self.screen.damage()
+    }
+    proc set_pale(yes) {
+        self.keep.set("pale", yes)
+        self.pale := yes
+        return self.other_colours()
+    }
+    proc set_shades(i) {
+        self.keep.set("shades", i)
+        self.shades := i
+        return self.other_colours()
+    }
+    proc other_colours() {
+        if not self.some() { return none }
+        self.engine.machine.colours(self.shades, self.pale)
+        # a game that stands still has to be drawn anew, and goes on by one picture for that
+        if self.paused { self.engine.advance() }
+        return self.again(0)
+    }
+    proc ask_keys() {
+        return keys.change(self.win, self.keys, proc() { self.keep.set("keys", self.keys.kept()) })
+    }
+
+    # --- saved states ---
+
+    proc choose_place(n) {
+        self.place := n
+        return self.keep.set("place", n)
+    }
+    proc save_state(n) {
+        if not self.some() { return none }
+        if not self.engine.save(n) { return self.say("It could not be saved. Is the disk full?") }
+        return self.say(f"Saved in place {n}. F8 brings it back.")
+    }
+    proc load_state(n) {
+        if not self.some() { return none }
+        if not self.engine.load(n) { return self.say(f"There is nothing in place {n}.") }
+        self.say(f"Loaded from place {n}. Ctrl+Z takes that back.")
+        return self.again(0)
+    }
+    proc undo() {
+        if self.engine.undo() { self.say("Taken back") }
+        return self.again(0)
+    }
+    # All nine with their pictures.
+    proc see_states() {
+        if not self.some() { return none }
+        alloc e := self.engine
+        alloc t := ui.set(States("Saved states", none), {width: 510, height: 380})
+        alloc fill := proc() {
+            alloc at := t.at
+            t.set_items([{title: f"Place {n}", note: e.keep.has(e.id, f"{n}.state") ? files.when_text(e.keep.time(e.id, f"{n}.state"), time_ms()) : "empty", n: n, pic: none} for n in 1..PLACES + 1])
+            t.set_at(at)
+        }
+        t.picture := proc(it) {
+            if it.pic == none {
+                it.pic := false
+                alloc b := e.keep.has(e.id, f"{it.n}.state") ? e.keep.load(e.id, f"{it.n}.png") : none
+                if b != none { try { it.pic := ui.icon_of(large(image.png(b))) } except err { it.pic := false } }
+            }
+            return it.pic
+        }
+        fill()
+        t.set_at(self.place - 1)
+        alloc layer := [none]
+        alloc load := proc() {
+            alloc n := t.at + 1
+            if not e.keep.has(e.id, f"{n}.state") { return false }
+            self.choose_place(n)
+            self.load_state(n)
+            return true
+        }
+        t.fn := proc(i) { if load() { self.win.close_layer(layer[0]) } }
+        layer[0] := ui.dialog(self.win, "Saved states", t, [
+            ["Delete", proc() {
+                e.keep.remove(e.id, f"{t.at + 1}.state")
+                e.keep.remove(e.id, f"{t.at + 1}.png")
+                fill()
+                return false
+            }, ""],
+            ["Save here", proc() {
+                self.choose_place(t.at + 1)
+                self.save_state(t.at + 1)
+                fill()
+                return false
+            }, ""],
+            ["Close", none, ""],
+            ["Load", load, "primary"]
+        ], none)
+        return self.win.set_focus(t)
+    }
+    proc export_state() {
+        alloc e := self.engine
+        self.asks_name(self.win, {title: "Save the state as a file", folder: self.folder_for_files(), name: e.game.name + ".state", kinds: [["Saved states", [".state"]]]}, proc(path) {
+            try {
+                keeping.write_whole(path, e.machine.freeze())
+                self.say(f"Saved as {sys.leaf(path)}")
+            } except err { self.say(f"{sys.leaf(path)}: {err}") }
+        })
+        return none
+    }
+    proc import_state() {
+        # those of omggb and of the handheld have a number at the end
+        alloc ends := [".state", *[f".state{n}" for n in 0..10]]
+        self.asks_file(self.win, {title: "Load a state from a file", folder: self.folder_for_files(), kinds: [["Saved states", ends], ["All files", []]]}, proc(path) {
+            alloc good := false
+            try {
+                if file_size(path) < 8_000_000 { good := self.engine.put(keeping.bytes_of(path)) }
+            } except err { return self.say(f"{sys.leaf(path)}: {err}") }
+            self.say(good ? "Loaded. Ctrl+Z takes that back." : "This is no saved state of this game.")
+            return self.again(0)
+        })
+        return none
+    }
+    proc folder_for_files() {
+        alloc g := self.engine.game
+        return g.save == "" ? self.home : sys.parent(g.path)
+    }
+
+    proc save_picture() {
+        if not self.some() { return none }
+        alloc dir := sys.join(self.home, "Pictures")
+        if not is_dir(dir) { dir := self.home }
+        alloc path := sys.free_path(dir, self.engine.game.name + ".png")
+        try {
+            keeping.write_whole(path, self.engine.picture())
+            return self.say(f"Saved as {path}")
+        } except e { return self.say(f"{path}: {e}") }
+    }
+
+    proc about() {
+        alloc e := self.engine
+        alloc a := e.machine.about
+        alloc old := self.keep.game(e.id)
+        alloc seconds := (old == none ? 0 : old.seconds) + e.lasted // 1_000_000
+        alloc rows := [["Name", e.game.name], ["Title inside", a.title], ["Console", CONSOLES[e.machine.kind]], ["Size", files.size_text(a.rom_size)]]
+        if e.machine.advance {
+            append(rows, ["Memory for saves", e.machine.battery() == none ? "none" : a.save_type_name])
+        } else {
+            append(rows, ["Cartridge", a.mbc_name])
+            append(rows, ["Memory for saves", a.has_battery ? files.size_text(a.ram_size) : "none"])
+        }
+        if a.has_rtc { append(rows, ["Clock", "yes"]) }
+        if e.game.patched != "" { append(rows, ["Changed by", e.game.patched]) }
+        if e.game.save != "" { append(rows, ["File", e.game.path])  append(rows, ["Save", e.battery_file()]) }
+        append(rows, ["Played for", played_for(seconds)])
+        alloc grid := ui.set(ui.Grid([[ui.set(ui.Label(r[0]), {color: "muted"}), ui.set(ui.Label(r[1]), {wrap: true, widest: 380})] for r in rows]), {columns: [0, 1]})
+        ui.dialog(self.win, "About this game", grid, [["Close", none, "primary"]], none)
+        return none
+    }
+
+    # --- full screen ---
+
+    proc set_full(yes) {
+        if yes == self.full or yes and not self.some() { return none }
+        if not self.win.set_full(yes) { return self.say("A window cannot fill the screen on this system.") }
+        return self.shape(yes)
+    }
+    proc shape(yes) {
+        self.full := yes
+        self.root.full := yes
+        self.bar.show(not yes)
+        self.line.show(not yes)
+        self.screen.hidden := yes
+        self.root.changed()
+        return none
+    }
+    proc resized() {
+        # the desktop has ways of its own to fill the screen, and to end it
+        alloc yes := self.win.is_full() and self.some()
+        if yes != self.full and self.win.open { self.shape(yes) }
+        return none
+    }
+    # The pointer moves over the game: `y` from the top of the window. The menus
+    # come back while it is at the upper edge.
+    proc stir(y) {
+        self.moved := self.win.now()
+        self.hide_pointer(false)
+        if self.full and not self.bar.shown and y < theme.px(8) {
+            self.bar.show(true)
+            self.root.changed()
+        }
+        return none
+    }
+    proc hide_pointer(yes) {
+        if self.screen.hidden == yes { return none }
+        self.screen.hidden := yes
+        self.win.pointer_again(false)
+        return none
+    }
+
+    # --- what it says ---
+
+    proc say(text) {
+        self.says.set_text(text)
+        self.said_until := text == "" ? 0 : self.win.now() + SAID
+        return self.tell()
+    }
+    # What is going on, at the right end of the line below.
+    proc tell() {
+        alloc e := self.engine
+        alloc how := []
+        if self.some() {
+            if self.paused { append(how, "Paused") }
+            if e.backing { append(how, "Back") } elif e.fast or e.speed != 1 { append(how, "Fast forward") }
+            if self.muted { append(how, "Mute") }
+        }
+        alloc text := list_join(how, ", ")
+        if text != self.how.text { self.how.set_text(text) }
+        # in full screen the line is there while it says something
+        alloc yes := not self.full or self.said_until != 0 or self.paused
+        if yes != self.line.shown {
+            self.line.show(yes)
+            self.root.changed()
+        }
+        return none
+    }
+
+    # --- time ---
+
+    proc again(ms) {
+        if self.timer != 0 { self.win.cancel(self.timer) }
+        self.timer := self.win.after(ms, proc() { self.turn() })
+        return none
+    }
+    proc turn() {
+        if self.over { return none }
+        alloc e := self.engine
+        alloc now := self.win.now()
+        # nobody plays while a menu or a dialog is open
+        alloc busy := length(self.win.layers) > 1
+        if self.some() { e.hold(self.paused or busy) }
+        alloc ms := 200
+        alloc game := self.some()
+        if game {
+            ms := e.step()
+            if e.fresh {
+                e.fresh := false
+                alloc m := e.machine
+                self.screen.show_picture(m.fb(), m.w, m.h)
+            }
+            if e.troubles != self.seen_troubles {
+                self.seen_troubles := e.troubles
+                self.say(e.trouble)
+            }
+            if e.running() and now - self.stirred > AWAKE {
+                self.stirred := now
+                if self.win.open { self.win.host.awake() }
+            }
+        }
+        if self.said_until != 0 and now > self.said_until { self.say("") }
+        if self.full and not busy and now - self.moved > QUIET {
+            self.hide_pointer(true)
+            if self.bar.shown and not self.bar.hot {
+                self.bar.show(false)
+                self.root.changed()
+            }
+        }
+        if interrupted() > 0 { return self.finish() }
+        return self.again(ms < 100 ? ms : 100)
+    }
+}
+
+# Games side by side, and saved states.
+class Games extends widgets.Tiles {
+    proc states() { return [length(self.items) == 1 ? "1 game" : f"{length(self.items)} games"] }
+}
+class States extends widgets.Tiles {
+    proc states() { return [] }
+    # one is always chosen
+    proc set_at(i) { return super.set_at(i < 0 ? 0 : i) }
+}
+
+proc played_for(seconds) {
+    if seconds < 60 { return "less than a minute" }
+    if seconds < 3600 { return f"{seconds // 60} min" }
+    return f"{seconds // 3600} h {seconds // 60 % 60} min"
+}
+
+# The games in a folder and in those inside it.
+proc search(dir, deep, out) {
+    alloc names := []
+    try { names := read_dir(dir) } except e { return none }
+    alloc inside := []
+    for name in names {
+        if length(out) >= MANY { return none }
+        if name[0] == "." { continue }
+        alloc p := sys.join(dir, name)
+        if cartridge.is_game(name) or cartridge.ending(name) == "zip" { append(out, p) } elif deep > 1 and sys.stem(name)[1] == "" and is_dir(p) { append(inside, p) }
+    }
+    for p2 in inside { search(p2, deep - 1, out) }
+    return none
+}
+
+# Three times as large with sharp pixels, so that it does not get soft when it
+# is made to fit.
+proc large(im) {
+    alloc [w, h, b] := im
+    alloc out := bytes_repeat(255, w * h * 36)
+    for y in 0..h {
+        alloc o := y * 3 * w * 12
+        for x in 0..w {
+            alloc i := (y * w + x) * 4
+            for k in 0..3 {
+                bytes_copy(b, i, out, o, 4)
+                o += 4
+            }
+        }
+        alloc row := y * 3 * w * 12
+        bytes_copy(out, row, out, row + w * 12, w * 12)
+        bytes_copy(out, row, out, row + w * 24, w * 12)
+    }
+    return [w * 3, h * 3, out]
+}
+
+# A cartridge, for games that have no picture yet.
+proc sleeve(kind) {
+    alloc n := 264
+    alloc c := canvas.make(n, n)
+    alloc before := canvas.target(c)
+    alloc wide := kind == "gba"
+    canvas.fill(0, 0, n, n, wide ? 0xFF3D4470 : kind == "gbc" ? 0xFF2F6B62 : kind == "gb" ? 0xFF69705C : 0xFF5A5F68)
+    alloc x := wide ? 36 : 56
+    alloc y := wide ? 70 : 36
+    alloc w := n - x * 2
+    alloc h := n - y * 2
+    canvas.round_rect(x, y, w, h, 14, 0, wide ? 0xFF23273F : kind == "gbc" ? 0xFF18413B : kind == "gb" ? 0xFFB9BDB0 : 0xFF33363B)
+    canvas.round_rect(x + 20, y + (wide ? 22 : 40), w - 40, h - (wide ? 52 : 74), 8, 0, 0xFFE9EBEE)
+    canvas.round_rect(x + 34, y + (wide ? 38 : 60), w - 68, 10, 5, 0, 0xFF9AA2AB)
+    canvas.round_rect(x + 34, y + (wide ? 58 : 84), (w - 68) // 2, 10, 5, 0, 0xFFC3C9D0)
+    alloc out := bytes_repeat(255, n * n * 4)
+    for i in 0..n * n {
+        alloc v := c.px[i]
+        out[i * 4] := v >> 16 & 255
+        out[i * 4 + 1] := v >> 8 & 255
+        out[i * 4 + 2] := v & 255
+    }
+    canvas.target(before)
+    return ui.icon_of([n, n, out])
+}
