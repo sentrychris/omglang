@@ -1,0 +1,167 @@
+;;;omg
+
+# tools/scan/lib/save.omg: scanned pages as files
+#
+#     alloc p := save.page("/tmp/1.jpg", 300)       # {file, width, height, colors, dpi, turns}
+#     save.pdf([p, q], "Letter", proc(b) { ... })   # both in one file
+#     save.one(p, "png", proc(b) { ... })           # one of them as a picture
+#
+# In a PDF and as JPEG the picture is the one that the scanner has sent, to the last byte of
+# it: turning a page only writes down that it is to be turned.
+
+import "../../draw/image.omg" as image
+import "../../draw/png.omg" as png
+import "../../print/lib/files.omg" as files
+import "../../print/lib/pdf.omg" as writer
+import "../../unix/lib/cmd.omg" as cmd
+import "../../lib/utf8.omg" as utf8
+import "jpeg.omg" as jpeg
+import "std/path" as path
+import "std/str" as str
+
+alloc ENDINGS := {pdf: "pdf", jpg: "jpg", jpeg: "jpg", png: "png"}
+# The kind that a name asks for, or none.
+proc kind_of(name) {
+    alloc ending := str.to_lower(path.ext(name))
+    if str.starts_with(ending, ".") { ending := ending[1:] }
+    return has_key(ENDINGS, ending) ? ENDINGS[ending] : none
+}
+
+# A page that a scanner has sent. The file is put right if that is needed. `asked` is how
+# fine it was to be, and `wide` how wide in 1/300 of an inch: some scanners do something else.
+proc page(file, asked, wide) {
+    alloc b := files.bytes_of(file)
+    alloc had := jpeg.look(b).height
+    alloc high := jpeg.mend(b)
+    if high != had {
+        alloc h := file_open(file, "wb")
+        file_write(h, b)
+        file_close(h)
+    }
+    alloc j := jpeg.look(b)
+    alloc off := j.width / asked / (wide / 300)
+    # The file can know better, but what stands there is often just 72 or 96.
+    alloc dpi := (off > 1.25 or off < 0.7) and j.dpi > 0 and j.width / j.dpi <= wide / 300 * 1.25 and j.width / j.dpi >= wide / 300 * 0.7 ? j.dpi : asked
+    return {file: file, width: j.width, height: high, colors: j.colors, dpi: dpi, turns: 0}
+}
+
+# In 1/72 of an inch, as it lies when it is turned.
+proc size(p) {
+    alloc [w, h] := [p.width * 72 / p.dpi, p.height * 72 / p.dpi]
+    return p.turns % 2 == 0 ? [w, h] : [h, w]
+}
+
+proc pdf(pages, title, out) {
+    alloc w := writer.Writer(out)
+    # the four bytes say that it is not only text
+    w.put(to_bytes("%PDF-1.4\n%") + to_bytes([0xE2, 0xE3, 0xCF, 0xD3, 10]))
+    alloc [root, tree, about] := [w.next() for _ in 0..3]
+    alloc kids := []
+    for p in pages {
+        alloc [picture, content, sheet] := [w.next() for _ in 0..3]
+        alloc [wide, high] := [writer.num(p.width * 72 / p.dpi), writer.num(p.height * 72 / p.dpi)]
+        w.stream(picture, f"/Type /XObject /Subtype /Image /Width {p.width} /Height {p.height} /ColorSpace /Device{p.colors == 1 ? "Gray" : "RGB"} /BitsPerComponent 8 /Filter /DCTDecode", files.bytes_of(p.file))
+        w.stream(content, "", to_bytes(f"q {wide} 0 0 {high} 0 0 cm /P Do Q"))
+        w.object(sheet, f"<< /Type /Page /Parent {tree} 0 R /MediaBox [0 0 {wide} {high}]{p.turns % 4 == 0 ? "" : f" /Rotate {p.turns % 4 * 90}"} /Contents {content} 0 R /Resources << /XObject << /P {picture} 0 R >> >> >>")
+        append(kids, f"{sheet} 0 R")
+    }
+    w.object(tree, f"<< /Type /Pages /Kids [{list_join(kids, " ")}] /Count {length(kids)} >>")
+    w.object(root, f"<< /Type /Catalog /Pages {tree} 0 R >>")
+    w.object(about, f"<< /Title <FEFF{list_join([writer.hex_of(cp) for cp in utf8.cps(title)], "")}> /Producer (OMG) >>")
+    alloc begin := w.at
+    w.say(f"xref\n0 {length(w.places)}\n0000000000 65535 f \n")
+    for at in w.places[1:] { w.say(f"{10000000000 + at}"[1:] + " 00000 n \n") }
+    return w.say(f"trailer\n<< /Size {length(w.places)} /Root {root} 0 R /Info {about} 0 R >>\nstartxref\n{begin}\n%%EOF\n")
+}
+
+alloc MOST_DOTS := image.MAX_PIXELS     # of a page that has to be unpacked
+# say this
+alloc TOO_FINE := "A page with so many dots is too large for a PNG picture. PDF and JPEG have room for it."
+
+# The picture as people see it: [width, height, four bytes for each dot].
+proc unpacked(p) {
+    if p.width * p.height > MOST_DOTS { raise(TOO_FINE) }
+    alloc im := image.decode(files.bytes_of(p.file))
+    if im == false { raise(jpeg.NO_PICTURE) }
+    return turned(im, p.turns)
+}
+proc turned(im, turns) {
+    alloc [w, h, from] := im
+    if turns % 4 == 0 { return im }
+    alloc to := bytes_repeat(255, length(from))
+    alloc [wide, high] := turns % 2 == 0 ? [w, h] : [h, w]
+    # Where the first dot comes from, and how far it is to the next one, across and down.
+    alloc [first, across, down] := turns % 4 == 1 ? [(h - 1) * w, 0 - w, 1] : turns % 4 == 2 ? [w * h - 1, -1, 0 - w] : [w - 1, w, -1]
+    alloc o := 0
+    for y in 0..high {
+        alloc i := (first + y * down) * 4
+        alloc step := across * 4
+        for x in 0..wide {
+            to[o] := from[i]
+            to[o + 1] := from[i + 1]
+            to[o + 2] := from[i + 2]
+            o += 4
+            i += step
+        }
+    }
+    return [wide, high, to]
+}
+
+proc one(p, kind, out) {
+    if kind == "jpg" {
+        for b in jpeg.noted(files.bytes_of(p.file), p.dpi, p.turns) { out(b) }
+        return none
+    }
+    return out(png.encode(unpacked(p)))
+}
+
+# Writes everything next to `file` first, so that nothing is lost when the disk is full, or
+# somebody stops it. `put` is given what writes a piece.
+proc whole(file, put) {
+    alloc new := f"{file}.{getpid()}.part"
+    alloc before := interrupted()
+    alloc h := file_open(new, "wb")
+    try {
+        put(proc(b) {
+            if interrupted() > before { raise("stopped") }
+            return file_write(h, b)
+        })
+        file_close(h)
+        file_rename(new, file)
+    } except e {
+        try { file_close(h) } except e2 { }
+        try { file_remove(new) } except e2 { }
+        raise(cmd.why(e))
+    }
+    return none
+}
+
+# All pages under this name: in one PDF, or as pictures, of which several get numbers:
+# "holiday-1.jpg". Returns the names. `kind` is "pdf", "jpg" or "png".
+proc names(file, kind, n) {
+    if kind == "pdf" or n == 1 { return [file] }
+    alloc ending := path.ext(file)
+    alloc begin := file[:length(file) - length(ending)]
+    alloc digits := length(f"{n}")
+    return [f"{begin}-{str.pad_left(f"{i}", digits, "0")}{ending}" for i in 1..n + 1]
+}
+# A name for n pages under which there is nothing yet: "holiday.jpg", or "holiday 2.jpg".
+proc free(file, kind, n) {
+    alloc ending := path.ext(file)
+    alloc begin := file[:length(file) - length(ending)]
+    alloc i := 1
+    loop length([name for name in names(file, kind, n) if file_exists(name)]) > 0 {
+        i += 1
+        file := f"{begin} {i}{ending}"
+    }
+    return file
+}
+proc all(pages, file, kind) {
+    alloc to := names(file, kind, length(pages))
+    if kind == "pdf" {
+        whole(file, proc(out) { return pdf(pages, path.stem(file), out) })
+    } else {
+        for i, p in pages { whole(to[i], proc(out) { return one(p, kind, out) }) }
+    }
+    return to
+}

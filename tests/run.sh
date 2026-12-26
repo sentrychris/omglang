@@ -88,6 +88,7 @@ BESIDE=(
     sticks
     backup
     print
+    scan
     foreign
     gb
     gba

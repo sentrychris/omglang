@@ -1,0 +1,469 @@
+;;;omg
+
+# tools/scan/lib/escl.omg: what a scanner can do, and scanning
+#
+#     alloc s := escl.look("escl://192.168.1.9/eSCL")
+#     s.name, s.sources                                  # what it has: glass, feeder, both sides
+#     alloc job := escl.Job(s, {source: "glass", color: true, dpi: 300, size: none})
+#     loop job.next(proc(b) { file_write(h, b) }) { ... }    # one page after the other
+#     job.end()
+#
+# It speaks eSCL, which all scanners know that have "AirPrint" or "Mopria" on their box. Its
+# parts are few: a page of XML that says what the scanner can do, one that says how it is, one
+# that is sent to it to begin, and an address where one page after the other can be fetched.
+#
+# An address is escl://HOST/eSCL for a scanner on the network. One on USB is
+# escl+usb://NAME/eSCL: the service of tools/print/usb looks after it like after a printer,
+# because it is nearly always one as well.
+
+import "../../print/lib/ipp.omg" as ipp
+import "../../unix/lib/cmd.omg" as cmd
+import "../../unix/lib/web.omg" as web
+import "xml.omg" as xml
+import "std/list" as lists
+import "std/str" as str
+
+alloc NETWORK := "escl://"
+alloc SECURE := "escls://"
+alloc USB := "escl+usb://"
+
+alloc GLASS := "glass"
+alloc FEEDER := "feeder"
+alloc BOTH := "both"                    # sides of what is in the feeder
+
+# Its sizes are in these to an inch, whatever the resolution is.
+alloc INCH := 300
+
+# ms. All can be changed for tests.
+alloc st := {
+    connect: 8000,                      # until somebody is there
+    quiet: 30_000,                      # until something comes, when it is asked about itself
+    page: 180_000,                      # and while it scans: the lamp has to warm up, and 1200 dpi take long
+    busy: 60_000,                       # how long to wait for others who scan, and for it to wake up
+    again: 1000                         # and how often to ask
+}
+alloc MOST_WORDS := 4 << 20             # bytes that it says about itself
+alloc MOST_PAGE := 1 << 30              # bytes of a page
+
+# What is wrong with it, by the words that it uses for it.
+# say in these: 2
+alloc TROUBLES := [
+    ["ScannerAdfEmpty", "There is no paper in the feeder."],
+    ["ScannerAdfJam", "Paper is stuck in the feeder."],
+    ["ScannerAdfHatchOpen", "The lid of the feeder is open."],
+    ["ScannerAdfMispick", "The feeder could not take the paper."],
+    ["ScannerAdfMultipickDetected", "The feeder took several sheets at once."],
+    ["ScannerAdfInputTrayFailed", "The feeder does not work."],
+    ["ScannerAdfInputTrayOverloaded", "There is too much paper in the feeder."],
+    ["ScannerAdfDuplexPageTooShort", "The sheet is too short to be scanned on both sides."],
+    ["ScannerAdfDuplexPageTooLong", "The sheet is too long to be scanned on both sides."],
+    ["ScannerAdfPageTooShort", "The sheet is too short."],
+    ["ScannerAdfPageTooLong", "The sheet is too long."]
+]
+alloc EMPTY := TROUBLES[0][1]
+# say these
+alloc WORDS := {
+    busy: "The scanner is busy.",
+    stopped: "The scanner has stopped. It may say why on its own display.",
+    cancelled: "It was cancelled at the scanner.",
+    failed: "The scanner gave up.",
+    nothing: "The scanner sent no page.",
+    password: "The scanner wants a password, which this cannot give it.",
+    secure: "The scanner only speaks over TLS, with a certificate that nobody has signed.",
+    picture: "The scanner sent something that is no picture.",
+    unplugged: "The scanner is not plugged in, or switched off.",
+    other: "What answers there is no scanner.",
+    cut: "The connection ended in the middle of a page."
+}
+
+proc first(l) { return length(l) > 0 ? l[0] : none }
+
+# === asking =================================================================
+
+proc on_usb(uri) { return str.starts_with(str.to_lower(uri), USB) }
+
+# Where it is, for web.omg, with a / at the end.
+proc place(uri) {
+    alloc low := str.to_lower(uri)
+    alloc p := none
+    if on_usb(uri) {
+        alloc rest := uri[length(USB):]
+        alloc at := str_find(rest, "/")
+        p := web.address("http://localhost" + (at < 0 or at == length(rest) - 1 ? "/eSCL" : rest[at:]))
+    } elif str.starts_with(low, NETWORK) or str.starts_with(low, SECURE) {
+        p := web.address((str.starts_with(low, NETWORK) ? "http://" : "https://") + uri[str_find(uri, "://") + 3:])
+    } else {
+        raise(f"{uri} is no address of a scanner, those begin with {NETWORK}")
+    }
+    p.query := ""
+    if p.path == "/" { p.path := "/eSCL" }
+    if not str.ends_with(p.path, "/") { p.path := p.path + "/" }
+    return p
+}
+# The socket of one on USB, or none.
+proc socket(uri) {
+    if not on_usb(uri) { return none }
+    alloc name := str.split(uri[length(USB):], "/")[0]
+    alloc file := f"{ipp.CABLES}/{ipp.its_name(ipp.USB + name)}"
+    if not file_exists(file) { raise(WORDS.unplugged) }
+    return file
+}
+
+# One question. `path` begins with a / or is what comes behind the address of the scanner.
+proc ask(uri, method, path, body, quiet) {
+    alloc p := place(uri)
+    p.path := path[:1] == "/" ? path : p.path + path
+    alloc q := web.question(method, p)
+    # a scanner is in the house, and no proxy leads there
+    q.via := none
+    q.file := socket(uri)
+    append(q.headers, ["User-Agent", "OMG-scan/1.0"])
+    if body != none {
+        q.body := [body]
+        q.size := length(body)
+        append(q.headers, ["Content-Type", "text/xml"])
+    }
+    web.st.connect := st.connect
+    web.st.quiet := quiet
+    alloc a := web.ask(q)
+    if a.status == 401 {
+        a.done()
+        raise(WORDS.password)
+    }
+    alloc where := a.header("location") ?? ""
+    if a.status in web.MOVED and str.starts_with(str.to_lower(where), "https:") {
+        a.done()
+        raise(WORDS.secure)
+    }
+    return a
+}
+# All that it answers.
+proc body(a, most) {
+    alloc parts := []
+    alloc size := 0
+    loop true {
+        alloc b := a.next()
+        if length(b) == 0 { break }
+        size += length(b)
+        if size > most {
+            a.connection.close()
+            raise("the scanner's answer has no end")
+        }
+        append(parts, b)
+    }
+    a.done()
+    return cmd.join(parts)
+}
+# The end of an answer that is not looked at.
+proc drop(a) {
+    try { body(a, MOST_WORDS) } except e { a.connection.close() }
+    return none
+}
+
+# === what it can do =========================================================
+
+# {uri, name, id, version, sources}. Raises when nobody answers, or it is no scanner.
+proc look(uri) {
+    alloc a := ask(uri, "GET", "ScannerCapabilities", none, st.quiet)
+    if a.status != 200 {
+        drop(a)
+        raise(WORDS.other)
+    }
+    alloc said := body(a, MOST_WORDS)
+    alloc top := none
+    try { top := xml.read(said) } except e { raise(WORDS.other) }
+    return read(uri, top)
+}
+
+proc read(uri, top) {
+    if top.name != "ScannerCapabilities" { raise(WORDS.other) }
+    alloc s := {uri: uri, name: one_line(xml.text(top, "MakeAndModel", "")), id: xml.text(top, "UUID", ""), version: xml.text(top, "Version", "2.0"), sources: []}
+    # Several places can have the same settings, which are then written down once.
+    alloc shared := {}
+    for p in xml.all(top, "SettingProfile") { if has_key(p.notes, "name") { shared[p.notes.name] := p } }
+    alloc glass := xml.one(top, ["Platen", "PlatenInputCaps"])
+    if glass != none { append(s.sources, source(GLASS, glass, shared)) }
+    alloc feeder := xml.one(top, "Adf")
+    alloc simple := xml.one(feeder, "AdfSimplexInputCaps")
+    alloc double := xml.one(feeder, "AdfDuplexInputCaps")
+    # Some have only one of the two and say with a word that they can do the other.
+    if double == none and "duplex" in [str.to_lower(str.trim(o.text)) for o in xml.all(feeder, "AdfOption")] { double := simple }
+    if simple == none { simple := double }
+    if simple != none { append(s.sources, source(FEEDER, simple, shared)) }
+    if double != none { append(s.sources, source(BOTH, double, shared)) }
+    s.sources := [x for x in s.sources if length(x.modes) > 0]
+    if length(s.sources) == 0 { raise("the scanner does not say how it can scan, or only in ways that are not known here") }
+    if s.name == "" { s.name := "Scanner" }
+    return s
+}
+
+# {word, width, height, least, modes}: sizes in INCH.
+proc source(word, caps, shared) {
+    alloc out := {
+        word: word, width: xml.number(caps, "MaxWidth", 2550), height: xml.number(caps, "MaxHeight", 3508),
+        least: [xml.number(caps, "MinWidth", 16), xml.number(caps, "MinHeight", 16)], modes: []
+    }
+    for asked in xml.all(caps, "SettingProfile") {
+        alloc p := has_key(asked.notes, "ref") and has_key(shared, asked.notes.ref) ? shared[asked.notes.ref] : asked
+        alloc formats := lists.unique([str.to_lower(str.trim(f.text)) for f in xml.all(p, "DocumentFormat") + xml.all(p, "DocumentFormatExt")])
+        # All of them know this one. Some forget to say so.
+        if length(formats) > 0 and not ("image/jpeg" in formats) { continue }
+        alloc colors := [str.trim(c.text) for c in xml.all(p, "ColorMode")]
+        alloc [dpi, range] := fineness(p)
+        for [name, color] in [["RGB24", true], ["Grayscale8", false]] {
+            if name in colors and (length(dpi) > 0 or range != none) { append(out.modes, {name: name, color: color, dpi: dpi, range: range, ext: length(xml.all(p, "DocumentFormatExt")) > 0}) }
+        }
+    }
+    return out
+}
+# A list of resolutions, and [least, most, step] when it can do all between two.
+proc fineness(p) {
+    alloc dpi := []
+    for r in xml.all(p, "DiscreteResolution") {
+        alloc x := xml.number(r, "XResolution", 0)
+        if x > 0 and x == xml.number(r, "YResolution", 0) { append(dpi, x) }
+    }
+    alloc range := none
+    alloc across := xml.one(first(xml.all(p, "ResolutionRange")), "XResolutionRange")
+    if across != none {
+        alloc [least, most] := [xml.number(across, "Min", 0), xml.number(across, "Max", 0)]
+        if least > 0 and most >= least { range := [least, most, xml.number(across, "Step", 1)] }
+    }
+    return [lists.sort(lists.unique(dpi)), range]
+}
+
+proc one_line(t) { return ipp.ipp_safe(str.trim(str.replace_all(t, "\n", " "))) }
+
+proc find(s, word) { return first([x for x in s.sources if x.word == word]) }
+
+# What people are asked for.
+alloc USUAL := [75, 100, 150, 200, 300, 400, 600, 1200, 2400, 4800]
+proc fits(range, dpi) { return dpi >= range[0] and dpi <= range[1] and (range[2] < 2 or (dpi - range[0]) % range[2] == 0) }
+
+# The resolutions of a source, from coarse to fine.
+proc choices(x, color) {
+    alloc out := []
+    for m in x.modes {
+        if m.color != color { continue }
+        out := out + m.dpi
+        if m.range != none { out := out + [d for d in USUAL if fits(m.range, d)] + [m.range[0]] }
+    }
+    return lists.sort(lists.unique(out))
+}
+proc has_color(x, color) { return length([m for m in x.modes if m.color == color]) > 0 }
+
+# The mode and the resolution that come nearest to what is wished: rather finer than coarser.
+proc nearest(x, color, dpi) {
+    if not has_color(x, color) { color := not color }
+    for m in x.modes { if m.color == color and m.range != none and fits(m.range, dpi) { return [m, dpi] } }
+    alloc all := choices(x, color)
+    alloc better := [d for d in all if d >= dpi]
+    alloc best := length(better) > 0 ? better[0] : all[length(all) - 1]
+    for m in x.modes { if m.color == color and (best in m.dpi or m.range != none and fits(m.range, best)) { return [m, best] } }
+    return [x.modes[0], best]
+}
+
+# === how it is ==============================================================
+
+# {state, feeder, jobs}: `state` is "Idle", "Processing", "Testing", "Stopped" or "Down".
+proc status(uri) {
+    alloc a := ask(uri, "GET", "ScannerStatus", none, st.quiet)
+    if a.status != 200 {
+        drop(a)
+        return none
+    }
+    alloc top := none
+    try { top := xml.read(body(a, MOST_WORDS)) } except e { return none }
+    return {
+        state: xml.text(top, "State", "Idle"),
+        feeder: xml.text(top, "AdfState", ""),
+        jobs: [{
+            path: path_of(xml.text(j, "JobUri", "")), state: xml.text(j, "JobState", ""),
+            reasons: [str.trim(r.text) for r in xml.all(j, "JobStateReason")]
+        } for j in xml.all(top, "JobInfo")]
+    }
+}
+# The path of an address, without a / at the end: some write it here and not there.
+proc path_of(where) {
+    alloc at := str_find(where, "://")
+    if at >= 0 {
+        alloc rest := where[at + 3:]
+        alloc slash := str_find(rest, "/")
+        where := slash < 0 ? "/" : rest[slash:]
+    }
+    loop str.ends_with(where, "/") { where := where[:length(where) - 1] }
+    return where
+}
+proc trouble(word) {
+    for [name, text] in TROUBLES { if name == word { return text } }
+    return ""
+}
+# Why it does not scan, as far as it says, or "".
+proc complaint(how, source) {
+    if how == none { return "" }
+    alloc text := source == GLASS ? "" : trouble(how.feeder)
+    return text != "" ? text : how.state in ["Stopped", "Down"] ? WORDS.stopped : ""
+}
+
+# === scanning ===============================================================
+
+alloc HEAD := "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<scan:ScanSettings xmlns:pwg=\"http://www.pwg.org/schemas/2010/12/sm\" xmlns:scan=\"http://schemas.hp.com/imaging/escl/2011/05/03\">"
+
+# What to scan and how, as it wants to hear it. The order counts for some of them.
+proc settings(s, x, mode, dpi, size) {
+    alloc between := proc(n, least, most) { return n < least ? least : n > most ? most : n }
+    alloc [wide, high] := size ?? [x.width, x.height]
+    alloc out := [HEAD, "<pwg:Version>2.0</pwg:Version>",
+        "<pwg:ScanRegions><pwg:ScanRegion><pwg:ContentRegionUnits>escl:ThreeHundredthsOfInches</pwg:ContentRegionUnits>",
+        f"<pwg:Height>{between(high, x.least[1], x.height)}</pwg:Height><pwg:Width>{between(wide, x.least[0], x.width)}</pwg:Width>",
+        "<pwg:XOffset>0</pwg:XOffset><pwg:YOffset>0</pwg:YOffset></pwg:ScanRegion></pwg:ScanRegions>",
+        f"<pwg:InputSource>{x.word == GLASS ? "Platen" : "Feeder"}</pwg:InputSource>",
+        f"<scan:ColorMode>{mode.name}</scan:ColorMode><scan:XResolution>{dpi}</scan:XResolution><scan:YResolution>{dpi}</scan:YResolution>",
+        "<pwg:DocumentFormat>image/jpeg</pwg:DocumentFormat>"]
+    if mode.ext { append(out, "<scan:DocumentFormatExt>image/jpeg</scan:DocumentFormatExt>") }
+    if x.word != GLASS { append(out, f"<scan:Duplex>{x.word == BOTH ? "true" : "false"}</scan:Duplex>") }
+    return list_join(out + ["</scan:ScanSettings>"], "")
+}
+
+class Job {
+    # `wish` has source, color, dpi and size ([width, height] in INCH, or none for all that it
+    # has). `tell` is told "busy" while others scan, or it wakes up. Raises with the reason
+    # when it does not begin.
+    proc init(s, wish, tell) {
+        self.s := s
+        self.tell := tell
+        self.x := find(s, wish.source)
+        if self.x == none { raise("the scanner has no such place") }
+        alloc [mode, dpi] := nearest(self.x, wish.color, wish.dpi)
+        self.mode := mode
+        self.dpi := dpi
+        self.pages := 0
+        self.over := false
+        self.path := none
+        # Many begin with an empty feeder too, and then take what lies on the glass.
+        if self.x.word != GLASS {
+            alloc how := status(s.uri)
+            if how != none and trouble(how.feeder) != "" { raise(trouble(how.feeder)) }
+        }
+        self.begin(to_bytes(settings(s, self.x, mode, dpi, wish.size)))
+    }
+
+    proc begin(b) {
+        alloc until := clock_ms() + st.busy
+        loop true {
+            alloc a := ask(self.s.uri, "POST", "ScanJobs", b, st.page)
+            alloc where := a.header("location")
+            drop(a)
+            if a.status in [200, 201, 202] and where != none {
+                self.path := path_of(str.trim(where))
+                return none
+            }
+            # 409 is for both, that somebody else scans and that there is no paper
+            if not (a.status in [409, 500, 503]) { raise(f"the scanner does not want to scan like this, it answers {a.status} {ipp.ipp_safe(a.reason)}") }
+            alloc how := status(self.s.uri)
+            alloc why := complaint(how, self.x.word)
+            if why != "" { raise(why) }
+            if clock_ms() >= until { raise(how != none and how.state == "Idle" and a.status == 500 ? WORDS.failed : WORDS.busy) }
+            self.rest(a, "busy")
+        }
+    }
+    # As long as it wishes, but not too long.
+    proc rest(a, word) {
+        self.tell(word)
+        alloc says := xml.count(str.trim(a.header("retry-after") ?? ""), 0) * 1000
+        nap(says > st.again and says <= 10 * st.again ? says : st.again)
+        return none
+    }
+
+    # Gives the next page to `take`, in pieces, and returns true, or false when there is none
+    # any more. Raises when something is wrong; what came before that is good.
+    proc next(take) {
+        if self.over { return false }
+        alloc until := clock_ms() + st.page
+        loop true {
+            alloc a := ask(self.s.uri, "GET", self.path + "/NextDocument", none, st.page)
+            if a.status == 200 {
+                self.fetch(a, take)
+                self.pages += 1
+                # There is one page on the glass, and some never answer when they are asked
+                # for another one.
+                if self.x.word == GLASS { self.over := true }
+                return true
+            }
+            drop(a)
+            alloc how := status(self.s.uri)
+            alloc mine := how == none ? none : first([j for j in how.jobs if j.path == self.path])
+            alloc goes_on := mine != none and mine.state in ["Processing", "Pending"]
+            if a.status == 503 and (goes_on or mine == none) or a.status in [404, 409, 500] and self.pages == 0 and goes_on {
+                # The page is not there yet. The feeder can be empty already, when the last
+                # sheet is on its way.
+                if clock_ms() < until and complaint(how, self.x.word) in ["", EMPTY] {
+                    self.rest(a, "wait")
+                    continue
+                }
+            }
+            self.over := true
+            return self.ended(a, how, mine)
+        }
+    }
+    # There is no page any more. Is that good?
+    proc ended(a, how, mine) {
+        alloc reasons := mine == none ? [] : mine.reasons
+        if mine != none and mine.state in ["Canceled", "Aborted"] {
+            if length([r for r in reasons if str.contains(r, "Cancel")]) > 0 or mine.state == "Canceled" { raise(WORDS.cancelled) }
+            alloc why := complaint(how, self.x.word)
+            # An empty feeder is how every stack ends.
+            raise(why != "" and (why != EMPTY or self.pages == 0) ? why : WORDS.failed)
+        }
+        alloc why := complaint(how, self.x.word)
+        if why != "" and (why != EMPTY or self.pages == 0) { raise(why) }
+        if a.status in [404, 410] or mine != none and mine.state == "Completed" {
+            if self.pages > 0 { return false }
+            raise(WORDS.nothing)
+        }
+        raise(a.status == 503 ? WORDS.busy : f"{WORDS.failed} ({a.status} {ipp.ipp_safe(a.reason)})")
+    }
+    proc fetch(a, take) {
+        # When it is left in the middle, the scanner is not kept waiting for somebody who
+        # reads: some answer nothing else before that, not even that they are to stop.
+        try { self.pour(a, take) } except e {
+            a.connection.close()
+            raise(cmd.why(e))
+        }
+        a.done()
+        return none
+    }
+    proc pour(a, take) {
+        alloc size := 0
+        alloc first := to_bytes([])
+        loop true {
+            alloc b := none
+            try { b := a.next() } except e { raise(web.st.code == web.CUT_OFF ? WORDS.cut : cmd.why(e)) }
+            if length(b) == 0 { break }
+            if size < 2 {
+                first := first + b[:2]
+                if length(first) >= 2 and (first[0] != 0xFF or first[1] != 0xD8) { raise(WORDS.picture) }
+            }
+            size += length(b)
+            if size > MOST_PAGE { raise("the page has no end") }
+            take(b)
+        }
+        if size < 100 { raise(WORDS.picture) }
+        return none
+    }
+
+    # It forgets the job. This is also how a scan is stopped in the middle.
+    proc end() {
+        self.over := true
+        if self.path == none { return none }
+        try { drop(ask(self.s.uri, "DELETE", self.path, none, 5000)) } except e { }
+        self.path := none
+        return none
+    }
+}
+
+# A sleep that ends when the program is to end.
+proc nap(ms) {
+    tcp_poll([], [], ms)
+    return none
+}

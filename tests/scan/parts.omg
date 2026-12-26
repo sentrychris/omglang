@@ -1,0 +1,214 @@
+;;;omg
+
+# tests/scan/parts.omg
+#
+# The parts of tools/scan by themselves: what a scanner says about itself, also when it is
+# damaged, what it is asked for, pictures and the files that are made of them. Prints a line
+# for each check; one that has "FAILED" in it says what was seen instead. Its argument is a
+# directory for the files, which tests/scan.sh looks at with other programs.
+
+import "../../tools/draw/image.omg" as image
+import "../../tools/scan/lib/escl.omg" as escl
+import "../../tools/scan/lib/find.omg" as find
+import "../../tools/scan/lib/jpeg.omg" as jpeg
+import "../../tools/scan/lib/paper.omg" as paper
+import "../../tools/scan/lib/save.omg" as save
+import "../../tools/scan/lib/xml.omg" as xml
+import "../../tools/unix/lib/cmd.omg" as cmd
+import "picture.omg" as picture
+import "std/str" as str
+
+alloc DIR := args[1]
+
+proc same(what, wanted, seen) {
+    emit f"{wanted}" == f"{seen}" ? what : f"{what}: FAILED, {seen} and not {wanted}"
+    return none
+}
+proc why(fn) {
+    try { fn() } except e { return cmd.why(e) }
+    return "nothing is wrong"
+}
+alloc seed := 7
+proc chance(n) {
+    seed := (seed * 1103515245 + 12345) & 0x7FFFFFFF
+    return (seed >> 8) % n
+}
+proc put(name, b) {
+    alloc h := file_open(f"{DIR}/{name}", "wb")
+    file_write(h, b)
+    file_close(h)
+    return f"{DIR}/{name}"
+}
+
+# --- XML ---------------------------------------------------------------------------------
+
+proc test_xml() {
+    alloc top := xml.read(to_bytes("\u{feff}<?xml version='1.0'?><a:top xmlns:a=\"x\" one = 'it&apos;s' ><!-- <b>no</b> --><b>1 &lt; 2 &amp; &#65;&#x42;</b><c:b/><b><![CDATA[<x>&amp;]]></b><d><e>7</e></d>\n</a:top>"))
+    same("the name without what is in front of it", "top", top.name)
+    same("what stands in an element", "it's", top.notes.one)
+    same("texts, with the names and numbers that XML has by itself", "1 < 2 & AB||<x>&amp;", list_join([e.text for e in xml.all(top, "b")], "|"))
+    same("a way to an element", "7", xml.text(top, ["d", "e"], ""))
+    same("a number", 7, xml.number(xml.one(top, "d"), "e", 0))
+    same("and what there is instead of one", 3, xml.number(top, "b", 3))
+    same("words of its own are not taken", "this is no XML: it wants to say itself what its words mean", why(proc() { return xml.read(to_bytes("<!DOCTYPE a [<!ENTITY x \"y\">]><a>&x;</a>")) }))
+    for [what, s] in [["nothing at all", ""], ["a text", "hello"], ["an end that is missing", "<a><b></b>"], ["ends in the wrong order", "<a><b></a></b>"], ["a sign that is not closed", "<a b='1"], ["one that has no name", "< >"], ["two at the top", "<a/><b/>"]] {
+        same(f"{what} is no XML", true, str.starts_with(why(proc() { return xml.read(to_bytes(s)) }), "this is no XML"))
+    }
+    same("something deep", true, str.starts_with(why(proc() { return xml.read(to_bytes(str.repeat("<a>", 1000))) }), "this is no XML"))
+    # Whatever comes, it is read or it is not, and never takes long.
+    alloc good := to_bytes(CAPABILITIES)
+    alloc odd := ""
+    alloc began := clock_ms()
+    for i in 0..400 {
+        alloc b := good[:]
+        for _ in 0..1 + chance(4) { b[chance(length(b))] := to_bytes("<>/&;\"'= \0\xFF!?-[]")[chance(17)] }
+        if chance(3) == 0 { b := b[:chance(length(b))] }
+        try { escl.read("escl://x", xml.read(b)) } except e {
+            if type_of(cmd.why(e)) != type_of("") or str.contains(cmd.why(e), "index") or str.contains(cmd.why(e), "key ") { odd := cmd.why(e) }
+        }
+    }
+    same("400 damaged ones", "", odd)
+    alloc pieces := xml.read(to_bytes("<a>" + str.repeat("<b/>" + str.repeat("x", 70), 40_000) + "</a>"))
+    same("one text in 40,000 pieces", 2_800_000, length(pieces.text))
+    same("in a moment", true, clock_ms() - began < 20_000)
+    return none
+}
+
+# --- what a scanner says ---------------------------------------------------------------------
+
+proc profile(modes, sizes, more) {
+    return f"<scan:SettingProfile><scan:ColorModes>{list_join([f"<scan:ColorMode>{m}</scan:ColorMode>" for m in modes], "")}</scan:ColorModes>{more}<scan:SupportedResolutions>{sizes}</scan:SupportedResolutions></scan:SettingProfile>"
+}
+proc fixed(list) { return "<scan:DiscreteResolutions>" + list_join([f"<scan:DiscreteResolution><scan:XResolution>{n}</scan:XResolution><scan:YResolution>{n}</scan:YResolution></scan:DiscreteResolution>" for n in list], "") + "</scan:DiscreteResolutions>" }
+proc between(least, most, step) {
+    alloc way := proc(name) { return f"<scan:{name}><scan:Min>{least}</scan:Min><scan:Max>{most}</scan:Max><scan:Normal>300</scan:Normal><scan:Step>{step}</scan:Step></scan:{name}>" }
+    return f"<scan:ResolutionRange>{way("XResolutionRange")}{way("YResolutionRange")}</scan:ResolutionRange>"
+}
+proc caps(name, wide, high, profiles) { return f"<scan:{name}><scan:MinWidth>16</scan:MinWidth><scan:MaxWidth>{wide}</scan:MaxWidth><scan:MinHeight>16</scan:MinHeight><scan:MaxHeight>{high}</scan:MaxHeight><scan:SettingProfiles>{profiles}</scan:SettingProfiles></scan:{name}>" }
+proc whole(inside) { return f"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<scan:ScannerCapabilities xmlns:scan=\"s\" xmlns:pwg=\"p\"><pwg:Version>2.63</pwg:Version><pwg:MakeAndModel>Made Up &amp; Sons\n 3000</pwg:MakeAndModel><scan:UUID>1-2</scan:UUID>{inside}</scan:ScannerCapabilities>" }
+proc formats(list) { return f"<scan:DocumentFormats>{list_join([f"<pwg:DocumentFormat>{x}</pwg:DocumentFormat>" for x in list], "")}</scan:DocumentFormats>" }
+
+alloc ALL := ["BlackAndWhite1", "Grayscale8", "RGB24"]
+alloc GLASS := "<scan:Platen>" + caps("PlatenInputCaps", 2550, 3508, profile(ALL, fixed([75, 300, 600, 1200]), formats(["application/pdf", "image/jpeg"]))) + "</scan:Platen>"
+alloc FEEDER := "<scan:Adf>" + caps("AdfSimplexInputCaps", 2550, 4200, profile(ALL, fixed([100, 300]), "")) + caps("AdfDuplexInputCaps", 2550, 3508, profile(["Grayscale8"], fixed([300]), "")) + "<scan:FeederCapacity>50</scan:FeederCapacity></scan:Adf>"
+alloc CAPABILITIES := whole(GLASS + FEEDER)
+
+proc read(s) { return escl.read("escl://x", xml.read(to_bytes(s))) }
+proc places(s) { return list_join([f"{x.word} {x.width}x{x.height}" for x in s.sources], ", ") }
+
+proc test_capabilities() {
+    alloc s := read(CAPABILITIES)
+    same("its name on one line", "Made Up & Sons  3000", s.name)
+    same("where it can scan from", "glass 2550x3508, feeder 2550x4200, both 2550x3508", places(s))
+    alloc glass := escl.find(s, "glass")
+    same("how fine", "[75, 300, 600, 1200]", escl.choices(glass, true))
+    same("one that it has not: the next finer one", 600, escl.nearest(glass, true, 400)[1])
+    same("or the finest", 1200, escl.nearest(glass, true, 2400)[1])
+    alloc both := escl.find(s, "both")
+    same("no colour from both sides", "Grayscale8 300", list_join([f"{x}" for x in [escl.nearest(both, true, 200)[0].name, escl.nearest(both, true, 200)[1]]], " "))
+    alloc fine := read(whole("<scan:Platen>" + caps("PlatenInputCaps", 100, 100, profile(ALL, between(50, 1200, 1), "")) + "</scan:Platen>"))
+    same("all between two", "[50, 75, 100, 150, 200, 300, 400, 600, 1200]", escl.choices(fine.sources[0], true))
+    same("also an odd one", 444, escl.nearest(fine.sources[0], true, 444)[1])
+    alloc steps := read(whole("<scan:Platen>" + caps("PlatenInputCaps", 100, 100, profile(ALL, between(100, 1200, 100), "")) + "</scan:Platen>"))
+    same("in steps of 100", "[100, 200, 300, 400, 600, 1200]", escl.choices(steps.sources[0], true))
+    same("the feeder's other side in one word", "feeder 9x9, both 9x9", places(read(whole("<scan:Adf>" + caps("AdfSimplexInputCaps", 9, 9, profile(ALL, fixed([300]), "")) + "<scan:AdfOptions><scan:AdfOption>Duplex</scan:AdfOption></scan:AdfOptions></scan:Adf>"))))
+    alloc shared := f"<scan:SettingProfiles>{str.replace_all(profile(ALL, fixed([300]), ""), "<scan:SettingProfile>", "<scan:SettingProfile name=\"0\">")}</scan:SettingProfiles>"
+    same("settings that are written down once", "[300]", escl.choices(read(whole(shared + "<scan:Platen>" + caps("PlatenInputCaps", 9, 9, "<scan:SettingProfile ref=\"0\"/>") + "</scan:Platen>")).sources[0], true))
+    alloc no := "the scanner does not say how it can scan, or only in ways that are not known here"
+    same("one that has no place to scan", no, why(proc() { return read(whole("")) }))
+    same("one that only makes PDF", no, why(proc() { return read(whole("<scan:Platen>" + caps("PlatenInputCaps", 9, 9, profile(ALL, fixed([300]), formats(["application/pdf"]))) + "</scan:Platen>")) }))
+    same("a page of the web", escl.WORDS.other, why(proc() { return read("<html><body>Hello</body></html>") }))
+
+    alloc [mode, dpi] := escl.nearest(glass, false, 300)
+    alloc asked := xml.read(to_bytes(escl.settings(s, glass, mode, dpi, [1748, 99999])))
+    same("what it is asked for", "ScanSettings Platen Grayscale8 300 1748 3508 image/jpeg", list_join([asked.name] + [xml.text(asked, name, "") for name in ["InputSource", "ColorMode", "XResolution"]] + [xml.text(xml.all(asked, "ScanRegion")[0], name, "") for name in ["Width", "Height"]] + [xml.text(asked, "DocumentFormat", "")], " "))
+    asked := xml.read(to_bytes(escl.settings(s, both, both.modes[0], 300, none)))
+    same("and on both sides", "Feeder true", xml.text(asked, "InputSource", "") + " " + xml.text(asked, "Duplex", ""))
+
+    same("addresses", "escl://192.168.1.9/eSCL escl://kitchen.local:8080/eSCL escls://attic.local/scan/eSCL escl://[fe80::1]/eSCL", list_join([
+        find.address(false, "192.168.1.9", 80, "eSCL"), find.address(false, "kitchen.local.", 8080, "/eSCL/"), find.address(true, "attic.local", 443, "scan/eSCL"), find.address(false, "fe80::1", 80, "")], " "))
+    return none
+}
+
+# --- paper ----------------------------------------------------------------------------------------
+
+proc test_paper() {
+    same("A4", "[2480, 3508]", paper.read("A4"))
+    same("in mm", "[1181, 1772]", paper.read("100x150"))
+    same("all that there is", none, paper.read("all"))
+    same("what is no size", "the size can be a4, letter, legal, a5, a6, photo, card, a3, all, or like 100x150 in mm, not 10x", why(proc() { return paper.read("10x") }))
+    same("nor is this", true, str.starts_with(why(proc() { return paper.read("0x5") }), "the size can be"))
+    return none
+}
+
+# --- pictures ----------------------------------------------------------------------------------------
+
+proc corners(im) {
+    alloc [w, h, b] := im
+    alloc dot := proc(x, y) { return b[(y * w + x) * 4] < 60 ? "black" : b[(y * w + x) * 4 + 1] > b[(y * w + x) * 4] + 50 ? "green" : "white" }
+    alloc [near, far] := [length(b) // 4 // h // 8, h // 12]
+    return f"{w}x{h} {dot(near, far)} {dot(w - 1 - near, far)} {dot(near, h - 1 - far)} {dot(w - 1 - near, h - 1 - far)}"
+}
+proc test_pictures() {
+    alloc b := picture.jpeg(827, 1169, true, 100, 1, false)
+    same("what a picture is", "827 1169 3 100", list_join([f"{x}" for x in [jpeg.look(b).width, jpeg.look(b).height, jpeg.look(b).colors, jpeg.look(b).dpi]], " "))
+    same("one that is in order stays as it is", "1169 true", f"{jpeg.mend(b)} {b == picture.jpeg(827, 1169, true, 100, 1, false)}")
+    alloc late := picture.jpeg(827, 1169, true, 100, 1, true)
+    same("one whose height stands behind it", "0 1169 1169", f"{jpeg.look(late).height} {jpeg.mend(late)} {jpeg.look(late).height}")
+    alloc noted := cmd.join(jpeg.noted(b, 300, 1))
+    same("how fine it is, written into it", 300, jpeg.look(noted).dpi)
+    same("twice is as good as once", true, cmd.join(jpeg.noted(noted, 300, 1)) == noted)
+    same("and the picture is the same", true, image.decode(noted)[2] == image.decode(b)[2])
+    alloc odd := ""
+    for i in 0..300 {
+        alloc bad := b[:chance(900)] + (chance(2) == 0 ? b[900:2000] : to_bytes([]))
+        for _ in 0..1 + chance(4) { if length(bad) > 0 { bad[chance(length(bad))] := chance(256) } }
+        for fn in [jpeg.look, jpeg.mend, proc(x) { return jpeg.noted(x, 300, 1) }] { try { fn(bad) } except e { if cmd.why(e) != jpeg.NO_PICTURE { odd := cmd.why(e) } } }
+    }
+    same("300 damaged ones", "", odd)
+
+    alloc file := put("page.jpg", b)
+    alloc p := save.page(file, 100, 2480)
+    same("a page", "827 1169 100 0", list_join([f"{x}" for x in [p.width, p.height, p.dpi, p.turns]], " "))
+    same("a scanner that did it finer than it was asked to: its picture knows", 100, save.page(file, 50, 2480).dpi)
+    same("and one that says 72 for everything", 100, save.page(put("odd.jpg", cmd.join(jpeg.noted(b, 72, 0))), 100, 2480).dpi)
+    # The black square is above at the left, and the green field below in the middle.
+    alloc square := [10, 10, bytes_repeat(255, 400)]
+    for i in 0..4 { square[2][i] := i == 3 ? 255 : 0 }
+    alloc where := proc(im) {
+        for i in 0..100 { if im[2][i * 4] == 0 { return [i % 10, i // 10] } }
+        return none
+    }
+    same("the first dot after turning to the right", "[0, 0] [9, 0] [9, 9] [0, 9]", list_join([f"{where(save.turned(square, turns))}" for turns in 0..4], " "))
+    alloc wide := save.turned([3, 1, to_bytes([1, 1, 1, 255, 2, 2, 2, 255, 3, 3, 3, 255])], 1)
+    same("a row becomes a column", "1 3 1 2 3", f"{wide[0]} {wide[1]} {wide[2][0]} {wide[2][4]} {wide[2][8]}")
+    wide := save.turned([3, 1, to_bytes([1, 1, 1, 255, 2, 2, 2, 255, 3, 3, 3, 255])], 3)
+    same("and the other way round", "1 3 3 2 1", f"{wide[0]} {wide[1]} {wide[2][0]} {wide[2][4]} {wide[2][8]}")
+
+    same("so many dots are too much for PNG", save.TOO_FINE, why(proc() { return save.all([{**p, width: 9921, height: 14031}], f"{DIR}/fine.png", "png") }))
+
+    alloc gray := save.page(put("gray.jpg", picture.jpeg(827, 1169, false, 100, 2, false)), 100, 2480)
+    alloc turned := {**gray, turns: 1}
+    same("three pages in a PDF", f"{DIR}/three.pdf", list_join(save.all([p, turned, {**p, turns: 2}], f"{DIR}/three.pdf", "pdf"), " "))
+    same("the same as pictures", "one-1.png one-2.png", str.replace_all(list_join(save.all([p, turned], f"{DIR}/one.png", "png"), " "), DIR + "/", ""))
+    same("a picture that is only noted as turned", "side.jpg", list_join(save.all([turned], f"{DIR}/side.jpg", "jpg"), " ")[length(DIR) + 1:])
+    same("numbers of the same length", "a-01.jpg a-12.jpg", save.names("a.jpg", "jpg", 12)[0] + " " + save.names("a.jpg", "jpg", 12)[11])
+    same("nothing is left of what was not finished", 0, length([name for name in read_dir(DIR) if str.ends_with(name, ".part")]))
+    same("what goes wrong in the middle", "no 0", why(proc() { return save.whole(f"{DIR}/half.pdf", proc(out) {
+        out(to_bytes("x"))
+        raise("no")
+    }) }) + f" {length([name for name in read_dir(DIR) if str.starts_with(name, "half")])}")
+    same("somebody stops it in the middle", "stopped 0", why(proc() { return save.whole(f"{DIR}/half.pdf", proc(out) {
+        out(to_bytes("x"))
+        process_kill(getpid(), false)
+        tcp_poll([], [], 50)
+        out(to_bytes("y"))
+    }) }) + f" {length([name for name in read_dir(DIR) if str.starts_with(name, "half")])}")
+    same("the kinds of files", "pdf jpg jpg png none", list_join([save.kind_of(name) ?? "none" for name in ["a.PDF", "a.jpeg", "x.y.jpg", "/a.b/c.png", "a.b/c"]], " "))
+    return none
+}
+
+test_xml()
+test_capabilities()
+test_paper()
+test_pictures()

@@ -1,0 +1,109 @@
+;;;omg
+
+# tools/scan/lib/stack.omg: everything that lies in a scanner, as files in a folder
+#
+#     alloc folder := stack.folder()
+#     stack.scan(s, wish, folder, 1, proc(p) { append(pages, p) }, proc(word) { ... })
+#     stack.clear(folder)
+#
+# `wish` has source (none for what has paper in it), color, dpi and size (a word of paper.omg,
+# or none for the usual paper), and `kind` when it is known already what it will be saved as. on_page is given each page as save.omg knows it, as soon as
+# it is there, so nothing is lost when something goes wrong later.
+
+import "../../unix/lib/cmd.omg" as cmd
+import "escl.omg" as escl
+import "paper.omg" as paper
+import "save.omg" as save
+import "std/files" as files
+import "std/path" as path
+
+alloc STOPPED := "stopped"
+
+# A folder that nobody else can look into.
+proc folder() {
+    alloc base := env_get("TMPDIR") ?? "/tmp"
+    alloc n := time_ms()
+    loop true {
+        alloc name := path.join(base, f"scan-{getpid()}-{n}")
+        if not file_exists(name) {
+            make_dir(name)
+            chmod(name, 0o700)
+            return name
+        }
+        n += 1
+    }
+}
+proc clear(name) {
+    try { files.remove_tree(name) } except e { }
+    return none
+}
+
+# Where to scan when nobody says it: many put paper into the feeder and forget to say so.
+# When it is stuck there they want to hear that, and not to have an empty glass scanned.
+alloc PAPER_IN := ["ScannerAdfLoaded", "ScannerAdfJam", "ScannerAdfMispick", "ScannerAdfMultipickDetected"]
+proc place(s) {
+    alloc feeder := escl.find(s, escl.FEEDER)
+    if feeder == none { return escl.GLASS }
+    if escl.find(s, escl.GLASS) == none { return escl.FEEDER }
+    alloc how := none
+    try { how := escl.status(s.uri) } except e { }
+    return how != none and how.feeder in PAPER_IN ? escl.FEEDER : escl.GLASS
+}
+
+# How large the sheet is, in 1/300 of an inch, or none for all that fits.
+proc size(x, word) {
+    if word != none { return paper.read(word) }
+    alloc usual := paper.size(paper.usual())
+    return paper.fits(x, usual) ? usual : none
+}
+
+proc scan(s, wish, to, number, on_page, tell) {
+    proc on() {
+        if interrupted() > 0 { raise(STOPPED) }
+        return none
+    }
+    alloc source := wish.source ?? place(s)
+    alloc x := escl.find(s, source)
+    if x == none { raise(source == escl.GLASS ? "the scanner has no glass" : source == escl.FEEDER ? "the scanner has no feeder" : "the scanner cannot scan both sides") }
+    alloc wanted := size(x, wish.size)
+    if wanted != none and not paper.fits(x, wanted) { raise("this paper is too large for the scanner") }
+    # Said before paper moves.
+    if has_key(wish, "kind") and wish.kind == "png" {
+        alloc dots := escl.nearest(x, wish.color, wish.dpi)[1]
+        alloc [wide, high] := wanted ?? [x.width, x.height]
+        if wide * dots // escl.INCH * (high * dots // escl.INCH) > save.MOST_DOTS { raise(save.TOO_FINE) }
+    }
+    on()
+    alloc job := none
+    try {
+        job := escl.Job(s, {source: source, color: wish.color, dpi: wish.dpi, size: wanted}, proc(word) {
+            on()
+            return tell(word)
+        })
+        loop true {
+            tell("page")
+            alloc file := path.join(to, f"{number}.jpg")
+            alloc h := file_open(file, "wb")
+            alloc more := false
+            try {
+                more := job.next(proc(b) {
+                    on()
+                    return file_write(h, b)
+                })
+            } finally {
+                file_close(h)
+            }
+            if not more {
+                file_remove(file)
+                return none
+            }
+            on_page(save.page(file, job.dpi, (wanted ?? [x.width, x.height])[0]))
+            number += 1
+        }
+    } except e {
+        # What waits in the network ends when somebody wants to stop, and says something else.
+        raise(interrupted() > 0 ? STOPPED : cmd.why(e))
+    } finally {
+        if job != none { job.end() }
+    }
+}
