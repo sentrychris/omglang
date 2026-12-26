@@ -1,0 +1,575 @@
+# tools/os/kernel/mqueue.omg
+#
+# Message queues of POSIX: mq_open, mq_send, mq_receive, mq_notify and mq_unlink (raw-mode
+# x86-64). A queue has a name and holds a number of messages up to a size that whoever makes
+# it says. The one with the highest priority comes out first, and of those the oldest.
+# Programs have it open as they have a file open, so poll and epoll work as well.
+#
+# The names have a place of their own, which is not a directory here.
+
+alloc FD_QUEUE         := 32              # FD_FILE: one of these
+
+alloc MQ_NAME_MOST     := 255
+alloc MQ_COUNT_HARD    := 65536           # messages, and bytes in each, that root can have
+alloc MQ_SIZE_HARD     := 16_777_216
+alloc MQ_PRIORITIES    := 32768
+alloc MQ_COOKIE        := 32              # bytes that the C library gets back: SIGEV_THREAD
+
+alloc MQ_ABOUT_SIZE    := 64              # struct mq_attr
+
+# The name is behind it.
+alloc Mq := __layout({
+    next: "Mq",
+    first: "MqNote",                          # in the order they come out
+    last: "MqNote",
+    count: 8, bytes: 8,
+    most: 8, size: 8,                       # messages, and bytes in each
+    mode: 8, uid: 8, gid: 8,
+    opens: 8,                               # open files of it
+    gone: 8,                                # 1: its name is, and it goes with the last of them
+    readers: 8,                             # that wait for a message
+    teller: 8,                              # the program that wants to hear of the next message,
+    how: 8, signal: 8, value: 8,            # and how: SIGEV_*
+    said_by: 8,
+    cookie: 8, socket: 8                    # an open file of netlink, for SIGEV_THREAD
+})
+
+# The bytes are behind it.
+alloc MqNote := __layout({ next: "MqNote", priority: 8, size: 8 })
+
+# What is still to be said to a program when interrupts are on again: only SIGEV_THREAD needs that.
+alloc Told := __layout({ cookie: 8, socket: 8 })
+
+alloc mq_named         := 0               # all that have a name. Interrupts are off for these
+alloc mq_count         := 0
+
+proc mq_name(q) { return q + __sizeof(Mq) }
+
+proc mq_find(name) {
+    alloc q := Mq(mq_named)
+    loop q != 0 {
+        if cstr_eq(mq_name(q), name) != 0 { return q }
+        q := Mq(q.next)
+    }
+    return 0
+}
+
+# What it counts for against the limit of its user: messages, and what the kernel keeps
+# about each, as Linux has it.
+proc mq_weight(most, size) { return most * (size + 48) + min2(most, MQ_PRIORITIES) * 48 }
+
+proc mq_weights(uid) {
+    alloc sum := 0
+    alloc q := Mq(mq_named)
+    loop q != 0 {
+        if q.uid == uid { sum += mq_weight(q.most, q.size) }
+        q := Mq(q.next)
+    }
+    return sum
+}
+
+proc mq_may(p, q, want) {
+    alloc me := __peek64(p + P_EUID)
+    alloc mode := Mq(q).mode
+    if me == Mq(q).uid {
+        mode := mode >> 6
+    } elif user_in_group(p, Mq(q).gid) != 0 {
+        mode := mode >> 3
+    }
+    return (want & (-1 ^ mode) & 7) == 0 or user_can(p, CAP_DAC_OVERRIDE)
+}
+
+# The name that a program gives, to its P_BUF: the C library has taken the / away that is in
+# front of it. Returns 0 or an error.
+proc mq_name_get(p, uname) {
+    alloc name := __peek64(p + P_BUF)
+    alloc n := copy_cstr_from_user(__peek64(p + P_AS), name, uname, MQ_NAME_MOST + 1)
+    if n < 0 { return n == -2 ? 0 - ENAMETOOLONG : 0 - EFAULT }
+    if n == 0 { return 0 - ENOENT }
+    if cstr_eq_omg(name, ".") != 0 or cstr_eq_omg(name, "..") != 0 { return 0 - EACCES }
+    loop n > 0 {
+        n -= 1
+        if __peek8(name + n) == 47 { return 0 - EACCES }
+    }
+    return 0
+}
+
+proc sys_mq_open(p, uname, how, mode, uabout) {
+    alloc buf := __peek64(p + P_BUF)
+    alloc most := setting(Setting.mq_usual)
+    alloc size := setting(Setting.mq_size_usual)
+    alloc root := user_can(p, CAP_SYS_RESOURCE)
+    alloc fits := 1
+    if uabout != 0 {
+        if copy_from_user(__peek64(p + P_AS), buf, uabout, MQ_ABOUT_SIZE) == 0 { return 0 - EFAULT }
+        most := __peek64(buf + 8)
+        size := __peek64(buf + 16)
+        fits := most > 0 and size > 0 and most <= (root ? MQ_COUNT_HARD : setting(Setting.mq_most)) and size <= (root ? MQ_SIZE_HARD : setting(Setting.mq_size_most))
+    } else {
+        most := min2(most, setting(Setting.mq_most))
+        size := min2(size, setting(Setting.mq_size_most))
+    }
+    alloc r := mq_name_get(p, uname)
+    if r != 0 { return r }
+    alloc new := Mq(0)
+    if (how & O_CREAT) != 0 {
+        new := Mq(kcalloc(__sizeof(Mq) + cstr_len(buf) + 1))
+        if new == 0 { return 0 - ENOMEM }
+        cstr_copy(mq_name(new), buf, MQ_NAME_MOST + 1)
+        new.most := most
+        new.size := size
+        new.mode := new_mode(p, mode)
+        new.uid := __peek64(p + P_EUID)
+        new.gid := __peek64(p + P_EGID)
+    }
+    alloc made := 0
+    alloc flags := hal_irq_save()
+    alloc q := Mq(mq_find(buf))
+    if q != 0 {
+        # O_RDONLY is 0, O_WRONLY 1 and O_RDWR 2, and there is no 3.
+        alloc access := how & O_ACCMODE
+        if (how & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL) {
+            r := 0 - EEXIST
+        } elif access == 3 {
+            r := 0 - EINVAL
+        } elif mq_may(p, q, access == O_RDONLY ? 4 : access == O_WRONLY ? 2 : 6) == 0 {
+            r := 0 - EACCES
+        }
+    } elif new == 0 {
+        r := 0 - ENOENT
+    } elif mq_count >= setting(Setting.mq_queues_most) and root == 0 {
+        r := 0 - ENOSPC
+    } elif fits == 0 {
+        r := 0 - EINVAL
+    } elif __ult(limit_of(p, LIMIT_MSGQUEUE), mq_weights(new.uid) + mq_weight(most, size)) {
+        r := 0 - EMFILE
+    } else {
+        q := new
+        new := 0
+        made := 1
+        q.next := mq_named
+        mq_named := q
+        mq_count += 1
+    }
+    if r == 0 {
+        q.opens := q.opens + 1
+        r := fd_open(p, FD_QUEUE, (how & (O_ACCMODE | O_NONBLOCK)) | O_CLOEXEC, q)
+        if r < 0 {
+            if made { mq_unname(q) }            # nothing has happened then
+            mq_close(q)
+        }
+    }
+    hal_irq_restore(flags)
+    kfree(new)
+    return r
+}
+
+# An open file of it is closed.
+proc mq_close(queue) {
+    alloc flags := hal_irq_save()
+    alloc q := Mq(queue)
+    q.opens := q.opens - 1
+    alloc over := q.opens == 0 and q.gone != 0
+    hal_irq_restore(flags)
+    return over ? mq_free(q) : 0
+}
+
+proc mq_free(queue) {
+    alloc q := Mq(queue)
+    loop q.first != 0 {
+        alloc m := MqNote(q.first)
+        q.first := m.next
+        kfree(m)
+    }
+    return kfree(q)
+}
+
+# Nobody can open it any more. Interrupts are off.
+proc mq_unname(queue) {
+    alloc q := Mq(queue)
+    if mq_named == q {
+        mq_named := q.next
+    } else {
+        alloc at := Mq(mq_named)
+        loop at.next != q { at := Mq(at.next) }
+        at.next := q.next
+    }
+    mq_count -= 1
+    q.gone := 1
+    return 0
+}
+
+# The name goes now, and the queue with the last program that has it open.
+proc sys_mq_unlink(p, uname) {
+    alloc r := mq_name_get(p, uname)
+    if r != 0 { return r }
+    alloc flags := hal_irq_save()
+    alloc q := Mq(mq_find(__peek64(p + P_BUF)))
+    alloc over := 0
+    if q == 0 {
+        r := 0 - ENOENT
+    } elif __peek64(p + P_EUID) != q.uid and user_can(p, CAP_FOWNER) == 0 {
+        r := 0 - EPERM                          # as in a directory for all, like /tmp
+    } else {
+        mq_unname(q)
+        over := q.opens == 0
+    }
+    hal_irq_restore(flags)
+    if over { mq_free(q) }
+    return r
+}
+
+# The queue behind a descriptor that is open for `access`, or an error.
+proc mq_of(p, fd, access) {
+    alloc d := fd_ptr(p, fd)
+    if d == 0 { return 0 - EBADF }
+    if __peek64(d + FD_KIND) != FD_QUEUE { return 0 - EBADF }
+    alloc has := __peek64(d + FD_FLAGS) & O_ACCMODE
+    if access != O_RDWR and has != O_RDWR and has != access { return 0 - EBADF }
+    return d
+}
+
+# When a wait is over that is given as a time of day: -1 for never, or an error below that.
+proc mq_deadline(p, uend) {
+    if uend == 0 { return -1 }
+    alloc buf := __peek64(p + P_BUF)
+    if copy_from_user(__peek64(p + P_AS), buf, uend, 16) == 0 { return 0 - EFAULT }
+    return time_get(buf)
+}
+
+# Sleep until something has changed. Returns 0, or why the call is over.
+proc mq_wait(p, chan, end) {
+    if end >= 0 {
+        if wall_ns() >= end { return 0 - ETIMEDOUT }
+    }
+    if called_away(p) != 0 { return CALL_AGAIN }
+    wait_till(chan, end < 0 ? -1 : wall_to_mono(end))
+    return 0
+}
+
+# The time of day has been set: whoever waits until some time has to look again.
+proc mq_clock_set() {
+    alloc q := Mq(mq_named)
+    loop q != 0 {
+        sched_wake(q)
+        sched_wake(q + 8)
+        q := Mq(q.next)
+    }
+    return 0
+}
+
+proc sys_mq_send(p, fd, uat, n, priority, uend) {
+    alloc end := mq_deadline(p, uend)
+    if end < -1 { return end }
+    priority := priority & 0xFFFFFFFF
+    if priority >= MQ_PRIORITIES { return 0 - EINVAL }
+    alloc d := mq_of(p, fd, O_WRONLY)
+    if d < 0 { return d }
+    alloc q := Mq(__peek64(d + FD_FILE))
+    if __ult(q.size, n) { return 0 - EMSGSIZE }
+    alloc m := MqNote(kmalloc(__sizeof(MqNote) + n))
+    if m == 0 { return 0 - ENOMEM }
+    m.priority := priority
+    m.size := n
+    alloc r := 0
+    if copy_from_user(__peek64(p + P_AS), m + __sizeof(MqNote), uat, n) == 0 { r := 0 - EFAULT }
+    alloc tell := Told(0)
+    alloc flags := hal_irq_save()
+    loop q.count >= q.most and r == 0 {
+        r := (__peek64(d + FD_FLAGS) & O_NONBLOCK) != 0 ? 0 - EAGAIN : mq_wait(p, q + 8, end)
+    }
+    if r == 0 {
+        # Somebody who waits for it gets it, and then it is no news for who asked for that.
+        if q.count == 0 and q.readers == 0 { tell := mq_tells(q, p) }
+        mq_put(q, m)
+        m := 0
+        sched_wake_one(q)
+        poll_wake_at(q)
+    }
+    hal_irq_restore(flags)
+    kfree(m)
+    mq_tell(tell, COOKIE_CAME)
+    return r
+}
+
+# In its place in the line. Interrupts are off.
+proc mq_put(queue, note) {
+    alloc q := Mq(queue)
+    alloc m := MqNote(note)
+    alloc after := MqNote(0)
+    if q.first != 0 {
+        if MqNote(q.last).priority >= m.priority {
+            after := MqNote(q.last)
+        } else {
+            alloc at := MqNote(q.first)
+            loop at.priority >= m.priority {
+                after := at
+                at := MqNote(at.next)
+            }
+        }
+    }
+    if after == 0 {
+        m.next := q.first
+        q.first := m
+    } else {
+        m.next := after.next
+        after.next := m
+    }
+    if m.next == 0 { q.last := m }
+    q.count := q.count + 1
+    q.bytes := q.bytes + m.size
+    return 0
+}
+
+proc sys_mq_receive(p, fd, uat, n, upriority, uend) {
+    alloc end := mq_deadline(p, uend)
+    if end < -1 { return end }
+    alloc d := mq_of(p, fd, O_RDONLY)
+    if d < 0 { return d }
+    alloc q := Mq(__peek64(d + FD_FILE))
+    if __ult(n, q.size) { return 0 - EMSGSIZE }
+    alloc r := 0
+    alloc m := MqNote(0)
+    alloc flags := hal_irq_save()
+    q.readers := q.readers + 1
+    loop q.count == 0 and r == 0 {
+        r := (__peek64(d + FD_FLAGS) & O_NONBLOCK) != 0 ? 0 - EAGAIN : mq_wait(p, q, end)
+    }
+    q.readers := q.readers - 1
+    if r == 0 {
+        m := MqNote(q.first)
+        q.first := m.next
+        if q.first == 0 { q.last := 0 }
+        q.count := q.count - 1
+        q.bytes := q.bytes - m.size
+        sched_wake_one(q + 8)
+        poll_wake_at(q)
+    }
+    hal_irq_restore(flags)
+    if r != 0 { return r }
+    r := m.size
+    if copy_to_user(__peek64(p + P_AS), uat, m + __sizeof(MqNote), m.size) == 0 { r := 0 - EFAULT }
+    if r >= 0 and upriority != 0 {
+        alloc buf := __peek64(p + P_BUF)
+        __poke32(buf, m.priority)
+        if copy_to_user(__peek64(p + P_AS), upriority, buf, 4) == 0 { r := 0 - EFAULT }
+    }
+    if r < 0 {
+        # Nobody has got it. It goes back, in front of all with its priority.
+        flags := hal_irq_save()
+        mq_back(q, m)
+        sched_wake_one(q)
+        poll_wake_at(q)
+        hal_irq_restore(flags)
+        return r
+    }
+    kfree(m)
+    return r
+}
+
+proc mq_back(queue, note) {
+    alloc q := Mq(queue)
+    alloc m := MqNote(note)
+    m.priority := m.priority + 1                # before those that are equal to it
+    mq_put(q, m)
+    m.priority := m.priority - 1
+    return 0
+}
+
+proc sys_mq_getset(p, fd, unew, uold) {
+    alloc buf := __peek64(p + P_BUF)
+    alloc space := __peek64(p + P_AS)
+    alloc new := 0
+    if unew != 0 {
+        if copy_from_user(space, buf, unew, MQ_ABOUT_SIZE) == 0 { return 0 - EFAULT }
+        new := __peek64(buf)
+        if (new & (-1 ^ O_NONBLOCK)) != 0 { return 0 - EINVAL }
+    }
+    alloc d := mq_of(p, fd, O_RDWR)
+    if d < 0 { return d }
+    alloc q := Mq(__peek64(d + FD_FILE))
+    __memset(buf, 0, MQ_ABOUT_SIZE)
+    alloc flags := hal_irq_save()
+    alloc how := __peek64(d + FD_FLAGS)
+    __poke64(buf, how & O_NONBLOCK)
+    __poke64(buf + 8, q.most)
+    __poke64(buf + 16, q.size)
+    __poke64(buf + 24, q.count)
+    if unew != 0 { __poke64(d + FD_FLAGS, (how & (-1 ^ O_NONBLOCK)) | new) }
+    hal_irq_restore(flags)
+    if uold != 0 {
+        if copy_to_user(space, uold, buf, MQ_ABOUT_SIZE) == 0 { return 0 - EFAULT }
+    }
+    return 0
+}
+
+proc mq_ready(q) {
+    return (Mq(q).count > 0 ? POLL_IN : 0) | (Mq(q).count < Mq(q).most ? POLL_OUT : 0)
+}
+
+proc mq_stat(p, queue, ustat) {
+    alloc q := Mq(queue)
+    __poke64(p + P_RDEV, 0)
+    return stat_put(p, ustat, MODE_FILE | q.mode | (owner_pack(q.uid, q.gid) << 16), 80, time_now(), 0, q >> 4)
+}
+
+# To read the descriptor says how full the queue is, and who hears of the next message.
+proc mq_read(p, d, ubuf, n) {
+    alloc t := text_new(128)
+    if t == 0 { return 0 - ENOMEM }
+    alloc q := Mq(__peek64(d + FD_FILE))
+    alloc flags := hal_irq_save()
+    alloc numbers := __peek64(p + P_BUF)
+    __poke64(numbers, q.bytes)
+    __poke64(numbers + 8, q.teller != 0 ? q.how : 0)
+    __poke64(numbers + 16, q.teller != 0 and q.how == SIGEV_SIGNAL ? q.signal : 0)
+    __poke64(numbers + 24, q.teller)
+    hal_irq_restore(flags)
+    mq_word(t, "QSIZE:", __peek64(numbers), 10)
+    mq_word(t, " NOTIFY:", __peek64(numbers + 8), 5)
+    mq_word(t, " SIGNO:", __peek64(numbers + 16), 5)
+    mq_word(t, " NOTIFY_PID:", __peek64(numbers + 24), 6)
+    text_char(t, 10)
+    alloc pos := __peek64(d + FD_POS)
+    alloc got := max2(min2(__peek64(t + T_LEN) - pos, n), 0)
+    if got > 0 {
+        if copy_to_user(__peek64(p + P_AS), ubuf, __peek64(t + T_BYTES) + pos, got) == 0 { got := 0 - EFAULT }
+    }
+    if got > 0 { __poke64(d + FD_POS, pos + got) }
+    text_free(t)
+    return got
+}
+
+# A number to the left of a field that is so wide.
+proc mq_word(t, omg_s, v, width) {
+    text_say(t, omg_s)
+    alloc before := __peek64(t + T_LEN)
+    text_dec(t, v)
+    loop __peek64(t + T_LEN) < before + width and __peek64(t + T_FAILED) == 0 { text_char(t, 32) }
+    return 0
+}
+
+# === Who Hears of the First Message =========================================
+
+alloc SIGEV_SIGNAL     := 0
+alloc SIGEV_NONE       := 1
+alloc SIGEV_THREAD     := 2
+alloc SI_MESSAGE       := -3
+
+alloc COOKIE_CAME      := 1               # the last byte of the cookie: there is a message,
+alloc COOKIE_OVER      := 2               # or nobody will tell any more
+
+# One program can ask to be told when a message comes and the queue was empty before. That
+# is good for one time.
+proc sys_mq_notify(p, fd, uabout) {
+    alloc buf := __peek64(p + P_BUF)
+    alloc space := __peek64(p + P_AS)
+    alloc how := SIGEV_NONE
+    alloc signal := 0
+    alloc value := 0
+    alloc cookie := 0
+    alloc socket := 0
+    if uabout != 0 {
+        if copy_from_user(space, buf, uabout, 16) == 0 { return 0 - EFAULT }
+        value := __peek64(buf)
+        signal := to_int(__peek32(buf + 8))
+        how := to_int(__peek32(buf + 12))
+        if how != SIGEV_NONE and how != SIGEV_SIGNAL and how != SIGEV_THREAD { return 0 - EINVAL }
+        if how == SIGEV_SIGNAL and (signal < 0 or signal > 64) { return 0 - EINVAL }
+    }
+    if how == SIGEV_THREAD {
+        # The C library has a thread that reads from a socket, which gets the cookie.
+        cookie := kmalloc(MQ_COOKIE)
+        if cookie == 0 { return 0 - ENOMEM }
+        if copy_from_user(space, cookie, value, MQ_COOKIE) == 0 {
+            kfree(cookie)
+            return 0 - EFAULT
+        }
+        alloc flags := hal_irq_save()
+        socket := fd_look(p, signal)
+        if socket != 0 { file_hold(socket) }
+        hal_irq_restore(flags)
+        alloc bad := socket == 0 ? 0 - EBADF : 0
+        if bad == 0 {
+            if __peek64(socket + FD_KIND) != FD_LOCAL { bad := 0 - ENOTSOCK } elif sock_is_netlink(__peek64(socket + FD_FILE)) == 0 { bad := 0 - EINVAL }
+        }
+        if bad != 0 {
+            if socket != 0 { file_put(socket) }
+            kfree(cookie)
+            return bad
+        }
+    }
+    alloc d := mq_of(p, fd, O_RDWR)
+    alloc r := d < 0 ? d : 0
+    alloc tell := Told(0)
+    if r == 0 {
+        alloc q := Mq(__peek64(d + FD_FILE))
+        alloc me := prog_pid(p)
+        alloc flags := hal_irq_save()
+        if uabout == 0 {
+            if q.teller == me { tell := mq_told(q) }
+        } elif q.teller != 0 {
+            r := 0 - EBUSY
+        } else {
+            q.teller := me
+            q.how := how
+            q.signal := signal
+            q.value := value
+            q.said_by := __peek64(p + P_UID)
+            q.cookie := cookie
+            q.socket := socket
+            cookie := 0
+            socket := 0
+        }
+        hal_irq_restore(flags)
+    }
+    mq_tell(tell, COOKIE_OVER)
+    kfree(cookie)
+    if socket != 0 { file_put(socket) }
+    return r
+}
+
+# Nobody wants to hear of it any more. Returns what is left to do for mq_tell, or 0.
+# Interrupts are off for these two.
+proc mq_told(queue) {
+    alloc q := Mq(queue)
+    q.teller := 0
+    if q.cookie == 0 { return 0 }
+    alloc t := Told(kmalloc(__sizeof(Told)))
+    if t == 0 { return 0 }                      # there is no memory for a message either
+    t.cookie := q.cookie
+    t.socket := q.socket
+    q.cookie := 0
+    q.socket := 0
+    return t
+}
+
+# The first message has come, from program p.
+proc mq_tells(queue, p) {
+    alloc q := Mq(queue)
+    if q.teller == 0 { return 0 }
+    if q.how == SIGEV_SIGNAL and q.signal != 0 {
+        alloc to := proc_find(q.teller)
+        if to != 0 { signal_send(to, q.signal, SI_MESSAGE, prog_pid(p), __peek64(p + P_UID), 0, q.value) }
+    }
+    return mq_told(q)
+}
+
+proc mq_tell(tell, what) {
+    if tell == 0 { return 0 }
+    alloc t := Told(tell)
+    __poke8(t.cookie + MQ_COOKIE - 1, what)
+    netlink_give(__peek64(t.socket + FD_FILE), t.cookie, MQ_COOKIE)
+    file_put(t.socket)
+    kfree(t.cookie)
+    return kfree(t)
+}
+
+# Program p closes a descriptor of it. If it wanted to hear of a message, that is over.
+proc mq_left(p, queue) {
+    alloc tell := Told(0)
+    alloc flags := hal_irq_save()
+    if Mq(queue).teller == prog_pid(p) { tell := mq_told(queue) }
+    hal_irq_restore(flags)
+    return mq_tell(tell, COOKIE_OVER)
+}

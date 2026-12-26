@@ -328,7 +328,7 @@ assert_contains "and with files in memory on it" "11 files" "$osb_build"
 
 # With those that have to print the same several times: see osb_same.
 osb_add=()
-for osb_p in uthreads uepoll ufine ucpu ushares ulocks urest unames ufds ufifo unotify ulimits userve uasync uclock ucopy uareas utrace useccomp uhunger; do
+for osb_p in uthreads uepoll ufine ucpu ushares ulocks urest unames ufds ufifo unotify ulimits userve uasync uclock ucopy uareas utrace useccomp uhunger uipc; do
     { cat tests/fixtures/os/rawlib.omg; tail -n +2 "tests/fixtures/os/$osb_p.omg"; } > "$OSB_W/$osb_p.omg"
     "$OMG_NATIVE" --build --raw "$OSB_W/$osb_p.omg" "$OSB_W/$osb_p" >/dev/null 2>&1
     osb_add+=(--add "$OSB_W/$osb_p=bin/$osb_p")
@@ -2821,6 +2821,7 @@ osb_last() {
         uareas) echo "areas done" ;;
         utrace) echo "trace done" ;;
         useccomp) echo "seccomp done" ;;
+        uipc) echo "ipc done" ;;
         *) echo "the end" ;;
     esac
 }
@@ -2858,10 +2859,10 @@ osb_as_linux uthreads threads_one:2 threads_two:4 threads_four:6
 }
 
 # Waiting for many files and for time, and how exactly, calls that programs seldom
-# make, locks on parts of files, files with several names or none, and what a program
-# may use at most.
+# make, locks on parts of files, files with several names or none, semaphores and messages
+# between programs, and what a program may use at most.
 osb_part_calls() {
-section "OMG-OS: epoll, timers, locks and names of files, limits, and other calls"
+section "OMG-OS: epoll, timers, locks and names of files, messages, limits, and other calls"
 # Those that look how exact times are, and later the others: all at once is too much for
 # a computer with four processors.
 (osb_same fine_one ufine 2) &
@@ -2894,8 +2895,11 @@ wait
 (osb_same hunger_one uhunger 2 -cpu max) &
 (osb_same hunger_two uhunger 1 -M q35 -smp 2 -m 96M) &
 wait
+(osb_same ipc_one uipc 2 -cpu max) &
+(osb_same ipc_four uipc 3 -M q35 -smp 4) &
+wait
 local osb_p
-for osb_p in uepoll ufine ucpu ulocks urest unames ufds ufifo unotify ulimits userve uasync ucopy uareas utrace useccomp; do
+for osb_p in uepoll ufine ucpu ulocks urest unames ufds ufifo unotify ulimits userve uasync ucopy uareas utrace useccomp uipc; do
     (cd "$OSB_W" && timeout 20 "./$osb_p" > "$osb_p.linux" 2>&1)
 done
 osb_as_linux uepoll epoll_two:2
@@ -2914,6 +2918,7 @@ osb_as_linux ufifo fifo_two:2
 osb_as_linux unotify notify_one:2
 osb_as_linux ulimits limits_two:2
 osb_as_linux userve serve_two:2
+osb_as_linux uipc ipc_one:2 ipc_four:3
 osb_as_linux uasync async_two:2
 osb_as_linux uareas areas_one:2
 osb_as_linux ucopy copy_one:2 copy_four:3

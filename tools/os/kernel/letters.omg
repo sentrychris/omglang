@@ -1,0 +1,350 @@
+# tools/os/kernel/letters.omg
+#
+# Messages of System V: msgget, msgsnd, msgrcv, msgctl (raw-mode x86-64). Each message has a
+# type, a number above 0, and whoever takes one can say which types it wants. Newer programs
+# have the queues of mqueue.omg, or a socket.
+#
+# Interrupts are off while a queue is looked at. What goes from and to a program is copied
+# before or after that.
+
+alloc ENOMSG           := 42
+alloc EIDRM            := 43
+
+alloc LETTER_LARGEST   := 8192            # bytes in a message, as on Linux,
+alloc LETTERS_USUAL    := 16384           # and in a queue, unless root wants more
+alloc LETTERS_TELL_SIZE := 120            # struct msqid64_ds
+
+alloc MSG_CUT          := 0x1000          # MSG_NOERROR: what does not fit is lost
+alloc MSG_BUT          := 0x2000          # MSG_EXCEPT: any type but this
+alloc MSG_LOOK         := 0x4000          # MSG_COPY: the one at this place, and it stays
+
+alloc LetterBox := __layout({
+    id: 8, key: 8, mode: 8, uid: 8, gid: 8, made_uid: 8, made_gid: 8, changed: 8,       # as Ipc
+    first: "Letter", last: "Letter",
+    count: 8, bytes: 8,
+    most: 8,                                # bytes
+    sent: 8, taken: 8,                      # when, in seconds,
+    sender: 8, taker: 8,                    # and by which programs
+    waiting: 8,                             # programs that wait here
+    gone: 8                                 # 1: removed, and it goes with the last of them
+})
+
+# The bytes are behind it.
+alloc Letter := __layout({ next: "Letter", type: 8, size: 8 })
+
+# Those who wait for a message sleep on the queue, those who wait for room on the word after.
+proc letters_changed(q, room) { return sched_wake(room ? q + 8 : q) }
+
+proc letter_new(size) {
+    alloc m := Letter(kmalloc(__sizeof(Letter) + size))
+    if m != 0 {
+        m.next := 0
+        m.size := size
+    }
+    return m
+}
+
+proc sys_msgget(p, key, flags) {
+    key := to_int(key)
+    alloc q := LetterBox(kcalloc(__sizeof(LetterBox)))
+    alloc flags_were := hal_irq_save()
+    alloc known := LetterBox(ipc_known(IPC_LETTERS, key, flags))
+    alloc r := known
+    if known > 0 {
+        r := ipc_may(p, known, flags) ? known.id : 0 - EACCES
+    } elif known == 0 {
+        r := 0 - ENOMEM
+        if q != 0 {
+            q.most := LETTERS_USUAL
+            r := ipc_add(p, IPC_LETTERS, q, key, flags)
+            if r >= 0 { q := 0 }
+        }
+    }
+    hal_irq_restore(flags_were)
+    kfree(q)
+    return r
+}
+
+# Sleep until something has changed. Returns 0, or why the call is over.
+proc letters_wait(p, q, chan) {
+    q := LetterBox(q)
+    q.waiting := q.waiting + 1
+    alloc r := 0
+    if called_away(p) != 0 { r := CALL_AGAIN_ONLY } else { sched_wait(chan, -1) }
+    q.waiting := q.waiting - 1
+    if q.gone != 0 {
+        if q.waiting == 0 { kfree(q) }
+        r := 0 - EIDRM
+    }
+    return r
+}
+
+proc letters_free(q) {
+    q := LetterBox(q)
+    ipc_take_out(IPC_LETTERS, q)
+    loop q.first != 0 {
+        alloc m := Letter(q.first)
+        q.first := m.next
+        ipc_bytes -= m.size + __sizeof(Letter)
+        kfree(m)
+    }
+    if q.waiting == 0 { return kfree(q) }
+    q.gone := 1
+    letters_changed(q, 0)
+    return letters_changed(q, 1)
+}
+
+# What the program has is its type, 8 bytes, and then what it says.
+proc sys_msgsnd(p, id, uat, size, flags) {
+    id := to_int(id)
+    alloc space := __peek64(p + P_AS)
+    alloc buf := __peek64(p + P_BUF)
+    if copy_from_user(space, buf, uat, 8) == 0 { return 0 - EFAULT }
+    alloc type := __peek64(buf)
+    if size < 0 or size > LETTER_LARGEST or id < 0 or type < 1 { return 0 - EINVAL }
+    alloc m := Letter(letter_new(size))
+    if m == 0 { return 0 - ENOMEM }
+    m.type := type
+    if copy_from_user(space, m + __sizeof(Letter), uat + 8, size) == 0 {
+        kfree(m)
+        return 0 - EFAULT
+    }
+    alloc irq := hal_irq_save()
+    alloc r := letter_send(p, id, m, flags)
+    hal_irq_restore(irq)
+    if r != 0 { kfree(m) }
+    return r
+}
+
+proc letter_send(p, id, message, flags) {
+    alloc m := Letter(message)
+    alloc q := LetterBox(ipc_find(IPC_LETTERS, id))
+    if q == 0 { return 0 - EINVAL }
+    loop 1 {
+        if ipc_may(p, q, 0x92) == 0 { return 0 - EACCES }
+        # Empty ones count as well, or there would be no end of them.
+        if q.bytes + m.size <= q.most and q.count + 1 <= q.most { break }
+        if (flags & IPC_AT_ONCE) != 0 { return 0 - EAGAIN }
+        alloc r := letters_wait(p, q, q + 8)
+        if r != 0 { return r }
+    }
+    if ipc_fits(m.size + __sizeof(Letter)) == 0 { return 0 - ENOMEM }
+    ipc_bytes += m.size + __sizeof(Letter)
+    if q.first == 0 {
+        q.first := m
+    } else {
+        alloc last := Letter(q.last)
+        last.next := m
+    }
+    q.last := m
+    q.count := q.count + 1
+    q.bytes := q.bytes + m.size
+    q.sent := ipc_now()
+    q.sender := prog_pid(p)
+    letters_changed(q, 0)
+    return 0
+}
+
+# The message that fits `type` and what the flags say, or 0. letter_before is then the one
+# in front of it.
+alloc letter_before    := 0
+
+proc letter_find(q, type, flags) {
+    alloc before := 0
+    alloc found := 0
+    alloc m := Letter(LetterBox(q).first)
+    alloc place := 0
+    letter_before := 0
+    loop m != 0 {
+        alloc fits := 0
+        if (flags & MSG_LOOK) != 0 {
+            fits := place == type
+        } elif type == 0 {
+            fits := 1
+        } elif type > 0 {
+            fits := (m.type == type) != ((flags & MSG_BUT) != 0)
+        } elif m.type <= 0 - type {
+            # The lowest of those up to here, and the first with that.
+            if found == 0 or m.type < Letter(found).type {
+                found := m
+                letter_before := before
+            }
+        }
+        if fits {
+            letter_before := before
+            return m
+        }
+        place += 1
+        before := m
+        m := Letter(m.next)
+    }
+    return found
+}
+
+proc sys_msgrcv(p, id, uat, size, type, flags) {
+    id := to_int(id)
+    if id < 0 or size < 0 { return 0 - EINVAL }
+    if (flags & MSG_LOOK) != 0 and ((flags & MSG_BUT) != 0 or (flags & IPC_AT_ONCE) == 0) { return 0 - EINVAL }
+    if (flags & MSG_LOOK) == 0 { type := max2(type, -0x7FFFFFFFFFFFFFFF) }     # which has a number above 0
+    alloc irq := hal_irq_save()
+    alloc m := Letter(letter_take(p, id, size, type, flags))
+    hal_irq_restore(irq)
+    if m < 0 { return m }
+    alloc space := __peek64(p + P_AS)
+    alloc n := min2(size, m.size)
+    alloc r := n
+    alloc buf := __peek64(p + P_BUF)
+    __poke64(buf, m.type)
+    if copy_to_user(space, uat, buf, 8) == 0 { r := 0 - EFAULT }
+    if r >= 0 {
+        if copy_to_user(space, uat + 8, m + __sizeof(Letter), n) == 0 { r := 0 - EFAULT }
+    }
+    if r >= 0 or (flags & MSG_LOOK) != 0 {
+        kfree(m)
+        return r
+    }
+    # Nobody has got it, so it goes back to where it was: in front.
+    irq := hal_irq_save()
+    alloc q := LetterBox(ipc_find(IPC_LETTERS, id))
+    if q != 0 {
+        m.next := q.first
+        if q.first == 0 { q.last := m }
+        q.first := m
+        q.count := q.count + 1
+        q.bytes := q.bytes + m.size
+        ipc_bytes += m.size + __sizeof(Letter)
+        letters_changed(q, 0)
+        m := 0
+    }
+    hal_irq_restore(irq)
+    kfree(m)
+    return r
+}
+
+# Take one out, or with MSG_LOOK copy it. It is the caller's then.
+proc letter_take(p, id, size, type, flags) {
+    alloc q := LetterBox(ipc_find(IPC_LETTERS, id))
+    if q == 0 { return 0 - EINVAL }
+    alloc m := Letter(0)
+    loop 1 {
+        if ipc_may(p, q, 0x124) == 0 { return 0 - EACCES }
+        m := Letter(letter_find(q, type, flags))
+        if m != 0 { break }
+        if (flags & IPC_AT_ONCE) != 0 { return 0 - ENOMSG }
+        alloc r := letters_wait(p, q, q)
+        if r != 0 { return r }
+    }
+    if size < m.size and (flags & MSG_CUT) == 0 { return 0 - E2BIG }
+    if (flags & MSG_LOOK) != 0 {
+        alloc copy := Letter(letter_new(m.size))
+        if copy == 0 { return 0 - ENOMEM }
+        __memcpy(copy, m, __sizeof(Letter) + m.size)
+        return copy
+    }
+    if letter_before == 0 {
+        q.first := m.next
+    } else {
+        alloc before := Letter(letter_before)
+        before.next := m.next
+    }
+    if q.last == m { q.last := letter_before }
+    q.count := q.count - 1
+    q.bytes := q.bytes - m.size
+    ipc_bytes -= m.size + __sizeof(Letter)
+    q.taken := ipc_now()
+    q.taker := prog_pid(p)
+    letters_changed(q, 1)
+    return m
+}
+
+alloc MSG_STAT         := 11              # by its place in the table and not its number
+alloc MSG_INFO         := 12
+alloc MSG_STAT_ANY     := 13
+
+proc sys_msgctl(p, id, what, uat) {
+    id := to_int(id)
+    what := to_int(what)
+    if id < 0 or what < 0 or what > MSG_STAT_ANY or (what > IPC_INFO and what < MSG_STAT) { return 0 - EINVAL }
+    alloc buf := __peek64(p + P_BUF)
+    alloc space := __peek64(p + P_AS)
+    if what == IPC_SET {
+        if copy_from_user(space, buf, uat, LETTERS_TELL_SIZE) == 0 { return 0 - EFAULT }
+    }
+    alloc flags := hal_irq_save()
+    alloc r := letters_control(p, id, what, buf)
+    hal_irq_restore(flags)
+    if r < 0 or what == IPC_REMOVE or what == IPC_SET { return r }
+    alloc size := what == IPC_INFO or what == MSG_INFO ? 32 : LETTERS_TELL_SIZE
+    return copy_to_user(space, uat, buf, size) == 0 ? 0 - EFAULT : r
+}
+
+proc letters_control(p, id, what, buf) {
+    if what == IPC_INFO or what == MSG_INFO {
+        alloc last := ipc_last(IPC_LETTERS)
+        __memset(buf, 0, 32)
+        __poke32(buf, IPC_MOST * LETTERS_USUAL // 1024)
+        __poke32(buf + 4, LETTERS_USUAL)
+        __poke32(buf + 8, LETTER_LARGEST)
+        __poke32(buf + 12, LETTERS_USUAL)
+        __poke32(buf + 16, IPC_MOST)
+        __poke32(buf + 20, 16)
+        __poke32(buf + 24, LETTERS_USUAL)
+        __poke16(buf + 28, 0xFFFF)
+        if what == MSG_INFO {
+            alloc count := 0
+            alloc bytes := 0
+            alloc place := 0
+            loop place <= last {
+                alloc one := LetterBox(ipc_at(IPC_LETTERS, place))
+                place += 1
+                if one == 0 { continue }
+                count += one.count
+                bytes += one.bytes
+            }
+            __poke32(buf, ipc_count(IPC_LETTERS))
+            __poke32(buf + 4, count)
+            __poke32(buf + 24, bytes)
+        }
+        return last
+    }
+    alloc by_place := what == MSG_STAT or what == MSG_STAT_ANY
+    alloc q := LetterBox(by_place ? ipc_at(IPC_LETTERS, id) : ipc_find(IPC_LETTERS, id))
+    if q == 0 { return 0 - EINVAL }
+    if what == IPC_REMOVE or what == IPC_SET {
+        if ipc_is_mine(p, q) == 0 { return 0 - EPERM }
+        if what == IPC_REMOVE { return letters_free(q) * 0 }
+        alloc most := __peek64(buf + 88)
+        if __ult(LETTERS_USUAL, most) and user_can(p, CAP_SYS_RESOURCE) == 0 { return 0 - EPERM }
+        alloc r := ipc_put(q, buf)
+        if r != 0 { return r }
+        q.most := min2(most, 0x7FFFFFFF)
+        letters_changed(q, 0)                   # who may read it can have changed
+        return letters_changed(q, 1) * 0
+    }
+    if what != MSG_STAT_ANY and ipc_may(p, q, 0x124) == 0 { return 0 - EACCES }
+    __memset(buf, 0, LETTERS_TELL_SIZE)
+    ipc_tell(q, buf)
+    __poke64(buf + 48, q.sent)
+    __poke64(buf + 56, q.taken)
+    __poke64(buf + 64, q.changed)
+    __poke64(buf + 72, q.bytes)
+    __poke64(buf + 80, q.count)
+    __poke64(buf + 88, q.most)
+    __poke32(buf + 96, q.sender)
+    __poke32(buf + 100, q.taker)
+    return by_place ? q.id : 0
+}
+
+# Its line in /proc/sysvipc/msg.
+proc letters_text(t, box) {
+    alloc q := LetterBox(box)
+    text_char(t, 32)
+    ipc_word(t, q.bytes, 10)
+    ipc_word(t, q.count, 10)
+    ipc_word(t, q.sender, 5)
+    ipc_word(t, q.taker, 5)
+    ipc_owners_text(t, q)
+    ipc_word(t, q.sent, 10)
+    ipc_word(t, q.taken, 10)
+    return ipc_word(t, q.changed, 10)
+}
