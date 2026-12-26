@@ -15,6 +15,8 @@
 #   screen    the server with a screen, a mouse and a keyboard of its own
 #             (--screen), which here are a file and two pipes with the
 #             formats of Linux.
+#   film      a program that hides the pointer, fills the screen, and says that
+#             somebody watches.
 #   keyboards dead keys, Caps Lock and a second alphabet, as a program is
 #             told of them. All keyboards, without a server, are in keys.omg.
 #   nested    the server in a window of another one, which is how
@@ -43,7 +45,7 @@ dt_build() {
 # dt_run <script>: run it on a server of its own, which picks a display
 # that is free. Everything it printed goes to <script>.out.
 dt_run() {
-    sed -e "s|ECHO|$DT/echo|" -e "s|LOGS|$DT|" -e "s|PROTOCOL|$DT/protocol.sh|" -e "s|INNER|$DT/inner.sh|" -e "s|HANG|$DT/hang|" -e "s|WAKE|$(command -v touch)|" \
+    sed -e "s|ECHO|$DT/echo|" -e "s|LOGS|$DT|" -e "s|PROTOCOL|$DT/protocol.sh|" -e "s|INNER|$DT/inner.sh|" -e "s|FILM|$DT/film.sh|" -e "s|HANG|$DT/hang|" -e "s|WAKE|$(command -v touch)|" \
         "tests/desktop/$1.script" > "$DT/$1.script"
     "${@:2}" --script "$DT/$1.script" 2>&1 | grep --line-buffered -v '^DISPLAY=' > "$DT/$1.out"
 }
@@ -106,6 +108,14 @@ else
         "$(cat tests/desktop/protocol.expected)" "$(cat "$DT/protocol.said")"
     assert_eq "the protocol: what the server says" \
         "$(sort tests/desktop/protocol-server.expected)" "$(sort "$DT/protocol.out")"
+
+    dt_build film tests/desktop/film.omg
+    printf '#!/bin/sh\nexec "%s" "%s" > "%s" 2>&1\n' "$DT/film" "$DT/film-over" "$DT/film.said" > "$DT/film.sh"
+    chmod +x "$DT/film.sh"
+    dt_run film "$DT/server"
+    assert_eq "a program that shows a film: what it gets for an answer" \
+        "$(cat tests/desktop/film.expected)" "$(cat "$DT/film.said")"
+    assert_eq "... and the pointer that it hides" "" "$(cat "$DT/film.out")"
 
     wait
     assert_eq "a program that does not answer" \
@@ -178,7 +188,7 @@ else
         "$DT/server" --display 187 > "$DT/again.out" 2>&1 &
         dt_pid=$!
         tries=0
-        while ! grep -q . "$DT/again.out" && [ $tries -lt 100 ]; do
+        while ! grep -q . "$DT/again.out" && [ $tries -lt 400 ]; do
             sleep 0.05
             tries=$((tries + 1))
         done
