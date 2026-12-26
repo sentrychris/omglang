@@ -1,0 +1,691 @@
+# tools/os/kernel/trace.omg
+#
+# Programs that look into others (raw-mode x86-64), as debuggers and strace do with ptrace.
+# Here is the side of the one that is looked into: where it stops, who hears of it, and how
+# it goes on. What the other one can ask for is in ptrace.omg.
+#
+# It is always one thread that is traced, and by a program: any thread of that may ask.
+# (On Linux only the thread that began it.) Whatever is known about it is in a Trace.
+#
+# A thread stops at one of two places. On its way to ring 3 it only stands still
+# (proc_stand_still), as for Ctrl+Z, and comes by trace_on_return again when it goes on:
+# there it stops for signals, and when it is asked to. In a system call it sleeps
+# (trace_stop): there it stops when the call begins and ends, and when it has a child or has
+# become another program. The registers are in its frame both times.
+#
+# A Trace can outlive both: its thread, until the other program has asked how that ended,
+# and the other program, until the thread comes by and takes the signal that it is to get.
+# Interrupts are off wherever one is changed.
+
+alloc Trace := __layout({
+    next: "Trace",
+    thread: 8,                              # or 0: that has ended
+    pid: 8,
+    group: 8,                               # once it has ended
+    by: 8,                                  # the first thread of who traces it, or 0
+    options: 8,
+    seized: 8,                              # PTRACE_SEIZE: it says more, and can be interrupted
+    state: 8,
+    place: 8,                               # why it stands, or stood last
+    status: 8,                              # what wait says: a signal, and an event times 256
+    told: 8,                                # 1: wait has said so
+    how: 8,                                 # how it goes on
+    signal: 8,                              # the signal that it is to get when it does, or 0
+    from_pid: 8,                            # whose doing that is
+    from_uid: 8,
+    group_told: 8,                          # 1: it has stopped for the signal that stopped all threads
+    trap_due: 8,                            # 1: it is to stop as soon as it can
+    step_due: 8,                            # 1: and to say that it has gone one step, into a handler
+    event: 8,                               # what this call has to tell when it is done, or 0
+    message: 8,                             # what PTRACE_GETEVENTMSG says
+    call: 8,                                # the system call that it is in, or -1
+    frame: 8,                               # its registers
+    stepping: 8,                            # 1: the trap flag in them is ours
+    has_info: 8,                            # 1: TRACE_INFO has a siginfo for this stop
+    user: 8,                                # its times, once it has ended
+    system: 8
+})
+
+alloc TRACE_INFO       := __sizeof(Trace)     # struct siginfo
+alloc TRACE_KEPT       := TRACE_INFO + 128    # its frame, once the way out is in that
+alloc TRACE_DEBUG      := TRACE_KEPT + IFRAME_SIZE        # debug registers 0 to 7, 8 bytes each
+alloc TRACE_SIZE       := TRACE_DEBUG + 64
+
+alloc TRACE_RUNS       := 0
+alloc TRACE_STANDS     := 1
+alloc TRACE_LISTENS    := 2                   # stands as well, but may hear of SIGCONT
+
+alloc AT_NOTHING       := 0
+alloc AT_SIGNAL        := 1                   # it is about to get one
+alloc AT_ENTRY         := 2                   # a system call begins
+alloc AT_EXIT          := 3
+alloc AT_EVENT         := 4                   # it has a child, or is another program, or is about to end
+alloc AT_TRAP          := 5                   # it was asked to, or all threads were stopped
+
+alloc GO_ON            := 0
+alloc GO_TO_CALL       := 1
+alloc GO_STEP          := 2
+
+alloc TRACE_SYSGOOD    := 1                   # stops for calls are SIGTRAP | 128
+alloc TRACE_FORK       := 2
+alloc TRACE_VFORK      := 4
+alloc TRACE_CLONE      := 8
+alloc TRACE_EXEC       := 16
+alloc TRACE_VFORK_DONE := 32
+alloc TRACE_EXIT       := 64
+alloc TRACE_SECCOMP    := 128                 # there is no seccomp, so it never happens
+alloc TRACE_EXITKILL   := 0x100000
+alloc TRACE_OPTIONS    := 0x1000FF
+
+alloc EVENT_FORK       := 1                   # option n is 1 << event n
+alloc EVENT_VFORK      := 2
+alloc EVENT_CLONE      := 3
+alloc EVENT_EXEC       := 4
+alloc EVENT_VFORK_DONE := 5
+alloc EVENT_EXIT       := 6
+alloc EVENT_STOP       := 128
+
+alloc CLD_TRAPPED      := 4
+alloc CLD_STOPPED      := 5
+
+alloc FLAG_TF          := 0x100
+
+alloc traces           := 0
+
+proc trace_of(p) {
+    return __peek64(p + P_TRACE)
+}
+
+# The program that traces this thread, or 0.
+proc tracer_of(p) {
+    alloc tr := Trace(__peek64(p + P_TRACE))
+    if tr == 0 {
+        return 0
+    }
+    return tr.by
+}
+
+# Whether it stands still for that program.
+proc trace_stands(p) {
+    alloc tr := Trace(__peek64(p + P_TRACE))
+    if tr == 0 {
+        return 0
+    }
+    return tr.state == TRACE_STANDS
+}
+
+# From now on program `by` traces thread t. Returns 0 when there is no memory.
+proc trace_begin(t, by, seized, options) {
+    alloc tr := Trace(__peek64(t + P_TRACE))    # it may have just been let go
+    if tr == 0 {
+        tr := Trace(kcalloc(TRACE_SIZE))
+        if tr == 0 {
+            return 0
+        }
+        tr.thread := t
+        tr.pid := __peek64(t + P_PID)
+        tr.call := -1
+        tr.next := traces
+        traces := tr
+        __poke64(t + P_TRACE, tr)
+    }
+    tr.by := by
+    tr.seized := seized
+    tr.options := options
+    tr.how := GO_ON
+    tr.group_told := 0
+    tr.frame := kstack_top(__peek64(t + P_SLOT)) - IFRAME_SIZE
+    return tr
+}
+
+proc trace_free(tr) {
+    if Trace(tr).thread != 0 { debug_forget(Trace(tr).thread) }
+    if traces == tr {
+        traces := Trace(tr).next
+    } else {
+        alloc at := Trace(traces)
+        loop at.next != tr { at := Trace(at.next) }
+        at.next := Trace(tr).next
+    }
+    if Trace(tr).thread != 0 { __poke64(Trace(tr).thread + P_TRACE, 0) }
+    return kfree(tr)
+}
+
+# === Debug Registers ========================================================
+#
+# With them the processor stops a thread that comes to an address, or reads or writes there.
+# They are in its Trace, and those that some are in use of say so in TASK_DEBUG. What the
+# kernel does at such an address for a program does not count, as on Linux.
+
+alloc VEC_DB           := 1
+alloc DEBUG_BP_BITS    := 15                  # in register 6: which of the four it was
+alloc DEBUG_STEP       := 0x4000              # and that it was a step
+alloc DEBUG_WHY_NONE   := 0xFFFF0FF0          # nothing
+alloc FLAG_RF          := 0x10000
+
+# This core runs a task with this in its registers next, or 0.
+proc debug_load(row, debug) {
+    __poke64(row + CO_DEBUG, debug != 0)
+    if debug == 0 { return __icall0(CPU_OPS + OP_DEBUG_OFF) }
+    return __icall1(CPU_OPS + OP_DEBUG_SET, debug)
+}
+
+# Thread t has none any more. Interrupts are off.
+proc debug_forget(t) {
+    alloc s := sched_slot_ptr(__peek64(t + P_SLOT))
+    if __peek64(s + TASK_DEBUG) == 0 {
+        return 0
+    }
+    __poke64(s + TASK_DEBUG, 0)
+    alloc tr := __peek64(t + P_TRACE)
+    if tr != 0 { __memset(tr + TRACE_DEBUG, 0, 64) }
+    if __peek64(t + P_SLOT) == sched_self() { debug_load(core_here(), 0) }
+    return 0
+}
+
+# Such a stop in the kernel itself: 1 if it was at an address of the program.
+proc debug_was(frame) {
+    if __peek64(sched_slot_ptr(sched_self()) + TASK_DEBUG) == 0 or (__peek64(frame + IFRAME_RFLAGS) & FLAG_TF) != 0 {
+        return 0
+    }
+    __icall0(CPU_OPS + OP_DEBUG_WHY)
+    return 1
+}
+
+# Why the processor has stopped p, as the si_code of its signal.
+proc debug_code(p, frame) {
+    alloc why := __icall0(CPU_OPS + OP_DEBUG_WHY)
+    alloc tr := __peek64(p + P_TRACE)
+    if tr == 0 {
+        return 2                                # TRAP_TRACE: it steps itself
+    }
+    alloc debug := tr + TRACE_DEBUG
+    if __peek64(sched_slot_ptr(__peek64(p + P_SLOT)) + TASK_DEBUG) == 0 { why := why & (-1 ^ DEBUG_BP_BITS) }
+    alloc i := 0
+    loop i < 4 {
+        # Registers that are not in use are in there as well.
+        alloc bit := 1 << i
+        if (__lsr(__peek64(debug + 56), i * 2) & 3) == 0 { why := why & (-1 ^ bit) }
+        # An instruction is stopped at before it runs: let it, next time.
+        if (why & bit) != 0 and (__lsr(__peek64(debug + 56), 16 + i * 4) & 3) == 0 {
+            __poke64(frame + IFRAME_RFLAGS, __peek64(frame + IFRAME_RFLAGS) | FLAG_RF)
+        }
+        i += 1
+    }
+    __poke64(debug + 48, (why & (DEBUG_BP_BITS | DEBUG_STEP)) | DEBUG_WHY_NONE)
+    if (why & DEBUG_STEP) != 0 {
+        return 2
+    }
+    return (why & DEBUG_BP_BITS) != 0 ? 4 : 1   # TRAP_HWBKPT, TRAP_BRKPT
+}
+
+# === Stopping ===============================================================
+
+# Thread p stops here, with its registers in `frame`, and `status` is what wait says of it.
+# `code` is that of its siginfo, or 0 when there is none, or already one. This does not wait.
+proc trace_tell(p, frame, status, place, code) {
+    alloc tr := Trace(__peek64(p + P_TRACE))
+    if tr.stepping != 0 {
+        __poke64(frame + IFRAME_RFLAGS, __peek64(frame + IFRAME_RFLAGS) & (-1 ^ FLAG_TF))
+        tr.stepping := 0
+    }
+    if __peek64(frame + IFRAME_VEC) != VEC_SYSCALL { tr.call := -1 }
+    tr.frame := frame
+    tr.status := status
+    tr.place := place
+    tr.told := 0
+    tr.signal := 0
+    tr.state := TRACE_STANDS
+    if place != AT_SIGNAL { tr.has_info := code != 0 }
+    if code != 0 {
+        alloc info := tr + TRACE_INFO
+        __memset(info, 0, SIGINFO_SIZE)
+        __poke32(info, status & 127)
+        __poke32(info + 8, code)
+        __poke32(info + 16, __peek64(p + P_PID))
+        __poke32(info + 20, __peek64(p + P_UID))
+    }
+    sched_wake(CHAN_CHILD)
+    if (__peek64(signal_act(tr.by, SIGCHLD) + ACT_FLAGS) & SA_NOCLDSTOP) != 0 {
+        return 0
+    }
+    return signal_child(tr.by, p, CLD_TRAPPED, status & 127)
+}
+
+# The same for a thread in a system call, which sleeps until it is to go on.
+proc trace_stop(p, frame, status, place, code) {
+    alloc flags := hal_irq_save()
+    alloc tr := Trace(__peek64(p + P_TRACE))
+    if tr.by != 0 and __peek64(p + P_KILL) == 0 {
+        trace_tell(p, frame, status, place, code)
+        loop tr.state != TRACE_RUNS and __peek64(p + P_KILL) == 0 { sched_wait(CHAN_STOPPED, -1) }
+        tr.state := TRACE_RUNS
+        tr.place := AT_NOTHING
+        if tr.signal != 0 and (place == AT_ENTRY or place == AT_EXIT) {
+            signal_thread(p, tr.signal, SI_USER, tr.from_pid, tr.from_uid, 0)
+        }
+        tr.signal := 0
+    }
+    hal_irq_restore(flags)
+    return 0
+}
+
+proc trace_call_status(tr) {
+    return (Trace(tr).options & TRACE_SYSGOOD) != 0 ? SIGTRAP | 128 : SIGTRAP
+}
+
+# The system call `nr` of a thread that is traced begins, with interrupts on. Returns the
+# call that is to be made: the other one may want another, or none (-1).
+proc trace_call_begins(p, frame, nr) {
+    alloc tr := Trace(__peek64(p + P_TRACE))
+    tr.call := nr
+    tr.frame := frame
+    if tr.by == 0 or tr.how != GO_TO_CALL {
+        return nr
+    }
+    __poke64(frame + IFRAME_RAX, 0 - ENOSYS)
+    tr.message := 1                             # PTRACE_EVENTMSG_SYSCALL_ENTRY
+    trace_stop(p, frame, trace_call_status(tr), AT_ENTRY, trace_call_status(tr))
+    return __peek64(p + P_KILL) != 0 ? -1 : to_int(tr.call)
+}
+
+# It has returned `r`. The result is what the program is to see.
+proc trace_call_ends(p, frame, nr, r) {
+    alloc tr := Trace(__peek64(p + P_TRACE))
+    tr.call := nr == 15 ? -1 : nr               # not after rt_sigreturn
+    trace_event_now(p, frame)
+    __poke64(frame + IFRAME_RAX, r)
+    if tr.by == 0 {
+        return r
+    }
+    if tr.how == GO_TO_CALL {
+        tr.message := 2
+        trace_stop(p, frame, trace_call_status(tr), AT_EXIT, trace_call_status(tr))
+    } elif tr.stepping != 0 {
+        # The instruction was the step. The processor would only trap after the next one.
+        alloc flags := hal_irq_save()
+        __poke64(frame + IFRAME_RFLAGS, __peek64(frame + IFRAME_RFLAGS) & (-1 ^ FLAG_TF))
+        tr.stepping := 0
+        signal_thread(p, SIGTRAP, 1, 0, 0, __peek64(frame + IFRAME_RIP))    # TRAP_BRKPT
+        hal_irq_restore(flags)
+    }
+    return __peek64(frame + IFRAME_RAX)
+}
+
+# If this call has something to tell, here is the place. Interrupts are on.
+proc trace_event_now(p, frame) {
+    alloc tr := Trace(__peek64(p + P_TRACE))
+    if tr == 0 {
+        return 0
+    }
+    alloc event := tr.event
+    tr.event := 0
+    if event == 0 {
+        return 0
+    }
+    return trace_stop(p, frame, SIGTRAP | (event << 8), AT_EVENT, SIGTRAP | (event << 8))
+}
+
+# Whether the one that traces p wants to hear of this.
+proc trace_wants(p, event) {
+    alloc tr := Trace(__peek64(p + P_TRACE))
+    if tr == 0 {
+        return 0
+    }
+    return tr.by != 0 and (tr.options & (1 << event)) != 0
+}
+
+# p has something to tell, which it does with trace_event_now.
+proc trace_event(p, event, message) {
+    alloc tr := Trace(__peek64(p + P_TRACE))
+    tr.event := event
+    tr.message := message
+    return 0
+}
+
+# === Threads and Programs That Begin and End ================================
+
+# p has made the thread or program c, which does not run yet. If the one that traces p wants
+# to hear of that, it traces c as well, which stops before it does anything.
+proc trace_child(p, c, event) {
+    if trace_wants(p, event) == 0 {
+        return 0
+    }
+    alloc from := Trace(__peek64(p + P_TRACE))
+    alloc tr := Trace(trace_begin(c, from.by, from.seized, from.options))
+    trace_event(p, event, __peek64(c + P_PID))
+    if tr == 0 {
+        return 0
+    }
+    tr.call := from.call
+    if tr.seized != 0 {
+        trace_ask(tr)
+    } else {
+        signal_thread(c, SIGSTOP, SI_USER, 0, 0, 0)
+    }
+    return 0
+}
+
+# p is another program now. Without an option for this it gets a signal, as if it had come
+# to a breakpoint.
+proc trace_exec(p, old_pid) {
+    alloc tr := Trace(__peek64(p + P_TRACE))
+    if tr == 0 {
+        return 0
+    }
+    alloc flags := hal_irq_save()
+    debug_forget(p)
+    hal_irq_restore(flags)
+    if tr.by == 0 {
+        return 0
+    }
+    if trace_wants(p, EVENT_EXEC) {
+        return trace_event(p, EVENT_EXEC, old_pid)
+    }
+    if tr.seized == 0 { signal_thread(p, SIGTRAP, SI_USER, prog_pid(p), __peek64(p + P_UID), 0) }
+    return 0
+}
+
+# Thread p, which is about to become the first one of its program, takes its Trace with it.
+# What traced the first one hears no more of that: on Linux it is the same.
+proc trace_becomes(p, lead) {
+    alloc old := Trace(__peek64(lead + P_TRACE))
+    if old != 0 { trace_free(old) }
+    alloc tr := Trace(__peek64(p + P_TRACE))
+    __poke64(p + P_TRACE, 0)
+    __poke64(lead + P_TRACE, tr)
+    __poke64(lead + P_CALLED, __peek64(p + P_CALLED))
+    __poke64(p + P_CALLED, 0)
+    if tr != 0 {
+        tr.thread := lead
+        tr.pid := __peek64(lead + P_PID)
+    }
+    return 0
+}
+
+# The way out of the kernel is about to be put into the frame of p. What the program had there
+# can still be asked for when it says that it ends.
+proc trace_keep_frame(p, frame) {
+    alloc tr := Trace(__peek64(p + P_TRACE))
+    __memcpy(tr + TRACE_KEPT, frame, IFRAME_SIZE)
+    tr.frame := tr + TRACE_KEPT
+    return 0
+}
+
+# Thread p begins to end, with interrupts on.
+proc trace_ends(p, status) {
+    if trace_wants(p, EVENT_EXIT) == 0 {
+        return 0
+    }
+    # It may have been told to end at once, and stops here all the same. SIGKILL lets it go.
+    alloc flags := hal_irq_save()
+    alloc killed := __peek64(p + P_KILL)
+    __poke64(p + P_KILL, 0)
+    alloc tr := Trace(__peek64(p + P_TRACE))
+    tr.state := TRACE_RUNS                      # it may have stood when that came
+    hal_irq_restore(flags)
+    trace_event(p, EVENT_EXIT, status)
+    trace_event_now(p, tr.frame)
+    __poke64(p + P_KILL, killed)
+    return 0
+}
+
+# Thread p has ended, or its program if it is the first one. Whoever traced it hears of it;
+# if that is the parent, then as for all its children. Interrupts are off.
+proc trace_over(p, status) {
+    alloc tr := Trace(__peek64(p + P_TRACE))
+    if tr == 0 {
+        return 0
+    }
+    alloc by := tr.by
+    if by == 0 {
+        return trace_free(tr)
+    }
+    if p == __peek64(p + P_LEAD) and __peek64(p + P_PARENT) == by {
+        if signals_want_child(by) { return trace_free(tr) }
+    }
+    debug_forget(p)
+    __poke64(p + P_TRACE, 0)
+    tr.thread := 0
+    tr.group := __peek64(p + P_GROUP)
+    tr.status := status
+    tr.told := 0
+    tr.state := TRACE_RUNS
+    tr.user := __peek64(p + P_USER)
+    tr.system := __peek64(p + P_SYSTEM)
+    sched_wake(CHAN_CHILD)
+    return signal_child(by, p, child_code(status), child_status(status))
+}
+
+# Program `by` ends: nobody traces those any more that it did. Interrupts are off.
+proc trace_leave(by) {
+    alloc tr := Trace(traces)
+    loop tr != 0 {
+        alloc next := tr.next
+        if tr.by == by {
+            if tr.thread == 0 {
+                trace_free(tr)
+            } else {
+                alloc t := tr.thread
+                alloc ends := (tr.options & TRACE_EXITKILL) != 0
+                trace_let_go(tr, 0)
+                if ends { proc_end_by(t, SIGKILL) }
+            }
+        }
+        tr := Trace(next)
+    }
+    return 0
+}
+
+# === Going On ===============================================================
+
+# Let a thread go on that stands. `sig` is the signal that it gets, or 0.
+proc trace_go(tr, how, sig) {
+    tr := Trace(tr)
+    tr.how := how
+    tr.signal := sig
+    if how == GO_STEP and (__peek64(tr.frame + IFRAME_RFLAGS) & FLAG_TF) == 0 {
+        __poke64(tr.frame + IFRAME_RFLAGS, __peek64(tr.frame + IFRAME_RFLAGS) | FLAG_TF)
+        tr.stepping := 1
+    }
+    tr.state := TRACE_RUNS
+    return sched_wake_slot(__peek64(tr.thread + P_SLOT))
+}
+
+# Nobody traces it any more. Its thread frees the Trace when it comes by.
+proc trace_let_go(tr, sig) {
+    tr := Trace(tr)
+    tr.by := 0
+    tr.options := 0
+    tr.trap_due := 0
+    tr.step_due := 0
+    tr.event := 0
+    __poke64(tr.thread + P_CALLED, 0)
+    if tr.state == TRACE_RUNS {
+        if tr.stepping == 0 { return 0 }
+        return sched_wake_slot(__peek64(tr.thread + P_SLOT))
+    }
+    return trace_go(tr, GO_ON, sig)
+}
+
+# It is to stop as soon as it can, also if it waits in a system call.
+proc trace_ask(tr) {
+    tr := Trace(tr)
+    tr.trap_due := 1
+    __poke64(tr.thread + P_CALLED, 1)
+    if tr.state == TRACE_STANDS {
+        return 0
+    }
+    tr.state := TRACE_RUNS
+    return sched_wake_slot(__peek64(tr.thread + P_SLOT))
+}
+
+# SIGCONT lets all threads of a program go on that was stopped.
+proc trace_continued(lead) {
+    alloc t := lead
+    loop t != 0 {
+        alloc tr := Trace(__peek64(t + P_TRACE))
+        if tr != 0 {
+            if tr.by != 0 and tr.seized != 0 and tr.group_told != 0 { trace_ask(tr) }
+            tr.group_told := 0
+        }
+        t := __peek64(t + P_NEXT_THREAD)
+    }
+    return 0
+}
+
+# Thread p is about to go on in ring 3 with `frame`. Returns 1 if it has to stand still.
+proc trace_on_return(p, frame) {
+    alloc tr := Trace(__peek64(p + P_TRACE))
+    if __peek64(p + P_KILL) != 0 {
+        return 0
+    }
+    if tr.state != TRACE_RUNS {
+        return 1
+    }
+    if tr.place == AT_SIGNAL and tr.signal != 0 {
+        if trace_deliver(p, frame, tr) == 0 {
+            return 0                            # there is no memory for that now
+        }
+    }
+    tr.place := AT_NOTHING
+    if tr.by == 0 {
+        if tr.stepping != 0 {
+            __poke64(frame + IFRAME_RFLAGS, __peek64(frame + IFRAME_RFLAGS) & (-1 ^ FLAG_TF))
+        }
+        trace_free(tr)
+        return 0
+    }
+    if __peek64(p + P_KILL) != 0 {
+        return 0
+    }
+    if tr.step_due != 0 {
+        tr.step_due := 0
+        trace_tell(p, frame, SIGTRAP, AT_EVENT, SIGTRAP)
+        return 1
+    }
+    alloc stopped := __peek64(__peek64(p + P_LEAD) + P_STOPPED)
+    if stopped != 0 and tr.group_told == 0 {
+        tr.group_told := 1
+        tr.trap_due := 1
+    }
+    if tr.trap_due == 0 {
+        return 0
+    }
+    tr.trap_due := 0
+    __poke64(p + P_CALLED, 0)
+    if tr.seized == 0 {
+        trace_tell(p, frame, stopped, AT_TRAP, 0)
+        return 1
+    }
+    alloc sig := stopped != 0 ? stopped : SIGTRAP
+    trace_tell(p, frame, sig | (EVENT_STOP << 8), AT_TRAP, sig | (EVENT_STOP << 8))
+    return 1
+}
+
+# Signal `sig` is what p would get now. It stops before that, and the other one decides.
+proc trace_signal(p, frame, sig) {
+    alloc tr := Trace(__peek64(p + P_TRACE))
+    siginfo_put(p, sig, tr + TRACE_INFO)
+    tr.has_info := 1
+    signal_taken(p, sig)
+    return trace_tell(p, frame, sig, AT_SIGNAL, 0)
+}
+
+# And this is what it gets, which has its usual effect now. Returns 0 if a handler cannot
+# start yet for lack of memory.
+proc trace_deliver(p, frame, tr) {
+    tr := Trace(tr)
+    alloc sig := tr.signal
+    alloc info := tr + TRACE_INFO
+    if sig != __peek32(info) {
+        # Another one than it would have been.
+        __memset(info, 0, SIGINFO_SIZE)
+        __poke32(info, sig)
+        __poke32(info + 16, tr.from_pid)
+        __poke32(info + 20, tr.from_uid)
+    }
+    alloc stepping := tr.stepping
+    if stepping != 0 {
+        __poke64(frame + IFRAME_RFLAGS, __peek64(frame + IFRAME_RFLAGS) & (-1 ^ FLAG_TF))
+        tr.stepping := 0
+    }
+    if (__peek64(p + P_BLOCKED) & sig_bit(sig)) != 0 {
+        signal_thread(p, sig, to_int(__peek32(info + 8)), __peek32(info + 16), __peek32(info + 20), __peek64(info + 24))
+    } elif (caught_by(p) & sig_bit(sig)) != 0 {
+        alloc r := handler_enter(p, frame, sig, info)
+        if r < 0 {
+            return 0
+        }
+        if r == 0 { proc_end_by(p, SIGSEGV) }
+        if stepping != 0 {
+            tr.step_due := 1
+            stepping := 0
+        }
+    } else {
+        signal_usual(p, sig)
+    }
+    tr.signal := 0
+    if stepping != 0 {
+        __poke64(frame + IFRAME_RFLAGS, __peek64(frame + IFRAME_RFLAGS) | FLAG_TF)
+        tr.stepping := 1
+    }
+    return 1
+}
+
+# What a signal does that has no handler.
+proc signal_usual(p, sig) {
+    alloc lead := __peek64(p + P_LEAD)
+    if sig_is_ignored(p, sig) or (SIG_HARMLESS & sig_bit(sig)) != 0 {
+        return 0
+    }
+    if (SIG_STOPS & sig_bit(sig)) != 0 {
+        return proc_stop(p, sig)
+    }
+    if __peek64(lead + P_PID) == PID_INIT and sig != SIGKILL {
+        return 0
+    }
+    return proc_end_by(lead, sig)
+}
+
+# === Waiting for It =========================================================
+
+# Something about a thread that p traces and that wait has not told yet. `pid` is as in
+# wait_is_for. Returns the Trace; 1 if there is nothing yet; or 0 if p traces none of those.
+proc trace_news(p, pid, options) {
+    alloc lead := __peek64(p + P_LEAD)
+    alloc some := 0
+    alloc tr := Trace(traces)
+    loop tr != 0 {
+        if tr.by == lead {
+            alloc group := tr.group
+            if tr.thread != 0 { group := __peek64(__peek64(tr.thread + P_LEAD) + P_GROUP) }
+            if pid == -1 or tr.pid == pid or (pid == 0 and group == __peek64(p + P_GROUP)) or (pid < -1 and group == 0 - pid) {
+                some := 1
+                if tr.thread == 0 {
+                    if (options & WAIT_ENDED) != 0 { return tr }
+                } elif tr.state == TRACE_STANDS and tr.told == 0 {
+                    return tr
+                }
+            }
+        }
+        tr := Trace(tr.next)
+    }
+    return some
+}
+
+# What wait4 says of it.
+proc trace_wait_status(tr) {
+    tr := Trace(tr)
+    return tr.thread == 0 ? tr.status : (tr.status << 8) | 0x7F
+}
+
+# wait has said it.
+proc trace_wait_take(at) {
+    alloc tr := Trace(at)
+    if tr.thread == 0 {
+        return trace_free(tr)
+    }
+    tr.told := 1
+    return 0
+}

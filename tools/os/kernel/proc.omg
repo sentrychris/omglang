@@ -97,7 +97,10 @@ alloc P_NEXT_FOUND     := 1720            # the next one in its list of proc_num
 alloc P_SAYS           := 1728            # what it has said about itself: privileges.omg
 alloc P_SLACK          := 1736            # and how late a wait may end, in ns, or 0
 alloc P_WHEN_ALONE     := 1744            # of the first one: the signal for when its parent has ended, or 0
-alloc P_SIZE           := 1752
+alloc P_TRACE          := 1752            # who looks into this thread, and what is known of that: trace.omg
+alloc P_CALLED         := 1760            # 1: they want it to stop, also if it waits in a call
+alloc P_TRACER         := 1768            # of the first one: the PID of who may look into it, or -1 for all
+alloc P_SIZE           := 1776
 
 alloc CALL_FILES_MAX         := 4
 
@@ -706,7 +709,7 @@ proc elf_load_from(space, f, b, args, linker) {
                 return 0 - ENOMEM
             }
         } else {
-            rng_bytes(args + ARGS_LINKER, 8)
+            if args_fixed(args) == 0 { rng_bytes(args + ARGS_LINKER, 8) }
             base := PIE_BASE + (__lsr(__peek64(args + ARGS_LINKER), 1) % PIE_PLACES) * PAGE_SIZE
             __poke64(args + ARGS_LINKER, 0)
         }
@@ -1075,7 +1078,8 @@ proc proc_build_stack(space, a, p) {
         i += cstr_len(from + i) + 1
         k += 1
     }
-    at := vec + (1 + argc + 1 + envc + 1) * 8
+    alloc aux := (1 + argc + 1 + envc + 1) * 8
+    at := vec + aux
     # What a C library wants to know. The list ends with zeros.
     at := aux_put(at, 6, PAGE_SIZE)
     if __peek64(a + ARGS_HEADERS) != 0 {
@@ -1098,6 +1102,8 @@ proc proc_build_stack(space, a, p) {
     at := aux_put(at, 31, path)
     at := aux_put(at, 51, SF_SIZE + 128 + fpu_size)     # what a signal's handler needs of a stack
     alloc sp := (text - words * 8) & (-16)
+    __poke64(space + AS_AUX, sp + aux)
+    __poke64(space + AS_AUX_LEN, at + 16 - vec - aux)       # with the zeros
     alloc ok := uvm_copy(space, from, text, used, UVM_WRITE)
     if ok != 0 { ok := uvm_copy(space, __peek64(a + ARGS_FILE), path, cstr_len(__peek64(a + ARGS_FILE)) + 1, UVM_WRITE) }
     if ok != 0 { ok := uvm_copy(space, omg_cstr("x86_64"), noise - 16, 7, UVM_WRITE) }
@@ -1131,6 +1137,12 @@ proc proc_build_stack(space, a, p) {
     return sp
 }
 
+# Whether the program is to be at the same addresses each time.
+proc args_fixed(a) {
+    alloc owner := __peek64(a + ARGS_OWNER)
+    return owner != 0 ? __peek64(owner + P_SAYS) & SAYS_FIXED : 0
+}
+
 # An address space with the program of an open file in it, ready to start with
 # these arguments: where, is in `a` afterwards. `path` is where the file is, and it
 # will run as the user of `p`. Returns it, or an error.
@@ -1143,7 +1155,7 @@ proc proc_load(f, a, path, p) {
     }
     if __peek64(p + P_AS) != 0 { as_no_code(space, __peek64(p + P_AS)) }
     alloc r := 0 - ENOMEM
-    if as_shuffle(space) != 0 { r := elf_load(space, f, a) }
+    if as_shuffle(space, args_fixed(a)) != 0 { r := elf_load(space, f, a) }
     if r > 0 {
         __poke64(a + ARGS_START, r)
         r := proc_build_stack(space, a, p)
@@ -1424,12 +1436,18 @@ proc proc_fork_with(p, parent_frame, upid, borrow) {
     flags := hal_irq_save()
     __poke64(p + P_LENT, 1)
     alloc pid := proc_fork_start(p, c)
+    if __peek64(p + P_TRACE) != 0 {
+        hal_irq_restore(flags)
+        trace_event_now(p, parent_frame)
+        flags := hal_irq_save()
+    }
     loop __peek64(p + P_LENT) != 0 and __peek64(p + P_KILL) == 0 {
         sched_wait(CHAN_CHILD, -1)
     }
     # If this thread is about to end, the child must not tell it anything later.
     if __peek64(p + P_LENT) != 0 and __peek64(c + P_LENDER) == p { __poke64(c + P_LENDER, 0) }
     __poke64(p + P_LENT, 0)
+    if trace_wants(p, EVENT_VFORK_DONE) { trace_event(p, EVENT_VFORK_DONE, pid) }
     hal_irq_restore(flags)
     return pid
 }
@@ -1444,6 +1462,7 @@ proc proc_fork_start(p, c) {
     __poke64(c + P_SESSION, __peek64(p + P_SESSION))
     __poke64(c + P_TTY, __peek64(p + P_TTY))
     alloc pid := proc_start(c)
+    if __peek64(p + P_TRACE) != 0 { trace_child(p, c, __peek64(c + P_BORROWS) != 0 ? EVENT_VFORK : EVENT_FORK) }
     alloc sent := __peek64(p + P_SENT)
     alloc sig := 1
     loop sent != 0 and sig <= 64 {
@@ -1472,6 +1491,7 @@ proc proc_give_back(p) {
 # is started with. On success the call that got here does not return to the old
 # program: `frame` starts the new one.
 proc proc_exec(p, frame, path, a) {
+    alloc was := __peek64(p + P_PID)
     alloc f := prog_open(__peek64(p + P_CWD), path)
     if f < 0 {
         return f
@@ -1534,6 +1554,7 @@ proc proc_exec(p, frame, path, a) {
         }
         fd += 1
     }
+    if __peek64(p + P_TRACE) != 0 { trace_exec(p, was) }
     return frame_init(frame, __peek64(a + ARGS_START), __peek64(a + ARGS_SP))
 }
 
@@ -1611,6 +1632,8 @@ proc proc_ended(p, status) {
     __poke64(p + P_STATUS, status)
     __poke64(p + P_STATE, P_ENDED)
     pidfd_ended(__peek64(p + P_PID), 0)
+    trace_over(p, status)
+    trace_leave(p)
     alloc c := proc_list
     loop c != 0 {
         alloc next := __peek64(c + P_NEXT)
@@ -1653,6 +1676,7 @@ proc proc_abandon(p) {
     __poke64(sched_slot_ptr(sched_self()) + TASK_PROC, 0)
     prog_end(p, SIGSEGV)
     if p != lead {
+        trace_over(p, SIGSEGV)
         thread_forget(p)
         sched_wake(lead)
     } elif __peek64(p + P_THREADS) == 1 {
@@ -1736,17 +1760,29 @@ proc proc_on_return(frame) {
             klock_have()
             limit_cpu(p)
         }
-        if called_away(p) == 0 and __peek64(p + P_AGAIN) == 0 and __peek64(lead + P_STOPPED) == 0 {
+        if called_away(p) == 0 and __peek64(p + P_AGAIN) == 0 and __peek64(lead + P_STOPPED) == 0 and __peek64(p + P_TRACE) == 0 {
             return frame
         }
         klock_have()                            # after a system call it may not
-        if __peek64(lead + P_STOPPED) == 0 { signals_on_return(p, frame) }
-        more := __peek64(lead + P_STOPPED) != 0 and __peek64(p + P_KILL) == 0
+        if __peek64(p + P_TRACE) == 0 {
+            if __peek64(lead + P_STOPPED) == 0 { signals_on_return(p, frame) }
+        } elif trace_on_return(p, frame) == 0 {
+            # If nobody looks into it any more, it can be one that has been stopped.
+            if tracer_of(p) != 0 or __peek64(lead + P_STOPPED) == 0 { signals_on_return(p, frame) }
+        }
+        # Whether it stands is up to the one that looks into it, if there is one.
+        if __peek64(p + P_TRACE) == 0 {
+            more := __peek64(lead + P_STOPPED) != 0
+        } else {
+            more := Trace(__peek64(p + P_TRACE)).state != TRACE_RUNS
+        }
+        if __peek64(p + P_KILL) != 0 { more := 0 }
         if more != 0 { frame := proc_stand_still(frame) }
     }
     if __peek64(p + P_KILL) == 0 {
         return frame
     }
+    if __peek64(p + P_TRACE) != 0 { trace_keep_frame(p, frame) }
     __poke64(frame + IFRAME_RIP, proc_exit_killed)
     __poke64(frame + IFRAME_CS, SEL_KCODE)
     __poke64(frame + IFRAME_SS, SEL_KDATA)

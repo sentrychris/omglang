@@ -1,0 +1,833 @@
+# tools/os/kernel/ptrace.omg
+#
+# What a program can ask for that looks into another (raw-mode x86-64), as on Linux: ptrace,
+# process_vm_readv and process_vm_writev, and /proc/N/mem. How the other one stops and goes
+# on is in trace.omg.
+#
+# Who may do that: root, and otherwise only somebody who is all of the user and the group
+# that the other program is, if that has not become another user and does not hide itself
+# (trace_may). As on Ubuntu, it also has to be a program that the caller has started, or one
+# that has allowed it (PR_SET_PTRACER): trace_scope. So a program that has been taken over
+# cannot read the passwords in all the others of its user.
+#
+# The registers of a thread that stands are in its frame, and those of the x87 and SSE on its
+# page, once its core has let go of it: trace_held waits for that. Any moment interrupts are
+# on it can be ended, so it is looked up again each time.
+
+# As /proc/sys/kernel/yama/ptrace_scope on Linux: 0 all of the same user, 1 as above,
+# 2 only root, 3 nobody any more.
+alloc trace_scope      := 1
+
+alloc PT_REGS          := 27                      # struct user_regs_struct
+alloc PT_CALL          := 15                      # the places of some in it
+alloc PT_RIP           := 16
+alloc PT_CS            := 17
+alloc PT_FLAGS         := 18
+alloc PT_SS            := 20
+alloc PT_FS_BASE       := 21
+alloc PT_GS_BASE       := 22
+alloc PT_CS_IS         := 0x33                    # what these are on Linux: debuggers tell a
+alloc PT_SS_IS         := 0x2B                    # program of 64 bits by it
+alloc PT_USER_SIZE     := 912                     # struct user
+
+alloc NT_PRSTATUS      := 1
+alloc NT_PRFPREG       := 2
+alloc NT_X86_XSTATE    := 0x202
+
+alloc AUDIT_X86_64     := 0xC000003E
+
+# === Who May ================================================================
+
+# May p look into the memory and the registers of q, going by who they are?
+proc trace_may(p, q) {
+    alloc lead := __peek64(q + P_LEAD)
+    if lead == __peek64(p + P_LEAD) or user_is_root(p) {
+        return 1
+    }
+    alloc uid := __peek64(p + P_UID)
+    alloc gid := __peek64(p + P_GID)
+    if uid != __peek64(q + P_UID) or uid != __peek64(q + P_EUID) or uid != __peek64(q + P_SUID) {
+        return 0
+    }
+    if gid != __peek64(q + P_GID) or gid != __peek64(q + P_EGID) or gid != __peek64(q + P_SGID) {
+        return 0
+    }
+    alloc space := __peek64(q + P_AS)
+    if space == 0 or (__peek64(lead + P_SAYS) & SAYS_HIDDEN) != 0 {
+        return 0
+    }
+    return __peek64(space + AS_USER) == uid
+}
+
+# And may it do more than that, by trace_scope? Interrupts are off.
+proc trace_allowed(p, q) {
+    if trace_may(p, q) == 0 or trace_scope == 3 {
+        return 0
+    }
+    alloc me := __peek64(p + P_LEAD)
+    alloc up := __peek64(q + P_LEAD)
+    if trace_scope == 0 or user_is_root(p) or up == me {
+        return 1
+    }
+    if trace_scope == 2 {
+        return 0
+    }
+    alloc allows := __peek64(up + P_TRACER)
+    if allows == -1 {
+        return 1
+    }
+    loop up != 0 {
+        if up == me { return 1 }
+        up := __peek64(up + P_PARENT)
+    }
+    # One that the other has named, or that this one has started.
+    up := me
+    loop up != 0 and allows != 0 {
+        if __peek64(up + P_PID) == allows { return 1 }
+        up := __peek64(up + P_PARENT)
+    }
+    return 0
+}
+
+# PR_SET_PTRACER
+proc trace_allow(p, pid) {
+    if pid != 0 and pid != -1 {
+        alloc flags := hal_irq_save()
+        alloc q := thread_find(pid)
+        hal_irq_restore(flags)
+        if q == 0 { return 0 - EINVAL }
+    }
+    __poke64(__peek64(p + P_LEAD) + P_TRACER, pid)
+    return 0
+}
+
+# === The Memory of Another Program ==========================================
+
+alloc LOOK_READ        := 0
+alloc LOOK_WRITE       := 1
+alloc LOOK_READ_ALL    := 2                       # what a debugger may: read what the program
+alloc LOOK_WRITE_ALL   := 3                       # cannot, and write to its code
+
+# The page of a program that holds `va`, if it can be used that way at once, or 0. It may be
+# running. Interrupts are off, and the page is only good until they are on.
+proc look_page(space, va, how) {
+    if __peek64(space + AS_CHANGING) != 0 {
+        return 0
+    }
+    alloc a := as_find(space, va)
+    alloc pte := as_pte(space, va)
+    if a == 0 or pte == 0 {
+        return 0
+    }
+    alloc e := __peek64(pte)
+    alloc page := phys_to_virt(e & PTE_ADDR_MASK)
+    if (e & PTE_P) == 0 {
+        return 0
+    }
+    if how == LOOK_READ_ALL {
+        return page
+    }
+    if how == LOOK_WRITE_ALL and (__peek64(a + AREA_FLAGS) & AREA_WRITE) == 0 {
+        return (e & PTE_FILE) == 0 and pmm_is_shared(page) == 0 ? page : 0
+    }
+    return uvm_there(space, va, how == LOOK_READ ? UVM_READ : UVM_WRITE)
+}
+
+# See to it that it is there next time. Returns 0 when that cannot be, -1 when nobody has
+# written to it yet, so that it reads as zeros.
+proc look_bring(space, va, how) {
+    alloc flags := hal_irq_save()
+    if __peek64(space + AS_CHANGING) != 0 {
+        hal_irq_restore(flags)
+        maps_wait(space)
+        return 1
+    }
+    alloc a := as_find(space, va)
+    alloc can := 0
+    if a != 0 { can := __peek64(a + AREA_FLAGS) }
+    alloc file := 0
+    if a != 0 { file := __peek64(a + AREA_FILE) }
+    hal_irq_restore(flags)
+    if a == 0 {
+        return 0
+    }
+    alloc writes := how == LOOK_WRITE or how == LOOK_WRITE_ALL
+    if (can & AREA_NONE) != 0 {
+        return how == LOOK_READ_ALL and file == 0 ? -1 : 0
+    }
+    if writes and (can & AREA_WRITE) == 0 {
+        if how == LOOK_WRITE or (can & AREA_SHARED) != 0 { return 0 }
+        return look_own(space, va & (-4096))
+    }
+    alloc page := as_page_threads(space, va & (-4096), writes ? UVM_WRITE : UVM_READ)
+    if page == 0 and uvm_why(TASK_OOM) != 0 { page := uvm_reclaim() }
+    if page != 0 and writes { core_forget(virt_to_phys(__peek64(space + AS_PML4))) }
+    return page != 0
+}
+
+# Give a program its own copy of a page that it may not write to, as for a breakpoint in
+# code that all programs share. What it may do there does not change.
+proc look_own(space, page) {
+    uvm_why_not(0, 0)
+    if as_page_threads(space, page, UVM_LOAD) == 0 {
+        return uvm_why(TASK_OOM) == 0 ? 0 : uvm_reclaim() != 0
+    }
+    if pmm_free_pages < UVM_KEEP_FREE and uvm_reclaim() == 0 {
+        return 0
+    }
+    alloc fresh := pmm_alloc_page()
+    if fresh == 0 {
+        return 0
+    }
+    alloc flags := hal_irq_save()
+    alloc pte := as_pte(space, page)
+    alloc e := 0
+    alloc old := 0
+    if pte != 0 { e := __peek64(pte) }
+    if (e & PTE_P) != 0 and __peek64(space + AS_CHANGING) == 0 {
+        old := phys_to_virt(e & PTE_ADDR_MASK)
+        if (e & PTE_FILE) == 0 and pmm_is_shared(old) == 0 {
+            old := fresh                        # it has one already
+        } else {
+            __memcpy(fresh, old, PAGE_SIZE)
+            __poke64(pte, (e & (-1 ^ (PTE_ADDR_MASK | PTE_W | PTE_FILE))) | virt_to_phys(fresh))
+        }
+    }
+    hal_irq_restore(flags)
+    core_forget(virt_to_phys(__peek64(space + AS_PML4)))
+    as_drop(space, old != 0 ? old : fresh)
+    return 1                                    # or it is not there any more, which look_page says
+}
+
+# n bytes between the kernel and the memory of another program, whose `space` the caller
+# holds (as_hold). Returns how many it were.
+proc look_copy(space, kptr, uva, n, how) {
+    alloc done := 0
+    alloc tries := 0
+    loop done < n {
+        alloc va := uva + done
+        alloc part := min2(PAGE_SIZE - (va & 4095), n - done)
+        if va < USER_MIN or va >= USER_END or tries > 100 {
+            return done
+        }
+        alloc flags := hal_irq_save()
+        alloc page := look_page(space, va, how)
+        if page != 0 {
+            if how == LOOK_READ or how == LOOK_READ_ALL {
+                mem_copy(kptr + done, page + (va & 4095), part)
+            } else {
+                mem_copy(page + (va & 4095), kptr + done, part)
+            }
+        }
+        hal_irq_restore(flags)
+        if page == 0 {
+            tries += 1
+            alloc there := look_bring(space, va, how)
+            if there == 0 {
+                return done
+            }
+            if there < 0 {
+                __memset(kptr + done, 0, part)
+                page := 1
+            }
+        }
+        if page != 0 {
+            done += part
+            tries := 0
+        }
+    }
+    return done
+}
+
+# === Registers ==============================================================
+
+# The place of register i of struct user_regs_struct in a frame, or -1.
+proc pt_place(i) {
+    if i < 4   { return IFRAME_R15 + i * 8 }        # r15 to r12
+    if i == 4  { return IFRAME_RBP }
+    if i == 5  { return IFRAME_RBX }
+    if i < 10  { return IFRAME_R11 + (i - 6) * 8 }  # r11 to r8
+    if i == 10 { return IFRAME_RAX }
+    if i == 11 { return IFRAME_RCX }
+    if i == 12 { return IFRAME_RDX }
+    if i == 13 { return IFRAME_RSI }
+    if i == 14 { return IFRAME_RDI }
+    if i == PT_RIP { return IFRAME_RIP }
+    if i == PT_FLAGS { return IFRAME_RFLAGS }
+    if i == 19 { return IFRAME_RSP }
+    return -1
+}
+
+proc pt_get(t, i) {
+    alloc tr := Trace(__peek64(t + P_TRACE))
+    alloc place := pt_place(i)
+    if place >= 0 {
+        return __peek64(tr.frame + place)
+    }
+    if i == PT_CALL { return tr.call }
+    if i == PT_CS { return PT_CS_IS }
+    if i == PT_SS { return PT_SS_IS }
+    if i == PT_FS_BASE { return __peek64(sched_slot_ptr(__peek64(t + P_SLOT)) + TASK_FS) }
+    return 0
+}
+
+# Whether register i can have this value: whatever the processor would not take when the
+# program goes on is refused.
+proc pt_can(i, value) {
+    if i == PT_RIP or i == PT_FS_BASE {
+        return value >= 0 and value < USER_END
+    }
+    if i == PT_CS { return value == PT_CS_IS }
+    if i == PT_SS { return value == PT_SS_IS }
+    return i < PT_GS_BASE or value == 0
+}
+
+proc pt_set(t, i, value) {
+    alloc tr := Trace(__peek64(t + P_TRACE))
+    alloc place := pt_place(i)
+    if i == PT_FLAGS {
+        value := (__peek64(tr.frame + place) & (-1 ^ FLAGS_FREE)) | (value & FLAGS_FREE)
+    }
+    if place >= 0 { __poke64(tr.frame + place, value) }
+    if i == PT_CALL { tr.call := to_int(value) < 0 ? -1 : value & 0xFFFFFFFF }
+    if i == PT_FS_BASE { __poke64(sched_slot_ptr(__peek64(t + P_SLOT)) + TASK_FS, value) }
+    return 0
+}
+
+# === Debug Registers ========================================================
+
+alloc PT_DEBUG         := 848                     # where they are in struct user
+
+# Whether this is a value for register 7 with these addresses: none of the kernel's, no
+# ports, and as many bytes as the processor can watch.
+proc debug_can(debug, seven) {
+    alloc i := 0
+    loop i < 4 {
+        if (__lsr(seven, i * 2) & 3) != 0 {
+            alloc how := __lsr(seven, 16 + i * 4) & 15
+            alloc at := __peek64(debug + i * 8)
+            alloc n := 1
+            if (how >> 2) == 1 { n := 2 }
+            if (how >> 2) == 2 { n := 8 }
+            if (how >> 2) == 3 { n := 4 }
+            if (how & 3) == 2 or ((how & 3) == 0 and n != 1) or (at & (n - 1)) != 0 { return 0 }
+            if at < 0 or at + n > USER_END { return 0 }
+        }
+        i += 1
+    }
+    return 1
+}
+
+proc debug_get(t, n) {
+    alloc tr := __peek64(t + P_TRACE)
+    if n == 4 or n == 5 { return 0 }
+    alloc value := __peek64(tr + TRACE_DEBUG + n * 8)
+    return n == 6 and value == 0 ? DEBUG_WHY_NONE : value
+}
+
+proc debug_set(t, n, value) {
+    alloc debug := __peek64(t + P_TRACE) + TRACE_DEBUG
+    if n == 4 or n == 5 { return 0 - EIO }
+    if n == 6 { return __poke64(debug + 48, value & 0xFFFFFFFF) }
+    alloc was := __peek64(debug + n * 8)
+    alloc bad := n == 7 and debug_can(debug, value) == 0
+    if n < 4 {
+        if value < 0 or value >= USER_END { return 0 - EINVAL }
+        __poke64(debug + n * 8, value)
+        bad := debug_can(debug, __peek64(debug + 56)) == 0
+        if bad { __poke64(debug + n * 8, was) }
+    }
+    if bad { return 0 - EINVAL }
+    if n == 7 { __poke64(debug + 56, value & 0xFFFF03FF | 0x400) }
+    # It stands, so it gets them when a core turns to it.
+    alloc used := (__peek64(debug + 56) & 255) != 0
+    return __poke64(sched_slot_ptr(__peek64(t + P_SLOT)) + TASK_DEBUG, used ? debug : 0)
+}
+
+# After they have changed: a call that was cut short is made again if it still looks like
+# one. A debugger that lets the program call something meanwhile puts them back later.
+proc pt_changed(t) {
+    alloc tr := Trace(__peek64(t + P_TRACE))
+    if tr.place == AT_ENTRY or tr.place == AT_EXIT {
+        return 0                                # syscall_dispatch looks at them
+    }
+    alloc again := tr.call >= 0 and call_was_cut(__peek64(tr.frame + IFRAME_RAX))
+    return __poke64(t + P_AGAIN, again ? tr.call + 1 : 0)
+}
+
+# All of them at `at`, with the size that a debugger asks for.
+proc pt_get_all(t, at) {
+    alloc i := 0
+    loop i < PT_REGS {
+        __poke64(at + i * 8, pt_get(t, i))
+        i += 1
+    }
+    return PT_REGS * 8
+}
+
+proc pt_set_all(t, at, n) {
+    alloc i := 0
+    loop i * 8 < n {
+        if pt_can(i, __peek64(at + i * 8)) == 0 { return 0 - EIO }
+        i += 1
+    }
+    i := 0
+    loop i * 8 < n {
+        pt_set(t, i, __peek64(at + i * 8))
+        i += 1
+    }
+    return pt_changed(t)
+}
+
+# The registers of the x87 and SSE, and with `all` whatever XSAVE has. Where the processor
+# leaves room, Linux says which parts there are.
+proc pt_get_fpu(t, at, all) {
+    __memcpy(at, __peek64(t + P_FX), all ? fpu_size : 512)
+    __memset(at + FX_MAGIC, 0, 48)
+    if all { __poke64(at + FX_MAGIC, fpu_parts) }
+    return all ? fpu_size : 512
+}
+
+proc pt_set_fpu(t, at, all) {
+    alloc area := __peek64(t + P_FX)
+    alloc may := __peek32(area + 28)
+    if may == 0 { may := 0xFFBF }
+    if (__peek32(at + 24) & (-1 ^ may) & 0xFFFFFFFF) != 0 {
+        return 0 - EINVAL
+    }
+    if all {
+        alloc bad := __peek64(at + FPU_HEADER) & (-1 ^ fpu_parts)
+        alloc i := 8
+        loop i < 64 {
+            bad := bad | __peek64(at + FPU_HEADER + i)
+            i += 8
+        }
+        if bad != 0 { return 0 - EINVAL }
+        __memcpy(area + 512, at + 512, fpu_size - 512)
+    } elif fpu_parts != 0 {
+        __poke64(area + FPU_HEADER, __peek64(area + FPU_HEADER) | 3)
+    }
+    __memcpy(area, at, FX_MAGIC)
+    return __poke32(area + 28, may)
+}
+
+# === ptrace =================================================================
+
+# The thread `pid`, if program p traces it and it stands and no core has anything of it any
+# more, or an error. Interrupts are off, and off when it returns, but not all the time.
+proc trace_held(p, pid) {
+    loop 1 {
+        alloc t := thread_find(pid)
+        if t == 0 {
+            return 0 - ESRCH
+        }
+        alloc tr := Trace(__peek64(t + P_TRACE))
+        if tr == 0 {
+            return 0 - ESRCH
+        }
+        if tr.by != __peek64(p + P_LEAD) or tr.state != TRACE_STANDS or __peek64(t + P_KILL) != 0 {
+            return 0 - ESRCH
+        }
+        if __peek64(sched_slot_ptr(__peek64(t + P_SLOT)) + TASK_CORE) == 0 {
+            return t
+        }
+        # Its core may need the kernel lock to get that far.
+        hal_irq_on()
+        sched_yield()
+        hal_irq_off()
+    }
+    return 0
+}
+
+proc trace_me(p) {
+    alloc flags := hal_irq_save()
+    alloc parent := __peek64(__peek64(p + P_LEAD) + P_PARENT)
+    alloc r := 0 - EPERM
+    if parent != 0 and tracer_of(p) == 0 and trace_scope < 3 {
+        if trace_scope < 2 or user_is_root(parent) {
+            r := trace_begin(p, parent, 0, 0) == 0 ? 0 - ENOMEM : 0
+        }
+    }
+    hal_irq_restore(flags)
+    return r
+}
+
+proc trace_attach(p, seize, pid, addr, options) {
+    if seize and (addr != 0 or (options & (-1 ^ TRACE_OPTIONS)) != 0) {
+        return 0 - EIO
+    }
+    alloc flags := hal_irq_save()
+    alloc t := thread_find(pid)
+    alloc r := 0 - ESRCH
+    if t != 0 {
+        alloc lead := __peek64(t + P_LEAD)
+        r := 0 - EPERM
+        if lead != __peek64(p + P_LEAD) and __peek64(lead + P_STATE) == P_RUNNING and __peek64(t + P_LEFT) == 0 and __peek64(t + P_KILL) == 0 and tracer_of(t) == 0 {
+            if trace_allowed(p, t) {
+                r := trace_begin(t, __peek64(p + P_LEAD), seize, seize ? options : 0) == 0 ? 0 - ENOMEM : 0
+            }
+        }
+        if r == 0 {
+            if seize == 0 { signal_thread(t, SIGSTOP, SI_KERNEL, 0, 0, 0) }
+            # One that has been stopped already comes by to say so.
+            if __peek64(lead + P_STOPPED) != 0 { sched_wake_slot(__peek64(t + P_SLOT)) }
+        }
+    }
+    hal_irq_restore(flags)
+    return r
+}
+
+# What can be asked of a thread that runs: to stop, and to end.
+proc trace_call_out(p, what, pid) {
+    alloc flags := hal_irq_save()
+    alloc t := thread_find(pid)
+    alloc r := 0 - ESRCH
+    if t != 0 {
+        alloc tr := Trace(__peek64(t + P_TRACE))
+        if tr != 0 {
+            if tr.by == __peek64(p + P_LEAD) {
+                r := 0
+                if what == 8 {
+                    proc_end_by(t, SIGKILL)
+                } elif tr.seized == 0 {
+                    r := 0 - EIO
+                } else {
+                    trace_ask(tr)
+                }
+            }
+        }
+    }
+    hal_irq_restore(flags)
+    return r
+}
+
+# One 8-byte word of its memory. `value` is what is written there, or an address of ours for
+# what is read.
+proc trace_word(p, pid, at, value, writes) {
+    alloc flags := hal_irq_save()
+    alloc t := trace_held(p, pid)
+    alloc space := 0
+    if t > 0 { space := as_hold(__peek64(t + P_AS)) }
+    hal_irq_restore(flags)
+    if space == 0 {
+        return t
+    }
+    alloc buf := __peek64(p + P_BUF)
+    __poke64(buf, value)
+    alloc n := look_copy(space, buf, at, 8, writes ? LOOK_WRITE_ALL : LOOK_READ_ALL)
+    as_free(space)
+    if n != 8 {
+        return 0 - EIO
+    }
+    if writes {
+        return 0
+    }
+    return copy_to_user(__peek64(p + P_AS), value, buf, 8) == 0 ? 0 - EFAULT : 0
+}
+
+# PTRACE_GETREGSET and _SETREGSET: `uiov` says where our memory is, and how much.
+proc trace_regset(p, pid, type, uiov, writes) {
+    alloc buf := __peek64(p + P_BUF)
+    alloc space := __peek64(p + P_AS)
+    if copy_from_user(space, buf, uiov, 16) == 0 {
+        return 0 - EFAULT
+    }
+    alloc base := __peek64(buf)
+    alloc n := __peek64(buf + 8)
+    alloc size := PT_REGS * 8
+    if type == NT_PRFPREG { size := 512 }
+    if type == NT_X86_XSTATE { size := fpu_parts != 0 ? fpu_size : 0 }
+    if type != NT_PRSTATUS and size == PT_REGS * 8 { return 0 - EINVAL }
+    if size == 0 { return 0 - ENODEV }
+    if (n & 7) != 0 { return 0 - EINVAL }
+    if __ult(size, n) { n := size }
+    if writes {
+        if type == NT_X86_XSTATE and n != size { return 0 - EFAULT }
+        if copy_from_user(space, buf, base, n) == 0 { return 0 - EFAULT }
+    }
+    alloc flags := hal_irq_save()
+    alloc t := trace_held(p, pid)
+    alloc r := t < 0 ? t : 0
+    if r == 0 {
+        if writes == 0 {
+            if type == NT_PRSTATUS { pt_get_all(t, buf) } else { pt_get_fpu(t, buf, type == NT_X86_XSTATE) }
+        } elif type == NT_PRSTATUS {
+            r := pt_set_all(t, buf, n)
+        } else {
+            if n < size {                       # what is not said stays
+                __memcpy(buf + n, __peek64(t + P_FX) + n, size - n)
+            }
+            r := pt_set_fpu(t, buf, type == NT_X86_XSTATE)
+        }
+    }
+    hal_irq_restore(flags)
+    if r < 0 {
+        return r
+    }
+    if writes == 0 {
+        if copy_to_user(space, base, buf, n) == 0 { return 0 - EFAULT }
+    }
+    __poke64(buf, n)
+    return copy_to_user(space, uiov + 8, buf, 8) == 0 ? 0 - EFAULT : 0
+}
+
+# struct ptrace_syscall_info at `at`. Returns its size.
+proc trace_call_info(t, at) {
+    alloc tr := Trace(__peek64(t + P_TRACE))
+    __memset(at, 0, 88)
+    __poke32(at + 4, AUDIT_X86_64)
+    __poke64(at + 8, pt_get(t, PT_RIP))
+    __poke64(at + 16, pt_get(t, 19))
+    if tr.place == AT_ENTRY {
+        __poke8(at, 1)
+        __poke64(at + 24, tr.call)
+        __poke64(at + 32, pt_get(t, 14))
+        __poke64(at + 40, pt_get(t, 13))
+        __poke64(at + 48, pt_get(t, 12))
+        __poke64(at + 56, pt_get(t, 7))
+        __poke64(at + 64, pt_get(t, 9))
+        __poke64(at + 72, pt_get(t, 8))
+        return 80
+    }
+    if tr.place == AT_EXIT {
+        alloc r := pt_get(t, 10)
+        __poke8(at, 2)
+        __poke64(at + 24, r)
+        __poke8(at + 32, r < 0 and r >= -4095)
+        return 33
+    }
+    return 24
+}
+
+# The requests that are about a thread that stands, and do not need its memory. What comes
+# from the caller is in `buf` already, and what goes there is left in it: the result is how
+# many bytes, or an error. Interrupts are off.
+proc trace_do(p, t, what, addr, data, buf) {
+    alloc tr := Trace(__peek64(t + P_TRACE))
+    if what == 7 or what == 9 or what == 24 or what == 17 {     # CONT, SINGLESTEP, SYSCALL, DETACH
+        if __ult(64, data) { return 0 - EIO }
+        tr.from_pid := prog_pid(p)
+        tr.from_uid := __peek64(p + P_UID)
+        if what == 17 {
+            trace_let_go(tr, data)
+        } else {
+            trace_go(tr, what == 9 ? GO_STEP : (what == 24 ? GO_TO_CALL : GO_ON), data)
+        }
+        return 0
+    }
+    if what == 12 { return pt_get_all(t, buf) }                 # GETREGS
+    if what == 13 { return pt_set_all(t, buf, PT_REGS * 8) }    # SETREGS
+    if what == 14 { return pt_get_fpu(t, buf, 0) }              # GETFPREGS
+    if what == 15 { return pt_set_fpu(t, buf, 0) }              # SETFPREGS
+    if what == 3 {                                              # PEEKUSER
+        if (addr & 7) != 0 or addr < 0 or addr >= PT_USER_SIZE { return 0 - EIO }
+        alloc value := 0
+        if addr < PT_REGS * 8 { value := pt_get(t, addr // 8) }
+        if addr >= PT_DEBUG { value := debug_get(t, (addr - PT_DEBUG) // 8) }
+        __poke64(buf, value)
+        return 8
+    }
+    if what == 6 {                                              # POKEUSER
+        if (addr & 7) != 0 or addr < 0 or addr >= PT_USER_SIZE { return 0 - EIO }
+        if addr >= PT_DEBUG { return debug_set(t, (addr - PT_DEBUG) // 8, data) }
+        if addr >= PT_REGS * 8 { return data == 0 ? 0 : 0 - EIO }
+        if pt_can(addr // 8, data) == 0 { return 0 - EIO }
+        pt_set(t, addr // 8, data)
+        return pt_changed(t)
+    }
+    if what == 0x4200 or what == 21 {                           # SETOPTIONS
+        if (data & (-1 ^ TRACE_OPTIONS)) != 0 { return 0 - EINVAL }
+        tr.options := data
+        return 0
+    }
+    if what == 0x4201 {                                         # GETEVENTMSG
+        __poke64(buf, tr.message)
+        return 8
+    }
+    if what == 0x4202 or what == 0x4203 {                       # GETSIGINFO, SETSIGINFO
+        if tr.has_info == 0 { return 0 - EINVAL }
+        if what == 0x4203 {
+            __memcpy(tr + TRACE_INFO, buf, SIGINFO_SIZE)
+            return 0
+        }
+        __memcpy(buf, tr + TRACE_INFO, SIGINFO_SIZE)
+        return SIGINFO_SIZE
+    }
+    if what == 0x4208 {                                         # LISTEN
+        if tr.seized == 0 or tr.place != AT_TRAP { return 0 - EIO }
+        tr.state := TRACE_LISTENS
+        if tr.trap_due != 0 { trace_ask(tr) }                   # something has happened since
+        return 0
+    }
+    if what == 0x420A or what == 0x420B {                       # GETSIGMASK, SETSIGMASK
+        if addr != 8 { return 0 - EINVAL }
+        if what == 0x420B {
+            __poke64(t + P_BLOCKED, __peek64(buf) & SIG_CAN_HOLD)
+            return 0
+        }
+        __poke64(buf, __peek64(t + P_MASK_KEPT) != 0 ? __peek64(t + P_MASK_WAS) : __peek64(t + P_BLOCKED))
+        return 8
+    }
+    if what == 0x420E { return trace_call_info(t, buf) }        # GET_SYSCALL_INFO
+    return 0 - EIO
+}
+
+proc sys_ptrace(p, what, pid, addr, data) {
+    pid := to_int(pid)
+    if what == 0 { return trace_me(p) }
+    if what == 16 or what == 0x4206 { return trace_attach(p, what == 0x4206, pid, addr, data) }
+    if what == 8 or what == 0x4207 { return trace_call_out(p, what, pid) }
+    if what == 1 or what == 2 { return trace_word(p, pid, addr, data, 0) }
+    if what == 4 or what == 5 { return trace_word(p, pid, addr, data, 1) }
+    if what == 0x4204 or what == 0x4205 { return trace_regset(p, pid, addr, data, what == 0x4205) }
+
+    # What comes with it.
+    alloc buf := __peek64(p + P_BUF)
+    alloc space := __peek64(p + P_AS)
+    alloc n := 0
+    if what == 13 { n := PT_REGS * 8 }
+    if what == 15 { n := 512 }
+    if what == 0x4203 { n := SIGINFO_SIZE }
+    if what == 0x420B { n := 8 }
+    if n > 0 {
+        if copy_from_user(space, buf, data, n) == 0 { return 0 - EFAULT }
+    }
+    alloc flags := hal_irq_save()
+    alloc t := trace_held(p, pid)
+    alloc r := t
+    if t > 0 { r := trace_do(p, t, what, addr, data, buf) }
+    hal_irq_restore(flags)
+    if r <= 0 {
+        return r
+    }
+    alloc size := r
+    if what == 0x420E {                         # it says how much it wants, and hears how much there is
+        if __ult(addr, size) { size := addr }
+    } else {
+        r := 0
+    }
+    return copy_to_user(space, data, buf, size) == 0 ? 0 - EFAULT : r
+}
+
+# === Who May ================================================================
+
+proc trace_scope_read(p, d, ubuf, n) {
+    alloc buf := __peek64(p + P_BUF)
+    alloc at := __peek64(d + FD_POS)
+    __poke16(buf, 0xA30 + trace_scope)          # its digit, and the end of the line
+    n := min2(n, 2 - at)
+    if at >= 2 or n == 0 { return 0 }
+    if copy_to_user(__peek64(p + P_AS), ubuf, buf + at, n) == 0 { return 0 - EFAULT }
+    __poke64(d + FD_POS, at + n)
+    return n
+}
+
+proc trace_scope_write(p, ubuf, n) {
+    alloc buf := __peek64(p + P_BUF)
+    if n == 0 { return 0 }
+    __poke8(buf + 1, 10)
+    if copy_from_user(__peek64(p + P_AS), buf, ubuf, min2(n, 2)) == 0 { return 0 - EFAULT }
+    if user_is_root(p) == 0 { return 0 - EPERM }
+    alloc scope := __peek8(buf) - 48
+    if n > 2 or __peek8(buf + 1) != 10 or scope < trace_scope and trace_scope == 3 or scope < 0 or scope > 3 {
+        return 0 - EINVAL
+    }
+    trace_scope := scope
+    return n
+}
+
+# === process_vm_readv and process_vm_writev =================================
+
+# The memory of program `pid`, held for the caller (as_free), or an error.
+proc look_at(p, pid) {
+    alloc flags := hal_irq_save()
+    alloc q := thread_find(pid)
+    alloc r := 0 - ESRCH
+    if q != 0 {
+        if __peek64(q + P_AS) != 0 {
+            r := trace_allowed(p, q) ? as_hold(__peek64(q + P_AS)) : 0 - EPERM
+        }
+    }
+    hal_irq_restore(flags)
+    return r
+}
+
+# Step to the next part of a list of them: `at` has its address, how many there are left,
+# and then where we are in this one, and how much of it is left. Returns 0 at the end, or an
+# error.
+proc look_next(space, at) {
+    loop __peek64(at + 24) == 0 {
+        if __peek64(at + 8) == 0 {
+            return 0
+        }
+        if copy_from_user(space, at + 16, __peek64(at), 16) == 0 {
+            return 0 - EFAULT
+        }
+        if __peek64(at + 24) < 0 { return 0 - EINVAL }
+        __poke64(at, __peek64(at) + 16)
+        __poke64(at + 8, __peek64(at + 8) - 1)
+    }
+    return 1
+}
+
+proc look_moved(at, n) {
+    __poke64(at + 16, __peek64(at + 16) + n)
+    return __poke64(at + 24, __peek64(at + 24) - n)
+}
+
+proc sys_process_vm(p, pid, umine, mine, uother, other, how, writes) {
+    if how != 0 or __ult(1024, mine) or __ult(1024, other) {
+        return 0 - EINVAL
+    }
+    if mine == 0 or other == 0 {
+        return 0
+    }
+    alloc space := look_at(p, to_int(pid))
+    if space < 0 and space > -4096 {
+        return space
+    }
+    alloc me := __peek64(p + P_AS)
+    alloc buf := pmm_alloc_page()
+    alloc lists := kcalloc(64)
+    alloc r := 0 - ENOMEM
+    if buf != 0 and lists != 0 {
+        __poke64(lists, umine)
+        __poke64(lists + 8, mine)
+        __poke64(lists + 32, uother)
+        __poke64(lists + 40, other)
+        r := look_move(me, space, lists, buf, writes)
+    }
+    if buf != 0 { pmm_free_page(buf) }
+    kfree(lists)
+    as_free(space)
+    return r
+}
+
+proc look_move(me, space, lists, buf, writes) {
+    alloc done := 0
+    loop 1 {
+        alloc r := look_next(me, lists)
+        if r > 0 { r := look_next(me, lists + 32) }
+        if r <= 0 {
+            return done > 0 ? done : r
+        }
+        alloc n := min2(PAGE_SIZE, min2(__peek64(lists + 24), __peek64(lists + 56)))
+        alloc got := n
+        if writes {
+            if copy_from_user(me, buf, __peek64(lists + 16), n) == 0 { got := 0 }
+            if got > 0 { got := look_copy(space, buf, __peek64(lists + 48), n, LOOK_WRITE) }
+        } else {
+            got := look_copy(space, buf, __peek64(lists + 48), n, LOOK_READ)
+            if got > 0 {
+                if copy_to_user(me, __peek64(lists + 16), buf, got) == 0 { got := 0 }
+            }
+        }
+        done += got
+        if got < n {
+            return done > 0 ? done : 0 - EFAULT
+        }
+        look_moved(lists, n)
+        look_moved(lists + 32, n)
+    }
+    return 0
+}

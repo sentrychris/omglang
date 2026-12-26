@@ -14,7 +14,8 @@
 #   sys/fs/inotify/max_...                       how much there can be of that: notify.omg
 #   N/stat N/statm N/status N/cmdline N/comm     the program with PID N
 #   N/limits                                     see limits.omg
-#   N/environ                                    only for its user and for root
+#   N/environ N/auxv                             only for its user and for root
+#   N/task/T/...                                 the same for its thread T
 #   N/exe N/cwd                                  links to its file and directory
 #   self                                         a link to who asks
 #
@@ -341,6 +342,7 @@ proc link_proc_to(p, path, last, target) {
         cstr_cat(target, path + 10, PATH_MAX)
         cstr_copy(path, target, PATH_MAX)
     }
+    if proctask_shared(path) != 0 { proctask_whole(path) }
     alloc open := procfd_follow(p, path, last, target)
     if open != 0 {
         return open
@@ -706,11 +708,17 @@ proc procfs_net_status(t) {
 # memory. A task of the kernel has no program: q is 0 then, and s is 0 for a
 # program that has ended.
 proc procfs_pid(t, pid, what) {
+    if cstr_starts_omg(what, "task/") != 0 {
+        return procfs_thread(t, pid, pid_parse(what + 5), path_rest(what + 5))
+    }
     if cstr_eq_omg(what, "cmdline") != 0 {
-        return procfs_words(t, pid, 0)
+        return procfs_words(t, pid, WORDS_ARGS)
     }
     if cstr_eq_omg(what, "environ") != 0 {
-        return procfs_words(t, pid, 1)
+        return procfs_words(t, pid, WORDS_ENV)
+    }
+    if cstr_eq_omg(what, "auxv") != 0 {
+        return procfs_words(t, pid, WORDS_AUX)
     }
     if cstr_eq_omg(what, "maps") != 0 {
         return procfs_maps(t, pid)
@@ -728,7 +736,7 @@ proc procfs_pid(t, pid, what) {
     alloc r := 0 - ENOENT
     if q != 0 or s != 0 {
         if cstr_eq_omg(what, "stat") != 0 {
-            r := procfs_pid_stat(t, pid, q, s)
+            r := procfs_pid_stat(t, pid, q, s, 1)
         } elif cstr_eq_omg(what, "statm") != 0 {
             r := procfs_pid_statm(t, q)
         } elif cstr_eq_omg(what, "status") != 0 {
@@ -738,6 +746,29 @@ proc procfs_pid(t, pid, what) {
             r := text_char(t, 10)
         } elif cstr_eq_omg(what, "limits") != 0 and q != 0 {
             r := limits_text(t, q)
+        }
+    }
+    hal_irq_restore(flags)
+    return r
+}
+
+# What there is of one thread, which has a name, a state and times of its own.
+proc procfs_thread(t, pid, tid, what) {
+    alloc flags := hal_irq_save()
+    alloc q := thread_find(tid)
+    alloc r := 0 - ENOENT
+    if q != 0 {
+        if __peek64(__peek64(q + P_LEAD) + P_PID) == pid {
+            alloc s := 0
+            if __peek64(q + P_STATE) == P_RUNNING { s := sched_slot_ptr(__peek64(q + P_SLOT)) }
+            if cstr_eq_omg(what, "stat") != 0 {
+                r := procfs_pid_stat(t, tid, q, s, 0)
+            } elif cstr_eq_omg(what, "status") != 0 {
+                r := procfs_pid_status(t, tid, q, s)
+            } elif cstr_eq_omg(what, "comm") != 0 {
+                text_pid_name(t, q, s)
+                r := text_char(t, 10)
+            }
         }
     }
     hal_irq_restore(flags)
@@ -759,6 +790,9 @@ proc task_is_stopped(s) {
 
 proc pid_state(s) {
     if s == 0 { return 90 }                                     # Z: it has ended
+    if __peek64(s + TASK_PROC) != 0 {
+        if trace_stands(__peek64(s + TASK_PROC)) != 0 { return 116 }        # t: for who looks into it
+    }
     if task_is_stopped(s) != 0 { return 84 }                    # T
     if __peek64(s + TASK_STATE) == TASK_SLEEPING { return 83 }  # S
     return 82                                                   # R: it runs, or could
@@ -813,21 +847,24 @@ proc pid_bytes(q) {
     return __peek64(space + AS_BYTES)
 }
 
-# 52 numbers in one line. The comments have their places, from 1.
-proc procfs_pid_stat(t, pid, q, s) {
+# 52 numbers in one line. The comments have their places, from 1. With `all` the times are
+# those of all its threads.
+proc procfs_pid_stat(t, pid, q, s, all) {
+    alloc own := q
+    if q != 0 { q := __peek64(q + P_LEAD) }     # what the threads have together
     alloc user := 0
     alloc system := 0
     if s != 0 {
         user := task_time(s, CPU_USER)
         system := task_time(s, CPU_SYSTEM)
     }
-    if q != 0 {
+    if q != 0 and all != 0 {
         user := proc_time(q, CPU_USER)
         system := proc_time(q, CPU_SYSTEM)
     }
     text_dec(t, pid)
     text_say(t, " (")
-    text_pid_name(t, q, s)
+    text_pid_name(t, own, s)
     text_say(t, ") ")
     text_char(t, pid_state(s))
     text_next(t, pid_parent(q))
@@ -865,8 +902,8 @@ proc procfs_pid_stat(t, pid, q, s) {
     text_say(t, " 18446744073709551615 0 0 0 0 0")      # 25: no limit; addresses
     if q != 0 {
         alloc some := 0x7FFFFFFF                # 31: the first 31 signals
-        text_next(t, pending_for(q) & some)
-        text_next(t, __peek64(q + P_BLOCKED) & some)
+        text_next(t, pending_for(own) & some)
+        text_next(t, __peek64(own + P_BLOCKED) & some)
         text_next(t, ignored_by(q) & some)
         text_next(t, caught_by(q) & some)
     } else {
@@ -926,10 +963,11 @@ proc procfs_owner(path) {
     return owner
 }
 
-# Everybody can read all of them but one.
+# Everybody can read all of them but two.
 proc procfs_mode(path) {
     if cstr_starts_omg(path, "/proc/") != 0 {
-        if cstr_eq_omg(path_rest(path + 6), "environ") != 0 { return S_IFREG_OWNER }
+        alloc what := path_rest(path + 6)
+        if cstr_eq_omg(what, "environ") != 0 or cstr_eq_omg(what, "auxv") != 0 { return S_IFREG_OWNER }
     }
     return S_IFREG_READ
 }
@@ -942,14 +980,18 @@ proc procfs_pid_status(t, pid, q, s) {
     if state == 82 { text_say(t, "R (running)") }
     if state == 83 { text_say(t, "S (sleeping)") }
     if state == 84 { text_say(t, "T (stopped)") }
+    if state == 116 { text_say(t, "t (tracing stop)") }
     if state == 90 { text_say(t, "Z (zombie)") }
     text_say(t, "\nTgid:\t")
-    text_dec(t, pid)
+    text_dec(t, q == 0 ? pid : prog_pid(q))
     text_say(t, "\nPid:\t")
     text_dec(t, pid)
     text_say(t, "\nPPid:\t")
     text_dec(t, pid_parent(q))
-    text_say(t, "\nTracerPid:\t0")
+    text_say(t, "\nTracerPid:\t")
+    alloc tracer := 0
+    if q != 0 { tracer := tracer_of(q) }
+    text_dec(t, tracer == 0 ? 0 : __peek64(tracer + P_PID))
     text_ids(t, "\nUid:", q, P_UID)
     text_ids(t, "\nGid:", q, P_GID)
     text_char(t, 10)
@@ -988,11 +1030,15 @@ proc procfs_pid_status(t, pid, q, s) {
     return text_say(t, "\nSeccomp:\t0\n")
 }
 
-# The program's arguments, or with `env` the environment that it was started
-# with, with a NUL behind each, as they are in its memory. A page at a time, so
-# that interrupts are not off for long. Whether `t` may have the environment is
+alloc WORDS_ARGS       := 0
+alloc WORDS_ENV        := 1
+alloc WORDS_AUX        := 2
+
+# The program's arguments, or the environment that it was started with, with a NUL
+# behind each, or what its C library was told, as they are in its memory. A page at a time, so
+# that interrupts are not off for long. Whether `t` may have the last two is
 # asked for every page: the program can become another one in between.
-proc procfs_words(t, pid, env) {
+proc procfs_words(t, pid, which) {
     alloc done := 0
     alloc start := 0
     loop 1 {
@@ -1006,7 +1052,7 @@ proc procfs_words(t, pid, env) {
         }
         alloc space := __peek64(q + P_AS)
         alloc part := 0
-        if space != 0 and env != 0 {
+        if space != 0 and which != WORDS_ARGS {
             alloc reader := __peek64(t + T_READER)
             if reader == 0 {
                 space := 0
@@ -1018,9 +1064,13 @@ proc procfs_words(t, pid, env) {
         if space != 0 {
             alloc at := __peek64(space + AS_ARGS) + done
             alloc len := __peek64(space + AS_ARGS_LEN)
-            if env != 0 {
+            if which == WORDS_ENV {
                 at += len
                 len := __peek64(space + AS_ENV_LEN)
+            }
+            if which == WORDS_AUX {
+                at := __peek64(space + AS_AUX) + done
+                len := __peek64(space + AS_AUX_LEN)
             }
             part := min2(len - done, PAGE_SIZE - (at & 4095))
             if start == 0 { start := space }
