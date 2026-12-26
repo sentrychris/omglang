@@ -64,18 +64,11 @@ them the JavaScript engine.
 | `--profile DIR` | Remember things in this folder instead of the [usual one](#what-it-remembers). With `--screenshot` and `--dump` nothing is remembered without this. |
 | `--downloads DIR` | Save files in this folder instead of the [usual one](#files-from-the-web). With `--screenshot` and `--dump` no file is saved without this. |
 | `--verbose` | Say on the terminal how long each step took. |
-| `--zoom N` | Pages N times as large. |
-| `--keys "Tab Shift+Tab x"` | For testing, with `--screenshot` or `--dump`: press these keys when the page is there, by the names that scripts have for them. |
 | `--collect-always` | For testing: free the objects scripts no longer reach at every chance, not when enough have gathered. |
 
 | Key | What it does |
 | --- | ------------ |
 | Ctrl+L | Put the cursor in the address bar. Enter goes there. Bookmarks and pages you have been to that fit what you type are listed below it; Down and Up choose one, and so does a click. |
-| Tab, Shift+Tab | To the next link, button or field, and back. It gets a ring and is scrolled into sight; behind the last one comes the address bar. A page that says which field is to begin with (`autofocus`, or `focus()` in a script) is heard. |
-| Enter, Space | Follow the link, press the button, tick the box, open the list. Arrows go through a list or a group of radio buttons, a letter to the next choice that begins with it. |
-| Ctrl+F | Find text on the page. Enter goes to the next place, Shift+Enter to the one before; after Escape, Tab goes on from what was found. |
-| Ctrl+. | In a field: emoji and other signs, [by what they are called](../tools/typing/README.md#using-them). |
-| Ctrl++, Ctrl+-, Ctrl+0 | Pages larger, smaller, as they were. Ctrl and the wheel do it too. |
 | Ctrl+N, Ctrl+Shift+N | [Another window](#windows), or a private one. |
 | Ctrl+D | Make a bookmark for the page, or remove it. The star beside the address does the same. |
 | Ctrl+B | The [bookmarks](#bookmarks). |
@@ -87,19 +80,9 @@ them the JavaScript engine.
 | F5, Ctrl+R | Load the page again. |
 | Escape | Stop, or leave the field being typed in. |
 | Arrows, Space, PageUp, PageDown, Home, End | Scroll. The mouse wheel and the scroll bar do too. |
-| Ctrl+A, Ctrl+C, Ctrl+X, Ctrl+V | [Select](#selecting-and-copying) everything, copy, cut, paste: on the page, in a field, in the address bar. |
-| Ctrl+Shift+H | The headings of the page in a list. Enter goes to one. |
-| F7 | A caret in the page, or none again. With it the arrows go through the text. |
+| Ctrl+V | Paste, in the address bar or a text field. |
+| Ctrl+A, Ctrl+C | Select and copy the address. |
 | Ctrl+Q | Leave. |
-
-The window has the colours and the size of the desktop's theme, also
-while it changes (elsewhere `OMG_THEME` and `OMG_SCALE` say which). With
-a dark theme a page is asked for its dark side, if it has one
-(`prefers-color-scheme`). With one of high contrast a page has to do with
-the colours of the theme: one ground, one colour for text and one for
-links, lines around everything that had some or that only its ground made
-a button, and a plain ground under text that stands on a picture
-(`forced-colors: active` and `prefers-contrast: more` are true then).
 
 A click on a link follows it, and the status line at the bottom shows
 where a link leads while the pointer is over it. With the middle button, or
@@ -110,38 +93,6 @@ buttons work, and a form is sent with GET or POST as it asks.
 When something goes wrong (no such host, a certificate that cannot be
 trusted, a page that never answers) the browser shows a page saying
 what happened, in words, and stays usable.
-
-## Selecting and copying
-
-Pull the mouse over the text with the button held, and Ctrl+C copies what
-is selected. Two clicks take a word, three a paragraph, and pulling on
-after them goes by words or paragraphs. With Shift a click or the arrow
-keys move the end of the selection, with Ctrl too by whole words. When the
-mouse leaves the window above or below, the page rolls on.
-
-What is copied is text, with new lines where the page shows them, an empty
-line after a paragraph and a tab between the cells of a table. A page can
-say that something is not to be selected (`user-select: none`: numbers of
-lines, the text of a button), and it is left out.
-
-F7 puts a caret into the page, for selecting without a mouse:
-
-| Key | With the caret |
-| --- | -------------- |
-| Arrows, Home, End, PageUp, PageDown | Through the text; with Ctrl by words, or to the beginning and the end of the page. |
-| The same with Shift | Select. |
-| Enter | Follow the link in which the caret stands. |
-| H, Shift+H | To the next heading, and the one before. |
-| 1 to 6 | To the next heading of this level. |
-| F7 | No caret any more. |
-
-In a field the same keys and clicks work, and Ctrl+Z and Ctrl+Y take back
-what was done and do it again. A password can be selected and written
-over, but not copied.
-
-For who hears the page with the [screen
-reader](../tools/desktop/reader/README.md), going to a heading of the list
-puts the caret there, and the arrows read on line by line.
 
 ## Windows
 
@@ -253,13 +204,7 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 
 | File | Lines | What it is |
 | ---- | ----- | ---------- |
-| `browser.omg` | 5,610 | The window: the bar, history, scrolling, the mouse and keys, forms, finding text; what scripts ask of the window. |
-| `reach.omg` | 300 | A page without a mouse: the order of Tab, and where a text stands. |
-| `chosen.omg` | 980 | The text of a page as one can select it: which letter is under the mouse, where the words and lines are, what is copied. |
-| `ranges.omg` | 970 | The same for scripts: `Selection` and `Range`. |
-| `typed.omg` | 270 | What a key does in a field. |
-| `aloud.omg` | 370 | A page in words, for the [screen reader](../tools/desktop/reader/README.md): what each thing is called and what it is; the list of headings. |
-| `compose.omg` | 95 | Chinese, Japanese and Korean from the keyboard, and emoji by their names, by the [input methods](../tools/typing/README.md) of the desktop. |
+| `browser.omg` | 3,690 | The window: the bar, history, scrolling, the mouse and keys, forms; what scripts ask of the window. |
 | `url.omg` | 650 | Addresses: taking them apart, one way to write each host, resolving a relative one, percent escapes. |
 | `net.omg`, `io.omg` | 1,170 | The HTTP/1.1 client; `file:` and `data:` addresses. |
 | `site.omg` | 380 | What a page may do outside of itself, and what it says about where it is. |
@@ -279,12 +224,12 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `roots.omg` | 250 | The certificate authorities trusted to begin with (generated by `mkroots.omg`). |
 | `../lib/inflate.omg` | 400 | Unpacking gzip and zlib. |
 | `html.omg`, `entities.omg` | 1,460 | From the bytes of a page to a tree of elements. |
-| `css.omg` | 5,020 | Style sheets: parsing, matching, the cascade, computing values. |
-| `layout.omg` | 4,870 | Where everything goes: blocks, lines, floats, tables, flexbox, grid; from the left or from the right. |
-| `../draw/font.omg` and five more | 5,130 | TrueType files: finding them, reading them, turning outlines into pixels; letters that join, and the order of mixed text. |
-| `../draw/image.omg`, `jpeg.omg`, `webp.omg`, `vp8.omg` | 4,400 | PNG, JPEG, GIF and WebP decoders. |
-| `paint.omg`, `../draw/canvas.omg` | 2,840 | From boxes to a list of things to draw, and drawing them. |
-| `dom.omg` | 7,950 | The page as scripts know it: `document`, elements, events, timers, requests. |
+| `css.omg` | 4,730 | Style sheets: parsing, matching, the cascade, computing values. |
+| `layout.omg` | 4,280 | Where everything goes: blocks, lines, floats, tables, flexbox, grid. |
+| `../draw/font.omg`, `shape.omg` | 1,930 | TrueType files: finding them, reading them, turning outlines into pixels. |
+| `../draw/image.omg`, `jpeg.omg`, `webp.omg` | 4,270 | PNG, JPEG, GIF and WebP decoders. |
+| `paint.omg`, `../draw/canvas.omg` | 2,360 | From boxes to a list of things to draw, and drawing them. |
+| `dom.omg` | 7,790 | The page as scripts know it: `document`, elements, events, timers, requests. |
 | `js/` | 19,100 | The JavaScript engine, twelve files. See [JavaScript](#javascript). |
 | `util.omg`, `../lib/utf8.omg` | 420 | Helpers for strings and bytes. |
 
@@ -561,16 +506,11 @@ hex, `rgb()`, `hsl()`, `currentcolor`, `light-dark()`.
 | | |
 | - | - |
 | Boxes | `display` (block, inline, inline-block, list-item, none, flex, inline-flex, grid, the table values, contents), `position` (static, relative, absolute, fixed, sticky), `float`, `clear`, `width`, `height`, their `min-` and `max-`, `box-sizing`, `margin`, `padding`, `border` and its parts, `inset` and `top` to `left`, `z-index`, `overflow`, `visibility`, `aspect-ratio` |
-| Text | `font` and its parts, `line-height`, `color`, `text-align`, `text-indent`, `text-decoration`, `text-transform`, `letter-spacing`, `direction`, `unicode-bidi`, `white-space`, `word-break`, `overflow-wrap`, `text-overflow`, `vertical-align` |
+| Text | `font` and its parts, `line-height`, `color`, `text-align`, `text-indent`, `text-decoration`, `text-transform`, `letter-spacing`, `white-space`, `word-break`, `overflow-wrap`, `text-overflow`, `vertical-align` |
 | Paint | `background` (colour, picture, repeat, position, size, linear gradients), `border-radius`, `opacity`, `object-fit` |
 | Lists and tables | `list-style`, `border-collapse`, `border-spacing`, `caption-side`, `table-layout` |
 | Flexbox | `flex` and its parts, `flex-direction`, `flex-wrap`, `justify-content`, `align-items`, `align-self`, `align-content`, `order`, `gap` |
 | Grid | `grid-template-columns` (with `repeat()`, `fr`, `minmax()`), `grid-column`, `gap` |
-
-The logical names (`margin-inline-start`, `padding-inline`,
-`float: inline-end` and so on) mean left or right by the `direction` of
-the element, and the `dir` attribute, `<bdi>` and `<bdo>` set that as the
-HTML standard says, `dir="auto"` from the first letter.
 
 A declaration that is not understood is dropped, as the standard says,
 so an earlier one that is understood stays in force.
@@ -603,29 +543,6 @@ element looks only at the rules filed under its own.
   positioned box, fixed against the window. A sticky box stays where
   the flow puts it.
 
-**From right to left.** Hebrew, Arabic and the like are kept in the order
-in which they are read. Lines are filled in that order, and then the
-pieces of each are put where Unicode's rules for mixed text want them
-(`bidi.omg`), with the edges of inline elements at their own ends. In an
-element with `direction: rtl` lines begin at the right, and so do
-blocks that are narrower than their room, the bullets of lists, the
-columns of tables and grids, the rows of flexboxes, and the text of
-form fields. Arabic letters join (`shaping.omg`). A block in which
-nothing runs to the left takes no part in this and costs nothing more.
-A large article of 30,000 Hebrew words is laid out in half a second.
-
-What does not have room for itself there sticks out at the right, not at
-the left, because the window cannot scroll to the left of the page.
-
-**Text from an input method.** While the keyboard writes Chinese, Japanese,
-Korean, Vietnamese or Amharic, the keys go to it before the page hears of them, in every field
-but those for a password, in the bar for the address and in the one that
-looks for text. What is not finished stands underlined where it will be,
-but is not in the field yet. When it is, scripts are told in the order of
-Chromium: `compositionstart`, `compositionupdate`, `input` with the text and
-`isComposing`, `compositionend`. They hear nothing before that, neither of
-the text while it changes nor of the keys.
-
 Boxes point at their children and never back at their parent. OMG
 frees a value when the last reference to it goes, and two values that
 point at each other would never go.
@@ -641,17 +558,16 @@ and quadratic curves. To draw it, the outline is scaled, the curves
 are cut into short lines, and for every pixel the part of it inside
 the outline is worked out exactly, which gives smooth edges without
 drawing large and shrinking. Each letter at each size is drawn once
-and kept, and so are the words of scripts whose letters join or carry
-marks. A character the chosen font lacks is looked for in the
-others. Emoji are drawn in colours, with the font of OMG. On a system without fonts the browser takes those that come with
+and kept. A character the chosen font lacks is looked for in the
+others. On a system without fonts the browser takes those that come with
 OMG, and with `OMG_FONTS=FOLDER` in the environment it takes them from
 that folder only.
 
 There is no hinting, and the browser does not use the kerning that
-`font.omg` can read for writing from left to right. Fonts whose outlines
-are in the CFF format (most `.otf` files) are drawn too, with `cff.omg`.
-Of a font with a sliding weight the browser draws the usual one:
-`font.at` can give the others, but the browser does not ask it yet.
+`font.omg` can read. Fonts whose outlines are in the CFF format (most
+`.otf` files) are drawn too, with `cff.omg`. Of a font with a sliding
+weight the browser draws the usual one: `font.at` can give the others, but
+the browser does not ask it yet.
 
 ## Pictures
 
@@ -779,14 +695,6 @@ changing, the page scrolling) are sent through the tree the way the
 standard says, capture and bubble, and a handler that calls
 `preventDefault()` stops what the browser would have done: the link
 is not followed, the form is not sent, the letter is not typed.
-
-What the user has selected is there as `getSelection()`, with ranges
-(`document.createRange()`) that stay where they were while the document
-changes, and in a field as `selectionStart` and `selectionEnd`; scripts can
-select, and hear of it (`selectstart`, `selectionchange`, `select`). Of
-what is typed and pasted they hear before (`beforeinput`, `copy`, `cut`,
-`paste`), and can do something else instead. There is no
-`contenteditable`.
 
 The browser does one thing at a time. A request a script makes with
 `fetch` or `XMLHttpRequest` is carried out when the script has
@@ -1047,17 +955,17 @@ suite is under [What has been run](#what-has-been-run).
   policies, no session resumption, no client certificates, and arithmetic whose time
   [depends on its secrets](#what-takes-a-time-that-depends-on-secrets).
   IPv6 addresses are not understood.
-- **In CSS**: `:hover`, `:active` and `:visited` never match (`:focus`
-  and its relatives do); no animations, transitions or transforms; no
+- **In CSS**: `:hover` and the other states that change as the page is
+  used never match; no animations, transitions or transforms; no
   `@font-face` (letters come from the system's fonts); no shadows;
   gradients are not clipped to rounded corners; grid has columns but
   not named areas or row templates; a box with `overflow: scroll`
   grows to hold its content.
 - **In HTML**: misnested tags are closed simply, not by the standard's
   full algorithm; no frames or iframes.
-- **In the window**: no tabs, no menu for the right button. What is
-  copied is text without its look, and what is selected cannot be pulled
-  elsewhere with the mouse. Pages and pictures are not cached on disk.
+- **In the window**: no tabs, no menu for the right button, no selecting
+  text on the page and no search in it; text is laid out left to right
+  only. Pages and pictures are not cached on disk.
 - **On Windows**, the build is tested without a window (files, HTTP,
   and the screenshot checksum, under Wine). The window itself uses the
   same builtins as the video player, but the browser has not been
