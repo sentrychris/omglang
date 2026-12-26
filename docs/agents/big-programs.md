@@ -116,7 +116,8 @@ read by the built one and back).
 
 - `soundd.omg` (connections and commands), `wire.omg` (PulseAudio's
   packets), `mixer.omg` (streams, rates, volumes), `out.omg` (where the
-  sound goes), `client.omg` and `volume.omg` (see and set volumes).
+  sound goes), `cards.omg` (which card is played on, and what is kept of
+  each), `client.omg` and `volume.omg` (see and set volumes, choose a card).
 - It answers what `os_snd_*` in `src/runtime/x64/linux.omg` sends. A new
   command there needs an answer here.
 - No socket is ever waited for, and nothing in the loop may take longer
