@@ -66,9 +66,12 @@ section "H.265: the programs that the film player and the picture viewer start"
 "$OMG_NATIVE" --build tools/apps/films/hevc.omg "$HE_W/programs/omg-films-hevc" >/dev/null 2>&1
 "$OMG_NATIVE" --build tools/apps/pictures/heic.omg "$HE_W/programs/omg-pictures-heic" >/dev/null 2>&1
 build_for_test tests/video/h265/programs_test.omg "$HE_W/programs_test" >/dev/null 2>&1
+# Git Bash takes the colon of "D:/a/b" in PATH for the end of a folder's name.
+he_programs="$HE_W/programs"
+[ -n "$OMG_WINDOWS" ] && command -v cygpath >/dev/null 2>&1 && he_programs=$(cygpath -u "$he_programs")
 for he_how in without with; do
     he_path=$PATH
-    [ "$he_how" = with ] && he_path="$HE_W/programs:$PATH"
+    [ "$he_how" = with ] && he_path="$he_programs:$PATH"
     he_out=$(OMG_TEST_FOLDER="$HE_W" PATH="$he_path" "$HE_W/programs_test" "$he_how" tests/video/heic/2.heic 2>&1 | tr -d '\r')
     case "$he_out" in
         "PASS [h265 programs]"*) pass "$he_how them: ${he_out##*: }" ;;
