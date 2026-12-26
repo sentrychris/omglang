@@ -1,0 +1,361 @@
+;;;omg
+# A program that is the computer's connection to the outside (TUNSETOUTSIDE of
+# tools/os/kernel/tun.omg), as the one for Wi-Fi is, in raw mode.
+#
+# Linux has nothing like it, so there is nobody to compare with: uoutside.expected says how
+# it has to be. The program makes cards and is what is at their other end: a router with a
+# DHCP server that hands out 10.77.0.50. It runs on a machine that has no other card. The
+# helpers are in tests/fixtures/os/rawlib.omg.
+
+alloc req := 0                      # a struct ifreq
+alloc ans := 0                      # a frame to be written
+alloc rx := 0                       # and one that was read
+alloc sa := 0
+alloc ctl := 0                      # a socket for questions about cards
+
+alloc SETIFF := 0x400454CA
+alloc CARRIER := 0x400454E2
+alloc OUTSIDE := 0x400454F0
+alloc TUN := 0x1041                 # without a cable at first
+alloc TAP := 0x1042
+alloc ROUTER := 0x0A4D0001          # 10.77.0.1
+alloc GIVEN := 0x0A4D0032           # 10.77.0.50
+alloc TRIES := 200                  # of 50 ms
+
+# What came out of the card.
+alloc asked := 0                    # how often somebody asked for an address, and got one
+alloc wants := 0                    # or for the address of the router
+alloc echoes := 0                   # answers to our pings
+alloc heard := 0                    # datagrams for the router's port 4000
+
+proc i(name, v) {
+    say("out ")
+    return got(name, v)
+}
+
+proc part(name) {
+    say("out --- ")
+    say(name)
+    return say_end()
+}
+
+proc put16(at, v) {
+    __poke8(at, __lsr(v, 8) & 255)
+    __poke8(at + 1, v & 255)
+    return 0
+}
+
+proc put32(at, v) {
+    put16(at, __lsr(v, 16) & 65535)
+    return put16(at + 2, v & 65535)
+}
+
+proc get16(at) { return __peek8(at) * 256 + __peek8(at + 1) }
+proc get32(at) { return get16(at) * 65536 + get16(at + 2) }
+
+proc sum_of(at, n) {
+    alloc sum := 0
+    alloc k := 0
+    loop k < n {
+        sum := sum + (__peek8(at + k) << (k & 1 ? 0 : 8))
+        k := k + 1
+    }
+    loop sum > 65535 { sum := (sum & 65535) + __lsr(sum, 16) }
+    return sum
+}
+
+proc name_to(at, s) {
+    alloc from := text(s)
+    alloc k := 0
+    __memset(at, 0, 40)
+    loop __peek8(from + k) != 0 {
+        __poke8(at + k, __peek8(from + k))
+        k := k + 1
+    }
+    return at
+}
+
+proc number(fd, request, v) {
+    __poke32(req + 64, v)
+    return ioctl(fd, request, req + 64)
+}
+
+proc new_card(name, how) {
+    alloc fd := open(text("/dev/net/tun"), 2 | NONBLOCK)
+    name_to(req, name)
+    __poke16(req + 16, how)
+    alloc r := ioctl(fd, SETIFF, req)
+    return r < 0 ? r : fd
+}
+
+# A card that has an address of its own, 02:00:00:00:00:`last`, and is switched on.
+proc good_card(name, last) {
+    alloc fd := new_card(name, TAP)
+    name_to(req, name)
+    __poke16(req + 16, 1)
+    __poke8(req + 18, 2)
+    __poke8(req + 23, last)
+    ioctl(ctl, 0x8924, req)
+    switch_to(name, 1)
+    return fd
+}
+
+proc flags_of(name) {
+    name_to(req, name)
+    alloc r := ioctl(ctl, 0x8913, req)
+    return r < 0 ? r : __peek16(req + 16)
+}
+
+proc switch_to(name, on) {
+    alloc flags := flags_of(name)
+    __poke16(req + 16, on ? flags | 1 : flags & ~1)
+    return ioctl(ctl, 0x8914, req)
+}
+
+# The address of a card, or what stands in the way of asking for it.
+proc address_of(name) {
+    name_to(req, name)
+    alloc r := ioctl(ctl, 0x8915, req)
+    return r < 0 ? r : get32(req + 20)
+}
+
+proc last_of(name) {
+    name_to(req, name)
+    alloc r := ioctl(ctl, 0x8927, req)
+    return r < 0 ? r : __peek8(req + 23)
+}
+
+# === The Router =============================================================
+
+# The answer goes to whoever sent what is in rx.
+proc ethernet(type) {
+    __memset(ans, 0, 1500)
+    __memcpy(ans, rx + 6, 6)
+    __poke8(ans + 6, 6)
+    __poke8(ans + 11, 1)
+    return put16(ans + 12, type)
+}
+
+proc ipv4(fd, proto, to, n) {
+    put16(ans + 14, 0x4500)
+    put16(ans + 16, 20 + n)
+    put16(ans + 22, 64 * 256 + proto)
+    put32(ans + 26, ROUTER)
+    put32(ans + 30, to)
+    put16(ans + 24, 65535 - sum_of(ans + 14, 20))
+    return write(fd, ans, 34 + n)
+}
+
+proc option(at, kind, v) {
+    __poke8(at, kind)
+    __poke8(at + 1, 4)
+    put32(at + 2, v)
+    return at + 6
+}
+
+proc dhcp(fd) {
+    alloc q := rx + 42
+    alloc at := q + 240
+    alloc kind := 0
+    loop at < rx + 1000 and __peek8(at) != 255 {
+        if __peek8(at) == 53 { kind := __peek8(at + 2) }
+        at := at + 2 + __peek8(at + 1)
+    }
+    if kind != 1 and kind != 3 { return 0 }
+    ethernet(0x0800)
+    alloc b := ans + 42
+    __memcpy(b, q, 44)
+    __poke8(b, 2)
+    put32(b + 12, 0)
+    put32(b + 16, GIVEN)
+    put32(b + 236, 0x63825363)
+    __poke8(b + 240, 53)
+    __poke8(b + 241, 1)
+    __poke8(b + 242, kind == 1 ? 2 : 5)
+    at := option(b + 243, 54, ROUTER)
+    at := option(at, 51, 3600)
+    at := option(at, 1, 0xFFFFFF00)
+    at := option(at, 3, ROUTER)
+    __poke8(at, 255)
+    put16(ans + 34, 67)
+    put16(ans + 36, 68)
+    put16(ans + 38, 8 + 300)
+    if kind == 3 { asked := asked + 1 }
+    return ipv4(fd, 17, 0xFFFFFFFF, 8 + 300)
+}
+
+proc frame(fd, n) {
+    alloc type := get16(rx + 12)
+    if type == 0x0806 and get16(rx + 20) == 1 and get32(rx + 38) == ROUTER {
+        wants := wants + 1
+        ethernet(0x0806)
+        put32(ans + 14, 0x00010800)
+        put32(ans + 18, 0x06040002)
+        __memcpy(ans + 22, ans + 6, 6)
+        put32(ans + 28, ROUTER)
+        __memcpy(ans + 32, rx + 22, 10)
+        return write(fd, ans, 60)
+    }
+    if type != 0x0800 { return 0 }
+    if __peek8(rx + 23) == 17 and get16(rx + 36) == 67 { return dhcp(fd) }
+    if __peek8(rx + 23) == 17 and get16(rx + 36) == 4000 { heard := heard + 1 }
+    if __peek8(rx + 23) == 1 and __peek8(rx + 34) == 0 { echoes := echoes + 1 }
+    return 0
+}
+
+# Be the router for up to `ms` milliseconds.
+proc serve(fd, ms) {
+    poll(fd, 1, ms)
+    alloc n := read(fd, rx, 2000)
+    loop n > 0 {
+        frame(fd, n)
+        n := read(fd, rx, 2000)
+    }
+    return 0
+}
+
+# Until eth0 has the address that we give, or, with 0, until it has none.
+proc until_address(fd, want) {
+    alloc k := 0
+    loop k < TRIES {
+        alloc a := address_of("eth0")
+        if want == 0 and a < 0 { return 1 }
+        if want != 0 and a == want { return 1 }
+        serve(fd, 50)
+        k := k + 1
+    }
+    return 0
+}
+
+# A ping from the router to `to`. How many answers have come after a while.
+proc ping(fd, to, last) {
+    echoes := 0
+    alloc k := 0
+    loop k < 60 and echoes == 0 {
+        __memset(ans, 0, 100)
+        __poke8(ans, 2)
+        __poke8(ans + 5, last)
+        __poke8(ans + 6, 6)
+        __poke8(ans + 11, 1)
+        put16(ans + 12, 0x0800)
+        put16(ans + 34, 0x0800)
+        put32(ans + 38, 0x11220001)
+        put16(ans + 36, 65535 - sum_of(ans + 34, 64))
+        ipv4(fd, 1, to, 64)
+        serve(fd, 50)
+        k := k + 1
+    }
+    # Nobody else answers it, too.
+    serve(fd, 100)
+    return echoes == 0 ? 0 : (echoes <= k ? 1 : 2)
+}
+
+# === The Questions ==========================================================
+
+proc test_who() {
+    part("who may be it")
+    alloc fd := new_card("t0", TUN)
+    i("not without Ethernet addresses", number(fd, OUTSIDE, 1))
+    close(fd)
+    fd := open(text("/dev/net/tun"), 2 | NONBLOCK)
+    i("not without a card", number(fd, OUTSIDE, 1))
+    close(fd)
+    fd := new_card("t0", TAP)
+    i("neither yes nor no", number(fd, OUTSIDE, 2))
+    i("no", number(fd, OUTSIDE, 0))
+    i("not from nowhere", ioctl(fd, OUTSIDE, 8))
+    alloc pid := new_child()
+    if pid == 0 {
+        __syscall(105, 1000, 0, 0, 0, 0, 0)              # setuid
+        i("not everybody", number(fd, OUTSIDE, 1))
+        quit(0)
+    }
+    wait_for(pid, 0)
+    close(fd)
+    return i("there is no address yet", address_of("eth0") == GIVEN)
+}
+
+proc test_use() {
+    part("a card that is it")
+    alloc fd := good_card("air0", 9)
+    i("yes", number(fd, OUTSIDE, 1))
+    i("and yes again", number(fd, OUTSIDE, 1))
+    serve(fd, 700)
+    i("nobody asks before somebody is there", asked)
+    i("carrier", number(fd, CARRIER, 1))
+    i("eth0 has the address of the router", until_address(fd, GIVEN))
+    i("and has asked for it", asked)
+    i("the card itself has none", address_of("air0"))
+    i("eth0 has the card's Ethernet address", last_of("eth0"))
+    i("a ping is answered once", ping(fd, GIVEN, 9))
+    alloc s := __syscall(41, 2, 2, 0, 0, 0, 0)
+    __memset(sa, 0, 16)
+    __poke16(sa, 2)
+    put16(sa + 2, 4000)
+    put32(sa + 4, ROUTER)
+    i("send to the router", __syscall(44, s, ans, 100, 0, sa, 16))
+    alloc k := 0
+    loop k < TRIES and heard == 0 {
+        serve(fd, 50)
+        k := k + 1
+    }
+    i("the router hears it", heard)
+    close(s)
+    part("nobody at the other end")
+    i("carrier", number(fd, CARRIER, 0))
+    alloc before := asked
+    i("eth0 gives its address back", until_address(fd, 0))
+    i("carrier", number(fd, CARRIER, 1))
+    i("and asks again", until_address(fd, GIVEN))
+    i("once", asked - before)
+    return fd
+}
+
+proc test_two(first) {
+    part("two of them")
+    alloc fd := good_card("air1", 10)
+    i("yes", number(fd, OUTSIDE, 1))
+    i("carrier", number(fd, CARRIER, 1))
+    serve(fd, 300)
+    i("the first stays", last_of("eth0"))
+    i("carrier of the first", number(first, CARRIER, 0))
+    alloc k := 0
+    loop k < TRIES and last_of("eth0") != 10 {
+        serve(fd, 50)
+        k := k + 1
+    }
+    i("then it is the second", last_of("eth0"))
+    i("with an address", until_address(fd, GIVEN))
+    i("and a ping", ping(fd, GIVEN, 10))
+    i("carrier of the first", number(first, CARRIER, 1))
+    serve(fd, 300)
+    i("which is no reason to change", last_of("eth0"))
+    return fd
+}
+
+proc main() {
+    raw_start()
+    req := mem + 0x8000
+    sa := mem + 0x8100
+    ans := mem + 0x20000
+    rx := mem + 0x40000
+    ctl := __syscall(41, 2, 2, 0, 0, 0, 0)
+    test_who()
+    alloc first := test_use()
+    alloc second := test_two(first)
+    part("the end")
+    i("no", number(second, OUTSIDE, 0))
+    i("the first again", until_address(first, GIVEN))
+    i("which is", last_of("eth0"))
+    close(second)
+    close(first)
+    alloc k := 0
+    loop k < TRIES and address_of("eth0") >= 0 {
+        sleep(50)
+        k := k + 1
+    }
+    i("without a card there is no address", address_of("eth0") < 0)
+    say("out done")
+    say_end()
+    return quit(0)
+}

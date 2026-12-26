@@ -8,10 +8,11 @@
 #   realtek.omg     rtk_*   Realtek's, which most cheap boards have
 #   virtio_net.omg  vn_*    the card that only virtual machines have
 #   usb_net.omg     un_*    adapters on USB, and phones
+#   tun.omg         tc_*    what a program is, because it knows how to talk to a chip (Wi-Fi)
 #
 # One card is in use at a time. A computer with several often has a cable in only one of
 # them, so while the one in use has none, sys/netd tries the next (net_look_for_cable).
-# The last kind comes and goes while the machine runs (card_add, card_remove).
+# The last two kinds come and go while the machine runs (card_add, card_remove).
 
 alloc CARD_MOST         := 8
 
@@ -36,7 +37,7 @@ alloc CD_NAME           := 120             # (ent) the name that Linux has for i
 alloc CD_SIZE           := 128
 
 # A card that one of the drivers knows.
-alloc CT_ENT            := 0               # its row in the table of PCI devices, or UN_*
+alloc CT_ENT            := 0               # its row in the table of PCI devices, or UN_*, or a Tun
 alloc CT_DRIVER         := 8
 alloc CT_KEPT           := 16              # card_kept
 alloc CT_MSI            := 24              # msi_attach
@@ -45,7 +46,8 @@ alloc CT_FAILED         := 40              # it did not start
 alloc CT_SIZE           := 48
 
 alloc card_drivers      := 0               # rows of procs, up to one of zeros
-alloc card_usb          := 0               # and the row for adapters on USB
+alloc card_usb          := 0               # and the rows for adapters on USB
+alloc card_made         := 0               # and for programs
 alloc card_table        := 0
 alloc card_count        := 0
 alloc card_now          := -1              # which one is in use
@@ -53,7 +55,7 @@ alloc card_driver       := 0               # its driver, or 0
 
 # Find the cards. Returns how many there are.
 proc card_init() {
-    card_drivers := kcalloc(6 * CD_SIZE)
+    card_drivers := kcalloc(7 * CD_SIZE)
     card_table := kcalloc(CARD_MOST * CT_SIZE)
     if card_drivers == 0 or card_table == 0 {
         return 0
@@ -64,6 +66,8 @@ proc card_init() {
     vn_driver(card_drivers + 3 * CD_SIZE)
     card_usb := card_drivers + 5 * CD_SIZE
     un_driver(card_usb)
+    card_made := card_usb + CD_SIZE
+    tc_driver(card_made)
     alloc i := 0
     loop i < pci_dev_count and card_count < CARD_MOST {
         alloc ent := pci_entry_ptr(i)
@@ -82,28 +86,29 @@ proc card_init() {
     # Those that the USB task has found by now.
     alloc un := un_first
     loop un != 0 {
-        card_add(un)
+        card_add(un, card_usb)
         un := __peek64(un + UN_NEXT)
     }
     return card_count
 }
 
-# An adapter was plugged in. Under the lock of the network, as is the next one.
-proc card_add(un) {
-    if card_usb == 0 or card_count == CARD_MOST {
+# An adapter was plugged in, or a program is one. Under the lock of the network, as is the
+# next one.
+proc card_add(ent, driver) {
+    if driver == 0 or card_count == CARD_MOST {
         return 0                            # card_init will ask for it, or there are too many
     }
     alloc row := card_row(card_count)
     __memset(row, 0, CT_SIZE)
-    __poke64(row + CT_ENT, un)
-    __poke64(row + CT_DRIVER, card_usb)
+    __poke64(row + CT_ENT, ent)
+    __poke64(row + CT_DRIVER, driver)
     card_count += 1
     return 1
 }
 
 # It was pulled out. If it was in use, none is now, and sys/netd takes the next.
-proc card_remove(un) {
-    alloc row := card_of(un)
+proc card_remove(ent) {
+    alloc row := card_of(ent)
     if row == 0 {
         return 0
     }
@@ -138,7 +143,7 @@ proc card_start(n, mac) {
     card_hears := CARD_HEARS_US
     alloc row := card_row(n)
     alloc d := __peek64(row + CT_DRIVER)
-    if d != card_usb {
+    if card_is_pci(d) {
         card_power(__peek64(row + CT_ENT))
     }
     if __icall2(__peek64(d + CD_START), __peek64(row + CT_ENT), mac) == 0 {
@@ -148,6 +153,10 @@ proc card_start(n, mac) {
     card_now := n
     card_driver := d
     return 1
+}
+
+proc card_is_pci(d) {
+    return d != 0 and d != card_usb and d != card_made
 }
 
 # A system that ran before may have put it to sleep, and a restart does not have to wake
@@ -174,17 +183,38 @@ proc card_stop() {
     return 1
 }
 
-# The card after card n that is not known to be broken. It can be the same one.
+# The card after card n that is not known to be broken. It can be the same one. One that a
+# program is says when somebody is at the other end, so nobody has to try it, and when it
+# does say so, it is the next.
 proc card_after(n) {
+    alloc made := 0
+    loop made < card_count {
+        if made != n and card_made_works(made) { return made }
+        made += 1
+    }
     alloc tries := 0
     loop tries < card_count {
         n := __umod(n + 1, card_count)
-        if __peek64(card_row(n) + CT_FAILED) == 0 {
+        if __peek64(card_row(n) + CT_FAILED) == 0 and __peek64(card_row(n) + CT_DRIVER) != card_made {
             return n
         }
         tries += 1
     }
     return -1
+}
+
+proc card_made_works(n) {
+    return __peek64(card_row(n) + CT_DRIVER) == card_made and tc_works(__peek64(card_row(n) + CT_ENT))
+}
+
+# Whether one is there that a program is, and that has somebody at the other end now.
+proc card_waits() {
+    alloc n := 0
+    loop n < card_count {
+        if n != card_now and card_made_works(n) { return 1 }
+        n += 1
+    }
+    return 0
 }
 
 # === For the Drivers ========================================================
@@ -241,13 +271,17 @@ proc card_on_message(arg) {
 
 alloc CARD_BY_MESSAGE   := -1
 alloc CARD_BY_USB       := -2
+alloc CARD_BY_PROGRAM   := -3
 
-# Ask for interrupts. Returns the line, one of these two, or 0 when somebody has to look
+# Ask for interrupts. Returns the line, one of these three, or 0 when somebody has to look
 # for frames instead.
 proc card_irq_on() {
     alloc row := card_row(card_now)
     if card_driver == card_usb {
         return CARD_BY_USB
+    }
+    if card_driver == card_made {
+        return CARD_BY_PROGRAM
     }
     alloc how := CARD_BY_MESSAGE
     if __peek64(row + CT_MSI) == 0 {

@@ -636,6 +636,7 @@ in `/proc/net/snmp`, `usettings.omg` for the settings in `/proc/sys/net`,
 `uraw.omg` for raw sockets, `ustamps.omg` for time stamps in TCP, `uports.omg` for who may have which port, `uways.omg` for how TCP finds its speed (cubic, reno, bbr), `uframes.omg` for those that see whole frames
 (`AF_PACKET`)
 `ucard.omg` for what ethtool and `/sys/class/net` say, `utun.omg` for `/dev/net/tun`,
+`uoutside.omg` for a program that is the computer's connection (there Linux has nothing to say),
 `uchange.omg` for changing cards, addresses, routes, rules and neighbours and for hearing
 of it, and `uscope.omg` for addresses that every line has (`fe80::`); what Linux 6.8
 says to them is in the `.expected` files. `uhear.omg` and `peer_hear.omg` look whether a
