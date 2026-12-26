@@ -6,6 +6,9 @@ larger changes are listed; the pull requests have the rest.
 
 ## Unreleased
 
+- OMG OS: the computer goes to sleep also when a program has an alarm that
+  rings all the time. Before, that could be refused after five seconds.
+
 ## 0.2.0 (2026-12-26)
 
 The first version of OMG that is published: a small language made for fun

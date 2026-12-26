@@ -76,7 +76,6 @@ New decisions: 44.
 | ---- | ---- | ----- | ------------------------- |
 | K51 | M | open | **Load, beside Linux.** stress-ng, fio and pgbench on OMG OS and on Linux in the same machine. The lists and runners are described in [kernel](docs/handoff/kernel.md); no run was made |
 | K52 | M | open | **Calls that Linux has and OMG OS not**: about 25 small ones ([list](docs/handoff/kernel.md)), extended attributes, `io_uring`, landlock, futexes with priority inheritance, seccomp filters that ask another program, times of reading |
-| K53 | S | open | **A ready program without a processor.** About one rest in 10,000 during random system calls is refused after five seconds, because a program that is ready gets no processor all that time ([kernel](docs/handoff/kernel.md#known-faults-and-differences)). Done when 100,000 of them go through |
 | K48 | M | open | **Deep idle states, the processor's frequency, keys for the brightness**, so that a notebook lasts longer. Only worth it with a real one |
 | K40 | L | reading is finished | **Disks of other systems**: writing to them, unlocking BitLocker with the chip in the computer, btrfs over several disks, XFS, APFS |
 | K30 | S | open | **The screen at its own size, also from a BIOS.** Started from UEFI, OMG OS has the size that the screen says it has. Started from a BIOS it has 1024x768: there the size has to come from EDID through VBE |
