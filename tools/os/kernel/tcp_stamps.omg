@@ -1,0 +1,225 @@
+# tools/os/kernel/tcp_stamps.omg
+#
+# Time stamps in the segments of TCP (raw-mode x86-64; RFC 7323).
+#
+# When both sides want it, each segment says when it went out, on a clock of whoever sends
+# it, and brings back the last such number of the other side. Three things come of that:
+#
+# - A segment that was lost somewhere for a long time shows its age. Numbers of bytes begin
+#   again after 4 GiB, which a fast line needs seconds for, and an old segment could be
+#   taken for a new one. It is thrown away here.
+# - Whoever sends a segment for the second time does not know which one the answer is for,
+#   and learns nothing about how long an answer takes. The stamp says it.
+# - And if the answer is for the first one, nothing was lost: it was only late. Then the
+#   line can go on as fast as before (tcp_was_late; RFC 3522).
+#
+# Our clock counts milliseconds. For each connection it seems to have begun at another time,
+# which only we know, or else anybody could see how long this machine is running, or guess
+# from cookies who is talking to whom. When the same two ports of the same two machines have
+# another connection, it goes on: whoever still waits for stragglers of the old one knows
+# then that a call is new.
+
+alloc STAMP_FIRST       := 0x0101080A      # nothing, nothing, a stamp of 10 bytes
+alloc STAMP_SACK_FIRST  := 0x0402080A      # in a call, instead of nothing: may be told what arrived
+alloc STAMP_LEN         := 12
+alloc STAMP_OLD_DAYS    := 24              # after so many days of silence nobody knows any more
+alloc STAMP_AGE_MOST    := 120_000         # an answer never takes so many milliseconds
+
+# What an opening segment can offer.
+alloc OFFER_SCALE       := 1
+alloc OFFER_SACK        := 2
+alloc OFFER_STAMPS      := 4
+
+alloc stamp_said        := 0               # our clock in the segment that went out last
+
+# The clock of tcp_us.
+proc tcp_ms() {
+    return __udiv(__rdtsc(), tsc_per_us * 1000)
+}
+
+# How far the clock that the other side sees is ahead of that one: the upper half of
+# tcp_place, unless root does not mind who sees it.
+proc stamp_base(place) {
+    return setting(Setting.stamps) == 1 ? __lsr(place, 32) : 0
+}
+
+# How long the header of a segment is that has nothing special in it.
+proc tcp_head(sk) {
+    return tk(sk, TK_STAMPS) != 0 ? TCP_HDR + STAMP_LEN : TCP_HDR
+}
+
+# Write a stamp for a segment of this connection. Returns its length.
+proc stamp_put(sk, p, first) {
+    stamp_said := tcp_ms()
+    put_be32(p, first)
+    put_be32(p + 4, stamp_said + tk(sk, TK_STAMP_BASE))
+    put_be32(p + 8, tk(sk, TK_STAMP))
+    return STAMP_LEN
+}
+
+# === Opening Segments =======================================================
+
+# Write what one offers: how long segments for us may be, and OFFER_*. In an answer the
+# latter are only there if the call had them. The order is that of Linux. Returns the length.
+proc tcp_offers(p, most, offers, stamp, echo) {
+    put_be32(p, 0x02040000 | most)
+    alloc at := p + 4
+    if (offers & OFFER_STAMPS) != 0 {
+        put_be32(at, (offers & OFFER_SACK) != 0 ? STAMP_SACK_FIRST : STAMP_FIRST)
+        put_be32(at + 4, stamp)
+        put_be32(at + 8, echo)
+        at += STAMP_LEN
+    } elif (offers & OFFER_SACK) != 0 {
+        put_be32(at, 0x01010402)
+        at += 4
+    }
+    if (offers & OFFER_SCALE) != 0 {
+        put_be32(at, 0x01030300 | TCP_RX_SCALE)
+        at += 4
+    }
+    return at - p
+}
+
+# The first window is for as many whole segments as fit.
+proc tcp_first_window(window, size) {
+    window := min2(window, 65535)
+    return window > size ? window - __umod(window, size) : window
+}
+
+# === What the Other Side Says ===============================================
+
+# How many milliseconds ago we sent the stamp that this segment brings back, or -1 when
+# there is none, or one that we have not sent yet.
+proc stamp_age(sk) {
+    if sg_stamped == 0 or sg_echo == 0 {
+        return -1
+    }
+    return max2(seq_diff(tcp_ms() + tk(sk, TK_STAMP_BASE), sg_echo), -1)
+}
+
+# The answer to our call has a stamp, but not one that we have sent since then: it is for a
+# call from before.
+proc stamp_is_strange(sk) {
+    if sg_stamped == 0 or sg_echo == 0 or setting(Setting.stamps) == 0 {
+        return 0
+    }
+    alloc age := stamp_age(sk)
+    return age < 0 or tcp_ms() - age < __udiv(tk(sk, TK_RTT_FROM), 1000)
+}
+
+# Whether what the other side has told is worth nothing, because it told nothing or was
+# silent for too long.
+proc stamp_is_over(sk) {
+    return tk(sk, TK_STAMP) == 0 or pit_ticks - tk(sk, TK_STAMP_AT) >= STAMP_OLD_DAYS * 86400 * pit_hz
+}
+
+# Whether the segment, which has `span` numbers, is older than one that is here already.
+# As on Linux one millisecond does not count. And an acknowledgement without data that says
+# nothing new may have been overtaken: that is no harm.
+proc stamp_is_old(sk, span) {
+    if tk(sk, TK_STAMPS) == 0 or sg_stamped == 0 {
+        return 0
+    }
+    alloc behind := seq_diff(tk(sk, TK_STAMP), sg_stamp)
+    if behind <= 1 or stamp_is_over(sk) {
+        return 0
+    }
+    if span == 0 and (sg_flags & TF_ACK) != 0 and sg_seq == tk(sk, TK_RCV_NXT) and sg_ack == tk(sk, TK_SND_UNA) {
+        alloc wnd := sg_window << tk(sk, TK_SND_SCALE)
+        alloc newer := seq_diff(sg_seq, tk(sk, TK_SND_WL1))
+        if newer < 0 or (newer == 0 and wnd != 0 and wnd <= tk(sk, TK_SND_WND)) {
+            return behind > __udiv(tk(sk, TK_RTO) * 1200, pit_hz)
+        }
+    }
+    return 1
+}
+
+# Keep the stamp of a good segment, to bring it back. When several get one answer it is
+# that of the first, so that the other side sees how long we waited; and one from behind a
+# gap has to wait for the gap.
+proc stamp_take(sk) {
+    if tk(sk, TK_STAMPS) == 0 or sg_stamped == 0 or seq_diff(sg_seq, tk(sk, TK_TOLD)) > 0 {
+        return 0
+    }
+    if seq_diff(sg_stamp, tk(sk, TK_STAMP)) >= 0 or stamp_is_over(sk) {
+        tk_set(sk, TK_STAMP, sg_stamp)
+        tk_set(sk, TK_STAMP_AT, pit_ticks)
+    }
+    return 0
+}
+
+# A call from where a connection has just ended is a new one if its stamp is newer than all
+# before. Without stamps the number of its first byte has to say it.
+proc stamp_calls_again(sk) {
+    alloc further := seq_diff(sg_seq, tk(sk, TK_RCV_NXT)) > 0
+    if tk(sk, TK_STAMPS) == 0 or sg_stamped == 0 or setting(Setting.stamps) == 0 or stamp_is_over(sk) {
+        return further
+    }
+    alloc newer := seq_diff(sg_stamp, tk(sk, TK_STAMP))
+    return newer > 0 or (newer == 0 and further)
+}
+
+# === What It Is Good For ====================================================
+
+# How long the answer took, when what it is for went out twice.
+proc stamp_rtt(sk) {
+    if tk(sk, TK_STAMPS) == 0 {
+        return 0
+    }
+    alloc age := stamp_age(sk)
+    if age < 0 or age >= STAMP_AGE_MOST {
+        return 0
+    }
+    return tcp_rtt_sample(sk, max2(age, 1) * 1000)
+}
+
+# Something has been sent once more.
+proc tcp_sent_again(sk) {
+    if tk(sk, TK_AGAIN_AT) == 0 { tk_set(sk, TK_AGAIN_AT, stamp_said) }
+    return tk_set(sk, TK_UNDO_COUNT, tk(sk, TK_UNDO_COUNT) + 1)
+}
+
+# An acknowledgement of something new has come. When it is for a segment that went out
+# before we sent anything again, that one was not lost but late, and slowing down was wrong.
+proc tcp_was_late(sk) {
+    alloc mode := tk(sk, TK_MODE)
+    if mode == TM_OPEN or tk(sk, TK_UNDO) < 0 or tk(sk, TK_AGAIN_AT) == 0 or tk(sk, TK_STAMPS) == 0 {
+        return 0
+    }
+    alloc age := stamp_age(sk)
+    if age < 0 or tcp_ms() - age >= tk(sk, TK_AGAIN_AT) {
+        return 0
+    }
+    alloc whole := seq_diff(tk(sk, TK_SND_UNA), tk(sk, TK_RECOVER)) >= 0
+    if mode == TM_SLOW {
+        tcp_undo(sk, TcpCount.loss_undo)
+        return tcp_take_back(sk)
+    }
+    tk_set(sk, TK_REORDER, 1)
+    if whole == 0 and ti_again(sk) > 0 {
+        return 0                            # others may be lost all the same
+    }
+    return tcp_undo(sk, whole ? TcpCount.full_undo : TcpCount.partial_undo)
+}
+
+# We have started again from the oldest byte, but the rest is on its way too. Do as if it
+# had just gone out: if it does not arrive, that is found out as always.
+proc tcp_take_back(sk) {
+    alloc una := tk(sk, TK_SND_UNA)
+    alloc last := tk(sk, TK_SND_MAX)
+    alloc end := seq_add(una, tk(sk, TK_TX_LEN))
+    if seq_diff(end, last) > 0 { end := last }
+    loop 1 {
+        alloc nxt := tk(sk, TK_SND_NXT)
+        alloc n := min2(seq_diff(end, nxt), tk(sk, TK_MSS))
+        if n <= 0 {
+            return tk_set(sk, TK_SND_NXT, last)     # and the end of the stream
+        }
+        if seg_room(sk) == 0 {
+            return 0
+        }
+        seg_add(sk, nxt, n, SGF_AGAIN)
+        tk_set(sk, TK_SND_NXT, seq_add(nxt, n))
+    }
+    return 0
+}
