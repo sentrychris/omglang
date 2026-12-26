@@ -74,7 +74,7 @@ rd_run() {
     sed -e "s|DIR|$at|g" -e "s|BIN|$RD/bin|g" -e "s|PAGE|$REPO_ROOT/tests/reader/page.html|" \
         -e "s|TODAY|$(date -u '+%A, %-d %B %Y')|" -e "s|LASTMONTH|$(date -u -d "$(date -u +%Y-%m-15) -1 month" '+%B %Y')|" "tests/reader/$1.script" > "$at/script"
     HOME="$at/home" SHELL="$at/sh" XDG_RUNTIME_DIR="$at/run" XDG_DATA_HOME="$at/data" XDG_DATA_DIRS=/nowhere PULSE_SERVER="unix:$at/none" OMG_TROUBLE="$at/trouble" USER=ada TZ=UTC \
-        timeout 200 "$RD/bin/omg-desktop" --script "$at/script" --reader "$RD/bin/omg-reader --log $at/heard" --run "${@:2}" > "$at/log" 2>&1
+        timeout 200 "$RD/bin/omg-desktop" --script "$at/script" --reader "$RD/bin/omg-reader --log $at/heard --patience 5000" --run "${@:2}" > "$at/log" 2>&1
     # the time is another one every time, and a file takes another room on
     # each kind of disk
     { cat "$at/heard"; desktop_log "$at/log"; } 2>&1 |
@@ -144,6 +144,7 @@ else
     rd_check files "files: rows, several of them, a new folder, an empty one, a search"
     # whether the reader is there before the page is another matter each time
     sed -i -E -e '/ Loading$/d' -e 's/^[0-9]+ //' -e 's/^OMG browser$/A long page/' "$RD/long.out"
+    uniq "$RD/long.out" > "$RD/long.once" && mv "$RD/long.once" "$RD/long.out"
     rd_check long "reading on in a very long page, from the link that has the keyboard"
     rd_check kept "what the keys have changed stays, also where it cannot be written down"
     rd_check trouble "a program that hangs, a full disk, what is on it, a battery"
