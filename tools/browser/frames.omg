@@ -1,0 +1,634 @@
+;;;omg
+
+# tools/browser/frames.omg
+#
+# What happens once for each picture that the browser draws, sixty times a
+# second at most: the functions given to requestAnimationFrame() are called,
+# then those who watch the size of elements hear (ResizeObserver), then those
+# who watch which are in view (IntersectionObserver). A part of dom.omg, which
+# asks how long there is until then (wait) and has it done (run).
+#
+# Nothing of it happens as long as nobody asks for it: observers look again
+# when the page has been laid out anew or something has scrolled (D.state).
+# On a page whose layout takes long they look less often, so that this is
+# never most of the work.
+#
+# An observer is a dict:
+#   h, no         its object, and which of all it is
+#   callback      the function that hears
+#   targets       what it watches, each {id, box, last}: the number of the node,
+#                 which size matters, and what was said of it the last time
+#   records       what it has not heard yet
+#   sees          is it an IntersectionObserver? Then also
+#   root          the number of the element (or document) in which something is
+#                 in view, -1 for the window
+#   edge, inner   how much further than that, each [top, right, bottom, left]
+#                 of [number, is it a part of a hundred?]; inner is for what
+#                 scrolls in between
+#   levels        at which parts of an element it wants to hear
+#   pause, next   how long it wants to rest, and until when
+#   strict        does it want to know whether something is covered?
+# and an element that is watched has `seen_by`, a list of them.
+# Resize Observer and Intersection Observer, both of the W3C.
+
+import "js/core.omg" as c
+import "attrs.omg" as attrs
+import "css.omg" as css
+import "sums.omg" as sums
+import "rects.omg" as rects
+
+alloc X := c.exports()
+alloc H := X["H"]
+alloc arg := X["arg"]
+alloc get := X["get"]
+alloc to_bool := X["to_bool"]
+alloc to_num := X["to_num"]
+alloc to_str := X["to_str"]
+alloc throw_type := X["throw_type"]
+alloc U := none
+
+alloc STEP := 16.667           # from one picture to the next, in ms
+alloc D := {}                  # what dom.omg lends, see there
+alloc BEGUN := 0               # when the clock of the pictures started
+alloc ASKED := []              # for the next picture: [number, function]
+alloc GIVEN := 0               # numbers given to those
+alloc NOW := []                # those of the picture that is being made
+alloc WANTED := 0              # when the next picture is due, 0: nobody needs one
+alloc ALL := []                # the observers that watch something, the oldest first
+alloc HOW_MANY := 0            # observers made so far
+alloc NEW := false             # has something been said that asks for a look at all?
+alloc SEEN := ""               # how the page was when they last looked
+alloc LOOK := 0                # not before this will they look again
+alloc LATE := 0                # when one that rests wants to look, 0: none
+
+proc begin(lent) {
+    D := lent
+    BEGUN := time_ms()
+    ASKED := []
+    GIVEN := 0
+    NOW := []
+    WANTED := 0
+    ALL := []
+    HOW_MANY := 0
+    NEW := false
+    SEEN := ""
+    LOOK := 0
+    LATE := 0
+}
+
+proc max(a, b) { return a > b ? a : b }
+proc min(a, b) { return a < b ? a : b }
+
+# --- pictures -------------------------------------------------------------------------------
+
+proc n_request(this, args) {
+    attrs.need(args, 1, "requestAnimationFrame' on 'Window")
+    if not X["is_callable"](args[0]) {
+        throw_type("Failed to execute 'requestAnimationFrame' on 'Window': parameter 1 is not of type 'Function'.")
+    }
+    GIVEN += 1
+    append(ASKED, [GIVEN, args[0]])
+    return GIVEN * 1.0
+}
+
+proc n_cancel(this, args) {
+    attrs.need(args, 1, "cancelAnimationFrame' on 'Window")
+    alloc id := to_num(args[0])
+    for one in ASKED + NOW {
+        if one[0] == id {
+            one[1] := false
+        }
+    }
+    return U
+}
+
+# Is there anything for observers to look at?
+proc is_news(now) {
+    if length(ALL) == 0 {
+        return false
+    }
+    alloc state := D.state()
+    return NEW or state == false or state != SEEN or LATE > 0 and now >= LATE
+}
+
+# How many ms until there is something to do, -1 when nothing is in sight.
+proc wait() {
+    alloc now := time_ms()
+    alloc is_asked := false
+    for one in ASKED {
+        is_asked := is_asked or one[1] != false
+    }
+    if not is_asked and not is_news(now) {
+        WANTED := 0
+        return length(ALL) > 0 and LATE > 0 ? LATE - now : -1
+    }
+    if WANTED == 0 {
+        WANTED := BEGUN + ceil((int((now - BEGUN) / STEP) + 1) * STEP)
+    }
+    return max(0, (is_asked ? WANTED : max(WANTED, LOOK)) - now)
+}
+
+proc run() {
+    WANTED := 0
+    NOW := ASKED
+    ASKED := []
+    alloc at := D.now()
+    for one in NOW {
+        if one[1] != false {
+            D.guard(proc() { return X["call"](one[1], U, [at]) })
+        }
+    }
+    NOW := []
+    alloc now := time_ms()
+    if now >= LOOK and is_news(now) {
+        NEW := false
+        sizes()
+        sights(at)
+        alloc state := D.state()
+        SEEN := state == false ? "" : state
+        alloc took := time_ms() - now
+        LOOK := took > 30 ? now + 4 * took : 0
+    }
+}
+
+# --- making observers -----------------------------------------------------------------------
+
+proc made(name, args, more) {
+    if type_of(X["new_target"]()) == 0 {
+        throw_type(f"Failed to construct '{name}': Please use the 'new' operator, this DOM object constructor cannot be called as a function.")
+    }
+    if length(args) == 0 {
+        throw_type(f"Failed to construct '{name}': 1 argument required, but only 0 present.")
+    }
+    if not X["is_callable"](args[0]) {
+        throw_type(f"Failed to construct '{name}': parameter 1 is not of type 'Function'.")
+    }
+    alloc x := {callback: args[0], targets: [], records: [], sees: false, **more(args)}
+    alloc h := X["new_obj"](D.number, D.proto(name))
+    HOW_MANY += 1
+    x.h := h
+    x.no := HOW_MANY
+    H[h][3] := x
+    return h
+}
+
+proc n_sizes(this, args) {
+    return made("ResizeObserver", args, proc(args) { return {} })
+}
+
+proc n_sights(this, args) { return made("IntersectionObserver", args, wishes) }
+
+proc wishes(args) {
+    alloc said := arg(args, 1)
+    alloc fail := proc(why) { throw_type("Failed to construct 'IntersectionObserver': " + why) }
+    if not (X["is_obj"](said) or X["is_nullish"](said)) {
+        fail("The provided value is not of type 'IntersectionObserverInit'.")
+    }
+    alloc option := proc(name) { return X["is_obj"](said) ? get(said, name) : U }
+    alloc number := proc(name, v) {
+        alloc n := to_num(v)
+        if n != n or n - n != 0 {
+            fail(f"Failed to read the '{name}' property from 'IntersectionObserverInit': The provided double value is non-finite.")
+        }
+        return n * 1.0
+    }
+    alloc pause := type_of(option("delay")) == 0 ? 0.0 : number("delay", option("delay"))
+    alloc root := -1
+    if not X["is_nullish"](option("root")) {
+        alloc node := D.node_of(option("root"))
+        if node == false or node.t != 1 and node.t != 9 {
+            fail("Failed to read the 'root' property from 'IntersectionObserverInit': The provided value is not of type '(Document or Element)'.")
+        }
+        root := node.nid
+    }
+    alloc margin := proc(name) { return type_of(option(name)) == 0 ? "0px" : to_str(option(name)) }
+    alloc edge := margin("rootMargin")
+    alloc inner := margin("scrollMargin")
+    alloc given := option("threshold")
+    alloc levels := [0.0]
+    if X["is_obj"](given) and X["is_callable"](get(given, "@@iterator")) {
+        levels := [number("threshold", v) for v in X["iter_list"](given)]
+    } elif type_of(given) != 0 {
+        levels := [number("threshold", given)]
+    }
+    alloc strict := to_bool(option("trackVisibility"))
+    if strict and pause < 100.0 {
+        D.error("NotSupportedError", "Failed to construct 'IntersectionObserver': To enable the 'trackVisibility' option, you must also use a 'delay' option with a value of at least 100. Visibility is more expensive to compute than the basic intersection; enabling this option may negatively affect your page's performance. Please make sure you *really* need visibility tracking before enabling the 'trackVisibility' option.")
+    }
+    edge := read_edge("rootMargin", edge)
+    inner := read_edge("scrollMargin", inner)
+    for n in levels {
+        if n < 0.0 or n > 1.0 {
+            X["throw_range"]("Failed to construct 'IntersectionObserver': Threshold values must be numbers between 0 and 1")
+        }
+    }
+    if length(levels) == 0 {
+        levels := [0.0]
+    }
+    return {sees: true, root: root, edge: edge, inner: inner, levels: sorted(levels), pause: pause, next: 0, strict: strict}
+}
+
+proc sorted(list) {
+    for i in 1..length(list) {
+        alloc one := list[i]
+        alloc to := i
+        loop to > 0 and list[to - 1] > one {
+            list[to] := list[to - 1]
+            to -= 1
+        }
+        list[to] := one
+    }
+    return list
+}
+
+# "10px 5%" and the like, as [top, right, bottom, left].
+proc read_edge(name, text) {
+    alloc out := []
+    for part in css.tokenize_str(text) {
+        if part[0] == 6 {
+            continue
+        }
+        if length(out) == 4 {
+            D.error("SyntaxError", f"Failed to construct 'IntersectionObserver': Extra text found at the end of {name}.")
+        }
+        alloc long := part[0] == 2 and part[2] != "" ? sums.unit_len(part) : false
+        if part[0] == 2 and part[2] == "%" {
+            append(out, [part[1] * 1.0, true])
+        } elif long != false and long[0] == 0 {
+            append(out, [floor(max(min(long[1], 2147483647), -2147483648)) * 1.0, false])
+        } else {
+            D.error("SyntaxError", f"Failed to construct 'IntersectionObserver': {name} must be specified in absolute length units or percent.")
+        }
+    }
+    if length(out) == 0 {
+        out := [[0.0, false]]
+    }
+    alloc n := length(out)
+    return [out[0], out[n > 1 ? 1 : 0], out[n > 2 ? 2 : 0], out[n > 3 ? 3 : (n > 1 ? 1 : 0)]]
+}
+
+# How an edge is written for scripts.
+proc edge_text(edge) {
+    alloc out := ""
+    for i, [n, part] in edge {
+        out += (i > 0 ? " " : "") + to_str(n) + (part ? "%" : "px")
+    }
+    return out
+}
+
+# --- what scripts call ----------------------------------------------------------------------
+
+proc of(this, sees) {
+    if type_of(this) != 2 or this == 0 or H[this][0] != D.number or H[this][3].sees != sees {
+        throw_type("Illegal invocation")
+    }
+    return H[this][3]
+}
+
+proc name_of(sees) { return sees ? "IntersectionObserver" : "ResizeObserver" }
+
+proc element(args, what, sees) {
+    attrs.need(args, 1, f"{what}' on '{name_of(sees)}")
+    alloc node := D.node_of(args[0])
+    if node == false or node.t != 1 {
+        throw_type(f"Failed to execute '{what}' on '{name_of(sees)}': parameter 1 is not of type 'Element'.")
+    }
+    return node
+}
+
+proc observe(x, node, box) {
+    for t in x.targets {
+        if t.id == node.nid {
+            if t.box == box {
+                return U
+            }
+            forget_one(x, node.nid)
+            break
+        }
+    }
+    append(x.targets, {id: node.nid, box: box, last: false})
+    node.seen_by := (has_key(node, "seen_by") ? node.seen_by : []) + [x]
+    NEW := true
+    x.next := 0
+    if length(x.targets) == 1 {
+        # back to its place among the others
+        ALL := [one for one in ALL if one.no < x.no] + [x] + [one for one in ALL if one.no > x.no]
+    }
+    return U
+}
+
+# x does not watch this element any more.
+proc forget_one(x, id) {
+    x.targets := [t for t in x.targets if t.id != id]
+    alloc node := D.node(id)
+    if type_of(node) == 6 and has_key(node, "seen_by") {
+        alloc rest := [one for one in node.seen_by if one.no != x.no]
+        if length(rest) == 0 {
+            dict_delete(node, "seen_by")
+        } else {
+            node.seen_by := rest
+        }
+    }
+    if length(x.targets) == 0 {
+        ALL := [one for one in ALL if one.no != x.no]
+    }
+}
+
+# A node that no script can reach any more has been given up.
+proc forget(node) {
+    for x in has_key(node, "seen_by") ? [x for x in node.seen_by] : [] {
+        forget_one(x, node.nid)
+    }
+}
+
+proc n_observe_size(this, args) {
+    alloc x := of(this, false)
+    alloc node := element(args, "observe", false)
+    alloc said := arg(args, 1)
+    alloc fail := proc(why) { throw_type("Failed to execute 'observe' on 'ResizeObserver': " + why) }
+    if not (X["is_obj"](said) or X["is_nullish"](said)) {
+        fail("The provided value is not of type 'ResizeObserverOptions'.")
+    }
+    alloc box := X["is_obj"](said) ? get(said, "box") : U
+    box := type_of(box) == 0 ? "content-box" : to_str(box)
+    if not (box in ["content-box", "border-box", "device-pixel-content-box"]) {
+        fail(f"Failed to read the 'box' property from 'ResizeObserverOptions': The provided value '{box}' is not a valid enum value of type ResizeObserverBoxOptions.")
+    }
+    return observe(x, node, box)
+}
+
+proc n_observe_sight(this, args) {
+    alloc x := of(this, true)
+    return observe(x, element(args, "observe", true), "")
+}
+
+proc no_more(this, args, sees) {
+    alloc x := of(this, sees)
+    forget_one(x, element(args, "unobserve", sees).nid)
+    return U
+}
+
+proc n_unobserve_size(this, args) { return no_more(this, args, false) }
+proc n_unobserve_sight(this, args) { return no_more(this, args, true) }
+
+proc nothing_more(this, sees) {
+    alloc x := of(this, sees)
+    x.records := []
+    for t in x.targets {
+        forget_one(x, t.id)
+    }
+    return U
+}
+
+proc n_disconnect_size(this, args) { return nothing_more(this, false) }
+proc n_disconnect_sight(this, args) { return nothing_more(this, true) }
+
+proc n_take_records(this, args) {
+    alloc x := of(this, true)
+    alloc records := x.records
+    x.records := []
+    return X["new_array"](records)
+}
+
+alloc WISHES := {
+    root: proc(x) {
+        alloc node := x.root < 0 ? false : D.node(x.root)
+        return type_of(node) == 6 ? D.wrap(node) : 0
+    },
+    rootMargin: proc(x) { return edge_text(x.edge) },
+    scrollMargin: proc(x) { return edge_text(x.inner) },
+    thresholds: proc(x) { return X["new_array"]([n for n in x.levels]) },
+    delay: proc(x) { return x.pause },
+    trackVisibility: proc(x) { return x.strict }
+}
+
+proc wish(read) {
+    return proc(this, args) { return read(of(this, true)) }
+}
+
+# For the collector: what an observer holds, but for its root.
+proc gc_held(x) { return [x.callback, x.records] }
+proc gc_roots() { return [[one[1] for one in ASKED + NOW if one[1] != false], [x.h for x in ALL if length(x.records) > 0]] }
+
+# --- what they hear -------------------------------------------------------------------------
+
+# An entry is an object that holds a dict: `kind`, the name of its interface,
+# and what its properties say.
+alloc ENTRIES := {
+    IntersectionObserverEntry: {
+        time: proc(e) { return e.time },
+        rootBounds: proc(e) { return rects.shut(e.root) },
+        boundingClientRect: proc(e) { return rects.shut(e.whole) },
+        intersectionRect: proc(e) { return rects.shut(e.part) },
+        isIntersecting: proc(e) { return e.is_in },
+        isVisible: proc(e) { return false },
+        intersectionRatio: proc(e) { return e.ratio },
+        target: proc(e) { return e.target }
+    },
+    ResizeObserverEntry: {
+        target: proc(e) { return e.target },
+        contentRect: proc(e) { return e.rect },
+        contentBoxSize: proc(e) { return e.content },
+        borderBoxSize: proc(e) { return e.border },
+        devicePixelContentBoxSize: proc(e) { return e.pixels }
+    },
+    ResizeObserverSize: {
+        inlineSize: proc(e) { return e.across },
+        blockSize: proc(e) { return e.down }
+    }
+}
+
+proc field(kind, read) {
+    return proc(this, args) {
+        if type_of(this) != 2 or this == 0 or H[this][0] != D.plain or type_of(H[this][3]) != 6 or H[this][3].kind != kind {
+            throw_type("Illegal invocation")
+        }
+        return read(H[this][3])
+    }
+}
+
+proc entry(kind, holds) {
+    alloc h := X["new_obj"](D.plain, D.proto(kind))
+    H[h][3] := {kind: kind, **holds}
+    return h
+}
+
+# --- sizes ----------------------------------------------------------------------------------
+
+proc size_list(across, down) {
+    return X["new_array"]([entry("ResizeObserverSize", {across: across * 1.0, down: down * 1.0})])
+}
+
+# How many elements an element stands in.
+proc depth_of(node) {
+    alloc n := 0
+    alloc up := D.parent(node)
+    loop up != false {
+        n += 1
+        up := D.parent(up)
+    }
+    return n
+}
+
+# Everybody whose elements have another size than the last time hears of it.
+# What they do then may change sizes again: only those of elements further
+# inside are told at once, so that this comes to an end; the rest waits for
+# the next picture.
+proc sizes() {
+    alloc depth := -1
+    loop true {
+        alloc told := []
+        alloc waits := false
+        alloc least := 1_000_000_000
+        for x in ALL {
+            if x.sees {
+                continue
+            }
+            alloc list := []
+            for t in x.targets {
+                alloc node := D.node(t.id)
+                alloc [left, top, w, h, all_w, all_h] := D.sizes(node)
+                alloc size := [w, h]
+                if t.box == "border-box" {
+                    size := [all_w, all_h]
+                } elif t.box != "content-box" {
+                    size := [round(w), round(h)]
+                }
+                if t.last == size {
+                    continue
+                }
+                alloc deep := depth_of(node)
+                if deep <= depth {
+                    waits := true
+                    continue
+                }
+                least := min(least, deep)
+                append(list, [t, size, {
+                    target: D.wrap(node), rect: rects.shut([left, top, w, h]), content: size_list(w, h), border: size_list(all_w, all_h),
+                    pixels: size_list(round(w), round(h))
+                }])
+            }
+            if length(list) > 0 {
+                append(told, [x, list])
+            }
+        }
+        if length(told) == 0 {
+            if waits {
+                NEW := true
+                D.tell("ResizeObserver loop completed with undelivered notifications.")
+            }
+            return none
+        }
+        depth := least
+        for [x, list] in told {
+            for [t, size, holds] in list {
+                t.last := size
+            }
+            D.guard(proc() { return X["call"](x.callback, x.h, [X["new_array"]([entry("ResizeObserverEntry", one[2]) for one in list]), x.h]) })
+        }
+    }
+}
+
+proc round(n) { return floor(n + 0.5) }
+
+# --- what is in view ------------------------------------------------------------------------
+
+# Boxes here are [x0, y0, x1, y1] on the page. What two have in common, which
+# may be a line or a point; false when they do not even touch.
+proc common(a, b) {
+    alloc out := [max(a[0], b[0]), max(a[1], b[1]), min(a[2], b[2]), min(a[3], b[3])]
+    return out[0] > out[2] or out[1] > out[3] ? false : out
+}
+
+proc wider(box, edge) {
+    alloc w := box[2] - box[0]
+    alloc h := box[3] - box[1]
+    alloc by := [edge[i][1] ? int(edge[i][0] * (i & 1 == 0 ? h : w) / 100) : edge[i][0] for i in 0..4]
+    alloc x := box[0] - by[3]
+    alloc y := box[1] - by[0]
+    return [x, y, max(box[2] + by[1], x), max(box[3] + by[2], y)]
+}
+
+proc area(box) { return (box[2] - box[0]) * (box[3] - box[1]) }
+
+# Is it the window in which something has to be in view?
+proc is_window(x) { return x.root < 0 or D.node(x.root).t == 9 }
+
+# The box that counts as the view of an observer; false when it has none.
+proc view_of(x) {
+    alloc v := D.view()
+    if is_window(x) {
+        return wider([v[2], v[3], v[2] + v[0], v[3] + v[1]], x.edge)
+    }
+    return D.frame(D.node(x.root), proc(box) { return wider(box, x.edge) })
+}
+
+# What of an element is in view: [all of it, the part, the view], each a box,
+# and the part false when there is none; or false when the element is nowhere.
+proc look_at(x, node, view) {
+    alloc whole := D.whole(node)
+    if whole == false or view == false {
+        return false
+    }
+    alloc part := whole
+    alloc met := is_window(x)
+    for up in D.holders(node) {
+        if up.nid == x.root {
+            met := true
+            break
+        }
+        alloc cut := D.cuts(up, proc(box) { return wider(box, x.inner) })
+        part := part == false or cut == false ? part : common(part, cut)
+    }
+    if not met {
+        return false
+    }
+    return [whole, part == false ? false : common(part, is_window(x) or D.scrolls(D.node(x.root)) ? wider(view, x.inner) : view), view]
+}
+
+proc sights(at) {
+    LATE := 0
+    alloc v := D.view()
+    alloc now := time_ms()
+    for x in ALL {
+        if not x.sees {
+            continue
+        }
+        if x.next > now {
+            LATE := LATE == 0 ? x.next : min(LATE, x.next)
+            continue
+        }
+        x.next := x.pause > 0 ? now + int(min(x.pause, 1e9)) : 0
+        alloc view := view_of(x)
+        for t in x.targets {
+            alloc node := D.node(t.id)
+            alloc seen := look_at(x, node, view)
+            alloc part := seen == false ? false : seen[1]
+            # (a line that is turned has an area as it is seen, and none itself)
+            alloc all := seen == false or D.is_flat(node) ? 0 : area(seen[0])
+            alloc ratio := part == false ? 0.0 : (all > 0 ? min(area(part) * 1.0 / all, 1.0) : 1.0)
+            alloc level := part == false ? 0 : length([n for n in x.levels if n <= ratio])
+            if t.last == [level] {
+                continue
+            }
+            t.last := [level]
+            alloc place := proc(box) { return box == false ? [0, 0, 0, 0] : [box[0] - v[2], box[1] - v[3], box[2] - box[0], box[3] - box[1]] }
+            append(x.records, entry("IntersectionObserverEntry", {
+                time: at, target: D.wrap(node), is_in: level > 0, ratio: ratio, whole: place(seen == false ? false : seen[0]), part: place(part),
+                root: place(seen == false ? false : seen[2])
+            }))
+            if length(x.records) == 1 {
+                D.later(x)
+            }
+        }
+    }
+}
+
+# One of them hears of what it was to hear.
+proc hear(x) {
+    alloc records := x.records
+    x.records := []
+    if length(records) > 0 {
+        D.guard(proc() { return X["call"](x.callback, x.h, [X["new_array"](records), x.h]) })
+    }
+}
