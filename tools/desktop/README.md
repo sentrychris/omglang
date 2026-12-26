@@ -230,6 +230,11 @@ out, both end.
   that plays; the wheel over it changes the first by 5 %. With several
   sound cards it also says on which to play. It is not there on a
   computer without a sound card.
+- **Wireless networks** are in the bar while a [service](../wifi/README.md)
+  has an adapter for them. The icon shows how strong the network is that
+  the computer is in. A click lists what is there; one with a password
+  asks for it below the list, and a click on one that was used before
+  joins it. A message says when a password that was right is not any more.
 - **The battery** is in the bar of a computer that has one, with how full
   it is; a click says for how long that lasts. It comes from the files
   that Linux has for it (`/sys/class/power_supply`).
@@ -369,14 +374,15 @@ lists and menus.
 | `shell/pictures.omg` | Their pictures |
 | `shell/silent.omg`, `disk.omg`, `battery.omg` | What to do about programs that do not answer, a full disk, an empty battery |
 | `shell/capture.omg` | Pictures of the screen, with the key Print |
-| `shell/bar.omg`, `volume.omg`, `calendar.omg`, `launcher.omg`, `background.omg`, `messages.omg` | What there is to see |
+| `shell/bar.omg`, `volume.omg`, `wireless.omg`, `calendar.omg`, `launcher.omg`, `background.omg`, `messages.omg` | What there is to see |
 
 - The shell can crash without harm: the server starts it again, and it
   finds the windows in the server's lists.
 - With `--outline FILE` it writes down what a screen reader would say
   about its windows, whenever that changes. The tests wait for that
   instead of comparing pictures. With `OMG_TROUBLE=FOLDER` it looks there
-  for how full the disk and the battery are, and not at the computer
+  for how full the disk and the battery are and for the networks, and
+  not at the computer
   (`tests/desktop-shell/do.sh` writes the files).
 - On Linux, at 1024 x 768 with nothing to do, it used less than a
   hundredth of a second of processor time in ten seconds, the server

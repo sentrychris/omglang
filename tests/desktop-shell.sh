@@ -14,6 +14,8 @@
 #             and the window to change them with (tools/apps/settings)
 #   volume    the loudspeaker in the bar and the page of the settings, with
 #             the sound server tools/desktop/sound; a second sound card, and none
+#   wireless  the networks in the bar, with the service tools/wifi and access
+#             points that do not exist
 #   songs     the keys for music are told to the program for them
 #   keyboards two alphabets on one, and digits that need Shift
 #   crash     the shell is killed and comes back
@@ -68,12 +70,18 @@ ds_run() {
         sound=$!
         echo "$sound" > "$at/pulse.pid"
     fi
-    # the disk and the battery of this machine are none of our business
-    mkdir "$at/trouble"
+    # the disk, the battery and the networks of this machine are none of our business
+    mkdir -p "$at/trouble/run"
+    local air=""
+    if [ "$1" = wireless ]; then
+        bash "$DS/bin/do.sh" "$at" air Home Cafe
+        "$DS/bin/air" "$at/trouble" > "$at/air" 2>&1 &
+        air=$!
+    fi
     OMG_TROUBLE="$at/trouble" PULSE_SERVER="unix:$at/pulse" HOME="$at/home" XDG_RUNTIME_DIR="$at/run" XDG_DATA_HOME="$at/data" XDG_DATA_DIRS=/nowhere USER=ada TZ=UTC \
         "$DS/bin/omg-desktop" --script "$at/script" --session "$at/session" >> "$at/log" 2>&1
     echo "ended with $?" >> "$at/log"
-    [ -z "$sound" ] || kill "$sound" 2> /dev/null
+    [ -z "$sound$air" ] || kill $sound $air 2> /dev/null
     # the time is another one every time, and the shell can end after the server
     sed -E -e '/^DISPLAY=/d; /the window server is gone$/d; s/^omg-shell: the window server is gone//' -e "s|$at|DIR|g" -e 's/button "[0-9]{1,2}:[0-9]{2}( [AP]M)?"/button "TIME\1"/; s/Screenshot [-0-9]{10} [.0-9]{8}( \([0-9]\))?/Screenshot NOW/' "$at/log" > "$DS/$1.out"
 }
@@ -112,6 +120,7 @@ else
         ds_build soundd tools/desktop/sound/soundd.omg &
         ds_build tone tests/desktop-shell/tone.omg &
         ds_build shots tests/desktop-shell/shots.omg &
+        ds_build air tests/wifi/serving.omg &
         wait)"
 
     # one program under three names, since a window says whose it is
@@ -127,7 +136,7 @@ else
     assert_eq "every program has an entry and a picture" "all of them" \
         "$("$OMG_NATIVE" tests/desktop-shell/entries.omg "$DS/icons" 2>&1)"
 
-    for name in launcher bar messages settings follow volume songs keyboards crash leave silent trouble print memory; do ds_run $name & done
+    for name in launcher bar messages settings follow volume wireless songs keyboards crash leave silent trouble print memory; do ds_run $name & done
     wait
     ds_check launcher "the launcher finds programs and starts them"
     ds_check bar "the bar shows windows, and its menus and the logo key work"
@@ -137,6 +146,7 @@ else
     ds_check settings "settings change while it runs"
     ds_check follow "frames, keyboard and pointer follow them too"
     ds_check volume "the volume, for everything and for one program"
+    ds_check wireless "wireless networks, from no adapter to one that is pulled out"
     ds_check songs "the keys for music"
     ds_check keyboards "the bar says which alphabet is on, and numbers are keys"
     ds_check crash "the shell comes back after a crash and knows the windows"
