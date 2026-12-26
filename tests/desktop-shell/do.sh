@@ -81,6 +81,12 @@ p = "paint"' ;;
         mv "$DIR/home/Pictures" "$DIR/before"
         : > "$DIR/home/Pictures"
         echo yes > "$DIR/gone" ;;
+    # a program for the keys for music: it writes down what it is told
+    player)
+        printf '#!/bin/sh\necho "$@" >> "%s/songs"\n' "$DIR" > "$DIR/player"
+        chmod +x "$DIR/player"
+        printf '[Desktop Entry]\nType=Application\nName=Songs\nExec=%s/player %%F\nX-OMG-MusicKeys=true\n' "$DIR" > "$DIR/data/applications/songs.desktop"
+        echo installed > "$DIR/songs" ;;
     tone) echo $$ > "$DIR/tone.pid"; exec "$BIN/tone" 60 ;;
     quiet) kill "$(cat "$DIR/tone.pid")" ;;
     silence) kill "$(cat "$DIR/pulse.pid")" ;;

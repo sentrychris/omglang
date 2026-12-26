@@ -1,0 +1,1137 @@
+;;;omg
+
+# tools/apps/music/pages.omg
+#
+# What the window of the music player shows and does, apart from
+# music.omg so that tests/music/music_test.omg can drive it with no window
+# on a screen:
+#
+#     alloc m := pages.Music(win, {link: player.Link(place, helper), helper: helper, home: "/home/ada"})
+#     win.show(m.root)
+#     m.open(["/home/ada/a.mp3"])
+#
+# Everything about sound is said to player.omg, and what is shown of it is
+# what that one answers. So several windows, and commands in a terminal,
+# always agree.
+
+import "../../audio/audio.omg" as audio
+import "../../desktop/notify.omg" as notify
+import "../../ui/core.omg" as core
+import "../../ui/theme.omg" as theme
+import "../../ui/ui.omg" as ui
+import "../files/sys.omg" as sys
+import "covers.omg" as covers
+import "engine.omg" as engine
+import "library.omg" as library
+import "lists.omg" as lists
+import "player.omg" as player
+import "scan.omg" as scan
+import "signs.omg" as signs
+import "widgets.omg" as widgets
+
+alloc NAME := "Music"
+alloc OWN := "Playlists"               # the folder for lists that are made here, in the first folder with music
+alloc SMALL := 44                      # pictures: at the bottom, and
+alloc LARGE := 236                     # at the side
+alloc AGAIN := 300000                  # ms until the folders are looked through once more
+alloc SAID := 8000                     # ms that a message stays
+alloc UNKNOWN := 500                   # songs that are read at once because the list has them
+
+# The places at the left: kind, name, sign.
+alloc PLACES := [["albums", "Albums", "album"], ["artists", "Artists", "user"], ["songs", "Songs", "note"], ["folders", "Folders", "folder"], ["recent", "Recently added", "recent"]]
+alloc REPEATS := [["no", "No"], ["all", "All songs"], ["one", "This song"]]
+alloc LEVELS := [["no", "As they are"], ["song", "Every song alike"], ["album", "Every album alike"]]
+
+proc counted(n, one, many) { return n == 1 ? f"1 {one}" : f"{grouped(n)} {many}" }
+# 12345 as "12,345".
+proc grouped(n) {
+    alloc s := f"{n}"
+    alloc out := ""
+    for i in 0..length(s) {
+        if i > 0 and (length(s) - i) % 3 == 0 { out := out + "," }
+        out := out + s[i]
+    }
+    return out
+}
+# How long a list of songs is: "48 minutes", "3 hours 5 minutes", "2 days 4 hours".
+proc long_text(seconds) {
+    alloc m := floor(seconds / 60 + 0.5)
+    if m < 60 { return counted(m, "minute", "minutes") }
+    alloc h := m // 60
+    if h < 48 { return counted(h, "hour", "hours") + (m % 60 == 0 ? "" : " " + counted(m % 60, "minute", "minutes")) }
+    return counted(h // 24, "day", "days") + (h % 24 == 0 ? "" : " " + counted(h % 24, "hour", "hours"))
+}
+proc joined(parts) { return list_join([p for p in parts if p != ""], " · ") }
+proc seconds_of(songs) {
+    alloc n := 0.0
+    for s in songs { n += s.seconds }
+    return n
+}
+
+class Music {
+    # o: {link, helper, home}. helper: how to start this program again, to
+    # read files; without one there are no covers and nothing is found.
+    proc init(win, o) {
+        self.win := win
+        self.link := o.link
+        self.link.window := true
+        self.helper := o.helper
+        self.home := o.home
+        self.lib := library.Library()
+        self.guests := {}              # songs that are in no folder of ours, by path
+        self.covers := covers.Covers(o.helper)
+        self.where := {kind: "albums", key: "", words: "", at: ""}
+        self.back := []                # where the user was before
+        self.sheets := []              # paths of the playlists
+        self.items := []               # what stands behind the rows of the table
+        self.scan := none
+        self.scan_next := 0
+        self.looks := []               # files that were given to us and are looked at: {scan, then}
+        self.asked := {}               # paths in the list that were looked at for it
+        self.seen_changes := -1        # of the list that is shown
+        self.seen_song := 0
+        self.seen_troubles := -1
+        self.dirty := false            # the songs have changed, and the page has not
+        self.said_until := 0
+        self.over := false
+        self.timer := 0
+        self.asks_file := ui.open_file
+        self.asks_folder := ui.choose_folder
+        self.keys := {}                # texts and what they are sorted by
+        alloc kept := player.load("window.json")
+        if type_of(kept) != type_of({}) { kept := {} }
+        self.folders := has_key(kept, "folders") and type_of(kept.folders) == 5 ? [f for f in kept.folders if type_of(f) == 4] : [sys.join(o.home, "Music")]
+        self.side_on := not (has_key(kept, "side") and kept.side == false)
+        self.stay := not (has_key(kept, "stay") and kept.stay == false)
+        self.told := has_key(kept, "told") and kept.told == true
+        self.make()
+        for p in PLACES { if has_key(kept, "place") and kept.place == p[0] { self.where.kind := p[0] } }
+        self.load_index()
+        self.show()
+        self.turn()
+    }
+    proc keep() {
+        alloc top := length(self.back) > 0 ? self.back[0] : self.where
+        return player.store("window.json", {folders: self.folders, side: self.side_on, stay: self.stay, told: self.told, place: top.kind})
+    }
+    proc index() {
+        alloc folder := player.state_folder()
+        return folder == "" ? "" : sys.join(folder, "songs.json")
+    }
+    # What was found the last time is there at once.
+    proc load_index() {
+        alloc kept := player.load("songs.json")
+        if type_of(kept) == type_of({}) and has_key(kept, "form") and kept.form == scan.FORM { self.lib.take(kept.songs, []) }
+        return none
+    }
+
+    # --- what is in the window ---
+
+    proc make() {
+        # at the left
+        self.places := ui.set(ui.List("Library", [{text: p[1], icon: p[2]} for p in PLACES], proc(l) { if l.at >= 0 { self.go(PLACES[l.at][0], "") } }), {rows_high: length(PLACES)})
+        self.own := ui.set(ui.List("Playlists", [], proc(l) { if l.at >= 0 { self.go("list", self.sheets[l.at]) } }), {grow: 1, empty: "None yet"})
+        self.own.on_open := proc(l) { if l.at >= 0 { self.play(lists.read(self.sheets[l.at]), -1) } }
+        self.own.menu := proc() { return self.own.at < 0 ? [ui.set(ui.item("New playlist...", "", proc() { self.new_list([]) }), {icon: "plus"})] : self.list_items(self.sheets[self.own.at]) }
+        self.own.takes := self.taker(proc(part) { return part >= 0 ? (self.is_ours(self.sheets[part]) ? f"Add to {name_of(self.sheets[part])}" : "") : "New playlist" }, proc(paths, part) { return part >= 0 ? self.add_to(self.sheets[part], paths) : self.new_list(paths) })
+        alloc plus := ui.set(ui.Button("", proc() { self.new_list([]) }), {icon: "plus", flat: true, tip: "New playlist"})
+        alloc left := ui.set(ui.Column([self.places, ui.set(ui.Row([ui.set(ui.Label("Playlists"), {color: "muted", grow: 1}), plus]), {gap: 4}), self.own]), {gap: 6, width: 170})
+
+        # over the songs
+        self.back_button := ui.set(ui.Button("", proc() { self.go_back() }), {icon: "back", flat: true, tip: "Back"})
+        self.title := ui.set(ui.Label(""), {kind: "title"})
+        self.note := ui.set(ui.Label(""), {color: "muted"})
+        self.play_all := ui.set(ui.Button("Play", proc() { self.play(self.paths_here(), -1) }), {icon: "play", primary: false})
+        self.search := ui.set(ui.Field("Search", "", proc(f) { self.look_for(f.text()) }), {icon: "search", hint: "Search", width: 210})
+        self.search.on_enter := proc(f) { return self.none_here.shown ? none : self.win.set_focus(self.tiles.shown ? self.tiles : self.table) }
+        alloc head := ui.set(ui.Row([self.back_button, ui.set(ui.Column([self.title, self.note]), {gap: 1, grow: 1}), self.play_all, self.search]), {gap: 8})
+
+        # songs, albums, or why there are none
+        self.table := ui.set(widgets.Songs("Songs", [ui.column("Title", 0)], [], none), {grow: 1})
+        self.table.on_open := proc(t) { self.open_row(t.at) }
+        self.table.menu := proc() { return self.row_items() }
+        self.table.loads := proc(t, part) { return self.carried(self.paths_picked(), "table") }
+        self.table.takes := {
+            offer: proc(k, load, part, held) { return self.offer_here(load) },
+            take: proc(k, load, part, held) { return self.take_here(load, part) },
+            wait: none
+        }
+        self.table.on_delete := proc() { self.take_out() }
+        self.tiles := ui.set(widgets.Tiles("Albums", proc(i) { self.go("album", self.tiles.items[i].key) }), {grow: 1})
+        self.tiles.picture := proc(it) { return it.path == "" ? false : self.covers.get(it.path, theme.px(widgets.COVER)) }
+        self.tiles.about := proc(i) { return self.songs_items(self.tiles.items[i].songs, []) }
+        self.tiles.loads := proc(t, part) { return part < 0 ? none : self.carried([s.path for s in t.items[part].songs], "tiles") }
+        self.nothing := ui.set(ui.Label(""), {wrap: true, widest: 380, place: "center"})
+        self.choose := ui.Button("Choose a folder...", proc() { self.ask_folder() })
+        self.none_here := ui.set(ui.Column([ui.set(ui.Space(), {grow: 1}), self.nothing, ui.set(self.choose, {align: "center"}), ui.set(ui.Space(), {grow: 2})]), {gap: 14, grow: 1, shown: false})
+        alloc middle := ui.set(ui.Column([head, self.table, self.tiles, self.none_here]), {gap: 8, grow: 1})
+
+        # at the right
+        self.large := ui.set(widgets.Cover(LARGE), {align: "center"})
+        self.large_title := ui.set(ui.Label(""), {kind: "heading"})
+        self.large_note := ui.set(ui.Label(""), {color: "muted"})
+        self.next_says := ui.set(ui.Label("Next"), {color: "muted", grow: 1})
+        self.empty_it := ui.set(ui.Button("", proc() { self.tell({"do": "play", paths: [], at: 0}) }), {icon: "trash", flat: true, tip: "Empty the list", enabled: false})
+        self.queue := ui.set(widgets.Queue("Next songs", [], none), {grow: 1, empty: "Nothing to play"})
+        self.queue.on_open := proc(l) { self.tell({"do": "jump", id: self.link.list[l.at][0]}) }
+        self.queue.menu := proc() { return self.queue_items() }
+        self.queue.on_delete := proc() { self.drop_from_queue() }
+        self.queue.loads := proc(l, part) {
+            alloc load := self.carried([self.link.list[i][1] for i in l.picks()], "queue")
+            load.ids := [self.link.list[i][0] for i in l.picks()]
+            return load
+        }
+        self.queue.takes := {
+            offer: proc(k, load, part, held) { return self.can_take(load) ? (load.kind == "songs" and load.from == "queue" ? "Move here" : "Play here") : "" },
+            take: proc(k, load, part, held) { return self.take_queue(load, part) },
+            wait: none
+        }
+        self.side := ui.set(ui.Column([self.large, ui.set(ui.Column([self.large_title, self.large_note]), {gap: 1}), ui.set(ui.Row([self.next_says, self.empty_it]), {gap: 4}), self.queue]), {gap: 8, width: LARGE})
+
+        # at the bottom
+        self.says := ui.set(ui.Label(""), {grow: 1, role: "status"})
+        self.shut := ui.set(ui.Button("", proc() { self.say("") }), {icon: "close", flat: true, tip: "Close"})
+        self.panel := ui.set(ui.Box(ui.set(ui.Row([self.says, self.shut]), {gap: 8})), {pad: 4, fill: "hover", shown: false})
+        self.cover := widgets.Cover(SMALL)
+        self.now_title := ui.set(ui.Label(""), {kind: "strong"})
+        self.now_note := ui.set(ui.Label(""), {kind: "small", color: "muted"})
+        self.previous := ui.set(ui.Button("", proc() { self.tell({"do": "previous"}) }), {icon: "previous-song", flat: true, tip: "Previous song"})
+        self.pause := ui.set(ui.Button("", proc() { self.toggle() }), {icon: "play", icon_size: 20, flat: true, tip: "Play"})
+        self.next := ui.set(ui.Button("", proc() { self.tell({"do": "next"}) }), {icon: "next-song", flat: true, tip: "Next song"})
+        self.time := ui.set(ui.Label("0:00"), {kind: "small", color: "muted", place: "end", width: 40})
+        self.line := widgets.Timeline("Place in the song", proc(at) { self.tell({"do": "seek", to: at}) })
+        self.line.shows := proc(v) { return library.time_text(v) }
+        self.length := ui.set(ui.Label("0:00"), {kind: "small", color: "muted", width: 40})
+        self.shuffle := widgets.Toggle("shuffle", "Shuffle", proc() { self.tell({"do": "shuffle", on: not self.link.state.shuffled}) })
+        self.repeat := widgets.Toggle("repeat", "Repeat", proc() { self.turn_repeat() })
+        self.quiet := widgets.Toggle("sound", "Mute", proc() { self.mute() })
+        self.volume := ui.set(ui.Slider("Volume", 0, 100, 100, proc(v) { self.tell({"do": "volume", to: v}) }), {step: 1, width: 90})
+        self.volume.shows := proc(v) { return f"{v} %" }
+        self.loud := 100                   # what it was before it was muted
+        self.side_button := widgets.Toggle("list", "Next songs", proc() { self.show_side(not self.side_on) })
+        self.bottom := ui.set(ui.Box(ui.set(ui.Row([
+            self.cover, ui.set(ui.Column([self.now_title, self.now_note]), {gap: 1, width: 180}),
+            self.previous, self.pause, self.next, self.time, self.line, self.length,
+            self.shuffle, self.repeat, self.quiet, self.volume, self.side_button
+            ]), {gap: 6})), {pad: 6, fill: "head"})
+
+        self.bar := ui.MenuBar([
+            ["File", proc() {
+                return [
+                    ui.set(ui.item("Play a file...", "Ctrl+O", proc() { self.ask_file() }), {icon: "open"}),
+                    ui.item("Play a folder...", "Ctrl+Shift+O", proc() { self.ask_to_play() }),
+                    ui.line(),
+                    ui.item("Folders with music...", "", proc() { self.show_folders() }),
+                    ui.set(ui.item("Look for new songs", "F5", proc() { self.look_anew() }), {icon: "refresh", enabled: self.scan == none}),
+                    ui.set(ui.item("New playlist...", "Ctrl+N", proc() { self.new_list([]) }), {icon: "plus"}),
+                    ui.line(),
+                    ui.item("Close", "Ctrl+Q", proc() { self.win.quit() })
+                ]
+            }],
+            ["View", proc() {
+                return [
+                    *[ui.set(ui.item(p[1], f"Ctrl+{i + 1}", self.goer(p[0])), {icon: p[2]}) for i, p in PLACES],
+                    ui.line(),
+                    ui.set(ui.item("Back", "Alt+Left", proc() { self.go_back() }), {icon: "back", enabled: length(self.back) > 0}),
+                    ui.set(ui.item("Search", "Ctrl+F", proc() { self.win.set_focus(self.search) }), {icon: "search"}),
+                    ui.set(ui.tick("Next songs", self.side_on, proc(on) { self.show_side(on) }), {key: "Ctrl+L"})
+                ]
+            }],
+            ["Play", proc() {
+                alloc s := self.link.state
+                alloc some := s.count > 0
+                return [
+                    ui.set(ui.item(s.playing ? "Pause" : "Play", "Space", proc() { self.toggle() }), {icon: s.playing ? "pause" : "play", enabled: some}),
+                    ui.set(ui.item("Next song", "Ctrl+Right", proc() { self.tell({"do": "next"}) }), {icon: "next-song", enabled: some}),
+                    ui.set(ui.item("Previous song", "Ctrl+Left", proc() { self.tell({"do": "previous"}) }), {icon: "previous-song", enabled: some}),
+                    ui.set(ui.item("10 seconds on", "Shift+Right", proc() { self.skip(10) }), {enabled: some}),
+                    ui.set(ui.item("10 seconds back", "Shift+Left", proc() { self.skip(-10) }), {enabled: some}),
+                    ui.line(),
+                    ui.item("Louder", "Ctrl+Up", proc() { self.tell({"do": "louder", by: 5}) }),
+                    ui.item("Quieter", "Ctrl+Down", proc() { self.tell({"do": "louder", by: -5}) }),
+                    ui.more("Loudness", [self.level_item(l) for l in LEVELS]),
+                    ui.line(),
+                    ui.set(ui.item("Shuffle", "Ctrl+S", proc() { self.tell({"do": "shuffle", on: not s.shuffled}) }), {on: s.shuffled}),
+                    ui.more("Repeat", [self.repeat_item(r) for r in REPEATS]),
+                    ui.tick("Go on when the window is closed", self.stay, proc(on) {
+                        self.stay := on
+                        self.keep()
+                    })
+                ]
+            }]
+        ])
+        self.center := ui.set(ui.Row([left, middle, self.side]), {gap: 12, grow: 1, align: "fill"})
+        self.root := ui.set(ui.Column([self.bar, ui.set(ui.Box(self.center), {pad: 10, grow: 1}), self.panel, self.bottom]), {gap: 0})
+        self.win.shortcut("Escape", proc() { self.escape() })
+        self.win.shortcut("Backspace", proc() { self.go_back() })
+        self.win.on_resize := proc(w, h) { self.fit() }
+        self.win.on_close := proc() { self.leave() }
+        return self.fit()
+    }
+    proc goer(kind) { return proc() { self.go(kind, "") } }
+    proc level_item(l) { return ui.set(ui.item(l[1], "", proc() { self.tell({"do": "level", to: l[0]}) }), {on: self.link.state.level == l[0]}) }
+    proc repeat_item(r) { return ui.set(ui.item(r[1], "", proc() { self.tell({"do": "repeat", to: r[0]}) }), {on: self.link.state.repeat == r[0]}) }
+
+    # A narrow window has no room for everything.
+    proc fit() {
+        alloc w := self.win.w / theme.now.scale
+        self.side.show(self.side_on and w >= 760)
+        self.volume.show(w >= 640)
+        self.cover.show(w >= 560)
+        self.side_button.set(self.side_on, "list", "Next songs")
+        return none
+    }
+    proc show_side(on) {
+        self.side_on := on
+        self.fit()
+        self.keep()
+        return none
+    }
+
+    # --- time ---
+
+    # Hear what the player and the helpers have to say, again and again:
+    # often while something is going on.
+    proc turn() {
+        if self.over { return none }
+        if self.timer != 0 { self.win.cancel(self.timer) }
+        alloc now := self.win.now()
+        if self.link.step() { self.heard() }
+        if self.link.lost != "" { self.say(self.link.lost) }
+        if self.link.front {
+            self.link.front := false
+            self.win.to_front()
+        }
+        self.tell_time()
+        self.go_on_looking(now)
+        if self.covers.step() { self.new_pictures() }
+        self.wish()
+        if self.said_until != 0 and now > self.said_until { self.say("") }
+        alloc busy := self.link.state.playing or self.scan != none or length(self.looks) > 0 or length(self.covers.jobs) > 0
+        self.timer := self.win.after(busy ? 60 : 250, proc() { self.turn() })
+        return none
+    }
+    # The window has gone.
+    proc leave() {
+        if self.over { return none }
+        self.over := true
+        self.keep()
+        if self.scan != none { self.scan.stop() }
+        for l in self.looks { l.scan.stop() }
+        self.covers.stop()
+        if self.link.state.playing {
+            if not self.stay {
+                self.link.tell({"do": "pause"})
+                self.link.settle(1000)
+            } elif not self.told and self.link.e == none {
+                self.told := true
+                self.keep()
+                try { notify.send({title: "The music goes on", text: "Open Music again to stop it.", app: "music"}) } except e { }
+            }
+        }
+        return self.link.close()
+    }
+
+    proc tell(m) {
+        self.link.tell(m)
+        # what it answers should be seen soon
+        return self.turn()
+    }
+    proc say(text) {
+        self.says.set_text(text)
+        self.panel.show(text != "")
+        self.said_until := text == "" ? 0 : self.win.now() + SAID
+        return none
+    }
+
+    # --- what the player says ---
+
+    proc heard() {
+        alloc s := self.link.state
+        self.pause.icon := s.playing ? "pause" : "play"
+        self.pause.tip := s.playing ? "Pause" : "Play"
+        self.pause.damage()
+        for b in [self.pause, self.next, self.previous] { b.enable(s.count > 0) }
+        self.line.enable(s.count > 0)
+        self.shuffle.set(s.shuffled, "shuffle", "Shuffle")
+        self.repeat.set(s.repeat != "no", s.repeat == "one" ? "repeat-one" : "repeat", s.repeat == "one" ? "Repeats this song" : s.repeat == "all" ? "Repeats all songs" : "Repeat")
+        self.quiet.set(s.volume == 0, s.volume == 0 ? "sound-off" : "sound", s.volume == 0 ? "Sound on" : "Mute")
+        if s.volume > 0 { self.loud := s.volume }
+        self.volume.set_at(s.volume)
+        if self.seen_changes != s.changes or length(self.queue.items) != length(self.link.list) { self.fill_queue() }
+        self.mark_queue()
+        alloc song := self.current()
+        alloc title := song == none ? "" : library.title_of(song)
+        alloc note := song == none ? "" : joined([library.artist_of(song), song.album])
+        self.now_title.set_text(title)
+        self.now_note.set_text(song == none ? "" : library.artist_of(song))
+        self.large_title.set_text(title)
+        self.large_note.set_text(note)
+        self.win.set_title(song == none ? NAME : joined([title, library.artist_of(song)]))
+        self.length.set_text(library.time_text(self.seconds_now()))
+        if self.seen_song != s.id {
+            self.seen_song := s.id
+            self.table.damage()
+            self.new_pictures()
+        }
+        if s.troubles != self.seen_troubles {
+            if self.seen_troubles >= 0 and s.trouble != "" { self.say(s.trouble) }
+            self.seen_troubles := s.troubles
+        }
+        return self.tell_time()
+    }
+    proc seconds_now() {
+        alloc s := self.link.state
+        if has_key(s.song, "seconds") { return s.song.seconds }
+        alloc song := self.current()
+        return song == none ? 0.0 : song.seconds
+    }
+    proc tell_time() {
+        alloc p := self.link.position()
+        self.line.set_time(floor(p), floor(self.seconds_now()))
+        return self.time.set_text(library.time_text(self.line.holding ? self.line.at : p))
+    }
+    # The song that is heard, or would be: like those of the library.
+    proc current() {
+        alloc s := self.link.state
+        if s.path == "" { return none }
+        alloc song := self.known(s.path)
+        if song != none { return song }
+        song := stranger(s.path)
+        for k in ["title", "artist", "album", "seconds"] { if has_key(s.song, k) { song[k] := s.song[k] } }
+        return song
+    }
+    proc known(p) {
+        alloc s := self.lib.get(p)
+        return s != none ? s : has_key(self.guests, p) ? self.guests[p] : none
+    }
+
+    proc toggle() { return self.link.state.count > 0 ? self.tell({"do": "toggle"}) : self.play(self.paths_here(), -1) }
+    proc skip(by) { return self.tell({"do": "skip", by: by}) }
+    proc turn_repeat() {
+        alloc now := self.link.state.repeat
+        return self.tell({"do": "repeat", to: now == "no" ? "all" : now == "all" ? "one" : "no"})
+    }
+    proc mute() { return self.tell({"do": "volume", to: self.link.state.volume == 0 ? self.loud : 0}) }
+    # Play these. at: the one to begin with, -1 for the first, or any when
+    # they are shuffled.
+    proc play(paths, at) {
+        if length(paths) == 0 { return none }
+        return self.tell({"do": "play", paths: paths, at: at})
+    }
+    proc add(paths, to) { return length(paths) == 0 ? none : self.tell({"do": "add", paths: paths, to: to}) }
+
+    # --- the next songs ---
+
+    proc fill_queue() {
+        self.seen_changes := self.link.state.changes
+        alloc unknown := []
+        alloc items := []
+        for e in self.link.list {
+            alloc s := self.known(e[1])
+            if s == none and not has_key(self.asked, e[1]) and length(unknown) < UNKNOWN { append(unknown, e[1]) }
+            if s == none { s := stranger(e[1]) }
+            append(items, {text: library.title_of(s), icon: "blank", note: s.seconds > 0 ? library.time_text(s.seconds) : ""})
+        }
+        self.queue.set_items(items)
+        self.seen_at := -1
+        if length(unknown) > 0 and self.helper != none {
+            for p in unknown { self.asked[p] := true }
+            self.look_at(unknown, none)
+        }
+        return none
+    }
+    proc mark_queue() {
+        alloc at := self.link.state.at
+        if at == self.seen_at { return none }
+        alloc items := self.queue.items
+        if self.seen_at >= 0 and self.seen_at < length(items) { items[self.seen_at].icon := "blank" }
+        if at >= 0 and at < length(items) { items[at].icon := "sound" }
+        self.seen_at := at
+        self.queue.damage()
+        alloc left := length(items) - at - 1
+        self.next_says.set_text(length(items) == 0 ? "Next" : left == 0 ? "Last song" : counted(left, "more song", "more songs"))
+        self.empty_it.enable(length(items) > 0)
+        return at < 0 ? none : self.queue.show_row(at)
+    }
+    proc drop_from_queue() { return self.tell({"do": "remove", ids: [self.link.list[i][0] for i in self.queue.picks()]}) }
+    proc take_queue(load, part) {
+        if part < 0 { part := length(self.link.list) }
+        if load.kind == "songs" and load.from == "queue" { return self.tell({"do": "move", ids: load.ids, to: part}) }
+        return self.with_songs(load, proc(paths) { return self.add(paths, part >= length(self.link.list) ? engine.END : part) })
+    }
+    proc queue_items() {
+        alloc picks := self.queue.picks()
+        if length(picks) == 0 { return [] }
+        alloc paths := [self.link.list[i][1] for i in picks]
+        return [
+            ui.set(ui.item("Play", "Enter", proc() { self.tell({"do": "jump", id: self.link.list[picks[0]][0]}) }), {icon: "play"}),
+            ui.set(ui.item("Take out of the list", "Delete", proc() { self.drop_from_queue() }), {icon: "close"}),
+            ui.line(),
+            *self.common_items(paths)
+        ]
+    }
+
+    # --- pages ---
+
+    # Show another page. Those of the list at the left are where one begins;
+    # an album or an artist is opened from there, and Back leads out again.
+    proc go(kind, key) {
+        if kind == self.where.kind and key == self.where.key { return none }
+        alloc place := false
+        for p in PLACES { if p[0] == kind { place := true } }
+        self.where.at := self.table.shown ? f"{self.table.at}" : f"{self.tiles.at}"
+        self.where.top := self.table.shown ? self.table.top : self.tiles.top
+        if place or kind == "list" {
+            # what is looked for is looked for there as well
+            alloc words := place and self.is_place(self.where.kind) ? self.where.words : ""
+            self.back := []
+            self.where := {kind: kind, key: key, words: words, at: ""}
+        } else {
+            append(self.back, self.where)
+            self.where := {kind: kind, key: key, words: "", at: ""}
+        }
+        self.show()
+        self.keep()
+        return none
+    }
+    proc is_place(kind) {
+        for p in PLACES { if p[0] == kind { return true } }
+        return false
+    }
+    proc go_back() {
+        if length(self.back) == 0 { return none }
+        self.where := list_pop(self.back)
+        self.show()
+        # to where it was
+        if self.table.shown {
+            self.table.set_at(int(self.where.at))
+            self.table.roll_to(self.where.top)
+        } else {
+            self.tiles.set_at(int(self.where.at))
+            self.tiles.roll_to(self.where.top)
+        }
+        return none
+    }
+    proc escape() {
+        if self.search.text() != "" {
+            self.search.set_text("")
+            return self.look_for("")
+        }
+        return self.go_back()
+    }
+    proc look_for(words) {
+        if words == self.where.words { return none }
+        self.where.words := words
+        return self.show()
+    }
+
+    # Everything in the middle, from `where` and the library.
+    proc show() {
+        self.dirty := false
+        alloc w := self.where
+        if self.search.text() != w.words { self.search.set_text(w.words) }
+        self.back_button.show(length(self.back) > 0)
+        alloc at := -1
+        for i, p in PLACES { if p[0] == w.kind { at := i } }
+        self.places.set_at(at)
+        alloc sheet := -1
+        for i, p in self.sheets { if w.kind == "list" and p == w.key { sheet := i } }
+        self.own.set_at(sheet)
+        if w.kind == "albums" { return self.show_albums() }
+        if w.kind == "artists" { return self.show_artists() }
+        if w.kind == "folders" or w.kind == "folder" { return self.show_folder() }
+        if w.kind == "album" {
+            alloc a := self.lib.album(w.key)
+            if a == none { return self.gone() }
+            alloc songs := self.filtered(a.songs)
+            alloc by := a.several ? "Several artists" : a.artist
+            alloc with_artist := a.several
+            for s in a.songs { if s.artist != "" and lists.plain(s.artist) != lists.plain(a.artist) { with_artist := true } }
+            return self.show_songs(a.title, joined([by, a.year == 0 ? "" : f"{a.year}", counted(length(a.songs), "song", "songs"), long_text(a.seconds)]), songs, with_artist ? "number title artist time" : "number title time")
+        }
+        if w.kind == "artist" {
+            alloc a := self.lib.artist(w.key)
+            if a == none { return self.gone() }
+            return self.show_songs(a.title, joined([counted(a.albums, "album", "albums"), counted(length(a.songs), "song", "songs"), long_text(seconds_of(a.songs))]), self.filtered(a.songs), "title album year time")
+        }
+        if w.kind == "list" {
+            if not file_exists(w.key) { return self.gone() }
+            alloc songs := self.of_list(w.key)
+            return self.show_songs(name_of(w.key), joined([counted(length(songs), "song", "songs"), long_text(seconds_of(songs))]), self.filtered(songs), "title artist album time")
+        }
+        alloc songs := w.kind == "recent" ? self.filtered(self.lib.newest()) : self.lib.search(w.words)
+        return self.show_songs(w.kind == "recent" ? "Recently added" : "Songs", joined([counted(length(songs), "song", "songs"), long_text(seconds_of(songs))]), songs, "title artist album time")
+    }
+    # What was shown is not there any more.
+    proc gone() {
+        if length(self.back) > 0 { return self.go_back() }
+        self.where := {kind: "albums", key: "", words: "", at: ""}
+        return self.show()
+    }
+    proc filtered(songs) {
+        alloc want := library.words_of(self.where.words)
+        if length(want) == 0 { return songs }
+        return [s for s in songs if library.has_all(lists.plain(f"{library.title_of(s)} {s.artist} {s.album_artist} {s.album} {s.genre} {s.year}"), want)]
+    }
+    proc of_list(p) {
+        alloc out := []
+        alloc unknown := []
+        for q in lists.read(p) {
+            alloc s := self.known(q)
+            if s == none {
+                s := stranger(q)
+                if not has_key(self.asked, q) {
+                    self.asked[q] := true
+                    append(unknown, q)
+                }
+            }
+            append(out, s)
+        }
+        if length(unknown) > 0 and self.helper != none { self.look_at(unknown, none) }
+        return out
+    }
+
+    proc head(title, note) {
+        self.title.set_text(title)
+        self.note.set_text(note)
+        return none
+    }
+    # One of the three: the table, the albums, or a text when there is
+    # nothing.
+    proc reveal(which) {
+        self.table.show(which == "table")
+        self.tiles.show(which == "tiles")
+        self.none_here.show(which == "none")
+        self.play_all.enable(which != "none")
+        return none
+    }
+    proc show_nothing(title) {
+        self.head(title, "")
+        self.items := []
+        alloc none_at_all := length(self.lib.all()) == 0
+        if self.where.words != "" {
+            self.nothing.set_text(f"Nothing has \"{self.where.words}\" in it.")
+        } elif self.where.kind == "list" {
+            self.nothing.set_text("This playlist is empty. Songs can be dragged to it, or added with the right mouse button.")
+        } elif self.scan != none and none_at_all {
+            self.nothing.set_text("Looking for music...")
+        } elif none_at_all {
+            self.nothing.set_text(length(self.folders) == 0 ? "No folder with music has been chosen." : f"There is no music in {list_join([short_folder(f, self.home) for f in self.folders], ", ")} yet.")
+        } else { self.nothing.set_text("There is nothing here.") }
+        self.choose.show(none_at_all and self.scan == none and self.where.words == "" and self.where.kind != "list")
+        return self.reveal("none")
+    }
+
+    proc show_albums() {
+        alloc albums := self.lib.albums(self.where.words)
+        if length(albums) == 0 { return self.show_nothing("Albums") }
+        self.head("Albums", counted(length(albums), "album", "albums"))
+        self.tiles.set_items([{key: a.key, title: a.title, note: a.several ? "Several artists" : a.artist, path: a.cover != "" ? a.cover : a.songs[0].path, songs: a.songs} for a in albums])
+        return self.reveal("tiles")
+    }
+    proc show_artists() {
+        alloc artists := self.lib.artists(self.where.words)
+        if length(artists) == 0 { return self.show_nothing("Artists") }
+        self.head("Artists", counted(length(artists), "artist", "artists"))
+        self.items := [{kind: "artist", key: a.key, songs: a.songs} for a in artists]
+        return self.fill("name albums songs", [[a.title, a.albums, length(a.songs)] for a in artists])
+    }
+    proc show_folder() {
+        alloc folder := self.where.key
+        # with one folder of music it is of no use to open that first
+        if folder == "" and length(self.folders) == 1 { folder := self.folders[0] }
+        if folder == "" {
+            alloc list := [{path: f, title: short_folder(f, self.home), count: length(self.lib.below(f))} for f in self.folders]
+            if length(list) == 0 { return self.show_nothing("Folders") }
+            self.head("Folders", counted(length(list), "folder", "folders"))
+            return self.fill_folder({folders: list, songs: []})
+        }
+        alloc here := self.lib.inside(folder)
+        if self.where.words != "" {
+            alloc songs := self.filtered(self.lib.below(folder))
+            return self.show_songs(sys.leaf(folder), joined([short_folder(folder, self.home), counted(length(songs), "song", "songs")]), songs, "title artist album time")
+        }
+        if length(here.folders) + length(here.songs) == 0 { return self.show_nothing(sys.leaf(folder)) }
+        self.head(sys.leaf(folder), short_folder(folder, self.home))
+        return self.fill_folder(here)
+    }
+    proc fill_folder(here) {
+        self.items := [*[{kind: "folder", key: f.path} for f in here.folders], *[{kind: "song", song: s} for s in here.songs]]
+        alloc rows := [*[[f.title, counted(f.count, "song", "songs"), "", -1.0] for f in here.folders], *[self.cells("title artist album time", s, 0) for s in here.songs]]
+        return self.fill("title artist album time", rows)
+    }
+    proc show_songs(title, note, songs, columns) {
+        if length(songs) == 0 { return self.show_nothing(title) }
+        self.head(title, note)
+        self.items := [{kind: "song", song: s} for s in songs]
+        return self.fill(columns, [self.cells(columns, s, i) for i, s in songs])
+    }
+
+    # Rows for the table, and which columns they have.
+    proc cells(columns, s, i) {
+        alloc time := s.seconds
+        if columns == "title artist album time" { return [library.title_of(s), library.artist_of(s), s.album, time] }
+        if columns == "title album year time" { return [library.title_of(s), s.album, s.year, time] }
+        if columns == "number title time" { return [s.disc * 10000 + s.track, library.title_of(s), time] }
+        return [s.disc * 10000 + s.track, library.title_of(s), s.artist, time]
+    }
+    proc fill(columns, rows) {
+        alloc t := self.table
+        alloc kind := self.where.kind
+        if self.shape != columns or self.shape_of != kind {
+            # another table: other columns, and in the order in which it came
+            self.shape := columns
+            self.shape_of := kind
+            t.set_columns([self.column(c) for c in split(columns)])
+            t.main := columns[0:6] == "number" ? 1 : 0
+            t.columns[t.main].icon := proc(row) { return self.sign_of(row) }
+            for c in t.columns { c.sorts := kind != "list" }
+            t.sort_by := -1
+            t.sort_down := false
+        }
+        for i, r in rows { append(r, i) }
+        t.above := columns == "title artist album time" and kind in ["folder", "folders"] ? proc(row) { return self.items[row[4]].kind == "folder" } : none
+        alloc old := t.at
+        t.set_rows(rows)
+        t.set_at(-1)
+        t.roll_to(0)
+        return self.reveal("table")
+    }
+    proc column(what) {
+        if what == "number" { return ui.set(ui.column("Number", 84), {align: "end", show: proc(v) { return v % 10000 == 0 ? "" : f"{v % 10000}" }}) }
+        if what == "time" { return ui.set(ui.column("Time", 76), {align: "end", show: proc(v) { return v < 0 ? "" : library.time_text(v) }}) }
+        if what == "year" { return ui.set(ui.column("Year", 60), {show: proc(v) { return v == 0 ? "" : f"{v}" }}) }
+        if what == "albums" { return ui.set(ui.column("Albums", 80), {align: "end"}) }
+        if what == "songs" { return ui.set(ui.column("Songs", 80), {align: "end"}) }
+        return ui.set(ui.column(what == "title" ? "Title" : what == "artist" ? "Artist" : what == "album" ? "Album" : "Name", 0), {less: proc(a, b) { return self.key_of(a) < self.key_of(b) }})
+    }
+    proc key_of(text) {
+        if not has_key(self.keys, text) { self.keys[text] := library.name_key(text) }
+        return self.keys[text]
+    }
+    proc sign_of(row) {
+        alloc it := self.items[row[length(row) - 1]]
+        if it.kind != "song" { return it.kind == "folder" ? "folder" : "user" }
+        return it.song.path == self.link.state.path and self.link.state.path != "" ? "sound" : ""
+    }
+
+    # --- what is chosen ---
+
+    proc songs_of(it) {
+        if it.kind == "song" { return [it.song] }
+        return it.kind == "artist" ? it.songs : self.lib.below(it.key)
+    }
+    # The songs of the page in the order in which they are seen.
+    proc paths_here() {
+        if self.tiles.shown { return flat([[s.path for s in it.songs] for it in self.tiles.items]) }
+        if not self.table.shown { return [] }
+        return flat([[s.path for s in self.songs_of(self.items[i])] for i in self.table.order])
+    }
+    proc songs_picked() { return flat([self.songs_of(self.items[i]) for i in self.table.picks()]) }
+    proc paths_picked() { return [s.path for s in self.songs_picked()] }
+
+    # Two clicks, or Enter: into a folder or an artist, and a song is
+    # played, with the others of the page behind it.
+    proc open_row(i) {
+        alloc it := self.items[i]
+        if it.kind == "artist" { return self.go("artist", it.key) }
+        if it.kind == "folder" { return self.go("folder", it.key) }
+        alloc paths := []
+        alloc at := 0
+        for k in self.table.order {
+            if self.items[k].kind != "song" { continue }
+            if k == i { at := length(paths) }
+            append(paths, self.items[k].song.path)
+        }
+        return self.play(paths, at)
+    }
+
+    proc row_items() {
+        alloc picks := self.table.picks()
+        if length(picks) == 0 { return [] }
+        alloc more := []
+        if length(picks) == 1 and self.items[picks[0]].kind != "song" { more := [ui.set(ui.item("Open", "Enter", proc() { self.open_row(picks[0]) }), {icon: "open"})] }
+        if self.where.kind == "list" and self.is_ours(self.where.key) { more := [ui.set(ui.item("Take out of the playlist", "Delete", proc() { self.take_out() }), {icon: "close"})] }
+        return self.songs_items(self.songs_picked(), more)
+    }
+    proc songs_items(songs, more) {
+        alloc paths := [s.path for s in songs]
+        alloc out := [
+            ui.set(ui.item("Play", "", proc() { self.play(paths, -1) }), {icon: "play"}),
+            ui.item("Play next", "", proc() { self.add(paths, engine.NEXT) }),
+            ui.item("Play at the end", "", proc() { self.add(paths, engine.END) })
+        ]
+        if length(more) > 0 { out := [*out, ui.line(), *more] }
+        return [*out, ui.line(), *self.common_items(paths)]
+    }
+    # What can be done with songs wherever they are.
+    proc common_items(paths) {
+        alloc ours := [p for p in self.sheets if self.is_ours(p)]
+        alloc out := [ui.more("Add to playlist", [*[self.adder(p, paths) for p in ours], *(length(ours) > 0 ? [ui.line()] : []), ui.set(ui.item("New playlist...", "", proc() { self.new_list(paths) }), {icon: "plus"})])]
+        if length(paths) != 1 { return out }
+        alloc s := self.known(paths[0])
+        if s == none { return out }
+        alloc album := s.album == "" ? none : self.lib.album_with(s)
+        if album != none and album.key != self.where.key { append(out, ui.set(ui.item("Show the album", "", proc() { self.go("album", album.key) }), {icon: "album"})) }
+        alloc artist := lists.plain(library.artist_of(s))
+        if artist != "" and artist != self.where.key and self.lib.artist(artist) != none { append(out, ui.set(ui.item("Show the artist", "", proc() { self.go("artist", artist) }), {icon: "user"})) }
+        alloc folder := sys.parent(s.path)
+        if folder != self.where.key and self.lib.get(s.path) != none { append(out, ui.set(ui.item("Show the folder", "", proc() { self.go("folder", folder) }), {icon: "folder"})) }
+        append(out, ui.set(ui.item("Information", "", proc() { self.inform(s) }), {icon: "info"}))
+        return out
+    }
+    proc adder(p, paths) { return ui.set(ui.item(name_of(p), "", proc() { self.add_to(p, paths) }), {icon: "list"}) }
+    proc inform(s) {
+        alloc rows := []
+        for r in [["Title", library.title_of(s)], ["Artist", s.artist], ["Album", s.album], ["Artist of the album", s.album_artist], ["Year", s.year == 0 ? "" : f"{s.year}"],
+            ["Number", s.track == 0 ? "" : f"{s.track}"], ["Kind of music", s.genre], ["Length", library.time_text(s.seconds)], ["File", s.path]] {
+            if r[1] != "" { append(rows, [ui.set(ui.Label(r[0]), {color: "muted"}), ui.set(ui.Label(r[1]), {wrap: true, widest: 420})]) }
+        }
+        return ui.dialog(self.win, "Information", ui.set(ui.Grid(rows), {columns: [0, 1]}), [["OK", none, "primary"]], none)
+    }
+
+    # --- dragging ---
+
+    proc carried(paths, from) {
+        if length(paths) == 0 { return none }
+        alloc s := self.known(paths[0])
+        return {kind: "songs", data: paths, paths: paths, from: from, icon: "note", text: length(paths) == 1 and s != none ? library.title_of(s) : counted(length(paths), "song", "songs"), rows: from == "table" ? self.table.picks() : []}
+    }
+    proc can_take(load) { return load.kind == "songs" or load.kind == "paths" }
+    # says(part), and fn(paths, part) for what is dropped.
+    proc taker(says, fn) {
+        return {
+            offer: proc(k, load, part, held) { return self.can_take(load) ? says(part) : "" },
+            take: proc(k, load, part, held) { return self.with_songs(load, proc(paths) { return fn(paths, part) }) },
+            wait: none
+        }
+    }
+    # Files from elsewhere may be folders, and are looked at first.
+    proc with_songs(load, fn) {
+        if load.kind == "songs" { return fn(load.data) }
+        return self.look_at(load.data, fn)
+    }
+    # In the table, songs of a playlist can be put in another order.
+    proc offer_here(load) {
+        if not self.can_take(load) or self.where.kind != "list" or not self.is_ours(self.where.key) or self.where.words != "" { return "" }
+        return load.kind == "songs" and load.from == "table" ? "Move here" : "Put here"
+    }
+    proc take_here(load, part) {
+        if self.offer_here(load) == "" { return none }
+        alloc sheet := self.where.key
+        return self.with_songs(load, proc(paths) {
+            alloc old := lists.read(sheet)
+            alloc to := part < 0 or part > length(old) ? length(old) : part
+            alloc gone := {}
+            if load.kind == "songs" and load.from == "table" { for i in load.rows { gone[i] := true } }
+            alloc before := [p for i, p in old if i < to and not has_key(gone, i)]
+            alloc behind := [p for i, p in old if i >= to and not has_key(gone, i)]
+            return self.write_list(sheet, [*before, *paths, *behind])
+        })
+    }
+
+    # --- playlists ---
+
+    proc lists_folder() { return length(self.folders) == 0 ? "" : sys.join(self.folders[0], OWN) }
+    # Can it be changed? Those of other programs may have something in them
+    # that would be lost.
+    proc is_ours(p) { return self.lists_folder() != "" and sys.parent(p) == self.lists_folder() }
+    proc set_sheets(list) {
+        self.sheets := [k[1] for k in lists.sorted([[lists.order_key(sys.leaf(p)), p] for p in list])]
+        self.own.set_items([{text: name_of(p), icon: "list"} for p in self.sheets])
+        for i, p in self.sheets { if self.where.kind == "list" and p == self.where.key { self.own.set_at(i) } }
+        return none
+    }
+    proc write_list(p, paths) {
+        try {
+            scan.make_dirs(sys.parent(p))
+            lists.write(p, paths, [self.line_for(self.known(q)) for q in paths])
+        } except e {
+            ui.message(self.win, "The playlist could not be saved", engine.plain(e), "error")
+            return false
+        }
+        if not (p in self.sheets) { self.set_sheets([*self.sheets, p]) }
+        if self.where.kind == "list" and self.where.key == p { self.show_again() }
+        return true
+    }
+    proc line_for(s) { return s == none ? none : {seconds: s.seconds, text: list_join([t for t in [library.artist_of(s), library.title_of(s)] if t != ""], " - ")} }
+    proc add_to(p, paths) {
+        if self.write_list(p, [*lists.read(p), *paths]) { self.say(f"{counted(length(paths), "song", "songs")} added to {name_of(p)}.") }
+        return none
+    }
+    # The chosen rows go from the playlist, not from the disk.
+    proc take_out() {
+        if self.where.kind != "list" or not self.is_ours(self.where.key) { return none }
+        alloc gone := {}
+        alloc rows := self.shown_rows()
+        for i in self.table.picks() { gone[rows[i]] := true }
+        if length(dict_keys(gone)) == 0 { return none }
+        return self.write_list(self.where.key, [p for i, p in lists.read(self.where.key) if not has_key(gone, i)])
+    }
+    # The places in the playlist of the rows that are shown: some are left
+    # out when something is looked for.
+    proc shown_rows() {
+        alloc all := self.of_list(self.where.key)
+        alloc want := library.words_of(self.where.words)
+        if length(want) == 0 { return [i for i in 0..length(all)] }
+        alloc some := {}
+        for s in self.filtered(all) { some[s.path] := true }
+        return [i for i, s in all if has_key(some, s.path)]
+    }
+    proc new_list(paths) {
+        if self.lists_folder() == "" { return self.show_folders() }
+        return ui.prompt(self.win, "New playlist", "Name", self.free_name(), "Create", proc(name) {
+            alloc p := self.path_for(name)
+            if p == "" { return none }
+            if file_exists(p) { return ui.message(self.win, "There is one already", f"There is a playlist called {name_of(p)}.", "info") }
+            if self.write_list(p, paths) { self.go("list", p) }
+            return none
+        })
+    }
+    proc free_name() {
+        for i in 1..1000 {
+            alloc name := i == 1 ? "My playlist" : f"My playlist {i}"
+            if not file_exists(self.path_for(name)) { return name }
+        }
+        return ""
+    }
+    # A name for people as one of a file, "" when nothing is left of it.
+    proc path_for(name) {
+        alloc out := ""
+        for c in name { out := out + (c in ["/", "\\", ":", "*", "?", "\"", "<", ">", "|"] or c < " " ? "-" : c) }
+        out := lists.trimmed(out)
+        loop out[0:1] == "." { out := out[1:] }
+        return out == "" ? "" : sys.join(self.lists_folder(), out[0:120] + ".m3u8")
+    }
+    proc list_items(p) {
+        alloc ours := self.is_ours(p)
+        return [
+            ui.set(ui.item("Play", "", proc() { self.play(lists.read(p), -1) }), {icon: "play"}),
+            ui.item("Play next", "", proc() { self.add(lists.read(p), engine.NEXT) }),
+            ui.item("Play at the end", "", proc() { self.add(lists.read(p), engine.END) }),
+            ui.line(),
+            ui.set(ui.item("New playlist...", "", proc() { self.new_list([]) }), {icon: "plus"}),
+            ui.set(ui.item("Rename...", "", proc() { self.rename(p) }), {icon: "edit", enabled: ours}),
+            ui.set(ui.item("Delete...", "", proc() { self.delete_list(p) }), {icon: "trash", enabled: ours})
+        ]
+    }
+    proc rename(p) {
+        return ui.prompt(self.win, "Rename the playlist", "Name", name_of(p), "Rename", proc(name) {
+            alloc to := self.path_for(name)
+            if to == "" or to == p { return none }
+            if file_exists(to) { return ui.message(self.win, "There is one already", f"There is a playlist called {name_of(to)}.", "info") }
+            try { file_rename(p, to) } except e { return ui.message(self.win, "It could not be renamed", engine.plain(e), "error") }
+            if self.where.kind == "list" and self.where.key == p { self.where.key := to }
+            self.set_sheets([q == p ? to : q for q in self.sheets])
+            return self.show_again()
+        })
+    }
+    proc delete_list(p) {
+        return ui.confirm(self.win, "Delete the playlist?", f"{name_of(p)} is deleted. The songs in it stay where they are.", "Delete", true, proc() {
+            try { file_remove(p) } except e { return ui.message(self.win, "It could not be deleted", engine.plain(e), "error") }
+            self.set_sheets([q for q in self.sheets if q != p])
+            return self.where.kind == "list" and self.where.key == p ? self.go("albums", "") : none
+        })
+    }
+
+    # --- finding music ---
+
+    proc look_through() {
+        if self.helper == none or self.scan != none { return none }
+        self.scan := scan.Scan(self.helper, {folders: self.folders, index: self.index()})
+        self.scan_next := self.win.now() + AGAIN
+        return none
+    }
+    # The same when the user asks for it: pictures may be others as well.
+    proc look_anew() {
+        self.covers.forget()
+        self.new_pictures()
+        return self.look_through()
+    }
+    proc go_on_looking(now) {
+        if self.scan == none and now >= self.scan_next { self.look_through() }
+        if self.scan != none {
+            alloc s := self.scan
+            alloc done := s.step(15)
+            if length(s.songs) + length(s.gone) > 0 {
+                self.lib.take(s.songs, s.gone)
+                for one in s.songs { self.covers.forget_one(one.path) }
+                self.new_pictures()
+                s.songs := []
+                s.gone := []
+                self.dirty := true
+            }
+            if done {
+                self.scan := none
+                if s.sheets != none and list_join(self.sheets, "\n") != list_join(s.sheets, "\n") {
+                    alloc before := self.sheets
+                    self.set_sheets(s.sheets)
+                    if self.where.kind == "list" { self.dirty := true }
+                }
+                if self.said_until == 0 { self.say("") }
+                if self.dirty or self.none_here.shown { self.show_again() }
+                self.fill_queue()
+                self.mark_queue()
+            } elif s.count > 20 and self.said_until == 0 {
+                self.says.set_text(f"Looking through your music: {counted(s.count, "song", "songs")}")
+                self.panel.show(true)
+            }
+            # not after each song: everything has to be sorted for it
+            if not done and self.dirty and now >= self.shown_again + 3000 { self.show_again() }
+        }
+        for l in self.looks[:] {
+            if not l.scan.step(15) { continue }
+            for s in l.scan.songs { self.guests[s.path] := s }
+            self.looks := [o for o in self.looks if o.no != l.no]
+            if l.then != none and l.scan.order != none {
+                if length(l.scan.order) == 0 { self.say("There is no music in it.") } else { l.then(l.scan.order) }
+            }
+            self.fill_queue()
+            self.heard()
+            if self.where.kind == "list" { self.show_again() }
+        }
+        return none
+    }
+    # The same page once more, with the songs that there are now, looked at
+    # in the same way.
+    proc show_again() {
+        self.shown_again := self.win.now()
+        alloc table := self.table.shown
+        alloc top := table ? self.table.top : self.tiles.top
+        alloc chosen := {}
+        if table { for i in self.table.picks() { chosen[self.row_name(i)] := true } }
+        alloc at := table and self.table.at >= 0 ? self.row_name(self.table.at) : ""
+        alloc key := not table and self.tiles.at >= 0 ? self.tiles.items[self.tiles.at].key : ""
+        self.show()
+        if self.table.shown and table {
+            for i in 0..length(self.items) {
+                alloc name := self.row_name(i)
+                if has_key(chosen, name) { self.table.picked[i] := true }
+                if name == at { self.table.at := i }
+            }
+            self.table.roll_to(top)
+        } elif self.tiles.shown and not table {
+            for i, it in self.tiles.items { if it.key == key { self.tiles.set_at(i) } }
+            self.tiles.roll_to(top)
+        }
+        return none
+    }
+    proc row_name(i) {
+        alloc it := self.items[i]
+        return it.kind == "song" ? it.song.path : it.kind + " " + it.key
+    }
+    # Which songs are these files, folders and playlists? then(paths) is
+    # called when that is known.
+    proc look_at(paths, then) {
+        if length(paths) == 0 { return none }
+        if self.helper == none { return then == none ? none : then(paths) }
+        self.look_no += 1
+        append(self.looks, {no: self.look_no, scan: scan.Scan(self.helper, {paths: paths}), then: then})
+        return none
+    }
+    # What the program was started with, or what somebody has opened.
+    proc open(paths) { return self.look_at(paths, proc(list) { return self.play(list, 0) }) }
+
+    proc ask_file() {
+        return self.asks_file(self.win, {title: "Play a file", folder: self.first_folder(), kinds: [["Music", ["." + e for e in [*audio.ENDS, *lists.ENDS]]], ["All files", []]]}, proc(p) { self.open([p]) })
+    }
+    proc ask_to_play() { return self.asks_folder(self.win, {title: "Play a folder", folder: self.first_folder()}, proc(p) { self.open([p]) }) }
+    proc first_folder() {
+        for f in self.folders { if is_dir(f) { return f } }
+        return self.home
+    }
+    proc ask_folder() {
+        return self.asks_folder(self.win, {title: "A folder with music", folder: self.first_folder()}, proc(p) { self.set_folders([*[f for f in self.folders if is_dir(f) and f != p], p]) })
+    }
+    proc set_folders(list) {
+        self.folders := list
+        self.keep()
+        if self.scan != none {
+            self.scan.stop()
+            self.scan := none
+        }
+        self.look_through()
+        return self.show_again()
+    }
+    # The folders that are looked through.
+    proc show_folders() {
+        alloc list := ui.set(ui.List("Folders with music", self.folders, none), {width: 420, rows_high: 6, empty: "None"})
+        alloc away := ui.set(ui.Button("Take out", proc() {
+            if list.at >= 0 {
+                self.set_folders([f for i, f in self.folders if i != list.at])
+                list.set_items(self.folders)
+            }
+            }), {})
+        alloc more := ui.Button("Add...", proc() {
+            self.asks_folder(self.win, {title: "A folder with music", folder: self.first_folder()}, proc(p) {
+                if not (p in self.folders) { self.set_folders([*self.folders, p]) }
+                list.set_items(self.folders)
+            })
+        })
+        alloc text := ui.paragraph("Songs in these folders are shown here. Nothing is moved or changed in them.")
+        return ui.dialog(self.win, "Folders with music", ui.set(ui.Column([text, list, ui.set(ui.Row([more, away]), {gap: 8})]), {gap: 10}), [["Close", none, "primary"]], none)
+    }
+
+    # --- pictures ---
+
+    # The path whose picture belongs to a song: that of its album.
+    proc cover_path(s) {
+        if s.cover or s.album == "" { return s.path }
+        alloc a := self.lib.album_with(s)
+        return a != none and a.cover != "" ? a.cover : s.path
+    }
+    # Ask for those that are seen and not there yet, the current song first.
+    proc wish() {
+        if self.link.state.path != "" {
+            alloc p := self.cover_now
+            if self.side.shown and not self.covers.ask(p, theme.px(LARGE)) { return none }
+            if not self.covers.ask(p, theme.px(widgets.COVER)) { return none }
+        }
+        if self.tiles.shown and self.tiles.h > 0 {
+            alloc s := self.tiles.seen()
+            for i in s[0]..s[1] { if self.tiles.items[i].path != "" and not self.covers.ask(self.tiles.items[i].path, theme.px(widgets.COVER)) { return none } }
+        }
+        return none
+    }
+    proc new_pictures() {
+        alloc song := self.current()
+        self.cover_now := song == none ? "" : self.cover_path(song)
+        alloc small := song == none ? false : self.covers.get(self.cover_now, theme.px(widgets.COVER))
+        self.cover.set_pic(small)
+        alloc large := song == none ? false : self.covers.get(self.cover_now, theme.px(LARGE))
+        self.large.set_pic(large == none ? small : large)
+        self.tiles.damage()
+        return none
+    }
+    alloc cover_now := ""
+    alloc seen_at := -1
+    alloc shape := ""                  # the columns that the table has, and the page they are for
+    alloc shape_of := ""
+    alloc shown_again := 0
+    alloc look_no := 0
+}
+
+# A song of which only the file is known.
+proc stranger(p) {
+    return {path: p, title: "", artist: "", album: "", album_artist: "", genre: "", year: 0, track: 0, disc: 0, seconds: 0.0, size: 0, changed: 0, added: 0, cover: false, bad: false}
+}
+# "/a/Morning.m3u8" is "Morning".
+proc name_of(p) { return sys.stem(sys.leaf(p))[0] }
+proc short_folder(p, home) { return home != "/" and p[0:length(home) + 1] == home + "/" ? p[length(home) + 1:] : p }
+proc split(words) {
+    alloc out := []
+    alloc one := ""
+    for c in words + " " {
+        if c == " " {
+            append(out, one)
+            one := ""
+        } else { one := one + c }
+    }
+    return out
+}
+proc flat(list) {
+    alloc out := []
+    for l in list { for v in l { append(out, v) } }
+    return out
+}

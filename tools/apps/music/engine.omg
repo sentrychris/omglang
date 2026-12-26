@@ -1,0 +1,659 @@
+;;;omg
+
+# tools/apps/music/engine.omg
+#
+# Plays a list of songs, one after the other without a gap. It has no
+# window and no process of its own: player.omg calls step() about ten
+# times a second.
+#
+#     alloc e := engine.Engine(engine.Speaker())
+#     e.play(["/home/ada/a.mp3", "/home/ada/b.flac"], 0)
+#     loop e.playing {
+#         e.step()
+#         sleep_ms(100)
+#     }
+#
+# `list` is always the order in which the songs are played. When they are
+# shuffled, each remembers its old place (`home`), and goes back there
+# when they are not any more.
+#
+# Songs are unpacked a moment before they are heard. So there are two
+# places: `at` is the song that is heard, and `ahead` the one that is being
+# unpacked, which is the next one at the end of a song.
+
+import "../../audio/audio.omg" as audio
+import "../../audio/source.omg" as source
+import "../../audio/tags.omg" as tags
+
+alloc AHEAD := 0.3                     # seconds of sound that wait at the loudspeaker
+alloc PIECE := 40                      # ms that one step may spend on unpacking
+alloc STUCK := 3000                    # ms after which a loudspeaker that does not move is given up
+alloc REPEATS := ["no", "all", "one"]
+alloc LEVELS := ["no", "song", "album"]
+alloc MOST := 100000                   # songs in the list
+alloc END := -1                        # places for add()
+alloc NEXT := -2
+
+# What sound goes to. Tests have one of their own, which notes what is said
+# to it.
+class Speaker {
+    proc init() { self.h := none }
+    proc open(rate, channels) {
+        self.h := audio_open(rate, channels)
+        return none
+    }
+    # How many of the numbers in `pcm` from `at` on were taken.
+    proc write(pcm, at) { return audio_write(self.h, pcm, at) }
+    # How many moments have been heard.
+    proc played() { return audio_played(self.h) }
+    proc pause(on) { return audio_pause(self.h, on) }
+    proc close() { return audio_close(self.h) }
+    proc now() { return time_ms() }
+}
+
+proc least_of(a, b) { return a < b ? a : b }
+# An error without its kind and the name of the builtin: "ValueError:
+# audio_open: no sound server answers" is "no sound server answers".
+proc plain(e) {
+    for word in ["ValueError: ", "RuntimeError: ", "audio_open: ", "audio_write: "] {
+        if e[0:length(word)] == word { e := e[length(word):] }
+    }
+    return e
+}
+
+# 10 to the power of x, for x from -10 to 1.
+proc ten_to(x) {
+    # e to the power of 1/64 of it by its series, squared six times
+    alloc y := x * 2.302585092994046 / 64
+    alloc one := 1.0
+    alloc sum := 1.0
+    for k in 1..12 {
+        one := one * y / k
+        sum += one
+    }
+    for k in 0..6 { sum := sum * sum }
+    return sum
+}
+
+class Engine {
+    proc init(speaker) {
+        self.speaker := speaker
+        self.list := []                # {id, path, home}, in the order in which they are played
+        self.last_id := 0
+        self.changes := 0              # goes up when `list` is another one
+        self.starts := 0               # and when it goes on at another place
+        self.at := -1                  # the song that is heard, or would be
+        self.playing := false
+        self.shuffled := false
+        self.repeat := "no"
+        self.volume := 100
+        self.level := "song"           # songs of the same loudness
+        self.trouble := ""             # what the user should hear about
+        self.troubles := 0             # goes up with each of them
+        self.told := {}                # what the file of the song that is heard says of itself
+        self.seed := (time_ms() & 0x3FFFFFFF) | 1
+        self.song := none              # the reader of the song `ahead`
+        self.ahead := 0                # its id, 0 for none
+        self.says := {}               # what its file says
+        self.want := none              # [id, seconds]: open this one next
+        self.rest := []                # what was unpacked and has not been taken yet
+        self.rest_at := 0
+        self.out := none               # {rate, channels} while the loudspeaker is open
+        self.written := 0              # moments that it has taken
+        self.marks := []               # where in them a song begins: {from, start, id, rate, says}
+        self.from := 0.0               # seconds: where the song goes on when there is no sound yet
+        self.failed := 0               # how many could not be played, one after the other
+        self.over := false             # nothing follows
+        self.strength := -1            # what the numbers are multiplied by, 65536 for as they are
+        self.moved := [0, 0]           # how much was heard, and when that was more than before
+    }
+
+    # --- the list ---
+
+    proc place(id) {
+        for i, e in self.list { if e.id == id { return i } }
+        return -1
+    }
+    proc entries(paths, home) {
+        alloc out := []
+        for p in paths {
+            if length(self.list) + length(out) >= MOST { break }
+            self.last_id += 1
+            append(out, {id: self.last_id, path: p, home: home + length(out)})
+        }
+        return out
+    }
+    proc random(n) {
+        self.seed := (self.seed * 1103515245 + 12345) & 0x7FFFFFFF
+        return (self.seed >> 8) % n
+    }
+    # These entries in any order.
+    proc mixed(list) {
+        list := list[:]
+        alloc i := length(list) - 1
+        loop i > 0 {
+            alloc k := self.random(i + 1)
+            alloc e := list[i]
+            list[i] := list[k]
+            list[k] := e
+            i -= 1
+        }
+        return list
+    }
+
+    # Play these songs and forget the others. `at`: the one to begin with,
+    # -1 for any.
+    proc play(paths, at) {
+        self.stop()
+        self.list := []
+        self.list := self.entries(paths, 0)
+        alloc n := length(self.list)
+        if n == 0 {
+            self.at := -1
+            self.playing := false
+            return self.fresh()
+        }
+        if at < 0 { at := self.shuffled ? self.random(n) : 0 }
+        if at >= n { at := n - 1 }
+        if self.shuffled {
+            self.list := self.first_and_others(self.list[at])
+            at := 0
+        }
+        self.fresh()
+        self.failed := 0
+        self.playing := true
+        return self.start(at, 0.0)
+    }
+    proc first_and_others(e) { return [e, *self.mixed([o for o in self.list if o.id != e.id])] }
+    proc fresh() {
+        self.changes += 1
+        return none
+    }
+
+    # Put songs into the list: before number `to`, or at its END, or NEXT,
+    # behind the one that is heard.
+    proc add(paths, to) {
+        if length(self.list) == 0 or self.at < 0 {
+            alloc was := self.playing
+            self.play(paths, 0)
+            self.playing := was
+            return none
+        }
+        alloc some := []
+        alloc here := self.list[self.at]
+        if to == NEXT { to := self.at + 1 }
+        if to < 0 or to >= length(self.list) {
+            alloc home := 0
+            for e in self.list { if e.home >= home { home := e.home + 1 } }
+            some := self.entries(paths, home)
+            if self.shuffled {
+                alloc others := self.mixed([*self.list[self.at + 1:], *some])
+                self.list := [*self.list[0:self.at + 1], *others]
+            } else {
+                self.list := [*self.list, *some]
+            }
+        } else {
+            # it stays behind the same one when they are not shuffled any more
+            alloc home := to == 0 ? 0 : self.list[to - 1].home + 1
+            some := self.entries(paths, home)
+            for e in self.list { if e.home >= home { e.home := e.home + length(some) } }
+            self.list := [*self.list[0:to], *some, *self.list[to:]]
+        }
+        self.fresh()
+        self.at := self.place(here.id)
+        return self.look_ahead()
+    }
+    proc remove(ids) {
+        alloc gone := {}
+        for id in ids { gone[id] := true }
+        alloc here := self.at >= 0 ? self.list[self.at] : none
+        alloc list := [e for e in self.list if not has_key(gone, e.id)]
+        if length(list) == length(self.list) { return none }
+        if here == none or not has_key(gone, here.id) {
+            self.list := list
+            self.fresh()
+            self.at := here == none ? -1 : self.place(here.id)
+            return self.look_ahead()
+        }
+        # the one that is heard goes: the next of those that stay follows
+        alloc i := self.at + 1
+        loop i < length(self.list) and has_key(gone, self.list[i].id) { i += 1 }
+        alloc next := i < length(self.list) ? self.list[i].id : 0
+        self.stop()
+        self.list := list
+        self.fresh()
+        if length(list) == 0 {
+            self.at := -1
+            self.playing := false
+            return none
+        }
+        if next == 0 { self.playing := self.playing and self.repeat == "all" }
+        return self.start(next == 0 ? 0 : self.place(next), 0.0)
+    }
+    # Move songs to before the one that is at `to` now, the length of the
+    # list for its end.
+    proc move(ids, to) {
+        alloc some := {}
+        for id in ids { some[id] := true }
+        alloc a := []
+        alloc b := []
+        alloc c := []
+        for i, e in self.list {
+            append(has_key(some, e.id) ? b : (i < to ? a : c), e)
+        }
+        if length(b) == 0 { return none }
+        alloc here := self.at >= 0 ? self.list[self.at].id : 0
+        self.list := [*a, *b, *c]
+        if not self.shuffled { for i, e in self.list { e.home := i } }
+        self.fresh()
+        self.at := self.place(here)
+        return self.look_ahead()
+    }
+    proc shuffle(on) {
+        if on == self.shuffled { return none }
+        self.shuffled := on
+        if self.at < 0 { return none }
+        alloc here := self.list[self.at]
+        self.list := on ? self.first_and_others(here) : by_home(self.list)
+        self.fresh()
+        self.at := self.place(here.id)
+        return self.look_ahead()
+    }
+    proc set_repeat(what) {
+        if what in REPEATS { self.repeat := what }
+        return self.look_ahead()
+    }
+    proc set_level(what) {
+        if what in LEVELS { self.level := what }
+        return none
+    }
+    proc set_volume(v) {
+        self.volume := v < 0 ? 0 : v > 100 ? 100 : v
+        return none
+    }
+
+    # --- where it is ---
+
+    # Seconds from the beginning of the song that is heard.
+    proc position() {
+        if self.out == none or length(self.marks) == 0 { return self.from }
+        alloc m := self.marks[0]
+        alloc p := self.heard()
+        return m.start + (p > m.from ? p - m.from : 0) / m.rate
+    }
+    proc heard() { return least_of(self.speaker.played(), self.written) }
+
+    proc go_on() {
+        if self.playing or length(self.list) == 0 { return none }
+        if self.at < 0 { self.start(0, 0.0) }
+        self.failed := 0
+        self.playing := true
+        self.moved := [0, 0]
+        if self.out != none { self.guarded(proc() { return self.speaker.pause(false) }) }
+        return none
+    }
+    proc pause() {
+        if not self.playing { return none }
+        self.playing := false
+        if self.out != none { self.guarded(proc() { return self.speaker.pause(true) }) }
+        return none
+    }
+    proc toggle() { return self.playing ? self.pause() : self.go_on() }
+    proc guarded(fn) {
+        try {
+            fn()
+        } except e {
+            self.give_up(plain(e))
+        }
+        return none
+    }
+
+    # No sound any more, and what was unpacked is thrown away.
+    proc stop() {
+        if self.out != none { try { self.speaker.close() } except e { } }
+        self.out := none
+        self.leave()
+        self.rest := []
+        self.rest_at := 0
+        self.marks := []
+        self.written := 0
+        self.want := none
+        self.over := false
+        self.ahead := 0
+        self.moved := [0, 0]
+        return none
+    }
+    proc leave() {
+        if self.song != none { try { audio.close(self.song) } except e { } }
+        self.song := none
+        return none
+    }
+    # Go to song i, so many seconds after its beginning. What plays goes on
+    # playing there.
+    proc start(i, seconds) {
+        self.stop()
+        self.starts += 1
+        self.at := i
+        self.from := seconds * 1.0
+        self.told := {}
+        self.want := [self.list[i].id, seconds]
+        return none
+    }
+    proc jump(id) {
+        alloc i := self.place(id)
+        if i < 0 { return none }
+        self.start(i, 0.0)
+        self.failed := 0
+        self.playing := true
+        return none
+    }
+    proc seek(seconds) {
+        if self.at < 0 { return none }
+        if seconds < 0 { seconds := 0 }
+        return self.start_again(seconds)
+    }
+    # The song that is heard, from another moment on.
+    proc start_again(seconds) {
+        alloc told := self.told
+        self.start(self.at, seconds)
+        self.told := told
+        return none
+    }
+    proc next() {
+        if self.at < 0 { return none }
+        alloc i := self.at + 1
+        if i >= length(self.list) {
+            if self.repeat != "all" { return none }
+            i := self.around()
+        }
+        self.failed := 0
+        return self.start(i, 0.0)
+    }
+    # To the beginning of the song, and from there to the one before.
+    proc previous() {
+        if self.at < 0 { return none }
+        if self.position() > 3 or self.at == 0 and self.repeat != "all" { return self.seek(0.0) }
+        self.failed := 0
+        return self.start(self.at == 0 ? length(self.list) - 1 : self.at - 1, 0.0)
+    }
+    # From the end of the list to its beginning, in another order when they
+    # are shuffled. Gives the place of the first song.
+    proc around() {
+        if self.shuffled and length(self.list) > 2 {
+            alloc last := self.list[length(self.list) - 1].id
+            alloc here := self.at >= 0 ? self.list[self.at].id : 0
+            loop true {
+                self.list := self.mixed(self.list)
+                if self.list[0].id != last { break }
+            }
+            self.at := self.place(here)
+            self.fresh()
+        }
+        return 0
+    }
+
+    # What comes after the song with this id when it ends by itself: its
+    # id, or 0. `go`: it is about to begin.
+    proc after(id, go) {
+        if self.repeat == "one" { return self.place(id) >= 0 ? id : 0 }
+        alloc i := self.place(id)
+        if i < 0 { return 0 }
+        if i + 1 < length(self.list) { return self.list[i + 1].id }
+        if self.repeat != "all" { return 0 }
+        return self.list[go ? self.around() : 0].id
+    }
+    # The list or what follows has changed. If another song has begun
+    # already, a moment ahead, it may be the wrong one now.
+    proc look_ahead() {
+        self.over := false
+        if self.out == none or self.at < 0 { return none }
+        alloc here := self.list[self.at].id
+        alloc coming := self.want != none ? self.want[0] : self.ahead
+        if coming == here and length(self.marks) < 2 { return none }
+        if length(self.marks) < 3 and coming == self.after(here, false) { return none }
+        return self.start_again(self.position())
+    }
+
+    # --- sound ---
+
+    # Keep the loudspeaker supplied, and see which song is heard.
+    proc step() {
+        if not self.playing or self.at < 0 { return none }
+        try {
+            self.supply()
+            self.hear()
+        } except e {
+            self.give_up(plain(e))
+        }
+        return none
+    }
+    # There is nothing to play on, or not any more.
+    proc give_up(why) {
+        alloc seconds := self.from
+        try { seconds := self.position() } except e { }
+        self.playing := false
+        self.say(f"There is no sound: {why}")
+        if self.at >= 0 { self.start_again(seconds) }
+        return none
+    }
+    proc say(why) {
+        self.trouble := why
+        self.troubles += 1
+        return none
+    }
+
+    proc supply() {
+        alloc until := self.speaker.now() + PIECE
+        loop self.speaker.now() <= until {
+            if self.rest_at < length(self.rest) {
+                # a full loudspeaker is a loud enough one
+                if self.written - self.speaker.played() >= AHEAD * self.out.rate { return none }
+                alloc took := self.speaker.write(self.rest, self.rest_at)
+                if took <= 0 { return none }
+                self.rest_at += took
+                self.written += took // self.out.channels
+                continue
+            }
+            if self.song != none {
+                if not self.fits() { return none }
+                alloc pcm := self.song.read()
+                if length(pcm) > 0 {
+                    self.failed := 0
+                    self.rest := self.made_louder(pcm)
+                    self.rest_at := 0
+                    continue
+                }
+                self.leave()
+                alloc next := self.after(self.ahead, true)
+                self.over := next == 0
+                if next != 0 { self.want := [next, 0.0] }
+            }
+            if self.over { return none }
+            if self.want == none {
+                alloc next := self.after(self.ahead != 0 ? self.ahead : self.list[self.at].id, true)
+                self.over := next == 0
+                if self.over { return none }
+                self.want := [next, 0.0]
+            }
+            self.begin(self.want)
+        }
+        return none
+    }
+
+    # Is the loudspeaker open for sound of this kind? If it is open for
+    # another, what it has is heard first.
+    proc fits() {
+        alloc s := self.song
+        if self.out != none and (self.out.rate != s.rate or self.out.channels != s.channels) {
+            if self.heard() < self.written and not self.is_stuck() { return false }
+            self.speaker.close()
+            self.out := none
+        }
+        if self.out == none {
+            self.speaker.open(s.rate, s.channels)
+            self.out := {rate: s.rate, channels: s.channels}
+            self.written := 0
+            self.moved := [0, self.speaker.now()]
+            self.marks := [self.mark(s)]
+        }
+        return true
+    }
+    proc mark(s) { return {from: self.written, start: s.at / s.rate, id: self.ahead, rate: s.rate, says: self.says} }
+
+    # Open the song want[0] at the moment want[1].
+    proc begin(want) {
+        self.want := none
+        alloc i := self.place(want[0])
+        if i < 0 {
+            self.over := true
+            return none
+        }
+        alloc path := self.list[i].path
+        alloc why := ""
+        self.ahead := want[0]
+        self.says := {}
+        try {
+            self.song := audio.open(path, false)
+            if self.song == false {
+                self.song := none
+                why := "It is not music of a kind that is known here."
+            } else {
+                self.says := about(path, self.song)
+                if want[1] > 0 { self.song.seek(floor(least_of(want[1] * self.song.rate, self.song.total * 1.0))) }
+            }
+        } except e {
+            self.song := none
+            why := file_exists(path) ? "The file cannot be read." : "The file is gone."
+        }
+        if self.song == none {
+            self.say(f"{name_of(path)}: {why}")
+            self.failed += 1
+            # nothing was heard of it, so it is the song all the same
+            if self.out == none {
+                self.at := i
+                self.from := 0.0
+            }
+            alloc next := self.repeat == "one" or self.failed >= length(self.list) ? 0 : self.after(want[0], true)
+            self.over := next == 0
+            if next != 0 { self.want := [next, 0.0] }
+            return none
+        }
+        self.strength := -1
+        if self.out != none and self.out.rate == self.song.rate and self.out.channels == self.song.channels { append(self.marks, self.mark(self.song)) }
+        return none
+    }
+
+    # Which song has come out of the loudspeaker?
+    proc hear() {
+        if self.out == none {
+            if self.over { self.end() }
+            return none
+        }
+        alloc p := self.heard()
+        if p > self.moved[0] or self.moved[1] == 0 { self.moved := [p, self.speaker.now()] }
+        loop length(self.marks) > 1 and self.marks[1].from <= p { self.marks := self.marks[1:] }
+        alloc m := self.marks[0]
+        self.told := m.says
+        if self.at < 0 or self.list[self.at].id != m.id {
+            alloc i := self.place(m.id)
+            if i >= 0 { self.at := i }
+        }
+        if self.over and self.song == none and self.rest_at >= length(self.rest) and (p >= self.written or self.is_stuck()) { return self.end() }
+        if self.is_stuck() and p < self.written { self.give_up("the loudspeaker stands still") }
+        return none
+    }
+    proc is_stuck() { return self.moved[1] != 0 and self.speaker.now() - self.moved[1] > STUCK }
+
+    # The last song is over: the first one would be next.
+    proc end() {
+        self.playing := false
+        alloc all := self.failed >= length(self.list)
+        if not all { self.start(0, 0.0) } else { self.start_again(0.0) }
+        return none
+    }
+
+    # The numbers of a piece as loud as they should be. Never louder than
+    # they are in the file, because they could be cut off then.
+    proc made_louder(pcm) {
+        alloc v := self.volume / 100.0
+        # for the ear, half is an eighth
+        alloc factor := v * v * v
+        alloc gain := self.level == "no" ? 0.0 : self.says.gain
+        if self.level == "album" and self.says.album_gain != 0 { gain := self.says.album_gain }
+        if gain != 0 { factor := factor * ten_to((gain < -60 ? -60 : gain > 20 ? 20 : gain) / 20.0) }
+        alloc to := floor((factor > 1 ? 1.0 : factor) * 65536 + 0.5)
+        alloc was := self.strength < 0 ? to : self.strength
+        self.strength := to
+        if was == 65536 and to == 65536 { return pcm }
+        if was == to { return [(x * to + 32768) >> 16 for x in pcm] }
+        # little by little, or it would crackle
+        alloc n := length(pcm)
+        return [(x * (was + (to - was) * i // n) + 32768) >> 16 for i, x in pcm]
+    }
+
+    # --- to go on another time ---
+
+    proc saved() {
+        return {
+            paths: [e.path for e in self.list], homes: [e.home for e in self.list], at: self.at, position: floor(self.position()),
+            shuffled: self.shuffled, repeat: self.repeat, volume: self.volume, level: self.level
+        }
+    }
+    # What saved() gave, from a file that may hold anything. It does not
+    # begin to play.
+    proc remember(s) {
+        proc got(name, kind) { return has_key(s, name) and type_of(s[name]) == kind }
+        if type_of(s) != type_of({}) { return none }
+        if got("repeat", 4) { self.set_repeat(s.repeat) }
+        if got("level", 4) { self.set_level(s.level) }
+        if got("volume", 2) { self.set_volume(s.volume) }
+        if not got("paths", 5) { return none }
+        alloc paths := [p for p in s.paths if type_of(p) == 4]
+        if length(paths) != length(s.paths) or length(paths) == 0 { return none }
+        self.play(paths, 0)
+        self.playing := false
+        self.shuffled := has_key(s, "shuffled") and s.shuffled == true
+        if got("homes", 5) and length(s.homes) == length(paths) {
+            for i, h in s.homes[0:length(self.list)] { if type_of(h) == 2 { self.list[i].home := h } }
+        }
+        if got("at", 2) and s.at >= 0 and s.at < length(self.list) {
+            self.start(s.at, got("position", 2) and s.position > 0 ? s.position * 1.0 : 0.0)
+        }
+        return none
+    }
+}
+
+# In the order of `home`; those that are alike stay as they are.
+proc by_home(list) {
+    if length(list) < 2 { return list }
+    alloc half := length(list) // 2
+    alloc a := by_home(list[0:half])
+    alloc b := by_home(list[half:])
+    alloc out := []
+    alloc i := 0
+    alloc j := 0
+    loop i < length(a) or j < length(b) {
+        if j == length(b) or i < length(a) and a[i].home <= b[j].home {
+            append(out, a[i])
+            i += 1
+        } else {
+            append(out, b[j])
+            j += 1
+        }
+    }
+    return out
+}
+
+# What a file says of its song, for somebody who does not have it in a list.
+proc about(path, song) {
+    alloc t := tags.Tags()
+    alloc src := source.File(path)
+    try { t := tags.read(src, false) } except e { } finally { src.close() }
+    return {title: t.title, artist: t.artist, album: t.album, gain: t.gain == false ? 0.0 : t.gain, album_gain: t.album_gain == false ? 0.0 : t.album_gain, seconds: song.total / song.rate, kind: audio.kind(song), rate: song.rate}
+}
+
+proc name_of(path) {
+    alloc i := length(path)
+    loop i > 0 and path[i - 1] != "/" { i -= 1 }
+    return path[i:]
+}

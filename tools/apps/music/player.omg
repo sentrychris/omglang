@@ -1,0 +1,525 @@
+;;;omg
+
+# tools/apps/music/player.omg
+#
+# The music goes on when the window is busy, and when it is closed. So a
+# process of its own plays it, and every window, and "music --next" in a
+# terminal, talks to that one through a socket that only the same user can
+# reach.
+#
+#     player.serve(args)              # is this the process that plays?
+#
+#     alloc link := player.Link(player.usual_place(), helper)
+#     link.tell({do: "play", paths: ["/home/ada/a.mp3"], at: 0})
+#     loop true {
+#         if link.step() { ... link.state, link.list ... }
+#     }
+#
+# A message is one line of JSON. A program says what to `do`: see act()
+# below. The player answers with
+#
+#     {"state": {...}}        whenever something in it is different
+#     {"list": [[id, path], ...]}  the same for the list
+#     {"at": SECONDS}         where the song is, once a second
+#     {"show": true}          to windows: come to the front
+#
+# It ends by itself when nobody is connected and nothing plays, and knows
+# its list and the place in the song the next time.
+
+import "std/json" as json
+import "../files/sys.omg" as sys
+import "engine.omg" as engine
+
+alloc BEAT := 100                      # ms from one step to the next while it plays
+alloc GRACE := 2000                    # ms that it waits for somebody before it ends
+alloc LONGEST := 1 << 26               # bytes of a message
+alloc PATIENCE := 10000                # ms without any word from the player: it hangs
+
+# --- files ------------------------------------------------------------------------------
+
+proc on_windows() { return env_get("SystemRoot") != none }
+
+alloc chosen := [""]                   # a folder for tests
+
+# The folder in which this program remembers things, "" for none.
+proc state_folder() {
+    alloc own := chosen[0] != "" ? chosen[0] : env_get("OMG_MUSIC_STATE") ?? ""
+    if own != "" { return sys.typed(own, "/", "/") }
+    for [name, below] in [["LOCALAPPDATA", "omg/music"], ["XDG_STATE_HOME", "omg/music"], ["HOME", ".local/state/omg/music"]] {
+        alloc base := env_get(name) ?? ""
+        if base != "" { return sys.join(sys.typed(base, "/", "/"), below) }
+    }
+    return ""
+}
+proc load(name) {
+    alloc folder := state_folder()
+    if folder == "" { return none }
+    try {
+        alloc h := file_open(sys.join(folder, name), "rb")
+        try { return json.parse(bytes_to_string(file_read(h))) } finally { file_close(h) }
+    } except e {
+        return none
+    }
+}
+# The old file is replaced when the new one is whole.
+proc store(name, what) {
+    alloc folder := state_folder()
+    if folder == "" { return false }
+    alloc to := sys.join(folder, name)
+    try {
+        if not is_dir(folder) { make_dirs(folder) }
+        alloc h := file_open(to + ".new", "wb")
+        try { file_write(h, string_bytes(json.stringify(what))) } finally { file_close(h) }
+        file_rename(to + ".new", to)
+        return true
+    } except e {
+        return false
+    }
+}
+proc make_dirs(folder) {
+    alloc up := sys.parent(folder)
+    if up != "" and up != folder and not is_dir(up) { make_dirs(up) }
+    if not is_dir(folder) { make_dir(folder) }
+    return none
+}
+
+# Where the socket is.
+proc usual_place() {
+    alloc own := env_get("OMG_MUSIC_SOCKET") ?? ""
+    if own != "" { return own }
+    alloc dir := env_get("XDG_RUNTIME_DIR") ?? ""
+    if dir != "" { return dir + "/omg-music" }
+    dir := env_get("HOME") ?? ""
+    return (dir == "" ? "/tmp" : dir == "/" ? "" : dir) + "/.omg-music"
+}
+
+# --- what can be done -------------------------------------------------------------------
+
+# Do what a message says. Whatever it holds, nothing is raised.
+proc act(e, m) {
+    if type_of(m) != type_of({}) or not has_key(m, "do") { return none }
+    proc text(name) { return has_key(m, name) and type_of(m[name]) == 4 ? m[name] : "" }
+    proc number(name) { return has_key(m, name) and type_of(m[name]) in [2, 3] ? m[name] : 0 }
+    proc yes(name) { return has_key(m, name) and m[name] == true }
+    proc of(name, kind) { return has_key(m, name) and type_of(m[name]) == 5 ? [v for v in m[name] if type_of(v) == kind] : [] }
+    alloc what := m["do"]
+    if what == "play" { e.play(of("paths", 4), whole(number("at"))) }
+    if what == "add" { e.add(of("paths", 4), whole(number("to"))) }
+    if what == "remove" { e.remove(of("ids", 2)) }
+    if what == "move" { e.move(of("ids", 2), whole(number("to"))) }
+    if what == "jump" { e.jump(whole(number("id"))) }
+    if what == "toggle" { e.toggle() }
+    if what == "go on" { e.go_on() }
+    if what == "pause" { e.pause() }
+    if what == "next" { e.next() }
+    if what == "previous" { e.previous() }
+    if what == "seek" { e.seek(number("to")) }
+    if what == "skip" { e.seek(e.position() + number("by")) }
+    if what == "volume" { e.set_volume(whole(number("to"))) }
+    if what == "louder" { e.set_volume(e.volume + whole(number("by"))) }
+    if what == "shuffle" { e.shuffle(yes("on")) }
+    if what == "repeat" { e.set_repeat(text("to")) }
+    if what == "level" { e.set_level(text("to")) }
+    return none
+}
+proc whole(n) { return n > -1000000000 and n < 1000000000 ? floor(n) : 0 }
+
+# Everything but the list and the place in the song.
+proc state_of(e) {
+    alloc here := e.at >= 0 and e.at < length(e.list) ? e.list[e.at] : none
+    return {
+        id: here == none ? 0 : here.id, at: here == none ? -1 : e.at, path: here == none ? "" : here.path, count: length(e.list),
+        playing: e.playing, shuffled: e.shuffled, repeat: e.repeat, volume: e.volume, level: e.level, song: e.told,
+        trouble: e.trouble, troubles: e.troubles, starts: e.starts, changes: e.changes
+    }
+}
+proc list_of(e) { return [[x.id, x.path] for x in e.list] }
+
+# --- the process that plays ----------------------------------------------------------------
+
+class Server {
+    proc init(place, e) {
+        self.place := place
+        self.e := e
+        self.listener := none
+        self.clients := []             # {h, in, out, at, window, state, changes, closed}
+        self.alone_since := time_ms()
+        self.next_tick := 0
+        self.kept := ["", -1]          # what was stored: the state as text, and `changes`
+        self.next_store := 0
+    }
+
+    # False when another one is there already.
+    proc begin() {
+        try {
+            self.listener := tcp_listen("unix:" + self.place, 0)
+        } except e {
+            alloc there := false
+            try {
+                tcp_close(tcp_connect("unix:" + self.place, 0))
+                there := true
+            } except e2 { }
+            if there { return false }
+            # one that was killed left it behind
+            file_remove(self.place)
+            self.listener := tcp_listen("unix:" + self.place, 0)
+        }
+        tcp_nonblocking(self.listener, true)
+        alloc kept := load("list.json")
+        if type_of(kept) == type_of({}) {
+            alloc now := load("now.json")
+            if type_of(now) == type_of({}) { for k in dict_keys(now) { kept[k] := now[k] } }
+            self.e.remember(kept)
+        }
+        self.kept[1] := self.e.changes
+        self.kept[0] := self.short()
+        return true
+    }
+
+    # What changes from second to second is kept apart from the list, which
+    # can be long.
+    proc short() {
+        alloc s := self.e.saved()
+        dict_delete(s, "paths")
+        dict_delete(s, "homes")
+        return json.stringify(s)
+    }
+    proc keep() {
+        if self.kept[1] != self.e.changes {
+            alloc s := self.e.saved()
+            store("list.json", {paths: s.paths, homes: s.homes, at: s.at})
+            self.kept[1] := self.e.changes
+        }
+        alloc now := self.short()
+        if now != self.kept[0] {
+            store("now.json", json.parse(now))
+            self.kept[0] := now
+        }
+        return none
+    }
+
+    proc run() {
+        loop not interrupted() {
+            self.e.step()
+            alloc now := time_ms()
+            self.tell_all(now)
+            # another list is kept soon, the place in a song now and then
+            if now >= self.next_store or self.kept[1] != self.e.changes and now >= self.next_store - 9000 {
+                self.keep()
+                self.next_store := now + 10000
+            }
+            if length(self.clients) > 0 or self.e.playing {
+                self.alone_since := now
+            } elif now - self.alone_since > GRACE {
+                break
+            }
+            alloc wait := self.e.playing ? BEAT : 1000
+            alloc some := tcp_poll([self.listener, *[c.h for c in self.clients]], [c.h for c in self.clients if length(c.out) > 0], wait)
+            for h in some[0] { if h == self.listener { self.welcome() } }
+            for c in self.clients {
+                if c.h in some[0] { self.hear(c) }
+                if c.h in some[1] { self.push(c) }
+            }
+            self.clients := [c for c in self.clients if not self.is_gone(c)]
+        }
+        self.keep()
+        self.e.stop()
+        try { file_remove(self.place) } except e { }
+        return none
+    }
+    proc is_gone(c) {
+        if c.closed { try { tcp_close(c.h) } except e { } }
+        return c.closed
+    }
+    proc welcome() {
+        try {
+            alloc h := tcp_accept(self.listener)
+            tcp_nonblocking(h, true)
+            append(self.clients, {h: h, "in": to_bytes([]), out: to_bytes([]), at: 0, window: false, state: "", changes: -1, closed: false})
+        } except e { }
+        return none
+    }
+
+    proc hear(c) {
+        try {
+            alloc b := tcp_read(c.h, 1 << 20)
+            if length(b) == 0 {
+                c.closed := true
+                return none
+            }
+            c["in"] := c["in"] + b
+        } except e {
+            c.closed := true
+            return none
+        }
+        if length(c["in"]) > LONGEST {
+            c.closed := true
+            return none
+        }
+        alloc got := lines(c["in"])
+        c["in"] := got[1]
+        for text in got[0] {
+            alloc m := none
+            try { m := json.parse(text) } except e { }
+            if type_of(m) != type_of({}) { continue }
+            if has_key(m, "do") and m["do"] == "hello" { c.window := has_key(m, "window") and m.window == true }
+            if has_key(m, "do") and m["do"] == "show" { for o in self.clients { if o.window { self.say(o, {show: true}) } } }
+            act(self.e, m)
+        }
+        return none
+    }
+
+    proc tell_all(now) {
+        if length(self.clients) == 0 { return none }
+        alloc state := state_of(self.e)
+        alloc text := json.stringify(state)
+        alloc tick := self.e.playing and now >= self.next_tick
+        if tick { self.next_tick := now + 1000 }
+        alloc list := none
+        for c in self.clients {
+            if c.changes != self.e.changes {
+                if list == none { list := {"list": list_of(self.e)} }
+                c.changes := self.e.changes
+                self.say(c, list)
+            }
+            if c.state != text {
+                c.state := text
+                self.say(c, {state: state, at: self.e.position(), windows: length([o for o in self.clients if o.window])})
+            } elif tick {
+                self.say(c, {at: self.e.position()})
+            }
+        }
+        return none
+    }
+    proc say(c, what) {
+        if c.closed { return none }
+        # somebody who does not listen is left alone
+        if length(c.out) - c.at > LONGEST {
+            c.closed := true
+            return none
+        }
+        c.out := c.out[c.at:] + string_bytes(json.stringify(what) + "\n")
+        c.at := 0
+        return self.push(c)
+    }
+    proc push(c) {
+        try {
+            loop c.at < length(c.out) {
+                alloc n := tcp_write(c.h, c.out, c.at)
+                if n <= 0 { return none }
+                c.at += n
+            }
+            c.out := to_bytes([])
+            c.at := 0
+        } except e {
+            c.closed := true
+        }
+        return none
+    }
+}
+
+# The whole lines in some bytes as texts, and the bytes behind the last.
+proc lines(b) {
+    alloc out := []
+    alloc from := 0
+    loop true {
+        alloc end := bytes_find(b, 10, from)
+        if end < 0 { break }
+        append(out, bytes_to_string(b[from:end]))
+        from := end + 1
+    }
+    return [out, from == 0 ? b : b[from:]]
+}
+proc bytes_find(b, v, from) {
+    loop from < length(b) {
+        if b[from] == v { return from }
+        from += 1
+    }
+    return -1
+}
+
+# "PROGRAM --player SOCKET" is the process that plays. False when this is
+# another one.
+proc serve(args) {
+    if length(args) != 3 or args[1] != "--player" { return false }
+    alloc s := Server(args[2], engine.Engine(engine.Speaker()))
+    if s.begin() { s.run() }
+    return true
+}
+
+# --- the other end -----------------------------------------------------------------------------
+
+# To the process that plays, which is started when there is none. helper:
+# the command that starts this program again; none where there cannot be
+# another process, and then the music is played in this one.
+class Link {
+    proc init(place, helper) {
+        self.place := place
+        self.helper := helper
+        self.e := helper == none or on_windows() ? engine.Engine(engine.Speaker()) : none
+        self.h := none
+        self.process := none
+        self.window := false
+        self.coming := to_bytes([])    # what was read and is not a whole line
+        self.going := to_bytes([])     # what was not written yet
+        self.state := state_of(engine.Engine(none))
+        self.list := []
+        self.front := false            # somebody wants to see the window
+        self.windows := 0
+        self.base := [0.0, 0]          # a place in the song, and when it was there
+        self.heard := 0                # when the player last said something
+        self.begun := []               # when players were started
+        self.lost := ""                # why there is none
+        self.seen := ["", -1]          # with an engine of its own: what was passed on
+    }
+    # In tests: an engine that is here.
+    proc use(e) {
+        self.e := e
+        return none
+    }
+
+    proc tell(m) {
+        if self.e != none {
+            act(self.e, m)
+            return none
+        }
+        self.going := self.going + string_bytes(json.stringify(m) + "\n")
+        self.step()
+        return none
+    }
+
+    # Seconds from the beginning of the song. Between two messages the clock
+    # goes on.
+    proc position() {
+        if self.e != none { return self.e.position() }
+        alloc p := self.base[0]
+        if self.state.playing and self.base[1] != 0 {
+            alloc more := (time_ms() - self.base[1]) / 1000.0
+            p += more < 0 ? 0.0 : more > 1.5 ? 1.5 : more
+        }
+        return p
+    }
+
+    # Hear what is new. True when the state or the list is another one.
+    proc step() {
+        if self.e != none { return self.step_here() }
+        if self.h == none and not self.connect() { return false }
+        alloc some := false
+        try {
+            loop length(self.going) > 0 {
+                alloc n := tcp_write(self.h, self.going)
+                if n <= 0 { break }
+                self.going := self.going[n:]
+            }
+            loop length(tcp_poll([self.h], [], 0)[0]) > 0 {
+                alloc b := tcp_read(self.h, 1 << 20)
+                if length(b) == 0 { raise("it has gone") }
+                self.heard := time_ms()
+                alloc got := lines(self.coming + b)
+                self.coming := got[1]
+                for text in got[0] { if self.take(json.parse(text)) { some := true } }
+            }
+        } except e {
+            self.drop()
+            return true
+        }
+        if self.state.playing and time_ms() - self.heard > PATIENCE {
+            # it hangs, perhaps in a file that somebody made for that
+            try { process_kill(tcp_peer_user(self.h).pid, true) } except e { }
+            self.drop()
+            return true
+        }
+        return some
+    }
+    proc step_here() {
+        self.e.step()
+        alloc s := state_of(self.e)
+        alloc text := json.stringify(s)
+        alloc some := false
+        if self.seen[1] != self.e.changes {
+            self.seen[1] := self.e.changes
+            self.list := list_of(self.e)
+            some := true
+        }
+        if text != self.seen[0] {
+            self.seen[0] := text
+            self.state := s
+            some := true
+        }
+        return some
+    }
+    proc take(m) {
+        alloc some := false
+        if has_key(m, "list") {
+            self.list := m["list"]
+            some := true
+        }
+        if has_key(m, "state") {
+            self.state := m.state
+            self.windows := m.windows
+            some := true
+        }
+        if has_key(m, "at") { self.base := [m.at * 1.0, time_ms()] }
+        if has_key(m, "show") { self.front := true }
+        return some
+    }
+    proc drop() {
+        try { tcp_close(self.h) } except e { }
+        self.h := none
+        self.coming := to_bytes([])
+        self.going := to_bytes([])
+        self.state.playing := false
+        self.base[1] := 0
+        return none
+    }
+
+    proc connect() {
+        if self.process != none {
+            try { if process_wait(self.process, 0) != none { self.process := none } } except e { self.process := none }
+        }
+        try {
+            self.h := tcp_connect("unix:" + self.place, 0)
+        } except e {
+            alloc now := time_ms()
+            self.begun := [t for t in self.begun if now - t < 30000]
+            if self.process == none and length(self.begun) < 3 {
+                append(self.begun, now)
+                try {
+                    self.process := process_start([*self.helper, "--player", self.place], {stdin: "null", stdout: "null", stderr: "null", group: true, dir: "/"}).process
+                } except e2 { self.lost := e2 }
+            }
+            return false
+        }
+        tcp_nonblocking(self.h, true)
+        self.heard := time_ms()
+        self.lost := ""
+        if self.window { self.going := string_bytes(json.stringify({"do": "hello", window: true}) + "\n") + self.going }
+        return true
+    }
+    # Does one play already?
+    proc there() {
+        if self.h != none { return true }
+        try {
+            self.h := tcp_connect("unix:" + self.place, 0)
+            tcp_nonblocking(self.h, true)
+            return true
+        } except e { return false }
+    }
+    # Wait until it has taken what it was told, and has answered. For a
+    # command in a terminal.
+    proc settle(ms) {
+        alloc until := time_ms() + ms
+        loop time_ms() < until {
+            self.step()
+            if self.e != none or self.h != none and length(self.going) == 0 and self.base[1] != 0 { return true }
+            sleep_ms(20)
+        }
+        return false
+    }
+    proc close() {
+        if self.e != none { self.e.stop() }
+        if self.h != none { try { tcp_close(self.h) } except e { } }
+        self.h := none
+        return none
+    }
+}

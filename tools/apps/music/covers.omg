@@ -1,0 +1,184 @@
+;;;omg
+
+# tools/apps/music/covers.omg
+#
+# The pictures of albums: the one inside of a file with music, or
+# "cover.jpg" and the like beside it. Another process unpacks them, two at
+# a time.
+#
+#     alloc c := covers.Covers(helper)
+#     c.get(path, 132)       # an icon for the toolkit, false when there is none, or none: not known yet
+#     c.ask(path, 132)       # read it, if there is room for one more
+#     if c.step() { ... }    # something has come
+
+import "../../audio/source.omg" as source
+import "../../audio/tags.omg" as tags
+import "../../draw/image.omg" as image
+import "../../ui/icons.omg" as icons
+import "../files/sys.omg" as sys
+import "../pictures/read.omg" as read
+import "lists.omg" as lists
+
+alloc NAMES := ["cover", "folder", "front", "album", "albumart"]
+alloc ENDS := [".jpg", ".jpeg", ".png", ".webp", ".gif"]
+alloc BIG := 1 << 25                   # bytes of a picture beside the music
+alloc AT_ONCE := 2
+alloc KEPT := 300                      # pictures
+alloc PATIENCE := 15000                # ms for one
+
+# The bytes of the picture that belongs to a song, or false.
+proc bytes_for(p) {
+    try {
+        alloc src := source.File(p)
+        try {
+            alloc t := tags.read(src, true)
+            if t.picture != false { return t.picture }
+        } finally { src.close() }
+    } except e { }
+    alloc folder := sys.parent(p)
+    alloc best := ""
+    alloc rank := 1000
+    try {
+        for name in read_dir(folder) {
+            alloc low := lists.plain(name)
+            for i, a in NAMES {
+                for j, b in ENDS {
+                    if low == a + b and i * 10 + j < rank {
+                        best := sys.join(folder, name)
+                        rank := i * 10 + j
+                    }
+                }
+            }
+        }
+        if best == "" or file_size(best) > BIG { return false }
+        alloc h := file_open(best, "rb")
+        try { return file_read(h, BIG) } finally { file_close(h) }
+    } except e { return false }
+}
+
+# The picture itself, small enough for a square: [w, h, bytes] or false.
+proc picture_for(p, size) {
+    alloc b := bytes_for(p)
+    if b == false { return false }
+    try {
+        alloc im := image.upright(b)
+        return im == false ? false : read.fitted(im, size)
+    } except e { return false }
+}
+
+# "PROGRAM --cover SIZE PATH" is the process that unpacks one. False when
+# this is another one.
+proc serve(args) {
+    if length(args) != 4 or args[1] != "--cover" { return false }
+    alloc im := picture_for(args[3], int(args[2]))
+    if im == false {
+        print("0 0\n")
+        return true
+    }
+    print(f"{im[0]} {im[1]}\n")
+    alloc at := 0
+    loop at < length(im[2]) {
+        print(bytes_to_string(im[2][at:at + 65536]))
+        at += 65536
+    }
+    return true
+}
+
+class Covers {
+    proc init(helper) {
+        self.helper := helper
+        self.pictures := {}            # by size and path
+        self.names := []               # the same, the oldest first
+        self.jobs := []                # {key, p, b, since}
+    }
+    proc key(p, size) { return f"{size} {p}" }
+    proc get(p, size) {
+        alloc k := self.key(p, size)
+        return has_key(self.pictures, k) ? self.pictures[k] : none
+    }
+    # Read it, unless it is there or on its way. False when it has to wait.
+    proc ask(p, size) {
+        alloc k := self.key(p, size)
+        if has_key(self.pictures, k) { return true }
+        for j in self.jobs { if j.key == k { return true } }
+        if length(self.jobs) >= AT_ONCE { return false }
+        if self.helper == none {
+            alloc im := picture_for(p, size)
+            self.keep(k, im)
+            return true
+        }
+        try {
+            append(self.jobs, {key: k, p: process_start([*self.helper, "--cover", f"{size}", p], {stdin: "null", stdout: "pipe", stderr: "null"}), b: to_bytes([]), since: time_ms()})
+        } except e { self.keep(k, false) }
+        return true
+    }
+    proc keep(k, im) {
+        if length(self.names) >= KEPT {
+            dict_delete(self.pictures, self.names[0])
+            self.names := self.names[1:]
+        }
+        append(self.names, k)
+        self.pictures[k] := im == false ? false : icons.from(im)
+        return none
+    }
+    # True when a picture has come.
+    proc step() {
+        alloc some := false
+        for j in self.jobs[:] {
+            alloc over := time_ms() - j.since > PATIENCE
+            try {
+                loop not over and length(tcp_poll([j.p.stdout], [], 0)[0]) > 0 {
+                    alloc more := tcp_read(j.p.stdout, 1 << 18)
+                    if length(more) == 0 { over := true } else { j.b := j.b + more }
+                }
+            } except e { over := true }
+            if over {
+                self.end(j)
+                self.keep(j.key, unpacked(j.b))
+                some := true
+            }
+        }
+        return some
+    }
+    proc end(j) {
+        self.jobs := [o for o in self.jobs if o.key != j.key]
+        try { tcp_close(j.p.stdout) } except e { }
+        try {
+            if process_wait(j.p.process, 0) == none {
+                process_stop(j.p.process, true)
+                process_wait(j.p.process, -1)
+            }
+        } except e { }
+        return none
+    }
+    # All files may be others now, or only that of one song.
+    proc forget() {
+        self.pictures := {}
+        self.names := []
+        return none
+    }
+    proc forget_one(p) {
+        for k in self.names { if k[str_find(k, " ") + 1:] == p { dict_delete(self.pictures, k) } }
+        self.names := [k for k in self.names if has_key(self.pictures, k)]
+        return none
+    }
+    proc stop() {
+        for j in self.jobs[:] { self.end(j) }
+        return none
+    }
+}
+
+# What came through the pipe: "W H", a new line, and four bytes for each
+# pixel.
+proc unpacked(b) {
+    alloc end := 0
+    loop end < length(b) and end < 20 and b[end] != 10 { end += 1 }
+    alloc w := 0
+    alloc h := 0
+    alloc second := false
+    for c in b[0:end] {
+        if c == 32 { second := true } elif c < 48 or c > 57 or w > 10000 or h > 10000 { return false } elif second { h := h * 10 + c - 48 } else { w := w * 10 + c - 48 }
+    }
+    if w == 0 or h == 0 or length(b) != end + 1 + w * h * 4 { return false }
+    return [w, h, b[end + 1:]]
+}

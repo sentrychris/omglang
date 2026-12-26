@@ -55,6 +55,7 @@ BESIDE=(
     init
     monitor
     pictures
+    music
     space
     calculator
     archives

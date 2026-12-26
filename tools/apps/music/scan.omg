@@ -1,0 +1,395 @@
+;;;omg
+
+# tools/apps/music/scan.omg
+#
+# Finds the songs in some folders and what their files say. It takes a
+# while and reads files that anybody may have made, so another process does
+# it, and the window goes on.
+#
+#     alloc s := scan.Scan(helper, {folders: ["/home/ada/Music"], index: "/home/ada/.cache/..."})
+#     loop not s.step() { ... }        # s.songs, s.gone, s.lists: what came; clear them when used
+#
+#     alloc s := scan.Scan(helper, {paths: ["/tmp/a.mp3", "/tmp/album", "/tmp/best.m3u"]})
+#                                      # s.order: the paths of the songs in these
+#
+# The first remembers what it found in the file `index`, and reads only
+# what is new or has changed the next time. When a file makes the process
+# end or takes too long, it is started again and told to pass that one over.
+#
+# A song is {path, title, artist, album, album_artist, genre, year, track,
+# disc, seconds, size, changed, added, cover}: `changed` is when the file was
+# written and `added` when it was found first, both in ms since 1970; `cover`
+# is whether there is a picture in the file. With `bad` there is no music in
+# it that can be played.
+
+import "std/json" as json
+import "../../audio/audio.omg" as audio
+import "../../audio/source.omg" as source
+import "../../audio/tags.omg" as tags
+import "../../lib/utf8.omg" as utf8
+import "../files/sys.omg" as sys
+import "lists.omg" as lists
+
+alloc MOST := 100000                   # songs
+alloc DEEP := 40                       # folders in folders
+alloc BATCH := 40                      # songs in one message
+alloc PATIENCE := 20000                # ms for one file
+alloc FORM := 1                        # of the index; another number: read everything again
+
+proc is_song(name) { return ends_with(name, audio.ENDS) }
+proc is_list(name) { return ends_with(name, lists.ENDS) }
+proc ends_with(name, ends) {
+    alloc dot := -1
+    for i in 0..length(name) { if name[i] == "." { dot := i } }
+    if dot <= 0 { return false }
+    alloc end := small(name[dot + 1:])
+    return end in ends
+}
+proc small(s) {
+    alloc b := string_bytes(s)
+    for i, c in b { if c >= 65 and c <= 90 { b[i] := c + 32 } }
+    return bytes_to_string(b)
+}
+
+# --- the process that looks ---------------------------------------------------------------
+
+proc say(what) { return print(json.stringify(what) + "\n") }
+
+# What there is to say about one file.
+proc song_at(p, info, added) {
+    alloc s := {
+        path: p, title: "", artist: "", album: "", album_artist: "", genre: "", year: 0, track: 0, disc: 0, seconds: 0.0,
+        size: info.size, changed: info.mtime, added: added, cover: false, bad: true
+    }
+    try {
+        alloc song := audio.open(p, false)
+        if song == false { return s }
+        s.seconds := song.total / song.rate
+        s.bad := false
+        audio.close(song)
+        alloc src := source.File(p)
+        try {
+            alloc t := tags.read(src, true)
+            for name in ["title", "artist", "album", "album_artist", "genre"] { s[name] := field(t, name) }
+            s.year := t.year
+            s.track := t.track
+            s.disc := t.disc
+            s.cover := t.picture != false
+        } finally { src.close() }
+    } except e { }
+    return s
+}
+proc field(t, name) {
+    if name == "title" { return t.title }
+    if name == "artist" { return t.artist }
+    if name == "album" { return t.album }
+    if name == "album_artist" { return t.album_artist }
+    return t.genre
+}
+
+# One who goes through folders. see(path, info) for each file with music
+# or a list of songs.
+class Walk {
+    proc init(see) {
+        self.see := see
+        self.been := {}                # folders, so that links cannot lead around in a circle
+        self.count := 0
+    }
+    proc go(folder, deep) {
+        if deep > DEEP or self.count >= MOST { return none }
+        alloc names := []
+        try {
+            alloc info := file_info(folder, true)
+            if info == none or info.kind != "dir" { return none }
+            alloc key := f"{info.dev}/{info.inode}"
+            if info.inode != 0 {
+                if has_key(self.been, key) { return none }
+                self.been[key] := true
+            }
+            names := read_dir(folder)
+        } except e { return none }
+        alloc folders := []
+        for name in lists.in_order(names) {
+            if name[0:1] == "." { continue }
+            alloc p := sys.join(folder, name)
+            if is_song(name) or is_list(name) {
+                alloc info := none
+                try { info := file_info(p, true) } except e { }
+                if info != none and info.kind == "file" {
+                    self.count += 1
+                    alloc see := self.see
+                    see(p, info)
+                    continue
+                }
+            }
+            append(folders, p)
+        }
+        for p in folders { self.go(p, deep + 1) }
+        return none
+    }
+}
+
+# {folders, index, skip}: the songs in the folders. What is in the index
+# already is not told again.
+proc look_through(job) {
+    alloc known := {}
+    alloc kept := none
+    try { kept := json.parse(bytes_to_string(whole(job.index))) } except e { }
+    if type_of(kept) == type_of({}) and has_key(kept, "form") and kept.form == FORM { for s in kept.songs { known[s.path] := s } }
+    alloc skip := {}
+    for p in job.skip { skip[p] := true }
+    alloc now := time_ms()
+    alloc all := []
+    alloc found := {}
+    alloc sheets := []
+    alloc fresh := []
+    alloc changed := false
+    proc hand_over(least) {
+        if length(fresh) > least {
+            say({songs: fresh})
+            fresh := []
+        }
+        return none
+    }
+    alloc walk := Walk(proc(p, info) {
+        if is_list(p) {
+            append(sheets, p)
+            return none
+        }
+        if has_key(found, p) { return none }
+        found[p] := true
+        alloc old := has_key(known, p) ? known[p] : none
+        alloc s := old
+        if old == none or old.size != info.size or old.changed != info.mtime {
+            say({reading: p})
+            alloc added := old == none ? now : old.added
+            if has_key(skip, p) {
+                s := song_at("", info, added)
+                s.path := p
+            } else {
+                s := song_at(p, info, added)
+            }
+            append(fresh, s)
+            changed := true
+            hand_over(BATCH - 1)
+        }
+        append(all, s)
+        return none
+    })
+    for f in job.folders { walk.go(lists.whole("/", f), 0) }
+    hand_over(0)
+    alloc gone := [p for p in dict_keys(known) if not has_key(found, p)]
+    if length(gone) > 0 { say({gone: gone}) }
+    say({sheets: sheets})
+    if job.index != "" and (changed or length(gone) > 0 or kept == none) { put(job.index, json.stringify({form: FORM, songs: all})) }
+    return none
+}
+
+# The songs that these files, folders and lists stand for, in order.
+proc paths_in(paths) {
+    alloc out := []
+    for p in paths {
+        p := lists.whole("/", p)
+        alloc info := none
+        try { info := file_info(p, true) } except e { }
+        if info != none and info.kind == "dir" {
+            Walk(proc(q, i) {
+                if is_song(q) and length(out) < MOST { append(out, q) }
+                return none
+            }).go(p, 0)
+        } elif is_list(p) {
+            for q in lists.read(p) { append(out, q) }
+        } else { append(out, p) }
+    }
+    return out[0:MOST]
+}
+
+# {paths, skip}: which songs they stand for, and what their files say.
+proc look_at(job) {
+    alloc order := paths_in(job.paths)
+    alloc songs := []
+    alloc had := {}
+    alloc now := time_ms()
+    for p in order {
+        if has_key(had, p) { continue }
+        had[p] := true
+        alloc info := none
+        try { info := file_info(p, true) } except e { }
+        if info == none { continue }
+        say({reading: p})
+        alloc s := song_at(p in job.skip ? "" : p, info, now)
+        s.path := p
+        append(songs, s)
+        if length(songs) >= BATCH {
+            say({songs: songs})
+            songs := []
+        }
+    }
+    if length(songs) > 0 { say({songs: songs}) }
+    say({order: order})
+    return none
+}
+
+proc whole(p) {
+    alloc h := file_open(p, "rb")
+    try { return file_read(h) } finally { file_close(h) }
+}
+# The old file is replaced when the new one is whole.
+proc put(p, text) {
+    try {
+        make_dirs(sys.parent(p))
+        alloc h := file_open(p + ".new", "wb")
+        try { file_write(h, string_bytes(text)) } finally { file_close(h) }
+        file_rename(p + ".new", p)
+    } except e { }
+    return none
+}
+proc make_dirs(folder) {
+    if folder == "" or is_dir(folder) { return none }
+    alloc up := sys.parent(folder)
+    if up != folder { make_dirs(up) }
+    make_dir(folder)
+    return none
+}
+
+# "PROGRAM --look" with the job on its input is the process that looks.
+# False when this is another one.
+proc serve(args) {
+    if length(args) != 2 or args[1] != "--look" { return false }
+    alloc job := none
+    try { job := json.parse(stdin_read()) } except e { }
+    if type_of(job) != type_of({}) { return true }
+    try {
+        if has_key(job, "folders") { look_through(job) } else { look_at(job) }
+        say({done: true})
+    } except e { }                     # nobody listens any more
+    return true
+}
+
+# --- the end in the window -------------------------------------------------------------------
+
+class Scan {
+    proc init(helper, job) {
+        self.helper := helper
+        self.job := job
+        self.songs := []               # what came, until somebody takes it
+        self.gone := []
+        self.sheets := none            # lists of songs that were found
+        self.order := none
+        self.count := 0                # songs that were read
+        self.reading := ""
+        self.skip := []
+        self.done := false
+        self.p := none
+        self.coming := to_bytes([])
+        self.heard := 0
+        self.begin()
+    }
+    proc begin() {
+        self.coming := to_bytes([])
+        self.reading := ""
+        self.heard := time_ms()
+        alloc job := {skip: self.skip}
+        for k in dict_keys(self.job) { job[k] := self.job[k] }
+        self.going := string_bytes(json.stringify(job))
+        try {
+            self.p := process_start([*self.helper, "--look"], {stdin: "pipe", stdout: "pipe", stderr: "null"})
+            tcp_nonblocking(self.p.stdin, true)
+        } except e {
+            self.p := none
+            self.done := true
+        }
+        return none
+    }
+
+    # Take what has come, for so many ms. True when it is done.
+    proc step(ms) {
+        if self.done { return true }
+        alloc until := time_ms() + ms
+        loop true {
+            if self.going != none { self.push() }
+            alloc some := false
+            try { some := length(tcp_poll([self.p.stdout], [], 0)[0]) > 0 } except e { some := true }
+            if not some { break }
+            alloc b := to_bytes([])
+            try { b := tcp_read(self.p.stdout, 1 << 18) } except e { }
+            if length(b) == 0 {
+                self.ended()
+                return self.done
+            }
+            self.heard := time_ms()
+            self.take(b)
+            if self.done or time_ms() >= until { return self.done }
+        }
+        if time_ms() - self.heard > PATIENCE { self.ended() }
+        return self.done
+    }
+    proc push() {
+        try {
+            loop length(self.going) > 0 {
+                alloc n := tcp_write(self.p.stdin, self.going)
+                if n <= 0 { return none }
+                self.going := self.going[n:]
+            }
+        } except e { }
+        self.going := none
+        try { tcp_close(self.p.stdin) } except e { }
+        return none
+    }
+    proc take(b) {
+        b := self.coming + b
+        alloc from := 0
+        for i in length(self.coming)..length(b) {
+            if b[i] == 10 {
+                alloc m := none
+                try { m := json.parse(bytes_to_string(b[from:i])) } except e { }
+                from := i + 1
+                if type_of(m) != type_of({}) { continue }
+                if has_key(m, "reading") {
+                    self.reading := m.reading
+                    self.count += 1
+                }
+                if has_key(m, "songs") { for s in m.songs { append(self.songs, s) } }
+                if has_key(m, "gone") { self.gone := [*self.gone, *m.gone] }
+                if has_key(m, "sheets") { self.sheets := m.sheets }
+                if has_key(m, "order") { self.order := m.order }
+                if has_key(m, "done") {
+                    self.done := true
+                    self.end()
+                    return none
+                }
+            }
+        }
+        self.coming := b[from:]
+        return none
+    }
+    # It has ended without a word, or hangs.
+    proc ended() {
+        alloc at := self.reading
+        self.end()
+        if at == "" or at in self.skip or length(self.skip) > 50 {
+            self.done := true
+            return none
+        }
+        append(self.skip, at)
+        self.songs := []               # it tells them again
+        return self.begin()
+    }
+    proc end() {
+        if self.p == none { return none }
+        for h in [self.going == none ? none : self.p.stdin, self.p.stdout] { if h != none { try { tcp_close(h) } except e { } } }
+        try {
+            if process_wait(self.p.process, 0) == none {
+                process_stop(self.p.process, true)
+                process_wait(self.p.process, -1)
+            }
+        } except e { }
+        self.p := none
+        return none
+    }
+    proc stop() {
+        self.end()
+        self.done := true
+        return none
+    }
+}

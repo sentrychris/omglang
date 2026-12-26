@@ -253,6 +253,7 @@ out, both end.
 | The key with the logo | The launcher |
 | Logo + 1 to 9 | That button of the bar; they are the keys, whatever they write |
 | Quieter, louder, mute (the keys with loudspeakers) | The volume for everything |
+| Play, stop, next, previous (the keys for music) | They are for the [music player](../apps/music/README.md), whatever is in front, or for the first program whose `.desktop` file has `X-OMG-MusicKeys=true`: it is run with `--toggle`, `--pause`, `--next` or `--previous` |
 | Print | A picture of the screen, in the folder `Pictures`; a message says so, and a click on it opens the picture. With the key with the logo as well it is the same |
 | Alt + Print | One of the window in front, with its frame and what lies over it |
 | Logo + D | All windows out of the way, and back |

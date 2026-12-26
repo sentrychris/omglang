@@ -77,7 +77,7 @@ same as when the user chooses.
 | `Number(name, low, high, at, fn)` | the number. `step` |
 | `Area(name, text, fn)` | the area, for many lines. `wrap`, `numbers`, `tabs`, `kind`; `inks` (colours for parts of a line), `marks` (colours behind them), `sign` (a line that something is wrong with), `framed: false` where it fills a window |
 | `List(name, items, fn)` | the list; `at` is the row chosen, `many` allows several (`picks()`), `on_open` is for two clicks or Enter |
-| `Table(name, columns, rows, fn)` | the same, with heads that sort; see `column()` |
+| `Table(name, columns, rows, fn)` | the same, with heads that sort; see `column()`. `main` is the column that says what a row is (0), the others are grey; `set_columns(columns)` for others, and rows that fit them right after |
 | `MenuBar([["File", items], ...])` | nothing |
 
 Items of a menu are `item(text, key, fn)`, `tick(text, on, fn)`,
@@ -121,6 +121,8 @@ each class.
   `OMG_THEME` before the window is made.
 - `win.copy(text)` and `win.paste()` are the clipboard.
 - `win.set_focus(widget)` gives the keyboard to a widget.
+- `win.to_front()` brings the window before those of other programs, for
+  when the user has asked for it somewhere else. Only on an X server.
 - `win.may_close := proc() { ... }` is asked when the user closes the
   window. It can say false, ask them something in a dialog, and close it
   later with `win.shut_by_user()`. `win.on_close` is called when it is
