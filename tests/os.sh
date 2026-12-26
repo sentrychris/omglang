@@ -613,7 +613,7 @@ section "OMG-OS: finding the way through a sound chip"
     sed -n '/^# === Reading the Codec/,/^# === The Stream/p' tools/os/kernel/hda.omg
     cat tests/os/codec.omg
 } > "$OS_W/codec.omg"
-codec_out=$("$OMG_NATIVE" --build --raw "$OS_W/codec.omg" "$OS_W/codec" 2>&1)
+codec_out=$("$OMG_NATIVE" --build --raw --target linux-x64 "$OS_W/codec.omg" "$OS_W/codec" 2>&1)
 if [ "$(file_magic "$OS_W/codec")" != 7f454c46 ]; then
     fail "tests/os/codec.omg builds" "$codec_out"
 elif [ "$(uname -s)-$(uname -m)" != Linux-x86_64 ]; then
@@ -637,7 +637,7 @@ section "OMG-OS: how fast the processor counts"
     sed -n '/^# === Which Measurement Is Right/,/^# === Reading It/p' tools/os/kernel/timing.omg
     cat tests/os/timing.omg
 } > "$OS_W/timing.omg"
-timing_out=$("$OMG_NATIVE" --build --raw "$OS_W/timing.omg" "$OS_W/timing" 2>&1)
+timing_out=$("$OMG_NATIVE" --build --raw --target linux-x64 "$OS_W/timing.omg" "$OS_W/timing" 2>&1)
 if [ "$(file_magic "$OS_W/timing")" != 7f454c46 ]; then
     fail "tests/os/timing.omg builds" "$timing_out"
 elif [ "$(uname -s)-$(uname -m)" != Linux-x86_64 ]; then
@@ -695,7 +695,7 @@ fi
     sed -n '/^proc cpu_cpuid_reg/,/^}/p' tools/os/kernel/cpu.omg
     cat tools/os/kernel/aes.omg tests/os/aes.omg
 } > "$OS_W/aes.omg"
-aes_out=$("$OMG_NATIVE" --build --raw "$OS_W/aes.omg" "$OS_W/aes" 2>&1)
+aes_out=$("$OMG_NATIVE" --build --raw --target linux-x64 "$OS_W/aes.omg" "$OS_W/aes" 2>&1)
 if [ "$(file_magic "$OS_W/aes")" != 7f454c46 ]; then
     fail "tests/os/aes.omg builds" "$aes_out"
 elif [ "$(uname -s)-$(uname -m)" != Linux-x86_64 ]; then
@@ -738,7 +738,7 @@ sed -e 's/^alloc HASH_MASK  *:= .*/alloc HASH_MASK := 0x1F/' \
 kernel_files tree "checksum fstree fsfree" > "$FILES_W/tree.omg"
 files_built=1
 for program in files few tree; do
-    build_out=$("$OMG_NATIVE" --build --raw "$FILES_W/$program.omg" "$FILES_W/$program" 2>&1)
+    build_out=$("$OMG_NATIVE" --build --raw --target linux-x64 "$FILES_W/$program.omg" "$FILES_W/$program" 2>&1)
     [ "$(file_magic "$FILES_W/$program")" = 7f454c46 ] || { files_built=0; fail "$program.omg builds" "$build_out"; }
 done
 build_out=$("$OMG_NATIVE" --build tests/fixtures/os/omgfs-rules.omg "$FILES_W/rules" 2>&1)
@@ -766,7 +766,7 @@ fi
 
 # What measures it also runs on Linux, and stays in order that way.
 { cat tests/fixtures/os/rawlib.omg; tail -n +2 benchmarks/os/filebench.omg; } > "$FILES_W/filebench.omg"
-build_out=$("$OMG_NATIVE" --build --raw "$FILES_W/filebench.omg" "$FILES_W/filebench" 2>&1)
+build_out=$("$OMG_NATIVE" --build --raw --target linux-x64 "$FILES_W/filebench.omg" "$FILES_W/filebench" 2>&1)
 if [ "$(file_magic "$FILES_W/filebench")" != 7f454c46 ]; then
     fail "benchmarks/os/filebench.omg builds" "$build_out"
 elif [ "$(uname -s)-$(uname -m)" != Linux-x86_64 ]; then
@@ -780,7 +780,7 @@ section "OMG-OS: FAT disks and partitions"
 
 # The kernel's own code for that, as a Linux program that has a file for a disk.
 kernel_files fat > "$OS_W/fat.omg"
-fat_out=$("$OMG_NATIVE" --build --raw "$OS_W/fat.omg" "$OS_W/fat" 2>&1)
+fat_out=$("$OMG_NATIVE" --build --raw --target linux-x64 "$OS_W/fat.omg" "$OS_W/fat" 2>&1)
 if [ "$(file_magic "$OS_W/fat")" != 7f454c46 ]; then
     fail "tests/os/fat.omg builds" "$fat_out"
 elif [ "$(uname -s)-$(uname -m)" != Linux-x86_64 ]; then

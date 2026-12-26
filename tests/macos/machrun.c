@@ -154,15 +154,19 @@ static int at_flags(L m) {
 static int hidden(L path) {
     return !strncmp((char *)path, "/proc", 5) && (((char *)path)[5] == 0 || ((char *)path)[5] == '/');
 }
+/* The last new terminal, as long as this program has not opened it: see ioctl. */
+static int unopened = -1;
+static char unopened_name[64];
 FN(openat) {
     USED;
     if (hidden(b)) return ret((errno = ENOENT, -1));
+    if (!strcmp((char *)b, unopened_name)) unopened = -1;
     if (((c & M_O_CREAT) != 0) && (on_stack & ~07777L)) stop("openat: permissions %lo", on_stack);
     return ret(openat(at_fd(a), (char *)b, oflags((uint32_t)c), (mode_t)on_stack));
 }
 FN(read) { USED; if (c > 0x7FFFFFFF) return retl((errno = EINVAL, -1)); return retl(read((int)a, (void *)b, c)); }
 FN(write) { USED; if (c > 0x7FFFFFFF) return retl((errno = EINVAL, -1)); return retl(write((int)a, (void *)b, c)); }
-FN(close) { USED; return ret(close((int)a)); }
+FN(close) { USED; if ((int)a == unopened) unopened = -1; return ret(close((int)a)); }
 FN(lseek) { USED; return retl(lseek((int)a, b, (int)c)); }
 FN(fcntl) {
     USED;
@@ -210,7 +214,7 @@ static L put_stat(int r, const struct stat *s, mstat *m) {
     if (r != 0) return ret(-1);
     memset(m, 0xA5, sizeof *m);
     m->dev = (int32_t)s->st_dev;
-    m->mode = (uint16_t)s->st_mode;
+    m->mode = S_ISLNK(s->st_mode) ? S_IFLNK | 0755 : (uint16_t)s->st_mode;    /* as umask says there */
     m->nlink = (uint16_t)s->st_nlink;
     m->ino = s->st_ino;
     m->uid = s->st_uid;
@@ -371,13 +375,22 @@ FN(ioctl) {
                  {M_TIOCSCTTY, TIOCSCTTY},
                  {M_TIOCGPGRP, TIOCGPGRP},
                  {M_TIOCSPGRP, TIOCSPGRP}};
+    /* The size of a terminal that nobody has opened yet is forgotten. */
+    if ((uint32_t)b == (uint32_t)M_TIOCSWINSZ && (int)a == unopened) return ret(0);
     for (int i = 0; i < 5; i++)
         if ((uint32_t)known[i].m == (uint32_t)b) return ret(ioctl((int)a, known[i].l, on_stack));
     stop("ioctl %lx", b);
 }
 FN(grantpt) { USED; return ret(grantpt((int)a)); }
 FN(unlockpt) { USED; return ret(unlockpt((int)a)); }
-FN(ptsname) { USED; char *p = ptsname((int)a); if (!p) retl(-1); return (L)p; }
+FN(ptsname) {
+    USED;
+    char *p = ptsname((int)a);
+    if (!p) return retl(-1), 0;
+    unopened = (int)a;
+    snprintf(unopened_name, sizeof unopened_name, "%s", p);
+    return (L)p;
+}
 FN(if_nametoindex) { USED; unsigned n = if_nametoindex((char *)a); if (!n) retl(-1); return ret(n); }
 
 /* --- time --- */
