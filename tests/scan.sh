@@ -9,7 +9,8 @@
 #      silence, and Ctrl+C in the middle.
 #   4. Finding them: on the network, with a made-up service of names, and on USB, without a
 #      cable, behind the service of tools/print/usb.
-#   5. The files read by poppler, and the made-up scanner used by SANE, where these are
+#   5. The window (tests/scan/dialog_test.omg), without a screen, and then the program.
+#   6. The files read by poppler, and the made-up scanner used by SANE, where these are
 #      installed.
 #
 # Nothing here has ever been near a real scanner.
@@ -39,7 +40,7 @@ build_part() {
     "$OMG_NATIVE" --check "$1.omg" > "$2.check" 2>&1
     "$OMG_NATIVE" --build "$1.omg" "$2" > "$2.build" 2>&1
 }
-PARTS=(tools/scan/scan tools/print/usb/usb_printers tests/scan/{parts,scanner} tests/print/{names,printer,usb_test} tests/usb/stand_in)
+PARTS=(tools/scan/scan tools/print/usb/usb_printers tests/scan/{parts,scanner,dialog_test} tests/print/{names,printer,usb_test} tests/usb/stand_in)
 JOBS=""
 for part in "${PARTS[@]}"; do
     build_part "$part" "$W/bin/${part##*/}" &
@@ -279,6 +280,30 @@ assert_contains "one on USB that is called like another one" "Office Laser (USB)
 kill "$USB_PID"
 wait "$USB_PID"
 exec 7>&-
+
+# === The window =============================================================
+# With a scanner and a home of its own.
+section "Scanning: the window"
+scanner_start desk all 0
+mkdir -p "$W/desk-home"
+own_home() { env -u OMG_SCALE -u OMG_THEME HOME="$W/desk-home" OMG_FONTS=tools/draw/fonts "$@"; }
+while IFS= read -r line; do
+    case "$line" in
+        *FAILED*|*Error*|*Traceback*|*"exit code "[1-9]*) fail "the window: ${line%%: FAILED*}" "$line" ;;
+        *) pass "the window: $line" ;;
+    esac
+done < <(own_home "$W/bin/dialog_test" "$W/parts" "$PORT" "$W/desk" 2>&1; echo "it got to the end, exit code $?")
+show_window() {
+    local pid
+    own_home "$W/bin/omg-scan" > "$W/window.out" 2>&1 < /dev/null &
+    pid=$!
+    sleep 2
+    assert_eq "the program opens its window and goes on" "running" "$(kill -0 $pid 2> /dev/null && echo running; cat "$W/window.out")"
+    kill $pid 2> /dev/null
+    wait $pid 2> /dev/null
+}
+with_display show_window
+assert_eq "the window leaves nothing behind" "" "$(ls "$W/tmp")"
 
 # === Others =================================================================
 section "Scanning: with the programs of others"

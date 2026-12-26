@@ -1,0 +1,565 @@
+;;;omg
+
+# tools/scan/lib/dialog.omg: what the window that scans shows and does, apart from window.omg
+# so that tests/scan/dialog_test.omg can drive it with no window on a screen:
+#
+#     alloc d := Dialog(win)
+#     win.show(d.root)
+#     d.begin()
+#
+# On the left is what can be chosen, on the right the pages that are there already, to be
+# turned, put in order and thrown away before they are saved. What takes time (looking for
+# scanners, scanning, making a picture small, saving) a second process does.
+
+import "../../lang/say.omg" as say
+import "../../lib/clock.omg" as clock
+import "../../print/lib/known.omg" as names
+import "../../print/lib/task.omg" as task
+import "../../ui/ui.omg" as ui
+import "../../unix/lib/cmd.omg" as cmd
+import "escl.omg" as escl
+import "find.omg" as find
+import "known.omg" as known
+import "paper.omg" as paper
+import "save.omg" as save
+import "sheet.omg" as sheet
+import "stack.omg" as stack
+import "std/json" as json
+import "std/list" as lists
+import "std/path" as path
+import "std/str" as str
+
+alloc AGAIN := 10000            # ms after which the scanner is asked again how it is
+alloc FINE := 300               # dots to an inch, for whoever has not chosen
+
+# say these
+alloc PLACES := {glass: "The glass", feeder: "The feeder", both: "The feeder, both sides"}
+alloc KINDS := [["PDF", [".pdf"]], ["JPEG", [".jpg", ".jpeg"]], ["PNG", [".png"]]]
+
+# One that is told to end, and not just ended: it has to tell the scanner.
+class Gentle extends task.Task {
+    proc stop() {
+        if self.h == none { return none }
+        try { process_kill(self.child, false) } except e { }
+        return self.close()
+    }
+}
+
+# Why something did not work, as a sentence for people.
+proc sentence(why) { return str.ends_with(why, ".") ? say.of(why) : say.sentence(say.of(why)) }
+
+class Dialog {
+    proc init(win) {
+        self.win := win
+        self.scanners := []             # {name, uri, known}
+        self.at := none                 # the one that is chosen
+        self.s := none                  # what it can do, when that is known
+        self.place := escl.GLASS        # where it scans when nobody has said it
+        self.asked := ""                # the one that is being asked
+        self.wish := ""                 # the usual one, as long as it was not found
+        self.chose := {}                # source, color, dpi and paper, where the user has chosen
+        self.papers := []               # words of paper.omg, in the order of the list
+        self.fine := []                 # resolutions, the same
+        self.pages := []                # as in save.omg, with `view` for the window
+        self.page := 0
+        self.folder := none             # where they are until they are saved
+        self.count := 0                 # how many scans there were: each has a folder in it
+        self.unsaved := false
+        self.tasks := []
+        self.job := none                # the task that scans or saves
+        self.scans := false             # which of these it does
+        self.looks := []                # pages that have no view yet
+        self.searching := false
+        self.asks_where := ui.save_file
+        self.on_done := none
+        self.make()
+    }
+
+    # --- what is in the window ---
+
+    proc make() {
+        self.scanner := ui.Choice("Scanner", [], -1, proc(at) {
+            self.wish := ""
+            self.take(self.scanners[at])
+        })
+        self.trouble := ui.set(ui.Label(""), {kind: "small", color: "muted", wrap: true, widest: 260, role: "status"})
+        self.source := ui.Choice("From", [], -1, proc(at) { self.chose.source := self.s.sources[at].word  self.fill() })
+        self.both := false              # can it do colour and gray?
+        self.color := ui.Check("In colour", true, proc(on) { self.chose.color := on  self.fill() })
+        self.dpi := ui.Choice("Resolution", [], -1, proc(at) { self.chose.dpi := self.fine[at] })
+        self.size := ui.Choice("Paper", [], -1, proc(at) { self.chose.paper := self.papers[at] })
+        # Enter scans, wherever one is
+        for c in [self.scanner, self.source, self.dpi, self.size] { c.enter_opens := false }
+        self.scan := ui.set(ui.Button("Scan", proc() { self.begin_scan() }), {primary: true})
+        self.other := ui.Button("Add a scanner…", proc() { self.ask_address() })
+        alloc form := ui.set(ui.Grid([
+            self.row(self.scanner), [ui.Label(""), self.trouble], self.row(self.source), [ui.Label(""), self.color],
+            self.row(self.dpi), self.row(self.size), [ui.Label(""), ui.Row([self.scan, ui.Space()])], [ui.Label(""), ui.Row([self.other, ui.Space()])]
+        ]), {columns: [0, 1]})
+
+        self.sheet := ui.set(sheet.Sheet(), {grow: 1})
+        self.sheet.name := say.of("Page")
+        self.sheet.on_step := proc(by) { self.step_to(by) }
+        proc small(icon, tip, fn) { return ui.set(ui.Button("", fn), {icon: icon, flat: true, tip: tip}) }
+        # say: "Move this page one place forward", "Move this page one place back", "Remove this page"
+        self.before := small("left", "Previous page", proc() { self.step_to(-1) })
+        self.after := small("right", "Next page", proc() { self.step_to(1) })
+        self.where := ui.set(ui.Label(""), {role: "status"})
+        self.left := small("turn_left", "Turn left", proc() { self.turn(-1) })
+        self.right := small("turn_right", "Turn right", proc() { self.turn(1) })
+        self.earlier := small("back", "Move this page one place forward", proc() { self.move(-1) })
+        self.later := small("forward", "Move this page one place back", proc() { self.move(1) })
+        self.trash := small("trash", "Remove this page", proc() { self.remove() })
+        alloc bar := ui.Row([self.left, self.right, ui.Space(), self.before, self.where, self.after, ui.Space(), self.earlier, self.later, self.trash])
+        alloc right := ui.set(ui.Column([self.sheet, bar]), {grow: 1, gap: 6})
+
+        self.bar := ui.set(ui.Progress("Scanning", -1), {shown: false, grow: 1})
+        self.says := ui.set(ui.Label(""), {kind: "small", color: "muted", role: "status"})
+        self.stop := ui.Button("Close", proc() { self.cancel() })
+        self.save := ui.Button("Save…", proc() { self.ask_where() })
+        alloc bottom := ui.Row([self.bar, self.says, ui.Space(), self.stop, self.save])
+        alloc top := ui.set(ui.Row([ui.set(ui.Scroll(form), {width: 380}), right]), {grow: 1, gap: 16, align: "fill"})
+        self.root := ui.set(ui.Column([top, bottom]), {pad: 14, gap: 12})
+        for [keys, fn] in [["Escape", proc() { self.cancel() }], ["Ctrl+S", proc() { self.ask_where() }], ["Ctrl+R", proc() { self.turn(1) }], ["Ctrl+L", proc() { self.turn(-1) }], ["Delete", proc() { self.remove() }]] { self.win.shortcut(keys, fn) }
+        self.win.may_close := proc() { return self.may_close() }
+        self.show()
+        return none
+    }
+    proc row(w) { return [ui.set(ui.Label(w.name), {color: "muted", whole: true}), w] }
+    proc tell(what) {
+        self.trouble.set_text(what)
+        return none
+    }
+
+    # --- scanners ---
+
+    proc begin() {
+        alloc usual := ""
+        try {
+            self.scanners := [{**s, known: true} for s in known.all()]
+            usual := known.usual()
+        } except e { ui.message(self.win, "Your scanners could not be read", sentence(cmd.why(e)), "error") }
+        # SCANNER can also be an address.
+        if str.contains(usual, "://") and length([s for s in self.scanners if s.uri == usual]) == 0 { append(self.scanners, {name: usual, uri: usual, known: true}) }
+        alloc first := names.one(self.scanners, usual)
+        for s in self.scanners { if s.uri == usual { first := s } }
+        if first == none {
+            self.wish := usual
+            if length(self.scanners) > 0 { first := self.scanners[0] }
+        }
+        self.searching := true
+        self.win.every(60, proc() { self.step() })
+        self.win.every(AGAIN, proc() { if self.at != none and self.job == none { self.ask() } })
+        self.start(proc(tell) { for s in find.scanners() { tell(json.stringify(s)) } },
+            proc(line) { self.found(line) },
+            proc() {
+                self.searching := false
+                self.none_there()
+            })
+        # say this
+        if first == none { self.tell("Looking for scanners…") } else { self.take(first) }
+        return self.ready()
+    }
+    proc none_there() {
+        # say this
+        if self.at == none and length(self.scanners) == 0 {
+            self.tell("No scanner was found, neither on this network nor on USB.")
+            # Nothing else can be done now, so the keyboard is there already.
+            if self.win.focused == none or self.win.focused.id == self.scan.id { self.win.set_focus(self.other) }
+        }
+        return none
+    }
+    # One that is found while the window is open joins the list and changes nothing else,
+    # unless it is the usual one and nobody has done anything yet.
+    proc found(line) {
+        if str.starts_with(line, "error ") { return none }
+        alloc more := names.others(self.scanners, [json.parse(line)])
+        if length(more) == 0 { return none }
+        append(self.scanners, {name: more[0].name, uri: more[0].uri, known: false})
+        if self.wish != "" and names.one(more, self.wish) != none and self.job == none and self.count == 0 {
+            self.wish := ""
+            return self.take(self.scanners[length(self.scanners) - 1])
+        }
+        return self.at == none ? self.take(self.scanners[0]) : self.list()
+    }
+    proc list() {
+        self.scanner.set_options([s.name for s in self.scanners])
+        self.scanner.set_at(-1)
+        for i, s in self.scanners { if self.at != none and s.uri == self.at.uri { self.scanner.set_at(i) } }
+        return none
+    }
+    proc take(s) {
+        self.at := s
+        self.s := none
+        self.list()
+        # say this
+        self.tell("Asking the scanner…")
+        self.ask()
+        return self.ready()
+    }
+    # Asks the scanner what it can do, and after that how it is.
+    proc ask() {
+        alloc uri := self.at.uri
+        if self.asked == uri { return none }
+        self.asked := uri
+        alloc knows := self.s
+        self.start(proc(tell) { tell(json.stringify({s: knows ?? escl.look(uri), how: escl.status(uri)})) },
+            proc(line) {
+                if self.at == none or self.at.uri != uri { return none }
+                if str.starts_with(line, "error ") {
+                    alloc why := cmd.why(line[6:])
+                    self.s := none
+                    # What the system says about a connection helps nobody here.
+                    self.tell(why in [escl.WORDS[key] for key in escl.WORDS] ? say.of(why) : say.of("The scanner does not answer."))
+                    return self.ready()
+                }
+                alloc said := json.parse(line)
+                alloc new := self.s == none
+                self.s := said.s
+                alloc place := stack.place_by(self.s, said.how)
+                if new or place != self.place {
+                    self.place := place
+                    self.fill()
+                }
+                if new and self.win.focused != none and self.win.focused.id == self.other.id {
+                    self.scan.enable(self.job == none)
+                    self.win.set_focus(self.scan)
+                }
+                alloc state := said.how
+                # say this
+                self.tell(escl.complaint(state, escl.GLASS) != "" ? say.of(escl.complaint(state, escl.GLASS)) : state != none and state.feeder == "ScannerAdfLoaded" ? "There is paper in the feeder." : state != none and state.feeder != "" and escl.trouble(state.feeder) != escl.EMPTY ? say.of(escl.trouble(state.feeder)) : "")
+                return self.ready()
+            },
+            proc() { if self.asked == uri { self.asked := "" } })
+        return none
+    }
+
+    # What can be chosen with this scanner. What the user has chosen stays if it can.
+    proc fill() {
+        if self.s == none { return none }
+        alloc get := proc(key, other) { return has_key(self.chose, key) ? self.chose[key] : other }
+        alloc x := escl.find(self.s, get("source", self.place)) ?? escl.find(self.s, self.place) ?? self.s.sources[0]
+        self.source.set_options([PLACES[y.word] for y in self.s.sources])
+        for i, y in self.s.sources { if y.word == x.word { self.source.set_at(i) } }
+        alloc color := escl.has_color(x, true) and (get("color", true) or not escl.has_color(x, false))
+        self.both := escl.has_color(x, true) and escl.has_color(x, false)
+        self.color.enable(self.both)
+        self.color.set_on(color)
+        alloc best := escl.nearest(x, color, get("dpi", FINE))[1]
+        # One that was chosen for another scanner need not be one of the usual ones.
+        self.fine := lists.sort(lists.unique(escl.choices(x, color) + [best]))
+        self.dpi.set_options([say.fill("{1} dpi", [n]) for n in self.fine])
+        for i, n in self.fine { if n == best { self.dpi.set_at(i) } }
+        alloc papers := [p for p in paper.PAPERS if paper.fits(x, [p[2], p[3]])]
+        self.papers := [p[0] for p in papers] + ["all"]
+        # say this
+        self.size.set_options([p[1] for p in papers] + ["All of it"])
+        alloc size := get("paper", paper.usual())
+        self.size.set_at(length(self.papers) - 1)
+        for i, word in self.papers { if word == size { self.size.set_at(i) } }
+        return none
+    }
+
+    proc ready() {
+        alloc free := self.job == none
+        alloc some := length(self.pages) > 0
+        self.scan.enable(free and self.s != none)
+        self.save.enable(free and some)
+        for w in [self.scanner, self.source, self.dpi, self.size, self.other] { w.enable(free and (w.id == self.scanner.id or w.id == self.other.id or self.s != none)) }
+        self.color.enable(free and self.s != none and self.both)
+        # say: "Stop"
+        self.stop.set_text(free ? "Close" : "Stop")
+        return none
+    }
+
+    # One that is not found by itself, by its address.
+    proc ask_address() {
+        alloc field := ui.set(ui.Field("Address", "", proc(f) { return f.set_bad("") }), {width: 260, limit: 300})
+        alloc bar := ui.set(ui.Progress("Looking for the scanner", -1), {shown: false})
+        alloc state := {layer: none, task: none}
+        state.layer := ui.dialog(self.win, "Add a scanner", ui.set(ui.Column([
+            ui.form([field]), ui.set(ui.paragraph("Its name or number in the network, such as 192.168.1.20. The scanner shows it in its menu."), {kind: "small", color: "muted"}), bar
+        ]), {gap: 10}), [
+            ["Cancel", none, ""],
+            ["Add", proc() {
+                alloc word := str.trim(field.text())
+                if word == "" or str.contains(word, " ") {
+                    field.set_bad("An address has no spaces in it")
+                    self.win.set_focus(field)
+                    return false
+                }
+                if state.task != none { return false }
+                bar.show(true)
+                alloc end := ""
+                state.task := self.start(proc(tell) { tell(json.stringify(find.at(word))) }, proc(line) { end := line }, proc() {
+                    state.task := none
+                    bar.show(false)
+                    if str.starts_with(end, "error ") or end == "" {
+                        field.set_bad(say.fill("There is no scanner: {1}", [say.of(end == "" ? "it broke off" : cmd.why(end[6:]))]))
+                        return self.win.set_focus(field)
+                    }
+                    self.win.take_layer(state.layer)
+                    alloc s := json.parse(end)
+                    for q in self.scanners { if q.uri == s.uri { return self.take(q) } }
+                    alloc name := s.name
+                    alloc n := 2
+                    loop names.one(self.scanners, name) != none {
+                        name := f"{s.name} {n}"
+                        n += 1
+                    }
+                    try { known.add(name, s.uri) } except e { ui.message(self.win, "The scanner was not written down", sentence(cmd.why(e)), "error") }
+                    append(self.scanners, {name: name, uri: s.uri, known: true})
+                    return self.take(self.scanners[length(self.scanners) - 1])
+                })
+                return false
+            }, "primary"]
+        ], proc() { if state.task != none { state.task.stop() } })
+        return none
+    }
+
+    # --- scanning ---
+
+    proc begin_scan() {
+        if self.job != none or self.s == none { return none }
+        if self.folder == none {
+            try { self.folder := stack.folder() } except e { return ui.message(self.win, "It cannot be scanned", sentence(cmd.why(e)), "error") }
+        }
+        alloc s := {**self.s, uri: self.at.uri}
+        alloc wish := {source: self.s.sources[self.source.at].word, color: self.color.on, dpi: self.fine[self.dpi.at], size: self.papers[self.size.at]}
+        # One that is stopped can still be writing when the next one begins.
+        self.count += 1
+        alloc folder := path.join(self.folder, f"{self.count}")
+        try { make_dir(folder) } except e { return ui.message(self.win, "It cannot be scanned", sentence(cmd.why(e)), "error") }
+        self.remember()
+        self.says.set_text("")
+        # say: "It was not scanned"
+        return self.work(true, proc(tell) {
+            interrupted()
+            stack.scan(s, wish, folder, 1, proc(p) { return tell("page " + json.stringify(p)) }, proc(word) { return tell(word) })
+            tell("done")
+        }, "It was not scanned", none)
+    }
+    # The next time it is there from the start.
+    proc remember() {
+        try {
+            if not self.at.known { known.add(self.at.name, self.at.uri) }
+            self.at.known := true
+            if known.usual() == "" { known.choose(self.at.name) }
+        } except e { }
+        return none
+    }
+    proc add(p) {
+        p.view := none
+        append(self.pages, p)
+        append(self.looks, p)
+        self.page := length(self.pages) - 1
+        self.unsaved := true
+        if length(self.looks) == 1 { self.look() }
+        return self.show()
+    }
+    # Makes the picture of a page small enough for the window, one after the other.
+    proc look() {
+        if length(self.looks) == 0 { return none }
+        alloc p := self.looks[0]
+        alloc file := p.file + ".view"
+        # It can be thrown away before its turn comes.
+        alloc there := proc() { return p.file in [q.file for q in self.pages] }
+        if not there() {
+            list_pop(self.looks, 0)
+            return self.look()
+        }
+        self.start(proc(tell) {
+            alloc im := sheet.view(p)
+            alloc h := file_open(file, "wb")
+            file_write(h, im[2])
+            file_close(h)
+            tell(json.stringify([im[0], im[1]]))
+        }, proc(line) {
+            if str.starts_with(line, "error ") { return not there() ? none : self.tell(sentence(cmd.why(line[6:]))) }
+            alloc [w, h] := json.parse(line)
+            alloc from := file_open(file, "rb")
+            try { p.view := [w, h, file_read(from)] } finally { file_close(from) }
+            file_remove(file)
+            return self.show()
+        }, proc() {
+            list_pop(self.looks, 0)
+            return self.look()
+        })
+        return none
+    }
+
+    # --- the pages ---
+
+    proc show() {
+        alloc n := length(self.pages)
+        if self.page >= n { self.page := n - 1 }
+        if self.page < 0 { self.page := 0 }
+        alloc p := n == 0 ? none : self.pages[self.page]
+        # say: "No pages yet"
+        alloc where := n == 0 ? "No pages yet" : say.fill("Page {1} of {2}", [self.page + 1, n])
+        self.where.set_text(where)
+        self.sheet.set_page(p, say.of(where))
+        self.before.enable(self.page > 0)
+        self.after.enable(self.page + 1 < n)
+        self.earlier.enable(self.page > 0)
+        self.later.enable(self.page + 1 < n)
+        for w in [self.left, self.right, self.trash] { w.enable(n > 0) }
+        return self.ready()
+    }
+    proc step_to(by) {
+        alloc to := self.page + by
+        if to < 0 or to >= length(self.pages) { return none }
+        self.page := to
+        return self.show()
+    }
+    proc changed() {
+        self.unsaved := length(self.pages) > 0
+        self.says.set_text("")
+        return self.show()
+    }
+    proc turn(by) {
+        if length(self.pages) == 0 or self.saves() { return none }
+        self.pages[self.page].turns := (self.pages[self.page].turns + by) % 4
+        return self.changed()
+    }
+    proc move(by) {
+        alloc to := self.page + by
+        if to < 0 or to >= length(self.pages) or self.saves() { return none }
+        alloc p := list_pop(self.pages, self.page)
+        self.pages := self.pages[:to] + [p] + self.pages[to:]
+        self.page := to
+        return self.changed()
+    }
+    proc remove() {
+        if length(self.pages) == 0 or self.saves() { return none }
+        alloc at := self.page
+        return ui.confirm(self.win, say.fill("Remove page {1}?", [at + 1]), "It would have to be scanned again.", "Remove", true, proc() {
+            alloc p := list_pop(self.pages, at)
+            try { file_remove(p.file) } except e { }
+            return self.changed()
+        })
+    }
+    proc saves() { return self.job != none and not self.scans }
+
+    # --- saving ---
+
+    proc ask_where() {
+        if self.job != none or length(self.pages) == 0 { return none }
+        alloc c := clock.local(time_ms())
+        alloc name := say.fill("Scan {1}", [f"{c.year}-{cmd.two(c.month)}-{cmd.two(c.day)}"])
+        # say: "Save the pages"
+        return self.asks_where(self.win, {title: "Save the pages", name: name, kinds: KINDS}, proc(to) { self.save_as(to) })
+    }
+    proc save_as(to) {
+        alloc kind := save.kind_of(to)
+        # say this
+        if kind == none { return ui.message(self.win, "It was not saved", "The name has to end in .pdf, .jpg or .png.", "error") }
+        # One name was asked about already, but not those with numbers.
+        alloc there := length(self.pages) == 1 or kind == "pdf" ? [] : [file for file in save.names(to, kind, length(self.pages)) if file_exists(file)]
+        if length(there) == 0 { return self.write(to, kind) }
+        return ui.confirm(self.win, say.fill("Replace {1}?", [path.basename(there[0])]), "Several pages become pictures with numbers, and there are files with these names.", "Replace", true, proc() { self.write(to, kind) })
+    }
+    proc write(to, kind) {
+        alloc pages := [{**p, view: none} for p in self.pages]
+        return self.work(false, proc(tell) {
+            interrupted()
+            save.all(pages, to, kind)
+            tell("done")
+        }, "It was not saved", proc() {
+            self.unsaved := false
+            alloc all := save.names(to, kind, length(pages))
+            self.says.set_text(length(all) == 1 ? say.fill("Saved as {1}", [path.basename(to)]) : say.fill("Saved as {1} to {2}", [path.basename(all[0]), path.basename(all[length(all) - 1])]))
+        })
+    }
+
+    # The one thing that is going on. `fails` is the title when it goes wrong.
+    proc work(scans, what, fails, then) {
+        self.scans := scans
+        # say: "Scanning"
+        # say: "Saving"
+        self.name_bar(scans ? "Scanning" : "Saving")
+        self.bar.show(true)
+        alloc end := ""
+        self.job := Gentle(what,
+            proc(line) {
+                if str.starts_with(line, "page ") { return self.add(json.parse(line[5:])) }
+                # say: "The scanner is busy"
+                if line == "busy" { return self.name_bar("The scanner is busy") }
+                if line == "page" or line == "wait" { return self.name_bar("Scanning") }
+                end := line
+            },
+            proc() {
+                self.job := none
+                self.bar.show(false)
+                self.says.set_text("")
+                self.ready()
+                # there is less paper in it now
+                if scans { self.ask() }
+                if end == "done" { return then == none ? none : then() }
+                return ui.message(self.win, fails, sentence(end == "" ? "it broke off" : cmd.why(end[6:])), "error")
+            })
+        append(self.tasks, self.job)
+        return self.ready()
+    }
+    proc name_bar(text) {
+        alloc name := say.of(text)
+        if self.bar.name != name {
+            self.bar.name := name
+            self.bar.damage()
+        }
+        self.says.set_text(text)
+        return none
+    }
+
+    # --- the end ---
+
+    # The button at the bottom, and Escape: stops what is going on, or closes the window.
+    proc cancel() {
+        if self.job == none { return self.may_close() ? self.close() : none }
+        self.job.stop()
+        self.tasks := [t for t in self.tasks if t.h != none]
+        self.job := none
+        self.bar.show(false)
+        self.says.set_text("")
+        return self.ready()
+    }
+    proc may_close() {
+        if not self.unsaved { return true }
+        ui.dialog(self.win, "The pages are not saved", ui.paragraph("If you close the window now, they have to be scanned again."), [
+            ["Cancel", none, ""],
+            ["Throw them away", proc() {
+                self.unsaved := false
+                self.close()
+            }, "danger"],
+            ["Save…", proc() {
+                self.win.after(1, proc() { self.ask_where() })
+            }, "primary"]
+        ], none)
+        return false
+    }
+    proc close() {
+        self.end()
+        if self.on_done != none { return self.on_done() }
+        return self.win.quit()
+    }
+    proc end() {
+        for t in self.tasks { t.stop() }
+        self.tasks := []
+        if self.folder != none { stack.clear(self.folder) }
+        self.folder := none
+        return none
+    }
+
+    # --- second processes ---
+
+    proc start(work, on_line, on_end) {
+        alloc t := task.Task(work, on_line, on_end)
+        append(self.tasks, t)
+        return t
+    }
+    proc step() {
+        for t in self.tasks[:] { t.step() }
+        self.tasks := [t for t in self.tasks if t.h != none]
+        return none
+    }
+}
