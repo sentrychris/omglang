@@ -35,6 +35,7 @@ replaced it.
 | [32](0032-machine-code-for-arm.md) | Machine code for ARM comes from the same back end, with its instructions apart | accepted; built |
 | [33](0033-machine-code-for-macos.md) | Programs for macOS call its C library, and `omg` writes and signs the file | accepted; built |
 | [34](0034-sleep.md) | Sleep is standing still, and a program decides when | accepted; built, on no real notebook yet |
+| [37](0037-wifi-as-a-program.md) | Wi-Fi is a program, not a part of the kernel | accepted; built, with no real adapter yet |
 
 To add one, copy the headings of a page here: *Context*, *Decision*,
 *Why not something else*, *Consequences*. Keep it to a page.
