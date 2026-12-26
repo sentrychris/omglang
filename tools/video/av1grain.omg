@@ -1,0 +1,254 @@
+;;;omg
+
+# tools/video/av1grain.omg
+#
+# Film grain of AV1 (7.18.3 of the standard). Grain costs many bits, so a film leaves it out and
+# says how it looked; the decoder makes some like it and puts it over a picture before that
+# is shown. Pictures that others refer to stay without it.
+
+import "av1tables.omg" as tables
+
+proc get(p, o) { return p[o] | p[o + 1] << 8 }
+
+# --- a piece of grain ----------------------------------------------------------------------------------
+#
+# Numbers that look random, each made from its neighbours above and on the left with a few factors: 82 x 73 of them for
+# the bright samples, and for the colours as many as they need.
+
+alloc chance := 0
+proc next(bits) {                           # get_random_number
+    alloc r := chance
+    chance := r >> 1 | ((r ^ r >> 1 ^ r >> 3 ^ r >> 12) & 1) << 15
+    return chance >> 16 - bits
+}
+proc noise(seed, w, h, shift) {
+    chance := seed
+    alloc out := list_repeat(0, 82 * 73)
+    alloc half := 1 << shift >> 1
+    for y in 0..h { for x in 0..w { out[y * 82 + x] := tables.GRAIN[next(11)] + half >> shift } }
+    return out
+}
+# bright: false, or the grain of the bright samples that this one follows a little, with the last factor.
+proc smoothed(p, w, h, g, by, bright, ssx, ssy, low, high) {
+    alloc lag := int(g.lag)
+    alloc shift := int(g.ar_shift)
+    alloc half := 1 << shift >> 1
+    alloc factors := [int(v) for v in by]
+    alloc offsets := []
+    for dy in -lag..1 { for dx in -lag..lag + 1 { if dy < 0 or dx < 0 { append(offsets, dy * 82 + dx) } } }
+    alloc n := length(offsets)
+    for y in 3..h {
+        for x in 3..w - 3 {
+            alloc o := y * 82 + x
+            alloc s := half
+            for i in 0..n { s += p[o + offsets[i]] * factors[i] }
+            if bright != false {
+                alloc from := ((y - 3 << ssy) + 3) * 82 + (x - 3 << ssx) + 3
+                alloc v := bright[from]
+                if ssx == 1 { v += bright[from + 1] }
+                if ssy == 1 { v += bright[from + 82] + (ssx == 1 ? bright[from + 83] : 0) }
+                s += (v + (1 << ssx + ssy >> 1) >> ssx + ssy) * factors[n]
+            }
+            alloc v := p[o] + (s >> shift)
+            p[o] := v < low ? low : (v > high ? high : v)
+        }
+    }
+    return p
+}
+
+# How strong the grain is for each brightness from 0 to 255, from a few points between which lines are drawn.
+proc strengths(points) {
+    alloc out := list_repeat(0, 257)
+    alloc n := length(points)
+    if n == 0 { return out }
+    for x in 0..points[0][0] { out[x] := int(points[0][1]) }
+    for i in 0..n - 1 {
+        alloc x0 := points[i][0]
+        alloc wide := points[i + 1][0] - x0
+        if wide <= 0 { raise("av1: a damaged picture") }
+        alloc delta := (points[i + 1][1] - points[i][1]) * ((65536 + (wide >> 1)) // wide)
+        for x in 0..wide { out[x0 + x] := int(points[i][1] + (x * delta + 32768 >> 16)) }
+    }
+    for x in points[n - 1][0]..257 { out[x] := int(points[n - 1][1]) }
+    return out
+}
+# The same for every value that a sample can have.
+proc spread(list, bits) {
+    if bits == 8 { return list }
+    alloc shift := bits - 8
+    alloc half := 1 << shift >> 1
+    alloc out := list_repeat(0, 256 << shift)
+    for v in 0..256 << shift {
+        alloc x := v >> shift
+        alloc rest := v - (x << shift)
+        out[v] := int(x == 255 ? list[x] : list[x] + ((list[x + 1] - list[x]) * rest + half >> shift))
+    }
+    return out
+}
+
+# --- over a picture -------------------------------------------------------------------------------------
+
+# The grain of 32 rows of a picture and two more, made of squares taken from random places of the piece.
+proc stripe(out, piece, seed, number, w, ssx, ssy, overlap, low, high) {
+    chance := seed ^ (number * 37 + 178 & 255) << 8 ^ (number * 173 + 105 & 255)
+    alloc rows := 34 >> ssy
+    alloc each := 34 >> ssx
+    alloc room := w + ssx >> ssx
+    alloc x := 0
+    loop x < w + 1 >> 1 {
+        alloc place := next(8)
+        alloc from := ((ssy == 1 ? 6 + (place & 15) : 9 + (place & 15) * 2) * 82) + (ssx == 1 ? 6 + (place >> 4) : 9 + (place >> 4) * 2)
+        alloc to := ssx == 1 ? x : x * 2
+        alloc n := to + each > room ? room - to : each
+        for i in 0..rows {
+            alloc o := i * ROW + to
+            alloc a := from + i * 82
+            alloc j := 0
+            if overlap and x > 0 {
+                if ssx == 1 {
+                    if n > 0 { out[o] := within(low, high, out[o] * 23 + piece[a] * 22 + 16 >> 5) }
+                    j := 1
+                } else {
+                    if n > 0 { out[o] := within(low, high, out[o] * 27 + piece[a] * 17 + 16 >> 5) }
+                    if n > 1 { out[o + 1] := within(low, high, out[o + 1] * 17 + piece[a + 1] * 27 + 16 >> 5) }
+                    j := 2
+                }
+            }
+            loop j < n {
+                out[o + j] := piece[a + j]
+                j += 1
+            }
+        }
+        x += 16
+    }
+    return none
+}
+proc within(low, high, v) { return v < low ? low : (v > high ? high : v) }
+
+alloc ROW := 0
+# Grain over a row of n samples. how: how strong it is for each brightness; strong: for each place.
+proc put_over(to, from, grain, a, n, how, least, most, scale) {
+    alloc half := 1 << scale - 1
+    alloc o := from
+    for x in a..a + n {
+        alloc v := to[o] | to[o + 1] << 8
+        v += how[v] * grain[x] + half >> scale
+        v := v < least ? least : (v > most ? most : v)
+        to[o] := v & 255
+        to[o + 1] := v >> 8
+        o += 2
+    }
+    return none
+}
+proc put_over_colours(to, from, grain, a, n, strong, least, most, scale) {
+    alloc half := 1 << scale - 1
+    alloc o := from
+    for x in 0..n {
+        alloc v := to[o] | to[o + 1] << 8
+        v += strong[x] * grain[a + x] + half >> scale
+        v := v < least ? least : (v > most ? most : v)
+        to[o] := v & 255
+        to[o + 1] := v >> 8
+        o += 2
+    }
+    return none
+}
+# How bright it is at each of the n places of a row of colours. w: the bright samples in a row.
+proc brightness(out, bright, o, n, sx, w) {
+    if sx == 0 {
+        for x in 0..n { out[x] := bright[o + x * 2] | bright[o + x * 2 + 1] << 8 }
+        return none
+    }
+    for x in 0..n {
+        alloc from := o + x * 4
+        alloc v := bright[from] | bright[from + 1] << 8
+        out[x] := v + (x * 2 + 1 < w ? bright[from + 2] | bright[from + 3] << 8 : v) + 1 >> 1
+    }
+    return none
+}
+# The planes of a picture with grain over them. g: what the film says about it (read_grain in av1.omg);
+# plain_colours: the colours are stored as they are, not as differences from the brightness.
+proc over(planes, lines, w, h, ssx, ssy, g, bits, many, plain_colours) {
+    ROW := int(w) + 34
+    alloc middle := 128 << bits - 8
+    alloc low := 0 - middle
+    alloc high := (256 << bits - 8) - 1 - middle
+    alloc shift := 12 - bits + int(g.shift)
+    alloc pieces := [false, false, false]
+    alloc cw := ssx == 1 ? 44 : 82
+    alloc ch := ssy == 1 ? 38 : 73
+    alloc has_y := length(g.y) > 0
+    if has_y { pieces[0] := smoothed(noise(int(g.seed), 82, 73, shift), 82, 73, g, g.ar_y, false, 0, 0, low, high) }
+    if many > 1 {
+        if g.from_y or length(g.u) > 0 { pieces[1] := smoothed(noise(int(g.seed) ^ 0xB524, cw, ch, shift), cw, ch, g, g.ar_u, pieces[0], ssx, ssy, low, high) }
+        if g.from_y or length(g.v) > 0 { pieces[2] := smoothed(noise(int(g.seed) ^ 0x49D8, cw, ch, shift), cw, ch, g, g.ar_v, pieces[0], ssx, ssy, low, high) }
+    }
+    alloc line_y := int(lines[0])
+    # The colours first: how strong their grain is depends on the bright samples without any.
+    alloc bright := bytes_repeat(0, length(planes[0]))
+    bytes_copy(planes[0], 0, bright, 0, length(bright))
+    alloc out := [bright, planes[1], planes[2]]
+    for i in [1, 2, 0] {
+        if pieces[i] == false { continue }
+        alloc sx := i > 0 ? ssx : 0
+        alloc sy := i > 0 ? ssy : 0
+        alloc line := int(lines[i])
+        alloc to := bright
+        if i > 0 {
+            to := bytes_repeat(0, length(planes[i]))
+            bytes_copy(planes[i], 0, to, 0, length(to))
+            out[i] := to
+        }
+        alloc pw := int(w + sx >> sx)
+        alloc ph := int(h + sy >> sy)
+        alloc least := g.limited ? 16 << bits - 8 : 0
+        alloc most := g.limited ? (i == 0 or plain_colours ? 235 : 240) << bits - 8 : (256 << bits - 8) - 1
+        alloc how := spread(strengths(i == 0 or g.from_y ? g.y : (i == 1 ? g.u : g.v)), bits)
+        alloc mix := i == 1 ? g.mix_u : g.mix_v
+        alloc by_y := i > 0 ? int(mix[1]) - 128 : 0
+        alloc by_c := i > 0 ? int(mix[0]) - 128 : 0
+        alloc add := i > 0 ? mix[2] - 256 << bits - 8 : 0
+        alloc top := (1 << bits) - 1
+        alloc scale := int(g.scale)
+        alloc strong := list_repeat(0, pw)     # how strong it is at each place of a row
+        alloc now := list_repeat(0, 34 * ROW)
+        alloc before := list_repeat(0, 34 * ROW)
+        alloc high_rows := 32 >> sy
+        alloc number := 0
+        loop number * high_rows < ph {
+            alloc other := now
+            now := before
+            before := other
+            stripe(now, pieces[i], int(g.seed), number, w, sx, sy, g.overlap, low, high)
+            if g.overlap and number > 0 {
+                for x in 0..pw {
+                    if sy == 1 { now[x] := within(low, high, before[16 * ROW + x] * 23 + now[x] * 22 + 16 >> 5) } else {
+                        now[x] := within(low, high, before[32 * ROW + x] * 27 + now[x] * 17 + 16 >> 5)
+                        now[ROW + x] := within(low, high, before[33 * ROW + x] * 17 + now[ROW + x] * 27 + 16 >> 5)
+                    }
+                }
+            }
+            for r in 0..high_rows {
+                alloc y := number * high_rows + r
+                if y >= ph { break }
+                alloc o := y * line
+                alloc a := r * ROW
+                alloc oy := (y << sy) * line_y
+                if i == 0 {
+                    put_over(to, o, now, a, pw, how, least, most, scale)
+                    continue
+                }
+                brightness(strong, bright, oy, pw, sx, ROW - 34)
+                if g.from_y { for x in 0..pw { strong[x] := how[strong[x]] } } else {
+                    for x in 0..pw {
+                        alloc v := (strong[x] * by_y + (to[o + x * 2] | to[o + x * 2 + 1] << 8) * by_c >> 6) + add
+                        strong[x] := how[v < 0 ? 0 : (v > top ? top : v)]
+                    }
+                }
+                put_over_colours(to, o, now, a, pw, strong, least, most, scale)
+            }
+            number += 1
+        }
+    }
+    return out
+}
