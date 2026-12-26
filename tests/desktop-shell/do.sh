@@ -105,7 +105,7 @@ p = "paint"' ;;
         case $3 in
             in) : > "$DIR/trouble/plugged" ;;
             out) rm "$DIR/trouble/plugged" ;;
-            ready) : > "$DIR/trouble/firmware" ;;
+            ready) echo good > "$DIR/trouble/adapter.bin" ;;
         esac ;;
     air)
         : > "$DIR/air.new"
