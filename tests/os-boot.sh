@@ -340,6 +340,10 @@ assert_contains "and with threads, and calls that programs seldom make" "34 file
 "$OMG_NATIVE" --build --raw "$OSB_W/ufirmware.omg" "$OSB_W/ufirmware" >/dev/null 2>&1
 osb_build=$("$OSB_W/build_os" --add "$OSB_W/ufirmware=bin/ufirmware" "$OSB_W/firmware" 2>&1)
 assert_contains "and with a program for hardware on it" "11 files" "$osb_build"
+"$OMG_NATIVE" --build tools/power/power.omg "$OSB_W/omg-power" >/dev/null 2>&1
+"$OMG_NATIVE" --build tests/power/onboard.omg "$OSB_W/onboard" >/dev/null 2>&1
+osb_build=$("$OSB_W/build_os" --add "$OSB_W/omg-power=bin/omg-power" --add "$OSB_W/onboard=bin/init" "$OSB_W/notebook" 2>&1)
+assert_contains "and with the service for batteries and lids" "12 files" "$osb_build"
 
 # And with a program that takes the place of /bin/init, for the one of osb_first.
 { cat tests/fixtures/os/rawlib.omg; tail -n +2 tests/fixtures/os/uinit.omg; } > "$OSB_W/uinit.omg"
@@ -2991,6 +2995,17 @@ assert_eq "a program can look after hardware: registers, tables, events, batteri
     "$(cat tests/fixtures/os/ufirmware.expected)" "$(osb_shown ufirmware)"
 osb_monitor "system_powerdown"
 osb_off "and when it has ended, the power button is the kernel's again"
+
+# A notebook, as far as QEMU can be one: tests/power/qemu.asl.
+osb_start notebook "$OSB_W/notebook.img" -snapshot -M pc -fw_cfg "name=opt/omgos/cmdline,string=console=serial" \
+    -serial null -serial null -acpitable file=tests/power/qemu.aml
+osb_wait '^\[TERM\] press lid$' && osb_monitor "device_add e1000,id=lid,addr=4"
+osb_wait '^\[TERM\] press cable$' && osb_monitor "device_add e1000,id=cable,addr=5"
+osb_wait '^\[TERM\] press button$' && osb_monitor "system_powerdown"
+osb_wait '^\[TERM\] power done$'
+assert_eq "its lid, its cable and its battery are known, and it is switched off in time" \
+    "$(cat tests/power/onboard.expected)" "$(tr -d '\r' < "$OSB_LOG" | sed -n 's/^\[TERM\] //p' | sed -n '/^at first$/,/^power done$/p')"
+osb_stop
 }
 
 # === Network cards ==========================================================

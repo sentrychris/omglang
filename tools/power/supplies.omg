@@ -1,0 +1,157 @@
+;;;omg
+# tools/power/supplies.omg
+#
+# What a battery says about itself, in the words of Linux: the lines of
+# /sys/class/power_supply/BAT0/uevent, which every program that shows a battery reads, or
+# the files beside it, which the kernel makes of them (tools/os/kernel/supply.omg).
+#
+# Computers give wrong numbers here in several known ways. What is done about them is what
+# Linux does (drivers/acpi/battery.c), so that a battery does not look different here.
+
+import "std/str" as str
+import "aml.omg" as aml
+import "values.omg" as val
+
+alloc UNKNOWN          := 0xFFFFFFFF
+
+# In what _BST says.
+alloc USED             := 1
+alloc CHARGED          := 2
+alloc CRITICAL         := 4
+alloc LIMITED          := 8               # it could be charged further, but is not meant to be
+
+# What stays as it is: _BIX, or _BIF, which older computers have. none when it makes no sense.
+proc info_of(v, newer) {
+    if val.kind(v) != val.PACKAGE { return none }
+    alloc skip := newer ? 1 : 0             # the first item of _BIX is its version
+    if length(v.items) < (newer ? 20 : 13) { return none }
+    proc number(i) {
+        alloc x := v.items[i]
+        return type_of(x) == 2 and x >= 0 and x < UNKNOWN ? x : UNKNOWN
+    }
+    alloc texts := newer ? 16 : 9
+    return {
+        ampere: number(skip) == 1,          # hours of milliamperes, not of milliwatts
+        design: number(skip + 1), full: number(skip + 2), volt: number(skip + 4),
+        cycles: newer ? number(8) : 0,
+        model: words(v.items[texts]), serial: words(v.items[texts + 1]),
+        sort: words(v.items[texts + 2]), maker: words(v.items[texts + 3])
+    }
+}
+
+# A text as programs can show it. Some say it with a number, some with bytes after its end
+# or without one.
+proc words(v) {
+    alloc k := val.kind(v)
+    if k == val.NUMBER { return v == 0 ? "" : aml.shown(v)[2:] }
+    if k != val.TEXT and k != val.BUFFER { return "" }
+    alloc out := ""
+    for c in v.b {
+        if c == 0 { break }
+        out := out + (c >= 32 and c < 127 ? chr(c) : "?")
+    }
+    return out
+}
+
+# What changes: _BST.
+proc state_of(v) {
+    if val.kind(v) != val.PACKAGE or length(v.items) < 4 { return none }
+    for x in v.items { if type_of(x) != 2 { return none } }
+    alloc n := [x & UNKNOWN for x in v.items]
+    return {bits: n[0], rate: n[1], left: n[2], volt: n[3]}
+}
+
+proc technology(sort) {
+    alloc t := str.to_lower(sort)
+    if t == "nicd" { return "NiCd" }
+    if t == "nimh" { return "NiMH" }
+    if t == "lion" or t[:6] == "li-ion" { return "Li-ion" }
+    if t == "lip" { return "Li-poly" }
+    return "Unknown"
+}
+
+proc is_known(n) { return n != UNKNOWN and n != 0 }
+
+# What it holds.
+proc whole(i) { return is_known(i.full) ? i.full : i.design }
+
+proc is_full(i, s) {
+    if s.bits != 0 or s.left == UNKNOWN or s.left == 0 { return false }
+    return (i.full != UNKNOWN and i.full <= s.left) or (i.design != UNKNOWN and i.design <= s.left)
+}
+
+proc status(i, s, mains) {
+    if (s.bits & USED) != 0 {
+        # At the end of charging some go on saying this, with nothing that flows.
+        return s.rate == 0 and mains == true ? "Not charging" : "Discharging"
+    }
+    if (s.bits & CHARGED) != 0 { return "Charging" }
+    if (s.bits & LIMITED) != 0 { return "Not charging" }
+    return is_full(i, s) ? "Full" : "Not charging"
+}
+
+# The lines for a battery that is there: b.info and b.state as above.
+proc battery(b, mains) {
+    alloc i := {**b.info}
+    alloc s := b.state
+    alloc out := f"POWER_SUPPLY_NAME={b.name}\nPOWER_SUPPLY_TYPE=Battery\n"
+    proc line(name, value) {
+        out := out + f"POWER_SUPPLY_{name}={value}\n"
+        return none
+    }
+    if s == none { s := {bits: 0, rate: UNKNOWN, left: UNKNOWN, volt: UNKNOWN} } else { s := {**s} }
+    # Some write a current that flows out as one below zero, in 16 bits.
+    if i.ampere and s.rate != UNKNOWN and (s.rate & 0x8000) != 0 { s.rate := 0x10000 - (s.rate & 0xFFFF) }
+    # Some only know per cent.
+    if i.full == 100 and s.rate == UNKNOWN and s.left <= 100 and i.design != UNKNOWN {
+        i.full := i.design
+        s.left := s.left * i.full // 100
+    }
+    # There cannot be more in an old one than it can still hold.
+    if is_known(i.full) and is_known(i.design) and i.full < i.design and s.left != UNKNOWN and s.left > i.full { s.left := i.full }
+
+    line("STATUS", b.state == none ? "Unknown" : status(i, s, mains))
+    line("PRESENT", 1)
+    line("TECHNOLOGY", technology(i.sort))
+    line("CYCLE_COUNT", i.cycles == UNKNOWN ? -1 : i.cycles)
+    if i.volt != UNKNOWN { line("VOLTAGE_MIN_DESIGN", i.volt * 1000) }
+    if s.volt != UNKNOWN { line("VOLTAGE_NOW", s.volt * 1000) }
+    alloc unit := i.ampere ? "CHARGE" : "ENERGY"
+    if s.rate != UNKNOWN { line(i.ampere ? "CURRENT_NOW" : "POWER_NOW", s.rate * 1000) }
+    if is_known(i.design) { line(unit + "_FULL_DESIGN", i.design * 1000) }
+    if is_known(i.full) { line(unit + "_FULL", i.full * 1000) }
+    if s.left != UNKNOWN { line(unit + "_NOW", s.left * 1000) }
+    if is_known(whole(i)) {
+        if s.left != UNKNOWN { line("CAPACITY", s.left * 100 // whole(i)) }
+        line("CAPACITY_LEVEL", (s.bits & CRITICAL) != 0 ? "Critical" : (is_full(i, s) ? "Full" : "Normal"))
+    }
+    line("MODEL_NAME", i.model)
+    line("MANUFACTURER", i.maker)
+    line("SERIAL_NUMBER", i.serial)
+    return out
+}
+
+proc cable(c) {
+    if c.on == none { return "" }
+    return f"POWER_SUPPLY_NAME={c.name}\nPOWER_SUPPLY_TYPE=Mains\nPOWER_SUPPLY_ONLINE={c.on ? 1 : 0}\n"
+}
+
+# How full all batteries together are, in per cent, and whether they are used: none for a
+# computer without one. One can count in ampere hours and the next in watt hours.
+proc together(batteries) {
+    alloc [n, percents, left, room, used] := [0, 0, 0, 0, false]
+    for b in batteries {
+        if not b.there or b.info == none or b.state == none { continue }
+        alloc full := whole(b.info)
+        if b.state.left == UNKNOWN or not is_known(full) { continue }
+        alloc volt := b.info.ampere and is_known(b.info.volt) ? b.info.volt : 1000
+        n += 1
+        percents += b.state.left * 100 // full
+        left += b.state.left * volt // 1000
+        room += full * volt // 1000
+        if (b.state.bits & USED) != 0 { used := true }
+    }
+    if n == 0 { return none }
+    alloc percent := n == 1 or room == 0 ? percents // n : left * 100 // room
+    return {percent: percent > 100 ? 100 : percent, used: used}
+}

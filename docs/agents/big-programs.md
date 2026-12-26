@@ -369,6 +369,24 @@ only the window. `omg-install --talk` does the work as root and must
 never trust it: whatever has to be checked before a disk is erased is
 checked in `tools/os/install/talk.omg` or below. Suite: `installer`.
 
+## Batteries and lids: `tools/power/`
+
+`omg-power`, a service that runs the AML of a computer's ACPI tables
+([its README](../../tools/power/README.md)). Suite: `tests/run.sh power`.
+
+- ACPICA, the interpreter of Linux, decides what is right, also where it
+  differs from the specification: firmware is tried with that one and
+  Windows only. `iasl` and `acpiexec` (package acpica-tools) are the
+  reference for `tests/power/language.asl`, a Linux in QEMU with
+  `-acpitable` for `batteries.asl`.
+- Tables are not to be trusted. Whatever goes wrong in one is an error
+  whose name begins with `AE_`, sizes have a limit (`MOST`), loops an end.
+  `tests/power/hurt.omg` damages tables at random: run it with more
+  rounds after a change to the interpreter.
+- A method can tell something about the device that is being asked just
+  now. So what devices say is kept, and looked at when nothing runs any
+  more (`follow` in `machine.omg`), or it goes round in circles.
+
 ## Game Boy, Game Boy Color & Game Boy Advance emulator: `tools/gb/`
 
 `omggb.omg` (unified CLI + 59.73 FPS GUI/audio/TCP Game Link frontend),
