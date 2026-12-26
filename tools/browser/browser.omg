@@ -63,6 +63,9 @@ import "css.omg" as css
 import "layout.omg" as lay
 import "paint.omg" as paint
 import "controls.omg" as controls
+import "checks.omg" as checks
+import "forms.omg" as forms
+import "picker.omg" as picker
 import "url.omg" as url
 import "io.omg" as io
 import "net.omg" as net
@@ -105,7 +108,7 @@ alloc sy := 0
 alloc doc_w := 0
 alloc doc_h := 0
 alloc pictures := {}           # see picture_key: -> [w, h, data], or false for one that failed
-alloc forms := {}              # uid -> the <form>, <details> or <label> element
+alloc details := {}            # uid -> the <details> of a <summary>
 alloc next_uid := 1
 
 # Scripts.
@@ -165,6 +168,9 @@ alloc noted := none            # what that was, see there
 # the form control being typed in, and an open drop-down list
 alloc focus := false
 alloc popup := false           # [select node, x, y, w, option nodes, first shown]
+alloc wants_files := false     # the field for files that the user is choosing for, see picker.omg
+alloc note := false            # what is wrong with a field: [node, words], see complain()
+alloc by_hand := false         # what happens now is what the mouse has done
 alloc press := false           # what the mouse went down on
 alloc star := none             # is there a bookmark for the page on show? none when there can be none
 alloc star_for := ""           # the page that this is about
@@ -210,6 +216,11 @@ proc uid_of(node) {
 }
 
 # --- drawing the window ------------------------------------------------------------------
+
+proc ui_wide(s) {
+    alloc cps := utf8.cps(s)
+    return ceil(font.measure(ui, cps, 0, length(cps)))
+}
 
 proc ui_text(s, x, y, color) {
     alloc cps := utf8.cps(s)
@@ -526,7 +537,11 @@ proc redraw() {
         draw_strip()
     }
     draw_popup()
+    draw_note()
     draw_found()
+    if picker.is_open() {
+        picker.draw(W, H, mx, my)
+    }
     if win != false {
         window_draw(win, gfx.pixels(), W)
     }
@@ -653,58 +668,22 @@ proc repaint() {
     return true
 }
 
-# Number the forms and what belongs to them, so that a control can
-# name its form without pointing at it.
-proc number_forms() {
-    forms := {}
-    alloc by := {}
-    alloc elsewhere := []
-    index_forms(doc, 0, 0, by, elsewhere)
-    for [control, key] in elsewhere {
-        if has_key(by, key) {
-            control.form := by[key]
-        } elif key[0] == "#" {
-            control.form := 0
-        }
-    }
-    return true
+# So that a <summary> can name its <details> without pointing at it.
+proc number_details() {
+    details := {}
+    index_details(doc)
 }
 
-# `by` gets the numbers of the forms that can be named, by id ("#...") or by
-# what the parser has noted; `elsewhere` the controls that name one.
-proc index_forms(node, form, details, by, elsewhere) {
+proc index_details(node) {
     for k in node.kids {
-        if k.t != 1 {
-            continue
+        if k.t == 1 {
+            if k.tag == "summary" and node.t == 1 and node.tag == "details" {
+                k.inside := uid_of(node)
+                details["" + k.inside] := node
+            }
+            index_details(k)
         }
-        alloc f := form
-        alloc d := details
-        alloc tag := k.tag
-        if tag == "form" {
-            f := uid_of(k)
-            forms["" + f] := k
-            if has_key(k.attrs, "id") and not has_key(by, "#" + k.attrs["id"]) {
-                by["#" + k.attrs["id"]] := f
-            }
-            if has_key(k, "owns") {
-                by["" + k.owns] := f
-            }
-        } elif tag == "details" {
-            d := uid_of(k)
-            forms["" + d] := k
-        } elif tag == "input" or tag == "select" or tag == "textarea" or tag == "button" {
-            k.form := f
-            if has_key(k.attrs, "form") {
-                append(elsewhere, [k, "#" + k.attrs["form"]])
-            } elif has_key(k, "owner") {
-                append(elsewhere, [k, "" + k.owner])
-            }
-        } elif tag == "summary" {
-            k.form := d
-        }
-        index_forms(k, f, d, by, elsewhere)
     }
-    return true
 }
 
 proc hide_nonces(node) {
@@ -768,9 +747,11 @@ proc show_document(bytes, charset, address, policy, says, boxes) {
         }
     }
     hide_nonces(d)
-    forms := {}
+    details := {}
     focus := false
     popup := false
+    note := false
+    end_picker()
     hover := false
     paint.set_focus(0)
     paint.forget_images()
@@ -791,7 +772,7 @@ proc show_document(bytes, charset, address, policy, says, boxes) {
             window_title(win, title)
         }
     }
-    number_forms()
+    number_details()
     return true
 }
 
@@ -1645,8 +1626,11 @@ proc complete(again, scroll_to) {
             tree.leave()
             learn()
         }
-        number_forms()
+        number_details()
         js_title()
+    }
+    if not js_on {
+        forms.settle(forms.survey(doc))
     }
     reflow()
     if not again {
@@ -2294,122 +2278,237 @@ proc controls_of(node, out) {
     return out
 }
 
-proc is_checked(node) {
-    if has_key(node, "checked") {
-        return node.checked
+# (what they send is in forms.omg)
+
+# A button that sends its form was pressed.
+proc submit(by) {
+    alloc form := form_of(by)
+    if forms.kind_of(by) == "image" {
+        # where in the picture?
+        alloc r := by_hand ? js_rect(by) : false
+        by.spot := r == false ? [0, 0] : [u.max(0, mx + sx - floor(r[0])), u.max(0, my - BAR + sy - floor(r[1]))]
     }
-    return has_key(node.attrs, "checked")
+    return form == false ? false : send(form, by, true)
 }
 
-# Send the form that `by` (a button, or a field Enter was pressed
-# in) belongs to.
-proc submit(by) {
-    if has_key(by, "form") == false or by.form == 0 {
+proc form_of(node) {
+    alloc it := known(node)
+    return it == false ? false : it.form
+}
+
+# What forms.survey() says of a field, or false.
+proc known(node) {
+    uid_of(node)
+    for it in forms.survey(doc) {
+        if has_key(it.node, "uid") and it.node.uid == node.uid {
+            return it
+        }
+    }
+    return false
+}
+
+# Is a field out of use, by itself or by a <fieldset> around it?
+proc is_off(node) {
+    alloc it := known(node)
+    return it != false and it.off
+}
+
+# Enter in a field presses the first button that sends the form, or sends it
+# when there is none and nothing else to fill in.
+proc send_from(field) {
+    alloc form := form_of(field)
+    if form == false {
         return false
     }
-    if has_key(forms, "" + by.form) == false {
-        return false
+    alloc [by, alone] := forms.on_enter(doc, form)
+    if by == false {
+        return alone ? send(form, false, true) : false
     }
-    alloc form := forms["" + by.form]
     if js_on {
-        # also when a script is what pressed the button
-        if js_event(form, "submit", true, true, {}, "SubmitEvent") == false or pending != false {
-            return true
+        return js_do(proc() { return dom.click_on(by, true) })
+    }
+    return submit(by)
+}
+
+# Send a form. `by` is the button that was pressed, or false. With `asking` the
+# page is asked first: does it want that, and is everything filled in?
+proc send(form, by, asking) {
+    if asking {
+        if has_key(form, "sending") {
+            return false
+        }
+        form.sending := true
+        alloc goes := forms.is_lax(form, by) or is_right(form)
+        if goes and js_on {
+            # also when a script is what pressed the button
+            goes := js_do(proc() { return dom.tell_submit(form, by) })
+        }
+        dict_delete(form, "sending")
+        if not goes {
+            return false
         }
     }
     return send_form(form, by)
 }
 
-proc pair(name, value) {
-    alloc enc_val := url.escape(u.replace(value, "\n", "\r\n"), true)
-    return f"{url.escape(name, true)}={enc_val}"
+# Is there nothing wrong with what stands in a form? The user hears of the
+# first field where there is, unless the page takes care of that itself.
+proc is_right(form) {
+    alloc wrong := forms.wrong_in(doc, form)
+    alloc left := [it for it in wrong if js_event(it[0], "invalid", false, true, {}, "Event")]
+    if length(left) > 0 {
+        complain(left[0][0], checks.message(left[0][1]))
+    }
+    return length(wrong) == 0
 }
 
-# Send a form; `by` is the button that was pressed, or a field.
 proc send_form(form, by) {
-    alloc pair_list := []
-    number_forms()
-    for c in controls_of(doc, []) {
-        if c.form != form.uid {
-            continue
-        }
-        if not has_key(c.attrs, "name") or has_key(c.attrs, "disabled") {
-            continue
-        }
-        alloc name := c.attrs["name"]
-        alloc t := lay.input_type(c)
-        alloc value := ""
-        if c.tag == "button" or t == "submit" or t == "image" {
-            if not has_key(c, "uid") or not has_key(by, "uid") or c.uid != by.uid {
-                continue
-            }
-            if has_key(c.attrs, "value") {
-                value := c.attrs["value"]
-            }
-        } elif t == "reset" or t == "button" or t == "file" {
-            continue
-        } elif t == "checkbox" or t == "radio" {
-            if not is_checked(c) {
-                continue
-            }
-            value := "on"
-            if has_key(c.attrs, "value") {
-                value := c.attrs["value"]
-            }
-        } elif t == "select" {
-            alloc on := menus.picked(c)
-            for l in menus.lines_of(c) {
-                if l.option and on[l.at] and not l.off {
-                    append(pair_list, pair(name, menus.value_of(l.node)))
-                }
-            }
-            continue
-        } else {
-            value := t == "range" ? controls.value_of(c) : t == "color" ? controls.chosen_text(c) : lay.control_text(c)
-        }
-        append(pair_list, pair(name, value))
-    }
-    alloc pairs := list_join(pair_list, "&")
-    alloc action := has_key(by.attrs, "formaction") ? by.attrs["formaction"] : has_key(form.attrs, "action") ? form.attrs["action"] : ""
-    # a form that does not say where it goes goes to its page, not to what
-    # <base> has
-    action := u.trim(action) == "" ? url.without_frag(page_url) : url.resolve(base_url, action)
-    alloc method := "GET"
-    if has_key(form.attrs, "method") and u.lower(u.trim(form.attrs["method"])) == "post" {
-        method := "POST"
-    }
-    if action == "" {
+    if not dom.is_connected(form) {
         return false
     }
-    alloc w := ask_for("page", form)
-    alloc to := url.parse(action)
-    if to != false {
-        net.secured(w, to)
+    alloc method := forms.method(form, by)
+    if method == "dialog" {
+        return end_dialog(form, by)
     }
-    if csp.without("allow-forms") or (to != false and not csp.may_have("form", to, form, false)) {
+    alloc entries := js_on ? js_do(proc() { return dom.entries_for(form, by) }) : forms.entries(doc, form, by)
+    if entries == false {
+        return false
+    }
+    # a form that does not say where it goes goes to its page, not to what
+    # <base> has
+    alloc action := u.trim(forms.asked(form, by, "action"))
+    action := action == "" ? url.without_frag(page_url) : url.resolve(base_url, action)
+    alloc to := url.parse(action)
+    if to == false {
+        return false
+    }
+    if to.scheme == "javascript" {
+        return js_on ? js_link(action, form) : false
+    }
+    alloc w := ask_for("page", form)
+    net.secured(w, to)
+    if csp.without("allow-forms") or not csp.may_have("form", to, form, false) {
         set_status(f"Not sent: {net.NOT_ALLOWED}")
         return false
     }
     # The page's rules about where forms go hold for redirects as well, and
     # another window does not know them: then the form stays in this one.
-    alloc send := wants_window(form, by) and not csp.is_said("form") ? open_window : proc(where, w) { return go(where, w, 0, 0) }
-    if method == "POST" {
+    alloc there := wants_window(form, by == false ? {attrs: {}} : by) and not csp.is_said("form") ? open_window : proc(where, w) { return go(where, w, 0, 0) }
+    if method == "post" and to.scheme in ["http", "https"] {
+        alloc kind := forms.enctype(form, by)
+        alloc [body, named] := kind == "multipart/form-data" ? forms.multipart(entries) : [string_bytes(kind == "text/plain" ? forms.plain(entries) : forms.encoded(entries)), kind]
         w.method := "POST"
-        w.body := string_bytes(pairs)
-        w.headers := [["Content-Type", "application/x-www-form-urlencoded"]]
-        send(action, w)
+        w.body := body
+        w.headers := [["Content-Type", named]]
+        there(action, w)
+        return true
+    }
+    if method == "get" and to.scheme in ["http", "https", "file"] {
+        to.query := "?" + forms.encoded(entries)
+        to.frag := ""
+    } elif method == "get" {
+        to.path := u.split(to.path, "?")[0] + "?" + forms.encoded(entries)
+    }
+    there(url.to_string(to), w)
+    return true
+}
+
+# <form method=dialog> closes the dialog that it stands in.
+proc end_dialog(form, by) {
+    alloc around := false
+    for dialog in html.find_all(doc, "dialog", []) {
+        for one in html.find_all(dialog, "form", []) {
+            if uid_of(one) == uid_of(form) and has_key(dialog.attrs, "open") {
+                around := dialog
+            }
+        }
+    }
+    if around == false {
+        return false
+    }
+    alloc said := by == false ? false : forms.kind_of(by) == "image" ? f"{forms.spot_of(by)[0]},{forms.spot_of(by)[1]}" : has_key(by.attrs, "value") ? by.attrs["value"] : false
+    if js_on {
+        dom.close_dialog(around, said)
+        js_after()
     } else {
-        alloc p := url.parse(action)
-        if p == false {
-            return false
-        }
-        if p.scheme in ["http", "https", "file"] {
-            p.query := "?" + pairs
+        dict_delete(around.attrs, "open")
+        reflow()
+    }
+    return true
+}
+
+# Do something with the page that its scripts hear of.
+proc js_do(what) {
+    in_script += 1
+    alloc answer := what()
+    in_script -= 1
+    js_after()
+    return answer
+}
+
+# --- what is wrong with a field, said beside it
+
+# Say it, and bring the field into view. The next key, click or turn of the
+# wheel takes it away.
+proc complain(node, words) {
+    set_focus(is_text_field(node) and has_key(node, "style") ? node : false)
+    alloc r := js_rect(node)
+    if r == false {
+        set_status(words)
+        return false
+    }
+    show(node, "nearest", "nearest")
+    note := [node, words]
+    dirty := true
+    return true
+}
+
+proc forget_note() {
+    if note != false {
+        note := false
+        dirty := true
+    }
+}
+
+proc draw_note() {
+    alloc r := note == false or root == false ? false : paint.rect_of(root, note[0])
+    if r == false {
+        return false
+    }
+    alloc rows := [""]
+    for word in u.split(u.replace(note[1], "\n", " "), " ") {
+        alloc longer := rows[-1] == "" ? word : f"{rows[-1]} {word}"
+        if rows[-1] != "" and ui_wide(longer) > 300 {
+            append(rows, word)
         } else {
-            p.path := u.split(p.path, "?")[0] + "?" + pairs
+            rows[-1] := longer
         }
-        p.frag := ""
-        send(url.to_string(p), w)
+    }
+    alloc high := ui.asc + ui.desc + 4
+    alloc w := 0
+    for row in rows {
+        w := u.max(w, ui_wide(row) + 52)
+    }
+    alloc h := length(rows) * high + 16
+    # below the field, or above it when there is no room
+    alloc x := u.max(4, u.min(floor(r[0]) - sx + floor(r[2] / 2) - 24, W - SB - w - 4))
+    alloc below := BAR + floor(r[1] + r[3]) - sy + 8
+    alloc above := below + h > strip_top()
+    alloc y := above ? BAR + floor(r[1]) - sy - 8 - h : below
+    gfx.round_rect(x, y, w, h, 5, 0, 0xFFFFFFFF)
+    gfx.round_rect(x, y, w, h, 5, 1, 0xFF9AA0A6)
+    # with a tip that points at it
+    alloc tip := u.max(x + 8, u.min(floor(r[0]) - sx + floor(r[2] / 2), x + w - 24))
+    for i in 0..8 {
+        alloc ty := above ? y + h - 1 + i : y - i
+        gfx.fill(tip + i, ty, 16 - 2 * i, 1, 0xFFFFFFFF)
+        gfx.fill(tip + i, ty, 1, 1, 0xFF9AA0A6)
+        gfx.fill(tip + 15 - i, ty, 1, 1, 0xFF9AA0A6)
+    }
+    gfx.round_rect(x + 10, y + 10, 20, 20, 3, 0, 0xFFF29900)
+    ui_text("!", x + 18, y + 9 + ui.asc, 0xFFFFFFFF)
+    for i, row in rows {
+        ui_text(row, x + 40, y + 8 + i * high + ui.asc, 0xFF202124)
     }
     return true
 }
@@ -2695,7 +2794,12 @@ proc key(name, held) {
 proc key_default(name, held) {
     if focus != false and is_text_field(focus) {
         if name == "enter" and focus.tag != "textarea" {
-            submit(focus)
+            # (what stands there now is what is sent)
+            if js_on and focus.value != focus_value {
+                focus_value := focus.value
+                js_event(focus, "change", true, false, {}, "Event")
+            }
+            send_from(focus)
             return true
         }
         if name == "tab" {
@@ -2716,8 +2820,13 @@ proc key_default(name, held) {
         }
         if r2 != false {
             alloc before := focus.value
-            focus.value := utf8.encode(r2[0])
+            alloc now := utf8.encode(r2[0])
+            if now != before and (has_key(focus.attrs, "readonly") or not checks.has_room(focus, before, now)) {
+                return true
+            }
+            focus.value := now
             focus.caret := r2[1]
+            focus.typed := now != before or has_key(focus, "typed")
             dirty := true
             if js_live() and focus.value != before {
                 js_event(focus, "input", true, false, {data: 0, inputType: "insertText"}, "InputEvent")
@@ -2783,6 +2892,7 @@ proc scroll_page(i, by) {
         return false
     }
     popup := false
+    note := false
     dirty := true
     return true
 }
@@ -2799,6 +2909,7 @@ proc roll_user(node, i, by) {
         return false
     }
     popup := false
+    note := false
     rolled_now(node)
     return true
 }
@@ -3082,7 +3193,7 @@ proc labelled(node) {
 
 # A control that is switched off hears nothing of the mouse.
 proc hears_mouse(node) {
-    return not (node.tag in ["button", "input", "select", "textarea"] and has_key(node.attrs, "disabled"))
+    return not (has_key(forms.FIELDS, node.tag) and dom.is_off(node))
 }
 
 # What a slider or a menu that shows several lines is set to.
@@ -3179,6 +3290,10 @@ proc scroll_list(node, r, by) {
 # was pressed, so there is no place in the text to aim for.
 proc press_on(node, x) {
     alloc tag := node.tag
+    if has_key(forms.FIELDS, tag) and is_off(node) {
+        set_focus(false)
+        return true
+    }
     if is_text_field(node) {
         set_focus(node)
         if tag == "input" and x >= 0 {
@@ -3203,7 +3318,7 @@ proc press_on(node, x) {
     }
     set_focus(false)
     if tag == "select" {
-        if x >= 0 and not has_key(node.attrs, "disabled") {
+        if x >= 0 {
             if menus.is_list(node) {
                 hold(node, x, my)
             } else {
@@ -3214,28 +3329,29 @@ proc press_on(node, x) {
     }
     if tag == "input" {
         alloc t2 := lay.input_type(node)
-        if has_key(node.attrs, "disabled") {
-            return true
-        }
         if t2 == "range" and x >= 0 {
             hold(node, x, my)
-        } elif t2 == "checkbox" {
-            node.checked := is_checked(node) == false
-            dirty := true
-        } elif t2 == "radio" {
-            # the others of its group go out
-            if has_key(node, "form") and has_key(node.attrs, "name") {
-                for c in controls_of(doc, []) {
-                    if has_key(c, "form") and c.form == node.form and lay.input_type(c) == "radio" and has_key(c.attrs, "name") and c.attrs["name"] == node.attrs["name"] {
-                        c.checked := false
-                    }
-                }
-            }
-            node.checked := true
-            dirty := true
         }
     }
     return true
+}
+
+# Tick a box, or untick it; the other radio buttons of its group go out.
+proc toggle(node) {
+    dirty := true
+    if forms.kind_of(node) == "checkbox" {
+        node.checked := not forms.is_checked(node)
+        return true
+    }
+    alloc form := form_of(node)
+    alloc name := has_key(node.attrs, "name") ? node.attrs["name"] : ""
+    for it in name == "" ? [] : forms.survey(doc) {
+        alloc same := form == false ? it.form == false : it.form != false and it.form.fno == form.fno
+        if same and forms.kind_of(it.node) == "radio" and has_key(it.node.attrs, "name") and it.node.attrs["name"] == name {
+            it.node.checked := false
+        }
+    }
+    node.checked := true
 }
 
 proc mouse_down(x, y, button) {
@@ -3416,11 +3532,17 @@ proc mouse_up(x, y, button) {
                 press := false
                 return true
             }
-            if pending == false and js_on and button == 1 and down != false and has_key(down, "nid") and has_key(jt, "nid") and down.nid == jt.nid and on_line {
-                if js_event(jt, "click", true, true, mouse_props(x, y, button, 0), "MouseEvent") == false {
-                    press := false
-                    return true
+            if button == 1 and pending == false and js_on {
+                # what it does is up to the scripts and then to dom.omg, which
+                # comes back with js_activate()
+                alloc on := on_line ? both_in(down, jt) : false
+                if on != false {
+                    by_hand := true
+                    js_event(on, "click", true, true, mouse_props(x, y, button, 0), "MouseEvent")
+                    by_hand := false
                 }
+                press := false
+                return true
             }
             if pending != false or js_on == false {
                 press := false
@@ -3445,33 +3567,39 @@ proc mouse_up(x, y, button) {
     return activate(node)
 }
 
+# What the mouse was pressed on and let go on, or the nearest element around
+# both.
+proc both_in(a, b) {
+    alloc on := {}
+    loop a != false and has_key(a, "nid") {
+        on["" + a.nid] := true
+        a := dom.parent_of(a)
+    }
+    loop b != false and has_key(b, "nid") {
+        if has_key(on, "" + b.nid) {
+            return b.t == 1 ? b : false
+        }
+        b := dom.parent_of(b)
+    }
+    return false
+}
+
 # What a click on a link, a button or a field does.
 proc activate(node) {
     if node.tag == "a" and has_key(node.attrs, "href") and u.starts_with(u.lower(u.trim(node.attrs["href"])), "javascript:") {
-        if js_on {
-            alloc code := bytes_to_string(url.unescape_bytes(u.trim(node.attrs["href"])[11:]))
-            if csp.may_run("link", code, node) {
-                js_run(code)
-            }
-        }
-        return true
+        return js_on ? js_link(node.attrs["href"], node) : true
     }
     if node.tag == "a" and has_key(node.attrs, "href") and wants_saving(node) {
         return true
     }
-    if node.tag == "input" and js_live() {
-        alloc ty := lay.input_type(node)
-        if ty == "checkbox" or ty == "radio" {
-            js_event(node, "input", true, false, {}, "Event")
-            js_event(node, "change", true, false, {}, "Event")
-            return true
-        }
-    }
     alloc link := href_of(node)
     if link != "" {
+        if pending != false and u.contains(link, "#") and url.without_frag(link) == url.without_frag(page_url) {
+            return true              # a script has already gone elsewhere
+        }
         alloc p := url.parse(link)
         if p != false and (p.scheme == "http" or p.scheme == "https" or p.scheme == "file" or p.scheme == "about" or p.scheme == "data") {
-            alloc apart := (mods & 3) != 0 and in_script == 0   # with Shift or Ctrl
+            alloc apart := (mods & 3) != 0 and (in_script == 0 or by_hand)   # with Shift or Ctrl
             if apart or wants_window(node, node) {
                 open_window(link, ask_for("page", node))
             } else {
@@ -3487,12 +3615,13 @@ proc activate(node) {
         alloc target := labelled(node)
         if target != false {
             press_on(target, -1)
+            activate(target)
         }
         return true
     }
     if tag == "summary" {
-        if has_key(node, "form") and node.form != 0 {
-            alloc d := forms["" + node.form]
+        if has_key(node, "inside") and has_key(details, "" + node.inside) {
+            alloc d := details["" + node.inside]
             if has_key(d.attrs, "open") {
                 dict_delete(d.attrs, "open")
             } else {
@@ -3502,23 +3631,63 @@ proc activate(node) {
         }
         return true
     }
-    if tag == "button" {
-        alloc bt := "submit"
-        if has_key(node.attrs, "type") {
-            bt := u.lower(node.attrs["type"])
-        }
-        if bt == "submit" {
-            uid_of(node)
-            submit(node)
-        }
+    alloc kind := forms.kind_of(node)
+    if has_key(forms.FIELDS, tag) and is_off(node) {
         return true
     }
-    if tag == "input" {
-        alloc t := lay.input_type(node)
-        if t == "submit" or t == "image" {
-            uid_of(node)
-            submit(node)
+    if forms.is_sender(node) {
+        submit(node)
+    } elif tag == "input" and kind in ["checkbox", "radio"] {
+        toggle(node)
+    } elif tag == "input" and kind == "file" {
+        # a page can ask only when the user has just done something
+        if in_script == 0 or by_hand or time_ms() - acted <= 5000 and time_ms() >= acted {
+            wants_files := node
+            picker.begin(ui, has_key(node.attrs, "multiple"), has_key(node.attrs, "accept") ? node.attrs["accept"] : "")
+            dirty := true
         }
+    } elif tag == "input" and kind == "reset" or tag == "button" and forms.attr(node, "type") == "reset" {
+        alloc form := form_of(node)
+        if form != false and js_on {
+            js_do(proc() { return dom.reset_form(form) })
+        } elif form != false {
+            forms.reset(doc, form)
+            set_focus(false)
+            dirty := true
+        }
+    }
+    return true
+}
+
+# The user has chosen files for a field.
+proc take_files() {
+    alloc got := picker.files()
+    if got == false {
+        return false
+    }
+    alloc node := wants_files
+    alloc names := [file.name for file in forms.files_of(node)]
+    node.files := got
+    node.turn := (has_key(node, "turn") ? node.turn : 0) + 1
+    end_picker()
+    if js_live() and names != [file.name for file in got] {
+        js_event(node, "input", true, false, {}, "Event")
+        js_event(node, "change", true, false, {}, "Event")
+    }
+    return true
+}
+
+proc end_picker() {
+    picker.end()
+    wants_files := false
+    dirty := true
+}
+
+# A link to a piece of script
+proc js_link(address, node) {
+    alloc code := bytes_to_string(url.unescape_bytes(u.trim(address)[11:]))
+    if csp.may_run("link", code, node) {
+        js_run(code)
     }
     return true
 }
@@ -3537,6 +3706,7 @@ proc resized(w, h) {
     H := h
     gfx.resize(W, H)
     popup := false
+    note := false
     reflow()
     dirty := true
     if js_live() {
@@ -3553,6 +3723,9 @@ proc is_for_page(name, held) { return (held & 6) == 0 and name != "escape" and n
 
 proc handle(ev) {
     alloc kind := ev[0]
+    if kind in ["down", "key", "wheel"] {
+        forget_note()
+    }
     if kind == "down" or (kind == "key" and not (ev[1] in ["q", "Q"])) {
         leaving := false
     }
@@ -3574,6 +3747,23 @@ proc handle(ev) {
                 uninvited := 0
             }
         }
+    }
+    if picker.is_open() and kind in ["move", "wheel", "down", "up", "key"] {
+        mx := kind == "move" or kind == "down" ? ev[1] : mx
+        my := kind == "move" or kind == "down" ? ev[2] : my
+        dirty := true
+        set_cursor("arrow")
+        alloc said := picker.handle(ev, W, H)
+        if said == "done" {
+            take_files()
+        } elif said == "end" {
+            alloc node := wants_files
+            end_picker()
+            if js_live() {
+                js_event(node, "cancel", true, false, {}, "Event")
+            }
+        }
+        return true
     }
     if kind == "move" {
         moved(ev[1], ev[2])
@@ -3704,13 +3894,13 @@ proc js_refresh() {
         if (styled == false or root == false) and doc != false {
             # a script asks before the page was ever laid out
             pictures_due := true
-            number_forms()
+            number_details()
             js_title()
             reflow()
             return true
         }
         if layout_stale {
-            number_forms()
+            number_details()
             js_title()
             style_fresh := true
             reflow()
@@ -3723,7 +3913,7 @@ proc js_refresh() {
     if d[1] and halt == false {
         load_styles()
     }
-    number_forms()
+    number_details()
     js_title()
     if d[1] == false {
         stale_styles := d[2]
@@ -3748,7 +3938,7 @@ proc js_restyle() {
         if d[1] and halt == false {
             load_styles()
         }
-        number_forms()
+        number_details()
         js_title()
         reflow()
         return true
@@ -3822,7 +4012,7 @@ proc js_scripts() {
     if d[1] and not halt {
         load_styles()
     }
-    number_forms()
+    number_details()
     js_title()
     return true
 }
@@ -3900,8 +4090,8 @@ proc js_hold_load() {
 # although no script may reach them.
 proc js_held() {
     alloc out := [js_down, js_over, hover, focus, last_in]
-    for uid in forms {
-        append(out, forms[uid])
+    for uid in details {
+        append(out, details[uid])
     }
     for uid in rolling {
         append(out, rolling[uid])
@@ -4150,6 +4340,17 @@ proc js_history(delta) {
     return true
 }
 
+# window.name stays while the user goes from page to page of a site.
+alloc called := ["", ""]       # [the site, the name]
+
+proc page_origin() {
+    alloc p := url.parse(page_url)
+    return p == false ? "" : p.scheme == "file" ? "file:" : site.origin(p)
+}
+
+proc js_name_window(name) { called := [page_origin(), name] }
+proc js_window_name() { return called[0] == page_origin() ? called[1] : "" }
+
 proc js_history_length() {
     return length(past)
 }
@@ -4272,38 +4473,19 @@ proc js_close() {
     }
 }
 
-proc js_activate(node) {
-    if node.t != 1 {
-        return false
+# What a click on a link or a button does, when the scripts have had their
+# say. `trusted` when it is the user who clicked, and not a script.
+proc js_activate(node, trusted) {
+    alloc was := by_hand
+    by_hand := by_hand and trusted
+    if node.tag == "summary" {
+        js_refresh()                 # so that it knows its <details>
     }
-    alloc tag := node.tag
-    if tag == "input" {
-        alloc ty := lay.input_type(node)
-        if ty == "checkbox" or ty == "radio" {
-            if ty == "checkbox" {
-                node.checked := is_checked(node) == false
-            } else {
-                press_on(node, -1)
-            }
-            dirty := true
-            js_event(node, "input", true, false, {}, "Event")
-            js_event(node, "change", true, false, {}, "Event")
-            return true
-        }
-    }
-    alloc link := href_of(node)
-    if link != "" or tag == "button" or tag == "input" or tag == "summary" or tag == "label" {
-        # one that a script has just made does not know its form yet
-        js_refresh()
-        activate(node)
-    }
-    return true
+    activate(node)
+    by_hand := was
 }
 
-proc js_submit(form) {
-    send_form(form, {attrs: {}})
-    return true
-}
+proc js_submit(form, by, asking) { send(form, by, asking) }
 
 proc js_hit(x, y) {
     js_refresh()
@@ -4322,10 +4504,10 @@ proc js_storage(origin, make) { return profile.storage(origin, make) }
 
 proc js_host() {
     return {open: js_open, close: js_close, fetch: js_fetch, referrer: js_referrer, navigate: js_navigate, fragment: js_fragment, push_state: js_moved_to,
-            history: js_history, history_length: js_history_length, reflow: js_reflow, restyle: js_restyle_host, rect: js_rect,
+            history: js_history, history_length: js_history_length, name_window: js_name_window, window_name: js_window_name, reflow: js_reflow, restyle: js_restyle_host, rect: js_rect,
             view: js_view, scroll: js_scroll, show: show, rolled: js_rolled, roll: js_roll, title: js_set_title, cookie_get: js_cookie_get,
             cookie_set: js_cookie_set, storage: js_storage, log: js_log, alert: js_alert, focus: js_focus,
-            activate: js_activate, submit: js_submit, hit: js_hit, picture: js_picture, held: js_held}
+            activate: js_activate, submit: js_submit, complain: complain, hit: js_hit, picture: js_picture, held: js_held}
 }
 
 # --- start --------------------------------------------------------------------------------------

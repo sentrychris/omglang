@@ -43,6 +43,8 @@ import "faces.omg" as faces
 import "lists.omg" as lists
 import "rows.omg" as rows
 import "checks.omg" as checks
+import "forms.omg" as forms
+import "blobs.omg" as blobs
 import "loader.omg" as loader
 import "js/lib_module.omg" as module
 import "pictures.omg" as pictures
@@ -629,6 +631,9 @@ proc dom_error(name, msg) {
 # --- the tree -------------------------------------------------------------------------------
 
 proc is_connected(node) {
+    if not has_key(node, "nid") {
+        return true
+    }
     alloc id := node.nid
     loop id >= 0 {
         if id == DOC_NID {
@@ -885,6 +890,9 @@ proc insert_before(parent, node, ref) {
     }
     SPOT[node.nid] := at
     PARENT[node.nid] := parent.nid
+    if has_radios {
+        note_radios(node)
+    }
     touched(parent)
     if is_connected(parent) {
         notice(node, true)
@@ -1125,6 +1133,9 @@ proc note_names(node, there) {
     if has_key(node.attrs, "name") {
         note_name(NAMES, node.attrs["name"], node.nid, there)
     }
+    if there and node.tag == "input" {
+        note_radio(node)
+    }
 }
 
 proc note_name(names, key, id, there) {
@@ -1262,6 +1273,9 @@ proc set_attr(node, name, value) {
         menus.fill(node)             # what is chosen stays when the menu becomes a list
     }
     node.attrs[name] := value
+    if name in ["checked", "name", "type", "form"] {
+        note_radio(node)
+    }
     if has_key(ON_NAMES, name) {
         new_handler(node, name, true)
     }
@@ -1882,46 +1896,7 @@ proc g_prefix(h, node) { return has_key(node, "prefix") ? node.prefix : 0 }
 # -- form controls: what was typed or ticked lives on the node, where
 # the window keeps it too
 
-proc control_value(node) {
-    alloc tag := node.tag
-    if tag == "select" {
-        alloc o := menus.first(node)
-        return o == false ? "" : menus.value_of(o)
-    }
-    if tag == "option" {
-        return menus.value_of(node)
-    }
-    if tag == "input" {
-        alloc kind := lay.input_type(node)
-        if kind == "range" or kind == "color" {
-            return kind == "range" ? controls.value_of(node) : controls.chosen_text(node)
-        }
-    }
-    if tag == "input" {
-        alloc sort := type_of_input(node)
-        if sort in ["checkbox", "radio"] and not has_key(node.attrs, "value") {
-            return "on"
-        }
-        if sort == "file" {
-            return ""
-        }
-        if sort in ["checkbox", "radio", "submit", "button", "hidden", "reset", "image"] {
-            return attr_or(node, "value", "")
-        }
-        return checks.cleaned(node, sort, has_key(node, "value") ? node.value : attr_or(node, "value", ""))
-    }
-    if has_key(node, "value") {
-        return node.value
-    }
-    if tag == "textarea" {
-        alloc s := html.text_of(node)
-        if u.starts_with(s, "\n") {
-            s := s[1:]
-        }
-        return s
-    }
-    return attr_or(node, "value", "")
-}
+proc control_value(node) { return forms.value_of(node) }
 
 proc g_value(h, node) { return control_value(node) }
 
@@ -1948,6 +1923,9 @@ proc s_value(h, node, v) {
         if s != "" {
             dom_error("InvalidStateError", "Failed to set the 'value' property on 'HTMLInputElement': This input element accepts a filename, which may only be programmatically set to the empty string.")
         }
+        node.files := []
+        node.turn := files_turn(node) + 1
+        DIRTY := true
         return true
     }
     if kind != "" {
@@ -2115,12 +2093,35 @@ proc s_indeterminate(h, node, v) {
 }
 
 proc s_files(h, node, v) {
-    if not is_nullish(v) {
+    if X["is_obj"](v) and H[v][1] == P["FileList"] {
+        node.files := [blobs.plain(get(v, "" + i)) for i in 0..int(get(v, "length"))]
+        node.turn := files_turn(node) + 1
+        define_hidden(v, "@@turn", float(node.turn))
+        define_hidden(h, "@@files", v)
+        DIRTY := true
+        RESTYLE_ALL := true
+    } elif not is_nullish(v) {
         throw_type("Failed to set the 'files' property on 'HTMLInputElement': Failed to convert value to 'FileList'.")
     }
 }
 
-proc g_files(h, node) { return type_of_input(node) == "file" ? wrap_list([]) : 0 }
+# The files that the user has chosen
+proc g_files(h, node) {
+    if type_of_input(node) != "file" {
+        return 0
+    }
+    alloc now := forms.files_of(node)
+    alloc own := H[h][2]
+    if not has_key(own, "@@files") or own["@@files"] == 0 or get(own["@@files"], "@@turn") != float(files_turn(node)) {
+        alloc list := blobs.new_list([blobs.new_file(file) for file in now])
+        define_hidden(list, "@@turn", float(files_turn(node)))
+        define_hidden(h, "@@files", list)
+    }
+    return own["@@files"]
+}
+
+# How often they have been changed
+proc files_turn(node) { return has_key(node, "turn") ? node.turn : 0 }
 
 proc g_as_number(h, node) {
     alloc v := checks.number_of(type_of_input(node), control_value(node))
@@ -2172,10 +2173,56 @@ proc s_as_date(h, node, v) {
 }
 
 proc is_checked(node) {
-    if has_key(node, "checked") {
-        return node.checked
+    settle_radios()
+    return forms.is_checked(node)
+}
+
+alloc RADIOS := []             # those that have come, or changed, and want to be on
+
+alloc has_radios := false      # are there any at all?
+
+proc note_radio(node) {
+    if node.tag == "input" and has_key(node.attrs, "type") and u.lower(node.attrs["type"]) == "radio" {
+        has_radios := true
+        if has_key(node.attrs, "name") and forms.is_checked(node) {
+            append(RADIOS, node.nid)
+        }
     }
-    return has_key(node.attrs, "checked")
+}
+
+# Something has moved to another place, perhaps into another form.
+proc note_radios(node) {
+    if node.t == 1 {
+        note_radio(node)
+        for k in node.kids {
+            note_radios(k)
+        }
+    }
+}
+
+# Of those with one name the last one is on.
+proc settle_radios() {
+    if length(RADIOS) == 0 {
+        return none
+    }
+    alloc due := RADIOS[::-1]
+    RADIOS := []
+    alloc seen := {}
+    for id in due {
+        alloc node := NODES[id]
+        alloc name := attr_or(node, "name", "")
+        alloc form := form_of(node)
+        alloc key := f"{form == false ? -1 : form.nid} {name}"
+        if name == "" or has_key(seen, key) or not forms.is_checked(node) {
+            continue
+        }
+        seen[key] := true
+        for other in mates_of(node) {
+            if not is_same(other, node) and other.tag == "input" and type_of_input(other) == "radio" and attr_or(other, "name", "") == name {
+                other.checked := false
+            }
+        }
+    }
 }
 
 proc g_checked(h, node) { return is_checked(node) }
@@ -2614,15 +2661,19 @@ proc n_dialog_show(this, args) {
 }
 
 proc n_dialog_close(this, args) {
-    alloc node := el_of(this, "close")
+    close_dialog(el_of(this, "close"), type_of(arg(args, 0)) == 0 ? false : to_str(args[0]))
+    return U
+}
+
+# (`said` is what dialog.returnValue will be, or false)
+proc close_dialog(node, said) {
     if has_key(node.attrs, "open") {
         remove_attr(node, "open")
-        if length(args) > 0 and type_of(args[0]) != 0 {
-            node.said := to_str(args[0])
+        if said != false {
+            node.said := said
         }
         append(TASKS, [3, node, "close"])
     }
-    return U
 }
 
 proc g_areas(h, node) { return live_list(h, node, "@@areas", find_tag, "area", lists.TREE, "HTMLCollection") }
@@ -3178,73 +3229,15 @@ proc is_off(node) {
 }
 
 proc will_check(node) {
-    if not (node.tag in ["button", "input", "select", "textarea"]) or is_off(node) {
-        return false
-    }
-    if node.tag == "button" {
-        return faces_word(node, "type") == "submit"
-    }
-    alloc kind := type_of_input(node)
-    if kind in ["hidden", "reset", "button", "image"] or has_key(node.attrs, "readonly") and (node.tag == "textarea" or kind != "") {
-        return false
-    }
     alloc up := parent_of(node)
-    loop up != false and up.t == 1 {
-        if up.tag == "datalist" {
-            return false
-        }
+    loop up != false and up.t == 1 and up.tag != "datalist" {
         up := parent_of(up)
     }
-    return true
-}
-
-proc faces_word(node, name) {
-    alloc word := u.lower(attr_or(node, name, ""))
-    return word in ["reset", "button"] ? word : "submit"
+    return forms.will_check(node, is_off(node), up != false and up.t == 1)
 }
 
 # What is wrong with a control: {} when all is well.
-proc wrong_of(node) {
-    if not (node.tag in ["input", "select", "textarea"]) {
-        alloc asks := has_key(node, "asks") ? node.asks : ""
-        return asks == "" ? {} : {customError: asks}
-    }
-    alloc kind := type_of_input(node)
-    alloc on := kind == "checkbox" and is_checked(node)
-    alloc required := has_key(node.attrs, "required")
-    if kind == "radio" {
-        # one of the group is enough, and one that wants it speaks for all
-        on := is_checked(node)
-        alloc name := attr_or(node, "name", "")
-        for other in name == "" ? [] : mates_of(node) {
-            if other.tag == "input" and type_of_input(other) == "radio" and attr_or(other, "name", "") == name {
-                on := on or is_checked(other)
-                required := required or has_key(other.attrs, "required")
-            }
-        }
-        required := required and name != ""
-    } elif node.tag == "select" {
-        alloc first := menus.first(node)
-        on := first != false
-        if on and not has_key(node.attrs, "multiple") and faces.number(attr_or(node, "size", ""), ["u", 0]) < 2 {
-            # the first line may only say what to do
-            alloc options := menus.options_of(node)
-            on := not (options[0].nid == first.nid and parent_of(first).nid == node.nid and menus.value_of(first) == "" and length(menus.picked(node)) > 0)
-        }
-    } elif kind in ["hidden", "range", "color", "submit", "image", "reset", "button"] {
-        required := false
-    }
-    if not (kind in ["checkbox", "file"]) and node.tag != "select" and not will_write(node, kind) {
-        required := false
-    }
-    return checks.wrong_with(node, control_value(node), {
-        raw: has_key(node, "value") ? node.value : "", on: on, required: required,
-        typed: has_key(node, "typed") and node.typed, asks: has_key(node, "asks") ? node.asks : ""
-    })
-}
-
-# Can the user change it?
-proc will_write(node, kind) { return not is_off(node) and not (has_key(node.attrs, "readonly") and not (kind in ["checkbox", "radio", "file"]) and node.tag != "select") }
+proc wrong_of(node) { return forms.wrong_of(node, is_off(node), proc() { return mates_of(node) }) }
 
 proc g_will_validate(h, node) { return will_check(node) }
 proc g_validation_message(h, node) { return will_check(node) ? checks.message(wrong_of(node)) : "" }
@@ -4587,78 +4580,187 @@ proc n_blur(this, args) {
 
 proc n_click(this, args) {
     alloc node := node_of(this, "click")
-    alloc kind := ""
-    if node.t == 1 and node.tag == "input" and has_key(node.attrs, "disabled") == false {
-        kind := u.lower(attr_or(node, "type", ""))
-    }
-    if kind == "checkbox" or kind == "radio" {
-        # a box is ticked before its click is told, and unticked
-        # again if a listener says no
-        alloc was := []
-        for other in mates_of(node) {
-            if other.tag == "input" and (other.nid == node.nid or (kind == "radio" and u.lower(attr_or(other, "type", "")) == "radio" and attr_or(other, "name", "") == attr_or(node, "name", ""))) {
-                append(was, [other, is_checked(other)])
-            }
-        }
-        alloc before := is_checked(node)
-        s_checked(this, node, kind == "radio" or before == false)
-        if fire(node.nid, "click", true, true, {button: 0.0, clientX: 0.0, clientY: 0.0, detail: 1.0}, "MouseEvent") {
-            if is_checked(node) != before {
-                fire(node.nid, "input", true, false, {}, "Event")
-                fire(node.nid, "change", true, false, {}, "Event")
-            }
-        } else {
-            for pair in was {
-                pair[0].checked := pair[1]
-            }
-            DIRTY := true
-        }
+    if node.t == 1 and node.tag in tree.OWNED and is_off(node) or has_key(node, "clicking") {
         return U
     }
-    if fire(node.nid, "click", true, true, {button: 0.0, clientX: 0.0, clientY: 0.0, detail: 1.0}, "MouseEvent") {
-        if has_key(HOST, "activate") {
-            HOST["activate"](node)
+    node.clicking := true
+    click_on(node, false)
+    dict_delete(node, "clicking")
+    return U
+}
+
+# --- what a click does (DOM standard, "activation behavior") ---------------------------------
+
+# A click that no mouse has made.
+proc click_on(node, trusted) {
+    alloc ev := new_event("click", true, true, "MouseEvent")
+    set_event_defaults(ev, "MouseEvent")
+    for k, v in {button: 0.0, clientX: 0.0, clientY: 0.0, detail: trusted ? 1.0 : 0.0} {
+        put(ev, k, v)
+    }
+    H[ev][3][10] := trusted
+    return dispatch(node.nid, ev)
+}
+
+# The node of a path that acts on a click: the first one that can. False when
+# there is none.
+proc acting(path) {
+    for id in path {
+        alloc node := NODES[id]
+        if id == 0 or node.t != 1 {
+            break
+        }
+        alloc tag := node.tag
+        if has_key(node, "ns") {
+            continue
+        }
+        if tag in ["button", "input", "select", "textarea"] {
+            return is_off(node) or tag in ["select", "textarea"] ? false : node
+        }
+        if tag in ["a", "area"] and has_key(node.attrs, "href") or tag == "summary" and is_head(node) {
+            return node
+        }
+        if tag == "label" {
+            alloc ctl := control_of(node)
+            return ctl == false or is_same(ctl, NODES[path[0]]) or is_off(ctl) ? false : node
         }
     }
-    return U
+    return false
+}
+
+# Is it the <summary> that a <details> shows?
+proc is_head(node) {
+    alloc up := parent_of(node)
+    return up != false and up.t == 1 and up.tag == "details" and is_same(rows.first_with(up, "summary"), node)
+}
+
+# A box is ticked before its click is told. Gives what undoes that: [node, how
+# it was, how `indeterminate` was].
+proc tick(node) {
+    alloc kind := type_of_input(node)
+    if node.tag != "input" or not (kind in ["checkbox", "radio"]) {
+        return []
+    }
+    alloc name := attr_or(node, "name", "")
+    alloc others := kind == "checkbox" or name == "" ? [node] : [it for it in mates_of(node) if it.tag == "input" and type_of_input(it) == "radio" and attr_or(it, "name", "") == name]
+    alloc was := [[it, is_checked(it), has_key(it, "neither") and it.neither] for it in others]
+    s_checked(0, node, kind == "radio" or not is_checked(node))
+    node.neither := false
+    return was
+}
+
+proc act(node, was, trusted) {
+    if length(was) > 0 {
+        alloc before := [it for it in was if is_same(it[0], node)]
+        if is_connected(node) and before[0][1] != is_checked(node) {
+            fire(node.nid, "input", true, false, {}, "Event")
+            fire(node.nid, "change", true, false, {}, "Event")
+        }
+        return true
+    }
+    if node.tag == "label" {
+        alloc ctl := control_of(node)
+        if has_key(HOST, "focus") and ctl.tag in ["input", "select", "textarea"] {
+            HOST["focus"](ctl)
+        }
+        return click_on(ctl, trusted)
+    }
+    if has_key(HOST, "activate") {
+        HOST["activate"](node, trusted)
+    }
+    return true
 }
 
 proc n_submit(this, args) {
     alloc node := el_of(this, "submit")
     if has_key(HOST, "submit") {
-        HOST["submit"](node)
+        HOST["submit"](node, false, false)
     }
     return U
 }
 
+# As if the user had pressed a button.
 proc n_request_submit(this, args) {
     alloc node := el_of(this, "requestSubmit")
-    if fire(node.nid, "submit", true, true, {}, "Event") {
-        if has_key(HOST, "submit") {
-            HOST["submit"](node)
-        }
+    alloc by := arg(args, 0)
+    if is_nullish(by) {
+        by := false
+    } else {
+        by := button_of(node, by, "Failed to execute 'requestSubmit' on 'HTMLFormElement'", "HTMLElement")
+    }
+    if has_key(HOST, "submit") {
+        HOST["submit"](node, by, true)
     }
     return U
+}
+
+# The button of a form that a script names as the one that sends it.
+proc button_of(form, v, where, face) {
+    if not is_node(v) or NODES[H[v][3]].t != 1 {
+        throw_type(f"{where}: parameter {face == "HTMLElement" ? 1 : 2} is not of type '{face}'.")
+    }
+    alloc node := NODES[H[v][3]]
+    if not forms.is_sender(node) {
+        throw_type(f"{where}: The specified element is not a submit button.")
+    }
+    alloc owner := form_of(node)
+    if owner == false or owner.nid != form.nid {
+        dom_error("NotFoundError", f"{where}: The specified element is not owned by this form element.")
+    }
+    return node
+}
+
+# The page hears that a form is about to be sent. Whether it may be is for
+# its scripts to say.
+proc tell_submit(form, by) {
+    if not has_key(form, "nid") {
+        return true
+    }
+    revive(form)
+    return fire(form.nid, "submit", true, true, {submitter: by == false ? 0 : wrap(by)}, "SubmitEvent")
+}
+
+# What a form sends, with `by` as the button. Scripts may add to that
+# (`formdata`). False while it is being asked already.
+proc entries_of(form, by) {
+    if has_key(form, "asking") {
+        return false
+    }
+    form.asking := true
+    settle_radios()
+    alloc h := new_form_data([[name, type_of(value) == 6 ? blobs.new_file(value) : value] for [name, value] in forms.entries(top_of(form), form, by)])
+    alloc x := H[h][3]
+    fire(form.nid, "formdata", true, false, {formData: h}, "FormDataEvent")
+    dict_delete(form, "asking")
+    return x[0]
+}
+
+# For the browser: the entries as forms.omg has them.
+proc entries_for(form, by) {
+    revive(form)
+    alloc pairs := entries_of(form, by)
+    return pairs == false ? false : plain_entries(pairs)
+}
+
+proc plain_entries(pairs) { return [[name, type_of(value) == 2 ? blobs.plain(value) : value] for [name, value] in pairs] }
+
+# The page hears that a form goes back to how it was.
+proc reset_form(form) {
+    if has_key(form, "resetting") {
+        return false
+    }
+    form.resetting := true
+    if not has_key(form, "nid") or fire(form.nid, "reset", true, true, {}, "Event") {
+        forms.reset(has_key(form, "nid") ? top_of(form) : DOC, form)
+    }
+    dict_delete(form, "resetting")
+    DIRTY := true
+    RESTYLE_ALL := true
+    return true
 }
 
 proc n_reset(this, args) {
-    alloc node := el_of(this, "reset")
-    for ctl in controls_of(node) {
-        if has_key(ctl, "value") {
-            ctl.value := attr_or(ctl, "value", "")
-            if ctl.tag == "textarea" {
-                ctl.value := html.text_of(ctl)
-            }
-            ctl.caret := 0
-        }
-        if has_key(ctl, "checked") {
-            ctl.checked := has_key(ctl.attrs, "checked")
-        }
-        if ctl.tag == "select" {
-            menus.reset(ctl)
-        }
-    }
-    DIRTY := true
+    reset_form(el_of(this, "reset"))
     return U
 }
 
@@ -5317,6 +5419,7 @@ alloc EVENT_DEFAULTS := {
     AnimationEvent: {animationName: "", elapsedTime: 0.0},
     TouchEvent: {},
     SubmitEvent: {submitter: 0},
+    FormDataEvent: {formData: 0},
     Event: {}
 }
 
@@ -5715,6 +5818,8 @@ proc dispatch(id, ev) {
     }
     alloc n := length(path)
     alloc i := n - 1
+    alloc actor := x[0] == "click" and id != 0 and H[ev][1] in [P["MouseEvent"], P["PointerEvent"]] ? acting(x[1] ? path : [id]) : false
+    alloc was := actor == false ? [] : tick(actor)
     loop i >= 1 and x[4] == 0 {
         run_listeners(path[i], ev, x, 1, true)
         i := i - 1
@@ -5735,6 +5840,16 @@ proc dispatch(id, ev) {
     x[9] := false
     x[7] := 0
     x[6] := 0
+    if actor != false and not x[3] {
+        act(actor, was, x[10])
+    } elif actor != false {
+        for [node, on, neither] in was {
+            node.checked := on
+            node.neither := neither
+            DIRTY := true
+            RESTYLE_ALL := true
+        }
+    }
     return x[3] == false
 }
 
@@ -5913,6 +6028,9 @@ alloc WINDOW_NAME := ""        # window.name is always a text
 proc n_window_name(this, args) { return WINDOW_NAME }
 proc n_name_window(this, args) {
     WINDOW_NAME := to_str(arg(args, 0))
+    if has_key(HOST, "name_window") {
+        HOST["name_window"](WINDOW_NAME)
+    }
     return U
 }
 
@@ -6599,27 +6717,28 @@ proc n_url_to_string(this, args) {
     return url_x(this)[0]
 }
 
-alloc blobs := {}                    # address -> [bytes, type]
+alloc addresses := {}                # address -> [bytes, type]
 
 proc n_create_object_url(this, args) {
     alloc of := arg(args, 0)
     alloc where := f"blob:{g_loc_origin(0, 0)}/{n_random_uuid(0, [])}"
-    if type_of(of) == 2 and of != 0 and has_own(of, "@@blob") {
-        blobs[where] := [blob_bytes(of), to_str(get(of, "type"))]
+    if not blobs.is_blob(of) {
+        throw_type("Failed to execute 'createObjectURL' on 'URL': Overload resolution failed.")
     }
+    addresses[where] := [blobs.bytes_of(of), blobs.kind_of(of)]
     return where
 }
 
 proc n_revoke_object_url(this, args) {
     alloc where := to_str(arg(args, 0))
-    if has_key(blobs, where) {
-        dict_delete(blobs, where)
+    if has_key(addresses, where) {
+        dict_delete(addresses, where)
     }
     return U
 }
 
 # [bytes, type] of such an address, or none.
-proc blob_at(where) { return has_key(blobs, where) ? blobs[where] : none }
+proc blob_at(where) { return has_key(addresses, where) ? addresses[where] : none }
 
 proc params_x(this) {
     if type_of(this) == 2 and this != 0 and H[this][0] == C_PARAMS {
@@ -6704,46 +6823,31 @@ proc n_headers_ctor(this, args) {
     return h
 }
 
-# What a form would send: [name, value] for each control that counts.
-proc form_pairs(form) {
-    alloc out := []
-    for ctl in controls_of(form) {
-        if has_key(ctl.attrs, "name") == false or has_key(ctl.attrs, "disabled") {
-            continue
-        }
-        alloc tag := ctl.tag
-        alloc ty := u.lower(attr_or(ctl, "type", "text"))
-        if tag == "button" or (tag == "input" and (ty == "submit" or ty == "reset" or ty == "button" or ty == "image" or ty == "file")) {
-            continue
-        }
-        if tag == "input" and (ty == "checkbox" or ty == "radio") and is_checked(ctl) == false {
-            continue
-        }
-        if tag == "select" {
-            alloc on := menus.picked(ctl)
-            for l in menus.lines_of(ctl) {
-                if l.option and on[l.at] and not l.off {
-                    append(out, [ctl.attrs["name"], menus.value_of(l.node)])
-                }
-            }
-            continue
-        }
-        append(out, [ctl.attrs["name"], control_value(ctl)])
-    }
-    return out
+# A FormData is like a URLSearchParams, but its values may also be files.
+proc new_form_data(pairs) {
+    alloc h := new_obj(C_PARAMS, P["FormData"])
+    H[h][3] := [pairs, 0, false, true]
+    return h
 }
 
 proc n_form_data_ctor(this, args) {
+    alloc where := "Failed to construct 'FormData'"
     if type_of(new_target()) == 0 {
-        throw_type("Failed to construct 'FormData': Please use the 'new' operator.")
+        throw_type(f"{where}: Please use the 'new' operator.")
     }
-    alloc h := new_obj(C_PARAMS, P["FormData"])
-    alloc x := [[], 0, false]
-    if is_node(arg(args, 0)) {
-        x[0] := form_pairs(NODES[H[args[0]][3]])
+    alloc form := arg(args, 0)
+    alloc by := arg(args, 1)
+    if type_of(form) == 0 {
+        return new_form_data([])
     }
-    H[h][3] := x
-    return h
+    if not is_node(form) or NODES[H[form][3]].t != 1 or NODES[H[form][3]].tag != "form" {
+        throw_type(f"{where}: parameter 1 is not of type 'HTMLFormElement'.")
+    }
+    alloc pairs := entries_of(NODES[H[form][3]], is_nullish(by) ? false : button_of(NODES[H[form][3]], by, where, "HTMLElement"))
+    if pairs == false {
+        dom_error("InvalidStateError", f"{where}: The form is constructing entry list.")
+    }
+    return new_form_data(pairs)
 }
 
 proc n_params_get(this, args) {
@@ -6793,9 +6897,23 @@ proc n_params_has(this, args) {
     return false
 }
 
+# A FormData may hold files. A Blob becomes one, called "blob" unless the
+# script has a better name.
+proc pair_value(x, args) {
+    alloc v := arg(args, 1)
+    if length(x) < 4 or not blobs.is_blob(v) {
+        return to_str(v)
+    }
+    alloc name := arg(args, 2)
+    if type_of(name) == 0 {
+        return blobs.is_file(v) ? v : blobs.new_file({bytes: blobs.bytes_of(v), type: blobs.kind_of(v), name: "blob"})
+    }
+    return blobs.new_file({bytes: blobs.bytes_of(v), type: blobs.kind_of(v), name: to_str(name)})
+}
+
 proc n_params_append(this, args) {
     alloc x := params_x(this)
-    append(x[0], [pair_name(x, arg(args, 0)), to_str(arg(args, 1))])
+    append(x[0], [pair_name(x, arg(args, 0)), pair_value(x, args)])
     params_changed(x)
     return U
 }
@@ -6803,7 +6921,7 @@ proc n_params_append(this, args) {
 proc n_params_set(this, args) {
     alloc x := params_x(this)
     alloc name := pair_name(x, arg(args, 0))
-    alloc value := to_str(arg(args, 1))
+    alloc value := pair_value(x, args)
     alloc out := []
     alloc done := false
     for p in x[0] {
@@ -7552,118 +7670,6 @@ proc response_bytes(this) {
     return string_bytes(text)
 }
 
-# The bytes a script gives as text, a buffer, a typed array or a
-# Blob; false for anything else.
-proc bytes_from(v) {
-    if type_of(v) == 4 {
-        return string_bytes(v)
-    }
-    if type_of(v) == 2 and v != 0 {
-        if has_own(v, "@@blob") {
-            return typed.bytes_of(get(v, "@@blob"))
-        }
-        alloc b := typed.bytes_of(v)
-        if type_of(b) == 5 {
-            return b
-        }
-    }
-    return false
-}
-
-# --- Blob: some bytes and what kind of thing they are
-
-proc new_blob(bytes, kind) {
-    alloc o := new_obj(0, P["Blob"])
-    define_hidden(o, "size", length(bytes) * 1.0)
-    define_hidden(o, "type", kind)
-    define_hidden(o, "@@blob", typed.new_buffer(bytes))
-    return o
-}
-
-# What a script calls the kind of a blob; "" when that is no kind.
-proc blob_kind(text) {
-    for c in string_bytes(text) {
-        if c < 32 or c > 126 {
-            return ""
-        }
-    }
-    return u.lower(text)
-}
-
-proc blob_bytes(this) {
-    if type_of(this) != 2 or this == 0 or has_own(this, "@@blob") == false {
-        throw_type("Illegal invocation")
-    }
-    return typed.bytes_of(get(this, "@@blob"))
-}
-
-proc n_blob_ctor(this, args) {
-    if type_of(new_target()) == 0 {
-        throw_type("Failed to construct 'Blob': Please use the 'new' operator.")
-    }
-    alloc all := bytes_repeat(0, 0)
-    alloc parts := arg(args, 0)
-    if type_of(parts) == 2 and parts != 0 {
-        for part in X["array_like_list"](parts) {
-            alloc pb := bytes_from(part)
-            if type_of(pb) != 5 {
-                pb := string_bytes(to_str(part))
-            }
-            all := all + pb
-        }
-    }
-    alloc kind := ""
-    alloc init := arg(args, 1)
-    if type_of(init) == 2 and init != 0 and type_of(get(init, "type")) != 0 {
-        kind := blob_kind(to_str(get(init, "type")))
-    }
-    return new_blob(all, kind)
-}
-
-proc n_blob_text(this, args) {
-    return promise.to_promise(bytes_to_string(html.to_utf8(blob_bytes(this), "utf-8")))
-}
-
-proc n_blob_array_buffer(this, args) {
-    return promise.to_promise(typed.new_buffer(blob_bytes(this)))
-}
-
-proc n_blob_slice(this, args) {
-    alloc b := blob_bytes(this)
-    alloc n := length(b)
-    alloc from := 0
-    alloc to := n
-    if type_of(arg(args, 0)) != 0 {
-        from := int(to_integer(args[0]))
-    }
-    if type_of(arg(args, 1)) != 0 {
-        to := int(to_integer(args[1]))
-    }
-    if from < 0 {
-        from := from + n
-    }
-    if to < 0 {
-        to := to + n
-    }
-    if from < 0 {
-        from := 0
-    }
-    if from > n {
-        from := n
-    }
-    if to > n {
-        to := n
-    }
-    if to < from {
-        to := from
-    }
-    alloc kind := ""
-    if type_of(arg(args, 2)) != 0 {
-        kind := blob_kind(to_str(args[2]))
-    }
-    return new_blob(b[from:to], kind)
-}
-
 proc n_response_array_buffer(this, args) {
     return promise.to_promise(typed.new_buffer(response_bytes(this)))
 }
@@ -7683,7 +7689,7 @@ proc n_response_blob(this, args) {
             }
         }
     }
-    return promise.to_promise(new_blob(b, kind))
+    return promise.to_promise(blobs.new_blob(b, kind))
 }
 
 proc response_body(this) {
@@ -7731,7 +7737,7 @@ proc n_response_ctor(this, args) {
     alloc text := ""
     alloc given := false
     if length(args) > 0 and is_nullish(args[0]) == false {
-        given := bytes_from(args[0])
+        given := blobs.bytes_from(args[0])
         if type_of(given) == 5 and type_of(args[0]) != 4 {
             text := bytes_to_string(html.to_utf8(given, "utf-8"))
         } else {
@@ -7757,6 +7763,9 @@ proc request_body(v) {
     if is_nullish(v) {
         return [false, ""]
     }
+    if type_of(v) == 2 and H[v][0] == C_PARAMS and length(H[v][3]) > 3 {
+        return forms.multipart(plain_entries(H[v][3][0]))
+    }
     if type_of(v) == 2 and H[v][0] == C_PARAMS {
         return [pairs_text(H[v][3][0]), "application/x-www-form-urlencoded;charset=UTF-8"]
     }
@@ -7764,12 +7773,9 @@ proc request_body(v) {
         return [v, "text/plain;charset=UTF-8"]
     }
     # bytes go as they are; a Blob says what kind they are
-    alloc raw := bytes_from(v)
+    alloc raw := blobs.bytes_from(v)
     if type_of(raw) == 5 {
-        if has_own(v, "@@blob") {
-            return [raw, to_str(get(v, "type"))]
-        }
-        return [raw, ""]
+        return [raw, blobs.is_blob(v) ? blobs.kind_of(v) : ""]
     }
     return [to_str(v), "text/plain;charset=UTF-8"]
 }
@@ -7942,7 +7948,7 @@ proc n_xhr_ctor(this, args) {
     alloc id := register({t: 0, kids: []}, -1)
     WRAP[id] := h
     define_hidden(h, "@@target", float(id))
-    H[h][3] := [id, "GET", "", true, [], 0, 0, "", {}, "", "", false, 0.0, false]
+    H[h][3] := [id, "GET", "", true, [], 0, 0, "", {}, "", "", false, 0.0, false, 0]
     return h
 }
 
@@ -8013,6 +8019,7 @@ proc run_xhr(h, body) {
     }
     x[6] := r.status
     x[7] := body_text(r)
+    x[14] := x[9] in ["arraybuffer", "blob"] ? typed.new_buffer(r.body) : 0
     x[8] := r.headers
     x[10] := r.url
     progress := {lengthComputable: true, loaded: length(r.body) * 1.0, total: length(r.body) * 1.0}
@@ -8104,6 +8111,15 @@ proc g_xhr_response_text(h, x) {
 }
 
 proc g_xhr_response(h, x) {
+    if x[9] in ["arraybuffer", "blob"] {
+        if x[5] != 4 or x[14] == 0 {
+            return 0
+        }
+        if type_of(H[x[14]][3]) == 5 and x[9] == "blob" and H[x[14]][0] == 18 {
+            x[14] := blobs.new_blob(typed.bytes_of(x[14]), has_key(x[8], "content-type") ? u.lower(x[8]["content-type"]) : "text/xml")
+        }
+        return x[14]
+    }
     if x[9] == "json" {
         if x[5] != 4 {
             return 0
@@ -8787,6 +8803,7 @@ proc wait_ms() {
 # them may be, else a list of [chain, places] (see chain_of) of the
 # elements to work out again along with what is below them.
 proc take_dirty() {
+    settle_radios()
     alloc roots := false
     # with :has(), a change reaches what is above it
     if RESTYLE_ALL == false and SHEETS == false and length(RESTYLE) <= 24 and not css.reaches_up() {
@@ -9740,7 +9757,7 @@ proc setup() {
     for ek in ["KeyboardEvent", "FocusEvent", "InputEvent", "TouchEvent"] {
         iface_with(ek, uip, n_event_ctor, 1, ek)
     }
-    for ek2 in ["CustomEvent", "ErrorEvent", "MessageEvent", "HashChangeEvent", "SecurityPolicyViolationEvent", "PopStateEvent", "ProgressEvent", "StorageEvent", "TransitionEvent", "AnimationEvent", "SubmitEvent", "PromiseRejectionEvent"] {
+    for ek2 in ["CustomEvent", "ErrorEvent", "MessageEvent", "HashChangeEvent", "SecurityPolicyViolationEvent", "PopStateEvent", "ProgressEvent", "StorageEvent", "TransitionEvent", "AnimationEvent", "SubmitEvent", "FormDataEvent", "PromiseRejectionEvent"] {
         iface_with(ek2, evp, n_event_ctor, 1, ek2)
     }
     GETS[C_EVENT - 32] := {type: g_ev_type, bubbles: g_ev_bubbles, cancelable: g_ev_cancelable,
@@ -9822,10 +9839,8 @@ proc setup() {
     def(rp, "arrayBuffer", n_response_array_buffer, 0)
     def(rp, "bytes", n_response_bytes, 0)
     def(rp, "blob", n_response_blob, 0)
-    alloc bp := iface_with("Blob", object_proto, n_blob_ctor, 0, 0)
-    def(bp, "text", n_blob_text, 0)
-    def(bp, "arrayBuffer", n_blob_array_buffer, 0)
-    def(bp, "slice", n_blob_slice, 0)
+    blobs.begin({P: P, fire: proc(h, name, props) { return fire(target_nid(h), name, false, false, props, "ProgressEvent") }, error: dom_error,
+                 interface: proc(name, parent, fn, nargs) { return iface_with(name, parent, fn, nargs, 0) }, method: face_method, constant: constant})
     def(rp, "formData", n_response_unsupported, 0)
     iface_with("Request", object_proto, n_request_ctor, 1, 0)
     def(g, "fetch", n_fetch, 1)
@@ -9903,7 +9918,7 @@ proc setup() {
     for name6, wfn in win_fns {
         def(g, name6, wfn, 1)
     }
-    WINDOW_NAME := ""
+    WINDOW_NAME := has_key(HOST, "window_name") ? HOST["window_name"]() : ""
     X["def_getter"](g, "name", n_window_name)
     X["def_setter"](g, "name", n_name_window)
     alloc statics := {devicePixelRatio: 1.0, closed: false, length: 0.0, opener: 0,
@@ -10036,6 +10051,8 @@ proc attach(doc, address, base, host) {
     SPOT := []
     REV := []
     IDS := {}
+    RADIOS := []
+    has_radios := false
     NAMES := {}
     SEL_CACHE := {}
     TASKS := []
@@ -10075,7 +10092,7 @@ proc attached() {
 # The page is going away.
 proc leave() {
     DOC := false
-    blobs := {}
+    addresses := {}
     NODES := []
     PARENT := []
     WRAP := []
