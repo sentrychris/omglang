@@ -479,7 +479,12 @@ name in `dev_find` or `text_write`, and in `listed()` in `listing.omg`.
 `uinfo.omg` checks `/proc` and `ukmsg.omg` the kernel's log. A
 call that opens or changes something has to ask `users.omg` whether the
 program may: `fs_may` for an entry of the filesystem, `user_may` for anything
-else with an owner, `user_is_root` for the machine as a whole. In the
+else with an owner, and `user_can` in `privileges.omg` for the single right
+that Linux wants for it (`CAP_NET_ADMIN` for the settings of the network and so
+on). `user_is_root` is only for what has no right of its own. Nothing may ask
+whether the user is 0: a program of user 0 can have given its rights up, and
+one of another user can have kept some. `tests/os-net/ucaps.omg` tries each
+right alone with 45 things that need one. In the
 kernel, whatever can make a descriptor ready for `poll` calls
 `poll_wake_at()` with the object it happened to, and `poll_ready` in
 `syscall.omg` says what it is ready for. `poll_object` in `epoll.omg` has the

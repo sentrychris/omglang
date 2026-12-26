@@ -3,8 +3,9 @@
 # Who may do what (raw-mode x86-64): the user and the groups that a program runs
 # as, what the permissions of a file allow it, and the system calls about them.
 #
-# The rules are those of Linux without capabilities. User 0, root, may do
-# everything, and so may the kernel's own tasks. A program gets the user of the
+# The rules are those of Linux. User 0, root, may do everything, and so may the
+# kernel's own tasks. What makes up that power are single rights, which a program can
+# give up (privileges.omg): user_can asks for one. A program gets the user of the
 # one that started it, and only root can change to any other. There is no way
 # back: a file with the setuid bit does not make its program root, and chmod
 # refuses to set it. A program of an ordinary user that needs something done has
@@ -68,22 +69,22 @@ proc user_in_group(p, gid) {
 
 # Whether a program may do all of `want` with something that has this owner and
 # these permissions. The first of owner, group and others that fits is the one
-# that counts, also when it allows less.
+# that counts, also when it allows less. `mode` says as well whether it is a directory.
 proc user_may(p, owner, mode, want) {
-    alloc me := files_uid(p)
-    if me == 0 {
+    alloc can := __peek64(p + CAPS_NOW)
+    if (can & (1 << CAP_DAC_OVERRIDE)) != 0 {
         return 1
     }
-    if me == owner_uid(owner) {
+    alloc is_dir := (mode & MODE_TYPE) == MODE_DIR
+    if (can & (1 << CAP_DAC_READ_SEARCH)) != 0 and (want == MAY_READ or (is_dir and (want & MAY_WRITE) == 0)) {
+        return 1
+    }
+    if files_uid(p) == owner_uid(owner) {
         mode := mode >> 6
     } elif user_in_group(p, owner_gid(owner)) != 0 {
         mode := mode >> 3
     }
     return (mode & want) == want
-}
-
-proc user_is_root(p) {
-    return __peek64(p + P_EUID) == 0
 }
 
 # May the program that is running do this with an entry of the filesystem?
@@ -100,7 +101,9 @@ proc ent_may(node, e, want) {
     if p == 0 {
         return 1
     }
-    return user_may(p, fs_owner_now(node, e), __peek32(e + E_MODE), want)
+    alloc mode := __peek32(e + E_MODE)
+    if __peek32(e + E_KIND) == ENT_DIR { mode := mode | MODE_DIR }
+    return user_may(p, fs_owner_now(node, e), mode, want)
 }
 
 # Whether it is the owner's, who may change the permissions and the time.
@@ -109,7 +112,7 @@ proc fs_owns(node) {
     if p == 0 {
         return 1
     }
-    return files_uid(p) == 0 or files_uid(p) == owner_uid(fs_owner_of(node))
+    return files_uid(p) == owner_uid(fs_owner_of(node)) or user_can(p, CAP_FOWNER)
 }
 
 # Whether it may have new files in this directory go to the directory's group,
@@ -119,7 +122,7 @@ proc fs_may_share(dir) {
     if p == 0 {
         return 1
     }
-    return files_uid(p) == 0 or user_in_group(p, owner_gid(fs_owner_of(dir))) != 0
+    return user_can(p, CAP_FSETID) or user_in_group(p, owner_gid(fs_owner_of(dir))) != 0
 }
 
 # Whether it may give this file one more name. That keeps a file from going away for
@@ -162,10 +165,15 @@ proc user_owner(p) {
     return __peek64(p + P_FILES_AS)
 }
 
-# Whether `p` may send a signal to `q`, or look at what is only for its user.
+# Whether all of its users are `uid`, and all of its groups `gid`.
+proc user_is_all(q, uid, gid) {
+    return __peek64(q + P_UID) == uid and __peek64(q + P_EUID) == uid and __peek64(q + P_SUID) == uid and __peek64(q + P_GID) == gid and __peek64(q + P_EGID) == gid and __peek64(q + P_SGID) == gid
+}
+
+# Whether `p` may send a signal to `q`.
 proc user_may_touch(p, q) {
     alloc me := __peek64(p + P_EUID)
-    if me == 0 or me == __peek64(q + P_UID) or me == __peek64(q + P_SUID) {
+    if user_can(p, CAP_KILL) or me == __peek64(q + P_UID) or me == __peek64(q + P_SUID) {
         return 1
     }
     return __peek64(p + P_UID) == __peek64(q + P_UID) or __peek64(p + P_UID) == __peek64(q + P_SUID)
@@ -175,14 +183,14 @@ proc user_may_touch(p, q) {
 # secrets in it. A program that was started as root and has become another user
 # since still has root's.
 proc user_may_read_env(p, q) {
-    alloc me := __peek64(p + P_EUID)
-    if me == 0 { return 1 }
-    return user_may_touch(p, q) != 0 and __peek64(__peek64(q + P_AS) + AS_USER) == me
+    if user_can(p, CAP_SYS_PTRACE) { return 1 }
+    return user_may_look(p, q) != 0 and __peek64(__peek64(q + P_AS) + AS_USER) == __peek64(p + P_EUID)
 }
 
 # A new program is what the one that started it was.
 proc user_copy(to, from) {
     __memcpy(to + P_UID, from + P_UID, P_IDS_END - P_UID)
+    __memcpy(to + P_CAPS, from + P_CAPS, CAPS_SIZE)
     alloc hidden := __peek64(__peek64(from + P_LEAD) + P_SAYS) & SAYS_HIDDEN
     __poke64(to + P_SAYS, __peek64(from + P_SAYS) & (SAYS_NO_MORE | SAYS_FIXED) | hidden)
     __poke64(to + P_SLACK, __peek64(from + P_SLACK))
@@ -191,6 +199,7 @@ proc user_copy(to, from) {
 
 # execve: what a program can go back to is what it is now.
 proc user_exec(p) {
+    caps_exec(p)
     __poke64(p + P_SUID, __peek64(p + P_EUID))
     __poke64(p + P_SGID, __peek64(p + P_EGID))
     files_as(p, P_UID, __peek64(p + P_EUID))
@@ -206,9 +215,14 @@ proc user_exec(p) {
 # which is called effective, and the saved one, which a program can go back to.
 # `at` is P_UID or P_GID, and the three lie behind one another there.
 
-# Without root's rights a program can only change among its three.
+# Whether it may take any number.
+proc id_any(p, at) {
+    return user_can(p, at == P_UID ? CAP_SETUID : CAP_SETGID)
+}
+
+# Without that a program can only change among its three.
 proc id_allowed(p, at, id) {
-    if id == ID_SAME or user_is_root(p) != 0 {
+    if id == ID_SAME or id_any(p, at) {
         return 1
     }
     return id == __peek64(p + at) or id == __peek64(p + at + 8) or id == __peek64(p + at + 16)
@@ -234,7 +248,10 @@ proc files_as(p, at, id) {
 proc sys_set_files_id(p, at, id) {
     alloc was := files_uid(p)
     if at == P_GID { was := files_gid(p) }
-    if id >= 0 and id <= ID_MAX and (id == was or id_allowed(p, at, id) != 0) { files_as(p, at, id) }
+    if id >= 0 and id <= ID_MAX and (id == was or id_allowed(p, at, id) != 0) {
+        files_as(p, at, id)
+        if at == P_UID { caps_files_user(p, was) }
+    }
     return was
 }
 
@@ -246,10 +263,19 @@ proc sys_set_ids(p, at, real, now, saved) {
     if id_allowed(p, at, real) == 0 or id_allowed(p, at, now) == 0 or id_allowed(p, at, saved) == 0 {
         return 0 - EPERM
     }
+    return ids_put(p, at, real, now, saved)
+}
+
+# These three it has from now on, or the same as before.
+proc ids_put(p, at, real, now, saved) {
+    alloc old := __peek64(p + at)
+    alloc old_now := __peek64(p + at + 8)
+    alloc old_saved := __peek64(p + at + 16)
     if real != ID_SAME  { __poke64(p + at, real) }
     if now != ID_SAME   { __poke64(p + at + 8, now) }
     if saved != ID_SAME { __poke64(p + at + 16, saved) }
     files_as(p, at, __peek64(p + at + 8))
+    if at == P_UID { caps_user(p, old, old_now, old_saved) }
     return 0
 }
 
@@ -258,28 +284,32 @@ proc sys_set_id(p, at, id) {
     if id < 0 or id > ID_MAX {
         return 0 - EINVAL
     }
-    if user_is_root(p) != 0 {
-        return sys_set_ids(p, at, id, id, id)
+    if id_any(p, at) {
+        return ids_put(p, at, id, id, id)
     }
     if id != __peek64(p + at) and id != __peek64(p + at + 16) {
         return 0 - EPERM
     }
-    __poke64(p + at + 8, id)
-    files_as(p, at, id)
-    return 0
+    return ids_put(p, at, ID_SAME, id, ID_SAME)
 }
 
 # setreuid and setregid.
 proc sys_set_two_ids(p, at, real, now) {
     alloc was := __peek64(p + at)
-    if user_is_root(p) == 0 and real != ID_SAME and real != was and real != __peek64(p + at + 8) {
+    if id_any(p, at) == 0 and real != ID_SAME and real != was and real != __peek64(p + at + 8) {
         return 0 - EPERM
     }
-    alloc r := sys_set_ids(p, at, real, now, ID_SAME)
-    if r == 0 and (real != ID_SAME or (now != ID_SAME and now != was)) {
-        __poke64(p + at + 16, __peek64(p + at + 8))
+    alloc saved := ID_SAME
+    if real != ID_SAME or (now != ID_SAME and now != was) {
+        saved := now != ID_SAME ? now : __peek64(p + at + 8)
     }
-    return r
+    if id_is_bad(real) or id_is_bad(now) {
+        return 0 - EINVAL
+    }
+    if id_allowed(p, at, now) == 0 {
+        return 0 - EPERM
+    }
+    return ids_put(p, at, real, now, saved)
 }
 
 # getresuid and getresgid.
@@ -317,7 +347,7 @@ proc sys_getgroups(p, room, ugroups) {
 }
 
 proc sys_setgroups(p, n, ugroups) {
-    if user_is_root(p) == 0 {
+    if user_can(p, CAP_SETGID) == 0 {
         return 0 - EPERM
     }
     if n < 0 or n > GROUPS_MAX {
@@ -369,8 +399,10 @@ proc fs_chown_locked(node, uid, gid) {
     alloc was := fs_owner_of(node)
     if uid == ID_SAME { uid := owner_uid(was) }
     if gid == ID_SAME { gid := owner_gid(was) }
-    if p != 0 and files_uid(p) != 0 {
-        if fs_owns(node) == 0 or uid != owner_uid(was) {
+    alloc any := 1
+    if p != 0 { any := user_can(p, CAP_CHOWN) }
+    if any == 0 {
+        if files_uid(p) != owner_uid(was) or uid != owner_uid(was) {
             return 0 - EPERM
         }
         if gid != owner_gid(was) and user_in_group(p, gid) == 0 {
@@ -437,7 +469,7 @@ proc pty_chown(p, t, uid, gid) {
     alloc was := __peek64(t + PTY_OWNER)
     if uid == ID_SAME { uid := owner_uid(was) }
     if gid == ID_SAME { gid := owner_gid(was) }
-    if files_uid(p) != 0 and owner_pack(uid, gid) != was {
+    if user_can(p, CAP_CHOWN) == 0 and owner_pack(uid, gid) != was {
         return 0 - EPERM
     }
     __poke64(t + PTY_OWNER, owner_pack(uid, gid))

@@ -1,25 +1,147 @@
 # tools/os/kernel/privileges.omg
 #
 # What a program may do beyond its user, and what it says about itself (raw-mode
-# x86-64): capabilities as programs from Linux ask for them, and prctl.
+# x86-64): capabilities, the single rights that root's power is made of, and prctl.
 #
-# Here root may do everything, and nobody else has anything of root's. There is no
-# setuid bit either (see docs/engineering). So capabilities can be read, and they say
-# just that. A program that wants to give up some of them and stay root is told that it
-# may not: if it got no error it would believe that it is confined.
+# The rules are those of Linux without rights that belong to files. Each thread has five
+# sets of them:
+#
+#   CAPS_NOW    what counts when it asks for something (effective)
+#   CAPS_COULD  what it can take up again (permitted)
+#   CAPS_PASS   what it wants to pass on, which has no effect without the next one or
+#               a program that runs as root (inheritable)
+#   CAPS_BOUND  what a program that root starts gets at most (bounding)
+#   CAPS_KEPT   what a program that somebody else starts gets (ambient)
+#
+# Whoever becomes root by its user number has them all, and whoever stops being root has
+# none, unless it has asked to keep them. user_can is the question that all other files
+# of the kernel ask. A program that gives rights up does not get them back: not by a
+# system call, and with the bounding set or SAYS_NO_MORE not by starting another program
+# either.
 
-alloc CAPS_LAST        := 40
-alloc CAPS_ALL         := (1 << (CAPS_LAST + 1)) - 1
+alloc CAP_CHOWN            := 0           # give files away
+alloc CAP_DAC_OVERRIDE     := 1           # permissions of files do not count
+alloc CAP_DAC_READ_SEARCH  := 2           # the same for reading only
+alloc CAP_FOWNER           := 3           # what only the owner of a file may do
+alloc CAP_FSETID           := 4           # MODE_SETGID for groups that it is not in
+alloc CAP_KILL             := 5
+alloc CAP_SETGID           := 6
+alloc CAP_SETUID           := 7
+alloc CAP_SETPCAP          := 8           # change the sets that are passed on
+alloc CAP_NET_BIND_SERVICE := 10          # ports below 1024
+alloc CAP_NET_ADMIN        := 12
+alloc CAP_NET_RAW          := 13
+alloc CAP_IPC_OWNER        := 15
+alloc CAP_SYS_CHROOT       := 18
+alloc CAP_SYS_PTRACE       := 19          # look into other programs
+alloc CAP_SYS_ADMIN        := 21          # mount, and all that has no right of its own
+alloc CAP_SYS_NICE         := 23
+alloc CAP_SYS_RESOURCE     := 24          # limits
+alloc CAP_SYS_TIME         := 25
+alloc CAP_WAKE_ALARM       := 35
+alloc CAPS_LAST            := 40
+alloc CAPS_ALL             := (1 << (CAPS_LAST + 1)) - 1
+alloc CAPS_OF_FILES        := 0x10800021F     # those that go with the user for files: the first
+                                              # five, LINUX_IMMUTABLE, MKNOD and MAC_OVERRIDE
+
+# At P_CAPS of each thread, and copied with it:
+alloc CAPS_NOW         := P_CAPS
+alloc CAPS_COULD       := P_CAPS + 8
+alloc CAPS_PASS        := P_CAPS + 16
+alloc CAPS_BOUND       := P_CAPS + 24
+alloc CAPS_KEPT        := P_CAPS + 32
+alloc CAPS_RULES       := P_CAPS + 40     # RULE_*, the "securebits" of Linux
+alloc CAPS_SIZE        := 48
+
+# Each has a bit above it that says that it can no longer be changed.
+alloc RULE_NO_ROOT     := 1               # user 0 gets nothing when it starts a program
+alloc RULE_NO_FIXUP    := 4               # a change of the user changes no rights
+alloc RULE_KEEP        := 16              # they are kept when the last user 0 goes, once
+alloc RULE_NO_KEPT     := 64              # nothing more gets into CAPS_KEPT
+alloc RULES            := 0x55
+alloc RULE_LOCKS       := 0xAA
+
 alloc CAPS_V1          := 0x19980330      # in the header: which form the rest has
 alloc CAPS_V2          := 0x20071026
 alloc CAPS_V3          := 0x20080522
 
-# Those that count now, or with `could` those that it can take up again.
-proc caps_of(p, could) {
-    if __peek64(p + P_EUID) == 0 {
-        return CAPS_ALL
+proc user_can(p, cap) {
+    return (__lsr(__peek64(p + CAPS_NOW), cap) & 1)
+}
+
+# For all that Linux has no right of its own for.
+proc user_is_root(p) {
+    return user_can(p, CAP_SYS_ADMIN)
+}
+
+# A program that the kernel starts.
+proc caps_new(p) {
+    __poke64(p + CAPS_NOW, CAPS_ALL)
+    __poke64(p + CAPS_COULD, CAPS_ALL)
+    return __poke64(p + CAPS_BOUND, CAPS_ALL)
+}
+
+proc caps_rule(p, rule) {
+    return (__peek64(p + CAPS_RULES) & rule) != 0
+}
+
+# Its users have changed: `real`, `now` and `saved` are those from before.
+proc caps_user(p, real, now, saved) {
+    if caps_rule(p, RULE_NO_FIXUP) {
+        return 0
     }
-    return could != 0 and (__peek64(p + P_UID) == 0 or __peek64(p + P_SUID) == 0) ? CAPS_ALL : 0
+    if (real == 0 or now == 0 or saved == 0) and __peek64(p + P_UID) != 0 and __peek64(p + P_EUID) != 0 and __peek64(p + P_SUID) != 0 {
+        if caps_rule(p, RULE_KEEP) == 0 {
+            __poke64(p + CAPS_COULD, 0)
+            __poke64(p + CAPS_NOW, 0)
+        }
+        __poke64(p + CAPS_KEPT, 0)
+    }
+    if now == 0 and __peek64(p + P_EUID) != 0 { __poke64(p + CAPS_NOW, 0) }
+    if now != 0 and __peek64(p + P_EUID) == 0 { __poke64(p + CAPS_NOW, __peek64(p + CAPS_COULD)) }
+    return 0
+}
+
+# Only its user for files has changed, which was `was`.
+proc caps_files_user(p, was) {
+    alloc now := __peek64(p + CAPS_NOW)
+    if caps_rule(p, RULE_NO_FIXUP) == 0 {
+        if was == 0 and files_uid(p) != 0 { now := now & (-1 ^ CAPS_OF_FILES) }
+        if was != 0 and files_uid(p) == 0 { now := now | (__peek64(p + CAPS_COULD) & CAPS_OF_FILES) }
+    }
+    return __poke64(p + CAPS_NOW, now)
+}
+
+# For access, which asks for the real user: what the program would have as that. Returns
+# what it has.
+proc caps_as_real(p) {
+    alloc was := __peek64(p + CAPS_NOW)
+    if caps_rule(p, RULE_NO_FIXUP) == 0 {
+        __poke64(p + CAPS_NOW, __peek64(p + P_UID) == 0 ? __peek64(p + CAPS_COULD) : 0)
+    }
+    return was
+}
+
+# It starts another program (user_exec).
+proc caps_exec(p) {
+    alloc old := __peek64(p + CAPS_COULD)
+    alloc could := 0
+    alloc all := 0
+    if caps_rule(p, RULE_NO_ROOT) == 0 {
+        all := __peek64(p + P_EUID) == 0
+        if all or __peek64(p + P_UID) == 0 { could := __peek64(p + CAPS_BOUND) | __peek64(p + CAPS_PASS) }
+    }
+    alloc other := __peek64(p + P_EUID) != __peek64(p + P_UID) or __peek64(p + P_EGID) != __peek64(p + P_GID)
+    if (__peek64(p + P_SAYS) & SAYS_NO_MORE) != 0 and (other or (could & (-1 ^ old)) != 0) {
+        __poke64(p + P_EUID, __peek64(p + P_UID))
+        __poke64(p + P_EGID, __peek64(p + P_GID))
+        could := could & old
+    }
+    if other { __poke64(p + CAPS_KEPT, 0) }
+    could := could | __peek64(p + CAPS_KEPT)
+    __poke64(p + CAPS_COULD, could)
+    __poke64(p + CAPS_NOW, all ? could : __peek64(p + CAPS_KEPT))
+    return __poke64(p + CAPS_RULES, __peek64(p + CAPS_RULES) & (-1 ^ RULE_KEEP))
 }
 
 # Read the header into P_BUF. Returns how many bytes of data there are, or an error.
@@ -44,7 +166,7 @@ proc caps_header(p, uhead, udata) {
 }
 
 # Three sets, first the lower halves of all and then the upper ones: what counts, what
-# can be taken up, and what other programs would inherit, which is nothing.
+# can be taken up, and what is to be passed on.
 proc sys_capget(p, uhead, udata) {
     alloc size := caps_header(p, uhead, udata)
     if size <= 0 {
@@ -57,11 +179,14 @@ proc sys_capget(p, uhead, udata) {
     }
     alloc flags := hal_irq_save()
     alloc q := pid == 0 ? p : thread_find(pid)
-    alloc now := 0
-    alloc could := 0
     if q != 0 {
-        now := caps_of(q, 0)
-        could := caps_of(q, 1)
+        alloc i := 0
+        loop i < 3 {
+            alloc set := __peek64(q + CAPS_NOW + i * 8)
+            __poke32(buf + i * 4, set & 0xFFFFFFFF)
+            __poke32(buf + 12 + i * 4, __lsr(set, 32))
+            i += 1
+        }
     }
     hal_irq_restore(flags)
     if q == 0 {
@@ -70,11 +195,6 @@ proc sys_capget(p, uhead, udata) {
     if udata == 0 {
         return 0
     }
-    __memset(buf, 0, 24)
-    __poke32(buf, now & 0xFFFFFFFF)
-    __poke32(buf + 4, could & 0xFFFFFFFF)
-    __poke32(buf + 12, __lsr(now, 32))
-    __poke32(buf + 16, __lsr(could, 32))
     return copy_to_user(__peek64(p + P_AS), udata, buf, size) == 0 ? 0 - EFAULT : 0
 }
 
@@ -92,11 +212,27 @@ proc sys_capset(p, uhead, udata) {
     if copy_from_user(__peek64(p + P_AS), buf, udata, size) == 0 {
         return 0 - EFAULT
     }
-    alloc now := __peek32(buf) | (__peek32(buf + 12) << 32)
-    alloc could := __peek32(buf + 4) | (__peek32(buf + 16) << 32)
-    alloc others := __peek32(buf + 8) | (__peek32(buf + 20) << 32)
-    if size == 12 and (now | could) == 0xFFFFFFFF { return 0 }
-    return now == caps_of(p, 0) and could == caps_of(p, 1) and others == 0 ? 0 : 0 - EPERM
+    alloc now := (__peek32(buf) | (__peek32(buf + 12) << 32)) & CAPS_ALL
+    alloc could := (__peek32(buf + 4) | (__peek32(buf + 16) << 32)) & CAPS_ALL
+    alloc pass := (__peek32(buf + 8) | (__peek32(buf + 20) << 32)) & CAPS_ALL
+    alloc had := __peek64(p + CAPS_COULD)
+    alloc passed := __peek64(p + CAPS_PASS)
+    if user_can(p, CAP_SETPCAP) == 0 and caps_beyond(pass, passed | had) {
+        return 0 - EPERM
+    }
+    if caps_beyond(pass, passed | __peek64(p + CAPS_BOUND)) or caps_beyond(could, had) or caps_beyond(now, could) {
+        return 0 - EPERM
+    }
+    __poke64(p + CAPS_NOW, now)
+    __poke64(p + CAPS_COULD, could)
+    __poke64(p + CAPS_PASS, pass)
+    __poke64(p + CAPS_KEPT, __peek64(p + CAPS_KEPT) & could & pass)
+    return 0
+}
+
+# Whether there is something in `set` that is not in `all`.
+proc caps_beyond(set, all) {
+    return (set & (-1 ^ all)) != 0
 }
 
 # === What a Program Says About Itself =======================================
@@ -129,13 +265,17 @@ proc user_changed(p) {
     return __poke64(lead + P_WHEN_ALONE, 0)
 }
 
-# May p look into the memory and the open files of q?
+# May p look into the memory and the open files of q? Of its own user's programs not into
+# those that can do more than itself: it could make them do that for it.
 proc user_may_look(p, q) {
     alloc lead := __peek64(q + P_LEAD)
-    if lead == __peek64(p + P_LEAD) or __peek64(p + P_EUID) == 0 {
+    if lead == __peek64(p + P_LEAD) or user_can(p, CAP_SYS_PTRACE) {
         return 1
     }
-    return (__peek64(lead + P_SAYS) & SAYS_HIDDEN) == 0 and user_may_touch(p, q) != 0
+    if (__peek64(lead + P_SAYS) & SAYS_HIDDEN) != 0 or caps_beyond(__peek64(q + CAPS_COULD), __peek64(p + CAPS_NOW)) {
+        return 0
+    }
+    return user_is_all(q, files_uid(p), files_gid(p))
 }
 
 # The parent of this program has ended.
@@ -173,12 +313,29 @@ proc sys_prctl(p, what, a, b, rest) {
         if a == 1 { __poke64(space + AS_USER, __peek64(p + P_EUID)) }
         return 0
     }
-    if what == 7 or what == 27 or what == 21 {  # PR_GET_KEEPCAPS, _SECUREBITS, _SECCOMP
+    if what == 21 {                             # PR_GET_SECCOMP
         return 0
+    }
+    if what == 7 {                              # PR_GET_KEEPCAPS
+        return caps_rule(p, RULE_KEEP)
     }
     if what == 8 {                              # PR_SET_KEEPCAPS
         if __ult(1, a) { return 0 - EINVAL }
-        return a == 0 ? 0 : 0 - EPERM
+        if caps_rule(p, RULE_KEEP << 1) { return 0 - EPERM }
+        __poke64(p + CAPS_RULES, __peek64(p + CAPS_RULES) & (-1 ^ RULE_KEEP) | a * RULE_KEEP)
+        return 0
+    }
+    if what == 27 {                             # PR_GET_SECUREBITS
+        return __peek64(p + CAPS_RULES)
+    }
+    if what == 28 {                             # PR_SET_SECUREBITS
+        alloc rules := __peek64(p + CAPS_RULES)
+        alloc locks := rules & RULE_LOCKS
+        if ((locks >> 1) & (rules ^ a)) != 0 or caps_beyond(locks, a) or caps_beyond(a, RULES | RULE_LOCKS) or user_can(p, CAP_SETPCAP) == 0 {
+            return 0 - EPERM
+        }
+        __poke64(p + CAPS_RULES, a)
+        return 0
     }
     if what == 15 {                             # PR_SET_NAME: 15 bytes of it
         alloc n := copy_cstr_from_user(space, buf, a, 16)
@@ -195,9 +352,15 @@ proc sys_prctl(p, what, a, b, rest) {
         cstr_copy(buf, name, 16)
         return copy_to_user(space, a, buf, 16) == 0 ? 0 - EFAULT : 0
     }
-    if what == 23 or what == 24 {               # PR_CAPBSET_READ, _DROP
+    if what == 23 {                             # PR_CAPBSET_READ
         if __ult(CAPS_LAST, a) { return 0 - EINVAL }
-        return what == 23 ? 1 : 0 - EPERM
+        return __lsr(__peek64(p + CAPS_BOUND), a) & 1
+    }
+    if what == 24 {                             # PR_CAPBSET_DROP: for good
+        if user_can(p, CAP_SETPCAP) == 0 { return 0 - EPERM }
+        if __ult(CAPS_LAST, a) { return 0 - EINVAL }
+        __poke64(p + CAPS_BOUND, __peek64(p + CAPS_BOUND) & (-1 ^ (1 << a)))
+        return 0
     }
     if what == 29 {                             # PR_SET_TIMERSLACK: waits are exact anyway
         __poke64(p + P_SLACK, a > 0 ? a : 0)
@@ -214,10 +377,25 @@ proc sys_prctl(p, what, a, b, rest) {
     if what == 39 {                             # PR_GET_NO_NEW_PRIVS
         return (a | all) != 0 ? 0 - EINVAL : says & SAYS_NO_MORE
     }
-    if what == 47 {                             # PR_CAP_AMBIENT: none, so none can be added
-        if a == 4 { return (all) == 0 ? 0 : 0 - EINVAL }
+    if what == 47 {                             # PR_CAP_AMBIENT
+        alloc kept := __peek64(p + CAPS_KEPT)
+        if a == 4 {                             # none
+            if all != 0 { return 0 - EINVAL }
+            __poke64(p + CAPS_KEPT, 0)
+            return 0
+        }
         if a < 1 or a > 4 or rest != 0 or __ult(CAPS_LAST, b) { return 0 - EINVAL }
-        return a == 2 ? 0 - EPERM : 0
+        alloc bit := 1 << b
+        if a == 1 { return (kept & bit) != 0 }  # is it there
+        if a == 3 {                             # without it
+            __poke64(p + CAPS_KEPT, kept & (-1 ^ bit))
+            return 0
+        }
+        if (__peek64(p + CAPS_COULD) & __peek64(p + CAPS_PASS) & bit) == 0 or caps_rule(p, RULE_NO_KEPT) {
+            return 0 - EPERM
+        }
+        __poke64(p + CAPS_KEPT, kept | bit)
+        return 0
     }
     if what == 0x59616D61 {                     # PR_SET_PTRACER: who may look into it
         return trace_allow(p, a)
