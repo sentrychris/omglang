@@ -1,0 +1,58 @@
+# Tests of the film player
+
+`tests/films.sh` builds and runs `films_test.omg`, which tests
+[`tools/apps/films/`](../../tools/apps/films/README.md) and the readers of films in
+`tools/video` without a window, as the [toolkit's tests](../ui/README.md) do, and
+without a loudspeaker. Then it runs the program itself on the desktop's window
+server.
+
+- **Films that say what has to be seen and heard.** `make.py` makes them with
+  ffmpeg: picture N has a grey of its own, and sample N of the sound is N, packed
+  without loss. So a test can tell for every moment whether the right picture is
+  shown, and whether a sample is missing or there twice. The clock of the tests
+  goes on when they say so, which makes all of it the same on slow machines.
+- **What is in the files**: every packet as ffprobe finds it (`films.txt`),
+  Matroska files at random with all that the format allows
+  ([`../video/mkv/make.py`](../video/mkv/make.py)), jumps in them, and 400 damaged
+  films, which may be refused but must not raise anything unforeseen.
+- **Playing**: to the end, held, jumps, single pictures, other sound tracks, sound
+  that begins later, seven kinds of sound with clicks at known moments, a
+  loudspeaker that is missing, goes away, stands still, for good or for a moment, or
+  takes its time to open, a decoding process that is killed.
+- **Somebody who does anything** to the engine, 400 times: picture, sound and
+  subtitles must be those of the moment.
+- **Subtitles** of all formats, files beside the film, languages.
+- **Colours**, beside the formulas of the standards.
+- **The window**, with keys and mouse, and somebody who presses anything in it, 300
+  times. After every step it is compared with one that is drawn anew, and the
+  colour in its middle must be that of the picture that belongs to the moment.
+
+For a longer hunt:
+
+```sh
+bin/omg --build tests/films/films_test.omg films_test
+export OMG_FONTS=tools/draw/fonts
+./films_test FOLDER --engine SEED STEPS
+./films_test FOLDER --random SEED STEPS
+./films_test FOLDER --broken SEED FILES
+python3 tests/video/mkv/make.py MANY 1 2000; ./films_test FOLDER --matroska MANY/
+```
+
+`FOLDER` is where the test may write. Before this was checked in: 18,000 steps with the
+engine, 12,000 in the window, 40,200 damaged films and 2,000 Matroska files at random.
+Where omg builds through C, the suite builds without optimisation and passes `--quick`,
+which makes them shorter.
+
+Compared with ffmpeg by hand on 26 December 2026, with files that ffmpeg wrote:
+
+- **Packets**, their times and their bytes, of 14 files with one to five tracks, in
+  pieces, turned, with pixels that are not square. They are the same but for three
+  things: ffprobe leaves out empty subtitles of MP4 files and the first two lines (name
+  and place) of WebVTT in Matroska files, and gives the times of Opus in Matroska files
+  in whole milliseconds, where half of one is missing.
+- **A film that was cut** in the middle of a picture: ours begins at the moment that
+  the file names, ffmpeg at the next whole picture.
+- **Pictures** that the decoding process sends, of these 14 files: the same to the bit.
+- **Sound** of 39 files, 20 of them with samples that are not packed: at most 2 of
+  32,768 apart. Only in the last 11 milliseconds of Opus in MP4 there is up to 44 between
+  ours and ffmpeg's own decoder; from libopus it is 1.
