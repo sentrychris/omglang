@@ -117,8 +117,10 @@ assert_eq "off lasts, and leaves the rest of the file alone" "off enabled = fals
     "$(it_state "$R" calm) $(tr '\n' '|' < "$R/etc/services/calm.toml")"
 assert_eq "and on brings it back" "calm: running" "$(it_service "$R" on calm)"
 echo 'run = ["sleep", "61"]' > "$R/etc/services/new.toml"
+# Everybody can let a program go earlier than others.
+printf '%s\n' 'run = ["/bin/sh", "-c", "sleep 0.2; cat /proc/self/oom_score_adj; exec sleep 60"]' 'memory_rank = 321' > "$R/etc/services/first.toml"
 rm "$R/etc/services/stubborn.toml" "$R/etc/services/calm.toml"
-assert_eq "new files are read" "changed: new, calm, stubborn" "$(it_service "$R" reload)"
+assert_eq "new files are read" "changed: first, new, calm, stubborn" "$(it_service "$R" reload)"
 it_until "$R" new running
 tries=0
 while [ -n "$(it_state "$R" calm)" ] && [ $tries -lt 100 ]; do
@@ -126,6 +128,12 @@ while [ -n "$(it_state "$R" calm)" ] && [ $tries -lt 100 ]; do
     tries=$((tries + 1))
 done
 assert_eq "and what they say is done: one more runs, two are gone" "running,,." "$(it_state "$R" new),$(it_state "$R" stubborn),$(it_state "$R" calm)."
+tries=0
+until [ -s "$R/var/log/first.log" ] || [ $tries -ge 100 ]; do
+    sleep 0.05
+    tries=$((tries + 1))
+done
+assert_eq "a service says how late it has to end when memory is used up" "321" "$(cut -c21- "$R/var/log/first.log")"
 assert_contains "a service that nobody knows" "there is no service 'nobody'" "$(it_service "$R" start nobody)"
 
 # --- nonsense

@@ -25,6 +25,13 @@ of the two starts, [a stick repairs the disk](install.md).
 Empty the bin, and look with [Disk space](../programs/space.md) at what is large. As
 long as nothing fits, programs cannot save.
 
+## Memory is used up
+
+Programs and what they have open need memory. When little is left, a message says so
+and names the program that has the most: close it, or some of what is open in it. When
+there is none at all, the system ends the program that has the most, and a message says
+which one it was. The [system monitor](../programs/monitor.md) shows how much each one has.
+
 ## No network
 
 The page "Network" of the settings says what the computer knows. In the terminal:

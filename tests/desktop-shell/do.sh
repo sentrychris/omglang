@@ -22,6 +22,13 @@ case $2 in
     memory) awk -v what="$3" '/^VmRSS/ { print what, $2 }' "/proc/$(cat "$DIR/pid")/status" >> "$DIR/memory" ;;
     # bytes in all and free, files in all and free
     disk) echo "$3 $4 $5 $6" > "$DIR/trouble/disks.new" && mv "$DIR/trouble/disks.new" "$DIR/trouble/disks" ;;
+    # KiB in all and free
+    meminfo) printf 'MemTotal: %s kB\nMemFree: 5 kB\nMemAvailable: %s kB\n' "$3" "$4" > "$DIR/trouble/meminfo.new" && mv "$DIR/trouble/meminfo.new" "$DIR/trouble/meminfo" ;;
+    # starve PROGRAM [PID KB]: the kernel ends it, as nothing is left
+    starve)
+        pid=${4:-$(pgrep -f "^$BIN/$3 .*$DIR/")}
+        echo "4,7,1000,-;[MEMORY] all of it is used, so program $pid ($3) has to end, which has ${5:-20000} KiB" >> "$DIR/trouble/kernel"
+        [ -n "${4:-}" ] || kill -9 "$pid" ;;
     # battery STATUS PERCENT WATTS, one of 50 watt hours; or battery none
     battery)
         rm -rf "$DIR/trouble/power" "$DIR/trouble/power.new"

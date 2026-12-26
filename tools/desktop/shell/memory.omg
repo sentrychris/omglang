@@ -1,0 +1,157 @@
+;;;omg
+
+# tools/desktop/shell/memory.omg
+#
+# When memory runs out: says so while there is still a little left, and
+# which program has the most. When there is none any more the kernel ends
+# that program (../../lib/shortage.omg), and here the user is told why it
+# is gone.
+
+import "std/str" as str
+import "../../ui/files.omg" as sizes
+import "../../unix/lib/proc.omg" as processes
+import "desk.omg" as desk
+import "messages.omg" as messages
+
+alloc LITTLE := [16, 400000000]    # a sixteenth of all memory, or 400 MB, is little
+alloc LOOKS := 3                   # so often in a row, as much is given back after a moment
+alloc SAID := "[MEMORY] all of it is used, so program "
+
+alloc st := {
+    act: none,
+    log: false,                    # the kernel's
+    from: "",                      # for tests: a directory with the files `kernel` and `meminfo`
+    read: 0,                       # how many lines of `kernel` were seen
+    picked: {},                    # by process: {name, kb}, those that the kernel ends
+    low: 0, message: 0
+}
+
+proc setup(act) {
+    st.act := act
+    alloc test := env_get("OMG_TROUBLE") ?? ""
+    if test != "" {
+        st.from := test
+        return none
+    }
+    try { st.log := file_open("/dev/kmsg", "rb") } except e { return none }
+    # What it has said before us is known, or nobody wants to know it now.
+    for text in lines() { }
+    return none
+}
+
+# What the kernel has said since the last time.
+proc lines() {
+    alloc out := []
+    if st.from != "" {
+        if not file_exists(st.from + "/kernel") { return out }
+        out := str.split(str.trim(read_file(st.from + "/kernel")), "\n")[st.read:]
+        st.read += length(out)
+        return out
+    }
+    loop st.log != false and length(tcp_poll([st.log], [], 0)[0]) > 0 {
+        alloc bytes := to_bytes([])
+        try { bytes := tcp_read(st.log, 8192) } except e {
+            # Some were written over before we came to read them.
+            continue
+        }
+        if length(bytes) == 0 {
+            file_close(st.log)
+            st.log := false
+            break
+        }
+        for line in str.split(bytes_to_string(bytes), "\n") { append(out, line) }
+    }
+    return out
+}
+
+# {pid, name, kb} if the line says that a program has to end.
+proc victim(line) {
+    alloc at := str_find(line, SAID)
+    if at < 0 { return none }
+    alloc rest := line[at + length(SAID):]
+    alloc name_at := str_find(rest, " (")
+    alloc end := str_find(rest, ") has to end, which has ")
+    if name_at < 0 or end < 0 { return none }
+    alloc kb := str.split(rest[end + 24:], " ")[0]
+    try { return {pid: int(rest[:name_at]), name: rest[name_at + 2:end], kb: int(kb)} } except e { return none }
+}
+
+proc listen() {
+    for line in lines() {
+        alloc one := victim(line)
+        if one != none { st.picked[one.pid] := one }
+    }
+    return none
+}
+
+# Was this one ended by the kernel? `app` is its entry, or none. Says so, and then true.
+proc tell(pid, app) {
+    listen()
+    if not has_key(st.picked, pid) { return false }
+    alloc one := st.picked[pid]
+    dict_delete(st.picked, pid)
+    alloc name := app == none ? one.name : app.name
+    alloc buttons := [["OK", none]]
+    if app != none { buttons := [["Start again", proc() { return st.act.start(app.id) }], *buttons] }
+    messages.ask(f"{name} was ended, as all memory was used up",
+        f"It used {sizes.size_text(one.kb * 1024)}. What was not saved in it is lost.", app == none ? "" : app.id, buttons, true)
+    return true
+}
+
+# {total, free}, or none.
+proc room() {
+    alloc of := {}
+    try {
+        for line in str.split(read_file(st.from == "" ? "/proc/meminfo" : st.from + "/meminfo"), "\n") {
+            alloc parts := [each for each in str.split(line, " ") if each != ""]
+            if length(parts) > 1 { of[parts[0]] := int(parts[1]) * 1024 }
+        }
+    } except e { return none }
+    if not has_key(of, "MemTotal:") or not has_key(of, "MemAvailable:") { return none }
+    alloc swap := has_key(of, "SwapFree:") ? of["SwapFree:"] : 0
+    return {total: of["MemTotal:"], free: of["MemAvailable:"] + swap}
+}
+
+# The program with the most memory, as {pid, name, kb}. Those of the system are
+# not ours to end, so they are left out.
+proc largest() {
+    alloc best := none
+    alloc uid := user_ids().uid
+    for p in processes.all() {
+        if p.uid == uid and p.pid != getpid() and (best == none or p.memory > best.kb) { best := {pid: p.pid, name: p.name, kb: p.memory} }
+    }
+    if best != none {
+        for win in desk.st.windows {
+            if win.pid == best.pid and desk.app(win.app) != none { best.name := desk.app(win.app).name }
+        }
+    }
+    return best
+}
+
+proc warn(d) {
+    alloc most := st.from == "" ? largest() : none
+    alloc text := f"Free: {sizes.size_text(d.free)} of {sizes.size_text(d.total)}."
+    if most != none { text += f" {most.name} has the most, {sizes.size_text(most.kb * 1024)}." }
+    alloc buttons := [["Later", none]]
+    if desk.app("monitor") != none { buttons := [["Show programs", proc() { return st.act.open("monitor", "") }], *buttons] }
+    return messages.ask("Memory is nearly used up", text + " When nothing is left, the program that has the most is ended.", "", buttons, true)
+}
+
+# Called about once a second.
+proc turn() {
+    # Those that the shell has started are told of when they have ended.
+    listen()
+    alloc ours := [c.pid for c in desk.st.children]
+    for pid in dict_keys(st.picked) { if not (int(pid) in ours) { tell(int(pid), none) } }
+    alloc d := room()
+    if d == none { return none }
+    alloc little := d.total // LITTLE[0] < LITTLE[1] ? d.total // LITTLE[0] : LITTLE[1]
+    if d.free < little {
+        st.low += 1
+        if st.low == LOOKS { st.message := warn(d) }
+    } elif st.low < LOOKS or d.free > little * 2 {
+        if st.low >= LOOKS { messages.withdraw(st.message) }
+        st.low := 0
+    }
+    return none
+}
