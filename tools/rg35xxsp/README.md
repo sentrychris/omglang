@@ -118,6 +118,22 @@ be switched off at any moment. `tests/run.sh handheld-card` tries that with file
 of 8 GB to 3 TB. The emulated handheld did it with cards of 8, 64 and 512 GB, where it took
 up to 14 seconds.
 
+### Going back, settings, patches and cheats
+
+While a game runs, `omgos_sp.omg` adds its state to a history every six pictures
+(`tools/gb/history.omg`, which keeps only what differs; 64 MB). L2 shows them in the other
+direction, three times as fast.
+**Mix Pictures** shows what flickers in every other picture as the slow screens of the
+consoles did (`tools/gb/blend.omg`).
+
+What is chosen in the menus, the volume, the brightness and the last game are in
+`save/omgos/settings.txt`, a name and a value in each line. The layer below the program
+changes volume and brightness itself and tells it with keys named `volume7` and `light8`; the
+program gives them back at the next start with `window_title(win, "OMG_SET:volume 7")`.
+
+Beside `Roms/GBA/Game.gba` there can be `Game.ips`, `.ups` or `.bps`, which is put on in
+memory, and `Game.cht` with cheats. Which of those are on is in `save/omgos/KEY.cheats`.
+
 ### OMG OS's own kernel on this processor
 
 The kernel in `tools/os/kernel` is written in [raw mode](../../docs/12-raw-mode.md). For
@@ -198,7 +214,7 @@ OMG-OS SP binds directly to the RG35XXSP's `ANBERNIC-keys` SDL2 joystick (no `gp
 | **Y** (West) | Button `3` (`b3`) | `f4` | Cycle Wallpaper Theme | Quick Load State (`F4`) |
 | **L1** | Button `4` (`b4`) | `q` | Switch Tab (Previous) | GBA **L** |
 | **R1** | Button `5` (`b5`) | `e` | Switch Tab (Next) | GBA **R** |
-| **L2** | Button `9` (`b9`) | `p` | — | Cycle Palette / Color (`P`) |
+| **L2** | Button `9` (`b9`) | `p` | — | Hold to go back (`P`) |
 | **R2** | Button `10` (`b10`) | `tab` | — | Hold Fast-Forward (`Tab`, video-skip burst) |
 | **Select** | Button `8` (`b8`) | `backspace` | — | **Select** |
 | **Start** | Button `7` (`b7`) | `enter` | Rescan ROMs | **Start** |
