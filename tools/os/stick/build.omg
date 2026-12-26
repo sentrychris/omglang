@@ -1,0 +1,166 @@
+;;;omg
+
+# tools/os/stick/build.omg
+#
+# Makes what a USB stick needs to start OMG OS on a computer for a try, without
+# installing anything (README.md):
+#
+#   bin/omg tools/os/stick/build.omg [options] [PREFIX]
+#
+# writes PREFIX.zip, the files for a stick that has a FAT32 file system already, and
+# PREFIX.img, a whole stick with one, for a program that writes images. The system is
+# built with build_system.omg --guest; its parts stay in PREFIX.parts.
+
+import "std/path" as path
+import "std/str" as str
+import "../../lib/zip.omg" as zip
+import "../install/fat32.omg" as fat32
+import "../omgfs.omg" as fs
+import "pack.omg" as pack
+
+alloc SECTOR := 512
+alloc FIRST := 2048                  # the partition: at 1 MiB, as everybody has it
+alloc CLUSTER := 8                   # sectors
+alloc ROOM := 134_217_728            # bytes for reports, at least
+alloc LABEL := "OMGOS"
+
+proc help() {
+    emit "Usage: bin/omg tools/os/stick/build.omg [options] [PREFIX]"
+    emit ""
+    emit "Writes PREFIX.zip and PREFIX.img (default: omgos-stick), to try OMG OS from a USB stick."
+    emit ""
+    emit "  --system FILE EFI  Take this disk and its loader, and build nothing"
+    emit "  --omg FILE         The toolchain to compile with (default: bin/omg)"
+    emit "  --jobs N           Compile this many programs at once (default: 4)"
+    emit "  --size MIB         How large the disk in memory is (default: 384)"
+    emit "  --when SECONDS     When it was made, since 1970 (default: now)"
+}
+
+proc fail(text) { exit_with_error(f"stick: {text}") }
+
+proc read_options() {
+    alloc o := {omg: "", jobs: "4", size: "384", when: "", system: [], prefix: ""}
+    alloc i := 1
+    loop i < length(args) {
+        alloc a := args[i]
+        if a == "-h" or a == "--help" {
+            help()
+            exit(0)
+        }
+        if a[:2] != "--" {
+            if o.prefix != "" { fail(f"unexpected argument '{a}'") }
+            o.prefix := a
+            i += 1
+            continue
+        }
+        alloc name := a[2:]
+        if not (name in {omg: 1, jobs: 1, size: 1, when: 1, system: 1}) { fail(f"unknown option '{a}'") }
+        alloc n := name == "system" ? 2 : 1
+        if i + n >= length(args) { fail(f"{a} needs more after it") }
+        o[name] := n == 2 ? [args[i + 1], args[i + 2]] : args[i + 1]
+        i += 1 + n
+    }
+    if o.prefix == "" { o.prefix := "omgos-stick" }
+    return o
+}
+
+proc bytes_of(file) {
+    alloc h := file_open(file, "rb")
+    try { return file_read(h) } finally { file_close(h) }
+}
+
+proc whole(file) { return path.join(current_dir, file) }
+
+# For people who open the stick in Windows: its line ends.
+proc for_windows(file) { return string_bytes(str.replace_all(bytes_to_string(bytes_of(file)), "\n", "\r\n")) }
+
+# --- the image -------------------------------------------------------------------------
+
+# What a computer without UEFI runs from the first sector: it says why nothing happens.
+proc says(text) {
+    alloc b := bytes_repeat(0, SECTOR)
+    alloc code := [
+        0xFA, 0x31, 0xC0, 0x8E, 0xD8, 0x8E, 0xD0, 0xBC, 0x00, 0x7C,     # cli; ds and ss 0; a stack
+        0xBE, 0x24, 0x7C, 0xFC,                                         # mov si, 7C24h; cld
+        0xAC, 0x08, 0xC0, 0x74, 0x09,                                   # lodsb; or al, al; jz the end
+        0xB4, 0x0E, 0xBB, 0x07, 0x00, 0xCD, 0x10, 0xEB, 0xF2,           # print it; jmp back
+        0xF4, 0xEB, 0xFD                                                # hlt, and again
+    ]
+    fs.put_bytes(b, 0, code)
+    fs.put_bytes(b, 0x24, string_bytes(text))
+    return b
+}
+
+proc mbr(count, number) {
+    alloc b := says("This stick starts computers with UEFI only.\r\nLook for UEFI and the name of the stick in the start menu.\r\n")
+    fs.put_bytes(b, 440, number)
+    # One partition, FAT32 by sector number. Places in cylinders say "look at the numbers".
+    fs.put_bytes(b, 446, [0x80, 0xFE, 0xFF, 0xFF, 0x0C, 0xFE, 0xFF, 0xFF])
+    fs.put32(b, 454, FIRST)
+    fs.put32(b, 458, count)
+    fs.put_bytes(b, 510, [0x55, 0xAA])
+    return b
+}
+
+proc write_image(file, files, when) {
+    alloc need := ROOM
+    for name, content in files { need += length(content) + 4096 }
+    # FAT32 has at least 65,525 clusters.
+    alloc count := (need // 1_048_576 + 1) * 2048
+    if count < 65_600 * CLUSTER + 4096 { count := 65_600 * CLUSTER + 4096 }
+    alloc number := [when & 255, when >> 8 & 255, when >> 16 & 255, when >> 24 & 255]
+    alloc h := file_open(file + ".part", "wb")
+    try {
+        alloc disk := {write: proc(at, b) {
+            file_seek(h, at)
+            file_write(h, b)
+            return none
+        }}
+        disk.write((FIRST + count) * SECTOR - 1, to_bytes([0]))
+        fat32.make(disk, FIRST, count, LABEL, files, when, number, CLUSTER)
+        disk.write(0, mbr(count, number))
+    } finally { file_close(h) }
+    if file_exists(file) { file_remove(file) }
+    file_rename(file + ".part", file)
+    return (FIRST + count) * SECTOR
+}
+
+proc write_zip(file, files, when) {
+    alloc w := zip.Writer(file, 6)
+    for name, content in files {
+        # What is packed already stays as it is.
+        w.whole({name: name[1:], kind: "file", mode: 420, mtime: when * 1000, size: length(content)}, content, str.ends_with(name, "SYSTEM.BIN") ? 0 : 32)
+    }
+    w.end()
+    return none
+}
+
+proc mib(n) { return f"{(n + 524_288) // 1_048_576} MiB" }
+
+proc main() {
+    alloc o := read_options()
+    alloc here := path.dirname(module_file)
+    alloc when := o.when == "" ? time_ms() // 1000 : int(o.when)
+    alloc parts := whole(o.prefix + ".parts")
+    make_dir(parts)
+    alloc [system, loader] := length(o.system) == 2 ? o.system : [path.join(parts, "system.img"), path.join(parts, "BOOTX64.EFI")]
+    if length(o.system) == 0 {
+        alloc omg := o.omg == "" ? executable_path() : whole(o.omg)
+        alloc argv := [omg, path.join(here, "../build_system.omg"), "--omg", omg, "--jobs", o.jobs, "--size", o.size, "--when", f"{when}", "--guest", loader, path.join(parts, "system")]
+        alloc code := process_wait(process_start(argv, {}).process, -1)
+        if code != 0 { exit(code) }
+    }
+    alloc packed := path.join(parts, "SYSTEM.BIN")
+    pack.pack(system, packed)
+    alloc files := {
+        "/README.TXT": for_windows(path.join(here, "readme.txt")),
+        "/EFI/BOOT/BOOTX64.EFI": bytes_of(loader),
+        "/OMGOS/SYSTEM.BIN": bytes_of(packed)
+    }
+    write_zip(o.prefix + ".zip", files, when)
+    alloc size := write_image(o.prefix + ".img", files, when)
+    emit f"{o.prefix}.zip: the files for a stick, {mib(file_size(o.prefix + ".zip"))}"
+    emit f"{o.prefix}.img: a whole stick, {mib(size)}"
+}
+
+main()

@@ -1,0 +1,445 @@
+;;;omg
+
+# tools/os/stick/report.omg
+#
+# Writes down how OMG OS gets on with a computer, when it was started from a stick for a
+# try. It is the service /bin/omg-report, and is only on such a stick (README.md).
+#
+#   omg-report [--root DIR] [--every MS]
+#   omg-report --watch FILE        # its other half, see below
+#
+# The loader has made the directory \REPORT\NNN on the stick and says NNN in the command
+# line of the kernel. There this program keeps, for people who read them in Windows:
+#
+#   2-LOG.TXT       what the kernel says, from the start of the machine on
+#   3-WORKS.TXT     only there when the desktop came up. The loader looks for it the
+#                   next time, and offers to start with less when it is missing
+#   4-FOUND.TXT     what the system knows about the computer, written again when
+#                   something is plugged in or taken out
+#   5-ANSWERS.TXT   what somebody said in the window "First try" (tools/apps/tryout)
+#   6-LIFE.TXT      a line a minute, and one for each thing that changes
+#   LOGS\NAME.TXT   what the services said
+#
+# What was written is on the stick a second later, because such a try may end with a hand
+# on the power button. When the stick cannot be found, or was taken out, all goes on, and
+# what was found goes into the kernel's log instead: the loader finds that in memory when
+# the machine is started again without having been switched off.
+#
+# The kernel starts the machine again when nobody writes to /dev/watchdog. That is the
+# work of a second process, which touches nothing else: a stick that does not answer
+# must not look like a machine that has stopped.
+#
+# Nothing goes into the report that says whose computer it is, as far as this program
+# knows it: no serial numbers, no names of files, only the first half of the address of a
+# network card, and what answers were typed into the window for that purpose.
+
+import "std/json" as json
+import "std/math" as math
+import "std/str" as str
+import "found.omg" as found
+
+alloc LOOK_MS := 500                 # between two looks at the log
+alloc SLOW_MS := 2000                # at what is plugged in
+alloc LIFE_MS := 60_000
+alloc FIRST_MS := 8000               # until most devices have been found
+alloc FIND_MS := 45_000              # so long is the stick looked for
+alloc AGAIN_MS := 60_000             # the longest until a stick that took nothing is tried again
+alloc LIFE_MOST := 500               # lines that wait for one
+alloc LOG_MOST := 8_388_608          # bytes of the kernel's log on the stick
+alloc ANSWERS_MOST := 65_536
+alloc SERVICE_MOST := 65_536         # bytes of what a service said last
+
+alloc st := {
+    root: "", every: LOOK_MS,
+    number: "",                      # of this try, three digits
+    place: "",                       # the directory on the stick, or "" while there is none
+    lost: 0,                         # how often the stick went away
+    lost_at: 0,                      # when the last time was,
+    in_a_row: 0,                     # how many of them there were shortly after each other,
+    not_before: 0,                   # and until when it is left alone
+    found: false,                    # what was found is on the stick
+    log: none,                       # 2-LOG.TXT, open
+    kmsg: none,
+    kept: "",                        # lines for it that are not written yet
+    written: 0,
+    dirty: false,
+    works: false,
+    told: false,                     # that there is no stick
+    seen: {},                        # sizes and times of files that were copied
+    things: none,                    # what was plugged in the last time
+    life: [],                        # lines for 6-LIFE.TXT that are not written yet
+    child: none
+}
+
+proc started() { return found.uptime(st.root) }
+
+# "12:04", since the machine was started.
+proc since() {
+    alloc s := floor(started())
+    alloc rest := f"{s % 60}"
+    return f"{s // 60}:{length(rest) < 2 ? "0" + rest : rest}"
+}
+
+proc say(text) {
+    if length(st.life) >= LIFE_MOST { return none }
+    return append(st.life, f"{since()}  {text}")
+}
+
+# --- the stick --------------------------------------------------------------------------
+
+# Files for Windows: its line ends, and in one step, so that an old one stays whole until
+# the new one is there.
+proc put(name, text) {
+    alloc path := f"{st.place}/{name}"
+    alloc h := file_open(path + ".NEW", "wb")
+    try {
+        file_write(h, string_bytes(str.replace_all(text, "\n", "\r\n")))
+        file_sync(h)
+    } finally { file_close(h) }
+    if file_exists(path) { file_remove(path) }
+    return file_rename(path + ".NEW", path)
+}
+
+proc add(name, text) {
+    alloc h := file_open(f"{st.place}/{name}", "ab")
+    try {
+        file_write(h, string_bytes(str.replace_all(text, "\n", "\r\n")))
+        file_sync(h)
+    } finally { file_close(h) }
+    return none
+}
+
+# Where the stick is: a volume that can be written to and has the directory that the
+# loader has made for this try.
+proc look_for_it() {
+    for line in str.split(found.text_of(st.root + "/proc/mounts"), "\n") {
+        alloc words := str.split(line, " ")
+        if length(words) < 4 or str.split(words[3], ",")[0] != "rw" { continue }
+        alloc at := f"{st.root}{found.plain(words[1])}/REPORT/{st.number}"
+        if is_dir(at) { return at }
+    }
+    return ""
+}
+
+proc found_it() {
+    if clock_ms() < st.not_before { return none }
+    st.place := look_for_it()
+    if st.place == "" { return none }
+    say(st.lost == 0 ? "the report goes to the stick" : "the stick is there again")
+    st.log := file_open(st.place + "/2-LOG.TXT", "ab")
+    st.seen := {}
+    return none
+}
+
+proc lose_it(why) {
+    if st.log != none {
+        try { file_close(st.log) } except e { }
+    }
+    st.log := none
+    st.place := ""
+    st.found := false
+    st.lost += 1
+    # One that is full is still there: do not try it twice a second for the rest of the day.
+    alloc now := clock_ms()
+    st.in_a_row := now - st.lost_at < 2 * AGAIN_MS ? st.in_a_row + 1 : 1
+    st.lost_at := now
+    st.not_before := now + math.min(AGAIN_MS, 500 << math.min(st.in_a_row, 10))
+    say(f"nothing can be written to the stick: {why}")
+    return none
+}
+
+# --- the log ----------------------------------------------------------------------------
+
+# "6,12,3456789,-;text" is a message at 3.456789 seconds.
+proc message(line) {
+    alloc at := str_find(line, ";")
+    if at < 0 or line[0] == " " { return "" }
+    alloc head := str.split(line[:at], ",")
+    alloc us := length(head) < 3 ? 0 : int(head[2])
+    alloc s := f"{us // 1000_000}"
+    loop length(s) < 5 { s := " " + s }
+    return f"[{s}.{f"{1000 + us // 1000 % 1000}"[1:]}] {line[at + 1:]}\n"
+}
+
+proc read_log() {
+    if st.kmsg == none { return none }
+    # A machine that says the same thing without end must not keep us here.
+    for i in 0..400 {
+        if length(tcp_poll([st.kmsg], [], 0)[0]) == 0 { return none }
+        try {
+            alloc b := tcp_read(st.kmsg, 8192)
+            if length(b) == 0 { return none }
+            if st.written + length(st.kept) > LOG_MOST { continue }
+            for line in str.split(bytes_to_string(b), "\n") {
+                if line != "" { st.kept += message(line) }
+            }
+        } except e {
+            if not str.contains(f"{e}", "roken pipe") {
+                say(f"the kernel's log cannot be read: {e}")
+                st.kmsg := none
+                return none
+            }
+            st.kept += "[ some messages were overwritten before they could be read ]\n"
+        }
+    }
+    return none
+}
+
+proc write_log() {
+    if st.log == none { return none }
+    if st.kept != "" {
+        alloc text := string_bytes(str.replace_all(st.kept, "\n", "\r\n"))
+        file_write(st.log, text)
+        st.written += length(text)
+        st.kept := ""
+        st.dirty := true
+    }
+    if st.dirty { file_sync(st.log) }
+    st.dirty := false
+    if length(st.life) > 0 {
+        alloc lines := st.life
+        add("6-LIFE.TXT", str.join(lines, "\n") + "\n")
+        st.life := st.life[length(lines):]
+    }
+    return none
+}
+
+# --- what was found ------------------------------------------------------------------------
+
+proc write_found() {
+    put("4-FOUND.TXT", found.all(st.root, st.number))
+    st.found := true
+    return none
+}
+
+# Without a stick the log that stays in memory is all there is.
+proc tell_found() {
+    tell_kernel("the stick is not there, so what was found is only kept in memory")
+    for line in str.split(found.all(st.root, st.number), "\n") { tell_kernel(line) }
+    return none
+}
+
+# A line in the kernel's log.
+proc tell_kernel(text) {
+    try {
+        alloc h := file_open(st.root + "/dev/kmsg", "ab")
+        try { file_write(h, string_bytes("report: " + text[:900] + "\n")) } finally { file_close(h) }
+    } except e { }
+    return none
+}
+
+# What came and what went, by the lines of found.things().
+proc look_around() {
+    alloc now := found.things(st.root)
+    alloc was := st.things
+    st.things := now
+    if was == none { return none }
+    alloc other := false
+    for name, what in now {
+        if not has_key(was, name) {
+            say(f"new: {name} {what}")
+            other := true
+        } elif was[name] != what { say(f"{name}: {was[name]}, now {what}") }
+    }
+    for name2, what2 in was {
+        if not has_key(now, name2) {
+            say(f"gone: {name2} {what2}")
+            other := true
+        }
+    }
+    if other { st.found := false }
+    return none
+}
+
+# --- what others said --------------------------------------------------------------------------
+
+# The end of a file that somebody else writes, or none when it is as it was the last time.
+# Only an ordinary file: a person can put anything else in its place.
+proc news(path, most) {
+    alloc about := file_info(path, false)
+    if about == none or about.kind != "file" { return none }
+    alloc mark := f"{about.size} {about.mtime} {about.inode}"
+    if has_key(st.seen, path) and st.seen[path] == mark { return none }
+    alloc h := file_open(path, "rb")
+    try {
+        if about.size > most { file_seek(h, about.size - most) }
+        alloc text := bytes_to_string(file_read(h, most))
+        st.seen[path] := mark
+        return text
+    } finally { file_close(h) }
+}
+
+proc copy_logs() {
+    alloc dir := st.root + "/var/log"
+    if not is_dir(dir) { return none }
+    for name in read_dir(dir) {
+        # kernel.log is 2-LOG.TXT
+        if not str.ends_with(name, ".log") or name == "kernel.log" or length(name) > 40 { continue }
+        alloc text := news(f"{dir}/{name}", SERVICE_MOST)
+        if text == none { continue }
+        make_dir(st.place + "/LOGS")
+        put(f"LOGS/{str.to_upper(name[:length(name) - 4])}.TXT", text)
+    }
+    return none
+}
+
+# What is new in them, as text for `use`.
+proc each_answer(use) {
+    alloc homes := st.root + "/home"
+    if not is_dir(homes) { return none }
+    for name in read_dir(homes) {
+        alloc text := news(f"{homes}/{name}/.first-try.json", ANSWERS_MOST)
+        if text == none { continue }
+        alloc said := none
+        try { said := json.parse(text) } except e { continue }          # half of one
+        use(found.answers(said))
+    }
+    return none
+}
+
+proc copy_answers() { return each_answer(proc(text) { return put("5-ANSWERS.TXT", text) }) }
+
+proc tell_answers() {
+    return each_answer(proc(text) {
+        for line in str.split(text, "\n") { tell_kernel(line) }
+        return none
+    })
+}
+
+# --- the desktop is there --------------------------------------------------------------------
+
+proc look_at_desktop() {
+    if st.works or not file_exists(st.root + "/run/login/up") { return none }
+    st.works := true
+    say("the desktop is there")
+    feed("V")                         # the kernel need not start again by itself
+    return none
+}
+
+# For the window: where the report goes.
+proc tell_window() {
+    alloc dir := st.root + "/run/report"
+    make_dir(dir)
+    alloc text := json.stringify({number: st.number, stick: st.place != "", lost: st.lost})
+    if found.text_of(dir + "/state") == text { return none }
+    alloc h := file_open(dir + "/state.new", "w")
+    file_write(h, text)
+    file_close(h)
+    chmod(dir, 0o755)
+    chmod(dir + "/state.new", 0o644)
+    return file_rename(dir + "/state.new", dir + "/state")
+}
+
+# --- the watchdog ----------------------------------------------------------------------------
+
+# "V" stops what the kernel does for a system on trial. What it does for any other goes on
+# after that: a machine that stands still is started again after a minute.
+proc feed(what) {
+    if st.child == none { return none }
+    try { tcp_write(st.child.stdin, what) } except e { say(f"the watchdog: {e}") }
+    return none
+}
+
+proc start_watching() {
+    alloc file := st.root + "/dev/watchdog"
+    if not file_exists(file) { return none }
+    try {
+        st.child := process_start([args[0], "--watch", file], {stdin: "pipe"})
+    } except e { say(f"the watchdog: {e}") }
+    return none
+}
+
+# The other process: lives as long as the machine does.
+proc watch(file) {
+    alloc h := file_open(file, "ab")
+    alloc pipe := file_open("/dev/stdin", "rb")
+    loop interrupted() == 0 {
+        alloc ready := tcp_poll([pipe], [], 10_000)[0]
+        if length(ready) > 0 {
+            alloc b := tcp_read(pipe, 64)
+            if length(b) == 0 { break }
+            # The trial is over when the last thing written before closing is a V.
+            tcp_write(h, b)
+            file_close(h)
+            h := file_open(file, "ab")
+            continue
+        }
+        tcp_write(h, to_bytes([46]))
+    }
+    tcp_write(h, to_bytes([86]))
+    file_close(h)
+    return none
+}
+
+# --- the beginning ------------------------------------------------------------------------------
+
+proc usage(why) { exit_with_error(f"omg-report: {why}\nusage: omg-report [--root DIR] [--every MS]") }
+
+# What can go wrong here is the stick: go on without it, and look for it again.
+proc with_stick(do) {
+    if st.place == "" { return none }
+    try { do() } except e { lose_it(e) }
+    return none
+}
+
+proc main() {
+    if length(args) == 3 and args[1] == "--watch" { return watch(args[2]) }
+    alloc i := 1
+    loop i < length(args) {
+        if i + 1 == length(args) { usage(f"{args[i]} needs something after it, or is not an option") }
+        if args[i] == "--root" { st.root := args[i + 1] }
+        elif args[i] == "--every" { st.every := int(args[i + 1]) }
+        else { usage(f"{args[i]} is not an option") }
+        i += 2
+    }
+    st.number := found.number(found.text_of(st.root + "/proc/cmdline"))
+    if st.number == "" { return say_and_end("this system was not started from a stick for a try") }
+    interrupted()
+    start_watching()
+    try { st.kmsg := file_open(st.root + "/dev/kmsg", "rb") } except e { say(f"the kernel's log: {e}") }
+    say("the report begins")
+
+    alloc began := clock_ms()
+    alloc slow := 0
+    alloc life := 0
+    loop interrupted() == 0 {
+        alloc now := clock_ms()
+        read_log()
+        if st.place == "" { try { found_it() } except e { lose_it(e) } }
+        if st.place == "" and not st.told and now - began > FIND_MS {
+            st.told := true
+            tell_found()
+        }
+        look_at_desktop()
+        if now - slow >= 4 * st.every or now < slow {
+            slow := now
+            try { look_around() } except e { lose_it(e) }
+            with_stick(copy_logs)
+            with_stick(copy_answers)
+            if st.works and st.place != "" and not file_exists(st.place + "/3-WORKS.TXT") {
+                with_stick(proc() { return put("3-WORKS.TXT", f"The desktop was there {since()} after the start.\n") })
+            }
+            tell_window()
+        }
+        if not st.found and now - began > FIRST_MS { with_stick(write_found) }
+        if now - life >= LIFE_MS or now < life {
+            life := now
+            say(found.life(st.root))
+        }
+        with_stick(write_log)
+        sleep_ms(st.every)
+    }
+    say("told to end: the computer is switched off, or started again")
+    if st.place == "" { try { tell_answers() } except e { } }
+    read_log()
+    with_stick(copy_answers)
+    with_stick(write_log)
+    return none
+}
+
+proc say_and_end(text) {
+    emit "omg-report: " + text
+    return none
+}
+
+main()
