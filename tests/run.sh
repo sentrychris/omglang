@@ -61,6 +61,7 @@ BESIDE=(
     space
     calculator
     power
+    crash
     archives
     installer
     sticks
