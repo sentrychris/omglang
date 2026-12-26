@@ -1,0 +1,424 @@
+;;;omg
+# An access point that does not exist, for tests of tools/wifi: what it says and wants is
+# that of WPA2 and WPA3, and nearly all of it was compared with a real one (hostapd 2.10 of
+# Linux), which a computer for tests cannot always have. Its cipher for frames is not the one of
+# tools/wifi but wifi_air.omg's, so that the same mistake on both sides would be seen; SAE and
+# the keys of the handshake are the same.
+#
+#     alloc a := ap.AccessPoint(air, {name: "Home", password: "...", kind: "wpa2", channel: 6})
+#     a.on_ethernet := proc(from, e) { ... }      # a frame that somebody has sent
+#     a.ethernet(e)                               # and one for them
+#
+# `air` has at(ms, what), and send(ap, frame, then), where then(true or false) says whether the
+# one it is for has acknowledged it. It calls heard(frame).
+
+import "std/bytes" as bytes
+import "../../../tools/lib/aes.omg" as aes
+import "../../../tools/wifi/lib/ccmp.omg" as ccmp
+import "../../../tools/wifi/lib/frames.omg" as frames
+import "../../../tools/wifi/lib/sae.omg" as sae
+import "../../../tools/wifi/lib/security.omg" as security
+import "../os/wifi_air.omg" as wifi
+
+alloc COUNTRY := to_bytes([68, 69, 32, 1, 13, 20])          # Germany, channels 1 to 13, 20 dBm
+
+class AccessPoint {
+    # `o`: name, password ("" for none), kind ("open", "wpa2", "wpa3", "wpa2/wpa3"), channel,
+    # and if they shall not be as usual: address, hidden, direct (the newer way of WPA3 only),
+    # tokens (wants one first), silent (does not answer), full (takes nobody).
+    proc init(air, o) {
+        self.air := air
+        self.o := {address: to_bytes([2, 0, 0, 0, 1, o.channel]), hidden: false, direct: false, tokens: false, silent: false, full: false, kind: "wpa2", password: "", **o}
+        self.name := string_bytes(self.o.name)
+        self.address := self.o.address
+        self.channel := self.o.channel
+        self.on := true
+        self.clients := {}
+        self.count := 0
+        self.token := random_bytes(32)
+        self.on_ethernet := none
+        self.log := []                      # what has happened, for the test
+        self.moves := none                  # [channel, beacons until then]
+        self._new_group()
+        self.beacon()
+    }
+
+    # --- what it says about itself ---
+
+    proc _rsn() {
+        if self.o.kind == "open" { return none }
+        alloc hows := self.o.kind == "wpa2" ? [security.PSK] : (self.o.kind == "wpa3" ? [security.SAE] : [security.PSK, security.SAE])
+        alloc able := self.o.kind == "wpa2" ? 0 : (self.o.kind == "wpa3" ? 0xC0 : 0x80)
+        alloc b := bytes.u16_le(1) + security.OURS + to_bytes([4, 1, 0]) + security.OURS + to_bytes([4]) + bytes.u16_le(length(hows))
+        for h in hows { b := b + security.OURS + to_bytes([h]) }
+        b := b + bytes.u16_le(able)
+        return able == 0 ? b : b + to_bytes([0, 0]) + security.OURS + to_bytes([security.PROOFS])
+    }
+    proc _elements(name) {
+        alloc b := frames.element(frames.E_SSID, name) + frames.element(frames.E_RATES, to_bytes([0x82, 0x84, 0x8B, 0x96, 12, 18, 24, 36]))
+        b := b + frames.element(frames.E_CHANNEL, to_bytes([self.channel])) + frames.element(frames.E_COUNTRY, COUNTRY)
+        if self.moves != none { b := b + frames.element(37, to_bytes([1, self.moves[0], self.moves[1]])) }
+        alloc rsn := self._rsn()
+        if rsn != none { b := b + frames.element(frames.E_RSN, rsn) }
+        b := b + frames.element(frames.E_MORE_RATES, to_bytes([48, 72, 96, 108]))
+        if self.o.direct { b := b + frames.element(frames.E_RSNX, to_bytes([0x20])) }
+        return b + frames.element(frames.E_VENDOR, frames.WMM + to_bytes([1, 1, 0, 0, 3, 164, 0, 0, 39, 164, 0, 0, 66, 67, 94, 0, 98, 50, 47, 0]))
+    }
+    proc _about(kind, to, name) {
+        alloc able := 0x0401 | (self.o.kind == "open" ? 0 : 0x10)
+        return frames.build(kind, 0, to, self.address, self.address, bytes_repeat(0, 8) + bytes.u16_le(100) + bytes.u16_le(able) + self._elements(name))
+    }
+    proc beacon() {
+        if not self.on { return none }
+        self._send(self._about(frames.BEACON, frames.EVERYBODY, self.o.hidden ? to_bytes([]) : self.name), none)
+        if self.moves != none {
+            self.moves[1] -= 1
+            if self.moves[1] < 0 {
+                self.channel := self.moves[0]
+                self.moves := none
+            }
+        }
+        return self.air.at(102, proc() { return self.beacon() })
+    }
+
+    # --- what somebody does to it ---
+
+    # Without a word, as when somebody pulls the plug; and on again, when it knows nobody.
+    proc switch(on) {
+        if on == self.on { return none }
+        self.on := on
+        self.clients := {}
+        return on ? self.beacon() : none
+    }
+    # It says in the next beacons that it goes to another channel, and does.
+    proc move(channel) {
+        self.moves := [channel, 3]
+        return none
+    }
+    # Throw everybody out. A forged one is not locked, although it should be.
+    proc throw_out(why, forged) {
+        for k in dict_keys(self.clients) {
+            alloc c := self.clients[k]
+            alloc f := self._numbered(frames.gone(c.address, self.address, why))
+            bytes_copy(self.address, 0, f, 16, 6)
+            bytes_copy(self.address, 0, f, 10, 6)
+            bytes_copy(c.address, 0, f, 4, 6)
+            if c.protect and not forged { f := self._lock(c, f) }
+            self._send(f, none)
+            if not forged { dict_delete(self.clients, k) }
+        }
+        return none
+    }
+    # New keys for everybody, or for each one.
+    proc renew(pairs) {
+        if not pairs { self._new_group() }
+        for k in dict_keys(self.clients) {
+            alloc c := self.clients[k]
+            if c.state != "in" or self.o.kind == "open" { continue }
+            if pairs { self._first(c) } else { self._message(c, security.ACK | security.PROOF | security.SECURE | security.LOCKED, bytes_repeat(0, 32), self._given(false)) }
+        }
+        return none
+    }
+    proc _new_group() {
+        self.which := self.count == 0 or self.which == 2 ? 1 : 2
+        self.count += 1
+        self.group := random_bytes(16)
+        self.group_key := wifi.key(self.group)
+        self.group_sent := 0
+        self.proofs := random_bytes(16)
+        return none
+    }
+
+    # --- frames ---
+
+    proc _numbered(f) {
+        self.count := (self.count + 1) & 0xFFF
+        f[22] := (self.count << 4) & 0xF0
+        f[23] := self.count >> 4
+        return f
+    }
+    proc _send(f, then) { return self.on ? self.air.send(self, f, then) : none }
+    proc _manage(f) { return self._send(self._numbered(f), none) }
+    proc _lock(c, f) {
+        c.sent += 1
+        return wifi.close(c.key, f, 0, c.sent)
+    }
+
+    proc heard(f) {
+        if not self.on or self.o.silent or frames.header(f) == 0 { return none }
+        alloc who := f[10:16]
+        alloc key := bytes.to_hex(who)
+        alloc c := has_key(self.clients, key) ? self.clients[key] : none
+        if f[0] == frames.PROBE {
+            alloc name := frames.find(frames.elements(f, 24), frames.E_SSID)
+            if name == self.name or not self.o.hidden and name != none and length(name) == 0 { self._manage(self._about(frames.PROBE_ANSWER, who, self.name)) }
+            return none
+        }
+        if f[4:10] != self.address { return none }
+        if f[0] & 0x0C == 0 and f[1] & frames.PROTECTED != 0 {
+            if c == none or c.key == none { return none }
+            alloc o := wifi.open(c.key, f)
+            if o == none { return append(self.log, "a management frame with a wrong lock") }
+            return self._managed(f, o[0], who, key, c, true)
+        }
+        if f[0] & 0x0C == 0 { return self._managed(f, f, who, key, c, false) }
+        if c == none {
+            # Somebody that it does not know (reason 7).
+            return self._manage(frames.build(frames.GONE, 0, who, self.address, self.address, bytes.u16_le(7)))
+        }
+        return self._data(c, f)
+    }
+    proc _managed(raw, f, who, key, c, locked) {
+        if f[0] == frames.AUTH { return self._auth(f, who, key) }
+        if f[0] == frames.ASSOC and c != none { return self._assoc(c, f) }
+        if (f[0] == frames.GONE or f[0] == frames.LEAVE) and c != none {
+            if c.protect and not locked { return append(self.log, "a goodbye without a lock") }
+            append(self.log, f"{key} leaves")
+            dict_delete(self.clients, key)
+        }
+        if f[0] == frames.ACTION and c != none and f[24] == 8 {
+            if not locked { return append(self.log, "an action without a lock") }
+            if f[25] == 0 { return self._send(self._lock(c, self._numbered(frames.build(frames.ACTION, 0, who, self.address, self.address, to_bytes([8, 1]) + f[26:28]))), none) }
+        }
+        return none
+    }
+    proc _auth(f, who, key) {
+        alloc how := bytes.read_u16_le(f, 24)
+        alloc step := bytes.read_u16_le(f, 26)
+        alloc answer := proc(status, body) {
+            return self._manage(frames.build(frames.AUTH, 0, who, self.address, self.address, bytes.u16_le(how) + bytes.u16_le(step == 1 and how == 0 ? 2 : step) + bytes.u16_le(status) + body))
+        }
+        if self.o.full { return answer(17, to_bytes([])) }
+        alloc fresh := {
+            address: who, state: "auth", sae: none, key: none, keys: none, sent: 0, seen: 0, protect: false, how: 0, said: none, main: none, number: 0,
+            sleeps: false, waits: [], last: -1, wants: none, random: none,
+        }
+        if how == 0 {
+            if self.o.kind == "wpa3" { return answer(13, to_bytes([])) }
+            self.clients[key] := fresh
+            return answer(0, to_bytes([]))
+        }
+        if how != 3 or not (self.o.kind in ["wpa3", "wpa2/wpa3"]) { return answer(13, to_bytes([])) }
+        alloc body := f[30:]
+        if step == 1 {
+            alloc direct := bytes.read_u16_le(f, 28) == 126
+            if direct != self.o.direct { return answer(1, to_bytes([])) }
+            if self.o.tokens and (length(body) <= 98 or bytes.find(body, self.token, 0) < 0) {
+                append(self.log, "token")
+                return answer(76, bytes.u16_le(19) + (direct ? to_bytes([255, 33, 93]) : to_bytes([])) + self.token)
+            }
+            alloc s := sae.Sae(string_bytes(self.o.password), self.name, self.address, who, direct)
+            if self.o.tokens and not direct { body := body[:2] + body[2 + 32:] }
+            alloc why := s.heard(body)
+            if why != none {
+                append(self.log, why)
+                return answer(1, to_bytes([]))
+            }
+            fresh.sae := s
+            self.clients[key] := fresh
+            return answer(direct ? 126 : 0, s.commit(none))
+        }
+        alloc c := has_key(self.clients, key) ? self.clients[key] : none
+        if step != 2 or c == none or c.sae == none { return none }
+        if not c.sae.confirmed(body) {
+            append(self.log, f"{key} has another password")
+            return answer(15, to_bytes([]))
+        }
+        c.main := c.sae.pmk
+        return answer(0, c.sae.confirm())
+    }
+    proc _assoc(c, f) {
+        alloc all := frames.elements(f, 28)
+        c.said := frames.find(all, frames.E_RSN)
+        alloc rsnx := frames.find(all, frames.E_RSNX)
+        alloc status := frames.find(all, frames.E_SSID) == self.name ? 0 : 1
+        if self.o.kind != "open" {
+            alloc r := c.said == none ? none : security.read(c.said)
+            if r == none or length(r.how) != 1 or not (r.how[0] in security.read(self._rsn()).how) { status := 43 } else {
+                c.how := r.how[0]
+                c.protect := r.able & security.CAN_PROTECT != 0
+                if (c.how == security.SAE) != (c.main != none) { status := 43 }
+                c.said := frames.element(frames.E_RSN, c.said) + (rsnx == none ? to_bytes([]) : frames.element(frames.E_RSNX, rsnx))
+            }
+        }
+        alloc rates := frames.element(frames.E_RATES, to_bytes([0x82, 0x84, 0x8B, 0x96, 12, 18, 24, 36]))
+        self._manage(frames.build(frames.ASSOC_ANSWER, 0, c.address, self.address, self.address, bytes.u16_le(0x0411) + bytes.u16_le(status) + bytes.u16_le(0xC001) + rates))
+        if status != 0 { return append(self.log, f"refused with {status}") }
+        if self.o.kind == "open" {
+            c.state := "in"
+            return append(self.log, f"{bytes.to_hex(c.address)} is in")
+        }
+        c.state := "keys"
+        if c.main == none { c.main := security.main_key(string_bytes(self.o.password), self.name) }
+        return self._first(c)
+    }
+
+    # --- the handshake, from the other side ---
+
+    proc _first(c) {
+        c.random := random_bytes(32)
+        return self._message(c, security.PAIR | security.ACK, c.random, to_bytes([]))
+    }
+    proc _version(c) { return c.how == security.PSK ? 2 : (c.how == security.PSK_NEW ? 3 : 0) }
+    # What the station uses for its proofs, with the keys of this side.
+    proc _proof(c, keys, b) { return c.how == security.PSK ? security.sha1_with(keys[:16], b)[:16] : ccmp.cmac(aes.key(keys[:16], 0, 16).there, b) }
+
+    proc _message(c, about, random, data) {
+        c.number += 1
+        alloc b := bytes_repeat(0, 4 + 95)
+        if about & security.LOCKED != 0 { data := wrap(data, (c.wants ?? c.keys)[16:32]) }
+        b[0] := 2
+        b[1] := 3
+        bytes.write_u16_be(b, 2, 95 + length(data))
+        b[4] := 2
+        bytes.write_u16_be(b, 5, about | self._version(c))
+        b[8] := 16
+        bytes.write_u64_be(b, 9, c.number)
+        bytes_copy(random, 0, b, 17, 32)
+        bytes.write_u16_be(b, 4 + 93, length(data))
+        b := b + data
+        if about & security.PROOF != 0 { bytes_copy(self._proof(c, c.wants ?? c.keys, b), 0, b, 4 + 77, 16) }
+        c.again := b
+        alloc [n, left] := [c.number, {tries: 4}]
+        alloc again := none
+        again := proc() {
+            if c.number != n or c.last >= n or not self.on { return none }
+            left.tries -= 1
+            if left.tries == 0 {
+                append(self.log, f"{bytes.to_hex(c.address)} does not answer")
+                self._manage(frames.build(frames.GONE, 0, c.address, self.address, self.address, bytes.u16_le(15)))
+                dict_delete(self.clients, bytes.to_hex(c.address))
+                return none
+            }
+            # The same again with a higher number, as hostapd does.
+            c.number += 1
+            n := c.number
+            bytes.write_u64_be(b, 9, n)
+            if about & security.PROOF != 0 {
+                for i in 0..16 { b[4 + 77 + i] := 0 }
+                bytes_copy(self._proof(c, c.wants ?? c.keys, b), 0, b, 4 + 77, 16)
+            }
+            self._to(c, c.address + self.address + security.KIND + b)
+            return self.air.at(1000, again)
+        }
+        self._to(c, c.address + self.address + security.KIND + b)
+        return self.air.at(1000, again)
+    }
+    proc _given(all) {
+        alloc b := to_bytes([])
+        if all {
+            b := frames.element(frames.E_RSN, self._rsn())
+            if self.o.direct { b := b + frames.element(frames.E_RSNX, to_bytes([0x20])) }
+        }
+        b := b + frames.element(frames.E_VENDOR, security.OURS + to_bytes([1, self.which, 0]) + self.group)
+        if self.o.kind != "wpa2" { b := b + frames.element(frames.E_VENDOR, security.OURS + to_bytes([9, 3 + self.which, 0]) + bytes_repeat(0, 6) + self.proofs) }
+        if length(b) % 8 != 0 or length(b) < 16 {
+            append(b, 0xDD)
+            loop length(b) % 8 != 0 or length(b) < 16 { append(b, 0) }
+        }
+        return b
+    }
+    proc _answered(c, b) {
+        if length(b) < 99 or c.random == none { return none }
+        alloc about := bytes.read_u16_be(b, 5)
+        alloc number := bytes.read_u64_be(b, 9)
+        if about & security.PROOF == 0 or number <= c.last or number > c.number { return none }
+        alloc more := bytes.read_u16_be(b, 97)
+        alloc second := about & security.PAIR != 0 and about & security.SECURE == 0
+        alloc keys := c.wants ?? c.keys
+        if second {
+            alloc theirs := b[17:49]
+            keys := security.pair_keys(c.how, c.main, security.lower(self.address, c.address) + security.lower(c.random, theirs))
+        }
+        alloc said := b[81:97]
+        for i in 0..16 { b[81 + i] := 0 }
+        if keys == none or self._proof(c, keys, b) != said {
+            if length(self.log) == 0 or self.log[length(self.log) - 1] != "a wrong proof" { append(self.log, "a wrong proof") }
+            return none
+        }
+        c.last := c.number
+        if second {
+            if b[99:99 + more] != c.said { return append(self.log, "it says something else than before") }
+            c.wants := keys
+            return self._message(c, security.PAIR | security.ACK | security.INSTALL | security.PROOF | security.SECURE | security.LOCKED, c.random, self._given(true))
+        }
+        if about & security.PAIR == 0 { return append(self.log, "has the new keys for everybody") }
+        c.keys := c.wants
+        c.wants := none
+        c.key := wifi.key(c.keys[32:48])
+        c.sent := 0
+        c.seen := 0
+        append(self.log, f"{bytes.to_hex(c.address)} {c.state == "in" ? "has new keys" : "is in"}")
+        c.state := "in"
+        return none
+    }
+
+    # --- data ---
+
+    proc _data(c, f) {
+        # Whether it sleeps: then its frames wait here.
+        c.sleeps := f[1] & frames.SLEEPS != 0
+        if not c.sleeps and length(c.waits) > 0 {
+            alloc all := c.waits
+            c.waits := []
+            for x in all { self._send(x, none) }
+        }
+        if f[0] & 0x40 != 0 { return none }
+        if f[1] & frames.PROTECTED != 0 {
+            alloc o := c.key == none ? none : wifi.open(c.key, f)
+            if o == none { return append(self.log, "a frame with a wrong lock") }
+            if o[1] <= c.seen { return append(self.log, "a number that has been there") }
+            c.seen := o[1]
+            f := o[0]
+        } elif c.key != none and c.wants == none { return append(self.log, "a frame without a lock") }
+        alloc e := frames.ethernet(f[16:22], f[10:16], f[frames.header(f):])
+        if e == none { return none }
+        if e[12:14] == security.KIND { return self._answered(c, e[14:]) }
+        return c.state == "in" and self.on_ethernet != none ? self.on_ethernet(c.address, e) : none
+    }
+    # An Ethernet frame for one of them, or for everybody.
+    proc ethernet(e) {
+        if e[0] & 1 == 0 {
+            alloc key := bytes.to_hex(e[0:6])
+            return has_key(self.clients, key) and self.clients[key].state == "in" ? self._to(self.clients[key], e) : none
+        }
+        alloc f := self._numbered(from_ap(e, self.address, false))
+        if self.o.kind != "open" {
+            self.group_sent += 1
+            f := wifi.close(self.group_key, f, self.which, self.group_sent)
+        }
+        return self._send(f, none)
+    }
+    proc _to(c, e) {
+        alloc f := self._numbered(from_ap(e, self.address, true))
+        if c.key != none { f := self._lock(c, f) }
+        if c.sleeps { return append(c.waits, f) }
+        return self._send(f, none)
+    }
+}
+
+# An Ethernet frame the way an access point sends it.
+proc from_ap(e, address, urgent) {
+    return to_bytes([urgent ? frames.QOS : frames.DATA, frames.FROM_AP, 0, 0]) + e[0:6] + address + e[6:12] + to_bytes([0, 0]) + (urgent ? to_bytes([0, 0]) : to_bytes([])) + frames.SNAP + e[12:]
+}
+
+# The other direction of ccmp.unwrap (RFC 3394).
+proc wrap(b, key) {
+    alloc n := length(b) // 8
+    alloc w := aes.key(key, 0, length(key)).there
+    alloc a := bytes_repeat(0xA6, 8)
+    alloc r := b[:]
+    alloc x := [0, 0, 0, 0]
+    for j in 0..6 {
+        for i in 1..=n {
+            aes.block(w, bytes.read_u32_le(a, 0), bytes.read_u32_le(a, 4), bytes.read_u32_le(r, 8 * i - 8), bytes.read_u32_le(r, 8 * i - 4), true, x)
+            bytes.write_u32_le(a, 0, x[0] & 0xFFFFFFFF)
+            bytes.write_u32_le(a, 4, x[1] & 0xFFFFFFFF)
+            alloc t := n * j + i
+            for k in 0..4 { a[7 - k] := a[7 - k] ^ (t >> (8 * k) & 255) }
+            bytes.write_u32_le(r, 8 * i - 8, x[2] & 0xFFFFFFFF)
+            bytes.write_u32_le(r, 8 * i - 4, x[3] & 0xFFFFFFFF)
+        }
+    }
+    return a + r
+}
