@@ -147,8 +147,20 @@ about them:
 unpacking leave behind are the same as in mGBA (21 calls compared), whose list of
 changes has a report of a game that went on with them. How a sprite or a background
 is turned is counted with 14 bits, cut off; mGBA rounds otherwise, by 1 of 256 at
-most. That comes from what is known of the BIOS, not from a console. The calls that
-make music (0x1A to 0x1E, 0x20 to 0x24 and 0x28 to 0x2A) do nothing.
+most. That comes from what is known of the BIOS, not from a console. 53,000 random
+calls with interrupts in the middle of them, whose handlers make calls of their own
+and are interrupted themselves, gave the same as without interrupts.
+
+The BIOS also has a music driver (0x1A to 0x1E, 0x20 to 0x24 and 0x28 to 0x2A). Ours
+is silent: a game that uses it goes on without that sound. Nearly every game
+[brings its own](https://loveemu.github.io/vgmdocs/Summary_of_GBA_Standard_Sound_Driver_MusicPlayer2000.html);
+one that is known to use the BIOS's is [Phantasy Star Collection, in its
+opening](https://sourceforge.net/p/vbam/patches/67). With a file of the real BIOS
+(`omggb --bios`) it is there.
+
+**Programs for the link cable** (`.mb`), which a console without a cartridge
+gets from another one, start in the work memory. Four of the 209 free games are made that way
+and look the same as when they are started as cartridges.
 
 The sound of 117 Game Boy games was compared with SameBoy's as well: 109 are
 close.

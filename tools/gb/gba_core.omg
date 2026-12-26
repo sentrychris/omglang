@@ -97,6 +97,7 @@ alloc oam := bytes_repeat(0, 1024)
 alloc rom := bytes_repeat(0, 256)
 alloc rom_len := 256
 alloc rom_past := 0xFFFF       # which bits of the address are read past its end
+alloc sent := bytes_repeat(0, 0) # a program that came through the link cable, see load_sent
 
 # What is saved, and on which chip (see "Game Paks").
 alloc save_mem := bytes_repeat(0, 0)
@@ -684,6 +685,10 @@ proc init_hle_bios() {
     bios_put32(hle_bios, 0x0134, 0xE5CC2301)
     for n in 0..5 { bios_put32(hle_bios, 0x0138 + (n << 2), 0xE1A00000) }
     bios_put32(hle_bios, 0x014C, 0xEAFFFFE1)
+
+    # 0x0150: BX lr. The routines of the sound driver that a game can ask for
+    # with SWI 0x2A: they are there, and do nothing.
+    bios_put32(hle_bios, 0x0150, 0xE12FFF1E)
 
     # 0x0180: IntrWait as it stood at 0x0080 in older versions of this program. A
     # saved state of theirs is mostly in the middle of it, see load_state.
@@ -4484,6 +4489,18 @@ proc mix_line(row, from, to, effects) {
     }
 }
 
+# Green swap (bit 0 of 0x04000002): each two dots give each other their green.
+proc swap_green(row) {
+    alloc x := row
+    loop x < row + 240 {
+        alloc a := fb[x]
+        alloc b := fb[x + 1]
+        fb[x] := (a & 0xFF00FF) | (b & 0x00FF00)
+        fb[x + 1] := (b & 0xFF00FF) | (a & 0x00FF00)
+        x += 2
+    }
+}
+
 proc ppu_render_scanline(y) {
     alloc row := y * 240
     alloc x := 0
@@ -4628,6 +4645,7 @@ proc ppu_step_event() {
         if ppu_vcount < SCANLINES_VISIBLE {
             if opt_render_video {
                 ppu_render_scanline(ppu_vcount)
+                if (io[2] & 1) != 0 { swap_green(ppu_vcount * 240) }
             }
             if (reg_dispcnt & 7) != 0 {
                 # Not in mode 0, which has no turned layers. A layer that does
@@ -5575,7 +5593,13 @@ proc exec_swi(swi_num, cur_pc, is_thumb) {
         reg_set(0, freq & 0xFFFFFFFF)
         return none
     }
-    # 0x20..0x2A and unknown SWIs return cleanly as no-ops.
+    if swi_num == 0x2A {
+        # SoundGetJumpList: 36 addresses of routines, which the game calls itself.
+        alloc to := reg_get(0)
+        for i in 0..36 { write32((to + (i << 2)) & 0xFFFFFFFF, 0x00000150) }
+        return none
+    }
+    # The rest of the sound driver and unknown numbers do nothing.
 }
 
 # === Hardware IRQ Entry ======================================================
@@ -8941,7 +8965,7 @@ proc reset() {
     init_gba_luts()
     init_hle_bios()
 
-    if has_real_bios and use_real_bios {
+    if has_real_bios and use_real_bios and length(sent) == 0 {
         bytes_copy(real_bios, 0, bios, 0, 16384)
     } else {
         use_real_bios := false
@@ -9006,8 +9030,9 @@ proc reset() {
         bank_svc[0] := 0x03007FE0
         bank_abt[0] := 0x03007F00
         bank_und[0] := 0x03007F00
-        cpu_pc := 0x08000000
-        reg_set(15, 0x08000000)
+        cpu_pc := length(sent) > 0 ? 0x020000C0 : 0x08000000
+        reg_set(15, cpu_pc)
+        bytes_copy(sent, 0, ewram, 0, length(sent))
         bios_last_read := 0xE129F000
         reg_postflg := 1
         reg_dispcnt := 0x0080
@@ -9135,7 +9160,20 @@ proc reset() {
     reschedule()
 }
 
+# A program that another console sends through the cable ("multiboot", files with the
+# ending .mb). It is in the work memory, 256 KB at most, and there is no cartridge.
+proc load_sent(program) {
+    load_rom(to_bytes([]))
+    sent := to_bytes(program)
+    if length(sent) > 0x40000 { sent := sent[:0x40000] }
+    # where no cartridge is, half of the address is read
+    for i in 0..16 { rom[2 * i] := i }
+    reset()
+    return parse_header(program)
+}
+
 proc load_rom(rom_bytes) {
+    sent := bytes_repeat(0, 0)
     alloc data := to_bytes(rom_bytes)
     alloc hdr := parse_header(data)
     if length(data) < 32 {
