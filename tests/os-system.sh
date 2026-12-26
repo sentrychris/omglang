@@ -226,7 +226,7 @@ assert_eq "the commands about files do what GNU's do on Linux" "" \
 assert_eq "a program compiled on OMG OS runs there" "compiled here: 42" "$(oss_file check/hello.out)"
 assert_eq "it says what it is" "OMG-OS" "$(oss_file check/uname.out)"
 assert_eq "each program runs as who it should" \
-    "ada:edit ada:omg-desktop ada:omg-shell ada:settings root:init root:omg-login sound:soundd" \
+    "ada:edit ada:omg-desktop ada:omg-shell ada:settings root:init root:omg-login root:omg-power sound:soundd" \
     "$(oss_file check/running | grep -v 'sys/\| ps$\| sh$\| as$\| sleep$' | sed 's/  */:/' | LC_ALL=C sort -u | tr '\n' ' ' | sed 's/ $//')"
 assert_contains "how loud the sound was is known when it starts again" '"left":65536,"right":65536,"muted":false' "$(oss_file var/lib/sound/cards.json)"
 assert_eq "what somebody may not do" "$(cat tests/os-system/ada.expected)" "$(oss_file check/ada.out)"
