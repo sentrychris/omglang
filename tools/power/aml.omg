@@ -1,0 +1,1874 @@
+;;;omg
+# tools/power/aml.omg
+#
+# An interpreter for AML, the machine language in a computer's ACPI tables. Whoever made
+# the computer has written procs in it that say how full the battery is, whether the lid is
+# closed, and how the machine goes to sleep: nobody else knows, because every model wires
+# it differently.
+#
+#     aml.start(bus, options)       a new machine without tables
+#     aml.load(bytes)               take in a table (DSDT, SSDT)
+#     aml.ready()                   let the devices begin (_REG, _STA and _INI)
+#     aml.find("\\_SB.BAT0._BST")   what has this name, or none
+#     aml.ask(node, [args])         what it says; an error begins with "AE_"
+#
+# The language is one of bytes: an operation and its operands, which are operations
+# again. So everything is worked out from left to right by procs that call each other, and
+# nothing is translated first. Names belong to a tree. A table makes them when it is
+# loaded, a method can make some for as long as it runs.
+#
+# `bus` is how the machine reaches the computer: bus.read(space, node, address, size) and
+# bus.write(space, node, address, size, value), with size 1, 2, 4 or 8 bytes. bus.note
+# (node, value) hears what the machine wants to tell, bus.say(text) gets what is written
+# for whoever debugs it, and bus.sleep(ms) waits. bus.lock() and bus.unlock(), if they are
+# there, take the lock that the firmware takes too, and give it back.
+#
+# What the specification leaves open, and there is much, is as in ACPICA, the interpreter
+# of Linux, because the makers of computers try theirs only with that one and Windows.
+# tests/power has programs in ASL whose results come from there.
+
+import "numbers.omg" as num
+import "values.omg" as val
+
+alloc NUMBER           := val.NUMBER
+alloc TEXT             := val.TEXT
+alloc BUFFER           := val.BUFFER
+alloc PACKAGE          := val.PACKAGE
+alloc REFERENCE        := val.REFERENCE
+alloc NODE             := val.NODE
+
+# What a reference leads to.
+alloc TO_SLOT          := 1               # a local variable or an argument
+alloc TO_ITEM          := 2               # an element of a package, or a byte: Index
+alloc TO_THING         := 3               # what RefOf was asked for: a node or a slot
+
+alloc LOCALS           := 8
+alloc DEPTH_MOST       := 1000            # methods that have called each other
+alloc WITHIN_MOST      := 32              # fields behind fields
+alloc AT_ONCE          := 255             # how often one can be among them
+
+# How a list of operations was left before its end.
+alloc BREAK            := 1
+alloc CONTINUE         := 2
+alloc RETURN           := 3
+
+# === The Machine ============================================================
+
+alloc bus              := {}
+alloc options          := {}
+alloc root             := {}
+alloc width            := 8               # bytes of a number in the table that runs
+alloc code             := []              # the table, and where in it the machine is
+alloc pc               := 0
+alloc edge             := 0               # where the list of operations ends that runs
+alloc scope            := {}              # where names are looked for
+alloc slots            := []              # eight locals and seven arguments
+alloc made             := none            # names that the running method has made, none: for good
+alloc leaving          := 0
+alloc result           := none
+alloc last             := none            # what the last operation gave
+alloc depth            := 0
+alloc patience         := 0               # until when a loop may run
+alloc tables           := []
+alloc begun            := false           # the devices know that they can use their regions
+alloc later            := []              # packages with names that may come in the same table
+alloc sync             := 0               # the level of the mutex that was taken last
+alloc taken            := []              # the mutexes that are held
+alloc mutexes          := 0               # how many were ever made
+alloc within           := 0               # how many fields behind fields are being used
+alloc shared           := 0               # how often the lock of the firmware is held
+alloc debugger         := {k: val.DEBUG}
+
+# `options`:
+#   strict     true: as the specification says. Else as Linux, which takes what is
+#              wrong but common: a method without Return gives its last result, and what
+#              nobody has set is 0
+#   recover    true: ask \_ERR what to do about an error, as ACPICA's test programs do
+#   seconds    how long a loop may take, 30 if it is not said
+#   spaces     the kinds of regions that the machine can use, to begin with
+proc start(the_bus, how) {
+    bus := the_bus
+    options := {strict: false, recover: false, seconds: 30, spaces: [0, 1, 2], **how}
+    root := new_node("\\", none, {k: val.NOTHING})
+    tables := []
+    begun := false
+    later := []
+    made := none
+    scope := root
+    slots := list_repeat(none, 15)
+    depth := 0
+    sync := 0
+    taken := []
+    shared := 0
+    leaving := 0
+    for name in ["_GPE", "_PR_", "_SB_", "_SI_", "_TZ_"] {
+        put_node(root, name, name == "_SB_" ? {k: val.DEVICE} : {k: name == "_TZ_" ? val.THERMAL : val.NOTHING, scope: true})
+    }
+    put_node(root, "_REV", 2)
+    put_node(root, "_OS_", val.text("Microsoft Windows NT"))
+    put_node(root, "_GL_", {**new_mutex(0), shared: true})
+    put_node(root, "_OSI", {k: val.METHOD, native: osi, args: 1})
+    return root
+}
+
+# Nothing may be larger than this, as in Linux, whose memory for one thing ends there: the
+# sizes come from the tables, and a wrong one must not use up all memory.
+alloc MOST             := 4 << 20
+
+proc room(bytes) {
+    if bytes < 0 or bytes > MOST { fail("AE_NO_MEMORY") }
+    return bytes
+}
+
+proc fail(what, about := "") { raise(about == "" ? what : f"{what} {about}") }
+
+# The systems that a computer may ask about, to do for each what it needs. Every program
+# that runs AML says yes to all versions of Windows, or the parts that a maker has tried
+# are never used.
+alloc SYSTEMS := ["Windows 2000", "Windows 2001", "Windows 2001 SP1", "Windows 2001.1", "Windows 2001 SP2", "Windows 2001.1 SP1", "Windows 2006", "Windows 2006.1", "Windows 2006 SP1", "Windows 2006 SP2", "Windows 2009", "Windows 2012", "Windows 2013", "Windows 2015", "Windows 2016", "Windows 2017", "Windows 2017.2", "Windows 2018", "Windows 2018.2", "Windows 2019", "Windows 2020", "Windows 2021", "Windows 2022"]
+alloc FEATURES := ["Extended Address Space Descriptor"]
+
+proc osi(given) {
+    if val.kind(given[0]) != TEXT { fail("AE_TYPE") }
+    alloc asked := bytes_to_string(given[0].b)
+    return asked in SYSTEMS or asked in FEATURES ? -1 : 0
+}
+
+# === Names ==================================================================
+
+proc new_node(name, up, v) {
+    return {k: NODE, name: name, up: up, kids: {}, v: v}
+}
+
+proc put_node(up, name, v) {
+    if has_key(up.kids, name) { fail("AE_ALREADY_EXISTS", path_of(up) + "." + name) }
+    alloc n := new_node(name, up, v)
+    up.kids[name] := n
+    if made != none { append(made, n) }
+    return n
+}
+
+proc drop_node(n) {
+    if has_key(n.up.kids, n.name) and n.up.kids[n.name].name == n.name { dict_delete(n.up.kids, n.name) }
+    n.gone := true
+    return n
+}
+
+proc path_of(n) {
+    alloc parts := []
+    loop n.up != none {
+        append(parts, n.name)
+        n := n.up
+    }
+    return "\\" + list_join(parts[::-1], ".")
+}
+
+proc is_name(c) { return (c >= 65 and c <= 90) or c == 95 or c == 92 or c == 94 or c == 46 or c == 47 }
+
+# The name at pc: how many levels up it begins, -1 for the top, and its parts.
+proc read_name() {
+    alloc up := 0
+    if code[pc] == 92 {
+        up := -1
+        pc += 1
+    }
+    loop code[pc] == 94 {
+        up += 1
+        pc += 1
+    }
+    alloc n := 1
+    if code[pc] == 0 {
+        n := 0
+        pc += 1
+    } elif code[pc] == 46 {
+        n := 2
+        pc += 1
+    } elif code[pc] == 47 {
+        n := code[pc + 1]
+        pc += 2
+    }
+    alloc parts := []
+    for i in 0..n {
+        append(parts, bytes_to_string(code[pc:pc + 4]))
+        pc += 4
+    }
+    return [up, parts]
+}
+
+# A name as somebody writes it: "\\_SB.PCI0._HID".
+proc name_from(text) {
+    alloc up := 0
+    alloc i := 0
+    if text[0:1] == "\\" {
+        up := -1
+        i := 1
+    }
+    loop text[i:i + 1] == "^" {
+        up += 1
+        i += 1
+    }
+    alloc parts := []
+    text := num.upper(text)
+    loop i < length(text) {
+        alloc dot := str_find(text, ".", i)
+        if dot < 0 { dot := length(text) }
+        append(parts, (text[i:dot] + "____")[0:4])
+        i := dot + 1
+    }
+    return [up, parts]
+}
+
+proc name_text(name) {
+    return (name[0] < 0 ? "\\" : list_join(list_repeat("^", name[0]), "")) + list_join(name[1], ".")
+}
+
+# Where such a name begins, seen from node `at`, or none.
+proc begin(name, at) {
+    if name[0] < 0 { return root }
+    for i in 0..name[0] {
+        if at.up == none { return none }
+        at := at.up
+    }
+    return at
+}
+
+# What has this name. One that is only one part long is looked for further and further up.
+proc look(name, at) {
+    alloc n := begin(name, at)
+    if n == none { return none }
+    alloc parts := name[1]
+    if length(parts) == 1 and name[0] == 0 {
+        alloc part := parts[0]
+        loop not has_key(n.kids, part) {
+            n := n.up
+            if n == none { return none }
+        }
+        return follow(n.kids[part])
+    }
+    for part in parts {
+        n := follow(n)
+        if not has_key(n.kids, part) { return none }
+        n := n.kids[part]
+    }
+    return follow(n)
+}
+
+# Another name for something leads there.
+proc follow(n) {
+    loop has_key(n, "other") { n := n.other }
+    return n
+}
+
+proc need(name) {
+    alloc n := look(name, scope)
+    if n == none { fail("AE_NOT_FOUND", name_text(name)) }
+    return n
+}
+
+proc find(path) { return look(name_from(path), root) }
+
+# Make what the name at pc says.
+proc declare(name, v) {
+    alloc at := begin(name, scope)
+    alloc parts := name[1]
+    for part in parts[:-1] {
+        if at == none or not has_key(at.kids, part) { fail("AE_NOT_FOUND", name_text(name)) }
+        at := follow(at.kids[part])
+    }
+    if at == none or parts == [] { fail("AE_NOT_FOUND", name_text(name)) }
+    return put_node(at, parts[-1], v)
+}
+
+# === Bytes ==================================================================
+
+proc read_number(size) {
+    alloc n := val.bytes_number(code, pc, size)
+    pc += size
+    return n
+}
+
+# How long something is, counted from this number on. Gives where it ends.
+proc read_end() {
+    alloc from := pc
+    alloc end := from + read_length()
+    if end < pc or end > length(code) { fail("AE_AML_PACKAGE_LIMIT") }
+    return end
+}
+
+proc read_length() {
+    alloc first := code[pc]
+    alloc more := first >> 6
+    pc += 1
+    if more == 0 { return first }
+    alloc n := first & 15
+    for i in 0..more {
+        n := n | (code[pc] << (4 + i * 8))
+        pc += 1
+    }
+    return n
+}
+
+proc cut(n) { return width == 4 ? n & num.LOW_32 : n }
+
+# === Operands ===============================================================
+#
+# raw() gives what an operand is: a value, a node or a reference. now() makes a value of
+# that, and the others the kind that an operation needs.
+
+proc raw() {
+    alloc op := code[pc]
+    if is_name(op) { return named(true) }
+    pc += 1
+    if op == 0x5B {
+        op := 256 + code[pc]
+        pc += 1
+    }
+    alloc work := op < 512 ? works[op] : none
+    if work == none { fail("AE_AML_BAD_OPCODE", f"{op:x} at {pc - 1:x}") }
+    return work(op)
+}
+
+# A name in an expression. If it is a method it runs, unless only the name is wanted.
+proc named(run) {
+    alloc n := need(read_name())
+    if run and val.kind(n) == val.METHOD { return invoke(n) }
+    return n
+}
+
+proc now(x) {
+    if type_of(x) != 6 { return x ?? fail("AE_AML_NO_RETURN_VALUE") }
+    if x.k == NODE { return node_value(x) }
+    if x.k != REFERENCE { return x }
+    if x.to == TO_SLOT {
+        alloc v := x.of[x.i]
+        if v != none { return v }
+        if options.strict { fail(x.i < LOCALS ? "AE_AML_UNINITIALIZED_LOCAL" : "AE_AML_UNINITIALIZED_ARG") }
+        return 0
+    }
+    if x.to == TO_ITEM and x.of.k == PACKAGE { return item_of(x) }
+    return x
+}
+
+proc node_value(n) {
+    alloc v := n.v
+    alloc k := val.kind(v)
+    if k == NUMBER { return v }
+    if k == val.FIELD or k == val.BUFFER_FIELD { return field_read(v) }
+    if k == val.NOTHING { fail("AE_AML_OPERAND_TYPE", path_of(n)) }
+    if k == TEXT or k == BUFFER or k == PACKAGE or k == REFERENCE { return v }
+    return n
+}
+
+proc item_of(x) {
+    alloc v := x.of.items[x.i]
+    if type_of(v) == 6 and v.k == val.LATER {
+        v := resolve(v)
+        x.of.items[x.i] := v
+    }
+    if v == none { fail("AE_AML_UNINITIALIZED_ELEMENT") }
+    return v
+}
+
+proc number() { return as_number(now(raw())) }
+proc as_number(v) { return val.to_number(v, width) ?? fail("AE_AML_OPERAND_TYPE") }
+proc as_buffer(v) { return val.to_buffer(v, width) ?? fail("AE_AML_OPERAND_TYPE") }
+
+proc plain() {
+    alloc v := now(raw())
+    if val.kind(v) < NUMBER or val.kind(v) > BUFFER { fail("AE_AML_OPERAND_TYPE") }
+    return v
+}
+
+# Where something is to be stored: a node, a reference, the debugger, or none for nowhere.
+proc target() {
+    alloc op := code[pc]
+    if op == 0 {
+        pc += 1
+        return none
+    }
+    if is_name(op) { return named(false) }
+    alloc x := raw()
+    if type_of(x) == 2 { return none }          # a constant: nothing happens
+    if x.k != NODE and x.k != REFERENCE and x.k != val.DEBUG and x.k != val.TABLE { fail("AE_AML_OPERAND_TYPE") }
+    return x
+}
+
+# === Storing ================================================================
+
+# Give the target what an operation has calculated, and the operation its result.
+proc give(v, to) {
+    if to != none { store(v, to) }
+    return v
+}
+
+# `any`: CopyObject, which may also write over what is no value.
+proc store(v, to, any := false) {
+    if to.k == NODE { return store_node(v, to, not any, any) }
+    if to.k == val.DEBUG { return bus.say(shown(v)) }
+    if to.k != REFERENCE { fail("AE_AML_OPERAND_TYPE") }
+    if to.to == TO_THING { return to.of.k == NODE ? store(v, to.of, any) : put_slot(v, to.of) }
+    if to.to == TO_ITEM { return store_item(v, to) }
+    # What is in an argument by RefOf is changed there, in a local it is written over.
+    alloc had := to.of[to.i]
+    if to.i >= LOCALS and type_of(had) == 6 and had.k == REFERENCE and had.to == TO_THING {
+        if had.of.k == NODE { return store_node(v, had.of, false, any) }
+        return had.of.k == REFERENCE ? put_slot(v, had.of) : store(v, had.of, any)
+    }
+    return put_slot(v, to)
+}
+
+proc put_slot(v, to) {
+    to.of[to.i] := val.copy(v)
+    return v
+}
+
+# `convert`: what is there keeps its kind.
+proc store_node(v, n, convert, any) {
+    alloc k := val.kind(n)
+    # A copy of a device or a region has another name and is the same thing.
+    if type_of(v) == 6 and v.k == NODE { v := v.v }
+    if not any {
+        if k == PACKAGE and val.kind(v) != PACKAGE { fail("AE_AML_TARGET_TYPE", path_of(n)) }
+        if k >= val.DEVICE and k <= val.THERMAL and k != val.METHOD { fail("AE_AML_TARGET_TYPE", path_of(n)) }
+    }
+    if k == val.FIELD or k == val.BUFFER_FIELD {
+        return field_write(n.v, simple(v))
+    }
+    if k < NUMBER or k > BUFFER {
+        n.v := val.copy(v)
+        return v
+    }
+    if any or not convert {
+        n.v := val.copy(any and type_of(v) == 6 and v.k == REFERENCE ? now(v) : v)
+        return v
+    }
+    v := simple(v)
+    if k == NUMBER {
+        n.v := cut(as_number(v))
+    } elif k == TEXT {
+        val.fill(n.v, (val.kind(v) == BUFFER ? val.to_text(v, width) : val.to_text(v, width)).b)
+    } else {
+        val.fill(n.v, as_buffer(v).b)
+    }
+    return v
+}
+
+proc simple(v) {
+    v := now(v)
+    if val.kind(v) < NUMBER or val.kind(v) > BUFFER { fail("AE_AML_OPERAND_TYPE") }
+    return v
+}
+
+proc store_item(v, to) {
+    if to.of.k == PACKAGE {
+        to.of.items[to.i] := val.copy(v)
+        return v
+    }
+    alloc k := val.kind(v)
+    if k == NUMBER {
+        to.of.b[to.i] := v & 0xFF
+    } elif k == TEXT or k == BUFFER {
+        to.of.b[to.i] := length(v.b) > 0 ? v.b[0] : 0
+    } else {
+        fail("AE_AML_OPERAND_TYPE")
+    }
+    return v
+}
+
+# === Operations =============================================================
+
+proc op_zero(op) { return 0 }
+proc op_one(op) { return 1 }
+proc op_ones(op) { return cut(-1) }
+proc op_number(op) { return cut(read_number(op == 0x0A ? 1 : (op == 0x0B ? 2 : (op == 0x0C ? 4 : 8)))) }
+
+proc op_text(op) {
+    alloc from := pc
+    loop code[pc] != 0 { pc += 1 }
+    pc += 1
+    return val.text_of(code[from:pc - 1])
+}
+
+proc op_revision(op) { return 0x20230628 }
+proc op_debug(op) { return debugger }
+proc op_slot(op) { return {k: REFERENCE, to: TO_SLOT, of: slots, i: op - 0x60} }
+
+proc op_buffer(op) {
+    alloc end := read_end()
+    alloc size := number()
+    alloc n := end - pc
+    if size < n { size := n }
+    alloc b := bytes_repeat(0, room(size))
+    bytes_copy(code, pc, b, 0, n)
+    pc := end
+    return val.buffer(b)
+}
+
+proc op_package(op) {
+    alloc end := read_end()
+    alloc count := op == 0x12 ? read_number(1) : number()
+    alloc items := list_repeat(none, room(count * 8) // 8)
+    alloc p := val.package(items)
+    alloc i := 0
+    alloc waits := false
+    loop pc < end and i < count {
+        if is_name(code[pc]) {
+            items[i] := {k: val.LATER, name: read_name(), scope: scope}
+            if made != none { items[i] := resolve(items[i]) } else { waits := true }
+        } else {
+            items[i] := now(raw())
+        }
+        i += 1
+    }
+    pc := end
+    if waits { append(later, p) }
+    return p
+}
+
+# What a name in a package leads to: a value, or what else there is.
+proc resolve(x) {
+    alloc n := look(x.name, x.scope)
+    if n == none {
+        if made != none { fail("AE_NOT_FOUND", name_text(x.name)) }
+        return x
+    }
+    alloc k := val.kind(n)
+    if k == val.FIELD or k == val.BUFFER_FIELD or k <= PACKAGE and k != val.NOTHING { return node_value(n) }
+    return n
+}
+
+proc op_math(op) {
+    alloc a := number()
+    alloc b := number()
+    alloc to := target()
+    return give(cut(math(op, a, b)), to)
+}
+
+proc math(op, a, b) {
+    if op == 0x72 { return num.add(a, b) }
+    if op == 0x74 { return num.sub(a, b) }
+    if op == 0x77 { return num.mul(a, b) }
+    if op == 0x79 { return num.below(b, width * 8) ? num.shl(a, b) : 0 }
+    if op == 0x7A { return num.below(b, width * 8) ? num.shr(a, b) : 0 }
+    if op == 0x7B { return a & b }
+    if op == 0x7C { return ~(a & b) }
+    if op == 0x7D { return a | b }
+    if op == 0x7E { return ~(a | b) }
+    if op == 0x7F { return a ^ b }
+    if b == 0 { fail("AE_AML_DIVIDE_BY_ZERO") }
+    return num.divide(a, b)[1]
+}
+
+proc op_divide(op) {
+    alloc a := number()
+    alloc b := number()
+    alloc rest := target()
+    alloc to := target()
+    if b == 0 { fail("AE_AML_DIVIDE_BY_ZERO") }
+    alloc [q, r] := num.divide(a, b)
+    give(r, rest)
+    return give(q, to)
+}
+
+proc op_step(op) {
+    alloc to := target()
+    if to == none { fail("AE_AML_OPERAND_TYPE") }
+    alloc n := as_number(now(to))
+    return give(cut(op == 0x75 ? num.add(n, 1) : num.sub(n, 1)), to)
+}
+
+proc op_not(op) {
+    alloc a := number()
+    return give(cut(~a), target())
+}
+
+proc op_find_bit(op) {
+    alloc a := number()
+    alloc n := 0
+    if op == 0x81 {
+        loop a != 0 {
+            a := num.shr(a, 1)
+            n += 1
+        }
+    } elif a != 0 {
+        n := 1
+        loop (a & 1) == 0 {
+            a := num.shr(a, 1)
+            n += 1
+        }
+    }
+    return give(n, target())
+}
+
+proc truth(b) { return b ? cut(-1) : 0 }
+
+proc op_logic(op) {
+    alloc a := number()
+    alloc b := number()
+    return truth(op == 0x90 ? a != 0 and b != 0 : a != 0 or b != 0)
+}
+
+proc op_lnot(op) { return truth(number() == 0) }
+
+proc op_compare(op) {
+    alloc a := plain()
+    alloc b := plain()
+    alloc o := val.order(a, like(a, b))
+    return truth(op == 0x93 ? o == 0 : (op == 0x94 ? o > 0 : o < 0))
+}
+
+# `b` as the same kind as `a`.
+proc like(a, b) {
+    alloc k := val.kind(a)
+    if k == NUMBER { return as_number(b) }
+    return k == TEXT ? val.to_text(b, width) : as_buffer(b)
+}
+
+proc op_store(op) {
+    alloc x := raw()
+    # An index stays one, so that it can be used later.
+    if type_of(x) != 6 or x.k != REFERENCE or x.to != TO_ITEM { x := now(x) }
+    alloc k := val.kind(x)
+    if options.strict and (k < NUMBER or k > PACKAGE) and k != REFERENCE and k != val.TABLE { fail("AE_AML_OPERAND_TYPE") }
+    return give(x, target())
+}
+
+proc op_copy(op) {
+    alloc x := raw()
+    if type_of(x) != 6 or x.k != REFERENCE or x.to != TO_ITEM { x := now(x) }
+    alloc to := target()
+    if to == none { return x }
+    store(x, to, true)
+    return x
+}
+
+proc op_refof(op) {
+    alloc x := is_name(code[pc]) ? named(false) : raw()
+    return {k: REFERENCE, to: TO_THING, of: thing(x)}
+}
+
+proc thing(x) {
+    if type_of(x) != 6 { fail("AE_AML_OPERAND_TYPE") }
+    if x.k == NODE or x.k == val.DEBUG { return x }
+    if x.k != REFERENCE { fail("AE_AML_OPERAND_TYPE") }
+    if x.to == TO_THING { return x.of }
+    if x.to == TO_ITEM { fail("AE_AML_OPERAND_TYPE") }
+    return x
+}
+
+proc op_cond_refof(op) {
+    if is_name(code[pc]) {
+        alloc n := look(read_name(), scope)
+        alloc to := target()
+        if n == none { return 0 }
+        give({k: REFERENCE, to: TO_THING, of: n}, to)
+        return cut(-1)
+    }
+    alloc x := thing(raw())
+    alloc to := target()
+    give({k: REFERENCE, to: TO_THING, of: x}, to)
+    return cut(-1)
+}
+
+proc op_derefof(op) {
+    alloc x := is_name(code[pc]) ? named(true) : raw()
+    if type_of(x) == 6 and x.k == NODE { x := x.v }
+    if type_of(x) == 6 and x.k == REFERENCE and x.to == TO_SLOT { x := now(x) }
+    return deref(x)
+}
+
+proc deref(x) {
+    if type_of(x) != 6 { fail("AE_AML_OPERAND_TYPE") }
+    if x.k == NODE {
+        if val.kind(x) == val.DEVICE or val.kind(x) == val.THERMAL { fail("AE_AML_NO_RETURN_VALUE") }
+        return node_value(x)
+    }
+    if x.k == TEXT {
+        alloc name := name_from(bytes_to_string(x.b))
+        alloc n := look(name, scope)
+        if n == none { fail("AE_NOT_FOUND", name_text(name)) }
+        return now(n)
+    }
+    if x.k != REFERENCE { fail("AE_AML_OPERAND_TYPE") }
+    if x.to == TO_THING { return x.of.k == NODE ? deref(x.of) : now(x.of) }
+    return x.of.k == PACKAGE ? item_of(x) : x.of.b[x.i]
+}
+
+proc op_index(op) {
+    alloc of := now(raw())
+    alloc k := val.kind(of)
+    if k != TEXT and k != BUFFER and k != PACKAGE { fail("AE_AML_OPERAND_TYPE") }
+    alloc i := number()
+    alloc to := target()
+    alloc size := k == PACKAGE ? length(of.items) : length(of.b)
+    if i < 0 or i >= size {
+        fail(k == PACKAGE ? "AE_AML_PACKAGE_LIMIT" : (k == TEXT ? "AE_AML_STRING_LIMIT" : "AE_AML_BUFFER_LIMIT"))
+    }
+    return give({k: REFERENCE, to: TO_ITEM, of: of, i: i}, to)
+}
+
+# What something is in the end: [its kind, itself].
+proc base(x) {
+    alloc steps := 0
+    loop type_of(x) == 6 {
+        steps += 1
+        if steps > 100 { fail("AE_AML_CIRCULAR_REFERENCE") }
+        if x.k == NODE {
+            if type_of(x.v) != 6 or x.v.k != REFERENCE { return [val.kind(x), x.v] }
+            x := x.v
+        } elif x.k == REFERENCE {
+            if x.to == TO_THING {
+                x := x.of
+            } elif x.to == TO_SLOT {
+                x := x.of[x.i]
+            } elif x.of.k == PACKAGE {
+                x := x.of.items[x.i]
+                if type_of(x) == 6 and x.k == val.LATER { x := resolve(x) }
+            } else {
+                return [val.BUFFER_FIELD, x]
+            }
+        } else {
+            return [x.k, x]
+        }
+    }
+    return [val.kind(x), x]
+}
+
+proc op_object_type(op) {
+    alloc x := is_name(code[pc]) ? named(false) : raw()
+    return base(x)[0]
+}
+
+proc op_size(op) {
+    alloc x := is_name(code[pc]) ? named(false) : raw()
+    alloc [k, v] := base(x)
+    if type_of(x) == 6 and x.k == REFERENCE { now(x) }          # nothing in there is an error
+    if k == NUMBER or (k == val.NOTHING and not options.strict) { return width }
+    if k == PACKAGE { return length(v.items) }
+    if k != TEXT and k != BUFFER { fail("AE_AML_OPERAND_TYPE") }
+    return length(v.b)
+}
+
+proc op_concat(op) {
+    alloc a := joinable(now(raw()))
+    alloc b := joinable(now(raw()))
+    alloc to := target()
+    b := like(a, b)
+    if type_of(a) == 2 {
+        return give(val.buffer(val.number_bytes(a, width) + val.number_bytes(b, width)), to)
+    }
+    room(length(a.b) + length(b.b))
+    return give({k: a.k, b: a.b + b.b}, to)
+}
+
+proc joinable(v) {
+    alloc k := val.kind(v)
+    if k >= NUMBER and k <= BUFFER { return v }
+    return val.text(f"[{val.NAMES[k]} Object]")
+}
+
+# Two lists of resources: the ends of both go away, and one is put behind.
+proc op_concat_res(op) {
+    alloc a := without_end(as_buffer(now(raw())).b)
+    alloc b := without_end(as_buffer(now(raw())).b)
+    alloc out := a + b
+    append(out, 0x79)
+    append(out, 0)
+    return give(val.buffer(out), target())
+}
+
+proc without_end(b) {
+    if length(b) == 0 { return b }
+    alloc i := 0
+    loop i + 1 < length(b) {
+        alloc head := b[i]
+        if head == 0x79 { return b[:i] }
+        # The kinds of the specification: small ones, whose length is in the same byte, and
+        # large ones.
+        if (head & 0x80) != 0 {
+            if head == 0x80 or head == 0x83 or head > 0x93 or i + 2 >= length(b) { break }
+            i += 3 + b[i + 1] + b[i + 2] * 256
+        } else {
+            if not ((head >> 3) in [4, 5, 6, 7, 8, 9, 10, 14]) { break }
+            i += 1 + (head & 7)
+        }
+    }
+    return fail("AE_AML_NO_RESOURCE_END_TAG")
+}
+
+proc op_convert(op) {
+    alloc v := plain()
+    alloc to := target()
+    alloc r := v
+    if op == 0x96 { r := val.to_buffer(v, width) }
+    if op == 0x97 { r := val.decimal_text(v) }
+    if op == 0x98 { r := val.hex_text(v, width) }
+    if op == 0x99 { r := val.said_number(v, width) }
+    return give_as_is(r, to)
+}
+
+# These store what they give without making it what the target was.
+proc give_as_is(v, to) {
+    if to == none { return v }
+    if to.k == NODE {
+        alloc k := val.kind(to)
+        if k == val.FIELD or k == val.BUFFER_FIELD { store(v, to) } else { store_node(v, to, true, false) }
+        return v
+    }
+    store(v, to)
+    return v
+}
+
+proc op_to_string(op) {
+    alloc b := as_buffer(now(raw())).b
+    alloc most := number()
+    alloc to := target()
+    alloc n := 0
+    loop n < length(b) and (most < 0 or n < most) and b[n] != 0 { n += 1 }
+    return give_as_is(val.text_of(b[:n]), to)
+}
+
+proc op_mid(op) {
+    alloc v := plain()
+    if type_of(v) == 2 { v := as_buffer(v) }
+    alloc at := number()
+    alloc n := number()
+    alloc to := target()
+    alloc have := length(v.b)
+    if at < 0 or at > have { at := have }
+    if n < 0 or n > have - at { n := have - at }
+    return give({k: v.k, b: v.b[at:at + n]}, to)
+}
+
+proc op_match(op) {
+    alloc p := now(raw())
+    if val.kind(p) != PACKAGE { fail("AE_AML_OPERAND_TYPE") }
+    alloc first := read_number(1)
+    alloc a := plain()
+    alloc second := read_number(1)
+    alloc b := plain()
+    alloc i := number()
+    if first > 5 or second > 5 { fail("AE_AML_OPERAND_VALUE") }
+    alloc count := length(p.items)
+    if i < 0 or i >= count { fail("AE_AML_PACKAGE_LIMIT") }
+    loop i < count {
+        alloc v := p.items[i]
+        if type_of(v) == 6 and v.k == val.LATER { v := resolve(v) }
+        if val.kind(v) >= NUMBER and val.kind(v) <= BUFFER and fits(v, first, a) and fits(v, second, b) { return i }
+        i += 1
+    }
+    return cut(-1)
+}
+
+proc fits(v, how, wanted) {
+    if how == 0 { return true }
+    alloc x := none
+    try { x := like(wanted, v) } except e { return false }
+    alloc o := val.order(x, wanted)
+    if how == 1 { return o == 0 }
+    if how == 2 { return o <= 0 }
+    if how == 3 { return o < 0 }
+    if how == 4 { return o >= 0 }
+    return o > 0
+}
+
+proc op_from_bcd(op) {
+    alloc a := number()
+    alloc n := 0
+    alloc shift := width * 8 - 4
+    loop shift >= 0 {
+        alloc d := (a >> shift) & 15
+        if d > 9 { fail("AE_AML_NUMERIC_OVERFLOW") }
+        n := num.add(num.mul(n, 10), d)
+        shift -= 4
+    }
+    return give_as_is(cut(n), target())
+}
+
+proc op_to_bcd(op) {
+    alloc a := number()
+    alloc out := 0
+    for i in 0..width * 2 {
+        alloc [q, d] := num.divide(a, 10)
+        out := out | (d << (i * 4))
+        a := q
+    }
+    if a != 0 { fail("AE_AML_NUMERIC_OVERFLOW") }
+    return give_as_is(out, target())
+}
+
+# === Flow ===================================================================
+
+# The operations until `end`.
+proc run(end) {
+    alloc outer := edge
+    edge := end
+    loop pc < end {
+        alloc from := pc
+        if made == none or options.recover {
+            alloc again := [code, scope, slots, made, depth, width, edge]
+            try {
+                last := raw()
+            } except e {
+                [code, scope, slots, made, depth, width, edge] := again
+                trouble(e, from)
+                pc := from
+                skip()
+            }
+        } else {
+            last := raw()
+        }
+        if leaving != 0 { break }
+    }
+    edge := outer
+    return none
+}
+
+# Something went wrong, but what comes next is done all the same if this returns: in a table
+# always, in a method if \_ERR says so.
+proc trouble(e, from) {
+    alloc what := error_name(e)
+    if options.recover {
+        alloc handler := look([-1, ["_ERR"]], root)
+        if handler != none and val.kind(handler) == val.METHOD and handler.v.args == 3 {
+            alloc space := str_find(what, " ")
+            alloc status := space < 0 ? what : what[:space]
+            alloc number := has_key(STATUS, status) ? STATUS[status] : 1
+            if now(call(handler, [number, val.text(status), 1])) == 0 { return none }
+        }
+        if made != none { raise(what) }
+    }
+    bus.say(f"{what}, in {path_of(scope)} at {from:x}")
+    return none
+}
+
+# The name of an error. What has none is a table that makes no sense, such as an operation
+# without its end.
+proc error_name(e) {
+    if e[0:14] == "RuntimeError: " { e := e[14:] }
+    return e[0:3] == "AE_" ? e : f"AE_AML_INTERNAL ({e})"
+}
+
+# What ACPICA calls its errors, for \_ERR.
+alloc STATUS := {AE_NO_MEMORY: 4, AE_NOT_FOUND: 5, AE_NOT_EXIST: 6, AE_ALREADY_EXISTS: 7, AE_TYPE: 8, AE_SUPPORT: 15, AE_BAD_PARAMETER: 0x1001, AE_BAD_SIGNATURE: 0x2001, AE_BAD_CHECKSUM: 0x2003, AE_INVALID_TABLE_LENGTH: 0x2005, AE_AML_BAD_OPCODE: 0x3001, AE_AML_NO_OPERAND: 0x3002, AE_AML_OPERAND_TYPE: 0x3003, AE_AML_OPERAND_VALUE: 0x3004, AE_AML_UNINITIALIZED_LOCAL: 0x3005, AE_AML_UNINITIALIZED_ARG: 0x3006, AE_AML_UNINITIALIZED_ELEMENT: 0x3007, AE_AML_NUMERIC_OVERFLOW: 0x3008, AE_AML_REGION_LIMIT: 0x3009, AE_AML_BUFFER_LIMIT: 0x300A, AE_AML_PACKAGE_LIMIT: 0x300B, AE_AML_DIVIDE_BY_ZERO: 0x300C, AE_AML_BAD_NAME: 0x300D, AE_AML_NAME_NOT_FOUND: 0x300E, AE_AML_INTERNAL: 0x300F, AE_AML_INVALID_SPACE_ID: 0x3010, AE_AML_STRING_LIMIT: 0x3011, AE_AML_NO_RETURN_VALUE: 0x3012, AE_AML_METHOD_LIMIT: 0x3013, AE_AML_NOT_OWNER: 0x3014, AE_AML_MUTEX_ORDER: 0x3015, AE_AML_MUTEX_NOT_ACQUIRED: 0x3016, AE_AML_INVALID_RESOURCE_TYPE: 0x3017, AE_AML_INVALID_INDEX: 0x3018, AE_AML_REGISTER_LIMIT: 0x3019, AE_AML_NO_WHILE: 0x301A, AE_AML_ALIGNMENT: 0x301B, AE_AML_NO_RESOURCE_END_TAG: 0x301C, AE_AML_BAD_RESOURCE_VALUE: 0x301D, AE_AML_CIRCULAR_REFERENCE: 0x301E, AE_AML_BAD_RESOURCE_LENGTH: 0x301F, AE_AML_ILLEGAL_ADDRESS: 0x3020, AE_AML_LOOP_TIMEOUT: 0x3021, AE_AML_UNINITIALIZED_NODE: 0x3022, AE_AML_TARGET_TYPE: 0x3023}
+
+proc op_if(op) {
+    alloc end := read_end()
+    alloc yes := number() != 0
+    if yes {
+        run(end)
+        if leaving != 0 { return none }
+    }
+    pc := end
+    if pc < edge and code[pc] == 0xA1 {
+        pc += 1
+        alloc past := read_end()
+        if not yes {
+            run(past)
+            if leaving != 0 { return none }
+        }
+        pc := past
+    }
+    return none
+}
+
+# One whose If has gone wrong.
+proc op_else(op) {
+    pc := read_end()
+    return none
+}
+
+proc op_while(op) {
+    alloc end := read_end()
+    alloc from := pc
+    alloc until := time_ms() + options.seconds * 1000
+    alloc turns := 0
+    loop true {
+        pc := from
+        if number() == 0 { break }
+        run(end)
+        if leaving == BREAK {
+            leaving := 0
+            break
+        }
+        if leaving == RETURN { return none }
+        leaving := 0
+        turns += 1
+        if turns % 1024 == 0 and time_ms() > until { fail("AE_AML_LOOP_TIMEOUT") }
+    }
+    pc := end
+    return none
+}
+
+proc op_leave(op) {
+    leaving := op == 0xA5 ? BREAK : CONTINUE
+    return none
+}
+
+proc op_return(op) {
+    alloc x := raw()
+    # What is behind an index is not looked at: the caller may want to change it.
+    result := type_of(x) == 6 and x.k == REFERENCE and x.to == TO_ITEM ? x : now(x)
+    leaving := RETURN
+    return result
+}
+
+proc op_nothing(op) { return last }
+
+# === Methods ================================================================
+
+proc op_method(op) {
+    alloc end := read_end()
+    alloc name := read_name()
+    alloc flags := read_number(1)
+    alloc m := {k: val.METHOD, code: code, from: pc, end: end, args: flags & 7, width: width, serial: (flags & 8) != 0 ? flags >> 4 : -1, runs: 0}
+    pc := end
+    declare(name, m)
+    return none
+}
+
+# The method whose name was just read: its arguments follow.
+proc invoke(n) {
+    alloc given := []
+    for i in 0..n.v.args {
+        alloc x := raw()
+        append(given, type_of(x) == 6 and x.k == REFERENCE and x.to == TO_ITEM ? x : now(x))
+    }
+    return call(n, given)
+}
+
+# What the name says: a method runs, everything else is a value.
+proc evaluate(n, given := []) {
+    if val.kind(n) != val.METHOD { return now(n) }
+    return call(n, given)
+}
+
+# The same for programs that use this: whatever goes wrong has a name that begins with AE_.
+proc ask(n, given := []) {
+    if depth == 0 { within := 0 }
+    try { return evaluate(n, given) } except e { raise(error_name(e)) }
+}
+
+proc call(n, given) {
+    alloc m := n.v
+    if has_key(m, "native") { return m.native(given) }
+    if depth >= DEPTH_MOST or m.runs >= AT_ONCE { fail("AE_AML_METHOD_LIMIT", path_of(n)) }
+    if length(given) < m.args { fail("AE_AML_UNINITIALIZED_ARG") }
+    alloc before := [code, pc, scope, slots, made, last, width, edge]
+    alloc level := sync
+    alloc mine := []
+    if m.serial >= 0 {
+        if m.serial < sync { fail("AE_AML_MUTEX_ORDER") }
+        sync := m.serial
+    }
+    slots := list_repeat(none, 15)
+    for i in 0..m.args { slots[LOCALS + i] := given[i] }
+    code := m.code
+    pc := m.from
+    scope := n
+    made := mine
+    width := m.width
+    last := none
+    result := none
+    depth += 1
+    m.runs += 1
+    try {
+        run(m.end)
+        if leaving != RETURN { result := options.strict ? none : (last == none ? none : now(last)) }
+    } finally {
+        [code, pc, scope, slots, made, last, width, edge] := before
+        depth -= 1
+        m.runs -= 1
+        leaving := 0
+        if m.serial >= 0 { sync := level }
+        if depth == 0 { release_all() }
+        for x in mine { drop_node(x) }
+    }
+    alloc r := result
+    result := none
+    return r ?? (options.strict ? none : 0)
+}
+
+# === Waiting for Each Other =================================================
+#
+# One method runs at a time here, so nobody ever waits for another one. What is wrong is
+# an error all the same.
+
+proc new_mutex(level) {
+    mutexes += 1
+    return {k: val.MUTEX, id: mutexes, level: level, held: 0, before: 0, shared: false}
+}
+
+proc acquire(m) {
+    if m.level < sync { fail("AE_AML_MUTEX_ORDER") }
+    if m.held == 0 {
+        if m.shared { firmware_lock() }
+        m.before := sync
+        sync := m.level
+        append(taken, m)
+    }
+    m.held += 1
+    return 0
+}
+
+proc release(m) {
+    if m.held == 0 { fail("AE_AML_MUTEX_NOT_ACQUIRED") }
+    if m.level != sync { fail("AE_AML_MUTEX_ORDER") }
+    m.held -= 1
+    if m.held > 0 { return 0 }
+    if m.shared { firmware_unlock() }
+    # Those of one level can be given back in any order.
+    sync := taken[-1].before
+    for i, x in taken {
+        if x.id == m.id {
+            if i + 1 < length(taken) { taken[i + 1].before := m.before }
+            taken := taken[:i] + taken[i + 1:]
+            break
+        }
+    }
+    return 0
+}
+
+# When nothing runs any more nobody holds a mutex.
+proc release_all() {
+    for m in taken {
+        m.held := 0
+        if m.shared { firmware_unlock() }
+    }
+    taken := []
+    sync := 0
+    return none
+}
+
+# The lock that the firmware takes too. Fields can ask for it by themselves, also while a
+# method has it.
+proc firmware_lock() {
+    if shared == 0 and has_key(bus, "lock") { bus.lock() }
+    shared += 1
+    return none
+}
+
+proc firmware_unlock() {
+    shared -= 1
+    if shared == 0 and has_key(bus, "unlock") { bus.unlock() }
+    return none
+}
+
+proc the_kind(k) {
+    alloc x := now(raw())
+    if type_of(x) != 6 or x.k != NODE or val.kind(x) != k { fail("AE_AML_OPERAND_TYPE") }
+    return x.v
+}
+
+proc op_mutex(op) {
+    alloc name := read_name()
+    declare(name, new_mutex(read_number(1) & 15))
+    return none
+}
+
+proc op_event(op) {
+    declare(read_name(), {k: val.EVENT, count: 0})
+    return none
+}
+
+proc op_acquire(op) {
+    alloc m := the_kind(val.MUTEX)
+    pc += 2
+    return acquire(m)
+}
+
+proc op_release(op) {
+    release(the_kind(val.MUTEX))
+    return none
+}
+
+proc op_signal(op) {
+    alloc e := the_kind(val.EVENT)
+    e.count := op == 256 + 0x24 ? e.count + 1 : 0
+    return none
+}
+
+proc op_wait(op) {
+    alloc e := the_kind(val.EVENT)
+    alloc ms := number()
+    if e.count > 0 {
+        e.count -= 1
+        return 0
+    }
+    if ms > 0 and ms < 0xFFFF { bus.sleep(ms) }
+    return cut(-1)
+}
+
+proc op_sleep(op) {
+    alloc n := number()
+    bus.sleep(op == 256 + 0x21 ? (n + 999) // 1000 : (n < 0 or n > 2000 ? 2000 : n))
+    return none
+}
+
+# In steps of 100 ns.
+proc op_timer(op) { return clock_us() * 10 }
+
+proc op_notify(op) {
+    alloc x := is_name(code[pc]) ? named(false) : now(raw())
+    alloc n := type_of(x) == 6 and x.k == REFERENCE and x.to == TO_THING ? x.of : x
+    if type_of(n) != 6 or n.k != NODE { fail("AE_AML_OPERAND_TYPE") }
+    alloc v := number()
+    if val.kind(n) != val.DEVICE and val.kind(n) != val.PROCESSOR and val.kind(n) != val.THERMAL { fail("AE_AML_OPERAND_TYPE") }
+    bus.note(n, v)
+    return none
+}
+
+proc op_fatal(op) {
+    alloc kind := read_number(1)
+    alloc about := read_number(4)
+    alloc more := number()
+    bus.say(f"fatal: type {kind:x}, code {about:x}, {more:x}")
+    return none
+}
+
+# === Making Things ==========================================================
+
+proc op_name(op) {
+    alloc name := read_name()
+    alloc x := raw()
+    declare(name, type_of(x) == 6 and (x.k == REFERENCE or x.k == NODE) ? now(x) : x)
+    return none
+}
+
+proc op_alias(op) {
+    alloc of := need(read_name())
+    alloc n := declare(read_name(), {k: val.NOTHING})
+    n.other := of
+    return none
+}
+
+proc op_external(op) {
+    read_name()
+    pc += 2
+    return none
+}
+
+proc op_scope(op) {
+    alloc end := read_end()
+    alloc name := read_name()
+    alloc n := name[1] == [] ? begin(name, scope) : need(name)
+    return inside(n, end)
+}
+
+proc inside(n, end) {
+    alloc was := scope
+    scope := n
+    run(end)
+    scope := was
+    if leaving == 0 { pc := end }
+    return none
+}
+
+proc op_device(op) {
+    alloc end := read_end()
+    alloc name := read_name()
+    alloc v := {k: val.DEVICE}
+    if op == 256 + 0x83 {
+        v := {k: val.PROCESSOR, id: read_number(1), at: read_number(4), len: read_number(1)}
+    } elif op == 256 + 0x84 {
+        v := {k: val.POWER, level: read_number(1), order: read_number(2)}
+    } elif op == 256 + 0x85 {
+        v := {k: val.THERMAL}
+    }
+    return inside(declare(name, v), end)
+}
+
+proc op_region(op) {
+    alloc name := read_name()
+    alloc space := read_number(1)
+    alloc r := {k: val.REGION, space: space, at: none, len: 0, node: none, told: false}
+    if made == none {
+        # It may need what comes only later in the table: worked out when it is used.
+        r.later := {code: code, pc: pc, scope: scope, width: width}
+        skip()
+        skip()
+    } else {
+        r.at := number()
+        r.len := number()
+    }
+    r.node := declare(name, r)
+    return there_now(r)
+}
+
+# One that is made later than the others.
+proc there_now(r) {
+    if begun and r.space in options.spaces { tell_region(r) }
+    return none
+}
+
+# _REG in the same place is told that this region can be used now, once.
+proc tell_region(r) {
+    if r.told or not has_key(r.node.up.kids, "_REG") { return none }
+    r.told := true
+    quiet(r.node.up.kids["_REG"], [r.space, 1])
+    return none
+}
+
+proc region_ready(r) {
+    if r.at != none { return r }
+    deeper()                              # where it is can be in a register of another one
+    alloc before := [code, pc, scope, width, made]
+    alloc l := r.later
+    code := l.code
+    pc := l.pc
+    scope := l.scope
+    width := l.width
+    made := []
+    try {
+        alloc at := number()
+        r.len := number()
+        r.at := at
+    } finally {
+        [code, pc, scope, width, made] := before
+    }
+    within -= 1
+    return r
+}
+
+# A region whose contents are a table.
+proc op_data_region(op) {
+    alloc name := read_name()
+    alloc sig := bytes_to_string(as_text())
+    alloc oem := bytes_to_string(as_text())
+    alloc id := bytes_to_string(as_text())
+    alloc t := find_table(sig, oem, id)
+    if t == none { fail("AE_NOT_FOUND", sig) }
+    alloc r := {k: val.REGION, space: 0x7E, at: 0, len: length(t), node: none, told: false, table: t}
+    r.node := declare(name, r)
+    return there_now(r)
+}
+
+proc as_text() { return (val.to_text(now(raw()), width) ?? fail("AE_AML_OPERAND_TYPE")).b }
+
+# === Fields =================================================================
+#
+# Names for some bits of a region or a buffer. A region may be memory where every look
+# has an effect, so it is read and written in just the pieces that the table says.
+
+# The names of a field: `like` has what all of them share.
+proc field_list(end, like, flags) {
+    alloc at := 0
+    alloc access := flags & 15
+    loop pc < end {
+        alloc c := code[pc]
+        if c == 0 {
+            pc += 1
+            at += read_length()
+        } elif c == 1 {
+            access := code[pc + 1] & 15
+            pc += 3
+        } elif c == 3 {
+            access := code[pc + 1] & 15
+            pc += 4
+        } elif c == 2 {
+            pc += 1
+            if is_name(code[pc]) { read_name() } else { raw() }
+        } else {
+            alloc name := bytes_to_string(code[pc:pc + 4])
+            pc += 4
+            alloc bits := read_length()
+            put_node(scope, name, {**like, k: val.FIELD, at: at, bits: bits, size: access_size(access), rule: (flags >> 5) & 3, lock: (flags & 0x10) != 0})
+            at += bits
+        }
+    }
+    pc := end
+    return none
+}
+
+proc access_size(access) {
+    if access == 2 { return 2 }
+    if access == 3 { return 4 }
+    return access == 4 ? 8 : 1
+}
+
+proc op_field(op) {
+    alloc end := read_end()
+    alloc r := need(read_name())
+    if val.kind(r) != val.REGION { fail("AE_AML_OPERAND_TYPE", path_of(r)) }
+    return field_list(end, {how: "region", region: r.v}, read_number(1))
+}
+
+proc op_index_field(op) {
+    alloc end := read_end()
+    alloc index := need(read_name())
+    alloc data := need(read_name())
+    return field_list(end, {how: "index", index: index.v, data: data.v}, read_number(1))
+}
+
+proc op_bank_field(op) {
+    alloc end := read_end()
+    alloc r := need(read_name())
+    alloc bank := need(read_name())
+    alloc v := number()
+    return field_list(end, {how: "bank", region: r.v, bank: bank.v, bank_value: v}, read_number(1))
+}
+
+proc op_create_field(op) {
+    alloc of := now(raw())
+    if val.kind(of) != BUFFER { of := as_buffer(of) }
+    alloc at := number()
+    alloc bits := 1
+    if op == 256 + 0x13 {
+        bits := number()
+        if bits == 0 { fail("AE_AML_OPERAND_VALUE") }
+    } elif op != 0x8D {
+        at := at * 8
+        bits := op == 0x8C ? 8 : (op == 0x8B ? 16 : (op == 0x8A ? 32 : 64))
+    }
+    alloc name := read_name()
+    if at < 0 or at + bits > length(of.b) * 8 { fail("AE_AML_BUFFER_LIMIT") }
+    declare(name, {k: val.BUFFER_FIELD, of: of, at: at, bits: bits, bytes: op == 256 + 0x13, lock: false})
+    return none
+}
+
+proc field_read(f) {
+    if not f.lock { return field_get(f) }
+    firmware_lock()
+    try { return field_get(f) } finally { firmware_unlock() }
+}
+
+proc field_write(f, v) {
+    if not f.lock { return field_put(f, v) }
+    firmware_lock()
+    try { return field_put(f, v) } finally { firmware_unlock() }
+}
+
+proc field_get(f) {
+    alloc b := []
+    if f.k == val.BUFFER_FIELD {
+        b := val.bits_get(f.of.b, f.at, f.bits)
+    } else {
+        alloc from := f.at // 8 // f.size * f.size
+        alloc pieces := (f.at + f.bits - from * 8 + f.size * 8 - 1) // (f.size * 8)
+        alloc all := bytes_repeat(0, room(pieces * f.size))
+        for i in 0..pieces {
+            alloc v := piece_read(f, from + i * f.size)
+            for j in 0..f.size { all[i * f.size + j] := (v >> (j * 8)) & 0xFF }
+        }
+        b := val.bits_get(all, f.at - from * 8, f.bits)
+    }
+    if length(b) > width or f.k == val.BUFFER_FIELD and f.bytes { return val.buffer(b) }
+    return val.bytes_number(b, 0, length(b))
+}
+
+proc field_put(f, v) {
+    alloc b := type_of(v) == 2 ? val.number_bytes(v, width) : v.b
+    if f.k == val.BUFFER_FIELD {
+        val.bits_put(f.of.b, f.at, f.bits, b)
+        return v
+    }
+    alloc from := f.at // 8 // f.size * f.size
+    alloc start := f.at - from * 8
+    alloc piece := f.size * 8
+    alloc done := 0
+    loop done < f.bits {
+        alloc bit := (start + done) % piece
+        alloc where := from + (start + done) // piece * f.size
+        alloc n := piece - bit
+        if n > f.bits - done { n := f.bits - done }
+        alloc bytes := bytes_repeat(0, f.size)
+        if n < piece and f.rule != 2 { bytes := val.number_bytes(f.rule == 0 ? piece_read(f, where) : -1, 8)[:f.size] }
+        val.bits_put(bytes, bit, n, part_of(b, done, n))
+        piece_write(f, where, val.bytes_number(bytes, 0, f.size))
+        done += n
+    }
+    return v
+}
+
+proc part_of(b, at, n) { return val.bits_get(b, at, n) }
+
+# One piece of a field, at a byte of its region.
+# Behind the index and the bank are fields again, and only a broken table goes round in a
+# circle with them.
+proc piece_read(f, at) {
+    if f.how == "index" {
+        deeper()
+        field_write(f.index, at)
+        alloc v := now_number(field_read(f.data))
+        within -= 1
+        return v
+    }
+    if f.how == "bank" { choose_bank(f) }
+    return region_read(region_ready(f.region), at, f.size)
+}
+
+proc piece_write(f, at, v) {
+    if f.how == "index" {
+        deeper()
+        field_write(f.index, at)
+        field_write(f.data, v)
+        within -= 1
+        return none
+    }
+    if f.how == "bank" { choose_bank(f) }
+    return region_write(region_ready(f.region), at, f.size, v)
+}
+
+proc choose_bank(f) {
+    deeper()
+    field_write(f.bank, f.bank_value)
+    within -= 1
+    return none
+}
+
+proc deeper() {
+    within += 1
+    if within > WITHIN_MOST { fail("AE_AML_CIRCULAR_REFERENCE") }
+    return none
+}
+
+proc now_number(v) { return type_of(v) == 2 ? v : val.bytes_number(v.b, 0, length(v.b) < 8 ? length(v.b) : 8) }
+
+proc region_check(r, at, size) {
+    if at + size <= r.len { return 0 }
+    # The last piece may be larger than what is left, as Linux has it.
+    if options.strict or at + size > (r.len + size - 1) // size * size { fail("AE_AML_REGION_LIMIT", path_of(r.node)) }
+    return 0
+}
+
+proc region_read(r, at, size) {
+    region_check(r, at, size)
+    if r.space == 0x7E { return val.bytes_number(r.table + bytes_repeat(0, 8), at, size) }
+    return bus.read(r.space, r.node, num.add(r.at, at), size)
+}
+
+proc region_write(r, at, size, v) {
+    region_check(r, at, size)
+    if r.space == 0x7E { fail("AE_SUPPORT") }
+    return bus.write(r.space, r.node, num.add(r.at, at), size, v)
+}
+
+# === Tables =================================================================
+
+# Take in a table: its header, then operations that make names. An error in one of them
+# is said, and the next one is done all the same.
+proc load(bytes, at := none) {
+    if length(bytes) < 36 { fail("AE_INVALID_TABLE_LENGTH") }
+    alloc size := val.bytes_number(bytes, 4, 4)
+    if size < 36 or size > length(bytes) { fail("AE_INVALID_TABLE_LENGTH") }
+    alloc sum := 0
+    for i in 0..size { sum += bytes[i] }
+    # Tables of computers that are sold have wrong sums; no system refuses them for that.
+    if (sum & 0xFF) != 0 { bus.say("AE_BAD_CHECKSUM " + bytes_to_string(bytes[:4])) }
+    for t in tables {
+        if t == bytes[:size] { fail("AE_ALREADY_EXISTS") }
+    }
+    alloc before := [code, pc, scope, width, made, leaving]
+    # The first table, the DSDT, says for all of them how long numbers are.
+    if tables == [] { width := bytes[8] < 2 ? 4 : 8 }
+    append(tables, bytes[:size])
+    code := bytes[:size]
+    pc := 36
+    scope := at ?? root
+    made := none
+    leaving := 0
+    try {
+        run(size)
+        settle()
+    } finally {
+        [code, pc, scope, width, made, leaving] := before
+        width := tables[0][8] < 2 ? 4 : 8
+    }
+    return none
+}
+
+# Names in packages that were not there yet.
+proc settle() {
+    alloc waiting := later
+    later := []
+    for p in waiting {
+        for i, x in p.items {
+            if type_of(x) == 6 and x.k == val.LATER { p.items[i] := resolve(x) }
+        }
+    }
+    return none
+}
+
+proc find_table(sig, oem, id) {
+    if length(sig) < 4 { fail("AE_BAD_SIGNATURE") }
+    sig := sig[:4]
+    if length(oem) > 6 or length(id) > 8 { fail("AE_AML_STRING_LIMIT") }
+    for t in tables {
+        if table_text(t, 0, 4) == sig and (oem == "" or table_text(t, 10, 6) == oem) and (id == "" or table_text(t, 16, 8) == id) { return t }
+    }
+    return has_key(bus, "table") ? bus.table(sig, oem, id) : none
+}
+
+proc table_text(t, at, n) {
+    alloc end := at
+    loop end < at + n and t[end] != 0 { end += 1 }
+    return bytes_to_string(t[at:end])
+}
+
+proc region_bytes(r, n) {
+    if n < 36 { fail("AE_INVALID_TABLE_LENGTH") }
+    alloc b := bytes_repeat(0, room(n))
+    for i in 0..n { b[i] := region_read(r, i, 1) }
+    return b
+}
+
+proc op_load(op) {
+    alloc n := need(read_name())
+    alloc to := target()
+    if to != none { store(0, to) }
+    alloc b := []
+    if val.kind(n) == val.REGION {
+        alloc r := region_ready(n.v)
+        if r.space != 0 { fail("AE_AML_OPERAND_TYPE") }
+        b := region_bytes(r, 36)
+        b := region_bytes(r, val.bytes_number(b, 4, 4))
+    } else {
+        alloc v := now(n)
+        if val.kind(v) != BUFFER { fail("AE_AML_OPERAND_TYPE") }
+        b := v.b[:]
+        if length(b) >= 36 and val.bytes_number(b, 4, 4) > length(b) { fail("AE_AML_BUFFER_LIMIT") }
+    }
+    load(b)
+    if to != none { store(cut(-1), to) }
+    return cut(-1)
+}
+
+proc op_load_table(op) {
+    alloc sig := bytes_to_string(as_text())
+    alloc oem := bytes_to_string(as_text())
+    alloc id := bytes_to_string(as_text())
+    alloc place := bytes_to_string(as_text())
+    alloc parameter := bytes_to_string(as_text())
+    alloc data := now(raw())
+    alloc t := find_table(sig, oem, id)
+    if t == none { return 0 }
+    alloc at := place == "" ? root : look(name_from(place), scope)
+    if at == none { fail("AE_NOT_FOUND", place) }
+    alloc n := parameter == "" ? none : look(name_from(parameter), at)
+    if parameter != "" and n == none { fail("AE_NOT_FOUND", parameter) }
+    load(t, at)
+    if n != none { store(data, n) }
+    return cut(-1)
+}
+
+# Nobody does this any more: Load has given no handle since ACPI 6.4, as Windows never did.
+proc op_unload(op) {
+    now(raw())
+    return fail("AE_AML_OPERAND_TYPE")
+}
+
+# === Passing Over ===========================================================
+#
+# Going on behind an operation that has failed needs to know where it ends. Each has its
+# operands here: T a term, N a name, 1 2 4 8 so many bytes, S a text, E everything until
+# the end that is said first.
+
+alloc shapes := {}
+
+proc skip() {
+    alloc op := code[pc]
+    if is_name(op) {
+        alloc n := look(read_name(), scope)
+        if n != none and val.kind(n) == val.METHOD {
+            for i in 0..n.v.args { skip() }
+        }
+        return none
+    }
+    pc += 1
+    if op == 0x5B {
+        op := 256 + code[pc]
+        pc += 1
+    }
+    alloc key := "" + op
+    if not has_key(shapes, key) { fail("AE_AML_BAD_OPCODE", f"{op:x} at {pc - 1:x}") }
+    for c in shapes[key] {
+        if c == "T" {
+            skip()
+        } elif c == "N" {
+            read_name()
+        } elif c == "S" {
+            loop code[pc] != 0 { pc += 1 }
+            pc += 1
+        } elif c == "E" {
+            pc := read_end()
+        } else {
+            pc += int(c)
+        }
+    }
+    return none
+}
+
+# === All Operations =========================================================
+
+alloc works := list_repeat(none, 512)
+
+proc work(ops, shape, by) {
+    for op in ops {
+        works[op] := by
+        shapes["" + op] := shape
+    }
+    return none
+}
+
+work([0x00], "", op_zero)
+work([0x01], "", op_one)
+work([0xFF], "", op_ones)
+work([0x0A], "1", op_number)
+work([0x0B], "2", op_number)
+work([0x0C], "4", op_number)
+work([0x0E], "8", op_number)
+work([0x0D], "S", op_text)
+work([256 + 0x30], "", op_revision)
+work([256 + 0x31], "", op_debug)
+work(0x60..=0x6E, "", op_slot)
+work([0x11], "E", op_buffer)
+work([0x12, 0x13], "E", op_package)
+work([0x06], "NN", op_alias)
+work([0x08], "NT", op_name)
+work([0x10], "E", op_scope)
+work([0x14], "E", op_method)
+work([0x15], "N11", op_external)
+work([256 + 0x80], "N1TT", op_region)
+work([256 + 0x81], "E", op_field)
+work(256 + 0x82..=256 + 0x85, "E", op_device)
+work([256 + 0x86], "E", op_index_field)
+work([256 + 0x87], "E", op_bank_field)
+work([256 + 0x88], "NTTT", op_data_region)
+work([256 + 0x01], "N1", op_mutex)
+work([256 + 0x02], "N", op_event)
+work([256 + 0x13], "TTTN", op_create_field)
+work([0x8A, 0x8B, 0x8C, 0x8D, 0x8F], "TTN", op_create_field)
+work([0x70], "TT", op_store)
+work([0x9D], "TT", op_copy)
+work([0x71], "T", op_refof)
+work([256 + 0x12], "TT", op_cond_refof)
+work([0x83], "T", op_derefof)
+work([0x72, 0x74, 0x77, 0x79, 0x7A, 0x7B, 0x7C, 0x7D, 0x7E, 0x7F, 0x85], "TTT", op_math)
+work([0x78], "TTTT", op_divide)
+work([0x75, 0x76], "T", op_step)
+work([0x80], "TT", op_not)
+work([0x81, 0x82], "TT", op_find_bit)
+work([0x90, 0x91], "TT", op_logic)
+work([0x92], "T", op_lnot)
+work([0x93, 0x94, 0x95], "TT", op_compare)
+work([0x73], "TTT", op_concat)
+work([0x84], "TTT", op_concat_res)
+work([0x87], "T", op_size)
+work([0x88], "TTT", op_index)
+work([0x89], "T1T1TT", op_match)
+work([0x8E], "T", op_object_type)
+work([0x96, 0x97, 0x98, 0x99], "TT", op_convert)
+work([0x9C], "TTT", op_to_string)
+work([0x9E], "TTTT", op_mid)
+work([256 + 0x28], "TT", op_from_bcd)
+work([256 + 0x29], "TT", op_to_bcd)
+work([0x86], "TT", op_notify)
+work([0xA0], "E", op_if)
+work([0xA1], "E", op_else)
+work([0xA2], "E", op_while)
+work([0x9F, 0xA5], "", op_leave)
+work([0xA3, 0xCC], "", op_nothing)
+work([0xA4], "T", op_return)
+work([256 + 0x1F], "TTTTTT", op_load_table)
+work([256 + 0x20], "NT", op_load)
+work([256 + 0x2A], "T", op_unload)
+work([256 + 0x21, 256 + 0x22], "T", op_sleep)
+work([256 + 0x23], "T2", op_acquire)
+work([256 + 0x24, 256 + 0x26], "T", op_signal)
+work([256 + 0x25], "TT", op_wait)
+work([256 + 0x27], "T", op_release)
+work([256 + 0x32], "14T", op_fatal)
+work([256 + 0x33], "", op_timer)
+
+# === Showing Values =========================================================
+
+proc shown(v) {
+    alloc k := val.kind(v)
+    if type_of(v) == 2 { return "0x" + num.hexadecimal(v, width * 2) }
+    if type_of(v) != 6 { return "[Uninitialized]" }
+    if v.k == NODE { return f"{path_of(v)} [{val.NAMES[k]}]" }
+    if k == TEXT { return f"\"{bytes_to_string(v.b)}\"" }
+    if k == BUFFER { return "{" + list_join([num.hexadecimal(x, 2) for x in v.b], " ") + "}" }
+    if k == PACKAGE { return "[" + list_join([shown(x) for x in v.items], ", ") + "]" }
+    if k == val.LATER { return name_text(v.name) }
+    if k == REFERENCE {
+        if v.to == TO_THING { return "reference to " + (v.of.k == NODE ? path_of(v.of) : "a variable") }
+        return v.to == TO_ITEM ? f"element {v.i}" : "a variable"
+    }
+    return f"[{val.NAMES[k]}]"
+}
+
+# === Beginning ==============================================================
+
+# Tell the devices that their regions can be used now, and let those that are there begin.
+proc ready() {
+    begun := true
+    for space in options.spaces { connect(root, space) }
+    try_call(root, "_INI")
+    if has_key(root.kids, "_SB_") {
+        try_call(root.kids["_SB_"], "_INI")
+        begin_below(root.kids["_SB_"])
+    }
+    return none
+}
+
+# Every device below `n` that has regions in this space hears that they work: _REG.
+proc connect(n, space) {
+    for k, x in n.kids {
+        if val.kind(x) == val.REGION and x.v.space == space { tell_region(x.v) }
+        connect(x, space)
+    }
+    return none
+}
+
+proc begin_below(n) {
+    for k, x in n.kids {
+        if val.kind(x) == val.DEVICE {
+            alloc there := status_of(x)
+            if (there & 1) != 0 { try_call(x, "_INI") }
+            # A device that is not there can have some below it that are.
+            if (there & 9) != 0 { begin_below(x) }
+        }
+    }
+    return none
+}
+
+# _STA: 1 there, 2 on, 4 to be shown, 8 works. Who does not say anything has it all.
+proc status_of(n) {
+    if not has_key(n.kids, "_STA") { return 15 }
+    alloc v := quiet(n.kids["_STA"], [])
+    return type_of(v) == 2 ? v : 0
+}
+
+proc try_call(n, name) {
+    return has_key(n.kids, name) ? quiet(follow(n.kids[name]), []) : none
+}
+
+# An error in there is said but goes no further.
+proc quiet(n, given) {
+    if depth == 0 { within := 0 }
+    try {
+        return evaluate(n, given)
+    } except e {
+        bus.say(f"{error_name(e)}, from {path_of(n)}")
+        return none
+    }
+}
+
+proc top() { return root }
+
+# All devices, each before what is below it.
+proc devices() {
+    alloc out := []
+    proc walk(n) {
+        for k, x in n.kids {
+            if not has_key(x, "other") {
+                if val.kind(x) == val.DEVICE { append(out, x) }
+                walk(x)
+            }
+        }
+        return none
+    }
+    walk(root)
+    return out
+}
