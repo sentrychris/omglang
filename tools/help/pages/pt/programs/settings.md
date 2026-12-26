@@ -1,4 +1,4 @@
-<!-- Translated from English page bdc83863. -->
+<!-- Translated from English page 3f740e69. -->
 
 # Configurações
 
@@ -8,7 +8,7 @@ rede e as pessoas.
 - **Aparência**: claro ou escuro, o tamanho de tudo, o fundo
 - **Acessibilidade**: cores fortes, uma lupa, uma voz que lê a tela, ajuda com as teclas e o
   mouse
-- **Idioma**: o da área de trabalho, 18 ao todo
+- **Idioma**: o da área de trabalho, 19 ao todo
 - **Teclado**: o que está impresso nas suas teclas, e programas que a tecla do logotipo
   inicia
 - **Data e hora**: 24 ou 12 horas, e o seu lugar

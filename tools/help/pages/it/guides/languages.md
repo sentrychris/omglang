@@ -1,4 +1,4 @@
-<!-- Translated from English page 259e975d. -->
+<!-- Translated from English page 367526b4. -->
 
 # Lingue e tastiere
 
@@ -6,9 +6,10 @@ La scrivania nella sua lingua, e le lettere che le servono.
 
 ## La lingua della scrivania
 
-La pagina «Lingua» delle [impostazioni](../programs/settings.md) ne ha 18: inglese, arabo, cinese, olandese, francese,
-tedesco, ebraico, hindi, italiano, giapponese, coreano, polacco, portoghese, russo, spagnolo, turco, ucraino e vietnamita.
-Date, numeri e l’ordine dei nomi la seguono. In arabo e in ebraico le finestre cominciano a destra.
+La pagina «Lingua» delle [impostazioni](../programs/settings.md) ne ha 19: inglese, arabo, cinese (semplificato e
+tradizionale), olandese, francese, tedesco, ebraico, hindi, italiano, giapponese, coreano, polacco, portoghese, russo,
+spagnolo, turco, ucraino e vietnamita. Date, numeri e l’ordine dei nomi la seguono. In arabo e in ebraico le finestre
+cominciano a destra.
 
 La scrivania cambia subito, un programma al prossimo avvio. Nel terminale `OMG_LANGUAGE=de files` avvia un solo programma
 in tedesco.
@@ -18,7 +19,7 @@ lingua per quanto qualcuno le ha tradotte.
 
 ## La tastiera
 
-Scelga alla pagina «Tastiera» ciò che è stampato sui suoi tasti, e lo provi nel campo sotto. Ce ne sono 116, dall’Albania al
+Scelga alla pagina «Tastiera» ciò che è stampato sui suoi tasti, e lo provi nel campo sotto. Ce ne sono 118, dall’Albania al
 Vietnam.
 
 - **Un secondo alfabeto**: le tastiere per greco, russo, arabo, hindi e altre hanno anche le lettere latine, e cominciano con

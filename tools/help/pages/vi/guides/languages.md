@@ -1,4 +1,4 @@
-<!-- Translated from English page 259e975d. -->
+<!-- Translated from English page 367526b4. -->
 
 # Ngôn ngữ và bàn phím
 
@@ -6,9 +6,9 @@ Màn hình nền bằng ngôn ngữ của bạn, và những chữ bạn cần.
 
 ## Ngôn ngữ của màn hình nền
 
-Trang “Ngôn ngữ” trong [cài đặt](../programs/settings.md) có 18 thứ tiếng: Anh, Ả Rập, Trung, Hà Lan, Pháp, Đức, Do Thái, Hindi, Ý, Nhật, Hàn, Ba
-Lan, Bồ Đào Nha, Nga, Tây Ban Nha, Thổ Nhĩ Kỳ, Ukraina và Việt. Ngày tháng, con số và thứ tự của các tên đều theo ngôn ngữ đó. Trong tiếng Ả Rập
-và tiếng Do Thái, cửa sổ bắt đầu từ bên phải.
+Trang “Ngôn ngữ” trong [cài đặt](../programs/settings.md) có 19 thứ tiếng: Anh, Ả Rập, Trung (giản thể và phồn thể), Hà Lan, Pháp, Đức, Do Thái,
+Hindi, Ý, Nhật, Hàn, Ba Lan, Bồ Đào Nha, Nga, Tây Ban Nha, Thổ Nhĩ Kỳ, Ukraina và Việt. Ngày tháng, con số và thứ tự của các tên đều theo ngôn
+ngữ đó. Trong tiếng Ả Rập và tiếng Do Thái, cửa sổ bắt đầu từ bên phải.
 
 Màn hình nền đổi ngay, còn chương trình thì đổi khi được mở lần sau. Trong cửa sổ dòng lệnh, `OMG_LANGUAGE=de files` mở một chương trình bằng tiếng
 Đức.
@@ -18,7 +18,7 @@ Các lệnh trong cửa sổ dòng lệnh nói tiếng Anh, và những trang vi
 
 ## Bàn phím
 
-Trên trang “Bàn phím”, chọn đúng những gì in trên các phím của bạn, rồi thử trong ô bên dưới. Có 116 bàn phím, từ Albania đến Việt Nam.
+Trên trang “Bàn phím”, chọn đúng những gì in trên các phím của bạn, rồi thử trong ô bên dưới. Có 118 bàn phím, từ Albania đến Việt Nam.
 
 - **Bảng chữ cái thứ hai**: bàn phím tiếng Hy Lạp, Nga, Ả Rập, Hindi và các tiếng khác cũng có chữ Latinh, và bắt đầu bằng chữ Latinh. `Logo+Space`
   chuyển giữa hai bảng, nhấp vào ký hiệu trên thanh cho biết bảng nào đang bật cũng vậy. Mật khẩu trên màn hình khóa cũng bắt đầu bằng chữ Latinh.

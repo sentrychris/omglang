@@ -33,7 +33,7 @@ bin/omg --build tools/apps/music/music.omg omg-music
 - **It goes on when the window is closed**, unless you say otherwise in the
   menu "Play", and the next window shows what is played. What was played last
   is there again the next time, held at the same place in the song.
-- **In 18 languages**. In Arabic and Hebrew all of the window is in the mirror,
+- **In 19 languages**. In Arabic and Hebrew all of the window is in the mirror,
   also the line of the song and the signs for the next and the one before,
   and the arrow keys go where they point.
 - **Keys**: Space plays and holds, Ctrl+Left and Ctrl+Right go to another

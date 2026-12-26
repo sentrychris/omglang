@@ -1,4 +1,4 @@
-<!-- Translated from English page 35c74f95. -->
+<!-- Translated from English page 18d5f27d. -->
 
 # Escrever em chinês, japonês, coreano e mais
 
@@ -22,7 +22,15 @@ Digite os sons em pinyin: `nihao`. O texto mais provável fica no topo de uma li
 - `Enter`: deixa as letras como estão
 - `Escape`: esquece-as
 
-As iniciais muitas vezes bastam: `nh`. Os caracteres são os simplificados.
+As iniciais muitas vezes bastam: `nh`. “Chinês (Pinyin)” dá os caracteres simplificados,
+“Chinês (Pinyin, tradicional)” os de Taiwan e Hong Kong.
+
+Em “Chinês (Zhuyin)” os sinais estão onde os teclados de Taiwan os têm. A tecla do tom
+encerra a sílaba: `Space`, `6`, `3`, `4` ou `7`.
+
+- `Down`: outras palavras para este lugar
+- `Left`, `Right`: para outro lugar do texto
+- `Enter`: escreve o texto
 
 ## Japonês
 

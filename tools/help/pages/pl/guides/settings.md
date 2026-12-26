@@ -1,4 +1,4 @@
-<!-- Translated from English page 744ff60f. -->
+<!-- Translated from English page aa11021e. -->
 
 # Ustawienia
 
@@ -13,7 +13,7 @@ hasło.
   [Wzrok, słuch i ręce](access.md).
 - **Zły język**: strona „Język”. Pulpit zmienia się od razu, program przy następnym uruchomieniu.
 - **Jasno albo ciemno** oraz kolor lub obraz tła: też „Wygląd”.
-- **Pojawiają się złe litery**: strona „Klawiatura” ma listę 116 klawiatur. Zobacz
+- **Pojawiają się złe litery**: strona „Klawiatura” ma listę 118 klawiatur. Zobacz
   [Języki i klawiatury](languages.md).
 - **Zegar myli się o godziny**: wybierz swoje miejsce na stronie „Data i godzina”. Gdy zły jest sam czas, w terminalu
   ustawia go `admin date -s "2026-12-25 18:30"`.

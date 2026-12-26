@@ -1,4 +1,4 @@
-<!-- Translated from English page 744ff60f. -->
+<!-- Translated from English page aa11021e. -->
 
 # Einstellungen
 
@@ -14,7 +14,7 @@ zum Computer, deshalb fragt das Programm dort nach Ihrem Passwort.
 - **Die falsche Sprache**: die Seite „Sprache“. Der Schreibtisch wechselt sofort, ein
   Programm beim nächsten Start.
 - **Hell oder dunkel** und eine Farbe oder ein Bild für den Hintergrund: auch „Aussehen“.
-- **Die falschen Buchstaben** erscheinen: Die Seite „Tastatur“ hat eine Liste von 116
+- **Die falschen Buchstaben** erscheinen: Die Seite „Tastatur“ hat eine Liste von 118
   Tastaturen. Siehe [Sprachen und Tastaturen](languages.md).
 - **Die Uhr geht um Stunden falsch**: Wählen Sie Ihren Ort auf der Seite „Datum und Uhrzeit“.
   Wenn die Zeit selbst falsch ist, stellt sie `admin date -s "2026-12-25 18:30"` im

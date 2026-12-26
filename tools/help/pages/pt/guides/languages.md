@@ -1,4 +1,4 @@
-<!-- Translated from English page 259e975d. -->
+<!-- Translated from English page 367526b4. -->
 
 # Idiomas e teclados
 
@@ -6,9 +6,10 @@ A área de trabalho no seu idioma, e as letras de que você precisa.
 
 ## O idioma da área de trabalho
 
-A página “Idioma” das [configurações](../programs/settings.md) tem 18: inglês, árabe, chinês, holandês, francês, alemão,
-hebraico, híndi, italiano, japonês, coreano, polonês, português, russo, espanhol, turco, ucraniano e vietnamita. Datas,
-números e a ordem dos nomes o seguem. Em árabe e hebraico as janelas começam à direita.
+A página “Idioma” das [configurações](../programs/settings.md) tem 19: inglês, árabe, chinês (simplificado e
+tradicional), holandês, francês, alemão, hebraico, híndi, italiano, japonês, coreano, polonês, português, russo,
+espanhol, turco, ucraniano e vietnamita. Datas, números e a ordem dos nomes o seguem. Em árabe e hebraico as janelas
+começam à direita.
 
 A área de trabalho muda na hora, e um programa quando é aberto de novo. No terminal, `OMG_LANGUAGE=de files` abre um só
 programa em alemão.
@@ -18,7 +19,7 @@ medida em que alguém as traduziu.
 
 ## O teclado
 
-Escolha na página “Teclado” o que está impresso nas suas teclas, e experimente no campo abaixo. São 116, da Albânia ao
+Escolha na página “Teclado” o que está impresso nas suas teclas, e experimente no campo abaixo. São 118, da Albânia ao
 Vietnã.
 
 - **Um segundo alfabeto**: teclados para grego, russo, árabe, híndi e outros têm também as letras latinas, e começam com

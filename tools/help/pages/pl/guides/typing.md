@@ -1,4 +1,4 @@
-<!-- Translated from English page 35c74f95. -->
+<!-- Translated from English page 18d5f27d. -->
 
 # Pisanie po chińsku, japońsku, koreańsku i nie tylko
 
@@ -22,7 +22,15 @@ Wpisuj brzmienie w pinyin: `nihao`. Najbardziej prawdopodobny tekst jest na gór
 - `Enter`: zostawia litery takie, jakie są
 - `Escape`: porzuca je
 
-Często wystarczą pierwsze litery: `nh`. Znaki są uproszczone.
+Często wystarczą pierwsze litery: `nh`. „Chiński (Pinyin)” daje znaki uproszczone, „Chiński
+(Pinyin, tradycyjny)” te z Tajwanu i Hongkongu.
+
+W układzie „Chiński (Zhuyin)” znaki są tam, gdzie mają je klawiatury z Tajwanu. Klawisz tonu
+kończy sylabę: `Space`, `6`, `3`, `4` lub `7`.
+
+- `Down`: inne słowa dla tego miejsca
+- `Left`, `Right`: w inne miejsce tekstu
+- `Enter`: wpisuje tekst
 
 ## Japoński
 

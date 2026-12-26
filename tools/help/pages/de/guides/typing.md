@@ -1,4 +1,4 @@
-<!-- Translated from English page 35c74f95. -->
+<!-- Translated from English page 18d5f27d. -->
 
 # Chinesisch, Japanisch, Koreanisch und anderes schreiben
 
@@ -24,7 +24,15 @@ Liste.
 - `Enter`: lässt die Buchstaben, wie sie sind
 - `Escape`: vergisst sie
 
-Oft genügen die Anfangsbuchstaben: `nh`. Die Zeichen sind die vereinfachten.
+Oft genügen die Anfangsbuchstaben: `nh`. „Chinesisch (Pinyin)“ gibt vereinfachte Zeichen,
+„Chinesisch (Pinyin, traditionell)“ die von Taiwan und Hongkong.
+
+Bei „Chinesisch (Zhuyin)“ liegen die Zeichen dort, wo Tastaturen aus Taiwan sie haben. Die
+Taste für den Ton beendet eine Silbe: `Space`, `6`, `3`, `4` oder `7`.
+
+- `Down`: andere Wörter für diese Stelle
+- `Left`, `Right`: an eine andere Stelle im Text
+- `Enter`: schreibt den Text
 
 ## Japanisch
 

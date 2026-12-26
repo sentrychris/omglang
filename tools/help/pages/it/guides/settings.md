@@ -1,4 +1,4 @@
-<!-- Translated from English page 744ff60f. -->
+<!-- Translated from English page aa11021e. -->
 
 # Impostazioni
 
@@ -13,7 +13,7 @@ il programma chiede la sua password.
   [Vedere, sentire e usare le mani](access.md).
 - **La lingua sbagliata**: la pagina «Lingua». La scrivania cambia subito, un programma al prossimo avvio.
 - **Chiaro o scuro**, e un colore o un’immagine per lo sfondo: sempre «Aspetto».
-- **Compaiono le lettere sbagliate**: la pagina «Tastiera» ha un elenco di 116 tastiere. Veda
+- **Compaiono le lettere sbagliate**: la pagina «Tastiera» ha un elenco di 118 tastiere. Veda
   [Lingue e tastiere](languages.md).
 - **L’orologio sbaglia di qualche ora**: scelga il suo luogo alla pagina «Data e ora». Se è sbagliata l’ora
   stessa, nel terminale la imposta `admin date -s "2026-12-25 18:30"`.
