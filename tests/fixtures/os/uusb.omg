@@ -1,0 +1,544 @@
+;;;omg
+# What a program can do with a USB device, with the one that usb_thing.omg calls "echo".
+# Raw mode, behind rawlib.omg. The same lines come out on Linux 6.8, in the same QEMU, when it
+# is started as "uusb short": QEMU 8.2 forgets the transfers behind one that was called off,
+# and Linux waits for them for ever.
+
+alloc O_RDWR           := 2
+alloc CLAIM            := 0x8004550F
+alloc RELEASE          := 0x80045510
+alloc SETTING          := 0x80085504
+alloc CONFIG           := 0x80045505
+alloc CLEAR            := 0x80045515
+alloc RESET            := 0x5514
+alloc SUBMIT           := 0x8038550A
+alloc DISCARD          := 0x550B
+alloc REAP             := 0x4008550C
+alloc REAP_NOW         := 0x4008550D
+alloc DRIVER           := 0x41045508
+alloc TO_DEVICE        := 0x40
+alloc FROM_DEVICE      := 0xC0
+alloc BIG              := 1 << 20
+alloc URB              := 56
+
+alloc fd               := 0
+alloc arg              := 0             # a page for the records of calls
+alloc urbs             := 0             # 32 of them
+alloc data             := 0             # 2 MiB for what goes out,
+alloc back             := 0             # and for what comes in
+alloc path             := 0
+alloc short            := 0
+alloc gone             := 0             # the device was pulled out
+
+proc call(request, at) { return ioctl(fd, request, at) }
+
+# With a number, or two.
+proc ask(request, a, b) {
+    __poke32(arg, a)
+    __poke32(arg + 4, b)
+    return call(request, arg)
+}
+
+# A control transfer. Its data is at `at`.
+proc control(to, request, value, index, len, at, ms) {
+    __poke8(arg, to)
+    __poke8(arg + 1, request)
+    __poke16(arg + 2, value)
+    __poke16(arg + 4, index)
+    __poke16(arg + 6, len)
+    __poke32(arg + 8, ms)
+    __poke64(arg + 16, at)
+    return call(0xC0185500, arg)
+}
+
+proc bulk(address, len, at, ms) {
+    __poke32(arg, address)
+    __poke32(arg + 4, len)
+    __poke32(arg + 8, ms)
+    __poke64(arg + 16, at)
+    return call(0xC0185502, arg)
+}
+
+proc submit(i, type, address, flags, at, len) {
+    alloc u := urbs + i * URB
+    __memset(u, 0, URB)
+    __poke8(u, type)
+    __poke8(u + 1, address)
+    __poke32(u + 4, 99)
+    __poke32(u + 8, flags)
+    __poke64(u + 16, at)
+    __poke32(u + 24, len)
+    __poke32(u + 28, 99)
+    return call(SUBMIT, u)
+}
+
+proc int32(at) { return (__peek32(at) << 32) >> 32 }
+
+# Take one that is over, and say which, how it ended and how much it moved.
+proc reap(name, request) {
+    __poke64(arg, 0)
+    alloc r := call(request, arg)
+    say(name)
+    if r < 0 {
+        say(" = ")
+        say_dec(r)
+    } else {
+        alloc u := __peek64(arg)
+        say(": transfer ")
+        if gone == 0 { say_dec((u - urbs) // URB) }     # then they may be over in any order
+        say(", status ")
+        say_dec(int32(u + 4))
+        say(", ")
+        say_dec(int32(u + 28))
+        say(" bytes")
+    }
+    say_end()
+    return r
+}
+
+proc number(i) { return (i * 7 + (i >> 8) * 3 + (i >> 16)) & 255 }
+
+proc fill() {
+    alloc i := 0
+    loop i < 2 * BIG {
+        __poke8(data + i, number(i))
+        i += 1
+    }
+    return 0
+}
+
+# How many bytes from the start on are as they should be.
+proc right(at, start, n) {
+    alloc i := 0
+    loop i < n and __peek8(at + i) == number(start + i) { i += 1 }
+    return i
+}
+
+proc pattern(at, n) {
+    alloc i := 0
+    loop i < n and __peek8(at + i) == ((i ^ (i >> 8)) & 255) { i += 1 }
+    return i
+}
+
+proc wait_ms(ms) {
+    __poke64(arg + 64, ms // 1000)
+    __poke64(arg + 72, ms % 1000 * 1000000)
+    return __syscall(35, arg + 64, 0, 0, 0, 0, 0)
+}
+
+# What poll says at once, or after `ms`.
+proc ready(ms) {
+    __poke32(arg + 128, fd)
+    __poke32(arg + 132, 5)
+    __syscall(7, arg + 128, 1, ms, 0, 0, 0)
+    return __peek16(arg + 134)
+}
+
+proc digits(at, n) {
+    __poke8(at, 48 + n // 100)
+    __poke8(at + 1, 48 + n // 10 % 10)
+    __poke8(at + 2, 48 + n % 10)
+    return 0
+}
+
+# Look for the device. On Linux the number of the bus is another one.
+proc find(flags) {
+    alloc bus := 1
+    loop bus < 5 {
+        alloc n := 1
+        loop n < 128 {
+            alloc from := text("/dev/bus/usb/001/001")
+            alloc i := 0
+            loop i < 21 {
+                __poke8(path + i, __peek8(from + i))
+                i += 1
+            }
+            digits(path + 13, bus)
+            digits(path + 17, n)
+            alloc f := __syscall(2, path, flags, 0, 0, 0, 0)
+            if f >= 0 {
+                __syscall(0, f, arg, 18, 0, 0, 0)
+                if __peek32(arg + 8) == 0x00011209 {
+                    __syscall(8, f, 0, 0, 0, 0, 0)
+                    return f
+                }
+                __syscall(3, f, 0, 0, 0, 0, 0)
+            }
+            n += 1
+        }
+        bus += 1
+    }
+    return -1
+}
+
+proc say_text(name, at) {
+    say(name)
+    say(" = ")
+    loop __peek8(at) != 0 {
+        say_c(__peek8(at))
+        at += 1
+    }
+    say_end()
+    return 0
+}
+
+proc about_it() {
+    alloc n := got("read", __syscall(0, fd, back, 4096, 0, 0, 0))
+    alloc sum := 0
+    alloc i := 0
+    loop i < n {
+        sum := (sum * 31 + __peek8(back + i)) & 0xFFFFFF
+        i += 1
+    }
+    got("sum of it", sum)
+    got("read at the end", __syscall(0, fd, back, 4096, 0, 0, 0))
+    got("lseek", __syscall(8, fd, 9, 0, 0, 0, 0))
+    got("read there", __syscall(0, fd, back, 9, 0, 0, 0))
+    got("write", __syscall(1, fd, back, 9, 0, 0, 0))
+    __syscall(5, fd, arg, 0, 0, 0, 0)
+    got("kind of file", __peek32(arg + 24) & 0xF000)
+    got("driver", __lsr(__peek64(arg + 40), 8) & 0xFFF)
+    call(0x8004551A, arg)
+    got("can", __peek32(arg) & 0x5D)
+    got("speed", call(0x551F, 0))
+    call(0x40085511, arg)
+    got("slow", __peek8(arg + 4))
+    got("place", call(0x80185520, arg))
+    got("size of that", __peek32(arg))
+    got("ports", __peek8(arg + 16))
+    got("something else", call(0x5599, 0))
+    alloc before := fd
+    fd := find(0)
+    got("only for reading", ask(CLAIM, 0, 0))
+    __syscall(3, fd, 0, 0, 0, 0, 0)
+    fd := before
+    return 0
+}
+
+proc interfaces() {
+    got("claim 0", ask(CLAIM, 0, 0))
+    got("claim it again", ask(CLAIM, 0, 0))
+    got("claim 9", ask(CLAIM, 9, 0))
+    got("claim 70", ask(CLAIM, 70, 0))
+    __poke32(arg, 0)
+    got("driver of 0", call(DRIVER, arg))
+    say_text("it is", arg + 4)
+    __poke32(arg, 1)
+    got("driver of 1", call(DRIVER, arg))
+    alloc before := fd
+    fd := find(O_RDWR)
+    got("claim 0 with another file", ask(CLAIM, 0, 0))
+    got("claim 1 with it", ask(CLAIM, 1, 0))
+    got("release 0 with it", ask(RELEASE, 0, 0))
+    alloc other := fd
+    fd := before
+    got("claim 1", ask(CLAIM, 1, 0))
+    __syscall(3, other, 0, 0, 0, 0, 0)
+    got("claim 1 when that is closed", ask(CLAIM, 1, 0))
+    got("release 1", ask(RELEASE, 1, 0))
+    got("release it again", ask(RELEASE, 1, 0))
+    return 0
+}
+
+proc controls() {
+    got("keep a value", control(TO_DEVICE, 1, 0x1234, 0, 0, 0, 1000))
+    got("ask for it", control(FROM_DEVICE, 2, 0, 0x55, 4, back, 1000))
+    got("it is", __peek32(back))
+    got("ask for more than there is", control(FROM_DEVICE, 2, 0, 0, 64, back, 1000))
+    got("a request that is refused", control(FROM_DEVICE, 3, 0, 0, 4, back, 1000))
+    got("the next one", control(FROM_DEVICE, 2, 0, 0, 4, back, 1000))
+    got("half of it", control(FROM_DEVICE, 4, 0, 0, 100, back, 1000))
+    got("4096 bytes to it", control(TO_DEVICE, 5, 0, 0, 4096, data, 1000))
+    got("and back", control(FROM_DEVICE, 6, 0, 0, 4096, back, 1000))
+    got("right", right(back, 0, 4096))
+    got("4097 bytes", control(TO_DEVICE, 5, 0, 0, 4097, data, 1000))
+    got("bad memory", control(FROM_DEVICE, 2, 0, 0, 4, 4096, 1000))
+    got("bad memory to it", control(TO_DEVICE, 5, 0, 0, 4, 4096, 1000))
+    got("no answer", control(FROM_DEVICE, 7, 0, 0, 4, back, 200))
+    got("the next one", control(FROM_DEVICE, 2, 0, 0, 4, back, 1000))
+    got("its descriptor", control(0x80, 6, 0x0100, 0, 18, back, 1000))
+    got("for interface 7", control(0x81, 6, 0x2200, 7, 18, back, 1000))
+    got("for endpoint 9", control(0x82, 0, 0, 9, 2, back, 1000))
+    got("for endpoint 1", control(0x82, 0, 0, 1, 2, back, 1000))
+    return 0
+}
+
+proc bulks() {
+    got("1000 bytes to it", bulk(1, 1000, data, 1000))
+    got("and back", bulk(0x81, 2000, back, 1000))
+    got("right", right(back, 0, 1000))
+    got("512 to it", bulk(1, 512, data + 5, 1000))
+    got("and back", bulk(0x81, 512, back, 1000))
+    got("right", right(back, 5, 512))
+    got("1200 to it", bulk(1, 1200, data, 1000))
+    got("1024 back", bulk(0x81, 1024, back, 1000))
+    got("the rest", bulk(0x81, 1024, back + 1024, 1000))
+    got("right", right(back, 0, 1200))
+    got("nothing to it", bulk(1, 0, 0, 1000))
+    got("and back", bulk(0x81, 512, back, 1000))
+    got("300,000 to it", bulk(1, 300000, data, 5000))
+    got("and back", bulk(0x81, 400000, back, 5000))
+    got("right", right(back, 0, 300000))
+    got("nothing there", bulk(0x81, 100, back, 200))
+    got("10 to it", bulk(1, 10, data, 1000))
+    got("and back", bulk(0x81, 100, back, 1000))
+    got("bad memory", bulk(1, 10, 4096, 1000))
+    got("endpoint 5", bulk(5, 10, data, 1000))
+    got("endpoint 0x91", bulk(0x91, 10, data, 1000))
+    got("endpoint 0x82 is silent", bulk(0x82, 64, back, 200))
+    got("to endpoint 2", bulk(2, 20, data, 1000))
+    got("what it was told", control(FROM_DEVICE, 12, 0, 0, 64, back, 1000))
+    got("right", right(back, 0, 20))
+    return 0
+}
+
+# Transfers that are called off, in the middle and at the start of the line.
+proc called_off() {
+    submit(0, 3, 0x81, 0, back, 1000)
+    submit(1, 3, 0x81, 0, back + 4096, 1000)
+    submit(2, 3, 0x81, 0, back + 8192, 1000)
+    submit(3, 3, 0x81, 0, back + 12288, 1000)
+    got("call off the second", call(DISCARD, urbs + URB))
+    reap("over", REAP_NOW)
+    got("call it off again", call(DISCARD, urbs + URB))
+    got("100 to it", bulk(1, 100, data, 1000))
+    reap("over", REAP)
+    got("call off the third", call(DISCARD, urbs + 2 * URB))
+    reap("over", REAP_NOW)
+    got("200 to it", bulk(1, 200, data + 50, 1000))
+    reap("over", REAP)
+    got("right", right(back + 12288, 50, 200))
+    reap("no more", REAP_NOW)
+    return 0
+}
+
+proc transfers() {
+    got("nothing is over", call(REAP_NOW, arg))
+    got("poll", ready(0))
+    alloc i := 0
+    loop i < 4 {
+        got("submit", submit(i, 3, 0x81, 0, back + i * 4096, 3000))
+        i += 1
+    }
+    got("poll", ready(100))
+    loop i < 8 {
+        got("submit", submit(i, 3, 1, 0, data + i * 1000, 500 * (i - 3)))
+        wait_ms(100)                            # so that they are over in this order
+        i += 1
+    }
+    got("poll", ready(1000))
+    i := 0
+    loop i < 8 {
+        reap("over", REAP)
+        i += 1
+    }
+    got("poll", ready(0))
+    i := 0
+    loop i < 4 {
+        got("right", right(back + i * 4096, (i + 4) * 1000, 500 * (i + 1)))
+        i += 1
+    }
+    got("a large one", submit(0, 3, 1, 0, data, BIG))
+    reap("over", REAP)
+    got("and back", submit(1, 3, 0x81, 0, back, BIG))
+    reap("over", REAP)
+    got("right", right(back, 0, BIG))
+
+    if short == 0 { called_off() }
+
+    submit(0, 3, 0x81, 1, back, 1000)
+    bulk(1, 100, data, 1000)
+    reap("less than it has to be", REAP)
+
+    # Control transfers, with the request in front of the data.
+    __memset(back, 0, 16)
+    __poke8(back, FROM_DEVICE)
+    __poke8(back + 1, 2)
+    __poke16(back + 6, 4)
+    got("control", submit(0, 2, 0, 0, back, 12))
+    reap("over", REAP)
+    got("it is", __peek32(back + 8))
+    __poke8(back + 1, 3)
+    got("refused", submit(1, 2, 0, 0, back, 12))
+    reap("over", REAP)
+    got("too short", submit(1, 2, 0, 0, back, 10))
+
+    got("interrupt", submit(2, 1, 0x82, 0, back, 64))
+    wait_ms(100)
+    got("say something", control(TO_DEVICE, 11, 0, 0, 0, 0, 1000))
+    reap("over", REAP)
+    got("it is", __peek32(back))
+    got("interrupt on another endpoint", submit(2, 1, 0x81, 0, back, 64))
+    got("type 9", submit(2, 9, 0x81, 0, back, 64))
+    got("flags", submit(2, 3, 0x81, 0x1000, back, 64))
+    got("no memory", submit(2, 3, 0x81, 0, 0, 64))
+    got("bad memory", submit(2, 3, 1, 0, 4096, 64))
+    submit(3, 3, 0x81, 0, 4096, 64)
+    bulk(1, 64, data, 1000)
+    got("bad memory in the end", call(REAP, arg))
+    return 0
+}
+
+proc stops() {
+    got("endpoint 0x81 stops", control(TO_DEVICE, 8, 0, 0, 0, 0, 1000))
+    got("read it", bulk(0x81, 100, back, 1000))
+    submit(0, 3, 0x81, 0, back, 100)
+    submit(1, 3, 0x81, 0, back, 100)
+    reap("over", REAP)
+    reap("over", REAP)
+    got("clear it", ask(CLEAR, 0x81, 0))
+    got("30 to it", bulk(1, 30, data, 1000))
+    got("read it", bulk(0x81, 100, back, 1000))
+    got("clear another one", ask(CLEAR, 0x85, 0))
+    return 0
+}
+
+proc settings() {
+    submit(0, 3, 0x81, 0, back, 100)
+    got("setting 1", ask(SETTING, 0, 1))
+    reap("over", REAP_NOW)
+    got("endpoint 0x81", bulk(0x81, 100, back, 200))
+    got("64 KiB on endpoint 0x83", control(TO_DEVICE, 9, 256, 0, 0, 0, 1000))
+    got("read it", bulk(0x83, 65536, back, 1000))
+    got("right", pattern(back, 65536))
+    got("setting 7", ask(SETTING, 0, 7))
+    got("10 KiB", control(TO_DEVICE, 9, 40, 0, 0, 0, 1000))
+    got("read it", bulk(0x83, 65536, back, 1000))
+    got("reset", call(RESET, 0))
+    got("a value from before", control(FROM_DEVICE, 2, 0, 0, 4, back, 1000))
+    got("endpoint 0x83", bulk(0x83, 65536, back, 200))
+    got("setting 1", ask(SETTING, 0, 1))
+    got("10 KiB", control(TO_DEVICE, 9, 40, 0, 0, 0, 1000))
+    got("read it", bulk(0x83, 65536, back, 1000))
+    got("right", pattern(back, 10240))
+    got("release 0", ask(RELEASE, 0, 0))
+    got("claim 0", ask(CLAIM, 0, 0))
+    got("20 to it", bulk(1, 20, data, 1000))
+    got("and back", bulk(0x81, 100, back, 1000))
+    got("configuration 2", ask(CONFIG, 2, 0))
+    ask(RELEASE, 0, 0)
+    ask(RELEASE, 1, 0)
+    got("configuration 2", ask(CONFIG, 2, 0))
+    got("endpoint 1", bulk(1, 20, data, 1000))
+    got("claim 1", ask(CLAIM, 1, 0))
+    got("configuration 5", ask(CONFIG, 5, 0))
+    got("configuration 1", ask(CONFIG, 1, 0))
+    got("claim 0", ask(CLAIM, 0, 0))
+    got("20 to it", bulk(1, 20, data, 1000))
+    got("and back", bulk(0x81, 100, back, 1000))
+    return 0
+}
+
+# Another program that has the device, and ends in the middle.
+proc ends() {
+    ask(RELEASE, 0, 0)
+    alloc child := new_child()
+    if child == 0 {
+        __syscall(3, fd, 0, 0, 0, 0, 0)
+        fd := find(O_RDWR)
+        got("child: claim 0", ask(CLAIM, 0, 0))
+        got("child: setting 1", ask(SETTING, 0, 1))
+        submit(0, 3, 0x83, 0, back, 100000)
+        submit(1, 3, 0x83, 0, back, 100000)
+        quit(0)
+    }
+    __syscall(61, child, 0, 0, 0, 0, 0)
+    got("claim 0 after that", ask(CLAIM, 0, 0))
+    got("40 to it", bulk(1, 40, data, 1000))
+    got("and back", bulk(0x81, 100, back, 1000))
+    got("right", right(back, 0, 40))
+    return 0
+}
+
+# A program asks for a signal when a transfer is over, and is another user's by then.
+proc somebody_else(user) {
+    ask(RELEASE, 0, 0)
+    alloc child := new_child()
+    if child == 0 {
+        __syscall(3, fd, 0, 0, 0, 0, 0)
+        fd := find(O_RDWR)
+        __poke64(arg, 1 << 9)
+        __syscall(14, 0, arg, 0, 8, 0, 0)
+        alloc signals := __syscall(289, -1, arg, 8, NONBLOCK, 0, 0)
+        ask(CLAIM, 0, 0)
+        __memset(urbs, 0, URB)
+        __poke8(urbs, 3)
+        __poke8(urbs + 1, 0x81)
+        __poke64(urbs + 16, back)
+        __poke32(urbs + 24, 100)
+        __poke32(urbs + 44, 10)
+        got("child: a signal when it is over", call(SUBMIT, urbs))
+        if user != 0 { got("child: it is another user's", __syscall(117, user, user, user, 0, 0, 0)) }
+        got("child: call it off", call(DISCARD, urbs))
+        reap("child: over", REAP)
+        got("child: signal", __syscall(0, signals, back, 128, 0, 0, 0))
+        quit(0)
+    }
+    __syscall(61, child, 0, 0, 0, 0, 0)
+    return got("claim 0 after that", ask(CLAIM, 0, 0))
+}
+
+proc pulled_out() {
+    __poke64(arg, 1 << 9)                       # signal 10, and a file that has it
+    __syscall(14, 0, arg, 0, 8, 0, 0)
+    alloc signals := __syscall(289, -1, arg, 8, NONBLOCK, 0, 0)
+    __poke64(arg, 10)
+    __poke64(arg + 8, 0)
+    got("a signal when it is gone", call(0x8010550E, arg))
+    submit(0, 3, 0x81, 0, back, 100)
+    submit(1, 3, 0x81, 0, back, 100)
+    got("pull it out", control(TO_DEVICE, 10, 200, 0, 0, 0, 1000))
+    gone := 1
+    reap("over", REAP)
+    wait_ms(500)
+    got("poll", ready(0) & 0x1F)
+    reap("over", REAP)
+    got("poll", ready(0) & 0x1F)
+    reap("no more", REAP)
+    got("claim 0", ask(CLAIM, 0, 0))
+    got("control", control(FROM_DEVICE, 2, 0, 0, 4, back, 1000))
+    got("read", __syscall(0, fd, back, 18, 0, 0, 0))
+    got("signal", __syscall(0, signals, back, 128, 0, 0, 0))
+    got("open it", find(O_RDWR))
+    return 0
+}
+
+proc main(stack) {
+    raw_start()
+    short := __peek64(stack) > 1
+    alloc room := __syscall(9, 0, 8 << 20, 3, 0x22, -1, 0)
+    arg := room
+    urbs := arg + 8192
+    path := urbs + 8192
+    data := room + (1 << 20)
+    back := data + 2 * BIG
+    fill()
+    say("uusb: ready")
+    say_end()
+    fd := -1
+    alloc tries := 0
+    loop fd < 0 and tries < 300 {
+        wait_ms(100)
+        fd := find(O_RDWR)
+        tries += 1
+    }
+    if fd < 0 {
+        say("there is no device")
+        say_end()
+        quit(1)
+    }
+    about_it()
+    interfaces()
+    controls()
+    bulks()
+    transfers()
+    stops()
+    settings()
+    ends()
+    somebody_else(0)
+    somebody_else(1000)
+    pulled_out()
+    say("uusb: over")
+    say_end()
+    return quit(0)
+}

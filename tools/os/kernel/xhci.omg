@@ -137,7 +137,9 @@ alloc HC_FAILS         := 224           # how often it stopped working lately
 alloc HC_FAILED_AT     := 232           # and when it last did
 alloc HC_ENT           := 240           # its row in the table of PCI devices
 alloc HC_MSI           := 248           # the row for msi_wait, or 0
-alloc HC_SIZE          := 256
+alloc HC_LAST_NUMBER   := 256           # which its last new device got
+alloc HC_HUB           := 264           # the controller itself as a hub, for programs (usb_tree.omg)
+alloc HC_SIZE          := 272
 
 alloc XH_RING          := 256           # entries in one page
 alloc XH_LIMIT_US      := 5_000_000
@@ -179,20 +181,24 @@ proc ring_reset(r, trbs, size, linked) {
 # Put a record into a ring. The cycle bit comes last: with it, it is the
 # controller's. Returns where the record is.
 proc trb_put(r, param, status, control) {
-    alloc at := __peek64(r + XR_AT)
-    alloc cycle := __peek64(r + XR_CYCLE)
-    alloc trb := __peek64(r + XR_TRBS) + at * 16
+    alloc trb := __peek64(r + XR_TRBS) + __peek64(r + XR_AT) * 16
     __poke64(trb, param)
     __poke32(trb + 8, status)
-    __poke32(trb + 12, control | cycle)
-    at += 1
+    __poke32(trb + 12, control | __peek64(r + XR_CYCLE))
+    ring_step(r)
+    return trb
+}
+
+# Go on to the next place.
+proc ring_step(r) {
+    alloc at := __peek64(r + XR_AT) + 1
     if at == __peek64(r + XR_SIZE) - 1 {
+        alloc cycle := __peek64(r + XR_CYCLE)
         __poke32(__peek64(r + XR_TRBS) + at * 16 + 12, (TRB_LINK << 10) | TRB_TOGGLE | cycle)
         at := 0
         __poke64(r + XR_CYCLE, cycle ^ 1)
     }
-    __poke64(r + XR_AT, at)
-    return trb
+    return __poke64(r + XR_AT, at)
 }
 
 # Where the next record goes, with the cycle bit it will have, as the
@@ -330,23 +336,29 @@ proc xhci_port_set(hc, n, bits) {
     return 0
 }
 
-# Bring the device at a port to its first state. Returns whether the port is
-# ready for it.
-proc xhci_port_reset(hc, n) {
+# Bring the device at a port to its first state. `again`: it has been in use, and does not
+# get there by itself. Returns whether the port is ready for it.
+proc xhci_port_reset(hc, n, again) {
     alloc reg := xhci_port(hc, n)
     alloc usb3 := __lsr(__peek64(__peek64(hc + HC_PORT_INFO) + n * 8), 8) >= 3
-    if usb3 != 0 {
+    alloc how := PORT_RESET
+    if usb3 != 0 and again == 0 {
         # These ports get ready by themselves.
         if poll_reg32(reg, PORT_ENABLED, PORT_ENABLED, 200_000) != 0 {
             return 1
         }
-        xhci_port_set(hc, n, PORT_WARM_RESET)
-    } else {
-        xhci_port_set(hc, n, PORT_RESET)
+        how := PORT_WARM_RESET
     }
-    poll_reg32(reg, PORT_RESET_DONE, PORT_RESET_DONE, 800_000)
-    xhci_port_set(hc, n, PORT_CHANGES & ~PORT_CONN_CHANGE)
-    return (__peek32(reg) & (PORT_ENABLED | PORT_CONNECTED)) == (PORT_ENABLED | PORT_CONNECTED)
+    loop 1 {
+        xhci_port_set(hc, n, how | PORT_RESET_DONE)
+        poll_reg32(reg, PORT_RESET_DONE, PORT_RESET_DONE, 800_000)
+        xhci_port_set(hc, n, PORT_CHANGES & ~PORT_CONN_CHANGE)
+        if (__peek32(reg) & (PORT_ENABLED | PORT_CONNECTED)) == (PORT_ENABLED | PORT_CONNECTED) { return 1 }
+        # What the usual one does not bring back, the stronger one may.
+        if usb3 == 0 or how == PORT_WARM_RESET { return 0 }
+        how := PORT_WARM_RESET
+    }
+    return 0
 }
 
 # === Starting a Controller ==================================================
@@ -575,6 +587,7 @@ proc xhci_add(ent) {
     __poke64(hc + HC_NEXT, xhci_first)
     xhci_first := hc
     xhci_count += 1
+    __poke64(hc + HC_HUB, ut_hub(hc, ent))
     return 1
 }
 
