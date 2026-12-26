@@ -88,11 +88,17 @@ disasm is usually the first place to look.
 
 ### Looking at a machine-code executable
 
+Every executable for Linux has the names of its procs in it: `gdb -p`
+shows who called whom in a program that hangs, `perf report` where the time
+goes, and `nm foo` lists them. Your procs are `omg:add` there, those of the
+runtime `rt_add`. That is about 90 KB for `omg` itself, with its 2,300 procs;
+`strip foo` takes it away again.
+
 `omg --build --debug` (or `-g`) puts debug information into an
-executable for Linux, on x86-64 or ARM, and for Windows: the names of the
-procs, which code belongs to which line, where the variables are, and how to find the way
-back from any instruction. The code is the same as without, and nothing of
-it is loaded when the program runs; the file is larger by about half
+executable for Linux, on x86-64 or ARM, and for Windows: which code belongs
+to which line, where the variables are, how to find the way back from any
+instruction, and for Windows the names of the procs too. The code is the same as without, and nothing of
+it is loaded when the program runs; the file is larger by about a third
 for a small program.
 
 ```sh
