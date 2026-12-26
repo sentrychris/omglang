@@ -399,7 +399,9 @@ ADVANCE + `omggb` GBA CLI/auto-detect). What passes of the free test ROMs
 is in `tools/gb/ACCURACY.md`; `tests/gb/test_roms.py` runs those for the
 Game Boy (they are not in the repository), and `tests/gb/run_rom.omg` plays
 any ROM without a window and writes its pictures and sound. A change to a
-core must not lose any of them. Docs: `tools/gb/README.md`.
+core must not lose any of them. `tests/gb/broken.omg SEED ROUNDS [ROM...]`
+damages ROMs, saves and saved states and must find no error. Docs:
+`tools/gb/README.md`.
 
 ## Bare-metal 64-bit x86-64 operating system: `tools/os/`
 
