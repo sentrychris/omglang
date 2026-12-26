@@ -63,6 +63,21 @@ elif command -v readelf >/dev/null 2>&1; then
     assert_contains "and so are those of the runtime" "FUNC    LOCAL  DEFAULT    1 rt_add" "$(cat "$DEBUG_W/program.txt")"
     assert_contains "an interrupt in a kernel has a way back as well" "DW_CFA_def_cfa_expression (DW_OP_breg7 (rsp): 0; DW_OP_deref; DW_OP_plus_uconst: 136)" \
         "$(readelf --debug-dump=frames "$DEBUG_W/kernel.elf" 2>&1)"
+    # Without --debug the names are there and nothing else. What strip leaves
+    # still runs, also a program that the dynamic linker starts.
+    printf 'alloc libc := ffi_open("libc.so.6")\nemit ffi_call(ffi_sym(libc, "abs"), "i32:i32", [-5])\nffi_close(libc)\n' >"$DEBUG_W/linked.omg"
+    "$OMG_NATIVE" --build "$DEBUG_W/linked.omg" "$DEBUG_W/linked" >/dev/null 2>&1
+    for name in plain linked; do
+        readelf -aW "$DEBUG_W/$name" >"$DEBUG_W/$name.txt" 2>"$DEBUG_W/$name.err"
+        assert_eq "readelf understands every section of $name" "0 0" "$? $(grep -ciE '^readelf: |<corrupt' "$DEBUG_W/$name.err")"
+        assert_eq "strip takes the names of $name away" "0 0" \
+            "$(strip -o "$DEBUG_W/$name.bare" "$DEBUG_W/$name" 2>&1; echo $?) $(readelf -sW "$DEBUG_W/$name.bare" 2>&1 | grep -c rt_add)"
+        assert_eq "and it runs as before" "$("$DEBUG_W/$name")" "$("$DEBUG_W/$name.bare")"
+    done
+    assert_contains "procs have names without --debug too" "FUNC    LOCAL  DEFAULT    1 omg:Dog.speak" "$(cat "$DEBUG_W/plain.txt")"
+    assert_eq "and nothing else of it is there" 0 "$(grep -c '\.debug_' "$DEBUG_W/plain.txt")"
+    assert_eq "what the linker needs is in sections" ".interp .dynstr .dynsym .hash .rela.dyn .dynamic" \
+        "$(grep -oE '^ +\[ *[0-9]+\] \.[a-z.]+' "$DEBUG_W/linked.txt" | awk '{ print $NF }' | grep -E 'interp|dyn|hash' | tr '\n' ' ' | sed 's/ $//')"
 else
     echo "  (readelf is not installed: its part is skipped)"
 fi
