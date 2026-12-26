@@ -1,4 +1,4 @@
-<!-- Translated from English page 204f2ce8. -->
+<!-- Translated from English page 037999ab. -->
 
 # Pliki i foldery
 
@@ -28,6 +28,19 @@ Pendrive’y i karty pamięci mają FAT32 lub exFAT, które system czyta i zapis
 pyta o jego hasło.
 
 [Pendrive’y](../programs/sticks.md) to program, który wymazuje pendrive i go szyfruje.
+
+## Aparaty i telefony
+
+Podłącz urządzenie kablem USB i wybierz "Pokaż te pliki" w wiadomości, która się pojawi, albo jego
+nazwę po lewej stronie w Plikach. Telefon musi być odblokowany i pyta, do czego służy kabel: wybierz
+przesyłanie plików, jakkolwiek nazywa to Twój telefon. Zdjęcia kopiuje się stamtąd do własnego
+folderu tak jak wszystkie inne pliki.
+
+Zdjęcia większości aparatów i telefonów są w folderze `DCIM`. Telefony przyjmują też pliki,
+większość aparatów nie. Jeśli coś zostało skopiowane na telefon, wybierz "Wysuń" w menu jego nazwy
+przed odłączeniem.
+
+Na tych urządzeniach nie ma kosza: program pyta, zanim coś tam usunie na zawsze.
 
 ## Kopie zapasowe
 

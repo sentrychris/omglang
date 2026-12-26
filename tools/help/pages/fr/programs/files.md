@@ -1,4 +1,4 @@
-<!-- Translated from English page 799f1e04. -->
+<!-- Translated from English page 16745eee. -->
 
 # Fichiers
 
@@ -15,6 +15,9 @@ tous à la fois : maintenez `Ctrl` ou `Shift` pendant que vous cliquez.
 - **Rien n’est perdu**: ce qui est remplacé ou jeté va à la corbeille, et `Ctrl+Z` annule
   les cinquante dernières actions. Seuls « Supprimer définitivement » et « Vider la
   corbeille » ne peuvent pas être annulés, et les deux posent d’abord la question.
+- **Les appareils photo et les téléphones** sont à gauche tant qu’ils sont branchés. Un clic
+  montre leurs fichiers. Déverrouillez d’abord le téléphone, et choisissez-y que le câble
+  sert à transférer des fichiers.
 - **Les archives** s’extraient avec deux clics. « Compresser » en crée une.
 
 ## Touches

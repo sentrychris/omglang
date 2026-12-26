@@ -1,4 +1,4 @@
-<!-- Translated from English page 204f2ce8. -->
+<!-- Translated from English page 037999ab. -->
 
 # Tệp và thư mục
 
@@ -27,6 +27,19 @@ Linux (ext4, btrfs) thì chỉ đọc được. Nếu thẻ nhớ đã mã hóa,
 nó.
 
 Chương trình [USB](../programs/sticks.md) xóa thẻ nhớ và mã hóa nó.
+
+## Máy ảnh và điện thoại
+
+Cắm thiết bị bằng cáp USB, rồi chọn "Hiện các tệp trong đó" trong thông báo hiện ra, hoặc tên của nó ở
+bên trái trong chương trình Tệp. Điện thoại phải được mở khóa, và nó hỏi cáp dùng để làm gì: hãy chọn
+truyền tệp, dù điện thoại của bạn gọi việc đó là gì. Sao chép ảnh từ đó vào thư mục của bạn như mọi tệp
+khác.
+
+Ảnh của hầu hết máy ảnh và điện thoại nằm trong thư mục `DCIM`. Điện thoại cũng nhận tệp, còn hầu hết máy
+ảnh thì không. Nếu bạn đã sao chép gì đó vào điện thoại, hãy chọn "Tháo ra" trong trình đơn ở tên của nó
+trước khi rút.
+
+Trên các thiết bị này không có thùng rác: chương trình hỏi trước khi xóa hẳn thứ gì ở đó.
 
 ## Sao lưu
 

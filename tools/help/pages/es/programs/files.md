@@ -1,4 +1,4 @@
-<!-- Translated from English page 799f1e04. -->
+<!-- Translated from English page 16745eee. -->
 
 # Archivos
 
@@ -14,6 +14,9 @@ mantenga `Ctrl` o `Shift` mientras hace clic.
 - **Nada se pierde**: lo que se reemplaza o se tira va a la papelera, y `Ctrl+Z` deshace las
   últimas cincuenta cosas. Solo «Eliminar para siempre» y «Vaciar la papelera» no se pueden
   deshacer, y los dos preguntan antes.
+- **Las cámaras y los teléfonos** están a la izquierda mientras están conectados. Un clic
+  muestra sus archivos. Desbloquee antes el teléfono y elija en él que el cable es para
+  transferir archivos.
 - **Los archivos comprimidos** se extraen con dos clics. «Comprimir» crea uno.
 
 ## Teclas

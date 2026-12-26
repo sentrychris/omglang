@@ -1,4 +1,4 @@
-<!-- Translated from English page 799f1e04. -->
+<!-- Translated from English page 16745eee. -->
 
 # Arquivos
 
@@ -14,6 +14,9 @@ segure `Ctrl` ou `Shift` enquanto clica.
 - **Nada se perde**: o que é substituído ou jogado fora vai para a lixeira, e `Ctrl+Z`
   desfaz as últimas cinquenta coisas. Só “Excluir para sempre” e “Esvaziar a lixeira” não
   podem ser desfeitos, e os dois perguntam antes.
+- **Câmeras e telefones** ficam à esquerda enquanto estão conectados. Um clique mostra os
+  arquivos deles. Antes, desbloqueie o telefone e escolha nele que o cabo serve para
+  transferir arquivos.
 - **Arquivos compactados** são extraídos com dois cliques. “Compactar” cria um.
 
 ## Teclas

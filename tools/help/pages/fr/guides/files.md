@@ -1,4 +1,4 @@
-<!-- Translated from English page 204f2ce8. -->
+<!-- Translated from English page 037999ab. -->
 
 # Fichiers et dossiers
 
@@ -32,6 +32,20 @@ Les fichiers de Windows (NTFS) et de Linux (ext4, btrfs) ne peuvent qu’être l
 chiffrée, le bureau demande son mot de passe.
 
 [Clés USB](../programs/sticks.md) efface une clé et la chiffre.
+
+## Appareils photo et téléphones
+
+Branchez l’appareil avec un câble USB et choisissez "Montrer ses fichiers" dans le message qui
+apparaît, ou son nom à gauche dans Fichiers. Un téléphone doit être déverrouillé, et il demande à
+quoi sert le câble : choisissez le transfert de fichiers, quel que soit le nom que lui donne votre
+téléphone. Copiez vos photos de là dans votre propre dossier, comme n’importe quels fichiers.
+
+Les photos de la plupart des appareils et des téléphones sont dans le dossier `DCIM`. Les
+téléphones acceptent aussi des fichiers, la plupart des appareils photo non. Si vous avez copié
+quelque chose sur un téléphone, choisissez "Éjecter" dans le menu de son nom avant de le débrancher.
+
+Il n’y a pas de corbeille sur ces appareils : le programme demande avant d’y supprimer quelque
+chose définitivement.
 
 ## Sauvegardes
 

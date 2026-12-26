@@ -1,4 +1,4 @@
-<!-- Translated from English page 204f2ce8. -->
+<!-- Translated from English page 037999ab. -->
 
 # Arquivos e pastas
 
@@ -29,6 +29,19 @@ Windows (NTFS) e do Linux (ext4, btrfs) só podem ser lidos. Se um pen drive est
 a área de trabalho pede a senha dele.
 
 [Pendrives](../programs/sticks.md) apaga um pen drive e o criptografa.
+
+## Câmeras e telefones
+
+Conecte o aparelho com um cabo USB e escolha "Mostrar os arquivos dele" na mensagem que aparece, ou o
+nome dele à esquerda em Arquivos. Um telefone precisa estar desbloqueado e pergunta para que serve o
+cabo: escolha a transferência de arquivos, seja qual for o nome que o seu telefone dá a isso. Copie
+suas fotos de lá para a sua própria pasta, como quaisquer outros arquivos.
+
+As fotos da maioria das câmeras e dos telefones ficam na pasta `DCIM`. Os telefones também aceitam
+arquivos; a maioria das câmeras, não. Se você copiou algo para um telefone, escolha "Ejetar" no menu
+do nome dele antes de desconectá-lo.
+
+Nesses aparelhos não há lixeira: o programa pergunta antes de apagar algo lá para sempre.
 
 ## Backups
 

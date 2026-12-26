@@ -1,4 +1,4 @@
-<!-- Translated from English page 204f2ce8. -->
+<!-- Translated from English page 037999ab. -->
 
 # Archivos y carpetas
 
@@ -31,6 +31,20 @@ Windows (NTFS) y Linux (ext4, btrfs) solo se pueden leer. Si una memoria está c
 escritorio pide su contraseña.
 
 [Memorias USB](../programs/sticks.md) borra una memoria y la cifra.
+
+## Cámaras y teléfonos
+
+Conéctelo con un cable USB y elija "Mostrar sus archivos" en el mensaje que aparece, o su
+nombre a la izquierda en Archivos. Un teléfono tiene que estar desbloqueado, y pregunta para
+qué es el cable: elija transferir archivos, lo llame como lo llame su teléfono. Copie sus fotos
+desde allí a su propia carpeta, como cualquier otro archivo.
+
+Las fotos de la mayoría de las cámaras y los teléfonos están en la carpeta `DCIM`. Los
+teléfonos también aceptan archivos; la mayoría de las cámaras, no. Si ha copiado algo a un
+teléfono, elija "Expulsar" en el menú de su nombre antes de desconectarlo.
+
+En estos aparatos no hay papelera: el programa pregunta antes de eliminar algo allí para
+siempre.
 
 ## Copias de seguridad
 

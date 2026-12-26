@@ -1,4 +1,4 @@
-<!-- Translated from English page 204f2ce8. -->
+<!-- Translated from English page 037999ab. -->
 
 # Dateien und Ordner
 
@@ -31,6 +31,21 @@ von Windows (NTFS) und Linux (ext4, btrfs) lassen sich nur lesen. Wenn ein Stick
 ist, fragt der Desktop nach seinem Passwort.
 
 [USB-Sticks](../programs/sticks.md) löscht einen Stick und verschlüsselt ihn.
+
+## Kameras und Telefone
+
+Schließen Sie das Gerät mit einem USB-Kabel an und wählen Sie "Dateien darauf zeigen" in der
+Nachricht, die dann kommt, oder seinen Namen links in Dateien. Ein Telefon muss entsperrt sein,
+und es fragt, wofür das Kabel da ist: Wählen Sie das Übertragen von Dateien, wie auch immer
+Ihr Telefon das nennt. Kopieren Sie Ihre Bilder von dort in Ihren eigenen Ordner, wie andere
+Dateien auch.
+
+Die Bilder der meisten Kameras und Telefone sind im Ordner `DCIM`. Telefone nehmen auch
+Dateien an, die meisten Kameras nicht. Wenn Sie etwas auf ein Telefon kopiert haben, wählen
+Sie "Auswerfen" im Menü seines Namens, bevor Sie es abziehen.
+
+Einen Papierkorb gibt es auf diesen Geräten nicht: Das Programm fragt, bevor es dort etwas
+endgültig löscht.
 
 ## Sicherungen
 
