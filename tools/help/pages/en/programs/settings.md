@@ -4,8 +4,8 @@ A window for how the desktop looks, its language, the keyboard, the clock, the s
 network and the people.
 
 - **Look**: light or dark, the size of everything, the background
-- **Accessibility**: strong colours, a magnifier, a voice that reads the screen, help with
-  keys and the mouse
+- **Accessibility**: strong colours, a magnifier, a voice that reads the screen, Braille
+  displays, help with keys and the mouse
 - **Language**: that of the desktop, 19 of them
 - **Keyboard**: what is printed on your keys, and programs that the logo key starts
 - **Date and time**: 24 or 12 hours, and your place

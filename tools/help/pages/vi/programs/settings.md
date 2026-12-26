@@ -1,4 +1,4 @@
-<!-- Translated from English page 3f740e69. -->
+<!-- Translated from English page 8f18c236. -->
 
 # Cài đặt
 
@@ -6,7 +6,7 @@ Một cửa sổ cho vẻ ngoài của màn hình, ngôn ngữ, bàn phím, đ�
 dùng.
 
 - **Giao diện**: sáng hay tối, kích cỡ của mọi thứ, hình nền
-- **Trợ năng**: màu đậm, kính lúp, giọng đọc màn hình, trợ giúp về phím và chuột
+- **Trợ năng**: màu đậm, kính lúp, giọng đọc màn hình, màn hình chữ nổi, trợ giúp về phím và chuột
 - **Ngôn ngữ**: ngôn ngữ của màn hình, có 19 thứ tiếng
 - **Bàn phím**: những gì in trên phím của bạn, và các chương trình mà phím biểu trưng khởi
   chạy

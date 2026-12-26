@@ -1,4 +1,4 @@
-<!-- Translated from English page dac49683. -->
+<!-- Translated from English page 819b29d5. -->
 
 # Eerste stappen
 
@@ -13,6 +13,7 @@ naam, of wat u wilt doen, zoals ‘foto’ of ‘film’, en druk op `Enter`.
 - [Toetsen](keys.md): wat zonder muis werkt
 - [Instellingen](settings.md): kleuren, de grootte van alles, het toetsenbord, de klok
 - [Zien, horen en handen](access.md): groter, voorgelezen, zonder muis
+- [Braille](braille.md): lezen en schrijven met de vingers
 - [Talen en toetsenborden](languages.md): het bureaublad in uw taal, letters en tekens die niet op de
   toetsen staan
 - [Chinees, Japans, Koreaans en meer schrijven](typing.md)

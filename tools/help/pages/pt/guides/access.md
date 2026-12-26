@@ -1,4 +1,4 @@
-<!-- Translated from English page d6fada8d. -->
+<!-- Translated from English page 0f64cedc. -->
 
 # Ver, ouvir e manusear
 
@@ -28,7 +28,11 @@ em voz alta.
 - `Ctrl+Alt+Home`, `Ctrl+Alt+End`: o nome da janela; as mensagens nela
 - `Ctrl+Alt+Page Up`, `Ctrl+Alt+Page Down`: mais rápido, mais devagar
 
-A voz fala todos os idiomas da área de trabalho: uma janela no idioma da área de trabalho, uma página da web no dela. Árabe e hebraico são escritos sem a maioria das vogais; neles ela adivinha como soam as palavras raras. Outros idiomas ela ainda não sabe ler, e não há nada para linhas braille.
+A voz fala todos os idiomas da área de trabalho: uma janela no idioma da área de trabalho, uma
+página da web no dela. Árabe e hebraico são escritos sem a maioria das vogais; neles ela adivinha
+como soam as palavras raras. Outros idiomas ela ainda não sabe ler.
+
+Tudo pode ser lido também com os dedos, em uma [linha braille](braille.md).
 
 Num computador novo o leitor também ajuda nos primeiros passos: pressione as teclas quando o OMG OS perguntar o seu nome.
 
