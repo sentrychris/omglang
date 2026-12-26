@@ -48,9 +48,6 @@ match across all four back ends (`tests/conformance/parity_wave1.omg`).
 - In JavaScript on Windows a file time before 1970 reads as one after
   2106: Node keeps the seconds in 32 bits there.
 - File reads and writes are not buffered.
-- When an error is caught, the parameters and variables of the procs it
-  left are freed. What an expression was still working with is not: the
-  first list of `[1, 2] + f()` stays when `f` raises.
 - Values that hold each other are freed by a search now and then, and the
   program stands still for it: 1 to 3 ms, and when what it holds has doubled
   about 60 ns for each list, dict, closure and captured variable in use.
