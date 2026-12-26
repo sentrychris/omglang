@@ -208,6 +208,8 @@ assert_eq "the HTML parser builds the expected tree" \
 assert_eq "... and those of Chromium for the texts of html5lib-tests" "1692 trees, 0 wrong" \
     "$(br trees tests/browser/trees/html5lib.txt)"
 assert_eq "... and for texts made up at random" "1000 trees, 0 wrong" "$(br trees tests/browser/trees/random.txt)"
+assert_eq "39 encodings are read, written and noticed as in Chromium" "1299 texts, 0 wrong" \
+    "$(br charsets tests/browser/charsets.txt)"
 assert_eq "sums and colours in style sheets come to what they do in Chromium" "352 values, 0 wrong" \
     "$(br values tests/browser/values.txt)"
 assert_eq "the same rules win as in Chromium" "92 style sheets, 0 wrong" \
@@ -490,6 +492,9 @@ if [ "$(br fonts)" = "found" ]; then
         "$(br_page --proxy 127.0.0.1:$BR_PORT http://www.example.com/page/sites.html)"
     assert_eq "what forms send, byte for byte, as in Chromium" "$(tr -d '\r' < tests/browser/want/js-sent.txt)" \
         "$(br_page --proxy 127.0.0.1:$BR_PORT http://www.example.com/send/sent.html)"
+    assert_eq "pages in six other encodings, their scripts, style sheets, links and forms, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-coded.txt)" \
+        "$(br_page --proxy 127.0.0.1:$BR_PORT http://www.example.com/in/Shift_JIS/coded.html)"
     assert_eq "going back and loading again: who asked stays the same" \
         "$(tr -d '\r' < tests/browser/want/js-back.txt)" \
         "$(br_page --proxy 127.0.0.1:$BR_PORT "http://www.example.com/say/1?h=Content-Type:%20text/html&b=%3Cscript%20src%3D%22/page/back.js%22%3E%3C/script%3E")"

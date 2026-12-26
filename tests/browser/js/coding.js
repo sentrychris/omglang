@@ -1,0 +1,13 @@
+const L=(...a)=>console.log(...a);
+const t=f=>{try{return f()}catch(e){return e.name}};
+const d=new TextDecoder();L(d.encoding,d.fatal,d.ignoreBOM,String(d),String(new TextEncoder()),new TextEncoder().encoding);
+L(d.decode(new Uint8Array([0xe2,0x82]),{stream:true}).length,d.decode(new Uint8Array([0xac]),{stream:true}),d.decode());
+L(t(()=>new TextDecoder("utf-8",{fatal:true}).decode(new Uint8Array([0xff]))),t(()=>new TextDecoder("nope")),t(()=>new TextDecoder("iso-2022-kr")),t(()=>TextDecoder()));
+L(d.decode(new Uint8Array([0xef,0xbb,0xbf,65])).length,new TextDecoder("utf8",{ignoreBOM:true}).decode(new Uint8Array([0xef,0xbb,0xbf,65])).length);
+const f=new TextDecoder("utf-8",{fatal:true});L(t(()=>f.decode(new Uint8Array([0xe2]),{stream:true})),t(()=>f.decode()),f.decode(new Uint8Array([65])));
+const u=new Uint8Array(5);let r=new TextEncoder().encodeInto("a€€",u);L(r.read,r.written,[...u].join());
+r=new TextEncoder().encodeInto("a😀b",u);L(r.read,r.written,[...u].join());r=new TextEncoder().encodeInto("abcdefgh",u.subarray(1,3));L(r.read,r.written,[...u].join());
+L(new TextDecoder("shift_jis").decode(new Uint8Array([0x82,0xa0,0x82,0xa2])),new TextDecoder("SJIS").encoding,new TextDecoder(undefined).encoding,new TextDecoder("latin1").decode(new Uint8Array([0x80,0xe9])));
+L(d.decode(new Uint16Array([0x4141,0x4242])),d.decode(new DataView(new Uint8Array([65,66,67]).buffer,1)),d.decode(new Uint8Array([72,105]).buffer),[...new TextEncoder().encode("é")].join(),new TextEncoder().encode().length);
+L(t(()=>d.decode(5)),t(()=>TextDecoder.prototype.decode.call({})),t(()=>new TextEncoder().encodeInto("a",[])),TextDecoder.length,d.decode.length,new TextEncoder().encode.length,new TextEncoder().encodeInto.length);
+L(new TextDecoder("utf-16").decode(new Uint8Array([0x61,0,0x3d,0xd8,0,0xde,0,0xd8])),new TextDecoder("gb18030").decode(new Uint8Array([0x81,0x30,0x81,0x30,0x84,0x31,0xa4,0x37])).charCodeAt(1));
