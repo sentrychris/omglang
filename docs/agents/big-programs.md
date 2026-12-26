@@ -630,6 +630,19 @@ Printing ([`tools/print/`](../../tools/print/README.md)):
   are in English.
 - Suites: `tests/run.sh print`, `reader` (its script `print`), `edit`, `pictures`.
 
+Scanning ([`tools/scan/`](../../tools/scan/README.md)):
+
+- It shares with printing what is the same: `task.omg`, the names of devices
+  (`known.omg`), and the service for USB, which passes on every question in HTTP.
+- A scanner that is not told goes on. So a scan always ends with `Job.end()`, also after
+  Ctrl+C, and the window sends TERM to the process that scans (`Gentle` in
+  `lib/dialog.omg`) and does not kill it.
+- Scanners give the same answer for different things (409, 500, 503 and 404 can each mean
+  "later"), so `Job.next` looks at the state of the job before it believes one.
+- A page stays the JPEG file that came. Do not unpack it to save it.
+- New oddities of real scanners belong into `tests/scan/scanner.omg` as a mood first.
+- Suite: `tests/run.sh scan`. No real scanner was ever near it.
+
 Folders of other computers ([`tools/folders/`](../../tools/folders/README.md),
 [ADR 31](../adr/0031-folders-of-other-computers.md)):
 
