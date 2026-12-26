@@ -1,4 +1,4 @@
-<!-- Translated from English page 744ff60f. -->
+<!-- Translated from English page aa11021e. -->
 
 # Ayarlar
 
@@ -12,7 +12,7 @@ sorar.
   [Görme, işitme ve eller](access.md).
 - **Yanlış dil**: “Dil” sayfası. Masaüstü hemen değişir, bir program yeniden başlatıldığında.
 - **Açık ya da koyu**, arka plan için bir renk ya da resim: yine “Görünüm”.
-- **Yanlış harfler çıkıyor**: “Klavye” sayfasında 116 klavyelik bir liste vardır. Bakınız:
+- **Yanlış harfler çıkıyor**: “Klavye” sayfasında 118 klavyelik bir liste vardır. Bakınız:
   [Diller ve klavyeler](languages.md).
 - **Saat birkaç saat yanlış**: “Tarih ve saat” sayfasında yerinizi seçin. Zamanın kendisi yanlışsa terminalde
   `admin date -s "2026-12-25 18:30"` onu ayarlar.

@@ -1,4 +1,4 @@
-<!-- Translated from English page 744ff60f. -->
+<!-- Translated from English page aa11021e. -->
 
 # Cài đặt
 
@@ -12,7 +12,7 @@ bạn.
   [Nhìn, nghe và đôi tay](access.md).
 - **Sai ngôn ngữ**: trang “Ngôn ngữ”. Màn hình nền đổi ngay, còn chương trình thì đổi khi được mở lần sau.
 - **Sáng hoặc tối**, cùng với màu hay hình cho nền: cũng ở “Giao diện”.
-- **Hiện ra chữ sai**: trang “Bàn phím” có danh sách 116 bàn phím. Xem
+- **Hiện ra chữ sai**: trang “Bàn phím” có danh sách 118 bàn phím. Xem
   [Ngôn ngữ và bàn phím](languages.md).
 - **Đồng hồ sai vài giờ**: chọn nơi bạn ở trên trang “Ngày và giờ”. Nếu chính giờ bị sai, `admin date -s "2026-12-25 18:30"` trong cửa sổ dòng
   lệnh sẽ chỉnh lại.

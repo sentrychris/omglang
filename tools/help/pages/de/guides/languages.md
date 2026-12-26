@@ -1,4 +1,4 @@
-<!-- Translated from English page 259e975d. -->
+<!-- Translated from English page 367526b4. -->
 
 # Sprachen und Tastaturen
 
@@ -6,11 +6,11 @@ Der Schreibtisch in Ihrer Sprache und die Buchstaben, die Sie brauchen.
 
 ## Die Sprache des Schreibtischs
 
-Die Seite „Sprache“ der [Einstellungen](../programs/settings.md) hat 18: Englisch, Arabisch,
-Chinesisch, Niederländisch, Französisch, Deutsch, Hebräisch, Hindi, Italienisch, Japanisch,
-Koreanisch, Polnisch, Portugiesisch, Russisch, Spanisch, Türkisch, Ukrainisch und
-Vietnamesisch. Datum, Zahlen und die Reihenfolge von Namen richten sich danach. Auf Arabisch
-und Hebräisch beginnen die Fenster rechts.
+Die Seite „Sprache“ der [Einstellungen](../programs/settings.md) hat 19: Englisch, Arabisch,
+Chinesisch (vereinfacht und traditionell), Niederländisch, Französisch, Deutsch, Hebräisch,
+Hindi, Italienisch, Japanisch, Koreanisch, Polnisch, Portugiesisch, Russisch, Spanisch,
+Türkisch, Ukrainisch und Vietnamesisch. Datum, Zahlen und die Reihenfolge von Namen richten
+sich danach. Auf Arabisch und Hebräisch beginnen die Fenster rechts.
 
 Der Schreibtisch wechselt sofort, ein Programm beim nächsten Start. Im Terminal startet
 `OMG_LANGUAGE=de files` ein einzelnes Programm auf Deutsch.
@@ -21,7 +21,7 @@ Hilfe sind in Ihrer Sprache, soweit jemand sie übersetzt hat.
 ## Die Tastatur
 
 Wählen Sie auf der Seite „Tastatur“, was auf Ihre Tasten gedruckt ist, und probieren Sie es im
-Feld darunter aus. Es gibt 116, von Albanien bis Vietnam.
+Feld darunter aus. Es gibt 118, von Albanien bis Vietnam.
 
 - **Ein zweites Alphabet**: Tastaturen für Griechisch, Russisch, Arabisch, Hindi und andere haben
   auch die lateinischen Buchstaben und beginnen mit ihnen. `Logo+Space` wechselt zwischen beiden,

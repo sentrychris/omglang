@@ -1,4 +1,4 @@
-<!-- Translated from English page 259e975d. -->
+<!-- Translated from English page 367526b4. -->
 
 # Języki i klawiatury
 
@@ -6,9 +6,9 @@ Pulpit w twoim języku i litery, których potrzebujesz.
 
 ## Język pulpitu
 
-Strona „Język” w [ustawieniach](../programs/settings.md) ma ich 18: angielski, arabski, chiński, niderlandzki, francuski, niemiecki,
-hebrajski, hindi, włoski, japoński, koreański, polski, portugalski, rosyjski, hiszpański, turecki, ukraiński i wietnamski. Daty, liczby
-i kolejność nazw są z nim zgodne. Po arabsku i hebrajsku okna zaczynają się od prawej.
+Strona „Język” w [ustawieniach](../programs/settings.md) ma ich 19: angielski, arabski, chiński (uproszczony i tradycyjny),
+niderlandzki, francuski, niemiecki, hebrajski, hindi, włoski, japoński, koreański, polski, portugalski, rosyjski, hiszpański, turecki,
+ukraiński i wietnamski. Daty, liczby i kolejność nazw są z nim zgodne. Po arabsku i hebrajsku okna zaczynają się od prawej.
 
 Pulpit zmienia się od razu, program przy następnym uruchomieniu. W terminalu `OMG_LANGUAGE=de files` uruchamia jeden program po
 niemiecku.
@@ -18,7 +18,7 @@ przetłumaczył.
 
 ## Klawiatura
 
-Wybierz na stronie „Klawiatura” to, co jest nadrukowane na twoich klawiszach, i wypróbuj w polu poniżej. Jest ich 116, od Albanii po
+Wybierz na stronie „Klawiatura” to, co jest nadrukowane na twoich klawiszach, i wypróbuj w polu poniżej. Jest ich 118, od Albanii po
 Wietnam.
 
 - **Drugi alfabet**: klawiatury dla greckiego, rosyjskiego, arabskiego, hindi i innych mają też litery łacińskie i od nich zaczynają.

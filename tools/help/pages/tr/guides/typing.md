@@ -1,4 +1,4 @@
-<!-- Translated from English page 35c74f95. -->
+<!-- Translated from English page 18d5f27d. -->
 
 # Çince, Japonca, Korece ve başkalarını yazmak
 
@@ -21,7 +21,15 @@ Sesleri pinyin ile yazın: `nihao`. En olası metin bir listenin başındadır.
 - `Enter`: harfleri oldukları gibi bırakır
 - `Escape`: onları unutur
 
-Çoğu zaman ilk harfler yeter: `nh`. Karakterler basitleştirilmiş olanlardır.
+Çoğu zaman ilk harfler yeter: `nh`. “Çince (Pinyin)” basitleştirilmiş karakterleri, “Çince
+(Pinyin, geleneksel)” Tayvan ve Hong Kong’dakileri verir.
+
+“Çince (Zhuyin)” ile işaretler Tayvan klavyelerindeki yerlerindedir. Ton tuşu heceyi
+bitirir: `Space`, `6`, `3`, `4` ya da `7`.
+
+- `Down`: bu yer için başka sözcükler
+- `Left`, `Right`: metinde başka bir yere
+- `Enter`: metni yazar
 
 ## Japonca
 

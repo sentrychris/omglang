@@ -1,4 +1,4 @@
-<!-- Translated from English page bdc83863. -->
+<!-- Translated from English page 3f740e69. -->
 
 # Ustawienia
 
@@ -7,7 +7,7 @@ Okno do ustawiania wyglądu pulpitu, jego języka, klawiatury, zegara, dźwięku
 - **Wygląd**: jasny lub ciemny, wielkość wszystkiego, tło
 - **Ułatwienia dostępu**: mocne kolory, lupa, głos, który czyta ekran, pomoc przy klawiszach
   i myszy
-- **Język**: język pulpitu, do wyboru 18
+- **Język**: język pulpitu, do wyboru 19
 - **Klawiatura**: to, co jest nadrukowane na klawiszach, i programy uruchamiane klawiszem z
   logo
 - **Data i godzina**: 24 lub 12 godzin oraz twoje miejsce

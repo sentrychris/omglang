@@ -22,7 +22,7 @@ tools/
 ├── desktop/     the OMG desktop: its window server, the shell with bar, launcher and messages, a screen reader
 ├── speech/      a voice that reads aloud in eighteen languages, and `omg-say`
 ├── typing/      input methods: Chinese, Japanese, Korean, Vietnamese, Amharic; emoji by their names
-├── lang/        the desktop in 18 languages: texts, dates, numbers, and how to add one
+├── lang/        the desktop in 19 languages: texts, dates, numbers, and how to add one
 ├── browser/     a web browser: HTTP, TLS, HTML, CSS, layout, fonts, pictures
 ├── draw/        the drawing library: fonts, shapes, pictures, and the fonts that come with OMG
 ├── ui/          the toolkit: buttons, text fields, lists, menus, dialogs, and a gallery of them

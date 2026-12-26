@@ -1,4 +1,4 @@
-<!-- Translated from English page bdc83863. -->
+<!-- Translated from English page 3f740e69. -->
 
 # Cài đặt
 
@@ -7,7 +7,7 @@ dùng.
 
 - **Giao diện**: sáng hay tối, kích cỡ của mọi thứ, hình nền
 - **Trợ năng**: màu đậm, kính lúp, giọng đọc màn hình, trợ giúp về phím và chuột
-- **Ngôn ngữ**: ngôn ngữ của màn hình, có 18 thứ tiếng
+- **Ngôn ngữ**: ngôn ngữ của màn hình, có 19 thứ tiếng
 - **Bàn phím**: những gì in trên phím của bạn, và các chương trình mà phím biểu trưng khởi
   chạy
 - **Ngày và giờ**: 24 hay 12 giờ, và nơi bạn ở

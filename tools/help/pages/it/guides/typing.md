@@ -1,4 +1,4 @@
-<!-- Translated from English page 35c74f95. -->
+<!-- Translated from English page 18d5f27d. -->
 
 # Scrivere in cinese, giapponese, coreano e altro
 
@@ -23,7 +23,15 @@ Scriva i suoni in pinyin: `nihao`. Il testo più probabile è in cima a un elenc
 - `Enter`: lascia le lettere come sono
 - `Escape`: le dimentica
 
-Spesso bastano le iniziali: `nh`. I caratteri sono quelli semplificati.
+Spesso bastano le iniziali: `nh`. «Cinese (Pinyin)» dà i caratteri semplificati, «Cinese
+(Pinyin, tradizionale)» quelli di Taiwan e Hong Kong.
+
+Con «Cinese (Zhuyin)» i segni sono dove li hanno le tastiere di Taiwan. Il tasto del tono
+chiude la sillaba: `Space`, `6`, `3`, `4` o `7`.
+
+- `Down`: altre parole per questo punto
+- `Left`, `Right`: in un altro punto del testo
+- `Enter`: scrive il testo
 
 ## Giapponese
 

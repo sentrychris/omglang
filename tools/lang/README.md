@@ -1,7 +1,7 @@
 # The desktop in other languages
 
-Every program with a window speaks 18 languages: English, Arabic, Chinese
-(simplified), Dutch, French, German, Hebrew, Hindi, Italian, Japanese,
+Every program with a window speaks 19 languages: English, Arabic, Chinese
+(simplified, and traditional as in Taiwan), Dutch, French, German, Hebrew, Hindi, Italian, Japanese,
 Korean, Polish, Portuguese (Brazil), Russian, Spanish, Turkish, Ukrainian and
 Vietnamese. In Arabic and Hebrew the windows run from right to left.
 
@@ -26,6 +26,7 @@ once, other programs when they are started the next time.
 | `keyboards.omg` | what keyboards are called: German (Switzerland) is Deutsch (Schweiz) |
 | `collect.omg` | finds the texts in the programs, for those who translate |
 | `make_formats.omg` | makes `data/CODE.txt` and `data/places` from Unicode's CLDR |
+| `make_sounds.omg`, `make_strokes.js` | make the lists by which Chinese names are sorted: `data/zh.sounds`, `data/zh-Hant.strokes` |
 | `data/CODE.po` | the translations, in the format of GNU gettext |
 | `data/CODE.txt` | months, days, patterns for dates and numbers, names of languages and countries |
 | `data/places/CODE.txt` | the places that time zones are named after, and their countries |
@@ -85,10 +86,11 @@ order.key(a) < order.key(b)
 ```
 
 The order is that of Unicode's collation: signs, numbers, then letters. In
-Chinese it is that of the sounds, from `data/zh.sounds`, which
-`make_sounds.omg` makes from Unihan. `starts` and `fits` find Chinese names by
-their pinyin or its first letters, when the program speaks Chinese, and Korean
-ones by the letters on the keys (`ㅍㅇ` for 파일).
+simplified Chinese it is that of the sounds, from `data/zh.sounds`, which
+`make_sounds.omg` makes from Unihan, and in traditional Chinese that of the
+strokes, from `data/zh-Hant.strokes`: 丁 before 三 before 中. `starts` and `fits`
+find Chinese names by their pinyin or its first letters, when the program
+speaks Chinese, and Korean ones by the letters on the keys (`ㅍㅇ` for 파일).
 
 `collect.omg` finds a text where it stands as it is, as the argument of one
 of those procs or of the toolkit. For a text that is looked up later, a
@@ -138,6 +140,16 @@ msgstr[1] "{n} Dateien in {1}"
   `OMG_LANGUAGE=de omg tools/apps/files/files.omg`.
 - Say `…` where a dialog follows, and no full stop after a name or a button.
 
+### Two kinds of Chinese
+
+`zh` is Chinese with simplified signs, `zh-Hant` with traditional ones and in
+the words of Taiwan: 檔案 and not 文件, 滑鼠 and not 鼠標. Hong Kong and Macao get
+it too. `say.known("zh_TW.UTF-8")` says which one a name means, and
+`say.in_chinese()` whether it is either. Such a text cannot be made from the
+other by exchanging signs. The first version was made so, with the lists of
+[OpenCC](https://github.com/BYVoid/OpenCC) and one of our own of words that are
+other ones in Taiwan. Then each text was read, and many were mended.
+
 ## Another language
 
 1. Its code and its name in `LANGUAGES` of `say.omg`, in `FROM_RIGHT` if it
@@ -162,8 +174,10 @@ msgstr[1] "{n} Dateien in {1}"
   not run from right to left, but the rest of its window does.
 - Digits are 0 to 9 everywhere, also in Arabic and Hindi, and the calendar
   is the Gregorian one.
-- Chinese characters are sorted by their numbers in Unicode and not by how
-  they are spoken, in Japanese as well. So are signs, and the letters of
-  alphabets that are not the one of the language.
+- In Japanese, characters are sorted by their numbers in Unicode and not by how
+  they are spoken. So are signs, and the letters of alphabets that are not the
+  one of the language.
+- Texts for Hong Kong are those of Taiwan, though some words are other ones
+  there.
 - Finding in the text editor, the logs and the list of programs that run
   leaves out capitals but not accents.

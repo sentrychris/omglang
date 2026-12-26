@@ -1,4 +1,4 @@
-<!-- Translated from English page 744ff60f. -->
+<!-- Translated from English page aa11021e. -->
 
 # Instellingen
 
@@ -13,7 +13,7 @@ het programma daar om uw wachtwoord.
   [Zien, horen en handen](access.md).
 - **De verkeerde taal**: de pagina ‘Taal’. Het bureaublad verandert meteen, een programma als het opnieuw wordt gestart.
 - **Licht of donker**, en een kleur of een afbeelding voor de achtergrond: ook ‘Uiterlijk’.
-- **De verkeerde letters** verschijnen: de pagina ‘Toetsenbord’ heeft een lijst van 116 toetsenborden. Zie
+- **De verkeerde letters** verschijnen: de pagina ‘Toetsenbord’ heeft een lijst van 118 toetsenborden. Zie
   [Talen en toetsenborden](languages.md).
 - **De klok loopt uren verkeerd**: kies uw plaats op de pagina ‘Datum en tijd’. Als de tijd zelf verkeerd is, zet
   `admin date -s "2026-12-25 18:30"` in de terminal hem goed.

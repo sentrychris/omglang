@@ -40,6 +40,13 @@ turned.
 screen has one of its own, the installer hands its language on, and a new
 user begins with that of the login screen.
 
+**Chinese is two languages here**, `zh` and `zh-Hant` (added on 2026-12-26). A
+desktop that writes traditional signs for a user of Taiwan by exchanging those of
+`zh` would still say 文件 for a file, which means a document there. So it has
+texts, help pages, words for typing and a word list for the voice of its own.
+Only what is the same in both is shared: the grammar of plurals and joining, and
+the sounds of the voice.
+
 ## Why not something else
 
 - *Names for texts* (`dialog.save.title`): every program would have to be read
@@ -57,7 +64,7 @@ user begins with that of the login screen.
 
 ## Consequences
 
-- A new text costs 17 translations. Whoever adds one writes them, and says
+- A new text costs 18 translations. Whoever adds one writes them, and says
   if nobody who speaks the language has read them.
 - Changing an English text loses its translations until they are looked at
   again. That is right when the meaning has changed, and work when not.
