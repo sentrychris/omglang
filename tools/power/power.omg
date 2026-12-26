@@ -1,0 +1,202 @@
+;;;omg
+# tools/power/power.omg: omg-power, which looks after the battery, the cable, the lid and
+# the power button of the computer.
+#
+#   omg-power             how they are now
+#   omg-power --service   look after them: run by the first program, as root
+#             --every 10  so many seconds are between two looks at the battery, which does
+#                         not always say when it has changed
+#
+# The service finds out from the computer's tables where they are (machine.omg), and passes
+# on what they say: to every program in /sys/class/power_supply, as on Linux, and to those
+# that want to hear of changes on the socket /run/power, a line of JSON for each:
+#
+#   {"mains": false, "lid": "open", "percent": 71, "used": true}    now, and at each change
+#   {"button": "power"}                                             somebody has pressed it
+#
+# `mains` is null where there is no cable to tell of, `lid` and `percent` where there is
+# no lid and no battery.
+#
+# When the power button is pressed the computer is switched off, and also just before its
+# battery is empty.
+
+import "std/json" as json
+import "../init/control.omg" as control
+import "aml.omg" as aml
+import "hardware.omg" as hardware
+import "machine.omg" as machine
+import "supplies.omg" as supplies
+
+alloc SOCKET           := "/run/power"
+alloc EVENTS           := "/dev/acpi"
+alloc EMPTY            := 2               # per cent: so little that it has to be switched off
+alloc MOST             := 32              # programs that listen
+
+alloc st := {listeners: [], said: "", full_enough: false, leaving: false}
+
+# === The Service ============================================================
+
+proc now() {
+    alloc b := supplies.together(machine.st.batteries)
+    return {
+        mains: machine.st.mains, lid: machine.st.lid,
+        percent: b == none ? none : b.percent, used: b == none ? false : b.used
+    }
+}
+
+# To everybody who listens. Who does not read is let go.
+proc tell(line) {
+    alloc left := []
+    for h in st.listeners {
+        try {
+            if tcp_write(h, line) == length(line) {
+                append(left, h)
+                continue
+            }
+        } except e { }
+        tcp_close(h)
+    }
+    st.listeners := left
+    return none
+}
+
+proc switch_off(why) {
+    if st.leaving { return none }
+    st.leaving := true
+    emit f"{why}: the computer is switched off"
+    try {
+        alloc r := control.ask("", {"do": "poweroff"})
+        if r.ok { return none }
+        emit r.why
+    } except e { emit f"{e}" }
+    st.leaving := false
+    return none
+}
+
+proc heard(what, value) {
+    if what == "supply" {
+        try { machine.st.hw.tell(f"supply {value[0]}\n{value[1]}") } except e { machine.say(f"{value[0]}: {e}") }
+    } elif what == "lid" {
+        emit f"the lid is {value}"
+    } elif what == "button" {
+        emit f"the {value} button was pressed"
+        tell(json.stringify({button: value}) + "\n")
+        if value == "power" { switch_off("The power button was pressed") }
+    }
+    return none
+}
+
+# What is new since the last time.
+proc changes() {
+    alloc n := now()
+    alloc line := json.stringify(n) + "\n"
+    if line == st.said { return none }
+    st.said := line
+    tell(line)
+    # One that says it is empty from the beginning may just be old, and would never let
+    # anybody start this computer.
+    if n.percent == none or n.percent > EMPTY { st.full_enough := true }
+    if n.percent != none and n.percent <= EMPTY and n.used and n.mains != true and st.full_enough { switch_off("The battery is empty") }
+    return none
+}
+
+proc serve(every) {
+    alloc events := none
+    try { events := file_open(EVENTS, "rb+") } except e {
+        emit "this computer has no tables that tell of a battery or a lid"
+        return none
+    }
+    machine.start({**hardware.new(events), often: every * 1000}, heard)
+    if machine.st.kinds == {} {
+        # Then the kernel looks after the power button, as before.
+        emit "there is no battery, no lid and no button in the tables of this computer"
+        file_close(events)
+        return none
+    }
+    for path, kind in machine.st.kinds { emit f"{path}: {NAMES[kind]}" }
+    if machine.st.ec_node != none { emit f"{aml.path_of(machine.st.ec_node)}: the controller, event {machine.st.ec_event}" }
+    if file_exists(SOCKET) { file_remove(SOCKET) }
+    alloc door := tcp_listen("unix:" + SOCKET, 0)
+    chmod(SOCKET, 0o666)
+    loop true {
+        alloc wait := machine.turn()
+        changes()
+        alloc [ready, _] := tcp_poll([events, door, *st.listeners], [], wait)
+        for h in ready {
+            if h == events {
+                for line in lines(tcp_read(events, 64)) { machine.hear(line) }
+                changes()
+            } elif h == door {
+                try { welcome(tcp_accept(door)) } except e { emit f"{e}" }
+            } else {
+                hang_up(h)
+            }
+        }
+    }
+}
+
+alloc NAMES := {PNP0C0A: "a battery", ACPI0003: "the cable", PNP0C0D: "the lid", PNP0C0C: "the power button", PNP0C0E: "the sleep button"}
+
+proc lines(bytes) {
+    alloc [out, line] := [[], ""]
+    for c in bytes_to_string(bytes) {
+        if c == "\n" {
+            append(out, line)
+            line := ""
+        } else { line := line + c }
+    }
+    return out
+}
+
+proc welcome(h) {
+    if length(st.listeners) >= MOST {
+        tcp_close(h)
+        return none
+    }
+    tcp_nonblocking(h, true)
+    append(st.listeners, h)
+    try { tcp_write(h, st.said) } except e { }
+    return none
+}
+
+# Nobody has anything to say to us: it is the end, or nonsense.
+proc hang_up(h) {
+    st.listeners := [x for x in st.listeners if x != h]
+    tcp_close(h)
+    return none
+}
+
+# === The Command ============================================================
+
+proc show() {
+    alloc h := none
+    try { h := tcp_connect("unix:" + SOCKET, 0) } except e {
+        exit_with_error("omg-power: this computer has no battery, or its service does not run")
+    }
+    alloc text := ""
+    loop not ("\n" in text) {
+        alloc b := tcp_read(h, 4096)
+        if length(b) == 0 { break }
+        text := text + bytes_to_string(b)
+    }
+    tcp_close(h)
+    alloc n := json.parse(text)
+    if n.percent != none { emit f"battery: {n.percent}%" + (n.used ? ", in use" : "") }
+    if n.mains != none { emit "mains: " + (n.mains ? "connected" : "not connected") }
+    if n.lid != none { emit "lid: " + n.lid }
+    return none
+}
+
+proc main() {
+    alloc given := args[1:]
+    if given == [] { return show() }
+    alloc every := 10
+    if length(given) == 3 and given[1] == "--every" {
+        try { every := int(given[2]) } except e { every := 0 }
+        given := given[:1]
+    }
+    if given != ["--service"] or every < 1 { exit_with_error("usage: omg-power [--service [--every SECONDS]]") }
+    return serve(every)
+}
+
+main()

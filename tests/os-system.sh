@@ -88,7 +88,7 @@ oss_start() {
     shift
     : > "$OSS_LOG"
     "$OSS_QEMU" -m 256M -display none -vga std -drive "format=raw,file=$OSS_W/os.img" "$@" \
-        -serial "file:$OSS_LOG" -monitor stdio < "$OSS_W/monitor" > "$OSS_W/qemu.out" 2>&1 &
+        -serial "file:$OSS_LOG" -serial null -serial null -monitor stdio < "$OSS_W/monitor" > "$OSS_W/qemu.out" 2>&1 &
     OSS_PID=$!
     exec 9> "$OSS_W/monitor"
 }
@@ -269,8 +269,9 @@ if [ -z "$OSS_OVMF" ]; then
     fi
     end_suite
 fi
-# This time everything is typed on a USB keyboard, which has keys for the volume, too.
-oss_start uefi -bios "$OSS_OVMF" -device qemu-xhci -device usb-kbd \
+# This time everything is typed on a USB keyboard, which has keys for the volume, too, and
+# the computer is a notebook with a battery (tests/power/qemu.asl).
+oss_start uefi -bios "$OSS_OVMF" -device qemu-xhci -device usb-kbd -acpitable file=tests/power/qemu.aml \
     -device intel-hda -device hda-output,audiodev=snd0 -audiodev none,id=snd0
 oss_check "note: written Here" "what was saved is there after a restart"
 oss_check login "now it asks for a password"
@@ -278,4 +279,18 @@ oss_keys e n g i n e ret
 oss_check desktop "the desktop comes up there too"
 oss_keys volumedown volumedown
 oss_check softer "the volume keys of a USB keyboard change the volume"
+oss_check battery "the battery is in the bar"
+echo system_powerdown 2> /dev/null >&9
+for ((oss_i = 0; oss_i < OSS_TIMEOUT * 10; oss_i++)); do
+    kill -0 "$OSS_PID" 2> /dev/null || break
+    sleep 0.1
+done
+if kill -0 "$OSS_PID" 2> /dev/null; then
+    fail "the power button switches the machine off" "it is still on"
+else
+    pass "the power button switches the machine off"
+fi
 oss_quit
+assert_eq "after the service has asked for it" "The power button was pressed: the computer is switched off" \
+    "$(oss_file var/log/power.log | tr -d '\r' | sed -n 's/^.*\(The power button\)/\1/p')"
+assert_contains "and nothing is wrong with the disk" "0 problems" "$(oss_image check "$OSS_W/os.img" 2>&1)"

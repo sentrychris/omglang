@@ -59,6 +59,7 @@ BESIDE=(
     music
     space
     calculator
+    power
     archives
     installer
     sticks
