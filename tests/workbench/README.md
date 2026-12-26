@@ -31,7 +31,7 @@ The network has a workbench of its own, on the branch
 
 Two tests can fail on a slow computer because they go on a moment too early.
 What they test is in order. The repairs were ready after `main` had been handed
-over; on `main` do:
+over. Both apply to `main` at `8d1ba893e`; there do:
 
 ```sh
 git fetch origin claude/project-thread-mxjy9a
