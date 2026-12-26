@@ -1,0 +1,272 @@
+;;;omg
+
+# tools/braille/displays/display.omg
+#
+# The Braille display that is plugged in:
+#
+#     alloc d := display.Display({}, {
+#         size: proc(cells, rows, name) { ... },    # there is one; 0 cells: no more
+#         keys: proc(list) { ... },                 # these are held down now
+#     })
+#     d.show(cells)                     what is to be up, for all of its cells
+#
+# It is looked for as long as there is none, once a second. Nothing here waits:
+# wants() says [handles to read, handles to write, ms], and turn(r, w) goes on
+# with those of them that are ready.
+#
+# Two kinds of display are known, those that describe themselves (hid.omg) and
+# older ones of Baum (baum.omg). They were written from the standard and from what
+# QEMU imitates, and tried with devices that do not exist.
+
+import "std/str" as str
+import "../../usb/lib/link.omg" as link
+import "../../usb/lib/devices.omg" as devices
+import "hid.omg" as hid
+import "baum.omg" as baum
+
+alloc HID := 3                     # the class of keyboards, mice and displays
+alloc CHIP := 0x0403               # FTDI, whose chips Baum has put into its displays,
+alloc BAUM := 0xFE70               # with eight numbers from here on
+alloc PATIENCE := 4000             # ms that one has to say what it is
+alloc LONGEST := 4096              # bytes of a description
+
+alloc CLASS_OUT := 0x21
+alloc VENDOR_OUT := 0x40
+alloc SET_REPORT := 9
+
+class Display {
+    # `how` may have talk, the program for link.omg with its arguments, and where, files:
+    # the directories of devices.omg.
+    proc init(how, on) {
+        self.how := {talk: ["omg-usb-talk"], where: devices.WHERE, files: devices.FILES, **how}
+        self.on := on
+        self.d := none                  # the connection
+        self.kind := ""
+        self.ready := false
+        self.name := ""
+        self.until := 0
+        self.looked := -100000
+        self.seen := none               # what was plugged in when we last looked
+        self.left := []                 # what is still to be asked: [[kind, device, interface], ...]
+        self.of := none                 # and the one that is being asked
+        self.again := 0
+        self.cells := none              # what is to be up, if that is not up yet
+        self.sending := 0
+        self.held := []
+        self.why := ""
+    }
+
+    # --- which one ---
+
+    proc _look() {
+        alloc now := time_ms()
+        if now - self.looked < 1000 and now >= self.looked { return none }
+        self.looked := now
+        alloc mark := devices.mark_at(self.how.where)
+        if mark == self.seen and (self.again == 0 or now < self.again) { return none }
+        self.seen := mark
+        self.again := 0
+        self.left := candidates(self.how.where, self.how.files)
+        return none
+    }
+    proc _next() {
+        if length(self.left) == 0 { return none }
+        self.of := list_pop(self.left, 0)
+        self.kind := self.of[0]
+        self.name := devices.called(self.of[1])
+        self.until := time_ms() + PATIENCE
+        self.sending := 0
+        self.held := []
+        self.said := baum.Reader()
+        self.report := none
+        try {
+            self.d := link.Link(self.how.talk, self.of[1].path, {begun: proc(b) { return self._claim() }, lost: proc(code) { return self._lost(code) }})
+        } except e {
+            self.why := f"{e}"
+            self.d := none
+            self.left := []
+        }
+        return none
+    }
+    proc _claim() { return self.d.claim(self.of[2].number, proc(code, b) { return code < 0 ? self._not(code) : (self.kind == "hid" ? self._ask_hid() : self._ask_baum()) }) }
+    # This one is not to be had, or it is no display.
+    proc _not(code) {
+        if code != 0 {
+            self.why := link.why(code)
+            self.again := time_ms() + 10000
+        }
+        alloc d := self.d
+        self.d := none
+        if d != none { d.end() }
+        return self._gone()
+    }
+    proc _lost(code) {
+        self.d := none
+        self.why := link.why(code)
+        return self._gone()
+    }
+    proc _gone() {
+        if not self.ready { return none }
+        self.ready := false
+        # it may be there again, or have been plugged in anew
+        self.again := time_ms() + 2000
+        self.left := []
+        return self.on.size(0, 0, "")
+    }
+    proc _is(cells, rows) {
+        self.ready := true
+        self.left := []
+        self.why := ""
+        self.room := cells * rows
+        return self.on.size(cells, rows, self.name)
+    }
+
+    # --- one that describes itself ---
+
+    proc _ask_hid() {
+        return self.d.control(0x81, 6, 0x2200, self.of[2].number, LONGEST, none, proc(code, b) {
+            alloc r := code <= 0 ? none : hid.read(b)
+            if r == none { return self._not(code < 0 ? code : 0) }
+            self.report := r
+            self._listen_hid()
+            return self._is(r.cells, r.rows)
+        })
+    }
+    proc _listen_hid() {
+        alloc e := devices.endpoint(self.of[2], devices.INTERRUPT, true)
+        return self.d.take(e.address, e.size, proc(code, b) {
+            if code < 0 { return self._not(code) }
+            alloc keys := hid.pressed(self.report, b)
+            if keys != none { self._held(keys) }
+            return self.d == none ? none : self._listen_hid()
+        })
+    }
+    proc _send_hid(cells) {
+        alloc e := devices.endpoint(self.of[2], devices.INTERRUPT, false)
+        for [number, b] in hid.report(self.report, cells) {
+            self.sending := self.sending + 1
+            if e != none { self.d.send(e.address, b, proc(code, _) { return self._sent(code) }) } else { self.d.control(CLASS_OUT, SET_REPORT, 0x200 | number, self.of[2].number, 0, b, proc(code, _) { return self._sent(code) }) }
+        }
+        return none
+    }
+
+    # --- one of Baum's ---
+
+    proc _ask_baum() {
+        # the chip: begin anew, 19,200 bits a second, 8 bits and no parity, ready, and
+        # say what came in no later than after 30 ms
+        for [request, value] in [[0, 0], [3, 0x809C], [4, 8], [2, 0], [1, 0x303], [9, 30]] {
+            self.d.control(VENDOR_OUT, request, value, 0, 0, to_bytes([]), proc(code, b) { return none })
+        }
+        self._listen_baum()
+        return self._out_baum(baum.packet([baum.WHICH]))
+    }
+    proc _listen_baum() {
+        alloc e := devices.endpoint(self.of[2], devices.BULK, true)
+        return self.d.take(e.address, e.size, proc(code, b) {
+            if code < 0 { return self._not(code) }
+            # the first two bytes are about the line
+            for [what, value] in self.said.take(b[2:]) {
+                if what == "cells" { self._is(value, 1) } elif self.ready { self._held(value) }
+            }
+            return self.d == none ? none : self._listen_baum()
+        })
+    }
+    proc _out_baum(b) {
+        self.sending := self.sending + 1
+        return self.d.send(devices.endpoint(self.of[2], devices.BULK, false).address, b, proc(code, _) { return self._sent(code) })
+    }
+
+    # --- all of them ---
+
+    # Some say again and again what is held.
+    proc _held(keys) {
+        if keys == self.held { return none }
+        self.held := keys
+        return self.on.keys(keys)
+    }
+    proc show(cells) {
+        self.cells := cells
+        return self._send()
+    }
+    # What has changed again while something was on its way goes when that is there, and
+    # nothing between the two.
+    proc _send() {
+        if not self.ready or self.sending > 0 or self.cells == none { return none }
+        alloc cells := self.cells
+        self.cells := none
+        cells := [*cells[:self.room], *[0 for _ in length(cells)..self.room]]
+        return self.kind == "hid" ? self._send_hid(cells) : self._out_baum(baum.packet([baum.SHOW, *cells]))
+    }
+    proc _sent(code) {
+        self.sending := self.sending - 1
+        if code < 0 and self.d != none { return self._not(code) }
+        return self._send()
+    }
+
+    proc wants() {
+        if self.d == none {
+            self._look()
+            self._next()
+        }
+        if self.d == none { return [[], [], 1000] }
+        if not self.ready and time_ms() > self.until {
+            self._not(0)
+            return [[], [], 0]
+        }
+        alloc [r, w, _] := self.d.wants()
+        return [r, w, self.ready ? 1000 : 100]
+    }
+    proc turn(r, w) { return self.d == none ? none : self.d.turn(r, w) }
+    proc end() {
+        alloc d := self.d
+        self.d := none
+        self.ready := false
+        return d == none ? none : d.end()
+    }
+}
+
+# What may be a display: [[kind, device, interface], ...].
+proc candidates(where, files) {
+    alloc out := []
+    for d in devices.all_at(where, files) {
+        for i in d.interfaces {
+            if i.setting != 0 { continue }
+            if d.vendor == CHIP and d.product >= BAUM and d.product < BAUM + 8 and devices.endpoint(i, devices.BULK, true) != none and devices.endpoint(i, devices.BULK, false) != none { append(out, ["baum", d, i]) }
+            if i.cls == HID and devices.endpoint(i, devices.INTERRUPT, true) != none and may_be(described(where, d, i)) { append(out, ["hid", d, i]) }
+        }
+    }
+    return out
+}
+# Is there one that we may use? A key for logging in is a device of the same class, and
+# belongs to root.
+proc may_have(where, files) {
+    for [_, d, i] in candidates(where, files) {
+        try {
+            file_close(file_open(d.path, "rb"))
+            return true
+        } except e { }
+    }
+    return false
+}
+
+# The description of what an interface sends, where the system has read it: none where it
+# has not and nobody drives the interface, so that it can be asked, and false where
+# somebody does.
+proc described(where, d, i) {
+    alloc driven := false
+    try {
+        # "1-4:1.0" is interface 0 of what is at 1-4, in its first configuration
+        alloc at := f"{where}/{[n for n in read_dir(where) if str.starts_with(n, d.place + ":") and str.ends_with(n, f".{i.number}")][0]}"
+        for name in read_dir(at) {
+            if name == "driver" { driven := true }
+            if length(name) == 19 and name[4] == ":" and file_exists(f"{at}/{name}/report_descriptor") {
+                alloc h := file_open(f"{at}/{name}/report_descriptor", "rb")
+                try { return file_read(h, LONGEST) } finally { file_close(h) }
+            }
+        }
+    } except e { }
+    return driven ? false : none
+}
+# A keyboard or a mouse is never asked: the system would lose it for that time.
+proc may_be(b) { return b == none or type_of(b) != type_of(false) and hid.read(b) != none }
