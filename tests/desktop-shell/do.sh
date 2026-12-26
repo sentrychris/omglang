@@ -90,5 +90,13 @@ p = "paint"' ;;
     tone) echo $$ > "$DIR/tone.pid"; exec "$BIN/tone" 60 ;;
     quiet) kill "$(cat "$DIR/tone.pid")" ;;
     silence) kill "$(cat "$DIR/pulse.pid")" ;;
+    # which sound cards there are: "cards both", "cards one" or "cards none"
+    cards)
+        mkdir -p "$DIR/cards/dev" "$DIR/cards/proc/asound"
+        : > "$DIR/cards/new"
+        [ "$3" = none ] || echo " 0 [HDA            ]: HDA-Intel - HD Audio" >> "$DIR/cards/new"
+        [ "$3" = both ] && echo " 1 [USB            ]: USB-Audio - Test Headset" >> "$DIR/cards/new"
+        : >> "$DIR/cards/dev/dsp"; : >> "$DIR/cards/dev/dsp1"
+        mv "$DIR/cards/new" "$DIR/cards/proc/asound/cards" ;;
     kill) kill -9 "$(cat "$DIR/pid")" ;;
 esac
