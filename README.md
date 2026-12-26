@@ -969,6 +969,7 @@ OMG under [`std/`](std/). Import any module directly with
 | `std/heap` | Binary heap & priority queue `make_heap` / `make_min_heap` / `make_max_heap`, O(N log N) `heap_sort`, O(N log k) `nlargest` / `nsmallest` |
 | `std/set` | Insertion-ordered, cross-type-safe hash set `make` / `from_list` with `union`, `intersect`, `diff`, `sym_diff`, subset/superset/disjoint |
 | `std/url` | RFC 3986 `parse`, `format`, `encode_component`, `decode_component`, `parse_query`, `parse_query_pairs`, `build_query` (IPv6, userinfo, ports) |
+| `std/time` | Dates and time zones: `fields` and `moment` (year to millisecond and back), `date`, `format`, `parse_as` (patterns such as `%d.%m.%Y %H:%M`), `iso`, `parse` (ISO 8601), `add`, `days_between`, `start_of`, `week_of`, in any zone of the world |
 | `std/toml` | Pure-OMG TOML 1.0 `parse` and lossless `stringify` (tables, `[[arrays]]`, dotted keys, inline tables, multiline strings, Unicode escapes, radix ints) |
 | `std/ffi` | Native C FFI OOP wrappers: `Library` (`open`, `sym`, `call`, `bind` for 0–6 arg closures, `close`), `Buffer`, `Struct` / `StructInstance` (64-bit C ABI alignment, inline arrays), `Callback` (`Callback(sig, fn)` / `callback(sig, fn)` with `.ptr`, `.sig`, idempotent `.free()`), `sizeof`, `alignof`, `libc` |
 
@@ -1072,6 +1073,7 @@ Always available, no import needed.
 | `stdin_read_bytes()`           | slurp all of stdin to EOF as a byte list              |
 | **Real-time terminal I/O**     |                                                       |
 | `time_ms()`                    | the time of day, in ms since 1970                     |
+| `time_zone()`                  | the time zone of the machine, as the variable `TZ` would say it; `std/time` turns it into dates |
 | `time_set(ms)`                 | sets the clock of the machine; only its administrator may |
 | `clock_ms()`                   | ms on a clock that nobody sets, for how long something takes |
 | `time_us()`, `clock_us()`      | the same two in microseconds                          |
