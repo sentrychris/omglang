@@ -1,0 +1,675 @@
+;;;omg
+
+# tools/video/mkv.omg
+#
+# Reads Matroska and WebM files (.mkv, .webm, .mka): what is in them, and
+# their packets one after the other.
+#
+#     import "../audio/source.omg" as source
+#     import "mkv.omg" as mkv
+#     alloc f := mkv.open(source.File("film.mkv"))     # false: it is no such file
+#     f.want([1, 2])                                    # packets of these tracks
+#     alloc p := f.next()                               # false at the end
+#     f.seek(60000)                                     # go on from about there
+#
+# f.tracks says what is in the file, one dict for each track (see below),
+# f.length how long it is in milliseconds, 0 if nobody knows, f.title its
+# title. A packet is a dict: track, at (when it is shown, in microseconds),
+# long (how long, 0 if the file does not say), key (nothing before it is
+# needed to decode it), data, and skip (microseconds at its end that are not
+# to be heard).
+#
+# The file is read from front to back. seek(ms) goes to a place from which
+# everything that is shown at ms can be decoded: with the list of places that
+# most files have (Cues), else by looking for one.
+#
+# A file is a tree of elements, each a number that says what it is, its size
+# and its content. Those that are written while the film is still going on do
+# not know their size; then it ends where something begins that cannot be
+# in it. Broken files are read as far as they make sense.
+
+import "../lib/inflate.omg" as inflate
+
+# What can be in a cluster. Anything else ends one of unknown size.
+alloc IN_CLUSTER := {"231": 1, "163": 1, "160": 1, "167": 1, "171": 1, "175": 1, "22612": 1, "236": 1, "191": 1}
+alloc CLUSTER := 0x1F43B675
+alloc UNKNOWN := -1
+
+alloc KINDS := {"1": "video", "2": "sound", "17": "words"}
+
+proc known(table, key, other) { return has_key(table, key) ? table[key] : other }
+
+# A number that says itself how many bytes it has: [value, bytes], with the
+# mark for the length left in it if `marked`; false if it is not all there.
+proc number(b, p, marked) {
+    if p >= length(b) or b[p] == 0 { return false }
+    alloc n := 1
+    alloc bit := 128
+    loop b[p] & bit == 0 {
+        bit := bit >> 1
+        n += 1
+    }
+    if p + n > length(b) { return false }
+    alloc v := marked ? b[p] : b[p] & bit - 1
+    alloc full := b[p] & bit - 1 == bit - 1
+    for i in 1..n {
+        v := v << 8 | b[p + i]
+        full := full and b[p + i] == 255
+    }
+    return [not marked and full ? UNKNOWN : v, n]
+}
+
+proc whole(b) {
+    alloc v := 0
+    for i in 0..(length(b) > 8 ? 8 : length(b)) { v := v << 8 | b[i] }
+    return v
+}
+
+proc signed(b) {
+    alloc n := length(b)
+    if n == 0 or n > 8 { return 0 }
+    return whole(b) << 64 - 8 * n >> 64 - 8 * n
+}
+
+proc real(b) {
+    if length(b) == 8 { return bits_to_float(whole(b)) }
+    if length(b) != 4 { return 0.0 }
+    alloc v := whole(b)
+    alloc power := v >> 23 & 255
+    alloc part := v & 0x7FFFFF
+    if power == 255 { return 0.0 }
+    alloc r := power == 0 ? part * 2.0 ** -149 : (part | 0x800000) * 2.0 ** (power - 150)
+    return v >> 31 == 1 ? -r : r
+}
+
+proc text(b) {
+    alloc n := 0
+    loop n < length(b) and b[n] != 0 { n += 1 }
+    return bytes_to_string(b[0:n])
+}
+
+# The elements in b, as [what, content]. For those that are small enough to
+# be read as a whole.
+proc inside(b) {
+    alloc out := []
+    alloc p := 0
+    loop p < length(b) {
+        alloc id := number(b, p, true)
+        if id == false { break }
+        alloc size := number(b, p + id[1], false)
+        if size == false { break }
+        p += id[1] + size[1]
+        alloc end := size[0] < 0 or size[0] > length(b) - p ? length(b) : p + size[0]
+        append(out, [id[0], b[p:end]])
+        p := end
+    }
+    return out
+}
+
+# How much of an element other than a packet is read at most.
+alloc MOST := 1 << 26
+
+class File {
+    alloc length := 0
+    alloc title := ""
+
+    proc init(src) {
+        self.src := src
+        self.tracks := []
+        self.by_number := {}
+        self.unit := 1000000           # nanoseconds that the file counts in
+        self.from := 0                 # where the segment's content begins
+        self.first := -1               # and its first cluster
+        self.cues := []                # [microseconds, where the cluster is], in order
+        self.cues_at := -1
+        self.wanted := {}
+        self.start()
+    }
+
+    # The element at `at`: [what, where its content is, its size], or false.
+    proc element(at) {
+        alloc b := self.src.bytes(at, 12)
+        alloc id := number(b, 0, true)
+        if id == false or id[1] > 4 { return false }
+        alloc size := number(b, id[1], false)
+        if size == false { return false }
+        return [id[0], at + id[1] + size[1], size[0]]
+    }
+
+    proc content(e) {
+        alloc room := self.src.size - e[1]
+        alloc n := e[2] < 0 or e[2] > room ? room : e[2]
+        return self.src.bytes(e[1], n > MOST ? MOST : n)
+    }
+
+    proc start() {
+        self.at := 0                   # where the next element is
+        self.end := -1                 # where this cluster ends, -1: nobody knows
+        self.time := 0                 # its time
+        self.waiting := []             # packets that were found together
+        return none
+    }
+
+    # What stands in front of the packets. False if there are none.
+    proc begin() {
+        alloc e := self.element(0)
+        if e == false or e[0] != 0x1A45DFA3 { return false }
+        for x in inside(self.content(e)) {
+            if x[0] == 0x4282 and not text(x[1]) in ["matroska", "webm"] { return false }
+        }
+        alloc at := e[1] + e[2]
+        # the segment; other things may stand before it
+        loop true {
+            e := self.element(at)
+            if e == false { return false }
+            if e[0] == 0x18538067 { break }
+            if e[2] < 0 { return false }
+            at := e[1] + e[2]
+        }
+        self.from := e[1]
+        at := e[1]
+        alloc places := []
+        loop at < self.src.size {
+            e := self.element(at)
+            if e == false { break }
+            if e[0] == CLUSTER {
+                self.first := at
+                break
+            }
+            self.take(e, places)
+            if e[2] < 0 { break }
+            at := e[1] + e[2]
+        }
+        # what is behind the packets
+        for place in places {
+            if place[1] < self.from or place[1] >= self.src.size or (self.first >= 0 and place[1] <= self.first) { continue }
+            e := self.element(place[1])
+            if e != false and e[0] == place[0] { self.take(e, []) }
+        }
+        if length(self.tracks) == 0 or self.first < 0 { return false }
+        self.at := self.first
+        return true
+    }
+
+    proc take(e, places) {
+        if e[0] == 0x114D9B74 {
+            for x in inside(self.content(e)) {
+                if x[0] != 0x4DBB { continue }
+                alloc what := 0
+                alloc where := -1
+                for y in inside(x[1]) {
+                    if y[0] == 0x53AB { what := whole(y[1]) } elif y[0] == 0x53AC { where := whole(y[1]) }
+                }
+                if where >= 0 and where < self.src.size { append(places, [what, self.from + where]) }
+            }
+        } elif e[0] == 0x1549A966 {
+            alloc long := 0.0
+            for x in inside(self.content(e)) {
+                if x[0] == 0x2AD7B1 {
+                    alloc unit := whole(x[1])
+                    if unit > 0 and unit <= 1000000000 { self.unit := unit }
+                } elif x[0] == 0x4489 {
+                    long := real(x[1])
+                } elif x[0] == 0x7BA9 {
+                    self.title := text(x[1])
+                }
+            }
+            long := long * self.unit / 1000000.0
+            if long > 0.0 and long < 1.0e12 { self.length := floor(long) }
+        } elif e[0] == 0x1654AE6B {
+            if length(self.tracks) > 0 { return none }
+            for x in inside(self.content(e)) {
+                if x[0] == 0xAE { self.track(x[1]) }
+            }
+        } elif e[0] == 0x1C53BB6B {
+            # read when somebody wants to go somewhere
+            self.cues_at := e[1]
+            self.cues_long := e[2]
+        }
+        return none
+    }
+
+    proc track(b) {
+        alloc t := {
+            id: 0, kind: "", codec: "", config: to_bytes([]), language: "eng", name: "", chosen: true, forced: false,
+            width: 0, height: 0, shape: [0, 0], cut: [0, 0, 0, 0], colours: 2, full: false,
+            rate: 8000.0, channels: 1, depth: 0, each: 0, late: 0, front: to_bytes([]), packed: false
+        }
+        alloc tag := ""
+        for x in inside(b) {
+            alloc id := x[0]
+            alloc v := x[1]
+            if id == 0xD7 { t.id := whole(v) }
+            elif id == 0x83 { t.kind := known(KINDS, f"{whole(v)}", "") }
+            elif id == 0x86 { t.codec := text(v) }
+            elif id == 0x63A2 { t.config := v }
+            elif id == 0x22B59C { t.language := text(v) }
+            elif id == 0x22B59D { tag := text(v) }
+            elif id == 0x536E { t.name := text(v) }
+            elif id == 0x88 { t.chosen := whole(v) == 1 }
+            elif id == 0x55AA { t.forced := whole(v) == 1 }
+            elif id == 0x23E383 { t.each := whole(v) // 1000 }
+            elif id == 0x56AA { t.late := whole(v) // 1000 }
+            elif id == 0xE0 { self.video(t, v) }
+            elif id == 0xE1 {
+                for y in inside(v) {
+                    if y[0] == 0xB5 { t.rate := real(y[1]) }
+                    elif y[0] == 0x9F { t.channels := whole(y[1]) }
+                    elif y[0] == 0x6264 { t.depth := whole(y[1]) }
+                }
+            } elif id == 0x6D80 {
+                for y in inside(v) { if y[0] == 0x6240 and not self.coding(t, y[1]) { t.kind := "" } }
+            }
+        }
+        if tag != "" { t.language := tag }
+        if t.packed == "all" or t.packed == "private" { t.config := unpacked(t.config) }
+        if t.packed == "private" { t.packed := false }
+        if t.kind == "" or t.id == 0 { return none }
+        append(self.tracks, t)
+        self.by_number[f"{t.id}"] := t
+        return none
+    }
+
+    proc video(t, b) {
+        for x in inside(b) {
+            alloc id := x[0]
+            if id == 0xB0 { t.width := whole(x[1]) }
+            elif id == 0xBA { t.height := whole(x[1]) }
+            elif id == 0x54B0 { t.shape[0] := whole(x[1]) }
+            elif id == 0x54BA { t.shape[1] := whole(x[1]) }
+            elif id == 0x54CC { t.cut[0] := whole(x[1]) }
+            elif id == 0x54BB { t.cut[1] := whole(x[1]) }
+            elif id == 0x54DD { t.cut[2] := whole(x[1]) }
+            elif id == 0x54AA { t.cut[3] := whole(x[1]) }
+            elif id == 0x55B0 {
+                for y in inside(x[1]) {
+                    if y[0] == 0x55B1 { t.colours := whole(y[1]) } elif y[0] == 0x55B9 { t.full := whole(y[1]) == 2 }
+                }
+            }
+        }
+        return none
+    }
+
+    # A way in which the packets are packed. False: not one that is known.
+    proc coding(t, b) {
+        alloc scope := 1
+        alloc known := true
+        for x in inside(b) {
+            if x[0] == 0x5032 { scope := whole(x[1]) }
+            elif x[0] == 0x5033 { known := known and whole(x[1]) == 0 }
+            elif x[0] == 0x5034 {
+                alloc way := 0
+                alloc front := to_bytes([])
+                for y in inside(x[1]) {
+                    if y[0] == 0x4254 { way := whole(y[1]) } elif y[0] == 0x4255 { front := y[1] }
+                }
+                if way == 3 {
+                    # the same bytes in front of each packet, that are left out
+                    if scope & 1 == 1 { t.front := front }
+                } elif way == 0 {
+                    t.packed := scope & 3 == 3 ? "all" : scope & 1 == 1 ? "packets" : "private"
+                } else {
+                    known := false
+                }
+            }
+        }
+        return known
+    }
+
+    # Packets of these tracks only, from now on.
+    proc want(ids) {
+        self.wanted := {}
+        for id in ids { self.wanted[f"{id}"] := true }
+        return none
+    }
+
+    # The next packet, false at the end of the file.
+    proc next() {
+        loop length(self.waiting) == 0 {
+            if self.at >= self.src.size { return false }
+            if self.end >= 0 and self.at >= self.end { self.end := -1 }
+            alloc e := self.element(self.at)
+            if e == false {
+                if not self.further() { return false }
+                continue
+            }
+            if e[0] == CLUSTER {
+                self.end := e[2] < 0 ? -1 : e[1] + e[2]
+                self.at := e[1]
+                continue
+            }
+            if e[2] < 0 {
+                # nothing that belongs here has no size
+                self.at := e[1]
+                if not self.further() { return false }
+                continue
+            }
+            alloc size := e[2]
+            if size > self.src.size - e[1] { size := self.src.size - e[1] }
+            if e[0] == 0xE7 {
+                self.time := whole(self.src.bytes(e[1], size > 8 ? 8 : size))
+            } elif e[0] == 0xA3 {
+                self.block(e[1], size, 0, none, 0)
+            } elif e[0] == 0xA0 {
+                self.group(e[1], e[1] + size)
+            }
+            self.at := e[1] + size
+        }
+        alloc first := self.waiting[0]
+        self.waiting := self.waiting[1:]
+        return first
+    }
+
+    # Something is broken here: go on with the next cluster.
+    proc further() {
+        alloc at := self.cluster_from(self.at + 1, self.src.size)
+        if at < 0 { return false }
+        self.at := at
+        self.end := -1
+        return true
+    }
+
+    proc group(at, end) {
+        alloc block := false
+        alloc long := 0
+        alloc key := true
+        alloc skip := 0
+        loop at < end {
+            alloc e := self.element(at)
+            if e == false or e[2] < 0 or e[2] > end - e[1] { break }
+            if e[0] == 0xA1 { block := e }
+            elif e[0] == 0x9B { long := whole(self.src.bytes(e[1], e[2] > 8 ? 8 : e[2])) }
+            elif e[0] == 0xFB { key := false }
+            elif e[0] == 0x75A2 { skip := signed(self.src.bytes(e[1], e[2] > 8 ? 8 : e[2])) }
+            at := e[1] + e[2]
+        }
+        if block != false { self.block(block[1], block[2], long, key, skip) }
+        return none
+    }
+
+    # The packets of a block go into self.waiting. One that is not in a group
+    # says itself whether it is a key.
+    proc block(at, size, long, key, skip) {
+        alloc b := self.src.bytes(at, size < 16 ? size : 16)
+        alloc id := number(b, 0, false)
+        if id == false or length(b) < id[1] + 3 or not has_key(self.wanted, f"{id[0]}") or not has_key(self.by_number, f"{id[0]}") { return none }
+        alloc t := self.by_number[f"{id[0]}"]
+        alloc p := id[1]
+        alloc after := b[p] << 8 | b[p + 1]
+        if after > 32767 { after -= 65536 }
+        alloc flags := b[p + 2]
+        p += 3
+        if key == none { key := flags & 128 != 0 }
+        b := self.src.bytes(at + p, size - p)
+        alloc when := self.micro(self.time + after) - t.late
+        long := self.micro(long)
+        alloc parts := flags >> 1 & 3 == 0 ? [b] : laced(b, flags >> 1 & 3)
+        if long > 0 and length(parts) > 1 { long := long // length(parts) }
+        if long == 0 { long := t.each }
+        for i, part in parts {
+            if t.packed == "all" or t.packed == "packets" { part := unpacked(part) }
+            if length(t.front) > 0 { part := t.front + part }
+            append(self.waiting, {
+                track: t.id, at: when + i * long, long: long, key: key, data: part,
+                skip: i == length(parts) - 1 and skip > 0 ? skip // 1000 : 0
+            })
+        }
+        return none
+    }
+
+    # --- going somewhere else -----------------------------------------------------
+
+    # From where all that is shown at `ms` can be decoded.
+    proc seek(ms) {
+        self.start()
+        self.at := self.first
+        if ms <= 0 { return none }
+        self.read_cues()
+        alloc us := ms * 1000
+        alloc best := -1
+        for cue in self.cues {
+            if cue[0] > us { break }
+            best := cue[1]
+        }
+        if best < 0 and length(self.cues) == 0 { best := self.look_for(us) }
+        self.start()
+        self.at := best >= 0 ? best : self.first
+        return none
+    }
+
+    # Microseconds from what the file counts in. A broken one may say anything.
+    proc micro(ticks) {
+        alloc most := (1 << 61) // self.unit
+        return (ticks < -most ? -most : ticks > most ? most : ticks) * self.unit // 1000
+    }
+
+    proc read_cues() {
+        if self.cues_at < 0 { return none }
+        alloc at := self.cues_at
+        self.cues_at := -1
+        alloc times := {}
+        for x in inside(self.content([0, at, self.cues_long])) {
+            if x[0] != 0xBB { continue }
+            alloc when := -1
+            alloc where := -1
+            for y in inside(x[1]) {
+                if y[0] == 0xB3 {
+                    when := self.micro(whole(y[1]))
+                } elif y[0] == 0xB7 {
+                    alloc good := false
+                    alloc place := -1
+                    for z in inside(y[1]) {
+                        if z[0] == 0xF7 {
+                            alloc t := known(self.by_number, f"{whole(z[1])}", none)
+                            good := t != none and (t.kind == "video" or not self.has_video())
+                        } elif z[0] == 0xF1 {
+                            place := self.from + whole(z[1])
+                        }
+                    }
+                    if good and place >= self.first and place < self.src.size { where := place }
+                }
+            }
+            if when >= 0 and where >= 0 and (length(self.cues) == 0 or self.cues[length(self.cues) - 1][0] <= when) {
+                append(self.cues, [when, where])
+            }
+        }
+        # are they places of clusters at all?
+        if length(self.cues) > 0 {
+            alloc e := self.element(self.cues[length(self.cues) - 1][1])
+            if e == false or e[0] != CLUSTER { self.cues := [] }
+        }
+        return none
+    }
+
+    proc has_video() {
+        for t in self.tracks { if t.kind == "video" { return true } }
+        return false
+    }
+
+    # Where the first cluster at `at` or after it is, -1 if there is none
+    # before `until`.
+    proc cluster_from(at, until) {
+        loop at < until {
+            alloc b := self.src.bytes(at, 65536 + 3)
+            alloc i := 0
+            loop i + 3 < length(b) {
+                if b[i] == 0x1F and b[i + 1] == 0x43 and b[i + 2] == 0xB6 and b[i + 3] == 0x75 and self.cluster_time(at + i) >= 0 {
+                    return at + i
+                }
+                i += 1
+            }
+            at += 65536
+        }
+        return -1
+    }
+
+    # Its time in microseconds, -1 if there is no cluster here.
+    proc cluster_time(at) {
+        alloc e := self.element(at)
+        if e == false or e[0] != CLUSTER { return -1 }
+        alloc p := e[1]
+        for i in 0..4 {
+            alloc x := self.element(p)
+            if x == false or x[2] < 0 or not has_key(IN_CLUSTER, f"{x[0]}") { return -1 }
+            if x[0] == 0xE7 { return self.micro(whole(self.src.bytes(x[1], x[2] > 8 ? 8 : x[2]))) }
+            p := x[1] + x[2]
+        }
+        return -1
+    }
+
+    # Without cues: the last cluster before `us` that has a key of the first
+    # wanted track in it, found by halving what is left again and again.
+    proc look_for(us) {
+        alloc low := self.first
+        alloc high := self.src.size
+        loop high - low > 65536 {
+            alloc middle := low + (high - low) // 2
+            alloc at := self.cluster_from(middle, high)
+            if at < 0 or self.cluster_time(at) > us { high := middle } else { low := at }
+        }
+        # no key may be in this one: go back, further each time
+        alloc back := 1 << 19
+        loop true {
+            alloc found := self.last_key(low, us)
+            if found >= 0 or low <= self.first { return found }
+            alloc from := low - back < self.first ? self.first : low - back
+            alloc before := self.cluster_from(from, low)
+            low := before < 0 or before >= low ? self.first : before
+            back := back * 4
+        }
+    }
+
+    # Where the last cluster is that begins at `at` or after it, and has a key
+    # that is shown at `us` or before. -1: none.
+    proc last_key(at, us) {
+        alloc best := -1
+        self.start()
+        self.at := at
+        loop true {
+            alloc here := self.at
+            alloc e := self.element(here)
+            if e == false or e[0] != CLUSTER {
+                here := self.cluster_from(here, self.src.size)
+                if here < 0 { break }
+                e := self.element(here)
+            }
+            alloc time := self.cluster_time(here)
+            if time > us { break }
+            alloc key := false
+            self.at := here
+            loop true {
+                alloc p := self.next()
+                if p == false { break }
+                if p.at > us { break }
+                if p.key { key := true }
+                alloc then := self.element(self.at)
+                if then == false or then[0] == CLUSTER or not has_key(IN_CLUSTER, f"{then[0]}") { break }
+            }
+            if key { best := here }
+            alloc next := e[2] < 0 ? self.cluster_from(here + 4, self.src.size) : e[1] + e[2]
+            if next < 0 or next >= self.src.size { break }
+            self.start()
+            self.at := next
+        }
+        self.start()
+        return best
+    }
+
+    # How long the film is if the file does not say: when its last packet is.
+    proc measure() {
+        if self.length > 0 { return self.length }
+        alloc back := 1 << 20
+        alloc size := self.src.size
+        alloc last := -1
+        loop last < 0 {
+            alloc at := size - back < self.first ? self.first : size - back
+            loop at >= 0 {
+                at := self.cluster_from(at, size)
+                if at >= 0 {
+                    last := at
+                    at += 4
+                }
+            }
+            if back > size { break }
+            back := back * 8
+        }
+        if last < 0 { return 0 }
+        alloc before := self.wanted
+        self.want([t.id for t in self.tracks])
+        self.start()
+        self.at := last
+        alloc end := 0
+        loop true {
+            alloc p := self.next()
+            if p == false { break }
+            if p.at + p.long > end { end := p.at + p.long }
+        }
+        self.wanted := before
+        self.start()
+        self.at := self.first
+        self.length := end // 1000
+        return self.length
+    }
+
+    proc close() { return self.src.close() }
+}
+
+proc unpacked(b) {
+    # nobody says how much it is
+    alloc room := 65536
+    loop true {
+        alloc r := inflate.first(b, room)
+        if r[1] < room or room >= MOST { return to_bytes(r[0][0:r[1]]) }
+        room := room * 8
+    }
+}
+
+# Several packets in one block. Their sizes stand in front, but for the last.
+proc laced(b, how) {
+    if length(b) < 1 { return [] }
+    alloc many := b[0] + 1
+    alloc p := 1
+    alloc sizes := []
+    alloc sum := 0
+    if how == 2 {
+        for i in 0..many { append(sizes, (length(b) - 1) // many) }
+    } else {
+        for i in 0..many - 1 {
+            alloc size := 0
+            if how == 1 {
+                loop p < length(b) and b[p] == 255 {
+                    size += 255
+                    p += 1
+                }
+                if p >= length(b) { return [] }
+                size += b[p]
+                p += 1
+            } else {
+                alloc v := number(b, p, false)
+                if v == false { return [] }
+                p += v[1]
+                # after the first how much larger or smaller each is
+                size := i == 0 ? v[0] : sizes[i - 1] + v[0] - ((1 << 7 * v[1] - 1) - 1)
+            }
+            if size < 0 { return [] }
+            append(sizes, size)
+            sum += size
+        }
+        if sum > length(b) - p { return [] }
+        append(sizes, length(b) - p - sum)
+    }
+    alloc out := []
+    for size in sizes {
+        if p + size > length(b) { break }
+        append(out, b[p:p + size])
+        p += size
+    }
+    return out
+}
+
+proc open(src) {
+    try {
+        alloc f := File(src)
+        return f.begin() ? f : false
+    } except e { return false }
+}
