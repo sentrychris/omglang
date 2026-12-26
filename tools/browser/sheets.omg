@@ -1,0 +1,766 @@
+;;;omg
+
+# tools/browser/sheets.omg
+#
+# Style sheets for scripts: el.sheet, document.styleSheets, new CSSStyleSheet() and
+# the objects of rules in them (CSSOM). rules.omg cuts sheets into rules and writes
+# them; this file is about the objects.
+#
+# A sheet is a dict, kept with its element as node.cssom:
+#
+#     node       the number of the element, -1 for a sheet without one
+#     rules      its rules, or false until a script asks for them
+#     text       the text that they are cut from
+#     changed    has a script changed them?
+#     queries    of its media, once a script has set them, or false: the element says it
+#     off        is it switched off?
+#     h          its object
+#     address, open    where it is from, and may scripts of the page read it?
+#     made       is it a script's own?
+#
+# The object of a sheet holds {is: "sheet", x: the sheet, list, media}, that of a rule
+# {is: "rule", x: the rule, sheet, up, list, style, media}, of a list of rules {is: "list",
+# x: the rules, all: their objects, of}, and of its media {is: "media", x: the sheet
+# or the rule, of}. The numbers of objects among them are 0 for those that nobody
+# has asked for yet; dom.omg tells the collector about them (held()).
+
+import "js/core.omg" as c
+import "js/lib_promise.omg" as promise
+import "rules.omg" as rules
+import "selectors.omg" as selectors
+import "blocks.omg" as blocks
+import "css.omg" as css
+import "tokens.omg" as tokens
+import "util.omg" as u
+
+alloc X := c.exports()
+alloc H := X["H"]
+alloc U := none                # undefined
+alloc MISS := [0]              # "not here", for the engine
+alloc arg := X["arg"]
+alloc to_str := X["to_str"]
+alloc D := {}                  # what dom.omg lends: P, face, iface_with, accessor, constant, error, exception, number, style, wrap, node, changed
+
+# An interface: `reads` are its properties, each a proc that is given the object, or
+# two when it can be set; `does` its methods, each with how many arguments it has.
+proc face(name, parent, reads, does) {
+    D["iface"](name, parent)
+    fill(name, reads, does)
+}
+
+proc fill(name, reads, does) {
+    alloc proto := D["P"][name]
+    for key, what in reads {
+        alloc both := type_of(what) == 5
+        D["accessor"](proto, key, X["new_native_with"](read_it, "get " + key, 0, both ? what[0] : what), both ? X["new_native_with"](write_it, "set " + key, 1, what[1]) : 0)
+    }
+    for key, what in does {
+        X["def"](proto, key, what[0], what[1])
+    }
+}
+
+proc read_it(this, args) {
+    alloc what := X["native_data"]()
+    return what(ours(this))
+}
+
+proc write_it(this, args) {
+    alloc what := X["native_data"]()
+    what(ours(this), arg(args, 0))
+    return U
+}
+
+proc ours(this) { return type_of(this) == 2 and this != 0 and H[this][0] == D["number"] ? this : illegal() }
+
+alloc NUMBERS := {STYLE: 1, CHARSET: 2, IMPORT: 3, MEDIA: 4, FONT_FACE: 5, PAGE: 6, MARGIN: 9, NAMESPACE: 10, KEYFRAMES: 7, KEYFRAME: 8, COUNTER_STYLE: 11, FONT_FEATURE_VALUES: 14, SUPPORTS: 12}
+
+proc illegal() { X["throw_type"]("Illegal invocation") }
+proc make(face, x) {
+    alloc h := X["new_obj"](D["number"], D["P"][face])
+    H[h][3] := x
+    return h
+}
+
+# What the object `this` holds, if it is one of ours and of this sort
+proc mine(this, what) {
+    if type_of(this) != 2 or this == 0 or H[this][0] != D["number"] or H[this][3]["is"] != what {
+        illegal()
+    }
+    return H[this][3]
+}
+
+# The objects that one of ours keeps
+proc held(x) {
+    alloc out := x["is"] == "list" ? [x.of] + x.all : x["is"] == "rule" ? [x.sheet, x.up, x.list, x.style, x.media] : x["is"] == "sheet" ? [x.list, x.media] : x["is"] == "media" ? [x.of] : []
+    return [h for h in out if h != 0]
+}
+
+# --- sheets -------------------------------------------------------------------------------------------
+
+proc new_sheet(node, text, address, open) {
+    alloc x := {node: node, rules: false, text: text, changed: false, queries: false, off: false, h: 0, address: address, open: open, made: false}
+    x.h := make("CSSStyleSheet", {"is": "sheet", x: x, list: 0, media: 0})
+    return x
+}
+
+proc rules_of(x) {
+    if x.rules == false {
+        x.rules := rules.read(x.text)
+    }
+    return x.rules
+}
+
+# The text of a sheet for css.omg, false when it is still that of the element.
+proc text_of(x) { return x.changed ? rules.source(x.rules) : x.made ? x.text : false }
+
+# The sheet of a script counts from now on, or no longer, or says something else.
+proc sheet_changed(h) {
+    alloc x := H[h][3].x
+    if x.node >= 0 or x.made {
+        D["changed"]()
+    }
+}
+
+# `new CSSStyleSheet({media: "print", disabled: true})`
+proc n_new_sheet(this, args) {
+    if type_of(X["new_target"]()) == 0 {
+        X["throw_type"]("Failed to construct 'CSSStyleSheet': Please use the 'new' operator, this DOM object constructor cannot be called as a function.")
+    }
+    alloc x := new_sheet(-1, "", "", true)
+    x.made := true
+    alloc says := arg(args, 0)
+    if type_of(says) == 2 and says != 0 {
+        alloc media := X["get"](says, "media")
+        if type_of(media) != 0 {
+            x.queries := css.media_list(to_str(media))
+        }
+        x.off := X["to_bool"](X["get"](says, "disabled"))
+    }
+    return x.h
+}
+
+# Its rules, if the page may read them
+proc list_for(p, what) {
+    alloc x := p.x
+    if not x.open {
+        D["error"]("SecurityError", f"Failed to {what} 'CSSStyleSheet': Cannot access rules")
+    }
+    return rules_of(x)
+}
+
+proc g_rules(this) {
+    alloc p := mine(this, "sheet")
+    alloc list := list_for(p, "read the 'cssRules' property from")
+    if p.list == 0 or H[p.list][3].x != list {
+        p.list := make("CSSRuleList", {"is": "list", x: list, all: [0 for rule in list], of: this})
+    }
+    return p.list
+}
+
+# Which rules may stand before one of this kind, and which not behind it
+proc rank(rule) { return rule.kind == "import" ? 1 : rule.kind == "namespace" ? 2 : rule.kind == "layers" ? 0 : 3 }
+
+proc fits_at(list, at, rule) {
+    alloc own := rank(rule)
+    if own == 0 {
+        return true
+    }
+    for i, other in list {
+        alloc its := rank(other)
+        if its != 0 and (i < at ? its > own : its < own) {
+            return false
+        }
+    }
+    return true
+}
+
+proc index_of(args, i, most, what) {
+    alloc at := X["to_uint32"](arg(args, i))
+    if at > most {
+        D["error"]("IndexSizeError", f"{what}: The index provided ({int(at)}) is larger than the maximum index ({most}).")
+    }
+    return int(at)
+}
+
+proc need(args, n, what) {
+    if length(args) < n {
+        X["throw_type"](f"{what}: {n} argument{n == 1 ? "" : "s"} required, but only {length(args)} present.")
+    }
+}
+
+proc insert(this, text, at, what) {
+    alloc p := mine(this, "sheet")
+    alloc list := rules_of(p.x)
+    alloc rule := rules.one(text, "")
+    if rule == false {
+        D["error"]("SyntaxError", f"{what}: Failed to parse the rule '{text}'.")
+    }
+    if p.x.made and rule.kind == "import" {
+        D["error"]("SyntaxError", f"{what}: Can't insert @import rules into a constructed stylesheet.")
+    }
+    if rule.kind == "namespace" and length([1 for other in list if not (other.kind in ["import", "namespace"])]) > 0 {
+        D["error"]("InvalidStateError", what + ": Failed to insert the rule")
+    }
+    if not fits_at(list, at, rule) {
+        D["error"]("HierarchyRequestError", what + ": Failed to insert the rule.")
+    }
+    put_in(p, list, at, rule)
+    p.x.changed := true
+    sheet_changed(this)
+}
+
+proc insert_at(list, at, v) {
+    append(list, v)
+    alloc i := length(list) - 1
+    loop i > at {
+        list[i] := list[i - 1]
+        i -= 1
+    }
+    list[at] := v
+}
+
+# A rule into a list, and into its object, if there is one
+proc put_in(p, list, at, rule) {
+    insert_at(list, at, rule)
+    if p.list != 0 {
+        insert_at(H[p.list][3].all, at, 0)
+    }
+}
+
+# ... and out of it. What a script still holds of it belongs to nothing.
+proc take_from(p, list, at) {
+    list_pop(list, at)
+    if p.list != 0 {
+        alloc h := list_pop(H[p.list][3].all, at)
+        if h != 0 {
+            alone(h)
+        }
+    }
+}
+
+proc alone(h) {
+    H[h][3].up := 0
+    leave(h)
+}
+
+proc leave(h) {
+    alloc p := H[h][3]
+    p.sheet := 0
+    if p.list != 0 {
+        for kid in H[p.list][3].all {
+            if kid != 0 {
+                leave(kid)
+            }
+        }
+    }
+}
+
+proc n_insert(this, args) {
+    alloc what := "Failed to execute 'insertRule' on 'CSSStyleSheet'"
+    need(args, 1, what)
+    alloc list := list_for(mine(this, "sheet"), "execute 'insertRule' on")
+    alloc text := to_str(args[0])
+    alloc at := index_of(args, 1, length(list), what)
+    insert(this, text, at, what)
+    return at * 1.0
+}
+
+proc n_delete(this, args) {
+    alloc what := "Failed to execute 'deleteRule' on 'CSSStyleSheet'"
+    need(args, 1, what)
+    return delete_at(this, args, what)
+}
+
+proc n_remove(this, args) { return delete_at(this, args, "Failed to execute 'removeRule' on 'CSSStyleSheet'") }
+
+proc delete_at(this, args, what) {
+    alloc p := mine(this, "sheet")
+    alloc list := list_for(p, u.replace(what, "Failed to ", "")[:u.find(what, " on ") - 10] + " on")
+    alloc at := index_of(args, 0, length(list) - 1, what)
+    take_from(p, list, at)
+    p.x.changed := true
+    sheet_changed(this)
+    return U
+}
+
+# sheet.addRule("a", "color: red"), of old
+proc n_add(this, args) {
+    alloc list := list_for(mine(this, "sheet"), "execute 'addRule' on")
+    alloc selector := type_of(arg(args, 0)) == 0 ? "undefined" : to_str(args[0])
+    alloc says := type_of(arg(args, 1)) == 0 ? "undefined" : to_str(args[1])
+    alloc at := type_of(arg(args, 2)) == 0 ? length(list) : index_of(args, 2, length(list), "Failed to execute 'addRule' on 'CSSStyleSheet'")
+    insert(this, f"{selector} {"{"} {says} {"}"}", at, "Failed to execute 'addRule' on 'CSSStyleSheet'")
+    return -1.0
+}
+
+# The whole text anew, for the sheets of scripts
+proc replace(this, args, what) {
+    alloc p := mine(this, "sheet")
+    need(args, 1, what)
+    if not p.x.made {
+        return D["exception"]("NotAllowedError", f"{what}: Can't call {str_find(what, "Sync") > 0 ? "replaceSync" : "replace"} on non-constructed CSSStyleSheets.")
+    }
+    if p.list != 0 {
+        for h in H[p.list][3].all {
+            if h != 0 {
+                alone(h)
+            }
+        }
+    }
+    p.list := 0
+    p.x.rules := [rule for rule in rules.read(to_str(args[0])) if rule.kind != "import"]
+    p.x.changed := true
+    sheet_changed(this)
+    return U
+}
+
+proc n_replace_sync(this, args) {
+    alloc wrong := replace(this, args, "Failed to execute 'replaceSync' on 'CSSStyleSheet'")
+    if wrong != U {
+        X["throw_val"](wrong)
+    }
+    return U
+}
+
+proc n_replace(this, args) {
+    alloc wrong := replace(this, args, "Failed to execute 'replace' on 'CSSStyleSheet'")
+    alloc p := promise.new_promise()
+    if wrong == U {
+        promise.resolve_promise(p, this)
+    } else {
+        promise.reject_promise(p, wrong)
+    }
+    return p
+}
+
+proc element_of(this) {
+    alloc x := mine(this, "sheet").x
+    return x.node < 0 ? false : D["node"](x.node)
+}
+
+proc g_owner(this) {
+    alloc node := element_of(this)
+    return node == false ? 0 : D["wrap"](node)
+}
+
+proc g_title(this) {
+    alloc node := element_of(this)
+    return node != false and has_key(node.attrs, "title") and node.attrs["title"] != "" ? node.attrs["title"] : 0
+}
+
+proc g_address(this) {
+    alloc x := mine(this, "sheet").x
+    return x.address == "" ? 0 : x.address
+}
+
+proc g_off(this) { return mine(this, "sheet").x.off }
+
+proc switch(x, off) {
+    if x.off != off {
+        x.off := off
+        sheet_changed(x.h)
+    }
+}
+
+proc s_off(this, v) { switch(mine(this, "sheet").x, X["to_bool"](v)) }
+
+# --- media ------------------------------------------------------------------------------------------------
+
+# The queries of a sheet or a rule
+proc queries_of(x) {
+    if has_key(x, "h") and x.queries == false {
+        alloc node := x.node < 0 ? false : D["node"](x.node)
+        return css.media_list(node != false and has_key(node.attrs, "media") ? node.attrs["media"] : "")
+    }
+    return x.queries
+}
+
+proc g_media(this) {
+    alloc p := H[this][3]
+    if p.media == 0 {
+        p.media := make("MediaList", {"is": "media", x: p.x, of: this})
+    }
+    return p.media
+}
+
+proc s_media(this, v) { set_queries(H[g_media(this)][3], css.media_list(words_of(v))) }
+
+proc words_of(v) { return type_of(v) == 2 and v == 0 ? "" : to_str(v) }
+
+proc set_queries(p, list) {
+    p.x.queries := list
+    if has_key(p.x, "h") {
+        sheet_changed(p.of)
+    } else {
+        rule_changed(p.of)
+    }
+}
+
+proc media_text(this) { return list_join(queries_of(mine(this, "media").x), ", ") }
+proc g_media_length(this) { return length(queries_of(mine(this, "media").x)) * 1.0 }
+proc s_media_text(this, v) { set_queries(mine(this, "media"), css.media_list(words_of(v))) }
+proc n_media_string(this, args) { return media_text(this) }
+
+proc n_media_item(this, args) {
+    alloc list := queries_of(mine(this, "media").x)
+    need(args, 1, "Failed to execute 'item' on 'MediaList'")
+    alloc i := X["to_uint32"](args[0])
+    return i < length(list) ? list[int(i)] : 0
+}
+
+# One query as its list writes it, for the two that take it by its text
+proc one_query(args, what) {
+    need(args, 1, f"Failed to execute '{what}' on 'MediaList'")
+    alloc list := css.media_list(to_str(args[0]))
+    return length(list) == 1 ? list[0] : ""
+}
+
+proc n_append_medium(this, args) {
+    alloc p := mine(this, "media")
+    alloc one := one_query(args, "appendMedium")
+    alloc list := queries_of(p.x)
+    if one != "" and not (one in list) {
+        set_queries(p, list + [one])
+    }
+    return U
+}
+
+proc n_delete_medium(this, args) {
+    alloc p := mine(this, "media")
+    alloc one := one_query(args, "deleteMedium")
+    alloc list := queries_of(p.x)
+    if not (one in list) {
+        D["error"]("NotFoundError", f"Failed to execute 'deleteMedium' on 'MediaList': Failed to delete '{to_str(args[0])}'.")
+    }
+    set_queries(p, [each for each in list if each != one])
+    return U
+}
+
+# --- rules ------------------------------------------------------------------------------------------------------
+
+proc rule_at(h, i) {
+    alloc p := H[h][3]
+    if p.all[i] == 0 {
+        alloc above := H[p.of][3]
+        alloc in_rule := above["is"] == "rule"
+        p.all[i] := make(rules.TYPES[p.x[i].kind][1], {"is": "rule", x: p.x[i], sheet: in_rule ? above.sheet : p.of, up: in_rule ? p.of : 0, list: 0, style: 0, media: 0})
+    }
+    return p.all[i]
+}
+
+# A rule is not as it was written any longer, and nor are those around it.
+proc rule_changed(h) {
+    alloc p := H[h][3]
+    loop true {
+        p.x.raw := false
+        if p.up == 0 {
+            break
+        }
+        p := H[p.up][3]
+    }
+    if p.sheet != 0 {
+        H[p.sheet][3].x.changed := true
+        sheet_changed(p.sheet)
+    }
+}
+
+# The rule that `this` is, one of these kinds
+proc rule_of(this, kinds) {
+    alloc p := mine(this, "rule")
+    if not (p.x.kind in kinds) {
+        illegal()
+    }
+    return p.x
+}
+
+proc g_type(this) { return rules.TYPES[mine(this, "rule").x.kind][0] * 1.0 }
+proc g_rule_text(this) { return rules.text(mine(this, "rule").x) }
+proc g_parent(this) { return mine(this, "rule").up }
+proc g_sheet(this) { return mine(this, "rule").sheet }
+proc ignored(this, v) { return mine(this, "rule") }
+
+proc g_selector(this) { return rule_of(this, ["style", "page"]).selector }
+
+proc s_selector(this, v) {
+    alloc p := mine(this, "rule")
+    alloc rule := rule_of(this, ["style", "page"])
+    alloc said := rule.kind == "page" ? u.trim(to_str(v)) : in_style(p) ? selectors.nested(to_str(v)) : selectors.text(to_str(v))
+    if said != false {
+        rule.selector := said
+        rule_changed(this)
+    }
+}
+
+# Is a rule inside of one for elements?
+proc in_style(p) {
+    loop p.up != 0 {
+        p := H[p.up][3]
+        if p.x.kind == "style" {
+            return true
+        }
+    }
+    return false
+}
+
+# rule.style: an object of the same class as el.style, that asks here
+proc g_style(this) {
+    alloc p := mine(this, "rule")
+    if p.style == 0 {
+        p.style := X["new_obj"](D["style"], D["P"]["CSSStyleDeclaration"])
+        H[p.style][3] := {of: this}
+    }
+    return p.style
+}
+
+proc s_style(this, v) {
+    alloc rule := mine(this, "rule").x
+    if not has_key(rule, "says") {
+        rule.block := blocks.read_as(words_of(v), false)
+        rule_changed(this)
+    }
+}
+
+# for styles.omg: the declarations of the rule with this object, and that they are new
+proc block(h) { return rules.block(H[h][3].x) }
+
+proc is_fixed(h) { return has_key(H[h][3].x, "says") }
+
+proc set_block(h, list) {
+    alloc rule := H[h][3].x
+    rule.block := list
+    rule_changed(h)
+}
+
+# -- those with others inside
+
+proc g_kids(this) {
+    alloc p := mine(this, "rule")
+    if type_of(p.x.kids) != 5 {
+        illegal()
+    }
+    if p.list == 0 {
+        p.list := make("CSSRuleList", {"is": "list", x: p.x.kids, all: [0 for rule in p.x.kids], of: this})
+    }
+    return p.list
+}
+
+proc in_group(what) { return f"Failed to execute '{what}' on 'CSSGroupingRule'" }
+
+proc n_group_insert(this, args) {
+    alloc p := mine(this, "rule")
+    alloc what := in_group("insertRule")
+    need(args, 1, what)
+    g_kids(this)
+    alloc text := to_str(args[0])
+    alloc at := X["to_uint32"](arg(args, 1))
+    if at > length(p.x.kids) {
+        D["error"]("IndexSizeError", f"{what}: the index {int(at)} must be less than or equal to the length of the rule list.")
+    }
+    alloc nested := p.x.kind == "style" or in_style(p)
+    alloc rule := rules.one(text, nested ? "nest" : "")
+    if rule == false {
+        D["error"]("SyntaxError", f"{what}: the rule '{text}' is invalid and cannot be parsed.")
+    }
+    if rule.kind == "import" {
+        D["error"]("HierarchyRequestError", what + ": '@import' rules cannot be inserted inside a group rule.")
+    }
+    if rule.kind == "namespace" {
+        D["error"]("HierarchyRequestError", what + ": '@namespace' rules cannot be inserted inside a group rule.")
+    }
+    put_in(p, p.x.kids, int(at), rule)
+    rule_changed(this)
+    return at * 1.0
+}
+
+proc n_group_delete(this, args) {
+    alloc p := mine(this, "rule")
+    alloc what := in_group("deleteRule")
+    need(args, 1, what)
+    g_kids(this)
+    alloc at := X["to_uint32"](args[0])
+    if at >= length(p.x.kids) {
+        D["error"]("IndexSizeError", f"{what}: the index {int(at)} is greater than the length of the rule list.")
+    }
+    take_from(p, p.x.kids, int(at))
+    rule_changed(this)
+    return U
+}
+
+proc g_condition(this) { return rules.condition(rule_of(this, ["media", "supports", "container"])) }
+
+# -- what is said in one kind only
+
+# A property that reads rule[key]; "" stands for what is not there
+proc says(kinds, key) {
+    return proc(this) {
+        alloc rule := rule_of(this, kinds)
+        return rule[key] == false ? 0 : rule[key]
+    }
+}
+
+# ... or a line of a rule that is about no element
+proc line(kind, name, other) {
+    return proc(this) {
+        for each in rule_of(this, [kind]).says {
+            if each[0] == name {
+                return kind == "property" and name == "inherits" ? each[1] == "true" : kind == "property" and name == "syntax" ? string_in(each[1]) : each[1]
+            }
+        }
+        return other
+    }
+}
+
+proc string_in(text) {
+    alloc toks := tokens.read(text)
+    return toks != false and length(toks) == 1 and toks[0][0] == 4 ? toks[0][1] : text
+}
+
+proc g_names(this) { return X["new_array"](rule_of(this, ["layers"]).names) }
+
+proc s_name(this, v) {
+    alloc rule := rule_of(this, ["keyframes"])
+    rule.name := to_str(v)
+    rule_changed(this)
+}
+
+proc s_key(this, v) {
+    alloc rule := rule_of(this, ["keyframe"])
+    alloc key := rules.moment(to_str(v))
+    if key == false {
+        D["error"]("SyntaxError", f"Failed to set the 'keyText' property on 'CSSKeyframeRule': The key '{to_str(v)}' is invalid and cannot be parsed")
+    }
+    rule.key := key
+    rule_changed(this)
+}
+
+proc g_count(this) { return length(rule_of(this, ["keyframes"]).kids) * 1.0 }
+
+proc find_frame(rule, args) {
+    alloc key := rules.moment(to_str(arg(args, 0)))
+    alloc i := length(rule.kids) - 1
+    loop i >= 0 and rule.kids[i].key != key {
+        i -= 1
+    }
+    return i
+}
+
+proc n_append_frame(this, args) {
+    alloc p := mine(this, "rule")
+    alloc rule := rule_of(this, ["keyframes"])
+    alloc one := rules.one_frame(to_str(arg(args, 0)))
+    if one != false {
+        put_in(p, rule.kids, length(rule.kids), one)
+        rule_changed(this)
+    }
+    return U
+}
+
+proc n_delete_frame(this, args) {
+    alloc rule := rule_of(this, ["keyframes"])
+    alloc at := find_frame(rule, args)
+    if at >= 0 {
+        take_from(mine(this, "rule"), rule.kids, at)
+        rule_changed(this)
+    }
+    return U
+}
+
+proc n_find_frame(this, args) {
+    alloc at := find_frame(rule_of(this, ["keyframes"]), args)
+    return at < 0 ? 0 : rule_at(g_kids(this), at)
+}
+
+# --- what the engine asks -------------------------------------------------------------------------------------------
+
+proc get_any(h, p, k) {
+    if not p["is"] in ["list", "media", "sheets"] {
+        return MISS
+    }
+    alloc i := X["index_of_key"](k)
+    if i < 0 {
+        return MISS
+    }
+    if p["is"] == "sheets" {
+        alloc all := D["sheets"](p.of)
+        return i < length(all) ? all[int(i)].h : MISS
+    }
+    if p["is"] == "media" {
+        alloc list := queries_of(p.x)
+        return i < length(list) ? list[int(i)] : MISS
+    }
+    return i < length(p.x) ? rule_at(h, int(i)) : MISS
+}
+
+proc set_any(h, p, k, v) { return p["is"] in ["list", "media", "sheets"] and X["index_of_key"](k) >= 0 }
+
+proc keys(h, p) {
+    alloc n := p["is"] == "list" ? length(p.x) : p["is"] == "media" ? length(queries_of(p.x)) : p["is"] == "sheets" ? length(D["sheets"](p.of)) : 0
+    return [f"{i}" for i in 0..n]
+}
+
+proc g_list_length(this) { return length(mine(this, "list").x) * 1.0 }
+
+proc n_list_item(this, args) {
+    alloc p := mine(this, "list")
+    need(args, 1, "Failed to execute 'item' on 'CSSRuleList'")
+    alloc i := X["to_uint32"](args[0])
+    return i < length(p.x) ? rule_at(this, int(i)) : 0
+}
+
+# document.styleSheets
+proc list_of_sheets(doc) { return make("StyleSheetList", {"is": "sheets", of: doc}) }
+
+proc g_sheet_count(this) { return length(D["sheets"](mine(this, "sheets").of)) * 1.0 }
+
+proc n_sheet_item(this, args) {
+    alloc all := D["sheets"](mine(this, "sheets").of)
+    need(args, 1, "Failed to execute 'item' on 'StyleSheetList'")
+    alloc i := X["to_uint32"](args[0])
+    return i < length(all) ? all[int(i)].h : 0
+}
+
+# --- the interfaces ----------------------------------------------------------------------------------------------------
+
+proc begin(lent) {
+    D := lent
+    alloc P := D["P"]
+    alloc object := D["object"]
+    face("StyleSheet", object, {type: proc(h) { return "text/css" }, href: g_address, ownerNode: g_owner, parentStyleSheet: proc(h) { return 0 }, title: g_title, media: [g_media, s_media], disabled: [g_off, s_off]}, {})
+    D["iface_with"]("CSSStyleSheet", P["StyleSheet"], n_new_sheet, 0, 0)
+    fill("CSSStyleSheet", {ownerRule: proc(h) { return 0 }, cssRules: g_rules, rules: g_rules},
+        {addRule: [n_add, 0], deleteRule: [n_delete, 1], insertRule: [n_insert, 1], removeRule: [n_remove, 0], replace: [n_replace, 1], replaceSync: [n_replace_sync, 1]})
+    face("CSSRuleList", object, {length: g_list_length}, {item: [n_list_item, 1]})
+    face("StyleSheetList", object, {length: g_sheet_count}, {item: [n_sheet_item, 1]})
+    face("MediaList", object, {length: g_media_length, mediaText: [media_text, s_media_text]}, {appendMedium: [n_append_medium, 1], deleteMedium: [n_delete_medium, 1], item: [n_media_item, 1], toString: [n_media_string, 0]})
+    face("CSSRule", object, {type: g_type, cssText: [g_rule_text, ignored], parentRule: g_parent, parentStyleSheet: g_sheet}, {})
+    for name, number in NUMBERS {
+        D["constant"]("CSSRule", name + "_RULE", number * 1.0)
+    }
+    alloc rule := P["CSSRule"]
+    alloc style := [g_style, s_style]
+    alloc group := {insertRule: [n_group_insert, 1], deleteRule: [n_group_delete, 1]}
+    face("CSSStyleRule", rule, {selectorText: [g_selector, s_selector], style: style, cssRules: g_kids}, group)
+    face("CSSGroupingRule", rule, {cssRules: g_kids}, group)
+    alloc grouping := P["CSSGroupingRule"]
+    face("CSSConditionRule", grouping, {conditionText: g_condition}, {})
+    face("CSSMediaRule", P["CSSConditionRule"], {media: [g_media, s_media]}, {})
+    face("CSSSupportsRule", P["CSSConditionRule"], {}, {})
+    face("CSSContainerRule", P["CSSConditionRule"], {containerName: says(["container"], "name"), containerQuery: says(["container"], "query")}, {})
+    face("CSSLayerBlockRule", grouping, {name: says(["layer"], "name")}, {})
+    face("CSSScopeRule", grouping, {start: says(["scope"], "start"), end: says(["scope"], "end")}, {})
+    face("CSSStartingStyleRule", grouping, {}, {})
+    face("CSSPageRule", grouping, {selectorText: [g_selector, s_selector], style: style}, {})
+    face("CSSLayerStatementRule", rule, {nameList: g_names}, {})
+    face("CSSImportRule", rule, {href: says(["import"], "href"), layerName: says(["import"], "layer"), media: [g_media, s_media], styleSheet: proc(h) { return 0 }, supportsText: says(["import"], "supports")}, {})
+    face("CSSNamespaceRule", rule, {namespaceURI: says(["namespace"], "href"), prefix: says(["namespace"], "prefix")}, {})
+    face("CSSFontFaceRule", rule, {style: style}, {})
+    face("CSSNestedDeclarations", rule, {style: style}, {})
+    face("CSSKeyframesRule", rule, {name: [says(["keyframes"], "name"), s_name], cssRules: g_kids, length: g_count}, {appendRule: [n_append_frame, 1], deleteRule: [n_delete_frame, 1], findRule: [n_find_frame, 1]})
+    face("CSSKeyframeRule", rule, {keyText: [says(["keyframe"], "key"), s_key], style: style}, {})
+    face("CSSPropertyRule", rule, {name: says(["property"], "name"), syntax: line("property", "syntax", ""), inherits: line("property", "inherits", false), initialValue: line("property", "initial-value", 0)}, {})
+    face("CSSCounterStyleRule", rule, {name: says(["counter-style"], "name"), system: line("counter-style", "system", ""), symbols: line("counter-style", "symbols", ""), additiveSymbols: line("counter-style", "additive-symbols", ""),
+        negative: line("counter-style", "negative", ""), prefix: line("counter-style", "prefix", ""), suffix: line("counter-style", "suffix", ""), range: line("counter-style", "range", ""), pad: line("counter-style", "pad", ""), speakAs: line("counter-style", "speak-as", ""), fallback: line("counter-style", "fallback", "")}, {})
+    face("CSSViewTransitionRule", rule, {navigation: line("view-transition", "navigation", "")}, {})
+    face("CSSFontPaletteValuesRule", rule, {name: says(["font-palette-values"], "name"), fontFamily: line("font-palette-values", "font-family", ""), basePalette: line("font-palette-values", "base-palette", ""), overrideColors: line("font-palette-values", "override-colors", "")}, {})
+    face("CSSFontFeatureValuesRule", rule, {fontFamily: says(["font-feature-values"], "name")}, {})
+}

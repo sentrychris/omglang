@@ -230,6 +230,8 @@ assert_eq "39 encodings are read, written and noticed as in Chromium" "1299 text
     "$(br charsets tests/browser/charsets.txt)"
 assert_eq "sums and colours in style sheets come to what they do in Chromium" "352 values, 0 wrong" \
     "$(br values tests/browser/values.txt)"
+assert_eq "texts of styles, selectors and rules as scripts read them in Chromium" "2811 texts, 0 wrong" \
+    "$(br texts tests/browser/texts.txt)"
 assert_eq "the same rules win as in Chromium" "92 style sheets, 0 wrong" \
     "$(br sheets tests/browser/sheets.txt)"
 if [ "$(br fonts)" = "found" ]; then
@@ -467,6 +469,15 @@ if [ "$(br fonts)" = "found" ]; then
         "$(tr -d '\r' < tests/browser/want/js-rules.txt)" "$(br_page tests/browser/pages/js/rules.html)"
     assert_eq "what scripts are told about styles, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-computed.txt)" "$(br_page tests/browser/pages/js/computed.html)"
+    assert_eq "element.style and getComputedStyle() as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-style.txt)" \
+        "$(br_page --page-only --size 1280x720 tests/browser/pages/js/style.html)"
+    assert_eq "var(), env() and what CSS.supports() says, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-asked.txt)" "$(br_page tests/browser/pages/js/asked.html)"
+    assert_eq "scripts read and change style sheets and their rules as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-sheets.txt)" "$(br_page tests/browser/pages/js/sheets.html)"
+    assert_eq "300 style sheets made up at random do to a page what they do in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-cuts.txt)" "$(br_page tests/browser/pages/js/cuts.html)"
     assert_eq "floats in a line, margins that are auto, sizes of letters as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-places.txt)" "$(br_page tests/browser/pages/js/places.html)"
     assert_eq "where boxes go on 829 small pages, as in Chromium" \

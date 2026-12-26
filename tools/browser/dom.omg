@@ -69,6 +69,10 @@ import "fetches.omg" as fetches
 import "xhr.omg" as xhr
 import "moves.omg" as moves
 import "util.omg" as u
+import "styles.omg" as styles
+import "sheets.omg" as sheets
+import "selectors.omg" as selectors
+import "tokens.omg" as tokens
 import "charsets.omg" as charsets
 import "../lib/utf8.omg" as utf8
 
@@ -117,6 +121,7 @@ alloc C_EVENT := 38
 alloc C_TOKENS := 40
 alloc C_HISTORY := 42
 alloc C_LIST := 44
+alloc C_SHEET := 39            # a style sheet, a rule of one and what else sheets.omg has
 alloc C_WATCHER := 45
 alloc C_WALKER := 46
 alloc C_SIGHT := 47            # an IntersectionObserver or ResizeObserver
@@ -136,7 +141,6 @@ alloc DOC_NID := 1       # its number; 0 is the window
 alloc OTHERS := false    # have scripts made other ones?
 alloc DIRTY := false     # the tree changed since the browser last asked
 alloc SHEETS := false    # a style sheet came, went or changed
-alloc SHEET_OBJ := {}    # the sheet object of each <style> that was asked for one
 alloc RESTYLE := {}      # the elements whose styles (and those below) are stale, by number
 alloc RESTYLE_ALL := false
 alloc VERSION := 0       # goes up with every change to the tree
@@ -803,10 +807,8 @@ proc touched(parent) {
             wake_script(parent)
         } elif parent.tag == "style" and is_connected(parent) {
             SHEETS := true
-            if has_key(parent, "rules") {
-                # new text, a new sheet: what scripts had inserted is gone
-                parent.rules_of := false
-            }
+            # new text, a new sheet: what scripts had inserted is gone
+            drop_sheet(parent)
         }
     }
     if parent.t == 9 {
@@ -881,6 +883,7 @@ proc notice(node, added) {
     }
     if tag == "style" or tag == "link" {
         SHEETS := true
+        drop_sheet(node)
         if not added and has_key(node, "told") {
             dict_delete(node, "told")
         }
@@ -1190,9 +1193,7 @@ proc set_words(node, s) {
     if p != false and p.t == 1 {
         if p.tag == "style" {
             SHEETS := true
-            if has_key(p, "rules") {
-                p.rules_of := false
-            }
+            drop_sheet(p)
         } elif p.tag == "script" {
             wake_script(p)
         }
@@ -1317,9 +1318,13 @@ proc selectors_of(text) {
     if has_key(SEL_CACHE, text) {
         return SEL_CACHE[text]
     }
-    alloc sels := css.selectors(text)
+    alloc said := selectors.text(text)
+    alloc sels := said == false ? [] : css.wanted(said)
     if length(sels) == 0 {
         dom_error("SyntaxError", "'" + text + "' is not a valid selector.")
+    }
+    if length(SEL_CACHE) > 2000 {
+        SEL_CACHE := {**{}}
     }
     SEL_CACHE[text] := sels
     return sels
@@ -1527,9 +1532,10 @@ proc set_attr(node, name, value) {
     VERSION := VERSION + 1
     if name == "class" or name == "id" or name == "style" {
         css.prepare_attrs(node)
-    } elif node.tag == "link" or (node.tag == "style" and name == "media") {
+    } elif node.tag == "link" or node.tag == "style" and (name == "media" or name == "type") {
         if is_connected(node) {
             SHEETS := true
+            sheet_attribute(node, name)
         }
     } elif name == "value" and node.tag == "input" and has_key(node, "value") {
         # the attribute is the starting value; what was typed stays
@@ -1565,7 +1571,8 @@ proc remove_attr(node, name) {
     VERSION += 1
     if name == "class" or name == "id" or name == "style" {
         css.prepare_attrs(node)
-    } elif (node.tag == "link" or node.tag == "style" and name == "media") and is_connected(node) {
+    } elif (node.tag == "link" or node.tag == "style" and (name == "media" or name == "type")) and is_connected(node) {
+        sheet_attribute(node, name)
         SHEETS := true
     } elif node.tag == "img" or node.tag == "source" {
         images.attribute(node, name)
@@ -2036,7 +2043,7 @@ proc g_style(h, node) {
 }
 
 proc s_style(h, node, v) {
-    set_style(node, kept_text(to_str(v)))
+    styles.set_text(node.nid, to_str(v))
 }
 
 proc g_dataset(h, node) {
@@ -2901,13 +2908,25 @@ proc s_async(h, node, v) {
     set_bool_attr(node, "async", to_bool(v))
 }
 
-proc g_style_off(h, node) { return has_key(node, "off") and node.off }
+# (another address or type makes another sheet, new media only says so)
+proc sheet_attribute(node, name) {
+    if name == "media" and has_key(node, "cssom") {
+        alloc x := node.cssom
+        x.queries := false
+    } elif name in ["href", "rel", "type", "disabled"] {
+        drop_sheet(node)
+    }
+}
+
+proc g_style_off(h, node) {
+    alloc x := sheet_of(node)
+    return x != false and x.off
+}
 
 proc s_style_off(h, node, v) {
-    if is_connected(node) {
-        node.off := to_bool(v)
-        SHEETS := true
-        DIRTY := true
+    alloc x := sheet_of(node)
+    if x != false {
+        sheets.switch(x, to_bool(v))
     }
 }
 
@@ -3715,173 +3734,6 @@ proc camel_name(k) {
     return bytes_to_string(out)
 }
 
-# The declarations of a style="" text: [[name, value], ...].
-proc style_decls(text) {
-    alloc b := string_bytes(text)
-    alloc n := length(b)
-    alloc out := []
-    alloc start := 0
-    alloc depth := 0
-    alloc quote := 0
-    alloc colon := -1
-    alloc i := 0
-    loop i <= n {
-        alloc ch := 59
-        if i < n {
-            ch := b[i]
-        }
-        if quote != 0 {
-            if ch == quote and i < n {
-                quote := 0
-            } elif i == n {
-                quote := 0
-                continue
-            }
-        } elif ch == 34 or ch == 39 {
-            quote := ch
-        } elif ch == 40 {
-            depth := depth + 1
-        } elif ch == 41 {
-            if depth > 0 {
-                depth := depth - 1
-            }
-        } elif ch == 58 and colon < 0 and depth == 0 {
-            colon := i
-        } elif ch == 59 and (depth == 0 or i == n) {
-            if colon > start {
-                alloc name := u.trim(bytes_to_string(b[start:colon]))
-                alloc value := u.trim(bytes_to_string(b[colon + 1:i]))
-                if u.starts_with(name, "--") == false {
-                    name := u.lower(name)
-                }
-                if name != "" and value != "" {
-                    append(out, [name, value])
-                }
-            }
-            start := i + 1
-            colon := -1
-            depth := 0
-        }
-        i := i + 1
-    }
-    return out
-}
-
-# Does a declaration mean anything here? What does not is left out when a
-# script gives styles, and is not there when it looks.
-proc is_kept(name, value) {
-    if u.ends_with(u.lower(value), "important") {
-        value := u.trim(value[:length(value) - 9])
-        value := u.ends_with(value, "!") ? value[:length(value) - 1] : value
-    }
-    return css.accepts(name, value)
-}
-
-# What an element says of its own style, without what means nothing.
-proc own_decls(node) {
-    alloc text := css.own_style(node)
-    if not has_key(node, "decls") or node.decls[0] != text {
-        node.decls := [text, [d for d in style_decls(text) if is_kept(d[0], d[1])]]
-    }
-    return node.decls[1]
-}
-
-proc kept_text(text) { return decls_text([d for d in style_decls(text) if is_kept(d[0], d[1])]) }
-
-proc decls_text(decls) {
-    alloc parts := []
-    for d in decls {
-        append(parts, f"{d[0]}: {d[1]};")
-    }
-    return list_join(parts, " ")
-}
-
-proc style_value(node, name) {
-    if has_key(node.attrs, "style") == false {
-        return ""
-    }
-    alloc found := ""
-    for d in own_decls(node) {
-        if d[0] == name {
-            found := d[1]
-        }
-    }
-    if u.ends_with(found, "!important") {
-        found := u.trim(found[:length(found) - 10])
-    }
-    return found
-}
-
-# "#fff" as browsers give it back: "rgb(255, 255, 255)". Anything
-# that is not a colour in hex comes back as it is.
-proc plain_color(value) {
-    alloc n := length(value)
-    if n < 4 or value[0] != "#" or (n != 4 and n != 5 and n != 7 and n != 9) {
-        return value
-    }
-    alloc digits := []
-    alloc i := 1
-    loop i < n {
-        alloc c := ascii(u.lower(value[i]))
-        if c >= 48 and c <= 57 {
-            append(digits, c - 48)
-        } elif c >= 97 and c <= 102 {
-            append(digits, c - 87)
-        } else {
-            return value
-        }
-        i += 1
-    }
-    alloc parts := []
-    if n <= 5 {
-        for d in digits {
-            append(parts, d * 17)
-        }
-    } else {
-        i := 0
-        loop i < length(digits) {
-            append(parts, digits[i] * 16 + digits[i + 1])
-            i += 2
-        }
-    }
-    return computed.color((length(parts) == 4 ? parts[3] : 255) << 24 | parts[0] << 16 | parts[1] << 8 | parts[2])
-}
-
-# Scripts may set styles whatever the page's rules say about those that
-# stand in it.
-proc set_style(node, text) {
-    css.trust_style(node, text)
-    set_attr(node, "style", text)
-}
-
-proc style_put(node, name, value) {
-    if value != "" and not is_kept(name, value) {
-        return true                  # as if nothing had been said
-    }
-    value := plain_color(value)
-    alloc decls := own_decls(node)
-    alloc out := []
-    alloc done := false
-    for d in decls {
-        if d[0] == name {
-            if value != "" and done == false {
-                append(out, [name, value])
-            }
-            done := true
-        } else {
-            append(out, d)
-        }
-    }
-    if done == false and value != "" {
-        append(out, [name, value])
-    }
-    if out == decls {
-        return true                  # nothing new: no attribute changes
-    }
-    set_style(node, decls_text(out))
-    return true
-}
-
 alloc STYLE_SKIP := {setProperty: 1, getPropertyValue: 1, removeProperty: 1, getPropertyPriority: 1,
                      item: 1, toString: 1, valueOf: 1, constructor: 1, hasOwnProperty: 1,
                      toJSON: 1, then: 1, parentRule: 1, isPrototypeOf: 1, propertyIsEnumerable: 1,
@@ -3891,104 +3743,13 @@ proc is_symbol_name(k) {
     return length(k) > 1 and k[:2] == "@@"
 }
 
-proc style_get(h, id, k) {
-    if has_key(STYLE_SKIP, k) or is_symbol_name(k) {
-        return MISS
-    }
-    return style_value(NODES[id], css_name(k))
-}
-
-proc style_text(v) {
-    if is_nullish(v) {
-        return ""
-    }
-    return u.trim(to_str(v))
-}
-
-proc style_set(h, id, k, v) {
-    if has_key(STYLE_SKIP, k) or is_symbol_name(k) {
-        return false
-    }
-    style_put(NODES[id], css_name(k), style_text(v))
-    return true
-}
-
-proc style_keys(h, id) {
-    alloc out := []
-    for d in own_decls(NODES[id]) {
-        append(out, camel_name(d[0]))
-    }
-    return out
-}
-
-proc g_css_text(h, id) {
-    return decls_text(own_decls(NODES[id]))
-}
-
-proc s_css_text(h, id, v) {
-    set_style(NODES[id], kept_text(style_text(v)))
-}
-
-proc g_style_length(h, id) {
-    return float(length(own_decls(NODES[id])))
-}
-
-proc style_this(this) {
-    if type_of(this) == 2 and this != 0 and (H[this][0] == C_STYLE or H[this][0] == C_COMPUTED) {
-        return this
-    }
-    throw_type("Illegal invocation")
-}
-
-proc n_style_set_property(this, args) {
-    alloc s := style_this(this)
-    if H[s][0] == C_STYLE {
-        alloc value := style_text(arg(args, 1))
-        if value != "" and style_text(arg(args, 2)) == "important" {
-            value := value + " !important"
-        }
-        style_put(NODES[H[s][3]], css_name(to_str(arg(args, 0))), value)
-    }
-    return U
-}
-
-proc n_style_get_property_value(this, args) {
-    alloc s := style_this(this)
-    alloc name := css_name(to_str(arg(args, 0)))
-    if H[s][0] == C_COMPUTED {
-        return computed_value(NODES[H[s][3]], name)
-    }
-    return style_value(NODES[H[s][3]], name)
-}
-
-proc n_style_remove_property(this, args) {
-    alloc s := style_this(this)
-    if H[s][0] != C_STYLE {
-        return ""
-    }
-    alloc name := css_name(to_str(arg(args, 0)))
-    alloc old := style_value(NODES[H[s][3]], name)
-    style_put(NODES[H[s][3]], name, "")
-    return old
-}
-
-proc n_style_get_property_priority(this, args) {
-    return ""
-}
-
-proc n_style_item(this, args) {
-    alloc s := style_this(this)
-    alloc decls := style_decls(css.own_style(NODES[H[s][3]]))
-    alloc i := to_integer(arg(args, 0))
-    if i >= 0.0 and i < float(length(decls)) {
-        return decls[int(i)][0]
-    }
-    return ""
-}
-
 # -- getComputedStyle(el)
 
 proc computed_value(node, name) {
+    name := computed.real(name)
+    if name == "" {
+        return ""
+    }
     # styles only: the layout is not needed for most answers
     if has_key(HOST, "restyle") {
         HOST["restyle"]()
@@ -4005,26 +3766,78 @@ proc computed_value(node, name) {
     alloc st := css.style_unseen(line[0], line[1])
     alloc box := false
     if computed.needs_box(st, name) and css.get(st, "display") != "none" and has_key(node, "style") {
-        alloc r := rect_of(node)
+        alloc r := has_key(HOST, "rect") ? HOST["rect"](node) : false
+        if r == false {
+            # nothing of it is on the page: it stands in something that is not shown
+            return computed.text(st, name, false)
+        }
         alloc inside := length(r) > 8 and r[8] != false ? r[8] : [0, 0, length(r) < 8 ? r[2] : r[6], length(r) < 8 ? r[3] : r[7]]
-        box := {w: length(r) < 8 ? r[2] : r[6], h: length(r) < 8 ? r[3] : r[7], inner_w: inside[2], inner_h: inside[3], item: false, edges: length(inside) > 5 ? inside[5] : false}
+        box := {w: length(r) < 8 ? r[2] : r[6], h: length(r) < 8 ? r[3] : r[7], inner_w: inside[2], inner_h: inside[3], item: false, edges: length(inside) > 5 ? inside[5] : false,
+                around: name in computed.PLACES or name[:5] == "inset" ? placed_in(node, st, length(inside) > 5 ? inside[5] : false) : false}
     } elif name[:4] == "min-" {
         alloc around := parent_of(node)
-        box := {w: 0, h: 0, inner_w: 0, inner_h: 0, edges: false, item: around != false and has_key(around, "style") and has_key(around.style, "-items")}
+        box := {w: 0, h: 0, inner_w: 0, inner_h: 0, edges: false, around: false, item: around != false and has_key(around, "style") and has_key(around.style, "-items")}
     }
     return computed.text(st, name, box)
 }
 
-proc computed_get(h, id, k) {
-    if has_key(STYLE_SKIP, k) or is_symbol_name(k) {
-        return MISS
+# What a placed element is counted from: how, the room there, and how far each of
+# its sides is from the sides of that. False when there is no box.
+proc placed_in(node, st, edges) {
+    alloc how := css.get(st, "position")
+    alloc at := parent_of(node)
+    if how == "relative" {
+        loop at != false and at.t == 1 and css.get(at.style, "display") == "inline" {
+            at := parent_of(at)
+        }
+        alloc r := at != false and at.t == 1 ? rect_of(at) : []
+        return length(r) > 8 and r[8] != false ? {how: how, w: r[8][2], h: r[8][3], at: false} : false
     }
-    return computed_value(NODES[id], css_name(k))
+    alloc sees := view()
+    if how == "sticky" {
+        loop at != false and at.t == 1 and rolls.find(at) == false {
+            at := parent_of(at)
+        }
+        return at == false or at.t != 1 ? {how: how, w: sees[0], h: sees[1], at: false} : {how: how, w: g_client_width(0, at), h: g_client_height(0, at), at: false}
+    }
+    loop at != false and at.t == 1 and not rolls.places(at, how) {
+        at := parent_of(at)
+    }
+    alloc from := [how == "fixed" ? sees[2] : 0.0, how == "fixed" ? sees[3] : 0.0, sees[0], sees[1]]
+    if at != false and at.t == 1 {
+        alloc box := place_of(at)
+        from := [box[0] + border(at, "left"), box[1] + border(at, "top"), box[2] - border(at, "left") - border(at, "right"), box[3] - border(at, "top") - border(at, "bottom")]
+    }
+    if edges == false {
+        return false
+    }
+    alloc here := place_of(node)
+    alloc left := here[0] - edges.ml - from[0]
+    alloc top := here[1] - edges.mt - from[1]
+    return {how: how, w: from[2], h: from[3], at: {left: left, top: top, right: from[2] - left - here[2] - edges.ml - edges.mr, bottom: from[3] - top - here[3] - edges.mt - edges.mb}}
+}
+
+proc computed_get(h, id, k) {
+    alloc i := X["index_of_key"](k)
+    if i >= 0 {
+        return i < length(computed.all()) ? computed.all()[int(i)] : MISS
+    }
+    alloc name := has_key(STYLE_SKIP, k) or is_symbol_name(k) ? "" : css_name(k)
+    return name[:2] == "--" or computed.real(name) == "" ? MISS : computed_value(NODES[id], name)
 }
 
 proc computed_set(h, id, k, v) {
-    return true
+    if X["index_of_key"](k) >= 0 {
+        return true
+    }
+    if k[:2] == "--" or k != "cssText" and computed.real(css_name(k)) == "" {
+        return false
+    }
+    dom_error("NoModificationAllowedError", k == "cssText" ? "Failed to set the 'cssText' property on 'CSSStyleDeclaration': These styles are computed, and therefore read-only."
+        : f"Failed to set a named property '{k}' on 'CSSStyleDeclaration': These styles are computed, and therefore the '{css_name(k)}' property is read-only.")
 }
+
+proc computed_keys(h, id) { return [f"{i}" for i in 0..length(computed.all())] + [each for each in styles.known() if computed.real(css_name(each)) != ""] }
 
 # --- el.dataset -----------------------------------------------------------------------------
 
@@ -5994,165 +5807,115 @@ proc g_visibility_state(h, node) {
     return "visible"
 }
 
-# --- style.sheet: rules added one at a time -------------------------------------------------
+# --- style sheets ---------------------------------------------------------------------------
 #
-# Libraries that write CSS from scripts (styled-components, emotion)
-# do not set the text of a <style>: they call sheet.insertRule() for
-# each rule. The first time a script asks for the sheet's rules, the
-# element's text is cut into rules (node.rules) and from then on the
-# browser reads those, as long as the text they were cut from
-# (node.rules_of) is still the element's text: new text makes a new
-# sheet, as it does elsewhere.
+# The sheets that scripts see are in sheets.omg. node.cssom is that of an element,
+# from the first time a script asks for it until the element has new text or
+# leaves the document. browser.omg asks sheet_says() what has become of it.
 
-# The rules at the top level of a sheet's text, each as text.
-proc split_rules(text) {
-    alloc b := string_bytes(text)
-    alloc n := length(b)
-    alloc out := []
-    alloc from := 0
-    alloc depth := 0
-    alloc i := 0
-    loop i < n {
-        alloc ch := b[i]
-        if ch == 47 and i + 1 < n and b[i + 1] == 42 {
-            # a comment; one between two rules belongs to neither
-            alloc before := u.trim(bytes_to_string(b[from:i]))
-            i := i + 2
-            loop i + 1 < n and (b[i] != 42 or b[i + 1] != 47) {
-                i := i + 1
-            }
-            i := u.min(i + 2, n)
-            if depth == 0 and before == "" {
-                from := i
-            }
-            continue
-        }
-        if ch == 34 or ch == 39 {
-            # a string
-            i := i + 1
-            loop i < n and b[i] != ch {
-                if b[i] == 92 {
-                    i := i + 1
-                }
-                i := i + 1
-            }
-        } elif ch == 123 {
-            depth := depth + 1
-        } elif ch == 125 {
-            depth := depth - 1
-            if depth <= 0 {
-                depth := 0
-                alloc rule := u.trim(bytes_to_string(b[from:i + 1]))
-                if rule != "" and rule != "}" {
-                    append(out, rule)
-                }
-                from := i + 1
-            }
-        } elif ch == 59 and depth == 0 {
-            # @import and its like end at a semicolon
-            alloc line := u.trim(bytes_to_string(b[from:i + 1]))
-            if line != "" and line != ";" {
-                append(out, line)
-            }
-            from := i + 1
-        }
-        i := i + 1
-    }
-    return out
-}
-
+# The sheet of an element, or false: a <style>, or a <link> whose sheet has come.
 proc sheet_of(node) {
-    alloc key := "" + node.nid
-    if has_key(SHEET_OBJ, key) {
-        return SHEET_OBJ[key]
+    if node.t != 1 or node.tag != "style" and node.tag != "link" or not is_connected(node) {
+        return false
     }
-    alloc h := new_obj(0, P["CSSStyleSheet"])
-    define_hidden(h, "@@node", node.nid * 1.0)
-    SHEET_OBJ[key] := h
-    return h
+    if has_key(node, "cssom") {
+        return node.cssom
+    }
+    if node.tag == "style" {
+        if is_css(node) {
+            node.cssom := sheets.new_sheet(node.nid, html.text_of(node), "", true)
+        }
+    } else {
+        alloc came := has_key(HOST, "sheet_text") ? HOST["sheet_text"](node) : false
+        if came != false {
+            node.cssom := sheets.new_sheet(node.nid, came[0], came[1], came[2])
+        }
+    }
+    return has_key(node, "cssom") ? node.cssom : false
 }
 
-proc sheet_node(this) {
-    alloc id := U
-    if type_of(this) == 2 and this != 0 {
-        id := get(this, "@@node")
+# Does a <style> hold CSS, by its type?
+proc is_css(node) { return not has_key(node.attrs, "type") or u.lower(node.attrs["type"]) in ["", "text/css"] }
+
+# The element has another sheet from now on; scripts may still hold the old one.
+proc drop_sheet(node) {
+    if has_key(node, "cssom") {
+        alloc x := node.cssom
+        x.node := -1
+        dict_delete(node, "cssom")
     }
-    if type_of(id) != 3 {
-        throw_type("Illegal invocation")
-    }
-    alloc node := NODES[int(id)]
-    alloc text := html.text_of(node)
-    if has_key(node, "rules") == false or node.rules_of != text {
-        node.rules := split_rules(text)
-        node.rules_of := text
-    }
-    return node
 }
+
+# What scripts made of the sheet of an element: false for nothing, or
+# {text: false or its text now, media: false or the queries, off: is it switched off?}
+proc sheet_says(node) { return has_key(node, "cssom") ? told_of(node.cssom) : false }
+
+proc told_of(x) { return {text: sheets.text_of(x), media: x.queries == false ? false : list_join(x.queries, ", "), off: x.off} }
 
 proc g_sheet(h, node) {
-    return node.tag == "style" and is_connected(node) ? sheet_of(node) : 0
+    alloc x := sheet_of(node)
+    return x == false ? 0 : x.h
 }
 
-proc n_insert_rule(this, args) {
-    alloc node := sheet_node(this)
-    alloc text := to_str(arg(args, 0))
-    alloc n := length(node.rules)
-    alloc at := 0
-    if type_of(arg(args, 1)) != 0 {
-        at := int(to_integer(args[1]))
+alloc SHEET_NODES := [-1, []]   # the elements with sheets, and when they were looked for
+
+proc sheets_of(doc) {
+    if doc != DOC.nid {
+        return []
     }
-    if at < 0 or at > n {
-        throw_val(dom_error("IndexSizeError", f"The index provided ({at}) is larger than the maximum index ({n})."))
+    if SHEET_NODES[0] != VERSION {
+        SHEET_NODES := [VERSION, [node for node in collect(DOC, "*", [], []) if node.tag == "style" or node.tag == "link"]]
     }
-    if str_find(text, "{") <= 0 or str_find(text, "}") < 0 {
-        throw_val(dom_error("SyntaxError", f"Failed to parse the rule '{text}'."))
-    }
-    node.rules := node.rules[:at] + [text] + node.rules[at:]
+    return [x for x in [sheet_of(node) for node in SHEET_NODES[1]] if x != false]
+}
+
+proc sheets_changed() {
     SHEETS := true
     DIRTY := true
-    return at * 1.0
 }
 
-proc n_delete_rule(this, args) {
-    alloc node := sheet_node(this)
-    alloc at := int(to_integer(arg(args, 0)))
-    if at < 0 or at >= length(node.rules) {
-        throw_val(dom_error("IndexSizeError", f"The index provided ({at}) is larger than the maximum index."))
+# document.adoptedStyleSheets: a list as others are, which scripts may change without a
+# word. ADOPTED[1] is what it held when it was last looked at, ADOPTED[2] is
+# document.styleSheets.
+alloc ADOPTED := [0, [], 0]
+
+proc g_adopted(h, node) {
+    if ADOPTED[0] == 0 {
+        ADOPTED[0] := new_array([])
     }
-    node.rules := node.rules[:at] + node.rules[at + 1:]
-    SHEETS := true
-    DIRTY := true
-    return U
+    return ADOPTED[0]
 }
 
-proc n_css_rules(this, args) {
-    alloc node := sheet_node(this)
-    alloc out := []
-    for text in node.rules {
-        alloc r := X["new_object"]()
-        put(r, "cssText", text)
-        alloc brace := str_find(text, "{")
-        alloc kind := 1.0
-        if u.starts_with(text, "@") {
-            kind := 0.0
-            for at_rule in [["@import", 3.0], ["@media", 4.0], ["@font-face", 5.0], ["@keyframes", 7.0], ["@supports", 12.0]] {
-                if u.starts_with(text, at_rule[0]) {
-                    kind := at_rule[1]
-                }
-            }
-        } elif brace > 0 {
-            put(r, "selectorText", u.trim(text[:brace]))
+proc s_adopted(h, node, v) {
+    alloc what := "Failed to set the 'adoptedStyleSheets' property on 'Document': "
+    if not X["is_obj"](v) {
+        throw_type(what + "The provided value cannot be converted to a sequence.")
+    }
+    alloc list := X["iter_list"](v)
+    for one in list {
+        if not is_a(one, "CSSStyleSheet") {
+            throw_type(what + "Failed to convert value to 'CSSStyleSheet'.")
         }
-        put(r, "type", kind)
-        put(r, "parentStyleSheet", this)
-        append(out, r)
+        if not H[one][3].x.made {
+            dom_error("NotAllowedError", what + "Can't adopt non-constructed stylesheets.")
+        }
     }
-    return new_array(out)
+    ADOPTED[0] := new_array(list)
+    look_at_adopted()
 }
 
-proc n_owner_node(this, args) {
-    return wrap(sheet_node(this))
+proc look_at_adopted() {
+    if ADOPTED[0] != 0 {
+        alloc now := [h for h in H[ADOPTED[0]][3] if is_a(h, "CSSStyleSheet") and H[h][3].x.made]
+        if length(now) != length(ADOPTED[1]) or length([1 for i, h in now if h != ADOPTED[1][i]]) > 0 {
+            ADOPTED[1] := now
+            sheets_changed()
+        }
+    }
 }
+
+# What they say, for browser.omg
+proc adopted() { return [told_of(H[h][3].x) for h in ADOPTED[1]] }
 
 proc g_null(h, node) {
     return 0
@@ -6715,25 +6478,12 @@ proc n_get_random_values(this, args) {
 proc n_css_supports(this, args) {
     alloc said := to_str(arg(args, 0))
     if length(args) > 1 {
-        alloc value := to_str(args[1])
-        return css.accepts(u.trim(u.starts_with(said, "--") ? said : u.lower(said)), value)
+        return styles.is_supported(said, to_str(args[1]))
     }
     return css.supports(said) or css.supports("(" + said + ")")
 }
 
-proc n_css_escape(this, args) {
-    alloc s := to_str(arg(args, 0))
-    alloc out := ""
-    for ch in s {
-        alloc c := string_bytes(ch)[0]
-        if (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 45 or c == 95 or c >= 128 {
-            out := out + ch
-        } else {
-            out := out + "\\" + ch
-        }
-    }
-    return out
-}
+proc n_css_escape(this, args) { return tokens.word(to_str(arg(args, 0))) }
 
 # -- a PerformanceObserver is never told anything
 
@@ -7607,6 +7357,7 @@ proc take_dirty() {
             }
         }
     }
+    look_at_adopted()
     alloc out := [DIRTY, SHEETS, roots]
     DIRTY := false
     SHEETS := false
@@ -7626,6 +7377,7 @@ proc styles_due(node, everything) {
 }
 
 proc is_dirty() {
+    look_at_adopted()
     return DIRTY or SHEETS
 }
 
@@ -7697,6 +7449,9 @@ proc gc_tree(node) {
             c.gc_mark(w[0].h)
         }
     }
+    if has_key(node, "cssom") {
+        c.gc_mark(node.cssom.h)
+    }
     if has_key(node, "seen_by") {
         for x in node.seen_by {
             c.gc_mark(x.h)
@@ -7717,6 +7472,17 @@ proc host_trace(h, o) {
     if cls == 32 or cls == C_STYLE or cls == C_DATASET or cls == C_COMPUTED or cls == C_TOKENS {
         if type_of(x) == 2 {
             gc_node(x)
+        } elif type_of(x) == 6 {
+            c.gc_mark(x.of)
+        }
+        return true
+    }
+    if cls == C_SHEET {
+        for held in sheets.held(x) {
+            c.gc_mark(held)
+        }
+        if x["is"] == "sheet" and x.x.node >= 0 {
+            gc_node(x.x.node)
         }
         return true
     }
@@ -7783,7 +7549,7 @@ proc gc_roots() {
             gc_node(node.nid)
         }
     }
-    alloc out := [P, LOCATION, HIST, images.gc_roots(), watch.gc_roots(), frames.gc_roots(), posts.gc_roots(), around.gc_roots()]
+    alloc out := [P, LOCATION, HIST, images.gc_roots(), watch.gc_roots(), frames.gc_roots(), posts.gc_roots(), around.gc_roots(), ADOPTED[1] + [ADOPTED[0], ADOPTED[2]]]
     alloc i := TASK_AT
     loop i < length(TASKS) {
         alloc task := TASKS[i]
@@ -7829,18 +7595,6 @@ proc gc_step() {
             did := true
         }
     }
-    for key, sheet in SHEET_OBJ {
-        alloc sid := u.to_int(key, -1)
-        if sheet != 0 and sid >= 0 and sid < length(TRACED) {
-            if TRACED[sid] == 1 and c.gc_marked(sheet) == false {
-                c.gc_mark(sheet)
-                did := true
-            } elif TRACED[sid] == 0 and c.gc_marked(sheet) {
-                gc_node(sid)
-                did := true
-            }
-        }
-    }
     return did or QN < length(QUEUE)
 }
 
@@ -7868,14 +7622,6 @@ proc gc_done() {
     TARGETS := targets
     walk.gc_done(c.gc_marked)
     around.gc_done(c.gc_marked)
-    alloc sheets := {}
-    for key, sheet in SHEET_OBJ {
-        alloc sid := u.to_int(key, -1)
-        if sid >= 0 and sid < n and TRACED[sid] == 1 {
-            sheets[key] := sheet
-        }
-    }
-    SHEET_OBJ := sheets
     alloc stale := {}
     for key2, val in RESTYLE {
         alloc rid := u.to_int(key2, -1)
@@ -8167,14 +7913,13 @@ proc n_dom_parser(this, args) {
 alloc FURNITURE := {}          # what a window has around its document: name to object
 
 proc g_style_sheets(h, node) {
-    alloc list := new_array([sheet_of(el) for el in collect(node, "style", [], [])])
-    H[list][1] := P["StyleSheetList"]
-    return list
-}
-
-proc n_item_of_list(this, args) {
-    alloc i := X["to_integer"](arg(args, 0))
-    return X["class_of"](this) == 1 and i >= 0 and i < length(H[this][3]) ? H[this][3][i] : 0
+    if node.nid != DOC.nid {
+        return sheets.list_of_sheets(node.nid)
+    }
+    if ADOPTED[2] == 0 {
+        ADOPTED[2] := sheets.list_of_sheets(node.nid)
+    }
+    return ADOPTED[2]
 }
 
 proc g_namespace(h, node) {
@@ -8311,13 +8056,14 @@ proc fill_faces() {
         images: g_images, embeds: g_embeds, plugins: g_embeds, links: g_links, scripts: g_scripts, anchors: g_anchors,
         applets: g_no_nodes, characterSet: g_charset, charset: g_charset, inputEncoding: g_charset,
         compatMode: g_compat_mode, contentType: g_content_type, doctype: g_doctype, referrer: g_referrer,
-        domain: g_domain, hidden: g_hidden, visibilityState: g_visibility_state, styleSheets: g_style_sheets,
+        domain: g_domain, hidden: g_hidden, visibilityState: g_visibility_state, styleSheets: g_style_sheets, adoptedStyleSheets: g_adopted,
         scrollingElement: g_scrolling_element, fullscreenElement: g_null, fullscreenEnabled: g_false,
         designMode: g_design_mode, dir: g_doc_dir, lastModified: g_last_modified, implementation: proc(h, node) { return FURNITURE.implementation },
         fonts: proc(h, node) { return FURNITURE.fonts }, fgColor: g_doc_fg, bgColor: g_doc_bg, linkColor: g_doc_link, vlinkColor: g_doc_vlink,
         alinkColor: g_doc_alink
     }
     FACE_S := {
+        adoptedStyleSheets: s_adopted,
         nodeValue: s_node_value, textContent: s_text_content, classList: s_class_list, innerHTML: s_inner_html,
         outerHTML: s_outer_html, scrollTop: s_scroll_top, scrollLeft: s_scroll_left, translate: s_translate,
         draggable: s_draggable, spellcheck: s_spellcheck, autocapitalize: s_autocapitalize,
@@ -8574,28 +8320,29 @@ proc setup() {
     def(P["HTMLFormControlsCollection"], "namedItem", lists.n_named_item, 1)
     open_accessor(P["RadioNodeList"], "value", new_native(n_radio_value, "get value", 0), new_native(n_radio_choose, "set value", 1))
     # -- style, dataset, classList
-    alloc ssp := iface("CSSStyleSheet", object_proto)
-    def(ssp, "insertRule", n_insert_rule, 2)
-    def(ssp, "deleteRule", n_delete_rule, 1)
-    def(ssp, "removeRule", n_delete_rule, 1)
-    X["def_getter"](ssp, "cssRules", n_css_rules)
-    X["def_getter"](ssp, "rules", n_css_rules)
-    X["def_getter"](ssp, "ownerNode", n_owner_node)
-    define_hidden(ssp, "disabled", false)
-    define_hidden(ssp, "href", 0)
-    define_hidden(ssp, "type", "text/css")
-    SHEET_OBJ := {}
+    sheets.begin({P: P, "object": object_proto, iface: iface, iface_with: iface_with, accessor: open_accessor, constant: constant, error: dom_error, exception: dom_exception,
+                  number: C_SHEET, style: C_STYLE, wrap: wrap, node: node_at, changed: sheets_changed, sheets: sheets_of})
+    GET_ANY[C_SHEET - 32] := sheets.get_any
+    SET_ANY[C_SHEET - 32] := sheets.set_any
+    KEYS_OF[C_SHEET - 32] := sheets.keys
+    define_hidden(P["StyleSheetList"], "@@iterator", get(of_arrays, "values"))
+    define_hidden(P["CSSRuleList"], "@@iterator", get(of_arrays, "values"))
+    define_hidden(P["MediaList"], "@@iterator", get(of_arrays, "values"))
     alloc sp := iface("CSSStyleDeclaration", object_proto)
-    def(sp, "setProperty", n_style_set_property, 2)
-    def(sp, "getPropertyValue", n_style_get_property_value, 1)
-    def(sp, "removeProperty", n_style_remove_property, 1)
-    def(sp, "getPropertyPriority", n_style_get_property_priority, 1)
-    def(sp, "item", n_style_item, 1)
-    GETS[C_STYLE - 32] := {cssText: g_css_text, length: g_style_length}
-    SETS[C_STYLE - 32] := {cssText: s_css_text}
-    GET_ANY[C_STYLE - 32] := style_get
-    SET_ANY[C_STYLE - 32] := style_set
-    KEYS_OF[C_STYLE - 32] := style_keys
+    styles.begin({node: node_at, set_attr: set_attr, computed: computed_value, error: dom_error, block: sheets.block, set_block: sheets.set_block, is_fixed: sheets.is_fixed, number: C_STYLE, computed_number: C_COMPUTED})
+    def(sp, "setProperty", styles.n_set_property, 2)
+    def(sp, "getPropertyValue", styles.n_get_property_value, 1)
+    def(sp, "removeProperty", styles.n_remove_property, 1)
+    def(sp, "getPropertyPriority", styles.n_get_property_priority, 1)
+    def(sp, "item", styles.n_item, 1)
+    GETS[C_STYLE - 32] := {cssText: styles.g_text, length: styles.g_length, parentRule: styles.g_rule}
+    SETS[C_STYLE - 32] := {cssText: styles.s_text}
+    GET_ANY[C_STYLE - 32] := styles.get_any
+    SET_ANY[C_STYLE - 32] := styles.set_any
+    KEYS_OF[C_STYLE - 32] := styles.keys
+    define_hidden(sp, "@@iterator", get(I[3], "values"))
+    GETS[C_COMPUTED - 32] := {cssText: proc(h, id) { return "" }, length: proc(h, id) { return length(computed.all()) * 1.0 }, parentRule: styles.g_rule}
+    KEYS_OF[C_COMPUTED - 32] := computed_keys
     GET_ANY[C_COMPUTED - 32] := computed_get
     SET_ANY[C_COMPUTED - 32] := computed_set
     iface("DOMStringMap", object_proto)
@@ -8942,8 +8689,6 @@ proc setup() {
         X["delete_prop"](P["Crypto"], "randomUUID")
     }
     around.face("DOMImplementation", object_proto, {}, {hasFeature: [n_true, 0], createHTMLDocument: [n_create_html_document, 0], createDocumentType: [n_create_document_type, 3]})
-    around.face("StyleSheetList", object_proto, {}, {item: [n_item_of_list, 1]})
-    define_hidden(P["StyleSheetList"], "@@iterator", get(I[3], "values"))
     FURNITURE := {fonts: around.fonts(), implementation: around.the("DOMImplementation"), navigator: nav, clientInformation: nav, screen: around.screen(),
                   performance: around.performance(), visualViewport: around.visual_viewport(), scheduler: around.scheduler(), crypto: around.the("Crypto")}
     alloc bar := around.bars()
@@ -8996,7 +8741,8 @@ proc attach(doc, address, base, host) {
     WRAP := []
     LIS := []
     TARGETS := []
-    SHEET_OBJ := {}
+    ADOPTED := [0, [], 0]
+    SHEET_NODES := [-1, []]
     DOC := doc
     ADDRESS := address
     BASE := base

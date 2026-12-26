@@ -1,0 +1,525 @@
+;;;omg
+
+# tools/browser/maths.omg
+#
+# calc(), min(), round() and the other functions that count (CSS Values, Level 4),
+# read into a tree, worked out as far as that is possible without a page, and
+# written back as scripts get to see them. What they come to on a page is the
+# business of sums.omg.
+#
+#     import "maths.omg" as maths
+#     alloc m := maths.read(token, true)    # of "calc(1px + 5% + 1in)"
+#     maths.kind(m)                         # "length"
+#     maths.text(m)                         # "calc(5% + 97px)"
+#
+# The token is one of tokens.omg. A node of the tree is one of
+#
+#     ["is", number, unit]            in one unit of its kind: px, deg, s, hz, dppx, or
+#                                     one that has to wait for the page, such as em
+#     ["sum", [[negative, node] ...]]
+#     ["*", node, node]  ["/", node, node]
+#     ["call", name, [node ...], word]   word: "up", for round(up, ...), else ""
+#     ["name", word]
+#
+# each with its type as the last item: [the unit's kind: its power, ...].
+
+import "tokens.omg" as tokens
+import "util.omg" as u
+import "std/math" as math
+
+alloc TURN := 57.29577951308232
+alloc LARGEST := 3.4028234663852886e38
+alloc ENDLESS := 1e300 * 1e300
+alloc NO_NUMBER := ENDLESS - ENDLESS
+
+# Units that are so many of another one
+alloc SAME := {
+    px: ["px", 1.0], "in": ["px", 96.0], cm: ["px", 37.795275590551181], mm: ["px", 3.7795275590551181], q: ["px", 0.94488188976377953], pt: ["px", 1.3333333333333333], pc: ["px", 16.0],
+    deg: ["deg", 1.0], turn: ["deg", 360.0], rad: ["deg", 57.29577951308232], grad: ["deg", 0.9], s: ["s", 1.0], ms: ["s", 0.001], hz: ["hz", 1.0], khz: ["hz", 1000.0],
+    dppx: ["dppx", 1.0], x: ["dppx", 1.0], dpi: ["dppx", 0.010416666666666666], dpcm: ["dppx", 0.026458333333333332]
+}
+alloc KINDS := {"": "number", px: "length", deg: "angle", s: "time", hz: "frequency", dppx: "resolution", fr: "flex", "%": "percent"}
+# Lengths that depend on the page or on the letters
+alloc RELATIVE := {}
+for unit in u.words("em rem ex rex ch rch cap rcap ic ric lh rlh vw vh vi vb vmin vmax svw svh svi svb svmin svmax lvw lvh lvi lvb lvmin lvmax dvw dvh dvi dvb dvmin dvmax cqw cqh cqi cqb cqmin cqmax") {
+    RELATIVE[unit] := true
+}
+alloc NUMBERS := {pi: 3.141592653589793, e: 2.718281828459045, infinity: ENDLESS, "-infinity": -ENDLESS, nan: NO_NUMBER}
+alloc HOW_MANY := {
+    min: [1, 1000], max: [1, 1000], hypot: [1, 1000], clamp: [3, 3], round: [1, 2], mod: [2, 2], rem: [2, 2], abs: [1, 1], sign: [1, 1], sin: [1, 1], cos: [1, 1], tan: [1, 1],
+    asin: [1, 1], acos: [1, 1], atan: [1, 1], atan2: [2, 2], pow: [2, 2], sqrt: [1, 1], log: [1, 2], exp: [1, 1]
+}
+alloc WAYS := {nearest: 1, up: 1, down: 1, "to-zero": 1}
+alloc BRACKETS := {calc: 1, "-webkit-calc": 1, "(": 1}
+
+alloc percents := false        # are percentages lengths here?
+alloc names := []              # words that stand for numbers, as "r" does in rgb(from red calc(r / 2) g b)
+
+proc is_function(t) { return t[0] == 5 and (has_key(HOW_MANY, t[1]) or has_key(BRACKETS, t[1]) and t[1] != "(") }
+
+# The kind of a unit: "length", "angle", ..., "" for none that is known.
+proc kind_of_unit(unit) { return has_key(RELATIVE, unit) ? "length" : has_key(SAME, unit) ? KINDS[SAME[unit][0]] : has_key(KINDS, unit) ? KINDS[unit] : "" }
+
+proc last(node) { return node[length(node) - 1] }
+
+# --- making nodes, as simple as they can be ----------------------------------------------------
+
+proc is_value(node) { return node[0] == "is" }
+proc is_number(node) { return node[0] == "is" and node[2] == "" }
+
+# Is it known without a page how much this is?
+proc is_known(node) { return node[0] == "is" and node[2] != "%" and not has_key(RELATIVE, node[2]) }
+
+proc value(v, unit) {
+    alloc kind := unit == "%" and percents ? "length" : kind_of_unit(unit)
+    return ["is", v, unit, kind == "number" ? [] : [[kind, 1]]]
+}
+
+proc number(v) { return ["is", v, "", []] }
+
+proc same(a, b) {
+    if length(a) != length(b) {
+        return false
+    }
+    for one in a {
+        if not has(b, one) {
+            return false
+        }
+    }
+    return true
+}
+
+proc has(kind, one) {
+    for other in kind {
+        if other[0] == one[0] and other[1] == one[1] {
+            return true
+        }
+    }
+    return false
+}
+
+# The kind of a product: the powers of a, and those of b times `sign`.
+proc joined(a, b, sign) {
+    alloc out := [[one[0], one[1]] for one in a]
+    for one in b {
+        alloc found := false
+        for mine in out {
+            if mine[0] == one[0] {
+                mine[1] += one[1] * sign
+                found := true
+            }
+        }
+        if not found {
+            append(out, [one[0], one[1] * sign])
+        }
+    }
+    return [one for one in out if one[1] != 0]
+}
+
+proc unit_rank(unit) { return unit == "" ? "" : unit == "%" ? "!" : unit }
+
+# Terms, each [negative, node], as one node; false when they are of different kinds.
+proc sum(terms) {
+    alloc kind := last(terms[0][1])
+    alloc values := []
+    alloc rest := []
+    for [negative, node] in terms {
+        if not same(last(node), kind) {
+            return false
+        }
+        alloc inner := node[0] == "sum" ? node[1] : [[false, node]]
+        for [minus, one] in inner {
+            minus := minus != negative
+            if one[0] != "is" {
+                append(rest, [minus, one])
+                continue
+            }
+            alloc v := minus ? -one[1] : one[1]
+            alloc i := 0
+            loop i < length(values) and values[i][2] != one[2] {
+                i += 1
+            }
+            if i < length(values) {
+                values[i] := ["is", values[i][1] + v, one[2], one[3]]
+            } else {
+                append(values, ["is", v, one[2], one[3]])
+            }
+        }
+    }
+    alloc out := []
+    for v in values {
+        alloc i := length(out)
+        append(out, [false, v])
+        loop i > 0 and unit_rank(out[i - 1][1][2]) > unit_rank(v[2]) {
+            out[i] := out[i - 1]
+            out[i - 1] := [false, v]
+            i -= 1
+        }
+    }
+    out := out + rest
+    return length(out) == 1 and not out[0][0] ? out[0][1] : ["sum", out, kind]
+}
+
+proc product(a, b) {
+    if is_number(b) and not is_number(a) or is_value(b) and a[0] in ["call", "sum", "name"] {
+        return product(b, a)
+    }
+    alloc kind := joined(last(a), last(b), 1)
+    if is_number(a) {
+        if a[1] == 1 {
+            return b
+        }
+        if is_value(b) {
+            alloc v := a[1] * b[1]
+            return ["is", v == 0 ? 0.0 : v, b[2], b[3]]
+        }
+        if b[0] == "sum" and length(b[1]) == 2 and is_value(b[1][0][1]) and is_value(b[1][1][1]) {
+            return sum([[t[0], product(a, t[1])] for t in b[1]])
+        }
+        if b[0] == "*" and is_number(b[1]) {
+            return product(number(a[1] * b[1][1]), b[2])
+        }
+    }
+    return ["*", a, b, kind]
+}
+
+proc quotient(a, b) { return is_number(b) ? product(a, number(over(1.0, b[1]))) : ["/", a, b, joined(last(a), last(b), -1)] }
+
+proc is_nothing(x) { return x != x }
+
+proc over(a, b) {
+    if b != 0 {
+        return a / b
+    }
+    return a == 0 or is_nothing(a) ? NO_NUMBER : a > 0 ? ENDLESS : -ENDLESS
+}
+
+# --- functions -----------------------------------------------------------------------------------
+
+# floor() of numbers that may be larger than an Int
+proc whole(v) { return v > 1e15 or v < -1e15 or is_nothing(v) ? v : floor(v) * 1.0 }
+
+proc rounded(way, v, by) {
+    if by == 0 or is_nothing(v) or is_nothing(by) or abs(v) == ENDLESS and abs(by) == ENDLESS {
+        return NO_NUMBER
+    }
+    if abs(v) == ENDLESS {
+        return v
+    }
+    by := abs(by)
+    if by == ENDLESS {
+        return way == "up" and v > 0 ? ENDLESS : way == "down" and v < 0 ? -ENDLESS : 0.0
+    }
+    alloc steps := v / by
+    alloc below := whole(steps)
+    if below == steps {
+        return v
+    }
+    if way == "nearest" {
+        return (steps - below >= 0.5 ? below + 1 : below) * by
+    }
+    return (way == "down" or way == "to-zero" and steps >= 0 ? below : below + 1) * by
+}
+
+proc least(vals, sign) {
+    alloc best := vals[0]
+    for v in vals {
+        best := is_nothing(v) or is_nothing(best) ? NO_NUMBER : v * sign < best * sign ? v : best
+    }
+    return best
+}
+
+proc worked_out(name, way, v) {
+    if name == "min" or name == "max" {
+        return least(v, name == "min" ? 1 : -1)
+    }
+    if name == "clamp" {
+        return least([v[0], least([v[1], v[2]], 1)], -1)
+    }
+    if name == "hypot" {
+        if length(v) == 1 {
+            return abs(v[0])
+        }
+        alloc all := 0.0
+        for one in v {
+            all += one * one
+        }
+        return is_nothing(all) or all == ENDLESS ? all : sqrt(all)
+    }
+    if name == "round" {
+        return rounded(way, v[0], v[1])
+    }
+    if name == "abs" {
+        return abs(v[0])
+    }
+    # mod() and rem()
+    alloc by := v[1]
+    if by == 0 or is_nothing(by) or is_nothing(v[0]) or abs(v[0]) == ENDLESS {
+        return NO_NUMBER
+    }
+    if abs(by) == ENDLESS {
+        return name == "rem" or v[0] >= 0 == (by > 0) ? v[0] : NO_NUMBER
+    }
+    if name == "mod" {
+        return v[0] % by
+    }
+    return v[0] < 0 ? -(abs(v[0]) % abs(by)) : v[0] % abs(by)
+}
+
+proc power(a, b) {
+    if is_nothing(a) or is_nothing(b) {
+        return NO_NUMBER
+    }
+    if b == 0 {
+        return 1.0
+    }
+    if a == 0 {
+        return b > 0 ? 0.0 : ENDLESS
+    }
+    if abs(a) == ENDLESS or abs(b) == ENDLESS {
+        return abs(b) == ENDLESS ? (abs(a) == 1 ? NO_NUMBER : (abs(a) > 1) == (b > 0) ? ENDLESS : 0.0) : b > 0 ? ENDLESS : 0.0
+    }
+    if a < 0 and whole(b) != b {
+        return NO_NUMBER
+    }
+    return pow(a, b)
+}
+
+proc sine(angle, by) {
+    alloc quarters := (angle + by) / 90.0
+    if abs(quarters) == ENDLESS or is_nothing(quarters) {
+        return NO_NUMBER
+    }
+    if whole(quarters) == quarters and abs(quarters) < 1e9 {
+        return [0.0, 1.0, 0.0, -1.0][(int(quarters) % 4 + 4) % 4]
+    }
+    return sin((angle + by) / TURN)
+}
+
+proc logarithm(v) { return is_nothing(v) or v < 0 ? NO_NUMBER : v == 0 ? -ENDLESS : v == ENDLESS ? v : log(v) }
+
+# Those that give a number or an angle, whatever they take
+proc of_numbers(name, v, args) {
+    alloc a := v[0]
+    if name == "sign" {
+        return number(is_nothing(a) ? a : a > 0 ? 1.0 : a < 0 ? -1.0 : 0.0)
+    }
+    if name in ["sin", "cos", "tan"] {
+        alloc angle := args[0][2] == "deg" ? a : a * TURN
+        if name != "tan" {
+            return number(sine(angle, name == "cos" ? 90 : 0))
+        }
+        return number(over(sine(angle, 0), sine(angle, 90)))
+    }
+    if name == "sqrt" {
+        return number(is_nothing(a) or a < 0 ? NO_NUMBER : a == ENDLESS ? a : sqrt(a))
+    }
+    if name == "pow" {
+        return number(power(a, v[1]))
+    }
+    if name == "exp" {
+        return number(is_nothing(a) ? a : a > 709.7 ? ENDLESS : a < -745 ? 0.0 : math.exp(a))
+    }
+    if name == "log" {
+        return number(length(v) == 1 ? logarithm(a) : over(logarithm(a), logarithm(v[1])))
+    }
+    if is_nothing(a) or name in ["asin", "acos"] and abs(a) > 1 {
+        return value(NO_NUMBER, "deg")
+    }
+    if name == "atan" {
+        return value(abs(a) == ENDLESS ? (a > 0 ? 90.0 : -90.0) : math.atan(a) * TURN, "deg")
+    }
+    return value((name == "asin" ? math.asin(a) : name == "acos" ? math.acos(a) : math.atan2(a, v[1])) * TURN, "deg")
+}
+
+proc call(name, way, args) {
+    alloc kind := last(args[0])
+    for a in args {
+        if not same(last(a), kind) {
+            return false
+        }
+    }
+    if name in ["pow", "sqrt", "exp", "log", "asin", "acos", "atan"] and length(kind) > 0 or name in ["sin", "cos", "tan"] and length(kind) > 0 and not same(kind, [["angle", 1]]) {
+        return false
+    }
+    if name in ["min", "max"] and length(args) == 1 {
+        return args[0]
+    }
+    alloc known := length([1 for a in args if not is_known(a)]) == 0
+    if name in ["min", "max", "clamp", "round", "mod", "rem", "abs", "hypot"] {
+        return known ? ["is", worked_out(name, way, [a[1] for a in args]), args[0][2], kind] : ["call", name, args, way == "nearest" ? "" : way, kind]
+    }
+    if known {
+        return of_numbers(name, [a[1] for a in args], args)
+    }
+    return ["call", name, args, "", name == "atan2" ? [["angle", 1]] : name in ["asin", "acos", "atan"] ? [["angle", 1]] : []]
+}
+
+# --- reading ------------------------------------------------------------------------------------
+
+proc called(name, toks) {
+    alloc parts := [[]]
+    for t in toks {
+        if t[0] == 6 {
+            append(parts, [])
+        } else {
+            append(parts[length(parts) - 1], t)
+        }
+    }
+    alloc way := "nearest"
+    alloc words := [length(p) > 0 and p[0][0] == 1 and length(p) == 1 ? u.lower(p[0][1]) : "" for p in [tokens.tight(p) for p in parts]]
+    if name == "round" and has_key(WAYS, words[0]) {
+        way := words[0]
+        parts := parts[1:]
+    }
+    alloc size := length(parts)
+    if size < HOW_MANY[name][0] or size > HOW_MANY[name][1] {
+        return false
+    }
+    if name == "clamp" and (words[0] == "none" or words[2] == "none") {
+        alloc open := words[0] == "none"
+        name := open ? "min" : "max"
+        parts := open and words[2] == "none" ? [parts[1]] : open ? parts[1:] : parts[:2]
+    }
+    alloc args := []
+    for p in parts {
+        alloc node := sum_of(p)
+        if node == false {
+            return false
+        }
+        append(args, node)
+    }
+    if name == "round" and size == 1 {
+        if length(last(args[0])) > 0 {
+            return false
+        }
+        append(args, ["is", 1.0, "", [], []])        # five parts: it is not written
+    }
+    return call(name, way, args)
+}
+
+proc one(t) {
+    if t[0] == 2 {
+        if has_key(SAME, t[2]) {
+            return value(t[1] * SAME[t[2]][1], SAME[t[2]][0])
+        }
+        return t[2] == "" or t[2] == "%" or has_key(RELATIVE, t[2]) ? value(t[1], t[2]) : false
+    }
+    if t[0] == 1 {
+        alloc name := u.lower(t[1])
+        return name in names ? ["name", name, []] : has_key(NUMBERS, name) ? number(NUMBERS[name]) : false
+    }
+    if t[0] != 5 {
+        return false
+    }
+    return has_key(BRACKETS, t[1]) ? sum_of(t[2]) : has_key(HOW_MANY, t[1]) ? called(t[1], t[2]) : false
+}
+
+# A sum of products; what stands between them must have spaces on both sides.
+proc sum_of(toks) {
+    alloc terms := []
+    alloc now := false             # the product that is being read
+    alloc sign := 0                # what joins it to what comes: 42 "*", 47 "/"
+    alloc negative := false
+    alloc spaced := false
+    for i, t in toks {
+        if t[0] == 0 {
+            spaced := true
+            continue
+        }
+        if now != false and sign == 0 {
+            if t[0] == 9 and t[1] == 42 or t[0] == 7 {
+                sign := t[0] == 7 ? 47 : 42
+            } elif t[0] == 9 and (t[1] == 43 or t[1] == 45) and spaced and i + 1 < length(toks) and toks[i + 1][0] == 0 {
+                append(terms, [negative, now])
+                now := false
+                negative := t[1] == 45
+            } else {
+                return false
+            }
+        } else {
+            alloc node := one(t)
+            if node == false {
+                return false
+            }
+            now := now == false ? node : sign == 42 ? product(now, node) : quotient(now, node)
+            sign := 0
+        }
+        spaced := false
+    }
+    if now == false or sign != 0 {
+        return false
+    }
+    append(terms, [negative, now])
+    return sum(terms)
+}
+
+# The function that a token is; false when there is something wrong with it.
+proc read(t, percents_are_lengths) {
+    percents := percents_are_lengths
+    return is_function(t) ? one(t) : false
+}
+
+# The same where some words are numbers.
+proc read_with(t, words) {
+    names := words
+    alloc node := read(t, false)
+    names := []
+    return node
+}
+
+# "number", "length", "percent", "angle" ...; "" for what no property can be, such as
+# a length times a length.
+proc kind(node) {
+    alloc k := last(node)
+    return length(k) == 0 ? "number" : length(k) == 1 and k[0][1] == 1 ? k[0][0] : ""
+}
+
+# --- writing --------------------------------------------------------------------------------------
+
+proc text(node) {
+    alloc inner := plain(node)
+    return node[0] == "call" and not (node[1] in ["atan2", "asin", "acos", "atan", "sin", "cos", "tan", "pow", "sqrt", "log", "exp"]) ? inner : f"calc({inner})"
+}
+
+proc size_text(v, unit) {
+    if is_nothing(v) or abs(v) == ENDLESS {
+        alloc called := is_nothing(v) ? "NaN" : v > 0 ? "infinity" : "-infinity"
+        return unit == "" ? called : f"{called} * 1{unit}"
+    }
+    if abs(v) > LARGEST and (unit == "%" or kind_of_unit(unit) == "length") {
+        v := v > 0 ? LARGEST : -LARGEST
+    }
+    return tokens.figure(v) + unit
+}
+
+# Is it below zero, or the zero that comes from there?
+proc is_minus(v) { return v < 0 or v == 0 and ("" + v)[0] == "-" }
+
+proc plain(node) {
+    alloc k := node[0]
+    if k == "is" {
+        return size_text(node[1], node[2])
+    }
+    if k == "name" {
+        return node[1]
+    }
+    if k == "*" or k == "/" {
+        return f"{within(node[1])} {k} {within(node[2])}"
+    }
+    if k == "call" {
+        return f"{node[1]}({node[3] != "" ? node[3] + ", " : ""}{list_join([plain(a) for a in node[2] if a[0] != "is" or length(a) < 5], ", ")})"
+    }
+    alloc out := ""
+    for i, [negative, one] in node[1] {
+        if i > 0 and one[0] == "is" and is_minus(one[1]) {
+            negative := not negative
+            one := ["is", -one[1], one[2], one[3]]
+        }
+        out += i == 0 ? (negative ? "-1 * " : "") : negative ? " - " : " + "
+        out += within(one)
+    }
+    return out
+}
+
+proc within(node) { return node[0] in ["sum", "*", "/"] ? f"({plain(node)})" : plain(node) }
