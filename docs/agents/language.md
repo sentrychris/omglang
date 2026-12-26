@@ -922,7 +922,8 @@ of `process_start` and the handles of open files; `tcp_nonblocking` and
 `tcp_close` take the pipes and the `pty`, which starts out not waiting.
 
 `window_open(title, w, h)`, `window_draw(win, pixels, width)` (one Int
-`0xRRGGBB` per pixel, plain list), `window_poll(win)` (every key and
+`0xRRGGBB` per pixel, plain list, or a byte list with four bytes per pixel:
+blue, green, red, unused), `window_poll(win)` (every key and
 mouse event ends with `held`: 1 Shift, 2 Ctrl, 4 Alt, added up),
 `window_title`, `window_cursor(win, shape)` (`"arrow"`, `"hand"`,
 `"text"`, `"wait"`, `"move"`, `"size-h"`, `"size-v"`, `"size-down"`,
