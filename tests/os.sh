@@ -84,6 +84,19 @@ kind_twice=$(cat tools/os/kernel/*.omg tools/os/kernel/*.omg | awk '
     }')
 assert_eq "nor do two kinds of open files have the same number" "" "$kind_twice"
 
+# And the devices.
+dev_twice=$(awk '
+    $1 == "alloc" && $2 ~ /^DEV_/ { if ($4 in name) print name[$4] " and " $2; name[$4] = $2; n++ }
+    END { if (n < 15) print "nothing found" }' tools/os/kernel/dev.omg)
+assert_eq "nor two devices" "" "$dev_twice"
+
+# What each file of the kernel is for is in a table, for whoever looks for something.
+part_missing=$(grep '^alloc DEFAULT_KERNEL_PARTS' tools/os/build_os.omg | grep -o '"[a-z0-9_]*"' | tr -d '"' |
+    while read -r part; do
+        grep -qF "| [\`tools/os/kernel/$part.omg\`](kernel/$part.omg) |" tools/os/README.md || echo "$part"
+    done)
+assert_eq "tools/os/README.md says what every part of the kernel is for" "" "$part_missing"
+
 # Copy the sources beside the temporary AOT-built builder so module_file
 # resolution finds them without writing build artifacts into tools/os/.
 rm -rf "$OS_W/kernel" "$OS_W/efi"

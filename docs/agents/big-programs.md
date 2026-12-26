@@ -411,27 +411,9 @@ fast path of the GBA's processor (`cpu_run`) and in single steps
 ## Bare-metal 64-bit x86-64 operating system: `tools/os/`
 
 `build_os.omg` emits a 16→32→64-bit BIOS+VBE bootloader, compiles the
-raw-mode OMG kernel modules in `kernel/` (`hal.omg`, `klog.omg`,
-`timing.omg`, `walltime.omg`, `adjtime.omg`, `cpu.omg`, `pmm.omg`, `heap.omg`, `tasklock.omg`, `mem_sched.omg`, `turns.omg`, `vmm.omg`,
-`lapic.omg`, `fault.omg`, `drivers.omg`, `hw_ext.omg`, `random.omg`,
-`pci.omg`, `acpi.omg`, `cores.omg`, `msi.omg`, `hda.omg`, `ahci.omg`, `nvme.omg`,
-`virtio.omg`, `virtio_blk.omg`, `virtio_scsi.omg`, `virtio_rng.omg`,
-`kinds.omg`, `writes.omg`, `disk.omg`, `xhci.omg`, `usb.omg`, `usb_hid.omg`, `usb_disk.omg`, `checksum.omg`,
-`fstree.omg`, `fsfree.omg`, `fsents.omg`, `fsdisk.omg`, `files.omg`,
-`usb_net.omg`, `usb_rndis.omg`, `fs.omg`, `fs_test.omg`, `fat.omg`, `exfat.omg`, `mount.omg`,
-`memfs.omg`, `fuse.omg`, `blockdev.omg`, `e1000.omg`, `igb.omg`, `realtek.omg`, `virtio_net.omg`,
-`card.omg`, `net.omg`, `ip.omg`, `sockets.omg`, `icmp.omg`, `ip6.omg`, `nd.omg`, `groups.omg`,
-`frag.omg`, `tcp.omg`, `tcp_memory.omg`, `tcp_cookie.omg`, `tcp_loss.omg`, `tcp_rate.omg`,
-`dns.omg`, `net_test.omg`, `dhcp.omg`,
-`netcfg.omg`, `firewall.omg`, `vt.omg`, `draw.omg`, `console.omg`,
-`net_cmds.omg`, `uvm.omg`, `usercopy.omg`, `maps.omg`, `trace.omg`, `proc.omg`, `limits.omg`, `threads.omg`, `futex.omg`, `timers.omg`,
-`cputime.omg`, `users.omg`, `signal.omg`,
-`handlers.omg`, `locks.omg`, `jobs.omg`, `pipe.omg`, `fifo.omg`, `notify.omg`, `pty.omg`, `dev.omg`, `events.omg`,
-`screen.omg`, `sound.omg`, `text.omg`, `procfs.omg`, `procfd.omg`, `nettab.omg`, `listing.omg`, `local.omg`,
-`rights.omg`, `local_msg.omg`, `syscall.omg`, `epoll.omg`, `syssock.omg`, `sockmsg.omg`,
-`sockopt.omg`, `netif.omg`, `netlink.omg`, `linux.omg`, `linux_rest.omg`,
-`copying.omg`, `segments.omg`, `privileges.omg`, `pidfd.omg`, `ptrace.omg`, `sigio.omg`, `shares.omg`,
-`main.omg`) via
+raw-mode OMG kernel modules in `kernel/` (`DEFAULT_KERNEL_PARTS` in
+`build_os.omg` lists them in their order, and the table in `tools/os/README.md`
+says what each is for) via
 `native-x64.generate_bare()`, formats a persistent
 OMGFS 3 partition with a few files on it, packs the same kernel
 with the UEFI loader (`efi/loader.omg`, raw mode too) into a `BOOTX64.EFI`
