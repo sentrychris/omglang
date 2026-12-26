@@ -65,6 +65,11 @@ assert_eq "its output, input and exit code" "got abc 7" \
 assert_eq "one that takes longer is ended with what it started" "hello 124" \
     "$( (within 1 sh -c 'echo hello; sleep 60 | cat'; echo $?) | sed -n '1p;$p' | tr '\n' ' ' | sed 's/ $//')"
 
+# 40 was started by a process 12 that has ended, and 12 is now one of ours.
+assert_eq "on Windows, what it started and nothing else" "12 omg a b,20 child,24 grandchild," \
+    "$(printf '%s\n' '4 0 0 System' '40 12 100 the runner' '44 40 110 its worker' '12 44 500 omg a b' \
+        '20 12 510 child' '24 20 520 grandchild' '28 44 530 another' | below "12 99" | tr '\n' ',')"
+
 section "The compiler that does not compile twice (scripts/cc-cache/cc)"
 
 # With a compiler of our own behind it, which writes down that it was

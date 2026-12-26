@@ -276,43 +276,64 @@ tree_of() {
         }'
 }
 
-# `windows_tree WINPID`: the same on Windows, by the numbers that Windows
-# gives: `number command line`. Cygwin's `ps` does not know what a program
-# that is not Cygwin's has started.
+# `windows_tree WINPID...`: the same on Windows for one or more of them, by the
+# numbers that Windows gives: `number command line`. Cygwin's `ps` does not know what a
+# program that is not Cygwin's has started.
 windows_tree() {
     powershell -NoProfile -Command \
-        'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId) $($_.CommandLine)" }' \
-        2>/dev/null | tr -d '\r' | awk -v root="$1" '
+        'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId) $([long]$_.CreationDate.Ticks) $($_.CommandLine)" }' \
+        2>/dev/null | tr -d '\r' | below "$*"
+}
+
+# `below "NUMBER..."`: of lines `number parent born command line`, those of these
+# processes and of all that they started. Windows gives the number of a process that
+# has ended to a new one, and does not change what others have as their parent. So a
+# child is only one that was born after its parent.
+below() {
+    awk -v roots="$1" '
+        BEGIN { split(roots, list, " "); for (i in list) root[list[i]] = 1 }
         $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ {
-            parent[$1] = $2; pids[++n] = $1
-            number = $1; $1 = $2 = ""; line[number] = number $0
+            number = $1; parent[number] = $2; born[number] = $3; pids[++n] = number
+            $1 = $2 = $3 = ""; sub(/^ */, ""); line[number] = number " " $0
         }
         END {
             for (i = 1; i <= n; i++) {
                 p = pids[i]
-                for (up = 0; p != root && (p in parent) && up < 100; up++) p = parent[p]
-                if (p == root) print line[pids[i]]
+                for (up = 0; !(p in root) && up < 100; up++) {
+                    if (!(parent[p] in born) || born[parent[p]] > born[p]) break
+                    p = parent[p]
+                }
+                if (p in root) print line[pids[i]]
             }
         }'
 }
 
 # `end_tree PID`: say what that process was doing, and end it with all it
-# started. On Windows, where gdb comes with the C compiler, that is also
-# where in the program each one is.
+# started, on Windows also the programs that are not Cygwin's.
+#
+# Not with `taskkill /T`, which looks for children by the number of the parent alone.
+# It may end whoever was started by an earlier process of that number, such as the
+# program that runs a job in CI.
 end_tree() {
-    local tree pid win number command
+    local tree pid win roots="" below="" number command
     tree=$(tree_of "$1")
     echo "      still running:"
     printf '%s\n' "$tree" | cut -c1-200 | sed 's/^/        /'
-    if [ -n "$OMG_WINDOWS" ] && win=$(cat "/proc/$1/winpid" 2>/dev/null); then
+    if [ -n "$OMG_WINDOWS" ]; then
+        for pid in "$1" $(printf '%s\n' "$tree" | awk '{ print $2 }'); do
+            win=$(cat "/proc/$pid/winpid" 2>/dev/null) && roots="$roots $win"
+        done
+    fi
+    if [ -n "$roots" ]; then
+        # shellcheck disable=SC2086
+        below=$(windows_tree $roots)
+        [ -n "$below" ] || below=$(printf '%s\n' $roots)
         while read -r number command; do
             printf '        %s %s\n' "$number" "$command" | cut -c1-300
-        done < <(windows_tree "$win")
+            taskkill //F //PID "$number" >/dev/null 2>&1
+        done <<< "$below"
     fi
     for pid in "$1" $(printf '%s\n' "$tree" | awk '{ print $2 }'); do
-        if [ -n "$OMG_WINDOWS" ] && win=$(cat "/proc/$pid/winpid" 2>/dev/null); then
-            taskkill //F //T //PID "$win" >/dev/null 2>&1
-        fi
         kill -9 "$pid" 2>/dev/null
     done
 }
