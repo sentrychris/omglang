@@ -65,7 +65,7 @@ function box (deep, kinds) {
 // ---- asking both ----
 
 const frame = fs.readFileSync(path.join(__dirname, 'pages/js/rolls.html'), 'utf8')
-const [, before, after] = /^([^]*<script id="pages" type="text\/plain">\n)[^]*?(<\/script>[^]*)$/.exec(frame)
+const [, before, after] = /^([^]*const given = String\.raw`\n)[^]*?(`\n<\/script>[^]*)$/.exec(frame)
 const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'rolls-'))
 let browser, ours, same
 let turn = 0
