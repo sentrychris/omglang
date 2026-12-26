@@ -59,6 +59,7 @@ BESIDE=(
     desktop-shell
     reader
     speech
+    braille
     typing
     drag
     init
