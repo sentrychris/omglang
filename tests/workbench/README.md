@@ -22,21 +22,22 @@ films. Never check those in: many are under the GPL.
 | `commands/` | Calls made at random for `awk`, `sed`, `find`, `diff` and others, beside GNU's. The lasting one is `tests/unix/compare.py` |
 | `emulators/` | Random programs, screens and notes for the Game Boy cores beside SameBoy and mGBA. Has a list of its own: `README.txt` |
 | `stability/` | A desktop that runs for hours, and its memory |
-| `for-main/` | Two small repairs of tests that came too late for `main` ([below](#for-main)) |
+| `for-main/` | Three small repairs of tests that came too late for `main` ([below](#for-main)) |
 
 The network has a workbench of its own, on the branch
 `claude/net-workbench-17982891247877` in `tests/workbench/network/`.
 
 ## For `main`
 
-Two tests can fail on a slow computer because they go on a moment too early.
+Three tests can fail on a slow computer because they go on a moment too early.
 What they test is in order. The repairs were ready after `main` had been handed
-over. Both apply to `main` at `8d1ba893e`; there do:
+over. All apply to `main` at `8d1ba893e`; there do:
 
 ```sh
 git fetch origin claude/project-thread-mxjy9a
 git show FETCH_HEAD:tests/workbench/for-main/browser-escape-after-the-page.patch | git am
 git show FETCH_HEAD:tests/workbench/for-main/power-knock-again.patch | git am
+git show FETCH_HEAD:tests/workbench/for-main/browser-second-click.patch | git am
 ```
 
 - The browser's "what can go wrong while files come" ends with "wait Leads: this
@@ -44,6 +45,9 @@ git show FETCH_HEAD:tests/workbench/for-main/power-knock-again.patch | git am
 - "OMG-OS boots (QEMU)" ends with "os-boot was ended after 1500 seconds", and
   `notebook.log` says "cannot connect to 'unix:/run/power': Connection refused":
   the test knocked before `omg-power` listened. Seen once on GitHub.
+- The browser's "the mouse over a page" ends with "wait 7. p-down button ...: this
+  did not happen": the page did not wait for the second click. Seen once on GitHub,
+  in `main`'s own run.
 
 ## Also on this branch
 
