@@ -694,6 +694,29 @@ chk_syn_out=$("$OMG_NATIVE" --check "$TMPDIR_TEST/chk-syntax.omg" 2>&1) && chk_s
 assert_eq "--check fails on syntax error" "1" "$chk_syn_rc"
 assert_contains "--check reports SyntaxError" "SyntaxError" "$chk_syn_out"
 
+# An `except` for a kind that nothing raises, and that is nearly one that is.
+cat > "$TMPDIR_TEST/chk-kinds.omg" <<'EOF'
+;;;omg
+proc load(path) {
+    if path == "" { raise("ConfigError", "no path") }
+    return read_file(path)
+}
+try {
+    emit load("")
+} except e: KeyEror | ConfigEror {
+    emit e
+} except e: ConfigError | IndexError | Unheard {
+    emit e
+}
+EOF
+chk_kinds_out=$("$OMG_NATIVE" --check "$TMPDIR_TEST/chk-kinds.omg" 2>&1 | tr -d '\r') && true
+assert_eq "--check names kinds of errors that are misspelt, and no others" \
+    "line 8: nothing raises 'KeyEror': did you mean 'KeyError'?
+line 8: nothing raises 'ConfigEror': did you mean 'ConfigError'?" \
+    "$(printf '%s\n' "$chk_kinds_out" | sed 's/^File "[^"]*", //')"
+assert_exit_code "--check fails because of them" 1 \
+    "$OMG_NATIVE" --check "$TMPDIR_TEST/chk-kinds.omg"
+
 # === omg -e / --eval =====================================================
 section "Driver: omg -e / --eval"
 

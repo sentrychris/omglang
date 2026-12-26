@@ -6,6 +6,9 @@
   read, coloured and shown in hovers and signature help. A class in a type
   is found by go to definition, references and rename, and completion
   knows the members of what a type names.
+- Errors with kinds: `except err: KeyError | IndexError`, more than one
+  `except` behind a `try`, `raise("ConfigError", text)` and `raise()`. The
+  kinds are coloured and completed.
 
 ## 0.3.0
 

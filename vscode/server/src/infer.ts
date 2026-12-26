@@ -621,7 +621,7 @@ function collectReturns(stmts: Stmt[], out: Expr[]): void {
                 break;
             case 'try':
                 collectReturns(s.body.stmts, out);
-                if (s.handler) collectReturns(s.handler.stmts, out);
+                for (const h of s.handlers) collectReturns(h.body.stmts, out);
                 if (s.finallyBody) collectReturns(s.finallyBody.stmts, out);
                 break;
             default:

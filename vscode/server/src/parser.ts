@@ -9,7 +9,7 @@
 
 import {
     AnonFuncExpr, Block, CallExpr, ClassField, ClassMethod, ClassStmt, DestrPattern, DestrPatternItem,
-    DictCompExpr, DictEntry, Expr, ForTarget, FuncStmt, IfStmt, MatchArm, Name, Stmt, TypePart, TypeRef
+    DictCompExpr, DictEntry, ExceptClause, Expr, ForTarget, FuncStmt, IfStmt, MatchArm, Name, Stmt, TypePart, TypeRef
 } from './ast';
 import { LexResult, SyntaxIssue, TokKind, Token, tokenize } from './lexer';
 
@@ -38,6 +38,12 @@ const DESCRIPTIONS: Partial<Record<TokKind, string>> = {
 export function describeToken(kind: TokKind): string {
     return DESCRIPTIONS[kind] ?? kind;
 }
+
+/** The kinds of errors that the runtimes raise. */
+export const ERROR_KINDS: ReadonlySet<string> = new Set([
+    'RuntimeError', 'SyntaxError', 'TypeError', 'ValueError', 'IndexError', 'KeyError', 'ZeroDivisionError',
+    'AssertionError', 'UndefinedIdentError', 'FrozenWriteError', 'ModuleImportError'
+]);
 
 class ParseFail {
     constructor(public message: string, public index: number, public hint?: string) {}
@@ -1304,34 +1310,57 @@ function runParser(all: Token[], mode: 'program' | 'expr'): { stmts: Stmt[]; exp
             }
             case 'TRY': {
                 const [body, b] = parseBlock(i + 1);
+                let end = body.end;
                 let j = skipNewlines(b);
-                let excName: Name | null = null;
-                let handler: Block | null = null;
+                const handlers: ExceptClause[] = [];
                 let finallyBody: Block | null = null;
                 if (kind(j) === 'EXCEPT') {
-                    j++;
-                    if (kind(j) === 'ID') {
-                        excName = name(j);
+                    while (kind(j) === 'EXCEPT') {
+                        const last = handlers[handlers.length - 1];
+                        if (last && last.kinds.length === 0) {
+                            fail("Nothing is left for this 'except': the one before it takes every error", j,
+                                'An `except` without a kind comes last.');
+                        }
                         j++;
+                        let excName: Name | null = null;
+                        const kinds: Name[] = [];
+                        if (kind(j) === 'ID') {
+                            excName = name(j);
+                            if (kind(j + 1) !== 'COLON' && ERROR_KINDS.has(excName.name)) {
+                                const own = excName.name;
+                                fail("'except " + own + "' takes every error and calls it '" + own + "'. For this kind alone write 'except err: " + own + "'", j);
+                            }
+                            j++;
+                            while (kind(j) === (kinds.length === 0 ? 'COLON' : 'PIPE')) {
+                                j = skipNewlines(j + 1);
+                                if (kind(j) !== 'ID') {
+                                    fail('Expected the name of a kind of error', j, 'Such as `except err: KeyError | IndexError { ... }`.');
+                                }
+                                kinds.push(name(j));
+                                j++;
+                            }
+                        }
+                        const [eb, eEnd] = parseBlock(j);
+                        handlers.push({ name: excName, kinds, body: eb });
+                        end = eb.end;
+                        j = kind(skipNewlines(eEnd)) === 'EXCEPT' ? skipNewlines(eEnd) : eEnd;
                     }
-                    const [eb, eEnd] = parseBlock(j);
-                    handler = eb;
-                    j = eEnd;
                     const jAfter = skipNewlines(j);
                     if (kind(jAfter) === 'FINALLY') {
                         const [fb, fEnd] = parseBlock(jAfter + 1);
                         finallyBody = fb;
+                        end = fb.end;
                         j = fEnd;
                     }
                 } else if (kind(j) === 'FINALLY') {
                     const [fb, fEnd] = parseBlock(j + 1);
                     finallyBody = fb;
+                    end = fb.end;
                     j = fEnd;
                 } else {
                     fail("Expected 'except' or 'finally' after 'try' block", j, 'Add an `except` or `finally` block after `try { ... }`.');
                 }
-                const end = (finallyBody ?? handler)!.end;
-                return [{ type: 'try', body, excName, handler, finallyBody, start, end, line }, j];
+                return [{ type: 'try', body, handlers, finallyBody, start, end, line }, j];
             }
             case 'SELF': {
                 const sNext = kind(i + 1);

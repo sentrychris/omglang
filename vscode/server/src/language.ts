@@ -137,19 +137,19 @@ export const KEYWORD_DOCS: readonly KeywordDoc[] = [
     },
     {
         word: 'try',
-        syntax: 'try { ... } except err { ... }\ntry { ... } finally { ... }\ntry { ... } except err { ... } finally { ... }',
+        syntax: 'try { ... } except err { ... }\ntry { ... } except err: KeyError | IndexError { ... } except err { ... }\ntry { ... } finally { ... }\ntry { ... } except err { ... } finally { ... }',
         summary: 'Runs a block, optionally catches errors in `except`, and optionally runs cleanup in `finally`.',
         details:
-            'The error arrives as a string, `"Kind: message"`. The kinds are RuntimeError (from `panic` and `raise`), TypeError, ValueError, IndexError, KeyError, ZeroDivisionError, AssertionError, UndefinedIdentError, FrozenWriteError and ModuleImportError. The wording after the kind is not part of the language: test for the kind.\n\n' +
-            'A `try` block must be followed by `except`, `finally`, or both.',
-        example: 'try {\n    alloc xs := [1, 2, 3]\n    emit xs[99]\n} except err {\n    emit "caught: " + err[0:10]   # → caught: IndexError\n}'
+            'The error arrives as a string, `"Kind: message"`. The kinds are RuntimeError (from `panic(text)` and `raise(text)`), TypeError, ValueError, IndexError, KeyError, ZeroDivisionError, AssertionError, UndefinedIdentError, FrozenWriteError and ModuleImportError, and those that programs make with `raise("ConfigError", text)`. The wording after the kind is not part of the language: test for the kind.\n\n' +
+            'A `try` block must be followed by one `except` or more, `finally`, or both. The first `except` that takes the kind of the error runs. An error that none of them takes goes on.',
+        example: 'try {\n    alloc xs := [1, 2, 3]\n    emit xs[99]\n} except err: KeyError {\n    emit "no such key"\n} except err {\n    emit "caught: " + err[0:10]   # → caught: IndexError\n}'
     },
     {
         word: 'except',
-        syntax: '} except err { ... }',
+        syntax: '} except err { ... }\n} except err: KeyError | IndexError { ... }',
         summary: 'The block that runs when the `try` block before it raised an error.',
-        details: 'The name after `except` receives the error as a string, `"Kind: message"`. Leave the name out (`} except { ... }`) when you do not need it.',
-        example: 'try {\n    panic("boom")\n} except err {\n    emit err                  # → RuntimeError: boom\n}'
+        details: 'The name after `except` receives the error as a string, `"Kind: message"`. Leave the name out (`} except { ... }`) when you do not need it.\n\nWith kinds behind a colon it takes errors of these kinds only, and more than one `except` can follow a `try`. One without kinds comes last. `raise()` in the block raises the same error again.',
+        example: 'try {\n    raise("ConfigError", "no port")\n} except err: ConfigError {\n    emit err                  # → ConfigError: no port\n} except {\n    raise()\n}'
     },
     {
         word: 'finally',
