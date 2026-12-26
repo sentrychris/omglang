@@ -226,6 +226,7 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/kinds.omg`](kernel/kinds.omg) | The kinds of filesystems: for each a table of the procs that open, name, read and change files on such a volume, which the rest of the kernel calls |
 | [`tools/os/kernel/writes.omg`](kernel/writes.omg) | Writing to disks in the background: a queue for each disk and the task `sys/writer` that empties it, in an order that keeps every state of the files whole |
 | [`tools/os/kernel/disk.omg`](kernel/disk.omg) | The list of disks, whichever driver runs them, finding the one that has the files, and `disk_read` / `disk_write` for the file system |
+| [`tools/os/kernel/guest.omg`](kernel/guest.omg) | OMG OS from a stick, as a [guest](stick/README.md) on somebody's computer: the disk in memory, and what may be written to at all |
 | [`tools/os/kernel/checksum.omg`](kernel/checksum.omg) | CRC-32C, with the processor's instruction for it where there is one, and the hash of names |
 | [`tools/os/kernel/fstree.omg`](kernel/fstree.omg) | The tree of **OMGFS 3**, in which everything about files is: finding, changing and removing items, blocks that are never written over, and the commit that makes all of it permanent |
 | [`tools/os/kernel/fsfree.omg`](kernel/fsfree.omg) | Which blocks of a volume are free, a bit for each, in groups that are read when they are needed |
@@ -948,12 +949,15 @@ tools/os/run-qemu.sh omgos.img -fw_cfg 'name=opt/omgos/cmdline,string=console=se
 | `terminal=root` | For tests: the console takes commands also while `/bin/init` runs. All of them are root's |
 | `cpus=2` | Use no more than two processor cores |
 | `pti=on`, `pti=off` | Programs have page tables without the kernel, or not, whatever the processor is ([above](#processors-that-give-memory-away)) |
-| `panic=30` | What `/proc/sys/kernel/panic` says at the start: after a panic the machine starts again, here after 30 seconds |
+| `panic=30` | What `/proc/sys/kernel/panic` says at the start: after a panic the machine starts again, here after 30 seconds. A system from a stick does it after 60 without this |
 | `watchdog_thresh=20` | The same for `/proc/sys/kernel/watchdog_thresh` |
 | `fault=panic` | Once the console is up, the kernel faults on purpose and panics |
 | `fault=lock` | And here one core takes the kernel lock and never gives it back |
+| `fault=handover` | For tests: the kernel first switches on what a firmware could have left on ([`handover.omg`](kernel/handover.omg)) |
+| `trial=100` | It also does that when there is no desktop after 100 seconds (240 without this) |
+| `selftest=none` | No self-test at the start |
 
-There is no way to set them on real hardware or in VirtualBox yet.
+On real hardware a system [from a stick](stick/README.md) takes them from the file `OMGOS\OPTIONS.TXT` on the stick. There is no way to set them for an installed system or in VirtualBox yet.
 
 ### VirtualBox
 
