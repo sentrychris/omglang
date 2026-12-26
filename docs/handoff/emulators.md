@@ -22,9 +22,9 @@ missing: [`tools/gb/ACCURACY.md`](../../tools/gb/ACCURACY.md). Read that first.
 ## Rules that others rely on
 
 - `tools/rg35xxsp` (the handheld) uses `step_frame_opts`, the framebuffer and the audio
-  buffers of both cores. Keep them as they are. Its menus do not offer rewinding, patches,
-  cheats, mixing or the colours for old games yet: `tools/apps/gameboy/machine.omg` shows
-  how each is used.
+  buffers of both cores. Keep them as they are. Rewinding, patches, cheats, mixing and the
+  colours for old games come into its menus with a commit of its own ("going back in a
+  game"), which needs this pull request on main first.
 - Saved states: the Game Boy writes version 5 and reads 3 and 4, the Advance writes 2 and
   reads 1. A new field goes to the end, with a new version. `tests/gb/verify.omg` checks it.
 - `get_sram()` has the clock of the cartridge behind the memory (48 bytes for MBC3, 17 for
@@ -94,6 +94,6 @@ missing: [`tools/gb/ACCURACY.md`](../../tools/gb/ACCURACY.md). Read that first.
 ## What comes next
 
 1. Play for an hour on the handheld with this version, look at the log, and save inside games.
-2. Offer rewinding, patches and cheats in the handheld's menus.
+2. Measure on the handheld what rewinding and mixing cost.
 3. The program in all languages of the desktop.
 4. The queue in front of the Advance's cartridge, only if a game shows that it matters.
