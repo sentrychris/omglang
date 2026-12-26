@@ -387,6 +387,13 @@ checked in `tools/os/install/talk.omg` or below. Suite: `installer`.
   now. So what devices say is kept, and looked at when nothing runs any
   more (`follow` in `machine.omg`), or it goes round in circles.
 
+## Reports of crashes: `tools/crash/`
+
+`omg-crash`, a service that makes a report of what the last kernel has left
+in `/sys/fs/pstore`, and the command that shows them ([its
+README](../../tools/crash/README.md)). Suite: `tests/run.sh crash`; that the
+kernel leaves something is in the part `panic` of `os-boot`.
+
 ## Cameras and phones on USB: `tools/usb/`
 
 - `raw/talk.omg` (`omg-usb-talk`, raw mode) is between a device in

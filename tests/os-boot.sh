@@ -3160,8 +3160,9 @@ assert_eq "and so does the screen" "panic box" "$(osb_screen "$OSB_W/panic.ppm")
 # tools/os/kernel/laststop.omg.
 { cat tests/fixtures/os/rawlib.omg; tail -n +2 tests/fixtures/os/ustops.omg; } > "$OSB_W/ustops.omg"
 "$OMG_NATIVE" --build --raw "$OSB_W/ustops.omg" "$OSB_W/ustops" >/dev/null 2>&1
-osb_build=$("$OSB_W/build_os" --add "$OSB_W/ustops=bin/ustops" "$OSB_W/stops" 2>&1)
-assert_contains "a disk with a program that looks for that builds" "11 files" "$osb_build"
+"$OMG_NATIVE" --build tools/crash/crash.omg "$OSB_W/omg-crash" >/dev/null 2>&1
+osb_build=$("$OSB_W/build_os" --add "$OSB_W/ustops=bin/ustops" --add "$OSB_W/omg-crash=bin/omg-crash" "$OSB_W/stops" 2>&1)
+assert_contains "a disk with programs that look for that builds" "12 files" "$osb_build"
 
 # osb_again <pattern> <how often>: as osb_wait, but a panic is what is wanted here.
 osb_again() {
@@ -3195,6 +3196,14 @@ osb_stops() {
     osb_again '^\[OMG-OS\] Console ready' 4
     osb_type "ustops"
     osb_again '^\[TERM\] stops done' 4
+    osb_type "ustops crash"
+    osb_again '^\[OMG-OS\] Console ready' 5
+    osb_type "omg-crash --service"
+    osb_again '^\[TERM\] /var/log/crash/' 1
+    osb_type "omg-crash"
+    osb_again '^\[TERM\] 1  ' 1
+    osb_type "ustops"
+    osb_again '^\[TERM\] stops done' 5
     osb_stop
 }
 # osb_locked <name> <processors>: one of them takes the kernel lock and keeps it.
@@ -3212,8 +3221,11 @@ local osb_m
 for osb_m in bios ${osb_ovmf:+uefi}; do
     assert_eq "what the last kernel wrote, after a panic and a reset: $osb_m" "$(cat tests/fixtures/os/ustops.expected)" \
         "$(tr -d '\r' < "$OSB_W/stops_$osb_m.log" | sed -n 's/^\[TERM\] //p' | sed -n '/\$ ustops$/,/^stops done/p' | grep -v '\$ ustops$')"
+    assert_contains "omg-crash makes a report of it: $osb_m" "  the kernel stopped with a fault: a program asked for it: /proc/sysrq-trigger" \
+        "$(grep '^\[TERM\] 1  ' "$OSB_W/stops_$osb_m.log")"
     assert_eq "and the kernel says so at its start: $osb_m" "The kernel stopped with a fault the last time: /sys/fs/pstore/dmesg-ramoops-0
-The last time the machine came to no end: /sys/fs/pstore/console-ramoops-0" \
+The last time the machine came to no end: /sys/fs/pstore/console-ramoops-0
+The kernel stopped with a fault the last time: /sys/fs/pstore/dmesg-ramoops-0" \
         "$(tr -d '\r' < "$OSB_W/stops_$osb_m.log" | sed -n 's/^\[OMG-OS\] \(The .*last time.*\)/\1/p')"
 done
 for osb_m in two four; do
