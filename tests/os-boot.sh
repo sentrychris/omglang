@@ -555,7 +555,7 @@ osb_programs() {
     osb_expect "or read physical memory" "ubad read 400000400000" 'read of 0x400000400000 (not allowed) in task ubad'
     osb_expect "or change physical memory" "ubad write 400000500000" 'write to 0x400000500000 (not allowed) in task ubad'
     osb_expect "or read a kernel stack" "ubad read 40800001f000" 'read of 0x40800001F000 (not allowed) in task ubad'
-    osb_expect "or change its own code" "ubad write 400000" 'write to 0x400000 (not allowed) in task ubad'
+    osb_expect "or change its own code" "ubad write code" 'write to 0x8[0-9A-F]*000 (not allowed) in task ubad'
     osb_seen "each time it is stopped with exit code 139" '^\[TERM\] ubad (pid [0-9]*) ended, exit code 139$' 6
 
     osb_expect "its exit code is shown" "ubad exit 7" 'ended, exit code 7$'
