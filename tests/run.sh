@@ -58,6 +58,7 @@ BESIDE=(
     pictures
     music
     films
+    gameboy
     space
     calculator
     archives

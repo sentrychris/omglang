@@ -20,3 +20,4 @@ so they look and work alike.
 | [`pictures/`](pictures/README.md) | a picture viewer for PNG, JPEG, GIF and WebP files |
 | [`films/`](films/README.md) | a film player for MP4, MOV, Matroska and WebM files, with subtitles |
 | [`music/`](music/README.md) | a music player for MP3, FLAC, Ogg, Opus, M4A, WAV and AIFF files |
+| [`gameboy/`](gameboy/README.md) | plays games for the Game Boy, Game Boy Color and Game Boy Advance |
