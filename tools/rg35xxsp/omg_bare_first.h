@@ -180,13 +180,218 @@ static int64_t bare_cpu(void) {
         bare_files.cpu += bare_cpu() - cpu;                                   \
         return r;                                                             \
     }
-BARE_FILES(FILE *, fopen, (const char *path, const char *how), (path, how))
+static void bare_keep_wait(const char *path);
+
+extern FILE *__real_fopen(const char *path, const char *how);
+FILE *__wrap_fopen(const char *path, const char *how) {
+    if (bare_files.depth) return __real_fopen(path, how);
+    int64_t wall = bare_us(), cpu = bare_cpu();
+    bare_keep_wait(path);
+    FILE *f = __real_fopen(path, how);
+    bare_files.took += bare_us() - wall;
+    bare_files.cpu += bare_cpu() - cpu;
+    return f;
+}
 BARE_FILES(int, fclose, (FILE *f), (f))
 BARE_FILES(int, fflush, (FILE *f), (f))
 BARE_FILES(size_t, fread, (void *to, size_t size, size_t n, FILE *f), (to, size, n, f))
 BARE_FILES(size_t, fwrite, (const void *from, size_t size, size_t n, FILE *f), (from, size, n, f))
 BARE_FILES(int, fsync, (int fd), (fd))
-BARE_FILES(int, rename, (const char *from, const char *to), (from, to))
+
+/* === Files that must not be lost ========================================== */
+
+/* The program writes a save as X.new and renames that to X. On the FAT of a card
+ * a rename is several steps, and a handheld is switched off at any moment, so
+ * here it is something else:
+ *   1. X.new gets a mark at its end that says it is whole, and goes to the card.
+ *   2. Its content is written over X, and that goes to the card.
+ *   3. X.new is removed.
+ * Whatever is cut off, one of them is whole, and when the card is found the next
+ * time a whole X.new becomes X (bare_keep_repair).
+ *
+ * A card can take long for that, and games save while they run: a thread waits
+ * for the card, and the game goes on. Who wants to use such a file meanwhile
+ * waits for the thread. */
+#define BARE_SAVES BARE_CARD "/save/omgos"
+#define BARE_WHOLE "OMGWHOLE"
+
+static struct {
+    pthread_mutex_t lock;
+    pthread_cond_t wake, done;
+    pthread_t thread;
+    int runs, busy, failed;
+    char from[512], to[512];
+} bare_keep = { .lock = PTHREAD_MUTEX_INITIALIZER, .wake = PTHREAD_COND_INITIALIZER, .done = PTHREAD_COND_INITIALIZER };
+
+extern int syncfs(int fd);          /* only declared for those that define _GNU_SOURCE */
+extern int __real_renameat(int from_at, const char *from, int to_at, const char *to);
+extern int __real_fstatat(int at, const char *path, struct stat *st, int how);
+
+/* CRC-32 as in zip. */
+static uint32_t bare_sum(const uint8_t *p, size_t n) {
+    uint32_t c = ~0u;
+    while (n--) {
+        c ^= *p++;
+        for (int i = 0; i < 8; i++) c = c >> 1 ^ (c & 1 ? 0xEDB88320u : 0);
+    }
+    return ~c;
+}
+
+static int bare_write_all(int fd, const uint8_t *p, size_t n) {
+    while (n > 0) {
+        ssize_t k = write(fd, p, n);
+        if (k < 0 && errno == EINTR) continue;
+        if (k <= 0) { if (k == 0) errno = EIO; return -1; }
+        p += k;
+        n -= (size_t)k;
+    }
+    return 0;
+}
+
+/* All of a file, with room for the mark; NULL: errno says why. */
+static uint8_t *bare_read_all(int fd, size_t *n) {
+    struct stat st;
+    if (fstat(fd, &st) != 0) return NULL;
+    uint8_t *p = malloc((size_t)st.st_size + 16);
+    *n = 0;
+    while (p && *n < (size_t)st.st_size) {
+        ssize_t k = read(fd, p + *n, (size_t)st.st_size - *n);
+        if (k < 0 && errno == EINTR) continue;
+        if (k <= 0) { if (k == 0) errno = EIO; free(p); return NULL; }
+        *n += (size_t)k;
+    }
+    return p;
+}
+
+/* Over what is there and not to a new place, so the card's table stays as it is. */
+static int bare_write_over(const char *to, const uint8_t *p, size_t n) {
+    int fd = open(to, O_WRONLY | O_CREAT | O_CLOEXEC, 0644), wrong = 0;
+    if (fd < 0) return -1;
+    if (bare_write_all(fd, p, n) != 0 || ftruncate(fd, (off_t)n) != 0 || fsync(fd) != 0 || syncfs(fd) != 0) wrong = errno;
+    if (close(fd) != 0 && !wrong) wrong = errno;
+    errno = wrong;
+    return wrong ? -1 : 0;
+}
+
+/* 0, or what went wrong. */
+static int bare_keep_now(const char *from, const char *to) {
+    int64_t begin = bare_us();
+    int wrong = 0, fd = open(from, O_RDWR | O_CLOEXEC);
+    size_t n = 0;
+    uint8_t *p = fd < 0 ? NULL : bare_read_all(fd, &n);
+    if (p) {
+        uint32_t size = (uint32_t)n, sum = bare_sum(p, n);
+        memcpy(p + n, BARE_WHOLE, 8);
+        memcpy(p + n + 8, &size, 4);
+        memcpy(p + n + 12, &sum, 4);
+        if (bare_write_all(fd, p + n, 16) != 0 || fsync(fd) != 0 || syncfs(fd) != 0) wrong = errno;
+        if (!wrong && bare_write_over(to, p, n) != 0) wrong = errno;
+        if (!wrong && unlink(from) != 0) wrong = errno;
+    } else {
+        wrong = errno;
+    }
+    free(p);
+    if (fd >= 0) close(fd);
+    if (wrong) bare_say("%s IS NOT SAVED: %s", to, strerror(wrong));
+    else bare_say("saved %s, the card took %lld ms", to, (long long)(bare_us() - begin) / 1000);
+    return wrong;
+}
+
+/* What was cut off the last time. */
+static void bare_keep_repair(void) {
+    DIR *d = opendir(BARE_SAVES);
+    struct dirent *e;
+    if (!d) return;
+    while ((e = readdir(d))) {
+        char from[600], to[600];
+        size_t n = strlen(e->d_name), size = 0;
+        if (n < 5 || n > 400 || strcmp(e->d_name + n - 4, ".new") != 0) continue;
+        snprintf(from, sizeof from, "%s/%s", BARE_SAVES, e->d_name);
+        snprintf(to, sizeof to, "%s/%.*s", BARE_SAVES, (int)(n - 4), e->d_name);
+        int fd = open(from, O_RDONLY | O_CLOEXEC);
+        uint8_t *p = fd < 0 ? NULL : bare_read_all(fd, &size);
+        if (fd >= 0) close(fd);
+        uint32_t said[2] = { 0, 0 };
+        if (p && size >= 16) memcpy(said, p + size - 8, 8);
+        if (p && size > 16 && memcmp(p + size - 16, BARE_WHOLE, 8) == 0 && said[0] == size - 16 && said[1] == bare_sum(p, size - 16)) {
+            if (bare_write_over(to, p, size - 16) == 0 && unlink(from) == 0) bare_say("the last save was cut off: finished %s", to);
+            else bare_say("cannot finish %s: %s", to, strerror(errno));
+        } else {
+            /* The old one was not touched yet. */
+            bare_say("the last save was cut off early: %s stays as it was before", to);
+            unlink(from);
+        }
+        free(p);
+    }
+    closedir(d);
+}
+
+static void *bare_keeper(void *none) {
+    (void)none;
+    pthread_mutex_lock(&bare_keep.lock);
+    for (;;) {
+        while (!bare_keep.busy) pthread_cond_wait(&bare_keep.wake, &bare_keep.lock);
+        pthread_mutex_unlock(&bare_keep.lock);
+        int wrong = bare_keep_now(bare_keep.from, bare_keep.to);
+        pthread_mutex_lock(&bare_keep.lock);
+        bare_keep.busy = 0;
+        bare_keep.failed = wrong;
+        pthread_cond_broadcast(&bare_keep.done);
+    }
+}
+
+/* X itself, X.new and X.bak; NULL: whatever it is. */
+static void bare_keep_wait(const char *path) {
+    if (!bare_keep.runs) return;
+    pthread_mutex_lock(&bare_keep.lock);
+    while (bare_keep.busy && (!path || strncmp(path, bare_keep.to, strlen(bare_keep.to)) == 0))
+        pthread_cond_wait(&bare_keep.done, &bare_keep.lock);
+    pthread_mutex_unlock(&bare_keep.lock);
+}
+
+static void bare_keep_end(void) { bare_keep_wait(NULL); }
+
+/* A save that is on its way is there: nobody has to wait to hear that. */
+int __wrap_fstatat(int at, const char *path, struct stat *st, int how) {
+    if (bare_keep.runs) {
+        pthread_mutex_lock(&bare_keep.lock);
+        int same = bare_keep.busy && strcmp(path, bare_keep.to) == 0;
+        pthread_mutex_unlock(&bare_keep.lock);
+        if (same && __real_fstatat(at, bare_keep.from, st, how) == 0) return 0;
+    }
+    return __real_fstatat(at, path, st, how);
+}
+
+int __wrap_renameat(int from_at, const char *from, int to_at, const char *to) {
+    int64_t wall = bare_us(), cpu = bare_cpu();
+    size_t n = strlen(from), k = strlen(to);
+    int wrong = 0;
+    if (from_at != AT_FDCWD || to_at != AT_FDCWD || n != k + 4 || n >= sizeof bare_keep.from ||
+        strncmp(from, to, k) != 0 || strcmp(from + k, ".new") != 0) return __real_renameat(from_at, from, to_at, to);
+    bare_keep_wait(NULL);
+    if (!bare_keep.runs && pthread_create(&bare_keep.thread, NULL, bare_keeper, NULL) == 0) {
+        bare_keep.runs = 1;
+        atexit(bare_keep_end);
+    }
+    if (bare_keep.runs) {
+        pthread_mutex_lock(&bare_keep.lock);
+        strcpy(bare_keep.from, from);
+        strcpy(bare_keep.to, to);
+        wrong = bare_keep.failed;           /* of the time before: the program tries again */
+        bare_keep.failed = 0;
+        bare_keep.busy = 1;
+        pthread_cond_signal(&bare_keep.wake);
+        pthread_mutex_unlock(&bare_keep.lock);
+    } else {
+        bare_files.depth++;
+        wrong = bare_keep_now(from, to);
+        bare_files.depth--;
+    }
+    bare_files.took += bare_us() - wall;
+    bare_files.cpu += bare_cpu() - cpu;
+    errno = wrong;
+    return wrong ? -1 : 0;
+}
 
 static struct {
     int64_t last_cpu, last_wall, last_took, last_files, begin;
@@ -281,6 +486,7 @@ __attribute__((constructor)) static void omg_first_program(int argc, char **argv
         snprintf(path, sizeof path, "%s-kernel.txt", base);
         bare_kernel_log(path);
         bare_last_time(base);
+        bare_keep_repair();
         sync();
     } else {
         bare_say("THE CARD WAS NOT FOUND. A photo of this screen helps.");

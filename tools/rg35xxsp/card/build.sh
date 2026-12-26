@@ -90,9 +90,10 @@ kernel() {
 }
 
 # clang and not gcc: it makes jump tables of the emulators' long chains of `if`.
-# The linker leads the calls for files through omg_bare_first.h, which measures them.
+# The linker leads the calls for files through omg_bare_first.h, which measures them
+# and sees to it that a save is on the card before it takes the old one's place.
 wraps=()
-for f in fopen fclose fflush fread fwrite fsync rename; do wraps+=("-Wl,--wrap=$f"); done
+for f in fopen fclose fflush fread fwrite fsync renameat fstatat; do wraps+=("-Wl,--wrap=$f"); done
 
 program() {
     "$omg" --emit-c "$here/../omgos_sp.omg" "$dir/omgos.c"
