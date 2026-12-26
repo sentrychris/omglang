@@ -494,6 +494,46 @@ if [ "$(br fonts)" = "found" ]; then
         "$(tr -d '\r' < tests/browser/want/js-internals-form.txt)" "$(br_page tests/browser/pages/js/internals-form.html)"
     assert_eq "... and moved about at random" \
         "$(tr -d '\r' < tests/browser/want/js-internals-wild.txt)" "$(br_page tests/browser/pages/js/internals-wild.html)"
+    assert_eq "what a shadow root is and says of itself, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-shadows.txt)" "$(br_page tests/browser/pages/js/shadows.html)"
+    assert_eq "events on their way through shadow trees, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-shadows-hear.txt)" "$(br_page tests/browser/pages/js/shadows-hear.html)"
+    assert_eq "what slots show, and when they tell of it, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-shadows-slots.txt)" "$(br_page tests/browser/pages/js/shadows-slots.html)"
+    assert_eq "slots that are moved, renamed and taken out tell of it, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-shadows-moved.txt)" "$(br_page tests/browser/pages/js/shadows-moved.html)"
+    assert_eq "what a slot has of its own changes, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-shadows-inside.txt)" "$(br_page tests/browser/pages/js/shadows-inside.html)"
+    assert_eq "slots tell of what they show when their trees come with a piece of HTML, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-shadows-come.txt)" "$(br_page tests/browser/pages/js/shadows-come.html)"
+    assert_eq "styles in shadow trees and from outside of them, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-shadows-look.txt)" "$(br_page tests/browser/pages/js/shadows-look.html)"
+    assert_eq "selectors about the host, slots and parts, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-shadows-match.txt)" "$(br_page tests/browser/pages/js/shadows-match.html)"
+    assert_eq "nested rules, observers and copies of shadow trees, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-shadows-scope.txt)" "$(br_page tests/browser/pages/js/shadows-scope.html)"
+    assert_eq "shadow trees in the HTML of a page, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-shadows-declared.txt)" "$(br_page tests/browser/pages/js/shadows-declared.html)"
+    assert_eq "the focus in shadow trees, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-shadows-focus.txt)" "$(br_page tests/browser/pages/js/shadows-focus.html)"
+    assert_eq "forms and fields in shadow trees, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-shadows-forms.txt)" "$(br_page tests/browser/pages/js/shadows-forms.html)"
+    assert_eq "the text of elements with slots, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-shadows-text.txt)" "$(br_page tests/browser/pages/js/shadows-text.html)"
+    assert_eq "40 pages of shadow trees made up at random, changed and measured, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-shadows-wild.txt)" "$(br_page tests/browser/pages/js/shadows-wild.html)"
+    assert_eq "all: initial, inherit and unset, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-all-initial.txt)" "$(br_page tests/browser/pages/js/all-initial.html)"
+    assert_eq "revert and revert-layer, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-all-revert.txt)" "$(br_page tests/browser/pages/js/all-revert.html)"
+    assert_eq "where inline elements stand, whatever is in them, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-rects-inline.txt)" "$(br_page tests/browser/pages/js/rects-inline.html)"
+    assert_eq "offsets with room around the whole page, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-offsets.txt)" "$(br_page tests/browser/pages/js/offsets.html)"
+    assert_eq "widths of borders that are inherited, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-borders-inherited.txt)" "$(br_page tests/browser/pages/js/borders-inherited.html)"
+    assert_eq "what is under a point beside boxes that are too small, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-heights-point.txt)" "$(br_page tests/browser/pages/js/heights-point.html)"
     assert_eq "the words of an attribute as a list (classList), as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-tokens.txt)" "$(br_page tests/browser/pages/js/tokens.html)"
     assert_eq "floats in a line, margins that are auto, sizes of letters as in Chromium" \
