@@ -1,0 +1,733 @@
+;;;omg
+# Programs that give up system calls (seccomp): the strict mode, filters and what they can
+# answer, threads, children, debuggers, and filters made at random, whose results are those of
+# Linux. It prints the same there.
+
+alloc PAGE := 4096
+alloc THREAD := 0x3D0F00
+alloc THREAD_ALL := 1                   # flags of a filter
+alloc OR_ESRCH := 16
+
+alloc LD := 0x20                        # A = a word of the call
+alloc JEQ := 0x15
+alloc JGE := 0x35
+alloc JSET := 0x45
+alloc RET := 0x06
+
+alloc ALLOW := 0x7FFF0000
+alloc LOG := 0x7FFC0000
+alloc TRACE := 0x7FF00000
+alloc ERRNO := 0x00050000
+alloc TRAP := 0x00030000
+alloc KILL_THREAD := 0
+alloc KILL_ALL := 0x80000000
+
+alloc GETPPID := 110
+
+alloc shared := 0                       # a page that children see too
+alloc code := 0
+alloc prog := 0                         # the filter that is being made
+alloc prog_n := 0
+alloc spawn := 0
+alloc give_back := 0
+alloc noted := 0
+alloc seed := 1
+
+proc call(nr, a, b, c, d) { return __syscall(nr, a, b, c, d, 0, 0) }
+
+proc put_code(at, digits) {
+    alloc p := text(digits)
+    alloc i := 0
+    alloc v := 0
+    loop __peek8(p) != 0 {
+        alloc c := __peek8(p)
+        if c != 32 {
+            c := c - 48
+            if c > 9 { c := c - 39 }
+            v := (v << 4 | c) & 255
+            i := i + 1
+            if i % 2 == 0 { __poke8(code + at + i // 2 - 1, v) }
+        }
+        p := p + 1
+    }
+    return code + at
+}
+
+proc note(sig, info, context) {
+    __poke64(shared + 8, __peek64(shared + 8) + 1)
+    __poke64(shared + 16, sig)
+    __poke64(shared + 24, __peek32(info + 4))           # si_errno
+    __poke64(shared + 32, __peek32(info + 8))           # si_code
+    __poke64(shared + 40, __peek64(info + 16) == __peek64(context + 40 + 128))
+    __poke64(shared + 48, __peek32(info + 24))          # si_syscall
+    __poke64(shared + 56, __peek32(info + 28))          # si_arch
+    __poke64(shared + 64, __peek64(context + 40 + 104)) # rax
+    __poke64(context + 40 + 104, 4711)
+    return 0
+}
+
+proc setup() {
+    code := __syscall(9, 0, PAGE, 3, 34, -1, 0)
+    # As in uthreads.omg.
+    spawn := put_code(0, "488b7c2428 488b742420 488b542418 4c8b542410 4c8b442408 b838000000 0f05 4885c0 7401 c3 58 ffd0 89c7 b83c000000 0f05")
+    give_back := put_code(256, "b80f000000 0f05")
+    noted := put_code(288, "57 56 52 48b80000000000000000 ffd0 4883c418 c3")
+    __poke64(code + 288 + 5, note)
+    call(10, code, PAGE, 5, 0)
+    shared := __syscall(9, 0, PAGE, 3, 33, -1, 0)
+    prog := mem + 0x10000
+    return 0
+}
+
+proc handle(sig, flags) {
+    __poke64(mem + 0x9000, noted)
+    __poke64(mem + 0x9008, flags | 0x04000004)
+    __poke64(mem + 0x9010, give_back)
+    __poke64(mem + 0x9018, 0)
+    return call(13, sig, mem + 0x9000, 0, 8)
+}
+
+# === Making Filters =========================================================
+
+proc begin() { prog_n := 0 }
+
+proc ins(what, yes, no, k) {
+    alloc at := prog + prog_n * 8
+    __poke16(at, what)
+    __poke8(at + 2, yes)
+    __poke8(at + 3, no)
+    __poke32(at + 4, k)
+    prog_n += 1
+    return 0
+}
+
+proc put_in(flags) {
+    __poke64(mem + 0x9100, prog_n)
+    __poke64(mem + 0x9108, prog)
+    return call(317, 1, flags, mem + 0x9100, 0)
+}
+
+proc no_more() { return call(157, 38, 1, 0, 0) }
+
+# A filter that has one answer for one call and allows the others.
+proc only(nr, answer, flags) {
+    begin()
+    ins(LD, 0, 0, 0)
+    ins(JEQ, 0, 1, nr)
+    ins(RET, 0, 0, answer)
+    ins(RET, 0, 0, ALLOW)
+    return put_in(flags)
+}
+
+# A word of /proc/self/status, such as "Seccomp:".
+proc told_of(name) {
+    alloc fd := open(text("/proc/self/status"), 0)
+    alloc n := read(fd, mem + 0xA000, 8000)
+    close(fd)
+    __poke8(mem + 0xA000 + n, 0)
+    alloc want := text(name)
+    alloc i := 0
+    loop i < n {
+        alloc k := 0
+        loop __peek8(want + k) != 0 and __peek8(want + k) == __peek8(mem + 0xA000 + i + k) { k += 1 }
+        if __peek8(want + k) == 0 and __peek8(mem + 0xA000 + i - 1) == 10 {
+            alloc v := 0
+            i := i + k + 1
+            loop __peek8(mem + 0xA000 + i) >= 48 {
+                v := v * 10 + __peek8(mem + 0xA000 + i) - 48
+                i += 1
+            }
+            return v
+        }
+        i += 1
+    }
+    return -1
+}
+
+# === The Tests ==============================================================
+
+proc available(answer) {
+    __poke32(mem + 0x9200, answer)
+    return call(317, 2, 0, mem + 0x9200, 0)
+}
+
+proc test_calls() {
+    got("no such request", call(317, 9, 0, 0, 0))
+    got("strict with a flag", call(317, 0, 1, 0, 0))
+    got("strict with an address", call(317, 0, 0, mem, 0))
+    got("a flag that there is not", only(GETPPID, ALLOW, 1024))
+    got("a filter from nowhere", call(317, 1, 0, 0, 0))
+    got("prctl, a mode that there is not", call(157, 22, 3, 0, 0))
+    got("what mode is it", call(157, 21, 0, 0, 0))
+    got("can end the program", available(KILL_ALL))
+    got("can end the thread", available(KILL_THREAD))
+    got("can send a signal", available(TRAP))
+    got("can say an error", available(ERRNO))
+    got("can ask a debugger", available(TRACE))
+    got("can write to the log", available(LOG))
+    got("can allow", available(ALLOW))
+    got("cannot do anything else", available(0x12340000))
+    got("answers from nowhere", call(317, 2, 0, 0, 0))
+    alloc pid := new_child()
+    if pid == 0 {
+        begin()
+        got("  no instruction", put_in(0))
+        prog_n := 4097
+        got("  too many", put_in(0))
+        begin()
+        ins(RET, 0, 0, ALLOW)
+        call(105, 1000, 0, 0, 0)
+        got("  a user, without having given anything up", put_in(0))
+        no_more()
+        prog := 4096
+        got("  instructions from nowhere", put_in(0))
+        prog := mem + 0x10000
+        got("  after that", put_in(0))
+        got("  the mode", call(157, 21, 0, 0, 0))
+        got("  /proc says", told_of("Seccomp:"))
+        got("  so many filters", told_of("Seccomp_filters:"))
+        got("  one more", put_in(0))
+        got("  so many now", told_of("Seccomp_filters:"))
+        got("  the strict mode after that", call(157, 22, 1, 0, 0))
+        quit(0)
+    }
+    return ended("filters of a user", pid)
+}
+
+proc bad(name) { return got(name, put_in(0)) }
+
+# Filters that the kernel must not take, and their neighbours that it takes.
+proc test_wrong() {
+    alloc pid := new_child()
+    if pid != 0 { return ended("filters that are wrong", pid) }
+    no_more()
+    begin()
+    ins(LD, 0, 0, 0)
+    bad("  no answer at the end")
+    begin()
+    ins(LD, 0, 0, 60)
+    ins(RET, 0, 0, ALLOW)
+    bad("  the last word")
+    begin()
+    ins(LD, 0, 0, 64)
+    ins(RET, 0, 0, ALLOW)
+    bad("  a word behind it")
+    begin()
+    ins(LD, 0, 0, 2)
+    ins(RET, 0, 0, ALLOW)
+    bad("  half of two words")
+    begin()
+    ins(0x28, 0, 0, 0)
+    ins(RET, 0, 0, ALLOW)
+    bad("  half a word")
+    begin()
+    ins(JEQ, 1, 0, 0)
+    ins(RET, 0, 0, ALLOW)
+    bad("  a jump behind the end")
+    begin()
+    ins(0x05, 0, 0, -1)
+    ins(RET, 0, 0, ALLOW)
+    bad("  a jump back")
+    begin()
+    ins(0x05, 0, 0, 0)
+    ins(RET, 0, 0, ALLOW)
+    bad("  a jump to the next")
+    begin()
+    ins(0x34, 0, 0, 0)
+    ins(RET, 0, 0, ALLOW)
+    bad("  divided by nothing")
+    begin()
+    ins(0x64, 0, 0, 32)
+    ins(RET, 0, 0, ALLOW)
+    bad("  moved too far")
+    begin()
+    ins(0x60, 0, 0, 3)
+    ins(RET, 0, 0, ALLOW)
+    bad("  memory that nobody has written")
+    begin()
+    ins(0x02, 0, 0, 3)
+    ins(0x60, 0, 0, 3)
+    ins(RET, 0, 0, ALLOW)
+    bad("  and that somebody has")
+    begin()
+    ins(JEQ, 0, 1, 7)
+    ins(0x02, 0, 0, 3)
+    ins(0x60, 0, 0, 3)
+    ins(RET, 0, 0, ALLOW)
+    bad("  written on one way only")
+    begin()
+    ins(0x02, 0, 0, 16)
+    ins(RET, 0, 0, ALLOW)
+    bad("  a word of memory too many")
+    begin()
+    ins(0x94, 0, 0, 5)
+    ins(RET, 0, 0, ALLOW)
+    bad("  the rest of a division")
+    begin()
+    ins(0x0E, 0, 0, 0)
+    bad("  X as the answer")
+    quit(0)
+    return 0
+}
+
+proc test_strict() {
+    alloc pid := new_child()
+    if pid == 0 {
+        call(157, 22, 1, 0, 0)
+        say("  can still write")
+        say_end()
+        call(60, 5, 0, 0, 0)
+    }
+    ended("strict, and exit", pid)
+    pid := new_child()
+    if pid == 0 {
+        call(317, 0, 0, 0, 0)
+        my_pid()
+        call(60, 5, 0, 0, 0)
+    }
+    ended("strict, and asks who it is", pid)
+    pid := new_child()
+    if pid == 0 {
+        call(157, 22, 1, 0, 0)
+        call(231, 0, 0, 0, 0)
+    }
+    return ended("strict, and ends all threads", pid)
+}
+
+proc test_answers() {
+    alloc pid := new_child()
+    if pid == 0 {
+        no_more()
+        got("  one call fails", only(GETPPID, ERRNO | 42, 0))
+        got("  it does", call(GETPPID, 0, 0, 0, 0))
+        got("  others do not", my_pid() > 0)
+        only(39, ERRNO, 0)
+        got("  one does nothing and is right", my_pid())
+        only(GETPPID, ERRNO | 0xFFFF, 0)
+        got("  the newer of two that are as strict", call(GETPPID, 0, 0, 0, 0))
+        alloc uid := call(102, 0, 0, 0, 0)
+        only(GETPPID, LOG, 0)
+        got("  a milder one does not count", call(GETPPID, 0, 0, 0, 0))
+        only(102, LOG, 0)
+        got("  one that only writes to the log", call(102, 0, 0, 0, 0) == uid)
+        only(104, TRACE | 1, 0)
+        got("  a debugger is asked that is not there", call(104, 0, 0, 0, 0))
+        only(107, 0x7FC00000, 0)
+        got("  nor is another program", call(107, 0, 0, 0, 0))
+        alloc deeper := new_child()
+        if deeper == 0 {
+            got("    a child has them too", call(GETPPID, 0, 0, 0, 0))
+            got("    all of them", told_of("Seccomp_filters:"))
+            quit(3)
+        }
+        ended("  the child", deeper)
+        only(9999, ERRNO | 7, 0)
+        got("  also for calls that there are not", call(9999, 0, 0, 0, 0))
+        only(96, 0x00010000, 0)
+        call(96, mem, 0, 0, 0)
+        quit(1)
+    }
+    ended("an answer that nobody knows ends it", pid)
+
+    # Arguments have 64 bits, in two words.
+    pid := new_child()
+    if pid == 0 {
+        no_more()
+        begin()
+        ins(LD, 0, 0, 0)
+        ins(JEQ, 0, 5, 33)                      # dup2
+        ins(LD, 0, 0, 16)
+        ins(JGE, 0, 3, 100)
+        ins(LD, 0, 0, 28)
+        ins(JSET, 0, 1, 0x8000)
+        ins(RET, 0, 0, ERRNO | 77)
+        ins(RET, 0, 0, ALLOW)
+        put_in(0)
+        got("  dup2 from 99", call(33, 99, 0x800000000000, 0, 0))
+        got("  from 100, to a high number", call(33, 100, 0x800000000000, 0, 0))
+        got("  from 100, to another one", call(33, 100, 0x700000000000, 0, 0))
+        quit(0)
+    }
+    ended("a filter that looks at arguments", pid)
+
+    # What takes the place of the program has the filter too.
+    pid := new_child()
+    if pid == 0 {
+        no_more()
+        only(GETPPID, ERRNO | 42, 0)
+        __poke64(mem + 0x9300, text("useccomp"))
+        __poke64(mem + 0x9308, text("again"))
+        __poke64(mem + 0x9310, 0)
+        call(59, text("/proc/self/exe"), mem + 0x9300, 0, 0)
+        quit(1)
+    }
+    ended("another program in its place", pid)
+
+    # As much as there can be.
+    pid := new_child()
+    if pid == 0 {
+        no_more()
+        alloc n := 0
+        alloc r := 0
+        begin()
+        loop prog_n < 4095 { ins(0x04, 0, 0, 1) }
+        ins(RET, 0, 0, ALLOW)
+        loop r == 0 {
+            r := put_in(0)
+            if r == 0 { n += 1 }
+        }
+        got("  so many large ones", n)
+        got("  then", r)
+        quit(0)
+    }
+    return ended("large filters", pid)
+}
+
+proc said_note() {
+    got("  signals", __peek64(shared + 8))
+    got("  number", __peek64(shared + 16))
+    got("  the filter's word", __peek64(shared + 24))
+    got("  why", __peek64(shared + 32))
+    got("  where", __peek64(shared + 40))
+    got("  which call", __peek64(shared + 48))
+    got("  on what", __peek64(shared + 56))
+    return got("  its number is still there", __peek64(shared + 64))
+}
+
+proc test_signal() {
+    __memset(shared, 0, 256)
+    alloc pid := new_child()
+    if pid == 0 {
+        no_more()
+        handle(31, 0)
+        only(GETPPID, TRAP | 99, 0)
+        got("  the handler says what comes back", call(GETPPID, 0, 0, 0, 0))
+        said_note()
+        mask(0, 1 << 30)
+        call(GETPPID, 0, 0, 0, 0)
+        quit(1)
+    }
+    ended("a signal, and one that is held back", pid)
+    pid := new_child()
+    if pid == 0 {
+        no_more()
+        only(GETPPID, TRAP, 0)
+        signal(31, 1)
+        call(GETPPID, 0, 0, 0, 0)
+        quit(1)
+    }
+    return ended("one that is ignored", pid)
+}
+
+# === Threads ================================================================
+
+proc start(slot, what, arg) {
+    alloc top := mem + 0x20000 + (slot + 1) * 0x8000 - 64
+    __poke64(top, what)
+    __poke64(top + 8, arg)
+    alloc tls := mem + 0x18000 + slot * 64
+    __poke64(tls, tls)
+    return __icall5(spawn, THREAD, top, shared + 512 + slot * 4, shared + 512 + slot * 4, tls)
+}
+
+proc join(slot) {
+    alloc at := shared + 512 + slot * 4
+    loop 1 {
+        alloc tid := __peek32(at)
+        if tid == 0 { return 0 }
+        call(202, at, 0, tid, 0)
+    }
+    return 0
+}
+
+# Threads wait for a word and then say what a call gives them.
+proc asks(slot) {
+    if (slot & 1) != 0 { only(GETPPID, ERRNO | (50 + slot), 0) }
+    __poke64(shared + 1024 + slot * 8, 1)
+    loop __peek64(shared + 128) == 0 { sleep(1) }
+    __poke64(shared + 1024 + slot * 8, call(GETPPID, 0, 0, 0, 0))
+    return 0
+}
+
+proc until_ready(slot) {
+    loop __peek64(shared + 1024 + slot * 8) == 0 { sleep(1) }
+    return 0
+}
+
+proc makes_call(nr) {
+    call(nr, 0, 0, 0, 0)
+    __poke64(shared + 136, 1)
+    return 0
+}
+
+# Both of two threads give the filter at 0x9100 to both, many times.
+proc gives_all(slot) {
+    alloc given := 0
+    alloc i := 0
+    loop i < 60 {
+        if call(317, 1, THREAD_ALL, mem + 0x9100, 0) == 0 { given += 1 }
+        i += 1
+    }
+    __poke64(shared + 1024 + slot * 8, given)
+    return 0
+}
+
+proc test_at_once() {
+    __memset(shared, 0, 2048)
+    alloc pid := new_child()
+    if pid == 0 {
+        no_more()
+        begin()
+        ins(LD, 0, 0, 0)
+        loop prog_n < 40 { ins(JEQ, 0, 0, prog_n) }
+        ins(RET, 0, 0, ALLOW)
+        __poke64(mem + 0x9100, prog_n)
+        __poke64(mem + 0x9108, prog)
+        start(0, gives_all, 0)
+        gives_all(1)
+        join(0)
+        got("  the first gave", __peek64(shared + 1024))
+        got("  and the second", __peek64(shared + 1032))
+        got("  each has all of them", told_of("Seccomp_filters:"))
+        quit(0)
+    }
+    return ended("two threads at once", pid)
+}
+
+proc test_threads() {
+    __memset(shared, 0, 2048)
+    alloc pid := new_child()
+    if pid == 0 {
+        no_more()
+        start(0, asks, 0)
+        start(2, asks, 2)
+        until_ready(0)
+        until_ready(2)
+        got("  for all threads", only(GETPPID, ERRNO | 42, THREAD_ALL))
+        __poke64(shared + 128, 1)
+        join(0)
+        join(2)
+        got("  one has it", __peek64(shared + 1024))
+        got("  and the other", __peek64(shared + 1040))
+        quit(0)
+    }
+    ended("a filter for all", pid)
+
+    __memset(shared, 0, 2048)
+    pid := new_child()
+    if pid == 0 {
+        no_more()
+        alloc other := start(1, asks, 1)
+        until_ready(1)
+        got("  one has another filter", only(GETPPID, ERRNO | 42, THREAD_ALL) == other)
+        got("  or an error", only(GETPPID, ERRNO | 42, THREAD_ALL | OR_ESRCH))
+        got("  nothing has changed", call(GETPPID, 0, 0, 0, 0) > 0)
+        __poke64(shared + 128, 1)
+        join(1)
+        got("  nor there", __peek64(shared + 1032))
+        quit(0)
+    }
+    ended("not for all", pid)
+
+    __memset(shared, 0, 2048)
+    pid := new_child()
+    if pid == 0 {
+        no_more()
+        only(GETPPID, KILL_THREAD, 0)
+        start(0, makes_call, GETPPID)
+        join(0)
+        got("  the thread went on", __peek64(shared + 136))
+        call(GETPPID, 0, 0, 0, 0)
+        quit(1)
+    }
+    ended("only one thread ends, then the last one", pid)
+
+    __memset(shared, 0, 2048)
+    pid := new_child()
+    if pid == 0 {
+        no_more()
+        only(GETPPID, KILL_ALL, 0)
+        start(0, makes_call, GETPPID)
+        sleep(5000)
+        quit(1)
+    }
+    return ended("all threads end", pid)
+}
+
+# === Debuggers ==============================================================
+
+proc trace(what, pid, addr, data) { return call(101, what, pid, addr, data) }
+
+proc stands(name, pid) {
+    alloc r := wait_for(pid, 0)
+    if (status & 0xFF) != 0x7F { return got(name, status & 0xFF7F) }
+    return got(name, status >> 8)
+}
+
+proc test_trace() {
+    alloc box := mem + 0xB000
+    __memset(shared, 0, 256)
+    alloc pid := new_child()
+    if pid == 0 {
+        no_more()
+        trace(0, 0, 0, 0)
+        kill(my_pid(), 19)
+        only(GETPPID, TRACE | 1234, 0)
+        __poke64(shared, call(GETPPID, 11, 22, 33, 44))
+        __poke64(shared + 8, call(GETPPID, 0, 0, 0, 0))
+        __poke64(shared + 16, call(GETPPID, 0, 0, 0, 0) == call(39, 0, 0, 0, 0))
+        quit(9)
+    }
+    wait_for(pid, 0)
+    trace(0x4200, pid, 0, 0x80)                 # PTRACE_O_TRACESECCOMP
+    trace(7, pid, 0, 0)
+    stands("it asks", pid)
+    trace(0x4201, pid, 0, box)
+    got("the filter's word", __peek64(box))
+    __memset(box, 0, 256)
+    got("what is asked for", trace(0x420E, pid, 88, box))
+    got("kind", __peek8(box))
+    got("call", __peek64(box + 24))
+    got("with", __peek64(box + 32) * 1000000 + __peek64(box + 40) * 10000 + __peek64(box + 48) * 100 + __peek64(box + 56))
+    got("and the word", __peek32(box + 80))
+    trace(12, pid, 0, box)
+    got("no result yet", __peek64(box + 80))
+    # Let it be, but with another result.
+    __poke64(box + 120, -1)
+    __poke64(box + 80, 31337)
+    trace(13, pid, 0, box)
+    trace(7, pid, 0, 0)
+    stands("it asks again", pid)
+    trace(7, pid, 0, 0)
+    stands("and a third time", pid)
+    trace(12, pid, 0, box)
+    __poke64(box + 120, 39)                     # another call instead
+    trace(13, pid, 0, box)
+    trace(7, pid, 0, 0)
+    stands("the end", pid)
+    got("the result was made up", __peek64(shared))
+    got("this one was real", __peek64(shared + 8) == my_pid())
+    return got("and this one another call", __peek64(shared + 16))
+}
+
+# === At Random ==============================================================
+
+proc random(n) {
+    seed := (seed * 1103515245 + 12345) & 0x7FFFFFFF
+    return (seed >> 8) % n
+}
+
+# An instruction, not always one that is right. `left` are behind it.
+proc any_instruction(left) {
+    alloc kind := random(20)
+    alloc k := random(5)
+    if k == 0 {
+        k := random(65536) << 16 | random(65536)
+    } elif k == 1 {
+        k := random(40)
+    } elif k == 2 {
+        k := 1 << random(32)
+    } else {
+        k := random(4000)
+    }
+    if kind < 4 {
+        alloc word := random(14)
+        return ins(LD, 0, 0, word < 2 ? word * 4 : word * 4 + 8)
+    }
+    if kind < 9 {                               # A with a number or with X
+        alloc how := random(10)
+        if how == 9 { how := 10 }
+        if how == 8 { return ins(0x84, 0, 0, 0) }
+        alloc what := how << 4 | 4 | random(2) << 3
+        if (how == 6 or how == 7) and random(30) != 0 { k := k & 31 }
+        if how == 3 and random(30) != 0 { k := k | 1 }
+        return ins(what, 0, 0, k)
+    }
+    if kind < 13 {                              # jumps
+        alloc far := random(40) == 0 ? left + 2 : left
+        alloc how := 1 + random(4)
+        return ins(how << 4 | 5 | random(2) << 3, random(min2(far, 6) + 1), random(min2(far, 6) + 1), k)
+    }
+    if kind == 13 { return ins(5, 0, 0, random(min2(left, 4) + 1)) }
+    if kind < 16 { return ins(random(2) + 2, 0, 0, random(4)) }
+    if kind < 18 { return ins(random(2) + 0x60, 0, 0, random(4)) }
+    if kind == 18 { return ins(random(2) * 0x80 + 7, 0, 0, 0) }
+    return ins(random(2) + random(2) * 0x80, 0, 0, k)
+}
+
+proc min2(a, b) { return a < b ? a : b }
+
+proc any_filter() {
+    begin()
+    ins(LD, 0, 0, 0)
+    ins(JEQ, 1, 0, GETPPID)
+    ins(RET, 0, 0, ALLOW)
+    # Memory that can be read later.
+    if random(8) != 0 {
+        ins(2, 0, 0, 0)
+        ins(2, 0, 0, 1)
+        ins(2, 0, 0, 2)
+        ins(3, 0, 0, 3)
+    }
+    alloc n := 1 + random(40)
+    loop n > 0 {
+        n -= 1
+        any_instruction(n)
+    }
+    ins(0x54, 0, 0, 0xFFF)
+    ins(0x44, 0, 0, ERRNO)
+    return ins(0x16, 0, 0, 0)
+}
+
+proc test_random(rounds) {
+    alloc round := 0
+    alloc taken := 0
+    alloc sum := 0
+    loop round < rounds {
+        seed := round * 7919 + 1
+        any_filter()
+        __memset(shared, 0, 64)
+        alloc pid := new_child()
+        if pid == 0 {
+            no_more()
+            __poke64(shared, put_in(0))
+            if __peek64(shared) == 0 {
+                __poke64(shared + 8, __syscall(GETPPID, 1, 0x123456789ABCDEF, -5, 0, 0x7FFFFFFF, 77))
+                __poke64(shared + 16, __syscall(GETPPID, 0x80000000, 2, 0xFFFFFFFF, 3, 1 << 33, 0))
+            }
+            quit(0)
+        }
+        wait_for(pid, 0)
+        if __peek64(shared) == 0 { taken += 1 }
+        alloc k := 0
+        loop k < 24 {
+            sum := (sum * 31 + __peek64(shared + k)) & 0xFFFFFFFFFFFF
+            k += 8
+        }
+        sum := (sum * 31 + status) & 0xFFFFFFFFFFFF
+        round += 1
+        if round % 50 == 0 { got("  their results together", sum) }
+    }
+    return got("filters at random that were taken", taken)
+}
+
+proc main(stack) {
+    raw_start()
+    setup()
+    if __peek64(stack) > 1 {
+        got("  it has the filter", call(GETPPID, 0, 0, 0, 0))
+        quit(4)
+    }
+    test_calls()
+    test_wrong()
+    test_strict()
+    test_answers()
+    test_signal()
+    test_threads()
+    test_at_once()
+    test_trace()
+    test_random(400)
+    say("seccomp done")
+    say_end()
+    return quit(0)
+}
