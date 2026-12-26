@@ -396,6 +396,7 @@ int __wrap_renameat(int from_at, const char *from, int to_at, const char *to) {
 static struct {
     int64_t last_cpu, last_wall, last_took, last_files, begin;
     int64_t work, work_most, card, card_most, over;
+    int64_t dry;
     int frames, late, w;
 } bare_cost;
 
@@ -421,13 +422,15 @@ static long bare_heat(void) {
 static void bare_say_cost(int64_t wall) {
     if (bare_cost.frames >= 60)
         bare_say("%d pictures %d wide in %lld ms: %lld us of work each, %lld at most, %lld took more than 16700; "
-                 "the card took %lld us in all, %lld at most; %d came late; %ld MHz, %ld degrees",
+                 "the card took %lld us in all, %lld at most; %d came late; the sound ran dry %lld times; %ld MHz, %ld degrees",
                  bare_cost.frames, bare_cost.w, (long long)((wall - bare_cost.begin) / 1000),
                  (long long)(bare_cost.work / bare_cost.frames), (long long)bare_cost.work_most, (long long)bare_cost.over,
                  (long long)bare_cost.card, (long long)bare_cost.card_most, bare_cost.late,
+                 (long long)(bare_snd.breaks - bare_cost.dry),
                  bare_number("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq") / 1000, bare_heat());
     bare_cost.work = bare_cost.work_most = bare_cost.card = bare_cost.card_most = bare_cost.over = 0;
     bare_cost.frames = bare_cost.late = 0;
+    bare_cost.dry = bare_snd.breaks;
     bare_cost.begin = wall;
 }
 
@@ -439,6 +442,7 @@ static void bare_note_frame(int w) {
         if (bare_cost.w && bare_cost.w < bare.w) bare_say_cost(bare_cost.last_wall);
         bare_cost.w = w;
         bare_cost.begin = wall;
+        bare_cost.dry = bare_snd.breaks;
     } else if (w < bare.w) {
         int64_t card = bare_files.took - bare_cost.last_took;
         int64_t work = cpu - bare_cost.last_cpu - (bare_files.cpu - bare_cost.last_files);
