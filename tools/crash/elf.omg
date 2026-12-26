@@ -1,0 +1,404 @@
+;;;omg
+# tools/crash/elf.omg: what a program's file says about the program that runs: where which
+# part of the file is in its memory, the names of its procs, and how to get from one of them
+# to the one that called it.
+#
+# Nothing in such a file can be relied on: it may be damaged, or made by somebody who wants
+# this program to fail. So every number is compared with what there is, every loop has an
+# end, and whoever calls this takes any error for "it does not say".
+
+import "std/bytes" as bytes
+
+alloc MOST_NAMES  := 0x4000000          # bytes of a table of names, or of the names themselves
+alloc MOST_PARTS  := 10000              # headers
+alloc MOST_PIECE  := 0x100000           # and of one rule
+
+alloc PT_LOAD     := 1
+alloc PT_FRAMES   := 0x6474E550         # PT_GNU_EH_FRAME
+alloc SYMTAB      := 2
+alloc DYNSYM      := 11
+
+proc u16(b, i) { return bytes.read_u16_le(b, i) }
+proc u32(b, i) { return bytes.read_u32_le(b, i) }
+proc u64(b, i) { return bytes.read_u64_le(b, i) }
+proc s32(b, i) {
+    alloc v := u32(b, i)
+    return v >= 0x80000000 ? v - 0x100000000 : v
+}
+
+proc less(a, b) { return a < b ? a : b }
+
+proc fail(what) { return panic(f"elf: {what}") }
+
+# n bytes at place `at` of the file, no more and no less.
+proc read(f, at, n) {
+    if at < 0 or n < 0 or n > MOST_NAMES or at > f.size - n { fail("beyond its end") }
+    file_seek(f.h, at)
+    alloc out := file_read(f.h, n)
+    loop length(out) < n {
+        alloc more := file_read(f.h, n - length(out))
+        if length(more) == 0 { fail("beyond its end") }
+        out := out + more
+    }
+    return out
+}
+
+# The file as something to ask, or an error.
+proc open(path) {
+    # Opening a pipe could wait for ever.
+    alloc info := file_info(path)
+    if info == none { fail("not there") }
+    if info.kind != "file" { fail("no file") }
+    alloc f := {path: path, h: file_open(path, "rb"), size: info.size, parts: [], frames: none, sections: []}
+    alloc fine := false
+    try {
+        read_headers(f)
+        fine := true
+    } finally {
+        if not fine { close(f) }
+    }
+    return f
+}
+
+proc close(f) { return file_close(f.h) }
+
+proc read_headers(f) {
+    alloc head := read(f, 0, 64)
+    if u32(head, 0) != 0x464C457F or head[4] != 2 or head[5] != 1 or u16(head, 18) != 62 { fail("not for this processor") }
+    alloc count := u16(head, 56)
+    if u16(head, 54) != 56 or count > MOST_PARTS { fail("its headers are wrong") }
+    alloc b := read(f, u64(head, 32), count * 56)
+    for i in 0..count {
+        alloc at := i * 56
+        alloc part := {off: u64(b, at + 8), addr: u64(b, at + 16), size: u64(b, at + 32)}
+        if u32(b, at) == PT_LOAD { append(f.parts, part) }
+        if u32(b, at) == PT_FRAMES { f.frames := part }
+    }
+    count := u16(head, 60)
+    if u16(head, 58) == 64 and count > 0 and count <= MOST_PARTS {
+        # A program works without these, so they are often cut off.
+        try {
+            b := read(f, u64(head, 40), count * 64)
+            for i in 0..count {
+                alloc at := i * 64
+                append(f.sections, {kind: u32(b, at + 4), off: u64(b, at + 24), size: u64(b, at + 32), link: u32(b, at + 40), each: u64(b, at + 56)})
+            }
+        } except e { }
+    }
+    return none
+}
+
+# The address, as the file counts them, of what is at this place in it, or -1.
+proc address_of(f, off) {
+    for p in f.parts {
+        if off >= p.off and off - p.off < p.size { return off - p.off + p.addr }
+    }
+    return -1
+}
+
+# n bytes at an address.
+proc at_address(f, addr, n) {
+    for p in f.parts {
+        if addr >= p.addr and addr - p.addr <= p.size - n { return read(f, addr - p.addr + p.off, n) }
+    }
+    return fail("nothing at this address")
+}
+
+# As many of them as there are, up to n.
+proc some_at(f, addr, n) {
+    for p in f.parts {
+        if addr >= p.addr and addr - p.addr < p.size { return read(f, addr - p.addr + p.off, less(n, p.size - (addr - p.addr))) }
+    }
+    return fail("nothing at this address")
+}
+
+# === Names ==================================================================
+
+proc text_at(b, at) {
+    alloc end := at
+    loop end < length(b) and b[end] != 0 and end - at < 512 { end += 1 }
+    return bytes_to_string(b[at:end])
+}
+
+# For each of these addresses the proc that it is in and how far: [name, bytes], or none.
+proc names(f, addrs) {
+    alloc out := [none for a in addrs]
+    for kind in [SYMTAB, DYNSYM] {
+        for s in f.sections {
+            if s.kind == kind and s.each == 24 and s.link < length(f.sections) {
+                try { names_in(f, s, addrs, out) } except e { }
+            }
+        }
+    }
+    return out
+}
+
+proc names_in(f, s, addrs, out) {
+    alloc table := read(f, s.off, s.size - s.size % 24)
+    alloc best := [-1 for a in addrs]
+    alloc from := [0 for a in addrs]
+    alloc i := 0
+    alloc end := length(table)
+    loop i < end {
+        alloc kind := table[i + 4] & 15
+        if (kind == 2 or kind == 10) and (table[i + 6] != 0 or table[i + 7] != 0) {
+            alloc value := u64(table, i + 8)
+            alloc size := u64(table, i + 16)
+            alloc k := 0
+            for a in addrs {
+                # One without a length goes on to the next.
+                if out[k] == none and a >= value and (a - value < size or size == 0) and (best[k] < 0 or value > from[k]) {
+                    best[k] := i
+                    from[k] := value
+                }
+                k += 1
+            }
+        }
+        i += 24
+    }
+    alloc text := f.sections[s.link]
+    alloc words := read(f, text.off, text.size)
+    for k, b in best {
+        if b >= 0 {
+            alloc name := text_at(words, u32(table, b))
+            if name != "" { out[k] := [name, addrs[k] - from[k]] }
+        }
+    }
+    return none
+}
+
+# === From One Proc to Its Caller ============================================
+#
+# Compilers write down for each place in a program where the registers of the caller are, so
+# that errors can be handed up (DWARF's call frame information, in .eh_frame). A table that
+# is sorted by address leads there.
+
+# A reader of numbers: bytes, where it is, and the address of the first byte.
+proc reader(b, addr) { return {b: b, i: 0, addr: addr} }
+
+proc uleb(r) {
+    alloc v := 0
+    alloc shift := 0
+    loop shift < 63 {
+        alloc c := r.b[r.i]
+        r.i += 1
+        v := v | ((c & 127) << shift)
+        if c < 128 { return v }
+        shift += 7
+    }
+    return fail("a number without an end")
+}
+
+proc sleb(r) {
+    alloc v := 0
+    alloc shift := 0
+    loop shift < 63 {
+        alloc c := r.b[r.i]
+        r.i += 1
+        v := v | ((c & 127) << shift)
+        shift += 7
+        if c < 128 { return (c & 64) != 0 ? v - (1 << shift) : v }
+    }
+    return fail("a number without an end")
+}
+
+proc number(r, size) {
+    alloc at := r.i
+    r.i += size
+    if size == 1 { return r.b[at] }
+    if size == 2 { return u16(r.b, at) }
+    return size == 4 ? u32(r.b, at) : u64(r.b, at)
+}
+
+# One that is written in one of many ways. `base` is what kind 0x30 counts from.
+proc pointer(r, way, base) {
+    alloc at := r.addr + r.i
+    alloc kind := way & 15
+    alloc v := 0
+    if kind == 1 {
+        v := uleb(r)
+    } elif kind == 9 {
+        v := sleb(r)
+    } elif kind == 0 or kind == 4 or kind == 12 {
+        v := number(r, 8)
+    } elif kind == 2 or kind == 10 {
+        v := number(r, 2)
+        if kind == 10 and v >= 0x8000 { v -= 0x10000 }
+    } elif kind == 3 or kind == 11 {
+        v := number(r, 4)
+        if kind == 11 and v >= 0x80000000 { v -= 0x100000000 }
+    } else { fail("an unknown kind of number") }
+    if (way & 0x70) == 0x10 { return v + at }
+    if (way & 0x70) == 0x30 { return v + base }
+    if (way & 0x70) != 0 { fail("an unknown kind of number") }
+    return v
+}
+
+# The part of a rule that is the same for many.
+proc shared_rule(f, addr) {
+    alloc b := some_at(f, addr, 4096)
+    alloc size := u32(b, 0)
+    if size < 9 or size + 4 > length(b) or u32(b, 4) != 0 { fail("a wrong rule") }
+    alloc r := reader(b[:size + 4], addr)
+    r.i := 8
+    alloc version := number(r, 1)
+    alloc says := text_at(r.b, r.i)
+    r.i += length(string_bytes(says)) + 1
+    if version != 1 and version != 3 { fail("an unknown kind of rule") }
+    alloc out := {code: uleb(r), data: sleb(r), back: version == 1 ? number(r, 1) : uleb(r), way: 0, long: false, signal: false, steps: none}
+    if length(says) > 0 {
+        if says[0] != "z" { fail("an unknown kind of rule") }
+        alloc behind := uleb(r)
+        behind += r.i
+        for c in says[1:] {
+            if c == "R" {
+                out.way := number(r, 1)
+            } elif c == "P" {
+                alloc way := number(r, 1)
+                pointer(r, way & 15, 0)
+            } elif c == "L" {
+                number(r, 1)
+            } elif c == "S" {
+                out.signal := true
+            } elif c != "B" { fail("an unknown kind of rule") }
+        }
+        out.long := true
+        r.i := behind
+    }
+    out.steps := reader(r.b[r.i:], addr + r.i)
+    return out
+}
+
+# The rule for the place `pc`, or none.
+proc rule_at(f, pc) {
+    if f.frames == none { return none }
+    alloc base := f.frames.addr
+    alloc head := at_address(f, base, 12)
+    # The only way in which anybody writes it: sorted, two numbers of 4 bytes each.
+    if head[0] != 1 or head[2] != 3 or head[3] != 0x3B or (head[1] & 15) != 11 { return none }
+    alloc low := 0
+    alloc high := u32(head, 8)
+    if high == 0 or high * 8 > f.frames.size - 12 { return none }
+    loop high - low > 1 {
+        alloc mid := (low + high) // 2
+        if s32(at_address(f, base + 12 + mid * 8, 4), 0) + base <= pc { low := mid } else { high := mid }
+    }
+    alloc at := s32(at_address(f, base + 12 + low * 8 + 4, 4), 0) + base
+    alloc size := u32(at_address(f, at, 4), 0)
+    if size < 12 or size > MOST_PIECE { fail("a wrong rule") }
+    alloc r := reader(at_address(f, at, size + 4), at)
+    r.i := 4
+    alloc common := shared_rule(f, at + 4 - number(r, 4))
+    alloc begin := pointer(r, common.way, base)
+    alloc span := pointer(r, common.way & 15, base)
+    if pc < begin or pc - begin >= span { return none }
+    if common.long {
+        alloc more := uleb(r)
+        r.i += more
+    }
+    return {begin: begin, common: common, steps: reader(r.b[r.i:], at + r.i)}
+}
+
+# What holds at `pc`: {base: [register, offset] or [none, bytes], saved: {register: how}}.
+# How: ["at", n] in memory there, ["is", n] that itself, ["in", other], ["said at", bytes],
+# ["said is", bytes], ["lost"].
+proc row_at(rule, pc) {
+    alloc row := {base: none, saved: {}}
+    alloc st := {at: rule.begin, row: row, first: {}, kept: []}
+    steps(rule, reader_again(rule.common.steps), pc, st)
+    for k in st.row.saved { st.first[k] := st.row.saved[k] }
+    steps(rule, reader_again(rule.steps), pc, st)
+    return st.row
+}
+
+proc key(n) { return f"{n}" }
+
+proc reader_again(r) { return reader(r.b, r.addr) }
+
+proc copy(row) {
+    alloc saved := {}
+    for k in row.saved { saved[k] := row.saved[k] }
+    return {base: row.base, saved: saved}
+}
+
+proc piece(r) {
+    alloc n := uleb(r)
+    if n > length(r.b) - r.i { fail("a wrong rule") }
+    r.i += n
+    return r.b[r.i - n:r.i]
+}
+
+proc again(st, reg) {
+    if has_key(st.first, reg) { st.row.saved[reg] := st.first[reg] } elif has_key(st.row.saved, reg) { dict_delete(st.row.saved, reg) }
+    return none
+}
+
+proc steps(rule, r, pc, st) {
+    alloc code := rule.common.code
+    alloc data := rule.common.data
+    loop r.i < length(r.b) {
+        alloc op := number(r, 1)
+        alloc low := op & 63
+        alloc saved := st.row.saved
+        if (op & 0xC0) == 0x40 {
+            st.at += low * code
+        } elif (op & 0xC0) == 0x80 {
+            saved[key(low)] := ["at", uleb(r) * data]
+        } elif (op & 0xC0) == 0xC0 {
+            again(st, key(low))
+        } elif op == 0 {
+            # nothing
+        } elif op == 1 {
+            st.at := pointer(r, rule.common.way, 0)
+        } elif op == 2 or op == 3 or op == 4 {
+            st.at += number(r, op == 2 ? 1 : (op == 3 ? 2 : 4)) * code
+        } elif op == 5 {
+            alloc reg := key(uleb(r))
+            saved[reg] := ["at", uleb(r) * data]
+        } elif op == 6 {
+            again(st, key(uleb(r)))
+        } elif op == 7 {
+            saved[key(uleb(r))] := ["lost"]
+        } elif op == 8 {
+            alloc reg := key(uleb(r))
+            if has_key(saved, reg) { dict_delete(saved, reg) }
+        } elif op == 9 {
+            alloc reg := key(uleb(r))
+            saved[reg] := ["in", uleb(r)]
+        } elif op == 10 {
+            if length(st.kept) > 100 { fail("a wrong rule") }
+            append(st.kept, copy(st.row))
+        } elif op == 11 {
+            if st.kept == [] { fail("a wrong rule") }
+            st.row := list_pop(st.kept)
+        } elif op == 12 {
+            alloc reg := uleb(r)
+            st.row.base := [reg, uleb(r)]
+        } elif op == 13 {
+            st.row.base := [uleb(r), st.row.base[1]]
+        } elif op == 14 {
+            st.row.base := [st.row.base[0], uleb(r)]
+        } elif op == 15 {
+            st.row.base := [none, piece(r)]
+        } elif op == 16 or op == 22 {
+            alloc reg := key(uleb(r))
+            saved[reg] := [op == 16 ? "said at" : "said is", piece(r)]
+        } elif op == 17 {
+            alloc reg := key(uleb(r))
+            saved[reg] := ["at", sleb(r) * data]
+        } elif op == 18 {
+            alloc reg := uleb(r)
+            st.row.base := [reg, sleb(r) * data]
+        } elif op == 19 {
+            st.row.base := [st.row.base[0], sleb(r) * data]
+        } elif op == 20 or op == 21 {
+            alloc reg := key(uleb(r))
+            saved[reg] := ["is", (op == 20 ? uleb(r) : sleb(r)) * data]
+        } elif op == 0x2E {
+            uleb(r)
+        } else { fail("an unknown step") }
+        # What follows is about places behind this one.
+        if st.at > pc { return none }
+    }
+    return none
+}
