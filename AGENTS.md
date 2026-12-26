@@ -5,6 +5,10 @@ like). Read it before you change anything. The human manual is
 [`docs/`](docs/README.md); the pages written for you are in
 [`docs/agents/`](docs/agents/), listed at the bottom.
 
+**Taking over the project?** Start with [`docs/HANDOFF.md`](docs/HANDOFF.md):
+where everything stood on 2026-12-26, which branches wait, and what only a
+person can do.
+
 ## Starting work
 
 The project runs on its own: agents choose the work, do it, and carry on.

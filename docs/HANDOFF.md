@@ -1,0 +1,135 @@
+# Handoff
+
+For whoever goes on with OMG and OMG OS after 2026-12-26: a person, or a
+coding agent of any make. You need this repository and nothing else.
+
+Until that day the work was done by about a dozen agents at once, each
+with a part of its own. They stopped at a stable state, not at the end of
+the work: what they finished is on `main` or on a branch that is named
+below, and what they were still doing is described and not hidden.
+
+**First written 2026-12-26, 13:00 UTC.** While the last pull requests go
+in, the table under [What is where](#what-is-where) changes. If a branch
+in it no longer exists, or all of its work is on `main`, `main` is right
+and this page is old.
+
+## Start here
+
+1. [AGENTS.md](../AGENTS.md): the rules, the commands, the map of the
+   repository. It holds for people too.
+2. [STATUS.md](../STATUS.md): what works and how well, with the evidence.
+   [BACKLOG.md](../BACKLOG.md): what to do next. [ROADMAP.md](../ROADMAP.md):
+   where it leads. [ARCHITECTURE.md](../ARCHITECTURE.md) and the
+   [decision records](adr/README.md): why it is as it is.
+3. The page for the part you want to work on, in [handoff/](handoff/):
+   its state, its traps, what nobody has tried. Every large program has a
+   README of its own beside its source as well.
+
+```sh
+git clone https://github.com/sentrychris/omglang && cd omglang
+bin/omg examples/hello.omg          # nothing to install on Linux or Windows x86-64
+tests/run.sh conformance syntax     # a few seconds
+bin/omg tools/os/build_system.omg /tmp/omgos    # all of OMG OS, in seconds
+```
+
+[tools/os/README.md](../tools/os/README.md) says how to start the disk
+that comes out in QEMU.
+
+## The five things that cost the most time
+
+- **`bin/` is a binary that is checked in**, and `omg` is built by `omg`.
+  Only one branch at a time may change `src/` and `bin/`; two rebuilds
+  cannot be merged ([ADR 3](adr/0003-one-writer-for-src-and-bin.md)). When
+  you rebase such a branch, take `main`'s `bin/`, put the changes to
+  `src/` on it and build again.
+- **Main's history is linear.** Rebase, then merge with "Rebase and merge".
+  GitHub refuses that above 100 commits. Conflicts between two new lines
+  can stay unseen: two branches that both take the next free number
+  (`DEV_*`, `FD_*`, `CHAN_*` in the kernel, an ADR, an item of the
+  backlog) merge without a word.
+- **Tests that measure time fail on slow machines.** GitHub's Linux
+  machines differ by a factor of two and stand still for a second now and
+  then. Count silence and not total time, wait for what comes last and not
+  for the first sign of a change, and let a test say what it does. Before
+  calling a failure flaky, find the check that failed and what it waits for:
+  about half of them were real mistakes.
+- **Machines with macOS are scarce.** A job that was "not acquired by
+  Runner" never ran: start it again. To see most of what it would find,
+  build with `scripts/build.sh --target c` and clang on Linux, on three
+  processors (`taskset`), and run `tests/run.sh macos`.
+- **The extension's check sees more than the compiler.** The CI job "VS
+  Code extension" reads every `.omg` file of the repository and finds
+  writes to an imported module (`module.x := ...`) and procs of one name
+  that `omg --check` lets pass. Before you push: `npm ci && npm test` in
+  `vscode/`, 40 seconds.
+
+## Test, merge, release
+
+- `tests/run.sh` runs everything, `tests/run.sh NAME...` chosen suites
+  ([tests/README.md](../tests/README.md)). Without a terminal give it
+  `< /dev/null`. The suites that start machines (`os-boot`, `os-net`,
+  `os-system`, `os-install`, `os-unix`, `os-self`) need `qemu-system-x86`,
+  `ovmf`, `dosfstools`, `mtools`, `fdisk` and `cryptsetup-bin`; what is
+  missing is skipped, unless `OMG_OS_REQUIRE_QEMU=1`. Run them alone.
+- `OMG_NATIVE=/path/to/omg` lets the suites use another compiler. The
+  suites for OMG OS use `bin/` of the tree they are in.
+- CI runs on pull requests: about 17 minutes for Linux and OMG OS, up to
+  30 with Windows and macOS. The rule so far: a change goes in when
+  somebody read it, it is rebased on `main`, and CI is green on that
+  version. It was never loosened.
+- [docs/agents/releasing.md](agents/releasing.md) has the steps for a
+  release. **There has been no release yet**, and pushing a tag `vX.Y.Z`
+  publishes one, so that is for the maintainer to say. The step that
+  publishes has never run; everything before it has. Before the first one
+  decide who makes and keeps the key that signs updates of OMG OS
+  (I9 in the backlog). After it every change to the format of the disks or
+  of packages needs a way over from the old one.
+
+## What only a person can do
+
+- **Try OMG OS on a real computer.** Everything about it was seen in QEMU,
+  and parts in VirtualBox. No network card, printer, headset, camera,
+  Braille display or battery of the real world was ever used. The one
+  exception is the Anbernic RG35XXSP, which started from our card and
+  played games.
+- **Have the cryptography and the login looked at by somebody outside.**
+  TLS, SSH, LUKS2, passwords and packages were compared with OpenSSL,
+  OpenSSH, cryptsetup and public test vectors, and attacked only by those
+  who wrote them. Until then: no logins that matter in the browser.
+- **Read the translations.** 17 languages, and no native speaker has read
+  one of them. Nobody blind has used the screen reader.
+- **Decide on H.265.** A decoder for H.265 films and HEIC photos is
+  finished and is kept out of this repository on purpose, because patents
+  apply to it in some countries. The maintainer has to say whether it may
+  come in; until then do not look for it here.
+- **Signing key and first release**, as above.
+
+## What is where
+
+The order in which the last pull requests go in. "Branch" is on GitHub.
+
+| | What | Branch | State |
+| - | ---- | ------ | ----- |
+| 1 | Language: objects with shapes, short pauses, programs at another address each time, `bin/` that anybody can check (#178) | `claude/project-thread-19ak05` | In CI |
+| 2 | Kernel: Meltdown and relatives, seccomp, sleep and batteries, USB sound, USB for programs, what a crash leaves behind; the kernel for ARM (handheld); films with VP8, VP9 and a player; Wi-Fi | `claude/project-thread-oejskq`, `claude/net-wifi-17982891247877` | Being joined |
+| 3 | Right to left, screen reader, keyboard only, input methods, 17 languages, Braille; help pages; browser: what it remembers, looks, selection; packages (#162) | `claude/project-thread-vhg97a` | Being rebased |
+| 4 | OMG OS from a stick as a guest, older USB; multicast, network commands, names, SSH, the time from the network | `claude/project-thread-e5yw0n`, `claude/net-*-17982891247877` | Being joined |
+| 5 | `make`, tasks at set times, vi, git, what happens when memory runs out, PDF documents, the file manager's second process | `claude/project-thread-mxjy9a` | Being rebased |
+| 6 | The browser's newer work, printing, folders of other computers, scanning, Game Boy window | the branches of their threads | Last, as far as they are ready |
+
+## Ways of working that paid off
+
+- **Compare with the real thing.** Linux for the kernel, GNU's commands,
+  dash, vim, git, Chromium, ffmpeg, OpenSSL, Samba, CUPS. Run the same
+  input through both and compare every byte. Most of the mistakes that
+  were found came from random input to both, not from tests written by
+  hand: random programs, system calls, histories, films, documents.
+- **Put the mistake back and see the test fail.** A test that passes both
+  ways is none. Count what is the same as well as what is different, or a
+  typing mistake in the comparison looks like success.
+- **No code from projects with other licences.** OMG is under the MIT
+  licence. Git, busybox and many test collections are under the GPL: run
+  them, compare with them, never copy from them and never check their
+  files in.
+- **Say what was not tried.** STATUS.md has no rating of 5, and no row
+  claims more than somebody can repeat.
