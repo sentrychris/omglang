@@ -26,7 +26,8 @@ while IFS= read -r file; do
         *.md|LICENSE|_config.yml) ;;
         tools/os/*|tests/os.sh|tests/os/*|tests/os-*|tests/fixtures/os/*) ;;
         benchmarks/*|vscode/*|web/*) ;;
-        *) echo "$all"; exit 0 ;;
+        # Read the rest, or git gets a broken pipe when the list is long.
+        *) cat > /dev/null; echo "$all"; exit 0 ;;
     esac
 done
 if [ -n "$seen" ]; then echo "$some"; else echo "$all"; fi
