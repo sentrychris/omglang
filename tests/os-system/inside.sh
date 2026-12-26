@@ -61,6 +61,18 @@ if [ -n "$again" ]; then
     echo "a good password" | ada /bin/omg-wifi join Home > /check/wifi 2>&1
     until_said 'button "Wi-Fi" = Home'
     say joined
+    # A folder of another computer, which is this one: the login service opens it for her.
+    printf '#!/bin/sh\ncase "$1" in *assword*) echo engine ;; *) echo yes ;; esac\n' > /tmp/answer
+    chmod 755 /tmp/answer
+    folder() { ada /bin/env HOME=/home/ada OMG_LOGIN=/run/login/1000 SSH_ASKPASS=/tmp/answer SSH_ASKPASS_REQUIRE=force omg-folder "$@"; }
+    {
+        folder open sftp://ada@127.0.0.1/home/ada
+        ada /bin/sh -c 'cd /net/127.0.0.1-ada && head -n 1 note.txt && echo "from far" > far.txt && cat /home/ada/far.txt && rm far.txt'
+        /check/as 1001 1001 1001 /bin/ls /net/127.0.0.1-ada 2>&1 | grep -q "Permission denied" && echo "not for others"
+        folder close /net/127.0.0.1-ada
+        ls /net
+    } > /check/folder 2>&1
+    say folder
     # this ends when the computer is awake again
     omg-power sleep >> /check/wifi 2>&1
     until_said 'button "Wi-Fi" = Home'
