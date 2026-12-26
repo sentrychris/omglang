@@ -33,7 +33,9 @@ alloc CO_BUSY          := 128             # and those of tasks since the last ti
 alloc CO_KIND          := 136             # CO_USER or CO_SYSTEM: where a tick has last found one
 alloc CO_URGENT        := 144             # what urgent tasks had of the period that began
 alloc CO_PERIOD        := 152             # then, both in cycles: urgent.omg
-alloc CO_SIZE          := 160
+alloc CO_FINE          := 160             # 1: its timer is set for something that is due (sched_arm)
+alloc CO_GUARD         := 168             # until when it is set by core_guard, or 0
+alloc CO_SIZE          := 176
 
 alloc ASK_LOOK         := 1               # there may be something to run, or to end
 alloc ASK_TICK         := 2               # the clock has ticked
@@ -70,9 +72,22 @@ proc klock_wait() {
         kernel_panic("this core waits for the kernel lock, and has it")
     }
     alloc t0 := __rdtsc()
+    alloc seen := t0
+    alloc waited := 0                       # not the time in which a virtual machine stood still
+    alloc turns := 0
     loop 1 {
         loop __peek32(KLOCK) != 0 {
             __pause()
+            turns += 1
+            if (turns & 0x3FFF) == 0 {
+                alloc now := __rdtsc()
+                waited += min2(now - seen, tsc_per_us * 10_000)
+                seen := now
+                if waited > tsc_per_us * 1_000_000 * lock_patience() {
+                    klock_never()
+                    waited := 0
+                }
+            }
         }
         if __icall0(CPU_OPS + OP_KLOCK_TRY) == 0 {
             break
@@ -86,6 +101,68 @@ proc klock_wait() {
         __poke64(me + CO_WAIT_MAX, t)
     }
     return 0
+}
+
+# How many seconds a core waits for the lock before it takes that for a mistake of the
+# kernel, which has it for microseconds: /proc/sys/kernel/watchdog_thresh, and 0 there
+# means for ever.
+alloc LOCK_LATE        := 20
+alloc LOCK_FOR_EVER    := 1_000_000
+
+alloc klock_asked      := 0               # 1 + the core that is asked why it still has the lock
+
+proc lock_patience() {
+    if settings == 0 { return LOCK_FOR_EVER }
+    alloc seconds := setting(Setting.lock_late)
+    return seconds != 0 ? seconds : LOCK_FOR_EVER
+}
+
+# Nobody gets the lock any more, so the machine is dead, and nobody would ever know why.
+# The core that has it can say where it is: it gets an interrupt that nothing holds up,
+# and stops the machine (klock_answer). Only one of those that wait asks it.
+proc klock_never() {
+    alloc holder := __peek32(KLOCK)
+    if holder == 0 or cores_halted != 0 { return 0 }
+    alloc core := __lsr(holder - SEL_TSS, 4)
+    if cpu_cmpxchg32(__addr(klock_asked), 0, core + 1) != 0 { return 0 }
+    lapic_send(__peek64(core_row(core) + CO_APIC), ICR_NMI)
+    udelay(3_000_000)
+    if __peek32(KLOCK) != holder or klock_asked != core + 1 {
+        klock_asked := 0                    # it is not as bad as that
+        return 0
+    }
+    return kernel_panic("a core has had the kernel lock for too long, and does not say why")
+}
+
+# A core with nothing to do takes no lock, so it would not notice either, and when the first
+# core stands still there are no ticks for the others. So each that goes to sleep has its own
+# timer wake it after a while; that interrupt takes the lock, like any.
+proc core_guard() {
+    alloc core := core_self()
+    if core == 0 or lapic_per_tick == 0 or rest_by != 0 { return 0 }
+    alloc me := core_row(core)
+    if __peek64(me + CO_FINE) != 0 or __peek64(me + CO_GUARD) - __rdtsc() > 0 { return 0 }
+    alloc seconds := lock_patience()
+    if seconds == LOCK_FOR_EVER { return 0 }
+    alloc flags := hal_irq_save()
+    if __peek64(me + CO_FINE) == 0 {
+        # Not each time that it goes to sleep: there is always half of that time left.
+        lapic_arm_oneshot(seconds * 1_000_000)
+        __poke64(me + CO_GUARD, __rdtsc() + seconds * 500_000 * tsc_per_us)
+    }
+    hal_irq_restore(flags)
+    return 0
+}
+
+# The answer to klock_never, from an interrupt that cannot be put off. Returns 0 when this core was not
+# asked, or has given the lock back by now.
+proc klock_answer(frame) {
+    if klock_asked != core_self() + 1 { return 0 }
+    klock_asked := 0
+    if __peek32(KLOCK) != __icall0(CPU_OPS + OP_STR) { return 1 }
+    cstr_copy_omg(fault_msg, "this core has had the kernel lock for too long", FAULT_MSG_MAX)
+    fault_describe_task(frame)
+    return panic_report(frame)
 }
 
 # Some things are locked for longer, by a task: see tasklock.omg.
