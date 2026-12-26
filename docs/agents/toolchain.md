@@ -680,10 +680,22 @@ when ways meet. `omg_line` is only set before something that can raise:
 an expression knows the line it needs (`X_FIRST`) and the one it leaves
 (`X_LAST`). A proc as a value is an `OmgProc` of the runtime with its
 cells; a proc called by its name is a plain call of its function. Runs
-under node and in browsers. Checked 64-bit BigInt arithmetic, strict
-ordering / exact BigInt-Number / NaN comparisons, and Unicode
-code-point string operations and `chr`/`ascii` match the other three
-back ends. No sockets, ptys, windows, sound, or C FFI (all 10 `ffi_*`
+under node and in browsers.
+
+An Int is a JavaScript Number from -(2^53 - 1) to 2^53 - 1, where that is
+exact, and a BigInt beyond it: never the other way round, and never `-0`.
+Whatever makes an Int has to keep to that (`omg_int_of(big)`,
+`omg_check_i64`), or `===` between two equal Ints is false. A Float is an
+`OmgFloat`, an object with the Number in it. What `kinds.omg` is certain
+about needs less: `X_CAN` of an expression says what it can be, so that two
+Numbers are compared with `<` and not by `omg_lt`; and a Float that is
+known to be one stays a bare Number in expressions and variables (`X_RAW`,
+`is_raw_variable`) until something needs a value of OMG (`as_value`). Bytes that
+are put together or taken apart, and a row of tests that is a `switch`, come
+from `kinds.shorter`, as for the C back end.
+
+Unicode code-point string operations and `chr`/`ascii` match the other
+three back ends. No sockets, ptys, windows, sound, or C FFI (all 10 `ffi_*`
 builtins raise a catchable `ValueError`); no tail calls but those of a
 proc to itself. The web
 bundles (`scripts/build-web.sh`: `src/browser/omg-web.omg` is compiler
