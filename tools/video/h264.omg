@@ -3625,6 +3625,7 @@ proc pred16(mode) {
 proc pred_chroma_plane(pl, mode) {
     alloc st := cstride
     alloc o := pc
+    pred_whole_there(mode == 0 ? 2 : mode == 1 ? 1 : mode == 2 ? 0 : 3)
     if mode == 1 {
         pred_block(pl, o, st, 8, 1)
         return none
@@ -4873,6 +4874,24 @@ proc mb_mark_intra() {
     return none
 }
 
+# What each way to predict a block needs: 1 the samples left of it, 2 those above,
+# 4 the one in the corner. Only damaged data asks for what is not there.
+alloc PRED_NEEDS := [2, 1, 0, 2, 7, 7, 7, 2, 1]
+proc pred_there(mode, bx, by) {
+    alloc needs := PRED_NEEDS[mode]
+    if (needs & 1) != 0 and bx == 0 and not ia or (needs & 2) != 0 and by == 0 and not ib or (needs & 4) != 0 and bx == 0 and by == 0 and not idl {
+        fail("damaged data (predicted from nothing)")
+    }
+    return none
+}
+# The same for a whole block: 0 from above, 1 from the left, 2 the mean, 3 a plane.
+proc pred_whole_there(mode) {
+    if (mode == 0 or mode == 3) and not ib or (mode == 1 or mode == 3) and not ia or mode == 3 and not idl {
+        fail("damaged data (predicted from nothing)")
+    }
+    return none
+}
+
 proc mb_i4x4() {
     alloc n := 0
     loop n < 16 {
@@ -4928,10 +4947,12 @@ proc mb_i4x4() {
         last_dqp := 0
     }
     n := 0
+    alloc edge := not (ia and ib and idl)
     loop n < 16 {
         alloc bx := BLK_X[n]
         alloc by := BLK_Y[n]
         alloc gi := b4 + by * s4 + bx
+        if edge { pred_there(ipm[gi], bx, by) }
         pred4(ipm[gi], bx, by)
         if ((cbp >> (n >> 2)) & 1) == 1 {
             if luma_block(bx, by, dq_yi, 0) > 0 {
@@ -5017,9 +5038,11 @@ proc mb_i8x8() {
         last_dqp := 0
     }
     n := 0
+    alloc edge := not (ia and ib and idl)
     loop n < 4 {
         alloc ox := (n & 1) * 2
         alloc oy := (n >> 1) * 2
+        if edge { pred_there(ipm[b4 + oy * s4 + ox], ox, oy) }
         pred8(ipm[b4 + oy * s4 + ox], ox, oy)
         if ((cbp >> n) & 1) == 1 {
             if luma_block8(ox, oy, dq8_i) > 0 {
@@ -5057,6 +5080,7 @@ proc mb_i16(t) {
     mb_cmode[mb_addr] := cmode
     mb_cbp[mb_addr] := cbp
     read_qp_delta()
+    pred_whole_there(mode)
     pred16(mode)
     # the sixteen DC coefficients travel together, as a block of their own
     alloc d := dcy
@@ -5996,7 +6020,50 @@ proc picture_start() {
     return none
 }
 
+# What no slice of the picture has, in a film with wrong bytes, is as it was in
+# the last picture that others may use, or grey.
+proc fill_gaps() {
+    alloc gaps := [addr for addr in 0..mb_count if mb_slice[addr] < pic_slice0]
+    if length(gaps) == 0 { return none }
+    alloc from := false
+    for p in dpb { if p.ref != 0 and (from == false or p.id > from.id) { from := p } }
+    alloc grey := bytes_repeat(128, 16)
+    # they are a slice of their own that is not filtered
+    slice_num += 1
+    for v in [1, 0, 0] { append(pic_dbk, v) }
+    for addr in gaps {
+        mb_addr := addr
+        mb_x := addr % mbw
+        mb_y := addr // mbw
+        b4 := mb_y * 4 * s4 + mb_x * 4
+        c2 := mb_y * 2 * s2 + mb_x * 2
+        py := mb_y * 16 * ystride + mb_x * 16
+        pc := mb_y * 8 * cstride + mb_x * 8
+        mb_slice[addr] := slice_num
+        mb_t8[addr] := 0
+        mb_plain_modes()
+        set_motion(0, 0, 0, 4, 4, 0)
+        skip_residual()
+        for y in 0..16 {
+            alloc o := py + y * ystride
+            if from == false { bytes_copy(grey, 0, cur_y, o, 16) } else { bytes_copy(from.y, o, cur_y, o, 16) }
+        }
+        for y in 0..8 {
+            alloc o := pc + y * cstride
+            if from == false {
+                bytes_copy(grey, 0, cur_u, o, 8)
+                bytes_copy(grey, 0, cur_v, o, 8)
+            } else {
+                bytes_copy(from.u, o, cur_u, o, 8)
+                bytes_copy(from.v, o, cur_v, o, 8)
+            }
+        }
+    }
+    return none
+}
+
 proc picture_finish() {
+    fill_gaps()
     deblock_picture()
     alloc p := cur_pic
     if sl_ref_idc != 0 {
@@ -6073,6 +6140,8 @@ proc decode_slice(nal_type, ref_idc) {
                 }
             }
             addr += 1
+            # it reads a few bits ahead
+            if br_pos > br_end + 16 { fail("damaged data (a slice is too short)") }
             if cb_term() == 1 {
                 break
             }
@@ -6083,6 +6152,7 @@ proc decode_slice(nal_type, ref_idc) {
     loop more and addr < mb_count {
         if sl_type != 2 {
             alloc run := br_ue()
+            if br_pos > br_end { fail("damaged data (a slice is too short)") }
             if run > 0 {
                 loop run > 0 and addr < mb_count {
                     mb_setup(addr)
@@ -6114,6 +6184,7 @@ proc decode_slice(nal_type, ref_idc) {
                 decode_intra_mb(t - 5)
             }
             addr += 1
+            if br_pos > br_end { fail("damaged data (a slice is too short)") }
             more := br_more()
         }
     }
@@ -6145,6 +6216,9 @@ proc decode_nal(data, from, to) {
 
 # Forget everything: parameter sets, reference pictures.
 proc reset() {
+    # an error may have left coefficients of its block here
+    blk := list_repeat(0, 16)
+    blk8 := list_repeat(0, 64)
     sps_tab := {}
     pps_tab := {}
     act_sps := -1

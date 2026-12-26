@@ -15,6 +15,9 @@ server.
   Matroska files at random with all that the format allows
   ([`../video/mkv/make.py`](../video/mkv/make.py)), jumps in them, and 400 damaged
   films, which may be refused but must not raise anything unforeseen.
+- **Damaged pictures**: 400 films with a few wrong bytes in their pictures are decoded
+  twice, with other pictures before them and with pictures given back at other times.
+  What comes out must be the same, so nothing of it is made of what lay in the memory.
 - **Playing**: to the end, held, jumps, single pictures, other sound tracks, sound
   that begins later, nine kinds of sound with clicks at known moments, a
   loudspeaker that is missing, goes away, stands still, for good or for a moment, or
@@ -35,11 +38,13 @@ export OMG_FONTS=tools/draw/fonts
 ./films_test FOLDER --engine SEED STEPS
 ./films_test FOLDER --random SEED STEPS
 ./films_test FOLDER --broken SEED FILES
+./films_test FOLDER --leftovers SEED FILES
 python3 tests/video/mkv/make.py MANY 1 2000; ./films_test FOLDER --matroska MANY/
 ```
 
 `FOLDER` is where the test may write. Before this was checked in: 18,000 steps with the
-engine, 12,000 in the window, 40,200 damaged films and 2,000 Matroska files at random.
+engine, 12,000 in the window, 40,200 damaged films, 16,000 with damaged pictures and
+2,000 Matroska files at random.
 Where omg builds through C, the suite builds without optimisation and passes `--quick`,
 which makes them shorter.
 
