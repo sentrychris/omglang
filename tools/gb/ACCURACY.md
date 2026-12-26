@@ -57,8 +57,11 @@ The models are the first Game Boy (DMG, chip C) and the Game Boy Color
 ## Test ROMs: Game Boy Advance
 
 [jsmolka's gba-tests](https://github.com/jsmolka/gba-tests): `arm`, `thumb`,
-`memory`, `bios`, `unsafe`, `nes`, and the ones for saves (`none`, `sram`,
-`flash64`, `flash128`) all pass.
+`memory`, `bios`, `nes`, and the ones for saves (`none`, `sram`, `flash64`,
+`flash128`) pass. `unsafe` stops at its second test, by our choice: it reads past
+the end of its own file and expects what a console shows without a chip there.
+Ours does that for files as large as a chip, and gives zeros behind others,
+because homebrew relies on the empty memory of the cartridges it was made on.
 
 [mGBA's suite](https://github.com/mgba-emu/suite), failures counted from what
 it writes to its save memory, next to those of mGBA 0.10.2 in the same tests:
