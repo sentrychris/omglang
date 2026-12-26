@@ -89,7 +89,10 @@ proc daemon_ask() {
 # something to happen anywhere.
 
 alloc ECHO_MAX          := 64              # tests leave some behind that nobody ends
-alloc ECHO_STRIDE       := 40              # socket, buffer, from, to, ended
+alloc ECHO_STRIDE       := 40              # socket, buffer, from, to, ECHO_*
+alloc ECHO_WAITS        := 1               # reads nothing before the window is closed, and
+alloc ECHO_READS        := 2               # then all there is, and sends nothing back
+alloc ECHO_ROOM         := 1048576
 alloc ECHO_BUF          := 8192
 
 # Move what can be moved. Returns 1 if anything was, and closes the connection
@@ -97,9 +100,10 @@ alloc ECHO_BUF          := 8192
 proc echo_serve(c) {
     alloc sk := __peek64(c)
     alloc buf := __peek64(c + 8)
+    if __peek64(c + 32) != 0 { return echo_late(c, sk, buf) }
     alloc from := __peek64(c + 16)
     alloc to := __peek64(c + 24)
-    if from == to and __peek64(c + 32) == 0 {
+    if from == to {
         alloc n := stream_recv(sk, buf, ECHO_BUF, 0)
         if n == NET_EAGAIN {
             return 0
@@ -132,7 +136,25 @@ proc echo_serve(c) {
     return 1
 }
 
-proc echo_add(table, sk) {
+# The same for one that only reads, and late.
+proc echo_late(c, sk, buf) {
+    if __peek64(c + 32) == ECHO_WAITS {
+        if tk(sk, TK_STATE) == TS_ESTABLISHED and (stream_has(sk, 0) == 0 or tcp_window(sk) >= TCP_MSS) { return 0 }
+        __poke64(c + 32, ECHO_READS)
+    }
+    alloc n := stream_recv(sk, buf, ECHO_BUF, 0)
+    if n == NET_EAGAIN {
+        __poke64(c + 32, ECHO_WAITS)
+        return 0
+    }
+    if n <= 0 {
+        stream_close(sk)
+        __poke64(c, 0)
+    }
+    return 1
+}
+
+proc echo_add(table, sk, how) {
     alloc i := 0
     loop i < ECHO_MAX {
         alloc c := table + i * ECHO_STRIDE
@@ -140,6 +162,7 @@ proc echo_add(table, sk) {
             __poke64(c, sk)
             __poke64(c + 16, 0)
             __poke64(c + 24, 0)
+            __poke64(c + 32, how)
             return 1
         }
         i += 1
@@ -170,16 +193,18 @@ proc daemon_echo_tcp() {
         alloc busy := 0
         alloc sk := stream_accept(listener, 0)
         if sk > 0 {
-            echo_add(table, sk)
+            echo_add(table, sk, 0)
             busy := 1
         }
         # Two bytes on UDP port 8: call the sender back on that TCP port. If a third one is 1,
         # ask it after a second of silence whether it is still there, and if it is 2, send
-        # the way BBR does.
+        # the way BBR does. With 3 only read, with a large buffer.
         alloc size := udp_recv(udp, ask, 32, ask + 32, 0)
         if size == 2 or size == 3 {
             sk := stream_open(SPEAKS_BOTH)
+            alloc late := size == 3 and __peek8(ask + 2) == 3
             if sk > 0 {
+                if late { stream_buffer(sk, 1, ECHO_ROOM) }
                 if size == 3 and __peek8(ask + 2) == 2 {
                     tcp_rate_way(sk, WAY_BBR)
                 }
@@ -191,7 +216,7 @@ proc daemon_echo_tcp() {
                 }
                 alloc r := stream_connect(sk, ask + 32, get_be16(ask), 0)
                 if r == 0 or r == NET_EINPROGRESS {
-                    echo_add(table, sk)
+                    echo_add(table, sk, late * ECHO_WAITS)
                 } else {
                     stream_close(sk)
                 }
