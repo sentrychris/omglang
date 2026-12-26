@@ -58,6 +58,7 @@ import "../lib/clock.omg" as local
 import "../draw/font.omg" as font
 import "../draw/canvas.omg" as gfx
 import "html.omg" as html
+import "tree.omg" as tree
 import "css.omg" as css
 import "layout.omg" as lay
 import "paint.omg" as paint
@@ -654,7 +655,24 @@ proc repaint() {
 
 # Number the forms and what belongs to them, so that a control can
 # name its form without pointing at it.
-proc index_forms(node, form, details) {
+proc number_forms() {
+    forms := {}
+    alloc by := {}
+    alloc elsewhere := []
+    index_forms(doc, 0, 0, by, elsewhere)
+    for [control, key] in elsewhere {
+        if has_key(by, key) {
+            control.form := by[key]
+        } elif key[0] == "#" {
+            control.form := 0
+        }
+    }
+    return true
+}
+
+# `by` gets the numbers of the forms that can be named, by id ("#...") or by
+# what the parser has noted; `elsewhere` the controls that name one.
+proc index_forms(node, form, details, by, elsewhere) {
     for k in node.kids {
         if k.t != 1 {
             continue
@@ -665,15 +683,26 @@ proc index_forms(node, form, details) {
         if tag == "form" {
             f := uid_of(k)
             forms["" + f] := k
+            if has_key(k.attrs, "id") and not has_key(by, "#" + k.attrs["id"]) {
+                by["#" + k.attrs["id"]] := f
+            }
+            if has_key(k, "owns") {
+                by["" + k.owns] := f
+            }
         } elif tag == "details" {
             d := uid_of(k)
             forms["" + d] := k
         } elif tag == "input" or tag == "select" or tag == "textarea" or tag == "button" {
             k.form := f
+            if has_key(k.attrs, "form") {
+                append(elsewhere, [k, "#" + k.attrs["form"]])
+            } elif has_key(k, "owner") {
+                append(elsewhere, [k, "" + k.owner])
+            }
         } elif tag == "summary" {
             k.form := d
         }
-        index_forms(k, f, d)
+        index_forms(k, f, d, by, elsewhere)
     }
     return true
 }
@@ -711,18 +740,25 @@ proc show_document(bytes, charset, address, policy, says, boxes) {
     unstyled := true
     csp.begin(url.parse(address), boxes)
     csp.add(says, false)
-    alloc d := html.parse_page(html.to_utf8(bytes, charset), may_script())
+    alloc d := tree.begin(html.to_utf8(bytes, charset), may_script())
+    # with scripts the page is read as far as the first of them, and dom.omg
+    # goes on from there
+    loop not tree.is_done() {
+        alloc first := tree.go_on()
+        if first != false and dom.is_script(first) {
+            tree.hold(first)
+            break
+        }
+    }
+    if tree.is_done() {
+        tree.leave()
+    }
     doc := d
     css.by_old_rules(doc.quirks)
     root := false
     page_url := address
     page_policy := policy
-    base_url := url.without_frag(address)
-    for m in html.find_all(d, "meta", []) {
-        if has_key(m.attrs, "name") and has_key(m.attrs, "content") and u.lower(u.trim(m.attrs["name"])) == "referrer" {
-            page_policy := site.policy(m.attrs["content"], page_policy)
-        }
-    }
+    sent_policy := policy
     # others can write into the body, so only what is in the head counts
     for head in html.find_all(d, "head", [])[:1] {
         for m in head.kids {
@@ -739,15 +775,7 @@ proc show_document(bytes, charset, address, policy, says, boxes) {
     paint.set_focus(0)
     paint.forget_images()
     lay.forget_pictures()
-    for b in html.find_all(d, "base", []) {
-        if has_key(b.attrs, "href") {
-            alloc bu := url.resolve(base_url, b.attrs["href"])
-            if bu != "" and csp.may_have("base", url.parse(bu), b, false) {
-                base_url := bu
-            }
-            break
-        }
-    }
+    learn()
     title := ""
     for t in html.find_all(d, "title", []) {
         if has_key(t, "ns") {
@@ -763,8 +791,32 @@ proc show_document(bytes, charset, address, policy, says, boxes) {
             window_title(win, title)
         }
     }
-    index_forms(d, 0, 0)
+    number_forms()
     return true
+}
+
+alloc sent_policy := ""        # what the server said about what others are told of the page
+
+# What a page says about itself in <meta> and <base>: more of it may come
+# while it is read. The address that its addresses start from.
+proc learn() {
+    page_policy := sent_policy
+    for m in html.find_all(doc, "meta", []) {
+        if has_key(m.attrs, "name") and has_key(m.attrs, "content") and u.lower(u.trim(m.attrs["name"])) == "referrer" {
+            page_policy := site.policy(m.attrs["content"], page_policy)
+        }
+    }
+    base_url := url.without_frag(page_url)
+    for b in html.find_all(doc, "base", []) {
+        if has_key(b.attrs, "href") {
+            alloc bu := url.resolve(base_url, b.attrs["href"])
+            if bu != "" and csp.may_have("base", url.parse(bu), b, false) {
+                base_url := bu
+            }
+            break
+        }
+    }
+    return base_url
 }
 
 alloc sheet_count := 0
@@ -1393,9 +1445,9 @@ proc load(address, w, how, scroll_to) {
     alloc kind := "text/html"
     alloc charset := "utf-8"
     alloc final := address
-    alloc refreshes := 0
     alloc sent := none
     if w.page == false {
+        refreshes := 0
         uninvited := 0               # what the page before had is not held against this one
     }
     alloc failed := false
@@ -1501,25 +1553,7 @@ proc load(address, w, how, scroll_to) {
         page_from := from
         sent := back
         show_document(bytes, charset, final, policy, says, w.sandbox)
-        # a page that only says "go there"
-        alloc next := ""
-        if refreshes < 5 {
-            for m in html.find_all(doc, "meta", []) {
-                if has_key(m.attrs, "http-equiv") and u.lower(m.attrs["http-equiv"]) == "refresh" and has_key(m.attrs, "content") {
-                    alloc c := m.attrs["content"]
-                    alloc ui2 := u.find(u.lower(c), "url=")
-                    alloc wait := u.to_int(u.trim(u.split(c, ";")[0]), 99)
-                    if ui2 >= 0 and wait <= 3 {
-                        alloc target := u.trim(c[ui2 + 4:])
-                        if length(target) > 1 and (target[:1] == "'" or target[:1] == "\"") {
-                            target := target[1:length(target) - 1]
-                        }
-                        next := url.resolve(base_url, target)
-                    }
-                    break
-                }
-            }
-        }
+        alloc next := sent_on()
         if next == "" or next == final or refused(next, ask_for("page", false)) {
             break
         }
@@ -1562,6 +1596,31 @@ proc load(address, w, how, scroll_to) {
     return true
 }
 
+alloc refreshes := 0           # how often pages have sent the user on since the last thing they opened
+
+# Where a page leads that only says "go there"; "" when it does not.
+proc sent_on() {
+    if refreshes >= 5 {
+        return ""
+    }
+    for m in html.find_all(doc, "meta", []) {
+        if not has_key(m.attrs, "http-equiv") or u.lower(m.attrs["http-equiv"]) != "refresh" or not has_key(m.attrs, "content") {
+            continue
+        }
+        alloc c := m.attrs["content"]
+        alloc at2 := u.find(u.lower(c), "url=")
+        if at2 < 0 or u.to_int(u.trim(u.split(c, ";")[0]), 99) > 3 {
+            return ""
+        }
+        alloc target := u.trim(c[at2 + 4:])
+        if length(target) > 1 and (target[:1] == "'" or target[:1] == "\"") {
+            target := target[1:length(target) - 1]
+        }
+        return url.resolve(base_url, target)
+    }
+    return ""
+}
+
 # Run the scripts of the page on show, and fetch its pictures. That is given up
 # when the user or a script goes elsewhere. When nothing comes of that, as
 # when it is a file to be saved, this goes on where it was (`again`).
@@ -1574,6 +1633,20 @@ proc complete(again, scroll_to) {
         js_scripts()
     } elif may_script() and not halt and dom.wants_engine(doc) {
         js_boot(page_url)
+    }
+    if halt and pending == false {
+        # stopped by the user, perhaps before the page was read to its end
+        if js_on {
+            dom.read_out()
+        } elif not tree.is_done() {
+            loop not tree.is_done() {
+                tree.go_on()
+            }
+            tree.leave()
+            learn()
+        }
+        number_forms()
+        js_title()
     }
     reflow()
     if not again {
@@ -1605,6 +1678,13 @@ proc complete(again, scroll_to) {
         js_refresh()
         if pictures_due {
             load_pictures()
+        }
+        if not again and pending == false {
+            # what stands behind the first script was not there before
+            alloc next := sent_on()
+            if next != page_url and go(next, ask_for("page", false), 0, 0) {
+                refreshes += 1
+            }
         }
     }
     js_sx := sx
@@ -2248,7 +2328,11 @@ proc pair(name, value) {
 # Send a form; `by` is the button that was pressed, or a field.
 proc send_form(form, by) {
     alloc pair_list := []
-    for c in controls_of(form, []) {
+    number_forms()
+    for c in controls_of(doc, []) {
+        if c.form != form.uid {
+            continue
+        }
         if not has_key(c.attrs, "name") or has_key(c.attrs, "disabled") {
             continue
         }
@@ -3141,12 +3225,8 @@ proc press_on(node, x) {
         } elif t2 == "radio" {
             # the others of its group go out
             if has_key(node, "form") and has_key(node.attrs, "name") {
-                alloc scope := doc
-                if node.form != 0 {
-                    scope := forms["" + node.form]
-                }
-                for c in controls_of(scope, []) {
-                    if lay.input_type(c) == "radio" and has_key(c.attrs, "name") and c.attrs["name"] == node.attrs["name"] {
+                for c in controls_of(doc, []) {
+                    if has_key(c, "form") and c.form == node.form and lay.input_type(c) == "radio" and has_key(c.attrs, "name") and c.attrs["name"] == node.attrs["name"] {
                         c.checked := false
                     }
                 }
@@ -3624,15 +3704,13 @@ proc js_refresh() {
         if (styled == false or root == false) and doc != false {
             # a script asks before the page was ever laid out
             pictures_due := true
-            forms := {}
-            index_forms(doc, 0, 0)
+            number_forms()
             js_title()
             reflow()
             return true
         }
         if layout_stale {
-            forms := {}
-            index_forms(doc, 0, 0)
+            number_forms()
             js_title()
             style_fresh := true
             reflow()
@@ -3645,8 +3723,7 @@ proc js_refresh() {
     if d[1] and halt == false {
         load_styles()
     }
-    forms := {}
-    index_forms(doc, 0, 0)
+    number_forms()
     js_title()
     if d[1] == false {
         stale_styles := d[2]
@@ -3671,8 +3748,7 @@ proc js_restyle() {
         if d[1] and halt == false {
             load_styles()
         }
-        forms := {}
-        index_forms(doc, 0, 0)
+        number_forms()
         js_title()
         reflow()
         return true
@@ -3719,9 +3795,18 @@ proc js_settle() {
 proc js_boot(address) {
     set_status("Running the scripts of " + address)
     tick()
+    JS_HOST.learn := learn
+    JS_HOST.sheets := js_sheets
     dom.attach(doc, address, base_url, JS_HOST)
     js_on := true
     js_scripts()
+}
+
+# The page has been read to its end, and has more style sheets than before.
+proc js_sheets() {
+    if not halt {
+        load_styles()
+    }
 }
 
 # Those that have not run yet.
@@ -3737,8 +3822,7 @@ proc js_scripts() {
     if d[1] and not halt {
         load_styles()
     }
-    forms := {}
-    index_forms(doc, 0, 0)
+    number_forms()
     js_title()
     return true
 }
