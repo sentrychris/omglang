@@ -92,13 +92,15 @@ kernel() {
 # clang and not gcc: it makes jump tables of the emulators' long chains of `if`.
 # The linker leads the calls for files through omg_bare_first.h, which measures them
 # and sees to it that a save is on the card before it takes the old one's place.
-wraps=()
-for f in fopen fclose fflush fread fwrite fsync openat renameat fstatat; do wraps+=("-Wl,--wrap=$f"); done
+# This Cortex-A53 needs two repairs from the tools: 835769 and 843419.
+arm=(clang --target=aarch64-linux-gnu -O3 -w -mcpu=cortex-a53 -mfix-cortex-a53-835769 -fomit-frame-pointer -static
+    -DOMG_SDL2_HAL='"omg_bare_hal.h"' -I"$here/.." -Wl,--fix-cortex-a53-843419)
+for f in fopen fclose fflush fread fwrite fsync openat renameat fstatat; do arm+=("-Wl,--wrap=$f"); done
+libs=(-lm -lpthread -lutil)
 
 program() {
     "$omg" --emit-c "$here/../omgos_sp.omg" "$dir/omgos.c"
-    clang --target=aarch64-linux-gnu -O3 -w -mcpu=cortex-a53 -fomit-frame-pointer -static \
-        -DOMG_SDL2_HAL='"omg_bare_hal.h"' -I"$here/.." -o "$dir/omgos" "$dir/omgos.c" "${wraps[@]}" -lm -lpthread -lutil
+    "${arm[@]}" -o "$dir/omgos" "$dir/omgos.c" "${libs[@]}"
     "$omg" "$here/card.omg" system "$dir/omgos" "$dir/system"
     gzip -9nf "$dir/system"
 }
