@@ -1,4 +1,4 @@
-<!-- Translated from English page 654df2c0. -->
+<!-- Translated from English page cd50ace4. -->
 
 # Quando algo dá errado
 
@@ -34,6 +34,7 @@ A página “Rede” das configurações diz o que o computador sabe. No termina
 
 - `card none`: não há placa de rede, ou é uma que o OMG OS não conhece.
 - `link down`: olhe o cabo.
+- Wi-Fi: [omg-wifi](../commands/omg-wifi.md) diz como está e o que deu errado por último.
 - `state asking`: o roteador ainda não deu um endereço. Ele está ligado?
 - `state taken`: outro computador tem o endereço que foi digitado à mão.
 - Uma página não abre pelo nome, mas outras sim: o servidor está fora, não a sua rede.

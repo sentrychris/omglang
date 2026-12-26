@@ -1,4 +1,4 @@
-<!-- Translated from English page 785e1e64. -->
+<!-- Translated from English page 049a1ab5. -->
 
 # Ustawienia
 
@@ -12,7 +12,8 @@ Okno do ustawiania wyglądu pulpitu, jego języka, klawiatury, zegara, dźwięku
   logo
 - **Data i godzina**: 24 lub 12 godzin oraz twoje miejsce
 - **Dźwięk**: jak głośno, dla wszystkiego i dla każdego programu, który coś odtwarza
-- **Sieć**: jak komputer jest połączony; adres przychodzi z routera albo wpisujesz go
+- **Sieć**: jak komputer jest połączony i sieci bezprzewodowe; adres przychodzi z routera albo
+  wpisujesz go
 - **Osoby**: twoje imię i hasło oraz kto jeszcze używa komputera
 - **Zaszyfrowany dysk**: hasła, które otwierają dysk przy uruchamianiu komputera, i klucz
   odzyskiwania. Tylko tam, gdzie pliki są zaszyfrowane

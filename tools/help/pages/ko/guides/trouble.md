@@ -1,4 +1,4 @@
-<!-- Translated from English page 654df2c0. -->
+<!-- Translated from English page cd50ace4. -->
 
 # 무언가 잘못되었을 때
 
@@ -30,6 +30,7 @@
 
 - `card none`: 네트워크 카드가 없거나, OMG OS가 모르는 것입니다.
 - `link down`: 케이블을 살펴보세요.
+- Wi-Fi: [omg-wifi](../commands/omg-wifi.md)가 지금 상태와 마지막에 무엇이 잘못되었는지 알려 줍니다.
 - `state asking`: 공유기가 아직 주소를 주지 않았습니다. 켜져 있나요?
 - `state taken`: 손으로 입력한 주소를 다른 컴퓨터가 가지고 있습니다.
 - 어떤 페이지는 이름으로 열리지 않지만 다른 것은 열립니다: 내 네트워크가 아니라 그 서버의 문제입니다.

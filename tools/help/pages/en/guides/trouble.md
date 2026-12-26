@@ -33,6 +33,7 @@ The page "Network" of the settings says what the computer knows. In the terminal
 
 - `card none`: there is no card, or one that OMG OS does not know.
 - `link down`: look at the cable.
+- Wi-Fi: [omg-wifi](../commands/omg-wifi.md) says how it is, and what went wrong last.
 - `state asking`: the router has not given out an address yet. Is it on?
 - `state taken`: another computer has the address that was typed in by hand.
 - A page by its name does not open, but others do: the server is away, not your

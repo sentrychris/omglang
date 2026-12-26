@@ -1,4 +1,4 @@
-<!-- Translated from English page 654df2c0. -->
+<!-- Translated from English page cd50ace4. -->
 
 # 出問題時
 
@@ -28,6 +28,7 @@
 
 - `card none`: 沒有網路卡，或者是 OMG OS 不認識的網路卡。
 - `link down`: 請檢查網路線。
+- Wi-Fi：[omg-wifi](../commands/omg-wifi.md) 會說明目前狀態，以及上次出了什麼問題。
 - `state asking`: 路由器還沒有分配位址。它開著嗎？
 - `state taken`: 手動輸入的位址已被另一台電腦使用。
 - 某個網頁用名稱打不開，但其他網頁可以: 問題在伺服器，而不是您的網路。

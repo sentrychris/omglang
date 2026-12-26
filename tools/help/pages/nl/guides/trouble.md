@@ -1,4 +1,4 @@
-<!-- Translated from English page 654df2c0. -->
+<!-- Translated from English page cd50ace4. -->
 
 # Als er iets misgaat
 
@@ -33,6 +33,8 @@ De pagina ‘Netwerk’ van de instellingen zegt wat de computer weet. In de ter
 
 - `card none`: er is geen netwerkkaart, of een die OMG OS niet kent.
 - `link down`: kijk naar de kabel.
+- Wifi: [omg-wifi](../commands/omg-wifi.md) zegt hoe het ermee staat en wat er het laatst
+  misging.
 - `state asking`: de router heeft nog geen adres gegeven. Staat hij aan?
 - `state taken`: een andere computer heeft het adres dat met de hand is ingetypt.
 - Een pagina gaat met haar naam niet open, maar andere wel: de server is weg, niet uw netwerk.
