@@ -1,0 +1,478 @@
+;;;omg
+
+# tools/print/usb/lane.omg: one interface of a printer on USB
+#
+# A printer has two or three of them, and each is like a connection that nobody can hang up:
+# one question after the other goes over it, and the answers come back. When somebody stops in
+# the middle, the printer goes on waiting for the rest, or its answer is still on the way.
+# Nobody else may be asked for or get that, so before the lane can be used again it is made
+# sure that it is clean: the printer is told to forget what there was (SOFT_RESET), and then
+# has to answer a question that is known here by its number.
+#
+# Nothing here waits. `due()` says when `tick()` wants to be called.
+#
+#     lane.begin(question, sink)        # its first bytes; only when lane.free()
+#     lane.give(bytes)                  # more of it, when lane.has_room()
+#     lane.whole()                      # that was all
+#     lane.leave()                      # whoever has asked is not there any more
+#
+# and the sink has starts(h, body), more(bytes) and over(): the answer was whole; broken(why):
+# there is none, or not all of it.
+
+import "../lib/ipp.omg" as ipp
+import "../../usb/lib/link.omg" as link
+import "http.omg" as http
+import "std/bytes" as bytes
+import "std/str" as str
+
+# What it is doing
+alloc NEW := 0                          # nobody has used it
+alloc OPENING := 1
+alloc TRYING := 2                       # it has to answer our own question
+alloc FREE := 3
+alloc BUSY := 4
+alloc LEFT := 5                         # who has asked is gone, but the answer still comes
+alloc CLEANING := 6
+alloc STUCK := 7                        # it does not answer, not even after that
+
+# Packets that are being waited for. Each request is for one packet: then nothing depends on
+# whether the printer marks the end of an answer whose last packet is full, and many do not.
+alloc TAKES := 6
+alloc PIECE := 65536                    # so much goes out at once,
+alloc PIECES := 2                       # and so many of these before the first is through.
+                                        # talk.omg looks after 32 at once, of all lanes
+
+alloc MANY := 32                        # empty packets one after the other
+
+# The number of our last question, and how many ms the printer has for the answer. All other
+# times are so many tenths of that, so that tests need not wait for them.
+alloc st := {number: 0x4F4D4700, patience: 10_000}
+proc times(tenths) { return st.patience * tenths // 10 }
+
+alloc LAST_WORDS := 60                  # for an answer that nobody waits for any more
+alloc REST := 5                         # for a printer that said no and does not take the rest
+alloc PAUSES := [2, 5, 15, 30]          # before one that is stuck is tried again
+alloc QUIET := 2                        # an answer of unknown length is over when nothing comes
+
+class Lane {
+    # `i` is the interface as devices.omg says it. `on` has changed(lane), called when it can
+    # be used, or cannot any more, and learned(attributes): what the printer has said of itself.
+    proc init(d, i, on) {
+        self.d := d
+        self.number := i.number
+        self.setting := i.setting
+        self.several := i.several       # it has more than one setting
+        self.to := i.to
+        self.from := i.from
+        self.packet := i.packet
+        self.on := on
+        self.state := NEW
+        self.until := none              # when it takes too long
+        self.takes := 0                 # packets that are being waited for
+        self.empty := 0                 # empty ones in a row
+        self.sends := []                # numbers of the pieces that are on their way
+        self.queue := []                # those that still have to go
+        self.sink := none
+        self.sent_all := false
+        self.answered := false
+        self.fine := false              # and the answer was not that something is wrong
+        self.ipp := false               # it speaks of printing
+        self.failures := 0              # to answer our own question,
+        self.refused := false           # it does not know SOFT_RESET
+        self.stops := 0                 # and how often it was stuck because of that
+        self.halted := false
+        self.b := http.NOTHING          # of an answer, before its first lines are whole
+        self.body := none
+        self.mine := none               # our own question: {number, heard, all}
+        self.heard_at := 0
+        self.held := false
+        self.again_at := none           # when to ask once more after many empty packets
+        self.is_open := false
+    }
+
+    proc free() { return self.state == FREE }
+    # Will it be free some time?
+    proc hopeful() { return self.state != STUCK and self.state != NEW }
+
+    # --- the way to a lane that can be used ---
+
+    proc open() {
+        self._go(OPENING, st.patience)
+        return self.d.claim(self.number, proc(code, b) {
+            if code < 0 { return self._stuck() }
+            # also for the setting 0, because nobody knows which one somebody else has left
+            if not self.several { return self._opened() }
+            self.d.setting(self.number, self.setting, proc(code, b) { return code < 0 ? self._stuck() : self._opened() })
+        })
+    }
+    proc _opened() {
+        self.is_open := true
+        return self._try()
+    }
+
+    # Ask it once more, when it is free.
+    proc ask() { return self.state == FREE ? self._try() : none }
+
+    # Ask something of which the answer is known by its number.
+    proc _try() {
+        self._go(TRYING, st.patience)
+        st.number += 1
+        self.mine := {number: st.number, heard: false}
+        self._reading()
+        self.sent_all := false
+        alloc about := [["attributes-charset", ipp.CHARSET, ["utf-8"]], ["attributes-natural-language", ipp.LANGUAGE, ["en"]],
+            ["printer-uri", ipp.ADDRESS, ["ipp://localhost/ipp/print"]]]
+        alloc wanted := self.on.wanted()
+        if wanted != none { append(about, ["requested-attributes", ipp.WORD, wanted]) }
+        alloc q := ipp.packed(ipp.PRINTER_ATTRIBUTES, st.number, [[ipp.ABOUT, about]])
+        alloc h := http.head(to_bytes("POST /ipp/print HTTP/1.1\r\nContent-Type: application/ipp\r\nAccept: application/ipp\r\nUser-Agent: OMG-print/1.0 IPP/2.0\r\n\r\n"))
+        self._send(question(h, length(q), self.packet) + q)
+        self.sent_all := true
+        return self._listen()
+    }
+    proc _tried() {
+        # what came is ours when it has our number
+        alloc m := self.mine
+        alloc has := none
+        try {
+            alloc r := ipp.read(bytes.concat(self.body.keep))
+            m.heard := r.number == m.number
+            has := ipp.group(r, ipp.PRINTER)
+        } except e {
+            # A printer that does not say much. When nothing else comes, it is good enough that
+            # it answers at all.
+            alloc soon := clock_ms() + times(QUIET)
+            if soon < self.until { self.until := soon }
+            has := none
+        }
+        if has == none or not m.heard {
+            # or this was for somebody else, from before
+            return self._reading()
+        }
+        self.failures := 0
+        self.stops := 0
+        self._idle()
+        self.on.learned(has)
+        return self.on.changed(self)
+    }
+
+    proc _idle() {
+        self.state := FREE
+        self.until := none
+        self.held := false
+        self.sink := none
+        self.mine := none
+        self.body := none
+        self.b := http.NOTHING
+        self.answered := false
+        return none
+    }
+    proc _go(state, ms) {
+        self.state := state
+        self.until := clock_ms() + ms
+        return none
+    }
+
+    # Make the printer forget what there was. What is on its way to it comes back first.
+    proc _clean() {
+        self.sink := none
+        self.mine := none
+        self.body := none
+        self.queue := []
+        self.held := false
+        self._go(CLEANING, st.patience)
+        for n in self.sends { self.d.call_off(n) }
+        return self._cleaned()
+    }
+    proc _cleaned() {
+        if self.state != CLEANING or length(self.sends) > 0 { return none }
+        self.until := clock_ms() + st.patience
+        # to the interface, SOFT_RESET
+        return self.d.control(0x21, 2, 0, self.number, 0, none, proc(code, b) {
+            if self.state != CLEANING { return none }
+            self.refused := code < 0
+            if not self.halted { return self._try() }
+            self.halted := false
+            self.d.go_on(self.to, proc(code, b) { return none })
+            self.d.go_on(self.from, proc(code, b) { return self.state == CLEANING ? self._try() : none })
+        })
+    }
+
+    proc _stuck() {
+        self.sink := none
+        self.mine := none
+        self.body := none
+        self._go(STUCK, times(PAUSES[self.stops]))
+        if self.stops + 1 < length(PAUSES) { self.stops += 1 }
+        return self.on.changed(self)
+    }
+
+    # --- a question of somebody ---
+
+    proc begin(b, sink) {
+        self.state := BUSY
+        self.until := none
+        self.sink := sink
+        self.sent_all := false
+        self._reading()
+        self._send(b)
+        return self._listen()
+    }
+    proc has_room() { return length(self.queue) == 0 and length(self.sends) < PIECES }
+    proc give(b) { return self._send(b) }
+    proc whole() {
+        self.sent_all := true
+        return self._through()
+    }
+    # Whoever has asked does not want the answer any more.
+    proc leave() {
+        if self.state != BUSY { return none }
+        self.sink := none
+        # With all of the question the printer knows what to do, and so do we.
+        if not self.sent_all { return self._clean() }
+        # If it said that it prints this, it may take its time with what it does not have yet.
+        self._go(LEFT, times(LAST_WORDS))
+        if self.answered and self.fine { self.until := none }
+        return none
+    }
+    # The reader of the answer is slow: with `yes` nothing more is wanted for now.
+    proc hold(yes) {
+        if self.held == yes { return none }
+        self.held := yes
+        if yes { return none }
+        # nothing could come meanwhile
+        self.heard_at := clock_ms()
+        return self._listen()
+    }
+
+    proc _send(b) {
+        alloc at := 0
+        loop at < length(b) {
+            append(self.queue, at == 0 and length(b) <= PIECE ? b : b[at:at + PIECE])
+            at += PIECE
+        }
+        return self._push()
+    }
+    proc _push() {
+        loop length(self.queue) > 0 and length(self.sends) < PIECES and not self.d.over {
+            alloc number := {n: 0}
+            number.n := self.d.send(self.to, list_pop(self.queue, 0), proc(code, x) {
+                self.sends := [s for s in self.sends if s != number.n]
+                if code == link.STOPPED { self.halted := true }
+                if self.state == CLEANING { return self._cleaned() }
+                if not (self.state in [BUSY, LEFT, TRYING]) { return none }
+                if code < 0 { return code == link.GONE ? none : self._broken("the printer does not take it") }
+                self._push()
+                if self.state == TRYING { return none }
+                if self.answered and not self.fine { self.until := clock_ms() + times(REST) }
+                return self._through()
+            })
+            append(self.sends, number.n)
+        }
+        return none
+    }
+
+    # --- what comes back ---
+
+    proc _listen() {
+        loop self.takes < TAKES and not self.held and not self.d.over and self.empty < MANY {
+            self.takes += 1
+            self.d.take(self.from, self.packet, proc(code, b) {
+                self.takes -= 1
+                return self._came(code, b)
+            })
+        }
+        return none
+    }
+    proc _came(code, b) {
+        if code < 0 {
+            if code == link.STOPPED { self.halted := true }
+            if code != link.GONE and self.state in [BUSY, LEFT, TRYING] { return self._broken("the printer has stopped in the middle") }
+            return none
+        }
+        if length(b) == 0 {
+            # Some send any number of these. Then it gets slower until there is something.
+            self.empty += 1
+            if self.empty >= MANY { self.again_at := clock_ms() + 50 }
+        } else {
+            self.empty := 0
+            self._hear(b)
+        }
+        # Nobody wants anything from a lane that is free, but what is said then must not be
+        # taken for the next answer.
+        return self._listen()
+    }
+
+    # The next thing that comes is the beginning of an answer.
+    proc _reading() {
+        self.b := http.NOTHING
+        self.body := none
+        self.answered := false
+        return none
+    }
+    proc _hear(b) {
+        self.heard_at := clock_ms()
+        if not (self.state in [BUSY, LEFT, TRYING]) or self.answered { return none }
+        try {
+            alloc at := 0
+            loop at < length(b) and not self.answered and self.state in [BUSY, LEFT, TRYING] {
+                if self.body == none {
+                    self.b := self.b + b[at:]
+                    at := length(b)
+                    self._skip()
+                    alloc h := http.head(self.b)
+                    if h == none { return none }
+                    alloc rest := self.b[h.size:]
+                    self.b := http.NOTHING
+                    alloc code := status(h.first)
+                    # "Go on" and the like are between us and the printer.
+                    if code >= 200 {
+                        self.fine := code < 300
+                        self.ipp := length([t for t in http.said(h, "content-type") if str.starts_with(str.to_lower(t), "application/ipp")]) > 0
+                        self.body := http.Body(h, true)
+                        if code == 204 or code == 304 or (self.sink != none and self.sink.bare) { self.body.over := true }
+                        if self.mine != none {
+                            self.mine.heard := true
+                            self.body.keep := []
+                        }
+                        if self.sink != none { self.sink.starts(h, self.body) }
+                    }
+                    b := rest
+                    at := 0
+                    if self.body != none and self.body.over {
+                        self._end()
+                        # What is still in this packet answers nothing. Only if this was the
+                        # answer to somebody else, ours is behind it.
+                        if self.state != TRYING { return none }
+                    }
+                    continue
+                }
+                alloc n := self.body.take(b, at)
+                if n > 0 {
+                    alloc part := n == length(b) ? b : b[at:at + n]
+                    if self.sink != none { self.sink.more(part) }
+                }
+                at += n
+                if self.body.over {
+                    self._end()
+                    if self.state != TRYING { return none }
+                } elif n == 0 { return none }
+            }
+        } except e {
+            return self._broken(f"the printer's answer makes no sense: {e}")
+        }
+        return none
+    }
+    # What is in front of an answer is of no use.
+    proc _skip() {
+        for i, c in self.b {
+            if c != 72 { continue }             # "H"
+            alloc here := self.b[i:i + 7]
+            if here == to_bytes("HTTP/1.")[:length(here)] {
+                if i > 0 { self.b := self.b[i:] }
+                return none
+            }
+        }
+        self.b := http.NOTHING
+        return none
+    }
+    proc _end() {
+        if self.state == TRYING { return self._tried() }
+        # A printer that does not want something says so in the language of printers, where the
+        # third byte is the first one of a number: 4 or 5 is a mistake.
+        if self.ipp and length(self.body.first) == 4 and self.body.first[2] >= 4 { self.fine := false }
+        self.answered := true
+        if self.sink != none { self.sink.over() }
+        # It can have said what it wanted to say before it had everything: that it does not want
+        # this, and then it may not take the rest, or that it prints it, and then it may run
+        # out of paper in the middle.
+        self.until := self.fine ? none : clock_ms() + times(REST)
+        return self._through()
+    }
+    # Has everybody said everything?
+    proc _through() {
+        if not (self.state in [BUSY, LEFT] and self.answered and self.sent_all) or length(self.sends) + length(self.queue) > 0 { return none }
+        self._idle()
+        return self.on.changed(self)
+    }
+    proc _broken(why) {
+        alloc sink := self.sink
+        alloc trying := self.state == TRYING
+        self.sink := none
+        if sink != none { sink.broken(why) }
+        if trying { return self._again() }
+        return self._clean()
+    }
+    # Our own question was not answered.
+    proc _again() {
+        self.failures += 1
+        # A second time is of use when it could be late. One that does not know how to forget
+        # something still waits for it.
+        return self.failures % 2 == 1 and not self.refused ? self._clean() : self._stuck()
+    }
+
+    # --- time ---
+
+    # Nothing says how long the answer is.
+    proc _ends_with_silence() { return self.body != none and self.body.kind == http.UNKNOWN and not self.answered and not self.held }
+
+    # The next moment at which tick() has something to do, or none.
+    proc due() {
+        alloc at := self.until
+        if self._ends_with_silence() {
+            alloc end := self.heard_at + times(QUIET)
+            if at == none or end < at { at := end }
+        }
+        if self.again_at != none and (at == none or self.again_at < at) { at := self.again_at }
+        return at
+    }
+    proc tick() {
+        alloc now := clock_ms()
+        if self.again_at != none and now >= self.again_at {
+            self.again_at := none
+            self.empty := MANY - 1
+            self._listen()
+        }
+        if self._ends_with_silence() and now >= self.heard_at + times(QUIET) {
+            self.body.over := true
+            return self._end()
+        }
+        if self.until == none or now < self.until { return none }
+        if self.state == TRYING {
+            if self.mine.heard {
+                # It answers, only not what it was asked.
+                self.failures := 0
+                self.stops := 0
+                self._idle()
+                self.on.learned(none)
+                return self.on.changed(self)
+            }
+            return self._again()
+        }
+        if self.state == BUSY or self.state == LEFT { return self._broken("the printer does not answer") }
+        # What was called off does not come back, or the printer does not even refuse.
+        if self.state == CLEANING or self.state == OPENING { return self._stuck() }
+        if self.state == STUCK { return self.is_open ? self._clean() : self.open() }
+        return none
+    }
+}
+
+# The first lines of a question for a printer on a cable. It is called "localhost" there, as
+# the standard wants it. With `size`, what follows, no packet at the end is full: some printers
+# wait for more after a full one.
+proc question(h, size, packet) {
+    alloc more := ["Host: localhost"]
+    if size != none {
+        append(more, f"Content-Length: {size}")
+        h := {first: h.first, headers: [x for x in h.headers if str.to_lower(x[0]) != "content-length"], size: 0}
+    }
+    alloc b := to_bytes(http.written(h, h.first, more))
+    if size != none and (length(b) + size) % packet == 0 { b := to_bytes(http.written(h, h.first, more + ["X-Full: no"])) }
+    return b
+}
+
+proc status(line) {
+    alloc words := str.split(line, " ")
+    if length(words) < 2 or not http.digits(words[1]) or length(words[1]) != 3 { raise("it does not begin like one") }
+    return int(words[1])
+}

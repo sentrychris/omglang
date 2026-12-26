@@ -622,6 +622,9 @@ Printing ([`tools/print/`](../../tools/print/README.md)):
   (`cancel`) and knock at its door.
 - A window never asks a printer itself: `task.omg` does it in a second process,
   because one that is switched off takes seconds to say nothing.
+- On USB (`usb/`) nothing may wait: `lane.omg` is one state after the other, driven by
+  what comes back from `tools/usb/lib/link.omg`. Whoever takes a lane from somebody has to
+  leave it clean (`_clean`), or the next program gets an answer that is not its own.
 - A new reason why something does not go on is a constant in a list with
   `# say these`, so that the windows can say it in every language. The commands
   are in English.

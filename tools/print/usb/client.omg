@@ -1,0 +1,262 @@
+;;;omg
+
+# tools/print/usb/client.omg: a program that asks a printer on USB something
+#
+# Its questions come over a socket, one after the other. Each one is given to a lane (lane.omg)
+# with the first lines written anew, and so is the answer on the way back. Nothing is kept
+# longer than it takes, so a document can have any size.
+
+import "http.omg" as http
+import "lane.omg" as lane
+import "std/str" as str
+
+# What it is doing
+alloc ASKING := 1                       # the first lines are not whole
+alloc WAITING := 2                      # for a lane
+alloc GIVEN := 3                        # to a lane
+alloc ENDING := 4                       # only what is in `out` still has to go
+
+alloc PIECE := 65536
+alloc MOST_OUT := 4 * PIECE             # of an answer that nobody reads
+alloc MOST_READ := 8 * PIECE            # of a question that has no lane yet
+alloc MOST_AHEAD := 256 * PIECE         # of a document while the printer takes nothing
+alloc BIG := 65536                      # a question with more behind it is a document
+
+# How long it may be, for lane.times():
+alloc SILENT := 60                      # without a question,
+alloc REST := 5                         # without the rest of one that the printer does not want,
+alloc STOPPED := 600                    # in the middle of one,
+alloc DEAF := 600                       # without reading the answer,
+alloc OUT_OF_PAPER := 10                # with a printer that takes nothing, until we look on,
+alloc CROWDED := 120                    # and without a lane
+
+class Client {
+    # `on` has changed(): it wants a lane.
+    proc init(h, on) {
+        self.h := h
+        self.on := on
+        self.state := ASKING
+        self.b := http.NOTHING          # what was read and not used
+        self.ahead := []                # and what comes after that, while there is no paper
+        self.ahead_n := 0
+        self.looks_on := false
+        self.head := none               # of the question
+        self.body := none
+        self.big := false               # it is a document
+        self.bare := false              # it only wants the first lines of the answer
+        self.lane := none
+        self.out := []                  # for the program, and how much of the first one went
+        self.sent := 0
+        self.size := 0
+        self.begun := false             # the first lines of the answer are on their way
+        self.answered := false          # and all of it was there
+        self.last := false              # nothing is asked after this
+        self.at := clock_ms()           # when something has happened
+        self.closed := false
+    }
+
+    # --- the question ---
+
+    proc wants_to_read() {
+        if self.closed or self.state == ENDING { return false }
+        # That somebody has cancelled it can only be seen behind the rest of the document.
+        if self.state == GIVEN and not self.body.over { return self.lane.has_room() or self.looks_on and self.ahead_n < MOST_AHEAD }
+        # To see that it hangs up, but not to collect what it says too early.
+        return length(self.b) < PIECE
+    }
+    proc read() {
+        alloc b := none
+        try { b := tcp_read(self.h, PIECE) } except e { b := http.NOTHING }
+        if b == false { return none }
+        if length(b) == 0 { return self.close() }
+        self.at := clock_ms()
+        if self.state == GIVEN and not self.body.over and (length(self.ahead) > 0 or not self.lane.has_room()) {
+            append(self.ahead, b)
+            self.ahead_n += length(b)
+            return none
+        }
+        self.b := length(self.b) == 0 ? b : self.b + b
+        return self.go_on()
+    }
+    # What was read ahead goes on as soon as the printer takes something again.
+    proc feed() {
+        loop self.state == GIVEN and not self.closed and length(self.ahead) > 0 and (self.body.over or self.lane.has_room()) {
+            alloc b := list_pop(self.ahead, 0)
+            self.ahead_n -= length(b)
+            self.b := self.b + b
+            self.looks_on := false
+            self.at := clock_ms()
+            self.pass()
+        }
+        return none
+    }
+    proc is_held_up() { return self.state == GIVEN and not self.body.over and not self.lane.has_room() }
+    # Before its question goes to a printer: does it still want to know? When there is much to
+    # read its end is behind that. A printer takes long to forget half a question.
+    proc still_there() {
+        try {
+            loop length(self.b) < MOST_READ {
+                alloc b := tcp_read(self.h, PIECE)
+                if b == false { return true }
+                if length(b) == 0 {
+                    self.close()
+                    return false
+                }
+                self.b := self.b + b
+            }
+        } except e {
+            self.close()
+            return false
+        }
+        return true
+    }
+    proc go_on() {
+        if self.state == GIVEN { return self.pass() }
+        if self.state != ASKING { return none }
+        try {
+            alloc h := http.head(self.b)
+            if h == none { return none }
+            alloc words := str.split(h.first, " ")
+            if length(words) != 3 or not str.starts_with(words[2], "HTTP/") { return self.refuse(400, "Bad Request", "this is no question in HTTP") }
+            if words[2] != "HTTP/1.1" { return self.refuse(505, "HTTP Version Not Supported", "only HTTP/1.1") }
+            if words[0] == "CONNECT" { return self.refuse(405, "Method Not Allowed", "there is nothing behind a printer") }
+            self.head := h
+            self.body := http.Body(h, false)
+            self.b := self.b[h.size:]
+            # A document takes long, and others want to ask meanwhile how the printer is doing.
+            self.big := self.body.kind == http.CHUNKS or self.body.left > BIG
+            self.bare := words[0] == "HEAD"
+            self.last := "close" in [str.to_lower(w) for w in http.said(h, "connection")]
+            if length(http.said(h, "expect")) > 0 { self.say(to_bytes("HTTP/1.1 100 Continue\r\n\r\n")) }
+        } except e { return self.refuse(400, "Bad Request", f"this makes no sense: {e}") }
+        self.state := WAITING
+        self.at := clock_ms()
+        return self.on.changed()
+    }
+    proc take(l) {
+        alloc first := lane.question(self.head, self.body.kind == http.CHUNKS ? none : self.body.left, l.packet)
+        alloc n := self.mine()
+        if n < 0 { return self.refuse(400, "Bad Request", "the document makes no sense") }
+        self.state := GIVEN
+        self.lane := l
+        self.begun := false
+        self.at := clock_ms()
+        l.begin(n > 0 ? first + self.b[:n] : first, self)
+        self.b := self.b[n:]
+        return self.body.over ? l.whole() : none
+    }
+    # How many of the bytes that are here belong to this question, or -1 when they make no sense.
+    proc mine() {
+        try { return self.body.take(self.b, 0) } except e {
+            self.last := true
+            return -1
+        }
+    }
+    proc pass() {
+        if self.body.over or length(self.b) == 0 { return none }
+        alloc n := self.mine()
+        if n < 0 { return self.close() }
+        self.lane.give(n == length(self.b) ? self.b : self.b[:n])
+        self.b := self.b[n:]
+        return self.body.over ? self.lane.whole() : none
+    }
+
+    # --- the answer, from the lane ---
+
+    proc starts(h, body) {
+        self.begun := true
+        # Without a length only the end of the connection says that this was all.
+        if body.kind == http.UNKNOWN and not body.over { self.last := true }
+        return self.say(to_bytes(http.written(h, h.first, [f"Connection: {self.last ? "close" : "keep-alive"}"])))
+    }
+    proc more(b) { return self.say(b) }
+    # The answer is whole.
+    proc over() {
+        self.answered := true
+        return none
+    }
+    proc broken(why) {
+        self.lane := none
+        if self.answered or self.begun { return self.end() }
+        return self.refuse(502, "Bad Gateway", why)
+    }
+    # The lane is free again.
+    proc done() {
+        self.lane := none
+        self.answered := false
+        if self.last { return self.end() }
+        self.state := ASKING
+        self.at := clock_ms()
+        return self.go_on()
+    }
+
+    proc refuse(code, words, text) {
+        self.say(http.answer(code, words, text))
+        return self.end()
+    }
+    proc end() {
+        self.state := ENDING
+        self.at := clock_ms()
+        return none
+    }
+
+    # --- to the program ---
+
+    proc say(b) {
+        if self.closed or length(b) == 0 { return none }
+        append(self.out, b)
+        self.size += length(b)
+        if self.lane != none and self.size > MOST_OUT { self.lane.hold(true) }
+        return none
+    }
+    proc write() {
+        loop length(self.out) > 0 {
+            alloc n := 0
+            try { n := tcp_write(self.h, self.out[0], self.sent) } except e { return self.close() }
+            if n == 0 { return none }
+            self.at := clock_ms()
+            self.sent += n
+            self.size -= n
+            if self.sent == length(self.out[0]) {
+                list_pop(self.out, 0)
+                self.sent := 0
+            }
+        }
+        if self.lane != none { self.lane.hold(false) }
+        return none
+    }
+
+    # --- the end ---
+
+    proc due() {
+        if self.is_held_up() and not self.looks_on { return self.at + lane.times(OUT_OF_PAPER) }
+        return self.at + lane.times(self.state == ASKING ? SILENT : self.state == WAITING ? CROWDED : length(self.out) > 0 ? DEAF :
+            self.answered and not self.lane.fine ? REST : STOPPED)
+    }
+    proc tick() {
+        if self.state == ENDING and length(self.out) == 0 { return self.close() }
+        self.feed()
+        if clock_ms() < self.due() { return none }
+        if self.state == WAITING { return self.refuse(503, "Service Unavailable", "the printer does not answer") }
+        # Whoever waits for an answer has said everything and may wait as long as it likes, and
+        # so may one whose printer takes nothing now: it can be out of paper.
+        if self.is_held_up() { self.looks_on := true }
+        if self.state == GIVEN and (self.body.over or not self.lane.has_room()) and length(self.out) == 0 {
+            self.at := clock_ms()
+            return none
+        }
+        return self.close()
+    }
+    proc close() {
+        if self.closed { return none }
+        self.closed := true
+        tcp_close(self.h)
+        if self.lane != none {
+            alloc l := self.lane
+            self.lane := none
+            l.hold(false)
+            l.leave()
+        }
+        return none
+    }
+}

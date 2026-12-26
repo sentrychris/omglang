@@ -1,0 +1,478 @@
+;;;omg
+# The service for printers on USB (tools/print/usb) with a cable that is only a class here, so
+# that the printer can stop, refuse and be slow at the right moment. Each line is a check.
+#
+#     cable_test DIR
+#
+# All times of the service are parts of lane.st.patience, which is short here.
+
+import "../../tools/print/lib/ipp.omg" as ipp
+import "../../tools/print/lib/known.omg" as known
+import "../../tools/print/usb/lane.omg" as lane
+import "../../tools/print/usb/service.omg" as service
+import "../../tools/usb/lib/link.omg" as link
+import "std/bytes" as bytes
+import "std/str" as str
+
+alloc DIR := args[1]
+
+proc check(what, ok, seen) { emit f"{what}{ok ? "" : f": FAILED, {seen}"}" }
+proc same(what, wanted, seen) { return check(what, wanted == seen, f"{seen} and not {wanted}") }
+
+# --- the cable, in place of link.Link ---------------------------------------------------------
+
+class Cable {
+    proc init(answers) {
+        self.answers := answers         # answers(number, head, body): what the printer says, or none
+        self.over := false
+        self.n := 0
+        self.takes := {}                # by endpoint: who waits for a packet
+        self.sends := []                # [number, endpoint, bytes, then]: on the way to it
+        self.soon := []                 # what to call in the next turn
+        self.open := true               # without paper it only takes what is short
+        self.heard := {}                # by endpoint: what is not answered yet
+        self.all := to_bytes([])        # all documents
+        self.resets := 0
+        self.asked := []                # what it was asked by the service itself
+        self.most := 0                  # records at the same time
+        self.breaks := proc() { return false }          # whether what it says ends here
+    }
+    proc wants() { return [[], [], -1] }
+    proc later(then, code, b) { append(self.soon, proc() { return then(code, b) }) }
+    proc claim(number, then) { return self.later(then, 0, none) }
+    proc setting(number, which, then) { return self.later(then, 0, none) }
+    proc go_on(endpoint, then) { return self.later(then, 0, none) }
+    proc reset(then) { return self.later(then, 0, none) }
+    proc end() { self.over := true }
+    proc control(kind, request, value, index, n, b, then) {
+        self.resets += 1
+        self.heard[f"{index + 1}"] := to_bytes([])
+        return self.later(then, 0, none)
+    }
+    proc send(endpoint, b, then) {
+        self.n += 1
+        append(self.sends, [self.n, endpoint, b, then])
+        self.count()
+        return self.n
+    }
+    proc take(endpoint, n, then) {
+        alloc key := f"{endpoint - 128}"
+        if not has_key(self.takes, key) { self.takes[key] := [] }
+        append(self.takes[key], then)
+        return self.count()
+    }
+    proc count() {
+        alloc n := length(self.sends)
+        for key in dict_keys(self.takes) { n += length(self.takes[key]) }
+        if n > self.most { self.most := n }
+        return none
+    }
+    proc call_off(number) {
+        for s in self.sends { if s[0] == number { self.later(s[3], link.OFF, none) } }
+        self.sends := [s for s in self.sends if s[0] != number]
+        return none
+    }
+
+    proc turn() {
+        alloc now := self.soon
+        self.soon := []
+        for call in now { call() }
+        alloc sends := self.sends
+        self.sends := []
+        alloc full := []
+        for s in sends {
+            alloc key := f"{s[1]}"
+            if key in full or not self.open and length(s[2]) > 4096 {
+                append(full, key)
+                append(self.sends, s)
+                continue
+            }
+            self.heard[key] := (has_key(self.heard, key) ? self.heard[key] : to_bytes([])) + s[2]
+            s[3](length(s[2]), none)
+        }
+        for key in dict_keys(self.heard) { self.hear(key) }
+        return none
+    }
+    proc hear(key) {
+        alloc b := self.heard[key]
+        alloc end := str_find(bytes_to_string(b[:length(b) < 2000 ? length(b) : 2000]), "\r\n\r\n")
+        if end < 0 { return none }
+        alloc head := bytes_to_string(b[:end])
+        alloc size := 0
+        for line in str.split(head, "\r\n") { if str.starts_with(line, "Content-Length: ") { size := int(line[16:]) } }
+        alloc whole := length(b) >= end + 4 + size
+        alloc says := self.answers(self, head, b[end + 4:], whole)
+        if whole { self.heard[key] := b[end + 4 + size:] }
+        return says == none ? none : self.say(key, says)
+    }
+    proc say(key, b) {
+        loop length(b) > 0 {
+            if self.breaks() { return self.fail(key) }
+            if length(self.takes[key]) == 0 {
+                # nobody listens now: the rest comes when somebody does
+                append(self.soon, proc() { return self.say(key, b) })
+                return none
+            }
+            alloc part := b[:512]
+            b := b[length(part):]
+            list_pop(self.takes[key], 0)(length(part), part)
+        }
+        return none
+    }
+    # Everything that waits for a packet hears that this went wrong.
+    proc fail(key) {
+        alloc all := self.takes[key]
+        self.takes[key] := []
+        for then in all { then(-71, none) }
+        return none
+    }
+}
+
+proc http(code, b) { return to_bytes(f"HTTP/1.1 {code} Words\r\nContent-Length: {length(b)}\r\n\r\n") + b }
+alloc TEXT := [["printer-info", 0x41, ["Office Laser"]], ["printer-make-and-model", 0x41, ["Made Up 1000"]]]
+# What a printer says to a question about itself. `refuses(wanted)` says whether it does not
+# like that one; `wanted` is whether it was told what is wanted.
+proc about(cable, b, refuses) { return tells(cable, b, refuses, TEXT) }
+proc tells(cable, b, refuses, text) {
+    alloc wanted := str.contains(bytes_to_string(b), "requested-attributes")
+    append(cable.asked, wanted)
+    alloc number := bytes.read_u32_be(b, 4)
+    if refuses(wanted) { return http(200, ipp.packed(0x0400, number, [[ipp.ABOUT, [["attributes-charset", ipp.CHARSET, ["utf-8"]]]]])) }
+    return http(200, ipp.packed(0, number, [[ipp.ABOUT, [["attributes-charset", ipp.CHARSET, ["utf-8"]]]], [ipp.PRINTER, text]]))
+}
+proc ours(head) { return str.contains(head, "User-Agent: OMG-print") }
+proc never(wanted) { return false }
+
+# --- the service around it ----------------------------------------------------------------------
+
+proc device(lanes, serial) {
+    alloc interfaces := [{number: i, setting: 0, cls: 7, subclass: 1, protocol: 4, name: "", endpoints: [
+        {address: i + 1, comes_in: false, kind: 2, size: 512}, {address: 129 + i, comes_in: true, kind: 2, size: 512}]} for i in 0..lanes]
+    return {path: "/none/001/005", place: "1-2", maker: "Made Up", model: "Made Up 1000", serial: serial, interfaces: interfaces, configuration: 1,
+        configurations: [{number: 1, interfaces: interfaces}]}
+}
+class Bench {
+    proc init(lanes, answers, dir) {
+        self.notes := []
+        self.s := service.Service({dir: dir, talk: [], news: none, sys: "/none", dev: "/none"})
+        self.cable := Cable(answers)
+        self.p := service.Printer(device(lanes, "17"), self.s)
+        self.s.printers := [self.p]
+        self.p.at := none
+        self.p.link := self.cable
+        self.p.begin()
+    }
+    # One round of what Service.turn() does, without waiting.
+    proc turn() {
+        self.cable.turn()
+        for l in self.p.lanes { l.tick() }
+        for c in self.p.clients {
+            alloc [r, w] := tcp_poll(c.wants_to_read() ? [c.h] : [], length(c.out) > 0 ? [c.h] : [], 0)
+            if length(r) > 0 { c.read() }
+            if length(w) > 0 and not c.closed { c.write() }
+            if not c.closed { c.tick() }
+        }
+        self.p.clients := [c for c in self.p.clients if not c.closed]
+        return self.p.tick()
+    }
+    proc until(ms, there) {
+        alloc end := clock_ms() + ms
+        loop not there() {
+            if clock_ms() > end { return false }
+            self.turn()
+            sleep_ms(1)
+        }
+        return true
+    }
+    proc ready() { return self.until(3000, proc() { return self.p.door != none and length([l for l in self.p.lanes if l.free()]) > 0 }) }
+    proc for_ms(ms) { return self.until(ms, proc() { return false }) }
+    proc connect() {
+        alloc h := tcp_connect(f"unix:{self.s.o.dir}/made-up-1000-17", 0)
+        tcp_nonblocking(h, true)
+        self.p.come()
+        return Program(h, self)
+    }
+    proc over() { return self.s.gone(self.p) }
+}
+# A program that uses the printer.
+class Program {
+    proc init(h, bench) {
+        self.h := h
+        self.bench := bench
+        self.out := to_bytes([])
+        self.sent := 0
+        self.got := to_bytes([])
+        self.ended := false
+    }
+    proc says(b) {
+        self.out := self.out[self.sent:] + b
+        self.sent := 0
+        return self
+    }
+    proc write() {
+        loop self.sent < length(self.out) {
+            alloc n := tcp_write(self.h, self.out, self.sent)
+            if n == 0 { return false }
+            self.sent += n
+        }
+        return true
+    }
+    proc read() {
+        loop not self.ended {
+            alloc b := tcp_read(self.h, 65536)
+            if b == false { return none }
+            if length(b) == 0 { self.ended := true } else { self.got := self.got + b }
+        }
+        return none
+    }
+    # until the answer has begun, and `size` bytes of it are there
+    proc hears(ms, size) {
+        return self.bench.until(ms, proc() {
+            self.write()
+            self.read()
+            return self.ended or length(self.got) >= size
+        })
+    }
+    proc code() { return str.split(bytes_to_string(self.got[:40]) + "  ", " ")[1] }
+}
+proc post(size) { return to_bytes(f"POST /ipp/print HTTP/1.1\r\nContent-Type: application/ipp\r\nContent-Length: {size}\r\n\r\n") }
+proc document(n) { return bytes.concat([to_bytes([i * 7 & 255, i >> 8 & 255, i & 255, 5]) for i in 0..n // 4]) }
+alloc BIG := document(400_000)
+alloc OK := http(200, to_bytes("fine"))
+
+# A printer that prints what it gets, and says so at the end.
+proc prints(cable, head, b, whole) {
+    if not whole { return none }
+    if ours(head) { return about(cable, b, never) }
+    cable.all := b
+    return OK
+}
+
+# === one after the other ========================================================================
+
+lane.st.patience := 100
+alloc b := Bench(2, prints, DIR)
+check("it is ready", b.ready(), b.p.lanes[0].state)
+alloc p := b.connect().says(post(length(BIG)) + BIG)
+b.until(1000, proc() {
+    p.write()
+    return length(b.cable.heard) > 0 and p.sent > 100_000
+})
+b.cable.open := false
+lane.st.patience := 2
+b.until(1500, proc() {
+    p.write()
+    return false
+})
+same("a document waits for paper as long as it takes", [false, 0], [p.ended, b.cable.resets])
+b.cable.open := true
+lane.st.patience := 100
+p.hears(3000, 10)
+same("and is whole when it goes on", ["200", true, 0], [p.code(), b.cable.all == BIG, b.cable.resets])
+b.over()
+
+# says that it prints this when it has only seen the beginning
+b := Bench(2, proc(cable, head, b, whole) {
+    if ours(head) { return whole ? about(cable, b, never) : none }
+    if whole { cable.all := b }
+    if cable.asked[-1] == "early" { return none }
+    append(cable.asked, "early")
+    return OK
+}, DIR)
+b.ready()
+p := b.connect().says(post(length(BIG)) + BIG[:200_000])
+p.hears(1000, 10)
+lane.st.patience := 10
+b.for_ms(300)                           # the program has to think,
+p.says(BIG[200_000:])
+b.until(100, proc() { return p.write() })
+b.cable.open := false                   # and then the printer
+b.for_ms(300)
+b.cable.open := true
+lane.st.patience := 100
+b.until(2000, proc() {
+    p.write()
+    return length(b.cable.all) > 0
+})
+same("an early yes: the rest may take its time", ["200", true, 0], [p.code(), b.cable.all == BIG, b.cable.resets])
+b.over()
+
+# says no, and takes no more
+b := Bench(2, proc(cable, head, b, whole) {
+    if ours(head) { return whole ? about(cable, b, never) : none }
+    if cable.open and cable.asked[-1] != "no" {
+        append(cable.asked, "no")
+        cable.open := false
+        return http(413, to_bytes("too much"))
+    }
+    return none
+}, DIR)
+b.ready()
+p := b.connect().says(post(length(BIG)) + BIG)
+p.hears(1000, 10)
+check("an early no: nobody waits for the rest", b.until(2000, proc() {
+    if b.cable.resets > 0 { b.cable.open := true }
+    return b.cable.resets > 0 and length([l for l in b.p.lanes if l.free()]) > 0
+}), [l.state for l in b.p.lanes])
+same("and the program hears it", "413", p.code())
+b.over()
+
+# says no in the language of printers, where the web thinks that all is fine
+b := Bench(1, proc(cable, head, b, whole) {
+    if ours(head) { return whole ? about(cable, b, never) : none }
+    if cable.open and cable.asked[-1] != "no" {
+        append(cable.asked, "no")
+        cable.open := false
+        return to_bytes("HTTP/1.1 200 OK\r\nContent-Type: application/ipp\r\nTransfer-Encoding: chunked\r\n\r\n3\r\n") + to_bytes([1, 1, 5]) + to_bytes("\r\n6\r\n") + to_bytes([7, 0, 0, 0, 1, 3]) + to_bytes("\r\n0\r\n\r\n")
+    }
+    return none
+}, DIR)
+b.ready()
+p := b.connect().says(post(length(BIG)) + BIG)
+p.hears(1000, 10)
+check("an early no from a printer that is busy", b.until(2000, proc() {
+    if b.cable.resets > 0 { b.cable.open := true }
+    return b.cable.resets > 0 and b.p.lanes[0].free()
+}), [l.state for l in b.p.lanes])
+b.over()
+
+# somebody does not want it any more while there is no paper
+b := Bench(1, prints, DIR)
+b.ready()
+p := b.connect().says(post(length(BIG)) + BIG)
+b.cable.open := false
+b.until(300, proc() { return p.write() })
+lane.st.patience := 20
+b.until(2000, proc() { return p.write() })
+tcp_close(p.h)
+b.until(2000, proc() { return length(b.p.clients) == 0 })
+lane.st.patience := 100
+check("a document can be cancelled while there is no paper", b.until(2000, proc() { return b.cable.resets > 0 and b.p.lanes[0].free() }), [length(b.p.clients), b.p.lanes[0].state])
+same("and nothing of it is left", [0, 0], [length(b.p.clients), length(b.cable.all)])
+b.over()
+
+# much of it is here already when there is paper again
+b := Bench(1, prints, DIR)
+b.ready()
+p := b.connect().says(post(length(BIG)) + BIG + post(100_000) + document(100_000))
+b.cable.open := false
+lane.st.patience := 20
+b.until(2000, proc() { return p.write() })
+b.for_ms(300)
+lane.st.patience := 100
+b.cable.open := true
+b.until(300, proc() { return length(b.cable.all) > 1000 })
+same("what was read ahead goes on in its order", true, b.cable.all == BIG)
+check("and so does the question behind it", b.until(3000, proc() {
+    p.read()
+    return length(str.split(bytes_to_string(p.got), "HTTP/1.1 200")) == 3
+}), bytes_to_string(p.got))
+b.over()
+
+# an answer without a length, for somebody who does not read
+alloc PAGE := document(1_200_000)
+b := Bench(1, proc(cable, head, b, whole) {
+    if not whole { return none }
+    if ours(head) { return about(cable, b, never) }
+    return str.contains(head, "GET /page") ? to_bytes("HTTP/1.1 200 OK\r\n\r\n") + PAGE : OK
+}, DIR)
+b.ready()
+p := b.connect().says(to_bytes("GET /page HTTP/1.1\r\n\r\n"))
+b.until(1000, proc() {
+    p.write()
+    return b.p.lanes[0].held
+})
+check("too much for one who does not read is not fetched", b.p.lanes[0].held, "all of it")
+lane.st.patience := 20
+b.for_ms(200)
+lane.st.patience := 200
+p.hears(5000, 1 << 30)
+same("and it is whole when it is read", [true, true], [p.ended, p.got[length(p.got) - length(PAGE):] == PAGE])
+alloc q := b.connect().says(post(4) + to_bytes("next"))
+q.hears(2000, 10)
+same("the next one gets an answer on the same lane", "200", q.code())
+p := b.connect().says(to_bytes("GET /page HTTP/1.1\r\n\r\n"))
+b.cable.breaks := proc() { return b.p.lanes[0].held }
+b.until(1000, proc() {
+    p.write()
+    return b.cable.resets > 0
+})
+b.cable.breaks := proc() { return false }
+check("a lane that broke while nobody read is used again", b.until(3000, proc() { return b.p.lanes[0].free() }), b.p.lanes[0].state)
+q := b.connect().says(post(4) + to_bytes("next"))
+q.hears(2000, 10)
+same("by the next one", "200", q.code())
+b.over()
+
+# a document in pieces that make no sense
+lane.st.patience := 100
+b := Bench(1, prints, DIR)
+b.ready()
+p := b.connect().says(to_bytes("POST /ipp/print HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n"))
+p.hears(1000, 10)
+same("a document that makes no sense does not get to the printer", ["400", true, 0, 0], [p.code(), b.p.lanes[0].free(), b.cable.resets, length(b.cable.all)])
+b.over()
+
+# three documents for a printer without paper: talk.omg looks after 32 records
+b := Bench(3, prints, DIR)
+b.ready()
+b.for_ms(300)
+alloc several := [b.connect().says(post(length(BIG)) + BIG) for i in 0..3]
+for x in several { x.write() }
+b.cable.open := false
+b.until(500, proc() {
+    for x in several { x.write() }
+    return false
+})
+check("there is always room for a word to the printer", b.cable.most <= 24, b.cable.most)
+b.over()
+
+# === what it is called ==========================================================================
+
+b := Bench(2, proc(cable, head, b, whole) { return whole ? about(cable, b, proc(wanted) { return wanted }) : none }, DIR)
+b.ready()
+same("one that does not like to be asked for so much", ["Office Laser", [true, false]], [ipp.first(b.p.about, "printer-info", ""), b.cable.asked])
+b.over()
+
+alloc awake := {yes: false}
+b := Bench(2, proc(cable, head, b, whole) { return whole ? about(cable, b, proc(wanted) { return not awake.yes }) : none }, DIR)
+b.ready()
+alloc SAID := DIR + "/made-up-1000-17.json"
+same("one that is not awake yet has the name of the cable", true, str.contains(read_file(SAID), "\"name\":\"Made Up 1000\""))
+awake.yes := true
+check("and its own as soon as it says it", b.until(4000, proc() { return str.contains(read_file(SAID), "\"name\":\"Office Laser\"") }), read_file(SAID))
+b.over()
+
+alloc UNNAMED := [["printer-uuid", 0x45, ["urn:uuid:1-2"]], ["printer-info", 0x41, [""]], ["color-supported", 0x22, [true]]]
+awake.yes := false
+b := Bench(1, proc(cable, head, b, whole) { return whole ? tells(cable, b, never, awake.yes ? TEXT + UNNAMED[:1] : UNNAMED) : none }, DIR)
+b.ready()
+check("what one says that does not say its name", str.contains(read_file(SAID), "\"name\":\"Made Up 1000\"") and str.contains(read_file(SAID), "\"id\":\"urn:uuid:1-2\""), read_file(SAID))
+awake.yes := true
+check("which it may say later", b.until(4000, proc() { return str.contains(read_file(SAID), "\"name\":\"Office Laser\"") }), read_file(SAID))
+b.over()
+
+# there is no place for its socket
+b := Bench(1, prints, DIR + "/later")
+b.for_ms(300)
+same("without a place for it nobody sees it", [none, none], [b.p.door, b.p.name])
+make_dir(DIR + "/later")
+check("it is there when there is one", b.until(4000, proc() { return file_exists(DIR + "/later/made-up-1000-17") }), read_dir(DIR + "/later"))
+b.over()
+same("and nothing is left of it", [], read_dir(DIR + "/later"))
+
+alloc LONG := {maker: "Hewlett-Packard", model: "HP Color LaserJet Enterprise MFP M480 with everything", place: "1-2"}
+alloc names := [service.name_of({**LONG, serial: s}) for s in ["CNB1234567890001", "CNB1234567890002"]]
+check("two of the same kind with long names", names[0] != names[1] and length(names[0]) <= 60 and names[0] == service.name_of({**LONG, serial: "CNB1234567890001"}), names)
+
+alloc laser := {name: "Office Laser", uri: "ipp://a/ipp/print"}
+same("no two have the same name", ["Office Laser (USB 2)", "Office Laser (USB)", "Photo"], [p.name for p in known.others([laser],
+    [{name: "Office Laser", uri: "ipp+usb://a/ipp/print"}, {name: "Office Laser (USB)", uri: "ipp+usb://b/ipp/print"}, {name: "Photo", uri: "ipp://b/ipp/print"}])])
+alloc near := [{name: "HP", uri: "ipp://new/ipp/print"}, {name: "HP Color", uri: "ipp://b/ipp/print"}, {name: "Office Laser", uri: "ipp+usb://a/ipp/print"}]
+same("a printer that has moved is the one that has its name", ["ipp://new/ipp/print", "HP Color", "Office Laser (USB)", none],
+    [known.meant([{name: "HP", uri: "ipp://old/ipp/print"}], near, "hp").uri, known.meant([], near, "hp c").name, known.meant([laser], near, "office").name, known.meant([], near, "Canon")])
+
+# one that has something else in the configuration where it prints
+alloc other := device(1, "17")
+other.configurations := [{number: 1, interfaces: other.interfaces}, {number: 2, interfaces: device(3, "17").interfaces}]
+same("nobody may have any interface when the configuration changes", [0, 1, 2], service.Printer(other, none).numbers())
