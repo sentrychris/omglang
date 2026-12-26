@@ -106,7 +106,12 @@ alloc P_ASKS           := 1832            # 1: and it does not have all of the a
 alloc P_ASK_SINCE      := 1840            # when it began to ask, on clock_ns
 alloc P_DOUBT          := 1848            # a file whose permissions the call did not know for sure
 alloc P_WHEN_READ      := 1856            # as P_WHEN: when it was read last
-alloc P_SIZE           := 1864
+alloc P_SPARE          := 1864            # shortage.omg: its oom_score_adj,
+alloc P_SPARE_LEAST    := 1872            # the least that it may have without rights,
+alloc P_PICKED         := 1880            # when it was chosen, on clock_ns, or 0,
+alloc P_SHORT          := 1888            # how often this call has met a shortage,
+alloc P_STARVED        := 1896            # and 1 when it still has to say why it ends
+alloc P_SIZE           := 1904
 
 alloc CALL_FILES_MAX         := 4
 
@@ -1433,6 +1438,7 @@ proc proc_fork_with(p, parent_frame, upid, borrow) {
     __poke64(c + P_UMASK, __peek64(p + P_UMASK))
     user_copy(c, p)
     limits_copy(c, p)
+    spare_copy(c, p)
     signals_copy(c, p)
     if upid != 0 {
         # Into the child's memory. If it is no address, that is its loss.
@@ -1605,17 +1611,8 @@ proc proc_exit(status) {
 
 # The last thread of a program has ended: give back all that it had.
 proc proc_finish(p, status) {
-    alloc fd := 0
-    loop fd < fd_room(p) {
-        fd_drop(p, fd)
-        fd += 1
-    }
-    rlocks_drop(p, 0)
-    pty_leave(p)
-    timers_forget(p, 1)
-    fs_unhold(__peek64(p + P_CWD))
-    if __peek64(p + P_ROOT) > 0 { fs_unhold(__peek64(p + P_ROOT) - 1) }
-    # Leave its page tables before freeing them.
+    # Its memory first: somebody may be waiting for that (shortage.omg), and closing files can
+    # take a while. Leave its page tables before freeing them.
     alloc s := sched_slot_ptr(sched_self())
     alloc flags := hal_irq_save()
     __poke64(s + TASK_CR3, virt_to_phys(vmm_kernel_pml4))
@@ -1626,6 +1623,16 @@ proc proc_finish(p, status) {
     alloc space := __peek64(p + P_AS)
     __poke64(p + P_AS, 0)                   # first: others may be looking, see procfs.omg
     as_free(space)
+    alloc fd := 0
+    loop fd < fd_room(p) {
+        fd_drop(p, fd)
+        fd += 1
+    }
+    rlocks_drop(p, 0)
+    pty_leave(p)
+    timers_forget(p, 1)
+    fs_unhold(__peek64(p + P_CWD))
+    if __peek64(p + P_ROOT) > 0 { fs_unhold(__peek64(p + P_ROOT) - 1) }
     asked_forget(p)                         # letting go of all that may ask, too: fuse.omg
     proc_give_back(p)
     pmm_free_page(__peek64(p + P_BUF))
@@ -1641,7 +1648,9 @@ proc proc_finish(p, status) {
 }
 
 proc proc_exit_killed() {
-    return thread_exit(__peek64(proc_current() + P_KILL) & 127)
+    alloc p := proc_current()
+    if __peek64(__peek64(p + P_LEAD) + P_STARVED) != 0 { shortage_tell(p) }
+    return thread_exit(__peek64(p + P_KILL) & 127)
 }
 
 # Tell whoever is concerned that a program has ended. Its object stays until its
@@ -1848,8 +1857,9 @@ proc proc_on_fault(frame, cr2) {
             }
             if __peek64(p + P_ASKED) != 0 { asked_forget(p) }
             if page == 0 and uvm_why(TASK_OOM) != 0 {
-                # The program tries again, and gets here once more if need be.
-                page := uvm_reclaim()
+                # The program tries again, and gets here once more if need be. Or it is the one
+                # that has to end, and does so on its way back. That leaves init.
+                page := shortage_for(p) != 0 or __peek64(p + P_KILL) != 0
                 oom := page == 0
             }
             hal_irq_off()
@@ -1859,7 +1869,7 @@ proc proc_on_fault(frame, cr2) {
         }
     }
     if oom != 0 {
-        cstr_copy_omg(fault_msg, "it needs more memory than there is", FAULT_MSG_MAX)
+        cstr_copy_omg(fault_msg, SHORTAGE_WHY, FAULT_MSG_MAX)
     } else {
         if signal_of_fault(p, frame, cr2) != 0 {
             return frame
@@ -1885,5 +1895,5 @@ proc proc_on_fault(frame, cr2) {
     # Interrupts have been off until here, because fault_msg is everyone's.
     hal_irq_on()
     con_write(p, text, cstr_len(text))
-    return proc_exit(fault_signal_of(p, vec))
+    return proc_exit(oom != 0 ? SIGKILL : fault_signal_of(p, vec))
 }

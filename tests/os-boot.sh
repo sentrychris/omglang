@@ -327,13 +327,13 @@ assert_contains "and with files in memory on it" "11 files" "$osb_build"
 
 # With those that have to print the same several times: see osb_same.
 osb_add=()
-for osb_p in uthreads uepoll ufine ucpu ushares ulocks urest unames ufds ufifo unotify ulimits userve uasync uclock ucopy uareas utrace; do
+for osb_p in uthreads uepoll ufine ucpu ushares ulocks urest unames ufds ufifo unotify ulimits userve uasync uclock ucopy uareas utrace uhunger; do
     { cat tests/fixtures/os/rawlib.omg; tail -n +2 "tests/fixtures/os/$osb_p.omg"; } > "$OSB_W/$osb_p.omg"
     "$OMG_NATIVE" --build --raw "$OSB_W/$osb_p.omg" "$OSB_W/$osb_p" >/dev/null 2>&1
     osb_add+=(--add "$OSB_W/$osb_p=bin/$osb_p")
 done
 osb_build=$("$OSB_W/build_os" "${osb_add[@]}" "$OSB_W/same" 2>&1)
-assert_contains "and with threads, and calls that programs seldom make" "28 files" "$osb_build"
+assert_contains "and with threads, and calls that programs seldom make" "29 files" "$osb_build"
 
 # And with a program that takes the place of /bin/init, for the one of osb_first.
 { cat tests/fixtures/os/rawlib.omg; tail -n +2 tests/fixtures/os/uinit.omg; } > "$OSB_W/uinit.omg"
@@ -2783,6 +2783,7 @@ osb_same() {
 # The last line that a program prints.
 osb_last() {
     case $1 in
+        uhunger) echo "hunger done" ;;
         uthreads) echo "threads done" ;;
         uepoll) echo "epoll done" ;;
         ufine) echo "fine done" ;;
@@ -2865,6 +2866,8 @@ wait
 (osb_same copy_four ucopy 3 -cpu max -smp 4) &
 (osb_same areas_one uareas 2 -m 96M) &
 (osb_same trace_one utrace 2 -cpu max) &
+(osb_same hunger_one uhunger 2 -cpu max) &
+(osb_same hunger_two uhunger 1 -M q35 -smp 2 -m 96M) &
 (osb_same trace_four utrace 3 -M q35 -smp 4) &
 wait
 local osb_p
@@ -2875,6 +2878,9 @@ osb_as_linux uepoll epoll_two:2
 osb_as_linux ufine fine_one:2 fine_two:2
 cp tests/fixtures/os/ushares.expected "$OSB_W/ushares.linux"
 osb_as_linux ushares shares_one:1 shares_four:2
+# Nor this one, which uses up all of the memory.
+cp tests/fixtures/os/uhunger.expected "$OSB_W/uhunger.linux"
+osb_as_linux uhunger hunger_one:2 hunger_two:1
 osb_as_linux ucpu cpu_two:2
 osb_as_linux ulocks locks_one:2 locks_four:2
 osb_as_linux urest rest_one:2
