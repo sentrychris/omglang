@@ -1030,6 +1030,7 @@ Always available, no import needed.
 | `list_join(parts, sep)`        | join a list of strings with separator `sep` in linear time |
 | `list_repeat(item, n)`         | a new list holding `item` `n` times                   |
 | `bytes_repeat(value, n)`       | a new byte list holding `value` (0–255) `n` times     |
+| `bytes_shared(n)`              | a byte list of `n` zeros that this program and the copies that `fork()` makes of it have together; its length cannot change |
 | `to_bytes(x)`                  | a new byte list from a list of integers 0–255, from the UTF-8 bytes of a string, or a copy of a byte list |
 | `value_to_bytes(v)`            | any value as a byte list, to send or keep it; objects need `value_to_bytes(v, [Class, ...])` |
 | `bytes_to_value(b)`            | the value again; `bytes_to_value(b, [Class, ...])` with the same classes |

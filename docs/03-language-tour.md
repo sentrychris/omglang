@@ -688,6 +688,8 @@ surrogates), `ascii(s)`, `str_find(s, sub)` or `str_find(s, sub, start)`
 `list_join(parts, sep)` (linear-time join of a list of strings),
 `list_repeat(item, n)`,
 `bytes_repeat(value, n)` (a byte list of `n` times `value`),
+`bytes_shared(n)` (`n` zeros that this program and its later copies,
+made by `fork()`, have together),
 `to_bytes(x)` (a new byte list from a list, a string or a byte list),
 `bytes_copy(src, from, dst, to, count)` (a run of bytes from one byte
 list into another), `value_to_bytes(v)` and `bytes_to_value(b)` (any

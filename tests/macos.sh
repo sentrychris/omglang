@@ -62,7 +62,7 @@ conf_run() {
 conformance_backend macos "macOS"
 
 section "Machine code for macOS, in a stand-in: programs that start others"
-for mac_name in process_test exec_test signals_test terminal_test address_test udp_test local_test std_test workers_test; do
+for mac_name in process_test exec_test signals_test terminal_test address_test udp_test local_test std_test workers_test shared_test; do
     if ! mac_build "tests/process/$mac_name.omg" "$MAC_W/$mac_name" > "$MAC_W/log" 2>&1; then
         fail "$mac_name builds for macOS" "$(cat "$MAC_W/log")"
         continue

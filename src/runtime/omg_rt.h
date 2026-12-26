@@ -92,6 +92,7 @@
 #include <sys/ioctl.h>    /* TIOCSWINSZ */
 #include <fcntl.h>        /* fcntl */
 #include <sys/file.h>     /* flock */
+#include <sys/mman.h>     /* mmap for bytes_shared */
 #ifdef __linux__
 #include <sys/timex.h>    /* adjtimex */
 #endif
@@ -2211,6 +2212,40 @@ static OmgBytes *omg_bytes_alloc(int cap) {
 
 static int omg_bytes_len(OmgBytes *b) { return b ? b->len : 0; }
 
+#if defined(MAP_ANONYMOUS)
+#define OMG_MAP_ANON MAP_ANONYMOUS
+#elif defined(MAP_ANON)
+#define OMG_MAP_ANON MAP_ANON
+#elif defined(__APPLE__)    /* a strict -std= hides both names */
+#define OMG_MAP_ANON 0x1000
+#else
+#define OMG_MAP_ANON 0x20
+#endif
+
+/* Bytes that copies of the program have together (bytes_shared) have the
+ * number of bytes of their pages, less than 0, as `cap`. They cannot move, or
+ * the others would not see them any more, so there can never be more or fewer
+ * of them. */
+static OmgBytes *omg_bytes_shared(int len) {
+    OmgBytes *b = omg_bytes_alloc(0);
+    int size = len > INT32_MAX - 4095 ? INT32_MAX : (len + 4095) & -4096;
+    if (size == 0) size = 4096;
+#ifdef _WIN32
+    b->data = (unsigned char *)calloc((size_t)size, 1);   /* there are no copies here */
+    if (!b->data) { fprintf(stderr, "out of memory\n"); exit(1); }
+#else
+    void *p = mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE, MAP_SHARED | OMG_MAP_ANON, -1, 0);
+    if (p == MAP_FAILED) { fprintf(stderr, "out of memory\n"); exit(1); }
+    b->data = (unsigned char *)p;
+#endif
+    b->len = len;
+    b->cap = -size;
+    return b;
+}
+static void omg_bytes_fixed(OmgBytes *b) {
+    if (b->cap < 0) omg_panic("ValueError", "the length of shared bytes cannot change");
+}
+
 /* A new byte list holding the n bytes at p. */
 static Value omg_bytes_from(const void *p, size_t n) {
     Value v;
@@ -2236,6 +2271,7 @@ static unsigned char omg_byte_check(Value v) {
 }
 
 static void omg_bytes_push(OmgBytes *b, unsigned char c) {
+    omg_bytes_fixed(b);
     if (b->len == b->cap) {
         int newcap = b->cap < 16 ? 16 : b->cap * 2;
         unsigned char *data = (unsigned char *)realloc(b->data, (size_t)newcap);
@@ -2308,6 +2344,24 @@ static Value omg_builtin_bytes_repeat(Value item, Value count) {
     v.v.y = omg_bytes_alloc((int)count.v.i);
     if (count.v.i > 0) memset(v.v.y->data, c, (size_t)count.v.i);
     v.v.y->len = (int)count.v.i;
+    return v;
+}
+
+/* bytes_shared(count): `count` zeros in memory that this program and the
+ * copies that fork() makes of it from then on have together. */
+static Value omg_builtin_bytes_shared(Value count) {
+    if (count.tag != OMG_INT) {
+        omg_panic("TypeError", "bytes_shared() expects an int");
+    }
+    if (count.v.i < 0) {
+        omg_panicf("ValueError",
+                   "bytes_shared() count must be non-negative, got %lld",
+                   (long long)count.v.i);
+    }
+    if (count.v.i > INT32_MAX) { fprintf(stderr, "out of memory\n"); exit(1); }
+    Value v;
+    v.tag = OMG_BYTES;
+    v.v.y = omg_bytes_shared((int)count.v.i);
     return v;
 }
 
@@ -2494,8 +2548,16 @@ OMG_NOINLINE static void omg_free_object(Value v) {
         return;
     }
     if (v.tag == OMG_BYTES) {
-        omg_block((size_t)v.v.y->cap, 0);
-        if (v.v.y->cap > 0) free(v.v.y->data);
+        if (v.v.y->cap >= 0) {
+            omg_block((size_t)v.v.y->cap, 0);
+            if (v.v.y->cap > 0) free(v.v.y->data);
+        } else {
+#ifdef _WIN32
+            free(v.v.y->data);
+#else
+            munmap(v.v.y->data, (size_t)-v.v.y->cap);
+#endif
+        }
         free(v.v.y);
         return;
     }
@@ -3070,6 +3132,7 @@ static Value omg_builtin_list_pop1(Value xs) {
         if (b->len == 0) {
             omg_panic("IndexError", "list_pop() from empty list");
         }
+        omg_bytes_fixed(b);
         unsigned char byte = b->data[b->len - 1];
         b->len--;
         return omg_int((int64_t)byte);
@@ -3108,6 +3171,7 @@ static Value omg_builtin_list_pop2(Value xs, Value idx) {
         omg_panicf("IndexError", "list_pop() index %lld out of range for length %d",
                    (long long)idx.v.i, b->len);
     }
+    omg_bytes_fixed(b);
     int pos = (int)real;
     unsigned char byte = b->data[pos];
     if (pos < b->len - 1) {
@@ -3142,6 +3206,7 @@ static Value omg_builtin_list_truncate(Value xs, Value n) {
     } else {
         OmgBytes *b = xs.v.y;
         if (n.v.i < (int64_t)b->len) {
+            omg_bytes_fixed(b);
             b->len = (int)n.v.i;
         }
     }
@@ -4001,7 +4066,7 @@ OMG_NOINLINE static Value omg_add_onto_slow(Value a, Value b, const Value *slot)
         }
     } else if (a.tag == OMG_BYTES && b.tag == OMG_BYTES) {
         int held = 1 + (slot && slot->tag == OMG_BYTES && slot->v.y == a.v.y);
-        if (a.v.y->rc == held) {
+        if (a.v.y->rc == held && a.v.y->cap >= 0) {
             omg_bytes_extend(a.v.y, b.v.y);
             omg_inc(a);
             return a;
@@ -11585,6 +11650,7 @@ static Value omg_call_builtin(Value name, Value args) {
     Value *a = l->items;
 
     if (argc == 1) {
+        if (strcmp(n, "bytes_shared") == 0) return omg_builtin_bytes_shared(a[0]);
         if (strcmp(n, "length") == 0)          return omg_length(a[0]);
         if (strcmp(n, "chr") == 0)             return omg_chr(a[0]);
         if (strcmp(n, "ascii") == 0)           return omg_ascii(a[0]);

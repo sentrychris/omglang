@@ -122,8 +122,9 @@ FN(strerror) { USED; return (L)strerror(err_to_linux((int)a)); }
 /* --- memory --- */
 FN(mmap) {
     USED;
-    if ((d & ~(M_MAP_PRIVATE | M_MAP_ANONYMOUS | M_MAP_FIXED)) || (int)e != -1) stop("mmap flags %lx fd %ld", d, e);
-    void *p = mmap((void *)a, b, c, MAP_PRIVATE | MAP_ANONYMOUS | (d & M_MAP_FIXED ? MAP_FIXED : 0), -1, 0);
+    L how = d & (M_MAP_PRIVATE | M_MAP_SHARED);
+    if ((d & ~(how | M_MAP_ANONYMOUS | M_MAP_FIXED)) || !(d & M_MAP_ANONYMOUS) || (how != M_MAP_PRIVATE && how != M_MAP_SHARED) || (int)e != -1) stop("mmap flags %lx fd %ld", d, e);
+    void *p = mmap((void *)a, b, c, (how == M_MAP_SHARED ? MAP_SHARED : MAP_PRIVATE) | MAP_ANONYMOUS | (d & M_MAP_FIXED ? MAP_FIXED : 0), -1, 0);
     return p == MAP_FAILED ? retl(-1) : (L)p;
 }
 FN(munmap) { USED; return ret(munmap((void *)a, b)); }
