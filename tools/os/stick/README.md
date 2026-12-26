@@ -58,9 +58,9 @@ the stick a second later:
 | `LOGS\` | what the services said |
 
 There are no serial numbers in it, no license keys, no names of volumes or files on the
-computer's disks, and only the maker's half of the address of a network card. It does have the
-names of the computer and its parts, the sizes of its disks, and the addresses that the network
-gave it.
+computer's disks or of wireless networks, and only the maker's half of the address of a network
+card. It does have the names of the computer and its parts, the sizes of its disks, and the
+addresses that the network gave it.
 
 ## What it does not write to
 
