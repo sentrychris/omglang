@@ -41,7 +41,7 @@ while IFS= read -r line; do
         *FAILED*|*Error*|*Traceback*|*"exit code "[1-9]*) fail "by itself: ${line%%: FAILED*}" "$line" ;;
         *) pass "by itself: $line" ;;
     esac
-done < <("$W/bin/parts" 2>&1; echo "it got to the end, exit code $?")
+done < <("$W/bin/parts" "$W/phone" 2>&1; echo "it got to the end, exit code $?")
 
 section "Folders: the window"
 export OMG_FONTS="$REPO_ROOT/tools/draw/fonts" OMG_SCALE=1 OMG_THEME=light USER=somebody

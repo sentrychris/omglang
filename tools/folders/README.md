@@ -125,6 +125,8 @@ something is wrong; and mounted folders, where random calls must give the same a
 an ordinary disk. That part needs root and Linux's `/dev/fuse`, and Samba for half of it.
 
 `tests/usb/folder.omg` mounts an imitated camera or phone in the same way, without USB.
+The watcher also has a test without FUSE in `tests/folders/parts.omg`. It checks what
+happens when the kernel has already closed the folder or someone else has taken its place.
 
 `tests/folders/calls.omg` makes, moves and removes files at random where it stands: only start it in an
 empty directory.

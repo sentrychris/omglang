@@ -14,6 +14,9 @@ larger changes are listed; the pull requests have the rest.
   cleanup.
 - OMG OS: the computer goes to sleep also when a program has an alarm that
   rings all the time. Before, that could be refused after five seconds.
+- Unplugging a camera or phone on OMG OS could leave an empty folder in
+  `/net` when the kernel closed it just before `omg-folder` did. The
+  watcher now checks again and removes the empty directory.
 - The file manager: a disk that is chosen with the arrow keys stays chosen
   when something is plugged in, and two seconds after the start. On Windows,
   closing a window whose helper is just ending is no error any more.
