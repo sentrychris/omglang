@@ -19,3 +19,6 @@ for file in core builtins linux windows; do
     mv "$1/$file.new" "$1/$file.omg"
 done
 cat "$here/checked.omg" >> "$1/core.omg"
+# What a system's own part keeps: on Windows the command line, taken apart.
+echo 'proc ck_kept() { return 0 }' >> "$1/linux.omg"
+echo 'proc ck_kept() { return os_args == 0 ? 0 : ck_less(T_LIST, os_args) }' >> "$1/windows.omg"
