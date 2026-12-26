@@ -282,7 +282,7 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/rights.omg`](kernel/rights.omg) | Open files that programs hand to each other through these, and who has sent something |
 | [`tools/os/kernel/local_msg.omg`](kernel/local_msg.omg) | Those of these sockets that keep messages apart |
 | [`tools/os/kernel/syscall.omg`](kernel/syscall.omg) | The system calls, with Linux's numbers and structures |
-| [`tools/os/kernel/epoll.omg`](kernel/epoll.omg) | Waiting for many open files at once (`epoll`), and a number to wait for (`eventfd`) |
+| [`tools/os/kernel/epoll.omg`](kernel/epoll.omg) | Waiting for many open files at once (`epoll`): who is told, in which order and how often; and a number to wait for (`eventfd`) |
 | [`tools/os/kernel/syssock.omg`](kernel/syssock.omg) | The system calls for sockets: TCP, UDP and ICMP over IPv4 and IPv6 |
 | [`tools/os/kernel/sockmsg.omg`](kernel/sockmsg.omg) | What goes through them: messages in one or several pieces, and control messages |
 | [`tools/os/kernel/sockopt.omg`](kernel/sockopt.omg) | Their options |
