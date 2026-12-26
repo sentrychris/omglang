@@ -94,6 +94,10 @@ kill -9 "$(mu_player two)"
 assert_eq "a player that is killed: the next one goes on from there" "paused" "$(mu_until two 'paused*' | cut -d' ' -f1)"
 mu two --toggle
 assert_eq "and plays" "playing" "$(mu_until two 'playing*' | cut -d' ' -f1)"
+kill -STOP $s_two
+sleep 4
+kill -CONT $s_two
+assert_eq "it goes on when the sound server has stood still" "playing" "$(mu_until two 'playing*' | cut -d' ' -f1)"
 kill "$(mu_player two)"
 sleep 0.3
 assert_eq "one that is ended in a friendly way takes its socket with it" "" "$(ls "$MU_W" | grep -x two.player)"

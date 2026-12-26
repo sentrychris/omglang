@@ -50,7 +50,10 @@ Four processes, all of them this program:
   ahead. Windows and commands talk to it over a socket, in lines of JSON. So
   the music does not stop when the window is busy or closed, and a file that
   brings the player down does not take the window with it. It ends by itself
-  two seconds after nobody wants anything of it any more.
+  two seconds after nobody wants anything of it any more. When the sound
+  server does not answer or the loudspeaker stands still, it opens a new stream
+  up to three times before it says so and holds the music: a computer that has
+  too much to do looks just like that for a moment.
 - **The window** ([`pages.omg`](pages.omg)) shows what the player says and what
   the library holds.
 - **One looks through the folders** (`--look`, [`scan.omg`](scan.omg)) and ends.
