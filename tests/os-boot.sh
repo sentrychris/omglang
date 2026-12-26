@@ -328,7 +328,7 @@ assert_contains "and with files in memory on it" "11 files" "$osb_build"
 
 # With those that have to print the same several times: see osb_same.
 osb_add=()
-for osb_p in uthreads uepoll ufine ucpu ushares ulocks urest unames ufds ufifo unotify ulimits userve uasync uclock ucopy uareas utrace useccomp uhunger uipc uatonce; do
+for osb_p in uthreads uepoll ufine ucpu ushares ulocks urest unames ufds ufifo unotify ulimits userve uasync uclock ucopy uareas utrace useccomp uhunger uipc uatonce upinned uowntime; do
     { cat tests/fixtures/os/rawlib.omg; tail -n +2 "tests/fixtures/os/$osb_p.omg"; } > "$OSB_W/$osb_p.omg"
     "$OMG_NATIVE" --build --raw "$OSB_W/$osb_p.omg" "$OSB_W/$osb_p" >/dev/null 2>&1
     osb_add+=(--add "$OSB_W/$osb_p=bin/$osb_p")
@@ -2823,6 +2823,8 @@ osb_last() {
         useccomp) echo "seccomp done" ;;
         uipc) echo "ipc done" ;;
         uatonce) echo "at once done" ;;
+        upinned) echo "pinned done" ;;
+        uowntime) echo "own time done" ;;
         *) echo "the end" ;;
     esac
 }
@@ -2901,18 +2903,26 @@ wait
 wait
 (osb_same atonce_one uatonce 1 -cpu max) &
 (osb_same atonce_two uatonce 1 -M q35 -smp 2) &
+(osb_same pinned_one upinned 2 -cpu max) &
+wait
+(osb_same pinned_four upinned 3 -M q35 -smp 4) &
+(osb_same owntime_one uowntime 2) &
+(osb_same owntime_two uowntime 2 -cpu max -smp 2) &
 wait
 local osb_p
-for osb_p in uepoll ufine ucpu ulocks urest unames ufds ufifo unotify ulimits userve uasync ucopy uareas utrace useccomp uipc; do
+for osb_p in uepoll ufine ucpu ulocks urest unames ufds ufifo unotify ulimits userve uasync ucopy uareas utrace useccomp uipc uowntime; do
     (cd "$OSB_W" && timeout 20 "./$osb_p" > "$osb_p.linux" 2>&1)
 done
 osb_as_linux uepoll epoll_two:2
 osb_as_linux ufine fine_one:2 fine_two:2
 cp tests/fixtures/os/ushares.expected "$OSB_W/ushares.linux"
 osb_as_linux ushares shares_one:1 shares_four:2
-# Nor this one, which needs root on Linux,
+# Nor these, which need root on Linux,
 cp tests/fixtures/os/uatonce.expected "$OSB_W/uatonce.linux"
 osb_as_linux uatonce atonce_one:1 atonce_two:1
+cp tests/fixtures/os/upinned.expected "$OSB_W/upinned.linux"
+osb_as_linux upinned pinned_one:2 pinned_four:3
+osb_as_linux uowntime owntime_one:2 owntime_two:2
 # nor this one, which uses up all of the memory.
 cp tests/fixtures/os/uhunger.expected "$OSB_W/uhunger.linux"
 osb_as_linux uhunger hunger_one:2 hunger_two:1

@@ -274,6 +274,7 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/uvm.omg`](kernel/uvm.omg) | Address spaces of programs: which ranges a program may use, memory given to it on first use, pages that two programs share after a `fork` until one writes to them, and copying to and from it with every address checked |
 | [`tools/os/kernel/usercopy.omg`](kernel/usercopy.omg) | Copying between the kernel and the program that has called it, straight at the program's addresses and without a lock |
 | [`tools/os/kernel/maps.omg`](kernel/maps.omg) | Files in the memory of programs, and memory that programs share: reading a page when it is touched, telling the file which pages have changed, taking pages back when memory is short or the file ends earlier, and the system calls for memory |
+| [`tools/os/kernel/pinned.omg`](kernel/pinned.omg) | Memory that has to stay: `mlock`, `mlockall` and their opposites, how much a program may have of that, and `VmLck` in `/proc` |
 | [`tools/os/kernel/proc.omg`](kernel/proc.omg) | Programs: the ELF loader, starting (`fork` and `execve` too), ending and killing them, their descriptors, and what goes between them and the console |
 | [`tools/os/kernel/threads.omg`](kernel/threads.omg) | Threads: what they share and what each has for itself, starting one, ending one or all, and `execve` in the middle of it |
 | [`tools/os/kernel/futex.omg`](kernel/futex.omg) | What the locks of threads wait on: `futex`, and locks whose thread has ended |
