@@ -1,0 +1,621 @@
+;;;omg
+# Sound cards on USB that do not exist, for a machine in QEMU:
+#
+#     qemu ... -chardev socket,id=c,path=SOCKET,server=on,wait=off -device usb-redir,chardev=c
+#     usb_card SOCKET FRAMES CARD...
+#
+# They speak the usbredir protocol (version 0.7), so QEMU has no idea of its own of what
+# a sound card is. What they say about themselves has the shape that real devices have.
+# One after the other is plugged in. In the machine uplug.omg plays FRAMES frames on
+# each, and frame number i is known (left, right), so a card knows for each that it gets
+# whether it is the right one. Then it is pulled out, and a line says what it was told
+# and what it heard. CARD is one of
+#
+#     headset   version 1, with a microphone and keys, muted and soft until it is told
+#     adapter   version 2, high speed, with a clock of its own that is too fast
+#     desk      version 1, with a clock of its own that is too slow
+#     odd       as desk, but it says what it wants in the units of a fast bus
+#     studio    version 2, 8 channels of 24 bits, its clock behind a choice and a multiplier
+#     mono      version 1, one channel of 24 bits at 44,100 Hz, through a choice and a mixer
+#     old       version 1, at 22,050 Hz only
+#     high      version 2, 24 bits in 3 bytes, at 96,000 Hz only
+#     stubborn  version 1, does not know any request that it may do without
+#     third     version 3, and in its second configuration version 1
+#     maze      version 1, its mixers lead to each other in circles
+#     crowd     version 2, so many ways out that it is given up
+#     recorder  only records
+#     torn      as headset, pulled out in the middle
+#     listener  as headset, for any sound. It is pulled out when it has heard FRAMES frames
+#     bent:N    any of these with accidents: wrong bytes in what it says about itself,
+#               refused and broken requests, nonsense about its clock. N is where they begin
+#
+# The last one stays until somebody ends this program.
+#
+#     usb_card --describe FILE
+#
+# writes what they say about themselves: for each configuration a byte that is 1 when the
+# bus is fast, two with the length, and its descriptors (tests/os/usb_sound.omg).
+
+import "std/str" as str
+
+alloc PULLED := "it is pulled out"
+alloc CARDS := ["headset", "adapter", "desk", "odd", "studio", "mono", "old", "high", "stubborn", "third", "maze", "recorder", "crowd"]
+
+# The kinds of packets, and how a transfer ended.
+alloc HELLO := 0
+alloc CONNECT := 1
+alloc RESET := 3
+alloc INTERFACES := 4
+alloc ENDPOINTS := 5
+alloc SET_CONFIG := 6
+alloc GET_CONFIG := 7
+alloc CONFIG_IS := 8
+alloc SET_OTHER := 9
+alloc GET_OTHER := 10
+alloc OTHER_IS := 11
+alloc START_STREAM := 12
+alloc STOP_STREAM := 13
+alloc STREAM_IS := 14
+alloc CONTROL := 100
+alloc PIECE := 102
+alloc OK := 0
+alloc REFUSED := 4
+alloc BROKEN := [2, 3, 5, 6]
+
+alloc seed := 1
+alloc bends := false                    # it has accidents
+
+proc pick(n) {
+    seed := (seed * 1103515245 + 12345) & 0x7FFF_FFFF
+    return (seed >> 8) % n
+}
+
+proc one_of(all) { return all[pick(length(all))] }
+proc accident(one_in) { return bends and pick(one_in) == 0 }
+
+proc little(v, n) { return to_bytes([(v >> (8 * i)) & 255 for i in 0..n]) }
+
+proc from_little(b, at, n) {
+    alloc v := 0
+    for i in 0..n { v := v | (b[at + i] << (8 * i)) }
+    return v
+}
+
+# === What They Say About Themselves =========================================
+
+# A descriptor: numbers below 256 are bytes, and [v, n] is a number of n bytes.
+proc says(parts) {
+    alloc b := to_bytes([])
+    for p in parts { b := b + (type_of(p) == 5 ? little(p[0], p[1]) : to_bytes([p])) }
+    return to_bytes([length(b) + 1]) + b
+}
+
+proc interface(number, setting, endpoints, cls, sub, protocol) {
+    return says([4, number, setting, endpoints, cls, sub, protocol, 0])
+}
+
+# The interface that describes the way, with its units.
+proc way1(units, streams) {
+    alloc all := to_bytes([])
+    for u in units { all := all + u }
+    alloc size := 8 + length(streams) + length(all)
+    return interface(0, 0, 0, 1, 1, 0) + says([0x24, 1, [0x0100, 2], [size, 2], length(streams)] + streams) + all
+}
+
+proc way2(units) {
+    alloc all := to_bytes([])
+    for u in units { all := all + u }
+    return interface(0, 0, 0, 1, 1, 0x20) + says([0x24, 1, [0x0200, 2], 8, [9 + length(all), 2], 0]) + all
+}
+
+# Terminals of both versions: where samples come in, and where they go out.
+proc in1(id, kind, channels) { return says([0x24, 2, id, [kind, 2], 0, channels, [channels == 2 ? 3 : 0, 2], 0, 0]) }
+proc out1(id, kind, from) { return says([0x24, 3, id, [kind, 2], 0, from, 0]) }
+proc in2(id, kind, clock, channels) { return says([0x24, 2, id, [kind, 2], 0, clock, channels, [(1 << channels) - 1, 4], 0, [0, 2], 0]) }
+proc out2(id, kind, from, clock) { return says([0x24, 3, id, [kind, 2], 0, from, clock, [0, 2], 0]) }
+
+# A setting of the interface that plays. `endpoint` is what comes after the endpoint's address.
+proc plays1(setting, channels, bytes, bits, rates, asks, endpoint) {
+    alloc format := [0x24, 2, 1, channels, bytes, bits]
+    if type_of(rates) == 6 {
+        format := format + [0, [rates.low, 3], [rates.high, 3]]
+    } else {
+        format := format + [length(rates)] + [[r, 3] for r in rates]
+    }
+    return interface(1, setting, 1, 1, 2, 0) + says([0x24, 1, 1, 1, [1, 2]]) + says(format) + says([5, 1] + endpoint) + says([0x25, 1, asks, 0, [0, 2]])
+}
+
+proc plays2(setting, endpoints, channels, bytes, bits, endpoint) {
+    return interface(1, setting, endpoints, 1, 2, 0x20) + says([0x24, 1, 1, 0, 1, [1, 4], channels, [0, 4], 0]) + says([0x24, 2, 1, bytes, bits]) + says([5, 1] + endpoint) + says([0x25, 1, 0, 0, 0, [0, 2]])
+}
+
+proc configuration(value, body) {
+    alloc interfaces := {}
+    alloc at := 0
+    loop at < length(body) {
+        if body[at + 1] == 4 { interfaces[body[at + 2]] := true }
+        at += body[at]
+    }
+    return says([2, [9 + length(body), 2], length(dict_keys(interfaces)), value, 0, 0x80, 50]) + body
+}
+
+alloc REST1 := interface(1, 0, 0, 1, 2, 0)
+alloc REST2 := interface(1, 0, 0, 1, 2, 0x20)
+alloc KEYS := interface(3, 0, 1, 3, 0, 0) + to_bytes([9, 0x21, 0x11, 1, 0, 1, 0x22, 30, 0]) + says([5, 0x83, 3, [4, 2], 10])
+alloc MICROPHONE := interface(2, 0, 0, 1, 2, 0) + interface(2, 1, 1, 1, 2, 0) + says([0x24, 1, 6, 1, [1, 2]]) + says([0x24, 2, 1, 1, 2, 16, 1, [48000, 3]]) + says([5, 0x82, 5, [100, 2], 1, 0, 0]) + says([0x25, 1, 1, 0, [0, 2]])
+
+# What each of them is. `plays` has for each setting [rate, or 0 for the one that it is
+# told, channels, bytes of a sample]. `drift` is by how many millionths its own clock is
+# too fast, `news` the bytes it says that with, and `unit` what 1 frame is in them.
+proc describe(name) {
+    alloc card := {name: name, fast: false, plays: {}, ranges: [], drift: none, news: 3, unit: 1 << 14, loud: -12 * 256, high: 0, stubborn: false, choice: 0, once: 1}
+    if name in ["headset", "torn", "listener"] {
+        alloc units := [in1(1, 0x0101, 2), says([0x24, 6, 2, 1, 1, 1, 2, 2, 0]), out1(3, 0x0402, 2), in1(4, 0x0402, 1), says([0x24, 6, 5, 4, 1, 3, 0]), out1(6, 0x0101, 5)]
+        card.configs := [configuration(1, way1(units, [1, 2]) + REST1 + plays1(1, 2, 2, 16, [44100, 48000], 1, [9, [200, 2], 1, 0, 0]) + MICROPHONE + KEYS)]
+        card.plays := {"1": [0, 2, 2]}
+    } elif name == "adapter" {
+        card.fast := true
+        alloc units := [says([0x24, 10, 9, 3, 7, 0, 0]), in2(1, 0x0101, 9, 2), says([0x24, 6, 2, 1, [3, 4], [12, 4], [12, 4], 0]), out2(3, 0x0302, 2, 9)]
+        alloc news := says([5, 0x81, 0x11, [4, 2], 4])
+        card.configs := [configuration(1, way2(units) + REST2 + plays2(1, 2, 2, 4, 24, [5, [56, 2], 1]) + news + plays2(2, 2, 2, 2, 16, [5, [28, 2], 1]) + news)]
+        card.plays := {"1": [0, 2, 4], "2": [0, 2, 2]}
+        card.ranges := [44100, 48000, 88200, 96000]
+        card.drift := 4000
+        card.news := 4
+        card.unit := 1 << 16
+        card.high := 6 * 256
+    } elif name == "desk" or name == "odd" {
+        # The endpoint for news is said to be one without a use, as version 1 wants it.
+        alloc units := [in1(1, 0x0101, 2), says([0x24, 6, 2, 1, 1, 3, 0, 0, 0]), out1(3, 0x0301, 2)]
+        card.configs := [configuration(1, way1(units, [1]) + REST1 + interface(1, 1, 2, 1, 2, 0) + plays1(1, 2, 2, 16, {low: 8000, high: 48000}, 1, [5, [196, 2], 1, 0, 0x81])[9:] + says([5, 0x81, 1, [3, 2], 1, 3, 0]))]
+        card.plays := {"1": [0, 2, 2]}
+        card.drift := -5000
+        if name == "odd" { card.unit := 1 << 13 }
+    } elif name == "studio" {
+        card.fast := true
+        alloc units := [says([0x24, 10, 9, 1, 1, 0, 0]), says([0x24, 10, 10, 1, 1, 0, 0]), says([0x24, 11, 11, 2, 9, 10, 1, 0]), says([0x24, 12, 12, 11, 0, 0]), in2(1, 0x0101, 12, 8), says([0x24, 6, 2, 1] + [[i == 0 ? 3 : 12, 4] for i in 0..9] + [0]), out2(3, 0x0301, 2, 12)]
+        card.configs := [configuration(1, way2(units) + REST2 + plays2(1, 1, 8, 4, 24, [13, [1024, 2], 3]))]
+        card.plays := {"1": [48000, 8, 4]}
+        card.ranges := [48000]
+        card.choice := 2
+        card.once := 4
+    } elif name == "mono" {
+        alloc units := [in1(1, 0x0101, 1), says([0x24, 4, 4, 2, 7, 1, 1, [0, 2], 0, 0, 0]), in1(7, 0x0501, 1), says([0x24, 5, 5, 2, 7, 4, 0]), out1(3, 0x0301, 5)]
+        card.configs := [configuration(1, way1(units, [1]) + REST1 + plays1(1, 1, 3, 24, [44100], 0, [13, [135, 2], 1, 0, 0]))]
+        card.plays := {"1": [44100, 1, 3]}
+    } elif name == "old" {
+        alloc units := [in1(1, 0x0101, 2), says([0x24, 6, 2, 1, 1, 3, 0, 0, 0]), out1(3, 0x0301, 2)]
+        card.configs := [configuration(1, way1(units, [1]) + REST1 + plays1(1, 2, 2, 16, [22050], 0, [9, [96, 2], 1, 0, 0]))]
+        card.plays := {"1": [22050, 2, 2]}
+    } elif name == "high" {
+        card.fast := true
+        alloc units := [says([0x24, 10, 9, 1, 1, 0, 0]), in2(1, 0x0101, 9, 2), out2(3, 0x0301, 1, 9)]
+        card.configs := [configuration(1, way2(units) + REST2 + plays2(1, 1, 2, 3, 24, [9, [150, 2], 2]))]
+        card.plays := {"1": [96000, 2, 3]}
+        card.ranges := [96000]
+        card.once := 2
+    } elif name == "stubborn" {
+        alloc units := [in1(1, 0x0101, 2), says([0x24, 6, 2, 1, 1, 3, 3, 3, 0]), out1(3, 0x0301, 2)]
+        card.configs := [configuration(1, way1(units, [1]) + REST1 + plays1(1, 2, 2, 16, [48000], 1, [9, [192, 2], 1, 0, 0]))]
+        card.plays := {"1": [48000, 2, 2]}
+        card.stubborn := true
+    } elif name == "third" {
+        alloc units := [in1(1, 0x0101, 2), says([0x24, 6, 2, 1, 1, 3, 0, 0, 0]), out1(3, 0x0302, 2)]
+        alloc newer := interface(0, 0, 0, 1, 1, 0x30) + interface(1, 0, 0, 1, 2, 0x30) + interface(1, 1, 1, 1, 2, 0x30) + says([5, 1, 9, [192, 2], 1])
+        card.configs := [configuration(1, newer), configuration(2, way1(units, [1]) + REST1 + plays1(1, 2, 2, 16, [48000], 0, [9, [192, 2], 1, 0, 0]))]
+        card.plays := {"1": [48000, 2, 2]}
+    } elif name == "maze" {
+        alloc units := [in1(1, 0x0101, 2), out1(3, 0x0301, 10)]
+        for id in 10..22 { append(units, says([0x24, 4, id, 20] + [i < 19 or id > 10 ? 10 + (id + i) % 12 : 1 for i in 0..20] + [2, [3, 2], 0, 0, 0])) }
+        card.configs := [configuration(1, way1(units, [1]) + REST1 + plays1(1, 2, 2, 16, [48000], 0, [9, [192, 2], 1, 0, 0]))]
+        card.plays := {"1": [48000, 2, 2]}
+    } elif name == "crowd" {
+        card.fast := true
+        alloc units := [says([0x24, 10, 9, 1, 1, 0, 0]), in2(1, 0x0101, 9, 16), says([0x24, 6, 2, 1] + [[15, 4] for i in 0..17] + [0])]
+        for i in 0..120 { append(units, out2(100 + i, 0x0301, 2, 9)) }
+        card.configs := [configuration(1, way2(units) + REST2 + plays2(1, 1, 16, 2, 16, [9, [512, 2], 2]))]
+        card.plays := {"1": [48000, 16, 2]}
+        card.ranges := [48000]
+    } elif name == "recorder" {
+        alloc units := [in1(4, 0x0201, 1), says([0x24, 6, 5, 4, 1, 3, 0]), out1(6, 0x0101, 5)]
+        card.configs := [configuration(1, way1(units, [2]) + MICROPHONE)]
+    } else {
+        panic(f"what is '{name}'?")
+    }
+    return card
+}
+
+# === What Is Played =========================================================
+
+# Frame number i, from 1 on: a line that goes up and down, the same in uplug.omg.
+proc left_of(i) {
+    i := i & 0xFFFF
+    return i < 0x8000 ? i : 0xFFFF - i
+}
+
+proc right_of(i) { return -(left_of(i + 5000) // 2) }
+
+# --- one card --------------------------------------------------------------------------
+
+alloc h := none             # the connection
+alloc until := 0            # when it is pulled out
+alloc long_ids := false     # after the greeting, packets have numbers of 64 bits
+alloc card := {}
+alloc me := {}              # what it was told, and what it heard
+alloc frames := 0           # how many it is to hear
+
+proc send(kind, id, body) {
+    alloc b := little(kind, 4) + little(length(body), 4) + little(id, kind == HELLO ? 4 : 8) + body
+    alloc at := 0
+    try {
+        loop at < length(b) { at += tcp_write(h, b, at) }
+    } except e { panic(PULLED) }
+    return none
+}
+
+proc take(n) {
+    alloc out := to_bytes([])
+    loop length(out) < n {
+        alloc left := until - time_ms()
+        if until > 0 and left <= 0 { panic(PULLED) }
+        if length(tcp_poll([h], [], until > 0 ? left : 1000)[0]) == 0 { continue }
+        alloc more := to_bytes([])
+        try { more := tcp_read(h, n - length(out)) } except e { panic(PULLED) }
+        if length(more) == 0 { panic(PULLED) }
+        out := out + more
+    }
+    return out
+}
+
+# Which endpoints there are in the setting that it has now.
+proc tell_endpoints() {
+    alloc kinds := bytes_repeat(255, 32)
+    alloc every := bytes_repeat(0, 32)
+    alloc of := bytes_repeat(0, 32)
+    alloc sizes := bytes_repeat(0, 64)
+    kinds[0] := 0
+    kinds[16] := 0
+    sizes[0] := 64
+    sizes[32] := 64
+    alloc faces := to_bytes([])
+    if me.config > 0 {
+        alloc b := card.configs[me.config - 1]
+        alloc at := 9
+        alloc inside := false
+        alloc seen := {}
+        loop at < length(b) {
+            alloc d := b[at:at + b[at]]
+            if d[1] == 4 {
+                seen[d[2]] := d[5:8]
+                inside := d[3] == (d[2] == 1 ? me.setting : 0)
+            }
+            if d[1] == 5 and inside {
+                alloc n := (d[2] & 15) + (d[2] >> 3 & 16)
+                kinds[n] := d[3] & 3
+                every[n] := kinds[n] == 1 ? 1 << (d[6] - 1) : d[6]
+                of[n] := 1
+                sizes[n * 2] := d[4]
+                sizes[n * 2 + 1] := d[5]
+            }
+            at += b[at]
+        }
+        faces := bytes_repeat(0, 4 * 32)
+        for i, n in dict_keys(seen) {
+            faces[i] := int(n)
+            faces[32 + i] := seen[n][0]
+            faces[64 + i] := seen[n][1]
+            faces[96 + i] := seen[n][2]
+        }
+        faces := little(length(dict_keys(seen)), 4) + faces
+    } else {
+        faces := little(1, 4) + bytes_repeat(0, 128)
+        faces[4 + 32] := 1
+        faces[4 + 64] := 1
+    }
+    send(ENDPOINTS, 0, kinds + every + of + sizes)
+    return send(INTERFACES, 0, faces)
+}
+
+proc plug_in() {
+    tell_endpoints()
+    return send(CONNECT, 0, to_bytes([card.fast ? 2 : 1, 0, 0, 0]) + little(0x1209, 2) + little(2, 2) + little(0x100, 2))
+}
+
+proc about(value) {
+    alloc what := value >> 8
+    if what == 1 { return to_bytes([18, 1, 0, 2, 0, 0, 0, 64, 9, 0x12, 2, 0, 0, 1, 1, 2, 0, length(card.configs)]) }
+    if what == 2 { return (value & 255) < length(card.configs) ? card.configs[value & 255] : none }
+    if what != 3 or value & 255 > 2 { return none }
+    if value & 255 == 0 { return to_bytes([4, 3, 9, 4]) }
+    alloc name := (value & 255) == 1 ? "OMG" : "Test " + card.name
+    alloc out := to_bytes([2 + 2 * length(name), 3])
+    for c in name { out := out + to_bytes([ascii(c), 0]) }
+    return out
+}
+
+# A request that sound cards have. Returns the answer, or none to refuse.
+proc ask(b, data) {
+    alloc [request, kind, control, channel] := [b[1], b[2], b[5], b[4]]
+    alloc unit := b[7]
+    if card.stubborn { return none }
+    alloc second := length(card.ranges) > 0
+    if kind & 0x1F == 2 {
+        if control != 1 or b[6] != 1 or card.plays[1][0] != 0 or second { return none }
+        if kind == 0x22 { me.rate := from_little(data, 0, 3) }
+        return little(me.rate, 3)
+    }
+    if unit == 2 and control == 1 {
+        if kind == 0x21 { me.muted := data[0] }
+        return to_bytes([me.muted])
+    }
+    if unit == 2 and control == 2 and second and request == 2 { return little(1, 2) + little(-60 * 256, 2) + little(card.high, 2) + little(256, 2) }
+    if unit == 2 and control == 2 and (kind == 0x21 or request != 1) {
+        if kind == 0x21 {
+            me.loud[channel] := (from_little(data, 0, 2) ^ 0x8000) - 0x8000
+            return data
+        }
+        if request == 0x82 { return little(-60 * 256, 2) }
+        return request == 0x83 ? little(card.high, 2) : none
+    }
+    if unit == 11 and card.choice > 0 { return to_bytes([card.choice]) }
+    if unit == (card.choice > 0 ? 10 : 9) and second and control == 1 {
+        if request == 2 {
+            alloc out := little(length(card.ranges), 2)
+            for r in card.ranges { out := out + little(r, 4) + little(r, 4) + little(0, 4) }
+            return out
+        }
+        if kind == 0x21 {
+            if length(card.ranges) == 1 { return none }
+            me.rate := from_little(data, 0, 4)
+        }
+        return little(me.rate, 4)
+    }
+    if unit == 5 and kind == 0x21 and card.name == "mono" {
+        me.input := data[0]
+        return data
+    }
+    return none
+}
+
+proc on_control(id, b) {
+    alloc [request, kind] := [b[1], b[2]]
+    alloc body := to_bytes([])
+    alloc status := OK
+    if kind == 0x80 and request == 6 { body := about(from_little(b, 4, 2)) } elif kind & 0x60 != 0 { body := ask(b, b[10:]) } elif kind == 0x80 { body := to_bytes([0, 0]) }
+    if body == none or accident(20) {
+        body := to_bytes([])
+        status := bends ? one_of([REFUSED] + BROKEN) : REFUSED
+    } elif accident(6) and length(body) > 0 {
+        body := body + to_bytes([])
+        for i in 0..1 + pick(4) { body[pick(length(body))] := one_of([0, 1, 2, 9, 127, 128, 255, pick(256)]) }
+        if pick(3) == 0 { body := body[:pick(length(body))] }
+    }
+    alloc most := from_little(b, 8, 2)
+    if length(body) > most { body := body[:most] }
+    alloc moved := kind >= 0x80 ? length(body) : (status == OK ? most : 0)
+    return send(CONTROL, id, b[:3] + to_bytes([status]) + b[4:8] + little(moved, 2) + (kind >= 0x80 ? body : to_bytes([])))
+}
+
+# Frames in a second of its own clock.
+proc own_rate() { return me.rate * (1 + card.drift / 1000000) }
+
+# What it says its clock wants, in frames of a millisecond or of an eighth of one: as many
+# as it uses, and a little more when it has too few.
+proc tell_news() {
+    alloc wants := int(card.unit * (own_rate() - me.level * 3) / (card.fast ? 8000 : 1000))
+    if accident(3) { wants := one_of([0, 1, 0xFFFFFF, wants * 2, wants // 2, pick(1 << 24)]) }
+    return send(PIECE, me.news, to_bytes([0x81, OK]) + little(card.news, 2) + little(wants, card.news))
+}
+
+# Samples, all that belong to one interval.
+proc on_piece(b) {
+    alloc data := b[4:]
+    alloc shape := entry(card.plays, me.setting)
+    if shape == none { return none }
+    alloc [channels, wide] := [shape[1], shape[2]]
+    alloc rate := me.rate
+    me.want := frames * rate // 48000 - (rate == 48000 ? 0 : 3)
+    alloc n := length(data) // (channels * wide)
+    if n * channels * wide != length(data) { me.wrong["a part of a frame"] := true }
+    if length(data) > me.packet { me.wrong["a packet that is too long"] := true }
+    me.pieces += 1
+    if card.drift != none {
+        # Its own clock goes by the bus's here, so nothing depends on how fast this computer is.
+        me.level += n - own_rate() / (card.fast ? 8000 : 1000)
+        if me.pieces > 1 and me.level > me.most { me.most := me.level }
+        if me.pieces > 1 and me.level < me.least { me.least := me.level }
+        if me.listens and me.pieces % 8 == 0 { tell_news() }
+    }
+    alloc at := 0
+    for i in 0..n {
+        alloc l := 0
+        alloc r := 0
+        if wide == 2 {
+            l := data[at] | (data[at + 1] << 8)
+            if channels > 1 { r := data[at + 2] | (data[at + 3] << 8) }
+        } else {
+            l := data[at + wide - 2] | (data[at + wide - 1] << 8)
+            if channels > 1 { r := data[at + 2 * wide - 2] | (data[at + 2 * wide - 1] << 8) }
+        }
+        at += channels * wide
+        if l >= 32768 { l -= 65536 }
+        if r >= 32768 { r -= 65536 }
+        if me.heard == 0 {
+            if l == 0 and r == 0 { continue }
+            me.began := me.pieces
+        } elif me.heard >= me.want and card.name != "listener" {
+            if l != 0 or r != 0 {
+                if me.after == 0 { me.first_after := f"{l} {r}" }
+                me.after += 1
+            }
+            continue
+        }
+        me.heard += 1
+        if card.name == "listener" { continue }
+        alloc due_l := 0
+        alloc due_r := 0
+        alloc near := 0
+        if rate == 48000 {
+            due_l := left_of(me.heard)
+            due_r := right_of(me.heard)
+        } else {
+            # Between two frames. The first ones lead there from silence, and the last ones back.
+            due_l := left_of(me.heard * 48000 // rate)
+            due_r := right_of(me.heard * 48000 // rate)
+            near := me.heard < 4 ? 32768 : 3
+        }
+        if channels == 1 {
+            due_l := (due_l + due_r) >> 1
+            due_r := 0
+        }
+        alloc off := l > due_l ? l - due_l : due_l - l
+        alloc off_r := r > due_r ? r - due_r : due_r - r
+        if off > near or off_r > near {
+            if me.bad == 0 { me.first_bad := f"frame {me.heard} is {l} {r} and not {due_l} {due_r}" }
+            me.bad += 1
+        }
+    }
+    if channels > 2 {
+        for i in 0..n {
+            for c in 2 * wide..channels * wide { if data[i * channels * wide + c] != 0 { me.wrong["sound on other channels"] := true } }
+        }
+    }
+    if card.name == "torn" and me.heard > frames // 3 { panic(PULLED) }
+    if card.name == "listener" and me.heard > frames { panic(PULLED) }
+    if me.heard >= me.want and until > time_ms() + 300 { until := time_ms() + 300 }
+    return none
+}
+
+# The entry of a dict, or none.
+proc entry(d, key) { return has_key(d, key) ? d[key] : none }
+
+proc set_setting(n) {
+    me.setting := n
+    me.level := 0
+    me.listens := false
+    if n == 0 { return none }
+    alloc shape := entry(card.plays, n)
+    if shape == none { return none }
+    if shape[0] != 0 { me.rate := shape[0] }
+    alloc b := card.configs[me.config - 1]
+    alloc at := 9
+    alloc inside := false
+    loop at < length(b) {
+        if b[at + 1] == 4 { inside := b[at + 2] == 1 and b[at + 3] == n }
+        if inside and b[at + 1] == 5 and b[at + 2] == 1 { me.packet := b[at + 4] | (b[at + 5] << 8) }
+        at += b[at]
+    }
+    return none
+}
+
+proc serve() {
+    send(HELLO, 0, string_bytes("usb card") + bytes_repeat(0, 56) + little(0x72, 4))
+    long_ids := false
+    loop true {
+        alloc head := take(long_ids ? 16 : 12)
+        long_ids := true
+        alloc [kind, n] := [from_little(head, 0, 4), from_little(head, 4, 4)]
+        alloc id := from_little(head, 8, length(head) - 8)
+        alloc b := take(n)
+        if kind == PIECE {
+            on_piece(b)
+        } elif kind == HELLO {
+            plug_in()
+        } elif kind == RESET {
+            me.config := 0
+            me.setting := 0
+        } elif kind == SET_CONFIG {
+            me.config := b[0] <= length(card.configs) ? b[0] : 1
+            me.setting := 0
+            tell_endpoints()
+            send(CONFIG_IS, id, to_bytes([OK, me.config]))
+        } elif kind == GET_CONFIG {
+            send(CONFIG_IS, id, to_bytes([OK, me.config]))
+        } elif kind == SET_OTHER {
+            if b[0] == 1 { set_setting(b[1]) }
+            tell_endpoints()
+            send(OTHER_IS, id, to_bytes([OK, b[0], b[1]]))
+        } elif kind == GET_OTHER {
+            send(OTHER_IS, id, to_bytes([OK, b[0], b[0] == 1 ? me.setting : 0]))
+        } elif kind == START_STREAM {
+            if b[0] == 0x81 { me.listens := true }
+            send(STREAM_IS, id, to_bytes([OK, b[0]]))
+        } elif kind == STOP_STREAM {
+            if b[0] == 0x81 { me.listens := false }
+            send(STREAM_IS, id, to_bytes([OK, b[0]]))
+        } elif kind == CONTROL {
+            on_control(id, b)
+        }
+    }
+}
+
+# One that nobody has told anything yet. Many begin with the rate of a CD.
+proc fresh() {
+    return {config: 0, setting: 0, rate: length(card.ranges) == 1 ? card.ranges[0] : 44100, muted: 1, loud: {}, input: 0, packet: 0, listens: false, news: 0,
+        pieces: 0, began: 0, heard: 0, want: 0, bad: 0, first_bad: "", first_after: "", after: 0, wrong: {}, level: 0, most: 0, least: 0}
+}
+
+proc report(name) {
+    alloc said := [f"{name}: configuration {me.config}, setting {me.setting}"]
+    alloc shape := entry(card.plays, me.setting)
+    if shape != none { append(said, f"{me.rate} Hz, {shape[1]} x {shape[2] * 8} bits") }
+    if me.setting > 0 and length(dict_keys(me.loud)) > 0 { append(said, "loudness " + str.join([f"{c}={me.loud[c] // 256}" for c in dict_keys(me.loud)], " ")) }
+    if card.name in ["headset", "adapter", "desk", "odd", "studio", "third", "torn"] { append(said, me.muted == 0 ? "not muted" : "MUTED") }
+    if me.input > 0 { append(said, f"input {me.input}") }
+    if card.name == "listener" {
+        append(said, f"heard {me.heard}")
+    } elif card.name == "torn" {
+        append(said, me.bad == 0 and me.heard > 0 ? "all right until then" : "WRONG: " + me.first_bad)
+    } elif me.want > 0 {
+        if me.heard < me.want {
+            append(said, f"HEARD {me.heard} of {me.want}")
+        } elif me.bad > 0 {
+            append(said, f"{me.bad} WRONG: {me.first_bad}")
+        } else {
+            append(said, "every sample right")
+        }
+        if me.after > (me.rate == 48000 ? 0 : 6) { append(said, f"{me.after} SAMPLES AFTER THE END, the first is {me.first_after}") }
+    }
+    for w in dict_keys(me.wrong) { append(said, w) }
+    if card.drift != none { append(said, me.most < 200 and me.least > -200 ? "its clock is followed" : f"ITS CLOCK IS NOT: from {int(me.least)} to {int(me.most)}") }
+    return str.join(said, ", ")
+}
+
+# ----------------------------------------------------------------------------------------
+
+if length(args) == 3 and args[1] == "--describe" {
+    alloc f := file_open(args[2], "wb")
+    for name in CARDS {
+        alloc c := describe(name)
+        for b in c.configs { file_write(f, to_bytes([c.fast ? 1 : 0]) + little(length(b), 2) + b) }
+    }
+    file_close(f)
+    exit(0)
+}
+if length(args) < 4 {
+    exit_with_error("usage: usb_card SOCKET FRAMES CARD...")
+}
+frames := int(args[2])
+for i, what in args[3:] {
+    alloc parts := str.split(what, ":")
+    bends := parts[0] == "bent"
+    if bends { seed := int(parts[1]) }
+    card := describe(bends ? one_of(CARDS) : parts[0])
+    me := fresh()
+    # QEMU needs a moment to see that the one before is gone.
+    alloc tries := 100
+    h := none
+    loop h == none {
+        try { h := tcp_connect("unix:" + args[1], 0) } except e {
+            tries -= 1
+            if tries == 0 { panic(e) }
+            sleep_ms(100)
+        }
+    }
+    until := i == length(args) - 4 ? 0 : time_ms() + (card.name == "recorder" or bends ? 2500 : 20000)
+    emit f"{what}: plugged in"
+    try { serve() } except e { if str_find(e, PULLED) < 0 { panic(e) } }
+    emit bends ? f"{what}: pulled out" : report(what)
+    tcp_close(h)
+    sleep_ms(500)
+}
