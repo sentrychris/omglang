@@ -466,6 +466,14 @@ if [ "$(br fonts)" = "found" ]; then
         "$(tr -d '\r' < tests/browser/want/js-pieces.txt)" "$(br_page tests/browser/pages/js/pieces.html)"
     assert_eq "what lies on top, and what the mouse meets, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-over.txt)" "$(br_page tests/browser/pages/js/over.html)"
+    assert_eq "what properties elements have, and where they stand, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-faces.txt)" "$(br_page tests/browser/pages/js/faces.html)"
+    assert_eq "lists of nodes follow what happens to the page, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-lists.txt)" "$(br_page tests/browser/pages/js/lists.html)"
+    assert_eq "the rows and cells of tables, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-tables.txt)" "$(br_page tests/browser/pages/js/tables.html)"
+    assert_eq "what is wrong with 700 fields of forms, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-valid.txt)" "$(br_page tests/browser/pages/js/valid.html)"
     assert_eq "which scripts run, and when, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-turns.txt)" "$(br_page tests/browser/pages/js/turns.html)"
     # the test server hands the page out, so that its scripts may ask

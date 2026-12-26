@@ -1,0 +1,626 @@
+;;;omg
+# Whether what stands in the controls of a form is what the page has asked
+# for: `required`, `pattern`, `min`, `max`, `step` and the types of <input>.
+# HTML standard, "Constraints"; the words for the user are those of Chromium.
+#
+# dom.omg tells scripts of it (input.validity), browser.omg stops a form that
+# is not ready to be sent, and css.omg asks for :valid and :in-range.
+
+import "util.omg" as u
+import "../lib/http.omg" as http
+import "../lib/utf8.omg" as utf8
+import "url.omg" as url
+import "js/core.omg" as c
+import "js/lib_regexp.omg" as regexp
+
+alloc to_num := c.exports()["to_num"]
+
+alloc KINDS := {name: 1 for name in u.words("hidden text search tel url email password date month week time datetime-local number range color checkbox radio file submit image reset button")}
+
+# The type of an <input>, or "" for other controls.
+proc kind_of(node) {
+    if node.tag != "input" {
+        return ""
+    }
+    alloc said := has_key(node.attrs, "type") ? u.lower(node.attrs["type"]) : "text"
+    return has_key(KINDS, said) ? said : "text"
+}
+
+# --- numbers and moments --------------------------------------------------------------------
+
+proc is_digit(b) { return b >= 48 and b <= 57 }
+
+# The number that a text begins with, as a float; false for none.
+proc real(text) {
+    alloc b := string_bytes(text)
+    alloc n := length(b)
+    alloc i := 0
+    loop i < n and (b[i] == 32 or b[i] >= 9 and b[i] <= 13 and b[i] != 11) {
+        i += 1
+    }
+    alloc from := i
+    if i < n and (b[i] == 45 or b[i] == 43) {
+        from := b[i] == 43 ? i + 1 : i
+        i += 1
+    }
+    alloc digits := i
+    loop i < n and is_digit(b[i]) {
+        i += 1
+    }
+    alloc count := i - digits
+    if i + 1 < n and b[i] == 46 and is_digit(b[i + 1]) {
+        i += 1
+        loop i < n and is_digit(b[i]) {
+            i += 1
+        }
+        count += 1
+    }
+    if count == 0 {
+        return false
+    }
+    if i < n and (b[i] == 101 or b[i] == 69) {
+        alloc j := i + 1
+        if j < n and (b[j] == 45 or b[j] == 43) {
+            j += 1
+        }
+        if j < n and is_digit(b[j]) {
+            loop j < n and is_digit(b[j]) {
+                j += 1
+            }
+            i := j
+        }
+    }
+    alloc v := to_num(bytes_to_string(b[from:i]))
+    return v - v != 0.0 ? false : v
+}
+
+# Is the whole text a number as the standard writes one? (No spaces, no "+".)
+proc is_number(text) {
+    alloc b := string_bytes(text)
+    alloc n := length(b)
+    if n == 0 or not (is_digit(b[n - 1]) and (is_digit(b[0]) or b[0] in [45, 46])) {
+        return false
+    }
+    alloc points := 0
+    alloc powers := 0
+    for i in 0..n {
+        if is_digit(b[i]) {
+            continue
+        }
+        alloc before := i > 0 ? b[i - 1] : 0
+        if b[i] == 46 {
+            points += 1
+            if points > 1 or powers > 0 or not is_digit(b[i + 1]) {
+                return false
+            }
+        } elif b[i] in [101, 69] {
+            powers += 1
+            if powers > 1 or not is_digit(before) {
+                return false
+            }
+        } elif not (b[i] == 45 and i == 0 or b[i] in [43, 45] and before in [101, 69]) {
+            return false
+        }
+    }
+    return type_of(real(text)) != 1
+}
+
+# The number written with digits alone in text[from:to]; false for others.
+proc digits(text, least, most) {
+    if length(text) < least or length(text) > most {
+        return false
+    }
+    for ch in text {
+        if not (ch in "0123456789") {
+            return false
+        }
+    }
+    return int(text)
+}
+
+proc days_in(year, month) {
+    return http.days_from_civil(month == 12 ? year + 1 : year, month == 12 ? 1 : month + 1, 1) - http.days_from_civil(year, month, 1)
+}
+
+# "2026-12" as the months since 1970, or false.
+proc month_number(text) {
+    alloc parts := u.split(text, "-")
+    if length(parts) != 2 {
+        return false
+    }
+    alloc year := digits(parts[0], 4, 6)
+    alloc month := digits(parts[1], 2, 2)
+    if type_of(year) == 1 or type_of(month) == 1 or year < 1 or year > 275760 or month < 1 or month > 12 {
+        return false
+    }
+    return (year - 1970) * 12 + month - 1
+}
+
+# "2026-12-26" as the days since 1970, or false.
+proc day_number(text) {
+    alloc at := length(text) - 3
+    if at < 7 or text[at] != "-" {
+        return false
+    }
+    alloc months := month_number(text[:at])
+    alloc day := digits(text[at + 1:], 2, 2)
+    if type_of(months) == 1 or type_of(day) == 1 {
+        return false
+    }
+    alloc [year, month] := year_and_month(months)
+    if day < 1 or day > days_in(year, month) {
+        return false
+    }
+    return http.days_from_civil(year, month, day)
+}
+
+proc year_and_month(months) {
+    alloc year := 1970 + floor(months / 12.0)
+    return [year, months - (year - 1970) * 12 + 1]
+}
+
+# "14:30", "14:30:05.250" as thousandths of a second, or false.
+proc time_number(text) {
+    alloc parts := u.split(text, ":")
+    if length(parts) < 2 or length(parts) > 3 {
+        return false
+    }
+    alloc hour := digits(parts[0], 2, 2)
+    alloc minute := digits(parts[1], 2, 2)
+    if type_of(hour) == 1 or type_of(minute) == 1 or hour > 23 or minute > 59 {
+        return false
+    }
+    alloc total := (hour * 60 + minute) * 60000
+    if length(parts) == 3 {
+        alloc seconds := u.split(parts[2], ".")
+        alloc whole := digits(seconds[0], 2, 2)
+        if type_of(whole) == 1 or whole > 59 or length(seconds) > 2 {
+            return false
+        }
+        total += whole * 1000
+        if length(seconds) == 2 {
+            alloc part := digits(seconds[1], 1, 3)
+            if type_of(part) == 1 {
+                return false
+            }
+            total += part * (length(seconds[1]) == 1 ? 100 : (length(seconds[1]) == 2 ? 10 : 1))
+        }
+    }
+    return total
+}
+
+# The Monday of the first week of a year, in days since 1970: that week has
+# the year's first Thursday in it.
+proc first_monday(year) {
+    alloc fourth := http.days_from_civil(year, 1, 4)
+    return fourth - (fourth + 3) % 7
+}
+
+proc week_number(text) {
+    alloc at := u.find(text, "-W")
+    if at < 0 {
+        return false
+    }
+    alloc year := digits(text[:at], 4, 6)
+    alloc week := digits(text[at + 2:], 2, 2)
+    if type_of(year) == 1 or type_of(week) == 1 or year < 1 or year > 275760 or week < 1 {
+        return false
+    }
+    alloc day := first_monday(year) + (week - 1) * 7
+    return day >= first_monday(year + 1) ? false : day
+}
+
+alloc DAY := 86400000
+
+proc has_numbers(kind) { return kind in ["number", "range", "date", "month", "week", "time", "datetime-local"] }
+
+# What a control says, as a number: for days and weeks the thousandths of a
+# second since 1970, for months their number. False when it says nothing.
+proc number_of(kind, text) {
+    if kind in ["number", "range"] {
+        return is_number(text) ? real(text) : false
+    }
+    if kind == "month" {
+        return month_number(text)
+    }
+    if kind == "time" {
+        return time_number(text)
+    }
+    if kind == "date" or kind == "week" {
+        alloc day := kind == "date" ? day_number(text) : week_number(text)
+        return type_of(day) == 1 ? false : day * DAY
+    }
+    if kind == "datetime-local" {
+        alloc parts := u.split(u.replace(text, " ", "T"), "T")
+        if length(parts) != 2 {
+            return false
+        }
+        alloc day := day_number(parts[0])
+        alloc time := time_number(parts[1])
+        return type_of(day) == 1 or type_of(time) == 1 ? false : day * DAY + time
+    }
+    return false
+}
+
+proc padded(n, size) {
+    alloc text := f"{n}"
+    loop length(text) < size {
+        text := "0" + text
+    }
+    return text
+}
+
+proc day_text(days) {
+    alloc [year, month, day] := http.civil_from_days(days)
+    return f"{padded(year, 4)}-{padded(month, 2)}-{padded(day, 2)}"
+}
+
+proc time_text(ms) {
+    alloc seconds := ms / 1000
+    alloc rest := ms % 1000
+    alloc out := f"{padded(floor(ms / 3600000), 2)}:{padded(floor(ms / 60000) % 60, 2)}"
+    if ms % 60000 != 0 {
+        out += f":{padded(floor(seconds) % 60, 2)}"
+    }
+    if rest != 0 {
+        out += "." + padded(rest, 3)
+    }
+    return out
+}
+
+# And back: `plain` is the number as it is written.
+proc text_of(kind, x, plain) {
+    if kind in ["number", "range"] {
+        return plain
+    }
+    alloc n := floor(x)
+    if kind == "month" {
+        alloc [year, month] := year_and_month(n)
+        return f"{padded(year, 4)}-{padded(month, 2)}"
+    }
+    alloc days := floor(x / (DAY * 1.0))
+    if kind == "date" {
+        return day_text(days)
+    }
+    if kind == "week" {
+        # the year is that of the Thursday
+        alloc monday := days - (days + 3) % 7
+        alloc year := http.civil_from_days(monday + 3)[0]
+        return f"{padded(year, 4)}-W{padded(floor((monday - first_monday(year)) / 7) + 1, 2)}"
+    }
+    alloc time := time_text(n - days * DAY)
+    return kind == "time" ? time : f"{day_text(days)}T{time}"
+}
+
+# The first moment of a month, and the month of a moment.
+proc month_start(months) {
+    alloc [year, month] := year_and_month(months)
+    return http.days_from_civil(year, month, 1) * DAY
+}
+
+proc month_of(ms) {
+    alloc ymd := http.civil_from_days(floor(ms / (DAY * 1.0)))
+    return (ymd[0] - 1970) * 12 + ymd[1] - 1
+}
+
+# --- what a value becomes when it is set -----------------------------------------------------
+
+proc one_line(text) { return u.replace(u.replace(text, "\r", ""), "\n", "") }
+
+proc cleaned(node, kind, text) {
+    if kind in ["text", "search", "tel", "password"] {
+        return one_line(text)
+    }
+    if kind == "url" {
+        return u.trim(one_line(text))
+    }
+    if kind == "email" {
+        if has_key(node.attrs, "multiple") {
+            return u.join([u.trim(part) for part in u.split(one_line(text), ",")], ",")
+        }
+        return u.trim(one_line(text))
+    }
+    if kind == "number" or kind in ["date", "month", "week", "time", "datetime-local"] {
+        alloc v := number_of(kind, text)
+        if type_of(v) == 1 {
+            return ""
+        }
+        return kind == "datetime-local" ? text_of(kind, v * 1.0, "") : text
+    }
+    return text
+}
+
+# --- autocomplete ----------------------------------------------------------------------------
+
+alloc FIELDS := {name: 1 for name in u.words("name honorific-prefix given-name additional-name family-name honorific-suffix nickname username new-password current-password one-time-code organization-title organization street-address address-line1 address-line2 address-line3 address-level4 address-level3 address-level2 address-level1 country country-name postal-code cc-name cc-given-name cc-additional-name cc-family-name cc-number cc-exp cc-exp-month cc-exp-year cc-csc cc-type transaction-currency transaction-amount language bday bday-day bday-month bday-year sex url photo")}
+alloc CONTACTS := {name: 1 for name in u.words("tel tel-country-code tel-national tel-area-code tel-local tel-local-prefix tel-local-suffix tel-extension email impp")}
+
+# What input.autocomplete says: the words of the attribute when they make
+# sense together, and "" when they do not.
+proc autofill(text, is_hidden) {
+    alloc words := u.words(u.lower(text))
+    alloc n := length(words)
+    if n == 0 {
+        return ""
+    }
+    if words[n - 1] in ["on", "off"] {
+        return n == 1 and not is_hidden ? words[0] : ""
+    }
+    alloc i := n - 1
+    if words[i] == "webauthn" {
+        i -= 1
+        if i < 0 {
+            return ""
+        }
+    }
+    alloc contact := has_key(CONTACTS, words[i])
+    if not contact and not has_key(FIELDS, words[i]) {
+        return ""
+    }
+    i -= 1
+    if i >= 0 and contact and words[i] in ["home", "work", "mobile", "fax", "pager"] {
+        i -= 1
+    }
+    if i >= 0 and words[i] in ["shipping", "billing"] {
+        i -= 1
+    }
+    if i >= 0 and u.starts_with(words[i], "section-") {
+        i -= 1
+    }
+    return i >= 0 ? "" : u.join(words, " ")
+}
+
+# --- is it what was asked for? ---------------------------------------------------------------
+
+alloc ATOM := {ch: 1 for ch in "abcdefghijklmnopqrstuvwxyz0123456789.!#$%&'*+/=?^_`{|}~-"}
+
+# An address for mail, by the rule of the standard: a name, an "@", and names
+# of at most 63 letters, digits and "-" between dots.
+proc is_mail(text) {
+    alloc parts := u.split(u.lower(text), "@")
+    if length(parts) != 2 or parts[0] == "" {
+        return false
+    }
+    for ch in parts[0] {
+        if not has_key(ATOM, ch) {
+            return false
+        }
+    }
+    for label in u.split(parts[1], ".") {
+        if label == "" or length(label) > 63 or label[0] == "-" or label[length(label) - 1] == "-" {
+            return false
+        }
+        for ch in label {
+            if not (ch in "abcdefghijklmnopqrstuvwxyz0123456789-") {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+proc is_address(text) {
+    alloc at := u.find(text, ":")
+    if at <= 0 {
+        return false
+    }
+    alloc scheme := u.lower(text[:at])
+    for i, ch in scheme {
+        if not (ch in "abcdefghijklmnopqrstuvwxyz" or i > 0 and ch in "0123456789+-.") {
+            return false
+        }
+    }
+    if scheme in ["http", "https", "file", "ftp", "ws", "wss"] {
+        return url.parse(text) != false or scheme in ["ftp", "ws", "wss"] and u.replace(text[at + 1:], "/", "") != ""
+    }
+    return true
+}
+
+# Does the whole text fit the pattern? A pattern that makes no sense is not
+# asked.
+proc fits(pattern, text) {
+    if not has_key(PATTERNS, pattern) {
+        alloc made := false
+        try {
+            made := regexp.compile("^(?:" + pattern + ")$", "v")
+        } except e {
+            try {
+                made := regexp.compile("^(?:" + pattern + ")$", "u")
+            } except e2 {
+                made := false
+            }
+        }
+        PATTERNS[pattern] := made
+    }
+    alloc re := PATTERNS[pattern]
+    return re == false or regexp.search(re, text, 0, false) != false
+}
+
+alloc PATTERNS := {}
+
+proc attr(node, name) { return has_key(node.attrs, name) ? node.attrs[name] : "" }
+
+# What `step` allows: [the step, what it is counted from], or false for any.
+proc steps_of(node, kind) {
+    if not has_numbers(kind) {
+        return false
+    }
+    alloc said := attr(node, "step")
+    if u.lower(said) == "any" {
+        return false
+    }
+    alloc unit := {number: 1.0, range: 1.0, date: 86400000.0, month: 1.0, week: 604800000.0, time: 1000.0, "datetime-local": 1000.0}[kind]
+    alloc step := real(said)
+    step := step == false or step <= 0.0 ? (kind in ["time", "datetime-local"] ? 60.0 : 1.0) : step
+    for name in ["min", "value"] {
+        alloc base := number_of(kind, attr(node, name))
+        if type_of(base) != 1 {
+            return [step * unit, base * 1.0]
+        }
+    }
+    return [step * unit, kind == "week" ? -259200000.0 : 0.0]
+}
+
+# How often the step goes into the way to a number, when it does not go
+# exactly; false when it does.
+proc off_step(v, steps) {
+    alloc times := (v - steps[1]) / steps[0]
+    alloc near := floor(times + 0.5)
+    alloc room := 0.000000001 * u.max(1.0, u.max(times, -times))
+    return times - near > room or near - times > room ? times : false
+}
+
+# What is wrong with a control: the names that `validity` has for it, each
+# with the words for the user; {} when all is well. `value` is what it says
+# to scripts, `state` more about it: `raw` (what was typed), `on` (is it
+# checked, or one of its group?), `required` (or one of its group),
+# `typed` (has the user written it?), `asks` (what setCustomValidity said).
+proc wrong_with(node, value, state) {
+    alloc out := {}
+    alloc kind := kind_of(node)
+    alloc held := node.tag == "textarea" or node.tag == "input" and kind in ["text", "search", "url", "tel", "email", "password"]
+    alloc size := length(utf8.cps(value))
+    if state.asks != "" {
+        out.customError := state.asks
+    }
+    if state.required {
+        if kind == "checkbox" {
+            if not state.on {
+                out.valueMissing := "Please check this box if you want to proceed."
+            }
+        } elif kind == "radio" {
+            if not state.on {
+                out.valueMissing := "Please select one of these options."
+            }
+        } elif node.tag == "select" {
+            if not state.on {
+                out.valueMissing := "Please select an item in the list."
+            }
+        } elif value == "" and not (kind in ["range", "color"]) {
+            out.valueMissing := kind == "file" ? (has_key(node.attrs, "multiple") ? "Please select one or more files." : "Please select a file.") : "Please fill out this field."
+        }
+    }
+    if kind in ["number", "date", "month", "week", "time", "datetime-local"] and value == "" and state.raw != "" {
+        out.badInput := kind == "number" ? "Please enter a number." : "Please enter a valid value. The field is incomplete or has an invalid date."
+    }
+    if value == "" {
+        return out
+    }
+    if kind == "email" {
+        for each in has_key(node.attrs, "multiple") ? u.split(value, ",") : [value] {
+            if not is_mail(each) {
+                out.typeMismatch := mail_trouble(each)
+                break
+            }
+        }
+    } elif kind == "url" and not is_address(value) {
+        out.typeMismatch := "Please enter a URL."
+    }
+    if held and node.tag == "input" and has_key(node.attrs, "pattern") {
+        for each in kind == "email" and has_key(node.attrs, "multiple") ? u.split(value, ",") : [value] {
+            if not fits(node.attrs["pattern"], each) {
+                out.patternMismatch := "Please match the requested format."
+                break
+            }
+        }
+    }
+    if held and state.typed {
+        alloc least := digits(attr(node, "minlength"), 1, 9)
+        alloc most := digits(attr(node, "maxlength"), 1, 9)
+        if type_of(least) != 1 and size < least {
+            out.tooShort := f"Please lengthen this text to {least} characters or more (you are currently using {size} character{size == 1 ? "" : "s"})."
+        }
+        if type_of(most) != 1 and size > most {
+            out.tooLong := f"Please shorten this text to {most} characters or less (you are currently using {size} characters)."
+        }
+    }
+    if has_numbers(kind) {
+        alloc v := number_of(kind, value)
+        if type_of(v) == 1 {
+            return out
+        }
+        alloc low := number_of(kind, attr(node, "min"))
+        alloc high := number_of(kind, attr(node, "max"))
+        if kind == "range" {
+            low := type_of(low) == 1 ? 0.0 : low
+            high := u.max(low, type_of(high) == 1 ? 100.0 : high)
+        }
+        # (from ten in the evening to six in the morning)
+        alloc around := kind == "time" and type_of(low) != 1 and type_of(high) != 1 and low > high
+        if around {
+            if v < low and v > high {
+                out.rangeUnderflow := f"Value must be {attr(node, "min")} or later."
+                out.rangeOverflow := f"Value must be {attr(node, "max")} or earlier."
+            }
+        } else {
+            alloc plain := kind in ["number", "range"]
+            if type_of(low) != 1 and v < low {
+                out.rangeUnderflow := plain ? f"Value must be greater than or equal to {attr(node, "min")}." : f"Value must be {attr(node, "min")} or later."
+            }
+            if type_of(high) != 1 and v > high {
+                out.rangeOverflow := plain ? f"Value must be less than or equal to {attr(node, "max")}." : f"Value must be {attr(node, "max")} or earlier."
+            }
+        }
+        alloc steps := steps_of(node, kind)
+        if steps != false {
+            alloc times := off_step(v * 1.0, steps)
+            if times != false {
+                out.stepMismatch := near_values(node, kind, steps, times, high)
+            }
+        }
+    }
+    return out
+}
+
+proc mail_trouble(text) {
+    alloc at := u.find(text, "@")
+    if at < 0 {
+        return f"Please include an '@' in the email address. '{text}' is missing an '@'."
+    }
+    if at == 0 {
+        return f"Please enter a part followed by '@'. '{text}' is incomplete."
+    }
+    if at == length(text) - 1 {
+        return f"Please enter a part following '@'. '{text}' is incomplete."
+    }
+    return "Please enter an email address."
+}
+
+alloc NARROW := bytes_to_string([0xE2, 0x80, 0xAF])      # the narrow space in front of "PM"
+alloc MONTHS := u.words("January February March April May June July August September October November December")
+
+proc shown(kind, v) {
+    if kind == "month" {
+        alloc [year, month] := year_and_month(v)
+        return f"{MONTHS[int(month) - 1]} {int(year)}"
+    }
+    if kind == "time" {
+        # "13:05:30" is 01:05:30 PM here
+        alloc said := text_of(kind, v, "")
+        alloc hour := digits(said[:2], 2, 2)
+        return f"{padded((hour + 11) % 12 + 1, 2)}{said[2:]}{NARROW}{hour < 12 ? "AM" : "PM"}"
+    }
+    alloc x := floor(v + 0.5) == v ? f"{floor(v)}" : f"{v}"
+    return text_of(kind, v, x)
+}
+
+proc near_values(node, kind, steps, times, high) {
+    alloc under := steps[1] + floor(times) * steps[0]
+    alloc over := under + steps[0]
+    if type_of(high) != 1 and over > high {
+        return f"Please enter a valid value. The nearest valid value is {shown(kind, under)}."
+    }
+    return f"Please enter a valid value. The two nearest valid values are {shown(kind, under)} and {shown(kind, over)}."
+}
+
+# The order in which the user hears of what is wrong.
+alloc ORDER := ["customError", "valueMissing", "badInput", "typeMismatch", "patternMismatch", "tooLong", "tooShort", "rangeUnderflow", "rangeOverflow", "stepMismatch"]
+
+proc message(wrong) {
+    for name in ORDER {
+        if has_key(wrong, name) {
+            return wrong[name]
+        }
+    }
+    return ""
+}
