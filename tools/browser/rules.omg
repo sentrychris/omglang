@@ -1,0 +1,504 @@
+;;;omg
+
+# tools/browser/rules.omg
+#
+# The rules of a style sheet as scripts see them: cut out of its text, and written
+# again as CSSOM has it. What a page looks like css.omg finds out, from the text; as
+# long as no script changes a sheet, nothing here is asked.
+#
+#     rules.read("a{color:RED} @media print{b{top:0}}")    # a list of rules
+#     rules.text(rule)                                     # "a { color: red; }"
+#     rules.source(rules)                                  # text for css.omg
+#
+# A rule is a dict. Every one has
+#
+#     kind       "style", "media", "supports", ... (see TYPES)
+#     raw        its text as it was written, false once a script has changed it
+#     kids       the rules inside of it, or false for a kind that has none
+#
+# and what belongs to its kind: `selector`, `block` (declarations, as text until
+# somebody asks: use block()), `queries` (of @media and @import, a list of texts), `cond`,
+# `name`, `says` (what stands in a rule that is about no element: [[name, text], ...]).
+
+import "blocks.omg" as blocks
+import "css.omg" as css
+import "selectors.omg" as selectors
+import "tokens.omg" as tokens
+import "util.omg" as u
+
+# the number that `rule.type` says, and the interface
+alloc TYPES := {
+    style: [1, "CSSStyleRule"], "import": [3, "CSSImportRule"], media: [4, "CSSMediaRule"], "font-face": [5, "CSSFontFaceRule"],
+    page: [6, "CSSPageRule"], keyframes: [7, "CSSKeyframesRule"], keyframe: [8, "CSSKeyframeRule"], namespace: [10, "CSSNamespaceRule"],
+    "counter-style": [11, "CSSCounterStyleRule"], supports: [12, "CSSSupportsRule"], "font-feature-values": [14, "CSSFontFeatureValuesRule"],
+    layer: [0, "CSSLayerBlockRule"], layers: [0, "CSSLayerStatementRule"], property: [0, "CSSPropertyRule"], container: [0, "CSSContainerRule"],
+    scope: [0, "CSSScopeRule"], "starting-style": [0, "CSSStartingStyleRule"], nested: [0, "CSSNestedDeclarations"],
+    "view-transition": [0, "CSSViewTransitionRule"], "font-palette-values": [0, "CSSFontPaletteValuesRule"]
+}
+
+alloc GROUPS := ["media", "supports", "container", "layer", "scope", "starting-style"]
+alloc DEEPEST := 12            # css.omg does not look deeper
+
+# What may be said in rules that are about no element
+alloc SAYS := {
+    "font-face": u.words("font-family src font-style font-weight font-stretch font-display unicode-range font-variant font-feature-settings font-variation-settings ascent-override descent-override line-gap-override size-adjust"),
+    "counter-style": u.words("system symbols additive-symbols negative prefix suffix range pad fallback speak-as"),
+    property: ["syntax", "inherits", "initial-value"],
+    "view-transition": ["navigation", "types"],
+    "font-palette-values": ["font-family", "base-palette", "override-colors"],
+    "font-feature-values": []
+}
+
+# At the top of a sheet stand names of layers, then @import, then @namespace. One that
+# comes later than that does not count.
+alloc LATEST := {"import": 2, namespace: 3}
+
+# --- cutting ----------------------------------------------------------------------------------------
+
+proc piece(b, from, to) { return bytes_to_string(b[from:to]) }
+
+# The rules in b[i:end]. `inside`: "" for a sheet, "nest" for what stands in a rule for
+# elements, where there may be declarations too.
+proc cut(b, i, end, inside, depth) {
+    alloc out := []
+    alloc said := ""               # declarations that no rule came after yet
+    alloc spaces := {**{}}
+    alloc stage := 0               # what stands before it says whether an @import counts
+    loop i < end {
+        alloc c := b[i]
+        if u.is_space(c) or c == 59 and inside == "nest" {
+            i += 1
+            continue
+        }
+        if inside == "" and depth == 0 and (c == 60 and piece(b, i, u.min(i + 4, end)) == "<!--" or c == 45 and piece(b, i, u.min(i + 3, end)) == "-->") {
+            i += c == 60 ? 4 : 3
+            continue
+        }
+        alloc stop := css.opens(b, i, end, inside == "nest" or c == 64)
+        alloc is_own := c == 45 and i + 1 < end and b[i + 1] == 45 and stop < end and b[stop] == 123 and str_find(piece(b, i, stop), ":") > 0
+        if inside == "nest" and c != 64 and (stop >= end or b[stop] == 59 or is_own) {
+            # a declaration; those with "--" may hold brackets
+            loop is_own and stop < end and b[stop] != 59 {
+                stop := b[stop] == 123 ? u.min(css.block_end(b, stop + 1, end) + 1, end) : stop + 1
+            }
+            said += piece(b, i, u.min(stop, end)) + ";"
+            i := stop + 1
+            continue
+        }
+        if c != 64 and stop >= end {
+            # a selector that was not finished
+            break
+        }
+        alloc opens := stop < end and b[stop] == 123
+        alloc close := opens ? css.block_end(b, stop + 1, end) : stop
+        alloc rule := depth > DEEPEST ? false : c == 64 ? at_rule(b, i, stop, close, inside, depth) : style_rule(b, i, stop, close, inside, depth)
+        if rule != false and inside == "" and depth == 0 {
+            alloc late := stage > (has_key(LATEST, rule.kind) ? LATEST[rule.kind] : 4)
+            stage := u.max(stage, rule.kind == "layers" ? (stage > 1 ? 4 : 1) : rule.kind == "import" ? 2 : rule.kind == "namespace" ? 3 : 4)
+            rule := late ? false : rule
+            if rule != false and rule.kind == "namespace" {
+                spaces[u.lower(rule.prefix)] := rule.href
+                selectors.know(spaces)
+            }
+        }
+        if rule != false {
+            if length(blocks.read(said)) > 0 {
+                append(out, {kind: "nested", raw: said, kids: false, block: said})
+            }
+            said := ""
+            rule.raw := piece(b, i, u.min(close + 1, end)) + (close >= end ? (opens ? "}" : ";") : "")
+            append(out, rule)
+        }
+        i := close + 1
+    }
+    if length(blocks.read(said)) > 0 {
+        append(out, {kind: "nested", raw: said, kids: false, block: said})
+    }
+    return out
+}
+
+# Without the spaces around it, but with one that a backslash stands before
+proc trimmed(said) {
+    alloc text := u.trim(said)
+    alloc n := 0
+    loop n < length(text) and text[length(text) - 1 - n] == "\\" {
+        n += 1
+    }
+    return n % 2 == 1 ? text + " " : text
+}
+
+proc style_rule(b, from, open, close, inside, depth) {
+    alloc said := trimmed(piece(b, from, open))
+    alloc selector := inside == "nest" ? selectors.nested(said) : selectors.text(said)
+    if selector == false {
+        return false
+    }
+    alloc rule := {kind: "style", raw: false, selector: selector, block: "", kids: cut(b, open + 1, close, "nest", depth + 1)}
+    if length(rule.kids) > 0 and rule.kids[0].kind == "nested" {
+        rule.block := rule.kids[0].block
+        rule.kids := rule.kids[1:]
+    }
+    return rule
+}
+
+proc word_at(b, i, end) {
+    alloc from := i
+    loop i < end and (css.is_name_char(b[i]) or b[i] == 92) {
+        i += 1
+    }
+    return u.lower(piece(b, from, i))
+}
+
+proc first_word(said) {
+    alloc b := string_bytes(said)
+    return word_at(b, 0, length(b))
+}
+
+proc at_rule(b, from, stop, close, inside, depth) {
+    alloc name := word_at(b, from + 1, stop)
+    alloc said := u.trim(piece(b, from + 1 + length(string_bytes(name)), stop))
+    alloc opens := stop < length(b) and b[stop] == 123
+    if not opens {
+        return inside == "" and (depth == 0 or name == "layer") ? statement(name, said) : false
+    }
+    if name in GROUPS {
+        alloc rule := group(name, said)
+        if rule != false {
+            rule.kids := cut(b, stop + 1, close, inside, depth + 1)
+        }
+        return rule
+    }
+    if inside == "nest" {
+        return false
+    }
+    if name == "page" {
+        return {kind: "page", raw: false, selector: said, block: piece(b, stop + 1, close), kids: []}
+    }
+    if name == "keyframes" or name == "-webkit-keyframes" {
+        alloc called := name_of(said)
+        return called == false or u.lower(called) in ["none", "initial", "inherit", "unset", "revert", "revert-layer"] ? false : {kind: "keyframes", raw: false, name: called, at: name, kids: frames(b, stop + 1, close)}
+    }
+    if not has_key(SAYS, name) or name in ["property", "font-palette-values"] and not u.starts_with(said, "--") {
+        return false
+    }
+    alloc out := []
+    for key, text in css.plain_decls(b, stop + 1, close) {
+        alloc value := key in SAYS[name] ? descriptor(key, text) : false
+        if value != false {
+            append(out, [key, value, false, "", text])
+        }
+    }
+    return {kind: name, raw: false, name: said, kids: false, says: out}
+}
+
+# A name, or one in quotes
+proc name_of(said) {
+    alloc toks := tokens.read(said)
+    return toks != false and length(toks) == 1 and toks[0][0] in [1, 4] ? toks[0][1] : false
+}
+
+# A rule with others inside, without them yet
+proc group(name, said) {
+    alloc rule := {kind: name, raw: false, kids: []}
+    if name == "media" {
+        rule.queries := css.media_list(said)
+    } elif name == "supports" {
+        if not is_condition(said) {
+            return false
+        }
+        rule.cond := said
+    } elif name == "container" {
+        alloc first := first_word(said)
+        rule.name := first in ["", "not"] or str_find(said, first + "(") == 0 ? "" : said[:length(first)]
+        alloc query := u.trim(said[length(rule.name):])
+        alloc written := css.media_written(query)
+        rule.query := written == "not all" ? query : written
+    } elif name == "layer" {
+        rule.name := said == "" ? "" : css.layer_name(said)
+        return rule.name == false ? false : rule
+    } elif name == "scope" {
+        alloc toks := tokens.read(said)
+        rule.start := false
+        rule.end := false
+        for i, t in toks == false ? [] : toks {
+            if t[0] == 5 {
+                alloc key := i > 0 ? "end" : "start"
+                rule[key] := selectors.list(t[2], "lax")
+            }
+        }
+    }
+    return rule
+}
+
+# Something that @supports can ask, known or not
+proc is_condition(said) { return said != "" and (said[0] == "(" or str_find(u.lower(said), "not") == 0 or str_find(said, "(") > 0) }
+
+# A rule without a block
+proc statement(name, said) {
+    if name == "layer" {
+        alloc names := [css.layer_name(one) for one in u.split(said, ",")]
+        return false in names ? false : {kind: "layers", raw: false, kids: false, names: names}
+    }
+    if name != "import" and name != "namespace" {
+        return false
+    }
+    alloc toks := tokens.read(said)
+    if toks == false or length(toks) == 0 {
+        return false
+    }
+    if name == "namespace" {
+        alloc parts := [t for t in toks if t[0] != 0]
+        alloc prefix := parts[0][0] == 1 ? parts[0][1] : ""
+        alloc address := parts[length(parts) - 1]
+        return length(parts) != (prefix == "" ? 1 : 2) or not (address[0] in [4, 8]) ? false : {kind: "namespace", raw: false, kids: false, prefix: prefix, href: address[1]}
+    }
+    if not (toks[0][0] in [4, 8]) {
+        return false
+    }
+    alloc rule := {kind: "import", raw: false, kids: false, href: toks[0][1], layer: false, supports: false, queries: []}
+    alloc rest := u.trim(after_address(said))
+    if u.starts_with(u.lower(rest), "layer(") {
+        alloc close := bracket_end(rest, 6)
+        rule.layer := css.layer_name(rest[6:close])
+        rest := rule.layer == false ? rest : u.trim(rest[close + 1:])
+    } elif first_word(rest) == "layer" {
+        rule.layer := ""
+        rest := u.trim(rest[5:])
+    }
+    if u.starts_with(u.lower(rest), "supports(") {
+        alloc end := bracket_end(rest, 9)
+        rule.supports := u.trim(rest[9:end])
+        if not is_condition(rule.supports) and str_find(rule.supports, ":") <= 0 {
+            return false
+        }
+        rest := u.trim(rest[end + 1:])
+    }
+    rule.queries := css.media_list(rest)
+    return rule
+}
+
+proc after_address(said) {
+    alloc b := string_bytes(said)
+    alloc quote := b[0]
+    if quote == 34 or quote == 39 {
+        alloc i := 1
+        loop i < length(b) and b[i] != quote {
+            i += b[i] == 92 ? 2 : 1
+        }
+        return bytes_to_string(b[u.min(i + 1, length(b)):])
+    }
+    return said[bracket_end(said, 4) + 1:]
+}
+
+# Where the bracket is that closes the one before text[i]
+proc bracket_end(text, i) {
+    alloc depth := 1
+    alloc quote := ""
+    loop i < length(text) {
+        alloc ch := text[i]
+        if quote != "" {
+            quote := ch == quote ? "" : quote
+        } elif ch == "\"" or ch == "'" {
+            quote := ch
+        } elif ch == "(" {
+            depth += 1
+        } elif ch == ")" {
+            depth -= 1
+            if depth == 0 {
+                return i
+            }
+        }
+        i += 1
+    }
+    return i
+}
+
+proc frames(b, i, end) {
+    alloc out := []
+    loop i < end {
+        if u.is_space(b[i]) {
+            i += 1
+            continue
+        }
+        alloc open := css.opens(b, i, end, false)
+        if open >= end {
+            break
+        }
+        alloc close := css.block_end(b, open + 1, end)
+        alloc key := moment(piece(b, i, open))
+        if key != false {
+            append(out, {kind: "keyframe", raw: piece(b, i, close) + "}", kids: false, key: key, block: piece(b, open + 1, close)})
+        }
+        i := close + 1
+    }
+    return out
+}
+
+# "from, 50.0%" is "0%, 50%"; false when it is no moment
+proc moment(said) {
+    alloc out := []
+    for part in u.split(said, ",") {
+        alloc toks := tokens.read(u.trim(part))
+        if toks == false or length(toks) != 1 {
+            return false
+        }
+        alloc t := toks[0]
+        alloc word := t[0] == 1 ? u.lower(t[1]) : ""
+        if not (word in ["from", "to"]) and not (t[0] == 2 and t[2] == "%" and t[1] >= 0 and t[1] <= 100) {
+            return false
+        }
+        append(out, word == "from" ? "0%" : word == "to" ? "100%" : tokens.text(t))
+    }
+    return list_join(out, ", ")
+}
+
+# What a rule that is about no element says, as scripts see it
+proc descriptor(name, text) {
+    if name == "unicode-range" {
+        return list_join([u.upper(u.trim(part)) for part in u.split(text, ",")], ", ")
+    }
+    alloc toks := tokens.read(text)
+    if toks == false {
+        return false
+    }
+    if name == "font-family" and length(toks) == 1 and toks[0][0] == 4 and tokens.word(toks[0][1]) == toks[0][1] {
+        return toks[0][1]
+    }
+    alloc out := ""
+    for i, t in toks {
+        if t[0] == 5 and t[1] in ["format", "local"] and length(t[2]) > 0 {
+            alloc said := t[2][0][0] == 4 ? t[2][0][1] : list_join([tokens.text(part) for part in t[2]], "")
+            out += f"{t[1]}({tokens.string(said)})"
+        } elif t[0] == 0 and i + 1 < length(toks) and toks[i + 1][0] == 6 or t[0] == 0 and i > 0 and toks[i - 1][0] == 6 {
+            continue
+        } else {
+            out += t[0] == 6 ? ", " : tokens.text(t)
+        }
+    }
+    return out
+}
+
+# --- from outside -----------------------------------------------------------------------------------------
+
+proc bytes_of(text) { return css.strip_comments(string_bytes(text)) }
+
+# The rules of a sheet
+proc read(text) {
+    alloc b := bytes_of(text)
+    alloc out := cut(b, 0, length(b), "", 0)
+    selectors.know({**{}})
+    return out
+}
+
+# One rule and nothing else, or false
+proc one(text, inside) {
+    alloc b := bytes_of(text)
+    alloc from := 0
+    alloc end := length(b)
+    loop from < end and u.is_space(b[from]) {
+        from += 1
+    }
+    loop end > from and u.is_space(b[end - 1]) {
+        end -= 1
+    }
+    alloc stop := css.opens(b, from, end, inside == "nest" or from < end and b[from] == 64)
+    if stop >= end and (from >= end or b[from] != 64) {
+        return false
+    }
+    alloc close := stop < end and b[stop] == 123 ? css.block_end(b, stop + 1, end) : stop
+    if close < end - 1 or b[from] in [59, 125] or u.starts_with(piece(b, from, end), "<!--") or u.starts_with(piece(b, from, end), "-->") {
+        return false
+    }
+    alloc all := cut(b, from, end, inside, 0)
+    return length(all) == 1 ? all[0] : false
+}
+
+proc one_frame(text) {
+    alloc b := bytes_of(text)
+    alloc all := frames(b, 0, length(b))
+    return length(all) == 1 ? all[0] : false
+}
+
+# The declarations of a rule, as blocks.omg has them
+proc block(rule) {
+    if has_key(rule, "says") {
+        return rule.says
+    }
+    if type_of(rule.block) == 4 {
+        rule.block := blocks.read(rule.block)
+    }
+    return rule.block
+}
+
+# --- as text --------------------------------------------------------------------------------------------------
+
+proc head(rule) {
+    alloc kind := rule.kind
+    if kind == "style" {
+        return rule.selector
+    }
+    if kind == "media" {
+        return "@media " + list_join(rule.queries, ", ")
+    }
+    if kind == "supports" {
+        return "@supports " + rule.cond
+    }
+    if kind == "container" {
+        return "@container " + condition(rule)
+    }
+    if kind == "scope" {
+        return "@scope" + (rule.start == false ? "" : f" ({rule.start})") + (rule.end == false ? "" : f" to ({rule.end})")
+    }
+    if kind == "keyframes" {
+        return f"@{rule.at} {tokens.word(rule.name)}"
+    }
+    if kind == "keyframe" {
+        return rule.key
+    }
+    alloc name := kind == "page" ? rule.selector : has_key(rule, "name") ? rule.name : ""
+    return "@" + kind + (name == "" ? "" : " " + name)
+}
+
+proc condition(rule) { return rule.kind == "container" ? (rule.name == "" ? "" : rule.name + " ") + rule.query : rule.kind == "supports" ? rule.cond : list_join(rule.queries, ", ") }
+
+proc text(rule) {
+    alloc kind := rule.kind
+    if kind == "import" {
+        return f"@import url({tokens.string(rule.href)}){rule.layer == false ? "" : rule.layer == "" ? " layer" : f" layer({rule.layer})"}{rule.supports == false ? "" : f" supports({rule.supports})"}{length(rule.queries) == 0 ? "" : " " + list_join(rule.queries, ", ")};"
+    }
+    if kind == "namespace" {
+        return f"@namespace {rule.prefix == "" ? "" : rule.prefix + " "}url({tokens.string(rule.href)});"
+    }
+    if kind == "layers" {
+        return f"@layer {list_join(rule.names, ", ")};"
+    }
+    if kind == "nested" {
+        return blocks.text(block(rule))
+    }
+    if kind == "style" and length(rule.kids) > 0 {
+        alloc said := blocks.text(block(rule))
+        return rule.selector + " {\n" + (said == "" ? "" : "  " + said + "\n") + list_join([f"  {text(kid)}\n" for kid in rule.kids], "") + "}"
+    }
+    if has_key(rule, "says") or has_key(rule, "block") {
+        alloc says := has_key(rule, "says") ? list_join([f"{line[0]}: {line[1]};" for line in rule.says], " ") : blocks.text(block(rule))
+        return head(rule) + (says == "" ? " { }" : " { " + says + " }")
+    }
+    return head(rule) + (kind == "keyframes" ? " { \n" : " {\n") + list_join([f"  {text(kid)}\n" for kid in rule.kids], "") + "}"
+}
+
+# The same for css.omg: what no script has changed as it was written
+proc source(list) { return list_join([source_of(rule) for rule in list], "\n") }
+
+proc source_of(rule) {
+    if rule.raw != false {
+        return rule.raw
+    }
+    alloc said := has_key(rule, "says") ? text(rule) : has_key(rule, "block") ? blocks.meaning(block(rule)) : ""
+    if rule.kind == "nested" {
+        return said
+    }
+    if has_key(rule, "says") or rule.kids == false and not has_key(rule, "block") {
+        return text(rule)
+    }
+    return head(rule) + "{" + said + (rule.kids == false ? "" : source(rule.kids)) + "}"
+}
