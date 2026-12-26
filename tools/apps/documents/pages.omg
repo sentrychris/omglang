@@ -1,0 +1,1039 @@
+;;;omg
+
+# tools/apps/documents/pages.omg
+#
+# What the window of the document viewer shows and does, apart from
+# documents.omg so that tests/documents can drive it with no window on a
+# screen:
+#
+#     alloc v := Viewer(win, own.again(args), "")
+#     win.show(v.root)
+#     v.open("/home/ada/paper.pdf")
+
+import "std/path" as path
+import "std/str" as str
+import "../../lang/keys.omg" as keys
+import "../../lang/say.omg" as say
+import "../../ui/ui.omg" as ui
+import "../../ui/core.omg" as core
+import "../../ui/files.omg" as files
+import "../../ui/dialogs.omg" as dialogs
+import "../../ui/menus.omg" as menus
+import "../../pdf/forms.omg" as forms
+import "../../pdf/text.omg" as texts
+import "../../print/ask.omg" as printing
+import "keep.omg" as keep
+import "read.omg" as read
+import "view.omg" as view
+
+alloc KINDS := [[say.of("PDF documents"), [".pdf"]], [say.of("All files"), []]]
+alloc PATIENCE := 250              # ms after the last letter until a search begins
+alloc SIZES := [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0]
+
+proc percent(z) { return say.percent(round(z * 100)) }
+
+# Why a document cannot be shown, in the language of the desktop. Most reasons are whole
+# sentences, those of tools/pdf are not. From the system come others, which stay English.
+# say: "This file is empty.", "This is not a PDF document.", "There was not enough memory for it, or it is damaged."
+# say: "locked in a way that this program does not know"
+proc why_not(why) {
+    alloc says := say.of(why)
+    return why[-1:] == "." ? says : say.sentence(says)
+}
+
+# Only these are opened by a click, and only after the user has seen where they
+# lead: a document can hold any address.
+proc is_web(to) {
+    alloc s := core.lower(to[:8])
+    return str.starts_with(s, "http://") or str.starts_with(s, "https://") or str.starts_with(s, "mailto:")
+}
+
+class Viewer {
+    # helper: how to start the program that reads, see read.omg.
+    # memory: the file that keep.omg writes, "" for none.
+    proc init(win, helper, memory) {
+        self.win := win
+        self.helper := helper
+        self.memory := memory
+        self.state := keep.read_state(memory)
+        self.path := ""
+        self.doc := none               # what read.omg told of the document
+        self.reader := none
+        self.fresh := none             # reads another version of the same file
+        self.password := ""
+        self.stamp := none             # [when it was written, how large it is]
+        self.seen := none              # the same of a version that may still be being written
+        self.sent := {}                # keys of the pictures that were asked for
+        self.polling := false
+        self.told := ""                # said in the middle of the bar
+        self.old_stamp := none
+        self.past := []                # places from before a jump
+        self.next := []
+        self.page := -1                # the one that was said last
+        self.find_id := 0
+        self.find_timer := 0
+        self.searching := false
+        self.found := 0                # how many times
+        self.found_on := []            # pages, in order
+        self.found_from := 0
+        self.over := none              # the link under the pointer
+        self.full := false
+        self.form := none              # {closed, signed, sums}, when something can be filled in
+        self.form_state := 0           # which version of it is there, and
+        self.form_kept := 0            # which one is in the file
+        self.can := [false, false]     # undo, redo
+        self.agreed := false           # to change a document that somebody has signed
+        self.declined := none          # the stamp of a version of the file that is not wanted
+        self.then := none              # what comes after saving
+        self.copy_to := ""
+        self.asks := ui.open_file
+        self.asks_where := ui.save_file
+        self.start := none             # proc(address), opens it with another program; none: that is not possible
+        self.begin := none             # {page, present}: where the first document begins
+        self.make()
+        win.every(1000, proc() { self.look_again() })
+    }
+
+    # --- what is in the window ---
+
+    proc make() {
+        alloc v := ui.set(view.Paper(), {grow: 1, name: "Document"})
+        self.view := v
+        v.on_change := proc() { return self.tell() }
+        v.on_need := proc() { return self.need() }
+        v.on_link := proc(to) { return self.follow(to) }
+        v.on_over := proc(to) { return self.point(to) }
+        v.on_fill := proc(serial, f, value) { return self.fill(serial, f, value) }
+        v.menu := proc() { return self.menu_here() }
+        v.takes := {
+            offer: proc(k, load, part, held) { return load.kind == "paths" and length(load.data) == 1 ? say.of("Open it here") : "" },
+            take: proc(k, load, part, held) { return self.open(load.data[0]) },
+            wait: none
+        }
+        self.contents := ui.set(view.Contents(say.of("Contents"), proc(to) { return self.jump(to) }), {grow: 1, rows_high: 16})
+        self.thumbs := ui.set(view.Thumbs(say.of("Pages"), proc(i) { return self.jump({page: i, x: none, y: none}) }), {grow: 1})
+        self.thumbs.on_need := proc() { return self.need() }
+        self.tabs := ui.TabRow([say.of("Contents"), say.of("Pages")], self.state.tab, proc(at) { return self.set_tab(at) })
+        self.side := ui.set(ui.Box(ui.set(ui.Column([self.tabs, self.contents, self.thumbs]), {gap: 6})), {pad: 6, fill: "window", shown: self.state.side})
+
+        # what the button does stands in a menu too, with its key
+        proc small(icon, does, key, fn) {
+            return ui.set(ui.Button("", fn), {icon: icon, flat: true, name: does, tip: f"{say.of(does)} ({keys.shown(key)})"})
+        }
+        self.sider := small("menu", "Contents and pages", "F9", proc() { return self.show_side(not self.side.shown) })
+        self.before := small("up", "Previous page", "Ctrl+PageUp", proc() { return v.page_by(-1) })
+        self.after := small("down", "Next page", "Ctrl+PageDown", proc() { return v.page_by(1) })
+        self.number := ui.set(ui.Field("Page", "", none), {width: 56, tip: "The page to go to"})
+        self.number.on_enter := proc(f) { return self.go_typed() }
+        self.count := ui.set(ui.Label(""), {color: "muted"})
+        self.says := ui.set(ui.Label(""), {color: "muted", grow: 1, align: "center"})
+        self.smaller := small("minus", "Smaller", "Ctrl+-", proc() { return self.zoom(-1) })
+        self.size := ui.set(ui.Button("", proc() { return self.win_menu(self.size, self.size_items()) }), {flat: true, width: 72, name: "Size", tip: "How large the pages are"})
+        self.larger := small("plus", "Larger", "Ctrl++", proc() { return self.zoom(1) })
+        self.finder := small("search", "Find", "Ctrl+F", proc() { return self.show_find() })
+        self.keeper := ui.set(small("save", "Save", "Ctrl+S", proc() { return self.save_now(none) }), {shown: false})
+        self.head := ui.set(ui.Box(ui.set(ui.Row([self.sider, self.before, self.after, self.number, self.count, self.says, self.smaller, self.size, self.larger, self.finder, self.keeper]), {gap: 4})), {pad: 5, fill: "head"})
+
+        self.notice_says := ui.set(ui.paragraph(""), {grow: 1})
+        self.notice := ui.set(ui.Box(ui.set(ui.Row([
+            self.notice_says,
+            ui.Button("Close", proc() {
+                self.notice.show(false)
+                return self.win.set_focus(v)
+            })
+        ]), {gap: 8})), {pad: 8, fill: "hover", shown: false})
+
+        self.words := ui.set(ui.Field("Find", "", proc(f) { return self.typed() }), {hint: "Find in the document", icon: "search", width: 260})
+        self.words.on_enter := proc(f) { return self.go_found(1) }
+        self.exact := ui.Check("Capitals matter", false, proc(on) { return self.search() })
+        self.results := ui.set(ui.Label(""), {color: "muted", grow: 1})
+        self.bottom := ui.set(ui.Box(ui.set(ui.Row([
+            self.words,
+            small("up", "The one before", "Shift+F3", proc() { return self.go_found(-1) }),
+            small("down", "The next one", "F3", proc() { return self.go_found(1) }),
+            self.exact, self.results,
+            small("close", "Close", "Escape", proc() { return self.hide_find() })
+        ]), {gap: 6})), {pad: 5, fill: "head", shown: false})
+
+        self.bar := ui.MenuBar([
+            ["File", proc() {
+                return [
+                    ui.set(ui.item("Open...", "Ctrl+O", proc() { return self.ask() }), {icon: "open"}),
+                    ui.set(ui.item("Save", "Ctrl+S", proc() { return self.save_now(none) }), {icon: "save", enabled: self.is_changed()}),
+                    ui.set(ui.item("Save a copy...", "Ctrl+Shift+S", proc() { return self.ask_where() }), {enabled: self.path != "" and self.stamp != none}),
+                    ui.set(ui.item("Print...", "Ctrl+P", proc() { return self.print() }), {enabled: self.doc != none and printing.is_here()}),
+                    ui.set(ui.item("Properties", "Alt+Enter", proc() { return self.show_about() }), {icon: "info", enabled: self.doc != none}),
+                    ui.line(),
+                    ui.item("Quit", "Ctrl+Q", proc() { return self.quit() })
+                ]
+            }],
+            ["Edit", proc() {
+                return [
+                    ui.set(ui.item("Undo", "Ctrl+Z", proc() { return self.go_step("undo") }), {icon: "undo", enabled: self.can[0] or v.is_typing()}),
+                    ui.set(ui.item("Redo", "Ctrl+Y", proc() { return self.go_step("redo") }), {icon: "redo", enabled: self.can[1]}),
+                    ui.line(),
+                    ui.set(ui.item("Copy", "Ctrl+C", proc() { return self.copy() }), {icon: "copy", enabled: v.span() != none}),
+                    ui.set(ui.item("Select all", "Ctrl+A", proc() { return v.select_all() }), {enabled: self.doc != none}),
+                    ui.line(),
+                    ui.set(ui.item("Find...", "Ctrl+F", proc() { return self.show_find() }), {icon: "search", enabled: self.doc != none}),
+                    ui.set(ui.item("The next one", "F3", proc() { return self.go_found(1) }), {enabled: self.found > 0}),
+                    ui.set(ui.item("The one before", "Shift+F3", proc() { return self.go_found(-1) }), {enabled: self.found > 0})
+                ]
+            }],
+            ["View", proc() {
+                alloc there := self.doc != none
+                return [
+                    ui.set(ui.tick("Contents and pages", self.side.shown, proc(on) { return self.show_side(on) }), {key: "F9"}),
+                    ui.line(),
+                    ui.set(ui.item("Larger", "Ctrl++", proc() { return self.zoom(1) }), {icon: "plus", enabled: there}),
+                    ui.set(ui.item("Smaller", "Ctrl+-", proc() { return self.zoom(-1) }), {icon: "minus", enabled: there}),
+                    ui.set(ui.item("As on paper", "Ctrl+0", proc() { return v.zoom_to(1.0) }), {enabled: there}),
+                    ui.set(ui.item("As wide as the window", "Ctrl+2", proc() { return v.set_fit("width") }), {on: v.fit == "width", enabled: there}),
+                    ui.set(ui.item("The whole page", "Ctrl+1", proc() { return v.set_fit("page") }), {on: v.fit == "page", enabled: there}),
+                    ui.line(),
+                    ui.set(ui.tick("Two pages side by side", v.two, proc(on) { return v.set_two(on) }), {enabled: there}),
+                    ui.set(ui.item("Turn right", "Ctrl+R", proc() { return v.set_turn(v.turn + 90) }), {enabled: there}),
+                    ui.set(ui.item("Turn left", "Ctrl+Shift+R", proc() { return v.set_turn(v.turn - 90) }), {enabled: there}),
+                    ui.line(),
+                    ui.set(ui.item("Presentation", "F5", proc() { return self.present(true) }), {icon: "play", enabled: there})
+                ]
+            }],
+            ["Go", proc() {
+                alloc there := self.doc != none
+                return [
+                    ui.set(ui.item("Next page", "Ctrl+PageDown", proc() { return v.page_by(1) }), {enabled: there}),
+                    ui.set(ui.item("Previous page", "Ctrl+PageUp", proc() { return v.page_by(-1) }), {enabled: there}),
+                    ui.set(ui.item("First page", "Ctrl+Home", proc() { return self.jump({page: 0, x: none, y: none}) }), {enabled: there}),
+                    ui.set(ui.item("Last page", "Ctrl+End", proc() { return self.jump({page: length(v.sizes) - 1, x: none, y: none}) }), {enabled: there}),
+                    ui.set(ui.item("To page...", "Ctrl+G", proc() { return self.win.set_focus(self.number) }), {enabled: there}),
+                    ui.line(),
+                    ui.set(ui.item("Back", "Alt+Left", proc() { return self.go_back() }), {icon: "back", enabled: length(self.past) > 0}),
+                    ui.set(ui.item("Forward", "Alt+Right", proc() { return self.go_on() }), {icon: "forward", enabled: length(self.next) > 0})
+                ]
+            }]
+        ])
+        self.root := ui.set(ui.Column([
+            self.bar, self.head, self.notice,
+            ui.set(ui.Split(self.side, v), {part: 0.24, grow: 1}),
+            self.bottom
+        ]), {gap: 0})
+        self.win.shortcut("Ctrl+=", proc() { return self.zoom(1) })
+        self.win.shortcut("Ctrl+W", proc() { return self.quit() })
+        self.win.shortcut("F11", proc() { return self.present(not self.full) })
+        self.win.shortcut("Escape", proc() { return self.escape() })
+        self.show_tab()
+        v.set_says("file", say.fill("Open a document with {1}.", [keys.shown("Ctrl+O")]))
+        return self.tell()
+    }
+    proc win_menu(k, items) { return menus.open_at(self.win, items, k.x, k.y + k.h) }
+    proc size_items() {
+        alloc v := self.view
+        alloc there := self.doc != none
+        alloc out := [
+            ui.set(ui.item("As wide as the window", "", proc() { return v.set_fit("width") }), {on: v.fit == "width", enabled: there}),
+            ui.set(ui.item("The whole page", "", proc() { return v.set_fit("page") }), {on: v.fit == "page", enabled: there}),
+            ui.line()
+        ]
+        for z in SIZES { append(out, self.size_item(z)) }
+        return out
+    }
+    proc size_item(z) {
+        return ui.set(ui.item(percent(z), "", proc() { return self.view.zoom_to(z) }), {on: self.view.fit == "" and abs(self.view.zoom - z) < 0.005, enabled: self.doc != none})
+    }
+
+    # --- a document ---
+
+    proc open(p) { return self.leave(proc() { return self.open_now(p) }) }
+    proc open_now(p) {
+        p := path.normalize(p)
+        if not path.is_abs(p) { p := path.normalize(path.join(current_dir, p)) }
+        self.present(false)
+        self.remember()
+        self.stop()
+        self.path := p
+        self.doc := none
+        self.no_form()
+        self.password := ""
+        self.past := []
+        self.next := []
+        self.hide_find()
+        self.contents.set_outline([])
+        self.thumbs.set_document([], none)
+        self.win.set_title(path.basename(p) + " - " + say.of("Documents"))
+        self.stamp := stamp_of(p)
+        self.seen := self.stamp
+        if self.stamp == none {
+            alloc why := is_dir(p) ? say.of("This is a folder.") : file_exists(p) ? say.of("This file cannot be read.") : say.of("There is no such file.")
+            self.view.set_says("warning", why)
+            return self.tell()
+        }
+        self.view.set_says("", say.of("Reading..."))
+        self.reader := read.Reader(self.helper, p, proc(m, b) { return self.heard(m, b) })
+        self.tell()
+        return self.poll_soon()
+    }
+    proc stop() {
+        for r in [self.reader, self.fresh] { if r != none { r.stop() } }
+        self.reader := none
+        self.fresh := none
+        self.sent := {}
+        self.searching := false
+        return none
+    }
+    proc quit() { return self.leave(proc() { return self.quit_now() }) }
+    proc quit_now() {
+        self.remember()
+        self.stop()
+        return self.win.quit()
+    }
+    # The user closes the window. False: they are asked something first, and it goes after that.
+    proc may_close() {
+        self.view.settle()
+        if not self.is_changed() { return true }
+        self.leave(proc() { return self.win.shut_by_user() })
+        return false
+    }
+    # Do this, but ask first when something would be lost.
+    proc leave(then) {
+        self.view.settle()
+        if not self.is_changed() { return then() }
+        ui.dialog(self.win, "Save the changes?", dialogs.telling("question", say.fill("{1} has changes that are not saved.", [path.basename(self.path)])), [
+            ["Cancel", none, ""],
+            ["Don't save", proc() {
+                self.no_form()
+                then()
+                return true
+            }, ""],
+            ["Save", proc() {
+                self.save_now(then)
+                return true
+            }, "primary"]
+        ], none)
+        return none
+    }
+    # Where the reader is, for the next time.
+    proc remember() {
+        if self.memory == "" { return none }
+        alloc place := none
+        if self.doc != none and not self.full {
+            alloc v := self.view
+            alloc at := v.place()
+            if at != none { place := {path: self.path, page: at.page, dx: at.dx, dy: at.dy, fit: v.fit, zoom: v.zoom, turn: v.turn, two: v.two} }
+        }
+        keep.write_state(self.memory, self.side.shown, self.tabs.at, place)
+        self.state := keep.read_state(self.memory)
+        return none
+    }
+
+    # Go on with what is read.
+    proc poll() {
+        self.polling := false
+        if self.win.ended { return self.stop() }
+        if self.fresh != none and not self.fresh.ended { self.fresh.step(4) }
+        if self.reader != none { self.reader.step(12) }
+        if self.busy() { self.poll_soon() }
+        return none
+    }
+    proc busy() { return self.reader != none and self.reader.busy() or self.fresh != none and self.fresh.busy() }
+    proc poll_soon() {
+        if not self.polling {
+            self.polling := true
+            self.win.after(4, proc() { return self.polling ? self.poll() : none })
+        }
+        return none
+    }
+    # What is seen has changed: ask for what is missing.
+    proc need() {
+        if self.reader == none or self.doc == none { return none }
+        alloc list := self.view.wants()
+        if self.thumbs.usable() { list := [*list, *self.thumbs.wants()] }
+        alloc keys := {}
+        alloc new := length(list) < length(self.sent) // 2
+        for w in list {
+            keys[w[0]] := true
+            if not has_key(self.sent, w[0]) { new := true }
+        }
+        if new {
+            self.sent := keys
+            self.reader.ask({do: "want", list: list})
+        }
+        self.need_texts()
+        if self.reader.busy() { self.poll_soon() }
+        return none
+    }
+    proc need_texts() {
+        for i in self.view.texts_wanted() {
+            if length(self.reader.reading) >= 8 { break }
+            if not has_key(self.reader.reading, f"{i}") { self.reader.ask({do: "read", page: i}) }
+        }
+        return none
+    }
+
+    # An answer of the process that reads.
+    proc heard(m, b) {
+        alloc v := self.view
+        match m.kind {
+            case "document" { return self.arrived(m) }
+            case "locked" { return self.locked(m.wrong) }
+            case "failed" {
+                if self.reader != none { self.reader.stop() }
+                self.reader := none
+                self.doc := none
+                self.no_form()
+                self.hide_find()
+                v.set_says("warning", why_not(m.why))
+                self.contents.set_outline([])
+                self.thumbs.set_document([], none)
+                return self.tell()
+            }
+            case "picture", "missed" {
+                dict_delete(self.sent, m.key)
+                if m.key[:6] == "small/" { self.thumbs.give(m.key, m.kind == "missed" ? 0 : m.w, m.kind == "missed" ? 0 : m.h, b) } elif m.kind == "missed" { v.set_missed(m.key) } else { v.give(m.key, m.w, m.h, b) }
+                return length(self.sent) == 0 ? self.need() : none
+            }
+            case "page" {
+                v.set_text(m.page, texts.unpacked(m.text), m.links)
+                if v.hit != none and v.hit[0] == m.page and self.found_from == -2 {
+                    self.found_from := -1
+                    v.show_hit(m.page, v.hit[1])
+                }
+                self.need_texts()
+                if v.want_copy { self.copy() }
+                # the pointer may be on a link, or on text
+                return self.win.pointer_again(true)
+            }
+            case "form" { return self.form_came(m) }
+            case "filled" {
+                self.form_state := m.state
+                self.can := [m.undo, m.redo]
+                self.thumbs.renew(v.filled(m))
+                if m.serial == 0 and length(m.fields) > 0 { v.show_field(m.fields[0][0]) }
+                self.need()
+                return self.tell()
+            }
+            case "saved" { return self.saved(m, b) }
+            case "unsaved" {
+                self.then := none
+                return ui.message(self.win, "The file was not saved", why_not(m.says), "error")
+            }
+            case "found" { return m.id == self.find_id ? self.found_some(m.page, m.at) : none }
+            case "searched" {
+                if m.id != self.find_id { return none }
+                self.searching := false
+                return self.tell_found()
+            }
+        }
+        return none
+    }
+    proc arrived(m) {
+        self.doc := m
+        alloc v := self.view
+        alloc was := keep.place_of(self.state, self.path)
+        if was != none {
+            v.fit := was.fit
+            v.zoom := was.zoom
+            v.turn := was.turn
+            v.two := was.two
+        } else {
+            v.fit := "width"
+            v.turn := 0
+            v.two := false
+        }
+        self.sent := {}
+        self.page := -1
+        self.no_form()
+        v.set_document(m.sizes)
+        self.contents.set_outline(m.outline)
+        self.thumbs.set_document(m.sizes, m.labels)
+        # with no contents the pages are of more use
+        self.tabs.set_at(length(m.outline) == 0 ? 1 : self.state.tab)
+        self.show_tab()
+        if m.count == 0 { v.set_says("warning", say.of("There are no pages in this document.")) }
+        self.entitle()
+        if was != none and was.page < m.count { v.go_to({page: was.page, dx: was.dx, dy: was.dy}) }
+        if self.begin != none {
+            if self.begin.page >= 0 { v.go_page(self.begin.page) }
+            # the window comes first: only then it can take all of the screen
+            if self.begin.present { self.win.after(50, proc() { return self.present(true) }) }
+            self.begin := none
+        }
+        self.win.set_focus(v)
+        self.tell()
+        return self.need()
+    }
+    proc entitle() {
+        alloc title := str.trim(self.doc.info.title)
+        return self.win.set_title((title == "" ? path.basename(self.path) : title) + " - " + say.of("Documents"))
+    }
+    proc locked(wrong) {
+        self.view.set_says("lock", say.of("This document is locked."))
+        alloc f := ui.set(ui.Field("Password", "", none), {secret: true, width: 280})
+        if wrong { f.set_bad("That is not the password.") }
+        alloc says := wrong ? say.of("That is not the password. Capitals matter.") : say.of("This document can only be read with its password.")
+        ui.dialog(self.win, "Password", ui.set(ui.Column([ui.paragraph(says), ui.labelled(f)]), {gap: 12}), [
+            ["Cancel", none, ""],
+            ["Open", proc() {
+                self.password := f.text()
+                self.reader.ask({do: "unlock", password: f.text()})
+                self.view.set_says("", say.of("Reading..."))
+                return self.poll_soon()
+            }, "primary"]
+        ], none)
+        self.win.set_focus(f)
+        return self.tell()
+    }
+
+    # Once a second: has it been written again? What it has been changed to is
+    # read once it stays as it is, and shown when it could be read.
+    proc look_again() {
+        if self.path == "" or self.fresh != none and self.fresh.busy() { return none }
+        alloc now := stamp_of(self.path)
+        if now == self.stamp or now == none { return none }
+        if now != self.seen {
+            self.seen := now
+            return none
+        }
+        # what was filled in here would be lost: saving asks about it
+        if self.is_changed() { return none }
+        self.old_stamp := self.stamp
+        self.stamp := now
+        if self.doc == none { return self.open(self.path) }
+        if self.fresh != none { self.fresh.stop() }
+        self.fresh := read.Reader(self.helper, self.path, proc(m, b) { return self.fresh_heard(m) })
+        return self.poll_soon()
+    }
+    proc fresh_heard(m) {
+        if self.fresh == none { return none }
+        if m.kind == "failed" or m.kind == "locked" and m.wrong or m.kind == "document" and m.count == 0 {
+            # half of it, or something else: the old one stays
+            self.fresh.stop()
+            self.fresh := none
+            return none
+        }
+        if m.kind == "locked" { return self.fresh.ask({do: "unlock", password: self.password}) }
+        if m.kind != "document" { return none }
+        alloc r := self.fresh
+        self.fresh := none
+        if self.is_changed() {
+            # somebody began to write meanwhile
+            self.stamp := self.old_stamp
+            return r.stop()
+        }
+        if self.reader != none { self.reader.stop() }
+        self.reader := r
+        r.on := proc(m2, b) { return self.heard(m2, b) }
+        alloc v := self.view
+        alloc at := v.place()
+        self.doc := m
+        self.sent := {}
+        self.page := -1
+        self.no_form()
+        alloc top := self.contents.top
+        v.set_document(m.sizes)
+        self.contents.set_outline(m.outline)
+        self.contents.roll_to(top)
+        self.thumbs.set_document(m.sizes, m.labels)
+        self.entitle()
+        if at != none and m.count > 0 {
+            at.page := core.least_of(at.page, m.count - 1)
+            v.go_to(at)
+        }
+        if self.bottom.shown { self.search() } else { self.stop_search() }
+        self.tell()
+        return self.need()
+    }
+
+    # --- files ---
+
+    proc ask() {
+        return self.asks(self.win, {title: say.of("Open a document"), folder: self.path == "" ? current_dir : path.dirname(self.path), kinds: KINDS}, proc(p) { return self.open(p) })
+    }
+    proc ask_where() {
+        if self.path == "" { return none }
+        alloc from := self.path
+        return self.asks_where(self.win, {title: say.of("Save a copy"), folder: path.dirname(from), name: path.basename(from), kinds: KINDS}, proc(to) { return self.save(from, to) })
+    }
+    proc save(from, to) {
+        if path.normalize(to) == from { return self.save_now(none) }
+        if self.is_changed() {
+            self.copy_to := to
+            return self.ask_for("copy")
+        }
+        try { put_file(to, bytes_of(from)) } except e { ui.message(self.win, "The copy could not be saved", why_not(read.plain(e)), "error") }
+        return none
+    }
+
+    # The window of tools/print reads the file itself, and asks for its password again.
+    proc print() {
+        self.view.settle()
+        if self.is_changed() { return self.ask_for("print") }
+        return self.print_with(proc() { return printing.file(self.path) })
+    }
+    proc print_with(fn) {
+        try { fn() } except e {
+            ui.message(self.win, "It cannot be printed", say.about(path.basename(self.path), printing.why(e)), "error")
+        }
+        return none
+    }
+
+    # --- filling in ---
+
+    proc no_form() {
+        self.view.set_fields([])
+        self.form := none
+        self.form_state := 0
+        self.form_kept := 0
+        self.can := [false, false]
+        self.agreed := false
+        self.declined := none
+        self.then := none
+        self.notice.show(false)
+        self.keeper.show(false)
+        return none
+    }
+    # say: "The author of this document does not allow it to be filled in."
+    proc form_came(m) {
+        if length(m.fields) == 0 { return none }
+        self.form := m
+        self.view.set_fields(m.fields)
+        alloc open := self.view.has_open()
+        self.keeper.show(open)
+        alloc says := m.closed ? say.of(forms.CLOSED) : open and m.sums ? say.of("This form adds up sums in other programs. Here they have to be filled in by hand.") : ""
+        self.notice_says.set_text(says)
+        self.notice.show(says != "" and not self.full)
+        self.told := open and not m.closed ? say.of("This document can be filled in.") : ""
+        return self.tell()
+    }
+    # Is there something that is not in the file?
+    proc is_changed() { return self.form != none and (self.form_state != self.form_kept or length(self.view.pending) > 0 or self.view.is_typing()) }
+
+    # False while the user has to be asked first.
+    proc fill(serial, f, value) {
+        if self.reader == none { return false }
+        if self.form.signed and not self.agreed {
+            ui.confirm(self.win, "Change a signed document?", say.of("Somebody has signed this document. Other programs may say that the signature no longer fits when something is filled in after it."), "Fill in", false, proc() {
+                self.agreed := true
+                self.view.fill(f, value)
+                return self.tell()
+            })
+            return false
+        }
+        self.told := ""
+        self.reader.ask({do: "fill", serial: serial, id: f.id, value: value})
+        self.win.after(0, proc() { return self.tell() })
+        self.poll_soon()
+        return true
+    }
+    proc go_step(what) {
+        self.view.settle()
+        if self.reader == none { return none }
+        self.reader.ask({do: what})
+        return self.poll_soon()
+    }
+    # What a button of the form does.
+    proc push(to) {
+        if to.does == "reset" {
+            if self.form == none or not self.view.has_open() { return none }
+            self.view.settle()
+            self.reader.ask({do: "reset", names: to.names, but: to.but})
+            return self.poll_soon()
+        }
+        alloc says := to.does == "send" ? say.of("It would send the form over the internet. Save the document and send it yourself.") : say.of("It would start a small program that is in the document. Such programs are not run here.")
+        return ui.message(self.win, "This button does nothing here", says, "info")
+    }
+
+    # All of the document as it is now, for a file or a printer: saved() gets it.
+    proc ask_for(why) {
+        self.view.settle()
+        self.reader.ask({do: "save", why: why})
+        return self.poll_soon()
+    }
+    # Save it in its file. Then `then`, if not none and if it worked.
+    proc save_now(then) {
+        self.view.settle()
+        if self.reader == none or not self.is_changed() { return then == none ? none : then() }
+        alloc now := stamp_of(self.path)
+        proc go() {
+            self.then := then
+            return self.ask_for("file")
+        }
+        if now != none and now != self.stamp and now != self.declined {
+            ui.confirm(self.win, "Replace the file?", say.fill("Another program has changed {1} since it was opened here. Saving puts this document in its place.", [path.basename(self.path)]), "Replace", true, proc() {
+                self.declined := now
+                return go()
+            })
+            return none
+        }
+        return go()
+    }
+    proc saved(m, b) {
+        match m.why {
+            case "print" { return self.print_with(proc() { return printing.bytes(path.basename(self.path), b) }) }
+            case "copy" {
+                try { put_file(self.copy_to, b) } except e { ui.message(self.win, "The copy could not be saved", why_not(read.plain(e)), "error") }
+                return none
+            }
+        }
+        alloc then := self.then
+        self.then := none
+        try { put_file(self.path, b) } except e { return ui.message(self.win, "The file was not saved", say.about(path.basename(self.path), why_not(read.plain(e))), "error") }
+        self.stamp := stamp_of(self.path)
+        self.seen := self.stamp
+        self.form_kept := m.state
+        self.told := say.of("Saved")
+        self.tell()
+        return then == none ? none : then()
+    }
+
+    # --- where to ---
+
+    proc go_typed() {
+        alloc s := str.trim(self.number.text())
+        alloc to := -1
+        # what is printed on the page counts first
+        if self.doc != none and self.doc.labels != none {
+            for i, l in self.doc.labels { if to < 0 and core.lower(l) == core.lower(s) { to := i } }
+        }
+        if to < 0 {
+            try { to := int(s) - 1 } except e { }
+        }
+        if self.doc == none or to < 0 or to >= self.doc.count {
+            self.number.set_bad("There is no such page.")
+            return none
+        }
+        self.number.set_bad("")
+        self.jump({page: to, x: none, y: none})
+        self.win.set_focus(self.view)
+        self.page := -1
+        return self.tell()
+    }
+    # Go somewhere, so that one can come back.
+    proc jump(to) {
+        if to == none or self.doc == none { return none }
+        if not has_key(to, "page") { return self.follow(to) }
+        alloc at := self.view.place()
+        self.view.go_to(to)
+        alloc new := self.view.place()
+        if at != none and (at.page != new.page or at.dx != new.dx or at.dy != new.dy) {
+            append(self.past, at)
+            if length(self.past) > 200 { self.past := self.past[1:] }
+            self.next := []
+        }
+        return none
+    }
+    proc go_back() {
+        if length(self.past) == 0 { return none }
+        append(self.next, self.view.place())
+        return self.view.go_to(list_pop(self.past))
+    }
+    proc go_on() {
+        if length(self.next) == 0 { return none }
+        append(self.past, self.view.place())
+        return self.view.go_to(list_pop(self.next))
+    }
+    # A link: a page, a place on the internet, another file, or "NextPage".
+    proc follow(to) {
+        if to == none { return none }
+        if has_key(to, "page") { return self.jump(to) }
+        if has_key(to, "does") { return self.push(to) }
+        if has_key(to, "field") { return none }
+        if has_key(to, "step") {
+            match to.step {
+                case "NextPage" { return self.view.page_by(1) }
+                case "PrevPage" { return self.view.page_by(-1) }
+                case "FirstPage" { return self.jump({page: 0, x: none, y: none}) }
+                case "LastPage" { return self.jump({page: self.doc.count - 1, x: none, y: none}) }
+                case "GoBack" { return self.go_back() }
+                case "GoForward" { return self.go_on() }
+            }
+            return none
+        }
+        if has_key(to, "web") {
+            if not is_web(to.web) { return ui.message(self.win, "This link is not opened", to.web + "\n\n" + say.of("Only web pages and mail addresses are."), "warning") }
+            if self.start == none { return ui.message(self.win, "This page is on the internet", to.web, "info") }
+            return ui.confirm(self.win, "Open this address?", to.web, "Open", false, proc() {
+                try { self.start(to.web) } except e { ui.message(self.win, "It could not be opened", why_not(read.plain(e)), "error") }
+            })
+        }
+        if has_key(to, "file") {
+            alloc p := to.file
+            if not path.is_abs(p) { p := path.join(path.dirname(self.path), p) }
+            p := path.normalize(p)
+            if core.lower(p[length(p) - 4:]) != ".pdf" { return ui.message(self.win, "This link is not opened", to.file + "\n\n" + say.of("It leads to a file that is no document."), "warning") }
+            return ui.confirm(self.win, "Open another document?", p, "Open", false, proc() { return self.open(p) })
+        }
+        return none
+    }
+    proc point(to) {
+        self.over := to != none and (has_key(to, "field") or has_key(to, "does")) ? none : to
+        alloc says := ""
+        if to != none {
+            if has_key(to, "field") { says := to.field.label } elif has_key(to, "web") { says := to.web } elif has_key(to, "file") { says := to.file } elif has_key(to, "page") { says := say.fill("Page {1}", [self.label_of(to.page)]) }
+        }
+        return self.view.set_note(says)
+    }
+
+    # --- how it is looked at ---
+
+    proc zoom(by) {
+        alloc v := self.view
+        alloc s := v.sight()
+        return v.zoom_by(by, s[0] + s[2] // 2, s[1] + s[3] // 3)
+    }
+    proc show_side(on) {
+        if self.full { return none }
+        self.side.show(on)
+        self.need()
+        return self.remember()
+    }
+    proc set_tab(at) {
+        self.show_tab()
+        self.need()
+        return self.remember()
+    }
+    proc show_tab() {
+        self.contents.show(self.tabs.at == 0)
+        self.thumbs.show(self.tabs.at == 1)
+        return none
+    }
+    # Pages one by one on all of the screen.
+    proc present(on) {
+        if on == self.full or on and self.doc == none { return none }
+        if on {
+            self.remember()
+            self.had := [self.side.shown, self.bottom.shown, self.view.place()]
+        }
+        self.full := on
+        for k in [self.bar, self.head] { k.show(not on) }
+        if on { self.notice.show(false) }
+        self.side.show(not on and self.had[0])
+        self.bottom.show(not on and self.had[1])
+        alloc i := self.view.at()
+        self.view.set_alone(on)
+        if not on and self.had[2] != none and self.had[2].page == i { self.view.go_to(self.had[2]) }
+        self.win.set_full(on)
+        self.win.set_focus(self.view)
+        # the document may have changed meanwhile
+        if self.bottom.shown and self.found == 0 { self.search() }
+        self.win.set_shape("arrow")
+        return none
+    }
+    proc escape() {
+        if self.full { return self.present(false) }
+        if self.bottom.shown { return self.hide_find() }
+        return self.view.forget()
+    }
+
+    # --- text ---
+
+    # The text of pages that were not read yet comes first.
+    proc copy() {
+        alloc v := self.view
+        alloc s := v.selected_text()
+        v.want_copy := s == none
+        if s == none {
+            self.need_texts()
+            self.tell()
+            return self.poll_soon()
+        }
+        if s != "" { self.win.copy(s) }
+        return self.tell()
+    }
+    proc menu_here() {
+        alloc out := []
+        alloc to := self.over
+        if to != none {
+            append(out, ui.item("Open the link", "", proc() { return self.follow(to) }))
+            if has_key(to, "web") { append(out, ui.item("Copy the address", "", proc() { return self.win.copy(to.web) })) }
+            append(out, ui.line())
+        }
+        append(out, ui.set(ui.item("Copy", "Ctrl+C", proc() { return self.copy() }), {icon: "copy", enabled: self.view.span() != none}))
+        append(out, ui.set(ui.item("Select all", "Ctrl+A", proc() { return self.view.select_all() }), {enabled: self.doc != none}))
+        return out
+    }
+
+    proc show_find() {
+        if self.doc == none or self.full { return none }
+        alloc s := self.view.selected_text()
+        if s != none and s != "" and length(s) < 80 and str_find(s, "\n") < 0 { self.words.set_text(s) }
+        self.bottom.show(true)
+        self.win.set_focus(self.words)
+        self.words.edit.select_all()
+        self.words.damage()
+        return self.search()
+    }
+    proc hide_find() {
+        self.bottom.show(false)
+        self.win.cancel(self.find_timer)
+        self.stop_search()
+        self.win.set_focus(self.view)
+        return none
+    }
+    proc stop_search() {
+        self.find_id += 1
+        self.found := 0
+        self.found_on := []
+        self.view.hits := {}
+        self.view.hit := none
+        self.view.damage()
+        if self.searching and self.reader != none { self.reader.ask({do: "find", id: self.find_id, words: "", exact: false, from: 0}) }
+        self.searching := false
+        self.results.set_text("")
+        return none
+    }
+    proc typed() {
+        self.win.cancel(self.find_timer)
+        self.find_timer := self.win.after(PATIENCE, proc() { return self.search() })
+        return none
+    }
+    proc search() {
+        self.win.cancel(self.find_timer)
+        self.stop_search()
+        alloc words := str.trim(self.words.text())
+        if words == "" or self.reader == none or self.doc == none { return none }
+        self.searching := true
+        self.found_from := self.view.at()
+        self.reader.ask({do: "find", id: self.find_id, words: words, exact: self.exact.on, from: self.found_from})
+        self.tell_found()
+        return self.poll_soon()
+    }
+    proc found_some(page, at) {
+        alloc v := self.view
+        v.hits[page] := at
+        self.found += length(at)
+        alloc k := length(self.found_on)
+        loop k > 0 and self.found_on[k - 1] > page { k -= 1 }
+        self.found_on := [*self.found_on[:k], page, *self.found_on[k:]]
+        if v.hit == none { self.show_found(page, 0) } else { v.damage() }
+        return self.tell_found()
+    }
+    proc show_found(page, i) {
+        # its place on the page is known when the text of it is there
+        self.found_from := self.view.text_of(page) == none ? -2 : -1
+        self.view.show_hit(page, i)
+        self.need()
+        return self.tell_found()
+    }
+    proc go_found(by) {
+        alloc v := self.view
+        if v.hit == none { return self.search() }
+        alloc [page, i] := v.hit
+        i += by
+        if i < 0 or i >= length(v.hits[page]) {
+            alloc k := 0
+            for n, p in self.found_on { if p == page { k := n } }
+            alloc n := length(self.found_on)
+            page := self.found_on[(k + by + n) % n]
+            i := by > 0 ? 0 : length(v.hits[page]) - 1
+        }
+        return self.show_found(page, i)
+    }
+    proc tell_found() {
+        alloc v := self.view
+        if self.found == 0 { return self.results.set_text(self.searching ? say.of("Searching...") : say.of("It is not in the document.")) }
+        alloc n := v.hit[1] + 1
+        for p in self.found_on { if p < v.hit[0] { n += length(v.hits[p]) } }
+        return self.results.set_text(self.searching ? say.fill("{1} so far", [say.number(self.found)]) : say.fill("{1} of {2}", [n, self.found]))
+    }
+
+    # --- what is said about it ---
+
+    proc label_of(i) { return self.doc == none or self.doc.labels == none or i >= length(self.doc.labels) ? f"{i + 1}" : self.doc.labels[i] }
+    proc tell() {
+        alloc there := self.doc != none and length(self.view.sizes) > 0
+        alloc at := self.view.at()
+        for k in [self.before, self.after, self.number, self.smaller, self.size, self.larger, self.finder] { k.enable(there) }
+        if there {
+            self.before.enable(at > 0)
+            self.after.enable(at + (self.view.two ? 2 : 1) < self.doc.count)
+        }
+        self.size.set_text(there ? percent(self.view.zoom_now()) : "")
+        self.says.set_text(self.view.want_copy ? say.of("Reading what is to be copied...") : self.told)
+        self.keeper.enable(self.is_changed())
+        if not there {
+            self.number.set_text("")
+            self.count.set_text("")
+            self.page := -1
+        } elif at != self.page {
+            self.page := at
+            alloc label := self.label_of(at)
+            self.number.set_text(label)
+            self.number.set_bad("")
+            self.count.set_text(label == f"{at + 1}" ? say.fill("of {1}", [self.doc.count]) : say.fill("({1} of {2})", [at + 1, self.doc.count]))
+            self.thumbs.set_at(at)
+            self.contents.set_page(at)
+        }
+        return none
+    }
+    proc show_about() {
+        if self.doc == none { return none }
+        alloc rows := []
+        proc row(name, says) { if says != "" { append(rows, [ui.set(ui.Label(name), {color: "muted"}), ui.set(ui.paragraph(says), {name: name})]) } }
+        alloc i := self.doc.info
+        row(say.of("Title"), i.title)
+        row(say.of("Author"), i.author)
+        row(say.of("Subject"), i.subject)
+        row(say.of("Keywords"), i.keywords)
+        row(say.of("Made with"), i.creator)
+        row(say.of("Written by"), i.producer)
+        row(say.of("Made"), i.created)
+        row(say.of("Changed"), i.changed)
+        row(say.of("Pages"), f"{self.doc.count}")
+        if self.doc.count > 0 {
+            alloc s := self.view.sizes[self.view.at()]
+            row(say.of("Size of this page"), paper_name(s))
+        }
+        row(say.of("File"), path.basename(self.path))
+        row(say.of("Folder"), path.dirname(self.path))
+        if self.stamp != none { row(say.of("Size of the file"), files.size_text(self.stamp[1])) }
+        return ui.dialog(self.win, "Properties", ui.set(ui.Grid(rows), {columns: [1], width: 420}), [["Close", none, "primary"]], none)
+    }
+}
+
+# "210 × 297 mm (A4)"
+proc paper_name(size) {
+    alloc a := round(size[0] / 72 * 254) / 10
+    alloc b := round(size[1] / 72 * 254) / 10
+    alloc name := ""
+    alloc low := a < b ? a : b
+    alloc high := a < b ? b : a
+    for [n, x, y] in [["A3", 297, 420], ["A4", 210, 297], ["A5", 148, 210], ["B5", 176, 250], ["Letter", 215.9, 279.4], ["Legal", 215.9, 355.6], ["Tabloid", 279.4, 431.8]] {
+        if abs(low - x) < 1.5 and abs(high - y) < 1.5 { name := f" ({n})" }
+    }
+    return say.fill("{1} × {2} mm", [round(a), round(b)]) + name
+}
+
+proc bytes_of(p) {
+    alloc h := file_open(p, "rb")
+    try { return file_read(h) } finally { file_close(h) }
+}
+# Beside it first: when the disk is full, or the machine stops, the old one is still whole. A
+# file that others see under another name or as somebody else's keeps its place.
+proc put_file(p, b) {
+    alloc was := none
+    try { was := file_info(p) } except e { }
+    if was != none and (was.kind != "file" or was.links > 1 or was.uid != file_info(path.dirname(p), true).uid) { return write_to(p, b) }
+    alloc temp := f"{p}.{getpid()}"
+    try {
+        write_to(temp, b)
+        if was != none { chmod(temp, was.mode) }
+        file_rename(temp, p)
+    } except e {
+        try { file_remove(temp) } except e2 { }
+        raise(read.plain(e))
+    }
+    return none
+}
+proc write_to(p, b) {
+    alloc h := file_open(p, "wb")
+    try { file_write(h, b) } finally { file_close(h) }
+    if file_size(p) != length(b) { raise(say.of("not all of it could be written: is the disk full?")) }
+    return none
+}
+
+proc stamp_of(p) {
+    try {
+        if is_dir(p) { return none }
+        return [file_mtime(p), file_size(p)]
+    } except e { return none }
+}
