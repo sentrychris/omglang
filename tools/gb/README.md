@@ -2,7 +2,7 @@
 
 A **Game Boy (DMG)**, **Game Boy Color (GBC)**, and **Game Boy Advance (GBA)** emulator written entirely in OMG — Sharp SM83 + ARM7TDMI CPUs, MMU/MBC1–5 + RTC, GBA Flash/SRAM/EEPROM/GPIO RTC, scanline PPUs (GB/GBC + GBA Modes 0–5, Affine, Windows & Blending), stereo APUs (GB PSG + GBA Direct Sound DMA FIFOs), HLE GBA BIOS, SM83 & ARM/THUMB assemblers, PNG encoder, TCP Game Link Cable, and a full desktop GUI frontend with menus, file browser, and live status bar — with zero external libraries.
 
-Compiled with `omg --build`, `omggb` produces a single standalone native executable of about 7 MB that runs both bundled games at **60 FPS with stereo audio** interactively, and without a window, on one core of a 2.3 GHz Xeon, at about **2,700 FPS** for **STAR BOY** (GBC) and **830 FPS** for **HYPER STAR ADVANCE** (GBA).
+Compiled with `omg --build`, `omggb` produces a single standalone native executable of about 3.5 MB that runs both bundled games at **60 FPS with stereo audio** interactively, and without a window, on one core of a 2.3 GHz Xeon, at about **6,100 FPS** for **STAR BOY** (GBC) and **2,500 FPS** for **HYPER STAR ADVANCE** (GBA).
 
 ---
 
@@ -267,7 +267,7 @@ Example headless `--frames 60 --crc --screenshot` output (GBA):
 
 ```text
 screenshot: hyperstar.png (240x160, 115433 bytes)
-frames=60 fb_crc=0xae3b2c8c audio_crc=0x1a4329be serial=none fps=821.9
+frames=60 fb_crc=0xae3b2c8c audio_crc=0x049d2e84 serial=none fps=2500.0
 ```
 
 ### Complete Option Reference
