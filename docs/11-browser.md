@@ -122,6 +122,26 @@ otherwise.
 Windows that a private window opens are private as well. They start with
 its cookies, and from then on each has its own.
 
+## Names and passwords that a server asks for
+
+Some servers want to know who you are before they show any page: routers,
+cameras, places where programs are tried out ("HTTP authentication", the
+ways Basic and Digest). A small window with two fields hangs from the bar
+then, and what was on show before is gone, so that nothing of another page
+stands around it. It says which server asks, all of its name, and whether
+others on the way could read what you type. What the server would like to
+have written there is left out: it could pass for something else.
+
+The bar can be used meanwhile, and whoever goes somewhere else there does
+not have to answer. After *Cancel* or Escape there is the page that the
+server has for strangers. The browser asks for pages that you go to,
+never for what a page wants to have: a picture or a script gets what is
+known, or nothing.
+
+Name and password are kept until the window closes, or until you have the
+browser forget everything, and never on the disk. A window that a page
+opens knows them from the start, a private one that you open does not.
+
 ## Files from the web
 
 What the browser cannot show, and what a server says is to be saved
@@ -223,6 +243,7 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `site.omg` | 380 | What a page may do outside of itself, and what it says about where it is. |
 | `csp.omg` | 420 | The rules that a page brings itself, and checksums. |
 | `cookies.omg` | 480 | Cookies: which are taken, and which go to whom. |
+| `logins.omg` | 260 | Names and passwords that a server asks for itself (Basic, Digest). `md5.omg` is for old ones of these servers, and for nothing else. |
 | `https.omg` | 180 | Which servers are only asked over HTTPS. |
 | `profile.omg`, `../lib/keep.omg` | 1,540 | What is still known in the next run; the files for that. |
 | `windows.omg` | 80 | Opening another window, which is another program. |
@@ -278,6 +299,7 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `states.omg` | 160 | Which elements the mouse is over, which has the keyboard, which fields are right: what `:hover` and the like ask. |
 | `mouse.omg` | 230 | What scripts hear of the mouse: pointer events and mouse events, clicks in a row, who has caught it. |
 | `picker.omg` | 300 | The panel in which the user chooses files. |
+| `asking.omg` | 250 | The one in which they type a name and a password. |
 | `blobs.omg` | 330 | `Blob`, `File` and `FileReader` for scripts. |
 | `streams.omg` | 2,760 | `ReadableStream`, `WritableStream`, `TransformStream` and what changes text and bytes on their way through them. |
 | `params.omg` | 560 | `Headers`, `FormData` and `URLSearchParams`: values under names. |
@@ -325,6 +347,11 @@ more headers are put into what it returns.
   `HttpOnly`, `SameSite`, `Max-Age`, `Expires`, and the names that begin
   with `__Secure-` and `__Host-`. At most 180 for each owner of a name
   and 3,000 in all, none for longer than 400 days.
+- Logins that a server asks for (`401`, Basic and Digest with MD5 or
+  SHA-256), see `logins.omg`. They go along without being asked for in
+  the folder where they were wanted and below it. For a page of another
+  site only a link leads there with them, as with cookies: neither its
+  forms nor its pictures. The password for a proxy (`407`) is missing.
 - Through a proxy when asked: plain requests are handed to it, HTTPS
   goes through a `CONNECT` tunnel.
 - `file:` reads from the disk and turns a directory into a page listing
@@ -365,9 +392,9 @@ letters outside of ASCII, and `127.0.0.1` for `2130706433` and `0x7f.1`.
 A name that is not possible is no address: one with letters that cannot be
 seen, say, or one that would look different depending on what stands
 around it. A name and a password in an address
-(`https://me:secret@example.com/`) are left out before the browser goes
+(`https://me:secret@example.com/`) are taken out before the browser goes
 there, so that the address bar never begins with something that looks like
-another site; pictures, scripts and style sheets with such addresses are
+another site. The server gets them when it asks for a login. Pictures, scripts and style sheets with such addresses are
 not fetched, and `fetch()` refuses them.
 
 What is missing here: rules in a `<meta>` count for the whole page, also

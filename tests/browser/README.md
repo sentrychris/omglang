@@ -105,6 +105,7 @@ Where the expected answers come from:
 | `pages/js/arrive.html`, `want/js-arrive.txt` | `load` and `error` of `<link>` and `<style>`, when they are changed, taken out and put back | Chromium, as for `net.html` |
 | `pages/js/csp.html`, `csp-end.js`, `want/js-csp.txt` | a page with a `Content-Security-Policy`, which tries what that rules out | Chromium, as for `sites.html` |
 | `pages/js/sites.html`, `sites-end.js`, `want/js-sites.txt` | a page of `www.example.com` that asks its own site and two others for everything in every way (`fetch`, `XMLHttpRequest`, scripts, style sheets, a form, `pushState`), and what the servers heard | Chromium, with `--host-resolver-rules` that lead every name to `server.omg`, which plays all the sites. The browser goes through the same server as its proxy |
+| `pages/js/logins.html`, `logins-end.js`, `want/js-logins.txt` | logins that a server asks for itself, in seven ways: when a request has one, which, and what other servers hear | Chromium, as for `sites.html`; the server checks that each answer is right |
 | `memory.sh`, `memory.script`, `pages/js/forget.html` | what is still known in the next run, in another browser at the same time, after one was stopped by force; a page that wants the user to lose it; a user who looks at the history in a window (`omg-desktop --script`) | by hand: what was put in has to come out, and the files are searched for what was forgotten |
 
 | `files.txt` | 245 answers of servers (address, headers) and what the file is called then | made up at random, and answered by Chromium; changed by hand where the browser is more careful on purpose (devices, `.lnk`, a `-` in front, only the last part of a name with folders) |
@@ -114,6 +115,7 @@ Where the expected answers come from:
 | `choosing.script`, `pages/js/choosing.html` | the same user in menus with groups, with several choices, with Ctrl, Shift and the wheel; and a box that stays where it is, in something see-through that also holds glass | Chromium, with the same clicks |
 | `rolling.script`, `pages/js/rolling.html` | the same user with a wheel, keys and the bars of boxes that scroll in boxes that scroll | Chromium, with the same steps; by hand for the bars, which look different on each system |
 | `sending.script`, `pages/js/sending.html` | a user who fills in a form, forgets a field, clicks labels, presses Enter, and chooses files | Chromium, with the same steps; by hand for the files |
+| `login.script` | a user whom servers ask for a name and a password: wrong ones, right ones, none, another window, going elsewhere; what the server heard | by hand |
 | `pointing.script`, `pages/js/pointing.html` | the mouse over a menu that opens, buttons, a field, a slider that catches it: which rules hold, and what the page hears | Chromium, with the same steps |
 | `trouble.script`, `pages/js/trouble.html` | a user who goes elsewhere, types and closes windows while files come, and pages that want more than they may have | by hand; each step is a mistake that a review has found |
 | `bookmarks.sh`, `bookmarks.script`, `pages/bookmarks.html` | bookmarks, and a file with them as other browsers write it | by hand |
