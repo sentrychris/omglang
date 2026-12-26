@@ -142,10 +142,10 @@ proc bpf_check_words(code, n) {
 # === Running ========================================================================
 
 # `size` bytes of the packet of `len` bytes at `base`, as a number, or -1.
-proc bpf_read(base, len, off, size) {
+proc bpf_read(base, len, off, size, net, link) {
     alloc at := base + off
     if off < 0 {
-        alloc from := off >= BPF_NET ? bpf_net : bpf_link
+        alloc from := off >= BPF_NET ? net : link
         if from == 0 or off < BPF_LINK {
             return -1
         }
@@ -217,8 +217,18 @@ proc bpf_calc(what, a, v) {
     return a ^ v
 }
 
-# How many of the `len` bytes at `base` the filter keeps. Under the lock of the network.
+# How many of the `len` bytes at `base`, a packet, the filter keeps. Under the lock of the
+# network.
 proc bpf_run(filter, base, len) {
+    return bpf_run_on(filter, base, len, bpf_words, 1)
+}
+
+# The same with memory of the caller's. With `packet` 0 it is no packet but a message of
+# another kind of socket. There is nothing to know about that but its bytes, which stand where
+# the IP header would.
+proc bpf_run_on(filter, base, len, words, packet) {
+    alloc net := packet != 0 ? bpf_net : base
+    alloc link := packet != 0 ? bpf_link : 0
     alloc at := filter + BPF_CODE
     alloc a := 0
     alloc x := 0
@@ -228,7 +238,7 @@ proc bpf_run(filter, base, len) {
         alloc part := op & 7
         if part == 0 {
             if op == 0x60 {
-                a := __peek32(bpf_words + k * 4)
+                a := __peek32(words + k * 4)
             } elif op == 0x00 {
                 a := k
             } elif op == 0x80 {
@@ -236,10 +246,12 @@ proc bpf_run(filter, base, len) {
             } else {
                 alloc off := to_int(k)
                 if op < 0x40 and off < 0 and off >= BPF_ABOUT {
-                    a := off - BPF_ABOUT == 40 ? a ^ x : bpf_about(off - BPF_ABOUT, base, len)
+                    off -= BPF_ABOUT
+                    if packet == 0 and (off == 8 or off == 28) { return 0 }     # it came over no card
+                    a := off == 40 ? a ^ x : (packet != 0 or off == 36 or off == 56 ? bpf_about(off, base, len) : 0)
                 } else {
                     if op >= 0x40 { off := to_int((x + k) & 0xFFFFFFFF) }
-                    a := bpf_read(base, len, off, (op & 0x18) == 0 ? 4 : ((op & 0x18) == 8 ? 2 : 1))
+                    a := bpf_read(base, len, off, (op & 0x18) == 0 ? 4 : ((op & 0x18) == 8 ? 2 : 1), net, link)
                     if a < 0 { return 0 }
                 }
             }
@@ -267,17 +279,17 @@ proc bpf_run(filter, base, len) {
             a := bpf_calc(how, a, v) & 0xFFFFFFFF
         } elif part == 1 {
             if op == 0x01 { x := k }
-            if op == 0x61 { x := __peek32(bpf_words + k * 4) }
+            if op == 0x61 { x := __peek32(words + k * 4) }
             if op == 0x81 { x := len }
             if op == 0xB1 {                 # how long the header is whose first byte that is
-                x := bpf_read(base, len, to_int(k), 1)
+                x := bpf_read(base, len, to_int(k), 1, net, link)
                 if x < 0 { return 0 }
                 x := (x & 15) * 4
             }
         } elif part == 7 {
             if op == 7 { x := a } else { a := x }
         } else {
-            __poke32(bpf_words + k * 4, part == 2 ? a : x)
+            __poke32(words + k * 4, part == 2 ? a : x)
         }
         at += BI_SIZE
     }
@@ -294,14 +306,9 @@ alloc SO_ATTACH_FILTER  := 26              # asked for, it gives the filter back
 alloc SO_DETACH_FILTER  := 27
 alloc SO_LOCK_FILTER    := 44
 
-# `prog` has a struct sock_fprog: how many instructions there are, and where.
-proc bpf_attach(p, sk, prog, size) {
-    if size != 16 {
-        return 0 - EINVAL
-    }
-    if tk(sk, SK_CODE_STAYS) != 0 {
-        return 0 - EPERM
-    }
+# A filter that a program gives us, checked, or an error. `prog` has a struct sock_fprog: how
+# many instructions there are, and where.
+proc bpf_take(p, prog) {
     alloc n := __peek16(prog)
     alloc from := __peek64(prog + 8)
     if n == 0 or n > BPF_MOST or from == 0 {
@@ -312,12 +319,28 @@ proc bpf_attach(p, sk, prog, size) {
         return 0 - ENOMEM
     }
     __poke64(new, n)
-    alloc r := 0
+    alloc r := new
     if copy_from_user(__peek64(p + P_AS), new + BPF_CODE, from, n * BI_SIZE) == 0 {
         r := 0 - EFAULT
     } elif bpf_check(new + BPF_CODE, n) == 0 {
         r := 0 - EINVAL
     }
+    if r < 0 { kfree(new) }
+    return r
+}
+
+proc bpf_attach(p, sk, prog, size) {
+    if size != 16 {
+        return 0 - EINVAL
+    }
+    if tk(sk, SK_CODE_STAYS) != 0 {
+        return 0 - EPERM
+    }
+    alloc new := bpf_take(p, prog)
+    if new < 0 {
+        return new
+    }
+    alloc r := 0
     net_acquire()
     if bpf_words == 0 { bpf_words := kcalloc(BPF_WORDS * 4) }
     if bpf_words == 0 { r := 0 - ENOMEM }
