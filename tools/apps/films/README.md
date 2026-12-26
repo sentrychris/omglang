@@ -52,8 +52,9 @@ lock the screen while a film plays.
 Two processes, both of them this program:
 
 - **One decodes** (`--pictures`, [`decode.omg`](decode.omg)) and sends the pictures
-  through a pipe, so that the window goes on while a large one takes its time,
-  and a computer with several processors uses two of them. It is told now and then
+  through a pipe, so that the window goes on while a large one takes its time. From
+  about 640x480 on it has [help](../../../docs/10-video.md#on-several-processors): a copy
+  for each processor, at most six, that decode one picture each. It is told now and then
   where the film is. When it is late it leaves out pictures that no other one
   needs, and when it is a second and a half late it goes on at the next one that
   needs no others. A file that brings it down does not take the window with it:
@@ -83,12 +84,19 @@ player in one file, as an example.
 
 ## How fast
 
-On a cloud machine with four processors (Xeon, 2.1 GHz), with the desktop beside it,
-a film of 1280x720 with 30 pictures a second on all of the screen takes 60 to 75 % of
-one processor for decoding, 25 % for the window, and 45 % for the desktop's window
-server. Of a film in 1920x1080 all 30 pictures a second are decoded in time if it is an
-ordinary one, and about three quarters of them if it is hard to unpack
-([figures](../../../docs/10-video.md#how-fast-it-is)).
+On a cloud machine with four processors (Xeon, 2.1 GHz), beside the desktop's window
+server and its sound server, on all of a screen of 1920x1080, films of ten seconds with
+30 pictures a second:
+
+| Film | Pictures shown, of 300 | With one process that decodes | Seconds of processor time to decode it, and in the window |
+| ---- | ---------------------- | ----------------------------- | -------------------------------------------------------- |
+| 1280x720, easy to unpack | 297 | 295 | 5.0, 6.4 |
+| 1280x720, hard | 297 | 242 | 7.6, 6.0 |
+| 1920x1080, easy | 296 | 253 | 9.2, 4.2 |
+| 1920x1080, hard | 297 | 165 | 16.3, 4.3 |
+
+They are the films of the [guide to video](../../../docs/10-video.md#how-fast-it-is). A
+smaller film takes the window longer, because it has to be made larger.
 
 On OMG OS nobody has measured it on a real computer. In QEMU without the help of the
 processor even small films lose pictures, and the clock says little there. What can be
@@ -105,7 +113,7 @@ that costs nothing.
 - Subtitles that are pictures (those of DVD and Blu-ray); the movements and shapes
   that SubStation can draw.
 - Chapters, playlists, films from the network, discs.
-- Decoding on more than one processor, or by the graphics card.
+- Decoding by the graphics card. On Windows, decoding on more than one processor.
 - On Windows the window cannot fill the screen, and nobody has tried it there.
 
 Tests: `tests/run.sh films` ([`tests/films/`](../../../tests/films/README.md)).
