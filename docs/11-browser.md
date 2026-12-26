@@ -253,7 +253,7 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `paint.omg`, `../draw/canvas.omg` | 4,070 | From boxes to a list of things to draw, and drawing them. |
 | `backdrop.omg` | 320 | What is behind the text of a box: its layers of pictures and gradients, its shadows. |
 | `../draw/gradients.omg`, `shadows.omg`, `filters.omg` | 750 | Colours that run into one another, shadows of boxes, blurring and changing the colours of what is drawn. |
-| `dom.omg` | 10,190 | The page as scripts know it: `document`, elements, events, timers, requests. |
+| `dom.omg` | 9,350 | The page as scripts know it: `document`, elements, events, timers, requests. |
 | `faces.omg` | 360 | Which interface each element has, which properties stand on it, and those that are an attribute under another name. |
 | `lists.omg` | 140 | Lists of nodes, most of which follow what happens to the page. |
 | `children.omg` | 510 | What scripts do to children and texts (`appendChild` to `replaceChildren`, `splitText`), and why it cannot be done. |
@@ -268,11 +268,15 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `rects.omg` | 110 | `DOMRect`: where something is, as scripts are told. |
 | `rows.omg` | 250 | Tables for scripts: rows, cells, `insertRow()` and the like. |
 | `checks.omg` | 650 | What is wrong with a field: `required`, `pattern`, `min`, dates, addresses. |
-| `forms.omg` | 380 | What a form sends: which fields count, their values, and how all of it is written for the server. |
+| `forms.omg` | 480 | What a form sends: which fields count, their values, and how all of it is written for the server. |
 | `states.omg` | 160 | Which elements the mouse is over, which has the keyboard, which fields are right: what `:hover` and the like ask. |
 | `mouse.omg` | 230 | What scripts hear of the mouse: pointer events and mouse events, clicks in a row, who has caught it. |
 | `picker.omg` | 300 | The panel in which the user chooses files. |
-| `blobs.omg` | 310 | `Blob`, `File` and `FileReader` for scripts. |
+| `blobs.omg` | 330 | `Blob`, `File` and `FileReader` for scripts. |
+| `streams.omg` | 2,760 | `ReadableStream`, `WritableStream`, `TransformStream` and what changes text and bytes on their way through them. |
+| `params.omg` | 560 | `Headers`, `FormData` and `URLSearchParams`: values under names. |
+| `fetches.omg` | 700 | `fetch()`, `Request`, `Response` and their bodies. |
+| `xhr.omg` | 500 | `XMLHttpRequest`. |
 | `loader.omg` | 360 | Modules: fetching them, and the names a page gives them. |
 | `js/` | 23,100 | The JavaScript engine, fifteen files. See [JavaScript](#javascript). |
 | `util.omg`, `../lib/utf8.omg` | 420 | Helpers for strings and bytes. |
@@ -964,6 +968,16 @@ everything in it, so nobody sees later changes: this is what
 until it is started, and can be sent through another port itself, as the
 bytes of an `ArrayBuffer` can; whoever sent them then has none. All of it
 stays within one page: a `BroadcastChannel` does not reach other windows.
+
+What a script asks a server for is a `Request`, and what it gets a
+`Response` (`fetches.omg`). Their bodies are streams (`streams.omg`), made
+when a script asks for one: until then the bytes are simply kept. An answer
+comes whole, because the browser waits for it, so the stream of one gives
+its parts without a pause; a stream that a script sends is read to its end
+first. What is thrown away before the answer is there (`AbortSignal`) is not
+asked for. `XMLHttpRequest` (`xhr.omg`) tells its listeners the same things
+in the same order as other browsers, but all of them when the answer is there,
+and that is also when it looks at its `timeout`.
 
 `crypto.subtle` (`subtle.omg`) is there on pages that came over HTTPS, from
 a file or from this computer, as the standard wants, and has all of the

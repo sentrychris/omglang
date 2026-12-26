@@ -1,0 +1,2761 @@
+;;;omg
+
+# tools/browser/streams.omg
+#
+# Streams: values that come one after the other (ReadableStream), what takes
+# them (WritableStream), and pairs of both that change what goes through
+# (TransformStream). A part of dom.omg. Streams standard of the WHATWG, whose
+# steps are followed one by one, so that promises settle in the same order as
+# in other browsers.
+#
+# Each object is one of class 0 that holds a dict, whose `role` says what it is:
+#
+#   "stream"    state, error, used, reader, control
+#   "control"   what the maker of a stream puts values in with: stream, queue
+#               ([value, size]), total, most, size, started, closing, pulling,
+#               again, pull, cancel
+#   "bytes"     the same for a stream of bytes; its queue has [bytes, from,
+#               count], and `into` the pieces of memory to be filled
+#   "reader"    stream, closed, asked (the reads that wait); "byob" is one that
+#               brings the memory
+#   "sink"      a WritableStream: state, error, writer, control, asked (the
+#               writes that wait), writing, closing, close, abort, full
+#   "sinkcontrol", "writer", "pipe" (a TransformStream), "pipecontrol", "walk"
+#
+# What a stream asks its maker to do is a way: [proc(data, v), data], or false
+# where there is nothing to do. Objects are numbers that the collector looks for
+# in lists and dicts: a proc that keeps one for itself would lose it, so what
+# waits for a promise is a proc with its data too.
+
+import "js/core.omg" as c
+import "js/lib_promise.omg" as promise
+import "js/lib_typed.omg" as typed
+import "charsets.omg" as charsets
+import "../lib/deflate.omg" as deflate
+import "../lib/inflate.omg" as inflate
+
+alloc X := c.exports()
+alloc H := X["H"]
+alloc I := X["I"]
+alloc arg := X["arg"]
+alloc get := X["get"]
+alloc call := X["call"]
+alloc new_obj := X["new_obj"]
+alloc is_obj := X["is_obj"]
+alloc is_nullish := X["is_nullish"]
+alloc is_callable := X["is_callable"]
+alloc to_str := X["to_str"]
+alloc to_num := X["to_num"]
+alloc to_bool := X["to_bool"]
+alloc throw_type := X["throw_type"]
+alloc throw_range := X["throw_range"]
+alloc throw_val := X["throw_val"]
+alloc new_native_with := X["new_native_with"]
+alloc native_data := X["native_data"]
+alloc resolve := promise.resolve_promise
+alloc reject := promise.reject_promise
+alloc waiting := promise.new_promise
+alloc U := none
+
+alloc D := {}                  # what dom.omg lends: P, face, iface_with, signals, copy
+
+# The states of a stream, and of what takes one (WritableStream): that is
+# FAILING from a mistake on until the last write has come to an end.
+alloc OPEN := 0
+alloc CLOSED := 1
+alloc BROKEN := 2
+alloc FAILING := 3
+
+# --- promises and ways ------------------------------------------------------------------------
+
+proc kept(v) {
+    alloc p := waiting()
+    resolve(p, v)
+    return p
+}
+
+proc broken(why) {
+    alloc p := waiting()
+    reject(p, why)
+    return p
+}
+
+# Nobody has to hear of it when this one breaks.
+proc quietly(p) {
+    H[p][3][3] := true
+    return p
+}
+
+proc is_waiting(p) { return promise.state_of(p)[0] == 0 }
+
+# f(ok, value, data) when v has settled.
+proc after(v, f, data) { return promise.then_native(v, f, data) }
+
+# Settle p as another promise was, without its value.
+proc and_so(ok, v, p) {
+    if ok {
+        resolve(p, U)
+    } else {
+        reject(p, v)
+    }
+}
+
+# What a read gives: done comes first here, unlike in what generators give.
+proc iter_result(v, done) {
+    alloc h := new_obj(0, I[1])
+    H[h][2]["done"] := done
+    H[h][2]["value"] := v
+    return h
+}
+
+proc type_error(message) { return X["make_error"](9, message) }
+
+# Go a way. What comes of it, also when it throws, as a promise.
+proc ask(way, v) {
+    if way == false {
+        return kept(U)
+    }
+    alloc out := U
+    alloc ok := true
+    X["deeper"]()
+    try {
+        out := way[0](way[1], v)
+    } except e {
+        ok := false
+        out := X["caught"](e)
+    }
+    X["shallower"]()
+    return ok ? promise.to_promise(out) : broken(out)
+}
+
+# A way that calls a script: `with` says what that is given.
+proc by_script(fn, this, with, control) {
+    return fn == false ? false : [run_script, [fn, this, with, control]]
+}
+
+proc run_script(d, v) {
+    alloc [fn, this, with, control] := d
+    return call(fn, this, with == "value" ? [v] : with == "control" ? [control] : with == "both" ? [v, control] : [])
+}
+
+# A function that a script's object may have, or false.
+proc fn_of(from, name, what) {
+    if from == 0 {
+        return false
+    }
+    alloc f := get(from, name)
+    if type_of(f) == 0 {
+        return false
+    }
+    if not is_callable(f) {
+        throw_type(f"{what}: Failed to read the '{name}' property: The provided value is not of type 'Function'.")
+    }
+    return f
+}
+
+# The options a script gives: an object, or 0 for none.
+proc options_of(v, what) {
+    if is_nullish(v) {
+        return 0
+    }
+    if not is_obj(v) {
+        throw_type(f"{what}: The provided value is not of type 'Object'.")
+    }
+    return v
+}
+
+proc flag(from, name) { return from != 0 and to_bool(get(from, name)) }
+
+# [how much may wait, the function that says how large a value is or false].
+proc strategy_of(v, what) {
+    alloc from := options_of(v, what)
+    if from == 0 {
+        return [U, false]
+    }
+    alloc most := get(from, "highWaterMark")
+    if type_of(most) != 0 {
+        most := to_num(most)
+    }
+    return [most, fn_of(from, "size", what)]
+}
+
+proc most_of(strategy, usual) {
+    alloc most := strategy[0]
+    if type_of(most) == 0 {
+        return usual
+    }
+    if most != most or most < 0.0 {
+        throw_range("Invalid highWaterMark")
+    }
+    return most
+}
+
+# How large the function of a script says that v is. Throws.
+proc size_of(size, v) {
+    if size == false {
+        return 1.0
+    }
+    alloc n := to_num(call(size, U, [v]))
+    if n != n or n < 0.0 or n - n != 0.0 {
+        throw_range("The return value of a queuing strategy's size function must be a finite, non-NaN, non-negative number")
+    }
+    return n
+}
+
+# --- objects ----------------------------------------------------------------------------------
+
+proc make(name, x) {
+    alloc h := new_obj(0, D.P[name])
+    H[h][3] := x
+    return h
+}
+
+proc of(h) { return H[h][3] }
+
+proc is_a(v, role) {
+    if not is_obj(v) or H[v][0] != 0 {
+        return false
+    }
+    alloc x := H[v][3]
+    return type_of(x) == 6 and has_key(x, "role") and x.role == role
+}
+
+proc mine(this, role) {
+    if not is_a(this, role) {
+        throw_type("Illegal invocation")
+    }
+    return H[this][3]
+}
+
+proc must_be_new(name) {
+    if type_of(X["new_target"]()) == 0 {
+        throw_type(f"Failed to construct '{name}': Please use the 'new' operator, this DOM object constructor cannot be called as a function.")
+    }
+}
+
+# --- streams that are read --------------------------------------------------------------------
+
+proc new_stream() {
+    return make("ReadableStream", {role: "stream", state: OPEN, error: U, used: false, reader: 0, control: 0})
+}
+
+# A stream that something of the browser fills.
+proc stream_by(pull, cancel, most) {
+    alloc h := new_stream()
+    set_up(h, new_control(h, pull, cancel, most, false), false)
+    return h
+}
+
+proc close_stream(h) {
+    alloc s := of(h)
+    s.state := CLOSED
+    if s.reader == 0 {
+        return
+    }
+    alloc r := of(s.reader)
+    resolve(r.closed, U)
+    if r.role == "reader" {
+        answer_all(r, "end", U)
+    }
+}
+
+proc break_stream(h, why) {
+    alloc s := of(h)
+    s.state := BROKEN
+    s.error := why
+    if s.reader == 0 {
+        return
+    }
+    alloc r := of(s.reader)
+    reject(r.closed, why)
+    quietly(r.closed)
+    answer_all(r, "error", why)
+}
+
+# A read is [proc(what, v, data), data]; `what` is "value", "end" or "error".
+proc answer_all(r, what, v) {
+    alloc asked := r.asked
+    r.asked := []
+    for q in asked {
+        q[0](what, v, q[1])
+    }
+}
+
+proc answer_one(r, what, v) {
+    alloc q := list_pop(r.asked, 0)
+    q[0](what, v, q[1])
+}
+
+proc has_asked(s, role) { return s.reader != 0 and of(s.reader).role == role and length(of(s.reader).asked) > 0 }
+
+proc cancel_stream(h, why) {
+    alloc s := of(h)
+    s.used := true
+    if s.state == CLOSED {
+        return kept(U)
+    }
+    if s.state == BROKEN {
+        return broken(s.error)
+    }
+    close_stream(h)
+    if s.reader != 0 and of(s.reader).role == "byob" {
+        answer_all(of(s.reader), "end", U)
+    }
+    alloc x := of(s.control)
+    if x.role == "bytes" {
+        forget_into(x)
+    }
+    empty_queue(x)
+    alloc p := ask(x.cancel, why)
+    forget_ways(x)
+    alloc out := waiting()
+    after(p, and_so, out)
+    return out
+}
+
+# --- what fills them
+
+proc new_control(h, pull, cancel, most, size) {
+    return make("ReadableStreamDefaultController", {role: "control", stream: h, queue: [], total: 0.0, most: most, size: size, started: false,
+        closing: false, pulling: false, again: false, pull: pull, cancel: cancel})
+}
+
+proc set_up(h, control, start) {
+    H[h][3].control := control
+    after(start == false ? U : start[0](start[1], U), started, control)
+}
+
+proc started(ok, v, control) {
+    if ok {
+        H[control][3].started := true
+        pull(control)
+    } else {
+        fail(control, v)
+    }
+}
+
+proc empty_queue(x) {
+    x.queue := []
+    x.total := 0.0
+}
+
+proc forget_ways(x) {
+    x.pull := false
+    x.cancel := false
+    x.size := false
+}
+
+proc may_fill(x) { return not x.closing and of(x.stream).state == OPEN }
+
+proc wants_more(x) {
+    if not may_fill(x) or not x.started {
+        return false
+    }
+    return has_asked(of(x.stream), "reader") or has_asked(of(x.stream), "byob") or x.most - x.total > 0.0
+}
+
+proc pull(control) {
+    alloc x := of(control)
+    if not wants_more(x) {
+        return
+    }
+    if x.pulling {
+        x.again := true
+        return
+    }
+    x.pulling := true
+    after(ask(x.pull, U), pulled, control)
+}
+
+proc pulled(ok, v, control) {
+    alloc x := of(control)
+    if not ok {
+        fail(control, v)
+        return
+    }
+    x.pulling := false
+    if x.again {
+        x.again := false
+        pull(control)
+    }
+}
+
+# Something went wrong where the values come from.
+proc fail(control, why) {
+    alloc x := of(control)
+    if of(x.stream).state != OPEN {
+        return
+    }
+    if x.role == "bytes" {
+        forget_into(x)
+    }
+    empty_queue(x)
+    forget_ways(x)
+    break_stream(x.stream, why)
+}
+
+proc finish(control) {
+    alloc x := of(control)
+    if not may_fill(x) {
+        return
+    }
+    x.closing := true
+    if length(x.queue) == 0 {
+        forget_ways(x)
+        close_stream(x.stream)
+    }
+}
+
+proc enqueue(control, v) {
+    alloc x := of(control)
+    if not may_fill(x) {
+        return
+    }
+    if has_asked(of(x.stream), "reader") {
+        answer_one(of(of(x.stream).reader), "value", v)
+    } else {
+        alloc n := 0.0
+        X["deeper"]()
+        alloc wrong := false
+        try {
+            n := size_of(x.size, v)
+        } except e {
+            wrong := [X["caught"](e)]
+        }
+        X["shallower"]()
+        if wrong != false {
+            fail(control, wrong[0])
+            throw_val(wrong[0])
+        }
+        append(x.queue, [v, n])
+        x.total += n
+    }
+    pull(control)
+}
+
+# How much more it would like to have: null when it is broken.
+proc room_in(x) {
+    alloc state := of(x.stream).state
+    return state == BROKEN ? 0 : state == CLOSED ? 0.0 : x.most - x.total
+}
+
+# One read of the stream's reader.
+proc read(reader, q) {
+    alloc r := of(reader)
+    alloc s := of(r.stream)
+    s.used := true
+    if s.state == CLOSED {
+        q[0]("end", U, q[1])
+        return
+    }
+    if s.state == BROKEN {
+        q[0]("error", s.error, q[1])
+        return
+    }
+    alloc x := of(s.control)
+    if x.role == "bytes" {
+        if x.total > 0.0 {
+            q[0]("value", first_bytes(s.control), q[1])
+            return
+        }
+        if x.each > 0 {
+            append(x.into, {buffer: typed.new_buffer(bytes_repeat(0, x.each)), size: x.each, from: 0, count: x.each, filled: 0, least: 1, unit: 1, kind: 1, whom: "reader"})
+        }
+    } elif length(x.queue) > 0 {
+        alloc [v, n] := list_pop(x.queue, 0)
+        x.total := x.total - n < 0.0 or length(x.queue) == 0 and n - n == 0.0 and x.total == n ? 0.0 : x.total - n
+        if x.closing and length(x.queue) == 0 {
+            forget_ways(x)
+            close_stream(r.stream)
+        } else {
+            pull(s.control)
+        }
+        q[0]("value", v, q[1])
+        return
+    }
+    append(r.asked, q)
+    pull(s.control)
+}
+
+# --- readers
+
+proc new_reader(h, role) {
+    alloc s := of(h)
+    if s.reader != 0 {
+        throw_type("ReadableStreamReader constructor can only accept readable streams that are not yet locked to a reader")
+    }
+    if role == "byob" and of(s.control).role != "bytes" {
+        throw_type("Cannot use a BYOB reader with a non-byte stream")
+    }
+    alloc p := waiting()
+    alloc r := make(role == "byob" ? "ReadableStreamBYOBReader" : "ReadableStreamDefaultReader", {role: role, stream: h, closed: p, asked: []})
+    s.reader := r
+    if s.state == CLOSED {
+        resolve(p, U)
+    } elif s.state == BROKEN {
+        reject(p, s.error)
+        quietly(p)
+    }
+    return r
+}
+
+proc release(reader) {
+    alloc r := of(reader)
+    if r.stream == 0 {
+        return
+    }
+    alloc s := of(r.stream)
+    alloc why := type_error("This readable stream reader has been released and cannot be used to read from its previous owner stream")
+    if s.state == OPEN {
+        reject(r.closed, why)
+    } else {
+        r.closed := broken(why)
+    }
+    quietly(r.closed)
+    alloc x := of(s.control)
+    if x.role == "bytes" and length(x.into) > 0 {
+        x.into[0].whom := "nobody"
+        x.into := x.into[:1]
+    }
+    s.reader := 0
+    r.stream := 0
+    answer_all(r, "error", type_error("Releasing reader"))
+}
+
+# read() of a script: the promise gets {value, done}.
+proc to_script(what, v, p) {
+    if what == "error" {
+        reject(p, v)
+    } else {
+        resolve(p, iter_result(v, what == "end"))
+    }
+}
+
+proc m_read(this, args) {
+    alloc r := mine(this, "reader")
+    if r.stream == 0 {
+        return broken(type_error("This readable stream reader has been released and cannot be used to read from its previous owner stream"))
+    }
+    alloc p := waiting()
+    read(this, [to_script, p])
+    return p
+}
+
+proc self_reader(this) {
+    return is_a(this, "byob") ? H[this][3] : mine(this, "reader")
+}
+
+proc m_reader_cancel(this, args) {
+    alloc r := self_reader(this)
+    if r.stream == 0 {
+        return broken(type_error("This readable stream reader has been released and cannot be used to cancel its previous owner stream"))
+    }
+    return cancel_stream(r.stream, arg(args, 0))
+}
+
+proc m_release(this, args) {
+    self_reader(this)
+    release(this)
+    return U
+}
+
+# --- the object scripts see
+
+proc n_stream(this, args) {
+    must_be_new("ReadableStream")
+    alloc what := "Failed to construct 'ReadableStream'"
+    alloc from := arg(args, 0)
+    if type_of(from) == 0 {
+        from := 0
+    } elif not is_obj(from) {
+        throw_type(f"{what}: parameter 1 is not of type 'Object'.")
+    }
+    alloc strategy := strategy_of(arg(args, 1), what)
+    alloc each := U
+    alloc [cancel, more, start, kind] := [false, false, false, U]
+    if from != 0 {
+        each := get(from, "autoAllocateChunkSize")
+        if type_of(each) != 0 {
+            each := to_num(each)
+            if each - each != 0.0 or each <= -1.0 or each > 9007199254740991.0 {
+                throw_type(f"{what}: Failed to read the 'autoAllocateChunkSize' property from 'UnderlyingSource': Value is outside the 'unsigned long long' value range.")
+            }
+            each := int(each)
+        }
+        cancel := fn_of(from, "cancel", what)
+        more := fn_of(from, "pull", what)
+        start := fn_of(from, "start", what)
+        kind := get(from, "type")
+        if type_of(kind) != 0 and to_str(kind) != "bytes" {
+            throw_type(f"{what}: Failed to read the 'type' property from 'UnderlyingSource': The provided value '{to_str(kind)}' is not a valid enum value of type ReadableStreamType.")
+        }
+    }
+    alloc h := new_stream()
+    alloc control := 0
+    if type_of(kind) != 0 {
+        if strategy[1] != false {
+            throw_range(f"{what}: Cannot create byte stream with size() defined on the strategy")
+        }
+        alloc most := most_of(strategy, 0.0)
+        if type_of(each) != 0 and each == 0 {
+            throw_type(f"{what}: autoAllocateChunkSize cannot be 0")
+        }
+        control := new_byte_control(h, false, false, most, type_of(each) == 0 ? 0 : each)
+    } else {
+        control := new_control(h, false, false, most_of(strategy, 1.0), strategy[1])
+    }
+    H[control][3].pull := by_script(more, from, "control", control)
+    H[control][3].cancel := by_script(cancel, from, "value", control)
+    set_up(h, control, by_script(start, from, "control", control))
+    return h
+}
+
+proc m_cancel(this, args) {
+    alloc s := mine(this, "stream")
+    if s.reader != 0 {
+        return broken(type_error("Cannot cancel a locked stream"))
+    }
+    return cancel_stream(this, arg(args, 0))
+}
+
+proc m_get_reader(this, args) {
+    mine(this, "stream")
+    alloc what := "Failed to execute 'getReader' on 'ReadableStream'"
+    alloc from := options_of(arg(args, 0), what)
+    alloc mode := from == 0 ? U : get(from, "mode")
+    if type_of(mode) == 0 {
+        return new_reader(this, "reader")
+    }
+    if to_str(mode) != "byob" {
+        throw_type(f"{what}: Failed to read the 'mode' property from 'ReadableStreamGetReaderOptions': The provided value '{to_str(mode)}' is not a valid enum value of type ReadableStreamReaderMode.")
+    }
+    return new_reader(this, "byob")
+}
+
+proc n_reader(this, args) {
+    alloc [name, role] := native_data()
+    must_be_new(name)
+    if not is_a(arg(args, 0), "stream") {
+        throw_type(f"Failed to construct '{name}': parameter 1 is not of type 'ReadableStream'.")
+    }
+    return new_reader(args[0], role)
+}
+
+proc m_control_close(this, args) {
+    alloc x := mine(this, "control")
+    if not may_fill(x) {
+        throw_type(f"Failed to execute 'close' on 'ReadableStreamDefaultController': Cannot close {why_not(x)}")
+    }
+    finish(this)
+    return U
+}
+
+proc why_not(x) {
+    alloc state := of(x.stream).state
+    return state == BROKEN ? "an errored readable stream" : state == CLOSED ? "a readable stream that has already been closed" : "a readable stream that has already been requested to be closed"
+}
+
+proc m_enqueue(this, args) {
+    alloc x := mine(this, "control")
+    if not may_fill(x) {
+        throw_type(f"Failed to execute 'enqueue' on 'ReadableStreamDefaultController': Cannot enqueue a chunk into {why_not(x)}")
+    }
+    enqueue(this, arg(args, 0))
+    return U
+}
+
+proc m_control_error(this, args) {
+    if not is_a(this, "bytes") {
+        mine(this, "control")
+    }
+    fail(this, arg(args, 0))
+    return U
+}
+
+# --- going through one with `for await`
+
+proc m_values(this, args) {
+    mine(this, "stream")
+    alloc keep := flag(options_of(arg(args, 0), "Failed to execute 'values' on 'ReadableStream'"), "preventCancel")
+    alloc h := new_obj(0, D.P["the walk"])
+    H[h][3] := {role: "walk", reader: new_reader(this, "reader"), keep: keep, busy: 0, over: false}
+    return h
+}
+
+# Each step waits for the one before it.
+proc one_after_other(w, step, data) {
+    alloc out := waiting()
+    if w.busy == 0 {
+        step(true, U, [out, w, data])
+    } else {
+        alloc inner := waiting()
+        after(w.busy, step_later, [step, out, [inner, w, data]])
+    }
+    w.busy := out
+    return out
+}
+
+proc step_later(_, _, d) {
+    alloc [step, out, data] := d
+    if data[1].over {
+        step(true, U, [out, data[1], data[2]])
+    } else {
+        step(true, U, data)
+        resolve(out, data[0])
+    }
+}
+
+proc m_walk_next(this, args) { return one_after_other(mine(this, "walk"), walk_on, U) }
+
+proc walk_on(ok, v, d) {
+    alloc [out, w, _] := d
+    if w.over {
+        resolve(out, iter_result(U, true))
+        return
+    }
+    alloc p := waiting()
+    read(w.reader, [walked, [p, w]])
+    after(p, walk_told, [out, w])
+}
+
+proc walked(what, v, d) {
+    alloc [p, w] := d
+    if what == "value" {
+        resolve(p, v)
+        return
+    }
+    release(w.reader)
+    w.ended := true
+    if what == "end" {
+        resolve(p, U)
+    } else {
+        reject(p, v)
+    }
+}
+
+proc walk_told(ok, v, d) {
+    alloc [out, w] := d
+    w.busy := 0
+    if has_key(w, "ended") {
+        w.over := true
+    }
+    if ok {
+        resolve(out, iter_result(v, w.over))
+    } else {
+        reject(out, v)
+    }
+}
+
+proc m_walk_return(this, args) { return one_after_other(mine(this, "walk"), walk_away, arg(args, 0)) }
+
+proc walk_away(ok, v, d) {
+    alloc [out, w, value] := d
+    if w.over {
+        resolve(out, iter_result(value, true))
+        return
+    }
+    w.over := true
+    alloc p := w.keep ? U : cancel_stream(of(w.reader).stream, value)
+    release(w.reader)
+    after(p, walk_left, [out, value])
+}
+
+proc walk_left(ok, v, d) {
+    if ok {
+        resolve(d[0], iter_result(d[1], true))
+    } else {
+        reject(d[0], v)
+    }
+}
+
+# ReadableStream.from(): what can be gone through, as a stream.
+proc m_from(this, args) {
+    alloc of_what := arg(args, 0)
+    alloc h := is_nullish(of_what) ? 0 : X["to_object"](of_what)
+    alloc way := h == 0 ? U : get(h, "@@asyncIterator")
+    alloc plain := false
+    if is_nullish(way) {
+        plain := true
+        way := h == 0 ? U : get(h, "@@iterator")
+    }
+    if not is_callable(way) {
+        throw_type("Failed to execute 'from' on 'ReadableStream': Argument 1 can't be converted to a sequence or an async iterable.")
+    }
+    alloc it := call(way, of_what, [])
+    if not is_obj(it) {
+        throw_type("The iterator is not an object")
+    }
+    alloc d := {it: it, next: get(it, "next"), plain: plain, control: 0}
+    alloc out := new_stream()
+    alloc control := new_control(out, [from_next, d], [from_left, d], 0.0, false)
+    d.control := control
+    set_up(out, control, false)
+    return out
+}
+
+proc from_next(d, v) {
+    alloc out := waiting()
+    alloc r := call(d.next, d.it, [])
+    if d.plain {
+        if not is_obj(r) {
+            throw_type("The iterator's result is not an object")
+        }
+        alloc done := to_bool(get(r, "done"))
+        after(get(r, "value"), from_value, [out, d, done])
+    } else {
+        after(r, from_result, [out, d])
+    }
+    return out
+}
+
+proc from_value(ok, v, q) {
+    alloc [out, d, done] := q
+    if ok {
+        if done {
+            finish(d.control)
+        } else {
+            enqueue(d.control, v)
+        }
+    }
+    and_so(ok, v, out)
+}
+
+proc from_result(ok, r, q) {
+    alloc [out, d] := q
+    if ok {
+        if not is_obj(r) {
+            reject(out, type_error("The iterator's result is not an object"))
+            return
+        }
+        X["deeper"]()
+        try {
+            if to_bool(get(r, "done")) {
+                finish(d.control)
+            } else {
+                enqueue(d.control, get(r, "value"))
+            }
+        } except e {
+            ok := false
+            r := X["caught"](e)
+        }
+        X["shallower"]()
+    }
+    and_so(ok, r, out)
+}
+
+proc from_left(d, why) {
+    alloc leave := get(d.it, "return")
+    if is_nullish(leave) {
+        return U
+    }
+    alloc out := waiting()
+    after(call(leave, d.it, [why]), from_gone, out)
+    return out
+}
+
+proc from_gone(ok, r, out) {
+    if ok and not is_obj(r) {
+        reject(out, type_error("The iterator's result is not an object"))
+    } else {
+        and_so(ok, r, out)
+    }
+}
+
+# --- one stream as two
+
+# Both get what the one gives. With `copies`, the second gets copies.
+proc tee(h, copies) {
+    alloc bytes := of(of(h).control).role == "bytes"
+    alloc t := {stream: h, reader: new_reader(h, "reader"), reading: false, again: [false, false], left: [false, false], why: [U, U], both: [0, 0], copies: copies or bytes, bytes: bytes, end: waiting()}
+    for i in 0..2 {
+        alloc one := new_stream()
+        alloc cancel := [tee_cancel, [t, i]]
+        t.both[i] := one
+        set_up(one, bytes ? new_byte_control(one, [tee_pull_bytes, [t, i]], cancel, 0.0, 0) : new_control(one, [tee_pull, t], cancel, 1.0, false), false)
+    }
+    after(of(t.reader).closed, tee_closed, [t, t.reader])
+    return t.both
+}
+
+proc tee_control(t, i) { return of(t.both[i]).control }
+
+proc tee_closed(ok, v, d) {
+    alloc [t, reader] := d
+    if ok or t.reader != reader {
+        return
+    }
+    fail(tee_control(t, 0), v)
+    fail(tee_control(t, 1), v)
+    tee_over(t)
+}
+
+proc tee_over(t) {
+    if not t.left[0] or not t.left[1] {
+        resolve(t.end, U)
+    }
+}
+
+proc tee_pull(t, _) {
+    if t.reading {
+        t.again[0] := true
+        return U
+    }
+    t.reading := true
+    read(t.reader, [tee_read, t])
+    return U
+}
+
+proc tee_read(what, v, t) {
+    if what == "value" {
+        # not at once: what breaks the stream must be known first
+        after(U, tee_value, [t, v])
+        return
+    }
+    t.reading := false
+    if what == "end" {
+        tee_ends(t)
+    }
+}
+
+proc tee_ends(t) {
+    for i in 0..2 {
+        if not t.left[i] {
+            if t.bytes {
+                finish_bytes(tee_control(t, i))
+            } else {
+                finish(tee_control(t, i))
+            }
+        }
+    }
+    if t.bytes {
+        for i in 0..2 {
+            if length(of(tee_control(t, i)).into) > 0 {
+                answer_request(of(tee_control(t, i)), tee_control(t, i), 0, false)
+            }
+        }
+    }
+    tee_over(t)
+}
+
+# A copy of the value for the second, or false when there can be none: then
+# all of it ends.
+proc tee_copy(t, v) {
+    alloc out := v
+    alloc wrong := false
+    X["deeper"]()
+    try {
+        out := t.bytes ? typed.bytes_typed(typed.bytes_of(v)) : D.copy(v)
+    } except e {
+        wrong := [X["caught"](e)]
+    }
+    X["shallower"]()
+    if wrong == false {
+        return [out]
+    }
+    fail(tee_control(t, 0), wrong[0])
+    fail(tee_control(t, 1), wrong[0])
+    resolve(t.end, cancel_stream(t.stream, wrong[0]))
+    return false
+}
+
+proc tee_value(_, _, d) {
+    alloc [t, v] := d
+    t.again := [false, false]
+    alloc second := v
+    if not t.left[1] and t.copies and not (t.bytes and t.left[0]) {
+        alloc copy := tee_copy(t, v)
+        if copy == false {
+            return
+        }
+        second := copy[0]
+    }
+    for i in 0..2 {
+        if not t.left[i] {
+            if t.bytes {
+                add_bytes(tee_control(t, i), i == 0 ? v : second)
+            } else {
+                enqueue(tee_control(t, i), i == 0 ? v : second)
+            }
+        }
+    }
+    tee_goes_on(t)
+}
+
+proc tee_goes_on(t) {
+    t.reading := false
+    for i in 0..2 {
+        if t.again[i] {
+            if t.bytes {
+                tee_pull_bytes([t, i], U)
+            } else {
+                tee_pull(t, U)
+            }
+            return
+        }
+    }
+}
+
+# One of the two wants bytes. Where it has memory for them, that is what the
+# stream is given to fill.
+proc tee_pull_bytes(d, _) {
+    alloc [t, i] := d
+    if t.reading {
+        t.again[i] := true
+        return U
+    }
+    t.reading := true
+    alloc request := g_request(tee_control(t, i))
+    alloc role := request == 0 ? "reader" : "byob"
+    if of(t.reader).role != role {
+        release(t.reader)
+        t.reader := new_reader(t.stream, role)
+        after(of(t.reader).closed, tee_closed, [t, t.reader])
+    }
+    if request == 0 {
+        read(t.reader, [tee_read, t])
+    } else {
+        read_into(t.reader, view_of(of(request).view), 1, [tee_filled, [t, i]])
+    }
+    return U
+}
+
+proc tee_filled(what, v, d) {
+    if what == "value" {
+        after(U, tee_share, [d[0], d[1], v])
+        return
+    }
+    alloc [t, i] := d
+    t.reading := false
+    if what == "end" {
+        for j in [i, 1 - i] {
+            if not t.left[j] {
+                finish_bytes(tee_control(t, j))
+            }
+        }
+        if type_of(v) != 0 {
+            if not t.left[i] {
+                answer_request(of(tee_control(t, i)), tee_control(t, i), 0, view_of(v))
+            }
+            alloc other := tee_control(t, 1 - i)
+            if not t.left[1 - i] and length(of(other).into) > 0 {
+                answer_request(of(other), other, 0, false)
+            }
+        }
+        tee_over(t)
+    }
+}
+
+proc tee_share(_, _, d) {
+    alloc [t, i, v] := d
+    t.again := [false, false]
+    alloc copy := false
+    if not t.left[1 - i] {
+        copy := tee_copy(t, v)
+        if copy == false {
+            return
+        }
+    }
+    if not t.left[i] {
+        alloc view := view_of(v)
+        answer_request(of(tee_control(t, i)), tee_control(t, i), view[2], view)
+    }
+    if copy != false {
+        add_bytes(tee_control(t, 1 - i), copy[0])
+    }
+    tee_goes_on(t)
+}
+
+proc tee_cancel(d, why) {
+    alloc [t, i] := d
+    t.left[i] := true
+    t.why[i] := why
+    if t.left[1 - i] {
+        resolve(t.end, cancel_stream(t.stream, X["new_array"](t.why[:])))
+    }
+    return t.end
+}
+
+proc m_tee(this, args) {
+    mine(this, "stream")
+    return X["new_array"](tee(this, false)[:])
+}
+
+# --- streams of bytes -------------------------------------------------------------------------
+
+proc new_byte_control(h, more, cancel, most, each) {
+    return make("ReadableByteStreamController", {role: "bytes", stream: h, queue: [], total: 0.0, most: most, size: false, started: false, closing: false,
+        pulling: false, again: false, pull: more, cancel: cancel, each: each, into: [], request: 0})
+}
+
+# A buffer that takes over the bytes of this one.
+proc taken_over(buffer) {
+    if typed.is_detached(buffer) {
+        throw_type("Cannot perform an operation on a detached ArrayBuffer")
+    }
+    alloc bytes := H[buffer][3][0]
+    typed.let_go(buffer)
+    return typed.new_buffer(bytes)
+}
+
+# [buffer, from, how many bytes, kind, bytes of one item] of a typed array or
+# a DataView, or false.
+proc view_of(v) {
+    alloc cls := X["class_of"](v)
+    if cls == 19 {
+        alloc x := H[v][3]
+        return [x[4], x[1], x[2] * typed.SIZE[x[3]], x[3], typed.SIZE[x[3]]]
+    }
+    if cls == 20 {
+        alloc x := H[v][3]
+        return [x[3], x[1], x[2], -1, 1]
+    }
+    return false
+}
+
+proc view_on(buffer, from, count, kind) {
+    if kind < 0 {
+        return typed.new_view(buffer, from, count)
+    }
+    return typed.new_typed(kind, H[buffer][3][0], from, count // typed.SIZE[kind], buffer)
+}
+
+proc forget_request(x) {
+    if x.request != 0 {
+        H[x.request][3].control := 0
+        H[x.request][3].view := 0
+        x.request := 0
+    }
+}
+
+proc forget_into(x) {
+    forget_request(x)
+    x.into := []
+}
+
+proc keep_bytes(x, buffer, from, count) {
+    append(x.queue, [buffer, from, count])
+    x.total += count * 1.0
+}
+
+# The first bytes that wait, as an Uint8Array.
+proc first_bytes(control) {
+    alloc x := of(control)
+    alloc [buffer, from, count] := list_pop(x.queue, 0)
+    x.total -= count * 1.0
+    drained(control)
+    return view_on(buffer, from, count, 1)
+}
+
+proc drained(control) {
+    alloc x := of(control)
+    if x.total == 0.0 and x.closing {
+        forget_ways(x)
+        close_stream(x.stream)
+    } else {
+        pull(control)
+    }
+}
+
+# Put what waits into the memory d. True when that has enough then.
+proc fill(x, d) {
+    alloc most := int(x.total)
+    if d.count - d.filled < most {
+        most := d.count - d.filled
+    }
+    alloc full := d.filled + most
+    alloc whole := full - full % d.unit
+    alloc enough := whole >= d.least
+    alloc left := enough ? whole - d.filled : most
+    alloc to := H[d.buffer][3][0]
+    loop left > 0 {
+        alloc first := x.queue[0]
+        alloc n := first[2] < left ? first[2] : left
+        alloc from := H[first[0]][3][0]
+        alloc at := d.from + d.filled
+        for i in 0..n {
+            to[at + i] := from[first[1] + i]
+        }
+        if n == first[2] {
+            list_pop(x.queue, 0)
+        } else {
+            x.queue[0] := [first[0], first[1] + n, first[2] - n]
+        }
+        x.total -= n * 1.0
+        d.filled += n
+        left -= n
+    }
+    return enough
+}
+
+# The memory of d with what is in it, as the kind of array that was brought.
+proc filled(d) { return view_on(taken_over(d.buffer), d.from, d.filled, d.kind) }
+
+proc hand_over(x, d) {
+    alloc s := of(x.stream)
+    answer_one(of(s.reader), s.state == CLOSED ? "end" : "value", filled(d))
+}
+
+# Fill what memory was brought as long as there is something. Gives what is full.
+proc fill_all(x) {
+    alloc out := []
+    loop length(x.into) > 0 and x.total > 0.0 {
+        if not fill(x, x.into[0]) {
+            break
+        }
+        forget_request(x)
+        append(out, list_pop(x.into, 0))
+    }
+    return out
+}
+
+proc add_bytes(control, v) {
+    alloc x := of(control)
+    if not may_fill(x) {
+        return
+    }
+    alloc [buffer, from, count, _, _] := view_of(v)
+    buffer := taken_over(buffer)
+    if length(x.into) > 0 {
+        alloc d := x.into[0]
+        forget_request(x)
+        d.buffer := taken_over(d.buffer)
+        if d.whom == "nobody" {
+            leave_bytes(x, d)
+        }
+    }
+    alloc s := of(x.stream)
+    if s.reader != 0 and of(s.reader).role == "reader" {
+        loop x.total > 0.0 and has_asked(s, "reader") {
+            alloc q := list_pop(of(s.reader).asked, 0)
+            q[0]("value", first_bytes(control), q[1])
+        }
+        if not has_asked(s, "reader") {
+            keep_bytes(x, buffer, from, count)
+        } else {
+            if length(x.into) > 0 {
+                list_pop(x.into, 0)
+            }
+            answer_one(of(s.reader), "value", view_on(buffer, from, count, 1))
+        }
+    } elif has_asked(s, "byob") {
+        keep_bytes(x, buffer, from, count)
+        for d in fill_all(x) {
+            hand_over(x, d)
+        }
+    } else {
+        keep_bytes(x, buffer, from, count)
+    }
+    pull(control)
+}
+
+# The reader of the memory d has gone: what is in it waits for the next one.
+proc leave_bytes(x, d) {
+    if d.filled > 0 {
+        keep_bytes(x, typed.new_buffer(H[d.buffer][3][0][d.from:d.from + d.filled]), 0, d.filled)
+    }
+    forget_request(x)
+    list_pop(x.into, 0)
+}
+
+proc finish_bytes(control) {
+    alloc x := of(control)
+    if not may_fill(x) {
+        return
+    }
+    if x.total > 0.0 {
+        x.closing := true
+        return
+    }
+    if length(x.into) > 0 and x.into[0].filled % x.into[0].unit != 0 {
+        alloc why := type_error("Insufficient bytes to fill elements in the given buffer")
+        fail(control, why)
+        throw_val(why)
+    }
+    forget_ways(x)
+    close_stream(x.stream)
+}
+
+# So many more bytes are in the memory that is to be filled first.
+proc wrote(control, n) {
+    alloc x := of(control)
+    alloc d := x.into[0]
+    alloc s := of(x.stream)
+    forget_request(x)
+    if s.state == CLOSED {
+        if d.whom == "nobody" {
+            list_pop(x.into, 0)
+        }
+        alloc done := []
+        loop has_asked(s, "byob") and length(done) < length(of(s.reader).asked) and length(x.into) > 0 {
+            append(done, list_pop(x.into, 0))
+        }
+        for one in done {
+            hand_over(x, one)
+        }
+    } else {
+        d.filled += n
+        if d.whom == "nobody" {
+            leave_bytes(x, d)
+            for one in fill_all(x) {
+                hand_over(x, one)
+            }
+        } elif d.filled >= d.least {
+            list_pop(x.into, 0)
+            alloc rest := d.filled % d.unit
+            if rest > 0 {
+                alloc end := d.from + d.filled
+                keep_bytes(x, typed.new_buffer(H[d.buffer][3][0][end - rest:end]), 0, rest)
+                d.filled -= rest
+            }
+            alloc more := fill_all(x)
+            hand_over(x, d)
+            for one in more {
+                hand_over(x, one)
+            }
+        }
+    }
+    pull(control)
+}
+
+proc m_byte_close(this, args) {
+    alloc x := mine(this, "bytes")
+    if not may_fill(x) {
+        throw_type(f"Failed to execute 'close' on 'ReadableByteStreamController': Cannot close {why_not(x)}")
+    }
+    finish_bytes(this)
+    return U
+}
+
+proc m_byte_enqueue(this, args) {
+    alloc x := mine(this, "bytes")
+    alloc what := "Failed to execute 'enqueue' on 'ReadableByteStreamController'"
+    alloc view := view_of(arg(args, 0))
+    if view == false {
+        throw_type(f"{what}: parameter 1 is not of type 'ArrayBufferView'.")
+    }
+    if view[2] == 0 {
+        throw_type(f"{what}: chunk is empty")
+    }
+    if not may_fill(x) {
+        throw_type(f"{what}: Cannot enqueue a chunk into {why_not(x)}")
+    }
+    add_bytes(this, args[0])
+    return U
+}
+
+proc g_request(h) {
+    alloc x := mine(h, "bytes")
+    if x.request == 0 and length(x.into) > 0 {
+        alloc d := x.into[0]
+        x.request := make("ReadableStreamBYOBRequest", {role: "request", control: h, view: view_on(d.buffer, d.from + d.filled, d.count - d.filled, 1)})
+    }
+    return x.request
+}
+
+proc m_respond(this, args) {
+    alloc q := mine(this, "request")
+    alloc n := to_num(arg(args, 0))
+    if n - n != 0.0 or n <= -1.0 {
+        throw_type("Failed to execute 'respond' on 'ReadableStreamBYOBRequest': Value is outside the 'unsigned long long' value range.")
+    }
+    if q.control == 0 {
+        throw_type("This BYOB request has been invalidated")
+    }
+    answer_request(of(q.control), q.control, int(n), false)
+    return U
+}
+
+proc m_respond_new(this, args) {
+    alloc q := mine(this, "request")
+    alloc view := view_of(arg(args, 0))
+    if view == false {
+        throw_type("Failed to execute 'respondWithNewView' on 'ReadableStreamBYOBRequest': parameter 1 is not of type 'ArrayBufferView'.")
+    }
+    if q.control == 0 {
+        throw_type("This BYOB request has been invalidated")
+    }
+    answer_request(of(q.control), q.control, view[2], view)
+    return U
+}
+
+proc answer_request(x, control, n, view) {
+    alloc d := x.into[0]
+    if typed.is_detached(view == false ? d.buffer : view[0]) {
+        throw_type("The BYOB request's buffer has been detached")
+    }
+    if of(x.stream).state == CLOSED {
+        if n != 0 {
+            throw_type("bytesWritten must be 0 when calling respond() on a closed stream")
+        }
+    } elif n == 0 {
+        throw_type("bytesWritten must be greater than 0 when calling respond() on a readable stream")
+    }
+    if view != false and (d.from + d.filled != view[1] or d.size != length(H[view[0]][3][0])) {
+        throw_range("The region specified by view does not match byobRequest")
+    }
+    if d.filled + n > d.count {
+        throw_range("bytesWritten out of range")
+    }
+    d.buffer := taken_over(view == false ? d.buffer : view[0])
+    wrote(control, n)
+}
+
+proc m_read_into(this, args) {
+    alloc r := mine(this, "byob")
+    alloc what := "Failed to execute 'read' on 'ReadableStreamBYOBReader'"
+    alloc view := view_of(arg(args, 0))
+    if view == false {
+        throw_type(f"{what}: parameter 1 is not of type 'ArrayBufferView'.")
+    }
+    alloc from := options_of(arg(args, 1), what)
+    alloc least := from == 0 ? U : get(from, "min")
+    least := type_of(least) == 0 ? 1.0 : to_num(least)
+    if least - least != 0.0 or least <= -1.0 {
+        throw_type(f"{what}: Failed to read the 'min' property: Value is outside the 'unsigned long long' value range.")
+    }
+    alloc [buffer, at, count, kind, unit] := view
+    if typed.is_detached(buffer) {
+        throw_type(f"{what}: This readable stream reader cannot be used to read as the buffer is detached")
+    }
+    if count == 0 {
+        throw_type(f"{what}: This readable stream reader cannot be used to read as the view has byte length equal to 0")
+    }
+    least := int(least) * unit
+    if least == 0 {
+        throw_type(f"{what}: options.min must be greater than 0")
+    }
+    if least > count {
+        throw_range(f"{what}: options.min must be less than or equal to the view's length")
+    }
+    if r.stream == 0 {
+        throw_type("This readable stream reader has been released and cannot be used to read from its previous owner stream")
+    }
+    alloc p := waiting()
+    read_into(this, view, least, [to_script, p])
+    return p
+}
+
+# One read of a reader that brings memory, a view_of().
+proc read_into(reader, view, least, q) {
+    alloc r := of(reader)
+    alloc s := of(r.stream)
+    alloc [buffer, at, count, kind, unit] := view
+    s.used := true
+    if s.state == BROKEN {
+        q[0]("error", s.error, q[1])
+        return
+    }
+    alloc x := of(s.control)
+    buffer := taken_over(buffer)
+    alloc d := {buffer: buffer, size: length(H[buffer][3][0]), from: at, count: count, filled: 0, least: least, unit: unit, kind: kind, whom: "byob"}
+    if length(x.into) == 0 {
+        if s.state == CLOSED {
+            q[0]("end", view_on(buffer, at, 0, kind), q[1])
+            return
+        }
+        if x.total > 0.0 {
+            if fill(x, d) {
+                alloc out := filled(d)
+                drained(s.control)
+                q[0]("value", out, q[1])
+                return
+            }
+            if x.closing {
+                alloc why := type_error("Insufficient bytes to fill elements in the given buffer")
+                fail(s.control, why)
+                q[0]("error", why, q[1])
+                return
+            }
+        }
+    }
+    append(x.into, d)
+    append(r.asked, q)
+    if length(x.into) == 1 {
+        pull(s.control)
+    }
+}
+
+# --- what takes the values --------------------------------------------------------------------
+
+proc new_sink(ways, start, most, size) {
+    alloc h := make("WritableStream", {role: "sink", state: OPEN, error: U, writer: 0, control: 0, asked: [], writing: 0, closing: 0, close: 0, abort: false, full: false})
+    alloc control := make("WritableStreamDefaultController", {role: "sinkcontrol", stream: h, queue: [], total: 0.0, most: most, size: size, started: false,
+        write: ways[0], close: ways[1], abort: ways[2], signal: D.new_signal()})
+    H[h][3].control := control
+    set_full(h, most <= 0.0)
+    return h
+}
+
+proc start_sink(h, start) {
+    after(start == false ? U : start[0](start[1], U), sink_started, h)
+}
+
+proc sink_started(ok, v, h) {
+    H[of(h).control][3].started := true
+    if ok {
+        write_on(h)
+    } else {
+        sink_wrong(h, v)
+    }
+}
+
+proc is_ending(w) { return w.close != 0 or w.closing != 0 }
+
+proc set_full(h, full) {
+    alloc w := of(h)
+    if w.writer != 0 and full != w.full {
+        if full {
+            H[w.writer][3].ready := waiting()
+        } else {
+            resolve(of(w.writer).ready, U)
+        }
+    }
+    w.full := full
+}
+
+proc is_full(x) { return x.most - x.total <= 0.0 }
+
+proc forget_sink(x) {
+    x.write := false
+    x.close := false
+    x.abort := false
+    x.size := false
+}
+
+# A mistake: what is being written comes to its end first.
+proc sink_fails(h, why) {
+    alloc w := of(h)
+    w.state := FAILING
+    w.error := why
+    if w.writer != 0 {
+        break_ready(of(w.writer), why)
+    }
+    if w.writing == 0 and w.closing == 0 and of(w.control).started {
+        sink_broken(h)
+    }
+}
+
+proc sink_wrong(h, why) {
+    if of(h).state == OPEN {
+        sink_fails(h, why)
+    } else {
+        sink_broken(h)
+    }
+}
+
+proc sink_broken(h) {
+    alloc w := of(h)
+    w.state := BROKEN
+    empty_queue(of(w.control))
+    alloc asked := w.asked
+    w.asked := []
+    for p in asked {
+        reject(p, w.error)
+    }
+    if w.abort == false {
+        tell_broken(h)
+        return
+    }
+    alloc [p, why, was] := w.abort
+    w.abort := false
+    if was {
+        reject(p, w.error)
+        tell_broken(h)
+        return
+    }
+    alloc x := of(w.control)
+    alloc q := ask(x.abort, why)
+    forget_sink(x)
+    after(q, sink_aborted, [h, p])
+}
+
+proc sink_aborted(ok, v, d) {
+    and_so(ok, v, d[1])
+    tell_broken(d[0])
+}
+
+proc tell_broken(h) {
+    alloc w := of(h)
+    if w.close != 0 {
+        reject(w.close, w.error)
+        w.close := 0
+    }
+    if w.writer != 0 {
+        reject(of(w.writer).closed, w.error)
+        quietly(of(w.writer).closed)
+    }
+}
+
+proc abort_sink(h, why) {
+    alloc w := of(h)
+    if w.state == CLOSED or w.state == BROKEN {
+        return kept(U)
+    }
+    D.abort_signal(of(w.control).signal, why)
+    if w.state == CLOSED or w.state == BROKEN {
+        return kept(U)
+    }
+    if w.abort != false {
+        return w.abort[0]
+    }
+    alloc was := w.state == FAILING
+    alloc p := waiting()
+    w.abort := [p, was ? U : why, was]
+    if not was {
+        sink_fails(h, why)
+    }
+    return p
+}
+
+proc close_sink(h) {
+    alloc w := of(h)
+    if w.state == CLOSED or w.state == BROKEN {
+        return broken(type_error(f"Cannot close a {w.state == CLOSED ? "CLOSED" : "ERRORED"} writable stream"))
+    }
+    alloc p := waiting()
+    w.close := p
+    if w.writer != 0 and w.full and w.state == OPEN {
+        resolve(of(w.writer).ready, U)
+    }
+    append(of(w.control).queue, ["close"])
+    write_on(h)
+    return p
+}
+
+# Write what waits first, unless something is being written.
+proc write_on(h) {
+    alloc w := of(h)
+    alloc x := of(w.control)
+    if not x.started or w.writing != 0 {
+        return
+    }
+    if w.state == FAILING {
+        sink_broken(h)
+        return
+    }
+    if length(x.queue) == 0 {
+        return
+    }
+    if length(x.queue[0]) == 1 {
+        w.closing := w.close
+        w.close := 0
+        list_pop(x.queue, 0)
+        alloc p := ask(x.close, U)
+        forget_sink(x)
+        after(p, closed_sink, h)
+    } else {
+        w.writing := list_pop(w.asked, 0)
+        after(ask(x.write, x.queue[0][0]), written, h)
+    }
+}
+
+proc closed_sink(ok, v, h) {
+    alloc w := of(h)
+    alloc p := w.closing
+    w.closing := 0
+    if ok {
+        resolve(p, U)
+        if w.state == FAILING {
+            w.error := U
+            if w.abort != false {
+                resolve(w.abort[0], U)
+                w.abort := false
+            }
+        }
+        w.state := CLOSED
+        if w.writer != 0 {
+            resolve(of(w.writer).closed, U)
+        }
+    } else {
+        reject(p, v)
+        if w.abort != false {
+            reject(w.abort[0], v)
+            w.abort := false
+        }
+        sink_wrong(h, v)
+    }
+}
+
+proc written(ok, v, h) {
+    alloc w := of(h)
+    alloc x := of(w.control)
+    alloc p := w.writing
+    if not ok {
+        if w.state == OPEN {
+            forget_sink(x)
+        }
+        w.writing := 0
+        reject(p, v)
+        sink_wrong(h, v)
+        return
+    }
+    w.writing := 0
+    resolve(p, U)
+    alloc n := list_pop(x.queue, 0)[1]
+    x.total := length(x.queue) == 0 or x.total - n < 0.0 ? 0.0 : x.total - n
+    if not is_ending(w) and w.state == OPEN {
+        set_full(h, is_full(x))
+    }
+    write_on(h)
+}
+
+# A mistake of the script's own: nothing more is asked of it.
+proc sink_error(h, why) {
+    forget_sink(of(of(h).control))
+    sink_fails(h, why)
+}
+
+proc write(writer, v) {
+    alloc h := of(writer).stream
+    alloc w := of(h)
+    alloc x := of(w.control)
+    alloc n := 1.0
+    alloc wrong := false
+    X["deeper"]()
+    try {
+        n := x.size == false ? 1.0 : to_num(call(x.size, U, [v]))
+    } except e {
+        wrong := [X["caught"](e)]
+    }
+    X["shallower"]()
+    if wrong != false and w.state == OPEN {
+        sink_error(h, wrong[0])
+    }
+    if of(writer).stream != h {
+        return broken(type_error("Cannot write to a stream that is not locked to this writer"))
+    }
+    if w.state == BROKEN or w.state == FAILING and not is_ending(w) {
+        return broken(w.error)
+    }
+    if is_ending(w) or w.state == CLOSED {
+        return broken(type_error(f"Cannot write to a {w.state == CLOSED ? "CLOSED" : "CLOSING"} writable stream"))
+    }
+    alloc p := waiting()
+    append(w.asked, p)
+    if n != n or n < 0.0 or n - n != 0.0 {
+        sink_error(h, X["make_error"](10, "The return value of a queuing strategy's size function must be a finite, non-NaN, non-negative number"))
+        return p
+    }
+    append(x.queue, [v, n])
+    x.total += n
+    if not is_ending(w) and w.state == OPEN {
+        set_full(h, is_full(x))
+    }
+    write_on(h)
+    return p
+}
+
+# --- writers
+
+proc new_writer(h) {
+    alloc w := of(h)
+    if w.writer != 0 {
+        throw_type("Failed to construct 'WritableStreamDefaultWriter': Cannot create writer when WritableStream is locked")
+    }
+    alloc r := {role: "writer", stream: h, ready: waiting(), closed: waiting()}
+    alloc writer := make("WritableStreamDefaultWriter", r)
+    w.writer := writer
+    if w.state == OPEN {
+        if is_ending(w) or not w.full {
+            resolve(r.ready, U)
+        }
+    } elif w.state == CLOSED {
+        resolve(r.ready, U)
+        resolve(r.closed, U)
+    } else {
+        reject(quietly(r.ready), w.error)
+        if w.state == BROKEN {
+            reject(quietly(r.closed), w.error)
+        }
+    }
+    return writer
+}
+
+proc break_ready(r, why) {
+    if is_waiting(r.ready) {
+        reject(r.ready, why)
+    } else {
+        r.ready := broken(why)
+    }
+    quietly(r.ready)
+}
+
+proc release_writer(writer) {
+    alloc r := of(writer)
+    if r.stream == 0 {
+        return
+    }
+    alloc why := type_error("This writable stream writer has been released and cannot be used to monitor the stream's state")
+    break_ready(r, why)
+    if is_waiting(r.closed) {
+        reject(r.closed, why)
+    } else {
+        r.closed := broken(why)
+    }
+    quietly(r.closed)
+    H[r.stream][3].writer := 0
+    r.stream := 0
+}
+
+proc n_sink(this, args) {
+    must_be_new("WritableStream")
+    alloc what := "Failed to construct 'WritableStream'"
+    alloc from := arg(args, 0)
+    if type_of(from) == 0 {
+        from := 0
+    } elif not is_obj(from) {
+        throw_type(f"{what}: parameter 1 is not of type 'Object'.")
+    }
+    alloc strategy := strategy_of(arg(args, 1), what)
+    alloc [abort, close, start, kind, put] := [false, false, false, U, false]
+    if from != 0 {
+        abort := fn_of(from, "abort", what)
+        close := fn_of(from, "close", what)
+        start := fn_of(from, "start", what)
+        kind := get(from, "type")
+        put := fn_of(from, "write", what)
+    }
+    if type_of(kind) != 0 {
+        throw_range(f"{what}: Invalid type is specified")
+    }
+    alloc most := most_of(strategy, 1.0)
+    alloc h := new_sink([false, false, false], false, most, strategy[1])
+    alloc control := of(h).control
+    alloc x := of(control)
+    x.write := by_script(put, from, "both", control)
+    x.close := by_script(close, from, "nothing", control)
+    x.abort := by_script(abort, from, "value", control)
+    start_sink(h, by_script(start, from, "control", control))
+    return h
+}
+
+proc m_sink_abort(this, args) {
+    if mine(this, "sink").writer != 0 {
+        return broken(type_error("Cannot abort a stream that already has a writer"))
+    }
+    return abort_sink(this, arg(args, 0))
+}
+
+proc m_sink_close(this, args) {
+    alloc w := mine(this, "sink")
+    if w.writer != 0 {
+        return broken(type_error("Cannot close a stream that already has a writer"))
+    }
+    if is_ending(w) {
+        return broken(type_error("Cannot close an already-closing writable stream"))
+    }
+    return close_sink(this)
+}
+
+proc m_get_writer(this, args) {
+    mine(this, "sink")
+    return new_writer(this)
+}
+
+proc n_writer(this, args) {
+    must_be_new("WritableStreamDefaultWriter")
+    if not is_a(arg(args, 0), "sink") {
+        throw_type("Failed to construct 'WritableStreamDefaultWriter': parameter 1 is not of type 'WritableStream'.")
+    }
+    return new_writer(args[0])
+}
+
+proc writer_of(this, what) {
+    alloc r := mine(this, "writer")
+    if r.stream == 0 {
+        throw_type(f"This writable stream writer has been released and cannot be used to {what} its previous owner stream")
+    }
+    return r
+}
+
+proc m_writer_abort(this, args) { return abort_sink(writer_of(this, "abort").stream, arg(args, 0)) }
+
+proc m_writer_close(this, args) {
+    alloc r := writer_of(this, "close")
+    if is_ending(of(r.stream)) {
+        return broken(type_error("Cannot close an already-closing writable stream"))
+    }
+    return close_sink(r.stream)
+}
+
+proc m_writer_release(this, args) {
+    mine(this, "writer")
+    release_writer(this)
+    return U
+}
+
+proc m_write(this, args) {
+    writer_of(this, "write to")
+    return write(this, arg(args, 0))
+}
+
+proc g_writer_room(h) {
+    alloc r := writer_of(h, "get the desiredSize of")
+    return room_in_sink(r.stream)
+}
+
+proc room_in_sink(h) {
+    alloc w := of(h)
+    alloc x := of(w.control)
+    return w.state == BROKEN or w.state == FAILING ? 0 : w.state == CLOSED ? 0.0 : x.most - x.total
+}
+
+proc m_sink_error(this, args) {
+    alloc x := mine(this, "sinkcontrol")
+    if of(x.stream).state == OPEN {
+        sink_error(x.stream, arg(args, 0))
+    }
+    return U
+}
+
+# --- from one to the other --------------------------------------------------------------------
+
+# The standard leaves open when exactly a value is read and written. This does
+# it as Chromium does.
+proc pipe_to(from, to, keep, signal) {
+    alloc z := {from: from, to: to, reader: new_reader(from, "reader"), writer: new_writer(to), keep: keep, ending: false, last: 0, flying: false, later: false, done: waiting(), signal: signal, hook: false}
+    H[from][3].used := true
+    if signal != 0 {
+        if D.is_aborted(signal) {
+            pipe_aborted(z)
+            return z.done
+        }
+        z.hook := D.on_abort(signal, pipe_aborted, z)
+    }
+    # what breaks or closes one of them goes on to the other
+    if of(from).state == BROKEN {
+        pipe_from_broke(of(from).error, z)
+    } elif of(to).state == BROKEN {
+        pipe_to_broke(of(to).error, z)
+    } elif of(from).state == CLOSED {
+        pipe_from_closed(z)
+    } elif is_ending(of(to)) or of(to).state == CLOSED {
+        alloc why := type_error("Destination stream closed")
+        shut_down(z, z.keep.cancel ? false : [pipe_cancel, why], [why])
+    } else {
+        after(of(z.reader).closed, pipe_from_ends, z)
+        after(of(z.writer).closed, pipe_to_ends, z)
+        pipe_step(z)
+    }
+    return z.done
+}
+
+proc pipe_from_ends(ok, why, z) {
+    if ok {
+        pipe_from_closed(z)
+    } else {
+        pipe_from_broke(why, z)
+    }
+}
+
+proc pipe_to_ends(ok, why, z) {
+    if not ok {
+        pipe_to_broke(why, z)
+    }
+}
+
+proc pipe_from_broke(why, z) { shut_down(z, z.keep.abort ? false : [pipe_abort, why], [why]) }
+
+proc pipe_to_broke(why, z) { shut_down(z, z.keep.cancel ? false : [pipe_cancel, why], [why]) }
+
+proc pipe_from_closed(z) { shut_down(z, z.keep.close ? false : [pipe_close, U], false) }
+
+proc pipe_abort(z, why) { return abort_sink(z.to, why) }
+
+proc pipe_cancel(z, why) { return cancel_stream(z.from, why) }
+
+proc pipe_close(z, _) {
+    alloc w := of(z.to)
+    if is_ending(w) or w.state == CLOSED {
+        return kept(U)
+    }
+    return w.state == BROKEN ? broken(w.error) : close_sink(z.to)
+}
+
+proc pipe_aborted(z) {
+    alloc why := D.why_aborted(z.signal)
+    shut_down(z, [pipe_both, why], [why])
+}
+
+proc pipe_both(z, why) {
+    alloc all := []
+    if not z.keep.abort and of(z.to).state == OPEN {
+        append(all, abort_sink(z.to, why))
+    }
+    if not z.keep.cancel and of(z.from).state == OPEN {
+        append(all, cancel_stream(z.from, why))
+    }
+    alloc Promise := get(I[0], "Promise")
+    return call(get(Promise, "all"), Promise, [X["new_array"](all)])
+}
+
+# Read when there is room, and write what was read.
+proc pipe_step(z) {
+    if z.ending {
+        return
+    }
+    alloc w := of(z.to)
+    alloc x := of(w.control)
+    if w.state == BROKEN or w.state == FAILING {
+        return
+    }
+    if w.state == CLOSED or is_full(x) {
+        after(of(z.writer).ready, pipe_ready, z)
+    } else {
+        read(z.reader, [pipe_read, z])
+    }
+}
+
+proc pipe_ready(ok, why, z) {
+    if ok {
+        pipe_step(z)
+    } else {
+        pipe_to_broke(why, z)
+    }
+}
+
+proc pipe_read(what, v, z) {
+    if what == "value" {
+        if of(z.from).state != BROKEN {
+            z.flying := true
+            after(U, pipe_write, [z, v])
+        }
+    } elif what == "end" {
+        pipe_from_closed(z)
+    } elif not z.ending {
+        pipe_from_broke(of(z.from).error, z)
+    }
+}
+
+proc pipe_write(_, _, d) {
+    alloc [z, v] := d
+    z.flying := false
+    z.last := quietly(write(z.writer, v))
+    if z.later == false {
+        pipe_step(z)
+    } else {
+        after(U, written_later, z)
+    }
+}
+
+# Bring it to an end: by `way` first, or false. `wrong` is [why] or false.
+proc shut_down(z, way, wrong) {
+    if z.ending {
+        return
+    }
+    z.ending := true
+    if of(z.to).state != OPEN or is_ending(of(z.to)) {
+        shut_now(z, way, wrong)
+    } elif z.flying {
+        z.later := [way, wrong]
+    } else {
+        when_written(z, way, wrong)
+    }
+}
+
+proc written_later(_, _, z) { when_written(z, z.later[0], z.later[1]) }
+
+proc when_written(z, way, wrong) {
+    alloc p := waiting()
+    if z.last == 0 {
+        resolve(p, U)
+    } else {
+        after(z.last, all_written, p)
+    }
+    after(p, shut_later, [z, way, wrong])
+}
+
+proc all_written(_, _, p) { resolve(p, U) }
+
+proc shut_later(_, _, d) { shut_now(d[0], d[1], d[2]) }
+
+proc shut_now(z, way, wrong) {
+    if way == false {
+        pipe_ends(true, U, [z, wrong])
+    } else {
+        alloc at_once := way[0] == pipe_cancel or of(z.to).state == BROKEN
+        alloc p := way[0](z, way[1])
+        after(at_once ? p : a_moment_later(p), pipe_ends, [z, wrong])
+    }
+}
+
+proc a_moment_later(p) {
+    alloc out := waiting()
+    after(p, as_it_was, out)
+    return out
+}
+
+proc as_it_was(ok, v, out) {
+    if ok {
+        resolve(out, v)
+    } else {
+        reject(out, v)
+    }
+}
+
+proc pipe_ends(ok, v, d) {
+    alloc [z, wrong] := d
+    release_writer(z.writer)
+    release(z.reader)
+    if z.hook != false {
+        z.hook[0] := false
+    }
+    if not ok {
+        reject(z.done, v)
+    } elif wrong != false {
+        reject(z.done, wrong[0])
+    } else {
+        resolve(z.done, U)
+    }
+}
+
+# What is to be left alone, and the signal: [{abort, cancel, close}, signal or 0].
+proc pipe_options(v, what) {
+    alloc from := options_of(v, what)
+    alloc keep := {abort: flag(from, "preventAbort"), cancel: flag(from, "preventCancel"), close: flag(from, "preventClose")}
+    alloc signal := from == 0 ? U : get(from, "signal")
+    if type_of(signal) == 0 {
+        return [keep, 0]
+    }
+    if not D.is_signal(signal) {
+        throw_type(f"{what}: Failed to read the 'signal' property from 'StreamPipeOptions': Failed to convert value to 'AbortSignal'.")
+    }
+    return [keep, signal]
+}
+
+proc m_pipe_to(this, args) {
+    alloc s := mine(this, "stream")
+    alloc what := "Failed to execute 'pipeTo' on 'ReadableStream'"
+    if not is_a(arg(args, 0), "sink") {
+        throw_type(f"{what}: parameter 1 is not of type 'WritableStream'.")
+    }
+    alloc [keep, signal] := pipe_options(arg(args, 1), what)
+    if s.reader != 0 {
+        throw_type(f"{what}: Cannot pipe a locked stream")
+    }
+    if of(args[0]).writer != 0 {
+        throw_type(f"{what}: Cannot pipe to a locked stream")
+    }
+    return pipe_to(this, args[0], keep, signal)
+}
+
+proc m_pipe_through(this, args) {
+    alloc s := mine(this, "stream")
+    alloc what := "Failed to execute 'pipeThrough' on 'ReadableStream'"
+    alloc pair := arg(args, 0)
+    if not is_obj(pair) {
+        throw_type(f"{what}: The provided value is not of type 'ReadableWritablePair'.")
+    }
+    alloc out := get(pair, "readable")
+    if not is_a(out, "stream") {
+        throw_type(f"{what}: Failed to read the 'readable' property from 'ReadableWritablePair': Failed to convert value to 'ReadableStream'.")
+    }
+    alloc into := get(pair, "writable")
+    if not is_a(into, "sink") {
+        throw_type(f"{what}: Failed to read the 'writable' property from 'ReadableWritablePair': Failed to convert value to 'WritableStream'.")
+    }
+    alloc [keep, signal] := pipe_options(arg(args, 1), what)
+    if s.reader != 0 {
+        throw_type(f"{what}: Cannot pipe a locked stream")
+    }
+    if of(into).writer != 0 {
+        throw_type(f"{what}: parameter 1's 'writable' is locked")
+    }
+    quietly(pipe_to(this, into, keep, signal))
+    return out
+}
+
+# --- streams that change what goes through ----------------------------------------------------
+
+# `ways` are what to do with a value, at the end, and when the reader leaves.
+proc new_pipe(name, role, ways, sizes) {
+    alloc t := {role: role, readable: 0, writable: 0, control: 0, full: U, change: 0, ended: 0}
+    alloc h := make(name, t)
+    t.begun := waiting()
+    alloc start := [pipe_begun, t]
+    t.writable := new_sink([[pipe_in, t], [pipe_flush, t], [pipe_broken, t]], start, sizes[0], sizes[1])
+    start_sink(t.writable, start)
+    t.readable := new_stream()
+    alloc x := new_control(t.readable, [pipe_wanted, t], [pipe_left, t], sizes[2], sizes[3])
+    set_up(t.readable, x, start)
+    pipe_full(t, true)
+    t.control := make("TransformStreamDefaultController", {role: "pipecontrol", pipe: t, change: ways[0], flush: ways[1], cancel: ways[2]})
+    return h
+}
+
+proc pipe_begun(t, _) { return t.begun }
+
+proc pipe_full(t, full) {
+    if t.change != 0 {
+        resolve(t.change, U)
+    }
+    t.change := waiting()
+    t.full := full
+}
+
+proc forget_pipe(t) {
+    alloc x := of(t.control)
+    x.change := false
+    x.flush := false
+    x.cancel := false
+}
+
+proc pipe_error(t, why) {
+    fail(of(t.readable).control, why)
+    pipe_in_error(t, why)
+}
+
+proc pipe_in_error(t, why) {
+    forget_pipe(t)
+    if of(t.writable).state == OPEN {
+        sink_error(t.writable, why)
+    }
+    if t.full {
+        pipe_full(t, false)
+    }
+}
+
+proc pipe_out(t, v) {
+    alloc control := of(t.readable).control
+    alloc x := of(control)
+    if not may_fill(x) {
+        throw_type(f"Failed to execute 'enqueue' on 'TransformStreamDefaultController': Cannot enqueue a chunk into {why_not(x)}")
+    }
+    X["deeper"]()
+    alloc wrong := false
+    try {
+        enqueue(control, v)
+    } except e {
+        wrong := [X["caught"](e)]
+    }
+    X["shallower"]()
+    if wrong != false {
+        pipe_in_error(t, wrong[0])
+        throw_val(of(t.readable).error)
+    }
+    alloc full := not wants_more(x)
+    if full != t.full {
+        pipe_full(t, true)
+    }
+}
+
+proc pipe_in(t, v) {
+    if not t.full {
+        return pipe_change(t, v)
+    }
+    alloc out := waiting()
+    after(t.change, pipe_go, [t, v, out])
+    return out
+}
+
+proc pipe_go(_, _, d) {
+    alloc [t, v, out] := d
+    alloc w := of(t.writable)
+    if w.state == FAILING {
+        reject(out, w.error)
+    } else {
+        resolve(out, pipe_change(t, v))
+    }
+}
+
+proc pipe_change(t, v) {
+    alloc out := waiting()
+    after(ask(of(t.control).change, v), pipe_changed, [t, out])
+    return out
+}
+
+proc pipe_changed(ok, v, d) {
+    if not ok {
+        pipe_error(d[0], v)
+    }
+    and_so(ok, v, d[1])
+}
+
+proc pipe_broken(t, why) { return pipe_ending(t, "cancel", why, of(t.readable).control) }
+
+proc pipe_flush(t, _) { return pipe_ending(t, "flush", U, of(t.readable).control) }
+
+proc pipe_ending(t, how, why, control) {
+    if t.ended != 0 {
+        return t.ended
+    }
+    t.ended := waiting()
+    alloc p := ask(how == "flush" ? of(t.control).flush : of(t.control).cancel, why)
+    forget_pipe(t)
+    after(p, pipe_ended, [t, how, why, control])
+    return t.ended
+}
+
+proc pipe_ended(ok, v, d) {
+    alloc [t, how, why, control] := d
+    alloc s := of(t.readable)
+    if not ok {
+        fail(control, v)
+        reject(t.ended, v)
+    } elif s.state == BROKEN {
+        reject(t.ended, s.error)
+    } else {
+        if how == "flush" {
+            finish(control)
+        } else {
+            fail(control, why)
+        }
+        resolve(t.ended, U)
+    }
+}
+
+proc pipe_wanted(t, _) {
+    pipe_full(t, false)
+    return t.change
+}
+
+proc pipe_left(t, why) {
+    if t.ended != 0 {
+        return t.ended
+    }
+    t.ended := waiting()
+    alloc p := ask(of(t.control).cancel, why)
+    forget_pipe(t)
+    after(p, pipe_quit, [t, why])
+    return t.ended
+}
+
+proc pipe_quit(ok, v, d) {
+    alloc [t, why] := d
+    alloc w := of(t.writable)
+    if ok and w.state == BROKEN {
+        reject(t.ended, w.error)
+        return
+    }
+    if w.state == OPEN {
+        sink_error(t.writable, ok ? why : v)
+    }
+    if t.full {
+        pipe_full(t, false)
+    }
+    and_so(ok, v, t.ended)
+}
+
+proc pipe_same(t, v) {
+    pipe_out(t, v)
+    return U
+}
+
+proc n_pipe(this, args) {
+    must_be_new("TransformStream")
+    alloc what := "Failed to construct 'TransformStream'"
+    alloc from := arg(args, 0)
+    if type_of(from) == 0 {
+        from := 0
+    } elif not is_obj(from) {
+        throw_type(f"{what}: parameter 1 is not of type 'Object'.")
+    }
+    alloc into := strategy_of(arg(args, 1), what)
+    alloc out := strategy_of(arg(args, 2), what)
+    alloc [cancel, flush, start, change] := [false, false, false, false]
+    if from != 0 {
+        cancel := fn_of(from, "cancel", what)
+        flush := fn_of(from, "flush", what)
+        alloc kind := get(from, "readableType")
+        start := fn_of(from, "start", what)
+        change := fn_of(from, "transform", what)
+        if type_of(kind) != 0 or type_of(get(from, "writableType")) != 0 {
+            throw_range(f"{what}: Invalid {type_of(kind) != 0 ? "readable" : "writable"}Type")
+        }
+    }
+    alloc h := new_pipe("TransformStream", "pipe", [false, false, false], [most_of(into, 1.0), into[1], most_of(out, 0.0), out[1]])
+    alloc t := of(h)
+    alloc x := of(t.control)
+    x.change := change == false ? [pipe_same, t] : by_script(change, from, "both", t.control)
+    x.flush := by_script(flush, from, "control", t.control)
+    x.cancel := by_script(cancel, from, "value", t.control)
+    resolve(t.begun, start == false ? U : promise.to_promise(call(start, from, [t.control])))
+    return h
+}
+
+proc m_pipe_enqueue(this, args) {
+    pipe_out(mine(this, "pipecontrol").pipe, arg(args, 0))
+    return U
+}
+
+proc m_pipe_error(this, args) {
+    pipe_error(mine(this, "pipecontrol").pipe, arg(args, 0))
+    return U
+}
+
+proc m_pipe_terminate(this, args) {
+    alloc t := mine(this, "pipecontrol").pipe
+    finish(of(t.readable).control)
+    pipe_in_error(t, type_error("The transform stream has been terminated"))
+    return U
+}
+
+# --- what the browser can change on the way ---------------------------------------------------
+
+# A pair of streams whose values go through `change`, a proc(t, v), and then
+# `flush`, a proc(t, _).
+proc ready_pipe(name, x, change, flush) {
+    alloc h := new_pipe(name, name, [false, false, false], [1.0, false, 0.0, false])
+    alloc t := of(h)
+    for key, v in x {
+        t[key] := v
+    }
+    H[t.control][3].change := [change, t]
+    H[t.control][3].flush := [flush, t]
+    resolve(t.begun, U)
+    return h
+}
+
+proc n_text_decoder(this, args) {
+    must_be_new("TextDecoderStream")
+    alloc label := type_of(arg(args, 0)) == 0 ? "utf-8" : to_str(args[0])
+    alloc from := options_of(arg(args, 1), "Failed to construct 'TextDecoderStream'")
+    alloc strict := flag(from, "fatal")
+    alloc mark := flag(from, "ignoreBOM")
+    alloc name := charsets.name_of(label)
+    if name == "" or name == "replacement" {
+        throw_range(f"Failed to construct 'TextDecoderStream': The encoding label provided ('{label}') is invalid.")
+    }
+    alloc state := charsets.begin(name, strict)
+    state.mark := mark
+    return ready_pipe("TextDecoderStream", {decoder: state, encoding: typed.lower(name), fatal: strict, ignoreBOM: mark}, decode_some, decode_last)
+}
+
+proc bytes_in(v, what) {
+    alloc b := typed.bytes_of(v)
+    if type_of(b) == 1 {
+        throw_type(f"{what}: The provided value is not of type '(ArrayBuffer or ArrayBufferView)'.")
+    }
+    return b
+}
+
+proc decode_some(t, v) { return decoded(t, bytes_in(v, "Failed to execute 'write' on 'UnderlyingSinkBase'"), false) }
+
+proc decode_last(t, _) { return decoded(t, bytes_repeat(0, 0), true) }
+
+proc decoded(t, bytes, last) {
+    alloc out := charsets.feed(t.decoder, bytes, last)
+    if t.decoder.bad and t.fatal {
+        throw_type("The encoded data was not valid.")
+    }
+    if length(out) > 0 {
+        pipe_out(t, bytes_to_string(out))
+    }
+    return U
+}
+
+proc n_text_encoder(this, args) {
+    must_be_new("TextEncoderStream")
+    return ready_pipe("TextEncoderStream", {encoding: "utf-8"}, encode_some, encode_last)
+}
+
+proc encode_some(t, v) {
+    alloc text := to_str(v)
+    if text != "" {
+        pipe_out(t, typed.bytes_typed(string_bytes(text)))
+    }
+    return U
+}
+
+proc encode_last(t, _) { return U }
+
+# Everything is kept until the end: the tools for this take it as a whole.
+proc n_packer(this, args) {
+    alloc name := native_data()
+    must_be_new(name)
+    if length(args) == 0 {
+        throw_type(f"Failed to construct '{name}': 1 argument required, but only 0 present.")
+    }
+    alloc how := to_str(args[0])
+    if not (how in ["deflate", "deflate-raw", "gzip"]) {
+        throw_type(f"Failed to construct '{name}': Unsupported compression format: '{how}'")
+    }
+    return ready_pipe(name, {parts: [], how: how, packs: name == "CompressionStream"}, pack_some, pack_last)
+}
+
+proc pack_some(t, v) {
+    append(t.parts, bytes_in(v, "Failed to execute 'write' on 'UnderlyingSinkBase'"))
+    return U
+}
+
+proc joined(parts) {
+    alloc n := 0
+    for b in parts {
+        n += length(b)
+    }
+    X["room_for_chars"](n)
+    alloc all := bytes_repeat(0, n)
+    alloc at := 0
+    for b in parts {
+        bytes_copy(b, 0, all, at, length(b))
+        at += length(b)
+    }
+    return all
+}
+
+proc pack_last(t, _) {
+    alloc all := joined(t.parts)
+    alloc out := all
+    if t.packs {
+        out := t.how == "gzip" ? deflate.gzip(all) : t.how == "deflate" ? deflate.zlib(all) : deflate.raw(all)
+    } else {
+        alloc wrong := false
+        try {
+            out := t.how == "gzip" ? inflate.gunzip(all) : t.how == "deflate" ? inflate.zlib(all, 0) : inflate.inflate(all, 0, 0)[0]
+        } except e {
+            wrong := true
+        }
+        if wrong or type_of(out) != 5 {
+            throw_type("The compressed data was not valid.")
+        }
+    }
+    if length(out) > 0 {
+        pipe_out(t, typed.bytes_typed(out))
+    }
+    return U
+}
+
+# --- how much may wait ------------------------------------------------------------------------
+
+proc n_strategy(this, args) {
+    alloc name := native_data()
+    must_be_new(name)
+    alloc from := arg(args, 0)
+    if length(args) == 0 {
+        throw_type(f"Failed to construct '{name}': 1 argument required, but only 0 present.")
+    }
+    if not is_obj(from) {
+        throw_type(f"Failed to construct '{name}': The provided value is not of type 'QueuingStrategyInit'.")
+    }
+    alloc most := get(from, "highWaterMark")
+    if type_of(most) == 0 {
+        throw_type(f"Failed to construct '{name}': Failed to read the 'highWaterMark' property from 'QueuingStrategyInit': Required member is undefined.")
+    }
+    return make(name, {role: name, most: to_num(most)})
+}
+
+proc f_byte_length(this, args) { return X["getv"](arg(args, 0), "byteLength") }
+
+proc f_one(this, args) { return 1.0 }
+
+# --- for the rest of the browser --------------------------------------------------------------
+
+proc is_stream(v) { return is_a(v, "stream") }
+
+proc is_used(h) { return of(h).used }
+
+proc is_locked(h) { return of(h).reader != 0 }
+
+# Something went wrong with a stream that the browser fills.
+proc fail_stream(h, why) {
+    if of(h).state == OPEN {
+        fail(of(h).control, why)
+    }
+}
+
+# Nobody wants the rest of it.
+proc stop(h, why) { quietly(cancel_stream(h, why)) }
+
+# What this one still gives, as a stream of its own; nobody else can read this
+# one after that.
+proc passed_on(h) {
+    H[h][3].used := true
+    alloc d := {reader: new_reader(h, "reader"), to: 0}
+    d.to := stream_by([pass_more, d], [pass_no_more, d], 0.0)
+    return d.to
+}
+
+proc pass_more(d, _) {
+    alloc p := waiting()
+    read(d.reader, [passed, [d, p]])
+    return p
+}
+
+proc passed(what, v, both) {
+    alloc [d, p] := both
+    if what == "error" {
+        reject(p, v)
+        return
+    }
+    if what == "value" {
+        enqueue(of(d.to).control, v)
+    } else {
+        finish(of(d.to).control)
+    }
+    resolve(p, U)
+}
+
+proc pass_no_more(d, why) { return cancel_stream(of(d.reader).stream, why) }
+
+# The text that the bytes of this one stand for, as they come.
+proc as_text(h) {
+    alloc state := charsets.begin("UTF-8", false)
+    state.mark := false
+    alloc t := ready_pipe("TextDecoderStream", {decoder: state, encoding: "utf-8", fatal: false, ignoreBOM: false}, decode_some, decode_last)
+    quietly(pipe_to(h, of(t).writable, {abort: false, cancel: false, close: false}, 0))
+    return of(t).readable
+}
+
+# These bytes as a stream.
+proc of_bytes(bytes) {
+    alloc h := new_stream()
+    alloc d := {bytes: bytes, at: 0, control: 0}
+    alloc control := new_byte_control(h, [more_bytes, d], false, 0.0, 0)
+    d.control := control
+    set_up(h, control, false)
+    return h
+}
+
+proc more_bytes(d, _) {
+    alloc end := d.at + 65536 < length(d.bytes) ? d.at + 65536 : length(d.bytes)
+    if d.at < end {
+        alloc part := d.bytes[d.at:end]
+        d.at := end
+        add_bytes(d.control, typed.bytes_typed(part))
+    }
+    if d.at == length(d.bytes) {
+        finish_bytes(d.control)
+        # one that brought memory waits for a word that there is nothing more
+        if length(of(d.control).into) > 0 {
+            wrote(d.control, 0)
+        }
+    }
+    return U
+}
+
+# Everything that is still to come: f(ok, bytes or what went wrong, data).
+proc read_all(h, f, data) {
+    alloc d := {reader: new_reader(h, "reader"), parts: [], tell: f, data: data}
+    read(d.reader, [read_part, d])
+}
+
+proc read_part(what, v, d) {
+    if what == "value" {
+        if X["class_of"](v) != 19 or H[v][3][3] != 1 {
+            d.tell(false, type_error("Received chunk is not a Uint8Array"), d.data)
+            return
+        }
+        append(d.parts, typed.bytes_of(v))
+        # a long stream must not go deeper with each part
+        after(U, read_next, d)
+    } else {
+        d.tell(what == "end", what == "end" ? joined(d.parts) : v, d.data)
+    }
+}
+
+proc read_next(_, _, d) { read(d.reader, [read_part, d]) }
+
+# --- setting up -------------------------------------------------------------------------------
+
+# Methods that give a promise: what they throw breaks it.
+proc n_promised(this, args) {
+    alloc f := native_data()
+    alloc out := U
+    X["deeper"]()
+    try {
+        out := f(this, args)
+    } except e {
+        out := broken(X["caught"](e))
+    }
+    X["shallower"]()
+    return out
+}
+
+proc promised(name, does) {
+    for key, what in does {
+        H[D.P[name]][2][key] := new_native_with(n_promised, key, what[1], what[0])
+    }
+}
+
+# The same for a getter, whose promise is made by what is wrong.
+proc g_promise(this, args) {
+    alloc [role, key] := native_data()
+    alloc x := role == "reader" and is_a(this, "byob") ? of(this) : is_a(this, role) ? of(this) : false
+    return x == false ? broken(type_error("Illegal invocation")) : x[key]
+}
+
+proc begin(lent) {
+    D := lent
+    alloc above := I[1]
+    alloc new := D.iface_with
+    alloc reads := proc(name, key, f) { D.accessor(D.P[name], key, new_native_with(f, "get " + key, 0, key)) }
+    alloc does := proc(name, all) { D.methods(name, all) }
+
+    new("ReadableStream", above, n_stream, 0, 0)
+    reads("ReadableStream", "locked", proc(this, args) { return mine(this, "stream").reader != 0 })
+    promised("ReadableStream", {cancel: [m_cancel, 0]})
+    does("ReadableStream", {getReader: [m_get_reader, 0], pipeThrough: [m_pipe_through, 1]})
+    promised("ReadableStream", {pipeTo: [m_pipe_to, 1]})
+    does("ReadableStream", {tee: [m_tee, 0], values: [m_values, 0]})
+    X["define_hidden"](D.P["ReadableStream"], "@@asyncIterator", get(D.P["ReadableStream"], "values"))
+    H[get(D.P["ReadableStream"], "constructor")][2]["from"] := new_native_with(m_from, "from", 1, 0)
+    alloc walk := new_obj(0, I[29])
+    D.P["the walk"] := walk
+    promised("the walk", {next: [m_walk_next, 0], "return": [m_walk_return, 1]})
+    X["define_hidden"](walk, "@@toStringTag", "ReadableStreamAsyncIterator")
+
+    for [name, role, m, n] in [["ReadableStreamDefaultReader", "reader", m_read, 0], ["ReadableStreamBYOBReader", "byob", m_read_into, 1]] {
+        new(name, above, n_reader, 1, [name, role])
+        D.accessor(D.P[name], "closed", new_native_with(g_promise, "get closed", 0, [role, "closed"]))
+        promised(name, {cancel: [m_reader_cancel, 0], read: [m, n]})
+        does(name, {releaseLock: [m_release, 0]})
+    }
+    D.iface("ReadableStreamDefaultController", above)
+    reads("ReadableStreamDefaultController", "desiredSize", proc(this, args) { return room_in(mine(this, "control")) })
+    does("ReadableStreamDefaultController", {close: [m_control_close, 0], enqueue: [m_enqueue, 0], error: [m_control_error, 0]})
+    D.iface("ReadableByteStreamController", above)
+    reads("ReadableByteStreamController", "byobRequest", proc(this, args) { return g_request(this) })
+    reads("ReadableByteStreamController", "desiredSize", proc(this, args) { return room_in(mine(this, "bytes")) })
+    does("ReadableByteStreamController", {close: [m_byte_close, 0], enqueue: [m_byte_enqueue, 1], error: [m_control_error, 0]})
+    D.iface("ReadableStreamBYOBRequest", above)
+    reads("ReadableStreamBYOBRequest", "view", proc(this, args) { return mine(this, "request").view })
+    does("ReadableStreamBYOBRequest", {respond: [m_respond, 1], respondWithNewView: [m_respond_new, 1]})
+
+    new("WritableStream", above, n_sink, 0, 0)
+    reads("WritableStream", "locked", proc(this, args) { return mine(this, "sink").writer != 0 })
+    promised("WritableStream", {abort: [m_sink_abort, 0], close: [m_sink_close, 0]})
+    does("WritableStream", {getWriter: [m_get_writer, 0]})
+    new("WritableStreamDefaultWriter", above, n_writer, 1, 0)
+    D.accessor(D.P["WritableStreamDefaultWriter"], "closed", new_native_with(g_promise, "get closed", 0, ["writer", "closed"]))
+    reads("WritableStreamDefaultWriter", "desiredSize", proc(this, args) { return g_writer_room(this) })
+    D.accessor(D.P["WritableStreamDefaultWriter"], "ready", new_native_with(g_promise, "get ready", 0, ["writer", "ready"]))
+    promised("WritableStreamDefaultWriter", {abort: [m_writer_abort, 0], close: [m_writer_close, 0]})
+    does("WritableStreamDefaultWriter", {releaseLock: [m_writer_release, 0]})
+    promised("WritableStreamDefaultWriter", {write: [m_write, 0]})
+    D.iface("WritableStreamDefaultController", above)
+    reads("WritableStreamDefaultController", "signal", proc(this, args) { return mine(this, "sinkcontrol").signal })
+    does("WritableStreamDefaultController", {error: [m_sink_error, 0]})
+
+    new("TransformStream", above, n_pipe, 0, 0)
+    D.iface("TransformStreamDefaultController", above)
+    reads("TransformStreamDefaultController", "desiredSize", proc(this, args) { return room_in(of(of(mine(this, "pipecontrol").pipe.readable).control)) })
+    does("TransformStreamDefaultController", {enqueue: [m_pipe_enqueue, 0], error: [m_pipe_error, 0], terminate: [m_pipe_terminate, 0]})
+    new("TextDecoderStream", above, n_text_decoder, 0, 0)
+    new("TextEncoderStream", above, n_text_encoder, 0, 0)
+    new("CompressionStream", above, n_packer, 1, "CompressionStream")
+    new("DecompressionStream", above, n_packer, 1, "DecompressionStream")
+    for [name, keys] in [["TransformStream", ["readable", "writable"]], ["TextDecoderStream", ["encoding", "fatal", "ignoreBOM", "readable", "writable"]],
+        ["TextEncoderStream", ["encoding", "readable", "writable"]], ["CompressionStream", ["readable", "writable"]], ["DecompressionStream", ["readable", "writable"]]] {
+        for key in keys {
+            D.accessor(D.P[name], key, new_native_with(g_field, "get " + key, 0, [name == "TransformStream" ? "pipe" : name, key]))
+        }
+    }
+
+    for [name, size] in [["ByteLengthQueuingStrategy", f_byte_length], ["CountQueuingStrategy", f_one]] {
+        new(name, above, n_strategy, 1, name)
+        D.accessor(D.P[name], "highWaterMark", new_native_with(g_field, "get highWaterMark", 0, [name, "most"]))
+        alloc f := X["new_native"](size, "size", size == f_one ? 0 : 1)
+        D.accessor(D.P[name], "size", new_native_with(g_size, "get size", 0, [name, f]))
+    }
+}
+
+proc g_field(this, args) {
+    alloc [role, key] := native_data()
+    return mine(this, role)[key]
+}
+
+proc g_size(this, args) {
+    alloc [role, f] := native_data()
+    mine(this, role)
+    return f
+}
