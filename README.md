@@ -90,9 +90,9 @@ C compiler, no linker and no other language involved.
 
 ### Platform support
 
-|                                              | Linux x86-64 | Windows x86-64 | macOS, Linux on ARM |
+|                                              | Linux x86-64, ARM | Windows x86-64 | macOS |
 | -------------------------------------------- | :---: | :---: | :-----: |
-| `omg` ready to run after a clone             | ✓ (`bin/omg`) | ✓ (`bin\omg.exe`) | build it once, see below |
+| `omg` ready to run after a clone             | ✓ (`bin/omg`); for ARM [make it](docs/01-quickstart.md#linux-on-arm) with one command | ✓ (`bin\omg.exe`) | build it once, see below |
 | Run programs, REPL, `-e`, `--fmt`, `--test`, `--check`, `--compile`, `--emit-c`, `--emit-js` | ✓ | ✓ | ✓ |
 | `omg --build` (make an executable)           | ✓, nothing needed | ✓, nothing needed | ✓, through a C compiler |
 | Build for the other system (`--target`)      | ✓ | ✓ | ✓ |
@@ -100,8 +100,9 @@ C compiler, no linker and no other language involved.
 | Pseudo-terminals and `fork` (`pty_*`, `fork`) | ✓ | raise a catchable `ValueError` | ✓ |
 | Native C FFI (`ffi_*`, `std/ffi`)            | ✓, with the C library of the system | ✓ (`bin\omg.exe`, `--build`, `--target c`) | ✓ (`--target c`) |
 
-OMG writes x86-64 machine code for Linux and Windows itself. Anywhere
-else it goes through C: `omg` there is built from one generated C file
+OMG writes machine code itself: for x86-64 on Linux and Windows, and for
+64-bit ARM on Linux (a Raspberry Pi, for instance). Anywhere else it goes
+through C: `omg` there is built from one generated C file
 with `cc`, and `--build` hands its output to `cc` too.
 [`docs/01-quickstart.md`](docs/01-quickstart.md#other-systems) has the
 three commands, and [`docs/08-windows.md`](docs/08-windows.md) the
@@ -1221,7 +1222,7 @@ Whole-program type inference unboxes proven integer (`int64_t`), float
 (`double`), and boolean locals, globals, parameters, and temporaries,
 emits direct-arity C calls, and eliminates boxing and refcount churn on
 hot byte-list and homogeneous numeric-list indexing. It is how OMG
-reaches macOS and ARM, where it is the default.
+reaches macOS, where it is the default.
 
 `omg` also ships built-in CLI tooling for one-liners, formatting,
 test discovery, static checking, and source emission:
@@ -1308,7 +1309,8 @@ omglang/
 │   ├── profile.omg      adds up where a program spends its time (`omg --profile`)
 │   ├── backends/        bytecode to something that runs without the VM
 │   │   ├── backend.omg      what the back ends share (scope analysis)
-│   │   ├── native-x64.omg   x86-64 back end: machine code, ELF and PE files (`omg --build`)
+│   │   ├── native-x64.omg   machine code, ELF and PE files (`omg --build`)
+│   │   ├── arm64.omg        its instructions for 64-bit ARM
 │   │   ├── dwarf.omg        debug information for those (`omg --build --debug`)
 │   │   ├── needed.omg       leaves out the procs that nothing can reach
 │   │   ├── kinds.omg        works out what each variable and list can hold

@@ -6,7 +6,7 @@ per back end.
 
 | Back end | Runtime | Written in |
 | -------- | ------- | ---------- |
-| x86-64 (`omg --build`) | `src/runtime/x64/*.omg` | OMG |
+| Machine code (`omg --build`) | `src/runtime/x64/*.omg` | OMG |
 | C (`--target c`, `--emit-c`) | `src/runtime/omg_rt.h` | C |
 | JavaScript (`--emit-js`) | `src/runtime/omg_rt.js` | JavaScript |
 
@@ -26,6 +26,13 @@ Windows, and then the C runtime in detail.
 | `builtins.omg` | ~3710 | Every builtin, one `bi_` proc each, and the table `call_builtin` uses |
 | `linux.omg`    | ~2790 | The `os_*` procs on Linux system calls, a window by speaking X11 to the display's socket, and sound by speaking to the sound server's |
 | `windows.omg`  | ~1850 | The same `os_*` procs on `kernel32.dll` and `ws2_32.dll`, a window through `user32.dll` and `gdi32.dll`, and sound through `winmm.dll` |
+
+| `elementary.omg` | ~330 | Logarithms, powers and angles, for ARM. x86-64 has instructions for them |
+
+The same files make the runtime for 64-bit ARM. Where Linux differs there, a
+constant in capitals has another value (`LINUX` in
+[`arm64.omg`](../src/backends/arm64.omg)): `OS_ARM64` is 1, and `ST_MODE`,
+`O_DIRECTORY` and others are what they are there.
 
 `omg` joins `core`, `float`, `builtins` and one of the system files
 into a single unit, compiles it with the ordinary compiler, and hands

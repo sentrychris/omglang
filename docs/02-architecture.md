@@ -45,7 +45,7 @@ program that went down the first path: `omg --build src/omg.omg`.
 | Build: `omg --build`     | `native-x64.omg` (inside `omg`) turning the bytecode, plus the runtime, into an executable |
 | Running what was built   | Your program as machine code, with the OMG runtime. No VM, no `omg`. |
 
-On systems the machine-code back end does not cover (macOS, ARM) the
+On systems the machine-code back end does not cover (macOS) the
 build row reads: `native-c.omg` writes C, and `cc` compiles it. There
 `omg` itself was built the same way, and `omg foo.omg` interprets.
 

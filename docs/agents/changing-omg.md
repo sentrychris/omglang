@@ -110,14 +110,20 @@ binary understands.
   then switch the compiler over.
 - `src/compiler.omg` keeps its own stricter rules: no `import`, no
   `try`, no nested procs, no negative slice bounds.
-- The x64 runtime is raw mode: no lists, dicts, builtins, closures,
+- The machine code runtime is raw mode: no lists, dicts, builtins, closures,
   `emit` or `try` there (see
-  [toolchain.md](toolchain.md#the-x64-runtime-srcruntimex64)). New
+  [toolchain.md](toolchain.md#the-machine-code-runtime-srcruntimex64)). New
   structures get a [`__layout`](../12-raw-mode.md#layouts).
 - A new intrinsic of raw mode goes into `RW_INTRINSICS` and
   `rw_intrinsic` (`native-x64.omg`), into `raw_rt.h` as `i__name`, or into
   `NOT_HERE` (`raw-c.omg`) if C cannot have it, and into the tables of
-  [the manual](../12-raw-mode.md#intrinsics).
+  [the manual](../12-raw-mode.md#intrinsics). If it is an instruction, ARM
+  needs one too: `rw_intrinsic_arm`, or `RW_ONLY_X64`.
+- An instruction that `native-x64.omg` did not use before is a new `x_*` proc,
+  and one of the same name in `arm64.omg`. Bytes that are written in any other
+  way are found out by `finish()` there.
+- A new system call needs its number for ARM in `SYSCALLS` (`arm64.omg`), and a
+  look at whether its structs and flags are the same there.
 
 ## Rust is frozen
 

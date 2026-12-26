@@ -36,12 +36,12 @@ starts another program (`cc`).
 | REPL | `run_repl`, `repl_compile_and_run` (globals persist: `compile_source_with_globals`) |
 | `--compile` | `compile_only` |
 | `--check` | `check_only` → `cc.check_file` (static undefined-name and static-module export/arity checks), then `types.check` |
-| `--build` | `build_aot` → `build_x64` (x64 runtime from `x64_runtime(os)`, then `nx.generate`) or the C route through `run_c_compiler` |
+| `--build` | `build_aot` → `build_native` (runtime from `machine_runtime(target)`, then `nx.generate`) or the C route through `run_c_compiler` |
 | `--emit-c`, `--emit-js` | `c_source` or, with `--raw`, `raw_c_source`; `emit_js` (accept `.omg` or `.omgb`: `bytecode_for`) |
 | `--disasm` | `disasm`, `disasm_op_name` |
 
-`default_target()` asks `call_builtin("platform", [])`, which only an
-x64-built program answers (`linux-x64` / `windows-x64`); elsewhere the
+`default_target()` asks `call_builtin("platform", [])`, which only a
+program of machine code answers (`linux-x64`, `linux-arm64`, `windows-x64`); elsewhere the
 default is `c`. `read_runtime(name)` looks for runtime files beside
 the executable (`bin/x64/`, `bin/omg_rt.h`, `bin/raw_rt.h`, `bin/omg_rt.js`), then in
 `<dir>/runtime/` (when `omg.omg` itself runs from source). The version
@@ -387,10 +387,10 @@ One thing it takes for granted: a proc of a module is called through a text
 only if that text is somewhere in the program as a whole. See
 [known-issues.md](known-issues.md).
 
-### x86-64: `src/backends/native-x64.omg`
+### Machine code: `src/backends/native-x64.omg`
 
-One self-contained module. Entry point
-`generate(program, runtime, os, source_path)` → list of bytes.
+Entry point `generate(program, runtime, target, source_path)` → list of
+bytes, for the target `linux-x64`, `linux-arm64` or `windows-x64`.
 
 - `x_*`: the instruction encoder. `pp_*`: a pre-pass (stack depths in
   `pp_depths`, and/or/not patterns, jump threading). `rw_*`: raw mode,
@@ -528,7 +528,45 @@ One self-contained module. Entry point
   (`rt_path_error` for a path). `tests/regression/error_memory.omg` notices
   both mistakes.
 
-### The x64 runtime: `src/runtime/x64/`
+### 64-bit ARM: `src/backends/arm64.omg`
+
+The same back end with other instructions. All of `native-x64.omg` above the
+encoder thinks in the registers, flags and addressing of x86-64; with `x_arm`
+each `x_*` proc hands its work to the proc of that name here, which writes one
+or two instructions of ARM for it. So every fast path, guess and stub exists
+once. [ADR 0032](../adr/0032-machine-code-for-arm.md) says why.
+
+- **Registers**: `REGS` maps the sixteen of x86-64. RSP is x20 and not the
+  real `sp`, which has to be a multiple of 16 at every load and store and stays
+  32 pages above it for signals (`apart`). x16, x17, x15 and d17 are for in
+  between and never live from one `x_*` to the next.
+- **Flags**: ARM sets the carry the other way round after a subtraction and
+  has no flags after most other instructions. `fl` knows what set them last,
+  and `cond(cc)` turns a condition of x86-64 into one of ARM; one that cannot
+  be answered is an internal error and not a wrong program. Code that comes
+  together from several comparisons says `compared()`.
+- **Calls**: `bl` leaves the return address in x30. `entry()`, the first
+  instruction of what is called, puts it where x86-64 has it, so frames and
+  tracebacks look the same. `x_begin(label)` and not `x_bind` for whatever is
+  called; `leaf()` for small pieces that keep it in x30; `go_on()` for a tail
+  call. The linker of labels refuses all else.
+- **Reach**: a conditional jump reaches 1 MB. `islands()` puts jumps in
+  between where a proc is longer. Calls reach 128 MB.
+- **Peepholes** look back at the last word: two pushes are `stp`, a frame and
+  its return address too, a move before an operation is folded into it.
+- Longer pieces (copying, atomics) are words from an assembler:
+  `tests/raw/check/arm64.s` is their source, and `raw.sh` compares.
+- The numbers of system calls are those of x86-64 everywhere; `SYSCALLS` has
+  ARM's. A call it does not have is -38.
+- What x86-64 does by itself: `__sync_code` after code was written, `sdiv`
+  that does not trap (`trap_zero`), and the order of writes between processors,
+  which the runtime does not count on.
+
+To test on x86-64: `qemu-user`, and for whole suites let the kernel start ARM
+programs with it (binfmt_misc). `omg --build src/omg.omg bin/omg --target
+linux-arm64` in a copy of the repository, then `tests/run.sh`.
+
+### The machine code runtime: `src/runtime/x64/`
 
 `core.omg` (values, memory, strings, lists, dicts, errors), `float.omg`
 (parsing and printing floats, x87 maths), `builtins.omg` (every

@@ -2,18 +2,18 @@
 
 Raw mode is the part of OMG for code that has nothing underneath it. A
 value is one 64-bit word, memory is reached by address, and nothing is
-allocated, counted or checked for you. The x86-64 runtime
+allocated, counted or checked for you. The runtime of machine code
 ([06-runtime.md](06-runtime.md)) and the OMG OS kernel (`tools/os/`)
 are written in it.
 
 The syntax is ordinary OMG and the ordinary compiler parses it. It becomes
-machine code for x86-64, or [C](#through-c-for-other-processors) for
-another processor. The VM and JavaScript cannot run a raw-mode program.
+machine code for x86-64 or [64-bit ARM](#on-64-bit-arm), or
+[C](#through-c-for-other-processors) for another processor. The VM and JavaScript cannot run a raw-mode program.
 
 ## A program
 
-`omg --build --raw` turns a raw-mode file into a Linux x86-64
-executable with nothing in it but what the program reaches:
+`omg --build --raw` turns a raw-mode file into a Linux executable with
+nothing in it but what the program reaches:
 
 ```omg
 ;;;omg
@@ -31,8 +31,8 @@ proc main() {
 ```
 
 ```sh
-bin/omg --build --raw hello.omg hello    # on any system
-./hello                                  # on Linux x86-64
+bin/omg --build --raw hello.omg hello    # on any system; --target linux-arm64 for ARM
+./hello                                  # on Linux
 ```
 
 `main` may take one parameter: the address the process's stack started
@@ -62,6 +62,25 @@ gdb -ex 'target remote 127.0.0.1:1234' -ex 'hbreak kernel_main' kernel.elf
 `bt` in the [dispatcher](#interrupts-in-a-kernel-image) goes on through
 the interrupt to the code that was interrupted.
 
+## On 64-bit ARM
+
+`--target linux-arm64` writes machine code for ARM, and on an ARM computer
+that is what is written without it. The program does the same as on x86-64:
+what overflows, how `//` cuts (and that a division by zero ends it), the bits
+of floats. Worth knowing:
+
+- `__syscall` takes the numbers of x86-64 and calls the system by the ones
+  of ARM. What ARM Linux has only under another name (`open`, `fork`, `poll`,
+  `readlink`...) gives -38 (`ENOSYS`): use `openat`, `clone`, `ppoll`,
+  `readlinkat`. Structs of the system can have their fields elsewhere
+  (`stat`), and so can flags (`O_DIRECTORY`).
+- Other processors see what one writes in any order, unless there is an
+  atomic operation or `__mfence()` in between. x86-64 is stricter.
+- After code was written to memory call `__sync_code(p, n)` before it runs.
+- `__fsin` and its like are procs of the runtime there and not in a raw-mode
+  program: an error when it is built. So is what only x86-64 has.
+- There is no kernel image for ARM (`generate_bare`), and no `--debug`.
+
 ## Through C, for other processors
 
 ```sh
@@ -69,10 +88,9 @@ omg --build --raw --target c hello.omg hello    # for the processor of this comp
 omg --emit-c --raw hello.omg hello.c            # only the C
 ```
 
-There is no machine code back end for any processor but x86-64. Through C
-the same program runs on 64-bit ARM as well, and does the same there: what
-overflows, how `//` cuts, the bits of floats. The C file needs no library
-and no other file. For a compiler for another computer, take the flags from
+For a processor that has no machine code back end, or a kernel for ARM.
+What overflows, how `//` cuts and the bits of floats are the same through C.
+The C file needs no library and no other file. For a compiler for another computer, take the flags from
 the top of [`raw_rt.h`](../src/runtime/raw_rt.h):
 
 ```sh
@@ -245,6 +263,7 @@ gives the word as it was before.
 | `__xadd(p, v)` | add `v` |
 | `__cmpxchg(p, expected, v)` | store `v` if the word is `expected`. It was stored if the result equals `expected` |
 | `__mfence()` | only the barrier |
+| `__sync_code(p, n)` | the `n` bytes at `p`, which were just written, can be run from now on. x86-64 sees that by itself |
 
 ```omg
 proc lock(p) {
@@ -330,8 +349,9 @@ use floats has to do that with `__fxsave` and `__fxrstor`.
 
 ## Tests
 
-`tests/run.sh raw` builds and runs the programs in `tests/raw/`, also
-through C, on x86-64 and, with `gcc-aarch64-linux-gnu` and `qemu-user`
-installed, on 64-bit ARM. It checks the bytes of the instructions only a kernel may execute, and checks the
-interrupt stubs of a kernel image. Nothing in it executes a privileged
-instruction.
+`tests/run.sh raw` builds and runs the programs in `tests/raw/`, as machine
+code and through C, and random procs, which have to print what they print as
+ordinary OMG. On x86-64 those for 64-bit ARM run as well if `qemu-user` is
+installed, and through C if `gcc-aarch64-linux-gnu` is too. It checks the bytes
+of the instructions only a kernel may execute, and the interrupt stubs of a
+kernel image. Nothing in it executes a privileged instruction.
