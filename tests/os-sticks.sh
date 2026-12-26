@@ -22,7 +22,9 @@ cd "$REPO_ROOT"
 
 OSK_W="$TMPDIR_TEST/os-sticks"
 OSK_QEMU="${QEMU:-qemu-system-x86_64}"
-OSK_TIMEOUT="${OMG_OS_BOOT_TIMEOUT:-150}"
+# A password is made into a key with up to a million rounds of SHA-256. That takes half a
+# minute here, and minutes on a slow computer with other machines beside this one.
+OSK_TIMEOUT="${OMG_OS_BOOT_TIMEOUT:-600}"
 OSK_KEY=363770-230505-096371-652674-567006-579150-291038-408111
 mkdir -p "$OSK_W"
 PATH="$PATH:/usr/sbin:/sbin"
