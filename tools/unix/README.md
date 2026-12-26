@@ -17,6 +17,7 @@ mistake, never ignored.
 | Command | Options | Notes |
 | ------- | ------- | ----- |
 | `admin` | `[PROGRAM [ARGUMENT...]]` | One program as root, or a shell, after your password. Through the login service as well |
+| `at`, `atq`, `atrm`, `batch` | `-f FILE -t TIME -q QUEUE -v -c -l -r -d TIME...` | Once, at a time. Through a service: [`tools/cron`](../cron/README.md) |
 | `awk` | `-F SIGN -v NAME=VALUE -f FILE -e PROGRAM`, `--sandbox` | The language of POSIX and most of what GNU's adds. See [awk](#awk) |
 | `base32`, `base64` | `-d -i -w COLUMNS` | |
 | `basename`, `dirname` | `-a -s ENDING -z` | |
@@ -32,6 +33,7 @@ mistake, never ignored.
 | `column` | `-c WIDTH -x -L`; `-t -s SIGNS -o TEXT -l COLUMNS -N NAMES -d -R COLUMNS -H COLUMNS -O COLUMNS`; `-J -n NAME` | A list in columns; with `-t` a table; with `-J` the table as JSON |
 | `comm` | `-1 -2 -3 -z`, `--total`, `--check-order`, `--nocheck-order`, `--output-delimiter=TEXT` | |
 | `cp` | `-r -a -p -P -f -i -n -L -T -v -t DIR` | `-p` keeps permissions, the time and, for root, the owner. It never writes through a link that came with the same copy, or into its own beginning |
+| `crontab` | `-e -l -r -i -u USER -T FILE -n FILE`, `--next`, `FILE`, `-` | Again and again, at set times. Through a service: [`tools/cron`](../cron/README.md) |
 | `csplit` | `-k -s -z -f BEGINNING -n DIGITS -b FORMAT`, `--suppress-matched` | Cuts at `NUMBER`, `/RE/+N` or `%RE%`, and `{N}` or `{*}` times more. See [expressions](#expressions) |
 | `curl` | `-o FILE -O -J -R -C OFFSET`, `--output-dir`, `--create-dirs`; `-X METHOD -H HEADER -A -e -r -u -b -c -I -G`, `-d` and its like, `--json`, `-F -T`; `-L -f -i -D FILE -s -S -v -w FORMAT -m SECONDS -x PROXY -U`, `--retry`, `--compressed`, `--cacert FILE`, `--resolve`, `--unix-socket`, `--limit-rate` and others, see `--help` | HTTP and HTTPS. See [the network](#the-network) |
 | `cut` | `-b -c -f LIST -d SIGN -s -z`, `--complement`, `--output-delimiter` | `-c` counts characters; GNU's counts bytes |

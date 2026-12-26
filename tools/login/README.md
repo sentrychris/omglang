@@ -38,7 +38,7 @@ The home directory is made when somebody logs in for the first time.
    window server for the person, and `omg-shell` on it, in their home
    directory. It starts the shell again when it crashes.
 4. When the shell ends, the service ends everything that the person has
-   left running, and begins again with 1.
+   left running, but not what crond has begun ([`tools/cron`](../cron/README.md)), and begins again with 1.
 
 The login screen looks like the desktop of the last person who logged
 in: theme, size, clock, and what is printed on the keys, and the same help

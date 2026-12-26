@@ -312,13 +312,26 @@ assert_eq "it says what it is" "OMG-OS" "$(oss_file check/uname.out)"
 oss_reads=
 [ ${#oss_dots[@]} = 0 ] || oss_reads="ada:omg-reader "
 assert_eq "each program runs as who it should" \
-    "ada:edit ada:omg-desktop ${oss_reads}ada:omg-shell ${oss_reads:+ada:omg-usb-talk }ada:settings names:namesd root:init root:namesd root:omg-login root:omg-power root:omg-wifi root:timed sound:soundd" \
+    "ada:edit ada:omg-desktop ${oss_reads}ada:omg-shell ${oss_reads:+ada:omg-usb-talk }ada:settings names:namesd root:crond root:init root:namesd root:omg-login root:omg-power root:omg-wifi root:timed sound:soundd" \
     "$(oss_file check/running | grep -v 'sys/\| ps$\| sh$\| as$\| sleep$' | sed 's/  */:/' | LC_ALL=C sort -u | tr '\n' ' ' | sed 's/ $//')"
 assert_eq "the service for names runs, and all programs ask it" "Others on the network find this computer as bare.local.
 Name servers: 10.0.2.3
 nameserver 127.0.0.53" "$(oss_file check/names)"
 assert_contains "how loud the sound was is known when it starts again" '"left":65536,"right":65536,"muted":false' "$(oss_file var/lib/sound/cards.json)"
 assert_eq "what somebody may not do" "$(cat tests/os-system/ada.expected)" "$(oss_file check/ada.out)"
+assert_eq "at and crontab know who is asking" "job 1 at
+job 2 at
+* * * * * echo a minute >> ~/minutes
+crontab: only root can do that for somebody else
+ls: cannot open directory '/var/spool/cron': Permission denied" "$(oss_file check/cron | sed 's/ at ... ... .*/ at/')"
+assert_eq "what is done at a set time is done as her" "    ada
+    /home/ada/program
+    0027
+    one word
+    /bin/sh: 1: /etc/passwd: Permission denied
+    not who there is" "$(oss_file var/log/cron/ada.log | sed -n '/job 1/,/^[0-9]/p' | grep '^ ')"
+assert_eq "that goes on when she logs out, and nothing else does" "still there; a minute; /bin/sh" \
+    "$(oss_file home/ada/still); $(oss_file home/ada/minutes | head -n 1); $(oss_file check/left | awk '$2 != "sleep" { print $2 }' | sort -u | tr '\n' ' ' | sed 's/ $//')"
 assert_eq "nobody can call it, until somebody may" "  1  in allow ping from network
   2  in allow udp 5353 from network
   3  in refuse
