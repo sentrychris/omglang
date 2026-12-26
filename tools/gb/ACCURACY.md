@@ -201,6 +201,19 @@ of one line, where a register is written while the console reads it: WX of 0
 or of 247 and more on the Color, the size of the sprites while they are
 looked for, WY at the start of its line, and WX 166 on the first Game Boy.
 
+## Super Game Boy
+
+1,200 random rows of orders to the adapter (palettes, boxes, lines, single
+tiles, tables, masks, joypads) end with the same picture as in SameBoy in
+1,198, and with the same answers of the joypads in all. The two others stop
+the picture in the first one after the LCD was switched on.
+
+Of the free games above, 46 say in their header that they know the adapter.
+After 300, 600 and 900 pictures the colours are SameBoy's in the 29 that had
+sent any, but for the edges of two games where the frame covers the picture.
+16 had sent none; those are shown in the palette the player has chosen, with
+the same shades. One stops on a grey Game Boy in both emulators.
+
 ## Random screens for the GBA
 
 5,000 random screens (every background mode, sprites plain, turned and
@@ -233,6 +246,7 @@ A register that changes in the middle of a line counts for the whole line.
 - The GBA's limit of sprites on a line: all are drawn, where a console runs
   out of time.
 - The link cable of the GBA, and four players on the Game Boy.
-- The Super Game Boy's borders and colours.
+- The frame that a Super Game Boy draws around the picture, and over its edges
+  in a few games; its sounds and its programs for the Super Nintendo.
 - Infrared.
 - The first Game Boy's fault with the sprite table (OAM bug).

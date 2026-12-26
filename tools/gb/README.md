@@ -316,6 +316,9 @@ Some cartridges have more than buttons. All of these may be left alone:
 | `set_tilt(x, y)` | both | How the device leans to the right and towards the player, -100 to 100. Until the first call the D-pad (GB) or L and R (GBA) lean it |
 | `set_gyro(z)` | GBA | How fast it turns to the right, -100 to 100 |
 | `set_light(percent)` | GBA | How bright it is around it, 0 to 100 |
+| `set_sgb(on)` | GB | Whether games that are loaded from now on get the adapter for the Super Nintendo, if they know it. Many black and white games have colours for it. Off until the first call |
+| `has_sgb()` | GB | Whether the game that runs has it |
+| `show_sgb_colours(on)` | GB | Whether its colours are shown, or those of `set_palette`; on at the start |
 
 `get_sram()` and `load_sram(bytes)` are the content of a `.sav` file. Set the
 computer's clock first: a year before 2020 (GB) or 2000 (GBA) counts as a
