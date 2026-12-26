@@ -409,6 +409,26 @@ kernel leaves something is in the part `panic` of `os-boot`.
   of `tests/os-boot.sh`. Docs: its [`README.md`](../../tools/usb/README.md),
   [`tests/usb/README.md`](../../tests/usb/README.md).
 
+## Wireless networks: `tools/wifi/`
+
+`omg-wifi`, a service that drives an adapter on USB, joins networks and gives
+the kernel a network card ([its README](../../tools/wifi/README.md),
+[ADR 0037](../adr/0037-wifi-as-a-program.md)). Suite: `tests/run.sh wifi`.
+
+- Whatever comes through the air was sent by a stranger. Lengths are checked
+  before anything is read, and what does not fit is dropped without a word.
+- Nothing in `lib/` waits or asks for the time except through `lib/jobs.omg`:
+  the tests have a clock of their own (`tests/wifi/world.omg`).
+- "The password is wrong" may only be said when the access point has
+  acknowledged our proof twice and did not go on. Frames get lost, and a
+  network with a wrong password is left alone for up to ten minutes.
+- A key is put in once, or its numbers begin again and give the frames away.
+- Nobody has tried it with a real adapter. `tests/fixtures/os/usb_wifi.omg`
+  imitates one so well that Linux's driver works with it. When a driver does
+  what a real chip would not survive, it writes a line with `complaint:`.
+- `client.omg` is for all programs that want to know or do something, also
+  the desktop (`tools/desktop/wireless.omg`, for the bar and the settings).
+
 ## Game Boy, Game Boy Color & Game Boy Advance emulator: `tools/gb/`
 
 `omggb.omg` (unified CLI + 59.73 FPS GUI/audio/TCP Game Link frontend),
