@@ -488,6 +488,12 @@ if [ "$(br fonts)" = "found" ]; then
         "$(tr -d '\r' < tests/browser/want/js-customs-parsed.txt)" "$(br_page tests/browser/pages/js/customs-parsed.html)"
     assert_eq "... and on 12 pages made up at random that change while they change" \
         "$(tr -d '\r' < tests/browser/want/js-customs-wild.txt)" "$(br_page tests/browser/pages/js/customs-wild.html)"
+    assert_eq "fields of forms that scripts make (attachInternals), as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-internals.txt)" "$(br_page tests/browser/pages/js/internals.html)"
+    assert_eq "... in forms that change, are sent and reset" \
+        "$(tr -d '\r' < tests/browser/want/js-internals-form.txt)" "$(br_page tests/browser/pages/js/internals-form.html)"
+    assert_eq "... and moved about at random" \
+        "$(tr -d '\r' < tests/browser/want/js-internals-wild.txt)" "$(br_page tests/browser/pages/js/internals-wild.html)"
     assert_eq "the words of an attribute as a list (classList), as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-tokens.txt)" "$(br_page tests/browser/pages/js/tokens.html)"
     assert_eq "floats in a line, margins that are auto, sizes of letters as in Chromium" \
