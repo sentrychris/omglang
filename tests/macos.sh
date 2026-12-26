@@ -39,6 +39,11 @@ if ! command -v $mac_cc >/dev/null 2>&1; then
     echo "  (running it skipped: no $mac_cc here)"
     return 0 2>/dev/null || exit 0
 fi
+# Kernels are built with the compiler alone, without a C library for ARM.
+if ! printf '#include <stdio.h>\nint main(void) { return puts("") < 0; }\n' | $mac_cc -x c -o "$MAC_W/library" - >/dev/null 2>&1; then
+    echo "  (running it skipped: $mac_cc has no C library here; Debian's package is libc6-dev-arm64-cross)"
+    return 0 2>/dev/null || exit 0
+fi
 if ! $mac_cc -O1 -w -o "$MAC_W/machrun" tests/macos/machrun.c -ldl -lutil > "$MAC_W/log" 2>&1; then
     fail "the stand-in for macOS builds" "$(cat "$MAC_W/log")"
     return 0 2>/dev/null || exit 0
