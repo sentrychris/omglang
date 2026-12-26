@@ -191,6 +191,7 @@ a page that waited for its style has it after a file
 ... and when the user stops what it leads to
 what came back for a form is saved as it is
 going back to a file changes nothing
+a page that is stopped before its scripts have run is there to its end
 Popping: 1098x731 at 0,0 front
 the keys of the browser are no leave for the page" "$(br_at_window trouble direct)"
     assert_eq "... which has asked for each only once" "POST localhost:$BR_PORT/say/form Origin=http://localhost:$BR_PORT Referer=http://localhost:$BR_PORT/page/trouble.html Content-Type=application/x-www-form-urlencoded <a=1>" "$(curl -s -m 5 "$BR_AT/heard" | grep '^[A-Z]* [^ ]*/say/\(form\|gone\)')"

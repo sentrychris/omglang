@@ -1,0 +1,2735 @@
+;;;omg
+
+# tools/browser/tree.omg
+#
+# HTML text into a tree, step by step as the HTML standard has it
+# (13.2, "Parsing HTML documents"), whatever state the text is in.
+#
+#     alloc doc := tree.begin(bytes, true)   # UTF-8
+#     loop true {
+#         alloc script := tree.go_on()   # as far as the next script
+#         if script == false { break }
+#         ...                            # run it; it may call tree.write()
+#     }
+#
+# What the nodes look like is in html.omg, which most of the browser
+# goes through.
+#
+# There are two halves, as in the standard. go_on() and the procs near it
+# cut the text into tags, comments and characters. The rest puts them into
+# the tree, by rules that depend on the `mode`: where in a page we are.
+# Pages leave out tags, close them in the wrong order and put text where
+# none belongs, and the standard says for each case what becomes of it, so
+# that all browsers make the same tree. Four things are kept for that:
+#
+#     stack     the elements that are open, <html> first
+#     marks     the elements for the look of text (<b>, <a>...) that are
+#               still in force: they are opened again in the next block
+#               when they were not closed in the last ("reconstruct")
+#     foster    set while something is put in front of a table that has
+#               no business inside of it
+#     templates the modes of the <template>s that are open
+#
+# A node does not know its parent (see html.omg), and two nodes cannot be
+# told apart by comparing them. So `stack` has two more lists beside it:
+# `ups`, the parent of each open element, and `nos`, a number for each.
+#
+# The text need not all be there: document.write() puts more of it where
+# the parser stands (see write()). What cannot be read to its end yet, half a tag for
+# example, waits, and is read again from its beginning.
+#
+# Is the browser running scripts, it wants to hear what has changed since
+# it last looked: see watch() and news().
+
+import "util.omg" as u
+import "../lib/utf8.omg" as utf8
+import "entities.omg" as ent
+
+# --- names ----------------------------------------------------------------------------------
+
+proc set_of(names) {
+    alloc out := {}
+    for name in u.words(names) {
+        out[name] := 1
+    }
+    return out
+}
+
+# Elements that have no end tag, and nothing in them
+alloc VOID := set_of("area base br col embed hr img input link meta param source track wbr keygen frame bgsound basefont")
+alloc HEADING := set_of("h1 h2 h3 h4 h5 h6")
+alloc SPECIAL := set_of("address applet area article aside base basefont bgsound blockquote body br button caption center col colgroup dd details dir div dl dt embed fieldset figcaption figure footer form frame frameset h1 h2 h3 h4 h5 h6 head header hgroup hr html iframe img input keygen li link listing main marquee menu meta nav noembed noframes noscript object ol p param plaintext pre script search section select source style summary table tbody td template textarea tfoot th thead title tr track ul wbr xmp")
+
+# What an end tag does not reach out of, looking for what it ends.
+alloc SCOPE := set_of("applet caption html table td th marquee object select template")
+alloc BUTTON_SCOPE := {**SCOPE, button: 1}
+alloc LIST_SCOPE := {**SCOPE, ol: 1, ul: 1}
+alloc TABLE_SCOPE := set_of("html table template")
+
+# These end by themselves when what they are in ends.
+alloc IMPLIED := set_of("dd dt li optgroup option p rb rp rt rtc")
+alloc ALL_IMPLIED := set_of("dd dt li optgroup option p rb rp rt rtc caption colgroup tbody td tfoot th thead tr")
+
+# These never stand in a drawing: where one begins, the drawing has ended.
+alloc NOT_DRAWN := set_of("b big blockquote body br center code dd div dl dt em embed h1 h2 h3 h4 h5 h6 head hr i img li listing menu meta nobr ol p pre ruby s small span strong strike sub sup table tt u ul var")
+# HTML goes on inside of these.
+alloc HOLDS_HTML := {svg: set_of("foreignobject desc title"), math: set_of("mi mo mn ms mtext")}
+alloc OWNED := set_of("button fieldset img input object output select textarea")
+
+# --- where in the page we are ---------------------------------------------------------------
+
+alloc INITIAL := 0
+alloc BEFORE_HTML := 1
+alloc BEFORE_HEAD := 2
+alloc IN_HEAD := 3
+alloc IN_NOSCRIPT := 4         # a <noscript> in the head, when no scripts run
+alloc AFTER_HEAD := 5
+alloc IN_BODY := 6
+alloc IN_TABLE := 7
+alloc IN_CAPTION := 8
+alloc IN_COLUMNS := 9          # in a <colgroup>
+alloc IN_ROWS := 10            # in a <tbody>, <thead> or <tfoot>
+alloc IN_ROW := 11
+alloc IN_CELL := 12
+alloc IN_TEMPLATE := 13
+alloc AFTER_BODY := 14
+alloc IN_FRAMESET := 15
+alloc AFTER_FRAMESET := 16
+alloc AFTER_ALL := 17          # after </html>
+alloc AFTER_FRAMES := 18       # after the </html> of a page of frames
+
+alloc mode := INITIAL
+alloc doc := false
+alloc root := false            # the html element
+alloc head := false            # and the first head
+alloc stack := []
+alloc ups := []
+alloc nos := []
+alloc count := 0               # the last number that was given to an element
+alloc marks := []              # elements, and false where a cell or the like begins
+alloc mark_nos := []           # their numbers, and 0
+alloc templates := []
+alloc foster := false
+alloc framable := true         # may a <frameset> still take the place of the body?
+alloc form := 0                # the number of the form that controls belong to; 0 for none, -1 for one around a piece of HTML
+alloc form_node := false
+alloc context := false         # [tag, namespace, attributes] of the element a piece of HTML is for
+alloc scripts := false         # is the page for a browser that runs scripts?
+
+# --- the text -------------------------------------------------------------------------------
+
+alloc src := []                # the text, as bytes, with "\n" at the ends of its lines
+alloc pos := 0
+alloc lim := 0                 # as far as it may be read now
+alloc closed := true           # no more will come after the end of src
+alloc raw := 0                 # inside of an element whose content are no tags: which kind
+alloc text := false            # characters read and not yet put in the tree (a byte list)
+alloc loose := false           # the same for those that stand right in a table
+alloc skip_line := false       # the line end after <pre> does not count
+alloc finished := true
+alloc told := ""               # the name of what is no comment, but written like one: <?name ...?>
+alloc script := false          # a <script> has ended, and is to run
+alloc pausing := false         # does go_on() stop for scripts?
+alloc line_no := 1             # which line is at `counted`
+alloc counted := 0
+
+alloc R_CHARS := 1             # <title>, <textarea>: with &names;
+alloc R_PLAIN := 2             # <style> and the like
+alloc R_SCRIPT := 3
+alloc R_REST := 4              # <plaintext>: to the end of the page
+
+# What the browser wants to know of, when it does: see watch().
+alloc watched := false
+alloc fresh := []
+alloc grown := []
+
+proc element(tag, attrs) {
+    return {t: 1, tag: tag, attrs: attrs, kids: []}
+}
+
+proc empty() { return bytes_repeat(0, 0) }
+
+# --- the open elements ----------------------------------------------------------------------
+
+proc push(node, up) {
+    count += 1
+    append(stack, node)
+    append(ups, up)
+    append(nos, count)
+    return true
+}
+
+proc pop() {
+    list_pop(stack)
+    list_pop(ups)
+    list_pop(nos)
+    return true
+}
+
+# Close the open elements from the one at place i on.
+proc close_from(i) {
+    list_truncate(stack, i)
+    list_truncate(ups, i)
+    list_truncate(nos, i)
+    return true
+}
+
+# Is it an element of HTML with that name?
+proc is_html(node, tag) { return node.tag == tag and not has_key(node, "ns") }
+
+proc current_is(tag) { return is_html(stack[length(stack) - 1], tag) }
+
+proc current_in(set) {
+    alloc node := stack[length(stack) - 1]
+    return has_key(set, node.tag) and not has_key(node, "ns")
+}
+
+# Does an end tag stop looking here for what it ends?
+proc bars_way(node, bars) {
+    if has_key(node, "ns") {
+        return length(bars) > 3 and (has_key(HOLDS_HTML[node.ns], node.tag) or node.ns == "math" and node.tag == "annotation-xml")
+    }
+    return has_key(bars, node.tag)
+}
+
+proc is_special(node) {
+    if has_key(node, "ns") {
+        return has_key(HOLDS_HTML[node.ns], node.tag) or node.ns == "math" and node.tag == "annotation-xml"
+    }
+    return has_key(SPECIAL, node.tag)
+}
+
+# The place in the stack of the innermost element with one of these names,
+# without leaving the scope `bars`; -1 for none.
+proc open_one(tags, bars) {
+    alloc i := length(stack) - 1
+    loop i >= 0 {
+        alloc node := stack[i]
+        if has_key(tags, node.tag) and not has_key(node, "ns") {
+            return i
+        }
+        if bars_way(node, bars) {
+            return -1
+        }
+        i -= 1
+    }
+    return -1
+}
+
+proc open_at(tag, bars) {
+    alloc i := length(stack) - 1
+    loop i >= 0 {
+        alloc node := stack[i]
+        if node.tag == tag and not has_key(node, "ns") {
+            return i
+        }
+        if bars_way(node, bars) {
+            return -1
+        }
+        i -= 1
+    }
+    return -1
+}
+
+# The same wherever it is.
+proc anywhere(tag) {
+    alloc i := length(stack) - 1
+    loop i >= 0 and not is_html(stack[i], tag) {
+        i -= 1
+    }
+    return i
+}
+
+proc place_of(no, list) {
+    alloc i := length(list) - 1
+    loop i >= 0 and list[i] != no {
+        i -= 1
+    }
+    return i
+}
+
+# Close what ends by itself, but not an element called `but`.
+proc close_implied(but) {
+    loop current_in(IMPLIED) and not current_is(but) {
+        pop()
+    }
+    return true
+}
+
+# Close the innermost element with that name, and what is in it, if it is
+# in scope.
+proc close_scoped(tag, bars) {
+    alloc i := open_at(tag, bars)
+    if i < 0 {
+        return false
+    }
+    close_from(i)
+    return true
+}
+
+# Close elements until the current one is in `set` (the root always is).
+proc close_down_to(set) {
+    loop length(stack) > 1 and not current_in(set) {
+        pop()
+    }
+    return true
+}
+
+# --- putting nodes into the tree ------------------------------------------------------------
+
+# For whoever wants to know that something came or went there.
+proc grows(node) {
+    if watched and not has_key(node, "grew") {
+        node.grew := true
+        append(grown, node)
+    }
+    return true
+}
+
+# What is put into a <template> goes into the piece it holds.
+proc inside(node) { return has_key(node, "frag") ? node.frag : node }
+
+# Where a node is in its parent; its mark tells it from its sisters.
+proc index_among(node, kids) {
+    node.sought := true
+    alloc i := length(kids) - 1
+    loop i >= 0 and not has_key(kids[i], "sought") {
+        i -= 1
+    }
+    dict_delete(node, "sought")
+    return i
+}
+
+# Where something new goes when it is meant for the open element at place i:
+# [the parent, the place among its children or -1 for the end].
+proc spot(i) {
+    alloc node := stack[i]
+    if foster and has_key(node, "ns") == false and node.tag in ["table", "tbody", "tfoot", "thead", "tr"] {
+        alloc table := anywhere("table")
+        alloc template := anywhere("template")
+        if template >= 0 and template > table {
+            return [stack[template].frag, -1]
+        }
+        if table < 0 {
+            return [stack[0], -1]
+        }
+        alloc up := ups[table]
+        if type_of(up) == 6 {
+            return [up, index_among(stack[table], up.kids)]
+        }
+        return [inside(stack[table - 1]), -1]
+    }
+    return [inside(node), -1]
+}
+
+proc put_at(where, node) {
+    alloc [up, at] := where
+    if at < 0 {
+        append(up.kids, node)
+    } else {
+        up.kids := [*up.kids[:at], node, *up.kids[at:]]
+    }
+    grows(up)
+    return up
+}
+
+# Take the open element at place i out of the tree.
+proc take_out(i) {
+    alloc up := ups[i]
+    if type_of(up) != 6 {
+        return false
+    }
+    alloc at := index_among(stack[i], up.kids)
+    if at >= 0 {
+        up.kids := [*up.kids[:at], *up.kids[at + 1:]]
+        grows(up)
+    }
+    ups[i] := false
+    return true
+}
+
+# Put a new element where the current one is, and open it.
+proc insert(node) {
+    alloc up := false
+    if foster {
+        up := put_at(spot(length(stack) - 1), node)
+    } else {
+        up := inside(stack[length(stack) - 1])
+        append(up.kids, node)
+        if watched {
+            grows(up)
+        }
+    }
+    if watched {
+        append(fresh, node)
+    }
+    push(node, up)
+    return node
+}
+
+proc open_element(tag, attrs) {
+    alloc node := element(tag, attrs)
+    if tag == "template" {
+        node.frag := {t: 11, kids: []}
+    } elif has_key(OWNED, tag) and form > 0 {
+        own(node)
+    }
+    if tag == "script" or has_handler(attrs) {
+        note_line(node)
+    }
+    return insert(node)
+}
+
+# A control belongs to the form that was opened last. Where it does not stand
+# inside of that, as when a form begins between two rows of a table, both
+# get a number that says so.
+proc own(node) {
+    if place_of(form, nos) < 0 and not has_key(node.attrs, "form") and anywhere("template") < 0 {
+        node.owner := form
+        form_node.owns := form
+    }
+    return true
+}
+
+# An element that has no content.
+proc put_element(tag, attrs) {
+    alloc node := open_element(tag, attrs)
+    pop()
+    return node
+}
+
+proc put_comment(value, up) {
+    alloc node := {t: 8, text: value, kids: []}
+    if told != "" {
+        node.target := told
+    }
+    if up == false {
+        put_at(spot(length(stack) - 1), node)
+    } else {
+        put_at([up, -1], node)
+    }
+    if watched {
+        append(fresh, node)
+    }
+    return true
+}
+
+# Characters, put to those before them.
+proc put_text(bytes) {
+    alloc where := spot(length(stack) - 1)
+    alloc [up, at] := where
+    if up.t == 9 {
+        return false
+    }
+    alloc before := (at < 0 ? length(up.kids) : at) - 1
+    if before >= 0 and up.kids[before].t == 3 {
+        up.kids[before].text += bytes_to_string(bytes)
+        if watched {
+            grows(up)
+        }
+        return true
+    }
+    alloc node := {t: 3, text: bytes_to_string(bytes)}
+    put_at(where, node)
+    if watched {
+        append(fresh, node)
+    }
+    return true
+}
+
+# Put what was read of the text into the tree.
+proc flush() {
+    if loose != false {
+        alloc waiting := loose
+        loose := false
+        if lead_space(waiting) == length(waiting) {
+            put_text(waiting)
+        } else {
+            foster := true
+            body_text(waiting)
+            flush()
+            foster := false
+        }
+    }
+    if text != false {
+        alloc ready := text
+        text := false
+        put_text(ready)
+    }
+    return true
+}
+
+# How many bytes of white space b begins with.
+proc lead_space(b) {
+    alloc n := length(b)
+    alloc i := 0
+    loop i < n and u.is_space(b[i]) {
+        i += 1
+    }
+    return i
+}
+
+# onclick="..." or the like
+proc has_handler(attrs) {
+    for name in attrs {
+        if length(name) > 2 and name[0] == "o" and name[1] == "n" {
+            return true
+        }
+    }
+    return false
+}
+
+# On which line of the page the tag of an element with scripts in it ends,
+# for what goes wrong in them.
+proc note_line(node) {
+    loop counted < pos {
+        line_no += src[counted] == 10 ? 1 : 0
+        counted += 1
+    }
+    node.line := u.max(line_no, 1)
+    return true
+}
+
+# --- the look of text that goes on ----------------------------------------------------------
+
+# Note that an element for the look of text was opened. Of more than three
+# that are the same the oldest is forgotten.
+proc mark(node) {
+    alloc same := 0
+    alloc oldest := -1
+    alloc i := length(marks) - 1
+    loop i >= 0 and mark_nos[i] > 0 {
+        if marks[i].tag == node.tag and marks[i].attrs == node.attrs {
+            same += 1
+            oldest := i
+        }
+        i -= 1
+    }
+    if same >= 3 {
+        drop_mark(oldest)
+    }
+    append(marks, node)
+    append(mark_nos, nos[length(nos) - 1])
+    return true
+}
+
+proc drop_mark(i) {
+    marks := [*marks[:i], *marks[i + 1:]]
+    mark_nos := [*mark_nos[:i], *mark_nos[i + 1:]]
+    return true
+}
+
+# A cell, a <template> and some others begin: what was in force does not
+# count in there.
+proc fence() {
+    append(marks, false)
+    append(mark_nos, 0)
+    return true
+}
+
+proc drop_fence() {
+    loop length(marks) > 0 {
+        list_pop(marks)
+        if list_pop(mark_nos) == 0 {
+            break
+        }
+    }
+    return true
+}
+
+# Open those again that are in force and not open.
+proc reconstruct() {
+    alloc i := length(marks) - 1
+    if i < 0 or mark_nos[i] == 0 or place_of(mark_nos[i], nos) >= 0 {
+        return false
+    }
+    loop i > 0 and mark_nos[i - 1] > 0 and place_of(mark_nos[i - 1], nos) < 0 {
+        i -= 1
+    }
+    loop i < length(marks) {
+        alloc again := open_element(marks[i].tag, {**marks[i].attrs})
+        marks[i] := again
+        mark_nos[i] := count
+        i += 1
+    }
+    return true
+}
+
+# The last in force with that name; -1 for none.
+proc marked(tag) {
+    alloc i := length(marks) - 1
+    loop i >= 0 and mark_nos[i] > 0 {
+        if marks[i].tag == tag {
+            return i
+        }
+        i -= 1
+    }
+    return -1
+}
+
+# </b> and the like. When blocks were opened since the <b>, it is closed
+# before them and opened again inside of each ("adoption agency"). False when
+# it is an end tag like any other.
+proc adopt(tag) {
+    if current_is(tag) and place_of(nos[length(nos) - 1], mark_nos) < 0 {
+        pop()
+        return true
+    }
+    for _ in 0..8 {
+        alloc m := marked(tag)
+        if m < 0 {
+            return false
+        }
+        alloc at := place_of(mark_nos[m], nos)
+        if at < 0 {
+            drop_mark(m)
+            return true
+        }
+        alloc k := length(stack) - 1
+        loop k > at {
+            if bars_way(stack[k], SCOPE) {
+                return true              # it is out of reach
+            }
+            k -= 1
+        }
+        alloc block := at + 1
+        loop block < length(stack) and not is_special(stack[block]) {
+            block += 1
+        }
+        if block == length(stack) {
+            close_from(at)
+            drop_mark(m)
+            return true
+        }
+        # from the block upwards: what is in force gets a new element that
+        # holds what is below, and the rest is closed
+        alloc bookmark := m
+        alloc last := block
+        alloc here := block - 1
+        alloc inner := 1
+        loop here > at {
+            alloc f := place_of(nos[here], mark_nos)
+            if inner > 3 and f >= 0 {
+                drop_mark(f)
+                bookmark -= f < bookmark ? 1 : 0
+                f := -1
+            }
+            inner += 1
+            if f < 0 {
+                stack := [*stack[:here], *stack[here + 1:]]
+                ups := [*ups[:here], *ups[here + 1:]]
+                nos := [*nos[:here], *nos[here + 1:]]
+                last -= 1
+                block -= 1
+                here -= 1
+                continue
+            }
+            alloc again := copy_of(stack[here])
+            count += 1
+            stack[here] := again
+            nos[here] := count
+            ups[here] := false
+            marks[f] := again
+            mark_nos[f] := count
+            if last == block {
+                bookmark := f + 1
+            }
+            take_out(last)
+            append(again.kids, stack[last])
+            ups[last] := again
+            last := here
+            here -= 1
+        }
+        take_out(last)
+        ups[last] := put_at(spot(at - 1), stack[last])
+        # the block's content goes into a new <b> inside of it
+        alloc holder := copy_of(stack[at])
+        count += 1
+        alloc block_node := stack[block]
+        block_node.sought := true
+        for j in block + 1..length(stack) {
+            if type_of(ups[j]) == 6 and has_key(ups[j], "sought") {
+                ups[j] := holder
+            }
+        }
+        dict_delete(block_node, "sought")
+        holder.kids := block_node.kids
+        block_node.kids := [holder]
+        grows(block_node)
+        alloc m2 := place_of(nos[at], mark_nos)
+        if m2 >= 0 {
+            drop_mark(m2)
+            bookmark -= m2 < bookmark ? 1 : 0
+        }
+        marks := [*marks[:bookmark], holder, *marks[bookmark:]]
+        mark_nos := [*mark_nos[:bookmark], count, *mark_nos[bookmark:]]
+        stack := [*stack[:at], *stack[at + 1:block + 1], holder, *stack[block + 1:]]
+        ups := [*ups[:at], *ups[at + 1:block + 1], block_node, *ups[block + 1:]]
+        nos := [*nos[:at], *nos[at + 1:block + 1], count, *nos[block + 1:]]
+    }
+    return true
+}
+
+proc copy_of(node) {
+    alloc again := element(node.tag, {**node.attrs})
+    if watched {
+        append(fresh, again)
+        grows(again)
+    }
+    return again
+}
+
+# --- drawings and formulas ------------------------------------------------------------------
+
+# The current element; for a piece of HTML the element that it is for.
+proc is_foreign() {
+    if length(stack) == 1 and context != false {
+        return context[1] != ""
+    }
+    return length(stack) > 0 and has_key(stack[length(stack) - 1], "ns")
+}
+
+proc current_name() {
+    if length(stack) == 1 and context != false {
+        return context
+    }
+    alloc node := stack[length(stack) - 1]
+    return [node.tag, has_key(node, "ns") ? node.ns : "", node.attrs]
+}
+
+# Is what stands in such an element HTML?
+proc holds_html(name) {
+    alloc [tag, ns, attrs] := name
+    if ns == "math" {
+        return tag == "annotation-xml" and has_key(attrs, "encoding") and u.lower(attrs["encoding"]) in ["text/html", "application/xhtml+xml"]
+    }
+    return ns == "svg" and has_key(HOLDS_HTML.svg, tag)
+}
+
+proc holds_words(name) { return name[1] == "math" and has_key(HOLDS_HTML.math, name[0]) }
+
+proc leave_drawing() {
+    loop has_key(stack[length(stack) - 1], "ns") {
+        alloc name := current_name()
+        if holds_html(name) or holds_words(name) {
+            break
+        }
+        pop()
+    }
+    return true
+}
+
+proc drawn_start(tag, attrs, alone) {
+    if has_key(NOT_DRAWN, tag) or tag == "font" and (has_key(attrs, "color") or has_key(attrs, "face") or has_key(attrs, "size")) {
+        leave_drawing()
+        return start_by(mode, tag, attrs, alone)
+    }
+    alloc ns := current_name()[1]
+    return put_drawn(tag, attrs, alone, ns)
+}
+
+proc put_drawn(tag, attrs, alone, ns) {
+    alloc node := element(tag, attrs)
+    node.ns := ns
+    if tag == "script" or has_handler(attrs) {
+        note_line(node)
+    }
+    insert(node)
+    if alone {
+        pop()
+        if tag == "script" and ns == "svg" {
+            script_ends(node)
+        }
+    }
+    return true
+}
+
+proc drawn_end(tag) {
+    if tag == "br" or tag == "p" {
+        leave_drawing()
+        return end_by(mode, tag)
+    }
+    alloc i := length(stack) - 1
+    if tag == "script" and stack[i].tag == "script" and stack[i].ns == "svg" {
+        alloc node := stack[i]
+        pop()
+        return script_ends(node)
+    }
+    loop has_key(stack[i], "ns") {
+        if stack[i].tag == tag {
+            return close_from(i)
+        }
+        i -= 1
+    }
+    return end_by(mode, tag)
+}
+
+# --- one tag, comment or piece of text after the other --------------------------------------
+
+proc start_tag(tag, attrs, alone) {
+    if is_foreign() {
+        alloc name := current_name()
+        if not (holds_html(name) or holds_words(name) and tag != "mglyph" and tag != "malignmark" or tag == "svg" and name[1] == "math" and name[0] == "annotation-xml") {
+            return drawn_start(tag, attrs, alone)
+        }
+    }
+    return start_by(mode, tag, attrs, alone)
+}
+
+proc end_tag(tag) {
+    if is_foreign() and length(stack) > 0 and has_key(stack[length(stack) - 1], "ns") {
+        return drawn_end(tag)
+    }
+    return end_by(mode, tag)
+}
+
+proc comment(value) {
+    if mode == INITIAL or mode == BEFORE_HTML or mode == AFTER_ALL or mode == AFTER_FRAMES {
+        return put_comment(value, doc)
+    }
+    return put_comment(value, mode == AFTER_BODY ? stack[0] : false)
+}
+
+proc chars(t) {
+    loop length(t) > 0 {
+        if is_foreign() {
+            alloc name := current_name()
+            if not (holds_html(name) or holds_words(name)) {
+                if framable and lead_space(t) < length(t) {
+                    framable := not any_word(t)
+                }
+                text := (text == false ? empty() : text) + without_nul(t, true)
+                return true
+            }
+        }
+        if mode == IN_BODY or mode == IN_CAPTION or mode == IN_CELL or mode == IN_TEMPLATE {
+            return body_text(t)
+        }
+        if mode == IN_TABLE or mode == IN_ROWS or mode == IN_ROW {
+            if current_in(LOOSE_IN) {
+                loose := (loose == false ? empty() : loose) + without_nul(t, false)
+                return true
+            }
+            foster := true
+            body_text(t)
+            flush()
+            foster := false
+            return true
+        }
+        alloc n := lead_space(t)
+        if n > 0 {
+            if mode in [IN_HEAD, IN_NOSCRIPT, AFTER_HEAD, IN_COLUMNS, IN_FRAMESET, AFTER_FRAMESET] {
+                put_text(t[:n])
+            } elif mode in [AFTER_BODY, AFTER_ALL, AFTER_FRAMES] {
+                body_text(t[:n])
+                flush()
+            }
+            t := t[n:]
+            continue
+        }
+        if mode == IN_FRAMESET or mode == AFTER_FRAMESET or mode == AFTER_FRAMES or mode == IN_COLUMNS and not current_is("colgroup") {
+            t := t[1:]                   # only the spaces between are kept
+            continue
+        }
+        go_past()
+    }
+    return true
+}
+
+alloc LOOSE_IN := set_of("table tbody template tfoot thead tr")
+
+proc any_word(t) {
+    for c in t {
+        if c != 0 and not u.is_space(c) {
+            return true
+        }
+    }
+    return false
+}
+
+# Zero bytes are dropped, or put as the character for what is unknown.
+proc without_nul(t, shown) {
+    if not (0 in t) {
+        return t
+    }
+    alloc out := empty()
+    for c in t {
+        if c != 0 {
+            append(out, c)
+        } elif shown {
+            utf8.put_utf8(out, 0xFFFD)
+        }
+    }
+    return out
+}
+
+proc body_text(t) {
+    t := without_nul(t, false)
+    if length(t) == 0 {
+        return true
+    }
+    if text == false {
+        reconstruct()
+        text := empty()
+    }
+    if framable and lead_space(t) < length(t) {
+        framable := false
+    }
+    text += t
+    return true
+}
+
+# Something came that does not belong where we are: what was left out is put
+# in, or what is open is closed, and we are at the next place.
+proc go_past() {
+    if mode == INITIAL {
+        doc.quirks := true
+        mode := BEFORE_HTML
+    } elif mode == BEFORE_HTML {
+        begin_root({})
+    } elif mode == BEFORE_HEAD {
+        begin_head({})
+    } elif mode == IN_HEAD {
+        pop()
+        mode := AFTER_HEAD
+    } elif mode == IN_NOSCRIPT {
+        pop()
+        mode := IN_HEAD
+    } elif mode == AFTER_HEAD {
+        begin_body({})
+    } elif mode == IN_COLUMNS {
+        pop()
+        mode := IN_TABLE
+    } elif mode == AFTER_BODY or mode == AFTER_ALL {
+        mode := IN_BODY
+    }
+    return true
+}
+
+proc begin_root(attrs) {
+    root := element("html", attrs)
+    append(doc.kids, root)
+    grows(doc)
+    if watched {
+        append(fresh, root)
+    }
+    doc.root := root
+    push(root, doc)
+    mode := BEFORE_HEAD
+    return true
+}
+
+proc begin_head(attrs) {
+    head := open_element("head", attrs)
+    doc.head := head
+    mode := IN_HEAD
+    return true
+}
+
+proc begin_body(attrs) {
+    doc.body := open_element("body", attrs)
+    mode := IN_BODY
+    return true
+}
+
+proc merge_attrs(node, attrs) {
+    for k, v in attrs {
+        if not has_key(node.attrs, k) {
+            node.attrs[k] := v
+            if watched {
+                append(fresh, node)
+            }
+        }
+    }
+    return true
+}
+
+# --- what a tag means in each place ---------------------------------------------------------
+
+alloc IN_THE_HEAD := set_of("base basefont bgsound link meta noframes noscript script style template title")
+alloc TABLE_BODY := set_of("tbody tfoot thead")
+alloc TABLE_CELL := set_of("td th")
+alloc TABLE_INSIDE := set_of("caption col colgroup tbody td tfoot th thead tr")
+
+# What starts an element in the body, by kind.
+alloc K_OTHER := 0
+alloc K_BLOCK := 1
+alloc K_HEADING := 2
+alloc K_LOOK := 3
+alloc K_HEAD := 4
+alloc K_ITEM := 5
+alloc K_EMPTY := 6             # an element without content
+alloc K_RARE := 7              # one with a rule of its own
+alloc K_NEVER := 8             # what has no place there
+
+alloc KIND := {}
+for [kind, names] in [
+    [K_BLOCK, "address article aside blockquote center details dialog dir div dl fieldset figcaption figure footer header hgroup main menu nav ol p search section summary ul"],
+    [K_HEADING, "h1 h2 h3 h4 h5 h6"], [K_LOOK, "b big code em font i s small strike strong tt u"],
+    [K_HEAD, "base basefont bgsound link meta noframes script style template title"], [K_ITEM, "li dd dt"],
+    [K_EMPTY, "area br embed img keygen wbr"],
+    [K_RARE, "html body frameset pre listing form plaintext button a nobr applet marquee object table input param source track hr image textarea xmp iframe noembed noscript select optgroup option rb rtc rp rt math svg"],
+    [K_NEVER, "caption col colgroup frame head tbody td tfoot th thead tr"]] {
+    for name in u.words(names) {
+        KIND[name] := kind
+    }
+}
+
+proc start_by(where, tag, attrs, alone) {
+    if where == IN_BODY {
+        return body_start(tag, attrs, alone)
+    }
+    if where == IN_ROW or where == IN_ROWS or where == IN_TABLE {
+        return where == IN_ROW ? row_start(tag, attrs, alone) : (where == IN_ROWS ? rows_start(tag, attrs, alone) : table_start(tag, attrs, alone))
+    }
+    if where == IN_CELL or where == IN_CAPTION {
+        if has_key(TABLE_INSIDE, tag) {
+            # the cell ends with that
+            alloc i := open_one(where == IN_CELL ? TABLE_CELL : {caption: 1}, TABLE_SCOPE)
+            if i < 0 {
+                return true
+            }
+            close_from(i)
+            drop_fence()
+            mode := where == IN_CELL ? IN_ROW : IN_TABLE
+            return start_by(mode, tag, attrs, alone)
+        }
+        return body_start(tag, attrs, alone)
+    }
+    if where == IN_HEAD {
+        return head_start(tag, attrs, alone)
+    }
+    if where == IN_TEMPLATE {
+        if has_key(IN_THE_HEAD, tag) and tag != "noscript" {
+            return head_start(tag, attrs, alone)
+        }
+        list_pop(templates)
+        mode := tag in ["caption", "colgroup", "tbody", "tfoot", "thead"] ? IN_TABLE : (tag == "col" ? IN_COLUMNS : (tag == "tr" ? IN_ROWS : (has_key(TABLE_CELL, tag) ? IN_ROW : IN_BODY)))
+        append(templates, mode)
+        return start_by(mode, tag, attrs, alone)
+    }
+    if tag == "html" and where != INITIAL and where != BEFORE_HTML {
+        return body_start(tag, attrs, alone)
+    }
+    if where == IN_FRAMESET or where == AFTER_FRAMESET or where == AFTER_FRAMES {
+        if where == IN_FRAMESET and tag == "frameset" {
+            open_element(tag, attrs)
+        } elif where == IN_FRAMESET and tag == "frame" {
+            put_element(tag, attrs)
+        } elif tag == "noframes" {
+            return head_start(tag, attrs, alone)
+        }
+        return true
+    }
+    if where == BEFORE_HTML and tag == "html" {
+        return begin_root(attrs)
+    }
+    if where == BEFORE_HEAD and tag == "head" {
+        return begin_head(attrs)
+    }
+    if where == IN_NOSCRIPT {
+        if tag in ["basefont", "bgsound", "link", "meta", "noframes", "style"] {
+            return head_start(tag, attrs, alone)
+        }
+        if tag == "head" or tag == "noscript" {
+            return true
+        }
+    }
+    if where == AFTER_HEAD {
+        if tag == "body" {
+            begin_body(attrs)
+            framable := false
+            return true
+        }
+        if tag == "frameset" {
+            doc.body := open_element(tag, attrs)
+            mode := IN_FRAMESET
+            return true
+        }
+        if tag == "head" {
+            return true
+        }
+        if has_key(IN_THE_HEAD, tag) and tag != "noscript" {
+            # too late for the head, but it goes there
+            return into_head(tag, attrs, alone)
+        }
+    }
+    if where == IN_COLUMNS {
+        if tag == "col" {
+            put_element(tag, attrs)
+            return true
+        }
+        if tag == "template" {
+            return head_start(tag, attrs, alone)
+        }
+        if not current_is("colgroup") {
+            return true
+        }
+    }
+    go_past()
+    return start_tag(tag, attrs, alone)
+}
+
+proc into_head(tag, attrs, alone) {
+    push(head, false)
+    alloc no := count
+    head_start(tag, attrs, alone)
+    alloc i := place_of(no, nos)
+    stack := [*stack[:i], *stack[i + 1:]]
+    ups := [*ups[:i], *ups[i + 1:]]
+    nos := [*nos[:i], *nos[i + 1:]]
+    return true
+}
+
+# An element whose content is not looked at for tags.
+proc open_raw(tag, attrs, kind) {
+    open_element(tag, attrs)
+    raw := kind
+    return true
+}
+
+proc head_start(tag, attrs, alone) {
+    if tag == "html" {
+        return body_start(tag, attrs, alone)
+    }
+    if tag in ["meta", "link", "base", "basefont", "bgsound"] {
+        put_element(tag, attrs)
+        return true
+    }
+    if tag == "title" {
+        return open_raw(tag, attrs, R_CHARS)
+    }
+    if tag == "script" {
+        return open_raw(tag, attrs, R_SCRIPT)
+    }
+    if tag == "style" or tag == "noframes" or tag == "noscript" and scripts {
+        return open_raw(tag, attrs, R_PLAIN)
+    }
+    if tag == "noscript" {
+        open_element(tag, attrs)
+        mode := IN_NOSCRIPT
+        return true
+    }
+    if tag == "template" {
+        open_element(tag, attrs)
+        fence()
+        framable := false
+        mode := IN_TEMPLATE
+        append(templates, IN_TEMPLATE)
+        return true
+    }
+    if tag == "head" {
+        return true
+    }
+    go_past()
+    return start_tag(tag, attrs, alone)
+}
+
+proc close_p() {
+    alloc i := open_at("p", BUTTON_SCOPE)
+    if i >= 0 {
+        close_from(i)
+    }
+    return true
+}
+
+proc body_start(tag, attrs, alone) {
+    alloc kind := has_key(KIND, tag) ? KIND[tag] : K_OTHER
+    if kind == K_OTHER {
+        reconstruct()
+        open_element(tag, attrs)
+        return true
+    }
+    if kind == K_BLOCK {
+        close_p()
+        open_element(tag, attrs)
+        return true
+    }
+    if kind == K_LOOK {
+        reconstruct()
+        mark(open_element(tag, attrs))
+        return true
+    }
+    if kind == K_ITEM {
+        framable := false
+        alloc i := length(stack) - 1
+        loop true {
+            alloc node := stack[i]
+            if not has_key(node, "ns") {
+                if tag == "li" ? node.tag == "li" : node.tag == "dd" or node.tag == "dt" {
+                    close_from(i)
+                    break
+                }
+            }
+            if is_special(node) and (has_key(node, "ns") or node.tag != "address" and node.tag != "div" and node.tag != "p") {
+                break
+            }
+            i -= 1
+        }
+        close_p()
+        open_element(tag, attrs)
+        return true
+    }
+    if kind == K_EMPTY {
+        reconstruct()
+        put_element(tag, attrs)
+        framable := false
+        return true
+    }
+    if kind == K_HEADING {
+        close_p()
+        if current_in(HEADING) {
+            pop()
+        }
+        open_element(tag, attrs)
+        return true
+    }
+    if kind == K_HEAD {
+        return head_start(tag, attrs, alone)
+    }
+    if kind == K_NEVER {
+        return true
+    }
+    if tag == "a" {
+        alloc m := marked("a")
+        if m >= 0 {
+            alloc no := mark_nos[m]
+            adopt("a")
+            m := place_of(no, mark_nos)
+            if m >= 0 {
+                drop_mark(m)
+            }
+            alloc at := place_of(no, nos)
+            if at >= 0 {
+                stack := [*stack[:at], *stack[at + 1:]]
+                ups := [*ups[:at], *ups[at + 1:]]
+                nos := [*nos[:at], *nos[at + 1:]]
+            }
+        }
+        reconstruct()
+        mark(open_element(tag, attrs))
+        return true
+    }
+    if tag == "input" {
+        close_scoped("select", SCOPE)
+        reconstruct()
+        put_element(tag, attrs)
+        if not has_key(attrs, "type") or u.lower(attrs["type"]) != "hidden" {
+            framable := false
+        }
+        return true
+    }
+    if tag == "button" {
+        if open_at("button", SCOPE) >= 0 {
+            close_scoped("button", SCOPE)
+        }
+        reconstruct()
+        open_element(tag, attrs)
+        framable := false
+        return true
+    }
+    if tag == "table" {
+        if not doc.quirks {
+            close_p()
+        }
+        open_element(tag, attrs)
+        framable := false
+        mode := IN_TABLE
+        return true
+    }
+    if tag == "form" {
+        alloc deep := anywhere("template") >= 0
+        if form != 0 and not deep {
+            return true
+        }
+        close_p()
+        open_element(tag, attrs)
+        if not deep {
+            form := count
+            form_node := stack[length(stack) - 1]
+        }
+        return true
+    }
+    if tag == "pre" or tag == "listing" {
+        close_p()
+        open_element(tag, attrs)
+        skip_line := true
+        framable := false
+        return true
+    }
+    if tag == "svg" or tag == "math" {
+        reconstruct()
+        return put_drawn(tag, attrs, alone, tag)
+    }
+    if tag == "hr" {
+        close_p()
+        if open_at("select", SCOPE) >= 0 {
+            close_implied("")
+        }
+        put_element(tag, attrs)
+        framable := false
+        return true
+    }
+    if tag == "param" or tag == "source" or tag == "track" {
+        put_element(tag, attrs)
+        return true
+    }
+    if tag == "textarea" {
+        open_raw(tag, attrs, R_CHARS)
+        skip_line := true
+        framable := false
+        return true
+    }
+    if tag == "select" {
+        if context != false and context[0] == "select" and context[1] == "" {
+            return true
+        }
+        if close_scoped("select", SCOPE) {
+            return true                  # a second one in the first only ends it
+        }
+        reconstruct()
+        open_element(tag, attrs)
+        framable := false
+        return true
+    }
+    if tag == "option" or tag == "optgroup" {
+        if open_at("select", SCOPE) >= 0 {
+            close_implied(tag == "option" ? "optgroup" : "")
+        } elif current_is("option") {
+            pop()
+        }
+        reconstruct()
+        open_element(tag, attrs)
+        return true
+    }
+    if tag == "nobr" {
+        reconstruct()
+        if open_at("nobr", SCOPE) >= 0 {
+            adopt("nobr")
+            reconstruct()
+        }
+        mark(open_element(tag, attrs))
+        return true
+    }
+    if tag == "applet" or tag == "marquee" or tag == "object" {
+        reconstruct()
+        open_element(tag, attrs)
+        fence()
+        framable := false
+        return true
+    }
+    if tag == "iframe" {
+        framable := false
+        return open_raw(tag, attrs, R_PLAIN)
+    }
+    if tag == "noembed" or tag == "noscript" and scripts {
+        return open_raw(tag, attrs, R_PLAIN)
+    }
+    if tag == "rb" or tag == "rtc" or tag == "rp" or tag == "rt" {
+        if open_at("ruby", SCOPE) >= 0 {
+            close_implied(tag == "rp" or tag == "rt" ? "rtc" : "")
+        }
+        open_element(tag, attrs)
+        return true
+    }
+    if tag == "image" {
+        return start_tag("img", attrs, alone)    # a mistake that is older than the standard
+    }
+    if tag == "xmp" {
+        close_p()
+        reconstruct()
+        framable := false
+        return open_raw(tag, attrs, R_PLAIN)
+    }
+    if tag == "plaintext" {
+        close_p()
+        return open_raw(tag, attrs, R_REST)
+    }
+    if tag == "html" {
+        if anywhere("template") < 0 {
+            merge_attrs(stack[0], attrs)
+        }
+        return true
+    }
+    if tag == "body" {
+        if length(stack) > 1 and is_html(stack[1], "body") and anywhere("template") < 0 {
+            framable := false
+            merge_attrs(stack[1], attrs)
+        }
+        return true
+    }
+    if tag == "frameset" {
+        if length(stack) > 1 and is_html(stack[1], "body") and framable {
+            take_out(1)
+            close_from(1)
+            doc.body := open_element(tag, attrs)
+            mode := IN_FRAMESET
+        }
+        return true
+    }
+    # a <noscript> without scripts
+    reconstruct()
+    open_element(tag, attrs)
+    return true
+}
+
+# In a table, what does not belong there is put in front of it.
+proc fostered(tag, attrs, alone) {
+    foster := true
+    body_start(tag, attrs, alone)
+    foster := false
+    return true
+}
+
+alloc IN_TABLES := set_of("table template")
+alloc IN_BODIES := set_of("tbody tfoot thead template")
+alloc IN_ROWS_OF := set_of("tr template")
+
+proc table_start(tag, attrs, alone) {
+    if tag == "tr" or has_key(TABLE_CELL, tag) {
+        close_down_to(IN_TABLES)
+        open_element("tbody", {})
+        mode := IN_ROWS
+        return rows_start(tag, attrs, alone)
+    }
+    if has_key(TABLE_BODY, tag) {
+        close_down_to(IN_TABLES)
+        open_element(tag, attrs)
+        mode := IN_ROWS
+        return true
+    }
+    if tag == "caption" {
+        close_down_to(IN_TABLES)
+        fence()
+        open_element(tag, attrs)
+        mode := IN_CAPTION
+        return true
+    }
+    if tag == "colgroup" or tag == "col" {
+        close_down_to(IN_TABLES)
+        open_element("colgroup", tag == "col" ? {} : attrs)
+        mode := IN_COLUMNS
+        return tag == "colgroup" or start_by(mode, tag, attrs, alone)
+    }
+    if tag == "table" {
+        if not close_scoped("table", TABLE_SCOPE) {
+            return true
+        }
+        reset_mode()
+        return start_tag(tag, attrs, alone)
+    }
+    if tag == "style" or tag == "script" or tag == "template" {
+        return head_start(tag, attrs, alone)
+    }
+    if tag == "input" and has_key(attrs, "type") and u.lower(attrs["type"]) == "hidden" {
+        put_element(tag, attrs)
+        return true
+    }
+    if tag == "form" {
+        alloc deep := anywhere("template") >= 0
+        if form == 0 or deep {
+            open_element(tag, attrs)
+            if not deep {
+                form := count
+                form_node := stack[length(stack) - 1]
+            }
+            pop()
+        }
+        return true
+    }
+    return fostered(tag, attrs, alone)
+}
+
+proc rows_start(tag, attrs, alone) {
+    if tag == "tr" {
+        close_down_to(IN_BODIES)
+        open_element(tag, attrs)
+        mode := IN_ROW
+        return true
+    }
+    if has_key(TABLE_CELL, tag) {
+        close_down_to(IN_BODIES)
+        open_element("tr", {})
+        mode := IN_ROW
+        return row_start(tag, attrs, alone)
+    }
+    if has_key(TABLE_INSIDE, tag) {
+        if open_one(TABLE_BODY, TABLE_SCOPE) < 0 {
+            return true
+        }
+        close_down_to(IN_BODIES)
+        pop()
+        mode := IN_TABLE
+    }
+    return table_start(tag, attrs, alone)
+}
+
+proc row_start(tag, attrs, alone) {
+    if has_key(TABLE_CELL, tag) {
+        close_down_to(IN_ROWS_OF)
+        open_element(tag, attrs)
+        mode := IN_CELL
+        fence()
+        return true
+    }
+    if has_key(TABLE_INSIDE, tag) {
+        return end_row() and start_by(mode, tag, attrs, alone)
+    }
+    return table_start(tag, attrs, alone)
+}
+
+# The row that is open ends. False when there is none.
+proc end_row() {
+    if open_at("tr", TABLE_SCOPE) < 0 {
+        return false
+    }
+    close_down_to(IN_ROWS_OF)
+    pop()
+    mode := IN_ROWS
+    return true
+}
+
+# --- end tags -------------------------------------------------------------------------------
+
+alloc CLOSES := {**set_of("address article aside blockquote button center details dialog dir div dl fieldset figcaption figure footer header hgroup listing main menu nav ol pre search section select summary ul"), li: 2, dd: 3, dt: 3}
+alloc LOOKS := set_of("a b big code em font i nobr s small strike strong tt u")
+
+proc end_by(where, tag) {
+    if tag == "template" and where != INITIAL and where != BEFORE_HTML and where < AFTER_BODY {
+        return end_template()
+    }
+    if where == IN_BODY {
+        return body_end(tag)
+    }
+    if where == IN_TEMPLATE {
+        return true
+    }
+    if where == IN_ROW {
+        if tag == "tr" {
+            end_row()
+            return true
+        }
+        if tag == "table" {
+            return end_row() and end_by(mode, tag)
+        }
+        if has_key(TABLE_BODY, tag) {
+            return open_at(tag, TABLE_SCOPE) < 0 or end_row() and end_by(mode, tag)
+        }
+        if tag in ["body", "caption", "col", "colgroup", "html", "td", "th"] {
+            return true
+        }
+        return table_end(tag)
+    }
+    if where == IN_ROWS {
+        if has_key(TABLE_BODY, tag) {
+            if open_at(tag, TABLE_SCOPE) >= 0 {
+                close_down_to(IN_BODIES)
+                pop()
+                mode := IN_TABLE
+            }
+            return true
+        }
+        if tag == "table" {
+            if open_one(TABLE_BODY, TABLE_SCOPE) < 0 {
+                return true
+            }
+            close_down_to(IN_BODIES)
+            pop()
+            mode := IN_TABLE
+            return table_end(tag)
+        }
+        if tag in ["body", "caption", "col", "colgroup", "html", "td", "th", "tr"] {
+            return true
+        }
+        return table_end(tag)
+    }
+    if where == IN_TABLE {
+        return table_end(tag)
+    }
+    if where == IN_CELL {
+        if has_key(TABLE_CELL, tag) {
+            if close_scoped(tag, TABLE_SCOPE) {
+                drop_fence()
+                mode := IN_ROW
+            }
+            return true
+        }
+        if tag in ["body", "caption", "col", "colgroup", "html"] {
+            return true
+        }
+        if tag == "table" or tag == "tr" or has_key(TABLE_BODY, tag) {
+            if open_at(tag, TABLE_SCOPE) < 0 {
+                return true
+            }
+            close_from(open_one(TABLE_CELL, TABLE_SCOPE))
+            drop_fence()
+            mode := IN_ROW
+            return end_by(mode, tag)
+        }
+        return body_end(tag)
+    }
+    if where == IN_CAPTION {
+        if tag == "caption" or tag == "table" {
+            if close_scoped("caption", TABLE_SCOPE) {
+                drop_fence()
+                mode := IN_TABLE
+                return tag == "caption" or table_end(tag)
+            }
+            return true
+        }
+        return tag in ["body", "col", "colgroup", "html", "tbody", "td", "tfoot", "th", "thead", "tr"] or body_end(tag)
+    }
+    if where == IN_COLUMNS {
+        if tag == "col" or not current_is("colgroup") {
+            return true
+        }
+        go_past()
+        return tag == "colgroup" or end_tag(tag)
+    }
+    if where == IN_FRAMESET {
+        if tag == "frameset" and length(stack) > 1 {
+            pop()
+            if context == false and not current_is("frameset") {
+                mode := AFTER_FRAMESET
+            }
+        }
+        return true
+    }
+    if where == AFTER_FRAMESET {
+        mode := tag == "html" ? AFTER_FRAMES : mode
+        return true
+    }
+    if where == AFTER_FRAMES {
+        return true
+    }
+    if where == AFTER_BODY and tag == "html" {
+        mode := context == false ? AFTER_ALL : mode
+        return true
+    }
+    if where == IN_HEAD and tag == "head" or where == IN_NOSCRIPT and tag == "noscript" {
+        return go_past()
+    }
+    if where != INITIAL and where < IN_BODY and not (tag == "br" or where != IN_NOSCRIPT and tag in ["body", "html"] or where < IN_HEAD and tag == "head") {
+        return true
+    }
+    go_past()
+    return end_tag(tag)
+}
+
+proc table_end(tag) {
+    if tag == "table" {
+        if close_scoped(tag, TABLE_SCOPE) {
+            reset_mode()
+        }
+        return true
+    }
+    if has_key(TABLE_INSIDE, tag) or tag == "body" or tag == "html" {
+        return true
+    }
+    foster := true
+    body_end(tag)
+    foster := false
+    return true
+}
+
+proc end_template() {
+    alloc i := anywhere("template")
+    if i >= 0 {
+        close_from(i)
+        drop_fence()
+        list_pop(templates)
+        reset_mode()
+    }
+    return true
+}
+
+proc body_end(tag) {
+    if has_key(CLOSES, tag) {
+        alloc kind := CLOSES[tag]
+        close_scoped(tag, kind == 2 ? LIST_SCOPE : SCOPE)
+        return true
+    }
+    if tag == "p" {
+        if open_at("p", BUTTON_SCOPE) < 0 {
+            open_element("p", {})
+        }
+        return close_p()
+    }
+    if has_key(LOOKS, tag) {
+        return adopt(tag) or end_other(tag)
+    }
+    if has_key(HEADING, tag) {
+        alloc i := open_one(HEADING, SCOPE)
+        if i >= 0 {
+            close_from(i)
+        }
+        return true
+    }
+    if tag == "body" or tag == "html" {
+        if open_at("body", SCOPE) >= 0 {
+            mode := AFTER_BODY
+            return tag == "body" or end_tag(tag)
+        }
+        return true
+    }
+    if tag == "form" {
+        if anywhere("template") >= 0 {
+            close_scoped(tag, SCOPE)
+            return true
+        }
+        alloc at := form > 0 ? place_of(form, nos) : -1
+        form := 0
+        form_node := false
+        if at < 0 {
+            return true
+        }
+        for k in at + 1..length(stack) {
+            if bars_way(stack[k], SCOPE) {
+                return true
+            }
+        }
+        close_implied("")
+        at := u.min(at, length(stack))
+        if at < length(stack) {
+            stack := [*stack[:at], *stack[at + 1:]]
+            ups := [*ups[:at], *ups[at + 1:]]
+            nos := [*nos[:at], *nos[at + 1:]]
+        }
+        return true
+    }
+    if tag == "applet" or tag == "marquee" or tag == "object" {
+        if close_scoped(tag, SCOPE) {
+            drop_fence()
+        }
+        return true
+    }
+    if tag == "br" {
+        return body_start(tag, {}, false)
+    }
+    return end_other(tag)
+}
+
+# </span> and the like do not end a <div> that began in between.
+proc end_other(tag) {
+    alloc i := length(stack) - 1
+    loop i > 0 {
+        if is_html(stack[i], tag) {
+            return close_from(i)
+        }
+        if is_special(stack[i]) {
+            return true
+        }
+        i -= 1
+    }
+    return true
+}
+
+# Find out from the open elements where we are.
+proc reset_mode() {
+    alloc i := length(stack) - 1
+    loop i >= 0 {
+        alloc node := stack[i]
+        alloc last := i == 0
+        alloc tag := node.tag
+        alloc plain := not has_key(node, "ns")
+        if last and context != false {
+            tag := context[0]
+            plain := context[1] == ""
+        }
+        if plain {
+            if (tag == "td" or tag == "th") and not last {
+                mode := IN_CELL
+                return true
+            }
+            if has_key(MODE_OF, tag) and not (last and tag == "head") {
+                mode := MODE_OF[tag]
+                return true
+            }
+            if tag == "template" {
+                mode := templates[length(templates) - 1]
+                return true
+            }
+            if tag == "html" {
+                mode := type_of(head) != 6 ? BEFORE_HEAD : AFTER_HEAD
+                return true
+            }
+        }
+        i -= 1
+    }
+    mode := IN_BODY
+    return true
+}
+
+alloc MODE_OF := {tr: IN_ROW, tbody: IN_ROWS, thead: IN_ROWS, tfoot: IN_ROWS, caption: IN_CAPTION, colgroup: IN_COLUMNS,
+    table: IN_TABLE, head: IN_HEAD, body: IN_BODY, frameset: IN_FRAMESET}
+
+# The text has ended.
+proc end_all() {
+    loop mode < IN_BODY {
+        go_past()
+    }
+    loop length(templates) > 0 and anywhere("template") >= 0 {
+        end_template()
+        loop mode < IN_BODY {
+            go_past()
+        }
+    }
+    finished := true
+    return true
+}
+
+# --- characters written as &names; ----------------------------------------------------------
+
+# What the bytes 128 to 159 mean in Windows-1252, which is what pages
+# that use them as characters mean.
+alloc CP1252 := [8364, 129, 8218, 402, 8222, 8230, 8224, 8225, 710, 8240, 352, 8249, 338, 141, 381, 143,
+    144, 8216, 8217, 8220, 8221, 8226, 8211, 8212, 732, 8482, 353, 8250, 339, 157, 382, 376]
+
+proc cp1252(v) { return CP1252[v - 128] }
+
+proc is_letter(c) { return c >= 97 and c <= 122 or c >= 65 and c <= 90 }
+
+# Copy b[from:to] to the byte list out, with the &...; forms replaced
+# by the characters they stand for. In an attribute a name without its
+# semicolon is left alone when a letter, digit or = follows it.
+proc decode_into(out, b, from, to, in_attr) {
+    alloc i := from
+    loop i < to {
+        alloc c := b[i]
+        if c != 38 {
+            alloc plain := i
+            loop i < to and b[i] != 38 {
+                i += 1
+            }
+            out += b[plain:i]
+            continue
+        }
+        alloc j := i + 1
+        if j < to and b[j] == 35 {
+            # a number: &#233; or &#xE9;
+            j += 1
+            alloc v := 0
+            alloc from2 := j
+            if j < to and (b[j] == 120 or b[j] == 88) {
+                j += 1
+                from2 := j
+                loop j < to {
+                    alloc h := b[j]
+                    if h >= 48 and h <= 57 {
+                        v := v * 16 + h - 48
+                    } elif h >= 97 and h <= 102 {
+                        v := v * 16 + h - 87
+                    } elif h >= 65 and h <= 70 {
+                        v := v * 16 + h - 55
+                    } else {
+                        break
+                    }
+                    v := v > 0x10FFFF ? 0x110000 : v
+                    j += 1
+                }
+            } else {
+                loop j < to and b[j] >= 48 and b[j] <= 57 {
+                    v := v * 10 + b[j] - 48
+                    v := v > 0x10FFFF ? 0x110000 : v
+                    j += 1
+                }
+            }
+            if j == from2 {
+                append(out, 38)
+                i += 1
+                continue
+            }
+            if j < to and b[j] == 59 {
+                j += 1
+            }
+            if v == 0 or v > 0x10FFFF or (v >= 0xD800 and v <= 0xDFFF) {
+                v := 0xFFFD
+            } elif v >= 0x80 and v <= 0x9F {
+                v := cp1252(v)
+            }
+            utf8.put_utf8(out, v)
+            i := j
+            continue
+        }
+        loop j < to and j - i < 34 and (is_letter(b[j]) or (b[j] >= 48 and b[j] <= 57)) {
+            j += 1
+        }
+        alloc found := false
+        if j > i + 1 {
+            alloc ended := j < to and b[j] == 59
+            alloc name := bytes_to_string(b[i + 1:j])
+            found := ent.lookup(name, ended)
+            if found == false {
+                # "&notit" is "&not" followed by "it": try the longest old name that fits
+                alloc k := j - 1
+                loop k > i + 2 and found == false {
+                    found := ent.lookup(bytes_to_string(b[i + 1:k]), false)
+                    if found != false {
+                        j := k
+                        ended := false
+                    }
+                    k -= 1
+                }
+            }
+            if found != false and not ended and in_attr and j < to {
+                alloc nx := b[j]
+                if nx == 61 or is_letter(nx) or (nx >= 48 and nx <= 57) {
+                    found := false
+                }
+            }
+            if found != false {
+                for cp in found {
+                    utf8.put_utf8(out, cp)
+                }
+                if ended {
+                    j += 1
+                }
+                i := j
+                continue
+            }
+        }
+        append(out, 38)
+        i += 1
+    }
+    return out
+}
+
+# May what begins with the & at b[i] go on after `to`, where it ends now?
+proc is_cut_off(b, i, to) {
+    if to - i > 40 {
+        return false
+    }
+    alloc j := i + 1
+    loop j < to and (is_letter(b[j]) or b[j] >= 48 and b[j] <= 57 or b[j] == 35) {
+        j += 1
+    }
+    return j == to
+}
+
+# Text as a script or a comment has it, with a character for each zero byte.
+proc as_text(b) { return bytes_to_string(0 in b ? without_nul(b, true) : b) }
+
+# --- cutting the text into tags -------------------------------------------------------------
+
+# How it reads: `end` is where the next piece begins; -1 when there is not
+# enough text yet, -2 when the page ends in the middle of it.
+alloc end := 0
+alloc selfc := false           # does the tag end with "/>"?
+
+proc cut_off() {
+    end := closed and lim == length(src) ? -2 : -1
+    return end
+}
+
+# The lower-case name that starts at src[i], up to white space, "/" or ">".
+proc read_name(i) {
+    alloc b := src
+    alloc n := lim
+    alloc start := i
+    alloc odd := false
+    loop i < n {
+        alloc c := b[i]
+        if c == 62 or c == 47 or c == 32 or c == 10 or c == 9 or c == 12 {
+            break
+        }
+        if c >= 65 and c <= 90 or c == 0 {
+            odd := true
+        }
+        i += 1
+    }
+    end := i
+    alloc name := bytes_to_string(b[start:i])
+    return odd ? u.lower(as_text(b[start:i])) : name
+}
+
+# The attributes from src[i] to the end of the tag. Sets `end` and `selfc`.
+proc read_attrs(i) {
+    alloc b := src
+    alloc n := lim
+    alloc attrs := {}
+    selfc := false
+    loop true {
+        loop i < n and u.is_space(b[i]) {
+            i += 1
+        }
+        if i >= n {
+            cut_off()
+            return attrs
+        }
+        alloc c := b[i]
+        if c == 62 {
+            end := i + 1
+            return attrs
+        }
+        if c == 47 {
+            if i + 1 < n and b[i + 1] == 62 {
+                selfc := true
+            }
+            i += 1
+            continue
+        }
+        alloc start := i
+        alloc odd := false
+        loop i < n {
+            c := b[i]
+            if c == 61 and i > start or c == 62 or c == 47 or c == 32 or c == 10 or c == 9 or c == 12 {
+                break
+            }
+            if c >= 65 and c <= 90 or c == 0 {
+                odd := true
+            }
+            i += 1
+        }
+        alloc name := odd ? u.lower(as_text(b[start:i])) : bytes_to_string(b[start:i])
+        loop i < n and u.is_space(b[i]) {
+            i += 1
+        }
+        alloc value := ""
+        if i < n and b[i] == 61 {
+            i += 1
+            loop i < n and u.is_space(b[i]) {
+                i += 1
+            }
+            alloc amp := false
+            alloc from := i
+            if i < n and (b[i] == 34 or b[i] == 39) {
+                alloc q := b[i]
+                i += 1
+                from := i
+                loop i < n and b[i] != q {
+                    if b[i] == 38 or b[i] == 0 {
+                        amp := true
+                    }
+                    i += 1
+                }
+                if i >= n {
+                    cut_off()
+                    return attrs
+                }
+                value := amp ? as_text(decode_into(empty(), b, from, i, true)) : bytes_to_string(b[from:i])
+                i += 1
+            } else {
+                loop i < n {
+                    c := b[i]
+                    if c == 62 or c == 32 or c == 10 or c == 9 or c == 12 {
+                        break
+                    }
+                    if c == 38 or c == 0 {
+                        amp := true
+                    }
+                    i += 1
+                }
+                value := amp ? as_text(decode_into(empty(), b, from, i, true)) : bytes_to_string(b[from:i])
+            }
+        }
+        if not has_key(attrs, name) {
+            attrs[name] := value
+        }
+    }
+}
+
+# Where "</script" or the like ends the text of an element that has no tags
+# in it, at or after i; lim when nowhere.
+proc find_end(tag, i) {
+    alloc b := src
+    alloc n := lim
+    loop i + 2 < n {
+        if b[i] == 60 and b[i + 1] == 47 and names(tag, i + 2) {
+            return i
+        }
+        i += 1
+    }
+    return n
+}
+
+# Does this name, in any case, stand at src[i], and nothing more?
+proc names(tag, i) {
+    alloc b := src
+    alloc t := string_bytes(tag)
+    alloc n := length(t)
+    if i + n >= lim {
+        return false
+    }
+    alloc k := 0
+    loop k < n and (b[i + k] | 32) == t[k] {
+        k += 1
+    }
+    return k == n and (b[i + n] == 62 or b[i + n] == 47 or u.is_space(b[i + n]))
+}
+
+# The same for a script. In one that has been hidden from old browsers by
+# "<!--", a <script> with its own </script> does not end it.
+proc find_script_end(i) {
+    alloc b := src
+    alloc n := lim
+    alloc hidden := 0                    # 1 after "<!--", 2 after "<script" in there
+    loop i < n {
+        alloc c := b[i]
+        if c == 60 and i + 1 < n {
+            if b[i + 1] == 47 {
+                if names("script", i + 2) {
+                    if hidden < 2 {
+                        return i
+                    }
+                    hidden := 1
+                }
+            } elif hidden == 0 {
+                if b[i + 1] == 33 and i + 3 < n and b[i + 2] == 45 and b[i + 3] == 45 {
+                    hidden := 1
+                    i += 2                   # "<!-->" ends at once
+                    continue
+                }
+            } elif hidden == 1 and names("script", i + 1) {
+                hidden := 2
+            }
+        } elif c == 45 and hidden > 0 and i + 2 < n and b[i + 1] == 45 and b[i + 2] == 62 {
+            hidden := 0
+        }
+        i += 1
+    }
+    return n
+}
+
+# What is in a <script>, <style>, <title> or the like. False when more of
+# it has to come first.
+proc read_raw() {
+    alloc node := stack[length(stack) - 1]
+    alloc last := closed and lim == length(src)
+    if pos >= lim and not last {
+        return false
+    }
+    if raw == R_REST {
+        # (which is text of the body like any other, but for its zero bytes)
+        chars(without_nul(src[pos:lim], true))
+        pos := lim
+        raw := closed and lim == length(src) ? 0 : raw
+        return raw == 0
+    }
+    alloc at := (raw == R_SCRIPT ? find_script_end(pos) : find_end(node.tag, pos))
+    if at == lim and not last {
+        return false
+    }
+    alloc after := at
+    alloc whole := at < lim
+    if whole {
+        read_attrs(at + 2 + length(node.tag))
+        if end == -1 {
+            return false
+        }
+        after := end < 0 ? lim : end
+        whole := end >= 0
+    }
+    if at > pos {
+        alloc t := raw == R_CHARS ? decode_into(empty(), src, pos, at, false) : src[pos:at]
+        t := skip_line and t[0] == 10 ? t[1:] : t
+        if length(t) > 0 {
+            put_text(0 in t ? without_nul(t, true) : t)
+        }
+    }
+    pos := after
+    skip_line := false
+    raw := 0
+    pop()
+    if node.tag == "script" and whole {
+        script_ends(node)
+    }
+    return true
+}
+
+# A script of a page is to run where it ends. (Nothing in a <template> is.)
+proc script_ends(node) {
+    if pausing and length(templates) == 0 {
+        script := node
+    }
+    return true
+}
+
+# What begins with "<" at `pos`.
+proc read_markup() {
+    alloc b := src
+    alloc i := pos + 1
+    if i >= lim {
+        if cut_off() == -1 {
+            return false
+        }
+        pos := lim
+        chars(to_bytes([60]))
+        return true
+    }
+    alloc c := b[i]
+    if is_letter(c) {
+        alloc tag := read_name(i)
+        alloc attrs := read_attrs(end)
+        if end == -1 {
+            return false
+        }
+        flush()
+        if end == -2 {
+            pos := lim
+            return true
+        }
+        pos := end
+        skip_line := false
+        start_tag(tag, attrs, selfc)
+        return true
+    }
+    if c == 47 {
+        if i + 1 >= lim {
+            if cut_off() == -1 {
+                return false
+            }
+            pos := lim
+            chars(to_bytes([60, 47]))
+            return true
+        }
+        c := b[i + 1]
+        if is_letter(c) {
+            alloc tag2 := read_name(i + 1)
+            read_attrs(end)
+            if end == -1 {
+                return false
+            }
+            flush()
+            if end == -2 {
+                pos := lim
+                return true
+            }
+            pos := end
+            skip_line := false
+            end_tag(tag2)
+            return true
+        }
+        if c == 62 {
+            pos := i + 2                 # nothing at all
+            return true
+        }
+        return read_odd(i + 1)
+    }
+    if c == 33 {
+        return read_declaration(i + 1)
+    }
+    if c == 63 {
+        return read_instruction(i + 1)
+    }
+    pos := i
+    skip_line := false
+    chars(to_bytes([60]))
+    return true
+}
+
+# "<?", "</!" and the like: a comment as far as the next ">".
+proc read_odd(from) {
+    alloc i := from
+    loop i < lim and src[i] != 62 {
+        i += 1
+    }
+    if i == lim and cut_off() == -1 {
+        return false
+    }
+    flush()
+    pos := u.min(i + 1, lim)
+    skip_line := false
+    comment(as_text(src[from:i]))
+    return true
+}
+
+# <?name what it is told?>
+proc read_instruction(from) {
+    alloc i := from
+    loop i < lim and (is_letter(src[i]) or src[i] == 95 or i > from and (src[i] == 45 or src[i] >= 48 and src[i] <= 57)) {
+        i += 1
+    }
+    alloc name := bytes_to_string(src[from:i])
+    if i < lim and (i == from or src[i] != 62 and src[i] != 63 and not u.is_space(src[i]) or u.lower(name) in ["xml", "xml-stylesheet"]) {
+        return read_odd(from - 1)
+    }
+    alloc to := i
+    loop to < lim and src[to] != 62 {
+        to += 1
+    }
+    if to == lim {
+        if cut_off() == -1 {
+            return false
+        }
+        flush()
+        pos := lim                       # half of one is nothing
+        return true
+    }
+    pos := to + 1
+    loop i < to and u.is_space(src[i]) {
+        i += 1
+    }
+    to -= i < to and src[to - 1] == 63 ? 1 : 0
+    flush()
+    skip_line := false
+    told := name
+    comment(as_text(src[i:to]))
+    told := ""
+    return true
+}
+
+# Do these bytes stand at src[i]? In any case (they have to be small letters).
+proc stands(word, i) {
+    alloc t := string_bytes(word)
+    if i + length(t) > lim {
+        return false
+    }
+    for k in 0..length(t) {
+        alloc c := src[i + k]
+        if (c >= 65 and c <= 90 ? c + 32 : c) != t[k] {
+            return false
+        }
+    }
+    return true
+}
+
+# What begins with "<!", src[i] being what comes after.
+proc read_declaration(i) {
+    alloc b := src
+    alloc last := closed and lim == length(src)
+    if i + 7 > lim and not last {
+        return false                     # it cannot be told yet what it is
+    }
+    if i + 1 < lim and b[i] == 45 and b[i + 1] == 45 {
+        return read_comment(i + 2)
+    }
+    if stands("doctype", i) {
+        alloc at := i + 7
+        loop at < lim and b[at] != 62 {
+            at += 1
+        }
+        if at == lim and not last {
+            return false
+        }
+        flush()
+        skip_line := false
+        alloc kind := read_doctype(b, i + 7, at, at == lim)
+        pos := u.min(at + 1, lim)
+        if mode == INITIAL {
+            alloc node := {t: 10, name: kind[0], public: kind[1], system: kind[2], kids: []}
+            put_at([doc, -1], node)
+            if watched {
+                append(fresh, node)
+            }
+            alloc rules := rules_for(kind)
+            doc.quirks := rules == 2
+            doc.nearly := rules == 1
+            mode := BEFORE_HTML
+        }
+        return true
+    }
+    if is_foreign() and i + 7 <= lim and bytes_to_string(b[i:i + 7]) == "[CDATA[" {
+        alloc close := u.find_bytes(b, to_bytes([93, 93, 62]), i + 7)
+        if (close < 0 or close + 3 > lim) and not last {
+            return false
+        }
+        alloc to := close < 0 ? lim : close
+        pos := close < 0 ? lim : close + 3
+        skip_line := false
+        if holds_html(current_name()) or holds_words(current_name()) {
+            chars(without_nul(b[i + 7:to], false))
+        } else {
+            chars(b[i + 7:to])
+        }
+        return true
+    }
+    return read_odd(i)
+}
+
+proc read_comment(from) {
+    alloc b := src
+    alloc n := lim
+    alloc to := from
+    alloc after := -1
+    if from < n and b[from] == 62 {
+        after := from + 1
+    } elif from + 1 < n and b[from] == 45 and b[from + 1] == 62 {
+        after := from + 2
+    } else {
+        loop to < n {
+            if b[to] == 45 and to + 2 < n and b[to + 1] == 45 {
+                if b[to + 2] == 62 {
+                    after := to + 3
+                    break
+                }
+                if b[to + 2] == 33 and to + 3 < n and b[to + 3] == 62 {
+                    after := to + 4
+                    break
+                }
+            }
+            to += 1
+        }
+    }
+    if after < 0 {
+        if cut_off() == -1 {
+            return false
+        }
+        after := n
+        # half an end
+        if to - from >= 3 and b[to - 3] == 45 and b[to - 2] == 45 and b[to - 1] == 33 {
+            to -= 3
+        } elif to - from >= 2 and b[to - 2] == 45 and b[to - 1] == 45 {
+            to -= 2
+        } elif to - from >= 1 and b[to - 1] == 45 {
+            to -= 1
+        }
+    }
+    flush()
+    pos := after
+    skip_line := false
+    comment(as_text(b[from:to]))
+    return true
+}
+
+# What stands in <!DOCTYPE ...>, b[at:to]: [name, public name, address,
+# is there an address?, is it written badly?].
+proc read_doctype(b, at, to, cut) {
+    alloc words := []                    # each: [text, in quotation marks?]
+    alloc bad := cut
+    loop at < to {
+        alloc c := b[at]
+        if u.is_space(c) {
+            at += 1
+            continue
+        }
+        alloc from := at
+        if (c == 34 or c == 39) and length(words) > 0 {
+            at += 1
+            loop at < to and b[at] != c {
+                at += 1
+            }
+            bad := bad or at == to
+            append(words, [as_text(b[from + 1:at]), true])
+            at += 1
+            continue
+        }
+        loop at < to and not u.is_space(b[at]) and (length(words) == 0 or b[at] != 34 and b[at] != 39) {
+            at += 1
+        }
+        append(words, [u.lower(as_text(b[from:at])), false])
+        if length(words) == 2 and length(words[1][0]) > 6 and (u.starts_with(words[1][0], "public") or u.starts_with(words[1][0], "system")) {
+            words[1] := ["?", false]
+        }
+    }
+    alloc n := length(words)
+    if n == 0 {
+        return ["", "", "", false, true]
+    }
+    alloc name := words[0][0]
+    if n == 1 {
+        return [name, "", "", false, bad]
+    }
+    if words[1][0] == "public" and not words[1][1] and n > 2 and words[2][1] {
+        alloc more := n > 3 and words[3][1]
+        return [name, words[2][0], more ? words[3][0] : "", more, bad or n > 3 and not more]
+    }
+    if words[1][0] == "system" and not words[1][1] and n > 2 and words[2][1] {
+        return [name, "", words[2][0], true, bad]
+    }
+    return [name, "", "", false, true]
+}
+
+# How the public names of the versions of HTML begin whose pages are laid
+# out as browsers did before there was a standard.
+alloc OLD_KINDS := [
+    "+//silmaril//dtd html pro v0r11 19970101//", "-//as//dtd html 3.0 aswedit + extensions//", "-//advasoft ltd//dtd html 3.0 aswedit + extensions//",
+    "-//ietf//dtd html 2.0 level 1//", "-//ietf//dtd html 2.0 level 2//", "-//ietf//dtd html 2.0 strict level 1//", "-//ietf//dtd html 2.0 strict level 2//",
+    "-//ietf//dtd html 2.0 strict//", "-//ietf//dtd html 2.0//", "-//ietf//dtd html 2.1e//", "-//ietf//dtd html 3.0//", "-//ietf//dtd html 3.2 final//",
+    "-//ietf//dtd html 3.2//", "-//ietf//dtd html 3//", "-//ietf//dtd html level 0//", "-//ietf//dtd html level 1//", "-//ietf//dtd html level 2//",
+    "-//ietf//dtd html level 3//", "-//ietf//dtd html strict level 0//", "-//ietf//dtd html strict level 1//", "-//ietf//dtd html strict level 2//",
+    "-//ietf//dtd html strict level 3//", "-//ietf//dtd html strict//", "-//ietf//dtd html//", "-//metrius//dtd metrius presentational//",
+    "-//microsoft//dtd internet explorer 2.0 html strict//", "-//microsoft//dtd internet explorer 2.0 html//", "-//microsoft//dtd internet explorer 2.0 tables//",
+    "-//microsoft//dtd internet explorer 3.0 html strict//", "-//microsoft//dtd internet explorer 3.0 html//", "-//microsoft//dtd internet explorer 3.0 tables//",
+    "-//netscape comm. corp.//dtd html//", "-//netscape comm. corp.//dtd strict html//", "-//o'reilly and associates//dtd html 2.0//",
+    "-//o'reilly and associates//dtd html extended 1.0//", "-//o'reilly and associates//dtd html extended relaxed 1.0//",
+    "-//sq//dtd html 2.0 hotmetal + extensions//", "-//softquad software//dtd hotmetal pro 6.0::19990601::extensions to html 4.0//",
+    "-//softquad//dtd hotmetal pro 4.0::19971010::extensions to html 4.0//", "-//spyglass//dtd html 2.0 extended//",
+    "-//sun microsystems corp.//dtd hotjava html//", "-//sun microsystems corp.//dtd hotjava strict html//", "-//w3c//dtd html 3 1995-03-24//",
+    "-//w3c//dtd html 3.2 draft//", "-//w3c//dtd html 3.2 final//", "-//w3c//dtd html 3.2//", "-//w3c//dtd html 3.2s draft//",
+    "-//w3c//dtd html 4.0 frameset//", "-//w3c//dtd html 4.0 transitional//", "-//w3c//dtd html experimental 19960712//",
+    "-//w3c//dtd html experimental 970421//", "-//w3c//dtd w3 html//", "-//w3o//dtd w3 html 3.0//", "-//webtechs//dtd mozilla html 2.0//",
+    "-//webtechs//dtd mozilla html//"
+]
+
+# By which rules a page with that doctype is laid out: 0 those of the
+# standard, 2 the older ones ("quirks"), 1 those of the standard but for
+# how high lines are ("limited quirks").
+proc rules_for(kind) {
+    alloc id := u.lower(kind[1])
+    if kind[4] or kind[0] != "html" or id in ["-//w3o//dtd w3 html strict 3.0//en//", "-/w3c/dtd html 4.0 transitional/en", "html"] {
+        return 2
+    }
+    if u.lower(kind[2]) == "http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd" {
+        return 2
+    }
+    for start in OLD_KINDS {
+        if u.starts_with(id, start) {
+            return 2
+        }
+    }
+    if u.starts_with(id, "-//w3c//dtd html 4.01 frameset//") or u.starts_with(id, "-//w3c//dtd html 4.01 transitional//") {
+        return kind[3] ? 1 : 2
+    }
+    return u.starts_with(id, "-//w3c//dtd xhtml 1.0 frameset//") or u.starts_with(id, "-//w3c//dtd xhtml 1.0 transitional//") ? 1 : 0
+}
+
+# --- from outside ---------------------------------------------------------------------------
+
+# Line ends as "\n", however they are written.
+proc with_lines(bytes) {
+    if not (13 in bytes) {
+        return bytes
+    }
+    alloc out := empty()
+    alloc from := 0
+    alloc n := length(bytes)
+    loop true {
+        alloc i := from
+        loop i < n and bytes[i] != 13 {
+            i += 1
+        }
+        out += bytes[from:i]
+        if i >= n {
+            return out
+        }
+        append(out, 10)
+        from := i + 1
+        if from < n and bytes[from] == 10 {
+            from += 1
+        }
+    }
+}
+
+# Start on a page. `with_scripts`: is it for a browser that runs them?
+proc begin(bytes, with_scripts) {
+    return begin_in({t: 9, kids: [], head: false, body: false, root: false, scripts: with_scripts}, bytes, with_scripts)
+}
+
+# The same with a document that is there and empty.
+proc begin_in(document, bytes, with_scripts) {
+    src := with_lines(bytes)
+    pos := 0
+    lim := length(src)
+    closed := true
+    raw := 0
+    text := false
+    loose := false
+    skip_line := false
+    finished := false
+    script := false
+    pausing := with_scripts
+    line_no := 1
+    counted := 0
+    doc := document
+    doc.quirks := false
+    doc.nearly := false
+    root := false
+    head := false
+    stack := []
+    ups := []
+    nos := []
+    marks := []
+    mark_nos := []
+    templates := []
+    foster := false
+    framable := true
+    form := 0
+    form_node := false
+    context := false
+    scripts := with_scripts
+    mode := INITIAL
+    watched := false
+    fresh := []
+    grown := []
+    return doc
+}
+
+# Keep a script for whoever asks waiting().
+proc hold(node) {
+    script := node
+    return true
+}
+
+# The script that was read last, once.
+proc waiting() {
+    alloc node := script
+    script := false
+    return node
+}
+
+# Read on: to the end of the next script, which is returned; or as far as
+# there is text, and then it is false.
+proc go_on() {
+    script := false
+    loop script == false and not finished {
+        if raw > 0 {
+            if not read_raw() {
+                break
+            }
+            continue
+        }
+        if pos >= lim {
+            if not closed or lim < length(src) {
+                break
+            }
+            flush()
+            end_all()
+            break
+        }
+        alloc b := src
+        if b[pos] == 60 {
+            if not read_markup() {
+                break
+            }
+            continue
+        }
+        # text, up to the next "<"
+        alloc from := pos
+        alloc i := pos
+        alloc n := lim
+        alloc amp := -1
+        alloc zero := false
+        loop i < n {
+            alloc c := b[i]
+            if c == 60 {
+                break
+            }
+            if c == 38 {
+                amp := i
+            } elif c == 0 {
+                zero := true
+            }
+            i += 1
+        }
+        if amp >= 0 and i == n and (not closed or n < length(b)) and is_cut_off(b, amp, n) {
+            if amp == from {
+                break
+            }
+            i := amp
+        }
+        pos := i
+        alloc t := amp >= 0 ? decode_into(empty(), b, from, i, false) : b[from:i]
+        if skip_line {
+            skip_line := false
+            t := t[0] == 10 ? t[1:] : t
+        }
+        if mode == IN_BODY and not zero and not framable and text != false {
+            text += t
+        } else {
+            chars(t)
+        }
+    }
+    flush()
+    return script
+}
+
+# Is there nothing left to read?
+proc is_done() { return finished }
+
+# document.write(): put this where the parser stands. It is read by
+# go_on(), but not beyond what was written.
+proc write(bytes) {
+    bytes := with_lines(bytes)
+    for c in bytes {
+        line_no -= c == 10 ? 1 : 0       # these are no lines of the page
+    }
+    src := [*src[:lim], *bytes, *src[lim:]]
+    lim += length(bytes)
+    return true
+}
+
+# How much text there is after the place that is read to at most. It
+# stays the same when more is put in front of that.
+proc rest() { return length(src) - lim }
+
+# From now on read to that place only; to where the parser stands with
+# `rest_now()`, to the end with 0.
+proc read_to(rest) {
+    lim := length(src) - rest
+    return true
+}
+
+proc rest_now() { return length(src) - pos }
+
+# document.open() and close(): is there more to come at the end?
+proc keep_open(yes) {
+    closed := not yes
+    return true
+}
+
+# Tell from now on what is new. `ups_of(node)` is asked for the parent of a
+# node after scripts have run, which move nodes about.
+proc watch() {
+    watched := true
+    return true
+}
+
+# The nodes that were made since the last time, and those that got new
+# children or lost some.
+proc news() {
+    alloc out := [fresh, grown]
+    fresh := []
+    grown := []
+    for node in out[1] {
+        dict_delete(node, "grew")
+    }
+    return out
+}
+
+# Scripts have run: `up_of` says which parent a node has now.
+proc look_again(up_of) {
+    for i in 0..length(stack) {
+        ups[i] := up_of(stack[i])
+    }
+    return true
+}
+
+# The nodes that `piece` makes inside of an element `tag` with the
+# namespace `ns` and these attributes: what setting innerHTML means.
+# The page that is being read waits meanwhile. `rules` are
+# {quirks, form, scripts}: is the page laid out by the old rules, does the
+# element stand in a form, does the browser run scripts?
+proc parse_piece(piece, tag, ns, attrs, rules) {
+    if ns == "" and (tag in ["title", "textarea", "style", "xmp", "iframe", "noembed", "noframes", "script", "plaintext"] or tag == "noscript" and rules.scripts) {
+        alloc b := with_lines(string_bytes(piece))
+        if tag == "title" or tag == "textarea" {
+            b := decode_into(empty(), b, 0, length(b), false)
+        }
+        return length(b) == 0 ? [] : [{t: 3, text: as_text(b)}]
+    }
+    alloc before := aside()
+    begin(string_bytes(piece), rules.scripts)
+    pausing := false
+    doc.quirks := rules.quirks
+    context := [tag, ns, attrs]
+    root := element("html", {})
+    push(root, doc)
+    if tag == "template" and ns == "" {
+        append(templates, IN_TEMPLATE)
+    }
+    form := rules.form ? -1 : 0
+    reset_mode()
+    go_on()
+    alloc kids := root.kids
+    back(before)
+    return kids
+}
+
+# Put away what is being worked on, for something else in between.
+proc aside() {
+    return [src, pos, lim, closed, raw, text, loose, skip_line, finished, script, pausing, line_no, counted, doc, root, head, stack, ups, nos, marks, mark_nos,
+        templates, foster, framable, form, form_node, context, scripts, mode, watched, fresh, grown]
+}
+
+proc back(before) {
+    [src, pos, lim, closed, raw, text, loose, skip_line, finished, script, pausing, line_no, counted, doc, root, head, stack, ups, nos, marks, mark_nos,
+        templates, foster, framable, form, form_node, context, scripts, mode, watched, fresh, grown] := before
+    return true
+}
+
+# Let go of what was being worked on.
+proc leave() {
+    begin(empty(), false)
+    finished := true
+    return true
+}
