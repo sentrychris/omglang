@@ -25,7 +25,8 @@ alloc TK_ERROR          := 96              # why it ended, once
 alloc TK_DETACHED       := 104             # 1: no task holds it any more
 alloc TK_PARENT         := 112             # the listening socket it came from
 alloc TK_BACKLOG        := 120             # listening: how many may wait
-alloc TK_STALLED        := 128             # 1: the card had no room for something of it
+alloc TK_STALLED        := 128             # 1: the card had no room for something of it, 2: it
+                                           # was too long for the way
 alloc TK_DUE            := 136             # when to look at its timers, 0: it has none on
 
 # Sending. The buffer starts at SND_UNA; TX_LEN bytes are in it, sent or not.
@@ -217,6 +218,8 @@ alloc TK_BBR            := 2248            # what BBR knows (tcp_bbr.omg), 0: an
 alloc SK_PACED          := 2256            # among those that wait for less than a tick
 alloc TK_PACE_LEFT      := 2272            # so many bytes may still go before PACE_NEXT
 alloc TK_PACE_HELD      := 2280            # 1: it had to wait for that
+alloc TK_MSS_MOST       := 2288            # the longest segment that both sides want, with stamps
+alloc TK_WAYS           := 2296            # ways_turn when TK_MSS was chosen
 
 alloc TCP_SACKS         := 4
 
@@ -246,6 +249,7 @@ alloc TF_URG            := 32
 alloc TCP_HDR           := 20
 alloc TCP_RX_SCALE      := 7
 alloc TCP_MSS           := 1460
+alloc TCP_LEAST         := 48              # shorter ones are never sent, as on Linux
 alloc TCP_MSS_DEFAULT   := 536             # when the other side says nothing
 alloc TCP_PIECE_MOST    := 32768           # inside this machine longer ones gain nothing
 alloc TCP_RTO_FIRST     := 100             # ticks of 10 ms
@@ -438,10 +442,11 @@ proc tcp_is_late(sk) {
 }
 
 # The connection a packet belongs to.
-proc tcp_find(laddr, lport, raddr, rport) {
+proc tcp_find(laddr, lport, raddr, rport, card) {
     alloc sk := __peek64(sk_way(laddr, lport, raddr, rport))
     loop sk != 0 {
-        if tk(sk, SK_LPORT) == lport and tk(sk, SK_RPORT) == rport {
+        alloc its := tk(sk, SK_CARD)
+        if tk(sk, SK_LPORT) == lport and tk(sk, SK_RPORT) == rport and (its == 0 or card == 0 or its == card) {
             if addr_same(sk + SK_RADDR, raddr) and addr_same(sk + SK_LADDR, laddr) {
                 return sk
             }
@@ -479,20 +484,9 @@ proc tcp_find_listener(laddr, port, raddr, rport) {
 
 # === Sending Packets ========================================================
 
-# How long a segment from this address can be for us, with its header.
-proc tcp_most(addr) {
-    if addr_is_ours(addr) != 0 {
-        return addr_is_v4(addr) ? IP_MOST - IP_HDR : LO_ROOM
-    }
-    if addr_is_v4(addr) {
-        return IP_MTU - IP_HDR
-    }
-    return ip6_mtu - IP6_HDR
-}
-
 # The longest segment that we want from the other side, without its header.
 proc tcp_want(sk, addr) {
-    alloc most := tcp_most(addr) - TCP_HDR
+    alloc most := sk_line_room(sk, addr) - TCP_HDR
     return tk(sk, TK_MOST) != 0 ? min2(most, tk(sk, TK_MOST)) : most
 }
 
@@ -585,9 +579,10 @@ proc tcp_segment(sk, seq, len, flags) {
         __poke16(p + 16, net_sum_end(net_sum(sum, p, total)))
     }
     alloc r := sk_send(sk, IP_TCP, sk + SK_LADDR, sk + SK_RADDR, total)
-    if r == NET_ENOBUFS {
-        # The queue is full. tcp_tick tries again very soon.
-        tk_set(sk, TK_STALLED, 1)
+    if r == NET_ENOBUFS or (r == NET_EMSGSIZE and len > 0) {
+        # The queue is full. tcp_tick tries again very soon. Or the way is another one now,
+        # and takes less.
+        tk_set(sk, TK_STALLED, r == NET_ENOBUFS ? 1 : 2)
         tcp_look_at(sk, pit_ticks + 1)
         if tk(sk, TK_STATE) >= TS_ESTABLISHED {
             tk_set(sk, TK_ACK_NOW, 1)
@@ -636,7 +631,10 @@ proc tcp_say(seq, ack, flags, window, options) {
     __poke16(p + 16, net_sum_end(net_sum(sum, p, len)))
     tally(AT_TCP + TcpCount.out_segs)
     if (flags & TF_RST) != 0 { tally(AT_TCP + TcpCount.out_rsts) }
-    return ip_send(IP_TCP, sg_dst, sg_src, len)
+    if addr6_needs_card(sg_src) { net_only := in_card() }
+    alloc r := ip_send(IP_TCP, sg_dst, sg_src, len)
+    net_only := 0
+    return r
 }
 
 # Tell the other side that the connection is gone.
@@ -690,7 +688,8 @@ proc tcp_send_new(sk, n, push, last) {
         flags := flags | TF_FIN
     }
     alloc fresh := seq_diff(nxt, tk(sk, TK_SND_MAX)) >= 0
-    if tcp_segment(sk, nxt, n, flags) == NET_ENOBUFS {
+    alloc r := tcp_segment(sk, nxt, n, flags)
+    if r == NET_ENOBUFS or r == NET_EMSGSIZE {
         return 0
     }
     if n > 0 {
@@ -751,6 +750,11 @@ proc tcp_push(sk) {
 # Send what is due.
 proc tcp_output(sk) {
     alloc st := tk(sk, TK_STATE)
+    if tk(sk, TK_WAYS) != ways_turn and st >= TS_ESTABLISHED {
+        # The way may take more now, or less.
+        tk_set(sk, TK_WAYS, ways_turn)
+        tk_set(sk, TK_MSS, tcp_fits(sk))
+    }
     if tcp_can_send(st) != 0 {
         alloc more := tcp_send_lost(sk)
         alloc pipe := 0
@@ -1040,8 +1044,13 @@ proc tcp_tick() {
 # One of its timers may be due.
 proc tcp_on_clock(sk, now) {
     if tk(sk, TK_STALLED) != 0 {
+        alloc long := tk(sk, TK_STALLED) == 2 and tk(sk, TK_STATE) >= TS_ESTABLISHED
         tk_set(sk, TK_STALLED, 0)
-        tcp_output(sk)
+        if long and tk(sk, TK_SND_NXT) != tk(sk, TK_SND_UNA) {
+            tcp_cut_again(sk, tcp_fits(sk))
+        } else {
+            tcp_output(sk)
+        }
     }
     if tk(sk, TK_END_AT) != 0 and now >= tk(sk, TK_END_AT) {
         if tk(sk, TK_STATE) == TS_TIME_WAIT { tally(AT_TCP + TcpCount.time_waits) }
@@ -1472,19 +1481,26 @@ proc tcp_read_stamp(p) {
     return 0
 }
 
+# How much data fits into a segment on the way that it takes now.
+proc tcp_fits(sk) {
+    alloc size := min2(tk(sk, TK_MSS_MOST), sk_room(sk, sk + SK_RADDR) - TCP_HDR)
+    return max2(size - (tcp_head(sk) - TCP_HDR), TCP_LEAST)
+}
+
 # What the SYN of the other side says about it.
 proc tcp_take_syn(sk) {
     tk_set(sk, TK_RCV_NXT, seq_add(sg_seq, 1))
     tk_set(sk, TK_RCV_ADV, seq_add(sg_seq, 1))
     tk_set(sk, TK_RCV_TOLD, seq_add(sg_seq, 1))
-    tk_set(sk, TK_MSS, min2(min2(sg_mss, TCP_PIECE_MOST), ip_room(sk + SK_RADDR) - TCP_HDR))
-    if tk(sk, TK_MOST) != 0 { tk_set(sk, TK_MSS, min2(tk(sk, TK_MSS), tk(sk, TK_MOST))) }
+    tk_set(sk, TK_MSS_MOST, min2(sg_mss, TCP_PIECE_MOST))
+    if tk(sk, TK_MOST) != 0 { tk_set(sk, TK_MSS_MOST, min2(tk(sk, TK_MSS_MOST), tk(sk, TK_MOST))) }
     tk_set(sk, TK_STAMPS, sg_stamped and setting(Setting.stamps) != 0)
     if tk(sk, TK_STAMPS) != 0 {
         tk_set(sk, TK_STAMP, sg_stamp)
         tk_set(sk, TK_STAMP_AT, pit_ticks)
-        tk_set(sk, TK_MSS, tk(sk, TK_MSS) - STAMP_LEN)
     }
+    tk_set(sk, TK_WAYS, ways_turn)
+    tk_set(sk, TK_MSS, tcp_fits(sk))
     if sg_scale >= 0 and setting(Setting.scale) {
         tk_set(sk, TK_SND_SCALE, sg_scale)
         tk_set(sk, TK_RCV_SCALE, TCP_RX_SCALE)
@@ -1620,6 +1636,7 @@ proc tcp_child(parent) {
     tk_set(sk, TK_PARENT, parent)
     __memcpy(sk + SK_SAID, parent + SK_SAID, SK_SAID_END - SK_SAID)
     tk_set(sk, SK_SAID + SD_PRIORITY, 0)
+    if addr6_needs_card(sg_src) { tk_set(sk, SK_CARD, in_card()) }
     __memcpy(sk + TK_KEEP_IDLE, parent + TK_KEEP_IDLE, 24)
     tk_set(sk, SK_OPTIONS, tk(sk, SK_OPTIONS) & (-1 ^ SKO_OUR_PORT))
     tk_set(sk, TK_TX_MOST, tk(parent, TK_TX_MOST))
@@ -1698,8 +1715,7 @@ proc tcp_input(src, dst, p, len) {
     sg_len := len - hlen
     tcp_read_options(p + TCP_HDR, p + hlen)
 
-    alloc sk := tcp_find(dst, sg_dport, src, sg_sport)
-    if sk != 0 and sk_at_card(sk) == 0 { sk := 0 }
+    alloc sk := tcp_find(dst, sg_dport, src, sg_sport, in_card())
     if sk != 0 {
         if tcp_from_far(sk) {
             return tally(AT_TCP + TcpCount.min_ttl_drop)
@@ -1757,7 +1773,7 @@ proc tcp_from_far(sk) {
 # bytes of its header, at p, are sure to be there. That matters while a connection
 # is being opened; later it may be a passing fault, or forged (RFC 5927).
 proc tcp_unreachable(src, dst, p, err) {
-    alloc sk := tcp_find(src, get_be16(p), dst, get_be16(p + 2))
+    alloc sk := tcp_find(src, get_be16(p), dst, get_be16(p + 2), in_card())
     if sk != 0 {
         if tk(sk, TK_STATE) == TS_SYN_SENT and get_be32(p + 4) == tk(sk, TK_ISS) {
             tcp_end(sk, err)
@@ -1779,6 +1795,11 @@ proc tcp_too_big(sk, room) {
     if size >= tk(sk, TK_MSS) {
         return 0
     }
+    return tcp_cut_again(sk, size)
+}
+
+# What is on its way was too long, so it all goes once more, in segments of this size.
+proc tcp_cut_again(sk, size) {
     tcp_slow_down(sk, TM_SLOW)
     tk_set(sk, TK_MSS, size)
     tk_set(sk, TK_CWND, 2 * tk(sk, TK_MSS))
@@ -2108,6 +2129,7 @@ proc stream_connect(sk, addr, port, ticks) {
         return NET_ENETUNREACH
     }
     net_acquire()
+    sk_ask(sk, tk(sk, SK_CARD))
     alloc r := 0
     alloc st := tk(sk, TK_STATE)
     if st == TS_CLOSED and tk(sk, TK_CALLED) != 0 {
@@ -2121,11 +2143,12 @@ proc stream_connect(sk, addr, port, ticks) {
         if addr_is_none(here) == 0 { r := ip_cannot(here, addr) }
         if r == 0 { r := sk_no_way(sk, addr, tk(sk, SK_CARD), 0) }
         if r == NET_ENETUNREACH { tally(ip_at(addr) + IpCount.out_no_routes) }
+        sk_ask_end()
         if r == 0 { r := fw_out(IP_TCP, addr, port) }
         if r == 0 {
             alloc chosen := tk(sk, SK_LPORT) != 0
-            alloc from := chosen ? tk(sk, SK_LPORT) : sk_free_way(tk(sk, SK_PORTS), here, addr, port)
-            alloc old := tcp_find(here, from, addr, port)
+            alloc from := chosen ? tk(sk, SK_LPORT) : sk_free_way(tk(sk, SK_PORTS), here, addr, port, tk(sk, SK_CARD))
+            alloc old := tcp_find(here, from, addr, port, tk(sk, SK_CARD))
             if from == 0 or (old != 0 and tcp_may_follow(old, chosen) == 0) { r := NET_EADDRNOTAVAIL }
             if r == 0 {
                 if chosen == 0 { sk_be_guest(sk, from) }
@@ -2144,6 +2167,7 @@ proc stream_connect(sk, addr, port, ticks) {
     } elif st != TS_SYN_SENT and st != TS_SYN_RCVD {
         r := NET_EISCONN
     }
+    sk_ask_end()
     net_release()
     loop r == 0 {
         alloc seen := net_news(sk)

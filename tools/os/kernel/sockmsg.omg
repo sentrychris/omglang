@@ -352,6 +352,7 @@ proc send_datagram(p, d, at, n, list, uaddr, addr_len, uctl, ctl_len, msg_flags)
     alloc raw := __peek64(sk + SK_KIND) == SK_RAW
     alloc port := raw ? 0 : __peek64(sk + SK_RPORT)
     alloc held := __peek64(sk + SK_HELD) != 0 and raw == 0
+    alloc scope := 0
     if uaddr != 0 and held == 0 {
         alloc r := sock_addr_get(p, d, uaddr, addr_len, raw == 0)
         if r < 0 {
@@ -359,6 +360,7 @@ proc send_datagram(p, d, at, n, list, uaddr, addr_len, uctl, ctl_len, msg_flags)
         }
         addr := buf + SOCK_ADDR
         port := __peek64(addr + 16)
+        scope := __peek64(addr + 24)
         sock_addr_self(p, d, addr)
         if sk_hears(__peek64(sk + SK_SPEAKS), addr) == 0 {
             return 0 - ENETUNREACH
@@ -368,9 +370,9 @@ proc send_datagram(p, d, at, n, list, uaddr, addr_len, uctl, ctl_len, msg_flags)
         return 0 - EDESTADDRREQ
     }
     alloc once := 0
-    if ctl_len > 0 or near {
+    if ctl_len > 0 or near or scope != 0 {
         once := buf + ONCE_AT
-        alloc r := once_get(p, d, once, uctl, ctl_len)
+        alloc r := once_get(p, d, once, uctl, ctl_len, scope, addr_is_v4(addr))
         if r < 0 {
             return r
         }
@@ -402,13 +404,15 @@ proc send_datagram(p, d, at, n, list, uaddr, addr_len, uctl, ctl_len, msg_flags)
 }
 
 # The control messages that say how to send one datagram: from which of our addresses,
-# and with what in its header. See ONCE_* in ip.omg.
-proc once_get(p, d, once, uctl, ctl_len) {
+# and with what in its header. See ONCE_* in ip.omg. `scope` is the card that came with the
+# address, 0: none, and `four` says that the address is one of IPv4.
+proc once_get(p, d, once, uctl, ctl_len, scope, four) {
     alloc one := __peek64(p + P_BUF) + CTL_ONE
     alloc six := sock_is_six(d)
     addr_copy(once + ONCE_FROM, __peek64(d + FD_FILE) + SK_LADDR)
     __poke64(once + ONCE_HOPS, 0)
-    __poke64(once + ONCE_CARD, 0)
+    __poke64(once + ONCE_CARD, scope)
+    alloc bound := scope != 0 ? scope : __peek64(__peek64(d + FD_FILE) + SK_CARD)
     __poke64(once + ONCE_SPLIT, __peek64(__peek64(d + FD_FILE) + SK_SPLIT))
     __poke64(once + ONCE_TOS, __peek64(__peek64(d + FD_FILE) + SK_TOS))
     alloc said := 0                         # 1: it names an address
@@ -438,6 +442,9 @@ proc once_get(p, d, once, uctl, ctl_len) {
                 said := 1
             }
             card := to_int(__peek32(one + 32))
+            if card != 0 and bound != 0 and card != bound and four == 0 {
+                return 0 - EINVAL           # it cannot go both ways
+            }
         } elif level == 0 and type == 2 and len == 4 and v > 0 and v < 256 {    # IP_TTL
             __poke64(once + ONCE_HOPS, v + 1)
         } elif level == IPPROTO_IPV6 and type == 52 and len == 4 and six and v >= -1 and v < 256 {
@@ -460,13 +467,17 @@ proc once_get(p, d, once, uctl, ctl_len) {
         } elif level == SOL_SOCKET and type != SCM_RIGHTS and type != SCM_CREDENTIALS {
             return 0 - EINVAL               # those two only mean something to local sockets
         }
-        if card < 0 or card > NET_IFACE {
+        if card < 0 or (card != 0 and iface_is(card) == 0) {
             return 0 - ENODEV
         }
         if card != 0 { __poke64(once + ONCE_CARD, card) }
         at += (len + 23) & (-8)
     }
-    if said and addr_is_ours(once + ONCE_FROM) == 0 {
+    if __peek64(once + ONCE_CARD) != 0 { bound := __peek64(once + ONCE_CARD) }
+    if said and ip6_is_link_local(once + ONCE_FROM) and bound == 0 {
+        return 0 - EINVAL
+    }
+    if said and addr_can_be(once + ONCE_FROM, bound) == 0 {
         if addr_is_v4(once + ONCE_FROM) {
             return 0 - ENETUNREACH
         }
@@ -776,7 +787,7 @@ proc datagram_give(p, d, dg, at, n, list, msg_flags, uaddr, ulen, umsg) {
     if sock_is_packet(d) {
         r := local_addr_put(p, uaddr, ulen, dg + DG_FRAME, LL_SIZE)
     } else {
-        r := sock_addr_put(p, d, uaddr, ulen, dg + DG_ADDR, __peek64(dg + DG_PORT))
+        r := sock_addr_put(p, d, uaddr, ulen, dg + DG_ADDR, __peek64(dg + DG_PORT), __peek64(dg + DG_IFACE))
     }
     if r < 0 {
         return r
@@ -863,7 +874,8 @@ proc controls_give(p, d, dg, umsg, flags) {
         put_be32(data + 4, addr_v4(dg + DG_TO))
         if addr_is_many(dg + DG_TO) {
             # What an answer would come from.
-            put_be32(data + 4, net_ip)
+            alloc a := Addr4(a4_for(__peek64(dg + DG_IFACE), addr_v4(dg + DG_ADDR)))
+            put_be32(data + 4, a == 0 ? net_ip : a.ip)
             if addr_is_ours(dg + DG_ADDR) { put_be32(data + 4, addr_v4(dg + DG_ADDR)) }
         }
         put_be32(data + 8, addr_v4(dg + DG_TO))
@@ -918,7 +930,7 @@ proc controls_give(p, d, dg, umsg, flags) {
             if says {
                 __poke16(data + 16, AF_INET6)
                 addr_copy(data + 24, dg + DG_BY)
-                if ip6_is_link_local(dg + DG_BY) { __poke32(data + 40, NET_IFACE) }
+                if ip6_is_link_local(dg + DG_BY) { __poke32(data + 40, __peek64(dg + DG_IFACE)) }
             }
             r := control_give(p, IPPROTO_IPV6, 25, 44)
         } else {

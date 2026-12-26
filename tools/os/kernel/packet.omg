@@ -118,8 +118,8 @@ proc packet_name(at, proto, card, kind, mac) {
     if card != 0 {
         __poke16(at + 8, iface_type(card))
         __poke8(at + 10, kind)
-        __poke8(at + 11, 6)
-        if mac != 0 { __memcpy(at + LL_ADDR, mac, 6) }
+        __poke8(at + 11, iface_mac_len(card))
+        if mac != 0 { __memcpy(at + LL_ADDR, mac, iface_mac_len(card)) }
     }
     return LL_SIZE
 }
@@ -146,7 +146,7 @@ proc packet_bind(p, sk, uaddr, len) {
     }
     alloc buf := __peek64(p + P_BUF)
     alloc card := to_int(__peek32(buf + 4))
-    if card < 0 or card > iface_count() {
+    if card < 0 or (card != 0 and iface_is(card) == 0) {
         return 0 - ENODEV
     }
     alloc proto := get_be16(buf + 2)
@@ -159,8 +159,8 @@ proc packet_bind(p, sk, uaddr, len) {
 proc packet_name_of(p, sk, uaddr, ulen) {
     alloc at := __peek64(p + P_BUF) + LL_AT
     alloc card := tk(sk, PK_CARD)
-    packet_name(at, tk(sk, PK_PROTO), card, 0, card == NET_IFACE ? net_mac : 0)
-    return local_addr_put(p, uaddr, ulen, at, LL_ADDR + (card != 0) * 6)
+    packet_name(at, tk(sk, PK_PROTO), card, 0, card != 0 and iface_is(card) ? iface_mac(card) : 0)
+    return local_addr_put(p, uaddr, ulen, at, LL_ADDR + (card != 0) * iface_mac_len(card))
 }
 
 # === What the Card Listens to =======================================================
@@ -190,7 +190,7 @@ proc packet_member(sk, buf, len, join) {
     alloc size := __peek16(buf + 6)
     alloc addr := size == 0 ? 0 : __peek64(buf + 8) & ((1 << (min2(size, 6) * 8)) - 1)
     if join {
-        if card < 1 or card > iface_count() {
+        if iface_is(card) == 0 {
             return 0 - ENODEV
         }
         if size > 6 or ((type == PM_IS_GROUP or type == PM_IS_ADDR) and size != 6) {
@@ -339,15 +339,18 @@ proc packet_seen(frame, len, card, kind, proto, state) {
     return 0
 }
 
-# What goes out at the network card.
-proc packet_out(frame, len) {
+# What goes out at a card.
+proc packet_out(frame, len, card) {
     alloc proto := packet_sender != 0 ? packet_says : get_be16(frame + 12)
-    return packet_seen(frame, len, NET_IFACE, FRAME_OUT, proto, 0)
+    return packet_seen(frame, len, card, FRAME_OUT, proto, 0)
 }
 
+# How many bytes of a frame are in front of the packet at this card.
+proc packet_head(card) { return iface_mac_len(card) == 0 ? 0 : ETH_HDR }
+
 proc packet_take(sk, frame, len) {
-    if (tk(sk, PK_HAS) & PKO_COOKED) != 0 {
-        frame += ETH_HDR
+    if (tk(sk, PK_HAS) & PKO_COOKED) != 0 or packet_head(bpf_card) == 0 {
+        frame += ETH_HDR                    # what is there says nothing at a card without them
         len -= ETH_HDR
     }
     alloc keep := len
@@ -399,7 +402,7 @@ proc packet_say_more(p, sk, d) {
     __poke32(data, __peek32(d + DG_STATE) | TP_THERE)
     __poke32(data + 4, __peek32(d + DG_LONG))
     __poke32(data + 8, __peek64(d + 8))
-    __poke16(data + 14, cooked ? 0 : ETH_HDR)
+    __poke16(data + 14, cooked ? 0 : packet_head(__peek64(d + DG_IFACE)))
     return control_give(p, SOL_PACKET, PACKET_AUXDATA, 20)
 }
 
@@ -429,13 +432,18 @@ proc packet_send(p, sk, at, n, list, uaddr, len) {
         named := __peek8(buf + 11) != 0
         to := named ? __peek64(buf + LL_ADDR) : 0
     }
-    if card < 1 or card > iface_count() {
+    if iface_is(card) == 0 {
         return 0 - ENXIO
     }
+    if iface_is_up(card) == 0 {
+        return 0 - ENETDOWN
+    }
+    alloc has_head := packet_head(card) != 0
+    if has_head == 0 { room := ETH_HDR }        # we make one that nobody will see
     if size + room > iface_mtu(card) + ETH_HDR {
         return NET_EMSGSIZE
     }
-    if size + room < ETH_HDR or (cooked and named == 0 and card != IFACE_LO) {
+    if size + room < ETH_HDR or (cooked and named == 0 and card != IFACE_LO and has_head) {
         return 0 - EINVAL
     }
     alloc frame := kmalloc(size + room)
@@ -444,11 +452,11 @@ proc packet_send(p, sk, at, n, list, uaddr, len) {
     }
     alloc r := pieces_copy(p, at, n, list, frame + room, size, 0)
     if r == 0 {
-        if cooked {
+        if cooked or has_head == 0 {
             __memset(frame, 0, ETH_HDR)
             __poke32(frame, to)
             __poke16(frame + 4, __lsr(to, 32))
-            if card == NET_IFACE { __memcpy(frame + 6, net_mac, 6) }
+            if card != IFACE_LO { __memcpy(frame + 6, iface_mac(card), iface_mac_len(card)) }
             put_be16(frame + 12, proto)
         } elif proto == 0 or proto == PACKET_ALL {
             proto := get_be16(frame + 12)
@@ -466,8 +474,8 @@ proc packet_go(sk, frame, len, card, proto) {
     packet_sender := sk
     packet_says := proto
     if card == IFACE_LO {
-        r := lo_put(frame + ETH_HDR, len - ETH_HDR, IFACE_LO, 1)
-    } elif net_send_frame(frame, len) == 0 {
+        r := lo_put(frame + ETH_HDR, len - ETH_HDR, IFACE_LO, 0, 1)
+    } elif iface_send(card, frame, len) == 0 {
         r := NET_ENOBUFS
     }
     packet_sender := 0
