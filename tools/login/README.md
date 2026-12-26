@@ -45,7 +45,9 @@ in: theme, size, clock, and what is printed on the keys. That is kept in
 `/etc/login`.
 
 A single person without a password does not see the login screen when
-the computer has just been switched on.
+the computer has just been switched on. On a system that was started
+[from a stick](../os/stick/README.md) for a try there is nobody yet, and
+nothing stays, so the service makes such a person, `guest`.
 
 `/run/login/up` is there as long as somebody can use the screen: when the
 login screen or a desktop has run for five seconds, until it ends. With
@@ -79,6 +81,7 @@ login screen. What is typed until then goes nowhere.
 | `DISPLAY`, `XAUTHORITY` | the window server, and the file with its secret |
 | `PULSE_SERVER` | the sound server, where there is one |
 | `OMG_LOGIN` | the socket of the login service |
+| `OMG_SESSION` | `first`, or `again` for a shell that is started again after a crash |
 
 ```sh
 passwd                      # another password for yourself
