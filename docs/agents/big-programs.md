@@ -387,6 +387,21 @@ checked in `tools/os/install/talk.omg` or below. Suite: `installer`.
   now. So what devices say is kept, and looked at when nothing runs any
   more (`follow` in `machine.omg`), or it goes round in circles.
 
+## Cameras and phones on USB: `tools/usb/`
+
+- `raw/talk.omg` (`omg-usb-talk`, raw mode) is between a device in
+  `/dev/bus/usb` and two pipes. `lib/link.omg` has the other end of them,
+  `lib/devices.omg` which devices there are, `lib/ptp.omg` the language of
+  cameras (PTP) and phones (MTP), `lib/media.omg` their files by path.
+- Nothing in `lib/` waits: `wants()` says for what, `turn(r, w)` goes on.
+- After an error in the middle of something, nobody knows what the device has
+  done. So whatever was in memory about the folders in question is marked
+  doubtful and asked for again. Whoever adds a request has to do the same.
+- Checking a change: `tests/run.sh usb` (devices that do not exist, in all the
+  ways in which real ones are odd, and random programs), and the part `phones`
+  of `tests/os-boot.sh`. Docs: its [`README.md`](../../tools/usb/README.md),
+  [`tests/usb/README.md`](../../tests/usb/README.md).
+
 ## Game Boy, Game Boy Color & Game Boy Advance emulator: `tools/gb/`
 
 `omggb.omg` (unified CLI + 59.73 FPS GUI/audio/TCP Game Link frontend),

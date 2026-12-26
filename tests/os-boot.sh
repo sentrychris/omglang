@@ -185,6 +185,7 @@ osb_type() {
             '+') key=shift-equal ;;
             '*') key=shift-8 ;;
             '&') key=shift-7 ;;
+            ':') key=shift-semicolon ;;
             *) echo "osb_type: no key for '$ch'" >&2; return 1 ;;
         esac
         osb_monitor "sendkey $key 20"
@@ -3568,6 +3569,55 @@ assert_eq "the same with USB 3" \
 assert_eq "nothing else went wrong" "" "$(grep 'PANIC\|BUG' "$OSB_LOG")"
 }
 
+# Cameras and phones that do not exist, through the kernel: tests/usb.sh has the same without it.
+osb_part_phones() {
+section "OMG-OS: files of cameras and phones"
+if ! "$OSB_QEMU" -device help 2>/dev/null | grep -q '"usb-redir"'; then
+    if [ -n "${OMG_OS_REQUIRE_QEMU:-}" ]; then
+        fail "QEMU has usb-redir" "OMG_OS_REQUIRE_QEMU is set and this QEMU cannot do that"
+    else
+        echo "  (skipped: this QEMU has no usb-redir)"
+    fi
+    return
+fi
+"$OMG_NATIVE" --build tests/fixtures/os/usb_thing.omg "$OSB_W/usb_phone" >/dev/null 2>&1
+"$OMG_NATIVE" --build tests/usb/files_test.omg "$OSB_W/files_test" >/dev/null 2>&1
+"$OMG_NATIVE" --build --raw tools/usb/raw/talk.omg "$OSB_W/omg-usb-talk" >/dev/null 2>&1
+osb_build=$("$OSB_W/build_os" --size 64 --add "$OSB_W/files_test=bin/files_test" --add "$OSB_W/omg-usb-talk=bin/omg-usb-talk" "$OSB_W/phones-os" 2>&1)
+assert_contains "the disk with the programs for cameras and phones builds" "12 files" "$osb_build"
+osb_start phones "$OSB_W/phones-os.img" -snapshot -M q35 -smp 4 -device qemu-xhci,id=usb \
+    -fw_cfg "name=opt/omgos/cmdline,string=console=serial" \
+    -chardev "socket,id=phone,path=$OSB_W/phone.sock,server=on,wait=off" -device usb-redir,chardev=phone,bus=usb.0
+osb_wait '^\[OMG-OS\] Desktop ready'
+local n=1 kind pid
+# Each is plugged in when the one before it is out, and gets the next number.
+for kind in camera:apart:stalls phone:old; do
+    n=$((n + 1))
+    timeout $((OSB_TIMEOUT * 4)) "$OSB_W/usb_phone" "$OSB_W/phone.sock" "$kind" > "$OSB_W/phone-$n.txt" 2>&1 &
+    pid=$!
+    osb_wait '^\[OMG-OS\] USB .* port .*not used' "$((n - 1))"
+    osb_type "files_test which"
+    osb_wait '^\[TERM\] .*: OMG ' "$((n - 1))"
+    osb_type "files_test $kind /dev/bus/usb/001/00$n /bin/omg-usb-talk"
+    osb_wait '^\[TERM\] \(all is as it should be\|[0-9]* mistakes\)' "$((n - 1))"
+    [ "$kind" = phone:old ] && {
+        osb_type "files_test random 5 150 phone:old /dev/bus/usb/001/00$n /bin/omg-usb-talk"
+        osb_wait '^\[TERM\] \(all is as it should be\|[0-9]* mistakes\)' 3
+        osb_type "files_test left /dev/bus/usb/001/00$n /bin/omg-usb-talk"
+        osb_wait '^\[TERM\] \(all is as it should be\|[0-9]* mistakes\)' 4
+    }
+    kill "$pid" 2>/dev/null
+    wait "$pid" 2>/dev/null
+done
+osb_stop
+assert_eq "which of them is what, also when only a name says it" "camera: OMG Camera, phone: OMG Phone" \
+    "$(tr -d '\r' < "$OSB_LOG" | sed -n 's/^\[TERM\] \(.*: OMG .*\)/\1/p' | paste -s -d , | sed 's/,/, /')"
+assert_eq "every question to a camera and to a phone, three programs at once, and one that is cut off" \
+    "$(yes 'all is as it should be' | head -4)" \
+    "$(tr -d '\r' < "$OSB_LOG" | sed -n 's/^\[TERM\] //p' | grep 'WRONG\|^all is\|mistakes$\|rror')"
+assert_eq "nothing else went wrong" "" "$(grep 'PANIC\|BUG' "$OSB_LOG")"
+}
+
 # === Encrypted disks ========================================================
 # osb_password <count> <password>: type it when the computer asks for the <count>th time.
 osb_password() {
@@ -3915,7 +3965,7 @@ osb_stop
 }
 
 osb_part() { "osb_part_$1"; }
-side_by_side osb_part main programs spawn storm maps threads calls clock screen first terminal files machines sata nvme virtio vscsi usb sticks liar fat large foreign gpt install choose update beside crypt cryptupdate power acpi rest network cores uefi sound usbsound usbfiles panic broken
+side_by_side osb_part main programs spawn storm maps threads calls clock screen first terminal files machines sata nvme virtio vscsi usb sticks liar fat large foreign gpt install choose update beside crypt cryptupdate power acpi rest network cores uefi sound usbsound usbfiles phones panic broken
 
 trap - PIPE
 fi
