@@ -1,0 +1,1599 @@
+# USB devices for programs (tools/os/kernel/usb_files.omg and usb_calls.omg) as a Linux
+# program: programs, the USB task and a controller that this file imitates take turns
+# wherever interrupts are on.
+#
+#   usb_files ROUNDS SEED
+#
+# In each round a device is plugged in, up to three programs use it at once, with the same
+# open files too, and in the end it is pulled out, or earlier. The controller reads what is
+# in the rings of the kernel as a real one does: it stops in the middle of transfers, meets
+# errors, and tells later what happened. In some rounds the device describes itself with
+# damage, there is no memory now and then, or the controller forgets transfers when it is
+# stopped, as QEMU's does.
+#
+# What is checked: that all bytes arrive in their order and none is lost or comes twice,
+# that each transfer comes back once and with the right answer, that nobody waits for ever,
+# and that all memory is given back and not used after that.
+
+alloc Task := __layout({
+    stack: 8, state: 8, chan: 8, until: 8, irqs: 8, room: 8, entry: 8
+})
+alloc FREE             := 0
+alloc READY            := 1
+alloc WAITING          := 2
+alloc TASKS            := 5               # the test itself, the USB task, and programs
+alloc STACK            := 1 << 16
+alloc FOREVER          := -1
+
+# An endpoint as the controller has it. Its state is in the device's context.
+alloc End := __layout({
+    bell: 8, at: 8, cycle: 8, packet: 8,
+    done: 8,                                # bytes of the present record,
+    sent: 8,                                # and of all that belongs together
+    whole: 8, chain: 8,
+    quiet: 8,                               # it says nothing for so many turns
+    pos: 8,                                 # bytes so far since the device was plugged in,
+    log: 8,                                 # and what they were, if they are for the device
+    seen: 8,                                # so many of them programs know about
+    unsure: 8                               # some went to nobody
+})
+alloc LOG_MOST         := 1 << 22
+
+alloc Event := __layout({ trb: 8, cc: 8, left: 8, number: 8 })
+alloc EVENTS           := 512
+
+# An open file of the programs, and what they have asked for with it.
+alloc Open := __layout({ refs: 8, d: [8, 4], closing: 8 })
+alloc OPENS            := 4
+
+alloc Wish := __layout({
+    state: 8, open: 8, number: 8, start: 8, len: 8, inward: 8, flags: 8, answer: 8,
+    nowhere: 8                              # its data is to go where nothing is
+})
+alloc WISHES           := 48
+alloc NOT_ASKED        := 0
+alloc ASKING           := 1               # the call has not come back yet
+alloc ASKED            := 2
+alloc CAME_FIRST       := 3               # somebody has taken it before that
+alloc WISH_MOST        := 1 << 18         # room for the data of each
+
+alloc P_AS             := 0
+alloc P_BUF            := 8
+alloc P_KILL           := 16
+alloc P_SIGNAL         := 24
+alloc P_LEAD           := 32
+alloc P_START          := 40
+alloc P_UID            := 48
+alloc P_EUID           := 56
+alloc P_SIZE           := 64
+
+alloc tasks            := 0
+alloc turning          := 0               # code that changes from one stack to another
+alloc now              := 0               # ns
+alloc me               := 0               # which task runs
+alloc living           := 0               # programs
+alloc busy_with_news   := 0
+
+alloc ends             := 0
+alloc events           := 0
+alloc events_first     := 0
+alloc events_n         := 0
+alloc slot_there       := 0               # the controller knows the device
+alloc plugged          := 0
+alloc noticed          := 0               # the USB task is to look at the port
+alloc rough            := 0               # there are errors
+alloc forgetful        := 0
+alloc damaged          := 0
+alloc asked            := 0               # the present control transfer
+alloc answer_at        := 0
+alloc answer_len       := 0
+alloc hc_page          := 0
+alloc programs         := 0
+alloc opens            := 0
+alloc wishes           := 0
+alloc user             := 0               # what programs can write to
+alloc USER_SIZE        := 1 << 25
+alloc bytes            := 0               # what goes to and fro is taken from here
+alloc BYTES            := 1 << 22
+alloc said             := 0               # what the device says about itself
+alloc said_configs     := 0
+alloc said_less        := 0               # so much of the first configuration is not sent
+alloc said_phone       := 0               # 1: no printer or camera is in it, 2: but a phone is
+alloc another          := 0               # after a reset the device was another one
+
+alloc transfers        := 0
+alloc moved_bytes      := 0
+alloc called_off       := 0
+alloc failed           := 0
+
+# === Tasks ==================================================================
+
+proc task(n) { return Task(tasks + n * __sizeof(Task)) }
+
+# Go on as task `to`, until somebody comes back here.
+proc turn_to(to) {
+    alloc from := Task(task(me))
+    from.irqs := irqs_off
+    me := to
+    irqs_off := Task(task(to)).irqs
+    return __icall2(turning, from + Task.stack, task(to) + Task.stack)
+}
+
+proc begin_turning() {
+    turning := room(PAGE_SIZE, 7)
+    # mov rax, [rsp+16]; mov rcx, [rsp+8]; push rbp, rbx, r12 to r15; mov [rax], rsp;
+    # mov rsp, [rcx]; pop them; ret
+    __poke64(turning, 0x4C8B_4810_2444_8B48)
+    __poke64(turning + 8, 0x5541_5441_5355_0824)
+    __poke64(turning + 16, 0x4820_8948_5741_5641)
+    __poke64(turning + 24, 0x5D41_5E41_5F41_218B)
+    return __poke64(turning + 32, 0xC3_5D5B_5C41)
+}
+
+proc task_new(n, entry) {
+    alloc t := Task(task(n))
+    alloc top := t.room + STACK - 64
+    __memset(top - 48, 0, 48)
+    __poke64(top, entry)
+    t.stack := top - 48
+    t.irqs := 0
+    t.state := READY
+    return 0
+}
+
+proc task_over() {
+    __poke64(task(me) + Task.state, FREE)
+    turn_to(0)
+    return wrong("somebody has come back from the dead")
+}
+
+# Somebody else may run now.
+proc nap() {
+    if me != 0 { turn_to(0) }
+    return 0
+}
+
+proc interrupt() {
+    if busy_with_news != 0 { return 0 }
+    alloc what := pick(16)
+    if what < 3 {
+        busy_with_news := 1
+        irqs_off := 1
+        xhci_poll(controller)
+        irqs_off := 0
+        busy_with_news := 0
+    }
+    if what > 11 { nap() }
+    return 0
+}
+
+proc wait_until(chan, until) {
+    alloc t := Task(task(me))
+    if me == 0 { return wrong("the test itself waits") }
+    t.chan := chan
+    t.until := until
+    t.state := WAITING
+    turn_to(0)
+    t.chan := 0
+    return 0
+}
+
+proc sched_wait(chan, ticks) { return wait_until(chan, ticks < 0 ? FOREVER : now + ticks * 10_000_000) }
+proc sched_sleep(ticks) { return wait_until(0, now + ticks * 10_000_000) }
+proc wait_till(chan, end) { return wait_until(chan, end) }
+
+proc sched_wake(chan) {
+    alloc i := 1
+    loop i < TASKS {
+        alloc t := Task(task(i))
+        if t.state == WAITING and t.chan == chan and chan != 0 { t.state := READY }
+        i += 1
+    }
+    return 0
+}
+
+# === The Rest of the Kernel, for This Test Only =============================
+
+proc clock_ns() { return now }
+proc deadline_us(n) { return now + n * 1000 }
+proc deadline_passed(end) { return now >= end }
+proc udelay(us) { return 0 }
+proc called_away(p) { return __peek64(p + P_KILL) != 0 or __peek64(p + P_SIGNAL) != 0 }
+proc prog_pid(p) { return 100 }
+proc proc_find(pid) { return 0 }
+proc signal_send(p, a, b, c, d, e, f) { return 0 }
+proc ask_may(a, b, p) { return 0 }
+proc poll_wake_at(what) { return 0 }
+proc pmm_free_page(at) { return dma_free(at, PAGE_SIZE) }
+proc owner_pack(a, b) { return a << 32 | b }
+proc cstr_copy_omg(to, text, most) {
+    return __memcpy(to, text + STR_DATA, __peek64(text + STR_BYTES) + 1)
+}
+proc usb_nth(n) { return n == 0 ? __peek64(__peek64(controller + HC_DEVS) + 8) : 0 }
+proc ut_news(dev, a, b) { return 0 }
+proc ut_hub_of(bus) { return 0 }
+proc msi_seen(row) { return 0 }
+proc msi_done(row) { return 0 }
+proc msi_wait(row, seen, since) { return sched_wait(row, 1) }
+proc usb_hub_reset(hub, port) { return 0 }
+
+# What the program has is one piece of memory.
+proc is_users(at, n) { return at >= user and at + n <= user + USER_SIZE }
+proc copy_from_user(space, to, at, n) {
+    interrupt()
+    if n == 0 { return 1 }
+    if is_users(at, n) == 0 { return 0 }
+    __memcpy(to, at, n)
+    return 1
+}
+proc copy_to_user(space, at, from, n) {
+    interrupt()
+    if n == 0 { return 1 }
+    if is_users(at, n) == 0 { return 0 }
+    __memcpy(at, from, n)
+    return 1
+}
+
+proc usb_on_transfer(dev, endpoint, trb, cc, left) {
+    if __peek64(dev + UD_PIPES) != 0 and uf_on_transfer(dev, endpoint, trb, cc, left) != 0 { return 0 }
+    if endpoint != 1 or __peek64(dev + UD_PENDING) == 0 { return 0 }
+    if trb != __peek64(dev + UD_PENDING) {
+        if cc == CC_SHORT { __poke64(dev + UD_LEFT, left) }
+        if cc == CC_SHORT or cc == CC_OK { return 0 }
+    }
+    __poke64(dev + UD_CC, cc)
+    __poke64(dev + UD_PENDING, 0)
+    return 0
+}
+
+# As usb_free does it. The controller forgets the device in between.
+proc usb_detach(dev) {
+    if plugged != 0 and rough == 0 and another == 0 and scarce == 0 { wrong("a device is given up without a reason") }
+    alloc flags := hal_irq_save()
+    __poke64(__peek64(controller + HC_DEVS) + 8, 0)
+    uf_forget(dev)
+    hal_irq_restore(flags)
+    xhci_command(controller, 0, 0, TRB_FREE_SLOT << 10)
+    slot_there := 0
+    uf_free(dev)
+    dma_free(__peek64(dev + UD_CTX), PAGE_SIZE)
+    dma_free(__peek64(dev + UD_RING + XR_TRBS), PAGE_SIZE)
+    kfree(dev)
+    device := 0
+    return 0
+}
+
+# === The Controller =========================================================
+
+proc end_of(n) { return End(ends + n * __sizeof(End)) }
+proc context(n) { return __peek64(device + UD_CTX) + n * 32 }
+proc state_of(n) { return __peek32(context(n)) & 7 }
+proc set_state(n, state) {
+    alloc c := context(n)
+    return __poke32(c, (__peek32(c) & -8) | state)
+}
+
+alloc OFF              := 0               # states of an endpoint
+alloc RUNNING          := 1
+alloc HALTED           := 2
+alloc STOPPED          := 3
+alloc CC_WRONG_STATE   := 19
+alloc CC_STOPPED       := 26
+alloc CC_STOPPED_THERE := 27
+
+proc tell(n, trb, cc, left) {
+    if events_n == EVENTS { return wrong("too much news") }
+    alloc e := Event(events + __umod(events_first + events_n, EVENTS) * __sizeof(Event))
+    e.trb := trb
+    e.cc := cc
+    e.left := left
+    e.number := n
+    events_n += 1
+    return 0
+}
+
+proc xhci_poll(hc) {
+    if irqs_off == 0 { wrong("news are read with interrupts on") }
+    loop events_n > 0 {
+        alloc e := Event(events + events_first * __sizeof(Event))
+        events_first := __umod(events_first + 1, EVENTS)
+        events_n -= 1
+        alloc dev := __peek64(__peek64(hc + HC_DEVS) + 8)
+        if dev != 0 { usb_on_transfer(dev, e.number, e.trb, e.cc, e.left) }
+    }
+    return 0
+}
+
+proc xhci_ring_bell(hc, slot, n) {
+    if slot_there == 0 { return 0 }
+    alloc state := state_of(n)
+    if state == STOPPED { set_state(n, RUNNING) }
+    if state == STOPPED or state == RUNNING { __poke64(end_of(n) + End.bell, 1) }
+    return 0
+}
+
+# The controller goes on to the next record.
+proc step_over(e) {
+    e := End(e)
+    e.done := 0
+    e.at := e.at + 16
+    return 0
+}
+
+# One endpoint has a turn. Returns whether there was something to do.
+proc serve(n) {
+    alloc e := End(end_of(n))
+    if e.bell == 0 or state_of(n) != RUNNING { return 0 }
+    if e.quiet > 0 {
+        e.quiet -= 1
+        return 1
+    }
+    if pick(12) == 0 { e.quiet := pick(20) }
+    alloc trb := e.at
+    alloc control := __peek32(trb + 12)
+    if (control & 1) != e.cycle {
+        if e.chain != 0 { wrong("a transfer without its end") }
+        e.bell := 0
+        return 0
+    }
+    alloc kind := __lsr(control, 10) & 63
+    if kind == TRB_LINK {
+        if ((control & 0x10) != 0) != (e.chain != 0) { wrong("the link does not say whether the transfer goes on") }
+        if __peek64(trb) != trb & -4096 { wrong("the link leads elsewhere") }
+        e.at := trb & -4096
+        if (control & TRB_TOGGLE) != 0 { e.cycle := e.cycle ^ 1 }
+        return 1
+    }
+    alloc len := (control & TRB_IDT) != 0 ? 8 : __peek32(trb + 8) & 0x1FFFF
+    if plugged == 0 or (rough != 0 and pick(80) == 0) {
+        return halt(n, plugged == 0 ? 4 : (pick(2) == 0 ? CC_STALL : 3 + pick(2)), len)
+    }
+    if n == 1 and serve_control(e, kind, trb, control, len) != 0 { return 1 }
+    if n != 1 and kind != TRB_NORMAL { wrong("not a record for this endpoint") }
+    # Now it is one with data.
+    if e.sent == 0 and e.done == 0 { measure(e, trb) }
+    alloc inward := n == 1 ? __lsr(asked, 7) & 1 : n & 1
+    alloc size := min2(len - e.done, e.packet - __umod(e.sent, e.packet))
+    alloc short := 0
+    if inward != 0 and __umod(e.sent, e.packet) == 0 {
+        alloc has := size
+        if n == 1 { has := answer_len - e.sent } elif rough != 0 and pick(16) == 0 { has := pick(size + 1) }
+        if has < size {
+            size := max2(has, 0)
+            short := 1
+        }
+    }
+    move(n, e, inward, __peek64(trb) + e.done, size)
+    e.done += size
+    e.sent += size
+    if short != 0 {
+        if (control & 4) == 0 { wrong("nobody would hear that there was less") }
+        tell(n, trb, CC_SHORT, len - e.done)
+        loop (control & 0x10) != 0 {
+            e.at := e.at + 16
+            control := __peek32(e.at + 12)
+            if (__lsr(control, 10) & 63) == TRB_LINK {
+                e.at := e.at & -4096
+                e.cycle := e.cycle ^ 1
+                control := __peek32(e.at + 12)
+            }
+            # Some tell the end of it, too.
+            if (control & 0x30) == TRB_IOC and pick(2) == 0 { tell(n, e.at, CC_SHORT, __peek32(e.at + 8) & 0x1FFFF) }
+        }
+        e.sent := 0
+        e.chain := 0
+        return step_over(e) + 1
+    }
+    if e.done < len { return 1 }
+    alloc after := __udiv(e.whole + e.packet - 1, e.packet) - __udiv(e.sent, e.packet)
+    if (control & 0x10) == 0 { after := 0 }
+    if __lsr(__peek32(trb + 8), 17) & 31 != min2(after, 31) { wrong("how many packets are to follow") }
+    e.chain := (control & 0x10) != 0
+    if (control & TRB_IOC) != 0 { tell(n, trb, CC_OK, 0) }
+    if e.chain == 0 { e.sent := 0 }
+    return step_over(e) + 1
+}
+
+# How long all of it is that belongs together.
+proc measure(e, trb) {
+    e := End(e)
+    e.whole := 0
+    alloc control := 0
+    loop 1 {
+        control := __peek32(trb + 12)
+        if (__lsr(control, 10) & 63) == TRB_LINK {
+            trb := trb & -4096
+            control := __peek32(trb + 12)
+        }
+        e.whole += __peek32(trb + 8) & 0x1FFFF
+        if (control & 0x10) == 0 { return 0 }
+        trb += 16
+    }
+    return 0
+}
+
+proc halt(n, cc, len) {
+    alloc e := End(end_of(n))
+    set_state(n, HALTED)
+    __poke64(context(n) + 8, e.at | e.cycle)
+    tell(n, e.at, cc, len - e.done)
+    e.bell := 0
+    failed += 1
+    return 1
+}
+
+proc move(n, e, inward, at, size) {
+    e := End(e)
+    if size == 0 { return 0 }
+    if n == 1 {
+        if inward != 0 { return __memcpy(at, answer_at + e.sent, size) }
+        # The numbers from the request on are what a program sends.
+        alloc i := 0
+        loop i < size {
+            if __peek8(at + i) != (__lsr(asked, 16) + e.sent + i & 255) { return wrong("a request with other data") }
+            i += 1
+        }
+        return 0
+    }
+    if inward != 0 {
+        __memcpy(at, bytes + __umod(n * 100_003 + e.pos, BYTES - 4096), size)
+    } else {
+        if e.pos + size > LOG_MOST { return wrong("too much for one round") }
+        __memcpy(e.log + e.pos, at, size)
+    }
+    e.pos += size
+    moved_bytes += size
+    return 0
+}
+
+# The other parts of a control transfer. Returns 0 for the one with data.
+proc serve_control(e, kind, trb, control, len) {
+    e := End(e)
+    if kind == TRB_SETUP {
+        asked := __peek64(trb)
+        alloc many := __lsr(asked, 48)
+        if (control & TRB_IDT) == 0 or (__peek32(trb + 8) & 0x1FFFF) != 8 { wrong("a request that is not a request") }
+        alloc shape := many == 0 ? 0 : 2 + (__lsr(asked, 7) & 1)
+        if (__lsr(control, 16) & 3) != shape { wrong("the request says something else about its data") }
+        e.sent := 0
+        alloc has := asked_for()
+        if has < 0 { return halt(1, CC_STALL, 8) }
+        answer_len := min2(has, many)
+        return step_over(e) + 1
+    }
+    if kind == TRB_STATUS {
+        alloc back := __lsr(asked, 48) == 0 or (asked & 0x80) == 0
+        if ((control & TRB_IN) != 0) != back { wrong("the end of a request goes the wrong way") }
+        tell(1, trb, CC_OK, 0)
+        e.sent := 0
+        return step_over(e) + 1
+    }
+    if kind == TRB_DATA and ((control & TRB_IN) != 0) != ((asked & 0x80) != 0) { wrong("the data goes the wrong way") }
+    return 0
+}
+
+# What the device answers: how many bytes from answer_at, or -1.
+proc asked_for() {
+    alloc to := asked & 0xFF
+    alloc request := __lsr(asked, 8) & 0xFF
+    alloc value := __lsr(asked, 16) & 0xFFFF
+    answer_at := bytes + value
+    if (to & 0x60) == 0x40 { return __lsr(asked, 32) & 0xFFFF }
+    if to == 0x80 and request == UR_DESCRIPTOR {
+        if value == UD_TYPE_DEVICE {
+            answer_at := said
+            return 18
+        }
+        if value & 0xFF00 == UD_TYPE_CONFIG and (value & 0xFF) < said_configs {
+            answer_at := said + 256 + (value & 0xFF) * 1024
+            if damaged != 0 and pick(9) == 0 { return pick(300) }
+            return __peek16(answer_at + 2) - (value & 0xFF == 0 ? said_less : 0)
+        }
+        if value == UD_TYPE_STRING | 5 and damaged == 0 {
+            answer_at := bytes + 4000
+            __poke64(answer_at, 8 | (3 << 8) | (77 << 16) | (84 << 32) | ((said_phone == 2 ? 80 : 81) << 48))
+            return 8
+        }
+        if value & 0xFF00 == UD_TYPE_STRING and (value & 0xFF) < 6 {
+            answer_at := bytes + 777 + value
+            return damaged != 0 ? pick(256) : 40
+        }
+        return -1
+    }
+    return rough != 0 and pick(8) == 0 ? -1 : 0
+}
+
+# === Commands ===============================================================
+
+proc xhci_command(hc, param, status, control) {
+    if __peek64(hc + HC_DEAD) != 0 { return CC_NONE }
+    nap()
+    loop pick(3) == 0 { nap() }
+    alloc flags := hal_irq_save()
+    alloc cc := obey(param, __lsr(control, 10) & 63, __lsr(control, 16) & 31)
+    if rough != 0 and pick(3000) == 0 {
+        __poke64(hc + HC_DEAD, 1)
+        noticed := 1
+        cc := CC_NONE
+    }
+    xhci_poll(hc)
+    hal_irq_restore(flags)
+    return cc
+}
+
+proc obey(param, what, n) {
+    if what == TRB_FREE_SLOT {
+        slot_there := 0
+        return CC_OK
+    }
+    if slot_there == 0 { return CC_WRONG_STATE }
+    alloc e := End(end_of(n))
+    alloc state := state_of(n)
+    if what == TRB_STOP_EP {
+        if state != RUNNING { return CC_WRONG_STATE }
+        stop_there(n, e)
+        set_state(n, STOPPED)
+        __poke64(context(n) + 8, e.at | e.cycle)
+        e.bell := 0
+        return CC_OK
+    }
+    if what == TRB_RESET_EP {
+        if state != HALTED { return CC_WRONG_STATE }
+        set_state(n, STOPPED)
+        return CC_OK
+    }
+    if what == TRB_MOVE_EP {
+        if state != STOPPED { wrong("an endpoint is moved that has not stopped") }
+        if (param & -4096) != e.at & -4096 { wrong("an endpoint is moved to another ring") }
+        e.at := param & -16
+        e.cycle := param & 1
+        e.done := 0
+        e.sent := 0
+        e.chain := 0
+        __poke64(context(n) + 8, param)
+        return CC_OK
+    }
+    if what == TRB_RESET_SLOT {
+        n := 2
+        loop n < 32 {
+            set_state(n, OFF)
+            n += 1
+        }
+        return CC_OK
+    }
+    if what == TRB_ADDRESS {
+        if plugged == 0 { return 4 }
+        return begin(1, param)
+    }
+    if what == TRB_EVALUATE { return CC_OK }
+    if what == TRB_CONFIGURE { return configure(param) }
+    return wrong("an unknown command")
+}
+
+# It stops, perhaps in the middle of a transfer, and says where.
+proc stop_there(n, e) {
+    e := End(e)
+    alloc control := __peek32(e.at + 12)
+    alloc kind := __lsr(control, 10) & 63
+    if (control & 1) != e.cycle {
+        if pick(2) == 0 { tell(n, e.at, CC_STOPPED_THERE, 0) }
+        return 0
+    }
+    if forgetful != 0 {
+        # Everything that it has seen is forgotten, and none of that was done.
+        if n != 1 { e.pos := e.pos - e.sent }
+        loop (control & 1) == e.cycle {
+            if (__lsr(control, 10) & 63) == TRB_LINK {
+                e.at := e.at & -4096
+                e.cycle := e.cycle ^ 1
+            } else {
+                e.at := e.at + 16
+            }
+            control := __peek32(e.at + 12)
+        }
+        e.done := 0
+        e.sent := 0
+        e.chain := 0
+        return 0
+    }
+    if kind == TRB_NORMAL or kind == TRB_DATA {
+        if e.sent > 0 or pick(2) == 0 { tell(n, e.at, CC_STOPPED, (__peek32(e.at + 8) & 0x1FFFF) - e.done) }
+    } elif e.sent > 0 or pick(2) == 0 {
+        tell(n, e.at, CC_STOPPED_THERE, pick(100))
+    }
+    return 0
+}
+
+proc begin(n, input) {
+    alloc from := input + (n + 1) * 32
+    alloc to := context(n)
+    alloc e := End(end_of(n))
+    __memcpy(to, from, 20)
+    set_state(n, RUNNING)
+    e.at := __peek64(from + 8) & -16
+    e.cycle := __peek64(from + 8) & 1
+    e.packet := __lsr(__peek32(from + 4), 16)
+    e.bell := 0
+    e.done := 0
+    e.sent := 0
+    e.chain := 0
+    if e.packet == 0 or e.at == 0 { wrong("an endpoint with nothing") }
+    return CC_OK
+}
+
+proc has_work(n) {
+    alloc e := End(end_of(n))
+    alloc trb := e.at
+    alloc cycle := e.cycle
+    if (__lsr(__peek32(trb + 12), 10) & 63) == TRB_LINK and (__peek32(trb + 12) & 1) == cycle {
+        trb := trb & -4096
+        cycle := cycle ^ 1
+    }
+    return e.bell != 0 and (__peek32(trb + 12) & 1) == cycle
+}
+
+proc configure(input) {
+    alloc drop := __peek32(input)
+    alloc add := __peek32(input + 4)
+    if (add & 1) == 0 or (drop & 3) != 0 { wrong("the controller is told something strange") }
+    if add != 1 and rough != 0 and pick(20) == 0 { return 7 }
+    alloc highest := __lsr(__peek32(input + 32), 27)
+    alloc n := 2
+    loop n < 32 {
+        if (__lsr(drop, n) & 1) != 0 {
+            if state_of(n) == RUNNING and has_work(n) { wrong("an endpoint is taken away that has something to do") }
+            set_state(n, OFF)
+        }
+        if (__lsr(add, n) & 1) != 0 {
+            if state_of(n) != OFF { wrong("an endpoint is there twice") }
+            alloc kind := __lsr(__peek32(input + (n + 1) * 32 + 4), 3) & 7
+            if kind != 2 and kind != 3 and kind != 6 and kind != 7 { wrong("an endpoint of another kind") }
+            if (kind > 4) != ((n & 1) != 0) { wrong("an endpoint goes the wrong way") }
+            begin(n, input)
+        }
+        if state_of(n) != OFF and n > highest { wrong("the controller is told of too few endpoints") }
+        n += 1
+    }
+    __poke32(context(0), __peek32(input + 32))
+    return CC_OK
+}
+
+proc xhci_port_reset(hc, port, again) {
+    if again == 0 { wrong("a port is not reset if it works already") }
+    sched_sleep(5)
+    if pick(4) == 0 {
+        # Its version, how much power it takes, or what stands in the other configuration.
+        alloc at := pick(3)
+        at := at == 0 ? 12 : (at == 1 ? 264 : 1300)
+        __poke8(said + at, __peek8(said + at) ^ 1)
+        another := 1
+    }
+    return plugged != 0 and (rough == 0 or pick(6) > 0)
+}
+
+# === The Device =============================================================
+
+proc say8(at, v) { return __poke8(at, v) + at + 1 }
+
+proc say_interface(at, number, setting, cls) {
+    __poke64(at, 9 | (4 << 8) | (number << 16) | (setting << 24) | (cls << 40))
+    __poke8(at + 8, 0)
+    return at + 9
+}
+
+proc say_endpoint(at, address, kind) {
+    alloc speed := __peek64(device + UD_SPEED)
+    alloc packet := speed > USB_HIGH ? 1024 : (speed == USB_HIGH ? 512 : 8 << pick(4))
+    if kind == 3 { packet := 1 + pick(packet) }
+    __poke64(at, 7 | (5 << 8) | (address << 16) | (kind << 24) | (packet << 32) | ((1 + pick(9)) << 48))
+    at += 7
+    if speed > USB_HIGH {
+        __poke64(at, 6 | (0x30 << 8) | (pick(16) << 16))
+        at += 6
+    }
+    return at
+}
+
+proc describe() {
+    __memset(said, 0, 4096)
+    said_configs := 2
+    __poke64(said, 18 | (UD_TYPE_DEVICE) | (0x0200 << 16) | (64 << 56))
+    __poke32(said + 14, 1 | (2 << 8) | (3 << 16) | (said_configs << 24))
+    alloc first := said + 256
+    said_phone := pick(3)
+    alloc at := say_interface(first + 9, 0, 0, said_phone == 0 ? 7 : 255)
+    at := say_endpoint(at, 0x81, 2)
+    at := say_endpoint(at, 0x02, 2)
+    at := say_interface(at, 0, 1, 255)
+    at := say_endpoint(at, 0x02, 2)
+    at := say_endpoint(at, 0x81, 2)
+    at := say_endpoint(at, 0x83, 3)
+    at := say_interface(at, 1, 0, 255)
+    if said_phone != 0 {
+        __poke8(at - 3, 255)
+        __poke8(at - 1, 5)
+    }
+    at := say_endpoint(at, 0x84, 3)
+    at := say_endpoint(at, 0x05, 3)
+    at := say_interface(at, 2, 0, 3)
+    at := say_endpoint(at, 0x86, 3)
+    at := say_interface(at, 3, 0, said_phone == 0 ? 6 : 2)
+    at := say_interface(at, 3, 1, said_phone == 0 ? 6 : 2)
+    at := say_endpoint(at, 0x8F, 2)
+    at := say_endpoint(at, 0x0F, 2)
+    __poke64(first, 9 | (2 << 8) | ((at - first) << 16) | (4 << 32) | (1 << 40) | (4 << 48))
+    alloc other := first + 1024
+    at := say_interface(other + 9, 0, 0, 255)
+    at := say_endpoint(at, 0x01, 2)
+    at := say_endpoint(at, 0x82, 2)
+    __poke64(other, 9 | (2 << 8) | ((at - other) << 16) | (1 << 32) | (2 << 40) | (5 << 48))
+    if damaged != 0 {
+        alloc i := 1 + pick(8)
+        loop i > 0 {
+            __poke8(said + (pick(4) == 0 ? pick(18) : 256 + pick(2) * 1024 + pick(120)), pick(256))
+            i -= 1
+        }
+    }
+    return 0
+}
+
+proc plug() {
+    device := kcalloc(UD_SIZE)
+    __poke64(device + UD_HC, controller)
+    __poke64(device + UD_SPEED, USB_FULL + pick(4))
+    if __peek64(device + UD_SPEED) == USB_LOW { __poke64(device + UD_SPEED, USB_HIGH) }
+    __poke64(device + UD_ROOT, 1)
+    __poke64(device + UD_SLOT, 1)
+    __poke64(device + UD_NUMBER, 2)
+    __poke64(device + UD_CTX, dma_alloc(PAGE_SIZE))
+    ring_reset(device + UD_RING, dma_alloc(PAGE_SIZE), XH_RING, 1)
+    __memset(__peek64(device + UD_CTX), 0, PAGE_SIZE)
+    alloc n := 0
+    loop n < 32 {
+        alloc log := End(end_of(n)).log
+        __memset(end_of(n), 0, __sizeof(End))
+        __poke64(end_of(n) + End.log, log)
+        n += 1
+    }
+    describe()
+    said_less := pick(4) == 0 ? pick(100) : 0
+    another := 0
+    plugged := 1
+    slot_there := 1
+    __poke64(__peek64(controller + HC_DEVS) + 8, device)
+    return 0
+}
+
+# The first thing that the USB task does with it.
+proc greet() {
+    if usb_address_again(device) == 0 { return 0 }
+    __poke64(device + UD_CONFIG_NUMBER, 1)
+    if usb_control(device, 0, UR_CONFIGURE, 1, 0, 0, 0) < 0 { return 0 }
+    uf_drives(device, 2, UF_HID)
+    uf_learn(device)
+    if rough == 0 { learned() }
+    return 1
+}
+
+# What was kept is what the device has sent, and zeros where it has not sent what it should.
+proc learned() {
+    alloc kept := __peek64(device + UD_SAID)
+    alloc first := __peek16(said + 256 + 2)
+    alloc other := __peek16(said + 1280 + 2)
+    if kept == 0 or __peek64(device + UD_SAID_LEN) != 18 + first + other { return wrong("not all that the device says is kept") }
+    if __memcmp(kept, said, 18) != 0 or __memcmp(kept + 18, said + 256, first - said_less) != 0 { wrong("something else is kept") }
+    if __memcmp(kept + 18 + first, said + 1280, other) != 0 { wrong("the second configuration is at the wrong place") }
+    alloc i := first - said_less
+    loop i < first {
+        if __peek8(kept + 18 + i) != 0 { wrong("something is kept that the device has not said") }
+        i += 1
+    }
+    if said_less == 0 and scarce == 0 and uf_owner_of(DEV_USB + (1 << 7) + 2) != (said_phone == 1 ? 0 : GROUP_USB) {
+        wrong("the wrong people can use it")
+    }
+    return 0
+}
+
+proc usb_task_here() {
+    alloc good := greet()
+    if good == 0 { noticed := 1 }
+    scarce := pick(4) == 0 ? 20 + pick(200) : 0
+    task_new(2, program_here)
+    task_new(3, program_here)
+    task_new(4, program_here)
+    living := 1 + pick(3)
+    if living < 3 { __poke64(task(4) + Task.state, FREE) }
+    if living < 2 { __poke64(task(3) + Task.state, FREE) }
+    loop living > 0 or device != 0 or uf_jobs != 0 {
+        uf_round()
+        if living == 0 {
+            plugged := 0
+            noticed := 1
+        }
+        if noticed != 0 {
+            noticed := 0
+            if device != 0 { usb_detach(device) }
+        }
+        alloc flags := hal_irq_save()
+        if uf_wanted == 0 and noticed == 0 { sched_wait(CHAN_USB, 25) }
+        hal_irq_restore(flags)
+    }
+    return task_over()
+}
+
+# === Programs ===============================================================
+
+proc open_of(n) { return Open(opens + n * __sizeof(Open)) }
+proc wish_of(n) { return Wish(wishes + n * __sizeof(Wish)) }
+proc record_of(n) { return user + n * 64 }
+proc data_of(n) { return user + 4096 + n * WISH_MOST }
+proc this_program() { return programs + (me - 2) * P_SIZE }
+proc small_room() { return data_of(WISHES + me) }
+
+# fd_open for uf_open: the file goes into a free place, or there is none.
+proc fd_open(p, kind, flags, f) {
+    alloc save := hal_irq_save()
+    alloc r := 0 - 24
+    alloc i := 0
+    loop i < OPENS and r < 0 and pick(8) > 0 {
+        alloc o := Open(open_of(i))
+        if o.refs == 0 {
+            o.refs := 1
+            o.closing := 0
+            __poke64(o + Open.d + FD_FILE, f)
+            __poke64(o + Open.d + FD_FLAGS, flags)
+            __poke64(o + Open.d + FD_POS, 0)
+            r := i
+        }
+        i += 1
+    }
+    hal_irq_restore(save)
+    return r
+}
+
+# Take one that is open, for the time of a call. Returns -1 when there is none.
+proc hold() {
+    alloc first := pick(OPENS)
+    alloc i := 0
+    loop i < OPENS {
+        alloc n := __umod(first + i, OPENS)
+        alloc o := Open(open_of(n))
+        if o.refs > 0 and o.closing == 0 {
+            o.refs += 1
+            return n
+        }
+        i += 1
+    }
+    return -1
+}
+
+proc let_go(n) {
+    alloc o := Open(open_of(n))
+    if o.refs > 1 {
+        o.refs -= 1
+        return 0
+    }
+    uf_close(__peek64(o + Open.d + FD_FILE))
+    # Nobody gets what was still asked for with it.
+    alloc i := 0
+    loop i < WISHES {
+        alloc w := Wish(wish_of(i))
+        if w.state != NOT_ASKED and w.open == n {
+            __poke64(end_of(w.number) + End.unsure, 1)
+            w.state := NOT_ASKED
+        }
+        i += 1
+    }
+    o.refs := 0
+    return 0
+}
+
+proc close(n) {
+    if Open(open_of(n)).closing != 0 { return 0 }
+    __poke64(open_of(n) + Open.closing, 1)
+    return let_go(n)
+}
+
+proc ioctl(n, request, at) { return uf_ioctl(this_program(), open_of(n) + Open.d, request, at) }
+
+proc is_one_of(r, a, b, c, d, e, f) {
+    return r == a or r == 0 - b or r == 0 - c or r == 0 - d or r == 0 - e or r == 0 - f
+}
+
+# An endpoint that there may be.
+proc some_address() {
+    alloc which := pick(12)
+    if which < 3 { return 0x81 }
+    if which < 6 { return 0x02 }
+    if which == 6 { return 0x83 }
+    if which == 7 { return 0x84 }
+    if which == 8 { return 0x05 }
+    if which == 9 { return 0x8F }
+    if which == 10 { return 0x0F }
+    return pick(3) == 0 ? pick(256) : 0x82 - pick(2) * 0x81
+}
+
+proc number_of(address) { return (address & 15) * 2 + __lsr(address, 7) & 31 }
+
+proc some_length() {
+    alloc how := pick(8)
+    if how == 0 { return 0 }
+    if how < 5 { return pick(2000) }
+    if how < 7 { return pick(40) * 512 }
+    return pick(150_000)
+}
+
+proc nobody_is_sure() {
+    alloc n := 0
+    loop n < 32 {
+        __poke64(end_of(n) + End.unsure, 1)
+        n += 1
+    }
+    return 0
+}
+
+# So many bytes have come for a program, or gone to the device. Are they the next ones?
+proc compare(n, inward, at, len) {
+    alloc e := End(end_of(n))
+    if len == 0 { return 0 }
+    if living > 1 { e.unsure := 1 }             # another one can have taken what came before
+    if e.unsure == 0 {
+        if same_bytes(n, inward, at, e.seen, len) == 0 {
+            show("endpoint", n)
+            show("bytes so far", e.pos)
+            show("of them seen", e.seen)
+            show("now come", len)
+            alloc k := 0
+            loop k < e.pos {
+                if same_bytes(n, inward, at, k, len) != 0 { show("they are those from", k) }
+                k += 1
+            }
+        }
+        if same_bytes(n, inward, at, e.seen, len) == 0 { wrong(inward != 0 ? "other bytes have come" : "other bytes have gone out") }
+        e.seen += len
+        return 0
+    }
+    if len < 12 { return 0 }
+    alloc from := e.pos - len
+    loop from >= 0 {
+        if same_bytes(n, inward, at, from, 8) != 0 and same_bytes(n, inward, at, from, len) != 0 {
+            e.seen := max2(e.seen, from + len)
+            return 0
+        }
+        from -= 1
+    }
+    show("endpoint", n)
+    show("bytes so far", e.pos)
+    show("now come", len)
+    return wrong(inward != 0 ? "bytes that the device has not sent" : "bytes that have not gone out")
+}
+
+proc some_asked(n) {
+    alloc i := 0
+    loop i < WISHES {
+        if Wish(wish_of(i)).state != NOT_ASKED and Wish(wish_of(i)).number == n { return 1 }
+        i += 1
+    }
+    return 0
+}
+
+# When nothing is under way at an endpoint, it is clear again what comes next.
+proc be_sure(n) {
+    alloc e := End(end_of(n))
+    if e.unsure == 0 or living > 1 or device == 0 or some_asked(n) { return 0 }
+    alloc pipe := UsbPipe(uf_pipe(device, n))
+    if pipe != 0 {
+        if pipe.first != 0 { return 0 }
+    }
+    e.seen := e.pos
+    e.unsure := 0
+    return 0
+}
+
+proc same_bytes(n, inward, at, from, len) {
+    if from + len > End(end_of(n)).pos { return 0 }
+    if inward == 0 { return __memcmp(at, End(end_of(n)).log + from, len) == 0 }
+    alloc done := 0
+    loop done < len {
+        alloc part := 1
+        alloc place := __umod(n * 100_003 + from + done, BYTES - 4096)
+        if __memcmp(at + done, bytes + place, part) != 0 { return 0 }
+        done += part
+    }
+    return 1
+}
+
+proc fill_out(at, start, len) { return __memcpy(at, bytes + start, len) }
+
+# --- With Waiting -----------------------------------------------------------
+
+proc do_control(n) {
+    alloc at := small_room()
+    alloc len := pick(3) == 0 ? pick(5000) : pick(600)
+    alloc has := pick(3) == 0 ? pick(len + 200) : len
+    alloc value := pick(60000)
+    alloc inward := pick(2)
+    __poke64(at, 0x40 | (inward << 7) | (1 << 8) | (value << 16) | (has << 32) | (len << 48))
+    __poke32(at + 8, pick(3) == 0 ? 1 + pick(3) : 0)
+    __poke64(at + 16, at + 64)
+    alloc i := 0
+    loop i < len {
+        __poke8(at + 64 + i, inward != 0 ? 0 : value + i)
+        i += 1
+    }
+    alloc r := ioctl(n, 0xC0185500, at)
+    if len > PAGE_SIZE { return r == 0 - EINVAL or r == 0 - ENODEV ? 0 : wrong("a long request is not refused") }
+    if r >= 0 {
+        alloc want := inward != 0 ? min2(has, len) : len
+        if r != want { return wrong("a request moves another number of bytes") }
+        if inward != 0 and __memcmp(at + 64, bytes + value, want) != 0 { return wrong("a request gets other data") }
+        return 0
+    }
+    return fine_error(n, r)
+}
+
+# Whether an error can be, as things are.
+proc fine_error(n, r) {
+    alloc f := UsbFile(__peek64(open_of(n) + Open.d + FD_FILE))
+    if r == 0 - ENODEV or r == 0 - ESHUTDOWN { return f.dev == 0 ? 0 : wrong("no device, but it is there") }
+    if r == 0 - ENOMEM { return scarce != 0 ? 0 : wrong("no memory, but there is some") }
+    if r == 0 - EINTR { return called_away(this_program()) ? 0 : wrong("nobody has called this program away") }
+    if r == 0 - ETIMEDOUT { return 0 }
+    if r == 0 - EPIPE or r == 0 - EPROTO or r == 0 - EOVERFLOW {
+        return rough != 0 or plugged == 0 or damaged != 0 ? 0 : wrong("an error without a reason")
+    }
+    if r == 0 - ENOENT or r == 0 - EBUSY or r == 0 - EINVAL or r == 0 - EACCES or r == 0 - ENOSPC { return 0 }
+    show("error", r)
+    return wrong("an error that nobody knows")
+}
+
+proc do_bulk(n) {
+    alloc at := small_room()
+    alloc address := some_address()
+    alloc len := min2(some_length(), 100_000)
+    alloc start := pick(BYTES - WISH_MOST)
+    alloc inward := address >> 7
+    __poke32(at, address)
+    __poke32(at + 4, len)
+    __poke32(at + 8, pick(4) == 0 ? 1 + pick(5) : 0)
+    __poke64(at + 16, at + 64)
+    if inward == 0 { fill_out(at + 64, start, len) }
+    alloc e := End(end_of(number_of(address)))
+    be_sure(number_of(address))
+    alloc alone := living == 1 and some_asked(number_of(address)) == 0
+    alloc before := e.pos
+    alloc r := ioctl(n, 0xC0185502, at)
+    if alone == 0 { e.unsure := 1 }             # it can have overtaken others
+    if r < 0 {
+        if e.pos != before or r == 0 - ETIMEDOUT or r == 0 - EINTR { e.unsure := 1 }
+        return fine_error(n, r)
+    }
+    if r > len or (inward == 0 and r != len) { return wrong("more or less than there was") }
+    return compare(number_of(address), inward, at + 64, r)
+}
+
+# --- Without ----------------------------------------------------------------
+
+proc do_submit(n) {
+    alloc i := 0
+    loop i < WISHES {
+        if Wish(wish_of(i)).state == NOT_ASKED { break }
+        i += 1
+    }
+    if i == WISHES { return 0 }
+    alloc w := Wish(wish_of(i))
+    alloc at := record_of(i)
+    alloc data := data_of(i)
+    alloc control := pick(5) == 0
+    alloc address := control ? 0 : some_address()
+    w.open := n
+    w.number := control ? 1 : number_of(address)
+    w.len := control ? pick(3000) : some_length()
+    w.start := pick(BYTES - WISH_MOST)
+    w.inward := control ? pick(2) : address >> 7
+    w.flags := pick(4) == 0 ? 0x41 : 0
+    w.nowhere := pick(200) == 0 and some_nowhere() == 0
+    w.answer := 0
+    __memset(at, 0, 64)
+    __poke8(at + URB_TYPE, control ? URB_CONTROL : ((address & 0x7F) > 2 and (address & 15) != 15 ? URB_INTERRUPT : URB_BULK))
+    __poke8(at + URB_ENDPOINT, address)
+    __poke32(at + URB_FLAGS, w.flags)
+    __poke64(at + URB_BUFFER, w.nowhere != 0 ? 4096 : data)
+    __poke32(at + URB_LENGTH, control ? w.len + 8 : w.len)
+    __poke32(at + URB_SIGNAL, pick(5) == 0 ? 10 : 0)
+    if control {
+        alloc has := pick(3) == 0 ? pick(w.len + 200) : w.len
+        w.answer := min2(has, w.len)
+        w.start := w.start & 0xFFFF
+        __poke64(data, 0x40 | (w.inward << 7) | (1 << 8) | (w.start << 16) | (has << 32) | (w.len << 48))
+        alloc k := 0
+        loop k < w.len {
+            __poke8(data + 8 + k, w.start + k)
+            k += 1
+        }
+    } elif w.inward == 0 {
+        fill_out(data, w.start, w.len)
+    }
+    be_sure(w.number)
+    w.state := ASKING
+    alloc r := ioctl(n, 0x8038550A, at)
+    if r == 0 {
+        transfers += 1
+        w.state := w.state == CAME_FIRST ? NOT_ASKED : ASKED
+        return 0
+    }
+    w.state := NOT_ASKED
+    return r == 0 - EFAULT ? 0 : fine_error(n, r)
+}
+
+proc some_nowhere() {
+    alloc i := 0
+    loop i < WISHES {
+        if Wish(wish_of(i)).state != NOT_ASKED and Wish(wish_of(i)).nowhere != 0 { return 1 }
+        i += 1
+    }
+    return 0
+}
+
+# One whose data could not be given to the program does not come back.
+proc lost_one(n) {
+    alloc i := 0
+    loop i < WISHES {
+        alloc w := Wish(wish_of(i))
+        if w.open == n and w.nowhere != 0 and (w.state == ASKED or w.state == ASKING) {
+            __poke64(end_of(w.number) + End.unsure, 1)
+            w.state := w.state == ASKING ? CAME_FIRST : NOT_ASKED
+            return 1
+        }
+        i += 1
+    }
+    return 0
+}
+
+proc all_back(n) {
+    alloc i := 0
+    loop i < WISHES {
+        alloc w := Wish(wish_of(i))
+        if w.state != NOT_ASKED and w.open == n and w.nowhere == 0 { return 0 }
+        i += 1
+    }
+    return 1
+}
+
+proc do_reap(n, wait) {
+    alloc at := small_room()
+    alloc f := UsbFile(__peek64(open_of(n) + Open.d + FD_FILE))
+    alloc alone := living == 1
+    alloc r := ioctl(n, wait != 0 ? 0x4008550C : 0x4008550D, at)
+    if r != 0 {
+        if r == 0 - EAGAIN and wait == 0 { return 0 }
+        if r == 0 - EINTR and wait != 0 and called_away(this_program()) { return 0 }
+        if r == 0 - ENODEV and f.dev == 0 {
+            if alone and all_back(n) == 0 { wrong("the device is gone, and not all has come back") }
+            return 0
+        }
+        if r == 0 - EFAULT and lost_one(n) { return 0 }
+        show("reaping", r)
+        return wrong("nothing is over, with a strange answer")
+    }
+    alloc i := __peek64(at) - user >> 6
+    if i < 0 or i >= WISHES { return wrong("something comes back that nobody has asked for") }
+    alloc w := Wish(wish_of(i))
+    if w.open != n or (w.state != ASKED and w.state != ASKING) { return wrong("something comes back twice, or to somebody else") }
+    alloc rec := record_of(i)
+    alloc status := __peek32(rec + URB_STATUS)
+    if status > 0x7FFF_FFFF { status -= 1 << 32 }
+    alloc moved := __peek32(rec + URB_ACTUAL)
+    if moved > w.len { wrong("more than there was room for") }
+    if status == 0 or status == 0 - EREMOTEIO {
+        alloc want := w.number == 1 and w.inward != 0 ? w.answer : w.len
+        if w.number == 1 or w.inward == 0 {
+            if moved != want { wrong("it is over, but not all of it was moved") }
+        }
+        if (status != 0) != ((w.flags & 1) != 0 and w.inward != 0 and moved < w.len) { wrong("whether it is an error that there was less") }
+    } elif status == 0 - ENOENT {
+        called_off += 1
+    } elif status != 0 - ESHUTDOWN and rough == 0 and plugged != 0 and damaged == 0 {
+        wrong("a transfer has failed without a reason")
+    }
+    if w.number != 1 {
+        compare(w.number, w.inward, data_of(i), moved)
+    } elif w.inward != 0 and __memcmp(data_of(i) + 8, bytes + w.start, moved) != 0 {
+        wrong("a request brings other data")
+    }
+    w.state := w.state == ASKING ? CAME_FIRST : NOT_ASKED
+    return 0
+}
+
+proc do_discard(n) {
+    alloc i := pick(WISHES)
+    alloc tries := 0
+    loop tries < WISHES and (Wish(wish_of(i)).state != ASKED or Wish(wish_of(i)).open != n) {
+        i := __umod(i + 1, WISHES)
+        tries += 1
+    }
+    alloc alone := living == 1
+    alloc r := ioctl(n, 0x550B, record_of(i))
+    if r == 0 {
+        alloc says := uf_poll(open_of(n) + Open.d)
+        if alone and __peek64(this_program() + P_KILL) == 0 and (says & (POLL_OUT | POLL_HANG_UP)) == 0 {
+            wrong("called off, but it does not come back")
+        }
+        return 0
+    }
+    return r == 0 - EINVAL or r == 0 - ENODEV ? 0 : wrong("calling off has a strange answer")
+}
+
+# --- Everything Else --------------------------------------------------------
+
+proc do_other(n) {
+    alloc at := small_room()
+    alloc what := pick(16)
+    alloc iface := pick(9) == 0 ? pick(256) : pick(4)
+    __memset(at, 0, 64)
+    __poke32(at, iface)
+    if what < 4 {
+        alloc f := UsbFile(__peek64(open_of(n) + Open.d + FD_FILE))
+        alloc had := (f.mine >> iface) & 1
+        alloc alone := living == 1
+        alloc r := ioctl(n, 0x8004550F, at)
+        if r == 0 and had == 0 and alone and f.dev != 0 and rough == 0 and plugged != 0 {
+            if __peek8(f.dev + UD_SETTINGS + iface) != 0 { wrong("somebody gets an interface as another program has left it") }
+        }
+        return fine_or(n, r)
+    }
+    if what == 4 {
+        nobody_is_sure()
+        return fine_or(n, ioctl(n, 0x80045510, at))
+    }
+    if what < 7 {
+        nobody_is_sure()
+        __poke32(at, pick(2) * 3)
+        __poke32(at + 4, pick(9) == 0 ? pick(256) : pick(2))
+        return fine_or(n, ioctl(n, 0x80085504, at))
+    }
+    if what == 7 {
+        nobody_is_sure()
+        __poke32(at, pick(9) == 0 ? pick(256) : 1 + pick(2))
+        return fine_or(n, ioctl(n, 0x80045505, at))
+    }
+    if what < 10 {
+        __poke32(at, some_address())
+        alloc r := ioctl(n, what == 8 ? 0x80045515 : 0x80045503, at)
+        return r == 0 - EIO ? 0 : fine_or(n, r)
+    }
+    if what == 10 {
+        if pick(3) > 0 { return 0 }
+        nobody_is_sure()
+        alloc alone := living == 1
+        alloc r := ioctl(n, 0x5514, 0)
+        if r == 0 and alone and another != 0 and rough == 0 { wrong("another device is taken for the one that was there") }
+        return fine_or(n, r)
+    }
+    if what == 11 {
+        __poke32(at, pick(1 << 31))
+        return pick(9) > 0 ? 0 : fine_or(n, ioctl(n, 0x4004551E, at))
+    }
+    if what == 12 {
+        ioctl(n, 0x41045508, at)
+        ioctl(n, 0x40085511, at)
+        ioctl(n, 0x8004551A, at)
+        ioctl(n, 0x80185520 + (pick(40) << 16), at)
+        ioctl(n, 0x551F, 0)
+        __poke32(at, pick(70))
+        return fine_or(n, ioctl(n, 0x8010550E, at))
+    }
+    if what == 13 {
+        __poke32(at + 4, 0x5516 + pick(3))
+        ioctl(n, 0xC0105512, at)
+        return ioctl(n, pick(1 << 31), at) * 0
+    }
+    if what == 14 {
+        uf_poll(open_of(n) + Open.d)
+        return uf_read(this_program(), open_of(n) + Open.d, at, 1 + pick(5000)) * 0
+    }
+    uf_owner_of(DEV_USB + (1 << 7) + pick(4))
+    return 0
+}
+
+proc fine_or(n, r) { return r >= 0 ? 0 : fine_error(n, r) }
+
+# With this file nothing is asked for that has not come back.
+proc nothing_asked(n) {
+    alloc f := UsbFile(__peek64(open_of(n) + Open.d + FD_FILE))
+    return f.first == 0 and f.dev != 0 and f.users == 1
+}
+
+proc program_here() {
+    alloc p := this_program()
+    __poke64(p + P_KILL, 0)
+    __poke64(p + P_SIGNAL, 0)
+    alloc left := 20 + pick(120)
+    loop left > 0 and __peek64(p + P_KILL) == 0 {
+        left -= 1
+        __poke64(p + P_SIGNAL, 0)
+        alloc n := hold()
+        if n < 0 or pick(40) == 0 {
+            uf_open(p, DEV_USB + (1 << 7) + 2, pick(30) > 0 ? 2 : 0)
+        }
+        if n < 0 { continue }
+        alloc what := pick(20)
+        if (__peek64(open_of(n) + Open.d + FD_FLAGS) & 3) == 0 {
+            if ioctl(n, 0x550B, user) != 0 - EPERM { wrong("something is done with a file that is only to be read") }
+            close(n)
+        } elif what < 9 {
+            do_submit(n)
+        } elif what < 12 {
+            do_reap(n, 0)
+        } elif what < 14 {
+            if nothing_asked(n) == 0 { do_reap(n, 1) }
+        } elif what == 14 {
+            do_discard(n)
+        } elif what == 15 {
+            do_control(n)
+        } elif what == 16 {
+            do_bulk(n)
+        } elif what < 19 or pick(3) > 0 {
+            do_other(n)
+        } else {
+            close(n)
+        }
+        let_go(n)
+    }
+    if living == 1 {
+        alloc i := 0
+        loop i < OPENS {
+            if Open(open_of(i)).refs > 0 { close(i) }
+            i += 1
+        }
+    }
+    living -= 1
+    return task_over()
+}
+
+# === One Round ==============================================================
+
+# No program has had a turn for long. That is right only for one that wants to have something
+# back which others have taken already. Returns 0 when somebody waits for ever.
+proc stuck() {
+    alloc i := 2
+    alloc some := living == 0
+    loop i < TASKS {
+        alloc t := Task(task(i))
+        if t.state == READY or (t.state == WAITING and t.until != FOREVER) { some := 1 }
+        if t.state == WAITING and t.until == FOREVER {
+            alloc k := 0
+            alloc right := 0
+            loop k < OPENS {
+                if Open(open_of(k)).refs > 0 and __peek64(open_of(k) + Open.d + FD_FILE) == t.chan { right := nothing_asked(k) }
+                k += 1
+            }
+            if right == 0 { return 0 }
+            __poke64(programs + (i - 2) * P_SIZE + P_SIGNAL, 1)
+            t.state := READY
+            some := 1
+        }
+        i += 1
+    }
+    return some
+}
+
+# What is true whenever interrupts are on.
+proc look_around() {
+    if usb_nth(0) == 0 { return 0 }
+    alloc pipe := UsbPipe(uf_pipe(device, 1))
+    if pipe == 0 { return 0 }
+    alloc held := pipe.hold                     # the device is being reset
+    alloc calm := rough == 0 and scarce == 0 and plugged != 0 and uf_wanted == 0 and uf_jobs == 0
+    if calm and Task(task(1)).state == WAITING and Task(task(1)).chan == CHAN_USB {
+        alloc i := 0
+        loop i < UF_IFACES {
+            if __peek8(device + UD_SETTINGS + i) != 0 and uf_owner(device, i) == 0 { wrong("an interface that nobody has is not as it was in the beginning") }
+            i += 1
+        }
+    }
+    pipe := UsbPipe(__peek64(device + UD_PIPES))
+    loop pipe != 0 {
+        alloc u := pipe.first
+        alloc behind := 0                       # one that the controller has not got yet
+        loop u != 0 {
+            if held == 0 and pipe.kind != 0 and u.cancel == 0 and ((u.file.mine >> pipe.iface) & 1) == 0 {
+                wrong("a transfer for an interface that the program does not have")
+            }
+            if u.count == 0 { behind := behind or u.cancel == 0 } elif behind { wrong("a transfer has overtaken another one") }
+            if u.next == 0 and pipe.last != u { wrong("the last transfer is not the last one") }
+            u := u.next
+        }
+        pipe := pipe.next
+    }
+    return 0
+}
+
+proc endless() {
+    alloc i := 1
+    loop i < TASKS {
+        alloc t := Task(task(i))
+        show("task", i)
+        show("  state", t.state)
+        show("  waits for", t.chan)
+        show("  until", t.until == FOREVER ? t.until : t.until - now)
+        i += 1
+    }
+    alloc pipe := UsbPipe(device == 0 ? 0 : __peek64(device + UD_PIPES))
+    loop pipe != 0 {
+        alloc e := End(end_of(pipe.number))
+        show("endpoint", pipe.number)
+        show("  state", state_of(pipe.number))
+        show("  bell", e.bell)
+        show("  record", e.at & 4095 >> 4)
+        show("  held", pipe.hold)
+        show("  to mend", pipe.mend)
+        show("  halted", pipe.halted)
+        alloc u := pipe.first
+        loop u != 0 {
+            show("  transfer", u)
+            show("    from", u.from)
+            show("    records", u.count)
+            show("    called off", u.cancel)
+            u := u.next
+        }
+        pipe := pipe.next
+    }
+    return wrong("it does not come to an end")
+}
+
+proc somebody() {
+    alloc i := 1
+    loop i < TASKS {
+        if Task(task(i)).state != FREE { return 1 }
+        i += 1
+    }
+    return 0
+}
+
+proc one_round() {
+    fresh_memory()
+    __memset(opens, 0, OPENS * __sizeof(Open))
+    __memset(wishes, 0, WISHES * __sizeof(Wish))
+    events_n := 0
+    irqs_off := 0
+    me := 0
+    noticed := 0
+    scarce := 0
+    __poke64(controller + HC_DEAD, 0)
+    rough := pick(3) > 0
+    forgetful := pick(4) == 0
+    damaged := rough != 0 and pick(6) == 0
+    uf_wanted := 0
+    alloc early := pick(3) == 0
+    busy_with_news := 1
+    plug()
+    busy_with_news := 0
+    task_new(1, usb_task_here)
+    living := 0
+    alloc turns := 0
+    alloc quiet := 0
+    loop somebody() {
+        turns += 1
+        if turns > 1_000_000 { return endless() }
+        now += pick(2) * pick(100_000)
+        if pick(20) == 0 { look_around() }
+        alloc worked := 0
+        if slot_there != 0 and __peek64(controller + HC_DEAD) == 0 {
+            alloc n := 1 + pick(31)
+            alloc k := 0
+            loop k < 31 and events_n < EVENTS - 8 {
+                if serve(n) != 0 {
+                    worked := 1
+                    if pick(3) > 0 { break }
+                }
+                n := n == 31 ? 1 : n + 1
+                k += 1
+            }
+        }
+        if early and living > 0 and pick(3000) == 0 {
+            plugged := 0
+            if pick(2) == 0 { noticed := 1 }
+        }
+        if plugged == 0 and pick(50) == 0 { noticed := 1 }
+        if living > 0 and pick(8000) == 0 { __poke64(programs + pick(3) * P_SIZE + P_SIGNAL + pick(2) * (P_KILL - P_SIGNAL), 1) }
+        if events_n > 0 and pick(3) == 0 {
+            irqs_off := 1
+            busy_with_news := 1
+            xhci_poll(controller)
+            busy_with_news := 0
+            irqs_off := 0
+        }
+        # Whose turn is it?
+        alloc i := pick(TASKS)
+        alloc tries := 0
+        alloc next := FOREVER
+        loop tries < TASKS {
+            alloc t := Task(task(i))
+            if i > 0 {
+                if t.state == WAITING and t.until != FOREVER {
+                    if t.until <= now { t.state := READY } elif next == FOREVER or t.until < next { next := t.until }
+                }
+                if t.state == READY { break }
+            }
+            i := __umod(i + 1, TASKS)
+            tries += 1
+        }
+        quiet := worked != 0 ? 0 : quiet + 1
+        if tries < TASKS {
+            if i != 1 { quiet := 0 }
+            turn_to(i)
+        } elif worked == 0 and events_n == 0 and next != FOREVER {
+            now := next
+        }
+        if quiet > 2000 {
+            quiet := 0
+            if stuck() == 0 { return endless() }
+        }
+    }
+    if given != 0 { wrong(given > 0 ? "memory is not given back" : "memory is given back twice") }
+    if uf_memory != 0 { wrong("the memory of transfers is counted wrong") }
+    if uf_jobs != 0 { wrong("the USB task has left something undone") }
+    return 0
+}
+
+proc main(stack) {
+    alloc rounds := number(__peek64(stack + 16))
+    alloc first := number(__peek64(stack + 24))
+    alloc closed := 0
+    heap := room(1 << 20, 3)
+    pages := room(1 << 24, closed)
+    controller := room(4096, 3)
+    tasks := room(TASKS * __sizeof(Task), 3)
+    ends := room(32 * __sizeof(End), 3)
+    events := room(EVENTS * __sizeof(Event), 3)
+    programs := room(4096, 3)
+    opens := room(4096, 3)
+    wishes := room(WISHES * __sizeof(Wish), 3)
+    user := room(USER_SIZE, 3)
+    said := room(4096, 3)
+    bytes := room(BYTES, 3)
+    __poke64(controller + HC_CTX, 32)
+    __poke64(controller + HC_INPUT, room(4096, 3))
+    __poke64(controller + HC_BUF, room(4096, 3))
+    __poke64(controller + HC_DEVS, room(4096, 3))
+    __poke64(controller + HC_PORT_DEV, room(4096, 3))
+    alloc i := 0
+    loop i < TASKS {
+        __poke64(task(i) + Task.room, room(STACK, 3))
+        i += 1
+    }
+    i := 0
+    loop i < 32 {
+        __poke64(end_of(i) + End.log, room(LOG_MOST, 3))
+        i += 1
+    }
+    i := 0
+    loop i < BYTES {
+        __poke32(bytes + i, pick(1 << 23) * 257)
+        i += 4
+    }
+    i := 0
+    loop i < 3 {
+        __poke64(programs + i * P_SIZE + P_BUF, room(PAGE_SIZE, 3))
+        __poke64(programs + i * P_SIZE + P_LEAD, programs + i * P_SIZE)
+        i += 1
+    }
+    begin_turning()
+    usb_task_slot := 1
+    i := 0
+    loop i < rounds and faults == 0 {
+        seed := first + i & 0x7FFFFFFF
+        pick(2)
+        one_round()
+        if faults > 0 { show("in the round with the seed", first + i) }
+        i += 1
+    }
+    show("rounds", i)
+    show("transfers", transfers)
+    show("of them called off", called_off)
+    show("errors of the controller", failed)
+    show("KiB moved", moved_bytes >> 10)
+    show("faults", faults)
+    return faults > 0
+}

@@ -1,0 +1,367 @@
+;;;omg
+# A USB device that does not exist, for a machine in QEMU:
+#
+#     qemu ... -chardev socket,id=c,path=SOCKET,server=on,wait=off -device usb-redir,chardev=c
+#
+# It speaks the usbredir protocol (version 0.7), so QEMU has no idea of its own of what is
+# plugged in. A device extends Device and says what it does with what it is told. See
+# usb_thing.omg.
+
+alloc PULLED := "it is pulled out"
+
+# The kinds of packets, and how a transfer ended.
+alloc HELLO := 0
+alloc CONNECT := 1
+alloc GONE := 2
+alloc RESET := 3
+alloc INTERFACES := 4
+alloc ENDPOINTS := 5
+alloc SET_CONFIG := 6
+alloc GET_CONFIG := 7
+alloc CONFIG_IS := 8
+alloc SET_OTHER := 9
+alloc GET_OTHER := 10
+alloc OTHER_IS := 11
+alloc START_NEWS := 15
+alloc STOP_NEWS := 16
+alloc NEWS_ARE := 17
+alloc FORGET := 21
+alloc CONTROL := 100
+alloc BULK := 101
+alloc NEWS := 103
+
+alloc OK := 0
+alloc CANCELLED := 1
+alloc REFUSED := 4
+
+# What we can do: say how long packets are, numbers of 64 bits, and long transfers.
+alloc CAN := 0x72
+
+proc little(v, n) { return to_bytes([(v >> (8 * i)) & 255 for i in 0..n]) }
+
+proc from_little(b, at, n) {
+    alloc v := 0
+    for i in 0..n { v := v | (b[at + i] << (8 * i)) }
+    return v
+}
+
+# A descriptor: numbers below 256 are bytes, and [v, n] is a number of n bytes.
+proc says(parts) {
+    alloc b := to_bytes([])
+    for p in parts { b := b + (type_of(p) == 5 ? little(p[0], p[1]) : to_bytes([p])) }
+    return to_bytes([length(b) + 1]) + b
+}
+
+proc interface(number, setting, endpoints, cls, sub, protocol) {
+    return says([4, number, setting, endpoints, cls, sub, protocol, 0])
+}
+
+# Of a bulk endpoint, and of one for interrupts. With packets of 1024 bytes it is one of USB 3,
+# which sends up to four of them at once.
+proc bulk(address, packet) {
+    return says([5, address, 2, [packet, 2], 0]) + to_bytes(packet == 1024 ? [6, 0x30, 3, 0, 0, 0] : [])
+}
+proc news(address, packet, every) { return says([5, address, 3, [packet, 2], every]) }
+
+proc configuration(value, body) {
+    alloc interfaces := {}
+    alloc at := 0
+    loop at < length(body) {
+        if body[at + 1] == 4 { interfaces[body[at + 2]] := true }
+        at += body[at]
+    }
+    return says([2, [9 + length(body), 2], length(dict_keys(interfaces)), value, 0, 0x80, 50]) + body
+}
+
+class Device {
+    alloc speed := 2                    # 0 low, 1 full, 2 high, 3 super
+    alloc numbers := [0x1209, 1]        # its maker's and its own
+    alloc cls := 0
+    alloc texts := ["OMG", "Test", "1"]
+    alloc configs := []
+
+    alloc h := none                     # the connection
+    alloc until := 0                    # when it is pulled out: 0 is never
+    alloc config := 0
+    alloc settings := {}
+    alloc waits := {}                   # IN endpoints: [number, how much] of what QEMU asks for
+    alloc has := {}                     # and what the device has to say: messages
+    alloc others := []                  # other connections to look after
+
+    # --- what a device does; these are for others to replace ---
+
+    # A request on endpoint 0, `data` with it. Returns what the device says, or none to refuse.
+    proc asked(kind, request, value, index, len, data) { return none }
+
+    # Data has come for an endpoint. Returns OK or REFUSED.
+    proc told(address, data) { return OK }
+
+    # Whether this endpoint refuses to give anything now.
+    proc refuses(address) { return false }
+
+    # One of `others` has something to read.
+    proc other(which) { return none }
+
+    # It has just been given another setting, or was reset.
+    proc changed() { return none }
+
+    # --- the wire ---
+
+    proc send(kind, id, body) {
+        alloc b := little(kind, 4) + little(length(body), 4) + little(id, kind == HELLO ? 4 : 8) + body
+        alloc at := 0
+        try {
+            loop at < length(b) { at += tcp_write(self.h, b, at) }
+        } except e { panic(PULLED) }
+        return none
+    }
+
+    proc take(n) {
+        alloc parts := []
+        alloc have := 0
+        loop have < n {
+            alloc left := self.until == 0 ? 1000 : self.until - time_ms()
+            if self.until > 0 and left <= 0 { panic(PULLED) }
+            alloc ready := tcp_poll([self.h] + self.others, [], left)[0]
+            alloc ours := false
+            for r in ready {
+                if r == self.h { ours := true } else { self.other(r) }
+            }
+            if not ours { continue }
+            alloc more := to_bytes([])
+            try { more := tcp_read(self.h, n - have) } except e { panic(PULLED) }
+            if length(more) == 0 { panic(PULLED) }
+            append(parts, more)
+            have += length(more)
+        }
+        return length(parts) == 1 ? parts[0] : self.joined(parts, n)
+    }
+
+    proc joined(parts, n) {
+        alloc out := bytes_repeat(0, n)
+        alloc at := 0
+        for p in parts {
+            bytes_copy(p, 0, out, at, length(p))
+            at += length(p)
+        }
+        return out
+    }
+
+    # Which endpoints there are in the settings that the interfaces have now.
+    proc tell_endpoints() {
+        alloc kinds := bytes_repeat(255, 32)
+        alloc every := bytes_repeat(0, 32)
+        alloc of := bytes_repeat(0, 32)
+        alloc sizes := bytes_repeat(0, 64)
+        kinds[0] := 0
+        kinds[16] := 0
+        sizes[0] := 64
+        sizes[32] := 64
+        alloc seen := {"0": to_bytes([0, 0, 0])}
+        if self.config > 0 {
+            alloc b := self.configs[self.config - 1]
+            alloc at := 9
+            alloc inside := false
+            alloc face := 0
+            seen := {}
+            loop at < length(b) {
+                if b[at + 1] == 4 {
+                    face := b[at + 2]
+                    inside := b[at + 3] == self.setting(face)
+                    if inside { seen[face] := b[at + 5:at + 8] }
+                }
+                if b[at + 1] == 5 and inside {
+                    alloc n := (b[at + 2] & 15) + (b[at + 2] >> 3 & 16)
+                    kinds[n] := b[at + 3] & 3
+                    every[n] := b[at + 6]
+                    of[n] := face
+                    sizes[n * 2] := b[at + 4]
+                    sizes[n * 2 + 1] := b[at + 5]
+                }
+                at += b[at]
+            }
+        }
+        alloc faces := bytes_repeat(0, 4 * 32)
+        for i, n in dict_keys(seen) {
+            faces[i] := int(n)
+            for j in 0..3 { faces[32 * (j + 1) + i] := seen[n][j] }
+        }
+        self.send(ENDPOINTS, 0, kinds + every + of + sizes)
+        return self.send(INTERFACES, 0, little(length(dict_keys(seen)), 4) + faces)
+    }
+
+    proc setting(face) { return has_key(self.settings, face) ? self.settings[face] : 0 }
+
+    proc about(value) {
+        alloc what := value >> 8
+        if what == 1 {
+            return says([1, [self.speed == 3 ? 0x300 : 0x200, 2], self.cls, 0, 0, self.speed == 3 ? 9 : 64, [self.numbers[0], 2], [self.numbers[1], 2], [0x0123, 2], 1, 2, 3, length(self.configs)])
+        }
+        if what == 2 { return (value & 255) < length(self.configs) ? self.configs[value & 255] : none }
+        if what != 3 or value & 255 > 3 { return none }
+        if value & 255 == 0 { return to_bytes([4, 3, 9, 4]) }
+        alloc units := []
+        for c in self.texts[(value & 255) - 1] {
+            alloc n := ascii(c)
+            if n > 0xFFFF {
+                n -= 0x10000
+                append(units, 0xD800 + (n >> 10))
+                n := 0xDC00 + (n & 0x3FF)
+            }
+            append(units, n)
+        }
+        return says([3] + [[u, 2] for u in units])
+    }
+
+    proc on_control(id, b) {
+        alloc [request, kind] := [b[1], b[2]]
+        alloc [value, index, most] := [from_little(b, 4, 2), from_little(b, 6, 2), from_little(b, 8, 2)]
+        alloc body := none
+        if kind == 0x80 and request == 6 {
+            body := self.about(value)
+        } elif kind == 0x80 and request == 0 {
+            body := to_bytes([0, 0])
+        } elif kind == 2 and request == 1 {
+            body := to_bytes([])                    # CLEAR_FEATURE: the endpoint goes on
+            self.went_on(index)
+        } else {
+            body := self.asked(kind, request, value, index, most, b[10:])
+        }
+        if body == "later" { return none }          # it does not answer at all
+        alloc status := body == none ? REFUSED : OK
+        if body == none { body := to_bytes([]) }
+        if length(body) > most { body := body[:most] }
+        alloc moved := kind >= 0x80 ? length(body) : (status == OK ? most : 0)
+        return self.send(CONTROL, id, b[:3] + to_bytes([status]) + b[4:8] + little(moved, 2) + (kind >= 0x80 ? body : to_bytes([])))
+    }
+
+    proc went_on(address) { return none }
+
+    # The device has something to say on an IN endpoint. A message ends a transfer, even one
+    # that wants more.
+    proc say(address, message) {
+        if not has_key(self.has, address) { self.has[address] := [] }
+        append(self.has[address], message)
+        return self.give(address)
+    }
+
+    # Whatever is asked for and there.
+    proc give(address) {
+        loop has_key(self.waits, address) and length(self.waits[address]) > 0 {
+            alloc [id, most] := self.waits[address][0]
+            if self.refuses(address) {
+                list_pop(self.waits[address], 0)
+                self.send(BULK, id, self.bulk_head(address, REFUSED, 0))
+                continue
+            }
+            if not has_key(self.has, address) or length(self.has[address]) == 0 { return none }
+            alloc message := self.has[address][0]
+            list_pop(self.waits[address], 0)
+            alloc part := length(message) > most ? message[:most] : message
+            if length(part) < length(message) {
+                self.has[address][0] := message[most:]
+            } else {
+                list_pop(self.has[address], 0)
+            }
+            self.send(BULK, id, self.bulk_head(address, OK, length(part)) + part)
+        }
+        return none
+    }
+
+    proc bulk_head(address, status, n) { return to_bytes([address, status]) + little(n & 0xFFFF, 2) + little(0, 4) + little(n >> 16, 2) }
+
+    # Something for an interrupt endpoint.
+    proc call(address, message) { return self.send(NEWS, 0, to_bytes([address, OK]) + little(length(message), 2) + message) }
+
+    proc on_bulk(id, b) {
+        alloc address := b[0]
+        alloc n := from_little(b, 2, 2) | (from_little(b, 8, 2) << 16)
+        if address >= 0x80 {
+            if not has_key(self.waits, address) { self.waits[address] := [] }
+            append(self.waits[address], [id, n])
+            return self.give(address)
+        }
+        alloc status := self.told(address, b[10:])
+        return self.send(BULK, id, self.bulk_head(address, status, status == OK ? n : 0))
+    }
+
+    proc start_over(config) {
+        self.config := config
+        self.settings := {}
+        self.waits := {}
+        self.has := {}
+        return self.changed()
+    }
+
+    proc serve() {
+        self.send(HELLO, 0, string_bytes("a device of tests/") + bytes_repeat(0, 46) + little(CAN, 4))
+        alloc greeted := false
+        loop true {
+            alloc head := self.take(greeted ? 16 : 12)
+            greeted := true
+            alloc [kind, n] := [from_little(head, 0, 4), from_little(head, 4, 4)]
+            alloc id := from_little(head, 8, length(head) - 8)
+            alloc b := n > 0 ? self.take(n) : to_bytes([])
+            if kind == HELLO {
+                self.tell_endpoints()
+                self.send(CONNECT, 0, to_bytes([self.speed, self.cls, 0, 0]) + little(self.numbers[0], 2) + little(self.numbers[1], 2) + little(0x123, 2))
+            } elif kind == RESET {
+                self.start_over(0)
+            } elif kind == SET_CONFIG {
+                self.start_over(b[0] <= length(self.configs) ? b[0] : 1)
+                self.tell_endpoints()
+                self.send(CONFIG_IS, id, to_bytes([OK, self.config]))
+            } elif kind == GET_CONFIG {
+                self.send(CONFIG_IS, id, to_bytes([OK, self.config]))
+            } elif kind == SET_OTHER {
+                self.settings[b[0]] := b[1]
+                self.tell_endpoints()
+                self.changed()
+                self.send(OTHER_IS, id, to_bytes([OK, b[0], b[1]]))
+            } elif kind == GET_OTHER {
+                self.send(OTHER_IS, id, to_bytes([OK, b[0], self.setting(b[0])]))
+            } elif kind == START_NEWS or kind == STOP_NEWS {
+                self.send(NEWS_ARE, id, to_bytes([OK, b[0]]))
+            } elif kind == FORGET {
+                self.forget(id)
+            } elif kind == CONTROL {
+                self.on_control(id, b)
+            } elif kind == BULK {
+                self.on_bulk(id, b)
+            } elif kind == NEWS {
+                alloc status := self.told(b[0], b[4:])
+                self.send(NEWS, id, to_bytes([b[0], status]) + b[2:4])
+            }
+        }
+    }
+
+    # QEMU does not want the answer any more.
+    proc forget(id) {
+        for address in dict_keys(self.waits) {
+            for i, w in self.waits[address] {
+                if w[0] == id {
+                    list_pop(self.waits[address], i)
+                    return self.send(BULK, id, self.bulk_head(int(address), CANCELLED, 0))
+                }
+            }
+        }
+        return none
+    }
+
+    # Plug it in and be the device, until it is pulled out or QEMU ends.
+    proc run(socket) {
+        # QEMU needs a moment to see that the one before is gone.
+        alloc tries := 100
+        loop self.h == none {
+            try { self.h := tcp_connect("unix:" + socket, 0) } except e {
+                tries -= 1
+                if tries == 0 { panic(e) }
+                sleep_ms(100)
+            }
+        }
+        try { self.serve() } except e { if str_find(e, PULLED) < 0 { panic(e) } }
+        tcp_close(self.h)
+        self.h := none
+        return self.start_over(0)
+    }
+}

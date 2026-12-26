@@ -1,0 +1,776 @@
+# tools/os/kernel/usb_tree.omg
+#
+# Which USB devices there are, as files (raw-mode x86-64), where programs for Linux look for
+# them:
+#
+#   /dev/bus/usb/001/002                 the device itself: usb_calls.omg
+#   /sys/bus/usb/devices/1-3             a link to the device at port 3 of the first controller,
+#   /sys/bus/usb/devices/1-3.2           to the one at port 2 of the hub there,
+#   /sys/bus/usb/devices/1-3:1.0         and to interface 0 of its configuration 1
+#   /sys/devices/usb1/1-3/               the directory of the device: a file for each thing that
+#                                        it says, its interfaces, and with a hub what is on it
+#   /sys/dev/char/189:1                  the same link by its number
+#
+# As on Linux the controller itself is a hub, with number 1. Programs can look at it here, but
+# not open it.
+#
+# Programs that want to know when one comes or goes open a netlink socket (netlink.omg).
+#
+# Devices go at any time, so everything here is done in one stretch with interrupts off.
+
+# The directories. Which one it is is a number: this, and above it the interface (8 bits), the
+# number of the device (8) and the bus.
+alloc UT_LINKS         := 1               # /sys/bus/usb/devices
+alloc UT_NUMBERS       := 2               # /sys/dev/char
+alloc UT_BUSES         := 3               # /dev/bus/usb
+alloc UT_BUS           := 4               # /dev/bus/usb/001
+alloc UT_DEVICE        := 5
+alloc UT_IFACE         := 6
+
+alloc UT_SLOTS         := 64              # places for the names of one device in a list
+
+proc ut_place(kind, dev, iface) {
+    return kind | (iface << 8) | (__peek64(dev + UD_NUMBER) << 16) | (uf_bus(dev) << 24)
+}
+
+proc ut_kind(place) {
+    return place & 255
+}
+
+proc ut_iface(place) {
+    return (place >> 8) & 255
+}
+
+proc ut_bus(place) {
+    return place >> 24
+}
+
+# The device of a place, or 0.
+proc ut_dev(place) {
+    return uf_device(place >> 24, (place >> 16) & 255)
+}
+
+# === The Controller =========================================================
+
+# Its own record as a hub, in the way that Linux describes it: with USB 2, whatever its ports
+# can do. 0 without the memory for that.
+proc ut_hub(hc, ent) {
+    alloc dev := kcalloc(UD_SIZE)
+    alloc said := kcalloc(18 + 25)
+    alloc maker := kcalloc(32)
+    alloc model := kcalloc(32)
+    alloc serial := kcalloc(32)
+    if dev == 0 or said == 0 or maker == 0 or model == 0 or serial == 0 {
+        kfree(dev)
+        kfree(said)
+        kfree(maker)
+        kfree(model)
+        kfree(serial)
+        return 0
+    }
+    __poke64(said, 0x4001000902000112)          # 18 bytes, a device with USB 2.0, a hub
+    __poke64(said + 8, 0x0203010000021D6B)      # 1D6B:0002 is this kind of hub, and its three texts
+    __poke16(said + 16, 0x0101)
+    __poke32(said + 18, 0x00190209)             # a configuration of 25 bytes
+    __poke32(said + 22, 0xE0000101)             # with one interface
+    __poke64(said + 26, 0x0009010000040900)
+    __poke64(said + 34, 0x0004038105070000)     # with one endpoint
+    __poke8(said + 42, 12)
+    cstr_copy_omg(maker, HOST_SYSTEM, 32)
+    cstr_copy_omg(model, "xHCI Host Controller", 32)
+    pci_place(ent, serial)
+    __poke64(dev + UD_HC, hc)
+    __poke64(dev + UD_NUMBER, 1)
+    __poke64(dev + UD_SPEED, USB_HIGH)
+    __poke64(dev + UD_KIND, USB_IS_HUB)
+    __poke64(dev + UD_HUB_PORTS, __peek64(hc + HC_PORTS))
+    __poke64(dev + UD_MAKER, maker)
+    __poke64(dev + UD_MODEL, model)
+    __poke64(dev + UD_SERIAL, serial)
+    __poke64(dev + UD_SAID, said)
+    __poke64(dev + UD_SAID_LEN, 43)
+    __poke64(dev + UD_CONFIG, said + 18)
+    __poke64(dev + UD_CONFIG_LEN, 25)
+    __poke64(dev + UD_CONFIG_NUMBER, 1)
+    __poke8(dev + UD_DRIVERS, UF_HUB)
+    return dev
+}
+
+# The controller of this bus as a hub, or 0. Interrupts are off.
+proc ut_hub_of(bus) {
+    alloc hc := xhci_first
+    loop hc != 0 {
+        if __peek64(hc + HC_NUM) == bus - 1 { return __peek64(hc + HC_HUB) }
+        hc := __peek64(hc + HC_NEXT)
+    }
+    return 0
+}
+
+# === Names ==================================================================
+
+proc ut_is_hub(dev) {
+    return __peek64(dev + UD_NUMBER) == 1
+}
+
+# The hub that a device is on, or 0 when it is the controller itself.
+proc ut_parent(dev) {
+    if __peek64(dev + UD_PARENT) != 0 { return __peek64(dev + UD_PARENT) }
+    return ut_is_hub(dev) ? 0 : __peek64(__peek64(dev + UD_HC) + HC_HUB)
+}
+
+# "1-3.2", or "usb1" for the controller, as text at `out`. Returns the end.
+proc ut_name(dev, out) {
+    if ut_is_hub(dev) {
+        cstr_copy_omg(out, "usb", 8)
+        return out + 3 + fmt_dec(out + 3, uf_bus(dev))
+    }
+    out += fmt_dec(out, uf_bus(dev))
+    __poke8(out, 45)
+    out += 1
+    out += fmt_dec(out, __peek64(dev + UD_ROOT))
+    alloc i := 0
+    loop i < __peek64(dev + UD_DEPTH) {
+        __poke8(out, 46)
+        out += 1
+        out += fmt_dec(out, __lsr(__peek64(dev + UD_ROUTE), i * 4) & 15)
+        i += 1
+    }
+    return out
+}
+
+# "1-3.2:1.0"
+proc ut_iface_name(dev, iface, out) {
+    if ut_is_hub(dev) {
+        out += fmt_dec(out, uf_bus(dev))
+        out += cstr_copy_omg(out, "-0", 8)
+    } else {
+        out := ut_name(dev, out)
+    }
+    __poke8(out, 58)
+    out += 1
+    out += fmt_dec(out, __peek64(dev + UD_CONFIG_NUMBER))
+    __poke8(out, 46)
+    out += 1
+    return out + fmt_dec(out, iface)
+}
+
+# The path of a device below /sys. Returns the end.
+proc ut_path(dev, out) {
+    alloc parent := ut_parent(dev)
+    if parent == 0 { return ut_name(dev, out + cstr_copy_omg(out, "/sys/devices/", PATH_MAX)) }
+    out := ut_path(parent, out)
+    __poke8(out, 47)
+    return ut_name(dev, out + 1)
+}
+
+# The place whose name is the `n` bytes at `name`: a device or an interface. 0 if there is none.
+proc ut_named(name, n) {
+    alloc text := kmalloc(128)
+    if text == 0 { return 0 }
+    alloc found := 0
+    alloc dev := ut_next(0, -1)
+    loop dev != 0 and found == 0 {
+        if ut_name(dev, text) - text == n and __memcmp(name, text, n) == 0 { found := ut_place(UT_DEVICE, dev, 0) }
+        alloc iface := found == 0 ? ut_next_iface(dev, 0) : -1
+        loop iface >= 0 and found == 0 {
+            if ut_iface_name(dev, iface, text) - text == n and __memcmp(name, text, n) == 0 { found := ut_place(UT_IFACE, dev, iface) }
+            iface := ut_next_iface(dev, iface + 1)
+        }
+        dev := ut_next(ut_key(dev) + 1, -1)
+    }
+    kfree(text)
+    return found
+}
+
+# The first interface of a device from this number on, or -1.
+proc ut_next_iface(dev, number) {
+    loop number < UF_IFACES {
+        if uf_interface(dev, number, -1) != 0 { return number }
+        number += 1
+    }
+    return -1
+}
+
+# The first device from this bus and number (bus << 7 | number) on. With a `parent` only of
+# those on this hub, and with -1 of all.
+proc ut_next(from, parent) {
+    alloc best := 0
+    alloc least := 1 << 62
+    alloc hc := xhci_first
+    loop hc != 0 {
+        alloc slot := 0
+        loop slot <= XH_SLOT_MOST {
+            alloc dev := slot == 0 ? __peek64(hc + HC_HUB) : __peek64(__peek64(hc + HC_DEVS) + slot * 8)
+            slot += 1
+            if dev == 0 or __peek64(dev + UD_NUMBER) == 0 { continue }
+            alloc key := ut_key(dev)
+            if key >= from and key < least and (parent == -1 or ut_parent(dev) == parent) {
+                best := dev
+                least := key
+            }
+        }
+        hc := __peek64(hc + HC_NEXT)
+    }
+    return best
+}
+
+proc ut_key(dev) {
+    return (uf_bus(dev) << 7) | __peek64(dev + UD_NUMBER)
+}
+
+# === Paths ==================================================================
+
+# Which directory the first `n` bytes of a path are, or 0.
+proc ut_dir(path, n) {
+    n := list_trim(path, n)
+    if xhci_first == 0 { return 0 }
+    if n == 20 and cstr_starts_omg(path, "/sys/bus/usb/devices") != 0 { return UT_LINKS }
+    if n == 13 and cstr_starts_omg(path, "/sys/dev/char") != 0 { return UT_NUMBERS }
+    if cstr_starts_omg(path, "/dev/bus/usb") != 0 {
+        if n == 12 { return UT_BUSES }
+        alloc bus := n == 16 and __peek8(path + 12) == 47 ? uf_three_digits(path + 13) : 0
+        return bus >= 1 and bus <= xhci_count ? UT_BUS | (bus << 24) : 0
+    }
+    if n < 17 or cstr_starts_omg(path, "/sys/devices/usb") == 0 { return 0 }
+    alloc flags := hal_irq_save()
+    alloc place := ut_dir_in(path + 13, path + n)
+    hal_irq_restore(flags)
+    return place
+}
+
+# What comes behind "/sys/devices/": each name is one of what is in the directory before.
+proc ut_dir_in(at, end) {
+    alloc place := 0
+    alloc above := 0                            # the device whose directory it is
+    loop at < end {
+        loop at < end and __peek8(at) == 47 { at += 1 }
+        alloc n := 0
+        loop at + n < end and __peek8(at + n) != 47 { n += 1 }
+        if ut_kind(place) == UT_IFACE { return 0 }
+        place := ut_named(at, n)
+        if place == 0 { return 0 }
+        alloc dev := ut_dev(place)
+        if (ut_kind(place) == UT_IFACE ? dev : ut_parent(dev)) != above { return 0 }
+        above := dev
+        at += n
+    }
+    return place
+}
+
+# The path of a directory, for listing.omg. One that is gone has a path that leads nowhere.
+proc ut_dir_path(place, out) {
+    alloc kind := ut_kind(place)
+    if kind == UT_BUS {
+        cstr_copy_omg(out, "/dev/bus/usb/", PATH_MAX)
+        uf_put_digits(out + 13, ut_bus(place))
+        __poke8(out + 16, 0)
+        return 16
+    }
+    alloc flags := hal_irq_save()
+    alloc dev := ut_dev(place)
+    if dev != 0 {
+        alloc end := ut_path(dev, out)
+        if kind == UT_IFACE {
+            __poke8(end, 47)
+            ut_iface_name(dev, ut_iface(place), end + 1)
+        }
+    }
+    hal_irq_restore(flags)
+    if dev == 0 { cstr_copy_omg(out, "/sys/devices/gone", PATH_MAX) }
+    return cstr_len(out)
+}
+
+# Where the last name of the first `n` bytes of a path starts.
+proc ut_last(path, n) {
+    loop n > 0 and __peek8(path + n - 1) != 47 { n -= 1 }
+    return n
+}
+
+# If the first `n` bytes of a path are one of the links: where it leads, written to `out`.
+# Returns the length of that, or 0.
+proc ut_link(path, n, out) {
+    alloc last := ut_last(path, n)
+    if last < 2 or last == n { return 0 }
+    alloc dir := ut_dir(path, last)
+    alloc kind := ut_kind(dir)
+    alloc name := path + last
+    alloc place := 0
+    if kind == UT_DEVICE or kind == UT_IFACE {
+        if n - last == 9 and __memcmp(name, omg_cstr("subsystem"), 9) == 0 {
+            return cstr_copy_omg(out, "/sys/bus/usb", PATH_MAX)
+        }
+        if n - last != 6 or __memcmp(name, omg_cstr("driver"), 6) != 0 { return 0 }
+        alloc driver := ut_driver(dir)
+        if driver == 0 { return 0 }
+        cstr_copy_omg(out, "/sys/bus/usb/drivers/", PATH_MAX)
+        return cstr_cat_omg(out, driver, PATH_MAX)
+    }
+    alloc flags := hal_irq_save()
+    if kind == UT_LINKS { place := ut_named(name, n - last) }
+    if kind == UT_NUMBERS {
+        alloc dev := ut_next(0, -1)
+        alloc text := kmalloc(32)
+        loop text != 0 and dev != 0 and place == 0 {
+            if ut_number_name(dev, text) == n - last and __memcmp(name, text, n - last) == 0 { place := ut_place(UT_DEVICE, dev, 0) }
+            dev := ut_next(ut_key(dev) + 1, -1)
+        }
+        kfree(text)
+    }
+    hal_irq_restore(flags)
+    return place == 0 ? 0 : ut_dir_path(place, out)
+}
+
+proc ut_number_name(dev, out) {
+    alloc n := cstr_copy_omg(out, "189:", 16)
+    return n + fmt_dec(out + n, ((uf_bus(dev) - 1) << 7) + __peek64(dev + UD_NUMBER) - 1)
+}
+
+# The name of the driver that a device or an interface has, or 0. Programs that have an
+# interface count as one, too.
+proc ut_driver(place) {
+    alloc flags := hal_irq_save()
+    alloc dev := ut_dev(place)
+    alloc name := 0
+    if dev != 0 {
+        if ut_kind(place) == UT_DEVICE {
+            name := "usb"
+        } elif __peek8(dev + UD_DRIVERS + ut_iface(place)) != 0 {
+            name := uf_driver_name(__peek8(dev + UD_DRIVERS + ut_iface(place)))
+        } elif uf_owner(dev, ut_iface(place)) != 0 {
+            name := "usbfs"
+        }
+    }
+    hal_irq_restore(flags)
+    return name
+}
+
+# For link_follow: put what the first link in a path leads to in its place. Returns 1 if there
+# was one, 0, or an error.
+proc ut_follow(path, last, target) {
+    if cstr_starts_omg(path, "/sys/bus/usb/") == 0 and cstr_starts_omg(path, "/sys/dev") == 0 { return 0 }
+    alloc end := path + 1
+    loop __peek8(end) != 0 {
+        end += path_name_len(end, PATH_MAX)
+        alloc behind := end
+        loop __peek8(behind) == 47 { behind += 1 }
+        if __peek8(end) == 0 and last == 0 { return 0 }
+        alloc n := ut_link(path, end - path, target)
+        if n != 0 { return procfd_go_on(path, target, n, end) }
+        end := behind
+    }
+    return 0
+}
+
+# For link_read: the text of a link. As on Linux it starts from where the link is.
+proc ut_link_text(path, out) {
+    alloc target := kmalloc(PATH_MAX)
+    if target == 0 { return 0 - ENOMEM }
+    alloc r := 0 - EINVAL
+    if ut_link(path, cstr_len(path), target) != 0 {
+        __poke8(out, 0)
+        alloc at := path + 5                    # behind "/sys/"
+        loop __peek8(at) != 0 {
+            if __peek8(at) == 47 { cstr_cat_omg(out, "../", PATH_MAX) }
+            at += 1
+        }
+        r := cstr_cat(out, target + 5, PATH_MAX)
+    }
+    kfree(target)
+    return r
+}
+
+# === Lists ==================================================================
+
+# For listing.omg: the first name in the directory `place` from position `at` on, written to
+# `out`. Returns its position << 8 | its type, or -1 when there are no more.
+proc ut_list(place, at, out) {
+    alloc flags := hal_irq_save()
+    alloc r := ut_list_in(place, at, out)
+    hal_irq_restore(flags)
+    return r
+}
+
+proc ut_list_in(place, at, out) {
+    alloc kind := ut_kind(place)
+    if kind == UT_BUSES {
+        if at >= xhci_count { return -1 }
+        uf_put_digits(out, at + 1)
+        return (at << 8) | DIRENT_DIR
+    }
+    if kind == UT_LINKS { return ut_list_links(at, out) }
+    if kind == UT_NUMBERS {
+        alloc dev := ut_next(at, -1)
+        if dev == 0 { return -1 }
+        ut_number_name(dev, out)
+        return (ut_key(dev) << 8) | DIRENT_LINK
+    }
+    if kind == UT_BUS {
+        alloc bus := ut_bus(place)
+        alloc dev := ut_next((bus << 7) + at, -1)
+        if dev == 0 or uf_bus(dev) != bus { return -1 }
+        uf_put_digits(out, __peek64(dev + UD_NUMBER))
+        return (__peek64(dev + UD_NUMBER) << 8) | DIRENT_DEVICE
+    }
+    alloc dev := ut_dev(place)
+    if dev == 0 { return -1 }
+    if at < UT_SLOTS {
+        loop at < UT_SLOTS {
+            alloc type := ut_file_name(place, dev, at, out)
+            if type != 0 { return (at << 8) | type }
+            at += 1
+        }
+    }
+    if kind == UT_IFACE { return -1 }
+    if at < 2 * UT_SLOTS {
+        alloc iface := ut_next_iface(dev, at - UT_SLOTS)
+        if iface >= 0 {
+            ut_iface_name(dev, iface, out)
+            return ((UT_SLOTS + iface) << 8) | DIRENT_DIR
+        }
+        at := 2 * UT_SLOTS
+    }
+    # What is on it, if it is a hub.
+    dev := ut_next((ut_bus(place) << 7) + at - 2 * UT_SLOTS, dev)
+    if dev == 0 { return -1 }
+    ut_name(dev, out)
+    return ((2 * UT_SLOTS + __peek64(dev + UD_NUMBER)) << 8) | DIRENT_DIR
+}
+
+# Devices and interfaces, each device followed by its interfaces.
+proc ut_list_links(at, out) {
+    alloc dev := ut_next(at // UT_SLOTS, -1)
+    loop dev != 0 {
+        alloc key := ut_key(dev)
+        alloc slot := key == at // UT_SLOTS ? at & (UT_SLOTS - 1) : 0
+        if slot == 0 {
+            ut_name(dev, out)
+            return ((key * UT_SLOTS) << 8) | DIRENT_LINK
+        }
+        alloc iface := ut_next_iface(dev, slot - 1)
+        if iface >= 0 {
+            ut_iface_name(dev, iface, out)
+            return ((key * UT_SLOTS + iface + 1) << 8) | DIRENT_LINK
+        }
+        dev := ut_next(key + 1, -1)
+    }
+    return -1
+}
+
+proc ut_files(kind) {
+    if kind == UT_IFACE {
+        return omg_cstr("bAlternateSetting bInterfaceClass bInterfaceNumber bInterfaceProtocol bInterfaceSubClass bNumEndpoints driver modalias subsystem uevent ")
+    }
+    return omg_cstr("bConfigurationValue bDeviceClass bDeviceProtocol bDeviceSubClass bMaxPacketSize0 bMaxPower bNumConfigurations bNumInterfaces bcdDevice bmAttributes busnum configuration descriptors dev devnum devpath driver idProduct idVendor manufacturer maxchild product rx_lanes serial speed subsystem tx_lanes uevent version ")
+}
+
+# Name number `i` in the directory of a device or an interface: its type, or 0.
+proc ut_file_name(place, dev, i, out) {
+    alloc at := ut_files(ut_kind(place))
+    loop i > 0 and __peek8(at) != 0 {
+        at := listed_next(at)
+        i -= 1
+    }
+    if __peek8(at) == 0 { return 0 }
+    alloc n := listed_next(at) - at - 1
+    __memcpy(out, at, n)
+    __poke8(out + n, 0)
+    if cstr_eq_omg(out, "subsystem") != 0 { return DIRENT_LINK }
+    if cstr_eq_omg(out, "driver") != 0 { return ut_driver(place) == 0 ? 0 : DIRENT_LINK }
+    if ut_text_of(out) != 0 and __peek64(dev + ut_text_of(out)) == 0 { return 0 }
+    return DIRENT_FILE
+}
+
+# === Files ==================================================================
+
+# Where a device keeps the text of this file, or 0 for the others.
+proc ut_text_of(name) {
+    if cstr_eq_omg(name, "manufacturer") != 0 { return UD_MAKER }
+    if cstr_eq_omg(name, "product") != 0 { return UD_MODEL }
+    if cstr_eq_omg(name, "serial") != 0 { return UD_SERIAL }
+    return 0
+}
+
+# `digits` hexadecimal digits, large ones when `ten` is 65 and small ones with 97.
+proc ut_hex(t, n, digits, ten) {
+    loop digits > 0 {
+        digits -= 1
+        alloc digit := (n >> (digits * 4)) & 15
+        text_char(t, digit < 10 ? 48 + digit : ten + digit - 10)
+    }
+    return 0
+}
+
+# The text of one of the files, for text.omg.
+proc ut_text(t, path) {
+    alloc n := cstr_len(path)
+    alloc last := ut_last(path, n)
+    if last == n { return 0 - ENOENT }
+    alloc place := ut_dir(path, last)
+    if ut_kind(place) != UT_DEVICE and ut_kind(place) != UT_IFACE { return 0 - ENOENT }
+    alloc flags := hal_irq_save()
+    alloc dev := ut_dev(place)
+    alloc r := 0 - ENOENT
+    if dev != 0 and __peek64(dev + UD_SAID) != 0 {
+        if cstr_eq_omg(path + last, "uevent") != 0 {
+            r := ut_uevent(t, place, dev, 10)
+        } elif ut_kind(place) == UT_DEVICE {
+            r := ut_device_text(t, dev, path + last)
+        } else {
+            r := ut_iface_text(t, dev, ut_iface(place), path + last)
+        }
+    }
+    hal_irq_restore(flags)
+    return r
+}
+
+proc ut_device_text(t, dev, name) {
+    alloc said := __peek64(dev + UD_SAID)
+    alloc config := __peek64(dev + UD_CONFIG)
+    if cstr_eq_omg(name, "descriptors") != 0 { return text_bytes(t, said, __peek64(dev + UD_SAID_LEN)) }
+    alloc text := ut_text_of(name)
+    if text != 0 {
+        if __peek64(dev + text) == 0 { return 0 - ENOENT }
+        text_cstr(t, __peek64(dev + text))
+    } elif cstr_eq_omg(name, "busnum") != 0 {
+        text_dec(t, uf_bus(dev))
+    } elif cstr_eq_omg(name, "devnum") != 0 {
+        text_dec(t, __peek64(dev + UD_NUMBER))
+    } elif cstr_eq_omg(name, "dev") != 0 {
+        alloc at := text_room(t, 32)
+        if at != 0 { __poke64(t + T_LEN, __peek64(t + T_LEN) + ut_number_name(dev, at)) }
+    } elif cstr_eq_omg(name, "devpath") != 0 {
+        alloc at := text_room(t, 64)
+        if ut_is_hub(dev) {
+            text_dec(t, 0)
+        } elif at != 0 {
+            ut_name(dev, at)
+            alloc skip := 0
+            loop __peek8(at + skip) != 45 { skip += 1 }
+            alloc end := cstr_copy(at, at + skip + 1, 64)
+            __poke64(t + T_LEN, __peek64(t + T_LEN) + end)
+        }
+    } elif cstr_eq_omg(name, "speed") != 0 {
+        text_say(t, ut_speed(__peek64(dev + UD_SPEED)))
+    } elif cstr_eq_omg(name, "rx_lanes") != 0 or cstr_eq_omg(name, "tx_lanes") != 0 {
+        text_dec(t, __peek64(dev + UD_SPEED) > USB_HIGH + 2 ? 2 : 1)
+    } elif cstr_eq_omg(name, "configuration") != 0 {
+        if __peek64(dev + UD_CONFIG_TEXT) == 0 { return 0 }     # not even a line
+        text_cstr(t, __peek64(dev + UD_CONFIG_TEXT))
+    } elif cstr_eq_omg(name, "maxchild") != 0 {
+        text_dec(t, __peek64(dev + UD_HUB_PORTS))
+    } elif cstr_eq_omg(name, "version") != 0 {
+        # In front of a digit alone there is a space.
+        alloc high := __peek8(said + 3)
+        if high < 16 { text_char(t, 32) }
+        ut_hex(t, high, high < 16 ? 1 : 2, 97)
+        text_char(t, 46)
+        ut_hex(t, __peek8(said + 2), 2, 97)
+    } elif cstr_eq_omg(name, "idVendor") != 0 {
+        ut_hex(t, __peek16(said + 8), 4, 97)
+    } elif cstr_eq_omg(name, "idProduct") != 0 {
+        ut_hex(t, __peek16(said + 10), 4, 97)
+    } elif cstr_eq_omg(name, "bcdDevice") != 0 {
+        ut_hex(t, __peek16(said + 12), 4, 97)
+    } elif cstr_eq_omg(name, "bDeviceClass") != 0 {
+        ut_hex(t, __peek8(said + 4), 2, 97)
+    } elif cstr_eq_omg(name, "bDeviceSubClass") != 0 {
+        ut_hex(t, __peek8(said + 5), 2, 97)
+    } elif cstr_eq_omg(name, "bDeviceProtocol") != 0 {
+        ut_hex(t, __peek8(said + 6), 2, 97)
+    } elif cstr_eq_omg(name, "bNumConfigurations") != 0 {
+        text_dec(t, __peek8(said + 17))
+    } elif cstr_eq_omg(name, "bMaxPacketSize0") != 0 {
+        # With USB 3 it is a power of two.
+        text_dec(t, __peek8(said + 7))
+    } elif cstr_eq_omg(name, "bConfigurationValue") != 0 {
+        if config != 0 { text_dec(t, __peek8(config + 5)) }
+    } elif cstr_eq_omg(name, "bNumInterfaces") != 0 {
+        if config != 0 { text_dec_wide(t, __peek8(config + 4), 2, 32) }
+    } elif cstr_eq_omg(name, "bmAttributes") != 0 {
+        if config != 0 { ut_hex(t, __peek8(config + 7), 2, 97) }
+    } elif cstr_eq_omg(name, "bMaxPower") != 0 {
+        if config != 0 {
+            text_dec(t, __peek8(config + 8) * (__peek64(dev + UD_SPEED) > USB_HIGH ? 8 : 2))
+            text_say(t, "mA")
+        }
+    } else {
+        return 0 - ENOENT
+    }
+    # Without a configuration these are empty.
+    if config == 0 and __peek64(t + T_LEN) == 0 { return 0 }
+    return text_char(t, 10)
+}
+
+# In millions of bits a second.
+proc ut_speed(speed) {
+    if speed == USB_LOW { return "1.5" }
+    if speed == USB_FULL { return "12" }
+    if speed == USB_HIGH { return "480" }
+    if speed == USB_HIGH + 1 { return "5000" }
+    return speed < USB_HIGH + 4 ? "10000" : "20000"
+}
+
+proc ut_iface_text(t, dev, iface, name) {
+    alloc at := uf_interface(dev, iface, __peek8(dev + UD_SETTINGS + iface))
+    if at == 0 { return 0 - ENOENT }
+    if cstr_eq_omg(name, "bInterfaceNumber") != 0 {
+        ut_hex(t, iface, 2, 97)
+    } elif cstr_eq_omg(name, "bAlternateSetting") != 0 {
+        text_dec_wide(t, __peek8(at + 3), 2, 32)
+    } elif cstr_eq_omg(name, "bNumEndpoints") != 0 {
+        ut_hex(t, __peek8(at + 4), 2, 97)
+    } elif cstr_eq_omg(name, "bInterfaceClass") != 0 {
+        ut_hex(t, __peek8(at + 5), 2, 97)
+    } elif cstr_eq_omg(name, "bInterfaceSubClass") != 0 {
+        ut_hex(t, __peek8(at + 6), 2, 97)
+    } elif cstr_eq_omg(name, "bInterfaceProtocol") != 0 {
+        ut_hex(t, __peek8(at + 7), 2, 97)
+    } elif cstr_eq_omg(name, "modalias") != 0 {
+        ut_alias(t, dev, at)
+    } else {
+        return 0 - ENOENT
+    }
+    return text_char(t, 10)
+}
+
+# The name by which Linux would look for a driver for this interface.
+proc ut_alias(t, dev, at) {
+    alloc said := __peek64(dev + UD_SAID)
+    text_say(t, "usb:v")
+    ut_hex(t, __peek16(said + 8), 4, 65)
+    text_say(t, "p")
+    ut_hex(t, __peek16(said + 10), 4, 65)
+    text_say(t, "d")
+    ut_hex(t, __peek16(said + 12), 4, 65)
+    text_say(t, "dc")
+    ut_hex(t, __peek8(said + 4), 2, 65)
+    text_say(t, "dsc")
+    ut_hex(t, __peek8(said + 5), 2, 65)
+    text_say(t, "dp")
+    ut_hex(t, __peek8(said + 6), 2, 65)
+    text_say(t, "ic")
+    ut_hex(t, __peek8(at + 5), 2, 65)
+    text_say(t, "isc")
+    ut_hex(t, __peek8(at + 6), 2, 65)
+    text_say(t, "ip")
+    ut_hex(t, __peek8(at + 7), 2, 65)
+    text_say(t, "in")
+    return ut_hex(t, __peek8(at + 2), 2, 65)
+}
+
+# What programs that look for devices want to know, one after the other with `end` behind each.
+proc ut_uevent(t, place, dev, end) {
+    alloc said := __peek64(dev + UD_SAID)
+    alloc whole := ut_kind(place) == UT_DEVICE
+    alloc driver := ut_driver(place)
+    if whole {
+        text_say(t, "MAJOR=189")
+        text_char(t, end)
+        text_say(t, "MINOR=")
+        text_dec(t, ((uf_bus(dev) - 1) << 7) + __peek64(dev + UD_NUMBER) - 1)
+        text_char(t, end)
+        text_say(t, "DEVNAME=bus/usb/")
+        ut_digits(t, uf_bus(dev))
+        text_char(t, 47)
+        ut_digits(t, __peek64(dev + UD_NUMBER))
+        text_char(t, end)
+    }
+    text_say(t, whole ? "DEVTYPE=usb_device" : "DEVTYPE=usb_interface")
+    text_char(t, end)
+    if driver != 0 {
+        text_say(t, "DRIVER=")
+        text_say(t, driver)
+        text_char(t, end)
+    }
+    text_say(t, "PRODUCT=")
+    alloc i := 8
+    loop i < 14 {
+        alloc v := __peek16(said + i)
+        if i > 8 { text_char(t, 47) }
+        ut_hex(t, v, v < 16 ? 1 : (v < 256 ? 2 : (v < 4096 ? 3 : 4)), 97)
+        i += 2
+    }
+    text_char(t, end)
+    text_say(t, "TYPE=")
+    ut_kinds(t, said + 4)
+    text_char(t, end)
+    if whole {
+        text_say(t, "BUSNUM=")
+        ut_digits(t, uf_bus(dev))
+        text_char(t, end)
+        text_say(t, "DEVNUM=")
+        ut_digits(t, __peek64(dev + UD_NUMBER))
+        return text_char(t, end)
+    }
+    alloc at := uf_interface(dev, ut_iface(place), __peek8(dev + UD_SETTINGS + ut_iface(place)))
+    if at == 0 { return 0 }
+    text_say(t, "INTERFACE=")
+    ut_kinds(t, at + 5)
+    text_char(t, end)
+    text_say(t, "MODALIAS=")
+    ut_alias(t, dev, at)
+    return text_char(t, end)
+}
+
+proc ut_digits(t, n) {
+    return text_dec_wide(t, n, 3, 48)
+}
+
+# Three bytes: class, subclass and protocol.
+proc ut_kinds(t, at) {
+    text_dec(t, __peek8(at))
+    text_char(t, 47)
+    text_dec(t, __peek8(at + 1))
+    text_char(t, 47)
+    return text_dec(t, __peek8(at + 2))
+}
+
+# === News ===================================================================
+
+alloc ut_serial        := 0
+
+# Tell the programs that listen (netlink.omg) that a device and its interfaces are there now,
+# or that they are not any more. With `whole` 0 it is only about the interfaces.
+proc ut_news(dev, added, whole) {
+    alloc flags := hal_irq_save()
+    if __peek64(dev + UD_NUMBER) != 0 and __peek64(dev + UD_SAID) != 0 {
+        if added and whole { ut_tell(dev, ut_place(UT_DEVICE, dev, 0), "add") }
+        alloc iface := ut_next_iface(dev, 0)
+        loop iface >= 0 {
+            ut_tell(dev, ut_place(UT_IFACE, dev, iface), added ? "add" : "remove")
+            iface := ut_next_iface(dev, iface + 1)
+        }
+        if added == 0 and whole { ut_tell(dev, ut_place(UT_DEVICE, dev, 0), "remove") }
+    }
+    return hal_irq_restore(flags)
+}
+
+proc ut_tell(dev, place, what) {
+    ut_serial += 1
+    if netlink_listens() == 0 { return 0 }
+    alloc path := kmalloc(PATH_MAX)
+    alloc t := text_new(512)
+    if path != 0 and t != 0 {
+        ut_dir_path(place, path)
+        text_say(t, what)
+        text_char(t, 64)
+        text_cstr(t, path + 4)                  # without "/sys"
+        text_char(t, 0)
+        text_say(t, "ACTION=")
+        text_say(t, what)
+        text_char(t, 0)
+        text_say(t, "DEVPATH=")
+        text_cstr(t, path + 4)
+        text_char(t, 0)
+        text_say(t, "SUBSYSTEM=usb")
+        text_char(t, 0)
+        ut_uevent(t, place, dev, 0)
+        text_say(t, "SEQNUM=")
+        text_dec(t, ut_serial)
+        text_char(t, 0)
+    }
+    # Whoever listens finds out when something is missing.
+    netlink_news(t == 0 or path == 0 ? 0 : t)
+    text_free(t)
+    return kfree(path)
+}
