@@ -23,7 +23,8 @@ part of the suite, because it needs both of them and their models:
 ```sh
 pip install numpy scipy faster-whisper vosk
 bin/omg --build tools/speech/say.omg omg-say
-python3 tests/speech/hear.py tests/speech/hear-1.txt ./omg-say --wav {}
+python3 tests/speech/hear.py tests/speech/hear/en-1.txt ./omg-say --wav {}
+python3 tests/speech/hear.py --language de tests/speech/hear/de-1.txt ./omg-say --language de --wav {}
 ```
 
 `{}` is where the name of the file goes that is to be written; the
@@ -31,11 +32,13 @@ sentence comes last. `--vosk DIR` is the model for vosk, which has to be
 fetched by hand (`vosk-model-small-en-us-0.15`); without it only whisper
 listens.
 
-On 2026-12-25, words that were written down wrongly. The numbers in
-`phones.omg` were tuned on `hear-1.txt` (and on single words) with
-whisper; `hear-2.txt` was only used to look:
+### English
 
-| | Words a minute | `hear-1.txt`: whisper, vosk | `hear-2.txt`: whisper, vosk |
+On 2026-12-25, words that were written down wrongly. The numbers in
+`phones.omg` were tuned on `en-1.txt` (and on single words) with
+whisper; `en-2.txt` was only used to look:
+
+| | Words a minute | `en-1.txt`: whisper, vosk | `en-2.txt`: whisper, vosk |
 | - | - | - | - |
 | omg-say | 153 to 157 | 12 and 56 of 226 | 12 and 52 of 212 |
 | espeak-ng 1.51, `-s 160` | 167 to 169 | 43 and 108 | 31 and 84 |
