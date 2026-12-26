@@ -7,6 +7,7 @@
 #   service  requests to the login service, with stand-ins for the window
 #            server, the login screen and the shell that say what is in
 #            greeter-N.txt and shell-N.txt
+#   guest    a system that was started from a stick for a try logs in by itself
 #   screen   the real ones: a new system, its first user, who adds
 #            somebody in the settings, and that one logs in
 #
@@ -120,6 +121,19 @@ echo "\$USER \$*" >> "$LG/service/sticks"
 cat > /dev/null
 EOF
 
+# --- a system from a stick, for a try (tools/os/stick) ---
+
+mkdir -p "$LG/guest/bin" "$LG/guest/root/proc"
+echo "cpus=1 guest=007 sound=off" > "$LG/guest/root/proc/cmdline"
+cp "$LG/service/bin/omg-desktop" "$LG/service/bin/omg-sticks" "$LG/guest/bin/"
+lg_wrapper "$LG/guest" omg-greeter <<< "echo \"somebody is asked who they are\"; touch '$LG/guest/done'; exec sleep 100"
+lg_wrapper "$LG/guest" omg-shell <<EOF
+echo "shell: \$USER \${HOME#$LG}, \$OMG_SESSION"
+[ "\$(bash "$LG/next" "$LG/guest" shell)" = 1 ] && exit 3
+touch "$LG/guest/done"
+exec sleep 100
+EOF
+
 # --- and with the real programs ---
 
 lg_wrapper "$LG/screen" omg-desktop <<EOF
@@ -161,6 +175,7 @@ lg_display=$((200 + $$ % 700))
     "$LG/bin/users_test" files "$LG/files" > "$LG/files.out" 2>&1 &
     lg_login "$LG/service" $lg_display &
     lg_login "$LG/screen" $((lg_display + 1)) &
+    lg_login "$LG/guest" $((lg_display + 2)) &
     wait
 )
 for name in service screen; do
@@ -186,6 +201,9 @@ assert_eq "somebody restarts the computer" '{"do":"reboot"}' "$(cat "$LG/service
 assert_eq "and the firmware starts Windows then, once" "07 00 00 00 01 00" \
     "$(od -An -tx1 "$LG/service/root/sys/firmware/efi/efivars/BootNext-8be4df61-93ca-11d2-aa0d-00e098032b8c" | sed 's/^ *//')"
 assert_eq "nobody needs a password for USB sticks" "root --talk --for 1000:1000" "$(cat "$LG/service/sticks" 2>&1)"
+assert_eq "a system from a stick has a guest, who is logged in at once" "shell: guest /guest/root/home/guest, first" "$(grep "shell:\|asked" "$LG/guest/log" | head -n 1)"
+assert_eq "a shell that has crashed knows that it is not the first" "shell: guest /guest/root/home/guest, again" "$(grep "shell:\|asked" "$LG/guest/log" | sed 1d)"
+assert_contains "without a password" "guest::" "$(cat "$LG/guest/root/etc/shadow")"
 lg_same screen "a new system asks who uses it, and lets them in"
 assert_eq "home directories are for their owners" "700 700" \
     "$(stat -c %a "$LG/screen/root/home/"{ada,linus} 2>/dev/null | tr '\n' ' ' | sed 's/ $//')"
