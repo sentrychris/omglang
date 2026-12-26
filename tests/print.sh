@@ -37,7 +37,7 @@ build_part() {
     "$OMG_NATIVE" --check "$1.omg" > "$2.check" 2>&1
     "$OMG_NATIVE" --build "$1.omg" "$2" > "$2.build" 2>&1
 }
-PARTS=(tools/print/print tests/print/{parts,printer,raster,dialog_test})
+PARTS=(tools/print/print tests/print/{parts,printer,raster,dialog_test,names})
 JOBS=""
 for part in "${PARTS[@]}"; do
     build_part "$part" "$W/bin/${part##*/}" &
@@ -123,6 +123,17 @@ printer_start photo photo; PHOTO_PORT=$PORT
 printer_start pdf pdf; PDF_PORT=$PORT
 printer_start driver driver; DRIVER_PORT=$PORT
 assert_eq "without a printer" "lp: no printer is chosen, and none is found on this network. Choose one with: printers default NAME" "$(echo x | "$LP" 2>&1)"
+# Only Linux has all addresses that begin with 127.
+if [ "$(uname -s)" = "Linux" ]; then
+    "$W/bin/names" > "$W/names.out" 2>&1 < /dev/null &
+    PRINTER_PIDS="$PRINTER_PIDS $!"
+    wait_for port cat "$W/names.out"
+    assert_eq "printers that make themselves known, sorted by name" \
+        "  attic     needs a driver   Old One;  Kitchen   on this network  Ink 5;  Upstairs  on this network  Laser 200" \
+        "$(OMG_NAMES_PORT=$(sed -n 's/^port //p' "$W/names.out") "$PRINTERS" 2>&1 | paste -sd ';')"
+    assert_eq "with two or more nobody chooses for people" "lp: no printer is chosen: there is attic, Kitchen, Upstairs. Choose one with: printers default NAME" \
+        "$(echo x | OMG_NAMES_PORT=$(sed -n 's/^port //p' "$W/names.out") "$LP" 2>&1)"
+fi
 assert_eq "a printer by the address of a computer" "Office Laser: ipp://127.0.0.1:$OFFICE_PORT/ipp/print" "$("$PRINTERS" add "127.0.0.1:$OFFICE_PORT" 2>&1)"
 assert_eq "one by its own address, with a name of my choice" "Photos: ipp://127.0.0.1:$PHOTO_PORT/ipp/print" "$("$PRINTERS" add "ipp://127.0.0.1:$PHOTO_PORT/ipp/print" Photos 2>&1)"
 "$PRINTERS" add "127.0.0.1:$PDF_PORT" > /dev/null
