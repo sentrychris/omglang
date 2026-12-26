@@ -748,7 +748,8 @@ elsewhere. ([Details](agents/language.md#names-in-an-open-folder))
 
 What cannot be done is a `ValueError`, also when there is no more room:
 `file_write`, `file_close`, `emit` and `print` raise one when the disk
-is full, and a file that cannot be read is not an empty one. (`emit` in
+is full, `file_close` also when a folder on another device or computer
+does not take the file after all, and a file that cannot be read is not an empty one. (`emit` in
 JavaScript cannot raise it. There the program ends with a message and
 exit code 1.)
 

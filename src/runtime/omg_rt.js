@@ -2217,9 +2217,14 @@ function omg_file_truncate(handle, size) {
 
 function omg_file_close(handle) {
     const h = _omg_file_of(handle, 'file_close');
-    _omg_file_flush(h);
-    if (h.made !== undefined) _omg_fs.closeSync(h.made);
     _omg_handles.delete(Number(handle));
+    try { _omg_file_flush(h); }
+    finally {
+        if (h.made !== undefined) {
+            try { _omg_fs.closeSync(h.made); }
+            catch (e) { if (e.code !== 'EBADF' && e.code !== 'EINTR') omg_panic('ValueError', 'file_close: ' + (e.code || 'error')); }
+        }
+    }
     return null;
 }
 

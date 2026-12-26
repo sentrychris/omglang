@@ -774,7 +774,9 @@ the thing called `name` in a folder that `open_dir` has opened. See
 
 There is no `write_file`: open, write, close. A full disk is a
 ValueError from `file_write` or `file_close` (C writes some of it only
-then), and from `emit` and `print`; a program that catches nothing ends
+then, and folders of other computers and devices take a file or refuse
+it at the end: whoever moves a file must not delete the old one when
+`file_close` raises; the handle is closed all the same), and from `emit` and `print`; a program that catches nothing ends
 with exit code 1. In JavaScript output `emit` does not raise it, but the
 program still ends with a message and exit code 1. Opening a directory,
 and reading a file that was opened to write, are ValueErrors too.
