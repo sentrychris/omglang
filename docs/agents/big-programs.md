@@ -43,6 +43,7 @@ General rules for all of them:
 | `tools/lib/kinds.omg` | what a file is by its bytes: words for people, and a mime type |
 | `tools/lib/own.omg` | how a program starts itself once more, for a second process that does the long or risky part |
 | `tools/lib/keep.omg` | names and values on the disk that survive a crash and that several running programs share; only the owner can read them |
+| `tools/lib/shared.omg` | where the files are that come with programs, such as fonts: what belongs to the system comes before folders that can be anybody's |
 | `tools/test-all.omg` | runs the small tools once, cross-platform on Linux and Windows (cleans up its scratch dir) |
 
 Suite: `tests/run.sh tools`. More in `tools/README.md`.
