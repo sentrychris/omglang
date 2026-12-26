@@ -220,7 +220,9 @@ out, both end.
 - **The alphabet** that is on is in the bar for keyboards with two.
 - **The volume** is in the bar while a [sound server](sound/README.md)
   runs. A click shows a slider for everything and one for each program
-  that plays; the wheel over it changes the first by 5 %.
+  that plays; the wheel over it changes the first by 5 %. With several
+  sound cards it also says on which to play. It is not there on a
+  computer without a sound card.
 - **The battery** is in the bar of a computer that has one, with how full
   it is; a click says for how long that lasts. It comes from the files
   that Linux has for it (`/sys/class/power_supply`).
