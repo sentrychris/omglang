@@ -1,0 +1,1007 @@
+;;;omg
+
+# tests/gameboy/gameboy_test.omg
+#
+# Tests of the program that plays Game Boy games, tools/apps/gameboy, without
+# a window and without a loudspeaker: patches, reading games, what is kept,
+# when pictures and sound come, and the whole of it with the keys and the mouse
+# of a user. Run from the root of the repository:
+#
+#     omg --build tests/gameboy/gameboy_test.omg gameboy_test
+#     OMG_FONTS=tools/draw/fonts ./gameboy_test FOLDER
+#
+# FOLDER is where it may write. With --quick the user who does things at random
+# takes fewer steps. With --random SEED STEPS there is only that one, for a longer
+# hunt.
+
+import "std/test" as test
+import "std/json" as json
+import "../../tools/apps/gameboy/cartridge.omg" as cartridge
+import "../../tools/apps/gameboy/engine.omg" as engine
+import "../../tools/apps/gameboy/history.omg" as history
+import "../../tools/apps/gameboy/keep.omg" as keeping
+import "../../tools/apps/gameboy/keys.omg" as keys
+import "../../tools/apps/gameboy/machine.omg" as machine
+import "../../tools/apps/gameboy/pages.omg" as pages
+import "../../tools/draw/image.omg" as image
+import "../../tools/gb/core.omg" as gb
+import "../../tools/gb/patch.omg" as patch
+import "../../tools/lib/sum32.omg" as sum32
+import "../../tools/ui/ui.omg" as ui
+import "made.omg" as made
+
+alloc t := test.suite("gameboy")
+alloc folder := args[1]
+alloc now := [1000]                    # the clock of everything, in ms
+
+proc same(what, got, want) { return t.eq(got, want, what) }
+proc holds(what, yes) { return t.check(yes, what) }
+proc fails(what, fn, text) {
+    alloc said := "nothing"
+    try { fn() } except e { said := f"{e}" }
+    return t.check(str_find(said, text) >= 0, f"{what}: {said}")
+}
+
+alloc seed := [1]
+proc random(n) {
+    seed[0] := (seed[0] * 1103515245 + 12345) & 0x7FFFFFFF
+    return (seed[0] >> 8) % n
+}
+
+proc fresh_folder(name) {
+    alloc p := f"{folder}/{name}"
+    empty(p)
+    make_dir(p)
+    return p
+}
+proc empty(p) {
+    alloc info := file_info(p)
+    if info == none { return none }
+    if info.kind != "dir" { return file_remove(p) }
+    for name in read_dir(p) { empty(p + "/" + name) }
+    return remove_dir(p)
+}
+
+alloc PUZZLE := made.game("PUZZLE", 1)
+alloc OTHER := made.game("OTHER", 2)
+
+# --- patches ----------------------------------------------------------------------------------
+
+proc le32(v) { return to_bytes([v & 255, v >> 8 & 255, v >> 16 & 255, v >> 24 & 255]) }
+proc sum(b) { return sum32.add(0, b, 0, length(b)) }
+proc number(v) {
+    alloc out := []
+    loop true {
+        alloc x := v & 127
+        v := v >> 7
+        if v == 0 {
+            append(out, x | 128)
+            return to_bytes(out)
+        }
+        append(out, x)
+        v -= 1
+    }
+}
+# Patches that lead from `a` to `b`, as simple as they can be.
+proc make_ips(a, b) {
+    alloc out := string_bytes("PATCH")
+    alloc i := 0
+    loop i < length(b) {
+        if i < length(a) and a[i] == b[i] {
+            i += 1
+            continue
+        }
+        alloc from := i
+        # its place must not look like the end
+        if from == 0x454F46 { from -= 1 }
+        loop i < length(b) and (i >= length(a) or a[i] != b[i]) and i - from < 65535 { i += 1 }
+        alloc piece := b[from:i]
+        alloc place := to_bytes([from >> 16, from >> 8 & 255, from & 255])
+        alloc one := true
+        for x in piece { if x != piece[0] { one := false } }
+        if one and length(piece) > 3 {
+            out := out + place + to_bytes([0, 0, length(piece) >> 8, length(piece) & 255, piece[0]])
+        } else { out := out + place + to_bytes([length(piece) >> 8, length(piece) & 255]) + piece }
+    }
+    out := out + string_bytes("EOF")
+    if length(b) < length(a) { out := out + to_bytes([length(b) >> 16, length(b) >> 8 & 255, length(b) & 255]) }
+    return out
+}
+proc make_ups(a, b) {
+    alloc out := string_bytes("UPS1") + number(length(a)) + number(length(b))
+    alloc size := length(a) > length(b) ? length(a) : length(b)
+    proc at(x, i) { return i < length(x) ? x[i] : 0 }
+    alloc last := 0
+    alloc i := 0
+    loop i < size {
+        if at(a, i) == at(b, i) {
+            i += 1
+            continue
+        }
+        out := out + number(i - last)
+        loop i < size and at(a, i) != at(b, i) {
+            append(out, at(a, i) ^ at(b, i))
+            i += 1
+        }
+        append(out, 0)
+        i += 1
+        last := i
+    }
+    out := out + le32(sum(a)) + le32(sum(b))
+    return out + le32(sum(out))
+}
+# All four kinds of steps: `steps` are [kind, how long, from where or the bytes].
+proc make_bps(a, b, steps) {
+    alloc out := string_bytes("BPS1") + number(length(a)) + number(length(b)) + number(4) + string_bytes("note")
+    alloc from := 0
+    alloc back := 0
+    for s in steps {
+        out := out + number(s[1] - 1 << 2 | s[0])
+        if s[0] == 1 { out := out + s[2] }
+        if s[0] >= 2 {
+            alloc by := s[2] - (s[0] == 2 ? from : back)
+            out := out + number(by < 0 ? (0 - by) << 1 | 1 : by << 1)
+            if s[0] == 2 { from := s[2] + s[1] } else { back := s[2] + s[1] }
+        }
+    }
+    out := out + le32(sum(a)) + le32(sum(b))
+    return out + le32(sum(out))
+}
+
+proc test_patches() {
+    seed[0] := 11
+    alloc a := bytes_repeat(0, 3000)
+    for i in 0..3000 { a[i] := random(256) }
+    proc changed(size) {
+        alloc b := bytes_repeat(0, size)
+        for i in 0..size { b[i] := i < 3000 ? a[i] : random(256) }
+        for k in 0..12 {
+            alloc at := random(size)
+            alloc n := random(40)
+            alloc v := random(3) == 0 ? random(256) : -1
+            for i in at..(at + n < size ? at + n : size) { b[i] := v < 0 ? random(256) : v }
+        }
+        return b
+    }
+    alloc good := 0
+    for size in [3000, 3000, 4100, 3001, 2100, 200] {
+        alloc b := changed(size)
+        if patch.apply(a, make_ips(a, b)) == b { good += 1 }
+        alloc u := make_ups(a, b)
+        if patch.apply(a, u) == b { good += 1 }
+        if size != 3000 and patch.apply(b, u) == a { good += 1 }
+        if size == 3000 and patch.apply(b, u) == a { good += 1 }
+    }
+    same("IPS and UPS, and UPS back", good, 18)
+    alloc b := a[100:200] + a[0:50] + string_bytes("abcabcabcabcabc") + a[165:200] + a[100:140]
+    alloc p := make_bps(a, b, [[2, 100, 100], [2, 50, 0], [1, 3, string_bytes("abc")], [3, 12, 150], [0, 35, 0], [3, 40, 0]])
+    same("BPS, with what repeats itself", patch.apply(a, p) == b, true)
+    same("which kind", [patch.kind(p), patch.kind(make_ips(a, a)), patch.kind(make_ups(a, a)), patch.kind(a), patch.kind(to_bytes([]))], ["bps", "ips", "ups", "", ""])
+    fails("no patch", proc() { patch.apply(a, a) }, "this is no patch")
+    alloc u2 := make_ups(a, changed(3000))
+    alloc other := a[:]
+    other[5] := other[5] ^ 1
+    fails("UPS for another game", proc() { patch.apply(other, u2) }, "another game")
+    fails("BPS for another game", proc() { patch.apply(other, p) }, "another game")
+    fails("IPS that makes it larger than all games", proc() { patch.apply(bytes_repeat(0, 0x4000001), make_ips(a, a)) }, "too large")
+    # broken ones: they are refused or, where nothing tells (IPS), do what they say
+    alloc bad := 0
+    for k in 0..600 {
+        alloc from := [make_ips(a, b), u2, p][k % 3][:]
+        if random(2) == 0 { from := from[:random(length(from))] } else { from[random(length(from))] := random(256) }
+        if random(2) == 0 and length(from) > 20 and k % 3 > 0 {
+            # with the right sum, so that more of it is read
+            from := from[:length(from) - 4] + le32(sum(from[:length(from) - 4]))
+        }
+        try {
+            alloc got := patch.apply(a, from)
+            if k % 3 > 0 and sum(got) != patch.four(from, length(from) - 8) and sum(got) != patch.four(from, length(from) - 12) { bad += 1 }
+        } except e {
+            if str_find(f"{e}", "the patch") < 0 and str_find(f"{e}", "this is no patch") < 0 { bad += 1  emit e }
+        }
+    }
+    same("600 broken patches", bad, 0)
+}
+
+# --- games from the disk ------------------------------------------------------------------------
+
+proc test_cartridges() {
+    alloc dir := fresh_folder("games")
+    alloc p := made.make(dir + "/Puzzle One.GB", PUZZLE)
+    alloc c := cartridge.read(p)
+    same("a game", [c.name, c.kind, c.rom == PUZZLE, c.patched, c.trouble, c.save], ["Puzzle One", "gb", true, "", "", dir + "/Puzzle One.sav"])
+    c := cartridge.read(made.pack(dir + "/two.zip", [["read me.txt", string_bytes("hello")], ["b/other.gb", OTHER], ["a/puzzle.gb", PUZZLE]]))
+    same("in a ZIP file: the first one", [c.name, c.kind, c.rom == PUZZLE, c.save], ["two", "gb", true, dir + "/two.sav"])
+    same("without an ending: by what is in it", cartridge.read(made.make(dir + "/thing.bin", PUZZLE)).kind, "gb")
+    alloc hyper := cartridge.read("own:hyper-star")
+    same("... for the Advance too", cartridge.read(made.make(dir + "/thing2.bin", hyper.rom)).kind, "gba")
+    same("the two that come with it have no file for a save", [hyper.save, hyper.kind, cartridge.read("own:star-boy").kind], ["", "gba", "gbc"])
+    fails("a ZIP file without one", proc() { cartridge.read(made.pack(dir + "/none.zip", [["a.txt", string_bytes("hello")]])) }, "there is no game in it")
+    fails("no ZIP file at all", proc() { cartridge.read(made.make(dir + "/bad.zip", string_bytes("hello"))) }, "")
+    fails("a text", proc() { cartridge.read(made.make(dir + "/a.txt", string_bytes("hello"))) }, "this is no game")
+    fails("a text that says it is one", proc() { cartridge.read(made.make(dir + "/a.gb", string_bytes("hello"))) }, "this is no game")
+    fails("nothing there", proc() { cartridge.read(dir + "/gone.gb") }, "gone.gb")
+
+    # changes beside it
+    alloc b := PUZZLE[:]
+    b[0x3000] := 77
+    made.make(dir + "/Puzzle One.ips", make_ips(PUZZLE, b))
+    c := cartridge.read(p)
+    same("with an IPS file beside it", [c.patched, c.rom == b, c.save], ["Puzzle One.ips", true, dir + "/Puzzle One.sav"])
+    made.make(dir + "/Puzzle One.bps", make_ups(PUZZLE, b))
+    same("one that knows its game is taken before", cartridge.read(p).patched, "Puzzle One.bps")
+    made.make(dir + "/Puzzle One.bps", make_ups(OTHER, b))
+    c := cartridge.read(p)
+    same("one that does not fit: the game without it", [c.patched, c.rom == PUZZLE], ["", true])
+    same("... and it says so", c.trouble, "Puzzle One.bps: the patch is for another game, or for another edition of it")
+    same("the game on the disk is as it was", made.read(p) == PUZZLE, true)
+    same("endings", [cartridge.is_game(n) for n in ["a.gb", "A.GBC", "b.gba", "c.zip", "gb", "d.gb.txt", ".gb"]], [true, true, true, false, false, false, false])
+}
+
+# --- going back ---------------------------------------------------------------------------------
+
+proc test_history() {
+    seed[0] := 5
+    alloc h := history.History(6000)
+    same("nothing at first", [h.back(), h.count()], [none, 0])
+    alloc all := []
+    alloc b := bytes_repeat(0, 1001)
+    for i in 0..400 {
+        b := b[:]
+        for k in 0..random(6) { b[random(length(b))] := random(256) }
+        if random(40) == 0 { b := b + to_bytes([1, 2, 3]) }
+        h.add(b)
+        append(all, b)
+    }
+    alloc n := h.count()
+    holds(f"{n} are kept in the memory it may use", n > 30 and n < 400 and h.size + length(b) <= 6000)
+    alloc right := 0
+    for i in 0..n { if h.back() == all[length(all) - 1 - i] { right += 1 } }
+    same("each as it was, the last one first", right, n)
+    same("then there is nothing", [h.back(), h.count(), h.size], [none, 0, 0])
+    alloc small := history.History(10)
+    small.add(b)
+    small.add(b)
+    same("one is always there", [small.count(), small.back() == b], [1, true])
+}
+
+# --- what is kept -------------------------------------------------------------------------------
+
+proc test_keep() {
+    alloc dir := fresh_folder("keep")
+    alloc k := keeping.Keep(dir + "/deep/er")
+    k.set("volume", 40)
+    k.played("12ab-5", "Puzzle", "/x/puzzle.gb", "gb", 1000)
+    k.played("99-7", "Other", "/x/other.gba", "gba", 2000)
+    k.add_time("12ab-5", 61)
+    k.played("12ab-5", "Puzzle 2", "/y/puzzle.gb", "gb", 3000)
+    k.store("12ab-5", "1.state", to_bytes([1, 2, 3]))
+    alloc again := keeping.Keep(dir + "/deep/er")
+    same("settings", [again.get("volume", 100, proc(v) { return v <= 100 }), again.get("volume", 100, proc(v) { return v > 50 }), again.get("volume", "a", proc(v) { return true }), again.get("none", 7, none)], [40, 100, "a", 7])
+    same("games, the last one first", [[g.id, g.name, g.path, g.seconds] for g in again.games], [["12ab-5", "Puzzle 2", "/y/puzzle.gb", 61], ["99-7", "Other", "/x/other.gba", 0]])
+    same("what belongs to them", [again.load("12ab-5", "1.state"), again.load("12ab-5", "2.state"), again.has("99-7", "1.state")], [to_bytes([1, 2, 3]), none, false])
+    again.forget("12ab-5")
+    same("off the list, and nothing is lost", [length(again.games), again.has("12ab-5", "1.state")], [1, true])
+    for text in ["", "5", "[1, 2]", "{\"a\": ", "[{\"id\": \"../..\", \"name\": \"a\", \"path\": \"b\", \"kind\": \"gb\", \"at\": 1, \"seconds\": 1}]", "[{\"id\": 5}]", "{\"volume\": \"loud\", \"keys\": 5}"] {
+        made.make(dir + "/games.json", string_bytes(text))
+        made.make(dir + "/settings.json", string_bytes(text))
+        alloc bad := keeping.Keep(dir)
+        same("anything may be in the files", [bad.games, bad.get("volume", 100, proc(v) { return v <= 100 })], [[], 100])
+    }
+    # in a folder that cannot be one
+    alloc none_there := keeping.Keep(dir + "/games.json/x")
+    same("nowhere to write", [none_there.store("1-1", "a", to_bytes([1])), none_there.has("1-1", "a")], [false, false])
+}
+
+# --- playing ------------------------------------------------------------------------------------
+
+proc new_engine(dir, rate) {
+    alloc e := engine.Engine(made.Speaker(now, rate), keeping.Keep(dir))
+    e.clock := proc() { return now[0] * 1000 }
+    return e
+}
+# So many ms go by, and the engine is called when it wants to be.
+proc pass(e, ms) {
+    alloc end := now[0] + ms
+    loop now[0] < end {
+        alloc wait := e.step()
+        if wait < 1 { wait := 1 }
+        now[0] := now[0] + wait > end ? end : now[0] + wait
+    }
+    return none
+}
+proc frame() { return gb.read_mem(0xC000) | gb.read_mem(0xC001) << 8 }
+proc between(v, low, high) { return v >= low and v <= high }
+
+proc test_time() {
+    alloc dir := fresh_folder("time")
+    alloc p := made.make(dir + "/puzzle.gb", PUZZLE)
+    for rate in [44100, 43900, 44300] {
+        alloc e := new_engine(dir + "/state", rate)
+        same("it begins", e.open(p, false), false)
+        pass(e, 1000)
+        alloc from := e.pictures
+        pass(e, 20_000)
+        # 59.73 in a second by the clock, and the sound may pull it by half a percent
+        alloc want := 20_000_000 // machine.FRAME
+        holds(f"{e.pictures - from} pictures in 20 seconds, sound at {rate}", between(e.pictures - from, want * 994 // 1000 - 1, want * 1006 // 1000 + 1))
+        same("the sound never runs dry, and there is never too much", [e.speaker.dry, e.speaker.opened, e.speaker.most < 44100 * 170 // 1000, between(e.written - e.speaker.played(), 44100 * 35 // 1000, 44100 * 90 // 1000)], [0, 1, true, true])
+        alloc quiet := 0
+        for v in e.speaker.taken[44100 // 5:] { quiet := v == e.speaker.taken[0] ? quiet + 1 : 0 }
+        holds("the tone is there", length(e.speaker.taken) > 44100 * 19 and quiet < 100)
+        e.close()
+        same("closed", [e.speaker.is_open, e.step()], [false, 1000])
+    }
+
+    # a computer that stops for a moment
+    alloc e := new_engine(dir + "/state", 44100)
+    e.open(p, false)
+    pass(e, 1000)
+    alloc from := e.pictures
+    now[0] := now[0] + 60
+    e.step()
+    same("60 ms late: all of them, and one is seen", e.pictures - from, 4)
+    pass(e, 1000)
+    from := e.pictures
+    now[0] := now[0] + 5000
+    e.step()
+    same("5 s late: they are not made up for", e.pictures - from, 1)
+    pass(e, 3000)
+    holds("the sound is there again", e.speaker.dry >= 1 and e.speaker.playing)
+    e.speaker.least := 1 << 30
+    e.speaker.dry := 0
+    pass(e, 3000)
+    same("... without gaps", e.speaker.dry, 0)
+
+    # a pause
+    e.hold(true)
+    from := e.pictures
+    pass(e, 2000)
+    same("held", [e.pictures - from, e.running()], [0, false])
+    e.advance()
+    same("one picture", e.pictures - from, 1)
+    e.hold(false)
+    pass(e, 1000)
+    holds("and on, not faster than before", between(e.pictures - from, 59, 62))
+
+    # faster
+    e.quick := 3
+    e.set_fast(true)
+    from := e.pictures
+    pass(e, 1000)
+    holds(f"three times as fast: {e.pictures - from}", between(e.pictures - from, 176, 181))
+    e.set_fast(false)
+    from := e.pictures
+    pass(e, 1000)
+    holds("and as before", between(e.pictures - from, 58, 62))
+    e.set_speed(2)
+    from := e.pictures
+    pass(e, 1000)
+    holds("twice", between(e.pictures - from, 118, 121))
+    e.set_speed(1)
+    pass(e, 500)
+
+    # back
+    alloc at := frame()
+    e.set_back(true)
+    pass(e, 1000)
+    alloc went := at - frame()
+    holds(f"{went} pictures back in a second", between(went, 120, 170))
+    e.set_back(false)
+    at := frame()
+    pass(e, 1000)
+    holds("and from there on", between(frame() - at, 58, 62))
+    at := frame()
+    same("two seconds back at once", [e.back_by(2), between(at - frame(), 110, 125)], [true, true])
+    e.set_back(true)
+    pass(e, 60_000)
+    same("as far as it goes", between(frame(), 4, 7), true)
+    pass(e, 1000)
+    same("... and it stays there", between(frame(), 4, 7), true)
+    e.set_back(false)
+    pass(e, 500)
+    holds("from the beginning again", between(frame(), 30, 40))
+    e.close()
+
+    # loudness
+    same("half as loud, a quarter of the strength", [engine.louder([1000, -1000, 32767, -32768], 4, 50), engine.louder([1000, 5], 1, 100), engine.louder([9], 1, 0)], [[250, -250, 8191, -8192], [1000], [0]])
+
+    # a loudspeaker that is not there, goes away, or stands still
+    e := new_engine(dir + "/state", 44100)
+    e.speaker.broken := true
+    e.open(p, false)
+    pass(e, 1000)
+    holds("no loudspeaker: it is played without, and says nothing", between(e.pictures, 59, 61) and e.troubles == 0)
+    e.speaker.broken := false
+    e.listen()
+    pass(e, 1000)
+    same("until the user wants one", e.speaker.opened, 1)
+    e.speaker.gone := true
+    pass(e, 1000)
+    holds("it goes away", between(e.pictures, 176, 182) and e.troubles == 1 and not e.speaker.is_open)
+    e.speaker.gone := false
+    e.listen()
+    pass(e, 1000)
+    e.speaker.stuck := true
+    from := e.pictures
+    pass(e, 5000)
+    holds(f"it stands still: {e.pictures - from} pictures", between(e.pictures - from, 285, 305) and e.troubles == 2)
+    e.close()
+}
+
+# What the battery keeps, saved states, and going on.
+proc test_saves() {
+    alloc dir := fresh_folder("saves")
+    alloc p := made.make(dir + "/puzzle.gb", PUZZLE)
+    alloc sav := dir + "/puzzle.sav"
+    alloc e := new_engine(dir + "/state", 44100)
+    e.open(p, true)
+    pass(e, 4000)
+    same("nothing is written while the game writes nothing", file_exists(sav), false)
+    proc tap(name) {
+        e.press(name, true)
+        pass(e, 100)
+        e.press(name, false)
+        pass(e, 100)
+    }
+    tap("a")
+    same("the game saves, and is let finish that", file_exists(sav), false)
+    pass(e, 700)
+    alloc b := made.read(sav)
+    holds("then it is on the disk", length(b) == 8192 and b[2] == 0 and between(b[0], 220, 255))
+    tap("a")
+    pass(e, 700)
+    same("not again at once", made.read(sav)[2], 0)
+    pass(e, 3000)
+    same("but soon", made.read(sav)[2], 1)
+    # a game that never stops writing
+    e.press("b", true)
+    alloc before := made.read(sav)[3]
+    pass(e, 9000)
+    same("one that never stops writes", made.read(sav)[3], before)
+    pass(e, 2000)
+    holds("... every ten seconds", made.read(sav)[3] != before)
+    e.press("b", false)
+    pass(e, 5000)
+
+    # leaving, and going on
+    tap("a")
+    alloc was := frame()
+    e.close()
+    same("closing writes at once", made.read(sav)[2], 2)
+    alloc old := e.keep.game(e.id)
+    same("a game that was closed", [e.game, e.running(), old], [none, false, none])
+    pass(e, 5000)
+    e.open(p, true)
+    holds("it goes on where it was", between(frame() - was, 0, 1) and gb.read_mem(0xA002) == 2)
+    e.close()
+    e.open(p, false)
+    same("or from the beginning, with its save", [frame() < 3, e.machine.battery()[2]], [true, 2])
+    e.close()
+    # somebody has played it with another program since
+    alloc other := made.read(sav)
+    other[2] := 9
+    made.make(sav, other)
+    same("a save that is another one counts more", [e.open(p, true), frame() < 3, e.machine.battery()[2]], [false, true, 9])
+    pass(e, 5000)
+    same("and stays as it is", made.read(sav) == other, true)
+
+    # saved states
+    same("nothing there", e.load(3), false)
+    pass(e, 1000)
+    alloc at := frame()
+    same("saved", e.save(3), true)
+    pass(e, 2000)
+    alloc late := frame()
+    same("loaded: the next picture after it", [e.load(3), frame()], [true, at + 1])
+    same("and undone", [e.undo(), frame()], [true, late + 1])
+    same("and that too", [e.undo(), frame() - at < 4], [true, true])
+    alloc im := image.png(e.keep.load(e.id, "3.png"))
+    same("with a picture", [im[0], im[1]], [160, 144])
+    same("a state of no use", [e.put(to_bytes([1, 2, 3])), e.put(bytes_repeat(7, 100000)), frame() - at < 4], [false, false, true])
+    tap("a")
+    pass(e, 5000)
+    same("another save", made.read(sav)[2], 10)
+    e.load(3)
+    pass(e, 5000)
+    same("what a state has in the battery's memory counts then", made.read(sav)[2], 9)
+    e.restart()
+    same("from the beginning", [frame() < 3, e.machine.battery()[2], e.undo(), frame() > 100], [true, 9, true, true])
+    e.close()
+
+    # the state of one game is none of another
+    alloc q := made.make(dir + "/other.gb", OTHER)
+    e.open(q, true)
+    e.save(1)
+    e.open(p, false)
+    same("they do not share places", e.load(1), false)
+    # the same game with another name
+    e.open(made.make(dir + "/renamed.gb", PUZZLE), false)
+    same("a game with another name is the same", e.keep.has(e.id, "3.state"), true)
+    e.close()
+
+    # a folder that cannot be written to: a folder has the name of the new save
+    alloc r := made.make(dir + "/disc.gb", PUZZLE)
+    made.make(dir + "/disc.sav", other)
+    make_dir(dir + "/disc.sav.new")
+    e := new_engine(dir + "/state2", 44100)
+    e.open(r, false)
+    pass(e, 500)
+    same("its save is read", e.machine.battery()[2], 9)
+    tap("a")
+    pass(e, 1000)
+    same("the save goes into our folder", [e.troubles, made.read(dir + "/disc.sav")[2], e.keep.load(e.id, "battery.sav")[2], e.battery_file()], [0, 9, 10, f"{dir}/state2/games/{e.id}/battery.sav"])
+    e.close()
+    same("and is found there", [e.open(r, false), e.machine.battery()[2]], [false, 10])
+    e.close()
+    # and where there is no place at all
+    made.make(dir + "/file", string_bytes("x"))
+    e := new_engine(dir + "/file/state", 44100)
+    e.open(r, false)
+    tap("a")
+    pass(e, 1000)
+    same("nowhere: it says so, once", [e.troubles, str_find(e.trouble, "The save of the game could not be written") == 0], [1, true])
+    remove_dir(dir + "/disc.sav.new")
+    pass(e, 20_000)
+    same("and tries it again", [e.troubles, made.read(dir + "/disc.sav")[2]], [1, 10])
+    same("a state cannot be saved there", e.save(1), false)
+    e.close()
+
+    # another console after it
+    e := new_engine(dir + "/state", 44100)
+    e.open("own:hyper-star", true)
+    pass(e, 500)
+    same("the Advance", [e.machine.w, e.machine.h, between(e.pictures, 28, 32), e.troubles], [240, 160, true, 0])
+    e.save(1)
+    e.open(p, true)
+    same("and back", [e.machine.w, e.machine.kind, e.put(e.keep.load(engine.id_of(cartridge.read("own:hyper-star").rom), "1.state"))], [160, "gb", false])
+    e.close()
+}
+
+# --- the window -------------------------------------------------------------------------------
+
+proc find_in(d, role, name) {
+    if d.role == role and d.name == name { return d }
+    for k in d.kids {
+        alloc r := find_in(k, role, name)
+        if r != none { return r }
+    }
+    return none
+}
+# The names that begin with this.
+proc starts_with(d, text, out) {
+    if str_find(d.name, text) == 0 { append(out, d.name) }
+    for k in d.kids { starts_with(k, text, out) }
+    return out
+}
+proc spot(win, role, name) {
+    alloc d := find_in(win.describe(), role, name)
+    if d == none { raise(f"there is no {role} {name} in\n{win.outline()}") }
+    return d
+}
+alloc CODES := {x: 53, z: 52, a: 38, s: 39, r: 27, q: 24, w: 25, up: 111, down: 116, left: 113, right: 114, enter: 36, tab: 23, space: 65, backspace: 22, shift: 50}
+proc hold_down(win, text, held) {
+    alloc code := has_key(CODES, text) ? CODES[text] : 99
+    win.handle(["press", text, held, code])
+    win.handle(["key", text, held, code])
+    return win.tick()
+}
+proc let_go(win, text) {
+    win.handle(["keyup", text, 0, has_key(CODES, text) ? CODES[text] : 99])
+    return win.tick()
+}
+# One key, such as "a", "f5" or "Ctrl+Shift+z".
+proc press(win, text) {
+    alloc held := 0
+    for m in [["Shift+", 1], ["Ctrl+", 2], ["Alt+", 4]] {
+        if str_find(text, m[0]) == 0 {
+            held |= m[1]
+            text := text[length(m[0]):]
+        }
+    }
+    hold_down(win, text, held)
+    return let_go(win, text)
+}
+proc click(win, role, name) { return click_with(win, role, name, 1, 1) }
+proc click_with(win, role, name, button, times) {
+    now[0] := now[0] + 1000                    # or it would be a double click
+    alloc r := spot(win, role, name).rect
+    alloc x := r[0] + r[2] // 2
+    alloc y := r[1] + r[3] // 2
+    win.handle(["move", x, y])
+    for i in 0..times {
+        win.handle(["down", x, y, button, 0])
+        win.handle(["up", x, y, button, 0])
+        now[0] := now[0] + 50
+    }
+    return win.tick()
+}
+# Something of a menu.
+proc choose(win, names) {
+    click(win, "menuitem", names[0])
+    for n in names[1:] { click(win, find_in(win.describe(), "menuitemcheckbox", n) == none ? "menuitem" : "menuitemcheckbox", n) }
+    return none
+}
+proc go_by(m, ms) {
+    alloc end := now[0] + ms
+    loop now[0] < end {
+        now[0] := now[0] + 4
+        m.win.tick()
+    }
+    return none
+}
+proc open_window(home, w, h) {
+    alloc win := ui.Window(pages.NAME, w, h)
+    win.clock := proc() { return now[0] }
+    alloc e := new_engine(home + "/state", 44100)
+    alloc p := pages.Pages(win, {engine: e, keep: e.keep, home: home})
+    win.show(p.root)
+    win.tick()
+    return p
+}
+# A desktop where windows can fill the screen.
+proc with_full(win) {
+    alloc full := [false]
+    win.set_full := proc(yes) {
+        full[0] := yes
+        win.handle(["resize", yes ? 1024 : 640, yes ? 600 : 480])
+        return true
+    }
+    win.is_full := proc() { return full[0] }
+    return none
+}
+proc titles(m) { return [i.title for i in m.tiles.items] }
+
+proc test_window() {
+    alloc home := fresh_folder("home")
+    make_dir(home + "/Games")
+    make_dir(home + "/Games/Old")
+    make_dir(home + "/Pictures")
+    alloc p := made.make(home + "/Games/Puzzle.gb", PUZZLE)
+    made.make(home + "/Games/Old/Other.gbc", OTHER)
+    made.make(home + "/Games/text.txt", string_bytes("hello"))
+    made.pack(home + "/Games/packed.zip", [["x.gb", OTHER]])
+    alloc m := open_window(home, 720, 535)
+    alloc win := m.win
+    alloc e := m.engine
+    same("the games there are", titles(m), ["Puzzle", "packed", "Other", "STAR BOY", "HYPER STAR ADVANCE"])
+    same("nothing is played", [m.some(), win.title], [false, "OMG Boy"])
+    click_with(win, "option", "Puzzle, Game Boy", 1, 2)
+    go_by(m, 1000)
+    same("two clicks play one", [m.some(), win.title, m.screen.shown, m.list.shown, between(frame(), 55, 70)], [true, "Puzzle - OMG Boy", true, false, true])
+    same("... and nothing else", m.says.text, "")
+    same("the picture is as large as it can be", m.screen.box[3], m.screen.h)
+
+    # keys
+    hold_down(win, "x", 0)
+    hold_down(win, "right", 0)
+    go_by(m, 50)
+    same("two at once", gb.read_mem(0xC002), 1 | 16)
+    let_go(win, "x")
+    go_by(m, 50)
+    same("one of them comes up", gb.read_mem(0xC002), 16)
+    let_go(win, "right")
+    alloc all := 0
+    for k in ["x", "z", "backspace", "enter", "right", "left", "up", "down"] {
+        hold_down(win, k, 0)
+        go_by(m, 50)
+        all := all * 2 + (gb.read_mem(0xC002) == [1, 2, 4, 8, 16, 32, 64, 128][str_find("xzbertud", k == "enter" ? "e" : k == "right" ? "r" : k == "left" ? "t" : k[0]) ?? 0] ? 1 : 0)
+        let_go(win, k)
+    }
+    same("all eight", all, 255)
+    hold_down(win, "x", 0)
+    go_by(m, 50)
+    click(win, "menuitem", "Play")
+    go_by(m, 200)
+    alloc at := frame()
+    go_by(m, 500)
+    same("a menu holds the game", frame(), at)
+    press(win, "escape")
+    go_by(m, 100)
+    same("and nothing is down any more", [gb.read_mem(0xC002), frame() > at], [0, true])
+
+    # Space, one picture, faster, back
+    press(win, "space")
+    go_by(m, 100)
+    at := frame()
+    go_by(m, 500)
+    same("Space holds it", [frame(), m.how.text], [at, "Paused"])
+    press(win, ".")
+    go_by(m, 50)
+    same("one picture", frame(), at + 1)
+    press(win, "space")
+    go_by(m, 500)
+    holds("and on", frame() > at + 20 and m.how.text == "")
+    hold_down(win, "tab", 0)
+    at := frame()
+    go_by(m, 1000)
+    holds("Tab: four times as fast", between(frame() - at, 230, 242) and m.how.text == "Fast forward")
+    let_go(win, "tab")
+    hold_down(win, "r", 0)
+    at := frame()
+    go_by(m, 1000)
+    holds("R: back", frame() < at - 100 and m.how.text == "Back")
+    let_go(win, "r")
+    same("not any more", m.how.text, "")
+
+    # saved states
+    at := frame()
+    press(win, "f5")
+    same("F5 saves", [e.keep.has(e.id, "1.state"), m.says.text], [true, "Saved in place 1. F8 brings it back."])
+    go_by(m, 2000)
+    press(win, "f8")
+    holds("F8 brings it back", between(frame() - at, 0, 3))
+    press(win, "Ctrl+z")
+    holds("Ctrl+Z takes that back", between(frame() - at, 115, 125) and m.says.text == "Taken back")
+    choose(win, ["States", "Place", "2: empty"])
+    press(win, "f8")
+    same("nothing there", m.says.text, "There is nothing in place 2.")
+    press(win, "f6")
+    go_by(m, 100)
+    same("all of them", [find_in(win.describe(), "option", "Place 2, empty") != none, length(win.layers)], [true, 2])
+    click(win, "button", "Save here")
+    same("saved in the second", e.keep.has(e.id, "2.state"), true)
+    alloc first := starts_with(win.describe(), "Place 1", [])[0]
+    click(win, "option", first)
+    same("a click only chooses", length(win.layers), 2)
+    click_with(win, "option", first, 1, 2)
+    same("two load it", [length(win.layers), m.place, between(frame() - at, 0, 3)], [1, 1, true])
+    press(win, "f6")
+    go_by(m, 50)
+    click(win, "button", "Delete")
+    same("deleted", [e.keep.has(e.id, "1.state"), e.keep.has(e.id, "1.png"), e.keep.has(e.id, "2.state")], [false, false, true])
+    click(win, "button", "Load")
+    same("nothing to load: it stays open", length(win.layers), 2)
+    click(win, "button", "Close")
+
+    # a state as a file
+    alloc asked := [none]
+    m.asks_name := proc(w, o, fn) {
+        asked[0] := o
+        fn(home + "/" + o.name)
+    }
+    m.asks_file := proc(w, o, fn) {
+        asked[0] := o
+        fn(home + "/Puzzle.state")
+    }
+    at := frame()
+    choose(win, ["States", "Save as a file..."])
+    same("into a file", [file_exists(home + "/Puzzle.state"), asked[0].folder], [true, home + "/Games"])
+    go_by(m, 1000)
+    choose(win, ["States", "Load from a file..."])
+    holds("and back from it", between(frame() - at, 0, 3) and m.says.text == "Loaded. Ctrl+Z takes that back.")
+    made.make(home + "/Puzzle.state", string_bytes("this is something else"))
+    choose(win, ["States", "Load from a file..."])
+    same("no state", m.says.text, "This is no saved state of this game.")
+
+    # sound
+    press(win, "Ctrl+down")
+    same("quieter", [m.volume, e.volume, m.says.text], [90, 90, "Volume: 90 %"])
+    press(win, "Ctrl+m")
+    same("mute", [e.volume, m.how.text], [0, "Mute"])
+    press(win, "Ctrl+up")
+    same("louder ends that", [e.volume, m.how.text], [100, ""])
+
+    # a picture, what it is, colours
+    press(win, "f12")
+    same("a picture", image.png(made.read(home + "/Pictures/Puzzle.png"))[:2], [160, 144])
+    press(win, "Ctrl+i")
+    holds("about the game", find_in(win.describe(), "text", "MBC5+RAM+BATTERY") != none and find_in(win.describe(), "text", "8 KB") != none)
+    press(win, "escape")
+    alloc shade := m.engine.machine.fb()[100]
+    choose(win, ["View", "Grey"])
+    go_by(m, 50)
+    holds("other colours", m.engine.machine.fb()[100] != shade and m.shades == 1)
+
+    # keys that the user wants
+    press(win, "Ctrl+k")
+    click(win, "button", "A")
+    same("it waits for one", spot(win, "button", "A").value, "Press a key...")
+    press(win, "q")
+    same("now it is Q", [spot(win, "button", "A").value, m.keys.of.a], ["Q", ["24:q"]])
+    click(win, "button", "A, second key")
+    press(win, "z")
+    same("Z is taken from B", [m.keys.of.a, m.keys.of.b, spot(win, "button", "B").value], [["24:q", "52:z"], [], "-"])
+    click(win, "button", "B")
+    press(win, "escape")
+    same("Escape is not a key for games", [m.keys.of.b, length(win.layers)], [[], 2])
+    click(win, "button", "Close")
+    hold_down(win, "q", 0)
+    go_by(m, 50)
+    same("Q is A", gb.read_mem(0xC002), 1)
+    let_go(win, "q")
+
+    # full screen
+    press(win, "f11")
+    same("without a desktop there is none", [m.full, m.says.text], [false, "A window cannot fill the screen on this system."])
+    with_full(win)
+    press(win, "f11")
+    go_by(m, 5000)
+    if m.full {
+        same("nothing but the game", [m.bar.shown, m.line.shown, m.screen.h], [false, false, win.h])
+        win.handle(["move", 300, 2])
+        go_by(m, 20)
+        same("the menus come at the upper edge", m.bar.shown, true)
+        win.handle(["move", 300, 300])
+        go_by(m, 3000)
+        same("... and go", m.bar.shown, false)
+        press(win, "f5")
+        go_by(m, 20)
+        same("it still says what it does", m.line.shown, true)
+        go_by(m, 5000)
+        same("for a while", m.line.shown, false)
+        press(win, "escape")
+        go_by(m, 20)
+        same("Escape ends it", [m.full, m.bar.shown, m.line.shown, win.w], [false, true, true, 640])
+        alloc r := spot(win, "img", "The game").rect
+        for i in 0..2 {
+            win.handle(["down", r[0] + 50, r[1] + 50, 1, 0])
+            win.handle(["up", r[0] + 50, r[1] + 50, 1, 0])
+        }
+        go_by(m, 20)
+        same("two clicks fill it again", [m.full, win.w], [true, 1024])
+        # the desktop can end it too
+        win.set_full(false)
+        go_by(m, 20)
+        same("the desktop ends it", [m.full, m.bar.shown], [false, true])
+    }
+
+    # back to the list, on with it
+    press(win, "Ctrl+w")
+    same("the list, this one first", [m.some(), titles(m)[0], win.title], [false, "Puzzle", "OMG Boy"])
+    holds("with its last picture", m.picture_of(m.tiles.items[0]) != m.picture_of(m.tiles.items[3]))
+    at := frame()
+    press(win, "enter")
+    go_by(m, 100)
+    holds("it goes on", m.some() and between(frame() - at, 0, 10) and str_find(m.says.text, "It goes on where you stopped") == 0)
+    press(win, "Ctrl+r")
+    go_by(m, 50)
+    holds("from the beginning", frame() < 10)
+    # dropped on it
+    m.screen.takes.take(0, {kind: "paths", data: [home + "/Games/packed.zip"]}, 0, 0)
+    go_by(m, 100)
+    same("another one", [win.title, [g.name for g in m.keep.games]], ["packed - OMG Boy", ["packed", "Puzzle"]])
+    m.open(home + "/Games/text.txt")
+    same("no game: the one before stays", [m.says.text, win.title], ["text.txt: this is no game for a Game Boy", "packed - OMG Boy"])
+    choose(win, ["Game", "Played last", "Puzzle"])
+    go_by(m, 100)
+    same("one of the last", win.title, "Puzzle - OMG Boy")
+    press(win, "Ctrl+w")
+    click_with(win, "option", "packed, Game Boy", 3, 1)
+    click(win, "menuitem", "Take it off the list")
+    same("off the list: at its place in the folder", titles(m)[:2], ["Puzzle", "packed"])
+    m.asks_folder := proc(w, o, fn) { fn(home + "/Games/Old") }
+    click(win, "button", "Folder with games...")
+    same("another folder", titles(m), ["Puzzle", "Other", "STAR BOY", "HYPER STAR ADVANCE"])
+    m.leave()
+
+    # as it was left
+    m := open_window(home, 400, 300)
+    same("settings stay", [m.volume, m.shades, m.keys.of.a, titles(m)[1]], [100, 1, ["24:q", "52:z"], "Other"])
+    m.open(p)
+    m.win.on_close()
+    same("closing the window leaves everything in order", [m.over, m.engine.game], [true, none])
+}
+
+# --- somebody who presses anything ---------------------------------------------------------------
+
+proc parts_of(d, out) {
+    if d.rect[2] > 0 and d.rect[3] > 0 and not (d.role in ["group", "window", "dialog", "table", "list", "listbox"]) { append(out, d) }
+    for k in d.kids { parts_of(k, out) }
+    return out
+}
+
+proc test_random(steps, start) {
+    seed[0] := start
+    alloc home := fresh_folder("random")
+    make_dir(home + "/Games")
+    alloc games := [made.make(home + "/Games/Puzzle.gb", PUZZLE), made.make(home + "/Games/Other.gb", OTHER), made.make(home + "/Games/bad.gb", string_bytes("none")), "own:hyper-star"]
+    alloc saves := {}
+    proc start_it() {
+        alloc one := open_window(home, 640, 480)
+        # not the dialogs for files, which can write anywhere
+        one.asks_file := proc(w, o, fn) { fn(o.title == "Open a game" ? games[random(length(games))] : home + "/any.state") }
+        one.asks_name := proc(w, o, fn) { fn(home + "/any.state") }
+        one.asks_folder := proc(w, o, fn) { fn(home + "/Games") }
+        one.win.quit := proc() { return none }
+        with_full(one.win)
+        return one
+    }
+    alloc m := start_it()
+    alloc win := m.win
+    alloc some := ["x", "z", "x", "z", "enter", "backspace", "up", "down", "left", "right", "a", "s", "r", "tab", "space", ".", "f5", "f8", "f6", "f10", "f11", "f12", "escape", "escape", "delete", "home", "end",
+        "Ctrl+o", "Ctrl+r", "Ctrl+i", "Ctrl+w", "Ctrl+f", "Ctrl+left", "Ctrl+up", "Ctrl+down", "Ctrl+m", "Ctrl+k", "Ctrl+z", "Shift+tab", "Shift+f10"]
+    alloc wrong := ""
+    alloc said := ""
+    alloc over := 0
+    for i in 0..steps {
+        alloc do := random(10)
+        alloc what := ""
+        try {
+            if do < 4 {
+                alloc all := parts_of(win.describe(), [])
+                alloc a := all[random(length(all))]
+                alloc x := a.rect[0] + random(a.rect[2])
+                alloc y := a.rect[1] + random(a.rect[3])
+                what := f"{a.role} {a.name}"
+                win.handle(["move", x, y])
+                alloc button := random(6) == 0 ? 3 : 1
+                for times in 0..(random(4) == 0 ? 2 : 1) {
+                    win.handle(["down", x, y, button, 0])
+                    win.handle(["up", x, y, button, 0])
+                }
+            } elif do < 6 {
+                what := some[random(26)]
+                hold_down(win, what, random(6) == 0 ? 1 : 0)
+                if random(2) == 0 { let_go(win, some[random(26)]) }
+            } elif do < 9 {
+                what := some[random(length(some))]
+                press(win, what)
+            } else {
+                what := "the pointer"
+                win.handle(["move", random(win.w), random(win.h)])
+            }
+            if random(60) == 0 {
+                what := "another size"
+                win.handle(["resize", 200 + random(800), 150 + random(500)])
+            }
+            if random(80) == 0 {
+                what := "the loudspeaker"
+                m.engine.speaker.gone := not m.engine.speaker.gone
+            }
+            if random(80) == 0 {
+                what := "the state's folder"
+                made.make(home + "/any.state", string_bytes("nothing"))
+            }
+            go_by(m, random(3) == 0 ? random(400) : random(30))
+            if m.over {
+                # it was closed: start it again
+                over += 1
+                m := start_it()
+                win := m.win
+            }
+            # what is drawn little by little is what is drawn at once
+            if random(4) == 0 and win.w > 0 {
+                win.tick()
+                alloc seen := win.pic.px[:]
+                win.draw_all()
+                if win.pic.px != seen {
+                    alloc k := [i for i, c in seen if c != win.pic.px[i]]
+                    wrong := f"the picture, {length(k)} pixels from {k[0] % win.w}, {k[0] // win.w}"
+                }
+            }
+            alloc e := m.engine
+            if m.some() and (m.screen.shown == m.list.shown or not m.screen.shown) { wrong := "the pages" }
+            if not m.some() and m.full { wrong := "full screen without a game" }
+            if m.volume < 0 or m.volume > 100 or m.place < 1 or m.place > 9 { wrong := "a setting" }
+            if e.past.size > engine.MEMORY { wrong := "the memory for the way back" }
+        } except err { wrong := f"{err}" }
+        if wrong != "" {
+            wrong := f"{wrong} after step {i}, {what}, seed {start}\n{win.outline()}"
+            break
+        }
+    }
+    m.leave()
+    same(f"{steps} things at random in the window ({over} times closed)", wrong, "")
+    same("the games are as they were", [made.read(games[0]) == PUZZLE, made.read(games[1]) == OTHER], [true, true])
+    for name in ["Puzzle", "Other"] {
+        alloc p := f"{home}/Games/{name}.sav"
+        if file_exists(p) { same(f"the save of {name} is whole", file_size(p), 8192) }
+    }
+}
+
+ui.apply(1.0, "light")
+alloc quick := length(args) > 2 and args[2] == "--quick"
+if length(args) > 2 and args[2] == "--random" {
+    test_random(int(args[4]), int(args[3]))
+} else {
+    test_patches()
+    test_cartridges()
+    test_history()
+    test_keep()
+    test_time()
+    test_saves()
+    test_window()
+    test_random(quick ? 150 : 1000, 6)
+}
+t.finish()
