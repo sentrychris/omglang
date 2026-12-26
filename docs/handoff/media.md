@@ -16,18 +16,10 @@ State of 26 December 2026. The guides say how things work: [films](../10-video.m
 | PNG, JPEG, GIF, WebP; a large JPEG at an eighth of its size (`jpeg.eighth`) | `tools/draw/image.omg` and beside it | `draw`, `pictures` |
 | Fonts: TrueType, CFF, sliding weights, WOFF, WOFF2 | `tools/draw/font.omg`, `cff.omg`, `slide.omg`, `woff.omg` | `draw`, `archives` |
 
-The film player and VP8 and VP9 came last, in the commits just before this page, and AV1 after it. Everything
+The film player, VP8, VP9 and AV1 came last. Everything
 passed on Linux x86-64, and `os-system` plays a song and a film in OMG OS in QEMU.
 
-## What is not on main
-
-- **Translations and help pages** of the film player and the music player. The music player's
-  113 texts are translated in the branch with the other languages. For the film player nobody
-  has begun: collect its texts with `tools/lang/collect.omg` once that is on main, and give
-  it a page of help.
-- **Sound over USB**, several sound cards and volumes that are remembered: with the kernel's
-  pull requests.
-- **`@font-face` in the browser**: with the browser's.
+Both players have their texts in all 18 languages and a page of help. All of it is on `main`.
 
 ## H.265 and HEIC
 

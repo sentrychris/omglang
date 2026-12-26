@@ -51,6 +51,12 @@ Smaller things that are known and not repaired:
 - `omg FILE` does not give back a text or a byte list of 256 KiB and more that only the program's end
   frees.
 - `pty_write` to a closed terminal raises in machine code and returns -1 through C.
+- `omg --profile` on macOS can end the program without a word (L45). It was seen once in CI, in a
+  program that sleeps. The likely cause, tried by nobody: the handler of the profiler's signal
+  (`os_profile_tick` in `src/runtime/x64/linux.omg`) takes register x20 of the code that it
+  interrupts for OMG's stack and reads from there. Inside a function of the system's library x20
+  can hold anything. Take the stack from x20 only when the interrupted address is in OMG's own
+  code, or remember it before each call of the library.
 
 ## What nobody has tried
 

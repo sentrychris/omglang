@@ -1,13 +1,108 @@
 # Changelog
 
-What changed, newest first. There are no releases yet (T6 in the
-[backlog](BACKLOG.md)), so entries are grouped by the month they reached
-`main`. Until 2026-11 only the larger changes are listed; the pull
-requests have the rest.
+What changed, newest first. The first release is 0.2.0. What came before
+it is grouped by the month it reached `main`, and until 2026-11 only the
+larger changes are listed; the pull requests have the rest.
 
 ## Unreleased
 
-### Added
+## 0.2.0 (2026-12-26)
+
+The first version of OMG that is published: a small language made for fun
+and for learning, with a compiler that is written in it, and OMG OS, a
+desktop operating system made of programs in that language.
+
+**What it was tried on.** The language: Linux on x86-64 and ARM, Windows and
+macOS on Apple's processors, on GitHub's machines. OMG OS: virtual machines
+(QEMU, and a part of it in VirtualBox), and one handheld, the Anbernic
+RG35XXSP. **Nobody has started OMG OS on a real PC yet.** No real printer,
+network card, headset, camera or Braille display was ever used with it, no
+native speaker has read its translations, and nobody outside the project has
+reviewed its security or its cryptography. So do not put it on a computer
+whose data you need, and do not log in with its browser where a stolen
+password would hurt. [STATUS.md](STATUS.md) says for each part how well it
+works and what that rests on.
+
+**Where to begin.** The language: unpack the archive for your system and run
+`bin/omg examples/hello_world.omg`. OMG OS: `omg-os-0.2.0.zip` has the whole system
+on one disk image, and scripts that start it in QEMU and VirtualBox. The first
+start asks who will use it. `omg-os-kernel-0.2.0.zip` has the kernel and its
+console alone. To make a stick for a try on a real PC, build it from the source
+([how](tools/os/stick/README.md)).
+
+### Added: the language
+
+- Errors have kinds: `except err: KeyError | IndexError`, kinds of one's own
+  with `raise("ConfigError", text)`, and `raise()` to pass one on with its
+  traceback ([ADR 42](docs/adr/0042-errors-have-kinds.md), #181).
+- [`std/time`](docs/03-language-tour.md): dates, durations and the time
+  zones of the world (#181).
+- [Packages](docs/13-packages.md): `omg-pkg` fetches them from signed sources
+  that anybody can run, with versions and a lock file, and installs programs
+  ([ADR 11](docs/adr/0011-packages.md), #162).
+- `omg --build --debug` for Windows, for gdb. Executables for Linux have the
+  names of their procs in them, for gdb, perf and crash reports (#178, #181).
+- `bin/omg` and `bin/omg.exe` can be compared with their source byte for byte,
+  by `scripts/check-bin.sh`, and what `--build` writes is the same in every
+  folder ([ADR 39](docs/adr/0039-binaries-anybody-can-check.md), #178).
+- Types in the standard library: `omg --check` finds wrong calls of it (#178).
+
+### Added: OMG OS
+
+- **The desktop in 18 languages besides English**, with windows in the mirror
+  for Arabic and Hebrew, and dates, numbers and sorting as each writes them
+  ([guide](tools/lang/README.md)). Input methods for Chinese, Japanese,
+  Korean, Vietnamese, Amharic and Tamil ([guide](tools/typing/README.md)),
+  and 109 keyboards (#162).
+- **For people who do not see the screen or use no mouse**: a screen reader
+  with a voice of its own in 19 languages, Braille displays on USB, high
+  contrast, a magnifier, and everything by key, from the login screen on
+  ([guide](tools/desktop/reader/README.md), #162).
+- [Try it from a stick](tools/os/stick/README.md): OMG OS on a PC without
+  touching its disks, with a report of what works (#181).
+- [Beside Windows or Linux](tools/os/firmware/README.md) on one disk, and the
+  disks of both can be read: NTFS, BitLocker, ext4, btrfs, LUKS, LVM
+  ([guide](tools/os/foreign/README.md)).
+- [Backups](tools/backup/README.md) onto a stick, by themselves, as files that
+  any computer can read. [Sticks](tools/os/sticks/README.md) are opened,
+  ejected, erased and encrypted from the desktop. exFAT.
+- [Wi-Fi](tools/wifi/README.md) with WPA2 and WPA3, for one kind of USB adapter
+  so far, whose maker's file the user hands in (#181).
+- [`ssh`, `scp`, `sftp`, `ssh-keygen` and `sshd`](tools/ssh/README.md); `ip`, `ss`,
+  `nc`, `curl`, `wget`, `ping`, `traceroute`, `host`; computers on the same
+  network by [name](tools/names/README.md); [the time](tools/timed/README.md)
+  from the network (#181).
+- [Printing](tools/print/README.md) without drivers, on printers in the
+  network and on USB, and "Print..." in the programs. [Folders of other
+  computers](tools/folders/README.md), over SSH and as Windows shares them
+  (#183). [Scanning](tools/scan/README.md), and the files of [cameras and
+  phones](tools/usb/README.md) in the file manager (#184).
+- [PDF documents](tools/apps/documents/README.md): a window that shows, searches,
+  prints and fills in forms, and `pdftotext`, `pdfinfo`, `pdftoppm` (#183).
+- [Films](tools/apps/films/README.md): a player with a window for MP4, Matroska
+  and WebM, with H.264, VP8, VP9 and AV1, HDR, subtitles, and work on several
+  processors (#179, #184). H.265 and HEIC are left out unless somebody builds
+  them ([ADR 43](docs/adr/0043-h265-is-left-out-of-builds.md)).
+- [`git`](tools/git/README.md), [`make`](tools/help/pages/en/commands/make.md), [`vi`](tools/vi/README.md),
+  and [`crontab`, `at`, `batch`](tools/cron/README.md), written in OMG and
+  compared with the usual ones (#183).
+- [The Game Boy emulators](tools/apps/gameboy/README.md) as a program of the
+  desktop, with cheats, going back in time, and a cable for two players (#183).
+- [A window for programs](tools/apps/software/README.md): find, install, update
+  and remove them (#162).
+- The browser remembers sites, has bookmarks, private windows and downloads,
+  chooses text, and can be used with the keyboard alone (#162). It shows SVG,
+  grids and fonts of pages, and knows modules, custom elements, streams and
+  the forms of today (#184).
+- Batteries, the lid and sleep; headsets on USB and several sound cards; the
+  processor's ways around Meltdown, Spectre 2 and MDS; seccomp; reports of
+  what crashed; USB devices, raw sockets and network cards made by programs,
+  so that Node.js, Java, PostgreSQL, tcpdump, nmap, gdb and OpenVPN as Ubuntu
+  builds them run (#179).
+- The kernel runs on 64-bit ARM, on one handheld
+  ([guide](tools/rg35xxsp/README.md), #179).
+
+### Added: everything else
 
 - Engineering records: [STATUS](STATUS.md), [ROADMAP](ROADMAP.md),
   [BACKLOG](BACKLOG.md), [ARCHITECTURE](ARCHITECTURE.md), this file,
@@ -152,7 +247,7 @@ requests have the rest.
   viewer, the file manager and as a background. Photos stand upright, as
   the camera noted it (#171).
 - The drawing library reads the fonts of the web, WOFF and WOFF2, and
-  letters in CFF. The browser does not use them for pages yet (#171).
+  letters in CFF (#171).
 - [A music player](tools/apps/music/README.md) for MP3, FLAC, Ogg Vorbis,
   Opus, AAC and M4A, by artist and album, with lists, which goes on when its
   window is closed and hears the keys for music (#171).
@@ -200,6 +295,18 @@ requests have the rest.
 
 ### Changed
 
+- Objects are faster, calling a method five times and making one three times;
+  a program with much in memory stands still for 1 to 4 ms where it was
+  hundreds; texts are read and searched in half the time
+  ([figures](https://github.com/sentrychris/omglang/pull/178), #178).
+- A program is somewhere else in memory each time it is started
+  ([ADR 40](docs/adr/0040-programs-anywhere-in-memory.md), #178).
+- A proc of a module is a proc also as a value, and calling a text is a
+  TypeError (#178).
+- A new window goes beside the others, and open programs follow the theme and
+  the size of letters at once. Copying, deleting and searching in the file
+  manager happen in a second process, so that a slow disk stops no window
+  (#183).
 - Programs leave out procs that nothing in them can call: the calculator is
   13% smaller, `ls` 17%. The kernel of OMG OS needs 18% fewer instructions
   for the same work, because small procs in raw mode go in place of their
@@ -249,6 +356,13 @@ requests have the rest.
 
 ### Fixed
 
+- `file_close` says when the last part of a file could not be written. Before, a
+  file that was moved to another device could be lost without a word (#178).
+- An error that passes a `finally` keeps its own text (#178).
+- A key that goes down in a window always comes up, also when the keyboard
+  goes to another window meanwhile (#178).
+- When all memory is used OMG OS ends the program that has the most, says so
+  in words, and goes on (#183).
 - A name of a proc's own that was never set there could mean that of the
   proc around it; programs built through C ended when 257 `try` were open;
   machine code kept two small values after a caught error (#174).

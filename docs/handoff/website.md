@@ -51,5 +51,6 @@ every file with what is live. To go back, revert the commit there.
 
 - Never tried in Safari or on a real phone. Chromium and Firefox were.
 - The film and the pictures of OMG OS were made before its newest changes.
-- The page says that OMG OS has no Wi-Fi and no sleep, and that its kernel for
-  the handheld is not on main. Look at these when that changes.
+- If the page still says that OMG OS has no Wi-Fi and no sleep, or that its
+  kernel for the handheld is not on `main`: all three are there now, with the
+  limits that [STATUS.md](../../STATUS.md) names.

@@ -74,6 +74,33 @@ The scripts are bash. On Windows run them from Git Bash; they then
 test `bin/omg.exe`. `OMG_NATIVE` can be set to test a binary that
 lives somewhere else.
 
+### What only GitHub's machines show
+
+A suite that passes here can fail there for one of these reasons. Each of them
+has stopped a pull request at least once.
+
+- **They stand still for a moment, and some are half as fast.** Count how long
+  nothing has happened, not how long it takes, and wait for what comes last. To
+  see it here, let twelve busy loops run beside the test.
+- **A window's title is there before what is in it.** A script for a window waits
+  for something that is drawn after the first time, before it clicks or types.
+- **The user is not root**, so files without the right to be read stay closed
+  (`setpriv --reuid=65534 --regid=65534 --clear-groups` tries it), **and SIGPIPE is
+  ignored**, so `yes | head` complains.
+- **Other fonts**, on ARM only DejaVu. What measures or draws text sets
+  `OMG_FONTS=tools/draw/fonts`.
+- **Other versions of the usual tools.** Ubuntu 26.04 has `mkdir` and others written
+  in Rust, whose `mkdir` two programs can both succeed in, and a bash that calls
+  itself by another name in its errors.
+- **Ports from 32768 on** are given to connections of any program, and nobody can
+  listen there for a minute afterwards. Tests take numbers from 10000 to 32767.
+- **The folder of a test has a name made at random.** A pattern as short as `x` finds
+  itself in it one time in ten.
+- **QEMU's keyboard holds five keys.** A test presses five in a second.
+- **Windows**: a variable `TZ` with a slash is changed by Git's bash on its way to a
+  program, `RUNNER~1` stands in paths, a missing folder is error 3 and not 2, and a
+  program that has just ended cannot be ended.
+
 ## Who is the referee?
 
 There is no second implementation to compare against. Four things

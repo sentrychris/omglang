@@ -42,9 +42,14 @@ replaced it.
 | [33](0033-machine-code-for-macos.md) | Programs for macOS call its C library, and `omg` writes and signs the file | accepted; built |
 | [34](0034-sleep.md) | Sleep is standing still, and a program decides when | accepted; built, on no real notebook yet |
 | [35](0035-braille-displays.md) | The screen reader writes Braille itself | accepted; built |
+| [36](0036-objects-have-shapes.md) | An object has a number for its class and its fields in their order | accepted; built |
 | [37](0037-wifi-as-a-program.md) | Wi-Fi is a program, not a part of the kernel | accepted; built, with no real adapter yet |
 | [38](0038-a-guest-from-a-stick.md) | OMG OS from a stick is a guest: all in memory, and nothing else is written to | accepted; built, on no real computer yet |
+| [39](0039-binaries-anybody-can-check.md) | Built programs are the same everywhere, and CI compares `bin/` with its source | accepted; built |
+| [40](0040-programs-anywhere-in-memory.md) | A program is somewhere else in memory each time | accepted; built |
 | [41](0041-a-window-is-a-program.md) | Each window of the browser is a program, and saves its own files | accepted; built |
+| [42](0042-errors-have-kinds.md) | Errors have kinds, and a program can have its own | accepted; built |
+| [43](0043-h265-is-left-out-of-builds.md) | H.265 is in the repository and in no build by default | accepted; built |
 
 To add one, copy the headings of a page here: *Context*, *Decision*,
 *Why not something else*, *Consequences*. Keep it to a page.

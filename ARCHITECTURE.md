@@ -8,7 +8,7 @@ details have pages of their own, linked below; this one is the map.
 ```
  programs        tools/ and examples/        browser, HTTP server, database, player, editor, ...
                           │
- language        std/ ────┤                  19 modules, plain OMG
+ language        std/ ────┤                  22 modules, plain OMG
                           │
  toolchain       src/omg.omg                 one program, written in OMG
                    compiler ─► bytecode ─┬─► machine code  runs it now; for Linux, Windows, macOS, or a bare image
@@ -59,8 +59,8 @@ structure names and sizes; older code adds offsets by hand.
                 init ── services in /etc and /usr/lib, as TOML
  ───────────────────┼──────────────────────────── Linux's system calls, with Linux's numbers
  kernel         processes, signals, memory, OMGFS and FAT, terminals, sockets, TCP/IP, /proc, /dev
- drivers        IDE, SATA, NVMe, USB, PS/2, e1000, HD Audio, SB16, frame buffer, ACPI
- boot           BIOS and UEFI, one image
+ drivers        IDE, SATA, NVMe, USB, PS/2, network cards, HD Audio, SB16, frame buffer, ACPI
+ boot           BIOS and UEFI, one image; 64-bit ARM on one handheld
 ```
 
 - **Linux's calls, with Linux's numbers.** One back end serves both
@@ -78,6 +78,14 @@ structure names and sizes; older code adds offsets by hand.
 - **Where things are** is written down in
   [decision 5](docs/adr/0005-layout-and-start.md), and on an installed
   disk in [decision 9](docs/adr/0009-an-installed-disk.md).
+
+- **What can be a program is one.** Wi-Fi, the time, names, printing, the disks of
+  other systems, folders of other computers, power and crash reports are
+  programs that the kernel gives devices or FUSE to
+  ([decisions 30](docs/adr/0030-filesystems-as-programs.md),
+  [31](docs/adr/0031-folders-of-other-computers.md),
+  [37](docs/adr/0037-wifi-as-a-program.md)). What reads messages from strangers
+  has few rights or none.
 
 The kernel itself shows only a console, for as long as no program has the
 screen ([its guide](tools/os/README.md#the-console)).
