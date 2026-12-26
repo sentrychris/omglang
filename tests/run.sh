@@ -60,6 +60,7 @@ BESIDE=(
     pictures
     music
     space
+    tryout
     calculator
     power
     crash
