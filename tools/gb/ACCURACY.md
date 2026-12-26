@@ -11,10 +11,15 @@ consoles, and the free games were compared with two other emulators,
 ## Speed
 
 On an Anbernic RG35XXSP (one Cortex-A53 at 1416 MHz, the cores through C with
-`clang -O3`) a large commercial GBA game took 4.0 to 5.2 ms a picture on
-average and 9.0 ms at most, over 14,317 pictures with sound; there are 16.7 ms
-for each. The core of that day was the one of commit 668c0ee. A game for the
-Game Boy Color has not been measured there yet.
+`clang -O3`, commit cba84b1, with sound) a picture may take 16.7 ms:
+
+| | On average | At most |
+| - | ---------: | ------: |
+| a large commercial GBA game | 4.7 to 5.2 ms | 9.6 ms |
+| Hyper Star Advance (GBA, from this repository) | 3.5 ms | 4.2 ms |
+| a large commercial Game Boy Color game | 2.6 to 3.1 ms | 4.3 ms |
+
+The averages are those of stretches of 600 pictures at normal speed.
 
 ## Test ROMs: Game Boy and Game Boy Color
 
@@ -153,6 +158,23 @@ emulator.
 `tests/gb/random_code.omg SEED ROUNDS` makes such programs, too, and compares
 the fast path of the processor with single steps. It needs no other emulator
 and is part of `tests/run.sh gba`.
+
+## Random screens for the Game Boy
+
+Random tiles, sprites, windows and scrolling, compared with SameBoy, every dot:
+
+| | The same | Of |
+| - | -------: | -: |
+| Still pictures, Game Boy Color | 1000 | 1000 |
+| Still pictures, Game Boy | 1000 | 1000 |
+| Three registers changed after each line, Game Boy Color | 957 | 1000 |
+| Three registers changed after each line, Game Boy | 994 | 1000 |
+
+WX 0 was left out of the still pictures; there a few dots of the window's
+first line differ on the Color. What differs in the others is mostly some dots
+of one line, where a register is written while the console reads it: WX of 0
+or of 247 and more on the Color, the size of the sprites while they are
+looked for, WY at the start of its line, and WX 166 on the first Game Boy.
 
 ## Random screens for the GBA
 
