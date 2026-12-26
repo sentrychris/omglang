@@ -1,0 +1,236 @@
+# tools/os/kernel/handover.omg
+#
+# What the firmware can leave switched on, and what a kernel that does not use it has to
+# switch off before anything else works (raw-mode x86-64):
+#
+# - The I/O APICs, which pass on the interrupts of devices. The kernel has its interrupts
+#   from the 8259 and by messages (msi.omg). A line that is still open here would raise a
+#   vector that nobody acknowledges, and the processor then holds back all lower ones.
+# - The IOMMU, which translates the addresses that devices use: Intel's VT-d and AMD's
+#   counterpart. Firmware with "protection against DMA before the start" has it on. The
+#   tables are the firmware's, so every read or write of a disk would go wrong or be
+#   refused. The same holds for regions of memory that it keeps from all devices.
+#
+# Virtual machines have all of this switched off already.
+
+alloc SIG_DMAR          := 0x52414D44     # Intel's units
+alloc SIG_IVRS          := 0x53525649     # AMD's
+
+alloc VTD_CAP           := 0x08
+alloc VTD_COMMAND       := 0x18
+alloc VTD_STATUS        := 0x1C
+alloc VTD_PROTECTED     := 0x64
+alloc VTD_TRANSLATES    := 0x8000_0000
+alloc VTD_QUEUE         := 0x0400_0000
+alloc VTD_INTERRUPTS    := 0x0200_0000    # remaps those
+alloc VTD_STAYS         := 0x96FF_FFFF    # the other bits are orders, not states
+
+alloc AMD_CONTROL       := 0x18
+alloc AMD_ON            := 0x1
+alloc AMD_LOGS          := 0x100C         # its commands, its log of events and that one's interrupt
+
+alloc HAND_WAIT_US      := 100_000
+
+alloc hand_lines        := 0              # lines of I/O APICs that were open
+alloc hand_units        := 0              # IOMMUs that there are
+alloc hand_off          := 0              # and what was switched off in them
+alloc hand_stuck        := 0              # or was not
+
+# === I/O APICs ==============================================================
+
+proc hand_line_read(at, reg) {
+    __poke32(at, reg)
+    return __peek32(at + 0x10)
+}
+
+proc hand_ioapic(phys) {
+    alloc page := vmm_map_device(phys & PTE_ADDR_MASK, PAGE_SIZE)
+    if page == 0 {
+        return 0
+    }
+    alloc at := page + (phys & (PAGE_SIZE - 1))
+    alloc said := hand_line_read(at, 1)
+    if said == 0xFFFFFFFF or said == 0 {
+        return 0
+    }
+    alloc last := __lsr(said, 16) & 0xFF
+    alloc i := 0
+    loop i <= last and i < 240 {
+        alloc low := hand_line_read(at, 0x10 + i * 2)
+        # Those that lead to the firmware itself (SMI) are its own business.
+        if (low & 0x10000) == 0 and (low & 0x700) != 0x200 {
+            __poke32(at, 0x10 + i * 2)
+            __poke32(at + 0x10, low | 0x10000)
+            hand_lines += 1
+        }
+        i += 1
+    }
+    return 1
+}
+
+# === IOMMUs =================================================================
+
+# Wait until these bits of a register are 0. Returns whether they are.
+proc hand_gone(at, bits) {
+    alloc until := deadline_us(HAND_WAIT_US)
+    loop (__peek32(at) & bits) != 0 {
+        if deadline_passed(until) != 0 {
+            hand_stuck += 1
+            return 0
+        }
+        __pause()
+    }
+    hand_off += 1
+    return 1
+}
+
+proc hand_vtd_clear(at, bit) {
+    alloc now := __peek32(at + VTD_STATUS)
+    if (now & bit) == 0 {
+        return 0
+    }
+    __poke32(at + VTD_COMMAND, now & VTD_STAYS & (0xFFFF_FFFF ^ bit))
+    return hand_gone(at + VTD_STATUS, bit)
+}
+
+proc hand_vtd(phys) {
+    alloc at := vmm_map_device(phys & PTE_ADDR_MASK, PAGE_SIZE)
+    if at == 0 {
+        return 0
+    }
+    if __peek32(at + VTD_CAP) == 0xFFFF_FFFF and __peek32(at + VTD_CAP + 4) == 0xFFFF_FFFF {
+        return 0                            # the table says so, but there is none
+    }
+    hand_units += 1
+    hand_vtd_clear(at, VTD_TRANSLATES)
+    hand_vtd_clear(at, VTD_INTERRUPTS)
+    hand_vtd_clear(at, VTD_QUEUE)
+    if (__peek32(at + VTD_PROTECTED) & 0x8000_0000) != 0 {
+        __poke32(at + VTD_PROTECTED, 0)
+        hand_gone(at + VTD_PROTECTED, 1)
+    }
+    return 1
+}
+
+proc hand_amd(phys) {
+    alloc at := vmm_map_device(phys & PTE_ADDR_MASK, PAGE_SIZE)
+    if at == 0 {
+        return 0
+    }
+    alloc how := __peek32(at + AMD_CONTROL)
+    if how == 0xFFFF_FFFF {
+        return 0
+    }
+    hand_units += 1
+    if (how & AMD_ON) != 0 {
+        __poke32(at + AMD_CONTROL, how & (0xFFFF_FFFF ^ AMD_LOGS))
+        __poke32(at + AMD_CONTROL, how & (0xFFFF_FFFF ^ AMD_LOGS ^ AMD_ON))
+        hand_gone(at + AMD_CONTROL, AMD_ON)
+    }
+    return 1
+}
+
+# The units that a table names, each by the address of its registers. In both tables a
+# list of parts begins 48 bytes in, and each part says how long it is.
+proc hand_iommus(t, intel) {
+    alloc end := t + __peek32(t + 4)
+    alloc p := t + 48
+    loop p + 16 <= end {
+        alloc n := __peek16(p + 2)
+        if n < 8 or p + n > end {
+            return 0
+        }
+        if intel != 0 {
+            if __peek16(p) == 0 and n >= 16 { hand_vtd(__peek64(p + 8)) }
+        } else {
+            alloc type := __peek8(p)
+            if (type == 0x10 or type == 0x11 or type == 0x40) and n >= 16 { hand_amd(__peek64(p + 8)) }
+        }
+        p += n
+    }
+    return 1
+}
+
+# === For Tests ==============================================================
+
+# With fault=handover on the command line: open all lines, and have the IOMMUs refuse
+# everything, as firmware can. Nothing works if handover_init does not see to it.
+proc hand_spoil() {
+    alloc i := 0
+    loop i < acpi_ioapic_count {
+        alloc page := vmm_map_device(__peek64(acpi_ioapics + i * 24 + 8) & PTE_ADDR_MASK, PAGE_SIZE)
+        alloc line := 0
+        loop page != 0 and line < 24 {
+            __poke32(page, 0x10 + line * 2)
+            __poke32(page + 0x10, 0x21)
+            line += 1
+        }
+        i += 1
+    }
+    alloc none_ := pmm_alloc_pages(2)
+    if none_ == 0 {
+        return 0
+    }
+    __memset(none_, 0, 2 * PAGE_SIZE)
+    alloc t := acpi_find(SIG_DMAR, 0)
+    if t != 0 {
+        alloc at := vmm_map_device(__peek64(t + 48 + 8) & PTE_ADDR_MASK, PAGE_SIZE)
+        __poke64(at + 0x20, virt_to_phys(none_))
+        __poke32(at + VTD_COMMAND, 0x4000_0000)
+        udelay(1000)
+        __poke32(at + VTD_COMMAND, VTD_TRANSLATES)
+        udelay(1000)
+        ser_puts("[OMG-OS] For a test, the IOMMU is on: status ")
+        ser_hex(__peek32(at + VTD_STATUS))
+        ser_nl()
+    }
+    t := acpi_find(SIG_IVRS, 0)
+    if t != 0 {
+        # Entries that are valid, and allow nothing.
+        i := 0
+        loop i < 2 * PAGE_SIZE {
+            __poke64(none_ + i, 3)
+            i += 32
+        }
+        alloc amd := vmm_map_device(__peek64(t + 48 + 8) & PTE_ADDR_MASK, PAGE_SIZE)
+        __poke64(amd, virt_to_phys(none_) | 1)
+        __poke32(amd + AMD_CONTROL, AMD_ON)
+        ser_puts("[OMG-OS] For a test, the IOMMU is on: status ")
+        ser_hex(__peek32(amd + AMD_CONTROL))
+        ser_nl()
+    }
+    return 1
+}
+
+# === Start ==================================================================
+
+# After acpi_init, before interrupts are on and before any driver.
+proc handover_init() {
+    if boot_opt("fault=handover") != 0 { hand_spoil() }
+    alloc i := 0
+    loop i < acpi_ioapic_count {
+        hand_ioapic(__peek64(acpi_ioapics + i * 24 + 8))
+        i += 1
+    }
+    alloc t := acpi_find(SIG_DMAR, 0)
+    if t != 0 { hand_iommus(t, 1) }
+    t := acpi_find(SIG_IVRS, 0)
+    if t != 0 { hand_iommus(t, 0) }
+    if hand_lines + hand_units == 0 {
+        return 0
+    }
+    ser_puts("[OMG-OS] From the firmware: ")
+    ser_dec(hand_lines)
+    ser_puts(" lines of I/O APICs were open, ")
+    ser_dec(hand_units)
+    ser_puts(" IOMMUs, ")
+    ser_dec(hand_off)
+    ser_puts(" things in them switched off")
+    if hand_stuck != 0 {
+        ser_puts(", ")
+        ser_dec(hand_stuck)
+        ser_puts(" could not be")
+    }
+    ser_nl()
+    return 1
+}
