@@ -61,6 +61,7 @@ BESIDE=(
     music
     films
     space
+    tryout
     calculator
     power
     crash
