@@ -481,9 +481,12 @@ call that opens or changes something has to ask `users.omg` whether the
 program may: `fs_may` for an entry of the filesystem, `user_may` for anything
 else with an owner, `user_is_root` for the machine as a whole. In the
 kernel, whatever can make a descriptor ready for `poll` calls
-`poll_wake_at()` with what it happened to (`epoll_last_news` in `epoll.omg`
-has to find the same), and `poll_ready` in `syscall.omg` says what it is
-ready for. A call that waits for something other than a disk stops when `called_away(p)` says so,
+`poll_wake_at()` with the object it happened to, and `poll_ready` in
+`syscall.omg` says what it is ready for. `poll_object` in `epoll.omg` has the
+objects of every kind of file: only their events are looked at, so a change
+without `poll_wake_at()`, or with an object that is not there, is never told to
+a program that waits with `epoll`. `poll_wake_for()` says that something is only
+news for readers or for writers. A call that waits for something other than a disk stops when `called_away(p)` says so,
 and returns what it has done so far or `CALL_AGAIN` (`signal.omg`), or a
 signal would not get through to the program.
 
