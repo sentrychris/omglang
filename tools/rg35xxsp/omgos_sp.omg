@@ -14,6 +14,11 @@ import "../gb/gba_core.omg" as gba
 import "../gb/gba_demo.omg" as gba_demo
 import "../gb/png.omg" as png
 import "../gb/roms.omg" as roms
+import "../gb/history.omg" as history
+import "../gb/blend.omg" as blend
+import "../gb/patch.omg" as patch
+import "../gb/cheats.omg" as cheats
+import "../../std/str.omg" as str
 import "../lib/zip.omg" as zip
 
 # === Screen, Layout & Timing Constants =======================================
@@ -46,8 +51,23 @@ alloc DMG_PAL_NAMES := [
     "Amber",
     "SGB Warm",
     "Game's Own",
+    "GBC Standard",
+    "GBC Brown",
+    "GBC Red",
+    "GBC Dark Brown",
+    "GBC Blue",
+    "GBC Dark Blue",
+    "GBC Gray",
+    "GBC Pastel",
+    "GBC Orange",
+    "GBC Yellow",
+    "GBC Green",
+    "GBC Dark Green",
+    "GBC Inverted",
 ]
-alloc DMG_PAL_OWN := 5             # what a game sends to a Super Game Boy, if it does
+# What a game sends to a Super Game Boy, or else what a Game Boy Color has for it. The
+# ones after it are what that console does when a button is held at its start.
+alloc DMG_PAL_OWN := 5
 
 alloc DMG_SWATCHES := [
     0xE0F8D0, 0x88C070, 0x346856, 0x081820,
@@ -326,11 +346,20 @@ alloc audio_last_advance_ms := 0
 # Global OS Settings & UI state
 alloc theme_idx := 0               # 0..3
 alloc gba_gbc_color := 0           # 0=LCD Corrected, 1=Raw RGB
-alloc dmg_palette := DMG_PAL_OWN   # 0..5
+alloc dmg_palette := DMG_PAL_OWN   # a number in DMG_PAL_NAMES
 alloc muted := false
 alloc show_fps := false            # Live native SDL2 HUD FPS badge in-game
 alloc auto_frameskip := false      # Off / Auto (skip at most 1 video frame if >18 ms)
 alloc hud_last_key := ""           # Tracks last OMG_HUD string sent to SDL2 HAL
+alloc mix_how := blend.FLICKER     # whether pictures are mixed, see tools/gb/blend.omg
+alloc MIX_NAMES := ["Off", "What Flickers", "Slow Screen"]
+alloc volume := 6                  # 0..10, and 1..10: the layer below has these two, and
+alloc light := 8                   # says when their keys changed them
+alloc clock_zone := 0              # half hours between the clock of the handheld and the one on the wall
+alloc last_game := ""              # rom_name() of what was played last
+alloc settings_there := ""         # what the file with all of these holds
+alloc settings_ms := 0             # when it was looked at last
+alloc on_card := false             # started from the card, with no other system around
 alloc app_quit := false
 
 alloc home_tab := 0                # 0=GAMES, 1=APPS, 2=SYSTEM
@@ -338,7 +367,7 @@ alloc rom_filter := 0              # 0=ALL, 1=GBA, 2=GBC, 3=GB
 alloc rom_sel := 0
 alloc rom_scroll := 0
 alloc app_sel := 0                 # 0..3 (2x2 grid)
-alloc sys_sel := 0                 # 0..7
+alloc sys_sel := 0                 # a line of system_lines()
 
 alloc ui_dirty := true
 alloc os_toast := ""
@@ -2210,8 +2239,10 @@ proc emu_step_frame_opts(render_video, render_audio) {
     try {
         if active_gba {
             gba.step_frame_opts(render_video, render_audio)
+            if cur_codes != none { cur_codes.run(gba.cheat_peek, gba.cheat_poke) }
         } else {
             gb.step_frame_opts(render_video, render_audio)
+            if cur_codes != none { cur_codes.run(gb.cheat_peek, gb.cheat_poke) }
         }
     } except err {
         emu_failed(err)
@@ -2298,7 +2329,13 @@ proc emu_set_palette(idx) {
         gb.set_palette(idx & 1)
     } else {
         gb.show_sgb_colours(idx == DMG_PAL_OWN)
-        gb.set_palette(idx % DMG_PAL_OWN)
+        if idx > DMG_PAL_OWN or idx == DMG_PAL_OWN and gb.has_gbc_colours() {
+            gb.set_palette(gba_gbc_color)
+            gb.set_gbc_colours(idx > DMG_PAL_OWN ? idx - DMG_PAL_OWN : 1)
+        } else {
+            gb.set_gbc_colours(0)
+            gb.set_palette(idx % DMG_PAL_OWN)
+        }
     }
     return none
 }
@@ -2537,6 +2574,102 @@ proc set_qm_toast(msg) {
     return none
 }
 
+# === Settings ================================================================
+
+# What the player has chosen is there again after switching off: save/omgos/settings.txt
+# has a name and a value in each line. A line that is not understood is left out, so a
+# damaged file costs only the choices in it.
+proc settings_text() {
+    alloc all := [
+        ["theme", theme_idx], ["color", gba_gbc_color], ["palette", dmg_palette], ["mix", mix_how],
+        ["muted", muted ? 1 : 0], ["volume", volume], ["light", light], ["clock", clock_zone],
+        ["fps", show_fps ? 1 : 0], ["frameskip", auto_frameskip ? 1 : 0], ["filter", rom_filter],
+        ["game", last_game],
+    ]
+    return list_join([f"{one[0]} {one[1]}\n" for one in all], "")
+}
+
+proc settings_path() { return join_path(save_dir, "settings.txt") }
+
+proc settings_read() {
+    alloc have := {}
+    try {
+        if not file_exists(settings_path()) {
+            settings_there := settings_text()
+            return none
+        }
+        for line in str.split_lines(read_file(settings_path())) {
+            alloc at := str_find(line, " ")
+            if at > 0 { have[line[:at]] := line[at + 1:] }
+        }
+    } except err {
+        emit f"settings: {err}"
+        return none
+    }
+    theme_idx := setting(have, "theme", 0, length(THEME_NAMES) - 1, theme_idx)
+    gba_gbc_color := setting(have, "color", 0, 1, gba_gbc_color)
+    dmg_palette := setting(have, "palette", 0, length(DMG_PAL_NAMES) - 1, dmg_palette)
+    mix_how := setting(have, "mix", 0, 2, mix_how)
+    muted := setting(have, "muted", 0, 1, muted ? 1 : 0) == 1
+    volume := setting(have, "volume", 0, 10, volume)
+    light := setting(have, "light", 1, 10, light)
+    show_fps := setting(have, "fps", 0, 1, show_fps ? 1 : 0) == 1
+    auto_frameskip := setting(have, "frameskip", 0, 1, auto_frameskip ? 1 : 0) == 1
+    rom_filter := setting(have, "filter", 0, length(FILTER_NAMES) - 1, rom_filter)
+    clock_zone := setting(have, "clock", -24, 28, clock_zone)
+    if has_key(have, "game") { last_game := have["game"] }
+    settings_there := settings_text()
+    return none
+}
+
+proc setting(have, name, least, most, otherwise) {
+    if not has_key(have, name) { return otherwise }
+    try {
+        alloc v := int(have[name])
+        if v >= least and v <= most { return v }
+    } except {
+    }
+    return otherwise
+}
+
+# Writes them when they are others than those in the file.
+proc settings_keep() {
+    alloc now := settings_text()
+    if now == settings_there { return none }
+    settings_there := now              # when the card does not take it, once is enough
+    make_save_dir()
+    try {
+        write_safely(settings_path(), string_bytes(now))
+    } except err {
+        emit f"settings: not kept: {err}"
+    }
+    return none
+}
+
+# The keys for these two do not come from here (omg_bare_hal.h): it is told what they were
+# the last time, and says what they are now as "volume7" and "light8". What to show for
+# such a key, or "".
+proc set_volume_and_light() {
+    safe_set_hud_raw(f"OMG_SET:volume {volume}")
+    safe_set_hud_raw(f"OMG_SET:light {light}")
+    return none
+}
+proc heard_setting(k) {
+    if length(k) > 6 and k[:6] == "volume" {
+        volume := parse_leading_int(k[6:])
+        return volume == 0 ? "Volume off" : f"Volume {volume}"
+    }
+    if length(k) > 5 and k[:5] == "light" {
+        light := parse_leading_int(k[5:])
+        return f"Brightness {light}"
+    }
+    return ""
+}
+proc change_light(step) {
+    light := clamp_i(light + step, 1, 10)
+    return safe_set_hud_raw(f"OMG_SET:light {light}")
+}
+
 # === Input Helpers ===========================================================
 
 proc key_is_down(name) {
@@ -2570,6 +2703,7 @@ proc poll_menu_keys() {
             held_keys[k] := true
             if not was {
                 append(pressed, k)
+                heard_setting(k)
                 if k == "up" or k == "down" or k == "left" or k == "right" {
                     repeat_key := k
                     repeat_next_ms := now + 300
@@ -2744,6 +2878,42 @@ proc render_darkened_game_bg(src_fb, sw, sh) {
     return none
 }
 
+alloc QM_ROWS := 11
+alloc qm_scroll := 0
+alloc qm_cheats := false           # the list of cheats is shown in place of the menu
+
+# The lines of the menu: what menu_change() and menu_choose() know it as, its name, its
+# value, and the color of that, 0 for the usual one.
+proc menu_lines() {
+    if qm_cheats {
+        return [[f"cheat{i}", truncate_text(c.name == "" ? c.code : c.name, 42), c.on ? "On" : "Off", c.on ? COL_OK : 0]
+            for i, c in cur_cheats]
+    }
+    alloc slot := f"< Slot {cur_slot} [{cur_slots_exist[cur_slot - 1] ? "Saved" : "Empty"}] >"
+    alloc out := [
+        ["resume", "Resume Game", "", 0],
+        ["save", "Save State", slot, 0],
+        ["load", "Load State", slot, 0],
+        ["fast", "Fast Forward (hold R2)", cur_turbo_toggle ? "On" : "Off", cur_turbo_toggle ? COL_WARN : 0],
+        ["back", "10 Seconds Back (hold L2)", f"{back_seconds()} s kept", 0],
+    ]
+    if length(cur_cheats) > 0 {
+        alloc on := length([c for c in cur_cheats if c.on])
+        append(out, ["cheats", "Cheats", f"{on} of {length(cur_cheats)} on >", on > 0 ? COL_OK : 0])
+    }
+    return [*out,
+        ["color", "Color / Palette", f"< {cur_palette_label()} >", 0],
+        ["mix", "Mix Pictures", f"< {MIX_NAMES[mix_how]} >", 0],
+        ["light", "Brightness (MENU + volume)", f"< {light} >", 0],
+        ["audio", "Audio", muted ? "Muted" : "On", muted ? COL_DANGER : 0],
+        ["fps", "Show In-Game FPS", show_fps ? "On" : "Off", show_fps ? COL_OK : 0],
+        ["skip", "Auto Frameskip", auto_frameskip ? "Auto" : "Off", auto_frameskip ? COL_WARN : 0],
+        ["shot", "Save Screenshot (PNG)", "", 0],
+        ["reset", "Reset Game", "", 0],
+        ["home", "Return to OMG-OS Home", "", 0],
+    ]
+}
+
 proc render_quick_menu() {
     reset_render_target()
     render_darkened_game_bg(emu_get_fb(), fb_w, fb_h)
@@ -2781,63 +2951,31 @@ proc render_quick_menu() {
 
     draw_text(cx + 16, cy + 27, truncate_text(cur_game_title, 46), COL_TEXT_DIM)
 
-    # 11 Menu Items
-    alloc slot_tag := "Empty"
-    if cur_slots_exist[cur_slot - 1] {
-        slot_tag := "Saved"
-    }
-    alloc ff_val := "Off"
-    if cur_turbo_toggle { ff_val := "On" }
-    alloc au_val := "On"
-    if muted { au_val := "Muted" }
-    alloc fps_val := "Off"
-    if show_fps { fps_val := "On" }
-    alloc fskip_val := "Off"
-    if auto_frameskip { fskip_val := "Auto" }
-
-    alloc labels := [
-        ["Resume Game", ""],
-        ["Save State", f"< Slot {cur_slot} [{slot_tag}] >"],
-        ["Load State", f"< Slot {cur_slot} [{slot_tag}] >"],
-        ["Fast Forward", ff_val],
-        ["Color / Palette", cur_palette_label()],
-        ["Audio", au_val],
-        ["Show In-Game FPS", fps_val],
-        ["Auto Frameskip", fskip_val],
-        ["Save Screenshot (PNG)", ""],
-        ["Reset Game", ""],
-        ["Return to OMG-OS Home", ""],
-    ]
-
+    # As many lines as there is room for, with the chosen one among them.
+    alloc lines := menu_lines()
+    if qm_sel < qm_scroll { qm_scroll := qm_sel }
+    if qm_sel >= qm_scroll + QM_ROWS { qm_scroll := qm_sel - QM_ROWS + 1 }
+    qm_scroll := clamp_i(qm_scroll, 0, length(lines) > QM_ROWS ? length(lines) - QM_ROWS : 0)
     alloc iy := cy + 52
-    alloc idx := 0
-    loop idx < 11 {
-        alloc row := labels[idx]
-        alloc is_sel := idx == qm_sel
-        if is_sel {
+    for idx in qm_scroll..qm_scroll + QM_ROWS {
+        if idx >= length(lines) { break }
+        alloc row := lines[idx]
+        if idx == qm_sel {
             fill_rounded(cx + 12, iy, cw - 24, 28, 0x222C52)
             fill_rect(cx + 12, iy + 3, 4, 22, acc2)
             stroke_rounded(cx + 12, iy, cw - 24, 28, acc)
         } else if idx % 2 == 1 {
             fill_rounded_alpha(cx + 12, iy, cw - 24, 28, 0x161D36, 120)
         }
-        alloc lcol := COL_TEXT
-        if idx == 10 {
-            lcol := 0xFDA4AF
-        }
-        draw_text(cx + 26, iy + 8, row[0], lcol)
-        if row[1] != "" {
-            alloc rw := length(row[1]) * CHAR_W
-            alloc vcol := acc2
-            if idx == 5 and muted { vcol := COL_DANGER }
-            if idx == 3 and cur_turbo_toggle { vcol := COL_WARN }
-            if idx == 6 and show_fps { vcol := COL_OK }
-            if idx == 7 and auto_frameskip { vcol := COL_WARN }
-            draw_text(cx + cw - 24 - rw, iy + 8, row[1], vcol)
+        draw_text(cx + 26, iy + 8, row[1], row[0] == "home" ? 0xFDA4AF : COL_TEXT)
+        if row[2] != "" {
+            draw_text(cx + cw - 24 - length(row[2]) * CHAR_W, iy + 8, row[2], row[3] == 0 ? acc2 : row[3])
         }
         iy += 30
-        idx += 1
     }
+    # Is there more above or below?
+    if qm_scroll > 0 { draw_text(cx + cw - 16, cy + 54, "^", acc2) }
+    if qm_scroll + QM_ROWS < length(lines) { draw_text(cx + cw - 16, cy + 52 + QM_ROWS * 30 - 14, "v", acc2) }
 
     # Footer / Toast strip inside Quick Menu
     alloc now := time_ms()
@@ -2846,20 +2984,22 @@ proc render_quick_menu() {
         stroke_rounded(cx + 16, cy + ch - 38, cw - 32, 26, acc2)
         draw_text_centered(cx + cw // 2, cy + ch - 30, qm_toast, 0xF8FAFC, 1)
     } else {
-        draw_text_centered(cx + cw // 2, cy + ch - 26, "[A] Select  [Left/Right] Change  [B/Menu] Resume", COL_TEXT_MUTE, 1)
+        draw_text_centered(cx + cw // 2, cy + ch - 26, qm_cheats ? "[A] On / Off  [B] Back" : "[A] Select  [Left/Right] Change  [B/Menu] Resume", COL_TEXT_MUTE, 1)
     }
     return none
 }
 
-proc cycle_in_game_palette() {
+# Does this game have colours for the numbers up to DMG_PAL_OWN?
+proc has_own_colors() { return gb.has_sgb() or gb.has_gbc_colours() }
+
+proc cycle_in_game_palette(step) {
     if active_gba or active_gbc {
         cur_palette := (cur_palette + 1) & 1
         gba_gbc_color := cur_palette
     } else {
-        # Only some games have colours of their own.
-        alloc choices := DMG_PAL_OWN
-        if gb.has_sgb() { choices += 1 }
-        cur_palette := (cur_palette + 1) % choices
+        alloc choices := length(DMG_PAL_NAMES)
+        cur_palette := (cur_palette + step + choices) % choices
+        if cur_palette == DMG_PAL_OWN and not has_own_colors() { cur_palette += step }
         dmg_palette := cur_palette
     }
     emu_set_palette(cur_palette)
@@ -3069,6 +3209,67 @@ proc qm_save_screenshot() {
     return none
 }
 
+# LEFT or RIGHT on a line of the menu.
+proc menu_change(what, step) {
+    if what == "save" or what == "load" {
+        cur_slot := (cur_slot + step + 4) % 5 + 1
+    } else if what == "fast" {
+        cur_turbo_toggle := not cur_turbo_toggle
+    } else if what == "color" {
+        cycle_in_game_palette(step)
+    } else if what == "mix" {
+        mix_how := (mix_how + step + 3) % 3
+        blend.start()
+    } else if what == "light" {
+        change_light(step)
+    } else if what == "audio" {
+        toggle_qm_audio()
+    } else if what == "fps" {
+        show_fps := not show_fps
+    } else if what == "skip" {
+        auto_frameskip := not auto_frameskip
+    } else if length(what) > 5 and what[:5] == "cheat" and what != "cheats" {
+        alloc c := cur_cheats[int(what[5:])]
+        c.on := not c.on
+        alloc trouble := cheats_go()
+        if c.on and trouble != "" { set_qm_toast(truncate_text(trouble, 48)) }
+        cheats_keep()
+    }
+    return none
+}
+
+# A on a line: "play" when the game is to go on, "home" when it is to end, "" for the menu.
+proc menu_choose(what) {
+    if what == "resume" { return "play" }
+    if what == "save" {
+        save_state_to_slot(cur_slot, true)
+    } else if what == "load" {
+        if load_state_from_slot(cur_slot, true) { return "play" }
+    } else if what == "back" {
+        if back_by(10) { return "play" }
+        set_qm_toast("There is nothing to go back to yet")
+    } else if what == "cheats" {
+        qm_cheats := true
+        qm_sel := 0
+        qm_scroll := 0
+    } else if what == "shot" {
+        qm_save_screenshot()
+    } else if what == "reset" {
+        flush_game_sram()
+        emu_reset()
+        # It may have been in the middle of a save that the card has whole.
+        if not cur_sav_due and cur_sav_last != false { emu_load_sram(cur_sav_last) }
+        emu_clear_buttons()
+        set_game_toast("Reset")
+        return "play"
+    } else if what == "home" {
+        return "home"
+    } else {
+        menu_change(what, 1)
+    }
+    return ""
+}
+
 proc run_quick_menu() {
     # Returns true to continue playing, false to return to OMG-OS Home
     clear_game_hud()
@@ -3078,11 +3279,14 @@ proc run_quick_menu() {
     refresh_save_slots()
     clear_held_keys()
     qm_sel := 0
+    qm_scroll := 0
+    qm_cheats := false
     qm_toast := ""
     qm_toast_until := 0
     alloc dirty := true
+    alloc then := ""
 
-    loop not app_quit and win_open {
+    loop then == "" and not app_quit and win_open {
         alloc now := time_ms()
         if qm_toast != "" and now >= qm_toast_until {
             qm_toast := ""
@@ -3093,113 +3297,42 @@ proc run_quick_menu() {
             window_draw(win, canvas, SCR_W)
             dirty := false
         }
-        alloc keys := poll_menu_keys()
-        for k in keys {
-            if k == "up" {
-                qm_sel := (qm_sel + 10) % 11
-                dirty := true
+        for k in poll_menu_keys() {
+            alloc lines := menu_lines()
+            alloc what := lines[qm_sel][0]
+            alloc heard := heard_setting(k)
+            dirty := true
+            if heard != "" {
+                set_qm_toast(heard)
+            } else if k == "up" {
+                qm_sel := (qm_sel + length(lines) - 1) % length(lines)
             } else if k == "down" {
-                qm_sel := (qm_sel + 1) % 11
-                dirty := true
+                qm_sel := (qm_sel + 1) % length(lines)
             } else if k == "left" {
-                if qm_sel == 1 or qm_sel == 2 {
-                    cur_slot := ((cur_slot + 3) % 5) + 1
-                    dirty := true
-                } else if qm_sel == 3 {
-                    cur_turbo_toggle := not cur_turbo_toggle
-                    dirty := true
-                } else if qm_sel == 4 {
-                    cycle_in_game_palette()
-                    dirty := true
-                } else if qm_sel == 5 {
-                    toggle_qm_audio()
-                    dirty := true
-                } else if qm_sel == 6 {
-                    show_fps := not show_fps
-                    dirty := true
-                } else if qm_sel == 7 {
-                    auto_frameskip := not auto_frameskip
-                    dirty := true
-                }
+                menu_change(what, -1)
             } else if k == "right" {
-                if qm_sel == 1 or qm_sel == 2 {
-                    cur_slot := (cur_slot % 5) + 1
-                    dirty := true
-                } else if qm_sel == 3 {
-                    cur_turbo_toggle := not cur_turbo_toggle
-                    dirty := true
-                } else if qm_sel == 4 {
-                    cycle_in_game_palette()
-                    dirty := true
-                } else if qm_sel == 5 {
-                    toggle_qm_audio()
-                    dirty := true
-                } else if qm_sel == 6 {
-                    show_fps := not show_fps
-                    dirty := true
-                } else if qm_sel == 7 {
-                    auto_frameskip := not auto_frameskip
-                    dirty := true
-                }
+                menu_change(what, 1)
+            } else if k == "x" and qm_cheats {
+                qm_cheats := false
+                qm_scroll := 0
+                qm_sel := 0
+                for i, line in menu_lines() { if line[0] == "cheats" { qm_sel := i } }
             } else if k == "x" or k == "f1" {
-                clear_held_keys()
-                set_audio_paused(false)
-                return true
+                then := "play"
             } else if k == "escape" {
-                flush_game_sram()
-                clear_held_keys()
-                return false
+                then := "home"
             } else if k == "z" or k == "enter" {
-                if qm_sel == 0 {
-                    clear_held_keys()
-                    set_audio_paused(false)
-                    return true
-                } else if qm_sel == 1 {
-                    save_state_to_slot(cur_slot, true)
-                    dirty := true
-                } else if qm_sel == 2 {
-                    if load_state_from_slot(cur_slot, true) {
-                        clear_held_keys()
-                        set_audio_paused(false)
-                        return true
-                    }
-                    dirty := true
-                } else if qm_sel == 3 {
-                    cur_turbo_toggle := not cur_turbo_toggle
-                    dirty := true
-                } else if qm_sel == 4 {
-                    cycle_in_game_palette()
-                    dirty := true
-                } else if qm_sel == 5 {
-                    toggle_qm_audio()
-                    dirty := true
-                } else if qm_sel == 6 {
-                    show_fps := not show_fps
-                    dirty := true
-                } else if qm_sel == 7 {
-                    auto_frameskip := not auto_frameskip
-                    dirty := true
-                } else if qm_sel == 8 {
-                    qm_save_screenshot()
-                    dirty := true
-                } else if qm_sel == 9 {
-                    flush_game_sram()
-                    emu_reset()
-                    # It may have been in the middle of a save that the card has whole.
-                    if not cur_sav_due and cur_sav_last != false { emu_load_sram(cur_sav_last) }
-                    emu_clear_buttons()
-                    set_game_toast("Reset")
-                    clear_held_keys()
-                    set_audio_paused(false)
-                    return true
-                } else if qm_sel == 10 {
-                    flush_game_sram()
-                    clear_held_keys()
-                    return false
-                }
+                then := menu_choose(what)
             }
+            if then != "" { break }
         }
         sleep_ms(12)
+    }
+    settings_keep()
+    clear_held_keys()
+    if then == "play" {
+        set_audio_paused(false)
+        return true
     }
     flush_game_sram()
     return false
@@ -3260,8 +3393,128 @@ proc sync_emu_joypad() {
 
 proc present_emu_frame() {
     update_game_hud(time_ms())
+    alloc fb := emu_get_fb()
+    # Fast forward leaves pictures out, so two that are shown do not follow each other.
+    if mix_how != blend.OFF { fb := blend.next(fb, fb_w * fb_h, cur_turbo ? blend.OFF : mix_how) }
     # Zero-copy native-resolution present (SDL2 Mali-G31 scales to 640x480 + draws crisp HUD!)
-    window_draw(win, emu_get_fb(), fb_w)
+    window_draw(win, fb, fb_w)
+    return none
+}
+
+# === Going Back in a Game ====================================================
+
+# Every so many pictures the game's state is added to `past`, which keeps what differs
+# from one to the next. While L2 is held they are shown in the other direction, and the
+# game goes on from where it is let go. What the game saved meanwhile is undone too, as
+# with a loaded state; the save from before the start stays beside it (.bak).
+alloc BACK_EVERY := 6              # pictures between two states: a tenth of a second
+alloc BACK_EVERY_FAST := 30        # and in fast forward, where each costs more of the time
+alloc BACK_SHOWN_MS := 33          # how long one is seen: three times as fast as it was
+alloc BACK_BYTES := 64_000_000
+alloc past := history.History(BACK_BYTES)
+alloc past_due := 0                # pictures until the next one
+
+proc back_seconds() { return past.count() * BACK_EVERY // 60 }
+
+# After `frames` more pictures.
+proc back_keep(frames) {
+    past_due -= frames
+    if past_due > 0 { return none }
+    past_due := cur_turbo ? BACK_EVERY_FAST : BACK_EVERY
+    past.add(emu_save_state())
+    return none
+}
+
+# The state before the last one, or the oldest again when there is no other.
+proc back_step() {
+    alloc b := past.back()
+    if b == none { return false }
+    if past.count() == 0 { past.add(b) }
+    return emu_load_state(b)
+}
+
+proc back_by(seconds) {
+    alloc n := seconds * 60 // BACK_EVERY
+    alloc b := none
+    loop n > 0 and past.count() > 0 {
+        b := past.back()
+        n -= 1
+    }
+    if b == none { return false }
+    past.add(b)
+    past_due := BACK_EVERY
+    blend.start()
+    emu_clear_buttons()
+    set_game_toast(f"{seconds} seconds back")
+    return emu_load_state(b)
+}
+
+# While L2 is held. The keys are read by who called, so this shows one state.
+proc back_show() {
+    alloc began := time_ms()
+    if back_step() {
+        blend.start()
+        # A state has no picture of its own.
+        emu_step_frame_opts(true, false)
+    }
+    set_game_toast(f"<< {back_seconds()} s")
+    present_emu_frame()
+    alloc left := BACK_SHOWN_MS - (time_ms() - began)
+    if left > 0 { sleep_ms(left) }
+    past_due := BACK_EVERY
+    return none
+}
+
+# === Cheats ==================================================================
+
+# They come in a file beside the game with its name and the ending .cht, as RetroArch and
+# mGBA write them. Which of them are on is kept beside the save.
+alloc cur_cheats := []             # {name, code, on}
+alloc cur_codes := none            # what runs after each picture
+alloc MOST_CHEATS := 400
+
+proc cheats_path() { return join_path(save_dir, f"{cur_rom_key}.cheats") }
+
+proc cheats_find(entry) {
+    cur_cheats := []
+    cur_codes := none
+    if entry.path == "" or entry.builtin != "" { return none }
+    alloc path := strip_ext(entry.path) + ".cht"
+    try {
+        if not file_exists(path) { return none }
+        cur_cheats := cheats.read(bytes_to_string(read_bytes_file(path)))[:MOST_CHEATS]
+        # What the player chose here counts more than what the file says.
+        if file_exists(cheats_path()) {
+            alloc on := str.split_lines(read_file(cheats_path()))
+            for c in cur_cheats { c.on := c.name in on }
+        }
+        cheats_go()
+        emit f"cheats: {length(cur_cheats)} in {base_name(path)}, {length([c for c in cur_cheats if c.on])} on"
+    } except err {
+        emit f"cheats: {base_name(path)}: {err}"
+        set_game_toast("The cheats are damaged")
+        cur_cheats := []
+    }
+    return none
+}
+
+# From now on with those that are on. Why the last of them does nothing, or "".
+proc cheats_go() {
+    alloc all := cheats.All(cur_cheats, active_gba ? "gba" : "gb")
+    if active_gba { gba.cheat_rom(all.places()) } else { gb.cheat_rom(all.places()) }
+    cur_codes := all.busy() ? all : none
+    alloc trouble := ""
+    for i, f in all.found { if cur_cheats[i].on and f.trouble != "" { trouble := f.trouble } }
+    return trouble
+}
+
+proc cheats_keep() {
+    make_save_dir()
+    try {
+        write_safely(cheats_path(), string_bytes(list_join([c.name + "\n" for c in cur_cheats if c.on], "")))
+    } except err {
+        emit f"cheats: not kept: {err}"
+    }
     return none
 }
 
@@ -3326,6 +3579,25 @@ proc submit_emu_audio() {
     return none
 }
 
+# A change to the game that lies beside it with the same name, as translations come: it
+# is made in memory only. One that does not fit is left out, and the player told.
+proc with_patch(entry, rom_bytes) {
+    for ending in [".bps", ".ups", ".ips"] {
+        alloc path := strip_ext(entry.path) + ending
+        try {
+            if not file_exists(path) { continue }
+            rom_bytes := patch.apply(rom_bytes, read_bytes_file(path))
+            emit f"patch: {base_name(path)}"
+            set_game_toast("Patched")
+        } except err {
+            emit f"patch: {base_name(path)} does not fit: {err}"
+            set_game_toast("The patch does not fit")
+        }
+        break
+    }
+    return rom_bytes
+}
+
 proc load_rom_entry(entry) {
     cur_read_ms := 0
     alloc rom_bytes := to_bytes([])
@@ -3346,6 +3618,7 @@ proc load_rom_entry(entry) {
             set_os_toast(f"ROM Read Error: {truncate_text(err, 32)}")
             return false
         }
+        rom_bytes := with_patch(entry, rom_bytes)
         raw_key := sanitize_key(entry.title)
         if not is_gba and gba.is_gba_rom(rom_bytes) {
             is_gba := true
@@ -3366,6 +3639,7 @@ proc load_rom_entry(entry) {
             if length(bios_bytes) == 16384 {
                 gba.load_bios(bios_bytes)
             }
+            gba.set_time_zone(clock_zone * 1800)
             alloc ghdr := gba.load_rom(rom_bytes)
             active_gba := true
             active_gbc := false
@@ -3395,7 +3669,7 @@ proc load_rom_entry(entry) {
                 cur_palette := gba_gbc_color & 1
             } else {
                 cur_palette := dmg_palette
-                if cur_palette == DMG_PAL_OWN and not gb.has_sgb() { cur_palette := 0 }
+                if cur_palette == DMG_PAL_OWN and not has_own_colors() { cur_palette := 0 }
             }
         }
     } except err {
@@ -3424,20 +3698,23 @@ proc load_rom_entry(entry) {
     if cur_sram_enabled {
         load_game_sram()
     }
+    cheats_find(entry)
     return true
 }
 
 proc launch_and_play_rom(entry) {
     alloc began := time_ms()
+    in_game_toast := ""
     if not load_rom_entry(entry) {
         return none
     }
+    last_game := rom_name(entry)
+    settings_keep()
     emit f"game {cur_rom_key}, {entry.size_text}, loaded in {time_ms() - began} ms, {cur_read_ms} of them to read it"
     emu_faults := 0
     emu_faults_all := 0
     clear_held_keys()
-    in_game_toast := ""
-    in_game_toast_until := 0
+    in_game_toast_until := in_game_toast == "" ? 0 : time_ms() + 1600
     hud_last_key := ""
     safe_set_hud_raw("OMG_HUD:|")
     if not muted and au == 0 {
@@ -3460,6 +3737,10 @@ proc launch_and_play_rom(entry) {
     alloc skip_next := false
     alloc skipped_consec := 0
     alloc playing := true
+    alloc going_back := false
+    past.clear()
+    past_due := 0
+    blend.start()
 
     loop playing and not app_quit and win_open {
         # Poll all pending window/gamepad events
@@ -3483,8 +3764,8 @@ proc launch_and_play_rom(entry) {
                         finish_game_save()
                     } else if k == "escape" {
                         playing := false
-                    } else if k == "p" {
-                        cycle_in_game_palette()
+                    } else if heard_setting(k) != "" {
+                        set_game_toast(heard_setting(k))
                     } else if k == "f3" {
                         save_state_to_slot(cur_slot, false)
                         cur_pace_origin := time_ms()
@@ -3535,7 +3816,26 @@ proc launch_and_play_rom(entry) {
             continue
         }
 
+        if key_is_down("p") {
+            if not going_back {
+                going_back := true
+                set_audio_paused(true)
+            }
+            back_show()
+            continue
+        } else if going_back {
+            going_back := false
+            emu_clear_buttons()
+            set_audio_paused(false)
+            reset_audio_stall_tracker()
+            cur_pace_origin := time_ms()
+            cur_pace_frames := 0
+            cur_fps_frames := 0
+            cur_fps_last_ms := cur_pace_origin
+        }
+
         sync_emu_joypad()
+        back_keep(cur_turbo ? turbo_burst : 1)
 
         if cur_turbo {
             skip_next := false
@@ -4806,62 +5106,94 @@ proc render_tab_system() {
     stroke_rounded(16, 178, 608, 270, border_hi)
     draw_text(30, 186, "SETTINGS & SYSTEM TOOLS", acc2)
 
-    alloc color_lbl := "LCD Corrected"
-    if gba_gbc_color == 1 { color_lbl := "Raw RGB" }
-    alloc aud_lbl := "On"
-    if muted { aud_lbl := "Muted" }
-    alloc fps_lbl := "Off"
-    if show_fps { fps_lbl := "On" }
-    alloc fskip_lbl := "Off"
-    if auto_frameskip { fskip_lbl := "Auto" }
-
-    alloc settings := [
-        ["Wallpaper Theme", f"< {THEME_NAMES[theme_idx]} >"],
-        ["GBA/GBC Color", f"< {color_lbl} >"],
-        ["DMG Palette", f"< {DMG_PAL_NAMES[dmg_palette]} >"],
-        ["Audio", f"< {aud_lbl} >"],
-        ["Show In-Game FPS", f"< {fps_lbl} >"],
-        ["Auto Frameskip", f"< {fskip_lbl} >"],
-        ["Install / Toggle Hardware Boot Logo", "[A] Run Installer"],
-        ["Exit to Stock OS", "[A] Quit"],
-    ]
-
+    alloc settings := system_lines()
+    alloc high := 240 // length(settings)
     alloc sy := 204
-    alloc si := 0
-    loop si < 8 {
-        alloc st := settings[si]
+    for si, st in settings {
         alloc is_sel := si == sys_sel
+        alloc ty := sy + (high - 2 - CHAR_H) // 2
         if is_sel {
-            fill_rounded(26, sy, 588, 28, 0x222D54)
-            fill_rect(26, sy + 3, 4, 22, acc2)
-            stroke_rounded(26, sy, 588, 28, acc)
+            fill_rounded(26, sy, 588, high - 2, 0x222D54)
+            fill_rect(26, sy + 3, 4, high - 8, acc2)
+            stroke_rounded(26, sy, 588, high - 2, acc)
         } else if (si & 1) == 1 {
-            fill_rounded_alpha(26, sy, 588, 28, 0x162038, 95)
+            fill_rounded_alpha(26, sy, 588, high - 2, 0x162038, 95)
         }
-        alloc lcol := COL_TEXT
-        if si == 7 { lcol := 0xFDA4AF }
-        draw_text(40, sy + 8, st[0], lcol)
+        alloc last := st[0] == "quit"
+        draw_text(40, ty, st[1], last ? 0xFDA4AF : COL_TEXT)
 
-        # Live 4-color DMG palette swatch preview on row 2
-        if si == 2 {
+        # The four shades as they are
+        if st[0] == "palette" and dmg_palette <= DMG_PAL_OWN {
             alloc sw_x := 346
             alloc sw_i := 0
             loop sw_i < 4 {
-                fill_rect(sw_x + sw_i * 14, sy + 7, 12, 14, DMG_SWATCHES[dmg_palette * 4 + sw_i])
+                fill_rect(sw_x + sw_i * 14, sy + 4, 12, high - 10, DMG_SWATCHES[dmg_palette * 4 + sw_i])
                 sw_i += 1
             }
         }
-
-        alloc vw := length(st[1]) * CHAR_W
-        alloc vcol := acc2
-        if si == 3 and muted { vcol := COL_DANGER }
-        if si == 4 and show_fps { vcol := COL_OK }
-        if si == 5 and auto_frameskip { vcol := COL_WARN }
-        if si == 7 { vcol := 0xFDA4AF }
-        draw_text(600 - vw, sy + 8, st[1], vcol)
-        sy += 30
-        si += 1
+        draw_text(600 - length(st[2]) * CHAR_W, ty, st[2], last ? 0xFDA4AF : st[3] == 0 ? acc2 : st[3])
+        sy += high
     }
+    return none
+}
+
+# The lines of the page: what system_change() knows it as, its name, its value, and the
+# color of that, 0 for the usual one.
+proc system_lines() {
+    alloc out := [
+        ["theme", "Wallpaper Theme", f"< {THEME_NAMES[theme_idx]} >", 0],
+        ["color", "GBA/GBC Color", gba_gbc_color == 1 ? "< Raw RGB >" : "< LCD Corrected >", 0],
+        ["palette", "DMG Palette", f"< {DMG_PAL_NAMES[dmg_palette]} >", 0],
+        ["mix", "Mix Pictures", f"< {MIX_NAMES[mix_how]} >", 0],
+        ["light", "Brightness", f"< {light} >", 0],
+        ["audio", "Audio", muted ? "< Muted >" : "< On >", muted ? COL_DANGER : 0],
+        ["clock", "Clock for Games", f"< {wall_clock()} >", 0],
+        ["fps", "Show In-Game FPS", show_fps ? "< On >" : "< Off >", show_fps ? COL_OK : 0],
+        ["skip", "Auto Frameskip", auto_frameskip ? "< Auto >" : "< Off >", auto_frameskip ? COL_WARN : 0],
+    ]
+    if on_card { return [*out, ["quit", "Switch Off", "[A]", 0]] }
+    return [*out,
+        ["logo", "Install / Toggle Hardware Boot Logo", "[A] Run Installer", 0],
+        ["quit", "Exit to Stock OS", "[A] Quit", 0],
+    ]
+}
+
+proc wall_clock() {
+    alloc minutes := (time_ms() // 60000 + clock_zone * 30) % 1440
+    return f"{two_digits(minutes // 60)}:{two_digits(minutes % 60)}"
+}
+proc two_digits(n) { return n < 10 ? f"0{n}" : f"{n}" }
+
+proc system_change(what, k) {
+    alloc step := k == "left" ? -1 : 1
+    if what == "theme" {
+        cycle_wallpaper_theme(step)
+    } else if what == "color" {
+        gba_gbc_color := (gba_gbc_color + 1) & 1
+    } else if what == "palette" {
+        alloc choices := length(DMG_PAL_NAMES)
+        dmg_palette := (dmg_palette + step + choices) % choices
+    } else if what == "mix" {
+        mix_how := (mix_how + step + 3) % 3
+    } else if what == "light" {
+        change_light(step)
+    } else if what == "audio" {
+        muted := not muted
+        if not muted and au == 0 {
+            open_audio_device()
+        }
+        set_audio_paused(muted)
+    } else if what == "clock" {
+        clock_zone := clamp_i(clock_zone + step, -24, 28)
+    } else if what == "fps" {
+        show_fps := not show_fps
+    } else if what == "skip" {
+        auto_frameskip := not auto_frameskip
+    } else if k == "z" or k == "enter" {
+        if what == "logo" { install_hardware_bootlogo() }
+        if what == "quit" { app_quit := true }
+    }
+    ui_dirty := true
     return none
 }
 
@@ -4968,6 +5300,11 @@ proc install_hardware_bootlogo() {
 }
 
 proc handle_home_key(k) {
+    alloc heard := heard_setting(k)
+    if heard != "" {
+        set_os_toast(heard)
+        return none
+    }
     # Global home shortcuts
     if k == "escape" {
         app_quit := true
@@ -5045,44 +5382,16 @@ proc handle_home_key(k) {
             ui_dirty := true
         }
     } else {
-        # SYSTEM tab (8 settings)
+        # SYSTEM tab
+        alloc lines := system_lines()
         if k == "up" {
-            sys_sel := (sys_sel + 7) % 8
+            sys_sel := (sys_sel + length(lines) - 1) % length(lines)
             ui_dirty := true
         } else if k == "down" {
-            sys_sel := (sys_sel + 1) % 8
+            sys_sel := (sys_sel + 1) % length(lines)
             ui_dirty := true
         } else if k == "left" or k == "right" or k == "z" or k == "enter" {
-            alloc step := 1
-            if k == "left" { step := -1 }
-            if sys_sel == 0 {
-                cycle_wallpaper_theme(step)
-            } else if sys_sel == 1 {
-                gba_gbc_color := (gba_gbc_color + 1) & 1
-                ui_dirty := true
-            } else if sys_sel == 2 {
-                alloc choices := length(DMG_PAL_NAMES)
-                dmg_palette := (dmg_palette + step + choices) % choices
-                ui_dirty := true
-            } else if sys_sel == 3 {
-                muted := not muted
-                if not muted and au == 0 {
-                    open_audio_device()
-                }
-                set_audio_paused(muted)
-                ui_dirty := true
-            } else if sys_sel == 4 {
-                show_fps := not show_fps
-                ui_dirty := true
-            } else if sys_sel == 5 {
-                auto_frameskip := not auto_frameskip
-                ui_dirty := true
-            } else if sys_sel == 6 and (k == "z" or k == "enter") {
-                install_hardware_bootlogo()
-                ui_dirty := true
-            } else if sys_sel == 7 and (k == "z" or k == "enter") {
-                app_quit := true
-            }
+            system_change(lines[sys_sel][0], k)
         }
     }
     return none
@@ -5094,6 +5403,8 @@ proc run_interactive() {
     detect_save_dir()
     try_autoload_gba_bios()
     refresh_system_telemetry()
+    settings_read()
+    on_card := file_exists("/mnt/mmc/omgos/card.txt")
     scan_rom_library()
 
     try {
@@ -5103,13 +5414,16 @@ proc run_interactive() {
         exit_with_error(f"omgos_sp: cannot open window ({err}); use --gen-assets or --smoke-test for headless mode")
     }
 
-    open_audio_device()
+    set_volume_and_light()
+    if not muted { open_audio_device() }
     alloc again := carry_find()
+    if again != false { last_game := rom_name(again) }
+    # The list stands where it was.
+    for i in 0..length(filtered_roms) {
+        if rom_name(filtered_roms[i]) == last_game { rom_sel := i }
+    }
     if again != false {
         carry_forget()
-        for i in 0..length(filtered_roms) {
-            if rom_name(filtered_roms[i]) == rom_name(again) { rom_sel := i }
-        }
         launch_and_play_rom(again)
     } else {
         run_boot_splash()
@@ -5131,6 +5445,10 @@ proc run_interactive() {
             os_toast := ""
             ui_dirty := true
         }
+        if now - settings_ms > 1000 {
+            settings_ms := now
+            settings_keep()
+        }
         if ui_dirty {
             render_home_screen()
             window_draw(win, canvas, SCR_W)
@@ -5146,6 +5464,7 @@ proc run_interactive() {
         sleep_ms(12)
     }
 
+    settings_keep()
     close_audio_safely()
     if win_open {
         try {
@@ -5300,6 +5619,111 @@ proc test_leaving_in_a_save(out_dir) {
     return none
 }
 
+# What was chosen is there after the next start, and a damaged file does no harm.
+proc test_settings() {
+    if file_exists(settings_path()) { file_remove(settings_path()) }
+    settings_read()
+    alloc before := settings_text()
+    settings_keep()
+    facts not file_exists(settings_path())          # nothing was chosen
+    theme_idx := 2
+    volume := 3
+    light := 10
+    muted := true
+    clock_zone := -7
+    last_game := "/a card/A Game (World).gba|with | in it.gba"
+    alloc chosen := settings_text()
+    settings_keep()
+    [theme_idx, volume, light, muted, clock_zone, last_game] := [0, 6, 8, false, 0, ""]
+    facts settings_text() == before
+    settings_read()
+    facts settings_text() == chosen
+    write_bytes_file(settings_path(), string_bytes("volume 11\nlight\n\ntheme two\nclock 3\nnothing 1\nfps 1"))
+    [theme_idx, volume, light, muted, clock_zone, last_game] := [0, 6, 8, false, 0, ""]
+    settings_read()
+    facts [theme_idx, volume, light, muted, clock_zone, show_fps] == [0, 6, 8, false, 3, true]
+    [clock_zone, show_fps] := [0, false]
+    facts [heard_setting("volume0"), volume, heard_setting("light10"), light, heard_setting("left")] == ["Volume off", 0, "Brightness 10", 10, ""]
+    [volume, light] := [6, 8]
+    file_remove(settings_path())
+    settings_there := settings_text()
+    emit "settings: OK"
+    return none
+}
+
+# Back to a place in the game, and it goes on from there as it did the first time.
+proc test_going_back() {
+    for game in [r for r in all_roms if r.builtin != ""] {
+        facts load_rom_entry(game)
+        past.clear()
+        past_due := 0
+        alloc seen := {}
+        for i in 0..200 {
+            back_keep(1)
+            emu_step_frame_opts(true, false)
+            seen[i] := emu_get_fb()[:]
+        }
+        alloc kept := past.count()
+        facts kept == 34 and back_seconds() == 3
+        # one after the other
+        for n in 1..6 {
+            facts back_step()
+            emu_step_frame_opts(true, false)
+            facts emu_get_fb() == seen[(kept - n) * BACK_EVERY]
+        }
+        # a second at once: that is 10 states
+        facts back_by(1)
+        alloc from := (kept - 5 - 10) * BACK_EVERY
+        for i in from..200 {
+            emu_step_frame_opts(true, false)
+            facts emu_get_fb() == seen[i]
+        }
+        # and no further than to the beginning
+        facts back_by(60)
+        for n in 0..3 { facts back_step() }
+        emu_step_frame_opts(true, false)
+        facts emu_get_fb() == seen[0]
+        past.clear()
+        facts not back_by(10)
+    }
+    emit "going back: OK"
+    return none
+}
+
+# A patch and cheats beside a game.
+proc test_what_lies_beside(out_dir) {
+    alloc path := join_path(out_dir, "roms/Beside.gbc")
+    write_bytes_file(path, demo.build_demo_rom())
+    alloc game := {title: "Beside", sort_key: "Beside", sys: "GBC", path: path, inside: "", builtin: "", source: "test", size: 32768, size_text: "32 KB"}
+    facts load_rom_entry(game)
+    facts cur_game_title == "STAR BOY" and cur_cheats == [] and cur_codes == none
+    # four letters at 0x134
+    write_bytes_file(strip_ext(path) + ".ips", to_bytes([80, 65, 84, 67, 72, 0, 1, 0x34, 0, 4, 77, 79, 79, 78, 69, 79, 70]))
+    write_bytes_file(strip_ext(path) + ".cht", string_bytes("# Two bytes\n016300D0\n016401D0\n\n!disabled\n# Off at first\n016502D0\n"))
+    facts load_rom_entry(game)
+    facts cur_game_title == "MOON BOY"
+    facts [[c.name, c.on] for c in cur_cheats] == [["Two bytes", true], ["Off at first", false]]
+    emu_step_frame_opts(true, false)
+    facts gb.cheat_peek(0xD000, 1) == 0x63 and gb.cheat_peek(0xD001, 1) == 0x64
+    # the other way round, also after the next start of the game
+    qm_cheats := true
+    facts length(menu_lines()) == 2
+    menu_change("cheat0", 1)
+    menu_change("cheat1", 1)
+    qm_cheats := false
+    facts load_rom_entry(game)
+    facts [c.on for c in cur_cheats] == [false, true]
+    emu_step_frame_opts(true, false)
+    facts gb.cheat_peek(0xD002, 1) == 0x65
+    # what does not fit is left out
+    write_bytes_file(strip_ext(path) + ".ips", string_bytes("this is no patch"))
+    facts load_rom_entry(game) and cur_game_title == "STAR BOY"
+    file_remove(cheats_path())
+    for ending in [".ips", ".cht", ".gbc"] { file_remove(strip_ext(path) + ending) }
+    emit "beside a game: OK"
+    return none
+}
+
 proc run_smoke_test(out_dir) {
     make_dir(out_dir)
     detect_save_dir()
@@ -5400,6 +5824,9 @@ proc run_smoke_test(out_dir) {
 
     test_leaving_in_a_save(out_dir)
     test_finding_games(out_dir)
+    test_settings()
+    test_going_back()
+    test_what_lies_beside(out_dir)
 
     # 3. Boot HYPER STAR ADVANCE (GBA), run 30 frames, assert non-zero CRCs, render Quick Menu, verify save-state
     alloc gba_rom := gba_demo.build_demo_rom()

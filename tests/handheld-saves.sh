@@ -42,7 +42,7 @@ fi
 # The program itself. Its self test goes on to a window and to sound, which there
 # may not be here: only the lines before that count.
 hs_out=$(cd "$HS_W" && timeout 120 "$REPO_ROOT/bin/omg" "$REPO_ROOT/tools/rg35xxsp/omgos_sp.omg" --smoke-test "$HS_W/smoke" 2>&1)
-for hs_line in "carry_on: OK" "leaving in a save: OK (SAVES ONCE" "leaving in a save: OK (SAVES ALWAYS" "finding games: OK (5"; do
+for hs_line in "carry_on: OK" "leaving in a save: OK (SAVES ONCE" "leaving in a save: OK (SAVES ALWAYS" "finding games: OK (5" "settings: OK" "going back: OK" "beside a game: OK"; do
     case "$hs_out" in
         *"$hs_line"*) pass "the program: $hs_line" ;;
         *) fail "the program: $hs_line" "$(tail -n 5 <<< "$hs_out")" ;;
