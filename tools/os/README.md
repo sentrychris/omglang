@@ -118,7 +118,7 @@ There is no driver for the cards with 2.5 Gbit/s (Realtek RTL8125, Intel I225 an
 
 #### Network adapters on USB, and phones
 
-An adapter can be plugged in and pulled out while the system runs, and so can a phone that shares its connection (on Android the setting is called USB tethering). It has to be on an xHCI controller, directly or behind a hub, and to follow one of the standards for this:
+An adapter can be plugged in and pulled out while the system runs, and so can a phone that shares its connection (on Android the setting is called USB tethering). It can be on [any USB controller](#usb-controllers), directly or behind a hub, and has to follow one of the standards for this:
 
 | Standard | Who follows it |
 | -------- | -------------- |
@@ -142,7 +142,7 @@ To find out how it gets on with a computer, start it [from a stick](stick/README
 
 `omgos.img` is a raw disk image with an MBR partition table that starts both ways: from a legacy BIOS (or a UEFI firmware's CSM), with VESA VBE 32bpp graphics, and from UEFI, through `\EFI\BOOT\BOOTX64.EFI` on its second partition. Secure Boot has to be off, because that file is not signed. A PC whose chipset has the old 8254 timer switched off, which is common with UEFI, gets its clock from the processor's own timer. UEFI has been tried in QEMU only, not on a real machine. Keyboards and mice can be on PS/2 or on USB, behind hubs too, if the PC has an xHCI (USB 3) controller, as nearly all have since about 2012; on older ones the BIOS may make a USB keyboard look like a PS/2 one. `lsusb` in the terminal lists what is plugged in. The USB driver has run in QEMU only, not on a real machine; slow devices behind a USB 2.0 hub in particular are untested, because QEMU has no such hub. On an x86-64 machine, write `omgos.img` directly to a spare disk or USB flash drive (e.g., `dd if=omgos.img of=/dev/sdX bs=1M status=progress` on Linux — **double-check `/dev/sdX` carefully**, as writing to the wrong device destroys data!). If SB16 ISA hardware is not present, audio falls back seamlessly to the PC speaker.
 
-Files are kept on the disk that holds the image, if that is an IDE disk, a SATA disk whose controller is in AHCI or IDE mode, an NVMe disk, a USB stick or USB disk on an xHCI controller, or a disk of a virtual machine, virtio or virtio SCSI. Their sectors can have 512 or [4096 bytes](#disks-with-sectors-of-4096-bytes), those of an IDE or SATA disk only 512. There is no driver for RAID mode yet: the system starts from it but shows no files and saves none. `lsdisk` in the terminal says what was found.
+Files are kept on the disk that holds the image, if that is an IDE disk, a SATA disk whose controller is in AHCI or IDE mode, an NVMe disk, a USB stick or USB disk on [any USB controller](#usb-controllers), or a disk of a virtual machine, virtio or virtio SCSI. Their sectors can have 512 or [4096 bytes](#disks-with-sectors-of-4096-bytes), those of an IDE or SATA disk only 512. There is no driver for RAID mode yet: the system starts from it but shows no files and saves none. `lsdisk` in the terminal says what was found.
 
 A stick can be pulled out while the system runs. Then saving says that it failed, and once the stick is plugged in again, into any port, its files can be used as before. Wait until saving has finished before you pull it out. The same goes for the card in a card reader; what was going to the old card is never written to the new one. Of a reader with several slots only the first is used. Another stick with OMGFS on it takes the place of one that is gone, but a disk that was there all the time does not. When the system starts, it looks for its files on USB only if no other disk holds the same kernel, because sticks take a second or so to turn up.
 
@@ -216,6 +216,10 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/virtio_scsi.omg`](kernel/virtio_scsi.omg) | What is different for the disks at a virtio SCSI controller, as Proxmox uses it: how a command and its answer look, and finding the disks |
 | [`tools/os/kernel/virtio_rng.omg`](kernel/virtio_rng.omg) | Random numbers from the host of a virtual machine, taken in once at the start |
 | [`tools/os/kernel/xhci.omg`](kernel/xhci.omg) | USB controllers (xHCI): starting them, taking them over from the firmware, their rings and ports |
+| [`tools/os/kernel/usb_old.omg`](kernel/usb_old.omg) | USB controllers from before xHCI: an xHCI controller in software in front of them, so that the drivers of the devices need not know. Cuts transfers into pieces, gives devices their addresses, and shares out the time for interrupts |
+| [`tools/os/kernel/ehci.omg`](kernel/ehci.omg) | EHCI, for fast devices, and for slow ones behind a hub that translates |
+| [`tools/os/kernel/ohci.omg`](kernel/ohci.omg) | OHCI, for slow devices, beside EHCI in PCs with a chipset from AMD, ATI or NVIDIA |
+| [`tools/os/kernel/uhci.omg`](kernel/uhci.omg) | UHCI, for slow devices, beside EHCI in PCs with a chipset from VIA, or from Intel before 2009 |
 | [`tools/os/kernel/usb.omg`](kernel/usb.omg) | USB devices: the task `sys/usbd` finds them, also behind hubs, gives them an address, asks what they are, and notices when they are unplugged |
 | [`tools/os/kernel/usb_hid.omg`](kernel/usb_hid.omg) | USB keyboards (boot protocol, key repeat, Caps Lock light), mice and tablets, and the keys for volume, playing and the like on keyboards and headsets (from their report descriptors) |
 | [`tools/os/kernel/usb_disk.omg`](kernel/usb_disk.omg) | USB sticks and disks (bulk-only transport, SCSI commands): retries, starting over when the two sides disagree, giving up when it is silent, and being pulled out |
@@ -633,7 +637,7 @@ The kernel answers these Linux system calls:
 
 #### Headsets and Loudspeakers on USB
 
-A headset, a loudspeaker or an adapter with a socket for headphones can be plugged in and pulled out while the system runs. It has to be on an xHCI controller, directly or behind a hub, and to follow USB Audio 1.0, as nearly all headsets do, or 2.0. `lsusb` says `sound` when it is used, and `not used` when it is not. On a whole system the sound [goes there by itself](../desktop/sound/README.md#several-sound-cards), and back when it is pulled out.
+A headset, a loudspeaker or an adapter with a socket for headphones can be plugged in and pulled out while the system runs. It has to be on an xHCI controller ([older ones](#usb-controllers) have no sound yet), directly or behind a hub, and to follow USB Audio 1.0, as nearly all headsets do, or 2.0. `lsusb` says `sound` when it is used, and `not used` when it is not. On a whole system the sound [goes there by itself](../desktop/sound/README.md#several-sound-cards), and back when it is pulled out.
 
 The driver takes the setting of a device that is nearest to 48,000 frames a second of 16-bit stereo. When a device has other rates only, or more bits or channels, it makes what the device wants. If the device's clock is not the computer's, the device says how much it wants and gets that.
 
@@ -642,6 +646,21 @@ Its keys for the volume work like those of a keyboard.
 Not there: microphones, devices that know only version 3.0, and those that say how fast they are only through what they record.
 
 **Nobody has tried a real one.** The tests use QEMU's loudspeaker (`-device qemu-xhci -device usb-audio,audiodev=snd0`) and a program that imitates others, whose descriptions have the shape that real devices have and which check every sample they get. Please tell us how it goes with yours.
+
+#### USB Controllers
+
+Computers since about 2012 have an xHCI controller, which takes devices of every speed. Older ones have controllers for some speeds each, and all of them work:
+
+| Controller | Devices | Where |
+| ---------- | ------- | ----- |
+| xHCI | all | nearly every PC since about 2012, virtual machines |
+| EHCI | fast ones: sticks, disks, network adapters, hubs | PCs from about 2002 to 2015. Those with an Intel chipset from 2009 on have a hub inside that translates for keyboards and mice |
+| OHCI | slow ones: keyboards, mice | beside EHCI in PCs with a chipset from AMD, ATI or NVIDIA |
+| UHCI | slow ones | beside EHCI in PCs with a chipset from VIA, or from Intel before 2009 |
+
+What does not work on the older three yet: sound, and any device that has to have its data at a fixed time. The keys on a headset do work. The line `Older USB controllers` in the kernel's messages says how many there are. They are asked a hundred times a second what is new, and whenever somebody waits, so they need no interrupt line.
+
+**Nobody has tried them in a real computer.** QEMU has all three, and OMG OS starts there from a stick on EHCI. It has no hub that translates. That part was only tried with [a program](../../tests/os/usb_old.omg) that imitates such a hub and the three controllers, loses packets, refuses, stops transfers in the middle and pulls devices out, and says so when a byte is lost, comes twice or is waited for in vain.
 
 #### USB Devices for Programs
 
