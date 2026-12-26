@@ -226,3 +226,9 @@ static void bare_end(int again) {
     if (fd >= 0 && write(fd, again ? "b" : "o", 1) < 0) { }
     for (;;) pause();
 }
+
+/* The kernel stops when its first program ends, and then the other system comes. */
+static void bare_give_up(void) {
+    sync();
+    _exit(1);
+}

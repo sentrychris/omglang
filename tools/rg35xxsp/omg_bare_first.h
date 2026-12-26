@@ -46,7 +46,7 @@ static void bare_hud(uint32_t *mem, int stride) {
     pthread_mutex_lock(&bare.lock);
     memcpy(fps, bare.hud[0], sizeof fps);
     memcpy(note, bare.hud[1], sizeof note);
-    memcpy(alarm, bare.alarm, sizeof alarm);
+    memcpy(alarm, bare.alarm[0] ? bare.alarm : bare.notice, sizeof alarm);
     pthread_mutex_unlock(&bare.lock);
     bare_label(mem, stride, 1, 0, fps);
     bare_label(mem, stride, 0, 1, alarm[0] ? alarm : note);
@@ -360,5 +360,5 @@ __attribute__((constructor)) static void omg_first_program(int argc, char **argv
         sleep(have_card ? 5 : 20);
     }
     sleep(30);
-    bare_end(0);
+    bare_give_up();
 }
