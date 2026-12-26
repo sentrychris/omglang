@@ -3,9 +3,11 @@
 # program that was built with it. The programs and what gdb is told to do
 # are in tests/gdb/.
 #
-# Only for Linux; elsewhere omg says so. The parts that need gdb or readelf
-# are skipped where they are not installed. Programs for 64-bit ARM are looked
-# at on x86-64 as well, if there are qemu-aarch64 and gdb-multiarch.
+# For Linux and Windows; elsewhere omg says so. The parts that need gdb or
+# readelf are skipped where they are not installed. On Linux on x86-64 programs
+# for 64-bit ARM are looked at as well, if there are qemu-aarch64 and
+# gdb-multiarch, and programs for Windows, if there are wine and the packages
+# gdb-mingw-w64 and gdb-mingw-w64-target.
 
 set -u
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -18,29 +20,28 @@ mkdir -p "$DEBUG_W"
 
 section "Debug information (omg --build --debug)"
 
-if ! omg_linux; then
-    assert_contains "--debug says which system it is for" "only linux-x64 and linux-arm64 are supported" \
-        "$("$OMG_NATIVE" --build --debug tests/gdb/program.omg "$DEBUG_W/program" 2>&1)"
-    return 0
-fi
-
-assert_contains "--debug says which system it is for" "only linux-x64 and linux-arm64 are supported" \
-    "$("$OMG_NATIVE" --build --debug tests/gdb/program.omg "$DEBUG_W/program" --target windows-x64 2>&1)"
+assert_contains "--debug says which systems it is for" "only linux-x64, linux-arm64 and windows-x64 are supported" \
+    "$("$OMG_NATIVE" --build --debug tests/gdb/program.omg "$DEBUG_W/program" --target macos-arm64 2>&1)"
+if ! omg_linux && [ -z "$OMG_WINDOWS" ]; then return 0; fi
 
 "$OMG_NATIVE" --build --debug tests/gdb/program.omg "$DEBUG_W/program" >/dev/null 2>"$DEBUG_W/log" ||
     fail "a program builds with --debug" "$(cat "$DEBUG_W/log")"
 "$OMG_NATIVE" --build tests/gdb/program.omg "$DEBUG_W/plain" >/dev/null 2>&1
-"$OMG_NATIVE" --build --raw -g tests/gdb/raw.omg "$DEBUG_W/raw" >/dev/null 2>"$DEBUG_W/log" ||
-    fail "a raw-mode program builds with -g" "$(cat "$DEBUG_W/log")"
 assert_eq "the program does what it does without" "$("$DEBUG_W/plain")" "$("$DEBUG_W/program")"
-"$DEBUG_W/raw"
-assert_eq "and so does one in raw mode" 42 $?
+if [ -z "$OMG_WINDOWS" ]; then
+    "$OMG_NATIVE" --build --raw -g tests/gdb/raw.omg "$DEBUG_W/raw" >/dev/null 2>"$DEBUG_W/log" ||
+        fail "a raw-mode program builds with -g" "$(cat "$DEBUG_W/log")"
+    "$DEBUG_W/raw"
+    assert_eq "and so does one in raw mode" 42 $?
+fi
 
 assert_stdout "a kernel image gets a file for the debugger beside it" "the image is the same: true
 without --debug there is no file: true
 the file has the image in it: true" "$OMG_NATIVE" tests/gdb/bare.omg "$DEBUG_W/kernel.elf"
 
-if command -v readelf >/dev/null 2>&1; then
+if [ -n "$OMG_WINDOWS" ]; then
+    :
+elif command -v readelf >/dev/null 2>&1; then
     for name in program raw; do
         readelf -SWs --debug-dump=info,abbrev,decodedline,frames "$DEBUG_W/$name" >"$DEBUG_W/$name.txt" 2>"$DEBUG_W/$name.err"
         assert_eq "readelf understands every section of $name" "0 0" \
@@ -57,7 +58,7 @@ fi
 # debug_gdb SCRIPT PROGRAM: what gdb says, without addresses, which depend on
 # the size of the runtime.
 debug_gdb() {
-    LC_ALL=C.UTF-8 timeout 100 gdb -nx -q -batch -x "$1" "$2" 2>&1 | sed -E 's/0x[0-9a-f]+/@/g'
+    LC_ALL=C.UTF-8 timeout 100 gdb -nx -q -batch -x "$1" "$2" 2>&1 | tr -d '\r' | sed -E 's/0x[0-9a-f]+/@/g'
 }
 
 # The same for a program for ARM, which the emulator runs and stops.
@@ -77,7 +78,25 @@ debug_gdb_arm() {
     rm -f "$socket"
 }
 
-# debug_looks GDB PROGRAM RAW: what gdb finds in both.
+# The same for a program for Windows, on Linux: gdbserver runs it in Wine and
+# keeps what it prints to itself, so that comes last.
+debug_gdb_wine() {
+    local script="$DEBUG_W/wine.${1##*.}" port tries=0
+    port=$((20000 + RANDOM % 10000))
+    case "$1" in
+        *.py) sed "s|^gdb.execute(\"run\".*|gdb.execute('target remote localhost:$port')\ngdb.execute('continue', to_string=True)|" "$1" ;;
+        *) sed "s|^run\$|target remote localhost:$port\ncontinue|" "$1" ;;
+    esac > "$script"
+    {
+        timeout 100 wine "$DEBUG_GDBSERVER" "localhost:$port" "$2" > "$DEBUG_W/wine.out" 2>/dev/null &
+        until grep -q Listening "$DEBUG_W/wine.out" || [ $tries = 200 ]; do sleep 0.05; tries=$((tries + 1)); done
+        LC_ALL=C.UTF-8 timeout 100 x86_64-w64-mingw32-gdb -nx -q -batch -x "$script" "$2"
+        wait
+        cat "$DEBUG_W/wine.out"
+    } 2>&1 | tr -d '\r' | sed -E 's/0x[0-9a-f]+/@/g'
+}
+
+# debug_looks GDB PROGRAM [RAW]: what gdb finds in both.
 debug_looks() {
     local out
     out=$("$1" tests/gdb/program.gdb "$2")
@@ -101,8 +120,15 @@ step = <proc step>
 last = false
 x = 11" "$out"
     assert_contains "methods and their objects" 'Dog.speak (self=Dog {legs: 4, name: "Rex"}, times=3) at tests/gdb/program.omg:7' "$out"
-    assert_contains "and the program goes on to its end" "65
-[Inferior 1 (process " "$out"
+    assert_contains "and the program goes on to its end" "[Inferior 1 (" "$(grep "exited normally" <<< "$out")"
+    assert_contains "and prints what it should" "Rex says wuff3
+65
+" "$(grep -v "^\[Inferior" <<< "$out")
+"
+
+    assert_contains "the way back is found from 3000 instructions in a row, also in the runtime" \
+        "3000 instructions in many procs, 0 wrong" "$("$1" tests/gdb/stacks.py "$2" | grep -A 6 "instructions in")"
+    [ -n "${3:-}" ] || return 0
 
     out=$("$1" tests/gdb/raw.gdb "$3")
     assert_contains "raw mode: numbers, and addresses of layouts" "touch (p=@, k=5) at $PWD/tests/gdb/raw.omg:15" "$out"
@@ -112,15 +138,16 @@ sum = 0
 \$2 = {0, 77, 0}
 \$3 = 1
 \$4 = 1" "$out"
-
-    assert_contains "the way back is found from 3000 instructions in a row, also in the runtime" \
-        "3000 instructions in many procs, 0 wrong" "$("$1" tests/gdb/stacks.py "$2" | tail -n 6)"
 }
 
 if ! command -v gdb >/dev/null 2>&1; then
     echo "  (gdb is not installed: its part is skipped)"
 elif ! gdb -nx -q -batch -ex run "$DEBUG_W/plain" 2>&1 | grep -q "Rex says"; then
     echo "  (gdb may not run programs here: its part is skipped)"
+elif ! gdb -nx -q -batch -ex "python print(41 + 1)" 2>&1 | grep -q 42; then
+    echo "  (gdb has no Python here: its part is skipped)"
+elif [ -n "$OMG_WINDOWS" ]; then
+    debug_looks debug_gdb "$DEBUG_W/program.exe"
 else
     debug_looks debug_gdb "$DEBUG_W/program" "$DEBUG_W/raw"
 
@@ -148,5 +175,14 @@ if [ "$(omg_default_target)" = linux-x64 ]; then
         debug_looks debug_gdb_arm "$DEBUG_W/program.arm" "$DEBUG_W/raw.arm"
     else
         echo "  (programs for ARM skipped: needs qemu-aarch64 and gdb-multiarch)"
+    fi
+    DEBUG_GDBSERVER=/usr/share/win64/gdbserver.exe
+    if command -v wine >/dev/null && command -v x86_64-w64-mingw32-gdb >/dev/null && [ -f "$DEBUG_GDBSERVER" ]; then
+        section "Debug information in programs for Windows"
+        "$OMG_NATIVE" --build --debug tests/gdb/program.omg "$DEBUG_W/program.exe" --target windows-x64 >/dev/null 2>"$DEBUG_W/log" ||
+            fail "a program for Windows builds with --debug" "$(cat "$DEBUG_W/log")"
+        debug_looks debug_gdb_wine "$DEBUG_W/program.exe"
+    else
+        echo "  (programs for Windows skipped: needs wine and gdb-mingw-w64 with its -target)"
     fi
 fi

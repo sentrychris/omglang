@@ -69,7 +69,7 @@ bin/omg --build foo.omg foo         # native executable (ELF here)
 bin/omg --build foo.omg foo.exe --target windows-x64
 bin/omg --build foo.omg foo --target linux-arm64
 bin/omg --build foo.omg foo --target c   # through cc
-bin/omg --build --debug foo.omg foo # with debug information, for gdb and perf (Linux)
+bin/omg --build --debug foo.omg foo # with debug information, for gdb (Linux, Windows) and perf
 bin/omg --build --raw foo.omg foo   # a raw-mode program (docs/12-raw-mode.md)
 bin/omg --emit-c foo.omg foo.c      # C source
 bin/omg --emit-js foo.omg foo.js    # JavaScript (node foo.js)

@@ -71,7 +71,7 @@ match across all four back ends (`tests/conformance/parity_wave1.omg`).
 
 - Windows and sound are not there: `window_open` and `audio_open` raise
   ValueError.
-- `omg --build --debug` and raw programs are for Linux.
+- `omg --build --debug` is for Linux and Windows, raw programs for Linux.
 - On a Mac with an Intel processor `omg` goes through C.
 - What browsers download has to be let through by hand
   ([macOS](../01-quickstart.md#macos)).

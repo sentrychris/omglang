@@ -415,13 +415,15 @@ bytes, for the target `linux-x64`, `linux-arm64` or `windows-x64`.
 - **Debug information** (`omg --build --debug`): `debug_wanted(true, dir)`
   before `generate*` sets `x_debug`. Then `x_enter`/`x_leave` note where
   a frame is there and where not (`x_frames`), `gen_debug` notes each
-  proc with its variables, and `elf_with_sections` adds the sections;
+  proc with its variables, and `elf_with_sections` adds the sections, for
+  Windows `pe_image` itself;
   [`dwarf.omg`](../../src/backends/dwarf.omg) writes what is in them and
   knows nothing of the rest. The code does not change, and neither does
   a build without it. A stub that makes a frame has to do it with
   `x_enter` and `x_leave` or `x_pop_frame`, or gdb loses its way there:
   `tests/gdb/stacks.py` checks that at 3000 instructions in a row, and
-  for ARM through qemu-aarch64 and gdb-multiarch. There the stack is x20
+  for ARM through qemu-aarch64 and gdb-multiarch, for Windows in Wine with
+  gdb-mingw-w64. On ARM the stack is x20
   and the way back begins in x30: `arm_state()`.
   gdb's picture of a value is in `value_types()`: a change to the
   objects' layout (`core.omg`) has to go there and into

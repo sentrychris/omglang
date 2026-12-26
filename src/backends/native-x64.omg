@@ -11407,34 +11407,20 @@ proc debug_globals(bss_addr) {
     return out
 }
 
-# Add the sections to an executable that is complete otherwise, `out`,
-# with the code and the data at these offsets and addresses.
-proc elf_with_sections(out, code_off, code_addr, data_off, data_addr) {
+# The sections by name, of a program whose code and zero-filled area are at
+# these addresses.
+proc debug_sections(code_addr, bss_addr) {
     alloc code_len := length(x_code)
-    alloc data_len := length(x_data)
-    alloc bss_addr := data_addr + data_len
     # Every proc with a name, also of the runtime, and where it ends.
     alloc known := {}
     for q in gen_procs { known["" + q[1]] := q }
     alloc procs := []
-    alloc names := to_bytes([0])
-    alloc table := bytes_repeat(0, 24)
-    alloc i := 0
-    loop i < length(gen_symtab) {
-        alloc at := gen_symtab[i]
-        alloc end := i + 2 < length(gen_symtab) ? gen_symtab[i + 2] : code_len
-        alloc q := has_key(known, "" + at) ? known["" + at] : [gen_symtab[i + 1], at, [], -1, 0]
-        append(procs, [q[0], at, end, q[3], q[4], q[2]])
-        img_u32(table, length(names))
-        append(table, 2)                # a proc of this file
-        append(table, 0)
-        img_u16(table, 1)
-        img_u64(table, code_addr + at)
-        img_u64(table, end - at)
-        dwarf.text(names, gen_symtab[i + 1])
-        i := i + 2
+    for i in 0..length(gen_symtab) // 2 {
+        alloc at := gen_symtab[2 * i]
+        alloc q := has_key(known, "" + at) ? known["" + at] : [gen_symtab[2 * i + 1], at, [], -1, 0]
+        append(procs, [q[0], at, debug_proc_end(2 * i), q[3], q[4], q[2]])
     }
-    alloc debug := dwarf.sections({
+    return dwarf.sections({
         name: debug_source,
         dir: debug_dir,
         arm: x_arm,
@@ -11449,6 +11435,32 @@ proc elf_with_sections(out, code_off, code_addr, data_off, data_addr) {
         raw: gen_raw,
         layouts: rw_layouts
     })
+}
+
+# Where the code ends of the proc that is at `i` in gen_symtab.
+proc debug_proc_end(i) {
+    return i + 2 < length(gen_symtab) ? gen_symtab[i + 2] : length(x_code)
+}
+
+# Add the sections to an executable that is complete otherwise, `out`,
+# with the code and the data at these offsets and addresses.
+proc elf_with_sections(out, code_off, code_addr, data_off, data_addr) {
+    alloc code_len := length(x_code)
+    alloc data_len := length(x_data)
+    alloc bss_addr := data_addr + data_len
+    alloc names := to_bytes([0])
+    alloc table := bytes_repeat(0, 24)
+    alloc i := 0
+    loop i < length(gen_symtab) {
+        img_u32(table, length(names))
+        append(table, 2)                # a proc of this file
+        append(table, 0)
+        img_u16(table, 1)
+        img_u64(table, code_addr + gen_symtab[i])
+        img_u64(table, debug_proc_end(i) - gen_symtab[i])
+        dwarf.text(names, gen_symtab[i + 1])
+        i := i + 2
+    }
     # name, type, flags, address, offset, size, link, info, alignment, entries
     alloc heads := [
         ["", 0, 0, 0, 0, 0, 0, 0, 0, 0],
@@ -11456,7 +11468,7 @@ proc elf_with_sections(out, code_off, code_addr, data_off, data_addr) {
         [".data", 1, 3, data_addr, data_off, data_len, 0, 0, 8, 0],
         [".bss", 8, 3, bss_addr, data_off + data_len, x_bss_size, 0, 0, 8, 0]
     ]
-    for name, section in debug {
+    for name, section in debug_sections(code_addr, bss_addr) {
         append(heads, [name, 1, 0, 0, length(out), length(section), 0, 0, 1, 0])
         out := out + section
     }
@@ -11499,7 +11511,8 @@ proc elf_with_sections(out, code_off, code_addr, data_off, data_addr) {
 # after them. It is loaded at a fixed address, so it carries no
 # relocations.
 alloc PE_BASE := 5368709120        # 0x140000000
-alloc PE_HEADERS := 512            # every header, padded to the file alignment
+alloc PE_HEADERS := 512            # every header, padded to the file alignment;
+alloc PE_HEADERS_DEBUG := 1024     # with debug information there are more
 alloc PE_TEXT_RVA := 4096
 
 alloc pe_imports := []             # "dll!Name", in the order first asked for
@@ -11676,6 +11689,17 @@ proc pe_image(entry_label) {
     alloc code_raw := pe_align(code_len, 512)
     alloc data_raw := pe_align(data_len, 512)
     alloc image_size := data_rva + pe_align(data_len + x_bss_size, 4096)
+    alloc headers := x_debug ? PE_HEADERS_DEBUG : PE_HEADERS
+    # What only a debugger reads goes behind all else: [name, bytes, address].
+    alloc more := []
+    if x_debug {
+        for name, section in debug_sections(code_addr, data_addr + data_len) {
+            append(more, [name, section, image_size])
+            image_size := image_size + pe_align(length(section), 4096)
+        }
+    }
+    alloc symbols_at := headers + code_raw + data_raw
+    for m in more { symbols_at := symbols_at + pe_align(length(m[1]), 512) }
 
     # The DOS header: only its first two bytes and its last word count.
     alloc out := [77, 90]
@@ -11684,10 +11708,10 @@ proc pe_image(entry_label) {
     # "PE", then the file header.
     img_u32(out, 17744)
     img_u16(out, 34404)             # machine: x86-64
-    img_u16(out, 2)                 # sections
+    img_u16(out, 2 + length(more))  # sections
     img_u32(out, 0)                 # no time stamp: the same input gives the same file
-    img_u32(out, 0)
-    img_u32(out, 0)
+    img_u32(out, x_debug ? symbols_at : 0)
+    img_u32(out, x_debug ? length(gen_symtab) // 2 : 0)
     img_u16(out, 240)               # size of the optional header
     img_u16(out, 35)                # executable, no relocations, large addresses
     # The optional header (PE32+).
@@ -11710,7 +11734,7 @@ proc pe_image(entry_label) {
     img_u16(out, 0)
     img_u32(out, 0)
     img_u32(out, image_size)
-    img_u32(out, PE_HEADERS)
+    img_u32(out, headers)
     img_u32(out, 0)                 # checksum
     img_u16(out, 3)                 # a console program
     img_u16(out, 33024)             # data is not executable; terminal-server aware
@@ -11731,18 +11755,51 @@ proc pe_image(entry_label) {
         }
         dir := dir + 1
     }
-    pe_section(out, ".text", code_len, PE_TEXT_RVA, code_raw, PE_HEADERS, 1610612768)
-    pe_section(out, ".data", data_len + x_bss_size, data_rva, data_raw, PE_HEADERS + code_raw, 3221225536)
-    img_pad(out, PE_HEADERS)
+    pe_section(out, ".text", code_len, PE_TEXT_RVA, code_raw, headers, 1610612768)
+    pe_section(out, ".data", data_len + x_bss_size, data_rva, data_raw, headers + code_raw, 3221225536)
+    # A name that is longer than 8 letters is "/" and its place in the texts
+    # behind the symbols, which begin with their own length.
+    alloc names := to_bytes([0, 0, 0, 0])
+    alloc at := headers + code_raw + data_raw
+    for m in more {
+        alloc [name, section, rva] := m
+        alloc size := pe_align(length(section), 512)
+        pe_section(out, "/" + length(names), length(section), rva, size, at, 1107296320)
+        dwarf.text(names, name)
+        at := at + size
+    }
+    img_pad(out, headers)
     for b in x_code {
         append(out, b)
     }
-    img_pad(out, PE_HEADERS + code_raw)
+    img_pad(out, headers + code_raw)
     for b in x_data {
         append(out, b)
     }
-    img_pad(out, PE_HEADERS + code_raw + data_raw)
+    img_pad(out, headers + code_raw + data_raw)
+    for m in more {
+        for b in m[1] { append(out, b) }
+        img_pad(out, pe_align(length(out), 512))
+    }
+    if x_debug { pe_symbols(out, names) }
     return out
+}
+
+# The names of all procs, for debuggers and profilers, and the texts they and
+# the sections need.
+proc pe_symbols(out, names) {
+    for i in 0..length(gen_symtab) // 2 {
+        img_u32(out, 0)
+        img_u32(out, length(names))
+        img_u32(out, gen_symtab[2 * i])
+        img_u16(out, 1)                 # in .text
+        img_u16(out, 32)                # a function
+        append(out, 3)                  # of this file
+        append(out, 0)
+        dwarf.text(names, gen_symtab[2 * i + 1])
+    }
+    for k in 0..4 { names[k] := (length(names) >> (8 * k)) & 255 }
+    for b in names { append(out, b) }
 }
 
 # === 6. generate() ================================================================
