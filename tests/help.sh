@@ -60,6 +60,8 @@ assert_eq "a title of several words" "$(hp_man guides/start)" "$(hp_man first st
 assert_eq "all pages" "7" "$(hp_man | grep -c .)"
 assert_eq "words in a page" "Zebras  Striped things." "$(hp_man -k xylophone)"
 assert_eq "one line about a page" "ls, dir  Lists files." "$(hp_man -f dir)"
+assert_eq "in another language, with the names of its keys" "Mit Strg+Bild auf und ls." "$(OMG_LANGUAGE=de hp_man guides/start | sed -n 's/^ *\(Mit .*\)/\1/p')"
+assert_eq "an old translation says so" "    Die englische Seite ist neuer als diese. LC_ALL=C man apple" "$(OMG_LANGUAGE=de hp_man apple | sed -n 3p)"
 assert_eq "the file it is in" "$HP_W/files/pages/en/commands/ls.md" "$(hp_man -w ls)"
 assert_eq "no such page, and where to look" "man: there is no page about zebr; it is mentioned in zebra, start
 16" "$(OMG_HELP="$HP_W/files/pages" "$HP_W/man" zebr 2>&1 | tr -d '\r'; echo "${PIPESTATUS[0]}")"
