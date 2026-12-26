@@ -91,7 +91,7 @@ not asked.
 
 ### Keyboards
 
-There are 116, by these names:
+There are 118, by these names:
 
 | | |
 | - | - |
@@ -106,7 +106,7 @@ There are 116, by these names:
 | South Asia | `in-hi`, `in-hi-phonetic`, `in-mr`, `np`, `bd`, `in-bn`, `in-bn-probhat`, `in-as`, `in-pa`, `in-gu`, `in-or`, `in-ta`, `in-te`, `in-kn`, `in-ml`, `in-mni` (Manipuri), `in-sat` (Santali), `lk`, `bt`, `bo` (Tibetan) |
 | Southeast Asia | `th`, `la`, `kh`, `mm`, `mm-shn`, `mm-mnw` (Shan, Mon), `jv` (Javanese) |
 | Others | `zgh` (Tamazight), `iu` (Inuktitut), `chr` (Cherokee) |
-| With an [input method](../typing/README.md) | `cn` (Chinese, by pinyin), `jp`, `jp-us` (Japanese), `kr` (Korean), `vn`, `vn-vni` (Vietnamese, Telex and VNI), `et` (Amharic, Tigrinya), `in-ta99` (Tamil99) |
+| With an [input method](../typing/README.md) | `cn` (Chinese, by pinyin), `tw`, `tw-pinyin` (the same in traditional characters, by zhuyin and by pinyin), `jp`, `jp-us` (Japanese), `kr` (Korean), `vn`, `vn-vni` (Vietnamese, Telex and VNI), `et` (Amharic, Tigrinya), `in-ta99` (Tamil99) |
 
 - **Dead keys**: `´` writes nothing, and `e` after it becomes é. Two of
   them go onto one letter (΄ ¨ ι is ΐ). With Space, or pressed twice, the
