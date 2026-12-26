@@ -16,6 +16,7 @@ alloc GBA_PIXELS := 38400
 alloc CYCLES_HDRAW := 1008                 # 240 dots of 4 cycles, and 48 cycles until HBlank is seen
 alloc CYCLES_HBLANK := 224
 alloc CYCLES_SCANLINE := 1232
+alloc BG_SEEN_AT := 40                     # when a line looks which backgrounds are on
 alloc SCANLINES_VISIBLE := 160
 alloc SCANLINES_TOTAL := 228
 alloc CYCLES_FRAME := 280896
@@ -246,6 +247,18 @@ alloc bg_x_reg := [0, 0, 0, 0]
 alloc bg_y_reg := [0, 0, 0, 0]
 alloc bg_ref_x := [0, 0, 0, 0]
 alloc bg_ref_y := [0, 0, 0, 0]
+alloc bg_mos_x := [0, 0, 0, 0]             # the same where the mosaic last began a row
+alloc bg_mos_y := [0, 0, 0, 0]
+
+# Each line looks at its start which backgrounds are on, and one that was off
+# shows two lines after that, or one line in the modes with a picture. So this
+# keeps bits 8 to 11 of DISPCNT from the last three lines, the newest lowest.
+alloc bg_seen := 0
+
+# Bit 0: the line is inside of window 0, bit 1: of window 1. A window opens on
+# the line where it starts and closes on the one where it ends. If it never
+# ends, because there is no such line, it stays open.
+alloc win_open := 0
 
 alloc reg_win0h := 0
 alloc reg_win1h := 0
@@ -2658,7 +2671,14 @@ proc io_write16(off, val) {
     io[a] := v & 0xFF
     io[a + 1] := (v >> 8) & 0xFF
 
-    if a == 0x000 { reg_dispcnt := v return none }
+    if a == 0x000 {
+        reg_dispcnt := v
+        if not ppu_in_hblank and ppu_next_cyc - cpu_cyc > CYCLES_HDRAW - BG_SEEN_AT {
+            # The line has not looked at it yet.
+            bg_seen := (bg_seen & 0xFF0) | ((v >> 8) & 15)
+        }
+        return none
+    }
     if a == 0x004 {
         reg_dispstat := (reg_dispstat & 0x0007) | (v & 0xFFF8)
         return none
@@ -2728,8 +2748,8 @@ proc io_write16(off, val) {
 
     if a == 0x040 { reg_win0h := v return none }
     if a == 0x042 { reg_win1h := v return none }
-    if a == 0x044 { reg_win0v := v return none }
-    if a == 0x046 { reg_win1v := v return none }
+    if a == 0x044 { reg_win0v := v win_edges() return none }
+    if a == 0x046 { reg_win1v := v win_edges() return none }
     if a == 0x048 { reg_winin := v & 0x3F3F return none }
     if a == 0x04A { reg_winout := v & 0x3F3F return none }
     if a == 0x04C { reg_mosaic := v return none }
@@ -3131,7 +3151,11 @@ proc read32(addr) {
 # Every fourth halfword is a parameter for turning, which draw_obj_turned looks
 # up itself; games change those on every line. The others matter if they differ.
 proc oam_write(off, v) {
-    if (off & 6) != 6 and (oam[off] | (oam[off + 1] << 8)) != v { oam_changed := true }
+    if (off & 6) == 6 {
+        alloc i := off >> 3
+        if i < obj_turn_from { obj_turn_from := i }
+        if i >= obj_turn_to { obj_turn_to := i + 1 }
+    } elif (oam[off] | (oam[off + 1] << 8)) != v { oam_changed := true }
     oam[off] := v & 0xFF
     oam[off + 1] := v >> 8
 }
@@ -3382,6 +3406,10 @@ alloc seg_n := 1
 # Sprites, taken from OAM when it has changed. obj_line holds, for every line,
 # the numbers of the sprites that touch it in painting order, 128 places each.
 alloc oam_changed := true
+alloc obj_turn := list_repeat(0, 128)      # the 32 sets of parameters for turning
+alloc obj_turn_from := 0                   # which of them were written to since
+alloc obj_turn_to := 128
+alloc obj_ready := false                   # whether obj_look has been here for the next line
 alloc obj_first := 0                       # the lists below are right from this line on
 alloc obj_order := list_repeat(0, 512)
 alloc obj_a0 := list_repeat(0, 128)
@@ -3394,6 +3422,21 @@ alloc obj_line := list_repeat(0, 20480)
 alloc obj_line_n := list_repeat(0, 160)
 alloc obj_line_half := list_repeat(0, 160) # whether a half-transparent one is among them
 alloc obj_windows := 0                     # how many sprites make the sprite window
+
+# The sprites of a line are put together while the line before it is shown, so
+# this comes one line early: what is written to OAM later shows a line later.
+proc obj_look(y) {
+    if oam_changed or y < obj_first { obj_collect(y) }
+    alloc i := obj_turn_from
+    loop i < obj_turn_to {
+        alloc o := (i & 127) << 3
+        obj_turn[i & 127] := s16(oam[o + 6] | (oam[o + 7] << 8))
+        i += 1
+    }
+    obj_turn_from := 128
+    obj_turn_to := 0
+    obj_ready := true
+}
 
 proc obj_collect(first) {
     oam_changed := false
@@ -3621,11 +3664,11 @@ proc draw_obj_turned(i, y, from, to, pairs) {
     alloc pc := 0
     alloc pd := 256
     if (a0 & 0x100) != 0 {
-        alloc g := ((a1 >> 9) & 31) << 5
-        pa := s16(oam[g + 6] | (oam[g + 7] << 8))
-        pb := s16(oam[g + 14] | (oam[g + 15] << 8))
-        pc := s16(oam[g + 22] | (oam[g + 23] << 8))
-        pd := s16(oam[g + 30] | (oam[g + 31] << 8))
+        alloc g := ((a1 >> 9) & 31) << 2
+        pa := obj_turn[g]
+        pb := obj_turn[g + 1]
+        pc := obj_turn[g + 2]
+        pd := obj_turn[g + 3]
     } else {
         # Turned about its middle, a mirrored sprite lands one pixel off.
         if (a1 & 0x1000) != 0 { pa := -256 }
@@ -3699,11 +3742,11 @@ proc cut_windows(y) {
     alloc a2 := 0
     alloc b1 := 0
     alloc b2 := 0
-    if (on & 1) != 0 and in_range(y, reg_win0v) {
+    if (on & win_open & 1) != 0 {
         a1 := reg_win0h >> 8
         a2 := reg_win0h & 255
     }
-    if (on & 2) != 0 and in_range(y, reg_win1v) {
+    if (on & win_open & 2) != 0 {
         b1 := reg_win1h >> 8
         b2 := reg_win1h & 255
     }
@@ -3778,8 +3821,12 @@ proc cut_windows(y) {
     }
 }
 
-proc in_range(y, reg_v) {
-    return in_span(y, reg_v >> 8, reg_v & 255)
+# Opens and closes the windows that start or end on this line.
+proc win_edges() {
+    if ppu_vcount == (reg_win0v >> 8) { win_open := win_open | 1 }
+    if ppu_vcount == (reg_win0v & 255) { win_open := win_open & 2 }
+    if ppu_vcount == (reg_win1v >> 8) { win_open := win_open | 2 }
+    if ppu_vcount == (reg_win1v & 255) { win_open := win_open & 1 }
 }
 
 # From a to b, not including b; past the end and round again if b is smaller.
@@ -3970,9 +4017,8 @@ proc draw_affine(bg, y, from, to, pairs) {
     alloc mos := 1
     if (cnt & 0x40) != 0 {
         mos := (reg_mosaic & 15) + 1
-        alloc dy := y % (((reg_mosaic >> 4) & 15) + 1)
-        cx -= dy * bg_pb[bg]
-        cy -= dy * bg_pd[bg]
+        cx := bg_mos_x[bg]
+        cy := bg_mos_y[bg]
     }
     alloc x := from
     alloc px := cx + pa * from
@@ -4044,9 +4090,8 @@ proc draw_bitmap(mode, y, from, to, pairs) {
     alloc mos := 1
     if (cnt & 0x40) != 0 {
         mos := (reg_mosaic & 15) + 1
-        alloc dy := y % (((reg_mosaic >> 4) & 15) + 1)
-        cx -= dy * bg_pb[2]
-        cy -= dy * bg_pd[2]
+        cx := bg_mos_x[2]
+        cy := bg_mos_y[2]
     }
     alloc x := from
     alloc px := cx + pa * from
@@ -4195,6 +4240,12 @@ proc mix_line(row, from, to, effects) {
 proc ppu_render_scanline(y) {
     alloc row := y * 240
     alloc x := 0
+    if y % (((reg_mosaic >> 4) & 15) + 1) == 0 {
+        bg_mos_x[2] := bg_ref_x[2]
+        bg_mos_y[2] := bg_ref_y[2]
+        bg_mos_x[3] := bg_ref_x[3]
+        bg_mos_y[3] := bg_ref_y[3]
+    }
     if (reg_dispcnt & 0x80) != 0 {
         loop x < 240 {
             fb[row + x] := 0xFFFFFF
@@ -4202,7 +4253,7 @@ proc ppu_render_scanline(y) {
         }
         return none
     }
-    if oam_changed or y < obj_first { obj_collect(y) }
+    if not obj_ready { obj_look(y) }
     cut_windows(y)
     alloc mode := reg_dispcnt & 7
     alloc sprites := 0
@@ -4233,7 +4284,7 @@ proc ppu_render_scanline(y) {
     }
     elif mode == 2 { turned := 12 }
     elif mode <= 5 { turned := 4 }
-    alloc on := (reg_dispcnt >> 8) & (text | turned)
+    alloc on := bg_shown() & (text | turned)
 
     alloc k := 0
     alloc level := 3
@@ -4301,6 +4352,12 @@ proc ppu_render_scanline(y) {
     }
 }
 
+# The backgrounds that are on, and have been for long enough.
+proc bg_shown() {
+    if (reg_dispcnt & 7) < 3 { return (reg_dispcnt >> 8) & (bg_seen >> 8) & 15 }
+    return (reg_dispcnt >> 8) & (bg_seen >> 4) & 15
+}
+
 proc ppu_step_event() {
     if not ppu_in_hblank {
         # HDraw -> HBlank transition (dot 252).
@@ -4311,13 +4368,23 @@ proc ppu_step_event() {
                 ppu_render_scanline(ppu_vcount)
             }
             if (reg_dispcnt & 7) != 0 {
-                # Not in mode 0, which has no turned layers.
-                bg_ref_x[2] += bg_pb[2]
-                bg_ref_y[2] += bg_pd[2]
-                bg_ref_x[3] += bg_pb[3]
-                bg_ref_y[3] += bg_pd[3]
+                # Not in mode 0, which has no turned layers. A layer that does
+                # not show stays where it is.
+                alloc on := bg_shown()
+                if (on & 4) != 0 {
+                    bg_ref_x[2] += bg_pb[2]
+                    bg_ref_y[2] += bg_pd[2]
+                }
+                if (on & 8) != 0 {
+                    bg_ref_x[3] += bg_pb[3]
+                    bg_ref_y[3] += bg_pd[3]
+                }
             }
+            if opt_render_video and ppu_vcount < SCANLINES_VISIBLE - 1 { obj_look(ppu_vcount + 1) }
+            else { obj_ready := false }
             dma_trigger_hblank()
+        } elif ppu_vcount == SCANLINES_TOTAL - 1 and opt_render_video {
+            obj_look(0)
         }
         if (reg_dispstat & 0x0010) != 0 {
             irq_raise(0x0002, cpu_cyc)
@@ -4330,6 +4397,8 @@ proc ppu_step_event() {
         if ppu_vcount >= SCANLINES_TOTAL {
             ppu_vcount := 0
         }
+        bg_seen := ((bg_seen << 4) & 0xFF0) | ((reg_dispcnt >> 8) & 15)
+        win_edges()
         if ppu_vcount == SCANLINES_VISIBLE {
             bg_ref_x[2] := bg_x_reg[2]
             bg_ref_y[2] := bg_y_reg[2]
@@ -4947,6 +5016,8 @@ proc exec_swi(swi_num, cur_pc, is_thumb) {
             alloc i := 0
             loop i < 1024 { oam[i] := 0 i += 1 }
             oam_changed := true
+            obj_turn_from := 0
+            obj_turn_to := 128
         }
         if (fl & 0x20) != 0 {
             alloc a := 0x120
@@ -8632,6 +8703,8 @@ proc reset() {
     ppu_vcount := 0
     ppu_in_hblank := false
     ppu_next_cyc := CYCLES_HDRAW
+    bg_seen := 0
+    win_open := 0
     opt_render_video := true
     opt_render_audio := true
 
@@ -8729,6 +8802,9 @@ proc reset() {
     pipe_pc := -1
     code_drop_all()
     oam_changed := true
+    obj_turn_from := 0
+    obj_turn_to := 128
+    obj_ready := false
     rebuild_palettes()
     reschedule()
 }
@@ -9227,6 +9303,11 @@ proc load_state(state_bytes) {
     reg_bldcnt := ss_get_u16(data, pos) & 0x3FFF pos += 2
     reg_bldalpha := ss_get_u16(data, pos) & 0x1F1F pos += 2
     reg_bldy := ss_get_u16(data, pos) & 0x001F pos += 2
+    # A state does not hold these: as if nothing had changed for a while.
+    bg_seen := 0xFFF
+    win_open := 0
+    if in_span(ppu_vcount, reg_win0v >> 8, reg_win0v & 255) { win_open := 1 }
+    if in_span(ppu_vcount, reg_win1v >> 8, reg_win1v & 255) { win_open := win_open | 2 }
 
     # DMA0..DMA3 (sanitized masks & max transfer counts)
     i := 0
@@ -9428,6 +9509,9 @@ proc load_state(state_bytes) {
     pipe_pc := -1
     code_drop_all()
     oam_changed := true
+    obj_turn_from := 0
+    obj_turn_to := 128
+    obj_ready := false
     rebuild_palettes()
     reschedule()
     return true
