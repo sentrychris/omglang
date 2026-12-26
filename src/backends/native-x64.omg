@@ -1569,6 +1569,7 @@ alloc gen_f64s := {}           # IEEE-754 bits -> data offset of the 8-byte doub
 alloc gen_syms := {}           # name -> [base, disp] or ["label", label]
 alloc gen_os := "linux"
 alloc gen_symtab := []         # code offset, name, ... for every proc emitted
+alloc gen_names := true        # do they go into the file? Not when it only runs once
 alloc gen_raw := false         # is the program itself in raw mode?
 alloc gen_lines := []          # debug information in raw mode: flat, code offset, file, line
 alloc gen_procs := []          # debug information: [name, code offset, variables, file, line]
@@ -11158,11 +11159,11 @@ proc img_pad(out, size) {
 
 # A static ELF executable for Linux: one read+execute segment holding
 # the headers and the code, one read+write segment holding the data and
-# the zero-filled area after it. No sections, no symbols, no interpreter;
-# the first two come with debug information, and the last with shared
-# libraries. Nothing in it is an address, neither in the code nor in the data,
-# so it says that it can be loaded anywhere (ET_DYN) and counts from 0. The
-# system takes another place each time (ADR 40).
+# the zero-filled area after it. With shared libraries there is an interpreter
+# too. Behind all that, where it is not loaded, are the names of the procs.
+# Nothing in the code or the data is an address, so it says that it can be loaded
+# anywhere (ET_DYN) and counts from 0. The system takes another place each time
+# (ADR 40).
 alloc ELF_BASE := 0
 
 # --- Shared libraries ---
@@ -11194,8 +11195,9 @@ proc set_linker(path) {
 }
 
 # The tables for the dynamic linker, for the address `at`. `slots` is
-# where it is to write the addresses. Returns the bytes, and where in them
-# the path of the linker and the main table begin.
+# where it is to write the addresses. Returns the bytes, where in them the main
+# table begins, and all of their parts as sections: name, type, offset, size,
+# the section it needs, info, size of an entry.
 proc elf_dynamic(at, slots) {
     alloc out := string_bytes(elf_linker)
     append(out, 0)
@@ -11217,11 +11219,14 @@ proc elf_dynamic(at, slots) {
         img_u64(symbols, 0)
         dwarf.text(names, name)
     }
+    alloc parts := [[".interp", 1, 0, length(out), "", 0, 0]]
     alloc names_at := length(out)
     out := out + names
+    append(parts, [".dynstr", 3, names_at, length(names), "", 0, 0])
     img_pad(out, pe_align(length(out), 8))
     alloc symbols_at := length(out)
     out := out + symbols
+    append(parts, [".dynsym", 11, symbols_at, length(symbols), ".dynstr", 1, 24])
     # A hash table of what the program itself offers: nothing.
     alloc hash_at := length(out)
     img_u32(out, 1)
@@ -11230,6 +11235,7 @@ proc elf_dynamic(at, slots) {
     for i in 0..=length(ELF_LIBC) {
         img_u32(out, 0)
     }
+    append(parts, [".hash", 5, hash_at, length(out) - hash_at, ".dynsym", 0, 4])
     img_pad(out, pe_align(length(out), 8))
     alloc places_at := length(out)
     for i in 0..length(ELF_LIBC) {
@@ -11238,6 +11244,7 @@ proc elf_dynamic(at, slots) {
         img_u64(out, 0)
     }
     alloc table_at := length(out)
+    append(parts, [".rela.dyn", 4, places_at, table_at - places_at, ".dynsym", 0, 24])
     alloc rows := [
         [1, needed[0]], [1, needed[1]],
         [4, at + hash_at], [5, at + names_at], [6, at + symbols_at], [10, length(names)], [11, 24],
@@ -11251,7 +11258,8 @@ proc elf_dynamic(at, slots) {
         img_u64(out, row[0])
         img_u64(out, row[1])
     }
-    return [out, table_at]
+    append(parts, [".dynamic", 6, table_at, length(out) - table_at, ".dynstr", 0, 16])
+    return [out, table_at, parts]
 }
 
 # `kind` is 3 (ET_DYN) for a program that can be loaded anywhere, 2 (ET_EXEC)
@@ -11344,8 +11352,8 @@ proc elf_image(entry_label) {
     out := out + x_code
     img_pad(out, data_off)
     out := out + x_data
-    if x_debug {
-        return elf_with_sections(out, headers, code_addr, data_off, data_addr)
+    if gen_names or x_debug {
+        return elf_with_sections(out, headers, code_addr, data_off, data_addr, elf_libraries ? [tables_at, tables[2]] : [data_len, []])
     }
     return out
 }
@@ -11450,8 +11458,12 @@ proc debug_proc_end(i) {
 }
 
 # Add the sections to an executable that is complete otherwise, `out`,
-# with the code and the data at these offsets and addresses.
-proc elf_with_sections(out, code_off, code_addr, data_off, data_addr) {
+# with the code and the data at these offsets and addresses: the names of its
+# procs, for whoever looks at it from outside (gdb, perf, a report of a crash),
+# and the debug information if it is wanted. `linked` is how much of the data is
+# the program's own, and the tables of elf_dynamic() that are behind it: strip
+# takes away what is in no section.
+proc elf_with_sections(out, code_off, code_addr, data_off, data_addr, linked) {
     alloc code_len := length(x_code)
     alloc data_len := length(x_data)
     alloc bss_addr := data_addr + data_len
@@ -11472,12 +11484,20 @@ proc elf_with_sections(out, code_off, code_addr, data_off, data_addr) {
     alloc heads := [
         ["", 0, 0, 0, 0, 0, 0, 0, 0, 0],
         [".text", 1, 6, code_addr, code_off, code_len, 0, 0, 16, 0],
-        [".data", 1, 3, data_addr, data_off, data_len, 0, 0, 8, 0],
-        [".bss", 8, 3, bss_addr, data_off + data_len, x_bss_size, 0, 0, 8, 0]
+        [".data", 1, 3, data_addr, data_off, linked[0], 0, 0, 8, 0]
     ]
-    for name, section in debug_sections(code_addr, bss_addr) {
-        append(heads, [name, 1, 0, 0, length(out), length(section), 0, 0, 1, 0])
-        out := out + section
+    alloc number := {"": 0}
+    for part in linked[1] {
+        number[part[0]] := length(heads)
+        alloc at := linked[0] + part[2]
+        append(heads, [part[0], part[1], part[0] == ".dynamic" ? 3 : 2, data_addr + at, data_off + at, part[3], number[part[4]], part[5], part[6] == 0 ? 1 : 8, part[6]])
+    }
+    append(heads, [".bss", 8, 3, bss_addr, data_off + data_len, x_bss_size, 0, 0, 8, 0])
+    if x_debug {
+        for name, section in debug_sections(code_addr, bss_addr) {
+            append(heads, [name, 1, 0, 0, length(out), length(section), 0, 0, 1, 0])
+            out := out + section
+        }
     }
     img_pad(out, pe_align(length(out), 8))
     append(heads, [".symtab", 2, 0, 0, length(out), length(table), length(heads) + 1, length(table) // 24, 8, 24])
@@ -12506,6 +12526,7 @@ proc generate(program, runtime, target, source_path) {
 # is not the path of the executable.
 proc generate_with(program, runtime, target, source_path, argv) {
     gen_reset(target)
+    gen_names := length(argv) == 0
     debug_source := source_path
     elf_libraries := gen_os == "linux" and uses_libraries(program)
     rw_setup(runtime)
@@ -12641,6 +12662,7 @@ proc hosted_map(at, host) {
 proc generate_raw(parsed, target) {
     gen_reset(target)
     gen_raw := true
+    gen_names := true
     debug_source := length(parsed[2]) > 0 ? parsed[2][0] : ""
     rw_setup(parsed)
     if has_key(rw_funcs, "main") == false or length(rw_funcs["main"][0]) > 1 {
@@ -12806,7 +12828,7 @@ proc generate_bare(kernel_parsed, load_addr, entry_name, isr_dispatch_name) {
         # The same, as a file that tells a debugger about the image.
         alloc file := elf_header(load_addr, 0, 2)
         img_pad(file, 4096)
-        elf := elf_with_sections(file + out, 4096, code_addr, 4096 + data_off, data_addr)
+        elf := elf_with_sections(file + out, 4096, code_addr, 4096 + data_off, data_addr, [data_len, []])
     }
 
     return {
