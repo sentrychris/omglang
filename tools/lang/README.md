@@ -53,6 +53,8 @@ say.about(file, why)                              # "notes.txt: it is not there"
 say.sentence(why)                                 # capital in front, full stop behind
 ```
 
+- Whole sentences after one another go through `say.together([a, b])`: Chinese and
+  Japanese have no space between them.
 - **Never put sentences together from pieces**, or a name into an f-string
   with words around it. The order of words is another one elsewhere, so
   a whole sentence is one text with gaps.
@@ -61,7 +63,11 @@ say.sentence(why)                                 # capital in front, full stop 
 - An error is shown with `errors.told(e)` or, as a sentence, `errors.sentence(e)`,
   never with `f"{e}"`: people read what it means, not what the call was named.
 - What programs write into files, what they read, and what goes to a
-  terminal stays in English.
+  terminal stays in English. A program that does something as root for a window
+  (`omg-sticks`, `omg-backup`, `omg-update`, `omg-disk`, with `--talk`) answers in the
+  language of that window: [`rights.omg`](../login/rights.omg) says it to the login service,
+  which starts the program with `OMG_LANGUAGE`. It calls `lang.use("")` only
+  with `--talk`: on a terminal it speaks English.
 - Do not count on the length of a text. German and Russian need up to half
   as much room again. The columns of a table are at least as wide as their
   titles; `table.fit(k)` makes one as wide as what is in it.

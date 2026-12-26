@@ -28,6 +28,7 @@ $ ls /mnt/Users
 | `--key FILE` | Opens a disk with BitLocker with the file that Windows has made for that (`.BEK`) |
 | `--input` | Reads the password or the recovery key from the input, one line, without asking |
 | `--talk` | For programs that ask in a window: a line of JSON says what is needed, and a line is the answer. When that was wrong it says so, and asks again |
+| `--language CODE` | The language of what it says to such a program, such as `de`. On a terminal it speaks English |
 
 What opens an encrypted disk is never an argument, because everybody can read those. The exit code is 2 when it does not open the disk, and 1 for all else.
 
