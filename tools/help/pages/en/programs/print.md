@@ -1,9 +1,9 @@
 # Printing
 
-Prints texts and pictures, and shows the printers and what waits for them.
+Prints texts, pictures and documents, and shows the printers and what waits for them.
 
-"Print..." is in the menu File of the [text editor](edit.md) and of [Pictures](pictures.md),
-and `Ctrl+P` opens it too. The window shows each page as it will come out of the printer.
+"Print..." is in the menu File of the [text editor](edit.md), of [Pictures](pictures.md)
+and of [Documents](documents.md), and `Ctrl+P` opens it too. The window shows each page as it will come out of the printer.
 
 - "Printer": where to. "Save as PDF" writes a file instead, which any computer
   can open and print
@@ -12,6 +12,8 @@ and `Ctrl+P` opens it too. The window shows each page as it will come out of the
   the left, "like a calendar" for those that are turned upwards
 - "Direction": the paper upright or on its side
 - "Picture": all of it, so large that it fills the paper, or in its own size
+- "Size": for documents. As it fits best leaves a page as large as it is, and makes
+  it smaller only when the paper is
 - `Page Up`, `Page Down`: the pages, when the page has the keyboard
 - `Enter`: prints, so that `Ctrl+P` and `Enter` are enough; `Space` opens a list; `Escape` closes the window, and stops what it is drawing
 
@@ -36,4 +38,4 @@ not answer. Then your print job waits, also when you switch the computer off, an
 printed as soon as the printer is ready again.
 
 Printers that need a driver of their own do not work, and neither do printers on a USB
-cable. A PDF file can be printed if the printer takes PDF files, with [lp](../commands/lp.md).
+cable.
