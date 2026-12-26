@@ -1,0 +1,190 @@
+;;;omg
+
+# tools/audio/packets.omg
+#
+# Plays the packets of a sound track in a film.
+#
+#     import "packets.omg" as packets
+#     alloc d := packets.start(track, first)    # false: not of a kind that can be played
+#     alloc pcm := d.decode(packet)              # numbers of 16 bits, channel by channel
+#     d.reset()                                  # after a jump to somewhere else
+#
+# `track` has format, config, rate, channels, depth and numbers, as
+# tools/video/film.omg gives them, and `first` is its first packet. d.rate is how many moments there are in a
+# second and d.channels how many numbers in a moment, 1 or 2; d.early how
+# many microseconds before a moment to begin after a jump, so that it sounds
+# as if nothing had been left out.
+#
+# A packet that is broken gives nothing or silence. As in m4a.omg there can be
+# one track with AAC at a time.
+
+import "alac.omg" as alac
+import "flac.omg" as flac
+import "mix.omg" as mix
+import "mp3.omg" as mp3
+import "opus.omg" as opus
+import "vorbis.omg" as vorbis
+import "../video/aac.omg" as aac
+
+alloc FORMATS := ["aac", "mp3", "opus", "vorbis", "flac", "alac", "pcm"]
+
+# For all but AAC and plain numbers: `coder` has decode(packet).
+class Sound {
+    alloc early := 0
+    alloc parts := false
+
+    proc init(coder) {
+        self.coder := coder
+        self.rate := coder.rate
+        self.inside := coder.channels
+        self.channels := self.inside == 1 ? 1 : 2
+    }
+
+    proc decode(b) {
+        alloc pcm := []
+        try { pcm := self.coder.decode(b) } except e { self.reset() }
+        return self.parts == false ? pcm : mix.down(pcm, self.inside, self.parts)
+    }
+
+    proc reset() {
+        # not all remember something
+        if self.early > 0 { self.coder.reset() }
+        return none
+    }
+}
+
+class Aac {
+    alloc early := 50000
+
+    proc init(config) {
+        aac.set_asc(config)
+        alloc info := aac.info()
+        self.rate := info.rate
+        self.channels := info.out_channels
+    }
+
+    proc decode(b) {
+        if length(b) == 0 { return [] }
+        try { return aac.decode(b) } except e {
+            aac.reset()
+            return list_repeat(0, 1024 * self.channels)
+        }
+    }
+
+    proc reset() { return aac.reset() }
+}
+
+# Numbers that are not packed. More than 16 bits are cut off.
+class Plain {
+    alloc early := 0
+
+    proc init(t) {
+        self.rate := t.rate
+        self.inside := t.channels
+        self.channels := t.channels == 1 ? 1 : 2
+        self.big := str_find(t.numbers, "big") >= 0
+        self.real := str_find(t.numbers, "real") >= 0
+        self.plain := t.numbers == "plain"
+        self.size := t.depth // 8
+        self.parts := t.channels > 2 ? mix.parts(mix.FLAC[t.channels]) : false
+    }
+
+    proc decode(b) {
+        alloc size := self.size
+        alloc count := length(b) // (size * self.inside) * self.inside
+        alloc out := list_repeat(0, count)
+        # where the highest byte of a number is, and the one below it
+        alloc p := self.big ? 0 : size - 1
+        alloc below := self.big ? 1 : -1
+        if self.real {
+            for i in 0..count {
+                alloc v := 0
+                for k in 0..size { v := v << 8 | b[i * size + p + k * below] }
+                alloc x := size == 8 ? bits_to_float(v) : single(v)
+                x := x * 32768.0
+                # what is no number is silent
+                out[i] := x >= 32767.0 ? 32767 : x <= -32768.0 ? -32768 : x == x ? int(x + 32768.5) - 32768 : 0
+            }
+        } elif size == 1 {
+            alloc zero := self.plain ? 128 : 0
+            for i in 0..count {
+                alloc v := b[i] - zero
+                out[i] := (v > 127 ? v - 256 : v) << 8
+            }
+        } else {
+            for i in 0..count {
+                alloc v := b[p] << 8 | b[p + below]
+                out[i] := v > 32767 ? v - 65536 : v
+                p += size
+            }
+        }
+        return self.parts == false ? out : mix.down(out, self.inside, self.parts)
+    }
+
+    proc reset() { return none }
+}
+
+# A number of 32 bits as Float.
+proc single(v) {
+    alloc power := v >> 23 & 255
+    alloc part := v & 0x7FFFFF
+    # too small to be heard, or no number at all
+    if power < 64 or power == 255 { return 0.0 }
+    alloc r := (part | 0x800000) * 2.0 ** (power - 150)
+    return v >> 31 == 1 ? -r : r
+}
+
+# The three packets in front of Vorbis are one in a film: how many there are
+# less one, the sizes of all but the last, and they themselves.
+proc three(b) {
+    alloc sizes := []
+    alloc p := 1
+    alloc sum := 0
+    if length(b) < 3 or b[0] != 2 { return [] }
+    for i in 0..2 {
+        alloc size := 0
+        loop p < length(b) and b[p] == 255 {
+            size += 255
+            p += 1
+        }
+        if p >= length(b) { return [] }
+        append(sizes, size + b[p])
+        sum += sizes[i]
+        p += 1
+    }
+    if p + sum > length(b) { return [] }
+    return [b[p:p + sizes[0]], b[p + sizes[0]:p + sum], b[p + sum:]]
+}
+
+proc start(t, first) {
+    try {
+        alloc format := t.format
+        if format == "aac" { return Aac(t.config) }
+        if format == "pcm" {
+            if t.rate < 1 or t.channels < 1 or t.channels > 8 or not t.depth in [8, 16, 24, 32, 64] { return false }
+            if str_find(t.numbers, "real") >= 0 and t.depth < 32 { return false }
+            return Plain(t)
+        }
+        alloc coder := false
+        if format == "opus" {
+            coder := opus.start([t.config])
+        } elif format == "vorbis" {
+            coder := vorbis.start(three(t.config))
+        } elif format == "alac" {
+            coder := alac.start(t.config)
+        } elif format == "flac" {
+            coder := flac.packets(t.config)
+        } elif format == "mp3" {
+            coder := mp3.packets(first)
+        }
+        if coder == false { return false }
+        alloc sound := Sound(coder)
+        if format == "opus" or format == "vorbis" {
+            sound.early := format == "opus" ? 80000 : 200000
+            if coder.channels > 2 { sound.parts := mix.parts(mix.OGG[coder.channels]) }
+        } elif format == "mp3" {
+            sound.early := 250000
+        }
+        return sound
+    } except e { return false }
+}
