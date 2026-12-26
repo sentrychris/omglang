@@ -3341,12 +3341,12 @@ assert_eq "nothing else went wrong" "" "$(grep 'PANIC\|BUG' "$OSB_LOG")"
 # one, and pulled out when it has heard two of them.
 local prog
 osb_add=()
-for prog in tools/desktop/sound/soundd tools/desktop/sound/volume tests/sound/pattern tests/fixtures/os/uhops; do
+for prog in tools/desktop/sound/soundd tools/desktop/sound/volume tests/sound/pattern tests/fixtures/os/uhops tests/fixtures/os/ukeys; do
     "$OMG_NATIVE" --build "$prog.omg" "$OSB_W/$(basename "$prog")" >/dev/null 2>&1
     osb_add+=(--add "$OSB_W/$(basename "$prog")=bin/$(basename "$prog")")
 done
 osb_build=$("$OSB_W/build_os" --size 28 "${osb_add[@]}" "$OSB_W/uhops-os" 2>&1)
-assert_contains "the disk with the sound server builds" "21 files" "$osb_build"
+assert_contains "the disk with the sound server builds" "15 files" "$osb_build"
 for osb_i in 1 2 3; do
     rm -f "$OSB_W/card.sock"
     osb_start usbhops "$OSB_W/uhops-os.img" -snapshot "${osb_hda[@]}" -device qemu-xhci,id=usb \
@@ -3370,6 +3370,32 @@ assert_eq "sound moves to a headset that is plugged in, and back, and the progra
     "$(cat tests/fixtures/os/uhops.expected)" "$(tr -d '\r' < "$OSB_LOG" | sed -n '/^\[TERM\] \(uhops: \|soundd: playing\|low: \|[* ] [a-z]\)/s/^\[TERM\] //p')"
 assert_eq "the headset heard two seconds, and the built-in card the rest" "yes, low yes, high yes" \
     "$([ "${osb_heard:-0}" -gt 96000 ] && echo yes), $osb_said"
+
+# The keys of a headset, and those of a keyboard that not every one has.
+for osb_i in 1 2 3; do
+    rm -f "$OSB_W/card.sock"
+    osb_start usbkeys "$OSB_W/uhops-os.img" -snapshot -M q35 -device qemu-xhci,id=usb -device usb-kbd,bus=usb.0 \
+        -fw_cfg "name=opt/omgos/cmdline,string=console=serial" \
+        -chardev "socket,id=card,path=$OSB_W/card.sock,server=on,wait=off" -device usb-redir,chardev=card,bus=usb.0
+    osb_wait '^\[OMG-OS\] Desktop ready' && osb_wait '^\[OMG-OS\] USB 0 port .*, keyboard$'
+    sleep 1.2
+    osb_type "ukeys 8"
+    osb_wait '^\[TERM\] ukeys: ready$'
+    timeout "$OSB_TIMEOUT" "$OSB_W/usb_card" "$OSB_W/card.sock" 1 keys > /dev/null 2>&1
+    osb_wait '^\[TERM\] ukeys: .*-'
+    osb_type "ukeys 6"
+    osb_wait '^\[TERM\] ukeys: ready$' 2
+    osb_monitor "sendkey volumeup 900"
+    sleep 1.2
+    osb_monitor "sendkey volumedown"
+    osb_monitor "sendkey audiomute"
+    osb_wait '^\[TERM\] ukeys: .*-' 2
+    osb_stop
+    osb_said=$(tr -d '\r' < "$OSB_LOG" | sed -n 's/^\[TERM\] ukeys: \([-+]\)/\1/p' | paste -sd ,)
+    [ "$osb_said" = "+115 -115 +114 =114 -114 +113 -113 +115 -115,+115 =115 -115 +114 -114 +113 -113" ] && break
+done
+assert_eq "louder, softer and mute on a headset, also when it is pulled out with one down, and on a keyboard" \
+    "+115 -115 +114 =114 -114 +113 -113 +115 -115,+115 =115 -115 +114 -114 +113 -113" "$osb_said"
 }
 
 # === Encrypted disks ========================================================

@@ -269,9 +269,13 @@ if [ -z "$OSS_OVMF" ]; then
     fi
     end_suite
 fi
-oss_start uefi -bios "$OSS_OVMF"
+# This time everything is typed on a USB keyboard, which has keys for the volume, too.
+oss_start uefi -bios "$OSS_OVMF" -device qemu-xhci -device usb-kbd \
+    -device intel-hda -device hda-output,audiodev=snd0 -audiodev none,id=snd0
 oss_check "note: written Here" "what was saved is there after a restart"
 oss_check login "now it asks for a password"
 oss_keys e n g i n e ret
 oss_check desktop "the desktop comes up there too"
+oss_keys volumedown volumedown
+oss_check softer "the volume keys of a USB keyboard change the volume"
 oss_quit
