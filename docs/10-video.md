@@ -110,6 +110,11 @@ Keys that print are named by their character: `"a"`, `"A"` with Shift,
 for Shift, 2 for Ctrl, 4 for Alt, added up, so Ctrl and `l` together is
 `["key", "l", 2]`, and a click with Shift `["down", x, y, 1, 1]`.
 
+Every `"key"` is followed by a `"keyup"` with the same name, also when Shift
+has changed meanwhile, so a game can keep a list of what is down. While a
+key is held `"key"` comes again and again. When the window loses the
+keyboard, its keys come up at once.
+
 `x` and `y` count pixels of the window from its top left corner. They
 are places in the picture too when the picture is the size of the
 window, which a program that wants a mouse sees to: it draws a new
