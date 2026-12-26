@@ -1,0 +1,292 @@
+# What happens when programs use up all of the memory? Behind rawlib.omg, but only for
+# OMG-OS: tests/os-boot.sh compares it with uhunger.expected. On a computer with Linux it
+# would do the same to whatever else runs there.
+#
+# The one that has the most is to end, with signal 9, and all the others go on.
+
+alloc PAGE := 4096
+alloc MIB := 1048576
+alloc shared := 0                       # memory of all of them: words that count
+alloc code := 0
+alloc spawn := 0
+
+proc map(size, how) { return __syscall(9, 0, size, 3, how, -1, 0) }
+
+proc put_code(at, hex) {
+    alloc p := text(hex)
+    alloc i := 0
+    alloc v := 0
+    loop __peek8(p) != 0 {
+        alloc c := __peek8(p)
+        if c != 32 {
+            v := (v * 16 + (c <= 57 ? c - 48 : c - 87)) & 255
+            i := i + 1
+            if i % 2 == 0 { __poke8(code + at + i // 2 - 1, v) }
+        }
+        p := p + 1
+    }
+    return code + at
+}
+
+# A file of this program in /proc, for writing.
+proc put_file(path, s) {
+    alloc fd := open(text(path), 1)
+    if fd < 0 { return fd }
+    alloc r := put(fd, s)
+    close(fd)
+    return r
+}
+
+# Free memory in MiB.
+proc free_now() {
+    alloc fd := open(text("/proc/meminfo"), 0)
+    alloc n := read(fd, mem + 0x2000, 4000)
+    close(fd)
+    alloc at := mem + 0x2000
+    loop n > 0 and (__peek8(at) != 77 or __peek8(at + 3) != 70) {   # "MemF"
+        at := at + 1
+        n := n - 1
+    }
+    loop __peek8(at) < 48 or __peek8(at) > 57 { at := at + 1 }
+    alloc kib := 0
+    loop __peek8(at) >= 48 and __peek8(at) <= 57 {
+        kib := kib * 10 + __peek8(at) - 48
+        at := at + 1
+    }
+    return kib // 1024
+}
+
+# --- programs that never have enough -------------------------------------------------
+
+# It touches one page after the other.
+proc eat() {
+    loop 1 {
+        alloc at := map(4 * MIB, 34)
+        if at < 0 and at > -4096 { quit(3) }
+        alloc i := 0
+        loop i < 4 * MIB {
+            __poke64(at + i, i)
+            i := i + PAGE
+        }
+    }
+    return 0
+}
+
+# The kernel does that for it, with a file on the disk open: it has a lock then.
+proc eat_file() {
+    alloc fd := open(text("/bin/uhunger"), 0)
+    if fd < 0 { quit(4) }
+    loop 1 {
+        alloc at := map(4 * MIB, 34)
+        if at < 0 and at > -4096 { quit(3) }
+        alloc i := 0
+        loop i < 4 * MIB {
+            alloc r := __syscall(17, fd, at + i, 65536, 0, 0, 0)
+            if r < 4096 { quit(5) }
+            i := i + 65536
+        }
+    }
+    return 0
+}
+
+proc eat_zeros() {
+    alloc fd := open(text("/dev/zero"), 0)
+    loop 1 {
+        alloc at := map(4 * MIB, 34)
+        if at < 0 and at > -4096 { quit(3) }
+        if read(fd, at, 4 * MIB) != 4 * MIB { quit(6) }
+    }
+    return 0
+}
+
+# Two threads do it.
+proc eat_thread(arg) {
+    return eat()
+}
+
+proc eat_both() {
+    alloc top := map(65536, 34) + 65536 - 64
+    __poke64(top, eat_thread)
+    __poke64(top + 8, 0)
+    if __icall5(spawn, 0x3D0F00, top, mem + 512, mem + 512, mem + 1024) <= 0 { quit(7) }
+    return eat()
+}
+
+proc start(what) {
+    alloc pid := new_child()
+    if pid == 0 {
+        __icall0(what)
+        quit(8)
+    }
+    return pid
+}
+
+# --- and those that need a little ----------------------------------------------------
+
+# One more page each 3 ms, and signals that come at any moment: word `nr` counts the pages.
+# It ends when word 0 says so, after 24 MiB at the latest.
+proc note(sig) {
+    __poke64(shared + 1024, __peek64(shared + 1024) + 1)
+    return 0
+}
+
+proc keep_on(nr) {
+    alloc pid := new_child()
+    if pid != 0 { return pid }
+    alloc at := map(24 * MIB, 34)
+    __memset(mem + 200, 0, 32)
+    __poke64(mem + 200, code + 128)
+    __poke64(mem + 208, 0x04000000)
+    __poke64(mem + 216, code + 160)
+    __syscall(13, 14, mem + 200, 0, 8, 0, 0)
+    __poke64(mem + 300, 0)
+    __poke64(mem + 308, 2000)
+    __poke64(mem + 316, 0)
+    __poke64(mem + 324, 2000)
+    __syscall(38, 0, mem + 300, 0, 0, 0, 0)
+    alloc i := 0
+    loop __peek64(shared) == 0 and i < 6144 {
+        __poke64(at + i * PAGE, i + 1)
+        i := i + 1
+        __poke64(shared + nr * 8, i)
+        sleep(3)
+    }
+    alloc wrong := 0
+    alloc k := 0
+    loop k < i {
+        if __peek64(at + k * PAGE) != k + 1 { wrong := 9 }
+        k := k + 1
+    }
+    quit(20 + wrong)
+}
+
+proc begin() {
+    __memset(shared, 0, 4096)
+    return 0
+}
+
+proc done(pid) {
+    __poke64(shared, 1)
+    return ended("it had to wait at most, and has all that it wrote", pid)
+}
+
+# --- the parts -----------------------------------------------------------------------
+
+proc one(name, what) {
+    begin()
+    alloc small := keep_on(1)
+    alloc before := free_now()
+    say(name)
+    say(": ")
+    ended("the one that takes it all ends by", start(what))
+    alloc n := __peek64(shared + 8)
+    sleep(60)
+    got("the other one goes on", __peek64(shared + 8) > n)
+    done(small)
+    alloc after := free_now()
+    fine("all of it is back", after + 3 >= before ? 0 : after - before)
+    return 0
+}
+
+# Those that are to go first do, whatever they have, even when they stand still.
+proc first() {
+    begin()
+    alloc small := keep_on(1)
+    alloc offered := keep_on(2)
+    sleep(30)
+    alloc path := mem + 0x1800
+    out_n := 0
+    say("/proc/")
+    say_dec(offered)
+    say("/oom_score_adj")
+    __memcpy(path, out, out_n)
+    __poke8(path + out_n, 0)
+    out_n := 0
+    alloc fd := open(path, 1)
+    got("it may go first", put(fd, "1000\n"))
+    close(fd)
+    kill(offered, 19)
+    alloc large := start(eat)
+    ended("the one that stands still and may go first", offered)
+    ended("and then the largest", large)
+    done(small)
+    return 0
+}
+
+proc many() {
+    begin()
+    alloc small := keep_on(1)
+    alloc other := keep_on(2)
+    alloc i := 0
+    loop i < 5 {
+        __poke64(mem + 0x1000 + i * 8, start(i == 1 ? eat_file : (i == 3 ? eat_both : eat)))
+        i := i + 1
+    }
+    i := 0
+    loop i < 5 {
+        ended("one of five", __peek64(mem + 0x1000 + i * 8))
+        i := i + 1
+    }
+    done(small)
+    done(other)
+    return 0
+}
+
+proc too_much() {
+    alloc r := map(1 << 40, 34)
+    got("more than there is", r > -4096 and r < 0 ? 0 - r : 0)
+    got("only as addresses", map(1 << 40, 34 | 0x4000) > 0)
+    got("shared", map(1 << 40, 33) == -12)
+    alloc at := map(PAGE, 34)
+    got("growing to it", __syscall(25, at, PAGE, 1 << 40, 1, 0, 0) == -12)
+    alloc top := __syscall(12, 0, 0, 0, 0, 0, 0)
+    got("the heap", __syscall(12, top + (1 << 40), 0, 0, 0, 0, 0) == top)
+    got("anything goes from now on", put_file("/proc/sys/vm/overcommit_memory", "1"))
+    got("so there it is", map(1 << 40, 34) > 0)
+    got("no such rule", put_file("/proc/sys/vm/overcommit_memory", "7"))
+    got("as before", put_file("/proc/sys/vm/overcommit_memory", "0\n"))
+    got("no more", map(1 << 40, 34) == -12)
+    return 0
+}
+
+# "OMG-OS" is in what the kernel says about itself. Anywhere else this must not run.
+proc is_here() {
+    __syscall(63, mem + 0x3000, 0, 0, 0, 0, 0)
+    alloc i := 0
+    loop i < 390 {
+        if __peek32(mem + 0x3000 + i) == 0x2D474D4F and __peek16(mem + 0x3004 + i) == 0x534F { return 1 }
+        i := i + 1
+    }
+    return 0
+}
+
+proc main() {
+    raw_start()
+    if is_here() == 0 {
+        put(1, "only for OMG-OS\n")
+        quit(1)
+    }
+    shared := map(PAGE, 33)
+    code := map(PAGE, 34)
+    spawn := put_code(0, "488b7c2428 488b742420 488b542418 4c8b542410 4c8b442408 b838000000 0f05 4885c0 7401 c3 58 ffd0 89c7 b83c000000 0f05")
+    put_code(128, "57 56 52 48b80000000000000000 ffd0 4883c418 c3")
+    __poke64(code + 128 + 5, note)
+    put_code(160, "b80f000000 0f05")
+    __syscall(10, code, PAGE, 5, 0, 0, 0)
+    too_much()
+    one("touching pages", eat)
+    one("reading a file", eat_file)
+    one("reading zeros", eat_zeros)
+    one("two threads", eat_both)
+    # With nobody else who could notice.
+    ended("alone, touching pages", start(eat))
+    ended("alone, reading a file", start(eat_file))
+    ended("alone, reading zeros", start(eat_zeros))
+    ended("alone, two threads", start(eat_both))
+    first()
+    many()
+    say("hunger done")
+    say_end()
+    quit(0)
+}
+main()

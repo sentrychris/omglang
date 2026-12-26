@@ -1,0 +1,288 @@
+# tools/os/kernel/shortage.omg
+#
+# When memory is used up (raw-mode x86-64).
+#
+# A program gets memory when it uses it, not when it asks for it, so all of them together can
+# have been promised more than there is. Files are the first that have to go (uvm_reclaim).
+# When that does not help, a program has to end, or nobody could go on. That is the one that
+# has the most, as on Linux, and not the one that happens to need the next page: that would be
+# the window server or somebody's editor as often as the program that has taken everything.
+#
+# Who needs memory ends that program and sleeps until its memory is back. Only one is chosen
+# at a time: whoever comes here meanwhile waits for the same one. If it has not ended after
+# SHORTAGE_PATIENCE, such as one that waits for a broken disk, the next one is chosen.
+#
+#   /proc/N/oom_score_adj    -1000 to 1000, and what its children start with. 1000 makes a
+#                            program count as if it had all of the memory, -1000 means never.
+#                            Everybody can make their own programs go earlier, but later than
+#                            before only with CAP_SYS_RESOURCE.
+#   /proc/N/oom_score        how much it counts now
+#   /proc/sys/vm/overcommit_memory
+#                            0: what is larger than all of the memory is refused when a program
+#                            asks for it. 1: nothing is
+#
+# init is never chosen. A program of the kernel's, which has no memory of a program, neither.
+
+alloc CHAN_SHORTAGE    := 54
+alloc SHORTAGE_PATIENCE := 5 * 1_000_000_000
+alloc SHORTAGE_NEVER   := -0x4000000000000000
+alloc ADJ_MOST       := 1000
+
+alloc SHORTAGE_WHY     := "it needs more memory than there is"
+
+alloc shortage_waits   := 0               # how many tasks sleep on CHAN_SHORTAGE
+alloc shortage_frees   := 0               # how many give back the memory of a program now: as_free
+alloc overcommit       := 0
+
+# How much a program counts, in pages. Interrupts are off, as for the next ones.
+proc shortage_points(q) {
+    alloc adj := __peek64(q + P_SPARE)
+    alloc space := __peek64(q + P_AS)
+    if space == 0 or __peek64(q + P_PID) == PID_INIT or adj == 0 - ADJ_MOST or __peek64(q + P_BORROWS) != 0 {
+        return SHORTAGE_NEVER
+    }
+    return __peek64(space + AS_PAGES) + adj * pmm_total_pages // ADJ_MOST
+}
+
+# The one that has to end, or that already does. Of two that count about the same it is the
+# younger: often that is a child which changes what it has from its parent.
+alloc ABOUT_THE_SAME   := 256             # pages
+
+proc shortage_pick() {
+    alloc now := clock_ns()
+    alloc best := 0
+    alloc most := SHORTAGE_NEVER
+    alloc q := proc_list
+    loop q != 0 {
+        alloc since := __peek64(q + P_PICKED)
+        if __peek64(q + P_STATE) == P_RUNNING and since == 0 {
+            alloc points := shortage_points(q)
+            alloc more := points - most
+            if points != SHORTAGE_NEVER and best != 0 and more >= 0 - ABOUT_THE_SAME and more <= ABOUT_THE_SAME {
+                more := __peek64(q + P_PID) - __peek64(best + P_PID)
+            }
+            if more > 0 {
+                most := points
+                best := q
+            }
+        } elif __peek64(q + P_STATE) == P_RUNNING and now - since < SHORTAGE_PATIENCE {
+            return q
+        }
+        q := __peek64(q + P_NEXT)
+    }
+    return best
+}
+
+# End it, and whoever runs in the same memory.
+proc shortage_end(best) {
+    alloc space := __peek64(best + P_AS)
+    alloc q := proc_list
+    loop q != 0 {
+        if __peek64(q + P_STATE) == P_RUNNING and __peek64(q + P_AS) == space and __peek64(q + P_PID) != PID_INIT {
+            __poke64(q + P_PICKED, max2(clock_ns(), 1))
+            __poke64(q + P_STARVED, 1)
+            proc_kill(q)
+        }
+        q := __peek64(q + P_NEXT)
+    }
+    ser_turn()
+    ser_puts("[MEMORY] all of it is used, so program ")
+    ser_dec(__peek64(best + P_PID))
+    ser_puts(" (")
+    ser_puts_cstr(best + P_NAME)
+    ser_puts(") has to end, which has ")
+    ser_dec(__peek64(space + AS_PAGES) * 4)
+    ser_puts(" KiB")
+    ser_nl()
+    return 0
+}
+
+# Whether the current task has something that a program which ends could wait for.
+proc shortage_has_locks() {
+    alloc me := sched_self() + 1
+    if net_lock == me { return 1 }
+    alloc l := TaskLock(tl_all)
+    loop l != 0 {
+        if l.owner == me { return 1 }
+        l := l.next
+    }
+    return 0
+}
+
+proc shortage_sleep() {
+    shortage_waits += 1
+    wait_till(CHAN_SHORTAGE, clock_ns() + 20_000_000)
+    shortage_waits -= 1
+    return 0
+}
+
+# On its way out: say why, once for all of its threads.
+proc shortage_tell(p) {
+    alloc lead := __peek64(p + P_LEAD)
+    alloc flags := hal_irq_save()
+    alloc mine := __peek64(lead + P_STARVED)
+    __poke64(lead + P_STARVED, 0)
+    hal_irq_restore(flags)
+    if mine == 0 { return 0 }
+    alloc text := __peek64(p + P_BUF)
+    cstr_copy_omg(text, "Stopped: ", PAGE_SIZE)
+    cstr_cat_omg(text, SHORTAGE_WHY, PAGE_SIZE)
+    cstr_cat_omg(text, "\n", PAGE_SIZE)
+    return con_write(p, text, cstr_len(text))
+}
+
+# The current program p needs memory and as_page has none. Returns 1 when there is some now,
+# 0 when p cannot wait for it here or ends already, and SHORTAGE_OWN when it is the one that has
+# to end. That is left to the caller.
+alloc SHORTAGE_OWN     := -1
+# So much has to be free then. With just what programs may use it could be gone again with the
+# next page of a file, and then everybody would only read pages and let go of them.
+alloc SHORTAGE_ROOM    := UVM_KEEP_FREE + 64
+
+proc shortage_over(p) {
+    if uvm_reclaim() != 0 and pmm_free_pages >= SHORTAGE_ROOM { return 1 }
+    if (__get_rflags() & 0x200) == 0 or p == 0 { return 0 }
+    if shortage_has_locks() != 0 { return 0 }
+    alloc lead := __peek64(p + P_LEAD)
+    alloc patience := clock_ns() + SHORTAGE_PATIENCE
+    loop __peek64(p + P_KILL) == 0 and __peek64(lead + P_ENDING) == 0 {
+        alloc flags := hal_irq_save()
+        # A program that is about to end has no memory of its own any more, but it is not back.
+        loop shortage_frees != 0 and pmm_free_pages < UVM_KEEP_FREE * 2 and clock_ns() < patience { shortage_sleep() }
+        if pmm_free_pages >= UVM_KEEP_FREE * 2 {
+            hal_irq_restore(flags)
+            return 1
+        }
+        alloc q := shortage_pick()
+        if q == lead or q == 0 {
+            hal_irq_restore(flags)
+            return SHORTAGE_OWN                 # or nobody else is left
+        }
+        alloc pid := __peek64(q + P_PID)
+        if __peek64(q + P_PICKED) == 0 { shortage_end(q) }
+        alloc until := __peek64(q + P_PICKED) + SHORTAGE_PATIENCE
+        # It is there until its parent has asked how it ended, but its memory is not.
+        loop pmm_free_pages < UVM_KEEP_FREE * 2 and __peek64(p + P_KILL) == 0 and clock_ns() < until {
+            q := proc_find(pid)
+            if q != 0 { q := __peek64(q + P_STATE) == P_RUNNING }
+            if q == 0 { break }
+            shortage_sleep()
+        }
+        hal_irq_restore(flags)
+        uvm_reclaim()
+        if pmm_free_pages >= SHORTAGE_ROOM { return 1 }
+    }
+    return 0
+}
+
+# The same for the kernel when it works for p. Then p ends on its way back to its code.
+proc shortage_for(p) {
+    alloc r := shortage_over(p)
+    if r == SHORTAGE_OWN {
+        alloc flags := hal_irq_save()
+        alloc lead := __peek64(p + P_LEAD)
+        if __peek64(lead + P_PICKED) == 0 and __peek64(lead + P_PID) != PID_INIT { shortage_end(lead) }
+        hal_irq_restore(flags)
+    }
+    return r > 0
+}
+
+# And when it needs a page of the program's memory. If p has a lock now, the whole call is made
+# again without it: shortage_again.
+proc shortage_in_call(p) {
+    if shortage_for(p) != 0 { return 1 }
+    if p != 0 { __poke64(p + P_SHORT, __peek64(p + P_SHORT) + 1) }
+    return 0
+}
+
+# The call that p has made returns r and met a shortage on its way. Whether to make it again:
+# what it has brought until then stays, so it gets further each time.
+alloc SHORT_TIMES      := 1000
+
+proc shortage_again(p, r) {
+    alloc times := __peek64(p + P_SHORT)
+    if (r == 0 - EFAULT or r == 0 - ENOMEM) and times < SHORT_TIMES and shortage_for(p) != 0 {
+        return 1
+    }
+    __poke64(p + P_SHORT, 0)
+    return 0
+}
+
+# Whether a program asks for more than anybody could give it. It can deal with that now, and
+# not when it uses the memory. Java and the like, which only want the addresses, say so
+# (MAP_NORESERVE).
+proc shortage_sure(bytes) {
+    return overcommit == 0 and bytes >> 12 > pmm_total_pages
+}
+
+# === What Can Be Read and Written ===========================================
+
+# /proc/N/oom_score, as Linux counts: 0 to 1333, and 667 for a program that has nothing.
+proc shortage_score(q) {
+    alloc points := shortage_points(q)
+    if points == SHORTAGE_NEVER { return 0 }
+    return max2((1000 + points * 1000 // pmm_total_pages) * 2 // 3, 0)
+}
+
+# A number that a program has written, with a sign and with white space around it, or
+# NO_NUMBER. `buf` has the n bytes and room for one more.
+alloc NO_NUMBER        := -0x7FFFFFFFFFFFFFFF
+
+proc number_read(buf, n) {
+    __poke8(buf + n, 0)
+    loop __peek8(buf) == 32 or (__peek8(buf) >= 9 and __peek8(buf) <= 13) { buf += 1 }
+    alloc minus := __peek8(buf) == 45
+    if minus != 0 or __peek8(buf) == 43 { buf += 1 }
+    alloc value := 0
+    alloc digits := 0
+    loop __peek8(buf) >= 48 and __peek8(buf) <= 57 and digits < 10 {
+        value := value * 10 + __peek8(buf) - 48
+        digits += 1
+        buf += 1
+    }
+    loop __peek8(buf) == 32 or (__peek8(buf) >= 9 and __peek8(buf) <= 13) { buf += 1 }
+    if digits == 0 or __peek8(buf) != 0 { return NO_NUMBER }
+    return minus != 0 ? 0 - value : value
+}
+
+# Program p writes n bytes to the oom_score_adj of program `pid`.
+proc spare_write(p, pid, ubuf, n) {
+    alloc buf := __peek64(p + P_BUF)
+    alloc take := min2(n, 31)
+    if copy_from_user(__peek64(p + P_AS), buf, ubuf, take) == 0 { return 0 - EFAULT }
+    alloc value := number_read(buf, take)
+    if value < 0 - ADJ_MOST or value > ADJ_MOST { return 0 - EINVAL }
+    alloc can := user_can(p, CAP_SYS_RESOURCE)
+    alloc r := n
+    alloc flags := hal_irq_save()
+    alloc q := proc_find(pid)
+    if q == 0 {
+        r := 0 - ESRCH
+    } elif value < __peek64(q + P_SPARE_LEAST) and can == 0 {
+        r := 0 - EACCES
+    } else {
+        __poke64(q + P_SPARE, value)
+        if can != 0 { __poke64(q + P_SPARE_LEAST, value) }
+    }
+    hal_irq_restore(flags)
+    return r
+}
+
+# The child c of p starts with the same.
+proc spare_copy(c, p) {
+    alloc lead := __peek64(p + P_LEAD)
+    __poke64(c + P_SPARE, __peek64(lead + P_SPARE))
+    __poke64(c + P_SPARE_LEAST, __peek64(lead + P_SPARE_LEAST))
+    return 0
+}
+
+proc overcommit_write(p, ubuf, n) {
+    alloc buf := __peek64(p + P_BUF)
+    alloc take := min2(n, 31)
+    if copy_from_user(__peek64(p + P_AS), buf, ubuf, take) == 0 { return 0 - EFAULT }
+    alloc value := number_read(buf, take)
+    # Linux has a 2, with which it promises nothing that it may not have.
+    if value < 0 or value > 1 { return 0 - EINVAL }
+    overcommit := value
+    return n
+}
