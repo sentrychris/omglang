@@ -55,7 +55,13 @@ costs everybody time. So:
 
 ```sh
 QEMU=tests/os/qemu-stops.sh tests/run.sh os-boot os-net   # OMG_OS_STOPS=700: the longest, in ms
+QEMU=tests/os/qemu-slow.sh RUN=10 STILL=90 tests/run.sh os-boot   # a tenth of the speed all the time
 ```
+
+`OS_BOOT="calls clock" tests/run.sh os-boot` runs only those parts of it. More tools for the kernel
+in `tests/os`, each with its use at the top: `beside-linux.sh` (what a program prints on a Linux
+kernel and on OMG OS, both in QEMU), `slow-flush.c` (a disk that takes long to write everything
+out), `instructions.c` (how many instructions of which procs one request takes).
 
 After changing anything under `src/`, run `scripts/build.sh` first:
 the tests exercise `bin/omg`.

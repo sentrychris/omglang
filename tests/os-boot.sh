@@ -4127,7 +4127,7 @@ osb_stop
 }
 
 osb_part() { "osb_part_$1"; }
-side_by_side osb_part main programs spawn storm maps threads calls clock screen first terminal files machines sata nvme virtio vscsi usb sticks liar fat large foreign gpt install choose update beside crypt cryptupdate power acpi rest network cores uefi sound usbsound usbfiles phones panic broken
+side_by_side osb_part ${OS_BOOT:-main programs spawn storm maps threads calls clock screen first terminal files machines sata nvme virtio vscsi usb sticks liar fat large foreign gpt install choose update beside crypt cryptupdate power acpi rest network cores uefi sound usbsound usbfiles phones panic broken}
 assert_eq "no line was waited for in vain" "" "$(cat "$OSB_W/in-vain" 2>/dev/null)"
 
 trap - PIPE
