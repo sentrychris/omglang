@@ -72,6 +72,10 @@ cd omglang
 bin/omg examples/hello_world.omg        # Windows: bin\omg.exe examples\hello_world.omg
 ```
 
+Without git, take the file for your system from the
+[releases](https://github.com/sentrychris/omglang/releases), which have one for
+Linux on ARM and for Macs as well, and OMG OS as a disk that starts.
+
 From here on this README assumes you have it on your `PATH` as `omg`.
 The simplest way is an alias:
 
