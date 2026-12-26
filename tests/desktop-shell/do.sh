@@ -19,7 +19,13 @@ case $2 in
         printf '[Desktop Entry]\nType=Application\nName=Busy\nExec=%s/hang Work 208040 %s/wake\n' "$BIN" "$DIR" > "$DIR/data/applications/hang.desktop"
         settings <<< 'pinned = ["hang"]' ;;
     wake) : > "$DIR/wake" ;;
-    memory) awk -v what="$3" '/^VmRSS/ { print what, $2 }' "/proc/$(cat "$DIR/pid")/status" >> "$DIR/memory" ;;
+    memory)
+        # VmRSS is an estimate. Its error can exceed the 100 KiB we look
+        # for after 40 windows. Count the pages where Linux allows it.
+        proc="/proc/$(cat "$DIR/pid")"
+        rss=$(awk '/^Rss:/ { print $2 }' "$proc/smaps_rollup" 2>/dev/null)
+        if [ -z "$rss" ]; then rss=$(awk '/^VmRSS:/ { print $2 }' "$proc/status"); fi
+        [ -n "$rss" ] && echo "$3 $rss" >> "$DIR/memory" ;;
     # bytes in all and free, files in all and free
     disk) echo "$3 $4 $5 $6" > "$DIR/trouble/disks.new" && mv "$DIR/trouble/disks.new" "$DIR/trouble/disks" ;;
     # KiB in all and free
