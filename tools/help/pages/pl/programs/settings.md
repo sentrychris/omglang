@@ -1,12 +1,12 @@
-<!-- Translated from English page 3f740e69. -->
+<!-- Translated from English page 8f18c236. -->
 
 # Ustawienia
 
 Okno do ustawiania wyglądu pulpitu, jego języka, klawiatury, zegara, dźwięku, sieci i osób.
 
 - **Wygląd**: jasny lub ciemny, wielkość wszystkiego, tło
-- **Ułatwienia dostępu**: mocne kolory, lupa, głos, który czyta ekran, pomoc przy klawiszach
-  i myszy
+- **Ułatwienia dostępu**: mocne kolory, lupa, głos, który czyta ekran, monitory brajlowskie,
+  pomoc przy klawiszach i myszy
 - **Język**: język pulpitu, do wyboru 19
 - **Klawiatura**: to, co jest nadrukowane na klawiszach, i programy uruchamiane klawiszem z
   logo

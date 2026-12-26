@@ -1,4 +1,4 @@
-<!-- Translated from English page dac49683. -->
+<!-- Translated from English page 819b29d5. -->
 
 # Những bước đầu tiên
 
@@ -12,6 +12,7 @@ hay “phim”, rồi nhấn `Enter`.
 - [Phím](keys.md): những gì làm được mà không cần chuột
 - [Cài đặt](settings.md): màu sắc, kích thước của mọi thứ, bàn phím, đồng hồ
 - [Nhìn, nghe và đôi tay](access.md): to hơn, đọc thành tiếng, không cần chuột
+- [Chữ nổi Braille](braille.md): đọc và viết bằng ngón tay
 - [Ngôn ngữ và bàn phím](languages.md): màn hình nền bằng ngôn ngữ của bạn, những chữ và ký hiệu không có trên phím
 - [Viết tiếng Trung, Nhật, Hàn và các tiếng khác](typing.md)
 - [Mạng](network.md): cách kết nối, và ai được kết nối đến

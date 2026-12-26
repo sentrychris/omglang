@@ -1,4 +1,4 @@
-<!-- Translated from English page dac49683. -->
+<!-- Translated from English page 819b29d5. -->
 
 # 첫걸음
 
@@ -11,6 +11,7 @@ OMG OS는 바탕 화면이 있는 시스템으로, 모든 프로그램이 OMG라
 - [키](keys.md): 마우스 없이 할 수 있는 일
 - [설정](settings.md): 색, 전체 크기, 키보드, 시계
 - [보기, 듣기, 손](access.md): 더 크게, 소리 내어 읽기, 마우스 없이
+- [점자](braille.md): 손가락으로 읽고 쓰기
 - [언어와 키보드](languages.md): 내 언어로 된 바탕 화면, 키에 없는 글자와 기호
 - [중국어, 일본어, 한국어 등을 쓰기](typing.md)
 - [네트워크](network.md): 연결하는 방법과 누가 이쪽에 연결할 수 있는지

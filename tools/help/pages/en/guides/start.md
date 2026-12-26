@@ -14,6 +14,7 @@ opens it too. Type a part of a name, or what you want to do, such as "photo" or
 - [Settings](settings.md): colours, the size of everything, the keyboard,
   the clock
 - [Seeing, hearing and hands](access.md): larger, read aloud, without a mouse
+- [Braille](braille.md): reading and writing with the fingers
 - [Languages and keyboards](languages.md): the desktop in your language, letters and
   signs that are not on the keys
 - [Writing Chinese, Japanese, Korean and more](typing.md)

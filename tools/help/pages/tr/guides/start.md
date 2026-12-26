@@ -1,4 +1,4 @@
-<!-- Translated from English page dac49683. -->
+<!-- Translated from English page 819b29d5. -->
 
 # İlk adımlar
 
@@ -12,6 +12,7 @@ Klavyenizdeki logolu tuş da listeyi açar. Bir adın bir parçasını ya da yap
 - [Tuşlar](keys.md): fare olmadan neler yapılır
 - [Ayarlar](settings.md): renkler, her şeyin boyutu, klavye, saat
 - [Görme, işitme ve eller](access.md): daha büyük, sesli okunan, faresiz
+- [Braille](braille.md): parmaklarla okumak ve yazmak
 - [Diller ve klavyeler](languages.md): kendi dilinizde masaüstü, tuşlarda olmayan harfler ve
   işaretler
 - [Çince, Japonca, Korece ve başka dillerde yazmak](typing.md)

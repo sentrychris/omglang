@@ -1,4 +1,4 @@
-<!-- Translated from English page dac49683. -->
+<!-- Translated from English page 819b29d5. -->
 
 # はじめに
 
@@ -10,6 +10,7 @@ OMG OS はデスクトップを備えたシステムです。プログラムは�
 - [キー](keys.md): マウスなしでできること
 - [設定](settings.md): 色、全体の大きさ、キーボード、時計
 - [見る、聞く、操作する](access.md): 大きくする、読み上げる、マウスを使わない
+- [点字](braille.md): 指で読む、指で書く
 - [言語とキーボード](languages.md): デスクトップを自分の言語で使う、キーにない文字や記号
 - [中国語、日本語、韓国語などを書く](typing.md)
 - [ネットワーク](network.md): つなぎ方と、誰がこちらに接続できるか
