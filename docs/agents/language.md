@@ -587,14 +587,14 @@ emit shapes.area(3)
   top-level statement that has the proc or the loop.
 - A first import in an `if` or a `try` at the top level runs the module
   only when it is reached, and an import further down does not run it
-  then. Import what several places need at the top.
+  then: of its names only the procs are there. Import what several places
+  need at the top.
 - The alias is a frozen dict built at the import site: each top-level
-  proc as a name string (callable), each top-level `alloc` as a
-  **snapshot of its value at import time**. A module global that is
+  proc, class and `alloc` as a **snapshot of its value at import time**. A module global that is
   later reassigned is not seen through `m.value`; export a getter proc,
   or keep state in a list or dict and change it in place.
-- Inside the module, its names are renamed `__mod_N__name`; that is
-  what you see when you print the alias.
+- Inside the module, its names are renamed `__mod_N__name`, which
+  `--disasm` shows.
 - Calls through an unconditional, unreassigned, unshadowed top-level
   import alias (`alias.proc(...)` with matching arity) compile directly
   to `CALL`/`TCALL` with no dict-lookup overhead. Reassigned, shadowed,

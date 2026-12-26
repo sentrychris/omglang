@@ -2921,8 +2921,8 @@ class OmgProc {
     }
 }
 
-// Every proc without cells by its full name. The procs of an imported
-// module are texts in the value of the module.
+// The procs of the program's own file by name, but not those in another proc:
+// this is how JavaScript around it can call them.
 const omg_func_table = new Map();
 
 function omg_arity_error(f, got) {
@@ -2957,11 +2957,8 @@ function omg_callable(v) {
         if (!(m instanceof OmgProc)) omg_panic('TypeError', 'cannot call non-function value');
         return omg_bind(v, m);
     }
-    if (v instanceof OmgProc) return v;
-    if (typeof v !== 'string') omg_panic('TypeError', 'cannot call non-function value');
-    const p = omg_func_table.get(v);
-    if (!p) omg_panic('UndefinedIdentError', v);
-    return p;
+    if (!(v instanceof OmgProc)) omg_panic('TypeError', 'cannot call non-function value');
+    return v;
 }
 
 function omg_call(f, ...args) {
