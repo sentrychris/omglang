@@ -8,7 +8,7 @@ until_said() { until grep -q -e "$1" /tmp/said-installer 2> /dev/null; do sleep 
 
 until_said 'textbox "Your password" \[focused\]'
 say "installer: the password"
-until_said 'sdb, 734 MB'
+until_said 'sdb, 1[.]0 GB'
 say "installer: the disks"
 until_said 'textbox "Name of the computer".*\[focused\]'
 say "installer: the computer"

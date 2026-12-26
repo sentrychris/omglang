@@ -21,6 +21,7 @@ once, other programs when they are started the next time.
 | `say.omg` | looks up texts, and writes numbers, dates and times |
 | `order.omg` | sorts texts as a dictionary does, and finds them without accents |
 | `keys.omg` | what keys are called: Ctrl+Shift+Left is Strg+Umschalt+Links |
+| `keyboards.omg` | what keyboards are called: German (Switzerland) is Deutsch (Schweiz) |
 | `collect.omg` | finds the texts in the programs, for those who translate |
 | `make_formats.omg` | makes `data/CODE.txt` from Unicode's CLDR |
 | `data/CODE.po` | the translations, in the format of GNU gettext |
