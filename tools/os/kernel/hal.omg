@@ -76,6 +76,7 @@ alloc CMOS_ADDR        := 0x70
 alloc CMOS_DATA        := 0x71
 alloc SPKR_PORT        := 0x61
 alloc PS2_CMD_PORT     := 0x64
+alloc RESET_PORT       := 0xCF9
 
 # === BootInfo Globals (populated by hal_init) ===============================
 
@@ -213,6 +214,7 @@ proc max2(a, b) {
 # === BootInfo Initialization ================================================
 
 proc hal_init() {
+    more_init()
     bi_magic       := __peek64(BOOT_INFO + 0x00)
     bi_fb_addr     := __peek64(BOOT_INFO + 0x08)
     bi_fb_w        := __peek32(BOOT_INFO + 0x10)
@@ -274,6 +276,8 @@ proc ser_init() {
 # The slot + 1 of the task whose line is not complete yet, or 0. The others wait
 # until it is, but not for ever: that task may have ended.
 alloc ser_line_of      := 0
+alloc SER_DEAF         := 3                # after so many letters that were not taken in time
+alloc ser_deaf         := 0
 
 # Interrupts are off. `may_wait`: whether they were on before.
 proc ser_wait_turn(may_wait) {
@@ -290,12 +294,19 @@ proc ser_wait_turn(may_wait) {
 }
 
 # Wait until COM1 can take another character.
+# On a computer without one there is either nothing at these addresses, which reads as
+# "ready", or something that never is: do not wait for each letter then.
 proc ser_wait_room() {
-    alloc spins := 100_000
-    loop spins > 0 and (__inb(COM1_PORT + 5) & 0x20) == 0 {
+    alloc spins := ser_deaf >= SER_DEAF ? 1 : 100_000
+    loop spins > 0 {
+        if (__inb(COM1_PORT + 5) & 0x20) != 0 {
+            ser_deaf := 0
+            return 1
+        }
         __pause()
         spins -= 1
     }
+    ser_deaf += 1
     return 0
 }
 
@@ -310,6 +321,7 @@ proc ser_putc(ch) {
     ser_wait_room()
     __outb(COM1_PORT, ch & 0xFF)
     klog_char(ch & 0xFF)
+    if more_there != 0 { klog_keep(ch & 0xFF) }
     hal_irq_restore(flags)
     return 0
 }
@@ -699,9 +711,18 @@ proc parse_dec(cstr) {
 # Options:
 #   console=serial   every line that the console prints also goes to COM1
 #   selftest=full    the boot self-test may write to the disk
+#   selftest=none    there is no boot self-test
+#   fault=handover   for tests: what firmware can leave switched on is on (handover.omg)
+#   panic=5          a guest that has stopped starts the computer again after 5 seconds
 #   init=none        /bin/init is not started
 #   terminal=root    the console takes commands also while /bin/init runs
 #   pti=on, pti=off  page tables of their own for programs (apart.omg)
+#   disks=off        the disks inside the computer are not looked at
+#   net=off          neither are network cards,
+#   sound=off        nor sound cards
+#   cpus=1           only the first processor core (cores.omg)
+#
+# The loader for UEFI can hand it options as well: MI_WORDS in guest.omg.
 #
 # The fw_cfg ports are only touched when CPUID reports a hypervisor, so real
 # hardware never sees these accesses.
@@ -740,6 +761,18 @@ proc fwcfg_present() {
 proc boot_cmdline_init() {
     __memset(BOOT_CMDLINE, 0, BOOT_CMDLINE_MAX)
     boot_has_cmdline := 0
+    fwcfg_cmdline()
+    # What the loader has to say comes behind that.
+    if more_there != 0 and __peek8(MORE_INFO + MI_WORDS) != 0 {
+        if __peek8(BOOT_CMDLINE) != 0 { cstr_append_char(BOOT_CMDLINE, 32, BOOT_CMDLINE_MAX) }
+        cstr_cat(BOOT_CMDLINE, MORE_INFO + MI_WORDS, BOOT_CMDLINE_MAX)
+        boot_has_cmdline := 1
+    }
+    con_serial := boot_opt("console=serial")
+    return boot_has_cmdline
+}
+
+proc fwcfg_cmdline() {
     if fwcfg_present() == 0 {
         return 0
     }
@@ -788,7 +821,6 @@ proc boot_cmdline_init() {
         i += 1
     }
     boot_has_cmdline := 1
-    con_serial := boot_opt("console=serial")
     return 1
 }
 
@@ -962,6 +994,9 @@ proc bin_to_bcd(v) {
 # Set the chip, in the form that it uses itself. While bit 7 of register B is set, it
 # leaves its counters alone. The day of the week goes from 1, a Sunday.
 proc rtc_write(year, month, day, weekday, hour, minute, second) {
+    if guest_on != 0 {
+        return 0
+    }
     alloc flags := hal_irq_save()
     alloc regb := cmos_read(0x0B)
     alloc pm := 0
@@ -1147,6 +1182,12 @@ proc machine_reset() {
         spins -= 1
     }
     __outb(PS2_CMD_PORT, 0xFE)
+    udelay(100_000)
+    # And there is a register for that in the chipsets of most PCs.
+    __outb(RESET_PORT, 0x02)
+    udelay(100)
+    __outb(RESET_PORT, 0x06)
+    udelay(100_000)
     # Fallback: load a null IDT and trigger an interrupt to force triple-fault reset.
     __lidt(CPU_ZERO)
     __yield()
