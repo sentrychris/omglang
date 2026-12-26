@@ -1,4 +1,4 @@
-<!-- Translated from English page ee15dd56. -->
+<!-- Translated from English page d6fada8d. -->
 
 # Zien, horen en handen
 
@@ -27,7 +27,7 @@ Een wachtwoord wordt nooit voorgelezen.
 - `Ctrl+Alt+Home`, `Ctrl+Alt+End`: de naam van het venster; de meldingen erin
 - `Ctrl+Alt+Page Up`, `Ctrl+Alt+Page Down`: sneller, langzamer
 
-De stem spreekt alleen Engels, en voor brailleleesregels is er nog niets.
+De stem spreekt alle talen van het bureaublad: een venster in de taal van het bureaublad, een webpagina in haar eigen taal. Arabisch en Hebreeuws worden zonder de meeste klinkers geschreven; daar raadt ze hoe zeldzame woorden klinken. Andere talen kan ze nog niet lezen, en voor brailleleesregels is er niets.
 
 Op een nieuwe computer helpt de schermlezer ook bij de eerste stappen: druk op de toetsen als OMG OS naar uw naam vraagt.
 

@@ -30,7 +30,10 @@ out.
 - `Ctrl+Alt+Home`, `Ctrl+Alt+End`: the name of the window; the messages in it
 - `Ctrl+Alt+Page Up`, `Ctrl+Alt+Page Down`: faster, slower
 
-The voice speaks English only, and there is nothing for Braille displays yet.
+The voice speaks all languages of the desktop: a window in the language of the desktop,
+a web page in its own. Arabic and Hebrew are written without most of their vowels, so
+there it guesses how rarer words sound. Other languages it cannot read yet, and there is
+nothing for Braille displays.
 
 On a new computer the reader helps with the first steps as well: press the keys when
 OMG OS asks for your name.

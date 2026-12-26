@@ -58,7 +58,9 @@ a program ── _OMG_ACCESS ──> window server ──> omg-reader ──> so
 
 ## Limits
 
-- English only: the words in between ("button", "selected") and the voice.
+- What it says of itself ("button", "selected") is in the language of the
+  desktop. In Arabic and Hebrew the [voice](../../speech/README.md)
+  guesses the vowels of words that it does not know.
 - Programs that do not tell say nothing but the title of their window.
   Of ours these are the games, the video player and OMG-Craft.
 - On a page of the web there are lists of the headings only, none of the
