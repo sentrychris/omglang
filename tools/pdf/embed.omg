@@ -1,0 +1,337 @@
+;;;omg
+
+# tools/pdf/embed.omg
+#
+# Fonts of OMG put into a document (ISO 32000, 9.7 and 9.9), for letters that the
+# fonts of the document do not have. Only the outlines that are used go in.
+#
+#     alloc e := embed.Embedder(proc(v) { return file.add(v) })
+#     alloc b := e.line(l, x, y, 12.0)          # `l` a line of tools/draw/font.omg made at 1000 pixels
+#     e.finish()                                # once all is written, and before it is drawn or saved
+#     e.fonts                                   # {name: what stands for the font}, for the resources
+#
+# An outline keeps the number that it has in the font, so that more of them can be added
+# later and what was written before still holds.
+
+import "../draw/truetype.omg" as truetype
+import "../lib/utf8.omg" as utf8
+import "objects.omg" as objects
+import "write.omg" as write
+
+alloc BIG := 1000                      # the size in pixels that lines are made at
+
+# --- the font file ---------------------------------------------------------------------------
+
+proc _put16(b, v) {
+    append(b, (v >> 8) & 255)
+    append(b, v & 255)
+    return none
+}
+proc _put32(b, v) {
+    _put16(b, (v >> 16) & 0xFFFF)
+    return _put16(b, v & 0xFFFF)
+}
+
+# Where the tables of the font are: {name: place}.
+proc _tables(face) {
+    alloc b := face.b
+    alloc many := truetype.u32(b, 0) == 0x74746366 ? truetype.u32(b, 8) : 1
+    for k in 0..many {
+        alloc base := truetype.u32(b, 0) == 0x74746366 ? truetype.u32(b, 12 + k * 4) : 0
+        alloc out := {}
+        for i in 0..truetype.u16(b, base + 4) {
+            alloc p := base + 12 + i * 16
+            out[bytes_to_string(b[p:p + 4])] := truetype.u32(b, p + 8)
+        }
+        if out["glyf"] == face.glyf and out["hmtx"] == face.hmtx { return out }
+    }
+    raise("a font without its tables")
+}
+
+# The outline as it is in the file, without the small program that fits it to
+# pixels, and the outlines that it is put together from: [bytes, numbers].
+proc _outline(face, g) {
+    alloc b := face.b
+    alloc from := truetype.outline_at(face, g)
+    if from == 0 { return [to_bytes([]), []] }
+    alloc end := truetype.outline_at(face, g + 1)
+    alloc next := g + 1
+    loop end == 0 and next + 1 < face.ng {
+        next += 1
+        end := truetype.outline_at(face, next)
+    }
+    if end <= from { end := length(b) }
+    alloc count := truetype.s16(b, from)
+    if count >= 0 {
+        alloc p := from + 10 + count * 2
+        alloc out := b[from:p]
+        _put16(out, 0)
+        alloc rest := p + 2 + truetype.u16(b, p)
+        return [out + b[rest:rest < end ? end : rest], []]
+    }
+    alloc parts := []
+    alloc out := b[from:from + 10]
+    alloc p := from + 10
+    loop true {
+        alloc flags := truetype.u16(b, p)
+        append(parts, truetype.u16(b, p + 2))
+        alloc size := 4 + ((flags & 1) != 0 ? 4 : 2) + ((flags & 8) != 0 ? 2 : (flags & 0x40) != 0 ? 4 : (flags & 0x80) != 0 ? 8 : 0)
+        _put16(out, flags & 0xFEFF)
+        out := out + b[p + 2:p + size]
+        p += size
+        if (flags & 0x20) == 0 { return [out, parts] }
+    }
+}
+
+# The font with these outlines only. `glyphs` gets those that others are made of.
+proc cut(face, glyphs) {
+    alloc b := face.b
+    alloc t := _tables(face)
+    alloc todo := [0, *[int(g) for g in dict_keys(glyphs)]]
+    alloc shapes := {}
+    alloc top := 0
+    loop length(todo) > 0 {
+        alloc g := list_pop(todo)
+        if has_key(shapes, g) or g >= face.ng { continue }
+        alloc [shape, parts] := _outline(face, g)
+        shapes[g] := shape
+        if g > top { top := g }
+        for x in parts { append(todo, x) }
+    }
+    alloc glyf := to_bytes([])
+    alloc loca := to_bytes([])
+    alloc hmtx := to_bytes([])
+    for g in 0..=top {
+        _put32(loca, length(glyf))
+        alloc there := has_key(shapes, g)
+        _put16(hmtx, there ? truetype.units_advance(face, g) : 0)
+        # The blank before the outline is what its own left edge says.
+        _put16(hmtx, there and length(shapes[g]) > 0 ? truetype.u16(shapes[g], 2) : 0)
+        if there {
+            for c in shapes[g] { append(glyf, c) }
+            loop length(glyf) % 4 != 0 { append(glyf, 0) }
+        }
+    }
+    _put32(loca, length(glyf))
+    alloc head := b[t["head"]:t["head"] + 54]
+    for i in 8..12 { head[i] := 0 }
+    head[50] := 0
+    head[51] := 1                              # places of four bytes
+    alloc hhea := b[t["hhea"]:t["hhea"] + 36]
+    alloc maxp := b[t["maxp"]:t["maxp"] + 32]
+    for part in [[hhea, 34], [maxp, 4]] {
+        part[0][part[1]] := (top + 1) >> 8
+        part[0][part[1] + 1] := (top + 1) & 255
+    }
+    alloc tables := [["glyf", glyf], ["head", head], ["hhea", hhea], ["hmtx", hmtx], ["loca", loca], ["maxp", maxp]]
+    alloc out := to_bytes([0, 1, 0, 0, 0, 6, 0, 64, 0, 2, 0, 32])
+    alloc at := 12 + length(tables) * 16
+    for [name, data] in tables {
+        write.put(out, name)
+        loop length(data) % 4 != 0 { append(data, 0) }
+        alloc sum := 0
+        alloc i := 0
+        loop i < length(data) {
+            sum := (sum + truetype.u32(data, i)) & 0xFFFFFFFF
+            i += 4
+        }
+        _put32(out, sum)
+        _put32(out, at)
+        _put32(out, length(data))
+        at += length(data)
+    }
+    for [_, data] in tables { out := out + data }
+    return out
+}
+
+# The name that the font has for programs, such as "LiberationSans-Bold".
+proc _name_of(face) {
+    alloc b := face.b
+    try {
+        alloc p := _tables(face)["name"]
+        for i in 0..truetype.u16(b, p + 2) {
+            alloc e := p + 6 + i * 12
+            if truetype.u16(b, e + 6) != 6 { continue }
+            alloc from := p + truetype.u16(b, p + 4) + truetype.u16(b, e + 10)
+            alloc letters := [c for c in b[from:from + truetype.u16(b, e + 8)] if c > 32 and c < 127 and objects.KIND[c] == 0]
+            if length(letters) > 0 { return bytes_to_string(to_bytes(letters)) }
+        }
+    } except e { }
+    return "Font"
+}
+
+# --- in the document ----------------------------------------------------------------------------
+
+class Carried {
+    proc init(face, keep) {
+        self.face := face
+        self.glyphs := {}              # number: the characters it stands for
+        self.new := true               # are there more than finish() has written?
+        # Six letters say that this is a part of the font, and which one.
+        self.name := list_join([chr(65 + c % 26) for c in random_bytes(6)], "") + "+" + _name_of(face)
+        self.file := objects.Stream({}, 0, 0)
+        self.file.b := to_bytes([])
+        self.texts := objects.Stream({}, 0, 0)
+        self.texts.b := to_bytes([])
+        alloc b := face.b
+        alloc head := _tables(face)["head"]
+        self.below := {
+            Type: "Font", Subtype: "CIDFontType2", BaseFont: self.name,
+            CIDSystemInfo: {Registry: objects.Text(string_bytes("Adobe")), Ordering: objects.Text(string_bytes("Identity")), Supplement: 0},
+            FontDescriptor: keep({
+                Type: "FontDescriptor", FontName: self.name, Flags: 4, ItalicAngle: 0, StemV: 80,
+                FontBBox: [self.part(truetype.s16(b, head + 36 + i * 2)) for i in 0..4],
+                Ascent: self.part(face.asc), Descent: self.part(face.desc), CapHeight: self.part(face.asc), FontFile2: keep(self.file)
+            }),
+            DW: 1000, W: [], CIDToGIDMap: "Identity"
+        }
+        self.ref := keep({
+            Type: "Font", Subtype: "Type0", BaseFont: self.name, Encoding: "Identity-H",
+            DescendantFonts: [keep(self.below)], ToUnicode: keep(self.texts)
+        })
+    }
+    # Units of the font as thousandths of the size of the text.
+    proc part(v) { return round(v * 1000 / self.face.units) }
+
+    proc use(g, chars) {
+        if has_key(self.glyphs, g) { return none }
+        self.glyphs[g] := chars
+        self.new := true
+        return none
+    }
+    proc finish() {
+        if not self.new { return false }
+        self.new := false
+        self.file.b := cut(self.face, self.glyphs)
+        self.file.d := {Length1: length(self.file.b)}
+        alloc nums := write.in_order([int(g) for g in dict_keys(self.glyphs)])
+        alloc w := []
+        alloc last := -2
+        for g in nums {
+            if g != last + 1 {
+                append(w, g)
+                append(w, [])
+            }
+            append(w[length(w) - 1], self.part(truetype.units_advance(self.face, g)))
+            last := g
+        }
+        self.below.W := w
+        alloc said := [g for g in nums if length(self.glyphs[g]) > 0]
+        alloc out := to_bytes([])
+        write.put(out, "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo <</Registry (Adobe) /Ordering (UCS) /Supplement 0>> def\n")
+        write.put(out, "/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n")
+        alloc i := 0
+        loop i < length(said) {
+            alloc part := said[i:i + 100]              # no more at a time
+            write.put(out, f"{length(part)} beginbfchar\n")
+            for g in part { write.put(out, f"<{_four(g)}> <{utf16(self.glyphs[g])}>\n") }
+            write.put(out, "endbfchar\n")
+            i += 100
+        }
+        write.put(out, "endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n")
+        self.texts.b := out
+        return true
+    }
+}
+
+proc _four(v) {
+    alloc s := hex(v)
+    loop length(s) < 4 { s := "0" + s }
+    return s
+}
+# Characters as the digits of UTF-16.
+proc utf16(cps) {
+    alloc out := []
+    for c in cps {
+        if c >= 0x10000 {
+            append(out, _four(0xD800 + ((c - 0x10000) >> 10)))
+            c := 0xDC00 + ((c - 0x10000) & 0x3FF)
+        }
+        append(out, _four(c))
+    }
+    return list_join(out, "")
+}
+
+class Embedder {
+    # keep(v): what is to stand for a value where it is used: a Ref to it, or itself.
+    proc init(keep) {
+        self.keep := keep
+        self.carried := {}             # by the number of the font
+        self.fonts := {}               # by its name in the resources
+    }
+    proc font(face) {
+        if not has_key(self.carried, face.id) {
+            alloc c := Carried(face, self.keep)
+            c.key := f"Omg{length(self.carried) + 1}"
+            self.carried[face.id] := c
+            self.fonts[c.key] := c.ref
+        }
+        return self.carried[face.id]
+    }
+
+    # The operators that draw a line with its left end at (x, y).
+    proc line(l, x, y, size) {
+        alloc out := to_bytes([])
+        alloc s := size / BIG
+        alloc list := l.glyphs
+        if l.plain {
+            # one letter after the other: find out which font has it
+            list := []
+            for i in l.from..l.to { append(list, [l.f, truetype.glyph_index(l.f.face, l.list[i]), l.at[i - l.from], 0.0, i]) }
+        }
+        # What it says, in the order in which it is read.
+        write.put(out, f"/Span <</ActualText <FEFF{utf16(l.list[l.from:l.to])}>>> BDC\n")
+        alloc now := none                      # the font
+        alloc where := 0.0                     # the end of the last letter,
+        alloc high := 0.0                      # and how far above the line it was
+        alloc open := false
+        for k, [f, g, gx, gy, i] in list {
+            alloc over := truetype.layers(f.face, g)
+            alloc c := self.font(f.face)
+            alloc cell := [l.list[i]]
+            # The first of the outlines of a letter says all that the letter is.
+            if not l.plain {
+                cell := []
+                if k == 0 or list[k - 1][4] != i {
+                    for r in l.cells { if i >= r[0] and i < r[1] { cell := l.list[r[0]:r[1]] } }
+                }
+            }
+            c.use(g, cell)
+            if open and (now != c.key or abs(gy - high) > 0.5) {
+                write.put(out, "] TJ\n")
+                open := false
+            }
+            if not open {
+                if now != c.key { write.put(out, f"/{c.key} {write.number(size + 0.0)} Tf\n") }
+                write.put(out, f"1 0 0 1 {write.number(x + gx * s)} {write.number(y + gy * s)} Tm\n[")
+                now := c.key
+                high := gy
+                open := true
+                where := gx
+            }
+            if abs(gx - where) > 0.5 { write.put(out, write.number(round((where - gx) * 10) / 10)) }
+            if length(over) == 0 { write.put(out, f"<{_four(g)}>") } else {
+                # a picture in colours: one outline over the other
+                write.put(out, "] TJ q\n")
+                open := false
+                for [part, color] in over {
+                    c.use(part, [])
+                    alloc rgb := [write.number(((color >> shift) & 255) / 255) for shift in [16, 8, 0]]
+                    write.put(out, f"{list_join(rgb, " ")} rg 1 0 0 1 {write.number(x + gx * s)} {write.number(y + gy * s)} Tm <{_four(part)}> Tj\n")
+                }
+                write.put(out, "Q\n")
+                now := ""
+            }
+            where := gx + truetype.units_advance(f.face, g) * BIG / f.face.units
+        }
+        if open { write.put(out, "] TJ\n") }
+        write.put(out, "EMC\n")
+        return out
+    }
+    # Returns whether any font has more outlines than before.
+    proc finish() {
+        alloc more := false
+        for _, c in self.carried { if c.finish() { more := true } }
+        return more
+    }
+}

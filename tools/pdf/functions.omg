@@ -1,0 +1,343 @@
+;;;omg
+
+# tools/pdf/functions.omg
+#
+# Functions that a file brings along (ISO 32000, 7.10): numbers in, numbers
+# out. Colours that run into one another are made with them, and special inks.
+#
+#     alloc f := functions.of(file, object)     # none if it is no function
+#     f.call([0.5])                             # a list of Floats
+
+import "std/math" as math
+import "objects.omg" as objects
+
+proc clamp(x, a, b) { return x < a ? a : x > b ? b : x }
+
+proc numbers(file, v) {
+    v := file.get(v)
+    if type_of(v) != 5 { return none }
+    alloc out := [file.get(x) for x in v]
+    for x in out {
+        if type_of(x) != 2 and type_of(x) != 3 { return none }
+    }
+    return out
+}
+
+proc of(file, v) { return _of(file, v, 0) }
+
+proc _of(file, v, depth) {
+    v := file.get(v)
+    if type_of(v) != 6 or depth > 16 { return none }
+    if v is objects.Stream {
+        # Hundreds of shadings can share one table.
+        if v.num > 0 and has_key(file.functions, v.num) { return file.functions[v.num] }
+        alloc kind := file.at(v, "FunctionType")
+        alloc out := kind == 0 ? Table(file, v) : kind == 4 ? Program(file, v) : none
+        if v.num > 0 and out != none { file.functions[v.num] := out }
+        return out
+    }
+    match file.at(v, "FunctionType") {
+        case 2 { return Power(file, v) }
+        case 3 { return Pieces(file, v, depth) }
+    }
+    return none
+}
+
+class Function {
+    proc start(file, v) {
+        self.domain := numbers(file, file.at(v, "Domain"))
+        if self.domain == none or length(self.domain) < 2 { self.domain := [0.0, 1.0] }
+        self.range := numbers(file, file.at(v, "Range"))
+        return none
+    }
+    proc inside(x) {
+        alloc out := []
+        for i in 0..length(self.domain) // 2 {
+            append(out, clamp(i < length(x) ? x[i] : 0.0, self.domain[i * 2], self.domain[i * 2 + 1]))
+        }
+        return out
+    }
+    proc bounded(y) {
+        if self.range == none { return y }
+        for i in 0..length(y) {
+            if i * 2 + 1 < length(self.range) { y[i] := clamp(y[i], self.range[i * 2], self.range[i * 2 + 1]) }
+        }
+        return y
+    }
+    proc call(x) { return self.bounded(self.work(self.inside(x))) }
+}
+
+# Type 0: values at the points of a grid, and what lies between them.
+class Table extends Function {
+    proc init(file, v) {
+        self.start(file, v)
+        self.size := numbers(file, file.at(v, "Size"))
+        alloc bits := file.at(v, "BitsPerSample")
+        alloc m := length(self.domain) // 2
+        if self.range == none or self.size == none or length(self.size) < m or not bits in [1, 2, 4, 8, 12, 16, 24, 32] { raise("a function of samples without its sizes") }
+        alloc n := length(self.range) // 2
+        alloc encode := numbers(file, file.at(v, "Encode"))
+        self.encode := encode != none and length(encode) >= m * 2 ? encode : [i % 2 == 0 ? 0 : self.size[i // 2] - 1 for i in 0..m * 2]
+        alloc decode := numbers(file, file.at(v, "Decode"))
+        if decode == none or length(decode) < n * 2 { decode := self.range }
+        alloc total := n
+        for s in self.size[0:m] {
+            if s < 1 { raise("a function of samples without samples") }
+            total := total * s
+        }
+        if total > 1 << 24 { raise("a function with too many samples") }
+        alloc b := file.data(v)
+        alloc values := list_repeat(0.0, total)
+        alloc most := (1 << bits) - 1
+        alloc have := 0
+        alloc word := 0
+        alloc p := 0
+        for i in 0..total {
+            loop have < bits {
+                word := ((word << 8) | (p < length(b) ? b[p] : 0)) & 0xFFFFFFFFFF
+                p += 1
+                have += 8
+            }
+            have -= bits
+            alloc x := (word >> have) & most
+            values[i] := decode[i % n * 2] + x * (decode[i % n * 2 + 1] - decode[i % n * 2]) / most
+        }
+        self.values := values
+        self.n := n
+        self.m := m
+    }
+    proc work(x) {
+        alloc at := [0]                    # the corners of the cell, and what each counts
+        alloc part := [1.0]
+        alloc step := self.n
+        for i in 0..self.m {
+            alloc d0 := self.domain[i * 2]
+            alloc d1 := self.domain[i * 2 + 1]
+            alloc e0 := self.encode[i * 2]
+            alloc e1 := self.encode[i * 2 + 1]
+            alloc e := d1 == d0 ? e0 + 0.0 : e0 + (x[i] - d0) * (e1 - e0) / (d1 - d0)
+            e := clamp(e + 0.0, 0.0, self.size[i] - 1.0)
+            alloc low := floor(e)
+            alloc f := e - low
+            alloc k := length(at)
+            for j in 0..k {
+                if f > 0 {
+                    append(at, at[j] + (low + 1) * step)
+                    append(part, part[j] * f)
+                }
+                at[j] += low * step
+                part[j] := part[j] * (1.0 - f)
+            }
+            step := step * self.size[i]
+        }
+        alloc out := list_repeat(0.0, self.n)
+        for j, a in at {
+            for i in 0..self.n { out[i] += self.values[a + i] * part[j] }
+        }
+        return out
+    }
+}
+
+# Type 2: from one set of values to another, along a power of x.
+class Power extends Function {
+    proc init(file, v) {
+        self.start(file, v)
+        self.c0 := numbers(file, file.at(v, "C0")) ?? [0.0]
+        self.c1 := numbers(file, file.at(v, "C1")) ?? [1.0]
+        alloc n := file.at(v, "N")
+        self.n := type_of(n) in [2, 3] ? n + 0.0 : 1.0
+    }
+    proc work(x) {
+        alloc t := x[0]
+        if self.n != 1 { t := t <= 0 ? (self.n == 0 ? 1.0 : 0.0) : pow(t + 0.0, self.n) }
+        alloc out := []
+        for i in 0..math.min(length(self.c0), length(self.c1)) { append(out, self.c0[i] + t * (self.c1[i] - self.c0[i])) }
+        return out
+    }
+}
+
+# Type 3: other functions, one beside the other.
+class Pieces extends Function {
+    proc init(file, v, depth) {
+        self.start(file, v)
+        self.parts := []
+        alloc list := file.at(v, "Functions")
+        if type_of(list) != 5 or length(list) == 0 { raise("a function of parts without parts") }
+        for f in list {
+            alloc g := _of(file, f, depth + 1)
+            if g == none { raise("a part of a function is missing") }
+            append(self.parts, g)
+        }
+        self.bounds := numbers(file, file.at(v, "Bounds")) ?? []
+        self.encode := numbers(file, file.at(v, "Encode")) ?? []
+        if length(self.bounds) < length(self.parts) - 1 { raise("a function of parts without their ends") }
+        loop length(self.encode) < length(self.parts) * 2 { append(self.encode, length(self.encode) % 2) }
+    }
+    proc work(x) {
+        alloc t := x[0]
+        alloc k := length(self.parts)
+        alloc i := 0
+        loop i < k - 1 and t >= self.bounds[i] { i += 1 }
+        alloc a := i == 0 ? self.domain[0] : self.bounds[i - 1]
+        alloc b := i == k - 1 ? self.domain[1] : self.bounds[i]
+        alloc e0 := self.encode[i * 2]
+        alloc e1 := self.encode[i * 2 + 1]
+        return self.parts[i].call([b == a ? e0 : e0 + (t - a) * (e1 - e0) / (b - a)])
+    }
+}
+
+# Type 4: a small program in a part of the language PostScript.
+class Program extends Function {
+    proc init(file, v) {
+        self.start(file, v)
+        alloc b := file.data(v)
+        alloc s := objects.over(b, 0, length(b))
+        objects.next(s)
+        if s.word != "{" { raise("a function that is no program") }
+        self.code := _block(s, 0)
+    }
+    proc work(x) {
+        alloc st := [v + 0.0 for v in x]
+        _run(self.code, st)
+        alloc n := self.range == none ? length(st) : length(self.range) // 2
+        if length(st) > n { st := st[length(st) - n:] }
+        loop length(st) < n { append(st, 0.0) }
+        return [type_of(v) == 1 ? (v ? 1.0 : 0.0) : v for v in st]
+    }
+}
+
+proc _block(s, depth) {
+    if depth > 32 { raise("a program with too many braces") }
+    alloc out := []
+    loop true {
+        alloc v := objects.next(s)
+        if v != objects.WORD {
+            append(out, v)
+            continue
+        }
+        match s.word {
+            case "" { break }
+            case "}" { break }
+            case "{" { append(out, _block(s, depth + 1)) }
+            else { append(out, s.word) }
+        }
+    }
+    return out
+}
+
+# Words are Strings, blocks are lists, everything else is a value.
+proc _run(code, st) {
+    alloc i := 0
+    loop i < length(code) {
+        alloc c := code[i]
+        i += 1
+        if type_of(c) == 5 {
+            alloc word := i < length(code) ? code[i] : ""
+            if word == "if" {
+                i += 1
+                if list_pop(st) { _run(c, st) }
+            } elif type_of(word) == 5 and i + 1 < length(code) and code[i + 1] == "ifelse" {
+                i += 2
+                _run(list_pop(st) ? c : word, st)
+            }
+            continue
+        }
+        if type_of(c) != 4 {
+            append(st, c)
+            continue
+        }
+        _word(c, st)
+    }
+    return none
+}
+
+proc _degrees(x) { return x * 180.0 / math.PI }
+
+proc _word(w, st) {
+    match w {
+        case "pop" { list_pop(st) }
+        case "dup" { append(st, st[-1]) }
+        case "exch" {
+            alloc b := list_pop(st)
+            alloc a := list_pop(st)
+            append(st, b)
+            append(st, a)
+        }
+        case "copy" {
+            alloc n := int(list_pop(st))
+            if n < 0 or n > length(st) { raise("a program that copies more than there is") }
+            for v in st[length(st) - n:] { append(st, v) }
+        }
+        case "index" { append(st, st[-1 - int(list_pop(st))]) }
+        case "roll" {
+            alloc by := int(list_pop(st))
+            alloc n := int(list_pop(st))
+            if n < 0 or n > length(st) { raise("a program that rolls more than there is") }
+            if n > 0 {
+                alloc top := st[length(st) - n:]
+                list_truncate(st, length(st) - n)
+                for k in 0..n { append(st, top[(k - by) % n]) }
+            }
+        }
+        case "abs" { append(st, abs(list_pop(st))) }
+        case "neg" { append(st, 0 - list_pop(st)) }
+        case "ceiling" { append(st, ceil(list_pop(st))) }
+        case "floor" { append(st, floor(list_pop(st))) }
+        case "round" { append(st, floor(list_pop(st) + 0.5)) }
+        case "truncate", "cvi" { append(st, int(list_pop(st))) }
+        case "cvr" { append(st, list_pop(st) + 0.0) }
+        case "sqrt" { append(st, sqrt(math.max(list_pop(st) + 0.0, 0.0))) }
+        case "sin" { append(st, sin(math.deg_to_rad(list_pop(st) + 0.0))) }
+        case "cos" { append(st, cos(math.deg_to_rad(list_pop(st) + 0.0))) }
+        case "ln" { append(st, log(list_pop(st) + 0.0)) }
+        case "log" { append(st, math.log10(list_pop(st) + 0.0)) }
+        case "not" {
+            alloc a := list_pop(st)
+            append(st, type_of(a) == 1 ? not a : ~a)
+        }
+        else {
+            alloc b := list_pop(st)
+            alloc a := list_pop(st)
+            alloc logic := type_of(a) == 1
+            match w {
+                case "add" { append(st, a + b) }
+                case "sub" { append(st, a - b) }
+                case "mul" { append(st, a * b) }
+                case "div" { append(st, b == 0 ? 0.0 : a / b) }
+                case "idiv" { append(st, int(b) == 0 ? 0 : int(int(a) / int(b))) }
+                case "mod" {
+                    alloc r := int(b) == 0 ? 0 : abs(int(a)) % abs(int(b))
+                    append(st, a < 0 ? 0 - r : r)
+                }
+                case "exp" { append(st, a < 0 and b != floor(b) ? 0.0 : pow(a + 0.0, b + 0.0)) }
+                case "atan" {
+                    alloc t := _degrees(math.atan2(a + 0.0, b + 0.0))
+                    append(st, t < 0 ? t + 360 : t)
+                }
+                case "bitshift" { append(st, b >= 0 ? int(a) << b : int(a) >> (0 - b)) }
+                case "eq" { append(st, a == b) }
+                case "ne" { append(st, a != b) }
+                case "gt" { append(st, a > b) }
+                case "ge" { append(st, a >= b) }
+                case "lt" { append(st, a < b) }
+                case "le" { append(st, a <= b) }
+                case "and" { append(st, logic ? a and b : int(a) & int(b)) }
+                case "or" { append(st, logic ? a or b : int(a) | int(b)) }
+                case "xor" { append(st, logic ? a != b : int(a) ^ int(b)) }
+                else { raise("a program with an unknown word: " + w) }
+            }
+        }
+    }
+    return none
+}
+
+# The smallest and the largest of some numbers.
+proc ends(list) {
+    alloc a := list[0]
+    alloc b := list[0]
+    for x in list {
+        if x < a { a := x }
+        if x > b { b := x }
+    }
+    return [a, b]
+}

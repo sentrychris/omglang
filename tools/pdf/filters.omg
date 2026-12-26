@@ -1,0 +1,288 @@
+;;;omg
+
+# tools/pdf/filters.omg
+#
+# How the bytes of a stream in a PDF file are packed (ISO 32000, 7.4), except
+# for the packings of pictures: Flate, LZW, two ways to write bytes as letters,
+# and runs of equal bytes. All of them give what they can of a damaged stream.
+
+import "../lib/inflate.omg" as inflate
+import "objects.omg" as objects
+
+# No stream may become larger than this: a small file could ask for all the
+# memory there is.
+alloc LIMIT := 1 << 30
+
+# `parms` is the dict of the filter, with everything looked up, or {}.
+proc flate(b, parms) {
+    alloc out := to_bytes([])
+    alloc n := length(b)
+    alloc from := 0
+    # Some have blanks before the data begins.
+    loop from < n and from < 4 and (b[from] == 10 or b[from] == 13) { from += 1 }
+    if from + 2 < n {
+        # Without the two bytes that zlib writes first it is still often readable.
+        alloc head := (b[from] & 15) == 8 and ((b[from] << 8) | b[from + 1]) % 31 == 0
+        out := inflate.rescued(b, head ? from + 2 : from, 0)
+        if length(out) == 0 and not head { out := inflate.rescued(b, from + 2, 0) }
+    }
+    return unpredicted(out, parms)
+}
+
+proc _number_of(parms, key, other) {
+    if not has_key(parms, key) or type_of(parms[key]) != 2 { return other }
+    return parms[key]
+}
+
+# What was stored as differences from the neighbours to make it smaller.
+proc unpredicted(b, parms) {
+    alloc kind := _number_of(parms, "Predictor", 1)
+    if kind < 2 { return b }
+    alloc colors := _number_of(parms, "Colors", 1)
+    alloc bits := _number_of(parms, "BitsPerComponent", 8)
+    alloc columns := _number_of(parms, "Columns", 1)
+    if colors < 1 or colors > 64 or not bits in [1, 2, 4, 8, 16] or columns < 1 or columns > 1 << 24 { return b }
+    alloc row := (colors * bits * columns + 7) // 8
+    alloc each := (colors * bits + 7) // 8
+    if kind == 2 { return _tiff(b, row, colors, bits, columns) }
+    alloc rows := (length(b) + row) // (row + 1)
+    alloc out := bytes_repeat(0, rows * row)
+    for y in 0..rows {
+        alloc from := y * (row + 1)
+        alloc how := b[from]
+        alloc n := row
+        if from + 1 + n > length(b) { n := length(b) - from - 1 }
+        alloc to := y * row
+        bytes_copy(b, from + 1, out, to, n)
+        if y == 0 {
+            if how == 1 or how == 4 { _add(out, to, n, each, each) } elif how == 3 {
+                for i in each..n { out[to + i] := (out[to + i] + (out[to + i - each] >> 1)) & 255 }
+            }
+            continue
+        }
+        match how {
+            case 1 { _add(out, to, n, each, each) }
+            case 2 { _add(out, to, n, row, 0) }
+            case 3 {
+                alloc i := 0
+                loop i < n {
+                    alloc left := i < each ? 0 : out[to + i - each]
+                    out[to + i] := (out[to + i] + ((left + out[to + i - row]) >> 1)) & 255
+                    i += 1
+                }
+            }
+            case 4 {
+                alloc i := 0
+                loop i < n {
+                    alloc left := 0
+                    alloc corner := 0
+                    alloc up := out[to + i - row]
+                    if i >= each {
+                        left := out[to + i - each]
+                        corner := out[to + i - row - each]
+                    }
+                    alloc pa := up - corner
+                    alloc pb := left - corner
+                    alloc pc := pa + pb
+                    if pa < 0 { pa := 0 - pa }
+                    if pb < 0 { pb := 0 - pb }
+                    if pc < 0 { pc := 0 - pc }
+                    alloc best := corner
+                    if pa <= pb and pa <= pc { best := left } elif pb <= pc { best := up }
+                    out[to + i] := (out[to + i] + best) & 255
+                    i += 1
+                }
+            }
+        }
+    }
+    return out
+}
+
+# Each of n bytes from `at` on gets the one `back` before it added, from number `first` on.
+proc _add(out, at, n, back, first) {
+    alloc i := at + first
+    alloc end := at + n
+    loop i < end {
+        out[i] := (out[i] + out[i - back]) & 255
+        i += 1
+    }
+    return none
+}
+
+# The way of TIFF: each colour is the difference from the pixel to the left.
+proc _tiff(b, row, colors, bits, columns) {
+    alloc out := b[:]
+    alloc rows := (length(b) + row - 1) // row
+    for y in 0..rows {
+        alloc at := y * row
+        alloc n := row
+        if at + n > length(b) { n := length(b) - at }
+        if bits == 8 {
+            _add(out, at, n, colors, colors)
+        } elif bits == 16 {
+            alloc i := at + colors * 2
+            loop i + 1 < at + n {
+                alloc v := (out[i] << 8) + out[i + 1] + (out[i - colors * 2] << 8) + out[i - colors * 2 + 1]
+                out[i] := (v >> 8) & 255
+                out[i + 1] := v & 255
+                i += 2
+            }
+        } else {
+            alloc before := list_repeat(0, colors)
+            alloc mask := (1 << bits) - 1
+            for i in 0..columns * colors {
+                alloc bit := i * bits
+                alloc p := at + (bit >> 3)
+                if p >= length(b) { break }
+                alloc shift := 8 - bits - (bit & 7)
+                alloc v := ((b[p] >> shift) + before[i % colors]) & mask
+                before[i % colors] := v
+                out[p] := (out[p] & (255 ^ (mask << shift))) | (v << shift)
+            }
+        }
+    }
+    return out
+}
+
+# LZW with codes of 9 to 12 bits, the highest bit first.
+proc lzw(b, parms) {
+    alloc early := _number_of(parms, "EarlyChange", 1) != 0 ? 1 : 0
+    alloc n := length(b)
+    alloc out := bytes_repeat(0, n * 4 + 4096)
+    alloc room := length(out)
+    alloc op := 0
+    # Where in `out` the text of a code begins, and how long it is.
+    alloc starts := list_repeat(0, 4097)
+    alloc sizes := list_repeat(1, 4097)
+    alloc next := 258
+    alloc width := 9
+    alloc bits := 0
+    alloc have := 0
+    alloc last := -1                       # where the text before this one began
+    alloc last_size := 0
+    alloc p := 0
+    loop true {
+        loop have < width and p < n {
+            bits := ((bits << 8) | b[p]) & 0xFFFFFF
+            have += 8
+            p += 1
+        }
+        if have < width { break }
+        alloc code := (bits >> (have - width)) & ((1 << width) - 1)
+        have -= width
+        if code == 256 {
+            next := 258
+            width := 9
+            last := -1
+            continue
+        }
+        if code == 257 { break }
+        alloc size := 1
+        if code > 256 {
+            if last < 0 or code > next { break }
+            size := code == next ? last_size + 1 : sizes[code]
+        }
+        if op + size > room {
+            if op > LIMIT { break }
+            alloc more := bytes_repeat(0, (op + size) * 2)
+            bytes_copy(out, 0, more, 0, op)
+            out := more
+            room := length(out)
+        }
+        if last >= 0 and next < 4096 {
+            # the text before, and the first byte of this one, which follows it
+            starts[next] := last
+            sizes[next] := last_size + 1
+            next += 1
+        }
+        if code < 256 { out[op] := code } else {
+            alloc from := starts[code]
+            alloc i := 0
+            loop i < size {
+                out[op + i] := out[from + i]
+                i += 1
+            }
+        }
+        last := op
+        last_size := size
+        op += size
+        # The table of who reads is one entry behind that of who wrote.
+        alloc full := next + early
+        width := full >= 2048 ? 12 : full >= 1024 ? 11 : full >= 512 ? 10 : 9
+    }
+    return unpredicted(out[:op], parms)
+}
+
+proc ascii_hex(b) {
+    alloc out := to_bytes([])
+    alloc high := -1
+    for c in b {
+        if c == 62 { break }
+        alloc v := objects.nibble(c)
+        if v < 0 { continue }
+        if high < 0 { high := v } else {
+            append(out, high * 16 + v)
+            high := -1
+        }
+    }
+    if high >= 0 { append(out, high * 16) }
+    return out
+}
+
+proc ascii85(b) {
+    alloc out := to_bytes([])
+    alloc v := 0
+    alloc k := 0
+    alloc n := length(b)
+    alloc i := 0
+    if n > 1 and b[0] == 60 and b[1] == 126 { i := 2 }
+    loop i < n {
+        alloc c := b[i]
+        i += 1
+        if c == 126 { break }
+        if c == 122 and k == 0 {
+            for j in 0..4 { append(out, 0) }
+            continue
+        }
+        if c < 33 or c > 117 { continue }
+        v := v * 85 + c - 33
+        k += 1
+        if k == 5 {
+            append(out, (v >> 24) & 255)
+            append(out, (v >> 16) & 255)
+            append(out, (v >> 8) & 255)
+            append(out, v & 255)
+            v := 0
+            k := 0
+        }
+    }
+    if k > 1 {
+        for j in k..5 { v := v * 85 + 84 }
+        for j in 0..k - 1 { append(out, (v >> (24 - j * 8)) & 255) }
+    }
+    return out
+}
+
+proc run_length(b) {
+    alloc out := to_bytes([])
+    alloc p := 0
+    alloc n := length(b)
+    loop p < n {
+        alloc c := b[p]
+        p += 1
+        if c == 128 { break }
+        if c < 128 {
+            alloc end := p + c + 1 < n ? p + c + 1 : n
+            loop p < end {
+                append(out, b[p])
+                p += 1
+            }
+        } elif p < n {
+            alloc v := b[p]
+            p += 1
+            for i in 0..257 - c { append(out, v) }
+        }
+        if length(out) > LIMIT { break }
+    }
+    return out
+}

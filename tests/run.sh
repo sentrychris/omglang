@@ -69,6 +69,7 @@ BESIDE=(
     monitor
     help
     pictures
+    pdf
     music
     films
     space

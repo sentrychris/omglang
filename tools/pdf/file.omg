@@ -1,0 +1,709 @@
+;;;omg
+
+# tools/pdf/file.omg
+#
+# A PDF file as a store of numbered objects (ISO 32000, 7.5). At its end is
+# where each of them begins; nothing else is read until somebody asks.
+#
+#     alloc f := file.open(bytes)
+#     f.trailer                    # a dict: Root, Info, ID
+#     f.get(f.trailer.Root)        # a value; one that is a Ref is looked up
+#     f.at(d, "Pages")             # what a dict holds, looked up; none if nothing
+#     f.data(stream)               # the bytes of a stream, unpacked
+#
+# Many files are damaged a little: the numbers at the end are wrong, or the end
+# is missing. Then all of the file is searched for its objects. Whatever is in
+# a file, open() gives an error only when there are no objects in it at all.
+
+import "../draw/image.omg" as image
+import "filters.omg" as filters
+import "lock.omg" as lock
+import "objects.omg" as objects
+
+# The largest number that an object can have, as other programs see it.
+alloc MOST := 8_388_607
+
+alloc FREE := 0
+alloc PLACE := 1                   # `where` is its place in the file
+alloc PACKED := 2                  # `where` is the stream it is in, `gen` which one in there
+
+# The packings that only pictures have. data() leaves them as they are.
+alloc PICTURES := ["DCTDecode", "DCT", "JPXDecode", "CCITTFaxDecode", "CCF", "JBIG2Decode"]
+
+proc open(b) {
+    alloc f := File(b)
+    f.begin()
+    return f
+}
+
+proc find(b, what, from, to) {
+    alloc n := length(what)
+    alloc c := what[0]
+    alloc last := to - n
+    alloc p := from
+    loop p <= last {
+        if b[p] == c {
+            alloc k := 1
+            loop k < n and b[p + k] == what[k] { k += 1 }
+            if k == n { return p }
+        }
+        p += 1
+    }
+    return -1
+}
+
+proc find_last(b, what, from, to) {
+    alloc n := length(what)
+    alloc p := to - n
+    loop p >= from {
+        alloc k := 0
+        loop k < n and b[p + k] == what[k] { k += 1 }
+        if k == n { return p }
+        p -= 1
+    }
+    return -1
+}
+
+alloc START := string_bytes("startxref")
+alloc HEAD := string_bytes("%PDF-")
+alloc END := string_bytes("endstream")
+alloc END_OBJECT := string_bytes("endobj")
+alloc TRAILER := string_bytes("trailer")
+
+class File {
+    proc init(b) {
+        self.b := b
+        self.size := length(b)
+        self.base := 0                 # what stands before the file begins
+        self.kind := bytes_repeat(0, 0)
+        self.where := []
+        self.gen := []
+        self.kept := []                # what was read already
+        self.state := bytes_repeat(0, 0)   # 0 not read, 1 being read, 2 in `kept`
+        self.said := bytes_repeat(0, 0)    # 1 when a table has said where it is
+        self.trailer := {}
+        self.lock := none
+        self.locked := false           # a password is missing
+        self.repaired := false
+        self.packs := {}               # streams that hold objects, unpacked
+        self.version := "1.4"
+        self.named := false            # does it say that it is a PDF file?
+        self.profiles := {}            # of colours, see colors.omg
+        self.functions := {}           # that streams hold, see functions.omg
+        self.done := {}                # unpacked streams, the last ones
+        self.done_size := 0
+        self.changed := {}             # objects that are no longer as in the file, see write.omg
+        self.top := 0                  # the number for the next one that is new
+        self.table := -1               # where the file says that its last table is,
+        self.table_new := false        # and whether that is a stream
+    }
+
+    proc begin() {
+        alloc b := self.b
+        alloc at := find(b, HEAD, 0, self.size < 2048 ? self.size : 2048)
+        if at >= 0 {
+            self.named := true
+            self.base := at
+            alloc p := at + 5
+            loop p < self.size and p < at + 9 and b[p] > 32 { p += 1 }
+            self.version := objects.letters(b, at + 5, p)
+        }
+        alloc fine := false
+        try { fine := self.read_tables() } except e { fine := false }
+        if fine { fine := self.has_pages() }
+        if not fine { self.repair() }
+        self.find_lock()
+        if not self.locked and not self.has_pages() and not self.repaired { self.repair() }
+        return none
+    }
+
+    # Is there a first page to be found? A table that leads nowhere is no table.
+    proc has_pages() {
+        if has_key(self.trailer, "Encrypt") and self.lock == none and type_of(self.trailer.Encrypt) == 6 {
+            # The objects that hold pages may be in encrypted streams.
+            return has_key(self.trailer, "Root")
+        }
+        try {
+            alloc root := self.at(self.trailer, "Root")
+            if type_of(root) != 6 { return false }
+            return type_of(self.at(root, "Pages")) == 6
+        } except e { return false }
+    }
+
+    proc find_lock() {
+        alloc d := self.at(self.trailer, "Encrypt")
+        if type_of(d) != 6 { return none }
+        alloc id := self.at(self.trailer, "ID")
+        alloc first := type_of(id) == 5 and length(id) > 0 ? self.get(id[0]) : none
+        # The dict of the lock itself is never encrypted.
+        alloc whole := {}
+        for k, v in d { whole[k] := self.deep(v, 0) }
+        alloc l := lock.of(whole, first is objects.Text ? first.b : to_bytes([]))
+        self.forget()
+        self.lock := l
+        self.locked := not l.open("") and not l.is_apart()
+        return none
+    }
+    proc unlock(password) {
+        if self.lock == none { return true }
+        if not self.lock.open(password) { return false }
+        self.locked := false
+        self.forget()
+        if not self.has_pages() and not self.repaired { self.repair() }
+        return true
+    }
+    # Read all objects again: they may have been encrypted.
+    proc forget() {
+        self.state := bytes_repeat(0, length(self.kind))
+        self.kept := list_repeat(none, length(self.kind))
+        self.packs := {}
+        self.done := {}
+        self.done_size := 0
+        return none
+    }
+
+    # A value with everything in it looked up, for small things.
+    proc deep(v, depth) {
+        v := self.get(v)
+        if depth > 8 { return none }
+        if type_of(v) == 5 { return [self.deep(x, depth + 1) for x in v] }
+        if type_of(v) == 6 and v is not objects.Text and v is not objects.Stream {
+            return {k: self.deep(x, depth + 1) for k, x in v}
+        }
+        return v
+    }
+
+    # --- where the objects are ---
+
+    proc room(num) {
+        alloc n := length(self.kind)
+        if num < n { return none }
+        alloc more := num + 1 - n
+        if more < n // 2 { more := n // 2 + 16 }
+        self.kind := self.kind + bytes_repeat(0, more)
+        self.state := self.state + bytes_repeat(0, more)
+        self.said := self.said + bytes_repeat(0, more)
+        self.where := self.where + list_repeat(0, more)
+        self.gen := self.gen + list_repeat(0, more)
+        self.kept := self.kept + list_repeat(none, more)
+        return none
+    }
+    proc set(num, kind, where, gen) {
+        if num < 0 or num > MOST { return none }
+        self.room(num)
+        self.kind[num] := kind
+        self.where[num] := where
+        self.gen[num] := gen
+        return none
+    }
+
+    proc read_tables() {
+        alloc b := self.b
+        alloc p := find_last(b, START, self.size > 4096 ? self.size - 4096 : 0, self.size)
+        if p < 0 { return false }
+        alloc s := objects.over(b, p + 9, self.size)
+        alloc at := objects.next(s)
+        if type_of(at) != 2 { return false }
+        alloc todo := [at]
+        alloc seen := {}
+        alloc first := true
+        loop length(todo) > 0 {
+            alloc place := list_pop(todo, 0)
+            if type_of(place) != 2 or place < 0 or has_key(seen, place) { continue }
+            seen[place] := true
+            alloc d := self.table_at(place)
+            if d == none and self.base > 0 { d := self.table_at(place + self.base) }
+            if d == none { return false }
+            if first {
+                self.trailer := d
+                self.table := place
+                self.table_new := type_of(self.at(d, "W")) == 5
+                first := false
+            } else {
+                for k in ["Root", "Encrypt", "ID", "Info"] {
+                    if not has_key(self.trailer, k) and has_key(d, k) { self.trailer[k] := d[k] }
+                }
+            }
+            if has_key(d, "XRefStm") { append(todo, d.XRefStm) }
+            if has_key(d, "Prev") {
+                alloc prev := d.Prev
+                if prev is objects.Ref { prev := prev.num }   # some write it as one
+                append(todo, prev)
+            }
+        }
+        return has_key(self.trailer, "Root")
+    }
+
+    # The table at a place, of either kind. The dict with it, or none.
+    proc table_at(at) {
+        if at >= self.size { return none }
+        alloc s := objects.over(self.b, at, self.size)
+        alloc v := objects.next(s)
+        if v == objects.WORD {
+            return s.word == "xref" ? self.old_table(s) : none
+        }
+        if type_of(v) != 2 or type_of(objects.next(s)) != 2 { return none }
+        if objects.next(s) != objects.WORD or s.word != "obj" { return none }
+        alloc st := self.stream_from(s, objects.next(s), v, 0)
+        if st is not objects.Stream { return none }
+        return self.new_table(st)
+    }
+
+    proc old_table(s) {
+        alloc b := s.b
+        loop true {
+            alloc first := objects.next(s)
+            if first == objects.WORD {
+                if s.word != "trailer" { return none }
+                alloc d := objects.next(s)
+                return type_of(d) == 6 and d is not objects.Text and d is not objects.Word ? d : none
+            }
+            alloc count := objects.next(s)
+            if type_of(first) != 2 or type_of(count) != 2 or count < 0 { return none }
+            if not objects.skip(s) { return none }
+            for i in 0..count {
+                alloc p := s.p
+                alloc where := objects.next(s)
+                if where == objects.WORD {
+                    # fewer than it said
+                    s.p := p
+                    break
+                }
+                alloc gen := objects.next(s)
+                if objects.next(s) != objects.WORD { return none }
+                if s.word != "n" and s.word != "f" { return none }
+                # Some count from 1 where the first is the one that is always free.
+                if i == 0 and first == 1 and s.word == "f" and gen == 65535 { first := 0 }
+                alloc num := first + i
+                if num < 0 or num > MOST { continue }
+                self.room(num)
+                if self.said[num] == 0 {
+                    self.said[num] := 1               # by a later table: that one counts
+                    if s.word == "n" and where > 0 { self.set(num, PLACE, where, gen) }
+                }
+            }
+        }
+    }
+
+    proc new_table(st) {
+        alloc d := st.d
+        alloc w := self.at(d, "W")
+        if type_of(w) != 5 or length(w) < 3 { return none }
+        alloc widths := [self.get(x) for x in w[0:3]]
+        for x in widths {
+            if type_of(x) != 2 or x < 0 or x > 8 { return none }
+        }
+        alloc b := self.data(st)
+        alloc size := self.at(d, "Size")
+        alloc index := self.at(d, "Index")
+        if type_of(index) != 5 { index := [0, type_of(size) == 2 ? size : MOST] }
+        alloc [w0, w1, w2] := widths
+        alloc each := w0 + w1 + w2
+        if each == 0 { return none }
+        alloc p := 0
+        alloc k := 0
+        loop k + 1 < length(index) {
+            alloc num := self.get(index[k])
+            alloc count := self.get(index[k + 1])
+            k += 2
+            if type_of(num) != 2 or type_of(count) != 2 { break }
+            loop count > 0 and p + each <= length(b) {
+                alloc kind := w0 == 0 ? 1 : 0
+                for i in 0..w0 { kind := kind * 256 + b[p + i] }
+                alloc where := 0
+                for i in w0..w0 + w1 { where := (where & 0xFFFFFFFFFFFF) * 256 + b[p + i] }
+                alloc gen := 0
+                for i in w0 + w1..each { gen := (gen & 0xFFFFFFFFFFFF) * 256 + b[p + i] }
+                if num >= 0 and num <= MOST {
+                    self.room(num)
+                    if self.said[num] == 0 {
+                        self.said[num] := 1
+                        if kind == 1 { self.set(num, PLACE, where, gen) } elif kind == 2 { self.set(num, PACKED, where, gen) }
+                    }
+                }
+                p += each
+                num += 1
+                count -= 1
+            }
+        }
+        return d
+    }
+
+    # Look at every byte for `12 0 obj`, and at the streams that hold objects.
+    proc repair() {
+        self.repaired := true
+        alloc b := self.b
+        alloc n := self.size
+        self.kind := bytes_repeat(0, 0)
+        self.where := []
+        self.gen := []
+        self.kept := []
+        self.state := bytes_repeat(0, 0)
+        self.said := bytes_repeat(0, 0)
+        alloc trailers := []
+        alloc p := 0
+        loop p + 3 <= n {
+            alloc c := b[p]
+            if c == 111 and b[p + 1] == 98 and b[p + 2] == 106 {
+                self.found(p)
+                p += 3
+            } elif c == 116 and b[p + 1] == 114 and p + 7 <= n and b[p:p + 7] == TRAILER {
+                append(trailers, p + 7)
+                p += 7
+            } else { p += 1 }
+        }
+        self.forget()
+        alloc found := {}
+        for at in trailers {
+            try {
+                alloc d := objects.next(objects.over(b, at, n))
+                if type_of(d) == 6 and d is not objects.Word and d is not objects.Text {
+                    for k in ["Root", "Encrypt", "ID", "Info"] {
+                        if has_key(d, k) { found[k] := d[k] }
+                    }
+                }
+            } except e { }
+        }
+        # What is in streams fills the gaps, the last ones first.
+        alloc packs := []
+        alloc catalog := none
+        for num in 0..length(self.kind) {
+            if self.kind[num] != PLACE { continue }
+            alloc v := none
+            try { v := self.get(objects.Ref(num, 0)) } except e { continue }
+            if v is objects.Stream {
+                alloc type := self.at(v.d, "Type")
+                if type == "ObjStm" { append(packs, num) } elif type == "XRef" {
+                    for k in ["Root", "Encrypt", "ID", "Info"] {
+                        if has_key(v.d, k) { found[k] := v.d[k] }
+                    }
+                }
+            } elif type_of(v) == 6 and v is not objects.Text and has_key(v, "Type") and v.Type == "Catalog" { catalog := num }
+        }
+        self.trailer := found
+        if has_key(found, "Encrypt") {
+            try { self.find_lock() } except e { }
+        }
+        if not self.locked {
+            alloc i := length(packs) - 1
+            loop i >= 0 {
+                try {
+                    alloc pack := self.pack(packs[i])
+                    for k, num in pack.nums {
+                        if num < 0 or num > MOST { continue }
+                        self.room(num)
+                        if self.kind[num] != FREE { continue }
+                        self.set(num, PACKED, packs[i], k)
+                        if catalog == none {
+                            alloc v := self.get(objects.Ref(num, 0))
+                            if type_of(v) == 6 and v is not objects.Text and has_key(v, "Type") and v.Type == "Catalog" { catalog := num }
+                        }
+                    }
+                } except e { }
+                i -= 1
+            }
+        }
+        alloc fine := false
+        try {
+            alloc root := self.at(found, "Root")
+            fine := type_of(root) == 6 and has_key(root, "Pages")
+        } except e { }
+        if not fine and catalog != none { found.Root := objects.Ref(catalog, 0) }
+        return none
+    }
+
+    # `obj` at p: the two numbers before it.
+    proc found(p) {
+        alloc b := self.b
+        alloc q := p - 1
+        alloc nums := []
+        for i in 0..2 {
+            loop q >= 0 and objects.KIND[b[q]] == 1 { q -= 1 }
+            alloc end := q
+            loop q >= 0 and b[q] >= 48 and b[q] <= 57 { q -= 1 }
+            if q == end or end - q > 10 { return none }
+            alloc v := 0
+            for c in b[q + 1:end + 1] { v := v * 10 + c - 48 }
+            append(nums, v)
+        }
+        self.set(nums[1], PLACE, q + 1, nums[0])
+        return none
+    }
+
+    # --- the objects ---
+
+    # Whatever it is, but not a Ref any more.
+    proc get(v) {
+        if type_of(v) != 6 or v is not objects.Ref { return v }
+        alloc times := 0
+        loop v is objects.Ref {
+            times += 1
+            if times > 32 { return none }
+            v := self.object(v.num)
+        }
+        return v
+    }
+    # What a dict, or the dict of a stream, has under a name; none if nothing.
+    proc at(d, key) {
+        if type_of(d) != 6 { return none }
+        if d is objects.Stream { d := d.d }
+        return has_key(d, key) ? self.get(d[key]) : none
+    }
+    # The same for one of two names: short ones are used inside of pages.
+    proc either(d, key, short) {
+        alloc v := self.at(d, key)
+        return v == none ? self.at(d, short) : v
+    }
+
+    proc object(num) {
+        if length(self.changed) > 0 and has_key(self.changed, num) { return self.changed[num] }
+        if num < 0 or num >= length(self.kind) or self.kind[num] == FREE { return none }
+        if self.state[num] == 2 { return self.kept[num] }
+        if self.state[num] == 1 { return none }        # it needs itself
+        self.state[num] := 1
+        alloc v := none
+        alloc fine := false
+        try {
+            if self.kind[num] == PACKED {
+                v := self.from_pack(num)
+            } else {
+                v := self.read(num, self.where[num])
+            }
+            fine := v != objects.WORD
+        } except e { }
+        if not fine {
+            self.state[num] := 0
+            if self.repaired { v := none } else {
+                self.repair()
+                return self.object(num)
+            }
+        }
+        self.kept[num] := v
+        self.state[num] := 2
+        return v
+    }
+
+    # The object at a place in the file. WORD when another one is there.
+    proc read(num, at) {
+        alloc r := self.read_at(num, at)
+        return r == objects.WORD and self.base > 0 and not self.repaired ? self.read_at(num, at + self.base) : r
+    }
+    proc read_at(num, at) {
+        if at < 0 or at >= self.size { return objects.WORD }
+        alloc s := objects.over(self.b, at, self.size)
+        alloc said := objects.next(s)
+        if said == objects.WORD or said != num { return objects.WORD }
+        alloc gen := objects.next(s)
+        if type_of(gen) != 2 or objects.next(s) != objects.WORD { return objects.WORD }
+        if s.word != "obj" {
+            if length(s.word) < 4 or s.word[0:3] != "obj" { return objects.WORD }
+            s.p -= length(s.word) - 3                   # `obj` and no blank behind it
+        }
+        alloc v := objects.next(s)
+        if v == objects.WORD { return none }            # nothing in it
+        v := self.stream_from(s, v, num, gen)
+        if self.lock != none and not self.locked {
+            if v is objects.Stream {
+                v.crypt := [num, gen]
+                self.open_texts(v.d, num, gen, 0)
+            } else { v := self.open_texts(v, num, gen, 0) }
+        }
+        return v
+    }
+
+    # Where the object really begins, -1 if it is not there: some tables count
+    # from the first byte of the file, others from where the document begins.
+    proc begin_of(num) {
+        for at in [self.where[num], self.where[num] + self.base] {
+            if at < 0 or at >= self.size { continue }
+            alloc s := objects.over(self.b, at, self.size)
+            if objects.next(s) != num or type_of(objects.next(s)) != 2 or objects.next(s) != objects.WORD { continue }
+            if length(s.word) >= 3 and s.word[0:3] == "obj" {
+                s.p := at
+                objects.skip(s)                         # blanks before the number
+                return s.p
+            }
+        }
+        return -1
+    }
+
+    # A dict with `stream` behind it is a stream.
+    proc stream_from(s, v, num, gen) {
+        if type_of(v) != 6 or v is objects.Text or v is objects.Ref or v is objects.Word { return v }
+        alloc p := s.p
+        if objects.next(s) != objects.WORD or length(s.word) < 6 or s.word[0:6] != "stream" {
+            s.p := p
+            return v
+        }
+        alloc b := self.b
+        p := s.p - length(s.word) + 6
+        loop p < self.size and (b[p] == 32 or b[p] == 9) and b[p + 1] in [10, 13, 32] { p += 1 }
+        if p < self.size and b[p] == 13 { p += 1 }
+        if p < self.size and b[p] == 10 { p += 1 }
+        alloc st := objects.Stream(v, num, gen)
+        st.at := p
+        alloc size := self.at(v, "Length")
+        alloc known := false
+        if type_of(size) == 2 and size >= 0 and p + size <= self.size {
+            s.p := p + size
+            alloc q := s.p
+            loop q < self.size and q < p + size + 4 and objects.KIND[b[q]] == 1 { q += 1 }
+            known := q + 9 <= self.size and b[q:q + 9] == END or q + 6 <= self.size and b[q:q + 6] == END_OBJECT
+        }
+        if not known {
+            alloc end := find(b, END, p, self.size)
+            if end < 0 { end := find(b, END_OBJECT, p, self.size) }
+            if end < 0 { end := self.size }
+            if end > p and b[end - 1] == 10 { end -= 1 }
+            if end > p and b[end - 1] == 13 { end -= 1 }
+            size := end - p
+            s.p := end
+        }
+        st.size := size
+        return st
+    }
+
+    proc open_texts(v, num, gen, depth) {
+        if type_of(v) == 5 {
+            for i, x in v {
+                if type_of(x) >= 5 { v[i] := self.open_texts(x, num, gen, depth + 1) }
+            }
+        } elif type_of(v) == 6 {
+            if v is objects.Text { return objects.Text(self.lock.plain(v.b, num, gen, "text")) }
+            if v is not objects.Ref {
+                for k in dict_keys(v) {
+                    if type_of(v[k]) >= 5 { v[k] := self.open_texts(v[k], num, gen, depth + 1) }
+                }
+            }
+        }
+        return v
+    }
+
+    # A stream full of objects: their numbers, and where each begins.
+    proc pack(num) {
+        if has_key(self.packs, num) { return self.packs[num] }
+        if num < 0 or num >= length(self.kind) or self.kind[num] != PLACE { raise("no such stream") }
+        alloc st := self.object(num)
+        if st is not objects.Stream { raise("no stream of objects") }
+        alloc b := self.data(st)
+        alloc first := self.at(st.d, "First")
+        alloc count := self.at(st.d, "N")
+        if type_of(first) != 2 or type_of(count) != 2 { raise("a stream of objects that does not say where they are") }
+        alloc s := objects.over(b, 0, length(b))
+        alloc nums := []
+        alloc places := []
+        for i in 0..count {
+            alloc k := objects.next(s)
+            alloc p := objects.next(s)
+            if type_of(k) != 2 or type_of(p) != 2 { break }
+            append(nums, k)
+            append(places, first + p)
+        }
+        alloc pack := {b: b, nums: nums, places: places}
+        self.packs[num] := pack
+        return pack
+    }
+    proc from_pack(num) {
+        alloc pack := self.pack(self.where[num])
+        alloc i := self.gen[num]
+        if i >= length(pack.nums) or pack.nums[i] != num {
+            i := -1
+            for k, x in pack.nums {
+                if x == num { i := k }
+            }
+            if i < 0 { return none }
+        }
+        if pack.places[i] < 0 or pack.places[i] >= length(pack.b) { return none }
+        alloc v := objects.next(objects.over(pack.b, pack.places[i], length(pack.b)))
+        return v == objects.WORD ? none : v
+    }
+
+    # --- changes ---
+
+    # Object `num` is another one from now on: `v`, or as it was with something in it
+    # changed. The file stays as it is; write.omg puts the changes behind it.
+    proc change(num, v) {
+        self.changed[num] := v
+        if has_key(self.done, num) { dict_delete(self.done, num) }
+        return none
+    }
+    # One more object. Returns the Ref to it.
+    proc add(v) {
+        if self.top == 0 {
+            alloc size := self.trailer != none ? self.at(self.trailer, "Size") : none
+            alloc n := length(self.kind)
+            loop n > 0 and self.kind[n - 1] == FREE { n -= 1 }
+            self.top := type_of(size) == 2 and size > n and size <= MOST ? size : n
+            if self.top == 0 { self.top := 1 }
+        }
+        alloc num := self.top
+        self.top += 1
+        self.changed[num] := v
+        if v is objects.Stream { v.num := num }
+        return objects.Ref(num, 0)
+    }
+
+    # --- what is in streams ---
+
+    proc raw(st) {
+        alloc b := st.b != none ? st.b : self.b[st.at:st.at + st.size]
+        if self.lock != none and not self.locked and st.crypt != none and not self.is_open(st) {
+            b := self.lock.plain(b, st.crypt[0], st.crypt[1], "stream")
+        }
+        return b
+    }
+    # A few streams are never encrypted.
+    proc is_open(st) {
+        alloc type := self.at(st.d, "Type")
+        if type == "XRef" or type == "Metadata" and not self.lock.meta { return true }
+        alloc f := self.names_of(st.d)
+        return length(f) > 0 and f[0] == "Crypt"
+    }
+    proc names_of(d) {
+        alloc f := self.either(d, "Filter", "F")
+        if type_of(f) == 4 { return [f] }
+        if type_of(f) != 5 { return [] }
+        return [x for x in [self.get(x) for x in f] if type_of(x) == 4]
+    }
+
+    # The bytes of a stream, unpacked up to the packing of a picture:
+    # {b, left: its name or "", parms: its dict}.
+    proc unpacked(st) {
+        alloc b := self.raw(st)
+        alloc names := self.names_of(st.d)
+        alloc parms := self.either(st.d, "DecodeParms", "DP")
+        alloc list := type_of(parms) == 5 ? parms : [parms]
+        for i, name in names {
+            alloc p := i < length(list) ? self.get(list[i]) : none
+            if type_of(p) != 6 or p is objects.Text { p := {} } else {
+                p := {k: (k == "JBIG2Globals" ? v : self.get(v)) for k, v in p is objects.Stream ? p.d : p}
+            }
+            if name in PICTURES { return {b: b, left: name, parms: p} }
+            match name {
+                case "FlateDecode", "Fl" { b := filters.flate(b, p) }
+                case "LZWDecode", "LZW" { b := filters.lzw(b, p) }
+                case "ASCII85Decode", "A85" { b := filters.ascii85(b) }
+                case "ASCIIHexDecode", "AHx" { b := filters.ascii_hex(b) }
+                case "RunLengthDecode", "RL" { b := filters.run_length(b) }
+            }
+        }
+        return {b: b, left: "", parms: {}}
+    }
+
+    # The same for what is no picture: only the bytes. The last ones are kept,
+    # because small drawings and fonts are asked for again and again.
+    proc data(st) {
+        alloc key := st.num
+        if st.num > 0 and has_key(self.done, key) { return self.done[key] }
+        alloc b := self.unpacked(st).b
+        if st.num > 0 and length(b) < 1 << 20 {
+            if self.done_size > 1 << 24 {
+                self.done := {}
+                self.done_size := 0
+            }
+            self.done[key] := b
+            self.done_size += length(b)
+        }
+        return b
+    }
+}

@@ -38,6 +38,8 @@ cat > "$OSS_W/small.toml" <<'EOF'
 [programs]
 "bin/one" = "tools/unix/echo.omg"
 "tools/" = "tools/init/"
+[links]
+"bin/two" = "one"
 [files]
 "etc/readme" = "tools/init/README.md"
 EOF
@@ -50,6 +52,7 @@ for path in bin/one tools/init tools/service etc/readme extra usr/lib/os-release
     oss_image get "$OSS_W/small.img" "$path" "$OSS_W/got" > /dev/null 2>&1 || echo "$path is missing"
 done > "$OSS_W/missing"
 assert_eq "everything from the list is on it" "" "$(cat "$OSS_W/missing")"
+assert_contains "links too" "two -> one" "$(oss_image ls "$OSS_W/small.img" bin 2>&1)"
 
 echo 'emit (' > "$OSS_W/bad.omg"
 printf '[programs]\n"bin/bad" = "%s"\n[files]\n' "nosuch.omg" > "$OSS_W/bad.toml"

@@ -1,0 +1,1398 @@
+;;;omg
+
+# tools/pdf/page.omg
+#
+# Follows what the content of a page says (ISO 32000, 8 to 11): puts it on a
+# sheet, collects its letters, or both.
+#
+#     alloc p := page.Painter(file, sheet, m, box)
+#     p.run(bytes, resources)
+#     p.letters                 # with p.collect := true before
+#
+# `m` leads from the numbers on the page to pixels, whose rows go downwards.
+# `sheet` may be none. What a page says wrongly is left out, and the rest shown.
+
+import "std/math" as math
+import "colors.omg" as colors
+import "fonts.omg" as fonts
+import "functions.omg" as functions
+import "layers.omg" as layers
+import "objects.omg" as objects
+import "pictures.omg" as pictures
+import "raster.omg" as raster
+import "shadings.omg" as shadings
+import "sheet.omg" as sheets
+import "stroke.omg" as stroke
+import "words.omg" as words
+
+alloc DEPTH := 24                      # forms in forms
+alloc MOST_RUNS := 200_000              # forms, tiles and drawn letters on a page
+alloc KEPT := 1 << 24                  # bytes of pictures that are kept
+alloc QUARTERS := 4                    # places of a letter within a pixel
+
+alloc BLENDS := [
+    "Multiply", "Screen", "Overlay", "Darken", "Lighten", "ColorDodge", "ColorBurn", "HardLight", "SoftLight",
+    "Difference", "Exclusion", "Hue", "Saturation", "Color", "Luminosity"
+]
+
+alloc SHORT := [
+    ["BPC", "BitsPerComponent"], ["CS", "ColorSpace"], ["D", "Decode"], ["DP", "DecodeParms"], ["F", "Filter"], ["H", "Height"],
+    ["IM", "ImageMask"], ["I", "Interpolate"], ["W", "Width"]
+]
+
+proc _is_number(v) { return type_of(v) == 2 or type_of(v) == 3 }
+
+# First `a`, then `b`.
+proc times(a, b) { return shadings.times(a, b) }
+
+# What everything on one page, and in one document, shares.
+class Store {
+    proc init(file) {
+        self.file := file
+        self.fonts := {}
+        self.loose := []
+        self.pictures := {}
+        self.mixed := {}
+        self.size := 0
+        self.layers := layers.Layers(file)
+        self.look := none              # called now and then; may raise to give up
+        self.troubles := []            # what went wrong, for those who look for faults
+        self.fresh()
+    }
+    # Before a page: how many forms, tiles and letters that are drawings it has
+    # drawn, and in which ones it is right now.
+    proc fresh() {
+        self.runs := 0
+        self.within := {}
+    }
+    proc trouble(what, e) {
+        if length(self.troubles) < 100 { append(self.troubles, f"{what}: {e}") }
+        return none
+    }
+    proc font(key, d) {
+        if key != "" and has_key(self.fonts, key) { return self.fonts[key] }
+        alloc f := none
+        try { f := fonts.of(self.file, d) } except e { self.trouble("font", e) }
+        if key != "" { self.fonts[key] := f }
+        return f
+    }
+    # Does anything in a form or on a page mix its colours with what lies below?
+    proc blends(st) {
+        if type_of(st) != 6 { return false }
+        alloc num := st is objects.Stream ? st.num : 0
+        if num > 0 and has_key(self.mixed, num) { return self.mixed[num] }
+        return self.res_blend(self.file.at(st, "Resources"), num, {})
+    }
+    proc res_blend(res, num, seen) {
+        if type_of(res) != 6 { return false }
+        alloc file := self.file
+        alloc list := file.at(res, "ExtGState")
+        alloc out := false
+        if type_of(list) == 6 {
+            for k, v in list {
+                alloc b := file.at(file.get(v), "BM")
+                if type_of(b) == 5 and length(b) > 0 { b := file.get(b[0]) }
+                if b != none and b != "Normal" and b != "Compatible" { out := true }
+            }
+        }
+        list := file.at(res, "XObject")
+        if not out and type_of(list) == 6 {
+            for k, v in list {
+                v := file.get(v)
+                if v is not objects.Stream or not has_key(v.d, "Resources") or has_key(seen, v.num) { continue }
+                seen[v.num] := true
+                if has_key(self.mixed, v.num) ? self.mixed[v.num] : self.res_blend(file.at(v, "Resources"), 0, seen) {
+                    out := true
+                    break
+                }
+            }
+        }
+        if num > 0 { self.mixed[num] := out }
+        return out
+    }
+    # `want`: as large as it will be, see pictures.load().
+    proc picture(st, resources, want) {
+        if st.num > 0 and has_key(self.pictures, st.num) {
+            alloc [p, had] := self.pictures[st.num]
+            if p == none or p.less == 0 or want[0] <= had[0] and want[1] <= had[1] { return p }
+        }
+        alloc p := none
+        try { p := pictures.load(self.file, st, resources, want) } except e { self.trouble("picture", e) }
+        if st.num > 0 {
+            alloc n := p == none ? 0 : length(p.data) + (p.veil == none ? 0 : length(p.veil.data))
+            if n > KEPT { return p }
+            if self.size + n > KEPT * 2 {
+                self.pictures := {}
+                self.size := 0
+            }
+            self.pictures[st.num] := [p, want]
+            self.size += n
+        }
+        return p
+    }
+}
+
+# A colour to paint with: `rgb`, or a pattern and what it is painted with.
+proc _paint_of(space) { return {space: space, rgb: space.rgb(space.first()), pattern: none, under: 0} }
+
+alloc _BLACK := {space: colors.GRAY, rgb: 0, pattern: none, under: 0}
+
+# The state that `q` keeps and `Q` brings back.
+proc _state(m, box) {
+    return {
+        m: m, clip: {box: box, covers: []}, soft: none, look: {box: box, covers: []}, fill: _BLACK, line: _BLACK, fa: 1.0,
+        sa: 1.0, blend: "Normal", width: 1.0, cap: 0, join: 0, miter: 10.0, dash: [], phase: 0.0, font: none,
+        tables: none, size: 1.0, chars: 0.0, words: 0.0, wide: 1.0, lead: 0.0, rise: 0.0, mode: 0
+    }
+}
+
+proc _box_and(a, b) {
+    alloc x0 := a[0] > b[0] ? a[0] : b[0]
+    alloc y0 := a[1] > b[1] ? a[1] : b[1]
+    alloc x1 := a[2] < b[2] ? a[2] : b[2]
+    alloc y1 := a[3] < b[3] ? a[3] : b[3]
+    return x0 >= x1 or y0 >= y1 ? [a[0], a[1], a[0], a[1]] : [x0, y0, x1, y1]
+}
+
+# The pixels that a rectangle of the page touches.
+proc around(r, m, box) {
+    alloc x0 := 1.0e18
+    alloc y0 := 1.0e18
+    alloc x1 := -1.0e18
+    alloc y1 := -1.0e18
+    for [x, y] in [[r[0], r[1]], [r[2], r[1]], [r[0], r[3]], [r[2], r[3]]] {
+        alloc px := x * m[0] + y * m[2] + m[4]
+        alloc py := x * m[1] + y * m[3] + m[5]
+        if px < x0 { x0 := px }
+        if px > x1 { x1 := px }
+        if py < y0 { y0 := py }
+        if py > y1 { y1 := py }
+    }
+    alloc ax := x0 > box[0] ? floor(x0 + 0.001) : box[0]
+    alloc ay := y0 > box[1] ? floor(y0 + 0.001) : box[1]
+    alloc bx := x1 < box[2] ? ceil(x1 - 0.001) : box[2]
+    alloc by := y1 < box[3] ? ceil(y1 - 0.001) : box[3]
+    return ax >= bx or ay >= by ? [box[0], box[1], box[0], box[1]] : [ax, ay, bx, by]
+}
+
+proc _empty(box) { return box[0] >= box[2] or box[1] >= box[3] }
+
+# --- patterns ------------------------------------------------------------------------------
+
+# A small sheet again and again. `back` leads from pixels to the pattern.
+class Tiled {
+    proc init(cell, back, x, y, xs, ys) {
+        self.cell := cell
+        self.back := back
+        self.x := x
+        self.y := y
+        self.xs := xs
+        self.ys := ys
+    }
+    proc row(y, x0, x1, cs, sa) {
+        alloc b := self.back
+        alloc w := self.cell.w
+        alloc h := self.cell.h
+        alloc px := self.cell.px
+        alloc al := self.cell.al
+        alloc u := (b[0] * (x0 + 0.5) + b[2] * (y + 0.5) + b[4] - self.x) / self.xs
+        alloc v := (b[1] * (x0 + 0.5) + b[3] * (y + 0.5) + b[5] - self.y) / self.ys
+        alloc du := b[0] / self.xs
+        alloc dv := b[1] / self.ys
+        for i in 0..x1 - x0 {
+            alloc cx := floor((u - floor(u)) * w)
+            alloc cy := floor((v - floor(v)) * h)
+            if cx >= w { cx := w - 1 }
+            if cy >= h { cy := h - 1 }
+            alloc at := cy * w + cx
+            cs[i] := px[at]
+            sa[i] := al[at]
+            u += du
+            v += dv
+        }
+        return none
+    }
+}
+
+# A shading in the part that it is for, with a colour behind it.
+class Backed {
+    proc init(s, back, box) {
+        self.s := s
+        self.back := back
+        self.box := box
+    }
+    proc row(y, x0, x1, cs, sa) {
+        self.s.row(y, x0, x1, cs, sa)
+        alloc b := self.box
+        for i in 0..x1 - x0 {
+            if b != none and (y < b[1] or y >= b[3] or x0 + i < b[0] or x0 + i >= b[2]) { sa[i] := 0 }
+            if sa[i] == 0 and self.back != none {
+                cs[i] := self.back
+                sa[i] := 255
+            }
+        }
+        return none
+    }
+}
+
+# Something to paint with, its colours changed by tables for red, green and blue.
+class Changed {
+    proc init(s, tables) {
+        self.s := s
+        self.tables := tables
+    }
+    proc row(y, x0, x1, cs, sa) {
+        self.s.row(y, x0, x1, cs, sa)
+        for i in 0..x1 - x0 { cs[i] := _changed(cs[i], self.tables) }
+        return none
+    }
+}
+proc _changed(c, t) { return (t[0][c >> 16] << 16) | (t[1][(c >> 8) & 255] << 8) | t[2][c & 255] }
+
+# --- the painter ---------------------------------------------------------------------------------
+
+class Painter {
+    proc init(store, sheet, m, box) {
+        self.store := store
+        self.file := store.file
+        self.sheet := sheet
+        self.box := box
+        self.g := _state(m, box)
+        self.base := m                 # what patterns are measured from
+        self.depth := 0
+        self.fixed := false            # colours are given from outside
+        self.collect := false
+        self.letters := []
+        self.meant := []               # marks with another text for their letters
+        self.hidden := 0               # how many layers that are not shown we are in
+        self.marks := []
+        # the path that is being made
+        self.parts := []
+        self.closed := []
+        self.part := none
+        self.straight := true          # only lines along the edges of the page?
+        self.x := 0.0
+        self.y := 0.0
+        self.cutting := ""
+        # texts
+        self.tm := [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+        self.tl := self.tm
+        self.cut := none               # outlines of letters to cut by
+        self.steps := 0
+    }
+
+    proc run(b, resources) {
+        alloc s := objects.over(b, 0, length(b))
+        alloc args := []
+        alloc stack := []
+        alloc marks := length(self.marks)
+        self.depth += 1
+        try {
+            loop true {
+                alloc v := objects.next(s)
+                if v != objects.WORD {
+                    append(args, v)
+                    if length(args) > 1000 { args := [] }
+                    continue
+                }
+                alloc w := s.word
+                if w == "" { break }
+                self.steps += 1
+                if (self.steps & 255) == 0 and self.store.look != none { self.store.look() }
+                try {
+                    match w {
+                        case "q" { if length(stack) < 10000 { append(stack, {**self.g}) } }
+                        case "Q" { if length(stack) > 0 { self.g := list_pop(stack) } }
+                        case "BI" { self.inline(s, resources) }
+                        else { self.op(w, args, resources) }
+                    }
+                } except e {
+                    if is_stop(e) { raise(STOP) }
+                    self.store.trouble(w, e)
+                }
+                args := []
+            }
+        } except e {
+            # what cannot be read ends it; what was drawn before stays
+            if is_stop(e) { raise(STOP) }
+            self.store.trouble("content", e)
+        } finally {
+            self.depth -= 1
+            if length(stack) > 0 { self.g := stack[0] }
+            loop length(self.marks) > marks {
+                if list_pop(self.marks) { self.hidden -= 1 }
+            }
+        }
+        return none
+    }
+
+    # What a stream draws that others use: a form, a tile, a letter. One that
+    # holds itself would go on for ever, and few that hold each other twice,
+    # one in another, for years.
+    proc run_of(st, b, resources) {
+        alloc store := self.store
+        store.runs += 1
+        if store.runs > MOST_RUNS or has_key(store.within, st.num) { return none }
+        if st.num > 0 { store.within[st.num] := true }
+        try { self.run(b, resources) } finally {
+            if st.num > 0 { dict_delete(store.within, st.num) }
+        }
+        return none
+    }
+
+    # A few words whose settings stay, as those of a field for its text.
+    proc run_inside(b, res) {
+        alloc s := objects.over(b, 0, length(b))
+        alloc args := []
+        loop true {
+            alloc v := objects.next(s)
+            if v != objects.WORD {
+                append(args, v)
+                continue
+            }
+            if s.word == "" { return none }
+            self.op(s.word, args, res)
+            args := []
+        }
+    }
+
+    proc op(w, a, res) {
+        alloc g := self.g
+        match w {
+            # --- where, and with what ---
+            case "cm" { g.m := times([a[0] + 0.0, a[1] + 0.0, a[2] + 0.0, a[3] + 0.0, a[4] + 0.0, a[5] + 0.0], g.m) }
+            case "w" { g.width := abs(a[0]) + 0.0 }
+            case "J" { g.cap := a[0] in [0, 1, 2] ? a[0] : 0 }
+            case "j" { g.join := a[0] in [0, 1, 2] ? a[0] : 0 }
+            case "M" { g.miter := a[0] + 0.0 }
+            case "d" { self.dashes(a[0], a[1]) }
+            case "gs" { self.settings(self.file.at(self.file.at(res, "ExtGState"), a[0]), res) }
+
+            # --- paths ---
+            case "m" {
+                self.move(a[length(a) - 2], a[length(a) - 1])
+            }
+            case "l" { self.line(a[length(a) - 2], a[length(a) - 1]) }
+            case "c" { self.curve(a[0], a[1], a[2], a[3], a[4], a[5]) }
+            case "v" { self.curve(none, none, a[0], a[1], a[2], a[3]) }
+            case "y" { self.curve(a[0], a[1], a[2], a[3], a[2], a[3]) }
+            case "h" { self.close() }
+            case "re" { self.rect(a[0], a[1], a[2], a[3]) }
+            case "S" { self.show(false, true, false) }
+            case "s" {
+                self.close()
+                self.show(false, true, false)
+            }
+            case "f", "F" { self.show(true, false, false) }
+            case "f*" { self.show(true, false, true) }
+            case "B" { self.show(true, true, false) }
+            case "B*" { self.show(true, true, true) }
+            case "b" {
+                self.close()
+                self.show(true, true, false)
+            }
+            case "b*" {
+                self.close()
+                self.show(true, true, true)
+            }
+            case "n" { self.show(false, false, false) }
+            case "W" { self.cutting := "W" }
+            case "W*" { self.cutting := "W*" }
+
+            # --- colours ---
+            case "g" { self.color("fill", colors.GRAY, a) }
+            case "G" { self.color("line", colors.GRAY, a) }
+            case "rg" { self.color("fill", colors.RGB, a) }
+            case "RG" { self.color("line", colors.RGB, a) }
+            case "k" { self.color("fill", colors.CMYK, a) }
+            case "K" { self.color("line", colors.CMYK, a) }
+            case "cs" { if not self.fixed { g.fill := _paint_of(colors.of(self.file, a[0], res)) } }
+            case "CS" { if not self.fixed { g.line := _paint_of(colors.of(self.file, a[0], res)) } }
+            case "sc", "scn" { self.colored("fill", a, res) }
+            case "SC", "SCN" { self.colored("line", a, res) }
+            case "sh" { self.shade(self.file.at(self.file.at(res, "Shading"), a[0]), res) }
+
+            # --- texts ---
+            case "BT" {
+                self.tm := [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+                self.tl := self.tm
+                self.cut := none
+            }
+            case "ET" { self.cut_by_letters() }
+            case "Tc" { g.chars := a[0] + 0.0 }
+            case "Tw" { g.words := a[0] + 0.0 }
+            case "Tz" { g.wide := a[0] / 100 }
+            case "TL" { g.lead := a[0] + 0.0 }
+            case "Ts" { g.rise := a[0] + 0.0 }
+            case "Tr" { g.mode := a[0] >= 0 and a[0] <= 7 ? int(a[0]) : 0 }
+            case "Tf" { self.set_font(a[0], a[1], res) }
+            case "Td" { self.next_line(a[0], a[1]) }
+            case "TD" {
+                g.lead := 0.0 - a[1]
+                self.next_line(a[0], a[1])
+            }
+            case "Tm" {
+                self.tl := [a[0] + 0.0, a[1] + 0.0, a[2] + 0.0, a[3] + 0.0, a[4] + 0.0, a[5] + 0.0]
+                self.tm := self.tl
+            }
+            case "T*" { self.next_line(0, 0.0 - g.lead) }
+            case "Tj" { self.text(a[0], res) }
+            case "'" {
+                self.next_line(0, 0.0 - g.lead)
+                self.text(a[0], res)
+            }
+            case "\"" {
+                g.words := a[0] + 0.0
+                g.chars := a[1] + 0.0
+                self.next_line(0, 0.0 - g.lead)
+                self.text(a[2], res)
+            }
+            case "TJ" {
+                for x in a[0] {
+                    if _is_number(x) {
+                        alloc by := x * g.size / -1000.0
+                        if g.font != none and g.font.vertical { self.along(0.0, by) } else { self.along(by * g.wide, 0.0) }
+                    } else { self.text(x, res) }
+                }
+            }
+            case "d1" { self.fixed := true }
+
+            # --- pictures and forms ---
+            case "Do" { self.thing(self.file.at(self.file.at(res, "XObject"), a[0]), res) }
+
+            # --- layers ---
+            case "BDC" { self.begin_mark(a[0], a[1], res) }
+            case "BMC" { append(self.marks, false) }
+            case "EMC" {
+                self.end_mark()
+            }
+        }
+        return none
+    }
+
+    # --- the state ---
+
+    proc dashes(list, phase) {
+        alloc g := self.g
+        g.dash := []
+        g.phase := 0.0
+        list := functions.numbers(self.file, list)
+        if list == none { return none }
+        alloc sum := 0.0
+        for x in list {
+            if x < 0 { return none }
+            sum += x
+        }
+        if sum <= 0 { return none }
+        g.dash := [x + 0.0 for x in list]
+        g.phase := _is_number(phase) ? phase + 0.0 : 0.0
+        return none
+    }
+
+    proc settings(d, res) {
+        if type_of(d) != 6 { return none }
+        alloc g := self.g
+        alloc file := self.file
+        for k, v in d {
+            v := file.get(v)
+            try {
+                match k {
+                    case "LW" { g.width := abs(v) + 0.0 }
+                    case "LC" { g.cap := v in [0, 1, 2] ? v : 0 }
+                    case "LJ" { g.join := v in [0, 1, 2] ? v : 0 }
+                    case "ML" { g.miter := v + 0.0 }
+                    case "D" { self.dashes(file.get(v[0]), file.get(v[1])) }
+                    case "Font" { self.use_font(v[0], file.get(v[0]), file.get(v[1])) }
+                    case "CA" { g.sa := functions.clamp(v + 0.0, 0.0, 1.0) }
+                    case "ca" { g.fa := functions.clamp(v + 0.0, 0.0, 1.0) }
+                    case "BM" {
+                        alloc list := type_of(v) == 5 ? v : [v]
+                        g.blend := "Normal"
+                        for x in list {
+                            x := file.get(x)
+                            if x in BLENDS {
+                                g.blend := x
+                                break
+                            }
+                            if x == "Normal" or x == "Compatible" { break }
+                        }
+                    }
+                    case "TR", "TR2" {
+                        if k == "TR2" or not has_key(d, "TR2") { g.tables := self.transfer(v) }
+                    }
+                    case "SMask" {
+                        g.soft := none
+                        if type_of(v) == 6 and self.sheet != none { g.soft := self.soft_mask(v, res) }
+                        self.looks()
+                    }
+                }
+            } except e {
+                if is_stop(e) { raise(STOP) }
+                self.store.trouble("gs " + k, e)
+            }
+        }
+        return none
+    }
+
+    # Functions that change every colour before it is painted.
+    proc transfer(v) {
+        alloc list := type_of(v) == 5 ? v : [v, v, v]
+        if length(list) < 3 { return none }
+        alloc out := []
+        for x in list[:3] {
+            x := self.file.get(x)
+            if type_of(x) == 4 { append(out, to_bytes([i for i in 0..256])) } else {
+                alloc f := functions.of(self.file, x)
+                if f == none { return none }
+                append(out, to_bytes([colors.byte(f.call([i / 255.0])[0]) for i in 0..256]))
+            }
+        }
+        return type_of(v) == 4 ? none : out
+    }
+
+    # What cuts everything: the clip, and a soft mask.
+    proc looks() {
+        alloc g := self.g
+        g.look := g.soft == none ? g.clip : {box: _box_and(g.clip.box, g.soft[:4]), covers: g.clip.covers + [g.soft]}
+        return none
+    }
+    proc clip_to(box, cover) {
+        alloc g := self.g
+        alloc covers := g.clip.covers
+        if cover != none {
+            covers := covers + [cover]
+            if length(covers) > 1 {
+                # Two in one, so that there are never many.
+                alloc [a, b] := covers
+                alloc w := box[2] - box[0]
+                alloc out := bytes_repeat(0, w * (box[3] - box[1]))
+                for y in box[1]..box[3] {
+                    alloc i := (y - a[1]) * a[5] + box[0] - a[0]
+                    alloc j := (y - b[1]) * b[5] + box[0] - b[0]
+                    alloc o := (y - box[1]) * w
+                    alloc end := o + w
+                    loop o < end {
+                        out[o] := a[4][i] * b[4][j] // 255
+                        i += 1
+                        j += 1
+                        o += 1
+                    }
+                }
+                covers := [[box[0], box[1], box[2], box[3], out, w]]
+            }
+        }
+        g.clip := {box: box, covers: covers}
+        self.looks()
+        return none
+    }
+    proc seen() { return self.sheet != none and self.hidden == 0 and not _empty(self.g.look.box) }
+
+    # --- paths ---
+
+    proc move(x, y) {
+        self.x := x + 0.0
+        self.y := y + 0.0
+        self.part := none
+        return none
+    }
+    # The part that is being made, with the point it begins at.
+    proc begun() {
+        if self.part == none {
+            alloc m := self.g.m
+            self.part := [self.x * m[0] + self.y * m[2] + m[4], self.x * m[1] + self.y * m[3] + m[5]]
+            append(self.parts, self.part)
+            append(self.closed, false)
+        }
+        return self.part
+    }
+    proc line(x, y) {
+        alloc p := self.begun()
+        alloc m := self.g.m
+        alloc n := length(p)
+        alloc px := x * m[0] + y * m[2] + m[4]
+        alloc py := x * m[1] + y * m[3] + m[5]
+        if abs(px - p[n - 2]) > 0.01 and abs(py - p[n - 1]) > 0.01 { self.straight := false }
+        append(p, px)
+        append(p, py)
+        self.x := x + 0.0
+        self.y := y + 0.0
+        return none
+    }
+    proc curve(ax, ay, bx, by, x, y) {
+        alloc p := self.begun()
+        if ax == none {
+            ax := self.x
+            ay := self.y
+        }
+        alloc m := self.g.m
+        alloc n := length(p)
+        self.straight := false
+        raster.curve(p, p[n - 2], p[n - 1],
+            ax * m[0] + ay * m[2] + m[4], ax * m[1] + ay * m[3] + m[5],
+            bx * m[0] + by * m[2] + m[4], bx * m[1] + by * m[3] + m[5],
+            x * m[0] + y * m[2] + m[4], x * m[1] + y * m[3] + m[5])
+        self.x := x + 0.0
+        self.y := y + 0.0
+        return none
+    }
+    proc close() {
+        alloc n := length(self.parts)
+        if self.part == none or n == 0 { return none }
+        self.closed[n - 1] := true
+        # What follows without a new beginning goes on from where this one began.
+        alloc m := self.g.m
+        alloc det := m[0] * m[3] - m[1] * m[2]
+        alloc p := self.part
+        if length(p) > 2 and abs(p[length(p) - 2] - p[0]) > 0.01 and abs(p[length(p) - 1] - p[1]) > 0.01 { self.straight := false }
+        if det != 0 {
+            alloc dx := p[0] - m[4]
+            alloc dy := p[1] - m[5]
+            self.x := (dx * m[3] - dy * m[2]) / det
+            self.y := (dy * m[0] - dx * m[1]) / det
+        }
+        self.part := none
+        return none
+    }
+    proc rect(x, y, w, h) {
+        self.move(x, y)
+        self.line(x + w, y)
+        self.line(x + w, y + h)
+        self.line(x, y + h)
+        self.close()
+        return none
+    }
+
+    # Fills and draws the path, cuts by it if that was asked for, and forgets it.
+    proc show(fill, line, even) {
+        alloc parts := self.parts
+        alloc closed := self.closed
+        alloc straight := self.straight
+        # A point that a path was moved to and that nothing followed is nothing.
+        self.parts := []
+        self.closed := []
+        self.part := none
+        self.straight := true
+        alloc cutting := self.cutting
+        self.cutting := ""
+        if self.sheet == none { return none }
+        alloc g := self.g
+        if length(parts) > 0 and self.seen() {
+            if fill { self.paint(raster.cover(straight ? _not_too_thin(parts) : parts, even, g.look.box), g.fill, g.fa) }
+            if line { self.stroke(parts, closed, straight) }
+        }
+        if cutting != "" {
+            alloc box := g.clip.box
+            if length(parts) == 0 { self.clip_to([box[0], box[1], box[0], box[1]], none) } elif length(parts) == 1 and straight and length(parts[0]) in [8, 10] {
+                alloc r := raster.box_of(parts)
+                alloc new := r == none ? [box[0], box[1], box[0], box[1]] : _box_and(box, [floor(functions.clamp(r[0] + 0.01, -1.0e9, 1.0e9)), floor(functions.clamp(r[1] + 0.01, -1.0e9, 1.0e9)), ceil(functions.clamp(r[2] - 0.01, -1.0e9, 1.0e9)), ceil(functions.clamp(r[3] - 0.01, -1.0e9, 1.0e9))])
+                self.clip_to(new, none)
+            } else {
+                alloc c := raster.cover(parts, cutting == "W*", box)
+                if c == none { self.clip_to([box[0], box[1], box[0], box[1]], none) } else { self.clip_to([c[0], c[1], c[2], c[3]], c) }
+            }
+        }
+        return none
+    }
+
+    # Lines are never thinner than a pixel, and those along the edges of the
+    # page begin and end at whole ones, so that all of a table look alike.
+    proc stroke(parts, closed, straight) {
+        alloc g := self.g
+        alloc m := g.m
+        alloc width := g.width
+        alloc sx := sqrt(m[0] * m[0] + m[1] * m[1])
+        alloc sy := sqrt(m[2] * m[2] + m[3] * m[3])
+        alloc size := sqrt(abs(m[0] * m[3] - m[1] * m[2]))
+        if size == 0 { return none }
+        alloc pen := {width: width, cap: g.cap, join: g.join, miter: g.miter, dash: g.dash, phase: g.phase}
+        alloc turn := m[:4]
+        alloc even_scale := abs(sx - sy) < 0.01 * (sx + sy)
+        if width * size < 1 and (even_scale or width * sx < 1 and width * sy < 1) {
+            # A pen of one pixel. Its gaps stay as they are.
+            pen.width := 1.0 / size
+            if not even_scale {
+                pen.width := 1.0
+                turn := [1.0, 0.0, 0.0, 1.0]
+                pen.dash := [x * size for x in g.dash]
+                pen.phase := g.phase * size
+            }
+        }
+        if straight and even_scale and width * size < 8 {
+            alloc w := floor(pen.width * size + 0.5)
+            if w < 1 { w := 1 }
+            pen.width := w / size
+            alloc half := w / 2.0
+            alloc out := []
+            for p in parts {
+                alloc q := p[:]
+                alloc n := length(p)
+                alloc i := 0
+                loop i < n {
+                    alloc ox := i + 2 < n ? p[i + 2] : i >= 2 ? p[i - 2] : p[i]
+                    # Across the line for its ends, both ways for corners.
+                    alloc ends := (i == 0 or i + 2 == n) and not closed[length(out)]
+                    alloc oy := i + 2 < n ? p[i + 3] : i >= 2 ? p[i - 1] : p[i + 1]
+                    if not ends or abs(ox - p[i]) < 0.01 { q[i] := floor(p[i] - half + 0.5) + half }
+                    if not ends or abs(oy - p[i + 1]) < 0.01 { q[i + 1] := floor(p[i + 1] - half + 0.5) + half }
+                    i += 2
+                }
+                append(out, q)
+            }
+            parts := out
+        }
+        alloc o := stroke.outline(parts, closed, pen, turn)
+        if length(o) > 0 { self.paint(raster.cover(o, false, g.look.box), g.line, g.sa) }
+        return none
+    }
+
+    proc paint(cover, color, alpha) {
+        if cover == none { return none }
+        alloc g := self.g
+        alloc c := color.rgb
+        if color.pattern != none {
+            c := self.pattern(color, _box_and(cover[:4], g.look.box))
+            if c == none { return none }
+        }
+        if g.tables != none { c := type_of(c) == 2 ? _changed(c, g.tables) : Changed(c, g.tables) }
+        self.sheet.paint(cover, c, floor(alpha * 255 + 0.5), g.blend, g.look)
+        return none
+    }
+
+    # --- colours ---
+
+    proc color(which, space, a) {
+        if self.fixed { return none }
+        self.g[which] := {space: space, rgb: space.rgb(a), pattern: none, under: 0}
+        return none
+    }
+    proc colored(which, a, res) {
+        if self.fixed or length(a) == 0 { return none }
+        alloc space := self.g[which].space
+        if space.kind != "pattern" and type_of(a[length(a) - 1]) != 4 {
+            loop length(a) < space.n { append(a, 0.0) }
+            self.g[which] := {space: space, rgb: space.rgb(a), pattern: none, under: 0}
+            return none
+        }
+        alloc name := list_pop(a)
+        alloc p := self.file.at(self.file.at(res, "Pattern"), name)
+        if p == none { return none }
+        alloc under := 0
+        if length(a) > 0 and space.kind == "pattern" and space.under != none { under := space.under.rgb(a) }
+        self.g[which] := {space: space, rgb: under, pattern: p, under: under, res: res, base: self.base}
+        return none
+    }
+
+    # Something to paint with that shows a pattern inside of `box`, or none.
+    proc pattern(color, box) {
+        if _empty(box) { return none }
+        alloc p := color.pattern
+        alloc file := self.file
+        alloc own := functions.numbers(file, file.at(p, "Matrix"))
+        if own == none or length(own) < 6 { own := [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] }
+        alloc m := times(own, color.base)
+        if file.at(p, "PatternType") == 2 {
+            alloc d := file.at(p, "Shading")
+            alloc s := shadings.of(file, d, color.res, m, box)
+            alloc back := functions.numbers(file, file.at(d, "Background"))
+            alloc bb := functions.numbers(file, file.at(d, "BBox"))
+            if back != none or bb != none {
+                return Backed(s, back == none ? none : colors.of(file, file.either(d, "ColorSpace", "CS"), color.res).rgb(back), bb == none or length(bb) < 4 ? none : around(bb, m, box))
+            }
+            return s
+        }
+        if p is not objects.Stream { return none }
+        alloc bb := functions.numbers(file, file.at(p, "BBox"))
+        alloc xs := file.at(p, "XStep")
+        alloc ys := file.at(p, "YStep")
+        if bb == none or length(bb) < 4 { return none }
+        if bb[0] > bb[2] { bb := [bb[2], bb[1], bb[0], bb[3]] }
+        if bb[1] > bb[3] { bb := [bb[0], bb[3], bb[2], bb[1]] }
+        xs := _is_number(xs) and xs != 0 ? abs(xs) + 0.0 : bb[2] - bb[0]
+        ys := _is_number(ys) and ys != 0 ? abs(ys) + 0.0 : bb[3] - bb[1]
+        alloc back := shadings.inverse(m)
+        if back == none or xs <= 0 or ys <= 0 or self.depth > DEPTH { return none }
+        # Which tiles can be seen in the box.
+        alloc fx := 1.0e18
+        alloc fy := 1.0e18
+        alloc tx := -1.0e18
+        alloc ty := -1.0e18
+        for [x, y] in [[box[0], box[1]], [box[2], box[1]], [box[0], box[3]], [box[2], box[3]]] {
+            alloc u := x * back[0] + y * back[2] + back[4]
+            alloc v := x * back[1] + y * back[3] + back[5]
+            if u < fx { fx := u }
+            if u > tx { tx := u }
+            if v < fy { fy := v }
+            if v > ty { ty := v }
+        }
+        alloc i0 := ceil((fx - bb[2]) / xs)
+        alloc i1 := floor((tx - bb[0]) / xs)
+        alloc j0 := ceil((fy - bb[3]) / ys)
+        alloc j1 := floor((ty - bb[1]) / ys)
+        if i1 < i0 or j1 < j0 { return none }
+        alloc fixed := file.at(p, "PaintType") == 2
+        if (i1 - i0 + 1) * (j1 - j0 + 1) <= 6 {
+            alloc s := sheets.Sheet(box, false)
+            for j in j0..=j1 {
+                for i in i0..=i1 { self.tile(p, s, times([1.0, 0.0, 0.0, 1.0, i * xs, j * ys], m), box, bb, color, fixed) }
+            }
+            return s
+        }
+        # One, with what others leave on it, and then again and again.
+        alloc w := _pixels(xs * sqrt(m[0] * m[0] + m[1] * m[1]))
+        alloc h := _pixels(ys * sqrt(m[2] * m[2] + m[3] * m[3]))
+        alloc cell := sheets.Sheet([0, 0, w, h], false)
+        alloc to := [w / xs, 0.0, 0.0, h / ys, 0.0 - bb[0] * w / xs, 0.0 - bb[1] * h / ys]
+        alloc nx := ceil((bb[2] - bb[0]) / xs - 0.001)
+        alloc ny := ceil((bb[3] - bb[1]) / ys - 0.001)
+        if nx > 8 { nx := 8 }
+        if ny > 8 { ny := 8 }
+        for j in 1 - ny..=0 {
+            for i in 1 - nx..=0 { self.tile(p, cell, times([1.0, 0.0, 0.0, 1.0, i * xs, j * ys], to), [0, 0, w, h], bb, color, fixed) }
+        }
+        return Tiled(cell, back, bb[0], bb[1], xs, ys)
+    }
+    proc tile(p, sheet, m, box, bb, color, fixed) {
+        alloc t := Painter(self.store, sheet, m, box)
+        t.depth := self.depth + 1
+        t.clip_to(around(bb, m, box), none)
+        if fixed {
+            t.g.fill := {space: colors.RGB, rgb: color.under, pattern: none, under: 0}
+            t.g.line := t.g.fill
+            t.fixed := true
+        }
+        t.run_of(p, self.file.data(p), self.file.at(p, "Resources") ?? color.res)
+        return none
+    }
+
+    proc shade(d, res) {
+        if d == none or not self.seen() { return none }
+        alloc g := self.g
+        alloc box := g.look.box
+        alloc bb := functions.numbers(self.file, self.file.at(d, "BBox"))
+        if bb != none and length(bb) >= 4 { box := around(bb, g.m, box) }
+        if _empty(box) { return none }
+        self.sheet.paint(sheets.full(box), shadings.of(self.file, d, res, g.m, box), floor(g.fa * 255 + 0.5), g.blend, g.look)
+        return none
+    }
+
+    # --- pictures and forms ---
+
+    proc thing(st, res) {
+        if st is not objects.Stream { return none }
+        alloc oc := self.file.at(st, "OC")
+        if oc != none and not self.store.layers.shown(st.d.OC) { return none }
+        alloc kind := self.file.at(st, "Subtype")
+        if kind == "Image" { return self.picture(st, res) }
+        if kind == "Form" or has_key(st.d, "BBox") { return self.form(st, res, none) }
+        return none
+    }
+
+    proc picture(st, res) {
+        if not self.seen() { return none }
+        alloc g := self.g
+        alloc b := around([0.0, 0.0, 1.0, 1.0], g.m, g.look.box)
+        if _empty(b) { return none }
+        alloc m := g.m
+        alloc p := self.store.picture(st, res, [sqrt(m[0] * m[0] + m[1] * m[1]), sqrt(m[2] * m[2] + m[3] * m[3])])
+        if p == none { return none }
+        alloc s := pictures.placed(p, g.m, g.look.box)
+        if s == none { return none }
+        if p.stencil { self.paint(s.cover, g.fill, g.fa) } else {
+            self.sheet.paint(s.cover, g.tables == none ? s : Changed(s, g.tables), floor(g.fa * 255 + 0.5), g.blend, g.look)
+        }
+        return none
+    }
+
+    proc inline(s, res) {
+        alloc d := {}
+        loop true {
+            alloc k := objects.next(s)
+            if k == objects.WORD {
+                if s.word == "ID" or s.word == "" { break }
+                continue
+            }
+            alloc v := objects.next(s)
+            if v == objects.WORD { break }
+            if type_of(k) == 4 { d[k] := v }
+        }
+        # Where both are given, the short names are the ones that count here.
+        for [short, long] in SHORT {
+            if has_key(d, short) { d[long] := d[short] }
+        }
+        alloc b := s.b
+        alloc p := s.p + 1             # one blank after ID
+        alloc st := objects.Stream(d, 0, 0)
+        alloc end := _inline_end(self.file, d, b, p, s.n, res)
+        st.b := b[p:end]
+        # to behind the EI
+        alloc q := end
+        loop q < s.n and objects.KIND[b[q]] == 1 { q += 1 }
+        if q + 1 < s.n and b[q] == 69 and b[q + 1] == 73 { q += 2 }
+        s.p := q
+        return self.picture(st, res)
+    }
+
+    # Draws a form. `m`: in place of its own matrix.
+    proc form(st, res, m) {
+        if self.depth > DEPTH { return none }
+        alloc file := self.file
+        if m == none {
+            m := functions.numbers(file, file.at(st, "Matrix"))
+            if m == none or length(m) < 6 { m := [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] }
+        }
+        alloc own := file.at(st, "Resources")
+        if type_of(own) == 6 { res := own }
+        alloc keep := self.g
+        alloc base := self.base
+        alloc sheet := self.sheet
+        alloc g := {**keep}
+        self.g := g
+        g.m := times(m, g.m)
+        self.base := g.m
+        alloc path := [self.parts, self.closed, self.part, self.straight, self.tm, self.tl, self.cut]
+        self.parts := []
+        self.closed := []
+        self.part := none
+        self.straight := true
+        try {
+            alloc bb := functions.numbers(file, file.at(st, "BBox"))
+            if bb != none and length(bb) >= 4 { self.clip_to_box(bb) }
+            alloc group := file.at(st, "Group")
+            alloc whole := sheet != none and file.at(group, "S") == "Transparency" and (g.fa < 1 or g.blend != "Normal" or g.soft != none or file.at(group, "I") == true and self.store.blends(st))
+            if whole and self.seen() {
+                # On a sheet of its own first.
+                alloc box := g.look.box
+                self.sheet := sheets.Sheet(box, false)
+                alloc look := g.look
+                alloc alpha := g.fa
+                alloc blend := g.blend
+                g.fa := 1.0
+                g.sa := 1.0
+                g.blend := "Normal"
+                g.soft := none
+                g.clip := {box: box, covers: []}
+                g.look := g.clip
+                alloc mine := self.sheet
+                self.run_of(st, file.data(st), res)
+                self.sheet := sheet
+                sheet.paint(sheets.full(box), mine, floor(alpha * 255 + 0.5), blend, look)
+            } elif self.collect or sheet == none or not _empty(g.look.box) { self.run_of(st, file.data(st), res) }
+        } finally {
+            self.g := keep
+            self.base := base
+            self.sheet := sheet
+            self.parts := path[0]
+            self.closed := path[1]
+            self.part := path[2]
+            self.straight := path[3]
+            self.tm := path[4]
+            self.tl := path[5]
+            self.cut := path[6]
+        }
+        return none
+    }
+    proc clip_to_box(bb) {
+        alloc m := self.g.m
+        alloc box := self.g.clip.box
+        if m[1] == 0 and m[2] == 0 or m[0] == 0 and m[3] == 0 { return self.clip_to(around(bb, m, box), none) }
+        alloc p := []
+        for [x, y] in [[bb[0], bb[1]], [bb[2], bb[1]], [bb[2], bb[3]], [bb[0], bb[3]]] {
+            append(p, x * m[0] + y * m[2] + m[4])
+            append(p, x * m[1] + y * m[3] + m[5])
+        }
+        alloc c := raster.cover([p], false, box)
+        return c == none ? self.clip_to([box[0], box[1], box[0], box[1]], none) : self.clip_to([c[0], c[1], c[2], c[3]], c)
+    }
+
+    # How much a group lets through at each place.
+    proc soft_mask(d, res) {
+        alloc file := self.file
+        alloc st := file.at(d, "G")
+        alloc box := self.g.clip.box
+        if st is not objects.Stream or _empty(box) or self.depth > DEPTH { return none }
+        alloc light := file.at(d, "S") == "Luminosity"
+        alloc back := 0
+        alloc bc := functions.numbers(file, file.at(d, "BC"))
+        if light and bc != none {
+            alloc cs := file.at(file.at(st, "Group"), "CS")
+            alloc space := cs == none ? length(bc) == 1 ? colors.GRAY : length(bc) == 4 ? colors.CMYK : colors.RGB : colors.of(file, cs, res)
+            back := space.rgb(bc)
+        }
+        alloc through := none
+        alloc tr := file.at(d, "TR")
+        if tr != none and type_of(tr) == 6 {
+            alloc f := functions.of(file, tr)
+            if f != none { through := to_bytes([colors.byte(f.call([i / 255.0])[0]) for i in 0..256]) }
+        }
+        alloc s := sheets.Sheet(box, false)
+        alloc p := Painter(self.store, s, self.g.m, box)
+        p.depth := self.depth + 1
+        p.form(st, res, none)
+        return s.mask(light, back, through)
+    }
+
+    # --- layers ---
+
+    proc begin_mark(tag, about, res) {
+        alloc hide := false
+        if tag == "OC" {
+            alloc v := about
+            if type_of(v) == 4 {
+                alloc list := self.file.at(res, "Properties")
+                v := type_of(list) == 6 and has_key(list, v) ? list[v] : none
+            }
+            hide := v != none and not self.store.layers.shown(v)
+        }
+        if self.collect and type_of(about) in [4, 6] {
+            # What these letters mean, if they are not what they look like.
+            try {
+                alloc d := type_of(about) == 4 ? self.file.at(self.file.at(res, "Properties"), about) : about
+                alloc text := self.file.at(d, "ActualText")
+                if text is objects.Text { append(self.meant, [length(self.marks), length(self.letters), words.points(text.b)]) }
+            } except e { }
+        }
+        append(self.marks, hide)
+        if hide { self.hidden += 1 }
+        return none
+    }
+
+    proc end_mark() {
+        if length(self.marks) == 0 { return none }
+        if list_pop(self.marks) { self.hidden -= 1 }
+        if length(self.meant) == 0 or self.meant[length(self.meant) - 1][0] < length(self.marks) { return none }
+        alloc [_, from, chars] := list_pop(self.meant)
+        alloc n := length(self.letters)
+        if from >= n { return none }
+        if length(chars) == n - from {
+            for i, c in chars { self.letters[from + i][0] := [c] }
+            return none
+        }
+        # The first of them stands for all that are on its line.
+        alloc a := self.letters[from]
+        alloc b := self.letters[n - 1]
+        loop length(self.letters) > from { list_pop(self.letters) }
+        if length(chars) > 0 {
+            alloc x := b[1] + b[3] - a[1]
+            alloc y := b[2] + b[4] - a[2]
+            if abs(x * a[4] - y * a[3]) > 0.5 * (a[3] * a[3] + a[4] * a[4]) or x * a[3] + y * a[4] < 0 {
+                x := a[3]
+                y := a[4]
+            }
+            append(self.letters, [chars, a[1], a[2], x, y, a[5], a[6], a[7]])
+        }
+        return none
+    }
+
+    # --- texts ---
+
+    proc set_font(name, size, res) {
+        alloc list := self.file.at(res, "Font")
+        alloc d := type_of(list) == 6 and has_key(list, name) ? list[name] : none
+        return self.use_font(d, self.file.get(d), size)
+    }
+    proc use_font(ref, d, size) {
+        alloc g := self.g
+        g.size := size + 0.0
+        if type_of(d) != 6 { d := {Subtype: "Type1", BaseFont: "Helvetica"} }
+        if type_of(ref) == 6 and ref is objects.Ref { g.font := self.store.font(f"{ref.num}", d) } else {
+            # One that stands in the page itself; every page has its own.
+            alloc list := self.store.loose
+            for [other, f] in list {
+                if other == d {
+                    g.font := f
+                    return none
+                }
+            }
+            g.font := self.store.font("", d)
+            append(list, [d, g.font])
+        }
+        return none
+    }
+
+    proc next_line(x, y) {
+        alloc m := self.tl
+        self.tl := [m[0], m[1], m[2], m[3], x * m[0] + y * m[2] + m[4], x * m[1] + y * m[3] + m[5]]
+        self.tm := self.tl
+        return none
+    }
+    proc along(x, y) {
+        alloc m := self.tm
+        self.tm := [m[0], m[1], m[2], m[3], x * m[0] + y * m[2] + m[4], x * m[1] + y * m[3] + m[5]]
+        return none
+    }
+
+    proc text(t, res) {
+        alloc g := self.g
+        alloc font := g.font
+        if font == none or type_of(t) != 6 or t is not objects.Text { return none }
+        alloc size := g.size
+        alloc wide := g.wide
+        alloc seen := self.seen()
+        alloc mode := g.mode
+        alloc tm := self.tm
+        # From the letter, 1 being the size of the text, to pixels, but for the place.
+        alloc a := size * wide * tm[0]
+        alloc b := size * wide * tm[1]
+        alloc c := size * tm[2]
+        alloc d := size * tm[3]
+        alloc m := g.m
+        alloc ga := a * m[0] + b * m[2]
+        alloc gb := a * m[1] + b * m[3]
+        alloc gc := c * m[0] + d * m[2]
+        alloc gd := c * m[1] + d * m[3]
+        alloc key := f"{ga} {gb} {gc} {gd}"
+        alloc e := tm[4]
+        alloc f := tm[5]
+        for l in font.letters(t.b) {
+            alloc ox := 0.0
+            alloc oy := g.rise
+            if font.vertical {
+                ox := 0.0 - l.vx * size * wide
+                oy := oy - l.vy * size
+            }
+            alloc tx := ox * tm[0] + oy * tm[2] + e
+            alloc ty := ox * tm[1] + oy * tm[3] + f
+            alloc px := tx * m[0] + ty * m[2] + m[4]
+            alloc py := tx * m[1] + ty * m[3] + m[5]
+            if l.glyph != none and seen {
+                if font.drawn {
+                    if mode != 3 { self.drawn_letter(font, l, [ga, gb, gc, gd, px, py], key, res) }
+                } else { self.letter(font, l, ga, gb, gc, gd, px, py, key, mode) }
+            }
+            if self.collect and self.hidden == 0 {
+                if font.vertical {
+                    # Where the column is, and not where the outline begins.
+                    alloc qx := g.rise * tm[2] + e
+                    alloc qy := g.rise * tm[3] + f
+                    px := qx * m[0] + qy * m[2] + m[4]
+                    py := qx * m[1] + qy * m[3] + m[5]
+                }
+                self.collected(font, l, ga, gb, gc, gd, px, py)
+            }
+            alloc room := g.chars + (l.blank ? g.words : 0.0)
+            if font.vertical {
+                alloc by := l.down * size + room
+                e := e + by * tm[2]
+                f := f + by * tm[3]
+            } else {
+                alloc by := (l.wide * size + room) * wide
+                e := e + by * tm[0]
+                f := f + by * tm[1]
+            }
+        }
+        self.tm := [tm[0], tm[1], tm[2], tm[3], e, f]
+        return none
+    }
+
+    proc letter(font, l, a, b, c, d, px, py, key, mode) {
+        alloc g := self.g
+        alloc box := g.look.box
+        alloc path := font.path(l.glyph)
+        if path == none or length(path) == 0 { return none }
+        if mode in [0, 2, 4, 6] {
+            alloc size := abs(a) + abs(b) + abs(c) + abs(d)
+            if size > 160 or abs(px) > 1.0e6 or abs(py) > 1.0e6 {
+                self.paint(raster.letter(path, [a, b, c, d, px, py], box), g.fill, g.fa)
+            } else {
+                # Small letters are kept, for a few places within a pixel.
+                alloc qx := floor(px * QUARTERS + 0.5)
+                alloc qy := floor(py * QUARTERS + 0.5)
+                alloc ix := floor(qx / QUARTERS)
+                alloc iy := floor(qy / QUARTERS)
+                if ix > box[0] - 400 and ix < box[2] + 400 and iy > box[1] - 400 and iy < box[3] + 400 {
+                    alloc kept := font.kept(key)
+                    alloc name := (l.code * QUARTERS + qx - ix * QUARTERS) * QUARTERS + qy - iy * QUARTERS
+                    alloc s := none
+                    if has_key(kept, name) { s := kept[name] } else {
+                        s := raster.letter(path, [a, b, c, d, (qx - ix * QUARTERS) / QUARTERS, (qy - iy * QUARTERS) / QUARTERS], [-400, -400, 400, 400])
+                        kept[name] := s
+                    }
+                    if s != none { self.paint([s[0] + ix, s[1] + iy, s[2] + ix, s[3] + iy, s[4], s[5]], g.fill, g.fa) }
+                }
+            }
+        }
+        if mode in [1, 2, 5, 6] {
+            alloc o := raster.outline(path, [a, b, c, d, px, py])
+            self.stroke(o, [true for x in o], false)
+        }
+        if mode >= 4 {
+            if self.cut == none { self.cut := [] }
+            for p in raster.outline(path, [a, b, c, d, px, py]) { append(self.cut, p) }
+        }
+        return none
+    }
+    proc cut_by_letters() {
+        alloc cut := self.cut
+        self.cut := none
+        if cut == none or self.sheet == none { return none }
+        alloc box := self.g.clip.box
+        alloc c := raster.cover(cut, false, box)
+        if c == none { self.clip_to([box[0], box[1], box[0], box[1]], none) } else { self.clip_to([c[0], c[1], c[2], c[3]], c) }
+        return none
+    }
+
+    # A letter that is a drawing of its own.
+    proc drawn_letter(font, l, m, key, res) {
+        if self.depth > DEPTH { return none }
+        alloc file := self.file
+        alloc b := file.data(l.glyph)
+        alloc own := file.at(font.d, "Resources")
+        if type_of(own) == 6 { res := own }
+        m := times(font.matrix, m)
+        alloc r := _drawn_box(b)
+        alloc g := self.g
+        if r != none {
+            # One colour: it can be kept like other letters.
+            alloc at := around(r, m, [-100000, -100000, 100000, 100000])
+            if at[2] - at[0] <= 300 and at[3] - at[1] <= 300 and not _empty(at) {
+                alloc qx := floor(m[4] * QUARTERS + 0.5)
+                alloc qy := floor(m[5] * QUARTERS + 0.5)
+                alloc ix := floor(qx / QUARTERS)
+                alloc iy := floor(qy / QUARTERS)
+                alloc kept := font.kept(key)
+                alloc name := (l.code * QUARTERS + qx - ix * QUARTERS) * QUARTERS + qy - iy * QUARTERS
+                alloc s := none
+                if has_key(kept, name) { s := kept[name] } else {
+                    alloc to := [m[0], m[1], m[2], m[3], (qx - ix * QUARTERS) / QUARTERS, (qy - iy * QUARTERS) / QUARTERS]
+                    alloc box := around(r, to, [-1000, -1000, 1000, 1000])
+                    box := [box[0] - 1, box[1] - 1, box[2] + 1, box[3] + 1]
+                    alloc sheet := sheets.Sheet(box, false)
+                    alloc p := Painter(self.store, sheet, to, box)
+                    p.depth := self.depth + 1
+                    p.fixed := true
+                    p.run_of(l.glyph, b, res)
+                    s := sheet.mask(false, 0, none)
+                    kept[name] := s
+                }
+                self.paint([s[0] + ix, s[1] + iy, s[2] + ix, s[3] + iy, s[4], s[5]], g.fill, g.fa)
+                return none
+            }
+        }
+        alloc keep := g
+        alloc fixed := self.fixed
+        alloc path := [self.tm, self.tl, self.cut]
+        self.g := {**keep}
+        self.g.m := m
+        self.g.line := g.fill
+        self.g.width := 1.0
+        self.g.mode := 0
+        try { self.run_of(l.glyph, b, res) } finally {
+            self.g := keep
+            self.fixed := fixed
+            self.tm := path[0]
+            self.tl := path[1]
+            self.cut := path[2]
+        }
+        return none
+    }
+
+    # [characters, x, y, how far it goes (x, y), how high it is (x, y)], all in
+    # pixels; x and y are where the letter stands, or the middle of the top of
+    # one that is written downwards.
+    proc collected(font, l, a, b, c, d, px, py) {
+        if length(l.chars) == 0 or length(self.letters) > 2_000_000 { return none }
+        if font.vertical { append(self.letters, [l.chars, px, py, c * l.down, d * l.down, c, d, true]) } else {
+            append(self.letters, [l.chars, px, py, a * l.wide, b * l.wide, c, d, false])
+        }
+        return none
+    }
+}
+
+# Store.look raises this to give up. An error is a text, so that is all there
+# is to know it by.
+alloc STOP := "the page was called off"
+proc is_stop(e) { return str_find(e, STOP) >= 0 }
+
+proc _pixels(x) { return x < 1 ? 1 : x > 2000 ? 2000 : ceil(x - 0.01) }
+
+# Bars that are thinner than a few pixels, as in tables, at whole ones.
+proc _not_too_thin(parts) {
+    alloc out := []
+    for p in parts {
+        alloc r := length(p) in [8, 10] ? raster.box_of([p]) : none
+        if r == none {
+            append(out, p)
+            continue
+        }
+        alloc w := r[2] - r[0]
+        alloc h := r[3] - r[1]
+        if (w >= 3 or w == 0 and h == 0) and h >= 3 or w > 1.0e8 or h > 1.0e8 or abs(r[0]) > 1.0e8 or abs(r[1]) > 1.0e8 {
+            append(out, p)
+            continue
+        }
+        if w < 3 {
+            r[0] := floor(r[0] + 0.5) + 0.0
+            r[2] := r[0] + (w < 1.5 ? 1 : floor(w + 0.5))
+        }
+        if h < 3 {
+            r[1] := floor(r[1] + 0.5) + 0.0
+            r[3] := r[1] + (h < 1.5 ? 1 : floor(h + 0.5))
+        }
+        alloc q := [r[0], r[1], r[2], r[1], r[2], r[3], r[0], r[3]]
+        # The same way round as it was, for holes.
+        alloc turn := (p[2] - p[0]) * (p[5] - p[3]) - (p[3] - p[1]) * (p[4] - p[2])
+        if turn < 0 { q := [r[0], r[1], r[0], r[3], r[2], r[3], r[2], r[1]] }
+        append(out, q)
+    }
+    return out
+}
+
+# The box of a drawn letter that has only one colour, as its first operator
+# `d1` says it; none for the others.
+proc _drawn_box(b) {
+    alloc s := objects.over(b, 0, length(b) < 400 ? length(b) : 400)
+    alloc a := []
+    loop length(a) <= 6 {
+        alloc v := objects.next(s)
+        if v == objects.WORD {
+            if s.word != "d1" or length(a) != 6 { return none }
+            alloc r := [functions.clamp(x, -1.0e6, 1.0e6) for x in a[2:]]
+            if r[0] >= r[2] or r[1] >= r[3] { return none }
+            return r
+        }
+        if not _is_number(v) { return none }
+        append(a, v)
+    }
+    return none
+}
+
+alloc _EI := string_bytes("EI")
+
+# Where the bytes of a picture in the middle of a page end.
+proc _inline_end(file, d, b, p, n, res) {
+    alloc filters := file.names_of(d)
+    if length(filters) == 0 {
+        try {
+            alloc w := file.either(d, "Width", "W")
+            alloc h := file.either(d, "Height", "H")
+            alloc bits := file.either(d, "BitsPerComponent", "BPC") ?? 8
+            alloc parts := 1
+            if file.either(d, "ImageMask", "IM") == true { bits := 1 } else { parts := colors.of(file, file.either(d, "ColorSpace", "CS"), res).n }
+            alloc end := p + (w * bits * parts + 7) // 8 * h
+            alloc q := end
+            loop q < n and q < end + 8 and objects.KIND[b[q]] == 1 { q += 1 }
+            if q + 1 < n and b[q] == 69 and b[q + 1] == 73 { return end }
+        } except e { }
+    }
+    alloc i := p
+    if length(filters) > 0 and filters[0] in ["A85", "ASCII85Decode", "AHx", "ASCIIHexDecode"] {
+        # Letters, among which there may be an E and an I. These end with a sign.
+        alloc last := filters[0][1] == "H" or filters[0] == "ASCIIHexDecode" ? 62 : 126
+        loop i < n and b[i] != last { i += 1 }
+        i += last == 126 ? 2 : 1
+    }
+    loop i + 1 < n {
+        if b[i] == 69 and b[i + 1] == 73 and (i == p or objects.KIND[b[i - 1]] == 1 or length(filters) > 0) and (i + 2 >= n or objects.KIND[b[i + 2]] != 0) {
+            # What follows has to look like the words of a page.
+            alloc fine := true
+            alloc k := i + 2
+            loop k < n and k < i + 14 {
+                if b[k] > 126 or b[k] < 32 and objects.KIND[b[k]] != 1 { fine := false }
+                k += 1
+            }
+            if fine { return i > p and objects.KIND[b[i - 1]] == 1 ? i - 1 : i }
+        }
+        i += 1
+    }
+    return n
+}
