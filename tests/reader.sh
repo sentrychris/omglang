@@ -29,6 +29,7 @@
 #             somebody with a Braille display, which does not exist
 #             (tests/braille/things.omg); the first two without a voice, and
 #             everything is done with the keys of the display
+#   braille-view   the picture of a display on the screen
 #
 # The voice itself is tried once (speaking.omg): the sound server ends while
 # it speaks, and there is another one later.
@@ -82,7 +83,8 @@ rd_run() {
     fi
     printf '#!/bin/sh\ncd "%s"; exec env -i PATH="$PATH" TERM=xterm PS1="\\$ " HISTFILE=/dev/null PROMPT_COMMAND="echo yes > ready" bash --norc --noprofile\n' "$at" > "$at/sh"
     printf '#!/bin/sh\necho "contrast = true" >> "%s/home/.config/omg/desktop.toml"\n' "$at" > "$at/more"
-    chmod +x "$at/sh" "$at/more"
+    printf '#!/bin/sh\necho "braille_view = true" >> "%s/home/.config/omg/desktop.toml"\n' "$at" > "$at/view"
+    chmod +x "$at/sh" "$at/more" "$at/view"
     sed -e "s|DIR|$at|g" -e "s|BIN|$RD/bin|g" -e "s|PAGE|$REPO_ROOT/tests/reader/page.html|" \
         -e "s|TODAY|$(date -u '+%A, %-d %B %Y')|" -e "s|LASTMONTH|$(date -u -d "$(date -u +%Y-%m-15) -1 month" '+%B %Y')|" "tests/reader/$1.script" > "$at/script"
     local usb=()
@@ -152,6 +154,7 @@ else
         rd_build omg-reader tools/desktop/reader/reader.omg &
         rd_build omg-shell tools/desktop/shell/shell.omg &
         rd_build notify-send tools/desktop/notify-send.omg &
+        rd_build omg-braille-view tools/desktop/reader/viewer.omg &
         wait
         rd_build gallery tools/ui/gallery/gallery.omg &
         rd_build settings tools/apps/settings/settings.omg &
@@ -196,6 +199,7 @@ else
     reader=false rd_run braille "$RD/bin/edit" "$RD/braille/letter" &
     reader=false language=de rd_run braille-web "$RD/bin/browser" "$REPO_ROOT/tests/reader/page.html" &
     rd_run braille-term "$RD/bin/term" &
+    reader=false rd_run braille-view "$RD/bin/edit" "$RD/braille-view/letter" &
     wait
     rd_check toolkit "every control says what it is, and what happens to it"
     rd_check shell "the launcher, the bar and messages; the reader's own keys"
@@ -220,6 +224,7 @@ else
     assert_eq "... and what was written is in the file" "all is well. Or 12? little " "$(sed -n 3p "$RD/braille/letter")"
     rd_check braille-web "a page on a display with two rows, in German"
     rd_check braille-term "a terminal with voice and display"
+    rd_check braille-view "the picture of a display on the screen, and clicks on it"
     rd_check spy "programs that say nonsense are only named"
     [ -z "${READER_KEEP:-}" ] || cp "$RD/spy/spied" tests/reader/spied.expected
     assert_eq "only the reader is told what the user does" "$(cat tests/reader/spied.expected)" "$(cat "$RD/spy/spied" 2>&1)"
