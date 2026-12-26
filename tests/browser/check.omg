@@ -23,6 +23,8 @@
 #   check.omg dom FILE             the tree the HTML parser builds
 #   check.omg trees FILE           does the parser build the trees in FILE?
 #   check.omg values FILE          do the values in FILE come to what they should?
+#   check.omg charsets FILE        are other encodings read, written and noticed
+#                                  as in FILE?
 #   check.omg written FILE         are lists numbered as in FILE, and counters
 #                                  and quotation marks written as there?
 #   check.omg alike A B W H MOST   which parts of W x H pixels of two pictures
@@ -52,6 +54,7 @@ import "../../tools/browser/tls.omg" as tls
 import "../../tools/browser/url.omg" as url
 import "../../tools/browser/html.omg" as html
 import "../../tools/browser/tree.omg" as tree
+import "../../tools/browser/charsets.omg" as charsets
 import "../../tools/browser/css.omg" as css
 import "../../tools/browser/states.omg" as states
 import "../../tools/browser/layout.omg" as lay
@@ -68,6 +71,7 @@ import "../../tools/lib/keep.omg" as keep
 import "../../tools/browser/site.omg" as site
 import "../../tools/browser/csp.omg" as csp
 import "std/json" as json
+import "std/bytes" as std_bytes
 import "../../tools/draw/font.omg" as font
 
 alloc HEX := "0123456789abcdef"
@@ -924,6 +928,102 @@ proc values(lines) {
     return 0
 }
 
+alloc PAIRS := ["GBK", "gb18030", "Big5", "EUC-JP", "ISO-2022-JP", "Shift_JIS", "EUC-KR"]
+
+# Every byte, or pair of bytes, and in GB 18030 also four: what charsets.js
+# calls every().
+proc every_code(name) {
+    alloc pairs := name in PAIRS
+    alloc out := to_bytes([])
+    for a in 0x80..0x100 {
+        append(out, a)
+        append(out, 10)
+        for b in pairs ? 0x30..0x100 : 0..0 {
+            if a == 0x88 and b in [0x62, 0x64, 0xA3, 0xA5] {
+                continue             # the four pairs in Big5, see charsets.js
+            }
+            append(out, a)
+            append(out, b)
+            append(out, 10)
+        }
+        for b in name == "EUC-JP" ? 0xA1..0x100 : 0..0 {
+            append(out, 0x8F)
+            append(out, a)
+            append(out, b)
+            append(out, 10)
+        }
+    }
+    for i in name == "gb18030" ? 0..40000 : 0..0 {
+        append(out, 0x81 + i // 12600)
+        append(out, 0x30 + i // 1260 % 10)
+        append(out, 0x81 + i // 10 % 126)
+        append(out, 0x30 + i % 10)
+    }
+    return out
+}
+
+# Lines that charsets.js has written.
+proc coded_texts(lines) {
+    alloc count := 0
+    alloc wrong := 0
+    alloc all_wide := utf8.encode([c for c in 0x80..0x10000 if c < 0xD800 or c > 0xDFFF])
+    alloc all_low := utf8.encode([c for c in 0x80..0xFC00 if c < 0x2600 or c >= 0xF700])
+    alloc link := proc(name, text) { return url.resolve_in("http://a.test/", "?" + text, name)[15:] }
+    for line in lines {
+        alloc f := u.split(line, " ")
+        if not (f[0] in ["read", "every", "write", "page"]) {
+            continue
+        }
+        count += 1
+        alloc name := f[1]
+        alloc got := ""
+        alloc want := ""
+        if f[0] == "read" {
+            alloc b := std_bytes.from_hex(f[2])
+            want := f"{f[3]} {f[4]}"
+            alloc strict := charsets.begin(name, true)
+            charsets.feed(strict, b, true)
+            alloc said := charsets.decoded(name, b)
+            got := f"{length(said) == 0 ? "-" : std_bytes.to_hex(said)} {strict.bad ? "wrong" : "right"}"
+            # the same a byte at a time
+            alloc d := charsets.begin(name, false)
+            alloc slow := to_bytes([])
+            for i in 0..length(b) {
+                slow := slow + charsets.feed(d, b[i:i + 1], false)
+            }
+            slow := slow + charsets.feed(d, b[:0], true)
+            if slow != said {
+                got += f", in pieces {std_bytes.to_hex(slow)}"
+            }
+        } elif f[0] == "every" {
+            want := f[2]
+            got := std_bytes.to_hex(sha.sha256(charsets.decoded(name, every_code(name))))
+        } elif f[0] == "write" and f[2] == "*" {
+            want := f[3]
+            got := std_bytes.to_hex(sha.sha256(string_bytes(link(name, name in PAIRS ? all_wide : all_low))))
+        } elif f[0] == "write" {
+            want := f[3]
+            got := link(name, bytes_to_string(std_bytes.from_hex(f[2])))
+        } else {
+            alloc parts := u.split(line[6 + length(name):], "~")
+            alloc text := ""
+            for i in 0..length(parts) {
+                text += i % 2 == 0 ? parts[i] : bytes_to_string(bytes_repeat(32, int(parts[i])))
+            }
+            want := name
+            got := charsets.of_page(string_bytes(text), "")[0]
+        }
+        if got != want {
+            wrong += 1
+            if wrong <= 20 {
+                emit f"{line[:300]}: {want[:200]}, here {got[:200]}"
+            }
+        }
+    }
+    emit f"{count} texts, {wrong} wrong"
+    return wrong == 0 ? 0 : 1
+}
+
 # Which rules win, as Chromium has it, in blocks of four lines: "# name",
 # a style sheet, what is in the <body>, and "= " with the `order` of each
 # element there (sheets.js writes that line).
@@ -1216,6 +1316,9 @@ proc main() {
     }
     if what == "values" {
         return values(u.split(bytes_to_string(bytes), "\n"))
+    }
+    if what == "charsets" {
+        return coded_texts(u.split(bytes_to_string(bytes), "\n"))
     }
     if what == "sheets" {
         return sheets(u.split(bytes_to_string(bytes), "\n"))
