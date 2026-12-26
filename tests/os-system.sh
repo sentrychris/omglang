@@ -228,6 +228,7 @@ assert_eq "it says what it is" "OMG-OS" "$(oss_file check/uname.out)"
 assert_eq "each program runs as who it should" \
     "ada:edit ada:omg-desktop ada:omg-shell ada:settings root:init root:omg-login sound:soundd" \
     "$(oss_file check/running | grep -v 'sys/\| ps$\| sh$\| as$\| sleep$' | sed 's/  */:/' | LC_ALL=C sort -u | tr '\n' ' ' | sed 's/ $//')"
+assert_contains "how loud the sound was is known when it starts again" '"left":65536,"right":65536,"muted":false' "$(oss_file var/lib/sound/cards.json)"
 assert_eq "what somebody may not do" "$(cat tests/os-system/ada.expected)" "$(oss_file check/ada.out)"
 assert_eq "nobody can call it, until somebody may" "  1  in allow ping from network
   2  in refuse

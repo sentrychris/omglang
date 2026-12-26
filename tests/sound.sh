@@ -210,6 +210,167 @@ fi
 kill $p_low 2>/dev/null
 wait $p_low 2>/dev/null
 
+section "Sound: cards that come and go"
+
+# Pretended ones: a directory with /proc/asound/cards in it as OMG OS has it, and a file in
+# the place of each /dev/dsp, where everything is that was played on it.
+CARDS="$WORK/cards"
+
+# card_in NUMBER DRIVER NAME, card_out NUMBER: plug one in, or pull it out
+card_in() {
+    rm -f "$CARDS/dev/dsp${1#0}"
+    if [ "$3" = "Broken" ]; then ln -s /dev/full "$CARDS/dev/dsp${1#0}"; else : > "$CARDS/dev/dsp${1#0}"; fi
+    { grep -v "^ $1 \[" "$CARDS/list" | grep -v "^ *$1 Hz"
+      printf ' %s [%-15s]: %s - %s\n                      %s Hz, 16 bits, 2 channels\n' "$1" "${2%%-*}" "$2" "$3" "$1"; } > "$CARDS/list.new"
+    mv "$CARDS/list.new" "$CARDS/list"
+    cp "$CARDS/list" "$CARDS/proc/asound/new" && mv "$CARDS/proc/asound/new" "$CARDS/proc/asound/cards"
+}
+card_out() {
+    grep -v "^ $1 \[" "$CARDS/list" | grep -v "^ *$1 Hz" > "$CARDS/list.new"
+    mv "$CARDS/list.new" "$CARDS/list"
+    cp "$CARDS/list" "$CARDS/proc/asound/new" && mv "$CARDS/proc/asound/new" "$CARDS/proc/asound/cards"
+}
+# the cards as the server has them, once it plays on this one; it looks once a second
+cards_when() {
+    local i now=""
+    for ((i = 0; i < 100; i++)); do
+        now=$(at cards "$WORK/volume" cards 2>&1)
+        case "$now" in *"* $1"*) break ;; esac
+        sleep 0.05
+    done
+    printf '%s\n' "$now"
+}
+start_cards() { start_sound cards --out "cards:$CARDS" --state "$CARDS/state" "$@"; }
+
+mkdir -p "$CARDS/dev" "$CARDS/proc/asound"
+: > "$CARDS/list"
+card_out 0
+start_cards --volume 80
+assert_eq "without a card there is a server, too" "No sound card" "$(at cards "$WORK/volume" cards)"
+assert_eq "and what is played is heard by nobody" "low: 4800 written, 4800 heard" "$(at cards "$WORK/pattern" play low 4800)"
+assert_eq "its volume cannot be set" "volume: there is no such program" "$(at cards "$WORK/volume" 50 2>&1)"
+card_in 0 HDA-Intel "HD Audio"
+assert_eq "one that comes plays" $'* built-in-hd-audio\t80 %\tBuilt-in sound' "$(cards_when built-in)"
+at cards "$WORK/volume" 100
+
+start_at cards moves.txt "$WORK/pattern" play low 240000
+p_low=$!
+sleep 0.3
+card_in 1 USB-Audio "Test Headset"
+assert_eq "one that is plugged in plays, and no louder than at half" \
+    $'  built-in-hd-audio\t100 %\tBuilt-in sound\n* test-headset\t50 %\tTest Headset' "$(cards_when test-headset)"
+at cards "$WORK/volume" 100
+cp "$CARDS/dev/dsp" "$WORK/moves.1"
+sleep 0.3
+card_out 1
+assert_eq "when it is pulled out, the built-in one goes on" $'* built-in-hd-audio\t100 %\tBuilt-in sound' "$(cards_when built-in)"
+cp "$CARDS/dev/dsp1" "$WORK/moves.2"
+card_in 1 USB-Audio "Broken"
+sleep 1.2
+assert_contains "one that takes nothing is left again" "* built-in-hd-audio" "$(cards_when built-in)"
+card_out 1
+wait $p_low
+assert_eq "the program does not notice any of that" "low: 240000 written, 240000 heard" "$(cat "$WORK/moves.txt")"
+[ -s "$WORK/moves.1" ] && [ -s "$WORK/moves.2" ] && pass "both have played" || fail "both have played" "$(ls -l "$WORK"/moves.*)"
+
+at cards "$WORK/volume" mute
+card_in 1 USB-Audio "Another Headset"
+assert_eq "who has muted the sound does not hear it because of a new card" \
+    $'  built-in-hd-audio\tmuted\tBuilt-in sound\n* another-headset\tmuted\tAnother Headset' "$(cards_when another)"
+card_in 2 USB-Audio "Test Headset"
+sleep 1.2
+assert_eq "one that was here before has the volume that it had, but comes after the newer one" \
+    $'  built-in-hd-audio\tmuted\tBuilt-in sound\n* another-headset\tmuted\tAnother Headset\n  test-headset\t100 %\tTest Headset' "$(cards_when another)"
+at cards "$WORK/volume" card "Test Headset"
+assert_eq "until somebody chooses it" "* test-headset" "$(cards_when test-headset | grep '^\*' | cut -f1)"
+assert_eq "a card that is not there" "volume: no card is called Nothing" "$(at cards "$WORK/volume" card Nothing 2>&1)"
+at cards "$WORK/volume" 35
+if command -v pactl >/dev/null 2>&1; then
+    assert_eq "PulseAudio's pactl sees the cards, and chooses one" "built-in-hd-audio another-headset test-headset, another-headset" \
+        "$(at cards pactl list short sinks 2>&1 | cut -f2 | paste -sd ' '), $(at cards pactl set-default-sink another-headset 2>&1; at cards pactl get-default-sink 2>&1)"
+    at cards pactl set-default-sink test-headset
+fi
+stop_sound $server
+assert_contains "the server had nothing to complain about but the broken one" "soundd: playing on Test Headset" "$(cat "$WORK/cards.log")"
+
+start_cards
+assert_eq "all of this is still so when it starts again" \
+    $'  built-in-hd-audio\tmuted\tBuilt-in sound\n  another-headset\tmuted\tAnother Headset\n* test-headset\t35 %\tTest Headset' \
+    "$(cards_when test-headset)"
+card_out 1
+
+# From one to the other and back while something plays: each sample is on one of them.
+at cards "$WORK/volume" 100
+at cards "$WORK/volume" card built-in-hd-audio
+at cards "$WORK/volume" unmute
+at cards "$WORK/pattern" play low 2400 > /dev/null          # the volume gets there by and by
+at cards "$WORK/volume" card test-headset
+at cards "$WORK/volume" card built-in-hd-audio
+start_at cards moves.txt "$WORK/pattern" play low 72000
+p_low=$!
+sleep 0.3
+at cards "$WORK/volume" card test-headset
+cp "$CARDS/dev/dsp" "$WORK/moves.1"
+sleep 0.4
+at cards "$WORK/volume" card built-in-hd-audio
+cp "$CARDS/dev/dsp2" "$WORK/moves.2"
+wait $p_low
+at cards "$WORK/volume" card test-headset
+{ head -c 44 /dev/zero; cat "$WORK/moves.1" "$WORK/moves.2" "$CARDS/dev/dsp"; } > "$WORK/moves.wav"
+assert_eq "no sample is lost when a person chooses another card" "low: 72000 written, 72000 heard, low 72000, high 0" \
+    "$(cat "$WORK/moves.txt"), $("$WORK/pattern" find "$WORK/moves.wav" 2>&1)"
+at cards "$WORK/volume" mute
+card_out 2
+assert_contains "a muted sound stays muted when its card is gone" $'* built-in-hd-audio\tmuted' "$(cards_when built-in)"
+stop_sound $server
+echo '{"cards": [{"key": 7}]}' > "$CARDS/state"
+start_cards
+assert_contains "a file that makes no sense is no reason to be silent" $'* built-in-hd-audio\t100 %' "$(cards_when built-in)"
+assert_contains "and it says so" "soundd: $CARDS/state makes no sense, so the volumes are new" "$(cat "$WORK/cards.log")"
+stop_sound $server
+
+rm "$CARDS/state"
+card_out 0
+start_cards
+played() { grep 'playing on\|no sound card' "$WORK/cards.log" | sed 's/^soundd: //' | tail -n "$1" | paste -sd ,; }
+card_in 0 USB-Audio "Twin"
+assert_eq "what somebody may have on their ears is not loud, also when it is the first card of all" \
+    $'* twin\t50 %\tTwin' "$(cards_when twin)"
+card_in 1 USB-Audio "Twin"
+cards_when twin-2 > /dev/null
+card_in 2 HDA-Intel "HD Audio"
+cards_when built-in > /dev/null
+at cards "$WORK/volume" 100
+at cards "$WORK/volume" card twin-2
+at cards "$WORK/volume" 30
+card_out 0
+sleep 1.2
+assert_eq "when one of two of the same kind is pulled out, the other one plays on" \
+    $'* twin-2\t30 %\tTwin (2)\n  built-in-hd-audio\t100 %\tBuilt-in sound; playing on Built-in sound,playing on Twin (2)' \
+    "$(at cards "$WORK/volume" cards); $(played 2)"
+: > "$CARDS/dev/dsp3"
+sed 's/^ 1 \[/ 3 [/' "$CARDS/list" > "$CARDS/list.new" && mv "$CARDS/list.new" "$CARDS/list"
+cp "$CARDS/list" "$CARDS/proc/asound/new" && mv "$CARDS/proc/asound/new" "$CARDS/proc/asound/cards"
+sleep 1.2
+assert_eq "a loose plug does not send the sound to the loudspeakers" \
+    $'  built-in-hd-audio\t100 %\tBuilt-in sound\n* twin-2\t30 %\tTwin (2); playing on Twin (2),playing on Twin (2)' \
+    "$(at cards "$WORK/volume" cards); $(played 2)"
+at cards "$WORK/volume" mute
+card_out 3
+: > "$CARDS/proc/asound/cards"
+sleep 1.2
+card_in 2 HDA-Intel "HD Audio"
+assert_eq "a muted sound stays muted, also when there was no card for a while" \
+    $'* built-in-hd-audio\tmuted\tBuilt-in sound; there is no sound card,playing on Built-in sound' "$(cards_when built-in); $(played 2)"
+at cards "$WORK/volume" unmute
+card_in 3 USB-Audio "Twin"
+cards_when twin-2 > /dev/null
+stop_sound $server
+card_out 3
+start_cards
+assert_eq "also when it was pulled out while the server did not run" $'* built-in-hd-audio\tmuted\tBuilt-in sound' "$(cards_when built-in)"
+stop_sound $server
+
 section "Sound: the command"
 
 assert_eq "only the owner may open the socket" "srw-------" "$(ls -l "$WORK/built.sock" | cut -c1-10)"

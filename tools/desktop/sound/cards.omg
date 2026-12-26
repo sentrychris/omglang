@@ -1,0 +1,315 @@
+;;;omg
+
+# tools/desktop/sound/cards.omg: which sound cards there are, which one
+# plays, and how loud each of them is.
+#
+# A headset on USB is a card that comes and goes. One card plays at a
+# time, and everybody expects something else of it:
+#
+#   - A card that nobody has seen before plays as soon as it is there:
+#     somebody has just plugged it in.
+#   - After that it is a matter of taste. The card that a person chose
+#     last comes before all others, whenever it is there.
+#   - When the one that plays is pulled out, the next best goes on.
+#   - Each card has its own volume, which is kept.
+#   - Whoever has muted the sound does not want to hear it because of a
+#     plug. So a card that is new begins muted when the one before it was,
+#     and so does one that has to go on for a muted one. It also begins
+#     no louder than at half, since nobody knows yet how loud that is.
+#     (Except for what is built in.)
+#
+# No sound in here and no programs, only what soundd.omg asks. On an output
+# that is no card, such as a file, there is one that never changes (`only`).
+
+import "std/str" as str
+import "std/json" as json
+import "wire.omg" as w
+
+alloc LIST := "/proc/asound/cards"
+alloc HALF := w.FULL // 2
+alloc MOST_KNOWN := 40
+alloc LONGEST := 100           # bytes of a name
+
+# Where sound goes while there is no card.
+alloc NOBODY := {id: w.NONE - 1, name: "none", title: "No sound card", key: "", twin: 1, volume: [w.FULL, w.FULL], muted: false, rank: 0, number: -1, tried: 0, lost: false}
+
+# `known` are all that were ever here, `now` is the one that plays, and
+# `last` the last that did. The one with the highest `rank` is the best.
+# Of several of the same kind (`key`) each is a `twin`: 1, 2 and so on.
+alloc st := {root: "", known: [], now: NOBODY, last: none, top: 0, file: "", unsaved: 0, start: [w.FULL, w.FULL]}
+
+proc card(key, twin, title, name) {
+    alloc c := {id: length(st.known), name: name, title: title, key: key, twin: twin, volume: st.start, muted: false, rank: 0,
+        number: -1,            # of /dev/dsp1; -1 while it is not there
+        tried: 0,              # when it could not be opened, or did not play any more
+        lost: false}           # it was pulled out while it played, or takes no sound
+    append(st.known, c)
+    return c
+}
+
+# The one output of a server that does not play on cards.
+proc only(name, title) {
+    alloc c := card("", 1, title, name)
+    c.number := 0
+    st.now := c
+    return c
+}
+
+proc device(c) { return f"{st.root}/dev/dsp" + (c.number == 0 ? "" : f"{c.number}") }
+proc status(c) { return f"{st.root}/proc/asound/card{c.number}/pcm0p/sub0/status" }
+
+# Those that are there, in the order of their numbers.
+proc present() {
+    alloc out := []
+    for c in st.known {
+        if c.number < 0 { continue }
+        alloc at := 0
+        loop at < length(out) and out[at].number < c.number { at += 1 }
+        out := out[:at] + [c] + out[at:]
+    }
+    return out
+}
+
+# --- which there are
+
+# [number, driver, name] of each card that plays for programs. The lines are
+#
+#      1 [USB            ]: USB-Audio - Some Headset
+#                           48000 Hz, 16 bits, 2 channels
+proc list() {
+    alloc out := []
+    alloc text := ""
+    try { text := read_file(st.root + LIST) } except e { return out }
+    for line in str.split(text, "\n") {
+        alloc open := str_find(line, " [")
+        alloc end := str_find(line, "]: ")
+        if open < 1 or end < open { continue }
+        alloc about := line[end + 3:]
+        alloc dash := str_find(about, " - ")
+        if dash < 0 { continue }
+        try {
+            alloc n := int(str.trim(line[:open]))
+            if file_exists(f"{st.root}/dev/dsp" + (n == 0 ? "" : f"{n}")) {
+                append(out, [n, about[:dash], str.trim(about[dash + 3:])[:LONGEST]])
+            }
+        } except e { }
+    }
+    return out
+}
+
+# A name for commands: small letters, digits and dashes.
+proc slug(text) {
+    alloc out := ""
+    for b in string_bytes(text) {
+        if b >= 65 and b <= 90 { b += 32 }
+        if (b >= 97 and b <= 122) or (b >= 48 and b <= 57) {
+            out := out + chr(b)
+        } elif length(out) > 0 and out[length(out) - 1] != "-" {
+            out := out + "-"
+        }
+    }
+    out := str.ends_with(out, "-") ? out[:length(out) - 1] : out
+    return out == "" ? "card" : out
+}
+
+proc find(key, twin) {
+    for c in st.known {
+        if c.key == key and c.twin == twin { return c }
+    }
+    return none
+}
+
+proc named(name) {
+    for c in present() {
+        if c.name == name { return c }
+    }
+    return none
+}
+
+proc numbered(id) {
+    for c in present() {
+        if c.id == id { return c }
+    }
+    return none
+}
+
+# Look which cards are there. Returns [those that came, those that went]. One that was
+# pulled out and plugged in again since the last time is among both.
+proc look(now) {
+    alloc there := list()
+    alloc gone := []
+    # As long as the same kind has a number, it is the same card.
+    for c in present() {
+        alloc still := false
+        for about in there { still := still or (about[0] == c.number and kind(about) == c.key) }
+        if still { continue }
+        if c.id == st.now.id { c.lost := true }
+        c.number := -1
+        append(gone, c)
+    }
+    alloc came := []
+    for about in there {
+        if has_number(about[0]) { continue }
+        # Of several of the same kind it is the first that is not there.
+        alloc alike := length([other for other in there if kind(other) == kind(about)])
+        alloc twin := alike == 1 ? usual(kind(about)) : 1
+        alloc c := find(kind(about), twin)
+        loop c != none and c.number >= 0 {
+            twin += 1
+            c := find(kind(about), twin)
+        }
+        if c == none { c := first_time(about, twin, now) }
+        c.number := about[0]
+        c.tried := 0
+        append(came, c)
+    }
+    return [came, gone]
+}
+
+# Which one it is when there is only one of this kind: the one that played last, or that
+# somebody chose last.
+proc usual(key) {
+    if st.last != none and st.last.key == key { return st.last.twin }
+    alloc out := none
+    for c in st.known {
+        if c.key == key and (out == none or c.rank > out.rank) { out := c }
+    }
+    return out == none ? 1 : out.twin
+}
+
+proc kind(about) { return f"{about[1]} {about[2]}" }
+
+proc has_number(n) {
+    for c in present() {
+        if c.number == n { return true }
+    }
+    return false
+}
+
+# One that nobody has seen before.
+proc first_time(about, twin, now) {
+    alloc before := st.last == none ? best(now) : st.last
+    alloc built_in := about[1] == "HDA-Intel"
+    alloc title := built_in ? "Built-in sound" : about[2]
+    alloc c := card(kind(about), twin, twin == 1 ? title : f"{title} ({twin})", (built_in ? "built-in-" : "") + slug(about[2]))
+    loop named_twice(c) { c.name := c.name + "-2" }
+    if before != none {
+        c.volume := before.volume
+        c.muted := before.muted
+    }
+    if before != none or not built_in { c.volume := [v > HALF ? HALF : v for v in c.volume] }
+    prefer(c)
+    return c
+}
+
+proc named_twice(c) {
+    for other in st.known {
+        if other.id != c.id and other.name == c.name { return true }
+    }
+    return false
+}
+
+# --- which one plays
+
+alloc AGAIN := 2000            # ms until one that could not be opened is tried again
+
+proc prefer(c) {
+    st.top += 1
+    c.rank := st.top
+    return changed()
+}
+
+# The card that should play, or none.
+proc best(now) {
+    alloc out := none
+    for c in present() {
+        if c.tried > 0 and now >= c.tried and now - c.tried < AGAIN { continue }
+        if out == none or c.rank > out.rank { out := c }
+    }
+    return out
+}
+
+# It does not take any more sound.
+proc lost(c, now) {
+    c.tried := now
+    c.lost := true
+    return none
+}
+
+# From now on it is this one, or NOBODY. A sound that is muted stays muted
+# when its card is gone, also when there was none for a while.
+proc play_on(c) {
+    alloc before := st.now.id == NOBODY.id and st.last != none ? st.last : st.now
+    if before.id != c.id and before.muted and (before.lost or before.number < 0) and c.number >= 0 and not c.muted {
+        c.muted := true
+        changed()
+    }
+    c.lost := false
+    st.now := c
+    if c.number >= 0 and (st.last == none or st.last.id != c.id) {
+        st.last := c
+        changed()
+    }
+    return none
+}
+
+# --- what is kept
+
+proc changed() {
+    if st.unsaved == 0 { st.unsaved := time_ms() }
+    return none
+}
+
+# Read what was kept. Whatever is wrong with it, there is sound.
+proc remember(path) {
+    st.file := path
+    if not file_exists(path) { return none }
+    alloc kept := []
+    try {
+        for k in json.parse(read_file(path)).cards {
+            alloc v := {key: k.key, twin: int(k.twin), last: k.last == true, title: k.title, name: k.name, left: int(k.left), right: int(k.right), muted: k.muted == true, rank: int(k.rank)}
+            if type_of(v.key) != 4 or type_of(v.title) != 4 or type_of(v.name) != 4 or v.key == "" or v.twin < 1 { raise("no card") }
+            if v.left < 0 or v.right < 0 or v.left > 4 * w.FULL or v.right > 4 * w.FULL { raise("no volume") }
+            append(kept, v)
+        }
+    } except e { return f"{path} makes no sense, so the volumes are new" }
+    for v in kept[:MOST_KNOWN] {
+        if find(v.key, v.twin) != none { continue }
+        alloc c := card(v.key, v.twin, v.title, v.name)
+        c.volume := [v.left, v.right]
+        c.muted := v.muted
+        c.rank := v.rank
+        if v.last { st.last := c }
+        if v.rank > st.top { st.top := v.rank }
+    }
+    return none
+}
+
+# Write it, when something changed a while ago. Those that were chosen last come first, so
+# that the ones that are forgotten are those that nobody has used for long.
+proc keep(now, at_once) {
+    if st.unsaved == 0 or st.file == "" { return none }
+    if not at_once and now >= st.unsaved and now - st.unsaved < 1000 { return none }
+    st.unsaved := 0
+    alloc order := [c for c in st.known]
+    alloc i := 1
+    loop i < length(order) {
+        alloc j := i
+        loop j > 0 and order[j].rank > order[j - 1].rank {
+            alloc other := order[j]
+            order[j] := order[j - 1]
+            order[j - 1] := other
+            j -= 1
+        }
+        i += 1
+    }
+    alloc last := st.last == none ? -1 : st.last.id
+    alloc out := [{key: c.key, twin: c.twin, title: c.title, name: c.name, left: c.volume[0], right: c.volume[1], muted: c.muted, rank: c.rank, last: c.id == last} for c in order[:MOST_KNOWN]]
+    try {
+        alloc f := file_open(st.file + ".new", "w")
+        file_write(f, json.stringify({cards: out}) + "\n")
+        file_close(f)
+        file_rename(st.file + ".new", st.file)
+    } except e { return f"cannot keep the volumes in {st.file}: {e}" }
+    return none
+}

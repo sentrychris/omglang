@@ -3336,6 +3336,40 @@ assert_eq "one that is good still plays after some that are not" "$(head -n 1 te
 assert_eq "and the program knows what it plays on, and when it is gone" "$(cat tests/fixtures/os/uplug.expected)" \
     "$(tr -d '\r' < "$OSB_LOG" | sed -n 's/^\[TERM\] uplug: //p' | head -n $((2 * ${#cards[@]} + 1)))"
 assert_eq "nothing else went wrong" "" "$(grep 'PANIC\|BUG' "$OSB_LOG")"
+
+# A program plays for six seconds through the sound server. A headset is plugged in after
+# one, and pulled out when it has heard two of them.
+local prog
+osb_add=()
+for prog in tools/desktop/sound/soundd tools/desktop/sound/volume tests/sound/pattern tests/fixtures/os/uhops; do
+    "$OMG_NATIVE" --build "$prog.omg" "$OSB_W/$(basename "$prog")" >/dev/null 2>&1
+    osb_add+=(--add "$OSB_W/$(basename "$prog")=bin/$(basename "$prog")")
+done
+osb_build=$("$OSB_W/build_os" --size 28 "${osb_add[@]}" "$OSB_W/uhops-os" 2>&1)
+assert_contains "the disk with the sound server builds" "21 files" "$osb_build"
+for osb_i in 1 2 3; do
+    rm -f "$OSB_W/card.sock"
+    osb_start usbhops "$OSB_W/uhops-os.img" -snapshot "${osb_hda[@]}" -device qemu-xhci,id=usb \
+        -device hda-output,audiodev=snd0 -audiodev "wav,id=snd0,path=$OSB_W/hops.wav,out.frequency=48000" \
+        -fw_cfg "name=opt/omgos/cmdline,string=console=serial" \
+        -chardev "socket,id=card,path=$OSB_W/card.sock,server=on,wait=off" -device usb-redir,chardev=card,bus=usb.0
+    osb_wait '^\[OMG-OS\] Desktop ready'
+    sleep 1.2
+    osb_type "uhops 288000"
+    osb_wait '^\[TERM\] uhops: it plays'
+    sleep 1
+    timeout $((OSB_TIMEOUT * 2)) "$OSB_W/usb_card" "$OSB_W/card.sock" 96000 listener > "$OSB_W/hops.txt" 2>&1
+    osb_wait '^\[TERM\] uhops: done$'
+    sleep 0.3
+    osb_stop
+    osb_heard=$(sed -n 's/^listener:.* heard \([0-9]*\)$/\1/p' "$OSB_W/hops.txt")
+    osb_said=$("$OSB_W/pattern" most "$OSB_W/hops.wav" $((288000 - ${osb_heard:-0})) 0 2>&1)
+    [ "$osb_said" = "low yes, high yes" ] && break
+done
+assert_eq "sound moves to a headset that is plugged in, and back, and the program does not notice" \
+    "$(cat tests/fixtures/os/uhops.expected)" "$(tr -d '\r' < "$OSB_LOG" | sed -n '/^\[TERM\] \(uhops: \|soundd: playing\|low: \|[* ] [a-z]\)/s/^\[TERM\] //p')"
+assert_eq "the headset heard two seconds, and the built-in card the rest" "yes, low yes, high yes" \
+    "$([ "${osb_heard:-0}" -gt 96000 ] && echo yes), $osb_said"
 }
 
 # === Encrypted disks ========================================================
