@@ -1,7 +1,7 @@
 #!/bin/bash
 # Game Boy Advance (GBA) emulator test suite (tools/gb/).
 #
-# 1. Builds tests/gb/verify_gba.omg once and runs all 10 hardware subsystem suites
+# 1. Builds tests/gb/verify_gba.omg once and runs all 11 hardware subsystem suites
 #    (ARM ALU + barrel shifter + 64-bit MUL + MRS/MSR/banking, ARM memory +
 #    unaligned loads + SWP + LDM/STM^ + interworking + Undefined vector, all 19
 #    THUMB formats, HLE BIOS SWIs + VBlankIntrWait IRQ + BIOS protection,
@@ -9,7 +9,8 @@
 #    PPU Modes 0..5 + affine + sprites + windows + blending + mosaic + LCD/Raw,
 #    APU Direct Sound FIFO A/B + PSG CH1..4 + SOUNDBIAS + CRC, Save media
 #    SRAM/Flash64/Flash128/EEPROM/RTC + KEYCNT + OGAS save states, kinds of
-#    save + sensors of game paks, HYPER STAR ADVANCE + PNG), plus VM vs AOT parity on arm_alu.
+#    save + sensors of game paks, cycles of BIOS calls, DMA and interrupts,
+#    HYPER STAR ADVANCE + PNG), plus VM vs AOT parity on arm_alu.
 # 2. Builds tools/gb/omggb.omg and tests its GBA CLI / headless modes
 #    (--demo-gba --info, --frames 60 --crc --screenshot, --dump-demo-gba, and
 #    auto-detected .gba ROM playback parity).
@@ -55,6 +56,7 @@ run_gba_subsystem ppu        "GBA PPU Modes 0..5, affine, sprites, windows, blen
 run_gba_subsystem apu        "GBA APU Direct Sound FIFO A/B, PSG CH1..4, SOUNDBIAS & audio CRC"
 run_gba_subsystem save_state "GBA SRAM/Flash64/128/EEPROM/RTC, KEYCNT IRQ & atomic OGAS save states"
 run_gba_subsystem paks       "GBA kinds of save, EEPROM files, clock, light, gyroscope, tilt & motor"
+run_gba_subsystem timing     "GBA cycles of BIOS calls, DMA and timer interrupts"
 run_gba_subsystem demo       "HYPER STAR ADVANCE GBA demo ROM, controls, HUD, pause & 240x160 PNG"
 
 # VM vs AOT parity check on ARM ALU

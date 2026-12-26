@@ -2,7 +2,7 @@
 
 What `core.omg` (Game Boy, Game Boy Color) and `gba_core.omg` (Game Boy
 Advance) were tested with, what passes, and what is known to be wrong or
-missing. All figures are from 2026-12-25. No commercial game was used for
+missing. All figures are from 2026-12-26. No commercial game was used for
 any of them, and none of this was compared with a real console by us: the
 test ROMs carry the answers their authors measured on consoles, and the
 free games were compared with two other emulators,
@@ -50,11 +50,11 @@ it writes to its save memory, next to those of mGBA 0.10.2 in the same tests:
 
 | Group | Ours | mGBA |
 | ----- | ---: | ---: |
-| Memory | 0 | 0 |
-| I/O registers | 0 | 0 |
-| Timing | 548 | 252 |
-| Timer count-up | 491 | 297 |
-| Timer interrupts | 30 | 20 |
+| Memory | 0 | 6 |
+| I/O registers | 0 | 10 |
+| Timing | 232 | 252 |
+| Timer count-up | 12 | 297 |
+| Timer interrupts | 0 | 20 |
 | Shifter | 0 | 0 |
 | Carry | 0 | 0 |
 | Multiply long | 20 | 20 |
@@ -64,9 +64,9 @@ it writes to its save memory, next to those of mGBA 0.10.2 in the same tests:
 | Serial timing | 4 | 4 |
 | Others | 9 | 9 |
 
-The timing groups are the weak side: memory and timers are counted for each
-access, but the queue in front of the cartridge (prefetch) and the first
-cycles of a timer are not followed to the cycle.
+What is left in the timing group is the queue in front of the cartridge
+(prefetch): the time it saves is taken off the instruction that lets it run
+ahead, not off the ones that follow and find their code there.
 
 ## Free games beside other emulators
 
@@ -78,9 +78,9 @@ least 99 of 100 dots, give or take a few steps of brightness.
 | | The same | Of | Beside |
 | - | -------: | -: | ------ |
 | Game Boy and Game Boy Color | 932 | 940 | SameBoy |
-| Game Boy Advance | 180 | 209 | mGBA |
+| Game Boy Advance | 181 | 209 | mGBA |
 
-The 29 GBA games that differ were looked at: the game was at another moment
+The 28 GBA games that differ were looked at: the game was at another moment
 or had drawn other random numbers, and we saw nothing drawn wrongly. That is
 what looking can tell, not a proof.
 
