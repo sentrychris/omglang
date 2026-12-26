@@ -659,12 +659,17 @@ OMG ships 21 zero-dependency pure-OMG standard library modules:
 
 ## Errors
 
+- In `std/json`, `std/csv`, `std/regex` and `std/bytes`, catch `ValueError`
+  for malformed input and `TypeError` for the wrong type of value.
+  The integer readers and writers in `std/bytes` raise `IndexError` when
+  the requested bytes are outside the buffer.
 - `panic(msg)` and `raise(msg)` raise a RuntimeError with that text.
 - `raise(kind, msg)` raises an error of that kind, a string: one of the
   kinds below or any other name (`raise("ConfigError", "no port")`). Nothing
   declares a kind. A literal that is no name is a SyntaxError.
-- `raise()` in an `except` block raises what was caught again, the same
-  kind, the same text and in the traceback the place where it began.
+- `raise()` in an `except` block raises what was caught again with the
+  same kind and text. The traceback keeps the original location unless
+  another error was caught in between ([L46](../handoff/language.md#nested-handlers)).
   Elsewhere, also in a proc that is written in the block, it is a
   RuntimeError without a text.
 - `try`/`except e` catches everything, `except e: KeyError` errors of that

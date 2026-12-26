@@ -4,8 +4,8 @@ Where OMG and OMG OS stand, subsystem by subsystem, and what the rating
 rests on. Last full audit: 2026-12-24, at commit `ab3afbc`, on Linux
 x86-64 and QEMU 8.2 without KVM. How each figure was obtained is in
 [the audit journal](docs/engineering/2026-12-24-audit.md). Rows that
-changed since then rest on the suites they name. This is the state of
-0.2.0, the first version, of 2026-12-26.
+changed since then rest on the suites they name. Changes since the first
+release, 0.2.0, are listed in [the changelog](CHANGELOG.md#unreleased).
 
 | Level | Name | Means |
 | ----: | ---- | ----- |
@@ -23,9 +23,8 @@ else can repeat: a suite in CI, a benchmark, a boot log.
 
 - **The language is the strong half.** It compiles itself, runs four
   ways, and starts a program as machine code in a millisecond. Its weak
-  spots are that hardly anybody outside the project has used it, that its
-  standard library tells few errors apart, and that programs built through
-  C keep some memory after a caught error.
+  spots are that hardly anybody outside the project has used it and that
+  programs built through C keep some memory after a caught error.
 - **The operating system runs ordinary programs**, those of Linux
   among them. It starts from BIOS and UEFI, can be installed on a disk
   or tried from a stick, asks who will use it, and shows a desktop in 19
@@ -43,7 +42,7 @@ else can repeat: a suite in CI, a benchmark, a boot log.
 | Static checking (`omg --check`) | 3 | Undefined names, wrongly called modules, and values of a kind that can only fail, with written types or without. All 2,344 lines that it called wrong in 861 random programs did fail, and it was silent about 260 programs of the repository; `types` suite | Says nothing where something could be right |
 | Type system | 3 | Optional types for variables, parameters and results, which hold on all back ends ([ADR 13](docs/adr/0013-optional-types.md)) | None for fields of classes or raw mode; the kind of what is in a list is looked at by `--check` only |
 | Diagnostics | 3 | A syntax error shows the line, a marker under the place and often a hint, up to ten at once; `syntax` suite | Errors that are found when a program runs have a line and no column |
-| Errors and tracebacks | 4 | `try` / `except` / `finally` and tracebacks agree on every back end; errors have kinds that a program can add to ([ADR 42](docs/adr/0042-errors-have-kinds.md)) | The standard library uses few of them (L44) |
+| Errors and tracebacks | 4 | [`stdlib_data`](tests/conformance/stdlib_data.omg) checks the error kinds for malformed input, wrong types and byte offsets on the VM, in machine code, through C and in JavaScript ([ADR 42](docs/adr/0042-errors-have-kinds.md)) | Catching another error during cleanup can lose the original traceback (L46) |
 | Bytecode VM | 4 | Runs the whole corpus and the REPL; `omg --vm` | Slow on loops, which matters little since `omg foo.omg` runs machine code |
 | x86-64 back end and runtime | 4 | Corpus, self-rebuild, second rebuild byte-identical; Linux and Windows in CI; 47,000 random procedures gave the same as on the VM. Faster than the C route on `nbody` and `matmul`, 1.2 to 1.9 times slower on `mandelbrot`, `gcd` and `sieve`. `memory` suite: a runtime that watches what it hands out and gets back. Objects have shapes ([ADR 36](docs/adr/0036-objects-have-shapes.md)), programs stand at another address each time ([ADR 40](docs/adr/0040-programs-anywhere-in-memory.md)) | |
 | ARM back end: Linux and macOS | 3 | The same optimiser and runtime as for x86-64 ([ADR 32](docs/adr/0032-machine-code-for-arm.md), [ADR 33](docs/adr/0033-machine-code-for-macos.md)). CI runs the suites on a real ARM machine and a real Mac, and `omg` builds itself there; every instruction is compared with the GNU assembler's | On macOS no windows, no sound and no `--debug`; the kernel for ARM goes through C |

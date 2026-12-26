@@ -102,7 +102,7 @@ These serve every milestone and wait for none.
 | Theme | Now | Next | Later |
 | ----- | --- | ---- | ----- |
 | Correct | Fuzzing and sanitizers in every run; nothing stays in memory that nobody holds | Memory after a caught error in C builds (L22) | |
-| Helpful | Several errors at once with their lines, a profiler, debug information on Linux and Windows; errors with kinds | Kinds of errors in `std/` (L44), debug information on macOS (L33) | A language server in OMG that shares the compiler's front end |
+| Helpful | Several errors at once with their lines, a profiler, debug information on Linux and Windows, and error kinds in the standard library (L44) | Tracebacks through nested handlers (L46), debug information on macOS (L33) | A language server in OMG that shares the compiler's front end |
 | Safe | Optional types, also in `std/`; names and kinds of values checked before running; `bin/` that anybody can check | Types in the toolchain and `tools/lib` (L37) | |
 | Low level | Raw mode with named layouts | The kernel uses them throughout | One language from kernel to application |
 | Fast | `omg foo.omg` runs machine code, on x86-64 and 64-bit ARM; programs without what they do not use; the compiler knows what variables hold; work on all processors | | |
