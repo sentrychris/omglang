@@ -1,0 +1,265 @@
+;;;omg
+
+# tools/git/archiving.omg: the files of a tree as a .tar or .zip file
+#
+# A .tar is the same as that of git, byte for byte, so that its sum is too:
+# names above 100 bytes are divided in the way of "ustar" or stand in a head of
+# their own (POSIX pax), everybody is root, and all files have the time of the
+# commit, whose name is in a comment at the beginning.
+
+import "../lib/deflate.omg" as deflate
+import "../lib/sum32.omg" as sum32
+import "../lib/zip.omg" as zip
+import "../unix/lib/cmd.omg" as cmd
+import "attributes.omg" as attributes
+import "modes.omg" as modes
+import "paths.omg" as paths
+import "pretty.omg" as pretty
+import "store.omg" as store
+import "trees.omg" as trees
+import "work.omg" as work
+
+alloc BLOCK := 512
+alloc RECORD := 10240                  # a .tar is a multiple of this long
+alloc PIECE := 1_048_576
+
+# Which files belong into the archive: calls each(path, mode, id, bytes) for
+# files, links and folders, folders before what is in them. Folders without a
+# file that was asked for are left out, and all that have export-ignore.
+# `commit` is for $Format:...$ in files with export-subst, or none.
+proc go_through(tree, spec, commit, each) {
+    alloc choose := paths.chooser(spec)
+    alloc waiting := []                # folders that nothing has come from yet
+    proc is_out(path) { return attributes.get(path, "export-ignore") == true }
+    proc give_folders() {
+        for dir in waiting { if dir != "" { each(dir, modes.FOLDER, none, none) } }
+        waiting := ["" for _ in waiting]
+    }
+    proc below(id, prefix) {
+        for e in trees.list(id) {
+            alloc [name, kind, child] := e
+            alloc path := prefix + name
+            if is_out(path) { continue }
+            if kind == modes.FOLDER {
+                append(waiting, path)
+                alloc depth := length(waiting)
+                if choose == none or paths.may(spec, path + "/") or choose(path) {
+                    if choose != none and choose(path) { give_folders() }
+                    below(child, path + "/")
+                }
+                if length(waiting) >= depth { waiting := waiting[:depth - 1] }
+                continue
+            }
+            if choose != none and not choose(path) { continue }
+            give_folders()
+            alloc mode := modes.usual(kind)
+            if mode == modes.OTHER {
+                each(path, modes.FOLDER, child, none)
+                continue
+            }
+            alloc b := store.read(child, "blob")
+            if mode != modes.LINK {
+                b := work.smudge(path, b, child)
+                if commit != none and attributes.get(path, "export-subst") == true { b := filled(b, commit) }
+            }
+            each(path, mode, child, b)
+        }
+    }
+    below(tree, "")
+}
+
+# "$Format:%H$" in a file.
+proc filled(b, commit) {
+    alloc text := bytes_to_string(b)
+    alloc out := []
+    alloc at := 0
+    loop true {
+        alloc from := str_find(text, "$Format:", at)
+        alloc end := from < 0 ? -1 : str_find(text, "$", from + 8)
+        if end < 0 { break }
+        append(out, text[at:from])
+        append(out, pretty.own(text[from + 8:end], commit, ""))
+        at := end + 1
+    }
+    if at == 0 { return b }
+    append(out, text[at:])
+    return string_bytes(list_join(out, ""))
+}
+
+# --- tar ------------------------------------------------------------------------------------------
+
+proc octal(v, digits) {
+    alloc out := bytes_repeat(48, digits)
+    alloc i := digits - 1
+    loop i >= 0 {
+        out[i] := 48 + (v & 7)
+        v := v >> 3
+        i -= 1
+    }
+    return out
+}
+
+class Tar {
+    # take: gets the bytes. mask: which rights nobody gets.
+    proc init(take, sec, mask) {
+        self.take := take
+        self.sec := sec
+        self.mask := mask
+        self.size := 0
+    }
+
+    proc put(b) {
+        alloc take := self.take
+        self.size += length(b)
+        take(b)
+        alloc over := self.size % BLOCK
+        if over > 0 {
+            self.size += BLOCK - over
+            take(bytes_repeat(0, BLOCK - over))
+        }
+    }
+
+    proc head(kind, name, front, mode, size, to) {
+        alloc b := bytes_repeat(0, BLOCK)
+        proc at(place, bytes) { bytes_copy(bytes, 0, b, place, length(bytes)) }
+        at(0, name)
+        at(100, octal(mode & 0o7777, 7))
+        at(108, octal(0, 7))
+        at(116, octal(0, 7))
+        at(124, octal(size, 11))
+        at(136, octal(self.sec, 11))
+        b[156] := ascii(kind)
+        at(157, to)
+        at(257, string_bytes("ustar\00000"))
+        at(265, string_bytes("root"))
+        at(297, string_bytes("root"))
+        at(329, octal(0, 7))
+        at(337, octal(0, 7))
+        at(345, front)
+        # the sum counts blanks where it will stand
+        alloc sum := 8 * 32
+        for c in b { sum += c }
+        at(148, octal(sum, 7))
+        self.put(b)
+    }
+
+    # Something about the next entry, or about all.
+    proc remark(kind, name, pairs) {
+        alloc text := ""
+        for p in pairs {
+            # the length counts itself
+            alloc rest := length(string_bytes(p[1])) + length(p[0]) + 3
+            alloc n := rest + 1
+            loop length(f"{n}") + rest != n { n := length(f"{n}") + rest }
+            text += f"{n} {p[0]}={p[1]}\n"
+        }
+        alloc b := string_bytes(text)
+        self.head(kind, string_bytes(name), to_bytes([]), 0o666, length(b), to_bytes([]))
+        self.put(b)
+    }
+
+    proc begin(comment) { if comment != none { self.remark("g", "pax_global_header", [["comment", comment]]) } }
+
+    proc add(path, mode, id, b) {
+        alloc more := []
+        alloc name := string_bytes(mode == modes.FOLDER ? path + "/" : path)
+        alloc front := to_bytes([])
+        if length(name) > 100 {
+            alloc at := self.divided(name)
+            if at > 0 {
+                front := name[:at]
+                name := name[at + 1:]
+            } else {
+                append(more, ["path", bytes_to_string(name)])
+                name := string_bytes(id + ".data")
+            }
+        }
+        alloc to := to_bytes([])
+        alloc size := b == none ? 0 : length(b)
+        if mode == modes.LINK {
+            to := b
+            if size > 100 {
+                append(more, ["linkpath", bytes_to_string(b)])
+                to := string_bytes(f"see {id}.paxheader")
+            }
+            size := 0
+        }
+        if length(more) > 0 { self.remark("x", id + ".paxheader", more) }
+        alloc rights := mode == modes.LINK ? 0o777 : (mode == modes.FOLDER or mode == modes.PROGRAM ? 0o777 : 0o666) & ~self.mask
+        self.head(mode == modes.LINK ? "2" : mode == modes.FOLDER ? "5" : "0", name, front, rights, size, to)
+        if size > 0 { self.put(b) }
+    }
+
+    # Where a long name can be divided, 0 for nowhere.
+    proc divided(name) {
+        alloc i := length(name)
+        if name[i - 1] == 47 { i -= 1 }
+        if i > 155 { i := 155 }
+        i -= 1
+        loop i > 0 and name[i] != 47 { i -= 1 }
+        return length(name) - i - 1 <= 100 ? i : 0
+    }
+
+    # At least two blocks of nothing, and as many as fill the last record.
+    proc end() {
+        alloc left := RECORD - self.size % RECORD
+        if left < 2 * BLOCK { left += RECORD }
+        self.put(bytes_repeat(0, left))
+    }
+}
+
+# --- zip ------------------------------------------------------------------------------------------------
+
+class Zip {
+    proc init(take, sec, level) {
+        self.sec := sec
+        self.level := level
+        self.z := zip.Writer(none, level == 0 ? 1 : level, take)
+        self.about := ""
+    }
+    proc begin(comment) { self.about := comment ?? "" }
+    proc add(path, mode, id, b) {
+        alloc kind := mode == modes.FOLDER ? "dir" : mode == modes.LINK ? "link" : "file"
+        alloc size := b == none ? 0 : length(b)
+        self.z.begin({name: path, kind: kind, size: size, mtime: self.sec * 1000, mode: kind == "link" ? 0o777 : kind == "dir" or mode == modes.PROGRAM ? 0o755 : 0o644}, self.level != 0)
+        if size > 0 { self.z.data(b) }
+        self.z.done()
+    }
+    proc end() { self.z.finish(self.about) }
+}
+
+# --- gzip ----------------------------------------------------------------------------------------------------
+
+# The bytes that go through it come out as a .gz file, which does not say when
+# it was made.
+class Gzip {
+    proc init(take, level) {
+        self.take := take
+        self.sum := 0
+        self.size := 0
+        self.held := []
+        self.waits := 0
+        take(to_bytes([0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 3]))
+        self.packer := deflate.Packer(take, deflate.places(level == none ? 6 : level == 0 ? 1 : level))
+    }
+    proc add(b) {
+        self.sum := sum32.add(self.sum, b, 0, length(b))
+        self.size += length(b)
+        append(self.held, b)
+        self.waits += length(b)
+        if self.waits >= PIECE { self.pass_on() }
+    }
+    proc pass_on() {
+        self.packer.add(cmd.join(self.held))
+        self.held := []
+        self.waits := 0
+    }
+    proc end() {
+        self.pass_on()
+        self.packer.end()
+        alloc take := self.take
+        alloc tail := to_bytes([])
+        for v in [self.sum, self.size] { for shift in [0, 8, 16, 24] { append(tail, (v >> shift) & 255) } }
+        take(tail)
+    }
+}

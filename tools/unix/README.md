@@ -44,6 +44,7 @@ mistake, never ignored.
 | `echo`, `true`, `false` | `-n` | The shell has its own; these are for programs that start others |
 | `ed` | `-E -l -p TEXT -r -s -v` | The editor of lines: all commands of POSIX and those that GNU adds. `-r` runs no programs and stays in the directory |
 | `env` | `-i -u NAME -C DIR -S TEXT -0 -v` | |
+| `git` | `git help -a` lists 119 commands | Keeps versions of files, and shares them: [`tools/git`](../git/README.md) |
 | `expand`, `unexpand` | `-i -t STOPS`; `-a -t STOPS`, `--first-only` | `-t 4`, `-t 2,8,20`, `-t 4,/8`, `-t 4,+8` |
 | `expr` | | Whole numbers of any size. `:`, `match`, `substr`, `index`, `length` |
 | `file` | `-b -i -L -h -F TEXT -f LIST -n -0`, `--mime-type`, `--mime-encoding` | What is in a file, whatever it is called. Pictures, sound, films, archives, programs, disks, fonts, documents, and texts with their language |

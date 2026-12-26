@@ -1,0 +1,902 @@
+;;;omg
+
+# tools/git/importing.omg: a stream of commands becomes a history
+#
+# The other end of exporting.omg, and what programs that come from other
+# systems write: `blob`, `commit`, `tag`, `reset` and a few more, one after the
+# other, in the format that the manual of git-fast-import describes. Objects go
+# into one growing pack; branches and tags get their new places when all of it
+# has been read, or at a `checkpoint`.
+#
+# A branch keeps the folders that were looked into as they are now, so that a
+# commit only writes those in which something has changed.
+
+import "../unix/lib/cmd.omg" as cmd
+import "commits.omg" as commits
+import "config.omg" as config
+import "dates.omg" as dates
+import "growing.omg" as growing
+import "ident.omg" as ident
+import "ids.omg" as ids
+import "locks.omg" as locks
+import "modes.omg" as modes
+import "names.omg" as names
+import "packs.omg" as packs
+import "patch.omg" as patch
+import "refs.omg" as refs
+import "repo.omg" as repo
+import "say.omg" as say
+import "store.omg" as store
+import "trees.omg" as trees
+
+alloc PIECE := 262_144
+alloc REMEMBERED := 100                # so many lines are told when it goes wrong
+
+proc usual() {
+    return {more: none, quiet: false, stats: false, force: false, date: "raw", done: false, marks_out: none, relative: false, unsafe: false, depth: 50, active: 5, most: 0,
+        few: 100, answers: none, from: {}, to: {}}
+}
+
+class Importer {
+    proc init(o) {
+        self.o := o
+        self.b := to_bytes([])         # what was read and not used yet
+        self.p := 0
+        self.closed := false
+        self.line := none              # the command that is being looked at
+        self.held := false             # it was read, but belongs to what follows
+        self.lines := []
+        self.marks := {}
+        self.branches := {}
+        self.tags := {}
+        self.uses := 0
+        self.pack := growing.Growing(o.few, o.depth)
+        self.pack.most := o.most
+        self.last_blob := none
+        self.begun := false            # after the first command, options come too late
+        self.failed := false
+    }
+
+    # --- reading -------------------------------------------------------------------------------
+
+    proc fetch() {
+        if self.closed { return false }
+        alloc more := self.o.more
+        alloc c := more()
+        if length(c) == 0 {
+            self.closed := true
+            return false
+        }
+        self.b := self.p >= length(self.b) ? c : self.b[self.p:] + c
+        self.p := 0
+        return true
+    }
+
+    # A line without its end, as bytes, or none when there are no more.
+    proc raw_line() {
+        alloc from := self.p
+        loop true {
+            alloc b := self.b
+            alloc n := length(b)
+            alloc i := from
+            loop i < n and b[i] != 10 { i += 1 }
+            if i < n {
+                alloc out := b[self.p:i]
+                self.p := i + 1
+                return out
+            }
+            alloc seen := n - self.p
+            if not self.fetch() {
+                if seen == 0 { return none }
+                alloc out := self.b[self.p:]
+                self.p := length(self.b)
+                return out
+            }
+            from := self.p + seen
+        }
+    }
+
+    proc take(n) {
+        alloc parts := []
+        alloc left := n
+        loop left > 0 {
+            alloc here := length(self.b) - self.p
+            if here == 0 {
+                if not self.fetch() { say.die(f"EOF in data ({left} bytes remaining)") }
+                continue
+            }
+            alloc some := here < left ? here : left
+            append(parts, self.b[self.p:self.p + some])
+            self.p += some
+            left -= some
+        }
+        return length(parts) == 1 ? parts[0] : cmd.join(parts)
+    }
+
+    # The next command, as text. Those that begin with # are remarks.
+    proc next() {
+        if self.held {
+            self.held := false
+            return self.line
+        }
+        loop true {
+            alloc b := self.raw_line()
+            if b == none {
+                self.line := none
+                return none
+            }
+            if length(b) > 0 and b[0] == 35 { continue }
+            self.line := bytes_to_string(b)
+            append(self.lines, self.line)
+            if length(self.lines) > 2 * REMEMBERED { self.lines := self.lines[REMEMBERED:] }
+            # this question may stand wherever a remark may
+            if self.after("cat-blob ") == none { return self.line }
+            self.cat_blob()
+        }
+    }
+
+    proc back() { self.held := true }
+
+    # What stands behind a word in the line at hand, or none if it is another.
+    proc after(word) { return self.line != none and self.line[:length(word)] == word ? self.line[length(word):] : none }
+
+    proc end_of_data() {
+        # one more empty line may stand after it
+        if self.p >= length(self.b) { self.fetch() }
+        if self.p < length(self.b) and self.b[self.p] == 10 { self.p += 1 }
+    }
+
+    # The bytes after "data 12" or "data <<END"; the line is at hand.
+    proc data() {
+        alloc text := self.after("data ")
+        if text == none { say.die(f"Expected 'data n' command, found: {self.line ?? ""}") }
+        alloc out := none
+        if text[:2] == "<<" {
+            alloc end := string_bytes(text[2:])
+            if length(end) == 0 { say.die("delimiter must not be empty") }
+            alloc parts := []
+            loop true {
+                alloc b := self.raw_line()
+                if b == none { say.die(f"EOF in data (terminator '{text[2:]}' not found)") }
+                if b == end { break }
+                append(parts, b)
+                append(parts, to_bytes([10]))
+            }
+            out := cmd.join(parts)
+        } else {
+            alloc n := number(text)
+            if n == none { say.die(f"Missing number of bytes: {self.line}") }
+            out := self.take(n)
+        }
+        self.end_of_data()
+        return out
+    }
+
+    # --- marks -----------------------------------------------------------------------------------
+
+    # "mark :1" may stand here. Returns its number, or none.
+    proc mark() {
+        alloc text := self.after("mark :")
+        if text == none { return none }
+        alloc n := number(text)
+        if n == none or n == 0 { say.die(f"Invalid mark: {self.line}") }
+        self.next()
+        return n
+    }
+
+    proc original() { if self.after("original-oid ") != none { self.next() } }
+
+    proc marked(text, line) {
+        alloc n := number(text[1:])
+        if n == none { say.die(f"Invalid mark: {line}") }
+        if not has_key(self.marks, f"{n}") { say.die(f"mark :{n} not declared") }
+        return self.marks[f"{n}"]
+    }
+
+    proc set_mark(n, id) { if n != none { self.marks[f"{n}"] := id } }
+
+    proc load_marks(path, may_miss) {
+        alloc whole := self.marks_place(path)
+        if may_miss and not file_exists(whole) { return none }
+        alloc text := none
+        try { text := bytes_to_string(packs.whole(whole)) } except e { say.die(f"cannot read '{path}': {cmd.why(e)}") }
+        for n, id in marks_in(text) {
+            if not store.has(id) { say.die(f"object not found: {id}") }
+            self.marks[n] := id
+        }
+    }
+
+    proc marks_place(path) { return self.o.relative and path[:1] != "/" ? repo.file("info/fast-import/" + path) : repo.whole(path) }
+
+    proc save_marks() {
+        if self.o.marks_out == none { return none }
+        alloc list := cmd.sorted([[int(n), id] for n, id in self.marks], proc(a, b) { return a[0] < b[0] })
+        alloc path := self.o.marks_out
+        try {
+            make_folders(repo.above(path))
+            locks.save(path, list_join([f":{x[0]} {x[1]}\n" for x in list], ""))
+        } except e {
+            say.error(f"unable to write marks file {path}: {cmd.why(e)}")
+            self.failed := true
+        }
+    }
+
+    # --- objects ---------------------------------------------------------------------------------
+
+    proc blob() {
+        self.next()
+        alloc n := self.mark()
+        self.original()
+        self.set_mark(n, self.keep_blob(self.data()))
+    }
+
+    proc keep_blob(b) {
+        alloc id := self.pack.put("blob", b, self.last_blob)
+        self.last_blob := [id, b]
+        return id
+    }
+
+    # An object by its mark or its name.
+    proc object(word) { return word[:1] == ":" ? self.marked(word, self.line) : ids.is_id(word) ? word : none }
+
+    # "Ada <ada@example.org> 1700000000 +0100", or with another kind of date.
+    proc person(role) {
+        alloc text := self.after(role + " ")
+        if text == none { return none }
+        alloc open := str_find(text, "<")
+        if open < 0 { say.die(f"Missing < in ident string: {text}") }
+        if open > 0 and text[open - 1] != " " { say.die(f"Missing space before < in ident string: {text}") }
+        alloc close := str_find(text, ">", open)
+        if close < 0 { say.die(f"Missing > in ident string: {text}") }
+        if text[close + 1:close + 2] != " " { say.die(f"Missing space after > in ident string: {text}") }
+        alloc who := text[:close + 1]
+        alloc when := text[close + 2:]
+        match self.o.date {
+            case "now" { when := date_now() }
+            case "rfc2822" {
+                alloc d := dates.exact(when)
+                if d == none { say.die(f"Invalid rfc2822 date \"{when}\" in ident: {text}") }
+                when := f"{d[0]} {d[1]}"
+            }
+            else { if not is_raw(when, self.o.date == "raw") { say.die(f"Invalid raw date \"{when}\" in ident: {text}") } }
+        }
+        self.next()
+        return who + " " + when
+    }
+
+    # --- branches ----------------------------------------------------------------------------------
+
+    proc branch(name) {
+        if has_key(self.branches, name) { return self.branches[name] }
+        if not refs.is_valid(name) { say.die(f"Branch name doesn't conform to GIT standards: {name}") }
+        alloc b := {name: name, commit: "", tree: folder(""), gone: false, notes: none, used: 0, saved: none}
+        self.branches[name] := b
+        return b
+    }
+
+    # The commit that a word stands for: one of the branches here, a mark, or
+    # whatever the repository knows by it. "" is for none, which is written 000...
+    proc commit_of(word, what) {
+        if has_key(self.branches, word) { return self.branches[word].commit }
+        if word[:1] == ":" {
+            alloc id := self.marked(word, self.line)
+            if store.kind(id) != "commit" { say.die(f"Mark :{word[1:]} not a commit") }
+            return id
+        }
+        if word == ids.NONE { return "" }
+        alloc id := names.find(word, "commit")
+        if id == none { say.die(f"Invalid ref name or SHA1 expression: {word}") }
+        id := names.peel(id, "commit")
+        if id == none { say.die(f"Not a commit (actually a {store.kind(names.find(word, ""))}): {word}") }
+        return id
+    }
+
+    # "from X" may stand here. Returns whether it did.
+    proc from(b) {
+        alloc word := self.after("from ")
+        if word == none { return false }
+        if word == b.name { say.die(f"Can't create a branch from itself: {b.name}") }
+        alloc id := self.commit_of(word, "")
+        b.commit := id
+        b.gone := id == "" and word == ids.NONE
+        alloc tree := id == "" ? "" : commits.read(id).tree
+        if b.tree.id == "" or b.tree.id != tree {
+            b.tree := folder(tree)
+            b.notes := none
+        }
+        self.next()
+        return true
+    }
+
+    # Folders of branches that nobody has used for some time are forgotten.
+    proc use(b) {
+        self.uses += 1
+        b.used := self.uses
+        alloc open := [x for name, x in self.branches if x.tree.list != none and x.tree.id != ""]
+        if length(open) <= self.o.active { return none }
+        for x in cmd.sorted(open, proc(p, q) { return p.used > q.used })[self.o.active:] {
+            x.tree := folder(x.tree.id)
+            x.notes := none
+        }
+    }
+
+    proc reset() {
+        alloc b := self.branch(self.after("reset "))
+        b.commit := ""
+        b.gone := false
+        b.tree := folder("")
+        b.notes := none
+        # a tag of that name is no longer meant
+        if b.name[:10] == "refs/tags/" and has_key(self.tags, b.name[10:]) { dict_delete(self.tags, b.name[10:]) }
+        self.next()
+        self.from(b)
+        if self.line != "" { self.back() }
+    }
+
+    proc commit() {
+        alloc b := self.branch(self.after("commit "))
+        self.next()
+        alloc n := self.mark()
+        self.original()
+        alloc author := self.person("author")
+        alloc committer := self.person("committer")
+        if committer == none { say.die("Expected committer but didn't get one") }
+        alloc signatures := []
+        loop self.after("gpgsig ") != none {
+            self.next()
+            append(signatures, bytes_to_string(self.data()))
+            self.next()
+        }
+        alloc encoding := self.after("encoding ")
+        if encoding != none { self.next() }
+        alloc message := self.data()
+        self.next()
+        self.from(b)
+        self.use(b)
+        alloc parents := b.commit == "" ? [] : [b.commit]
+        loop self.after("merge ") != none {
+            alloc id := self.commit_of(self.after("merge "), "")
+            if id != "" { append(parents, id) }
+            self.next()
+        }
+        loop self.line != none and self.line != "" {
+            if not self.change(b) {
+                self.back()
+                break
+            }
+            self.next()
+        }
+        if b.notes != none { spread_notes(b) }
+        alloc tree := self.keep_folder(b.tree)
+        alloc more := []
+        for s in signatures { append(more, "gpgsig " + store.replaced(s[length(s) - 1:] == "\n" ? s[:length(s) - 1] : s, "\n", "\n ")) }
+        b.commit := self.pack.put("commit", commits.content(tree, parents, author ?? committer, committer, message, encoding ?? "", more), none)
+        b.gone := false
+        self.set_mark(n, b.commit)
+    }
+
+    # One of the lines that change files. Returns false if it is something else.
+    proc change(b) {
+        alloc line := self.line
+        if line == "deleteall" {
+            b.tree := folder("")
+            b.notes := none
+            return true
+        }
+        if length(line) < 2 or line[1] != " " {
+            if self.after("ls ") == none { return false }
+            self.ls(b)
+            return true
+        }
+        match line[0] {
+            case "M" { self.modify(b) }
+            case "D" { remove(b.tree, parts_of(self.path(2, true)[0]), 0) }
+            case "R" { self.move(b, true) }
+            case "C" { self.move(b, false) }
+            case "N" { self.note(b) }
+            else { return false }
+        }
+        return true
+    }
+
+    # A path that begins at `from`, in quotes or not: [path, where it ends]. The
+    # last one of a line goes to its end.
+    proc path(from, is_last) {
+        alloc line := self.line
+        if line[from:from + 1] == "\"" {
+            alloc r := unquoted(line, from)
+            if r == none { say.die(f"Invalid path: {line}") }
+            if is_last and r[1] != length(line) { say.die(f"Garbage after path in: {line}") }
+            return r
+        }
+        if is_last { return [line[from:], length(line)] }
+        alloc blank := str_find(line, " ", from)
+        if blank < 0 { say.die(f"Missing space after source: {line}") }
+        return [line[from:blank], blank]
+    }
+
+    proc modify(b) {
+        alloc line := self.line
+        alloc blank := str_find(line, " ", 2)
+        alloc mode := blank < 0 ? none : mode_of(line[2:blank])
+        if mode == none { say.die(f"Corrupt mode: {line}") }
+        alloc end := str_find(line, " ", blank + 1)
+        if end < 0 { say.die(f"Missing space after SHA1: {line}") }
+        alloc word := line[blank + 1:end]
+        alloc path := self.path(end + 1, true)[0]
+        alloc id := none
+        if word == "inline" {
+            if mode == modes.OTHER { say.die(f"Git links cannot be specified 'inline': {line}") }
+            if mode == modes.FOLDER { say.die(f"Directories cannot be specified 'inline': {line}") }
+            self.next()
+            id := self.keep_blob(self.data())
+        } else {
+            id := self.object(word)
+            if id == none { say.die(f"Invalid dataref: {line}") }
+        }
+        if mode == modes.OTHER {
+            if has_key(self.o.from, id) { id := self.moved_module(id) } elif store.has(id) and store.kind(id) != "commit" { say.die(f"Not a commit (actually a {store.kind(id)}): {line}") }
+        } else {
+            alloc kind := store.kind(id)
+            alloc wanted := modes.kind(mode)
+            if kind == none { say.die(f"{wanted == "tree" ? "Tree" : "Blob"} not found: {line}") }
+            if kind != wanted { say.die(f"Not a {wanted} (actually a {kind}): {line}") }
+        }
+        if path == "" {
+            if mode != modes.FOLDER { say.die("Root cannot be a non-directory") }
+            b.tree := folder(id)
+            b.notes := none
+            return none
+        }
+        alloc parts := parts_of(path)
+        # there are no folders without files
+        if mode == modes.FOLDER and id == trees.EMPTY { return remove(b.tree, parts, 0) }
+        put(b.tree, parts, 0, {mode: mode, id: id, below: none})
+    }
+
+    proc moved_module(id) {
+        alloc n := self.o.from[id]
+        if not has_key(self.o.to, n) { say.die(f"mark :{n} of a rewritten submodule is not known on the other side") }
+        return self.o.to[n]
+    }
+
+    proc move(b, is_gone) {
+        alloc [old, end] := self.path(2, false)
+        if self.line[end:end + 1] != " " { say.die(f"Missing space after source: {self.line}") }
+        if end + 1 == length(self.line) { say.die(f"Missing dest: {self.line}") }
+        alloc new := self.path(end + 1, true)[0]
+        alloc e := old == "" ? {mode: modes.FOLDER, id: b.tree.id, below: b.tree} : get(b.tree, parts_of(old), 0)
+        if e == none { say.die(f"Path {old} not in branch") }
+        e := copied(e)
+        if is_gone { if old == "" { b.tree := folder("") } else { remove(b.tree, parts_of(old), 0) } }
+        if new == "" {
+            if e.mode != modes.FOLDER { say.die("Root cannot be a non-directory") }
+            b.tree := e.below ?? folder(e.id)
+            return none
+        }
+        put(b.tree, parts_of(new), 0, e)
+    }
+
+    # Writes the folders that have changed. Returns the name of the tree.
+    proc keep_folder(f) {
+        if f.id != "" { return f.id }
+        alloc things := []
+        if f.list == none { f.list := {} }
+        for name, e in f.list {
+            if e.below != none { e.id := self.keep_folder(e.below) }
+            append(things, [name, e.mode, e.id])
+        }
+        alloc near := f.was == "" or f.was == trees.EMPTY ? none : [f.was, trees.raw(f.was)]
+        f.id := self.pack.put("tree", trees.content(things), near)
+        f.was := f.id
+        return f.id
+    }
+
+    # --- notes -------------------------------------------------------------------------------------
+
+    proc note(b) {
+        alloc line := self.line
+        alloc end := str_find(line, " ", 2)
+        if end < 0 { say.die(f"Missing space after SHA1: {line}") }
+        alloc word := line[2:end]
+        alloc about := line[end + 1:]
+        alloc id := none
+        if word == "inline" {
+            self.next()
+            id := self.keep_blob(self.data())
+        } else {
+            id := self.object(word)
+            if id == none { say.die(f"Invalid dataref: {line}") }
+            if id != ids.NONE {
+                if store.kind(id) == none { say.die(f"Blob not found: {line}") }
+                if store.kind(id) != "blob" { say.die(f"Not a blob (actually a {store.kind(id)}): {line}") }
+            }
+        }
+        alloc end_of := self.commit_of(about, "")
+        if end_of == "" { say.die(f"Can't add a note on empty branch.") }
+        if b.notes == none { b.notes := notes_in(b.tree) }
+        if has_key(b.notes.places, end_of) {
+            remove(b.tree, b.notes.places[end_of], 0)
+            dict_delete(b.notes.places, end_of)
+        }
+        if id == ids.NONE { return none }
+        alloc place := note_place(end_of, b.notes.depth)
+        b.notes.places[end_of] := place
+        put(b.tree, place, 0, {mode: modes.FILE, id: id, below: none})
+    }
+
+    # --- tags ----------------------------------------------------------------------------------------
+
+    proc tag() {
+        alloc name := self.after("tag ")
+        self.next()
+        alloc n := self.mark()
+        alloc word := self.after("from ")
+        if word == none { say.die("Expected from command, got " + (self.line ?? "")) }
+        alloc id := none
+        if has_key(self.branches, word) {
+            id := self.branches[word].commit
+            if id == "" { say.die("Can't tag an empty branch.") }
+        } elif word[:1] == ":" { id := self.marked(word, self.line) } else {
+            id := names.find(word, "")
+            if id == none { say.die(f"Invalid ref name or SHA1 expression: {word}") }
+        }
+        self.next()
+        self.original()
+        alloc tagger := self.person("tagger")
+        alloc message := self.data()
+        alloc head := f"object {id}\ntype {store.kind(id)}\ntag {name}\n" + (tagger == none ? "" : f"tagger {tagger}\n") + "\n"
+        alloc made := self.pack.put("tag", string_bytes(head) + message, none)
+        self.tags[name] := made
+        self.set_mark(n, made)
+    }
+
+    # --- answers -------------------------------------------------------------------------------------
+
+    proc answer(b) {
+        if self.o.answers == none {
+            cmd.put(b)
+            cmd.flush()
+            return none
+        }
+        file_write(self.o.answers, b)
+    }
+
+    proc cat_blob() {
+        alloc word := self.after("cat-blob ")
+        alloc id := self.object(word)
+        if id == none { say.die(f"Invalid dataref: {self.line}") }
+        alloc r := store.look(id)
+        if r == none { return self.answer(string_bytes(f"{id} missing\n")) }
+        if r[0] != "blob" { say.die(f"Object {id} is a {r[0]} but a blob was expected.") }
+        self.answer(string_bytes(f"{id} blob {length(r[1])}\n") + r[1] + to_bytes([10]))
+    }
+
+    proc get_mark() {
+        alloc word := self.after("get-mark ")
+        if word[:1] != ":" { say.die(f"Not a mark: {word}") }
+        self.answer(string_bytes(self.marked(word, self.line) + "\n"))
+    }
+
+    # `ls "path"` in a commit, or `ls :5 path` anywhere.
+    proc ls(b) {
+        alloc line := self.line
+        alloc tree := none
+        alloc from := 3
+        if line[3:4] == "\"" {
+            if b == none { say.die(f"Not in a commit: {line}") }
+            tree := b.tree
+        } else {
+            alloc blank := str_find(line, " ", 3)
+            if blank < 0 { say.die(f"Missing space after tree-ish: {line}") }
+            alloc id := self.object(line[3:blank])
+            if id == none { say.die(f"Invalid dataref: {line}") }
+            loop store.kind(id) == "tag" { id := commits.read_tag(id).id }
+            if store.kind(id) == "commit" { id := commits.read(id).tree }
+            if store.kind(id) != "tree" { say.die(f"Not a tree-ish: {line}") }
+            tree := folder(id)
+            from := blank + 1
+        }
+        alloc path := self.path(from, true)[0]
+        alloc e := path == "" ? {mode: modes.FOLDER, id: tree.id, below: tree} : get(tree, parts_of(path), 0)
+        if e != none and e.below != none { e := {mode: e.mode, id: self.keep_folder(e.below), below: none} }
+        if e == none or e.id == trees.EMPTY { return self.answer(string_bytes(f"missing {quoted(path)}\n")) }
+        self.answer(string_bytes(f"{modes.text(e.mode)} {modes.kind(e.mode)} {e.id}\t{quoted(path)}\n"))
+    }
+
+    # --- all of it --------------------------------------------------------------------------------------
+
+    # Reads to the end. `option(text, inside)` takes what follows "feature "
+    # or "option git ".
+    proc run(option) {
+        loop true {
+            alloc line := self.next()
+            if line == none { break }
+            alloc is_option := self.after("feature ") != none or self.after("option ") != none
+            if not is_option and line != "" { self.begun := true }
+            if line == "blob" { self.blob() } elif self.after("commit ") != none { self.commit() } elif self.after("tag ") != none { self.tag() } elif self.after("reset ") != none { self.reset() } elif self.after("ls ") != none { self.ls(none) } elif self.after("get-mark ") != none { self.get_mark() } elif line == "checkpoint" {
+                self.save()
+                self.end_of_data()
+            } elif line == "done" {
+                self.o.done := false
+                break
+            } elif line == "alias" { self.alias() } elif self.after("progress ") != none {
+                cmd.line(line)
+                cmd.flush()
+                self.end_of_data()
+            } elif self.after("feature ") != none { option(self.after("feature "), true) } elif self.after("option git ") != none {
+                if self.begun { say.die(f"Got option command '{self.after("option git ")}' after data command") }
+                option(self.after("option git "), false)
+            } elif self.after("option ") != none { } elif line != "" { say.die(f"Unsupported command: {line}") }
+        }
+        if self.o.done { say.die("stream ends early") }
+        self.save()
+    }
+
+    proc alias() {
+        self.next()
+        alloc n := self.mark()
+        if n == none { say.die("Expected 'mark' command, got " + (self.line ?? "")) }
+        alloc word := self.after("to ")
+        if word == none { say.die("Expected 'to' command, got " + (self.line ?? "")) }
+        self.set_mark(n, self.commit_of(word, ""))
+        self.end_of_data()
+    }
+
+    # Everything that has come so far gets its place.
+    proc save() {
+        self.pack.finish()
+        for name, b in self.branches { if b.saved != b.commit or b.gone { self.save_branch(b) } }
+        for name, id in self.tags {
+            alloc why := refs.change("refs/tags/" + name, id, none, none)
+            if why != none { self.fault(why) }
+        }
+        self.save_marks()
+    }
+
+    proc fault(why) {
+        say.error(why)
+        self.failed := true
+    }
+
+    proc save_branch(b) {
+        alloc now := refs.id(b.name)
+        if b.commit == "" {
+            if b.gone and now != none {
+                refs.remove([b.name])
+                b.gone := false
+            }
+            return none
+        }
+        if now != none and now != b.commit and not self.o.force and store.kind(now) == "commit" and not commits.is_before(now, b.commit) {
+            say.warning(f"Not updating {b.name} (new tip {b.commit} does not contain {now})")
+            self.failed := true
+            return none
+        }
+        alloc why := refs.change(b.name, b.commit, none, "fast-import")
+        if why != none { return self.fault(why) }
+        b.saved := b.commit
+    }
+
+    # When it goes wrong: what has come stays in its pack, and a file tells
+    # where in the stream it was.
+    proc report(why) {
+        alloc path := repo.file(f"fast_import_crash_{getpid()}")
+        alloc out := [f"fast-import crash report:\n    fast-import process: {getpid()}\n    at {dates.text(dates.now(), dates.zone_here(dates.now()), "iso")}\n\nfatal: {why}\n\nMost Recent Commands Before Crash\n---------------------------------\n"]
+        alloc from := length(self.lines) > REMEMBERED ? length(self.lines) - REMEMBERED : 0
+        for i in from..length(self.lines) { append(out, f"{i == length(self.lines) - 1 ? "*" : " "} {self.lines[i]}\n") }
+        append(out, "\nBranches\n--------\n")
+        for name, b in self.branches { append(out, f"{name}:\n  tip commit  : {b.commit == "" ? ids.NONE : b.commit}\n  old tree    : {b.tree.id == "" ? ids.NONE : b.tree.id}\n") }
+        append(out, "\nAnnotated Tags\n--------------\n")
+        for name, id in self.tags { append(out, f"  {id} {name}\n") }
+        append(out, "\nMarks\n-----\n" + (self.o.marks_out == none ? list_join([f":{n} {id}\n" for n, id in self.marks], "") : f"  exported to {self.o.marks_out}\n") + "\n-------------------\nEND OF CRASH REPORT\n")
+        say.err(f"fast-import: dumping crash report to {repo.relative_file(path)}\n")
+        try { locks.plain(path, list_join(out, "")) } except e { say.err(f"can't write crash report {path}: {cmd.why(e)}\n") }
+        self.pack.finish()
+        self.save_marks()
+    }
+}
+
+# --- folders ----------------------------------------------------------------------------------------------
+
+# A folder as it is now: {id, list, was}. `id` is the name of its tree, or ""
+# since something in it has changed; `list` is {name: {mode, id, below}} once
+# somebody has looked; `was` is the tree that it came from.
+proc folder(id) { return {id: id, list: id == "" ? {} : none, was: id} }
+
+proc opened(f) {
+    if f.list == none { f.list := {e[0]: {mode: e[1], id: e[2], below: none} for e in trees.list(f.id)} }
+    return f.list
+}
+
+proc below(e) {
+    if e.below == none { e.below := folder(e.id) }
+    return e.below
+}
+
+proc parts_of(path) {
+    alloc parts := store.split(path, "/")
+    for p in parts {
+        if p == "" { say.die("Empty path component found in input") }
+        if p == "." or p == ".." or config.small(p) == ".git" { say.die(f"invalid path '{path}'") }
+    }
+    return parts
+}
+
+proc get(f, parts, i) {
+    alloc list := opened(f)
+    if not has_key(list, parts[i]) { return none }
+    alloc e := list[parts[i]]
+    if i == length(parts) - 1 { return e }
+    return e.mode == modes.FOLDER ? get(below(e), parts, i + 1) : none
+}
+
+proc put(f, parts, i, e) {
+    alloc list := opened(f)
+    f.id := ""
+    if i == length(parts) - 1 {
+        list[parts[i]] := e
+        return none
+    }
+    if not has_key(list, parts[i]) or list[parts[i]].mode != modes.FOLDER { list[parts[i]] := {mode: modes.FOLDER, id: "", below: folder("")} }
+    put(below(list[parts[i]]), parts, i + 1, e)
+}
+
+# Returns whether there was such a thing. A folder without files goes too.
+proc remove(f, parts, i) {
+    alloc list := opened(f)
+    if not has_key(list, parts[i]) { return false }
+    alloc e := list[parts[i]]
+    if i < length(parts) - 1 {
+        if e.mode != modes.FOLDER or not remove(below(e), parts, i + 1) { return false }
+        f.id := ""
+        if length(e.below.list) > 0 { return true }
+    }
+    f.id := ""
+    dict_delete(list, parts[i])
+    return true
+}
+
+# The same thing for another place: what has changed in it must not change there.
+proc copied(e) {
+    if e.below == none { return {**e} }
+    if e.below.id != "" { return {mode: e.mode, id: e.below.id, below: none} }
+    return {mode: e.mode, id: "", below: {id: "", list: {name: copied(x) for name, x in e.below.list}, was: e.below.was}}
+}
+
+# --- notes ----------------------------------------------------------------------------------------------
+
+# Where a note stands: the name of what it is about, with a folder for each of
+# the first `depth` pairs of signs.
+proc note_place(id, depth) { return [*[id[2 * i:2 * i + 2] for i in 0..depth], id[2 * depth:]] }
+
+# {places: {id: path in parts}, depth} of the notes in a tree.
+proc notes_in(f) {
+    alloc places := {}
+    alloc deepest := 0
+    proc look(f, before, parts) {
+        for name, e in opened(f) {
+            if not ids.is_hex(name) { continue }
+            if e.mode == modes.FOLDER and length(name) == 2 { look(below(e), before + name, [*parts, name]) } elif length(before) + length(name) == 40 {
+                places[before + name] := [*parts, name]
+                if length(parts) > deepest { deepest := length(parts) }
+            }
+        }
+    }
+    look(f, "", [])
+    return {places: places, depth: depth_for(length(places))}
+}
+
+proc depth_for(count) {
+    alloc out := 0
+    loop count > 255 {
+        count := count >> 8
+        out += 1
+    }
+    return out
+}
+
+# When there are many more than before, all of them move one folder down.
+proc spread_notes(b) {
+    alloc depth := depth_for(length(b.notes.places))
+    b.notes.depth := depth
+    for id in dict_keys(b.notes.places) {
+        alloc now := b.notes.places[id]
+        if length(now) == depth + 1 { continue }
+        alloc e := get(b.tree, now, 0)
+        alloc place := note_place(id, depth)
+        remove(b.tree, now, 0)
+        put(b.tree, place, 0, e)
+        b.notes.places[id] := place
+    }
+}
+
+# --- small things ------------------------------------------------------------------------------------------
+
+proc make_folders(path) {
+    if path == "/" or is_dir(path) { return none }
+    make_folders(repo.above(path))
+    make_dir(path)
+}
+
+proc number(text) {
+    if text == "" or length(text) > 18 { return none }
+    for c in text { if c < "0" or c > "9" { return none } }
+    return int(text)
+}
+
+# {number of a mark: id} of a file with lines ":1 id".
+proc marks_in(text) {
+    alloc out := {}
+    for line in store.split(text, "\n") {
+        if line == "" { continue }
+        alloc blank := str_find(line, " ")
+        alloc n := blank < 0 or line[0] != ":" ? none : number(line[1:blank])
+        if n == none or not ids.is_id(line[blank + 1:]) { say.die(f"corrupt mark line: {line}") }
+        out[f"{n}"] := line[blank + 1:]
+    }
+    return out
+}
+
+proc mode_of(text) {
+    match text {
+        case "644" { return modes.FILE }
+        case "100644" { return modes.FILE }
+        case "755" { return modes.PROGRAM }
+        case "100755" { return modes.PROGRAM }
+        case "120000" { return modes.LINK }
+        case "160000" { return modes.OTHER }
+        case "040000" { return modes.FOLDER }
+        case "40000" { return modes.FOLDER }
+        else { return none }
+    }
+}
+
+# "1700000000 +0100". `strict`: the zone is one that can be.
+proc is_raw(text, strict) {
+    alloc blank := str_find(text, " ")
+    if blank < 1 or number(text[:blank]) == none { return false }
+    alloc zone := text[blank + 1:]
+    if length(zone) < 2 or (zone[0] != "+" and zone[0] != "-") or number(zone[1:]) == none { return false }
+    return not strict or (length(zone) == 5 and int(zone[1:]) <= 1400)
+}
+
+proc date_now() {
+    alloc p := ident.of("committer", none)
+    return f"{p.sec} {p.zone}"
+}
+
+alloc SIGNS := {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, "\"": 34, "\\": 92}
+
+# What stands in quotes from `at` on, as [text, where it ends]; none if they
+# are not closed.
+proc unquoted(text, at) {
+    alloc out := to_bytes([])
+    alloc b := string_bytes(text[at + 1:])
+    alloc i := 0
+    alloc used := at + 1
+    loop i < length(b) and b[i] != 34 {
+        if b[i] != 92 {
+            append(out, b[i])
+            i += 1
+            continue
+        }
+        i += 1
+        if i >= length(b) { return none }
+        if b[i] >= 48 and b[i] <= 51 and i + 2 < length(b) {
+            append(out, (b[i] - 48) * 64 + (b[i + 1] - 48) * 8 + b[i + 2] - 48 & 255)
+            i += 3
+        } elif has_key(SIGNS, chr(b[i])) {
+            append(out, SIGNS[chr(b[i])])
+            i += 1
+        } else { return none }
+    }
+    if i >= length(b) { return none }
+    return [bytes_to_string(out), at + 1 + length(bytes_to_string(b[:i])) + 1]
+}
+
+proc quoted(path) {
+    alloc odd := path == "" ? false : path[0] == "\""
+    for c in string_bytes(path) { if c < 32 or c == 92 or c >= 127 { odd := true } }
+    return odd ? patch.quoted(path, true) : path
+}

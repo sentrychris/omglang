@@ -1,0 +1,832 @@
+;;;omg
+
+# tools/git/commands/taking.omg: am, mailinfo and mailsplit
+#
+# `git am` makes commits of mails. While that goes on, .git/rebase-apply says
+# how far it is, in the same files as the git of others: the mails as 0001,
+# 0002 and so on, `next` and `last`, and for the one that is being taken who
+# wrote it (author-script), its message (final-commit) and the patch.
+#
+# `git rebase --apply` goes the same way with commits in place of mails; then
+# there is a file `rebasing`, and rebasing.omg does what is before and after.
+
+import "../../../std/files.omg" as tree_files
+import "../../unix/lib/cmd.omg" as cmd
+import "../applying.omg" as applying
+import "../changes.omg" as changes
+import "../colours.omg" as colours
+import "../commits.omg" as commits
+import "../committing.omg" as committing
+import "../config.omg" as config
+import "../dates.omg" as dates
+import "../hooks.omg" as hooks
+import "../hunks.omg" as hunks
+import "../ident.omg" as ident
+import "../index.omg" as index
+import "../locks.omg" as locks
+import "../mails.omg" as mails
+import "../merging.omg" as merging
+import "../message.omg" as message
+import "../modes.omg" as modes
+import "../options.omg" as options
+import "../packs.omg" as packs
+import "../patch.omg" as patch
+import "../paths.omg" as paths
+import "../refs.omg" as refs
+import "../repo.omg" as repo
+import "../say.omg" as say
+import "../sequence.omg" as sequence
+import "../solved.omg" as solved
+import "../sparse.omg" as sparse
+import "../store.omg" as store
+import "../switching.omg" as switching
+import "../trailers.omg" as trailers
+import "../work.omg" as work
+import "patching.omg" as patching
+
+alloc USAGE := "am [<options>] [(<mbox> | <Maildir>)...]\nam [<options>] (--continue | --skip | --abort)"
+
+alloc SPEC := "i,interactive b,binary 3,3way q,quiet s,signoff u,utf8 k,keep keep-non-patch m,message-id keep-cr c,scissors quoted-cr= whitespace= ignore-space-change ignore-whitespace " +
+    "directory= exclude= include= C= p= patch-format= reject resolvemsg= continue r,resolved skip abort quit show-current-patch: retry allow-empty committer-date-is-author-date ignore-date " +
+    "rerere-autoupdate S,gpg-sign: empty= n,no-verify verify"
+
+alloc DIR := "rebase-apply"
+
+proc file(name) { return repo.file(DIR + "/" + name) }
+proc has(name) { return file_exists(file(name)) }
+proc keep(name, data) { locks.plain(file(name), data) }
+proc kept(name) { return has(name) ? message.right(store.replaced(read_file(file(name)), "\n", "")) : "" }
+proc drop(names) { for n in names { if has(n) { file_remove(file(n)) } } }
+proc flag(yes) { return yes == true ? "t\n" : "f\n" }
+
+proc wrong_option(text) {
+    say.error(text)
+    say.leave(129)
+}
+
+# `over(verb)` goes on with a rebase.
+proc am(words, over) {
+    repo.need_work()
+    alloc o := options.read(words, SPEC, USAGE)
+    if o.gpg_sign != none and o.gpg_sign != false { say.die("signing commits is not there") }
+    if o.binary == true { say.err("The option -b/--binary does nothing any more. Please leave it out.\n") }
+    if o.empty != none and not (o.empty in ["stop", "drop", "keep"]) { wrong_option(f"invalid value for '--empty': '{o.empty}'") }
+    if o.show_current_patch != none and not (o.show_current_patch in [true, false, "diff", "raw"]) { wrong_option(f"invalid value for '--show-current-patch': '{o.show_current_patch}'") }
+    if o.quoted_cr != none and o.quoted_cr != false and not mails.is_returns(o.quoted_cr) { wrong_option(f"bad action '{o.quoted_cr}' for '--quoted-cr'") }
+    if o.patch_format != none and not (o.patch_format in ["mbox", "stgit", "stgit-series", "hg", "mboxrd"]) { wrong_option(f"invalid value for '--patch-format': '{o.patch_format}'") }
+
+    alloc verb := none
+    for g in o.given { if g[1] != false {
+        match g[0] {
+            case "continue" { verb := "continue" }
+            case "resolved" { verb := "continue" }
+            case "skip" { verb := "skip" }
+            case "abort" { verb := "abort" }
+            case "quit" { verb := "quit" }
+            case "retry" { verb := "retry" }
+            case "allow-empty" { verb := "allow-empty" }
+            case "show-current-patch" { verb := "show" }
+            else { }
+        }
+    } }
+    alloc s := {resolved: o.resolvemsg, code: 128, interactive: o.interactive == true, verify: o.no_verify != true and o.verify != false, empty: o.empty ?? "stop", same_date: o.committer_date_is_author_date == true, no_date: o.ignore_date == true, rebasing: false}
+
+    if is_dir(repo.file(DIR)) and has("last") {
+        if length(o.rest) > 0 or verb == none and not cmd.is_terminal(0) { say.die(f"previous rebase directory {repo.relative_file(repo.file(DIR))} still exists but mbox given.") }
+        if verb == none { verb := "retry" }
+        load(s)
+        if has("rebasing") { return over(verb) }
+        if o["3way"] != none { s.three := o["3way"] }
+        s.quiet := o.quiet ?? s.quiet
+        s.signoff := o.signoff ?? s.signoff
+        s.utf8 := o.utf8 ?? s.utf8
+    } else {
+        if is_dir(repo.file(DIR)) {
+            # something is left of one that did not begin
+            if verb == "abort" or verb == "quit" or verb == "skip" { return tree_files.remove_tree(repo.file(DIR)) }
+            say.die(f"Stray {repo.relative_file(repo.file(DIR))} directory found.\nUse \"git am --abort\" to remove it.")
+        }
+        if verb != none { say.die("Resolve operation not in progress, we are not resuming.") }
+        begin(s, o)
+        run(s, false)
+        return clear()
+    }
+    match verb {
+        case "continue" { go_on(s, false) }
+        case "allow-empty" { go_on(s, true) }
+        case "retry" { run(s, true) }
+        case "skip" { skip(s) }
+        case "abort" { abort() }
+        case "quit" { }
+        else { return show(s, o.show_current_patch) }
+    }
+    clear()
+}
+
+proc clear() { tree_files.remove_tree(repo.file(DIR)) }
+
+# --- beginning --------------------------------------------------------------------------------------------
+
+proc begin(s, o) {
+    s.quiet := o.quiet == true
+    s.three := o["3way"] ?? config.yes("am.threeway", false)
+    s.signoff := o.signoff == true or o.signoff == none and config.yes("format.signoff_for_am", false)
+    s.utf8 := o.utf8 != false
+    s.keep := o.keep_non_patch == true ? "b" : o.keep == true ? "t" : "f"
+    for g in o.given { if g[0] == "keep" { s.keep := g[1] ? "t" : "f" } elif g[0] == "keep-non-patch" { s.keep := g[1] ? "b" : "f" } }
+    s.id := o.message_id ?? config.yes("am.messageid", false)
+    s.scissors := o.scissors == none ? "" : o.scissors ? "t" : "f"
+    s.returns := o.quoted_cr == none or o.quoted_cr == false ? "" : o.quoted_cr
+    s.words := []
+    for g in o.given {
+        if g[0] in ["whitespace", "directory", "exclude", "include"] { append(s.words, f"--{g[0]}={g[1]}") } elif g[0] == "C" or g[0] == "p" { append(s.words, f"-{g[0]}{g[1]}") } elif g[0] in ["ignore-space-change", "ignore-whitespace", "reject"] and g[1] { append(s.words, "--" + g[0]) }
+    }
+    alloc list := o.rest
+    alloc form := o.patch_format ?? form_of(list)
+    if form == none {
+        say.err("Patch format detection failed.\n")
+        say.leave(128)
+    }
+    make_dir(repo.file(DIR))
+    alloc found := none
+    try { found := taken_apart(list, form, o.keep_cr ?? config.yes("am.keepcr", false)) } except e {
+        tree_files.remove_tree(repo.file(DIR))
+        say.error(cmd.why(e))
+        say.die("Failed to split patches.")
+    }
+    keep("applying", "")
+    keep_state(s, found, o.rerere_autoupdate)
+}
+
+# What is needed for going on later. `list`: the mails, as bytes.
+proc keep_state(s, list, solve) {
+    for i, b in list { cmd_put(file(number(i + 1)), b) }
+    s.last := length(list)
+    keep("threeway", flag(s.three))
+    keep("quiet", flag(s.quiet))
+    keep("sign", flag(s.signoff))
+    keep("utf8", flag(s.utf8))
+    keep("keep", s.keep + "\n")
+    keep("messageid", flag(s.id))
+    keep("scissors", s.scissors == "" ? "" : s.scissors + "\n")
+    keep("quoted-cr", s.returns == "" ? "" : s.returns + "\n")
+    keep("apply-opt", list_join([" " + quoted(w) for w in s.words], ""))
+    if solve != none { keep("rerere-autoupdate", flag(solve)) }
+    alloc head := refs.id("HEAD")
+    if head != none and not s.rebasing { refs.set("ORIG_HEAD", head, none, "") }
+    keep("abort-safety", (head ?? "") + "\n")
+    s.next := 1
+    keep("next", "1\n")
+    keep("last", f"{s.last}\n")
+}
+
+# The same for a rebase: `list` has commits, HEAD is where they are to go. `how`:
+# {quiet, signoff, same_date, no_date, solve, words: options for `git apply`}.
+proc begin_over(list, how) {
+    alloc s := {
+        quiet: how.quiet, three: true, signoff: how.signoff, utf8: true, keep: "f", id: false, scissors: "", returns: "", words: how.words, resolved: sequence.REBASE, code: 1, interactive: false,
+        verify: true, empty: "stop", same_date: how.same_date, no_date: how.no_date, rebasing: true
+    }
+    keep("rebasing", "")
+    keep_state(s, [string_bytes(f"From {c.id} Mon Sep 17 00:00:00 2001\nSubject: {commits.subject(c)}\n") for c in list], how.solve)
+    if how.same_date { keep("cdate_is_adate", "") }
+    if how.no_date { keep("ignore_date", "") }
+    return s
+}
+
+proc loaded_over() {
+    alloc s := {resolved: sequence.REBASE, code: 1, interactive: false, verify: true, empty: "stop", same_date: has("cdate_is_adate"), no_date: has("ignore_date"), rebasing: true}
+    load(s)
+    return s
+}
+
+proc cmd_put(path, b) {
+    alloc h := file_open(path, "wb")
+    try { file_write(h, b) } finally { file_close(h) }
+}
+
+proc number(n) { return patch.zeros(patch.padded(f"{n}", 4)) }
+
+# For the shell.
+proc quoted(text) { return "'" + store.replaced(text, "'", "'\\''") + "'" }
+
+proc unquoted(text) {
+    alloc out := []
+    alloc now := none
+    alloc inside := false
+    alloc i := 0
+    loop i < length(text) {
+        alloc c := text[i]
+        i += 1
+        if c == "'" {
+            inside := not inside
+            now := now ?? ""
+        } elif not inside and c == " " {
+            if now != none { append(out, now) }
+            now := none
+        } elif not inside and c == "\\" and i < length(text) {
+            now := (now ?? "") + text[i]
+            i += 1
+        } else { now := (now ?? "") + c }
+    }
+    if now != none { append(out, now) }
+    return out
+}
+
+proc load(s) {
+    s.next := int(kept("next"))
+    s.last := int(kept("last"))
+    s.three := kept("threeway") == "t"
+    s.quiet := kept("quiet") == "t"
+    s.signoff := kept("sign") == "t"
+    s.utf8 := kept("utf8") == "t"
+    s.keep := kept("keep")
+    s.id := kept("messageid") == "t"
+    s.scissors := kept("scissors")
+    s.returns := kept("quoted-cr")
+    s.words := unquoted(kept("apply-opt"))
+}
+
+# In which form the patches are: "mbox", "hg", "stgit", "stgit-series" or none.
+proc form_of(list) {
+    if length(list) == 0 or list[0] == "-" or is_dir(repo.whole(list[0])) { return "mbox" }
+    alloc lines := cmd.lines_of(file_of(list[0]))
+    alloc i := 0
+    loop i < length(lines) and patch.is_blank(lines[i]) { i += 1 }
+    if i == length(lines) { return "mbox" }
+    proc begins(k, word) { return k < length(lines) and hunks.begins(lines[k], word) }
+    if begins(i, "From ") or begins(i, "From: ") { return "mbox" }
+    if begins(i, "# This series applies on GIT commit") { return "stgit-series" }
+    if begins(i, "# HG changeset patch") { return "hg" }
+    if i + 2 < length(lines) and length(lines[i + 1]) == 0 { for word in ["From:", "Author:", "Date:"] { if begins(i + 2, word) { return "stgit" } } }
+    # lines as at the top of a mail, up to an empty one
+    for k in i..length(lines) {
+        alloc line := lines[k]
+        if patch.is_blank(line) { return k > i ? "mbox" : none }
+        if not mails.is_key(line) and not (k > i and (line[0] == 32 or line[0] == 9)) { return none }
+    }
+    return "mbox"
+}
+
+proc file_of(name) {
+    try { return name == "-" ? cmd.all_of("-") : packs.whole(repo.whole(name)) } except e { say.die(f"could not open '{name}' for reading: {cmd.why(e)}") }
+}
+
+# The mails, each on its own.
+proc taken_apart(list, form, returns) {
+    if length(list) == 0 { list := ["-"] }
+    alloc out := []
+    for name in list {
+        if name != "-" and not file_exists(repo.whole(name)) and not is_dir(repo.whole(name)) { raise(f"cannot stat {name}: No such file or directory") }
+        match form {
+            case "stgit" { append(out, from_stgit(file_of(name))) }
+            case "hg" { append(out, from_hg(file_of(name))) }
+            case "stgit-series" {
+                if length(list) != 1 { raise("Only one StGIT patch series can be applied at once") }
+                alloc at := length(name)
+                loop at > 0 and name[at - 1] != "/" { at -= 1 }
+                for line in cmd.lines_of(file_of(name)) { if length(line) > 0 and line[0] != 35 { append(out, from_stgit(file_of(name[:at] + bytes_to_string(line)))) } }
+            }
+            else { for b in all_in(name, {returns: returns, quoted: form == "mboxrd", bare: true}) { append(out, b) } }
+        }
+    }
+    return out
+}
+
+# The mails of a mailbox, or of a folder with one file for each (Maildir).
+proc all_in(name, o) {
+    if name == "-" or not is_dir(repo.whole(name)) { return mails.split(name == "-" ? cmd.all_of("-") : file_of(name), o) ?? raise("corrupt mailbox") }
+    alloc files := []
+    for part in ["cur", "new"] {
+        alloc dir := repo.whole(name) + "/" + part
+        if is_dir(dir) { for f in read_dir(dir) { if f[0] != "." { append(files, dir + "/" + f) } } }
+    }
+    files := cmd.sorted(files, proc(a, b) { return by_numbers(a, b) < 0 })
+    alloc out := []
+    for f in files {
+        alloc b := packs.whole(f)
+        append(out, o.returns ? b : cmd.join([mails.without_return(l) for l in patch.split(b)]))
+    }
+    return out
+}
+
+# 9 comes before 10.
+proc by_numbers(a, b) {
+    alloc i := 0
+    alloc k := 0
+    proc is_digit(c) { return c >= "0" and c <= "9" }
+    proc end_of(text, at) {
+        loop at < length(text) and is_digit(text[at]) { at += 1 }
+        return at
+    }
+    loop i < length(a) and k < length(b) {
+        if is_digit(a[i]) and is_digit(b[k]) {
+            alloc x := end_of(a, i)
+            alloc y := end_of(b, k)
+            alloc n := int(a[i:x])
+            alloc m := int(b[k:y])
+            if n != m { return n < m ? -1 : 1 }
+            i := x
+            k := y
+            continue
+        }
+        if a[i] != b[k] { return a[i] < b[k] ? -1 : 1 }
+        i += 1
+        k += 1
+    }
+    return length(a) - i - length(b) + k
+}
+
+proc from_stgit(b) {
+    alloc out := []
+    alloc in_head := true
+    alloc titled := false
+    for line in patch.split(b) {
+        if not in_head { append(out, line) } elif patch.is_blank(line) { continue } elif hunks.begins(line, "Author:") {
+            append(out, string_bytes("From:"))
+            append(out, line[7:])
+        } elif hunks.begins(line, "From") or hunks.begins(line, "Date") { append(out, line) } elif not titled {
+            append(out, string_bytes("Subject: "))
+            append(out, line)
+            titled := true
+        } else {
+            in_head := false
+            append(out, to_bytes([10]))
+            append(out, line)
+        }
+    }
+    return cmd.join(out)
+}
+
+# "# User A <a@b>" and "# Date 1000000000 -7200", which is seconds west.
+proc from_hg(b) {
+    alloc out := []
+    alloc lines := patch.split(b)
+    alloc i := 0
+    loop i < length(lines) and lines[i][0] == 35 {
+        alloc text := hunks.text_of(lines[i])
+        i += 1
+        if text[:7] == "# User " { append(out, string_bytes(f"From: {text[7:]}\n")) } elif text[:7] == "# Date " {
+            alloc words := store.split(text[7:], " ")
+            if length(words) != 2 { raise("invalid Date line") }
+            alloc sec := 0
+            alloc west := 0
+            try {
+                sec := int(words[0])
+                west := int(words[1])
+            } except e { raise("invalid timestamp") }
+            append(out, string_bytes(f"Date: {dates.text(sec, dates.zone_text(-west), "rfc")}\n"))
+        }
+    }
+    append(out, to_bytes([10]))
+    return cmd.join([*out, *lines[i:]])
+}
+
+# --- one after the other ----------------------------------------------------------------------------------
+
+proc say_so(s, text) { if not s.quiet { cmd.text(text + "\n") } }
+
+# Stops here; the user has to go on. The last lines say how.
+proc stop(s, is_empty) {
+    if s.resolved != none and s.resolved != false {
+        cmd.text(s.resolved + "\n")
+        if is_empty and s.rebasing { cmd.text("To keep it although it changes nothing, use \"git am --allow-empty\".\n") }
+    } else {
+        cmd.text("Go on with \"git am --continue\" when this is solved.\nTo leave this patch out, use \"git am --skip\".\n")
+        if is_empty { cmd.text("To make a commit without changes of it, use \"git am --allow-empty\".\n") }
+        cmd.text("To have the branch back as it was, use \"git am --abort\".\n")
+    }
+    say.leave(s.code)
+}
+
+proc head_tree() {
+    alloc head := refs.id("HEAD")
+    return head == none ? "" : commits.read(head).tree
+}
+
+# path: [path, mode, id]
+proc files_by_name(tree) { return {f[0]: f for f in changes.files_of(tree, paths.everything())} }
+
+# Looks at the mail that is next. False if it is to be left out.
+proc open_mail(s) {
+    if s.rebasing { return open_commit(s) }
+    alloc how := mails.usual()
+    how.keep := s.keep == "t" ? "all" : s.keep == "b" ? "other" : ""
+    if not s.utf8 { how.set := none }
+    if s.scissors != "" { how.cut := s.scissors == "t" }
+    how.id := s.id
+    if s.returns != "" { how.returns := s.returns }
+    alloc m := mails.read(cmd.needed(file(number(s.next))), how)
+    if not m.good { say.die("could not parse patch") }
+    cmd_put(file("info"), string_bytes(mails.told(m)))
+    cmd_put(file("msg"), m.text)
+    cmd_put(file("patch"), m.patch)
+    if m.name == "Mail System Internal Data" { return false }
+    alloc text := message.cleaned((m.subject ?? "") + "\n\n" + bytes_to_string(m.text), "whitespace")
+    if s.signoff { text := trailers.with_line(text, message.signature()) }
+    keep_author(m.name, m.email, m.date ?? "")
+    keep("final-commit", text)
+    return true
+}
+
+proc keep_author(name, email, date) { keep("author-script", f"GIT_AUTHOR_NAME={quoted(name)}\nGIT_AUTHOR_EMAIL={quoted(email)}\nGIT_AUTHOR_DATE={quoted(date)}\n") }
+
+# The same for a commit: everything comes from the commit itself, so that
+# nothing is lost on the way.
+proc open_commit(s) {
+    alloc c := commits.read(repo.trimmed(read_file(file(number(s.next)))[5:45]))
+    alloc who := ident.read(c.author)
+    keep_author(who.name, who.email, f"@{who.sec} {who.zone}")
+    keep("final-commit", s.signoff ? trailers.with_line(bytes_to_string(c.message), message.signature()) : c.message)
+    colours.stop("diff")
+    alloc how := patch.usual()
+    how.before := "a/"
+    how.after := "b/"
+    how.whole_ids := true
+    how.binary := true
+    alloc list := changes.between_trees(length(c.parents) == 0 ? "" : commits.read(c.parents[0]).tree, c.tree, paths.everything())
+    cmd_put(file("patch"), cmd.caught(proc() { for x in list { patch.put(x, how) } }))
+    keep("original-commit", c.id + "\n")
+    refs.set("REBASE_HEAD", c.id, none, "")
+    return true
+}
+
+# From the mail that is next to the last. `again` is for one that was looked
+# at already and may have been changed since.
+proc run(s, again) {
+    index.load()
+    drop(["dirtyindex"])
+    alloc tree := head_tree()
+    alloc dirty := changes.in_index(tree, paths.everything())
+    if length(dirty) > 0 or length(index.merging()) > 0 {
+        keep("dirtyindex", "t\n")
+        say.die(f"Dirty index: cannot apply patches (dirty: {list_join([patch.name(c.path) for c in dirty], " ")})")
+    }
+    loop s.next <= s.last {
+        if not has(number(s.next)) {
+            forward(s)
+            continue
+        }
+        if again { check_state() } elif not open_mail(s) {
+            forward(s)
+            continue
+        }
+        again := false
+        if s.interactive and not wanted(s) {
+            forward(s)
+            continue
+        }
+        take(s)
+        forward(s)
+    }
+}
+
+proc check_state() {
+    if not has("final-commit") { say.die(f"cannot resume: {repo.relative_file(file("final-commit"))} does not exist.") }
+    if not has("author-script") { say.die(f"cannot resume: {repo.relative_file(file("author-script"))} does not exist.") }
+}
+
+proc forward(s) {
+    drop(["author-script", "final-commit", "info", "msg", "patch", "original-commit", "patch-merge-index"])
+    s.next += 1
+    keep("next", f"{s.next}\n")
+    keep("abort-safety", (refs.id("HEAD") ?? "") + "\n")
+}
+
+proc subject() { return message.subject(read_file(file("final-commit"))) }
+
+proc take(s) {
+    alloc about := subject()
+    if file_info(file("patch")).size == 0 {
+        if s.empty == "drop" { return say_so(s, f"Skipping: {about}") }
+        if s.empty == "keep" {
+            say_so(s, f"Creating an empty commit: {about}")
+            return commit(s)
+        }
+        cmd.text("Patch is empty.\n")
+        return stop(s, true)
+    }
+    if s.verify and hooks.find("applypatch-msg") != none {
+        if hooks.run("applypatch-msg", [repo.relative_file(file("final-commit"))], "", {}) != 0 { say.leave(1) }
+        about := subject()
+    }
+    say_so(s, f"Applying: {about}")
+    alloc b := cmd.needed(file("patch"))
+    alloc good := applied(s, b)
+    if not good and s.three {
+        good := by_merge(s, b, about)
+        if good and length(changes.in_index(head_tree(), paths.everything())) == 0 { return say_so(s, "No changes -- Patch already applied.") }
+    }
+    if not good {
+        cmd.text(f"Patch failed at {number(s.next)} {about}\n")
+        if config.yes("advice.amworkdir", true) and config.yes("advice.mergeconflict", true) { say.hint("Use 'git am --show-current-patch=diff' to see the failed patch") }
+        return stop(s, false)
+    }
+    commit(s)
+}
+
+# The settings that go to `git apply`.
+proc how_to_apply(s) {
+    alloc o := options.read(s.words, "whitespace= ignore-space-change ignore-whitespace directory= exclude= include= C= p= reject", USAGE)
+    alloc how := patching.settings()
+    patching.common(how, o)
+    how.prefix := ""                   # all of the tree, wherever the user stands
+    how.reject := o.reject == true
+    how.loud := how.reject ? 1 : 0
+    return how
+}
+
+proc applied(s, b) {
+    alloc how := how_to_apply(s)
+    how.index := true
+    if how.blanks == "" { how.blanks := "warn" }
+    # nobody wants to hear about it when there is another way
+    if s.three { how.loud := -1 }
+    index.forget()
+    return applying.run([[b, repo.relative_file(file("patch"))]], how, none) == 0
+}
+
+# The patch says from which contents it was made. When those are here, it can
+# be applied to them, and what it does is then merged with what we have.
+proc by_merge(s, b, about) {
+    alloc how := how_to_apply(s)
+    how.cached := true
+    how.reject := false
+    how.loud := 0
+    if how.blanks == "" { how.blanks := "warn" }
+    # said now if it is a reason not to take the patch, otherwise later
+    alloc strict := how.blanks[:5] == "error"
+    alloc told := {faults: 0, mended: 0}
+    alloc a := applying.Applier({**how, loud: strict ? 0 : -1}, told)
+    a.add(b, repo.relative_file(file("patch")))
+    if strict and told.faults > 0 { return applying.blanks_told(told, how) }
+    alloc lock := index.take_lock()
+    index.forget()
+    index.load()
+    alloc ours := head_tree()
+    alloc old := {}
+    proc lost(text) {
+        say.error(text)
+        say.error("Repository lacks necessary blobs to fall back on 3-way merge.")
+        locks.drop(lock)
+        index.forget()
+        return false
+    }
+    for p in a.list {
+        if p.old == none { continue }
+        alloc e := index.find(p.old)
+        # one that only gets another mode or name says nothing about it
+        alloc id := p.old_id == "" ? (e == none ? none : e.id) : applying.found_blob(p.old_id)
+        if id == none { return lost(f"sha1 information is lacking or useless ({p.old}).") }
+        old[p.old] := index.entry(p.old, p.old_mode == 0 ? (e == none ? modes.FILE : e.mode) : p.old_mode, id, 0)
+    }
+    say_so(s, "Using index info to reconstruct a base tree...")
+    index.clear()
+    for path in dict_keys(old) { index.put(old[path]) }
+    alloc base := index.write_tree()
+    if not s.quiet {
+        alloc now := files_by_name(ours)
+        for path in cmd.sorted(dict_keys(old), proc(x, y) { return x < y }) {
+            if not has_key(now, path) { cmd.text(f"A\t{patch.name(path)}\n") } elif now[path][2] != old[path].id or now[path][1] != old[path].mode { cmd.text(f"M\t{patch.name(path)}\n") }
+        }
+    }
+    told := {faults: 0, mended: 0}
+    a := applying.Applier(how, told)
+    a.add(b, repo.relative_file(file("patch")))
+    if told.faults > 0 { applying.blanks_told(told, how) }
+    alloc is_good := a.check()
+    if is_good { a.write() }
+    if not is_good {
+        say.error("Did you hand edit your patch?\nIt does not apply to blobs recorded in its index.")
+        locks.drop(lock)
+        index.forget()
+        return false
+    }
+    alloc theirs := index.write_tree()
+    say_so(s, "Falling back to patching base and 3-way merge...")
+    index.forget()
+    index.load()
+    alloc m := merging.usual()
+    m.names := ["HEAD", "constructed merge base", about]
+    alloc r := merging.merge(base, ours, theirs, m)
+    if not merging.land(r, ours, "merge", "merge") {
+        say.err("Aborting\n")
+        locks.drop(lock)
+        say.error("Failed to merge in the changes.")
+        return false
+    }
+    index.save(lock, work.still_same)
+    if not s.quiet { merging.tell(r) }
+    if not r.clean {
+        solved.look(has("rerere-autoupdate") ? kept("rerere-autoupdate") == "t" : none)
+        say.error("Failed to merge in the changes.")
+    }
+    return r.clean
+}
+
+proc author(s) {
+    alloc v := {}
+    alloc text := read_file(file("author-script"))
+    for line in message.lines_of(text) {
+        alloc eq := str_find(line, "=")
+        if eq > 0 { v[line[:eq]] := list_join(unquoted(line[eq + 1:]), " ") }
+    }
+    for key in ["GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_DATE"] { if not has_key(v, key) { say.die("unable to parse author script") } }
+    alloc said := v["GIT_AUTHOR_DATE"]
+    alloc sec := dates.now()
+    alloc date := said == "" or s.no_date ? [sec, dates.zone_here(sec)] : dates.exact(said)
+    if date == none { say.die(f"invalid date format: {said}") }
+    alloc name := ident.clean(v["GIT_AUTHOR_NAME"])
+    alloc email := ident.clean(v["GIT_AUTHOR_EMAIL"])
+    if name == "" { say.die(f"empty ident name (for <{email}>) not allowed") }
+    return {name: name, email: email, sec: date[0], zone: date[1]}
+}
+
+proc commit(s) {
+    if s.verify and hooks.run("pre-applypatch", [], "", {}) != 0 { say.leave(1) }
+    index.forget()
+    index.load()
+    alloc tree := index.write_tree()
+    alloc head := refs.id("HEAD")
+    if head == none and not s.quiet { say.err("applying to an empty history\n") }
+    alloc who := author(s)
+    if s.same_date { committing.st.committer := ident.line({**ident.of("committer", none), sec: who.sec, zone: who.zone}) }
+    alloc action := env_get("GIT_REFLOG_ACTION") ?? (s.rebasing ? "rebase" : "am")
+    alloc id := committing.make(tree, head == none ? [] : [head], ident.line(who), cmd.needed(file("final-commit")), s.rebasing ? action + " (pick)" : action, [])
+    committing.st.committer := none
+    if s.rebasing { keep("rewritten", (has("rewritten") ? read_file(file("rewritten")) : "") + f"{kept("original-commit")} {id}\n") }
+    hooks.run("post-applypatch", [], "", {})
+}
+
+# --- going on --------------------------------------------------------------------------------------------------
+
+proc go_on(s, may_be_empty) {
+    check_state()
+    say_so(s, f"Applying: {subject()}")
+    index.load()
+    if length(index.merging()) > 0 {
+        cmd.text("You still have unmerged paths in your index.\n\"git add\" each file that is solved, or \"git rm\" one that is to go.\n")
+        return stop(s, false)
+    }
+    if length(changes.in_index(head_tree(), paths.everything())) == 0 {
+        if may_be_empty and file_info(file("patch")).size == 0 { cmd.text("No changes - recorded it as an empty commit.\n") } else {
+            cmd.text("No changes - did you forget to use 'git add'?\nIf there is nothing to add, something else may have made the same change\nalready: then leave this patch out.\n")
+            return stop(s, false)
+        }
+    }
+    if s.interactive and not wanted(s) {
+        forward(s)
+        return run(s, false)
+    }
+    solved.look(none)
+    commit(s)
+    forward(s)
+    run(s, false)
+}
+
+# Takes back what the index has and `old` has not, and leaves all the rest.
+proc clean_up(tree) {
+    alloc lock := index.take_lock()
+    index.forget()
+    index.load()
+    alloc now := head_tree()
+    alloc was := files_by_name(now)
+    alloc odd := {}
+    for path in index.merging() { odd[path] := true }
+    for c in changes.in_index(now, paths.everything()) { odd[c.path] := true }
+    for path in dict_keys(odd) {
+        index.remove(path)
+        if has_key(was, path) {
+            alloc e := index.entry(path, was[path][1], was[path][2], 0)
+            sparse.write(e)
+            index.put(e)
+        } else { work.remove(path) }
+    }
+    if tree != now {
+        alloc p := switching.plan(now, tree)
+        if not switching.is_free(p) {
+            switching.complain(p, "checkout", "switch branches")
+            locks.drop(lock)
+            say.die("failed to clean index")
+        }
+        switching.go(p)
+    }
+    index.save(lock, work.still_same)
+}
+
+proc skip(s) {
+    solved.clear()
+    clean_up(head_tree())
+    forward(s)
+    run(s, false)
+}
+
+proc abort() {
+    solved.clear()
+    alloc head := refs.id("HEAD")
+    alloc known := kept("abort-safety")
+    alloc is_dirty := has("dirtyindex")
+    if is_dirty or known != (head ?? "") {
+        if not is_dirty { say.warning("HEAD has moved since 'am' stopped, so it stays where it is and does not\ngo back to ORIG_HEAD.") }
+        return none
+    }
+    alloc before := none
+    # without an ORIG_HEAD the branch began with the first patch
+    if file_exists(repo.file("ORIG_HEAD")) { before := refs.id("ORIG_HEAD") }
+    clean_up(before == none ? "" : commits.read(before).tree)
+    if before != none { refs.set("HEAD", before, head, "am --abort") } elif head != none { refs.remove([refs.head_branch()]) }
+}
+
+proc show(s, how) {
+    cmd.put(cmd.needed(file(how == "diff" ? "patch" : number(s.next))))
+}
+
+# --- asking for each ------------------------------------------------------------------------------------------------
+
+proc wanted(s) {
+    loop true {
+        cmd.text("Commit Body is:\n--------------------------\n" + read_file(file("final-commit")) + "--------------------------\nApply? [y]es/[n]o/[e]dit/[v]iew patch/[a]ccept all: ")
+        cmd.flush()
+        alloc line := stdin_readline()
+        if line == false { say.die("could not read from the terminal") }
+        match config.small(line[:1]) {
+            case "y" { return true }
+            case "a" {
+                s.interactive := false
+                return true
+            }
+            case "n" { return false }
+            case "e" { message.edit(file("final-commit"), message.editor()) }
+            case "v" { cmd.put(cmd.needed(file("patch"))) }
+            else { }
+        }
+    }
+}
+
+# --- mailinfo and mailsplit ------------------------------------------------------------------------------------------
+
+proc mailinfo(words) {
+    repo.find()
+    alloc o := options.read(words, "k b m,message-id u n encoding= scissors quoted-cr=", "mailinfo [<options>] <msg> <patch> < mail >info")
+    if length(o.rest) != 2 { say.usage(options.shown("mailinfo [<options>] <msg> <patch> < mail >info")) }
+    alloc how := mails.usual()
+    if o.k == true { how.keep := "all" } elif o.b == true { how.keep := "other" }
+    for g in o.given { if g[0] == "n" { how.set := none } elif g[0] == "encoding" { how.set := g[1] } elif g[0] == "u" { how.set := config.get("i18n.commitencoding", "UTF-8") } }
+    if o.scissors != none { how.cut := o.scissors }
+    how.id := o.message_id == true
+    if o.quoted_cr != none {
+        if not mails.is_returns(o.quoted_cr) { wrong_option(f"bad action '{o.quoted_cr}' for '--quoted-cr'") }
+        how.returns := o.quoted_cr
+    }
+    alloc m := mails.read(cmd.all_of("-"), how)
+    cmd_put(repo.whole(o.rest[0]), m.text)
+    cmd_put(repo.whole(o.rest[1]), m.patch)
+    cmd.text(mails.told(m))
+    if not m.good { say.leave(1) }
+}
+
+proc mailsplit(words) {
+    repo.find()
+    alloc usage := "mailsplit [-d<prec>] [-f<n>] [-b] [--keep-cr] -o<directory> [(<mbox>|<Maildir>)...]"
+    # its options are of the short kind, with what belongs to them behind them
+    alloc how := {returns: false, quoted: false, bare: false}
+    alloc wide := 4
+    alloc from := 0
+    alloc dir := none
+    alloc rest := []
+    alloc i := 0
+    loop i < length(words) {
+        alloc w := words[i]
+        i += 1
+        if w[:1] != "-" or w == "-" {
+            append(rest, w)
+            continue
+        }
+        if w == "--" {
+            rest := [*rest, *words[i:]]
+            break
+        }
+        if w == "--keep-cr" { how.returns := true } elif w == "--mboxrd" { how.quoted := true } elif w == "-b" { how.bare := true } elif w[:2] == "-d" { wide := options.number(w[2:], "d") } elif w[:2] == "-f" { from := options.number(w[2:], "f") } elif w[:2] == "-o" { dir := w[2:] } else { say.die(f"unknown option: {w}") }
+    }
+    if wide < 3 or wide > 9 { say.usage(options.shown(usage)) }
+    if dir == none or dir == "" { say.usage(options.shown(usage)) }
+    if length(rest) == 0 { rest := ["-"] }
+    alloc count := from
+    for name in rest {
+        if name != "-" and not file_exists(repo.whole(name)) and not is_dir(repo.whole(name)) {
+            say.error(f"cannot stat {name}: No such file or directory")
+            say.leave(1)
+        }
+        alloc list := name == "-" or not is_dir(repo.whole(name)) ? mails.split(name == "-" ? cmd.all_of("-") : file_of(name), how) : all_in(name, how)
+        if list == none {
+            say.err("corrupt mailbox\n")
+            say.error(f"cannot split patches from {name == "-" ? "stdin" : name}")
+            say.leave(1)
+        }
+        for b in list {
+            count += 1
+            cmd_put(repo.whole(dir) + "/" + patch.zeros(patch.padded(f"{count}", wide)), b)
+        }
+    }
+    cmd.text(f"{count - from}\n")
+}

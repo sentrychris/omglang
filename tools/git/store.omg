@@ -1,0 +1,365 @@
+;;;omg
+
+# tools/git/store.omg: where all objects are
+#
+# An object is a commit, a tree (a folder), a blob (the content of a file) or a
+# tag. Each is in a file of its own, or with others in a pack. Objects never
+# change: another content has another name.
+
+import "../lib/deflate.omg" as deflate
+import "../lib/inflate.omg" as inflate
+import "../unix/lib/cmd.omg" as cmd
+import "ids.omg" as ids
+import "packs.omg" as packs
+
+# `dirs` are the folders with objects, our own first. `made` has what this
+# program wrote or was told, for things that are not to be kept.
+#
+# `swaps` says which objects stand in for others (`git replace`), once somebody
+# has asked: `find_swaps` looks for them. `plain`: they do not count now.
+# `only_here`: what is written now is for this program and goes to no disk.
+# `forget` is called when that changes. `growing` are packs that are just being
+# written (growing.omg).
+alloc st := {dirs: [], packs: none, made: {}, level: 4, swaps: none, find_swaps: none, plain: false, only_here: false, forget: [], growing: []}
+
+proc open(dir) {
+    st.dirs := []
+    st.packs := none
+    st.made := {}
+    st.swaps := none
+    add(dir, 0)
+    alloc more := env_get("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+    if more != none { for path in split(more, ":") { if path != "" { add(path, 1) } } }
+}
+
+proc split(text, sign) {
+    alloc out := []
+    alloc from := 0
+    loop true {
+        alloc end := str_find(text, sign, from)
+        if end < 0 { break }
+        append(out, text[from:end])
+        from := end + length(sign)
+    }
+    append(out, text[from:])
+    return out
+}
+
+proc replaced(text, old, new) { return list_join(split(text, old), new) }
+
+# A folder with objects, and those that it says it borrows from.
+proc add(dir, depth) {
+    for d in st.dirs { if d == dir { return none } }
+    append(st.dirs, dir)
+    alloc others := dir + "/info/alternates"
+    if depth > 5 or not file_exists(others) { return none }
+    for line in split(read_file(others), "\n") {
+        if line == "" or line[0] == "#" { continue }
+        add(line[0] == "/" ? line : dir + "/" + line, depth + 1)
+    }
+}
+
+proc packed() {
+    if st.packs == none {
+        alloc found := []
+        for dir in st.dirs {
+            alloc names := []
+            try { names := read_dir(dir + "/pack") } except e { }
+            for name in names {
+                if length(name) < 5 or name[length(name) - 4:] != ".idx" { continue }
+                alloc path := dir + "/pack/" + name[:length(name) - 4]
+                if file_exists(path + ".pack") { append(found, [file_mtime(path + ".pack"), path]) }
+            }
+        }
+        st.packs := [packs.Pack(f[1]) for f in cmd.sorted(found, proc(a, b) { return a[0] > b[0] })]
+    }
+    return st.packs
+}
+
+# Look again, since somebody may have packed them in the meantime.
+proc again() {
+    if st.packs != none { for p in st.packs { p.close() } }
+    st.packs := none
+}
+
+proc loose(dir, id) { return dir + "/" + id[:2] + "/" + id[2:] }
+
+# [pack, place] or none.
+proc in_pack(id) {
+    alloc raw := ids.raw(id)
+    for p in st.growing {
+        alloc at := p.find(raw)
+        if at >= 0 { return [p, p.place(at)] }
+    }
+    alloc list := packed()
+    for i, p in list {
+        alloc at := p.find(raw)
+        if at >= 0 {
+            # the next one is probably in the same
+            if i > 0 {
+                list_pop(list, i)
+                st.packs := [p, *list]
+            }
+            return [p, p.place(at)]
+        }
+    }
+    return none
+}
+
+# [kind, content] of a file with one object.
+proc unpacked(b, id) {
+    if length(b) < 8 { raise(f"object {id} is empty") }
+    alloc r := inflate.inflate(b, 2, 0)
+    if r == false { raise(f"object {id} is broken") }
+    alloc all := r[0]
+    alloc i := 0
+    loop i < length(all) and all[i] != 32 { i += 1 }
+    alloc kind := bytes_to_string(all[:i])
+    alloc size := 0
+    i += 1
+    loop i < length(all) and all[i] != 0 {
+        size := size * 10 + all[i] - 48
+        i += 1
+    }
+    if length(all) - i - 1 != size { raise(f"object {id} is broken") }
+    return [kind, all[i + 1:]]
+}
+
+# Nothing and an empty folder are there without being kept.
+alloc NO_TEXT := ids.of("blob", to_bytes([]))
+alloc NO_FILES := ids.of("tree", to_bytes([]))
+
+proc has(id) { return has_key(st.made, id) or empty(id) != none or is_kept(id) }
+
+proc empty(id) { return id == NO_TEXT ? ["blob", to_bytes([])] : id == NO_FILES ? ["tree", to_bytes([])] : none }
+
+proc is_kept(id) {
+    if in_pack(id) != none { return true }
+    for dir in st.dirs { if file_exists(loose(dir, id)) { return true } }
+    return false
+}
+
+# --- objects that stand in for others ---
+
+# The object that is meant when somebody asks for this one.
+proc meant(id) {
+    if st.plain { return id }
+    if st.swaps == none {
+        st.swaps := {}
+        if st.find_swaps != none { st.swaps := st.find_swaps() }
+    }
+    alloc n := 0
+    loop has_key(st.swaps, id) {
+        id := st.swaps[id]
+        n += 1
+        if n > 5 { raise(f"replace depth too high for object {id}") }
+    }
+    return id
+}
+
+# Does something with the objects as they really are: whatever counts them,
+# packs them or sends them away wants that.
+proc plainly(work) {
+    alloc was := st.plain
+    set_plain(true)
+    try { return work() } finally { set_plain(was) }
+}
+
+proc set_plain(yes) {
+    alloc is_same := st.plain == yes or st.swaps != none and length(st.swaps) == 0
+    st.plain := yes
+    if not is_same { for f in st.forget { f() } }
+}
+
+# --- reading ---
+
+# [kind, content], or none if there is no such object.
+proc look(id) { return really(meant(id)) }
+
+proc really(id) {
+    if has_key(st.made, id) { return st.made[id] }
+    for turn in 0..2 {
+        alloc p := in_pack(id)
+        if p != none { return p[0].read(p[1], really) }
+        for dir in st.dirs {
+            alloc path := loose(dir, id)
+            if file_exists(path) { return unpacked(packs.whole(path), id) }
+        }
+        if turn == 0 { again() }
+    }
+    return empty(id)
+}
+
+# [kind, size], or none.
+proc about(id) {
+    id := meant(id)
+    if has_key(st.made, id) { return [st.made[id][0], length(st.made[id][1])] }
+    alloc p := in_pack(id)
+    if p != none { return p[0].about(p[1], really) }
+    alloc r := really(id)
+    return r == none ? none : [r[0], length(r[1])]
+}
+
+proc kind(id) {
+    alloc r := about(id)
+    return r == none ? none : r[0]
+}
+
+# The content of an object that has to be there and be of that kind.
+proc read(id, kind) {
+    alloc r := look(id)
+    if r == none { raise(f"object {id} is not there") }
+    if r[0] != kind { raise(f"object {id} is a {r[0]}, not a {kind}") }
+    return r[1]
+}
+
+# Keeps an object. Returns its name.
+proc write(kind, content) {
+    if st.only_here { return pretend(kind, content) }
+    alloc head := string_bytes(f"{kind} {length(content)}\0")
+    alloc id := ids.at(ids.sum([head, content]), 0)
+    if not is_kept(id) { put_loose(id, head + content) }
+    return id
+}
+
+proc put_loose(id, all) {
+    alloc dir := st.dirs[0] + "/" + id[:2]
+    if not is_dir(dir) { make_dir(dir) }
+    alloc temporary := f"{dir}/tmp_obj_{getpid()}"
+    alloc h := file_open(temporary, "wb", 0o444)
+    try { file_write(h, deflate.zlib_with(all, st.level)) } finally { file_close(h) }
+    file_rename(temporary, loose(st.dirs[0], id))
+}
+
+# Gives an object of a pack a file of its own, which looks as if it had been written
+# at that time (ms).
+proc loosen(id, time) {
+    alloc path := loose(st.dirs[0], id)
+    if file_exists(path) { return none }
+    alloc r := really(id)
+    if r == none { return none }
+    put_loose(id, string_bytes(f"{r[0]} {length(r[1])}\0") + r[1])
+    file_set_mtime(path, time)
+}
+
+# The same, but only for as long as this program runs.
+proc pretend(kind, content) {
+    alloc id := ids.of(kind, content)
+    if not has(id) { st.made[id] := [kind, content] }
+    return id
+}
+
+# The names of all objects that begin with those signs.
+proc beginning(text) {
+    alloc seen := {}
+    for id in dict_keys(st.made) { if id[:length(text)] == text { seen[id] := true } }
+    alloc low := ids.raw(text + ids.NONE[length(text):])
+    for p in packed() {
+        p.open_index()
+        alloc lo := p.from(low[0])
+        alloc hi := length(text) >= 2 ? p.from(low[0] + 1) : p.count
+        # the first that is not before it
+        loop lo < hi {
+            alloc mid := (lo + hi) // 2
+            if p.name(mid) < text { lo := mid + 1 } else { hi := mid }
+        }
+        loop lo < p.count {
+            alloc name := p.name(lo)
+            if name[:length(text)] != text { break }
+            seen[name] := true
+            lo += 1
+        }
+    }
+    for dir in st.dirs {
+        for sub in length(text) >= 2 ? [text[:2]] : folders(dir) {
+            if not is_dir(dir + "/" + sub) { continue }
+            for name in read_dir(dir + "/" + sub) {
+                alloc id := sub + name
+                if length(id) == 40 and id[:length(text)] == text { seen[id] := true }
+            }
+        }
+    }
+    return cmd.sorted(dict_keys(seen), proc(a, b) { return a < b })
+}
+
+# The names of all objects, wherever they are.
+proc every() {
+    alloc seen := {}
+    for p in packed() {
+        p.open_index()
+        for i in 0..p.count { seen[p.name(i)] := true }
+    }
+    for dir in st.dirs {
+        for sub in folders(dir) { for name in read_dir(dir + "/" + sub) { if length(name) == 38 and ids.is_hex(name) { seen[sub + name] := true } } }
+    }
+    return dict_keys(seen)
+}
+
+# How many bytes an object takes on the disk.
+proc disk_size(id) {
+    alloc p := in_pack(id)
+    if p == none {
+        for dir in st.dirs { if file_exists(loose(dir, id)) { return file_info(loose(dir, id)).size } }
+        return 0
+    }
+    return p[0].at_place(p[1])[1] - p[1]
+}
+
+# The object on which this one is built in a pack, or none.
+proc made_from(id) {
+    alloc p := in_pack(id)
+    return p == none ? none : p[0].base_of(p[1])
+}
+
+# The folders with objects in files of their own.
+proc folders(dir) {
+    if not is_dir(dir) { return [] }
+    return [name for name in read_dir(dir) if length(name) == 2 and ids.is_hex(name)]
+}
+
+# The names of all of those in our own folder.
+proc all_loose() {
+    alloc out := []
+    for sub in folders(st.dirs[0]) {
+        for name in read_dir(st.dirs[0] + "/" + sub) { if length(name) == 38 and ids.is_hex(name) { append(out, sub + name) } }
+    }
+    return out
+}
+
+# How many signs a name needs so that no other object begins the same way.
+proc short(id, least) {
+    if least >= 40 { return id }
+    alloc raw := ids.raw(id)
+    alloc most := least
+    for p in packed() {
+        p.open_index()
+        # its neighbours in the order of the names
+        alloc lo := p.from(raw[0])
+        alloc hi := p.from(raw[0] + 1)
+        alloc first := lo
+        alloc last := hi
+        loop lo < hi {
+            alloc mid := (lo + hi) // 2
+            if p.name(mid) < id { lo := mid + 1 } else { hi := mid }
+        }
+        for i in [lo - 1, lo, lo + 1] {
+            if i < first or i >= last { continue }
+            alloc other := p.name(i)
+            if other == id { continue }
+            alloc same := 0
+            loop other[same] == id[same] { same += 1 }
+            if same + 1 > most { most := same + 1 }
+        }
+    }
+    for dir in st.dirs {
+        alloc sub := dir + "/" + id[:2]
+        if not is_dir(sub) { continue }
+        for name in read_dir(sub) {
+            if length(name) != 38 or name == id[2:] { continue }
+            alloc same := 0
+            loop name[same] == id[same + 2] { same += 1 }
+            if same + 3 > most { most := same + 3 }
+        }
+    }
+    return id[:most]
+}

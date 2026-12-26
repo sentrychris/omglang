@@ -1,0 +1,249 @@
+;;;omg
+
+# tools/git/addresses.omg: where another repository is, and the way there
+#
+#   /srv/a.git, ../a, file:///srv/a.git       on this machine
+#   ssh://ada@host:22/srv/a.git, ada@host:a   through the program ssh
+#   git://host/a.git                          without a password, only to read
+#   https://host/a.git                        web.omg
+
+import "../unix/lib/cmd.omg" as cmd
+import "config.omg" as config
+import "options.omg" as options
+import "repo.omg" as repo
+import "say.omg" as say
+import "secrets.omg" as secrets
+import "store.omg" as store
+import "talking.omg" as talking
+import "web.omg" as web
+import "std/process" as process
+
+# What the command line says of all connections: "4" or "6" if only addresses of
+# that kind are wanted, and what the other side is to be told (--server-option).
+alloc st := {family: "", words: []}
+
+proc take(o) {
+    if has_key(o, "ipv4") { st.family := o.ipv4 == true ? "4" : o.ipv6 == true ? "6" : "" }
+    if has_key(o, "server_option") { if o.server_option != none { st.words := options.all(o, "server-option") } }
+}
+
+# {kind: "file", "ssh", "git" or "http", host, port, user, path, whole}
+proc parse(text) {
+    alloc a := {kind: "file", host: "", port: "", user: "", path: text, whole: text}
+    alloc at := str_find(text, "://")
+    if at > 0 {
+        alloc kind := text[:at]
+        alloc rest := text[at + 3:]
+        if kind == "file" {
+            a.path := secrets.decoded(rest)
+            return a
+        }
+        if kind == "git+ssh" or kind == "ssh+git" { kind := "ssh" }
+        if not (kind in ["ssh", "git", "http", "https"]) { say.die(f"Unable to find remote helper for '{kind}'") }
+        a.kind := kind == "https" ? "http" : kind
+        alloc slash := str_find(rest, "/")
+        alloc host := slash < 0 ? rest : rest[:slash]
+        a.path := slash < 0 ? (kind == "ssh" or kind == "git" ? "" : "/") : rest[slash:]
+        alloc who := last(host, "@")
+        if who >= 0 {
+            a.user := secrets.decoded(host[:who])
+            host := host[who + 1:]
+        }
+        alloc close := host[:1] == "[" ? str_find(host, "]") : -1
+        alloc colon := str_find(host, ":", close < 0 ? 0 : close)
+        if colon >= 0 {
+            a.port := host[colon + 1:]
+            host := host[:colon]
+        }
+        a.host := close >= 0 ? host[1:close] : host
+        if a.kind != "http" { a.path := secrets.decoded(a.path) }
+        # "ssh://host/~ada/a" counts from there
+        if a.kind != "http" and a.path[:2] == "/~" { a.path := a.path[1:] }
+        return a
+    }
+    # "ext::sh -c ..." is for programs that somebody else has written
+    alloc two := str_find(text, "::")
+    if two > 0 {
+        alloc word := true
+        for c in text[:two] { if not (config.is_letter(c) or config.is_digit(c)) { word := false } }
+        if word {
+            check_allowed(text[:two])
+            say.die(f"Unable to find remote helper for '{text[:two]}'")
+        }
+    }
+    # "host:path", unless a slash comes first
+    alloc colon := str_find(text, ":")
+    if text[:1] == "[" and str_find(text, "]:") > 0 { colon := str_find(text, "]:") + 1 }
+    alloc slash := str_find(text, "/")
+    if colon > 0 and (slash < 0 or slash > colon) {
+        alloc host := text[:colon]
+        alloc who := last(host, "@")
+        if who >= 0 {
+            a.user := host[:who]
+            host := host[who + 1:]
+        }
+        if host[:1] == "[" and host[length(host) - 1] == "]" {
+            host := host[1:length(host) - 1]
+            # "[host:22]:path"
+            alloc c := str_find(host, ":")
+            if c >= 0 and str_find(host, ":", c + 1) < 0 {
+                a.port := host[c + 1:]
+                host := host[:c]
+            }
+        }
+        a.kind := "ssh"
+        a.host := host
+        a.path := text[colon + 1:]
+        return a
+    }
+    return a
+}
+
+proc last(text, sign) {
+    alloc at := -1
+    for i, c in text { if c == sign { at := i } }
+    return at
+}
+
+# An address without a password in it, to be shown and kept.
+proc shown(text) {
+    if parse(text).kind == "file" { return text }
+    alloc at := str_find(text, "://")
+    alloc from := at < 0 ? 0 : at + 3
+    alloc end := str_find(text, at < 0 ? ":" : "/", from)
+    if end < 0 { end := length(text) }
+    alloc who := last(text[from:end], "@")
+    return who < 0 ? text : text[:from] + text[from + who + 1:]
+}
+
+# What the settings make out of it: url.<other>.insteadOf
+proc replaced(text, pushing) {
+    alloc best := none
+    alloc most := 0
+    for name in dict_keys(config.by_name()) {
+        if name[:4] != "url." { continue }
+        alloc push := name[length(name) - 14:] == ".pushinsteadof"
+        if not push and name[length(name) - 10:] != ".insteadof" { continue }
+        if push and not pushing { continue }
+        for v in config.all(name) { if text[:length(v)] == v and length(v) + (push ? 1 : 0) > most {
+            best := name[4:length(name) - (push ? 14 : 10)] + text[length(v):]
+            most := length(v) + (push ? 1 : 0)
+        } }
+    }
+    return best ?? text
+}
+
+# Whether that way may be taken: protocol.<kind>.allow
+proc check_allowed(kind) {
+    alloc only := env_get("GIT_ALLOW_PROTOCOL")
+    alloc fine := true
+    if only != none { fine := kind in store.split(only, ":") } else {
+        alloc said := config.get(f"protocol.{kind}.allow", config.get("protocol.allow", none))
+        said := said ?? (kind == "ext" ? "never" : "always")
+        fine := said == "always" or said == "user" and env_get("GIT_PROTOCOL_FROM_USER") != "0"
+    }
+    if not fine { say.die(f"transport '{kind}' not allowed") }
+}
+
+# --- connecting ----------------------------------------------------------------------------------------------------
+
+# What a program on the way to another repository must not inherit.
+alloc OURS := {GIT_DIR: none, GIT_WORK_TREE: none, GIT_INDEX_FILE: none, GIT_OBJECT_DIRECTORY: none, GIT_ALTERNATE_OBJECT_DIRECTORIES: none, GIT_CONFIG: none, GIT_CONFIG_PARAMETERS: none, GIT_CONFIG_COUNT: none, GIT_PREFIX: none, GIT_COMMON_DIR: none}
+
+proc quoted(text) { return "'" + store.replaced(store.replaced(text, "'", "'\\''"), "!", "'\\!'") + "'" }
+
+# A program at the other end of two pipes.
+proc through(argv, env) {
+    alloc made := none
+    try { made := process_start(argv, {stdin: "pipe", stdout: "pipe", env: env}) } except e { say.die(f"cannot run {argv[0]}: {cmd.why(e)}") }
+    alloc st := {open: true}
+    return talking.Line(
+        proc() { return tcp_read(made.stdout, 262_144) },
+        proc(b) { send(made.stdin, b) },
+        proc() {
+            if not st.open { return 0 }
+            st.open := false
+            try { tcp_close(made.stdin) } except e { }
+            try { tcp_close(made.stdout) } except e { }
+            return process_wait(made.process, -1)
+        })
+}
+
+proc send(h, b) {
+    alloc at := 0
+    loop at < length(b) {
+        alloc n := 0
+        try { n := tcp_write(h, b, at) } except e { raise("the remote end hung up unexpectedly") }
+        at += n
+    }
+}
+
+# Connects with `service` ("upload-pack" to fetch, "receive-pack" to push). `o`:
+# {program: what it is called there or none, version: of the protocol, v:
+# whether to tell more}. Returns {line}, and for the web {line, words, post}: what
+# is written to `words` is sent by post(), which gives the line with the answer.
+proc connect(a, service, o) {
+    check_allowed(a.kind == "http" ? a.whole[:str_find(a.whole, "://")] : a.kind)
+    if a.path == "" and str_find(a.whole, "://") > 0 { say.die("no path specified; see 'git help pull' for valid url syntax") }
+    alloc version := o.version == 2 ? "version=2" : ""
+    alloc env := {**OURS, GIT_PROTOCOL: version == "" ? none : version}
+    match a.kind {
+        case "file" {
+            alloc path := repo.whole(a.path)
+            if o.program != none { return {line: through(["/bin/sh", "-c", f"{o.program} {quoted(path)}"], env)} }
+            return {line: through([executable_path(), service, path], env)}
+        }
+        case "ssh" { return {line: through(ssh_words(a, f"{o.program ?? "git-" + service} {quoted(a.path)}", version), env)} }
+        case "git" {
+            if a.host == "" { say.die(f"no host in {a.whole}") }
+            alloc h := none
+            try { h := tcp_connect(a.host, a.port == "" ? 9418 : int(a.port)) } except e { say.die(f"unable to connect to {a.host}:\n{cmd.why(e)}") }
+            alloc line := talking.Line(proc() { return tcp_read(h, 262_144) }, proc(b) { send(h, b) }, proc() {
+                tcp_close(h)
+                return 0
+            })
+            line.put(f"git-{service} {a.path}\0host={a.host}{a.port == "" ? "" : ":" + a.port}\0" + (version == "" ? "" : f"\0{version}\0"))
+            line.send()
+            return {line: line}
+        }
+    }
+    return web.connect(a.whole, service, version)
+}
+
+proc ssh_words(a, command, version) {
+    if a.host == "" or a.host[0] == "-" { say.die(f"strange hostname '{a.host}' blocked") }
+    if a.port[:1] == "-" { say.die(f"strange port '{a.port}' blocked") }
+    if a.path[:1] == "-" { say.die(f"strange pathname '{a.path}' blocked") }
+    alloc host := (a.user == "" ? "" : a.user + "@") + a.host
+    if host[0] == "-" { say.die(f"strange hostname '{host}' blocked") }
+    alloc line := env_get("GIT_SSH_COMMAND") ?? config.get("core.sshcommand", none)
+    alloc program := env_get("GIT_SSH")
+    # programs such as plink want other words; a script gets none that it may not know
+    alloc name := repo.last_part(line != none ? store.split(line, " ")[0] : program ?? "ssh")
+    alloc kind := config.small(env_get("GIT_SSH_VARIANT") ?? config.get("ssh.variant", "auto"))
+    alloc begin := line != none ? ["/bin/sh", "-c", line + " \"$@\"", line] : [program ?? "ssh"]
+    if kind == "auto" {
+        kind := name in ["plink", "putty", "tortoiseplink"] ? name : "ssh"
+        # One that nobody knows is asked: OpenSSH says with -G what it would do.
+        if kind == "ssh" and name != "ssh" { if not is_ssh([*begin, "-G", *ssh_options(a, "ssh", version), host]) { kind := "simple" } }
+    }
+    return [*begin, *ssh_options(a, kind, version), host, command]
+}
+
+proc ssh_options(a, kind, version) {
+    alloc words := kind == "ssh" and version != "" ? ["-o", "SendEnv=GIT_PROTOCOL"] : []
+    if st.family != "" {
+        if kind == "simple" { say.die(f"ssh variant 'simple' does not support -{st.family}") }
+        append(words, "-" + st.family)
+    }
+    if kind == "tortoiseplink" { append(words, "-batch") }
+    if a.port != "" {
+        if kind == "simple" { say.die("ssh variant 'simple' does not support setting port") }
+        words := [*words, kind == "ssh" ? "-p" : "-P", a.port]
+    }
+    return words
+}
+
+proc is_ssh(argv) {
+    try { return process.run(argv, {stdin: "null", stdout: "null", stderr: "null"}).code == 0 } except e { return false }
+}

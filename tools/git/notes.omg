@@ -1,0 +1,245 @@
+;;;omg
+
+# tools/git/notes.omg: words that were added to a commit later
+#
+# They are files in a tree of their own (refs/notes/commits), each with the
+# name of its commit, in folders of two signs when there are many.
+
+import "../unix/lib/cmd.omg" as cmd
+import "commits.omg" as commits
+import "config.omg" as config
+import "ident.omg" as ident
+import "ids.omg" as ids
+import "modes.omg" as modes
+import "refs.omg" as refs
+import "say.omg" as say
+import "store.omg" as store
+import "trees.omg" as trees
+import "wild.omg" as wild
+
+alloc HOME := "refs/notes/"
+alloc USUAL := "refs/notes/commits"
+
+# `shown` are the books that log looks into: none until somebody asks.
+alloc st := {books: {}, shown: none}
+
+# "x" is refs/notes/x, also "notes/x" and "refs/notes/x".
+proc whole(name) { return name[:11] == HOME ? name : name[:6] == "notes/" ? "refs/" + name : HOME + name }
+
+proc current() { return env_get("GIT_NOTES_REF") ?? config.get("core.notesref", USUAL) }
+
+# --- one tree of notes ----------------------------------------------------------------------------------------
+
+# {ref, tip, all: commit to blob, others: what else is in the tree, folders:
+# those of two signs that nobody has looked into yet}
+proc open(ref) {
+    if not has_key(st.books, ref) { st.books[ref] := at(ref, refs.id(ref)) }
+    return st.books[ref]
+}
+
+proc at(ref, tip) {
+    alloc book := {ref: ref, tip: tip, all: {}, others: [], folders: {}}
+    if tip != none { fill(book, commits.read(tip).tree) }
+    return book
+}
+
+proc fill(book, tree) {
+    trees.walk(tree, "", false, none, proc(path, mode, id) {
+        alloc name := ""
+        alloc even := true
+        alloc from := 0
+        for i, c in path { if c == "/" {
+            if i - from != 2 { even := false }
+            from := i + 1
+        } else { name += c } }
+        if even and length(name) == 40 and ids.is_id(name) {
+            book.all[name] := id
+            if path[2:3] == "/" { book.folders[path[:2]] := true }
+        } else { append(book.others, [path, mode, id]) }
+    })
+}
+
+proc get(book, id) {
+    if has_key(book.folders, id[:2]) { dict_delete(book.folders, id[:2]) }
+    return has_key(book.all, id) ? book.all[id] : none
+}
+
+proc put(book, id, blob) {
+    get(book, id)
+    if blob != none { book.all[id] := blob } elif has_key(book.all, id) { dict_delete(book.all, id) }
+}
+
+proc names(book) { return cmd.sorted(dict_keys(book.all), proc(a, b) { return a < b }) }
+
+# Writes the tree. A folder is divided by the next two signs when all 16 values
+# of the first of them come at least twice.
+proc tree_of(book) {
+    alloc list := names(book)
+    alloc files := []                  # [path, mode, id]
+    # those from..end begin with the same n signs, which stand in folders
+    proc below(from, end, n, prefix) {
+        alloc filled := 0
+        alloc i := from
+        loop i < end {
+            alloc sign := list[i][n]
+            alloc first := i
+            loop i < end and list[i][n] == sign { i += 1 }
+            alloc folder := false
+            if n == 0 { for f in dict_keys(book.folders) { if f[0] == sign { folder := true } } }
+            if i - first > 1 or folder { filled += 1 }
+        }
+        if filled < 16 {
+            for name in list[from:end] { append(files, [prefix + name[n:], modes.FILE, book.all[name]]) }
+            return none
+        }
+        i := from
+        loop i < end {
+            alloc two := list[i][n:n + 2]
+            alloc first := i
+            loop i < end and list[i][n:n + 2] == two { i += 1 }
+            below(first, i, n + 2, prefix + two + "/")
+        }
+    }
+    if length(list) > 0 { below(0, length(list), 0, "") }
+    return folder([*files, *book.others], "")
+}
+
+proc folder(files, prefix) {
+    alloc things := []
+    alloc inside := {}
+    alloc n := length(prefix)
+    for f in files {
+        alloc slash := str_find(f[0], "/", n)
+        if slash < 0 { append(things, [f[0][n:], f[1], f[2]]) } else {
+            alloc name := f[0][n:slash]
+            if not has_key(inside, name) { inside[name] := [] }
+            append(inside[name], f)
+        }
+    }
+    for name, list in inside { append(things, [name, modes.FOLDER, folder(list, prefix + name + "/")]) }
+    return trees.write(things)
+}
+
+# A commit with what is in the book now. The reference stays.
+proc commit_of(book, parents, text, author := none) {
+    return commits.write(tree_of(book), parents, author ?? ident.line(ident.of("author", none)), ident.line(ident.of("committer", none)), string_bytes(text), "", [])
+}
+
+proc save(book, text, author := none) {
+    alloc id := commit_of(book, book.tip == none ? [] : [book.tip], text + "\n", author)
+    refs.set(book.ref, id, book.tip ?? ids.NONE, "notes: " + text)
+    book.tip := id
+}
+
+# --- two notes for the same commit ------------------------------------------------------------------------------
+
+proc is_way(word) { return word in ["overwrite", "ignore", "concatenate", "cat_sort_uniq"] }
+
+# The blob for both. `old` and `new` are blobs, `old` may be none.
+proc joined(old, new, way) {
+    if old == none or way == "overwrite" { return new }
+    if way == "ignore" { return old }
+    alloc a := store.read(old, "blob")
+    alloc b := store.read(new, "blob")
+    if way == "concatenate" {
+        if length(b) == 0 { return old }
+        if length(a) == 0 { return new }
+        if a[length(a) - 1] == 10 { a := a[:length(a) - 1] }
+        return store.write("blob", cmd.join([a, string_bytes("\n\n"), b]))
+    }
+    alloc lines := {}
+    for text in [a, b] { for line in cmd.lines_of(text) { if length(line) > 0 { lines[bytes_to_string(line)] := true } } }
+    return store.write("blob", string_bytes(list_join([l + "\n" for l in cmd.sorted(dict_keys(lines), proc(a, b) { return a < b })], "")))
+}
+
+# --- notes go along with a commit that is made anew -----------------------------------------------------------------
+
+# `pairs` are [old, new], `action` is "amend" or "rebase". An amended commit has
+# an author, who is then also that of the notes. `who` is the command that made
+# the commits, for the log of the notes.
+proc go_along(pairs, action, author, who) {
+    if not config.yes("notes.rewrite." + action, true) or length(pairs) == 0 { return none }
+    alloc said := env_get("GIT_NOTES_REWRITE_MODE")
+    alloc way := config.small(said ?? config.get("notes.rewritemode", "concatenate"))
+    if not is_way(way) {
+        say.error(said != none ? f"Bad GIT_NOTES_REWRITE_MODE value: '{said}'" : f"Bad notes.rewriteMode value: '{config.get("notes.rewritemode", "")}'")
+        way := "concatenate"
+    }
+    alloc forms := env_get("GIT_NOTES_REWRITE_REF")
+    for ref in fitting(forms != none ? store.split(forms, ":") : config.all("notes.rewriteref")) {
+        if ref[:11] != HOME {
+            say.warning(f"Refusing to rewrite notes in {ref} (outside of refs/notes/)")
+            continue
+        }
+        alloc book := open(ref)
+        alloc some := false
+        for p in pairs {
+            alloc blob := get(book, p[0])
+            if blob == none or p[0] == p[1] { continue }
+            alloc old := get(book, p[1])
+            alloc now := joined(old, blob, way)
+            if now != old {
+                put(book, p[1], now)
+                some := true
+            }
+        }
+        if some { save(book, f"Notes added by 'git {who}'", author) }
+    }
+}
+
+# --- showing them ------------------------------------------------------------------------------------------------------
+
+# The references that these forms mean, "refs/notes/*".
+proc fitting(forms) {
+    alloc out := []
+    proc take(ref) {
+        for x in out { if x == ref { return none } }
+        append(out, ref)
+    }
+    for form in forms {
+        if form == none or form == "" { continue }
+        if wild.has_signs(form) { for r in refs.list("refs/") { if wild.fits(string_bytes(form), string_bytes(r[0]), false, false) { take(r[0]) } } } elif refs.id(form) != none { take(form) } else { say.warning(f"notes ref {form} is invalid") }
+    }
+    return out
+}
+
+# Which ones to show. `given` are the values of --notes and --no-notes in the
+# order they were typed: true, false or a name.
+proc choose(given) {
+    alloc usual := length(given) == 0
+    alloc more := []
+    for g in given {
+        if g == false {
+            usual := false
+            more := []
+        } elif g == true { usual := true } else { append(more, whole(g)) }
+    }
+    alloc forms := []
+    if usual {
+        if refs.id(current()) != none { append(forms, current()) }
+        alloc said := env_get("GIT_NOTES_DISPLAY_REF")
+        forms := [*forms, *(said != none ? store.split(said, ":") : config.all("notes.displayref"))]
+    }
+    st.shown := fitting([*forms, *more])
+}
+
+# What log and format-patch print about it, "" if there is nothing.
+proc text_of(id) {
+    alloc out := ""
+    for [title, b] in all_of(id) {
+        out += f"\n{title}:\n"
+        for line in cmd.lines_of(b) { out += f"    {bytes_to_string(line)}\n" }
+    }
+    return out
+}
+
+# [title, bytes] for each note of a commit.
+proc all_of(id) {
+    if st.shown == none { choose([]) }
+    alloc out := []
+    for ref in st.shown {
+        alloc book := open(ref)
+        if has_key(book.all, id) { append(out, [ref == USUAL ? "Notes" : f"Notes ({ref[:11] == HOME ? ref[11:] : ref})", store.read(book.all[id], "blob")]) }
+    }
+    return out
+}

@@ -1,0 +1,177 @@
+;;;omg
+
+# tools/git/switching.omg: from one tree to another
+#
+# What differs between the two trees is written or removed, and what the user
+# has changed since stays as it is. If one file is of both kinds nothing at
+# all is done, and the caller hears which ones they were.
+
+import "changes.omg" as changes
+import "files.omg" as files
+import "follow.omg" as follow
+import "guard.omg" as guard
+import "ignored.omg" as ignored
+import "index.omg" as index
+import "modes.omg" as modes
+import "paths.omg" as paths
+import "say.omg" as say
+import "sparse.omg" as sparse
+import "work.omg" as work
+
+# --no-overwrite-ignore: ignored files count like others that would be lost.
+alloc st := {keeps_ignored: false}
+
+# Works out what has to be done to go from the tree `old` ("" for none) to
+# `new`: {write: entries, remove: paths, local: files whose changes would be
+# lost, untracked: files that are nowhere else and would be, blocked: folders
+# with such files where a file is to be, stuck: [path, why] of submodules}. The index must be loaded.
+proc plan(old, new) {
+    alloc out := {write: [], remove: [], local: [], untracked: [], blocked: [], stuck: []}
+    for c in differences(old, new) {
+        alloc e := index.find(c.path)
+        if follow.st.on and (c.old_mode == modes.OTHER or c.new_mode == modes.OTHER) {
+            alloc why := follow.hindrance(c.path, c.new_mode == modes.OTHER ? c.new : none)
+            if why != "" { append(out.stuck, [c.path, why]) }
+        }
+        if e == none and index.is_merging(c.path) {
+            append(out.local, c.path)
+            continue
+        }
+        if c.new_mode == 0 {
+            # goes
+            if e == none { continue }
+            if e.mode != c.old_mode or e.id != c.old or not is_clean(e) { append(out.local, c.path) } else { append(out.remove, c.path) }
+            continue
+        }
+        if e != none and e.mode == c.new_mode and e.id == c.new { continue }
+        if e == none {
+            if c.old_mode != 0 {
+                # the user has taken it out of the index
+                append(out.local, c.path)
+                continue
+            }
+            # a file that a sparse checkout leaves out is not written over
+            if sparse.wanted(c.path) { look_for_files(c.path, out) }
+        } elif c.old_mode == 0 or e.mode != c.old_mode or e.id != c.old or not is_clean(e) {
+            append(out.local, c.path)
+            continue
+        }
+        append(out.write, index.entry(c.path, c.new_mode, c.new, 0))
+    }
+    # a file that goes makes room for a folder and the other way round: then
+    # what was found in the way is no loss
+    return out
+}
+
+proc differences(old, new) { return changes.between_trees(old, new, paths.everything()) }
+
+proc is_clean(e) {
+    # nothing is lost in another repository
+    if e.mode == modes.OTHER { return true }
+    alloc how := work.really(e)
+    return how == "same" or how == "gone"
+}
+
+# Something that is not in the index, where a file is to be written.
+proc look_for_files(path, out) {
+    # a file where a folder is needed
+    alloc at := str_find(path, "/")
+    loop at >= 0 {
+        alloc about := work.info(path[:at])
+        if about == none { return none }
+        if about.kind != "dir" {
+            if index.find(path[:at]) == none and (st.keeps_ignored or not ignored.is_ignored(path[:at], false)) { once(out.untracked, path[:at]) }
+            return none
+        }
+        at := str_find(path, "/", at + 1)
+    }
+    alloc about := work.info(path)
+    if about == none { return none }
+    if about.kind == "dir" {
+        if index.has_folder(path) or work.other_head(path) != none {
+            # what is in it and in the index is compared on its own
+            if not index.has_folder(path) { return none }
+        }
+        alloc found := files.others(paths.read([":(top,literal)" + path]), {all: true, ignored: st.keeps_ignored ? "too" : "", empty: false})
+        if length(found.new) + (st.keeps_ignored ? length(found.ignored) : 0) > 0 { append(out.blocked, path) }
+        return none
+    }
+    if st.keeps_ignored or not ignored.is_ignored(path, false) { append(out.untracked, path) }
+}
+
+proc once(list, x) {
+    for y in list { if x == y { return none } }
+    append(list, x)
+}
+
+# Whether nothing stands in the way of a plan.
+proc is_free(p) { return length(p.local) == 0 and length(p.untracked) == 0 and length(p.blocked) == 0 and length(p.stuck) == 0 }
+
+# Says why it does not work. `what` is "checkout", "merge" or "reset", `then`
+# what the user wanted, "switch branches".
+proc complain(p, what, then) {
+    if length(p.local) > 0 {
+        say.error(f"Your local changes to the following files would be overwritten by {what}:\n\t" + list_join(p.local, "\n\t") + f"\nPlease commit your changes or stash them before you {then}.")
+    }
+    if length(p.untracked) > 0 {
+        say.error(f"The following untracked working tree files would be overwritten by {what}:\n\t" + list_join(p.untracked, "\n\t") + f"\nPlease move or remove them before you {then}.")
+    }
+    if length(p.blocked) > 0 {
+        say.error("Updating the following directories would lose untracked files in them:\n\t" + list_join(p.blocked, "\n\t") + "\n")
+    }
+    for [path, why] in p.stuck { say.error(f"submodule '{path}' cannot follow: {why}") }
+}
+
+# Does what was planned. The caller saves the index.
+proc go(p) {
+    # before anything is gone
+    for e in p.write { guard.need(e.path, e.mode) }
+    for path in p.remove {
+        work.remove(path)
+        index.remove(path)
+    }
+    alloc there := []
+    for e in p.write {
+        alloc old := index.find(e.path)
+        if old != none or sparse.wanted(e.path) or sparse.is_away(e.path) { sparse.write(e) } else { append(there, e.path) }
+        # a mark that the user has set stays
+        if old != none and not sparse.is_on() { e.bits |= old.bits & index.SKIP }
+        index.put(e)
+    }
+    index.st.solved := {}
+    if length(there) > 0 { say.warning("these files were here already, so they stay although the sparse checkout leaves them out:\n\t" + list_join(there, "\n\t")) }
+    sparse.settle(true)
+}
+
+# Makes the index and all files the same as a tree, whatever they were.
+proc force(tree) {
+    alloc before := {}
+    for e in index.list() { before[e.path] := e }
+    alloc wanted := changes.files_of(tree, paths.everything())
+    alloc keep := {}
+    for f in wanted {
+        guard.need(f[0], f[1])
+        keep[f[0]] := true
+    }
+    for path in dict_keys(before) { if not has_key(keep, path) { work.remove(path) } }
+    alloc entries := []
+    for f in wanted {
+        alloc old := has_key(before, f[0]) ? before[f[0]] : none
+        alloc e := index.entry(f[0], f[1], f[2], 0)
+        alloc bits := old == none or old.stage != 0 ? 0 : old.bits & (index.SKIP | index.UNCHANGED)
+        if old != none and old.stage == 0 and old.mode == e.mode and old.id == e.id {
+            e.stat := old.stat
+            if (bits & index.SKIP) != 0 or (work.compared(e)[0] == "same" and not (follow.st.on and e.mode == modes.OTHER)) {
+                e.bits := bits
+                append(entries, e)
+                continue
+            }
+        } else { bits &= index.SKIP }
+        sparse.write(e)
+        if not sparse.is_on() { e.bits := bits }
+        append(entries, e)
+    }
+    index.clear()
+    for e in entries { index.put(e) }
+    sparse.settle(true)
+}

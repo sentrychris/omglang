@@ -1,0 +1,468 @@
+;;;omg
+
+# tools/git/serving.omg: the side that gives, when somebody clones or fetches
+#
+# First it says what names there are; the other one says what it wants, and
+# then, in rounds, what it has already, until both know enough to make a pack
+# of what is missing (gitprotocol-pack, and gitprotocol-v2 for the newer way,
+# where everything is asked for by a command).
+
+import "commits.omg" as commits
+import "config.omg" as config
+import "depths.omg" as depths
+import "gathering.omg" as gathering
+import "ids.omg" as ids
+import "packing.omg" as packing
+import "refs.omg" as refs
+import "store.omg" as store
+import "talking.omg" as talking
+
+alloc AGENT := "agent=omg-git/1.0"
+
+# --- names ----------------------------------------------------------------------------------------------------
+
+# Whether a name is not to be told: transfer.hideRefs and that of the service.
+proc is_hidden(name, service) {
+    alloc out := false
+    for rule in [*config.all("transfer.hiderefs"), *config.all(service + ".hiderefs")] {
+        alloc no := rule[:1] == "!"
+        alloc r := no ? rule[1:] : rule
+        if r[:1] == "^" { r := r[1:] }
+        loop r != "" and r[length(r) - 1] == "/" { r := r[:length(r) - 1] }
+        if r != "" and (name == r or name[:length(r) + 1] == r + "/") { out := not no }
+    }
+    return out
+}
+
+# [name, id, what a tag leads to or none] for each, HEAD first.
+proc told(service, with_head) {
+    alloc out := []
+    alloc head := refs.id("HEAD")
+    if with_head and head != none { append(out, ["HEAD", head, none]) }
+    for r in refs.list("refs/") {
+        if is_hidden(r[0], service) { continue }
+        if not store.has(r[1]) { continue }
+        alloc end := refs.peeled(r[1])[1]
+        append(out, [r[0], r[1], end == r[1] ? none : end])
+    }
+    return out
+}
+
+# --- the work of both ways --------------------------------------------------------------------------------------
+
+# What the other one has asked for:
+class Request {
+    proc init(line) {
+        self.line := line
+        self.wants := []
+        self.haves := []               # what both have
+        self.theirs := {}
+        self.ends := []                # where history ends there
+        self.depth := 0
+        self.more := false             # the depth counts from where it ends now
+        self.since := 0
+        self.without := []
+        self.thin := false
+        self.by_place := false
+        self.tags := false
+        self.tell := true
+        self.oldest := 0
+        self.fine := {}                # wants of which it is known that they lead to something both have
+        self.side := 65520             # how long a line with a number may be, 0 without numbers
+    }
+
+    proc want(id) {
+        if not store.has(id) { self.wrong(f"upload-pack: not our ref {id}") }
+        append(self.wants, id)
+    }
+
+    proc wrong(why) {
+        self.line.put(f"ERR {why}\n")
+        self.line.send()
+        raise(why)
+    }
+
+    # Whether we have it too.
+    proc has(id) {
+        if not store.has(id) { return false }
+        if not has_key(self.theirs, id) {
+            self.theirs[id] := true
+            append(self.haves, id)
+            alloc end := refs.peeled(id)
+            if end[0] == "commit" {
+                alloc date := commits.read(end[1]).date
+                if self.oldest == 0 or date < self.oldest { self.oldest := date }
+                self.theirs[end[1]] := true
+            }
+        }
+        return true
+    }
+
+    # Whether enough is known: each want leads to something that both have.
+    proc enough() {
+        if length(self.haves) == 0 { return false }
+        for id in self.wants { if not has_key(self.fine, id) {
+            if not self.leads(id) { return false }
+            self.fine[id] := true
+        } }
+        return true
+    }
+
+    proc leads(id) {
+        alloc end := refs.peeled(id)
+        if end[0] != "commit" { return true }
+        alloc list := [end[1]]
+        alloc seen := {id: true for id in list}
+        alloc i := 0
+        loop i < length(list) {
+            if has_key(self.theirs, list[i]) { return true }
+            alloc c := commits.read(list[i])
+            i += 1
+            if c.date < self.oldest { continue }
+            for p in c.parents { if not has_key(seen, p) {
+                seen[p] := true
+                append(list, p)
+            } }
+        }
+        return false
+    }
+
+    # Says where history is to end there: "shallow" and "unshallow". The rest of
+    # the work goes on with that.
+    proc deepen() {
+        if self.depth == 0 and self.since == 0 and length(self.without) == 0 {
+            if length(self.ends) > 0 { commits.end_at([*depths.ends(), *self.ends]) }
+            return none
+        }
+        alloc r := none
+        if self.since > 0 or length(self.without) > 0 {
+            alloc not_these := {}
+            if length(self.without) > 0 {
+                alloc all := depths.by_steps(self.without, depths.ALL)
+                for id in [*all.inner, *all.last] { not_these[id] := true }
+            }
+            alloc since := self.since
+            r := depths.by_rule(self.wants, proc(id) { return not has_key(not_these, id) and commits.read(id).date >= since })
+            if length(r.last) + length(r.inner) == 0 { self.wrong("no commits selected for shallow requests") }
+        } else {
+            alloc from := self.wants
+            alloc depth := self.depth
+            if self.more and depth != depths.ALL {
+                # counted from where it ends there
+                alloc all := depths.by_steps(self.wants, depths.ALL)
+                alloc behind := {id: true for id in [*all.inner, *all.last]}
+                from := [id for id in self.ends if has_key(behind, id)]
+                depth += 1
+            }
+            r := depths.by_steps(from, depth)
+        }
+        alloc theirs := {id: true for id in self.ends}
+        alloc inner := {id: true for id in r.inner}
+        for id in r.last { if not has_key(theirs, id) { self.line.put(f"shallow {id}") } }
+        alloc again := []
+        for id in self.ends { if has_key(inner, id) {
+            self.line.put(f"unshallow {id}")
+            for p in commits.read(id).parents { append(again, p) }
+        } }
+        # They have these commits, but not what is behind them.
+        self.wants := [*self.wants, *again]
+        commits.end_at([*depths.ends(), *self.ends, *r.last])
+    }
+
+    # Makes the pack and sends it.
+    proc give() {
+        alloc line := self.line
+        alloc side := self.side
+        alloc tell := self.tell and side > 0
+        proc put(text) {
+            line.side(2, string_bytes(text))
+            line.send()
+        }
+        alloc count := {n: 0, next: 0}
+        alloc found := gathering.find(self.wants, self.haves, not tell ? none : proc(n) {
+            count.n += n
+            if clock_ms() >= count.next {
+                if count.next > 0 { put(f"Enumerating objects: {count.n}\r") }
+                count.next := clock_ms() + 1000
+            }
+        })
+        if self.tags {
+            for r in refs.list("refs/tags/") {
+                alloc id := r[1]
+                if has_key(found.seen, id) or store.kind(id) != "tag" or not has_key(found.seen, refs.peeled(id)[1]) { continue }
+                loop store.kind(id) == "tag" and not has_key(found.seen, id) {
+                    alloc x := {id: id, kind: "tag", path: "", near: []}
+                    found.seen[id] := x
+                    append(found.list, x)
+                    id := commits.read_tag(id).id
+                }
+            }
+        }
+        alloc how := packing.usual()
+        how.by_place := self.by_place
+        if self.thin and length(self.haves) > 0 { how.outside := proc(id) { return not has_key(found.seen, id) } }
+        if tell {
+            put(f"Enumerating objects: {length(found.list)}, done.\n")
+            how.tell := true
+            how.put := put
+        }
+        alloc p := packing.Packer(found.list, how)
+        p.run(proc(b) {
+            if side == 0 { line.raw(b) } else {
+                alloc most := side - 5
+                alloc from := 0
+                loop from < length(b) {
+                    alloc to := from + most < length(b) ? from + most : length(b)
+                    line.side(1, b[from:to])
+                    from := to
+                }
+            }
+            line.send()
+        })
+        if tell { put(packing.told(p)) }
+        if side > 0 { line.flush() }
+        line.send()
+    }
+}
+
+# --- the older way -----------------------------------------------------------------------------------------------
+
+proc old_way(line, o) {
+    alloc list := told("uploadpack", true)
+    if o.advertise or not o.stateless {
+        alloc can := "multi_ack thin-pack side-band side-band-64k ofs-delta shallow deepen-since deepen-not deepen-relative no-progress include-tag multi_ack_detailed" + (o.stateless ? " no-done" : "")
+        if config.truth(config.get("uploadpack.allowtipsha1inwant", "false")) == true { can += " allow-tip-sha1-in-want" }
+        if config.truth(config.get("uploadpack.allowreachablesha1inwant", "false")) == true { can += " allow-reachable-sha1-in-want" }
+        if config.truth(config.get("uploadpack.allowanysha1inwant", "false")) == true { can += " allow-tip-sha1-in-want allow-reachable-sha1-in-want" }
+        alloc head := refs.raw("HEAD")
+        if head != none { if has_key(head, "to") and refs.id("HEAD") != none { can += " symref=HEAD:" + head.to } }
+        can += f" object-format=sha1 {AGENT}"
+        if o.version == 1 { line.put("version 1\n") }
+        if length(list) == 0 { line.put(f"{ids.NONE} capabilities^{{}}\0{can}\n") }
+        for i, r in list {
+            line.put(f"{r[1]} {r[0]}{i == 0 ? "\0" + can : ""}\n")
+            if r[2] != none { line.put(f"{r[2]} {r[0]}^{{}}\n") }
+        }
+        for id in depths.ends() { line.put(f"shallow {id}\n") }
+        line.flush()
+        line.send()
+        if o.advertise { return none }
+    }
+
+    # What do they want?
+    alloc q := Request(line)
+    q.side := 0
+    alloc can := {}
+    alloc ours := {}
+    for r in list { ours[r[1]] := true }
+    alloc any := config.truth(config.get("uploadpack.allowanysha1inwant", "false")) == true
+    alloc reachable := any or config.truth(config.get("uploadpack.allowreachablesha1inwant", "false")) == true
+    alloc deeper := false
+    loop true {
+        alloc text := line.text()
+        if text == none { break }
+        if text[:5] == "want " {
+            alloc id := text[5:45]
+            if length(q.wants) == 0 { can := talking.abilities(text[45:]) }
+            if not has_key(ours, id) and not any and not (reachable and is_reachable(id, list)) { q.wrong(f"upload-pack: not our ref {id}") }
+            q.want(id)
+        } elif not option(q, text) { q.wrong(f"git upload-pack: protocol error, expected to get object ID, not '{text}'") }
+    }
+    if length(q.wants) == 0 { return none }
+    deeper := q.depth > 0 or q.since > 0 or length(q.without) > 0
+    q.side := has_key(can, "side-band-64k") ? 65520 : has_key(can, "side-band") ? 1000 : 0
+    q.thin := has_key(can, "thin-pack")
+    q.by_place := has_key(can, "ofs-delta")
+    q.tags := has_key(can, "include-tag")
+    q.tell := not has_key(can, "no-progress")
+    if has_key(can, "deepen-relative") { q.more := true }
+    q.deepen()
+    if deeper {
+        line.flush()
+        line.send()
+    }
+
+    # What do they have?
+    alloc many := has_key(can, "multi_ack_detailed") ? 2 : has_key(can, "multi_ack") ? 1 : 0
+    alloc last := none
+    alloc common := false              # in this round
+    alloc other := false
+    alloc ready := false
+    loop true {
+        alloc text := line.text()
+        if text == none {
+            if line.kind == talking.CLOSED { return none }
+            if many == 2 and common and not other and q.enough() {
+                ready := true
+                line.put(f"ACK {last} ready\n")
+            }
+            if length(q.haves) == 0 or many > 0 { line.put("NAK\n") }
+            if has_key(can, "no-done") and ready {
+                line.put(f"ACK {last}\n")
+                break
+            }
+            line.send()
+            if o.stateless { return none }
+            common := false
+            other := false
+        } elif text[:5] == "have " {
+            alloc id := text[5:45]
+            if q.has(id) {
+                common := true
+                last := id
+                if many == 2 { line.put(f"ACK {id} common\n") } elif many == 1 { line.put(f"ACK {id} continue\n") } elif length(q.haves) == 1 { line.put(f"ACK {id}\n") }
+            } else {
+                other := true
+                if many > 0 and q.enough() {
+                    ready := many == 2
+                    line.put(f"ACK {id} {many == 2 ? "ready" : "continue"}\n")
+                }
+            }
+        } elif text == "done" {
+            if length(q.haves) == 0 { line.put("NAK\n") } elif many > 0 { line.put(f"ACK {last}\n") }
+            break
+        } else { q.wrong(f"git upload-pack: expected SHA1 list, got '{text}'") }
+    }
+    q.give()
+}
+
+proc is_reachable(id, list) {
+    if store.kind(id) != "commit" { return false }
+    for r in list { if refs.peeled(r[1])[0] == "commit" { if commits.is_before(id, refs.peeled(r[1])[1]) { return true } } }
+    return false
+}
+
+# What both ways have in the same words. false for anything else.
+proc option(q, text) {
+    if text[:8] == "shallow " {
+        if store.has(text[8:48]) { append(q.ends, text[8:48]) }
+    } elif text[:7] == "deepen " { q.depth := int(text[7:]) } elif text[:13] == "deepen-since " { q.since := int(text[13:]) } elif text[:11] == "deepen-not " {
+        alloc id := none
+        for before in ["", "refs/", "refs/tags/", "refs/heads/"] { if id == none { id := refs.id(before + text[11:]) } }
+        if id == none { q.wrong(f"git upload-pack: ambiguous deepen-not: {text[11:]}") }
+        append(q.without, id)
+    } elif text == "deepen-relative" { q.more := true } else { return false }
+    return true
+}
+
+# --- the newer way ------------------------------------------------------------------------------------------------
+
+proc new_way(line, o) {
+    if o.advertise or not o.stateless {
+        line.put("version 2\n")
+        line.put(AGENT + "\n")
+        line.put("ls-refs=unborn\n")
+        line.put("fetch=shallow wait-for-done\n")
+        line.put("server-option\n")
+        line.put("object-format=sha1\n")
+        line.flush()
+        line.send()
+        if o.advertise { return none }
+    }
+    loop answer(line) { if o.stateless { return none } }
+}
+
+# One command. false when the other one has gone.
+proc answer(line) {
+    alloc command := none
+    alloc words := []
+    alloc list := none
+    loop true {
+        alloc text := line.text()
+        if text == none {
+            if line.kind == talking.CLOSED or command == none and line.kind == talking.FLUSH { return false }
+            if line.kind == talking.FLUSH { break }
+            list := words
+            continue
+        }
+        if list != none { append(words, text) } elif text[:8] == "command=" { command := text[8:] } elif text[:14] == "object-format=" and text[14:] != "sha1" {
+            line.put(f"ERR mismatched object format: server sha1; client {text[14:]}\n")
+            line.send()
+            return false
+        }
+    }
+    if command == "ls-refs" { ls_refs(line, words) } elif command == "fetch" { fetch(line, words) } else {
+        line.put(f"ERR invalid command '{command ?? ""}'\n")
+        line.send()
+        return false
+    }
+    line.send()
+    return true
+}
+
+proc ls_refs(line, words) {
+    alloc peel := "peel" in words
+    alloc symrefs := "symrefs" in words
+    alloc starts := [w[11:] for w in words if w[:11] == "ref-prefix "]
+    proc fits(name) {
+        if length(starts) == 0 { return true }
+        for s in starts { if name[:length(s)] == s { return true } }
+        return false
+    }
+    proc end_of(name) {
+        alloc r := refs.raw(name)
+        return symrefs and r != none and has_key(r ?? {}, "to") ? f" symref-target:{r.to}" : ""
+    }
+    if refs.id("HEAD") == none and fits("HEAD") and "unborn" in words {
+        alloc r := refs.raw("HEAD")
+        if r != none { if has_key(r, "to") { line.put(f"unborn HEAD{symrefs ? " symref-target:" + r.to : ""}\n") } }
+    }
+    for r in told("uploadpack", true) { if fits(r[0]) { line.put(f"{r[1]} {r[0]}{end_of(r[0])}{peel and r[2] != none ? " peeled:" + r[2] : ""}\n") } }
+    line.flush()
+}
+
+proc fetch(line, words) {
+    alloc q := Request(line)
+    alloc done := false
+    alloc wait := false
+    alloc asked := false
+    for w in words {
+        if w[:5] == "want " { q.want(w[5:45]) } elif w[:5] == "have " {
+            asked := true
+            q.has(w[5:45])
+        } elif w == "done" { done := true } elif w == "wait-for-done" { wait := true } elif w == "thin-pack" { q.thin := true } elif w == "no-progress" { q.tell := false } elif w == "include-tag" { q.tags := true } elif w == "ofs-delta" { q.by_place := true } elif not option(q, w) {
+            q.wrong(f"upload-pack: unknown argument '{w}'")
+        }
+    }
+    if length(q.wants) == 0 { return none }
+    if asked and not done {
+        line.put("acknowledgments\n")
+        if length(q.haves) == 0 { line.put("NAK\n") }
+        for id in q.haves { line.put(f"ACK {id}\n") }
+        if wait or not q.enough() {
+            line.flush()
+            return none
+        }
+        line.put("ready\n")
+        line.delim()
+    } elif not done and not asked and wait {
+        line.flush()
+        return none
+    }
+    if q.depth > 0 or q.since > 0 or length(q.without) > 0 or length(depths.ends()) + length(q.ends) > 0 {
+        # they have to know where our history ends
+        if q.since == 0 and length(q.without) == 0 and q.depth == 0 and length(depths.ends()) > 0 { q.depth := depths.ALL }
+        line.put("shallow-info\n")
+        q.deepen()
+        line.delim()
+    } else { q.deepen() }
+    line.put("packfile\n")
+    q.give()
+}
+
+# --- both ------------------------------------------------------------------------------------------------------------
+
+# `o`: {stateless, advertise, version}
+proc serve(line, o) {
+    try { if o.version == 2 { new_way(line, o) } else { old_way(line, o) } } except e {
+        line.send()
+        raise(e)
+    }
+}
+
+# Which way the other one has asked for: GIT_PROTOCOL is "version=2".
+proc version() {
+    alloc out := 0
+    for w in store.split(env_get("GIT_PROTOCOL") ?? "", ":") { if w[:8] == "version=" and w[8:] in ["0", "1", "2"] { if int(w[8:]) > out { out := int(w[8:]) } } }
+    return out
+}

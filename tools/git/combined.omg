@@ -1,0 +1,361 @@
+;;;omg
+
+# tools/git/combined.omg: what a merge has changed against all of its parents
+#
+#   @@@ -1,3 -1,3 +1,4 @@@
+#     in all of them
+#    -only the second parent had this
+#   ++neither had this
+#
+# Only files that are different from each of the parents are shown.
+
+import "../unix/lib/cmd.omg" as cmd
+import "changes.omg" as changes
+import "colours.omg" as colours
+import "commits.omg" as commits
+import "difference.omg" as difference
+import "modes.omg" as modes
+import "patch.omg" as patch
+
+alloc SHOWN := 1
+alloc NO_LOST := 2                     # lines that went before this one are not shown
+
+# The files that a merge made different from all parents: {path, modes, olds,
+# letters, mode, id, content}.
+# With --diff-filter, -S and the like only those that each parent finds.
+proc of_merge(c, spec, d) {
+    alloc trees := [commits.read(p).tree for p in c.parents]
+    alloc lists := [changes.between_trees(tree, c.tree, spec) for tree in trees]
+    if d.renames or d.needle != none or d.filter != "" { lists := [difference.chosen(lists[i], d, proc() { return changes.unchanged(trees[i]) }) for i in 0..length(lists)] }
+    alloc by := []
+    for list in lists[1:] {
+        alloc d := {}
+        for x in list { d[x.path] := x }
+        append(by, d)
+    }
+    alloc out := []
+    for x in lists[0] {
+        alloc all := [x]
+        for d in by { if has_key(d, x.path) { append(all, d[x.path]) } }
+        if length(all) < length(lists) { continue }
+        append(out, {path: x.path, modes: [y.old_mode for y in all], olds: [y.old for y in all], letters: [y.status for y in all], froms: [y.status in ["R", "C"] ? y.from : y.path for y in all], mode: x.new_mode, id: x.new, content: none})
+    }
+    return out
+}
+
+# How each line of `new` stands to the parents: {flag, lost: [[text, bits]], at:
+# the number of the line in each parent}. One more stands for the end.
+proc rows_of(olds, new, o) {
+    alloc n := length(new)
+    alloc rows := []
+    for i in 0..n + 1 { append(rows, {bits: 0, lost: [], at: list_repeat(0, length(olds)), show: 0}) }
+    for p, old in olds {
+        alloc bit := 1 << p
+        alloc known := has_twin(olds, p)
+        if known >= 0 {
+            # two parents had the same
+            for row in rows {
+                if (row.bits & 1 << known) != 0 { row.bits |= bit }
+                for l in row.lost { if (l[1] & 1 << known) != 0 { l[1] := l[1] | bit } }
+                row.at[p] := row.at[known]
+            }
+            continue
+        }
+        alloc at := 0                  # the line in the parent
+        alloc i := 0
+        for c in patch.between(old, new, {**o, context: 0, function: false}) {
+            loop i < c.b {
+                rows[i].at[p] := at
+                i += 1
+                at += 1
+            }
+            rows[i].at[p] := at
+            for k in c.b..c.b + c.new {
+                rows[k].bits |= bit
+                rows[k].at[p] := k == c.b ? at : c.a + c.gone
+            }
+            if c.gone > 0 { rows[c.b].lost := joined(rows[c.b].lost, [ended(line) for line in old[c.a:c.a + c.gone]], bit) }
+            at := c.a + c.gone
+            i := c.b + c.new
+            if c.new == 0 {
+                # the line behind them is the next one; its row begins with
+                # those that went
+                i += 1
+                at += 1
+            }
+        }
+        loop i <= n {
+            rows[i].at[p] := at
+            i += 1
+            at += 1
+        }
+    }
+    return rows
+}
+
+# This form of a patch has no word for a last line that does not end.
+proc ended(line) { return length(line) > 0 and line[length(line) - 1] == 10 ? line : line + string_bytes("\n") }
+
+proc has_twin(olds, p) {
+    for q in 0..p {
+        if length(olds[q]) != length(olds[p]) { continue }
+        alloc same := true
+        for i, line in olds[q] { if same and line != olds[p][i] { same := false } }
+        if same { return q }
+    }
+    return -1
+}
+
+# Lines that went from several parents stand there once, as far as the order
+# allows.
+proc joined(lost, more, bit) {
+    if length(lost) == 0 { return [[line, bit] for line in more] }
+    alloc n := length(lost)
+    alloc m := length(more)
+    # how many lines the first i and the first j have in common
+    alloc best := [list_repeat(0, m + 1) for i in 0..n + 1]
+    for i in 0..n { for j in 0..m {
+        alloc a := best[i + 1][j]
+        alloc b := best[i][j + 1]
+        best[i + 1][j + 1] := lost[i][0] == more[j] ? best[i][j] + 1 : a > b ? a : b
+    } }
+    alloc out := []
+    alloc i := n
+    alloc j := m
+    loop i > 0 or j > 0 {
+        if i > 0 and j > 0 and lost[i - 1][0] == more[j - 1] {
+            i -= 1
+            j -= 1
+            append(out, [more[j], lost[i][1] | bit])
+        } elif i == 0 or j > 0 and best[i][j - 1] >= best[i - 1][j] {
+            j -= 1
+            append(out, [more[j], bit])
+        } else {
+            i -= 1
+            append(out, lost[i])
+        }
+    }
+    return [out[length(out) - 1 - k] for k in 0..length(out)]
+}
+
+proc is_changed(row) { return row.bits != 0 or length(row.lost) > 0 }
+
+# The place behind a run of changed rows. A row that only has lost lines before
+# it is not changed itself.
+proc tail(rows, begin, end) { return begin + 1 <= end and rows[end - 1].bits == 0 ? end - 1 : end }
+
+# Marks what is shown. With `dense` places are left out where the result is what
+# one of the parents had.
+proc choose(rows, parents, context, dense) {
+    alloc n := length(rows)
+    alloc every := (1 << parents) - 1
+    for row in rows { if is_changed(row) { row.show := SHOWN } }
+    if dense {
+        alloc i := 0
+        loop i < n {
+            if rows[i].show == 0 {
+                i += 1
+                continue
+            }
+            alloc begin := i
+            alloc j := i + 1
+            loop j < n {
+                if rows[j].show == 0 {
+                    # does it go on soon?
+                    alloc ahead := tail(rows, begin, j) + context
+                    if ahead >= n { ahead := n - 1 }
+                    alloc on := -1
+                    loop ahead > 0 and j <= ahead - 1 {
+                        ahead -= 1
+                        if rows[ahead].show != 0 {
+                            on := ahead
+                            break
+                        }
+                    }
+                    if on < 0 { break }
+                    j := on
+                }
+                j += 1
+            }
+            if j > n { j := n }
+            alloc same := 0
+            alloc odd := false
+            for k in begin..j {
+                alloc all := [rows[k].bits, *[l[1] for l in rows[k].lost]]
+                for bits in all {
+                    if bits == 0 { continue }
+                    if same == 0 { same := bits } elif same != bits { odd := true }
+                }
+            }
+            if not odd and same != every { for k in begin..j { rows[k].show := 0 } }
+            i := j
+        }
+    }
+    # a few lines around
+    alloc i := 0
+    loop i < n and rows[i].show == 0 { i += 1 }
+    if i == n { return false }
+    alloc from := i > context ? i - context : 0
+    loop from < i {
+        rows[from].show := SHOWN | NO_LOST
+        from += 1
+    }
+    loop i < n {
+        alloc j := i
+        loop j < n and rows[j].show != 0 { j += 1 }
+        if j >= n { break }
+        alloc k := j
+        loop k < n and rows[k].show == 0 { k += 1 }
+        alloc end := tail(rows, i, j)
+        if k < n and k < end + 2 * context {
+            loop j < k {
+                rows[j].show := SHOWN
+                j += 1
+            }
+            i := k
+            continue
+        }
+        alloc stop := end + context < n ? end + context : n
+        loop end < stop {
+            rows[end].show := rows[end].show | SHOWN
+            end += 1
+        }
+        i := k
+        if k < n {
+            from := k > context ? k - context : 0
+            loop from < k {
+                rows[from].show := rows[from].show | SHOWN | (rows[from].show == 0 ? NO_LOST : 0)
+                from += 1
+            }
+        }
+    }
+    return true
+}
+
+proc many(sign, n) {
+    alloc out := ""
+    for i in 0..n { out += sign }
+    return out
+}
+
+proc content(f) {
+    if f.content != none { return f.content() }
+    return changes.blob(f.mode, f.id)
+}
+
+# Writes the files of a merge.
+proc put(files, o, dense) {
+    # -R does nothing here
+    if o.reverse { o := {**o, before: o.after, after: o.before} }
+    for f in files {
+        alloc n := length(f.olds)
+        alloc raw := [changes.blob(f.modes[i], f.olds[i]) for i in 0..n]
+        alloc now := content(f)
+        alloc odd := false
+        for m in f.modes { if m != f.mode { odd := true } }
+        alloc title := f"diff --{dense ? "cc" : "combined"} {patch.with("", f.path, o)}"
+        alloc head := [title, f"index {list_join([patch.id_text(id, o) for id in f.olds], ",")}..{patch.id_text(f.id, o)}"]
+        alloc came := true
+        for m in f.modes { if m != 0 { came := false } }
+        if odd {
+            alloc list := list_join([modes.text(m) for m in f.modes], ",")
+            append(head, came ? f"new file mode {modes.text(f.mode)}" : f.mode == 0 ? f"deleted file mode {list}" : f"mode {list}..{modes.text(f.mode)}")
+        }
+        alloc binary := false
+        for i, b in raw { if patch.treats_as_binary(f.path, b, now, o) { binary := true } }
+        if binary {
+            for h in head { patch.meta(h) }
+            cmd.text("Binary files differ\n")
+            continue
+        }
+        alloc new := patch.split(now)
+        alloc rows := rows_of([patch.split(b) for b in raw], new, o)
+        alloc some := choose(rows, n, o.context, dense)
+        if not some and not odd {
+            if dense {
+                # nothing in it that neither side had
+                for h in head { patch.meta(h) }
+            }
+            continue
+        }
+        for h in head { patch.meta(h) }
+        if o.all_paths { for i, from in f.froms { patch.meta(f"--- {f.modes[i] == 0 ? "/dev/null" : patch.with(o.before, from, o)}") } } else { patch.meta(f"--- {came ? "/dev/null" : patch.with(o.before, f.path, o)}") }
+        patch.meta(f"+++ {f.mode == 0 ? "/dev/null" : patch.with(o.after, f.path, o)}")
+        if some { put_rows(rows, new, n, o) }
+    }
+}
+
+proc put_rows(rows, new, parents, o) {
+    alloc count := length(rows) - 1        # the last one is the end
+    alloc i := 0
+    alloc heading := none
+    loop i <= count {
+        if rows[i].show == 0 {
+            if i < count { heading := patch.heading(new[i], none) ?? heading }
+            i += 1
+            continue
+        }
+        alloc end := i
+        loop end <= count and rows[end].show != 0 { end += 1 }
+        # what stands in the head: from and how many, for each parent
+        alloc last := end <= count ? end : count
+        alloc out := many("@", parents + 1)
+        for p in 0..parents {
+            alloc from := rows[i].at[p]
+            alloc size := rows[last].at[p] - from
+            if end > count { for l in rows[count].lost { if (l[1] & 1 << p) != 0 { size += 1 } } }
+            for l in rows[i].lost { if (rows[i].show & NO_LOST) != 0 and (l[1] & 1 << p) != 0 {
+                from += 1
+                size -= 1
+            } }
+            out += " -" + range(from, size)
+        }
+        out += " +" + range(i, last - i) + " " + many("@", parents + 1)
+        cmd.text(colours.paint("diff.frag", out))
+        if heading != none and length(heading) > 0 {
+            alloc h := heading[:40]
+            cmd.text(" " + colours.of("diff.func"))
+            cmd.put(h)
+            cmd.text(colours.end("diff.func"))
+        }
+        cmd.text("\n")
+        for k in i..end {
+            alloc row := rows[k]
+            if (row.show & NO_LOST) == 0 {
+                for l in row.lost {
+                    alloc sign := ""
+                    for p in 0..parents { sign += (l[1] & 1 << p) != 0 ? "-" : " " }
+                    patch.put_line(sign, l[0], "diff.old", none, false)
+                }
+            }
+            if k == count { continue }
+            alloc sign := ""
+            for p in 0..parents { sign += (row.bits & 1 << p) != 0 ? "+" : " " }
+            if row.bits == 0 { patch.put_plain(sign, ended(new[k])) } else { patch.put_line(sign, ended(new[k]), "diff.new", none, false) }
+        }
+        for k in i..end { if k < count { heading := patch.heading(new[k], none) ?? heading } }
+        i := end
+    }
+}
+
+# They count from 1, also where there is no line, unlike in other patches.
+proc range(from, size) { return f"{from + 1},{size}" }
+
+# Only the names, or the raw line.
+proc put_list(files, d) {
+    alloc o := d.o
+    alloc tab := o.ending == "\0" ? "\0" : "\t"
+    proc name(path) { return o.ending == "\0" ? patch.shown(path, o) : patch.name(patch.shown(path, o)) }
+    for f in files {
+        # --combined-all-paths: first what it was called in each parent
+        alloc all := list_join([name(x) for x in [*(o.all_paths ? f.froms : []), f.path]], tab) + o.ending
+        alloc letters := list_join(f.letters, "") + tab
+        if d.raw {
+            alloc old_modes := list_join([modes.text(m) for m in f.modes], " ")
+            alloc old_ids := list_join([patch.raw_id(id, o) for id in f.olds], " ")
+            cmd.text(f"{many(":", length(f.olds))}{old_modes} {modes.text(f.mode)} {old_ids} {patch.raw_id(f.id, o)} {letters}{all}")
+        }
+        if d.names { cmd.text(all) }
+        if d.letters { cmd.text(letters + all) }
+    }
+}

@@ -1,0 +1,332 @@
+;;;omg
+
+# tools/git/exporting.omg: a history as a stream of commands
+#
+# What fast-export writes, and fast-import or another program reads: blobs,
+# commits with what they change, branches and tags, each with a mark by which
+# the later ones speak of it. The format is described in the manual of
+# git-fast-import. Commits come after those they stand on, and a blob comes
+# before the first commit that has it.
+
+import "../unix/lib/cmd.omg" as cmd
+import "changes.omg" as changes
+import "commits.omg" as commits
+import "difference.omg" as difference
+import "ids.omg" as ids
+import "modes.omg" as modes
+import "patch.omg" as patch
+import "say.omg" as say
+import "store.omg" as store
+
+proc usual() {
+    return {progress: 0, signed: "abort", filtered: "abort", reencode: "abort", fake_tagger: false, full: false, done: false, data: true, rules: [],
+        hidden: none, by_id: false, originals: false, mark_tags: false, spec: none, d: none, parents_of: none, sources: {}, behind: none}
+}
+
+class Exporter {
+    proc init(o) {
+        self.o := o
+        self.marks := {}
+        self.last := 0
+        self.count := 0
+        self.ends := {}                # the last commit under each name
+    }
+
+    # --- marks -------------------------------------------------------------------------------------
+
+    # A file with lines ":1 id". Only commits count.
+    proc load_marks(path, text) {
+        for line in store.split(text, "\n") {
+            if line == "" { continue }
+            alloc blank := str_find(line, " ")
+            alloc number := blank < 0 or line[0] != ":" ? 0 : number_of(line[1:blank])
+            alloc id := blank < 0 ? "" : line[blank + 1:]
+            if number <= 0 or not ids.is_id(id) { say.die(f"corrupt mark line: {line}") }
+            if number > self.last { self.last := number }
+            if not store.has(id) { say.die(f"object not found: {id}") }
+            if store.kind(id) != "commit" { continue }
+            if has_key(self.marks, id) { say.die(f"Object {id} already has a mark") }
+            self.marks[id] := number
+        }
+    }
+
+    proc marks_text() {
+        alloc out := []
+        for id, number in self.marks { if store.kind(id) == "commit" { append(out, f":{number} {id}\n") } }
+        return list_join(out, "")
+    }
+
+    proc mark(id) {
+        self.last += 1
+        self.marks[id] := self.last
+        cmd.line(f"mark :{self.last}")
+    }
+
+    proc counted() {
+        self.count += 1
+        if self.o.progress > 0 and self.count % self.o.progress == 0 { cmd.line(f"progress {self.count} objects") }
+    }
+
+    # --- objects -----------------------------------------------------------------------------------
+
+    proc put_blob(id) {
+        if not self.o.data or has_key(self.marks, id) { return none }
+        alloc content := self.o.hidden != none ? string_bytes(self.o.hidden.blob()) : store.read(id, "blob")
+        cmd.line("blob")
+        self.mark(id)
+        self.put_original(id)
+        put_data(content)
+        cmd.text("\n")
+        self.counted()
+    }
+
+    proc put_original(id) { if self.o.originals { cmd.line(f"original-oid {id}") } }
+
+    proc person(role, line) {
+        cmd.line(f"{role} {self.o.hidden != none ? self.o.hidden.person(line) : line}")
+    }
+
+    proc path(name) {
+        if self.o.hidden != none { name := self.o.hidden.path(name) }
+        alloc text := patch.quoted(name, false)
+        return text == name and str_find(name, " ") >= 0 ? f"\"{name}\"" : text
+    }
+
+    proc name_of(ref) { return self.o.hidden == none ? ref : self.o.hidden.ref(ref) }
+
+    proc put_commit(c) {
+        alloc o := self.o
+        alloc parents := o.parents_of(c)
+        alloc first := length(c.parents) > 0 and (has_key(self.marks, c.parents[0]) or o.by_id) and not o.full
+        alloc list := changes.between_trees(first ? commits.read(c.parents[0]).tree : "", c.tree, o.spec)
+        if first { list := difference.chosen(list, o.d, proc() { return changes.unchanged(commits.read(c.parents[0]).tree) }) }
+        for x in list { if x.status != "D" and x.new_mode != modes.OTHER { self.put_blob(x.new) } }
+
+        alloc encoding := c.encoding
+        alloc [author, committer, message] := c.raw ?? [c.author, c.committer, c.message]
+        if encoding != "" and not commits.is_utf8(encoding) {
+            if o.reencode == "abort" { say.die(f"Encountered commit-specific encoding {encoding} in commit {c.id}; use --reencode=[yes|no] to handle it") }
+            if o.reencode == "yes" {
+                author := c.author
+                committer := c.committer
+                message := c.message
+                encoding := ""
+            }
+        }
+        alloc source := has_key(o.sources, c.id) ? o.sources[c.id] : "HEAD"
+        alloc name := self.name_of(source)
+        self.ends[source] := c.id
+        if length(parents) == 0 { cmd.line(f"reset {name}") }
+        cmd.line(f"commit {name}")
+        self.mark(c.id)
+        self.put_original(c.id)
+        self.person("author", author)
+        self.person("committer", committer)
+        if o.hidden != none { message := string_bytes(o.hidden.message()) } elif encoding != "" { cmd.line(f"encoding {encoding}") }
+        put_data(message)
+
+        alloc n := 0
+        for p in parents {
+            if not has_key(self.marks, p) and not o.by_id { continue }
+            cmd.text(n == 0 ? "from " : "merge ")
+            cmd.line(self.called(p))
+            n += 1
+        }
+        if o.full { cmd.line("deleteall") }
+        alloc touched := Touched()
+        for x in in_order(list) {
+            # what stands there by now is no longer what was moved or copied
+            if (x.status == "R" or x.status == "C") and touched.has(x.from) { x := {**x, status: "M"} }
+            self.put_change(x)
+            touched.add(x.path)
+            if x.status == "R" { touched.add(x.from) }
+        }
+        cmd.text("\n")
+        self.counted()
+    }
+
+    # An object by its mark, or by its own name if it is not in here.
+    proc called(id) { return has_key(self.marks, id) ? f":{self.marks[id]}" : self.o.hidden == none ? id : self.o.hidden.id(id) }
+
+    proc put_change(x) {
+        if x.status == "D" {
+            cmd.line(f"D {self.path(x.path)}")
+            return none
+        }
+        if x.status == "R" or x.status == "C" {
+            cmd.line(f"{x.status} {self.path(x.from)} {self.path(x.path)}")
+            if x.old == x.new and x.old_mode == x.new_mode { return none }
+        }
+        alloc content := x.new_mode == modes.OTHER or not self.o.data ? (self.o.hidden == none ? x.new : self.o.hidden.id(x.new)) : f":{self.marks[x.new]}"
+        cmd.line(f"M {modes.text(x.new_mode)} {content} {self.path(x.path)}")
+    }
+
+    # --- branches and tags ---------------------------------------------------------------------------
+
+    proc put_reset(ref, id) {
+        cmd.line(f"reset {self.name_of(ref)}")
+        cmd.line(f"from {id}")
+        cmd.text("\n")
+    }
+
+    # `list` has [name, id of the commit]: names that no commit has brought along.
+    proc put_names(list) {
+        for i in 0..length(list) {
+            alloc [ref, id] := list[length(list) - 1 - i]
+            alloc at := self.o.behind(id)
+            if at == none { self.put_reset(ref, ids.NONE) } else { self.put_reset(ref, self.called(at)) }
+        }
+    }
+
+    proc put_tag(ref, id) {
+        alloc o := self.o
+        alloc t := commits.read_tag(id)
+        if t.kind == "tree" {
+            say.warning(f"Omitting tag {id},\nsince tags of trees (or tags of tags of trees, etc.) are not supported.")
+            return none
+        }
+        alloc message := t.message
+        alloc tagger := t.tagger
+        if tagger == "" and o.fake_tagger { tagger := "Unspecified Tagger <unspecified-tagger> 0 +0000" }
+        alloc at := str_find(bytes_to_string(message), "-----BEGIN ")
+        if at >= 0 and o.hidden == none {
+            if o.signed == "abort" { say.die(f"encountered signed tag {id}; use --signed-tags=<mode> to handle it") }
+            if o.signed == "warn" { say.warning(f"exporting signed tag {id}") }
+            if o.signed == "warn-strip" { say.warning(f"stripping signature from tag {id}") }
+            if o.signed == "strip" or o.signed == "warn-strip" { message := string_bytes(bytes_to_string(message)[:at]) }
+        }
+        alloc target := t.id
+        if not has_key(self.marks, target) {
+            if o.filtered == "abort" { say.die(f"tag {id} tags unexported object; use --tag-of-filtered-object=<mode> to handle it") }
+            if o.filtered == "drop" { return none }
+            if t.kind != "commit" { say.die(f"tag {id} tags unexported {t.kind}!") }
+            target := o.behind(target)
+            if target == none {
+                self.put_reset(ref, ids.NONE)
+                return none
+            }
+        }
+        if t.kind == "tag" { self.put_reset(ref, ids.NONE) }
+        alloc name := self.name_of(ref)
+        cmd.line(f"tag {name[:10] == "refs/tags/" ? name[10:] : name}")
+        if o.mark_tags { self.mark(id) }
+        cmd.line(f"from {self.called(target)}")
+        self.put_original(id)
+        if tagger != "" { self.person("tagger", tagger) }
+        put_data(o.hidden == none ? message : string_bytes(o.hidden.tag()))
+        cmd.text("\n")
+    }
+}
+
+proc number_of(text) {
+    if text == "" { return 0 }
+    for c in text { if c < "0" or c > "9" { return 0 } }
+    return int(text)
+}
+
+proc put_data(b) {
+    cmd.line(f"data {length(b)}")
+    cmd.put(b)
+}
+
+# The paths that a commit has changed so far. A file that takes the place of a
+# folder changes all that was in it, and a folder the file that was there.
+class Touched {
+    proc init() {
+        self.at := {}
+        self.above := {}
+    }
+
+    proc add(path) {
+        self.at[path] := true
+        alloc i := str_find(path, "/")
+        loop i >= 0 {
+            self.above[path[:i]] := true
+            i := str_find(path, "/", i + 1)
+        }
+    }
+
+    proc has(path) {
+        if has_key(self.at, path) or has_key(self.above, path) { return true }
+        alloc i := str_find(path, "/")
+        loop i >= 0 {
+            if has_key(self.at, path[:i]) { return true }
+            i := str_find(path, "/", i + 1)
+        }
+        return false
+    }
+}
+
+# What is in a folder comes before what has the folder's name, so that a file
+# can take the place of a folder. A file that a folder takes the place of has to
+# go before anything else.
+proc in_order(list) {
+    proc before(a, b) {
+        alloc n := length(a.path) < length(b.path) ? length(a.path) : length(b.path)
+        if a.path[:n] != b.path[:n] { return a.path[:n] < b.path[:n] }
+        return length(a.path) > length(b.path)
+    }
+    alloc folders := Touched()
+    for x in list { if x.status != "D" { folders.add(x.path) } }
+    proc is_early(x) { return x.status == "D" and has_key(folders.above, x.path) }
+    alloc sorted := cmd.sorted(list, before)
+    return [*[x for x in sorted if is_early(x)], *[x for x in sorted if not is_early(x)]]
+}
+
+# --- for others to look at ---------------------------------------------------------------------------
+
+# Names and contents that say nothing, but the same one for the same thing: to
+# show somebody how a history is built without showing what it is about.
+# `keep` is {word: what it becomes}, which may be itself.
+class Hidden {
+    proc init(keep) {
+        self.keep := keep
+        self.maps := {path: {}, ref: {}, person: {}, id: {}}
+        self.counts := {blob: 0, message: 0, tag: 0}
+    }
+
+    proc one(kind, word, make) {
+        if has_key(self.keep, word) { return self.keep[word] }
+        alloc map := self.maps[kind]
+        if not has_key(map, word) { map[word] := make(length(map)) }
+        return map[word]
+    }
+
+    proc next(kind) {
+        self.counts[kind] += 1
+        return self.counts[kind] - 1
+    }
+
+    proc parts(kind, name) {
+        alloc one := self.one
+        return list_join([one(kind, part, proc(n) { return f"{kind}{n}" }) for part in store.split(name, "/")], "/")
+    }
+
+    proc path(name) { return self.parts("path", name) }
+
+    proc ref(name) {
+        for start in ["refs/heads/", "refs/tags/", "refs/remotes/", "refs/"] {
+            if name[:length(start)] == start { return start + self.parts("ref", name[length(start):]) }
+        }
+        return self.parts("ref", name)
+    }
+
+    proc person(line) {
+        alloc end := length(line) - 1
+        loop end >= 0 and line[end] != ">" { end -= 1 }
+        return self.one("person", line[:end + 1], proc(n) { return f"User {n} <user{n}@example.com>" }) + line[end + 1:]
+    }
+
+    proc id(id) {
+        return self.one("id", id, proc(n) {
+            alloc text := f"{n + 1}"
+            return list_join([*list_repeat("0", 40 - length(text)), text], "")
+        })
+    }
+
+    proc blob() { return f"anonymous blob {self.next("blob")}" }
+
+    proc message() { return f"subject {self.next("message")}\n\nbody\n" }
+
+    proc tag() { return f"tag message {self.next("tag")}" }
+}

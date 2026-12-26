@@ -1,0 +1,765 @@
+;;;omg
+
+# tools/git/applying.omg: makes the changes that a patch describes
+#
+# Everything is tried first, without touching a file: a patch goes in as a
+# whole or not at all, unless `reject` is asked for. `now` has the files as
+# they are after what was tried so far, so that a patch can go on with what
+# one before it has made. Files are taken from the work folder, from the index
+# (`cached`), or from both, which then have to be the same (`index`).
+#
+# With `three` a patch that git has written is merged: the version that it was
+# made from is looked up by its id, and what was done to it since then stays.
+
+import "../unix/lib/cmd.omg" as cmd
+import "hunks.omg" as hunks
+import "guard.omg" as guard
+import "ids.omg" as ids
+import "index.omg" as index
+import "locks.omg" as locks
+import "merging.omg" as merging
+import "modes.omg" as modes
+import "packs.omg" as packs
+import "patch.omg" as patch
+import "repo.omg" as repo
+import "say.omg" as say
+import "spaces.omg" as spaces
+import "store.omg" as store
+import "work.omg" as work
+import "wild.omg" as wild
+
+alloc MOST := 5                        # so many mistakes with blanks are shown
+
+# blanks: what to do about blanks that nobody meant, "warn", "nowarn", "fix",
+# "error" or "error-all". loose: how many blanks there are does not matter.
+# least: how many lines around a change have to fit, none for all. loud: -1
+# says nothing, 1 says more. chosen: [whether it is wanted, a pattern].
+# dry: only looks at what the patch says.
+proc usual() {
+    return {strip: none, root: "", reverse: false, recount: false, check: false, index: false, cached: false, three: false, zero: false, no_add: false, reject: false,
+        least: none, loose: false, blanks: "warn", loud: 0, unended: false, unsafe: false, coming: false, chosen: [], overlap: false, dry: false, may_be_empty: false, prefix: none}
+}
+
+proc is_same_kind(a, b) { return a & 0o170000 == b & 0o170000 }
+
+# "Subproject commit X" is the content of a folder with another repository.
+proc other_text(id) { return string_bytes(f"Subproject commit {id}\n") }
+
+class Applier {
+    # `told` counts for several patches: {faults, mended}.
+    proc init(o, told) {
+        self.o := o
+        self.told := told
+        self.list := []
+        self.now := {}                 # path: {mode, b} or false for one that has gone
+        self.going := {}               # names that will be free
+        self.conflicts := []
+        self.rejected := false
+        self.broken := false           # by something that nobody should try
+    }
+
+    proc error(text) { if self.o.loud >= 0 { say.error(text) } }
+    proc warning(text) { if self.o.loud >= 0 { say.warning(text) } }
+    proc tell(text) { if self.o.loud >= 0 { say.err(text + "\n") } }
+
+    # === taking a patch in =======================================================
+
+    # Reads a text with patches. Raises an error when it is damaged.
+    proc add(bytes, name) {
+        alloc o := self.o
+        alloc list := hunks.Reader(bytes, {strip: o.strip, root: o.root, recount: o.recount, prefix: o.prefix ?? repo.st.prefix}).all()
+        alloc out := []
+        for p in list {
+            if has_key(p, "nothing") and not o.dry { raise(f"patch with only garbage at line {p.nothing}") }
+            alloc wanted := self.is_wanted(p.new ?? p.old)
+            if o.reverse { p := hunks.turned(p) }
+            if not wanted {
+                if o.loud > 0 { self.tell(f"Skipped patch '{p.new ?? p.old}'.") }
+                continue
+            }
+            p.stages := none
+            p.left := []
+            p.direct := false
+            p.rules := spaces.rules(p.new ?? p.old)
+            # a file whose lines end with a return may have them in new ones, too
+            if has_returns(p) {
+                p.returns := true
+                p.rules := {**p.rules, cr: true}
+            } else { p.returns := false }
+            if o.blanks != "nowarn" { self.look_at_blanks(p, name) }
+            p.source := name
+            append(out, p)
+        }
+        # backwards means the last one first
+        if o.reverse { out := [out[length(out) - 1 - i] for i in 0..length(out)] }
+        self.list := [*self.list, *out]
+        return length(list)
+    }
+
+    proc is_wanted(name) {
+        alloc prefix := self.o.prefix ?? repo.st.prefix
+        if prefix != "" and name[:length(prefix)] != prefix { return false }
+        for c in self.o.chosen { if wild.fits(string_bytes(c[1]), string_bytes(name), false, false) { return c[0] } }
+        for c in self.o.chosen { if c[0] { return false } }
+        return true
+    }
+
+    proc look_at_blanks(p, name) {
+        for h in p.parts { for l in h.lines {
+            if l[0] == 45 or l[0] == 32 and self.o.blanks != "fix" { continue }
+            alloc found := spaces.faults(l[1], p.rules)
+            if length(found.texts) > 0 { self.fault(f"{name}:{l[2]}: {list_join(found.texts, ", ")}.", l[1]) }
+        } }
+    }
+
+    proc fault(text, line) {
+        self.told.faults += 1
+        if self.o.blanks != "error-all" and self.told.faults > MOST { return none }
+        self.tell(text + "\n" + hunks.text_of(line))
+    }
+
+    # === the files as they are ===================================================
+
+    # What is under a name: {mode, b}; an error text if that cannot be had.
+    proc current(path, p) {
+        alloc o := self.o
+        if has_key(self.now, path) and (p == none or p.what == "") {
+            if self.now[path] == false { return f"{path}: has been deleted/renamed" }
+            return self.now[path]
+        }
+        alloc e := none
+        if o.index or o.cached {
+            e := index.find(path)
+            if e == none { return f"{path}: does not exist in index" }
+            if o.cached { return {mode: e.mode, b: self.kept(e)} }
+        }
+        alloc about := work.info(path)
+        if about == none {
+            if e == none { return p != none and p.born == none and p.new != none ? none : f"{path}: No such file or directory" }
+            # it is only missing in the work folder
+            work.write(e)
+            about := work.info(path)
+        }
+        if e != none {
+            if work.compared(e)[0] != "same" { return f"{path}: does not match index" }
+            return {mode: e.mode, b: self.kept(e)}
+        }
+        if about.kind == "dir" {
+            alloc head := work.other_head(path)
+            return head == none ? {mode: modes.FOLDER, b: to_bytes([])} : {mode: modes.OTHER, b: other_text(head)}
+        }
+        return {mode: modes.of(about), b: p != none and p.returns ? work.content_with_returns(path, about) : work.content(path, about)}
+    }
+
+    proc kept(e) { return e.mode == modes.OTHER ? other_text(e.id) : store.read(e.id, "blob") }
+
+    # Whether a new file can be made: none, or why not.
+    proc free(path) {
+        alloc o := self.o
+        alloc soon := has_key(self.going, path) or has_key(self.now, path) and self.now[path] == false
+        if not soon and has_key(self.now, path) { return "already exists in " + (o.index or o.cached ? "index" : "working directory") }
+        if (o.index or o.cached) and not soon {
+            alloc e := index.find(path)
+            if e != none and (e.bits & index.COMING) == 0 { return "already exists in index" }
+        }
+        if o.cached or soon { return none }
+        alloc about := work.is_behind_link(path) ? none : work.info(path)
+        return about == none or about.kind == "dir" ? none : "already exists in working directory"
+    }
+
+    proc is_behind(path) {
+        alloc at := str_find(path, "/")
+        loop at >= 0 {
+            alloc dir := path[:at]
+            at := str_find(path, "/", at + 1)
+            if has_key(self.now, dir) {
+                if self.now[dir] == false { continue }
+                if self.now[dir].mode == modes.LINK { return true }
+            }
+            if has_key(self.going, dir) { continue }
+            if self.o.index or self.o.cached {
+                alloc e := index.find(dir)
+                if e != none and e.mode == modes.LINK { return true }
+            } else {
+                alloc about := work.info(dir)
+                if about != none and about.kind == "link" { return true }
+            }
+        }
+        return false
+    }
+
+    # === trying ==================================================================
+
+    # Whether all of it can be done.
+    proc check() {
+        alloc good := true
+        for p in self.list { if p.gone == true or p.what == "rename" { self.going[p.old] := true } }
+        for p in self.list {
+            if self.o.loud > 0 { self.tell(f"Checking patch {self.title(p)}...") }
+            p.failed := not self.try_one(p)
+            if p.failed { good := false }
+            if self.broken { break }
+        }
+        return good
+    }
+
+    proc title(p) {
+        alloc old := p.old ?? p.new
+        alloc new := p.new ?? p.old
+        return old == new ? patch.name(new) : f"{patch.name(old)} => {patch.name(new)}"
+    }
+
+    proc try_one(p) {
+        alloc o := self.o
+        alloc before := none
+        if p.old != none {
+            before := self.current(p.old, p)
+            if type_of(before) == 4 {
+                self.error(before)
+                return false
+            }
+            if before == none {
+                # nobody said that it is new, but it has to be
+                p.born := true
+                p.old := none
+            } else {
+                p.old_mode := p.old_mode == 0 ? before.mode : p.old_mode
+                if not is_same_kind(before.mode, p.old_mode) {
+                    self.error(f"{p.old}: wrong type")
+                    return false
+                }
+                if before.mode != p.old_mode { self.warning(f"{p.old} has type {modes.text(before.mode)}, expected {modes.text(p.old_mode)}") }
+                if p.new_mode == 0 and p.gone != true { p.new_mode := before.mode }
+            }
+        }
+        if p.gone == none { p.gone := false }
+        if p.new != none and (p.born == true or p.what == "rename" or p.what == "copy") {
+            alloc why := self.free(p.new)
+            if why != none {
+                if not o.three or p.born != true {
+                    self.error(f"{p.new}: {why}")
+                    return false
+                }
+                p.direct := true
+            }
+            if p.new_mode == 0 { p.new_mode := p.born == true ? modes.FILE : p.old_mode }
+        }
+        if p.new != none and p.old != none and not is_same_kind(p.old_mode, p.new_mode) {
+            self.error(f"new mode ({modes.text(p.new_mode)}) of {p.new} does not match old mode ({modes.text(p.old_mode)})" + (p.old == p.new ? "" : f" of {p.old}"))
+            return false
+        }
+        for name in [p.old, p.new] {
+            if name == none { continue }
+            if not guard.is_safe(name, 0) and not (o.unsafe and not o.index and not o.cached) {
+                self.error(f"invalid path '{name}'")
+                self.broken := true
+                return false
+            }
+        }
+        if p.gone != true and not o.unsafe { if self.is_behind(p.new) {
+            self.error(f"affected file '{p.new}' is beyond a symbolic link")
+            return false
+        } }
+        alloc after := self.changed(p, before)
+        if after == none {
+            self.error(f"{p.old ?? p.new}: patch does not apply")
+            return false
+        }
+        if p.gone == true and length(after) > 0 {
+            self.error("removal patch leaves file contents")
+            self.error(f"{p.old ?? p.new}: patch does not apply")
+            return false
+        }
+        p.result := after
+        if p.gone == true or p.what == "rename" { self.now[p.old] := false }
+        if p.gone != true { self.now[p.new] := {mode: p.new_mode, b: after} }
+        return true
+    }
+
+    # The new content for a patch, or none.
+    proc changed(p, before) {
+        alloc b := before == none ? to_bytes([]) : before.b
+        if self.o.three {
+            alloc r := self.merged(p, before)
+            if r != none { return r }
+            if p.direct { return none }
+            self.tell("Falling back to direct application...")
+        }
+        return self.applied(p, b, self.o.reject)
+    }
+
+    # === as a merge ==============================================================
+
+    proc merged(p, before) {
+        if p.gone == true or p.old_mode == modes.OTHER or p.new_mode == modes.OTHER or p.born == true and not p.direct { return none }
+        if p.what == "rename" and length(p.parts) == 0 and not p.binary { return none }
+        alloc base := to_bytes([])
+        if p.born != true {
+            alloc id := found_blob(p.old_id)
+            if id == none {
+                self.error("repository lacks the necessary blob to perform 3-way merge.")
+                return none
+            }
+            base := store.read(id, "blob")
+        }
+        if p.direct { self.tell("Performing three-way merge...") }
+        alloc theirs := self.applied(p, base, false)
+        if theirs == none { return none }
+        alloc ours := none
+        if p.born == true {
+            alloc now := self.current(p.new, none)
+            if type_of(now) == 4 {
+                self.error(now)
+                self.error(f"cannot read the current contents of '{p.new}'")
+                return none
+            }
+            ours := now.b
+        } else { ours := before.b }
+        alloc r := {text: ours, conflicts: 0}
+        if ours == base or ours == theirs { r.text := theirs } elif theirs != base {
+            alloc how := merging.usual()
+            r := merging.texts_merged(p.new, [base, ours, theirs], ["ours", "base", "theirs"], how, 0)
+            if r.binary { self.warning(f"Cannot merge binary files: {p.new} (ours vs. theirs)") }
+        }
+        if r.conflicts > 0 {
+            p.stages := [p.born == true ? none : base, ours, theirs]
+            self.tell(f"Applied patch to '{p.new}' with conflicts.")
+        } else { self.tell(f"Applied patch to '{p.new}' cleanly.") }
+        return r.text
+    }
+
+    # === lines ===================================================================
+
+    proc applied(p, b, partly) {
+        if p.binary { return self.other_bytes(p, b) }
+        if length(p.parts) == 0 { return b }
+        alloc name := p.old ?? p.new
+        alloc s := {lines: patch.split(b), rules: p.rules, touched: none, name: name}
+        s.touched := bytes_repeat(0, length(s.lines))
+        for i, h in p.parts {
+            if self.fit(s, h, i + 1, p) { continue }
+            # some programs do not say that the last line has no end
+            if self.o.unended { if self.fit(s, {**h, lines: without_last_ends(h.lines)}, i + 1, p) { continue } }
+            self.error(f"patch failed: {name}:{h.old_at}")
+            if not partly { return none }
+            append(p.left, [i + 1, h])
+        }
+        return cmd.join(s.lines)
+    }
+
+    # Puts one hunk in its place, false if it has none.
+    proc fit(s, h, number, p) {
+        alloc o := self.o
+        alloc body := h.lines
+        alloc n := length(body)
+        alloc head := 0
+        loop head < n and body[head][0] == 32 { head += 1 }
+        alloc tail := 0
+        loop tail < n - head and body[n - 1 - tail][0] == 32 { tail += 1 }
+        alloc first := h.old_at == 0 or h.old_at == 1 and not o.zero
+        alloc last := not o.zero and tail == 0
+        alloc at := h.new_at > 0 ? h.new_at - 1 : 0
+        alloc wanted := at
+        alloc from := 0
+        alloc end := n
+        alloc shown_head := head
+        alloc shown_tail := tail
+        loop true {
+            alloc part := body[from:end]
+            alloc old := [l[1] for l in part if l[0] != 43]
+            alloc place := self.find(s, old, at, first, last)
+            if place != none {
+                if o.loud > 0 and place != at {
+                    alloc off := o.reverse ? at - place : place - at
+                    self.tell(f"Hunk #{number} succeeded at {place + 1} (offset {off} line{off == 1 ? "" : "s"}).")
+                }
+                if head != shown_head or tail != shown_tail { self.tell(f"Context reduced to ({head}/{tail}) to apply fragment at {place + 1}") }
+                self.replace(s, part, place, length(old), h, p)
+                return true
+            }
+            # with fewer lines around it, if that is allowed
+            if o.least == none or head <= o.least and tail <= o.least { break }
+            if first or last {
+                first := false
+                last := false
+                continue
+            }
+            if head >= tail {
+                from += 1
+                head -= 1
+                at += 1
+            }
+            if tail > head {
+                end -= 1
+                tail -= 1
+            }
+        }
+        if o.loud > 0 { self.error("while searching for:\n" + bytes_to_string(cmd.join([l[1] for l in body if l[0] != 43]))) }
+        return false
+    }
+
+    # Where these lines are: at `at`, or as near to it as they can be found.
+    proc find(s, old, at, first, last) {
+        alloc size := length(s.lines)
+        if first { at := 0 } elif last { at := size - length(old) }
+        if at < 0 { at := 0 }
+        if at > size { at := size }
+        if self.fits(s, old, at, first, last) { return at }
+        alloc d := 1
+        loop at + d <= size or at - d >= 0 {
+            if at + d <= size { if self.fits(s, old, at + d, first, last) { return at + d } }
+            if at - d >= 0 { if self.fits(s, old, at - d, first, last) { return at - d } }
+            d += 1
+        }
+        return none
+    }
+
+    proc fits(s, old, at, first, last) {
+        alloc size := length(s.lines)
+        alloc n := length(old)
+        if first and at != 0 { return false }
+        alloc there := n
+        if at + n > size {
+            # an empty line at the end can have been taken away before
+            if self.o.blanks != "fix" or not s.rules.last { return false }
+            there := size - at
+            for l in old[there:] { if not is_empty(l) { return false } }
+            alloc any := false
+            for l in old[:there] { if not is_empty(l) { any := true } }
+            if not any { return false }
+        }
+        if last and at + there != size { return false }
+        alloc i := 0
+        loop i < there {
+            if s.touched[at + i] != 0 or s.lines[at + i] != old[i] { break }
+            i += 1
+        }
+        if i == there and there == n { return true }
+        # that the last line has an end now is no reason to give up, unless all
+        # around it has to be as it was
+        if not last and i == n - 1 and at + n == size and s.touched[size - 1] == 0 and is_ended(s.lines[size - 1], old[i]) { return true }
+        if self.o.blanks != "fix" and not self.o.loose { return false }
+        loop i < there {
+            if s.touched[at + i] != 0 or not self.is_like(s, s.lines[at + i], old[i]) { return false }
+            i += 1
+        }
+        return true
+    }
+
+    proc is_like(s, a, b) {
+        if a == b { return true }
+        if self.o.loose { return is_alike(a, b) }
+        return spaces.fixed(a, s.rules) == spaces.fixed(b, s.rules)
+    }
+
+    # What the lines become. What only shows the surroundings stays as it is in
+    # the file.
+    proc replace(s, part, at, count, h, p) {
+        alloc fix := self.o.blanks == "fix"
+        alloc new := []
+        alloc k := at
+        alloc empty := 0
+        alloc before := 0
+        for l in part {
+            if l[0] == 43 {
+                if self.o.no_add { continue }
+                alloc line := l[1]
+                if fix {
+                    line := spaces.fixed(l[1], s.rules)
+                    if line != l[1] { self.told.mended += 1 }
+                }
+                append(new, line)
+                empty := is_empty(line) ? empty + 1 : 0
+            } else {
+                if l[0] == 32 and k < length(s.lines) {
+                    append(new, s.lines[k])
+                    if not is_empty(s.lines[k]) { empty := 0 }
+                }
+                k += 1
+            }
+        }
+        if count > length(s.lines) - at { count := length(s.lines) - at }
+        if empty > 0 and at + count >= length(s.lines) and s.rules.last and self.o.blanks != "nowarn" {
+            self.fault(f"{p.source}:{self.line_of(h, empty)}: new blank line at EOF.", string_bytes("+"))
+            if fix { list_truncate(new, length(new) - empty) }
+        }
+        s.lines := [*s.lines[:at], *new, *s.lines[at + count:]]
+        s.touched := cmd.join([s.touched[:at], bytes_repeat(self.o.overlap ? 0 : 1, length(new)), s.touched[at + count:]])
+    }
+
+    # Where the last `empty` new lines begin in the patch.
+    proc line_of(h, empty) {
+        alloc i := length(h.lines) - 1
+        loop i >= 0 {
+            if h.lines[i][0] == 43 { empty -= 1 }
+            if empty == 0 { return h.lines[i][2] }
+            i -= 1
+        }
+        return 0
+    }
+
+    # === what has no lines ========================================================
+
+    proc other_bytes(p, b) {
+        alloc name := p.old ?? p.new
+        if length(p.old_id) != 40 or length(p.new_id) != 40 {
+            self.error(f"cannot apply binary patch to '{name}' without full index line")
+            return none
+        }
+        if p.old != none {
+            alloc id := ids.of("blob", b)
+            if id != p.old_id {
+                self.error(f"the patch applies to '{name}' ({id}), which does not match the current contents.")
+                return none
+            }
+        } elif length(b) > 0 {
+            self.error(f"the patch applies to an empty '{name}' but it is not empty")
+            return none
+        }
+        if p.new_id == ids.NONE { return to_bytes([]) }
+        if repo.st.dir != none { if store.has(p.new_id) { return store.read(p.new_id, "blob") } }
+        if p.fore == none {
+            self.error(p.back != none and self.o.reverse ? f"cannot reverse-apply a binary patch without the reverse hunk to '{name}'" : f"missing binary patch data for '{name}'")
+            return none
+        }
+        alloc out := p.fore.data
+        if p.fore.way == "delta" {
+            try { out := packs.applied(b, p.fore.data) } except e {
+                self.error(f"binary patch does not apply to '{name}'")
+                return none
+            }
+        }
+        alloc id := ids.of("blob", out)
+        if id != p.new_id {
+            self.error(f"binary patch to '{name}' creates incorrect result (expecting {p.new_id}, got {id})")
+            return none
+        }
+        return out
+    }
+
+    # === writing =================================================================
+
+    proc write() {
+        alloc o := self.o
+        alloc keep := o.index or o.cached or o.coming
+        # first what goes, so that there is room for what comes
+        for p in self.list {
+            if p.failed { continue }
+            if p.gone == true or p.what == "rename" {
+                if keep and not o.coming { index.remove(p.old) }
+                if not o.cached { work.remove(p.old) }
+            }
+        }
+        for p in self.list {
+            if p.failed or p.gone == true { continue }
+            self.put(p, keep)
+        }
+        for p in self.list { self.put_rejects(p) }
+        if length(self.conflicts) > 0 {
+            for path in cmd.sorted(self.conflicts, proc(a, b) { return a < b }) { self.tell(f"U {path}") }
+        }
+    }
+
+    proc put(p, keep) {
+        alloc o := self.o
+        alloc id := none
+        if p.new_mode == modes.OTHER {
+            alloc text := hunks.text_of(p.result)
+            id := text[:18] == "Subproject commit " ? text[18:58] : ""
+            if not ids.is_id(id) { say.die(f"corrupt patch for submodule {p.new}") }
+        }
+        if o.index or o.cached { id := id ?? store.write("blob", p.result) }
+        if not o.cached { work.put(p.new, p.new_mode, p.result, id) }
+        if not keep { return none }
+        if p.stages != none {
+            index.remove(p.new)
+            for i, b in p.stages { if b != none { index.put(index.entry(p.new, p.new_mode, store.write("blob", b), i + 1)) } }
+            append(self.conflicts, p.new)
+            return none
+        }
+        if o.coming and not o.index {
+            if p.born != true { return none }
+            alloc e := index.entry(p.new, p.new_mode, store.NO_TEXT, 0)
+            e.bits := index.COMING
+            return index.put(e)
+        }
+        index.remove(p.new)
+        alloc e := index.entry(p.new, p.new_mode, id, 0)
+        if not o.cached and p.new_mode != modes.OTHER { index.remember(e, file_info(repo.in_work(p.new))) }
+        index.put(e)
+    }
+
+    proc put_rejects(p) {
+        if p.failed {
+            self.rejected := true
+            return none
+        }
+        alloc n := length(p.left)
+        if n == 0 {
+            if self.o.loud > 0 { self.tell(f"Applied patch {self.title(p)} cleanly.") }
+            return none
+        }
+        self.rejected := true
+        self.tell(f"Applying patch {self.title(p)} with {n} reject{n == 1 ? "" : "s"}...")
+        alloc name := p.new ?? p.old
+        alloc out := [string_bytes(f"diff a/{name} b/{name}\t(rejected hunks)\n")]
+        alloc left := {}
+        for l in p.left { left[f"{l[0]}"] := true }
+        for i, h in p.parts {
+            if not has_key(left, f"{i + 1}") {
+                self.tell(f"Hunk #{i + 1} applied cleanly.")
+                continue
+            }
+            self.tell(f"Rejected hunk #{i + 1}.")
+            append(out, self.source_lines(has_key(h, "was") ? h.was : h))
+        }
+        alloc h := file_open(repo.in_work(name) + ".rej", "wb")
+        try { file_write(h, cmd.join(out)) } finally { file_close(h) }
+    }
+
+    # A hunk as text.
+    proc source_lines(h) {
+        alloc out := [string_bytes(f"@@ -{h.old_at}{h.old_count == 1 ? "" : f",{h.old_count}"} +{h.new_at}{h.new_count == 1 ? "" : f",{h.new_count}"} @@{h.title}\n")]
+        for l in h.lines {
+            append(out, to_bytes([l[0]]))
+            append(out, l[1])
+            if length(l[1]) == 0 or l[1][length(l[1]) - 1] != 10 { append(out, string_bytes("\n\\ No newline at end of file\n")) }
+        }
+        return cmd.join(out)
+    }
+}
+
+# Applies patches, given as [bytes, name], one after another: 0, 1 when
+# something did not fit or left conflicts, 128 for one that cannot be read.
+# `show` is called with the changes of each.
+proc run(sources, o, show) {
+    alloc told := {faults: 0, mended: 0}
+    alloc good := true
+    alloc lock := none
+    alloc keep := o.index or o.cached or o.coming
+    alloc out := 0
+    alloc whole := true                # nothing was left halfway
+    for s in sources {
+        alloc a := Applier(o, told)
+        try {
+            if a.add(s[0], s[1]) == 0 {
+                if o.may_be_empty { continue }
+                raise("No valid patches in input (allow with \"--allow-empty\")")
+            }
+        } except e {
+            a.error(cmd.why(e))
+            out := 128
+            whole := false
+            break
+        }
+        if told.faults > 0 and o.blanks[:5] == "error" { good := false }
+        alloc writes := good and not o.dry and not o.check
+        if keep and writes and lock == none { lock := index.take_lock() }
+        if keep { index.load() }
+        if (o.check or writes) and not a.check() and (a.broken or not o.reject) {
+            out := a.broken ? 128 : 1
+            whole := false
+            break
+        }
+        if writes {
+            a.write()
+            if length(a.conflicts) > 0 { out := 1 }
+            if a.rejected {
+                out := 1
+                whole := false
+                break
+            }
+        }
+        if show != none { show(a.list) }
+    }
+    if whole and told.faults > 0 and not blanks_told(told, o) { out := out == 1 ? 1 : 128 }
+    if lock != none { if whole { index.save(lock, work.still_same) } else { locks.drop(lock) } }
+    return out
+}
+
+# Says how many mistakes with blanks there were: false if that is too many.
+proc blanks_told(told, o) {
+    if o.loud < 0 { return o.blanks[:5] != "error" }
+    alloc n := told.faults
+    if o.blanks != "error-all" and n > MOST { say.warning(f"squelched {n - MOST} whitespace error{n - MOST == 1 ? "" : "s"}") }
+    alloc adds := n == 1 ? "1 line adds" : f"{n} lines add"
+    if o.blanks[:5] == "error" {
+        say.error(f"{adds} whitespace errors.")
+        return false
+    }
+    if told.mended > 0 and not o.dry and not o.check { say.warning(f"{told.mended} line{told.mended == 1 ? "" : "s"} applied after fixing whitespace errors.") } else { say.warning(f"{adds} whitespace errors.") }
+    return true
+}
+
+# Whether a line that was there before ends with a return.
+proc has_returns(p) {
+    for h in p.parts { for l in h.lines {
+        alloc n := length(l[1])
+        if l[0] != 43 and n > 1 and l[1][n - 1] == 10 and l[1][n - 2] == 13 { return true }
+    } }
+    return false
+}
+
+# Whether `line` is `text`, with an end.
+proc is_ended(line, text) {
+    alloc n := length(text)
+    return length(line) > n and line[:n] == text and (line[n:] == to_bytes([10]) or line[n:] == to_bytes([13, 10]))
+}
+
+# Whether two lines differ only in how many blanks they have in a place, or in
+# their ends.
+proc is_alike(a, b) {
+    proc end_of(l) {
+        alloc n := length(l)
+        loop n > 0 and (l[n - 1] == 10 or l[n - 1] == 13) { n -= 1 }
+        return n
+    }
+    alloc n := end_of(a)
+    alloc m := end_of(b)
+    alloc i := 0
+    alloc j := 0
+    loop i < n and j < m {
+        if spaces.is_blank(a[i]) {
+            if not spaces.is_blank(b[j]) { return false }
+            loop i < n and spaces.is_blank(a[i]) { i += 1 }
+            loop j < m and spaces.is_blank(b[j]) { j += 1 }
+        } else {
+            if a[i] != b[j] { return false }
+            i += 1
+            j += 1
+        }
+    }
+    return i == n and j == m
+}
+
+proc is_empty(line) {
+    for c in line { if not spaces.is_blank(c) { return false } }
+    return true
+}
+
+# For programs that say nothing about a last line without an end.
+proc without_last_ends(lines) {
+    alloc out := [*lines]
+    alloc seen := {}
+    alloc i := length(out) - 1
+    loop i >= 0 and length(seen) < 2 {
+        alloc l := out[i]
+        for side in (l[0] == 32 ? ["-", "+"] : l[0] == 45 ? ["-"] : ["+"]) {
+            if not has_key(seen, side) {
+                seen[side] := true
+                if length(l[1]) > 0 and l[1][length(l[1]) - 1] == 10 { out[i] := [l[0], l[1][:length(l[1]) - 1], l[2]] }
+            }
+        }
+        i -= 1
+    }
+    return out
+}
+
+# The id of the content that a patch was made from, if it is here.
+proc found_blob(text) {
+    if text == "" or text == ids.NONE { return none }
+    if length(text) == 40 { return store.has(text) and store.kind(text) == "blob" ? text : none }
+    if length(text) < 4 { return none }
+    alloc list := [id for id in store.beginning(text) if store.kind(id) == "blob"]
+    return length(list) == 1 ? list[0] : none
+}

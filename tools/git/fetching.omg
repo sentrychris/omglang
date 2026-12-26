@@ -1,0 +1,488 @@
+;;;omg
+
+# tools/git/fetching.omg: the side that gets, when somebody clones or fetches
+#
+# The other side of serving.omg. A Session is a connection to another
+# repository: it knows what names there are, and gets what is missing here.
+
+import "../unix/lib/cmd.omg" as cmd
+import "addresses.omg" as addresses
+import "commits.omg" as commits
+import "config.omg" as config
+import "depths.omg" as depths
+import "gathering.omg" as gathering
+import "ids.omg" as ids
+import "refs.omg" as refs
+import "say.omg" as say
+import "sound.omg" as sound
+import "store.omg" as store
+import "talking.omg" as talking
+import "unpacking.omg" as unpacking
+
+alloc AGENT := "agent=omg-git/1.0"
+alloc IN_VAIN := 256                   # so many names of ours that they do not know, then we stop asking
+
+# What to get, and how.
+proc usual() {
+    return {
+        depth: 0, since: none, without: [], more: false,           # where history is to end
+        fresh: false,              # there is nothing here yet
+        lent: [],                  # what is here too, though no name of ours leads to it
+        tell: false,               # whether to show how far it is
+        quiet: false,
+        few: -1,                   # up to so many objects become files of their own; -1: by the settings
+        tags: false,               # take tags along that belong to what comes
+        shallow: false             # history may end where only theirs does
+    }
+}
+
+# --- which of ours do they have? ---------------------------------------------------------------------------------
+
+# Our commits, the newest first, without what is behind those that both have.
+class Ours {
+    proc init(tips, common) {
+        self.queue := commits.Newest()
+        self.seen := {}
+        self.both := {}                # they have it, or it is behind such a one
+        self.open := 0                 # how many in the queue they may not have
+        self.first := {}
+        for id in common { if store.kind(id) == "commit" {
+            self.first[id] := true
+            self.put(id)
+        } }
+        for id in tips {
+            alloc end := refs.peeled(id)
+            if end[0] == "commit" { self.put(end[1]) }
+        }
+    }
+
+    proc put(id) {
+        if has_key(self.seen, id) or not store.has(id) { return none }
+        self.seen[id] := "waits"
+        self.queue.put(commits.read(id))
+        if not has_key(self.both, id) { self.open += 1 }
+    }
+
+    # They have it, and so everything behind it.
+    proc known(id) {
+        if has_key(self.both, id) { return none }
+        alloc list := [id]
+        self.both[id] := true
+        alloc i := 0
+        loop i < length(list) {
+            alloc at := list[i]
+            i += 1
+            if not has_key(self.seen, at) { continue }
+            if self.seen[at] == "waits" { self.open -= 1 }
+            for p in commits.read(at).parents { if not has_key(self.both, p) {
+                self.both[p] := true
+                append(list, p)
+            } }
+        }
+    }
+
+    # The next one to be named, or none.
+    proc next() {
+        loop self.open > 0 {
+            alloc c := self.queue.take()
+            self.seen[c.id] := "done"
+            alloc both := has_key(self.both, c.id)
+            if not both { self.open -= 1 }
+            if has_key(self.first, c.id) { self.known(c.id) }
+            for p in c.parents {
+                if both { self.known(p) }
+                self.put(p)
+            }
+            if not both { return c.id }
+        }
+        return none
+    }
+}
+
+# --- the connection -----------------------------------------------------------------------------------------------
+
+class Session {
+    # `a` as addresses.parse gives it; `o`: {program, service, quiet}
+    proc init(a, o) {
+        self.a := a
+        self.service := o.service
+        self.quiet := o.quiet
+        alloc wish := config.count("protocol.version", 2)
+        alloc made := addresses.connect(a, o.service, {program: o.program, version: o.service == "upload-pack" ? wish : wish == 2 ? 0 : wish})
+        self.line := made.line
+        self.post := has_key(made, "post") ? made.post : none
+        self.words := has_key(made, "words") ? made.words : self.line        # where requests are written
+        self.version := 0
+        self.can := {}
+        self.names := none             # name: {id, peeled, to}
+        self.unborn := none            # what HEAD stands for while there is no such branch
+        self.ends := []
+        self.greeting()
+    }
+
+    # Something went wrong before anything was said.
+    proc gone() {
+        self.line.close()
+        say.die("Could not read from remote repository.\n\nIs its address right, and are you allowed to read it?")
+    }
+
+    proc text() {
+        alloc t := self.line.text()
+        if t != none { if t[:4] == "ERR " { say.die("remote error: " + talking.safe(t[4:])) } }
+        return t
+    }
+
+    proc greeting() {
+        alloc line := self.line
+        alloc t := none
+        try { t := self.text() } except e {
+            # a shell there that says something, for example
+            say.die(cmd.why(e))
+        }
+        if t == none and line.kind == talking.CLOSED { self.gone() }
+        if t == "version 2" {
+            self.version := 2
+            loop true {
+                t := self.text()
+                if t == none { break }
+                alloc eq := str_find(t, "=")
+                self.can[eq < 0 ? t : t[:eq]] := eq < 0 ? "" : t[eq + 1:]
+            }
+            if has_key(self.can, "object-format") { if self.can["object-format"] != "sha1" { say.die("the other repository names its objects with SHA-256, which this git does not know") } }
+            return none
+        }
+        if t == "version 1" {
+            self.version := 1
+            t := self.text()
+        }
+        self.names := {}
+        alloc links := {}
+        loop t != none {
+            alloc zero := str_find(t, "\0")
+            if zero >= 0 {
+                self.can := talking.abilities(t[zero + 1:])
+                t := t[:zero]
+                for v in has_key(self.can, "symref") ? self.can.symref : [] {
+                    alloc c := str_find(v, ":")
+                    links[v[:c]] := v[c + 1:]
+                }
+                if has_key(self.can, "object-format") { if self.can["object-format"][0] != "sha1" { say.die("the other repository names its objects with SHA-256, which this git does not know") } }
+            }
+            if t[:8] == "shallow " { append(self.ends, t[8:48]) } elif length(t) > 41 and ids.is_id(t[:40]) and t[40] == " " {
+                alloc name := t[41:]
+                if name != "capabilities^{}" { self.name(name, t[:40]) }
+            } elif t != "" { say.die(f"protocol error: unexpected '{talking.safe(t)}'") }
+            t := self.text()
+        }
+        if line.kind == talking.CLOSED { self.gone() }
+        for name, to in links { if has_key(self.names, name) { self.names[name].to := to } }
+    }
+
+    proc name(name, id) {
+        if length(name) > 3 and name[length(name) - 3:] == "^{}" {
+            alloc whole := name[:length(name) - 3]
+            if has_key(self.names, whole) { self.names[whole].peeled := id }
+            return none
+        }
+        # nothing may come that could be a path to somewhere else
+        if name != "HEAD" and not refs.is_valid(name) {
+            say.warning(f"ignoring a name that is not allowed: {talking.safe(name)}")
+            return none
+        }
+        self.names[name] := {id: id, peeled: none, to: none}
+    }
+
+    # Sends what was written, and gives the line with the answer.
+    proc turn() {
+        self.words.send()
+        if self.post == none { return self.line }
+        alloc post := self.post
+        self.line := post()
+        return self.line
+    }
+
+    # What names there are: {name: {id, peeled, to}}, HEAD first. Only those that
+    # begin with one of `starts` are needed.
+    proc list(starts) {
+        if self.version != 2 { return self.names }
+        self.names := {}
+        alloc w := self.words
+        w.put("command=ls-refs\n")
+        w.put(AGENT)
+        w.put("object-format=sha1")
+        for word in addresses.st.words { w.put("server-option=" + word) }
+        w.delim()
+        w.put("peel\n")
+        w.put("symrefs\n")
+        if has_key(self.can, "ls-refs") { if "unborn" in store.split(self.can["ls-refs"], " ") { w.put("unborn\n") } }
+        if length(starts) < 100 { for s in starts { w.put(f"ref-prefix {s}\n") } }
+        w.flush()
+        self.turn()
+        loop true {
+            alloc t := self.text()
+            if t == none { break }
+            alloc parts := store.split(t, " ")
+            if length(parts) < 2 { say.die(f"protocol error: unexpected '{talking.safe(t)}'") }
+            alloc more := {}
+            for p in parts[2:] {
+                alloc c := str_find(p, ":")
+                if c > 0 { more[p[:c]] := p[c + 1:] }
+            }
+            if parts[0] == "unborn" {
+                if has_key(more, "symref-target") { self.unborn := more["symref-target"] }
+                continue
+            }
+            if not ids.is_id(parts[0]) { say.die(f"protocol error: unexpected '{talking.safe(t)}'") }
+            self.name(parts[1], parts[0])
+            if has_key(self.names, parts[1]) {
+                if has_key(more, "peeled") { self.names[parts[1]].peeled := more.peeled }
+                if has_key(more, "symref-target") { self.names[parts[1]].to := more["symref-target"] }
+            }
+        }
+        if self.line.kind == talking.CLOSED { self.gone() }
+        return self.names
+    }
+
+    proc close() {
+        # they wait for the next command, or for what we want
+        if self.post == none and not self.line.closed { try {
+            self.words.flush()
+            self.words.send()
+        } except e { } }
+        return self.line.close()
+    }
+
+    # --- getting ----
+
+    # Gets what these names lead to. Returns where history ends anew, and
+    # where no longer: {ends, inner, refused}. In `refused` are ends that nobody
+    # asked for: what leads there must not get a name here.
+    proc get(wants, o) {
+        alloc list := dict_keys({id: true for id in wants})
+        alloc ours := o.fresh ? [] : [*o.lent, *[r[1] for r in refs.list("refs/")]]
+        alloc head := o.fresh ? none : refs.id("HEAD")
+        if head != none { append(ours, head) }
+        alloc common := [r.id for _, r in self.names if not o.fresh and store.is_kept(r.id)]
+        alloc deeper := o.depth > 0 or o.since != none or length(o.without) > 0
+        alloc seeker := Ours(ours, common)
+        alloc out := {ends: [], inner: [], refused: []}
+        if not deeper { out.ends := [id for id in self.ends if not store.has(id)] }
+        try {
+            alloc more := self.version == 2 ? self.newer(list, seeker, o, deeper, out) : self.older(list, seeker, o, deeper, out)
+            self.take(more, o, out)
+        } except e {
+            self.line.close()
+            say.die(cmd.why(e))
+        }
+        out.ends := [id for id in out.ends if store.has(id)]
+        if length(out.ends) + length(out.inner) == 0 { return out }
+        alloc all := depths.changed(depths.ends(), out.ends, out.inner)
+        if deeper or o.fresh or o.shallow { depths.save(all) } else {
+            commits.end_at(all)
+            out.refused := out.ends
+        }
+        return out
+    }
+
+    proc take(more, o, out) {
+        alloc how := unpacking.usual()
+        how.more := more
+        how.dir := store.st.dirs[0] + "/pack"
+        how.outside := true
+        how.links := true
+        if config.yes("fetch.fsckobjects", config.yes("transfer.fsckobjects", false)) { how.judge := sound.Judge("fetch.fsck", true) }
+        how.ends := {id: true for id in depths.changed(depths.ends(), out.ends, out.inner)}
+        how.tell := o.tell
+        how.few := o.few >= 0 ? o.few : config.count("fetch.unpacklimit", config.count("transfer.unpacklimit", 100))
+        unpacking.take(how)
+        # what comes behind it, such as the last words
+        loop length(more()) > 0 { }
+    }
+
+    # "shallow" and "unshallow", up to the end of that part.
+    proc read_ends(out) {
+        loop true {
+            alloc t := self.text()
+            if t == none { return none }
+            if t[:8] == "shallow " { append(out.ends, t[8:48]) } elif t[:10] == "unshallow " { append(out.inner, t[10:50]) } else { raise(f"expected shallow/unshallow, got {talking.safe(t)}") }
+        }
+    }
+
+    proc put_depth(w, o) {
+        for id in depths.ends() { w.put(f"shallow {id}\n") }
+        if o.depth > 0 { w.put(f"deepen {o.depth}\n") }
+        if o.since != none { w.put(f"deepen-since {o.since}\n") }
+        for r in o.without { w.put(f"deepen-not {r}\n") }
+    }
+
+    # What the pack is read from: lines with a number, or the bytes as they are.
+    proc source(plain, o) {
+        alloc line := self.line
+        if plain { return proc() { return line.rest() } }
+        return talking.unwrapped(line, talking.Remarks(o.quiet))
+    }
+
+    proc newer(wants, seeker, o, deeper, out) {
+        alloc w := self.words
+        alloc known := []              # what they have too: said again each time, as they keep no notes
+        alloc count := 16
+        alloc vain := 0
+        alloc any := false
+        alloc ready := false
+        loop true {
+            w.put("command=fetch")
+            w.put(AGENT)
+            w.put("object-format=sha1")
+            for word in addresses.st.words { w.put("server-option=" + word) }
+            w.delim()
+            w.put("thin-pack")
+            if not o.tell { w.put("no-progress") }
+            if o.tags { w.put("include-tag") }
+            w.put("ofs-delta")
+            self.put_depth(w, o)
+            if o.more { w.put("deepen-relative") }
+            for id in wants { w.put(f"want {id}\n") }
+            for id in known { w.put(f"have {id}\n") }
+            alloc added := 0
+            loop added < count {
+                alloc id := seeker.next()
+                if id == none { break }
+                w.put(f"have {id}\n")
+                added += 1
+            }
+            vain += added
+            count := count < 16384 ? count * 2 : count * 11 // 10
+            alloc done := added == 0 or any and vain >= IN_VAIN
+            if done { w.put("done\n") }
+            w.flush()
+            self.turn()
+            alloc t := self.text()
+            if t == "acknowledgments" {
+                loop true {
+                    t := self.text()
+                    if t == none { break }
+                    if t == "ready" { ready := true } elif t[:4] == "ACK " {
+                        alloc id := t[4:44]
+                        any := true
+                        vain := 0
+                        append(known, id)
+                        seeker.known(id)
+                    } elif t != "NAK" { raise(f"unexpected acknowledgment line: '{talking.safe(t)}'") }
+                }
+                if self.line.kind == talking.CLOSED { raise("the remote end hung up unexpectedly") }
+                if not ready { continue }
+                t := self.text()
+            }
+            loop t != "packfile" {
+                if t == "shallow-info" { self.read_ends(out) } elif t == none { raise("the remote end hung up unexpectedly") } else { raise(f"expected 'packfile', received '{talking.safe(t)}'") }
+                t := self.text()
+            }
+            return self.source(false, o)
+        }
+    }
+
+    proc older(wants, seeker, o, deeper, out) {
+        alloc can := self.can
+        alloc w := self.words
+        alloc many := has_key(can, "multi_ack_detailed") ? 2 : has_key(can, "multi_ack") ? 1 : 0
+        alloc side := has_key(can, "side-band-64k") ? " side-band-64k" : has_key(can, "side-band") ? " side-band" : ""
+        if (deeper or length(depths.ends()) > 0) and not has_key(can, "shallow") { raise("Server does not support shallow clients") }
+        if o.since != none and not has_key(can, "deepen-since") { raise("Server does not support --shallow-since") }
+        if length(o.without) > 0 and not has_key(can, "deepen-not") { raise("Server does not support --shallow-exclude") }
+        if o.more and not has_key(can, "deepen-relative") { raise("Server does not support --deepen") }
+        alloc able := many == 2 ? " multi_ack_detailed" : many == 1 ? " multi_ack" : ""
+        able += side
+        if has_key(can, "thin-pack") { able += " thin-pack" }
+        if has_key(can, "no-progress") and not o.tell { able += " no-progress" }
+        if has_key(can, "include-tag") and o.tags { able += " include-tag" }
+        if has_key(can, "ofs-delta") { able += " ofs-delta" }
+        if o.more { able += " deepen-relative" }
+        if has_key(can, "agent") { able += " " + AGENT }
+        proc ask() {
+            for i, id in wants { w.put(f"want {id}{i == 0 ? able : ""}\n") }
+            self.put_depth(w, o)
+            w.flush()
+        }
+        ask()
+        if deeper {
+            if self.post == none {
+                self.turn()
+                self.read_ends(out)
+            }
+        }
+        alloc known := []
+        alloc count := 16
+        alloc vain := 0
+        alloc any := false
+        alloc ready := false
+        # Without the longer answers there is only one round.
+        loop many > 0 and not ready {
+            alloc added := 0
+            if self.post != none { for id in known { w.put(f"have {id}\n") } }
+            loop added < count {
+                alloc id := seeker.next()
+                if id == none { break }
+                w.put(f"have {id}\n")
+                added += 1
+            }
+            if added == 0 or any and vain >= IN_VAIN { break }
+            vain += added
+            count := count < 16384 ? count * 2 : count * 11 // 10
+            w.flush()
+            self.turn()
+            if self.post != none and deeper {
+                out.ends := []
+                out.inner := []
+                self.read_ends(out)
+            }
+            loop true {
+                alloc t := self.text()
+                if t == none { raise("the remote end hung up unexpectedly") }
+                if t == "NAK" { break }
+                if t[:4] != "ACK " { raise(f"git fetch-pack: expected ACK/NAK, got '{talking.safe(t)}'") }
+                alloc id := t[4:44]
+                if t[44:] == " ready" { ready := true }
+                any := true
+                vain := 0
+                if store.has(id) {
+                    append(known, id)
+                    seeker.known(id)
+                }
+            }
+            if self.post != none { ask() }
+        }
+        if self.post != none { for id in known { w.put(f"have {id}\n") } }
+        if many == 0 {
+            loop vain < IN_VAIN {
+                alloc id := seeker.next()
+                if id == none { break }
+                w.put(f"have {id}\n")
+                vain += 1
+            }
+        }
+        w.put("done\n")
+        self.turn()
+        if self.post != none and deeper {
+            out.ends := []
+            out.inner := []
+            self.read_ends(out)
+        }
+        # Who remembers nothing says again what both have, before the last word.
+        loop true {
+            alloc t := self.text()
+            if t == none { raise("the remote end hung up unexpectedly") }
+            if t != "NAK" and t[:4] != "ACK " { raise(f"git fetch-pack: expected ACK/NAK, got '{talking.safe(t)}'") }
+            if t[:4] != "ACK " or length(t) == 44 { break }
+        }
+        return self.source(side == "", o)
+    }
+}
+
+# Whether everything is here already that these names lead to.
+proc is_whole(wants) {
+    for id in wants { if not store.is_kept(id) { return false } }
+    alloc here := [r[1] for r in refs.list("refs/")]
+    alloc fine := true
+    try { for x in store.plainly(proc() { return gathering.find(wants, here, none) }).list { if fine { if x.kind == "blob" and not store.has(x.id) { fine := false } } } } except e { fine := false }
+    return fine
+}

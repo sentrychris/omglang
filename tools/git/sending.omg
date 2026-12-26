@@ -1,0 +1,110 @@
+;;;omg
+
+# tools/git/sending.omg: the side that pushes
+#
+# The other side of receiving.omg: tells which names are to change, sends the
+# objects that are missing there, and hears what became of it.
+
+import "../unix/lib/cmd.omg" as cmd
+import "depths.omg" as depths
+import "fetching.omg" as fetching
+import "gathering.omg" as gathering
+import "ids.omg" as ids
+import "packing.omg" as packing
+import "say.omg" as say
+import "store.omg" as store
+import "talking.omg" as talking
+
+# `list` has {name, old, new} for each name, `s` is a Session with receive-pack.
+# Afterwards `answer` in each is "ok", or says why not, and is none if nothing
+# was said. `o`: {tell, quiet, atomic, options, thin}. Returns whether they took
+# the pack.
+proc push(s, list, o) {
+    alloc can := s.can
+    alloc w := s.words
+    alloc side := has_key(can, "side-band-64k")
+    alloc able := has_key(can, "report-status") ? " report-status" : ""
+    if side { able += " side-band-64k" }
+    if o.quiet and has_key(can, "quiet") { able += " quiet" }
+    if o.atomic {
+        if not has_key(can, "atomic") { say.die("the receiving end does not support --atomic push") }
+        able += " atomic"
+    }
+    alloc many := length(o.options) > 0
+    if many {
+        if not has_key(can, "push-options") { say.die("the receiving end does not support push options") }
+        able += " push-options"
+    }
+    if has_key(can, "object-format") { able += " object-format=sha1" }
+    if has_key(can, "agent") { able += " " + fetching.AGENT }
+    alloc wants := [c.new for c in list if c.new != ids.NONE]
+    if length(wants) > 0 { for id in depths.ends() { w.put(f"shallow {id}") } }
+    for i, c in list { w.put(f"{c.old} {c.new} {c.name}{i == 0 ? "\0" + able : ""}") }
+    w.flush()
+    if many {
+        for x in o.options { w.put(x) }
+        w.flush()
+    }
+
+    alloc remarks := talking.Remarks(false)
+    alloc fine := true
+    try {
+        if length(wants) > 0 {
+            store.plainly(proc() {
+                alloc known := dict_keys({r.id: true for _, r in s.names if store.is_kept(r.id)})
+                alloc found := gathering.find(wants, known, none)
+                alloc how := packing.usual()
+                how.by_place := has_key(can, "ofs-delta")
+                if o.thin and length(known) > 0 and not has_key(can, "no-thin") { how.outside := proc(id) { return not has_key(found.seen, id) } }
+                how.tell := o.tell
+                if o.tell { say.err(f"Enumerating objects: {length(found.list)}, done.\n") }
+                alloc p := packing.Packer(found.list, how)
+                p.run(proc(b) {
+                    w.raw(b)
+                    w.send()
+                })
+                if o.tell { say.err(packing.told(p)) }
+            })
+        }
+    } except e {
+        # They may have said why before they went.
+        fine := false
+        if cmd.why(e) != "the remote end hung up unexpectedly" { raise(e) }
+    }
+    alloc line := none
+    try { line := s.turn() } except e {
+        line := s.line
+        fine := false
+    }
+    if not has_key(can, "report-status") {
+        for c in list { c.answer := "ok" }
+        return fine
+    }
+    alloc read := side ? talking.unwrapped(line, remarks) : proc() { return line.rest() }
+    alloc inner := talking.Line(read, none, none)
+    alloc by := {c.name: c for c in list}
+    try {
+        alloc t := inner.text()
+        if t == none { raise("the remote end hung up unexpectedly") }
+        if t[:7] != "unpack " { raise(f"unable to parse remote unpack status: {talking.safe(t)}") }
+        if t != "unpack ok" {
+            say.error(f"remote unpack failed: {talking.safe(t[7:])}")
+            fine := false
+        }
+        loop true {
+            t := inner.text()
+            if t == none { break }
+            if t[:3] == "ok " { if has_key(by, t[3:]) { by[t[3:]].answer := "ok" } } elif t[:3] == "ng " {
+                alloc space := str_find(t, " ", 3)
+                alloc name := space < 0 ? t[3:] : t[3:space]
+                if has_key(by, name) { by[name].answer := space < 0 ? "failed" : talking.safe(t[space + 1:]) }
+            } elif t[:7] != "option " { raise(f"invalid ref status from remote: {talking.safe(t)}") }
+        }
+        # the words of the hooks that run at the end
+        loop length(read()) > 0 { }
+    } except e {
+        say.err(f"fatal: {cmd.why(e)}\n")
+        fine := false
+    }
+    return fine
+}

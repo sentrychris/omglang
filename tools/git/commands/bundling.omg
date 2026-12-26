@@ -1,0 +1,190 @@
+;;;omg
+
+# tools/git/commands/bundling.omg: bundle
+
+import "../../unix/lib/cmd.omg" as cmd
+import "../bundles.omg" as bundles
+import "../commits.omg" as commits
+import "../difference.omg" as difference
+import "../gathering.omg" as gathering
+import "../locks.omg" as locks
+import "../names.omg" as names
+import "../options.omg" as options
+import "../packing.omg" as packing
+import "../refs.omg" as refs
+import "../repo.omg" as repo
+import "../say.omg" as say
+import "../store.omg" as store
+import "../walk.omg" as walk
+import "history.omg" as history
+
+alloc CREATE := "bundle create [-q | --quiet | --progress] [--version=<version>] <file> <git-rev-list-args>"
+alloc VERIFY := "bundle verify [-q | --quiet] <file>"
+alloc HEADS := "bundle list-heads <file> [<refname>...]"
+alloc UNBUNDLE := "bundle unbundle [--progress] <file> [<refname>...]"
+
+proc bundle(words) {
+    alloc verb := length(words) == 0 ? "" : words[0]
+    match verb {
+        case "create" { return create(words[1:]) }
+        case "verify" { return verify(words[1:]) }
+        case "list-heads" { return list_heads(words[1:]) }
+        case "unbundle" { return unbundle(words[1:]) }
+    }
+    if verb == "" { say.error("need a subcommand") } else { say.error(f"unknown subcommand: `{verb}'") }
+    say.usage(options.shown(f"{CREATE}\n{VERIFY}\n{HEADS}\n{UNBUNDLE}"))
+}
+
+# The file of the command line, "-" for the standard input.
+proc place(o, usage) {
+    if length(o.rest) == 0 {
+        say.error("need a <file> argument")
+        say.usage(options.shown(usage))
+    }
+    return o.rest[0] == "-" ? "-" : repo.whole(o.rest[0])
+}
+
+proc list_heads(words) {
+    alloc o := options.read(words, "", HEADS)
+    alloc path := place(o, HEADS)
+    repo.find()
+    put_names(bundles.Bundle(path, o.rest[0]), o.rest[1:])
+}
+
+proc put_names(b, only) {
+    for name, r in b.names {
+        if length(only) > 0 {
+            alloc fits := false
+            for x in only { if name == x { fits := true } }
+            if not fits { continue }
+        }
+        cmd.line(f"{r.id} {name}")
+    }
+}
+
+proc unbundle(words) {
+    alloc o := options.read(words, "progress", UNBUNDLE)
+    alloc path := place(o, UNBUNDLE)
+    if not repo.find() { say.die("Need a repository to unbundle.") }
+    alloc b := bundles.Bundle(path, o.rest[0])
+    if not b.check() {
+        cmd.st.code := 1
+        return none
+    }
+    try { b.unpack(o.progress == true) } except e { say.die(cmd.why(e)) }
+    put_names(b, o.rest[1:])
+}
+
+proc verify(words) {
+    alloc o := options.read(words, "q,quiet", VERIFY)
+    alloc path := place(o, VERIFY)
+    if not repo.find() {
+        say.error("need a repository to verify a bundle")
+        cmd.st.code := 1
+        return none
+    }
+    alloc b := bundles.Bundle(path, o.rest[0])
+    alloc fine := b.check()
+    if fine and length(b.needs) > 0 and length(refs.list("refs/")) > 0 {
+        # they have to belong to something here, or the next tidying takes them away
+        alloc tips := [refs.peeled(r[1]) for r in refs.list("refs/")]
+        if refs.id("HEAD") != none { append(tips, ["commit", refs.id("HEAD")]) }
+        alloc apart := {id: true for id in walk.between([n[0] for n in b.needs], [t[1] for t in tips if t[0] == "commit"])}
+        alloc loose := [n for n in b.needs if has_key(apart, n[0])]
+        for n in loose { say.error(f"{n[0]} {n[1]}: this commit is here, but belongs to no branch or tag") }
+        fine := length(loose) == 0
+    }
+    if not fine {
+        cmd.st.code := 1
+        return none
+    }
+    if o.quiet != true {
+        alloc n := length(b.names)
+        cmd.line(n == 1 ? "The bundle contains this ref:" : f"The bundle contains these {n} refs:")
+        put_names(b, [])
+        n := length(b.needs)
+        if n == 0 { cmd.line("The bundle records a complete history.") } else {
+            cmd.line(n == 1 ? "The bundle requires this ref:" : f"The bundle requires these {n} refs:")
+            for x in b.needs { cmd.line(f"{x[0]} {x[1]}") }
+        }
+        cmd.line("The bundle uses this hash algorithm: sha1")
+        say.err(f"{o.rest[0]} is okay\n")
+    }
+}
+
+# --- making one ------------------------------------------------------------------------------------
+
+proc create(words) {
+    alloc own := options.read_first(words, "q,quiet progress all-progress all-progress-implied version=", CREATE)
+    alloc path := place(own, CREATE)
+    if not repo.find() { say.die("Need a repository to create a bundle.") }
+    alloc version := own.version == none ? 2 : options.number(own.version, "version")
+    if version != 2 and version != 3 and version != -1 { say.die(f"unsupported bundle version {version}") }
+    alloc tell := own.quiet != true and (own.progress == true or own.all_progress == true or cmd.is_terminal(2))
+
+    alloc o := options.read(["--boundary", *own.rest[1:]], f"{history.WALK} {history.SHOW} {difference.SPEC}", CREATE)
+    alloc input := o.stdin == true ? [l for l in store.split(bytes_to_string(cmd.all_of("-")), "\n") if l != ""] : []
+    o.stdin := none
+    o.rest := [*o.rest, *input]
+    alloc tips := []
+    alloc ends := {}                   # those behind ".."
+    for w in o.rest { for n in walk.named(w) {
+        append(tips, n)
+        if n != w { ends[n] := true }
+    } }
+    alloc walker := history.walk_for(o, [], difference.read(o, ""))[0]
+    alloc shown := {}
+    alloc needs := []
+    loop true {
+        alloc c := walker.next()
+        if c == none { break }
+        if walker.sign(c, false) == "-" { append(needs, c) } else { shown[c.id] := true }
+    }
+
+    for [option, start] in [["all", "refs/"], ["branches", "refs/heads/"], ["tags", "refs/tags/"], ["remotes", "refs/remotes/"]] {
+        if o[option] == none { continue }
+        for r in refs.list(start) { append(tips, r[0]) }
+        if option == "all" and refs.id("HEAD") != none { append(tips, "HEAD") }
+    }
+    alloc list := []                   # [id, name]
+    alloc wanted := {}
+    alloc known := {id: true for id in [names.find(w[1:], "") for w in o.rest if w[:1] == "^"] if id != none}
+    alloc had := {}
+    for t in tips {
+        alloc id := names.find(t, "")
+        if id == none { continue }
+        alloc full := t == "HEAD" ? "HEAD" : names.reference(t)
+        alloc [kind, end] := refs.peeled(id)
+        if kind == "commit" and not has_key(shown, end) {
+            # what others have already, or what a number or a date leaves out; the
+            # tag at the end of a..b is news all the same
+            alloc theirs := has_key(walker.flags, end) and (walker.flags[end] & walk.NOT) != 0
+            if not theirs and end == id and full != none { say.warning(f"ref '{t}' is excluded by the rev-list options") }
+            if not theirs or end == id or has_key(known, id) or not has_key(ends, t) { continue }
+        }
+        wanted[id] := true
+        if full == none or has_key(had, full) { continue }
+        had[full] := true
+        append(list, [id, full])
+    }
+    if length(list) == 0 { say.die("Refusing to create empty bundle.") }
+
+    alloc text := f"# v{version == 3 ? 3 : 2} git bundle\n"
+    if version == 3 { text += "@object-format=sha1\n" }
+    for c in needs { text += f"-{c.id} {commits.subject(c)}\n" }
+    for [id, name] in list { text += f"{id} {name}\n" }
+    for c in needs { known[c.id] := true }
+    store.set_plain(true)
+    alloc found := gathering.find(dict_keys(wanted), dict_keys(known), none)
+    alloc how := packing.usual()
+    how.by_place := true
+    how.tell := tell
+    if length(needs) > 0 { how.outside := proc(id) { return not has_key(found.seen, id) } }
+    alloc p := packing.Packer(found.list, how)
+    alloc lock := path == "-" ? none : locks.take(path, "")
+    alloc put := lock == none ? proc(b) { cmd.put(b) } : proc(b) { locks.write(lock, b) }
+    put(string_bytes(text + "\n"))
+    p.run(put)
+    if lock != none { locks.keep(lock) }
+    if tell { say.err(packing.told(p)) }
+}

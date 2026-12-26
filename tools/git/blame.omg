@@ -1,0 +1,344 @@
+;;;omg
+
+# tools/git/blame.omg: which commit each line of a file comes from
+#
+# It begins with the newest version, to which all lines belong. A version is
+# compared with those before it: lines that were there already belong to the
+# older one from then on, and what is left was written by this commit. With
+# `moves` and `copies` what is left is also looked for in other places.
+#
+# A piece is {at, count, from, odd}: `count` lines, from line `at` of the text
+# that was asked about, which are at line `from` of the version they belong to.
+
+import "changes.omg" as changes
+import "commits.omg" as commits
+import "lines.omg" as lines
+import "modes.omg" as modes
+import "patch.omg" as patch
+import "similar.omg" as similar
+import "store.omg" as store
+import "trees.omg" as trees
+
+proc usual() {
+    return {moves: none, copies: none, copy_level: 0, way: "", space: "", by_indent: true, first_parent: false, ignore: {}, since: none, root: false, found: none, other: none}
+}
+
+class Blame {
+    proc init(o) {
+        self.o := o
+        self.known := {}               # a line to its number
+        self.versions := {}
+        self.queue := commits.Newest()
+        self.queue.turned := o.other != none
+        self.waiting := {}
+        self.done := []                # pieces with `who`, the version they come from
+        self.ends := {}                # commits where the search stops
+        self.texts := {}
+    }
+
+    # --- versions of the file ---
+
+    # A file as it was in a commit.
+    proc version(commit, path, blob) {
+        alloc key := commit + "\0" + path
+        if not has_key(self.versions, key) { self.versions[key] := {commit: commit, path: path, blob: blob, pieces: [], before: none, lines: none, numbers: none} }
+        return self.versions[key]
+    }
+
+    proc read(v) {
+        if v.lines != none { return v }
+        if has_key(self.texts, v.blob) {
+            v.lines := self.texts[v.blob][0]
+            v.numbers := self.texts[v.blob][1]
+        } else {
+            self.give(v, store.read(v.blob, "blob"))
+            self.texts[v.blob] := [v.lines, v.numbers]
+        }
+        return v
+    }
+
+    proc give(v, b) {
+        v.lines := patch.split(b)
+        alloc known := self.known
+        v.numbers := []
+        for l in v.lines {
+            alloc key := patch.essence(l, self.o.space)
+            if not has_key(known, key) { known[key] := length(known) + 1 }
+            append(v.numbers, known[key])
+        }
+    }
+
+    # What is known about a version whose pieces have all been given away is let go.
+    proc forget(v) {
+        if v.blob != none { dict_delete(self.texts, v.blob) }
+        v.lines := none
+        v.numbers := none
+    }
+
+    proc put(v, pieces) {
+        if length(pieces) == 0 { return none }
+        v.pieces := in_order([*v.pieces, *pieces])
+        if has_key(self.waiting, v.commit) { append(self.waiting[v.commit], v) } else {
+            self.waiting[v.commit] := [v]
+            self.queue.put(commits.read(v.commit))
+        }
+    }
+
+    # --- from version to version ---
+
+    # The changes from the lines `a` to the lines `b`.
+    proc compare(a, b, a_lines, b_lines) {
+        # the search counts how often each number is there, up to the largest one
+        alloc small := {}
+        alloc lists := [a, b]
+        if length(self.known) > 4 * (length(a) + length(b)) {
+            lists := []
+            for list in [a, b] {
+                alloc out := []
+                for n in list {
+                    if not has_key(small, n) { small[n] := length(small) + 1 }
+                    append(out, small[n])
+                }
+                append(lists, out)
+            }
+        }
+        return lines.bare_changes(lists[0], lists[1], a_lines, b_lines, self.o.way, self.o.by_indent)
+    }
+
+    # Those that come before this one, as [commit, version or none].
+    proc sources(v) {
+        alloc list := self.o.other != none ? self.o.other(v.commit) : commits.read(v.commit).parents
+        if self.o.first_parent { list := list[:1] }
+        alloc out := []
+        alloc mine := commits.read(v.commit).tree
+        for id in list {
+            alloc tree := commits.read(id).tree
+            alloc e := trees.find(tree, v.path)
+            if e != none { if not is_file(e[0]) { e := none } }
+            if e != none {
+                append(out, [id, self.version(id, v.path, e[1])])
+                continue
+            }
+            # it had another name there
+            alloc from := self.older_name(tree, mine, v)
+            append(out, [id, from == none ? none : self.version(id, from[0], from[1])])
+        }
+        return out
+    }
+
+    proc older_name(tree, mine, v) {
+        alloc list := []
+        if mine != none { list := changes.between_trees(tree, mine, {items: [], all: true, none_but: false, plain: true}) } else {
+            # what is in the work folder: the index says what is gone
+            list := changes.in_index(tree, {items: [], all: true, none_but: false, plain: true})
+        }
+        for c in changes.with_names(list, changes.ALL // 2, false, 1000, false, []) {
+            if c.status == "R" and c.path == v.path { return [c.from, c.old] }
+        }
+        return none
+    }
+
+    # Gives those pieces away that `old` has already.
+    proc hand_on(v, old) {
+        self.read(v)
+        self.read(old)
+        alloc list := self.compare(old.numbers, v.numbers, old.lines, v.lines)
+        alloc [mine, theirs] := divided(v.pieces, list)
+        if has_key(self.o.ignore, v.commit) and length(mine) > 0 {
+            alloc [stay, go] := similar.guessed(mine, list, old.lines, v.lines)
+            mine := stay
+            theirs := [*theirs, *go]
+        }
+        v.pieces := mine
+        self.put(old, theirs)
+    }
+
+    # The part of a piece that is worth most among those that `old` has too:
+    # [worth, from in the piece, count, from in old]. The last of equals counts.
+    proc best_part(v, piece, old, best) {
+        alloc numbers := v.numbers[piece.from:piece.from + piece.count]
+        alloc text := v.lines[piece.from:piece.from + piece.count]
+        alloc a := 0
+        alloc b := 0
+        alloc list := self.compare(old.numbers, numbers, old.lines, text)
+        append(list, {a: length(old.lines), gone: 0, b: piece.count, new: 0})
+        for c in list {
+            if c.b > b {
+                alloc w := worth(text, b, c.b)
+                if best == none or w >= best[0] { best := [w, b, c.b - b, a, old] }
+            }
+            a := c.a + c.gone
+            b := c.b + c.new
+        }
+        return best
+    }
+
+    # Looks for what is left in `places`, and gives away what is worth more than `least`.
+    proc search(v, places, least) {
+        self.read(v)
+        for old in places { self.read(old) }
+        alloc open := v.pieces
+        alloc stay := []
+        alloc gone := []
+        loop length(open) > 0 {
+            alloc next := []
+            for p in open {
+                alloc best := none
+                if worth(v.lines, p.from, p.from + p.count) > least { for old in places { best := self.best_part(v, p, old, best) } }
+                if best == none or best[0] <= least {
+                    append(stay, p)
+                    continue
+                }
+                alloc [w, from, count, there, old] := best
+                self.put(old, [{at: p.at + from, count: count, from: there, odd: p.odd}])
+                if from > 0 { append(next, {at: p.at, count: from, from: p.from, odd: p.odd}) }
+                if from + count < p.count { append(next, {at: p.at + from + count, count: p.count - from - count, from: p.from + from + count, odd: p.odd}) }
+            }
+            open := next
+        }
+        v.pieces := in_order(stay)
+    }
+
+    # Other files that lines may have been copied from.
+    proc other_places(v, id, old) {
+        alloc harder := self.o.copy_level >= 3 or (self.o.copy_level == 2 and (old == none or old.path != v.path))
+        alloc tree := commits.read(id).tree
+        alloc out := []
+        alloc mine := commits.read(v.commit).tree
+        proc add(path, mode, blob) {
+            if is_file(mode) and (old == none or old.path != path) { append(out, self.version(id, path, blob)) }
+        }
+        if harder { trees.walk(tree, "", false, none, proc(path, mode, blob) { add(path, mode, blob) }) } else {
+            alloc all := {items: [], all: true, none_but: false, plain: true}
+            for c in mine == none ? changes.in_index(tree, all) : changes.between_trees(tree, mine, all) { if c.old_mode != 0 { add(c.path, c.old_mode, c.old) } }
+        }
+        return out
+    }
+
+    proc pass(v) {
+        alloc list := self.sources(v)
+        for [id, old] in list { if old != none { if v.before == none { v.before := old } } }
+        for [id, old] in list { if old != none { if old.blob == v.blob {
+            alloc all := v.pieces
+            v.pieces := []
+            self.put(old, all)
+            return none
+        } } }
+        alloc seen := {}
+        for [id, old] in list {
+            if old == none or length(v.pieces) == 0 { continue }
+            if has_key(seen, old.blob) { continue }
+            seen[old.blob] := true
+            self.hand_on(v, old)
+        }
+        if self.o.moves != none { for [id, old] in list { if old != none and length(v.pieces) > 0 { self.search(v, [old], self.o.moves) } } }
+        if self.o.copies != none { for [id, old] in list { if length(v.pieces) > 0 { self.search(v, self.other_places(v, id, old), self.o.copies) } } }
+    }
+
+    # --- all of it ---
+
+    proc run() {
+        loop self.queue.size() > 0 {
+            alloc c := self.queue.take()
+            alloc list := self.waiting[c.id]
+            dict_delete(self.waiting, c.id)
+            alloc end := self.o.other != none ? false : has_key(self.ends, c.id) or (self.o.since != none and c.date < self.o.since)
+            if end { self.ends[c.id] := true }
+            for v in list {
+                if length(v.pieces) == 0 { continue }
+                if not end { self.pass(v) }
+                for p in v.pieces {
+                    p.who := v
+                    append(self.done, p)
+                }
+                if length(v.pieces) > 0 {
+                    # this is where the search ended for good
+                    if not end and not self.o.root and length(commits.read(c.id).parents) == 0 and self.o.other == none { self.ends[c.id] := true }
+                    if self.o.found != none { self.o.found(v, v.pieces) }
+                }
+                v.pieces := []
+                self.forget(v)
+            }
+        }
+        return joined(self.done)
+    }
+}
+
+proc is_file(mode) { return mode != modes.FOLDER and mode != modes.OTHER }
+
+proc in_order(list) {
+    for i in 1..length(list) {
+        if list[i].from < list[i - 1].from { return sorted(list, "from") }
+    }
+    return list
+}
+
+proc sorted(list, by) {
+    if length(list) < 2 { return list }
+    alloc half := length(list) // 2
+    alloc a := sorted(list[:half], by)
+    alloc b := sorted(list[half:], by)
+    alloc out := []
+    alloc i := 0
+    alloc j := 0
+    loop i < length(a) and j < length(b) {
+        if b[j][by] < a[i][by] {
+            append(out, b[j])
+            j += 1
+        } else {
+            append(out, a[i])
+            i += 1
+        }
+    }
+    return [*out, *a[i:], *b[j:]]
+}
+
+# Pieces that follow each other here and there become one.
+proc joined(list) {
+    alloc out := []
+    for p in sorted(list, "at") {
+        if length(out) > 0 {
+            alloc q := out[length(out) - 1]
+            if q.who == p.who and q.at + q.count == p.at and q.from + q.count == p.from and q.odd == p.odd {
+                q.count += p.count
+                continue
+            }
+        }
+        append(out, {**p})
+    }
+    return out
+}
+
+# How much some lines are worth: one more than the letters and digits in them.
+proc worth(text, from, end) {
+    alloc n := 1
+    for i in from..end { for c in text[i] { if (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or (c >= 48 and c <= 57) { n += 1 } } }
+    return n
+}
+
+# Divides pieces of the new text: those that changed, and those that the old one has.
+proc divided(pieces, list) {
+    alloc mine := []
+    alloc theirs := []
+    alloc k := 0
+    alloc n := length(list)
+    alloc last := 0
+    for p in pieces {
+        # two pieces may come from the same lines
+        if p.from < last { k := 0 }
+        last := p.from + p.count
+        alloc from := p.from
+        alloc end := p.from + p.count
+        loop from < end {
+            loop k < n and list[k].b + list[k].new <= from { k += 1 }
+            alloc inside := k < n and list[k].b <= from
+            alloc stop := k == n ? end : inside ? list[k].b + list[k].new : list[k].b
+            if stop > end { stop := end }
+            alloc shift := k == 0 ? 0 : list[k - 1].a + list[k - 1].gone - list[k - 1].b - list[k - 1].new
+            alloc part := {at: p.at + from - p.from, count: stop - from, from: inside ? from : from + shift, odd: p.odd}
+            append(inside ? mine : theirs, part)
+            from := stop
+        }
+    }
+    return [mine, theirs]
+}

@@ -1,0 +1,289 @@
+;;;omg
+
+# tools/git/receiving.omg: the side that is given something, when somebody pushes
+#
+# It says what names there are. The other one answers with lines "old new
+# name" and a pack, and then hears for each name whether it worked
+# (gitprotocol-pack, "Pushing Data To a Server"). The settings [receive] and
+# the hooks have the last word.
+
+import "std/process" as process
+import "../unix/lib/cmd.omg" as cmd
+import "commits.omg" as commits
+import "config.omg" as config
+import "depths.omg" as depths
+import "hooks.omg" as hooks
+import "ids.omg" as ids
+import "refs.omg" as refs
+import "repo.omg" as repo
+import "serving.omg" as serving
+import "sound.omg" as sound
+import "store.omg" as store
+import "talking.omg" as talking
+import "unpacking.omg" as unpacking
+import "worktrees.omg" as worktrees
+
+proc advertise(line, version) {
+    alloc can := "report-status report-status-v2 delete-refs side-band-64k quiet"
+    if config.yes("receive.advertiseatomic", true) { can += " atomic" }
+    can += " ofs-delta"
+    if config.yes("receive.advertisepushoptions", false) { can += " push-options" }
+    can += f" object-format=sha1 {serving.AGENT}"
+    if version == 1 { line.put("version 1\n") }
+    alloc list := serving.told("receive", false)
+    for i, r in list { line.put(f"{r[1]} {r[0]}{i == 0 ? "\0" + can : ""}\n") }
+    if length(list) == 0 { line.put(f"{ids.NONE} capabilities^{{}}\0{can}\n") }
+    for id in depths.ends() { line.put(f"shallow {id}\n") }
+    line.flush()
+    line.send()
+}
+
+class Visit {
+    proc init(line) {
+        self.line := line
+        self.can := {}
+        self.list := []                # {old, new, name, why}: why it does not work, or none
+        self.options := []
+        self.ends := []                # where history ends for them
+        self.side := false
+        self.lines := talking.Line(none, none, none)
+    }
+
+    # What the user there is to read.
+    proc tell(b) {
+        if type_of(b) == 4 { b := string_bytes(b) }
+        if not self.side { return cmd.to_stderr(bytes_to_string(b)) }
+        self.line.side(2, b)
+        self.line.send()
+    }
+
+    # Reads the commands. false if there are none.
+    proc read() {
+        alloc line := self.line
+        loop true {
+            alloc t := line.text()
+            if t == none { break }
+            if t[:8] == "shallow " {
+                append(self.ends, t[8:48])
+                continue
+            }
+            alloc zero := str_find(t, "\0")
+            if zero >= 0 {
+                self.can := talking.abilities(t[zero + 1:])
+                t := t[:zero]
+            }
+            if length(t) < 83 or not ids.is_id(t[:40]) or not ids.is_id(t[41:81]) { raise(f"protocol error: expected old/new/ref, got '{talking.safe(t)}'") }
+            append(self.list, {old: t[:40], new: t[41:81], name: t[82:], why: none})
+        }
+        if line.kind == talking.CLOSED or length(self.list) == 0 { return false }
+        if has_key(self.can, "push-options") {
+            loop true {
+                alloc t := line.text()
+                if t == none { break }
+                append(self.options, t)
+            }
+        }
+        self.side := has_key(self.can, "side-band-64k")
+        return true
+    }
+
+    # Takes the pack in: none, or why that did not work.
+    proc unpack() {
+        alloc line := self.line
+        alloc any := false
+        for c in self.list { if c.new != ids.NONE { any := true } }
+        if not any { return none }
+        alloc how := unpacking.usual()
+        alloc most := config.count("receive.maxinputsize", 0)
+        alloc sum := {bytes: 0}
+        how.more := proc() {
+            alloc b := line.rest()
+            sum.bytes += length(b)
+            if most > 0 and sum.bytes > most { raise("pack exceeds maximum allowed size") }
+            return b
+        }
+        # the connection stays open: the pack says itself where it ends
+        how.idle := proc() { return line.is_idle() }
+        how.dir := store.st.dirs[0] + "/pack"
+        how.outside := true
+        how.links := true
+        if config.yes("receive.fsckobjects", config.yes("transfer.fsckobjects", false)) { how.judge := sound.Judge("receive.fsck", true) }
+        how.put := proc(text) { self.tell(text) }
+        how.few := config.count("receive.unpacklimit", config.count("transfer.unpacklimit", 100))
+        how.ends := {id: true for id in [*depths.ends(), *self.ends]}
+        try { unpacking.take(how) } except e { return cmd.why(e) }
+        return none
+    }
+
+    proc environment() {
+        alloc env := {}
+        if length(self.options) > 0 {
+            env.GIT_PUSH_OPTION_COUNT := f"{length(self.options)}"
+            for i, x in self.options { env[f"GIT_PUSH_OPTION_{i}"] := x }
+        }
+        return env
+    }
+
+    proc lines_of(list) { return list_join([f"{c.old} {c.new} {c.name}\n" for c in list], "") }
+
+    proc hook(name, words, input) { return hooks.run_far(name, words, input, self.environment(), self.tell) }
+
+    # Whether a change may be made: none, or why not.
+    proc check(c) {
+        if c.name[:5] != "refs/" or not refs.is_valid(c.name) { return "funny refname" }
+        if serving.is_hidden(c.name, "receive") { return "deny updating a hidden ref" }
+        alloc branch := refs.head_branch()
+        alloc work := work_of()
+        alloc other := worktrees.holder_of(c.name, true)
+        alloc user := work != none and c.name == branch ? {path: work, dir: repo.st.dir} : other
+        if user != none and c.new != ids.NONE {
+            alloc how := config.get("receive.denycurrentbranch", "refuse")
+            if config.small(how) == "updateinstead" { self.instead := user } elif how == "warn" {
+                self.tell("warning: updating the current branch\n")
+            } elif not (config.truth(how) == false or how == "ignore") {
+                self.tell(f"error: refusing to update checked out branch: {c.name}\nerror: Its files would no longer belong to its newest commit. Push to a\nerror: repository without a work folder ('git init --bare'), or set\nerror: receive.denyCurrentBranch there: 'updateInstead' changes the files too,\nerror: 'ignore' and 'warn' leave them as they are.\n")
+                return "branch is currently checked out"
+            }
+        }
+        if c.new != ids.NONE and not store.has(c.new) { return "bad pack" }
+        if c.old != ids.NONE and c.new == ids.NONE and c.name[:11] == "refs/heads/" {
+            if config.yes("receive.denydeletes", false) {
+                self.tell(f"error: denying ref deletion for {c.name}\n")
+                return "deletion prohibited"
+            }
+            if c.name == branch {
+                alloc how := config.get("receive.denydeletecurrent", "refuse")
+                if how == "warn" { self.tell("warning: deleting the current branch\n") } elif not (config.truth(how) == false or how == "ignore") {
+                    self.tell(f"error: refusing to delete the current branch: {c.name}\nerror: 'git clone' would then find nothing to check out. The setting\nerror: receive.denyDeleteCurrent = ignore or warn there allows it.\n")
+                    return "deletion of the current branch prohibited"
+                }
+            }
+        }
+        if config.yes("receive.denynonfastforwards", false) and c.old != ids.NONE and c.new != ids.NONE and c.name[:11] == "refs/heads/" {
+            if not store.has(c.old) { return "non-fast-forward" }
+            if store.kind(c.old) == "commit" and store.kind(c.new) == "commit" { if not commits.is_before(c.old, c.new) {
+                self.tell(f"error: denying non-fast-forward {c.name} (you should pull first)\n")
+                return "non-fast-forward"
+            } }
+        }
+        if self.hook("update", [c.name, c.old, c.new], "") != 0 {
+            self.tell(f"error: hook declined to update {c.name}\n")
+            return "hook declined"
+        }
+        if self.instead != none {
+            alloc why := change_files(self.instead, refs.id(c.name), c.new)
+            if why != none { return why }
+        }
+        return none
+    }
+
+    # Somebody with a short history has pushed: what comes after its end can
+    # only be taken when history may end there here as well.
+    proc shorten() {
+        alloc old := depths.ends()
+        # that a commit is here says nothing: it can be left over from a push
+        # that was refused
+        alloc ours := length(self.ends) > 0 ? {id: true for id in depths.by_steps([r[1] for r in refs.list("refs/")], depths.ALL).inner} : {}
+        alloc fresh := [id for id in self.ends if not has_key(ours, id) and not (id in old)]
+        if length(fresh) == 0 { return none }
+        commits.end_at([*old, *fresh])
+        alloc ends := {id: true for id in fresh}
+        alloc grown := {}
+        for c in self.list { if c.new != ids.NONE and c.why == none {
+            alloc r := depths.by_steps([c.new], depths.ALL)
+            alloc met := [id for id in r.last if has_key(ends, id)]
+            if length(met) == 0 { continue }
+            if config.yes("receive.shallowupdate", false) { for id in met { grown[id] := true } } else { c.why := "shallow update not allowed" }
+        } }
+        if length(grown) > 0 { depths.save([*old, *dict_keys(grown)]) } else { commits.end_at(old) }
+    }
+
+    proc change(c) {
+        if c.new == ids.NONE {
+            alloc now := refs.id(c.name)
+            if now == none {
+                self.tell(f"warning: Deleting a non-existent ref.\n")
+                return none
+            }
+            if c.old != now { return "failed to update ref" }
+            refs.remove([c.name])
+            return none
+        }
+        alloc why := refs.change(c.name, c.new, c.old, "push")
+        if why == none { return none }
+        self.tell(f"error: {why}\n")
+        return "failed to update ref"
+    }
+
+    proc run() {
+        if not self.read() { return none }
+        alloc bad := self.unpack()
+        self.instead := none
+        alloc list := self.list
+        if bad != none { for c in list { c.why := "unpacker error" } } else {
+            alloc here := {}
+            for c in list { if c.new != ids.NONE and not has_key(here, c.new) {
+                # what did not come with the pack has to be whole here
+                here[c.new] := store.has(c.new)
+            } }
+            for c in list { if c.new != ids.NONE { if not here[c.new] { c.why := "missing necessary objects" } } }
+            self.shorten()
+            if self.hook("pre-receive", [], self.lines_of([c for c in list if c.why == none])) != 0 { for c in list { if c.why == none { c.why := "pre-receive hook declined" } } }
+            alloc whole := has_key(self.can, "atomic")
+            for c in list { if c.why == none { c.why := self.check(c) } }
+            if whole {
+                alloc failed := false
+                for c in list { if c.why != none { failed := true } }
+                if failed { for c in list { if c.why == none { c.why := "atomic push failure" } } }
+            }
+            for c in list { if c.why == none { c.why := self.change(c) } }
+        }
+        if has_key(self.can, "report-status") or has_key(self.can, "report-status-v2") { self.report(bad) }
+        alloc done := [c for c in list if c.why == none]
+        if length(done) > 0 {
+            self.hook("post-receive", [], self.lines_of(done))
+            self.hook("post-update", [c.name for c in done], "")
+        }
+        if self.side { self.line.flush() }
+        self.line.send()
+    }
+
+    proc report(bad) {
+        alloc parts := []
+        alloc text := talking.Line(none, proc(b) { append(parts, b) }, none)
+        text.put(f"unpack {bad == none ? "ok" : bad}\n")
+        for c in self.list { text.put(c.why == none ? f"ok {c.name}\n" : f"ng {c.name} {c.why}\n") }
+        text.flush()
+        text.send()
+        for b in parts { if self.side { self.line.side(1, b) } else { self.line.raw(b) } }
+        self.line.send()
+    }
+}
+
+# The work folder of this repository, if it has one.
+proc work_of() {
+    if repo.is_bare() { return none }
+    alloc said := repo.said("core.worktree")
+    if said != none { return repo.tidy(said[0] == "/" ? said : repo.st.dir + "/" + said) }
+    if repo.st.dir != repo.st.common { return repo.above(worktrees.content(repo.st.dir + "/gitdir") ?? "/") }
+    return repo.last_part(repo.st.dir) == ".git" ? repo.above(repo.st.dir) : none
+}
+
+# Brings the files to the new commit, if nobody has changed any.
+proc change_files(user, old, new) {
+    alloc about := {dir: user.path, env: {GIT_DIR: user.dir, GIT_WORK_TREE: user.path}}
+    proc ask(words) { return process.run([executable_path(), *words], about) }
+    alloc hook := hooks.find("push-to-checkout")
+    if hook != none { return process.run([hook, new], about).code == 0 ? none : "push-to-checkout hook declined" }
+    ask(["update-index", "-q", "--refresh"])
+    if ask(["diff-files", "--quiet"]).code != 0 { return "Working directory has unstaged changes" }
+    if old != none { if ask(["diff-index", "--quiet", "--cached", "HEAD", "--"]).code != 0 { return "Working directory has staged changes" } }
+    return ask(["read-tree", "-u", "-m", *(old == none ? [] : ["HEAD"]), new]).code == 0 ? none : "Could not update working tree to new HEAD"
+}
+
+# `o` as in serving.serve.
+proc receive(line, o) {
+    if o.advertise or not o.stateless { advertise(line, o.version) }
+    if o.advertise { return none }
+    Visit(line).run()
+}

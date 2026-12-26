@@ -1,0 +1,556 @@
+;;;omg
+
+# tools/git/commands/mailing.omg: format-patch
+#
+# Commits as mails, one file for each, which `git am` makes commits of again.
+
+import "../../unix/lib/cmd.omg" as cmd
+import "../changes.omg" as changes
+import "../commits.omg" as commits
+import "../config.omg" as config
+import "../dates.omg" as dates
+import "../difference.omg" as difference
+import "../ident.omg" as ident
+import "../ids.omg" as ids
+import "../mail.omg" as mail
+import "../message.omg" as message
+import "../names.omg" as names
+import "../notes.omg" as notes
+import "../options.omg" as options
+import "../patch.omg" as patch
+import "../patch_ids.omg" as patch_ids
+import "../pretty.omg" as pretty
+import "../refs.omg" as refs
+import "../repo.omg" as repo
+import "../say.omg" as say
+import "../series.omg" as series
+import "../store.omg" as store
+import "../trailers.omg" as trailers
+import "../walk.omg" as walk
+import "history.omg" as history
+
+alloc USAGE := "format-patch [<options>] [<since> | <revision-range>]"
+
+alloc OWN := "k,keep-subject o,output-directory= stdout thread: attach: inline: s,signoff signature= signature-file= N,no-numbered numbered start-number= numbered-files in-reply-to= suffix= " +
+    "ignore-if-in-upstream always cover-from-description= description-file= rfc: subject-prefix= v,reroll-count= to= cc= cover-letter q,quiet encode-email-headers interdiff= range-diff= creation-factor= " +
+    "filename-max-length= progress base= zero-commit binary from: force-in-body-from add-header= p"
+
+# The options of log without those letters that mean something else here.
+proc spec() {
+    alloc out := ""
+    for w in store.split(f"{history.WALK} {history.SHOW} {difference.SPEC}", " ") {
+        if w == "n,#,max-count=" { w := "#,max-count=" }
+        if w == "s,silent" { w := "silent" }
+        if w == "p,u,patch" { w := "u,patch" }
+        if w in ["quiet", "binary", "N,intent-to-add"] { continue }
+        out += w + " "
+    }
+    return out + OWN
+}
+
+proc format_patch(words) {
+    repo.need()
+    # "-n" is for numbers here
+    words := [w == "-n" ? "--numbered" : w for w in words]
+    alloc o := options.read(words, spec(), USAGE)
+    alloc s := settings(o)
+    alloc list := commits_for(o, s)
+    if length(list) == 0 and not s.cover { return none }
+    s.total := length(list) + s.first - 1
+    if s.numbers == none { s.numbers := length(list) > 1 or s.cover }
+    s.sec := dates.now()
+    if s.folder != "" and not s.stdout { make_folders(repo.whole(s.folder)) }
+    alloc base := s.base == none ? "" : base_text(s, list)
+    s.compared := none
+    if o.interdiff != none or o.range_diff != none {
+        if not s.cover and length(list) != 1 { say.die(f"{o.interdiff != none ? "--interdiff" : "--range-diff"} requires --cover-letter or single patch") }
+        s.compared := compared(s, list)
+    }
+
+    if s.cover {
+        alloc title := s.own_ids ? message_id(s, "cover") : none
+        put_file(s, 0, "cover-letter", proc() { put_cover(s, list, title, base) })
+        if title != none { append(s.above, title) }
+        base := ""
+    }
+    for i, c in list {
+        alloc number := s.first + i
+        alloc id := s.own_ids ? message_id(s, c.id) : none
+        put_file(s, number, pretty.file_name(pretty.halves(c)[0]), proc() { put_mail(s, c, number, id, i == 0 ? base : "") })
+        if id != none {
+            # each answers the first, or the one before it
+            if length(s.above) == 0 or s.thread == "deep" { append(s.above, id) }
+        }
+    }
+}
+
+proc settings(o) {
+    alloc s := {o: o, any: false, stdout: o.stdout == true or o.output != none, first: o.start_number == none ? 1 : options.number(o.start_number, "start-number"), folder: o.output_directory ?? config.path("format.outputdirectory", ""), above: []}
+    s.suffix := o.suffix ?? config.get("format.suffix", ".patch")
+    s.keep := o.keep_subject == true
+    s.numbers := none
+    # which notes go with the mails: none, unless somebody wants some
+    alloc wanted := [*[config.truth(v) ?? v for v in config.all("format.notes")], *[g[1] for g in o.given if g[0] == "notes"]]
+    if length(wanted) > 0 { notes.choose(wanted) }
+    if length(wanted) == 0 { notes.choose([false]) }
+    s.notes := length(wanted) > 0 and wanted[length(wanted) - 1] != false
+    alloc said := config.get("format.numbered", "auto")
+    if config.small(said) != "auto" { s.numbers := config.truth(said) == true }
+    for g in o.given { if g[0] == "numbered" { s.numbers := g[1] } elif g[0] == "no-numbered" { s.numbers := false } }
+    if s.keep {
+        if s.numbers == true and o.numbered == true { say.die("options '-n' and '-k' cannot be used together") }
+        if o.subject_prefix != none or o.rfc != none { say.die("options '--subject-prefix/--rfc' and '-k' cannot be used together") }
+        s.numbers := false
+    }
+    s.prefix := o.subject_prefix ?? config.get("format.subjectprefix", "PATCH")
+    if o.rfc != none and o.rfc != false {
+        alloc word := o.rfc == true ? "RFC" : o.rfc
+        s.prefix := word[:1] == "-" ? s.prefix + " " + word[1:] : word + " " + s.prefix
+    }
+    s.version := o.reroll_count
+    if s.version != none { s.prefix += " v" + s.version }
+
+    # who gets it, and what else is said at the top
+    s.top := []
+    alloc to := o.to == false ? [] : config.all("format.to")
+    alloc cc := o.cc == false ? [] : config.all("format.cc")
+    alloc more := o.add_header == false ? [] : config.all("format.headers")
+    for g in o.given {
+        if g[0] == "to" { to := g[1] == false ? [] : [*to, g[1]] } elif g[0] == "cc" { cc := g[1] == false ? [] : [*cc, g[1]] } elif g[0] == "add-header" { more := g[1] == false ? [] : [*more, g[1]] }
+    }
+    for line in more {
+        loop line != "" and line[length(line) - 1] == "\n" { line := line[:length(line) - 1] }
+        if config.small(line[:4]) == "to: " { append(to, line[4:]) } elif config.small(line[:4]) == "cc: " { append(cc, line[4:]) } else { append(s.top, line) }
+    }
+    proc people(key, list) { if length(list) > 0 { append(s.top, f"{key}: {list_join(list, ",\n" + patch.many(" ", length(key) + 2))}") } }
+    people("To", to)
+    people("Cc", cc)
+
+    # MIME
+    alloc apart := none
+    alloc set := config.get("format.attach", none)
+    if set != none { apart := ["attachment", set == "" or config.truth(set) == true ? SIGNATURE : set] }
+    for g in o.given { if g[0] == "attach" or g[0] == "inline" { apart := g[1] == false ? none : [g[0] == "attach" ? "attachment" : "inline", g[1] == true ? SIGNATURE : g[1]] } }
+    s.apart := apart
+
+    # threads
+    alloc thread := config.get("format.thread", "no")
+    if o.thread != none { thread := o.thread == false ? "no" : o.thread == true ? "shallow" : o.thread }
+    if not (thread in ["shallow", "deep"]) { thread := config.truth(thread) == true ? "shallow" : config.truth(thread) == false ? "no" : say.usage(options.shown(USAGE)) }
+    s.thread := thread
+    s.own_ids := thread != "no"
+    if o.in_reply_to != none and o.in_reply_to != false { append(s.above, naked_id(o.in_reply_to)) }
+
+    # the end of a mail
+    s.signature := config.get("format.signature", SIGNATURE)
+    alloc file := o.signature_file ?? config.path("format.signaturefile", none)
+    if o.signature != none { s.signature := o.signature == false ? "" : o.signature } elif file != none { s.signature := bytes_to_string(cmd.needed(repo.whole(file))) }
+    s.signoff := o.signoff ?? config.yes("format.signoff", false)
+
+    s.from := none
+    alloc from := o.from ?? config.get("format.from", none)
+    if from != none and from != false {
+        alloc yes := from == true ? true : o.from == none ? config.truth(from) : none
+        if yes == true { s.from := committer() } elif yes == none {
+            s.from := ident.typed(from)
+            if s.from == none { say.die(f"invalid ident line: {from}") }
+        }
+    }
+    s.encodes := o.encode_email_headers ?? config.yes("format.encodeemailheaders", true)
+    s.wide := o.filename_max_length == none ? config.count("format.filenamemaxlength", 64) : options.number(o.filename_max_length, "filename-max-length")
+    if o.creation_factor != none and o.range_diff == none { say.die("the option '--creation-factor' requires '--range-diff'") }
+
+    # what a mail shows of the changes
+    if o.output_directory != none and s.stdout { say.die("options '--stdout' and '--output-directory' cannot be used together") }
+    for word in ["name-only", "name-status", "check"] { if o[options.key(word)] == true { say.die(f"--{word} does not make sense") } }
+    patch.taste.prefixes := false
+    alloc d := difference.read(o, "patch")
+    d.mild := true
+    if o.stat_graph_width == none { d.o.bars := 0 }
+    d.o.names := 0
+    d.patch := true
+    if o.binary != false { d.o.binary := true }
+    if o.p == none and o.stat != false and not (d.stat or d.numbers or d.short or d.summary) {
+        d.stat := true
+        d.summary := true
+    }
+    if d.wide == 0 { d.wide := 72 }
+    if config.yes("format.noprefix", false) and o.prefix != true and o.default_prefix != true {
+        d.o.before := ""
+        d.o.after := ""
+    }
+    s.d := d
+    s.cover := none
+    if o.cover_letter != none { s.cover := o.cover_letter }
+    s.base := o.base == false or o.base == "none" ? none : o.base ?? (config.has("format.useautobase") and config.get("format.useautobase", "") != "whenAble" and config.yes("format.useautobase", false) ? "auto" : config.get("format.useautobase", "") == "whenAble" ? "auto?" : none)
+    pretty.set("email")
+    if config.get("format.pretty", "") == "mboxrd" or config.yes("format.mboxrd", false) { pretty.set("mboxrd") }
+    if o.pretty == "mboxrd" or o.format == "mboxrd" { pretty.set("mboxrd") }
+    pretty.st.mailmap := false
+    return s
+}
+
+alloc SIGNATURE := "2.43.0"
+
+proc committer() { return ident.read(ident.line(ident.of("COMMITTER", none))) }
+
+proc naked_id(text) {
+    loop text != "" and str_find(" \t\n<", text[0]) >= 0 { text := text[1:] }
+    loop text != "" and str_find(" \t\n>", text[length(text) - 1]) >= 0 { text := text[:length(text) - 1] }
+    return text
+}
+
+proc message_id(s, what) { return f"{what}.{s.sec}.git.{committer().email}" }
+
+# The commits, the oldest first.
+proc commits_for(o, s) {
+    alloc words := o.dash >= 0 ? o.rest[:o.dash] : o.rest
+    # one name alone means what came after it
+    if o.max_count == none and o.root != true and length(words) >= 1 {
+        alloc is_one := str_find(words[0], "..") < 0 and words[0][:1] != "^" and (length(words) == 1 or o.dash < 0)
+        if is_one and names.find(words[0], "commit") != none {
+            alloc others := 0
+            for w in words[1:] { if names.find(w, "commit") != none { others += 1 } }
+            if others == 0 { o.rest := [words[0] + "..", *o.rest[1:]] }
+        }
+    } elif length(words) == 0 and o.max_count == none and o.root != true { return [] }
+    o.merges := false
+    alloc walker := history.walk_for(o, ["HEAD"], s.d)[0]
+    walker.o.patch_id := proc(c) { return history.patch_id(c) }
+    s.spec := walker.o.paths
+    alloc theirs := {}
+    if o.ignore_if_in_upstream == true { theirs := those_of_others(words) }
+    alloc out := []
+    loop true {
+        alloc c := walker.next()
+        if c == none { break }
+        if theirs != {} { if has_key(theirs, history.patch_id(c) ?? "") { continue } }
+        append(out, c)
+    }
+    if s.cover == none {
+        alloc said := config.get("format.coverletter", "no")
+        s.cover := said == "auto" ? length(out) > 1 : config.truth(said) == true
+    }
+    return [out[length(out) - 1 - i] for i in 0..length(out)]
+}
+
+# The changes that the other side of "a..b" has made already.
+proc those_of_others(words) {
+    alloc out := {}
+    if length(words) != 1 { return out }
+    alloc at := str_find(words[0], "..")
+    alloc a := at < 0 ? words[0] : words[0][:at]
+    alloc b := at < 0 ? "HEAD" : words[0][at + 2:]
+    alloc walker := walk.Walk(walk.usual())
+    walker.add(names.commit(a == "" ? "HEAD" : a), false, 0)
+    walker.add(names.commit(b == "" ? "HEAD" : b), true, 0)
+    loop true {
+        alloc c := walker.next()
+        if c == none { break }
+        if length(c.parents) < 2 { out[history.patch_id(c) ?? ""] := true }
+    }
+    return out
+}
+
+proc make_folders(path) {
+    alloc at := str_find(path, "/", 1)
+    loop at >= 0 {
+        if not is_dir(path[:at]) { make_dir(path[:at]) }
+        at := str_find(path, "/", at + 1)
+    }
+    if not is_dir(path) { make_dir(path) }
+}
+
+# --- one mail ---------------------------------------------------------------------------
+
+proc file_title(s, number, title) {
+    alloc out := patch.zeros(patch.padded(f"{number}", 4))
+    if s.o.numbered_files == true { return f"{number}" }
+    out := (s.version == none ? "" : f"v{pretty.file_name(s.version)}-") + out + "-" + title
+    alloc room := s.wide - length(s.suffix) - 1
+    if length(out) > room { out := out[:room > 0 ? room : 0] }
+    return out + s.suffix
+}
+
+proc put_file(s, number, title, write) {
+    if s.stdout {
+        if s.any == true { cmd.text("\n") }
+        s.any := number > 0
+        return write()
+    }
+    alloc name := file_title(s, number, title)
+    alloc path := (s.folder == "" ? "" : s.folder[length(s.folder) - 1] == "/" ? s.folder : s.folder + "/") + name
+    alloc b := cmd.caught(write)
+    write_bytes(repo.whole(path), b)
+    if s.o.quiet != true { cmd.line(path) }
+}
+
+proc write_bytes(path, b) {
+    alloc h := file_open(path, "wb")
+    try { file_write(h, b) } finally { file_close(h) }
+}
+
+proc subject_prefix(s, number) {
+    if s.keep { return "" }
+    alloc prefix := s.prefix
+    if s.numbers == true {
+        alloc wide := length(f"{s.total}")
+        prefix += (prefix == "" ? "" : " ") + patch.zeros(patch.padded(f"{number}", wide)) + f"/{s.total}"
+    }
+    return prefix == "" ? "" : f"[{prefix}] "
+}
+
+# What is at the top of a mail.
+proc put_top(s, id, own, person, subject, eight, number, title) {
+    cmd.text(f"From {s.o.zero_commit == true ? "0000000000000000000000000000000000000000" : id} Mon Sep 17 00:00:00 2001\n")
+    if own != none { cmd.text(f"Message-ID: <{own}>\n") }
+    if length(s.above) > 0 {
+        cmd.text(f"In-Reply-To: <{s.above[length(s.above) - 1]}>\n")
+        for i, x in s.above { cmd.text(f"{i == 0 ? "References: " : "\t"}<{x}>\n") }
+    }
+    cmd.text(s.encodes ? mail.person_line("From", person.name, person.email) : f"From: {person.name} <{person.email}>\n")
+    cmd.text(f"Date: {dates.text(person.sec, person.zone, "rfc")}\n")
+    cmd.text(s.encodes ? mail.subject_line(subject_prefix(s, number), subject) : mail.wrapped("Subject: " + subject_prefix(s, number), subject) + "\n")
+    if eight and s.apart == none { cmd.text(mail.EIGHT) }
+    for line in s.top { cmd.text(line + "\n") }
+    if s.apart != none {
+        cmd.text(f"MIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=\"------------{s.apart[1]}\"\n\nThis is a multi-part message in MIME format.\n--------------{s.apart[1]}\n" +
+            "Content-Type: text/plain; charset=UTF-8; format=fixed\nContent-Transfer-Encoding: 8bit\n\n")
+    }
+    cmd.text("\n")
+}
+
+proc put_mail(s, c, number, own, base) {
+    alloc [subject, rest] := pretty.halves(c)
+    if s.keep {
+        # as it stands there, lines and all
+        subject := first_paragraph(c)
+    }
+    alloc author := pretty.person(c.author)
+    alloc said := []
+    if s.from != none and (s.from.name != author.name or s.from.email != author.email or (s.o.force_in_body_from ?? config.yes("format.forceinbodyfrom", false))) {
+        said := [f"From: {author.name} <{author.email}>", ""]
+    }
+    alloc person := s.from == none ? author : {**author, name: s.from.name, email: s.from.email}
+    alloc text := list_join(rest, "\n")
+    if text != "" { text += "\n" }
+    if s.signoff {
+        alloc line := message.signature()
+        text := trailers.with_line(subject + "\n\n" + text, line)
+        text := text[length(subject) + 2:]
+        loop text[:1] == "\n" { text := text[1:] }
+    }
+    alloc body := (length(said) == 0 ? "" : said[0] + "\n\n") + text
+    alloc eight := not mail.plain_text(string_bytes(subject + body)) or not mail.plain_text(string_bytes(person.name)) and not s.encodes
+    alloc title := file_title(s, number, pretty.file_name(pretty.halves(c)[0]))
+    put_top(s, c.id, own, person, subject, eight, number, title)
+    if pretty.st.form == "mboxrd" { body := list_join([quoted_from(l) for l in store.split(body, "\n")], "\n") }
+    cmd.text(body)
+    alloc d := s.d
+    alloc list := history.changes_of(c, length(c.parents) == 0 ? none : c.parents[0], s.spec, d)
+    alloc note := s.notes ? notes.text_of(c.id) : ""
+    alloc plain := not (d.stat or d.numbers or d.short or d.summary) or length(list) == 0
+    if note != "" { cmd.text("---\n" + note + "\n") } elif d.stat and not plain { cmd.text("---\n") } elif length(list) > 0 { cmd.text("\n") }
+    if s.compared != none and not s.cover {
+        put_compared(s, "  ")
+        cmd.text("\n")
+    }
+    alloc shown := {**d, patch: false}
+    if length(list) > 0 {
+        difference.put(list, shown, 72)
+        if not plain { cmd.text("\n") }
+        if s.apart != none {
+            cmd.text(f"\n--------------{s.apart[1]}\nContent-Type: text/x-patch; name=\"{title}\"\nContent-Transfer-Encoding: 8bit\nContent-Disposition: {s.apart[0]}; filename=\"{title}\"\n\n")
+        }
+        for x in list { patch.put(x, d.o) }
+    }
+    cmd.text(base)
+    if s.apart != none { cmd.text(f"\n--------------{s.apart[1]}--\n\n\n") } else { put_signature(s) }
+}
+
+proc first_paragraph(c) {
+    alloc out := []
+    for l in pretty.lines_of(c.message) {
+        if l == "" { if length(out) > 0 { break } } else { append(out, l) }
+    }
+    return list_join(out, "\n")
+}
+
+# A line "From " would be the beginning of the next mail in a mailbox.
+proc quoted_from(line) {
+    alloc at := 0
+    loop line[at:at + 1] == ">" { at += 1 }
+    return line[at:at + 5] == "From " ? ">" + line : line
+}
+
+proc put_signature(s) {
+    if s.signature == "" { return none }
+    cmd.text(f"-- \n{s.signature}{s.signature[length(s.signature) - 1] == "\n" ? "" : "\n"}\n")
+}
+
+# --- the first one, about all of them -----------------------------------------------------
+
+proc put_cover(s, list, own, base) {
+    alloc me := committer()
+    me.sec := s.sec
+    alloc subject := "*** SUBJECT HERE ***"
+    alloc blurb := "*** BLURB HERE ***\n"
+    # what was said about the branch
+    alloc branch := refs.head_branch()
+    alloc text := branch == none ? "" : config.get(f"branch.{refs.short(branch)}.description", "")
+    if s.o.description_file != none { try { text := read_file(repo.whole(s.o.description_file)) } except e { say.die(f"unable to read branch description file '{s.o.description_file}': {cmd.why(e)}") } }
+    alloc how := s.o.cover_from_description ?? config.get("format.coverfromdescription", "message")
+    if how == "default" { how := "message" }
+    if not (how in ["message", "none", "subject", "auto"]) { say.die(f"{how}: invalid cover from description mode") }
+    if text != "" and how != "none" {
+        text := message.cleaned(text, "whitespace")
+        if how == "auto" { how := length(first_part(text)) > 100 ? "message" : "subject" }
+        if how == "subject" {
+            subject := list_join(store.split(first_part(text), "\n"), " ")
+            alloc at := str_find(text, "\n\n")
+            blurb := at < 0 ? "" : text[at + 2:]
+        } else { blurb := text }
+    }
+    alloc people := {}
+    alloc eight := not mail.plain_text(string_bytes(blurb))
+    for c in list {
+        alloc name := pretty.person(c.author).name
+        if not has_key(people, name) { people[name] := [] }
+        if not mail.plain_text(c.message) or not mail.plain_text(string_bytes(name)) { eight := true }
+        people[name] := [pretty.halves(c)[0], *people[name]]
+    }
+    alloc last := length(list) == 0 ? commits.read(refs.id("HEAD")) : list[length(list) - 1]
+    put_top({**s, apart: none}, last.id, own, me, subject, eight, 0, "")
+    cmd.text(blurb + "\n")
+    history.put_people(people, false, false, "  ", none)
+    # what all of them change together, if they come one after the other
+    alloc right := length(list) > 0
+    for i in 1..length(list) { if not (list[i - 1].id in list[i].parents) { right := false } }
+    if right {
+        alloc parents := list[0].parents
+        alloc all := difference.chosen(changes.between_trees(length(parents) == 0 ? "" : commits.read(parents[0]).tree, last.tree, s.spec), s.d, none)
+        difference.put(all, {**s.d, patch: false, stat: true, summary: true}, 72)
+        cmd.text("\n")
+    }
+    if s.compared != none { put_compared(s, "") }
+    cmd.text(base)
+    put_signature(s)
+}
+
+# --- what is new since the last time (--interdiff, --range-diff) ---------------------------
+
+# What the two options have to say, each as [title, text].
+proc compared(s, list) {
+    alloc out := []
+    alloc head := length(list) == 0 ? names.commit("HEAD") : list[length(list) - 1].id
+    alloc version := s.version == none ? none : config.number(s.version)
+    alloc behind := version == none or version < 1 ? "" : f" against v{version - 1}"
+    if s.o.interdiff != none {
+        alloc id := names.find(s.o.interdiff, "commit")
+        if id == none { say.die(f"unknown commit {s.o.interdiff}") }
+        alloc old := commits.read(names.peel(id, "commit")).tree
+        alloc all := difference.chosen(changes.between_trees(old, commits.read(head).tree, s.spec), s.d, none)
+        append(out, [f"Interdiff{behind}:", cmd.caught(proc() { for x in all { patch.put(x, s.d.o) } })])
+    }
+    if s.o.range_diff != none {
+        alloc word := s.o.range_diff
+        alloc last := []
+        alloc now := []
+        proc read(add) {
+            alloc w := walk.usual()
+            w.paths := s.spec
+            alloc walker := walk.Walk(w)
+            add(walker)
+            return series.read(walker, s.d)
+        }
+        if str_find(word, "..") >= 0 or word[length(word) - 2:] == "^!" or str_find(word, "^-") > 0 {
+            last := read(proc(w) { if not walk.add_word(w, word) { say.die(f"bad revision '{word}'") } })
+            now := [series.described(c, s.spec, s.d) for c in list]
+        } else {
+            alloc id := names.find(word, "commit")
+            if id == none { say.die(f"bad revision '{word}'") }
+            id := names.peel(id, "commit")
+            last := read(proc(w) {
+                w.add(id, false, 0)
+                w.add(head, true, 0)
+            })
+            now := read(proc(w) {
+                w.add(head, false, 0)
+                w.add(id, true, 0)
+            })
+        }
+        series.pair(last, now, s.o.creation_factor == none ? series.USUAL_COST : options.number(s.o.creation_factor, "creation-factor"))
+        append(out, [f"Range-diff{behind}:", cmd.caught(proc() { series.put(last, now, series.usual()) })])
+    }
+    return out
+}
+
+proc put_compared(s, margin) {
+    for i, [title, text] in s.compared {
+        if i > 0 { cmd.text("\n") }
+        cmd.line(title)
+        for l in patch.split(text) {
+            if title[:5] == "Inter" { cmd.text(margin) }
+            cmd.put(l)
+        }
+    }
+}
+
+proc first_part(text) {
+    alloc at := str_find(text, "\n\n")
+    return at < 0 ? text : text[:at]
+}
+
+# "base-commit: X": what the patches are for, and which others they need.
+proc base_text(s, list) {
+    alloc auto := s.base == "auto" or s.base == "auto?"
+    alloc base := none
+    if auto {
+        alloc branch := refs.head_branch()
+        alloc up := branch == none ? none : names.upstream(branch)
+        if up == none {
+            if s.base == "auto?" { return "" }
+            say.die("there is no upstream branch from which the base could be known.\nName one with git branch --set-upstream-to, or the base with\n--base=<base-commit-id>")
+        }
+        alloc bases := commits.bases(refs.id(up), [list[length(list) - 1].id])
+        if length(bases) != 1 {
+            if s.base == "auto?" { return "" }
+            say.die("could not find exact merge base")
+        }
+        base := bases[0]
+    } else {
+        base := names.find(s.base, "commit")
+        if base == none { say.die(f"unknown commit {s.base}") }
+    }
+    alloc wanted := {}
+    for c in list { wanted[c.id] := true }
+    for c in list { if not commits.is_before(base, c.id) or has_key(wanted, base) {
+        if s.base == "auto?" { return "" }
+        say.die(has_key(wanted, base) ? "base commit shouldn't be in revision list" : "base commit should be the ancestor of revision list")
+    } }
+    alloc out := f"\nbase-commit: {base}\n"
+    alloc w := walk.usual()
+    w.most_parents := 1
+    w.order := "topo"
+    w.reverse := true
+    alloc walker := walk.Walk(w)
+    for c in list { walker.add(c.id, false, 0) }
+    walker.add(base, true, 0)
+    loop true {
+        alloc c := walker.next()
+        if c == none { break }
+        if has_key(wanted, c.id) { continue }
+        out += f"prerequisite-patch-id: {patch_ids.of(difference.chosen(patch_ids.changes_of(c), s.d, none)) ?? ids.NONE}\n"
+    }
+    return out
+}
+
+# --- patch-id ---------------------------------------------------------------------------
+
+proc patch_id(words) {
+    repo.find()
+    alloc o := options.read(words, "stable unstable verbatim", "patch-id [--stable | --unstable | --verbatim]")
+    alloc how := config.yes("patchid.verbatim", false) ? "verbatim" : config.yes("patchid.stable", false) ? "stable" : "unstable"
+    for g in o.given { how := g[0] }
+    for p in patch_ids.all(patch.split(cmd.all_of("-")), how) { cmd.line(f"{p.id} {p.commit}") }
+}

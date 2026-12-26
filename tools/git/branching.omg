@@ -1,0 +1,139 @@
+;;;omg
+
+# tools/git/branching.omg: making branches, and which others they follow
+
+import "../unix/lib/cmd.omg" as cmd
+import "config.omg" as config
+import "ids.omg" as ids
+import "names.omg" as names
+import "refs.omg" as refs
+import "repo.omg" as repo
+import "say.omg" as say
+import "worktrees.omg" as worktrees
+
+proc file() { return repo.st.common + "/config" }
+
+# The end, unless somebody may call a branch that.
+proc check_name(name) {
+    if not refs.is_branch_name(name) { say.die(f"'{name}' is not a valid branch name") }
+}
+
+# "@{-1}" as the branch that was checked out before, and "x@{upstream}".
+proc spelled(name) {
+    if str_find(name, "@{") < 0 { return name }
+    if name[:3] == "@{-" and names.is_number(name[3:length(name) - 1]) { return names.switched(int(name[3:length(name) - 1])) ?? name }
+    alloc r := names.look(name, "commit")
+    return r == none or r.ref == none ? name : refs.short(r.ref)
+}
+
+# Makes a branch at a commit. `start` is what the user wrote for it. `o`:
+# {force, track: none, "direct", "inherit" or false, quiet}. Returns the commit.
+proc create(name, start, o) {
+    name := spelled(name)
+    check_name(name)
+    alloc full := "refs/heads/" + name
+    alloc there := refs.id(full)
+    if there != none {
+        if not o.force { say.die(f"a branch named '{name}' already exists") }
+        alloc user := o.switching ? none : worktrees.last_user(full)
+        if user != none { say.die(f"cannot force update the branch '{name}' used by worktree at '{user}'") }
+    }
+    alloc from := start_of(start)
+    alloc real := from == none ? none : from.ref
+    alloc what := o.track
+    if from == none {
+        if what != none and what != false { say.die(f"the requested upstream branch '{start}' does not exist") }
+        say.die(f"not a valid object name: '{start}'")
+    }
+    if real != none and real[:11] != "refs/heads/" and real[:13] != "refs/remotes/" { real := none }
+    if what == "direct" or what == "inherit" { if real == none { say.die(f"cannot set up tracking information; starting point '{start}' is not a branch") } }
+    alloc id := names.peel(from.id, "commit")
+    if id == none { say.die(f"not a valid branch point: '{start}'") }
+    alloc why := refs.change(full, id, there ?? ids.NONE, there != none ? f"branch: Reset to {start}" : f"branch: Created from {start}")
+    if why != none { say.die(why) }
+    if what == none and real != none {
+        alloc said := config.get("branch.autosetupmerge", "true")
+        if said == "always" { what := "direct" } elif said == "inherit" { what := "inherit" } elif said == "simple" {
+            if real[:13] == "refs/remotes/" {
+                alloc r := followable(real)
+                if r != none and r.merge == full { what := "direct" }
+            }
+        } elif config.truth(said) == true and real[:13] == "refs/remotes/" { what := "direct" }
+        if what == "direct" and followable(real) == none { what := none }
+    }
+    if what == "direct" { follow(name, real, o.quiet) } elif what == "inherit" { inherit(name, real, o.quiet) }
+    return id
+}
+
+# {id, ref} of where a branch is to begin; "a...b" is what both have in common.
+proc start_of(text) {
+    alloc dots := str_find(text, "...")
+    if dots >= 0 { return {id: names.commit_between(text), ref: none} }
+    alloc r := names.look(text, "commit")
+    if r == none { return none }
+    alloc ref := r.ref
+    if ref == "HEAD" and refs.head_branch() != none { ref := refs.head_branch() }
+    return {id: r.id, ref: ref == none ? none : refs.follow(ref)[0]}
+}
+
+# {remote, merge}: which branch of which repository is kept under a name here.
+proc followable(ref) {
+    if ref[:11] == "refs/heads/" { return {remote: ".", merge: ref} }
+    for remote in config.parts("remote") {
+        for rule in config.all(f"remote.{remote}.fetch") {
+            if rule == none or rule[:1] == "^" { continue }
+            alloc plain := rule[:1] == "+" ? rule[1:] : rule
+            alloc colon := str_find(plain, ":")
+            if colon < 0 { continue }
+            alloc name := names.by_rule(plain[colon + 1:] + ":" + plain[:colon], ref)
+            if name != none { return {remote: remote, merge: name} }
+        }
+    }
+    return none
+}
+
+# Notes that a branch follows another one, "refs/remotes/origin/main".
+proc follow(name, ref, quiet) {
+    alloc r := followable(ref)
+    if r == none { say.die(f"cannot set up tracking information; starting point '{refs.short(ref)}' is not a branch") }
+    note(name, r.remote, r.merge, refs.short(ref), quiet)
+}
+
+proc note(name, remote, merge, shown, quiet) {
+    if remote == "." and merge == "refs/heads/" + name {
+        say.warning(f"not setting branch '{name}' as its own upstream")
+        return none
+    }
+    config.put(file(), f"branch.{name}.remote", remote)
+    config.put(file(), f"branch.{name}.merge", merge)
+    alloc rebase := config.get("branch.autosetuprebase", "never")
+    alloc by := rebase == "always" or (rebase == "local" and remote == ".") or (rebase == "remote" and remote != ".")
+    if by { config.put(file(), f"branch.{name}.rebase", "true") }
+    if not quiet { cmd.line(f"branch '{name}' set up to track '{shown}'{by ? " by rebasing" : ""}.") }
+}
+
+# A new branch follows what the one follows from which it comes.
+proc inherit(name, ref, quiet) {
+    alloc up := ref[:11] == "refs/heads/" ? names.upstream(ref) : none
+    if up == none {
+        say.warning(f"asked to inherit tracking from '{refs.short(ref)}', but no remote is set")
+        return none
+    }
+    note(name, up.remote, up.branch, up.remote + "/" + refs.short(up.branch), quiet)
+}
+
+# The one branch of another repository with that name: {ref, remote}, none if
+# there is none. If there are several, the user has to say which.
+proc elsewhere(name) {
+    alloc found := []
+    for remote in config.parts("remote") {
+        alloc ref := names.tracked(remote, "refs/heads/" + name)
+        if ref != none and refs.id(ref) != none { append(found, {ref: ref, remote: remote}) }
+    }
+    if length(found) == 0 { return none }
+    if length(found) == 1 { return found[0] }
+    alloc wanted := config.get("checkout.defaultremote", none)
+    for f in found { if f.remote == wanted { return f } }
+    say.hint("Several remotes have a branch of this name. Name the one you want:\n\n    git checkout --track origin/<name>\n\nThe setting checkout.defaultRemote=origin always takes the one of 'origin'.")
+    say.die(f"'{name}' matched multiple ({length(found)}) remote tracking branches")
+}

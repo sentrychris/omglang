@@ -1,0 +1,176 @@
+;;;omg
+
+# tools/git/patch_ids.omg: a number for what a patch does
+#
+# It does not depend on where in a file the changes are or on how many blanks
+# there are, so the same change has the same number in another branch. It is
+# the SHA-1 of the lines of a patch without all blanks, from "diff" on and
+# without "index", "@@" and what stands around. Of files that are not text only
+# the ids of the old and the new content are taken. The stable number is a sum
+# with one SHA-1 for each file, so that their order does not matter either.
+
+import "../lib/digests.omg" as digests
+import "changes.omg" as changes
+import "commits.omg" as commits
+import "hunks.omg" as hunks
+import "ids.omg" as ids
+import "modes.omg" as modes
+import "patch.omg" as patch
+import "paths.omg" as paths
+import "store.omg" as store
+
+proc without_blanks(line) {
+    alloc out := to_bytes([])
+    for c in line { if not patch.is_space(c) { append(out, c) } }
+    return out
+}
+
+# Adds an SHA-1 to a sum of them, as numbers with their first byte the smallest.
+proc add_up(sum, s) {
+    alloc raw := ids.raw(ids.at(s.end(), 0))
+    alloc carry := 0
+    for i in 0..20 {
+        carry += sum[i] + raw[i]
+        sum[i] := carry & 255
+        carry := carry >> 8
+    }
+}
+
+# {id, commit} for every patch in these lines. `how` is "stable", "unstable" or
+# "verbatim", which is stable and leaves the blanks where they are.
+proc all(lines, how) {
+    alloc out := []
+    alloc commit := ids.NONE
+    alloc sum := none
+    alloc s := none
+    alloc size := 0
+    alloc both := none                 # the ids of a file that is not text
+    alloc is_binary := false
+
+    proc close_file() {
+        if s == none { return none }
+        add_up(sum, s)
+        s := none
+    }
+    proc close() {
+        close_file()
+        if size > 0 { append(out, {id: ids.at(sum, 0), commit: commit}) }
+        sum := bytes_repeat(0, 20)
+        size := 0
+        is_binary := false
+    }
+    proc take(line) {
+        if s == none { s := digests.of("sha1") }
+        if how != "verbatim" { line := without_blanks(line) }
+        s.add(line, 0, length(line))
+        size += length(line)
+    }
+
+    close()
+    alloc in_head := false
+    alloc old := 0
+    alloc new := 0
+    for line in lines {
+        if old == 0 and new == 0 {
+            for word in ["commit ", "From ", "diff-tree "] {
+                if not hunks.begins(line, word) { continue }
+                alloc text := hunks.text_of(line)[length(word):]
+                if ids.is_id(text[:40]) and (length(text) == 40 or text[40] == " ") {
+                    close()
+                    in_head := false
+                    commit := text[:40]
+                }
+            }
+            if hunks.begins(line, "diff ") {
+                in_head := true
+                # git leaves out this line behind a file that is not text
+                if not is_binary {
+                    if how != "unstable" { close_file() }
+                    take(line)
+                }
+                is_binary := false
+                continue
+            }
+            if is_binary { continue }
+            alloc r := hunks.ranges(line)
+            if r != none and size > 0 {
+                in_head := false
+                old := r.old_count
+                new := r.new_count
+                continue
+            }
+            if in_head {
+                if hunks.begins(line, "index ") {
+                    both := store.split(hunks.text_of(line)[6:], " ")[0]
+                    continue
+                }
+                if both != none and (hunks.begins(line, "GIT binary patch") or hunks.begins(line, "Binary files ")) {
+                    is_binary := true
+                    take(string_bytes(store.replaced(both, "..", "")))
+                    # the number of nothing is added as well then
+                    if how != "unstable" {
+                        close_file()
+                        s := digests.of("sha1")
+                    }
+                    continue
+                }
+                if hunks.begins(line, "--- ") or hunks.begins(line, "+++ ") or is_letter(line[0]) { take(line) } else { in_head := false }
+            } elif how == "verbatim" and size > 0 and line[0] == 92 { take(line) }
+            continue
+        }
+        if line[0] == 92 {
+            if how == "verbatim" { take(line) }
+            continue
+        }
+        if line[0] != 43 { old -= 1 }
+        if line[0] != 45 { new -= 1 }
+        take(line)
+    }
+    close()
+    return out
+}
+
+proc is_letter(c) { return c >= 65 and c <= 90 or c >= 97 and c <= 122 }
+
+# The stable number of these changes, or none if there are none. A file that
+# only got another mode or name counts as text without changes here.
+proc of(list) {
+    if length(list) == 0 { return none }
+    alloc sum := bytes_repeat(0, 20)
+    alloc how := patch.usual()
+    for c in list { for part in patch.parts(c) {
+        alloc s := digests.of("sha1")
+        proc add(b) {
+            alloc bare := without_blanks(b)
+            s.add(bare, 0, length(bare))
+        }
+        alloc modes_said := part.old_mode == 0 ? "newfilemode" + modes.text(part.new_mode) : part.new_mode == 0 ? "deletedfilemode" + modes.text(part.old_mode) :
+            part.old_mode == part.new_mode ? "" : f"oldmode{modes.text(part.old_mode)}newmode{modes.text(part.new_mode)}"
+        add(string_bytes(f"diff--gita/{part.from}b/{part.path}{modes_said}"))
+        alloc a := changes.old_content(part)
+        alloc b := changes.new_content(part)
+        if patch.is_binary(a) or patch.is_binary(b) { add(string_bytes(part.old + changes.new_id(part))) } else {
+            add(string_bytes((part.old_mode == 0 ? "---/dev/null" : "---a/" + part.from) + (part.new_mode == 0 ? "+++/dev/null" : "+++b/" + part.path)))
+            a := patch.split(a)
+            b := patch.split(b)
+            for group in patch.hunks(patch.between(a, b, how), how) {
+                alloc at := group[0].a - how.context
+                if at < 0 { at := 0 }
+                for y in group {
+                    for i in at..y.a { add(a[i]) }
+                    for i in y.a..y.a + y.gone { add([45, *a[i]]) }
+                    for i in y.b..y.b + y.new { add([43, *b[i]]) }
+                    at := y.a + y.gone
+                }
+                for i in at..at + how.context { if i < length(a) { add(a[i]) } }
+            }
+        }
+        add_up(sum, s)
+    } }
+    return ids.at(sum, 0)
+}
+
+# What a commit changes in comparison with its first parent.
+proc changes_of(c) {
+    return changes.between_trees(length(c.parents) == 0 ? "" : commits.read(c.parents[0]).tree, c.tree, paths.everything())
+}

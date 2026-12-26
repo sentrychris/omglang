@@ -1,0 +1,295 @@
+;;;omg
+
+# tools/git/web.omg: repositories at an address that begins with http
+#
+# Each time something is wanted there is one question and one answer
+# (gitprotocol-http): first GET <address>/info/refs?service=git-upload-pack,
+# which says what is there, then POST <address>/git-upload-pack, as often as
+# needed. The other side remembers nothing in between.
+
+import "../browser/tls.omg" as tls
+import "../lib/deflate.omg" as deflate
+import "../unix/lib/cmd.omg" as cmd
+import "../unix/lib/web.omg" as http
+import "config.omg" as config
+import "say.omg" as say
+import "secrets.omg" as secrets
+import "store.omg" as store
+import "talking.omg" as talking
+
+alloc AGENT := "git/2.43.0-omg"       # some places want to see "git/" before they talk
+alloc IN_MEMORY := 16777216           # what is sent goes through a file when it is longer
+alloc HOPS := 20
+
+# What the settings say for an address: http.<name>, and http.<address>.<name>.
+proc settings(address) {
+    alloc out := {agent: AGENT, headers: [], proxy: none, check: true, authority: none, follow: "initial", slow: 0, wait: 0}
+    for [key, s] in config.matching(config.st.list, "http", address, false) {
+        alloc v := s.value ?? ""
+        match key {
+            case "useragent" { out.agent := v }
+            case "extraheader" { if v == "" { out.headers := [] } else { append(out.headers, v) } }
+            case "proxy" { out.proxy := v }
+            case "sslverify" { out.check := config.truth(s.value) != false }
+            case "sslcainfo" { out.authority := config.spread(v) }
+            case "followredirects" { out.follow := v == "initial" ? v : config.truth(s.value) == true ? "yes" : "no" }
+            case "lowspeedlimit" { out.slow := config.number(v) ?? 0 }
+            case "lowspeedtime" { out.wait := config.number(v) ?? 0 }
+        }
+    }
+    out.agent := env_get("GIT_HTTP_USER_AGENT") ?? out.agent
+    out.authority := env_get("GIT_SSL_CAINFO") ?? out.authority
+    if env_get("GIT_SSL_NO_VERIFY") != none { out.check := false }
+    alloc limit := env_get("GIT_HTTP_LOW_SPEED_LIMIT")
+    alloc time := env_get("GIT_HTTP_LOW_SPEED_TIME")
+    if limit != none { out.slow := config.number(limit) ?? 0 }
+    if time != none { out.wait := config.number(time) ?? 0 }
+    return out
+}
+
+# What is to be sent, until all of it is there: in memory, or in a file that has
+# no name any more.
+class Body {
+    proc init() {
+        self.list := []
+        self.size := 0
+        self.h := none
+    }
+
+    proc put(b) {
+        self.size += length(b)
+        if self.h != none { return file_write(self.h, b) }
+        append(self.list, b)
+        if self.size > IN_MEMORY {
+            alloc path := f"{env_get("TMPDIR") ?? "/tmp"}/git-send-{getpid()}-{clock_us()}"
+            self.h := file_open(path, "xb+", 0o600)
+            file_remove(path)
+            for x in self.list { file_write(self.h, x) }
+            self.list := []
+        }
+    }
+
+    # As http.question wants it. It can be sent again.
+    proc parts() {
+        if self.h == none { return self.list }
+        file_seek(self.h, 0)
+        return [{h: self.h, size: self.size}]
+    }
+
+    proc close() {
+        if self.h != none { file_close(self.h) }
+        self.h := none
+    }
+}
+
+class Web {
+    # `address` with whatever name and password are in it
+    proc init(address, version) {
+        self.version := version
+        self.who := secrets.from_address(address)
+        self.base := plain(address)
+        self.auth := none              # what is sent along since they asked for a password
+        self.good := false             # whether that was right
+        self.open := none              # the answer that is being read
+        self.o := settings(self.base)
+        if not self.o.check { say.die("this git always checks who the other computer is: http.sslVerify cannot be off\nhttp.sslCAInfo can name a file with a certificate to trust.") }
+        if self.o.authority != none and self.base[:6] == "https:" { if not tls.add_ca_file(self.o.authority) { say.die(f"unable to access '{self.name()}': no certificates in {self.o.authority}") } }
+        http.st.agent := self.o.agent
+        if self.o.slow > 0 and self.o.wait > 0 { http.st.quiet := self.o.wait * 1000 }
+        if env_get("GIT_CURL_VERBOSE") != none or config.truth(env_get("GIT_TRACE_CURL") ?? "0") == true { http.st.note := traced }
+    }
+
+    proc name() { return self.base + "/" }
+
+    proc question(method, address, headers) {
+        alloc p := http.address(address)
+        alloc q := http.question(method, p)
+        q.headers := [["User-Agent", self.o.agent], *headers]
+        if self.version != "" { append(q.headers, ["Git-Protocol", self.version]) }
+        for l in self.o.headers {
+            alloc colon := str_find(l, ":")
+            if colon > 0 { append(q.headers, [l[:colon], trimmed(l[colon + 1:])]) }
+        }
+        q.auth := self.auth
+        if self.o.proxy != none { q.via := self.o.proxy == "" ? none : http.proxy(self.o.proxy) }
+        return q
+    }
+
+    # Asks until there is an answer that is one: gives a name and a password if
+    # that is wanted, and goes where the answer leads. `body` is none or a Body,
+    # `tail` what stands behind the address of the repository.
+    proc ask(method, tail, headers, body) {
+        self.done()
+        alloc first := self.name()
+        alloc to := self.base + tail
+        alloc a := none
+        for hops in 0..HOPS {
+            alloc q := self.question(method, to, headers)
+            if body != none {
+                q.body := body.parts()
+                q.size := body.size
+                q.again := body.h == none      # on the connection from before
+            }
+            a := http.ask(q)
+            alloc where := a.header("location")
+            if a.status == 401 {
+                if secrets.is_full(self.who) and self.auth != none {
+                    self.remarks(a)
+                    a.done()
+                    secrets.reject(self.who)
+                    self.auth := none
+                    say.die(f"Authentication failed for '{self.name()}'")
+                }
+                a.done()
+                self.who.asked := [h[1] for h in a.headers if config.small(h[0]) == "www-authenticate"]
+                secrets.fill(self.who)
+                self.auth := http.basic(self.who.username, self.who.password)
+                continue
+            }
+            if a.status in http.MOVED and where != none and (self.o.follow == "yes" or self.o.follow == "initial" and body == none) {
+                a.done()
+                alloc next := http.text_of(http.led_to(q.p, where))
+                if to[:6] == "https:" and next[:6] != "https:" { say.die(f"unable to access '{first}': it leads to {next}, where anybody can listen") }
+                if next[length(next) - length(tail):] != tail { say.die(f"unable to access '{first}': it leads to {next}, which is no repository") }
+                to := next
+                self.move(to[:length(to) - length(tail)])
+                if hops == HOPS - 1 { say.die(f"unable to access '{first}': it leads from one address to the next, without an end") }
+                continue
+            }
+            break
+        }
+        if self.name() != first { say.warning(f"redirecting to {self.name()}") }
+        self.open := a
+        if a.status // 100 == 2 and self.auth != none and not self.good {
+            self.good := true
+            secrets.approve(self.who)
+        }
+        return a
+    }
+
+    # The repository is somewhere else. What opens the door here is not for them.
+    proc move(base) {
+        alloc a := http.address(self.base)
+        alloc b := http.address(base)
+        self.base := base
+        if http.origin(a) != http.origin(b) {
+            self.who := secrets.from_address(base)
+            self.auth := none
+            self.good := false
+        }
+    }
+
+    # The last answer is not needed any more.
+    proc done() {
+        if self.open != none { self.open.done() }
+        self.open := none
+    }
+
+    proc end() {
+        if self.open != none { self.open.connection.close() }
+        self.open := none
+        if http.st.kept != none { http.st.kept.close() }
+        http.st.kept := none
+        return 0
+    }
+
+    # What the other side says about its answer, when that is no good.
+    proc remarks(a) {
+        if str_find(config.small(a.header("content-type") ?? ""), "text/plain") != 0 { return none }
+        alloc text := []
+        alloc size := 0
+        try {
+            loop size < 65536 {
+                alloc b := a.next()
+                if length(b) == 0 { break }
+                append(text, b)
+                size += length(b)
+            }
+        } except e { }
+        alloc lines := store.split(bytes_to_string(cmd.join(text)), "\n")
+        if lines[length(lines) - 1] == "" { list_pop(lines) }
+        for l in lines { say.err(f"remote: {talking.safe(l)}\n") }
+    }
+
+    proc line() {
+        alloc a := self.open
+        return talking.Line(proc() { return a.next() }, none, self.end)
+    }
+}
+
+# An address without the name and the password, and without "/" at its end.
+proc plain(address) {
+    alloc at := str_find(address, "://") + 3
+    alloc end := at
+    alloc from := at
+    loop end < length(address) and address[end] != "/" {
+        if address[end] == "@" { from := end + 1 }
+        end += 1
+    }
+    alloc out := address[:at] + address[from:]
+    loop length(out) > at and out[length(out) - 1] == "/" { out := out[:length(out) - 1] }
+    return out
+}
+
+proc trimmed(text) {
+    loop text[:1] == " " { text := text[1:] }
+    return text
+}
+
+proc traced(mark, text) {
+    alloc low := config.small(text)
+    for secret in ["authorization:", "proxy-authorization:", "cookie:", "set-cookie:"] { if low[:length(secret)] == secret { text := text[:length(secret)] + " <redacted>" } }
+    say.err(f"{mark} {talking.safe(text)}\n")
+}
+
+# As in addresses.connect: {line, words, post}.
+proc connect(address, service, version) {
+    alloc w := Web(address, version)
+    alloc a := none
+    try { a := w.ask("GET", f"/info/refs?service=git-{service}", [["Accept", "*/*"], ["Pragma", "no-cache"]], none) } except e {
+        say.die(f"unable to access '{w.name()}': {http.st.code == http.NO_HOST ? "Could not resolve host: " + http.address(w.base).host : cmd.why(e)}")
+    }
+    if a.status // 100 != 2 {
+        w.remarks(a)
+        w.end()
+        if a.status in [404, 410] { say.die(f"repository '{w.name()}' not found") }
+        say.die(f"unable to access '{w.name()}': The requested URL returned error: {a.status}")
+    }
+    if a.header("content-type") != f"application/x-git-{service}-advertisement" {
+        w.end()
+        say.die(f"{w.name()}info/refs is not from a server that speaks git's protocol over HTTP\nIf the repository is only files there, this git cannot get it.")
+    }
+    alloc line := w.line()
+    # "# service=git-upload-pack" may come first
+    try {
+        alloc [kind, b] := line.next()
+        if kind == talking.DATA and length(b) > 0 {
+            if b[0] == 35 { line.next() } else { line.back(kind, b) }
+        } else { line.back(kind, b) }
+    } except e { say.die(f"invalid server response; got '{talking.safe(cmd.why(e))}'") }
+
+    alloc body := Body()
+    # the closures share it, and it is new for each question
+    alloc st := {body: body}
+    alloc words := talking.Line(none, proc(b) { st.body.put(b) }, none)
+    return {line: line, words: words, post: proc() {
+        alloc b := st.body
+        st.body := Body()
+        alloc headers := [["Content-Type", f"application/x-git-{service}-request"], ["Accept", f"application/x-git-{service}-result"]]
+        # a long list of names of objects can be made smaller; a pack is as small as it gets
+        if service == "upload-pack" and b.size > 1024 and b.h == none {
+            alloc packed := deflate.gzip(cmd.join(b.list))
+            b.list := [packed]
+            b.size := length(packed)
+            append(headers, ["Content-Encoding", "gzip"])
+        }
+        alloc a := none
+        try { a := w.ask("POST", "/git-" + service, headers, b) } except e { raise(f"RPC failed; {cmd.why(e)}") } finally { b.close() }
+        if a.status // 100 != 2 {
+            w.remarks(a)
+            raise(f"RPC failed; HTTP {a.status}")
+        }
+        if a.header("content-type") != f"application/x-git-{service}-result" { raise(f"RPC failed; the answer is of the kind {talking.safe(a.header("content-type") ?? "none")}") }
+        return w.line()
+    }}
+}

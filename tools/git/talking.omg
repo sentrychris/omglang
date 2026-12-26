@@ -1,0 +1,250 @@
+;;;omg
+
+# tools/git/talking.omg: how two gits talk to each other
+#
+# Everything goes in lines that say how long they are, in four signs before
+# them: "0009done\n". 0000 ends a part, 0001 divides one, 0002 is the end of an
+# answer (gitprotocol-common). A pack comes in such lines too, with a number
+# before the bytes: 1 for the pack, 2 for what the user is to read, 3 for the
+# reason why it went wrong.
+
+import "../unix/lib/cmd.omg" as cmd
+import "say.omg" as say
+
+alloc FLUSH := 0
+alloc DELIM := 1
+alloc END := 2
+alloc DATA := 3
+alloc CLOSED := 4
+
+alloc MOST := 65516                # so many bytes fit in one line
+alloc HEX := string_bytes("0123456789abcdef")
+
+# Both directions of a connection. `read` gives what has arrived, as bytes,
+# none of them at the end; `write` takes bytes; `close` returns how the other
+# one ended, 0 when all is well.
+class Line {
+    proc init(read, write, close) {
+        self.read := read
+        self.write := write
+        self.close_it := close
+        self.b := to_bytes([])
+        self.p := 0
+        self.wait := []                # what is to be written
+        self.waiting := 0
+        self.closed := false
+        self.waits := none
+        self.held := none              # a line that was read and given back
+    }
+
+    # --- reading ----
+
+    proc more() {
+        alloc read := self.read
+        alloc c := read()
+        if length(c) == 0 { return false }
+        self.b := self.p == length(self.b) ? c : self.b[self.p:] + c
+        self.p := 0
+        return true
+    }
+
+    # So many bytes, or fewer at the end.
+    proc take(n) {
+        loop length(self.b) - self.p < n { if not self.more() { break } }
+        alloc end := self.p + n < length(self.b) ? self.p + n : length(self.b)
+        alloc out := self.b[self.p:end]
+        self.p := end
+        return out
+    }
+
+    # What has arrived behind the lines, for a pack that comes without them.
+    proc rest() {
+        if self.p == length(self.b) { if not self.more() { return to_bytes([]) } }
+        alloc out := self.p == 0 ? self.b : self.b[self.p:]
+        self.b := to_bytes([])
+        self.p := 0
+        return out
+    }
+
+    # Whether nothing is here and nothing on its way. `waits` says that of what
+    # is read from.
+    proc is_idle() {
+        if self.p < length(self.b) { return false }
+        alloc f := self.waits
+        return f == none ? false : f()
+    }
+
+    # The next line: [kind, bytes]
+    proc next() {
+        if self.held != none {
+            alloc l := self.held
+            self.held := none
+            return l
+        }
+        alloc h := self.take(4)
+        if length(h) < 4 { return [CLOSED, h] }
+        alloc n := 0
+        for c in h {
+            alloc v := c >= 48 and c <= 57 ? c - 48 : c >= 97 and c <= 102 ? c - 87 : c >= 65 and c <= 70 ? c - 55 : -1
+            if v < 0 { raise(f"protocol error: bad line length character: {shown(h)}") }
+            n := n << 4 | v
+        }
+        if n < 3 { return [n, none] }
+        if n < 4 { raise(f"protocol error: bad line length {n}") }
+        alloc b := self.take(n - 4)
+        if length(b) < n - 4 { return [CLOSED, b] }
+        return [DATA, b]
+    }
+
+    # It was too early for this one: it comes again.
+    proc back(kind, b) { self.held := [kind, b] }
+
+    # The next line as a text without its end, or none for anything else.
+    # What it was then is in `kind`.
+    proc text() {
+        alloc [kind, b] := self.next()
+        self.kind := kind
+        if kind != DATA { return none }
+        alloc n := length(b)
+        if n > 0 { if b[n - 1] == 10 { n -= 1 } }
+        return bytes_to_string(n == length(b) ? b : b[:n])
+    }
+
+    # --- writing ----
+
+    proc put(b) {
+        if type_of(b) == 4 { b := string_bytes(b) }
+        self.raw(head(length(b) + 4))
+        self.raw(b)
+    }
+
+    proc raw(b) {
+        append(self.wait, b)
+        self.waiting += length(b)
+        if self.waiting >= 65536 { self.send() }
+    }
+
+    proc flush() { self.raw(string_bytes("0000")) }
+    proc delim() { self.raw(string_bytes("0001")) }
+
+    # Bytes for one of the three receivers.
+    proc side(n, b) {
+        alloc from := 0
+        loop from < length(b) {
+            alloc to := length(b) - from > MOST - 1 ? from + MOST - 1 : length(b)
+            self.raw(head(to - from + 5) + to_bytes([n]))
+            self.raw(from == 0 and to == length(b) ? b : b[from:to])
+            from := to
+        }
+    }
+
+    proc send() {
+        if length(self.wait) == 0 { return none }
+        alloc all := bytes_repeat(0, self.waiting)
+        alloc at := 0
+        for b in self.wait {
+            bytes_copy(b, 0, all, at, length(b))
+            at += length(b)
+        }
+        self.wait := []
+        self.waiting := 0
+        alloc write := self.write
+        write(all)
+    }
+
+    proc close() {
+        if self.closed { return 0 }
+        self.closed := true
+        alloc f := self.close_it
+        return f == none ? 0 : f()
+    }
+}
+
+proc shown(b) { return bytes_to_string(to_bytes([c >= 32 and c < 127 ? c : 63 for c in b])) }
+
+proc head(n) { return to_bytes([HEX[n >> 12 & 15], HEX[n >> 8 & 15], HEX[n >> 4 & 15], HEX[n & 15]]) }
+
+# --- what the other one says to the user --------------------------------------------------------------------
+
+# "remote: " before each line. Pieces of lines may come one after the other.
+class Remarks {
+    proc init(quiet) {
+        self.quiet := quiet
+        self.wait := ""
+        self.fresh := true
+        self.terminal := cmd.is_terminal(2)
+    }
+
+    proc add(b) {
+        if self.quiet { return none }
+        self.wait += bytes_to_string(b)
+        alloc from := 0
+        for i, c in self.wait { if c == "\n" or c == "\r" {
+            self.line(self.wait[from:i], c)
+            from := i + 1
+        } }
+        self.wait := self.wait[from:]
+    }
+
+    proc line(text, end) {
+        # what was longer in a line that is written over must go
+        say.err("remote: " + safe(text) + (text == "" ? "" : self.terminal ? "\x1b[K" : "        ") + end)
+    }
+
+    proc end() {
+        if self.wait != "" { self.line(self.wait, "\n") }
+        self.wait := ""
+    }
+}
+
+# Nothing that a terminal would do something for: the other one is a stranger.
+proc safe(text) {
+    alloc plain := true
+    for c in text { if c < " " and c != "\t" or c == "\x7f" { plain := false } }
+    if plain { return text }
+    return list_join([c < " " and c != "\t" and c != "\x1b" or c == "\x7f" ? "?" : c == "\x1b" ? "^[" : c for c in text], "")
+}
+
+# A pack that comes in lines with a number: gives its bytes piece by piece, none
+# at the end.
+proc unwrapped(line, remarks) {
+    alloc st := {ended: false}
+    return proc() {
+        loop not st.ended {
+            alloc [kind, b] := line.next()
+            if kind != DATA {
+                st.ended := true
+                remarks.end()
+                if kind == CLOSED { raise("the remote end hung up unexpectedly") }
+                break
+            }
+            if length(b) == 0 { continue }
+            if b[0] == 1 { return b[1:] }
+            if b[0] == 2 { remarks.add(b[1:]) } elif b[0] == 3 {
+                remarks.end()
+                raise("remote error: " + safe(bytes_to_string(b[1:])))
+            } else { raise(f"protocol error: bad band #{b[0]}") }
+        }
+        return to_bytes([])
+    }
+}
+
+# --- what each of them can do ---------------------------------------------------------------------------------
+
+# "a b=c d=e d=f" as {a: true, b: "c", d: "e d=f"...}: a name to its values.
+proc abilities(text) {
+    alloc out := {}
+    alloc from := 0
+    loop from <= length(text) {
+        alloc end := str_find(text, " ", from)
+        if end < 0 { end := length(text) }
+        alloc word := text[from:end]
+        from := end + 1
+        if word == "" { continue }
+        alloc eq := str_find(word, "=")
+        alloc name := eq < 0 ? word : word[:eq]
+        if not has_key(out, name) { out[name] := [] }
+        append(out[name], eq < 0 ? "" : word[eq + 1:])
+    }
+    return out
+}

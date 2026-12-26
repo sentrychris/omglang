@@ -1,0 +1,276 @@
+;;;omg
+
+# tools/git/series.omg: two versions of a row of commits, side by side
+#
+# Somebody has changed commits and sends them again: which of the new ones is
+# which of the old ones, and what is different in it? For each commit there is
+# a text with who wrote it, the message, and the patch without anything that
+# only says where in the files it is. Two commits belong together if their
+# patches are the same, and otherwise so that all that is left to say becomes
+# as short as possible: a commit that has none beside it costs a part of its
+# own length.
+
+import "../unix/lib/cmd.omg" as cmd
+import "../unix/lib/pattern.omg" as pattern
+import "changes.omg" as changes
+import "colours.omg" as colours
+import "commits.omg" as commits
+import "difference.omg" as difference
+import "modes.omg" as modes
+import "names.omg" as names
+import "notes.omg" as notes
+import "patch.omg" as patch
+import "pretty.omg" as pretty
+import "walk.omg" as walk
+
+alloc USUAL_COST := 60                 # percent
+
+# What stands above a place in such a text: the part it is in, or the proc.
+alloc HEADS := [{off: false, re: pattern.compile([string_bytes("^ ## (.*) ##$")], {extended: true})}, {off: false, re: pattern.compile([string_bytes("^.?@@ (.*)$")], {extended: true})}]
+
+# --- the texts -----------------------------------------------------------------------------------
+
+# The commits that a walker (walk.omg) finds, without merges, the oldest first.
+# `d` says how changes are found (difference.omg).
+proc read(walker, d) {
+    walker.o.order := "date"
+    walker.o.most_parents := 1
+    alloc list := []
+    loop true {
+        alloc c := walker.next()
+        if c == none { break }
+        append(list, c)
+    }
+    return [described(list[length(list) - 1 - i], walker.o.paths, d) for i, _ in list]
+}
+
+# {id, subject, lines, body: where the patch begins in them, size: how many lines
+# it has without the empty ones between files, key, partner}
+proc described(c, spec, d) {
+    alloc lines := []
+    proc add(text) { append(lines, string_bytes(text + "\n")) }
+    add(" ## Metadata ##")
+    alloc author := pretty.person(c.author)
+    add(f"Author: {author.name} <{author.email}>")
+    add("")
+    add(" ## Commit message ##")
+    alloc message := [pretty.trimmed(l) for l in pretty.lines_of(c.message)]
+    loop length(message) > 0 and message[length(message) - 1] == "" { list_pop(message) }
+    for l in message { add(l == "" ? "" : "    " + l) }
+    for [title, text] in notes.all_of(c.id) {
+        add("")
+        add("")
+        add(f" ## {title} ##")
+        for l in pretty.lines_of(text) { add(l == "" ? "" : "    " + l) }
+    }
+    alloc body := length(lines) + 1
+    alloc breaks := 0
+    alloc parent := length(c.parents) == 0 ? "" : commits.read(c.parents[0]).tree
+    alloc o := patch.usual()
+    o.before := ""
+    o.after := ""
+    for change in difference.chosen(changes.between_trees(parent, c.tree, spec), d, proc() { return changes.unchanged(parent) }) {
+        for part in patch.parts(change) {
+            add("")
+            breaks += 1
+            alloc is_other := part.old_mode != 0 and part.new_mode != 0 and part.old_mode != part.new_mode
+            alloc name := part.old_mode != 0 and part.new_mode != 0 and part.from != part.path ? f"{patch.name(part.from)} => {patch.name(part.path)}" : patch.name(part.path)
+            add(f" ## {name}{part.old_mode == 0 ? " (new)" : part.new_mode == 0 ? " (deleted)" : is_other ? f" (mode change {modes.text(part.old_mode)} => {modes.text(part.new_mode)})" : ""} ##")
+            alloc inside := false
+            for l in patch.split(cmd.caught(proc() { patch.put(part, o) })) {
+                if length(l) > 3 and l[0] == 64 and l[1] == 64 {
+                    # not where it is, only what is above it
+                    inside := true
+                    alloc text := bytes_to_string(l)
+                    alloc end := str_find(text, " @@", 3) + 3
+                    alloc title := text[end:length(text) - 1]
+                    add(title == "" ? "@@" : f"@@ {patch.name(part.path)}:{title}")
+                } elif inside {
+                    append(lines, l[0] == 92 ? string_bytes(" ") + l : l)
+                } elif bytes_to_string(l[:7]) == "Binary " { append(lines, string_bytes(" ") + l) }
+            }
+        }
+    }
+    alloc key := body > length(lines) ? "" : bytes_to_string(cmd.join(lines[body:]))
+    return {id: c.id, subject: commits.subject(c), lines: lines, body: body, size: body > length(lines) ? 0 : length(lines) - body - breaks + 1, key: key, partner: none, shown: false}
+}
+
+# --- which belong together -------------------------------------------------------------------------
+
+proc pair(old, new, percent) {
+    # the same patch
+    alloc by := {}
+    for i, a in old { if has_key(by, a.key) { append(by[a.key], i) } else { by[a.key] := [i] } }
+    for j, b in new { if has_key(by, b.key) { if length(by[b.key]) > 0 {
+        alloc i := list_pop(by[b.key], 0)
+        b.partner := i
+        old[i].partner := j
+    } } }
+    alloc left := [i for i, a in old if a.partner == none]
+    alloc right := [j for j, b in new if b.partner == none]
+    alloc n := length(left)
+    alloc m := length(right)
+    if n == 0 or m == 0 { return none }
+    alloc o := patch.usual()
+    # when both ways cost the same, two commits belong together
+    proc alone(x) { return x.size * percent // 100 * 2 + 1 }
+    # one row for each old commit and for each new one that has no partner
+    alloc costs := []
+    for i in left { append(costs, [*[2 * apart(old[i], new[j], o) for j in right], *[alone(old[i]) for _ in left]]) }
+    for _ in right { append(costs, [*[alone(new[j]) for j in right], *[0 for _ in left]]) }
+    for i, j in cheapest(costs) { if i < n and j < m {
+        old[left[i]].partner := right[j]
+        new[right[j]].partner := left[i]
+    } }
+}
+
+# How long the difference of two patches would be.
+proc apart(a, b, o) {
+    alloc one := a.size == 0 ? [] : a.lines[a.body:]
+    alloc two := b.size == 0 ? [] : b.lines[b.body:]
+    alloc size := 0
+    for group in patch.hunks(patch.between(one, two, o), {context: 3, between: 0}) {
+        alloc last := group[length(group) - 1]
+        alloc from := group[0].a > 3 ? group[0].a - 3 : 0
+        alloc end := last.a + last.gone + 3 < length(one) ? last.a + last.gone + 3 : length(one)
+        size += 1 + end - from
+        for c in group { size += c.new }
+    }
+    return size
+}
+
+# For each row of a square table a column of its own, so that the sum becomes
+# as small as possible (the Hungarian method: rows come in one after the other,
+# and each time those that are there already move aside on the cheapest way).
+proc cheapest(costs) {
+    alloc n := length(costs)
+    alloc row_off := list_repeat(0, n + 1)
+    alloc column_off := list_repeat(0, n + 1)
+    alloc owner := list_repeat(0, n + 1)       # which row has a column, from 1; 0 is a column for the new one
+    alloc came := list_repeat(0, n + 1)
+    for row in 1..n + 1 {
+        owner[0] := row
+        alloc at := 0
+        alloc least := list_repeat(none, n + 1)
+        alloc used := list_repeat(false, n + 1)
+        loop true {
+            used[at] := true
+            alloc r := owner[at]
+            alloc step := none
+            alloc next := 0
+            for j in 1..n + 1 {
+                if used[j] { continue }
+                alloc now := costs[r - 1][j - 1] - row_off[r] - column_off[j]
+                if least[j] == none or now < least[j] {
+                    least[j] := now
+                    came[j] := at
+                }
+                if step == none or least[j] < step {
+                    step := least[j]
+                    next := j
+                }
+            }
+            for j in 0..n + 1 { if used[j] {
+                row_off[owner[j]] += step
+                column_off[j] -= step
+            } elif least[j] != none { least[j] -= step } }
+            at := next
+            if owner[at] == 0 { break }
+        }
+        loop at != 0 {
+            owner[at] := owner[came[at]]
+            at := came[at]
+        }
+    }
+    alloc out := list_repeat(0, n)
+    for j in 1..n + 1 { out[owner[j] - 1] := j - 1 }
+    return out
+}
+
+# --- showing it -----------------------------------------------------------------------------------------
+
+proc usual() { return {least: names.least(), patch: true, stat: false, old: true, new: true, twice: true, o: patch.usual()} }
+
+# `how`: {least: signs of a name, patch: whether differences are shown, stat: or
+# only how large they are, old,
+# new: whether commits are shown that are only there, twice: colours for the
+# patches and for what is different in them, o: how that is shown}.
+proc put(old, new, how) {
+    alloc wide := length(f"{length(old) > length(new) ? length(old) + 1 : length(new) + 1}")
+    proc number(at) { return patch.padded(at == none ? "-" : f"{at + 1}", wide) + ":  " }
+    proc name(x) { return x == none ? patch.many("-", how.least) : names.cut(x.id, how.least) }
+    proc one(i, j) {
+        alloc a := i == none ? none : old[i]
+        alloc b := j == none ? none : new[j]
+        alloc sign := a == none ? ">" : b == none ? "<" : a.lines == b.lines ? "=" : "!"
+        alloc first := number(i) + name(a)
+        alloc second := number(j) + name(b)
+        alloc subject := (a ?? b).subject
+        if sign == "!" {
+            cmd.line(colours.paint("diff.old", first + " ") + colours.paint("diff.commit", sign) + colours.paint("diff.new", " " + second) + colours.paint("diff.commit", " " + subject))
+            if how.stat { put_stat(a, b, how) }
+            if how.patch { put_change(a, b, how) }
+        } else { cmd.line(colours.paint(sign == "<" ? "diff.old" : sign == ">" ? "diff.new" : "diff.commit", f"{first} {sign} {second} {subject}")) }
+    }
+    alloc i := 0
+    alloc j := 0
+    loop i < length(old) or j < length(new) {
+        loop i < length(old) and old[i].shown { i += 1 }
+        if i < length(old) and old[i].partner == none {
+            if how.old { one(i, none) }
+            i += 1
+            continue
+        }
+        loop j < length(new) and new[j].partner == none {
+            if how.new { one(none, j) }
+            j += 1
+        }
+        if j < length(new) {
+            one(new[j].partner, j)
+            old[new[j].partner].shown := true
+            j += 1
+        }
+    }
+}
+
+proc put_stat(a, b, how) {
+    alloc added := 0
+    alloc gone := 0
+    for c in patch.between(a.lines, b.lines, how.o) {
+        added += c.new
+        gone += c.gone
+    }
+    cmd.line(f"     a => b | {added + gone} {patch.many("+", added)}{patch.many("-", gone)}\n    {patch.summary(1, added, gone)}")
+}
+
+proc put_change(a, b, how) {
+    alloc o := {**how.o, find: HEADS, places: false, blanks_in: how.twice ? [] : how.o.blanks_in}
+    alloc list := patch.between(a.lines, b.lines, o)
+    alloc twice := how.twice and colours.is_on("diff")
+    if twice { colours.stop("diff") }
+    alloc text := patch.split(cmd.caught(proc() { patch.put_hunks("", a.lines, b.lines, list, o) }))
+    if twice { colours.again("diff") }
+    for l in text {
+        cmd.text("    ")
+        if twice { put_twice(l[:length(l) - 1]) } else { cmd.put(l) }
+    }
+}
+
+# A line with two signs. The first one is shown turned around; what is only in
+# the old version is dim, what is only in the new one is bright.
+proc put_twice(l) {
+    alloc text := bytes_to_string(l[1:])
+    alloc turned := colours.code("reverse")
+    if l[0] == 64 {
+        cmd.line(turned + colours.of("diff.frag") + "@@" + colours.END + (text == "@" ? "" : " " + colours.END + text[2:] + colours.END))
+        return none
+    }
+    alloc inner := text[:1]
+    alloc part := inner == "@" ? "frag" : (inner == "+" ? "new" : inner == "-" ? "old" : "context")
+    if l[0] == 32 {
+        cmd.line(colours.of("diff." + part) + " " + text + colours.END)
+        return none
+    }
+    if part != "frag" { part += l[0] == 45 ? "dimmed" : "bold" }
+    cmd.line(turned + colours.of(l[0] == 45 ? "diff.old" : "diff.new") + chr(l[0]) + colours.END + colours.of("diff." + part) + text + colours.END)
+}

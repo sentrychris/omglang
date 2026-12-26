@@ -1,0 +1,414 @@
+;;;omg
+
+# tools/git/packs.omg: many objects in one file
+#
+# In a pack objects stand one after the other, each compressed, and many only
+# as what is different from another one (a delta). The index beside it, a file
+# with the names in order, tells where each one begins. See gitformat-pack.
+
+import "../lib/inflate.omg" as inflate
+import "../unix/lib/cmd.omg" as cmd
+import "ids.omg" as ids
+
+alloc KINDS := ["", "commit", "tree", "blob", "tag"]
+alloc NUMBERS := {"commit": 1, "tree": 2, "blob": 3, "tag": 4}
+alloc BY_PLACE := 6                # a delta to an object before it in the same pack
+alloc BY_NAME := 7                 # a delta to an object with a name
+
+alloc STEP := 262_144              # a file is read in pieces of twice that
+alloc PIECES := 48                 # and so many of them are kept
+alloc KEEP := 50_000_000           # so many bytes of objects are kept, twice
+
+proc four(b, p) { return b[p] << 24 | b[p + 1] << 16 | b[p + 2] << 8 | b[p + 3] }
+
+proc eight(b, p) { return four(b, p) << 32 | four(b, p + 4) }
+
+proc put_four(out, v) {
+    append(out, v >> 24 & 255)
+    append(out, v >> 16 & 255)
+    append(out, v >> 8 & 255)
+    append(out, v & 255)
+}
+
+proc whole(path) {
+    alloc h := file_open(path, "rb")
+    try { return file_read(h) } finally { file_close(h) }
+}
+
+# Pieces of bytes as one, `size` bytes long.
+proc joined(list, size) {
+    alloc out := bytes_repeat(0, size)
+    alloc at := 0
+    for b in list {
+        bytes_copy(b, 0, out, at, length(b))
+        at += length(b)
+    }
+    return out
+}
+
+# What stands before an object in a pack: its kind, and how long it is.
+proc head(kind, size) {
+    alloc out := to_bytes([])
+    alloc c := kind << 4 | size & 15
+    size >>= 4
+    loop size > 0 {
+        append(out, c | 128)
+        c := size & 127
+        size >>= 7
+    }
+    append(out, c)
+    return out
+}
+
+# === deltas =================================================================
+
+# A number in pieces of 7 bits, the lowest first. [value, next place]
+proc number(b, p) {
+    alloc v := 0
+    alloc shift := 0
+    loop true {
+        alloc c := b[p]
+        p += 1
+        v |= (c & 127) << shift
+        shift += 7
+        if c < 128 { return [v, p] }
+    }
+}
+
+# What the delta makes out of `base`.
+proc applied(base, d) {
+    alloc [from, p] := number(d, 0)
+    if from != length(base) { raise("a delta that belongs to something else") }
+    alloc [size, q] := number(d, p)
+    alloc out := bytes_repeat(0, size)
+    alloc n := length(d)
+    alloc at := 0
+    loop q < n {
+        alloc c := d[q]
+        q += 1
+        if c >= 128 {
+            alloc start := 0
+            alloc count := 0
+            if (c & 1) != 0 {
+                start := d[q]
+                q += 1
+            }
+            if (c & 2) != 0 {
+                start |= d[q] << 8
+                q += 1
+            }
+            if (c & 4) != 0 {
+                start |= d[q] << 16
+                q += 1
+            }
+            if (c & 8) != 0 {
+                start |= d[q] << 24
+                q += 1
+            }
+            if (c & 16) != 0 {
+                count := d[q]
+                q += 1
+            }
+            if (c & 32) != 0 {
+                count |= d[q] << 8
+                q += 1
+            }
+            if (c & 64) != 0 {
+                count |= d[q] << 16
+                q += 1
+            }
+            if count == 0 { count := 65536 }
+            if start + count > from or at + count > size { raise("a broken delta") }
+            bytes_copy(base, start, out, at, count)
+            at += count
+        } else {
+            if c == 0 or q + c > n or at + c > size { raise("a broken delta") }
+            bytes_copy(d, q, out, at, c)
+            q += c
+            at += c
+        }
+    }
+    if at != size { raise("a broken delta") }
+    return out
+}
+
+# === reading a pack =========================================================
+
+class Pack {
+    # `path` is that of the pack, without its ending.
+    proc init(path) {
+        self.path := path
+        self.index := none             # the bytes of the index, once somebody asks
+        self.count := 0
+        self.names := 0                # where the names begin in it, the sums and the places
+        self.sums := 0
+        self.places := 0
+        self.far := 0                  # the places of a file of more than 2 GB
+        self.wide := 20                # from one name to the next
+        self.h := none
+        self.size := 0
+        self.pieces := {}
+        self.young := {}               # objects that were read not long ago
+        self.old := {}
+        self.kept := 0
+        self.order := none             # [place, which one in the index]
+    }
+
+    proc open_index() {
+        if self.index == none { self.use_index(whole(self.path + ".idx")) }
+    }
+
+    proc use_index(b) {
+        self.index := b
+        if length(b) < 1072 { raise(f"{self.path}.idx is too short") }
+        if four(b, 0) == 0xFF744F63 {
+            if four(b, 4) != 2 { raise(f"{self.path}.idx has version {four(b, 4)}, which nobody here knows") }
+            self.count := four(b, 8 + 255 * 4)
+            self.names := 8 + 1024
+            self.sums := self.names + 20 * self.count
+            self.places := self.sums + 4 * self.count
+            self.far := self.places + 4 * self.count
+        } else {
+            self.count := four(b, 255 * 4)
+            self.names := 1024 + 4
+            self.wide := 24
+        }
+    }
+
+    # Where the names that begin with the byte `c` are.
+    proc from(c) {
+        if c == 0 { return 0 }
+        return four(self.index, (self.wide == 20 ? 8 : 0) + (c - 1) * 4)
+    }
+
+    # Which one in the index has that name (its 20 bytes): -1 for none.
+    proc find(raw) {
+        self.open_index()
+        alloc b := self.index
+        alloc lo := self.from(raw[0])
+        alloc hi := self.from(raw[0] + 1)
+        alloc want := eight(raw, 0)
+        loop lo < hi {
+            alloc mid := (lo + hi) // 2
+            alloc p := self.names + mid * self.wide
+            alloc c := eight(b, p) - want
+            if c == 0 {
+                alloc i := 8
+                loop i < 20 and b[p + i] == raw[i] { i += 1 }
+                if i == 20 { return mid }
+                c := b[p + i] - raw[i]
+            } elif (eight(b, p) < 0) != (want < 0) {
+                c := want < 0 ? -1 : 1         # the largest bit is no sign here
+            }
+            if c < 0 { lo := mid + 1 } else { hi := mid }
+        }
+        return -1
+    }
+
+    proc name(i) { return ids.at(self.index, self.names + i * self.wide) }
+
+    proc place(i) {
+        if self.wide == 24 { return four(self.index, self.names - 4 + i * 24) }
+        alloc v := four(self.index, self.places + 4 * i)
+        return v < 0x80000000 ? v : eight(self.index, self.far + 8 * (v - 0x80000000))
+    }
+
+    # [bytes, where `at` is in them]. After it there are STEP more, or the
+    # rest of the file.
+    proc view(at) {
+        if self.h == none {
+            self.h := file_open(self.path + ".pack", "rb")
+            self.size := file_size(self.path + ".pack")
+        }
+        alloc i := at // STEP
+        alloc key := f"{i}"
+        if not has_key(self.pieces, key) {
+            if length(self.pieces) >= PIECES { self.pieces := {} }
+            file_seek(self.h, i * STEP)
+            self.pieces[key] := file_read(self.h, 2 * STEP)
+        }
+        return [self.pieces[key], at - i * STEP]
+    }
+
+    # What is compressed at that place, and `size` bytes long.
+    proc unpacked(at, size) {
+        alloc [b, p] := self.view(at)
+        # as a rule it is not much longer than before
+        alloc r := false
+        if size < STEP - 4096 or length(b) < 2 * STEP { r := inflate.inflate(b, p + 2, size) }
+        if r == false {
+            file_seek(self.h, at)
+            r := inflate.inflate(file_read(self.h, size + size // 100 + 4096), 2, size)
+        }
+        if r == false {
+            file_seek(self.h, at)
+            r := inflate.inflate(file_read(self.h), 2, size)
+        }
+        if r == false or length(r[0]) != size { raise(f"{self.path}.pack is broken at {at}") }
+        return r[0]
+    }
+
+    # What stands there: {kind, size, at, base, name}. `at` is where the
+    # compressed bytes begin.
+    proc head(at) {
+        alloc [b, p] := self.view(at)
+        alloc start := p
+        alloc c := b[p]
+        p += 1
+        alloc kind := c >> 4 & 7
+        alloc size := c & 15
+        alloc shift := 4
+        loop c >= 128 {
+            c := b[p]
+            p += 1
+            size |= (c & 127) << shift
+            shift += 7
+        }
+        alloc base := 0
+        alloc name := none
+        if kind == BY_PLACE {
+            c := b[p]
+            p += 1
+            base := c & 127
+            loop c >= 128 {
+                c := b[p]
+                p += 1
+                base := base + 1 << 7 | c & 127
+            }
+            base := at - base
+            if base <= 0 or base >= at { raise(f"{self.path}.pack is broken at {at}") }
+        } elif kind == BY_NAME {
+            name := ids.at(b, p)
+            p += 20
+        }
+        return {kind: kind, size: size, at: at + p - start, base: base, name: name}
+    }
+
+    proc remember(at, r) {
+        if length(r[1]) > KEEP // 4 { return none }
+        self.young[f"{at}"] := r
+        self.kept += length(r[1]) + 200
+        if self.kept > KEEP {
+            self.old := self.young
+            self.young := {}
+            self.kept := 0
+        }
+    }
+
+    proc known(at) {
+        alloc key := f"{at}"
+        if has_key(self.young, key) { return self.young[key] }
+        if not has_key(self.old, key) { return none }
+        alloc r := self.old[key]
+        self.remember(at, r)
+        return r
+    }
+
+    # [kind, content] of the object at that place. `other(name)` finds those
+    # that a delta wants from outside.
+    proc read(at, other) {
+        alloc deltas := []
+        alloc r := none
+        loop true {
+            r := self.known(at)
+            if r != none { break }
+            alloc h := self.head(at)
+            if h.kind == BY_PLACE {
+                append(deltas, [at, h])
+                at := h.base
+            } elif h.kind == BY_NAME {
+                append(deltas, [at, h])
+                alloc i := self.find(ids.raw(h.name))
+                if i < 0 {
+                    r := other(h.name)
+                    if r == none { raise(f"{h.name} is not there, but {self.path}.pack needs it") }
+                    break
+                }
+                at := self.place(i)
+            } else {
+                if h.kind < 1 or h.kind > 4 { raise(f"{self.path}.pack is broken at {at}") }
+                r := [KINDS[h.kind], self.unpacked(h.at, h.size)]
+                self.remember(at, r)
+                break
+            }
+        }
+        loop length(deltas) > 0 {
+            alloc [place, h] := list_pop(deltas)
+            r := [r[0], applied(r[1], self.unpacked(h.at, h.size))]
+            self.remember(place, r)
+        }
+        return r
+    }
+
+    # Where each object begins, in the order of the file, and which one in the
+    # index it is.
+    proc in_order() {
+        if self.order == none {
+            self.open_index()
+            alloc all := [[self.place(i), i] for i in 0..self.count]
+            self.order := cmd.sorted(all, proc(a, b) { return a[0] < b[0] })
+        }
+        return self.order
+    }
+
+    # [which one in the index begins there, where it ends]
+    proc at_place(at) {
+        alloc list := self.in_order()
+        alloc lo := 0
+        alloc hi := length(list)
+        loop lo + 1 < hi {
+            alloc mid := (lo + hi) // 2
+            if list[mid][0] <= at { lo := mid } else { hi := mid }
+        }
+        if length(list) == 0 { raise(f"{self.path}.pack is broken at {at}") }
+        if list[lo][0] != at { raise(f"{self.path}.pack is broken at {at}") }
+        self.view(at)
+        return [list[lo][1], lo + 1 < length(list) ? list[lo + 1][0] : self.size - 20]
+    }
+
+    # The bytes of the file as they are.
+    proc bytes_of(from, to) {
+        self.view(from)
+        file_seek(self.h, from)
+        alloc b := file_read(self.h, to - from)
+        if length(b) != to - from { raise(f"{self.path}.pack is too short") }
+        return b
+    }
+
+    # [kind, size] without unpacking all of it.
+    proc about(at, other) {
+        alloc size := -1
+        loop true {
+            alloc h := self.head(at)
+            if h.kind <= 4 { return [KINDS[h.kind], size < 0 ? h.size : size] }
+            if size < 0 {
+                # the size of the result is the second number of a delta
+                alloc d := self.unpacked(h.at, h.size)
+                size := number(d, number(d, 0)[1])[0]
+            }
+            if h.kind == BY_PLACE { at := h.base } else {
+                alloc i := self.find(ids.raw(h.name))
+                if i < 0 { return [other(h.name)[0], size] }
+                at := self.place(i)
+            }
+        }
+    }
+
+    # The name of the object on which the one at `at` is built, or none.
+    proc base_of(at) {
+        alloc h := self.head(at)
+        if h.kind <= 4 { return none }
+        if h.kind != BY_PLACE { return h.name }
+        for i in 0..self.count { if self.place(i) == h.base { return self.name(i) } }
+        return none
+    }
+
+    proc close() {
+        if self.h != none { file_close(self.h) }
+        self.h := none
+        self.pieces := {}
+        self.young := {}
+        self.old := {}
+        self.kept := 0
+    }
+}

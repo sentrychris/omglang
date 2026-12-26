@@ -1,0 +1,377 @@
+;;;omg
+
+# tools/git/trailers.omg: lines such as "Signed-off-by: Ada <ada@example.org>"
+# at the end of a message
+#
+# They are the last paragraph, but not the first. It counts when all its lines
+# are of this kind, or when one is known (from the settings, or made by git
+# itself) and at least a quarter are. A line that begins with a blank goes on
+# with the one before it.
+
+import "std/process" as process
+import "../unix/lib/cmd.omg" as cmd
+import "config.omg" as config
+import "message.omg" as message
+import "say.omg" as say
+import "store.omg" as store
+
+alloc PLACES := {after: "after", before: "before", end: "end", start: "start"}
+alloc EXISTS := {addifdifferentneighbor: "neighbor", addifdifferent: "different", add: "add", replace: "replace", donothing: "nothing"}
+alloc MISSING := {add: "add", donothing: "nothing"}
+alloc CHOICES := {where: PLACES, ifexists: EXISTS, ifmissing: MISSING}
+
+alloc st := {rules: none, usual: none}
+
+proc signs() { return config.get("trailer.separators", ":") }
+
+proc fresh(name) { return {name: name, key: none, command: none, cmd: none, where: "end", ifexists: "neighbor", ifmissing: "add"} }
+
+# What the settings say: a rule for each name, in the order they come in.
+proc rules() {
+    if st.rules != none { return st.rules }
+    alloc usual := fresh(none)
+    for what, words in CHOICES { take(usual, what, "trailer." + what, words) }
+    alloc found := {}
+    for key in dict_keys(config.by_name()) {
+        if key[:8] != "trailer." { continue }
+        alloc end := length(key) - 1
+        loop key[end] != "." { end -= 1 }
+        if end < 8 { continue }
+        alloc name := key[8:end]
+        alloc what := key[end + 1:]
+        if not (what in ["key", "command", "cmd", "where", "ifexists", "ifmissing"]) { continue }
+        if not has_key(found, name) { found[name] := {**usual, name: name} }
+        if has_key(CHOICES, what) { take(found[name], what, key, CHOICES[what]) } else { found[name][what] := config.get(key, "") }
+    }
+    st.usual := usual
+    st.rules := [rule for _, rule in found]
+    return st.rules
+}
+
+proc take(rule, what, key, words) {
+    if not config.has(key) { return none }
+    alloc word := config.get(key, "")
+    if has_key(words, config.small(word)) { rule[what] := words[config.small(word)] } else { say.warning(f"unknown value '{word}' for key '{key}'") }
+}
+
+# What a word means for `what`, or none.
+proc choice(what, word) {
+    word := config.small(word)
+    return has_key(CHOICES[what], word) ? CHOICES[what][word] : none
+}
+
+proc usual() {
+    rules()
+    return st.usual
+}
+
+# The rule for a name, of which the beginning is enough; or none.
+proc rule_of(token) {
+    alloc n := length(token)
+    alloc small := config.small(token)
+    for r in rules() { if config.small(r.name[:n]) == small or r.key != none and config.small(r.key[:n]) == small { return r } }
+    return none
+}
+
+# Where the name ends in "name: value", or -1. Names have letters, digits and
+# "-"; blanks may follow them.
+proc sign_in(line, signs) {
+    alloc blank := false
+    for i, c in line {
+        if str_find(signs, c) >= 0 { return i }
+        if c == " " or c == "\t" {
+            if i == 0 { return -1 }
+            blank := true
+            continue
+        }
+        if blank or not (config.is_letter(c) or config.is_digit(c) or c == "-") { return -1 }
+    }
+    return -1
+}
+
+proc is_blank(line) {
+    for c in line { if not (c == " " or c == "\t" or c == "\r" or c == "\n") { return false } }
+    return true
+}
+
+proc trimmed(text) {
+    alloc from := 0
+    alloc end := length(text)
+    loop from < end and is_blank(text[from]) { from += 1 }
+    loop end > from and is_blank(text[end - 1]) { end -= 1 }
+    return text[from:end]
+}
+
+proc is_made_here(line) { return line[:15] == "Signed-off-by: " or line[:27] == "(cherry picked from commit " }
+
+# The lines of a text with their ends.
+proc lines_with_ends(text) {
+    alloc out := []
+    alloc from := 0
+    loop from < length(text) {
+        alloc end := str_find(text, "\n", from)
+        end := end < 0 ? length(text) : end + 1
+        append(out, text[from:end])
+        from := end
+    }
+    return out
+}
+
+# How many of these lines come before what does not belong to the message:
+# remarks, empty lines and the old list of conflicts at the end, and a patch
+# after "---" if there can be one.
+proc real_ones(lines, divider) {
+    alloc mark := message.sign()
+    alloc last := length(lines)
+    for i, line in lines {
+        if divider and line[:3] == "---" and is_blank(line[3:4]) or line == f"{mark} {message.CUT}\n" {
+            last := i
+            break
+        }
+    }
+    alloc out := none
+    alloc conflicts := false
+    for i, line in lines[:last] {
+        if line[:length(mark)] == mark or line == "\n" { } elif line == "Conflicts:\n" { conflicts := true } elif conflicts and line[0] == "\t" { } else {
+            out := none
+            continue
+        }
+        if out == none and i > 0 { out := i }
+    }
+    return out ?? last
+}
+
+# {before, list, after}: the text before them, each as {token, value, rule,
+# text} (without a token for a line of another kind), and what follows.
+proc read(text, divider) {
+    alloc lines := lines_with_ends(text)
+    alloc end := real_ones(lines, divider)
+    alloc mark := message.sign()
+    alloc title := 0
+    loop title < end and (lines[title][:length(mark)] == mark or not is_blank(lines[title])) { title += 1 }
+    alloc from := end
+    loop from > title and is_blank(lines[from - 1]) { from -= 1 }
+    loop from > title and not is_blank(lines[from - 1]) { from -= 1 }
+
+    alloc list := []
+    alloc yes := 0
+    alloc no := 0
+    alloc known := false
+    alloc goes_on := false             # whether a line with a blank belongs to the last one
+    for line in lines[from:end] {
+        if line[:length(mark)] == mark {
+            goes_on := false
+            continue
+        }
+        alloc bare := line[length(line) - 1] == "\n" ? line[:length(line) - 1] : line
+        if is_blank(line[0]) {
+            if length(list) > 0 and list[length(list) - 1].token != none { list[length(list) - 1].text += "\n" + bare } else { append(list, {token: none, text: bare}) }
+            if not goes_on { no += 1 }
+            continue
+        }
+        alloc at := sign_in(line, signs())
+        goes_on := true
+        if is_made_here(line) {
+            known := true
+            yes += 1
+        } elif at > 0 {
+            yes += 1
+            if not known and rule_of(message.right(line[:at])) != none { known := true }
+        } else {
+            no += 1
+            goes_on := false
+        }
+        append(list, at > 0 ? {token: message.right(line[:at]), text: bare} : {token: none, text: bare})
+    }
+    if from == title or not (yes > 0 and no == 0 or known and yes * 3 >= no) {
+        alloc here := real_ones(lines, divider)
+        return {before: list_join(lines[:here], ""), list: [], after: list_join(lines[here:], "")}
+    }
+    for x in list {
+        if x.token == none { continue }
+        x.value := trimmed(x.text[sign_in(x.text, signs()) + 1:])
+        x.rule := rule_of(x.token)
+        if x.rule != none and x.rule.key != none { x.token := x.rule.key }
+    }
+    return {before: list_join(lines[:from], ""), list: list, after: list_join(lines[end:], "")}
+}
+
+# "name: value", where the name may bring its own sign.
+proc line_of(token, value) {
+    alloc name := message.right(token)
+    if name != "" and str_find(signs(), name[length(name) - 1]) >= 0 { return token + value }
+    return f"{token}{signs()[0]} {value}"
+}
+
+proc unfolded(value) {
+    alloc out := ""
+    alloc skip := false
+    for c in value {
+        if c == "\n" {
+            out += " "
+            skip := true
+        } elif not skip or c != " " and c != "\t" {
+            out += c
+            skip := false
+        }
+    }
+    return out
+}
+
+# --- adding some ----------------------------------------------------------------------------------------
+
+proc bare_name(token) {
+    alloc end := length(token)
+    loop end > 0 and not (config.is_letter(token[end - 1]) or config.is_digit(token[end - 1])) { end -= 1 }
+    return config.small(token[:end])
+}
+
+# The same name; the beginning of the longer one is enough.
+proc same_name(a, b) {
+    a := bare_name(a)
+    b := bare_name(b)
+    alloc n := length(a) < length(b) ? length(a) : length(b)
+    return n > 0 and a[:n] == b[:n]
+}
+
+proc is_same(x, token, value) { return x.token != none and same_name(x.token, token) and config.small(x.value) == config.small(value) }
+
+# One that is to be added, from "name: value" or "name=value", or none.
+# `choice` overrides the rule: {where, ifexists, ifmissing}.
+proc wanted(text, choice) {
+    alloc at := sign_in(text, "=" + signs())
+    if at == 0 {
+        say.error(f"empty trailer token in trailer '{text}'")
+        return none
+    }
+    alloc token := trimmed(at < 0 ? text : text[:at])
+    alloc rule := rule_of(token)
+    return {token: rule == none ? token : rule.key ?? token, value: at < 0 ? "" : trimmed(text[at + 1:]), rule: {**(rule ?? usual()), **choice}}
+}
+
+# The value may come from a program, which gets what was said, or what stands
+# there already.
+proc value_of(x, old) {
+    alloc rule := x.rule
+    if rule.command == none and rule.cmd == none { return x.value }
+    alloc word := x.value != "" ? x.value : old == none ? "" : old.value
+    alloc line := rule.cmd
+    alloc words := ["/bin/sh", "-c"]
+    if line != none { words := [*words, line + " \"$@\"", line, word] } else {
+        line := rule.command
+        alloc at := str_find(line, "$ARG")
+        append(words, at < 0 ? line : line[:at] + word + line[at + 4:])
+    }
+    cmd.flush()
+    alloc r := process.run(words, {stdin: "</dev/null", bytes: true, stderr: ">>/dev/fd/2"})
+    if r.code != 0 {
+        say.error(f"running trailer command '{line}' failed")
+        return ""
+    }
+    return trimmed(bytes_to_string(r.stdout))
+}
+
+# Puts these (from wanted) where their rules want them.
+proc add(list, more) {
+    for x in more {
+        alloc where := x.rule.where
+        alloc late := where == "end" or where == "after"
+        alloc hit := -1
+        for i, y in list { if y.token != none and (late or hit < 0) and same_name(y.token, x.token) { hit := i } }
+        alloc what := hit < 0 ? x.rule.ifmissing : x.rule.ifexists
+        if what == "nothing" { continue }
+        x.value := value_of(x, hit < 0 ? none : list[hit])
+        # beside which one
+        alloc at := hit >= 0 and (where == "after" or where == "before") ? hit : late ? length(list) - 1 : 0
+        if what == "neighbor" and is_same(list[at], x.token, x.value) { continue }
+        if what == "different" {
+            alloc there := false
+            for y in list { if is_same(y, x.token, x.value) { there := true } }
+            if there { continue }
+        }
+        alloc place := length(list) == 0 ? 0 : late ? at + 1 : at
+        alloc rest := list[place:]
+        list := [*list[:place], x, *rest]
+        if what == "replace" { list_pop(list, hit < place ? hit : hit + 1) }
+    }
+    return list
+}
+
+# Those that the settings always want: the ones that a program makes.
+proc from_programs() { return [{token: r.key ?? r.name, value: "", rule: r} for r in rules() if r.command != none or r.cmd != none] }
+
+# The text with this line at the end, unless it is the last one already.
+proc with_line(text, line) {
+    text := message.cleaned(text, "whitespace")
+    if text == "" { return "\n" + line + "\n" }
+    if text[-1 - length(line):] == line + "\n" and text[length(text) - length(line) - 2:length(text) - length(line) - 1] == "\n" { return text }
+    return text + (length(read(text, false).list) > 0 ? "" : "\n") + line + "\n"
+}
+
+# The text with these ("name: value") added.
+proc with(text, words) {
+    alloc t := read(text, false)
+    alloc more := from_programs()
+    for w in words {
+        alloc x := wanted(w, {})
+        if x != none { append(more, x) }
+    }
+    return put(t, add(t.list, more), {})
+}
+
+# The whole text again. `how`: {only, trim, unfold}
+proc put(t, list, how) {
+    alloc only := has_key(how, "only") and how.only
+    alloc out := []
+    if not only {
+        append(out, t.before)
+        alloc n := length(t.before)
+        alloc from := n - 1
+        loop from > 0 and t.before[from - 1] != "\n" { from -= 1 }
+        if n == 0 or not is_blank(t.before[from:]) { append(out, "\n") }
+    }
+    for x in list {
+        if x.token == none {
+            if not only { append(out, x.text + "\n") }
+        } elif message.right(x.token) == "" { continue } elif x.value != "" or not (has_key(how, "trim") and how.trim) {
+            append(out, line_of(x.token, has_key(how, "unfold") and how.unfold ? unfolded(x.value) : x.value) + "\n")
+        }
+    }
+    if not only { append(out, t.after) }
+    return list_join(out, "")
+}
+
+# --- showing them -----------------------------------------------------------------------------------------
+
+# %(trailers:...) for the bytes of a message. `own` turns %n and the like in signs into
+# what they stand for. A word that is not known is returned as [word].
+proc shown(b, options, own) {
+    alloc keys := []
+    alloc o := {only: none, unfold: false, keyonly: false, valueonly: false}
+    alloc between := none
+    alloc sign := none
+    for word in options == "" ? [] : store.split(options, ",") {
+        alloc at := str_find(word, "=")
+        alloc name := at < 0 ? word : word[:at]
+        alloc value := at < 0 ? none : word[at + 1:]
+        if name == "key" and value != none { append(keys, config.small(value[length(value) - 1:] == ":" ? value[:length(value) - 1] : value)) } elif name == "separator" and value != none { between := own(value) } elif name == "key_value_separator" and value != none { sign := own(value) } elif has_key(o, name) and (value == none or config.truth(value) != none) { o[name] := value == none or config.truth(value) } else { return [word] }
+    }
+    alloc t := read(bytes_to_string(b), false)
+    if options == "" { return list_join([x.text + "\n" for x in t.list], "") }
+    alloc out := []
+    for x in t.list {
+        if x.token == none {
+            if o.only != true and (length(keys) == 0 or o.only == false) { append(out, x.text) }
+            continue
+        }
+        if length(keys) > 0 and not has(keys, config.small(x.token)) { continue }
+        alloc value := o.unfold ? unfolded(x.value) : x.value
+        if o.keyonly and o.valueonly { append(out, "") } elif o.keyonly { append(out, x.token) } elif o.valueonly { append(out, value) } elif sign != none { append(out, x.token + sign + value) } else { append(out, line_of(x.token, value)) }
+    }
+    return between == none ? list_join([x + "\n" for x in out], "") : list_join(out, between)
+}
+
+proc has(list, x) {
+    for y in list { if x == y { return true } }
+    return false
+}

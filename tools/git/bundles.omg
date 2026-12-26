@@ -1,0 +1,109 @@
+;;;omg
+
+# tools/git/bundles.omg: a piece of history in one file
+#
+# A bundle carries what a fetch would have brought (gitformat-bundle): a first line
+# "# v2 git bundle", then "-<id> words" for each commit that has to be there already,
+# "<id> <name>" for each name, an empty line and a pack.
+
+import "../unix/lib/cmd.omg" as cmd
+import "ids.omg" as ids
+import "refs.omg" as refs
+import "say.omg" as say
+import "store.omg" as store
+import "talking.omg" as talking
+import "unpacking.omg" as unpacking
+
+# Whether a file is one, by its first line.
+proc is_one(path) {
+    alloc b := to_bytes([])
+    try {
+        alloc h := file_open(path, "rb")
+        try { b := file_read(h, 16) } finally { file_close(h) }
+    } except e { return false }
+    return length(b) == 16 and bytes_to_string(b[:15]) in ["# v2 git bundle", "# v3 git bundle"] and b[15] == 10
+}
+
+# It is used like a connection (fetching.Session).
+class Bundle {
+    # `path` "-" is the standard input; `name` is what the user calls it.
+    proc init(path, name) {
+        self.path := path
+        self.version := 2
+        self.unborn := none
+        self.needs := []               # [id, words]
+        self.names := {}               # as in a Session
+        self.can := {}
+        alloc h := none
+        try { h := file_open(path == "-" ? "/dev/fd/0" : path, "rb") } except e { say.die(f"could not open '{name}': {cmd.why(e)}") }
+        self.h := h
+        self.line := talking.Line(proc() { return tcp_read(h, 262_144) }, none, proc() {
+            file_close(h)
+            return 0
+        })
+        alloc first := self.text()
+        if first != "# v2 git bundle" and first != "# v3 git bundle" { say.die(f"'{name}' does not look like a v2 or v3 bundle file") }
+        loop true {
+            alloc t := self.text()
+            if t == none { say.die(f"unrecognized header: the file ends too early") }
+            if t == "" { break }
+            if t[0] == "@" and first[3] == "3" {
+                alloc eq := str_find(t, "=")
+                alloc key := eq < 0 ? t[1:] : t[1:eq]
+                if key == "object-format" and t[eq + 1:] == "sha1" { continue }
+                say.die(key == "object-format" ? "the bundle names its objects with SHA-256, which this git does not know" : f"unknown capability '{talking.safe(t[1:])}'")
+            }
+            alloc need := t[0] == "-"
+            if need { t := t[1:] }
+            if length(t) < 40 or not ids.is_id(t[:40]) or length(t) > 40 and t[40] != " " or not need and length(t) < 42 { say.die(f"unrecognized header: {need ? "-" : ""}{talking.safe(t)} ({length(t) + 1})") }
+            if need { append(self.needs, [t[:40], t[41:]]) } elif t[41:] == "HEAD" or refs.is_valid(t[41:]) { self.names[t[41:]] := {id: t[:40], peeled: none, to: none} } else { say.warning(f"ignoring a name that is not allowed: {talking.safe(t[41:])}") }
+        }
+    }
+
+    proc text() {
+        alloc out := to_bytes([])
+        loop length(out) < 65536 {
+            alloc b := self.line.take(1)
+            if length(b) == 0 { return none }
+            if b[0] == 10 { return bytes_to_string(out) }
+            append(out, b[0])
+        }
+        say.die("unrecognized header: a line without an end")
+    }
+
+    proc list(starts) { return self.names }
+    proc close() { return self.line.close() }
+
+    # What has to be there and is not: [id, words].
+    proc missing() {
+        alloc out := []
+        for n in self.needs { if not store.is_kept(n[0]) { append(out, n) } }
+        return out
+    }
+
+    proc check() {
+        alloc gone := self.missing()
+        if length(gone) == 0 { return true }
+        say.error("Repository lacks these prerequisite commits:")
+        for n in gone { say.error(f"{n[0]} {talking.safe(n[1])}") }
+        return false
+    }
+
+    # As Session.get: all of it, whatever is wanted.
+    proc get(wants, o) {
+        if not self.check() { say.leave(128) }
+        try { self.unpack(o.tell) } except e { say.die(cmd.why(e)) }
+        return {ends: [], inner: [], refused: []}
+    }
+
+    proc unpack(tell) {
+        alloc line := self.line
+        alloc how := unpacking.usual()
+        how.more := proc() { return line.rest() }
+        how.dir := store.st.dirs[0] + "/pack"
+        how.outside := true
+        how.links := true
+        how.tell := tell
+        return unpacking.take(how)
+    }
+}
