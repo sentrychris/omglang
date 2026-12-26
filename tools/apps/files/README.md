@@ -110,7 +110,7 @@ them.
 2. The one that the system prefers (`mimeapps.list` in `/etc/xdg` and
    beside the programs' entries).
 3. A program of ours that lies in the same folder as this one, or in
-   `PATH`: `omg-edit`, `omg-pictures`, `omg-play`, `omg-browser`.
+   `PATH`: `omg-edit`, `omg-pictures`, `omg-films`, `omg-browser`.
 4. One whose entry in `/usr/share/applications` says that it can.
 5. What the system does with it: `xdg-open`, or the Explorer on Windows.
 
