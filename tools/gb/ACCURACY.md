@@ -116,6 +116,11 @@ Delay" above. In the others the game was at another moment or had drawn other
 random numbers, and we saw nothing drawn wrongly. That is what looking can tell,
 not a proof.
 
+Long plays: 111 Game Boy games ran for 70,000 pictures (20 minutes) and 35 GBA
+games for 18,000 (5 minutes) without stopping, which is past the moment when a
+count of clocks no longer fits into 32 bits. Seven of the Game Boy games were
+compared with SameBoy at the picture 62,000 and showed the same.
+
 The sound of 117 Game Boy games was compared with SameBoy's as well: 109 are
 close.
 
