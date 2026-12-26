@@ -20,7 +20,8 @@ only when the maintainer has said so for this version.
 | `omg-VERSION-macos-arm64.tar.gz` | macOS on Apple's processors: the same |
 | `omg-VERSION-windows-x64.zip` | Windows x86-64: the same with `bin/omg.exe` |
 | `omg-VERSION-c.tar.gz` | everything else: the same with `omg.c`, one file to compile |
-| `omg-os-VERSION.zip` | OMG OS: `omgos.img`, `omgos.vhd` and the scripts that start them |
+| `omg-os-VERSION.zip` | OMG OS with its desktop and programs: `omgos.vhd` and the scripts that start it in QEMU and VirtualBox. 180 MB, and 640 unpacked |
+| `omg-os-kernel-VERSION.zip` | The same with the kernel and its console alone |
 | `omg-language-support-N.vsix` | the VS Code extension |
 | `SHA256SUMS` | checksums of the files above |
 | `notes.md` | the text of the release. Not uploaded as a file |
@@ -31,7 +32,8 @@ its own pace.
 
 The script builds a clean export of the last commit in a fixed folder,
 so the same commit gives the same bytes on any Linux x86-64 machine with
-the same `tar`, `gzip` and `zip`. The extension is the exception.
+the same `tar`, `gzip` and `zip`. Two things are exceptions: the extension, and the
+number that the file system of OMG OS takes by chance.
 
 ## Steps
 

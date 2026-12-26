@@ -184,7 +184,7 @@ try {
 
     Invoke-VBox -VBoxExe $vbox -VBoxArgs @(
         "modifyvm", $VmName,
-        "--memory", "128",
+        "--memory", "512",
         "--vram", "16",
         "--graphicscontroller", "vboxvga",
         "--ioapic", "on",

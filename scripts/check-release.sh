@@ -130,32 +130,49 @@ if ls "$DIST"/omg-language-support-*.vsix >/dev/null 2>&1; then
     same "its version is the one in its name" "$wanted" "$got"
 fi
 
-echo "== OMG OS"
-out=$(unpack_zip "$DIST"/omg-os-*.zip 2>&1) || bad "it can be unpacked" "$out"
-image=$(ls "$WORK"/omg-os-*/omgos.img)
-same "the image has a boot sector" "55aa" "$(od -An -tx1 -j510 -N2 "$image" | tr -d ' \n')"
-qemu="${QEMU:-qemu-system-x86_64}"
-if command -v "$qemu" >/dev/null 2>&1; then
+# boots NAME MEMORY LINE WHAT: the image in this archive starts, passes its
+# self-test, and says LINE.
+boots() {
+    local out image machine
+    out=$(unpack_zip "$DIST/$1.zip" 2>&1) || bad "it can be unpacked" "$out"
+    image="$WORK/$1/omgos.vhd"
+    same "the image has a boot sector" "55aa" "$(od -An -tx1 -j510 -N2 "$image" | tr -d ' \n')"
+    if ! command -v "$qemu" >/dev/null 2>&1; then
+        if [ -n "${OMG_OS_REQUIRE_QEMU:-}" ]; then
+            bad "it boots" "there is no $qemu here"
+        else
+            echo "  (not booted: no $qemu here)"
+        fi
+        return
+    fi
     : > boot.log
-    "$qemu" -m 128M -display none -vga std -drive "format=raw,file=$image" -serial file:boot.log -monitor none &
+    "$qemu" -m "$2" -display none -vga std -drive "format=raw,file=$image" -serial file:boot.log -monitor none &
     machine=$!
     for _ in $(seq 1 "${OMG_OS_BOOT_TIMEOUT:-60}"); do
-        grep -q '^\[SELFTEST\] RESULT' boot.log && break
+        grep -q '^\[SELFTEST\] RESULT FAIL' boot.log && break
+        grep -q "$3" boot.log && break
         kill -0 "$machine" 2>/dev/null || break
         sleep 1
     done
     kill "$machine" 2>/dev/null
     wait "$machine" 2>/dev/null
-    if grep -q '^\[SELFTEST\] RESULT PASS' boot.log; then
-        ok "it boots, and its self-test passes"
+    if grep -q '^\[SELFTEST\] RESULT PASS' boot.log && grep -q "$3" boot.log; then
+        ok "$4"
     else
-        bad "it boots, and its self-test passes" "$(tail -n 15 boot.log)"
+        bad "$4" "$(tail -n 15 boot.log)"
     fi
-elif [ -n "${OMG_OS_REQUIRE_QEMU:-}" ]; then
-    bad "it boots" "there is no $qemu here"
-else
-    echo "  (not booted: no $qemu here)"
-fi
+}
+
+qemu="${QEMU:-qemu-system-x86_64}"
+version=$(ls "$DIST"/omg-os-kernel-*.zip)
+version=${version##*/omg-os-kernel-}
+version=${version%.zip}
+
+echo "== OMG OS"
+boots "omg-os-$version" 512M '^init: desktop: up after' "it boots, its self-test passes, and the desktop comes up"
+
+echo "== The kernel of OMG OS"
+boots "omg-os-kernel-$version" 128M '^\[SELFTEST\] RESULT PASS' "it boots, and its self-test passes"
 
 echo
 if [ "$FAILED" = 0 ]; then
