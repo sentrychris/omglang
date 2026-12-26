@@ -1,4 +1,4 @@
-<!-- Translated from English page 8f18c236. -->
+<!-- Translated from English page 785e1e64. -->
 
 # Configurações
 
@@ -15,6 +15,10 @@ rede e as pessoas.
 - **Som**: o volume, de tudo e de cada programa que toca algo
 - **Rede**: como o computador está conectado; o endereço vem do roteador, ou você o digita
 - **Pessoas**: seu nome e sua senha, e quem mais usa o computador
+- **Disco criptografado**: as senhas que abrem o disco quando o computador inicia, e uma chave
+  de recuperação. Só onde os arquivos estão criptografados
+- **Atualizações**: uma nova versão do sistema a partir de um arquivo, ou volta à anterior.
+  Veja [Atualizações](updates.md)
 - **Este computador**: o sistema, o processador, a memória
 
 Uma mudança vale na hora. Para a rede e as outras pessoas, a sua senha é pedida.

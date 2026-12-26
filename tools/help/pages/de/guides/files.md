@@ -1,4 +1,4 @@
-<!-- Translated from English page ca6f91c3. -->
+<!-- Translated from English page 204f2ce8. -->
 
 # Dateien und Ordner
 
@@ -23,10 +23,20 @@ steht `~` dafür. Neue Texte, Bilder des Bildschirms und was Sie entpacken, sind
 ## USB-Sticks
 
 Ein USB-Stick ist einen Augenblick nach dem Einstecken da: Dateien zeigt ihn links, und seine
-Dateien sind in `/media`. Bevor Sie ihn herausziehen, warten Sie, bis alles kopiert ist, und
-noch ein paar Sekunden: Dann ist alles auf dem Stick.
+Dateien sind in `/media`. Bevor Sie ihn herausziehen, klicken Sie dort mit der rechten Taste
+auf seinen Namen und wählen „Auswerfen“: Eine Nachricht sagt, wann alles geschrieben ist.
 
-Sticks und Speicherkarten bis 32 GB haben meistens FAT32. Das wird gelesen und geschrieben.
+Sticks und Speicherkarten haben FAT32 oder exFAT, die gelesen und geschrieben werden. Dateien
+von Windows (NTFS) und Linux (ext4, btrfs) lassen sich nur lesen. Wenn ein Stick verschlüsselt
+ist, fragt der Desktop nach seinem Passwort.
+
+[USB-Sticks](../programs/sticks.md) löscht einen Stick und verschlüsselt ihn.
+
+## Sicherungen
+
+Ein Datenträger kann kaputtgehen und ein Computer gestohlen werden.
+[Sicherungen](../programs/backup.md) bewahrt ältere Versionen Ihrer Dateien auf einem Stick
+auf, auch von selbst, immer wenn der Stick eingesteckt wird, und holt einzelne Dateien zurück.
 
 ## Versteckte Dateien
 

@@ -1,4 +1,4 @@
-<!-- Translated from English page ca6f91c3. -->
+<!-- Translated from English page 204f2ce8. -->
 
 # Dosyalar ve klasörler
 
@@ -20,10 +20,21 @@ metinler, ekran resimleri ve açtığınız arşivler de oradadır.
 
 ## USB bellekler
 
-Bir USB bellek takıldıktan bir an sonra görünür: Dosyalar onu solda gösterir, dosyaları `/media` içindedir. Çıkarmadan önce her şey
-kopyalanana dek, sonra da birkaç saniye bekleyin: o zaman hepsi bellektedir.
+Bir USB bellek takıldıktan bir an sonra görünür: Dosyalar onu solda gösterir, dosyaları
+`/media` içindedir. Çıkarmadan önce orada adına sağ düğmeyle tıklayın ve “Çıkar” komutunu
+seçin: bir ileti her şeyin ne zaman yazıldığını söyler.
 
-32 GB’ye kadar bellekler ve bellek kartları çoğunlukla FAT32’dir; bu hem okunur hem yazılır.
+Belleklerde ve bellek kartlarında FAT32 ya da exFAT vardır; bunlar hem okunur hem yazılır.
+Windows (NTFS) ve Linux (ext4, btrfs) dosyaları yalnızca okunabilir. Bellek şifreliyse masaüstü
+parolasını sorar.
+
+[USB bellekler](../programs/sticks.md) programı bir belleği siler ve şifreler.
+
+## Yedekler
+
+Bir disk bozulabilir, bir bilgisayar çalınabilir. [Yedekler](../programs/backup.md) programı
+dosyalarınızın eski sürümlerini bir bellekte saklar, bellek her takıldığında kendiliğinden de,
+ve tek tek dosyaları geri getirir.
 
 ## Gizli dosyalar
 
