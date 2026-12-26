@@ -1,0 +1,172 @@
+;;;omg
+# A computer with Wi-Fi among access points that do not exist, all in one program, with a clock
+# that only goes on when nothing is left to do. So an hour takes a second, and every run is the
+# same but for the keys.
+
+import "../../tools/wifi/lib/frames.omg" as frames
+import "../../tools/wifi/lib/jobs.omg" as jobs
+import "../../tools/wifi/lib/keeper.omg" as keeper
+import "../../tools/wifi/lib/known.omg" as known
+import "../../tools/wifi/lib/station.omg" as station
+import "../fixtures/wifi/ap.omg" as ap
+
+alloc US := to_bytes([2, 0, 0, 0, 0, 9])
+alloc ROUTER := to_bytes([2, 0, 0, 0, 0, 1])
+
+alloc st := {now: 1000, jobs: none, seed: 1}
+
+# For a program that has the ordinary clock and only wants the air.
+proc real_time() {
+    st.jobs := jobs.Jobs()
+    return st.jobs
+}
+
+proc _random(n) {
+    st.seed := (st.seed * 1103515245 + 12345) & 0x7FFFFFFF
+    return (st.seed >> 8) % n
+}
+
+# The air, for the access points and for our radio.
+class Air {
+    proc init(lost) {
+        self.points := []               # [access point, how strong it is here]
+        self.lost := lost               # per cent of the frames
+        self.radio := none
+    }
+    proc at(ms, what) { return st.jobs.at(ms, what) }
+    proc strength(a) {
+        for p in self.points { if p[0] == a { return p[1] } }
+        return -100
+    }
+    # From an access point.
+    proc send(a, f, then) {
+        alloc r := self.radio
+        return st.jobs.at(1, proc() {
+            alloc there := r != none and r.on != none and r.channel == a.channel and self.strength(a) > -95 and _random(100) >= self.lost
+            if there { r.on.heard(f, a.channel, self.strength(a)) }
+            return then == none ? none : then(there and f[4:10] == US)
+        })
+    }
+    # From us.
+    proc sent(f, then) {
+        alloc channel := self.radio.channel
+        return st.jobs.at(1, proc() {
+            alloc there := false
+            for p in self.points {
+                alloc a := p[0]
+                if a.channel != channel or not a.on or p[1] <= -95 or _random(100) < self.lost { continue }
+                if f[4:10] == a.address and not a.o.silent { there := true }
+                a.heard(f)
+            }
+            return then == none ? none : then(there)
+        })
+    }
+}
+
+class Radio {
+    proc init(air) {
+        self.air := air
+        self.address := US
+        self.channels := [i for i in 1..14]
+        self.channel := 1
+        self.on := none
+        air.radio := self
+        self.sent := 0
+    }
+    proc tune(channel, then) {
+        return st.jobs.at(2, proc() {
+            self.channel := channel
+            return then()
+        })
+    }
+    proc network(net) { return none }
+    proc send(f, rate, then) {
+        self.sent += 1
+        return self.air.sent(f, then)
+    }
+    proc full() { return false }
+}
+
+# A world: its own time, and `lost` per cent of all frames do not arrive.
+class World {
+    proc init(lost, file) {
+        st.now := 1000
+        st.jobs := jobs.Jobs()
+        jobs.use_clock(proc() { return st.now })
+        self.air := Air(lost)
+        self.log := []                  # what the keeper says
+        self.got := []                  # frames that came for the computer
+        self.last := ""
+        self.known := known.Known(file)
+        self.station := station.Station(Radio(self.air), self)
+        self.keeper := keeper.Keeper(self.station, self.known, self)
+        self.began := st.now
+    }
+    proc point(o, strength) {
+        alloc a := ap.AccessPoint(self.air, o)
+        append(self.air.points, [a, strength])
+        # Whoever is behind it sends everything back.
+        a.on_ethernet := proc(from, e) {
+            if e[0:6] == ROUTER { a.ethernet(from + ROUTER + e[12:]) }
+            return none
+        }
+        return a
+    }
+    proc strength(a, dbm) {
+        for p in self.air.points { if p[0] == a { p[1] := dbm } }
+        return none
+    }
+
+    # --- for the station and the keeper ---
+    proc ethernet(e) { return append(self.got, e) }
+    proc up() { return self.keeper.up() }
+    proc down(why, how) { return self.keeper.down(why, how) }
+    proc carrier(yes) { return self.note(yes ? "frames get through" : "no frames any more") }
+    proc changed() {
+        alloc n := self.keeper.now()
+        alloc line := n.state + (n.name == "" ? "" : f" {n.name}") + (n.state == "in" ? f" ({n.kind}, channel {n.channel})" : "") + (n.why == "" ? "" : f": {n.why}")
+        if line == self.last { return none }
+        self.last := line
+        return self.note(line)
+    }
+    proc note(line) { return append(self.log, [st.now - self.began, line]) }
+
+    # --- time ---
+
+    # So many milliseconds, or until this is true. Returns whether it was.
+    proc run(ms, until) {
+        alloc end := st.now + ms
+        loop st.now < end {
+            if until != none and until() { return true }
+            alloc step := end - st.now
+            for w in [st.jobs.wait(), self.station.wait(), self.keeper.wait()] { if w >= 0 and w < step { step := w } }
+            st.now += step
+            st.jobs.tick()
+            self.station.tick()
+            self.keeper.tick()
+        }
+        return until != none and until()
+    }
+    # A frame to the router and back. Whether it came back.
+    proc echo(n) {
+        alloc e := ROUTER + US + to_bytes([0x88, 0xB5]) + bytes_repeat(n & 255, n)
+        self.got := []
+        for i in 0..5 {
+            self.station.send(e)
+            if self.run(50, proc() { return length(self.got) > 0 }) { return self.got[0] == US + ROUTER + e[12:] }
+        }
+        return false
+    }
+    proc join(name, password) {
+        alloc said := []
+        self.keeper.join(known.id_of(string_bytes(name)), password, false, proc(r) { return append(said, r) })
+        self.run(60000, proc() { return length(said) > 0 })
+        return length(said) == 0 ? "no answer" : (said[0].ok ? "ok" : f"{said[0].how}: {said[0].why}")
+    }
+    # What has happened since the last time, with the time in seconds.
+    proc tell() {
+        for l in self.log { emit f"  {l[0] // 1000}.{(l[0] % 1000) // 100} s  {l[1]}" }
+        self.log := []
+        return none
+    }
+}
