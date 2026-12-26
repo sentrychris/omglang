@@ -81,7 +81,7 @@ printer_start() {
     local try i
     mkdir -p "$W/$1"
     for try in 1 2 3 4 5; do
-        PORT=$((20000 + RANDOM % 20000))
+        PORT=$((20000 + RANDOM % 10000))
         printer_run "$1" "$2"
         for ((i = 0; i < 50; i++)); do
             grep -q ready "$W/$1/log" 2> /dev/null && return 0
@@ -181,7 +181,19 @@ assert_contains "in one step for an old printer, which chooses the pages" "Print
 wait_for "it has all of document 2" cat "$W/pdf/log"
 assert_eq "a text becomes a PDF there" "%PDF-1.7" "$(head -n 1 "$W/pdf/2")"
 
-assert_eq "a PDF for a printer that takes none" "lp: Office Laser: this printer takes no PDF files, and they cannot be drawn here yet" "$("$LP" "$P/pages.pdf" 2>&1)"
+# Drawn here, for a printer that takes none. What was a text before looks the same again.
+"$LP" -s -t dots "$P/pages.pdf"
+wait_for "it has all of document 4" cat "$W/office/log"
+assert_eq "a PDF for a printer that takes none" "1: PWG 2480 x 3508, gray, 300 dpi, 595 x 842 points, one side, turned [1, 1], quality 4, 2 pages, iso_a4_210x297mm; ink from 17,18 to 80,88 mm" "$("$W/bin/raster" "$W/office/4" | head -n 1)"
+"$LP" -s -d photos -P 2 -o print-scaling=fit tests/pdf/files/paper.pdf
+wait_for "it has all of document 2" cat "$W/photo/log"
+assert_eq "one page, as large as the paper" "2480 x 3508, colour, 300 dpi, one side, quality 4, 1 pages" "$("$W/bin/raster" "$W/photo/2" | sed 's/^1: Apple //; s/;.*//')"
+"$LP" -s -d archive -o print-scaling=fit "$P/pages.pdf"
+wait_for "it has all of document 3" cat "$W/pdf/log"
+assert_contains "a printer that takes PDF gets another one when the size is not the same" "%PDF-1.7" "$(cmp -s "$P/pages.pdf" "$W/pdf/3" || head -n 1 "$W/pdf/3")"
+assert_eq "one with a password" "lp: Office Laser: locked-aes-256.pdf: it is locked with a password" "$("$LP" tests/pdf/files/locked-aes-256.pdf 2>&1)"
+printf '%%PDF-1.4\nnothing' > "$W/empty.pdf"
+assert_eq "one without pages" "lp: Office Laser: empty.pdf: there are no pages in it" "$("$LP" "$W/empty.pdf" 2>&1)"
 assert_eq "a printer that needs a driver" "lp: Needs Driver: the printer takes none of the formats that this can make, so it needs a driver, and there are none here" "$("$LP" -d needs "$W/one.txt" 2>&1)"
 assert_eq "a file that is not there" "lp: /none: No such file or directory" "$("$LP" /none 2>&1)"
 assert_contains "a program is not printed" "only texts, pictures and PDF files can be printed" "$("$LP" "$LP" 2>&1)"
@@ -194,8 +206,8 @@ assert_contains "pages that are none" "3-1 are no pages" "$("$LP" -P 3-1 "$W/one
 assert_contains "what is used when nothing is said" 'size = "iso_a5_148x210mm"' "$(cat "$HOME/.config/omg/printers.toml")"
 assert_contains "it has to be something that the printer has" "size can be A4, Letter, A5, not a3" "$("$PRINTERS" set office size=a3 2>&1)"
 assert_contains "a page to try it" "request id is Office_Laser-" "$("$PRINTERS" test office 2>&1)"
-wait_for "it has all of document 4" cat "$W/office/log"
-assert_contains "is on that paper" "PWG 3496 x 4961, gray, 600 dpi" "$("$W/bin/raster" "$W/office/4")"
+wait_for "it has all of document 5" cat "$W/office/log"
+assert_contains "is on that paper" "PWG 3496 x 4961, gray, 600 dpi" "$("$W/bin/raster" "$W/office/5")"
 "$PRINTERS" set office size= quality=
 "$PRINTERS" identify
 assert_contains "it makes itself known" "Identify-Printer" "$(cat "$W/office/log")"

@@ -20,8 +20,9 @@ ls -l | ./lp -d Office -n 2         # two copies, on another one
 ```
 
 `lp`, `lpstat` and `cancel` have the options of those of CUPS, as far as they have them;
-one that they do not know is an error. In the [editor](../apps/edit/README.md) and the
-[picture viewer](../apps/pictures/README.md) "Print..." (Ctrl+P) opens the window. Another
+one that they do not know is an error. In the [editor](../apps/edit/README.md), the
+[picture viewer](../apps/pictures/README.md) and the
+[document viewer](../apps/documents/README.md) "Print..." (Ctrl+P) opens the window. Another
 program needs two lines for that, with [`ask.omg`](ask.omg):
 
 ```omg
@@ -48,8 +49,14 @@ fills it, or keeps its size (`-o print-scaling`). Pages are kept as letters and 
 The backs of sheets are turned or mirrored in the four ways that printers ask for. Copies
 that a printer does not make by itself are sent several times.
 
-A **PDF file** goes to the printer as it is, if it takes PDF. There is no program here
-that could draw one.
+A **PDF file** goes to the printer as it is, if it takes PDF: then letters are as sharp as
+the printer can make them. For all other printers, and for what the printer cannot do with
+one (so many copies, some of the pages, another size), [`tools/pdf`](../pdf/README.md) draws
+its pages. A page keeps its size, and only becomes smaller when the paper is
+(`-o print-scaling=fit` makes it as large as the printer can, `none` leaves it alone).
+The window shows the pages in both cases and asks for the password of a locked file; `lp`
+refuses one. A second process reads the file for the window, as in the
+[document viewer](../apps/documents/README.md).
 
 ## The queue
 
@@ -98,7 +105,7 @@ sides = "two-sided-long-edge"
 | [`lib/printer.omg`](lib/printer.omg) | What a printer can do, what is wrong with it, how a job is asked for |
 | [`lib/find.omg`](lib/find.omg), [`lib/known.omg`](lib/known.omg), [`lib/choose.omg`](lib/choose.omg) | Printers in the network, those written down, and which one is meant |
 | [`lib/queue.omg`](lib/queue.omg) | The queue and the sender |
-| [`lib/files.omg`](lib/files.omg), [`lib/pages.omg`](lib/pages.omg), [`lib/testpage.omg`](lib/testpage.omg) | Files become pages |
+| [`lib/files.omg`](lib/files.omg), [`lib/pages.omg`](lib/pages.omg), [`lib/book.omg`](lib/book.omg), [`lib/testpage.omg`](lib/testpage.omg) | Files become pages; `book.omg` those of a PDF file |
 | [`lib/paper.omg`](lib/paper.omg), [`lib/raster.omg`](lib/raster.omg), [`lib/pdf.omg`](lib/pdf.omg), [`lib/make.omg`](lib/make.omg) | Pages become what printers take |
 | [`lib/task.omg`](lib/task.omg) | Work in a second process, while the window goes on |
 
@@ -113,7 +120,7 @@ sides = "two-sided-long-edge"
 - Printers that want a password, or that only speak TLS (`ipps:`) with a certificate that
   nobody has signed, do not work. A document goes through the network unencrypted, as with
   most printers at home.
-- PDF files need a printer that takes them.
+- What a PDF file says about who may print it is not looked at.
 - Printers of others, such as one behind this computer, are not shared.
 - Windows has no `omg-print`: "Print..." is grey there.
 
