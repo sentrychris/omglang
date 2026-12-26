@@ -62,6 +62,10 @@ Unicode's CLDR, 3.9 MB for 122 languages, of which a program unpacks two.
   themselves, as the browser and the terminal do, or they get letters.
 - Our programs do not use the input methods of a Linux desktop. The way is
   not closed: one could be a method like the others.
+- For Taiwan (added on 2026-12-26) zhuyin is a class of its own, because its
+  text stays open and is changed in the middle, and pinyin with traditional signs
+  is the class for pinyin with other words. An event says whether a key is one
+  of the number pad, or that would write signs of zhuyin and no digits.
 - A language is a class with a dozen procs, and a line in three tables.
 - Chinese sentences are right less often than with systems that know which
   words go together. A list of pairs that we may use would help most.

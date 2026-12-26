@@ -17,10 +17,23 @@ Mozc's src/data/dictionary_oss, and the files go to FOLDER:
     mozc.txt     what Mozc is tested with, as far as it gets it right
 
 pypinyin and janome say how the first three sound, and are not always
-right about it."""
+right about it.
 
+    apt-get download libreoffice-help-zh-tw language-pack-zh-hant-base \\
+        language-pack-gnome-zh-hant-base                           and unpack them
+    python3 tests/typing/samples.py --taiwan HELP PACKS FOLDER
+
+is what people of Taiwan have written, in the folders HELP and PACKS:
+
+    help.txt     1,200 pieces of the help of LibreOffice
+    programs.txt 1,200 pieces of the texts of the programs of Ubuntu
+
+measure.omg itself says how they sound."""
+
+import gettext
 import glob
 import gzip
+import html
 import os
 import random
 import re
@@ -80,14 +93,40 @@ def mozc(folder):
     return out
 
 
+def taiwanese(texts, seed):
+    pieces = sorted({piece for text in texts for piece in re.findall("[\u4e00-\u9fff]{4,20}", text)})
+    random.Random(seed).shuffle(pieces)
+    return [("", piece) for piece in pieces[:1200]]
+
+
+def help_pages(folder):
+    for path in glob.glob(folder + "/**/*.html", recursive=True):
+        yield re.sub("<[^>]+>", "|", html.unescape(open(path, encoding="utf-8", errors="ignore").read()))
+
+
+def translations(folder):
+    for path in glob.glob(folder + "/**/zh_TW/**/*.mo", recursive=True):
+        with open(path, "rb") as f:
+            for text in gettext.GNUTranslations(f)._catalog.values():
+                if isinstance(text, str):
+                    yield text
+
+
 def main():
+    if sys.argv[1] == "--taiwan":
+        pages, packs, out = sys.argv[2:]
+        return write(out, [("help", taiwanese(help_pages(pages), 1)), ("programs", taiwanese(translations(packs), 2))])
     snow, manuals, data, out = sys.argv[1:]
-    for name, rows in [
+    return write(out, [
         ("news", chinese([snow + "/snownlp/tag/199801.txt"], 5)),
         ("reviews", chinese([snow + "/snownlp/sentiment/pos.txt", snow + "/snownlp/sentiment/neg.txt"], 6)),
         ("manuals", japanese(manuals)),
         ("mozc", mozc(data)),
-    ]:
+    ])
+
+
+def write(out, files):
+    for name, rows in files:
         with open(os.path.join(out, name + ".txt"), "w", encoding="utf-8") as f:
             f.writelines("\t".join(row) + "\n" for row in rows)
         print(name, len(rows))
