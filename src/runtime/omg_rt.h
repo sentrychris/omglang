@@ -8049,6 +8049,11 @@ static Value omg_builtin_terminal_settings(Value which) {
     omg_dict_set(out.v.d, "input", omg_int((int64_t)t.c_iflag));
     omg_dict_set(out.v.d, "output", omg_int((int64_t)t.c_oflag));
     omg_dict_set(out.v.d, "control", omg_int((int64_t)t.c_cflag));
+#ifdef __APPLE__
+    /* Not a setting: that something typed is still to be looked at again. The
+     * kernel sets it when a terminal becomes an ordinary one once more. */
+    t.c_lflag &= ~(tcflag_t)PENDIN;
+#endif
     omg_dict_set(out.v.d, "local", omg_int((int64_t)t.c_lflag));
     omg_dict_set(out.v.d, "chars", omg_bytes_from(t.c_cc, OMG_TERMIOS_CHARS));
     return out;
@@ -8606,6 +8611,7 @@ static Value omg_builtin_tcp_poll(Value reads, Value writes, Value timeout) {
     LONG seen = omg_interrupt_count;
     int others = 0, nap = 1;
     for (int i = 0; i < n; i++) others += other[i];
+    int64_t until = left > 0 ? omg_ticks() + left : 0;
     for (;;) {
         /* Nothing wakes select when the user presses Ctrl-C, so once
          * the program listens for that the wait goes in short steps. */
@@ -8659,7 +8665,7 @@ static Value omg_builtin_tcp_poll(Value reads, Value writes, Value timeout) {
         if (found > 0) break;
         if (omg_interrupt_count != seen) break;
         if (left >= 0) {
-            left -= step;
+            left = until - omg_ticks();         /* a nap can take longer than it should */
             if (left <= 0) break;
         }
     }
@@ -8976,6 +8982,8 @@ static Value omg_builtin_udp_set(Value h, Value changes) {
         if (what == 3) { four = IP_RECVTTL; six = IPV6_RECVHOPLIMIT; }
 #elif defined(_WIN32)
         if (what == 1) { four = 14; six = 14; }         /* IP_DONTFRAGMENT, IPV6_DONTFRAG */
+#elif defined(__APPLE__)
+        if (what == 1) { four = 28; six = 62; }         /* IP_DONTFRAG, IPV6_DONTFRAG, which the headers hide */
 #elif defined(IP_DONTFRAG) && defined(IPV6_DONTFRAG)
         if (what == 1) { four = IP_DONTFRAG; six = IPV6_DONTFRAG; }
 #endif
@@ -10150,6 +10158,8 @@ static int omg_proc_wait(int i, int64_t left, int all, OmgHappened *what, int64_
     CloseHandle(p);
 #else
     int status = 0;
+    /* By the clock: a nap can take much longer than it should. */
+    int64_t until = left > 0 ? omg_ticks() + left : 0;
     for (int nap = 1;;) {
         pid_t r = waitpid(omg_proc_table[i].p, &status, (left >= 0 ? WNOHANG : 0) | (all ? WUNTRACED | WCONTINUED : 0));
         if (r == omg_proc_table[i].p) break;
@@ -10161,7 +10171,8 @@ static int omg_proc_wait(int i, int64_t left, int all, OmgHappened *what, int64_
         if (left == 0) return 0;
         if (nap > left) nap = (int)left;
         omg_os_sleep_ms(nap);
-        left -= nap;
+        left = until - omg_ticks();
+        if (left < 0) left = 0;
         if (nap < 8) nap *= 2;
     }
     if (WIFCONTINUED(status))     { *what = OMG_HAS_CONTINUED; *number = SIGCONT; }
