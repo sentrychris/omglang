@@ -317,6 +317,8 @@ Drop your legally obtained ROM files into the standard RG35XXSP folders on the S
 - **Game Boy (DMG)**: `Roms\GB\*.gb`
 - **Game Boy Color (GBC)**: `Roms\GBC\*.gbc`
 - **Game Boy Advance (GBA)**: `Roms\GBA\*.gba`
+- **ZIP files** (`.zip`) in any of them, with one game or several inside. Folders inside of
+  these three are searched too, three deep.
 - **Optional GBA BIOS**: `bios\gba_bios.bin` (if absent, OMG-OS uses its built-in HLE GBA BIOS automatically).
 
 Battery SRAM saves (`.sav`) and quick-save states are stored alongside your ROMs or in the OMG-OS saves directory and flushed with `sync` on exit.
