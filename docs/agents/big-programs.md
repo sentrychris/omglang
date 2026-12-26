@@ -369,6 +369,17 @@ only the window. `omg-install --talk` does the work as root and must
 never trust it: whatever has to be checked before a disk is erased is
 checked in `tools/os/install/talk.omg` or below. Suite: `installer`.
 
+## A try from a stick
+
+`tools/os/stick/` makes a USB stick that starts OMG OS on somebody's computer without
+writing to it (ADR 38, and its README). Things to know before you change the kernel:
+
+- `guest_on` says that the system is such a guest. A new way to write to a disk has to ask
+  `guest_may_write`, one that reaches registers `guest_may_poke`.
+- The kernel's log goes into a report that people give away: no serial numbers, no names of
+  volumes, no whole addresses of cards when `guest_on` is set.
+- Suites: `os-stick`, `tryout`.
+
 ## Batteries and lids: `tools/power/`
 
 `omg-power`, a service that runs the AML of a computer's ACPI tables
