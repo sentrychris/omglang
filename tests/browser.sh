@@ -338,7 +338,7 @@ if [ "$(br fonts)" = "found" ]; then
     OMG_FONTS=tools/draw/fonts "$BR_W/browser" tests/browser/pages/text.html --page-only --size 330x300 \
         --screenshot "$BR_W/text.png" >/dev/null 2>&1
     assert_eq "... and so is one with text, in our own fonts" \
-        "18182e9819db105bfb4d73ec8974b598742276ab89117f74bb8309f29b6f1ef8" "$(br sum "$BR_W/text.png")"
+        "58401fef7ac94ca9e556778653932054a104a2d1038229610f00baf407dec686" "$(br sum "$BR_W/text.png")"
 
     "$BR_W/browser" tests/browser/pages/dom.html --screenshot "$BR_W/dom.png" >/dev/null 2>&1
     assert_eq "a page with text is drawn (the window as a PNG file)" "89504e47" \
@@ -558,6 +558,14 @@ if [ "$(br fonts)" = "found" ]; then
     assert_eq "... and in 957 pieces of HTML made up at random" \
         "$(tr -d '\r' < tests/browser/want/js-breaks-wild.txt)" \
         "$(OMG_FONTS=tools/draw/fonts br_page --wait 20000 tests/browser/pages/js/breaks-wild.html)"
+    assert_eq "what rules may say of the fonts of a page (@font-face), as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-webfonts-rules.txt)" "$(br_page tests/browser/pages/js/webfonts-rules.html)"
+    assert_eq "... which of its fonts each of 128 texts is written in" \
+        "$(tr -d '\r' < tests/browser/want/js-webfonts-wild.txt)" "$(OMG_FONTS=tools/draw/fonts br_page tests/browser/pages/js/webfonts-wild.html)"
+    assert_eq "... and what scripts do with them: FontFace, document.fonts" \
+        "$(tr -d '\r' < tests/browser/want/js-webfonts.txt)" "$(OMG_FONTS=tools/draw/fonts br_page tests/browser/pages/js/webfonts.html)"
+    assert_eq "... when memory is collected after every timer, too" \
+        "$(tr -d '\r' < tests/browser/want/js-webfonts.txt)" "$(OMG_FONTS=tools/draw/fonts br_page --collect-always tests/browser/pages/js/webfonts.html)"
     printf '%s' "<picture><source type=image/avif srcset=$BR_AT/nothing><source type=image/webp srcset=$BR_AT/new.webp><img src=$BR_AT/nothing></picture>" \
         '<script>onload = () => { var i = document.images[0]; console.log(i.currentSrc.split("/").pop(), i.naturalWidth, i.naturalHeight) }</script>' > "$BR_W/webp.html"
     assert_eq "a WebP picture is chosen where there is one, and a server that is asked for one knows that it may send it" "new.webp 25 85" "$(br_page "$BR_W/webp.html")"
@@ -691,6 +699,9 @@ text/html,application/xhtml+xml,image/webp,*/*;q=0.8 | gzip, deflate" \
     assert_eq "what a page's own rules (Content-Security-Policy) keep from it, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-csp.txt)" \
         "$(br_page --proxy 127.0.0.1:$BR_PORT http://www.example.com/page/csp.html)"
+    assert_eq "fonts from this and other sites: what is fetched, how it is asked for, what may be used, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-webfonts-served.txt)" \
+        "$(OMG_FONTS=tools/draw/fonts br_page --proxy 127.0.0.1:$BR_PORT http://www.example.com/page/webfonts-served.html)"
     assert_eq "modules: their order, their names, their mistakes, those of other sites, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-modules.txt)" \
         "$(br_page --proxy 127.0.0.1:$BR_PORT http://www.example.com/page/modules.html)"

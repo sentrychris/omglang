@@ -1,0 +1,508 @@
+;;;omg
+
+# tools/browser/fontset.omg
+#
+# The fonts of a page as scripts see them (CSS Font Loading): FontFace, and
+# document.fonts with all of them. A part of dom.omg; webfonts.omg has the faces and
+# chooses among them, browser.omg fetches their files.
+#
+# A FontFace holds {face}: that of webfonts.omg, whose `object` it is in turn. Hidden
+# properties are its promise `loaded` and what was wrong with it from the start. The faces of
+# rules get such an object when a script first asks for one, and keep it.
+
+import "js/core.omg" as c
+import "js/lib_promise.omg" as promise
+import "js/lib_typed.omg" as typed
+import "../draw/woff.omg" as woff
+import "../lib/utf8.omg" as utf8
+import "attrs.omg" as attrs
+import "css.omg" as css
+import "descriptors.omg" as descriptors
+import "util.omg" as u
+import "webfonts.omg" as webfonts
+
+alloc X := c.exports()
+alloc H := X["H"]
+alloc I := X["I"]
+alloc arg := X["arg"]
+alloc call := X["call"]
+alloc get := X["get"]
+alloc def := X["def"]
+alloc define_hidden := X["define_hidden"]
+alloc is_obj := X["is_obj"]
+alloc new_array := X["new_array"]
+alloc new_obj := X["new_obj"]
+alloc new_native_with := X["new_native_with"]
+alloc native_data := X["native_data"]
+alloc throw_type := X["throw_type"]
+alloc to_str := X["to_str"]
+alloc U := none
+
+alloc D := {}                  # what dom.omg lends
+alloc SET := 0                 # document.fonts
+alloc READY := 0               # its promise `ready`
+alloc ADDED := []              # the faces that scripts have put there
+alloc MOVING := []             # all faces on their way
+alloc BUSY := false            # is document.fonts "loading"? From the first face on
+alloc CAME := []               # until the last one of them has come or failed,
+alloc FAILED := []             # and these did
+alloc TELLS := 0               # how many of these the page was not told of yet
+alloc ASKED := []              # what load() waits for: {faces, promise}
+
+# What a script may say of a face: the property, what it is called in a rule, and what it is
+# when nobody has said it.
+alloc SAYS := {
+    style: ["font-style", "normal"], weight: ["font-weight", "normal"], width: ["font-stretch", "normal"], stretch: ["font-stretch", "normal"],
+    unicodeRange: ["unicode-range", "U+0-10FFFF"], variant: ["font-variant", "normal"], featureSettings: ["font-feature-settings", "normal"],
+    variationSettings: ["font-variation-settings", "normal"], display: ["font-display", "auto"], ascentOverride: ["ascent-override", "normal"],
+    descentOverride: ["descent-override", "normal"], lineGapOverride: ["line-gap-override", "normal"], sizeAdjust: ["size-adjust", "100%"]
+}
+
+proc begin(lent) {
+    D := lent
+    ADDED := []
+    MOVING := []
+    CAME := []
+    FAILED := []
+    ASKED := []
+    BUSY := false
+    TELLS := 0
+    alloc proto := D.iface_with("FontFace", I[1], n_face, 2, 0)
+    D.accessor(proto, "family", new_native_with(g_family, "get family", 0, 0), new_native_with(s_family, "set family", 1, 0))
+    for name in SAYS {
+        D.accessor(proto, name, new_native_with(g_said, "get " + name, 0, name), new_native_with(s_said, "set " + name, 1, name))
+    }
+    D.accessor(proto, "status", new_native_with(g_status, "get status", 0, 0), 0)
+    D.accessor(proto, "loaded", new_native_with(g_loaded, "get loaded", 0, 0), 0)
+    def(proto, "load", n_load_one, 0)
+    proto := D.iface("FontFaceSet", D.P["EventTarget"])
+    for name, read in {ready: proc() { return READY }, status: proc() { return BUSY ? "loading" : "loaded" }, size: proc() { return float(length(all_faces())) }} {
+        D.accessor(proto, name, new_native_with(g_of_set, "get " + name, 0, read), 0)
+    }
+    for name, method in {check: [n_check, 1], load: [n_load, 1], add: [n_add, 1], delete: [n_delete, 1], clear: [n_clear, 0], has: [n_has, 1], forEach: [n_for_each, 1]} {
+        def(proto, name, method[0], method[1])
+    }
+    for name in ["values", "keys", "entries"] {
+        X["define_hidden"](proto, name, new_native_with(n_walk, name == "keys" ? "keys" : name, 0, name == "entries"))
+    }
+    define_hidden(proto, "@@iterator", get(proto, "values"))
+    for name in ["onloading", "onloadingdone", "onloadingerror"] {
+        alloc [read, write] := D.handler(name)
+        X["def_getter"](proto, name, read)
+        X["def_setter"](proto, name, write)
+    }
+    SET := new_obj(0, proto)
+    READY := promise.new_promise()
+    webfonts.listen(turned)
+    return SET
+}
+
+proc gc_roots() {
+    return [SET, READY, [face.object for face in webfonts.of_rules() + ADDED + MOVING + CAME + FAILED if face.object != 0], [one.promise for one in ASKED]]
+}
+
+# The faces that the page has from scripts, for webfonts.declare()
+proc added() { return ADDED }
+
+# --- one face -------------------------------------------------------------------------------
+
+proc error(name, message) { return D.exception(name, message) }
+
+proc of_face(h) {
+    if not is_obj(h) or type_of(H[h][3]) != 6 or not has_key(H[h][3], "face") {
+        throw_type("Illegal invocation")
+    }
+    return H[h][3].face
+}
+
+# The object of a face
+proc object_of(face) { return make(face, "") }
+
+proc make(face, wrong) {
+    if face.object == 0 {
+        alloc h := new_obj(D.number, D.P["FontFace"])
+        H[h][3] := {face: face}
+        face.object := h
+        alloc p := promise.new_promise()
+        define_hidden(h, "@@loaded", p)
+        if wrong != "" {
+            define_hidden(h, "@@wrong", error("SyntaxError", wrong))
+        }
+        # (nobody has to listen for a font that does not come)
+        promise.then_native(p, proc(ok, v, data) { return true }, 0)
+        tell(face)
+    }
+    return face.object
+}
+
+# Why there is no such font
+proc why(face) {
+    alloc hidden := H[object_of(face)][2]
+    return has_key(hidden, "@@wrong") ? hidden["@@wrong"] : error("NetworkError", "A network error occurred.")
+}
+
+# The promise of a face, when it is known what became of it
+proc tell(face) {
+    if face.object != 0 and face.state in ["loaded", "error"] {
+        alloc p := H[face.object][2]["@@loaded"]
+        if face.state == "loaded" {
+            promise.resolve_promise(p, face.object)
+        } else {
+            promise.reject_promise(p, why(face))
+        }
+    }
+}
+
+# What a script says of a face: true when it is a value
+proc say(face, name, text) {
+    alloc key := SAYS[name][0]
+    alloc word := u.lower(u.trim(text))
+    alloc right := key != "font-variant" ? descriptors.text(key, text) : word in ["normal", "small-caps"] ? word : false
+    if right != false {
+        face.says[key] := right
+    }
+    return right != false
+}
+
+proc n_face(this, args) {
+    if type_of(X["new_target"]()) == 0 {
+        throw_type("Failed to construct 'FontFace': Please use the 'new' operator, this DOM object constructor cannot be called as a function.")
+    }
+    if length(args) < 2 {
+        throw_type(f"Failed to construct 'FontFace': 2 arguments required, but only {length(args)} present.")
+    }
+    alloc name := to_str(args[0])
+    alloc bytes := is_obj(args[1]) ? typed.bytes_of(args[1]) : false
+    alloc source := type_of(bytes) == 1 ? to_str(args[1]) : ""
+    alloc more := arg(args, 2)
+    if type_of(more) != 0 and more != 0 and not is_obj(more) {
+        throw_type("Failed to construct 'FontFace': The provided value is not of type 'FontFaceDescriptors'.")
+    }
+    alloc said := {}
+    if is_obj(more) {
+        for key in ["ascentOverride", "descentOverride", "display", "featureSettings", "lineGapOverride", "sizeAdjust", "stretch", "style", "unicodeRange", "variant", "variationSettings", "weight", "width"] {
+            alloc v := get(more, key)
+            if type_of(v) != 0 {
+                said[key] := to_str(v)
+            }
+        }
+    }
+    # (what a script does not say is so, while in a rule it is up to the font)
+    alloc face := webfonts.face_of({"font-weight": "normal", "font-style": "normal"}, D.base(), name)
+    face.shown := descriptors.written(name)
+    alloc wrong := ""
+    for key in SAYS {
+        if has_key(said, key) and not say(face, key, said[key]) and wrong == "" {
+            wrong := f"Failed to set '{said[key]}' as a property value."
+        }
+    }
+    webfonts.understand(face)
+    if type_of(bytes) == 1 {
+        alloc right := descriptors.text("src", source)
+        if right == false {
+            wrong := wrong == "" ? f"The source provided ('{source}') could not be parsed as a value list." : wrong
+        } else {
+            face.sources := descriptors.sources(right)
+        }
+    } elif wrong == "" {
+        face.face := woff.face(bytes)
+        if face.face == false {
+            wrong := "Invalid font data in ArrayBuffer."
+        } else {
+            face.state := "loaded"
+        }
+    }
+    if wrong != "" {
+        face.state := "error"
+    }
+    return make(face, wrong)
+}
+
+proc g_family(this, args) {
+    alloc face := of_face(this)
+    return has_key(face, "shown") ? face.shown : face.family
+}
+
+proc s_family(this, args) {
+    alloc face := of_face(this)
+    face.family := to_str(arg(args, 0))
+    face.shown := face.family
+    changed(face)
+    return U
+}
+
+proc g_said(this, args) {
+    alloc [key, usual] := SAYS[native_data()]
+    alloc says := of_face(this).says
+    return has_key(says, key) ? says[key] : usual
+}
+
+proc s_said(this, args) {
+    alloc name := native_data()
+    alloc face := of_face(this)
+    alloc text := to_str(arg(args, 0))
+    if not say(face, name, text) {
+        D.error("SyntaxError", f"Failed to set the '{name}' property on 'FontFace': Failed to set '{text}' as a property value.")
+    }
+    changed(face)
+    return U
+}
+
+proc changed(face) {
+    webfonts.changed(face)
+    if in_set(face) {
+        D.again()
+    }
+}
+
+proc g_status(this, args) { return of_face(this).state }
+
+proc g_loaded(this, args) {
+    of_face(this)
+    return H[this][2]["@@loaded"]
+}
+
+proc n_load_one(this, args) {
+    fetch(of_face(this))
+    return H[this][2]["@@loaded"]
+}
+
+# Its file is wanted now, whether a text needs it or not.
+proc fetch(face) {
+    if face.state == "unloaded" {
+        object_of(face)
+        webfonts.ask(face)
+        D.look()
+    }
+}
+
+# --- what becomes of them -------------------------------------------------------------------
+
+proc in_set(face) { return length([1 for one in webfonts.of_rules() + ADDED if one.object == face.object and one.object != 0]) > 0 }
+
+# A face has another state (from webfonts.omg).
+proc turned(face) {
+    object_of(face)
+    if face.state == "loading" {
+        append(MOVING, face)
+        if in_set(face) {
+            begins()
+        }
+        return true
+    }
+    alloc its := in_set(face)
+    MOVING := [one for one in MOVING if one.object != face.object]
+    TELLS += 1
+    D.task(proc() {
+        TELLS -= 1
+        tell(face)
+        for one in ASKED[:] {
+            answer(one)
+        }
+        return true
+    })
+    if its and face.state != "unloaded" {
+        append(face.state == "loaded" ? CAME : FAILED, face)
+    }
+    D.task(ends)
+    return true
+}
+
+proc begins() {
+    if BUSY {
+        return false
+    }
+    BUSY := true
+    if H[READY][3][0] != 0 {
+        READY := promise.new_promise()
+    }
+    D.task(proc() { fire("loading", []) })
+    return true
+}
+
+proc ends() {
+    if not BUSY or TELLS > 0 or length([1 for face in MOVING if in_set(face)]) > 0 {
+        return false
+    }
+    BUSY := false
+    alloc [came, failed] := [CAME, FAILED]
+    CAME := []
+    FAILED := []
+    fire("loadingdone", came)
+    if length(failed) > 0 {
+        fire("loadingerror", failed)
+    }
+    promise.resolve_promise(READY, SET)
+    return true
+}
+
+# The page was laid out: when nothing was missing, all is ready.
+proc page_is_shown() {
+    if not BUSY {
+        promise.resolve_promise(READY, SET)
+    }
+}
+
+proc fire(name, faces) {
+    alloc list := new_array([face.object for face in faces])
+    H[list][4] |= 10             # (it is frozen)
+    D.fire(SET, name, {fontfaces: list}, "FontFaceSetLoadEvent")
+    return true
+}
+
+proc answer(one) {
+    alloc wrong := [face for face in one.faces if face.state == "error"]
+    if length(wrong) == 0 and length([1 for face in one.faces if face.state != "loaded"]) > 0 {
+        return false
+    }
+    ASKED := [other for other in ASKED if other.promise != one.promise]
+    if length(wrong) > 0 {
+        promise.reject_promise(one.promise, why(wrong[0]))
+    } else {
+        promise.resolve_promise(one.promise, new_array([object_of(face) for face in one.faces]))
+    }
+    return true
+}
+
+# --- document.fonts -------------------------------------------------------------------------
+
+proc of_set(h) {
+    if h != SET {
+        throw_type("Illegal invocation")
+    }
+}
+
+proc g_of_set(this, args) {
+    alloc read := native_data()
+    of_set(this)
+    return read()
+}
+
+# All faces, as the rules are now
+proc all_faces() {
+    D.fresh()
+    return webfonts.of_rules() + ADDED
+}
+
+proc face_in(args, what) {
+    attrs.need(args, 1, what + "' on 'FontFaceSet")
+    if not is_obj(args[0]) or not D.is_a(args[0], "FontFace") {
+        throw_type(f"Failed to execute '{what}' on 'FontFaceSet': parameter 1 is not of type 'FontFace'.")
+    }
+    return of_face(args[0])
+}
+
+proc n_add(this, args) {
+    of_set(this)
+    alloc face := face_in(args, "add")
+    if not in_set(face) {
+        append(ADDED, face)
+        if face.state == "loading" {
+            begins()
+        }
+        D.again()
+    }
+    return this
+}
+
+proc n_delete(this, args) {
+    of_set(this)
+    alloc face := face_in(args, "delete")
+    alloc left := [one for one in ADDED if one.object != face.object]
+    alloc did := length(left) < length(ADDED)
+    if did {
+        ADDED := left
+        D.again()
+        D.task(ends)
+    }
+    return did
+}
+
+proc n_clear(this, args) {
+    of_set(this)
+    if length(ADDED) > 0 {
+        ADDED := []
+        D.again()
+        D.task(ends)
+    }
+    return U
+}
+
+proc n_has(this, args) {
+    of_set(this)
+    D.fresh()
+    return in_set(face_in(args, "has"))
+}
+
+proc n_for_each(this, args) {
+    of_set(this)
+    if not X["is_callable"](arg(args, 0)) {
+        throw_type("Failed to execute 'forEach' on 'FontFaceSet': parameter 1 is not of type 'Function'.")
+    }
+    for face in all_faces() {
+        alloc h := object_of(face)
+        call(args[0], arg(args, 1), [h, h, this])
+    }
+    return U
+}
+
+proc n_walk(this, args) {
+    alloc pairs := native_data()
+    of_set(this)
+    alloc list := new_array([object_of(face) for face in all_faces()])
+    if pairs {
+        list := new_array([new_array([h, h]) for h in H[list][3]])
+    }
+    return call(get(I[3], "values"), list, [])
+}
+
+# The faces of the page for a font such as "bold 20px Lato, serif" and the characters of a
+# text; one list for each family. False when that is no font.
+proc suited(said, text) {
+    alloc found := css.font_of(said)
+    if found == false {
+        return false
+    }
+    D.fresh()
+    alloc cps := utf8.cps(text)
+    alloc out := []
+    for name in found.families {
+        alloc faces := webfonts.suited(name, found.look, cps)
+        out += faces == false ? [] : faces
+    }
+    return out
+}
+
+proc n_check(this, args) {
+    of_set(this)
+    attrs.need(args, 1, "check' on 'FontFaceSet")
+    alloc said := to_str(args[0])
+    alloc faces := suited(said, type_of(arg(args, 1)) == 0 ? " " : to_str(args[1]))
+    if faces == false {
+        D.error("SyntaxError", f"Failed to execute 'check' on 'FontFaceSet': Could not resolve '{said}' as a font.")
+    }
+    return length([1 for face in faces if face.state != "loaded"]) == 0
+}
+
+proc n_load(this, args) {
+    of_set(this)
+    alloc p := promise.new_promise()
+    if length(args) == 0 {
+        promise.reject_promise(p, X["make_error"](9, "Failed to execute 'load' on 'FontFaceSet': 1 argument required, but only 0 present."))
+        return p
+    }
+    alloc said := to_str(args[0])
+    alloc faces := suited(said, type_of(arg(args, 1)) == 0 ? " " : to_str(args[1]))
+    if faces == false {
+        promise.reject_promise(p, error("SyntaxError", f"Could not resolve '{said}' as a font."))
+        return p
+    }
+    for face in faces {
+        fetch(face)
+    }
+    alloc one := {faces: faces, promise: p}
+    append(ASKED, one)
+    page_is_shown()
+    answer(one)
+    return p
+}
