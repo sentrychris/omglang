@@ -736,14 +736,14 @@ proc x_movsd_xx(xmm, base, index, scale_bits, disp) {
 }
 
 # dst := the byte at [base + index], zero-extended, and the store form.
-proc x_load8_x(dst, base, index) {
-    if x_arm { return arm.indexed(arm.LOAD8, 0, arm.REGS[dst], base, index, 0, 0) }
+proc x_load8_x(dst, base, index, disp) {
+    if x_arm { return arm.indexed(arm.LOAD8, 0, arm.REGS[dst], base, index, 0, disp) }
     x_rex_sib(dst, base, index)
     x_bytes2(15, 182)
-    x_sib(dst, base, index, 0, 0)
+    x_sib(dst, base, index, 0, disp)
 }
 
-# The same for 16 and 32 bits at [base + index + disp].
+# The same for 16 and 32 bits.
 proc x_load16_x(dst, base, index, disp) {
     if x_arm { return arm.indexed(arm.LOAD16, 1, arm.REGS[dst], base, index, 0, disp) }
     x_rex_sib(dst, base, index)
@@ -7546,6 +7546,48 @@ proc mg_item(l, loff, r, roff, size, slow, loose) {
     return [RDI, 0, RSI]
 }
 
+# INDEX of what is certainly a text. While it is ASCII the letter is the byte
+# at that place, and its text is there already.
+proc mg_index_text(l, r) {
+    mg_park(2)
+    alloc offs := mg_pair_offs(l, r)
+    alloc slow := x_new_label()
+    alloc back := x_new_label()
+    if mg_ty(r) != TY_INT { mg_int_check(r, offs[2], slow) }
+    mg_load(RCX, mg_loc(l, offs[1]))
+    x_load(RDI, RCX, 8)
+    if r[0] == VK_INT and r[1] < 1048576 {
+        x_alu_ri(ALU_CMP, RDI, r[1])
+        x_jcc(CC_BE, slow)
+        x_alu_rm(ALU_CMP, RDI, RCX, 16)
+        x_jcc(CC_NE, slow)
+        x_load8(RSI, RCX, 32 + r[1])
+    } else {
+        alloc at := r[0] == VK_ACC ? RAX : mg_reg_of(r)
+        if at < 0 {
+            mg_load(RSI, mg_loc(r, offs[2]))
+            at := RSI
+        }
+        x_alu_rr(ALU_CMP, at, RDI)
+        x_jcc(CC_AE, mg_bounds(r, slow))
+        x_alu_rm(ALU_CMP, RDI, RCX, 16)
+        x_jcc(CC_NE, slow)
+        x_load8_x(RSI, RCX, at, 32)
+    }
+    x_alu_ri(ALU_CMP, RSI, 127)
+    x_jcc(CC_A, slow)
+    x_load(RDI, BSS, rw_global("rt_chars"))
+    x_load_x(RAX, RDI, RSI, 3, 0)
+    x_mov_ri(RDX, TAG_STR)
+    mg_drop_seq(l, offs[1], TAG_STR)
+    if offs[0] > 0 { x_lea(RSP, RSP, 16 * offs[0]) }
+    mg_forget(2)
+    x_bind(back)
+    mg_defer(mg_vn, ["helper", slow, mg_at, "rt_index", [l, mg_pin(r)], [], TY_ANY, 0, back, -1])
+    mg_push_acc(TY_ANY)
+    return false
+}
+
 # INDEX: base[idx]
 proc mg_index() {
     alloc key := mg_vs[mg_vn - 1]
@@ -7563,6 +7605,7 @@ proc mg_index() {
     if (lk != VK_VAR and lk != VK_STK and lk != VK_ACC) or mg_ty(l) != TY_ANY or mg_index_ok(r) == false {
         return mg_generic("rt_index", 2, [], TY_ANY)
     }
+    if kinds.worked_on(mg_at) == kinds.TEXT { return mg_index_text(l, r) }
     alloc rint := mg_ty(r) == TY_INT
     # In the fast version, an element that goes into arithmetic with
     # Floats is loaded as one.
@@ -7745,7 +7788,7 @@ proc mg_index_bytes(d) {
         mg_int_check(r, offs[2], slow)
     }
     alloc item := mg_item(l, offs[1], r, offs[2], 1, slow, d[9] < 0)
-    if item[2] >= 0 { x_load8_x(RAX, item[0], item[2]) } else { x_load8(RAX, item[0], item[1]) }
+    if item[2] >= 0 { x_load8_x(RAX, item[0], item[2], 0) } else { x_load8(RAX, item[0], item[1]) }
     if d[10] >= 0 {
         x_xorpd(d[10], d[10])
         x_cvtsi2sd(d[10], RAX)
@@ -10000,9 +10043,11 @@ proc mg_int_builtin() {
     return false
 }
 
-# length(xs) of a variable that holds a list or a byte list is one load, which is
-# what the condition of most loops is made of. Anything else asks the
-# runtime and comes back.
+alloc LONG := kinds.TEXT | kinds.LIST | kinds.DICT | kinds.BYTES   # what has a length
+
+# length(xs) of a variable is one load, which is what the condition of most
+# loops is made of: texts, lists, dicts and byte lists have it in the same
+# place. Anything that is none of them asks the runtime, which raises.
 proc mg_length() {
     alloc e := mg_vs[mg_vn - 1]
     alloc fixed := mg_fixed_at(e)
@@ -10012,18 +10057,30 @@ proc mg_length() {
         return false
     }
     mg_free_acc(1)
-    alloc slow := x_new_label()
+    alloc can_be := kinds.worked_on(mg_at)
+    alloc slow := -1
     alloc back := x_new_label()
-    mg_tag_cmp(e, 0, TAG_LIST)
-    alloc p := x_jcc_short(CC_E)
-    mg_tag_cmp(e, 0, TAG_BYTES)
-    x_jcc(CC_NE, slow)
-    x_patch_short(p)
+    if can_be & ~LONG != 0 {
+        slow := x_new_label()
+        alloc last := -1
+        alloc found := []
+        for tag in [TAG_LIST, TAG_BYTES, TAG_STR, TAG_DICT] {
+            if can_be & (1 << tag) != 0 {
+                if last >= 0 { append(found, x_jcc_short(CC_E)) }
+                mg_tag_cmp(e, 0, tag)
+                last := tag
+            }
+        }
+        if last < 0 { x_jmp(slow) } else { x_jcc(CC_NE, slow) }
+        for p in found { x_patch_short(p) }
+    }
     mg_load(RCX, mg_loc(e, 0))
     x_load(RAX, RCX, 8)
     mg_forget(1)
-    x_bind(back)
-    mg_defer(mg_vn, ["helper", slow, mg_at, "bi_length", [e], [], TY_INT, 0, back, -1])
+    if slow >= 0 {
+        x_bind(back)
+        mg_defer(mg_vn, ["helper", slow, mg_at, "bi_length", [e], [], TY_INT, 0, back, -1])
+    }
     mg_push_acc(TY_INT)
     return false
 }
