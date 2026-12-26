@@ -7,7 +7,8 @@
 #   omg-VERSION-windows-x64.zip       omg.exe for Windows on x86-64
 #   omg-VERSION-c.tar.gz              omg as one C file, for anything else
 #                                     with a compiler
-#   omg-os-VERSION.zip                disk images of OMG OS
+#   omg-os-VERSION.zip                OMG OS with its desktop and programs
+#   omg-os-kernel-VERSION.zip         the kernel and its console alone
 #   omg-language-support-VERSION.vsix the VS Code extension, which has a
 #                                     version of its own
 #   SHA256SUMS                        checksums of all of these
@@ -29,7 +30,8 @@
 # Everything is built in one fixed folder from a clean export of the
 # commit, because a built program holds the paths of its sources. So the
 # same commit gives the same bytes on any machine, apart from the
-# extension, and anyone can check a release by making it again.
+# extension and the number that the file system of OMG OS takes by chance,
+# and anyone can check a release by making it again.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -187,15 +189,52 @@ export PATH=\"\$PWD/bin:\$PATH\"
 \`omg --build\` uses the C compiler too on these systems."
 pack_tar "omg-$VERSION-c"
 
+# os_folder NAME WHAT: a folder for an image of OMG OS, with what starts it.
+os_folder() {
+    mkdir -p "$WORK/$1"
+    cp tools/os/run-qemu.sh tools/os/run-vbox.ps1 LICENSE "$WORK/$1/"
+    cat > "$WORK/$1/README.md" <<EOF
+# OMG OS $VERSION
+
+$2
+
+**It was tried in virtual machines only**, and never on a real PC. Nobody outside
+the project has reviewed its security. Do not write it to a disk that you need.
+
+Start it in QEMU, on Linux or macOS:
+
+\`\`\`sh
+./run-qemu.sh omgos.vhd -m 512M
+\`\`\`
+
+Or in VirtualBox, in PowerShell on Windows:
+
+\`\`\`powershell
+.\\run-vbox.ps1 -VhdPath omgos.vhd
+\`\`\`
+
+What it can do, and how to work on it: <$WEB/blob/v$VERSION/tools/os/README.md>.
+How well each part works: <$WEB/blob/v$VERSION/STATUS.md>.
+EOF
+}
+
 echo "== OMG OS"
-dir="$WORK/omg-os-$VERSION"
-mkdir -p "$dir"
+os_folder "omg-os-$VERSION" "The whole system: the kernel, the desktop, its programs and commands, and
+\`omg\` itself. When it starts for the first time it asks who will use it."
+mkdir -p "$WORK/whole"
+bin/omg tools/os/build_system.omg "$WORK/whole/omgos" >/dev/null
+mv "$WORK/whole/omgos.vhd" "$WORK/omg-os-$VERSION/"
+rm -r "$WORK/whole"
+pack_zip "omg-os-$VERSION"
+
+os_folder "omg-os-kernel-$VERSION" "The kernel alone, on a small disk. It shows its own console, which has
+commands for files, disks, programs and the network, and no desktop."
 # Built first and then run: the builder holds a compiler, and as machine
 # code it takes a second and not a minute.
 bin/omg --build tools/os/build_os.omg tools/os/build_os >/dev/null
-tools/os/build_os "$dir/omgos"
-cp tools/os/README.md tools/os/run-qemu.sh tools/os/run-vbox.ps1 LICENSE "$dir/"
-pack_zip "omg-os-$VERSION"
+tools/os/build_os "$WORK/kernel"
+mv "$WORK/kernel.vhd" "$WORK/omg-os-kernel-$VERSION/omgos.vhd"
+pack_zip "omg-os-kernel-$VERSION"
 
 if [ -n "$EXTENSION" ]; then
     echo "== VS Code extension"
