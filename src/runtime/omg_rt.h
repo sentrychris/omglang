@@ -1390,6 +1390,7 @@ static inline Value omg_sub(Value a, Value b) {
         }
         return omg_int(r);
     }
+    if (a.tag == OMG_FLOAT && b.tag == OMG_FLOAT) return omg_float(a.v.f - b.v.f);
     return omg_sub_slow(a, b);
 }
 
@@ -1409,6 +1410,7 @@ static inline Value omg_mul(Value a, Value b) {
         }
         return omg_int(r);
     }
+    if (a.tag == OMG_FLOAT && b.tag == OMG_FLOAT) return omg_float(a.v.f * b.v.f);
     return omg_mul_slow(a, b);
 }
 
@@ -3961,6 +3963,7 @@ static inline Value omg_add(Value a, Value b) {
         }
         return omg_int(r);
     }
+    if (a.tag == OMG_FLOAT && b.tag == OMG_FLOAT) return omg_float(a.v.f + b.v.f);
     return omg_add_slow(a, b);
 }
 
@@ -4066,6 +4069,7 @@ OMG_NOINLINE static Value omg_add_onto_slow(Value a, Value b, const Value *slot)
 
 static inline Value omg_add_onto(Value a, Value b, const Value *slot) {
     if (__builtin_expect(a.tag == OMG_INT && b.tag == OMG_INT, 1)) return omg_add(a, b);
+    if (a.tag == OMG_FLOAT && b.tag == OMG_FLOAT) return omg_float(a.v.f + b.v.f);
     return omg_add_onto_slow(a, b, slot);
 }
 
