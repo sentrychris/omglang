@@ -1,0 +1,95 @@
+# Handoff: desktop, commands, users, documents, git
+
+State on 2026-12-26. The guides beside the programs say how things work:
+[desktop](../../tools/desktop/README.md), [toolkit](../../tools/ui/README.md),
+[drawing](../../tools/draw/README.md), [login](../../tools/login/README.md),
+[commands](../../tools/unix/README.md), [shell](../../tools/shell/README.md),
+[help](../../tools/help/README.md). Here is what they do not say.
+
+## What nobody has tried
+
+- Anything of this on a real computer. Seen in QEMU, partly in VirtualBox
+  without hardware virtualization: with it, or on Windows, VirtualBox was
+  never tried.
+- A real keyboard, and any keyboard layout by somebody who writes with it.
+- The battery and disk warnings on a real laptop.
+- Real printers for PDF pages; they were sent to made-up printers only.
+- Daily work with `git`, `vi` or the text editor over weeks.
+- The login, `admin` and the locked screen by an attacker from outside. Two
+  threads of the project did it, with 184,000 random system calls as an
+  ordinary user, and found one way to root from the keyboard, which is closed.
+
+## Rules to keep
+
+**Desktop and toolkit**
+- An application is a class that takes the window; `main()` only opens it. So
+  tests run the whole program without a screen: events in, `Window.outline()` and
+  pictures out. Keep it that way for new programs.
+- `set_text()`, `set_on()`, `set_at()` never call the program back; `choose()`
+  does. Compare widgets by id, never with `==`.
+- An attribute of a class with the name of a method of `Widget` (`enter`, `leave`,
+  `spot`, `here`, `parts`, `focus`) or `Rolling` (`left`, `top`) hides it. It fails
+  only in the real program.
+- A widget that keeps a proc which keeps the widget is not given back before
+  the next search for garbage. The shell lost 10 KB with every window that
+  way: set such fields to `none` when it is taken away.
+- `tools/ui/gallery` shows every widget. `ui_test FOLDER --random SEED STEPS`
+  hunts for those that forget to draw themselves anew.
+- Slow work in a window runs in a second copy of the program (`--work`, or a
+  helper) that writes lines into a pipe. The window never waits for a file on
+  a far disk.
+- Times: `time_ms()` can jump back. Every timeout has to cope with it.
+
+**Services that run as root**
+- They never open a file of a user, not even after looking what it is:
+  the owner can put a pipe or a link there in between, and the service
+  stands still for everybody. `tools/lib/theirs.omg` reads it with a process of
+  theirs and a limit of a second.
+- Who asks is told by the system (`tcp_peer_user` on a local socket), never by
+  the request. There is no setuid bit, on purpose.
+- The shell ends a program by the property `_OMG_PROCESS`, which only the
+  window server can write. Whoever could write it could have others ended.
+- The kernel's own console belongs to root and asks nobody, so it takes no keys
+  while `/bin/init` runs.
+
+**Commands**
+- Compare after every change: `tests/unix/compare.py` makes up calls and asks
+  GNU's commands of the machine too. For the shell, `tests/shell/compare.omg
+  random` against dash; for vi, `tests/vi/compare.py` against vim; for git,
+  `tests/git.sh --system`.
+- `file_close` raises an error when the last bytes did not arrive. `mv`, `cp`,
+  `install`, `tar` and `zip` were not looked through for that yet.
+- Never start a suite with `&` from a script: what it starts then ignores
+  Ctrl-C, and the tests of signals fail.
+- A new command, option or program needs its line in `tools/help/pages`; the
+  suite `help` compares both ways.
+- Run `unix` once as somebody who is not root:
+  `setpriv --reuid=65534 --regid=65534 --clear-groups env HOME=/tmp/nb TMPDIR=/tmp/nb tests/run.sh unix`.
+
+**PDF documents** (`tools/pdf`, `tools/apps/documents`)
+- Nothing in a file is to be believed: every loop needs an end and every size
+  a limit. `pdf_test --damage SEED COUNT` hunts.
+- The window never reads the file; `read.omg` does, in a second process.
+- The test collections of other readers come from Debian's and PyPI's source
+  packages. Do not put them into the repository.
+
+## What comes next
+
+Most useful first. None of it is begun unless it says so.
+
+1. **Sleep in the desktop.** The kernel and `tools/power` can do it, the desktop
+   does not offer it yet. The login service has to listen on `/run/power`, send
+   `{"wait": true}` once, lock the screen at `{"sleep": "soon"}` and answer
+   `{"ready": true}` within two seconds. "Sleep" beside "Switch off" goes from the
+   shell to the login service, which writes `{"do": "sleep"}`. Battery and
+   cable in the bar come from `{"mains", "lid", "percent", "used"}`.
+2. **A word when a program crashed.** `/var/log/crash` gets a file for each
+   crash: watch it with inotify, tell the person, and open the report.
+3. **Signatures in git**, through `gpg` or `ssh-keygen -Y` as programs of
+   their own. Until then the settings that ask for them are ignored
+   ([what else git lacks](../../tools/git/README.md)).
+4. **`git daemon` and `git shell`**, and a quarantine for what is pushed.
+5. A window for tasks at set times; `lex`, `yacc` and `m4`; more than one
+   window and colours in `vi`; notes and signing in PDF documents.
+6. The file manager could follow changes with inotify. The last step of an
+   archive, and counting in Disk space, still happen in the window.
