@@ -2716,6 +2716,20 @@ proc test_ppu() {
 
 # === 7. Stereo APU (Direct Sound FIFO A/B + PSG CH1..4 + SOUNDBIAS + CRC) ====
 
+# From the lowest to the highest sample of the last frame, 0 for left and 1 for right.
+proc apu_swing(side) {
+    alloc ab := gba.get_audio_buf()
+    alloc low := 99999
+    alloc high := -99999
+    alloc i := side
+    loop i < gba.get_audio_len() {
+        if ab[i] < low { low := ab[i] }
+        if ab[i] > high { high := ab[i] }
+        i += 2
+    }
+    return high - low
+}
+
 proc test_apu() {
     # Part A: Direct Sound FIFO A (DMA1 + Timer 0, Left) & FIFO B (DMA2 + Timer 1, Right)
     #         + deterministic crc32_audio() + SWI 0x19 SoundBias!
@@ -2840,15 +2854,7 @@ proc test_apu() {
     gba.poke8(0x04000065, 0x82)               # NR14: trigger, freq=0x200 (512)
     gba.step_frame()
     check_eq("PSG CH1 active in SOUNDCNT_X", gba.peek8(0x04000084) & 1, 1)
-    al := gba.get_audio_len()
-    ab := gba.get_audio_buf()
-    alloc ch1_nz := 0
-    i := 0
-    loop i < al {
-        if ab[i] != 0 { ch1_nz += 1 }
-        i += 2
-    }
-    check_true("PSG CH1 produces non-zero audio", ch1_nz > 500)
+    check_true("PSG CH1 is heard", apu_swing(0) > 11000)
     alloc f := 0
     loop f < 16 {
         gba.step_frame()
@@ -2864,18 +2870,20 @@ proc test_apu() {
     gba.poke8(0x0400006D, 0x85)               # NR24: trigger, freq=0x500
     gba.step_frame()
     check_eq("PSG CH2 active in SOUNDCNT_X", gba.peek8(0x04000084) & 2, 2)
-    al := gba.get_audio_len()
-    ab := gba.get_audio_buf()
-    alloc ch2_l_nz := 0
-    alloc ch2_r_nz := 0
+    # The converter's middle has to settle after the change of SOUNDCNT_L. A channel at its
+    # loudest swings over a quarter of the 1024 steps of the converter, and a step is 48
+    # here. The edges of the square go a little further.
     i := 0
-    loop i < al {
-        if ab[i] != 0 { ch2_l_nz += 1 }
-        if ab[i + 1] != 0 { ch2_r_nz += 1 }
-        i += 2
-    }
-    check_true("PSG CH2 Left non-zero", ch2_l_nz > 500)
-    check_eq("PSG CH2 Right silent when panned Left", ch2_r_nz, 0)
+    loop i < 8 { gba.step_frame() i += 1 }
+    alloc swing := apu_swing(0)
+    check_true("PSG CH2 is as loud as a quarter of all on the left", swing > 11000 and swing < 14500)
+    check_true("PSG CH2 is silent on the right", apu_swing(1) < 100)
+    gba.poke16(0x04000082, 0x0001)            # half as loud
+    gba.step_frame()
+    gba.step_frame()
+    alloc half := apu_swing(0)
+    check_true("PSG at 50% is half as loud", half * 2 > swing - 300 and half * 2 < swing + 300)
+    gba.poke16(0x04000082, 0x0002)
     gba.poke8(0x04000069, 0x00)               # silence CH2
 
     # --- CH3: 2-bank 64-sample Wave RAM + GBA 75% force volume ---
@@ -2946,6 +2954,17 @@ proc test_apu() {
         i += 2
     }
     check_true("PSG CH4 LFSR noise toggles pseudorandomly", flips > 20)
+
+    # --- The length, right after the sound is turned on: the first tick comes 1/512 s
+    # later, the second 1/256 s after that. ---
+    gba.poke8(0x04000084, 0x00)
+    gba.poke8(0x04000084, 0x80)
+    gba.poke8(0x04000068, 0x3F)               # NR21: one tick left
+    gba.poke8(0x04000069, 0xF0)
+    gba.poke8(0x0400006D, 0xC5)               # NR24: trigger, with length
+    check_eq("PSG CH2 with one tick left starts", gba.peek8(0x04000084) & 2, 2)
+    gba.step_frame()
+    check_eq("PSG CH2 stops after one tick", gba.peek8(0x04000084) & 2, 0)
     return none
 }
 
@@ -3493,7 +3512,7 @@ proc test_save_state() {
     f := 0
     loop f < 10 { gba.step_frame() f += 1 }
     alloc ref_fb_crc := gba.crc32_fb()
-    alloc ref_au_crc := gba.crc32_audio()
+    alloc ref_au := gba.get_audio_buf()[:gba.get_audio_len()]
     alloc ref_pc := gba.get_pc()
     alloc ref_cyc := gba.get_cycle_count()
     alloc ref_regs := gba.get_regs()
@@ -3510,7 +3529,19 @@ proc test_save_state() {
     f := 0
     loop f < 10 { gba.step_frame() f += 1 }
     check_hex("save_state bit-exact fb_crc", gba.crc32_fb(), ref_fb_crc)
-    check_hex("save_state bit-exact audio_crc", gba.crc32_audio(), ref_au_crc)
+    # The sound goes on from the samples that were heard last, which no state holds: after
+    # 10 frames nothing is left of that but a few steps of 65536.
+    alloc au := gba.get_audio_buf()
+    alloc apart := 0
+    if gba.get_audio_len() != length(ref_au) { apart := 99999 }
+    alloc ai := 0
+    loop ai < length(ref_au) and apart < 99999 {
+        alloc ad := au[ai] - ref_au[ai]
+        if ad < 0 { ad := -ad }
+        if ad > apart { apart := ad }
+        ai += 1
+    }
+    check_true(f"save_state goes on with the same sound ({apart} apart)", apart < 40)
     check_hex("save_state bit-exact PC", gba.get_pc(), ref_pc)
     check_eq("save_state bit-exact cycles", gba.get_cycle_count(), ref_cyc)
     check_hex("save_state bit-exact r13", gba.get_regs()[13], ref_regs[13])
@@ -3700,6 +3731,15 @@ proc flash_order(v) {
 }
 
 proc test_paks() {
+    # --- Past the end: a chip shows the address, a file that is no copy of one nothing ---
+    alloc chip := bytes_repeat(0x55, 0x10000)
+    gba.load_rom(chip)
+    check_hex("The end of a chip", gba.peek16(0x0800FFFE), 0x5555)
+    check_hex("Past the end of a chip", gba.peek16(0x08012468), 0x9234)
+    gba.load_rom(bytes_repeat(0x55, 0x10002))
+    check_hex("The end of a file of an odd size", gba.peek16(0x08010000), 0x5555)
+    check_hex("Past the end of a file of an odd size", gba.peek16(0x08012468), 0)
+
     # --- EEPROM: the file has the bytes in the order in which the game sends them ---
     alloc word := [0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF1]
     alloc rom := make_pak("AXXE", ["EEPROM_V122"], 65536)
