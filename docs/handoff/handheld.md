@@ -1,0 +1,98 @@
+# OMG OS on the Anbernic RG35XXSP: handoff, 2026-12-26
+
+What is where: [`tools/rg35xxsp/README.md`](../../tools/rg35xxsp/README.md) describes the card,
+the program and the controls, [`tools/os/kernel/arm`](../../tools/os/kernel/arm) is what the
+kernel has of its own on ARM. This page has what those two do not say.
+
+## State
+
+- A card starts the handheld by itself, without Anbernic's system. It has two starts with the
+  same program and the same games and saves: a small Linux (the normal one), and OMG OS's own
+  kernel (SELECT held while switching on, or `own=1` in `omgos/choose.txt`).
+- Both have run on **one** real RG35XXSP, the own kernel for ten minutes at a time without a
+  crash. Pokemon Emerald takes 2.73 ms a picture with either, Gold 2.09; there are 16.7. Fast
+  forward with the first good version was 5.6 to 7 times normal speed in Emerald, 10 to 16 in
+  Gold and Red.
+- In the emulated handheld a save was whole at each of 1,247 moments at which the power was cut,
+  the card was pulled out and put back in a game, and the own kernel was stopped in several
+  ways: the small Linux came each time and wrote down why.
+- The next version is written and tested in the emulated handheld, but has never been on a real
+  one: going back with L2, settings that stay, brightness with MENU and the volume keys, colors
+  of a Game Boy Color for old games, mixing of what flickers, patches and cheats. It needs the
+  newer emulators (`tools/gb/history.omg`, `blend.omg`, `patch.omg`, `cheats.omg`). If
+  `tools/rg35xxsp/omgos_sp.omg` has a proc `back_show`, it is in.
+
+## Build the card, and update one
+
+On Debian or Ubuntu with the packages named in the script:
+
+```sh
+tools/rg35xxsp/card/build.sh /tmp/card            # everything, 15 minutes, 5 GB
+tools/rg35xxsp/card/build.sh /tmp/card program    # after changes to our own programs, 3 minutes
+```
+
+- A new card: `omg-os-rg35xxsp.zip`, with an image writer. That erases the whole card.
+- **A card that has games and saves: copy what is in `update/` (or `update.zip`) over it.** Do
+  not touch `save`, `Roms`, `omgos/logs` and `omgos/screen.txt`; the last one has the kind of
+  screen that was found. Keep `omgos/choose.txt` if it was changed. `omgos/kernel` (Linux) is not
+  part of an update, it changes rarely. Compare what was written, and eject the card.
+- **Before that run `card/speed.sh NEW/omgos OLD/omgos`.** A program written by an older
+  `bin/omg` worked, passed all tests and was three times slower. `bin/omg` must be main's.
+- States from the menu belong to a version of the emulators. Try an old one with the new program
+  before an update, or say that one has to save inside of the game first.
+
+## Test it
+
+- `tests/run.sh os-arm` (kernel in QEMU's general machine, 100 s), `handheld-saves`,
+  `handheld-card`, `gb`, `gba`. After changes to shared files in `tools/os/kernel` run `os-arm`
+  too: a proc that both sides have is refused unless `arm/replaced.txt` names it behind its file.
+- The emulated handheld: QEMU 10.2.0 with `card/qemu/qemu-10.2.0.patch`, `rg35xxsp.c` copied to
+  `hw/arm/`, `../configure --target-list=aarch64-softmmu --enable-png --enable-pixman`. Then
+  [`card/qemu/drive.py`](../../tools/rg35xxsp/card/qemu/drive.py) with a copy of
+  `whole-card.img`. The real one has LPDDR3: `MACHINE=chips=lpddr3`. More than three machines
+  on four processors at once make keys come too early for what is on the screen.
+- It shows that the parts fit together. It does not show speed, heat, sound or a missing memory
+  barrier: the kernel for ARM orders every access as x86-64 does (`RAW_ORDERED` in `raw_rt.h`).
+- A fault that comes only now and then: `-icount shift=0,sleep=off -rtc
+  base=2026-01-01,clock=vm` with one core makes it come at the same place each time.
+
+## When something goes wrong on the real one
+
+`omgos/logs/start-NNN-program.txt` has a line every ten seconds with the time of a picture, what
+came late, sound that ran dry, clock and temperature; `-kernel.txt` what the kernel said, and
+`-crash.txt` the last words of the own one. Look for `FAILED`, `crash`, `Charger`, `measured`,
+`loaded in`. An empty file `omgos/measure-own` or `measure-linux` makes the next start with
+that system measure itself once.
+
+## The hardware, and from where that is known
+
+- Allwinner H700 (nearly an H616), 4 Cortex-A53, 1 GiB, 640x480. There are two kinds of
+  screens (a and b) and of memory (LPDDR4, LPDDR3). The tried one has screen b and LPDDR3 at
+  1.2 V: with the 1.1 V of the other kind it crashed within seconds.
+- Values for voltages, clocks and charging come only from Linux and ROCKNIX for this handheld, and
+  the README names the source of each. Keep that rule: never try higher ones to see if it helps.
+- Read Linux's driver for each bit, and give the model in QEMU the registers' values after a
+  reset. SRAM C (bit 24 of 0x03000004) has to be given to the display engine, or the screen
+  stays blue. Registers are read four bytes at a time.
+- 0x40000000 belongs to the start-up code (BL31), the top of memory to U-Boot. The own kernel's
+  last words are at 0x62000000.
+- Linux's sun6i DMA driver has a race when sound stops; `linux-sun6i-dma-race.patch` repairs it.
+- The temperature is Linux's formula for the H616 plus 8 degrees; slower above 85, off at 108.
+
+## Never tried on a real one
+
+- The image for all card sizes (`omg-os-rg35xxsp.zip`); the tried card was made for its size.
+- The other memory and the other screen, any other H700 handheld, and HDMI.
+- Charging from empty to full: the log covers about a minute, 69 % and 36 to 44 degrees.
+- Hours of playing with the own kernel, which is why it is on trial and not the normal start.
+- The version of the program with the repaired speed, at the time of writing.
+
+## What is missing, in the order that seems best
+
+1. Try the next version on the real one, and read `start-NNN-program.txt` afterwards.
+2. Sleep with the lid closed. Neither start has it: the screen is dark, the game stands still, and
+   it switches off after ten minutes.
+3. Make the own kernel the normal start once it has run for hours.
+4. For ARM: `usercopy.omg` (`usercopy_can` returns 0), `ptrace`, `coredump.omg` and
+   `laststop.omg`, which know the registers of x86-64 only; USB; accesses that are ordered only
+   where the kernel needs it.
