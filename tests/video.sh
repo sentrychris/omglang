@@ -393,11 +393,12 @@ window_checks() {
         "$("$TMPDIR_TEST/play" tests/video/high.mp4 --fast 2>&1)"
     # (a busy machine may leave pictures out, so only the time is checked:
     # the clip lasts 1.2 seconds)
-    secs=$("$TMPDIR_TEST/play" tests/video/main.mp4 2>&1 | sed -n 's/.* pictures shown in \([0-9]*\)\..*/\1/p')
+    out=$("$TMPDIR_TEST/play" tests/video/main.mp4 2>&1)
+    secs=$(sed -n 's/.* pictures shown in \([0-9]*\)\..*/\1/p' <<< "$out")
     if [ -n "$secs" ] && [ "$secs" -ge 1 ]; then
         pass "the player keeps the file's time"
     else
-        fail "the player keeps the file's time"
+        fail "the player keeps the file's time" "$out"
     fi
     # A file with sound: it is played where sound can be, and where it
     # cannot the player says so and shows the pictures all the same.

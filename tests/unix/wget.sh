@@ -1,8 +1,8 @@
 # wget asks a small web server (webserver.omg), which writes down what it was asked.
 unset http_proxy https_proxy all_proxy
 try() { tries=0; until "$@"; do [ $tries -lt 100 ] || return 1; sleep 0.1; tries=$((tries+1)); done; }
-webserver 47022 log > /dev/null &
-at=http://127.0.0.1:47022
+webserver 17022 log > /dev/null &
+at=http://127.0.0.1:17022
 try wget -q -t 1 -O ready $at/empty; rm -f ready log
 t() { printf '%s\n' "\$ wget $*"; wget "$@"; echo "= $?"; if [ -f log ]; then cat log; rm log; fi; }
 
@@ -46,7 +46,7 @@ t -q -O - -U me --referer=http://from/ --header='X-A: b' --header 'Accept: text/
 echo "-- who asks"
 t -q -O - --user me --password secret $at/private
 t -q -O - --user me --password wrong $at/private
-t -q -O - http://me:secret@127.0.0.1:47022/private
+t -q -O - http://me:secret@127.0.0.1:17022/private
 t -q -O - $at/private
 t -q -O - --auth-no-challenge --user me --password secret $at/file
 echo "-- cookies"
@@ -66,12 +66,12 @@ t -q -O packed $at/gzip; gzip -dc packed
 echo "-- what goes wrong"
 t
 t --nosuch $at/file
-t http://127.0.0.1:47029/
+t http://127.0.0.1:17029/
 t foo://127.0.0.1/
 t --max-redirect=2 $at/round
 t --max-redirect=0 $at/to
 t -t 2 --waitretry=0 $at/broken
-t -q $at/missing http://127.0.0.1:47029/ $at/file
+t -q $at/missing http://127.0.0.1:17029/ $at/file
 t -O /nosuch/dir/x $at/file
 t --retry-on-http-error=503 --waitretry=0 -q -O - $at/twice
 echo "-- through another one"

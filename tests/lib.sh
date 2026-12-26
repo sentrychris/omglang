@@ -229,7 +229,9 @@ with_display() {
     local pid="" n
     for n in 91 92 93 94 95 96 97 98; do
         [ -e "/tmp/.X11-unix/X$n" ] && continue
-        Xvfb ":$n" -screen 0 640x480x24 -nolisten tcp >/dev/null 2>&1 &
+        # Without -noreset it starts over whenever its last client has left, and drops a
+        # program that connects in the milliseconds this takes.
+        Xvfb ":$n" -screen 0 640x480x24 -nolisten tcp -noreset >/dev/null 2>&1 &
         pid=$!
         for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
             [ -e "/tmp/.X11-unix/X$n" ] && break

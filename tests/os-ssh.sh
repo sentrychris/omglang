@@ -76,7 +76,7 @@ assert_contains "the disk too" "OMG-OS Image Build Complete" "$built"
 trap '' PIPE
 mkfifo "$W/mon"
 for try in 1 2 3 4 5; do
-    PORT=$((20000 + RANDOM % 20000))
+    PORT=$((20000 + RANDOM % 12000))
     : > "$W/log"
     "$QEMU" -m 256M -smp 2 -display none -snapshot -drive "format=raw,file=$W/disk.img" -serial "file:$W/log" -monitor stdio \
         -fw_cfg "name=opt/omgos/cmdline,string=console=serial" \

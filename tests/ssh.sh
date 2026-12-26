@@ -270,7 +270,7 @@ else
         [ "$(id -u)" = 0 ] && mkdir -p /run/sshd
         for kind in one rsa-3072 ecdsa-256 ecdsa-384 ecdsa-521; do
             [ -f "$W/$kind" ] || continue
-            HERE=$((20000 + RANDOM % 20000))
+            HERE=$((20000 + RANDOM % 12000))
             printf '%s\n' "Port $HERE" "ListenAddress 127.0.0.1" "HostKey $W/$kind" "PidFile $W/open.pid" "StrictModes no" "PermitRootLogin yes" \
                 "AuthorizedKeysFile $W/allowed" "UsePAM no" "Subsystem sftp internal-sftp" > "$W/open.conf"
             "$SSHD" -D -f "$W/open.conf" -E "$W/open.log" &

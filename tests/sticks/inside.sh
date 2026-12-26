@@ -3,7 +3,7 @@
 # how far things are. /tmp/said-ada has what the bar and the messages show, and
 # /tmp/said-sticks what the window for sticks does, as a screen reader would read it.
 
-say() { echo "test: sticks: $*" > /dev/kmsg; }
+say() { echo "test: sticks: $*" > /dev/kmsg; echo "sticks: $*" > /tmp/word; }
 until_said() { until grep -q -e "$1" "/tmp/said-$2" 2> /dev/null; do sleep 0.2; done; }
 
 until_said 'An encrypted USB stick' ada

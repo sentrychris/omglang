@@ -115,7 +115,7 @@ osp_qemu apart 4 pti=on &
 
 osp_all=(apart)
 if command -v "$OSP_BOCHS" > /dev/null 2>&1 && command -v Xvfb > /dev/null 2>&1 && [ -r "$OSP_BIOS/bios.bin" ]; then
-    Xvfb -displayfd 5 -screen 0 1280x1024x24 -nolisten tcp 5> "$OSP_W/display" > /dev/null 2>&1 &
+    Xvfb -displayfd 5 -screen 0 1280x1024x24 -nolisten tcp -noreset 5> "$OSP_W/display" > /dev/null 2>&1 &
     osp_xvfb=$!
     for ((i = 0; i < 100; i++)); do
         [ -s "$OSP_W/display" ] && break

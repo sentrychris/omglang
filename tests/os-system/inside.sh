@@ -18,6 +18,10 @@ look() {
     ls -l /home/ada /home/ada/Pictures
     echo "On the screen:"
     tail -c 1500 $said
+    # What the window that this is about has said (also in tests/sticks and tests/installer)
+    for more in /tmp/said-sticks /tmp/said-installer /tmp/said-documents; do
+        [ -e $more ] && echo "$more:" && tail -c 1500 $more
+    done
     tail -n 5 /var/log/desktop.log
     echo "That was it."
 }
@@ -131,8 +135,9 @@ while ps -e -o comm= | grep -q -x files; do sleep 0.2; done
 
 # She fills in a form and saves it, as the same file.
 ada /bin/sh -c 'cp /check/form.pdf /home/ada/form.pdf; chmod 640 /home/ada/form.pdf'
-ada /bin/documents /home/ada/form.pdf &
+ada /bin/env OMG_OUTLINE=/tmp/said /bin/documents /home/ada/form.pdf &
 until_said 'button "form.pdf - Documents".*\[open\]'
+until grep -q 'This document can be filled in' /tmp/said-documents 2> /dev/null; do sleep 0.2; done
 say form
 until [ "$(wc -c < /home/ada/form.pdf)" -gt "$(wc -c < /check/form.pdf)" ]; do sleep 0.2; done
 ls -l /home/ada | grep form > /check/form
@@ -147,6 +152,9 @@ until_said 'button "Letters.*\[open\]'
 say letters
 until [ -s "/home/ada/Letters/to Bob (2).txt" ]; do sleep 0.2; done
 ls -A /home/ada/Letters > /check/letters
+# only what is over can be taken back
+until [ "$(ps -e -o comm= | grep -c -x files)" = 1 ]; do sleep 0.2; done
+sleep 0.5
 say copied
 until [ ! -e "/home/ada/Letters/to Bob (2).txt" ]; do sleep 0.2; done
 ls -A /home/ada/Letters >> /check/letters
@@ -318,8 +326,9 @@ say "end it"
 until grep -q 'textbox "Password" \[focused\]' /tmp/said-desktop 2> /dev/null; do sleep 0.2; done
 sleep 1
 ls /typed > /check/typed 2>&1
-touch /tmp/logged-out
+# Look first: what waits for this file ends when it is there.
 { ps -e -o user=,args= | grep '^ada' | grep -v ' ps '; } > /check/left
+touch /tmp/logged-out
 until [ -s /home/ada/still ] && [ -s /home/ada/minutes ]; do sleep 0.2; done
 say done
 poweroff

@@ -53,7 +53,7 @@ the stick a second later:
 | `2-LOG.TXT` | the kernel's log |
 | `3-WORKS.TXT` | only when the desktop came up |
 | `4-FOUND.TXT` | what the system knows about the computer ([`found.omg`](found.omg)) |
-| `5-ANSWERS.TXT` | what somebody said in the window |
+| `5-ANSWERS.TXT` | what somebody said in the window. It is there as soon as the window is |
 | `6-LIFE.TXT` | a line a minute, and one for each thing that comes, goes or changes |
 | `LOGS\` | what the services said |
 

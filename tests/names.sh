@@ -62,7 +62,7 @@ nm_start() {
     echo "$1" > "$root/proc/sys/kernel/hostname"
     printf 'card Test\nlink up\nstate ok\naddress %s/24\ndns 127.0.0.1\n' "${nm_address:-10.0.0.1}" > "$root/proc/net/status"
     for try in 1 2 3 4 5; do
-        nm_port=$((20000 + RANDOM % 20000))
+        nm_port=$((20000 + RANDOM % 10000))
         timeout 300 "$NM/namesd" --root "$root" --port "$nm_port" --near-port "$nm_near" --server-port "$nm_server" > "$root/log" 2>&1 &
         nm_pid=$!
         for ((i = 0; i < 100; i++)); do
