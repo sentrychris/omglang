@@ -498,6 +498,26 @@ if [ "$(br fonts)" = "found" ]; then
     assert_eq "what a window has around its page: navigator, performance, matchMedia and more, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-around.txt)" \
         "$(br_page --page-only --size 1280x720 tests/browser/pages/js/around.html)"
+    # how deep a call was is up to each browser, and so is what it says of it
+    assert_eq "calls that go too deep, and values that are too large, end with an error, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-deep.txt)" "$(br_page tests/browser/pages/js/deep.html | grep -v '^    at ')"
+    # each line of endless.txt is a script that never ends by itself
+    br_endless() {
+        local n=0 line jobs=""
+        while IFS= read -r line; do
+            n=$((n + 1))
+            printf '<body><script>%s</script>\n' "$line" > "$BR_W/endless$n.html"
+            br_page --script-limit 300 "$BR_W/endless$n.html" > "$BR_W/endless$n.txt" &
+            jobs="$jobs $!"
+            [ $((n % 4)) != 0 ] || { wait $jobs; jobs=""; }
+        done < <(tr -d '\r' < tests/browser/endless.txt)
+        wait $jobs
+        cat "$BR_W"/endless*.txt | sort | uniq -c | sed 's/^ *//'
+    }
+    assert_eq "scripts that never end are stopped, and with them all others of their page" \
+        "$(($(wc -l < tests/browser/endless.txt))) Stopped the scripts of this page: one did not end" "$(br_endless)"
+    assert_eq "JSON.stringify(), as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-json.txt)" "$(br_page tests/browser/pages/js/json.html)"
     assert_eq "crypto.subtle with secret keys: hashes, HMAC, AES, keys from passwords, every mistake, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-keys.txt)" "$(br_page tests/browser/pages/js/keys.html)"
     assert_eq "crypto.subtle with pairs of keys: ECDSA, ECDH, RSA, as in Chromium" \

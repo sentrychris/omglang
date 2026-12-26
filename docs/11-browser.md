@@ -60,6 +60,7 @@ them the JavaScript engine.
 | `--console` | Print what scripts write with `console.log` and its relatives on the terminal, and the errors nothing caught. |
 | `--dump` | Load the page, print it as HTML the way its scripts left it, and leave. Alone or with `--screenshot`. |
 | `--wait MS` | With `--screenshot` or `--dump`: how long timers and requests of scripts may go on before the picture is taken, 3000 when not given. The browser leaves sooner when nothing is waiting. |
+| `--script-limit MS` | With `--screenshot` or `--dump`: how long one script may take, 60000 when not given. After that no script of the page runs any more. |
 | `--private` | Keep nothing of this run, and use nothing of earlier ones. "Private" stands beside the address then. |
 | `--profile DIR` | Remember things in this folder instead of the [usual one](#what-it-remembers). With `--screenshot` and `--dump` nothing is remembered without this. |
 | `--downloads DIR` | Save files in this folder instead of the [usual one](#files-from-the-web). With `--screenshot` and `--dump` no file is saved without this. |
@@ -78,7 +79,7 @@ them the JavaScript engine.
 | Alt+Left, Backspace | Back. |
 | Alt+Right | Forward. |
 | F5, Ctrl+R | Load the page again. |
-| Escape | Stop, or leave the field being typed in. |
+| Escape | Stop (also a [script that does not end](#scripts-that-do-not-end)), or leave the field being typed in. |
 | Arrows, Space, PageUp, PageDown, Home, End | Scroll the page, or the [box that scrolls](#layout) around what was clicked last. The mouse wheel does that with what is below the pointer, with Shift from side to side, and the scroll bars do too. |
 | Ctrl+V | Paste, in the address bar or a text field. |
 | Ctrl+A, Ctrl+C | Select and copy the address. |
@@ -211,7 +212,7 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 
 | File | Lines | What it is |
 | ---- | ----- | ---------- |
-| `browser.omg` | 4,910 | The window: the bar, history, scrolling, the mouse and keys, forms; what scripts ask of the window. |
+| `browser.omg` | 5,040 | The window: the bar, history, scrolling, the mouse and keys, forms; what scripts ask of the window. |
 | `url.omg` | 650 | Addresses: taking them apart, one way to write each host, resolving a relative one, percent escapes. |
 | `net.omg`, `io.omg` | 1,170 | The HTTP/1.1 client; `file:` and `data:` addresses. |
 | `site.omg` | 380 | What a page may do outside of itself, and what it says about where it is. |
@@ -252,7 +253,7 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `paint.omg`, `../draw/canvas.omg` | 4,070 | From boxes to a list of things to draw, and drawing them. |
 | `backdrop.omg` | 320 | What is behind the text of a box: its layers of pictures and gradients, its shadows. |
 | `../draw/gradients.omg`, `shadows.omg`, `filters.omg` | 750 | Colours that run into one another, shadows of boxes, blurring and changing the colours of what is drawn. |
-| `dom.omg` | 10,170 | The page as scripts know it: `document`, elements, events, timers, requests. |
+| `dom.omg` | 10,190 | The page as scripts know it: `document`, elements, events, timers, requests. |
 | `faces.omg` | 360 | Which interface each element has, which properties stand on it, and those that are an attribute under another name. |
 | `lists.omg` | 140 | Lists of nodes, most of which follow what happens to the page. |
 | `children.omg` | 510 | What scripts do to children and texts (`appendChild` to `replaceChildren`, `splitText`), and why it cannot be done. |
@@ -875,7 +876,7 @@ keeps (an array's items, a function's code, a Map's entries).
 A call from script to script does not go deeper in OMG: the caller's
 state is put on a list and the loop goes on in the callee, so deep
 recursion in a script ends with a `RangeError` and not with the
-browser's own stack. Generators and `async` functions are frames that
+browser's own stack ([limits](#scripts-that-do-not-end)). Generators and `async` functions are frames that
 can be set aside and taken up again. An exception is an OMG error
 that `exec`'s caller catches and hands to the nearest `try`.
 
@@ -897,14 +898,14 @@ their own (`lib_regexp.omg`). What it does not have is listed
 | ---- | ----- | ---------- |
 | `parse.omg` | 2,420 | From the text of a script to a tree. |
 | `compile.omg` | 2,890 | From the tree to code for the stack machine. |
-| `core.omg` | 6,330 | Values, objects, the loop that runs the code, the collector. |
+| `core.omg` | 6,520 | Values, objects, the loop that runs the code, the collector. |
 | `lib_base.omg` | 1,830 | `Object`, `Function`, `Symbol`, the errors, `JSON`, `Reflect`, `Proxy`. |
 | `lib_array.omg`, `lib_string.omg` | 3,110 | `Array`; `String`, `Number`, `Math`. |
 | `lib_regexp.omg` | 1,950 | Regular expressions. |
 | `lib_coll.omg`, `lib_typed.omg` | 1,970 | `Map`, `Set` and the weak ones, `Date`; `ArrayBuffer`, typed arrays, `DataView`, `TextEncoder`. |
 | `lib_iter.omg` | 320 | What every iterator can do: `map`, `filter`, `take` and so on. |
 | `lib_new.omg` | 560 | What came since 2023, such as `toSorted()`, `Object.groupBy()` and sets that are compared, and what is there for old pages. |
-| `lib_promise.omg` | 850 | Promises, `async`, timers and the queue of small tasks. |
+| `lib_promise.omg` | 870 | Promises, `async`, timers and the queue of small tasks. |
 | `lib_module.omg` | 550 | Modules: which name of one is which variable of another, and the order in which they run. |
 | `engine.omg`, `run.omg` | 300 | The engine as one module to import; the command-line program. |
 
@@ -1058,9 +1059,34 @@ was a collector and ends at 65 MB with it.
 An element lives as long as it is in the document or a script holds
 it or any element of its tree, and with it the listeners on it and
 the properties scripts gave it. `WeakMap`, `WeakSet` and `WeakRef` are
-weak. A script that never returns is never collected under, and a
+weak. Nothing is freed while a script is still running, and a
 closure keeps every variable of the function it was made in, not only
 the ones it names.
+
+### Scripts that do not end
+
+A page can hold `while (true) { }`, by mistake or on purpose. The engine
+counts turns of loops and calls, and every 5 to 50 milliseconds it asks the
+browser whether to go on (`set_watch()` in `core.omg`). The browser then
+looks at its window. What the user does in the meantime is kept until the
+script ends. When one has been running for three seconds, the status line
+says so, and Escape stops it. From then on no script of the page runs,
+no `catch` and no `finally` either; F5 loads the page anew. Closing the
+window works all the time. All that promises have to do after a script
+counts as a part of it, and so does what the engine does by itself for
+long, such as making a key from a password.
+
+Memory has limits as well. The scripts of a page may take half of what the
+computer has, and never more than 4 GB; one that wants more is stopped the
+same way. This is known on Linux and OMG OS only, from `/proc/self/statm`. A
+string has at most 268,435,456 characters and an array 50,000,000 items on
+every system. A script that wants more gets a `RangeError`.
+
+Functions may call each other 6,000 deep. Where a method of the engine stands
+between them (`forEach`, `sort`, a getter, `toJSON`), 230 are the most, or
+115 where the method itself has to clean up after an error. Then comes a
+`RangeError` that scripts can catch. An element of the page is at most 512
+deep, as in Chromium: what would be deeper stands beside it.
 
 ### What has been run
 
@@ -1232,11 +1258,16 @@ JavaScript engine. Nothing in it needs the network or a screen.
   One of them, `differences.js`, is the other way round: it holds
   what this engine knowingly does differently, with its own answers,
   so that a change in any of them is seen.
-- **Scripts in pages**: four pages whose scripts read and change the
+- **Scripts in pages**: some fifty pages whose scripts read and change the
   tree, send events, fill in forms, set timers, ask for styles and
   sizes, and use `fetch`, `XMLHttpRequest` and cookies against the
   test server. They print what they find with `console.log`, and what
   they must print is what Chromium prints for the same page.
+- **Scripts that want too much**: functions that call themselves through
+  every part of the engine and values that are too large, as in Chromium
+  (`pages/js/deep.html`); 18 scripts that never end (`endless.txt`), each of
+  which has to be stopped; and a user made of text that presses Escape and
+  closes the window while one runs (`stuck.script`).
 - **The collector**: every one of those scripts and pages is run a
   second time with `--collect-always`, which collects after every
   script and every timer, and must print the same. A script and a

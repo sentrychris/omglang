@@ -183,6 +183,12 @@ with Shift it goes across
 not a box that hides what is too long
 keys go to what was clicked last, and out from there
 the thumb of a bar goes with the mouse, and beside it a click goes on by a page" "$(br_at_window rolling start)"
+    assert_eq "scripts that take long or for ever: nothing is lost, and Escape ends them" "what the user does while a script runs is not lost
+the user is told that one does not end
+Escape ends it, and with it all scripts of the page
+the next page runs
+one that never ends while its page loads
+a window can be closed while one runs" "$(br_at_window stuck start)"
     printf '#!/bin/sh\nexec "%s/browser" "$@"\n' "$BR_W" > "$BR_W/direct"
     chmod +x "$BR_W/direct"
     assert_eq "files are saved while the page goes on" "a page may save one file, and goes on where it was
