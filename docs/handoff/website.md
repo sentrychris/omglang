@@ -46,11 +46,18 @@ every file with what is live. To go back, revert the commit there.
 - No games that are sold, no pictures of them and no names. STAR BOY and HYPER
   STAR ADVANCE are the project's own.
 - Short sentences that somebody understands who has never written a compiler.
+- No file called `gpt.js`, `ads.js` or the like: ad blockers stop scripts by their
+  names, whatever is in them. That stopped the GPT trainer for its first visitors.
 
 ## What is left
 
-- Never tried in Safari or on a real phone. Chromium and Firefox were.
+- Never tried in Safari or on a real phone. Chromium and Firefox were, and
+  Chrome and Edge on Windows and WebKit on Linux by the workflow "Website in
+  other browsers". Run it after every new playground: Chrome on Windows gives a
+  page less room than Chromium on Linux, and once stopped every program on JS.
 - The film and the pictures of OMG OS were made before its newest changes.
-- If the page still says that OMG OS has no Wi-Fi and no sleep, or that its
-  kernel for the handheld is not on `main`: all three are there now, with the
-  limits that [STATUS.md](../../STATUS.md) names.
+- The two Game Boy games run on a build from before the emulators got their
+  menus, cheats and cable: the new one is half as large again, for nothing that
+  the page shows.
+- The front page, "What's new" and the page of OMG OS name the release 0.2.0 and
+  link to its files. The next release needs its number there.
