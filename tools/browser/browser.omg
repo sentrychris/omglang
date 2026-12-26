@@ -62,6 +62,7 @@ import "../draw/font.omg" as font
 import "../draw/canvas.omg" as gfx
 import "html.omg" as html
 import "tree.omg" as tree
+import "flat.omg" as flat
 import "css.omg" as css
 import "layout.omg" as lay
 import "paint.omg" as paint
@@ -617,7 +618,7 @@ proc reflow_inner() {
     } elif stale_styles != false and styled {
         # a script changed a corner of the page
         for r in stale_styles {
-            css.restyle(r[0], r[1])
+            css.restyle(r)
         }
     } else {
         css.style_tree(doc, view_w(), view_h())
@@ -704,7 +705,7 @@ proc style_again(due) {
     alloc much := 0
     try {
         for way in everything ? [way_to(doc.root)] : ways_to(due) {
-            much := u.max(much, css.renew(way[0], way[1]))
+            much := u.max(much, css.renew(way))
         }
     } except e {
         trip(e)
@@ -724,11 +725,12 @@ proc style_again(due) {
 proc ways_to(due) {
     alloc ways := []
     for it in due {
-        alloc way := way_to(it[0])
-        if it[1] == 2 and length(way[0]) > 1 {
-            way := [part[:-1] for part in way]
+        alloc node := it[0]
+        if it[1] == 2 {
+            node := js_on and has_key(node, "nid") ? dom.shown_in(node) : flat_parent(node)
         }
-        if length(way[0]) > 0 {
+        alloc way := node == false or node.t != 1 ? way_to(it[0]) : way_to(node)
+        if way != false {
             append(ways, way)
         }
     }
@@ -744,13 +746,22 @@ proc ways_to(due) {
     return out
 }
 
-# The elements from the root down to this one, and where each stands among the
-# children of what is around it.
+# What an element stands in on a page without scripts, false for the root.
+proc flat_parent(node) {
+    alloc line := line_of(node)
+    return length(line) < 2 ? false : line[1]
+}
+
+# Where an element stands, for css.restyle(); false when it is shown nowhere.
 proc way_to(node) {
     if js_on and has_key(node, "nid") {
-        return dom.chain_of(node)
+        return dom.way_of(node)
     }
     alloc way := line_of(node)[::-1]
+    if length([1 for up in way if has_key(up, "shadow")]) > 0 {
+        # nothing there knows what it stands in: all is worked out again
+        return [[doc.root], [0], false, false]
+    }
     alloc places := []
     alloc kids := doc.kids
     for up in way {
@@ -761,7 +772,7 @@ proc way_to(node) {
         append(places, i)
         kids := up.kids
     }
-    return [way, places]
+    return length(way) == 0 ? false : [way, places, false, false]
 }
 
 # What is right in fields may have changed with the page: the styles that
@@ -772,7 +783,7 @@ proc fields_again() {
         return false
     }
     for way in ways_to(field_changes()) {
-        css.restyle(way[0], way[1])
+        css.restyle(way)
     }
 }
 
@@ -802,8 +813,8 @@ proc keep_focus() {
     if node == false or doc == false or root == false or not styled {
         return false
     }
-    alloc way := way_to(node)[0]
-    alloc gone := length([1 for up in way if not has_key(up, "style") or css.get(up.style, "display") == "none"]) > 0
+    alloc way := line_of(node)
+    alloc gone := length(way) == 0 or length([1 for up in way if not has_key(up, "style") or css.get(up.style, "display") == "none"]) > 0
     if gone or css.get(node.style, "visibility") != "visible" or (js_on ? not dom.focusable(node) : is_off(node)) {
         if js_on {
             js_do(proc() { return dom.move_focus(false) })
@@ -885,6 +896,9 @@ proc index_details(node) {
                 details["" + k.inside] := node
             }
             index_details(k)
+            if has_key(k, "shadow") {
+                index_details(k.shadow)
+            }
         }
     }
 }
@@ -894,6 +908,9 @@ proc hide_nonces(node) {
         if k.t == 1 {
             csp.hide_nonce(k)
             hide_nonces(k)
+            if has_key(k, "shadow") {
+                hide_nonces(k.shadow)
+            }
         }
     }
 }
@@ -924,6 +941,7 @@ proc show_document(bytes, charset, address, policy, says, boxes) {
     csp.add(says, false)
     alloc [name, told] := charsets.of_page(bytes, charset)
     alloc d := tree.begin(charsets.decoded(name, bytes), may_script())
+    tree.allow_shadows(true)
     d.charset := name
     d.told := told
     # with scripts the page is read as far as the first of them, and dom.omg
@@ -1165,12 +1183,94 @@ proc load_styles() {
     css.set_scripts(may_script())
     if may_script() {
         # what a page says to browsers without scripts is not for this one
-        css.add_sheet(string_bytes("noscript { display: none !important }"), 0, -1, false)
+        css.add_sheet(string_bytes(FOR_NO_SCRIPTS), 0, -1, false)
     }
     sheet_count := 0
+    read_sheets(doc)
+    if js_on {
+        read_adopted(dom.adopted(doc))
+        dom.tell_links(false)
+    }
+    css.set_base(base_url)
+    shadow_styles(true)
+    unstyled := halt
+    return true
+}
+
+proc read_adopted(list) {
+    for own in list {
+        if not own.off {
+            add_sheet(string_bytes(own.text), base_url, media_of(own.media == false ? "" : own.media), 0, false, false, "")
+        }
+    }
+}
+
+# Read the rules of the shadow trees: of `all`, or of those that have others than before.
+# Many elements have the same, as those of one kind: that is read once.
+proc shadow_styles(all) {
+    for root in js_on ? dom.shadow_roots() : roots_below(doc, []) {
+        if root.book != false and not all {
+            continue
+        }
+        alloc adopts := js_on ? dom.adopted(root) : []
+        alloc key := sheets_key(root, adopts)
+        root.book := key == "" ? false : css.book_of(key)
+        if root.book == false {
+            css.begin_book()
+            if may_script() {
+                css.add_sheet(string_bytes(FOR_NO_SCRIPTS), 0, -1, false)
+            }
+            read_sheets(root)
+            read_adopted(adopts)
+            css.set_base(base_url)
+            root.book := css.end_book(key == "" ? "one of its own" : key)
+        }
+    }
+    if js_on {
+        dom.tell_links(false)
+    }
+}
+
+proc roots_below(node, out) {
+    for k in node.kids {
+        if k.t == 1 {
+            if has_key(k, "shadow") {
+                append(out, k.shadow)
+                roots_below(k.shadow, out)
+            }
+            roots_below(k, out)
+        }
+    }
+    return out
+}
+
+# What the sheets of a shadow tree say, as one text; "" when they have to be read each
+# time, as those that come from elsewhere.
+proc sheets_key(root, adopts) {
+    alloc nodes := []
+    collect_styles(root, nodes)
+    alloc parts := []
+    for node in nodes {
+        alloc now := js_on ? dom.sheet_says(node) : false
+        if node.tag != "style" or not dom.is_css(node) or not may_style(node) {
+            return ""
+        }
+        node.sheet := true
+        append(parts, f"{now != false and now.off} {now != false and now.media != false ? now.media : has_key(node.attrs, "media") ? node.attrs["media"] : ""}\n{now != false and now.text != false ? now.text : html.text_of(node)}\0")
+    }
+    for own in adopts {
+        append(parts, f"own {own.off} {own.media}\n{own.text}\0")
+    }
+    return "sheets " + list_join(parts, "")
+}
+
+alloc FOR_NO_SCRIPTS := "noscript { display: none !important }"
+
+# Read the sheets of the page, or of the shadow tree under `top`.
+proc read_sheets(top) {
     alloc set := has_key(doc, "told") and doc.told ? doc.charset : ""
     alloc nodes := []
-    collect_styles(doc, nodes)
+    collect_styles(top, nodes)
     for node in nodes {
         if halt {
             break
@@ -1202,17 +1302,6 @@ proc load_styles() {
             }
         }
     }
-    if js_on {
-        for own in dom.adopted() {
-            if not own.off {
-                add_sheet(string_bytes(own.text), base_url, media_of(own.media == false ? "" : own.media), 0, false, false, "")
-            }
-        }
-        dom.tell_links(false)
-    }
-    css.set_base(base_url)
-    unstyled := halt
-    return true
 }
 
 # The number of a media query for css.omg, -1 when it always holds
@@ -1375,6 +1464,9 @@ proc shown_pictures(node, out) {
             append(out, [k, []])
         } elif k.t == 1 and (k.tag != "noscript" or not may_script()) {
             shown_pictures(k, out)
+        }
+        if has_key(k, "shadow") {
+            shown_pictures(k.shadow, out)
         }
     }
     return out
@@ -1964,7 +2056,9 @@ proc complete(again, scroll_to) {
         js_title()
     }
     if not js_on {
-        forms.settle(forms.survey(doc))
+        for root in [doc] + roots_below(doc, []) {
+            forms.settle(forms.survey(root))
+        }
     }
     if not js_on {
         size_pictures()
@@ -2061,13 +2155,7 @@ proc anchor(node, name) {
 proc line_of(node) {
     alloc out := []
     if js_on and has_key(node, "nid") {
-        loop node != false and node.t != 9 {
-            if node.t == 1 {
-                append(out, node)
-            }
-            node := dom.parent_of(node)
-        }
-        return out
+        return dom.shown_line(node)[::-1]
     }
     line_to(doc, uid_of(node), out)
     return out
@@ -2076,7 +2164,7 @@ proc line_of(node) {
 # The same for a page without scripts, whose nodes know nothing of what is
 # around them.
 proc line_to(node, uid, out) {
-    for k in node.kids {
+    for k in flat.kids_of(node) {
         if has_key(k, "uid") and k.uid == uid or k.t == 1 and line_to(k, uid, out) {
             if k.t == 1 {
                 append(out, k)
@@ -2710,12 +2798,33 @@ proc form_of(node) {
 # What forms.survey() says of a field, or false.
 proc known(node) {
     uid_of(node)
-    for it in forms.survey(doc) {
+    for it in forms.survey(tree_of(node)) {
         if has_key(it.node, "uid") and it.node.uid == node.uid {
             return it
         }
     }
     return false
+}
+
+# The page or the shadow tree that a node stands in.
+proc tree_of(node) {
+    alloc roots := roots_below(doc, [])
+    if length(roots) == 0 {
+        return doc
+    }
+    if js_on and has_key(node, "nid") {
+        return dom.top_of(node)
+    }
+    for root in roots {
+        if stands_in(root, uid_of(node)) {
+            return root
+        }
+    }
+    return doc
+}
+
+proc stands_in(root, uid) {
+    return length([1 for k in root.kids if has_key(k, "uid") and k.uid == uid or k.t == 1 and stands_in(k, uid)]) > 0
 }
 
 # Is a field out of use, by itself or by a <fieldset> around it?
@@ -2731,7 +2840,7 @@ proc send_from(field) {
     if form == false {
         return false
     }
-    alloc [by, alone] := forms.on_enter(doc, form)
+    alloc [by, alone] := forms.on_enter(tree_of(form), form)
     if by == false {
         return alone ? send(form, false, true) : false
     }
@@ -2749,7 +2858,7 @@ proc send(form, by, asking) {
             return false
         }
         form.sending := true
-        for it in forms.fields_of(doc, form) {
+        for it in forms.fields_of(tree_of(form), form) {
             it.node.tried := true
         }
         alloc goes := forms.is_lax(form, by) or is_right(form)
@@ -2768,7 +2877,7 @@ proc send(form, by, asking) {
 # Is there nothing wrong with what stands in a form? The user hears of the
 # first field where there is, unless the page takes care of that itself.
 proc is_right(form) {
-    alloc wrong := forms.wrong_in(doc, form)
+    alloc wrong := forms.wrong_in(tree_of(form), form)
     alloc left := [it for it in wrong if js_event(it[0], "invalid", false, true, {}, "Event")]
     if length(left) > 0 {
         complain(left[0][0], checks.message(left[0][1]))
@@ -2785,7 +2894,7 @@ proc send_form(form, by) {
         return end_dialog(form, by)
     }
     alloc set := forms.charset(form, doc.charset)
-    alloc entries := js_on ? js_do(proc() { return dom.entries_for(form, by, set) }) : forms.entries(doc, form, by, set)
+    alloc entries := js_on ? js_do(proc() { return dom.entries_for(form, by, set) }) : forms.entries(tree_of(form), form, by, set)
     if entries == false {
         return false
     }
@@ -2831,7 +2940,7 @@ proc send_form(form, by) {
 # <form method=dialog> closes the dialog that it stands in.
 proc end_dialog(form, by) {
     alloc around := false
-    for dialog in html.find_all(doc, "dialog", []) {
+    for dialog in html.find_all(tree_of(form), "dialog", []) {
         for one in html.find_all(dialog, "form", []) {
             if uid_of(one) == uid_of(form) and has_key(dialog.attrs, "open") {
                 around := dialog
@@ -2973,12 +3082,18 @@ proc set_focus(node) {
 }
 
 # :focus and its relatives. Fields where text goes always show that they have
-# the keyboard.
+# the keyboard. Who has a shadow tree has the focus with what is in there.
 proc focus_shows(node) {
+    alloc around := node == false ? [] : line_of(node)
     alloc on := node == false ? [] : [node]
+    for up in around {
+        if has_key(up, "shadow") and stands_in(up.shadow, uid_of(on[-1])) {
+            append(on, up)
+        }
+    }
     in_state("focus", on)
-    in_state("focus-visible", on)
-    in_state("focus-within", node == false ? [] : line_of(node))
+    in_state("focus-visible", on[:1])
+    in_state("focus-within", around)
 }
 
 proc is_text_field(node) {
@@ -3615,7 +3730,7 @@ proc by_id(node, id) {
 # The field a <label> speaks for, or false.
 proc labelled(node) {
     if has_key(node.attrs, "for") {
-        alloc c := by_id(doc, node.attrs["for"])
+        alloc c := by_id(tree_of(node), node.attrs["for"])
         if c != false and (c.tag == "input" or c.tag == "select" or c.tag == "textarea") {
             return c
         }
@@ -3782,7 +3897,7 @@ proc toggle(node) {
     }
     alloc form := form_of(node)
     alloc name := has_key(node.attrs, "name") ? node.attrs["name"] : ""
-    for it in name == "" ? [] : forms.survey(doc) {
+    for it in name == "" ? [] : forms.survey(tree_of(node)) {
         alloc same := form == false ? it.form == false : it.form != false and it.form.fno == form.fno
         if same and forms.kind_of(it.node) == "radio" and has_key(it.node.attrs, "name") and it.node.attrs["name"] == name {
             it.node.checked := false
@@ -4105,7 +4220,7 @@ proc activate(node) {
         if form != false and js_on {
             js_do(proc() { return dom.reset_form(form) })
         } elif form != false {
-            forms.reset(doc, form)
+            forms.reset(tree_of(form), form)
             set_focus(false)
             dirty := true
         }
@@ -4473,6 +4588,8 @@ proc js_refresh() {
     pictures_due := true
     if d[1] and halt == false {
         load_styles()
+    } elif d[3] {
+        shadow_styles(false)
     }
     number_details()
     js_title()
@@ -4498,15 +4615,20 @@ proc js_restyle() {
     if d[1] or d[2] == false {
         if d[1] and halt == false {
             load_styles()
+        } elif d[3] {
+            shadow_styles(false)
         }
         number_details()
         js_title()
         reflow()
         return true
     }
+    if d[3] {
+        shadow_styles(false)
+    }
     try {
         for r in d[2] {
-            css.restyle(r[0], r[1])
+            css.restyle(r)
         }
         fields_again()
         layout_stale := true
@@ -4586,6 +4708,8 @@ proc js_scripts() {
     alloc d := dom.take_dirty()
     if d[1] and not halt {
         load_styles()
+    } elif d[3] {
+        shadow_styles(false)
     }
     number_details()
     js_title()
@@ -4999,6 +5123,11 @@ proc js_focus(node) {
         set_focus(false)
     } elif node.t == 1 and is_text_field(node) {
         set_focus(node)
+    } elif node.t == 1 {
+        # (keys do nothing there yet)
+        set_focus(false)
+        dom.set_focus(node)
+        focus_shows(node)
     }
     return true
 }
