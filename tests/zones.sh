@@ -11,14 +11,24 @@ cd "$REPO_ROOT"
 
 ZONES_W="$TMPDIR_TEST/zones"
 mkdir -p "$ZONES_W/files"
-# Git Bash would make a path of Windows out of Europe/Berlin.
-export MSYS2_ENV_CONV_EXCL=TZ
 
 section "The time zone of the machine"
 
 "$OMG_NATIVE" --build tests/zones/clock.omg "$ZONES_W/clock" >/dev/null
+# zones_run <zone> <program> [arguments]: with that zone in TZ.
+zones_run() {
+    local zone="$1" program="$2"
+    shift 2
+    if [ -z "$OMG_WINDOWS" ]; then
+        TZ="$zone" "$program" "$@"
+    else
+        [ -f "$program.exe" ] && program="$program.exe"
+        MSYS2_ENV_CONV_EXCL=OMG_ZONE OMG_ZONE="$zone" "$ZONES_W/with" "$program" "$@"
+    fi
+}
+[ -z "$OMG_WINDOWS" ] || "$OMG_NATIVE" --build tests/zones/with.omg "$ZONES_W/with" >/dev/null
 # The 26th of December 2026 and the 1st of July 2027.
-zones_at() { TZ="$1" "$ZONES_W/clock" 1798281000 1814400000 2>&1 | tr -d '\r'; }
+zones_at() { zones_run "$1" "$ZONES_W/clock" 1798281000 1814400000 2>&1 | tr -d '\r'; }
 
 utc="2026-12-26 10:30:00 +0000 UTC
 2027-07-01 00:00:00 +0000 UTC"
@@ -31,10 +41,10 @@ assert_eq "one without a summer" "2026-12-26 20:00:00 +0930 ACST
 2027-07-01 09:30:00 +0930 ACST" "$(zones_at ACST-9:30)"
 assert_eq "a name that nobody knows is UTC" "$utc" "$(zones_at Mars/Base)"
 assert_eq "interpreted" "$berlin" \
-    "$(TZ=Europe/Berlin "$OMG_NATIVE" --vm tests/zones/clock.omg 1798281000 1814400000 | tr -d '\r')"
+    "$(zones_run Europe/Berlin "$OMG_NATIVE" --vm tests/zones/clock.omg 1798281000 1814400000 | tr -d '\r')"
 if command -v node >/dev/null 2>&1; then
     "$OMG_NATIVE" --emit-js tests/zones/clock.omg "$ZONES_W/clock.js" >/dev/null
-    assert_eq "in JavaScript" "$berlin" "$(TZ=Europe/Berlin node "$ZONES_W/clock.js" 1798281000 1814400000 | tr -d '\r')"
+    assert_eq "in JavaScript" "$berlin" "$(zones_run Europe/Berlin "$(command -v node)" "$ZONES_W/clock.js" 1798281000 1814400000 | tr -d '\r')"
 fi
 
 # Without TZ it is what the system says.
@@ -43,7 +53,7 @@ zone=$(env -u TZ "$OMG_NATIVE" "$ZONES_W/zone.omg" | tr -d '\r')
 if [ -n "$OMG_WINDOWS" ]; then
     assert_eq "Windows gives a rule: $zone" "ok" \
         "$(printf '%s\n' "$zone" | grep -Eq '^(UTC0|(<[+-][0-9]{2,4}>-?[0-9]+(:[0-9]{2})?){1,2}(,M[0-9.]+(/[0-9:]+)?){0,2})$' && echo ok)"
-    assert_eq "and that is a zone" "$(TZ="$zone" "$ZONES_W/clock" 1798281000 | tr -d '\r')" \
+    assert_eq "and that is a zone" "$(zones_run "$zone" "$ZONES_W/clock" 1798281000 | tr -d '\r')" \
         "$(env -u TZ "$ZONES_W/clock" 1798281000 | tr -d '\r')"
 else
     assert_eq "the system has a file" ":/etc/localtime" "$zone"
