@@ -324,6 +324,8 @@ Some cartridges have more than buttons. All of these may be left alone:
 | `set_sgb(on)` | GB | Whether games that are loaded from now on get the adapter for the Super Nintendo, if they know it. Many black and white games have colours for it. Off until the first call |
 | `has_sgb()` | GB | Whether the game that runs has it |
 | `show_sgb_colours(on)` | GB | Whether its colours are shown, or those of `set_palette`; on at the start |
+| `set_gbc_colours(how)` | GB | A black and white game in the colours that a Game Boy Color gives it: 0 not at all, 1 by its title, 2 to 13 as with a button held at the start (up, up and A, up and B, then left, down, right). `set_palette` then chooses between the console's screen and stronger colours |
+| `has_gbc_colours()` | GB | Whether a Game Boy Color has colours just for this game: it knows 93 titles, all sold by Nintendo |
 
 `get_sram()` and `load_sram(bytes)` are the content of a `.sav` file. Set the
 computer's clock first: a year before 2020 (GB) or 2000 (GBA) counts as a
