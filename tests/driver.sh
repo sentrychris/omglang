@@ -118,8 +118,8 @@ fi
 
 # What compiling needed is given back before the program starts. This one
 # is a large program that says how much memory it has of its own, next to
-# the most that the process ever had. It is a third, for the machine code and
-# the data; it was over three quarters when nothing was given back.
+# the most that the process ever had. It is a twentieth, for the machine code
+# and the data; it was over three quarters when nothing was given back.
 if omg_linux; then
     cat > "$TMPDIR_TEST/large.omg" <<EOF
 ;;;omg
@@ -135,7 +135,7 @@ proc line(name) {
 }
 alloc now := line("RssAnon")
 alloc most := line("VmHWM")
-emit now * 5 < most * 2 ? "small" : f"{now} of {most} kB"
+emit now * 10 < most ? "small" : f"{now} of {most} kB"
 EOF
     assert_stdout "the memory the compiler used is given back" "small" "$OMG_NATIVE" "$TMPDIR_TEST/large.omg"
 fi
