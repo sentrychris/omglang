@@ -64,6 +64,13 @@ want=$(tr -d '\r' < tests/video/high.mp4.frames)
 assert_eq "a High profile file decodes to the pictures ffmpeg gets" "$want" \
     "$(frames_of "$TMPDIR_TEST/mp4info" tests/video/high.mp4 --frames)"
 
+# Clips with settings of the encoder picked at random (tests/video/README.md
+# says how these seven were chosen).
+for clip in tests/video/clips/*.mp4; do
+    assert_eq "$(basename "$clip") decodes to the pictures ffmpeg gets" "$(tr -d '\r' < "$clip.frames")" \
+        "$(frames_of "$TMPDIR_TEST/mp4info" "$clip" --frames)"
+done
+
 # A raw High profile stream with B pictures: there is no file around it
 # to say when each picture is shown, so the decoder must put them in
 # order itself.
