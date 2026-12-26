@@ -15,6 +15,8 @@
 # back near the others now and then (turn_catch_up): with nobody to share with, being
 # behind means nothing, and later it would be an advantage over others for as long.
 #
+# None of this is for tasks that have to run at once: see urgent.omg.
+#
 # The tasks that are ready are in a queue by their turn. Those that sleep until some
 # time are in one of two others, by the tick of the clock or by the cycle. Each is a
 # binary heap: the first is known at once, and the others are half sorted. So it
@@ -26,6 +28,8 @@
 alloc QUEUE_READY       := 0              # by TASK_TURN
 alloc QUEUE_TICKS       := 1              # by the tick at which it wakes up
 alloc QUEUE_CYCLES      := 2              # by the time stamp
+alloc QUEUE_URGENT      := 3              # ready as well: see urgent_put
+alloc QUEUES            := 4
 alloc QUEUE_BYTES       := 16400          # (TASK_MAX + 1) * 16: a key and a slot. The first
                                           # one is the number of those that follow.
 alloc QUEUE_SLOT        := 8
@@ -43,7 +47,7 @@ alloc turn_news         := 0              # an interrupt has made somebody ready
 alloc turn_bound        := 0              # tasks that may not run on every core
 
 proc turns_init() {
-    turn_queues := kcalloc(3 * QUEUE_BYTES)
+    turn_queues := kcalloc(QUEUES * QUEUE_BYTES)
     return turn_queues != 0
 }
 
@@ -55,6 +59,11 @@ proc queue_at(queue) {
 
 proc queue_count(queue) {
     return __peek64(queue_at(queue))
+}
+
+# How many tasks are ready to run.
+proc turns_ready() {
+    return queue_count(QUEUE_READY) + queue_count(QUEUE_URGENT)
 }
 
 # The slot of the first one, or -1.
@@ -172,6 +181,8 @@ proc turn_charge(row, slot, now) {
     __poke64(row + CO_BUSY, __peek64(row + CO_BUSY) + ran)
     alloc s := sched_slot_ptr(slot)
     __poke64(s + TASK_CYCLES, __peek64(s + TASK_CYCLES) + ran)
+    urgent_charge(row, s, ran, now)
+    if __peek64(s + TASK_URGENT) != 0 { return 0 }
     ran := min2(ran, TURN_LONGEST_US * tsc_per_us)
     __poke64(s + TASK_TURN, __peek64(s + TASK_TURN) + __lsr(ran * __peek64(s + TASK_COST), 16))
     if turn_now - __peek64(s + TASK_TURN) > TURN_BEHIND_US * tsc_per_us { turn_catch_up(slot) }
@@ -240,12 +251,24 @@ proc turn_move(slot, by) {
 # A task can run from now on.
 proc turn_ready(slot) {
     queue_drop(slot)
+    turn_queue(slot, 0)
     alloc s := sched_slot_ptr(slot)
+    if sched_in_irq != 0 { turn_news := 1 }         # see sched_irq_leave
+    if __peek64(s + TASK_URGENT) != 0 {
+        __poke64(s + TASK_STINT, 0)
+        return urgent_call(slot)
+    }
+    return __peek64(s + TASK_CORES) != 0 ? turn_call(__peek64(s + TASK_CORES)) : 0
+}
+
+# Put it into the queue where it belongs. With `front` it was running, and it comes first
+# among those that are as urgent.
+proc turn_queue(slot, front) {
+    alloc s := sched_slot_ptr(slot)
+    __poke64(s + TASK_STATE, TASK_READY)
+    if __peek64(s + TASK_URGENT) != 0 { return urgent_put(slot, front) }
     alloc least := turn_among(__peek64(s + TASK_CORES)) - TURN_CREDIT_US * tsc_per_us
     if __peek64(s + TASK_TURN) - least < 0 { __poke64(s + TASK_TURN, least) }
-    __poke64(s + TASK_STATE, TASK_READY)
-    if sched_in_irq != 0 { turn_news := 1 }         # see sched_irq_leave
-    if __peek64(s + TASK_CORES) != 0 { turn_call(__peek64(s + TASK_CORES)) }
     return queue_put(QUEUE_READY, slot, __peek64(s + TASK_TURN))
 }
 
@@ -282,12 +305,23 @@ proc turn_may_run_on(slot, core) {
     return cores == 0 or (__lsr(cores, core) & 1) != 0
 }
 
-# Whose turn it is on this core, or -1 if nobody is ready.
+# Whose turn it is on this core, or -1 if nobody is ready. The urgent ones come first, unless
+# they have had their time.
 proc turn_next(core) {
-    if turn_bound == 0 {
-        return queue_first(QUEUE_READY)
+    alloc urgent := urgent_next(core)
+    if urgent >= 0 and urgent_held(core_row(core)) == 0 {
+        return urgent
     }
-    alloc q := queue_at(QUEUE_READY)
+    alloc other := queue_first_on(QUEUE_READY, core)
+    return other < 0 ? urgent : other
+}
+
+# The first one that this core may run.
+proc queue_first_on(queue, core) {
+    if turn_bound == 0 {
+        return queue_first(queue)
+    }
+    alloc q := queue_at(queue)
     alloc best := 0
     alloc k := __peek64(q)
     loop k > 0 {
@@ -311,10 +345,19 @@ proc turn_set_nice(slot, nice) {
     return __poke64(s + TASK_COST, cost)
 }
 
+# With TASK_FRESH the other one has said that this is only for itself: SCHED_RESET_ON_FORK.
 proc turn_like(slot, other) {
     alloc from := sched_slot_ptr(other)
-    __poke64(sched_slot_ptr(slot) + TASK_POLICY, __peek64(from + TASK_POLICY))
-    turn_set_nice(slot, __peek64(from + TASK_NICE))
+    alloc nice := __peek64(from + TASK_NICE)
+    alloc policy := __peek64(from + TASK_POLICY)
+    alloc urgent := __peek64(from + TASK_OWN)
+    if __peek64(from + TASK_FRESH) != 0 {
+        nice := urgent != 0 ? 0 : max2(nice, 0)
+        if urgent != 0 { policy := POLICY_PLAIN }
+        urgent := 0
+    }
+    turn_set_nice(slot, nice)
+    urgent_set(slot, policy, urgent)
     return turn_set_cores(slot, __peek64(from + TASK_CORES))
 }
 
@@ -334,7 +377,7 @@ proc turns_check() {
     alloc flags := hal_irq_save()
     alloc ok := 1
     alloc queue := 0
-    loop queue < 3 {
+    loop queue < QUEUES {
         alloc q := queue_at(queue)
         alloc k := 1
         loop k <= __peek64(q) {
@@ -342,7 +385,10 @@ proc turns_check() {
             if __peek64(s + TASK_QUEUE) != queue + 1 or __peek64(s + TASK_PLACE) != k { ok := 0 }
             if k > 1 and __peek64(q + __lsr(k, 1) * 16) - __peek64(q + k * 16) > 0 { ok := 0 }
             alloc belongs := TASK_SLEEPING
-            if queue == QUEUE_READY { belongs := TASK_READY }
+            if queue == QUEUE_READY or queue == QUEUE_URGENT {
+                belongs := TASK_READY
+                if (__peek64(s + TASK_URGENT) != 0) != (queue == QUEUE_URGENT) { ok := 0 }
+            }
             if __peek64(s + TASK_STATE) != belongs { ok := 0 }
             k += 1
         }
@@ -357,7 +403,7 @@ proc turns_check() {
         bound += __peek64(s + TASK_CORES) != 0
         i += 1
     }
-    if ready != queue_count(QUEUE_READY) or bound != turn_bound { ok := 0 }
+    if ready != turns_ready() or bound != turn_bound { ok := 0 }
     hal_irq_restore(flags)
     return ok
 }
