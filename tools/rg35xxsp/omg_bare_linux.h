@@ -4,6 +4,7 @@
  * Screen: DRM with buffers in plain memory. Sound: the ALSA kernel interface.
  */
 #include <sys/klog.h>
+#include <sys/sysmacros.h>
 #include <drm/drm.h>
 #include <drm/drm_mode.h>
 #include <sound/asound.h>
@@ -483,24 +484,42 @@ static void bare_facts(const char *path) {
     fclose(f);
 }
 
+static int bare_try_mount(void) {
+    static const char *const names[] = { "mmcblk0p1", "mmcblk1p1", "mmcblk2p1", "vda1", "vdb1", NULL };
+    for (int i = 0; names[i]; i++) {
+        char dev[32];
+        snprintf(dev, sizeof dev, "/dev/%s", names[i]);
+        if (access(dev, F_OK) != 0 || mount(dev, BARE_CARD, "vfat", MS_NOATIME, "utf8,flush,errors=continue") != 0) continue;
+        if (access(BARE_CARD "/omgos/card.txt", F_OK) == 0) { bare_say("card %s", dev); return 1; }
+        umount(BARE_CARD);
+    }
+    return 0;
+}
+
+/* The card was pulled out and put back: that is a new device, and what is mounted
+ * belongs to the old one for ever. */
+static void bare_card_again(void) {
+    struct stat card, root;
+    char dev[64];
+    if (stat("/", &root) != 0) return;
+    if (stat(BARE_CARD, &card) == 0 && card.st_dev != root.st_dev) {
+        snprintf(dev, sizeof dev, "/sys/dev/block/%u:%u", major(card.st_dev), minor(card.st_dev));
+        if (access(dev, F_OK) == 0) return;
+        umount2(BARE_CARD, MNT_DETACH);
+    }
+    if (!bare_try_mount()) return;
+    if (chdir(BARE_CARD "/omgos") < 0) { }
+    int log = bare_log[0] ? open(bare_log, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644) : -1;
+    if (log >= 0) { fflush(stdout); dup2(log, 1); dup2(log, 2); close(log); }
+    bare_say("the card is back");
+}
+
 static int bare_mount_card(void) {
     mkdir("/mnt", 0755);
     mkdir(BARE_CARD, 0755);
     mkdir("/mnt/sdcard", 0755);
     int mine = 0;
-    for (int turn = 0; turn < 100 && !mine; turn++) {
-        static const char *const names[] = { "mmcblk0p1", "mmcblk1p1", "mmcblk2p1", "vda1", "vdb1", NULL };
-        for (int i = 0; names[i]; i++) {
-            char dev[32];
-            snprintf(dev, sizeof dev, "/dev/%s", names[i]);
-            if (access(dev, F_OK) != 0) continue;
-            if (!mine && mount(dev, BARE_CARD, "vfat", MS_NOATIME, "utf8,flush,errors=continue") == 0) {
-                if (access(BARE_CARD "/omgos/card.txt", F_OK) == 0) { mine = 1; bare_say("card %s", dev); continue; }
-                umount(BARE_CARD);
-            }
-        }
-        if (!mine) usleep(100000);
-    }
+    for (int turn = 0; turn < 100 && !(mine = bare_try_mount()); turn++) usleep(100000);
     /* The second slot, for games: whatever file system Windows gave it. */
     if (mine) {
         static const char *const second[] = { "mmcblk1p1", "mmcblk2p1", "mmcblk0p1", NULL };

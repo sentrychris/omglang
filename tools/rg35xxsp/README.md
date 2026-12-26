@@ -70,7 +70,7 @@ over `X.sav`, and removes it. A start finishes what was cut off. The game never
 waits for the card.
 
 What the card does not take stays in memory and is tried again until the card takes
-it, and the screen says so as long. While the last write to `X.sav` has not worked,
+it, also when it was pulled out and put back, and the screen says so as long. While the last write to `X.sav` has not worked,
 `X.sav.new` is the only whole one, so nothing writes over it before that is finished.
 
 The program writes a save once the game has not touched its save memory for half a

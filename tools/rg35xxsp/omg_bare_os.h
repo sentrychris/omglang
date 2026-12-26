@@ -177,6 +177,9 @@ static char bare_volumes[2][300];       /* where the kernel has put the cards */
 /* The launcher knows the cards as /mnt/mmc and /mnt/sdcard. */
 static void bare_last_time(const char *base) { (void)base; }
 
+/* The kernel puts a card that comes back at the same place. */
+static void bare_card_again(void) { }
+
 static int bare_mount_card(void) {
     mkdir("/mnt", 0755);
     int64_t begin = bare_us(), found = 0;

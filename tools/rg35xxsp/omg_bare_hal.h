@@ -39,6 +39,7 @@
 
 #define BARE_CARD "/mnt/mmc"
 #define BARE_LOGS BARE_CARD "/omgos/logs"
+static char bare_log[128];              /* where the program's own words go */
 
 static void bare_say(const char *fmt, ...) {
     va_list ap;
