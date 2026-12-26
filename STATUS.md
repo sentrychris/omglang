@@ -99,12 +99,13 @@ reference: the same file runs on both and must print the same.
 | Program | Level | Evidence |
 | ------- | ----: | -------- |
 | HTTP server library | 4 | 114 checks; no TLS on the server side |
-| Drawing library (fonts, shapes, pictures) | 3 | `draw` suite: kerning against HarfBuzz, letters against FreeType. No hinting, no right to left |
+| Drawing library (fonts, shapes, pictures) | 3 | `draw` suite: kerning against HarfBuzz, letters against FreeType; JPEG to the bit as libjpeg-turbo for 5,750 files, web fonts as fontTools reads them. No hinting, no right to left |
 | Shell of the desktop (bar, launcher, messages, pictures of the screen) | 3 | `desktop-shell` suite: scripted users who read what a screen reader would; on OMG OS in `os-system` | |
 | Toolkit for programs with a window | 3 | `ui` suite: events in, pictures and spoken text out, at two scales; the shell and all applications are made of it. Dragging between programs, also those of others (`drag` suite) | No right to left, no input methods (G18); nothing reads the spoken text to anybody yet (G19) |
 | Editor, terminal, files, settings, monitor, pictures, calculator, disk space | 3 | A suite each, without a screen, with a user who does things at random; the terminal is compared with tmux | On Windows only what CI opens |
 | Window server of the desktop | 3 | Runs the web browser, OMG-DOOM, the Game Boy emulator and the video player side by side; `desktop` suite with scripted users and random requests. 39 keyboards with dead keys, checked against X11's tables | Never tried with a real keyboard |
 | Web browser, JavaScript engine, TLS | 2 | 118 checks offline against reference vectors, 6,320 questions of Project Wycheproof, Node and Chromium. Pages of different sites are kept apart, and certificates that were taken back are refused | Nobody outside has reviewed the cryptography, so do not log in with it where a stolen password would hurt; [the manual](docs/11-browser.md) lists which sums take a time that depends on secrets. Of 20 well-known public pages, opened next to Chromium by hand, all load and 9 look much as they should: many public pages can be read, few look right (T17 to T24). That was through a proxy, so TLS with the sites themselves is still untried. No Content-Security-Policy yet (T15) |
+| Music player, and readers of MP3, FLAC, Vorbis, Opus, AAC and M4A | 3 | `audio` and `music` suites; FLAC and ALAC to the bit as the reference programs, the others at most 1 of 32,768 beside but for 42 of 4,600 files ([figures](tests/audio/README.md)); on OMG OS in `os-system` | Compared as numbers: nobody has listened to it. In English only |
 | Video player (H.264, AAC, MP4) | 4 | Matches ffmpeg's checksums; 42 checks |
 | Game Boy, Color and Advance emulator | 4 | 62 checks, hardware test programs among them |
 | SQL database | 3 | 19 checks; no indexes, joins or transactions |

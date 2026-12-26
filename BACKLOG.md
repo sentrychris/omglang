@@ -32,7 +32,7 @@ and waiting for its pull request. Finished items move to
 | L | L35, L41 | L22, L37 |
 | K | K34, K35, K40 to K42 | K29 |
 | D | K37 to K39 | K27 |
-| G | G32, G33, G35, G36 | G31 |
+| G | G32, G33, G35, G37, G39 | G26 |
 | I | I10 | I9 |
 | T | T15, T17 | T18 |
 
@@ -41,16 +41,15 @@ has to pass on top of the one before. In this order:
 
 | | Items | What |
 | - | ----- | ---- |
-| 1 | T19, T20, T26 | Pictures and fonts as web pages have them; films (#171) |
-| 2 | I7, I8, I10, G29, K33 to K36, K41, K42 | USB sticks, backups, exFAT, large sectors, OMG OS beside another system, and what the kernel gained since |
-| 3 | G30, K38 | Commands for the network, and groups of machines |
-| 4 | K37, K39, G32 | The time from the network, names without a server, SSH |
-| 5 | G18, G19, G24, G28 | Writing from right to left, a screen reader, Chinese, Japanese and Korean, the desktop in 17 other languages (#162) |
-| 6 | G26, G27 | Help on the machine itself, `make` |
-| 7 | G33 | Printing |
-| 8 | T15, T17, T18 | The browser: what it remembers, and how pages look |
-| 9 | L16, I4 | Packages, and installing programs |
-| 10 | G34, G35, G36 | PDF documents, folders of other computers, music |
+| 1 | I7, I8, I10, G29, K33 to K36, K41, K42 | USB sticks, backups, exFAT, large sectors, OMG OS beside another system, and what the kernel gained since |
+| 2 | G30, K38 | Commands for the network, and groups of machines |
+| 3 | K37, K39, G32 | The time from the network, names without a server, SSH |
+| 4 | G18, G19, G24, G28 | Writing from right to left, a screen reader, Chinese, Japanese and Korean, the desktop in 17 other languages (#162) |
+| 5 | G26, G27, G31, G38, G40 | Help on the machine itself, `make`, pictures without so much copying, tasks at set times, vi |
+| 6 | G33 | Printing |
+| 7 | T15, T17, T18 | The browser: what it remembers, and how pages look |
+| 8 | L16, I4 | Packages, and installing programs |
+| 9 | G34, G35, G37 | PDF documents, folders of other computers, films |
 
 ## Language
 
@@ -115,7 +114,10 @@ server, types and clicks, and compares pictures.
 | G33 | L | finished, a pull request of its own | **Printing**: finding printers in the network, a window with the print jobs, "Print..." in the programs. Tried with made-up printers only |
 | G34 | L | finished, three pull requests | **PDF documents**: a window that shows, searches, prints and fills them in, and `pdftotext`, `pdfinfo`, `pdftoppm`. Left: notes of one's own, sums that a form works out, signing |
 | G35 | L | finished, a pull request of its own, after K40 | **Folders of other computers** (ADR 31), over SFTP and Windows' own protocol, in the file manager and for every program |
-| G36 | M | finished, a pull request of its own | **Music**: MP3, FLAC, Vorbis, Opus and AAC, and a player with a window |
+| G37 | L | finished, a pull request of its own | **Films on the desktop**: a player with a window for MP4, Matroska and WebM, with subtitles, whose decoder works on several processors. OMG-FILMS takes the place of the old player on the disk of the system |
+| G38 | M | finished, with G26 | **Tasks at set times**: `crontab`, `at`, `batch` and the service that runs them |
+| G39 | L | taken | **git**, written in OMG: to clone, commit, look at changes, branch, merge and push, and judged by git itself |
+| G40 | M | finished, with G26 | **vi**, with `ex` and `view`, compared with vim |
 
 ## Installing
 
@@ -136,8 +138,7 @@ server, types and clicks, and compares pictures.
 | T16 | S | finished, a pull request of its own | **The fuzzer makes programs of several files** that import each other |
 | T17 | L | open, next | **Pictures in SVG** in the browser. Of 20 well-known pages nearly all have some, and none is shown |
 | T18 | M | open | **Grid with named areas and rows.** Wikipedia, MDN, the BBC, the Guardian and PyPI look worst without it |
-| T19 | M | open | **Fonts that a page brings**: WOFF2, and pictures made of letters |
-| T20 | M | open | **Pictures in WebP** |
+| T19 | M | half is finished (#171) | **Fonts that a page brings.** WOFF, WOFF2 and letters in CFF are read; the browser has to use them (`@font-face`) |
 | T21 | M | open | **JavaScript modules.** crates.io and archive.org stay empty without them |
 | T22 | S | open | **`transform`** in CSS |
 | T23 | M | open | **`MutationObserver`, custom elements and `BigInt`** |
