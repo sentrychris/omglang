@@ -14,6 +14,9 @@ cameras and phones as its first use.
 | [`lib/ptp.omg`](lib/ptp.omg) | The language of cameras (PTP, ISO 15740) and phones (MTP) |
 | [`lib/media.omg`](lib/media.omg) | The files on them by their paths, as a filesystem wants them |
 
+[`omg-folder open usb://1-6`](../folders/README.md) shows these files to all programs, as a
+folder below `/net`.
+
 Nothing in `lib/` waits. Each connection says with `wants()` what it waits for,
 and goes on with `turn(readable, writable)`, so one program can look after a
 device, the kernel and a person at the same time.

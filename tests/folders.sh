@@ -7,7 +7,7 @@
 #   3. Servers that answer nonsense: talks with OpenSSH and Samba that were recorded, with
 #      something wrong in them (tests/folders/damaged.omg).
 #   4. Mounted folders beside an ordinary disk (tests/folders/mounted.sh): random calls must
-#      give the same. That needs root, on GitHub's machines through sudo, and Samba for a part.
+#      give the same. Phones on USB that do not exist (tests/usb) are among them. That needs root, on GitHub's machines through sudo, and Samba for a part.
 #
 # Linux only: folders are mounted with FUSE.
 
@@ -69,6 +69,9 @@ if [ "$as_root" = no ] || ! $as_root test -r /dev/fuse; then
     echo "  - skipped (this needs root and /dev/fuse)"
     end_suite
 fi
+for part in folder stand_in; do
+    assert_contains "$part.omg of tests/usb builds" "built" "$("$OMG_NATIVE" --build "tests/usb/$part.omg" "$W/bin/usb-$part" 2>&1)"
+done
 for part in ssh/sshd ssh/sftp-server ssh/ssh-keygen unix/mv; do
     assert_contains "$part builds" "built" "$("$OMG_NATIVE" --build "tools/$part.omg" "$W/bin/${part#*/}" 2>&1)"
 done

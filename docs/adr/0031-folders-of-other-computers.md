@@ -30,6 +30,11 @@ process, because even a second is too long for a window.
 2 and 3, because Windows, Samba and every NAS have it. Both are written in OMG.
 SMB 1 is left out: anybody on the way can read and change it.
 
+**Cameras and phones are such folders, too** (2026-12-26): `usb://1-6` is the thing
+that is plugged in there. The program that speaks with them has the rights of the user
+as well, who may open these devices as a member of `plugdev`. One that is pulled out is not waited for:
+the folder closes.
+
 **Encrypted where the server can, signed otherwise.** An answer that is not
 signed as agreed ends the connection. Somebody who asked to be let in by name
 and is let in as a guest is told, and not connected: it may be another
