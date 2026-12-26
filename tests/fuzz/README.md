@@ -83,8 +83,9 @@ bash tests/memory/apply.sh /tmp/checked/x64
 
 It prints the seed and what differed, and leaves the program in `--dir`
 (`/tmp/omg-fuzz` unless you say otherwise), one of several files in a
-folder of its own as `p.omg` and the files it imports. Each program has a seed of
-its own, so this is enough to see one again:
+folder of its own as `p.omg` and the files it imports. Two fuzzers that run at
+the same time each need a `--dir` of their own. Each program has a seed of its
+own, so this is enough to see one again:
 
 ```sh
 /tmp/fuzz programs --seed 1234 --count 1 --shrink
