@@ -107,11 +107,14 @@ least 99 of 100 dots, give or take a few steps of brightness.
 | | The same | Of | Beside |
 | - | -------: | -: | ------ |
 | Game Boy and Game Boy Color | 932 | 940 | SameBoy |
-| Game Boy Advance | 181 | 209 | mGBA |
+| Game Boy Advance | 179 | 209 | mGBA |
 
-The 28 GBA games that differ were looked at: the game was at another moment
-or had drawn other random numbers, and we saw nothing drawn wrongly. That is
-what looking can tell, not a proof.
+The 30 GBA games that differ were looked at. Two (`gbamicrojam23` and
+`varooom3d`) write how sprites are turned after every line, which shows one line
+later here than in mGBA, as in the console's picture of the test "OAM Update
+Delay" above. In the others the game was at another moment or had drawn other
+random numbers, and we saw nothing drawn wrongly. That is what looking can tell,
+not a proof.
 
 The sound of 117 Game Boy games was compared with SameBoy's as well: 109 are
 close.
