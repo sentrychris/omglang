@@ -228,6 +228,8 @@ assert_eq "... and those of Chromium for the texts of html5lib-tests" "1692 tree
 assert_eq "... and for texts made up at random" "1000 trees, 0 wrong" "$(br trees tests/browser/trees/random.txt)"
 assert_eq "39 encodings are read, written and noticed as in Chromium" "1299 texts, 0 wrong" \
     "$(br charsets tests/browser/charsets.txt)"
+assert_eq "where lines may end within words (UAX #14), and what styles change in that, as in Chromium" \
+    "1826 texts, 0 wrong" "$(br breaks tests/browser/breaks.txt)"
 assert_eq "sums and colours in style sheets come to what they do in Chromium" "352 values, 0 wrong" \
     "$(br values tests/browser/values.txt)"
 assert_eq "texts of styles, selectors and rules as scripts read them in Chromium" "2811 texts, 0 wrong" \
@@ -521,7 +523,7 @@ if [ "$(br fonts)" = "found" ]; then
     assert_eq "the text of elements with slots, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-shadows-text.txt)" "$(br_page tests/browser/pages/js/shadows-text.html)"
     assert_eq "40 pages of shadow trees made up at random, changed and measured, as in Chromium" \
-        "$(tr -d '\r' < tests/browser/want/js-shadows-wild.txt)" "$(br_page tests/browser/pages/js/shadows-wild.html)"
+        "$(tr -d '\r' < tests/browser/want/js-shadows-wild.txt)" "$(br_page --wait 20000 tests/browser/pages/js/shadows-wild.html)"
     assert_eq "all: initial, inherit and unset, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-all-initial.txt)" "$(br_page tests/browser/pages/js/all-initial.html)"
     assert_eq "revert and revert-layer, as in Chromium" \
@@ -549,6 +551,11 @@ if [ "$(br fonts)" = "found" ]; then
     # (with the fonts of this repository, so that each letter is as wide as in the answers)
     assert_eq "where 426 lines and columns of words end, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-lines.txt)" "$(OMG_FONTS=tools/draw/fonts br_page tests/browser/pages/js/lines.html)"
+    assert_eq "lines that end beside elements, pictures, <wbr> and soft hyphens, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-breaks.txt)" "$(OMG_FONTS=tools/draw/fonts br_page tests/browser/pages/js/breaks.html)"
+    assert_eq "... and in 957 pieces of HTML made up at random" \
+        "$(tr -d '\r' < tests/browser/want/js-breaks-wild.txt)" \
+        "$(OMG_FONTS=tools/draw/fonts br_page --wait 20000 tests/browser/pages/js/breaks-wild.html)"
     # to ask for a transform that is not there costs no layout of the page
     printf '%s' '<p>a<p>b<p>c<p>d<p>e<script>for (var p of document.querySelectorAll("p")) { p.style.color = "red"; console.log(getComputedStyle(p).transform) }</script>' > "$BR_W/asked.html"
     assert_eq "questions about styles do not lay the page out again and again" "5 answers, 2 layouts" \
