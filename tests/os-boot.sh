@@ -3944,7 +3944,7 @@ osb_build=$("$OSB_W/build_os" --size 64 --add "$d/usb_test=bin/usb_test" --add "
     --add "$d/omg-usb-talk=bin/omg-usb-talk" --add "$d/omg-usb-news=bin/omg-usb-news" "$d/os" 2>&1)
 assert_contains "the disk with the programs for printers on USB builds" "14 files" "$osb_build"
 for try in 1 2 3 4 5; do
-    port=$((20000 + RANDOM % 20000))
+    port=$((20000 + RANDOM % 12000))
     "$d/printer" "$port" "$d/paper" office > "$d/printer.txt" 2>&1 &
     paper=$!
     sleep 0.5
