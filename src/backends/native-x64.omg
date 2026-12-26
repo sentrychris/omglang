@@ -46,6 +46,7 @@
 import "backend.omg" as be
 import "homes.omg" as homes
 import "inline.omg" as inline
+import "macho.omg" as macho
 import "kinds.omg" as kinds
 import "sources.omg" as sources
 import "dwarf.omg" as dwarf
@@ -1575,6 +1576,7 @@ alloc gen_places := {}         # debug information: proc name -> [file, line] of
 alloc gen_syscalls := -1      # data offset of arm.syscall_table(), once it is there
 alloc gen_trig := -1           # data offset of the constants rw_trig uses
 alloc gen_ffi_cb_tramp := -1   # label of the 64 static FFI callback trampolines
+alloc gen_signal_label := -1   # and of what macOS calls for a signal that is counted
 
 # FNV-1a over the bytes, 32 bits, with bit 32 set, as rt_str_hash in the
 # runtime has it. A text that may be a whole number has another one; 0 means
@@ -1675,7 +1677,7 @@ alloc RW_INTRINSICS := {
     __ffi_cb_addr: 1, __ffi_cb_call_omg: 6,
     __fsin: 1, __fcos: 1, __ftan: 1, __flog: 1, __fpow: 2,
     __fsin_turns: 3, __fcos_turns: 3, __ftan_turns: 3,
-    __syscall: 7,
+    __syscall: 7, __ccall: 8,
     __icall0: 1, __icall1: 2, __icall2: 3, __icall3: 4, __icall4: 5,
     __icall5: 6, __icall6: 7, __icall8: 9, __icall10: 11,
     __rsp: 0, __rbp: 0, __unwind: 5, __sym: 1, __brk: 0,
@@ -1845,6 +1847,7 @@ proc rw_setup(parsed) {
                     is_const := true
                 }
                 if x_arm and is_const and has_key(arm.LINUX, nm) { rw_consts[nm] := arm.LINUX[nm] }
+                if gen_os == "macos" and is_const and has_key(macho.CONSTANTS, nm) { rw_consts[nm] := macho.CONSTANTS[nm] }
             }
             if is_const == false and has_key(rw_globals, nm) == false {
                 rw_globals[nm] := x_bss(8)
@@ -1871,8 +1874,73 @@ proc rw_setup(parsed) {
         rw_fn := ""
         rw_global_types := rw_types(0, rw_main_end, [])
     }
+    if gen_os == "macos" {
+        for name, range in rw_ranges {
+            if has_key(macho.CALLS, name) == false { macho.route(rw_code, range[0], range[1], rw_nparams) }
+        }
+        for name in dict_keys(macho.CONSTANTS) {
+            if has_key(rw_consts, name) == false { gen_fail("macho: the runtime has no constant " + name) }
+        }
+    }
     inline.start(rw_code, rw_lines, rw_funcs, rw_ranges, rw_consts, rw_prepare)
     return false
+}
+
+# `if OS_ARM64 == 0 { ... }`: a branch on constants always goes the same way. What
+# nobody comes to after that is left out, and what it calls may not even be there.
+proc rw_known_ways(params, lo, hi) {
+    alloc own := {}
+    for p in params { own[p] := true }
+    for i in lo..hi {
+        if rw_code[i][0] == "STORE_LOCAL" { own[rw_code[i][1]] := true }
+    }
+    alloc targets := {}
+    # The instruction before `at` that does something, if nobody jumps in between.
+    proc before(at) {
+        loop at > lo and has_key(targets, at) == false {
+            at -= 1
+            if rw_code[at][0] != "NOP" { return at }
+        }
+        return -1
+    }
+    # What instruction `at` puts on the stack, if that is always the same.
+    proc known(at) {
+        if at < 0 { return none }
+        alloc [op, arg] := rw_code[at]
+        if op == "PUSH_INT" { return arg }
+        if op == "PUSH_BOOL" { return arg ? 1 : 0 }
+        return op == "LOAD" and has_key(rw_consts, arg) and has_key(own, arg) == false ? rw_consts[arg] : none
+    }
+    alloc changed := true
+    loop changed {
+        changed := false
+        targets := be.collect_jump_targets(rw_code, lo, hi)
+        for i in lo..hi {
+            alloc [op, arg] := rw_code[i]
+            if op != "JUMP_IF_FALSE" and op != "JUMP_IF_TRUE" { continue }
+            alloc from := before(i)
+            alloc v := known(from)
+            if from >= 0 and (rw_code[from][0] == "EQ" or rw_code[from][0] == "NE") {
+                alloc same := rw_code[from][0] == "EQ"
+                alloc second := before(from)
+                from := second < 0 ? -1 : before(second)
+                alloc a := known(from)
+                alloc b := known(second)
+                if a != none and b != none { v := (a == b) == same ? 1 : 0 }
+            }
+            if v != none {
+                rw_code[i] := (op == "JUMP_IF_TRUE") == (v != 0) ? ["JUMP", arg] : ["NOP", 0]
+                for k in from..i { rw_code[k] := ["NOP", 0] }
+                changed := true
+            }
+        }
+        if changed {
+            alloc depths := pp_depths(rw_code, lo, hi, rw_funcs)
+            for i in lo..hi {
+                if depths[i - lo] < 0 { rw_code[i] := ["NOP", 0] }
+            }
+        }
+    }
 }
 
 # The proc `name` is about to be compiled, or put in place of a call: work out
@@ -1885,6 +1953,7 @@ proc rw_prepare(name) {
     alloc params := rw_funcs[name][0]
     rw_fn := name
     pp_raw := true
+    rw_known_ways(params, lo, hi)
     if length(rw_layouts) > 0 { rw_var_types := rw_types(lo, hi, params) }
     pp_run(rw_code, lo, hi)
     rw_check_balance(pp_depths(rw_code, lo, hi, rw_funcs), lo, hi)
@@ -3270,7 +3339,11 @@ proc rw_intrinsic_arm(name) {
         rw_take_fixed([RSI, RDI, RCX])
         arm.procedure("compare")
         rw_push([RK_REG, RAX, 0])
-    } elif name == "__syscall" {
+    } elif name == "__ccall" and gen_os == "macos" {
+        rw_take_fixed([RAX, RDI, RSI, RDX, R10, R8, R9, RCX])
+        arm.call_library()
+        rw_push([RK_REG, RAX, 0])
+    } elif name == "__syscall" and gen_os != "macos" {
         alloc number := rw_stack[rw_sp - 7]
         alloc known := number[0] == RK_CONST
         if known { rw_stack[rw_sp - 7] := [RK_CONST, arm.syscall_number(number[1])] }
@@ -3533,6 +3606,16 @@ proc rw_intrinsic(name) {
         if has_key(gen_syms, nm) == false {
             rw_fail("__sym: unknown symbol " + nm)
         }
+        if nm == "signal_came" and gen_signal_label < 0 {
+            gen_signal_label := x_new_label()
+            gen_syms[nm] := ["label", gen_signal_label]
+        }
+        if nm == "kept" and has_key(gen_syms, nm) == false {
+            # A word that the runtime does not empty when it starts once more.
+            x_data_align(8)
+            gen_syms[nm] := [DATA, length(x_data)]
+            pe_data_u64(0)
+        }
         alloc s := gen_syms[nm]
         if s[0] == "label" {
             rw_stack[rw_sp - 1] := [RK_LABEL, s[1]]
@@ -3543,8 +3626,8 @@ proc rw_intrinsic(name) {
     }
     if name == "__import" {
         alloc nm := rw_const_text("__import")
-        if gen_os != "windows" {
-            rw_fail("__import is only for Windows")
+        if gen_os != "windows" and gen_os != "macos" {
+            rw_fail("__import is only for Windows and macOS")
         }
         rw_stack[rw_sp - 1] := [RK_MEM, IAT, pe_import(nm)]
         return false
@@ -11128,8 +11211,8 @@ alloc PE_TEXT_RVA := 4096
 alloc pe_imports := []             # "dll!Name", in the order first asked for
 alloc pe_import_ix := {}           # "dll!Name" -> its place in pe_imports
 
-# The number of the import `name` ("kernel32.dll!ExitProcess"). Code
-# reaches the function through [IAT, number].
+# The number of the import `name` ("kernel32.dll!ExitProcess"; on macOS all
+# are from one library: "read"). Code reaches the function through [IAT, number].
 proc pe_import(name) {
     if has_key(pe_import_ix, name) {
         return pe_import_ix[name]
@@ -11140,7 +11223,7 @@ proc pe_import(name) {
         if name[i] == "!" { bang := i }
         i := i + 1
     }
-    if bang <= 0 or bang == length(name) - 1 {
+    if gen_os == "windows" and (bang <= 0 or bang == length(name) - 1) {
         gen_fail("__import needs \"library.dll!Function\", not " + name)
     }
     alloc n := length(pe_imports)
@@ -11491,6 +11574,12 @@ proc gen_profile_stubs() {
     gen_syms["profile_back"] := ["label", back]
     append(gen_symtab, x_here())
     append(gen_symtab, "profile_tick")
+    if gen_os == "macos" and gen_is_host() {
+        # Called like any function, which has to leave things as they were.
+        gen_signal_stub("os_profile_tick", tick, [RSI, RDX])
+        x_bind(back)
+        return none
+    }
     x_bind(tick)
     if gen_is_host() == false {
         x_bind(back)
@@ -11528,6 +11617,17 @@ proc gen_profile_stubs() {
     x_mov_rr(RSP, RBP)
     x_pop(RBP)
     x_ret()
+}
+
+# Where macOS calls the proc `name` for a signal, with the arguments that are in
+# `regs`.
+proc gen_signal_stub(name, label, regs) {
+    x_bind(label)
+    arm.signal_begins_for_c()
+    for r in regs { x_push(r) }
+    x_call(rw_need(name))
+    x_alu_ri(ALU_ADD, RSP, 8 * length(regs))
+    arm.signal_ends_for_c()
 }
 
 # 64 static C-ABI callback trampolines (16 bytes each) + shared dispatcher
@@ -11942,7 +12042,7 @@ proc mg_find_own(globals, fixed, main_end) {
 
 # `target` is one of the MACHINES of omg.omg, or "" for a program without a system.
 proc gen_reset(target) {
-    x_arm := target == "linux-arm64"
+    x_arm := target == "linux-arm64" or target == "macos-arm64"
     x_reset()
     gen_strs := {}
     gen_f64s := {}
@@ -11955,6 +12055,7 @@ proc gen_reset(target) {
     gen_trig := -1
     gen_syscalls := -1
     gen_ffi_cb_tramp := -1
+    gen_signal_label := -1
     elf_libraries := false
     gen_os := target[0:str_find(target + "-", "-")]
     pe_imports := []
@@ -11975,6 +12076,10 @@ proc gen_program(program, argv) {
     append(gen_symtab, "_start")
     x_bind(entry)
     if x_arm and x_host_bss == 0 { arm.start() }
+    if gen_os == "macos" and x_host_bss == 0 {
+        # The loader calls it like the main() of a C program: see mac_init().
+        for r in [RDX, RSI, RDI] { x_push(r) }
+    }
     x_mov_ri(RBP, 0)
     x_call(rw_init_label)
     x_store(BSS, rw_global("rt_entry_rsp"), RSP)
@@ -12040,13 +12145,36 @@ proc generate_with(program, runtime, target, source_path, argv) {
         gen_ffi_cb_stubs()
         rw_emit_pending()
     }
+    if gen_signal_label >= 0 {
+        append(gen_symtab, x_here())
+        append(gen_symtab, "signal_came")
+        gen_signal_stub("mac_signal_came", gen_signal_label, [RDI])
+        rw_emit_pending()
+    }
     if gen_os == "linux" {
         return elf_image(entry)
     }
     if gen_os == "windows" {
         return pe_image(entry)
     }
+    if gen_os == "macos" {
+        return macho_image(entry, source_path)
+    }
     gen_fail("unknown target " + target)
+}
+
+# The stack is as large as Linux and Windows programs make theirs.
+proc macho_image(entry, source_path) {
+    arm.finish()
+    x_data_align(16)
+    alloc data_addr := macho.data_at(length(x_code))
+    alloc table := data_addr + length(x_data)
+    x_iat := [table + 8 * i for i in 0..length(pe_imports)]
+    x_link(macho.BASE + macho.HEADERS, data_addr, pe_align(table + 8 * length(pe_imports), 16))
+    # The signature wants a name for the program, and any will do.
+    alloc name := ""
+    for c in source_path { name := c == "/" or c == "\\" ? "" : name + c }
+    return macho.image(x_code, x_data, pe_imports, x_bss_size + 16, x_label_pos(entry), 67108864, name)
 }
 
 # --- A program that runs in this process ----------------------------------
