@@ -128,6 +128,31 @@ compiler, and VP9 took 30 ms for a picture of 1280 x 720 instead of 18.
 libvpx's own test films (`vp90-2-*.webm` and others, 159 of profile 0) are too large to be
 here. They were decoded like libvpx after each step of the work.
 
+## AV1
+
+`av1/` has 13 small films from three encoders, libaom, SVT-AV1 and rav1e, made of test patterns of ffmpeg with
+8, 10 and 12 bits, 4:2:0, 4:2:2 and 4:4:4, grain, screen content, tiles, and sizes that change on the way.
+`sums.txt` has a sum for each picture (Adler-32 of its samples, two bytes each, beginning with 0).
+They come from our decoder, on a day when all samples of these films were the same as those of `dav1d`.
+
+They were chosen from 104 such films. Each of the 882 blocks of the decoder's source wrote down whether it was
+used: all 104 films and 16 of libaom's own tests used 841 of them, and these 13 use 835. Which small mistakes the 13
+films notice, as was tried for VP8 and VP9, nobody has looked at.
+
+None of the 120 films went through these parts of the format, so they are only read against
+the standard:
+
+- a picture whose references are not all named (`frame_refs_short_signaling`);
+- tiles of different sizes (`uniform_tile_spacing_flag` 0);
+- movement of the whole picture that is more than turning and scaling (affine);
+- parts of the picture that always use one reference, are always skipped or never move;
+- the times when pictures should be decoded and shown (they are read and not used);
+- a head that says that the film is sRGB.
+
+`av1_test tests/video/av1 --broken SEED FILMS` damages films, decodes them twice with others in between,
+and complains if something differs or if a mistake is not one that the decoder knows.
+A script that writes films at random, as those for VP8 and VP9 do, would be the next step.
+
 ## Matroska files at random
 
 `mkv/make.py FOLDER FROM TO` writes Matroska files that use what the format allows, and

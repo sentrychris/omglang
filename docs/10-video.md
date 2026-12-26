@@ -32,6 +32,7 @@ five that give it sound, then the video tools built on them.
 - [Decoding H.264](#decoding-h264)
 - [Decoding VP8](#decoding-vp8)
 - [Decoding VP9](#decoding-vp9)
+- [Decoding AV1](#decoding-av1)
 - [Colours](#colours)
 - [Decoding AAC](#decoding-aac)
 - [How fast it is](#how-fast-it-is)
@@ -687,6 +688,51 @@ corner is turned only as far as they go.
 It reads profile 0: 8 bits a sample, and half as much colour each way. The other three,
 for films with 10 or 12 bits or more colour, are refused with an error.
 
+## Decoding AV1
+
+`tools/video/av1.omg` decodes AV1, which came after VP9 and in which large web sites send
+more and more of their films. `av1film.omg` makes pictures of it as `vp9.omg` gives them, with a
+byte for each sample, and that is what the player uses:
+
+```omg
+import "av1film.omg" as av1film
+
+alloc make := av1film.Stream
+alloc s := make()
+alloc pic := s.decode(packet)       # {y, u, v}, or false when there is none to show
+emit s.info()                       # as h264.info()
+s.release(pic)                      # its memory can be used again
+```
+
+| File | What it does |
+| ---- | ------------ |
+| `av1.omg` | reads what is written: heads, how the picture is divided, how each block is guessed and what the guess is wrong by |
+| `av1guess.omg` | guesses blocks from what is around them |
+| `av1move.omg` | guesses blocks from other pictures: moved, scaled, turned or warped, and mixed in many ways |
+| `av1turn.omg`, `av1steps.omg`, `av1waves.omg` | turn numbers into differences, in 16 ways for 19 sizes. `make_av1waves.omg` writes the last of them |
+| `av1smooth.omg` | the filters that go over a finished picture |
+| `av1grain.omg` | puts the grain of an old film on what is shown |
+| `av1tables.omg` | the numbers that the standard gives |
+| `av1film.omg` | pictures for a player |
+
+What is different from VP9:
+
+- **The chances change with every answer**, not only from picture to picture, and a question has
+  up to sixteen answers, not two.
+- **Many more ways to guess**: a block can be turned and scaled, overlap with its neighbours, be made of two
+  guesses along a slanted line, of eight listed colours, or of a place in the same
+  picture, which suits films of a screen. Colours can be guessed from the brightness.
+- **Three filters after another**: one for the edges between blocks, one that follows the direction of
+  what is there, and one that brings back what was lost, with settings for each part of the picture.
+- **Smaller pictures inside.** A film may store its pictures narrower than they are, or smaller for a while.
+- **Grain** is taken out before a film is packed and only described; the decoder makes new grain.
+
+It reads everything that the standard describes, 8, 10 and 12 bits a sample and all ways to store
+colours, but not "large scale tiles", which are for pictures that one walks around in. The player
+shows films with 4:2:0 colours, which nearly all are, or none. With 10 or 12 bits it drops the lowest ones, and it
+does not work out the light of HDR films for a usual screen: they look grey.
+Of a film with several layers it shows the best one.
+
 ## Colours
 
 A decoded picture is brightness in one plane and colour in two planes of a quarter
@@ -813,6 +859,18 @@ runs, in ms a picture):
 Both are decoded by one processor only, so a hard film of 1920x1080 with 30 pictures a
 second loses some of them.
 
+AV1 takes twice as long. Two seconds of the same two sources from `ffmpeg -c:v libsvtav1 -crf 35
+-preset 8`, as the player uses them, on one processor (the best of three runs, in ms a picture):
+
+| Video | Decoding, hard | Decoding, easy | dav1d decoding, hard and easy |
+| ----- | -------------- | -------------- | ----------------------------- |
+| AV1, 640x360 | 12 | 6.7 | 1.3, 0.7 |
+| AV1, 1280x720 | 41 | 27 | 4.3, 3.0 |
+| AV1, 1920x1080 | 92 | 61 | 9.1, 6.9 |
+
+So 1280x720 is the limit at 24 to 30 pictures a second, and only if the film is not hard. Larger
+ones fall behind, and the player goes on at the next picture that needs no others.
+
 Sound costs little next to that. A second of stereo at 48000 Hz
 decodes in 22 to 26 ms, so playing it takes a fortieth of one core.
 
@@ -862,6 +920,12 @@ that has numbers of more than 16 bits. 31 tiny ones are checked
 in; 1,600 small mistakes were tried, and the suite notices every one of the 1,463 that changed
 anything at all.
 
+AV1 was compared with dav1d: 120 films of libaom, SVT-AV1 and rav1e with many settings, among them 16 of
+libaom's own tests, are the same in every sample. Here nobody made films at random
+yet, so this is weaker than for VP8 and VP9: no film went through [these parts](../tests/video/README.md#av1).
+13 small films are checked in. More than 3,000 damaged ones ended with an error that the decoder knows or
+in a picture, and 400 of them were decoded twice and came out the same.
+
 The window is tested on Linux with Xvfb, an X server that draws into
 memory, when it is installed: a program opens a window, draws, polls
 and closes, and the player plays a clip to its end. On Windows the
@@ -905,6 +969,7 @@ before you sell or give away a product with these decoders.
 | ------ | --------------------- |
 | H.264 | [Via LA](https://www.via-la.com/licensing-programs/avc-h-264/) sells licences for programs too. For each company the first 100,000 decoders and encoders a year cost nothing, the next ones 0.20 dollars each. A [list that volunteers keep](https://meta.wikimedia.org/wiki/Have_the_patents_for_H.264_MPEG-4_AVC_expired_yet%3F) says that the last patents have ended everywhere but in Brazil, Malaysia and the United States, there in 2030 and 2031 |
 | VP8, VP9 | Google, which made them, [gives its own patents away](https://www.webmproject.org/license/additional/) for the programs that Google distributes. OMG's decoders are other programs. [Sisvel](https://sisvel.com/licensing-programmes/audio-and-video-coding-decoding/video-coding-platform) sells licences for patents of 18 other owners that it says VP9 needs |
+| AV1 | The [companies that made it](https://aomedia.org/license/patent-license/) give their patents free of charge to everybody who gives his own in return, does not sue over AV1, and puts the text of that licence beside the program. It is not beside OMG's decoder: that is for the owner of OMG to decide. Sisvel sells [licences for AV1](https://sisvel.com/licensing-programmes/audio-and-video-coding-decoding/video-coding-platform-av1) too, for patents of others, for products that are sold to people |
 | AAC | Via LA sells licences for it too. By [Wikipedia](https://en.wikipedia.org/wiki/Advanced_Audio_Coding#Licensing_and_patents) those who make decoders need one, and the last patent on its list for the plain format ends in 2028. Others say that the patents for AAC-LC, the only kind that is decoded here, have [ended in the United States](https://en.wikipedia.org/wiki/Fraunhofer_FDK_AAC) |
 | AC-3, E-AC-3 | The last patents are reported to have ended in [March 2017](https://gigazine.net/gsc_news/en/20170321-ac-3-patent-expired) and in [January 2026](https://www.phoronix.com/news/Dolby-Digital-Plus-E-AC3-2026) |
 | MP3 | Its owners [stopped selling licences](https://www.iis.fraunhofer.de/en/ff/amm/consumer-electronics/mp3.html) in April 2017 |
@@ -924,7 +989,7 @@ of its graphics drivers in 2022. Each decoder here is a few files of its own, an
 - **Speed for large pictures.** See [above](#how-fast-it-is): beyond
   1280x720 `play` shows only a part of the pictures, and gives up the sound when
   they fall too far behind it. OMG Films gets to 1920x1080.
-- **Other codecs** (H.265, AV1). `film.open` reads the file and
+- **Other codecs** (H.265). `film.open` reads the file and
   names the codec; nothing decodes it.
 - **Other sound.** DTS tracks are named and not played, and `play` knows
   only AAC. Of AAC, the Main, SSR and LTP profiles are refused by name. HE-AAC,
