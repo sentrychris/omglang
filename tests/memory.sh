@@ -91,6 +91,8 @@ mkdir -p "$MEM_W/one"
 "$MEM_W/right/$MEM_EXE" --build tests/regression/webs_of_values.omg "$MEM_W/one/webs" >/dev/null 2>&1
 assert_eq "and values that hold each other, changed at random" "[208510, 759, 3414]" \
     "$("$MEM_W/one/webs" 4 500000 2>&1 | tr -d '\r')"
+"$MEM_W/right/$MEM_EXE" --build tests/regression/random_objects.omg "$MEM_W/one/objects" >/dev/null 2>&1
+assert_eq "and objects and classes" "[47919, 1014, 60]" "$("$MEM_W/one/objects" 5 100000 2>&1 | tr -d '\r')"
 
 section "The compiler looks after its memory"
 mkdir -p "$MEM_W/omg"

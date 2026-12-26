@@ -340,8 +340,11 @@ proc rt_take_apart(tag, v) {
         alloc i := 0
         loop i < n {
             alloc e := entries + i * 32
-            if __peek64(e) != 0 {
-                rt_drop(T_STR, __peek64(e))
+            alloc key := __peek64(e)
+            if key != 0 {
+                alloc left := __peek64(key) - 1
+                __poke64(key, left)
+                if left == 0 { rt_destroy(T_STR, key) }
             }
             alloc t := __peek64(e + 24)
             if t >= T_STR {
@@ -2277,6 +2280,7 @@ proc rt_closure_code(c, n) {
 # rt_method_of. (Holding them would make every object a cycle, which
 # counting references never frees.)
 
+alloc UNDERSCORES := 24415     # what the names of all of that begin with
 alloc rt_hash_class := 0
 alloc rt_hash_methods := 0
 alloc rt_hash_call := 0
@@ -2309,25 +2313,169 @@ proc rt_method_of(d, key, h) {
     return __peek64(e + 16)
 }
 
-# The same for a place in the program that calls that method: the three
-# words at `site` remember where each of the three was found.
-proc rt_method_at(d, key, h, site) {
-    if __peek32(d + D_CLASS) == 0 {
-        return 0
+# An object that is made as all others of its class are has a shape: a number that
+# stands for its class and for the keys that it has, in the order in which it got
+# them. Two objects with the same shape have the same methods and the same fields,
+# each at the same place among its entries. So a place in the program that calls a
+# method or sets a new field notes the shape that it has seen and what it did, and
+# does that again when the next one has the same.
+#
+# D_CLASS of a dict says: 0, it has no "__class__"; 1, it has one, but no shape,
+# because a key was taken away or is not one of the program's own texts; more, its
+# shape. In a dict that is the class of others it is HAS_SHAPES, how much room they
+# need (the power of two, less 2) and the shape that they begin with.
+#
+# A shape is never used for something else later. So what is noted for a class that
+# is gone does no harm, and only a class whose methods are changed (rt_methods_changed)
+# makes the places forget. For that, a dict of methods from which something was
+# noted has WATCHED in D_FROZEN.
+alloc SHAPE_NONE := 1
+alloc HAS_SHAPES := 2147483648
+alloc SHAPE_ROOM := 28
+alloc SHAPE_MOST := 268435455
+alloc FROZEN := 1
+alloc WATCHED := 2
+alloc FOR_CALL := 4            # only in what is noted
+
+alloc rt_shape_last := SHAPE_NONE      # the newest
+alloc rt_shape_steps := 0              # which key makes which shape of which: 16 bytes
+alloc rt_shape_mask := 0               # each, [0] shape [4] the next one [8] key
+alloc rt_shape_used := 0
+alloc SHAPE_STEPS := 65536             # no more of them are kept
+
+# The shape that the objects of this class begin with.
+proc rt_shape_of_class(c) {
+    alloc shape := __peek32(c + D_CLASS)
+    if shape >= HAS_SHAPES { return shape & SHAPE_MOST }
+    if shape != 0 or rt_shape_last == SHAPE_MOST { return SHAPE_NONE }
+    rt_shape_last := rt_shape_last + 1
+    __poke32(c + D_CLASS, HAS_SHAPES + rt_shape_last)
+    return rt_shape_last
+}
+
+# And with this key as well?
+proc rt_shape_with(shape, key) {
+    if __peek64(key) < FOREVER { return SHAPE_NONE }
+    if rt_shape_used * 2 >= rt_shape_mask { rt_shape_grow() }
+    alloc at := rt_shape_place(shape, key)
+    if __peek32(at) == 0 {
+        if rt_shape_last == SHAPE_MOST { return SHAPE_NONE }
+        rt_shape_last := rt_shape_last + 1
+        rt_shape_used := rt_shape_used + 1
+        __poke32(at, shape)
+        __poke32(at + 4, rt_shape_last)
+        __poke64(at + 8, key)
     }
-    alloc e := rt_key_at(d, "__class__", rt_hash_class, site)
-    if e == 0 or __peek64(e + 24) != T_DICT {
-        return 0
+    return __peek32(at + 4)
+}
+
+proc rt_shape_place(shape, key) {
+    alloc i := (((key >> 3) ^ (shape << 20)) * 2177342782468422677 >> 32) & rt_shape_mask
+    loop true {
+        alloc at := rt_shape_steps + i * 16
+        alloc s := __peek32(at)
+        if s == 0 or s == shape and __peek64(at + 8) == key { return at }
+        i := (i + 1) & rt_shape_mask
     }
-    e := rt_key_at(__peek64(e + 16), "__methods__", rt_hash_methods, site + 8)
-    if e == 0 or __peek64(e + 24) != T_DICT {
-        return 0
+    return 0
+}
+
+# Twice the room. When that is too much they are all forgotten: what is made from
+# then on has new shapes.
+proc rt_shape_grow() {
+    alloc old := rt_shape_steps
+    alloc n := old == 0 ? 0 : rt_shape_mask + 1
+    alloc size := n == 0 ? 64 : n * 2
+    alloc again := size <= SHAPE_STEPS
+    if again == 0 { size := 64 }
+    rt_shape_steps := rt_alloc(size * 16)
+    __memset(rt_shape_steps, 0, size * 16)
+    rt_shape_mask := size - 1
+    rt_shape_used := 0
+    alloc i := 0
+    loop i < n {
+        alloc from := old + i * 16
+        if again and __peek32(from) != 0 {
+            __memcpy(rt_shape_place(__peek32(from), __peek64(from + 8)), from, 16)
+            rt_shape_used := rt_shape_used + 1
+        }
+        i := i + 1
     }
-    e := rt_key_at(__peek64(e + 16), key, h, site + 16)
-    if e == 0 or __peek64(e + 24) != T_CLOSURE {
-        return 0
+    if n > 0 { rt_free(old, n * 16) }
+    return 0
+}
+
+# What the places that call methods have noted: at the place itself [0] D_FROZEN and
+# D_CLASS of the object [8] the closure [16] its code for so many arguments [24] the
+# next such place. And for those that see several kinds of objects a table for
+# all of them: [0] the same [8] name [16] closure [24] code [32] how many arguments.
+# There a field with that name is noted as well: with 0 for the closure, and where
+# its entry is for the code.
+alloc rt_method_sites := 0
+alloc rt_method_ways := 0
+alloc METHOD_WAYS := 512
+
+proc rt_method_way(marks, name, n) {
+    if rt_method_ways == 0 {
+        rt_method_ways := rt_alloc(METHOD_WAYS * 40)
+        rt_methods_changed()
     }
-    return __peek64(e + 16)
+    return rt_method_ways + ((((name >> 3) ^ (marks >> 12) ^ (n << 50)) * 2177342782468422677 >> 40) & (METHOD_WAYS - 1)) * 40
+}
+
+# Note there that the object or the class d has the method m for this name, and
+# where it has it from.
+proc rt_method_keep(way, marks, name, n, m, code, d) {
+    if __peek32(d + D_CLASS) < HAS_SHAPES {
+        d := __peek64(rt_dict_find(__peek64(__peek64(d + D_ENTRIES) + 16), "__methods__", rt_hash_methods) + 16)
+        __poke32(d + D_FROZEN, __peek32(d + D_FROZEN) | WATCHED)
+    }
+    __poke64(way, marks)
+    __poke64(way + 8, name)
+    __poke64(way + 16, m)
+    __poke64(way + 24, code)
+    __poke64(way + 32, n)
+    return 0
+}
+
+proc rt_method_note(site, marks, m, code) {
+    if __peek64(site + 24) == 0 {
+        __poke64(site + 24, rt_method_sites == 0 ? 1 : rt_method_sites)
+        rt_method_sites := site
+    }
+    __poke64(site, marks)
+    __poke64(site + 8, m)
+    __poke64(site + 16, code)
+    return 0
+}
+
+# The methods of a class are not what they were.
+proc rt_methods_changed() {
+    alloc site := rt_method_sites
+    loop site > 1 {
+        __poke64(site, 0)
+        site := __peek64(site + 24)
+    }
+    if rt_method_ways != 0 { __memset(rt_method_ways, 0, METHOD_WAYS * 40) }
+    return 0
+}
+
+# The dict d gets another value for a key that begins with two underscores and has
+# this hash, or loses it.
+proc rt_key_changed(d, h) {
+    alloc shape := __peek32(d + D_CLASS)
+    if h == rt_hash_class and shape < HAS_SHAPES { __poke32(d + D_CLASS, SHAPE_NONE) }
+    if shape >= HAS_SHAPES and (h == rt_hash_methods or h == rt_hash_call or h == rt_str_hash("__new__")) {
+        rt_methods_changed()
+    }
+    return 0
+}
+
+# A dict with something in D_FROZEN is about to change.
+proc rt_dict_guard(d) {
+    if __peek32(d + D_FROZEN) & FROZEN { rt_frozen_error() }
+    __poke32(d + D_FROZEN, 0)
+    return rt_methods_changed()
 }
 
 # The method m of the object d as a value.
@@ -2370,6 +2518,19 @@ proc rt_call_prep(slot, n, owned) {
     alloc tag := __peek64(slot + 8)
     alloc hops := 0
     alloc obj := 0
+    alloc way := 0
+    alloc marks := 0
+    if tag == T_DICT and __peek32(v + D_CLASS) > SHAPE_NONE {
+        # An object, or a class: without the room its objects need.
+        marks := (__peek32(v + D_CLASS) & (HAS_SHAPES | SHAPE_MOST)) << 32 | FOR_CALL
+        way := rt_method_way(marks, "__call__", n)
+        if __peek64(way) == marks and __peek64(way + 8) == "__call__" and __peek64(way + 32) == n {
+            if owned == 0 { __poke64(v, __peek64(v) + 1) }
+            rt_call_closure := __peek64(way + 16)
+            rt_call_self := 1
+            return __peek64(way + 24)
+        }
+    }
     rt_call_self := 0
     loop tag == T_DICT {
         if hops >= 16 {
@@ -2398,6 +2559,13 @@ proc rt_call_prep(slot, n, owned) {
             alloc code := __peek64(v + C_CODE)
             if __peek64(v + C_NPARAMS) != n + 1 {
                 code := rt_closure_code(v, n + 1)
+            }
+            if way != 0 and __peek64(slot) == obj {
+                # A class makes an object, or an object has a method for this. A
+                # field of the object would be nothing that others have as well.
+                if __peek32(obj + D_CLASS) >= HAS_SHAPES or rt_method_of(obj, "__call__", rt_hash_call) == v {
+                    rt_method_keep(way, marks, "__call__", n, v, code, obj)
+                }
             }
             # The slot gives up what it had, which may be all that keeps
             # the object, or a method its class no longer has.
@@ -2434,10 +2602,26 @@ proc rt_method_prep(slot, name, n, site) {
     if __peek64(slot + 8) != T_DICT {
         return rt_attr_error(__peek64(slot + 8), name)
     }
+    alloc marks := __peek64(d + D_FROZEN)
+    alloc shape := marks >> 32
+    alloc way := 0
+    if shape > SHAPE_NONE and shape < HAS_SHAPES {
+        way := rt_method_way(marks, name, n)
+        if __peek64(way) == marks and __peek64(way + 8) == name and __peek64(way + 32) == n {
+            alloc known := __peek64(way + 24)
+            rt_call_closure := __peek64(way + 16)
+            if rt_call_closure == 0 {
+                return rt_field_prep(slot, d, __peek64(d + D_ENTRIES) + known, n)
+            }
+            rt_call_self := 1
+            rt_method_note(site, marks, rt_call_closure, known)
+            return known
+        }
+    }
     alloc h := rt_str_hash(name)
     alloc e := rt_dict_find(d, name, h)
     if e == 0 {
-        alloc m := rt_method_at(d, name, h, site)
+        alloc m := rt_method_of(d, name, h)
         if m == 0 {
             rt_key_error(name)
         }
@@ -2445,11 +2629,26 @@ proc rt_method_prep(slot, name, n, site) {
         # the method.
         rt_call_closure := m
         rt_call_self := 1
-        if __peek64(m + C_NPARAMS) != n + 1 {
-            return rt_closure_code(m, n + 1)
+        alloc code := __peek64(m + C_NPARAMS) == n + 1 ? __peek64(m + C_CODE) : rt_closure_code(m, n + 1)
+        if way != 0 {
+            rt_method_keep(way, marks, name, n, m, code, d)
+            rt_method_note(site, marks, m, code)
         }
-        return __peek64(m + C_CODE)
+        return code
     }
+    if way != 0 {
+        # A field, in the same place in all that have this shape.
+        __poke64(way, marks)
+        __poke64(way + 8, name)
+        __poke64(way + 16, 0)
+        __poke64(way + 24, e - __peek64(d + D_ENTRIES))
+        __poke64(way + 32, n)
+    }
+    return rt_field_prep(slot, d, e, n)
+}
+
+# What the entry e of d holds is called, and takes the place of d in the slot.
+proc rt_field_prep(slot, d, e, n) {
     alloc v := __peek64(e + 16)
     alloc tag := __peek64(e + 24)
     rt_inc(tag, v)
@@ -3019,6 +3218,7 @@ proc rt_dict_put(d, key, tag, v) {
     alloc h := rt_str_hash(key)
     alloc e := rt_dict_find(d, key, h)
     if e != 0 {
+        if __peek16(key + S_DATA) == UNDERSCORES { rt_key_changed(d, h) }
         return rt_entry_put(e, tag, v)
     }
     return rt_dict_add(d, key, h, tag, v)
@@ -3036,9 +3236,24 @@ proc rt_entry_put(e, tag, v) {
 
 # A new entry. Nothing in d may have this key, whose hash is h.
 proc rt_dict_add(d, key, h, tag, v) {
+    alloc shape := __peek32(d + D_CLASS)
+    if shape > SHAPE_NONE and shape < HAS_SHAPES {
+        shape := rt_shape_with(shape, key)
+    }
+    if h == rt_hash_call and shape >= HAS_SHAPES { rt_methods_changed() }
+    if h == rt_hash_class and rt_str_eq(key, "__class__") {
+        shape := SHAPE_NONE
+        if tag == T_DICT and __peek64(d + D_USED) == 0 { shape := rt_shape_of_class(v) }
+        if shape != SHAPE_NONE and __peek64(d + D_CAP) == 0 {
+            # As much room as the others needed.
+            rt_dict_resize(d, 4 << (__peek32(v + D_CLASS) >> SHAPE_ROOM & 7))
+        }
+    }
     if __peek64(d + D_USED) == __peek64(d + D_CAP) {
         rt_dict_refit(d)
+        if shape > SHAPE_NONE and shape < HAS_SHAPES { rt_shape_room(d) }
     }
+    __poke32(d + D_CLASS, shape)
     alloc n := __peek64(d + D_USED)
     alloc e := __peek64(d + D_ENTRIES) + n * 32
     __poke64(key, __peek64(key) + 1)
@@ -3048,13 +3263,21 @@ proc rt_dict_add(d, key, h, tag, v) {
     __poke64(e + 24, tag)
     __poke64(d + D_LEN, __peek64(d + D_LEN) + 1)
     __poke64(d + D_USED, n + 1)
-    if h == rt_hash_class {
-        __poke32(d + D_CLASS, 1)
-    }
     alloc index := __peek64(d + D_INDEX)
     if index != 0 {
         rt_index_put(index, __peek64(d + D_MASK), h, n + 1)
     }
+    return 0
+}
+
+# Note in the class of the object d how much room it has: up to 512 entries.
+proc rt_shape_room(d) {
+    alloc cap := __peek64(d + D_CAP)
+    alloc c := __peek64(__peek64(d + D_ENTRIES) + 16)
+    if __peek32(c + D_CLASS) < HAS_SHAPES { return 0 }
+    alloc room := 0
+    loop room < 7 and 4 << room < cap { room := room + 1 }
+    __poke32(c + D_CLASS, __peek32(c + D_CLASS) & (HAS_SHAPES | SHAPE_MOST) | (room << SHAPE_ROOM))
     return 0
 }
 
@@ -3064,6 +3287,12 @@ proc rt_dict_delete(d, key, h) {
     alloc e := rt_dict_find(d, key, h)
     if e == 0 {
         return 0
+    }
+    if __peek64(d + D_FROZEN) != 0 {
+        alloc shape := __peek32(d + D_CLASS)
+        if __peek32(d + D_FROZEN) & WATCHED { rt_dict_guard(d) }
+        if shape > SHAPE_NONE and shape < HAS_SHAPES { __poke32(d + D_CLASS, SHAPE_NONE) }
+        rt_key_changed(d, h)
     }
     alloc ekey := __peek64(e)
     alloc eval := __peek64(e + 16)
@@ -3101,7 +3330,7 @@ proc rt_frozen_error() {
 # d[key] := value for a key of any type. Arguments are borrowed.
 proc rt_dict_store(d, ktag, k, tag, v) {
     if __peek32(d + D_FROZEN) {
-        rt_frozen_error()
+        rt_dict_guard(d)
     }
     rt_inc(tag, v)
     if ktag == T_STR {
@@ -3165,6 +3394,11 @@ proc rt_dict_build(p, npairs) {
     if rt_cycles_due {
         rt_collect()
     }
+    if npairs == 1 and __peek64(p + 8) == T_DICT and __peek32(__peek64(p) + D_CLASS) >= HAS_SHAPES {
+        if __peek64(p + 24) == T_STR and rt_str_eq(__peek64(p + 16), "__class__") {
+            return rt_object_new(__peek64(p + 16), __peek64(p))
+        }
+    }
     alloc d := rt_dict_new()
     alloc i := 0
     loop i < npairs {
@@ -3178,6 +3412,34 @@ proc rt_dict_build(p, npairs) {
         rt_dict_put(d, key, __peek64(vp + 8), __peek64(vp))
         rt_drop(T_STR, key)
         i := i + 1
+    }
+    return d
+}
+
+# {"__class__": c}, for a class that had an object before. Takes over both counts.
+proc rt_object_new(key, c) {
+    alloc shapes := __peek32(c + D_CLASS)
+    alloc cap := 4 << (shapes >> SHAPE_ROOM & 7)
+    alloc e := rt_alloc(cap * 32)
+    __poke64(e, key)
+    __poke64(e + 8, rt_hash_class)
+    __poke64(e + 16, c)
+    __poke64(e + 24, T_DICT)
+    alloc d := rt_node_alloc(rt_bins + BIN_DICT, D_SIZE, T_DICT)
+    __poke64(d, 1)
+    __poke64(d + D_LEN, 1)
+    __poke64(d + D_CAP, cap)
+    __poke64(d + D_ENTRIES, e)
+    __poke64(d + D_INDEX, 0)
+    __poke64(d + D_MASK, 0)
+    __poke64(d + D_FROZEN, (shapes & SHAPE_MOST) << 32)
+    __poke64(d + D_USED, 1)
+    if cap > D_SCAN_MAX {
+        alloc index := rt_alloc(cap * 8)
+        __memset(index, 0, cap * 8)
+        __poke32(index + (rt_hash_class & (cap * 2 - 1)) * 4, 1)
+        __poke64(d + D_INDEX, index)
+        __poke64(d + D_MASK, cap * 2 - 1)
     }
     return d
 }
@@ -3983,11 +4245,43 @@ proc rt_field_set(bt, base, vt, v, name, site) {
     return 0
 }
 
+# The first word at `site` is as above. The second has the shape of the last object
+# that did not have this field yet, and its shape with it.
 proc rt_store_attr_at(bt, base, vt, v, name, site) {
+    alloc shape := 0
+    if bt == T_DICT {
+        shape := __peek32(base + D_CLASS)
+        if shape != 0 and __peek32(site + 8) == shape and __peek32(base + D_FROZEN) == 0 {
+            alloc n := __peek64(base + D_USED)
+            if n < __peek64(base + D_CAP) {
+                alloc e := __peek64(base + D_ENTRIES) + n * 32
+                alloc h := __peek64(name + S_HASH)
+                __poke64(name, __peek64(name) + 1)
+                __poke64(e, name)
+                __poke64(e + 8, h)
+                rt_inc(vt, v)
+                __poke64(e + 16, v)
+                __poke64(e + 24, vt)
+                __poke64(base + D_LEN, n + 1)
+                __poke64(base + D_USED, n + 1)
+                __poke32(base + D_CLASS, __peek32(site + 12))
+                if __peek64(base + D_INDEX) != 0 {
+                    rt_index_put(__peek64(base + D_INDEX), __peek64(base + D_MASK), h, n + 1)
+                }
+                return 0
+            }
+        }
+    }
     if rt_field_set(bt, base, vt, v, name, site) {
         return 0
     }
-    return rt_store_attr(bt, base, vt, v, name)
+    rt_store_attr(bt, base, vt, v, name)
+    alloc now := __peek32(base + D_CLASS)
+    if shape > SHAPE_NONE and shape < now and now < HAS_SHAPES {
+        __poke32(site + 8, shape)
+        __poke32(site + 12, now)
+    }
+    return 0
 }
 
 proc rt_store_index_at(bt, base, vt, v, name, site) {

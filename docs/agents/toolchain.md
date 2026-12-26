@@ -506,6 +506,13 @@ bytes, for the target `linux-x64`, `linux-arm64` or `windows-x64`.
   `a["b"]` and `a.b()` each have a word of their own (`mg_site`) with the
   number of the entry the name was in last time. The next time that entry
   is looked at first, and the name is compared by its address.
+- **Objects have shapes** ([ADR 36](../adr/0036-objects-have-shapes.md)): a
+  number in the dict (`D_CLASS`) for its class and its keys in their order.
+  `a.b()` compares it with the one that its place has noted and calls the
+  method that it noted with it; only otherwise `rt_method_prep` looks. Runtime
+  code that changes the keys of a dict has to change the shape or end it
+  (`SHAPE_NONE`), and what changes the methods of a class calls
+  `rt_methods_changed`.
 - **Division by a constant** is a multiplication and a shift
   (`mg_div_const`, and `rw_div_magic` in raw mode).
 - `BUILTIN name` calls the runtime proc `bi_<name>` (or
