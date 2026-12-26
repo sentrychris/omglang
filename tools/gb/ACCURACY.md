@@ -121,6 +121,24 @@ games for 18,000 (5 minutes) without stopping, which is past the moment when a
 count of clocks no longer fits into 32 bits. Seven of the Game Boy games were
 compared with SameBoy at the picture 62,000 and showed the same.
 
+**Games known to be hard.** Some games need something that emulators often do not
+have. We have none of these games, so we wrote small programs that do what is written
+about them:
+
+- From the gbdev wiki's list of games that are
+  [tricky to emulate](https://gbdev.gg8.se/wiki/articles/Tricky-to-emulate_games):
+  Daiku no Gen-san and Tokyo Disneyland - Fantasy Tour read save memory that is
+  switched off, and find what moved on its lines before. That was missing. All 23 ways
+  to read there now give the same as in SameBoy, from ROM and from RAM, at both
+  speeds. What the others on the list need is checked by the test ROMs above, as far as we
+  can tell, but for the chip of Game de Hakken!! Tamagotchi - Osutchi to Mesutchi
+  (TAMA5), which is missing.
+- What mGBA's author
+  [found in 2020](https://mgba.io/2020/01/25/infinite-loop-holy-grail/): Hello
+  Kitty Collection - Miracle Fashion Maker and Sonic Pinball Party wait in a loop for
+  what a DMA leaves behind. The value was there, but the emulator took the loop for one
+  that only waits and jumped over the moment. Now it does not.
+
 The sound of 117 Game Boy games was compared with SameBoy's as well: 109 are
 close.
 
