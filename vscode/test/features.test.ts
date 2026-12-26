@@ -1318,6 +1318,52 @@ emit [rex.describe(), fido.speak(), Animal.count, Dog.kingdom(), is_a, is_not_s,
     assert.deepEqual(problems(';;;omg\nimport "./models.omg" as models\nalloc b := models.Box()\nemit b\n'), ['3 arity 2']);
 });
 
+test('errors with kinds', () => {
+    const src = `;;;omg
+proc port(settings) {
+    try {
+        return int(settings.port)
+    } except _: KeyError || IndexError {
+        raise("ConfigError", "no port")
+    } except why: TypeError {
+        emit why
+        raise()
+    } except other {
+        return other
+    }
+    finally {
+        emit "read"
+    }
+}
+emit port({port: "80"})
+`;
+    // cursor() takes the first bar out.
+    const { file } = cursor(src);
+    const known = src.replace('KeyError || IndexError', 'KeyError');
+    assert.deepEqual(diagnose(ws, file, DEFAULT_DIAGNOSTICS), []);
+    // Every block folds.
+    assert.deepEqual(foldingRanges(file).map((r) => r.startLine).sort((a, b) => a - b), [1, 2, 4, 6, 9, 12]);
+    assert.deepEqual(labels(known + 'try { } except e: |').slice(0, 3), ['ConfigError', 'RuntimeError', 'SyntaxError']);
+    const second = cursor(known + 'try { } except e: KeyError || ');
+    const behind = { line: second.pos.line, character: second.pos.character + 2 };
+    assert.ok(completion(ws, second.file, behind).some((i) => i.label === 'ConfigError'));
+    assert.ok(!labels(known + 'emit true ? 1 : |').includes('ConfigError'));
+    const at = positionAt(file.lex.lineStarts, file.text.indexOf('raise('));
+    assert.match((hover(ws, file, at)?.contents as { value: string }).value, /raise\(kind, message\)/);
+
+    const first = (code: string) => {
+        const c = cursor(';;;omg\n' + code + '\n');
+        return diagnose(ws, c.file, DEFAULT_DIAGNOSTICS)[0]?.message ?? '';
+    };
+    assert.match(first('try { } except KeyError { }'), /'except KeyError' takes every error .* write 'except err: KeyError'/);
+    assert.match(first('try { } except a { } except b: KeyError { }'), /Nothing is left for this 'except'/);
+    assert.match(first('try { } except a: { }'), /Expected the name of a kind of error/);
+    assert.match(first('raise("no good", "x")'), /The kind of an error is a name/);
+    assert.match(first('raise("Bad", "x", 1)'), /takes a kind and a message/);
+    assert.match(first('panic("x", 1)'), /takes one message/);
+    assert.equal(first('raise()'), '');
+});
+
 test('types: read, resolved, shown and used', () => {
     const src = `;;;omg
 class Dog {

@@ -170,6 +170,11 @@ try {
     emit "cleanup"
 }
 try { emit d.missing } except { }   # the name may be left out
+try { emit load(path) } except _: KeyError | IndexError {   # for these kinds only
+    raise("ConfigError", "incomplete: " + path)             # an error with a kind of its own
+} except err {                                              # what is left; comes last
+    raise()                                                 # the same error again
+}
 try { emit work() } finally { cleanup() }   # `except` is optional when `finally` is present
 
 facts x > 0             # assertion: AssertionError when false
@@ -191,8 +196,12 @@ Rules:
   byte list (`TypeError` otherwise) of the exact pattern length
   (`ValueError` otherwise), and supports `_` to discard elements without
   binding.
-- `try` may have `except [err]`, `finally`, or both (`try`/`except`/
-  `finally`). A `finally` block always executes whether the `try` or
+- `try` may have `except` blocks, `finally`, or both (`try`/`except`/
+  `finally`). `except err: Kind | Kind` takes errors of these kinds only
+  (there is no `except Kind`: a kind comes behind a name and a colon, and
+  `_` is a name). The first that fits runs. One without kinds takes all, so
+  it has to be the last. An error that none of them takes goes on, and is not
+  changed by that. A `finally` block always executes whether the `try` or
   `except` exits normally, raises an uncaught error (which is re-raised
   preserving its exact error kind), or transfers control via `return`,
   `break`, or `continue`. A `return` or error inside `finally` overrides
@@ -651,9 +660,18 @@ OMG ships 21 zero-dependency pure-OMG standard library modules:
 ## Errors
 
 - `panic(msg)` and `raise(msg)` raise a RuntimeError with that text.
-- `try`/`except e` catches everything. `e` is a string:
-  `"Kind: message"`. Compare the kind with
-  `e[0:length("KeyError")] == "KeyError"`, never the message.
+- `raise(kind, msg)` raises an error of that kind, a string: one of the
+  kinds below or any other name (`raise("ConfigError", "no port")`). Nothing
+  declares a kind. A literal that is no name is a SyntaxError.
+- `raise()` in an `except` block raises what was caught again, the same
+  kind, the same text and in the traceback the place where it began.
+  Elsewhere, also in a proc that is written in the block, it is a
+  RuntimeError without a text.
+- `try`/`except e` catches everything, `except e: KeyError` errors of that
+  kind. `e` is a string: `"Kind: message"`. To look at the kind some other
+  way compare the front, `e[0:9] == "KeyError:"`. Never compare the message.
+- `omg --check` says when an `except` is for a kind that nothing in the
+  program raises and that is nearly one that is (`KeyEror`).
 - Kinds: RuntimeError, SyntaxError, TypeError, ValueError, IndexError,
   KeyError, ZeroDivisionError, AssertionError, UndefinedIdentError,
   FrozenWriteError, ModuleImportError.
@@ -984,8 +1002,8 @@ Platform notes:
 
 ### Not builtins but special
 
-`panic(msg)` and `raise(msg)` compile to a RAISE instruction. They
-cannot be used as values either.
+`panic(msg)`, `raise(msg)`, `raise(kind, msg)` and `raise()` compile to a
+RAISE instruction. They cannot be used as values either.
 
 ## What OMG does not have
 

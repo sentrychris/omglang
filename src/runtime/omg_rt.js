@@ -482,7 +482,8 @@ function omg_trace_line(file, line, name) {
     return '  File "' + omg_lookup_file(file) + '", line ' + line + ', in ' + name + '\n';
 }
 
-function omg_format_traceback(fullmsg) {
+// `trail`: where an error that is raised again came from (see omg_trail_of).
+function omg_format_traceback(fullmsg, trail) {
     let out = 'Traceback (most recent call last):\n';
     if (omg_depth > 0) {
         const first = omg_frame_stack[0];
@@ -492,10 +493,7 @@ function omg_format_traceback(fullmsg) {
         const f = omg_frame_stack[i];
         out += omg_trace_line(f.file_idx, f.line, omg_frame_stack[i - 1].name);
     }
-    const cur_fn = omg_depth > 0
-        ? omg_frame_stack[omg_depth - 1].name
-        : '<top-level>';
-    out += omg_trace_line(omg_file, omg_line, cur_fn);
+    for (const at of trail || [[omg_file, omg_line, omg_frame_name(omg_depth)]]) out += omg_trace_line(at[0], at[1], at[2]);
     out += fullmsg;
     return out;
 }
@@ -525,21 +523,41 @@ function _omg_error_of(e) {
     return e;
 }
 
+// Where the error that was caught last came from: [file, line, proc] from the
+// proc with the `try` to the one that raised it, and the text of the error. One
+// that is raised again is shown with them, and not as if it began there.
+let omg_trail = [];
+let omg_trail_text = '';
+const OMG_TRAIL_MAX = 32;
+
+function omg_frame_name(depth) { return depth > 0 ? omg_frame_stack[depth - 1].name : '<top-level>'; }
+
+function omg_trail_of(e, depth) {
+    const old = e.trail || [[omg_file, omg_line, omg_frame_name(omg_depth)]];
+    const out = [];
+    for (let i = Math.max(depth, omg_depth - (OMG_TRAIL_MAX - old.length)); i < omg_depth; i++) {
+        const f = omg_frame_stack[i];
+        out.push([f.file_idx, f.line, omg_frame_name(i)]);
+    }
+    return out.concat(old);
+}
+
 // At the start of a catch: the text of the error. The proc goes on with
 // `depth` frames, in `file`. What is no error of OMG goes on up.
 function omg_caught(e, depth, file) {
     e = _omg_error_of(e);
     if (!(e instanceof OmgError)) throw e;
+    omg_trail = omg_trail_of(e, depth);
     omg_depth = depth;
     omg_file = file;
-    return e.kind + ': ' + e.omgMessage;
+    return omg_trail_text = e.kind + ': ' + e.omgMessage;
 }
 
 // An error that nothing caught: a traceback, then `Kind: message`.
 function omg_uncaught(e) {
     e = _omg_error_of(e);
     if (!(e instanceof OmgError)) throw e;
-    const trace = omg_format_traceback(e.kind + ': ' + e.omgMessage);
+    const trace = omg_format_traceback(e.kind + ': ' + e.omgMessage, e.trail);
     if (typeof process !== 'undefined') {
         process.stderr.write(trace + '\n');
         process.exit(1);
@@ -548,12 +566,23 @@ function omg_uncaught(e) {
     throw e;
 }
 
-// No kind: an error that comes again after `finally`, with its kind in front.
+// No kind: it is in front of the text, as a program chose it.
 function omg_raise(message, kind) {
     const text = omg_to_string(message);
     if (kind !== '') omg_panic(kind, text);
+    throw omg_whole_error(text);
+}
+
+function omg_whole_error(text) {
     const at = text.indexOf(': ');
-    omg_panic(text.slice(0, at), text.slice(at + 2));
+    return new OmgError(text.slice(0, at), text.slice(at + 2));
+}
+
+// An error that was caught, after `finally` or by `raise()`.
+function omg_raise_again(text) {
+    const e = omg_whole_error(text);
+    if (text === omg_trail_text) e.trail = omg_trail;
+    throw e;
 }
 
 function omg_assert(v) {

@@ -933,6 +933,30 @@ try {
 }
 ```
 
+An error can have a kind of its own, and an `except` can say which kinds it
+is for. The others go on to the next `try` around. `raise()` passes on what
+was caught:
+
+```omg
+;;;omg
+
+proc connect(settings) {
+    try {
+        return settings.host + ":" + settings.port
+    } except _: KeyError {
+        raise("ConfigError", "host or port is missing")
+    }
+}
+
+try {
+    emit connect({host: "localhost"})
+} except err: ConfigError | ValueError {
+    emit err                    # ConfigError: host or port is missing
+} except {
+    raise()
+}
+```
+
 `facts` is shorthand for "assert this is true; if not, error out". It's
 useful inside tests:
 
@@ -1088,6 +1112,8 @@ Always available, no import needed.
 | `terminal_settings(t)`, `terminal_settings(t, changes)` | how it treats keys and output, as the system has it (Unix) |
 | **Errors**                     |                                                       |
 | `panic(msg)` / `raise(msg)`    | raise a runtime error (catchable with `try`/`except`) |
+| `raise(kind, msg)`             | the same with a kind of its own, `raise("ValueError", "too long")` |
+| `raise()`                      | in an `except` block: raise what was caught again |
 | `exit_with_error(msg)`         | print `msg` to stderr verbatim and exit 1 (uncatchable) |
 | **Networking**                 | (see [docs/09-http-server.md](docs/09-http-server.md)) |
 | `tcp_listen(host, port)`       | a listening TCP socket at an IPv4 or IPv6 address, with the port 0 at one that is free; with the host `"unix:<path>"`, one that is a file on this machine |

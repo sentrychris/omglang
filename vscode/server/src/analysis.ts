@@ -478,7 +478,7 @@ class Walker {
                     break;
                 case 'try':
                     this.collectTopClasses(s.body.stmts);
-                    if (s.handler) this.collectTopClasses(s.handler.stmts);
+                    for (const h of s.handlers) this.collectTopClasses(h.body.stmts);
                     if (s.finallyBody) this.collectTopClasses(s.finallyBody.stmts);
                     break;
                 default:
@@ -551,8 +551,10 @@ class Walker {
                 }
                 case 'try':
                     this.predeclare(s.body.stmts, scope, owner, false);
-                    if (s.excName) this.declareIn(scope, owner, s.excName, 'except', s, false);
-                    if (s.handler) this.predeclare(s.handler.stmts, scope, owner, false);
+                    for (const h of s.handlers) {
+                        if (h.name) this.declareIn(scope, owner, h.name, 'except', s, false);
+                        this.predeclare(h.body.stmts, scope, owner, false);
+                    }
                     if (s.finallyBody) this.predeclare(s.finallyBody.stmts, scope, owner, false);
                     break;
                 default:
@@ -825,8 +827,10 @@ class Walker {
                 break;
             case 'try':
                 this.block(s.body.stmts);
-                if (s.excName) this.declare(s.excName);
-                if (s.handler) this.block(s.handler.stmts);
+                for (const h of s.handlers) {
+                    if (h.name) this.declare(h.name);
+                    this.block(h.body.stmts);
+                }
                 if (s.finallyBody) this.block(s.finallyBody.stmts);
                 break;
             case 'func':
@@ -1470,12 +1474,22 @@ class Walker {
             this.note(callee, target, { call: true });
             site.checked = true;
             const doc = raiser(name);
-            if (doc && e.args.length > 1) {
+            if (doc && e.args.length > doc.maxArgs) {
                 f.diagnostics.push({
                     severity: 'warning', code: 'builtin-arity',
-                    message: name + '() takes one message; the other arguments are ignored.',
-                    start: e.args[1].start, end: e.args[e.args.length - 1].end
+                    message: name + (doc.maxArgs === 1 ? '() takes one message' : '() takes a kind and a message') + '. This raises a TypeError when it runs.',
+                    start: e.args[doc.maxArgs].start, end: e.args[e.args.length - 1].end
                 });
+            }
+            if (doc?.maxArgs === 2 && e.args.length > 1) {
+                const kind = e.args[0];
+                if (kind.type === 'str' && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(kind.value)) {
+                    f.diagnostics.push({
+                        severity: 'error', code: 'syntax',
+                        message: "The kind of an error is a name such as 'ValueError'",
+                        start: kind.start, end: kind.end
+                    });
+                }
             }
             for (const a of e.args) this.expr(a);
             return;

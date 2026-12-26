@@ -45,6 +45,10 @@ them are in [language.md](language.md).
 - Builtins are not values: `alloc f := length` raises
   UndefinedIdentError. Wrap one: `proc len(x) { return length(x) }`.
 - `panic` and `raise` are not values either.
+- `except KeyError { }` is a SyntaxError: it would take every error and call
+  it `KeyError`. One kind alone is `except err: KeyError { }`.
+- `raise(err)` in an `except` block raises a new RuntimeError whose text has
+  the old kind in front. `raise()` raises the same error again.
 
 ## Scope and closures
 
