@@ -60,6 +60,9 @@ State on 2026-12-26. The guides beside the programs say how things work:
   The login service then sends `{"ready": true}`. A user without a password
   needs no lock. The [power service](../../tools/power/README.md) waits at
   most two seconds, even if a listener is stuck.
+- The server holds the lock itself until wake or cancellation. It drops
+  any old greeter so its password and any late answer go away with it.
+  On wake the shell starts a fresh greeter as it does after a crash.
 - The shell asks the login service to sleep. It listens separately for the
   battery and cable through `OMG_POWER`. Without the service there is no
   Sleep item and the files in `/sys/class/power_supply` still work.

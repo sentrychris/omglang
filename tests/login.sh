@@ -224,7 +224,8 @@ assert_eq "the guest can sleep without a password to unlock the screen" "guest r
 lg_same screen "a new system asks who uses it, and lets them in"
 assert_eq "the desktop sleeps only after locking and can do it again after a restart of the service" \
     "menu ready
-lid ready" "$(cat "$LG/screen/bar.menu" "$LG/screen/bar.lid" 2>&1)"
+locked ready
+lid ready" "$(cat "$LG/screen/bar.menu" "$LG/screen/bar.locked" "$LG/screen/bar.lid" 2>&1)"
 assert_eq "a Braille display at the login screen turns no voice on" "reader = false" \
     "$(grep -h '^reader' "$LG/screen/root/home/linus/.config/omg/desktop.toml" "$LG/screen/root/etc/login/omg/desktop.toml" 2>&1 | sort -u)"
 assert_eq "home directories are for their owners" "700 700" \

@@ -81,6 +81,8 @@ which asks the window server to lock at once. The server starts with
 Only that connection can confirm that the screen has been covered. The
 login service then says it is ready. The power service waits at most two
 seconds. The screen stays locked on waking or if sleep was cancelled.
+If the screen was already locked, the greeter starts afresh. A password
+typed before sleep cannot unlock the screen afterwards.
 A guest without a password has no lock to set.
 
 ## In the session
