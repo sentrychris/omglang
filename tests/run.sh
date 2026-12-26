@@ -72,6 +72,7 @@ BESIDE=(
     pdf
     music
     films
+    gameboy
     space
     tryout
     calculator
