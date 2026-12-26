@@ -48,8 +48,8 @@ mixer_elsewhere() {
     fi
 }
 
-if [ "$(omg_default_target)" != "linux-x64" ]; then
-    echo "  (the server is not run here: that needs Linux on x86-64)"
+if ! omg_linux; then
+    echo "  (the server is not run here: that needs machine code for Linux)"
     mixer_elsewhere
     return 0 2>/dev/null || exit 0
 fi

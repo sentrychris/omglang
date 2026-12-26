@@ -1,12 +1,12 @@
 #!/bin/bash
-# Raw mode: the part of the language the x86-64 runtime and the OMG OS
-# kernel are written in (docs/12-raw-mode.md). `omg --build --raw` turns
-# such a program into a Linux executable, so what it does can be tested
+# Raw mode: the part of the language the runtime of machine code and the
+# OMG OS kernel are written in (docs/12-raw-mode.md). `omg --build --raw`
+# turns such a program into a Linux executable, so what it does can be tested
 # without an operating system under construction around it.
 #
-# Building works on every host. Running takes Linux on x86-64. Through C
-# (--target c) the same programs run on 64-bit ARM too: here on the computer
-# itself, or in qemu-aarch64 if that and a compiler for it are installed.
+# Building works on every host, for x86-64 and for 64-bit ARM. Running takes
+# Linux on one of them; those for ARM run on x86-64 as well if qemu-aarch64 is
+# installed, and those through C (--target c) if a compiler for it is too.
 
 set -u
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -19,23 +19,42 @@ mkdir -p "$RAW_W"
 
 section "Raw mode: programs with no runtime (tests/raw)"
 
-raw_runs=""
-[ "$(uname -s)-$(uname -m)" = Linux-x86_64 ] && raw_runs=1
+raw_runs=""                     # does this computer run them, and as which?
+case "$(uname -s)-$(uname -m)" in
+    Linux-x86_64) raw_runs=linux-x64 ;;
+    Linux-aarch64) raw_runs=linux-arm64 ;;
+esac
 
-for raw_file in tests/raw/*.omg; do
-    raw_name=$(basename "$raw_file" .omg)
-    [ "$raw_name" = lib ] && continue
-    cat tests/raw/lib.omg "$raw_file" > "$RAW_W/$raw_name.omg"
-    raw_out=$("$OMG_NATIVE" --build --raw "$RAW_W/$raw_name.omg" "$RAW_W/$raw_name" 2>&1)
-    if [ "$(file_magic "$RAW_W/$raw_name")" != 7f454c46 ]; then
-        fail "$raw_name builds" "$raw_out"
-    elif [ -z "$raw_runs" ]; then
-        pass "$raw_name builds (not run here)"
+# raw_run <target> <program>: "not run here" where that cannot be.
+raw_run() {
+    if [ "$1" = "$raw_runs" ]; then
+        "$2"
+    elif [ "$1-$raw_runs" = linux-arm64-linux-x64 ] && command -v qemu-aarch64 >/dev/null; then
+        qemu-aarch64 "$2"
     else
-        raw_out=$("$RAW_W/$raw_name" 2>&1; echo "exit $?")
-        assert_eq "$raw_name" "$(cat "tests/raw/$raw_name.expected")" "$raw_out"
+        echo "not run here"
     fi
+}
+
+for raw_target in linux-x64 linux-arm64; do
+    for raw_file in tests/raw/*.omg; do
+        raw_name=$(basename "$raw_file" .omg)
+        case "$raw_name-$raw_target" in lib-*|x86-linux-arm64|privileged-linux-arm64) continue ;; esac
+        cat tests/raw/lib.omg "$raw_file" > "$RAW_W/$raw_name.omg"
+        raw_out=$("$OMG_NATIVE" --build --raw --target $raw_target "$RAW_W/$raw_name.omg" "$RAW_W/$raw_name-$raw_target" 2>&1)
+        if [ "$(file_magic "$RAW_W/$raw_name-$raw_target")" != 7f454c46 ]; then
+            fail "$raw_name builds for $raw_target" "$raw_out"
+            continue
+        fi
+        raw_out=$(raw_run $raw_target "$RAW_W/$raw_name-$raw_target" 2>&1; echo "exit $?")
+        case "$raw_out" in
+            "not run here"*) pass "$raw_name builds for $raw_target (not run here)" ;;
+            *) assert_eq "$raw_name ($raw_target)" "$(cat "tests/raw/$raw_name.expected")" "$raw_out" ;;
+        esac
+    done
 done
+raw_out=$("$OMG_NATIVE" --build --raw --target linux-arm64 "$RAW_W/x86.omg" "$RAW_W/x86-arm64" 2>&1)
+assert_contains "what only x86-64 has is an error for ARM" "is only there on x86-64" "$raw_out"
 
 # The program the manual starts with.
 awk '/^```/ { if (on) exit } on { print } /^```omg/ { on = 1 }' docs/12-raw-mode.md > "$RAW_W/hello.omg"
@@ -150,6 +169,10 @@ raw_random() {
         "$OMG_NATIVE" "$RAW_W/plain.omg" > "$RAW_W/plain.out" 2>&1
         out+=$("$OMG_NATIVE" --build --raw "$RAW_W/random.omg" "$RAW_W/random" 2>&1 | grep -v '^built')
         out+=$("$RAW_W/random" 2>&1 | diff "$RAW_W/plain.out" - | head -5)
+        if [ "$raw_runs" = linux-x64 ] && command -v qemu-aarch64 >/dev/null; then
+            out+=$("$OMG_NATIVE" --build --raw --target linux-arm64 "$RAW_W/random.omg" "$RAW_W/random.arm" 2>&1 | grep -v '^built')
+            out+=$(qemu-aarch64 "$RAW_W/random.arm" 2>&1 | diff "$RAW_W/plain.out" - | head -5 | sed 's/^/for ARM: /')
+        fi
         if command -v cc >/dev/null; then
             out+=$("$OMG_NATIVE" --build --raw --target c "$RAW_W/random.omg" "$RAW_W/random.c.out" 2>&1 | grep -v '^built')
             out+=$("$RAW_W/random.c.out" 2>&1 | diff "$RAW_W/plain.out" - | head -5 | sed 's/^/through C: /')
@@ -165,8 +188,16 @@ fi
 
 section "Raw mode: what only a kernel can run (tests/raw/check)"
 
-raw_out=$("$OMG_NATIVE" tests/raw/check/encodings.omg "$RAW_W/privileged" 2>&1 | tr -d '\r')
+raw_out=$("$OMG_NATIVE" tests/raw/check/encodings.omg "$RAW_W/privileged-linux-x64" 2>&1 | tr -d '\r')
 assert_eq "privileged instructions have the right bytes" "17 of 17 as expected" "$raw_out"
+
+if command -v aarch64-linux-gnu-as >/dev/null && command -v aarch64-linux-gnu-objcopy >/dev/null; then
+    aarch64-linux-gnu-as -o "$RAW_W/arm64.o" tests/raw/check/arm64.s
+    aarch64-linux-gnu-objcopy -O binary -j .text "$RAW_W/arm64.o" "$RAW_W/arm64.want"
+    "$OMG_NATIVE" tests/raw/check/arm64.omg "$RAW_W/arm64.got"
+    assert_eq "the longer pieces for ARM are what an assembler makes of them" \
+        "$(od -An -tx4 "$RAW_W/arm64.want")" "$(od -An -tx4 "$RAW_W/arm64.got" 2>&1)"
+fi
 
 # vectors.omg has the whole compiler in it: a built one starts in no time.
 if [ "$(omg_default_target)" != c ] &&

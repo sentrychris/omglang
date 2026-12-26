@@ -84,7 +84,7 @@ ds_check() {
 
 section "Desktop: the shell (tools/desktop/shell)"
 
-if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
+if ! omg_linux; then
     echo "  (skipped: the window server runs on Linux only)"
 else
     mkdir -p "$DS/bin"

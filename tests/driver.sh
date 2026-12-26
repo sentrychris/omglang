@@ -120,7 +120,7 @@ fi
 # is a large program that says how much memory it has of its own, next to
 # the most that the process ever had. It is a third, for the machine code and
 # the data; it was over three quarters when nothing was given back.
-if [ "$(omg_default_target)" = linux-x64 ]; then
+if omg_linux; then
     cat > "$TMPDIR_TEST/large.omg" <<EOF
 ;;;omg
 if length(args) > 5 {
@@ -161,7 +161,7 @@ emit args[1] + " " + between(30000000)
 exit(3)
 EOF
 case "$(omg_default_target)" in
-    linux-x64|windows-x64)
+    linux-x64|linux-arm64|windows-x64)
         profile_out=$("$OMG_NATIVE" --profile --stacks "$TMPDIR_TEST/stacks.txt" "$TMPDIR_TEST/hot.omg" hello 2> "$TMPDIR_TEST/report.txt")
         profile_code=$?
         [ "$profile_code" = 3 ] || cat "$TMPDIR_TEST/report.txt"
@@ -270,7 +270,7 @@ section "Driver: omg --build --target"
 
 default_target=$(omg_default_target)
 case "$default_target" in
-    linux-x64|windows-x64|c) pass "--help names the default target ($default_target)" ;;
+    linux-x64|linux-arm64|windows-x64|c) pass "--help names the default target ($default_target)" ;;
     *) fail "--help names the default target" "got: '$default_target'" ;;
 esac
 

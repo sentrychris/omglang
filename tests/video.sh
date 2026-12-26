@@ -164,7 +164,7 @@ audio_play_want=$(cat "$REPO_ROOT/tests/video/audio-play.want")
 target=$(omg_default_target)
 sound_pid=""
 sound_server=""
-if [ "$target" = "linux-x64" ] || [ "$target" = "windows-x64" ]; then
+if [ "$target" != c ]; then
     assert_eq "the sound builtins refuse what makes no sense (interpreted)" "$audio_errors_want" \
         "$("$OMG_NATIVE" --vm "$TMPDIR_TEST/audio-errors.omg" 2>&1 | tr -d '\r')"
     "$OMG_NATIVE" --build "$TMPDIR_TEST/audio-errors.omg" "$TMPDIR_TEST/audio-errors-built" >/dev/null 2>&1
@@ -182,7 +182,7 @@ if [ "$target" = "windows-x64" ]; then
         *)
             assert_eq "sound is written, counted, held and let go (built)" "$audio_play_want" "$out" ;;
     esac
-elif [ "$target" = "linux-x64" ]; then
+elif omg_linux; then
     # From here on the tests keep away from the sound server of whoever
     # runs them: nobody wants test tones from their loudspeakers.
     unset PULSE_SERVER PULSE_RUNTIME_PATH PULSE_COOKIE
@@ -368,7 +368,7 @@ window_checks() {
         "$("$TMPDIR_TEST/play" tests/video/sound.mp4 --mute 2>&1)"
 }
 
-if [ "$target" = "linux-x64" ]; then
+if omg_linux; then
     assert_eq "without DISPLAY, window_open says what is missing" \
         "ValueError: window_open: DISPLAY is not set, so there is no X server to show a window on" \
         "$(env -u DISPLAY "$OMG_NATIVE" "$TMPDIR_TEST/window-none.omg" 2>&1)"

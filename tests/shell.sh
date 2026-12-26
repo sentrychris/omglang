@@ -30,8 +30,8 @@ fi
 assert_stdout "a pipeline, a function in one, and a substitution" $'b\nhi\nx\n1 2' \
     "$OMG_NATIVE" "$SHELL_SRC" -c 'echo hi | { cat; echo b; } | sort; f() { echo "$1"; }; f x | cat; echo $(echo 1; echo 2)'
 
-if [ "$(omg_default_target)" != "linux-x64" ]; then
-    echo "  (the rest is not run here: that needs Linux on x86-64)"
+if ! omg_linux; then
+    echo "  (the rest is not run here: that needs machine code for Linux)"
     return 0 2>/dev/null || exit 0
 fi
 
