@@ -505,7 +505,9 @@ for ((oss_i = 0; oss_i < OSS_TIMEOUT * 10; oss_i++)); do
     grep -q '^\[OMG-OS\] At rest' "$OSS_LOG" && break
     sleep 0.1
 done
+assert_eq "the kernel came to rest before the wake key" 1 "$(grep -c '^\[OMG-OS\] At rest' "$OSS_LOG")"
 oss_keys shift
+oss_check "sleep exit 0" "the power service confirms the computer rested"
 oss_check "joined again" "when the computer has rested, it joins it again"
 oss_check "password after sleep" "the screen is locked when the computer wakes"
 oss_keys e n g i n e ret
