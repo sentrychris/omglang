@@ -1,0 +1,696 @@
+;;;omg
+
+# tools/browser/fetches.omg
+#
+# What scripts ask servers for: fetch(), Request, Response, and the bodies of
+# both. A part of dom.omg; Headers are in params.omg.
+#
+# A Request and a Response are objects of class 0 that hold a dict, whose `role`
+# is "request" or "response". Its `body` is false for none, or a dict:
+#
+#   bytes     all of it, or none when only the stream has it
+#   stream    the ReadableStream of it, or 0 as long as no script has asked for one
+#   kind      what it is, as Content-Type says; "" when nobody knows
+#   used      whether its bytes were read (with a stream: ask that)
+#   wrong     [why] when it cannot be read any more, or false
+#
+# The browser fetches one thing at a time and waits for it, so a request is put
+# off until the script has returned, and an answer comes whole.
+
+import "js/core.omg" as c
+import "js/lib_promise.omg" as promise
+import "js/lib_typed.omg" as typed
+import "blobs.omg" as blobs
+import "charsets.omg" as charsets
+import "forms.omg" as forms
+import "params.omg" as params
+import "site.omg" as site
+import "streams.omg" as streams
+import "url.omg" as url
+import "util.omg" as u
+
+alloc X := c.exports()
+alloc H := X["H"]
+alloc I := X["I"]
+alloc arg := X["arg"]
+alloc get := X["get"]
+alloc is_nullish := X["is_nullish"]
+alloc new_native_with := X["new_native_with"]
+alloc native_data := X["native_data"]
+alloc throw_type := X["throw_type"]
+alloc throw_range := X["throw_range"]
+alloc to_bool := X["to_bool"]
+alloc to_str := X["to_str"]
+alloc U := none
+
+proc is_obj(v) { return type_of(v) == 2 and v != 0 and H[v][0] != 7 }
+
+alloc D := {}                  # what dom.omg lends: see there
+
+alloc EMPTY := bytes_repeat(0, 0)
+
+proc is_a(v, role) { return X["class_of"](v) == 0 and type_of(H[v][3]) == 6 and has_key(H[v][3], "role") and H[v][3].role == role }
+
+proc mine(this, role) {
+    if not is_a(this, role) {
+        throw_type("Illegal invocation")
+    }
+    return H[this][3]
+}
+
+proc make(name, x) {
+    alloc h := X["new_obj"](0, D.P[name])
+    H[h][3] := x
+    return h
+}
+
+proc type_error(message) { return X["make_error"](9, message) }
+
+proc resolved(v) {
+    alloc p := promise.new_promise()
+    promise.resolve_promise(p, v)
+    return p
+}
+
+proc rejected(why) {
+    alloc p := promise.new_promise()
+    promise.reject_promise(p, why)
+    return p
+}
+
+# --- bodies -----------------------------------------------------------------------------------
+
+proc body_of(bytes, kind) { return {bytes: bytes, stream: 0, kind: kind, used: false, wrong: false} }
+
+# What a script may give as a body: a new one, which has the bytes as they are
+# now. A Blob, a form and text say what kind of content they are.
+proc extract(v, what) {
+    if streams.is_stream(v) {
+        if streams.is_used(v) or streams.is_locked(v) {
+            throw_type(f"{what}: Response body object should not be disturbed or locked")
+        }
+        return {bytes: U, stream: v, kind: "", used: false, wrong: false}
+    }
+    if params.is_a(v, "form") {
+        alloc [bytes, kind] := forms.multipart(forms_entries(params.of(v).pairs), "UTF-8")
+        return body_of(bytes, kind)
+    }
+    if params.is_a(v, "params") {
+        return body_of(string_bytes(params.pairs_text(params.of(v).pairs)), "application/x-www-form-urlencoded;charset=UTF-8")
+    }
+    if type_of(v) != 4 {
+        alloc raw := blobs.bytes_from(v)
+        if type_of(raw) == 5 {
+            return body_of(raw[:], blobs.is_blob(v) ? blobs.kind_of(v) : "")
+        }
+    }
+    return body_of(string_bytes(to_str(v)), "text/plain;charset=UTF-8")
+}
+
+# The pairs of a FormData as forms.omg wants them.
+proc forms_entries(pairs) { return [[name, type_of(value) == 2 ? blobs.plain(value) : value] for [name, value] in pairs] }
+
+proc is_used(b) { return b != false and (b.stream == 0 ? b.used : streams.is_used(b.stream)) }
+
+proc is_locked(b) { return b != false and b.stream != 0 and streams.is_locked(b.stream) }
+
+# The stream of a body. One that was read already has nothing more to give, and
+# nobody can read it.
+proc stream_of(b) {
+    if b.stream == 0 {
+        b.stream := streams.of_bytes(b.used ? EMPTY : b.bytes)
+        b.bytes := U
+        if b.wrong != false {
+            streams.fail_stream(b.stream, b.wrong[0])
+        } elif b.used {
+            streams.read_all(b.stream, nobody, U)
+        }
+    }
+    return b.stream
+}
+
+proc nobody(ok, v, data) { return true }
+
+# The same body once more: both have all of it.
+proc copy_body(b) {
+    if b == false {
+        return false
+    }
+    if b.stream == 0 {
+        return {**b}
+    }
+    alloc two := streams.tee(b.stream, true)
+    b.stream := two[0]
+    return {**b, stream: two[1]}
+}
+
+proc g_body(this, args) {
+    alloc b := mine(this, native_data()).body
+    return b == false ? 0 : stream_of(b)
+}
+
+proc g_body_used(this, args) { return is_used(mine(this, native_data()).body) }
+
+# What the headers say this is, in small letters where that makes no difference.
+proc kind_of(x) {
+    alloc said := params.said(params.of(x.headers).pairs, "content-type")
+    return type_of(said) == 0 ? "" : said
+}
+
+proc need_unused(b, what) {
+    if is_used(b) {
+        throw_type(f"{what}: body stream already read")
+    }
+    if is_locked(b) {
+        throw_type(f"{what}: body stream is locked")
+    }
+}
+
+# text(), json() and the like. What is read is there at once, but nobody hears
+# of it before the script has gone on.
+proc n_read(this, args) {
+    alloc [role, how] := native_data()
+    alloc out := promise.new_promise()
+    X["deeper"]()
+    try {
+        alloc x := mine(this, role)
+        alloc b := x.body
+        need_unused(b, f"Failed to execute '{how}' on '{role == "request" ? "Request" : "Response"}'")
+        alloc data := [out, how, x]
+        if b == false {
+            promise.then_native(U, was_read, [EMPTY, *data])
+        } elif b.wrong != false {
+            promise.reject_promise(out, b.wrong[0])
+        } elif b.stream != 0 {
+            streams.read_all(b.stream, all_read, data)
+        } else {
+            b.used := true
+            alloc bytes := b.bytes
+            b.bytes := EMPTY
+            if has_key(b, "hook") {
+                b.hook[0] := false
+            }
+            promise.then_native(U, was_read, [bytes, *data])
+        }
+    } except e {
+        promise.reject_promise(out, X["caught"](e))
+    }
+    X["shallower"]()
+    return out
+}
+
+proc was_read(ok, v, d) { all_read(true, d[0], d[1:]) }
+
+proc all_read(ok, v, data) {
+    alloc [out, how, x] := data
+    if not ok {
+        promise.reject_promise(out, v)
+        return
+    }
+    X["deeper"]()
+    try {
+        promise.resolve_promise(out, made_of(v, how, x))
+    } except e {
+        promise.reject_promise(out, X["caught"](e))
+    }
+    X["shallower"]()
+}
+
+proc made_of(bytes, how, x) {
+    match how {
+        case "arrayBuffer" { return typed.new_buffer(bytes[:]) }
+        case "bytes" { return typed.bytes_typed(bytes[:]) }
+        case "blob" { return blobs.new_blob(bytes[:], blobs.clean_kind(kind_of(x))) }
+        case "formData" { return form_from(bytes, kind_of(x)) }
+        else { }
+    }
+    alloc text := bytes_to_string(charsets.decoded("UTF-8", bytes))
+    if how == "text" {
+        return text
+    }
+    alloc json := get(I[0], "JSON")
+    return X["call"](D.P["JSON.parse"], json, [text])
+}
+
+proc form_from(bytes, kind) {
+    alloc what := u.lower(u.trim(u.split(kind, ";")[0]))
+    if what == "application/x-www-form-urlencoded" {
+        return params.new_form(params.query_pairs(bytes_to_string(bytes)))
+    }
+    alloc entries := what == "multipart/form-data" ? forms.taken_apart(bytes, charsets.parameter(kind, "boundary") ?? "") : false
+    if entries == false {
+        throw_type("Failed to fetch")
+    }
+    return params.new_form([[name, type_of(value) == 6 ? blobs.new_file(value) : value] for [name, value] in entries])
+}
+
+proc n_text_stream(this, args) {
+    alloc role := native_data()
+    alloc b := mine(this, role).body
+    if b == false {
+        return streams.as_text(streams.of_bytes(EMPTY))
+    }
+    need_unused(b, f"Failed to execute 'textStream' on '{role == "request" ? "Request" : "Response"}'")
+    return streams.as_text(stream_of(b))
+}
+
+# --- options ------------------------------------------------------------------------------------
+
+# What scripts may choose from, and what it is called in errors.
+alloc CHOICES := {
+    cache: ["RequestCache", ["default", "no-store", "reload", "no-cache", "force-cache", "only-if-cached"]],
+    credentials: ["RequestCredentials", ["omit", "same-origin", "include"]],
+    duplex: ["RequestDuplex", ["half"]],
+    mode: ["RequestMode", ["cors", "no-cors", "same-origin", "navigate"]],
+    priority: ["FetchPriority", ["high", "low", "auto"]],
+    redirect: ["RequestRedirect", ["follow", "error", "manual"]],
+    referrerPolicy: ["ReferrerPolicy", ["", "no-referrer", "no-referrer-when-downgrade", "origin", "origin-when-cross-origin", "same-origin", "strict-origin", "strict-origin-when-cross-origin", "unsafe-url"]]
+}
+
+# The options a script gives, {} for none. They are read once, in the order of
+# their names.
+proc options_from(v, keys, what) {
+    alloc out := {}
+    if is_nullish(v) {
+        return out
+    }
+    if not is_obj(v) {
+        throw_type(f"{what}: The provided value is not of type '{u.contains(what, "Response") ? "ResponseInit" : "RequestInit"}'.")
+    }
+    for key in keys {
+        alloc one := get(v, key)
+        if type_of(one) == 0 {
+            continue
+        }
+        if has_key(CHOICES, key) {
+            alloc [name, words] := CHOICES[key]
+            one := to_str(one)
+            if not (one in words) {
+                throw_type(f"{what}: Failed to read the '{key}' property from 'RequestInit': The provided value '{one}' is not a valid enum value of type {name}.")
+            }
+        } elif key in ["integrity", "method", "referrer"] {
+            one := to_str(one)
+        } elif key == "headers" {
+            one := params.headers_from(one, what)
+        } elif key == "statusText" {
+            one := params.narrow(one, what)
+        } elif key == "keepalive" {
+            one := to_bool(one)
+        }
+        out[key] := one
+    }
+    return out
+}
+
+alloc OPTIONS := ["body", "cache", "credentials", "duplex", "headers", "integrity", "keepalive", "method", "mode", "priority", "redirect", "referrer", "referrerPolicy", "signal"]
+
+# --- Request --------------------------------------------------------------------------------------
+
+proc n_request(this, args) {
+    params.must_be_new("Request")
+    D.need(args, 1, "Failed to construct 'Request'")
+    return make("Request", new_request(args[0], arg(args, 1), true, "Failed to construct 'Request'"))
+}
+
+# What fetch() and new Request() ask for, as such an object holds it; `seen` when
+# a script will see that. Throws what a script gets that asks for something
+# impossible. The Fetch standard, "new Request(input, init)".
+proc new_request(input, init, seen, what) {
+    alloc from := is_a(input, "request") ? H[input][3] : false
+    alloc text := from == false ? to_str(input) : ""
+    alloc o := options_from(init, OPTIONS, what)
+    alloc x := {role: "request", method: "GET", url: "", headers: 0, mode: "cors", credentials: "same-origin", cache: "default", redirect: "follow",
+        referrer: "about:client", referrerPolicy: "", integrity: "", keepalive: false, signal: 0, body: false}
+    alloc signal := 0
+    if from == false {
+        x.url := url.resolve(D.base(), text)
+        if x.url == "" {
+            throw_type(f"{what}: Failed to parse URL from {text}")
+        }
+        if has_user(text) {
+            throw_type(f"{what}: Request cannot be constructed from a URL that includes credentials: {text}")
+        }
+    } else {
+        for key in ["method", "url", "mode", "credentials", "cache", "redirect", "referrer", "referrerPolicy", "integrity", "keepalive"] {
+            x[key] := from[key]
+        }
+        signal := from.signal
+    }
+    if length(o) > 0 {
+        x.referrer := has_key(o, "referrer") ? referrer_from(o.referrer, what) : "about:client"
+        x.referrerPolicy := ""
+    }
+    for key in ["referrerPolicy", "credentials", "cache", "redirect", "integrity", "keepalive"] {
+        if has_key(o, key) {
+            x[key] := o[key]
+        }
+    }
+    if has_key(o, "mode") {
+        if o.mode == "navigate" {
+            throw_type(f"{what}: Cannot construct a Request with a RequestInit whose mode member is set as 'navigate'.")
+        }
+        x.mode := o.mode
+    }
+    if x.cache == "only-if-cached" and x.mode != "same-origin" {
+        throw_type(f"{what}: 'only-if-cached' can be set only with 'same-origin' mode")
+    }
+    if has_key(o, "method") {
+        alloc method := site.method(o.method)
+        if type_of(method) != 4 {
+            throw_type(site.is_token(o.method) ? f"{what}: '{o.method}' HTTP method is unsupported." : f"{what}: '{o.method}' is not a valid HTTP method.")
+        }
+        x.method := method
+    }
+    if has_key(o, "signal") {
+        if o.signal != 0 and not D.is_signal(o.signal) {
+            throw_type(f"{what}: Failed to read the 'signal' property from 'RequestInit': Failed to convert value to 'AbortSignal'.")
+        }
+        signal := o.signal
+    }
+    x.signal := seen ? D.follow(signal) : signal
+    if x.mode == "no-cors" and not site.is_simple(x.method) {
+        throw_type(f"{what}: '{x.method}' is unsupported in no-cors mode.")
+    }
+    x.headers := params.new_headers([], x.mode == "no-cors" ? "simple" : "request")
+    if has_key(o, "headers") {
+        params.fill(x.headers, o.headers, what)
+    } elif from != false {
+        for [name, value] in params.of(from.headers).pairs[:] {
+            params.add_header(params.of(x.headers), name, value, what)
+        }
+    }
+    alloc own := has_key(o, "body") and o.body != 0
+    if x.method in ["GET", "HEAD"] and (own or (from != false and from.body != false)) {
+        throw_type(f"{what}: Request with GET/HEAD method cannot have body.")
+    }
+    if own {
+        x.body := extract(o.body, what)
+        if x.body.kind != "" and not params.has_name(params.of(x.headers).pairs, "content-type") {
+            params.add_header(params.of(x.headers), "Content-Type", x.body.kind, what)
+        }
+        if x.body.stream != 0 {
+            if x.keepalive {
+                throw_type(f"{what}: Keepalive request cannot have a ReadableStream body.")
+            }
+            if not has_key(o, "duplex") {
+                throw_type(f"{what}: The `duplex` member must be specified for a request with a streaming body")
+            }
+            if not (x.mode in ["cors", "same-origin"]) {
+                throw_type(f"{what}: If request is made from ReadableStream, mode should be \"same-origin\" or \"cors\"")
+            }
+        }
+    } elif from != false and from.body != false {
+        if is_used(from.body) or is_locked(from.body) {
+            throw_type(f"{what}: Cannot construct a Request with a Request object that has already been used.")
+        }
+        x.body := taken(from.body)
+    }
+    return x
+}
+
+# Does this address have a name or password in it?
+proc has_user(text) {
+    text := u.trim(text)
+    alloc from := url.scheme_len(text) > 0 ? url.scheme_len(text) + 1 : 0
+    alloc rest := u.replace(text[from:], "\\", "/")
+    if not u.starts_with(rest, "//") {
+        return false
+    }
+    for mark in ["?", "#"] {
+        rest := u.split(rest, mark)[0]
+    }
+    return u.contains(u.split(rest, "/")[2], "@")
+}
+
+# A body goes from one request to another: the first one has been read.
+proc taken(b) {
+    if b.stream != 0 {
+        return {**b, stream: streams.passed_on(b.stream)}
+    }
+    alloc new := {**b}
+    b.used := true
+    b.bytes := EMPTY
+    return new
+}
+
+# Whom the server may hear of: "about:client" is the page, "" nobody.
+proc referrer_from(text, what) {
+    if text == "" {
+        return ""
+    }
+    alloc whole := url.resolve(D.base(), text)
+    if whole == "" {
+        throw_type(f"{what}: Referrer '{text}' is not a valid URL.")
+    }
+    return url.scheme_of(whole) == "about" or not site.same_origin(url.parse(D.address()), url.parse(whole)) ? "about:client" : whole
+}
+
+proc n_clone(this, args) {
+    alloc role := native_data()
+    alloc x := mine(this, role)
+    alloc name := role == "request" ? "Request" : "Response"
+    if is_used(x.body) or is_locked(x.body) {
+        throw_type(f"Failed to execute 'clone' on '{name}': {name} body is already used")
+    }
+    alloc new := {**x, headers: params.new_headers(params.of(x.headers).pairs[:], params.of(x.headers).guard), body: copy_body(x.body)}
+    if role == "request" {
+        new.signal := D.follow(x.signal)
+    }
+    return make(name, new)
+}
+
+# --- Response -------------------------------------------------------------------------------------
+
+# `more` says what is not as usual: status, text, url, type, redirected.
+proc new_response(headers, guard, body, more) {
+    return make("Response", {role: "response", status: 200, text: "", url: "", type: "default", redirected: false, headers: params.new_headers(headers, guard), body: body, **more})
+}
+
+proc n_response(this, args) {
+    params.must_be_new("Response")
+    alloc what := "Failed to construct 'Response'"
+    alloc body := is_nullish(arg(args, 0)) ? false : extract(args[0], what)
+    return response_from(body, options_from(arg(args, 1), ANSWER, what), what)
+}
+
+alloc ANSWER := ["headers", "status", "statusText"]
+
+proc response_from(body, o, what) {
+    alloc status := has_key(o, "status") ? int(X["to_integer"](o.status)) & 65535 : 200
+    if status < 200 or status > 599 {
+        throw_range(f"{what}: The status provided ({status}) is outside the range [200, 599].")
+    }
+    alloc text := has_key(o, "statusText") ? o.statusText : ""
+    for b in string_bytes(text) {
+        if (b < 32 and b != 9) or b == 127 {
+            throw_type(f"{what}: Invalid statusText")
+        }
+    }
+    alloc h := new_response([], "response", body, {status: status, text: text})
+    alloc x := H[h][3]
+    if has_key(o, "headers") {
+        params.fill(x.headers, o.headers, what)
+    }
+    if body != false {
+        if status in [204, 205, 304] {
+            throw_type(f"{what}: Response with null body status cannot have body")
+        }
+        if body.kind != "" and not params.has_name(params.of(x.headers).pairs, "content-type") {
+            params.add_header(params.of(x.headers), "Content-Type", body.kind, what)
+        }
+    }
+    return h
+}
+
+# Response.error(), .json(data, init) and .redirect(address, status)
+proc n_error(this, args) { return new_response([], "fixed", false, {status: 0, type: "error"}) }
+
+proc n_json(this, args) {
+    alloc what := "Failed to execute 'json' on 'Response'"
+    D.need(args, 1, what)
+    alloc o := options_from(arg(args, 1), ANSWER, what)
+    alloc text := X["call"](D.P["JSON.stringify"], get(I[0], "JSON"), [args[0]])
+    if type_of(text) != 4 {
+        throw_type(f"{what}: The data is not JSON serializable")
+    }
+    return response_from(body_of(string_bytes(text), "application/json"), o, what)
+}
+
+proc n_redirect(this, args) {
+    alloc what := "Failed to execute 'redirect' on 'Response'"
+    D.need(args, 1, what)
+    alloc text := to_str(args[0])
+    alloc status := type_of(arg(args, 1)) == 0 ? 302 : int(X["to_integer"](args[1])) & 65535
+    alloc to := url.resolve(D.base(), text)
+    if to == "" {
+        throw_type(f"Failed to parse URL from {text}")
+    }
+    if not (status in [301, 302, 303, 307, 308]) {
+        throw_range(f"{what}: Invalid status code")
+    }
+    return new_response([["location", to]], "fixed", false, {status: status})
+}
+
+# --- fetch ------------------------------------------------------------------------------------------
+
+# What goes on between fetch() and its answer: {out: the promise, x: what the
+# request holds, over: whether the page has heard of the end, body: that of the
+# answer, hook: what waits for the end of the page's patience}.
+proc n_fetch(this, args) {
+    if length(args) == 0 {
+        return rejected(type_error("Failed to execute 'fetch' on 'Window': 1 argument required, but only 0 present."))
+    }
+    alloc x := {}
+    alloc wrong := false
+    X["deeper"]()
+    try {
+        x := new_request(args[0], arg(args, 1), false, "Failed to execute 'fetch' on 'Window'")
+    } except e {
+        wrong := [X["caught"](e)]
+    }
+    X["shallower"]()
+    if wrong != false {
+        return rejected(wrong[0])
+    }
+    alloc job := {out: promise.new_promise(), x: x, over: false, body: false, hook: [false]}
+    if x.signal != 0 {
+        if D.is_aborted(x.signal) {
+            give_up(job)
+            return job.out
+        }
+        job.hook := D.on_abort(x.signal, give_up, job)
+    }
+    if x.body != false and x.body.stream != 0 {
+        streams.read_all(x.body.stream, body_there, job)
+    } else {
+        D.later(job)
+    }
+    return job.out
+}
+
+proc body_there(ok, v, job) {
+    if job.over {
+        return
+    }
+    if ok {
+        job.x.body := body_of(v, job.x.body.kind)
+        D.later(job)
+    } else {
+        job.over := true
+        promise.reject_promise(job.out, type_error("Failed to fetch"))
+    }
+}
+
+# The page wants no answer any more. One that has come cannot be read to its end.
+proc give_up(job) {
+    alloc why := D.why_aborted(job.x.signal)
+    if not job.over {
+        job.over := true
+        promise.reject_promise(job.out, why)
+    }
+    alloc sent := job.x.body
+    if sent != false and sent.stream != 0 {
+        streams.stop(sent.stream, why)
+    }
+    alloc b := job.body
+    if b != false and b.stream != 0 {
+        streams.fail_stream(b.stream, why)
+    } elif b != false and not b.used {
+        b.wrong := [why]
+    }
+}
+
+# How to ask as the request says, for ask() in net.omg.
+proc how_to_ask(x) {
+    alloc w := {method: x.method, mode: x.mode, credentials: x.credentials, redirect: x.redirect, integrity: x.integrity,
+        body: x.body == false ? false : x.body.bytes, headers: site.outgoing(params.of(x.headers).pairs, x.mode == "no-cors")}
+    if x.cache in ["no-store", "reload", "no-cache"] {
+        for [name, value] in x.cache == "no-cache" ? [["Cache-Control", "max-age=0"]] : [["Pragma", "no-cache"], ["Cache-Control", "no-cache"]] {
+            if not params.has_name(w.headers, u.lower(name)) {
+                append(w.headers, [name, value])
+            }
+        }
+    }
+    if x.referrerPolicy != "" {
+        w.policy := x.referrerPolicy
+    }
+    if x.referrer == "" {
+        w.policy := "no-referrer"
+    } elif x.referrer != "about:client" {
+        w.source := url.parse(x.referrer)
+    }
+    return w
+}
+
+# Its turn has come.
+proc run(job) {
+    if job.over {
+        return
+    }
+    job.over := true
+    alloc x := job.x
+    alloc r := D.ask(x.url, how_to_ask(x))
+    if r.status == 0 and r.error != "" {
+        # why is for the user only: a page could tell from it which servers
+        # there are in the home network
+        D.log("error", f"Could not fetch {x.url}: {r.error}")
+        promise.reject_promise(job.out, type_error("Failed to fetch"))
+        return
+    }
+    alloc has_body := not (r.status in [0, 101, 204, 205, 304]) and x.method != "HEAD"
+    if has_body {
+        job.body := {**body_of(r.body, ""), hook: job.hook}
+    } else {
+        job.hook[0] := false
+    }
+    promise.resolve_promise(job.out, new_response([[u.lower(name), f"{value}"] for name, value in r.headers], "fixed", job.body, {
+        status: r.status, text: has_key(r, "reason") ? r.reason : "", type: r.type, url: r.type == "opaque" ? "" : url.without_frag(r.url),
+        redirected: r.status != 0 and has_key(r, "moved") and r.moved
+    }))
+}
+
+# --- setting up --------------------------------------------------------------------------------------
+
+proc begin(lent) {
+    D := lent
+    for how in ["parse", "stringify"] {
+        # (whatever a page makes of them later)
+        D.P["JSON." + how] := get(get(I[0], "JSON"), how)
+    }
+    for [name, role, f, nargs, keys] in [["Request", "request", n_request, 1, ["method", "url", "headers", "referrer", "referrerPolicy", "mode", "credentials", "cache", "redirect", "integrity", "keepalive", "signal"]],
+        ["Response", "response", n_response, 0, ["type", "url", "redirected", "headers"]]] {
+        alloc proto := D.iface_with(name, I[1], f, nargs, 0)
+        for key in keys {
+            D.accessor(proto, key, new_native_with(g_field, "get " + key, 0, [role, key]))
+        }
+        D.accessor(proto, "body", new_native_with(g_body, "get body", 0, role))
+        D.accessor(proto, "bodyUsed", new_native_with(g_body_used, "get bodyUsed", 0, role))
+        for how in ["arrayBuffer", "blob", "bytes", "formData", "json", "text"] {
+            H[proto][2][how] := new_native_with(n_read, how, 0, [role, how])
+        }
+        H[proto][2]["textStream"] := new_native_with(n_text_stream, "textStream", 0, role)
+        H[proto][2]["clone"] := new_native_with(n_clone, "clone", 0, role)
+    }
+    alloc request := D.P["Request"]
+    for key, v in {destination: "", duplex: "half", isHistoryNavigation: false, isReloadNavigation: false, targetAddressSpace: "unknown"} {
+        D.accessor(request, key, new_native_with(g_always, "get " + key, 0, v))
+    }
+    alloc response := D.P["Response"]
+    D.accessor(response, "status", new_native_with(proc(this, args) { return float(mine(this, "response").status) }, "get status", 0, 0))
+    D.accessor(response, "ok", new_native_with(proc(this, args) { return mine(this, "response").status >= 200 and mine(this, "response").status < 300 }, "get ok", 0, 0))
+    D.accessor(response, "statusText", new_native_with(g_field, "get statusText", 0, ["response", "text"]))
+    alloc maker := get(response, "constructor")
+    H[maker][2]["error"] := new_native_with(n_error, "error", 0, 0)
+    H[maker][2]["json"] := new_native_with(n_json, "json", 1, 0)
+    H[maker][2]["redirect"] := new_native_with(n_redirect, "redirect", 1, 0)
+}
+
+proc g_field(this, args) {
+    alloc [role, key] := native_data()
+    return mine(this, role)[key]
+}
+
+proc g_always(this, args) {
+    mine(this, "request")
+    return native_data()
+}

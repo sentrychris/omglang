@@ -1,0 +1,503 @@
+;;;omg
+
+# tools/browser/xhr.omg
+#
+# XMLHttpRequest, the older way for scripts to ask a server. A part of dom.omg;
+# the standard of the WHATWG.
+#
+# Such an object is one of class 0 that holds a dict:
+#
+#   state     readyState: 0 (nothing yet) to 4 (done)
+#   sending   whether send() was called and has not come to its end
+#   method, url, async, asked (the headers to send), timeout, cookies
+#   body      what goes along: bytes or false
+#   answer    what the server said: {status, reason, url, headers (a dict), body
+#             (bytes, or false for none)}, or false
+#   wrong     whether that went wrong
+#   way       responseType: how the script wants it
+#   type      what overrideMimeType() says it is, or ""
+#   made      [the answer as an object] once somebody has asked for it, or false
+#   upload    the object that hears how the body goes
+#   turn      the number of the last send(): an older one has nothing to say
+#
+# The browser waits for each answer, so it comes whole: a script hears of its
+# beginning, of all of it and of its end at once, and `timeout` is looked at when
+# it is there.
+
+import "js/core.omg" as c
+import "js/lib_typed.omg" as typed
+import "blobs.omg" as blobs
+import "charsets.omg" as charsets
+import "fetches.omg" as fetches
+import "params.omg" as params
+import "site.omg" as site
+import "streams.omg" as streams
+import "url.omg" as url
+import "util.omg" as u
+
+alloc X := c.exports()
+alloc H := X["H"]
+alloc I := X["I"]
+alloc arg := X["arg"]
+alloc get := X["get"]
+alloc is_nullish := X["is_nullish"]
+alloc new_native_with := X["new_native_with"]
+alloc native_data := X["native_data"]
+alloc to_bool := X["to_bool"]
+alloc to_num := X["to_num"]
+alloc to_str := X["to_str"]
+alloc U := none
+
+alloc D := {}                  # what dom.omg lends: see there
+
+alloc WAYS := ["", "arraybuffer", "blob", "document", "json", "text"]
+alloc EVENTS := ["loadstart", "progress", "abort", "error", "load", "timeout", "loadend"]
+
+proc is_xhr(v) { return X["class_of"](v) == 0 and type_of(H[v][3]) == 6 and has_key(H[v][3], "role") and H[v][3].role == "xhr" }
+
+proc mine(this) {
+    if not is_xhr(this) {
+        X["throw_type"]("Illegal invocation")
+    }
+    return H[this][3]
+}
+
+proc wrong(name, how, message) { D.error(name, f"Failed to execute '{how}' on 'XMLHttpRequest': {message}") }
+
+proc cannot_set(name, key, message) { D.error(name, f"Failed to set the '{key}' property on 'XMLHttpRequest': {message}") }
+
+proc n_new(this, args) {
+    params.must_be_new("XMLHttpRequest")
+    alloc h := X["new_obj"](0, D.P["XMLHttpRequest"])
+    H[h][3] := {role: "xhr", state: 0, sending: false, method: "GET", url: "", async: true, asked: [], timeout: 0, cookies: false, body: false,
+        answer: false, wrong: false, way: "", type: "", made: false, upload: X["new_obj"](0, D.P["XMLHttpRequestUpload"]), turn: 0, sent: false}
+    return h
+}
+
+proc is_text(x) { return x.way == "" or x.way == "text" }
+
+# --- asking ---------------------------------------------------------------------------------------
+
+proc goes_to(h, x, state) {
+    x.state := state
+    D.fire(h, "readystatechange", {}, "Event")
+}
+
+# An event that says how far it has come; `total` is 0 when nobody knows.
+proc tell(h, name, loaded, total) {
+    D.fire(h, name, {lengthComputable: total > 0, loaded: float(loaded), total: float(total)}, "ProgressEvent")
+}
+
+proc forget(x) {
+    x.answer := false
+    x.wrong := false
+    x.made := false
+}
+
+proc n_open(this, args) {
+    alloc x := mine(this)
+    D.need(args, 2, "Failed to execute 'open' on 'XMLHttpRequest'")
+    alloc word := to_str(args[0])
+    alloc address := to_str(args[1])
+    alloc async := length(args) < 3 or to_bool(args[2])
+    alloc method := site.method(word)
+    if type_of(method) != 4 {
+        wrong(site.is_token(word) ? "SecurityError" : "SyntaxError", "open", site.is_token(word) ? f"'{word}' HTTP method is unsupported." : f"'{word}' is not a valid HTTP method.")
+    }
+    alloc to := D.resolve(address)
+    if to == "" {
+        wrong("SyntaxError", "open", "Invalid URL")
+    }
+    if not async and (x.timeout != 0 or x.way != "") {
+        wrong("InvalidAccessError", "open", x.timeout != 0 ? "Synchronous requests must not set a timeout." : "Synchronous requests from a document must not set a response type.")
+    }
+    forget(x)
+    x.turn += 1
+    x.method := method
+    x.url := url.without_frag(to)
+    x.async := async
+    x.asked := []
+    x.sending := false
+    if x.state != 1 {
+        goes_to(this, x, 1)
+    }
+    return U
+}
+
+proc n_header(this, args) {
+    alloc x := mine(this)
+    alloc what := "Failed to execute 'setRequestHeader' on 'XMLHttpRequest'"
+    D.need(args, 2, what)
+    alloc name := params.narrow(args[0], what)
+    alloc value := params.trimmed(params.narrow(args[1], what))
+    if x.state != 1 or x.sending {
+        wrong("InvalidStateError", "setRequestHeader", "The object's state must be OPENED.")
+    }
+    if not site.is_token(name) or not site.is_value(value) {
+        wrong("SyntaxError", "setRequestHeader", site.is_token(name) ? f"'{value}' is not a valid HTTP header field value." : f"'{name}' is not a valid HTTP header field name.")
+    }
+    if not site.is_ours(name, value) {
+        append(x.asked, [name, value])
+    }
+    return U
+}
+
+# "text/plain;charset=UTF-8" for a type with any other charset.
+proc as_utf8(kind) {
+    alloc at := str_find(u.lower(kind), "charset=")
+    if at < 0 {
+        return kind
+    }
+    alloc rest := kind[at + 8:]
+    alloc name := u.split(rest, ";")[0]
+    return u.lower(u.trim(name)) == "utf-8" ? kind : kind[:at + 8] + "UTF-8" + rest[length(name):]
+}
+
+proc n_send(this, args) {
+    alloc x := mine(this)
+    if x.state != 1 or x.sending {
+        wrong("InvalidStateError", "send", "The object's state must be OPENED.")
+    }
+    alloc given := x.method in ["GET", "HEAD"] or is_nullish(arg(args, 0)) ? U : args[0]
+    x.body := false
+    if type_of(given) != 0 {
+        alloc page := D.page_text(given)
+        alloc text := page != false ? page[0] : given
+        alloc b := fetches.extract(streams.is_stream(text) ? to_str(text) : text, "")
+        x.body := b.bytes
+        if not params.has_name(x.asked, "content-type") {
+            alloc kind := page != false ? page[1] : b.kind
+            if kind != "" {
+                append(x.asked, ["Content-Type", kind])
+            }
+        } elif type_of(text) == 4 or params.is_a(text, "params") {
+            # text goes as UTF-8, whatever the script calls it
+            x.asked := [u.lower(pair[0]) == "content-type" ? [pair[0], as_utf8(pair[1])] : pair for pair in x.asked]
+        }
+    }
+    x.sending := true
+    x.sent := x.body == false or length(x.body) == 0
+    x.turn += 1
+    if not x.async {
+        x.sent := true
+        run(this, x.turn)
+        if x.wrong {
+            wrong("NetworkError", "send", f"Failed to load '{x.url}'.")
+        }
+        return U
+    }
+    alloc turn := x.turn
+    x.heard := false
+    for name in EVENTS {
+        x.heard := x.heard or D.is_heard(x.upload, name)
+    }
+    tell(this, "loadstart", 0, 0)
+    if not x.sent and x.heard {
+        tell(x.upload, "loadstart", 0, length(x.body))
+    }
+    if x.turn == turn and x.state == 1 and x.sending {
+        D.later(this, turn)
+    }
+    return U
+}
+
+# How it went with the body, for whoever listens.
+proc body_ends(x, name) {
+    if x.sent {
+        return
+    }
+    x.sent := true
+    if x.heard {
+        alloc n := name == "load" ? length(x.body) : 0
+        if name == "load" {
+            tell(x.upload, "progress", n, n)
+        }
+        tell(x.upload, name, n, n)
+        tell(x.upload, "loadend", n, n)
+    }
+}
+
+proc went_wrong(h, x, name) {
+    alloc turn := x.turn
+    x.answer := false
+    x.wrong := true
+    x.sending := false
+    goes_to(h, x, 4)
+    body_ends(x, name)
+    if x.turn == turn {
+        tell(h, name, 0, 0)
+        if x.turn == turn {
+            tell(h, "loadend", 0, 0)
+        }
+    }
+}
+
+# The turn of a request has come. Listeners may stop it or begin another one
+# at any time.
+proc run(h, turn) {
+    alloc x := H[h][3]
+    alloc goes_on := proc() { return x.turn == turn and x.sending }
+    if not goes_on() {
+        return
+    }
+    alloc began := time_ms()
+    alloc r := D.ask(x.url, {method: x.method, headers: site.outgoing(x.asked, false), credentials: x.cookies ? "include" : "same-origin", body: x.body,
+        ask_first: has_key(x, "heard") and x.heard})
+    if r.status == 0 and x.async {
+        went_wrong(h, x, "error")
+        return
+    }
+    if x.async and x.timeout > 0 and time_ms() - began > x.timeout {
+        went_wrong(h, x, "timeout")
+        return
+    }
+    if r.status == 0 {
+        x.wrong := true
+        x.sending := false
+        x.state := 4
+        return
+    }
+    if x.async {
+        body_ends(x, "load")
+        if not goes_on() {
+            return
+        }
+    }
+    x.answer := {status: r.status, reason: has_key(r, "reason") ? r.reason : "", url: url.without_frag(r.url), headers: r.headers,
+        body: r.status in [204, 205, 304] or x.method == "HEAD" ? false : r.body}
+    alloc n := x.answer.body == false ? 0 : length(x.answer.body)
+    alloc total := has_key(r.headers, "content-length") and not has_key(r.headers, "content-encoding") ? u.to_int(f"{r.headers["content-length"]}", 0) : 0
+    if x.async {
+        goes_to(h, x, 2)
+        if goes_on() and n > 0 {
+            goes_to(h, x, 3)
+        }
+        if goes_on() and n > 0 {
+            tell(h, "progress", n, total)
+        }
+        if not goes_on() {
+            return
+        }
+    }
+    x.sending := false
+    goes_to(h, x, 4)
+    if x.turn == turn {
+        tell(h, "load", n, total)
+        # (a listener may have begun another request)
+        tell(h, "loadend", x.turn == turn ? n : 0, x.turn == turn ? total : 0)
+    }
+}
+
+proc n_abort(this, args) {
+    alloc x := mine(this)
+    alloc turn := x.turn + 1
+    x.turn := turn
+    if (x.state == 1 and x.sending) or x.state == 2 or x.state == 3 {
+        went_wrong(this, x, "abort")
+    }
+    if x.state == 4 and x.turn == turn {
+        forget(x)
+        x.state := 0
+    }
+    return U
+}
+
+# --- the answer -----------------------------------------------------------------------------------
+
+proc n_answer_header(this, args) {
+    alloc x := mine(this)
+    D.need(args, 1, "Failed to execute 'getResponseHeader' on 'XMLHttpRequest'")
+    alloc name := u.lower(params.narrow(args[0], "Failed to execute 'getResponseHeader' on 'XMLHttpRequest'"))
+    return x.answer != false and has_key(x.answer.headers, name) ? f"{x.answer.headers[name]}" : 0
+}
+
+proc n_answer_headers(this, args) {
+    alloc x := mine(this)
+    if x.answer == false {
+        return ""
+    }
+    alloc all := params.in_order([[u.upper(name), f"{u.lower(name)}: {value}\r\n"] for name, value in x.answer.headers])
+    return list_join([pair[1] for pair in all], "")
+}
+
+proc n_type(this, args) {
+    alloc x := mine(this)
+    D.need(args, 1, "Failed to execute 'overrideMimeType' on 'XMLHttpRequest'")
+    alloc kind := to_str(args[0])
+    if x.state > 2 {
+        wrong("InvalidStateError", "overrideMimeType", "MimeType cannot be overridden when the state is LOADING or DONE.")
+    }
+    alloc parts := u.split(u.trim(u.split(kind, ";")[0]), "/")
+    x.type := length(parts) == 2 and site.is_token(parts[0]) and site.is_token(parts[1]) ? u.trim(kind) : "application/octet-stream"
+    return U
+}
+
+# What the server or the script says this is.
+proc kind_of(x) {
+    if x.type != "" {
+        return x.type
+    }
+    return x.answer != false and has_key(x.answer.headers, "content-type") ? f"{x.answer.headers["content-type"]}" : ""
+}
+
+proc plain_kind(x) { return u.lower(u.trim(u.split(kind_of(x), ";")[0])) }
+
+proc is_xml(kind) { return kind in ["text/xml", "application/xml"] or u.ends_with(kind, "+xml") }
+
+proc text_of(x) {
+    if x.state < 3 or x.answer == false or x.answer.body == false {
+        return ""
+    }
+    alloc label := charsets.parameter(x.type, "charset") ?? ""
+    if charsets.name_of(label) == "" and has_key(x.answer.headers, "content-type") {
+        label := charsets.label_in(f"{x.answer.headers["content-type"]}")
+    }
+    return bytes_to_string(charsets.text_of(x.answer.body, label, "UTF-8"))
+}
+
+proc g_text(this, args) {
+    alloc x := mine(this)
+    if not is_text(x) {
+        D.error("InvalidStateError", f"Failed to read the 'responseText' property from 'XMLHttpRequest': The value is only accessible if the object's 'responseType' is '' or 'text' (was '{x.way}').")
+    }
+    return text_of(x)
+}
+
+proc g_answer(this, args) {
+    alloc x := mine(this)
+    if is_text(x) {
+        return text_of(x)
+    }
+    if x.state != 4 or x.answer == false {
+        return 0
+    }
+    if x.made == false {
+        x.made := [made_of(x)]
+    }
+    return x.made[0]
+}
+
+proc made_of(x) {
+    alloc bytes := x.answer.body == false ? bytes_repeat(0, 0) : x.answer.body
+    if x.way == "arraybuffer" {
+        return typed.new_buffer(bytes[:])
+    }
+    if x.way == "blob" {
+        alloc kind := blobs.clean_kind(plain_kind(x))
+        return blobs.new_blob(bytes[:], kind == "" ? "text/xml" : kind)
+    }
+    if x.way == "document" {
+        return document_of(x)
+    }
+    if x.answer.body == false {
+        return 0
+    }
+    X["deeper"]()
+    alloc out := 0
+    try {
+        out := X["call"](D.P["JSON.parse"], get(I[0], "JSON"), [bytes_to_string(charsets.decoded("UTF-8", bytes))])
+    } except e {
+        X["caught"](e)
+    }
+    X["shallower"]()
+    return out
+}
+
+# The answer as a page of its own; null when it is none. Without a wish for one
+# only XML becomes one.
+proc document_of(x) {
+    alloc kind := plain_kind(x)
+    if x.answer.body == false or not (is_xml(kind) or (kind == "text/html" and x.way != "")) {
+        return 0
+    }
+    return D.document(text_of(x), kind)
+}
+
+proc g_document(this, args) {
+    alloc x := mine(this)
+    if x.way != "" and x.way != "document" {
+        D.error("InvalidStateError", f"Failed to read the 'responseXML' property from 'XMLHttpRequest': The value is only accessible if the object's 'responseType' is '' or 'document' (was '{x.way}').")
+    }
+    if x.state != 4 or x.answer == false {
+        return 0
+    }
+    if x.made == false {
+        x.made := [document_of(x)]
+    }
+    return x.made[0]
+}
+
+# --- setting up -------------------------------------------------------------------------------------
+
+alloc READS := {
+    readyState: proc(x) { return float(x.state) },
+    timeout: proc(x) { return float(x.timeout) },
+    withCredentials: proc(x) { return x.cookies },
+    upload: proc(x) { return x.upload },
+    responseURL: proc(x) { return x.answer == false ? "" : x.answer.url },
+    status: proc(x) { return x.answer == false ? 0.0 : float(x.answer.status) },
+    statusText: proc(x) { return x.answer == false ? "" : x.answer.reason },
+    responseType: proc(x) { return x.way }
+}
+
+proc g_plain(this, args) {
+    alloc f := native_data()
+    return f(mine(this))
+}
+
+proc s_timeout(this, args) {
+    alloc x := mine(this)
+    alloc n := X["to_integer"](args[0])
+    if not x.async {
+        cannot_set("InvalidAccessError", "timeout", "Timeouts cannot be set for synchronous requests made from a document.")
+    }
+    x.timeout := n - n != 0.0 ? 0 : int(n) & 0xFFFFFFFF
+    return U
+}
+
+proc s_cookies(this, args) {
+    alloc x := mine(this)
+    alloc on := to_bool(args[0])
+    if x.state > 1 or x.sending {
+        cannot_set("InvalidStateError", "withCredentials", "The value may only be set if the object's state is UNSENT or OPENED.")
+    }
+    x.cookies := on
+    return U
+}
+
+proc s_type(this, args) {
+    alloc x := mine(this)
+    alloc way := to_str(args[0])
+    if not (way in WAYS) {
+        return U
+    }
+    if x.state > 2 {
+        cannot_set("InvalidStateError", "responseType", "The response type cannot be set if the object's state is LOADING or DONE.")
+    }
+    if not x.async {
+        cannot_set("InvalidAccessError", "responseType", "The response type cannot be changed for synchronous requests made from a document.")
+    }
+    x.way := way
+    return U
+}
+
+proc begin(lent) {
+    D := lent
+    D.iface("XMLHttpRequestEventTarget", D.P["EventTarget"])
+    D.hears("XMLHttpRequestEventTarget", EVENTS)
+    D.iface("XMLHttpRequestUpload", D.P["XMLHttpRequestEventTarget"])
+    alloc proto := D.iface_with("XMLHttpRequest", D.P["XMLHttpRequestEventTarget"], n_new, 0, 0)
+    D.hears("XMLHttpRequest", ["readystatechange"])
+    alloc sets := {timeout: s_timeout, withCredentials: s_cookies, responseType: s_type}
+    for key, f in READS {
+        D.accessor(proto, key, new_native_with(g_plain, "get " + key, 0, f), has_key(sets, key) ? new_native_with(sets[key], "set " + key, 1, 0) : 0)
+    }
+    for key, f in {response: g_answer, responseText: g_text, responseXML: g_document} {
+        D.accessor(proto, key, new_native_with(f, "get " + key, 0, 0), 0)
+    }
+    D.methods("XMLHttpRequest", {abort: [n_abort, 0], getAllResponseHeaders: [n_answer_headers, 0], getResponseHeader: [n_answer_header, 1], open: [n_open, 2],
+        overrideMimeType: [n_type, 1], send: [n_send, 0], setRequestHeader: [n_header, 2]}, 0)
+    for i, name in ["UNSENT", "OPENED", "HEADERS_RECEIVED", "LOADING", "DONE"] {
+        D.constant("XMLHttpRequest", name, float(i))
+    }
+}

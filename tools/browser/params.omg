@@ -1,0 +1,563 @@
+;;;omg
+
+# tools/browser/params.omg
+#
+# What has values under names, some more than once: URLSearchParams, FormData
+# and Headers. A part of dom.omg.
+#
+# Each is an object of class 0 that holds a dict:
+#
+#   role      "params", "form" or "headers"
+#   pairs     [name, value] each; the value of a FormData may be a File
+#   url       the URL object that a URLSearchParams belongs to, or 0
+#   guard     what may be done to Headers: "" everything, "request" nothing that
+#             only the browser says, "simple" (the same, and only what every page
+#             can send everywhere), "response", or "fixed" nothing at all
+#   sorted    the pairs of Headers as loops get them, or false when they have
+#             to be put in order first
+#
+# A loop over one of them sees what happens to it on the way: it knows only
+# how far it has come.
+
+import "js/core.omg" as c
+import "blobs.omg" as blobs
+import "charsets.omg" as charsets
+import "site.omg" as site
+import "streams.omg" as streams
+import "url.omg" as url
+import "util.omg" as u
+import "../lib/utf8.omg" as utf8
+
+alloc X := c.exports()
+alloc H := X["H"]
+alloc I := X["I"]
+alloc arg := X["arg"]
+alloc get := X["get"]
+alloc is_nullish := X["is_nullish"]
+alloc new_obj := X["new_obj"]
+alloc native_data := X["native_data"]
+alloc new_native_with := X["new_native_with"]
+alloc throw_type := X["throw_type"]
+alloc to_str := X["to_str"]
+alloc U := none
+
+proc is_obj(v) { return type_of(v) == 2 and v != 0 and H[v][0] != 7 }
+
+alloc D := {}                  # what dom.omg lends: P, iface_with, accessor, methods, pairs_of_form, changed
+
+alloc NAMES := {params: "URLSearchParams", form: "FormData", headers: "Headers"}
+
+proc is_a(v, role) { return X["class_of"](v) == 0 and type_of(H[v][3]) == 6 and has_key(H[v][3], "role") and H[v][3].role == role }
+proc of(h) { return H[h][3] }
+
+# What the object of a method holds; an error when that is not one of this kind.
+proc mine(this, role) {
+    if not is_a(this, role) {
+        throw_type("Illegal invocation")
+    }
+    return H[this][3]
+}
+
+proc make(role, pairs, more) {
+    alloc h := new_obj(0, D.P[NAMES[role]])
+    H[h][3] := {role: role, pairs: pairs, url: 0, guard: "", sorted: false, **more}
+    return h
+}
+
+proc new_params(pairs, of_url) { return make("params", pairs, {url: of_url}) }
+proc new_form(pairs) { return make("form", pairs, {}) }
+proc new_headers(pairs, guard) { return make("headers", pairs, {guard: guard}) }
+
+# --- as text ----------------------------------------------------------------------------------
+
+proc query_pairs(text) {
+    alloc out := []
+    if u.starts_with(text, "?") {
+        text := text[1:]
+    }
+    for part in u.split(text, "&") {
+        if part != "" {
+            alloc at := str_find(part, "=")
+            append(out, [plain(at < 0 ? part : part[:at]), at < 0 ? "" : plain(part[at + 1:])])
+        }
+    }
+    return out
+}
+
+proc plain(text) {
+    text := u.replace(text, "+", " ")
+    if not u.contains(text, "%") {
+        return text
+    }
+    # what is no UTF-8 stays visible as such
+    alloc state := charsets.begin("UTF-8", false)
+    state.mark := true
+    return bytes_to_string(charsets.feed(state, url.unescape_bytes(text), true))
+}
+
+proc pairs_text(pairs) { return list_join([f"{url.escape(p[0], true)}={url.escape(p[1], true)}" for p in pairs], "&") }
+
+# --- what scripts give ------------------------------------------------------------------------
+
+proc need(args, n, name, role) {
+    if length(args) < n {
+        throw_type(f"Failed to execute '{name}' on '{NAMES[role]}': {n} argument{n == 1 ? "" : "s"} required, but only {length(args)} present.")
+    }
+}
+
+# Pairs from a list of lists, or from the properties of an object.
+proc pairs_from(v, what) {
+    if type_of(get(v, "@@iterator")) == 0 or is_nullish(get(v, "@@iterator")) {
+        return [[to_str(key), to_str(get(v, key))] for key in X["own_keys"](v, false)]
+    }
+    alloc out := []
+    for one in X["iter_list"](v) {
+        if not is_obj(one) or is_nullish(get(one, "@@iterator")) {
+            throw_type(f"{what}: The provided value cannot be converted to a sequence.")
+        }
+        alloc two := [to_str(part) for part in X["iter_list"](one)]
+        if length(two) != 2 {
+            throw_type(f"{what}: {u.starts_with(what, "Failed to construct 'URL") ? "Sequence initializer must only contain pair elements" : "Invalid value"}")
+        }
+        append(out, two)
+    }
+    return out
+}
+
+proc must_be_new(name) {
+    if type_of(X["new_target"]()) == 0 {
+        throw_type(f"Failed to construct '{name}': Please use the 'new' operator, this DOM object constructor cannot be called as a function.")
+    }
+}
+
+proc n_params(this, args) {
+    must_be_new("URLSearchParams")
+    alloc init := arg(args, 0)
+    if type_of(init) == 0 {
+        return new_params([], 0)
+    }
+    return new_params(is_obj(init) ? pairs_from(init, "Failed to construct 'URLSearchParams'") : query_pairs(to_str(init)), 0)
+}
+
+proc n_form(this, args) {
+    must_be_new("FormData")
+    return new_form(type_of(arg(args, 0)) == 0 ? [] : D.pairs_of_form(args[0], arg(args, 1)))
+}
+
+# --- URLSearchParams and FormData ---------------------------------------------------------------
+
+# The pairs are others now: the URL they belong to follows.
+proc changed(x) {
+    x.sorted := false
+    if x.url != 0 {
+        D.changed(x.url, pairs_text(x.pairs))
+    }
+}
+
+# Whether a pair is meant: with this name, and this value where one is given.
+proc is_meant(pair, name, value) { return pair[0] == name and (type_of(value) == 0 or pair[1] == value) }
+
+proc wanted_value(args, role) { return role == "form" or type_of(arg(args, 1)) == 0 ? U : to_str(args[1]) }
+
+proc n_get(this, args) {
+    alloc role := native_data()
+    alloc x := mine(this, role)
+    need(args, 1, "get", role)
+    alloc name := to_str(args[0])
+    for pair in x.pairs {
+        if pair[0] == name {
+            return pair[1]
+        }
+    }
+    return 0
+}
+
+proc n_get_all(this, args) {
+    alloc role := native_data()
+    alloc x := mine(this, role)
+    need(args, 1, "getAll", role)
+    alloc name := to_str(args[0])
+    return X["new_array"]([pair[1] for pair in x.pairs if pair[0] == name])
+}
+
+proc n_has(this, args) {
+    alloc role := native_data()
+    alloc x := mine(this, role)
+    need(args, 1, "has", role)
+    alloc name := to_str(args[0])
+    alloc value := wanted_value(args, role)
+    for pair in x.pairs {
+        if is_meant(pair, name, value) {
+            return true
+        }
+    }
+    return false
+}
+
+proc n_delete(this, args) {
+    alloc role := native_data()
+    alloc x := mine(this, role)
+    need(args, 1, "delete", role)
+    alloc name := to_str(args[0])
+    alloc value := wanted_value(args, role)
+    x.pairs := [pair for pair in x.pairs if not is_meant(pair, name, value)]
+    changed(x)
+    return U
+}
+
+# A FormData may hold files. A Blob becomes one, called "blob" unless the
+# script has a better name.
+proc value_from(args, name, role) {
+    alloc v := args[1]
+    if role == "params" {
+        return to_str(v)
+    }
+    if not blobs.is_blob(v) {
+        if length(args) > 2 and type_of(args[2]) != 0 {
+            throw_type(f"Failed to execute '{name}' on 'FormData': parameter 2 is not of type 'Blob'.")
+        }
+        return to_str(v)
+    }
+    if type_of(arg(args, 2)) == 0 and blobs.is_file(v) {
+        return v
+    }
+    alloc file := {bytes: blobs.bytes_of(v), type: blobs.kind_of(v), name: type_of(arg(args, 2)) == 0 ? "blob" : to_str(args[2])}
+    if blobs.is_file(v) {
+        file.changed := get(v, "lastModified")
+    }
+    return blobs.new_file(file)
+}
+
+proc n_append(this, args) {
+    alloc role := native_data()
+    alloc x := mine(this, role)
+    need(args, 2, "append", role)
+    alloc name := to_str(args[0])
+    append(x.pairs, [name, value_from(args, "append", role)])
+    changed(x)
+    return U
+}
+
+proc n_set(this, args) {
+    alloc role := native_data()
+    alloc x := mine(this, role)
+    need(args, 2, "set", role)
+    alloc name := to_str(args[0])
+    put(x, name, value_from(args, "set", role), proc(one) { return one == name })
+    changed(x)
+    return U
+}
+
+# The first pair whose name `is_it` gets this value, and the others go.
+proc put(x, name, value, is_it) {
+    alloc out := []
+    alloc done := false
+    for pair in x.pairs {
+        if not is_it(pair[0]) {
+            append(out, pair)
+        } elif not done {
+            append(out, [pair[0], value])
+            done := true
+        }
+    }
+    if not done {
+        append(out, [name, value])
+    }
+    x.pairs := out
+}
+
+# How names are put in order: by the 16-bit units that JavaScript has. Letters
+# that take two of them come before some that take one.
+proc rank(text) {
+    alloc high := false
+    alloc cps := utf8.cps(text)
+    for cp in cps {
+        high := high or cp >= 0xE000
+    }
+    return high ? utf8.encode([cp >= 0xE000 and cp < 0x10000 ? cp + 0x100000 : cp for cp in cps]) : text
+}
+
+proc in_order(pairs) {
+    alloc n := length(pairs)
+    if n < 2 {
+        return pairs
+    }
+    alloc a := in_order(pairs[:n // 2])
+    alloc b := in_order(pairs[n // 2:])
+    alloc out := []
+    alloc i := 0
+    for one in b {
+        loop i < length(a) and a[i][0] <= one[0] {
+            append(out, a[i])
+            i += 1
+        }
+        append(out, one)
+    }
+    return out + a[i:]
+}
+
+proc n_sort(this, args) {
+    alloc x := mine(this, "params")
+    x.pairs := [three[1] for three in in_order([[rank(pair[0]), pair] for pair in x.pairs])]
+    changed(x)
+    return U
+}
+
+# --- Headers ----------------------------------------------------------------------------------
+
+proc is_blank(c) { return c == " " or c == "\t" or c == "\r" or c == "\n" }
+
+# Without the spaces around it, a value of a header can be this text.
+proc trimmed(text) {
+    alloc from := 0
+    alloc to := length(text)
+    loop from < to and is_blank(text[from]) {
+        from += 1
+    }
+    loop to > from and is_blank(text[to - 1]) {
+        to -= 1
+    }
+    return text[from:to]
+}
+
+# Letters that a header can carry: none beyond 255.
+proc narrow(v, what) {
+    alloc text := to_str(v)
+    for cp in utf8.cps(text) {
+        if cp > 255 {
+            throw_type(f"{what}: String contains non ISO-8859-1 code point.")
+        }
+    }
+    return text
+}
+
+proc header_name(v, what) {
+    alloc name := narrow(v, what)
+    if not site.is_token(name) {
+        throw_type(f"{what}: Invalid name")
+    }
+    return name
+}
+
+proc header_value(v, what) {
+    alloc value := trimmed(narrow(v, what))
+    if not site.is_value(value) {
+        throw_type(f"{what}: Invalid value")
+    }
+    return value
+}
+
+proc has_name(pairs, key) {
+    for pair in pairs {
+        if u.lower(pair[0]) == key {
+            return true
+        }
+    }
+    return false
+}
+
+# All that is said under a name, or none.
+proc said(pairs, key) {
+    alloc all := [pair[1] for pair in pairs if u.lower(pair[0]) == key]
+    return length(all) == 0 ? U : list_join(all, ", ")
+}
+
+# Whether a script may change this header here. What only the browser says is
+# passed over in silence.
+proc may_change(x, key, value, what) {
+    if x.guard == "fixed" {
+        throw_type(f"{what}: Headers are immutable")
+    }
+    if x.guard == "request" or x.guard == "simple" {
+        return not site.is_ours(key, value)
+    }
+    return x.guard != "response" or (key != "set-cookie" and key != "set-cookie2")
+}
+
+alloc SIMPLE := ["accept", "accept-language", "content-language", "content-type"]
+
+proc add_header(x, name, value, what) {
+    alloc key := u.lower(name)
+    if not may_change(x, key, value, what) {
+        return
+    }
+    if x.guard == "simple" {
+        alloc before := said(x.pairs, key)
+        if not (key in SIMPLE) or not site.is_harmless(key, type_of(before) == 0 ? value : f"{before}, {value}") {
+            return
+        }
+    }
+    append(x.pairs, [name, value])
+    without_range(x)
+}
+
+# Only the browser itself asks for a part of something in this way.
+proc without_range(x) {
+    x.sorted := false
+    if x.guard == "simple" {
+        x.pairs := [pair for pair in x.pairs if u.lower(pair[0]) != "range"]
+    }
+}
+
+# The pairs in what a script gives for Headers: a list, an object, or others.
+proc headers_from(v, what) {
+    if not is_obj(v) {
+        throw_type(f"{what}: The provided value is not of type '(record<ByteString, ByteString> or sequence<sequence<ByteString>>)'.")
+    }
+    return [[narrow(name, what), narrow(value, what)] for [name, value] in pairs_from(v, what)]
+}
+
+# Fill Headers with them.
+proc fill(h, pairs, what) {
+    for [name, value] in pairs {
+        add_header(of(h), header_name(name, what), header_value(value, what), what)
+    }
+}
+
+proc n_headers(this, args) {
+    must_be_new("Headers")
+    alloc h := new_headers([], "")
+    if type_of(arg(args, 0)) != 0 {
+        fill(h, headers_from(args[0], "Failed to construct 'Headers'"), "Failed to construct 'Headers'")
+    }
+    return h
+}
+
+proc n_header_append(this, args) {
+    alloc x := mine(this, "headers")
+    need(args, 2, "append", "headers")
+    alloc what := "Failed to execute 'append' on 'Headers'"
+    alloc name := narrow(args[0], what)
+    alloc value := narrow(args[1], what)
+    add_header(x, header_name(name, what), header_value(value, what), what)
+    return U
+}
+
+proc n_header_set(this, args) {
+    alloc x := mine(this, "headers")
+    need(args, 2, "set", "headers")
+    alloc what := "Failed to execute 'set' on 'Headers'"
+    alloc text := narrow(args[1], what)
+    alloc name := header_name(args[0], what)
+    alloc value := header_value(text, what)
+    alloc key := u.lower(name)
+    if not may_change(x, key, value, what) or (x.guard == "simple" and not (key in SIMPLE and site.is_harmless(key, value))) {
+        return U
+    }
+    put(x, name, value, proc(one) { return u.lower(one) == key })
+    without_range(x)
+    return U
+}
+
+proc n_header_delete(this, args) {
+    alloc x := mine(this, "headers")
+    need(args, 1, "delete", "headers")
+    alloc what := "Failed to execute 'delete' on 'Headers'"
+    alloc key := u.lower(header_name(args[0], what))
+    if not may_change(x, key, "", what) or (x.guard == "simple" and not (key in SIMPLE) and key != "range") {
+        return U
+    }
+    x.pairs := [pair for pair in x.pairs if u.lower(pair[0]) != key]
+    without_range(x)
+    return U
+}
+
+proc n_header_get(this, args) {
+    alloc x := mine(this, "headers")
+    need(args, 1, "get", "headers")
+    alloc value := said(x.pairs, u.lower(header_name(args[0], "Failed to execute 'get' on 'Headers'")))
+    return type_of(value) == 0 ? 0 : value
+}
+
+proc n_header_has(this, args) {
+    alloc x := mine(this, "headers")
+    need(args, 1, "has", "headers")
+    return has_name(x.pairs, u.lower(header_name(args[0], "Failed to execute 'has' on 'Headers'")))
+}
+
+proc n_set_cookies(this, args) {
+    return X["new_array"]([pair[1] for pair in mine(this, "headers").pairs if u.lower(pair[0]) == "set-cookie"])
+}
+
+# As loops get them: in order, one of each name but for cookies.
+proc headers_sorted(x) {
+    if x.sorted == false {
+        alloc out := []
+        for [key, value] in in_order([[u.lower(pair[0]), pair[1]] for pair in x.pairs]) {
+            alloc last := length(out) - 1
+            if last >= 0 and out[last][0] == key and key != "set-cookie" {
+                out[last][1] += ", " + value
+            } else {
+                append(out, [key, value])
+            }
+        }
+        x.sorted := out
+    }
+    return x.sorted
+}
+
+# --- loops --------------------------------------------------------------------------------------
+
+proc shown(x) { return x.role == "headers" ? headers_sorted(x) : x.pairs }
+
+proc n_for_each(this, args) {
+    alloc role := native_data()
+    alloc x := mine(this, role)
+    need(args, 1, "forEach", role)
+    if not X["is_callable"](args[0]) {
+        throw_type(f"Failed to execute 'forEach' on '{NAMES[role]}': parameter 1 is not of type 'Function'.")
+    }
+    alloc i := 0
+    loop i < length(shown(x)) {
+        alloc [name, value] := shown(x)[i]
+        X["call"](args[0], arg(args, 1), [value, name, this])
+        i += 1
+    }
+    return U
+}
+
+proc n_walk(this, args) {
+    alloc [role, how] := native_data()
+    mine(this, role)
+    alloc h := new_obj(0, D.P[NAMES[role] + " Iterator"])
+    H[h][3] := {role: role + " walk", over: this, at: 0, how: how}
+    return h
+}
+
+proc n_next(this, args) {
+    alloc x := mine(this, native_data() + " walk")
+    alloc pairs := shown(of(x.over))
+    if x.at >= length(pairs) {
+        return streams.iter_result(U, true)
+    }
+    alloc pair := pairs[x.at]
+    x.at += 1
+    return streams.iter_result(x.how == "keys" ? pair[0] : x.how == "values" ? pair[1] : X["new_array"](pair[:]), false)
+}
+
+# --- setting up -----------------------------------------------------------------------------------
+
+proc begin(lent) {
+    D := lent
+    for [role, f] in [["headers", n_headers], ["form", n_form], ["params", n_params]] {
+        alloc name := NAMES[role]
+        alloc proto := D.iface_with(name, I[1], f, 0, 0)
+        alloc walks := new_obj(0, I[13])
+        D.P[name + " Iterator"] := walks
+        H[walks][2]["next"] := new_native_with(n_next, "next", 0, role)
+        X["define_hidden"](walks, "@@toStringTag", name + " Iterator")
+        if role == "headers" {
+            D.methods(name, {append: [n_header_append, 2], delete: [n_header_delete, 1], "get": [n_header_get, 1], getSetCookie: [n_set_cookies, 0], has: [n_header_has, 1], set: [n_header_set, 2]}, 0)
+        } else {
+            D.methods(name, {append: [n_append, 2], delete: [n_delete, 1], "get": [n_get, 1], getAll: [n_get_all, 1], has: [n_has, 1], set: [n_set, 2]}, role)
+        }
+        if role == "params" {
+            D.accessor(proto, "size", new_native_with(proc(this, args) { return float(length(mine(this, "params").pairs)) }, "get size", 0, 0))
+            D.methods(name, {"sort": [n_sort, 0], toString: [proc(this, args) { return pairs_text(mine(this, "params").pairs) }, 0]}, 0)
+        }
+        for how in ["entries", "forEach", "keys", "values"] {
+            H[proto][2][how] := how == "forEach" ? new_native_with(n_for_each, how, 1, role) : new_native_with(n_walk, how, 0, [role, how])
+        }
+        X["define_hidden"](proto, "@@iterator", get(proto, "entries"))
+    }
+}

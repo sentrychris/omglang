@@ -526,6 +526,10 @@ if [ "$(br fonts)" = "found" ]; then
         "$(tr -d '\r' < tests/browser/want/js-copies.txt)" "$(br_page tests/browser/pages/js/copies.html)"
     assert_eq "messages through ports, to the window and to all of one name, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-ports.txt)" "$(br_page tests/browser/pages/js/ports.html)"
+    assert_eq "streams: 162 cases at random and one of each kind, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-streams.txt)" "$(br_page tests/browser/pages/js/streams.html)"
+    assert_eq "Headers, FormData, URLSearchParams, Request and Response: 125 cases at random, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-bodies.txt)" "$(br_page tests/browser/pages/js/bodies.html)"
     assert_eq "the rows and cells of tables, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-tables.txt)" "$(br_page tests/browser/pages/js/tables.html)"
     assert_eq "what is wrong with 700 fields of forms, as in Chromium" \
@@ -544,6 +548,10 @@ if [ "$(br fonts)" = "found" ]; then
     assert_eq "what the scripts of one site get from another, and what the servers hear, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-sites.txt)" \
         "$(br_page --proxy 127.0.0.1:$BR_PORT http://www.example.com/page/sites.html)"
+    assert_eq "fetch: what is sent, what comes back, and what is given up, as in Chromium" "$(tr -d '\r' < tests/browser/want/js-asking.txt)" \
+        "$(br_page --proxy 127.0.0.1:$BR_PORT http://www.example.com/page/asking.html)"
+    assert_eq "XMLHttpRequest: its events, its answers and its mistakes, as in Chromium" "$(tr -d '\r' < tests/browser/want/js-older.txt)" \
+        "$(br_page --proxy 127.0.0.1:$BR_PORT http://www.example.com/page/older.html)"
     assert_eq "what forms send, byte for byte, as in Chromium" "$(tr -d '\r' < tests/browser/want/js-sent.txt)" \
         "$(br_page --proxy 127.0.0.1:$BR_PORT http://www.example.com/send/sent.html)"
     assert_eq "pages in six other encodings, their scripts, style sheets, links and forms, as in Chromium" \
