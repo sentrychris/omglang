@@ -76,7 +76,7 @@ main()
 ## Standard library and helpers
 
 OMG has no methods on built-in strings or lists (`list_join` and
-`str_find` are built in), so reach for the **19-module pure-OMG
+`str_find` are built in), so reach for the **20-module pure-OMG
 standard library** first (`import "std/<name>" as <alias>`, `.omg`
 optional):
 

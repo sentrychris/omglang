@@ -123,7 +123,7 @@ back end does not cover, and a second opinion on it where it does.
 
 ## Standard library imports
 
-OMG ships a 19-module, zero-dependency standard library under `std/`
+OMG ships a 20-module, zero-dependency standard library under `std/`
 (`str`, `list`, `dict`, `math`, `path`, `test`, `json`, `bytes`,
 `crypto`, `csv`, `regex`, `cli`, `heap`, `set`, `url`, `toml`, `process`). Import
 any module with `import "std/<name>" as <alias>` (the `.omg` suffix is

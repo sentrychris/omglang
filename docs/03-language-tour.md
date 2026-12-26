@@ -632,7 +632,7 @@ check undefined names and static-module exports/arities without running.
 
 ## The standard library (`std/`)
 
-OMG ships a **19-module, zero-dependency standard library** written in
+OMG ships a **20-module, zero-dependency standard library** written in
 pure OMG under [`std/`](../std/). Import any module with
 `import "std/<name>" as <alias>` (the `.omg` extension is optional):
 
@@ -657,6 +657,11 @@ pure OMG under [`std/`](../std/). Import any module with
 | `std/toml` | Pure-OMG TOML 1.0 `parse` and lossless `stringify` (tables, `[[arrays]]`, dotted keys, multiline strings, radix ints) |
 | `std/process` | `run(argv, options)` and `pipeline(commands, options)`: run other programs, feed them, and keep what they print ([Starting programs](#starting-programs)) |
 | `std/workers` | `map(work, items)`: the same work for many items, on all processors ([below](#work-on-several-processors)) |
+
+The modules say with [types](#types-where-you-want-them) what their procs take and give, so
+`omg --check` finds a wrong call without running it
+(`argument 1 of trim() must be String, not Int`), and one that is
+reached raises a TypeError that names the parameter.
 
 See [`examples/stdlib_tour.omg`](../examples/stdlib_tour.omg) for a
 pipeline combining `toml`, `cli`, `regex`, `set`, `heap`, `url`,

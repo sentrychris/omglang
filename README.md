@@ -12,7 +12,7 @@ OMG has the usual stuff every language has — variables, math, strings,
 lists, dictionaries, conditionals, loops, functions, first-class classes
 and inheritance, pipes (`|>`), comprehensions, `try`/`except`/`finally`,
 files, native C FFI (zero-`libffi` dynamic library calls, re-entrant C
-callbacks, heap buffers, and C structs), and a 19-module pure-OMG
+callbacks, heap buffers, and C structs), and a 20-module pure-OMG
 standard library — plus a
 self-hosted compiler with a bytecode peephole optimizer and native
 x86-64 (with inline SSE2 floats), C, and JavaScript back ends. It exists
@@ -945,7 +945,7 @@ facts x == 3            # AssertionError: assertion failed
 
 ## Standard library (`std/`)
 
-OMG ships a 19-module, zero-dependency standard library written in pure
+OMG ships a 20-module, zero-dependency standard library written in pure
 OMG under [`std/`](std/). Import any module directly with
 `import "std/<name>" as <alias>` (the `.omg` suffix is optional):
 
@@ -1331,7 +1331,7 @@ omglang/
 │   └── browser/         entry points of the two web bundles
 │       ├── omg-web.omg      the playground: compiler + VM
 │       └── omg-explorer.omg the compiler explorer: + the C and JS back ends
-├── std/             19-module pure-OMG standard library (`str`, `list`, `dict`, `math`,
+├── std/             20-module pure-OMG standard library (`str`, `list`, `dict`, `math`,
 │                    `path`, `test`, `json`, `bytes`, `crypto`, `csv`, `regex`,
 │                    `cli`, `heap`, `set`, `url`, `toml`, `ffi`, `files`, `process`)
 ├── bin/             the built toolchain, checked in: omg (Linux), omg.exe (Windows),
