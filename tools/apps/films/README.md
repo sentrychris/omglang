@@ -1,0 +1,110 @@
+# OMG Films
+
+Plays the films on your disk: MP4, MOV, Matroska (`.mkv`) and WebM files, with
+sound and subtitles.
+
+```sh
+bin/omg --build tools/apps/films/films.omg omg-films
+./omg-films                           # the window; open a film with Ctrl+O
+./omg-films holiday.mkv               # play this one
+./omg-films --full holiday.mkv        # on all of the screen
+```
+
+- **Pictures** in H.264, which is what cameras, phones and most files have, in
+  the colours the film names, turned as the phone was held, in any size of the
+  window.
+- **Sound** in AAC, MP3, Opus, Vorbis, FLAC, Apple Lossless or not packed at all.
+  The button with three lines has the other sound tracks of a film.
+- **Subtitles** in the film, and those in files beside it that begin with its
+  name: for `Holiday.mkv` the files `Holiday.srt`, `Holiday.en.srt`,
+  `Holiday.de.ass`, `Holiday.vtt`. They are shown by themselves if the film
+  speaks another language than the user and they are in the user's. Any other
+  file can be dropped on the window. Bold, italic and coloured letters and places
+  on the screen are kept, and there are four sizes.
+- **The time line**: drag the knob to look for a place. The picture that is shown
+  while you do is the last one before it that needs no others; let go, and the
+  film goes on exactly there.
+- **It remembers** where you stopped in the last hundred films, how loud it was
+  and how large the subtitles were.
+
+| Key | Does |
+| --- | ---- |
+| Space, K, a click | hold the film, and go on |
+| Left, Right | five seconds back or on; with Shift a minute |
+| J, L | ten seconds back or on |
+| Up, Down, the wheel | louder, quieter |
+| M | mute |
+| F, F11, two clicks | all of the screen, and back; Escape too |
+| S | the next subtitles, or none |
+| A | the next sound track |
+| `.` and `,` | the next picture, and the one before |
+| Home | the beginning |
+| Ctrl+O, O | open a film |
+| Q, Ctrl+Q | close the window |
+
+On all of the screen the buttons and the pointer go away when the mouse has not
+moved for two and a half seconds. The [desktop](../../desktop/README.md) does not
+lock the screen while a film plays.
+
+## How it works
+
+Two processes, both of them this program:
+
+- **One decodes** (`--pictures`, [`decode.omg`](decode.omg)) and sends the pictures
+  through a pipe, so that the window goes on while a large one takes its time,
+  and a computer with several processors uses two of them. It is told now and then
+  where the film is. When it is late it leaves out pictures that no other one
+  needs, and when it is a second and a half late it goes on at the next one that
+  needs no others. A file that brings it down does not take the window with it:
+  the sound goes on.
+- **The window** reads the file for itself, for the sound and the subtitles.
+  [`engine.omg`](engine.omg) keeps all three together. The sound is the clock: where
+  the film is, is how much has come out of the loudspeaker. It is written without
+  gaps, with silence where the film has none. Without a loudspeaker the clock of
+  the computer is taken. When nothing comes out for three seconds, the computer may
+  only have too much to do: the film waits a moment and goes on with a new stream,
+  up to three times, before it goes on without sound.
+
+| File | What is in it |
+| ---- | ------------- |
+| `films.omg` | the program |
+| `pages.omg` | the window: buttons, menus, keys, all of the screen |
+| `stage.omg` | the picture and the time line as widgets. A new picture goes to the window at once, not through the picture that the window keeps of itself |
+| `letters.omg` | draws subtitles over a picture |
+| `engine.omg` | playing, without a window |
+| `decode.omg` | the process that decodes, and the window's end of the pipe |
+| `state.omg` | what is remembered: `films.json` in `~/.local/state/omg/films` |
+| `tongues.omg`, `signs.omg` | names of languages, pictures for the buttons |
+
+What reads the files is in [`tools/video`](../../../docs/10-video.md) and
+[`tools/audio`](../../audio/README.md). `tools/video/play.omg` is a much simpler
+player in one file, as an example.
+
+## How fast
+
+On a cloud machine with four processors (Xeon, 2.1 GHz), with the desktop beside it,
+a film of 1280x720 with 30 pictures a second on all of the screen takes 60 to 75 % of
+one processor for decoding, 25 % for the window, and 45 % for the desktop's window
+server. Of a film in 1920x1080 all 30 pictures a second are decoded in time if it is an
+ordinary one, and about three quarters of them if it is hard to unpack
+([figures](../../../docs/10-video.md#how-fast-it-is)).
+
+On OMG OS nobody has measured it on a real computer. In QEMU without the help of the
+processor even small films lose pictures, and the clock says little there. What can be
+counted are instructions: for a picture of 1280x720, shown in 1022x574, the programs need
+232 million and the kernel 31 million, where each 8 bytes that it copies are one. So on
+the same computer a film should need about an eighth more than on Linux with a kernel
+that costs nothing.
+
+## What is not there
+
+- H.265, VP8, VP9 and AV1: many files from web sites have them. The player says
+  so and plays the sound.
+- AC-3 and DTS, which films from discs have for sound; the upper half of HE-AAC.
+- Subtitles that are pictures (those of DVD and Blu-ray); the movements and shapes
+  that SubStation can draw.
+- Chapters, playlists, films from the network, discs.
+- Decoding on more than one processor, or by the graphics card.
+- On Windows the window cannot fill the screen, and nobody has tried it there.
+
+Tests: `tests/run.sh films` ([`tests/films/`](../../../tests/films/README.md)).

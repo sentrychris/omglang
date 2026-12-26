@@ -1,0 +1,624 @@
+;;;omg
+
+# tools/apps/films/engine.omg
+#
+# Plays a film: keeps its pictures, its sound and its subtitles together. It
+# has no window: whoever has one calls step() some fifty times a second and shows
+# `picture` when that is another one.
+#
+#     alloc e := engine.Film("holiday.mkv", own.again(args), engine.Speaker(), "en")
+#     e.go_on()
+#     loop e.playing {
+#         if e.step() { show(e.picture, e.cues()) }
+#         sleep_ms(5)
+#     }
+#     e.close()
+#
+# Times are whole numbers, in microseconds.
+#
+# The sound is the clock: where the film is, is how much of it has come out of
+# the loudspeaker. So it is written without gaps, with silence where the film has
+# none. Without a loudspeaker the clock of the computer is taken.
+#
+# The pictures come from another process (decode.omg). After a jump the film
+# stands still until the first of them is there.
+
+import "../../audio/packets.omg" as packets
+import "../../video/film.omg" as film
+import "../../video/words.omg" as words
+import "../files/sys.omg" as sys
+import "decode.omg" as decode
+import "tongues.omg" as tongues
+
+alloc AHEAD := 300000                  # us of sound that wait at the loudspeaker
+alloc READ := 1500000                  # and how far ahead the file is read
+alloc BACK := 10000000                 # and how far back, for subtitles that are there already
+alloc PIECE := 15                      # ms that a step may spend on sound
+alloc STUCK := 3000                    # ms after which a loudspeaker does not move
+alloc TRIES := 3                       # how often it is opened again when nothing is heard any more
+alloc BETWEEN := 500                   # ms from one time to the next
+alloc SLOW := 1000                     # ms: who takes that long to say no is there, and has a lot to do
+alloc OFF := 40000                     # us by which sound may be beside its time
+alloc SECOND := 1000000
+
+# What sound goes to. Tests have one of their own.
+class Speaker {
+    proc init() { self.h := none }
+    proc open(rate, channels) {
+        self.h := audio_open(rate, channels)
+        return none
+    }
+    proc write(pcm, at) { return audio_write(self.h, pcm, at) }
+    proc played() { return audio_played(self.h) }
+    proc pause(on) { return audio_pause(self.h, on) }
+    proc close() { return audio_close(self.h) }
+    proc now() { return time_ms() }
+}
+
+# An error without its kind and the name of the builtin.
+proc plain(e) {
+    for word in ["ValueError: ", "RuntimeError: ", "audio_open: ", "audio_write: "] {
+        if e[0:length(word)] == word { e := e[length(word):] }
+    }
+    # where a server was looked for is nothing for a window
+    alloc more := str_find(e, " (")
+    return more > 0 ? e[0:more] : e
+}
+
+class Film {
+    # Raises when the file cannot be read at all.
+    proc init(path, helper, speaker, language) {
+        self.path := path
+        self.speaker := speaker
+        self.language := language
+        self.file := film.open(path)
+        self.length := self.file.measure() * 1000
+        self.trouble := ""             # what the user should hear about
+        self.troubles := 0             # goes up with each of them
+
+        self.playing := false          # it plays, or will as soon as it can
+        self.waiting := true           # for the first picture
+        self.looking := false          # the user looks for a place
+        self.ended := false
+        self.from := 0                 # where it is while it stands still
+        self.since := 0                # when it began to go on, without sound
+        self.said := [0, false, 0]     # what the pictures were told last: where, whether it plays, when
+        self.picture := none
+        self.one := false              # only the next picture is wanted
+
+        self.video := film.choose(self.file, "video", decode.can)
+        self.pictures := none
+        self.last := 0                 # where the last picture ends
+        if self.video != false {
+            self.pictures := decode.Pictures(helper, path, self.video.id)
+        } else {
+            self.waiting := false
+            for t in self.file.tracks {
+                if t.kind == "video" {
+                    self.say(f"Pictures of the kind {called(t)} cannot be shown.")
+                    break
+                }
+            }
+        }
+
+        self.sounds := [t for t in self.file.tracks if t.kind == "sound"]
+        self.sound := none             # the track that is heard
+        self.coder := none
+        self.queue := []               # its packets that were read
+        self.kept := none              # a packet that waits for its time, unpacked
+        self.read_to := 0              # up to where the file was read
+        self.file_over := false
+        self.rest := []                # what is ready for the loudspeaker
+        self.rest_at := 0
+        self.line := 0                 # the moment at which the next sound belongs
+        self.heard_to := 0             # and where the last sound of the film ended
+        self.out := none               # {rate, channels, from, written, moved} while the loudspeaker is open
+        self.stale := false            # the sound is somewhere else than the film
+        self.there := false            # there is something that sound can go to
+        self.asked := 0                # since when it is being opened
+        self.tries := 0                # how often it was opened again since something was heard
+        self.not_before := 0           # when it is opened again
+        self.volume := 100
+        self.strength := -1
+
+        self.readers := {}             # what reads the subtitles of a track, by its id
+        self.texts := []               # {name, language, id or path, cues}: all subtitles there are
+        self.text := none              # those that are shown
+        for t in self.file.tracks {
+            if t.kind == "words" and t.format in words.FORMATS {
+                alloc r := words.Reader(t)
+                self.readers[f"{t.id}"] := r
+                append(self.texts, {name: tongues.name(t.language, t.name), language: tongues.code(t.language), id: t.id, path: "", cues: r.cues, chosen: t.chosen, forced: t.forced})
+            }
+        }
+        for each in beside(path) { append(self.texts, each) }
+
+        alloc sound := film.choose(self.file, "sound", proc(t) { return t.format in packets.FORMATS })
+        if sound != false { self.sound := sound } elif length(self.sounds) > 0 {
+            self.say(f"Sound of the kind {called(self.sounds[0])} cannot be played.")
+        }
+        self.choose_texts()
+        if self.video == false and self.sound == none { raise(self.trouble == "" ? "film: there is nothing to play in it" : self.trouble) }
+        self.go(0, false)
+    }
+
+    proc say(what) {
+        self.trouble := what
+        self.troubles += 1
+        return none
+    }
+
+    # Subtitles nobody has asked for: those that are meant to be shown always,
+    # and those in the user's language if the film speaks another one.
+    proc choose_texts() {
+        alloc spoken := self.sound == none ? "" : tongues.code(self.sound.language)
+        for t in self.texts {
+            if t.forced and (t.language == spoken or t.language == self.language) { return self.show_text(t) }
+        }
+        if spoken == "" or spoken == self.language { return none }
+        for t in self.texts { if t.language == self.language { return self.show_text(t) } }
+        return none
+    }
+
+    # Show these, one of `texts`, or none.
+    proc show_text(t) {
+        if t != none and t.cues == none {
+            t.cues := words.read(t.path, t.language)
+            if t.cues == false {
+                t.cues := none
+                self.say("There are no subtitles in this file.")
+                return none
+            }
+        }
+        self.text := t
+        return none
+    }
+
+    # Subtitles from a file that the user has chosen.
+    proc add_text(path) {
+        for t in self.texts { if t.path == path { return self.show_text(t) } }
+        alloc t := {name: sys.leaf(path), language: self.language, id: 0, path: path, cues: none, chosen: true, forced: false}
+        self.show_text(t)
+        if t.cues != none { append(self.texts, t) }
+        return none
+    }
+
+    # What is to be read now.
+    proc cues() { return self.text == none ? [] : self.text.cues.at(self.now()) }
+
+    # --- where it is ---
+
+    proc now() {
+        if not self.playing or self.waiting or self.looking { return self.from }
+        if self.out != none {
+            alloc heard := self.speaker.played()
+            if heard > self.out.written { heard := self.out.written }
+            return self.out.from + heard * SECOND // self.out.rate
+        }
+        # the sound is about to begin, or there is none
+        if self.sound != none or self.since == 0 { return self.from }
+        return self.from + (self.speaker.now() - self.since) * 1000
+    }
+
+    # Go to a moment. `quick`: show a picture from about there, for somebody
+    # who is still looking for the place.
+    proc seek(us, quick) {
+        if us > self.length and self.length > 0 { us := self.length }
+        return self.go(us < 0 ? 0 : us, quick)
+    }
+
+    proc go(us, quick) {
+        self.from := us
+        self.since := 0
+        self.ended := false
+        self.one := false
+        self.waiting := self.pictures != none
+        self.last := 0
+        if self.pictures != none {
+            self.pictures.seek(us, quick)
+            self.said := [us, false, 0]
+        }
+        self.stale := true
+        self.looking := quick
+        if quick { self.close_speaker() } else { self.begin_sound(us) }
+        return none
+    }
+
+    proc go_on() {
+        if self.playing { return none }
+        if self.ended { self.go(0, false) }
+        self.playing := true
+        self.since := 0
+        if self.stale { self.begin_sound(self.from) }
+        if self.out != none and not self.waiting { self.guarded(proc() { return self.speaker.pause(false) }) }
+        return none
+    }
+
+    proc pause() {
+        if not self.playing { return none }
+        self.from := self.now()
+        self.playing := false
+        if self.out != none { self.guarded(proc() { return self.speaker.pause(true) }) }
+        return none
+    }
+
+    proc toggle() { return self.playing ? self.pause() : self.go_on() }
+
+    # The next picture, and then it stands still.
+    proc step_on() {
+        self.pause()
+        if self.pictures == none or self.ended { return none }
+        self.one := true
+        return none
+    }
+    proc step_back() {
+        self.pause()
+        if self.pictures == none or self.picture == none { return none }
+        return self.seek(self.picture.at - 1000, false)
+    }
+
+    # --- all that is to be done now ---
+
+    # True if `picture` is another one.
+    proc step() {
+        alloc before := self.picture
+        alloc fresh := false
+        if self.pictures != none {
+            self.pictures.step()
+            fresh := self.next_picture()
+        }
+        self.read()
+        if self.playing and not self.waiting and not self.looking {
+            if self.since == 0 { self.since := self.speaker.now() }
+            self.supply()
+            self.watch()
+            if self.is_over() {
+                self.from := self.length > 0 ? self.length : self.now()
+                self.playing := false
+                self.ended := true
+                self.close_speaker()
+            }
+        }
+        if self.pictures != none { self.tell() }
+        return fresh
+    }
+
+    proc next_picture() {
+        alloc ready := self.pictures.ready
+        if self.pictures.error != "" and self.trouble != self.pictures.error {
+            self.say(self.pictures.error)
+            self.trouble := self.pictures.error
+        }
+        if self.waiting {
+            if length(ready) == 0 and not self.pictures.over and self.pictures.error == "" { return false }
+            self.waiting := false
+            return length(ready) > 0 ? self.take() : false
+        }
+        if self.one {
+            if length(ready) == 0 {
+                if self.pictures.over { self.one := false }
+                return false
+            }
+            self.one := false
+            self.take()
+            self.from := self.picture.at
+            self.stale := true
+            self.close_speaker()
+            return true
+        }
+        if not self.playing { return false }
+        alloc now := self.now()
+        alloc fresh := false
+        loop length(ready) > 0 and ready[0].at <= now {
+            self.take()
+            fresh := true
+        }
+        return fresh
+    }
+    proc take() {
+        if self.picture != none { self.pictures.give_back(self.picture) }
+        self.picture := list_pop(self.pictures.ready, 0)
+        self.last := self.picture.at + self.picture.long
+        return true
+    }
+
+    # The other process has to know what is too late to be shown.
+    proc tell() {
+        alloc plays := self.playing and not self.waiting and not self.looking
+        alloc ms := self.speaker.now()
+        if plays == self.said[1] and (not plays or ms - self.said[2] < 250) { return none }
+        self.said := [self.now(), plays, ms]
+        return self.pictures.clock(self.said[0], plays)
+    }
+
+    proc is_over() {
+        if self.pictures != none and not (self.pictures.over and length(self.pictures.ready) == 0) and self.pictures.error == "" { return false }
+        if self.coder != none and not (self.file_over and length(self.queue) == 0 and self.kept == none) { return false }
+        alloc now := self.now()
+        return now >= self.last and now >= self.heard_to
+    }
+
+    # --- sound ---
+
+    # Read on, for the sound and the subtitles.
+    proc read() {
+        alloc until := self.speaker.now() + PIECE
+        alloc now := self.now()
+        alloc start := self.line - (self.coder == none ? 0 : self.coder.early)
+        loop not self.file_over and self.read_to < now + READ and self.speaker.now() <= until {
+            alloc p := self.file.next()
+            if p == false {
+                self.file_over := true
+                break
+            }
+            if p.at > self.read_to { self.read_to := p.at }
+            alloc key := f"{p.track}"
+            if has_key(self.readers, key) { self.readers[key].take(p) }
+            elif p.at + p.long > start - 200000 { append(self.queue, p) }
+        }
+        return none
+    }
+
+    # Everything about the sound again, from this moment on.
+    proc begin_sound(us) {
+        self.close_speaker()
+        self.stale := false
+        self.queue := []
+        self.kept := none
+        self.rest := []
+        self.rest_at := 0
+        self.line := us
+        self.heard_to := 0
+        self.read_to := 0
+        self.file_over := false
+        self.strength := -1
+        alloc ids := [int(k) for k in self.readers]
+        alloc early := 0
+        if self.sound != none {
+            append(ids, self.sound.id)
+            if self.coder != none {
+                self.coder.reset()
+                early := self.coder.early
+            }
+        }
+        if length(self.readers) > 0 { early := BACK }
+        self.file.want(ids)
+        self.file.seek(us > early ? (us - early) // 1000 : 0)
+        return none
+    }
+
+    proc close_speaker() {
+        if self.out != none { try { self.speaker.close() } except e { } }
+        self.out := none
+        return none
+    }
+
+    proc guarded(fn) {
+        try { fn() } except e { self.silent(plain(f"{e}")) }
+        return none
+    }
+
+    # Nothing is heard any more. A computer that has too much to do, or stands
+    # still for a moment, looks just like one without sound: the sound server
+    # does not answer in time. So the film waits a moment and goes on with a new
+    # stream, and only when that does not help it goes on in silence.
+    proc silent(why) {
+        if self.asked != 0 and self.speaker.now() - self.asked >= SLOW { self.there := true }
+        self.asked := 0
+        if not self.there or self.tries == TRIES { return self.no_sound(why) }
+        self.tries += 1
+        self.not_before := self.speaker.now() + BETWEEN
+        self.from := self.now()
+        self.since := 0
+        return self.begin_sound(self.from)
+    }
+
+    # The film goes on without it.
+    proc no_sound(why) {
+        self.from := self.now()
+        self.since := self.playing ? self.speaker.now() : 0
+        self.close_speaker()
+        self.sound := none
+        self.coder := none
+        self.queue := []
+        return self.say(f"There is no sound: {why}")
+    }
+
+    # Another track of `sounds`, or none.
+    proc choose_sound(t) {
+        alloc now := self.now()
+        if t != none and not t.format in packets.FORMATS {
+            return self.say(f"Sound of the kind {called(t)} cannot be played.")
+        }
+        self.from := now
+        self.since := 0
+        self.there := false
+        self.tries := 0
+        self.sound := t
+        self.coder := none
+        return self.begin_sound(now)
+    }
+
+    proc supply() {
+        if self.sound == none or self.tries > 0 and self.speaker.now() < self.not_before { return none }
+        try {
+            alloc until := self.speaker.now() + PIECE
+            loop self.speaker.now() <= until {
+                if self.rest_at < length(self.rest) {
+                    if self.out == none { self.open_speaker() }
+                    alloc o := self.out
+                    # a full loudspeaker is a loud enough one
+                    if (o.written - self.speaker.played()) * SECOND >= AHEAD * o.rate { return none }
+                    alloc took := self.speaker.write(self.rest, self.rest_at)
+                    if took <= 0 { return none }
+                    self.rest_at += took
+                    o.written := o.written + took // o.channels
+                } elif not self.next_piece() {
+                    return none
+                }
+            }
+        } except e {
+            self.silent(plain(f"{e}"))
+        }
+        return none
+    }
+
+    proc open_speaker() {
+        alloc c := self.coder
+        self.asked := self.speaker.now()
+        self.speaker.open(c.rate, c.channels)
+        self.asked := 0
+        self.there := true
+        alloc now := self.now()
+        # the sound that is there begins at `line` less its length
+        alloc from := self.line - (length(self.rest) - self.rest_at) // c.channels * SECOND // c.rate
+        self.out := {rate: c.rate, channels: c.channels, from: from, written: 0, moved: [0, self.speaker.now()]}
+        return none
+    }
+
+    # Unpack one packet more into `rest`. False when there is nothing now.
+    proc next_piece() {
+        if length(self.queue) == 0 and self.kept == none {
+            if not self.file_over { return false }
+            if self.coder == none {
+                # there is no sound at all from here on
+                self.sound := none
+                self.since := self.speaker.now()
+                return false
+            }
+            # silence as long as there are pictures
+            if self.is_over() { return false }
+            alloc c := self.coder
+            return self.ready(list_repeat(0, c.rate // 10 * c.channels), true)
+        }
+        alloc p := self.kept == none ? list_pop(self.queue, 0) : self.kept[0]
+        if self.coder == none {
+            alloc c := packets.start(self.sound, p.data)
+            if c == false {
+                self.no_sound(f"{called(self.sound)} of a kind that is not known here")
+                return false
+            }
+            self.coder := c
+        }
+        alloc c := self.coder
+        # what a packet becomes depends on those before it: never do it twice
+        alloc pcm := self.kept == none ? c.decode(p.data) : self.kept[1]
+        self.kept := none
+        alloc many := length(pcm) // c.channels - p.skip * c.rate // SECOND
+        if many <= 0 { return true }
+        alloc end := p.at + many * SECOND // c.rate
+        if end <= self.line { return true }
+        alloc cut := 0
+        alloc gap := p.at - self.line
+        if gap > OFF or self.heard_to == 0 and gap > 1000 {
+            # nothing is to be heard until then
+            alloc quiet := gap * c.rate // SECOND
+            if quiet > c.rate { quiet := c.rate }
+            self.kept := [p, pcm]
+            return self.ready(list_repeat(0, quiet * c.channels), true)
+        }
+        if gap < 0 - OFF or self.heard_to == 0 and gap < 0 {
+            cut := (0 - gap) * c.rate // SECOND
+            if cut >= many { return true }
+        }
+        if cut > 0 or many * c.channels != length(pcm) { pcm := pcm[cut * c.channels:many * c.channels] }
+        self.ready(self.louder(pcm), false)
+        self.heard_to := self.line
+        return true
+    }
+    proc ready(pcm, quiet) {
+        self.rest := pcm
+        self.rest_at := 0
+        self.line += length(pcm) // self.coder.channels * SECOND // self.coder.rate
+        return true
+    }
+
+    proc watch() {
+        alloc o := self.out
+        if o == none { return none }
+        alloc heard := self.speaker.played()
+        if heard > o.moved[0] {
+            o.moved := [heard, self.speaker.now()]
+            self.tries := 0
+        } elif self.speaker.now() - o.moved[1] > STUCK and heard < o.written {
+            self.silent("the loudspeaker stands still")
+        }
+        return none
+    }
+
+    proc set_volume(v) {
+        self.volume := v < 0 ? 0 : v > 100 ? 100 : v
+        return none
+    }
+
+    proc louder(pcm) {
+        alloc v := self.volume / 100.0
+        # for the ear, half is an eighth
+        alloc to := floor(v * v * v * 65536 + 0.5)
+        alloc was := self.strength < 0 ? to : self.strength
+        self.strength := to
+        if was == 65536 and to == 65536 { return pcm }
+        if was == to { return [(x * to + 32768) >> 16 for x in pcm] }
+        # little by little, or it would crackle
+        alloc n := length(pcm)
+        return [(x * (was + (to - was) * i // n) + 32768) >> 16 for i, x in pcm]
+    }
+
+    proc close() {
+        self.playing := false
+        self.close_speaker()
+        if self.pictures != none { self.pictures.close() }
+        self.pictures := none
+        self.file.close()
+        return none
+    }
+}
+
+# How people call a format.
+alloc CALLED := {
+    h264: "H.264", hevc: "H.265 (HEVC)", vp8: "VP8", vp9: "VP9", av1: "AV1", mpeg4: "MPEG-4", mpeg1: "MPEG-1", mpeg2: "MPEG-2",
+    theora: "Theora", mjpeg: "Motion JPEG", prores: "ProRes", h263: "H.263", aac: "AAC", mp3: "MP3", mp2: "MP2", opus: "Opus", vorbis: "Vorbis",
+    flac: "FLAC", alac: "Apple Lossless", pcm: "PCM", ac3: "Dolby Digital", eac3: "Dolby Digital Plus", dts: "DTS", truehd: "Dolby TrueHD", amr: "AMR"
+}
+proc called(t) { return has_key(CALLED, t.format) ? CALLED[t.format] : t.codec }
+
+# Subtitles in files beside the film: "holiday.srt" and "holiday.de.srt" belong
+# to "holiday.mkv", also in a folder Subs.
+proc beside(path) {
+    alloc out := []
+    alloc folder := sys.parent(path)
+    alloc stem := sys.stem(sys.leaf(path))[0]
+    for place in [folder, sys.join(folder, "Subs"), sys.join(folder, "Subtitles")] {
+        alloc names := []
+        try { if is_dir(place) { names := read_dir(place) } } except e { }
+        for name in names {
+            alloc [body, end] := sys.stem(name)
+            if length(end) < 2 or not tongues.small(end[1:]) in words.ENDS { continue }
+            if body[0:length(stem)] != stem { continue }
+            alloc extra := body[length(stem):]
+            if extra != "" and not extra[0] in [".", "_", "-", " "] { continue }
+            alloc language := ""
+            alloc forced := false
+            for word in split(extra) {
+                if tongues.code(word) != "" { language := tongues.code(word) }
+                if tongues.small(word) == "forced" { forced := true }
+            }
+            append(out, {name: language == "" ? name : tongues.name(language, name), language: language, id: 0, path: sys.join(place, name), cues: none, chosen: true, forced: forced})
+        }
+    }
+    return out
+}
+
+proc split(s) {
+    alloc out := []
+    alloc word := ""
+    for c in s + "." {
+        if c in [".", "_", "-", " "] {
+            if word != "" { append(out, word) }
+            word := ""
+        } else {
+            word := word + c
+        }
+    }
+    return out
+}
