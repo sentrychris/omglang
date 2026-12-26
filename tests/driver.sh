@@ -293,6 +293,34 @@ case "$(file_magic "$TMPDIR_TEST/fixture-win.exe")" in
     *) fail "--target windows-x64 writes a PE file and adds .exe" ;;
 esac
 
+# Both can be loaded anywhere (ADR 40): the kind of an ELF file is 3, and the
+# flags of a PE file have 0x60 in them and not that it cannot be moved.
+bytes_at() { od -An -tx1 -j "$2" -N "$3" "$1" | tr -d ' \n'; }
+assert_eq "an ELF file that can be loaded anywhere" "0300" "$(bytes_at "$TMPDIR_TEST/fixture-lin" 16 2)"
+assert_eq "so can the PE file" "2200 6081" \
+    "$(bytes_at "$TMPDIR_TEST/fixture-win.exe" 86 2) $(bytes_at "$TMPDIR_TEST/fixture-win.exe" 158 2)"
+if omg_linux && [ -z "${OMG_NATIVE_WRAPPED:-}" ] && [ "$(cat /proc/sys/kernel/randomize_va_space 2>/dev/null)" = 2 ]; then
+    cat > "$TMPDIR_TEST/where.omg" <<'EOF'
+alloc maps := file_read(file_open("/proc/self/maps", "r"))
+alloc end := str_find(maps, " r-xp ")
+alloc start := end
+loop start > 0 and maps[start - 1] != "\n" { start := start - 1 }
+emit maps[start:end]
+EOF
+    "$OMG_NATIVE" --build "$TMPDIR_TEST/where.omg" "$TMPDIR_TEST/where" >/dev/null
+    assert_eq "it is somewhere else each time" "3" \
+        "$(for i in 1 2 3; do "$TMPDIR_TEST/where"; done | sort -u | wc -l | tr -d ' ')"
+    assert_eq "and so is a program that omg runs" "3" \
+        "$(for i in 1 2 3; do "$OMG_NATIVE" "$TMPDIR_TEST/where.omg"; done | sort -u | wc -l | tr -d ' ')"
+fi
+if [ -n "$OMG_WINDOWS" ] && [ "$default_target" = windows-x64 ]; then
+    cat > "$TMPDIR_TEST/where.omg" <<'EOF'
+alloc handle := ffi_sym(ffi_open("kernel32.dll"), "GetModuleHandleW")
+emit ffi_call(handle, "i64:ptr", [none]) == 0x140000000
+EOF
+    assert_eq "Windows does not load it where the file says" "false" "$("$OMG_NATIVE" "$TMPDIR_TEST/where.omg" | tr -d '\r')"
+fi
+
 # The same input gives the same bytes, wherever --target is written.
 "$OMG_NATIVE" --build --target linux-x64 "$TMPDIR_TEST/fixture.omg" "$TMPDIR_TEST/fixture-lin2" >/dev/null 2>&1
 if [ -s "$TMPDIR_TEST/fixture-lin" ] && cmp -s "$TMPDIR_TEST/fixture-lin" "$TMPDIR_TEST/fixture-lin2"; then

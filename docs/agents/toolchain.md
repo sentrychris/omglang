@@ -525,7 +525,9 @@ bytes, for the target `linux-x64`, `linux-arm64` or `windows-x64`.
   (`mg_div_const`, and `rw_div_magic` in raw mode).
 - `BUILTIN name` calls the runtime proc `bi_<name>` (or
   `bi_<name>_<argc>`), found by name: nothing per builtin lives here.
-- Output is position independent with no relocations; 64 MiB stack.
+- Output is position independent with no relocations, and the system puts it
+  somewhere else each time ([ADR 40](../adr/0040-programs-anywhere-in-memory.md)):
+  only distances may get into code and data, never an address. 64 MiB stack.
   Linux: raw syscalls, no libc, a static ELF file. A program with
   `ffi_open` or `ffi_sym` in its bytecode (`uses_libraries`) becomes a
   dynamic one instead (`elf_dynamic`): the dynamic linker writes the
