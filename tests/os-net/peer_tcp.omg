@@ -29,6 +29,7 @@ alloc ACK := 16
 
 alloc NONE := to_bytes([])
 alloc MSS_SCALE := to_bytes([2, 4]) + w.be16(SEG) + to_bytes([1, 3, 3, 0])       # times 1
+alloc MSS_WIDE := to_bytes([2, 4]) + w.be16(SEG) + to_bytes([1, 3, 3, 4, 1, 1, 4, 2])      # times 16
 alloc MSS_SACK := MSS_SCALE + to_bytes([1, 1, 4, 2])        # and selective acks
 
 # Whether our segments have time stamps, and how far our clock is ahead of time_ms.
@@ -59,6 +60,11 @@ proc in_time(once) {
 # === One Connection =========================================================
 
 proc u32(v) { return v & 0xFFFFFFFF }
+
+proc most(a, b) {
+    if a > b { return a }
+    return b
+}
 
 proc diff(a, b) {
     alloc d := u32(a - b)
@@ -1030,6 +1036,8 @@ proc late_line() {
     alloc v := receiver(c)
     alloc base := c.seq
     alloc sent := 0
+    alloc una := 0
+    alloc last := time_ms()
     alloc held := none
     alloc behind := 0
     alloc late := 0
@@ -1047,6 +1055,14 @@ proc late_line() {
             sent += SEG
         }
         alloc r := next(c, 30)
+        if r != none and diff(r.ack, base) > una {
+            una := diff(r.ack, base)
+            last := time_ms()
+        }
+        if una < sent and time_ms() - last > 300 {
+            sent := una                     # the card had no room for some of ours: go back
+            last := time_ms()
+        }
         if r != none and length(r.data) > 0 {
             alloc new := diff(r.seq, high) >= 0
             if new {
@@ -1252,6 +1268,106 @@ proc test_fuzz(count) {
     return none
 }
 
+# === A Long Line ============================================================
+#
+# A line that takes `rate` bytes in a millisecond and has a queue of `queue` bytes in front of
+# it. A round trip takes `delay` ms. What it sends comes over that line, and every `lose`-th
+# segment gets lost on it. We send `total` bytes and want them back.
+
+proc long_line(way, total, rate, delay, queue, lose) {
+    alloc c := called(way)
+    if c == none { return {right: false, took: 0, longest: 0, what: "no SYN"} }
+    drain(delay)
+    answer_long(c)
+    alloc base := c.seq
+    alloc data := w.pattern(total, 5)
+    alloc v := receiver(c)
+    alloc una := 0
+    alloc nxt := 0
+    alloc room := 65535                     # how far we may send
+    alloc coming := []                      # [when it arrives here, segment]
+    alloc first := 0
+    alloc free_at := 0                      # when the line has sent all it has
+    alloc count := 0
+    alloc dropped := 0
+    alloc longest := 0                      # the longest that anything stood in the queue
+    alloc last := time_ms()
+    alloc start := time_ms()
+    loop length(v.got) < total and time_ms() - start < 30000 {
+        loop nxt < total and nxt + SEG <= room and nxt < una + 60000 {
+            raw(c, ACK, base + nxt, c.ack, data[nxt:nxt + SEG])
+            nxt += SEG
+        }
+        alloc r := next(c, 1)
+        alloc now := time_ms()
+        if r != none {
+            alloc a := diff(r.ack, base)
+            if a > una {
+                una := a
+                last := now
+            }
+            room := most(room, a + c.their_window)
+            if length(r.data) > 0 {
+                count += 1
+                alloc wait := most(free_at - now, 0)
+                if wait * rate > queue {
+                    dropped += 1
+                } else {
+                    # Not at the start, when nobody can know how long the line is.
+                    if length(v.got) > total // 2 { longest := most(longest, wait) }
+                    free_at := now + wait + (length(r.data) + 54) / rate
+                    if lose == 0 or count % lose != 0 { append(coming, [free_at + delay, r]) }
+                }
+            }
+        }
+        if una < nxt and now - last > 300 {
+            nxt := una                      # some of ours got lost: go back
+            last := now
+        }
+        loop first < length(coming) and coming[first][0] <= now {
+            take(v, coming[first][1])
+            coming[first] := none
+            first += 1
+            raw_options(c, ACK, base + nxt, c.ack, sacks_of(v), NONE)
+        }
+    }
+    alloc took := time_ms() - start
+    c.seq := u32(base + nxt)
+    drain(100)
+    finish(c)
+    return {right: v.got == data, took: took, longest: longest, what: f"{length(v.got)} bytes in {took} ms, {count} segments, {dropped} did not fit the queue, the last half waited up to {longest} ms"}
+}
+
+proc answer_long(c) {
+    net.send_ip(w.ip(ME, OS_IP, w.P_TCP, w.tcp(ME, OS_IP, c.me, c.port, c.seq, c.ack, SYN | ACK, 65535, MSS_WIDE, NONE)))
+    c.seq := u32(c.seq + 1)
+    return next(c, w.LONG)
+}
+
+proc test_long_line() {
+    alloc bbr := to_bytes([2])
+    alloc r := in_time(proc() {
+        alloc r := long_line(NONE, 600 * SEG, 500, 60, 200000, 0)
+        r.good := r.right and r.took < 3000
+        return r
+    })
+    check("CUBIC uses the whole of a long line", r.good, r.what)
+    r := in_time(proc() {
+        alloc r := long_line(bbr, 600 * SEG, 500, 60, 200000, 0)
+        r.good := r.right and r.took < 3000 and r.longest < 100
+        return r
+    })
+    check("BBR does too, and does not fill the queue in front of it", r.good, r.what)
+    # CUBIC takes 2500 ms for this, and 800 is the least that is possible.
+    r := in_time(proc() {
+        alloc r := long_line(bbr, 1000 * SEG, 2000, 60, 200000, 100)
+        r.good := r.right and r.took < 1900
+        return r
+    })
+    check("and goes on nearly as fast when one of 100 gets lost on the way", r.good, r.what)
+    return none
+}
+
 # === Time Stamps ============================================================
 
 proc test_stamps() {
@@ -1448,6 +1564,7 @@ proc main() {
             test_keep()
             if not six { test_dns() }
             test_flood()
+            test_long_line()
             test_bad_line(400000, MSS_SCALE, "")
             test_bad_line(400000, MSS_SACK, ", with selective acknowledgements")
             test_fuzz(4000)

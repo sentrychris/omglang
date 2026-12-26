@@ -1,0 +1,400 @@
+;;;omg
+# How TCP finds its speed (TCP_CONGESTION: cubic, reno and bbr), through Linux's system
+# calls, in raw mode: who can choose what, who gets it from whom, what a program can find
+# out about it, and that everything arrives whichever way it is, also when it changes in
+# the middle.
+#
+# Linux is the reference: the same executable runs there and on OMG-OS, as root and
+# without a network card, and both must print the same. What Linux 6.8 says, with its module
+# tcp_bbr loaded, is in uways.expected. How fast it goes is not compared here: Linux 6.8
+# has the first version of BBR and OMG-OS the third. That everything keeps to the speed of
+# a line is in peer_tcp.omg. The helpers are in tests/fixtures/os/rawlib.omg.
+
+alloc buf := 0                      # what goes out
+alloc ans := 0                      # what comes in
+alloc sa := 0
+alloc opt := 0
+alloc info := 0
+
+alloc c := 0                        # a connection: who called,
+alloc s := 0                        # and who was called
+alloc sent := 0                     # how many bytes went from the one to the other,
+alloc came := 0                     # arrived there,
+alloc wrong := 0                    # and are not what they should be
+
+alloc AF_INET := 2
+alloc AF_INET6 := 10
+alloc TCP := 6
+alloc MAXSEG := 2
+alloc INFO := 11
+alloc CONGESTION := 13
+alloc CC_INFO := 26
+alloc PACE := 47                    # SO_MAX_PACING_RATE
+
+proc i(name, v) {
+    say("ways ")
+    return got(name, v)
+}
+
+proc part(name) {
+    say("ways --- ")
+    say(name)
+    return say_end()
+}
+
+# === Calls ==================================================================
+
+proc choose(fd, name, n) {
+    return __syscall(54, fd, TCP, CONGESTION, text(name), n, 0)
+}
+
+proc set(fd, level, name, v) {
+    __poke32(opt, v)
+    return __syscall(54, fd, level, name, opt, 4, 0)
+}
+
+# Which way a socket has.
+proc way(name, fd, n) {
+    __memset(opt, 0xEE, 64)
+    __poke32(opt + 512, n)
+    alloc r := __syscall(55, fd, TCP, CONGESTION, opt, opt + 512, 0)
+    if r < 0 {
+        return i(name, r)
+    }
+    say("ways ")
+    return show(name, opt, __peek32(opt + 512))
+}
+
+proc ask_info(fd) {
+    __memset(info, 0, 256)
+    __poke32(opt + 512, 240)
+    return __syscall(55, fd, TCP, INFO, info, opt + 512, 0)
+}
+
+# What only its way knows. Returns how many bytes that is.
+proc ask_way(fd, room) {
+    __memset(info, 0, 256)
+    __poke32(opt + 512, room)
+    alloc r := __syscall(55, fd, TCP, CC_INFO, info, opt + 512, 0)
+    return r < 0 ? r : __peek32(opt + 512)
+}
+
+proc place(family, port) {
+    __memset(sa, 0, 28)
+    __poke16(sa, family)
+    __poke16(sa + 2, port)
+    if family == AF_INET {
+        __poke32(sa + 4, 0x0100007F)
+        return 16
+    }
+    __poke8(sa + 23, 1)
+    return 28
+}
+
+# A connection inside this machine between C, which goes the way `ours`, and S, whose
+# listening socket had `theirs`.
+proc join(family, ours, theirs) {
+    alloc ear := __syscall(41, family, 1, 0, 0, 0, 0)
+    alloc n := place(family, 0)
+    alloc r := choose(ear, theirs, 5)
+    if r < 0 { i("for the listener", r) }
+    __syscall(49, ear, sa, n, 0, 0, 0)
+    __syscall(50, ear, 5, 0, 0, 0, 0)
+    __poke32(sa + 64, 28)
+    __syscall(51, ear, sa, sa + 64, 0, 0, 0)
+    c := __syscall(41, family, 1, 0, 0, 0, 0)
+    r := choose(c, ours, 5)
+    if r < 0 { i("for the caller", r) }
+    r := __syscall(42, c, sa, n, 0, 0, 0)
+    if r < 0 { i("call", r) }
+    s := __syscall(43, ear, 0, 0, 0, 0, 0)
+    if s < 0 { i("accept", s) }
+    close(ear)
+    __syscall(72, c, 4, 2048, 0, 0, 0)
+    __syscall(72, s, 4, 2048, 0, 0, 0)
+    sent := 0
+    came := 0
+    wrong := 0
+    return 0
+}
+
+proc leave() {
+    close(c)
+    return close(s)
+}
+
+proc ms_now() {
+    __syscall(228, 1, sa + 128, 0, 0, 0, 0)
+    return __peek64(sa + 128) * 1000 + __peek64(sa + 136) // 1000000
+}
+
+# === Bytes ==================================================================
+
+# The byte at this place of the stream.
+proc byte_at(o) {
+    return (o ^ __lsr(o, 8) ^ __lsr(o, 16)) & 255
+}
+
+proc send_some(n) {
+    alloc k := 0
+    loop k < n {
+        __poke8(buf + k, byte_at(sent + k))
+        k := k + 1
+    }
+    alloc r := write(c, buf, n)
+    if r > 0 { sent := sent + r }
+    return r
+}
+
+proc take_some() {
+    alloc r := read(s, ans, 65536)
+    alloc k := 0
+    loop k < r {
+        if __peek8(ans + k) != byte_at(came + k) { wrong := wrong + 1 }
+        k := k + 1
+    }
+    if r > 0 { came := came + r }
+    return r
+}
+
+# So many bytes more from C to S.
+proc move(name, bytes) {
+    alloc goal := sent + bytes
+    alloc end := ms_now() + 20000
+    loop came < goal and ms_now() < end {
+        if sent < goal { send_some(min_of(goal - sent, 32768)) }
+        if take_some() <= 0 { poll(s, 1, 20) }
+    }
+    say("ways ")
+    say(name)
+    say(": bytes missing ")
+    say_dec(goal - came)
+    say(", wrong ")
+    say_dec(wrong)
+    return say_end()
+}
+
+proc min_of(a, b) {
+    return a < b ? a : b
+}
+
+# === The Parts ==============================================================
+
+proc names() {
+    part("names")
+    alloc fd := __syscall(41, AF_INET, 1, 0, 0, 0, 0)
+    way("at first", fd, 16)
+    i("bbr", choose(fd, "bbr", 3))
+    way("then", fd, 16)
+    way("with room for 2", fd, 2)
+    way("with room for 40", fd, 40)
+    way("with room for none", fd, 0)
+    i("once more", choose(fd, "bbr", 3))
+    i("BBR", choose(fd, "BBR", 3))
+    i("only bb", choose(fd, "bbr", 2))
+    i("bbr2", choose(fd, "bbr2", 4))
+    i("nothing", choose(fd, "bbr", 0))
+    i("from nowhere", __syscall(54, fd, TCP, CONGESTION, 8, 3, 0))
+    way("still", fd, 16)
+    i("a longer length", choose(fd, "reno", 5))
+    way("then", fd, 16)
+    i("back", choose(fd, "cubic", 5))
+    way("then", fd, 16)
+    i("its knowledge", ask_way(fd, 60))
+    choose(fd, "bbr", 3)
+    i("of one that has not called", ask_info(fd))
+    close(fd)
+    fd := __syscall(41, AF_INET, 2, 0, 0, 0, 0)
+    i("datagrams", choose(fd, "bbr", 3))
+    return close(fd)
+}
+
+proc heirs() {
+    part("heirs")
+    join(AF_INET, "cubic", "bbr")
+    way("who called", c, 16)
+    way("who was called", s, 16)
+    leave()
+    join(AF_INET, "bbr", "reno")
+    way("who called", c, 16)
+    way("who was called", s, 16)
+    return leave()
+}
+
+proc knowledge() {
+    part("what it knows")
+    join(AF_INET, "bbr", "cubic")
+    i("cubic", ask_way(s, 60))
+    i("bbr", ask_way(c, 60))
+    i("as long as there is room", ask_way(c, 8))
+    ask_way(c, 60)
+    i("faster than the line", __peek32(info + 12) > 512)
+    i("more than one round trip", __peek32(info + 16) > 256)
+    move("3 MB", 3000000)
+    ask_way(c, 60)
+    i("the speed of the line is known", __peek64(info) > 100000)
+    i("and a round trip", __peek32(info + 8) > 0 and __peek32(info + 8) < 1000000)
+    ask_info(c)
+    i("TCP_INFO: speed of arrival", __peek64(info + 160) > 100000)
+    i("TCP_INFO: speed of sending", __peek64(info + 104) > 100000)
+    i("TCP_INFO: no limit after a loss", __peek32(info + 76) == 0x7FFFFFFF)
+    i("TCP_INFO: the other side", ask_info(s))
+    i("has sent nothing", __peek64(info + 160))
+    return leave()
+}
+
+proc cubic_too() {
+    part("cubic")
+    join(AF_INET, "cubic", "cubic")
+    move("3 MB", 3000000)
+    ask_info(c)
+    i("TCP_INFO: speed of arrival", __peek64(info + 160) > 100000)
+    i("TCP_INFO: speed of sending", __peek64(info + 104) > 100000)
+    i("and that is not without an end", __peek64(info + 104) > 0)
+    leave()
+    # A few bytes from time to time say nothing about the line.
+    join(AF_INET, "cubic", "cubic")
+    move("little", 100)
+    sleep(60)
+    move("and little more", 100)
+    sleep(60)
+    ask_info(c)
+    i("the program had too little", __peek8(info + 7) & 1)
+    i("a speed all the same", __peek64(info + 160) > 0)
+    return leave()
+}
+
+proc changes() {
+    part("changes")
+    join(AF_INET, "cubic", "cubic")
+    move("cubic", 1000000)
+    i("bbr", choose(c, "bbr", 3))
+    way("now", c, 16)
+    move("bbr", 2000000)
+    i("knows something", ask_way(c, 60) > 0 and __peek64(info) > 0)
+    i("reno", choose(c, "reno", 4))
+    move("reno", 1000000)
+    i("knows nothing", ask_way(c, 60))
+    i("bbr", choose(c, "bbr", 3))
+    move("bbr", 1000000)
+    i("cubic", choose(c, "cubic", 5))
+    move("cubic", 1000000)
+    # With something on its way.
+    send_some(32768)
+    send_some(32768)
+    i("bbr in the middle", choose(c, "bbr", 3))
+    move("the rest", 1000000)
+    send_some(32768)
+    send_some(32768)
+    i("cubic in the middle", choose(c, "cubic", 5))
+    move("the rest", 1000000)
+    leave()
+    i("after the end", choose(c, "bbr", 3))
+    return 0
+}
+
+proc limits() {
+    part("not faster than")
+    join(AF_INET, "bbr", "cubic")
+    i("2 MB in a second", set(c, 1, PACE, 2000000))
+    alloc t := ms_now()
+    move("1 MB", 1000000)
+    t := ms_now() - t
+    i("not faster", t > 350)
+    i("nor much slower", t < 5000)
+    ask_info(c)
+    i("TCP_INFO says so", __peek64(info + 104) <= 2000000)
+    i("as fast as it goes", set(c, 1, PACE, -1))
+    move("3 MB", 3000000)
+    ask_info(c)
+    i("TCP_INFO says so", __peek64(info + 104) > 2000000)
+    return leave()
+}
+
+proc silence() {
+    part("silence")
+    join(AF_INET6, "bbr", "bbr")
+    move("1 MB", 1000000)
+    alloc k := 0
+    loop k < 4 {
+        sleep(300)
+        move("after a silence", 200000)
+        k := k + 1
+    }
+    way("still", c, 16)
+    leave()
+    # And small pieces, one after the other.
+    join(AF_INET6, "bbr", "bbr")
+    k := 0
+    loop k < 40 {
+        send_some(700)
+        take_some()
+        sleep(3)
+        k := k + 1
+    }
+    move("small pieces", 700)
+    return leave()
+}
+
+proc file_of(name) {
+    __poke8(sa + 256, 0)
+    alloc from := text("/proc/sys/net/ipv4/")
+    alloc at := 0
+    loop __peek8(from + at) != 0 {
+        __poke8(sa + 256 + at, __peek8(from + at))
+        at := at + 1
+    }
+    alloc k := 0
+    loop __peek8(text(name) + k) != 0 {
+        __poke8(sa + 256 + at + k, __peek8(text(name) + k))
+        k := k + 1
+    }
+    __poke8(sa + 256 + at + k, 0)
+    return sa + 256
+}
+
+proc setting(what) {
+    alloc fd := open(file_of("tcp_congestion_control"), 1)
+    alloc r := put(fd, what)
+    close(fd)
+    return r
+}
+
+proc settings() {
+    part("for everybody")
+    i("fast", setting("fast\n"))
+    i("bbr", setting("bbr\n"))
+    alloc fd := open(file_of("tcp_congestion_control"), 0)
+    alloc n := read(fd, ans, 100)
+    close(fd)
+    say("ways ")
+    show("now", ans, n)
+    fd := __syscall(41, AF_INET, 1, 0, 0, 0, 0)
+    way("a new socket", fd, 16)
+    i("cubic", setting("cubic\n"))
+    way("it stays like that", fd, 16)
+    close(fd)
+    fd := __syscall(41, AF_INET, 1, 0, 0, 0, 0)
+    way("the next", fd, 16)
+    return close(fd)
+}
+
+proc main(start) {
+    raw_start()
+    sa := mem + 0x5000
+    opt := mem + 0x6000
+    info := mem + 0x7000
+    buf := mem + 0x20000
+    ans := mem + 0x40000
+    names()
+    heirs()
+    knowledge()
+    cubic_too()
+    changes()
+    limits()
+    silence()
+    settings()
+    say("ways done")
+    say_end()
+    return quit(0)
+}
