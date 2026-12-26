@@ -30,6 +30,13 @@ prints its part when it is done. `conformance`, `parity`, `bench` and
 about ten minutes, half of it for OMG OS in QEMU, which is left out where
 QEMU is not installed.
 
+Use a Git checkout. Some checks run Git commands in the project itself.
+In a container, use an init process (for example, Docker's `--init`) so that
+children left by a command that times out are reaped. Tests of signals and
+of the music player check that the processes have gone away.
+For the kernel comparisons use a Linux host that allows the system calls
+being compared. A container can deny a call before Linux checks its arguments.
+
 A suite that takes longer than 25 minutes (`OMG_TEST_LIMIT`, in seconds)
 is ended and counts as failed, with what it had printed and what it was
 doing. In a suite, `within SECONDS COMMAND...` does the same for one
