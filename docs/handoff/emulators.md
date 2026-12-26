@@ -14,10 +14,9 @@ missing: [`tools/gb/ACCURACY.md`](../../tools/gb/ACCURACY.md). Read that first.
   to old games, the first console's fault with the sprite table, moments within a line, and
   the program for the desktop. For the backlog: G42 is done, G41 is done but for the list
   under "What is missing".
-- NOT in it: the program in 18 languages. Its texts are English. A version with translated
-  texts was made before the link cable and the second window; it waits for the desktop in
-  other languages to be on main, and then has to be made again from the texts of
-  `tools/apps/gameboy` as described for every program there.
+- The menus, buttons and dialogs of the program are in all languages of the desktop. What
+  it says below the picture and the names in its lists (how fast, colours) are English still:
+  they have to go through `say.of()` and `say.fill()`, as `tools/lang/README.md` describes.
 
 ## Rules that others rely on
 
@@ -95,5 +94,5 @@ missing: [`tools/gb/ACCURACY.md`](../../tools/gb/ACCURACY.md). Read that first.
 
 1. Play for an hour on the handheld with this version, look at the log, and save inside games.
 2. Measure on the handheld what rewinding and mixing cost.
-3. The program in all languages of the desktop.
+3. The rest of the program in all languages of the desktop.
 4. The queue in front of the Advance's cartridge, only if a game shows that it matters.
