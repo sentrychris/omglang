@@ -153,6 +153,74 @@ the standard:
 and complains if something differs or if a mistake is not one that the decoder knows.
 A script that writes films at random, as those for VP8 and VP9 do, would be the next step.
 
+## H.265
+
+`h265/` has 71 tiny films, and `h265_test.omg` does with them what `web_test.omg` does
+with those above. [`../h265.sh`](../h265.sh) is a suite of its own, because
+[OMG does not come with this decoder](../../docs/10-video.md#patents).
+
+```sh
+python3 tests/video/h265/make.py many 1 1000                # up to 136 pixels wide, 8 bits
+python3 tests/video/h265/make.py many 1001 200 72 10 9      # 72, 10 bits, colours with 9
+python3 tests/video/h265/make.py many 1201 100 72 8 0       # in black and white
+bin/omg --build tests/video/h265/h265_test.omg h265_test
+./h265_test --sums many/*.h265
+./h265_test tests/video/h265 --broken 1 10000               # damaged ones
+```
+
+Random bytes make poor films in H.265: most say after a few squares that the picture
+ends. So here the decoder itself chooses. `make.py` takes `h265.omg`, puts the procs of `writer.omg`
+in place of those that read a bit or a number, and these choose what they give back and
+write it down. The film is then all right for any decoder, and has everything the format
+allows, as often as `writer.omg` wants. Heads, sets of pictures and slices are chosen before
+that. (What the decoder understands wrongly is written wrongly too. Another decoder notices.)
+
+The sums are of what [libde265](https://github.com/strukturag/libde265) 1.0.15 makes of them,
+after more than 20,000 films were compared. It had mistakes that no usual film shows, which
+were repaired for this: the pictures after an "end of bitstream" are not a new film to
+it, P slices with weights use the switch for B slices, films with more than 8 bits are cut in the wrong
+place, black and white ones make its program crash, offsets next to tiles and slices take the
+order of the picture for that of decoding, and the weights of blocks of 32 are taken from the wrong
+list. ffmpeg 6.1 shows some of these films in another way too, mostly where a picture has several slices
+or tiles; its pictures were right where libde265 was wrong, and the other way round. The
+178 official test films that ours can decode come out as from ffmpeg.
+
+The 71 were chosen from 990 as [the clips of H.264](#clips-at-random) were, with one small
+mistake at each of the 8,500 places where the decoder has a number, a comparison or a plus or minus.
+6,821 of them changed something in some film, and the 71 notice all of those. The others
+were read one by one. Most change nothing, but some showed what the random films left out, and when
+`writer.omg` had learned that, the films showed a mistake in the decoder: vectors into the
+same picture were stretched if it was more than 64 pictures away.
+
+`quick.omg` compares the ways to do four samples at once with the plain ones, with numbers that
+films seldom have. `programs_test.omg` is for the two programs that the film player and the
+picture viewer start.
+
+## HEIC photos
+
+`heic/` has 13 small photos made by `heic/make.py`, with ffmpeg and x265: grids, overlays,
+frames, turns and mirrors in any order, alpha, small copies, what a camera writes, and the
+many ways to say in such a file where something is.
+
+```sh
+python3 tests/video/heic/make.py many 1 500
+bin/omg --build tests/video/heic/heic_test.omg heic_test
+./heic_test --sums many/*.heic
+./heic_test --broken 1 10000 many/*.heic
+```
+
+600 were compared with [libheif](https://github.com/strukturag/libheif) 1.23.7, which had to
+unpack them without turning and cutting, and numpy did that: no sample was more than 3 of 255 away.
+libheif itself moves the colours by half a pixel when it cuts at an odd place, and it refuses files
+that turn a picture twice. It uses other numbers for photos that do not say which colours they
+have, but that they keep to the rules called MIAF; and it leaves wide colours and
+HDR to the program that uses it. The photos of phones that ours was tried with (iPhones from 8 Plus to 13 Pro, a Samsung and a
+Xiaomi, from the tests of other programs) are not here.
+
+The 13 were chosen from 170 as above: of 928 mistakes in `heif.omg` and `heic.omg`, 676 changed one of
+the 170, and the 13 notice all of those. The others change nothing, or only for damaged files;
+for four of them `heic_test.omg` has checks of its own.
+
 ## Matroska files at random
 
 `mkv/make.py FOLDER FROM TO` writes Matroska files that use what the format allows, and

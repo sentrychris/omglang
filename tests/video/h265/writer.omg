@@ -1,0 +1,1229 @@
+# Random H.265 films that use all of the format (4:2:0 and black and white, 8 to 12 bits).
+#
+# This is no program: make.py joins it with a copy of tools/video/h265.omg, whose
+# procs of the same names it replaces. What reads a bit there, chooses one here and
+# writes it. So the decoder itself says what may come next, and each film is valid,
+# with all kinds of blocks, parts, transforms, vectors and numbers in it. An encoder
+# uses a small part of that.
+#
+# A mistake in the decoder may be in the films too, but not in the other decoders
+# that read them: README.md says how they were compared.
+
+# --- chance ----------------------------------------------------------------------------
+
+alloc luck := 1
+proc rnd(n) {
+    luck := luck ^ (luck << 13 & 0xFFFF_FFFF)
+    luck := luck ^ luck >> 17
+    luck := luck ^ (luck << 5 & 0xFFFF_FFFF)
+    return (luck >> 3) % n
+}
+proc chance(thousand) { return rnd(1000) < thousand }
+proc one_of(list) { return list[rnd(length(list))] }
+proc between(a, b) { return a + rnd(b - a + 1) }
+
+# --- the arithmetic coder, the other way round -----------------------------------------
+
+alloc out := bytes_repeat(0, 1 << 22)  # the squares of this slice
+alloc out_n := 0
+alloc out_bits := 0            # not yet a byte
+alloc out_v := 0
+alloc starts_at := []          # where the parts begin, after the first
+alloc low := 0
+alloc range := 510
+alloc open := 0                # bits that depend on a carry
+alloc first_bit := true
+
+proc raw(v) {
+    out_v := out_v << 1 | v
+    out_bits += 1
+    if out_bits == 8 {
+        out[out_n] := out_v
+        out_n += 1
+        out_bits := 0
+        out_v := 0
+    }
+    return none
+}
+proc put(v) {
+    if first_bit { first_bit := false } else { raw(v) }
+    loop open > 0 {
+        raw(1 - v)
+        open -= 1
+    }
+    return none
+}
+proc renew() {
+    loop range < 256 {
+        if low < 256 { put(0) } elif low >= 512 {
+            low -= 512
+            put(1)
+        } else {
+            low -= 256
+            open += 1
+        }
+        range := range << 1
+        low := low << 1
+    }
+    return none
+}
+proc put_bit(context, v) {
+    alloc s := states[context]
+    alloc way := WAYS[s << 2 | range >> 6 & 3]
+    alloc less := way & 255
+    range -= less
+    if v == s & 1 {
+        states[context] := way >> 8 & 127
+    } else {
+        low += range
+        range := less
+        states[context] := way >> 15 & 127
+    }
+    renew()
+    return v
+}
+proc put_even(n, v) {
+    for i in 0..n {
+        low := low << 1
+        if v >> n - 1 - i & 1 == 1 { low += range }
+        if low >= 1024 {
+            put(1)
+            low -= 1024
+        } elif low < 512 { put(0) } else {
+            low -= 512
+            open += 1
+        }
+    }
+    return v
+}
+proc put_end(v) {
+    range -= 2
+    if v {
+        low += range
+        range := 2
+        renew()
+        put(low >> 9 & 1)
+        raw(low >> 8 & 1)
+        raw(1)
+        loop out_bits > 0 { raw(0) }
+    } else { renew() }
+    return v
+}
+proc put_exp(k, v) {
+    loop v >= 1 << k {
+        put_even(1, 1)
+        v -= 1 << k
+        k += 1
+    }
+    put_even(1, 0)
+    if k > 0 { put_even(k, v) }
+    return none
+}
+proc coder_starts(at) {
+    low := 0
+    range := 510
+    open := 0
+    first_bit := true
+    return none
+}
+
+# --- what is chosen ---------------------------------------------------------------------
+
+alloc chances := list_repeat(500, CONTEXTS)
+alloc many_large := 100        # how likely large numbers are,
+alloc far_moves := 0           # and how far things move: 0 to 3
+alloc samples := 500           # blocks of samples as they are
+alloc new_steps := 500
+
+proc mood() {
+    alloc way := rnd(5)
+    for i in 0..CONTEXTS {
+        if way == 0 { chances[i] := 500 } elif way < 4 { chances[i] := one_of([30, 150, 350, 500, 650, 850, 970]) } else { chances[i] := 300 }
+        if way > 2 and i >= GROUP { chances[i] := one_of([30, 100, 200, 300]) }
+        if way > 2 and i >= LAST_X and i < GROUP { chances[i] := one_of([200, 500, 800]) }
+        # Blocks of all sizes, and not too many without anything of their own.
+        if i >= DIVIDE and i < BYPASS { chances[i] := one_of([300, 500, 700]) }
+        if i >= SKIP and i < ALONE { chances[i] := one_of([50, 200, 400]) }
+        if i == ALONE { chances[i] := one_of([100, 300, 600]) }
+        if i == BYPASS { chances[i] := one_of([50, 300, 800]) }
+    }
+    many_large := one_of([0, 0, 50, 100, 300, 600, 850])
+    far_moves := rnd(4)
+    samples := one_of([50, 300, 700])
+    new_steps := one_of([200, 700])
+    return none
+}
+
+proc bit(context) { return put_bit(context, chance(chances[context]) ? 1 : 0) }
+proc even(n) { return put_even(n, rnd(1 << n)) }
+proc ends() { return put_end(chance(samples)) }
+proc next_byte() { return out_n }
+
+# Often as large as it can be, which chance alone seldom gives with more than 8 bits.
+proc read_size(most) {
+    alloc v := chance(700) ? rnd(4) : (chance(500) ? most : rnd(most + 1))
+    for i in 0..v { put_even(1, 1) }
+    if v < most { put_even(1, 0) }
+    return v
+}
+
+proc read_step() {
+    step_known := true
+    alloc more := (depth - 8) * 6
+    alloc v := 0
+    if chance(new_steps) {
+        v := chance(700) ? between(-6, 6) : between(-26 - (more >> 1), 25 + (more >> 1))
+        # Very coarse steps make a picture of black and white.
+        if step_guess + v > 40 and chance(700) { v := 0 - (v < 0 ? 0 - v : v) }
+    }
+    alloc size := v < 0 ? 0 - v : v
+    for i in 0..(size < 5 ? size : 5) { put_bit(STEP + (i > 0 ? 1 : 0), 1) }
+    if size < 5 { put_bit(STEP + (size > 0 ? 1 : 0), 0) } else { put_exp(0, size - 5) }
+    if size > 0 { put_even(1, v < 0 ? 1 : 0) }
+    take_step((step_guess + v + 52 + 2 * more) % (52 + more) - more)
+    return none
+}
+
+proc read_vector() {
+    alloc v := [0, 0]
+    for i in 0..2 {
+        alloc far := chance(900) ? far_moves : 3
+        alloc most := [3, 40, 400, 32767][far]
+        if far == 3 and chance(700) { most := 2000 }
+        v[i] := between(0 - most, most)
+        if chance(150) { v[i] := 0 }
+    }
+    alloc sizes := [v[0] < 0 ? 0 - v[0] : v[0], v[1] < 0 ? 0 - v[1] : v[1]]
+    for i in 0..2 { put_bit(MOVES, sizes[i] > 0 ? 1 : 0) }
+    for i in 0..2 { if sizes[i] > 0 { put_bit(MOVES + 1, sizes[i] > 1 ? 1 : 0) } }
+    for i in 0..2 {
+        if sizes[i] > 1 { put_exp(1, sizes[i] - 2) }
+        if sizes[i] > 0 { put_even(1, v[i] < 0 ? 1 : 0) }
+    }
+    return v[0] & 0xFFFF | (v[1] & 0xFFFF) << 16
+}
+
+# What a number is more than its contexts say. It has to fit into 16 bits.
+proc large(rice) {
+    alloc n := 0
+    loop n < (chance(100) ? 17 - rice : 8) and chance(many_large) { n += 1 }
+    for i in 0..n { put_even(1, 1) }
+    put_even(1, 0)
+    if n < 4 { return n << rice | (rice > 0 ? even(rice) : 0) }
+    n -= 3
+    alloc v := (1 << n) + 2 << rice
+    n += rice
+    alloc room := 32764 - v
+    alloc rest := rnd(room < 1 << n ? room : 1 << n)
+    put_even(n, rest)
+    return v + rest
+}
+
+proc read_plain(x, y, size) {
+    alloc noise := one_of([1, 4, 32, 1 << 12])
+    for i in 0..(colourful ? 3 : 1) {
+        alloc bits := i == 0 ? plain_depth : plain_depth_c
+        alloc up := (i == 0 ? depth : depth_c) - bits
+        alloc n := i == 0 ? size : size >> 1
+        alloc p := planes[i]
+        alloc from := i == 0 ? y * strides[0] + x * 2 : (y >> 1) * strides[i] + x
+        alloc base := rnd(1 << bits)
+        for j in 0..n {
+            alloc o := from + j * strides[i]
+            for k in 0..n {
+                alloc v := base + rnd(noise) & (1 << bits) - 1
+                for b in 0..bits { raw(v >> bits - 1 - b & 1) }
+                p[o] := v << up & 255
+                p[o + 1] := v << up >> 8
+                o += 2
+            }
+        }
+    }
+    loop out_bits > 0 { raw(0) }
+    coder_starts(0)
+    return none
+}
+
+PLAIN_NUMBERS
+
+# --- where slices and their parts end ------------------------------------------------------
+
+alloc slice_whole := false     # it holds whole tiles, instead of lying in one
+alloc part_whole := false
+alloc slice_late := false      # it began in the middle of a row
+alloc part_late := false
+alloc stops := 0               # how likely it ends after a square
+alloc has_parts := false
+alloc slice_over := false      # after a part: the next one has to be another slice
+alloc slice_may_end := false   # or may be
+
+proc read_squares(from, starts_new, set) {
+    alloc at := from
+    alloc many := cols * rows
+    alloc place := square_of[at]
+    alloc slice_no := length(slices) - 1
+    alloc slice_from := when_square[slices[slice_no].address]
+    alloc in_rows := slices[slice_no].in_rows
+    alloc fine := (ctb_log - 2) * 2
+    alloc fresh := true
+    alloc tile_begins := tile_from[tile_of[place]] == at
+    alloc row_begins := tile_left[place] == 1
+    alloc tiles := length(tile_from) > 1
+    part_whole := tiles and tile_begins and chance(500)
+    part_late := in_rows and not row_begins
+    if starts_new {
+        slice_whole := tiles and tile_begins and chance(500)
+        slice_late := part_late
+    }
+    out_n := 0
+    out_bits := 0
+    starts_at := []
+    coder_starts(0)
+    mood()
+    loop true {
+        alloc x := place % cols << ctb_log
+        alloc y := place // cols << ctb_log
+        slice_of[place] := slice_no
+        alloc tile_start := tile_from[tile_of[place]]
+        first_turn := (slice_from > tile_start ? slice_from : tile_start) << fine
+        if at == tile_start {
+            first_states(set, slice_step)
+            step_last := slice_step
+        } elif in_rows and tile_left[place] == 1 {
+            if there(x + (1 << ctb_log), y - 1, at << fine) {
+                for i in 0..CONTEXTS { states[i] := states_row[i] }
+            } else { first_states(set, slice_step) }
+            step_last := slice_step
+        } elif fresh {
+            if starts_new { first_states(set, slice_step) } else { for i in 0..CONTEXTS { states[i] := states_part[i] } }
+            if starts_new { step_last := slice_step }
+        }
+        fresh := false
+        if chance(200) { mood() }
+        take_step(step_last)
+        if offsets_y or offsets_c { read_offsets(place, x, y) }
+        read_tree(x, y, ctb_log, 0)
+        if in_rows and (tile_left[place] == 0 and tile_left[place - 1] == 1) {
+            for i in 0..CONTEXTS { states_row[i] := states[i] }
+        }
+        at += 1
+        alloc over := at == many
+        alloc tile_over := over
+        alloc row_over := over
+        if not over {
+            tile_over := tile_of[square_of[at]] != tile_of[place]
+            row_over := tile_over or tile_left[square_of[at]] == 1
+        }
+        slice_over := over or tile_over and not slice_whole and tiles or row_over and slice_late
+        slice_may_end := tile_over or not slice_whole
+        alloc must := slice_over or tile_over and not part_whole and tiles or row_over and part_late
+        alloc may := (tile_over or not part_whole) and (has_parts or slice_may_end)
+        if put_end(must or may and chance(stops)) { break }
+        place := square_of[at]
+        if tile_over or in_rows and row_over {
+            put_end(true)
+            append(starts_at, out_n)
+            coder_starts(0)
+        }
+    }
+    for i in 0..CONTEXTS { states_part[i] := states[i] }
+    return at
+}
+
+# --- heads ------------------------------------------------------------------------------
+
+alloc grey := false
+
+class Bits {
+    proc init() {
+        self.bytes := []
+        self.n := 0
+        self.v := 0
+    }
+    proc u(n, v) {
+        for i in 0..n {
+            self.v := self.v << 1 | v >> n - 1 - i & 1
+            self.n += 1
+            if self.n == 8 {
+                append(self.bytes, self.v)
+                self.n := 0
+                self.v := 0
+            }
+        }
+        return v
+    }
+    proc flag(v) { return self.u(1, v ? 1 : 0) == 1 }
+    proc ue(v) {
+        alloc n := 0
+        loop v + 1 >> n + 1 > 0 { n += 1 }
+        self.u(n, 0)
+        self.u(n + 1, v + 1)
+        return v
+    }
+    proc se(v) {
+        self.ue(v > 0 ? 2 * v - 1 : -2 * v)
+        return v
+    }
+    proc close() {
+        self.u(1, 1)
+        loop self.n > 0 { self.u(1, 0) }
+        return self.bytes
+    }
+}
+
+alloc film := bytes_repeat(0, 1 << 24)
+alloc film_n := 0
+alloc rows_alone := false       # each row of squares can be read by itself
+alloc parser := false          # the decoder that decodes what is written here
+
+proc add_byte(v) {
+    film[film_n] := v
+    film_n += 1
+    return none
+}
+
+# A unit: its head, and what follows as it is. Returns where each of `marks`, places
+# in what follows, lies after the bytes that keep units apart were put in.
+proc write_unit(kind, layer, head, rest, rest_n, marks) {
+    if chance(500) { add_byte(0) }
+    add_byte(0)
+    add_byte(0)
+    add_byte(1)
+    add_byte(kind << 1)
+    add_byte(layer + 1)
+    alloc zeros := 0
+    alloc places := []
+    alloc next := 0
+    alloc more := 0
+    for i in 0..length(head) + rest_n {
+        alloc v := i < length(head) ? head[i] : rest[i - length(head)]
+        if zeros >= 2 and v < 4 {
+            add_byte(3)
+            if i > length(head) { more += 1 }
+            zeros := 0
+        }
+        loop next < length(marks) and marks[next] == i - length(head) {
+            append(places, marks[next] + more)
+            next += 1
+        }
+        add_byte(v)
+        zeros := v == 0 ? zeros + 1 : 0
+    }
+    return places
+}
+# And for the decoder in this program.
+proc write_set(kind, head) {
+    write_unit(kind, 0, head, head, 0, [])
+    alloc b := bytes_repeat(0, 0)
+    alloc from := film_n
+    loop not (film[from - 3] == 0 and film[from - 2] == 0 and film[from - 1] == 1) { from -= 1 }
+    parser.unit(film[from:film_n], 0, film_n - from)
+    return none
+}
+
+proc write_profile(b, bits, layers) {
+    alloc profile := bits > 10 or grey ? 4 : (bits > 8 ? 2 : one_of([1, 2]))
+    b.u(3, 0)
+    b.u(5, profile)
+    for i in 0..32 { b.flag(i == profile or i == 2 and profile == 1) }
+    b.u(4, 9)
+    if profile == 4 {
+        # 12 bits at most, 4:2:0 at most or black and white
+        for v in [1, 0, 0, 1, 1, grey ? 1 : 0, 0, 0, 1] { b.u(1, v) }
+        b.u(32, 0)
+        b.u(3, 0)
+    } else {
+        b.u(32, 0)
+        b.u(12, 0)
+    }
+    b.u(8, 186)
+    if layers > 1 {
+        for i in 1..layers { b.u(2, 0) }
+        for i in layers - 1..8 { b.u(2, 0) }
+    }
+    return none
+}
+proc write_vps(bits, layers) {
+    alloc b := Bits()
+    b.u(4, 0)
+    b.u(2, 3)
+    b.u(6, 0)
+    b.u(3, layers - 1)
+    b.u(1, 1)
+    b.u(16, 0xFFFF)
+    write_profile(b, bits, layers)
+    b.flag(false)
+    b.ue(15)
+    b.ue(15)
+    b.ue(0)
+    b.u(6, 0)
+    b.ue(0)
+    b.flag(false)
+    b.flag(false)
+    write_unit(32, 0, b.close(), out, 0, [])
+    return none
+}
+
+proc write_weights(b) {
+    for size in 0..4 {
+        alloc i := 0
+        alloc step := size == 3 ? 3 : 1
+        loop i < 6 {
+            if b.flag(chance(500)) {
+                alloc v := 8
+                if size > 1 { v := b.se(one_of([0, between(-7, 247), between(-7, 30)])) + 8 }
+                alloc wild := chance(300)
+                for k in 0..(size == 0 ? 16 : 64) {
+                    # No weight may be 0.
+                    alloc next := wild ? between(1, 255) : v + between(-3, 6)
+                    if next < 1 { next := 1 }
+                    if next > 255 { next := 255 }
+                    alloc d := next - v
+                    if d > 127 { d -= 256 }
+                    if d < -128 { d += 256 }
+                    b.se(d)
+                    v := next
+                }
+            } else { b.ue(rnd(i // step + 1)) }
+            i += step
+        }
+    }
+    return none
+}
+
+# A set of pictures: `want` is a list of [distance, of use now], in the order of the format.
+proc set_of(list) {
+    alloc s := Set()
+    for early in [true, false] {
+        alloc d := early ? -1 : 1
+        alloc left := length(list)
+        loop left > 0 {
+            for f in list {
+                if f[0] == d {
+                    append(early ? s.before : s.after, d)
+                    append(early ? s.before_now : s.after_now, f[1])
+                    left -= 1
+                }
+            }
+            d += early ? -1 : 1
+            if early ? d < -2000 : d > 2000 { break }
+        }
+    }
+    return s
+}
+proc all_of(s) {
+    alloc v := []
+    for i in 0..length(s.before) { append(v, [s.before[i], s.before_now[i]]) }
+    for i in 0..length(s.after) { append(v, [s.after[i], s.after_now[i]]) }
+    return v
+}
+proc write_near(b, sets, at, many, s) {
+    alloc want := all_of(s)
+    if at > 0 {
+        # by the distances of another set?
+        alloc back := at == many ? 1 + rnd(at) : 1
+        alloc r := all_of(sets[at - back])
+        alloc by := 0
+        for t in 1..40 {
+            for d in [t, 0 - t] {
+                if by != 0 { continue }
+                alloc fits := true
+                for w in want {
+                    alloc has := w[0] == d
+                    for o in r { if o[0] + d == w[0] { has := true } }
+                    if not has { fits := false }
+                }
+                if fits { by := d }
+            }
+        }
+        if b.flag(by != 0 and chance(800)) {
+            if at == many { b.ue(back - 1) }
+            b.flag(by < 0)
+            b.ue((by < 0 ? 0 - by : by) - 1)
+            for j in 0..length(r) + 1 {
+                alloc d := (j < length(r) ? r[j][0] : 0) + by
+                alloc has := false
+                alloc now := false
+                for w in want {
+                    if w[0] == d {
+                        has := true
+                        now := w[1]
+                    }
+                }
+                # (A distance of 0 means nothing, whatever is said of it, but ffmpeg stumbles.)
+                if not b.flag(now) { b.flag(has) }
+            }
+            return none
+        }
+    }
+    b.ue(length(s.before))
+    b.ue(length(s.after))
+    alloc last := 0
+    for i in 0..length(s.before) {
+        b.ue(last - s.before[i] - 1)
+        b.flag(s.before_now[i])
+        last := s.before[i]
+    }
+    last := 0
+    for i in 0..length(s.after) {
+        b.ue(s.after[i] - last - 1)
+        b.flag(s.after_now[i])
+        last := s.after[i]
+    }
+    return none
+}
+
+# How the film may come over a line, which nobody needs to decode it.
+proc write_rates(b, layers) {
+    alloc nal := b.flag(chance(500))
+    alloc vcl := b.flag(chance(500))
+    alloc parts := false
+    if nal or vcl {
+        parts := b.flag(chance(500))
+        if parts { b.u(19, rnd(1 << 19)) }
+        b.u(8, rnd(256))
+        if parts { b.u(4, rnd(16)) }
+        b.u(15, rnd(1 << 15))
+    }
+    for i in 0..layers {
+        alloc fixed := b.flag(chance(500))
+        if not fixed { fixed := b.flag(chance(500)) }
+        alloc low := false
+        if fixed { b.ue(rnd(2048)) } else { low := b.flag(chance(500)) }
+        alloc many := low ? 1 : b.ue(rnd(4)) + 1
+        for kind in 0..(nal ? 1 : 0) + (vcl ? 1 : 0) {
+            for k in 0..many {
+                for n in 0..(parts ? 4 : 2) { b.ue(rnd(1000)) }
+                b.flag(chance(500))
+            }
+        }
+    }
+    return none
+}
+
+proc write_sps(bits, bits_c, largest, layers, sets, order_bits, far) {
+    alloc b := Bits()
+    b.u(4, 0)
+    b.u(3, layers - 1)
+    b.u(1, 1)
+    write_profile(b, bits > bits_c ? bits : bits_c, layers)
+    b.ue(0)
+    b.ue(grey ? 0 : 1)
+    alloc ctb := between(4, 6)
+    alloc small_log := between(3, ctb)
+    if chance(500) or 1 << small_log > largest { small_log := 3 }
+    alloc w := between(1, largest >> small_log) << small_log
+    alloc h := between(1, largest >> small_log) << small_log
+    if w < 16 { w := 16 }
+    if h < 16 { h := 16 }
+    b.ue(w)
+    b.ue(h)
+    if b.flag(chance(200)) { for i in 0..4 { b.ue(rnd(4)) } }
+    b.ue(bits - 8)
+    b.ue(bits_c - 8)
+    b.ue(order_bits - 4)
+    alloc all := b.flag(chance(500))
+    for i in (all ? 0 : layers - 1)..layers {
+        b.ue(15)
+        b.ue(15)
+        b.ue(0)
+    }
+    b.ue(small_log - 3)
+    b.ue(ctb - small_log)
+    alloc top := ctb < 5 ? ctb : 5
+    alloc low_turn := between(2, small_log - 1 < top ? small_log - 1 : top)
+    if chance(500) { low_turn := 2 }
+    alloc top_turn := between(low_turn, top)
+    if chance(500) { top_turn := top }
+    b.ue(low_turn - 2)
+    b.ue(top_turn - low_turn)
+    b.ue(rnd(ctb - low_turn + 1))
+    b.ue(rnd(ctb - low_turn + 1))
+    if b.flag(chance(400)) { if b.flag(chance(700)) { write_weights(b) } }
+    b.flag(chance(700))
+    b.flag(chance(700))
+    if b.flag(chance(400)) {
+        b.u(4, between(1, bits) - 1)
+        b.u(4, between(1, bits_c) - 1)
+        alloc from := between(small_log < 5 ? small_log : 5, top)
+        b.ue(from - 3)
+        b.ue(between(from, top) - from)
+        b.flag(chance(500))
+    }
+    b.ue(length(sets))
+    for i in 0..length(sets) { write_near(b, sets, i, length(sets), sets[i]) }
+    if b.flag(chance(600)) {
+        alloc many := rnd(8)
+        b.ue(many)
+        for i in 0..many {
+            if length(far) > 0 and chance(800) {
+                alloc f := one_of(far)
+                b.u(order_bits, f[0] & (1 << order_bits) - 1)
+                b.flag(f[1])
+            } else {
+                b.u(order_bits, rnd(1 << order_bits))
+                b.flag(chance(500))
+            }
+        }
+    }
+    b.flag(chance(800))
+    b.flag(chance(600))
+    if b.flag(chance(200)) {
+        if b.flag(chance(500)) { b.u(8, rnd(17)) }
+        if b.flag(chance(500)) { b.flag(chance(500)) }
+        if b.flag(chance(500)) {
+            b.u(3, 5)
+            b.flag(chance(500))
+            if b.flag(chance(500)) {
+                b.u(8, 1)
+                b.u(8, 1)
+                b.u(8, 1)
+            }
+        }
+        if b.flag(chance(500)) {
+            b.ue(rnd(3))
+            b.ue(rnd(3))
+        }
+        b.u(3, 0)
+        if b.flag(chance(300)) { for i in 0..4 { b.ue(rnd(3)) } }
+        if b.flag(chance(500)) {
+            b.u(32, 1001)
+            b.u(32, 24000)
+            if b.flag(chance(500)) { b.ue(1) }
+            if b.flag(chance(500)) { write_rates(b, layers) }
+        }
+        if b.flag(chance(500)) {
+            b.u(3, rnd(8))
+            for i in 0..5 { b.ue(rnd(16)) }
+        }
+    }
+    b.flag(false)
+    write_set(33, b.close())
+    return none
+}
+
+proc write_pps(id) {
+    alloc sps := parser.sets["0"]
+    alloc c := sps.w + (1 << sps.ctb_log) - 1 >> sps.ctb_log
+    alloc r := sps.h + (1 << sps.ctb_log) - 1 >> sps.ctb_log
+    alloc b := Bits()
+    b.ue(id)
+    b.ue(0)
+    b.flag(chance(500))
+    b.flag(chance(200))
+    b.u(3, chance(300) ? rnd(8) : 0)
+    b.flag(chance(500))
+    b.flag(chance(500))
+    b.ue(chance(800) ? rnd(3) : rnd(15))
+    b.ue(chance(800) ? rnd(3) : rnd(15))
+    b.se(between(-10 - (sps.depth - 8) * 6, 8))
+    b.flag(chance(300))
+    b.flag(chance(500))
+    if b.flag(chance(600)) { b.ue(rnd(sps.ctb_log - sps.min_log + 1)) }
+    b.se(chance(500) ? 0 : between(-12, 12))
+    b.se(chance(500) ? 0 : between(-12, 12))
+    b.flag(chance(400))
+    b.flag(chance(500))
+    b.flag(chance(500))
+    b.flag(chance(300))
+    # The profiles do not allow both in one picture, and rows for all pictures or none.
+    alloc tiled := b.flag(c * r > 1 and not rows_alone and chance(600))
+    b.flag(rows_alone)
+    if tiled {
+        alloc tc := between(1, c < 5 ? c : 5)
+        alloc tr := between(1, r < 5 ? r : 5)
+        if tc * tr == 1 { if c > 1 { tc := 2 } else { tr := 2 } }
+        b.ue(tc - 1)
+        b.ue(tr - 1)
+        if not b.flag(chance(400)) {
+            alloc left := c
+            for i in 0..tc - 1 {
+                alloc n := between(1, left - (tc - 1 - i))
+                b.ue(n - 1)
+                left -= n
+            }
+            left := r
+            for i in 0..tr - 1 {
+                alloc n := between(1, left - (tr - 1 - i))
+                b.ue(n - 1)
+                left -= n
+            }
+        }
+        b.flag(chance(600))
+    }
+    b.flag(chance(700))
+    if b.flag(chance(500)) {
+        b.flag(chance(500))
+        if not b.flag(chance(200)) {
+            b.se(between(-6, 6))
+            b.se(between(-6, 6))
+        }
+    }
+    if b.flag(sps.weights != false and chance(500)) { write_weights(b) }
+    b.flag(chance(500))
+    b.ue(chance(600) ? 0 : rnd(sps.ctb_log - 1))
+    b.flag(chance(200))
+    b.flag(false)
+    write_set(34, b.close())
+    return none
+}
+
+# --- slices --------------------------------------------------------------------------------
+
+# What the head of a slice says, chosen once and written twice: the places of its parts
+# are known only after them. `c` is what was chosen the first time.
+class Chosen { proc init() { self.list := [] self.at := 0 } }
+alloc chosen := Chosen()
+proc choose(v) {
+    if chosen.at == length(chosen.list) { append(chosen.list, v) }
+    chosen.at += 1
+    return chosen.list[chosen.at - 1]
+}
+
+# pic: {kind, low, near, far, type of its slices, old}
+proc write_head(pic, pps, id, address, part, places) {
+    alloc sps := parser.sets["0"]
+    alloc b := Bits()
+    chosen.at := 0
+    b.flag(address == 0)
+    if pic.kind >= 16 and pic.kind <= 23 { b.flag(false) }
+    b.ue(id)
+    if address > 0 {
+        if pps.parts { b.flag(part) }
+        b.u(bits_for(cols * rows), address)
+    }
+    if not part {
+        b.u(int(pps.more_bits), choose(rnd(8)) & (1 << pps.more_bits) - 1)
+        alloc type := choose(one_of(pic.types))
+        b.ue(type)
+        if pps.says_shown { b.flag(pic.shown) }
+        if pic.kind != 19 and pic.kind != 20 {
+            b.u(int(sps.order_bits), pic.now & (1 << sps.order_bits) - 1)
+            alloc at := -1
+            for i in 0..length(sps.sets) {
+                if f"{all_of(sps.sets[i])}" == f"{all_of(pic.near)}" { at := i }
+            }
+            if at >= 0 and choose(chance(800)) {
+                b.flag(true)
+                b.u(bits_for(length(sps.sets)), at)
+            } else {
+                choose(false)
+                b.flag(false)
+                # the same choices the second time
+                alloc now := luck
+                luck := choose(luck)
+                write_near(b, sps.sets, length(sps.sets), length(sps.sets), pic.near)
+                if chosen.at < length(chosen.list) { luck := now }
+            }
+            if sps.with_long {
+                alloc all := 1 << int(sps.order_bits)
+                # Those that the head of the film has too can be named by their number there.
+                # All slices of a picture have to do it in the same way.
+                alloc known := []
+                alloc others := []
+                for f in pic.far {
+                    alloc at := -1
+                    for i in 0..length(sps.long) {
+                        if sps.long[i] == f[0] & all - 1 and sps.long_now[i] == f[1] { at := i }
+                    }
+                    if at >= 0 and pic.by_number { append(known, [at, f[1], f[2], f[3]]) } else { append(others, f) }
+                }
+                if length(sps.long) > 0 { b.ue(length(known)) }
+                b.ue(length(others))
+                alloc last := 0
+                for f in known {
+                    b.u(bits_for(length(sps.long)), f[0])
+                    if b.flag(f[2]) {
+                        b.ue(f[3] - last)
+                        last := f[3]
+                    }
+                }
+                last := 0
+                for f in others {
+                    b.u(int(sps.order_bits), f[0] & all - 1)
+                    b.flag(f[1])
+                    if b.flag(f[2]) {
+                        b.ue(f[3] - last)
+                        last := f[3]
+                    }
+                }
+            }
+            if sps.old_moves { b.flag(pic.old) }
+        }
+        alloc sao := false
+        if sps.offsets {
+            if b.flag(choose(chance(700))) { sao := true }
+            if not grey and b.flag(choose(chance(700))) { sao := true }
+        }
+        if type != 2 {
+            alloc refs := [int(pps.refs), type == 0 ? int(pps.refs2) : 0]
+            alloc many := pic.many
+            alloc old := pic.old and sps.old_moves
+            alloc old_from := 0
+            alloc old_at := int(pic.old_at)
+            if old {
+                # All slices take the vectors of the same picture: it has to be in a list.
+                if type == 0 and choose(chance(400)) {
+                    # the second list has those that are shown later first
+                    alloc early := 0
+                    alloc late := 0
+                    for v in pic.near.before_now { if v { early += 1 } }
+                    for v in pic.near.after_now { if v { late += 1 } }
+                    old_from := 1
+                    if old_at < early { old_at += late } elif old_at < early + late { old_at -= early }
+                }
+                if choose(chance(500)) or refs[old_from] <= old_at {
+                    if type == 0 { refs[1 - old_from] := choose(between(1, 4)) }
+                    refs[old_from] := old_at + 1 + choose(rnd(3))
+                    b.flag(true)
+                    b.ue(refs[0] - 1)
+                    if type == 0 { b.ue(refs[1] - 1) }
+                } else { b.flag(false) }
+            } elif b.flag(choose(chance(500))) {
+                refs[0] := choose(chance(800) ? between(1, 4) : between(1, 15))
+                b.ue(refs[0] - 1)
+                if type == 0 {
+                    refs[1] := choose(chance(800) ? between(1, 4) : between(1, 15))
+                    b.ue(refs[1] - 1)
+                }
+            }
+            alloc lists := [[], []]
+            for l in 0..2 { for i in 0..refs[l] { append(lists[l], i % many) } }
+            if pps.changes_lists and many > 1 {
+                for l in 0..(type == 0 ? 2 : 1) {
+                    if b.flag(choose(chance(500)) and not (old and l == old_from)) {
+                        for i in 0..refs[l] { b.u(bits_for(many), choose(rnd(many))) }
+                    }
+                }
+            }
+            if type == 0 { b.flag(choose(chance(300))) }
+            if pps.says_start { b.flag(choose(chance(500))) }
+            if old {
+                if type == 0 { b.flag(old_from == 0) }
+                if refs[old_from] > 1 { b.ue(old_at) }
+            }
+            if type == 1 ? pps.weighted : pps.weighted2 {
+                alloc bits := b.ue(choose(rnd(8)))
+                if not grey { b.se(choose(rnd(8)) - bits) }
+                alloc sum := 0
+                for l in 0..(type == 0 ? 2 : 1) {
+                    alloc has := []
+                    alloc has_c := []
+                    for i in 0..refs[l] {
+                        alloc v := choose(chance(500)) and sum < 24
+                        if v { sum += 1 }
+                        append(has, b.flag(v))
+                    }
+                    for i in 0..refs[l] {
+                        if grey {
+                            append(has_c, false)
+                            continue
+                        }
+                        alloc v := choose(chance(500)) and sum < 23
+                        if v { sum += 2 }
+                        append(has_c, b.flag(v))
+                    }
+                    for i in 0..refs[l] {
+                        if has[i] {
+                            b.se(choose(chance(700) ? between(-10, 10) : between(-128, 127)))
+                            b.se(choose(chance(700) ? between(-10, 10) : between(-128, 127)))
+                        }
+                        if has_c[i] {
+                            for k in 0..2 {
+                                b.se(choose(chance(700) ? between(-10, 10) : between(-128, 127)))
+                                b.se(choose(chance(700) ? between(-10, 10) : between(-512, 511)))
+                            }
+                        }
+                    }
+                }
+            }
+            b.ue(choose(rnd(5)))
+        }
+        alloc least := 0 - (int(sps.depth) - 8) * 6
+        alloc step := choose(chance(700) ? between(10, 34) : between(least, 51))
+        b.se(step - pps.step)
+        if pps.says_steps {
+            for v in [int(pps.step_cb), int(pps.step_cr)] { b.se(choose(v < 0 ? between(-12 - v, 12) : between(-12, 12 - v))) }
+        }
+        alloc smooth := not pps.not_smooth
+        if pps.may_override and b.flag(choose(chance(500))) {
+            smooth := not b.flag(choose(chance(300)))
+            if smooth {
+                b.se(choose(between(-6, 6)))
+                b.se(choose(between(-6, 6)))
+            }
+        }
+        if pps.across_slices and (sao or smooth) { b.flag(choose(chance(500))) }
+    }
+    if pps.tiled or pps.in_rows {
+        b.ue(length(places))
+        if length(places) > 0 {
+            alloc most := 1
+            alloc last := 0
+            for p in places {
+                if p - last > most { most := p - last }
+                last := p
+            }
+            alloc bits := bits_for(most)
+            if bits < 1 { bits := 1 }
+            if chance(100) { bits := 32 }
+            b.ue(bits - 1)
+            last := 0
+            for p in places {
+                b.u(bits, p - last - 1)
+                last := p
+            }
+        }
+    }
+    if pps.head_longer {
+        alloc n := choose(chance(20) ? 256 : rnd(4))
+        b.ue(n)
+        for i in 0..n { b.u(8, choose(rnd(256))) }
+    }
+    return b.close()
+}
+
+proc write_picture(pic) {
+    if chance(300) { write_pps(rnd(4)) }
+    alloc ids := []
+    for id in parser.sets2 { append(ids, id) }
+    alloc id := one_of(ids)
+    alloc pps := parser.sets2[id]
+    has_parts := pps.parts
+    stops := one_of([0, 100, 300, 700])
+    alloc at := 0
+    alloc many := 1
+    alloc part := false
+    # what one slice says about its pictures all others say too
+    loop at < many {
+        if not part { chosen := Chosen() }
+        alloc address := at == 0 ? 0 : square_of[at]
+        alloc head := write_head(pic, pps, int(id), address, part, [])
+        alloc unit := bytes_repeat(0, 0)
+        # as a unit, for the decoder that chooses what is in it
+        alloc kept := film_n
+        write_unit(pic.kind, pic.layer, head, out, 0, [])
+        alloc from := kept
+        loop film[from] == 0 { from += 1 }
+        parser.unit(film[from + 1:film_n], 0, film_n - from - 1)
+        film_n := kept
+        if not parser.show {
+            # Nobody decodes this one: a few bytes will do.
+            out_n := between(1, 30)
+            for i in 0..out_n { out[i] := rnd(256) }
+            out[out_n - 1] := 0x80
+            write_unit(pic.kind, pic.layer, head, out, out_n, [])
+            break
+        }
+        many := cols * rows
+        alloc places := write_unit(pic.kind, pic.layer, head, out, out_n, starts_at)
+        if length(starts_at) > 0 {
+            film_n := kept
+            head := write_head(pic, pps, int(id), address, part, places)
+            write_unit(pic.kind, pic.layer, head, out, out_n, starts_at)
+        }
+        at := 0
+        loop at < many and slice_of[square_of[at]] >= 0 { at += 1 }
+        part := not slice_over and (not slice_may_end or has_parts and chance(500))
+    }
+    return parser.finish()
+}
+
+# --- films ------------------------------------------------------------------------------
+
+# Which pictures there are, in the order of decoding, and which others each may be
+# guessed from: near ones (by their distance) and ones that are kept for long.
+#
+# Kinds: 1 and 0 come after the picture where a film can start, 0 is needed by no
+# other; 6 and 7 are shown before it but need nothing from before it, 8 and 9 do;
+# 16 to 21 are the starts themselves.
+proc plan(many, order_bits, with_long) {
+    alloc all := 1 << order_bits
+    alloc pics := []
+    alloc store := []          # {now, far, layer, old: from before the last start, kind}
+    alloc seen := []           # all orders since the start
+    alloc last := 0            # the last picture that the others count from
+    alloc waiting := []        # orders that come next,
+    alloc early := []          # and before these those that are shown before the start: [order, kind]
+    alloc top := 0
+    alloc often := one_of([150, 400])
+    for i in 0..many {
+        alloc p := {kind: 1, layer: 0, now: 0, near: Set(), far: [], by_number: chance(700), many: 0, types: [2], old: false,
+            old_at: 0, shown: chance(900), start: false, ends: false, fresh: false}
+        alloc from := store
+        store := []
+        alloc start := i == 0 or length(waiting) == 0 and length(early) == 0 and chance(150)
+        if start {
+            p.start := true
+            p.kind := one_of([16, 17, 18, 19, 19, 20, 20, 21, 21, 21])
+            p.ends := i > 0 and chance(300)
+            # Does the film start here, or could it?
+            p.fresh := i == 0 or p.ends or p.kind != 21
+            alloc before := top
+            if p.fresh {
+                p.now := p.kind == 19 or p.kind == 20 ? 0 : rnd(all)
+                from := []
+                seen := []
+                before := p.now - 6
+            } else {
+                alloc most := all // 2 - 1 - (top - last)
+                p.now := top + between(1, most < 6 ? most : 6)
+            }
+            top := p.now
+            waiting := []
+            if p.kind == 16 or p.kind == 21 or p.kind == 17 or p.kind == 19 {
+                alloc needs := p.kind == 16 or p.kind == 21
+                alloc without := false
+                for k in before + 1..top {
+                    if chance(300) {
+                        without := without or not needs or chance(400)
+                        append(early, [k, without ? 6 : 8])
+                    }
+                }
+            }
+        } elif length(early) > 0 {
+            alloc k := rnd(length(early))
+            p.now := early[k][0]
+            p.kind := early[k][1] + rnd(2)
+            list_pop(early, k)
+        } else {
+            if length(waiting) == 0 {
+                alloc most := all // 2 - 1 - (top - last)
+                alloc step := one_of([1, 1, 2, 3, 4, 7])
+                if step > most { step := most }
+                for k in 1..step { if chance(700) { append(waiting, top + k) } }
+                # Vectors are stretched by how far apart pictures are, up to 128.
+                if most > 300 and chance(80) {
+                    step := between(60, 250)
+                    waiting := [top + between(1, step - 1)]
+                }
+                top += step
+                p.now := top
+            } else {
+                alloc k := rnd(length(waiting))
+                p.now := waiting[k]
+                list_pop(waiting, k)
+                if chance(300) { p.layer := between(1, 2) }
+                # from 2 on: nobody is guessed any more from pictures before it in its layer
+                if p.layer > 0 and chance(300) { p.kind := one_of([3, 5]) }
+                if chance(200) { p.kind -= 1 }
+            }
+        }
+        alloc near := []
+        alloc far := []
+        for s in from {
+            if chance(120) or s.layer > p.layer { continue }
+            if p.kind > 1 and p.kind < 6 and s.layer == p.layer { continue }
+            # After the start none from before it, or shown before it, is needed any more.
+            if p.kind < 6 and (s.old or s.kind > 5 and s.kind < 10) { continue }
+            # And who starts at the one before never gets those that are left out there.
+            if start and (s.old or s.kind > 7 and s.kind < 10) { continue }
+            if not s.far and with_long and chance(often) { s.far := true }
+            alloc use := chance(800) and not start
+            if p.kind == 6 or p.kind == 7 { use := use and not s.old and s.kind != 9 }
+            if s.far {
+                alloc alike := (p.now - s.now) % all == 0
+                for o in seen { if o != s.now and (o - s.now) % all == 0 { alike := true } }
+                alloc cycle := (p.now >> order_bits) - (s.now >> order_bits)
+                if cycle < 0 and alike { continue }
+                append(far, [s.now, use, alike or cycle >= 0 and chance(often * 2), cycle])
+            } else { append(near, [s.now - p.now, use]) }
+            append(store, s)
+            if start { s.old := true }
+            if use { p.many += 1 }
+        }
+        # by how often the lower bits began again since
+        for a in 0..length(far) {
+            for b in a + 1..length(far) {
+                if far[b][3] < far[a][3] {
+                    alloc t := far[a]
+                    far[a] := far[b]
+                    far[b] := t
+                }
+            }
+        }
+        p.near := set_of(near)
+        p.far := far
+        if p.many > 0 {
+            p.types := one_of([[0], [0], [0, 1], [1], [0, 1, 2]])
+            p.old := chance(700)
+            p.old_at := rnd(p.many)
+        }
+        append(seen, p.now)
+        if p.start or p.kind & 1 == 1 { append(store, {now: p.now, far: false, layer: p.layer, old: false, kind: p.kind}) }
+        if p.layer == 0 and (p.kind == 1 or p.start) { last := p.now }
+        loop length(store) > 7 { list_pop(store, 0) }
+        append(pics, p)
+    }
+    return pics
+}
+
+# What has no meaning for the pictures: other kinds of units, and layers that this
+# decoder does not know.
+proc write_other() {
+    alloc b := []
+    for i in 0..between(1, 9) { append(b, rnd(256)) }
+    append(b, 0x80)
+    write_unit(one_of([35, 39, 41, 48, 63]), 0, b, out, 0, [])
+    return none
+}
+
+proc write_film(seed, largest, bits, bits_c, most) {
+    grey := bits_c == 0
+    if grey { bits_c := bits }
+    luck := seed * 7919 + 12345 & 0x7FFF_FFFF
+    for i in 0..20 { rnd(2) }
+    film_n := 0
+    alloc make := Stream
+    parser := make()
+    rows_alone := chance(300)
+    alloc order_bits := one_of([4, 5, 8, 8, 16])
+    alloc with_long := chance(500)
+    alloc pics := plan(between(most < 2 ? most : 2, most), order_bits, with_long)
+    alloc sets := []
+    alloc far := []
+    for p in pics {
+        if chance(600) and length(sets) < 20 { append(sets, p.near) }
+        for f in p.far { append(far, f) }
+    }
+    alloc layers := 1
+    for p in pics { if p.layer >= layers { layers := p.layer + 1 } }
+    for i in 0..length(pics) {
+        alloc p := pics[i]
+        if p.ends {
+            alloc ends := one_of([[36], [36], [36, 37], [37]])
+            for kind in ends { write_unit(kind, 0, [], out, 0, []) }
+            parser.after_end := true
+        }
+        if i > 0 and chance(100) { write_other() }
+        if i == 0 or p.fresh and chance(400) {
+            # A new size, and all that depends on it.
+            write_vps(bits, layers)
+            loop true {
+                # Pictures that are kept for long need a film that says there are such.
+                alloc before := film_n
+                write_sps(bits, bits_c, largest, layers, sets, order_bits, far)
+                if parser.sets["0"].with_long or not with_long { break }
+                film_n := before
+            }
+            parser.sets2 := {}
+            for k in 0..between(1, 3) { write_pps(k) }
+        }
+        alloc shown := write_picture(p)
+        if shown != false { parser.release(shown) }
+    }
+    return none
+}
+
+if length(args) < 4 {
+    emit "make FOLDER SEED HOW_MANY [LARGEST SIDE] [BITS] [BITS OF COLOURS, 0: BLACK AND WHITE] [MOST PICTURES]"
+    exit(2)
+}
+proc given(i, usual) { return length(args) > i ? int(args[i]) : usual }
+for i in 0..int(args[3]) {
+    alloc seed := int(args[2]) + i
+    write_film(seed, given(4, 136), given(5, 8), given(6, given(5, 8)), given(7, 8))
+    alloc f := file_open(f"{args[1]}/{seed}.h265", "wb")
+    file_write(f, film[0:film_n])
+    file_close(f)
+}

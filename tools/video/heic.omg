@@ -1,0 +1,314 @@
+;;;omg
+
+# tools/video/heic.omg
+#
+# The pictures in HEIC files, which iPhones and some other cameras write: pixels, as
+# tools/draw/image.omg gives them for other files.
+#
+#     import "heic.omg" as heic
+#
+#     alloc im := heic.decode(bytes, 0)        # [width, height, red, green, blue, alpha, red...]
+#     alloc im := heic.decode(bytes, 96)       # a small copy that is in the file will do, if it
+#                                              # is at least 96 wide or high
+#
+# The picture is turned as the file says, and its colours are made fit for a usual
+# screen. For a file that cannot be read an error is raised that begins with "heif: " or
+# "h265: ", or an IndexError where the file ends too early.
+#
+# These pictures are written in H.265, which is covered by patents: docs/10-video.md,
+# "Patents". So nothing else in OMG needs this file. tools/apps/pictures/heic.omg is a
+# program of its own that the picture viewer starts, if somebody has built it.
+
+import "../draw/heif.omg" as heif
+import "h265.omg" as h265
+import "colour.omg" as colour
+import "hdr.omg" as hdr
+
+alloc left := 0           # how many samples may still be unpacked: a file can name a part more than once
+proc spend(n) {
+    left -= n
+    if left < 0 { heif.fail("too much to unpack") }
+    return none
+}
+
+proc decode(b, small) {
+    left := 4 * heif.MOST
+    alloc f := heif.File(b)
+    alloc item := f.main
+    if small > 0 { for s in item.small { if (s.w >= small or s.h >= small) and s.kind == "hvc1" { item := s } } }
+    return finished(f, item, item, 0)
+}
+
+# An item with all that is to be done with it. `look` is the one that says what its
+# numbers mean.
+proc finished(f, item, look, deep) {
+    if item.needs != "" { heif.fail(f"\"{item.needs}\" is not known here") }
+    if deep > 4 { heif.fail("a picture that is made of itself") }
+    alloc im := none
+    if item.kind == "iden" and length(item.parts) == 1 {
+        im := finished(f, item.parts[0], item.parts[0], deep + 1)
+    } elif item.kind == "iovl" { im := laid(f, item, deep) } else { im := unpacked(f, item, look) }
+    for a in item.others { if str_find(a.extra, "alpha") >= 0 or str_find(a.extra, "auxid:1") >= 0 { see_through(im, plain(f, a)) } }
+    for s in item.steps {
+        if s[0] == "turn" { im := turned(im, s[1]) }
+        elif s[0] == "mirror" { im := mirrored(im, s[1]) }
+        else { im := cut(im, heif.frame(s[1], im[0], im[1])) }
+    }
+    return im
+}
+
+# Parts that lie on each other.
+proc laid(f, item, deep) {
+    alloc o := f.overlay(item)
+    heif.may_be(o.w, o.h)
+    spend(o.w * o.h)
+    alloc out := bytes_repeat(0, o.w * o.h * 4)
+    for i in 0..4 { out[i] := o.fill[i] }
+    alloc have := 4
+    loop have < length(out) {
+        alloc n := have < length(out) - have ? have : length(out) - have
+        bytes_copy(out, 0, out, have, n)
+        have += n
+    }
+    for i, p in item.parts { lay(out, o.w, o.h, finished(f, p, p, deep + 1), o.at[i][0], o.at[i][1]) }
+    return [o.w, o.h, out]
+}
+# A picture over what lies there already.
+proc lay(to, w, h, im, x, y) {
+    alloc from := im[2]
+    alloc wide := im[0]
+    alloc x0 := x < 0 ? 0 - x : 0
+    alloc x1 := x + wide > w ? w - x : wide
+    for j in 0..im[1] {
+        if y + j < 0 or y + j >= h { continue }
+        for i in x0..x1 {
+            alloc p := (j * wide + i) * 4
+            alloc q := ((y + j) * w + x + i) * 4
+            alloc a := from[p + 3]
+            alloc below := to[q + 3]
+            if a == 255 or below == 0 {
+                for k in 0..4 { to[q + k] := from[p + k] }
+            } elif a > 0 {
+                # Both let through some of what is behind them.
+                alloc sum := a * 255 + below * (255 - a)
+                for k in 0..3 { to[q + k] := (from[p + k] * a * 255 + to[q + k] * below * (255 - a) + (sum >> 1)) // sum }
+                to[q + 3] := (sum + 127) // 255
+            }
+        }
+    }
+    return none
+}
+
+# The tiles of an item: [how wide it is, how high, [[tile, x, y], ...]].
+proc tiles(f, item) {
+    if item.kind == "hvc1" {
+        heif.may_be(item.w, item.h)
+        spend(item.w * item.h)
+        return [item.w, item.h, [[item, 0, 0]]]
+    }
+    if item.kind != "grid" { heif.fail(f"a picture of the kind \"{item.kind}\"") }
+    alloc g := f.grid(item)
+    heif.may_be(g.w, g.h)
+    alloc out := []
+    alloc one := item.parts[0]
+    for i, p in item.parts {
+        if p.kind != "hvc1" or p.w != one.w or p.h != one.h or p.w == 0 or p.h == 0 { heif.fail("a grid of different parts") }
+        alloc x := i % g.cols * one.w
+        alloc y := i // g.cols * one.h
+        if x >= g.w or y >= g.h { continue }
+        spend(one.w * one.h)
+        append(out, [p, x, y])
+    }
+    if one.w * g.cols < g.w or one.h * g.rows < g.h { heif.fail("a grid with holes") }
+    return [g.w, g.h, out]
+}
+
+# Decode the tiles one after another, and call each(picture, its look, x, y) with them.
+# All tiles of a picture mostly have the same parameter sets.
+proc each_tile(f, list, each) {
+    alloc make := h265.Stream
+    alloc s := none
+    alloc config := none
+    try {
+        for [item, x, y] in list {
+            if item.config == none { heif.fail("a picture without its parameters") }
+            if s == none or config != item.config {
+                if s != none { s.close() }
+                s := make()
+                config := item.config
+                s.set_config(config)
+            }
+            alloc pic := s.decode(f.data(item))
+            if pic == false { heif.fail("there is no picture in it") }
+            if pic.look.width != item.w or pic.look.height != item.h { heif.fail("a picture of another size than it should have") }
+            each(pic, pic.look, x, y)
+            s.release(pic)
+        }
+    } finally { if s != none { s.close() } }
+    return none
+}
+
+proc unpacked(f, item, look) {
+    alloc [w, h, list] := tiles(f, item)
+    alloc out := bytes_repeat(255, w * h * 4)
+    alloc pixels := bytes_repeat(0, 0)
+    alloc planes := [bytes_repeat(0, 0), bytes_repeat(0, 0), bytes_repeat(0, 0)]
+    proc each(pic, i, x, y) {
+        alloc wide := int(i.coded_width)
+        alloc high := int(i.coded_height)
+        if length(planes[0]) != wide * high { planes := [bytes_repeat(0, wide * high), bytes_repeat(0, wide * high >> 2), bytes_repeat(0, wide * high >> 2)] }
+        h265.narrow(pic.y, int(i.depth) - 8, planes[0])
+        h265.narrow(pic.u, int(i.depth_c) - 8, planes[1])
+        h265.narrow(pic.v, int(i.depth_c) - 8, planes[2])
+        alloc tw := int(i.width)
+        alloc th := int(i.height)
+        if length(pixels) != tw * th * 4 { pixels := bytes_repeat(0, tw * th * 4) }
+        alloc c := meant(f, look, i)
+        colour.choose(int(c.colours), c.full)
+        colour.show(planes[0], planes[1], planes[2], wide, int(i.crop_left), int(i.crop_top), tw, th, pixels, tw, th)
+        if hdr.other(c) { hdr.usual(pixels, tw * th) }
+        place(pixels, tw, out, w, h, x, y, tw, th)
+        return none
+    }
+    each_tile(f, list, each)
+    return [w, h, out]
+}
+
+# What the numbers of a picture mean: {primaries, curve, colours, full}. The file says it,
+# of the picture or of its tiles, or the picture itself does. If nobody does: files that
+# keep to the rules of MIAF use the whole range, as JPEG files do, others that of films.
+proc meant(f, item, look) {
+    if item.colours == none and item.profile == none and item.kind == "grid" { item := item.parts[0] }
+    alloc c := {primaries: look.primaries, curve: look.curve, colours: look.colours, full: look.full}
+    if not look.said and f.strict { c.full := true }
+    if item.colours != none { c := {**item.colours} }
+    if c.colours == 2 or c.colours == 0 { c.colours := 6 }
+    if item.profile != none {
+        c.primaries := of_profile(f.b, item.profile[0], item.profile[1])
+        c.curve := 13
+    }
+    return c
+}
+
+# Which colours an ICC profile is for, as the standards number them: 12 for P3, 9 for
+# BT.2020, and 1 for all others, which are shown as they are.
+proc of_profile(b, from, to) {
+    alloc many := to - from > 132 ? heif.u32(b, from + 128) : 0
+    alloc red := none
+    for i in 0..(many < 100 ? many : 0) {
+        alloc p := from + 132 + i * 12
+        if p + 12 > to { break }
+        if heif.name_at(b, p) == "rXYZ" {
+            alloc at := from + heif.u32(b, p + 4)
+            if at + 20 <= to { red := [heif.signed(heif.u32(b, at + 8 + k * 4)) / 65536.0 for k in 0..3] }
+        }
+    }
+    if red == none { return 1 }
+    # Where red lies is enough to tell them apart (seen in the light that profiles count with).
+    proc near(x, y) { return abs(red[0] - x) < 0.01 and abs(red[1] - y) < 0.01 }
+    return near(0.5151, 0.2412) ? 12 : (near(0.6734, 0.2790) ? 9 : 1)
+}
+
+# A picture of brightness only, which says how much of another one is to be seen.
+proc plain(f, item) {
+    alloc [w, h, list] := tiles(f, item)
+    alloc out := bytes_repeat(255, w * h)
+    each_tile(f, list, proc(pic, i, x, y) {
+        alloc wide := int(i.coded_width)
+        alloc high := int(i.coded_height)
+        alloc y8 := bytes_repeat(0, wide * high)
+        h265.narrow(pic.y, int(i.depth) - 8, y8)
+        for row in 0..i.height {
+            if y + row >= h { break }
+            alloc n := x + i.width > w ? w - x : i.width
+            if n > 0 { bytes_copy(y8, (i.crop_top + row) * wide + i.crop_left, out, (y + row) * w + x, n) }
+        }
+        return none
+    })
+    return [w, h, out]
+}
+# (It may be smaller than the other one, or a little larger.)
+proc see_through(im, by) {
+    alloc [w, h, out] := im
+    alloc from := by[2]
+    alloc o := 3
+    for y in 0..h {
+        alloc p := y * by[1] // h * by[0]
+        for x in 0..w {
+            out[o] := from[p + x * by[0] // w]
+            o += 4
+        }
+    }
+    return none
+}
+
+# Pixels as a screen takes them (blue, green, red, 0), put into a picture w x h at (x, y).
+# What lies outside is left out.
+alloc row := bytes_repeat(0, 0)
+proc place(from, wide, to, w, h, x, y, tw, th) {
+    alloc n := x + tw > w ? w - x : tw
+    if length(row) < tw * 4 + 8 { row := bytes_repeat(0, tw * 4 + 8) }
+    for j in 0..th {
+        if y + j >= h or n <= 0 { break }
+        bytes_copy(from, j * wide * 4, row, 0, n * 4)
+        swapped(n * 4)
+        bytes_copy(row, 0, to, ((y + j) * w + x) * 4, n * 4)
+    }
+    return none
+}
+proc swapped(size) {
+    alloc p := row
+    alloc o := 0
+    loop o < size {
+        alloc v := p[o] | p[o + 1] << 8 | p[o + 2] << 16 | p[o + 3] << 24 | p[o + 4] << 32 | p[o + 5] << 40 | p[o + 6] << 48 | p[o + 7] << 56
+        v := v >> 16 & 0x000000FF000000FF | (v & 0x000000FF000000FF) << 16 | v & 0x0000FF000000FF00 | ~0x00FFFFFF00FFFFFF
+        p[o] := v & 255
+        p[o + 1] := v >> 8 & 255
+        p[o + 2] := v >> 16 & 255
+        p[o + 3] := v >> 24 & 255
+        p[o + 4] := v >> 32 & 255
+        p[o + 5] := v >> 40 & 255
+        p[o + 6] := v >> 48 & 255
+        p[o + 7] := v >> 56 & 255
+        o += 8
+    }
+    return none
+}
+
+# --- turned, mirrored, cut ------------------------------------------------------------------
+
+# By so many quarters to the right.
+proc turned(im, quarters) {
+    if quarters == 0 { return im }
+    alloc [w, h, from] := im
+    if quarters == 2 { return walked(from, w, h, (w * h - 1) * 4, -4, 0 - w * 4) }
+    if quarters == 1 { return walked(from, h, w, (h - 1) * w * 4, 0 - w * 4, 4) }
+    return walked(from, h, w, (w - 1) * 4, w * 4, -4)
+}
+# across: left becomes right; otherwise what is above goes below.
+proc mirrored(im, across) {
+    alloc [w, h, from] := im
+    return across ? walked(from, w, h, (w - 1) * 4, -4, w * 4) : walked(from, w, h, (h - 1) * w * 4, 4, 0 - w * 4)
+}
+proc cut(im, f) {
+    alloc [x, y, w, h] := f
+    return walked(im[2], w, h, (y * im[0] + x) * 4, 4, im[0] * 4)
+}
+# A picture w x h of pixels that lie elsewhere: where the first is, and how far it is
+# from there to the next one, and to the next row.
+proc walked(from, w, h, at, over, down) {
+    alloc out := bytes_repeat(0, w * h * 4)
+    alloc o := 0
+    for y in 0..h {
+        alloc p := at + y * down
+        for x in 0..w {
+            out[o] := from[p]
+            out[o + 1] := from[p + 1]
+            out[o + 2] := from[p + 2]
+            out[o + 3] := from[p + 3]
+            o += 4
+            p += over
+        }
+    }
+    return [w, h, out]
+}

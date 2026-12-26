@@ -75,6 +75,7 @@ BESIDE=(
     music
     films
     gameboy
+    h265
     space
     tryout
     calculator

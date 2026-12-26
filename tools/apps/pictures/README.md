@@ -34,6 +34,27 @@ bin/omg --build tools/apps/pictures/pictures.omg omg-pictures
 
 Squares behind a picture mean that it can be seen through there.
 
+## Photos of iPhones (HEIC)
+
+iPhones and some other cameras write HEIC files. The pictures in them
+are compressed with H.265, which is covered by patents that are
+licensed ([what is known of them](../../../docs/10-video.md#patents)), so
+neither this program nor OMG OS comes with what unpacks them. It is a
+program of its own, and the viewer uses it when it finds it beside itself
+or in `PATH`:
+
+```sh
+bin/omg --build tools/apps/pictures/heic.omg omg-pictures-heic
+```
+
+Without it the viewer names these photos and says what the camera wrote,
+but does not show them. With it they are turned, cut and laid on each
+other as the file says, and their colours, which are often those of
+Display P3, are made fit for a usual screen. A photo of twelve million
+pixels takes 0.7 seconds. Not shown are photos in 4:2:2, which some
+cameras of Sony write, or in 4:4:4, and more than 50 million
+pixels. Of a series the first one is shown.
+
 ## How it works
 
 A photo of twelve million pixels takes a second or two to unpack. The
@@ -57,7 +78,8 @@ window of 1000 x 640 at any size.
 
 - No AVIF, BMP, TIFF or SVG files, and no more than 40 million pixels.
 - An animated WebP shows its first picture only.
-- Colours are shown as they are in the file: profiles are not looked at.
+- Colours are shown as they are in the file: profiles are not looked at,
+  except in HEIC files.
 - JPEG files are only read. Copies are PNG files, which are larger for
   photos.
 - "Only the picture" fills the window, not the screen. The window can be
