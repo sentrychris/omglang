@@ -614,8 +614,7 @@ of a card that starts the handheld by itself: `omg_bare_hal.h` and
 image. It runs on a real handheld (what was tried and what was not is in the
 README). `card/qemu/` is a model of the handheld for QEMU: it knows only what
 somebody wrote into it, so a change of a driver or of the start is not tested
-before it ran on the real one. `raw-c.omg` translates raw mode to C, so that
-the kernel of OMG OS can get there (`tests/run.sh raw-c`).
+before it ran on the real one.
 
 Docs: `tools/rg35xxsp/README.md`.
 
