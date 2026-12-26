@@ -88,7 +88,14 @@ A click on a link follows it, and the status line at the bottom shows
 where a link leads while the pointer is over it. With the middle button, or
 with Ctrl or Shift held, the link opens in another window. Text fields, password
 fields, text areas, check boxes, radio buttons, drop-down lists and
-buttons work, and a form is sent with GET or POST as it asks.
+buttons work, and a form is sent as it asks: with GET or POST, also with
+files. A field for files opens a panel that shows your folders; click on
+files, or go to them with the arrows, Space and Enter. The page hears the
+names and what is in the files that you choose, and nothing else.
+
+A form is not sent while something in it is wrong: a field is empty that must
+not be, an address has no `@`, a number is too large. A box beside the first
+such field says what, until the next key or click.
 
 When something goes wrong (no such host, a certificate that cannot be
 trusted, a page that never answers) the browser shows a page saying
@@ -246,7 +253,10 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `faces.omg` | 360 | Which interface each element has, which properties stand on it, and those that are an attribute under another name. |
 | `lists.omg` | 140 | Lists of nodes, most of which follow what happens to the page. |
 | `rows.omg` | 250 | Tables for scripts: rows, cells, `insertRow()` and the like. |
-| `checks.omg` | 630 | What is wrong with a field: `required`, `pattern`, `min`, dates, addresses. |
+| `checks.omg` | 650 | What is wrong with a field: `required`, `pattern`, `min`, dates, addresses. |
+| `forms.omg` | 380 | What a form sends: which fields count, their values, and how all of it is written for the server. |
+| `picker.omg` | 300 | The panel in which the user chooses files. |
+| `blobs.omg` | 310 | `Blob`, `File` and `FileReader` for scripts. |
 | `loader.omg` | 360 | Modules: fetching them, and the names a page gives them. |
 | `js/` | 20,300 | The JavaScript engine, thirteen files. See [JavaScript](#javascript). |
 | `util.omg`, `../lib/utf8.omg` | 420 | Helpers for strings and bytes. |
@@ -908,6 +918,17 @@ changing, the wheel, the page or a box scrolling) are sent through the tree the 
 standard says, capture and bubble, and a handler that calls
 `preventDefault()` stops what the browser would have done: the link
 is not followed, the form is not sent, the letter is not typed.
+
+What a click does is decided in `dispatch()` in `dom.omg`, for clicks of
+the user and of scripts alike: the nearest link, button, box or label around
+the place acts, after everybody has heard of the click. A box is ticked
+before that, and unticked again when somebody says no. For links and buttons
+`dom.omg` asks the browser to act (`activate`).
+
+A form that is to be sent goes through `send()` in `browser.omg`: is
+anything wrong (`invalid`), do the scripts agree (`submit`), what does it
+send (`formdata`), and where to. `forms.omg` knows the fields without the
+help of `dom.omg`, since forms work on pages without scripts too.
 
 The browser does one thing at a time. A request a script makes with
 `fetch` or `XMLHttpRequest` is carried out when the script has

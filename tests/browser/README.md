@@ -41,6 +41,8 @@ Where the expected answers come from:
 | `pages/js/lists.html`, `want/js-lists.txt` | lists of nodes: which follow the page, what is found by number and by name, options of a menu | Chromium, as for `dom.html` |
 | `pages/js/tables.html`, `want/js-tables.txt` | `insertRow()`, `deleteCell()`, `table.tHead = ...` and the like, on 300 tables made up at random | Chromium, as for `dom.html` |
 | `pages/js/valid.html`, `want/js-valid.txt` | what is wrong with 700 fields made up at random: `required`, `pattern`, `min`, `step`, dates, and the words for it | Chromium, as for `dom.html`, without its warnings about patterns |
+| `pages/js/forms.html`, `want/js-forms.txt` | what forms hold for scripts: FormData, `submit`, `reset`, labels and boxes that are clicked, File and FileReader | Chromium, as for `dom.html` |
+| `pages/js/sent.html`, `want/js-sent.txt` | what 19 forms send to a server, byte for byte: the test server gives the page back with what it was asked | Chromium with this server as its proxy |
 | `pages/js/menus.html`, `want/js-menus.txt` | which option of a menu is chosen when scripts set, add, remove and copy options, `select.options` as a list that can be written to, what a form sends | Chromium, as for `dom.html` |
 | `pages/js/pieces.html`, `want/js-pieces.txt` | `innerHTML` of tables, templates and menus, which take some elements and drop others; values of sliders with odd limits and steps | Chromium, as for `dom.html`. Left out is what needs the standard's way to read tables |
 | `pages/js/over.html`, `want/js-over.txt` | which element is on top at 4,600 places: `z-index`, boxes that cut off, turned ones, `clip-path`, `pointer-events` | Chromium, as for `dom.html` |
@@ -87,6 +89,7 @@ Where the expected answers come from:
 | `controls.script`, `pages/js/controls.html` | a user who clicks on menus that show several lines and drags sliders, and what the page hears of it | Chromium, with the same clicks |
 | `choosing.script`, `pages/js/choosing.html` | the same user in menus with groups, with several choices, with Ctrl, Shift and the wheel; and a box that stays where it is, in something see-through that also holds glass | Chromium, with the same clicks |
 | `rolling.script`, `pages/js/rolling.html` | the same user with a wheel, keys and the bars of boxes that scroll in boxes that scroll | Chromium, with the same steps; by hand for the bars, which look different on each system |
+| `sending.script`, `pages/js/sending.html` | a user who fills in a form, forgets a field, clicks labels, presses Enter, and chooses files | Chromium, with the same steps; by hand for the files |
 | `trouble.script`, `pages/js/trouble.html` | a user who goes elsewhere, types and closes windows while files come, and pages that want more than they may have | by hand; each step is a mistake that a review has found |
 | `bookmarks.sh`, `bookmarks.script`, `pages/bookmarks.html` | bookmarks, and a file with them as other browsers write it | by hand |
 

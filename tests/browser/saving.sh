@@ -153,6 +153,21 @@ Shift takes all from the line that was chosen last
 a mouse that is let go elsewhere has not clicked
 a list begins with what is chosen in sight
 what stays where it is does so behind glass" "$(br_at_window choosing start)"
+    mkdir -p "$BR_W/user-sending/home/notes" "$BR_W/user-sending/home/Documents"
+    printf '1st!' > "$BR_W/user-sending/home/notes/one.txt"
+    printf '2nd' > "$BR_W/user-sending/home/notes/two.csv"
+    printf '<p>' > "$BR_W/user-sending/home/notes/three.html"
+    assert_eq "a user fills in a form and hears what is wrong with it" "not sent while a field is empty that must not be, and the user is told why
+F29900
+FFFFFF
+... in the field that wants it
+no more letters than may be, and none where nobody may write
+a label ticks its box, and one radio button puts out the other
+Enter presses the button
+a picture says where it was pressed
+everything as it was
+files are chosen from the folders of the user
+... with keys or the mouse, and only the kinds that the page wants" "$(br_at_window sending start)"
     assert_eq "boxes that scroll go with the wheel, keys and their bars, as the page hears" "the box inside first, then the one around it, then the page
 a box that keeps it to itself
 a page may keep the wheel for itself

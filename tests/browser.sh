@@ -474,6 +474,8 @@ if [ "$(br fonts)" = "found" ]; then
         "$(tr -d '\r' < tests/browser/want/js-tables.txt)" "$(br_page tests/browser/pages/js/tables.html)"
     assert_eq "what is wrong with 700 fields of forms, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-valid.txt)" "$(br_page tests/browser/pages/js/valid.html)"
+    assert_eq "what forms hold, their buttons, labels and files, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-forms.txt)" "$(br_page tests/browser/pages/js/forms.html)"
     assert_eq "which scripts run, and when, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-turns.txt)" "$(br_page tests/browser/pages/js/turns.html)"
     # the test server hands the page out, so that its scripts may ask
@@ -484,6 +486,8 @@ if [ "$(br fonts)" = "found" ]; then
     assert_eq "what the scripts of one site get from another, and what the servers hear, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-sites.txt)" \
         "$(br_page --proxy 127.0.0.1:$BR_PORT http://www.example.com/page/sites.html)"
+    assert_eq "what forms send, byte for byte, as in Chromium" "$(tr -d '\r' < tests/browser/want/js-sent.txt)" \
+        "$(br_page --proxy 127.0.0.1:$BR_PORT http://www.example.com/send/sent.html)"
     assert_eq "going back and loading again: who asked stays the same" \
         "$(tr -d '\r' < tests/browser/want/js-back.txt)" \
         "$(br_page --proxy 127.0.0.1:$BR_PORT "http://www.example.com/say/1?h=Content-Type:%20text/html&b=%3Cscript%20src%3D%22/page/back.js%22%3E%3C/script%3E")"
