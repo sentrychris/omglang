@@ -100,11 +100,16 @@ read by the built one and back).
   books of `h264.omg` has to do so in all of them alike, also for pictures that they do
   not decode), `aac.omg` (AAC-LC), `play.omg` (a simple player in one file),
   `mp4info.omg` and `aacinfo.omg` (checksums per picture or per block of sound).
+- H.265 is apart from these: `h265.omg` (Main and Main 10, five files `h265*.omg`),
+  `heic.omg` with `tools/draw/heif.omg` (HEIC photos). Nothing that OMG or OMG OS comes
+  with may import them ([why](../10-video.md#patents)): the film player and the picture
+  viewer start `omg-films-hevc` and `omg-pictures-heic` if somebody built these. Suite
+  of its own: `h265`.
 - Uses byte lists heavily; `bytes_copy` for motion compensation. The loops over
   samples take eight at a time, and they are fast only if the compiler joins the
   eight loads and stores: it does if it is certain that the list is a byte list and
   the place an Int, all of it on one line, no offset negative. What comes out of a
-  dict is never certain, so planes and tables are lists of the module that begin as
+  dict is never certain, nor what `for i, x in lists` gives, so planes and tables are lists of the module that begin as
   `bytes_repeat(0, 0)`, or parameters.
 - Checking a change: decoding is exact, so `mp4info.omg --frames`
   must match ffmpeg's frame CRCs. Fixtures and their checksums are in

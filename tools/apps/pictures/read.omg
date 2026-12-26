@@ -26,11 +26,13 @@
 import "std/str" as str
 import "../../draw/image.omg" as image
 import "../../draw/png.omg" as png
+import "../../draw/heif.omg" as heif
 import "../../lang/errors.omg" as errors
 import "../../lang/say.omg" as say
+import "../../lib/own.omg" as own
 import "look.omg" as look
 
-alloc KINDS := [".png", ".jpg", ".jpeg", ".gif", ".webp"]
+alloc KINDS := [".png", ".jpg", ".jpeg", ".gif", ".webp", ".heic", ".heif"]
 alloc HEAD := 300000                   # bytes at the beginning that about_file() looks at
 
 proc _bytes(path, most) {
@@ -40,6 +42,26 @@ proc _bytes(path, most) {
     } finally {
         file_close(h)
     }
+}
+
+# --- photos that another program unpacks ---
+#
+# HEIC files are written in H.265, which OMG does not come with (docs/10-video.md,
+# "Patents"). heic.omg is the program for them. It says learn(), and then does what this
+# one does when it is its own helper.
+
+alloc ANOTHER := "omg-pictures-heic"
+alloc _known := []                     # what unpacks them: unpack(bytes, small)
+proc learn(unpack) {
+    append(_known, unpack)
+    return none
+}
+
+# The pixels of a file, or false. small: a copy that is at least so large will do.
+proc _unpacked(b, about, small) {
+    if about.kind != "HEIC" { return image.decode(b) }
+    if length(_known) == 0 { return false }
+    try { return _known[0](b, small) } except e { return false }
 }
 
 # --- what a file says --------------------------------------------------------------------
@@ -216,6 +238,22 @@ proc _webp(b, about) {
     return none
 }
 
+# A HEIC file says itself how its picture is to be turned, and the program for them does it.
+proc _heic(path, b, about) {
+    alloc f := heif.File(b)
+    about.w := f.w
+    about.h := f.h
+    alloc at := f.camera()
+    if at == none { return none }
+    if at[1] > length(b) or at[1] == length(b) and length(b) < about.size { b := _bytes(path, 0) }
+    at := heif.File(b).camera()
+    if at != none { _exif(b, at[0], at[1], about) }
+    about.turns := 0
+    about.mirrored := false
+    about.inner := none
+    return none
+}
+
 # What can be said about a file without unpacking its picture: {kind, w,
 # h, turns, mirrored, notes, inner, size, changed}. kind is "" when it is
 # none of those that can be read; w and h are 0 while they are not known,
@@ -242,6 +280,9 @@ proc about_file(path) {
         # is there something behind the picture, and too far away to see?
         if n < about.size and _long(b, 12, false) == 0x56503858 and (b[20] & 8) != 0 { b := _bytes(path, 0) }
         _webp(b, about)
+    } elif heif.is_one(b) {
+        about.kind := "HEIC"
+        try { _heic(path, b, about) } except e { }      # a damaged one: what is known is known
     }
     return about
 }
@@ -249,8 +290,10 @@ proc about_file(path) {
 # Why a picture could not be unpacked.
 proc _why(about) {
     if about.kind == "" { return say.of("It is not a PNG, JPEG, GIF or WebP picture.") }
-    if about.w * about.h > image.MAX_PIXELS {
-        return say.fill("It has {1} × {2} pixels, and no more than {3} million can be shown.", [about.w, about.h, image.MAX_PIXELS // 1000000])
+    if about.kind == "HEIC" and length(_known) == 0 { return say.fill("HEIC photos can be shown when there is a program called {1}.", [ANOTHER]) }
+    alloc most := about.kind == "HEIC" ? heif.MOST : image.MAX_PIXELS
+    if about.w * about.h > most {
+        return say.fill("It has {1} × {2} pixels, and no more than {3} million can be shown.", [about.w, about.h, most // 1000000])
     }
     return say.fill("The file is damaged, or a kind of {1} that is not known here.", [about.kind])
 }
@@ -265,7 +308,7 @@ proc whole(path, small) {
         alloc about := about_file(path)
         alloc b := _bytes(path, 0)
         alloc im := small > 0 ? _inner(b, about, small) : false
-        if im == false { im := image.decode(b) }
+        if im == false { im := _unpacked(b, about, small) }
         if im == false { return [none, _why(about)] }
         if small > 0 {
             im := fitted(im, small)
@@ -306,8 +349,9 @@ proc fitted(im, size) {
 # replaced when the new one is whole.
 proc save(from, to, turns, mirrored) {
     try {
-        alloc im := image.decode(_bytes(from, 0))
-        if im == false { return _why(about_file(from)) }
+        alloc about := about_file(from)
+        alloc im := _unpacked(_bytes(from, 0), about, 0)
+        if im == false { return _why(about) }
         alloc pic := {w: im[0], h: im[1], clear: true, levels: [im]}
         return save_png(look.View(pic, turns, mirrored).whole(), to)
     } except e {
@@ -353,6 +397,14 @@ proc serve(args) {
     return true
 }
 
+# Who unpacks this file: `helper`, or the program for HEIC files if there is one.
+proc _helper_for(path, helper) {
+    if length(_known) > 0 { return helper }
+    try { if not heif.is_one(_bytes(path, 4096)) { return helper } } except e { return helper }
+    alloc p := own.beside(ANOTHER)
+    return p == "" ? helper : [p]
+}
+
 # One picture on its way. `pic` is what look.picture() gives, or none
 # with `error` saying why, once `done` is true.
 #
@@ -363,7 +415,7 @@ class Job {
     proc init(helper, path, small) {
         self.path := path
         self.small := small
-        self.begin(helper, ["--read", path, f"{small}"])
+        self.begin(_helper_for(path, helper), ["--read", path, f"{small}"])
     }
     # What it does without a helper: [the picture or none, why not].
     proc work() { return whole(self.path, self.small) }
@@ -491,7 +543,7 @@ class Saving extends Job {
         self.to := to
         self.turns := turns
         self.mirrored := mirrored
-        self.begin(helper, ["--save", from, to, f"{turns}", mirrored ? "1" : "0"])
+        self.begin(_helper_for(from, helper), ["--save", from, to, f"{turns}", mirrored ? "1" : "0"])
     }
     proc work() { return [none, save(self.path, self.to, self.turns, self.mirrored)] }
 }

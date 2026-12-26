@@ -33,6 +33,7 @@ five that give it sound, then the video tools built on them.
 - [Decoding VP8](#decoding-vp8)
 - [Decoding VP9](#decoding-vp9)
 - [Decoding AV1](#decoding-av1)
+- [Decoding H.265](#decoding-h265)
 - [Colours](#colours)
 - [Decoding AAC](#decoding-aac)
 - [How fast it is](#how-fast-it-is)
@@ -734,6 +735,90 @@ Films for screens with more light (HDR: the curves PQ and HLG, the colours of BT
 and dull; [hdr.omg](#light-and-more-colours) works out their light and colours for a usual screen.
 Of a film with several layers it shows the best one.
 
+## Decoding H.265
+
+`tools/video/h265.omg` decodes H.265, which is also called HEVC: iPhones and many other
+phones and cameras write it, and films with [HDR](#light-and-more-colours) are mostly in it.
+**Nothing else in OMG or OMG OS needs this decoder or comes with it built**, because
+owners of [patents](#patents) sell licences for such programs. OMG Films starts a program
+called `omg-films-hevc` for these films if there is one beside it or in `PATH`, and
+otherwise says that it cannot show the pictures. To have it:
+
+```sh
+bin/omg --build tools/apps/films/hevc.omg omg-films-hevc
+```
+
+The decoder is used as those before, but its pictures have two bytes for each sample:
+
+```omg
+import "h265.omg" as h265
+
+alloc s := h265.Stream()
+s.set_config(track.config)          # the box hvcC of an MP4 file, the same in Matroska
+alloc pic := s.decode(packet)       # {y, u, v, ys, cs, look}, or false
+h265.narrow(pic.y, pic.look.depth - 8, bright)    # as bytes, into a list that is there
+s.release(pic)
+emit s.droppable(packet)
+```
+
+| File | What it does |
+| ---- | ------------ |
+| `h265.omg` | reads what is written: parameter sets, heads, the arithmetic coder, how blocks are divided and how they move |
+| `h265guess.omg` | guesses blocks, from what is around them or from other pictures |
+| `h265turn.omg` | turns numbers into differences: cosines of 4 to 32 samples, and sines of 4 |
+| `h265smooth.omg` | smooths the edges between blocks, and adds what a square says to some of its samples |
+| `h265tables.omg` | the numbers that the standard gives |
+
+It is what H.264 became ten years later, and has in common with VP9 what both took from
+it. What is different from H.264:
+
+- **Squares of 16 to 64 samples** in place of macroblocks, divided in four again and again,
+  and each part once more for its transform.
+- **35 ways to guess a block from what is around it**, 33 of them along a slope.
+- **Movement is often only pointed at**: a block says "as that one beside me" with a small
+  number, and gets the vectors and pictures of it.
+- **A second step after the smoothing** adds small offsets, chosen for each square, to samples
+  of some brightness, or to those that are higher or lower than their neighbours.
+- **Pictures can be decoded in parts**, as tiles or with a new beginning for each row. It
+  is read here, but nothing is done at the same time yet.
+
+It reads the profiles Main, Main 10 and Main Still Picture, and also 12 bits a sample and
+pictures in black and white. The others are refused with an error: 4:2:2 and 4:4:4, more
+bits, films of a screen, and layers for several views, of which it decodes the first.
+
+A damaged packet raises an error, and the film can go on with the next one. What could not
+be read of its picture shows what a picture before has there, because those that come
+next are guessed from it.
+
+As in VP9, four samples are worked out at once wherever they fit, and in the plain way of
+the standard where they do not. The standard is ITU-T H.265, which anybody can read.
+
+### Photos: HEIC
+
+iPhones and many other phones save photos as HEIC files: one picture of H.265, or a grid of
+them, in the boxes of an MP4 file. `tools/draw/heif.omg` reads the boxes, and
+`tools/video/heic.omg` makes the picture:
+
+```omg
+import "heic.omg" as heic
+import "../draw/heif.omg" as heif
+
+alloc im := heic.decode(bytes, 0)        # [width, height, red, green, blue, alpha, red...]
+alloc small := heic.decode(bytes, 96)    # a small copy that is in the file will do, if it has 96 pixels
+alloc f := heif.File(bytes)
+emit f.w, f.h, f.camera()                # without unpacking anything
+```
+
+It puts grids and overlays together, does the turning, mirroring and cutting that the file
+asks for, reads alpha, and shows wide colours and HDR as a usual screen can. Of the
+photos of phones that it was tried with, all came out as from libheif, which is what Linux
+programs use, but for one or two of 255 steps. OMG Pictures shows such files with a program
+of its own, for the same reason as above:
+
+```sh
+bin/omg --build tools/apps/pictures/heic.omg omg-pictures-heic
+```
+
 ## Colours
 
 A decoded picture is brightness in one plane and colour in two planes of a quarter
@@ -892,6 +977,16 @@ AV1 takes twice as long. Two seconds of the same two sources from `ffmpeg -c:v l
 So 1280x720 is the limit at 24 to 30 pictures a second, and only if the film is not hard. Larger
 ones fall behind, and the player goes on at the next picture that needs no others.
 
+H.265, the same two sources with `-c:v libx265 -crf 25`, 60 pictures each (the best of five
+runs on one processor, in ms a picture; ffmpeg the best of three):
+
+| Video | Decoding, hard | Decoding, easy | ffmpeg decoding, hard and easy |
+| ----- | -------------- | -------------- | ------------------------------ |
+| 640x360 | 5.1 | 3.2 | 0.7, 0.5 |
+| 1280x720 | 21 | 15 | 4.2, 3.2 |
+| 1280x720, 10 bits | 24 | 16 | 5.7, 4.5 |
+| 1920x1080 | 53 | 39 | 12, 9.4 |
+
 Sound costs little next to that. A second of stereo at 48000 Hz
 decodes in 22 to 26 ms, so playing it takes a fortieth of one core.
 
@@ -989,6 +1084,7 @@ before you sell or give away a product with these decoders.
 | Format | What is said about it |
 | ------ | --------------------- |
 | H.264 | [Via LA](https://www.via-la.com/licensing-programs/avc-h-264/) sells licences for programs too. For each company the first 100,000 decoders and encoders a year cost nothing, the next ones 0.20 dollars each. A [list that volunteers keep](https://meta.wikimedia.org/wiki/Have_the_patents_for_H.264_MPEG-4_AVC_expired_yet%3F) says that the last patents have ended everywhere but in Brazil, Malaysia and the United States, there in 2030 and 2031 |
+| H.265 | Several groups of owners sell licences. One of them, [Access Advance](https://accessadvance.com/licensing-programs/hevc-advance/), [writes](https://www.businesswire.com/news/home/20260121430948/en) of more than 29,000 patents. By [its overview](https://accessadvance.com/wp-content/uploads/2025/07/HEVC-Advance-Program-Overview-July-2026.pdf) of July 2026 it licenses decoders in "devices, software or through Cloud Based Services", and a program that is sold costs up to 1.33 dollars each. We found nothing there about programs that are given away. So neither OMG nor OMG OS comes with this decoder built |
 | VP8, VP9 | Google, which made them, [gives its own patents away](https://www.webmproject.org/license/additional/) for the programs that Google distributes. OMG's decoders are other programs. [Sisvel](https://sisvel.com/licensing-programmes/audio-and-video-coding-decoding/video-coding-platform) sells licences for patents of 18 other owners that it says VP9 needs |
 | AV1 | The [companies that made it](https://aomedia.org/license/patent-license/) give their patents free of charge to everybody who gives his own in return, does not sue over AV1, and puts the text of that licence beside the program. It is not beside OMG's decoder: that is for the owner of OMG to decide. Sisvel sells [licences for AV1](https://sisvel.com/licensing-programmes/audio-and-video-coding-decoding/video-coding-platform-av1) too, for patents of others, for products that are sold to people |
 | AAC | Via LA sells licences for it too. By [Wikipedia](https://en.wikipedia.org/wiki/Advanced_Audio_Coding#Licensing_and_patents) those who make decoders need one, and the last patent on its list for the plain format ends in 2028. Others say that the patents for AAC-LC, the only kind that is decoded here, have [ended in the United States](https://en.wikipedia.org/wiki/Fraunhofer_FDK_AAC) |
@@ -1010,7 +1106,7 @@ of its graphics drivers in 2022. Each decoder here is a few files of its own, an
 - **Speed for large pictures.** See [above](#how-fast-it-is): beyond
   1280x720 `play` shows only a part of the pictures, and gives up the sound when
   they fall too far behind it. OMG Films gets to 1920x1080.
-- **Other codecs** (H.265). `film.open` reads the file and
+- **Other codecs.** `film.open` reads the file and
   names the codec; nothing decodes it.
 - **Other sound.** DTS tracks are named and not played, and `play` knows
   only AAC. Of AAC, the Main, SSR and LTP profiles are refused by name. HE-AAC,

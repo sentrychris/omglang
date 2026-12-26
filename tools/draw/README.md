@@ -21,6 +21,7 @@ of the OMG desktop. It needs nothing but OMG: no C, no system library.
 | [`symbols.omg`](symbols.omg) | Pointers and the marks of a window's buttons, sharp at every scale |
 | [`image.omg`](image.omg) | Reads PNG, JPEG, GIF and WebP files, animated GIFs too (`Film`), turns photographs as the camera was held (`upright`), and scales pictures |
 | [`jpeg.omg`](jpeg.omg), [`webp.omg`](webp.omg), [`vp8.omg`](vp8.omg) | What it reads JPEG and WebP files with. `jpeg.eighth` gives a large picture at an eighth of its size, without needing the memory for all of it; `vp8.omg` is also half of the [decoder for films](../../docs/10-video.md#decoding-vp8) in VP8 |
+| [`heif.omg`](heif.omg) | The boxes of HEIC files, the photos of many phones: what is in them and where. [`tools/video/heic.omg`](../../docs/10-video.md#photos-heic) unpacks the pictures, and OMG does not come with it built |
 | [`png.omg`](png.omg) | Packs a picture into a small PNG file |
 | [`fonts/`](fonts/README.md) | The fonts that come with OMG |
 

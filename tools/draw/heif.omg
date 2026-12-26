@@ -1,0 +1,367 @@
+;;;omg
+
+# tools/draw/heif.omg
+#
+# What lies in a HEIF file (.heic, .heif), the pictures of iPhones and some other
+# cameras: after ISO/IEC 23008-12. This reads what is around the pictures, not the
+# pictures: those are mostly written in H.265, and tools/video/heic.omg unpacks them.
+#
+#     import "heif.omg" as heif
+#
+#     if heif.is_one(b) {
+#         alloc f := heif.File(b)          # the first 100,000 bytes are enough for this much
+#         emit [f.w, f.h]                  # as it is to be seen, turned
+#     }
+#
+# A file is a tree of boxes, like an MP4 file. One of them, "meta", lists items:
+# pictures, parts of pictures, what the camera wrote. An item has a number, a kind,
+# places in the file, and properties such as a size or how it is to be turned. The
+# picture to show is mostly a "grid": a wide one that is put together from tiles of
+# 512 x 512.
+#
+# Nothing in a file is believed. What does not make sense raises an error that begins
+# with "heif: ", or an IndexError where the file ends too early.
+
+alloc MOST := 50_000_000               # pixels
+alloc MOST_ITEMS := 4096
+
+proc fail(what) { raise(f"heif: {what}") }
+
+proc u16(b, p) { return b[p] << 8 | b[p + 1] }
+proc u32(b, p) { return b[p] << 24 | b[p + 1] << 16 | b[p + 2] << 8 | b[p + 3] }
+proc whole(b, p, size) {
+    alloc v := 0
+    for i in 0..size { v := v << 8 | b[p + i] }
+    if v < 0 or v > 1 << 48 { fail("damaged places") }
+    return v
+}
+# Nobody has a picture that is larger.
+proc may_be(w, h) {
+    if w < 1 or h < 1 or w > MOST or h > MOST or w * h > MOST { fail(f"a picture of {w} x {h}") }
+    return none
+}
+proc signed(v) { return v >= 0x80000000 ? v - 0x100000000 : v }
+proc name_at(b, p) {
+    alloc out := ""
+    for i in 0..4 { out += b[p + i] >= 32 and b[p + i] < 127 ? chr(b[p + i]) : "?" }
+    return out
+}
+
+# The names of the rules that a file keeps to, from its first box; the first one again, if it
+# is in the list of the others. b can be only the beginning of the file.
+proc _rules(b) {
+    if length(b) < 16 or name_at(b, 4) != "ftyp" { return [] }
+    alloc first := []
+    try { first := boxes(b, 0, length(b))[0] } except e { return [] }       # damaged
+    # the second one is a number: which edition of the rules
+    return [name_at(b, first[1] + i * 4) for i in 0..(first[2] - first[1]) // 4 if i != 1]
+}
+
+# Is this the beginning of such a file, with pictures in H.265?
+proc is_one(b) {
+    alloc one := false
+    for name in _rules(b) {
+        if name == "avif" or name == "avis" { return false }
+        if name in ["heic", "heix", "heim", "heis", "mif1"] { one := true }
+    }
+    return one
+}
+
+# Does it name this among the rules that it keeps to?
+proc says(b, rule) { return rule in _rules(b)[1:] }
+
+# The boxes between two places: [name, from, to].
+proc boxes(b, p, end) {
+    alloc out := []
+    loop p + 8 <= end {
+        alloc size := u32(b, p)
+        alloc from := p + 8
+        if size == 1 {
+            size := whole(b, p + 8, 8)
+            from := p + 16
+        } elif size == 0 { size := end - p }
+        if size < from - p or size > end - p {
+            # The last one may go on behind what was read of the file.
+            append(out, [name_at(b, p + 4), from, end])
+            break
+        }
+        append(out, [name_at(b, p + 4), from, p + size])
+        p += size
+    }
+    return out
+}
+
+class Item {
+    proc init(id) {
+        self.id := id
+        self.kind := ""
+        self.inside := false   # its bytes lie in the box "idat", not somewhere in the file
+        self.places := []      # [from, how many bytes]; -1: as many as there are
+        self.w := 0            # as it is written, not yet turned
+        self.h := 0
+        self.config := none    # what H.265 has to know, the box hvcC
+        self.steps := []       # what to do with it then: ["cut", x, y, w, h], ["turn", quarters to the right], ["mirror", across]
+        self.colours := none   # {primaries, curve, colours, full}
+        self.profile := none   # or [from, to] of an ICC profile
+        self.extra := ""       # what sort of an auxiliary picture it is
+        self.parts := []       # the items that it is made of
+        self.small := []       # smaller copies of it
+        self.others := []      # auxiliary pictures
+        self.about := []       # what the camera wrote
+        self.needs := ""       # a property that has to be understood and is not
+    }
+}
+
+class File {
+    proc init(b) {
+        self.b := b
+        self.items := {}
+        self.strict := says(b, "miaf")
+        self.idat := 0
+        alloc main := 0 - 1
+        alloc found := false
+        for x in boxes(b, 0, length(b)) {
+            if x[0] != "meta" { continue }
+            found := true
+            alloc all := boxes(b, x[1] + 4, x[2])
+            for y in all { if y[0] == "iinf" { self.read_list(y[1], y[2]) } }
+            for y in all {
+                if y[0] == "pitm" { main := b[y[1]] == 0 ? u16(b, y[1] + 4) : u32(b, y[1] + 4) }
+                elif y[0] == "iloc" { self.read_places(y[1], y[2]) }
+                elif y[0] == "iref" { self.read_ties(y[1], y[2]) }
+                elif y[0] == "iprp" { self.read_properties(y[1], y[2]) }
+                elif y[0] == "idat" { self.idat := y[1] }
+            }
+            break
+        }
+        if not found { fail("there is no list of pictures") }
+        self.main := self.item(main)
+        if self.main == none { fail("there is no picture") }
+        alloc size := self.size_of(self.main)
+        self.w := size[0]
+        self.h := size[1]
+    }
+    proc item(id) { return has_key(self.items, f"{id}") ? self.items[f"{id}"] : none }
+
+    proc read_list(p, end) {
+        alloc b := self.b
+        alloc from := p + (b[p] == 0 ? 6 : 8)
+        for x in boxes(b, from, end) {
+            alloc version := b[x[1]]
+            if x[0] != "infe" or version < 2 { continue }
+            alloc id := version == 2 ? u16(b, x[1] + 4) : u32(b, x[1] + 4)
+            alloc item := Item(id)
+            item.kind := name_at(b, x[1] + (version == 2 ? 8 : 10))
+            self.items[f"{id}"] := item
+            if length(self.items) > MOST_ITEMS { fail("too many pictures") }
+        }
+        return none
+    }
+
+    proc read_places(p, end) {
+        alloc b := self.b
+        alloc version := b[p]
+        alloc size_at := b[p + 4] >> 4
+        alloc size_long := b[p + 4] & 15
+        alloc size_base := b[p + 5] >> 4
+        alloc size_no := version > 0 ? b[p + 5] & 15 : 0
+        for n in [size_at, size_long, size_base, size_no] { if n != 0 and n != 4 and n != 8 { fail("damaged places") } }
+        p += 6
+        alloc many := version < 2 ? u16(b, p) : u32(b, p)
+        p += version < 2 ? 2 : 4
+        for i in 0..many {
+            if p >= end { break }
+            alloc item := self.item(version < 2 ? u16(b, p) : u32(b, p))
+            p += version < 2 ? 2 : 4
+            alloc how := 0
+            if version > 0 {
+                how := b[p + 1] & 15
+                p += 2
+            }
+            p += 2                         # in which file; there is only this one
+            alloc base := whole(b, p, size_base)
+            p += size_base
+            alloc n := u16(b, p)
+            p += 2
+            for k in 0..n {
+                p += size_no
+                alloc at := base + whole(b, p, size_at)
+                p += size_at
+                alloc long := size_long == 0 ? -1 : whole(b, p, size_long)
+                p += size_long
+                if item != none and how < 2 { append(item.places, [at, long]) }
+            }
+            if item != none { item.inside := how == 1 }
+        }
+        return none
+    }
+
+    # Which items belong together.
+    proc read_ties(p, end) {
+        alloc b := self.b
+        alloc size := b[p] == 0 ? 2 : 4
+        for x in boxes(b, p + 4, end) {
+            alloc id := whole(b, x[1], size)
+            alloc item := self.item(id)
+            alloc n := u16(b, x[1] + size)
+            for i in 0..n {
+                alloc to := self.item(whole(b, x[1] + size + 2 + i * size, size))
+                if item == none or to == none { continue }
+                if x[0] == "dimg" { append(item.parts, to) }
+                elif x[0] == "thmb" { append(to.small, item) }
+                elif x[0] == "auxl" { append(to.others, item) }
+                elif x[0] == "cdsc" { append(to.about, item) }
+            }
+        }
+        return none
+    }
+
+    proc read_properties(p, end) {
+        alloc b := self.b
+        alloc all := []
+        for x in boxes(b, p, end) {
+            if x[0] == "ipco" { all := boxes(b, x[1], x[2]) }
+            if x[0] != "ipma" { continue }
+            alloc version := b[x[1]]
+            alloc wide := b[x[1] + 3] & 1
+            alloc many := u32(b, x[1] + 4)
+            alloc q := x[1] + 8
+            for i in 0..many {
+                if q >= x[2] { break }
+                alloc item := self.item(version < 1 ? u16(b, q) : u32(b, q))
+                q += version < 1 ? 2 : 4
+                alloc n := b[q]
+                q += 1
+                for k in 0..n {
+                    alloc v := wide == 1 ? u16(b, q) : (b[q] & 128) << 8 | b[q] & 127
+                    q += 1 + wide
+                    alloc no := (v & 0x7FFF) - 1
+                    if item != none and no >= 0 and no < length(all) { self.property(item, all[no], v >= 0x8000) }
+                }
+            }
+        }
+        return none
+    }
+    proc property(item, x, needed) {
+        alloc b := self.b
+        alloc [name, p, end] := x
+        if name == "ispe" {
+            item.w := u32(b, p + 4)
+            item.h := u32(b, p + 8)
+            if item.w > MOST or item.h > MOST { item.w := 0 }
+        } elif name == "hvcC" {
+            item.config := b[p:end]
+        } elif name == "irot" {
+            append(item.steps, ["turn", 4 - (b[p] & 3) & 3])
+        } elif name == "imir" {
+            append(item.steps, ["mirror", b[p] & 1 == 1])
+        } elif name == "clap" {
+            # How wide and high, and how far its middle is from the middle: four fractions
+            alloc f := [signed(u32(b, p + i * 4)) for i in 0..8]
+            for i in 0..4 { if f[i * 2 + 1] <= 0 { fail("a damaged frame") } }
+            append(item.steps, ["frame", f])
+        } elif name == "colr" {
+            alloc kind := name_at(b, p)
+            if kind == "nclx" {
+                item.colours := {primaries: u16(b, p + 4), curve: u16(b, p + 6), colours: u16(b, p + 8), full: b[p + 10] >= 128}
+            } elif kind == "prof" or kind == "rICC" { item.profile := [p + 4, end] }
+        } elif name == "auxC" {
+            alloc q := p + 4
+            loop q < end and b[q] != 0 {
+                item.extra += chr(b[q])
+                q += 1
+            }
+        } elif needed and name != "pixi" and name != "pasp" and name != "lsel" and name != "rloc" { item.needs := name }
+        return none
+    }
+
+    # How large it is when all is done that is to be done with it.
+    proc size_of(item) {
+        alloc w := item.w
+        alloc h := item.h
+        for s in item.steps {
+            if s[0] == "turn" and s[1] & 1 == 1 { [w, h] := [h, w] }
+            if s[0] == "frame" {
+                alloc f := frame(s[1], w, h)
+                w := f[2]
+                h := f[3]
+            }
+        }
+        return [w, h]
+    }
+
+    # The bytes of an item, or where they are if they lie in one piece: [from, to].
+    proc where(item) {
+        if length(item.places) != 1 { return none }
+        alloc [at, long] := item.places[0]
+        at += item.inside ? self.idat : 0
+        return [at, long < 0 ? length(self.b) : at + long]
+    }
+    proc data(item) {
+        alloc out := []
+        alloc n := 0
+        for [at, long] in item.places {
+            at += item.inside ? self.idat : 0
+            alloc to := long < 0 ? length(self.b) : at + long
+            if to > length(self.b) or to < at { fail("the file is not whole") }
+            append(out, self.b[at:to])
+            n += to - at
+            if n > length(self.b) { fail("damaged places") }
+        }
+        if length(out) == 1 { return out[0] }
+        alloc all := bytes_repeat(0, n)
+        n := 0
+        for x in out {
+            bytes_copy(x, 0, all, n, length(x))
+            n += length(x)
+        }
+        return all
+    }
+
+    # What a grid is: {rows, cols, w, h}.
+    proc grid(item) {
+        alloc b := self.data(item)
+        alloc size := b[1] & 1 == 1 ? 4 : 2
+        alloc g := {rows: b[2] + 1, cols: b[3] + 1, w: whole(b, 4, size), h: whole(b, 4 + size, size)}
+        if length(item.parts) != g.rows * g.cols { fail("a grid with too few parts") }
+        return g
+    }
+
+    # What an overlay is, parts that lie on each other: {w, h, fill, at}. fill is the
+    # colour below them (red, green, blue, and how much of it is to be seen), at has
+    # [x, y] for each part.
+    proc overlay(item) {
+        alloc b := self.data(item)
+        alloc size := b[1] & 1 == 1 ? 4 : 2
+        proc place(p) {
+            alloc v := whole(b, p, size)
+            return v >= 1 << size * 8 - 1 ? v - (1 << size * 8) : v
+        }
+        alloc p := 10 + 2 * size
+        alloc at := [[place(p + i * 2 * size), place(p + i * 2 * size + size)] for i in 0..length(item.parts)]
+        return {w: whole(b, 10, size), h: whole(b, 10 + size, size), fill: [b[2 + i * 2] for i in 0..4], at: at}
+    }
+
+    # Where the block of the camera begins and ends, or none. It is a TIFF file, as in
+    # a JPEG file.
+    proc camera() {
+        for item in self.main.about {
+            if item.kind != "Exif" { continue }
+            alloc at := self.where(item)
+            if at == none or at[0] + 4 > length(self.b) { continue }
+            return [at[0] + 4 + u32(self.b, at[0]), at[1] < length(self.b) ? at[1] : length(self.b)]
+        }
+        return none
+    }
+}
+
+# A frame as [x, y, w, h] in a picture of w x h.
+proc frame(f, w, h) {
+    alloc nw := f[0] // f[1]
+    alloc nh := f[2] // f[3]
+    # (w - nw) / 2 + how far it is from the middle
+    alloc x := ((w - nw) * f[5] + 2 * f[4]) // (2 * f[5])
+    alloc y := ((h - nh) * f[7] + 2 * f[6]) // (2 * f[7])
+    if nw < 1 or nh < 1 or x < 0 or y < 0 or x + nw > w or y + nh > h { fail("a damaged frame") }
+    return [x, y, nw, nh]
+}

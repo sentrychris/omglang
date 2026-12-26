@@ -9,7 +9,7 @@ State of 26 December 2026. The guides say how things work: [films](../10-video.m
 
 | Part | Where | Suite |
 | ---- | ----- | ----- |
-| Films: H.264, VP8, VP9 (8 bits), AV1; MP4, MOV, MKV, WebM; subtitles | `tools/video/`, `tools/apps/films/` | `video`, `films` |
+| Films: H.264, VP8, VP9 (8 bits), AV1, and H.265 if somebody builds it; MP4, MOV, MKV, WebM; subtitles | `tools/video/`, `tools/apps/films/` | `video`, `films`, `h265` |
 | Sound of films and songs: AAC-LC, AC-3, E-AC-3, MP3, Opus, Vorbis, FLAC, Apple Lossless, WAV, AIFF | `tools/audio/`, `tools/video/aac.omg` | `audio` |
 | Music player | `tools/apps/music/` | `music` |
 | Sound server | `tools/desktop/sound/` | `sound` |
@@ -28,19 +28,24 @@ passed on Linux x86-64, and `os-system` plays a song and a film in OMG OS in QEM
 - **Sound over USB**, several sound cards and volumes that are remembered: with the kernel's
   pull requests.
 - **`@font-face` in the browser**: with the browser's.
-- **H.265 (films) and HEIC (photos of newer phones).** Written, tested, and held back on
-  purpose: patents on H.265 are licensed actively, so whether it comes with OMG OS, and how, is
-  the owner's decision, which was open when this was written. The choices were: a program of its
-  own that is left out unless somebody builds it (recommended, and how it is made), like
-  H.264, or not at all. Nothing on main imports it or needs it. The code is not in this
-  repository; the owner has it as a git bundle, `film/h265.bundle` among the files of the project
-  that wrote it. It is based on this work, and its commits are called "wip" and want better names.
-  - It reads Main, Main 10, 12 bits and black and white, and refuses 4:2:2, 4:4:4, screen
-    content and photos over 50 million pixels. 1280x720 took 15 to 21 ms a picture.
-  - Compared with libde265 1.0.15 on more than 20,000 films made at random, all the same to the
-    bit, after libde265 was repaired by the standard in eight places. ffmpeg is wrong for some
-    random films with several slices or tiles. 555 photos were compared with libheif 1.23.7.
-  - Nobody has told the makers of libde265 about the eight places.
+
+## H.265 and HEIC
+
+`tools/video/h265*.omg`, `heic.omg` and `tools/draw/heif.omg` read films in H.265 and the photos of newer
+phones. Patents on H.265 are licensed actively ([Patents](../10-video.md#patents)), so the owner of OMG
+decided on 26 December 2026: the code is here, in files of its own, and **no build and no image of
+OMG OS has it unless somebody turns it on**. Keep it so:
+
+- nothing else may import `h265*.omg` or `heic.omg` (`heif.omg` only says what is in a file). The film
+  player and the picture viewer start `omg-films-hevc` and `omg-pictures-heic`, programs of their
+  own, if somebody has built them ([how](../10-video.md#decoding-h265));
+- `tools/os/build_os.omg` and the release scripts do not name them;
+- the suite `h265` builds them only to test them.
+
+More than 20,000 films made at random are the same as from libde265 1.0.15, once that was repaired by
+the standard in eight places, and 555 photos were compared with libheif 1.23.7
+([tests/video/README.md](../../tests/video/README.md#h265)). Nobody has told the makers of libde265 about the
+eight places. It refuses 4:2:2, 4:4:4, screen content and photos over 50 million pixels.
 
 ## AV1
 
@@ -107,7 +112,7 @@ for the line `Cpus_allowed_list` in `/proc/self/status`, which the kernel does n
 
 ## What comes next, most useful first
 
-1. The decision about H.265; what AV1 lacks.
+1. What AV1 lacks.
 2. The film player in the languages of the desktop, with help.
 3. VP9 with 10 bits (`tools/video/hdr.omg` has the light of HDR films already), VP8 and VP9 on several processors.
 4. The upper half of HE-AAC: such files play, but dull. DTS. Chapters. Subtitles that are pictures.
