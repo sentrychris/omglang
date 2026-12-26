@@ -1,7 +1,7 @@
 # tools/os/kernel/sound.omg
 #
-# The sound card as a file (raw-mode x86-64): /dev/dsp, with the requests that
-# Linux has for it (the Open Sound System's).
+# Sound cards as files (raw-mode x86-64): /dev/dsp, /dev/dsp1 and so on, with the
+# requests that Linux has for them (the Open Sound System's).
 #
 # What is written is played: samples one after the other, left before right. A
 # program that has said nothing plays 48,000 frames a second of 16-bit stereo, as
@@ -14,101 +14,91 @@
 # One program has it at a time; for others it is busy. A write waits until there
 # is room, unless the file was opened with O_NONBLOCK. Closing does not wait: the
 # rest is still played, and the next program that opens the file waits for that.
+# When a card is pulled out, writing to its file fails (ENODEV), as on Linux.
 #
-# How far the card is stands in /proc/asound/card0/pcm0p/sub0/status, as on
-# Linux, for programs that cannot ask with ioctl.
+# Which cards there are stands in /proc/asound/cards, and how far one of them is in
+# /proc/asound/card0/pcm0p/sub0/status, as on Linux, for programs that cannot ask
+# with ioctl.
 #
-# Only HD Audio plays for programs. The Sound Blaster 16 gives the kernel's own
-# notes at 11,025 Hz and is not worth more. There is no recording and no mixer.
+# HD Audio (hda.omg) and USB (usb_sound.omg) play for programs. The Sound Blaster 16
+# gives the kernel's own notes at 11,025 Hz and is not worth more. There is no
+# recording and no mixer.
 
 alloc DSP_U8           := 0x08            # AFMT_U8
 alloc DSP_S16          := 0x10            # AFMT_S16_LE
-alloc DSP_CARD_RATE    := 48_000
 alloc DSP_SLOWEST      := 4000
 alloc DSP_FASTEST      := 192_000
-alloc DSP_CARD_FRAME   := 4               # bytes: two 16-bit samples
 alloc DSP_PIECE        := 2048            # a program is woken for this much room
 alloc CHAN_DSP         := 51              # the converter is free again
 
-alloc dsp_open_file    := 0               # is there one?
-alloc dsp_owner        := 0               # the PID that opened it
-alloc dsp_rate         := 0
-alloc dsp_channels     := 0
-alloc dsp_format       := 0
-alloc dsp_written      := 0               # frames of the card, since it was opened
-alloc dsp_busy         := 0               # a program is converting
-alloc dsp_page         := 0               # where it does that
-alloc dsp_at           := 0               # where the next sample lies between the
-                                          # last two frames, in 48,000ths
-alloc dsp_left         := 0               # the last frame
-alloc dsp_right        := 0
-
 # === Open and Close =========================================================
 
-proc dsp_defaults() {
-    dsp_rate := DSP_CARD_RATE
-    dsp_channels := 2
-    dsp_format := DSP_S16
-    return dsp_forget()
+proc dsp_defaults(c) {
+    __poke64(c + SC_RATE, PCM_RATE)
+    __poke64(c + SC_CHANNELS, 2)
+    __poke64(c + SC_FORMAT, DSP_S16)
+    return dsp_forget(c)
 }
 
 # What comes next does not go on from what was before.
-proc dsp_forget() {
-    dsp_at := 0
-    dsp_left := 0
-    dsp_right := 0
+proc dsp_forget(c) {
+    __poke64(c + SC_AT, 0)
+    __poke64(c + SC_LEFT, 0)
+    __poke64(c + SC_RIGHT, 0)
     return 0
 }
 
-proc dsp_open(p, flags) {
-    if snd_card != SND_HDA {
-        return 0 - ENODEV
-    }
+# Open the file of card number n.
+proc dsp_open(p, n, flags) {
     if (flags & O_ACCMODE) == O_RDONLY {
         return 0 - ENODEV                       # nothing can be recorded
     }
     alloc save := hal_irq_save()
-    alloc taken := dsp_open_file
-    dsp_open_file := 1
+    alloc c := snd_nth(n)
+    alloc taken := 0
+    if c != 0 {
+        taken := __peek64(c + SC_OPEN)
+        __poke64(c + SC_OPEN, 1)                # from here on the record stays
+    }
     hal_irq_restore(save)
+    if c == 0 {
+        return 0 - ENODEV
+    }
     if taken != 0 {
         return 0 - EBUSY
     }
-    if dsp_drain(p) != 0 {                      # the end of the program before
-        dsp_open_file := 0
+    if dsp_drain(p, c) != 0 {                   # the end of the program before
+        dsp_close(c)
         return CALL_AGAIN
     }
-    if dsp_page == 0 { dsp_page := kmalloc(PAGE_SIZE) }
+    if __peek64(c + SC_PAGE) == 0 { __poke64(c + SC_PAGE, kmalloc(PAGE_SIZE)) }
     alloc fd := 0 - ENOMEM
-    if dsp_page != 0 {
+    if __peek64(c + SC_PAGE) != 0 {
         fd := 0 - ENODEV
-        if hda_pcm_start() != 0 {
-            dsp_defaults()
-            dsp_written := 0
-            dsp_owner := prog_pid(p)
-            fd := fd_open(p, FD_SOUND, flags, 0)
+        if pcm_start(c) != 0 {
+            dsp_defaults(c)
+            __poke64(c + SC_WRITTEN, 0)
+            __poke64(c + SC_OWNER, prog_pid(p))
+            fd := fd_open(p, FD_SOUND, flags, c)
         }
     }
     if fd < 0 {
-        dsp_open_file := 0
+        dsp_close(c)
     }
     return fd
 }
 
-proc dsp_close() {
-    dsp_open_file := 0
-    return 0
-}
+proc dsp_close(c) { return snd_closed(c) }
 
 # Wait until all has been heard, or a signal comes.
-proc dsp_drain(p) {
+proc dsp_drain(p, c) {
     alloc r := 0
     alloc save := hal_irq_save()
-    loop r == 0 and snd_card == SND_HDA and hda_pcm_waiting() > 0 {
+    loop r == 0 and pcm_waiting(c) > 0 {
         if called_away(p) {
             r := CALL_AGAIN
         } else {
-            sched_wait(CHAN_HDA, 10)
+            sched_wait(CHAN_SOUND, 10)
         }
     }
     hal_irq_restore(save)
@@ -118,86 +108,93 @@ proc dsp_drain(p) {
 # === Playing ================================================================
 
 # Bytes of one frame as the program writes it.
-proc dsp_frame() {
-    if dsp_format == DSP_S16 { return dsp_channels * 2 }
-    return dsp_channels
+proc dsp_frame(c) {
+    if __peek64(c + SC_FORMAT) == DSP_S16 { return __peek64(c + SC_CHANNELS) * 2 }
+    return __peek64(c + SC_CHANNELS)
 }
 
 # The program's bytes that `n` bytes for the card are made of, whole frames.
-proc dsp_theirs(n) {
-    return __udiv(__udiv(n, DSP_CARD_FRAME) * dsp_rate, DSP_CARD_RATE) * dsp_frame()
+proc dsp_theirs(c, n) {
+    return __udiv(__udiv(n, PCM_FRAME) * __peek64(c + SC_RATE), PCM_RATE) * dsp_frame(c)
 }
 
-proc dsp_sample(from) {
-    if dsp_format == DSP_U8 {
+proc dsp_sample(c, from) {
+    if __peek64(c + SC_FORMAT) == DSP_U8 {
         return (__peek8(from) - 128) << 8
     }
-    return hda_signed16(from)
+    return pcm_signed16(from)
 }
 
-# Make at most `room` bytes for the card at dsp_page from `n` bytes at `from`,
-# which are whole frames. Returns how many bytes it made, and at `used` how many
-# it took.
-proc dsp_convert(from, n, room, used) {
-    alloc frame := dsp_frame()
+# Make at most `room` bytes for the card at SC_PAGE from `n` bytes at `from`, which are
+# whole frames. Returns how many bytes it made, and at `used` how many it took.
+proc dsp_convert(c, from, n, room, used) {
+    alloc frame := dsp_frame(c)
+    alloc rate := __peek64(c + SC_RATE)
+    alloc page := __peek64(c + SC_PAGE)
+    alloc before_l := __peek64(c + SC_LEFT)
+    alloc before_r := __peek64(c + SC_RIGHT)
+    alloc where := __peek64(c + SC_AT)
     # as many as one frame can become
-    alloc most := (__udiv(DSP_CARD_RATE, dsp_rate) + 1) * DSP_CARD_FRAME
+    alloc most := (__udiv(PCM_RATE, rate) + 1) * PCM_FRAME
     alloc made := 0
     alloc at := 0
     loop at < n and made + most <= room {
-        alloc left := dsp_sample(from + at)
+        alloc left := dsp_sample(c, from + at)
         alloc right := left
-        if dsp_channels == 2 { right := dsp_sample(from + at + __udiv(frame, 2)) }
-        loop dsp_at < DSP_CARD_RATE {
-            alloc l := dsp_left + (left - dsp_left) * dsp_at // DSP_CARD_RATE
-            alloc r := dsp_right + (right - dsp_right) * dsp_at // DSP_CARD_RATE
-            __poke32(dsp_page + made, ((r & 0xFFFF) << 16) | (l & 0xFFFF))
-            made += DSP_CARD_FRAME
-            dsp_at += dsp_rate
+        if __peek64(c + SC_CHANNELS) == 2 { right := dsp_sample(c, from + at + __udiv(frame, 2)) }
+        loop where < PCM_RATE {
+            alloc l := before_l + (left - before_l) * where // PCM_RATE
+            alloc r := before_r + (right - before_r) * where // PCM_RATE
+            __poke32(page + made, ((r & 0xFFFF) << 16) | (l & 0xFFFF))
+            made += PCM_FRAME
+            where += rate
         }
-        dsp_at -= DSP_CARD_RATE
-        dsp_left := left
-        dsp_right := right
+        where -= PCM_RATE
+        before_l := left
+        before_r := right
         at += frame
     }
+    __poke64(c + SC_LEFT, before_l)
+    __poke64(c + SC_RIGHT, before_r)
+    __poke64(c + SC_AT, where)
     __poke64(used, at)
     return made
 }
 
 # Two programs can have the file after a fork.
-proc dsp_enter(p) {
+proc dsp_enter(c) {
     alloc save := hal_irq_save()
-    loop dsp_busy != 0 { sched_wait(CHAN_DSP, -1) }
-    dsp_busy := 1
+    loop __peek64(c + SC_BUSY) != 0 { sched_wait(CHAN_DSP, -1) }
+    __poke64(c + SC_BUSY, 1)
     hal_irq_restore(save)
     return 0
 }
 
-proc dsp_leave() {
-    dsp_busy := 0
+proc dsp_leave(c) {
+    __poke64(c + SC_BUSY, 0)
     return sched_wake(CHAN_DSP)
 }
 
 # Play what is at `buf`, as much as there is room for. Returns how many bytes it
 # took, or -1 when the card is gone.
-proc dsp_put(buf, n) {
-    if dsp_rate == DSP_CARD_RATE and dsp_format == DSP_S16 and dsp_channels == 2 {
-        alloc took := hda_pcm_put(buf, n)
-        if took > 0 { dsp_written += __udiv(took, DSP_CARD_FRAME) }
-        return took
+proc dsp_put(c, buf, n) {
+    if __peek64(c + SC_GONE) != 0 { return -1 }
+    alloc used := __peek64(c + SC_PAGE) + PAGE_SIZE - 8
+    alloc made := 0
+    if __peek64(c + SC_RATE) == PCM_RATE and __peek64(c + SC_FORMAT) == DSP_S16 and __peek64(c + SC_CHANNELS) == 2 {
+        made := pcm_put(c, buf, n)
+        __poke64(used, made)
+    } else {
+        made := dsp_convert(c, buf, n, min2(pcm_room(c), PAGE_SIZE - 8), used)
+        if made > 0 { made := pcm_put(c, __peek64(c + SC_PAGE), made) }
     }
-    alloc used := dsp_page + PAGE_SIZE - 8
-    alloc made := dsp_convert(buf, n, min2(hda_pcm_room(), PAGE_SIZE - 8), used)
-    if made > 0 {
-        if hda_pcm_put(dsp_page, made) < 0 {
-            return -1
-        }
-        dsp_written += __udiv(made, DSP_CARD_FRAME)
-    }
+    if made < 0 { return -1 }
+    __poke64(c + SC_WRITTEN, __peek64(c + SC_WRITTEN) + __udiv(made, PCM_FRAME))
     return __peek64(used)
 }
 
 proc dsp_write(p, d, ubuf, n) {
+    alloc c := __peek64(d + FD_FILE)
     alloc buf := __peek64(p + P_BUF)
     alloc waits := (__peek64(d + FD_FLAGS) & O_NONBLOCK) == 0
     alloc done := 0
@@ -205,7 +202,7 @@ proc dsp_write(p, d, ubuf, n) {
         if called_away(p) {
             return cut_short(done)
         }
-        alloc frame := dsp_frame()
+        alloc frame := dsp_frame(c)
         if n - done < frame {
             return n                            # a part of a frame cannot be heard
         }
@@ -215,13 +212,13 @@ proc dsp_write(p, d, ubuf, n) {
             if done > 0 { return done }
             return 0 - EFAULT
         }
-        dsp_enter(p)
+        dsp_enter(c)
         # another one can have changed the format while this one waited
-        alloc took := dsp_put(buf, part - part % dsp_frame())
-        dsp_leave()
+        alloc took := dsp_put(c, buf, part - part % dsp_frame(c))
+        dsp_leave(c)
         if took < 0 {
             if done > 0 { return done }
-            return 0 - EIO
+            return 0 - ENODEV
         }
         done += took
         if took == 0 {
@@ -230,7 +227,7 @@ proc dsp_write(p, d, ubuf, n) {
                 return 0 - EAGAIN
             }
             alloc save := hal_irq_save()
-            if hda_pcm_room() < DSP_PIECE and called_away(p) == 0 { sched_wait(CHAN_HDA, 10) }
+            if pcm_room(c) < DSP_PIECE and called_away(p) == 0 { sched_wait(CHAN_SOUND, 10) }
             hal_irq_restore(save)
         }
     }
@@ -238,11 +235,12 @@ proc dsp_write(p, d, ubuf, n) {
 }
 
 # In the bits of poll. A card that is gone says so with the next write.
-proc dsp_poll() {
-    if snd_card != SND_HDA {
+proc dsp_poll(d) {
+    alloc c := __peek64(d + FD_FILE)
+    if __peek64(c + SC_GONE) != 0 {
         return POLL_OUT | POLL_ERROR
     }
-    if hda_pcm_room() >= DSP_PIECE { return POLL_OUT }
+    if pcm_room(c) >= DSP_PIECE { return POLL_OUT }
     return 0
 }
 
@@ -256,18 +254,19 @@ proc dsp_answer(p, uarg, words) {
 }
 
 proc dsp_ioctl(p, d, request, uarg) {
+    alloc c := __peek64(d + FD_FILE)
     alloc buf := __peek64(p + P_BUF)
+    if __peek64(c + SC_GONE) != 0 { return 0 - ENODEV }
     if request == 0x5000 {                      # RESET: forget what is not played yet
-        dsp_enter(p)
-        hda_pcm_start()
-        dsp_forget()
-        dsp_written := 0
-        dsp_leave()
-        sched_wake(CHAN_HDA)
-        return poll_wake_at(CHAN_HDA)
+        dsp_enter(c)
+        pcm_start(c)
+        dsp_forget(c)
+        __poke64(c + SC_WRITTEN, 0)
+        dsp_leave(c)
+        return pcm_news()
     }
     if request == 0x5001 {                      # SYNC: wait until all is played
-        return dsp_drain(p)
+        return dsp_drain(p, c)
     }
     if request == 0x5008 or request == 0xC004500A {
         return 0                                # POST and SETFRAGMENT are hints
@@ -283,29 +282,29 @@ proc dsp_ioctl(p, d, request, uarg) {
             return 0 - EFAULT
         }
         alloc v := (__peek32(buf) << 32) >> 32  # an int
-        dsp_enter(p)
+        dsp_enter(c)
         if request == 0xC0045002 {
-            if v > 0 { dsp_rate := min2(max2(v, DSP_SLOWEST), DSP_FASTEST) }
-            v := dsp_rate
+            if v > 0 { __poke64(c + SC_RATE, min2(max2(v, DSP_SLOWEST), DSP_FASTEST)) }
+            v := __peek64(c + SC_RATE)
         } elif request == 0xC0045003 {
-            dsp_channels := 1 + (v != 0)
-            v := dsp_channels - 1
+            __poke64(c + SC_CHANNELS, 1 + (v != 0))
+            v := __peek64(c + SC_CHANNELS) - 1
         } elif request == 0xC0045005 {
-            if v == DSP_U8 { dsp_format := DSP_U8 } elif v != 0 { dsp_format := DSP_S16 }
-            v := dsp_format
+            if v == DSP_U8 { __poke64(c + SC_FORMAT, DSP_U8) } elif v != 0 { __poke64(c + SC_FORMAT, DSP_S16) }
+            v := __peek64(c + SC_FORMAT)
         } else {
-            if v > 0 { dsp_channels := min2(v, 2) }
-            v := dsp_channels
+            if v > 0 { __poke64(c + SC_CHANNELS, min2(v, 2)) }
+            v := __peek64(c + SC_CHANNELS)
         }
-        dsp_forget()
-        dsp_leave()
+        dsp_forget(c)
+        dsp_leave(c)
         __poke32(buf, v)
         return dsp_answer(p, uarg, 1)
     }
 
     alloc words := 1
     if request == 0xC0045004 {                  # GETBLKSIZE
-        __poke32(buf, max2(dsp_theirs(DSP_PIECE), dsp_frame()))
+        __poke32(buf, max2(dsp_theirs(c, DSP_PIECE), dsp_frame(c)))
     } elif request == 0x8004500B {              # GETFMTS
         __poke32(buf, DSP_U8 | DSP_S16)
     } elif request == 0x8004500F {              # GETCAPS: revision 1, nothing special
@@ -313,19 +312,19 @@ proc dsp_ioctl(p, d, request, uarg) {
     } elif request == 0x80044D76 {              # the version of all this
         __poke32(buf, 0x030802)
     } elif request == 0x80045017 {              # GETODELAY
-        __poke32(buf, dsp_theirs(hda_pcm_waiting()))
+        __poke32(buf, dsp_theirs(c, pcm_waiting(c)))
     } elif request == 0x8010500C {              # GETOSPACE
         words := 4
-        __poke32(buf, __udiv(hda_pcm_room(), DSP_PIECE))
-        __poke32(buf + 4, __udiv(HDA_PCM_RING, DSP_PIECE))
-        __poke32(buf + 8, max2(dsp_theirs(DSP_PIECE), dsp_frame()))
-        __poke32(buf + 12, dsp_theirs(hda_pcm_room()))
+        __poke32(buf, __udiv(pcm_room(c), DSP_PIECE))
+        __poke32(buf + 4, __udiv(PCM_RING, DSP_PIECE))
+        __poke32(buf + 8, max2(dsp_theirs(c, DSP_PIECE), dsp_frame(c)))
+        __poke32(buf + 12, dsp_theirs(c, pcm_room(c)))
     } elif request == 0x800C5012 {              # GETOPTR
         words := 3
-        alloc played := dsp_theirs(dsp_written * DSP_CARD_FRAME - hda_pcm_waiting())
+        alloc played := dsp_theirs(c, __peek64(c + SC_WRITTEN) * PCM_FRAME - pcm_waiting(c))
         __poke32(buf, played)
         __poke32(buf + 4, 0)
-        __poke32(buf + 8, played % dsp_theirs(HDA_PCM_RING))
+        __poke32(buf + 8, played % dsp_theirs(c, PCM_RING))
     } else {
         return 0 - EINVAL
     }
@@ -334,40 +333,71 @@ proc dsp_ioctl(p, d, request, uarg) {
 
 # === What /proc Says ========================================================
 
-# /proc/asound/cards
+# /proc/asound/cards. Each card has two lines, the first with its number, a short name, what
+# drives it, and its name for people.
 proc procfs_cards(t) {
-    if snd_card == SND_HDA {
-        text_say(t, " 0 [HDA            ]: HDA-Intel - HD Audio\n                      codec ")
-        alloc shift := 28
-        loop shift >= 0 {
-            text_char(t, klog_digit(__lsr(hda_codec_id, shift) & 15))
-            shift -= 4
+    alloc shown := 0
+    alloc n := 0
+    loop n < SND_MOST {
+        alloc save := hal_irq_save()
+        alloc c := snd_nth(n)
+        if c != 0 {
+            shown += 1
+            text_char(t, 32)
+            text_dec(t, n)
+            text_say(t, " [")
+            text_cstr(t, c + SC_ID)
+            alloc wide := cstr_len(c + SC_ID)
+            loop wide < SC_ID_MOST - 1 {
+                text_char(t, 32)
+                wide += 1
+            }
+            if __peek64(c + SC_KIND) == SND_USB { text_say(t, "]: USB-Audio - ") } else { text_say(t, "]: HDA-Intel - ") }
+            text_cstr(t, c + SC_NAME)
+            text_say(t, "\n                      ")
+            if __peek64(c + SC_KIND) == SND_USB {
+                ua_about(t, c)
+            } else {
+                text_say(t, "codec ")
+                alloc shift := 28
+                loop shift >= 0 {
+                    text_char(t, klog_digit(__lsr(hda_codec_id, shift) & 15))
+                    shift -= 4
+                }
+            }
+            text_char(t, 10)
         }
-        return text_char(t, 10)
+        hal_irq_restore(save)
+        n += 1
     }
+    if shown > 0 { return 0 }
     if snd_card == SND_SB16 {
         return text_say(t, " 0 [SB16           ]: SB16 - Sound Blaster 16\n                      for the kernel's own notes only\n")
     }
     return text_say(t, "--- no soundcards ---\n")
 }
 
-# /proc/asound/card0/pcm0p/sub0/status, in frames of the card
-proc procfs_playing(t) {
-    if snd_card != SND_HDA {
+# /proc/asound/card0/pcm0p/sub0/status, in frames of the card. `name` is what stands behind
+# "/proc/asound/card".
+proc procfs_playing(t, name) {
+    alloc save := hal_irq_save()
+    alloc c := snd_nth(__peek8(name) - 48)
+    if c == 0 or cstr_eq_omg(name + 1, "/pcm0p/sub0/status") == 0 {
+        hal_irq_restore(save)
         return 0 - ENOENT
     }
-    if dsp_open_file == 0 {
-        return text_say(t, "closed\n")
-    }
-    alloc save := hal_irq_save()
-    alloc waiting := __udiv(hda_pcm_waiting(), DSP_CARD_FRAME)
-    alloc room := __udiv(hda_pcm_room(), DSP_CARD_FRAME)
-    alloc written := dsp_written
+    alloc owner := __peek64(c + SC_OPEN) != 0 ? __peek64(c + SC_OWNER) : -1
+    alloc waiting := __udiv(pcm_waiting(c), PCM_FRAME)
+    alloc room := __udiv(pcm_room(c), PCM_FRAME)
+    alloc written := __peek64(c + SC_WRITTEN)
     alloc now := pit_ticks
     hal_irq_restore(save)
+    if owner < 0 {
+        return text_say(t, "closed\n")
+    }
     if waiting > 0 { text_say(t, "state: RUNNING\n") } else { text_say(t, "state: XRUN\n") }
     text_say(t, "owner_pid   : ")
-    text_dec(t, dsp_owner)
+    text_dec(t, owner)
     text_say(t, "\ntstamp      : ")
     text_hundredths(t, now)
     text_say(t, "\ndelay       : ")

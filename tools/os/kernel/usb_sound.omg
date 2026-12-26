@@ -1,0 +1,921 @@
+# tools/os/kernel/usb_sound.omg
+#
+# Sound through USB: headsets, loudspeakers, and the small adapters that make a socket
+# for headphones out of a USB one. They follow USB Audio 1.0 (nearly all headsets) or
+# 2.0 (many adapters), and each of them is a sound card of its own (pcm.omg).
+#
+# What a device says about itself has two parts. One interface describes the way through
+# it: units with a number each, from the terminal where our samples arrive to the one
+# with the loudspeakers. Another one has the endpoint that takes them, in one or more
+# settings with their own formats. We take the setting that fits best to 48,000 frames
+# of 16-bit stereo, and switch on what lies on the way (ua_way).
+#
+# Samples go in isochronous transfers, one in each interval of the bus: a millisecond, or
+# an eighth of one. Nobody repeats them when they are lost. The timer tick keeps some
+# waiting in the ring, as in hda.omg, so this needs no interrupt either.
+#
+# The clock of the device is not ours. Most follow ours. Those with their own say how
+# many frames they want (ua_wants), and get that many.
+#
+# Left out: recording, version 3.0 without a second way to use the device, devices that
+# say how fast they are only by what they record, and formats that are not plain
+# samples. Tested in QEMU with its own device and with imitated ones, and with random
+# damage (tests/fixtures/os/usb_card.omg, tests/os/usb_sound.omg). NOBODY HAS TRIED A
+# REAL ONE.
+
+# === Records ================================================================
+
+alloc UA_DEV           := 0
+alloc UA_NEXT          := 8
+alloc UA_CARD          := 16
+
+# What it says about itself (ua_find). From here to UA_FOUND_END it is a setting.
+alloc UA_VERSION       := 24              # 1 or 2, 0 while there is nothing
+alloc UA_IFACE         := 32
+alloc UA_SETTING       := 40
+alloc UA_TERMINAL      := 48              # where its samples arrive
+alloc UA_ADDRESS       := 56              # of the endpoint
+alloc UA_PACKET        := 64              # its longest packet
+alloc UA_BURST         := 72              # and how many more fit into an interval
+alloc UA_EXPONENT      := 80              # an interval is 1/8 ms << this
+alloc UA_CHANNELS      := 88
+alloc UA_BYTES         := 96              # of one sample
+alloc UA_RATE          := 104
+alloc UA_ASKS          := 112             # the endpoint has to be told the rate
+alloc UA_NEWS          := 120             # address: where it says how much it wants, or 0
+alloc UA_NEWS_PACKET   := 128
+alloc UA_NEWS_EXPONENT := 136
+alloc UA_WORTH         := 144
+alloc UA_FOUND_END     := 152
+
+alloc UA_CONTROL       := 152             # the interface that describes the way
+alloc UA_CLOCK         := 160             # version 2: which unit has the rate
+
+alloc UA_RING          := 168
+alloc UA_NEWS_RING     := 200
+alloc UA_PAGES         := 232             # for both rings, and what comes with news
+alloc UA_BUFS          := 240             # pages with a place for each transfer
+alloc UA_BUFS_LEN      := 248
+alloc UA_PLACES        := 256             # how many there are
+alloc UA_PLACE         := 264             # how long one is
+alloc UA_LENS          := 272             # u16 each: bytes of the card's format in it
+alloc UA_WORK          := 280             # a page to make samples in
+
+alloc UA_FRAMES        := 288             # at most in one transfer
+alloc UA_USUAL         := 296             # in one interval, in 1/65,536
+alloc UA_NOW           := 304             # and as the device wants it
+alloc UA_REST          := 312             # what the last one had too little of
+alloc UA_SHIFT         := 320             # how its news has to be moved, or -100
+alloc UA_GROUP         := 328             # so many transfers, then we want to hear of it
+alloc UA_MOST          := 336             # so many are kept waiting
+alloc UA_LEAST         := 344             # and so many when a program is late
+
+alloc UA_COUNT         := 352             # transfers that wait
+alloc UA_OLDEST        := 360             # the place of the first of them
+alloc UA_QUEUED        := 368             # their bytes in the card's format
+alloc UA_QUIET         := 376             # bytes of silence since the last sound
+alloc UA_LISTENS       := 384             # the endpoint for news has something to fill
+alloc UA_LOST          := 392             # transfers that went wrong
+alloc UA_GAPS          := 400             # times that it ran out of samples
+
+alloc UA_BETWEEN       := 408             # for other rates: where the next frame lies
+alloc UA_BEFORE        := 416             # the last frame (left, right << 16)
+alloc UA_AFTER         := 424             # and the one after it
+alloc UA_STEPS         := 432             # that ua_way has taken
+alloc UA_SILENT        := 440             # requests that it did not answer at all
+alloc UA_STILL         := 448             # ticks since it last played something
+alloc UA_ASKED         := 456             # requests
+alloc UA_SIZE          := 464
+
+alloc UA_WAIT          := 40_000          # us of sound that are kept waiting
+alloc UA_WAIT_LEAST    := 20_000          # and as long as a program may still bring some
+alloc UA_IDLE          := 384_000         # bytes of silence before it rests: 2 s
+alloc UA_RING_MOST     := 512             # entries, 8 KiB
+alloc UA_NEWS_PLACES   := 8
+alloc UA_WORK_LEN      := 8192            # more than one interval ever takes
+alloc UA_UNITS_DEEP    := 12              # that lie one behind the other
+alloc UA_STEPS_MOST    := 500             # through units that point at each other
+alloc UA_ASKED_MOST    := 1000            # for 16 channels in several units it is 200
+alloc UA_STUCK         := 200             # ticks without a sign of life
+alloc UA_SILENT_MOST   := 2               # each of them takes seconds
+
+alloc AC_CONTROL       := 0x24            # descriptors of the class: of an interface,
+alloc AC_ENDPOINT      := 0x25            # of an endpoint
+alloc AC_CUR           := 1               # requests
+alloc AC_RANGE         := 2               # version 2
+alloc AC_MIN           := 0x82            # version 1
+alloc AC_MAX           := 0x83
+alloc AC_TO            := 0x21            # to the interface, or from it
+alloc AC_FROM          := 0xA1
+
+alloc ua_first         := 0               # all of them; interrupts are off for it
+
+# === What a Device Is =======================================================
+
+proc ua_frame(ua) {
+    return __peek64(ua + UA_CHANNELS) * __peek64(ua + UA_BYTES)
+}
+
+# How many bytes one interval takes.
+proc ua_fits(ua) {
+    return __peek64(ua + UA_PACKET) * (__peek64(ua + UA_BURST) + 1)
+}
+
+# The most frames that the rate needs in one interval.
+proc ua_needs(ua, rate) {
+    return __udiv((rate << __peek64(ua + UA_EXPONENT)) + 7999, 8000)
+}
+
+# What a rate is worth to us, or 0 when the setting has no room for it. From another one
+# than ours the samples have to be calculated.
+proc ua_rate_worth(ua, rate) {
+    if rate < 8000 or rate > 192_000 or ua_needs(ua, rate) * ua_frame(ua) > ua_fits(ua) { return 0 }
+    if rate == PCM_RATE { return 64 }
+    if rate == 96_000 or rate == 44_100 { return 40 }
+    if rate == 192_000 or rate == 88_200 { return 36 }
+    if rate >= 32_000 { return 32 }
+    return 8
+}
+
+# Take a rate if it is better than what is there.
+proc ua_offer(ua, rate) {
+    if ua_rate_worth(ua, rate) > ua_rate_worth(ua, __peek64(ua + UA_RATE)) { __poke64(ua + UA_RATE, rate) }
+    return 0
+}
+
+proc ua_peek24(p) {
+    return __peek16(p) | (__peek8(p + 2) << 16)
+}
+
+# Go through the rates that a setting of version 1 lists, `size` bytes at `d`.
+proc ua_rates(ua, d, size) {
+    alloc n := __peek8(d + 7)
+    if n == 0 {
+        # Anything from one to the other.
+        if size < 14 { return 0 }
+        alloc low := ua_peek24(d + 8)
+        alloc high := ua_peek24(d + 11)
+        if low <= PCM_RATE and high >= PCM_RATE { return ua_offer(ua, PCM_RATE) }
+        ua_offer(ua, low)
+        return ua_offer(ua, high)
+    }
+    alloc i := 0
+    loop i < n and 11 + i * 3 <= size {
+        ua_offer(ua, ua_peek24(d + 8 + i * 3))
+        i += 1
+    }
+    return 0
+}
+
+# How long an interval is, as xHCI wants it. Slow devices count in milliseconds.
+proc ua_exponent(dev, every) {
+    alloc e := min2(max2(every, 1), 16) - 1
+    if __peek64(dev + UD_SPEED) < USB_HIGH { e += 3 }
+    return e
+}
+
+# See what one setting of an interface for sound has: `length` bytes from its own
+# descriptor on, up to the next one. Returns what it is worth, 0 when we cannot use it.
+proc ua_look(ua, dev, d, length) {
+    __memset(ua, 0, UA_SIZE)
+    alloc version := __peek8(d + 7) == 0x20 ? 2 : 1
+    if __peek8(d + 7) > 0x20 { return 0 }
+    __poke64(ua + UA_VERSION, version)
+    __poke64(ua + UA_IFACE, __peek8(d + 2))
+    __poke64(ua + UA_SETTING, __peek8(d + 3))
+    alloc plain := 0
+    alloc format := 0                           # where the descriptor of the format is
+    alloc bits := 0
+    alloc own_clock := 0
+    alloc at := __peek8(d)
+    loop at + 2 <= length {
+        alloc e := d + at
+        alloc size := __peek8(e)
+        alloc what := __peek8(e + 1)
+        if size < 2 or at + size > length { break }
+        if what == AC_CONTROL and size >= 7 and version == 1 {
+            if __peek8(e + 2) == 1 {
+                __poke64(ua + UA_TERMINAL, __peek8(e + 3))
+                plain := __peek16(e + 5) == 1
+            }
+            if __peek8(e + 2) == 2 and size >= 8 and __peek8(e + 3) == 1 {
+                format := e
+                __poke64(ua + UA_CHANNELS, __peek8(e + 4))
+                __poke64(ua + UA_BYTES, __peek8(e + 5))
+                bits := __peek8(e + 6)
+            }
+        }
+        if what == AC_CONTROL and size >= 6 and version == 2 {
+            if __peek8(e + 2) == 1 and size >= 16 {
+                __poke64(ua + UA_TERMINAL, __peek8(e + 3))
+                plain := __peek8(e + 5) == 1 and (__peek8(e + 6) & 1) != 0
+                __poke64(ua + UA_CHANNELS, __peek8(e + 10))
+            }
+            if __peek8(e + 2) == 2 and __peek8(e + 3) == 1 {
+                format := e
+                __poke64(ua + UA_BYTES, __peek8(e + 4))
+                bits := __peek8(e + 5)
+            }
+        }
+        if what == AC_ENDPOINT and size >= 4 and version == 1 and __peek8(e + 2) == 1 {
+            __poke64(ua + UA_ASKS, __peek8(e + 3) & 1)
+        }
+        if what == 5 and size >= 7 and (__peek8(e + 3) & 3) == 1 and (__peek8(e + 2) & 15) != 0 {
+            alloc address := __peek8(e + 2)
+            alloc usage := __lsr(__peek8(e + 3), 4) & 3
+            alloc packet := __peek16(e + 4)
+            if (address & 0x80) == 0 {
+                __poke64(ua + UA_ADDRESS, address)
+                __poke64(ua + UA_PACKET, packet & 0x7FF)
+                __poke64(ua + UA_BURST, __lsr(packet, 11) & 3)
+                __poke64(ua + UA_EXPONENT, ua_exponent(dev, __peek8(e + 6)))
+                own_clock := (__lsr(__peek8(e + 3), 2) & 3) == 1
+            } elif usage != 2 {
+                # Version 1 says at another place how often that has news.
+                alloc every := __peek8(e + 6)
+                if size >= 9 and __peek8(e + 7) >= 1 and __peek8(e + 7) <= 9 { every := __peek8(e + 7) + 1 }
+                __poke64(ua + UA_NEWS, address)
+                __poke64(ua + UA_NEWS_PACKET, packet & 0x7FF)
+                __poke64(ua + UA_NEWS_EXPONENT, ua_exponent(dev, every))
+            }
+        }
+        at += size
+    }
+    if own_clock == 0 or __peek64(ua + UA_NEWS_PACKET) < 3 { __poke64(ua + UA_NEWS, 0) }
+
+    alloc channels := __peek64(ua + UA_CHANNELS)
+    alloc wide := __peek64(ua + UA_BYTES)
+    if plain == 0 or format == 0 or __peek64(ua + UA_ADDRESS) == 0 { return 0 }
+    if channels < 1 or channels > 16 or wide < 2 or wide > 4 or bits < 16 or bits > wide * 8 { return 0 }
+    if __peek64(ua + UA_EXPONENT) > 5 { return 0 }
+    if version == 1 {
+        ua_rates(ua, format, __peek8(format))
+    } else {
+        # Which rates there are is asked later. It has to have room for one of these.
+        ua_offer(ua, PCM_RATE)
+        ua_offer(ua, 44_100)
+    }
+    alloc worth := ua_rate_worth(ua, __peek64(ua + UA_RATE))
+    if worth == 0 { return 0 }
+    if channels == 2 { worth += 16 } elif channels > 2 { worth += 8 }
+    worth += 5 - wide
+    __poke64(ua + UA_WORTH, worth)
+    return worth
+}
+
+# Look for a way to play in a configuration, and note the best. Returns what it is worth.
+proc ua_find(ua, dev, config, length) {
+    alloc trial := kcalloc(UA_SIZE)
+    if trial == 0 { return 0 }
+    __memset(ua, 0, UA_FOUND_END)
+    __poke64(ua + UA_CONTROL, -1)
+    alloc control := -1
+    alloc at := 0
+    loop at + 2 <= length {
+        alloc d := config + at
+        alloc size := __peek8(d)
+        if size < 2 or at + size > length { break }
+        if __peek8(d + 1) == 4 and size >= 9 and __peek8(d + 5) == 1 {
+            if __peek8(d + 6) == 1 { control := __peek8(d + 2) }
+            if __peek8(d + 6) == 2 {
+                alloc end := at + size
+                loop end + 2 <= length and __peek8(config + end) >= 2 and __peek8(config + end + 1) != 4 and __peek8(config + end + 1) != 11 {
+                    end += __peek8(config + end)
+                }
+                if ua_look(trial, dev, d, min2(end, length) - at) > __peek64(ua + UA_WORTH) {
+                    __memcpy(ua + UA_VERSION, trial + UA_VERSION, UA_FOUND_END - UA_VERSION)
+                    __poke64(ua + UA_CONTROL, control)
+                }
+            }
+        }
+        at += size
+    }
+    kfree(trial)
+    if __peek64(ua + UA_CONTROL) < 0 { return 0 }
+    return __peek64(ua + UA_WORTH)
+}
+
+# How much we would like this configuration (usb_pick_config).
+proc ua_worth(dev, config, length) {
+    alloc ua := kcalloc(UA_SIZE)
+    if ua == 0 { return 0 }
+    alloc worth := ua_find(ua, dev, config, length)
+    kfree(ua)
+    return worth
+}
+
+# === The Way Through It =====================================================
+
+# The descriptor of unit or terminal number `id`, or 0. Clocks are units, too.
+proc ua_unit(ua, config, length, id) {
+    alloc at := 0
+    alloc inside := 0
+    loop at + 2 <= length {
+        alloc d := config + at
+        alloc size := __peek8(d)
+        if size < 2 or at + size > length { break }
+        if __peek8(d + 1) == 4 and size >= 9 {
+            inside := __peek8(d + 2) == __peek64(ua + UA_CONTROL) and __peek8(d + 5) == 1 and __peek8(d + 6) == 1
+        }
+        if inside != 0 and __peek8(d + 1) == AC_CONTROL and size >= 6 and __peek8(d + 2) >= 2 and __peek8(d + 3) == id { return d }
+        at += size
+    }
+    return 0
+}
+
+proc ua_buf(ua) {
+    return __peek64(__peek64(__peek64(ua + UA_DEV) + UD_HC) + HC_BUF) + USB_ANSWER
+}
+
+# A request with `n` bytes at ua_buf. Returns how many came, or -1, and that at once when
+# the device has left others without an answer, or has us ask for ever.
+proc ua_request(ua, to, request, value, index, n) {
+    alloc dev := __peek64(ua + UA_DEV)
+    alloc asked := __peek64(ua + UA_ASKED) + 1
+    if __peek64(ua + UA_SILENT) >= UA_SILENT_MOST or asked > UA_ASKED_MOST { return -1 }
+    __poke64(ua + UA_ASKED, asked)
+    alloc got := usb_control(dev, to, request, value, index, n, ua_buf(ua))
+    if got < 0 and __peek64(dev + UD_CC) == CC_NONE { __poke64(ua + UA_SILENT, __peek64(ua + UA_SILENT) + 1) }
+    return got
+}
+
+# One about what `control` is for channel `channel` of a unit.
+proc ua_ask(ua, to, request, unit, control, channel, n) {
+    return ua_request(ua, to, request, (control << 8) | channel, (unit << 8) | __peek64(ua + UA_CONTROL), n)
+}
+
+# Whether channel `channel` of the unit at `d` lets us set its mute (0) or its loudness (1).
+proc ua_can(ua, d, channel, which) {
+    alloc size := __peek8(d)
+    if __peek64(ua + UA_VERSION) == 2 {
+        alloc at := 5 + channel * 4
+        if at + 4 > size - 1 { return 0 }
+        return (__lsr(__peek32(d + at), which * 2) & 3) == 3
+    }
+    alloc wide := __peek8(d + 5)
+    alloc place := 6 + channel * wide
+    if wide == 0 or place + wide > size - 1 { return 0 }
+    return __lsr(__peek8(d + place), which) & 1
+}
+
+# Loudness in 1/256 decibels: as it is recorded when it can be louder than that, else as
+# loud as it goes. The sound server makes it softer. Returns whether it was done.
+proc ua_loud(ua, unit, channel) {
+    alloc buf := ua_buf(ua)
+    alloc low := 0
+    alloc high := 0
+    if __peek64(ua + UA_VERSION) == 2 {
+        if ua_ask(ua, AC_FROM, AC_RANGE, unit, 2, channel, 8) < 8 or __peek16(buf) == 0 { return 0 }
+        low := pcm_signed16(buf + 2)
+        high := pcm_signed16(buf + 4)
+    } else {
+        if ua_ask(ua, AC_FROM, AC_MIN, unit, 2, channel, 2) < 2 { return 0 }
+        low := pcm_signed16(buf)
+        if ua_ask(ua, AC_FROM, AC_MAX, unit, 2, channel, 2) < 2 { return 0 }
+        high := pcm_signed16(buf)
+    }
+    if low > high { return 0 }
+    __poke16(buf, min2(max2(0, low), high) & 0xFFFF)
+    return ua_ask(ua, AC_TO, AC_CUR, unit, 2, channel, 2) >= 0
+}
+
+# Switch on what a unit has for that, for all channels and for each.
+proc ua_feature(ua, d) {
+    alloc unit := __peek8(d + 3)
+    alloc channel := 0
+    loop channel <= __peek64(ua + UA_CHANNELS) {
+        if ua_can(ua, d, channel, 1) != 0 { ua_loud(ua, unit, channel) }
+        if ua_can(ua, d, channel, 0) != 0 {
+            __poke8(ua_buf(ua), 0)
+            ua_ask(ua, AC_TO, AC_CUR, unit, 1, channel, 1)
+        }
+        channel += 1
+    }
+    return 1
+}
+
+# Look from unit `id` back to where our samples arrive, and switch on what lies between.
+# Returns whether that is the way.
+proc ua_way(ua, config, length, id, deep) {
+    if id == __peek64(ua + UA_TERMINAL) { return 1 }
+    alloc steps := __peek64(ua + UA_STEPS) + 1
+    __poke64(ua + UA_STEPS, steps)
+    if deep >= UA_UNITS_DEEP or steps > UA_STEPS_MOST { return 0 }
+    alloc d := ua_unit(ua, config, length, id)
+    if d == 0 { return 0 }
+    alloc size := __peek8(d)
+    alloc what := __peek8(d + 2)
+    alloc second := __peek64(ua + UA_VERSION) == 2
+    if what == 6 {
+        if ua_way(ua, config, length, __peek8(d + 4), deep + 1) == 0 { return 0 }
+        return ua_feature(ua, d)
+    }
+    if second != 0 and what == 13 { return ua_way(ua, config, length, __peek8(d + 4), deep + 1) }
+    if second != 0 and what == 7 {
+        if size < 7 { return 0 }
+        return ua_way(ua, config, length, __peek8(d + 6), deep + 1)
+    }
+    alloc at := 0                               # where the number of its inputs is
+    if what == 4 or what == 5 { at := 4 }
+    if what == 7 or what == 8 or (what == 9 and second != 0) { at := 6 }
+    if at == 0 or at >= size { return 0 }
+    alloc i := 1
+    loop i <= __peek8(d + at) and at + i < size {
+        if ua_way(ua, config, length, __peek8(d + at + i), deep + 1) != 0 {
+            if what == 5 and __peek8(d + at) > 1 {
+                __poke8(ua_buf(ua), i)
+                ua_ask(ua, AC_TO, AC_CUR, id, second, 0, 1)
+            }
+            return 1
+        }
+        i += 1
+    }
+    return 0
+}
+
+# Everything that our samples come out of is switched on: a headset can say that its two
+# sides are two terminals.
+proc ua_open_ways(ua, config, length) {
+    alloc at := 0
+    alloc inside := 0
+    alloc n := 0
+    loop at + 2 <= length {
+        alloc d := config + at
+        alloc size := __peek8(d)
+        if size < 2 or at + size > length { break }
+        if __peek8(d + 1) == 4 and size >= 9 {
+            inside := __peek8(d + 2) == __peek64(ua + UA_CONTROL) and __peek8(d + 5) == 1 and __peek8(d + 6) == 1
+        }
+        # A terminal for the way out, but not the one towards the PC.
+        if inside != 0 and __peek8(d + 1) == AC_CONTROL and size >= 9 and __peek8(d + 2) == 3 and __peek8(d + 5) != 1 {
+            n += ua_way(ua, config, length, __peek8(d + 7), 0)
+        }
+        at += size
+    }
+    return n
+}
+
+# === The Rate ===============================================================
+
+# Version 2: find the unit whose clock our samples go by, from unit `id` on.
+proc ua_clock(ua, config, length, id) {
+    alloc deep := 0
+    loop deep < UA_UNITS_DEEP {
+        alloc d := ua_unit(ua, config, length, id)
+        if d == 0 { return 0 }
+        alloc what := __peek8(d + 2)
+        if what == 10 { return id }
+        if what == 11 {
+            # A choice of several. It stays with the one that it has now.
+            alloc now := 1
+            if ua_ask(ua, AC_FROM, AC_CUR, id, 1, 0, 1) == 1 { now := __peek8(ua_buf(ua)) }
+            if now < 1 or now > __peek8(d + 4) or 4 + now >= __peek8(d) { return 0 }
+            id := __peek8(d + 4 + now)
+        } elif what == 12 {
+            id := __peek8(d + 4)
+        } else {
+            return 0
+        }
+        deep += 1
+    }
+    return 0
+}
+
+# Agree on a rate with a device of version 2. Returns 0 when there is none that fits.
+proc ua_settle(ua, config, length) {
+    alloc d := ua_unit(ua, config, length, __peek64(ua + UA_TERMINAL))
+    if d == 0 or __peek8(d) < 8 { return 0 }
+    alloc clock := ua_clock(ua, config, length, __peek8(d + 7))
+    if clock == 0 { return 0 }
+    __poke64(ua + UA_CLOCK, clock)
+    alloc buf := ua_buf(ua)
+    # First how many ranges there are, then all of them: 12 bytes each.
+    alloc n := 0
+    if ua_ask(ua, AC_FROM, AC_RANGE, clock, 1, 0, 2) == 2 { n := min2(__peek16(buf), 32) }
+    alloc got := 0
+    if n > 0 { got := ua_ask(ua, AC_FROM, AC_RANGE, clock, 1, 0, 2 + n * 12) }
+    __poke64(ua + UA_RATE, 0)
+    alloc i := 0
+    loop i < n and 2 + (i + 1) * 12 <= got {
+        alloc low := __peek32(buf + 2 + i * 12)
+        alloc high := __peek32(buf + 6 + i * 12)
+        if low <= PCM_RATE and high >= PCM_RATE { ua_offer(ua, PCM_RATE) }
+        if low <= 44_100 and high >= 44_100 { ua_offer(ua, 44_100) }
+        ua_offer(ua, low)
+        ua_offer(ua, high)
+        i += 1
+    }
+    if __peek64(ua + UA_RATE) != 0 {
+        __poke32(buf, __peek64(ua + UA_RATE))
+        ua_ask(ua, AC_TO, AC_CUR, clock, 1, 0, 4)
+    }
+    # What it says now is what counts. Some have one rate, and refuse to be told.
+    if ua_ask(ua, AC_FROM, AC_CUR, clock, 1, 0, 4) == 4 { __poke64(ua + UA_RATE, __peek32(buf)) }
+    return ua_rate_worth(ua, __peek64(ua + UA_RATE)) != 0
+}
+
+# Tell the endpoint of a device of version 1. Those with one rate may not know this.
+proc ua_tell_rate(ua) {
+    __poke32(ua_buf(ua), __peek64(ua + UA_RATE))
+    return ua_request(ua, 0x22, AC_CUR, 0x0100, __peek64(ua + UA_ADDRESS), 3)
+}
+
+# === Setting One Up =========================================================
+
+proc ua_set_up(ua, config, length) {
+    alloc dev := __peek64(ua + UA_DEV)
+    alloc iface := __peek64(ua + UA_IFACE)
+    ua_open_ways(ua, config, length)
+    # Setting 0 is that of an interface that rests.
+    ua_request(ua, 1, UR_SET_SETTING, 0, iface, 0)
+    if __peek64(ua + UA_VERSION) == 2 and ua_settle(ua, config, length) == 0 { return 0 }
+    alloc rate := __peek64(ua + UA_RATE)
+    alloc e := __peek64(ua + UA_EXPONENT)
+    alloc usual := __udiv((rate << e) << 16, 8000)
+    __poke64(ua + UA_USUAL, usual)
+    __poke64(ua + UA_NOW, usual)
+    __poke64(ua + UA_SHIFT, -100)
+    # One with its own clock can want a little more than usual.
+    alloc frames := ua_needs(ua, rate)
+    frames := min2(frames + __udiv(frames, 8) + 1, __udiv(ua_fits(ua), ua_frame(ua)))
+    __poke64(ua + UA_FRAMES, frames)
+    alloc place := (frames * ua_frame(ua) + 15) & ~15
+    if place > PAGE_SIZE { return 0 }
+
+    alloc interval := 125 << e                  # us
+    __poke64(ua + UA_GROUP, max2(__lsr(8, e), 1))
+    __poke64(ua + UA_MOST, __udiv(UA_WAIT + interval - 1, interval))
+    __poke64(ua + UA_LEAST, __udiv(UA_WAIT_LEAST + interval - 1, interval))
+    alloc places := min2(__udiv(UA_WAIT * 3 // 2, interval) + 1, UA_RING_MOST - 1)
+    alloc room := __udiv(places - 1, __udiv(PAGE_SIZE, place)) + 1
+    __poke64(ua + UA_PLACES, places)
+    __poke64(ua + UA_PLACE, place)
+    __poke64(ua + UA_BUFS_LEN, room * PAGE_SIZE)
+    # A ring may not cross a border of 64 KiB, so there is a page to spare.
+    __poke64(ua + UA_PAGES, dma_alloc(4 * PAGE_SIZE))
+    __poke64(ua + UA_BUFS, dma_alloc(room * PAGE_SIZE))
+    __poke64(ua + UA_LENS, kcalloc(UA_RING_MOST * 2))
+    __poke64(ua + UA_WORK, kmalloc(UA_WORK_LEN))
+    if __peek64(ua + UA_PAGES) == 0 or __peek64(ua + UA_BUFS) == 0 or __peek64(ua + UA_LENS) == 0 or __peek64(ua + UA_WORK) == 0 { return 0 }
+    alloc ring := __peek64(ua + UA_PAGES) + PAGE_SIZE
+    if (virt_to_phys(ring) & 0xFFFF) == 0xF000 { ring += PAGE_SIZE }
+    ring_reset(ua + UA_RING, ring, places + 1, 1)
+    ring_reset(ua + UA_NEWS_RING, __peek64(ua + UA_PAGES), UA_NEWS_PLACES + 1, 1)
+
+    if usb_open(dev, ua_number(ua, UA_ADDRESS), 1, __peek64(ua + UA_PACKET), __peek64(ua + UA_BURST), e, ua + UA_RING, 0) == 0 { return 0 }
+    if __peek64(ua + UA_NEWS) != 0 {
+        if usb_open(dev, ua_number(ua, UA_NEWS), 5, __peek64(ua + UA_NEWS_PACKET), 0, __peek64(ua + UA_NEWS_EXPONENT), ua + UA_NEWS_RING, 0) == 0 { return 0 }
+    }
+    if ua_request(ua, 1, UR_SET_SETTING, __peek64(ua + UA_SETTING), iface, 0) < 0 { return 0 }
+    if __peek64(ua + UA_ASKS) != 0 { ua_tell_rate(ua) }
+    return 1
+}
+
+# What the controller calls the endpoint whose address is at `field`.
+proc ua_number(ua, field) {
+    alloc address := __peek64(ua + field)
+    return (address & 15) * 2 + __lsr(address, 7)
+}
+
+# See if there is a sound card in the configuration that the device is in. Returns 1 when
+# it can be used, 0 when there is none, and -1 when it does not do as it should.
+proc ua_add(dev, config, length) {
+    alloc ua := kcalloc(UA_SIZE)
+    if ua == 0 { return -1 }
+    if ua_find(ua, dev, config, length) == 0 {
+        kfree(ua)
+        return 0
+    }
+    __poke64(ua + UA_DEV, dev)
+    __poke64(dev + UD_SOUND, ua)                # from here on usb_free frees it
+    if ua_set_up(ua, config, length) == 0 { return -1 }
+    alloc name := dev + UD_NAME
+    if __peek8(name) == 0 { name := omg_cstr("USB sound") }
+    alloc card := snd_add(SND_USB, "USB", name)
+    if card == 0 { return -1 }
+    __poke64(ua + UA_CARD, card)
+    __poke64(dev + UD_KIND, __peek64(dev + UD_KIND) | USB_IS_SOUND)
+    alloc flags := hal_irq_save()
+    __poke64(card + SC_DRIVER, ua)
+    __poke64(ua + UA_NEXT, ua_first)
+    ua_first := ua
+    if snd_card == SND_NONE {
+        snd_card := SND_USB                     # better than the PC's own speaker
+        synth_rate := PCM_RATE
+    }
+    hal_irq_restore(flags)
+    return 1
+}
+
+# The device is gone, or does not play any more. Interrupts are off.
+proc ua_forget(dev) {
+    alloc ua := __peek64(dev + UD_SOUND)
+    if ua == 0 or __peek64(ua + UA_CARD) == 0 { return 0 }
+    alloc at := 0
+    alloc u := ua_first
+    loop u != 0 and u != ua {
+        at := u
+        u := __peek64(u + UA_NEXT)
+    }
+    if at == 0 { ua_first := __peek64(ua + UA_NEXT) } else { __poke64(at + UA_NEXT, __peek64(ua + UA_NEXT)) }
+    if snd_card == SND_USB and ua_first == 0 { snd_card := SND_NONE }
+    __poke64(__peek64(ua + UA_CARD) + SC_DRIVER, 0)
+    snd_gone(__peek64(ua + UA_CARD))
+    __poke64(ua + UA_CARD, 0)
+    return 1
+}
+
+# Once the controller does not know it any more.
+proc ua_free(dev) {
+    alloc ua := __peek64(dev + UD_SOUND)
+    if ua == 0 { return 0 }
+    __poke64(dev + UD_SOUND, 0)
+    dma_free(__peek64(ua + UA_PAGES), 4 * PAGE_SIZE)
+    dma_free(__peek64(ua + UA_BUFS), __peek64(ua + UA_BUFS_LEN))
+    kfree(__peek64(ua + UA_LENS))
+    kfree(__peek64(ua + UA_WORK))
+    return kfree(ua)
+}
+
+# === Samples ================================================================
+
+# Take `count` frames of the card's format to `to`: what the program plays, with the
+# kernel's own notes if this card has them, and silence for what is missing.
+proc ua_take(ua, to, count) {
+    alloc card := __peek64(ua + UA_CARD)
+    alloc sound := 0
+    alloc bytes := count * PCM_FRAME
+    if snd_card == SND_USB and ua == ua_first { sound := pcm_notes(to, count) }
+    alloc got := pcm_take(card, to, bytes, sound, __peek64(ua + UA_QUEUED))
+    if sound == 0 and got < bytes { __memset(to + got, 0, bytes - got) }
+    __poke64(ua + UA_QUIET, sound != 0 or got > 0 ? 0 : __peek64(ua + UA_QUIET) + bytes)
+    __poke64(ua + UA_QUEUED, __peek64(ua + UA_QUEUED) + bytes)
+    return bytes
+}
+
+# Write one frame as the device wants it. What it has more than two channels for stays
+# silent, and with one it gets both sides together.
+proc ua_put(ua, to, left, right) {
+    alloc wide := __peek64(ua + UA_BYTES)
+    alloc channels := __peek64(ua + UA_CHANNELS)
+    if channels == 1 { left := (left + right) >> 1 }
+    ua_put_sample(to, wide, left)
+    if channels > 1 {
+        ua_put_sample(to + wide, wide, right)
+        if channels > 2 { __memset(to + 2 * wide, 0, (channels - 2) * wide) }
+    }
+    return to + channels * wide
+}
+
+proc ua_put_sample(to, wide, v) {
+    if wide == 2 { return __poke16(to, v & 0xFFFF) }
+    if wide == 4 { return __poke32(to, (v & 0xFFFF) << 16) }
+    __poke8(to, 0)
+    return __poke16(to + 1, v & 0xFFFF)
+}
+
+# Make `count` frames for the device at `to`. Returns how many bytes of the card's format
+# they are made of.
+proc ua_make(ua, to, count) {
+    alloc work := __peek64(ua + UA_WORK)
+    alloc rate := __peek64(ua + UA_RATE)
+    alloc i := 0
+    if rate == PCM_RATE {
+        if __peek64(ua + UA_BYTES) == 2 and __peek64(ua + UA_CHANNELS) == 2 { return ua_take(ua, to, count) }
+        alloc plain := ua_take(ua, work, count)
+        loop i < count {
+            to := ua_put(ua, to, pcm_signed16(work + i * 4), pcm_signed16(work + i * 4 + 2))
+            i += 1
+        }
+        return plain
+    }
+    # Another rate: a straight line between two frames of ours.
+    alloc where := __peek64(ua + UA_BETWEEN)
+    alloc before := __peek64(ua + UA_BEFORE)
+    alloc after := __peek64(ua + UA_AFTER)
+    alloc bytes := ua_take(ua, work, __udiv(where + count * PCM_RATE, rate))
+    alloc from := work
+    loop i < count {
+        alloc l := ua_side(before, 0)
+        alloc r := ua_side(before, 16)
+        to := ua_put(ua, to, l + (ua_side(after, 0) - l) * where // rate, r + (ua_side(after, 16) - r) * where // rate)
+        where += PCM_RATE
+        loop where >= rate {
+            where -= rate
+            before := after
+            after := __peek32(from)
+            from += PCM_FRAME
+        }
+        i += 1
+    }
+    __poke64(ua + UA_BETWEEN, where)
+    __poke64(ua + UA_BEFORE, before)
+    __poke64(ua + UA_AFTER, after)
+    return bytes
+}
+
+proc ua_side(frame, shift) {
+    alloc v := __lsr(frame, shift) & 0xFFFF
+    if v >= 32768 { return v - 65536 }
+    return v
+}
+
+# === Playing ================================================================
+#
+# The transfer at place n of the ring has the samples at place n of the buffers. All of
+# this runs with interrupts off, in the timer tick.
+
+proc ua_bell(ua, field) {
+    alloc dev := __peek64(ua + UA_DEV)
+    return xhci_ring_bell(__peek64(dev + UD_HC), __peek64(dev + UD_SLOT), ua_number(ua, field))
+}
+
+proc ua_place(ua, n) {
+    alloc each := __udiv(PAGE_SIZE, __peek64(ua + UA_PLACE))
+    return __peek64(ua + UA_BUFS) + __udiv(n, each) * PAGE_SIZE + __umod(n, each) * __peek64(ua + UA_PLACE)
+}
+
+# Put the samples of one interval into the ring. With `tell`, the controller says when
+# they have been played.
+proc ua_queue(ua, tell) {
+    alloc rest := __peek64(ua + UA_REST) + __peek64(ua + UA_NOW)
+    alloc frames := min2(__lsr(rest, 16), __peek64(ua + UA_FRAMES))
+    __poke64(ua + UA_REST, rest & 0xFFFF)
+    alloc place := __peek64(ua + UA_RING + XR_AT)
+    alloc buf := ua_place(ua, place)
+    __poke16(__peek64(ua + UA_LENS) + place * 2, ua_make(ua, buf, frames))
+    alloc length := frames * ua_frame(ua)
+    # The controller wants to know how many packets that is, less one. The event does not
+    # have to interrupt anybody (bit 9): the tick looks.
+    alloc packets := max2(__udiv(length + __peek64(ua + UA_PACKET) - 1, __peek64(ua + UA_PACKET)), 1)
+    alloc control := (TRB_ISOCH << 10) | TRB_SOON | ((packets - 1) << 16)
+    if tell != 0 { control := control | TRB_IOC | 0x200 }
+    trb_put(ua + UA_RING, virt_to_phys(buf), length, control)
+    if __peek64(ua + UA_COUNT) == 0 { __poke64(ua + UA_OLDEST, place) }
+    __poke64(ua + UA_COUNT, __peek64(ua + UA_COUNT) + 1)
+    return 0
+}
+
+# Keep the ring filled. What the program writes next must follow on what it wrote before,
+# so silence goes in between only when there is no more time.
+proc ua_top_up(ua) {
+    alloc card := __peek64(ua + UA_CARD)
+    alloc group := __peek64(ua + UA_GROUP)
+    alloc added := 0
+    if __peek64(ua + UA_QUIET) >= UA_IDLE and __peek64(card + SC_HAVE) == 0 and ua_has_notes(ua) == 0 { return 0 }
+    loop __peek64(ua + UA_COUNT) + group <= __peek64(ua + UA_MOST) {
+        if __peek64(card + SC_STARTED) != 0 and __peek64(card + SC_HAVE) < ua_need(ua, group) and __peek64(ua + UA_COUNT) >= __peek64(ua + UA_LEAST) { break }
+        alloc i := 1
+        loop i <= group {
+            ua_queue(ua, i == group)
+            i += 1
+        }
+        added += 1
+    }
+    if added == 0 { return 0 }
+    ua_bell(ua, UA_ADDRESS)
+    if __peek64(ua + UA_NEWS) != 0 { ua_listen(ua) }
+    return 0
+}
+
+# How many bytes of the card's format the next `count` intervals are made of.
+proc ua_need(ua, count) {
+    alloc frames := __lsr(__peek64(ua + UA_REST) + __peek64(ua + UA_NOW) * count, 16)
+    return __udiv(__peek64(ua + UA_BETWEEN) + frames * PCM_RATE, __peek64(ua + UA_RATE)) * PCM_FRAME
+}
+
+proc ua_has_notes(ua) {
+    return snd_card == SND_USB and ua == ua_first and synth_busy() != 0
+}
+
+proc ua_tick() {
+    alloc ua := ua_first
+    loop ua != 0 {
+        alloc next := __peek64(ua + UA_NEXT)
+        alloc still := __peek64(ua + UA_COUNT) > 0 ? __peek64(ua + UA_STILL) + 1 : 0
+        __poke64(ua + UA_STILL, still)
+        if still > UA_STUCK {
+            # Whoever plays there would wait for ever.
+            ser_puts("[OMG-OS] USB: a sound card stopped playing")
+            ser_nl()
+            ua_forget(__peek64(ua + UA_DEV))
+        } else {
+            ua_top_up(ua)
+        }
+        ua := next
+    }
+    return 0
+}
+
+# An event for one of its endpoints. Returns whether it was one. After an error these
+# endpoints just go on with the next interval.
+proc ua_on_transfer(ua, endpoint, trb, cc, left) {
+    if __peek64(ua + UA_CARD) == 0 { return 0 }
+    if __peek64(ua + UA_NEWS) != 0 and endpoint == ua_number(ua, UA_NEWS) { return ua_on_news(ua, trb, cc, left) }
+    if endpoint != ua_number(ua, UA_ADDRESS) { return 0 }
+    __poke64(ua + UA_STILL, 0)
+    if cc == CC_DRY {
+        if __peek64(ua + UA_QUIET) == 0 { __poke64(ua + UA_GAPS, __peek64(ua + UA_GAPS) + 1) }
+        return 1
+    }
+    if cc != CC_OK and cc != CC_SHORT { __poke64(ua + UA_LOST, __peek64(ua + UA_LOST) + 1) }
+    # All up to this one have been played.
+    alloc places := __peek64(ua + UA_PLACES)
+    alloc place := (trb - virt_to_phys(__peek64(ua + UA_RING + XR_TRBS))) >> 4
+    if place < 0 or place >= places { return 1 }
+    alloc oldest := __peek64(ua + UA_OLDEST)
+    alloc done := place - oldest
+    if done < 0 { done += places }
+    if done >= __peek64(ua + UA_COUNT) { return 1 }
+    alloc bytes := 0
+    alloc i := 0
+    loop i <= done {
+        bytes += __peek16(__peek64(ua + UA_LENS) + oldest * 2)
+        oldest += 1
+        if oldest == places { oldest := 0 }
+        i += 1
+    }
+    __poke64(ua + UA_OLDEST, oldest)
+    __poke64(ua + UA_COUNT, __peek64(ua + UA_COUNT) - done - 1)
+    __poke64(ua + UA_QUEUED, __peek64(ua + UA_QUEUED) - bytes)
+    pcm_heard(__peek64(ua + UA_CARD), bytes)
+    return 1
+}
+
+# === What It Wants ==========================================================
+
+proc ua_news_at(ua, place) {
+    return __peek64(ua + UA_PAGES) + PAGE_SIZE // 2 + place * 64
+}
+
+proc ua_ask_news(ua) {
+    alloc place := __peek64(ua + UA_NEWS_RING + XR_AT)
+    trb_put(ua + UA_NEWS_RING, virt_to_phys(ua_news_at(ua, place)), min2(__peek64(ua + UA_NEWS_PACKET), 4), (TRB_ISOCH << 10) | TRB_SOON | TRB_IOC | 0x200)
+    __poke64(ua + UA_LISTENS, __peek64(ua + UA_LISTENS) + 1)
+    return 0
+}
+
+# Give it something to fill while there is sound to play.
+proc ua_listen(ua) {
+    if __peek64(ua + UA_LISTENS) >= UA_NEWS_PLACES - 1 { return 0 }
+    loop __peek64(ua + UA_LISTENS) < UA_NEWS_PLACES - 1 { ua_ask_news(ua) }
+    return ua_bell(ua, UA_NEWS)
+}
+
+proc ua_on_news(ua, trb, cc, left) {
+    if cc == CC_DRY or cc == CC_FULL {
+        __poke64(ua + UA_LISTENS, 0)
+        return 1
+    }
+    alloc place := (trb - virt_to_phys(__peek64(ua + UA_NEWS_RING + XR_TRBS))) >> 4
+    if place < 0 or place >= UA_NEWS_PLACES { return 1 }
+    __poke64(ua + UA_LISTENS, max2(__peek64(ua + UA_LISTENS) - 1, 0))
+    alloc n := min2(__peek64(ua + UA_NEWS_PACKET), 4) - left
+    if (cc == CC_OK or cc == CC_SHORT) and n >= 3 {
+        alloc v := __peek32(ua_news_at(ua, place))
+        ua_wants(ua, n == 3 ? v & 0xFFFFFF : v & 0xFFFFFFF)
+    }
+    return 1
+}
+
+# How many frames the device wants: 10.14 bits for each millisecond, or 16.16 for an
+# eighth of one, says the standard. Not all follow it, so the first news shows where the
+# point is. What is far from what it should be does not count.
+proc ua_wants(ua, v) {
+    alloc usual := __udiv(__peek64(ua + UA_RATE) << 16, __peek64(__peek64(ua + UA_DEV) + UD_SPEED) >= USB_HIGH ? 8000 : 1000)
+    if v == 0 { return 0 }
+    alloc shift := __peek64(ua + UA_SHIFT)
+    if shift == -100 {
+        shift := 0
+        loop shift < 24 and (v << shift) < usual - __lsr(usual, 2) { shift += 1 }
+        loop shift > -24 and shift <= 0 and __lsr(v, -shift) > usual + __lsr(usual, 1) { shift -= 1 }
+    }
+    v := shift >= 0 ? v << shift : __lsr(v, -shift)
+    if v < usual - __lsr(usual, 3) or v > usual + __lsr(usual, 3) {
+        __poke64(ua + UA_SHIFT, -100)
+        return 0
+    }
+    __poke64(ua + UA_SHIFT, shift)
+    # From one of the bus's units to one of our intervals.
+    alloc e := __peek64(ua + UA_EXPONENT)
+    if __peek64(__peek64(ua + UA_DEV) + UD_SPEED) < USB_HIGH { e -= 3 }
+    __poke64(ua + UA_NOW, v << e)
+    return 1
+}
+
+# === Showing It =============================================================
+
+# The second line of a card in /proc/asound/cards. Interrupts are off.
+proc ua_about(t, card) {
+    alloc ua := __peek64(card + SC_DRIVER)
+    if ua == 0 { return 0 }
+    text_dec(t, __peek64(ua + UA_RATE))
+    text_say(t, " Hz, ")
+    text_dec(t, __peek64(ua + UA_BYTES) * 8)
+    text_say(t, " bits, ")
+    text_dec(t, __peek64(ua + UA_CHANNELS))
+    text_say(t, __peek64(ua + UA_CHANNELS) == 1 ? " channel, USB Audio " : " channels, USB Audio ")
+    text_dec(t, __peek64(ua + UA_VERSION))
+    if __peek64(ua + UA_NEWS) != 0 { text_say(t, ", with its own clock") }
+    return 1
+}
