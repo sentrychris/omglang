@@ -21,11 +21,13 @@ once, other programs when they are started the next time.
 | `say.omg` | looks up texts, and writes numbers, dates and times |
 | `order.omg` | sorts texts as a dictionary does, and finds them without accents |
 | `keys.omg` | what keys are called: Ctrl+Shift+Left is Strg+Umschalt+Links |
+| `places.omg` | what the places of time zones are called: Europe/Vienna is Wien, Österreich |
 | `keyboards.omg` | what keyboards are called: German (Switzerland) is Deutsch (Schweiz) |
 | `collect.omg` | finds the texts in the programs, for those who translate |
-| `make_formats.omg` | makes `data/CODE.txt` from Unicode's CLDR |
+| `make_formats.omg` | makes `data/CODE.txt` and `data/places` from Unicode's CLDR |
 | `data/CODE.po` | the translations, in the format of GNU gettext |
 | `data/CODE.txt` | months, days, patterns for dates and numbers, names of languages and countries |
+| `data/places/CODE.txt` | the places that time zones are named after, and their countries |
 | `data/texts.pot` | all texts without a translation, the start of a new language |
 
 ## In a program
@@ -146,9 +148,7 @@ msgstr[1] "{n} Dateien in {1}"
 - The terminal, the commands and the installer without a window speak
   English, and so do the [voice](../speech/README.md) that reads the
   screen and what it says between the names of things.
-- Errors inside of TLS, about settings files written by hand, and the names of
-  time zones are in English.
-- The calculator writes a point in numbers whatever the language.
+- Errors inside of TLS and about settings files written by hand are in English.
 - The status line, the panel for finding and the scrollbar of the browser do
   not run from right to left, but the rest of its window does.
 - Digits are 0 to 9 everywhere, also in Arabic and Hindi, and the calendar
