@@ -335,7 +335,8 @@ good "a program is installed" "shapes 1.2.0 is installed: shapes"
 [[ "$out" == *"is not in PATH"* ]] && pass "with a word about PATH" || fail "with a word about PATH" "$out"
 same "it runs" "$("$PKG_BIN/shapes" | tr -d '\r')" "a red circle"
 same "its data is there" "$(cat "$PKG_SHARE/shapes/data.txt")" "some data"
-same "the desktop finds it without PATH" "$(grep Exec "$PKG_SHARE/applications/shapes.desktop")" "Exec=$PKG_BIN/shapes %f
+# A path with a ~ in it, as Windows shortens them, stands in quotes.
+same "the desktop finds it without PATH" "$(grep Exec "$PKG_SHARE/applications/shapes.desktop" | tr -d '"')" "Exec=$PKG_BIN/shapes %f
 TryExec=$PKG_BIN/shapes"
 same "nothing else is left lying around" "$(ls -A "$PKG_SHARE/omg-pkg" "$XDG_CACHE_HOME/omg/packages")" "$(printf '%s:\nshapes.toml\n\n%s:\nbuild\nfiles\nlists' "$PKG_SHARE/omg-pkg" "$XDG_CACHE_HOME/omg/packages")"
 pkg w/net installed
@@ -417,17 +418,19 @@ printf '#!/bin/sh\necho usual\n' > "$PKG_W/usual/shapes"
 chmod +x "$PKG_W/usual/shapes"
 cp "$PKG_W/usual/shapes" "$PKG_W/usual/shapes.exe"
 pkg_path="$PATH"
-PATH="$PKG_BIN:$PKG_W/usual:$pkg_path"
+# in_path DIR: as it stands in PATH, where the bash of Windows wants /c/dir and not C:/dir
+in_path() { if [ -n "$OMG_WINDOWS" ]; then cygpath -u "$1"; else echo "$1"; fi; }
+PATH="$(in_path "$PKG_BIN"):$(in_path "$PKG_W/usual"):$pkg_path"
 pkg w/net install shapes
 bad "a program does not take the place of another one unasked" "--instead installs it"
 pkg w/net install shapes --instead
 good "but it does when somebody says so" "is installed"
-PATH="$PKG_W/usual:$PKG_BIN:$pkg_path"
+PATH="$(in_path "$PKG_W/usual"):$(in_path "$PKG_BIN"):$pkg_path"
 pkg w/net install shapes
 good "it says when another one is found first" "which comes first in PATH"
 # Nothing says where omg is: it is found in PATH, or beside omg-pkg.
 unset OMG
-PATH="$(dirname "$OMG_NATIVE"):$pkg_path"
+PATH="$(in_path "$(dirname "$OMG_NATIVE")"):$pkg_path"
 pkg w/net install shapes
 good "omg is found in PATH" "is installed"
 export OMG="$OMG_NATIVE"
