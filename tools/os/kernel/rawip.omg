@@ -1,0 +1,188 @@
+# tools/os/kernel/rawip.omg
+#
+# Raw sockets (raw-mode x86-64): a program says what is behind the IP header, or makes the
+# header too, and gets every packet that comes in for a protocol, besides whoever else
+# takes it. This is how ping, traceroute and nmap work. Only for programs with
+# CAP_NET_RAW.
+#
+# With IPv4 a program gets the packet with its header, with IPv6 without. SK_LPORT is the
+# protocol here. The answers to packets that a program made up, such as those to a call by
+# TCP, also go to the protocol itself, which knows nothing of them: so TCP refuses them.
+#
+# Everything runs under net_lock, but for what is for tasks.
+
+# IPv6: 1 + where in the data its checksum is, which we work out; 0: nowhere.
+alloc SK_SUM_AT         := SK_SPLIT
+
+# 1: the packet that goes out was made by a program, down to its sums, which can be wrong.
+alloc net_by_hand       := 0
+
+proc raw_open(speaks, proto) {
+    net_acquire()
+    alloc sk := sk_new(SK_RAW, speaks)
+    if sk != 0 {
+        __poke64(sk + SK_PROTO, proto)
+        __poke64(sk + SK_OPTIONS, proto == IP_RAW ? SKO_REUSE | SKO_HEADER : SKO_REUSE)
+        if proto == IP6_ICMP and speaks == SPEAKS_6 { __poke64(sk + SK_SUM_AT, 3) }
+        sk_take_port(sk, proto)
+    }
+    net_release()
+    return sk == 0 ? NET_ENOMEM : sk
+}
+
+# Our address. As with a bound port, it can be changed until the other side is chosen.
+proc raw_bind(sk, addr) {
+    net_acquire()
+    addr_copy(sk + SK_LADDR, addr)
+    return net_release()
+}
+
+# === Receiving ==============================================================
+
+# A packet from `src` to our address `dst`, for every socket that wants its protocol: the
+# `len` bytes at p. `type` is that of an ICMP message, or -1. Returns how many sockets
+# there are for it.
+proc raw_input(proto, src, dst, type, p, len) {
+    alloc many := 0
+    alloc sk := sk_port_first(proto)
+    loop sk != 0 {
+        alloc next := sk_port_next(sk)
+        if __peek64(sk + SK_KIND) == SK_RAW and icmp_takes(sk, proto, src, dst) {
+            many += 1
+            if raw_wants(sk, src, dst, type, p, len) { dg_put(sk, src, 0, dst, p, len) }
+        }
+        sk := next
+    }
+    return many
+}
+
+proc raw_wants(sk, src, dst, type, p, len) {
+    if type >= 0 {
+        return (__peek8(sk + SK_FILTER + __lsr(type, 3)) & (1 << (type & 7))) == 0
+    }
+    if addr_is_v4(dst) or __peek64(sk + SK_SUM_AT) == 0 or net_sums == 0 {
+        return 1
+    }
+    return net_sum_end(net_sum(net_sum_pseudo(src, dst, __peek64(sk + SK_PROTO), len), p, len)) == 0
+}
+
+# A packet from `src` to `dst` did not arrive: every socket that could have sent it learns
+# that. What was behind the header is at p, and the header at fail_head.
+proc raw_failed(proto, src, dst, p) {
+    alloc sk := sk_port_first(proto)
+    loop sk != 0 {
+        if __peek64(sk + SK_KIND) == SK_RAW and icmp_takes(sk, proto, dst, src) {
+            alloc at := (__peek64(sk + SK_OPTIONS) & SKO_HEADER) != 0 ? fail_head : p
+            sk_failed(sk, dst, 0, at, fail_left + p - at)
+        }
+        sk := sk_port_next(sk)
+    }
+    return 0
+}
+
+# === Sending ================================================================
+
+# Send the `len` bytes at `data`. `port`: with IPv6 the protocol can stand there, 0: it does
+# not. Returns `len`, or an error. For tasks. `once` as for udp_send_with.
+proc raw_send(sk, once, addr, port, data, len) {
+    alloc proto := __peek64(sk + SK_PROTO)
+    alloc four := addr_is_v4(addr)
+    if len < 0 or len > IP_MOST {
+        return NET_EMSGSIZE
+    }
+    if four == 0 and port != 0 {
+        if (port != proto and proto != IP_RAW) or port > 255 {
+            return NET_EINVAL
+        }
+        proto := port
+    }
+    alloc made := (__peek64(sk + SK_OPTIONS) & SKO_HEADER) != 0
+    net_acquire()
+    alloc r := dg_everybody(sk, addr)
+    if r == 0 { r := dg_begin(sk, once, addr, 0, made ? 0 : len) }
+    if r == 0 {
+        net_by_hand := 1
+        if made {
+            r := raw_send_made(addr, data, len)
+        } else {
+            r := raw_send_data(sk, proto & 255, addr, data, len)
+        }
+        net_by_hand := 0
+        lo_settle()
+    }
+    net_release()
+    return r == 1 ? len : r
+}
+
+# Behind a header of ours.
+proc raw_send_data(sk, proto, addr, data, len) {
+    alloc m := net_tx + IP_PAYLOAD
+    alloc at := __peek64(sk + SK_SUM_AT) - 1
+    if raw_allowed(proto, addr, data, len) == 0 {
+        return NET_EPERM
+    }
+    mem_copy(m, data, len)
+    if at >= 0 and addr_is_v4(addr) == 0 {
+        if at + 2 > len {
+            return NET_EINVAL
+        }
+        __poke16(m + at, 0)
+        alloc sum := net_sum_end(net_sum(net_sum_pseudo(dg_src, addr, proto, len), m, len))
+        __poke16(m + at, sum == 0 and proto == IP_UDP ? 0xFFFF : sum)
+    }
+    return dg_send(proto, addr, len)
+}
+
+# With a header of the program's own. For IPv4 we put in what it cannot know: the length,
+# the sum, and our address and a number when it has left them out. The way is that to
+# `addr`, whatever the header says.
+proc raw_send_made(addr, data, len) {
+    alloc four := addr_is_v4(addr)
+    alloc size := four ? IP_HDR : IP6_HDR
+    alloc h := net_tx + IP_PAYLOAD - size
+    if len > ip_line_room(addr) + size {
+        return NET_EMSGSIZE
+    }
+    if len < size {
+        return NET_EINVAL
+    }
+    mem_copy(h, data, len)
+    alloc proto := __peek8(h + 6)
+    if four {
+        size := (__peek8(h) & 15) * 4
+        if size < IP_HDR or size > len {
+            return NET_EINVAL
+        }
+        put_be16(h + 2, len)
+        if __peek16(h + 4) == 0 {
+            put_be16(h + 4, ip_next_id & 0xFFFF)
+            ip_next_id += 1
+        }
+        if __peek32(h + 12) == 0 { put_be32(h + 12, addr_v4(dg_src)) }
+        __poke16(h + 10, 0)
+        __poke16(h + 10, net_sum_end(net_sum(0, h, size)))
+        proto := __peek8(h + 9)
+    }
+    if raw_allowed(proto, addr, h + size, len - size) == 0 {
+        return NET_EPERM
+    }
+    dg_way(1)
+    alloc r := 0
+    if four {
+        alloc to := addr_v4(addr)
+        r := ip4_out(h, len, get_be32(h + 12), to, ip_stays(net_is_ours(to), __lsr(to, 24) == 127))
+        if proto == IP_ICMP and r != NET_ENETUNREACH { tally_icmp_out(AT_ICMP4, __peek8(h + size)) }
+    } else {
+        r := ip6_out(h, len, h + 8, addr, __peek8(h + 7), ip_stays(ip6_is_ours(addr), addr_is_inside(addr)))
+        if proto == IP6_ICMP and r != NET_ENETUNREACH { tally_icmp_out(AT_ICMP6, __peek8(h + size)) }
+    }
+    dg_way(0)
+    return tally_sent(four ? AT_IP4 : AT_IP6, size, len - size, r)
+}
+
+# Whether the firewall lets it out. The port is where TCP and UDP have it.
+proc raw_allowed(proto, addr, data, len) {
+    alloc port := 0
+    if (proto == IP_TCP or proto == IP_UDP) and len >= 4 { port := get_be16(data + 2) }
+    return fw_out(proto == IP6_ICMP ? IP_ICMP : proto, addr, port) == 0
+}

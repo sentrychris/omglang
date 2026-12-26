@@ -237,7 +237,8 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/net.omg`](kernel/net.omg) | The network interface: the `sys/netd` task that takes frames from the card, counters, the lock of the network code |
 | [`tools/os/kernel/ip.omg`](kernel/ip.omg) | ARP with a cache, IPv4, UDP sockets, and packets to the machine itself |
 | [`tools/os/kernel/sockets.omg`](kernel/sockets.omg) | All sockets of the network, and how one is found among very many: by port, and by both ends of a connection |
-| [`tools/os/kernel/icmp.omg`](kernel/icmp.omg) | ICMP: answers pings, reports closed ports, tells the socket whose packet did not arrive, and the sockets of `ping` and `traceroute` |
+| [`tools/os/kernel/icmp.omg`](kernel/icmp.omg) | ICMP: answers pings, reports closed ports, tells the socket whose packet did not arrive, and the sockets of `ping` |
+| [`tools/os/kernel/rawip.omg`](kernel/rawip.omg) | Raw sockets: programs that make packets themselves, down to the IP header, and get all that come in for a protocol, as `traceroute` and `nmap` do |
 | [`tools/os/kernel/ip6.omg`](kernel/ip6.omg) | IPv6 and ICMPv6 |
 | [`tools/os/kernel/frag.omg`](kernel/frag.omg) | Packets that arrive in pieces, IPv4 and IPv6 |
 | [`tools/os/kernel/nd.omg`](kernel/nd.omg) | How the machine finds its way in an IPv6 network by itself: its own addresses, routers and neighbours |

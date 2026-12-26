@@ -599,6 +599,7 @@ alloc lo_count          := 0               # packets in it
 alloc lo_packets        := 0               # and ever,
 alloc lo_bytes          := 0
 alloc lo_now            := 0               # 1: the packet that is looked at is from here
+alloc net_sums          := 1               # 0: and it came from the kernel, so all of it is right
 
 # At which card the packet that is looked at has come in. What this machine sends to a
 # group, or to everybody, comes back to it as if the network card had brought it.
@@ -624,7 +625,7 @@ proc lo_send(pkt, len, card) {
         __poke64(lo_ring + at, 0)
         at := 0
     }
-    __poke64(lo_ring + at, len | (card << 32))
+    __poke64(lo_ring + at, len | (card << 32) | (net_by_hand << 40))
     mem_copy(lo_ring + at + 8, pkt, len)
     lo_in += skip + need
     lo_count += 1
@@ -640,7 +641,8 @@ proc lo_poll() {
     loop n > 0 {
         alloc b := lo_ring + (lo_out & (LO_SIZE - 1))
         alloc len := __peek32(b)
-        net_in_card := __peek32(b + 4)
+        net_in_card := __peek8(b + 4)
+        net_sums := __peek8(b + 5)
         if len == 0 {
             lo_out += LO_SIZE - (lo_out & (LO_SIZE - 1))
             continue
@@ -655,6 +657,7 @@ proc lo_poll() {
         n -= 1
     }
     lo_now := 0
+    net_sums := 1
     net_in_card := NET_IFACE
     return 0
 }
@@ -752,16 +755,19 @@ proc sk_send(sk, proto, src, dst, len) {
 
 # A datagram, with what dg_begin has found out.
 proc dg_send(proto, addr, len) {
-    net_via := dg_via
-    net_us := dg_us
-    net_only := dg_only
-    net_near := dg_near
+    dg_way(1)
     alloc r := ip_send_with(dg_cut, dg_hops, dg_tos, proto, dg_src, addr, len)
-    net_via := NET_IFACE
-    net_us := 0
-    net_only := 0
-    net_near := 0
+    dg_way(0)
     return r
+}
+
+# From now on, packets take the way that dg_begin has found; and with 0 the usual one.
+proc dg_way(on) {
+    net_via := on ? dg_via : NET_IFACE
+    net_us := on ? dg_us : 0
+    net_only := on ? dg_only : 0
+    net_near := on ? dg_near : 0
+    return 0
 }
 
 # Whether a packet does not leave this machine: it is for us, unless the socket only uses
@@ -796,7 +802,7 @@ proc ip4_send(proto, src, dst, len) {
     alloc id := ip_next_id & 0xFFFF
     ip_next_id += 1
     alloc room := len
-    if proto != IP_TCP { room := ip_room_for(net_cut, dst) }
+    if proto != IP_TCP or net_by_hand { room := ip_room_for(net_cut, dst) }
     if len <= room {
         # Whether routers may split it.
         alloc keep := net_cut >= CUT_HERE and net_cut <= CUT_PROBE
@@ -822,7 +828,7 @@ proc ip4_sent(proto, len, r) {
     if proto == IP_ICMP and r != NET_ENETUNREACH {
         tally_icmp_out(AT_ICMP4, __peek8(net_tx + IP_PAYLOAD))
     }
-    return tally_sent(AT_IP4, proto == IP_IGMP ? IP_HDR + 4 : IP_HDR, len, r)
+    return tally_sent(AT_IP4, proto == IP_IGMP and net_by_hand == 0 ? IP_HDR + 4 : IP_HDR, len, r)
 }
 
 # One packet, whose data is at `at`. Before that is room for the headers. `split` is what
@@ -833,12 +839,11 @@ proc ip4_put(at, proto, src, dst, len, id, split) {
         return NET_EMSGSIZE
     }
     alloc size := IP_HDR
-    if proto == IP_IGMP {
+    if proto == IP_IGMP and net_by_hand == 0 {
         size += 4                           # with "routers should look at it"
         put_be32(at - 4, 0x94040000)
     }
     alloc h := at - size
-    alloc frame := h - ETH_HDR
     __poke8(h, 0x40 | __lsr(size, 2))
     __poke8(h + 1, net_tos)
     put_be16(h + 2, size + len)
@@ -850,21 +855,27 @@ proc ip4_put(at, proto, src, dst, len, id, split) {
     put_be32(h + 12, src)
     put_be32(h + 16, dst)
     __poke16(h + 10, net_sum_end(net_sum(0, h, size)))
+    return ip4_out(h, size + len, src, dst, ours)
+}
 
+# The packet of `len` bytes at h goes to `dst`. Before it is room for the header of
+# Ethernet. `ours`: it stays in this machine.
+proc ip4_out(h, len, src, dst, ours) {
+    alloc frame := h - ETH_HDR
     if ours != 0 {
-        return lo_send(h, size + len, IFACE_LO)
+        return lo_send(h, len, IFACE_LO)
     }
     alloc group := __lsr(dst, 28) == 14
-    if group { tally_many(AT_IP4 + IpCount.out_mcast, size + len) }
+    if group { tally_many(AT_IP4 + IpCount.out_mcast, len) }
     if group and net_via == IFACE_LO {
-        return lo_send(h, size + len, IFACE_LO)
+        return lo_send(h, len, IFACE_LO)
     }
     if net_present == 0 {
         return NET_ENETUNREACH
     }
     __memcpy(frame + 6, net_mac, 6)
     put_be16(frame + 12, ETH_IP)
-    alloc total := ETH_HDR + size + len
+    alloc total := ETH_HDR + len
     if group or net_is_broadcast(dst) != 0 {
         __memset(frame, 0xFF, 6)
         alloc back := net_us != 0 and src != 0
@@ -872,9 +883,9 @@ proc ip4_put(at, proto, src, dst, len, id, split) {
             mg_mac_of(frame, addr_set_v4(mg_scratch, dst))
             if back { back := mg_is_ours4(NET_IFACE, dst) }
         } else {
-            tally_many(AT_IP4 + IpCount.out_bcast, size + len)
+            tally_many(AT_IP4 + IpCount.out_bcast, len)
         }
-        if back { lo_send(h, size + len, NET_IFACE) }
+        if back { lo_send(h, len, NET_IFACE) }
         if __peek8(h + 8) == 0 {
             return 1                        # not even over the cable
         }
@@ -1026,7 +1037,14 @@ proc ip_input(h, len) {
     alloc plen := total - hlen
     net_in_hops := __peek8(h + 8)
     net_in_tos := __peek8(h + 1)
-    if proto == IP_UDP or proto == IP_TCP or proto == IP_ICMP or proto == IP_IGMP {
+    # Raw sockets get a copy, with the header.
+    alloc raw := 0
+    if proto != IP_ICMP {
+        raw := raw_input(proto, ip_src, ip_dst, -1, h, total)
+    } elif plen >= 8 {
+        raw_input(proto, ip_src, ip_dst, __peek8(p), h, total)
+    }
+    if raw or proto == IP_UDP or proto == IP_TCP or proto == IP_ICMP or proto == IP_IGMP {
         tally(AT_IP4 + IpCount.in_delivers)
     } else {
         tally(AT_IP4 + IpCount.in_unknown_protos)
@@ -1052,7 +1070,7 @@ proc ip_input(h, len) {
     if proto == IP_TCP {
         return tcp_input(ip_src, ip_dst, p, plen)
     }
-    if fw_silent(proto, ip_src, 0) != 0 {
+    if raw or fw_silent(proto, ip_src, 0) != 0 {
         return 0
     }
     return icmp_complain(h, ICMP_UNREACHABLE, 2)
@@ -1221,7 +1239,7 @@ alloc SK_RADDR          := 936
 alloc SK_SPEAKS         := 952             # SPEAKS_*
 alloc SK_SHUT           := 968             # 1: reads no more, 2: writes no more (not for TCP), 3: both
 
-alloc SK_PROTO          := 1056            # for SK_PING and SK_RAW: IP_ICMP or IP6_ICMP
+alloc SK_PROTO          := 1056            # for SK_PING and SK_RAW: the protocol behind IP
 alloc SK_FILTER         := 1064            # 32 bytes: a bit for each type of ICMP message not to get
 alloc SK_WHY            := 1096            # why packets did not arrive: icmp.omg
 alloc SK_WHY_COUNT      := 1104
@@ -1264,7 +1282,7 @@ alloc SK_HELD           := 2064            # several calls (dgheld.omg). TCP has
                                            # from 2024 on: tcp.omg
 
 alloc SK_UDP            := 1               # SK_TCP is in tcp.omg
-alloc SK_PING           := 3               # and these two in icmp.omg
+alloc SK_PING           := 3               # in icmp.omg, and the next in rawip.omg
 alloc SK_RAW            := 4
 
 alloc UK_ERROR          := 96              # its partner cannot be reached, told once
@@ -1323,6 +1341,7 @@ alloc SKO_NO_SUM6       := 1 << 44         # as SKO_NO_SUM, for IPv6,
 alloc SKO_NO_SUM6_IN    := 1 << 45         # and it takes such datagrams
 alloc SKO_JOINED        := 1 << 46         # only kept: we never join datagrams that came in
 alloc SKO_CORK          := 1 << 47         # datagrams wait until the program says so
+alloc SKO_HEADER        := 1 << 48         # raw: what it sends has its IP header already
 
 # What one datagram can be sent with, instead of what its socket has.
 alloc ONCE_FROM         := 0
@@ -1758,6 +1777,15 @@ proc udp_may(sk, addr) {
     return net_is_broadcast(addr_v4(addr)) == 0
 }
 
+# The same for one datagram, or an error: without an address of our own there is no everybody
+# either.
+proc dg_everybody(sk, addr) {
+    if udp_may(sk, addr) {
+        return 0
+    }
+    return net_ip == 0 and __peek64(sk + SK_CARD) == 0 ? NET_ENETUNREACH : NET_EACCES
+}
+
 # What a datagram is sent with: from which address, and two fields of its header.
 alloc dg_src            := 0
 alloc dg_hops           := 0
@@ -1846,7 +1874,12 @@ proc dg_begin(sk, once, addr, port, size) {
     }
     # Every piece needs a place in the card's queue.
     if size > room and room < LO_ROOM { net_wait_for_card(__udiv(size, room - 16) + 2) }
-    alloc err := udp_take_error(sk)
+    # Why the last one did not arrive. A raw socket is only told when it reads, or when it
+    # makes the headers, as on Linux.
+    alloc err := 0
+    if __peek64(sk + SK_KIND) != SK_RAW or (__peek64(sk + SK_OPTIONS) & SKO_HEADER) != 0 {
+        err := udp_take_error(sk)
+    }
     if err != 0 {
         tally(ip_at(addr) + IpCount.out_discards)
         return err
@@ -1922,11 +1955,9 @@ proc udp_send_with(sk, once, addr, port, data, len) {
     if port <= 0 or port > 65535 {
         return NET_EINVAL
     }
-    if udp_may(sk, addr) == 0 {
-        return NET_EACCES
-    }
     net_acquire()
-    alloc r := dg_begin(sk, once, addr, port, UDP_HDR + len)
+    alloc r := dg_everybody(sk, addr)
+    if r == 0 { r := dg_begin(sk, once, addr, port, UDP_HDR + len) }
     if r == 0 { r := fw_send(sk, addr, port) }
     if r < 0 {
         net_release()
@@ -2082,8 +2113,8 @@ proc udp_input(src, dst, u, len) {
     }
     # Only with IPv4 it may be without a checksum, unless the program has said that it is
     # fine with IPv6 too.
-    alloc bare := lo_now == 0 and __peek16(u + 6) == 0 and addr_is_v4(dst) == 0
-    if lo_now == 0 and __peek16(u + 6) != 0 {
+    alloc bare := net_sums and __peek16(u + 6) == 0 and addr_is_v4(dst) == 0
+    if net_sums and __peek16(u + 6) != 0 {
         if net_sum_end(net_sum(net_sum_pseudo(src, dst, IP_UDP, ulen), u, ulen)) != 0 {
             ip_rx_bad += 1
             tally_udp_sum(at)
