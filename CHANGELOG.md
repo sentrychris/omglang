@@ -6,6 +6,12 @@ larger changes are listed; the pull requests have the rest.
 
 ## Unreleased
 
+- L44. Programs can catch `ValueError` for malformed JSON, CSV, regular
+  expressions, hex and Base64, `TypeError` for unsupported types, and
+  `IndexError` for a read or write outside a byte buffer. Handlers that
+  caught only `RuntimeError` for those cases need to change. The tools
+  and the formatter now keep the original error when passing it on after
+  cleanup.
 - OMG OS: the computer goes to sleep also when a program has an alarm that
   rings all the time. Before, that could be refused after five seconds.
 - The file manager: a disk that is chosen with the arrow keys stays chosen

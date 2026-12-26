@@ -22,24 +22,38 @@ requests brought:
   `raise()`, and tracebacks that keep where an error began
   ([ADR 42](../adr/0042-errors-have-kinds.md)).
 
+## Since 0.2.0
+
+L44. In `json`, `bytes`, `csv` and `regex`, handle malformed input with
+`except err: ValueError`, unsupported types with `TypeError` and byte reads
+or writes outside the buffer with `IndexError`. The tests in
+[`stdlib_data`](../../tests/conformance/stdlib_data.omg) include an offset
+of 2^63 − 1. Adding the width to it used to overflow in the check itself.
+The standard library now uses `raise(kind, text)` in place of the VM's
+private helpers. In the tools and the formatter, `raise()` after cleanup
+keeps the original kind and message. `std/workers` still reports which
+item failed in a new RuntimeError.
+
+### Nested handlers
+
+L46. In a copy of [error_passed_on.omg](../../tests/conformance/fail/error_passed_on.omg),
+insert `try { raise("CleanupError", "ignored") } except { }` immediately
+before `raise()` in `again`. The VM, native, C and JavaScript all report
+`ConfigError`, but the traceback ends at `again` and omits `read`. Each
+runtime remembers the most recently caught error's frames. The outer
+handler needs its own copy. Check the frame list as well as the kind.
+
 ## Next, in this order
 
-1. **Use kinds of errors in `std/`.** `json`, `bytes`, `csv` and `regex` raise a
-   RuntimeError with `panic(...)` for everything. A text that is wrong should be a
-   ValueError, an argument of the wrong type a TypeError, an offset outside an
-   IndexError. The other modules call `_omg_vm_value_error_handle("...")` and
-   `_omg_vm_type_error_handle("...")`, which `raise("ValueError", ...)` replaces. It was
-   tried: only `tests/conformance/stdlib_data` changes its stated answers. Look for programs
-   that cut `"RuntimeError: "` off a message before showing it.
-2. **Use `raise()` in the tools** where a handler tidies up and raises again:
-   `git grep -nE 'raise\((e|err)\)'`. In `src/` too, now that `bin/` knows it.
-3. Of the 1,800 `except` blocks in the repository nearly all take every error. Where one means a
+1. L37. Add types to the shared libraries in `tools/lib` and `tools/ui` and to
+   the toolchain. Start with a module and check the programs that import it.
+2. Of the 1,800 `except` blocks in the repository nearly all take every error. Where one means a
    missing key or a missing file, say so.
-4. Errors at run time name a line and no column. Fields of classes cannot have types
+3. Errors at run time name a line and no column. Fields of classes cannot have types
    ([ADR 13](../adr/0013-optional-types.md)). `src/` has few types itself.
-5. Workers on Windows (`std/workers` works one after the other there). Compression, TLS and HTTP are
+4. Workers on Windows (`std/workers` works one after the other there). Compression, TLS and HTTP are
    in `tools/lib`, not in `std/`.
-6. Speed: `rt_index` with a dict and a text, `length(self.x)`, `list_pop` and `has_key` in place,
+5. Speed: `rt_index` with a dict and a text, `length(self.x)`, `list_pop` and `has_key` in place,
    growing in place for variables that closures share and for fields. Kernels for ARM
    go through C.
 

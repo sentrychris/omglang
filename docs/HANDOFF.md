@@ -14,6 +14,11 @@ one that was published. What was mended after it stands in [CHANGELOG.md](../CHA
 "Unreleased". Nothing is half merged. Work starts at the top of the
 [backlog](../BACKLOG.md), in any lane.
 
+After the handoff, L44 put the error kinds of ADR 42 to use in the
+standard library and the tools. See [the language handoff](handoff/language.md)
+for the change to handlers and the next work. The release tag still points
+to the earlier code.
+
 ## Start here
 
 1. [AGENTS.md](../AGENTS.md): the rules, the commands, the map of the

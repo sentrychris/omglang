@@ -638,9 +638,10 @@ facts x > 0                           # like `assert x > 0` — fails as Asserti
 catchable with try/except. `exit_with_error("msg")` prints to stderr verbatim
 (no kind prefix) and exits 1; mostly used by `vm.omg`.
 
-`raise()` in an `except` block raises the error that was caught again, as if
-nobody had caught it. Its kind and text stay what they were, and the traceback
-shows where it began:
+`raise()` in an `except` block passes on the original error with its kind
+and message intact. The traceback shows where the error began. If the
+handler catches another error before calling `raise()`, the traceback can
+lose that location ([L46](handoff/language.md#nested-handlers)).
 
 ```omg
 try {
@@ -710,6 +711,24 @@ The modules say with [types](#types-where-you-want-them) what their procs take a
 `omg --check` finds a wrong call without running it
 (`argument 1 of trim() must be String, not Int`), and one that is
 reached raises a TypeError that names the parameter.
+
+In `std/json`, `std/csv`, `std/regex` and `std/bytes`, malformed input
+raises `ValueError`. A value of the wrong type, such as a proc passed to
+`json.stringify`, raises `TypeError`. Reading or writing an integer that
+doesn't fit at the given byte offset raises `IndexError` before any bytes
+are changed. You can handle just the failure you expect.
+
+```omg
+import "std/json" as json
+
+proc try_json(text) {
+    try {
+        return {ok: true, value: json.parse(text)}
+    } except err: ValueError {
+        return {ok: false, error: err}
+    }
+}
+```
 
 See [`examples/stdlib_tour.omg`](../examples/stdlib_tour.omg) for a
 pipeline combining `toml`, `cli`, `regex`, `set`, `heap`, `url`,

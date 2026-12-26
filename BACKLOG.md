@@ -25,9 +25,9 @@ once there is one), *after* or *blocked by* another item, which it needs
 first, or *needs a person*. Finished items move to
 [CHANGELOG.md](CHANGELOG.md).
 
-**On 2026-12-26 all work stopped at a stable state.** Nothing is taken. The
-list below is what was open then; [docs/HANDOFF.md](docs/HANDOFF.md) says how
-to go on, and the pages in [docs/handoff/](docs/handoff/README.md) have for
+The list below tracks what remains after the handoff of 2026-12-26.
+[docs/HANDOFF.md](docs/HANDOFF.md) says how to go on, and the pages in
+[docs/handoff/](docs/handoff/README.md) have for
 each part what comes next in more detail than fits here.
 
 ## Next
@@ -36,14 +36,14 @@ If you do only one thing in a lane, do this one:
 
 | Lane | Next | Why |
 | ---- | ---- | --- |
-| L | L44 | Programs can tell errors apart since ADR 42, and the standard library does not help them yet |
+| L | L37 | Types in the libraries that many programs import let `omg --check` catch mistakes before those programs run |
 | K | T9, then K51 | Nobody has seen OMG OS on a real PC. What that shows comes before everything else in this lane |
 | D | K27 | The same, for network cards |
 | G | G45, G46 | The system can sleep and writes down what crashed, and the desktop says neither |
 | I | I9 | No update can be published without a key |
 | T | T28 | The browser runs what strangers write with all rights of the user |
 
-**Numbers.** New items take the next free one: L46, K54, D4, G55, I12, T33, P2.
+**Numbers.** New items take the next free one: L47, K54, D4, G55, I12, T33, P2.
 New decisions: 44.
 
 ## What only a person can do
@@ -61,8 +61,8 @@ New decisions: 44.
 
 | Item | Size | State | What, and when it is done |
 | ---- | ---- | ----- | ------------------------- |
-| L44 | S | open | **Kinds of errors in `std/`.** `json`, `bytes`, `csv` and `regex` raise a RuntimeError for everything. A wrong text should be a ValueError, a wrong type a TypeError, a place outside an IndexError. Tried once: only `tests/conformance/stdlib_data` changes. Then `raise()` where the tools raise an error again ([language](docs/handoff/language.md)) |
 | L37 | M | `std/` is finished | **Types in the toolchain itself.** `src/` has few, `tools/lib` and `tools/ui`, which most programs import, none |
+| L46 | S | open | **Keep the original traceback through nested handlers.** If cleanup catches another error, `raise()` can point at the handler. Keep the frames of the outer error on all four back ends, even when the two errors have identical text. See the [reproducer](docs/handoff/language.md#nested-handlers). |
 | L22 | S | open, put off | **Memory after a caught error, in C builds.** Machine code gives everything back. Through C the variables of the procs that were left stay in memory: 111 to 1,081 bytes for each error. A trial with `__attribute__((cleanup))`, `-fexceptions` and `_Unwind_ForcedUnwind` works with gcc and clang, not with MinGW. It costs 5 µs for an error instead of 0.16, and clang takes 160 s for `omg` instead of 130 |
 | L24 | S | mostly finished | **`omg` through C takes `gcc -O1` 311 seconds**, because of a few very large functions. Matters to every system that has no binary of its own. Not measured again since large tables became data |
 | L31 | S | open | **Dead keys in windows of the runtime.** On other X servers `´` and `e` make `e` in a program that uses `window_open`. Windows of the toolkit have them, and so does everything on the desktop of OMG |
