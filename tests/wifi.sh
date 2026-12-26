@@ -56,6 +56,16 @@ wf_until() {
     done
     echo "it never says: $1"
 }
+# wf_says <text> <count>: until the service, or who tells it about the computer, has said that
+# so many times. Ten seconds are enough: a computer goes to sleep whenever it likes.
+wf_says() {
+    local i
+    for i in $(seq 100); do
+        [ "$(grep -c "$1" "$WF_W/serving.out")" -ge "$2" ] && return
+        sleep 0.1
+    done
+    echo "it never says $1 for the $2. time"
+}
 {
     wf_do
     "$WF_W/serving" "$WF_W/root" > "$WF_W/serving.out" 2>&1 &
@@ -110,12 +120,25 @@ wf_until() {
     wf_do join Cafe
     touch "$WF_W/root/plugged"
     wf_until "Connected with Cafe"
+    echo "== the computer sleeps, twice, and who says so comes later than this service"
+    for wf_i in 1 2; do
+        touch "$WF_W/root/power"
+        wf_says "power: {.wait" "$wf_i"
+        touch "$WF_W/root/sleep"
+        wf_says "power: {.ready" "$wf_i"
+        wf_do | head -n 2
+        rm "$WF_W/root/sleep"
+        wf_until "Connected with Cafe"
+        rm "$WF_W/root/power"
+        sleep 0.2
+    done
     wf_do --wrong
     kill "$wf_pid"
     wait "$wf_pid" 2>/dev/null
 } > "$WF_W/service.out" 2>&1
 assert_eq "what it says, and to whom" "" "$(diff tests/wifi/service.expected "$WF_W/service.out")"
-assert_eq "frames get through when the computer is in a network" "true false true false true false true false true false true" \
+assert_eq "frames get through when the computer is in a network" "true false true false true false true false true false true false true false true" \
     "$(sed -n 's/^carrier //p' "$WF_W/serving.out" | xargs)"
+assert_eq "the access point hears each time that the computer goes to sleep" "2" "$(grep -c '^Cafe: .*is in, leaves$' "$WF_W/serving.out")"
 assert_eq "only root can read the passwords" "-rw-------" "$(ls -l "$WF_W/root/networks.json" | cut -c1-10)"
 fi
