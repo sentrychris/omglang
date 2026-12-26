@@ -1,4 +1,4 @@
-<!-- Translated from English page 654df2c0. -->
+<!-- Translated from English page cd50ace4. -->
 
 # Bir şey ters gittiğinde
 
@@ -30,6 +30,8 @@ Ayarların “Ağ” sayfası bilgisayarın ne bildiğini söyler. Terminalde:
 
 - `card none`: ağ kartı yok ya da OMG OS’nin tanımadığı bir kart.
 - `link down`: kabloya bakın.
+- Wi-Fi: [omg-wifi](../commands/omg-wifi.md) durumun ne olduğunu ve en son neyin ters gittiğini
+  söyler.
 - `state asking`: yönlendirici henüz bir adres vermedi. Açık mı?
 - `state taken`: elle yazılan adres başka bir bilgisayarda.
 - Bir sayfa adıyla açılmıyor ama başkaları açılıyor: olmayan sunucudur, ağınız değil.

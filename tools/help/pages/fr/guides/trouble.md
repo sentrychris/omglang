@@ -1,4 +1,4 @@
-<!-- Translated from English page 654df2c0. -->
+<!-- Translated from English page cd50ace4. -->
 
 # Quand quelque chose ne va pas
 
@@ -36,6 +36,7 @@ La page « Réseau » des paramètres dit ce que l’ordinateur sait. Dans le te
 
 - `card none`: il n’y a pas de carte réseau, ou OMG OS ne la connaît pas.
 - `link down`: regardez le câble.
+- Wi-Fi : [omg-wifi](../commands/omg-wifi.md) dit où il en est et ce qui a échoué en dernier.
 - `state asking`: le routeur n’a pas encore donné d’adresse. Est-il allumé ?
 - `state taken`: un autre ordinateur a l’adresse qui a été tapée à la main.
 - Une page ne s’ouvre pas par son nom, mais d’autres oui : c’est le serveur qui est absent, pas

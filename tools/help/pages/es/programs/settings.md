@@ -1,4 +1,4 @@
-<!-- Translated from English page 785e1e64. -->
+<!-- Translated from English page 049a1ab5. -->
 
 # Configuración
 
@@ -13,7 +13,8 @@ red y las personas.
   logotipo
 - **Fecha y hora**: 24 o 12 horas, y su lugar
 - **Sonido**: a qué volumen, para todo y para cada programa que suena
-- **Red**: cómo está conectado el equipo; la dirección viene del router, o la escribe usted
+- **Red**: cómo está conectado el equipo, y las redes inalámbricas; la dirección viene del
+  router, o la escribe usted
 - **Personas**: su nombre y contraseña, y quién más usa el equipo
 - **Disco cifrado**: las contraseñas que abren el disco cuando arranca el equipo, y una clave
   de recuperación. Solo donde los archivos están cifrados

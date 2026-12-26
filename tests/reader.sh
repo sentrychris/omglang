@@ -103,7 +103,7 @@ rd_run() {
     { cat "$at/heard"; desktop_log "$at/log"; } 2>&1 |
         sed -E -e "s|$at|DIR|g" -e "s|$REPO_ROOT|REPO|g" -e 's/ [0-9]{2}:[0-9]{2}, button, .*/ TIME, button, DATE/' -e 's/, table, [A-Z][a-z]+ [0-9]{4}$/, table, MONTH/' \
         -e 's/, Today [0-9]{2}:[0-9]{2}, /, TODAY, /' -e '/^[0-9]+ Line [0-9]+ has /d' -e 's/^([0-9]+) (January|February|March|April|May|June|July|August|September|October|November|December) [0-9]{4}$/\1 MONTH/' \
-        -e 's/[0-9.]+ [kM]B/ROOM/g' -e '/ROOM/s/[0-9]+%/PART/' > "$RD/$1.out"
+        -e 's/[0-9.]+ [kM]B/ROOM/g' -e '/ROOM/s/[0-9]+%/PART/' -e 's/(says nonsense: [A-Za-z]+): .*/\1/' > "$RD/$1.out"
 }
 
 # rd_soundd, rd_until <line> <file>, rd_speaking: for the voice

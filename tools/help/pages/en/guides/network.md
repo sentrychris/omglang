@@ -3,12 +3,28 @@
 How the computer gets on the network, and who may call it.
 
 With a cable to a router nothing is to be done: the router gives the computer an
-address. Wireless cards do not work yet.
+address. The wireless cards inside of computers do not work yet, but there is
+Wi-Fi with an adapter for USB, see below.
 
 - The page "Network" of the [settings](../programs/settings.md) shows how the computer is
   connected. There you also give it an address by hand, if somebody has told you to.
 - The [web browser](../programs/browser.md) opens pages.
 - When it does not work, see [When something goes wrong](trouble.md).
+
+## Wireless networks
+
+With an adapter for Wi-Fi that OMG OS knows there is a sign in the bar. A click on it lists
+the networks that are here; choose yours, type its password, and the computer joins it from
+then on by itself. "Forget" makes it forget the network and the password. The page "Network"
+of the settings has the same list, and in the terminal it is [omg-wifi](../commands/omg-wifi.md).
+
+- The computer knows only adapters with the chip MT7601U so far. **Nobody has tried one with
+  a real radio yet**, so please tell us how it went.
+- This chip needs a file of its maker that does not come with OMG OS. The page "Network"
+  says where the file is, and has a button to hand it in.
+- WPA2 and WPA3 with a password work, and networks without one. Those of companies, where
+  each person has a name and a password, do not yet, and WEP never will: it protects nothing.
+- When a cable is in the computer too, the cable is used.
 
 ## Who may call
 
