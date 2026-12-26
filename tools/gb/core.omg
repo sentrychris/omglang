@@ -83,6 +83,7 @@ alloc audio_len := 0
 alloc bg_color_idx := bytes_repeat(0, 160)
 alloc bg_prio := bytes_repeat(0, 160)
 alloc oam_idx_buf := bytes_repeat(0, 10)
+alloc oam_y_buf := bytes_repeat(0, 10)
 alloc oam_x_buf := bytes_repeat(0, 10)
 alloc obj_drawn := list_repeat(0, 160)
 alloc obj_stamp := 0
@@ -309,6 +310,7 @@ alloc cur_line := 0
 alloc line_t := 0           # when the line began
 alloc m3_off := 0           # the first line after LCD on is 2 dots late
 alloc m3_state := 0         # 1 in mode 3, 2 when it goes on dot by dot
+alloc dots_used := false    # that has happened in this line
 alloc m0_t := 0             # when mode 3 will be over
 alloc ly_cmp := 0           # what LYC is compared with, -1 for nothing
 alloc lyc_hit := false
@@ -320,6 +322,9 @@ alloc oam_wlock := false
 alloc pal_lock := false
 alloc obj_n := 0            # the sprites of the line, in oam_x_buf, oam_idx_buf
 alloc scan_i := 0           # the next one to look at in mode 2
+alloc scan_y := 0           # what the PPU has read last from the OAM: Y, or a tile,
+alloc scan_x := 0           # and X, or attributes, which come over the same wires
+alloc scan_blind := false   # it met the DMA in this line
 alloc win_line := -1
 alloc wx_new := false        # WX was written a dot ago
 alloc wy_new := false       # WY has just been compared
@@ -3083,6 +3088,7 @@ proc ppu_event() {
         stat_update()
         obj_n := 0
         scan_i := 0
+        scan_blind := false
         ppu_st := PPU_VRAM
         ppu_at := line_t + 81
     } else if st == PPU_VRAM {
@@ -3101,7 +3107,8 @@ proc ppu_event() {
         stat_update()
         begin_mode3()
     } else if st == PPU_DOTS {
-        dots_until(now)
+        # not beyond the next byte of a DMA, which comes after this
+        dots_until(dma_at < now ? dma_at : now)
     } else if st == PPU_MODE0 {
         end_mode3()
         if ds == 0 { ppu_mode := 0 }
@@ -3212,31 +3219,180 @@ proc ppu_one_more() {
 
 # Finds the (at most ten) sprites of the line, in the order in which the PPU
 # meets them: from left to right, and by their number where X is the same. It
-# looks at one each two dots, and sees nothing while the DMA has the OAM, so
-# this is called when that begins and ends, too.
+# looks at one each two dots, on a GBC a little earlier. While the DMA has the OAM it reads nothing and takes
+# what it has read last for each of them; this is called when that begins and
+# ends, too.
 proc scan_oam(until) {
     alloc sh := 8
     if (reg_lcdc & 0x04) != 0 { sh := 16 }
     alloc oi := scan_i
     alloc to := (until - (line_t + 5)) >> 1
     if to > 40 { to := 40 }
-    if to > oi { scan_i := to }
-    if dma_on { return none }
-    loop oi < to and obj_n < 10 {
-        alloc row := (cur_line + 16) - oam[oi << 2]
+    if to <= oi { return none }
+    scan_i := to
+    if dma_on {
+        scan_blind := true
+        alloc row := (cur_line + 16) - scan_y
         if row >= 0 and row < sh {
-            alloc x := oam[(oi << 2) + 1]
-            alloc j := obj_n
-            loop j > 0 and oam_x_buf[j - 1] > x {
-                oam_x_buf[j] := oam_x_buf[j - 1]
-                oam_idx_buf[j] := oam_idx_buf[j - 1]
-                j -= 1
+            loop oi < to and obj_n < 10 {
+                scan_add(oi, scan_y, scan_x)
+                oi += 1
             }
-            oam_x_buf[j] := x
-            oam_idx_buf[j] := oi
-            obj_n += 1
         }
-        oi += 1
+        return none
+    }
+    # A CPU that sleeps stops the DMA, and the OAM is nobody's then.
+    if dma_left == 0 {
+        loop oi < to and obj_n < 10 {
+            alloc y := int(oam[oi << 2])
+            alloc row := (cur_line + 16) - y
+            if row >= 0 and row < sh { scan_add(oi, y, int(oam[(oi << 2) + 1])) }
+            oi += 1
+        }
+    }
+    scan_y := int(oam[(to << 2) - 4])
+    scan_x := int(oam[(to << 2) - 3])
+}
+proc scan_add(oi, y, x) {
+    alloc j := obj_n
+    loop j > 0 and oam_x_buf[j - 1] > x {
+        oam_x_buf[j] := oam_x_buf[j - 1]
+        oam_y_buf[j] := oam_y_buf[j - 1]
+        oam_idx_buf[j] := oam_idx_buf[j - 1]
+        j -= 1
+    }
+    oam_x_buf[j] := x
+    oam_y_buf[j] := y
+    oam_idx_buf[j] := oi
+    obj_n += 1
+}
+
+# --- the first Game Boy's fault with the OAM ---
+#
+# In mode 2 the PPU reads a row of 8 bytes, two sprites, every 4 dots. When the CPU has an
+# address from 0xFE00 to 0xFEFF on its bus meanwhile, two rows are open at once and get
+# mixed. A 16-bit register that is counted up or down is on the bus too, so an INC HL is
+# enough, and games that do this show wrong sprites on the first console. What comes out
+# was measured by others (Pan Docs, SameBoy); the rarest cases differ from one console
+# to the next. The Game Boy Color does not have the fault.
+
+# The row that is open, by its first byte: 0 until the first two sprites are read, 0xA0
+# after the last ones, and -1 outside of mode 2.
+proc oam_row() {
+    if ppu_st < PPU_LY or ppu_st > PPU_MODE3 { return -1 }
+    alloc r := now - line_t
+    return r < 7 ? 0 : (((r - 7) >> 2) + 1) << 3
+}
+proc oam_word(at) { return oam[at] | oam[at + 1] << 8 }
+proc oam_put_word(at, v) {
+    oam[at] := v & 0xFF
+    oam[at + 1] := v >> 8
+}
+proc oam_copy(from, to, first) {
+    alloc i := first
+    loop i < 8 {
+        oam[to + i] := oam[from + i]
+        i += 1
+    }
+}
+# Each bit as in most of the three.
+proc most_of(a, b, c) { return (a & b) | (a & c) | (b & c) }
+
+# A write in mode 2, or a register that counts.
+proc oam_touch() {
+    if is_gbc { return none }
+    alloc r := oam_row()
+    if r < 8 or r > 0x98 { return none }
+    scan_oam(now)
+    oam_put_word(r, most_of(oam_word(r), oam_word(r - 8), oam_word(r - 4)))
+    oam_copy(r - 8, r, 2)
+}
+
+# A read in mode 2. It spoils up to four rows, and which ones depends on the row.
+proc oam_touch_read() {
+    alloc r := oam_row()
+    if r < 8 or r > 0x98 { return none }
+    scan_oam(now)
+    alloc kind := r & 0x18
+    alloc now_open := oam_word(r)
+    alloc before := oam_word(r - 8)
+    alloc third := oam_word(r - 4)
+    if (kind & 8) != 0 {
+        alloc v := before | (now_open & third)
+        oam_put_word(r - 8, v)
+        oam_put_word(r, v)
+    } else if kind == 0x10 {
+        if r < 0x98 {
+            alloc a := oam_word(r - 16)
+            oam_put_word(r - 8, (before & (a | now_open | third)) | (a & now_open & third))
+            oam_copy(r - 8, r - 16, 0)
+        }
+    } else {
+        alloc d := oam_word(r - 16)
+        alloc e := oam_word(r - 32)
+        alloc v := 0
+        if r == 0x40 {
+            v := (before & (e | d | (oam_word(r - 14) & ~oam_word(r - 6)) | third | now_open)) | (third & d & e)
+        } else if r == 0x20 {
+            v := (before & (now_open | third | d | e)) | (now_open & third & d & e)
+        } else if r == 0x60 {
+            v := (before & (now_open | third | d | e)) | (third & d & e)
+        } else {
+            v := before | (now_open & third & d & e)
+        }
+        oam_put_word(r - 8, v)
+        oam_copy(r - 8, r - 16, 0)
+        oam_copy(r - 8, r - 32, 0)
+    }
+    oam_copy(r - 8, r, 0)
+    if r == 0x80 { oam_copy(r, 0, 0) }
+}
+
+# Reads and writes just before and after the PPU reads the OAM, when they are not
+# shut out yet, or no longer.
+proc oam_edge_read(addr) {
+    alloc r := oam_row()
+    alloc row := addr & 0xF8
+    if addr >= 0xFEA0 or (r != 0 and r != 0xA0) { return none }
+    scan_oam(now)
+    if r == 0 {
+        alloc v := oam_word(row) | (oam_word(0) & oam_word(addr & 0xFE))
+        oam_put_word(row, v)
+        oam_put_word(0, v)
+        oam_copy(row, 0, 2)
+        return none
+    }
+    alloc at := (addr & 6) | 0x98
+    alloc a := oam_word(0x9C)
+    alloc b := oam_word(at)
+    alloc c := oam_word(row)
+    if (addr & 6) == 0 { oam_put_word(at, most_of(a, b, c)) }
+    else if (addr & 6) == 2 { oam_put_word(at, most_of(a, b, oam_word(addr & 0xFE))) }
+    else if (addr & 6) == 6 { oam_put_word(at, b | (a & c)) }
+    oam_copy(0x98, row, 0)
+}
+proc oam_edge_write(addr, val) {
+    alloc r := oam_row()
+    alloc at := addr & 0xFF
+    alloc row := addr & 0xF8
+    if at >= 0xA0 {
+        if r == 0 { oam[addr & 7] := val }
+        return none
+    }
+    if r >= 0 { scan_oam(now) }
+    if r == 0xA0 {
+        alloc i := 0
+        loop i < 8 {
+            alloc v := oam[0x98 + i]
+            if (i & 6) == (addr & 6) { v := most_of(oam[row + i], oam[0x9C], v) }
+            oam[row + i] := v
+            i += 1
+        }
+    }
+    oam[at] := val
+    if r == 0 {
+        oam_put_word(0, most_of(oam_word(0), oam_word(row), oam_word(addr & 0xFE)))
+        oam_copy(row, 0, 2)
     }
 }
 
@@ -3290,6 +3446,7 @@ proc mode3_extra() {
 proc begin_mode3() {
     if m3_off == 0 { scan_oam(now) }
     m3_state := 1
+    dots_used := false
     plan_mode3()
 }
 
@@ -3308,6 +3465,7 @@ proc plan_mode3() {
 # left of the picture or at its very end, on a DMG those where it is off but has
 # been on in this frame, and on a GBC those that WX disturbs.
 proc line_is_special() {
+    if scan_blind { return true }
     if win_carry { return true }
     if not wy_triggered { return false }
     if reg_wx > 166 { return is_gbc and reg_wx >= 247 and (reg_lcdc & 0x20) != 0 }
@@ -3320,6 +3478,16 @@ proc end_mode3() {
         if window_x() >= 0 {
             win_line += 1
         }
+        if obj_n > 0 and (is_gbc or (reg_lcdc & 0x02) != 0) {
+            # What a DMA would find on the wires: the last sprite's tile and attributes.
+            alloc i := obj_n - 1
+            loop i > 0 and oam_x_buf[i] >= 168 { i -= 1 }
+            if oam_x_buf[i] < 168 {
+                scan_y := int(oam[(oam_idx_buf[i] << 2) + 2])
+                scan_x := int(oam[(oam_idx_buf[i] << 2) + 3])
+            }
+        }
+        if is_gbc and (reg_wx == 0 or reg_wx >= 247) { fetch_leaves() }
         if drawing {
             lcd_blank := false
             render_scanline(cur_line)
@@ -3347,6 +3515,9 @@ alloc fetch_tile := 0
 alloc fetch_attr := 0
 alloc fetch_lo := 0
 alloc fetch_hi := 0
+alloc fetch_sel := false    # the bit of LCDC for the tiles, when the address was made
+alloc sel_changes := false  # GBC: that bit changes in this dot
+alloc sel_last := 0         # what the fetcher finds then
 alloc bgq_lo := 0           # the queue of the background: always one tile
 alloc bgq_hi := 0
 alloc bgq_attr := 0
@@ -3364,14 +3535,17 @@ alloc obj_lo := 0
 alloc win_on := false       # the fetcher reads the window
 alloc win_new := false      # and none of its dots is out yet
 alloc win_odd := false      # GBC: the fetcher waits for nothing, see window_disturbs
+alloc win_blank := true     # DMG: see fetch_step
 alloc win_tx := 0
 alloc win_carry := false    # WX was 166: the window goes on in the next line,
 alloc win_held := false     # and has been counted
 alloc dot_first := false
+alloc dot_tail := bytes_repeat(0, 2)    # DMG: the last two dots, palette << 2 | colour
 alloc bg_kept := bytes_repeat(0, 9)     # the queue and the fetcher when it began
 
 proc dots_begin() {
     m3_state := 2
+    dots_used := true
     dot_t := line_t + 89 + m3_off
     dot_x := -16
     dot_lcd := 0
@@ -3393,6 +3567,7 @@ proc dots_begin() {
     win_on := false
     dot_first := true
     win_new := false
+    win_blank := true
     win_tx := 1
 }
 
@@ -3403,11 +3578,24 @@ proc fetch_row() {
 
 proc fetch_data_addr(hi) {
     alloc a := fetch_tile << 4
-    if (reg_lcdc & 0x10) == 0 and fetch_tile < 128 { a += 0x1000 }
+    fetch_sel := (reg_lcdc & 0x10) != 0
+    if not fetch_sel and fetch_tile < 128 { a += 0x1000 }
     alloc row := fetch_row() & 7
     if (fetch_attr & 0x40) != 0 { row := 7 - row }
     if (fetch_attr & 0x08) != 0 { a += 0x2000 }
     fetch_addr := a + (row << 1) + hi
+}
+
+# A byte of the tile. On a GBC the bit of LCDC that says where the tiles are reaches
+# the fetcher a dot late when it changes, and it takes what is on the wires: the
+# number of the tile, or the byte that was read last.
+proc fetch_byte() {
+    alloc v := int(vram[fetch_addr])
+    if not sel_changes { return v }
+    alloc before := sel_last
+    if fetch_sel { sel_last := v }
+    if not fetch_sel { return before }
+    return fetch_tile < 128 ? fetch_tile : v
 }
 
 # On a GBC the fetcher reads nothing at the dot where WX fits. It then goes on
@@ -3423,6 +3611,33 @@ proc window_disturbs() {
     alloc at := dot_x + 7
     if win_new { at += 1 }
     win_odd := (at & 255) == reg_wx
+}
+
+# The number and the attributes of a tile of the background.
+proc fetch_number(col) {
+    alloc map := (reg_lcdc & 0x08) != 0 ? 0x1C00 : 0x1800
+    fetch_addr := map + ((((cur_line + reg_scy) & 0xFF) >> 3) << 5) + (col & 31)
+    fetch_tile := int(vram[fetch_addr])
+    fetch_attr := int(vram[fetch_addr + 0x2000])
+}
+
+# GBC: what the fetcher has at the end of a line that was drawn at once and had no
+# window. The first line of the window can show it, see window_disturbs.
+proc fetch_leaves() {
+    win_on := false
+    alloc col := ((reg_scx + 159) >> 3) + 1
+    alloc done := (reg_scx + 159) & 7       # the steps for this tile, less one
+    alloc i := 0
+    loop i < obj_n {
+        # A sprite waits until the tile is complete.
+        if oam_x_buf[i] >= 167 - done and oam_x_buf[i] < 168 { done := 7 }
+        i += 1
+    }
+    # Up to its low byte, the dots are those of the tile before.
+    fetch_number(done < 3 ? col - 1 : col)
+    fetch_data_addr(done == 3 or done == 4 ? 0 : 1)
+    fetch_hi := int(vram[fetch_addr])
+    if done == 1 or done == 2 { fetch_number(col) }
 }
 
 # One dot of the fetcher.
@@ -3464,7 +3679,7 @@ proc fetch_step() {
         return none
     }
     if st == 3 {
-        if win_odd { fetch_lo := fetch_hi } else { fetch_lo := int(vram[fetch_addr]) }
+        if win_odd { fetch_lo := fetch_hi } else { fetch_lo := fetch_byte() }
         fetch_st := 4
         return none
     }
@@ -3474,14 +3689,20 @@ proc fetch_step() {
         return none
     }
     if st == 5 {
-        if win_odd { fetch_hi := fetch_lo } else { fetch_hi := int(vram[fetch_addr]) }
         if win_on { win_tx := (win_tx + 1) & 31 }
         fetch_st := 6
+        if win_odd {
+            # The tile goes to the queue a dot later, too.
+            fetch_hi := fetch_lo
+            return none
+        }
+        fetch_hi := fetch_byte()
+        if not sel_changes { sel_last := fetch_hi }
     }
     if bgq_n > 0 { return none }
-    if wy_triggered and not is_gbc and (reg_lcdc & 0x20) == 0 {
+    if wy_triggered and win_blank and not is_gbc and (reg_lcdc & 0x20) == 0 {
         # A DMG whose window has been switched off lets a blank dot in where the
-        # window would begin.
+        # window would begin, unless that was before its first tile was there.
         alloc at := dot_x + 7
         if at > 167 { at := 0 }
         if reg_wx == at {
@@ -3503,6 +3724,8 @@ proc fetch_step() {
     }
     fetch_st := 0
 }
+
+proc dmg_colour(c) { return c < 4 ? dmg_bgp_rgb[c] : c < 8 ? dmg_obp0_rgb[c - 4] : dmg_obp1_rgb[c - 8] }
 
 # One dot leaves the queues, for the LCD if the picture has begun.
 proc dot_out() {
@@ -3556,11 +3779,9 @@ proc dot_out() {
         } else {
             if (reg_lcdc & 0x01) == 0 { c := 0 }
             if show and c != 0 and (of & 0x80) != 0 { show := false }
-            if show {
-                if (of & 0x10) != 0 { rgb := dmg_obp1_rgb[oc] } else { rgb := dmg_obp0_rgb[oc] }
-            } else {
-                rgb := dmg_bgp_rgb[c]
-            }
+            if show { c := oc | ((of & 0x10) != 0 ? 8 : 4) }
+            rgb := dmg_colour(c)
+            if dot_lcd >= 158 { dot_tail[dot_lcd - 158] := c }
         }
         fb[cur_line * 160 + dot_lcd] := rgb
     }
@@ -3569,7 +3790,7 @@ proc dot_out() {
 }
 
 proc obj_row_addr() {
-    alloc row := (cur_line + 16) - oam[(oam_idx_buf[obj_next] << 2)]
+    alloc row := (cur_line + 16) - oam_y_buf[obj_next]
     alloc tile := obj_tile
     if (reg_lcdc & 0x04) != 0 {
         row := row & 15
@@ -3675,6 +3896,14 @@ proc window_begins() {
     return false
 }
 
+proc sprite_is_read() { return obj_step > 0 and obj_step < 5 }
+
+# DMG: sprites are switched off, and the one that is being read is left there.
+proc sprites_stop() {
+    if (reg_lcdc & 0x02) != 0 and sprite_is_read() { dot_wait := 0 }
+    reg_lcdc := reg_lcdc & 0xFD
+}
+
 # One dot. False when the line is complete.
 proc dot_step() {
     if dot_wait > 0 {
@@ -3718,6 +3947,7 @@ proc dot_step() {
     }
     if obj_step == 5 {
         alloc hi := int(vram[obj_row_addr() + 1])
+        sel_last := hi
         obj_overlay(obj_lo, hi)
         obj_next += 1
         obj_step := 0
@@ -3738,9 +3968,13 @@ proc dot_step() {
     }
     if obj_step == 2 {
         fetch_step()
-        alloc base := oam_idx_buf[obj_next] << 2
-        obj_tile := int(oam[base + 2])
-        obj_attr := int(oam[base + 3])
+        alloc base := (oam_idx_buf[obj_next] << 2) + 2
+        # The DMA has the address of the byte it writes there instead.
+        if dma_n > 0 and dma_n < 160 { base := dma_n & 0xFE }
+        obj_tile := int(oam[base])
+        obj_attr := int(oam[base + 1])
+        scan_y := obj_tile
+        scan_x := obj_attr
         obj_step := 3
         dot_wait := 1
         return true
@@ -3764,6 +3998,8 @@ proc dot_step() {
 proc dots_until(t) {
     loop dot_t < t {
         if not dot_step() {
+            # What window_disturbs leaves for the next line is the byte read last.
+            if fetch_st == 4 or fetch_st == 5 { fetch_hi := fetch_lo }
             m0_t := dot_t + 1
             m3_state := 3
             ppu_st := PPU_MODE0
@@ -4377,15 +4613,19 @@ proc dma_event() {
             dma_byte := int(read8(a))
         }
         if not dma_on {
-            if ppu_mode == 2 { scan_oam(dma_at) }
+            # From here on the PPU finds what the DMA has on the bus.
+            if ppu_mode == 2 { scan_oam(dma_at + (mc >> 1)) }
             dma_on := true
         }
+        # The sprites that were fetched before have come from the OAM as it was.
+        if m3_state != 0 and obj_n > 0 { ppu_catch_up(dma_at) }
         oam[dma_n] := dma_byte
         dma_n += 1
         dma_bus := true
         dma_at += mc
     } else {
-        if ppu_mode == 2 { scan_oam(dma_at) }
+        # The OAM is free again at the end of the machine cycle.
+        if ppu_mode == 2 { scan_oam(dma_at + (mc >> 1)) }
         dma_on := false
         dma_bus := false
         dma_at := NEVER
@@ -4397,7 +4637,7 @@ proc dma_begin(val) {
     dma_src := val << 8
     dma_n := 0
     dma_bus := false
-    dma_at := now + 2 * mc
+    dma_at := now + mc + (mc >> 1)
     plan_events()
 }
 
@@ -4597,6 +4837,32 @@ proc write_dmg_palette(addr, val) {
     if not is_gbc { rebuild_dmg_palettes() }
 }
 
+# A DMG shows the last two dots of a line after its mode 3 has ended, so a palette
+# that changes then still changes them.
+proc write_tail_palette(addr, val) {
+    if not dots_used {
+        # What they are is not known. The line is drawn again, dot by dot.
+        alloc st := ppu_st
+        alloc at := ppu_at
+        alloc end := m0_t
+        if window_x() >= 0 { win_line -= 1 }
+        dots_begin()
+        dots_until(end + 8)
+        m3_state := 0
+        ppu_st := st
+        ppu_at := at
+        m0_t := end
+    }
+    # For one dot both values are there.
+    alloc x := 158 + now - m0_t
+    alloc line := cur_line * 160
+    write_dmg_palette(addr, val | io_read(addr))
+    fb[line + x] := dmg_colour(int(dot_tail[x - 158]))
+    write_dmg_palette(addr, val)
+    if x == 158 { fb[line + 159] := dmg_colour(int(dot_tail[1])) }
+    return none
+}
+
 proc write_stat(val) {
     if not is_gbc {
         # For a moment a DMG sees all the bits set.
@@ -4670,7 +4936,10 @@ proc io_write(addr, val) {
     }
 
     if addr == 0xFF40 {
-        if ppu_mode == 2 { scan_oam(now) }
+        if ppu_mode == 2 {
+            # A GBC still takes the larger size for the sprite that comes next.
+            scan_oam(is_gbc and ds == 0 and (reg_lcdc & ~val & 0x04) != 0 ? now + 2 : now)
+        }
         alloc was_on := (reg_lcdc & 0x80) != 0
         alloc now_on := (val & 0x80) != 0
         if was_on and not now_on {
@@ -4684,16 +4953,29 @@ proc io_write(addr, val) {
             if m3_state != 0 {
                 if is_gbc {
                     ppu_catch_up(now - ds)
+                    sel_changes := m3_state == 2 and ((reg_lcdc & ~val) & 0x10) != 0
                     if ds != 0 {
                         # The window is switched off a dot sooner than on.
-                        reg_lcdc := (val & 0xDF) | (val & reg_lcdc & 0x20)
+                        if ((reg_lcdc ^ val) & 0x10) != 0 { sel_changes := true }
+                        reg_lcdc := (val & 0xDE) | (val & reg_lcdc & 0x20) | (reg_lcdc & 1)
                         ppu_catch_up(now)
+                    } else if sel_changes {
+                        reg_lcdc := val
+                        ppu_catch_up(now + 1)
                     }
+                    sel_changes := false
                 } else {
                     ppu_catch_up(now - 2)
                     if m3_state == 2 {
+                        # Sprites that are switched off count no more, if one is
+                        # being read or the picture is about to begin.
+                        if (val & 0x02) == 0 and (dot_x == 0 or sprite_is_read()) {
+                            sprites_stop()
+                        }
                         reg_lcdc |= val & 0x01
                         ppu_catch_up(now - 1)
+                        if (val & 0x02) == 0 and sprite_is_read() { sprites_stop() }
+                        if win_new and (reg_lcdc & ~val & 0x20) != 0 { win_blank := false }
                     }
                 }
             }
@@ -4750,6 +5032,9 @@ proc io_write(addr, val) {
                 ppu_catch_up(now - 1)
             }
             plan_events()
+        } else if now >= m0_t and now - m0_t < 2 and drawing and (reg_lcdc & 0x80) != 0 {
+            write_tail_palette(addr, val)
+            return none
         }
         write_dmg_palette(addr, val)
         return none
@@ -4999,7 +5284,10 @@ proc rd(addr) {
         return io_read(addr)
     }
     if addr >= 0xFE00 {
-        if oam_rlock or dma_on { return 0xFF }
+        if oam_rlock or dma_on {
+            if not is_gbc { if oam_wlock { oam_touch_read() } else if not dma_on { oam_edge_read(addr) } }
+            return 0xFF
+        }
         if addr < 0xFEA0 { return oam[addr - 0xFE00] }
         if is_gbc { return oam_more[addr & 0x67] }
         return 0
@@ -5046,9 +5334,13 @@ proc wr(addr, val) {
         return none
     }
     if addr >= 0xFE00 {
-        if oam_wlock or dma_on { return none }
-        if addr < 0xFEA0 { oam[addr - 0xFE00] := val }
-        else if is_gbc { oam_more[addr & 0x67] := val }
+        if oam_wlock or dma_on {
+            if oam_wlock { oam_touch() }
+            return none
+        }
+        if not is_gbc { oam_edge_write(addr, val) }
+        else if addr < 0xFEA0 { oam[addr - 0xFE00] := val }
+        else { oam_more[addr & 0x67] := val }
         return none
     }
     if addr < 0xC000 {
@@ -5103,6 +5395,7 @@ proc fetch16() {
 }
 
 proc push16(v) {
+    if (reg_sp >> 8) == 0xFE { oam_touch() }
     reg_sp := (reg_sp - 1) & 0xFFFF
     wr(reg_sp, (v >> 8) & 0xFF)
     reg_sp := (reg_sp - 1) & 0xFFFF
@@ -5291,6 +5584,7 @@ proc exec_cb() {
 # off in IE, the CPU goes to address 0.
 proc enter_irq() {
     tick()
+    if (reg_sp >> 8) == 0xFE { oam_touch() }
     tick()
     ime := 0
     reg_sp := (reg_sp - 1) & 0xFFFF
@@ -5353,6 +5647,7 @@ proc cpu_sleep() {
     halt_t := now
     halt_mode := ppu_mode
     if dma_at != NEVER {
+        if ppu_mode == 2 { scan_oam(now) }
         dma_left := dma_at - now
         dma_at := NEVER
         plan_events()
@@ -5363,19 +5658,13 @@ proc cpu_sleep() {
 proc sleep_on() {
     loop halted {
         alloc t := ev_next
-        if stopped or t >= end_at {
-            t := end_at
-            if ev_next <= t {
-                now := ev_next
-                run_events()
-                continue
-            }
-            now := halt_t + ((((t - halt_t) + mc - 1) >> (2 - ds)) << (2 - ds))
+        if t > end_at {
+            now := halt_t + ((((end_at - halt_t) + mc - 1) >> (2 - ds)) << (2 - ds))
             return none
         }
         now := t
         run_events()
-        if halted and (attn & 0x1F) != 0 {
+        if halted and not stopped and (attn & 0x1F) != 0 {
             # A DMG looks for interrupts in the middle of a machine cycle, a CGB
             # at its start.
             alloc past := (t - halt_t) + mc - 1
@@ -5390,6 +5679,7 @@ proc sleep_on() {
         }
     }
     if dma_left > 0 {
+        if ppu_mode == 2 { scan_oam(now) }
         dma_at := now + dma_left
         dma_left := 0
         plan_events()
@@ -5560,29 +5850,37 @@ proc cpu_run() {
                 if (op & 8) == 0 {
                     # INC rr
                     if p == 0 {
+                        if reg_b == 0xFE { oam_touch() }
                         alloc v := (((reg_b << 8) | reg_c) + 1) & 0xFFFF
                         reg_b := v >> 8 reg_c := v & 0xFF
                     } else if p == 1 {
+                        if reg_d == 0xFE { oam_touch() }
                         alloc v := (((reg_d << 8) | reg_e) + 1) & 0xFFFF
                         reg_d := v >> 8 reg_e := v & 0xFF
                     } else if p == 2 {
+                        if reg_h == 0xFE { oam_touch() }
                         alloc v := (((reg_h << 8) | reg_l) + 1) & 0xFFFF
                         reg_h := v >> 8 reg_l := v & 0xFF
                     } else {
+                        if (reg_sp >> 8) == 0xFE { oam_touch() }
                         reg_sp := (reg_sp + 1) & 0xFFFF
                     }
                 } else {
                     # DEC rr
                     if p == 0 {
+                        if reg_b == 0xFE { oam_touch() }
                         alloc v := (((reg_b << 8) | reg_c) - 1) & 0xFFFF
                         reg_b := v >> 8 reg_c := v & 0xFF
                     } else if p == 1 {
+                        if reg_d == 0xFE { oam_touch() }
                         alloc v := (((reg_d << 8) | reg_e) - 1) & 0xFFFF
                         reg_d := v >> 8 reg_e := v & 0xFF
                     } else if p == 2 {
+                        if reg_h == 0xFE { oam_touch() }
                         alloc v := (((reg_h << 8) | reg_l) - 1) & 0xFFFF
                         reg_h := v >> 8 reg_l := v & 0xFF
                     } else {
+                        if (reg_sp >> 8) == 0xFE { oam_touch() }
                         reg_sp := (reg_sp - 1) & 0xFFFF
                     }
                 }
@@ -5756,6 +6054,7 @@ proc cpu_run() {
                     # 0xF9: LD SP, HL
                     reg_sp := (reg_h << 8) | reg_l
                     tick()
+                    if reg_h == 0xFE { oam_touch() }
                 }
             } else if col == 2 {
                 if op < 0xE0 {
@@ -6042,6 +6341,9 @@ proc reset() {
     m3_state := 0
     m3_off := 0
     win_carry := false
+    scan_y := 0
+    scan_x := 0
+    scan_blind := false
     obj_n := 0
     win_line := -1
     wy_triggered := false
@@ -6558,7 +6860,6 @@ proc state_fields() {
     reg_ie := st1(reg_ie)
     reg_if := st1(reg_if) & 0x1F
     reg_p1 := st1(reg_p1) & 0x30
-    joy_until := 0
     reg_sb := st1(reg_sb)
     reg_sc := st1(reg_sc)
     serial_active := stb(serial_active)
@@ -6929,6 +7230,11 @@ proc load_state(state_bytes) {
 
     # What follows from the rest.
     vram_off := (vram_bank * 8192) - 0x8000
+    joy_until := 0
+    scan_y := 0
+    scan_x := 0
+    scan_blind := false
+    for i in 0..obj_n { oam_y_buf[i] := oam[int(oam_idx_buf[i]) << 2] }
     if wram_bank_reg == 0 { wram_bank := 1 } else { wram_bank := wram_bank_reg }
     wramx_off := (wram_bank * 4096) - 0xD000
     sweep_t := apu_ticks()
