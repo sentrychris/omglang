@@ -354,5 +354,6 @@ Everything under `tools/gb/` is written in pure OMG with zero third-party depend
 | `tools/gb/gba_demo.omg` | Source and asset generator for **HYPER STAR ADVANCE**, a playable 240×160 GBA Mode 1 space arcade shooter featuring an 8bpp affine spiral nebula vortex, affine banking/barrel-rolling starfighter, alpha-blended shield, Direct Sound DMA PCM groove + PSG soundtrack, ARM↔THUMB HUD renderer, and SRAM high-score saving. |
 | `tools/gb/png.omg` | Standalone 8-bit truecolor RGB PNG encoder (zlib stored DEFLATE + Adler-32 + CRC-32) used for `--screenshot` and `F12` captures at both `160×144` and `240×160`. |
 | `tools/gb/patch.omg` | IPS, UPS and BPS changes to a game, as translations come: `patch.apply(rom, bytes)`, in memory only |
+| `tools/gb/blend.omg` | Mixes what a game shows in every other picture only, as the slow screens of the consoles did: `blend.next(fb, dots, blend.FLICKER)` |
 | `tools/gb/cheats.omg` | Codes of GameShark, Game Genie, Action Replay, CodeBreaker and Xploder: `cheats.All(cheats.read(text), "gba")`, and `run(peek, poke)` after every picture |
 | `tools/gb/history.omg` | The last minutes of a game as saved states, of which only the differences are kept, to go back in |
