@@ -523,7 +523,8 @@ a container often has none, so what Linux 6.8 answers is in
 for `ping`, `traceroute` and lost packets, `urights.omg` for open files that go through
 local sockets, `upackets.omg` for the kinds of those that keep messages apart, `unet.omg` for
 questions about the cards and the tables in `/proc/net`, `uroute.omg` for the
-questions of `ip` and `getifaddrs`, and `ulong.omg` for datagrams that are longer than a packet; what Linux 6.8 says to them is in the `.expected` files.
+questions of `ip` and `getifaddrs`, `ulong.omg` for datagrams that are longer than a packet, `ucounts.omg` for the counters
+in `/proc/net/snmp` and `usettings.omg` for the settings in `/proc/sys/net`; what Linux 6.8 says to them is in the `.expected` files.
 
 The filesystem, OMGFS 3, is described in `tools/os/OMGFS.md`, and is there three
 times: in the kernel (`kernel/fstree.omg`, `fsfree.omg`, `fsents.omg`,
