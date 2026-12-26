@@ -150,8 +150,8 @@ const s = serve(root, async () => {
       );
       console.log('gpt took', ((Date.now() - t) / 1000).toFixed(1), 's');
       ok(
-        (await p.evaluate(() => document.querySelectorAll('[data-gpt=table] tr').length)) === 120,
-        'gpt: 120 steps',
+        (await p.evaluate(() => document.querySelectorAll('[data-gpt=table] tr').length)) === 240,
+        'gpt: 240 steps',
       );
       ok((await p.locator('.gpt-heads canvas').count()) === 8, 'gpt: 8 heads');
       const h = await p.locator('.gpt-heads canvas').first().boundingBox();

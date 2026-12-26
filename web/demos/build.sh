@@ -1,7 +1,7 @@
 #!/bin/bash
 # Build the programs that run in the pages of the OMG site as WebAssembly.
 #
-#     web/demos/build.sh OUT-DIR [doom] [gb] [gpt]
+#     web/demos/build.sh OUT-DIR [doom] [gb] [transformer]
 #
 # `omg --emit-c` writes each program as C and Emscripten makes WebAssembly of
 # it. OUT-DIR gets NAME.js and NAME.wasm.gz, which belong into the site's
@@ -15,7 +15,7 @@ cd "$(dirname "$0")/../.."
 root=$PWD
 out=${1:?the folder for the results}
 shift
-[ $# -gt 0 ] || set -- doom gb gpt
+[ $# -gt 0 ] || set -- doom gb transformer
 emcc=${EMCC:-${EMSDK:?the folder of Emscripten}/upstream/emscripten/emcc}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -49,8 +49,9 @@ for name in "$@"; do
     case $name in
         doom) build doom tools/doom/omgdoom.omg "${waits[@]}" ;;
         gb)   build gb tools/gb/omggb.omg "${waits[@]}" ;;
-        gpt)  build gpt web/demos/gpt.omg ;;
-        *)    echo "No program $name: doom, gb or gpt"; exit 2 ;;
+        # Not gpt: ad blockers stop every gpt.js, as Google's advertisements have one.
+        transformer) build transformer web/demos/gpt.omg ;;
+        *)    echo "No program $name: doom, gb or transformer"; exit 2 ;;
     esac
 done
 ls -l "$out"

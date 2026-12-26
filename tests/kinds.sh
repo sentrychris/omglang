@@ -23,13 +23,14 @@ kinds_watch() {
         echo "KINDS: cannot be watched: $(tail -n 1 "$base.said")" >"$base.out"
         return
     fi
-    "$OMG_NATIVE" --vm "$base.omgb" >"$base.out" 2>&1 </dev/null
+    (cd "$KINDS_DIR/place" && "$OMG_NATIVE" --vm "$base.omgb") >"$base.out" 2>&1 </dev/null
 }
 
 if "$OMG_NATIVE" --build tests/kinds/watch.omg "$KINDS_DIR/watch" >"$KINDS_DIR/build.log" 2>&1; then
     pass "the watcher builds"
     # Four at a time. A call behind each instruction makes deep_values, which
     # goes through millions of them, take minutes.
+    corpus_place "$KINDS_DIR/place"
     for kinds_file in tests/conformance/*.omg; do
         [ "$(basename "$kinds_file")" != deep_values.omg ] || continue
         while [ "$(jobs -rp | wc -l)" -ge 4 ]; do wait -n; done

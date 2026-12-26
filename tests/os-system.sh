@@ -103,14 +103,18 @@ until grep -q '^port ' "$OSS_W/server.out" || ! kill -0 "$OSS_SERVER" 2> /dev/nu
 echo "servers = [\"10.0.2.2:$(sed -n 's/^port //p' "$OSS_W/server.out")\"]" > "$OSS_W/time.toml"
 "$OMG_NATIVE" --build tests/fixtures/os/usb_wifi.omg "$OSS_W/usb_wifi" > /dev/null
 "$OMG_NATIVE" --build tests/wifi/point.omg "$OSS_W/wifi-point" > /dev/null
-# as long as the maker's file for that adapter, and nothing else of it
-{ printf '\x08\xb0\0\0\0\x04\0\0'; head -c 46112 /dev/urandom; } > "$OSS_W/mt7601u.bin"
 oss_said=$("$OMG_NATIVE" tools/os/build_system.omg --omg "$OMG_NATIVE" --add "$OSS_W/time.toml=etc/time.toml" \
-    --add "$OSS_W/address=check/printer" --add "$OSS_W/pattern=check/pattern" --add "$OSS_W/songs=check/songs" --add "$OSS_W/silence=check/silence" --add tests/films/film.mkv=check/film.mkv --add "$OSS_W/sleep=check/sleep-long" --add "$OSS_W/as=check/as" --add "$OSS_W/hang=check/hang" --add "$OSS_W/eat=check/eat" --add tests/pdf/files/paper.pdf=check/paper.pdf --add "$OSS_W/form.pdf=check/form.pdf" --add "$OSS_W/mt7601u.bin=usr/lib/firmware/mt7601u.bin" --add tests/os-system/inside.sh=check/inside.sh --add tests/unix/files.sh=check/files.sh \
+    --add "$OSS_W/address=check/printer" --add "$OSS_W/pattern=check/pattern" --add "$OSS_W/songs=check/songs" --add "$OSS_W/silence=check/silence" --add tests/films/film.mkv=check/film.mkv --add "$OSS_W/sleep=check/sleep-long" --add "$OSS_W/as=check/as" --add "$OSS_W/hang=check/hang" --add "$OSS_W/eat=check/eat" --add tests/pdf/files/paper.pdf=check/paper.pdf --add "$OSS_W/form.pdf=check/form.pdf" --add tests/os-system/inside.sh=check/inside.sh --add tests/unix/files.sh=check/files.sh \
     --add tests/os-system/check.toml=etc/services/check.toml --add tests/os-system/desktop.toml=etc/services/desktop.toml \
     "$OSS_W/os" 2>&1)
 assert_eq "the disk is built" "0" "$?"
 [ -e "$OSS_W/os.img" ] || { echo "$oss_said" | tail -n 20; kill "$OSS_PRINTER"; end_suite; }
+# Where a program or a file of others is, the licence that lets us give it away has to be too.
+for path in tools/wifi/firmware/mt7601u.bin:usr/lib/firmware/mt7601u.bin tools/wifi/firmware/mt7601u-LICENSE.txt:usr/lib/firmware/mt7601u-LICENSE.txt \
+    tools/video/AV1-PATENTS.txt:usr/share/licenses/av1/PATENTS.txt; do
+    oss_image get "$OSS_W/os.img" "${path#*:}" "$OSS_W/got" > /dev/null 2>&1 && cmp "${path%:*}" "$OSS_W/got" || echo "${path#*:}"
+done > "$OSS_W/missing" 2>&1
+assert_eq "the file for the Wi-Fi chip and the licences are on it, unchanged" "" "$(cat "$OSS_W/missing")"
 
 mkfifo "$OSS_W/monitor"
 

@@ -5,7 +5,7 @@ rests on. Last full audit: 2026-12-24, at commit `ab3afbc`, on Linux
 x86-64 and QEMU 8.2 without KVM. How each figure was obtained is in
 [the audit journal](docs/engineering/2026-12-24-audit.md). Rows that
 changed since then rest on the suites they name. This is the state of
-0.2.0, the first version that was published, on 2026-12-26.
+0.2.0, the first version, of 2026-12-26.
 
 | Level | Name | Means |
 | ----: | ---- | ----- |
@@ -88,7 +88,7 @@ reference: the same file runs on both and must print the same.
 | Network | 3 | IPv4 and IPv6, DHCP, TCP with selective acknowledgements, UDP, DNS; eight programs make the same socket calls here and on Linux and get the same answers; a program at the other end of the cable loses, repeats and forges packets; tcpdump, nmap, OpenVPN and wireguard-go run unchanged; `http_server.omg` serves pages to Linux; groups of machines | No DHCPv6, no routing between cards; never in a real IPv6 network |
 | Firewall | 2 | Rules for who may call and be called, over both kinds of addresses; a whole system starts with one that lets nobody in; part of `os-net` | No review from outside |
 | Network cards | 2 | Intel, Realtek, virtio, and adapters on USB; one card of each family in QEMU passes the same tests | No real card, adapter or phone was tried (K27) |
-| Wi-Fi | 1 | [A program](tools/wifi/README.md) drives the MT7601U and speaks WPA2 and WPA3; tried against a real hostapd with an imitated chip and air ([ADR 37](docs/adr/0037-wifi-as-a-program.md)) | No radio was ever used; one chip, 54 Mbit/s, and a file of its maker that the user hands in (K50) |
+| Wi-Fi | 1 | [A program](tools/wifi/README.md) drives the MT7601U and speaks WPA2 and WPA3; tried against a real hostapd with an imitated chip and air ([ADR 37](docs/adr/0037-wifi-as-a-program.md)) | No radio was ever used; one chip, 54 Mbit/s (K50) |
 | Names and time | 3 | [`namesd`](tools/names/README.md) finds `laptop.local`, [`timed`](tools/timed/README.md) steers the clock by several servers; a made-up world in their suites, real packets in `os-net` | DNS over TLS, DNSSEC, NTS |
 | Sound | 3 | HD Audio, Sound Blaster 16 and headsets on USB, several cards; [a sound server](tools/desktop/sound/README.md) mixes programs, with a volume for each. `os-system` finds two programs that play at once in the recording of the card | Never heard from a real sound chip |
 | Screen | 2 | A frame buffer at 1024 × 768 from a BIOS, or the size that the screen says it has from UEFI, up to 3840 × 2160 in QEMU | One display, no acceleration (G31, K30) |

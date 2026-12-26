@@ -50,8 +50,11 @@ What it lacks, most useful first:
 2. **Films made at random**, which found nearly all mistakes in the other decoders. The parts that no film
    went through are listed in [tests/video/README.md](../../tests/video/README.md#av1).
 3. **AVIF photos**: a picture of AV1 in a box like that of HEIC.
-4. The licence of the makers' patents asks that its text lies beside the program
-   ([Patents](../10-video.md#patents)). Whether OMG does that is for its owner to decide.
+
+The licence of its makers' patents asks that its text goes with the program
+([Patents](../10-video.md#patents)). It does, by decision of OMG's owner: `tools/video/AV1-PATENTS.txt`,
+unchanged, on the disk of OMG OS, and in the archive of a release. Whatever else gets this decoder
+and is given away needs the text as well.
 
 ## Traps
 

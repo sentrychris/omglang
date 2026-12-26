@@ -30,13 +30,15 @@ The computer joins by itself the networks that it was in before, the strongest f
 
 ## The file of the maker
 
-The chip has no program of its own: it has to be given one each time it is switched on. That file, `mt7601u.bin`, belongs to MediaTek and is not part of OMG OS. Everybody can have it from [the collection of such files for Linux](https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/mediatek/mt7601u.bin). Bring it to the computer, on a USB stick for example, and choose it in the settings under Network, or say
+The chip has no program of its own: it has to be given one each time it is switched on. That file, `mt7601u.bin`, belongs to MediaTek, whose licence lets everybody pass it on unchanged. OMG OS has it in `/usr/lib/firmware`, with the text of that licence: [`firmware/`](firmware/README.md) says where both come from and what the conditions are.
+
+Whoever would rather have another version of it, or has built a system without it, can hand one in: in the settings under Network when the file is missing, or with
 
 ```sh
 omg-wifi firmware /media/STICK/mt7601u.bin
 ```
 
-It is kept in `/var/lib/wifi/firmware`, so this has to be done only once. A file in `/usr/lib/firmware` is found as well.
+It is kept in `/var/lib/wifi/firmware` and used instead of the other one, also after an update of the system.
 
 ## The command
 
@@ -83,7 +85,7 @@ access point ))) adapter -USB- omg-usb-talk - omg-wifi - omg-tap - kernel: eth0,
 | [`lib/rates.omg`](lib/rates.omg) | How fast to send |
 | [`lib/adapter.omg`](lib/adapter.omg) | An adapter from the device to the network card, and which chips there are |
 | [`lib/mt7601.omg`](lib/mt7601.omg) | The MediaTek MT7601U. How it is switched on follows the driver `mtw` of OpenBSD |
-| [`lib/firmware.omg`](lib/firmware.omg) | Where the files of the makers are |
+| [`lib/firmware.omg`](lib/firmware.omg), [`firmware/`](firmware/README.md) | Where the files of the makers are, and those that come with OMG OS |
 | [`lib/work.omg`](lib/work.omg), [`lib/jobs.omg`](lib/jobs.omg) | Orders for a chip one after the other, and things to do later |
 | [`raw/tap.omg`](raw/tap.omg) | The network card, `wlan0`: a few system calls that the language has no name for |
 

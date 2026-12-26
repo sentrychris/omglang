@@ -6,6 +6,22 @@ larger changes are listed; the pull requests have the rest.
 
 ## Unreleased
 
+- OMG OS: the computer goes to sleep also when a program has an alarm that
+  rings all the time. Before, that could be refused after five seconds.
+- The file manager: a disk that is chosen with the arrow keys stays chosen
+  when something is plugged in, and two seconds after the start. On Windows,
+  closing a window whose helper is just ending is no error any more.
+- OMG OS: the file that MediaTek's chip for Wi-Fi needs comes with the system,
+  unchanged and with [its licence](tools/wifi/firmware/README.md), so nobody has
+  to look for it. Still nobody has tried a real adapter.
+- The licence of AV1's patents lies
+  [beside the decoder](tools/video/AV1-PATENTS.txt) and is on the disk of OMG OS.
+- JavaScript: a proc with some hundreds of tests of one name can be read by
+  browsers with a small stack. The playground stopped with "Maximum call stack
+  size exceeded" in Chrome on Windows.
+- The file manager and Disk space leave no finished program behind in the
+  list of processes after a copy, a search or a count.
+
 ## 0.2.0 (2026-12-26)
 
 The first version of OMG that is published: a small language made for fun

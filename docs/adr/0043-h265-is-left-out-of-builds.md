@@ -37,4 +37,6 @@ that: the names are in one place, and the texts of its errors are in no other pr
 - `tools/os/build_os.omg` and the release scripts must not name the two programs.
 - The suite `h265` builds them to test them, and throws them away.
 - The other decoders stay as they are. AV1's makers give their patents free of charge if the
-  text of their licence lies beside the program; whether OMG does that is still open.
+  text of their licence lies beside the program. Since 26 December 2026 it does, by decision of
+  the owner of OMG: `tools/video/AV1-PATENTS.txt`, and on the disk of OMG OS
+  `/usr/share/licenses/av1/PATENTS.txt`.

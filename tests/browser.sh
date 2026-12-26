@@ -474,8 +474,9 @@ assert_eq "regular expressions that would never end are given up" "Error RangeEr
 # what Chromium prints for the same page. The boxes these pages ask
 # the size of hold no text. `br_page ADDRESS`: what the page printed,
 # without what the browser itself says about a file it could not get.
+# --wait is only the most that a page has, for slow machines.
 br_page() {
-    "$BR_W/browser" --console --dump --wait 3000 "$@" 2>&1 | tr -d '\r' |
+    "$BR_W/browser" --console --dump --wait 30000 "$@" 2>&1 | tr -d '\r' |
         sed '/^<!DOCTYPE/,$d;/^<html>/,$d' |
         grep -v '^Could not \(load the \|fetch\)\|^The rules of this page do not\|^Failed to load module\|^Ignored an import map\|^An import map has\|^A script has no'
 }

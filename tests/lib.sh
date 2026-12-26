@@ -55,6 +55,13 @@ if [ -n "$OMG_WINDOWS" ]; then
     [ -f "$OMG_NATIVE.exe" ] && OMG_NATIVE="$OMG_NATIVE.exe"
 fi
 
+# corpus_place DIR: a directory to start the language's tests in. Some of them
+# write to tests/conformance/tmp, seen from where they are started, and two
+# suites that run them there at the same time take each other's files away.
+corpus_place() {
+    mkdir -p "$1/tests" && cp -r "$REPO_ROOT/tests/conformance" "$1/tests/"
+}
+
 # What `omg --build` writes when no --target is given: linux-x64,
 # linux-arm64, windows-x64 or macos-arm64 where omg writes machine code
 # itself, c where it goes through a C compiler (other systems, and any omg

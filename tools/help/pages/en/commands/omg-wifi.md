@@ -20,7 +20,7 @@ nearer to 0, the stronger: -45 dBm is very good, -80 dBm hardly enough.
 - `known`: the networks that the computer joins by itself
 - `forget NAME`: not this one any more; its password is forgotten too
 - `off`: the radio stays off until somebody says `omg-wifi on`
-- `firmware FILE`: keeps the file of its maker that an adapter needs, see below
+- `firmware FILE`: keeps another file of its maker for an adapter, see below
 
 Whoever sits at the computer may do all this, and root. With a cable in the computer,
 the cable is used.
@@ -34,9 +34,9 @@ Only those for USB with the chip MT7601U so far, and **nobody has tried one with
 radio yet**: it was only tested with adapters that a program imitates. Wireless cards inside
 a computer do not work.
 
-This chip needs a file of its maker, `mt7601u.bin`, that does not come with OMG OS.
-`omg-wifi` says where it is on the internet. Fetch it on another computer, bring it on a
-stick, and hand it in:
+This chip needs a file of its maker, `mt7601u.bin`. It comes with OMG OS, in
+`/usr/lib/firmware`, and the licence of the maker lies beside it. When you have another
+version that you would rather use, hand it in:
 
     omg-wifi firmware mt7601u.bin
 

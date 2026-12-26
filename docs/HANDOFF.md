@@ -5,11 +5,14 @@ coding agent of any make. You need this repository and nothing else.
 
 Until that day the work was done by about a dozen agents at once, each
 with a part of its own. They stopped at a stable state, not at the end of
-the work: everything they finished is on `main`, and the three things that
+the work: everything they finished is on `main`, and the few things that
 are not have a [list of their own](#what-is-not-on-main).
 
-**Written 2026-12-26, with the last pull request of that time (#184).** It
-describes the state from which version 0.2.0 was made.
+**Written 2026-12-26, on the day of version
+[0.2.0](https://github.com/sentrychris/omglang/releases/tag/v0.2.0)**, the first
+one that was published. What was mended after it stands in [CHANGELOG.md](../CHANGELOG.md) under
+"Unreleased". Nothing is half merged. Work starts at the top of the
+[backlog](../BACKLOG.md), in any lane.
 
 ## Start here
 
@@ -75,15 +78,15 @@ that comes out in QEMU.
 - CI runs on pull requests: about 15 minutes for Linux and OMG OS, 25 for Windows;
   macOS takes 20 and often waits for a machine first. The rule so far: a change goes in when
   somebody read it, it is rebased on `main`, and CI is green on that
-  version. It was never loosened.
+  version. The maintainer allowed one exception, for the last pull request
+  before 0.2.0: its files had passed as a whole, so the repeat after the
+  merge before it was left out.
 - [docs/agents/releasing.md](agents/releasing.md) has the steps for a
-  release. The maintainer asked for a first version, **0.2.0**, once
-  everything above was on `main` and green. If the repository has no tag
-  `v0.2.0`, that step is still to be done: the section in
-  [CHANGELOG.md](../CHANGELOG.md) is written, the number is in the program,
-  and the files were made and tried with `scripts/release.sh --draft` and
-  `scripts/check-release.sh`. Pushing a tag `vX.Y.Z` publishes, so later
-  versions are for the maintainer to say too.
+  release. Pushing a tag `vX.Y.Z` publishes, so it is for the maintainer to
+  say when.
+- **0.2.0** was published in this way on 2026-12-26, from commit `73c28535347f`:
+  [nine files](https://github.com/sentrychris/omglang/releases/tag/v0.2.0), which
+  were downloaded again afterwards and fit `SHA256SUMS`.
 - Updates of OMG OS are signed, and nobody has a key for that yet: decide who
   makes and keeps it (I9 in the backlog) before the first update is given
   out. From 0.2.0 on, every change to the format of the disks or of packages
@@ -102,10 +105,14 @@ that comes out in QEMU.
   who wrote them. Until then: no logins that matter in the browser.
 - **Read the translations.** 18 languages, and no native speaker has read
   one of them. Nobody blind has used the screen reader.
-- **Say whether the licence text for AV1's patents goes beside the decoder.**
-  Its makers give their patents free of charge on that condition
-  ([Patents](10-video.md#patents)). H.265 is decided: the code is in the
-  repository and in no build ([ADR 43](adr/0043-h265-is-left-out-of-builds.md)).
+- **Ask pool.ntp.org for a name of its own for OMG OS**, or leave it at the
+  time server that it asks now ([network](handoff/network.md)). The other
+  questions about licences are decided: H.265 is in the repository and in no
+  build ([ADR 43](adr/0043-h265-is-left-out-of-builds.md)), the licence of
+  AV1's patents lies beside the decoder
+  ([Patents](10-video.md#patents)), and MediaTek's file for the Wi-Fi chip
+  comes with OMG OS, because
+  [its licence allows that](../tools/wifi/firmware/README.md).
 - **The key for updates**, as above, and any later version.
 
 ## What is not on `main`
@@ -113,8 +120,9 @@ that comes out in QEMU.
 | What | Branch | What to do with it |
 | ---- | ------ | ------------------ |
 | `Intl` for scripts in the browser, half done (T29) | `claude/project-thread-2auooj` | Go on with it: its guide says what is missing. nodejs.org and archive.org stop without it |
-| Pictures of windows as byte lists, the first step to windows without copying (G31) | `claude/project-thread-mxjy9a` | Two commits that touch every program that draws. Read them before you begin G31, then do it anew |
-| Scripts that compare the network with Linux | `claude/net-workbench-17982891247877` | Not for `main`: tools for whoever works on the network |
+| Pictures of windows as byte lists, the first step to windows without copying (G31) | `claude/project-thread-mxjy9a` | Two commits that touch every program that draws and no longer apply. Read them before you begin G31, then do it anew |
+| The workbench: scripts that the browser, films, commands, emulators and the kernel were compared with others by | the same, in [`tests/workbench/`](https://github.com/sentrychris/omglang/tree/claude/project-thread-mxjy9a/tests/workbench) | Not for `main`: made for one use on one machine. Its README says what each folder is for |
+| The same for the network, beside Linux | `claude/net-workbench-17982891247877`, in `tests/workbench/network/` | As above |
 
 The other branches named `claude/...` are what pull requests were made from,
 or older copies of it. Their commits were compared by subject with `main`:

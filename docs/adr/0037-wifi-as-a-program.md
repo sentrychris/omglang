@@ -37,8 +37,12 @@ a cable as well. The passwords of networks stay with the service.
 **Chips on USB come first**, and of them the MT7601U: it is cheap, common, and there is a
 driver with a free licence to learn its registers from (OpenBSD's `mtw`).
 
-**The files that makers want loaded into their chips are not in the repository.** Whoever
-has such an adapter brings the file, and the computer keeps it.
+**A file that a maker wants loaded into its chip is in the repository only if its licence
+plainly allows that**, unchanged and with the text of the licence. At first there was none, and
+whoever had such an adapter brought the file. On 26 December 2026 the owner of OMG decided
+that MediaTek's file for the MT7601U comes with OMG OS, whose
+[licence allows it](../../tools/wifi/firmware/README.md). A file that somebody brings is still
+taken, and used first.
 
 ## Why not something else
 

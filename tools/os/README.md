@@ -12,6 +12,10 @@ What people see of it are programs as well: the window server, the login screen,
 
 ## Quick Start
 
+To see it without building anything, take `omg-os-VERSION.zip` from the
+[releases](https://github.com/sentrychris/omglang/releases): a disk with all of the
+system, and scripts that start it in QEMU and VirtualBox.
+
 ### 1. Build the Bootable Disk Images
 
 From the repository root:

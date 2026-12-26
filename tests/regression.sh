@@ -575,3 +575,18 @@ if command -v node >/dev/null 2>&1; then
     "$OMG_NATIVE" --emit-js "$TMPDIR_TEST/last_call.omg" "$TMPDIR_TEST/last_call.js" >/dev/null
     assert_stdout "... and as JavaScript" "45000150000" node "$TMPDIR_TEST/last_call.js"
 fi
+
+# A long row of tests was one `switch` inside of a block for each of them, and an
+# engine with a small stack, such as a worker of Chrome on Windows, could not read
+# that.
+if command -v node >/dev/null 2>&1; then
+    {
+        echo 'proc number_of(name) {'
+        for k in $(seq 1500); do echo "    if name == \"w$k\" { return $k }"; done
+        echo '    return 0'
+        echo '}'
+        echo 'emit number_of("w1") + number_of("w1499") + number_of("x")'
+    } > "$TMPDIR_TEST/long_row.omg"
+    "$OMG_NATIVE" --emit-js "$TMPDIR_TEST/long_row.omg" "$TMPDIR_TEST/long_row.js" >/dev/null
+    assert_stdout "1500 tests of one name as JavaScript, with a small stack" "1500" node --stack-size=400 "$TMPDIR_TEST/long_row.js"
+fi

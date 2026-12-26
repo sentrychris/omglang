@@ -35,11 +35,11 @@ Translations were not read by native speakers.
 
 - The only chip is the MT7601U (cheap USB sticks, 2.4 GHz). The driver follows OpenBSD's `mtw(4)`,
   whose ISC licence and notice must stay. Nothing was copied from Linux's GPL driver.
-- The chip needs a file of its maker, `mt7601u.bin` (45,412 bytes, in linux-firmware under
-  `mediatek/`). Its licence allows passing it on unchanged. It is not in this repository: whether OMG OS
-  brings it along is for the owner to decide. Until then people hand it in, in the settings or
-  with `omg-wifi firmware FILE`. The real file was only tried with the imitated chip.
-- To try it for real: a stick with that chip (USB numbers in `lib/mt7601.omg`), the file, and
+- The chip needs a file of its maker, `mt7601u.bin`. OMG OS brings it along since 26 December 2026, by
+  decision of the owner: its licence allows passing it on unchanged, together with the licence.
+  [`tools/wifi/firmware/`](../../tools/wifi/firmware/README.md) has both, where they come from, and what to
+  look at before a file for another chip goes there. It was only tried with the imitated chip.
+- To try it for real: a stick with that chip (USB numbers in `lib/mt7601.omg`), and
   `service log wifi`. Most likely to be wrong are values that the imitation does not check: transmit
   power, calibration, how strong a signal is.
 - It works against the real hostapd (imitated air) with WPA2, WPA3 and without a password. Still

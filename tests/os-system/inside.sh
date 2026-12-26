@@ -19,7 +19,7 @@ look() {
     echo "On the screen:"
     tail -c 1500 $said
     # What the window that this is about has said (also in tests/sticks and tests/installer)
-    for more in /tmp/said-sticks /tmp/said-installer /tmp/said-documents; do
+    for more in /tmp/said-sticks /tmp/said-files /tmp/said-installer /tmp/said-documents; do
         [ -e $more ] && echo "$more:" && tail -c 1500 $more
     done
     tail -n 5 /var/log/desktop.log

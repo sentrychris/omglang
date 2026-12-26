@@ -28,6 +28,7 @@ node web/tests/play.js SITE                 # every example of the playground, b
 node web/tests/demos.js SITE OUT doom,web   # then consoles,phone and language and gpt
 node web/tests/same.js BASE bin/omg         # does the tour print what omg prints here?
 node web/tests/slow.js BASE                 # the games on a computer that is too slow
+node web/tests/browsers.js SITE chrome      # playground, games and GPT in another browser
 W=1280,390 node web/tests/shot.js SITE OUT index.html os/index.html
 web/tests/live.sh SITE                      # after publishing: is it what is live?
 ```
@@ -38,3 +39,7 @@ web/tests/live.sh SITE                      # after publishing: is it what is li
 - `shot.js` prints the width of the window and of the page. They have to be the
   same, or something sticks out on a phone. `SCHEME=light` takes the light theme.
 - `demos.js ... gpt` trains the model to the end, which takes a minute or more.
+- `browsers.js` takes chrome, msedge, firefox, webkit or chromium. Chromium on
+  Linux is not enough: Chrome on Windows gives a page less room for deep programs.
+  The workflow "Website in other browsers" on GitHub runs it with the playground
+  of a branch, also on Windows, and publishes nothing.
