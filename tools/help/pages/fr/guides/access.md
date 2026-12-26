@@ -1,4 +1,4 @@
-<!-- Translated from English page d6fada8d. -->
+<!-- Translated from English page 0f64cedc. -->
 
 # Voir, entendre et manipuler
 
@@ -32,7 +32,11 @@ tapez, la ligne où vous allez, les messages. Un mot de passe n’est jamais lu 
 - `Ctrl+Alt+Home`, `Ctrl+Alt+End`: le nom de la fenêtre ; les messages qu’elle contient
 - `Ctrl+Alt+Page Up`, `Ctrl+Alt+Page Down`: plus vite, plus lentement
 
-La voix parle toutes les langues du bureau : une fenêtre dans la langue du bureau, une page web dans la sienne. L’arabe et l’hébreu s’écrivent sans la plupart des voyelles : elle y devine le son des mots rares. Elle ne sait pas encore lire les autres langues, et il n’y a rien pour les afficheurs braille.
+La voix parle toutes les langues du bureau : une fenêtre dans la langue du bureau, une page web dans
+la sienne. L’arabe et l’hébreu s’écrivent sans la plupart des voyelles : elle y devine le son des
+mots rares. Elle ne sait pas encore lire les autres langues.
+
+Tout peut aussi se lire avec les doigts, sur un [afficheur braille](braille.md).
 
 Sur un nouvel ordinateur, le lecteur aide aussi aux premiers pas : appuyez sur ces touches quand
 OMG OS demande votre nom.

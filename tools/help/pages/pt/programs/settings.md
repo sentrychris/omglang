@@ -1,4 +1,4 @@
-<!-- Translated from English page 3f740e69. -->
+<!-- Translated from English page 8f18c236. -->
 
 # Configurações
 
@@ -6,8 +6,8 @@ Uma janela para a aparência da área de trabalho, o idioma, o teclado, o relóg
 rede e as pessoas.
 
 - **Aparência**: claro ou escuro, o tamanho de tudo, o fundo
-- **Acessibilidade**: cores fortes, uma lupa, uma voz que lê a tela, ajuda com as teclas e o
-  mouse
+- **Acessibilidade**: cores fortes, uma lupa, uma voz que lê a tela, linhas braille,
+  ajuda com as teclas e o mouse
 - **Idioma**: o da área de trabalho, 19 ao todo
 - **Teclado**: o que está impresso nas suas teclas, e programas que a tecla do logotipo
   inicia

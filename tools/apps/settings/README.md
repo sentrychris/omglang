@@ -14,7 +14,7 @@ mouse button on the background.
 | Page | |
 | ---- | - |
 | Look (`look`) | Light or dark, the size of everything from 100 % to 300 % or what suits the screen, a colour or a picture for the background |
-| Accessibility (`access`) | Few and strong colours, the magnifier, the [screen reader](../../desktop/reader/) with the speed and height of its voice, and [help for hands](../../desktop/README.md#settings): Shift, Ctrl and Alt one after the other, the number pad as a mouse, keys that bounce |
+| Accessibility (`access`) | Few and strong colours, the magnifier, the [screen reader](../../desktop/reader/) with the speed and height of its voice, [Braille displays](../../desktop/reader/README.md#braille), and [help for hands](../../desktop/README.md#settings): Shift, Ctrl and Alt one after the other, the number pad as a mouse, keys that bounce |
 | Keyboard (`keys`) | What is printed on the keys ([118 keyboards](../../desktop/README.md#keyboards)), and which programs the logo key starts together with another one |
 | Language (`language`) | One of [19 languages](../../lang/README.md), each called what it calls itself, and how dates and numbers are written in it |
 | Date and time (`time`) | 24 or 12 hours, and the time zone, by the name of a place |

@@ -1,4 +1,4 @@
-<!-- Translated from English page 3f740e69. -->
+<!-- Translated from English page 8f18c236. -->
 
 # Configuración
 
@@ -6,8 +6,8 @@ Una ventana para el aspecto del escritorio, su idioma, el teclado, el reloj, el 
 red y las personas.
 
 - **Aspecto**: claro u oscuro, el tamaño de todo, el fondo
-- **Accesibilidad**: colores fuertes, una lupa, una voz que lee la pantalla, ayuda con las
-  teclas y el ratón
+- **Accesibilidad**: colores fuertes, una lupa, una voz que lee la pantalla, líneas
+  braille, ayuda con las teclas y el ratón
 - **Idioma**: el del escritorio, 19 en total
 - **Teclado**: lo que está impreso en sus teclas, y programas que inicia la tecla del
   logotipo

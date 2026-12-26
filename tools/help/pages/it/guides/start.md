@@ -1,4 +1,4 @@
-<!-- Translated from English page dac49683. -->
+<!-- Translated from English page 819b29d5. -->
 
 # Primi passi
 
@@ -13,6 +13,7 @@ Digiti una parte di un nome, o ciò che vuole fare, come «foto» o «film», e 
 - [Tasti](keys.md): ciò che funziona senza mouse
 - [Impostazioni](settings.md): i colori, la dimensione di tutto, la tastiera, l’orologio
 - [Vedere, sentire e usare le mani](access.md): più grande, letto ad alta voce, senza mouse
+- [Braille](braille.md): leggere e scrivere con le dita
 - [Lingue e tastiere](languages.md): la scrivania nella sua lingua, lettere e segni che non sono
   sui tasti
 - [Scrivere in cinese, giapponese, coreano e altro](typing.md)

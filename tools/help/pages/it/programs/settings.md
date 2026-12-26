@@ -1,4 +1,4 @@
-<!-- Translated from English page 3f740e69. -->
+<!-- Translated from English page 8f18c236. -->
 
 # Impostazioni
 
@@ -6,8 +6,8 @@ Una finestra per l’aspetto della scrivania, la sua lingua, la tastiera, l’or
 la rete e le persone.
 
 - **Aspetto**: chiaro o scuro, la grandezza di tutto, lo sfondo
-- **Accessibilità**: colori forti, una lente, una voce che legge lo schermo, aiuti per i
-  tasti e il mouse
+- **Accessibilità**: colori forti, una lente, una voce che legge lo schermo, display
+  Braille, aiuti per i tasti e il mouse
 - **Lingua**: quella della scrivania, 19 in tutto
 - **Tastiera**: ciò che è stampato sui tasti, e i programmi che il tasto con il logo avvia
 - **Data e ora**: 24 o 12 ore, e il luogo
