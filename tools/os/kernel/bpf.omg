@@ -1,0 +1,398 @@
+# tools/os/kernel/bpf.omg
+#
+# Filters that a program gives to a socket (raw-mode x86-64). They are small programs for
+# a machine that exists only on paper: BPF, the packet filter of BSD, in the form that
+# SO_ATTACH_FILTER takes. tcpdump makes one out of "tcp port 80", so that only the packets
+# it wants are copied to it.
+#
+# The machine has two registers, A and X, of 32 bits, and 16 words of memory. Every jump
+# goes forward, so each filter comes to an end. It reads the packet and says how many bytes
+# of it to keep; 0 is none. Reading what is not there ends it with 0, too.
+#
+# A program could write anything here, so nothing runs that bpf_check has not looked at.
+# Linux is the reference for what is refused (tests/os-net/uframes.omg).
+
+# One instruction: what to do, how far to jump if so and if not, and a number.
+alloc BI_OP             := 0
+alloc BI_YES            := 2
+alloc BI_NO             := 3
+alloc BI_K              := 4
+alloc BI_SIZE           := 8
+
+alloc BPF_MOST          := 4096            # instructions
+alloc BPF_WORDS         := 16
+alloc BPF_CODE          := 8               # a filter: how many there are, and the instructions
+
+# What a filter can ask about a packet besides what is in it, as offsets from the first.
+alloc BPF_ABOUT         := -0x1000
+alloc BPF_NET           := -0x100000       # what is behind these is counted from the IP header,
+alloc BPF_LINK          := -0x200000       # and from that of the frame
+
+# The packet that a filter looks at. Whoever calls bpf_run fills them in.
+alloc bpf_net           := 0               # where its IP header is, 0: nobody knows,
+alloc bpf_link          := 0               # and the header of its frame
+alloc bpf_proto         := 0               # ETH_IP and the like
+alloc bpf_kind          := 0               # FRAME_*
+alloc bpf_card          := 0
+
+alloc bpf_words         := 0               # its memory
+
+# === Checking =======================================================================
+
+# Whether there is such an operation.
+proc bpf_known(op) {
+    alloc part := op & 7
+    if op > 255 {
+        return 0
+    }
+    if part == 0 {                          # A := ...
+        return op == 0x00 or op == 0x20 or op == 0x28 or op == 0x30 or op == 0x40 or op == 0x48 or op == 0x50 or op == 0x60 or op == 0x80
+    }
+    if part == 1 {                          # X := ...
+        return op == 0x01 or op == 0x61 or op == 0x81 or op == 0xB1
+    }
+    if part == 2 or part == 3 {           # a word of memory := A, X
+        return op == part
+    }
+    if part == 4 {                          # A := A + ... and so on
+        return op < 0xB0 and op != 0x8C
+    }
+    if part == 5 {                          # jumps
+        return op == 0x05 or (op >= 0x10 and op < 0x50)
+    }
+    if part == 6 {                          # the end
+        return op == 0x06 or op == 0x16
+    }
+    return op == 0x07 or op == 0x87         # X := A, A := X
+}
+
+proc bpf_is_read(op) {
+    return op == 0x20 or op == 0x28 or op == 0x30
+}
+
+# Whether it can ask that. Linux also finds its way through messages of netlink here.
+proc bpf_can_ask(what) {
+    return what <= 60 and (what & 3) == 0 and what != 12 and what != 16
+}
+
+# Whether the `n` instructions at `code` make sense.
+proc bpf_check(code, n) {
+    alloc i := 0
+    loop i < n {
+        alloc at := code + i * BI_SIZE
+        alloc op := __peek16(at + BI_OP)
+        alloc k := __peek32(at + BI_K)
+        if bpf_known(op) == 0 {
+            return 0
+        }
+        if (op == 0x34 or op == 0x94) and k == 0 or (op == 0x64 or op == 0x74) and k > 31 {
+            return 0                        # divided by nothing, moved too far
+        }
+        if (op == 2 or op == 3 or op == 0x60 or op == 0x61) and k >= BPF_WORDS {
+            return 0
+        }
+        if op == 5 and k >= n - i - 1 {
+            return 0
+        }
+        if (op & 7) == 5 and op != 5 and i + 1 + max2(__peek8(at + BI_YES), __peek8(at + BI_NO)) >= n {
+            return 0
+        }
+        if bpf_is_read(op) and to_int(k) >= BPF_ABOUT and to_int(k) < 0 {
+            if bpf_can_ask(to_int(k) - BPF_ABOUT) == 0 { return 0 }
+        }
+        i += 1
+    }
+    if (__peek16(code + (n - 1) * BI_SIZE) & 7) != 6 {
+        return 0
+    }
+    return bpf_check_words(code, n)
+}
+
+# Whether it reads no word of its memory before it was written, whatever way it goes. For
+# each instruction there are 16 bits with the words that are certain to be there.
+proc bpf_check_words(code, n) {
+    alloc have := kmalloc(n * 2)
+    if have == 0 {
+        return 0
+    }
+    __memset(have, 0xFF, n * 2)
+    alloc now := 0
+    alloc ok := 1
+    alloc i := 0
+    loop i < n {
+        alloc at := code + i * BI_SIZE
+        alloc op := __peek16(at + BI_OP)
+        alloc k := __peek32(at + BI_K)
+        now := now & __peek16(have + i * 2)
+        if op == 2 or op == 3 { now := now | (1 << k) }
+        if op == 0x60 or op == 0x61 { ok := ok and (now & (1 << k)) != 0 }
+        if (op & 7) == 5 {
+            alloc yes := have + (i + 1 + (op == 5 ? k : __peek8(at + BI_YES))) * 2
+            alloc no := have + (i + 1 + (op == 5 ? k : __peek8(at + BI_NO))) * 2
+            __poke16(yes, __peek16(yes) & now)
+            __poke16(no, __peek16(no) & now)
+            now := 0xFFFF
+        }
+        i += 1
+    }
+    kfree(have)
+    return ok
+}
+
+# === Running ========================================================================
+
+# `size` bytes of the packet of `len` bytes at `base`, as a number, or -1.
+proc bpf_read(base, len, off, size) {
+    alloc at := base + off
+    if off < 0 {
+        alloc from := off >= BPF_NET ? bpf_net : bpf_link
+        if from == 0 or off < BPF_LINK {
+            return -1
+        }
+        at := from + off - (off >= BPF_NET ? BPF_NET : BPF_LINK)
+    }
+    if at + size > base + len {
+        return -1
+    }
+    if size == 2 {
+        return get_be16(at)
+    }
+    return size == 1 ? __peek8(at) : get_be32(at)
+}
+
+# What a filter knows about the packet.
+proc bpf_about(what, base, len) {
+    if what == 0 { return bpf_proto }
+    if what == 4 { return bpf_kind }
+    if what == 8 { return bpf_card }
+    if what == 28 { return iface_type(bpf_card) }
+    if what == 36 { return core_self() }
+    if what == 52 { return bpf_payload(base, len) }
+    if what == 56 { return rng_next() & 0xFFFFFFFF }
+    return 0                                # marks, queues, and networks in networks
+}
+
+# Where the packet has its data, behind all of the headers.
+proc bpf_payload(base, len) {
+    alloc h := bpf_net
+    alloc end := base + len
+    alloc at := h
+    alloc next := 0
+    if h == 0 {
+        return 0
+    }
+    if bpf_proto == ETH_IP and h + IP_HDR <= end {
+        at := h + (__peek8(h) & 15) * 4
+        next := __peek8(h + 9)
+        if (get_be16(h + 6) & 0x3FFF) != 0 { next := 0 }
+    } elif bpf_proto == ETH_IP6 and h + IP6_HDR <= end {
+        at := h + IP6_HDR
+        next := __peek8(h + 6)
+        loop (next == IP6_HOP_OPTIONS or next == IP6_ROUTING or next == IP6_OPTIONS or next == IP6_FRAGMENT) and at + 8 <= end {
+            alloc size := next == IP6_FRAGMENT ? 8 : (__peek8(at + 1) + 1) * 8
+            alloc later := next == IP6_FRAGMENT and get_be16(at + 2) > 7
+            next := later ? 0 : __peek8(at)
+            at += size
+        }
+    }
+    alloc data := min2(at, end) - base
+    if next == IP_TCP {
+        return at + 13 > end ? data : data + max2(20, (__peek8(at + 12) & 0xF0) >> 2)
+    }
+    return data + (next == IP_UDP or next == IP_ICMP or next == IP6_ICMP or next == IP_IGMP) * 8
+}
+
+# What becomes of A.
+proc bpf_calc(what, a, v) {
+    if what == 0x00 { return a + v }
+    if what == 0x10 { return a - v }
+    if what == 0x20 { return a * v }
+    if what == 0x30 { return __udiv(a, v) }
+    if what == 0x40 { return a | v }
+    if what == 0x50 { return a & v }
+    if what == 0x60 { return a << (v & 31) }
+    if what == 0x70 { return __lsr(a, v & 31) }
+    if what == 0x80 { return 0 - a }
+    if what == 0x90 { return __umod(a, v) }
+    return a ^ v
+}
+
+# How many of the `len` bytes at `base` the filter keeps. Under the lock of the network.
+proc bpf_run(filter, base, len) {
+    alloc at := filter + BPF_CODE
+    alloc a := 0
+    alloc x := 0
+    loop 1 {
+        alloc op := __peek16(at)
+        alloc k := __peek32(at + BI_K)
+        alloc part := op & 7
+        if part == 0 {
+            if op == 0x60 {
+                a := __peek32(bpf_words + k * 4)
+            } elif op == 0x00 {
+                a := k
+            } elif op == 0x80 {
+                a := len
+            } else {
+                alloc off := to_int(k)
+                if op < 0x40 and off < 0 and off >= BPF_ABOUT {
+                    a := off - BPF_ABOUT == 40 ? a ^ x : bpf_about(off - BPF_ABOUT, base, len)
+                } else {
+                    if op >= 0x40 { off := to_int((x + k) & 0xFFFFFFFF) }
+                    a := bpf_read(base, len, off, (op & 0x18) == 0 ? 4 : ((op & 0x18) == 8 ? 2 : 1))
+                    if a < 0 { return 0 }
+                }
+            }
+        } elif part == 5 {
+            alloc yes := 1
+            alloc v := (op & 8) != 0 ? x : k
+            alloc how := op & 0xF0
+            if op == 5 {
+                at += k * BI_SIZE
+            } else {
+                if how == 0x10 { yes := a == v }
+                if how == 0x20 { yes := a > v }
+                if how == 0x30 { yes := a >= v }
+                if how == 0x40 { yes := (a & v) != 0 }
+                at += __peek8(at + (yes ? BI_YES : BI_NO)) * BI_SIZE
+            }
+        } elif part == 6 {
+            return op == 0x16 ? a : k
+        } elif part == 4 {
+            alloc v := (op & 8) != 0 ? x : k
+            alloc how := op & 0xF0
+            if v == 0 and (how == 0x30 or how == 0x90) {
+                return 0
+            }
+            a := bpf_calc(how, a, v) & 0xFFFFFFFF
+        } elif part == 1 {
+            if op == 0x01 { x := k }
+            if op == 0x61 { x := __peek32(bpf_words + k * 4) }
+            if op == 0x81 { x := len }
+            if op == 0xB1 {                 # how long the header is whose first byte that is
+                x := bpf_read(base, len, to_int(k), 1)
+                if x < 0 { return 0 }
+                x := (x & 15) * 4
+            }
+        } elif part == 7 {
+            if op == 7 { x := a } else { a := x }
+        } else {
+            __poke32(bpf_words + k * 4, part == 2 ? a : x)
+        }
+        at += BI_SIZE
+    }
+    return 0
+}
+
+# === Filters of Sockets =============================================================
+
+# Options of sockets that get packets one by one: not TCP. The field has the filter, or 0.
+alloc SK_CODE           := 2072
+alloc SK_CODE_STAYS     := 2080            # 1: it cannot be changed any more
+
+alloc SO_ATTACH_FILTER  := 26              # asked for, it gives the filter back
+alloc SO_DETACH_FILTER  := 27
+alloc SO_LOCK_FILTER    := 44
+
+# `prog` has a struct sock_fprog: how many instructions there are, and where.
+proc bpf_attach(p, sk, prog, size) {
+    if size != 16 {
+        return 0 - EINVAL
+    }
+    if tk(sk, SK_CODE_STAYS) != 0 {
+        return 0 - EPERM
+    }
+    alloc n := __peek16(prog)
+    alloc from := __peek64(prog + 8)
+    if n == 0 or n > BPF_MOST or from == 0 {
+        return 0 - EINVAL
+    }
+    alloc new := kmalloc(BPF_CODE + n * BI_SIZE)
+    if new == 0 {
+        return 0 - ENOMEM
+    }
+    __poke64(new, n)
+    alloc r := 0
+    if copy_from_user(__peek64(p + P_AS), new + BPF_CODE, from, n * BI_SIZE) == 0 {
+        r := 0 - EFAULT
+    } elif bpf_check(new + BPF_CODE, n) == 0 {
+        r := 0 - EINVAL
+    }
+    net_acquire()
+    if bpf_words == 0 { bpf_words := kcalloc(BPF_WORDS * 4) }
+    if bpf_words == 0 { r := 0 - ENOMEM }
+    if r == 0 {
+        alloc old := tk(sk, SK_CODE)
+        tk_set(sk, SK_CODE, new)
+        new := old
+    }
+    net_release()
+    if new != 0 { kfree(new) }
+    return r
+}
+
+proc bpf_detach(sk) {
+    if tk(sk, SK_CODE_STAYS) != 0 {
+        return 0 - EPERM
+    }
+    net_acquire()
+    alloc had := tk(sk, SK_CODE)
+    bpf_drop(sk)
+    net_release()
+    return had == 0 ? 0 - ENOENT : 0
+}
+
+# Under the lock.
+proc bpf_drop(sk) {
+    alloc had := tk(sk, SK_CODE)
+    tk_set(sk, SK_CODE, 0)
+    return had == 0 ? 0 : kfree(had)
+}
+
+# From now on nobody can change it, not even who has set it.
+proc bpf_stay(sk, on) {
+    if tk(sk, SK_CODE_STAYS) != 0 and on == 0 {
+        return 0 - EPERM
+    }
+    return tk_set(sk, SK_CODE_STAYS, on)
+}
+
+# getsockopt: the filter at `uval`, which has room for `room` instructions, and how many
+# there are. With no room only that.
+proc bpf_give(p, sk, uval, room) {
+    net_acquire()
+    alloc had := tk(sk, SK_CODE)
+    alloc n := had == 0 ? 0 : __peek64(had)
+    alloc copy := 0
+    if n > 0 and room >= n {
+        copy := kmalloc(n * BI_SIZE)
+        if copy != 0 { __memcpy(copy, had + BPF_CODE, n * BI_SIZE) }
+    }
+    net_release()
+    if n == 0 or room == 0 {
+        return n
+    }
+    if room < n {
+        return 0 - EINVAL
+    }
+    if copy == 0 {
+        return 0 - ENOMEM
+    }
+    alloc ok := copy_to_user(__peek64(p + P_AS), uval, copy, n * BI_SIZE)
+    kfree(copy)
+    return ok ? n : 0 - EFAULT
+}
+
+# How much of a packet from the network the filter of a socket keeps, -1: nothing. The
+# `len` bytes at p are what the program gets of it, and before them is a header of `size`
+# bytes that the filter sees too.
+proc bpf_keeps(sk, p, len, size) {
+    bpf_net := net_in_head
+    bpf_link := 0
+    if fr_whole == 0 { bpf_link := net_in_head - ETH_HDR }
+    bpf_proto := __lsr(__peek8(net_in_head), 4) == 4 ? ETH_IP : ETH_IP6
+    bpf_card := net_in_card
+    bpf_kind := frame_kind_to(net_in_head)
+    alloc keep := bpf_run(tk(sk, SK_CODE), p - size, len + size)
+    return keep == 0 ? -1 : min2(max2(keep - size, 0), len)
+}

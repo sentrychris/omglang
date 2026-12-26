@@ -1,0 +1,446 @@
+# tools/os/kernel/packet_ring.omg
+#
+# Memory that the kernel fills with frames and a program empties, without a system call for
+# each (raw-mode x86-64): PACKET_RX_RING of a socket of packet.omg. libpcap, and so tcpdump,
+# works with nothing else.
+#
+# The memory is a file without a name (map_memory), which mmap shows to the program. It is
+# in blocks of whole pages. In the first two versions of the format each block holds a few
+# places of the same size, one for each frame, and what does not fit into it is cut off. In
+# the third a block holds as many frames as fit, one behind the other, and the program gets
+# it when it is full, or after some time.
+#
+# Whose a place or a block is says a word at its start: 0 is ours, and everything else the
+# program's. When it is the program's turn everywhere, frames are lost, and counted. The
+# program can write anything into the memory at any time, so nothing that is read from it
+# means more than whose turn it is.
+
+alloc TP_THERE          := 1               # the program's
+alloc TP_LOSING         := 4               # others were lost
+alloc TP_NOT_SUMMED     := 8               # the checksum of its data is not in it: it comes from here
+alloc TP_TIMED_OUT      := 32              # a block that is not full
+
+alloc RING_BLOCKS       := 2               # PK_VERSION: the third one
+
+alloc Ring := __layout({
+    file: 8,                               # the memory, and the address of each of its pages
+    pages: 8,
+    bytes: 8,
+    version: 8,
+    block: 8, blocks: 8,                   # how large one is, and how many there are
+    frame: 8, frames: 8,                   # and places. Each block has `each`
+    each: 8,
+    head: 8,                               # the place, or block, that is next
+    # Only with blocks:
+    own: 8, priv: 8,                       # what the program wants for itself in each, and rounded up
+    used: 8,                               # how much of the block is full
+    last: 8,                               # where in it the last frame is
+    count: 8,                              # how many there are, and when it came
+    when: 8,
+    number: 8,                             # of the next block, from 1 on
+    still: 8,                              # 1: the block that is next is the program's
+    ms: 8, wait: 8, due: 8,                # how long until a block is given to it that is not full
+    seen: 8                                # the block that was in use when it was due last
+})
+
+alloc BLOCK_HEAD        := 48              # a struct tpacket_block_desc
+alloc RING_HEAD         := 80              # the largest that is before a frame
+alloc pkr_head         := 0               # where one is put together
+alloc RING_MOST         := 1 << 30         # bytes
+
+# How long the header of a frame is, without the address.
+proc pkr_head_size(version) {
+    return version == RING_BLOCKS ? 48 : 32
+}
+
+# The memory at byte `off`. It goes on up to the end of the page.
+proc pkr_at(r, off) {
+    return __peek64(Ring(r).pages + (off >> 12) * 8) + (off & 4095)
+}
+
+proc pkr_copy(r, off, src, n) {
+    loop n > 0 {
+        alloc part := min2(n, 4096 - (off & 4095))
+        mem_copy(pkr_at(r, off), src, part)
+        off += part
+        src += part
+        n -= part
+    }
+    return 0
+}
+
+# === Making =========================================================================
+
+# `buf` has a struct tpacket_req: how large a block is and how many there are, the same for
+# frames, and for the third version three more. With no blocks the ring goes away.
+proc pkr_set(sk, buf, len) {
+    alloc version := tk(sk, PK_VERSION)
+    if len < (version == RING_BLOCKS ? 28 : 16) {
+        return 0 - EINVAL
+    }
+    alloc blocks := __peek32(buf + 4)
+    alloc new := 0
+    if pkr_is_used(tk(sk, PK_RING)) or (blocks != 0 and tk(sk, PK_RING) != 0) {
+        return 0 - EBUSY
+    }
+    if blocks == 0 and __peek32(buf + 12) != 0 {
+        return 0 - EINVAL
+    }
+    if blocks != 0 {
+        new := pkr_new(version, tk(sk, PK_RESERVE), buf)
+        if new < 0 {
+            return new
+        }
+    }
+    net_acquire()
+    alloc old := tk(sk, PK_RING)
+    if pkr_is_used(old) or (old != 0 and new != 0) {
+        old := new                          # another thread was faster
+        new := 0 - EBUSY
+    } else {
+        tk_set(sk, PK_RING, new)
+        dg_free_all(tk(sk, SK_RX_HEAD))
+        tk_set(sk, SK_RX_HEAD, 0)
+        tk_set(sk, SK_RX_TAIL, 0)
+        tk_set(sk, SK_RX_COUNT, 0)
+        tk_set(sk, SK_RX_BYTES, 0)
+        if new != 0 and version == RING_BLOCKS {
+            tk_set(sk, PK_STOOD, 0)
+            pkr_open(new)
+            net_work := 1                   # sys/netd has to think about when it wakes up
+            sched_wake(CHAN_NET)
+        }
+    }
+    net_release()
+    if old != 0 { pkr_free(old) }
+    return min2(new, 0)
+}
+
+# Whether a program has it in its memory.
+proc pkr_is_used(r) {
+    return r == 0 ? 0 : __peek64(Ring(r).file + OF_MAPS) != 0
+}
+
+proc pkr_new(version, reserve, buf) {
+    alloc block := __peek32(buf)
+    alloc blocks := __peek32(buf + 4)
+    alloc frame := __peek32(buf + 8)
+    alloc least := ((pkr_head_size(version) + 15) & (-16)) + LL_SIZE + reserve
+    alloc priv := version == RING_BLOCKS ? (__peek32(buf + 20) + 7) & (-8) : 0
+    if block == 0 or block >= 0x80000000 or (block & 4095) != 0 or (version == RING_BLOCKS and block < BLOCK_HEAD + priv + least) {
+        return 0 - EINVAL
+    }
+    if frame < least or (frame & 15) != 0 or frame > block {
+        return 0 - EINVAL
+    }
+    alloc each := __udiv(block, frame)
+    if each * blocks != __peek32(buf + 12) {
+        return 0 - EINVAL
+    }
+    if __udiv(RING_MOST, block) < blocks or shortage_sure(block * blocks) {
+        return 0 - ENOMEM
+    }
+    alloc r := Ring(kcalloc(__sizeof(Ring)))
+    if r == 0 {
+        return 0 - ENOMEM
+    }
+    r.bytes := block * blocks
+    r.version := version
+    r.block := block
+    r.blocks := blocks
+    r.frame := frame
+    r.frames := each * blocks
+    r.each := each
+    r.own := priv == 0 ? 0 : __peek32(buf + 20)
+    r.priv := priv
+    r.number := 1
+    # The kernel tells time in ticks. Without a wish it is 8 ms, as on Linux.
+    r.ms := 8
+    if version == RING_BLOCKS and __peek32(buf + 16) != 0 { r.ms := __peek32(buf + 16) }
+    r.wait := __udiv(r.ms * pit_hz + 999, 1000)
+    if pkr_fill(r) == 0 {
+        pkr_free(r)
+        return 0 - ENOMEM
+    }
+    return r
+}
+
+# Bring all of its memory. We hold every page ourselves, too, so that it stays the same page
+# whatever a program does with it.
+proc pkr_fill(r) {
+    r := Ring(r)
+    if pkr_head == 0 { pkr_head := kcalloc(RING_HEAD) }
+    r.pages := kcalloc((r.bytes >> 12) * 8)
+    if r.pages == 0 or pkr_head == 0 {
+        return 0
+    }
+    fs_enter()
+    alloc f := map_memory(r.bytes)
+    alloc i := 0
+    if f > 0 {
+        r.file := f
+        loop i < r.bytes >> 12 {
+            alloc page := of_page(f, i, 1)
+            if page >= 0 or page <= -4096 { page := of_pin(f, i) }
+            if page < 0 and page > -4096 {
+                break
+            }
+            pmm_share(page)
+            __poke64(r.pages + i * 8, page)
+            i += 1
+        }
+    }
+    fs_leave()
+    return i == r.bytes >> 12
+}
+
+# Programs that still have it in their memory keep it. Not under the lock of the network.
+proc pkr_free(r) {
+    r := Ring(r)
+    alloc i := 0
+    loop r.pages != 0 and i < r.bytes >> 12 {
+        if __peek64(r.pages + i * 8) != 0 { pmm_free_page(__peek64(r.pages + i * 8)) }
+        i += 1
+    }
+    if r.pages != 0 { kfree(r.pages) }
+    if r.file != 0 { of_put(r.file) }
+    return kfree(r)
+}
+
+# For mmap: the file behind the ring of an open socket, with one more user, or an error. A
+# program can only have all of it.
+proc pkr_file(d, bytes, off) {
+    if __peek64(d + FD_KIND) != FD_SOCKET {
+        return 0 - ENODEV
+    }
+    if sock_is_packet(d) == 0 {
+        return 0 - ENODEV
+    }
+    fs_enter()
+    net_acquire()
+    alloc r := Ring(tk(__peek64(d + FD_FILE), PK_RING))
+    alloc f := 0 - EINVAL
+    if r != 0 {
+        if off == 0 and bytes == r.bytes {
+            f := r.file
+            __poke64(f + OF_REFS, __peek64(f + OF_REFS) + 1)
+        }
+    }
+    net_release()
+    fs_leave()
+    return f
+}
+
+# === Filling ========================================================================
+
+# Whether the program has something to read. Only a look, which anybody may take.
+proc pkr_has(r) {
+    r := Ring(r)
+    alloc before := (r.head == 0 ? (r.version == RING_BLOCKS ? r.blocks : r.frames) : r.head) - 1
+    return pkr_whose(r, before) != 0
+}
+
+# The word at the start of place or block n.
+proc pkr_whose(r, n) {
+    r := Ring(r)
+    if r.version == RING_BLOCKS {
+        return __peek32(pkr_at(r, n * r.block + 8))
+    }
+    alloc at := pkr_at(r, pkr_place(r, n))
+    return r.version == 0 ? __peek64(at) : __peek32(at)
+}
+
+proc pkr_place(r, n) {
+    r := Ring(r)
+    return __udiv(n, r.each) * r.block + __umod(n, r.each) * r.frame
+}
+
+# A frame for the socket, or what is in it: `len` bytes at p, of which the filter wants
+# `keep`. bpf_* say the rest about it.
+proc pkr_put(sk, r, p, len, keep) {
+    r := Ring(r)
+    alloc cooked := (tk(sk, PK_HAS) & PKO_COOKED) != 0
+    alloc size := pkr_head_size(r.version)
+    # The packet begins at a round address, and the header of the frame is right before it.
+    alloc net := ((size + LL_SIZE + 15) & (-16)) + 16 + tk(sk, PK_RESERVE)
+    if cooked == 0 { net := ((size + LL_SIZE + 16 + 15) & (-16)) + tk(sk, PK_RESERVE) }
+    alloc mac := cooked ? net : net - ETH_HDR
+    alloc room := r.version == RING_BLOCKS ? r.block - BLOCK_HEAD - r.priv : r.frame
+    if mac + keep > room {
+        keep := max2(room - mac, 0)
+        mac := min2(mac, room)
+    }
+    alloc at := -1
+    if net <= 0xFFFF { at := r.version == RING_BLOCKS ? pkr_find(sk, r, mac + keep) : pkr_next(r) }
+    if at < 0 {
+        return tk_set(sk, PK_LOST, tk(sk, PK_LOST) + 1)
+    }
+    alloc state := packet_state | TP_THERE
+    if r.version != RING_BLOCKS and tk(sk, PK_LOST) != 0 { state := state | TP_LOSING }
+    tk_set(sk, PK_SEEN, tk(sk, PK_SEEN) + 1)
+    pkr_copy(r, at + mac, p, keep)
+
+    alloc ns := wall_ns()
+    alloc h := pkr_head
+    __memset(h, 0, RING_HEAD)
+    if r.version == 0 {
+        __poke32(h + 8, len)
+        __poke32(h + 12, keep)
+        __poke16(h + 16, mac)
+        __poke16(h + 18, net)
+        __poke32(h + 20, ns // SECOND)
+        __poke32(h + 24, (ns % SECOND) // 1000)
+    } elif r.version == 1 {
+        __poke32(h + 4, len)
+        __poke32(h + 8, keep)
+        __poke16(h + 12, mac)
+        __poke16(h + 14, net)
+        pkr_time(h + 16, ns)
+    } else {
+        __poke32(h, (mac + keep + 7) & (-8))
+        pkr_time(h + 4, ns)
+        __poke32(h + 12, keep)
+        __poke32(h + 16, len)
+        __poke32(h + 20, state)
+        __poke16(h + 24, mac)
+        __poke16(h + 26, net)
+    }
+    packet_name(h + size, bpf_proto, bpf_card, bpf_kind, bpf_link + 6)
+    if r.version == RING_BLOCKS {
+        pkr_copy(r, at, h, size + LL_SIZE)
+        return pkr_add(r, at, (mac + keep + 7) & (-8), ns)
+    }
+    # Whose it is comes last: from then on the program reads it.
+    pkr_copy(r, at + 8, h + 8, size + LL_SIZE - 8)
+    if r.version != 0 { __poke32(pkr_at(r, at + 4), len) }
+    if r.version == 0 { __poke64(pkr_at(r, at), state) } else { __poke32(pkr_at(r, at), state) }
+    return net_event_for(sk, POLL_IN)
+}
+
+# The next place, or -1 when the program is not done with it.
+proc pkr_next(r) {
+    r := Ring(r)
+    if pkr_whose(r, r.head) != 0 {
+        return -1
+    }
+    alloc at := pkr_place(r, r.head)
+    r.head := r.head + 1 == r.frames ? 0 : r.head + 1
+    return at
+}
+
+proc pkr_time(at, ns) {
+    __poke32(at, ns // SECOND)
+    return __poke32(at + 4, ns % SECOND)
+}
+
+# --- Blocks -------------------------------------------------------------------------
+
+# Begin with the block that is next.
+proc pkr_open(r) {
+    r := Ring(r)
+    alloc b := pkr_at(r, r.head * r.block)
+    r.used := BLOCK_HEAD + r.priv
+    r.last := r.used
+    r.count := 0
+    r.still := 0
+    __poke32(b, RING_BLOCKS)
+    __poke32(b + 4, BLOCK_HEAD)
+    __poke32(b + 12, 0)
+    __poke32(b + 16, r.used)
+    __poke32(b + 20, r.used)
+    __poke64(b + 24, r.number)
+    pkr_time(b + 32, wall_ns())
+    r.number += 1
+    return pkr_later(r)
+}
+
+proc pkr_later(r) {
+    r := Ring(r)
+    r.seen := r.head
+    r.due := pit_ticks + r.wait
+    return 0
+}
+
+# The block is for the program now.
+proc pkr_close(sk, r, why) {
+    r := Ring(r)
+    alloc b := pkr_at(r, r.head * r.block)
+    pkr_time(b + 40, r.count == 0 ? wall_ns() : r.when)
+    __poke32(pkr_at(r, r.head * r.block + r.last), 0)
+    __poke32(b + 8, TP_THERE | why | (tk(sk, PK_LOST) != 0 ? TP_LOSING : 0))
+    r.head := r.head + 1 == r.blocks ? 0 : r.head + 1
+    return net_event_for(sk, POLL_IN)
+}
+
+# Go on with the next one, if it is ours. Else everything stands still until it is.
+proc pkr_go_on(sk, r) {
+    r := Ring(r)
+    if pkr_whose(r, r.head) != 0 {
+        r.still := 1
+        tk_set(sk, PK_STOOD, tk(sk, PK_STOOD) + 1)
+        return 0
+    }
+    pkr_open(r)
+    return 1
+}
+
+# Where a frame goes that takes `len` bytes with its header, or -1.
+proc pkr_find(sk, r, len) {
+    r := Ring(r)
+    if r.still {
+        if pkr_whose(r, r.head) != 0 {
+            return -1
+        }
+        pkr_open(r)
+    }
+    if r.used + ((len + 7) & (-8)) >= r.block {
+        pkr_close(sk, r, 0)
+        if pkr_go_on(sk, r) == 0 {
+            return -1
+        }
+    }
+    return r.head * r.block + r.used
+}
+
+# It is there, at `at`, and the next one comes `size` bytes later.
+proc pkr_add(r, at, size, ns) {
+    r := Ring(r)
+    alloc b := pkr_at(r, r.head * r.block)
+    r.last := r.used
+    r.used += size
+    r.count += 1
+    r.when := ns
+    __poke32(b + 12, r.count)
+    return __poke32(b + 20, r.used)
+}
+
+# For sys/netd: give programs the blocks that have waited long enough. Returns the tick when
+# the next one will have.
+proc pkr_tick() {
+    alloc next := pit_ticks + 1000
+    alloc sk := packet_first
+    loop sk != 0 {
+        alloc r := Ring(tk(sk, PK_RING))
+        if r != 0 {
+            if r.version == RING_BLOCKS {
+                if pit_ticks >= r.due { pkr_is_due(sk, r) }
+                next := min2(next, r.due)
+            }
+        }
+        sk := tk(sk, PK_NEXT)
+    }
+    return next
+}
+
+proc pkr_is_due(sk, r) {
+    r := Ring(r)
+    if r.seen == r.head {
+        if r.still {
+            if pkr_whose(r, r.head) == 0 { return pkr_open(r) }
+        } elif r.count > 0 {
+            pkr_close(sk, r, TP_TIMED_OUT)
+            if pkr_go_on(sk, r) { return 0 }
+        }
+    }
+    return pkr_later(r)
+}
