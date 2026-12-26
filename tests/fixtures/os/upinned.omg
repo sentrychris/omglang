@@ -1,0 +1,260 @@
+;;;omg
+# Memory that a program wants to have at hand all the time (mlock and the like), how much of it
+# it may have, and how large its stack is (tools/os/kernel/pinned.omg, stack_grow in uvm.omg).
+# This needs root; upinned.expected is what Linux 6.8 says to it.
+
+alloc PAGE := 4096
+alloc box := 0
+alloc at := 0                           # where the areas for the tests are
+
+alloc READ := 1
+alloc BOTH := 3
+alloc PLAIN := 34                       # MAP_PRIVATE | MAP_ANONYMOUS
+
+proc call(nr, a, b, c) { return __syscall(nr, a, b, c, 0, 0, 0) }
+proc mlock(from, size) { return call(149, from, size, 0) }
+proc mlock2(from, size, how) { return call(325, from, size, how) }
+proc munlock(from, size) { return call(150, from, size, 0) }
+proc mlockall(how) { return call(151, how, 0, 0) }
+proc munlockall() { return call(152, 0, 0, 0) }
+proc room(pages, access) { return __syscall(9, 0, pages * PAGE, access, PLAIN, -1, 0) }
+proc unmap(from, pages) { return call(11, from, pages * PAGE, 0) }
+
+# How many KiB of it there are, as /proc says.
+proc held() {
+    alloc fd := open(text("/proc/self/status"), 0)
+    alloc text := mem + 0x10000
+    alloc n := 0
+    loop 1 {
+        alloc r := read(fd, text + n, 4000)
+        if r <= 0 { break }
+        n := n + r
+    }
+    close(fd)
+    alloc i := 0
+    loop i < n {
+        if __peek32(text + i) == 0x634C6D56 and __peek16(text + i + 4) == 0x3A6B {      # VmLck:
+            alloc kib := 0
+            i := i + 6
+            loop __peek8(text + i) != 10 {
+                if __peek8(text + i) >= 48 and __peek8(text + i) <= 57 { kib := kib * 10 + __peek8(text + i) - 48 }
+                i := i + 1
+            }
+            return kib
+        }
+        i := i + 1
+    }
+    return -1
+}
+
+proc then(name, r) {
+    got(name, r)
+    return got("  KiB", held())
+}
+
+# Which of the first pages from there are in memory: a digit for each.
+proc present(name, from, pages) {
+    alloc r := call(27, from, pages * PAGE, box)
+    if r < 0 { return got(name, r) }
+    alloc i := 0
+    loop i < pages {
+        __poke8(box + i, 48 + (__peek8(box + i) & 1))
+        i := i + 1
+    }
+    return show(name, box, pages)
+}
+
+proc limit(what, soft, hard) {
+    __poke64(box, soft)
+    __poke64(box + 8, hard)
+    return call(160, what, box, 0)
+}
+
+# === One Area ===============================================================
+
+proc test_area() {
+    got("to begin with", held())
+    at := room(16, BOTH)
+    present("nothing is there", at, 8)
+    then("5000 bytes that begin in a page", mlock(at + 100, 5000))
+    present("they are there", at, 8)
+    then("the same once more", mlock(at, PAGE))
+    then("one that waits until it is used", mlock2(at + 4 * PAGE, 2 * PAGE, 1))
+    present("it is not there", at, 8)
+    __poke8(at + 5 * PAGE, 1)
+    present("one page is used", at, 8)
+    then("mlock2 without anything", mlock2(at + 3 * PAGE, 1, 0))
+    then("another flag", mlock2(at, PAGE, 2))
+    then("no bytes", mlock(at + 8 * PAGE, 0))
+    then("no bytes in a page", mlock(at + 8 * PAGE + 5, 0))
+    then("all of it", mlock(at, 16 * PAGE))
+    present("all is there", at, 16)
+    then("a part of it no more", munlock(at + 2 * PAGE + 7, PAGE))
+    then("the same again", munlock(at + 2 * PAGE + 7, PAGE))
+    then("a hole of two pages", unmap(at + 8 * PAGE, 2))
+    then("over the hole", mlock(at, 16 * PAGE))
+    then("no more over the hole", munlock(at, 16 * PAGE))
+    then("only the hole", mlock(at + 8 * PAGE, PAGE))
+    then("from the hole on", mlock(at + 9 * PAGE, 3 * PAGE))
+    then("nothing any more", munlock(at + 10 * PAGE, 6 * PAGE))
+    then("where no program has memory", mlock(-8192, PAGE))
+    then("more bytes than there are", mlock(at, -1))
+    then("no more of them", munlock(at, -1))
+    return 0
+}
+
+proc test_uses() {
+    mlock(at, 4 * PAGE)
+    __poke64(at, 77)
+    got("it cannot be given back", call(28, at, PAGE, 4))
+    got("nor said to be old", call(26, at, PAGE, 2 | 4))
+    got("only be written", call(26, at, PAGE, 4))
+    got("and is what it was", __peek64(at))
+    then("other rights for it", call(10, at + PAGE, PAGE, READ))
+    then("and back", call(10, at + PAGE, PAGE, BOTH))
+    alloc more := __syscall(25, at, 4 * PAGE, 12 * PAGE, 1, 0, 0)
+    then("somewhere else, and larger", more > 0)
+    present("the new part is there too", more, 12)
+    then("smaller", __syscall(25, more, 12 * PAGE, 6 * PAGE, 1, 0, 0) == more)
+    then("a page that nobody may use", call(10, more + 4 * PAGE, 2 * PAGE, 0))
+    then("asked for again", mlock(more, 6 * PAGE))
+    alloc pid := new_child()
+    if pid == 0 {
+        got("a child has none", held())
+        quit(0)
+    }
+    ended("the child", pid)
+    then("given back", unmap(more, 6))
+    alloc now := __syscall(9, 0, 4 * PAGE, BOTH, PLAIN | 0x2000, -1, 0)
+    then("asked for with the memory", now > 0)
+    present("and there", now, 4)
+    then("given back", unmap(now, 4))
+    now := __syscall(9, 0, 4 * PAGE, 0, PLAIN | 0x2000, -1, 0)
+    then("the same for nobody to use", now > 0)
+    then("given back", unmap(now, 4))
+    return unmap(at + 4 * PAGE, 12)
+}
+
+# === All Memory =============================================================
+
+proc test_all() {
+    got("nothing asked for", mlockall(0))
+    got("only later", mlockall(4))
+    got("something else", mlockall(8))
+    then("all that comes", mlockall(2))
+    alloc a := room(5, BOTH)
+    then("a new area", a > 0)
+    present("is there", a, 5)
+    alloc closed := room(3, 0)
+    then("one for nobody to use", closed > 0)
+    unmap(closed, 3)
+    alloc end := call(12, 0, 0, 0)
+    then("the heap grows", call(12, end + 3 * PAGE, 0, 0) - end)
+    present("and is there", (end + PAGE - 1) & (-4096), 3)
+    then("and is smaller", call(12, end, 0, 0) - end)
+    then("all that comes, when it is used", mlockall(2 | 4))
+    alloc b := room(4, BOTH)
+    then("a new area", b > 0)
+    present("is not there", b, 4)
+    then("nothing any more", munlockall())
+    alloc c := room(4, BOTH)
+    then("a new area", c > 0)
+    mlockall(1)
+    alloc n := held()
+    got("all that there is now", n >= 52 and n < 100_000)
+    present("the last one", c, 4)
+    alloc d := room(4, BOTH)
+    got("and not what comes", held() - n)
+    munlockall()
+    unmap(a, 5)
+    unmap(b, 4)
+    unmap(c, 4)
+    unmap(d, 4)
+    return got("in the end", held())
+}
+
+# === How Much ===============================================================
+
+proc test_much() {
+    alloc pid := new_child()
+    if pid != 0 { return ended("somebody without rights", pid) }
+    limit(8, 4 * PAGE, 4 * PAGE)
+    alloc a := room(16, BOTH)
+    then("root may have more", mlock(a, 8 * PAGE))
+    munlockall()
+    call(117, 65534, 65534, 65534)
+    then("four pages", mlock(a, 4 * PAGE))
+    then("the same again", mlock(a, 4 * PAGE))
+    then("one more", mlock(a + 4 * PAGE, 1))
+    then("five, with those four", mlock(a, 5 * PAGE))
+    then("one less", munlock(a, 1))
+    then("two others", mlock(a + 8 * PAGE, 2 * PAGE))
+    then("one other", mlock(a + 8 * PAGE, PAGE))
+    then("with the memory", __syscall(9, 0, PAGE, BOTH, PLAIN | 0x2000, -1, 0))
+    then("all that there is", mlockall(1))
+    then("all that comes", mlockall(2))
+    then("something new", room(1, BOTH))
+    alloc end := call(12, 0, 0, 0)
+    then("the heap", call(12, end + 2 * PAGE, 0, 0) - end)
+    alloc more := __syscall(25, a, 4 * PAGE, 6 * PAGE, 1, 0, 0)
+    then("larger", more)
+    then("nothing any more", munlockall())
+    then("something new", room(1, BOTH) > 0)
+    then("a little", mlock(a, PAGE))
+    limit(8, 0, 0)
+    then("with nothing allowed", mlock(a, PAGE))
+    then("no bytes", mlock(a, 0))
+    then("all that comes", mlockall(2))
+    then("with the memory", __syscall(9, 0, PAGE, BOTH, PLAIN | 0x2000, -1, 0))
+    then("a wrong flag", mlock2(a, PAGE, 4))
+    then("wrong ones for all", mlockall(16))
+    then("giving back is allowed", munlock(a, PAGE))
+    return quit(0)
+}
+
+# === The Stack ==============================================================
+
+proc touch(name, address) {
+    alloc pid := new_child()
+    if pid == 0 {
+        __poke8(address, 1)
+        quit(0)
+    }
+    return ended(name, pid)
+}
+
+proc test_stack(stack) {
+    call(97, 3, box, 0)
+    got("KiB of stack", __peek64(box) // 1024)
+    alloc mib := 1024 * 1024
+    touch("7 MiB down", stack - 7 * mib)
+    touch("9 MiB down", stack - 9 * mib)
+    # Something in the way.
+    alloc low := (stack - 20 * mib) & (-4096)
+    got("something below it", __syscall(9, low, PAGE, BOTH, PLAIN | 16, -1, 0) == low)
+    got("64 MiB", limit(3, 64 * mib, -1))
+    touch("15 MiB down", stack - 15 * mib)
+    touch("right above what is below", low + 2 * PAGE)
+    touch("30 MiB down", stack - 30 * mib)
+    unmap(low, 1)
+    got("64 MiB", limit(3, 64 * mib, -1))
+    touch("30 MiB down", stack - 30 * mib)
+    touch("60 MiB down", stack - 60 * mib)
+    touch("70 MiB down", stack - 70 * mib)
+    got("8 MiB again", limit(3, 8 * mib, -1))
+    call(97, 3, box, 0)
+    return got("KiB of stack", __peek64(box) // 1024)
+}
+
+proc main(stack) {
+    raw_start()
+    box := mem + 0x2000
+    test_area()
+    test_uses()
+    test_all()
+    test_much()
+    test_stack(stack)
+    say("pinned done")
+    say_end()
+    return quit(0)
+}

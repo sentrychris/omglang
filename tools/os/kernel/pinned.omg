@@ -1,0 +1,208 @@
+# tools/os/kernel/pinned.omg
+#
+# Memory that a program does not want to wait for later, or that must never be written to a
+# disk (raw-mode x86-64): mlock, mlock2, munlock, mlockall, munlockall, and mmap with
+# MAP_LOCKED. This kernel writes no program's memory to a disk to make room, so all that is
+# left to do is to bring the pages now. But how much a program may ask for is limited
+# (RLIMIT_MEMLOCK), /proc says how much it is (VmLck), and it cannot be given back with
+# madvise or msync by mistake, as on Linux.
+#
+# An area that is asked for has AREA_LOCKED. AS_LOCKS says it for all that come.
+
+alloc LOCK_CURRENT     := 1               # MCL_*, of mlockall
+alloc LOCK_FUTURE      := 2
+alloc LOCK_LATER       := 4               # bring the pages only when they are used
+
+# How many bytes of a program's memory that is.
+proc pinned_bytes(space) {
+    alloc flags := hal_irq_save()
+    alloc n := 0
+    alloc i := __peek64(space + AS_NAREAS)
+    loop i > 0 {
+        i -= 1
+        alloc a := as_area(space, i)
+        if (__peek64(a + AREA_FLAGS) & AREA_LOCKED) != 0 { n += __peek64(a + AREA_END) - __peek64(a + AREA_START) }
+    }
+    hal_irq_restore(flags)
+    return n
+}
+
+# Whether the program may have so many bytes of that: 0, or EPERM when it may have none.
+proc pinned_may(p, bytes) {
+    if user_can(p, CAP_IPC_LOCK) { return 0 }
+    alloc most := limit_of(p, LIMIT_MEMLOCK)
+    if most == 0 { return 0 - EPERM }
+    return __ult(most, bytes) != 0 ? 0 - ENOMEM : 0
+}
+
+# The same for `more` that mmap or brk is about to add, when that is to be of this kind.
+proc pinned_more(p, more) {
+    alloc space := __peek64(p + P_AS)
+    if __peek64(space + AS_LOCKS) == 0 { return 0 }
+    return pinned_may(p, pinned_bytes(space) + more) == 0 ? 0 : 0 - EAGAIN
+}
+
+# Mark what is in [start, end), or take the mark away: up to the first gap. Returns where that
+# is, or `end`, or 0 without memory for it. The space is held with maps_enter.
+proc pinned_mark(space, start, end, on) {
+    alloc at := start
+    loop at < end {
+        alloc a := as_find(space, at)
+        if a == 0 { break }
+        at := __peek64(a + AREA_END)
+    }
+    at := min2(at, end)
+    if at == start { return start }
+    if as_cut(space, start) == 0 or as_cut(space, at) == 0 {
+        as_tidy(space, start, at)
+        return 0
+    }
+    alloc i := as_begun(space, start - 1)
+    loop i < __peek64(space + AS_NAREAS) {
+        alloc a := as_area(space, i)
+        if __peek64(a + AREA_START) >= at { break }
+        alloc flags := __peek64(a + AREA_FLAGS) & (-1 ^ AREA_LOCKED)
+        __poke64(a + AREA_FLAGS, on ? flags | AREA_LOCKED : flags)
+        i += 1
+    }
+    as_tidy(space, start, at)
+    return at
+}
+
+# Bring the pages of [start, end). Returns 0 where that is not possible.
+proc pinned_bring(p, start, end) {
+    loop start < end and __peek64(p + P_KILL) == 0 {
+        if uvm_bring(__peek64(p + P_AS), start, UVM_READ) == 0 { return 0 }
+        start += PAGE_SIZE
+    }
+    return 1
+}
+
+# The same for memory that a call has just made, which has succeeded whatever comes of this: it
+# must not be made again.
+proc pinned_new(p, start, end) {
+    if (__peek64(__peek64(p + P_AS) + AS_LOCKS) & LOCK_LATER) == 0 { pinned_bring(p, start, end) }
+    __poke64(p + P_SHORT, 0)
+    return asked_forget(p)
+}
+
+proc sys_mlock(p, start, size, later) {
+    if (later & (-2)) != 0 {
+        return 0 - EINVAL
+    }
+    alloc end := (start + size + 4095) & (-4096)
+    start := start & (-4096)
+    alloc space := __peek64(p + P_AS)
+    alloc r := 0
+    if user_can(p, CAP_IPC_LOCK) == 0 {
+        if limit_of(p, LIMIT_MEMLOCK) == 0 { return 0 - EPERM }
+        r := pinned_may(p, end - start + pinned_bytes(space))
+        if r != 0 { r := pinned_may(p, pinned_after(space, start, end)) }
+    }
+    if r != 0 or end == start {
+        return r
+    }
+    if size < 0 or as_range_ok(start, end) == 0 {
+        return size < 0 or end < start ? 0 - EINVAL : 0 - ENOMEM
+    }
+    alloc held := maps_enter(space)
+    alloc to := pinned_mark(space, start, end, 1)
+    maps_done(held)
+    if to != end { return 0 - ENOMEM }
+    return later != 0 or pinned_bring(p, start, end) != 0 ? 0 : 0 - ENOMEM
+}
+
+# How many bytes it is with [start, end), of which a part can be so already.
+proc pinned_after(space, start, end) {
+    alloc flags := hal_irq_save()
+    alloc n := end - start
+    alloc i := __peek64(space + AS_NAREAS)
+    loop i > 0 {
+        i -= 1
+        alloc a := as_area(space, i)
+        if (__peek64(a + AREA_FLAGS) & AREA_LOCKED) != 0 {
+            alloc from := __peek64(a + AREA_START)
+            alloc to := __peek64(a + AREA_END)
+            n += to - from - max2(min2(to, end) - max2(from, start), 0)
+        }
+    }
+    hal_irq_restore(flags)
+    return n
+}
+
+proc sys_munlock(p, start, size) {
+    alloc end := (start + size + 4095) & (-4096)
+    start := start & (-4096)
+    if end == start {
+        return 0
+    }
+    if size < 0 or as_range_ok(start, end) == 0 {
+        return size < 0 or end < start ? 0 - EINVAL : 0 - ENOMEM
+    }
+    alloc space := __peek64(p + P_AS)
+    alloc held := maps_enter(space)
+    alloc to := pinned_mark(space, start, end, 0)
+    maps_done(held)
+    return to == end ? 0 : 0 - ENOMEM
+}
+
+proc sys_mlockall(p, how) {
+    how := to_int(how)
+    if how < 1 or how > 7 or how == LOCK_LATER {
+        return 0 - EINVAL
+    }
+    alloc space := __peek64(p + P_AS)
+    if user_can(p, CAP_IPC_LOCK) == 0 {
+        if limit_of(p, LIMIT_MEMLOCK) == 0 { return 0 - EPERM }
+        alloc r := pinned_may(p, __peek64(space + AS_BYTES) - __peek64(space + AS_STACK))
+        if (how & LOCK_CURRENT) != 0 and r != 0 { return r }
+    }
+    pinned_all(space, how, 1)
+    if (how & LOCK_CURRENT) != 0 and (how & LOCK_LATER) == 0 { pinned_bring_all(p) }
+    return 0
+}
+
+proc sys_munlockall(p) {
+    return pinned_all(__peek64(p + P_AS), LOCK_CURRENT, 0)
+}
+
+proc pinned_all(space, how, on) {
+    alloc held := maps_enter(space)
+    __poke64(space + AS_LOCKS, (how & LOCK_FUTURE) != 0 ? how : 0)
+    if (how & LOCK_CURRENT) != 0 {
+        alloc i := 0
+        loop i < __peek64(space + AS_NAREAS) {
+            alloc a := as_area(space, i)
+            alloc flags := __peek64(a + AREA_FLAGS) & (-1 ^ AREA_LOCKED)
+            __poke64(a + AREA_FLAGS, on ? flags | AREA_LOCKED : flags)
+            i += 1
+        }
+        as_tidy(space, USER_MIN, USER_END)
+    }
+    maps_done(held)
+    return 0
+}
+
+# What cannot be brought does not matter here. The stack is an area as long as it may get, and
+# nobody wants all of that.
+proc pinned_bring_all(p) {
+    alloc space := __peek64(p + P_AS)
+    alloc at := USER_MIN
+    alloc end := __peek64(space + AS_TOP) - __peek64(space + AS_STACK)
+    loop at < end {
+        alloc held := maps_enter(space)
+        alloc a := map_next(space, at, end)
+        alloc to := 0
+        if a != 0 {
+            at := max2(at, __peek64(a + AREA_START))
+            to := min2(__peek64(a + AREA_END), end)
+            if (__peek64(a + AREA_FLAGS) & AREA_NONE) != 0 { at := to }
+        }
+        maps_done(held)
+        if a == 0 { break }
+        pinned_bring(p, at, to)
+        at := to
+    }
+    __poke64(p + P_SHORT, 0)
+    return asked_forget(p)
+}
