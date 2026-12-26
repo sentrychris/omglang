@@ -526,24 +526,6 @@ static inline const char *omg_lookup_file(uint32_t fi) {
     return omg_src_files[fi];
 }
 
-/* If `name` is a `__mod_N__bare` mangled identifier, return a pointer
- * one past the trailing `__`. Otherwise return the input unchanged.
- * Used by CALL_VALUE's string-callee path so traceback frames show
- * `in foo` rather than `in __mod_3__foo`. The returned pointer aliases
- * `name`; the caller must not free it. */
-static const char *omg_strip_mod_prefix_cstr(const char *name) {
-    if (!name) return name;
-    if (strncmp(name, "__mod_", 6) != 0) return name;
-    const char *p = name + 6;
-    /* Skip digits. */
-    const char *start = p;
-    while (*p >= '0' && *p <= '9') p++;
-    if (p == start) return name;
-    /* Need the closing `__`. */
-    if (p[0] != '_' || p[1] != '_') return name;
-    return p + 2;
-}
-
 /* What is said about an error is collected and then is one write: programs
  * that share a log would take the lines of each other apart. */
 static struct { char *p; size_t len, cap; } omg_err;
@@ -10653,8 +10635,6 @@ typedef float   (*OmgFfiSysVF32Fn)(int64_t, int64_t, int64_t, int64_t, int64_t, 
 static int omg_ffi_call_depth = 0;
 static int omg_ffi_cb_has_err = 0;
 static Value omg_ffi_cb_err = OMG_UNSET_INIT;
-static OmgFn (*omg_ffi_lookup_fn)(const char *, size_t) = NULL;
-static int (*omg_ffi_lookup_fn_arity)(const char *, size_t) = NULL;
 
 OMG_NORETURN static void omg_ffi_rethrow_full(Value full) {
     if (full.tag == OMG_STR && full.v.s) {
@@ -10956,15 +10936,6 @@ static OMG_NOINLINE void omg_ffi_cb_exec_inner(
         omg_cap = callee.v.c->captured;
         omg_capn = callee.v.c->cap_count;
         if (callee.v.c->name) omg_call_name = callee.v.c->name;
-    } else if (callee.tag == OMG_STR) {
-        if (omg_ffi_lookup_fn) {
-            omg_fn = omg_ffi_lookup_fn(omg_str_data(callee), omg_str_len(callee));
-        }
-        if (!omg_fn) {
-            omg_dec(callee);
-            omg_panic("TypeError", "ffi_callback: function is not defined");
-        }
-        omg_call_name = omg_strip_mod_prefix_cstr(omg_str_data(callee));
     } else {
         omg_dec(callee);
         omg_panic("TypeError", "cannot call non-function value");
@@ -11527,23 +11498,6 @@ static Value omg_builtin_ffi_callback(Value sig, Value fn) {
         int exp = unwrapped.v.c->nparams, least = exp - unwrapped.v.c->optional;
         const char *cname = unwrapped.v.c->name ? unwrapped.v.c->name : "<closure>";
         omg_dec(unwrapped);
-        if (exp >= 0 && (n_sig < least || n_sig > exp)) {
-            omg_arity_error(cname, least, exp, n_sig);
-        }
-    } else if (unwrapped.tag == OMG_STR) {
-        OmgFn lfn = omg_ffi_lookup_fn ? omg_ffi_lookup_fn(omg_str_data(unwrapped), omg_str_len(unwrapped)) : NULL;
-        int exp = omg_ffi_lookup_fn_arity ? omg_ffi_lookup_fn_arity(omg_str_data(unwrapped), omg_str_len(unwrapped)) : -1;
-        const char *cname = omg_str_data(unwrapped);
-        /* Its versions with fewer arguments are called name$1, name$2 ... */
-        int least = exp;
-        for (char shorter[300]; least > 0 && omg_str_len(unwrapped) < 280; least--) {
-            snprintf(shorter, sizeof(shorter), "%s$%d", cname, least - 1);
-            if (!omg_ffi_lookup_fn(shorter, strlen(shorter))) break;
-        }
-        omg_dec(unwrapped);
-        if (!lfn) {
-            omg_panic("TypeError", "ffi_callback: function is not defined");
-        }
         if (exp >= 0 && (n_sig < least || n_sig > exp)) {
             omg_arity_error(cname, least, exp, n_sig);
         }

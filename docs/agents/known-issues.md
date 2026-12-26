@@ -60,15 +60,6 @@ match across all four back ends (`tests/conformance/parity_wave1.omg`).
   tracebacks), so builds are byte-identical only within one checkout.
   CI checks `bin/` by source-hash stamp for that reason.
 - A raw-mode runtime proc may not have 500 or more locals.
-- A text with the name of a proc can be called like the proc, which is how
-  imports work inside and nothing to use in a program. What is built expects
-  the inner name of a module's proc (`__mod_1__f`) only where the program has
-  that text as a whole. One that puts it together from pieces and calls it
-  may get a wrong result, or an error because the proc was left out.
-  imports work inside and nothing to use in a program. Machine code and C
-  expect the inner name of a module's proc (`__mod_1__f`) only where the
-  program has that text as a whole; one that puts it together from pieces
-  and calls it may get a wrong result.
 
 ## Windows
 
@@ -98,8 +89,7 @@ match across all four back ends (`tests/conformance/parity_wave1.omg`).
   export/arity errors without running).
 - `subprocess` of a program that cannot be started raises ValueError
   everywhere.
-- Module exports are value snapshots, and procs are exported as
-  strings that name them.
+- Module exports are value snapshots.
 
 ## Memory
 

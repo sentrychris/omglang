@@ -363,6 +363,13 @@ assert_eq "no header: the error is reported on line 5 (interpreted)" "1" "$actua
 actual=$("$TMPDIR_TEST/no_header_lines" 2>&1 | grep -c 'no_header_lines.omg", line 5,')
 assert_eq "no header: the error is reported on line 5 (built)" "1" "$actual"
 
+# === An import that is not reached ========================================
+section "Regression: a module whose first import is not reached"
+UNREACHED="$REPO_ROOT/tests/regression/unreached_import.omg"
+EXPECTED=$'2\n5\n[half, quarter]'
+assert_eq "its procs are there for the next import (run)" "$EXPECTED" "$("$OMG_NATIVE" "$UNREACHED" 2>&1)"
+assert_eq "its procs are there for the next import (VM)" "$EXPECTED" "$("$OMG_NATIVE" --vm "$UNREACHED" 2>&1)"
+
 # === Memory of objects ====================================================
 # Every object with a method used to hold closures that held the object,
 # so its count never reached 0 and a program that made objects grew by

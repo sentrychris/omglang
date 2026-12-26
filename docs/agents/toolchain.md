@@ -261,7 +261,8 @@ Layout and conventions (see them with `bin/omg --disasm f.omg`):
   inline `proc(...) { ... }` expressions compile to `MAKE_FUNC` with a
   generated `__anon_N` name followed by `LOAD`.
 - `import`: the module's code is inlined, then PUSH_STR/LOAD pairs,
-  BUILD_DICT, BUILTIN freeze, STORE_LOCAL alias.
+  BUILD_DICT, BUILTIN freeze, STORE_LOCAL alias. When the module was inlined in a
+  block, which may not have run, MAKE_FUNC of its procs stands in front.
 - `CALL_VALUE` supports callable dicts carrying `"__call__"` across all
   four runtimes (`src/vm.omg`, `rt_call_prep` in `src/runtime/x64/core.omg`,
   `src/runtime/omg_rt.h`, and `src/runtime/omg_rt.js`), unwrapping up to
@@ -331,7 +332,7 @@ builder.
 Before a back end sees a program, `only_needed(parsed)` leaves out the procs
 that nothing can reach. The compiler makes a frozen dict of each import, with
 the names of all procs in it, so first the imports have to go: where a program
-reads `module.name`, the variable or the text behind it is put in place, and
+reads `module.name`, the variable or the proc behind it is put in place, and
 an import that is not used as a dict in any other way is not made. That needs
 two things to be certain. The variable is stored into once, and the import has
 been made when its name is read: `reached` has the instruction of the top level
@@ -339,9 +340,10 @@ from which on each proc can run. A `CALL_METHOD` of an import becomes a
 `CALL_VALUE` or a `CALL`; `use_of` finds the one that belongs to a `LOAD`, past
 the arguments in between.
 
-All procs of the program's own file stay, because a text put together while it
-runs may name one. The VM runs programs as they are. A new instruction needs
-its line in `STACK_EFFECTS`; without it more stays than has to.
+In JavaScript all procs of the program's own file stay, because what is around it
+can call them: `omg_func_table.get("name").fn(...)`. The VM runs programs as they
+are. A new instruction needs its line in `STACK_EFFECTS`; without it more stays
+than has to.
 
 ### What is certain: `src/backends/kinds.omg`
 
