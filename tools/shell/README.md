@@ -48,6 +48,9 @@ goes on in the next line.
   line that starts with a blank is not kept.
 - **The prompt** is `PS1`, and `PS2` for the lines that follow, with
   `$variables` and `$(commands)` in them.
+- **The window** of a terminal is called after the folder while the shell
+  waits, and after the command while one runs, where `$TERM` begins with
+  `xterm`.
 - **At the start** the shell reads the file that `$ENV` names, or
   `~/.shellrc`. Aliases go there.
 - **Jobs**: `command &` runs in the background, and Ctrl-Z halts what runs
