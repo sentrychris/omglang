@@ -1,0 +1,785 @@
+# tools/os/kernel/tun.omg
+#
+# /dev/net/tun: network cards that a program makes (raw-mode x86-64). What is sent out at
+# such a card the program reads from its file, one packet at a time, and what it writes
+# there has come in at the card. A VPN is that: a program that takes packets, sends them
+# through one connection to another computer, and gets others from there.
+#
+# There are two kinds. TUN has packets of IP, and nobody else on the line, so that needs no
+# Ethernet addresses. TAP has whole frames, like a cable with a switch behind it.
+#
+# Linux is the reference: tests/os-net/utun.omg. Different are:
+#
+#   - a program that asks for headers of virtio (IFF_VNET_HDR) gets each packet complete,
+#     and may write long ones of TCP that stand for several. TUNSETOFFLOAD says no to the
+#     same for UDP, as Linux did before 6.2;
+#   - no filters: TUNATTACHFILTER, TUNSETSTEERINGEBPF and TUNSETFILTEREBPF.
+#
+# Everything here is under net_lock, unless a comment says otherwise.
+
+alloc FD_TUN           := 33              # FD_FILE: a TunFile
+
+alloc TUN_QUEUES       := 256             # so many files can share one card
+alloc TUN_BYTES        := 8388608         # what may wait in one of them
+
+# In the flags of TUNSETIFF.
+alloc IFF_TUN          := 0x1
+alloc IFF_TAP          := 0x2
+alloc IFF_NO_CARRIER   := 0x40
+alloc IFF_MULTI_QUEUE  := 0x100
+alloc IFF_ATTACH_QUEUE := 0x200
+alloc IFF_DETACH_QUEUE := 0x400
+alloc IFF_PERSIST      := 0x800
+alloc IFF_NO_PI        := 0x1000          # and in an answer: there is no filter
+alloc IFF_VNET_HDR     := 0x4000
+alloc IFF_TUN_EXCL     := 0x8000
+alloc TUN_FEATURES     := 0x7130          # those that a program may ask for, with 0x2000,
+                                          # 0x10 and 0x20, which change nothing here
+
+alloc ENFILE           := 23
+alloc EBADFD           := 77
+
+# A card that a program has made.
+alloc Tun := __layout({
+    iface: "Iface",
+    flags: 8,                               # IFF_TUN or IFF_TAP, and TUN_FEATURES
+    persist: 8,                             # 1: it stays when no program has it
+    owner: 8, group: 8,                     # who may use it besides root, -1: nobody has said
+    little: 8,                              # what TUNSETVNETLE has said, which changes nothing
+    head: 8,                                # how long the header of virtio is
+    room: 8,                                # TUNSETSNDBUF, which is only kept
+    files: "TunFile",                       # those that packets go to,
+    count: 8,
+    idle: 8                                 # and how many have said that they want none
+})
+
+# What a program has open.
+alloc TunFile := __layout({
+    next: "TunFile",
+    tun: "Tun",                             # 0: it has no card yet, or no longer
+    off: 8,                                 # 1: it wants no packets now
+    number: 8,                              # which number a new card is to have, 0: any
+    first: 8, last: 8,                      # packets: TP_*
+    count: 8, bytes: 8,
+    news: 8                                 # goes up when something changes
+})
+
+# A packet that waits: the next one, its length, what it is, and then its bytes.
+alloc TP_NEXT          := 0
+alloc TP_LEN           := 8
+alloc TP_TYPE          := 16
+alloc TP_DATA          := 24
+
+# === Open and Closed ========================================================
+
+proc tun_open(p, flags) {
+    alloc f := TunFile(kcalloc(__sizeof(TunFile)))
+    if f == 0 {
+        return 0 - ENOMEM
+    }
+    alloc fd := fd_open(p, FD_TUN, flags, f)
+    if fd < 0 { kfree(f) }
+    return fd
+}
+
+proc tun_close(f) {
+    net_acquire()
+    tun_leave(f)
+    tun_empty(f)
+    net_release()
+    return kfree(f)
+}
+
+# The file has nothing to do with its card any more. That goes with the last one.
+proc tun_leave(f) {
+    f := TunFile(f)
+    alloc t := Tun(f.tun)
+    if t == 0 {
+        return 0
+    }
+    if f.off { t.idle := t.idle - 1 } else { tun_unlink(t, f) }
+    tun_forget(f)
+    if t.count == 0 and t.idle == 0 {
+        if t.persist == 0 {
+            t.iface.leaving := 1
+            return tun_delete(t.iface)
+        }
+        iface_carry(t.iface, 0, 1)
+    }
+    return 0
+}
+
+# A call on the file that does not have the lock may be looking at its card just now.
+proc tun_forget(f) {
+    f := TunFile(f)
+    alloc flags := hal_irq_save()
+    f.tun := 0
+    f.off := 0
+    hal_irq_restore(flags)
+    return tun_news(f)
+}
+
+proc tun_unlink(t, f) {
+    t := Tun(t)
+    alloc at := t + Tun.files
+    loop __peek64(at) != f { at := __peek64(at) + TunFile.next }
+    __poke64(at, TunFile(f).next)
+    t.count := t.count - 1
+    return 0
+}
+
+proc tun_empty(f) {
+    f := TunFile(f)
+    loop f.first != 0 { kfree(tun_take(f)) }
+    return 0
+}
+
+proc tun_news(f) {
+    f := TunFile(f)
+    f.news := f.news + 1
+    sched_wake(f)
+    return poll_wake_at(f)
+}
+
+# The card is gone, and whoever has a file for it finds that out.
+proc tun_delete(iface) {
+    alloc t := Tun(Iface(iface).tun)
+    loop t.files != 0 {
+        alloc f := t.files
+        t.files := f.next
+        tun_forget(f)
+        tun_empty(f)
+    }
+    iface_remove(Iface(iface).number)
+    kfree(t)
+    return 0
+}
+
+# It has been switched on or off, and so can be written to, or no longer.
+proc tun_switched(iface, on) {
+    alloc f := Tun(Iface(iface).tun).files
+    loop f != 0 {
+        tun_news(f)
+        f := f.next
+    }
+    return 0
+}
+
+# === Packets to the Program =================================================
+
+# A frame of `len` bytes goes out at the card. Without Ethernet only the packet in it
+# counts. Returns 0 when it is lost and TCP should send it again.
+proc tun_send(iface, frame, len) {
+    iface := Iface(iface)
+    if iface == 0 {
+        return 0
+    }
+    alloc type := get_be16(frame + 12)
+    if packet_first != 0 { packet_out(frame, len, iface.number) }
+    alloc t := Tun(iface.tun)
+    alloc h := frame + ETH_HDR
+    if t.flags & IFF_TUN {
+        frame := h
+        len -= ETH_HDR
+    }
+    alloc f := TunFile(tun_queue(t, h))
+    alloc m := 0
+    if f != 0 {
+        if f.count < iface.queue and f.bytes < TUN_BYTES and (iface.flags & IFF_UP) != 0 { m := kmalloc(TP_DATA + len) }
+    }
+    if m == 0 {
+        iface.tx_dropped := iface.tx_dropped + 1
+        alloc proto := type == ETH_IP6 ? __peek8(h + 6) : __peek8(h + 9)
+        return proto != IP_TCP
+    }
+    __poke64(m + TP_NEXT, 0)
+    __poke64(m + TP_LEN, len)
+    __poke64(m + TP_TYPE, type)
+    __memcpy(m + TP_DATA, frame, len)
+    if f.first == 0 { f.first := m } else { __poke64(f.last, m) }
+    f.last := m
+    f.count := f.count + 1
+    f.bytes := f.bytes + len
+    if f.count == 1 { tun_news(f) }
+    return 1
+}
+
+# Which file gets the packet at h: always the same for one connection.
+proc tun_queue(t, h) {
+    t := Tun(t)
+    if t.count < 2 {
+        return t.files
+    }
+    alloc six := __lsr(__peek8(h), 4) == 6
+    alloc v := six ? __peek64(h + 8) ^ __peek64(h + 16) ^ __peek64(h + 24) ^ __peek64(h + 32) : __peek64(h + 12)
+    v := (v ^ __peek32(h + (six ? IP6_HDR : IP_HDR))) * 0x9E3779B1
+    alloc n := __umod(__lsr(v, 20) & 0xFFFFFF, t.count)
+    alloc f := t.files
+    loop n > 0 {
+        f := f.next
+        n -= 1
+    }
+    return f
+}
+
+# The one that has waited longest. The caller has it now.
+proc tun_take(f) {
+    f := TunFile(f)
+    alloc m := f.first
+    f.first := __peek64(m + TP_NEXT)
+    f.count := f.count - 1
+    f.bytes := f.bytes - __peek64(m + TP_LEN)
+    return m
+}
+
+# read and readv: one packet, cut to the room that there is. Not under the lock, as is what
+# follows.
+proc tun_read(p, d, at, n, list) {
+    alloc f := TunFile(__peek64(d + FD_FILE))
+    alloc room := pieces_size(p, at, n, list)
+    if room < 0 {
+        return room
+    }
+    alloc m := 0
+    alloc before := 0
+    alloc head := 0
+    alloc met := 0
+    loop m == 0 {
+        net_acquire()
+        alloc t := Tun(f.tun)
+        alloc news := f.news
+        if t != 0 {
+            before := (t.flags & IFF_NO_PI) == 0 ? 4 : 0
+            head := (t.flags & IFF_VNET_HDR) != 0 ? t.head : 0
+            if f.first != 0 and room > 0 {
+                m := tun_take(f)
+                t.iface.tx_packets := t.iface.tx_packets + 1
+                t.iface.tx_bytes := t.iface.tx_bytes + __peek64(m + TP_LEN)
+            }
+        }
+        net_release()
+        if t == 0 {
+            return 0 - (met ? EFAULT : EBADFD)
+        }
+        if room == 0 {
+            return 0
+        }
+        if m == 0 {
+            if (__peek64(d + FD_FLAGS) & O_NONBLOCK) != 0 {
+                return 0 - EAGAIN
+            }
+            met := 1
+            alloc flags := hal_irq_save()
+            loop f.news == news and called_away(p) == 0 { sched_wait(f, -1) }
+            hal_irq_restore(flags)
+            if f.news == news {
+                return CALL_AGAIN
+            }
+        }
+    }
+    alloc len := __peek64(m + TP_LEN)
+    alloc total := before + head + len
+    alloc r := total
+    if room < before + head {
+        r := 0 - EINVAL
+    } elif before + head > 0 {
+        # A struct tun_pi: whether something is missing, and what it is. Then a struct
+        # virtio_net_hdr: the packet is complete, and one.
+        alloc b := kcalloc(before + head)
+        if b == 0 {
+            r := 0 - ENOMEM
+        } else {
+            if before {
+                __poke16(b, room < total)
+                put_be16(b + 2, __peek64(m + TP_TYPE))
+            }
+            if pieces_copy(p, at, n, list, b, before + head, 1) != 0 { r := 0 - EFAULT }
+            kfree(b)
+        }
+    }
+    if r > 0 {
+        if pieces_copy_from(p, at, n, list, before + head, m + TP_DATA, min2(len, room - before - head), 1) != 0 { r := 0 - EFAULT }
+    }
+    kfree(m)
+    return min2(r, room)
+}
+
+# === Packets from the Program ===============================================
+
+alloc VirtHead := __layout({flags: 1, kind: 1, head_len: 2, piece: 2, sum_from: 2, sum_at: 2})
+
+alloc VIRT_HEAD        := 10
+alloc VIRT_NOT_SUMMED  := 1               # the checksum has to be made
+alloc VIRT_TCP4        := 1               # it stands for several segments of TCP
+alloc VIRT_TCP6        := 4
+alloc VIRT_ECN         := 0x80
+
+# write and writev: one packet has come in at the card.
+proc tun_write(p, d, at, n, list) {
+    alloc f := TunFile(__peek64(d + FD_FILE))
+    alloc whole := pieces_size(p, at, n, list)
+    if whole < 0 {
+        return whole
+    }
+    alloc save := hal_irq_save()
+    alloc t := Tun(f.tun)
+    alloc flags := 0
+    alloc head := 0
+    if t != 0 {
+        flags := t.flags
+        head := t.head
+    }
+    hal_irq_restore(save)
+    if flags == 0 {
+        return 0 - EBADFD
+    }
+    alloc before := (flags & IFF_NO_PI) == 0 ? 4 : 0
+    if (flags & IFF_VNET_HDR) == 0 { head := 0 }
+    alloc len := whole - before - head
+    if len < 0 or (len > IP_MOST + ETH_HDR) {
+        return 0 - EINVAL
+    }
+    alloc tap := (flags & IFF_TAP) != 0
+    # In front of the packet is always room for the header of a frame, and behind it are
+    # some zeros, so that one that is too short makes no sense.
+    alloc b := kmalloc(whole + ETH_HDR + 64)
+    if b == 0 {
+        return 0 - ENOMEM
+    }
+    alloc r := pieces_copy(p, at, n, list, b + ETH_HDR, whole, 0)
+    alloc data := b + ETH_HDR + before + head
+    __memset(data + len, 0, 64)
+    alloc type := before ? get_be16(b + ETH_HDR + 2) : 0
+    alloc summed := 0
+    if r == 0 and head != 0 {
+        r := tun_virtio(VirtHead(b + ETH_HDR + before), data, len, tap ? ETH_HDR : 0)
+        summed := r == 1
+        r := min2(r, 0)
+    }
+    if r == 0 and tap and len < ETH_HDR { r := 0 - EINVAL }
+    if r == 0 and tap == 0 {
+        if before == 0 {
+            alloc version := len > 0 ? __lsr(__peek8(data), 4) : 0
+            if version == 4 { type := ETH_IP }
+            if version == 6 { type := ETH_IP6 }
+            if type == 0 { r := 0 - EINVAL }
+        }
+        data -= ETH_HDR
+        len += ETH_HDR
+        __memset(data, 0, ETH_HDR)
+        put_be16(data + 12, type)
+    }
+    net_acquire()
+    if f.tun != t {
+        r := 0 - EBADFD
+    } elif r == 0 {
+        r := tun_came(t, data, len, tap, summed)
+    } else {
+        t.iface.rx_dropped := t.iface.rx_dropped + 1
+    }
+    net_release()
+    kfree(b)
+    return r < 0 ? r : whole
+}
+
+# The header of virtio: returns 1 when the checksum need not be looked at, 0 when it has to
+# be, or an error.
+proc tun_virtio(v, data, len, skip) {
+    v := VirtHead(v)
+    alloc kind := v.kind & ~VIRT_ECN
+    alloc head := v.head_len
+    alloc sums := (v.flags & VIRT_NOT_SUMMED) != 0
+    alloc from := v.sum_from
+    if sums and from + v.sum_at + 2 > head { head := from + v.sum_at + 2 }
+    if head > len or (skip != 0 and head != 0 and head < ETH_HDR) {
+        return 0 - EINVAL
+    }
+    if kind != 0 {
+        # Its segments are in one packet already, which is what TCP makes of them anyway.
+        if (kind != VIRT_TCP4 and kind != VIRT_TCP6) or v.piece == 0 or sums == 0 {
+            return 0 - EINVAL
+        }
+        if __lsr(__peek8(data + skip), 4) != (kind == VIRT_TCP4 ? 4 : 6) {
+            return 0 - EINVAL
+        }
+    }
+    return sums or (v.flags & 2) != 0
+}
+
+# Under the lock.
+proc tun_came(t, frame, len, tap, summed) {
+    alloc iface := Tun(t).iface
+    if (iface.flags & IFF_UP) == 0 {
+        iface.rx_dropped := iface.rx_dropped + 1
+        return 0 - EIO
+    }
+    iface.rx_packets := iface.rx_packets + 1
+    iface.rx_bytes := iface.rx_bytes + len - (tap ? 0 : ETH_HDR)
+    alloc kind := tap ? frame_kind(frame, iface.mac) : FRAME_OURS
+    if packet_first != 0 { packet_seen(frame, len, iface.number, kind, frame_proto(frame, len), 0) }
+    if kind == FRAME_OTHER {
+        return 0
+    }
+    net_in_card := iface.number
+    net_sums := summed == 0
+    if tap {
+        eth_input(frame, len)
+    } elif get_be16(frame + 12) == ETH_IP {
+        ip4_frame(frame + ETH_HDR, len - ETH_HDR)
+    } elif get_be16(frame + 12) == ETH_IP6 {
+        ip6_frame(frame + ETH_HDR, len - ETH_HDR)
+    }
+    net_in_card := NET_IFACE
+    net_sums := 1
+    return 0
+}
+
+proc tun_poll(f) {
+    f := TunFile(f)
+    alloc flags := hal_irq_save()
+    alloc news := POLL_ERROR
+    if f.tun != 0 { news := (f.first != 0) * POLL_IN | ((f.tun.iface.flags & IFF_UP) != 0) * POLL_OUT }
+    hal_irq_restore(flags)
+    return news
+}
+
+# === What a Program Can Ask For =============================================
+
+alloc TUNSETIFF        := 0x400454CA
+alloc TUNSETPERSIST    := 0x400454CB
+alloc TUNSETOWNER      := 0x400454CC
+alloc TUNSETLINK       := 0x400454CD
+alloc TUNSETGROUP      := 0x400454CE
+alloc TUNGETFEATURES   := 0x800454CF
+alloc TUNSETOFFLOAD    := 0x400454D0
+alloc TUNSETTXFILTER   := 0x400454D1
+alloc TUNGETIFF        := 0x800454D2
+alloc TUNGETSNDBUF     := 0x800454D3
+alloc TUNSETSNDBUF     := 0x400454D4
+alloc TUNGETVNETHDRSZ  := 0x800454D7
+alloc TUNSETVNETHDRSZ  := 0x400454D8
+alloc TUNSETQUEUE      := 0x400454D9
+alloc TUNSETIFINDEX    := 0x400454DA
+alloc TUNSETVNETLE     := 0x400454DC
+alloc TUNGETVNETLE     := 0x800454DD
+alloc TUNSETCARRIER    := 0x400454E2
+
+proc tun_ioctl(p, d, request, uarg) {
+    alloc f := TunFile(__peek64(d + FD_FILE))
+    alloc space := __peek64(p + P_AS)
+    alloc b := __peek64(p + P_BUF)
+    alloc at := b + IFREQ_VALUE
+    __memset(b, 0, IFREQ_SIZE)
+    if request == TUNSETIFF or request == TUNSETQUEUE or __lsr(request, 8) == 0x89 {
+        if copy_from_user(space, b, uarg, IFREQ_SIZE) == 0 {
+            return 0 - EFAULT
+        }
+    }
+    if request == TUNGETFEATURES { return num_give(p, uarg, IFF_TUN | IFF_TAP | IFF_NO_CARRIER | TUN_FEATURES, 4) != 0 ? 0 : 0 - EFAULT }
+    # These read a number from the program.
+    alloc number := 0
+    if request == TUNSETIFINDEX or request == TUNSETSNDBUF or request == TUNSETVNETHDRSZ or request == TUNSETVNETLE or request == TUNSETCARRIER {
+        if copy_from_user(space, at + 32, uarg, 4) != 0 { number := to_int(__peek32(at + 32)) } else { number := -1 << 40 }
+    }
+    net_acquire()
+    alloc r := 0 - EBADFD
+    if request == TUNSETIFF {
+        __poke8(b + 15, 0)
+        r := f.tun != 0 ? 0 - EEXIST : tun_set(p, f, b, __peek16(at))
+    } elif request == TUNSETQUEUE {
+        r := tun_set_queue(p, f, __peek16(at))
+    } elif request == TUNSETIFINDEX {
+        r := f.tun != 0 ? 0 - EPERM : (number < 0 ? 0 - EINVAL : 0)
+        if r == 0 { f.number := number }
+    } elif f.tun != 0 {
+        r := tun_ask(f.tun, request, uarg, number, b, at)
+    }
+    net_release()
+    if request == TUNSETIFF and r == 0 { fw_start() }
+    if number == -1 << 40 and r != 0 - EBADFD and r != 0 - EPERM {
+        return 0 - EFAULT
+    }
+    if r != 0 {
+        return r > 0 ? r - 1 : r
+    }
+    # What goes back to the program.
+    if request == TUNSETIFF or request == TUNGETIFF or request == SIOCGIFHWADDR { return copy_to_user(space, uarg, b, IFREQ_SIZE) != 0 ? 0 : 0 - EFAULT }
+    if request == TUNGETSNDBUF or request == TUNGETVNETHDRSZ or request == TUNGETVNETLE { return copy_to_user(space, uarg, at, 4) != 0 ? 0 : 0 - EFAULT }
+    return 0
+}
+
+# Whether the program may have this card, when it has been given to somebody.
+proc tun_may(p, t) {
+    t := Tun(t)
+    alloc no := t.owner >= 0 and owner_uid(user_owner(p)) != t.owner
+    if t.group >= 0 { no := no or user_in_group(p, t.group) == 0 }
+    return no == 0 or user_can(p, CAP_NET_ADMIN)
+}
+
+# TUNSETIFF: the card with the name at b, or a new one. The name comes back.
+proc tun_set(p, f, b, flags) {
+    alloc iface := Iface(iface_at(iface_named(b)))
+    alloc t := Tun(0)
+    if iface != 0 {
+        if (flags & IFF_TUN_EXCL) != 0 {
+            return 0 - EBUSY
+        }
+        t := iface.tun
+        if t == 0 {
+            return 0 - EINVAL
+        }
+        alloc kind := (flags & IFF_TUN) != 0 ? IFF_TUN : flags & IFF_TAP
+        if (t.flags & kind) == 0 or ((flags ^ t.flags) & IFF_MULTI_QUEUE) != 0 {
+            return 0 - EINVAL
+        }
+        if tun_may(p, t) == 0 {
+            return 0 - EPERM
+        }
+        alloc r := tun_attach(t, f)
+        if r < 0 {
+            return r
+        }
+        if t.count + t.idle > 1 { return 0 }
+        t.flags := (t.flags & ~TUN_FEATURES) | (flags & TUN_FEATURES)
+        tell_state(iface)
+    } else {
+        if user_can(p, CAP_NET_ADMIN) == 0 {
+            return 0 - EPERM
+        }
+        if (flags & (IFF_TUN | IFF_TAP)) == 0 {
+            return 0 - EINVAL
+        }
+        alloc r := tun_make(f, b, flags)
+        if r < 0 {
+            return r
+        }
+        t := Tun(r)
+        iface := t.iface
+        tun_attach(t, f)
+        iface.carrier := (flags & IFF_NO_CARRIER) == 0
+        tell_link(iface.number, -1)
+    }
+    __memset(b, 0, 16)
+    cstr_copy(b, iface.name, IFACE_NAME)
+    if (flags & IFF_NO_CARRIER) == 0 { iface_carry(iface, 1, 0) }
+    return 0
+}
+
+proc tun_make(f, b, flags) {
+    alloc tap := (flags & IFF_TUN) == 0
+    if __peek8(b) == 0 { cstr_copy_omg(b, tap ? "tap%d" : "tun%d", IFACE_NAME) }
+    if iface_name_ok(b) == 0 {
+        return 0 - EINVAL
+    }
+    alloc r := iface_many < IFACE_MOST ? iface_name_fill(b) : 0 - ENFILE
+    if r < 0 {
+        return r
+    }
+    alloc number := TunFile(f).number
+    if number == 0 {
+        number := iface_last + 1
+    } elif iface_at(number) != 0 or number <= NET_IFACE {
+        return 0 - EBUSY
+    }
+    alloc t := Tun(kcalloc(__sizeof(Tun)))
+    alloc iface := Iface(0)
+    if t != 0 { iface := Iface(iface_new(number, "", tap ? TYPE_ETHER : TYPE_NONE, tap ? IFF_BROADCAST | IFF_MULTICAST : IFF_POINT | IFF_NOARP | IFF_MULTICAST, IP_MTU)) }
+    if iface == 0 {
+        kfree(t)
+        return 0 - ENOMEM
+    }
+    iface_last := max2(iface_last, number)
+    iface_many += 1
+    cstr_copy(iface.name, b, IFACE_NAME)
+    iface.queue := tap ? 1000 : 500
+    iface.no6 := rt6_no6
+    iface.tun := t
+    if tap {
+        # An address that nobody else has: the second bit says that it is made up.
+        __poke64(iface.mac, rng_next() & 0xFFFFFFFFFFFF)
+        __poke8(iface.mac, (__peek8(iface.mac) & 0xFC) | 2)
+    }
+    t.iface := iface
+    t.flags := (tap ? IFF_TAP : IFF_TUN) | (flags & TUN_FEATURES)
+    t.owner := -1
+    t.group := -1
+    t.head := VIRT_HEAD
+    t.room := 0x7FFFFFFF
+    return t
+}
+
+proc tun_attach(t, f) {
+    t := Tun(t)
+    f := TunFile(f)
+    if f.tun != 0 and f.off == 0 {
+        return 0 - EINVAL
+    }
+    if (t.flags & IFF_MULTI_QUEUE) == 0 and t.count == 1 {
+        return 0 - EBUSY
+    }
+    if f.off == 0 and t.count + t.idle >= TUN_QUEUES {
+        return 0 - E2BIG
+    }
+    if f.off { t.idle := t.idle - 1 }
+    f.off := 0
+    f.tun := t
+    # Behind the others, so that each connection stays where it was as far as possible.
+    alloc at := t + Tun.files
+    loop __peek64(at) != 0 { at := __peek64(at) + TunFile.next }
+    f.next := 0
+    __poke64(at, f)
+    t.count := t.count + 1
+    tun_news(f)
+    return 0
+}
+
+# One of several files wants packets no longer, or again.
+proc tun_set_queue(p, f, flags) {
+    f := TunFile(f)
+    alloc t := Tun(f.tun)
+    if (flags & IFF_ATTACH_QUEUE) != 0 {
+        if f.off == 0 {
+            return 0 - EINVAL
+        }
+        return tun_may(p, t) ? tun_attach(t, f) : 0 - EPERM
+    }
+    if (flags & IFF_DETACH_QUEUE) == 0 or t == 0 or f.off != 0 {
+        return 0 - EINVAL
+    }
+    if (t.flags & IFF_MULTI_QUEUE) == 0 {
+        return 0 - EINVAL
+    }
+    tun_unlink(t, f)
+    f.off := 1
+    t.idle := t.idle + 1
+    tell_state(t.iface)
+    return 0
+}
+
+# The rest. Returns 0, or 1 more than a number, or an error. The answer goes to `at`.
+proc tun_ask(t, request, arg, number, b, at) {
+    t := Tun(t)
+    alloc iface := t.iface
+    alloc tap := (t.flags & IFF_TAP) != 0
+    if request == TUNGETIFF {
+        cstr_copy(b, iface.name, IFACE_NAME)
+        __poke16(at, t.flags | t.persist * IFF_PERSIST | IFF_NO_PI)
+        return 0
+    }
+    if request == TUNSETPERSIST {
+        alloc stay := arg != 0
+        if stay != t.persist {
+            t.persist := stay
+            tell_state(iface)
+        }
+        return 0
+    }
+    if request == TUNSETOWNER or request == TUNSETGROUP {
+        alloc who := arg & 0xFFFFFFFF
+        if who == 0xFFFFFFFF {
+            return 0 - EINVAL
+        }
+        if request == TUNSETOWNER { t.owner := who } else { t.group := who }
+        tell_state(iface)
+        return 0
+    }
+    if request == TUNSETLINK {
+        if (iface.flags & IFF_UP) != 0 {
+            return 0 - EBUSY
+        }
+        iface.type := arg & 0xFFFF
+        return 0
+    }
+    if request == TUNSETOFFLOAD { return (arg & ~0x1F) != 0 or ((arg & 1) == 0 and (arg & 0xE) != 0) ? 0 - EINVAL : 0 }
+    if request == TUNSETTXFILTER { return tap ? 1 : 0 - EINVAL }
+    if request == TUNSETIFINDEX { return 0 - EPERM }
+    if request == TUNGETSNDBUF {
+        __poke32(at, t.room)
+        return 0
+    }
+    if request == TUNSETSNDBUF {
+        if number <= 0 {
+            return 0 - EINVAL
+        }
+        t.room := number
+        return 0
+    }
+    if request == TUNGETVNETHDRSZ {
+        __poke32(at, t.head)
+        return 0
+    }
+    if request == TUNSETVNETHDRSZ {
+        if number < VIRT_HEAD or number > 4096 {
+            return 0 - EINVAL
+        }
+        t.head := number
+        return 0
+    }
+    if request == TUNGETVNETLE {
+        __poke32(at, t.little)
+        return 0
+    }
+    if request == TUNSETVNETLE {
+        t.little := number != 0
+        return 0
+    }
+    if request == TUNSETCARRIER { return link_carrier(iface, number != 0) }
+    if request == SIOCGIFHWADDR {
+        __memset(at, 0, 24)
+        __poke16(at, iface.type)
+        __memcpy(at + 2, iface.mac, iface.maced * 6)
+        return 0
+    }
+    if request == SIOCSIFHWADDR { return __peek16(at) != iface.type ? 0 - EINVAL : link_mac(iface, at + 2, 6) }
+    return 0 - EINVAL
+}
+
+# === What Others Are Told ===================================================
+
+# For a message about the card: that it is one of these, and which.
+proc tun_about(q, iface) {
+    alloc t := Tun(Iface(iface).tun)
+    alloc info := nl_nest(q, 18)                # IFLA_LINKINFO
+    alloc name := kcalloc(8)
+    if name != 0 {
+        cstr_copy_omg(name, "tun", 8)
+        nl_attr(q, 1, name, 4)                  # IFLA_INFO_KIND
+        kfree(name)
+    }
+    alloc data := nl_nest(q, 2)                 # IFLA_INFO_DATA
+    nl_attr_num(q, 3, (t.flags & IFF_TAP) != 0 ? 2 : 1, 1)
+    if t.owner >= 0 { nl_attr_num(q, 1, t.owner, 4) }
+    if t.group >= 0 { nl_attr_num(q, 2, t.group, 4) }
+    nl_attr_num(q, 4, (t.flags & IFF_NO_PI) == 0, 1)
+    nl_attr_num(q, 5, (t.flags & IFF_VNET_HDR) != 0, 1)
+    nl_attr_num(q, 6, t.persist, 1)
+    nl_attr_num(q, 7, (t.flags & IFF_MULTI_QUEUE) != 0, 1)
+    if (t.flags & IFF_MULTI_QUEUE) != 0 {
+        nl_attr_num(q, 8, t.count, 4)
+        nl_attr_num(q, 9, t.idle, 4)
+    }
+    nl_nest_end(q, data)
+    return nl_nest_end(q, info)
+}
+
+# Files in /sys/class/net/NAME. Returns 0, or -1 when `name` is none of these.
+proc tun_text(q, iface, name) {
+    alloc t := Tun(Iface(iface).tun)
+    if t == 0 {
+        return -1
+    }
+    if cstr_eq_omg(name, "tun_flags") {
+        alloc flags := t.flags | t.persist * IFF_PERSIST
+        cardinfo_hex(q, flags, flags > 0xFFF ? 4 : (flags > 0xFF ? 3 : (flags > 0xF ? 2 : 1)))
+        return 0
+    }
+    alloc v := -2
+    if cstr_eq_omg(name, "owner") { v := t.owner }
+    if cstr_eq_omg(name, "group") { v := t.group }
+    if v == -2 {
+        return -1
+    }
+    if v < 0 { text_say(q, "-1") } else { text_dec(q, v) }
+    text_char(q, 10)
+    return 0
+}
