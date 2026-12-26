@@ -34,7 +34,7 @@ five that give it sound, then the video tools built on them.
 | Builtin | What it does |
 | ------- | ------------ |
 | `window_open(title, width, height)` | Open a window whose inside is `width` x `height` pixels. Returns a handle. |
-| `window_draw(win, pixels, width)` | Show a picture: a list with one int per pixel. |
+| `window_draw(win, pixels, width)` | Show a picture: a list with one int per pixel, or a byte list with four bytes for each: blue, green, red and one that means nothing. |
 | `window_poll(win)` | The next thing that happened to the window, or `false`. Never waits. |
 | `window_title(win, title)` | Give the window a new title. |
 | `window_cursor(win, shape)` | The shape of the pointer over the window: `"arrow"`, `"hand"` or `"text"`, `"wait"` while the program is busy, `"move"`, and for an edge that can be dragged `"size-h"` (left and right), `"size-v"` (up and down), `"size-down"` (along `\`) and `"size-up"` (along `/`). |
@@ -192,6 +192,11 @@ pixels in the form both systems take, is in
 `src/runtime/x64/builtins.omg`. It runs as machine code whether the
 program is built or interpreted, so `window_draw` costs the same either
 way.
+
+That form is four bytes a pixel. A byte list that has them like this already
+is only copied, and takes a quarter of the memory of a list of numbers. For
+large pictures it is the better one: `bytes_copy` fills and moves whole
+rows of it.
 
 ## Sound
 

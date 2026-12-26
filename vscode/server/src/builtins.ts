@@ -2039,7 +2039,7 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         signatures: ['window_draw(window, pixels, width)'],
         params: [
             { name: 'window', doc: 'A handle from `window_open`.' },
-            { name: 'pixels', doc: 'A list with one int per pixel, `red * 65536 + green * 256 + blue`, row after row from the top.' },
+            { name: 'pixels', doc: 'A list with one int per pixel, `red * 65536 + green * 256 + blue`, row after row from the top. Or a byte list with four bytes per pixel: blue, green, red and one that means nothing.' },
             { name: 'width', doc: 'How many pixels make a row. The height follows from the length of the list.' }
         ],
         minArgs: 3, maxArgs: 3,

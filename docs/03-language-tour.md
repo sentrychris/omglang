@@ -773,7 +773,8 @@ server built on them.
 
 **A window**
 `window_open(title, width, height)`, `window_draw(win, pixels, width)`
-(one int per pixel, `red * 65536 + green * 256 + blue`, scaled to fit),
+(one int per pixel, `red * 65536 + green * 256 + blue`, or a byte list
+with blue, green, red and an unused byte for each; scaled to fit),
 `window_poll(win)` (`false`, or `["key", name, held]`,
 `["move", x, y, held]`, `["down", x, y, button, held]`,
 `["up", x, y, button, held]`, `["wheel", x, y, turn, held]`,
