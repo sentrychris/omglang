@@ -729,8 +729,9 @@ What is different from VP9:
 
 It reads everything that the standard describes, 8, 10 and 12 bits a sample and all ways to store
 colours, but not "large scale tiles", which are for pictures that one walks around in. The player
-shows films with 4:2:0 colours, which nearly all are, or none. With 10 or 12 bits it drops the lowest ones, and it
-does not work out the light of HDR films for a usual screen: they look grey.
+shows films with 4:2:0 colours, which nearly all are, or none. With 10 or 12 bits it drops the lowest ones.
+Films for screens with more light (HDR: the curves PQ and HLG, the colours of BT.2020) would look grey
+and dull; [hdr.omg](#light-and-more-colours) works out their light and colours for a usual screen.
 Of a film with several layers it shows the best one.
 
 ## Colours
@@ -750,6 +751,26 @@ going evenly from one pixel to the next. In its own size eight pixels are worked
 once: 1280x720 takes 3.1 ms on the computer [below](#how-fast-it-is), 5.4 ms if it is
 shown in 1022x574, and 13.3 ms in 1920x1080. All 16.7 million colours that there can be are
 at most 0.66 of 255 from what the formula says; 0.5 of that is rounding.
+
+### Light and more colours
+
+Numbers in films with HDR stand for much more light than those of others, and for stronger
+colours; shown like others they are grey and dull. `tools/video/hdr.omg` makes of them what
+a usual screen can show:
+
+```omg
+import "hdr.omg" as hdr
+
+if hdr.other(info) { hdr.usual(pixels, ow * oh) }    # after colour.show
+```
+
+It knows the curves PQ (films from discs) and HLG (phones, television), and the colours of
+BT.2020 and P3. White paper stays nearly white, and what is brighter is pressed together above it,
+up to 1000 candelas for each square metre; its first lines say how. 1280x720 takes 3.6 ms.
+65,536 random colours in each of four kinds were compared with `zscale` of ffmpeg: apart from
+those with more light than that, all are at most 3 of 255 from it, and that only where it is
+nearly black. The film is worked out with 8 bits a sample from here on, so in dark skies one may
+see steps.
 
 ## Decoding AAC
 

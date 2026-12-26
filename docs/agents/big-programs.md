@@ -90,7 +90,7 @@ read by the built one and back).
 - `film.omg` opens any film and hands out packets; behind it `mp4.omg` (MP4 and
   MOV, also in pieces) and `mkv.omg` (Matroska, WebM). `words.omg` reads
   subtitles, `tools/audio/packets.omg` the sound of a track, `colour.omg` makes
-  pixels of a picture. `h264.omg` (H.264 Baseline, Main and High decoder, 8-bit
+  pixels of a picture, `hdr.omg` what a usual screen can show of HDR. `h264.omg` (H.264 Baseline, Main and High decoder, 8-bit
   4:2:0 progressive, bit-exact with ffmpeg), `vp8.omg` (VP8, bit-exact with libvpx;
   the half of it that WebP pictures need too is `tools/draw/vp8.omg`), `vp9.omg` (VP9 with
   8 bits, bit-exact with libvpx, in five files `vp9*.omg`), `av1film.omg` (AV1, bit-exact with
