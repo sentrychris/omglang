@@ -71,7 +71,7 @@ of them, and see which mistakes nobody would notice.
 ## VP8
 
 `vp8/` has 27 tiny films, 1 to 40 pixels wide and high, and `sums.txt` the Adler-32 of
-each of their pictures. `vp8_test.omg` decodes them, then once more without the
+each of their pictures. `web_test.omg` decodes them, then once more without the
 pictures that no other one needs, and then with some bytes changed: whatever comes out
 of those has to be the same the second time, with other films in between.
 
@@ -82,10 +82,10 @@ thousand others after a change of the decoder:
 
 ```sh
 python3 tests/video/vp8/make.py many 1 1000
-bin/omg --build tests/video/vp8_test.omg vp8_test
+bin/omg --build tests/video/web_test.omg web_test
 python3 tests/video/vp8/sums.py libvpx many/*.ivf > many/sums.txt
-./vp8_test many
-./vp8_test tests/video/vp8 --broken 1 10000          # and damaged ones
+./web_test vp8 many
+./web_test vp8 tests/video/vp8 --broken 1 10000      # and damaged ones
 ```
 
 Two kinds of difference are not mistakes of ours. Films with large steps have numbers
@@ -99,6 +99,29 @@ out of range before the last thing is added to it.
 The 27 were chosen from 600 as [the clips of H.264](#clips-at-random) were: 1,500 small
 mistakes in the decoder, one at a time. 1,314 of them changed something in some film,
 and all of those are noticed by the 27. The bytes that nothing reads were cut off.
+
+## VP9
+
+`vp9/` is the same for VP9, and so are the commands, with `vp9` in place of `vp8` and
+`libvpx-vp9` in place of `libvpx`. Its films are up to 100 pixels wide and high, or
+1,100 wide and flat for pictures in several tiles. Every picture may have another size than the
+one before.
+
+The 31 were chosen from 718 with 1,600 small mistakes, one at a time. 1,463 of them changed
+something in some film or in the blocks below, and the 31 films and those blocks notice all of
+them. The first round had shown what the random films left out, because nobody noticed
+mistakes there: the longest vectors, segments without numbers, and many large numbers. Now
+`make.py` writes them. Of the 136 that nobody notices, nearly all change nothing (what a list
+holds before it is filled, `<` or `<=` where both are the same), and a few turn the last
+digit of a cosine.
+
+Again one film in twenty has numbers of more than 16 bits, of which libvpx, ffmpeg and we
+make three different things. For smaller ones there are two ways to turn a block,
+a quick one and that of the standard, and films seldom need the second.
+So `web_test vp9` also turns 5,000 random blocks in both ways.
+
+libvpx's own test films (`vp90-2-*.webm` and others, 159 of profile 0) are too large to be
+here. They were decoded like libvpx after each step of the work.
 
 ## Matroska files at random
 
