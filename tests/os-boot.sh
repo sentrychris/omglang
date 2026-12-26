@@ -336,11 +336,14 @@ done
 osb_build=$("$OSB_W/build_os" "${osb_add[@]}" "$OSB_W/same" 2>&1)
 assert_contains "and with threads, and calls that programs seldom make" "35 files" "$osb_build"
 
-# With one that looks after hardware, for that of osb_part_acpi.
-{ cat tests/fixtures/os/rawlib.omg; tail -n +2 tests/fixtures/os/ufirmware.omg; } > "$OSB_W/ufirmware.omg"
-"$OMG_NATIVE" --build --raw "$OSB_W/ufirmware.omg" "$OSB_W/ufirmware" >/dev/null 2>&1
-osb_build=$("$OSB_W/build_os" --add "$OSB_W/ufirmware=bin/ufirmware" "$OSB_W/firmware" 2>&1)
-assert_contains "and with a program for hardware on it" "11 files" "$osb_build"
+# With one that looks after hardware, for that of osb_part_acpi, and one that leaves
+# something behind for the firmware, for osb_part_uefi.
+for osb_p in ufirmware uleft; do
+    { cat tests/fixtures/os/rawlib.omg; tail -n +2 "tests/fixtures/os/$osb_p.omg"; } > "$OSB_W/$osb_p.omg"
+    "$OMG_NATIVE" --build --raw "$OSB_W/$osb_p.omg" "$OSB_W/$osb_p" >/dev/null 2>&1
+done
+osb_build=$("$OSB_W/build_os" --add "$OSB_W/ufirmware=bin/ufirmware" --add "$OSB_W/uleft=bin/uleft" "$OSB_W/firmware" 2>&1)
+assert_contains "and with programs for hardware on it" "12 files" "$osb_build"
 "$OMG_NATIVE" --build tools/power/power.omg "$OSB_W/omg-power" >/dev/null 2>&1
 "$OMG_NATIVE" --build tests/power/onboard.omg "$OSB_W/onboard" >/dev/null 2>&1
 osb_build=$("$OSB_W/build_os" --add "$OSB_W/omg-power=bin/omg-power" --add "$OSB_W/onboard=bin/init" "$OSB_W/notebook" 2>&1)
@@ -3336,6 +3339,11 @@ else
         -fw_cfg "name=opt/omgos/cmdline,string=console=serial"
         osb_wait '^\[OMG-OS\] Console ready' && osb_type "screen-size" && osb_wait '^\[TERM\] screen '
         osb_stop) &
+    # A program writes to nearly all of the memory, and the machine starts again at once.
+    (osb_start uefi-left "$OSB_W/firmware.img" -snapshot -bios "$osb_ovmf" -M q35 -m 256M -smp 2 \
+        -fw_cfg "name=opt/omgos/cmdline,string=console=serial"
+        osb_wait '^\[OMG-OS\] Console ready' && osb_type "uleft" && osb_wait '^\[OMG-OS\] Console ready' 2
+        osb_stop) &
     # (QEMU says no more than 50 pictures in a second in the plain way.)
     (osb_try uefi-fine "a screen with 3840 x 2160" "$osb_img" -bios "$osb_ovmf" -vga none \
         -device VGA,vgamem_mb=64,xres=3840,yres=2160,refresh_rate=50000) &
@@ -3376,6 +3384,9 @@ else
         "[BOOT] Screen 1280x800x32" "$(cat "$OSB_W/uefi-nvme.log")"
     assert_contains "one that does say it gets that, and programs know how large it is" \
         "screen [1600, 900] [344, 194]" "$(cat "$OSB_W/uefi-edid.log")"
+    assert_eq "after a restart the firmware finds nothing in the memory that it takes for its own" \
+        "pieces with something in them = 1, 2 starts" \
+        "$(tr -d '\r' < "$OSB_W/uefi-left.log" | sed -n 's/^\[TERM\] \(pieces .*\)/\1/p'), $(grep -c '^\[OMG-OS\] Console ready' "$OSB_W/uefi-left.log") starts"
     assert_contains "without a screen it says so" \
         "[BOOT] FATAL: the firmware has no graphics output" "$(cat "$OSB_W/uefi-blind.log")"
     assert_contains "and the firmware goes on" "BdsDxe: failed to start" "$(cat "$OSB_W/uefi-blind.log")"
