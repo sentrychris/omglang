@@ -136,6 +136,14 @@ requests have the rest.
   tried once, and the old one comes back when it does not work. `omg-install
   --repair` mends a disk that does not start
   ([ADR 12](docs/adr/0012-updates-that-can-be-undone.md), #170).
+- Pictures in [WebP](tools/draw/README.md), in the browser, the picture
+  viewer, the file manager and as a background. Photos stand upright, as
+  the camera noted it (#171).
+- The drawing library reads the fonts of the web, WOFF and WOFF2, and
+  letters in CFF. The browser does not use them for pages yet (#171).
+- [A music player](tools/apps/music/README.md) for MP3, FLAC, Ogg Vorbis,
+  Opus, AAC and M4A, by artist and album, with lists, which goes on when its
+  window is closed and hears the keys for music (#171).
 - [Encrypted disks](tools/os/crypt/README.md), as Linux has them (LUKS2)
   ([ADR 15](docs/adr/0015-encrypted-disks.md), #170).
 - 39 keyboards with dead keys, second alphabets, and a sign in the bar
@@ -228,6 +236,13 @@ requests have the rest.
   screen locks it at once, so that a password typed too early reaches no
   window.
 - The key Print saves its picture also when the disk is slow (#173).
+- Security: `crypto.getRandomValues()` in the browser gave typed arrays back
+  as zeros, so keys that a page made from it could be known (#171).
+- JPEG pictures have the colours that they should: the reader was far off for
+  70 of 200 random files. A photo of 12 million pixels takes 0.53 s instead
+  of 1.40 (#171).
+- OMG OS took a stick that Windows had encrypted for a FAT disk, and writing
+  to it would have damaged it (#171).
 - A USB stick that is pulled out during a copy no longer stops OMG OS (#172).
 - On OMG OS with an NVMe or SATA disk, one program that works with
   files without a pause could keep all other programs from the disk for as
