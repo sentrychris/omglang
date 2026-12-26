@@ -325,6 +325,23 @@ a local, a captured cell or a global: `analyze_all_functions`,
 `resolve_function`), `strip_mod_prefix`, and the `buf_*` output
 builder.
 
+### What a program needs: `src/backends/needed.omg`
+
+Before a back end sees a program, `only_needed(parsed)` leaves out the procs
+that nothing can reach. The compiler makes a frozen dict of each import, with
+the names of all procs in it, so first the imports have to go: where a program
+reads `module.name`, the variable or the text behind it is put in place, and
+an import that is not used as a dict in any other way is not made. That needs
+two things to be certain. The variable is stored into once, and the import has
+been made when its name is read: `reached` has the instruction of the top level
+from which on each proc can run. A `CALL_METHOD` of an import becomes a
+`CALL_VALUE` or a `CALL`; `use_of` finds the one that belongs to a `LOAD`, past
+the arguments in between.
+
+All procs of the program's own file stay, because a text put together while it
+runs may name one. The VM runs programs as they are. A new instruction needs
+its line in `STACK_EFFECTS`; without it more stays than has to.
+
 ### What is certain: `src/backends/kinds.omg`
 
 Machine code and C both ask it. `start(...)` goes over the whole program

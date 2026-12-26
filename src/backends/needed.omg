@@ -1,0 +1,316 @@
+;;;omg
+# What a program needs, for the back ends.
+#
+# A program has all procs of all files that it imports, and calls a part of
+# them. The others are left out here, before anything is worked out about the
+# program or written for it.
+#
+# An import is a dict of the module's names, and with it all of its procs could
+# be reached. But nearly every use of one is `module.name`, and the compiler
+# has already made a plain call of `module.name(...)`. So where a name of an
+# import is read, what it stands for is put there, and an import that nothing
+# needs as a dict is not made at all.
+#
+# Two things are taken for certain only where they are: that the import has
+# been made when its name is read (else that is an UndefinedIdentError), and
+# that the variable of the module still has the value it had then.
+
+import "backend.omg" as be
+
+alloc code := []
+alloc funcs := {}
+alloc main_end := 0
+alloc ends := {}               # proc -> the instruction after its last
+alloc ordinary := []           # the procs of the program's own file: a text put together while it runs can name one
+alloc theirs := {}             # the names of all variables of these procs
+alloc joins := {}              # instruction -> how many jumps lead to it
+alloc imports := {}            # name -> {first, at: its STORE, items: name in the module -> the instruction with the value}
+alloc whole := {}              # those that are needed as dicts
+alloc reached := {}            # proc -> the instruction of the top level that is the first to lead to it
+alloc as_value := {}           # those of which something has the value
+alloc waiting := []            # procs that were reached and not looked at yet
+alloc uses := {}               # LOAD of an import -> the instruction that takes a name from it, or -1
+
+# `parsed` is [code, procs, files, lines] as bytecode.omg gives it. The same
+# without what nothing can reach.
+proc only_needed(parsed) {
+    code := parsed[0]
+    funcs := parsed[1]
+    find_procs()
+    find_imports()
+    whole := {}
+    loop reach() {}
+    return write(parsed)
+}
+
+proc find_procs() {
+    alloc order := be.sorted_funcs_by_addr(funcs)
+    main_end := length(order) == 0 ? length(code) : order[0][0]
+    joins := {}
+    for instr in code {
+        for t in be.goes_to(instr) { joins[t] := has_key(joins, t) ? joins[t] + 1 : 1 }
+    }
+    uses := {}
+    ends := {}
+    ordinary := []
+    theirs := {}
+    for k, one in order {
+        alloc [lo, name] := one
+        alloc hi := k + 1 < length(order) ? order[k + 1][0] : length(code)
+        ends[name] := hi
+        if be.strip_mod_prefix(name) != false { continue }
+        append(ordinary, name)
+        for p in funcs[name][0] { theirs[p] := true }
+        for i in lo..hi {
+            if code[i][0] == "STORE_LOCAL" { theirs[code[i][1]] := true }
+        }
+    }
+}
+
+proc find_imports() {
+    # How often each variable of the top level is stored into, and from where
+    # on it has a value for certain.
+    alloc stores := {}
+    alloc set_from := {}
+    alloc cover := be.covered(code, 0, main_end)
+    for i, instr in code {
+        alloc [op, name] := instr
+        if op != "STORE" and (op != "STORE_LOCAL" or i >= main_end) { continue }
+        stores[name] := has_key(stores, name) ? 2 : 1
+        if i < main_end and cover[i] == 0 and has_key(set_from, name) == false { set_from[name] := i }
+    }
+    imports := {}
+    for i in 2..main_end {
+        if code[i][0] != "STORE_LOCAL" or code[i - 1][0] != "BUILTIN" or code[i - 1][1][0] != "freeze" or code[i - 2][0] != "BUILD_DICT" { continue }
+        alloc name := code[i][1]
+        alloc first := i - 2 - 2 * code[i - 2][1]
+        if first < 0 or stores[name] != 1 or cover[i] != 0 { continue }
+        alloc one := {first: first, at: i, items: {}}
+        alloc sound := true
+        for k in first..i + 1 {
+            if k > first and has_key(joins, k) { sound := false }
+        }
+        for k in 0..code[i - 2][1] {
+            alloc [key, value] := [code[first + 2 * k], code[first + 2 * k + 1]]
+            if key[0] != "PUSH_STR" or (value[0] != "PUSH_STR" and value[0] != "LOAD") or be.strip_mod_prefix(value[1]) == false {
+                sound := false
+                break
+            }
+            # A variable that has changed since is another one than the import has.
+            if value[0] == "LOAD" {
+                if has_key(set_from, value[1]) == false or set_from[value[1]] > first { sound := false }
+                if stores[value[1]] != 1 { continue }
+            }
+            one.items[key[1]] := first + 2 * k + 1
+        }
+        if sound { imports[name] := one }
+    }
+}
+
+# One round over everything that can be reached. True if an import turned out
+# to be needed as a dict, which makes another round necessary.
+proc reach() {
+    alloc before := length(whole)
+    reached := {}
+    as_value := {}
+    waiting := []
+    alloc skip := {}
+    for name, one in imports {
+        if has_key(whole, name) == false { skip[one.first] := one.at + 1 }
+    }
+    alloc i := 0
+    loop i < main_end {
+        if has_key(skip, i) {
+            i := skip[i]
+            continue
+        }
+        look(i, i, "")
+        i += 1
+        loop length(waiting) > 0 {
+            alloc name := list_pop(waiting)
+            for k in funcs[name][1]..ends[name] { look(k, i - 1, name) }
+        }
+    }
+    for name in ordinary { mark(name, main_end) }
+    loop length(waiting) > 0 {
+        alloc name := list_pop(waiting)
+        for k in funcs[name][1]..ends[name] { look(k, main_end, name) }
+    }
+    return length(whole) > before
+}
+
+# Instruction i of the proc `who`, which can run from instruction `since` of
+# the top level on.
+proc look(i, since, who) {
+    alloc [op, arg] := code[i]
+    if op == "CALL" or op == "TCALL" {
+        mark(arg, since)
+    } elif op == "PUSH_STR" {
+        # Those of the program's own file are called in the end anyway.
+        if be.strip_mod_prefix(arg) != false { mark_value(arg, since) }
+    } elif op == "MAKE_FUNC" {
+        # In a proc the variable that it sets need not have the whole name.
+        if who != "" { mark_value(arg, since) }
+    } elif op == "LOAD" {
+        if is_import(arg, who) == false {
+            # In a proc of a module, a name of the program's own file is a variable of that proc.
+            if who == "" or be.strip_mod_prefix(arg) != false or be.strip_mod_prefix(who) == false { mark_value(arg, since) }
+            return none
+        }
+        if has_key(whole, arg) { return none }
+        alloc from := read_from(i)
+        if from == none or since <= imports[arg].at {
+            whole[arg] := true
+            return none
+        }
+        alloc [kind, what] := code[from]
+        if kind == "LOAD" and has_key(imports, what) { whole[what] := true } else { mark_value(what, since) }
+    }
+}
+
+proc mark(name, since) {
+    if has_key(reached, name) or has_key(funcs, name) == false { return none }
+    reached[name] := since
+    append(waiting, name)
+}
+
+# The same for the value of a proc: whoever calls it can leave out arguments.
+proc mark_value(name, since) {
+    if has_key(funcs, name) == false or has_key(as_value, name) { return none }
+    as_value[name] := true
+    mark(name, since)
+    for version in be.shorter_versions(name, funcs) { mark(version[1], since) }
+}
+
+# Does `name` in the proc `who` mean an import? A variable of a proc can have
+# the name of one of the program's own.
+proc is_import(name, who) {
+    if has_key(imports, name) == false { return false }
+    if who == "" or be.strip_mod_prefix(name) != false { return true }
+    if be.strip_mod_prefix(who) != false { return false }
+    if has_key(theirs, name) == false { return true }
+    # It can be one of `who`, or of a proc around it.
+    whole[name] := true
+    return false
+}
+
+# The instruction with the value that instruction i reads, when that is an
+# import and what follows takes a name from it. Else none.
+proc read_from(i) {
+    alloc items := imports[code[i][1]].items
+    alloc j := use_of(i)
+    if j < 0 { return none }
+    alloc [op, arg] := code[j]
+    if op == "ATTR" { return has_key(items, arg) ? items[arg] : none }
+    # A class of the module, a proc that it has in a variable, or one of its
+    # procs where the compiler did not see that.
+    if has_key(items, arg[0]) == false { return none }
+    alloc [kind, what] := code[items[arg[0]]]
+    if kind == "PUSH_STR" and (has_key(funcs, what) == false or length(funcs[what][0]) != arg[1]) { return none }
+    return items[arg[0]]
+}
+
+# The ATTR or the CALL_METHOD that takes the value that instruction i leaves
+# on the stack, or -1 when something else does.
+proc use_of(i) {
+    if has_key(uses, i) { return uses[i] }
+    uses[i] := -1
+    alloc above := 0           # how many values are on top of it
+    alloc depth := {}          # the same where jumps lead to
+    alloc met := {}            # how many of these jumps are in between
+    alloc crossed := []        # instructions in between that jumps lead to
+    alloc goes_on := true
+    alloc j := i + 1
+    loop j < length(code) {
+        if has_key(depth, j) {
+            if goes_on and depth[j] != above { return -1 }
+            above := depth[j]
+        } elif goes_on == false {
+            return -1
+        }
+        if has_key(joins, j) {
+            depth[j] := above
+            append(crossed, j)
+        }
+        alloc [op, arg] := code[j]
+        if (op == "ATTR" and above == 0) or (op == "CALL_METHOD" and above == arg[1]) { break }
+        alloc effect := be.stack_effect(code[j], funcs)
+        if effect == false or effect[0] > above { return -1 }
+        above := above - effect[0] + effect[1]
+        for t in be.goes_to(code[j]) {
+            if has_key(depth, t) ? depth[t] != above : t <= j { return -1 }
+            depth[t] := above
+            met[t] := has_key(met, t) ? met[t] + 1 : 1
+        }
+        goes_on := effect[2]
+        j += 1
+    }
+    # All ways to the use have to come from instruction i, and lead there.
+    for t in crossed {
+        if has_key(met, t) == false or met[t] != joins[t] { return -1 }
+    }
+    if length(met) > length(crossed) { return -1 }
+    uses[i] := j
+    return j
+}
+
+proc write(parsed) {
+    alloc out := []
+    alloc lines := []
+    alloc at := list_repeat(0, length(code) + 1)
+    alloc skip := {}
+    for name, one in imports {
+        if has_key(whole, name) == false { skip[one.first] := one.at + 1 }
+    }
+    alloc known := length(parsed[3])
+
+    alloc called := {}         # what takes a name from an import that is not there any more -> the value
+    proc copy(lo, hi, who) {
+        alloc i := lo
+        loop i < hi {
+            at[i] := length(out)
+            if who == "" and has_key(skip, i) {
+                i := skip[i]
+                continue
+            }
+            alloc instr := code[i]
+            if instr[0] == "MAKE_FUNC" and has_key(reached, instr[1]) == false {
+                i += 1
+                continue
+            }
+            if instr[0] == "LOAD" and is_import(instr[1], who) and has_key(whole, instr[1]) == false {
+                alloc j := use_of(i)
+                called[j] := read_from(i)
+                instr := code[called[j]]
+                if instr[0] == "PUSH_STR" and code[j][0] == "CALL_METHOD" {
+                    i += 1
+                    continue
+                }
+            } elif has_key(called, i) {
+                if instr[0] == "ATTR" {
+                    i += 1
+                    continue
+                }
+                instr := code[called[i]][0] == "LOAD" ? ["CALL_VALUE", instr[1][1]] : ["CALL", code[called[i]][1]]
+            }
+            append(out, instr)
+            if i < known { append(lines, parsed[3][i]) }
+            i += 1
+        }
+    }
+
+    copy(0, main_end, "")
+    alloc procs := {}
+    for one in be.sorted_funcs_by_addr(funcs) {
+        if has_key(reached, one[1]) { copy(one[0], ends[one[1]], one[1]) }
+    }
+    at[length(code)] := length(out)
+    for i, instr in out {
+        alloc to := be.goes_to(instr)
+        if length(to) == 1 { out[i] := [instr[0], at[to[0]]] }
+    }
+    for name, about in funcs {
+        if has_key(reached, name) { procs[name] := [about[0], at[about[1]], about[2]] }
+    }
+    return [out, procs, parsed[2], lines]
+}
