@@ -78,32 +78,45 @@ want=$(tr -d '\r' < tests/video/bframes.h264.frames)
 assert_eq "a raw stream with B pictures comes out in the order it is shown" "$want" \
     "$(frames_of "$TMPDIR_TEST/mp4info" tests/video/bframes.h264 --frames)"
 
-# === VP8 =====================================================================
-section "Video: VP8 decoder (tools/video/vp8.omg)"
+# === VP8 and VP9 ==============================================================
+section "Video: VP8 and VP9 decoders (tools/video/vp8.omg, vp9.omg)"
 
-# Tiny films made at random, which use all of the format, and the sums that
+# Tiny films made at random, which use all of the formats, and the sums that
 # libvpx gives for their pictures (tests/video/README.md). Then damaged ones, and
-# all of them again without the pictures that no other one needs.
-assert_eq "omg --check finds nothing wrong" "" "$("$OMG_NATIVE" --check tests/video/vp8_test.omg 2>&1)"
-want="PASS [vp8]: 27 films, 180 pictures, 12 of them left out"
-"$OMG_NATIVE" --build tests/video/vp8_test.omg "$TMPDIR_TEST/vp8_test" >/dev/null 2>&1
-assert_eq "random films decode to the pictures libvpx gets (built)" "$want" \
-    "$("$TMPDIR_TEST/vp8_test" tests/video/vp8 2>&1 | tr -d '\r')"
-assert_eq "random films decode to the pictures libvpx gets (interpreted)" "$want" \
-    "$("$OMG_NATIVE" --vm tests/video/vp8_test.omg tests/video/vp8 --few 2>&1 | tr -d '\r')"
-if [ -n "$(omg_c_compiler)" ]; then
-    vp8_libs="-lm -ldl"
-    [ -n "$OMG_WINDOWS" ] && vp8_libs="-static -lm -lws2_32"
-    "$OMG_NATIVE" --emit-c tests/video/vp8_test.omg "$TMPDIR_TEST/vp8_test.c" >/dev/null 2>&1
+# all of VP8 again without the pictures that no other one needs.
+assert_eq "omg --check finds nothing wrong" "" "$("$OMG_NATIVE" --check tests/video/web_test.omg 2>&1)"
+web_want="PASS [vp8]: 27 films, 180 pictures, 12 of them left out
+PASS [vp9]: 31 films, 175 pictures"
+# web_films COMMAND...: what the test program says of both kinds of films
+web_films() {
     # shellcheck disable=SC2086
-    "$(omg_c_compiler)" -O0 -w "$TMPDIR_TEST/vp8_test.c" -o "$TMPDIR_TEST/vp8_test-c" $vp8_libs >/dev/null 2>&1
-    assert_eq "random films decode to the pictures libvpx gets (through C)" "$want" \
-        "$("$TMPDIR_TEST/vp8_test-c" tests/video/vp8 --few 2>&1 | tr -d '\r')"
+    "$@" vp8 tests/video/vp8 $web_few 2>&1 | tr -d '\r'
+    # shellcheck disable=SC2086
+    "$@" vp9 tests/video/vp9 $web_few $web_first 2>&1 | tr -d '\r'
+}
+"$OMG_NATIVE" --build tests/video/web_test.omg "$TMPDIR_TEST/web_test" >/dev/null 2>&1
+web_few=""
+web_first=""
+assert_eq "random films decode to the pictures libvpx gets (built)" "$web_want" \
+    "$(web_films "$TMPDIR_TEST/web_test")"
+web_few="--few"
+web_first=8
+assert_eq "random films decode to the pictures libvpx gets (interpreted)" "PASS [vp8]: 27 films, 180 pictures, 12 of them left out
+PASS [vp9]: 8 films, 32 pictures" "$(web_films "$OMG_NATIVE" --vm tests/video/web_test.omg)"
+web_first=""
+if [ -n "$(omg_c_compiler)" ]; then
+    web_libs="-lm -ldl"
+    [ -n "$OMG_WINDOWS" ] && web_libs="-static -lm -lws2_32"
+    "$OMG_NATIVE" --emit-c tests/video/web_test.omg "$TMPDIR_TEST/web_test.c" >/dev/null 2>&1
+    # shellcheck disable=SC2086
+    "$(omg_c_compiler)" -O0 -w "$TMPDIR_TEST/web_test.c" -o "$TMPDIR_TEST/web_test-c" $web_libs >/dev/null 2>&1
+    assert_eq "random films decode to the pictures libvpx gets (through C)" "$web_want" \
+        "$(web_films "$TMPDIR_TEST/web_test-c")"
 fi
 if command -v node >/dev/null 2>&1; then
-    "$OMG_NATIVE" --emit-js tests/video/vp8_test.omg "$TMPDIR_TEST/vp8_test.js" >/dev/null 2>&1
-    assert_eq "random films decode to the pictures libvpx gets (as JavaScript)" "$want" \
-        "$(node "$TMPDIR_TEST/vp8_test.js" tests/video/vp8 --few 2>&1 | tr -d '\r')"
+    "$OMG_NATIVE" --emit-js tests/video/web_test.omg "$TMPDIR_TEST/web_test.js" >/dev/null 2>&1
+    assert_eq "random films decode to the pictures libvpx gets (as JavaScript)" "$web_want" \
+        "$(web_films node "$TMPDIR_TEST/web_test.js")"
 fi
 
 # === The sound track ==========================================================
