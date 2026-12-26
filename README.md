@@ -110,6 +110,9 @@ Windows specifics. CI builds and tests all three systems on every
 push, and on Linux and Windows it does so on machines with no compiler
 installed at all.
 
+[`docs/HANDOFF.md`](docs/HANDOFF.md) says where the project stands and how
+to go on with it.
+
 [`docs/toolchain.md`](docs/toolchain.md) is one page that says what
 each part of the toolchain is for.
 
