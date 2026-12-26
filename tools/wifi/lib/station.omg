@@ -1,0 +1,589 @@
+;;;omg
+
+# tools/wifi/lib/station.omg
+#
+# Somebody who joins networks: finds access points, joins one, and then carries frames between
+# it and the computer. It knows nothing of the chip, which is a radio:
+#
+#     radio.address                    ours, 6 bytes
+#     radio.channels                   the numbers of those it can use
+#     radio.tune(channel, then)        listen and speak there from now on, then call then()
+#     radio.network(address)           the access point that we belong to, or none
+#     radio.send(frame, rate, then)    one frame of 802.11 as it is. `rate` is a place in
+#                                      frames.RATES; then(true or false): somebody has
+#                                      acknowledged it, for `then` that is not none
+#     radio.on := station              and it calls heard(frame, channel, strength)
+#
+# The one that uses the station gives it `on`:
+#
+#     on.ethernet(frame)               a frame for the computer
+#     on.up()                          we are in, frames can be sent
+#     on.down(why, how)                we are not any more, or joining did not work. `how` is
+#                                      "password", "away" (nobody answers), "refused" or "left"
+#
+# Nothing here waits. Whoever has the loop calls tick() when wait() milliseconds are over.
+
+import "std/bytes" as bytes
+import "ccmp.omg" as ccmp
+import "frames.omg" as frames
+import "rates.omg" as rates
+import "sae.omg" as sae
+import "security.omg" as security
+import "tkip.omg" as tkip
+
+alloc ANSWER := 400                     # ms that somebody has to answer in,
+alloc TRIES := 4                        # so many times
+alloc SHAKE := 8000                     # and for the whole handshake
+alloc ASKING := 70                      # ms on a channel where we have asked who is there,
+alloc LISTENING := 130                  # and where we only listen: longer than from beacon to beacon
+alloc SILENT := 3000                    # without a beacon the access point is asked,
+alloc IDLE := 20000                     # and it hears of us at least that often
+alloc OLD := 20000                      # what we know of a network after that long means nothing
+alloc KEPT := 256                       # networks that we remember, whatever somebody makes up
+
+alloc NOBODY := to_bytes([0, 0, 0, 0, 0, 0])
+
+class Station {
+    proc init(radio, on) {
+        self.radio := radio
+        self.on := on
+        self.nets := {}                 # by address: what frames.network says, and when
+        self.net := none                # the one that we are in or on our way into
+        self.state := "off"             # "off", "auth", "assoc", "keys", "up"
+        self.channel := 0
+        self.scan := none
+        self.jobs := []                 # [when, what to do]
+        self.count := [0 for i in 0..17]        # of the frames that we send
+        self.last := {}                 # the last frame of each kind of traffic that has come
+        self.pair := none
+        self.all := {}
+        self.proofs := {}
+        self.asks := none               # "are we still in?"
+        self.stats := {sent: 0, got: 0, bad: 0, twice: 0}
+        radio.on := self
+    }
+
+    # --- time -----------------------------------------------------------------------
+
+    proc at(ms, what) {
+        alloc j := [clock_ms() + ms, what]
+        append(self.jobs, j)
+        return j
+    }
+    proc off(j) {
+        for i, k in self.jobs {
+            if k == j {
+                list_pop(self.jobs, i)
+                return none
+            }
+        }
+        return none
+    }
+    proc wait() {
+        alloc first := -1
+        for j in self.jobs { if first < 0 or j[0] < first { first := j[0] } }
+        if first < 0 { return -1 }
+        alloc left := first - clock_ms()
+        return left < 0 ? 0 : left
+    }
+    proc tick() {
+        alloc now := clock_ms()
+        alloc due := []
+        alloc later := []
+        for j in self.jobs { if j[0] <= now { append(due, j) } else { append(later, j) } }
+        self.jobs := later
+        for j in due { j[1]() }
+        return none
+    }
+
+    # --- looking around -------------------------------------------------------------
+
+    # Go through the channels, and call then() when all networks are known. `names` are those
+    # of hidden ones, which only answer to their name.
+    proc look(names, then) {
+        if self.scan != none {
+            if then != none { append(self.scan.then, then) }
+            return none
+        }
+        self.scan := {left: self.radio.channels[:], names: names, then: then == none ? [] : [then]}
+        # The access point keeps what comes for us until we are back.
+        if self.state == "up" { self._null(true) }
+        self._next_channel()
+        return none
+    }
+    proc _next_channel() {
+        alloc s := self.scan
+        if s == none { return none }
+        if length(s.left) == 0 {
+            self.scan := none
+            alloc now := clock_ms()
+            for k in dict_keys(self.nets) { if now - self.nets[k].at > OLD { dict_delete(self.nets, k) } }
+            alloc over := proc() {
+                if self.state == "up" { self._null(false) }
+                for t in s.then { t() }
+                return none
+            }
+            if self.net != none and self.net.channel != self.channel { return self._tune(self.net.channel, over) }
+            return over()
+        }
+        alloc channel := list_pop(s.left, 0)
+        return self._tune(channel, proc() {
+            # Whoever does not know which country it is in says nothing on 12 and above.
+            alloc ask := channel < 12
+            if ask {
+                self._plain(frames.probe(self.radio.address, to_bytes([])), none)
+                for n in s.names { self._plain(frames.probe(self.radio.address, n), none) }
+            }
+            self.at(ask ? ASKING : LISTENING, proc() { return self._next_channel() })
+            return none
+        })
+    }
+    proc _tune(channel, then) {
+        self.channel := channel
+        return self.radio.tune(channel, then)
+    }
+
+    # What is there, the strongest first.
+    proc around() {
+        alloc out := [self.nets[k] for k in dict_keys(self.nets)]
+        for i in 1..length(out) {
+            alloc j := i
+            loop j > 0 and out[j - 1].strength < out[j].strength {
+                alloc x := out[j]
+                out[j] := out[j - 1]
+                out[j - 1] := x
+                j -= 1
+            }
+        }
+        return out
+    }
+
+    # --- joining --------------------------------------------------------------------
+
+    # `secret` has `text`, the password as bytes, or `key`, the main key of WPA2, or neither for
+    # an open network.
+    proc join(net, secret) {
+        self._end()
+        self.net := net
+        self.secret := secret
+        self.way := net.rsn == none ? none : security.choose(net, has_key(secret, "text"))
+        if net.rsn != none and self.way == none or net.rsn == none and net.private {
+            return self._fail("this kind of protection is not possible here", "refused")
+        }
+        self.state := "auth"
+        self.pace := rates.Pace(net)
+        self.token := none
+        self.sae := none
+        self.pmk := none
+        return self._tune(net.channel, proc() {
+            self.radio.network(net.address)
+            if self.way != none and self.way.how == security.SAE { return self._sae(net) }
+            return self._ask(proc() { return self._auth(0, 1, 0, to_bytes([])) })
+        })
+    }
+    proc _sae(net) {
+        # Bit 5 says that it knows the new way to the point.
+        alloc direct := net.rsnx != none and length(net.rsnx) > 0 and net.rsnx[0] & 0x20 != 0
+        self.sae := sae.Sae(self.secret.text, net.name, self.radio.address, net.address, direct)
+        self.step := 1
+        return self._ask(proc() { return self._auth(3, 1, direct ? 126 : 0, self.sae.commit(self.token)) })
+    }
+    proc _auth(how, step, status, body) {
+        return self._plain(frames.auth(self.radio.address, self.net.address, how, step, status, body), none)
+    }
+
+    # Do this now, and again when no answer comes.
+    proc _ask(what) {
+        self._stop_asking()
+        self.left := TRIES
+        alloc again := none
+        again := proc() {
+            if self.left == 0 { return self._fail("the access point does not answer", "away") }
+            self.left -= 1
+            what()
+            self.asking := self.at(ANSWER, again)
+            return none
+        }
+        self.asking := none
+        return again()
+    }
+    proc _stop_asking() {
+        if self.asking != none { self.off(self.asking) }
+        self.asking := none
+        return none
+    }
+
+    proc _on_auth(f) {
+        if self.state != "auth" or length(f) < 30 { return none }
+        alloc how := bytes.read_u16_le(f, 24)
+        alloc step := bytes.read_u16_le(f, 26)
+        alloc status := bytes.read_u16_le(f, 28)
+        alloc body := f[30:]
+        if self.sae == none {
+            if how != 0 or step != 2 { return none }
+            if status != 0 { return self._fail(_reason(status), "refused") }
+            return self._assoc()
+        }
+        if how != 3 { return none }
+        if step == 1 and self.step == 1 {
+            if status == 76 {
+                # It is busy, and wants to see first whether we are really there.
+                alloc token := self.sae.token(body)
+                if token == none { return none }
+                self.token := token
+                return self._ask(proc() { return self._auth(3, 1, self.sae.direct ? 126 : 0, self.sae.commit(self.token)) })
+            }
+            if status != 0 and status != 126 { return self._fail(_reason(status), status == 15 ? "password" : "refused") }
+            alloc why := self.sae.heard(body)
+            if why != none { return self._fail(why, "refused") }
+            self.step := 2
+            return self._ask(proc() { return self._auth(3, 2, 0, self.sae.confirm()) })
+        }
+        if step == 2 and self.step == 2 {
+            if status != 0 { return self._fail(_reason(status), "password") }
+            if not self.sae.confirmed(body) { return self._fail("the password is wrong", "password") }
+            self.pmk := self.sae.pmk
+            return self._assoc()
+        }
+        return none
+    }
+
+    proc _assoc() {
+        alloc net := self.net
+        self.state := "assoc"
+        alloc more := to_bytes([])
+        self.said := none
+        if self.way != none {
+            self.said := security.element(self.way)
+            if self.sae != none and self.sae.direct { self.said := self.said + frames.element(frames.E_RSNX, to_bytes([0x20])) }
+            more := self.said
+        }
+        if net.wmm { more := more + frames.element(frames.E_VENDOR, frames.WMM + to_bytes([0, 1, 0])) }
+        alloc shared := frames.rates_shared(net.rates)[0]
+        return self._ask(proc() { return self._plain(frames.assoc(self.radio.address, net.address, net.private, net.name, shared, more), none) })
+    }
+    proc _on_assoc(f) {
+        if self.state != "assoc" or length(f) < 30 { return none }
+        alloc status := bytes.read_u16_le(f, 26)
+        if status == 30 { return none }                     # not now: we ask again anyway
+        if status != 0 { return self._fail(_reason(status), "refused") }
+        self._stop_asking()
+        self.seen := clock_ms()
+        if self.way == none { return self._up() }
+        self.state := "keys"
+        if self.pmk == none { self.pmk := has_key(self.secret, "key") ? self.secret.key : security.main_key(self.secret.text, self.net.name) }
+        self.asking := self.at(SHAKE, proc() { return self._fail("the access point does not go on, perhaps the password is wrong", "password") })
+        self.shake := security.Handshake(self.pmk, self.way, self.radio.address, self.net.address, self.said, [self.net.rsn, self.net.rsnx], self)
+        return none
+    }
+
+    # For the handshake. What it says goes the way that the question came: before the access
+    # point has our answer, it does not know the key.
+    proc say(b) { return self._data(self.radio.address, self.net.address, to_bytes([]), self.net.address + self.radio.address + security.KIND + b, not self.locked_ask) }
+    proc give_pair(key) {
+        self.pair := ccmp.Key(key, 0)
+        return none
+    }
+    proc give_all(which, key, number) {
+        alloc k := self.way.all == security.TKIP ? tkip.Key(key, which) : ccmp.Key(key, which)
+        for i in 0..17 { k.seen[i] := number }
+        self.all[f"{which}"] := k
+        return none
+    }
+    proc give_proofs(which, key, number) {
+        alloc k := ccmp.Key(key, which)
+        k.seen[16] := number
+        self.proofs[f"{which}"] := k
+        return none
+    }
+
+    proc _up() {
+        self._stop_asking()
+        self.state := "up"
+        self.seen := clock_ms()
+        self.said_at := self.seen
+        self._watch()
+        return self.on.up()
+    }
+
+    # Whether the access point is still there.
+    proc _watch() {
+        self.watching := self.at(1000, proc() {
+            alloc now := clock_ms()
+            if self.scan == none and (now - self.seen > SILENT or now - self.said_at > IDLE) {
+                self.unheard := now - self.seen > SILENT ? self.unheard + 1 : 0
+                if self.unheard > 4 { return self._fail("the access point is out of reach", "away") }
+                self.said_at := now
+                self._null(false)
+            }
+            return self._watch()
+        })
+        return none
+    }
+    proc _null(sleeps) {
+        return self._plain(frames.null(self.radio.address, self.net.address, sleeps), proc(there) {
+            if there { self.seen := clock_ms() }
+            return none
+        })
+    }
+
+    # --- leaving --------------------------------------------------------------------
+
+    proc leave() {
+        if self.state == "off" { return none }
+        alloc bye := frames.gone(self.radio.address, self.net.address, 3)
+        self._manage(bye)
+        self._end()
+        return none
+    }
+    proc _fail(why, how) {
+        self._end()
+        return self.on.down(why, how)
+    }
+    proc _end() {
+        self.jobs := self.scan == none ? [] : self.jobs
+        self.asking := none
+        self.asks := none
+        self.unheard := 0
+        self.state := "off"
+        self.net := none
+        self.pair := none
+        self.all := {}
+        self.proofs := {}
+        self.shake := none
+        self.last := {}
+        self.locked_ask := false
+        self.radio.network(none)
+        return none
+    }
+
+    # --- sending --------------------------------------------------------------------
+
+    proc _number(f, sort) {
+        self.count[sort] := (self.count[sort] + 1) & 0xFFF
+        f[22] := (self.count[sort] << 4) & 0xF0
+        f[23] := self.count[sort] >> 4
+        return f
+    }
+
+    # Without a key, at a rate that everybody understands.
+    proc _plain(f, then) { return self.radio.send(self._number(f, 16), self.net == none or self.pace == none ? 0 : self.pace.lowest, then) }
+
+    # A frame about the connection: locked, where both sides do that.
+    proc _manage(f) {
+        self._number(f, 16)
+        if self.pair != none and self.way != none and self.way.protect { f := ccmp.lock(self.pair, f) }
+        return self.radio.send(f, self.pace.lowest, none)
+    }
+
+    # An Ethernet frame of the computer. Returns whether it is on its way.
+    proc send(e) {
+        if self.state != "up" or length(e) < 14 { return false }
+        self._data(self.radio.address, self.net.address, e[0:6], e, false)
+        return true
+    }
+    proc _data(us, ap, to, e, plain) {
+        alloc sort := self.net.wmm ? _sort(e) : -1
+        alloc f := self._number(frames.from_ethernet(e, us, ap, sort), sort < 0 ? 16 : sort)
+        if self.pair != none and not plain { f := ccmp.lock(self.pair, f) }
+        self.said_at := clock_ms()
+        self.stats.sent += 1
+        alloc rate := length(to) == 0 ? self.pace.lowest : self.pace.rate(length(f))
+        return self.radio.send(f, rate, length(to) == 0 ? none : proc(there) { return self.pace.went(rate, there) })
+    }
+
+    # --- hearing --------------------------------------------------------------------
+
+    proc heard(f, channel, strength) {
+        alloc head := frames.header(f)
+        if head == 0 { return none }
+        alloc us := self.radio.address
+        alloc ours := f[4:10] == us
+        if not ours and f[4] & 1 == 0 { return none }
+        if f[10:16] == us { return none }
+        if f[0] & 0x0C == 8 { return self._on_data(f, head, ours) }
+        if f[0] == frames.BEACON or f[0] == frames.PROBE_ANSWER { return self._on_network(f, channel, strength) }
+        if self.net == none or f[10:16] != self.net.address { return none }
+        if f[1] & frames.PROTECTED != 0 {
+            if self.pair == none or self.way == none or not self.way.protect { return none }
+            f := ccmp.open(self.pair, f, 16)
+            if f == none {
+                self.stats.bad += 1
+                return none
+            }
+            return self._on_manage(f, true, ours)
+        }
+        return self._on_manage(f, false, ours)
+    }
+
+    proc _on_network(f, channel, strength) {
+        alloc n := frames.network(f, channel, strength)
+        if n == none { return none }
+        alloc now := clock_ms()
+        alloc key := bytes.to_hex(n.address)
+        n["at"] := now
+        if has_key(self.nets, key) {
+            alloc old := self.nets[key]
+            # A hidden one that has told us its name once.
+            if n.hidden and length(old.name) > 0 { n.name := old.name }
+            n.strength := now - old.at < 2000 ? (old.strength * 3 + strength) // 4 : strength
+        } elif length(dict_keys(self.nets)) >= KEPT { return none }
+        self.nets[key] := n
+        if self.net != none and n.address == self.net.address {
+            self.seen := now
+            self.unheard := 0
+            self.net.strength := n.strength
+            self._moves(f)
+        }
+        return none
+    }
+
+    # The access point goes to another channel: after so many beacons, that one.
+    proc _moves(f) {
+        alloc e := frames.find(frames.elements(f, 36), 37)
+        if e == none or length(e) != 3 or self.state != "up" or self.moving or e[1] == self.net.channel or not (e[1] in self.radio.channels) { return none }
+        self.moving := true
+        self.at((e[2] + 1) * 105, proc() {
+            self.moving := false
+            if self.net == none { return none }
+            self.net.channel := e[1]
+            if self.scan != none { return none }
+            return self._tune(e[1], proc() { return none })
+        })
+        return none
+    }
+
+    proc _on_manage(f, locked, ours) {
+        alloc kind := f[0]
+        if not ours and (kind == frames.GONE or kind == frames.LEAVE) and self.way != none and self.way.protect and self.state == "up" {
+            # For everybody: it has to prove that it is from the access point.
+            alloc key := length(f) >= 42 ? f"{f[length(f) - 16]}" : ""
+            if not has_key(self.proofs, key) or not ccmp.proven(self.proofs[key], f) { return none }
+            locked := true
+        }
+        if kind == frames.AUTH and ours { return self._on_auth(f) }
+        if (kind == frames.ASSOC_ANSWER or kind == frames.REASSOC_ANSWER) and ours { return self._on_assoc(f) }
+        if kind == frames.GONE or kind == frames.LEAVE {
+            if self.state == "off" or length(f) < 26 { return none }
+            alloc why := bytes.read_u16_le(f, 24)
+            # Anybody can send this one, unless it is locked. Then we ask the access point.
+            if self.state == "up" and self.way != none and self.way.protect and not locked { return self._still_in() }
+            return self._fail(_goodbye(why), self.state == "keys" and why != 3 ? "password" : "refused")
+        }
+        if kind == frames.ACTION and ours and length(f) >= 26 { return self._on_action(f, locked) }
+        return none
+    }
+
+    proc _still_in() {
+        if self.asks != none { return none }
+        self.asks := {number: bytes.read_u16_le(random_bytes(2), 0), left: 5}
+        alloc again := none
+        again := proc() {
+            if self.asks == none or self.state != "up" { return none }
+            if self.asks.left == 0 { return self._fail("the access point does not know us any more", "away") }
+            self.asks.left -= 1
+            self._manage(frames.action(self.radio.address, self.net.address, to_bytes([8, 0]) + bytes.u16_le(self.asks.number)))
+            self.at(200, again)
+            return none
+        }
+        return again()
+    }
+
+    proc _on_action(f, locked) {
+        alloc [category, what] := [f[24], f[25]]
+        alloc protect := self.way != none and self.way.protect
+        # "Are you still in?", from the access point or to it.
+        if category == 8 and length(f) >= 28 and self.state == "up" and protect and locked {
+            if what == 0 { return self._manage(frames.action(self.radio.address, self.net.address, to_bytes([8, 1]) + f[26:28])) }
+            if what == 1 and self.asks != none and bytes.read_u16_le(f, 26) == self.asks.number { self.asks := none }
+            return none
+        }
+        # Several frames at once, with one answer for all: not yet.
+        if category == 3 and what == 0 and length(f) >= 33 and (locked or not protect) and self.state == "up" {
+            return self._manage(frames.action(self.radio.address, self.net.address, to_bytes([3, 1, f[26], 37, 0]) + f[27:29] + f[29:31]))
+        }
+        return none
+    }
+
+    proc _on_data(f, head, ours) {
+        if self.net == none or f[1] & 3 != frames.FROM_AP or f[10:16] != self.net.address { return none }
+        if self.state != "keys" and self.state != "up" { return none }
+        self.seen := clock_ms()
+        if f[0] & 0x40 != 0 { return none }                 # nothing in it
+        alloc sort := frames.traffic(f)
+        # The same frame again, because the access point has not heard that we have it.
+        alloc mark := f[22] | (f[23] << 8)
+        alloc key := ours ? f"{f[0] & 0x80 != 0 ? sort : 16}" : "all"
+        if f[1] & frames.AGAIN != 0 and has_key(self.last, key) and self.last[key] == mark {
+            self.stats.twice += 1
+            return none
+        }
+        self.last[key] := mark
+        # Access points do not send frames in pieces unless somebody has told them to. And what
+        # belongs together cannot be told for certain (CVE-2020-24587).
+        if frames.piece(f) != 0 or f[1] & frames.MORE != 0 { return self._bad() }
+        alloc locked := f[1] & frames.PROTECTED != 0
+        if locked {
+            f := self._open(f, head, ours, sort)
+            if f == none { return self._bad() }
+        }
+        for e in frames.to_ethernet(f, head) {
+            if e[6:12] == self.radio.address { continue }                   # our own, for everybody
+            if e[12:14] == security.KIND {
+                if self.shake == none or e[0:6] != self.radio.address or not ours { continue }
+                self.locked_ask := locked
+                alloc before := self.shake.done
+                alloc why := self.shake.message(e[14:])
+                if why != none { return self._fail(why, "password") }
+                if self.shake == none { return none }
+                if self.shake.done and not before { self._up() }
+                continue
+            }
+            if self.state != "up" or self.way != none and not locked { continue }
+            # What came for everybody is not for one: otherwise anybody in the network could
+            # send us something in the name of the access point.
+            if not ours and e[0] & 1 == 0 { continue }
+            self.stats.got += 1
+            self.on.ethernet(e)
+        }
+        return none
+    }
+    proc _bad() {
+        self.stats.bad += 1
+        return none
+    }
+    proc _open(f, head, ours, sort) {
+        if self.way == none { return none }
+        if ours { return self.pair == none ? none : ccmp.open(self.pair, f, sort) }
+        alloc which := f"{ccmp.wants(f, head)}"
+        if not has_key(self.all, which) { return none }
+        return self.way.all == security.TKIP ? tkip.open(self.all[which], f, 0) : ccmp.open(self.all[which], f, 0)
+    }
+}
+
+# How urgent a frame is, from what the IP header says: the kind of traffic from 0 to 7.
+proc _sort(e) {
+    if length(e) < 20 { return 0 }
+    if e[12] == 8 and e[13] == 0 { return e[15] >> 5 }
+    if e[12] == 0x86 and e[13] == 0xDD { return (e[14] & 15) >> 1 }
+    return 0
+}
+
+# Why an access point does not want us, in words.
+proc _reason(status) {
+    if status == 1 { return "the access point does not say why it refuses" }
+    if status == 15 { return "the password is wrong" }
+    if status == 17 { return "the access point has too many others" }
+    if status == 18 { return "the access point wants rates that this radio does not have" }
+    if status == 31 { return "the access point wants protected management frames" }
+    if status == 40 or status == 43 { return "the access point does not know this way to join" }
+    return f"the access point refuses (number {status})"
+}
+proc _goodbye(why) {
+    if why == 2 or why == 14 or why == 15 { return "the password is wrong" }
+    if why == 3 or why == 8 { return "the access point switches off" }
+    if why == 4 { return "the access point has heard nothing of us for too long" }
+    if why == 5 { return "the access point has too many others" }
+    if why == 6 or why == 7 { return "the access point does not know us" }
+    return f"the access point ends it (number {why})"
+}
