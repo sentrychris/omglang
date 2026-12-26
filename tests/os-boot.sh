@@ -1568,7 +1568,7 @@ osb_tablet() {
     echo "{\"execute\": \"input-send-event\", \"arguments\": {\"events\": [$events]}}" >&8
 }
 echo '{"execute": "qmp_capabilities"}' >&8
-osb_wait '^\[OMG-OS\] USB 0 port .*, mouse$' && osb_wait '^\[OMG-OS\] Desktop ready'
+osb_wait '^\[OMG-OS\] USB 0 port .*, mouse$' && osb_wait '^\[OMG-OS\] Console ready'
 osb_tablet x8192 y24576
 sleep 0.3
 osb_type "lsusb"
@@ -1678,7 +1678,7 @@ assert_contains "the stick builds" "built" "$("$OMG_NATIVE" --build tests/fixtur
 osb_start liar "$osb_img" -snapshot -M q35 -device qemu-xhci,id=usb \
     -fw_cfg "name=opt/omgos/cmdline,string=console=serial" \
     -chardev "socket,id=liar,path=$OSB_W/liar.sock,server=on,wait=off" -device usb-redir,chardev=liar,bus=usb.0
-osb_wait '^\[OMG-OS\] Desktop ready'
+osb_wait '^\[OMG-OS\] Console ready'
 timeout $((OSB_TIMEOUT * 10)) "$liar" "$OSB_W/liar.sock" "$img" 1500 descriptors endpoints answers short long \
     stall errors silent size attention gone mixed:3 mixed:8 mixed:21 honest > "$OSB_W/liar.txt" 2>&1 &
 pid=$!
@@ -2675,7 +2675,7 @@ osb_large() {
         -drive "if=none,id=os,format=raw,file=$file" -device "$@,drive=os,logical_block_size=4096,physical_block_size=4096"
 }
 osb_large large-installed "$osb_d/new.img" nvme,serial=1
-osb_wait '^\[OMG-OS\] Desktop ready' && osb_wait '^\[OMG-OS\] USB .* keyboard$'
+osb_wait '^\[OMG-OS\] Console ready' && osb_wait '^\[OMG-OS\] USB .* keyboard$'
 osb_type "cat /etc/hostname"
 osb_wait '^\[TERM\] attic$'
 assert_eq "the installed one starts from UEFI" "0" "$?"
@@ -3039,7 +3039,7 @@ assert_eq "and says when it cannot switch itself off" "0" "$?"
 osb_stop
 
 osb_start firmware "$OSB_W/firmware.img" -snapshot -M pc -fw_cfg "name=opt/omgos/cmdline,string=console=serial"
-osb_wait '^\[OMG-OS\] Desktop ready'
+osb_wait '^\[OMG-OS\] Console ready'
 osb_type "ufirmware"
 osb_wait '^\[TERM\] press$' && osb_monitor "system_powerdown"
 osb_wait '^\[TERM\] plug$' && osb_monitor "device_add e1000,id=one"
@@ -3093,7 +3093,7 @@ osb_still() {
 # Again and again for a moment, while programs make random system calls.
 osb_rests() {
     osb_start rests "$OSB_W/rests.img" -snapshot -M q35 -smp 3 -fw_cfg "name=opt/omgos/cmdline,string=console=serial"
-    osb_wait '^\[OMG-OS\] Desktop ready'
+    osb_wait '^\[OMG-OS\] Console ready'
     osb_type "urests 700 20"
     osb_wait '^\[TERM\] rests over$'
     osb_type "shutdown"
@@ -3544,7 +3544,7 @@ section "OMG-OS: sound through USB"
 for osb_i in 1 2 3; do
     osb_start usbdsp "$OSB_W/spawn.img" -snapshot -M q35 -device qemu-xhci "${osb_full[@]}" \
         -device usb-audio,audiodev=snd0 -audiodev "wav,id=snd0,path=$OSB_W/usbdsp.wav,out.frequency=48000"
-    osb_wait '^\[OMG-OS\] Desktop ready'
+    osb_wait '^\[OMG-OS\] Console ready'
     osb_wait 'QEMU USB Audio.*, sound'
     sleep 1.2
     osb_type "usound"
@@ -3579,7 +3579,7 @@ osb_start usbcards "$OSB_W/uplug-os.img" -snapshot "${osb_hda[@]}" -device qemu-
     -device hda-output,audiodev=snd0 -audiodev none,id=snd0 \
     -fw_cfg "name=opt/omgos/cmdline,string=console=serial" \
     -chardev "socket,id=card,path=$OSB_W/card.sock,server=on,wait=off" -device usb-redir,chardev=card,bus=usb.0
-osb_wait '^\[OMG-OS\] Desktop ready'
+osb_wait '^\[OMG-OS\] Console ready'
 osb_type "uplug 1 24000"
 osb_wait '^\[TERM\] uplug: ready'
 timeout $((OSB_TIMEOUT * 10)) "$OSB_W/usb_card" "$OSB_W/card.sock" 24000 "${cards[@]}" crowd bent:3 bent:101 headset recorder \
@@ -3616,7 +3616,7 @@ for osb_i in 1 2 3; do
         -device hda-output,audiodev=snd0 -audiodev "wav,id=snd0,path=$OSB_W/hops.wav,out.frequency=48000" \
         -fw_cfg "name=opt/omgos/cmdline,string=console=serial" \
         -chardev "socket,id=card,path=$OSB_W/card.sock,server=on,wait=off" -device usb-redir,chardev=card,bus=usb.0
-    osb_wait '^\[OMG-OS\] Desktop ready'
+    osb_wait '^\[OMG-OS\] Console ready'
     sleep 1.2
     osb_type "uhops 288000"
     osb_wait '^\[TERM\] uhops: it plays'
@@ -3640,7 +3640,7 @@ for osb_i in 1 2 3; do
     osb_start usbkeys "$OSB_W/uhops-os.img" -snapshot -M q35 -device qemu-xhci,id=usb -device usb-kbd,bus=usb.0 \
         -fw_cfg "name=opt/omgos/cmdline,string=console=serial" \
         -chardev "socket,id=card,path=$OSB_W/card.sock,server=on,wait=off" -device usb-redir,chardev=card,bus=usb.0
-    osb_wait '^\[OMG-OS\] Desktop ready' && osb_wait '^\[OMG-OS\] USB 0 port .*, keyboard$'
+    osb_wait '^\[OMG-OS\] Console ready' && osb_wait '^\[OMG-OS\] USB 0 port .*, keyboard$'
     sleep 1.2
     osb_type "ukeys 8"
     osb_wait '^\[TERM\] ukeys: ready$'
@@ -3688,7 +3688,7 @@ assert_contains "the disk with programs that use USB devices builds" "12 files" 
 osb_start things "$OSB_W/things-os.img" -snapshot -M q35 -smp 4 -device qemu-xhci,id=usb \
     -fw_cfg "name=opt/omgos/cmdline,string=console=serial" \
     -chardev "socket,id=thing,path=$OSB_W/thing.sock,server=on,wait=off" -device usb-redir,chardev=thing,bus=usb.0
-osb_wait '^\[OMG-OS\] Desktop ready'
+osb_wait '^\[OMG-OS\] Console ready'
 osb_type "uusb"
 osb_wait '^\[TERM\] uusb: ready'
 timeout $((OSB_TIMEOUT * 4)) "$OSB_W/usb_thing" "$OSB_W/thing.sock" echo > "$OSB_W/things.txt" 2>&1 &
@@ -3743,7 +3743,7 @@ assert_contains "the disk with the programs for cameras and phones builds" "12 f
 osb_start phones "$OSB_W/phones-os.img" -snapshot -M q35 -smp 4 -device qemu-xhci,id=usb \
     -fw_cfg "name=opt/omgos/cmdline,string=console=serial" \
     -chardev "socket,id=phone,path=$OSB_W/phone.sock,server=on,wait=off" -device usb-redir,chardev=phone,bus=usb.0
-osb_wait '^\[OMG-OS\] Desktop ready'
+osb_wait '^\[OMG-OS\] Console ready'
 local n=1 kind pid
 # Each is plugged in when the one before it is out, and gets the next number.
 for kind in camera:apart:stalls phone:old; do
@@ -4060,7 +4060,7 @@ osb_start foreign "$osb_d/os.img" -M q35 -smp 2 -nic none -fw_cfg "name=opt/omgo
     -drive "if=none,id=d11,format=raw,snapshot=on,file=$osb_d/togo.img" -device usb-storage,id=st3,drive=d11,bus=usb.0 \
     -drive "if=none,id=d12,format=raw,snapshot=on,file=$osb_d/luks.img" -device virtio-blk-pci,drive=d12 \
     -drive "if=none,id=d13,format=raw,snapshot=on,file=$osb_d/btrfs.img" -device virtio-blk-pci,drive=d13
-osb_wait '^\[OMG-OS\] Desktop ready'
+osb_wait '^\[OMG-OS\] Console ready'
 
 # osb_printed <command> <last line>: run it, and show what it has printed on the terminal
 osb_printed() {
