@@ -370,7 +370,7 @@ paths are cheaper.
 
 ## The C route
 
-`--target c` (the default on macOS) hands the same bytecode to
+`--target c` (the default where there is no machine code) hands the same bytecode to
 [`native-c.omg`](../src/backends/native-c.omg) instead. You can see
 what it writes:
 

@@ -12,10 +12,10 @@ no C compiler, no linker and no other language installed.
 On Windows the commands on this page are `bin\omg.exe ...`.
 [08-windows.md](08-windows.md) has the Windows specifics.
 
-On Linux on 64-bit ARM nothing is needed either, but its `omg` is not in
-`bin/`: see [Linux on ARM](#linux-on-arm). On macOS and other systems OMG goes
-through C, so you need a C compiler (`cc`): see
-[Other systems](#other-systems).
+On Linux on 64-bit ARM and on Macs with Apple's processors nothing is needed
+either, but their `omg` is not in `bin/`: see [Linux on ARM](#linux-on-arm) and
+[macOS](#macos). On other systems OMG goes through C, so you need a C compiler
+(`cc`): see [Other systems](#other-systems).
 
 ## Rebuilding the toolchain
 
@@ -159,7 +159,7 @@ omg foo.omg [args...]
 
 # Build an executable (for this system, or name another)
 omg --build foo.omg [out_name]
-omg --build foo.omg [out_name] --target windows-x64     # or linux-x64, linux-arm64
+omg --build foo.omg [out_name] --target windows-x64     # or linux-x64, linux-arm64, macos-arm64
 
 # Just compile to bytecode (skip execution)
 omg --compile foo.omg foo.omgb
@@ -191,10 +191,34 @@ There it goes to `bin/omg`, and does all that it does on x86-64:
 `scripts/build.sh` rebuilds it, with nothing else installed. The kernel may
 have pages of 4, 16 or 64 KB.
 
+## macOS
+
+On a Mac with one of Apple's processors (M1 and later, macOS 11 or later) it
+is the same: take `omg-VERSION-macos-arm64.tar.gz` of a release, or make one
+wherever `omg` runs.
+
+```sh
+bin/omg --build src/omg.omg omg-mac --target macos-arm64
+```
+
+As `bin/omg` it does all that it does on Linux but show windows and play sound,
+and `scripts/build.sh` rebuilds it. No Xcode and no C compiler are needed. What
+it builds is signed as Apple's linker signs a program, without a name, and
+runs on any such Mac.
+
+macOS stops a program without a name that a *browser* has downloaded, `omg`
+from a release as well. This tells it that you want this one:
+
+```sh
+xattr -d com.apple.quarantine bin/omg
+```
+
+A Mac with an Intel processor is one of the other systems.
+
 ## Other systems
 
-The machine-code back end covers Linux on x86-64 and 64-bit ARM, and
-Windows on x86-64. Anywhere else (macOS) `omg` is built through C, and `--build`
+The machine-code back end covers Linux on x86-64 and 64-bit ARM, Windows on
+x86-64, and macOS on 64-bit ARM. Anywhere else `omg` is built through C, and `--build`
 there goes through the C compiler too. You need a first `omg` to start
 from, and there are two ways to get one.
 
@@ -207,8 +231,8 @@ cc -O3 -w omg.c -o bin/omg -lm           # on the other system
 scripts/build.sh                         # from now on it rebuilds itself
 ```
 
-The file has no dependencies beyond the C library. CI does exactly
-this for its macOS job, and keeps the `omg.c` it wrote as an artifact
+The file has no dependencies beyond the C library. CI tries exactly
+this on macOS, and keeps the `omg.c` it wrote as an artifact
 (`omg-c`) of every run.
 
 **From the Rust seed.** `rust/` holds the runtime OMG started from. It
@@ -221,7 +245,7 @@ cargo build --release --manifest-path rust/Cargo.toml
 scripts/build.sh
 ```
 
-A binary built on one of these systems, or on ARM, is for that machine.
+A binary built on one of these systems, on ARM or on a Mac is for that machine.
 Don't commit it back over the checked-in Linux one.
 
 ## Where to go next

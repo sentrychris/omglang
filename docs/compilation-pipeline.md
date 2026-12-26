@@ -102,7 +102,7 @@ So `args`, the working directory, standard input and the exit code are
 your program's own, and `executable_path()` is `omg`.
 
 The VM takes over when one of these steps is not possible: in an `omg`
-that was built through C (macOS), in the browser, and on a system
+that was built through C, in the browser, and on a system
 that refuses memory for code. `omg --vm foo.omg` asks for it. The results
 are the same; [known-issues.md](agents/known-issues.md) lists the few
 differences.

@@ -300,7 +300,8 @@ proc lock(p) {
 | `__brk()` | a breakpoint (`int3`) |
 
 `__import` and `__wincallN` call Windows and are for the Windows
-runtime; `__ffi_call`, `__ffi_cb_addr` and `__ffi_cb_call_omg` are part
+runtime, `__import` and `__ccall` the library of macOS for the one there;
+`__ffi_call`, `__ffi_cb_addr` and `__ffi_cb_call_omg` are part
 of the runtime's foreign function calls.
 
 ### The processor

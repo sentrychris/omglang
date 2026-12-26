@@ -40,8 +40,9 @@ bin/omg --emit-js foo.omg foo.js   # or generate JavaScript
 scripts/build.sh             # after changing src/: omg rebuilds itself
 ```
 
-On macOS and other systems `omg` goes through C; see
-[01-quickstart.md](01-quickstart.md#other-systems).
+On [ARM](01-quickstart.md#linux-on-arm) and on a [Mac](01-quickstart.md#macos) one
+command makes `omg`; on other systems it goes through C
+([01-quickstart.md](01-quickstart.md#other-systems)).
 
 ## What's in `bin/`
 

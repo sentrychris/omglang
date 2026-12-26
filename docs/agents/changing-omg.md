@@ -32,7 +32,9 @@ lands in all four in one change, with a test that runs on all four.
    `bi_<name>_<argc>` per argument count when it is overloaded), **and**
    an `rt_bi_add("<name>", bi_<name>, argc)` line in `rt_bi_init`.
    Without that line the VM (`omg --vm f.omg`) cannot reach it. If it needs
-   the system, add `os_*` procs to both `linux.omg` and `windows.omg`.
+   the system, add `os_*` procs to both `linux.omg` and `windows.omg`; a new system call in
+   `linux.omg` also needs its number for ARM (`SYSCALLS` in `arm64.omg`) and a proc
+   in `macos.omg`.
 3. `src/runtime/omg_rt.h`: the C function, **and** its entry in
    `omg_call_builtin`; then a case in `emit_builtin` in
    `src/backends/native-c.omg`.
@@ -193,6 +195,7 @@ and `rebuild` replaces `bin/omg`. Put a new suite in one of the two lists in `te
 | `archives` | tar, zip, gzip, bzip2, xz and Zstandard: archives of other programs, trees at random there and back, archives made to do harm, damage at every byte |
 | `calculator` | the calculator: sums and functions against Python, its keys, a random user, sums as arguments |
 | `web` | the browser bundles, loaded as the site loads them (needs node) |
+| `macos` | machine code for macOS on Linux: the corpus, `tests/process` and `omg` itself in a stand-in for macOS (needs `gcc-aarch64-linux-gnu` and `qemu-user`); on a Mac the signature |
 | `scripts` | the rule for when a pull request can skip macOS; the runner's way of running tests side by side; the compile cache of the macOS job |
 | `docs` | links, headings and template tags in the Markdown pages |
 | `release` | the notes of a release, taken out of the changelog |
@@ -254,19 +257,17 @@ fixed ports (19876 to 19882): do not run two copies at once.
 
 | Job | What it does |
 | --- | ------------ |
-| `seed-c` | `bin/omg --emit-c src/omg.omg omg.c`, the seed for systems without an x64 `omg` |
-| `native` (ubuntu, macos, windows) | `check-bin.sh`; on macOS builds `omg` from `omg.c` with `cc`; rebuilds with `build.sh` (and `build.ps1` on Windows); runs `tests/run.sh` |
+| `seed-c` | writes `omg` for ARM and for macOS, and `omg.c`, the seed for all other systems |
+| `native` (ubuntu on x86-64 and ARM, macos, windows) | `check-bin.sh`; on macOS tries the `omg` that `cc` makes of `omg.c`; rebuilds with `build.sh` (and `build.ps1` on Windows); runs `tests/run.sh` |
 | `standalone-linux`, `standalone-windows` | `tests/standalone.sh` with every compiler removed from `PATH` |
 | `editor` | the VS Code extension's tests and package |
 
-On macOS every program goes through the C compiler at `-O3`, which is
-most of the time that job takes. Its `cc` is `scripts/cc-cache/cc`: a C
-file that has been compiled before, with the same options, compiler and
-system, is not compiled again. Pull requests start with what earlier runs
-compiled, so one that leaves the generated C alone compiles little; runs
-on main start from nothing. To see on Linux what a change does to that
-job, build `omg` with `scripts/build.sh --target c` (and do not commit
-it): with clang as `cc`, `tests/run.sh` then does what macOS does.
+On macOS `cc` is `scripts/cc-cache/cc`: a C file that has been compiled
+before, with the same options, compiler and system, is not compiled
+again. Pull requests start with what earlier runs compiled; runs on main
+start from nothing. To see on Linux what a change does on a system without
+machine code, build `omg` with `scripts/build.sh --target c` (and do not
+commit it), with clang as `cc`, and run `tests/run.sh`.
 
 No job installs Rust. `codeql.yml` scans the code, Rust included; leave
 it alone.
@@ -277,6 +278,8 @@ it alone.
   Run it with Wine (`apt-get install -y wine`, then
   `WINEDEBUG=-all wine f.exe`). `tests/lib.sh` honours `OMG_NATIVE`, so
   a wrapper that runs `bin/omg.exe` under Wine can drive most suites.
+- Machine code for macOS: `tests/run.sh macos`, and for one program
+  `tests/macos/machrun.c`, which says how it is used.
 - C on macOS or clang: `bin/omg --emit-c f.omg f.c` and
   `clang -O1 -w -I bin f.c -o f -lm` reproduces most macOS-only C
   failures (stack limits, clang strictness).

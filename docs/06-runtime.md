@@ -26,7 +26,7 @@ Windows, and then the C runtime in detail.
 | `builtins.omg` | ~3710 | Every builtin, one `bi_` proc each, and the table `call_builtin` uses |
 | `linux.omg`    | ~2790 | The `os_*` procs on Linux system calls, a window by speaking X11 to the display's socket, and sound by speaking to the sound server's |
 | `windows.omg`  | ~1850 | The same `os_*` procs on `kernel32.dll` and `ws2_32.dll`, a window through `user32.dll` and `gdi32.dll`, and sound through `winmm.dll` |
-
+| `macos.omg`    | ~700  | What `linux.omg` asks of the system, on macOS: a proc for each system call, on the functions of `libSystem` |
 | `elementary.omg` | ~330 | Logarithms, powers and angles, for ARM. x86-64 has instructions for them |
 
 The same files make the runtime for 64-bit ARM. Where Linux differs there, a
@@ -239,8 +239,11 @@ Everything above is written against about sixty procs named `os_*`:
 the `os_snd_*` procs behind the `audio_` builtins are where the two
 differ in kind: on Linux there is no system call for a window or for
 sound, so `linux.omg` carries a small X11 client and a small client
-for the sound server ([10-video.md](10-video.md)). Porting the runtime to another x86-64 system means
-writing a third file like these, and teaching the back end that
+for the sound server ([10-video.md](10-video.md)). On macOS `linux.omg` is
+used as well: there the back end turns each system call in it into a call of
+the proc of that name in `macos.omg`
+([ADR 33](adr/0033-machine-code-for-macos.md)). Porting the runtime to another system means
+a file like one of these, and teaching the back end that
 system's executable format.
 
 ## Start-up
@@ -497,7 +500,7 @@ missing argument would be read as whatever happened to be in the slot.
 Then `OMG_STACK_CHECK(file, line)` compares the frame address with a limit that
 `omg_stack_init` computed at start-up from `RLIMIT_STACK` (which it first
 raises to 64 MiB on Linux where the hard limit allows). On macOS the size
-of the main thread's stack is written into the executable: `omg --build`
+of the main thread's stack is written into the executable: `omg --build --target c`
 asks the linker for 64 MiB (`-Wl,-stack_size,0x4000000`; without it there
 are 8), and the runtime asks the system how much there is. On Windows the program runs on a thread
 created with a 64 MiB stack, and the limit comes from asking the system
