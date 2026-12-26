@@ -637,6 +637,7 @@ alloc MAP_VALIDATE     := 3                       # shared, and only with flags 
 alloc MAP_TYPE         := 15
 alloc MAP_FIXED        := 0x10
 alloc MAP_ANONYMOUS    := 0x20
+alloc MAP_LOCKED       := 0x2000
 alloc MAP_NORESERVE    := 0x4000
 alloc MAP_NOREPLACE    := 0x100000
 alloc MAP_KNOWN        := 0x7C07F9F3              # what Linux has for every kind of file
@@ -654,10 +655,10 @@ proc sys_mmap(p, want, size, prot, flags, fd, off) {
         d := fd_ptr(p, fd)
         if d == 0 { return 0 - EBADF }
     }
-    if size <= 0 or kind == 0 or kind > MAP_VALIDATE {
+    if size == 0 or kind == 0 or kind > MAP_VALIDATE {
         return 0 - EINVAL
     }
-    if size > USER_END {
+    if __ult(USER_END, size) != 0 {
         return 0 - ENOMEM
     }
     alloc bytes := (size + 4095) & (-4096)
@@ -695,11 +696,21 @@ proc sys_mmap(p, want, size, prot, flags, fd, off) {
     }
 
     alloc space := __peek64(p + P_AS)
-    alloc held := maps_enter(space)
-    alloc r := map_place(space, want, bytes, access, flags, f, off)
-    maps_done(held)
+    alloc stays := (flags & MAP_LOCKED) != 0 or __peek64(space + AS_LOCKS) != 0
+    alloc r := 0
+    if stays {
+        r := pinned_may(p, pinned_bytes(space) + bytes)
+        if r == 0 - ENOMEM or (r != 0 and (flags & MAP_LOCKED) == 0) { r := 0 - EAGAIN }
+    }
+    if r == 0 {
+        alloc held := maps_enter(space)
+        r := map_place(space, want, bytes, access, flags, f, off)
+        if stays and __ult(r, USER_END) != 0 { pinned_mark(space, r, r + bytes, 1) }
+        maps_done(held)
+    }
     if f != 0 and (r >= 0 or r <= -4096) { map_bring(p, r, bytes, prot, f) }
     if ring != 0 { of_put(ring) }
+    if stays and __ult(r, USER_END) != 0 and (access & AREA_NONE) == 0 { pinned_new(p, r, r + bytes) }
     return r
 }
 
@@ -866,6 +877,10 @@ proc sys_msync(p, start, size, flags) {
         if a != 0 {
             if __peek64(a + AREA_START) > at { r := 0 - ENOMEM }     # but the rest all the same
             f := __peek64(a + AREA_FILE)
+            if (flags & MS_INVALIDATE) != 0 and (__peek64(a + AREA_FLAGS) & AREA_LOCKED) != 0 {
+                maps_done(held)
+                return 0 - EBUSY
+            }
             if (__peek64(a + AREA_FLAGS) & AREA_SHARED) == 0 or (flags & MS_SYNC) == 0 { f := 0 }
             if f != 0 { __poke64(f + OF_REFS, __peek64(f + OF_REFS) + 1) }
             at := __peek64(a + AREA_END)
@@ -918,9 +933,10 @@ proc sys_madvise(p, start, size, advice) {
             at := __peek64(a + AREA_START)
         }
         alloc to := min2(end, __peek64(a + AREA_END))
-        if advice == MADV_FREE and __peek64(a + AREA_FILE) != 0 {
+        alloc gives := advice == MADV_DONTNEED or advice == MADV_FREE
+        if (advice == MADV_FREE and __peek64(a + AREA_FILE) != 0) or (gives and (__peek64(a + AREA_FLAGS) & AREA_LOCKED) != 0) {
             r := 0 - EINVAL
-        } elif advice == MADV_DONTNEED or advice == MADV_FREE {
+        } elif gives {
             as_drop_pages(space, at, to)
         }
         at := to
@@ -958,8 +974,17 @@ proc sys_mremap(p, old, old_size, new_size, flags, want) {
     }
     alloc space := __peek64(p + P_AS)
     alloc held := maps_enter(space)
-    alloc r := map_resize(space, old, old_size, new_size, flags, want)
+    alloc stays := 0                            # memory that is to be there at any time: pinned.omg
+    alloc a := as_find(space, old)
+    if a != 0 and new_size > old_size { stays := __peek64(a + AREA_FLAGS) & AREA_LOCKED }
+    alloc r := 0
+    if stays != 0 and pinned_may(p, pinned_bytes(space) + new_size - old_size) != 0 {
+        r := 0 - EAGAIN
+    } else {
+        r := map_resize(space, old, old_size, new_size, flags, want)
+    }
     maps_done(held)
+    if r > 0 and stays != 0 { pinned_new(p, r + old_size, r + new_size) }
     return r
 }
 
