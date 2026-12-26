@@ -1,0 +1,971 @@
+;;;omg
+
+# tools/browser/ranges.omg
+#
+# What scripts may do with the text that is selected: window.getSelection()
+# and document.createRange(), and in fields selectionStart,
+# setSelectionRange() and the like. A part of dom.omg, which hands over what
+# it takes for that (see begin); what is selected on the page is kept by the
+# browser (chosen.omg), which is asked through HOST.
+#
+# A place in the document is [node, offset]: before which character of a
+# text, or before which child of an element. A range has two of them. They
+# move with the document: when a node goes away the place is where it was.
+# To a script a range is an object of class C_RANGE whose payload is
+#
+#     {h, a, ao, b, bo}      the object itself, and its two places
+#
+# The names, the order in which things are looked at and what goes wrong are
+# those of the DOM standard, compared with Chromium (tests/browser/pages/js/
+# select.html).
+
+import "js/core.omg" as c
+import "js/lib_promise.omg" as promise
+import "../lib/utf8.omg" as utf8
+import "typed.omg" as typing
+
+alloc X := c.exports()
+alloc H := X["H"]
+alloc arg := X["arg"]
+alloc def := X["def"]
+alloc define_hidden := X["define_hidden"]
+alloc get := X["get"]
+alloc put := X["put"]
+alloc new_obj := X["new_obj"]
+alloc new_object := X["new_object"]
+alloc new_array := X["new_array"]
+alloc throw_type := X["throw_type"]
+alloc to_str := X["to_str"]
+alloc to_bool := X["to_bool"]
+alloc to_integer := X["to_integer"]
+alloc is_nullish := X["is_nullish"]
+
+alloc U := none
+alloc C_RANGE := 43
+alloc C_SELECTION := 49
+
+alloc D := {}                  # procs of dom.omg
+alloc LIVE := []               # every range there is
+alloc SELECTION := 0           # the object getSelection() returns
+alloc CHOSEN := 0              # the range that is selected, when a script has asked for it
+
+# --- places --------------------------------------------------------------------------------------------
+
+proc is_words(node) { return node.t == 3 or node.t == 8 }
+proc size_of(node) { return is_words(node) ? length(utf8.cps(node.text)) : length(node.kids) }
+proc part_of(text, a, b) { return utf8.encode(utf8.cps(text)[a:b]) }
+proc parent_of(node) { return D.parent_of(node) }
+proc index_of(node) { return D.index_in(parent_of(node), node) }
+proc same(a, b) { return a.nid == b.nid }
+
+proc root_of(node) {
+    alloc up := parent_of(node)
+    loop up != false {
+        node := up
+        up := parent_of(node)
+    }
+    return node
+}
+# Which child of which child it is, from the root on.
+proc way_to(node) {
+    alloc back := []
+    alloc up := parent_of(node)
+    loop up != false {
+        append(back, D.index_in(up, node))
+        node := up
+        up := parent_of(node)
+    }
+    return [back[length(back) - 1 - i] for i in 0..length(back)]
+}
+# -1 when place a is before place b, 0 when they are the same, else 1.
+proc order(a, ao, b, bo) {
+    if same(a, b) { return ao < bo ? -1 : (ao == bo ? 0 : 1) }
+    alloc p := way_to(a)
+    alloc q := way_to(b)
+    alloc i := 0
+    loop i < length(p) and i < length(q) and p[i] == q[i] { i += 1 }
+    if i < length(p) and i < length(q) { return p[i] < q[i] ? -1 : 1 }
+    # one is inside of the other
+    if i == length(p) { return ao <= q[i] ? -1 : 1 }
+    return bo <= p[i] ? 1 : -1
+}
+proc is_in(node, other) {
+    loop node != false {
+        if same(node, other) { return true }
+        node := parent_of(node)
+    }
+    return false
+}
+
+# --- ranges ---------------------------------------------------------------------------------------------
+
+proc new_range(a, ao, b, bo) {
+    alloc h := new_obj(C_RANGE, D.protos()["Range"])
+    alloc r := {h: h, a: a, ao: ao, b: b, bo: bo}
+    H[h][3] := r
+    append(LIVE, r)
+    return h
+}
+# The name of the element that it begins in.
+proc element_of(v) {
+    alloc node := range_of(v, "createContextualFragment").a
+    if node.t != 1 { node := parent_of(node) }
+    return node == false or node.t != 1 or node.tag == "html" ? "body" : node.tag
+}
+# Those that no script holds any more are forgotten, after a collection.
+proc gc_done() {
+    LIVE := [r for r in LIVE if type_of(H[r.h]) == 5 and H[r.h][0] == C_RANGE and type_of(H[r.h][3]) == 6 and H[r.h][3].h == r.h]
+    return none
+}
+proc gc_nodes(x) { return type_of(x) == 6 ? [x.a.nid, x.b.nid] : [] }
+proc gc_roots() { return [SELECTION, CHOSEN] }
+
+proc range_of(v, what) {
+    if type_of(v) == 2 and v != 0 and H[v][0] == C_RANGE { return H[v][3] }
+    throw_type("Failed to execute '" + what + "' on 'Range': Illegal invocation")
+}
+proc place(args, what, on) {
+    alloc node := D.node_of(arg(args, 0), what)
+    alloc at := int(to_integer(arg(args, 1)))
+    alloc n := size_of(node)
+    if at < 0 or at > n {
+        D.dom_error("IndexSizeError", node.t == 3 or on == "Range" and is_words(node) ? f"Failed to execute '{what}' on '{on}': The offset {at} is larger than the node's length ({n})." : f"Failed to execute '{what}' on '{on}': There is no child at offset {at}.")
+    }
+    return [node, at]
+}
+
+# The range is another one now. When it is the one that is selected, so is
+# the selection.
+proc changed(r) {
+    if CHOSEN == r.h and D.host("choose") != none { D.host("choose")([r.a, r.ao], [r.b, r.bo]) }
+    return U
+}
+proc set_start(r, node, at) {
+    if not same(root_of(node), root_of(r.b)) or order(node, at, r.b, r.bo) > 0 {
+        r.b := node
+        r.bo := at
+    }
+    r.a := node
+    r.ao := at
+    return changed(r)
+}
+proc set_end(r, node, at) {
+    if not same(root_of(node), root_of(r.a)) or order(node, at, r.a, r.ao) < 0 {
+        r.a := node
+        r.ao := at
+    }
+    r.b := node
+    r.bo := at
+    return changed(r)
+}
+proc set_both(r, a, ao, b, bo) {
+    r.a := a
+    r.ao := ao
+    r.b := b
+    r.bo := bo
+    return changed(r)
+}
+
+proc n_range_ctor(this, args) { return new_range(D.document(), 0, D.document(), 0) }
+# One that does not follow what changes in the document: four values.
+proc n_static_range(this, args) {
+    alloc init := arg(args, 0)
+    if type_of(init) != 2 or init == 0 { throw_type("Failed to construct 'StaticRange': The provided value is not of type 'StaticRangeInit'.") }
+    alloc h := new_obj(0, D.protos()["StaticRange"])
+    alloc a := D.node_of(get(init, "startContainer"), "StaticRange")
+    alloc b := D.node_of(get(init, "endContainer"), "StaticRange")
+    alloc ao := to_integer(get(init, "startOffset")) * 1.0
+    alloc bo := to_integer(get(init, "endOffset")) * 1.0
+    define_hidden(h, "startContainer", D.wrap(a))
+    define_hidden(h, "startOffset", ao)
+    define_hidden(h, "endContainer", D.wrap(b))
+    define_hidden(h, "endOffset", bo)
+    define_hidden(h, "collapsed", same(a, b) and ao == bo)
+    return h
+}
+proc n_set_start(this, args) {
+    alloc p := place(args, "setStart", "Range")
+    return set_start(range_of(this, "setStart"), p[0], p[1])
+}
+proc n_set_end(this, args) {
+    alloc p := place(args, "setEnd", "Range")
+    return set_end(range_of(this, "setEnd"), p[0], p[1])
+}
+# Beside a node: [its parent, before which child].
+proc beside(args, what, after) {
+    alloc node := D.node_of(arg(args, 0), what)
+    alloc up := parent_of(node)
+    if up == false { D.dom_error("InvalidNodeTypeError", f"Failed to execute '{what}' on 'Range': the given Node has no parent.") }
+    return [up, D.index_in(up, node) + (after ? 1 : 0)]
+}
+proc n_set_start_before(this, args) {
+    alloc p := beside(args, "setStartBefore", false)
+    return set_start(range_of(this, "setStartBefore"), p[0], p[1])
+}
+proc n_set_start_after(this, args) {
+    alloc p := beside(args, "setStartAfter", true)
+    return set_start(range_of(this, "setStartAfter"), p[0], p[1])
+}
+proc n_set_end_before(this, args) {
+    alloc p := beside(args, "setEndBefore", false)
+    return set_end(range_of(this, "setEndBefore"), p[0], p[1])
+}
+proc n_set_end_after(this, args) {
+    alloc p := beside(args, "setEndAfter", true)
+    return set_end(range_of(this, "setEndAfter"), p[0], p[1])
+}
+proc n_range_collapse(this, args) {
+    alloc r := range_of(this, "collapse")
+    return to_bool(arg(args, 0)) ? set_both(r, r.a, r.ao, r.a, r.ao) : set_both(r, r.b, r.bo, r.b, r.bo)
+}
+proc n_select_node(this, args) {
+    alloc p := beside(args, "selectNode", false)
+    return set_both(range_of(this, "selectNode"), p[0], p[1], p[0], p[1] + 1)
+}
+proc n_select_node_contents(this, args) {
+    alloc node := D.node_of(arg(args, 0), "selectNodeContents")
+    return set_both(range_of(this, "selectNodeContents"), node, 0, node, size_of(node))
+}
+proc n_clone_range(this, args) {
+    alloc r := range_of(this, "cloneRange")
+    return new_range(r.a, r.ao, r.b, r.bo)
+}
+proc n_compare_boundary_points(this, args) {
+    alloc r := range_of(this, "compareBoundaryPoints")
+    alloc how := int(to_integer(arg(args, 0)))
+    alloc s := range_of(arg(args, 1), "compareBoundaryPoints")
+    if how < 0 or how > 3 { D.dom_error("NotSupportedError", "Failed to execute 'compareBoundaryPoints' on 'Range': The comparison method provided must be one of 'START_TO_START', 'START_TO_END', 'END_TO_END', or 'END_TO_START'.") }
+    if not same(root_of(r.a), root_of(s.a)) { D.dom_error("WrongDocumentError", "Failed to execute 'compareBoundaryPoints' on 'Range': The source range is in a different document than this range.") }
+    alloc [n, at] := how == 0 or how == 3 ? [r.a, r.ao] : [r.b, r.bo]
+    alloc [m, to] := how == 0 or how == 1 ? [s.a, s.ao] : [s.b, s.bo]
+    return order(n, at, m, to) * 1.0
+}
+proc n_compare_point(this, args) {
+    alloc r := range_of(this, "comparePoint")
+    alloc node := D.node_of(arg(args, 0), "comparePoint")
+    if not same(root_of(node), root_of(r.a)) { D.dom_error("WrongDocumentError", "Failed to execute 'comparePoint' on 'Range': The node provided and the Range are not in the same tree.") }
+    alloc p := place(args, "comparePoint", "Range")
+    return order(p[0], p[1], r.a, r.ao) < 0 ? -1.0 : (order(p[0], p[1], r.b, r.bo) > 0 ? 1.0 : 0.0)
+}
+proc n_is_point_in_range(this, args) {
+    alloc r := range_of(this, "isPointInRange")
+    if not same(root_of(D.node_of(arg(args, 0), "isPointInRange")), root_of(r.a)) { return false }
+    alloc p := place(args, "isPointInRange", "Range")
+    return order(p[0], p[1], r.a, r.ao) >= 0 and order(p[0], p[1], r.b, r.bo) <= 0
+}
+proc n_intersects_node(this, args) {
+    alloc r := range_of(this, "intersectsNode")
+    alloc node := D.node_of(arg(args, 0), "intersectsNode")
+    if not same(root_of(node), root_of(r.a)) { return false }
+    alloc up := parent_of(node)
+    if up == false { return true }
+    alloc i := D.index_in(up, node)
+    return order(up, i, r.b, r.bo) < 0 and order(up, i + 1, r.a, r.ao) > 0
+}
+
+# The text in a range, as it is in the document.
+proc text_of(r) {
+    if same(r.a, r.b) and r.a.t == 3 { return part_of(r.a.text, r.ao, r.bo) }
+    alloc out := []
+    proc visit(n) {
+        if n.t == 3 {
+            if same(n, r.a) {
+                append(out, part_of(n.text, r.ao, size_of(n)))
+            } elif same(n, r.b) {
+                append(out, part_of(n.text, 0, r.bo))
+            } elif order(n, 0, r.a, r.ao) > 0 and order(n, size_of(n), r.b, r.bo) < 0 {
+                append(out, n.text)
+            }
+        } elif n.t != 8 {
+            for k in n.kids { visit(k) }
+        }
+        return none
+    }
+    visit(common(r))
+    return list_join(out, "")
+}
+proc n_range_to_string(this, args) { return text_of(range_of(this, "toString")) }
+
+# The deepest node that both ends are in.
+proc common(r) {
+    alloc node := r.a
+    loop not is_in(r.b, node) { node := parent_of(node) }
+    return node
+}
+
+# Which of these has the node in it.
+proc child_with(kids, node) {
+    for i, k in kids { if is_in(node, k) { return i } }
+    return length(kids)
+}
+
+# What is in a range, in a fragment: a copy, or with `take` what was there
+# itself. Of an element that is only half in it there is a copy either way.
+proc contents(r, take) {
+    proc words(k, from, to) {
+        alloc out := D.copy_node(k, false)
+        out.text := part_of(k.text, from, to)
+        if take { replace_data(k, from, to - from, "") }
+        return out
+    }
+    proc inside(node, start, end, into) {
+        # start and end: the places in here where it begins and ends, or none
+        alloc kids := [*node.kids]
+        alloc first := 0
+        alloc last := length(kids)
+        if start != none { first := same(start[0], node) ? start[1] : child_with(kids, start[0]) }
+        if end != none { last := same(end[0], node) ? end[1] : child_with(kids, end[0]) + 1 }
+        for i in first..last {
+            alloc k := kids[i]
+            alloc s := start != none and not same(start[0], node) and i == first ? start : none
+            alloc e := end != none and not same(end[0], node) and i == last - 1 ? end : none
+            if s == none and e == none {
+                D.insert_before(into, take ? k : D.copy_node(k, true), false)
+            } elif is_words(k) {
+                D.insert_before(into, words(k, s == none ? 0 : s[1], e == none ? size_of(k) : e[1]), false)
+            } else {
+                alloc half := D.copy_node(k, false)
+                D.insert_before(into, half, false)
+                inside(k, s, e, half)
+            }
+        }
+        return none
+    }
+    alloc out := D.new_fragment()
+    if same(r.a, r.b) and r.ao == r.bo { return out }
+    alloc [a, ao, b, bo] := [r.a, r.ao, r.b, r.bo]
+    # where the range is when all of that is gone
+    alloc at := [a, ao]
+    if take and not is_in(b, a) {
+        alloc node := a
+        loop not is_in(b, parent_of(node)) { node := parent_of(node) }
+        at := [parent_of(node), index_of(node) + 1]
+    }
+    if same(a, b) and is_words(a) {
+        D.insert_before(out, words(a, ao, bo), false)
+    } else {
+        inside(common(r), [a, ao], [b, bo], out)
+    }
+    if take { set_both(r, at[0], at[1], at[0], at[1]) }
+    return out
+}
+proc n_clone_contents(this, args) { return D.wrap(contents(range_of(this, "cloneContents"), false)) }
+proc n_extract_contents(this, args) { return D.wrap(contents(range_of(this, "extractContents"), true)) }
+proc n_delete_contents(this, args) {
+    contents(range_of(this, "deleteContents"), true)
+    return U
+}
+
+proc insert(r, node, what) {
+    if r.a.t == 8 or r.a.t == 3 and parent_of(r.a) == false or same(r.a, node) { D.dom_error("HierarchyRequestError", f"Failed to execute '{what}' on 'Range': This node type does not support this method.") }
+    alloc ref := r.a.t == 3 ? r.a : (r.ao < length(r.a.kids) ? r.a.kids[r.ao] : false)
+    alloc up := r.a.t == 3 ? parent_of(r.a) : r.a
+    if is_in(up, node) { D.dom_error("HierarchyRequestError", f"Failed to execute '{what}' on 'Range': The new child element contains the parent.") }
+    if r.a.t == 3 { ref := D.split_text(r.a, r.ao) }
+    if ref != false and same(ref, node) { ref := D.sibling(node, 1, false) }
+    alloc was := same(r.a, r.b) and r.ao == r.bo
+    D.detach(node)
+    alloc at := ref == false ? length(up.kids) : D.index_in(up, ref)
+    at += node.t == 11 ? length(node.kids) : 1
+    D.insert_before(up, node, ref)
+    if was { set_both(r, r.a, r.ao, up, at) }
+    return U
+}
+proc n_insert_node(this, args) { return insert(range_of(this, "insertNode"), D.node_of(arg(args, 0), "insertNode"), "insertNode") }
+proc n_surround_contents(this, args) {
+    alloc r := range_of(this, "surroundContents")
+    alloc node := D.node_of(arg(args, 0), "surroundContents")
+    alloc p := r.a.t == 3 ? parent_of(r.a) : r.a
+    alloc q := r.b.t == 3 ? parent_of(r.b) : r.b
+    if p == false or q == false or not same(p, q) { D.dom_error("InvalidStateError", "Failed to execute 'surroundContents' on 'Range': The Range has partially selected a non-Text node.") }
+    if node.t != 1 { D.dom_error("InvalidNodeTypeError", "Failed to execute 'surroundContents' on 'Range': The node provided is of a type that may not surround contents.") }
+    alloc inner := contents(r, true)
+    for k in [*node.kids] { D.detach(k) }
+    insert(r, node, "surroundContents")
+    D.insert_before(node, inner, false)
+    alloc up := parent_of(node)
+    alloc at := D.index_in(up, node)
+    return set_both(r, up, at, up, at + 1)
+}
+
+# Where it is on the screen: a rectangle for each line of a text, and one for
+# each element that is in it as a whole, if the one around that is not.
+proc rects(r) {
+    alloc v := D.view()
+    alloc out := []
+    # start and end: the places in here where it begins and ends, or none
+    proc visit(node, start, end, whole) {
+        if node.t == 3 {
+            alloc a := start == none ? 0 : start[1]
+            alloc b := end == none ? length(node.text) : end[1]
+            if D.host("spots") != none and a < b { out := [*out, *D.host("spots")(node, a, b)] }
+            return none
+        }
+        alloc first := 0
+        alloc last := length(node.kids)
+        alloc cut := start != none and not same(start[0], node)
+        alloc ends := end != none and not same(end[0], node)
+        if start != none { first := cut ? child_with(node.kids, start[0]) : start[1] }
+        if end != none { last := ends ? child_with(node.kids, end[0]) + 1 : end[1] }
+        for i in first..last {
+            alloc k := node.kids[i]
+            alloc s := cut and i == first ? start : none
+            alloc e := ends and i == last - 1 ? end : none
+            alloc all := s == none and e == none
+            if all and not whole and k.t == 1 {
+                alloc b := D.rect_of(k)
+                append(out, [b[0] - v[2], b[1] - v[3], b[2], b[3]])
+            }
+            visit(k, s, e, all)
+        }
+        return none
+    }
+    visit(common(r), [r.a, r.ao], [r.b, r.bo], false)
+    return out
+}
+proc n_range_rects(this, args) { return new_array([D.new_rect(b[0], b[1], b[2], b[3]) for b in rects(range_of(this, "getClientRects"))]) }
+proc n_range_rect(this, args) {
+    alloc all := none
+    for b in rects(range_of(this, "getBoundingClientRect")) {
+        if all == none {
+            all := [b[0], b[1], b[0] + b[2], b[1] + b[3]]
+        } else {
+            all := [least(all[0], b[0]), least(all[1], b[1]), most(all[2], b[0] + b[2]), most(all[3], b[1] + b[3])]
+        }
+    }
+    return all == none ? D.new_rect(0, 0, 0, 0) : D.new_rect(all[0], all[1], all[2] - all[0], all[3] - all[1])
+}
+proc least(a, b) { return a < b ? a : b }
+proc most(a, b) { return a > b ? a : b }
+
+# --- the document changes ---------------------------------------------------------------------------------
+
+# Do fn([node, offset]) to every place that is kept, which returns the new one.
+proc each_place(fn) {
+    for r in LIVE {
+        alloc p := fn(r.a, r.ao)
+        r.a := p[0]
+        r.ao := p[1]
+        alloc q := fn(r.b, r.bo)
+        r.b := q[0]
+        r.bo := q[1]
+    }
+    alloc s := selected()
+    if s != none and length(s) == 3 {
+        # it stays in its field, if that is not what goes
+        alloc p := fn(s[2], 0)
+        if not same(p[0], s[2]) { D.host("choose")(p, p) }
+    } elif s != none {
+        alloc p := fn(s[0][0], s[0][1])
+        alloc q := fn(s[1][0], s[1][1])
+        if p[1] != s[0][1] or q[1] != s[1][1] or not same(p[0], s[0][0]) or not same(q[0], s[1][0]) { D.host("choose")(p, q) }
+    }
+    return none
+}
+proc is_needed() { return length(LIVE) > 0 or selected() != none }
+
+# `n` nodes were put into `parent` at `at`.
+proc came(parent, at, n) {
+    if is_needed() { each_place(proc(node, o) { return same(node, parent) and o > at ? [node, o + n] : [node, o] }) }
+    return none
+}
+# `gone`, child `at` of `parent`, is about to go.
+proc goes(parent, gone, at) {
+    if is_needed() {
+        each_place(proc(node, o) {
+            if is_in(node, gone) { return [parent, at] }
+            return same(node, parent) and o > at ? [node, o - 1] : [node, o]
+        })
+    }
+    return none
+}
+# All that was in `parent` is about to go.
+proc all_go(parent) {
+    if is_needed() { each_place(proc(node, o) { return is_in(node, parent) ? [parent, 0] : [node, o] }) }
+    return none
+}
+# In a text `count` characters from `at` on have become `n` others.
+proc words_change(text, at, count, n) {
+    if is_needed() {
+        each_place(proc(node, o) {
+            if not same(node, text) or o <= at { return [node, o] }
+            return [node, o <= at + count ? at : o + n - count]
+        })
+    }
+    return none
+}
+# A text, child `i` of `parent`, was split at `at`; `rest` is the second half,
+# its next sibling.
+proc was_split(text, at, rest, parent, i) {
+    if is_needed() {
+        each_place(proc(node, o) {
+            if same(node, text) and o > at { return [rest, o - at] }
+            return parent != false and same(node, parent) and o == i + 1 ? [node, o + 1] : [node, o]
+        })
+    }
+    return none
+}
+# The words of `text`, child `at` of `parent`, are now those from `to` on in the
+# text before it. (Then it goes, see goes().)
+proc joined(parent, text, at, before, to) {
+    if is_needed() {
+        each_place(proc(node, o) {
+            if same(node, text) { return [before, to + o] }
+            if same(node, parent) and o == at { return [before, to] }
+            return [node, o]
+        })
+    }
+    return none
+}
+
+proc replace_data(node, at, count, by) {
+    alloc cps := utf8.cps(node.text)
+    if at + count > length(cps) { count := length(cps) - at }
+    alloc more := utf8.cps(by)
+    D.set_words(node, utf8.encode([*cps[0:at], *more, *cps[at + count:]]))
+    return words_change(node, at, count, length(more))
+}
+proc data_at(args, i, node, what) {
+    alloc at := int(to_integer(arg(args, i)))
+    if at < 0 or at > size_of(node) { D.dom_error("IndexSizeError", f"Failed to execute '{what}' on 'CharacterData': The offset {at} is greater than the node's length ({size_of(node)}).") }
+    return at
+}
+proc count_at(args, i) {
+    alloc n := int(to_integer(arg(args, i)))
+    return n < 0 ? 1_000_000_000 : n
+}
+proc words_of(this, what) {
+    alloc node := D.node_of(this, what)
+    if not is_words(node) { throw_type("Illegal invocation") }
+    return node
+}
+proc n_substring_data(this, args) {
+    alloc node := words_of(this, "substringData")
+    alloc at := data_at(args, 0, node, "substringData")
+    return part_of(node.text, at, least(at + count_at(args, 1), size_of(node)))
+}
+proc n_insert_data(this, args) {
+    alloc node := words_of(this, "insertData")
+    replace_data(node, data_at(args, 0, node, "insertData"), 0, to_str(arg(args, 1)))
+    return U
+}
+proc n_append_data(this, args) {
+    alloc node := words_of(this, "appendData")
+    replace_data(node, size_of(node), 0, to_str(arg(args, 0)))
+    return U
+}
+proc n_delete_data(this, args) {
+    alloc node := words_of(this, "deleteData")
+    replace_data(node, data_at(args, 0, node, "deleteData"), count_at(args, 1), "")
+    return U
+}
+proc n_replace_data(this, args) {
+    alloc node := words_of(this, "replaceData")
+    replace_data(node, data_at(args, 0, node, "replaceData"), count_at(args, 1), to_str(arg(args, 2)))
+    return U
+}
+
+# --- the selection -----------------------------------------------------------------------------------------
+
+# [where it began, where the caret is], or none. In a field that is where the
+# field is, and it is the third.
+proc selected() {
+    alloc ask := D.host("chosen")
+    alloc s := ask == none ? none : ask()
+    if s == none or length(s) < 3 { return s }
+    alloc up := parent_of(s[2])
+    if up == false { return none }
+    alloc at := [up, D.index_in(up, s[2])]
+    return [at, at, s[2]]
+}
+proc is_field(s) { return length(s) == 3 and typing.has_selection(field_of(s[2])) }
+# The same as [first, last].
+proc in_order(s) { return order(s[0][0], s[0][1], s[1][0], s[1][1]) > 0 ? [s[1], s[0]] : [s[0], s[1]] }
+
+proc choose(a, b) {
+    CHOSEN := 0
+    # what is not in the document cannot be selected
+    if D.is_connected(a[0]) and D.is_connected(b[0]) {
+        D.host("choose")(a, b)
+        D.later(D.document(), "selectionchange")
+    }
+    return U
+}
+proc drop() {
+    CHOSEN := 0
+    if selected() == none { return U }
+    D.host("choose")(none, none)
+    D.later(D.document(), "selectionchange")
+    return U
+}
+
+proc n_get_selection(this, args) { return SELECTION }
+
+proc g_anchor_node(h, x) {
+    alloc s := selected()
+    return s == none ? 0 : D.wrap(s[0][0])
+}
+proc g_anchor_offset(h, x) {
+    alloc s := selected()
+    return s == none ? 0.0 : s[0][1] * 1.0
+}
+proc g_focus_node(h, x) {
+    alloc s := selected()
+    return s == none ? 0 : D.wrap(s[1][0])
+}
+proc g_focus_offset(h, x) {
+    alloc s := selected()
+    return s == none ? 0.0 : s[1][1] * 1.0
+}
+proc is_caret(s) { return same(s[0][0], s[1][0]) and s[0][1] == s[1][1] }
+proc g_is_collapsed(h, x) {
+    alloc s := selected()
+    return s == none or is_caret(s)
+}
+proc g_range_count(h, x) { return selected() == none ? 0.0 : 1.0 }
+proc g_type(h, x) {
+    alloc s := selected()
+    return s == none ? "None" : (is_caret(s) and not is_field(s) ? "Caret" : "Range")
+}
+proc g_direction(h, x) {
+    alloc s := selected()
+    if s != none and is_field(s) { return direction_of(s[2]) }
+    if s == none or is_caret(s) { return "none" }
+    return order(s[0][0], s[0][1], s[1][0], s[1][1]) > 0 ? "backward" : "forward"
+}
+
+proc n_get_range_at(this, args) {
+    alloc s := selected()
+    alloc i := int(to_integer(arg(args, 0)))
+    if s == none or i != 0 { D.dom_error("IndexSizeError", f"Failed to execute 'getRangeAt' on 'Selection': {i} is not a valid index.") }
+    alloc [a, b] := in_order(s)
+    if CHOSEN != 0 {
+        alloc r := H[CHOSEN][3]
+        if same(r.a, a[0]) and r.ao == a[1] and same(r.b, b[0]) and r.bo == b[1] { return CHOSEN }
+    }
+    CHOSEN := new_range(a[0], a[1], b[0], b[1])
+    return CHOSEN
+}
+proc n_add_range(this, args) {
+    alloc r := range_of(arg(args, 0), "addRange")
+    # there can be only one
+    if selected() != none or not D.is_connected(r.a) { return U }
+    choose([r.a, r.ao], [r.b, r.bo])
+    CHOSEN := r.h
+    return U
+}
+proc n_remove_range(this, args) {
+    alloc r := range_of(arg(args, 0), "removeRange")
+    if CHOSEN != r.h { D.dom_error("NotFoundError", "Failed to execute 'removeRange' on 'Selection': The given Range isn't in this Selection.") }
+    return drop()
+}
+proc n_remove_all_ranges(this, args) { return drop() }
+proc n_collapse(this, args) {
+    if is_nullish(arg(args, 0)) { return n_remove_all_ranges(this, args) }
+    alloc p := place(args, "collapse", "Selection")
+    return choose(p, p)
+}
+proc need_one(what) {
+    alloc s := selected()
+    if s == none { D.dom_error("InvalidStateError", f"Failed to execute '{what}' on 'Selection': there is no selection.") }
+    return s
+}
+proc n_collapse_to_start(this, args) {
+    alloc p := in_order(need_one("collapseToStart"))[0]
+    return choose(p, p)
+}
+proc n_collapse_to_end(this, args) {
+    alloc p := in_order(need_one("collapseToEnd"))[1]
+    return choose(p, p)
+}
+proc n_extend(this, args) {
+    alloc s := need_one("extend")
+    return choose(s[0], place(args, "extend", "Selection"))
+}
+proc n_set_base_and_extent(this, args) {
+    if is_nullish(arg(args, 0)) or is_nullish(arg(args, 2)) { return n_remove_all_ranges(this, args) }
+    return choose(place(args, "setBaseAndExtent", "Selection"), place([arg(args, 2), arg(args, 3)], "setBaseAndExtent", "Selection"))
+}
+proc n_select_all_children(this, args) {
+    alloc node := D.node_of(arg(args, 0), "selectAllChildren")
+    return choose([node, 0], [node, is_words(node) ? 0 : length(node.kids)])
+}
+proc n_delete_from_document(this, args) {
+    alloc s := selected()
+    if s != none and not is_caret(s) {
+        alloc r := H[n_get_range_at(this, [0.0])][3]
+        contents(r, true)
+        choose([r.a, r.ao], [r.a, r.ao])
+        CHOSEN := r.h
+    }
+    return U
+}
+proc n_contains_node(this, args) {
+    alloc s := selected()
+    alloc node := D.node_of(arg(args, 0), "containsNode")
+    if s == none or not D.is_connected(node) { return false }
+    alloc [a, b] := in_order(s)
+    alloc up := parent_of(node)
+    if up == false { return false }
+    alloc i := D.index_in(up, node)
+    if order(up, i, a[0], a[1]) >= 0 and order(up, i + 1, b[0], b[1]) <= 0 { return true }
+    if order(up, i, b[0], b[1]) > 0 or order(up, i + 1, a[0], a[1]) < 0 { return false }
+    # only a part of it, or it touches one end
+    return to_bool(arg(args, 1)) or node.t == 3
+}
+# "move" or "extend", "forward" or "left" ..., by a "character", "word", ...
+proc n_modify(this, args) {
+    alloc s := selected()
+    alloc go := D.host("step")
+    if s == none or go == none { return U }
+    go(to_str(arg(args, 0)) == "extend", to_str(arg(args, 1)), to_str(arg(args, 2)))
+    CHOSEN := 0
+    return U
+}
+proc n_selection_to_string(this, args) { return D.host("chosen_text") == none ? "" : D.host("chosen_text")() }
+
+# --- fields -------------------------------------------------------------------------------------------------
+
+# May its text be selected? A field for a number or a date has none.
+alloc WITHOUT := {
+    email: 1, number: 1, checkbox: 1, radio: 1, range: 1, color: 1, file: 1, hidden: 1, image: 1, submit: 1, reset: 1, button: 1,
+    date: 1, time: 1, month: 1, week: 1, "datetime-local": 1
+}
+proc has_text(node) { return node.tag == "textarea" or node.tag == "input" and not has_key(WITHOUT, D.type_of_field(node)) }
+
+# The field with a value and a caret, see typed.omg.
+proc field_of(node) {
+    if not has_key(node, "value") { node.value := D.control_value(node) }
+    if not has_key(node, "caret") { typing.select(node, 0, 0) }
+    return node
+}
+proc no_selection(node, what) {
+    return D.dom_error("InvalidStateError", f"Failed to {what} on 'HTMLInputElement': The input element's type ('{D.type_of_field(node)}') does not support selection.")
+}
+proc direction_of(node) { return has_key(node, "anchor") and node.anchor > node.caret or has_key(node, "back") and node.back ? "backward" : "forward" }
+
+proc select_in(node, a, b, way) {
+    field_of(node)
+    alloc n := length(utf8.cps(node.value))
+    if b > n { b := n }
+    if a > b { a := b }
+    alloc was := [typing.span(node), direction_of(node)]
+    node.back := way == "backward"
+    if way == "backward" { typing.select(node, b, a) } else { typing.select(node, a, b) }
+    if D.host("enter") != none and D.host("enter")(node) or [typing.span(node), direction_of(node)] != was {
+        D.later(node, "selectionchange")
+        D.later(node, "select")
+    }
+    if D.host("drawn") != none { D.host("drawn")() }
+    return U
+}
+proc whole_number(v) {
+    alloc n := to_integer(v)
+    return n < 0 or n > 1.0e9 ? 1_000_000_000 : int(n)
+}
+
+proc g_selection_start(h, node) {
+    if node.tag != "input" and node.tag != "textarea" { return [0] }
+    return has_text(node) ? typing.span(field_of(node))[0] * 1.0 : 0
+}
+proc g_selection_end(h, node) {
+    if node.tag != "input" and node.tag != "textarea" { return [0] }
+    return has_text(node) ? typing.span(field_of(node))[1] * 1.0 : 0
+}
+proc g_selection_direction(h, node) {
+    if node.tag != "input" and node.tag != "textarea" { return [0] }
+    return has_text(node) ? direction_of(field_of(node)) : 0
+}
+proc s_selection_start(h, node, v) {
+    if node.tag != "input" and node.tag != "textarea" { return false }
+    if not has_text(node) { no_selection(node, "set the 'selectionStart' property") }
+    alloc a := whole_number(v)
+    alloc b := typing.span(field_of(node))[1]
+    select_in(node, a, a > b ? a : b, direction_of(node))
+    return true
+}
+proc s_selection_end(h, node, v) {
+    if node.tag != "input" and node.tag != "textarea" { return false }
+    if not has_text(node) { no_selection(node, "set the 'selectionEnd' property") }
+    select_in(node, typing.span(field_of(node))[0], whole_number(v), direction_of(node))
+    return true
+}
+proc s_selection_direction(h, node, v) {
+    if node.tag != "input" and node.tag != "textarea" { return false }
+    if not has_text(node) { no_selection(node, "set the 'selectionDirection' property") }
+    alloc [a, b] := typing.span(field_of(node))
+    select_in(node, a, b, to_str(v))
+    return true
+}
+proc n_set_selection_range(this, args) {
+    alloc node := D.node_of(this, "setSelectionRange")
+    if not has_text(node) { no_selection(node, "execute 'setSelectionRange'") }
+    return select_in(node, whole_number(arg(args, 0)), whole_number(arg(args, 1)), is_nullish(arg(args, 2)) ? "none" : to_str(arg(args, 2)))
+}
+proc n_select(this, args) {
+    alloc node := D.node_of(this, "select")
+    if not has_text(node) { return U }
+    D.focus(node)
+    return select_in(node, 0, 1_000_000_000, "none")
+}
+proc n_set_range_text(this, args) {
+    alloc node := D.node_of(this, "setRangeText")
+    if not has_text(node) { no_selection(node, "execute 'setRangeText'") }
+    alloc [s, e] := typing.span(field_of(node))
+    alloc new := utf8.cps(to_str(arg(args, 0)))
+    alloc [a, b] := length(args) > 1 ? [whole_number(arg(args, 1)), whole_number(arg(args, 2))] : [s, e]
+    alloc how := length(args) > 3 ? to_str(arg(args, 3)) : "preserve"
+    if a > b { D.dom_error("IndexSizeError", f"Failed to execute 'setRangeText' on 'HTMLInputElement': The provided start value ({a}) is larger than the provided end value ({b}).") }
+    alloc cps := utf8.cps(node.value)
+    alloc n := length(cps)
+    a := least(a, n)
+    b := least(b, n)
+    node.value := utf8.encode([*cps[0:a], *new, *cps[b:]])
+    D.touch()
+    alloc by := length(new) - (b - a)
+    if how == "select" { return select_in(node, a, a + length(new), "none") }
+    if how == "start" { return select_in(node, a, a, "none") }
+    if how == "end" { return select_in(node, a + length(new), a + length(new), "none") }
+    s := s > b ? s + by : (s > a ? a : s)
+    e := e > b ? e + by : (e > a ? a + length(new) : e)
+    return select_in(node, s, e, "none")
+}
+
+# A script gave a field another text: the caret is behind it.
+proc new_value(node, was) {
+    if was != node.value {
+        alloc before := has_key(node, "caret") ? typing.span(node) : none
+        typing.select(node, 1_000_000_000, 1_000_000_000)
+        node.back := false
+        if before != none and typing.span(node) != before { D.later(node, "selectionchange") }
+    }
+    return none
+}
+
+# --- the clipboard --------------------------------------------------------------------------------------------
+
+# What an event has that is about the clipboard: {text/plain: "..."}.
+proc clip_of(text) {
+    alloc h := new_obj(0, D.protos()["DataTransfer"])
+    define_hidden(h, "@@clip", text == none ? "" : text)
+    define_hidden(h, "@@said", false)
+    put(h, "types", new_array(text == none ? [] : ["text/plain"]))
+    put(h, "files", new_array([]))
+    put(h, "items", new_array([]))
+    put(h, "dropEffect", "none")
+    put(h, "effectAllowed", "uninitialized")
+    return h
+}
+proc is_plain(kind) { return kind == "text/plain" or kind == "text" or kind == "Text" }
+proc n_get_data(this, args) {
+    alloc v := get(this, "@@clip")
+    return is_plain(to_str(arg(args, 0))) and type_of(v) != 0 ? v : ""
+}
+proc n_set_data(this, args) {
+    if is_plain(to_str(arg(args, 0))) {
+        define_hidden(this, "@@clip", to_str(arg(args, 1)))
+        put(this, "types", new_array(["text/plain"]))
+    }
+    define_hidden(this, "@@said", true)
+    return U
+}
+proc n_clear_data(this, args) {
+    define_hidden(this, "@@clip", "")
+    put(this, "types", new_array([]))
+    return U
+}
+# What a script put there, or none when it did not.
+proc clip_text(h) { return get(h, "@@said") == true ? get(h, "@@clip") : none }
+
+proc refused(what) {
+    alloc p := promise.new_promise()
+    promise.reject_promise(p, D.dom_exception("NotAllowedError", f"Failed to execute '{what}' on 'Clipboard': " + (what == "readText" ? "Read" : "Write") + " permission denied."))
+    return p
+}
+proc n_write_text(this, args) {
+    alloc ok := D.host("copy") != none and D.host("copy")(to_str(arg(args, 0)))
+    return ok ? promise.to_promise(U) : refused("writeText")
+}
+# Nobody asks the user whether a page may know what is on the clipboard, so
+# it may not.
+proc n_read_text(this, args) { return refused("readText") }
+
+proc n_exec_command(this, args) {
+    alloc name := D.lower(to_str(arg(args, 0)))
+    alloc does := D.host("command")
+    return does != none and does(name, is_nullish(arg(args, 2)) ? "" : to_str(arg(args, 2)))
+}
+alloc COMMANDS := {copy: 1, cut: 1, selectall: 1, "delete": 1, inserttext: 1, unselect: 1}
+proc n_query_command_supported(this, args) { return has_key(COMMANDS, D.lower(to_str(arg(args, 0)))) }
+
+# The range of nothing at the place in the text that is under a point.
+proc n_caret_range_from_point(this, args) {
+    alloc at := D.host("caret_at")
+    alloc p := at == none ? none : at(X["to_num"](arg(args, 0)), X["to_num"](arg(args, 1)))
+    return p == none ? 0 : new_range(p[0], p[1], p[0], p[1])
+}
+proc n_caret_position_from_point(this, args) {
+    alloc at := D.host("caret_at")
+    alloc p := at == none ? none : at(X["to_num"](arg(args, 0)), X["to_num"](arg(args, 1)))
+    if p == none { return 0 }
+    alloc h := new_object()
+    put(h, "offsetNode", D.wrap(p[0]))
+    put(h, "offset", p[1] * 1.0)
+    return h
+}
+
+# --- what dom.omg has to know ------------------------------------------------------------------------------------
+
+# A new page. `tools` are the procs of dom.omg that this file calls.
+proc begin(tools) {
+    D := tools
+    LIVE := []
+    CHOSEN := 0
+    alloc rp := D.iface_with("Range", n_range_ctor, 0)
+    alloc methods := {
+        setStart: n_set_start, setEnd: n_set_end, setStartBefore: n_set_start_before, setStartAfter: n_set_start_after,
+        setEndBefore: n_set_end_before, setEndAfter: n_set_end_after, collapse: n_range_collapse, selectNode: n_select_node,
+        selectNodeContents: n_select_node_contents, cloneRange: n_clone_range, compareBoundaryPoints: n_compare_boundary_points,
+        comparePoint: n_compare_point, isPointInRange: n_is_point_in_range, intersectsNode: n_intersects_node,
+        cloneContents: n_clone_contents, extractContents: n_extract_contents, deleteContents: n_delete_contents,
+        insertNode: n_insert_node, surroundContents: n_surround_contents, toString: n_range_to_string,
+        getClientRects: n_range_rects, getBoundingClientRect: n_range_rect, detach: proc(this, args) { return U }
+    }
+    alloc takes := {setStart: 2, setEnd: 2, collapse: 0, cloneRange: 0, compareBoundaryPoints: 2, comparePoint: 2, isPointInRange: 2, cloneContents: 0, extractContents: 0, deleteContents: 0, toString: 0, getClientRects: 0, getBoundingClientRect: 0, detach: 0}
+    for name, fn in methods { def(rp, name, fn, has_key(takes, name) ? takes[name] : 1) }
+    for name, val in {START_TO_START: 0.0, START_TO_END: 1.0, END_TO_END: 2.0, END_TO_START: 3.0} {
+        define_hidden(rp, name, val)
+        define_hidden(get(rp, "constructor"), name, val)
+    }
+    D.iface_with("StaticRange", n_static_range, 1)
+    alloc sp := D.iface_with("Selection", none, 0)
+    methods := {
+        getRangeAt: n_get_range_at, addRange: n_add_range, removeRange: n_remove_range, removeAllRanges: n_remove_all_ranges,
+        empty: n_remove_all_ranges, collapse: n_collapse, setPosition: n_collapse, collapseToStart: n_collapse_to_start,
+        collapseToEnd: n_collapse_to_end, extend: n_extend, setBaseAndExtent: n_set_base_and_extent,
+        selectAllChildren: n_select_all_children, deleteFromDocument: n_delete_from_document, containsNode: n_contains_node,
+        modify: n_modify, toString: n_selection_to_string
+    }
+    for name, fn in methods { def(sp, name, fn, 0) }
+    SELECTION := new_obj(C_SELECTION, sp)
+    alloc dt := D.iface_with("DataTransfer", none, 0)
+    def(dt, "getData", n_get_data, 1)
+    def(dt, "setData", n_set_data, 2)
+    def(dt, "clearData", n_clear_data, 0)
+    return none
+}
+
+alloc RANGE_G := {
+    startContainer: proc(h, r) { return D.wrap(r.a) }, startOffset: proc(h, r) { return r.ao * 1.0 },
+    endContainer: proc(h, r) { return D.wrap(r.b) }, endOffset: proc(h, r) { return r.bo * 1.0 },
+    collapsed: proc(h, r) { return same(r.a, r.b) and r.ao == r.bo }, commonAncestorContainer: proc(h, r) { return D.wrap(common(r)) }
+}
+alloc SELECTION_G := {
+    anchorNode: g_anchor_node, anchorOffset: g_anchor_offset, focusNode: g_focus_node, focusOffset: g_focus_offset,
+    baseNode: g_anchor_node, baseOffset: g_anchor_offset, extentNode: g_focus_node, extentOffset: g_focus_offset,
+    isCollapsed: g_is_collapsed, rangeCount: g_range_count, type: g_type, direction: g_direction
+}
+alloc FIELD_G := {selectionStart: g_selection_start, selectionEnd: g_selection_end, selectionDirection: g_selection_direction}
+alloc FIELD_S := {selectionStart: s_selection_start, selectionEnd: s_selection_end, selectionDirection: s_selection_direction}
+alloc METHODS := {setSelectionRange: n_set_selection_range, setRangeText: n_set_range_text, select: n_select}
+alloc ON_TEXT := {appendData: n_append_data, insertData: n_insert_data, deleteData: n_delete_data, replaceData: n_replace_data, substringData: n_substring_data}

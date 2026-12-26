@@ -32,6 +32,9 @@
 #   check.omg alike A B W H MOST   which parts of W x H pixels of two pictures
 #                                  differ by more than MOST
 #   check.omg boxes FILE WIDTH     the boxes the layout makes of a page
+#   check.omg marked FILE WIDTH    is text drawn as it was where it is selected?
+#   check.omg ways FILE DIR        where every letter of the pages in FILE is, a
+#                                  page to a line, with the font in DIR
 #   check.omg image FILE [OUT]     size and checksum of a decoded picture
 #                                  (and its RGBA bytes into OUT)
 #   check.omg gunzip FILE          checksum of what a .gz file holds
@@ -65,6 +68,7 @@ import "../../tools/browser/rules.omg" as css_rules
 import "../../tools/browser/selectors.omg" as selectors
 import "../../tools/browser/layout.omg" as lay
 import "../../tools/browser/paint.omg" as paint
+import "../../tools/draw/canvas.omg" as canvas
 import "../../tools/draw/image.omg" as image
 import "../../tools/lib/inflate.omg" as inflate
 import "../../tools/browser/net.omg" as net
@@ -80,6 +84,7 @@ import "../../tools/browser/csp.omg" as csp
 import "std/json" as json
 import "std/bytes" as std_bytes
 import "../../tools/draw/font.omg" as font
+import "std/list" as lists
 
 alloc HEX := "0123456789abcdef"
 
@@ -711,6 +716,119 @@ proc urls(path) {
     return 0
 }
 
+# --- pages in which text runs from right to left ---------------------------------------
+#
+# See ways.js, which asks Chromium the same. Every letter of Blocky-Regular.ttf is
+# 10 pixels wide at this size, so that no two programs differ in how wide a
+# word is.
+
+alloc WAYS_STYLE := "<!DOCTYPE html><style>body{margin:0;font:20px/30px Blocky}td{font:20px/30px Blocky}</style><body "
+
+proc tenths(v) {
+    alloc t := floor(v / css.zoomed(1.0) * 10 + 0.5)
+    return t % 10 == 0 ? f"{t // 10}" : f"{t // 10}.{t % 10}"
+}
+
+# Notes where every letter is, by the number of its text and its place in
+# it, and where the pieces of every element with an id are.
+proc ways_walk(box, ax, ay, letters, pieces) {
+    if has_key(box, "lines") {
+        for line in box.lines {
+            for fr in line[3] {
+                if fr[0] == 1 {
+                    alloc back := length(fr) > 10 and fr[10] != none and fr[10].base == 1
+                    for i in fr[6]..fr[7] {
+                        alloc n := i - fr[6]
+                        letters[f"{fr[8].tid}/{i}"] := [ax + (back ? fr[1] + fr[3] - css.zoomed(10) * (n + 1) : fr[1] + css.zoomed(10) * n), ay + fr[2] - fr[4].asc]
+                    }
+                } elif fr[0] == 2 {
+                    ways_piece(pieces, fr[5].node, ax + fr[1], ay + fr[3], ax + fr[2], ay + fr[4])
+                }
+            }
+        }
+    }
+    for k in box.kids {
+        if k.kind == lay.K_INLINE {
+            ways_walk(k, ax, ay, letters, pieces)
+        } elif k.kind != lay.K_TEXT and k.kind != lay.K_BR {
+            alloc x := ax + k.x + (has_key(k, "rx") ? k.rx : 0)
+            alloc y := ay + k.y + (has_key(k, "ry") ? k.ry : 0)
+            ways_piece(pieces, k.node, x, y, x + k.w, y + k.h)
+            ways_walk(k, x, y, letters, pieces)
+        }
+    }
+}
+
+proc ways_piece(pieces, node, x0, y0, x1, y1) {
+    if node == false or has_key(node.attrs, "id") == false or x1 - x0 < 0.1 {
+        return
+    }
+    alloc id := node.attrs["id"]
+    if has_key(pieces, id) == false {
+        pieces[id] := []
+    }
+    append(pieces[id], [x0, y0, x1, y1])
+}
+
+# The letters in the order of the page.
+proc ways_letters(box, letters, out) {
+    for k in box.kids {
+        if k.kind == lay.K_TEXT {
+            if has_key(k, "cps") {
+                for i, cp in k.cps {
+                    if cp != 32 {
+                        alloc at := letters[f"{k.tid}/{i}"]
+                        append(out, f"{tenths(at[0])},{tenths(at[1])}")
+                    }
+                }
+            }
+        } elif k.kind != lay.K_BR {
+            ways_letters(k, letters, out)
+        }
+    }
+}
+
+# With `zoom` everything is laid out that much larger, and measured in pixels
+# that are larger too: the answers stay the same.
+proc ways(path, dir, zoom) {
+    css.set_zoom(zoom)
+    font.add_dir(dir)
+    alloc page := 0
+    for line in lines_of(path) {
+        if line == "" or u.starts_with(line, "#") {
+            continue
+        }
+        page += 1
+        alloc doc := html.parse(string_bytes(WAYS_STYLE + line + "</body>"))
+        css.reset()
+        css.add_sheet(string_bytes(html.text_of(html.find_all(doc, "style", [])[0])), 1, -1, false)
+        css.style_tree(doc, 800 * zoom, 600 * zoom)
+        alloc root := lay.build(doc)
+        lay.layout(root, 800 * zoom, 600 * zoom)
+        alloc letters := {}
+        alloc pieces := {}
+        ways_walk(root, 0, 0, letters, pieces)
+        alloc out := []
+        ways_letters(root, letters, out)
+        emit f"page {page}: {list_join(out, " ")}"
+        for id in lists.sort(dict_keys(pieces)) {
+            # from the top and from the left, those that touch as one
+            alloc all := lists.sort_by(pieces[id], proc(a, b) { return a[1] != b[1] ? a[1] - b[1] : a[0] - b[0] })
+            alloc one := []
+            for p in all {
+                alloc n := length(one) - 1
+                if n >= 0 and one[n][1] == p[1] and one[n][3] == p[3] and p[0] <= one[n][2] + 0.5 {
+                    one[n][2] := u.max(one[n][2], p[2])
+                } else {
+                    append(one, p)
+                }
+            }
+            emit f"  {id} " + list_join([f"{tenths(p[0])},{tenths(p[1])}-{tenths(p[2])},{tenths(p[3])}" for p in one], " ")
+        }
+    }
+    return 0
+}
+
 proc squeeze(s) {
     return u.join(u.words(s), " ")
 }
@@ -1261,9 +1379,42 @@ proc orders(node, out) {
     return out
 }
 
+# In colours of high contrast text that is selected is drawn once more, in the
+# colour for it. Its letters must stand where they stand without the mark.
+proc marked(root) {
+    alloc c := css.wishes.colors
+    proc colours() {
+        paint.render(root)
+        canvas.resize(floor(root.w), 300)
+        paint.draw(0, 0, floor(root.w), 300, 0, 0)
+        return [x & 0xFFFFFF for x in canvas.pixels()]
+    }
+    proc choose(box) {
+        for k in box.kids { if has_key(k, "cps") { k.sel := [0, length(k.cps)] } elif has_key(k, "kids") { choose(k) } }
+        return none
+    }
+    alloc plain := colours()
+    choose(root)
+    alloc chosen := colours()
+    alloc full := 0
+    alloc gone := 0
+    alloc elsewhere := 0
+    for i, was in plain {
+        if was == c.text & 0xFFFFFF {
+            full += 1
+            if chosen[i] != c.on_mark & 0xFFFFFF { gone += 1 }
+        } elif was == c.canvas & 0xFFFFFF and (chosen[i] & 0xFF) > 8 {
+            # (the mark has no blue in it)
+            elsewhere += 1
+        }
+    }
+    emit f"{full > 500 ? "letters" : "nothing"}, {gone} points of them gone, {elsewhere} where there were none"
+    return 0
+}
+
 proc main() {
     if length(args) < 3 and (length(args) < 2 or not (args[1] in ["fonts", "authorities"])) {
-        emit "usage: check.omg crypto|cert|authorities|url|dom|boxes|image|gunzip|sum|fetch ..."
+        emit "usage: check.omg crypto|cert|authorities|url|dom|boxes|marked|image|gunzip|sum|fetch ..."
         return 2
     }
     alloc what := args[1]
@@ -1387,6 +1538,9 @@ proc main() {
         }
         return 0
     }
+    if what == "ways" {
+        return ways(args[2], args[3], length(args) > 4 ? u.to_int(args[4], 1) : 1)
+    }
     alloc bytes := u.read_bytes(args[2])
     if bytes == false {
         emit "check: cannot read " + args[2]
@@ -1416,8 +1570,11 @@ proc main() {
     if what == "sheets" {
         return sheets(u.split(bytes_to_string(bytes), "\n"))
     }
-    if what == "boxes" {
+    if what == "boxes" or what == "marked" {
         alloc doc := html.parse(bytes)
+        if what == "marked" {
+            css.set_wishes(true, {canvas: 0xFF000000, text: 0xFFFFFFFF, link: 0xFF00FFFF, off: 0xFF808080, mark: 0xFFFFFF00, on_mark: 0xFF0000FF, accent: 0xFFFFFF00})
+        }
         css.reset()
         for st in html.find_all(doc, "style", []) {
             css.add_sheet(string_bytes(html.text_of(st)), 1, -1, false)
@@ -1426,7 +1583,7 @@ proc main() {
         css.style_tree(doc, w, 600)
         alloc root := lay.build(doc)
         lay.layout(root, w, 600)
-        return boxes(root, 0, 0, 0)
+        return what == "boxes" ? boxes(root, 0, 0, 0) : marked(root)
     }
     if what == "image" {
         alloc im := image.decode(bytes)
