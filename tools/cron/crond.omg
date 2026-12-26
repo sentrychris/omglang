@@ -1,0 +1,531 @@
+;;;omg
+
+# tools/cron/crond.omg
+#
+# The service that does things at set times, /bin/crond. Everybody can tell it
+# what to do for them, with the commands crontab, at and batch, and it does that
+# as the user who asked. README.md says how it all works.
+#
+#   crond
+#
+# To try it on Linux, without being root:
+#
+#   crond --root DIR --same-user [--clock FILE]
+#
+#   --root DIR     DIR/etc, DIR/var and DIR/run in place of the real ones
+#   --same-user    everything runs as the one who started this
+#   --clock FILE   it is as late as this file says, in milliseconds since 1970,
+#                  and in its second line how much the machine has to do
+#
+# A request is one line of JSON to the socket /run/cron/socket, the answer is
+# another one. The system says who is there. (`user` is for root only.)
+#
+#   {"do": "table"}                      the crontab: `text`, none without one, and the `zone` of its times
+#   {"do": "save", "text": "..."}        a new one; {"do": "remove"} takes it away
+#   {"do": "add", "time": MS, "queue": "a", "commands": "...", "env": {}, "dir": "/", "umask": 18}
+#                                        a job for `at`, the answer has its `number`
+#   {"do": "jobs"}                       those that wait or run
+#   {"do": "job", "number": 17}          all of one; {"do": "drop", ...} takes it away
+
+import "std/json" as json
+import "std/str" as str
+import "../desktop/settings.omg" as settings
+import "../lib/clock.omg" as clock
+import "../lib/theirs.omg" as theirs
+import "../lib/users.omg" as users
+import "../unix/lib/proc.omg" as processes
+import "../unix/lib/run.omg" as programs
+import "runs.omg" as runs
+import "store.omg" as store
+import "table.omg" as table
+
+alloc LATE := 3 * 3600000             # ms that a task with a time of its own may come late
+alloc ROUND := 60000                  # and one that comes round all the time
+alloc QUIET := 120000                 # after the start, before what was missed is made up for
+alloc CLIENTS := 32
+alloc REQUEST := 1048576
+alloc SLOW := 10000                   # ms for a request to be there as a whole
+alloc JOBS := 1000                    # of one user
+alloc COMMANDS := 100000              # letters of one job: a system takes no more as one argument
+alloc BUSY := 0.8                     # tasks at a time for each processor: then `batch` waits
+
+alloc st := {
+    root: "", same: false, clock: "", busy: 0.0,
+    listener: none, clients: [],
+    zones: {},                        # NAME: {version, zone, reader}, what their settings say
+    tables: {},                       # NAME or /etc/...: {version, zone, tasks: [...], person}
+    jobs: [], batch: 0,               # those of `at`, and when the last one of `batch` began
+    since: 0, seen: 0, looked: 0,     # when we began, the time at the last look, and of the files
+    clean: {}                         # our own environment, taken away
+}
+
+proc say(text) {
+    emit text
+    return none
+}
+
+proc now() {
+    if st.clock == "" { return time_ms() }
+    alloc lines := str.split(read_file(st.clock), "\n")
+    st.busy := float(lines[1])
+    return int(lines[0])
+}
+
+# --- who ------------------------------------------------------------------------------
+
+# The zone that a user has chosen in the settings, "" for that of the machine,
+# or none as long as nobody knows: their file is read by a process of theirs.
+proc zone_of(p) {
+    alloc path := st.root + p.home + "/.config/omg/desktop.toml"
+    alloc about := none
+    try { about := file_info(path, false) } except e { }
+    if about == none or about.kind != "file" {
+        if has_key(st.zones, p.name) and st.zones[p.name].reader != none { st.zones[p.name].reader.end("") }
+        dict_delete(st.zones, p.name)
+        return ""
+    }
+    alloc version := [about.mtime, about.inode, about.size]
+    alloc known := has_key(st.zones, p.name) ? st.zones[p.name] : {zone: none, version: none, reader: none}
+    if known.version != version and known.reader == none {
+        known.reader := theirs.Reader(st.same ? none : p, path, 65536)
+        known.version := version
+    }
+    st.zones[p.name] := known
+    return known.zone
+}
+
+# Look after those that are being read.
+proc hear_zones() {
+    alloc new := false
+    for _name, known in st.zones {
+        if known.reader == none { continue }
+        known.reader.look()
+        if known.reader.text == none { continue }
+        known.zone := settings.said_in(known.reader.text).zone
+        known.reader := none
+        new := true
+    }
+    return new ? look_at_tables(now()) : none
+}
+
+proc environment(p, zone, more) {
+    alloc home := st.root + p.home
+    return {
+        **st.clean, HOME: home, USER: p.name, LOGNAME: p.name, SHELL: "/bin/sh",
+        PATH: f"/bin:/usr/bin:/opt/bin:{home}/.local/bin", TZ: zone == "" ? none : zone, **more
+    }
+}
+
+# --- tables ---------------------------------------------------------------------------
+
+# Files of the system, in which each line names who does it. Only what nobody
+# but root can write counts.
+proc system_tables() {
+    alloc out := []
+    for path in ["/etc/crontab"] + [f"/etc/cron.d/{n}" for n in is_dir(st.root + "/etc/cron.d") ? read_dir(st.root + "/etc/cron.d") : []] {
+        alloc about := file_info(st.root + path, true)
+        if about == none or about.kind != "file" { continue }
+        if not st.same and (about.uid != 0 or (about.mode & 0o22) != 0) { continue }
+        append(out, [path, [about.mtime, about.inode, about.size]])
+    }
+    return out
+}
+
+# Read what is new, and leave out what has gone.
+proc look_at_tables(t) {
+    alloc db := users.read(st.root)
+    alloc there := {}
+    for [path, version] in system_tables() {
+        there[path] := true
+        if not has_key(st.tables, path) or st.tables[path].version != version {
+            alloc b := store.bytes_of(st.root + path)
+            if b != none { take_table(path, version, none, "", bytes_to_string(b), t) }
+        }
+    }
+    for name in store.names() {
+        alloc p := users.person(db, name)
+        if p == none { continue }
+        alloc version := store.version(p)
+        if version == none { continue }
+        there[name] := true
+        alloc zone := zone_of(p)
+        if zone == none { continue }                      # in a moment
+        if has_key(st.tables, name) and st.tables[name].version == version and st.tables[name].zone == zone { continue }
+        alloc text := store.table(name)
+        if text != none { take_table(name, version, p, zone, text, t) }
+    }
+    for name in dict_keys(st.tables) { if not has_key(there, name) { dict_delete(st.tables, name) } }
+    return none
+}
+
+# Lines that were there before go on as they were.
+proc take_table(name, version, person, zone, text, t) {
+    alloc read := table.read(text, person == none)
+    for w in read.wrong { say(f"{name}, line {w.line}: {w.why}") }
+    alloc before := {}
+    if has_key(st.tables, name) { for task in st.tables[name].tasks { before[task.text] := task.last } }
+    alloc done := person == none ? {} : store.done(name)
+    for task in read.tasks {
+        task.last := has_key(before, task.text) ? before[task.text] : t
+        if task.kind == "every" and has_key(done, task.text) and not has_key(before, task.text) { task.last := done[task.text] }
+        # none of them can have been done later than now
+        if task.last > t { task.last := t }
+    }
+    st.tables[name] := {version: version, zone: zone, tasks: read.tasks, person: person}
+    plan(st.tables[name])
+    return remember(name)
+}
+
+# When everything in a table comes next.
+proc plan(one) {
+    clock.use(one.zone)
+    for task in one.tasks { task.at := table.next(task, task.last) }
+    clock.use("")
+    return none
+}
+
+# When @daily and the like were done last, for the next time that the
+# computer is switched on.
+proc remember(name) {
+    if st.tables[name].person == none { return none }
+    alloc all := {}
+    for task in st.tables[name].tasks { if task.kind == "every" { all[task.text] := task.last } }
+    if all != store.done(name) { store.save_done(name, all) }
+    return none
+}
+
+proc begin(name, task) {
+    alloc one := st.tables[name]
+    alloc p := one.person
+    if p != none and store.version(p) == none { return none }       # just now they have gone
+    if p == none {
+        p := users.person(users.read(st.root), task.user)
+        if p == none { return say(f"{name}, line {task.line}: there is nobody called {task.user}") }
+    }
+    alloc env := environment(p, one.zone, task.env)
+    return runs.begin(p, {command: [env.SHELL, "-c", "--", task.command], input: task.input, env: env, title: task.command})
+}
+
+# Do what is due. The clock can have been changed, and the computer can have
+# slept: a task with a time of its own is still done when it is not later than
+# LATE, one that comes round only when it would begin just now, and @daily and
+# the like always, and once.
+proc do_tables(t) {
+    alloc back := st.seen - t
+    for name in dict_keys(st.tables) {
+        alloc one := st.tables[name]
+        alloc did := false
+        clock.use(one.zone)
+        for task in one.tasks {
+            if back > ROUND and (back > LATE or not table.fixed(task)) and task.last > t {
+                task.last := t
+                task.at := table.next(task, t)
+            }
+            if task.at == none or task.at > t { continue }
+            if task.kind == "every" and task.at < st.since and t - st.since < QUIET and t >= st.since { continue }
+            alloc go := task.kind == "every" or t - task.at < (table.fixed(task) ? LATE : ROUND)
+            if not go and not table.fixed(task) {
+                alloc again := table.next(task, t - ROUND)
+                go := again != none and again <= t
+            }
+            task.last := t
+            task.at := table.next(task, t)
+            if task.kind == "every" { did := true }
+            if go {
+                begin(name, task)
+                clock.use(one.zone)
+            }
+        }
+        clock.use("")
+        if did { remember(name) }
+    }
+    return none
+}
+
+# --- jobs -----------------------------------------------------------------------------
+
+proc is_batch(queue) { return queue == "b" or (queue >= "A" and queue <= "Z") }
+
+# Is there so little to do that one of `batch` can begin?
+proc idle() {
+    if st.clock != "" { return st.busy < BUSY }
+    try {
+        alloc load := float(processes.words(processes.text_of("/proc/loadavg"))[0])
+        alloc many := 0
+        for line in str.split(processes.text_of("/proc/cpuinfo"), "\n") { if str.starts_with(line, "processor") { many += 1 } }
+        return load < BUSY * (many < 1 ? 1 : many)
+    } except e {
+        return true
+    }
+}
+
+# The first of its commands, for the log.
+proc title(commands) {
+    for line in str.split(commands, "\n") { if str.trim(line) != "" { return str.trim(line) } }
+    return "nothing"
+}
+
+proc do_jobs(t) {
+    alloc batch := false
+    alloc left := []
+    for job in st.jobs {
+        # 32 at a time, the others wait
+        alloc begin_it := job.time <= t and runs.count(job.name) < runs.MOST
+        if begin_it and is_batch(job.queue) {
+            begin_it := not batch and (t - st.batch >= ROUND or t < st.batch) and idle()
+            if begin_it {
+                batch := true
+                st.batch := t
+            }
+        }
+        if not begin_it {
+            append(left, job)
+            continue
+        }
+        alloc all := store.job(job.number)
+        store.remove_job(job.number)
+        alloc p := users.person(users.read(st.root), job.name)
+        # somebody else may have the name by now
+        if all == none or p == none or p.uid != job.uid { continue }
+        runs.begin(p, {
+            command: ["/bin/sh", "-c", "--", all.commands], input: none, env: environment(p, "", all.env), dir: all.dir,
+            umask: all.umask, number: job.number, title: f"job {job.number}, {title(all.commands)}"
+        })
+    }
+    st.jobs := left
+    return none
+}
+
+# --- requests -------------------------------------------------------------------------
+
+proc no(why) { return {ok: false, why: why} }
+
+proc text_in(r, key) {
+    if not has_key(r, key) or type_of(r[key]) != 4 { raise(f"{key} is missing") }
+    return r[key]
+}
+
+proc number_in(r, key) {
+    if not has_key(r, key) or type_of(r[key]) != 2 { raise(f"{key} is missing") }
+    return r[key]
+}
+
+proc answer(c, r) {
+    if type_of(r) != 6 { return no("this is no request") }
+    alloc what := text_in(r, "do")
+    alloc db := users.read(st.root)
+    alloc who := tcp_peer_user(c.h)
+    alloc p := who == none ? none : users.with_uid(db, who.uid)
+    if p == none { return no("it is not known who you are") }
+    alloc root := who.uid == 0 or st.same
+    if has_key(r, "user") and r.user != p.name {
+        if not root { return no("only root can do that for somebody else") }
+        p := users.person(db, text_in(r, "user"))
+        if p == none { return no(f"there is nobody called {r.user}") }
+        root := false
+    }
+    if what == "table" { return {ok: true, text: table_of(p), zone: zone_of(p) ?? ""} }
+    if what == "save" {
+        alloc text := text_in(r, "text")
+        alloc wrong := table.read(text, false).wrong
+        if length(wrong) > 0 { return no(f"line {wrong[0].line}: {wrong[0].why}") }
+        store.save_table(p, text)
+        say(f"{p.name} has a new table")
+        look_at_tables(now())
+        return {ok: true}
+    }
+    if what == "remove" {
+        if table_of(p) == none { return no("there is no table") }
+        store.remove_table(p.name)
+        say(f"{p.name} has no table any more")
+        look_at_tables(now())
+        return {ok: true}
+    }
+    if what == "add" { return add(p, text_in(r, "queue"), number_in(r, "time"), r) }
+    if what == "jobs" {
+        alloc all := [{number: j.number, name: j.name, time: j.time, queue: j.queue, runs: false} for j in st.jobs if root or j.uid == p.uid]
+        for run in runs.st.runs {
+            if run.number > 0 and (root or run.name == p.name) {
+                all := [{number: run.number, name: run.name, time: run.at, queue: "=", runs: true}] + all
+            }
+        }
+        return {ok: true, jobs: all}
+    }
+    if what == "job" or what == "drop" {
+        alloc number := number_in(r, "number")
+        for j in st.jobs {
+            if j.number != number or not (root or j.uid == p.uid) { continue }
+            if what == "job" { return {ok: true, job: store.job(number)} }
+            store.remove_job(number)
+            st.jobs := [k for k in st.jobs if k.number != number]
+            return {ok: true}
+        }
+        return no(f"there is no job {number}")
+    }
+    return no(f"nobody knows how to do {what}")
+}
+
+proc table_of(p) { return store.version(p) == none ? none : store.table(p.name) }
+
+proc add(p, queue, time, r) {
+    if length(queue) != 1 or not (queue >= "a" and queue <= "z" or queue >= "A" and queue <= "Z") { return no("a queue is a letter") }
+    if length([1 for j in st.jobs if j.uid == p.uid]) >= JOBS { return no(f"{JOBS} jobs are waiting already") }
+    alloc job := {
+        uid: p.uid, name: p.name, time: time, queue: queue, commands: text_in(r, "commands"), env: {},
+        dir: text_in(r, "dir"), umask: number_in(r, "umask") & 0o777
+    }
+    if length(job.commands) > COMMANDS { return no("these commands are too long: put them into a file, and run that") }
+    if not has_key(r, "env") or type_of(r.env) != 6 { return no("env is missing") }
+    for name, value in r.env { job.env[name] := text_in(r.env, name) }
+    alloc number := store.add_job(job)
+    st.jobs := store.in_order(st.jobs + [{number: number, uid: p.uid, name: p.name, time: time, queue: queue}])
+    return {ok: true, number: number}
+}
+
+proc let_in() {
+    try {
+        alloc h := tcp_accept(st.listener)
+        if h == false { return none }
+        if length(st.clients) >= CLIENTS { return tcp_close(h) }
+        tcp_nonblocking(h, true)
+        append(st.clients, {h: h, text: to_bytes([]), out: to_bytes([]), open: true, since: time_ms(), asked: false})
+    } except e { }
+    return none
+}
+
+# One request, one answer, and then the connection ends.
+proc hear(c) {
+    alloc more := tcp_read(c.h, 65536)
+    if type_of(more) == 1 { return none }
+    if length(more) == 0 {
+        c.open := false
+        return none
+    }
+    if c.asked { return none }
+    c.text += more
+    if more[length(more) - 1] != 10 {
+        if length(c.text) > REQUEST { c.open := false }
+        return none
+    }
+    c.asked := true
+    alloc reply := none
+    try {
+        reply := answer(c, json.parse(bytes_to_string(c.text)))
+    } except e {
+        reply := no(str.replace(f"{e}", "RuntimeError: ", "", 1))
+    }
+    c.out := string_bytes(json.stringify(reply) + "\n")
+    return none
+}
+
+proc serve(ms) {
+    alloc [out, into] := runs.handles()
+    out += [k.reader.out for k in [st.zones[n] for n in dict_keys(st.zones)] if k.reader != none and k.reader.text == none]
+    alloc writes := [c.h for c in st.clients if length(c.out) > 0]
+    alloc [ready, _] := tcp_poll([st.listener] + [c2.h for c2 in st.clients] + out, writes + into, ms)
+    for h in ready { if h == st.listener { let_in() } }
+    for c in st.clients {
+        try {
+            for h2 in ready { if h2 == c.h { hear(c) } }
+            if length(c.out) > 0 {
+                c.out := c.out[tcp_write(c.h, c.out):]
+                if length(c.out) == 0 { c.open := false }
+            }
+        } except e { c.open := false }
+        if time_ms() - c.since > SLOW or time_ms() < c.since { c.open := false }
+        if not c.open { tcp_close(c.h) }
+    }
+    st.clients := [c3 for c3 in st.clients if c3.open]
+    return none
+}
+
+# --- the loop -------------------------------------------------------------------------
+
+# How long nothing has to be done: until the next task, and never longer than
+# a minute, because somebody may set the clock or change a file.
+proc patience(t) {
+    alloc until := t + ROUND
+    for name, one in st.tables {
+        for task in one.tasks { if task.at != none and task.at < until { until := task.at } }
+    }
+    for job in st.jobs { if not is_batch(job.queue) and job.time < until { until := job.time } }
+    if st.clock != "" { return 20 }
+    alloc ms := until - t
+    if ms < 0 { ms := 1000 }                  # it waits for something else
+    if length(runs.st.runs) > 0 and ms > 1000 { ms := 1000 }
+    for r in runs.st.runs { if r.out == none and ms > 20 { ms := 20 } }
+    if length(st.clients) > 0 and ms > 1000 { ms := 1000 }
+    for _name, known in st.zones {
+        if known.reader != none and ms > known.reader.left() { ms := known.reader.left() }
+    }
+    return ms
+}
+
+proc options() {
+    alloc i := 1
+    loop i < length(args) {
+        alloc a := args[i]
+        if a == "--same-user" {
+            st.same := true
+        } elif (a == "--root" or a == "--clock") and i + 1 < length(args) {
+            i += 1
+            if a == "--root" { st.root := args[i] } else { st.clock := args[i] }
+        } else {
+            emit "usage: crond [--root DIR] [--same-user] [--clock FILE]"
+            exit(2)
+        }
+        i += 1
+    }
+    return none
+}
+
+proc main() {
+    options()
+    for [name, _value] in programs.environment() { st.clean[name] := none }
+    store.setup(st.root, st.same)
+    make_dir(st.root + "/run/cron")
+    chmod(st.root + "/run/cron", 0o755)
+    runs.setup(st.root, st.same, now)
+    alloc path := st.root + "/run/cron/socket"
+    try { file_remove(path) } except e { }
+    st.listener := tcp_listen("unix:" + path, 0)
+    chmod(path, 0o666)
+    tcp_nonblocking(st.listener, true)
+    interrupted()
+    # what comes from this process goes on when its user logs out: login.omg
+    alloc h := file_open(st.root + "/run/cron/pid", "w")
+    file_write(h, f"{getpid()}\n")
+    file_close(h)
+
+    st.since := now()
+    st.seen := st.since
+    st.jobs := store.jobs()
+    look_at_tables(st.since)
+    # /run is empty when the machine has just been started
+    alloc started := st.root + "/run/cron/started"
+    if not file_exists(started) {
+        file_close(file_open(started, "w"))
+        for name, one in st.tables {
+            for task in one.tasks { if task.kind == "start" { begin(name, task) } }
+        }
+    }
+    say("ready")
+    loop interrupted() == 0 {
+        alloc t := now()
+        if abs(t - st.looked) >= ROUND {
+            st.looked := t
+            look_at_tables(t)
+        }
+        do_tables(t)
+        do_jobs(t)
+        st.seen := t
+        serve(patience(now()))
+        hear_zones()
+        runs.turn()
+    }
+    runs.stop()
+    try { file_remove(path) } except e { }
+    return none
+}
+
+main()

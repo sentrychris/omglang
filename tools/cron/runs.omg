@@ -1,0 +1,187 @@
+;;;omg
+
+# tools/cron/runs.omg
+#
+# Tasks that are being done. Each is a process group of its own, as the user
+# it belongs to, without a terminal. What it writes is kept, and once it has
+# ended it goes into the user's own log, with how it ended and how long it
+# took: /var/log/cron/ada.log, which nobody else can read.
+
+import "std/str" as str
+import "../lib/clock.omg" as clock
+import "../lib/users.omg" as users
+
+alloc KEEP := 65536                   # bytes of what one task writes
+alloc FULL := 262144                  # a longer log becomes ada.log.1
+alloc MOST := 32                      # tasks of one user at the same time
+alloc PATIENCE := 3000                # ms, for a task that is told to end
+
+alloc st := {root: "", same: false, now: none, runs: []}
+
+# `now` is a proc for the time that goes into the log.
+proc setup(root, same, now) {
+    st.root := root
+    st.same := same
+    st.now := now
+    for dir in ["/var/log", "/var/log/cron"] { make_dir(root + dir) }
+    return none
+}
+
+proc count(name) { return length([r for r in st.runs if r.name == name]) }
+
+# --- the log --------------------------------------------------------------------------
+
+proc moment() {
+    alloc now := st.now
+    return now()
+}
+
+proc stamp() {
+    alloc t := clock.local(moment())
+    return f"{t.year}-{clock.two(t.month)}-{clock.two(t.day)} {clock.two(t.hour)}:{clock.two(t.minute)}:{clock.two(t.second)}"
+}
+
+# A line about a task of `p`, and below it what the task wrote.
+proc tell(p, text, wrote) {
+    alloc path := f"{st.root}/var/log/cron/{p.name}.log"
+    try {
+        if file_exists(path) and file_size(path) > FULL { file_rename(path, path + ".1") }
+        alloc h := file_open(path, "ab", 0o600)
+        try {
+            alloc b := string_bytes(stamp() + " " + text + "\n")
+            alloc from := 0
+            for i in 0..length(wrote) {
+                if wrote[i] == 10 {
+                    b += string_bytes("    ") + wrote[from:i + 1]
+                    from := i + 1
+                }
+            }
+            if from < length(wrote) { b += string_bytes("    ") + wrote[from:] + string_bytes("\n") }
+            file_write(h, b)
+        } finally { file_close(h) }
+        if not st.same { file_set_owner(path, p.uid, p.gid) }
+    } except e {
+        emit f"{path}: {e}"
+    }
+    return none
+}
+
+# --- running --------------------------------------------------------------------------
+
+# Begin. `how` is {command: [...], input: text or none, env: {...}, title},
+# and a job of `at` has also {number, dir, umask}.
+proc begin(p, how) {
+    if count(p.name) >= MOST {
+        return tell(p, f"not done, because {MOST} others are running: {how.title}", to_bytes([]))
+    }
+    alloc job := has_key(how, "number")
+    alloc home := st.root + p.home
+    alloc options := {
+        dir: job ? how.dir : (is_dir(home) ? home : "/"), env: how.env, group: true,
+        stdin: how.input == none ? "null" : "pipe", stdout: "pipe", stderr: "stdout"
+    }
+    if not st.same {
+        options.user := {uid: p.uid, gid: p.gid, groups: [g for g in users.groups_of(users.read(st.root), p) if g != p.gid]}
+    }
+    alloc r := {
+        name: p.name, person: p, title: how.title, at: moment(), since: time_ms(), number: job ? how.number : 0,
+        wrote: to_bytes([]), more: 0, input: how.input == none ? to_bytes([]) : string_bytes(how.input), ended: none
+    }
+    alloc mask := umask(job ? how.umask : 0o022)
+    try {
+        alloc made := process_start(how.command, options)
+        r.process := made.process
+        r.pid := made.pid
+        r.out := made.stdout
+        r.into := made.stdin
+    } except e {
+        alloc why := str.replace(f"{e}", "ValueError: process_start: ", "", 1)
+        return tell(p, f"cannot be started, {why}: {how.title}", to_bytes([]))
+    } finally {
+        umask(mask)
+    }
+    tcp_nonblocking(r.out, true)
+    if r.into != none { tcp_nonblocking(r.into, true) }
+    append(st.runs, r)
+    give(r)
+    return none
+}
+
+# Hand over what the task is to read.
+proc give(r) {
+    if r.into == none { return none }
+    try {
+        if length(r.input) > 0 { r.input := r.input[tcp_write(r.into, r.input):] }
+    } except e {
+        r.input := to_bytes([])            # it does not want to know
+    }
+    if length(r.input) == 0 {
+        tcp_close(r.into)
+        r.into := none
+    }
+    return none
+}
+
+# Take what the task has written.
+proc take(r) {
+    loop r.out != none {
+        alloc b := tcp_read(r.out, 16384)
+        if type_of(b) == 1 { return none }
+        if length(b) == 0 {
+            tcp_close(r.out)
+            r.out := none
+            return none
+        }
+        alloc room := KEEP - length(r.wrote)
+        if room > 0 { r.wrote += length(b) > room ? b[:room] : b }
+        if length(b) > room { r.more += length(b) - (room > 0 ? room : 0) }
+    }
+    return none
+}
+
+# The handles to wait for: [to read, to write].
+proc handles() {
+    return [[r.out for r in st.runs if r.out != none], [r.into for r in st.runs if r.into != none]]
+}
+
+proc took(ms) {
+    if ms < 60000 { return f"{ms // 1000}.{ms // 100 % 10} s" }
+    alloc minutes := ms // 60000
+    return minutes < 60 ? f"{minutes} min" : f"{minutes // 60} h {minutes % 60} min"
+}
+
+# Look after all of them. Returns those that have ended.
+proc turn() {
+    alloc gone := []
+    for r in st.runs {
+        give(r)
+        take(r)
+        if r.ended == none { r.ended := process_wait(r.process, 0) }
+        if r.ended == none { continue }
+        # something that it leaves running may still have the pipe
+        take(r)
+        if r.out != none { tcp_close(r.out) }
+        if r.into != none { tcp_close(r.into) }
+        r.out := none
+        r.into := none
+        if r.more > 0 { r.wrote += string_bytes(f"{r.wrote[length(r.wrote) - 1] == 10 ? "" : "\n"}({r.more} bytes more)\n") }
+        alloc how := r.ended == 0 ? "done" : f"ended with {r.ended}"
+        tell(r.person, f"{how} after {took(time_ms() - r.since)}: {r.title}", r.wrote)
+        append(gone, r)
+    }
+    if length(gone) > 0 { st.runs := [r for r in st.runs if r.ended == none] }
+    return gone
+}
+
+# End all of them, because the machine is being switched off.
+proc stop() {
+    for force in [false, true] {
+        for r in st.runs { try { process_kill(-r.pid, force) } except e { } }
+        alloc until := time_ms() + (force ? 500 : PATIENCE)
+        loop length(st.runs) > 0 and time_ms() < until {
+            turn()
+            sleep_ms(20)
+        }
+    }
+    return none
+}

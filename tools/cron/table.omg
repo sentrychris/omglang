@@ -1,0 +1,359 @@
+;;;omg
+
+# tools/cron/table.omg
+#
+# A crontab: what somebody wants to be done at which times.
+#
+#     # minute hour day month weekday  command
+#     30 7 * * mon-fri  play ~/wake-up.mp3
+#     */10 * * * *      check-mail
+#     @daily            backup
+#     PATH = /bin:/usr/bin:/home/ada/bin
+#
+#     alloc t := table.read(text, false)
+#     t.wrong                  # [{line, why}, ...], empty when all is well
+#     t.tasks                  # [{line, text, kind, command, input, env, ...}, ...]
+#     table.next(task, ms)     # when it begins next, or none
+#
+# The five fields are as in POSIX, with the additions of Paul Vixie's cron
+# that everybody uses: names, steps (*/10, 8-18/2), @daily and the like, and
+# lines that set a variable for the tasks below them. When both days are
+# given, the day of the month and that of the week, one of them is enough.
+
+import "../lib/clock.omg" as clock
+import "../unix/lib/when.omg" as when
+
+alloc MONTHS := ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+alloc DAYS := ["sun", "mon", "tue", "wed", "thu", "fri", "sat"]
+alloc FIELDS := [
+    {name: "minute", least: 0, most: 59, names: []},
+    {name: "hour", least: 0, most: 23, names: []},
+    {name: "day", least: 1, most: 31, names: []},
+    {name: "month", least: 1, most: 12, names: MONTHS},
+    {name: "weekday", least: 0, most: 7, names: DAYS}
+]
+
+# Words for the five fields. Such a task that was missed, because the computer
+# was off, is made up for (jobs.omg); one with fields is not.
+alloc WORDS := {
+    "@yearly": "0 0 1 1 *", "@annually": "0 0 1 1 *", "@monthly": "0 0 1 * *", "@weekly": "0 0 * * 0",
+    "@daily": "0 0 * * *", "@midnight": "0 0 * * *", "@hourly": "0 * * * *"
+}
+
+alloc LINES := 2000                  # and longer tables are none
+alloc YEARS := 40                     # so far next() looks: a 29th of February on a Sunday can take so long
+
+proc blank(c) { return c == " " or c == "\t" }
+
+proc skip(s, i) {
+    loop i < length(s) and blank(s[i]) { i += 1 }
+    return i
+}
+
+proc word_end(s, i) {
+    loop i < length(s) and not blank(s[i]) { i += 1 }
+    return i
+}
+
+proc split(s, sign) {
+    alloc out := []
+    alloc from := 0
+    loop true {
+        alloc at := str_find(s, sign, from)
+        if at < 0 { break }
+        append(out, s[from:at])
+        from := at + 1
+    }
+    append(out, s[from:])
+    return out
+}
+
+proc small(s) {
+    alloc b := string_bytes(s)
+    for i, c in b { if c >= 65 and c <= 90 { b[i] := c + 32 } }
+    return bytes_to_string(b)
+}
+
+# --- fields ---------------------------------------------------------------------------
+
+proc number(f, s) {
+    alloc at := -1
+    for i, n in f.names { if n == small(s) { at := i } }
+    if at >= 0 { return at + f.least }
+    if s == "" or length(s) > 4 { raise(f"\"{s}\" is no {f.name}") }
+    for c in s { if c < "0" or c > "9" { raise(f"\"{s}\" is no {f.name}") } }
+    alloc n := int(s)
+    if n < f.least or n > f.most { raise(f"{n} is no {f.name}: they go from {f.least} to {f.most}") }
+    return n
+}
+
+# One field: {set, star}. The set has a bit for each number that is in it.
+# `star` is whether it begins with one, which counts for the rule about days.
+proc field(f, s) {
+    alloc set := 0
+    for part in split(s, ",") {
+        alloc steps := split(part, "/")
+        alloc range := list_pop(steps, 0)
+        if length(steps) > 1 { raise(f"\"{part}\" is no {f.name}") }
+        alloc step := 1
+        if length(steps) == 1 {
+            step := number({name: "step", least: 1, most: 9999, names: []}, steps[0])
+        }
+        alloc from := f.least
+        alloc to := f.most
+        if range != "*" {
+            alloc ends := split(range, "-")
+            if length(ends) > 2 { raise(f"\"{part}\" is no {f.name}") }
+            from := number(f, ends[0])
+            to := number(f, ends[length(ends) - 1])
+            if length(ends) == 1 and length(steps) == 1 { raise(f"\"{part}\" has a step and no range, such as {from}-{f.most}/{step}") }
+            if from > to { raise(f"\"{range}\" goes backwards") }
+        } elif f.name == "weekday" {
+            to := 6
+        }
+        loop from <= to {
+            set |= 1 << from
+            from += step
+        }
+    }
+    # both 0 and 7 are Sunday
+    if f.name == "weekday" and (set & 128) != 0 { set := set & 127 | 1 }
+    return {set: set, star: s[0] == "*"}
+}
+
+# --- a table --------------------------------------------------------------------------
+
+# NAME = value, with quotes around either of them: [name, value], or none
+# for a line that is something else.
+proc setting(line) {
+    alloc at := skip(line, 0)
+    alloc name := ""
+    if at < length(line) and (line[at] == "\"" or line[at] == "'") {
+        alloc end := str_find(line, line[at], at + 1)
+        if end < 0 { return none }
+        name := line[at + 1:end]
+        at := end + 1
+    } else {
+        alloc from := at
+        loop at < length(line) and not blank(line[at]) and line[at] != "=" { at += 1 }
+        name := line[from:at]
+    }
+    at := skip(line, at)
+    if name == "" or at >= length(line) or line[at] != "=" { return none }
+    alloc value := line[skip(line, at + 1):]
+    alloc end := length(value)
+    loop end > 0 and blank(value[end - 1]) { end -= 1 }
+    value := value[:end]
+    if end >= 2 and (value[0] == "\"" or value[0] == "'") and value[end - 1] == value[0] { value := value[1:end - 1] }
+    return [name, value]
+}
+
+# What comes behind the first % is for the task to read, and every other %
+# is the end of a line there. \% is one that means nothing: [command, input].
+proc halves(s) {
+    if str_find(s, "%") < 0 { return [s, none] }
+    alloc out := [""]
+    alloc i := 0
+    alloc from := 0
+    loop i < length(s) {
+        if s[i] == "\\" and i + 1 < length(s) and s[i + 1] == "%" {
+            out[length(out) - 1] += s[from:i] + "%"
+            i += 2
+            from := i
+        } elif s[i] == "%" {
+            out[length(out) - 1] += s[from:i]
+            append(out, "")
+            i += 1
+            from := i
+        } else {
+            i += 1
+        }
+    }
+    out[length(out) - 1] += s[from:]
+    return [out[0], length(out) == 1 ? none : list_join(out[1:], "\n") + "\n"]
+}
+
+# One line that is no comment and sets nothing. With `users` the name of who
+# does it comes before the command, as in /etc/crontab.
+proc task(line, users) {
+    alloc at := skip(line, 0)
+    alloc t := {kind: "times", every: "", user: ""}
+    alloc times := ""
+    if line[at] == "@" {
+        alloc end := word_end(line, at)
+        alloc word := small(line[at:end])
+        at := end
+        if word == "@reboot" {
+            t.kind := "start"
+        } elif has_key(WORDS, word) {
+            t.kind := "every"
+            t.every := word == "@midnight" ? "@daily" : (word == "@annually" ? "@yearly" : word)
+            times := WORDS[word]
+        } else {
+            raise(f"{word} is not known: there are @reboot, @hourly, @daily, @weekly, @monthly and @yearly")
+        }
+    }
+    alloc from := times == "" ? line : times
+    alloc i := times == "" ? at : 0
+    if t.kind != "start" {
+        for f in FIELDS {
+            i := skip(from, i)
+            alloc end := word_end(from, i)
+            if i == end { raise(f"the {f.name} is missing: five fields and a command are needed") }
+            t[f.name] := field(f, from[i:end])
+            i := end
+        }
+    }
+    if times == "" and t.kind != "start" { at := i }
+    at := skip(line, at)
+    if users {
+        alloc end := word_end(line, at)
+        t.user := line[at:end]
+        at := skip(line, end)
+    }
+    if at >= length(line) { raise(users and t.user == "" ? "who does it, and the command, are missing" : "the command is missing") }
+    if line[at] == "*" { raise("the command begins with a *: there are five fields before it, not six") }
+    alloc [command, input] := halves(line[at:])
+    t.command := command
+    t.input := input
+    return t
+}
+
+proc read(text, users) {
+    alloc tasks := []
+    alloc wrong := []
+    alloc env := {}
+    for i, line in split(text, "\n") {
+        if i >= LINES {
+            append(wrong, {line: i + 1, why: "this table is too long"})
+            break
+        }
+        if length(line) > 0 and line[length(line) - 1] == "\r" { line := line[:length(line) - 1] }
+        alloc at := skip(line, 0)
+        if at == length(line) or line[at] == "#" { continue }
+        try {
+            if str_find(line, "\0") >= 0 { raise("this is no text") }
+            alloc set := setting(line)
+            if set != none {
+                if set[0] == "CRON_TZ" { raise("CRON_TZ is not there: times are those of this computer") }
+                env := {**env}
+                env[set[0]] := set[1]
+                continue
+            }
+            alloc t := task(line, users)
+            t.line := i + 1
+            t.text := line[at:]
+            t.env := env
+            append(tasks, t)
+        } except e {
+            append(wrong, {line: i + 1, why: said(e)})
+        }
+    }
+    return {tasks: tasks, wrong: wrong}
+}
+
+proc said(e) {
+    alloc text := f"{e}"
+    alloc at := str_find(text, ": ")
+    return at > 0 and at < 20 ? text[at + 2:] : text
+}
+
+# --- times ----------------------------------------------------------------------------
+
+proc on_day(t, day, month, weekday) {
+    if (t.month.set >> month & 1) == 0 { return false }
+    alloc one := (t.day.set >> day & 1) != 0
+    alloc other := (t.weekday.set >> weekday & 1) != 0
+    return t.day.star or t.weekday.star ? one and other : one or other
+}
+
+# Whether it has a time of its own, and is not one that comes round all the
+# time. That matters when clocks are put forward or back.
+proc fixed(t) { return t.kind == "every" ? t.every != "@hourly" : not t.minute.star and not t.hour.star }
+
+# When it begins next, later than `ms`, as time_ms() has it. None for one that
+# never does, such as on the 30th of February, and for those at the start.
+#
+# In spring clocks leave an hour out. A task with a time in it comes right after
+# that hour, and those that come round all the time just go on. In autumn an hour
+# comes twice; then the first kind is done in the first one only.
+proc next(t, ms) {
+    if t.kind == "start" { return none }
+    return fixed(t) ? next_fixed(t, ms) : next_round(t, ms)
+}
+
+# The first day that it is done on, from `days` (since 1970) on, or none.
+proc next_day(t, days) {
+    alloc [year, month, day] := clock.date_of(days)
+    # such as the 31st of June, when the weekday does not matter
+    alloc ever := not t.weekday.star
+    for m in 1..13 {
+        if (t.month.set >> m & 1) != 0 and (t.day.set & ((1 << (clock.days_in(2024, m) + 1)) - 2)) != 0 { ever := true }
+    }
+    if not ever { return none }
+    for _ in 0..YEARS * 12 {
+        if (t.month.set >> month & 1) != 0 {
+            alloc weekday := clock.weekday_of(clock.days_of(year, month, day))
+            for d in day..clock.days_in(year, month) + 1 {
+                if on_day(t, d, month, (weekday + d - day) % 7) { return clock.days_of(year, month, d) }
+            }
+        }
+        day := 1
+        month += 1
+        if month > 12 {
+            month := 1
+            year += 1
+        }
+    }
+    return none
+}
+
+proc next_fixed(t, ms) {
+    alloc c := clock.local(ms)
+    # from yesterday on, because a day can begin in an hour that is left out or comes twice
+    alloc days := next_day(t, clock.days_of(c.year, c.month, c.day) - 1)
+    loop days != none {
+        for hour in 0..24 {
+            if (t.hour.set >> hour & 1) == 0 { continue }
+            for minute in 0..60 {
+                if (t.minute.set >> minute & 1) == 0 { continue }
+                alloc time := (hour * 60 + minute) * 60000
+                alloc at := when.at_clock(days, time, none)
+                if at <= ms - 86400000 { break }
+                if not when.shown_ever(days, time) { at := after_gap(at) }
+                if at > ms { return at }
+            }
+        }
+        days := next_day(t, days + 1)
+    }
+    return none
+}
+
+# The first minute after an hour that was left out. `at` lies less than that
+# hour behind it.
+proc after_gap(at) {
+    alloc new := when.offset_at(at // 1000)
+    loop when.offset_at(at // 1000 - 60) == new { at -= 60000 }
+    return at
+}
+
+proc next_round(t, ms) {
+    alloc at := (ms // 60000 + 1) * 60000
+    loop true {
+        alloc c := clock.local(at)
+        alloc today := clock.days_of(c.year, c.month, c.day)
+        alloc days := next_day(t, today)
+        if days == none { return none }
+        if days > today {
+            alloc begins := when.at_clock(days, 0, none)
+            # a day can begin twice, and then it is an hour later
+            at := begins > at ? begins : at + (60 - c.minute) * 60000
+        } elif (t.hour.set >> c.hour & 1) == 0 {
+            at += (60 - c.minute) * 60000
+        } elif (t.minute.set >> c.minute & 1) == 0 {
+            at += 60000
+        } else {
+            return at
+        }
+    }
+}

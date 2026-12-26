@@ -67,6 +67,7 @@ if [ -n "$again" ]; then
     say "joined again"
     exit
 fi
+echo '* * * * * echo a minute >> ~/minutes' | ada crontab -
 
 # The stick is hers from now on, a second later at most.
 if [ -d "/media/ADAS_STICK" ]; then
@@ -154,6 +155,16 @@ cd hi && omg-pkg publish ../source && cd .. && omg-pkg source add home source &&
 uname -s > /check/uname.out
 say compiled
 
+# What is done at set times is done as Ada, and goes on when she logs out. What
+# she leaves running herself does not.
+ada /bin/sh -c 'umask 027
+echo "id -un; pwd; umask; echo \$WORD; echo x > /etc/passwd || echo not who there is" | WORD="one word" at now
+echo "until [ -e /tmp/logged-out ]; do sleep 0.2; done; echo still there > ~/still" | at now
+crontab -l; crontab -u root -l; ls /var/spool/cron
+true' > /check/cron 2>&1
+ada /check/sleep-long 888 &
+until grep -q "job 1" /var/log/cron/ada.log 2> /dev/null; do sleep 0.2; done
+
 # What Ada may not do
 ada /bin/sh -c '
 id
@@ -238,5 +249,8 @@ say "end it"
 until grep -q 'textbox "Password" \[focused\]' /tmp/said-desktop 2> /dev/null; do sleep 0.2; done
 sleep 1
 ls /typed > /check/typed 2>&1
+touch /tmp/logged-out
+{ ps -e -o user=,args= | grep '^ada' | grep -v ' ps '; } > /check/left
+until [ -s /home/ada/still ] && [ -s /home/ada/minutes ]; do sleep 0.2; done
 say done
 poweroff
