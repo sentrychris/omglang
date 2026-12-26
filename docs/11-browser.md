@@ -1257,7 +1257,7 @@ young.
 | `fib(27)`, 630,000 calls | 0.26 s | 0.006 s |
 | A loop of 3 million additions | 0.58 s | 0.005 s |
 | Making 300,000 objects and reading them back | 0.36 s | 0.033 s |
-| Joining 200,000 strings | 0.20 s | 0.030 s |
+| Joining 200,000 strings to one | 0.05 s | 0.030 s |
 | Sorting 100,000 numbers with a function | 0.86 s | 0.038 s |
 | 50,000 regular expression tests, `/(\w+)@(\w+)\.com/` on a short line | 0.15 s | 0.009 s |
 | Making 500,000 closures | 0.35 s | 0.066 s |
