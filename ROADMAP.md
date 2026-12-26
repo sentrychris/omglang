@@ -14,7 +14,7 @@ unchanged, and much of what a system needs exists as OMG programs in
 player. So the shortest way to a useful OS is to make those programs run
 well on it, not to write smaller copies of them inside the kernel. What
 is left between here and a system that somebody can use every day is real
-hardware, a review of its security, and a first release.
+hardware, a review of its security, and people who use it.
 
 ## Milestones
 
@@ -61,7 +61,8 @@ runs the commands of `tools/unix/` in the shell of OMG OS.*
 
 *Reached. The old desktop is out of the kernel (K11). Done: the window
 server, the drawing library, the toolkit, the shell, sound, the
-applications and commands (G1 to G17, G21). It goes on with G18 to G30.*
+applications and commands, 18 languages, a screen reader, printing,
+documents and films (G1 to G40). It goes on with G31 and G45 to G54.*
 
 ### 5. On the network
 
@@ -69,16 +70,19 @@ applications and commands (G1 to G17, G21). It goes on with G18 to G30.*
 - **Done when** the web browser of `tools/browser/` opens an HTTPS page
   on OMG OS, and another machine opens a page that OMG OS serves.
 
-*Items: K27, K37 to K39, T15. Done: K9, K24, K32, T8, T10 to T14. The second half is
-reached: a test reads pages that OMG OS serves. The first was not tried.*
+*Items: K27, K50, T24, T28. Done: K9, K24, K32, K37 to K39, G30, G32, G35, T8,
+T10 to T23. The second half is reached: a test reads pages that OMG OS serves.
+The first was not tried.*
 
 ### 6. Real machines
 
 - UEFI, SATA and NVMe disks, USB input, every core, all the memory.
 - **Done when** someone has booted it on hardware and written down which.
 
-*Items: K27, K33, T9. Done: K4, K6, K8, K10, K13, K15, K22, K23, K25, all of it
-seen in QEMU only. T9 needs a person with a machine.*
+*Items: T9, K27, K48, D2, D3. Done: K4, K6, K8, K10, K13, K15, K22, K23, K25,
+K44, K47, all of it seen in QEMU only. [A stick](tools/os/stick/README.md) for the
+first try is ready. T9 needs a person with a machine. One handheld with an ARM
+processor has run it ([handheld](docs/handoff/handheld.md)).*
 
 ### 7. Something people can install
 
@@ -88,8 +92,8 @@ seen in QEMU only. T9 needs a person with a machine.*
 - **Done when** somebody who does not know the project has installed it
   from a published file, kept data on it, and updated it.
 
-*Items: I4, I7 to I10, K29, L16, T6.
-Done: I1, I2, I3, I5, I6, K20, K21, K31.*
+*Items: I9, I11, K29. Done: I1 to I8, I10, K20, K21, K31, L16, T6: 0.2.0 is the
+first release. Nobody who does not know the project has installed it yet.*
 
 ## The language, alongside
 
@@ -98,11 +102,11 @@ These serve every milestone and wait for none.
 | Theme | Now | Next | Later |
 | ----- | --- | ---- | ----- |
 | Correct | Fuzzing and sanitizers in every run; nothing stays in memory that nobody holds | Memory after a caught error in C builds (L22) | |
-| Helpful | Several errors at once with their lines, a profiler, debug information on Linux | Debug information on Windows (L33) | A language server in OMG that shares the compiler's front end |
-| Safe | Optional types; names and kinds of values checked before running | Types in the toolchain and `std/` (L37) | |
+| Helpful | Several errors at once with their lines, a profiler, debug information on Linux and Windows; errors with kinds | Kinds of errors in `std/` (L44), debug information on macOS (L33) | A language server in OMG that shares the compiler's front end |
+| Safe | Optional types, also in `std/`; names and kinds of values checked before running; `bin/` that anybody can check | Types in the toolchain and `tools/lib` (L37) | |
 | Low level | Raw mode with named layouts | The kernel uses them throughout | One language from kernel to application |
 | Fast | `omg foo.omg` runs machine code, on x86-64 and 64-bit ARM; programs without what they do not use; the compiler knows what variables hold; work on all processors | | |
-| Shared | 20 modules | Packages (L16) | |
+| Shared | 22 modules, packages | Installing for everybody (I11) | |
 
 ## Not planned
 

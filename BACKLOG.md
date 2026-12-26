@@ -20,72 +20,75 @@ one lane touch the same files, so they run one after another.
 **Size.** S: hours. M: a day or so of agent time. L: several pull
 requests; split it before starting.
 
-**State.** *open*, *taken* (with the pull request once there is one),
-*after* or *blocked by* another item, which it needs first, or *finished*
-and waiting for its pull request. Finished items move to
+**State.** *open*, *begun* (with the branch), *taken* (with the pull request
+once there is one), *after* or *blocked by* another item, which it needs
+first, or *needs a person*. Finished items move to
 [CHANGELOG.md](CHANGELOG.md).
 
-## Under way and next
+**On 2026-12-26 all work stopped at a stable state.** Nothing is taken. The
+list below is what was open then; [docs/HANDOFF.md](docs/HANDOFF.md) says how
+to go on, and the pages in [docs/handoff/](docs/handoff/README.md) have for
+each part what comes next in more detail than fits here.
 
-| Lane | Now | Then |
-| ---- | --- | ---- |
-| L | L37 | L22 |
-| K | K34, K35, K40 to K42 | K29 |
-| D | K37 to K39 | K27 |
-| G | G32, G33, G35, G37, G39 | G26 |
-| I | I10 | I9 |
-| T | T15, T17 | T18 |
+## Next
 
-**Finished and waiting.** Pull requests go in one at a time, because each
-has to pass on top of the one before. In this order:
+If you do only one thing in a lane, do this one:
 
-| | Items | What |
-| - | ----- | ---- |
-| 1 | I7, I8, I10, G29, K33 to K36, K41, K42 | USB sticks, backups, exFAT, large sectors, OMG OS beside another system, and what the kernel gained since |
-| 2 | G30, K38 | Commands for the network, and groups of machines |
-| 3 | K37, K39, G32 | The time from the network, names without a server, SSH |
-| 4 | G18, G19, G24, G28 | Writing from right to left, a screen reader, Chinese, Japanese and Korean, the desktop in 17 other languages (#162) |
-| 5 | G26, G27, G31, G38, G40 | Help on the machine itself, `make`, pictures without so much copying, tasks at set times, vi |
-| 6 | G33 | Printing |
-| 7 | T15, T17, T18 | The browser: what it remembers, and how pages look |
-| 8 | L16, I4 | Packages, and installing programs |
-| 9 | G34, G35, G37 | PDF documents, folders of other computers, films |
+| Lane | Next | Why |
+| ---- | ---- | --- |
+| L | L44 | Programs can tell errors apart since ADR 42, and the standard library does not help them yet |
+| K | T9, then K51 | Nobody has seen OMG OS on a real PC. What that shows comes before everything else in this lane |
+| D | K27 | The same, for network cards |
+| G | G45, G46 | The system can sleep and writes down what crashed, and the desktop says neither |
+| I | I9 | No update can be published without a key |
+| T | T28 | The browser runs what strangers write with all rights of the user |
+
+**Numbers.** New items take the next free one: L46, K54, D4, G55, I12, T33, P2.
+New decisions: 44.
+
+## What only a person can do
+
+| Item | What |
+| ---- | ---- |
+| T9 | **Say which hardware works.** Start OMG OS from [a stick](tools/os/stick/README.md), which writes nothing to the computer, and keep the report it makes. Then a page of machines, filled in only by people who tried them |
+| K27 | **Cards of real machines.** Drivers for Realtek's RTL8168 family, Intel's from the 82574 to the I210 and I350, adapters and phones on USB (ECM, NCM, RNDIS), and Wi-Fi sticks with the MT7601U. QEMU has one card of each wired family, the Wi-Fi chip was only imitated. [The README](tools/os/README.md) lists what nobody has tried. Not there: 2.5 Gbit/s, other Wi-Fi chips |
+| K29 | **A review of its security by somebody else.** Passwords, the login service, `admin`, the checks on system calls, and all cryptography (TLS, SSH, SMB, WPA, LUKS2, packages) were attacked only by those who wrote them and by another thread of this project |
+| I9 | **Who signs updates.** The key of the project has to be made and kept by a person. With it, updates from the network and a job that makes them |
+| G47 | **Readers for 18 languages, and users of the screen reader.** No native speaker has read the translations, heard the voices or written with the input methods; nobody blind has used the reader, and no real Braille display was plugged in |
+| P1 | **Three licences to decide on.** Whether AOMedia's patent licence goes beside the AV1 decoder ([Patents](docs/10-video.md#patents)); whether the maker's file for the MT7601U comes with OMG OS (its licence allows it); and an application to pool.ntp.org for a name of its own ([network](docs/handoff/network.md)) |
 
 ## Language
 
 | Item | Size | State | What, and when it is done |
 | ---- | ---- | ----- | ------------------------- |
-| L16 | L | finished, a pull request of its own | **Packages.** A manifest, versions, a lock file, sources that are fetched, and `omg-pkg`. The language finds the packages of a project already |
+| L44 | S | open | **Kinds of errors in `std/`.** `json`, `bytes`, `csv` and `regex` raise a RuntimeError for everything. A wrong text should be a ValueError, a wrong type a TypeError, a place outside an IndexError. Tried once: only `tests/conformance/stdlib_data` changes. Then `raise()` where the tools raise an error again ([language](docs/handoff/language.md)) |
+| L37 | M | `std/` is finished | **Types in the toolchain itself.** `src/` has few, `tools/lib` and `tools/ui`, which most programs import, none |
 | L22 | S | open, put off | **Memory after a caught error, in C builds.** Machine code gives everything back. Through C the variables of the procs that were left stay in memory: 111 to 1,081 bytes for each error. A trial with `__attribute__((cleanup))`, `-fexceptions` and `_Unwind_ForcedUnwind` works with gcc and clang, not with MinGW. It costs 5 µs for an error instead of 0.16, and clang takes 160 s for `omg` instead of 130 |
-| L24 | S | mostly finished | **`omg` through C takes `gcc -O1` 311 seconds**, because of a few very large functions. Matters to every system that has no binary of its own. CI keeps what clang made of each file, and large tables are data now (the browser at `-O3`: 351 seconds instead of 568); gcc was not measured again |
-| L29 | S | open | **Comparing texts** is 17% of the time that `omg` takes to build itself. The rest of this item is done: sorting with a proc that compares is 8% faster than before, and loops outside of a proc have a fast version (#167) |
-| L31 | S | open | **Dead keys in windows of the runtime.** On other X servers `´` and `e` make `e` in a program that uses `window_open`, such as the browser. Windows of the toolkit have them, and so does everything on the desktop of OMG |
-| L33 | M | open | **Debug information for Windows**, and lines for the runtime's own procs |
-| L37 | M | open | **Types in the toolchain itself.** `src/` and `std/` say what their procs take and give, once the checked-in `omg` knows types. Then in `tools/lib` and `tools/ui`, which most programs import |
+| L24 | S | mostly finished | **`omg` through C takes `gcc -O1` 311 seconds**, because of a few very large functions. Matters to every system that has no binary of its own. Not measured again since large tables became data |
+| L31 | S | open | **Dead keys in windows of the runtime.** On other X servers `´` and `e` make `e` in a program that uses `window_open`. Windows of the toolkit have them, and so does everything on the desktop of OMG |
+| L33 | S | Windows is finished, for gdb | **Debug information for macOS**, and lines for the runtime's own procs. Visual Studio's debugger reads another format and was not tried |
 | L38 | S | open | **Workers on Windows**, where a program cannot be copied: a new one that is given its work. And a profiler that sees into shared libraries |
+| L45 | S | open | **`omg --profile` on macOS can end the program.** Seen once on GitHub's machine: a program that sleeps ended after 1 ms, without a word. Likely cause and what to do: [language](docs/handoff/language.md#next-in-this-order). Done when a program that sleeps and one that writes much survive a thousand profiles there |
 
 ## OMG OS
 
 | Item | Size | State | What, and when it is done |
 | ---- | ---- | ----- | ------------------------- |
-| K29 | M | open | **A review of its security by somebody else.** Passwords, the login service, `admin` and the checks on system calls were attacked only by those who wrote them and by another thread of this project |
-| K33 | M | finished, a pull request of its own | **exFAT**, which large sticks and memory cards have. Formatting one is left |
-| K30 | S | open, after I3 | **The screen at its own size, also from a BIOS.** Started from UEFI, OMG OS has the size that the screen says it has, letters of twice the size on a very fine one, and a desktop as large as suits it. Started from a BIOS it still has 1024x768: there the size has to come from EDID through VBE. Tried in QEMU up to 3840x2160, never with a real screen |
-| K34 | S | finished, with K41 | **A lock for each disk.** One lock covers all of them, so a slow stick makes everybody wait who wants a file |
-| K35 | S | finished, with K41 | **Paths of 4,096 bytes.** The kernel takes 1,024 and Linux four times that. `/dev/stdin`, `/dev/stdout` and `/dev/stderr`, and a listing of `/dev/fd`, which scripts expect |
-| K40 | L | taken | **File systems as programs** (ADR 30), so that a mistake in one of them brings nothing down, and other people's disks can be read. Finished on a branch: NTFS and ext4, for reading, on OMG OS and in the desktop. Next, for reading as well: BitLocker with its recovery key or password, because Windows 11 encrypts most new PCs by itself; then the encrypted disks that Ubuntu makes (LUKS with LVM); then btrfs. Left out: writing to them, and unlocking with the chip in the computer |
-| K41 | L | finished, a pull request of its own | **The kernel at high addresses**, as on Linux, so that programs have all addresses below. Its reports of a fault name the proc. With it: `inotify`, pipes with a name, `pidfd`, a queue for each disk, no more waiting for a slow stick |
-| K42 | S | finished, with K41 | **Memory that is written and run**, which Node.js and Java need, and a way for a program to give it up for good |
+| K51 | M | open | **Load, beside Linux.** stress-ng, fio and pgbench on OMG OS and on Linux in the same machine. The lists and runners are described in [kernel](docs/handoff/kernel.md); no run was made |
+| K52 | M | open | **Calls that Linux has and OMG OS not**: about 25 small ones ([list](docs/handoff/kernel.md)), extended attributes, `io_uring`, landlock, futexes with priority inheritance, seccomp filters that ask another program, times of reading |
+| K53 | S | open | **A ready program without a processor.** About one rest in 10,000 during random system calls is refused after five seconds, because a program that is ready gets no processor all that time ([kernel](docs/handoff/kernel.md#known-faults-and-differences)). Done when 100,000 of them go through |
+| K48 | M | open | **Deep idle states, the processor's frequency, keys for the brightness**, so that a notebook lasts longer. Only worth it with a real one |
+| K40 | L | reading is finished | **Disks of other systems**: writing to them, unlocking BitLocker with the chip in the computer, btrfs over several disks, XFS, APFS |
+| K30 | S | open | **The screen at its own size, also from a BIOS.** Started from UEFI, OMG OS has the size that the screen says it has. Started from a BIOS it has 1024x768: there the size has to come from EDID through VBE |
+| K33 | S | reading and writing is finished | **Formatting exFAT** |
 
 ### Drivers
 
 | Item | Size | State | What, and when it is done |
 | ---- | ---- | ----- | ------------------------- |
-| K37 | S | finished, after #167 | **The time from the network.** A service that asks several servers, passes over those that are wrong, and steers the clock instead of setting it. It needs calls that #167 brings |
-| K38 | M | finished, a pull request of its own | **Groups of machines** (multicast) for programs: joining and leaving them over IPv4 and IPv6, and several programs on one port, as Linux does it |
-| K39 | M | finished, with K37 | **Names on the local network.** `ping kitchen.local` finds a machine without a server for names (multicast DNS), and this machine tells its own name |
-| K27 | M | needs hardware | **Cards of real machines.** Since #168 there are drivers for Realtek's RTL8168 family, for Intel's from the 82574 to the I210 and I350, and for adapters and phones on USB (ECM, NCM, RNDIS). QEMU has one card of each family. [The README](tools/os/README.md) lists those that nobody has tried: done when somebody has, for the commonest of them. Not there: cards with 2.5 Gbit/s, and wireless ones |
-| K36 | S | finished, a pull request of its own | **Disks with sectors of 4,096 bytes**, which some NVMe disks have. The drivers expect 512 |
+| K50 | M | the first chip is finished | **Wi-Fi, faster and with more chips.** 802.11n with block acknowledgement (now 54 Mbit/s at most), then RTL8188EU, AR9271 or MT7612U, and lower rights for the service ([decision](docs/adr/0037-wifi-as-a-program.md)) |
+| D2 | M | open | **Touchpads on I2C**, which most notebooks have. Needs ACPI's methods to find them; QEMU cannot imitate the controller |
+| D3 | M | open | **USB that is still missing**: hubs of USB 3 at their speed, UASP, sound on controllers from before xHCI, recording. And disks behind Intel's VMD |
 
 ## Desktop
 
@@ -97,48 +100,32 @@ server, types and clicks, and compares pictures.
 
 | Item | Size | State | What, and when it is done |
 | ---- | ---- | ----- | ------------------------- |
-| G18 | L | finished, a pull request of its own | **Writing from right to left**: Arabic and Hebrew, shaped, both directions in one line, with fonts |
-| G19 | M | finished, with G18 | **A screen reader** with a voice, high contrast, a magnifier, and everything with the keyboard alone (ADR 19) |
-| G20 | S | the screen is finished, with K11 | **What the settings do not do yet**: a page for the date and for the server that the time comes from, which comes with K37. The screen has its real size when UEFI starts the machine, and everything on it a size that suits it |
-| G24 | L | finished, a pull request of its own | **Typing Chinese, Japanese and Korean** in every program of the toolkit, the terminal and the browser (ADR 21) |
-| G27 | S | mostly finished | **The commands of POSIX that are still missing**: `stty`, `nice`, `renice`, `mkfifo`, `link`, and with them `sync` and `truncate`, which wait for L39. `make`, which more builds need than anything else, and `lex`, `yacc`, `m4` if somebody misses them |
-| G28 | L | finished, with G18 | **The desktop in other languages**: every word it shows from a file for each language, and dates and numbers as they are written there (ADR 26) |
-| G29 | M | finished, a pull request of its own | **Backups** to a stick, only what has changed since the last one, by themselves when the stick is plugged in, with a window that brings back single files |
-| G30 | M | finished, a pull request of its own | **Commands for the network** in the terminal of the whole system: `ip`, `ss`, `host`, `nc`, `wget`, `curl`, then `ping` and `traceroute`, which need a little more from the compiler after #167. So far only the kernel's own terminal has `ping` and `net` |
-| G31 | M | open | **Windows without copying.** Each picture of a program goes through a socket and is copied twice, which allows 14 whole pictures in a second on a screen of 3840x2160 ([measured](docs/engineering/2026-12-25-fine-screens.md)). Memory that a program and the window server share (MIT-SHM in X11) needs no copy on the way. Done when a film fills such a screen at its own speed |
-| G32 | L | finished, a pull request of its own | **SSH**: to log in to another computer, run a command there and copy files (`ssh`, `scp`, `sftp`, `ssh-keygen`), checked against OpenSSH in both directions, and a service that lets others in, off until somebody turns it on |
-| G33 | L | finished, a pull request of its own | **Printing**: finding printers in the network, a window with the print jobs, "Print..." in the programs. Tried with made-up printers only |
-| G34 | L | finished, three pull requests | **PDF documents**: a window that shows, searches, prints and fills them in, and `pdftotext`, `pdfinfo`, `pdftoppm`. Left: notes of one's own, sums that a form works out, signing |
-| G35 | L | finished, a pull request of its own, after K40 | **Folders of other computers** (ADR 31), over SFTP and Windows' own protocol, in the file manager and for every program |
-| G37 | L | finished, a pull request of its own | **Films on the desktop**: a player with a window for MP4, Matroska and WebM, with subtitles, whose decoder works on several processors. OMG-FILMS takes the place of the old player on the disk of the system |
-| G38 | M | finished, with G26 | **Tasks at set times**: `crontab`, `at`, `batch` and the service that runs them |
-| G39 | L | taken | **git**, written in OMG: to clone, commit, look at changes, branch, merge and push, and judged by git itself |
-| G40 | M | finished, with G26 | **vi**, with `ex` and `view`, compared with vim |
-| G41 | M | open | **What the Game Boy emulators still lack**: the link cable of the Advance, the exact timing of its cartridges (232 of mGBA's checks fail, mGBA itself fails 252), its limit of sprites in a line, and the frame that the Super Game Boy draws ([list](tools/gb/ACCURACY.md)) |
+| G45 | S | open | **Sleep in the desktop**: "Sleep" beside "Switch off", the lock before it, battery and cable from the service. The kernel and `tools/power` can do it; [desktop](docs/handoff/desktop-and-commands.md) has the messages that were agreed |
+| G46 | S | open | **A word when a program crashed.** `/var/log/crash` gets a report for each crash: watch it, tell the person, open the report |
+| G48 | S | open | **Pages in the settings** for the date and its server, the firewall, the name of the computer, and SSH |
+| G31 | M | begun, on `claude/project-thread-mxjy9a` | **Windows without copying.** Each picture of a program goes through a socket and is copied twice, which allows 14 whole pictures in a second on a screen of 3840x2160 ([measured](docs/engineering/2026-12-25-fine-screens.md)). First step, tried and left out because it touches every program that draws: pictures as byte lists, for which `window_draw` is ready. Second: memory that a program and the window server share (MIT-SHM in X11). Done when a film fills such a screen at its own speed |
+| G41 | M | open | **What the Game Boy emulators still lack**: the exact timing of the Advance's cartridges (232 of mGBA's checks fail, mGBA itself fails 252), two rare cartridges, infrared ([list](tools/gb/ACCURACY.md)). In the window, status and lists speak English only |
+| G44 | S | open | **Scanning, what is left**: scanners that want a password, copying (scan, then print), old printers and scanners that need a driver ([scanning](tools/scan/README.md)) |
+| G49 | M | open | **The handheld**: sleep with the lid closed; its own kernel as the normal start once it has run for hours; on ARM no `ptrace`, core files, seccomp or USB ([handheld](docs/handoff/handheld.md)) |
+| G50 | S | open | **git**: signatures through `gpg` or `ssh-keygen -Y`, `git daemon`, a quarantine for what is pushed ([what else](tools/git/README.md)) |
+| G51 | S | open | **PDF documents**: notes of one's own, sums and formats that a form works out without scripts, signing |
+| G52 | S | open | **Files and time**: the file manager follows changes with inotify; the last step of an archive, and counting in Disk space, leave the window; `mv`, `cp`, `install`, `tar` and `zip` say it when `file_close` fails; a window for tasks at set times |
+| G53 | M | open | **Texts that are English only**: errors of TLS, the installer without a window, the password of an encrypted disk at the start, the browser's dialogs for passwords and files |
+| G54 | M | open | **Films**: AV1 on several processors, and leaving out pictures that no other one needs; AVIF photos; VP9 with 10 bits; the upper half of HE-AAC; chapters; subtitles that are pictures ([media](docs/handoff/media.md)) |
+| G27 | S | mostly finished | **`lex`, `yacc` and `m4`**, if somebody misses them |
 
 ## Installing
 
 | Item | Size | State | What, and when it is done |
 | ---- | ---- | ----- | ------------------------- |
-| I4 | M | finished, with L16 | **Installing programs**: packages from a list, with a window for it |
-| I7 | M | finished, a pull request of its own | **USB sticks in the desktop**: open, eject, erase, encrypt |
-| I8 | S | finished, a pull request of its own | **Windows for updates, for the password of the disk and for a repair** |
-| I9 | S | needs a decision by a person | **Who signs updates.** The key of the project has to be made and kept by a person. With it, updates from the network and a job that makes them |
-| I10 | L | finished, a pull request of its own | **OMG OS beside Windows or Linux** on one disk (ADR 29): the installer takes free room and writes nothing into what belongs to others, and a menu asks what to start. Tried in QEMU, beside a real GRUB and Linux, never on a real computer |
+| I11 | S | open | **Programs for everybody**: `omg-pkg --prefix /opt` through `admin`, and in the window; sources over https, Windows and macOS were not tried |
 
 ## Tests and tooling
 
 | Item | Size | State | What, and when it is done |
 | ---- | ---- | ----- | ------------------------- |
-| T6 | S | needs a decision by a person | **The first release.** The workflow is there ([how to](docs/agents/releasing.md)): a tag `v0.2.0` builds, tries and publishes everything. A tag is public and cannot be taken back quietly. The language could go first. OMG OS waited for a file system that stays as it is, and has it (ADR 24) |
-| T15 | M | part one is finished | **What the browser remembers** (ADR 20): cookies, storage, history; `--private`. Then new windows, saved files and bookmarks (ADR 23) |
-| T16 | S | finished, a pull request of its own | **The fuzzer makes programs of several files** that import each other |
-| T17 | L | open, next | **Pictures in SVG** in the browser. Of 20 well-known pages nearly all have some, and none is shown |
-| T18 | M | open | **Grid with named areas and rows.** Wikipedia, MDN, the BBC, the Guardian and PyPI look worst without it |
-| T19 | M | half is finished (#171) | **Fonts that a page brings.** WOFF, WOFF2 and letters in CFF are read; the browser has to use them (`@font-face`) |
-| T21 | M | open | **JavaScript modules.** crates.io and archive.org stay empty without them |
-| T22 | S | open | **`transform`** in CSS |
-| T23 | M | open | **`MutationObserver`, custom elements and `BigInt`** |
-| T24 | M | open | **Frames**: a page inside a page, kept apart as ADR 17 and T15 ask |
-| T25 | S | open | **Pages in old character sets.** `tools/lib/charset.omg` reads all 40 that browsers know; the browser takes UTF-8 and Latin 1 |
-| T9 | S | open | **Say which hardware works.** A page of machines, filled in only by people who tried them. Needs someone with a machine |
+| T28 | L | open | **Pages without rights.** The process that runs a page also holds the user's cookies and can read their files. It should have nothing but the page (seccomp, which Linux and OMG OS have), and a small one beside it the network, cookies and files ([browser](docs/handoff/browser.md)) |
+| T29 | M | begun | **`Intl` for scripts**, half done on the branch `claude/project-thread-2auooj`, whose guide says what is missing ([browser](docs/handoff/browser.md)). Without it nodejs.org and archive.org stop |
+| T24 | M | open | **Frames**: a page inside a page, kept apart as ADR 17 asks. Many logins and all payments use them |
+| T30 | S | open | **Several requests at once.** A page with 50 pictures waits for each |
+| T31 | M | open | **What else pages ask for**: workers, canvas, animations, `BigInt`, HTTP/2 |

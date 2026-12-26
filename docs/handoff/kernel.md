@@ -101,6 +101,13 @@ Files of the kernel
 - A program that an OMG program starts inherits its large stack limit. That is the language's.
 - On ARM: no ptrace, no seccomp, no core files, no clock without a system call; see
   [its page](handheld.md).
+- **A program that is ready can stay without a processor for seconds** (K53). It is seen when the
+  computer goes to rest in the middle of random system calls: about one rest in 10,000 is refused
+  with EBUSY after five seconds. The cause is not known. In `os-boot rest` it reads "rest = -16".
+- While the computer is awake its clock counts ticks, and while it rests it counts cycles, with the
+  pace that was measured at the start. On a virtual machine that loses ticks when a rest begins, or
+  whose pace was measured a little wrong, a rest of four seconds can look some 25 ms shorter than
+  `wake 4` asked for. This was read from the code and not shown.
 
 ## What a crash leaves behind (K49)
 
