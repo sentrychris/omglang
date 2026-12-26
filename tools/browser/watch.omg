@@ -1,0 +1,327 @@
+;;;omg
+
+# tools/browser/watch.omg
+#
+# MutationObserver: scripts that want to hear what happens to the page. A
+# part of dom.omg, which says here what it does to the tree:
+#
+#     moved(parent, added, removed, before, after)     children came or went
+#     attribute(node, name, space, old)                an attribute changed
+#     words(node, old)                                 the text of a node did
+#     leaves(node, parent)                             before a node goes
+#
+# Whoever is interested gets a record of it, and hears of all of them at once
+# when the script that did it has ended. As long as nobody is, all this costs
+# next to nothing (is_asked). DOM standard, "Mutation observers".
+#
+# An element that is watched has `watchers`, a list of
+#
+#     [observer, options, number, source]     `source` is false; or the number of
+#                                     the one above that this one stands in for
+#                                     since the node went away, until the
+#                                     observer has heard
+#
+# and an observer is {h, no, callback, records, nodes, late, waits}: its object,
+# which of all it is, the numbers of the nodes it watches, and of those with
+# one that stands in, and whether it will hear something.
+
+import "js/core.omg" as c
+import "attrs.omg" as attrs
+
+alloc X := c.exports()
+alloc H := X["H"]
+alloc arg := X["arg"]
+alloc get := X["get"]
+alloc put := X["put"]
+alloc to_bool := X["to_bool"]
+alloc to_str := X["to_str"]
+alloc throw_type := X["throw_type"]
+alloc U := none
+
+alloc D := {}                  # what dom.omg lends: node, wrap, list, parent, proto, number, later, guard, is_node
+alloc HOW_MANY := 0            # observers made so far
+alloc ASKED := 0               # how often a node is watched now
+alloc GIVEN := 0               # numbers given to those
+alloc WAITING := []            # the observers that will hear something, or let go of nodes
+alloc QUEUED := false          # will hear() run?
+
+proc begin(lent) {
+    D := lent
+    HOW_MANY := 0
+    ASKED := 0
+    WAITING := []
+    QUEUED := false
+}
+
+# Does anybody watch anything?
+proc is_asked() { return ASKED > 0 }
+
+# The objects that must live although no script holds them.
+proc gc_roots() { return [x.h for x in WAITING] }
+
+# What an observer holds.
+proc gc_held(x) { return [x.callback, x.records] }
+
+# --- what scripts call ----------------------------------------------------------------------
+
+proc n_observer(this, args) {
+    if type_of(X["new_target"]()) == 0 {
+        throw_type("Failed to construct 'MutationObserver': Please use the 'new' operator, this DOM object constructor cannot be called as a function.")
+    }
+    if length(args) == 0 {
+        throw_type("Failed to construct 'MutationObserver': 1 argument required, but only 0 present.")
+    }
+    if not X["is_callable"](args[0]) {
+        throw_type("Failed to construct 'MutationObserver': parameter 1 is not of type 'Function'.")
+    }
+    alloc h := X["new_obj"](D.number, D.proto("MutationObserver"))
+    HOW_MANY += 1
+    H[h][3] := {h: h, no: HOW_MANY, callback: args[0], records: [], nodes: [], late: [], waits: false}
+    return h
+}
+
+proc observer_of(this) {
+    if type_of(this) != 2 or this == 0 or H[this][0] != D.number {
+        throw_type("Illegal invocation")
+    }
+    return H[this][3]
+}
+
+proc n_observe(this, args) {
+    alloc x := observer_of(this)
+    alloc fail := proc(why) { throw_type("Failed to execute 'observe' on 'MutationObserver': " + why) }
+    attrs.need(args, 1, "observe' on 'MutationObserver")
+    alloc node := D.node_of(args[0])
+    if node == false {
+        fail("parameter 1 is not of type 'Node'.")
+    }
+    alloc said := arg(args, 1)
+    if not (X["is_obj"](said) or X["is_nullish"](said)) {
+        fail("The provided value is not of type 'MutationObserverInit'.")
+    }
+    alloc option := proc(name) { return type_of(said) == 2 and said != 0 ? get(said, name) : U }
+    alloc is_said := proc(name) { return type_of(option(name)) != 0 }
+    alloc o := {
+        kids: to_bool(option("childList")),
+        attributes: to_bool(option("attributes")),
+        words: to_bool(option("characterData")),
+        below: to_bool(option("subtree")),
+        old_value: to_bool(option("attributeOldValue")),
+        old_words: to_bool(option("characterDataOldValue")),
+        only: false
+    }
+    if is_said("attributeFilter") {
+        if not X["is_obj"](option("attributeFilter")) {
+            fail("Failed to read the 'attributeFilter' property from 'MutationObserverInit': The provided value cannot be converted to a sequence.")
+        }
+        o.only := [to_str(v) for v in X["iter_list"](option("attributeFilter"))]
+    }
+    if not is_said("attributes") and (is_said("attributeOldValue") or o.only != false) {
+        o.attributes := true
+    }
+    if not is_said("characterData") and is_said("characterDataOldValue") {
+        o.words := true
+    }
+    if o.old_value and not o.attributes {
+        fail("The options object may only set 'attributeOldValue' to true when 'attributes' is true or not present.")
+    }
+    if o.only != false and not o.attributes {
+        fail("The options object may only set 'attributeFilter' when 'attributes' is true or not present.")
+    }
+    if o.old_words and not o.words {
+        fail("The options object may only set 'characterDataOldValue' to true when 'characterData' is true or not present.")
+    }
+    if not (o.kids or o.attributes or o.words) {
+        fail("The options object must set at least one of 'attributes', 'characterData', or 'childList' to true.")
+    }
+    alloc watchers := has_key(node, "watchers") ? node.watchers : []
+    for w in watchers {
+        if w[0].no == x.no and w[3] == false {
+            # once more, with other wishes
+            for id in x.late {
+                drop(id, proc(other) { return other[3] == w[2] })
+            }
+            w[1] := o
+            return U
+        }
+    }
+    GIVEN += 1
+    node.watchers := watchers + [[x, o, GIVEN, false]]
+    append(x.nodes, node.nid)
+    ASKED += 1
+    return U
+}
+
+proc n_disconnect(this, args) {
+    alloc x := observer_of(this)
+    forget_late(x)
+    for id in x.nodes {
+        drop(id, proc(w) { return w[0].no == x.no })
+    }
+    x.nodes := []
+    x.records := []
+    return U
+}
+
+proc n_take_records(this, args) {
+    alloc x := observer_of(this)
+    alloc records := x.records
+    x.records := []
+    return X["new_array"](records)
+}
+
+# A node that no script can reach any more has been given up.
+proc forget(node) {
+    if has_key(node, "watchers") {
+        ASKED -= length(node.watchers)
+    }
+}
+
+# --- who watches what -----------------------------------------------------------------------
+
+proc drop(id, which) {
+    alloc node := D.node(id)
+    if type_of(node) != 6 or not has_key(node, "watchers") {
+        return none
+    }
+    alloc rest := [w for w in node.watchers if not which(w)]
+    ASKED -= length(node.watchers) - length(rest)
+    if length(rest) == 0 {
+        dict_delete(node, "watchers")
+    } else {
+        node.watchers := rest
+    }
+}
+
+# Those that stand in for others are not needed any more.
+proc forget_late(x) {
+    for id in x.late {
+        drop(id, proc(w) { return w[0].no == x.no and w[3] != false })
+    }
+    x.late := []
+}
+
+# A node goes away from `parent`. Who watches everything below a node above
+# it hears of what happens in there until the script has ended.
+proc leaves(node, parent) {
+    alloc up := parent
+    loop up != false {
+        for w in has_key(up, "watchers") ? up.watchers : [] {
+            if w[1].below {
+                GIVEN += 1
+                node.watchers := (has_key(node, "watchers") ? node.watchers : []) + [[w[0], w[1], GIVEN, w[2]]]
+                append(w[0].late, node.nid)
+                ASKED += 1
+                wait_for(w[0])
+            }
+        }
+        up := D.parent(up)
+    }
+}
+
+# --- what happened --------------------------------------------------------------------------
+
+# Those who want to hear of a change of `kind` ("kids", "attributes", "words")
+# at `node`: pairs of an observer and whether it wants the old value.
+proc interested(node, kind, name, space) {
+    alloc out := []
+    alloc at := node
+    loop at != false {
+        for w in has_key(at, "watchers") ? at.watchers : [] {
+            alloc o := w[1]
+            if not o[kind] or (at.nid != node.nid and not o.below) {
+                continue
+            }
+            if kind == "attributes" and o.only != false and (space != 0 or not (name in o.only)) {
+                continue
+            }
+            alloc old := kind == "attributes" and o.old_value or kind == "words" and o.old_words
+            alloc known := false
+            for pair in out {
+                if pair[0].no == w[0].no {
+                    known := true
+                    pair[1] := pair[1] or old
+                }
+            }
+            if not known {
+                append(out, [w[0], old])
+            }
+        }
+        at := D.parent(at)
+    }
+    return out
+}
+
+proc record(kind, node, who, more, old) {
+    for [x, wants_old] in who {
+        alloc r := X["new_obj"](0, D.proto("MutationRecord"))
+        put(r, "type", kind)
+        put(r, "target", D.wrap(node))
+        put(r, "addedNodes", D.list(has_key(more, "added") ? more.added : []))
+        put(r, "removedNodes", D.list(has_key(more, "removed") ? more.removed : []))
+        put(r, "previousSibling", has_key(more, "before") ? D.wrap(more.before) : 0)
+        put(r, "nextSibling", has_key(more, "after") ? D.wrap(more.after) : 0)
+        put(r, "attributeName", has_key(more, "name") ? more.name : 0)
+        put(r, "attributeNamespace", has_key(more, "space") ? more.space : 0)
+        put(r, "oldValue", wants_old ? old : 0)
+        append(x.records, r)
+        wait_for(x)
+    }
+}
+
+proc wait_for(x) {
+    if x.waits {
+        return none
+    }
+    x.waits := true
+    append(WAITING, x)
+    if not QUEUED {
+        QUEUED := true
+        D.later()
+    }
+}
+
+proc moved(parent, added, removed, before, after) {
+    if ASKED > 0 {
+        record("childList", parent, interested(parent, "kids", "", 0), {added: added, removed: removed, before: before, after: after}, 0)
+    }
+}
+
+# `old` is null (0) for one that was not there.
+proc attribute(node, name, space, old) {
+    if ASKED > 0 {
+        record("attributes", node, interested(node, "attributes", name, space), {name: name, space: space}, old)
+    }
+}
+
+proc words(node, old) {
+    if ASKED > 0 {
+        record("characterData", node, interested(node, "words", "", 0), {}, old)
+    }
+}
+
+# The script has ended: everybody hears.
+proc hear() {
+    QUEUED := false
+    alloc now := WAITING
+    WAITING := []
+    # in the order in which they were made
+    for i in 1..length(now) {
+        alloc one := now[i]
+        alloc to := i
+        loop to > 0 and now[to - 1].no > one.no {
+            now[to] := now[to - 1]
+            to -= 1
+        }
+        now[to] := one
+    }
+    for x in now {
+        alloc records := x.records
+        x.records := []
+        x.waits := false
+        forget_late(x)
+        if length(records) > 0 {
+            D.guard(proc() { return X["call"](x.callback, x.h, [X["new_array"](records), x.h]) })
+        }
+    }
+}

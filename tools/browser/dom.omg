@@ -41,6 +41,10 @@ import "site.omg" as site
 import "csp.omg" as csp
 import "faces.omg" as faces
 import "lists.omg" as lists
+import "attrs.omg" as attrs
+import "children.omg" as children
+import "watch.omg" as watch
+import "walk.omg" as walk
 import "rows.omg" as rows
 import "checks.omg" as checks
 import "forms.omg" as forms
@@ -102,7 +106,9 @@ alloc C_URL := 41
 alloc C_HISTORY := 42
 alloc C_PARAMS := 43
 alloc C_LIST := 44
-alloc NCLASS := 13
+alloc C_WATCHER := 45
+alloc C_WALKER := 46
+alloc NCLASS := 15
 
 alloc NODES := []        # number -> node
 alloc PARENT := []       # number -> its parent's number, or -1
@@ -114,6 +120,7 @@ alloc QUEUE := []        # ... and the numbers still to look at
 alloc QN := 0
 alloc DOC := false       # the document on show
 alloc DOC_NID := 1       # its number; 0 is the window
+alloc OTHERS := false    # have scripts made other ones?
 alloc DIRTY := false     # the tree changed since the browser last asked
 alloc SHEETS := false    # a style sheet came, went or changed
 alloc SHEET_OBJ := {}    # the sheet object of each <style> that was asked for one
@@ -322,6 +329,31 @@ proc host_at(h, o, i) { return o[0] == C_LIST ? lists.at(o[3], i) : host_get(h, 
 proc node_at(id) { return NODES[id] }
 proc proto_named(name) { return P[name] }
 
+# The node behind a value, or false when it is none.
+proc node_or_false(v) { return is_node(v) ? NODES[H[v][3]] : false }
+
+proc node_beside(node, step) { return sibling(node, step, false) }
+
+# The same as insert_before() for a node that a script gave.
+proc insert_given(parent, node, ref) {
+    children.check(parent, node, ref, false, "insertBefore' on 'Node")
+    return insert_before(parent, node, ref)
+}
+
+# What the script of somebody who watches does wrong is no one else's business.
+proc guarded(call_it) {
+    try {
+        call_it()
+    } except e {
+        promise.report(caught(e))
+    }
+}
+
+proc n_hear(this, args) {
+    watch.hear()
+    return U
+}
+
 # Is k a property of the object itself, and not of its prototype?
 proc host_own(h, o, k) {
     if o[0] == 32 {
@@ -515,6 +547,7 @@ proc adopt(node, parent) {
         }
         if has_key(node, "frag") {
             node.content := adopt(node.frag, -1)
+            node.frag.host := id
         }
     }
     return id
@@ -532,6 +565,9 @@ proc proto_of(node) {
     alloc t := node.t
     if t == 1 {
         return P[faces.of(node.tag, has_key(node, "ns") ? node.ns : "")]
+    }
+    if t == 2 {
+        return P["Attr"]
     }
     if t == 3 {
         return P["Text"]
@@ -647,9 +683,11 @@ proc is_connected(node) {
 }
 
 alloc SPOT := []               # by number: where a node stood when last looked at
+alloc SHIFT := 0               # how far from there the last one of many was found
 
 # Where among parent's children is node? Looked for from where it stood the
-# last time, so that going through a long list costs little.
+# last time, and as far from there as the one before was, so that going
+# through a long list costs little although it has grown at its front.
 proc index_in(parent, node) {
     alloc id := node.nid
     if PARENT[id] != parent.nid {
@@ -657,14 +695,20 @@ proc index_in(parent, node) {
     }
     alloc kids := parent.kids
     alloc n := length(kids)
-    alloc up := SPOT[id]
-    if up >= n {
+    alloc is_long := n > 32
+    alloc up := SPOT[id] + (is_long ? SHIFT : 0)
+    if up > n {
         up := n
+    } elif up < 0 {
+        up := 0
     }
     alloc down := up - 1
     loop up < n or down >= 0 {
         if up < n {
             if kids[up].nid == id {
+                if is_long {
+                    SHIFT := up - SPOT[id]
+                }
                 SPOT[id] := up
                 return up
             }
@@ -672,6 +716,9 @@ proc index_in(parent, node) {
         }
         if down >= 0 {
             if kids[down].nid == id {
+                if is_long {
+                    SHIFT := down - SPOT[id]
+                }
                 SPOT[id] := down
                 return down
             }
@@ -764,7 +811,7 @@ proc find_parts(doc) {
 # A script that stands in the page and had nothing to run is given something.
 proc wake_script(node) {
     if not has_key(node, "ran") and not has_key(node, "parsed") and is_connected(node) {
-        notice(node, true)
+        append(WOKEN, node)
     }
 }
 
@@ -777,7 +824,7 @@ proc hear_meta(node) {
 }
 
 # Something in the subtree that matters beyond the tree itself: a
-# style sheet, or a script that has not run.
+# style sheet, or a script that has not run (see run_woken).
 proc notice(node, added) {
     if node.t != 1 {
         return true
@@ -797,12 +844,8 @@ proc notice(node, added) {
             dict_delete(node, "told")
         }
     } elif tag == "script" {
-        if added and starts(node) {
-            if has_key(node.attrs, "src") {
-                append(TASKS, [0, node])
-            } else {
-                run_script_node(node, false)
-            }
+        if added {
+            append(WOKEN, node)
         }
         return true
     }
@@ -814,8 +857,37 @@ proc notice(node, added) {
     return true
 }
 
+alloc WOKEN := []              # the scripts that have come into the page and not had their turn
+
+# What has come into the page is all there: its scripts run now, one after the
+# other, those that the ones before them have not taken out again.
+proc run_woken() {
+    if length(WOKEN) == 0 {
+        return none
+    }
+    alloc now := WOKEN
+    WOKEN := []
+    for node in now {
+        if is_connected(node) and starts(node) {
+            if has_key(node.attrs, "src") {
+                append(TASKS, [0, node])
+            } else {
+                run_script_node(node, false)
+            }
+        }
+    }
+}
+
+# Every change of the tree goes through the next few procs. DOM standard,
+# "Mutation algorithms": those who watch the page (watch.omg) are told of one
+# change once, however many nodes it moves; and scripts among them run when all
+# of them are where they belong.
+
 # Take a node out of its parent.
-proc detach(node) {
+proc detach(node) { return take_out(node, true) }
+
+# ... and when not `told`, as a part of something that tells of it itself.
+proc take_out(node, told) {
     leave_focus(node)
     alloc pid := PARENT[node.nid]
     if pid < 0 {
@@ -823,15 +895,12 @@ proc detach(node) {
     }
     alloc parent := NODES[pid]
     alloc i := index_in(parent, node)
-    if i >= 0 {
-        # (a new list: who goes through the old one is not disturbed)
-        parent.kids := parent.kids[:i] + parent.kids[i + 1:]
-    }
+    alloc before := i > 0 ? parent.kids[i - 1] : false
+    alloc after := i + 1 < length(parent.kids) ? parent.kids[i + 1] : false
+    walk.leaves(node)
+    list_pop(parent.kids, i)
     alloc was := is_connected(parent)
-    PARENT[node.nid] := -1
-    if node.t == 1 {
-        node.ei := 1
-    }
+    set_free(node, parent)
     touched(parent)
     if was {
         notice(node, false)
@@ -842,89 +911,165 @@ proc detach(node) {
             menus.fill(menu)
         }
     }
+    if watch.is_asked() {
+        watch.leaves(node, parent)
+        if told {
+            watch.moved(parent, [], [node], before, after)
+        }
+    }
     return true
 }
 
-# Put `node` among parent's children, in front of `ref` (at the end
-# when ref is false). A fragment gives its children instead.
-proc insert_before(parent, node, ref) {
-    if parent.t == 3 or parent.t == 8 {
-        dom_error("HierarchyRequestError", "This node type does not support this method.")
-    }
-    if node.t == 11 {
-        alloc moving := node.kids
-        node.kids := []
-        for k in moving {
-            PARENT[k.nid] := -1
-        }
-        for k2 in moving {
-            insert_before(parent, k2, ref)
-        }
-        return node
-    }
-    if node.t == 9 {
-        dom_error("HierarchyRequestError", "A document cannot be put inside a node.")
-    }
-    # a node cannot go inside itself
-    alloc up := parent.nid
-    loop up >= 0 {
-        if up == node.nid {
-            dom_error("HierarchyRequestError", "The new child element contains the parent.")
-        }
-        up := PARENT[up]
-    }
-    if ref != false and ref.nid == node.nid {
-        # in front of itself: where it is
-        return node
-    }
-    detach(node)
-    alloc kids := parent.kids
-    alloc at := length(kids)
-    if ref != false {
-        at := index_in(parent, ref)
-        if at < 0 {
-            dom_error("NotFoundError", "The node before which the new node is to be inserted is not a child of this node.")
+# A node that was one of the children of `parent` stands nowhere now.
+proc set_free(node, parent) {
+    if OTHERS {
+        alloc doc := document_of(parent)
+        if doc.nid != DOC_NID {
+            node.doc := doc.nid
         }
     }
-    if at == length(kids) {
-        append(kids, node)
-    } else {
-        parent.kids := kids[:at] + [node] + kids[at:]
+    PARENT[node.nid] := -1
+    if node.t == 1 {
+        node.ei := 1
     }
-    SPOT[node.nid] := at
-    PARENT[node.nid] := parent.nid
-    if has_radios {
-        note_radios(node)
-    }
-    touched(parent)
-    if is_connected(parent) {
-        notice(node, true)
-    }
-    if node.t == 1 and node.tag == "option" and (has_key(node, "on") ? node.on : has_key(node.attrs, "selected")) {
-        # chosen already: the one that was is not any more
-        alloc menu := menu_around(parent)
-        if menu != false {
-            menus.set(menu, node, true)
-        }
-    }
-    return node
 }
 
-proc remove_all(parent) {
-    for k in FOCUS == false ? [] : parent.kids {
-        leave_focus(k)
+# The nodes that `node` stands for, taken out of where they are: it, or the
+# children of a fragment.
+proc set_loose(node) {
+    if node.t != 11 {
+        take_out(node, true)
+        return [node]
+    }
+    alloc nodes := node.kids
+    if length(nodes) > 0 {
+        empty(node)
+        watch.moved(node, [], nodes, false, false)
+    }
+    return nodes
+}
+
+# All children go.
+proc empty(parent) {
+    if FOCUS != false {
+        for k in [k for k in parent.kids] {
+            leave_focus(k)
+        }
+    }
+    if walk.is_in(parent) {
+        # who stands on one of them steps aside, one after the other
+        loop length(parent.kids) > 0 {
+            take_out(parent.kids[0], false)
+        }
+        return true
     }
     alloc was := is_connected(parent)
     alloc old := parent.kids
     parent.kids := []
     for k in old {
-        PARENT[k.nid] := -1
+        set_free(k, parent)
         if was {
             notice(k, false)
+        }
+        if watch.is_asked() {
+            watch.leaves(k, parent)
         }
     }
     touched(parent)
     return true
+}
+
+# Nodes that stand nowhere come among the children of `parent`.
+proc settle(parent, nodes, at) {
+    if length(nodes) == 0 {
+        return true
+    }
+    if at == length(parent.kids) {
+        for node in nodes {
+            append(parent.kids, node)
+        }
+    } else {
+        parent.kids := parent.kids[:at] + nodes + parent.kids[at:]
+    }
+    for i, node in nodes {
+        SPOT[node.nid] := at + i
+        PARENT[node.nid] := parent.nid
+        if has_key(node, "doc") {
+            dict_delete(node, "doc")
+        }
+        if has_radios {
+            note_radios(node)
+        }
+    }
+    touched(parent)
+    alloc is_there := is_connected(parent)
+    for node in nodes {
+        if is_there {
+            notice(node, true)
+        }
+        if node.t == 1 and node.tag == "option" and (has_key(node, "on") ? node.on : has_key(node.attrs, "selected")) {
+            # chosen already: the one that was is not any more
+            alloc menu := menu_around(parent)
+            if menu != false {
+                menus.set(menu, node, true)
+            }
+        }
+    }
+    return true
+}
+
+# Put `node` among parent's children, in front of `ref` (at the end when ref is
+# false). A fragment gives its children instead. Whether it may stand there
+# has been looked at (children.check).
+proc insert_before(parent, node, ref) {
+    if ref != false and ref.nid == node.nid {
+        ref := sibling(node, 1, false)
+    }
+    alloc nodes := set_loose(node)
+    if length(nodes) == 0 {
+        return node
+    }
+    alloc at := ref == false ? length(parent.kids) : index_in(parent, ref)
+    alloc before := at > 0 ? parent.kids[at - 1] : false
+    settle(parent, nodes, at)
+    watch.moved(parent, nodes, [], before, ref)
+    run_woken()
+    return node
+}
+
+# ... and in the place of `old`, which is one of them.
+proc replace_with(parent, node, old) {
+    if node.nid == old.nid {
+        insert_before(parent, node, node)
+        return none
+    }
+    # (the standard takes the old one out first, browsers do not)
+    alloc nodes := set_loose(node)
+    alloc before := sibling(old, -1, false)
+    alloc after := sibling(old, 1, false)
+    take_out(old, false)
+    settle(parent, nodes, after == false ? length(parent.kids) : index_in(parent, after))
+    watch.moved(parent, nodes, [old], before, after)
+    run_woken()
+}
+
+# ... and in the place of all of them; `node` can be false for nothing.
+proc fill_with(parent, node) {
+    alloc old := [k for k in parent.kids]
+    empty(parent)
+    alloc nodes := node == false ? [] : set_loose(node)
+    settle(parent, nodes, 0)
+    if length(old) + length(nodes) > 0 {
+        watch.moved(parent, nodes, old, false, false)
+    }
+    run_woken()
+}
+
+# Nodes that stand nowhere, as a fragment.
+proc in_fragment(nodes) {
+    alloc frag := new_fragment()
+    settle(frag, nodes, 0)
+    return frag
 }
 
 proc new_text(s) {
@@ -991,27 +1136,52 @@ proc fragment_nodes(text, context, scripts) {
     return nodes
 }
 
+# The text of a node that is one.
+proc set_words(node, s) {
+    alloc old := node.text
+    node.text := s
+    DIRTY := true
+    VERSION := VERSION + 1
+    alloc p := parent_of(node)
+    if p != false and p.t == 1 {
+        if p.tag == "style" {
+            SHEETS := true
+            if has_key(p, "rules") {
+                p.rules_of := false
+            }
+        } elif p.tag == "script" {
+            wake_script(p)
+        }
+    }
+    watch.words(node, old)
+    run_woken()
+}
+
 proc set_text_content(node, s) {
     if node.t == 3 or node.t == 8 {
-        node.text := s
-        DIRTY := true
-        VERSION := VERSION + 1
-        alloc p := parent_of(node)
-        if p != false and p.t == 1 and p.tag == "style" {
-            SHEETS := true
+        set_words(node, s)
+    } elif node.t == 2 {
+        attrs.set_text(node, s)
+    } elif node.t == 1 or node.t == 11 {
+        if not watch.is_asked() and s != "" and length(node.kids) == 1 and node.kids[0].t == 3 and node.kids[0].text == s {
+            return true                  # (as in Chromium)
         }
-        return true
-    }
-    remove_all(node)
-    if s != "" {
-        insert_before(node, new_text(s), false)
+        fill_with(node, s == "" ? false : new_text(s))
     }
     return true
 }
 
 proc copy_node(node, deep) {
+    if node.t == 2 {
+        return attrs.copy_of(node)
+    }
     if node.t == 3 or node.t == 8 or node.t == 10 {
         alloc tcopy := {**node}
+        for name in ["watchers", "doc"] {
+            if has_key(tcopy, name) {
+                dict_delete(tcopy, name)
+            }
+        }
         if node.t != 3 {
             tcopy.kids := []
         }
@@ -1020,13 +1190,15 @@ proc copy_node(node, deep) {
     }
     alloc out := false
     if node.t == 1 {
-        alloc attrs := {}
-        for name, val in node.attrs {
-            attrs[name] := val
+        alloc texts := {**node.attrs}
+        out := html.element(node.tag, texts)
+        for name in ["ns", "prefix"] {
+            if has_key(node, name) {
+                out[name] := node[name]
+            }
         }
-        out := html.element(node.tag, attrs)
-        if has_key(node, "ns") {
-            out.ns := node.ns
+        if has_key(node, "spaces") {
+            out.spaces := {**node.spaces}
         }
         if has_key(node, "value") {
             out.value := node.value
@@ -1062,6 +1234,7 @@ proc copy_node(node, deep) {
             alloc fc := copy_node(NODES[node.content], true)
             out.content := fc.nid
             out.frag := fc
+            fc.host := id
         }
     }
     return out
@@ -1269,6 +1442,10 @@ proc collect(node, tag, cls, out) {
 # --- attributes -----------------------------------------------------------------------------
 
 proc set_attr(node, name, value) {
+    if watch.is_asked() {
+        alloc space := attrs.space_of(node, name)
+        watch.attribute(node, attrs.local_of(node, name), space == "" ? 0 : space, has_key(node.attrs, name) ? node.attrs[name] : 0)
+    }
     if name == "id" or name == "name" {
         alloc names := name == "id" ? IDS : NAMES
         if has_key(node.attrs, name) {
@@ -1291,6 +1468,7 @@ proc set_attr(node, name, value) {
         hear_meta(node)
     } elif node.tag == "script" and name == "src" {
         wake_script(node)
+        run_woken()
     } elif node.tag == "option" and name == "selected" and not has_key(node, "firm") {
         alloc menu := menu_of(node)
         if menu != false {
@@ -1320,7 +1498,13 @@ proc remove_attr(node, name) {
     if name == "id" or name == "name" {
         note_name(name == "id" ? IDS : NAMES, node.attrs[name], node.nid, false)
     }
+    if watch.is_asked() {
+        alloc space := attrs.space_of(node, name)
+        watch.attribute(node, attrs.local_of(node, name), space == "" ? 0 : space, node.attrs[name])
+    }
+    alloc old := node.attrs[name]
     dict_delete(node.attrs, name)
+    attrs.gone(node, name, old)
     if has_key(ON_NAMES, name) {
         new_handler(node, name, false)
     }
@@ -1352,7 +1536,10 @@ proc g_node_type(h, node) { return has_key(node, "target") ? 7.0 : float(node.t)
 proc g_node_name(h, node) {
     alloc t := node.t
     if t == 1 {
-        return u.upper(node.tag)
+        return g_tag_name(h, node)
+    }
+    if t == 2 {
+        return node.name
     }
     if t == 3 {
         return "#text"
@@ -1373,12 +1560,12 @@ proc g_node_value(h, node) {
     if node.t == 3 or node.t == 8 {
         return node.text
     }
-    return 0
+    return node.t == 2 ? attrs.text_of(node) : 0
 }
 
 proc s_node_value(h, node, v) {
-    if node.t == 3 or node.t == 8 {
-        set_text_content(node, to_str(v))
+    if node.t in [2, 3, 8] {
+        set_text_content(node, is_nullish(v) ? "" : to_str(v))
     }
 }
 
@@ -1471,8 +1658,11 @@ proc g_next_sibling(h, node) {
 }
 
 proc g_text_content(h, node) {
-    if node.t == 9 {
+    if node.t == 9 or node.t == 10 {
         return 0
+    }
+    if node.t == 2 {
+        return attrs.text_of(node)
     }
     return html.text_of(node)
 }
@@ -1489,15 +1679,37 @@ proc s_text_content(h, node, v) {
 }
 
 proc g_owner_document(h, node) {
-    if node.t == 9 {
-        return 0
-    }
-    return wrap(DOC)
+    return node.t == 9 ? 0 : wrap(document_of(node))
 }
 
-proc g_is_connected(h, node) {
-    return is_connected(node)
+# The document that a node belongs to: the one that it is in, or was last, or
+# that made it.
+proc document_of(node) {
+    alloc top := top_of(node)
+    if top.t == 2 and top.owner >= 0 {
+        return document_of(NODES[top.owner])
+    }
+    return top.t == 9 ? top : (has_key(top, "doc") and type_of(NODES[top.doc]) == 6 ? NODES[top.doc] : DOC)
 }
+
+proc top_of(node) {
+    alloc id := node.nid
+    loop PARENT[id] >= 0 {
+        id := PARENT[id]
+    }
+    return NODES[id]
+}
+
+# The object of a node that a document has just made.
+proc made_by(this, node) {
+    alloc doc := is_node(this) ? NODES[H[this][3]] : DOC
+    if doc.t == 9 and doc.nid != DOC_NID {
+        node.doc := doc.nid
+    }
+    return wrap(node)
+}
+
+proc g_is_connected(h, node) { return top_of(node).t == 9 }
 
 proc g_base_uri(h, node) {
     return BASE
@@ -1506,7 +1718,8 @@ proc g_base_uri(h, node) {
 # -- elements
 
 proc g_tag_name(h, node) {
-    return has_key(node, "ns") ? html.proper(node.tag) : u.upper(node.tag)
+    alloc before := has_key(node, "prefix") ? node.prefix + ":" : ""
+    return has_key(node, "ns") ? before + html.proper(node.tag) : u.upper(before + node.tag)
 }
 
 proc g_local_name(h, node) {
@@ -1631,10 +1844,7 @@ proc set_inner_html(node, text) {
         }
     }
     alloc nodes := fragment_nodes(text, context, "dead")
-    remove_all(node)
-    for n in nodes {
-        insert_before(node, n, false)
-    }
+    fill_with(node, in_fragment(nodes))
     return true
 }
 
@@ -1655,14 +1865,10 @@ proc s_outer_html(h, node, v) {
     if p == false {
         return true
     }
-    alloc context := "div"
-    if p.t == 1 {
-        context := p
+    if p.t == 9 {
+        dom_error("NoModificationAllowedError", "Failed to set the 'outerHTML' property on 'Element': This element's parent is a Document, which may not be modified.")
     }
-    for n in fragment_nodes(to_str(v), context, "dead") {
-        insert_before(p, n, node)
-    }
-    detach(node)
+    replace_with(p, in_fragment(fragment_nodes(type_of(v) == 2 and v == 0 ? "" : to_str(v), p.t == 1 ? p : "div", "dead")), node)
 }
 
 proc visible_text(node, parts) {
@@ -1738,20 +1944,7 @@ proc g_child_element_count(h, node) {
     return float(length(element_kids(node)))
 }
 
-proc g_attributes(h, node) {
-    alloc out := []
-    for name, val in node.attrs {
-        alloc a := new_object()
-        put(a, "name", name)
-        put(a, "nodeName", name)
-        put(a, "localName", name)
-        put(a, "value", val)
-        put(a, "nodeValue", val)
-        put(a, "specified", true)
-        append(out, a)
-    }
-    return new_array(out)
-}
+proc g_attributes(h, node) { return live_list(h, node, "@@attributes", attrs.all_of, 0, lists.ANY, "NamedNodeMap") }
 
 proc set_bool_attr(node, name, on) {
     if on {
@@ -1893,8 +2086,23 @@ proc s_outer_text(h, node, v) {
     if up == false {
         dom_error("NoModificationAllowedError", "Failed to set the 'outerText' property on 'HTMLElement': The element has no parent.")
     }
-    insert_before(up, new_text(to_str(v)), node)
-    detach(node)
+    alloc text := type_of(v) == 2 and v == 0 ? "" : to_str(v)
+    alloc before := sibling(node, -1, false)
+    alloc after := sibling(node, 1, false)
+    replace_with(up, text == "" ? new_text("") : in_lines(text), node)
+    if after != false {
+        join_texts(sibling(after, -1, false))
+    }
+    join_texts(before)
+}
+
+# A text takes in the one behind it.
+proc join_texts(node) {
+    alloc next := node == false or node.t != 3 ? false : sibling(node, 1, false)
+    if next != false and next.t == 3 {
+        set_words(node, node.text + next.text)
+        detach(next)
+    }
 }
 
 proc g_prefix(h, node) { return has_key(node, "prefix") ? node.prefix : 0 }
@@ -2253,13 +2461,6 @@ proc form_of(node) {
         p := parent_of(p)
     }
     return false
-}
-
-proc top_of(node) {
-    loop PARENT[node.nid] >= 0 {
-        node := NODES[PARENT[node.nid]]
-    }
-    return node
 }
 
 # The controls that belong to a form: not all need to stand in it.
@@ -3204,7 +3405,7 @@ proc g_data(h, node) {
 }
 
 proc s_data(h, node, v) {
-    set_text_content(node, to_str(v))
+    set_text_content(node, type_of(v) == 2 and v == 0 ? "" : to_str(v))
 }
 
 proc g_text_length(h, node) { return float(length(node.text)) }
@@ -3539,8 +3740,8 @@ proc style_put(node, name, value) {
     if done == false and value != "" {
         append(out, [name, value])
     }
-    if length(out) == 0 and has_key(node.attrs, "style") == false {
-        return true
+    if out == decls {
+        return true                  # nothing new: no attribute changes
     }
     set_style(node, decls_text(out))
     return true
@@ -4067,55 +4268,6 @@ proc arg_node(args, i, what) {
     throw_type("Failed to execute '" + what + "' on 'Node': parameter " + (i + 1) + " is not of type 'Node'.")
 }
 
-# For append() and its like: a node as it is, anything else as text.
-proc node_or_text(v) {
-    if is_node(v) {
-        return NODES[H[v][3]]
-    }
-    return new_text(to_str(v))
-}
-
-proc n_append_child(this, args) {
-    alloc parent := node_of(this, "appendChild")
-    insert_before(parent, arg_node(args, 0, "appendChild"), false)
-    return args[0]
-}
-
-proc n_insert_before(this, args) {
-    alloc parent := node_of(this, "insertBefore")
-    alloc node := arg_node(args, 0, "insertBefore")
-    alloc ref := false
-    if is_node(arg(args, 1)) {
-        ref := NODES[H[args[1]][3]]
-    }
-    insert_before(parent, node, ref)
-    return args[0]
-}
-
-proc n_remove_child(this, args) {
-    alloc parent := node_of(this, "removeChild")
-    alloc node := arg_node(args, 0, "removeChild")
-    if PARENT[node.nid] != parent.nid {
-        dom_error("NotFoundError", "Failed to execute 'removeChild' on 'Node': The node to be removed is not a child of this node.")
-    }
-    detach(node)
-    return args[0]
-}
-
-proc n_replace_child(this, args) {
-    alloc parent := node_of(this, "replaceChild")
-    alloc node := arg_node(args, 0, "replaceChild")
-    alloc old := arg_node(args, 1, "replaceChild")
-    if PARENT[old.nid] != parent.nid {
-        dom_error("NotFoundError", "Failed to execute 'replaceChild' on 'Node': The node to be replaced is not a child of this node.")
-    }
-    if old.nid != node.nid {
-        insert_before(parent, node, old)
-        detach(old)
-    }
-    return args[1]
-}
-
 proc n_clone_node(this, args) {
     alloc node := node_of(this, "cloneNode")
     return wrap(copy_node(node, to_bool(arg(args, 0))))
@@ -4144,174 +4296,12 @@ proc n_has_child_nodes(this, args) {
     return length(kids_of(node_of(this, "hasChildNodes"))) > 0
 }
 
-proc n_remove(this, args) {
-    detach(node_of(this, "remove"))
-    return U
-}
-
-proc n_append(this, args) {
-    alloc parent := node_of(this, "append")
-    for a in args {
-        insert_before(parent, node_or_text(a), false)
-    }
-    return U
-}
-
-proc n_prepend(this, args) {
-    alloc parent := node_of(this, "prepend")
-    alloc first := false
-    if length(parent.kids) > 0 {
-        first := parent.kids[0]
-    }
-    for a in args {
-        insert_before(parent, node_or_text(a), first)
-    }
-    return U
-}
-
-proc n_before(this, args) {
-    alloc node := node_of(this, "before")
-    alloc parent := parent_of(node)
-    if parent == false {
-        return U
-    }
-    for a in args {
-        insert_before(parent, node_or_text(a), node)
-    }
-    return U
-}
-
-proc n_after(this, args) {
-    alloc node := node_of(this, "after")
-    alloc parent := parent_of(node)
-    if parent == false {
-        return U
-    }
-    alloc ref := sibling(node, 1, false)
-    for a in args {
-        insert_before(parent, node_or_text(a), ref)
-    }
-    return U
-}
-
-proc n_replace_with(this, args) {
-    alloc node := node_of(this, "replaceWith")
-    alloc parent := parent_of(node)
-    if parent == false {
-        return U
-    }
-    for a in args {
-        insert_before(parent, node_or_text(a), node)
-    }
-    detach(node)
-    return U
-}
-
-proc n_replace_children(this, args) {
-    alloc parent := node_of(this, "replaceChildren")
-    remove_all(parent)
-    for a in args {
-        insert_before(parent, node_or_text(a), false)
-    }
-    return U
-}
-
 proc el_of(this, what) {
     alloc node := node_of(this, what)
     if node.t != 1 {
         throw_type("Failed to execute '" + what + "': the node is not an Element")
     }
     return node
-}
-
-proc n_get_attribute(this, args) {
-    alloc node := el_of(this, "getAttribute")
-    alloc name := u.lower(to_str(arg(args, 0)))
-    if has_key(node.attrs, name) {
-        return node.attrs[name]
-    }
-    return 0
-}
-
-proc n_set_attribute(this, args) {
-    alloc node := el_of(this, "setAttribute")
-    set_attr(node, u.lower(to_str(arg(args, 0))), to_str(arg(args, 1)))
-    return U
-}
-
-proc n_remove_attribute(this, args) {
-    alloc node := el_of(this, "removeAttribute")
-    remove_attr(node, u.lower(to_str(arg(args, 0))))
-    return U
-}
-
-proc n_has_attribute(this, args) {
-    alloc node := el_of(this, "hasAttribute")
-    return has_key(node.attrs, u.lower(to_str(arg(args, 0))))
-}
-
-proc n_toggle_attribute(this, args) {
-    alloc node := el_of(this, "toggleAttribute")
-    alloc name := u.lower(to_str(arg(args, 0)))
-    alloc want := has_key(node.attrs, name) == false
-    if length(args) > 1 and type_of(args[1]) != 0 {
-        want := to_bool(args[1])
-    }
-    if want {
-        if has_key(node.attrs, name) == false {
-            set_attr(node, name, "")
-        }
-    } else {
-        remove_attr(node, name)
-    }
-    return want
-}
-
-proc n_get_attribute_names(this, args) {
-    return new_array(dict_keys(el_of(this, "getAttributeNames").attrs))
-}
-
-proc n_has_attributes(this, args) {
-    return length(el_of(this, "hasAttributes").attrs) > 0
-}
-
-proc n_get_attribute_node(this, args) {
-    alloc node := el_of(this, "getAttributeNode")
-    alloc name := u.lower(to_str(arg(args, 0)))
-    if has_key(node.attrs, name) == false {
-        return 0
-    }
-    alloc a := new_object()
-    put(a, "name", name)
-    put(a, "value", node.attrs[name])
-    put(a, "specified", true)
-    return a
-}
-
-# The same with a namespace in front, which is not looked at.
-proc local_name(v) {
-    alloc name := to_str(v)
-    alloc at := str_find(name, ":")
-    if at >= 0 {
-        name := name[at + 1:]
-    }
-    return u.lower(name)
-}
-
-proc n_get_attribute_ns(this, args) {
-    return n_get_attribute(this, [local_name(arg(args, 1))])
-}
-
-proc n_set_attribute_ns(this, args) {
-    return n_set_attribute(this, [local_name(arg(args, 1)), arg(args, 2)])
-}
-
-proc n_remove_attribute_ns(this, args) {
-    return n_remove_attribute(this, [local_name(arg(args, 1))])
-}
-
-proc n_has_attribute_ns(this, args) {
-    return n_has_attribute(this, [local_name(arg(args, 1))])
 }
 
 proc n_query_selector(this, args) {
@@ -4388,73 +4378,6 @@ proc n_get_element_by_id(this, args) {
         return 0
     }
     return wrap(find_id(node, id))
-}
-
-proc n_insert_adjacent_html(this, args) {
-    alloc node := el_of(this, "insertAdjacentHTML")
-    alloc where := u.lower(to_str(arg(args, 0)))
-    alloc text := to_str(arg(args, 1))
-    alloc parent := node
-    alloc ref := false
-    if where == "beforebegin" or where == "afterend" {
-        parent := parent_of(node)
-        if parent == false {
-            dom_error("NoModificationAllowedError", "The element has no parent.")
-        }
-        ref := node
-        if where == "afterend" {
-            ref := sibling(node, 1, false)
-        }
-    } elif where == "afterbegin" {
-        if length(node.kids) > 0 {
-            ref := node.kids[0]
-        }
-    } elif where != "beforeend" {
-        dom_error("SyntaxError", "The value provided ('" + where + "') is not one of 'beforebegin', 'afterbegin', 'beforeend', or 'afterend'.")
-    }
-    alloc context := "div"
-    if parent.t == 1 {
-        context := parent
-    }
-    for n in fragment_nodes(text, context, "dead") {
-        insert_before(parent, n, ref)
-    }
-    return U
-}
-
-proc insert_adjacent(node, where, what) {
-    if where == "beforebegin" or where == "afterend" {
-        alloc parent := parent_of(node)
-        if parent == false {
-            return false
-        }
-        if where == "afterend" {
-            insert_before(parent, what, sibling(node, 1, false))
-        } else {
-            insert_before(parent, what, node)
-        }
-    } elif where == "afterbegin" {
-        alloc first := false
-        if length(node.kids) > 0 {
-            first := node.kids[0]
-        }
-        insert_before(node, what, first)
-    } else {
-        insert_before(node, what, false)
-    }
-    return true
-}
-
-proc n_insert_adjacent_element(this, args) {
-    alloc node := el_of(this, "insertAdjacentElement")
-    insert_adjacent(node, u.lower(to_str(arg(args, 0))), arg_node(args, 1, "insertAdjacentElement"))
-    return arg(args, 1)
-}
-
-proc n_insert_adjacent_text(this, args) {
-    alloc node := el_of(this, "insertAdjacentText")
-    insert_adjacent(node, u.lower(to_str(arg(args, 0))), new_text(to_str(arg(args, 1))))
-    return U
 }
 
 proc new_rect(x, y, w, h) {
@@ -4852,83 +4775,11 @@ proc n_compare_document_position(this, args) {
 
 proc n_get_root_node(this, args) {
     alloc node := node_of(this, "getRootNode")
-    alloc id := node.nid
-    loop PARENT[id] >= 0 {
-        id := PARENT[id]
-    }
-    return wrap(NODES[id])
+    return wrap(top_of(node))
 }
 
 proc n_is_same_node(this, args) {
     return is_node(arg(args, 0)) and H[args[0]][3] == node_of(this, "isSameNode").nid
-}
-
-proc n_is_equal_node(this, args) {
-    alloc a := node_of(this, "isEqualNode")
-    if is_node(arg(args, 0)) == false {
-        return false
-    }
-    alloc b := NODES[H[args[0]][3]]
-    return a.t == b.t and html.outer_html(a) == html.outer_html(b)
-}
-
-proc n_normalize(this, args) {
-    alloc node := node_of(this, "normalize")
-    if node.t == 3 or node.t == 8 {
-        return U
-    }
-    alloc out := []
-    alloc last := false
-    for k in node.kids {
-        if k.t == 3 {
-            if k.text == "" {
-                PARENT[k.nid] := -1
-            } elif last != false {
-                last.text := last.text + k.text
-                PARENT[k.nid] := -1
-            } else {
-                last := k
-                append(out, k)
-            }
-        } else {
-            last := false
-            append(out, k)
-            if k.t == 1 {
-                n_normalize(wrap(k), [])
-            }
-        }
-    }
-    node.kids := out
-    touched(node)
-    return U
-}
-
-proc n_split_text(this, args) {
-    alloc node := node_of(this, "splitText")
-    if node.t != 3 {
-        throw_type("Failed to execute 'splitText': the node is not a Text")
-    }
-    alloc cps := utf8.cps(node.text)
-    alloc at := int(to_integer(arg(args, 0)))
-    if at < 0 or at > length(cps) {
-        dom_error("IndexSizeError", "The offset is larger than the text's length.")
-    }
-    alloc rest := new_text(utf8.encode_range(cps, at, length(cps)))
-    node.text := utf8.encode_range(cps, 0, at)
-    alloc parent := parent_of(node)
-    if parent != false {
-        insert_before(parent, rest, sibling(node, 1, false))
-    }
-    DIRTY := true
-    return wrap(rest)
-}
-
-proc n_append_data(this, args) {
-    alloc node := node_of(this, "appendData")
-    if node.t == 3 or node.t == 8 {
-        set_text_content(node, node.text + to_str(arg(args, 0)))
-    }
-    return U
 }
 
 proc link_href(node) {
@@ -4950,35 +4801,49 @@ proc n_play(this, args) {
 
 # -- the document's own
 
+alloc TAGS := {}               # names that have been found to be good
+
 proc n_create_element(this, args) {
-    alloc name := u.lower(to_str(arg(args, 0)))
-    if name == "" {
-        dom_error("InvalidCharacterError", "The tag name provided ('') is not a valid name.")
+    if length(args) == 0 {
+        throw_type("Failed to execute 'createElement' on 'Document': 1 argument required, but only 0 present.")
     }
-    return wrap(new_element(name))
+    alloc name := u.lower(to_str(args[0]))
+    if not has_key(TAGS, name) {
+        if name == "" or attrs.wrong_in_tag(name) != "" {
+            dom_error("InvalidCharacterError", f"Failed to execute 'createElement' on 'Document': The tag name provided ('{name}') is not a valid name.")
+        }
+        if length(TAGS) > 5000 {
+            TAGS := {}
+        }
+        TAGS[name] := true
+    }
+    return made_by(this, new_element(name))
 }
 
 alloc SPACES := {svg: "http://www.w3.org/2000/svg", math: "http://www.w3.org/1998/Math/MathML"}
 
 proc n_create_element_ns(this, args) {
-    alloc node := new_element(local_name(arg(args, 1)))
-    alloc space := to_str(arg(args, 0))
+    alloc [space, prefix, local] := attrs.tag_parts(arg(args, 0), to_str(arg(args, 1)))
+    alloc node := new_element(u.lower(local))
     for name, v in SPACES {
         if space == v {
             node.ns := name
         }
     }
-    return wrap(node)
+    if prefix != "" {
+        node.prefix := prefix
+    }
+    return made_by(this, node)
 }
 
 proc n_create_text_node(this, args) {
-    return wrap(new_text(to_str(arg(args, 0))))
+    return made_by(this, new_text(to_str(arg(args, 0))))
 }
 
 proc n_create_comment(this, args) {
     alloc node := {t: 8, text: to_str(arg(args, 0)), kids: []}
     register(node, -1)
-    return wrap(node)
+    return made_by(this, node)
 }
 
 proc new_fragment() {
@@ -4988,7 +4853,7 @@ proc new_fragment() {
 }
 
 proc n_create_document_fragment(this, args) {
-    return wrap(new_fragment())
+    return made_by(this, new_fragment())
 }
 
 proc find_name(node, want) { return [el for el in of_name(NAMES, want, node) if not has_key(el, "ns")] }
@@ -5028,6 +4893,7 @@ proc read_on() {
 # What the parser has made since the last time is known here from now on.
 proc settle_news() {
     alloc [fresh, grown] := tree.news()
+    alloc came := {}                     # for those who watch: what stands at a new place
     for node in fresh {
         if has_key(node, "nid") {
             restyle(node)                # <body> once more, with other attributes
@@ -5042,6 +4908,7 @@ proc settle_news() {
             node.ne := 0
             if has_key(node, "frag") {
                 node.content := register(node.frag, -1)
+                node.frag.host := node.nid
             }
             if node.tag == "script" {
                 node.parsed := true
@@ -5049,10 +4916,16 @@ proc settle_news() {
         }
     }
     for up in grown {
-        for k in up.kids {
+        for i, k in up.kids {
+            if watch.is_asked() and PARENT[k.nid] != up.nid {
+                came[f"{k.nid}"] := [up, i]
+            }
             PARENT[k.nid] := up.nid
         }
         touched(up)
+    }
+    if length(came) > 0 {
+        tell_news(fresh, came)
     }
     for node in fresh {
         if node.t == 1 and is_connected(node) {
@@ -5066,6 +4939,22 @@ proc settle_news() {
                 BASE := HOST["learn"]()
             }
         }
+    }
+}
+
+# What the parser has put into the page, one after the other, for those who
+# watch it.
+proc tell_news(fresh, came) {
+    for node in fresh {
+        if not has_key(came, f"{node.nid}") {
+            continue
+        }
+        alloc [up, at] := came[f"{node.nid}"]
+        alloc after := at + 1
+        loop after < length(up.kids) and has_key(came, f"{up.kids[after].nid}") {
+            after += 1
+        }
+        watch.moved(up, [node], [], at > 0 ? up.kids[at - 1] : false, after < length(up.kids) ? up.kids[after] : false)
     }
 }
 
@@ -5158,7 +5047,7 @@ proc open_anew() {
             put(I[0], key, 0)
         }
     }
-    remove_all(DOC)
+    fill_with(DOC, false)
     tree.begin_in(DOC, bytes_repeat(0, 0), DOC.scripts)
     find_parts(DOC)
     tree.keep_open(true)
@@ -5209,12 +5098,23 @@ proc go_on_written() {
 }
 
 proc n_import_node(this, args) {
-    return wrap(copy_node(arg_node(args, 0, "importNode"), to_bool(arg(args, 1))))
+    alloc node := arg_node(args, 0, "importNode")
+    if node.t == 9 {
+        dom_error("NotSupportedError", "Failed to execute 'importNode' on 'Document': The node provided is a document, which may not be imported.")
+    }
+    return made_by(this, copy_node(node, to_bool(arg(args, 1))))
 }
 
 proc n_adopt_node(this, args) {
-    detach(arg_node(args, 0, "adoptNode"))
-    return args[0]
+    alloc node := arg_node(args, 0, "adoptNode")
+    if node.t == 9 {
+        dom_error("NotSupportedError", "Failed to execute 'adoptNode' on 'Document': The node provided is of type '#document', which may not be adopted.")
+    }
+    detach(node)
+    if has_key(node, "doc") {
+        dict_delete(node, "doc")
+    }
+    return made_by(this, node)
 }
 
 proc n_element_from_point(this, args) {
@@ -5225,11 +5125,7 @@ proc n_element_from_point(this, args) {
 }
 
 proc n_range_fragment(this, args) {
-    alloc frag := new_fragment()
-    for n in fragment_nodes(to_str(arg(args, 0)), "div", "free") {
-        insert_before(frag, n, false)
-    }
-    return wrap(frag)
+    return wrap(in_fragment(fragment_nodes(to_str(arg(args, 0)), "div", "free")))
 }
 
 proc n_create_range(this, args) {
@@ -5279,6 +5175,7 @@ proc template_content(node) {
         }
         node.content := frag.nid
         node.frag := frag
+        frag.host := node.nid
         touched(node)
     }
     return NODES[node.content]
@@ -6060,13 +5957,11 @@ proc g_scripts(h, node) { return live_list(h, node, "@@scripts", find_tag, "scri
 proc s_body(h, node, v) {
     alloc given := is_node(v) ? NODES[H[v][3]] : false
     if given == false or given.t != 1 or not (given.tag in ["body", "frameset"]) {
-        dom_error("HierarchyRequestError", "Failed to set the 'body' property on 'Document': The new body element is of type 'null'.")
+        dom_error("HierarchyRequestError", "Failed to set the 'body' property on 'Document': " + (given == false or given.t != 1 ? "The 1st argument provided is either null, or an invalid HTMLElement object." : f"The new body element is of type '{g_tag_name(0, given)}'. It must be either a 'BODY' or 'FRAMESET' element."))
     }
     if type_of(node.body) == 6 {
         if node.body.nid != given.nid {
-            alloc old := node.body
-            insert_before(parent_of(old), given, old)
-            detach(old)
+            replace_with(parent_of(node.body), given, node.body)
         }
     } elif type_of(node.root) == 6 and is_connected(node.root) {
         insert_before(node.root, given, false)
@@ -8645,6 +8540,9 @@ proc run_scripts(stop) {
             run_in_place(node)
         } else {
             node := read_on()
+            if watch.is_asked() {
+                promise.run_microtasks()
+            }
             if node == false {
                 break
             }
@@ -8957,6 +8855,25 @@ proc gc_tree(node) {
     if has_key(node, "content") {
         gc_node(node.content)
     }
+    if has_key(node, "doc") {
+        gc_node(node.doc)
+    }
+    if has_key(node, "host") {
+        gc_node(node.host)
+    }
+    if has_key(node, "attr_nodes") {
+        for _, a in node.attr_nodes {
+            gc_node(a)
+        }
+    }
+    if node.t == 2 and node.owner >= 0 {
+        gc_node(node.owner)
+    }
+    if has_key(node, "watchers") {
+        for w in node.watchers {
+            c.gc_mark(w[0].h)
+        }
+    }
     if node.t != 3 {
         for k in node.kids {
             gc_tree(k)
@@ -8983,6 +8900,17 @@ proc host_trace(h, o) {
                 gc_node(node.nid)
             }
         }
+        return true
+    }
+    if cls == C_WATCHER {
+        c.gc_walk(watch.gc_held(x))
+        return true
+    }
+    if cls == C_WALKER {
+        for id in walk.gc_nodes(x) {
+            gc_node(id)
+        }
+        c.gc_walk([x.filter])
         return true
     }
     c.gc_walk(x)
@@ -9015,7 +8943,7 @@ proc gc_roots() {
             }
         }
     }
-    alloc out := [P, LOCATION, HIST]
+    alloc out := [P, LOCATION, HIST, watch.gc_roots()]
     alloc i := TASK_AT
     loop i < length(TASKS) {
         alloc task := TASKS[i]
@@ -9083,6 +9011,7 @@ proc gc_done() {
     loop id < n {
         if TRACED[id] == 0 and type_of(NODES[id]) == 6 {
             note_names(NODES[id], false)
+            watch.forget(NODES[id])
             NODES[id] := false
             LIS[id] := false
             WRAP[id] := 0
@@ -9096,6 +9025,7 @@ proc gc_done() {
         }
     }
     TARGETS := targets
+    walk.gc_done(c.gc_marked)
     alloc sheets := {}
     for key, sheet in SHEET_OBJ {
         alloc sid := u.to_int(key, -1)
@@ -9352,6 +9282,7 @@ proc open_class(name, classes) {
 # Another document, made from text: for createHTMLDocument and
 # DOMParser. It is never shown.
 proc other_document(text) {
+    OTHERS := true
     alloc d := html.parse(string_bytes(text))
     mark_scripts(d, true)
     adopt(d, -1)
@@ -9400,8 +9331,20 @@ proc g_false(h, node) {
     return false
 }
 
-proc s_inner_text(h, node, v) {
-    s_text_content(h, node, v)
+proc s_inner_text(h, node, v) { fill_with(node, in_lines(type_of(v) == 2 and v == 0 ? "" : to_str(v))) }
+
+# A text with a <br> for the end of each line.
+proc in_lines(text) {
+    alloc nodes := []
+    for i, line in u.split(u.replace(u.replace(text, "\r\n", "\n"), "\r", "\n"), "\n") {
+        if i > 0 {
+            append(nodes, new_element("br"))
+        }
+        if line != "" {
+            append(nodes, new_text(line))
+        }
+    }
+    return length(nodes) == 1 ? nodes[0] : in_fragment(nodes)
 }
 
 proc s_nothing(h, node, v) {
@@ -9547,6 +9490,12 @@ proc fill_faces() {
     for name, fn in rows.SETTERS {
         FACE_S[name] := fn
     }
+    for name, fn in attrs.GETTERS {
+        FACE_G[name] := fn
+    }
+    for name, fn in attrs.SETTERS {
+        FACE_S[name] := fn
+    }
 }
 
 proc setup() {
@@ -9626,29 +9575,19 @@ proc setup() {
     iface("ShadowRoot", P["DocumentFragment"])
     alloc methods := {
         Node: {
-            appendChild: [n_append_child, 1], cloneNode: [n_clone_node, 0], compareDocumentPosition:
-            [n_compare_document_position, 1], contains: [n_contains, 1], getRootNode: [n_get_root_node, 0],
-            hasChildNodes: [n_has_child_nodes, 0], insertBefore: [n_insert_before, 2], isEqualNode:
-            [n_is_equal_node, 1], isSameNode: [n_is_same_node, 1], normalize: [n_normalize, 0], removeChild:
-            [n_remove_child, 1], replaceChild: [n_replace_child, 2]
+            cloneNode: [n_clone_node, 0], compareDocumentPosition: [n_compare_document_position, 1], contains:
+            [n_contains, 1], getRootNode: [n_get_root_node, 0], hasChildNodes: [n_has_child_nodes, 0],
+            isSameNode: [n_is_same_node, 1]
         },
         Element: {
-            after: [n_after, 0], append: [n_append, 0], before: [n_before, 0], closest: [n_closest, 1],
-            getAnimations: [n_empty_array, 0], getAttribute: [n_get_attribute, 1], getAttributeNS:
-            [n_get_attribute_ns, 2], getAttributeNames: [n_get_attribute_names, 0], getAttributeNode:
-            [n_get_attribute_node, 1], getBoundingClientRect: [n_get_bounding_client_rect, 0], getClientRects:
-            [n_get_client_rects, 0], getElementsByClassName: [n_get_elements_by_class_name, 1],
-            getElementsByTagName: [n_get_elements_by_tag_name, 1], hasAttribute: [n_has_attribute, 1],
-            hasAttributeNS: [n_has_attribute_ns, 2], hasAttributes: [n_has_attributes, 0], hasPointerCapture:
-            [n_has_capture, 1], insertAdjacentElement: [n_insert_adjacent_element, 2], insertAdjacentHTML:
-            [n_insert_adjacent_html, 2], insertAdjacentText: [n_insert_adjacent_text, 2], matches: [n_matches, 1],
-            prepend: [n_prepend, 0], querySelector: [n_query_selector, 1], querySelectorAll: [n_query_selector_all,
-            1], releasePointerCapture: [n_release_capture, 1], remove: [n_remove, 0], removeAttribute: [n_remove_attribute,
-            1], removeAttributeNS: [n_remove_attribute_ns, 2], replaceChildren: [n_replace_children, 0],
-            replaceWith: [n_replace_with, 0], scroll: [n_scroll_to, 0], scrollBy: [n_scroll_by, 0], scrollIntoView:
-            [n_scroll_into_view, 0], scrollIntoViewIfNeeded: [n_scroll_into_view, 0], scrollTo: [n_scroll_to, 0],
-            setAttribute: [n_set_attribute, 2], setAttributeNS: [n_set_attribute_ns, 3], setPointerCapture:
-            [n_set_capture, 1], toggleAttribute: [n_toggle_attribute, 1], webkitMatchesSelector: [n_matches, 1]
+            closest: [n_closest, 1], getAnimations: [n_empty_array, 0], getBoundingClientRect:
+            [n_get_bounding_client_rect, 0], getClientRects: [n_get_client_rects, 0], getElementsByClassName:
+            [n_get_elements_by_class_name, 1], getElementsByTagName: [n_get_elements_by_tag_name, 1],
+            hasPointerCapture: [n_has_capture, 1], matches: [n_matches, 1], querySelector: [n_query_selector, 1],
+            querySelectorAll: [n_query_selector_all, 1], releasePointerCapture: [n_release_capture, 1], scroll:
+            [n_scroll_to, 0], scrollBy: [n_scroll_by, 0], scrollIntoView: [n_scroll_into_view, 0],
+            scrollIntoViewIfNeeded: [n_scroll_into_view, 0], scrollTo: [n_scroll_to, 0], setPointerCapture:
+            [n_set_capture, 1], webkitMatchesSelector: [n_matches, 1]
         },
         HTMLElement: {
             blur: [n_blur, 0], click: [n_click, 0], focus: [n_focus, 0]
@@ -9659,34 +9598,23 @@ proc setup() {
         MathMLElement: {
             blur: [n_blur, 0], focus: [n_focus, 0]
         },
-        CharacterData: {
-            after: [n_after, 0], appendData: [n_append_data, 1], before: [n_before, 0], remove: [n_remove, 0],
-            replaceWith: [n_replace_with, 0]
-        },
-        Text: {
-            splitText: [n_split_text, 1]
-        },
-        DocumentType: {
-            after: [n_after, 0], before: [n_before, 0], remove: [n_remove, 0], replaceWith: [n_replace_with, 0]
-        },
         DocumentFragment: {
-            append: [n_append, 0], getElementById: [n_get_element_by_id, 1], prepend: [n_prepend, 0], querySelector:
-            [n_query_selector, 1], querySelectorAll: [n_query_selector_all, 1], replaceChildren:
-            [n_replace_children, 0]
+            getElementById: [n_get_element_by_id, 1], querySelector: [n_query_selector, 1], querySelectorAll:
+            [n_query_selector_all, 1]
         },
         Document: {
-            adoptNode: [n_adopt_node, 1], append: [n_append, 0], close: [n_doc_close, 0], createComment:
-            [n_create_comment, 1], createDocumentFragment: [n_create_document_fragment, 0], createElement:
-            [n_create_element, 1], createElementNS: [n_create_element_ns, 2], createEvent: [n_create_event, 1],
-            createProcessingInstruction: [n_create_instruction, 2], createRange: [n_create_range, 0],
-            createTextNode: [n_create_text_node, 1], elementFromPoint: [n_element_from_point, 2], execCommand:
-            [n_false, 1], getAnimations: [n_empty_array, 0], getElementById: [n_get_element_by_id, 1],
-            getElementsByClassName: [n_get_elements_by_class_name, 1], getElementsByName: [n_get_elements_by_name,
-            1], getElementsByTagName: [n_get_elements_by_tag_name, 1], getSelection: [n_get_selection, 0], hasFocus:
-            [n_true, 0], importNode: [n_import_node, 1], open: [n_doc_open, 0], prepend: [n_prepend, 0],
-            queryCommandSupported: [n_false, 1], querySelector: [n_query_selector, 1], querySelectorAll:
-            [n_query_selector_all, 1], replaceChildren: [n_replace_children, 0], write: [n_write, 0], writeln:
-            [n_writeln, 0]
+            adoptNode: [n_adopt_node, 1], close: [n_doc_close, 0], createComment: [n_create_comment, 1],
+            createDocumentFragment: [n_create_document_fragment, 0], createElement: [n_create_element, 1],
+            createElementNS: [n_create_element_ns, 2], createEvent: [n_create_event, 1], createNodeIterator:
+            [walk.n_iterator, 1], createProcessingInstruction: [n_create_instruction, 2], createRange:
+            [n_create_range, 0], createTextNode: [n_create_text_node, 1], createTreeWalker: [walk.n_walker, 1],
+            elementFromPoint: [n_element_from_point, 2], execCommand: [n_false, 1], getAnimations:
+            [n_empty_array, 0], getElementById: [n_get_element_by_id, 1], getElementsByClassName:
+            [n_get_elements_by_class_name, 1], getElementsByName: [n_get_elements_by_name, 1],
+            getElementsByTagName: [n_get_elements_by_tag_name, 1], getSelection: [n_get_selection, 0], hasFocus:
+            [n_true, 0], importNode: [n_import_node, 1], open: [n_doc_open, 0], queryCommandSupported:
+            [n_false, 1], querySelector: [n_query_selector, 1], querySelectorAll: [n_query_selector_all, 1],
+            write: [n_write, 0], writeln: [n_writeln, 0]
         },
         HTMLAnchorElement: {
             toString: [n_node_to_string, 0]
@@ -9732,12 +9660,20 @@ proc setup() {
             getElementById: [n_get_element_by_id, 1]
         }
     }
-    for name, list in methods {
-        for key, line in list {
-            face_method(name, key, line[0], line[1], 0)
+    for list_of_them in [methods, attrs.METHODS, children.METHODS] {
+        for name, list in list_of_them {
+            for key, line in list {
+                face_method(name, key, line[0], line[1], 0)
+            }
         }
     }
-    rows.begin({node_of: node_of, wrap: wrap, live: live_list, insert: insert_before, detach: detach, element: new_element,
+    attrs.begin({node: node_at, node_of: node_or_false, element: el_of, register: proc(node) { return register(node, -1) }, wrap: wrap,
+                 set: set_attr, remove: remove_attr, error: dom_error})
+    children.begin({node_of: node_or_false, wrap: wrap, parent: parent_of, node: node_at, sibling: node_beside, text: new_text, fragment: new_fragment,
+                    insert: insert_before, detach: detach, replace: replace_with, fill: fill_with, words: set_words, error: dom_error,
+                    pieces: proc(text, parent) { return in_fragment(fragment_nodes(text, parent.t == 1 ? parent : "div", "dead")) },
+                    name: proc(node) { return g_node_name(0, node) }})
+    rows.begin({node_of: node_of, wrap: wrap, live: live_list, insert: insert_given, detach: detach, element: new_element,
                 error: dom_error, parent: parent_of, is_node: is_node, next: node_after})
     rows.install(face_method)
     def(P["SVGGraphicsElement"], "getBBox", n_get_bbox, 0)
@@ -9766,14 +9702,17 @@ proc setup() {
     SET_ANY[C_LIST - 32] := list_set
     KEYS_OF[C_LIST - 32] := lists.keys
     alloc of_arrays := I[3]
-    for name, parent in {NodeList: "", HTMLCollection: "", RadioNodeList: "NodeList", HTMLFormControlsCollection: "HTMLCollection", HTMLOptionsCollection: "HTMLCollection"} {
+    for name, parent in {NodeList: "", HTMLCollection: "", NamedNodeMap: "", RadioNodeList: "NodeList", HTMLFormControlsCollection: "HTMLCollection", HTMLOptionsCollection: "HTMLCollection"} {
         iface(name, parent == "" ? object_proto : P[parent])
         define_hidden(P[name], "@@iterator", get(of_arrays, "values"))
     }
     for key in ["entries", "keys", "values", "forEach"] {
         put(P["NodeList"], key, get(of_arrays, key))
     }
-    for name in ["NodeList", "HTMLCollection"] {
+    for key, line in attrs.OF_MAPS {
+        def(P["NamedNodeMap"], key, line[0], line[1])
+    }
+    for name in ["NodeList", "HTMLCollection", "NamedNodeMap"] {
         open_class(name, [C_LIST])
         def(P[name], "item", lists.n_item, 1)
     }
@@ -9989,7 +9928,30 @@ proc setup() {
                          withCredentials: s_xhr_with_credentials}
 
     # -- observers and the rest of what pages expect to find
-    for ob in ["MutationObserver", "IntersectionObserver", "ResizeObserver", "PerformanceObserver"] {
+    watch.begin({node: node_at, wrap: wrap, list: wrap_list, parent: parent_of, proto: proto_named, number: C_WATCHER, node_of: node_or_false,
+                 later: proc() { return promise.queue(new_native(n_hear, "", 0)) }, guard: guarded})
+    iface("MutationRecord", object_proto)
+    alloc mop := iface_with("MutationObserver", object_proto, watch.n_observer, 1, 0)
+    def(mop, "observe", watch.n_observe, 1)
+    def(mop, "disconnect", watch.n_disconnect, 0)
+    def(mop, "takeRecords", watch.n_take_records, 0)
+    walk.begin({wrap: wrap, node_of: node_or_false, parent: parent_of, sibling: node_beside, contains: contains, error: dom_error,
+                number: C_WALKER, proto: proto_named, kind: proc(node) { return g_node_type(0, node) }})
+    for name, list in walk.METHODS {
+        iface(name, object_proto)
+        for key, line in list {
+            def(P[name], key, line, 0)
+        }
+        for key, fn in walk.GETTERS[name] {
+            X["def_getter"](P[name], key, fn)
+        }
+    }
+    X["def_setter"](P["TreeWalker"], "currentNode", walk.n_put_at)
+    iface("NodeFilter", object_proto)
+    for name, bit in walk.KINDS {
+        constant("NodeFilter", name, float(bit))
+    }
+    for ob in ["IntersectionObserver", "ResizeObserver", "PerformanceObserver"] {
         alloc obp := iface_with(ob, object_proto, n_observer_ctor, 1, ob)
         def(obp, "observe", n_observe, 1)
         def(obp, "unobserve", n_nothing, 1)
