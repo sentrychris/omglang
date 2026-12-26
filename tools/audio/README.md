@@ -52,6 +52,8 @@ and `seek(moment)`.
   (Vorbis), 0.9 s (MP3, AAC) and 1.7 s (Opus) on one core of a Xeon with
   2.1 GHz. One minute of AC-3 with six channels takes 0.8 s, of E-AC-3 with two 0.6 s.
 - One song with AAC at a time; of the others as many as wanted.
+- Some of these formats are, or were, covered by patents:
+  [what we found](../../docs/10-video.md#patents).
 
 ## What is not there
 
