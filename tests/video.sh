@@ -124,6 +124,41 @@ if command -v node >/dev/null 2>&1; then
         "$(web_films node "$TMPDIR_TEST/web_test.js")"
 fi
 
+# === AV1 ======================================================================
+section "Video: AV1 decoder (tools/video/av1.omg, av1film.omg)"
+
+# Small films from three encoders, with the sums of the pictures that dav1d gives, 8 to
+# 12 bits a sample (tests/video/README.md); the same as a player gets them; then damaged ones.
+assert_eq "omg --check finds nothing wrong" "" "$("$OMG_NATIVE" --check tests/video/av1_test.omg 2>&1)"
+assert_eq "nothing makes the player's loop slow" "" "$("$OMG_NATIVE" tests/video/certain.omg tools/apps/films/decode.omg squeeze 2>&1 | tr -d '\r')"
+"$OMG_NATIVE" --build tests/video/av1_test.omg "$TMPDIR_TEST/av1_test" >/dev/null 2>&1
+assert_eq "films decode to the pictures dav1d gets, damaged ones end well (built)" "PASS: 13 films, 85 pictures" \
+    "$("$TMPDIR_TEST/av1_test" tests/video/av1 2>&1 | tr -d '\r')"
+# The other ways to run a program are slower, so they do it at the same time.
+"$OMG_NATIVE" --vm tests/video/av1_test.omg tests/video/av1 --few 1 > "$TMPDIR_TEST/av1-vm.txt" 2>&1 &
+if [ -n "$(omg_c_compiler)" ]; then
+    (
+        "$OMG_NATIVE" --emit-c tests/video/av1_test.omg "$TMPDIR_TEST/av1_test.c"
+        # shellcheck disable=SC2086
+        "$(omg_c_compiler)" -O0 -w "$TMPDIR_TEST/av1_test.c" -o "$TMPDIR_TEST/av1_test-c" $web_libs
+        "$TMPDIR_TEST/av1_test-c" tests/video/av1 --few 13 2>&1 | tail -n 5 > "$TMPDIR_TEST/av1-c.txt"
+    ) >/dev/null 2>&1 &
+fi
+if command -v node >/dev/null 2>&1; then
+    (
+        "$OMG_NATIVE" --emit-js tests/video/av1_test.omg "$TMPDIR_TEST/av1_test.js"
+        node "$TMPDIR_TEST/av1_test.js" tests/video/av1 --few 5 2>&1 | tail -n 5 > "$TMPDIR_TEST/av1-js.txt"
+    ) >/dev/null 2>&1 &
+fi
+wait
+assert_eq "a film decodes to the pictures dav1d gets (interpreted)" "PASS: 1 films, 2 pictures" "$(tr -d '\r' < "$TMPDIR_TEST/av1-vm.txt")"
+if [ -n "$(omg_c_compiler)" ]; then
+    assert_eq "films decode to the pictures dav1d gets (through C)" "PASS: 13 films, 85 pictures" "$(tr -d '\r' < "$TMPDIR_TEST/av1-c.txt")"
+fi
+if command -v node >/dev/null 2>&1; then
+    assert_eq "films decode to the pictures dav1d gets (as JavaScript)" "PASS: 5 films, 36 pictures" "$(tr -d '\r' < "$TMPDIR_TEST/av1-js.txt")"
+fi
+
 # === The sound track ==========================================================
 section "Video: AAC decoder (tools/video/aac.omg)"
 

@@ -90,7 +90,8 @@ read by the built one and back).
   pixels of a picture. `h264.omg` (H.264 Baseline, Main and High decoder, 8-bit
   4:2:0 progressive, bit-exact with ffmpeg), `vp8.omg` (VP8, bit-exact with libvpx;
   the half of it that WebP pictures need too is `tools/draw/vp8.omg`), `vp9.omg` (VP9 with
-  8 bits, bit-exact with libvpx, in five files `vp9*.omg`), `decoder.omg` (all
+  8 bits, bit-exact with libvpx, in five files `vp9*.omg`), `av1film.omg` (AV1, bit-exact with
+  dav1d for all films that were tried, in ten files `av1*.omg`), `decoder.omg` (all
   of them used in one way), `team.omg` (the same on several
   processors: copies of the program that share the pictures; whatever changes the
   books of `h264.omg` has to do so in all of them alike, also for pictures that they do
