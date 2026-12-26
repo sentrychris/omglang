@@ -1,0 +1,201 @@
+# tools/os/kernel/sysfs.omg
+#
+# Directories in /sys that have an entry for each thing of a kind (raw-mode x86-64), with
+# the names that they have on Linux:
+#
+#   /sys/firmware/acpi/tables/DSDT             a table of the firmware, for root
+#   /sys/class/power_supply/BAT0/capacity      a battery or the mains: supply.omg
+#   /sys/bus/pci/devices/0000:00:1f.2/vendor   a device, as lspci reads it. Its registers
+#                                              are in "config": rawio.omg
+#
+# listing.omg asks here for what is in them, text.omg for what a file says.
+
+alloc SYS_NONE         := 0
+alloc SYS_TABLES       := 1
+alloc SYS_SUPPLY       := 2
+alloc SYS_PCI          := 3
+alloc SYS_KINDS        := 4
+
+proc sysfs_root(kind) {
+    if kind == SYS_TABLES { return "/sys/firmware/acpi/tables" }
+    if kind == SYS_SUPPLY { return "/sys/class/power_supply" }
+    return "/sys/bus/pci/devices"
+}
+
+# Which kind of these directories a path is, or is in: the kind, and 8 bits from there
+# where the rest of the path starts, behind the slash or at the zero at its end. Else 0.
+proc sysfs_kind(path) {
+    if cstr_starts_omg(path, "/sys/") == 0 { return 0 }
+    alloc kind := 1
+    loop kind < SYS_KINDS {
+        alloc n := cstr_len(omg_cstr(sysfs_root(kind)))
+        if cstr_starts_omg(path, sysfs_root(kind)) {
+            if __peek8(path + n) == 0 { return kind | (n << 8) }
+            if __peek8(path + n) == 47 { return kind | ((n + 1) << 8) }
+        }
+        kind += 1
+    }
+    return 0
+}
+
+# The place of the entry whose name starts a path, or -1. Tables are files.
+proc sysfs_entry(kind, at) {
+    alloc n := cardinfo_rest(at) - at
+    if kind == SYS_SUPPLY { return supply_find(at, n) }
+    if kind == SYS_PCI and n == 12 { return pci_named(at) }
+    return -1
+}
+
+# The number of such a directory: its kind << 32, plus the place of an entry and 1 for the
+# directory of that. 0 for any other path.
+proc sysfs_dir(path) {
+    alloc found := sysfs_kind(path)
+    if found == 0 { return 0 }
+    alloc kind := found & 0xFF
+    alloc at := path + (found >> 8)
+    if __peek8(at) == 0 { return kind << 32 }
+    alloc i := sysfs_entry(kind, at)
+    if i < 0 { return 0 }
+    at := cardinfo_rest(at)
+    if __peek8(at) == 47 { at += 1 }
+    return __peek8(at) == 0 ? (kind << 32) + i + 1 : 0
+}
+
+# The path of the directory with this number.
+proc sysfs_path(dir, out) {
+    alloc kind := dir >> 32
+    alloc i := (dir & 0xFFFFFFFF) - 1
+    alloc n := cstr_copy_omg(out, sysfs_root(kind), PATH_MAX)
+    n := cstr_len(out)
+    if i >= 0 {
+        __poke8(out + n, 47)
+        __poke8(out + n + 1, 0)
+        if kind == SYS_SUPPLY { supply_name(i, out + n + 1) }
+        if kind == SYS_PCI { pci_name(pci_entry_ptr(i), out + n + 1) }
+    }
+    return cstr_len(out)
+}
+
+# Name number `i` in the directory: its type, or 0 when there are no more.
+proc sysfs_name(dir, i, out) {
+    alloc kind := dir >> 32
+    alloc entry := (dir & 0xFFFFFFFF) - 1
+    if entry < 0 {
+        if kind == SYS_TABLES { return tables_name(i, out) }
+        if kind == SYS_SUPPLY { return supply_name(i, out) != 0 ? DIRENT_DIR : 0 }
+        if i >= pci_dev_count { return 0 }
+        pci_name(pci_entry_ptr(i), out)
+        return DIRENT_DIR
+    }
+    if kind == SYS_SUPPLY { return supply_file(entry, i, out) }
+    return names_nth("class config device irq modalias resource revision subsystem_device subsystem_vendor uevent vendor ", i, out) != 0 ? DIRENT_FILE : 0
+}
+
+# Name number `i` of a list with a space behind each. Returns whether there is one.
+proc names_nth(names, i, out) {
+    alloc at := omg_cstr(names)
+    loop i > 0 and __peek8(at) != 0 {
+        loop __peek8(at) != 32 { at += 1 }
+        at += 1
+        i -= 1
+    }
+    alloc n := 0
+    loop __peek8(at + n) != 32 and __peek8(at + n) != 0 {
+        __poke8(out + n, __peek8(at + n))
+        n += 1
+    }
+    __poke8(out + n, 0)
+    return n > 0
+}
+
+# What a file says. `at` is what comes behind its kind's directory. Without a reader it is
+# only asked whether there is such a file and how long it is.
+proc sysfs_text(t, kind, at) {
+    if kind == SYS_TABLES {
+        alloc reader := __peek64(t + T_READER)
+        if reader != 0 and user_is_root(reader) == 0 { return 0 - EACCES }
+        return tables_say(t, at)
+    }
+    alloc i := sysfs_entry(kind, at)
+    alloc name := cardinfo_rest(at)
+    if i < 0 or __peek8(name) != 47 { return 0 - ENOENT }
+    return kind == SYS_SUPPLY ? supply_say(t, i, name + 1) : pci_say(t, pci_entry_ptr(i), name + 1)
+}
+
+# === The Tables of the Firmware =============================================
+
+# They are the DSDT and those that the root table names. The first one of a kind has its
+# name, or a 1 behind it if there are more of the kind, the next a 2 and so on.
+proc tables_count() {
+    return acpi_fadt == 0 ? 0 : acpi_table_count() + 1
+}
+
+proc tables_nth(i) {
+    if i == 0 {
+        alloc dsdt := acpi_field64(140)
+        if dsdt == 0 { dsdt := __peek32(acpi_fadt + 40) }
+        return tables_good(dsdt)
+    }
+    return tables_good(acpi_table_phys(i - 1))
+}
+
+# Its sum is not looked at: the programs that read tables say what they think of that.
+proc tables_good(phys) {
+    alloc t := acpi_at(phys, ACPI_HDR)
+    if phys == 0 or t == 0 { return 0 }
+    alloc len := __peek32(t + 4)
+    return len >= ACPI_HDR and len <= ACPI_LEN_MAX and acpi_at(phys, len) != 0 ? t : 0
+}
+
+# The name of table number `i`, or an empty one.
+proc tables_called(i, out) {
+    __poke8(out, 0)
+    alloc t := tables_nth(i)
+    if t == 0 { return 0 }
+    alloc before := 0
+    alloc after := 0
+    alloc k := 0
+    loop k < tables_count() {
+        alloc other := tables_nth(k)
+        if other != 0 and k != i {
+            if __peek32(other) == __peek32(t) {
+                if k < i { before += 1 } else { after += 1 }
+            }
+        }
+        k += 1
+    }
+    __poke32(out, __peek32(t))
+    __poke8(out + 4, 0)
+    if before + after > 0 { fmt_dec(out + 4, before + 1) }
+    return t
+}
+
+proc tables_name(i, out) {
+    # The ones that make no sense are left out.
+    alloc k := 0
+    loop k < tables_count() {
+        if tables_called(k, out) != 0 {
+            if i == 0 { return DIRENT_FILE }
+            i -= 1
+        }
+        k += 1
+    }
+    return 0
+}
+
+proc tables_say(t, name) {
+    alloc called := kmalloc(32)
+    if called == 0 { return 0 - ENOMEM }
+    alloc r := 0 - ENOENT
+    alloc i := 0
+    loop i < tables_count() and r != 0 {
+        alloc table := tables_called(i, called)
+        if table != 0 and cstr_eq(called, name) != 0 {
+            text_bytes(t, table, __peek32(table + 4))
+            r := 0
+        }
+        i += 1
+    }
+    kfree(called)
+    return r
+}

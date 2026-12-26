@@ -1,0 +1,184 @@
+# tools/os/kernel/rawio.omg
+#
+# The registers of devices, for programs that look after hardware (raw-mode x86-64), with
+# the names that they have on Linux:
+#
+#   /dev/port     the I/O ports: what is read or written at place N is that of port N
+#   /dev/mem      the memory at the place that is its physical address. Not that of programs
+#                 and the kernel, only what devices and the firmware have
+#   /sys/bus/pci/devices/0000:00:1f.0/config    the configuration of a device: pcilist.omg
+#
+# A read or write of 1, 2, 4 or 8 bytes is one access of this size, because for a device
+# it makes a difference. Linux does that too, but for /dev/port, which it reads byte by
+# byte. The first two are for programs that may do everything (CAP_SYS_RAWIO).
+
+alloc FD_RAW           := 27              # FD_FILE: which device
+
+alloc DEV_PORT         := 19
+alloc DEV_MEM          := 20
+alloc DEV_PCI          := 1 << 19         # plus the row in the table of devices
+
+alloc PCI_CONFIG_SIZE  := 256
+alloc PCI_CONFIG_OPEN  := 64              # as much of it as everybody may read
+
+# Memory of devices above 4 GiB, which the direct map does not have: one page each.
+alloc RAW_PAGES        := 32
+alloc reg_pages        := 0               # physical address, and where it is
+alloc reg_page_count   := 0
+
+proc dev_is_pci(dev) {
+    return dev >= DEV_PCI and dev < DEV_BLOCK
+}
+
+proc reg_open(p, dev, flags) {
+    if dev_is_pci(dev) == 0 and user_can(p, CAP_SYS_RAWIO) == 0 {
+        return 0 - EPERM
+    }
+    return fd_open(p, FD_RAW, flags, dev)
+}
+
+
+# === One Access =============================================================
+
+# The number of `size` bytes at `at` becomes, or is, the one at `buf`. 0, or an error.
+proc reg_port(at, buf, size, writing) {
+    if writing == 0 {
+        if size == 1 { __poke8(buf, __inb(at)) }
+        if size == 2 { __poke16(buf, __inw(at)) }
+        if size == 4 { __poke32(buf, __inl(at)) }
+        return 0
+    }
+    if size == 1 { __outb(at, __peek8(buf)) }
+    if size == 2 { __outw(at, __peek16(buf)) }
+    if size == 4 { __outl(at, __peek32(buf)) }
+    return 0
+}
+
+proc reg_memory(at, buf, size, writing) {
+    alloc va := reg_place(at, size, writing)
+    if va < 0 { return va }
+    if writing == 0 {
+        if size == 1 { __poke8(buf, __peek8(va)) }
+        if size == 2 { __poke16(buf, __peek16(va)) }
+        if size == 4 { __poke32(buf, __peek32(va)) }
+        if size == 8 { __poke64(buf, __peek64(va)) }
+        return 0
+    }
+    if size == 1 { __poke8(va, __peek8(buf)) }
+    if size == 2 { __poke16(va, __peek16(buf)) }
+    if size == 4 { __poke32(va, __peek32(buf)) }
+    if size == 8 { __poke64(va, __peek64(buf)) }
+    return 0
+}
+
+proc reg_config(dev, at, buf, size, writing) {
+    if dev - DEV_PCI >= pci_dev_count { return 0 - EIO }
+    alloc ent := pci_entry_ptr(dev - DEV_PCI)
+    alloc flags := hal_irq_save()
+    __outl(PCI_CFG_ADDR, 0x80000000 | (__peek8(ent + PCI_OFF_BUS) << 16) | (__peek8(ent + PCI_OFF_DEV) << 11) | (__peek8(ent + PCI_OFF_FN) << 8) | (at & 0xFC))
+    alloc r := reg_port(PCI_CFG_DATA + (at & 3), buf, size, writing)
+    hal_irq_restore(flags)
+    return r
+}
+
+# === Which Memory ===========================================================
+
+# Whether the page with this address is memory that the kernel gives to programs, or uses.
+# What the firmware keeps for itself and shows to those who run its tables is not.
+proc reg_is_ram(at) {
+    alloc page := __lsr(at, 12)
+    alloc i := 0
+    loop i < pmm_e820_count() {
+        alloc e := pmm_e820_at(i)
+        if pmm_e820_free(e) != 0 {
+            alloc base := __peek64(e)
+            if __lsr(base, 12) <= page and page < __lsr(base + __peek64(e + 8) + PAGE_SIZE - 1, 12) { return 1 }
+        }
+        i += 1
+    }
+    return 0
+}
+
+# Where the kernel has these bytes, or an error. The first MiB can be read, as on Linux:
+# there are tables of the firmware between what is free.
+proc reg_place(at, size, writing) {
+    alloc last := at + size - 1
+    alloc low := writing == 0 and last < 0x100000
+    if low == 0 and (reg_is_ram(at) != 0 or reg_is_ram(last) != 0) { return 0 - EPERM }
+    if last < 0x100000000 { return phys_to_virt(at) }
+    if __lsr(at, 12) != __lsr(last, 12) or __lsr(last, 52) != 0 { return 0 - EFAULT }
+    alloc page := at & (0 - PAGE_SIZE)
+    alloc r := 0 - EFAULT
+    alloc flags := hal_irq_save()
+    alloc i := 0
+    loop i < reg_page_count {
+        if __peek64(reg_pages + i * 16) == page { r := __peek64(reg_pages + i * 16 + 8) + at - page }
+        i += 1
+    }
+    if r < 0 and reg_page_count < RAW_PAGES {
+        if reg_pages == 0 { reg_pages := kcalloc(RAW_PAGES * 16) }
+        alloc va := reg_pages == 0 ? 0 : vmm_map_device(page, PAGE_SIZE)
+        if va != 0 {
+            __poke64(reg_pages + reg_page_count * 16, page)
+            __poke64(reg_pages + reg_page_count * 16 + 8, va)
+            reg_page_count += 1
+            r := va + at - page
+        }
+    }
+    hal_irq_restore(flags)
+    return r
+}
+
+# === Reading and Writing ====================================================
+
+# How many bytes the next access has, if `n` are left of `whole`.
+proc reg_size(dev, at, n, whole) {
+    alloc most := dev == DEV_MEM ? 8 : 4
+    alloc one := (whole == 1 or whole == 2 or whole == 4 or whole == 8) and whole <= most
+    if one != 0 and (dev_is_pci(dev) == 0 or (at & 3) + whole <= 4) { return whole }
+    if dev == DEV_PORT { return 1 }
+    loop most > n or (at & (most - 1)) != 0 { most := __lsr(most, 1) }
+    return most
+}
+
+proc reg_move(p, dev, pos, ubuf, n, writing) {
+    alloc end := dev == DEV_PORT ? 0x10000 : 1 << 52
+    if dev_is_pci(dev) != 0 {
+        end := PCI_CONFIG_SIZE
+        if user_can(p, CAP_SYS_ADMIN) == 0 { end := PCI_CONFIG_OPEN }
+    }
+    if pos >= end { return 0 }
+    n := min2(n, end - pos)
+    alloc space := __peek64(p + P_AS)
+    alloc buf := __peek64(p + P_BUF)
+    alloc done := 0
+    loop done < n and __peek64(p + P_KILL) == 0 {
+        alloc part := min2(n - done, PAGE_SIZE)
+        if writing != 0 and copy_from_user(space, buf, ubuf + done, part) == 0 {
+            return done > 0 ? done : 0 - EFAULT
+        }
+        alloc i := 0
+        loop i < part {
+            alloc at := pos + done + i
+            alloc size := reg_size(dev, at, part - i, n)
+            alloc r := 0
+            if dev == DEV_PORT {
+                r := reg_port(at, buf + i, size, writing)
+            } elif dev == DEV_MEM {
+                r := reg_memory(at, buf + i, size, writing)
+            } else {
+                r := reg_config(dev, at, buf + i, size, writing)
+            }
+            if r < 0 {
+                if writing == 0 and i > 0 { copy_to_user(space, ubuf + done, buf, i) }
+                return done + i > 0 ? done + i : r
+            }
+            i += size
+        }
+        if writing == 0 and copy_to_user(space, ubuf + done, buf, part) == 0 {
+            return done > 0 ? done : 0 - EFAULT
+        }
+        done += part
+    }
+    return done
+}
