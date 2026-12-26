@@ -416,8 +416,9 @@ static void bare_registers(FILE *out) {
         { 0x06511000, 0x0200, "screen timing (TCON LCD0)" },
         { 0x01008000, 0x0100, "display engine clocks" },
         { 0x01008100, 0x0040, "display engine top" },
-        { 0x01280000, 0x0200, "display engine mixer" },
-        { 0x01100000, 0x0200, "display engine plane 0" },
+        { 0x01281000, 0x0100, "display engine mixer" },
+        { 0x011C1000, 0x0100, "display engine plane" },
+        { 0x03000000, 0x0030, "who has which memory (syscon)" },
         { 0x05096000, 0x0004, "sound codec, first register" },
     };
     int fd = open("/dev/mem", O_RDONLY | O_SYNC | O_CLOEXEC);

@@ -56,6 +56,8 @@
 #define RTC 0x07000000u
 #define CPUCFG 0x09010000u
 #define PLANES 0x01100000u
+#define DE_TOP 0x01008000u
+#define DE_END 0x01400000u
 #define DMA 0x03002000u
 #define CODEC 0x05096000u
 
@@ -230,6 +232,15 @@ static void pin_set(Sp *s, int b, int p, int v)
 
 /* === Screen =============================================================== */
 
+/* The display engine can be reached when its clocks run, its reset has ended
+ * and SRAM C belongs to it and not to the processor. Until then what is
+ * written to it is lost, and it has no picture for the screen. */
+static bool de_open(Sp *s)
+{
+    uint32_t gate = rd(s, CCU + 0x60c);
+    return rd(s, CCU + 0x600) >> 31 && (gate & 1) && (gate >> 16 & 1) && !(rd(s, SYSCON + 4) >> 24 & 1);
+}
+
 static void vsync(void *o)
 {
     Sp *s = o;
@@ -251,7 +262,10 @@ static void sp_draw(void *o)
         d = qemu_console_surface(s->con);
     }
     memset(surface_data(d), 0, surface_stride(d) * 480);
-    if (rd(s, TCON_LCD) >> 31)
+    if (rd(s, TCON_LCD) >> 31 && !(de_open(s) && rd(s, DE_TOP + 0x100) & 1)) {
+        uint32_t *px = surface_data(d);         /* the timing runs, nobody has a picture: blue */
+        for (int i = 0; i < 480 * (int)surface_stride(d) / 4; i++) px[i] = 0x0000ff;
+    } else if (rd(s, TCON_LCD) >> 31)
         for (int ch = 0; ch < 12; ch++) {
             uint32_t at = PLANES + ch * 0x20000 + 0x1000;
             uint32_t attr = rd(s, at), size = rd(s, at + 4), pos = rd(s, at + 8), pitch = rd(s, at + 0xc);
@@ -341,6 +355,7 @@ static uint64_t sp_read(void *o, hwaddr off, unsigned size)
     else if (a == 0x06000000u) v = 0xc1a01221;          /* an HDMI sender by DesignWare */
     else if (a == 0x06000004u) v = 0x00f30000;
     else if (a == SYSCON + 0x24) v = 0x18230000 | (v & 0x8000);
+    else if (a < DE_END && !de_open(s)) v = 0;
     qemu_log_mask(LOG_UNIMP, "R %08x = %08x\n", a, v);
     v >>= (off & 3) * 8;
     return size == 4 ? v : v & ((1u << size * 8) - 1);
@@ -352,6 +367,10 @@ static void sp_write(void *o, hwaddr off, uint64_t val, unsigned size)
     uint32_t a = DEV_BASE + (off & ~3u), old = rd(s, a);
     uint32_t v = size == 4 ? val : deposit32(old, (off & 3) * 8, size * 8, val);
     qemu_log_mask(LOG_UNIMP, "W %08x = %08x\n", a, v);
+    if (a < DE_END && !de_open(s)) {
+        qemu_log_mask(LOG_GUEST_ERROR, "display engine: closed, %08x is lost\n", a);
+        return;
+    }
     if (a == DRAM_CTL) qemu_log_mask(LOG_GUEST_ERROR, "memory set to %08x: %s\n", v, dram_right(s) ? "right" : "wrong");
     if (a >= PIO + 0x200 && a < PIO + 0x320 && (a & 0x1f) == 0x14) {
         wr(s, a, old & ~v);
@@ -415,6 +434,7 @@ static void sp_reset(void *o)
     for (int b = 0; b < 9; b++)                 /* pins sleep until told otherwise */
         for (int i = 0; i < 4; i++) wr(s, PIO + b * 0x24 + i * 4, 0x77777777);
     for (int i = 0; i < 4; i++) wr(s, 0x050704c0 + 4 * i, 2675);     /* 54 degrees */
+    wr(s, SYSCON + 4, 1u << 24);                /* SRAM C belongs to the processor */
     wr(s, 0x03006200, s->speed ? strtoul(s->speed, NULL, 0) : 0x6c00);
     PMIC(s->pmic)->ptr = 0;
     for (int i = 0; i < 4; i++) cpu_reset(CPU(s->cpu[i]));
