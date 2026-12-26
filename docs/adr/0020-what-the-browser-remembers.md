@@ -85,4 +85,4 @@ the same way, in memory.
 - Whoever adds something to be remembered gives it a store in
   `profile.omg`, and thinks of `forget_all()`.
 - Logins that end with the browser came into the files with record
-  [23](0023-a-window-is-a-program.md), for as long as a window is open.
+  [41](0041-a-window-is-a-program.md), for as long as a window is open.
