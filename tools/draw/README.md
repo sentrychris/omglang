@@ -38,7 +38,7 @@ loop true {
         if event[0] == "close" { exit(0) }
         event := window_poll(win)
     }
-    window_draw(win, canvas.pixels(), canvas.width())
+    window_draw(win, canvas.numbers(), canvas.width())
     sleep_ms(20)
 }
 ```
@@ -70,13 +70,22 @@ A program looks for the fonts in the folder that `OMG_FONTS` names, in
 none it takes the system's. With `OMG_FONTS` set, `pick()` takes fonts
 from there only.
 
-## Pictures as bytes
+## What a picture is
 
-`window_draw` wants one Int for each pixel, and that is what a canvas
-holds. A screen, or a window on its way to one, is a byte list with
-blue, green, red and an unused byte for each pixel. `canvas.to_bgrx`
-copies from the one to the other, and `canvas.over_bgrx` lays a shape
-over bytes: a pointer, a shadow.
+`canvas.make(w, h)` gives a dict with `w`, `h`, `clip` and `px`: a byte
+list with blue, green, red and a 0 for each pixel, row by row from the
+top. A screen and a window of X11 have the same form, so nothing has to
+be worked out on the way there, and `bytes_copy` moves whole rows. A
+program that makes pictures itself, such as a film player, can write
+into `px`.
+
+- `canvas.at(pic, x, y)` is the colour of one pixel, 0xRRGGBB.
+- `canvas.numbers()` is what `window_draw` wants, one Int for each
+  pixel. `canvas.to_numbers` brings a part of such a list up to date.
+  The windows of the toolkit do that by themselves where they have to.
+- `canvas.to_bgrx` copies a part of the picture into other bytes, and
+  `canvas.over_bgrx` lays a shape over bytes that are no canvas: a
+  pointer, a shadow.
 
 ## Limits
 
@@ -90,7 +99,8 @@ over bytes: a pointer, a shadow.
 ## Speed
 
 Built, on one core of a shared cloud machine (December 2026): about
-30,000 lines of 54 letters a second into a canvas, and 5 to 7 ms to copy
-1000 x 800 pixels to bytes.
+30,000 lines of 54 letters a second into a canvas. For all 1920 x 1080
+pixels, one colour takes 0.4 ms, copying them 0.7 ms, and
+`canvas.numbers()` 10 ms.
 
 Tests: `tests/run.sh draw` ([`tests/draw/`](../../tests/draw/README.md)).
