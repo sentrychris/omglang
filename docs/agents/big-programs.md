@@ -543,7 +543,10 @@ The network is `random.omg`, `pci.omg`, `e1000.omg` and `igb.omg` (Intel),
 `virtio_net.omg`, `usb_net.omg` and `usb_rndis.omg` (adapters on USB, which come
 and go: the USB task takes them on), `card.omg` (a driver is a row of procs
 there; it finds the cards and passes calls on to the one in use), `net.omg` (the task that
-does all the work on packets, and the lock), `ip.omg` (ARP, IPv4, UDP),
+does all the work on packets, and the lock), `ifaces.omg` (the cards that there are:
+the machine itself, the real one, and those that programs have made), `routes.omg`,
+`routes6.omg` and `rules.omg` (addresses, and which way a packet goes),
+`ip.omg` (ARP, IPv4, UDP),
 `sockets.omg` (the tables in which a socket is found by its port or by both ends),
 `icmp.omg` (ICMP, and who is told that a packet did not arrive),
 `ip6.omg`, `nd.omg` (IPv6: own addresses, routers, neighbours),
@@ -558,6 +561,9 @@ may be on its way: CUBIC, NewReno), `tcp_bbr.omg` (BBR, the other way to find th
 `firewall.omg` (the rules in `/etc/firewall`; `tools/lib/firewall.omg` reads
 the same file for programs, and `tests/os-net/lines.omg` holds both to the
 same meaning of a line);
+`netlink.omg` and `netif.omg` answer programs that ask about all of this, `netset.omg`
+changes it for them and `news.omg` tells them; `tun.omg` is `/dev/net/tun`, with which
+a program is a network card itself (`net_hands_off`: the kernel leaves `eth0` to one);
 `syssock.omg`, `sockmsg.omg` and `sockopt.omg` give it to programs. An address is 16 bytes in memory, passed as
 a pointer, and an IPv4 address starts with `::ffff:` (`addr_v4`,
 `addr_set_v4`); only ARP, DHCP and the settings have IPv4 addresses as numbers.
@@ -580,7 +586,10 @@ questions about the cards and the tables in `/proc/net`, `uroute.omg` for the
 questions of `ip` and `getifaddrs`, `ulong.omg` for datagrams that are longer than a packet, `ucounts.omg` for the counters
 in `/proc/net/snmp`, `usettings.omg` for the settings in `/proc/sys/net`,
 `uraw.omg` for raw sockets, `ustamps.omg` for time stamps in TCP, `uports.omg` for who may have which port, `uways.omg` for how TCP finds its speed (cubic, reno, bbr), `uframes.omg` for those that see whole frames
-(`AF_PACKET`) and `ucard.omg` for what ethtool and `/sys/class/net` say; what Linux 6.8
+(`AF_PACKET`)
+`ucard.omg` for what ethtool and `/sys/class/net` say, `utun.omg` for `/dev/net/tun`,
+`uchange.omg` for changing cards, addresses, routes, rules and neighbours and for hearing
+of it, and `uscope.omg` for addresses that every line has (`fe80::`); what Linux 6.8
 says to them is in the `.expected` files. `uhear.omg` and `peer_hear.omg` look whether a
 card shows a program what is for other machines.
 
