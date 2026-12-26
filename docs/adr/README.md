@@ -30,7 +30,6 @@ replaced it.
 | [21](0021-input-methods-in-the-program.md) | Input methods run in the program that is typed into | accepted; built |
 | [22](0022-names-in-an-open-folder.md) | A path can be a name in a folder that is open | accepted; built |
 | [23](0023-usb-sticks.md) | Whoever is logged in may open, eject and erase USB sticks | accepted; built |
-| [23](0023-a-window-is-a-program.md) | Each window of the browser is a program, and saves its own files | accepted; built |
 | [24](0024-filesystem.md) | OMGFS 3: nothing is written over, everything has a checksum | accepted; built |
 | [25](0025-who-runs-next.md) | Whoever has had least of the processor runs next, and the kernel's memory grows | accepted; built |
 | [26](0026-the-desktop-in-other-languages.md) | Texts stand in the programs in English and are looked up when they are shown | accepted; built |
@@ -44,6 +43,7 @@ replaced it.
 | [35](0035-braille-displays.md) | The screen reader writes Braille itself | accepted; built |
 | [37](0037-wifi-as-a-program.md) | Wi-Fi is a program, not a part of the kernel | accepted; built, with no real adapter yet |
 | [38](0038-a-guest-from-a-stick.md) | OMG OS from a stick is a guest: all in memory, and nothing else is written to | accepted; built, on no real computer yet |
+| [41](0041-a-window-is-a-program.md) | Each window of the browser is a program, and saves its own files | accepted; built |
 
 To add one, copy the headings of a page here: *Context*, *Decision*,
 *Why not something else*, *Consequences*. Keep it to a page.
