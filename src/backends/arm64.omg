@@ -1,0 +1,1193 @@
+;;;omg
+
+# arm64.omg
+#
+# The instructions of a 64-bit ARM processor for native-x64.omg. That file
+# decides what a program does, instruction by instruction and register by
+# register, in the terms of x86-64; with `x_arm` each of its x_* procs hands
+# over to the one here that has the same name, which writes the one, two or
+# three instructions that do the same on ARM. What differs:
+#
+# - Registers. The sixteen of x86-64 are sixteen of the thirty-one (REGS).
+#   Those that a system call or a C procedure must leave alone are such ones
+#   on both sides, and the arguments of a system call are where Linux expects
+#   them. The stack that native-x64.omg pushes to and pops from is at x20, not
+#   at `sp`, which may only ever be a multiple of 16: `sp` stays above it, for
+#   signals, and comes below it for a call of C.
+# - A call leaves the return address in x30, and not on the stack. Whatever is
+#   called begins with entry(), which puts it there, so that the stack looks
+#   the same.
+# - An instruction works on registers alone. What is in memory comes into x17
+#   first, by an address in x16 if need be, and a number that does not fit into
+#   the instruction into x15.
+# - Flags. Not every instruction that sets them on x86-64 does so here, and the
+#   carry means something else after a subtraction. `fl` says where they are
+#   from; cond() finds the condition for that, or sets them now. To ask for
+#   flags that the processor would not have is an error here, not a wrong
+#   program.
+# - A conditional jump reaches a megabyte. islands() puts plain jumps between
+#   the procs of a larger program, which reach further.
+
+# RAX RCX RDX RBX RSP RBP RSI RDI R8 ... R15
+alloc REGS := [8, 7, 2, 19, 20, 29, 1, 0, 4, 5, 3, 6, 21, 22, 23, 24]
+alloc RAX := 8
+alloc RCX := 7
+alloc RDX := 2
+alloc STACK := 20
+alloc FRAME := 29
+alloc LINK := 30
+alloc ZERO := 31
+alloc ADDRESS := 16            # the registers for in between
+alloc VALUE := 17
+alloc NUMBER := 15
+
+# Loads and stores: the instruction with a distance of nine bits that is no
+# multiple of anything, and the size as a power of two. The one with twelve
+# bits, times the size, has bit 24 as well.
+alloc LOAD := 0xF8400000
+alloc STORE := 0xF8000000
+alloc LOAD32 := 0xB8400000
+alloc STORE32 := 0xB8000000
+alloc LOAD16 := 0x78400000
+alloc STORE16 := 0x78000000
+alloc LOAD8 := 0x38400000
+alloc STORE8 := 0x38000000
+alloc LOAD_S32 := 0xB8800000
+alloc LOAD_D := 0xFC400000
+alloc STORE_D := 0xFC000000
+alloc LOAD_Q := 0x3CC00000
+alloc STORE_Q := 0x3C800000
+alloc SCALED := 0x01000000
+
+# Where the flags come from.
+alloc FL_NONE := 0
+alloc FL_SUB := 1              # a subtraction or comparison
+alloc FL_ADD := 2
+alloc FL_LOGIC := 3            # `and`, or a look at a result
+alloc FL_FLOAT := 4
+alloc FL_RESULT := 5           # nobody has set them; they are to say something about fl_reg
+alloc FL_PRODUCT := 6          # nor here: did the multiplication just before fit?
+
+alloc code := none             # native-x64.omg's buffer
+alloc labels := none           # and its labels
+alloc fixes := []              # flat: position, label, kind of distance
+alloc fl := 0
+alloc fl_reg := 0
+alloc fl_at := 0               # the position just after what they are from
+alloc product := none          # [result, factor, factor] of the last multiplication
+alloc moved_at := -1           # just after the last move between registers,
+alloc moved_to := 0            # and what it did
+alloc moved_from := 0
+alloc pushed_at := -1          # the same for a push of one register
+alloc pushed := 0
+alloc popped_at := -1
+alloc popped := 0
+alloc entered_at := -1         # and for entry()
+alloc entries := {}            # labels that begin with entry()
+alloc leaves := {}             # and those that are called without it: see leaf()
+alloc helpers := {}            # name -> label of a procedure of this file that is in use
+alloc island_at := 0           # where the last island was,
+alloc island_from := 0         # and the first of `fixes` behind it
+
+# Kinds of distances.
+alloc TO_JUMP := 0             # b
+alloc TO_CALL := 1             # bl
+alloc TO_BRANCH := 2           # b.cond, cbz: a megabyte
+alloc TO_ADDRESS := 3          # adrp and add
+
+proc begin(buffer, its_labels) {
+    code := buffer
+    labels := its_labels
+    fixes := []
+    fl := FL_NONE
+    moved_at := -1
+    pushed_at := -1
+    popped_at := -1
+    entered_at := -1
+    entries := {}
+    leaves := {}
+    helpers := {}
+    island_at := 0
+    island_from := 0
+}
+
+proc word(w) {
+    append(code, w & 255)
+    append(code, w >> 8 & 255)
+    append(code, w >> 16 & 255)
+    append(code, w >> 24 & 255)
+}
+
+proc put(at, w) {
+    code[at] := w & 255
+    code[at + 1] := w >> 8 & 255
+    code[at + 2] := w >> 16 & 255
+    code[at + 3] := w >> 24 & 255
+}
+
+proc get(at) {
+    return code[at] | code[at + 1] << 8 | code[at + 2] << 16 | code[at + 3] << 24
+}
+
+# Something else in place of the last instruction.
+proc instead(w) {
+    put(length(code) - 4, w)
+}
+
+# Others may come here: what was just before does not have to be what ran.
+proc bound() {
+    fl := FL_NONE
+    moved_at := -1
+    pushed_at := -1
+    popped_at := -1
+    entered_at := -1
+}
+
+proc fail(what) {
+    panic("arm64: internal error: " + what)
+}
+
+# --- flags ----------------------------------------------------------------
+
+proc flags(kind) {
+    fl := kind
+}
+
+proc flags_of(reg) {
+    fl := FL_RESULT
+    fl_reg := reg
+    fl_at := length(code)
+}
+
+# The conditions of x86-64, after a subtraction, after an addition, after
+# `and` and after a comparison of floats: -1 is one that cannot be asked for.
+# A float that is no number compares as the flags of x86-64 have it: below, and
+# (with the parity flag asked first or last, as always) not equal.
+#                 O  NO  B AE   E  NE BE  A   S  NS   P  NP   L  GE  LE   G
+alloc AFTER_SUB   := [6, 7, 3, 2, 0, 1, 9, 8, 4, 5, -1, -1, 11, 10, 13, 12]
+alloc AFTER_ADD   := [6, 7, 2, 3, 0, 1, -1, -1, 4, 5, -1, -1, 11, 10, 13, 12]
+alloc AFTER_LOGIC := [-1, -1, -1, -1, 0, 1, 0, 1, 4, 5, -1, -1, 11, 10, 13, 12]
+alloc AFTER_FLOAT := [-1, -1, 11, 10, 0, 1, 13, 12, -1, -1, 6, 7, -1, -1, -1, -1]
+
+proc cond(cc) {
+    if fl == FL_RESULT {
+        if fl_at != length(code) { fail("the flags of a result come too late") }
+        word(0xEA00001F | fl_reg << 16 | fl_reg << 5)          # tst reg, reg
+        fl := FL_LOGIC
+    } elif fl == FL_PRODUCT {
+        if fl_at != length(code) or cc > 1 { fail("the flags of a product come too late") }
+        # smulh x17, a, b; mul d, a, b; cmp x17, d, asr #63
+        instead(0x9B407C00 | product[2] << 16 | product[1] << 5 | VALUE)
+        word(0x9B007C00 | product[2] << 16 | product[1] << 5 | product[0])
+        word(0xEB80FC1F | product[0] << 16 | VALUE << 5)
+        fl := FL_NONE
+        return 1 - cc                                          # not equal: it did not fit
+    }
+    alloc c := -1
+    if fl == FL_SUB { c := AFTER_SUB[cc] }
+    elif fl == FL_ADD { c := AFTER_ADD[cc] }
+    elif fl == FL_LOGIC { c := AFTER_LOGIC[cc] }
+    elif fl == FL_FLOAT { c := AFTER_FLOAT[cc] }
+    if c < 0 { fail(f"condition {cc} after flags of kind {fl}") }
+    return c
+}
+
+# --- numbers --------------------------------------------------------------
+
+# A number as `and`, `orr` and `eor` can hold it: some ones in a row, turned
+# round in a field of 2, 4, ... 64 bits that repeats. The thirteen bits that
+# say so, or -1.
+proc mask(n) {
+    if n == 0 or n == -1 { return -1 }
+    alloc size := 64
+    loop size > 2 {
+        alloc half := size >> 1
+        alloc low := (1 << half) - 1
+        if n & low != n >> half & low { break }
+        size := half
+    }
+    alloc ones := 0
+    alloc start := -1
+    alloc before := n >> size - 1 & 1
+    for i in 0..size {
+        alloc bit := n >> i & 1
+        if bit == 1 {
+            ones := ones + 1
+            if before == 0 {
+                if start >= 0 { return -1 }
+                start := i
+            }
+        }
+        before := bit
+    }
+    return (size == 64 ? 4096 : 0) | (size - start & size - 1) << 6 | (0 - size * 2 & 63) | ones - 1
+}
+
+# reg := n, in as few instructions as it takes.
+proc number(reg, n) {
+    alloc zeros := 0
+    alloc ones := 0
+    for i in 0..4 {
+        alloc part := n >> 16 * i & 65535
+        if part == 0 { zeros := zeros + 1 }
+        if part == 65535 { ones := ones + 1 }
+    }
+    if zeros < 3 and ones < 3 {
+        alloc m := mask(n)
+        if m >= 0 {
+            word(0xB2000000 | m << 10 | ZERO << 5 | reg)       # orr reg, xzr, #n
+            return none
+        }
+    }
+    alloc skip := ones > zeros ? 65535 : 0
+    alloc first := true
+    for i in 0..4 {
+        alloc part := n >> 16 * i & 65535
+        if part != skip {
+            if first == false {
+                word(0xF2800000 | i << 21 | part << 5 | reg)   # movk
+            } elif skip == 0 {
+                word(0xD2800000 | i << 21 | part << 5 | reg)   # movz
+            } else {
+                word(0x92800000 | i << 21 | (part ^ 65535) << 5 | reg)     # movn
+            }
+            first := false
+        }
+    }
+    if first { word((skip == 0 ? 0xD2800000 : 0x92800000) | reg) }
+}
+
+# to := from + n. The flags stay as they are.
+proc plus(to, from, n) {
+    if n == 0 {
+        move(to, from)
+        return none
+    }
+    alloc op := 0x91000000
+    alloc size := n
+    if n < 0 {
+        op := 0xD1000000
+        size := 0 - n
+    }
+    if size >= 0 and size < 16777216 {
+        if size & 4095 != 0 {
+            word(op | (size & 4095) << 10 | from << 5 | to)
+            from := to
+        }
+        if size >= 4096 { word(op | 0x00400000 | size >> 12 << 10 | from << 5 | to) }
+        return none
+    }
+    number(NUMBER, n)
+    word(0x8B000000 | NUMBER << 16 | from << 5 | to)
+}
+
+proc move(to, from) {
+    if to == from { return none }
+    word(0xAA0003E0 | from << 16 | to)
+    moved_at := length(code)
+    moved_to := to
+    moved_from := from
+}
+
+# --- memory ---------------------------------------------------------------
+
+# Load or store `reg` at [base + disp], both as they are on ARM.
+proc reach(op, size, reg, base, disp) {
+    if disp >= 0 and disp < 4096 << size and disp & (1 << size) - 1 == 0 {
+        word(op | SCALED | disp >> size << 10 | base << 5 | reg)
+    } elif disp >= -256 and disp < 256 {
+        word(op | (disp & 511) << 12 | base << 5 | reg)
+    } else {
+        plus(ADDRESS, base, disp)
+        word(op | SCALED | ADDRESS << 5 | reg)
+    }
+}
+
+# The same for a base as in native-x64.omg. Below 0 it is a part of the
+# program: x_link() has what is needed in `mem_fixes`, and there the upper bits
+# of the address go into adrp and the lower twelve into the next instruction.
+proc memory(op, size, reg, base, disp, mem_fixes) {
+    if base >= 0 { return reach(op, size, reg, REGS[base], disp) }
+    if disp & (1 << size) - 1 != 0 { fail("a variable at an odd address") }
+    page(ADDRESS, base, disp, size, mem_fixes)
+    word(op | SCALED | ADDRESS << 5 | reg)
+}
+
+proc page(reg, base, disp, size, mem_fixes) {
+    append(mem_fixes, length(code))
+    append(mem_fixes, base)
+    append(mem_fixes, disp)
+    append(mem_fixes, size)
+    word(0x90000000 | reg)
+}
+
+# For an instruction that reads and writes the same place: [register,
+# distance] for it that reach() needs nothing else for.
+proc place(base, disp, mem_fixes) {
+    if base < 0 {
+        address(ADDRESS, base, disp, mem_fixes)
+        return [ADDRESS, 0]
+    }
+    if disp >= -256 and disp < 256 or disp >= 0 and disp < 32768 and disp & 7 == 0 { return [REGS[base], disp] }
+    plus(ADDRESS, REGS[base], disp)
+    return [ADDRESS, 0]
+}
+
+proc address(to, base, disp, mem_fixes) {
+    if base >= 0 {
+        plus(to, REGS[base], disp)
+    } else {
+        page(to, base, disp, 0, mem_fixes)
+        word(0x91000000 | to << 5 | to)
+    }
+}
+
+# At link time: `target` is the address, `here` that of the instruction.
+proc put_page(at, size, target, here) {
+    alloc pages := (target >> 12) - (here >> 12)
+    put(at, get(at) & 0x9F00001F | (pages & 3) << 29 | (pages >> 2 & 0x7FFFF) << 5)
+    put(at + 4, get(at + 4) | (target & 4095) >> size << 10)
+}
+
+# [base + index * 2^scale + disp]
+proc indexed(op, size, reg, base, index, scale, disp) {
+    if disp == 0 and (scale == 0 or scale == size) {
+        word(op | 0x00206800 | (scale == 0 ? 0 : 4096) | REGS[index] << 16 | REGS[base] << 5 | reg)
+        return none
+    }
+    word(0x8B000000 | REGS[index] << 16 | scale << 10 | REGS[base] << 5 | ADDRESS)
+    reach(op, size, reg, ADDRESS, disp)
+}
+
+proc x_lea_x(dst, base, index, scale, disp) {
+    word(0x8B000000 | REGS[index] << 16 | scale << 10 | REGS[base] << 5 | REGS[dst])
+    if disp != 0 { plus(REGS[dst], REGS[dst], disp) }
+}
+
+# --- arithmetic -----------------------------------------------------------
+
+# to := a <op> b, with the numbers that the operations have on x86-64.
+proc alu(op, to, a, b) {
+    if moved_at == length(code) and moved_to == a and to == a and b != a and op != 7 {
+        # A move and an operation on it: one instruction.
+        a := moved_from
+        code_back()
+    }
+    if op == 0 {
+        word(0xAB000000 | b << 16 | a << 5 | to)
+        fl := FL_ADD
+    } elif op == 5 {
+        word(0xEB000000 | b << 16 | a << 5 | to)
+        fl := FL_SUB
+    } elif op == 7 {
+        word(0xEB00001F | b << 16 | a << 5)
+        fl := FL_SUB
+    } elif op == 4 {
+        word(0xEA000000 | b << 16 | a << 5 | to)
+        fl := FL_LOGIC
+    } elif op == 1 {
+        word(0xAA000000 | b << 16 | a << 5 | to)
+        flags_of(to)
+    } elif op == 6 {
+        word(0xCA000000 | b << 16 | a << 5 | to)
+        flags_of(to)
+    } else {
+        fail(f"operation {op}")
+    }
+}
+
+# Take the last instruction back.
+proc code_back() {
+    for i in 0..4 { list_pop(code) }
+    moved_at := -1
+}
+
+proc alu_number(op, to, a, n) {
+    if op == 0 or op == 5 or op == 7 {
+        # adds x, #-5 and subs x, #5 are the same, with the same carry.
+        alloc add := op == 0
+        alloc size := n
+        if n < 0 {
+            add := add == false
+            size := 0 - n
+        }
+        alloc shifted := size & 4095 == 0 and size != 0
+        if shifted { size := size >> 12 }
+        if size >= 0 and size < 4096 {
+            if moved_at == length(code) and moved_to == a and to == a and op != 7 {
+                a := moved_from
+                code_back()
+            }
+            word((add ? 0xB1000000 : 0xF1000000) | (shifted ? 0x00400000 : 0) | size << 10 | a << 5 | (op == 7 ? ZERO : to))
+            fl := op == 0 ? FL_ADD : FL_SUB
+            return none
+        }
+    } else {
+        alloc m := mask(n)
+        if m >= 0 {
+            alloc base := op == 4 ? 0xF2000000 : op == 1 ? 0xB2000000 : 0xD2000000
+            word(base | m << 10 | a << 5 | to)
+            if op == 4 { fl := FL_LOGIC } else { flags_of(to) }
+            return none
+        }
+    }
+    number(NUMBER, n)
+    alu(op, to, a, NUMBER)
+}
+
+proc x_alu_rr(op, dst, src) {
+    alu(op, REGS[dst], REGS[dst], REGS[src])
+}
+
+proc x_alu_ri(op, dst, imm) {
+    alu_number(op, REGS[dst], REGS[dst], imm)
+}
+
+proc x_alu_rm(op, dst, base, disp, mem_fixes) {
+    memory(LOAD, 3, VALUE, base, disp, mem_fixes)
+    alu(op, REGS[dst], REGS[dst], VALUE)
+}
+
+proc x_alu_mr(op, base, disp, src, mem_fixes) {
+    if op == 7 {
+        memory(LOAD, 3, VALUE, base, disp, mem_fixes)
+        return alu(op, ZERO, VALUE, REGS[src])
+    }
+    alloc at := place(base, disp, mem_fixes)
+    reach(LOAD, 3, VALUE, at[0], at[1])
+    alu(op, VALUE, VALUE, REGS[src])
+    reach(STORE, 3, VALUE, at[0], at[1])
+}
+
+proc x_alu_mi(op, base, disp, imm, mem_fixes) {
+    if op == 7 {
+        memory(LOAD, 3, VALUE, base, disp, mem_fixes)
+        return alu_number(op, ZERO, VALUE, imm)
+    }
+    alloc at := place(base, disp, mem_fixes)
+    reach(LOAD, 3, VALUE, at[0], at[1])
+    alu_number(op, VALUE, VALUE, imm)
+    reach(STORE, 3, VALUE, at[0], at[1])
+}
+
+# cmp qword [base + index * 2^scale + disp], imm is the only one there is.
+proc x_alu_xi(op, base, index, scale, disp, imm) {
+    if op != 7 { fail("only a comparison has an index") }
+    indexed(LOAD, 3, VALUE, base, index, scale, disp)
+    alu_number(op, ZERO, VALUE, imm)
+}
+
+proc test_number(reg, n) {
+    alloc m := mask(n)
+    if m >= 0 {
+        word(0xF200001F | m << 10 | reg << 5)
+    } else {
+        number(NUMBER, n)
+        word(0xEA00001F | NUMBER << 16 | reg << 5)
+    }
+    fl := FL_LOGIC
+}
+
+proc x_test_rr(a, b) {
+    word(0xEA00001F | REGS[b] << 16 | REGS[a] << 5)
+    fl := FL_LOGIC
+}
+
+proc x_test_ri(reg, imm) {
+    test_number(REGS[reg], imm)
+}
+
+proc x_test_mi(base, disp, imm, mem_fixes) {
+    memory(LOAD, 3, VALUE, base, disp, mem_fixes)
+    test_number(VALUE, imm)
+}
+
+proc x_cmp32_mi(base, disp, imm, mem_fixes) {
+    if imm < 0 or imm > 127 { fail("a comparison of 32 bits") }
+    memory(LOAD32, 2, VALUE, base, disp, mem_fixes)
+    word(0x7100001F | imm << 10 | VALUE << 5)
+    fl := FL_SUB
+}
+
+proc multiply(to, a, b) {
+    word(0x9B007C00 | b << 16 | a << 5 | to)
+    product := [to, a, b]
+    fl := FL_PRODUCT
+    fl_at := length(code)
+}
+
+proc x_imul_rr(dst, src) {
+    multiply(REGS[dst], REGS[dst], REGS[src])
+}
+
+proc x_imul_rm(dst, base, disp, mem_fixes) {
+    memory(LOAD, 3, NUMBER, base, disp, mem_fixes)
+    multiply(REGS[dst], REGS[dst], NUMBER)
+}
+
+proc x_imul_rri(dst, src, imm) {
+    number(NUMBER, imm)
+    multiply(REGS[dst], REGS[src], NUMBER)
+}
+
+proc x_neg(reg) {
+    word(0xEB0003E0 | REGS[reg] << 16 | REGS[reg])             # negs
+    fl := FL_SUB
+}
+
+proc x_not_(reg) {
+    word(0xAA2003E0 | REGS[reg] << 16 | REGS[reg])
+}
+
+# RDX:RAX := RAX * reg, without signs.
+proc x_mul(reg) {
+    word(0x9BC07C00 | REGS[reg] << 16 | RAX << 5 | VALUE)      # umulh
+    word(0x9B007C00 | REGS[reg] << 16 | RAX << 5 | RAX)
+    move(RDX, VALUE)
+    fl := FL_NONE
+}
+
+# RAX := RAX / reg and RDX what is left. The upper half of the number, in RDX,
+# is the sign of RAX for x_idiv and 0 for the others: x_cqo has nothing to do.
+proc x_idiv(reg) { divide(0x9AC00C00, 0x9B008000, REGS[reg]) }
+proc x_div(reg) { divide(0x9AC00800, 0x9B008000, REGS[reg]) }
+proc x_div32(reg) { divide(0x1AC00800, 0x1B008000, REGS[reg]) }
+
+proc divide(div, msub, by) {
+    word(div | by << 16 | RAX << 5 | VALUE)
+    word(msub | by << 16 | RAX << 10 | VALUE << 5 | RDX)
+    move(RAX, VALUE)
+    fl := FL_NONE
+}
+
+# x86-64 stops a program that divides by zero.
+proc trap_zero(reg) {
+    word(0xB5000040 | REGS[reg])                               # cbnz reg, over the next
+    word(0xD4200000)                                           # brk
+}
+
+# Shifts: 4 left, 5 right, 7 right with the sign.
+proc x_shift_cl(ext, reg) {
+    alloc r := REGS[reg]
+    alloc op := ext == 4 ? 0x9AC02000 : ext == 5 ? 0x9AC02400 : 0x9AC02800
+    word(op | RCX << 16 | r << 5 | r)
+    flags_of(r)
+}
+
+proc x_shift_i(ext, reg, n) {
+    alloc r := REGS[reg]
+    n := n & 63
+    if n == 0 { return none }
+    alloc from := r
+    if moved_at == length(code) and moved_to == r {
+        from := moved_from
+        code_back()
+    }
+    if ext == 4 {
+        word(0xD3400000 | (64 - n & 63) << 16 | 63 - n << 10 | from << 5 | r)
+    } elif ext == 5 {
+        word(0xD340FC00 | n << 16 | from << 5 | r)
+    } else {
+        word(0x9340FC00 | n << 16 | from << 5 | r)
+    }
+    flags_of(r)
+}
+
+proc x_step_m(by, base, disp, mem_fixes) {
+    x_alu_mi(by > 0 ? 0 : 5, base, disp, 1, mem_fixes)
+}
+
+proc x_setcc(cc, reg) {
+    alloc c := cond(cc)
+    word(0x9A9F07E0 | (c ^ 1) << 12 | REGS[reg])               # cset
+}
+
+proc x_movsxd(dst, src) {
+    word(0x93407C00 | REGS[src] << 5 | REGS[dst])
+}
+
+proc x_bswap(wide, reg) {
+    word((wide == 1 ? 0xDAC00C00 : 0x5AC00800) | REGS[reg] << 5 | REGS[reg])
+}
+
+# The two lowest bytes change places, the others stay.
+proc x_rol8(reg) {
+    word(0x5AC00400 | REGS[reg] << 5 | VALUE)                  # rev16 w17, reg
+    word(0xB3403C00 | VALUE << 5 | REGS[reg])                  # bfi reg, x17, #0, #16
+}
+
+# --- moves ----------------------------------------------------------------
+
+proc x_mov_rr(dst, src) {
+    move(REGS[dst], REGS[src])
+}
+
+proc x_mov_ri(dst, imm) {
+    number(REGS[dst], imm)
+}
+
+proc x_store_number(op, size, base, disp, imm, mem_fixes) {
+    if imm == 0 {
+        memory(op, size, ZERO, base, disp, mem_fixes)
+    } else {
+        number(VALUE, imm)
+        memory(op, size, VALUE, base, disp, mem_fixes)
+    }
+}
+
+# --- the stack ------------------------------------------------------------
+
+proc push_one(reg) {
+    if pushed_at == length(code) {
+        instead(0xA9BF0000 | pushed << 10 | STACK << 5 | reg)  # stp reg, before, [x20, #-16]!
+        pushed_at := -1
+        return none
+    }
+    word(0xF81F8C00 | STACK << 5 | reg)                        # str reg, [x20, #-8]!
+    pushed_at := length(code)
+    pushed := reg
+}
+
+proc x_push(reg) {
+    alloc r := REGS[reg]
+    if r == STACK {
+        move(VALUE, r)
+        r := VALUE
+    }
+    push_one(r)
+}
+
+proc x_push_i(imm) {
+    if imm == 0 { return push_one(ZERO) }
+    # The one before may still wait in x17.
+    alloc r := pushed_at == length(code) and pushed == VALUE ? NUMBER : VALUE
+    alloc waits := pushed_at == length(code)
+    number(r, imm)
+    push_one(r)
+}
+
+proc x_push_m(base, disp, mem_fixes) {
+    memory(LOAD, 3, VALUE, base, disp, mem_fixes)
+    push_one(VALUE)
+}
+
+proc x_pop(reg) {
+    alloc r := REGS[reg]
+    if r == STACK { fail("pop into the stack pointer") }
+    if popped_at == length(code) and popped != r {
+        instead(0xA8C10000 | r << 10 | STACK << 5 | popped)    # ldp before, reg, [x20], #16
+        popped_at := -1
+        return none
+    }
+    word(0xF8408400 | STACK << 5 | r)                          # ldr reg, [x20], #8
+    popped_at := length(code)
+    popped := r
+}
+
+# --- jumps and calls ------------------------------------------------------
+
+proc fix(label, kind) {
+    append(fixes, length(code))
+    append(fixes, label)
+    append(fixes, kind)
+}
+
+proc x_jmp(label) {
+    fix(label, TO_JUMP)
+    word(0x14000000)
+    if length(code) - island_at > ISLAND_LAST { island() }
+}
+
+proc x_jcc(cc, label) {
+    alloc c := cond(cc)
+    fix(label, TO_BRANCH)
+    word(0x54000000 | c)
+}
+
+proc x_call(label) {
+    fix(label, TO_CALL)
+    word(0x94000000)
+    fl := FL_NONE
+}
+
+proc x_call_r(reg) {
+    word(0xD63F0000 | REGS[reg] << 5)
+    fl := FL_NONE
+}
+
+proc x_call_m(base, disp, mem_fixes) {
+    memory(LOAD, 3, ADDRESS, base, disp, mem_fixes)
+    word(0xD63F0000 | ADDRESS << 5)
+    fl := FL_NONE
+}
+
+proc x_jmp_r(reg) {
+    word(0xD61F0000 | REGS[reg] << 5)
+}
+
+proc x_lea_label(dst, label) {
+    fix(label, TO_ADDRESS)
+    word(0x90000000 | REGS[dst])
+    word(0x91000000 | REGS[dst] << 5 | REGS[dst])
+}
+
+# A jump over a few instructions: the place of it, for x_patch_short().
+proc x_jcc_short(cc) {
+    alloc c := cond(cc)
+    word(0x54000000 | c)
+    return length(code) - 4
+}
+
+proc x_jmp_short() {
+    word(0x14000000)
+    return length(code) - 4
+}
+
+proc x_patch_short(mark) {
+    alloc steps := length(code) - mark >> 2
+    alloc w := get(mark)
+    put(mark, w == 0x14000000 ? w | steps : w | steps << 5)
+    bound()
+}
+
+# The first instruction of whatever is called: the return address goes where
+# x86-64 has it.
+proc entry(label) {
+    entries["" + label] := true
+    put_link()
+}
+
+# Something small that is called often: the return address stays in x30, until
+# put_link() if anything else is called, and return_from_leaf() goes back.
+proc leaf(label) {
+    leaves["" + label] := true
+}
+
+proc put_link() {
+    push_one(LINK)
+    pushed_at := -1
+    entered_at := length(code)
+}
+
+proc return_from_leaf() { word(0xD65F03C0) }
+
+# push rbp; mov rbp, rsp
+proc x_enter() {
+    if entered_at == length(code) {
+        instead(0xA9BF0000 | LINK << 10 | STACK << 5 | FRAME)
+        entered_at := -1
+    } else {
+        push_one(FRAME)
+        pushed_at := -1
+    }
+    move(FRAME, STACK)
+    moved_at := -1
+}
+
+# What x_leave() has begun, x_ret_n() ends: they are always together.
+proc x_leave() {
+    move(STACK, FRAME)
+    moved_at := -1
+    word(0xF8408400 | STACK << 5 | FRAME)                      # ldr x29, [x20], #8
+    popped_at := length(code)
+    popped := FRAME
+}
+
+proc x_ret_n(n) {
+    if popped_at == length(code) and n <= 480 {
+        # ldp popped, x30, [x20], #16 + n
+        instead(0xA8C00000 | (16 + n >> 3) << 15 | LINK << 10 | STACK << 5 | popped)
+        popped_at := -1
+    } elif n <= 240 {
+        word(0xF8400400 | 8 + n << 12 | STACK << 5 | LINK)
+    } else {
+        word(0xF8408400 | STACK << 5 | LINK)
+        plus(STACK, STACK, n)
+    }
+    word(0xD65F03C0)
+}
+
+# --- floats ---------------------------------------------------------------
+
+alloc SPARE := 17              # a float register for in between
+
+# The operations by their second byte on x86-64.
+proc x_sse_rr(opcode, dst, src) {
+    float_op(opcode, dst, src)
+}
+
+proc float_op(opcode, dst, src) {
+    alloc rest := src << 16 | dst << 5 | dst
+    if opcode == 88 { return word(0x1E602800 | rest) }
+    if opcode == 92 { return word(0x1E603800 | rest) }
+    if opcode == 89 { return word(0x1E600800 | rest) }
+    if opcode == 94 { return word(0x1E601800 | rest) }
+    if opcode == 81 { return word(0x1E61C000 | src << 5 | dst) }
+    if opcode == 90 { return word(0x1E624000 | src << 5 | dst) }           # to 32 bits
+    fail(f"float operation {opcode}")
+}
+
+proc x_sse_rm(opcode, dst, base, disp, mem_fixes) {
+    memory(LOAD_D, 3, SPARE, base, disp, mem_fixes)
+    float_op(opcode, dst, SPARE)
+}
+
+proc x_cvtss2sd(dst, src) { word(0x1E22C000 | src << 5 | dst) }
+proc x_movq_xr(xmm, reg) { word(0x9E670000 | REGS[reg] << 5 | xmm) }
+proc x_movq_rx(reg, xmm) { word(0x9E660000 | xmm << 5 | REGS[reg]) }
+proc x_movd_xr(xmm, reg) { word(0x1E270000 | REGS[reg] << 5 | xmm) }
+proc x_movd_rx(reg, xmm) { word(0x1E260000 | xmm << 5 | REGS[reg]) }
+proc x_movapd(dst, src) { if dst != src { word(0x1E604000 | src << 5 | dst) } }
+proc x_cvtsi2sd(xmm, reg) { word(0x9E620000 | REGS[reg] << 5 | xmm) }
+
+proc x_cvtsi2sd_m(xmm, base, disp, mem_fixes) {
+    memory(LOAD, 3, VALUE, base, disp, mem_fixes)
+    word(0x9E620000 | VALUE << 5 | xmm)
+}
+
+proc x_xorpd(dst, src) {
+    if dst == src {
+        word(0x2F00E400 | dst)                                 # movi d, #0
+    } else {
+        word(0x2E201C00 | src << 16 | dst << 5 | dst)
+    }
+}
+
+proc x_ucomisd(a, b) {
+    word(0x1E602000 | b << 16 | a << 5)
+    fl := FL_FLOAT
+}
+
+proc x_ucomisd_m(xmm, base, disp, mem_fixes) {
+    memory(LOAD_D, 3, SPARE, base, disp, mem_fixes)
+    x_ucomisd(xmm, SPARE)
+}
+
+# What does not fit gives the smallest number on x86-64, here the nearest one,
+# and 0 for what is no number. No float gives the largest number unless it did
+# not fit.
+proc x_cvttsd2si(reg, xmm) {
+    alloc r := REGS[reg]
+    word(0x9E780000 | xmm << 5 | r)
+    word(0x1E602000 | xmm << 16 | xmm << 5)                    # fcmp d, d
+    word(0x92F00000 | VALUE)                                   # movn x17, #0x8000, lsl #48
+    word(0xFA407004 | VALUE << 16 | r << 5)                    # ccmp r, x17, #4, vc
+    word(0x9A800400 | VALUE << 16 | 1 << 12 | r << 5 | r)      # csinc r, r, x17, ne
+    fl := FL_NONE
+}
+
+# --- the rest -------------------------------------------------------------
+
+proc x_syscall() {
+    word(0xD4000001)
+    move(RAX, 0)
+}
+
+proc x_int3() { word(0xD4200000) }
+
+proc x_align() {
+    loop length(code) & 15 != 0 { word(0xD503201F) }
+}
+
+# The process starts here. x20 becomes the stack, and `sp` keeps the room above
+# it that apart() makes: the system puts there what a signal interrupts.
+proc start() {
+    word(0x910003E0 | STACK)                                   # mov x20, sp
+}
+
+alloc APART := 32              # in pages
+
+proc apart() {
+    word(0xD1400000 | APART << 10 | STACK << 5 | STACK)
+}
+
+# The words of a few procedures and pieces, made with the assembler of GNU from
+# tests/raw/arm64.s, which has them to read. The first are called and may change
+# x9 to x17 and v16 to v31, which nothing else uses, and what they get.
+alloc PROCEDURES := {
+    # RCX bytes from RSI to RDI, forwards: when RDI is just behind RSI, what was
+    # there repeats itself, as with `rep movsb`.
+    copy: [
+        0xCB010009, 0xF100813F, 0x540002E3, 0xF10080E7, 0x540000A3, 0xACC14430, 0xAC814410, 0xF10080E7, 0x54FFFFA2,
+        0x36200067, 0x3CC10430, 0x3C810410, 0x36180067, 0xF8408429, 0xF8008409, 0x36100067, 0xB8404429, 0xB8004409,
+        0x36080067, 0x78402429, 0x78002409, 0x36000067, 0x39400029, 0x39000009, 0xD65F03C0, 0xB4FFFFE7, 0x38401429,
+        0x38001409, 0xF10004E7, 0x54FFFFA1, 0xD65F03C0
+    ],
+    # RCX times the byte in RAX to RDI.
+    fill: [
+        0x4E010D10, 0xF10080E7, 0x54000083, 0xAC814010, 0xF10080E7, 0x54FFFFC2, 0x36200047, 0x3C810410, 0x36180047,
+        0xFC008410, 0x36100047, 0xBC004410, 0x36080047, 0x7C002410, 0x36000047, 0x3D000010, 0xD65F03C0
+    ],
+    # The same with the lower half of RAX.
+    fill32: [
+        0x4E040D10, 0xF10020E7, 0x54000083, 0xAC814010, 0xF10020E7, 0x54FFFFC2, 0x36100047, 0x3C810410, 0x36080047,
+        0xFC008410, 0x36000047, 0xBD000010, 0xD65F03C0
+    ],
+    # RAX := -1, 0 or 1: RCX bytes at RSI against those at RDI, without signs.
+    compare: [
+        0xF10020E7, 0x54000123, 0xF8408429, 0xF840840A, 0xEB0A013F, 0x54FFFF60, 0xDAC00D29, 0xDAC00D4A, 0xEB0A013F,
+        0x1400000B, 0xB10020E7, 0x540000E0, 0x38401429, 0x3840140A, 0x6B0A013F, 0x540000A1, 0xF10004E7, 0x54FFFF61,
+        0xD2800008, 0xD65F03C0, 0x9A9F97E8, 0xDA9F2108, 0xD65F03C0
+    ]
+}
+
+# These stand where they are used. The atomic ones work on the word at RCX as in
+# rw_intrinsic(); each is a full barrier.
+alloc PIECES := {
+    # RAX and the word change places.
+    xchg: [
+        0xC85FFCF1, 0xC810FCE8, 0x35FFFFD0, 0xD5033BBF, 0xAA1103E8
+    ],
+    # The word becomes RDX if it is RAX, which gets what it was.
+    cmpxchg: [
+        0xC85FFCF1, 0xEB08023F, 0x54000061, 0xC810FCE2, 0x35FFFF90, 0xD5033BBF, 0xAA1103E8
+    ],
+    # The word grows by RAX, which gets what it was.
+    xadd: [
+        0xC85FFCF1, 0x8B08022F, 0xC810FCEF, 0x35FFFFB0, 0xD5033BBF, 0xAA1103E8
+    ],
+    # What has just been written can be run from now on: RSI bytes at RDI. Out of
+    # the cache for data, line by line, then away from the one for instructions.
+    sync: [
+        0x8B000021, 0x927AE411, 0xD50B7B31, 0x91010231, 0xEB01023F, 0x54FFFFA3, 0xD5033B9F, 0x927AE411, 0xD50B7531,
+        0x91010231, 0xEB01023F, 0x54FFFFA3, 0xD5033B9F, 0xD5033FDF
+    ]
+}
+
+proc piece(name) {
+    for w in PIECES[name] { word(w) }
+    fl := FL_NONE
+}
+
+# Call one of PROCEDURES. finish() puts those that are called behind the rest.
+proc procedure(name) {
+    if has_key(helpers, name) == false {
+        append(labels, -1)
+        helpers[name] := length(labels) - 1
+    }
+    leaf(helpers[name])
+    x_call(helpers[name])
+}
+
+proc finish() {
+    for name, label in helpers {
+        labels[label] := length(code)
+        for w in PROCEDURES[name] { word(w) }
+    }
+    helpers := {}
+}
+
+# --- Linux ----------------------------------------------------------------
+
+# Programs in raw mode, the runtime among them, call Linux by the numbers of
+# x86-64. This is what they are for 64-bit ARM; -1 is one that it does not have,
+# such as `open`, and 424 and above are the same.
+alloc SYSCALLS := [
+    63, 64, -1, 57, -1, 80, -1, -1, 62, 222, 226, 215, 214, 134, 135, 139, 29, 67, 68, 65, 66, -1, -1, -1,
+    124, 216, 227, 232, 233, 194, 196, 195, 23, -1, -1, 101, 102, -1, 103, 172, 71, 198, 203, 202, 206, 207,
+    211, 212, 210, 200, 201, 204, 205, 199, 208, 209, 220, -1, -1, 221, 93, 260, 129, 160, 190, 193, 191, 197,
+    186, 189, 188, 187, 25, 32, 82, 83, 45, 46, -1, 17, 49, 50, -1, -1, -1, -1, -1, -1, -1, -1, -1, 52, -1,
+    55, -1, 166, 169, 163, 165, 179, 153, 117, 174, 116, 176, 146, 144, 175, 177, 154, 173, -1, 157, 145, 143,
+    158, 159, 147, 148, 149, 150, 155, 151, 152, 156, 90, 91, 136, 137, 138, 133, 132, -1, -1, -1, 92, -1, 43,
+    44, -1, 141, 140, 118, 121, 119, 120, 125, 126, 127, 228, 229, 230, 231, 58, -1, 41, -1, 167, -1, 171,
+    164, 51, 81, 89, 170, 40, 39, 224, 225, 142, 161, 162, -1, -1, -1, 105, 106, -1, -1, 60, 42, -1, -1, -1,
+    -1, -1, 178, 213, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 130, -1, 98, 122, 123, -1, 0, 1, 4, 2, 3, -1,
+    18, -1, -1, -1, 234, 61, 96, 128, 192, 223, 107, 110, 108, 109, 111, 112, 113, 114, 115, 94, -1, 21, 131,
+    -1, -1, 235, 237, 236, 180, 181, 182, 183, 184, 185, 104, 95, 217, 218, 219, 30, 31, -1, 27, 28, 238, 56,
+    34, 33, 54, -1, 79, 35, 38, 37, 36, 78, 53, 48, 72, 73, 97, 99, 100, 76, 77, 84, 75, 239, 88, 22, -1, 85,
+    -1, 47, 86, 87, 242, 74, 19, 20, 24, 59, 26, 69, 70, 240, 241, 243, 262, 263, 261, 264, 265, 266, 267,
+    269, 268, 168, 270, 271, 272, 273, 274, 275, 276, 277, 278, 279, 294, 280, 281, 282, 283, 284, 285, 286,
+    287, 288, 289, 290, 291, 292, 293
+]
+alloc NO_SYSCALL := 65535
+
+proc syscall_number(n) {
+    if n >= 0 and n < length(SYSCALLS) { return SYSCALLS[n] < 0 ? NO_SYSCALL : SYSCALLS[n] }
+    return n
+}
+
+# A number that is not known here is looked up. `at` is where the data of the
+# program has syscall_table().
+proc look_up_syscall(at, base, mem_fixes) {
+    word(0xF100001F | length(SYSCALLS) << 10 | RAX << 5)       # cmp x8, #how many
+    word(0x54000082)                                           # b.hs over the rest
+    address(VALUE, base, at, mem_fixes)
+    word(0x78687A20 | RAX)                                     # ldrh w8, [x17, x8, lsl #1]
+    fl := FL_NONE
+}
+
+proc syscall_table() {
+    alloc out := []
+    for n in SYSCALLS {
+        alloc to := n < 0 ? NO_SYSCALL : n
+        append(out, to & 255)
+        append(out, to >> 8)
+    }
+    return out
+}
+
+# Constants of runtime/x64/linux.omg that are others here.
+alloc LINUX := {
+    OS_ARM64: 1, O_DIRECTORY: 16384, O_NOFOLLOW: 32768,
+    ST_MODE: 16, ST_NLINK: 20, ST_UID: 24, ST_GID: 28, ST_RDEV: 32,
+    CTX_PC: 440, CTX_STACK: 344, CTX_FRAME: 416,
+    # A call reaches 128 MB.
+    NATIVE_REACH: 125829120, NATIVE_STEP: 4194304, NATIVE_PAGE: 65536
+}
+
+# --- C --------------------------------------------------------------------
+
+# The call of a C procedure for rw_ffi_call(): it is at R10, its whole numbers
+# are at RAX + 48 and its floats at R11, six of each. C has its stack below ours
+# meanwhile, and leaves x19 to x28 alone. RAX and the float register 0 have what
+# it gives back.
+proc call_c() {
+    move(ADDRESS, REGS[10])
+    word(0x910003E0 | VALUE)                                   # mov x17, sp
+    push_one(VALUE)
+    word(0x927CEC00 | STACK << 5 | VALUE)                      # and x17, x20, #-16
+    word(0x9100001F | VALUE << 5)                              # mov sp, x17
+    for i in 0..6 {
+        word(0xFD400000 | i << 10 | REGS[11] << 5 | i)         # ldr d, [x6, #8 * i]
+        word(0xF9400000 | 6 + i << 10 | RAX << 5 | i)          # ldr x, [x8, #48 + 8 * i]
+    }
+    word(0xD63F0000 | ADDRESS << 5)
+    word(0xF8408400 | STACK << 5 | VALUE)                      # ldr x17, [x20], #8
+    word(0x9100001F | VALUE << 5)
+    move(RAX, 0)
+    fl := FL_NONE
+}
+
+# One of the places that C calls for a callback of the program: 16 bytes that
+# go on with their number in x16.
+proc callback(number, dispatch) {
+    word(0xD2800000 | number << 5 | ADDRESS)
+    x_jmp(dispatch)
+    word(0xD503201F)
+    word(0xD503201F)
+}
+
+# What C wants to find unchanged, by pairs, the last ones for floats.
+alloc C_KEEPS := [[19, 20], [21, 22], [23, 24], [29, 30]]
+
+# And what they all go on with. Our stack begins below that of C, with room for
+# signals in between. RSP then is where the six whole numbers are, behind them
+# six floats and two words for what the program gives back.
+proc callback_begins() {
+    word(0xD10283FF)                                           # sub sp, sp, #160
+    for i, pair in C_KEEPS {
+        word(0xA9000000 | 2 * i << 15 | pair[1] << 10 | ZERO << 5 | pair[0])
+    }
+    for i in 0..4 {
+        word(0x6D000000 | 8 + 2 * i << 15 | 9 + 2 * i << 10 | ZERO << 5 | 8 + 2 * i)
+    }
+    start()
+    word(0xD1400000 | APART >> 1 << 10 | STACK << 5 | STACK)
+    word(0xD1000000 | 128 << 10 | STACK << 5 | STACK)
+    for i in 0..6 {
+        word(0xF9000000 | i << 10 | STACK << 5 | i)
+        word(0xFD000000 | 6 + i << 10 | STACK << 5 | i)
+    }
+    word(0xF9000000 | 12 << 10 | STACK << 5 | ZERO)
+    word(0xF9000000 | 13 << 10 | STACK << 5 | ZERO)
+    fl := FL_NONE
+}
+
+# R13 is where RSP was then.
+proc callback_ends() {
+    word(0xF9400000 | 12 << 10 | REGS[13] << 5)                # ldr x0, [r13, #96]
+    word(0xFD400000 | 13 << 10 | REGS[13] << 5)                # ldr d0, [r13, #104]
+    for i, pair in C_KEEPS {
+        word(0xA9400000 | 2 * i << 15 | pair[1] << 10 | ZERO << 5 | pair[0])
+    }
+    for i in 0..4 {
+        word(0x6D400000 | 8 + 2 * i << 15 | 9 + 2 * i << 10 | ZERO << 5 | 8 + 2 * i)
+    }
+    word(0x910283FF)                                           # add sp, sp, #160
+    word(0xD65F03C0)
+}
+
+# Linux calls the program for a signal: the number is in x0, what is known about
+# it at x1, and what it interrupted at x2. Our stack is the room above ours
+# (apart), and the next signal gets what is below that.
+proc signal_begins() {
+    start()
+    word(0xD14023FF)                                           # sub sp, sp, #8 pages
+    push_one(LINK)
+}
+
+proc signal_ends() {
+    word(0xF8408400 | STACK << 5 | LINK)
+    word(0x914023FF)                                           # add sp, sp, #8 pages
+    word(0xD65F03C0)
+}
+
+# --- islands --------------------------------------------------------------
+
+alloc ISLAND_EVERY := 400000   # bytes; a branch reaches 1048572
+alloc ISLAND_LAST := 700000
+
+# Between two procs: is it time for one?
+proc islands() {
+    if length(code) - island_at > ISLAND_EVERY { island() }
+}
+
+# For each branch since the last island whose label is not near: a plain jump
+# to it, here, and the branch goes to that.
+proc island() {
+    alloc here := length(code)
+    alloc made := {}
+    alloc end := length(fixes)
+    alloc i := island_from
+    loop i < end {
+        if fixes[i + 2] == TO_BRANCH {
+            alloc label := fixes[i + 1]
+            alloc to := labels[label]
+            if to < 0 or here - to > ISLAND_LAST {
+                if has_key(made, label) == false {
+                    append(labels, length(code))
+                    made[label] := length(labels) - 1
+                    fix(label, TO_JUMP)
+                    word(0x14000000)
+                }
+                fixes[i + 1] := made[label]
+            }
+        }
+        i := i + 3
+    }
+    bound()
+    island_at := here
+    island_from := length(fixes)
+}
+
+# --- linking --------------------------------------------------------------
+
+proc link(code_addr) {
+    alloc i := 0
+    alloc n := length(fixes)
+    loop i < n {
+        alloc at := fixes[i]
+        alloc label := fixes[i + 1]
+        alloc kind := fixes[i + 2]
+        alloc to := labels[label]
+        if to == -1 { fail(f"label {label} was never bound") }
+        alloc steps := to - at >> 2
+        if kind == TO_ADDRESS {
+            put_page(at, 0, code_addr + to, code_addr + at)
+        } elif kind == TO_BRANCH {
+            if has_key(entries, label) { steps := steps + 1 }
+            if steps < -262144 or steps >= 262144 { fail("a branch that is too far away") }
+            put(at, get(at) | (steps & 0x7FFFF) << 5)
+        } else {
+            # A jump to what is called comes behind the entry(): the return
+            # address is on the stack already.
+            if kind == TO_JUMP and has_key(entries, label) { steps := steps + 1 }
+            if kind == TO_CALL and has_key(entries, label) == false and has_key(leaves, label) == false {
+                fail(f"label {label} is called and has no entry()")
+            }
+            if steps < -33554432 or steps >= 33554432 { fail("a jump that is too far away") }
+            put(at, get(at) | steps & 0x3FFFFFF)
+        }
+        i := i + 3
+    }
+}
