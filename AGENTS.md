@@ -32,7 +32,7 @@ in the backlog and take another item.
 OMG is a small, dynamically typed language made for fun and for
 learning how languages are put together. Its whole toolchain is
 written in OMG: a compiler to bytecode, a bytecode VM, and three back
-ends (x86-64 machine code, C, JavaScript). One program,
+ends (machine code for x86-64 and 64-bit ARM, C, JavaScript). One program,
 [`src/omg.omg`](src/omg.omg), holds all of it. It is checked in already
 built as `bin/omg` (Linux x86-64) and `bin/omg.exe` (Windows x86-64),
 and it rebuilds itself in a few seconds with no C compiler and no Rust.
@@ -67,9 +67,10 @@ bin/omg --profile foo.omg [args...] # run, and say which procs and lines took th
 bin/omg                             # REPL
 bin/omg --build foo.omg foo         # native executable (ELF here)
 bin/omg --build foo.omg foo.exe --target windows-x64
+bin/omg --build foo.omg foo --target linux-arm64
 bin/omg --build foo.omg foo --target c   # through cc
 bin/omg --build --debug foo.omg foo # with debug information, for gdb and perf (Linux)
-bin/omg --build --raw foo.omg foo   # a raw-mode program (docs/12-raw-mode.md); --target c for ARM
+bin/omg --build --raw foo.omg foo   # a raw-mode program (docs/12-raw-mode.md)
 bin/omg --emit-c foo.omg foo.c      # C source
 bin/omg --emit-js foo.omg foo.js    # JavaScript (node foo.js)
 bin/omg --compile foo.omg foo.omgb  # bytecode only
@@ -93,7 +94,7 @@ On Windows use `bin\omg.exe`; `bin/omg` is the Linux file.
    features to it. Language changes go into `src/` only.
    ([details](docs/agents/changing-omg.md#rust-is-frozen))
 2. **Lockstep.** One compiler, four things that run its output: the VM
-   (`src/vm.omg`), the x86-64 back end and its runtime, the C back end
+   (`src/vm.omg`), the machine code back end and its runtime, the C back end
    and `omg_rt.h`, the JS back end and `omg_rt.js`. A new builtin or
    opcode lands in all of them in the same change, with a conformance
    test. ([checklists](docs/agents/changing-omg.md#the-lockstep-rule))
@@ -128,7 +129,7 @@ On Windows use `bin\omg.exe`; `bin/omg` is the Linux file.
 | `src/types.omg` | Finds wrong kinds of values for `omg --check`, from types that are written and from what is stored where |
 | `src/profile.omg` | Watches a program for `omg --profile` and writes the report |
 | `src/bytecode.omg` | Reads `.omgb` back in for the back ends and `--disasm` |
-| `src/backends/` | `native-x64.omg` (machine code, ELF and PE writers), `native-c.omg`, `native-js.omg`, `raw-c.omg` (raw mode as C, for other processors), `backend.omg` (shared scope analysis), `needed.omg` (leaves out the procs that nothing can reach), `kinds.omg` (what variables and lists can hold, for certain), `sources.omg` (which lists hold bytes, a guess), `homes.omg` (which variables of raw mode get a register), `inline.omg` (small procs of raw mode without a call), `rows.omg` (rows of tests as one jump), `dwarf.omg` (debug information) |
+| `src/backends/` | `native-x64.omg` (machine code, ELF and PE writers) with `arm64.omg` (its instructions for ARM), `native-c.omg`, `native-js.omg`, `raw-c.omg` (raw mode as C, for other processors), `backend.omg` (shared scope analysis), `needed.omg` (leaves out the procs that nothing can reach), `kinds.omg` (what variables and lists can hold, for certain), `sources.omg` (which lists hold bytes, a guess), `homes.omg` (which variables of raw mode get a register), `inline.omg` (small procs of raw mode without a call), `rows.omg` (rows of tests as one jump), `dwarf.omg` (debug information) |
 | `src/runtime/` | What a built program carries: `x64/*.omg` (runtime in raw-mode OMG), `omg_rt.h`, `omg_rt.js`, `raw_rt.h` (raw mode through C) |
 | `src/browser/` | Entry points of the two web bundles (playground, explorer) |
 | `bin/` | The built toolchain and installed runtime copies. Generated |

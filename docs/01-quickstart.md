@@ -12,8 +12,10 @@ no C compiler, no linker and no other language installed.
 On Windows the commands on this page are `bin\omg.exe ...`.
 [08-windows.md](08-windows.md) has the Windows specifics.
 
-On macOS, or Linux on ARM, see [Other systems](#other-systems) below:
-there OMG goes through C, so you need a C compiler (`cc`).
+On Linux on 64-bit ARM nothing is needed either, but its `omg` is not in
+`bin/`: see [Linux on ARM](#linux-on-arm). On macOS and other systems OMG goes
+through C, so you need a C compiler (`cc`): see
+[Other systems](#other-systems).
 
 ## Rebuilding the toolchain
 
@@ -157,7 +159,7 @@ omg foo.omg [args...]
 
 # Build an executable (for this system, or name another)
 omg --build foo.omg [out_name]
-omg --build foo.omg [out_name] --target windows-x64
+omg --build foo.omg [out_name] --target windows-x64     # or linux-x64, linux-arm64
 
 # Just compile to bytecode (skip execution)
 omg --compile foo.omg foo.omgb
@@ -174,10 +176,25 @@ omg --disasm foo.omg
 scripts/build.sh
 ```
 
+## Linux on ARM
+
+A Raspberry Pi with a 64-bit system, an ARM server, a phone or a handheld
+with Linux: `omg` writes machine code for them as well. Take
+`omg-VERSION-linux-arm64.tar.gz` of a release, or make one on any computer
+where `omg` runs and copy it over:
+
+```sh
+bin/omg --build src/omg.omg omg-arm64 --target linux-arm64
+```
+
+There it goes to `bin/omg`, and does all that it does on x86-64:
+`scripts/build.sh` rebuilds it, with nothing else installed. The kernel may
+have pages of 4, 16 or 64 KB.
+
 ## Other systems
 
-The machine-code back end covers x86-64 on Linux and Windows. Anywhere
-else (macOS, Linux on ARM) `omg` is built through C, and `--build`
+The machine-code back end covers Linux on x86-64 and 64-bit ARM, and
+Windows on x86-64. Anywhere else (macOS) `omg` is built through C, and `--build`
 there goes through the C compiler too. You need a first `omg` to start
 from, and there are two ways to get one.
 
@@ -204,8 +221,8 @@ cargo build --release --manifest-path rust/Cargo.toml
 scripts/build.sh
 ```
 
-A binary built on one of these systems is for that machine. Don't
-commit it back over the checked-in Linux one.
+A binary built on one of these systems, or on ARM, is for that machine.
+Don't commit it back over the checked-in Linux one.
 
 ## Where to go next
 

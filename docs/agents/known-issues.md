@@ -105,4 +105,5 @@ Planned work, with its order and size, is in
 - Browser: SVG, HTTP/2, `:hover`, animations, `@font-face`,
   IPv6; JavaScript modules, BigInt, Intl.
 
-A machine-code back end for ARM64 or macOS is not planned.
+Machine code for macOS is planned (backlog, L41); until then `omg` goes
+through C there.
