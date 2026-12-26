@@ -1,0 +1,245 @@
+;;;omg
+
+# tests/braille/parts_test.omg
+#
+# Tests of what is between a text and the pins of a Braille display:
+#
+#     tools/braille/line.omg                   a row of cells, and pieces of it
+#     tools/desktop/reader/fingers.omg         what the display shows
+#     tools/desktop/reader/keys.omg            what its keys mean
+#     tools/braille/displays/hid.omg, baum.omg      any bytes from a device
+#
+# Run from the root of the repository:
+#
+#     omg --build tests/braille/parts_test.omg parts_test
+#     ./parts_test
+
+import "std/str" as str
+import "std/test" as test
+import "../../tools/braille/braille.omg" as braille
+import "../../tools/braille/line.omg" as line
+import "../../tools/braille/displays/hid.omg" as hid
+import "../../tools/braille/displays/baum.omg" as baum
+import "../../tools/desktop/reader/fingers.omg" as fingers
+import "../../tools/desktop/reader/keys.omg" as keys
+import "things.omg" as things
+
+alloc t := test.suite("parts")
+proc same(what, got, want) { return t.eq(got, want, what) }
+
+alloc seed := [3]
+proc random(n) {
+    seed[0] := (seed[0] * 1103515245 + 12345) & 0x7FFFFFFF
+    return (seed[0] >> 8) % n
+}
+# Letters for the cells, so that one can read this: small ones without a capital sign.
+# Dots 7 and 8 are "_" behind the cell.
+alloc LETTERS := {}
+for c in "abcdefghijklmnopqrstuvwxyz" { LETTERS[f"{braille.write(c, {language: "en"}).cells[-1]}"] := c }
+proc read(cells) {
+    return list_join([(cell & 63 == 0 ? " " : (has_key(LETTERS, f"{cell & 63}") ? LETTERS[f"{cell & 63}"] : (cell & 63 == 32 ? "^" : "?"))) + (cell & 0xC0 == 0xC0 ? "_" : "") for cell in cells], "")
+}
+
+# --- a row and its pieces ---------------------------------------------------------------------------
+
+proc test_line() {
+    alloc r := line.row([{text: "name", language: "en"}, {text: "ada", language: "en", caret: 1}], {})
+    same("two blanks between parts, and a cell behind the text for the caret", read(r.cells), "name  ad_a ")
+    same("where the parts are", [r.starts, r.ends, r.caret], [[0, 6], [4, 10], 7])
+    same("what a cell belongs to", [line.at(r, 3), line.at(r, 4), line.at(r, 8), line.at(r, 10)], [{part: 0, i: 3}, none, {part: 1, i: 2}, none])
+    same("the caret behind the text", read(line.row([{text: "ada", language: "en", caret: 3}], {}).cells), "ada _")
+    same("something selected", read(line.row([{text: "ada", language: "en", caret: 3, selected: [1, 3]}], {}).cells), "ad_a_ ")
+    same("cells instead of a text", read(line.row([{text: "", language: "en", cells: [1, 3]}], {}).cells), "ab")
+    same("cells that somebody has just written stand at the caret", read(line.row([{text: "ada", language: "en", caret: 1, open: [3]}], {}).cells), "abd_a ")
+    same("... and behind the text", read(line.row([{text: "ada", language: "en", caret: 3, open: [3, 9]}], {}).cells), "adabc _")
+    same("short forms, and a part that has none", [read(line.row([{text: "people", language: "en"}, {text: "people", language: "en", plain: true}], {contracted: true}).cells)], ["p  people"])
+    r := line.row([{text: "the brown fox jumps", language: "en"}], {})
+    same("pieces end between words", [read(line.piece(r, 0, 10)), line.after(r, 0, 10), read(line.piece(r, 10, 10)), line.after(r, 10, 10)], ["the brown ", 10, "fox jumps ", -1])
+    same("back", [line.before(r, 10, 10), line.before(r, 0, 10)], [0, -1])
+    r := line.row([{text: "incomprehensible", language: "en"}], {})
+    same("a word that is longer than the display", [read(line.piece(r, 0, 10)), line.after(r, 0, 10), line.before(r, 10, 10)], ["incomprehe", 10, 0])
+    # whatever the text and the display: going on shows every cell once
+    alloc wrong := []
+    for _ in 0..400 {
+        alloc text := list_join(["ab cd  efg h"[random(12)] for _ in 0..random(60)], "")
+        alloc many := random(20) + 5
+        alloc row := line.row([{text: text, language: "en", caret: random(length(text) + 1)}], {})
+        alloc seen := [0 for _ in row.cells]
+        alloc at := 0
+        alloc starts := [0]
+        alloc turns := 0
+        loop at >= 0 and turns < 100 {
+            for k in at..line.end(row, at, many) { seen[k] += 1 }
+            at := line.after(row, at, many)
+            if at >= 0 { append(starts, at) }
+            turns += 1
+        }
+        for k, n in seen { if n > 1 or n == 0 and row.cells[k] != 0 { append(wrong, f"{text}, {many}: cell {k} {n} times") } }
+        # and back from the end one comes to the beginning
+        at := starts[-1]
+        turns := 0
+        loop line.before(row, at, many) >= 0 and turns < 100 {
+            alloc b := line.before(row, at, many)
+            if b >= at { append(wrong, f"{text}, {many}: back from {at} to {b}") }
+            at := b
+            turns += 1
+        }
+        if length([c for c in row.cells[:at] if c != 0]) > 0 { append(wrong, f"{text}, {many}: ends at {at}") }
+    }
+    same("going on shows every cell once, and back leads to the first", wrong[:3], [])
+    return none
+}
+
+# --- what is shown -------------------------------------------------------------------------------------
+
+proc part(text, id) { return {text: text, language: "en", id: id} }
+proc core(text, id, caret) { return {text: text, language: "en", id: "line", core: id, caret: caret} }
+proc news(text) { return {text: text, language: "en", polite: true} }
+proc up() { return str.trim_right(read(fingers.shown())) }
+
+proc test_fingers() {
+    fingers.use(false)
+    fingers.at([part("mail", "title"), part("to", "to"), core("ada", "1", 3)], [])
+    same("no display", fingers.shown(), [])
+    fingers.size(20, 1)
+    same("one is plugged in: all of the way", up(), "mail  to  ada _")
+    fingers.at([part("mail", "title"), part("about", "about"), core("tea", "2", 0)], [])
+    same("another field: what is new of the way", up(), "about  t_ea")
+    fingers.at([part("mail", "title"), part("about", "about"), core("teapot", "2", 6)], [])
+    same("the same line goes on where it was", up(), "about  teapot _")
+    fingers.at([part("mail", "title"), part("about", "about"), core("teapot and two old cups", "2", 23)], [])
+    same("the caret is always there", up(), "cups _")
+    fingers.at([part("mail", "title"), part("about", "about"), core("teapot and two old cups", "2", 0)], [])
+    same("... and at the beginning", up(), "t_eapot and two old")
+    same("a cell above it: the character", [fingers.under(0), fingers.under(7), fingers.under(19)], [{kind: "focus", part: 2, i: 0}, {kind: "focus", part: 2, i: 7}, {kind: "focus", part: 2, i: 18}])
+    same("on, and at the end", [fingers.turn(true), up(), fingers.turn(true)], [true, "cups", false])
+    same("back", [fingers.turn(false), up()], [true, "t_eapot and two old"])
+    # news
+    fingers.at([part("mail", "title"), part("about", "about"), core("tea", "2", 0)], [news("saved")])
+    same("news behind the line, when there is room", up(), "t_ea   saved")
+    fingers.at([part("mail", "title"), part("about", "about"), core("tea", "2", 0)], [{text: "the disk is nearly full", language: "en", polite: false}])
+    same("a message when not", up(), "the disk is nearly")
+    fingers.turn(true)
+    same("... to be read on", up(), "full")
+    fingers.turn(true)
+    same("... and then the line is back", up(), "t_ea   saved")
+    fingers.message([part("hello", "")])
+    fingers.dismiss()
+    same("a key takes a message away", up(), "t_ea   saved")
+    # another line of the window
+    fingers.turn_to([part("a line that is longer than this", "")], false)
+    same("a line that the user turns to", [up(), fingers.away(), fingers.under(0).kind], ["a line that is", true, "side"])
+    fingers.turn_to([part("a line that is longer than this", "")], true)
+    same("... from behind: its end", up(), "longer than this")
+    fingers.back()
+    same("... and back to the keyboard", [up(), fingers.away()], ["t_ea   saved", false])
+    fingers.here()
+    same("all of the way again", up(), "mail  about  t_ea")
+    # a terminal
+    fingers.at([part("sh", "title"), {**core("ls", "5", 2), flows: true, plain: true}], [])
+    fingers.turn_to([part("an old line", "")], false)
+    fingers.at([part("sh", "title"), {**core("ls", "6", 2), flows: true, plain: true}], [])
+    same("what a program writes does not take the user away from what they read", up(), "an old line")
+    # writing
+    fingers.back()
+    fingers.at([core("ab", "7", 2)], [])
+    fingers.writes([9, 25])
+    same("cells that are no letters yet", up(), "abcd _")
+    fingers.writes([])
+    same("... no more", up(), "ab _")
+    fingers.at([{text: "", language: "en", id: "line", core: "8", stars: 3, caret: 0}], [])
+    same("a password", up(), "??? _")
+    fingers.at([core("ab cdefghijklmnopqr ", "9", 20)], [])
+    same("not the caret alone", up(), "cdefghijklmnopqr  _")
+    # two rows
+    fingers.size(10, 2)
+    fingers.at([core("one two three four five six", "10", 0)], [])
+    same("two rows", [up(), fingers.under(12)], ["o_ne two   three four", {kind: "focus", part: 0, i: 10}])
+    fingers.turn(true)
+    same("... are read together", up(), "five six")
+    fingers.size(0, 0)
+    same("pulled out", fingers.shown(), [])
+    # anything at all
+    alloc wrong := []
+    for _ in 0..300 {
+        fingers.size(random(30) + 1, random(3) + 1)
+        for _ in 0..8 {
+            alloc text := list_join(["ab cd  efg h"[random(12)] for _ in 0..random(80)], "")
+            match random(6) {
+                case 0, 1 { fingers.at([part("ab cd"[:random(6)], "title"), {**core(text, f"{random(3)}", random(length(text) + 1)), flows: random(2) == 0}], random(3) == 0 ? [news(text)] : []) }
+                case 2 { fingers.turn(random(2) == 0) }
+                case 3 { fingers.turn_to([part(text, "")], random(2) == 0) }
+                case 4 { fingers.writes([random(64) for _ in 0..random(5)]) }
+                case 5 { fingers.message([part(text, "")]) }
+            }
+            if length(fingers.shown()) != fingers.room() { append(wrong, f"{length(fingers.shown())} cells of {fingers.room()}") }
+            for cell in 0..fingers.room() { fingers.under(cell) }
+        }
+    }
+    same("a display of any size and anything on it", wrong[:3], [])
+    return none
+}
+
+# --- keys ---------------------------------------------------------------------------------------------------
+
+proc press(names) {
+    alloc out := keys.take(str.split(names, " "))
+    return [*out, *keys.take([])]
+}
+proc test_keys() {
+    keys.forget()
+    same("a letter counts when all is up", [keys.take(["dot1"]), keys.take(["dot1", "dot4"]), keys.take(["dot4"]), keys.take([])], [[], [], [], [["write", 9, 0]]])
+    same("the space bar", press("space"), [["blank", 0]])
+    same("Backspace and Enter", [press("dot7"), press("dot8")], [[["key", 14, 0]], [["key", 28, 0]]])
+    same("arrows, Tab, Escape", [press("space " + k)[0] for k in ["dot1", "dot4", "dot4 dot5", "dot1 dot2", "dot1 dot5"]], [["key", 103, 0], ["key", 108, 0], ["key", 15, 0], ["key", 15, 1], ["key", 1, 0]])
+    same("keys beside the cells count at once, and once", [keys.take(["on"]), keys.take(["on"]), keys.take(["on", "back"]), keys.take([])], [[["turn", true]], [], [["turn", false]], []])
+    same("a key above a cell", press("cell12"), [["cell", 12]])
+    same("the stick", [press("up"), press("press")], [[["key", 103, 0]], [["key", 28, 0]]])
+    same("Ctrl for one key", [press("space dot1 dot4"), press("dot1 dot4"), press("dot1 dot4")], [[["held", 4]], [["write", 9, 4]], [["write", 9, 0]]])
+    same("Ctrl until it is asked for again", [press("space dot1 dot4"), press("space dot1 dot4"), press("dot1"), press("dot1"), press("space dot1 dot4"), press("dot1")], [[["held", 4]], [["held", 4]], [["write", 1, 4]], [["write", 1, 4]], [["held", 0]], [["write", 1, 0]]])
+    same("Alt and Tab", [press("space dot1 dot3 dot4"), press("space dot4 dot5")], [[["held", 8]], [["key", 15, 8]]])
+    same("F1 and F12", [press("space dot1 dot2 dot4")[0][0], press("dot1"), press("space dot1 dot2 dot4")[0][0], press("dot1 dot2 dot3")], ["held", [["key", 59, 0]], "held", [["key", 88, 0]]])
+    same("where am I, and the voice", [press("space dot1 dot2 dot5"), press("space dot1 dot2 dot3 dot6")], [[["tell", "here"]], [["switch", "voice"]]])
+    same("something with the space bar that means nothing", press("space dot2 dot3 dot5 dot6"), [])
+    return none
+}
+
+# --- devices --------------------------------------------------------------------------------------------------
+
+# Descriptions with mistakes in them, and reports of anything.
+proc test_devices(many) {
+    alloc kinds := ["hid", "hid:cells=20:numbered", "hid:split", "hid:rows=2:cells=14", "hid:six"]
+    alloc understood := 0
+    alloc wrong := []
+    for _ in 0..many {
+        alloc b := things.made(kinds[random(5)], "/nowhere").describe()
+        for _ in 0..random(6) + 1 {
+            alloc at := random(length(b))
+            match random(4) {
+                case 0 { b[at] := random(256) }
+                case 1 { list_pop(b, at) }
+                case 2 { b := [*b[:at], random(256), *b[at:]] }
+                case 3 { b := b[:at] + b[random(length(b)):] }
+            }
+            if length(b) == 0 { b := [0] }
+        }
+        alloc d := hid.read(to_bytes(b))
+        if d != none {
+            understood += 1
+            if d.cells * d.rows > 1024 or d.cells < 1 { append(wrong, f"{d.cells} cells, {d.rows} rows") }
+            for [_, r] in hid.report(d, [random(256) for _ in 0..random(60)]) { if length(r) > 5000 { append(wrong, f"{length(r)} bytes") } }
+            for _ in 0..3 { hid.pressed(d, to_bytes([random(256) for _ in 0..random(20)])) }
+        }
+        alloc r := baum.Reader()
+        for _ in 0..4 { r.take(to_bytes([random(3) == 0 ? [0x1B, 1, 0x84, 0x22, 0x24][random(5)] : random(256) for _ in 0..random(30)])) }
+    }
+    same("descriptions with mistakes, reports and answers of anything", wrong[:3], [])
+    t.check(understood * 10 > many, f"many of them are still displays: {understood} of {many}")
+    return none
+}
+
+test_line()
+test_fingers()
+test_keys()
+test_devices(length(args) > 1 and args[1] == "--quick" ? 2000 : 10000)
+t.finish()
