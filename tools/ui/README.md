@@ -232,7 +232,8 @@ that shows nothing but an icon. For more there is:
 | `leads` | a list that the arrow keys go through while this widget has the keyboard, as below a field to search in; what is chosen there is said |
 | `quiet` | true for what changes by itself, like a clock: said only when somebody asks |
 | `role: "status"`, `role: "alert"` | a label that tells the user something: it is said when it changes, at the next pause or at once |
-| `news` | what of that is said by itself, if not all: `"Saved"`, but not the number of the line, which changes with every key |
+| `news` | what of that is said by itself, if not all: `"Saved"`, but not the number of the line, which changes with every key. Of a list: what is said after its name and its row |
+| `role: "region"` | one of several pages that take turns in a window, as in the installer: its `name` and the texts on it are said when it is shown, like those of a dialog |
 
 [`access.omg`](access.omg) makes of these what the reader is told, and
 says how a program without the toolkit can tell the same.

@@ -724,6 +724,7 @@ section "OMG-OS: programs that use USB devices themselves"
     sed -nE '/^proc usb_(sleep|endpoint_command|endpoint_clear|control|control_now|descriptor|context|input_[a-z]*|exponent|open|address_again)\(/,/^}/p' \
         tools/os/kernel/usb.omg
     sed -nE '/^proc cstr_eq(_omg)?\(/,/^}/p' tools/os/kernel/hal.omg
+    sed -n '/^proc hid_is_of(/,/^}/p' tools/os/kernel/usb_hid.omg
     cat tools/os/kernel/usb_files.omg tools/os/kernel/usb_calls.omg tests/os/usb_around.omg tests/os/usb_files.omg
 } > "$OS_W/usb_files.omg"
 uf_out=$("$OMG_NATIVE" --build --raw --target linux-x64 "$OS_W/usb_files.omg" "$OS_W/usb_files" 2>&1)
