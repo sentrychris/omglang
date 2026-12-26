@@ -485,7 +485,7 @@ f.close()
 | `film.omg` | the above. Its first lines list what a track and a packet hold |
 | `mkv.omg` | Matroska and WebM: a tree of elements, in which the packets of all tracks lie one after the other. It is read from front to back, and a jump uses the list of places that most files have |
 | `words.omg` | subtitles: SubRip, WebVTT, SubStation, and those of MP4 files; from a file or a track |
-| [`tools/audio/packets.omg`](../tools/audio/README.md) | the sound of a track: AAC, MP3, Opus, Vorbis, FLAC, Apple Lossless, and samples that are not packed |
+| [`tools/audio/packets.omg`](../tools/audio/README.md) | the sound of a track: AAC, MP3, Opus, Vorbis, FLAC, Apple Lossless, AC-3 and E-AC-3, and samples that are not packed |
 
 Times are in microseconds and begin where the film does, whatever the file counts
 from. What lies before 0 is only needed by what comes after it. No reader believes
@@ -741,7 +741,7 @@ the count) but not heard.
   they fall too far behind it. OMG Films gets to 1920x1080.
 - **Other codecs** (H.265, VP8, VP9, AV1). `film.open` reads the file and
   names the codec; nothing decodes it.
-- **Other sound.** AC-3 and DTS tracks are named and not played, and `play` knows
+- **Other sound.** DTS tracks are named and not played, and `play` knows
   only AAC. Of AAC, the Main, SSR and LTP profiles are refused by name. HE-AAC,
   which low bit rate files use, carries its top octave in an extra
   layer that is not decoded: such a file plays, at half its sampling
