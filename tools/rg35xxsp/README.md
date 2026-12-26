@@ -67,7 +67,16 @@ several writes. `omg_bare_saves.h` stands between the program and the card: what
 the program writes as `X.sav.new` is only in memory, and when it renames that to
 `X.sav`, a thread writes it to the card with a mark that says it is whole, then
 over `X.sav`, and removes it. A start finishes what was cut off. The game never
-waits for the card. `X.sav.bak` is the save from before the game was started.
+waits for the card.
+
+What the card does not take stays in memory and is tried again until the card takes
+it, and the screen says so as long. While the last write to `X.sav` has not worked,
+`X.sav.new` is the only whole one, so nothing writes over it before that is finished.
+
+The program writes a save once the game has not touched its save memory for half a
+second, or every ten seconds with games that never stop. `X.sav.bak` is the save from
+before the game was started, `X.sav.before-fault` the one from before the emulator had a
+fault: nobody knows what a game does after that.
 `tests/run.sh handheld-saves` tries all this with a folder as the card.
 
 Build it on Linux (packages: see the beginning of the script):

@@ -241,7 +241,7 @@ static struct {
     int fd[BARE_MAX_INPUTS], count;
     struct { int down; const char *name; } q[BARE_QUEUE];
     int head, len;
-    int menu, start, escape, lid;
+    int menu, start, escape, lid, lid_due;
     int64_t opened;         /* when, in us */
 } bare_in;
 
@@ -333,13 +333,15 @@ static void bare_key(int code, int down) {
 }
 
 /* The lid is closed: dark, quiet and waiting, so the battery lasts. After
- * ten minutes the program is asked to end, which saves the game. */
+ * ten minutes, or with the power key, the program is asked to end, which saves
+ * the game. */
 static void bare_wait_for_lid(void) {
     bare_light(0);
     int sound = bare_snd.open && !bare_snd.paused;
     if (sound) bare_stop_pcm();
     int64_t begin = bare_us();
-    while (bare_in.lid) {
+    int off = 0;
+    while (bare_in.lid && !off) {
         struct pollfd p[BARE_MAX_INPUTS];
         for (int i = 0; i < bare_in.count; i++) p[i] = (struct pollfd){ .fd = bare_in.fd[i], .events = POLLIN };
         poll(p, (nfds_t)bare_in.count, 1000);
@@ -348,10 +350,12 @@ static void bare_wait_for_lid(void) {
             while (read(bare_in.fd[i], &ev, sizeof ev) == (ssize_t)sizeof ev) {
                 if (ev.type == EV_SW && ev.code == SW_LID) bare_in.lid = ev.value;
                 if (ev.type == EV_KEY && ev.value == 0) bare_key(ev.code, 0);
+                if (ev.type == EV_KEY && ev.value == 1 && ev.code == KEY_POWER) off = 1;
             }
         }
-        if (bare_us() - begin > 600 * 1000000LL) { bare_push(-1, NULL); break; }
+        if (bare_us() - begin > 600 * 1000000LL) off = 1;
     }
+    if (off) bare_push(-1, NULL);
     if (sound) bare_start_pcm();
     bare_light(1);
 }
@@ -368,7 +372,15 @@ static void bare_read_inputs(void) {
             }
         }
     }
-    if (bare_in.lid && !was) bare_wait_for_lid();
+    /* The program hears of it first: what the game has just saved goes to the card. */
+    if (bare_in.lid && !was) {
+        bare_push(1, "lid");
+        bare_push(0, "lid");
+        bare_in.lid_due = 1;
+    } else if (bare_in.lid_due && bare_in.len == 0) {
+        bare_in.lid_due = 0;
+        if (bare_in.lid) bare_wait_for_lid();
+    }
 }
 
 /* === Sound ================================================================ */

@@ -18,7 +18,7 @@ if [ "$(uname -s)" != Linux ] || ! command -v cc >/dev/null 2>&1; then
     end_suite
 fi
 if ! hs_out=$(cc -O2 -Wall -Wextra -Werror -DBARE_CARD="\"$HS_W/card\"" -Itools/rg35xxsp \
-    -Wl,--wrap=openat,--wrap=renameat,--wrap=fstatat -o "$HS_W/saves" tests/fixtures/handheld/saves.c -lpthread 2>&1); then
+    -Wl,--wrap=openat,--wrap=renameat,--wrap=fstatat,--wrap=unlinkat -o "$HS_W/saves" tests/fixtures/handheld/saves.c -lpthread 2>&1); then
     fail "it builds" "$hs_out"
     end_suite
 fi
@@ -33,7 +33,7 @@ while IFS= read -r line; do
         *) fail "$line" "" ;;
     esac
 done <<< "$hs_out"
-if [ "$hs_code" -eq 0 ] && [ "$hs_lines" -eq 16 ]; then
+if [ "$hs_code" -eq 0 ] && [ "$hs_lines" -eq 28 ]; then
     pass "all of it ran"
 else
     fail "all of it ran" "code $hs_code after $hs_lines checks"

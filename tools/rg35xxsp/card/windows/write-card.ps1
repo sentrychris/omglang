@@ -11,6 +11,7 @@ $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $image = Join-Path $here 'card.img'
 $log = Join-Path $here 'write-card.log'
+$started = Join-Path $here 'started.txt'                # which card was cleared, and when
 $wantHash = '6b09706ea38f9a250eb7a9a5a15d1243a3b9cf70c6c079b99d1348696366e37d'
 $wantSize = [int64]62534975488
 $wantName = 'Generic MassStorageClass'
@@ -20,30 +21,52 @@ $ourSignature = 0x53474D4F                              # a card written by this
 function Say($t) { $l = "$(Get-Date -Format HH:mm:ss) $t"; Write-Host $l; Add-Content -Path $log -Value $l }
 function Stop-Here($t) { Say "STOPPED, nothing written: $t"; exit 2 }
 
+function Get-Id($d) { "$($d.UniqueId)|$($d.SerialNumber)|$($d.Path)" }
+
+# The card that a try of the last day has cleared and not finished.
+function Test-Started($d) {
+    if (-not (Test-Path -LiteralPath $started)) { return $false }
+    $was = @(Get-Content -LiteralPath $started)
+    if ($was.Count -ne 2 -or $was[0] -ne (Get-Id $d)) { return $false }
+    $age = (Get-Date).ToUniversalTime().Ticks - [int64]$was[1]
+    return $age -ge 0 -and $age -lt [TimeSpan]::TicksPerDay
+}
+
 function Find-Card {
     $all = @(Get-Disk | Where-Object { $_.BusType -eq 'USB' -and $_.Size -eq $wantSize -and $_.FriendlyName -eq $wantName })
     if ($all.Count -ne 1) { Stop-Here "expected exactly one such card, found $($all.Count)" }
     $d = $all[0]
     if ($d.IsBoot -or $d.IsSystem) { Stop-Here "disk $($d.Number) belongs to Windows" }
     if ($d.IsReadOnly) { Stop-Here "disk $($d.Number) is write-protected" }
-    $parts = @(Get-Partition -DiskNumber $d.Number -ErrorAction SilentlyContinue)
+    if ($d.PartitionStyle -eq 'RAW') {
+        if (-not (Test-Started $d)) { Stop-Here "disk $($d.Number) has no partitions, and no try of the last day has cleared it" }
+        Say "disk $($d.Number) was cleared by an earlier try"
+        return $d
+    }
+    # What cannot be read is not empty: any error stops here.
+    try { $parts = @(Get-Partition -DiskNumber $d.Number -ErrorAction Stop) }
+    catch { Stop-Here "disk $($d.Number) does not say what is on it: $($_.Exception.Message)" }
     if ($d.PartitionStyle -eq 'MBR' -and $d.Signature -eq $ourSignature) {
         Say "disk $($d.Number) already has our card on it"
-        foreach ($p in $parts) {
-            if ("$($p.DriveLetter)" -notmatch '[A-Z]') { Stop-Here 'it has no drive letter, so nobody can see if there are games on it' }
-            foreach ($dir in 'Roms', 'save') {
-                $mine = @(Get-ChildItem -LiteralPath "$($p.DriveLetter):\$dir" -Recurse -File -ErrorAction SilentlyContinue)
-                if ($mine.Count -ne 0) { Stop-Here "there are games or saves in $dir now; copy them away first" }
+        if ($parts.Count -ne 1) { Stop-Here "it has $($parts.Count) partitions instead of one" }
+        $letter = "$($parts[0].DriveLetter)"
+        if ($letter -notmatch '^[A-Z]$') { Stop-Here 'it has no drive letter, so nobody can see if there are games on it' }
+        $root = "${letter}:\"
+        try {
+            $top = @(Get-ChildItem -LiteralPath $root -Force -ErrorAction Stop)
+            if ($top.Name -notcontains 'omgos') { Stop-Here "$root does not look like our card" }
+            foreach ($dir in $top | Where-Object { $_.Name -in 'Roms', 'save', 'bios' }) {
+                $mine = @(Get-ChildItem -LiteralPath $dir.FullName -Recurse -File -Force -ErrorAction Stop)
+                if ($mine.Count -ne 0) { Stop-Here "there are games or saves in $($dir.Name) now; copy them away first" }
             }
-        }
-    } elseif ($d.PartitionStyle -eq 'RAW' -and (Test-Path (Join-Path $here 'started.txt'))) {
-        Say "disk $($d.Number) was cleared by an earlier try"
+        } catch { Stop-Here "$root cannot be read: $($_.Exception.Message)" }
     } else {
         $data = @($parts | Where-Object { $_.Type -ne 'Reserved' })
         if ($data.Count -ne 1 -or "$($data[0].Guid)" -ne $wantGuid) { Stop-Here "disk $($d.Number) is not the empty card from before" }
         $letter = $data[0].DriveLetter
         if ("$letter" -ne 'I') { Stop-Here "the card is not I: but '$letter'" }
-        $files = @(Get-ChildItem -LiteralPath 'I:\' -Force | Where-Object { $_.Name -ne 'System Volume Information' -and $_.Name -ne '$RECYCLE.BIN' })
+        try { $files = @(Get-ChildItem -LiteralPath 'I:\' -Force -ErrorAction Stop | Where-Object { $_.Name -ne 'System Volume Information' -and $_.Name -ne '$RECYCLE.BIN' }) }
+        catch { Stop-Here "I:\ cannot be read: $($_.Exception.Message)" }
         if ($files.Count -ne 0) { Stop-Here "there are files on the card now: $($files.Name -join ', ')" }
     }
     return $d
@@ -104,7 +127,8 @@ public static class RawDisk {
     $MB = 1048576
     $disk = Find-Card                       # again, just before the first write
     $n = [int]$disk.Number
-    Set-Content -Path (Join-Path $here 'started.txt') -Value "disk $n"
+    $id = Get-Id $disk
+    Set-Content -LiteralPath $started -Value $id, (Get-Date).ToUniversalTime().Ticks
     Say "clearing disk $n"
     if ($disk.PartitionStyle -ne 'RAW') {
         try { Clear-Disk -Number $n -RemoveData -RemoveOEM -Confirm:$false }
@@ -114,7 +138,7 @@ public static class RawDisk {
         }
     }
     $again = Get-Disk -Number $n
-    if ($again.Size -ne $wantSize -or $again.BusType -ne 'USB' -or $again.FriendlyName -ne $wantName) { throw "disk $n is another one now" }
+    if ($again.Size -ne $wantSize -or $again.BusType -ne 'USB' -or $again.FriendlyName -ne $wantName -or (Get-Id $again) -ne $id) { throw "disk $n is another one now" }
 
     $in = [IO.File]::OpenRead($image)
     $len = $in.Length
@@ -151,6 +175,7 @@ public static class RawDisk {
     $back = ([BitConverter]::ToString($sha.Hash) -replace '-', '').ToLower()
     if ($back -ne $wantHash) { throw "the card reads back differently: $back" }
     Say 'WRITTEN, and the card reads back the same'
+    Remove-Item -LiteralPath $started
 
     Update-Disk -Number $n
     Start-Sleep -Seconds 4
