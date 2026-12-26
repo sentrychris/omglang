@@ -302,6 +302,27 @@ osn_phone() {
 }
 osn_later osn_phone
 
+# osn_first: a machine without any card, and then somebody plugs one in.
+osn_first() {
+    local run="$OSN_W/first" qemu
+    trap '' PIPE
+    mkfifo "$run.mon"
+    "$OSN_QEMU" -m 128M -display none -snapshot -drive "format=raw,file=$OSN_W/omgos.img" \
+        -serial "file:$run.log" -monitor stdio -nic none -device qemu-xhci,id=usb -netdev user,id=n0 \
+        -fw_cfg "name=opt/omgos/cmdline,string=console=serial" < "$run.mon" > "$run.qemu" 2>&1 &
+    qemu=$!
+    exec 8> "$run.mon"
+    osn_wait "$run.log" '^\[OMG-OS\] Console ready'
+    echo "device_add usb-net,netdev=n0,id=adapter,mac=52:54:00:00:00:07" >&8
+    osn_wait "$run.log" '^\[NET\] address 10\.'
+    osn_type "ping 10.0.2.2"
+    osn_wait "$run.log" '^\[TERM\] 4 sent, '
+    echo quit >&8 2>/dev/null
+    exec 8>&-
+    wait "$qemu"
+}
+osn_later osn_first
+
 # A web server on this computer, which the machine sees as 10.0.2.2.
 osn_build=$("$OMG_NATIVE" --build tools/site/http_server.omg "$OSN_W/http_server" 2>&1)
 assert_contains "the web server builds" "built:" "$osn_build"
@@ -914,6 +935,8 @@ No network card that OMG-OS has a driver for." \
         | awk '/ 4 sent/ && seen++ { next } { print }' | sed 's/^\[[^ ]* //; s/^Network: //; s/, fastest.*//; s/(ECM) 40:/(ECM) 52:/')"
 assert_eq "each network has given it an address, which it gives up with the network" "3 3" \
     "$(grep -c '^\[NET\] address 10\.0\.2\.15 ' "$OSN_W/phone.log") $(grep -c '^\[NET\] address given up' "$OSN_W/phone.log")"
+assert_eq "a machine without any card uses the first one that somebody plugs in" "4 sent, 4 answered" \
+    "$(tr -d '\r' < "$OSN_W/first.log" | sed -n 's/^\[TERM\] \(4 sent, [0-9]* answered\).*/\1/p')"
 assert_eq "the phone hears that the machine is still there" "1" "$(grep -c '^ok' "$OSN_W/phone.usb")"
 assert_eq "and nothing panicked" "" "$(grep '^\[FAULT\]\|^\[PANIC\]' "$OSN_W/phone.log")"
 
