@@ -37,6 +37,8 @@ alloc TRIES := 4                        # so many times
 alloc SHAKE := 8000                     # and for the whole handshake
 alloc ASKING := 70                      # ms on a channel where we have asked who is there,
 alloc LISTENING := 130                  # and where we only listen: longer than from beacon to beacon
+alloc AT_ONCE := 3                      # channels that we look at before we go back to the access point
+alloc AT_HOME := 120                    # for so long
 alloc SILENT := 3000                    # without a beacon the access point is asked,
 alloc CHANGING := 3000                  # an old key still opens frames for this long
 alloc IDLE := 20000                     # and it hears of us at least that often
@@ -54,7 +56,8 @@ class Station {
         self.state := "off"             # "off", "auth", "assoc", "keys", "up"
         self.channel := 0
         self.scan := none
-        self.jobs := jobs.Jobs()
+        self.jobs := jobs.Jobs()        # what belongs to the connection,
+        self.looks := jobs.Jobs()       # and to looking around
         self.count := [0 for i in 0..17]        # of the frames that we send
         self.last := {}                 # the last frame of each kind of traffic that has come
         self.pair := none
@@ -68,39 +71,64 @@ class Station {
     # --- time -----------------------------------------------------------------------
 
     proc at(ms, what) { return self.jobs.at(ms, what) }
-    proc wait() { return self.jobs.wait() }
-    proc tick() { return self.jobs.tick() }
+    proc wait() {
+        alloc [a, b] := [self.jobs.wait(), self.looks.wait()]
+        return a < 0 ? b : (b < 0 or a < b ? a : b)
+    }
+    proc tick() {
+        self.looks.tick()
+        return self.jobs.tick()
+    }
 
     # --- looking around -------------------------------------------------------------
 
     # Go through the channels, and call then() when all networks are known. `names` are those
-    # of hidden ones, which only answer to their name.
+    # of hidden ones, which only answer to their name. In between a connection has its turn.
     proc look(names, then) {
         if self.scan != none {
             if then != none { append(self.scan.then, then) }
+            for n in names { if not (n in self.scan.names) { append(self.scan.names, n) } }
             return none
         }
-        self.scan := {left: self.radio.channels[:], names: names, then: then == none ? [] : [then]}
-        # The access point keeps what comes for us until we are back.
-        if self.state == "up" { self._null(true) }
-        self._next_channel()
+        self.scan := {left: self.radio.channels[:], names: names[:], then: then == none ? [] : [then], since: 0, home: true}
+        return self._away()
+    }
+    # Whether frames have to wait, because we are not where the access point is.
+    proc is_away() { return self.scan != none and not self.scan.home }
+
+    # The access point keeps what comes for us until we are back. It has to know that first.
+    proc _away() {
+        alloc s := self.scan
+        s.home := false
+        s.since := 0
+        if self.state != "up" { return self._next_channel() }
+        alloc went := {yes: false}
+        alloc go := proc() {
+            if went.yes { return none }
+            went.yes := true
+            return self._next_channel()
+        }
+        self._null(true, go)
+        self.looks.at(60, go)
         return none
+    }
+    # And back. then() is called there.
+    proc _home(then) {
+        alloc back := proc() {
+            self.scan.home := true
+            if self.state == "up" { self._null(false, none) }
+            return then()
+        }
+        if self.net != none and self.net.channel != self.channel { return self._tune(self.net.channel, back) }
+        return back()
     }
     proc _next_channel() {
         alloc s := self.scan
-        if s == none { return none }
-        if length(s.left) == 0 {
-            self.scan := none
-            alloc now := clock_ms()
-            for k in dict_keys(self.nets) { if now - self.nets[k].at > OLD { dict_delete(self.nets, k) } }
-            alloc over := proc() {
-                if self.state == "up" { self._null(false) }
-                for t in s.then { t() }
-                return none
-            }
-            if self.net != none and self.net.channel != self.channel { return self._tune(self.net.channel, over) }
-            return over()
+        if length(s.left) == 0 { return self._home(proc() { return self._looked() }) }
+        if self.state == "up" and s.since == AT_ONCE {
+            return self._home(proc() { return self.looks.at(AT_HOME, proc() { return self._away() }) })
         }
+        s.since += 1
         alloc channel := list_pop(s.left, 0)
         return self._tune(channel, proc() {
             # Whoever does not know which country it is in says nothing on 12 and above.
@@ -109,9 +137,16 @@ class Station {
                 self._plain(frames.probe(self.radio.address, to_bytes([])), none)
                 for n in s.names { self._plain(frames.probe(self.radio.address, n), none) }
             }
-            self.at(ask ? ASKING : LISTENING, proc() { return self._next_channel() })
-            return none
+            return self.looks.at(ask ? ASKING : LISTENING, proc() { return self._next_channel() })
         })
+    }
+    proc _looked() {
+        alloc then := self.scan.then
+        self.scan := none
+        alloc now := clock_ms()
+        for k in dict_keys(self.nets) { if now - self.nets[k].at > OLD { dict_delete(self.nets, k) } }
+        for t in then { t() }
+        return none
     }
     proc _tune(channel, then) {
         self.channel := channel
@@ -138,6 +173,7 @@ class Station {
     # `secret` has `text`, the password as bytes, or `key`, the main key of WPA2, or neither for
     # an open network.
     proc join(net, secret) {
+        if self.scan != none { return self.look([], proc() { return self.join(net, secret) }) }
         self._end()
         self.net := net
         self.secret := secret
@@ -298,16 +334,16 @@ class Station {
                 self.unheard := now - self.seen > SILENT ? self.unheard + 1 : 0
                 if self.unheard > 4 { return self._fail("the access point is out of reach", "away") }
                 self.said_at := now
-                self._null(false)
+                self._null(false, none)
             }
             return self._watch()
         })
         return none
     }
-    proc _null(sleeps) {
+    proc _null(sleeps, then) {
         return self._plain(frames.null(self.radio.address, self.net.address, sleeps), proc(there) {
             if there { self.seen := clock_ms() }
-            return none
+            return then == none ? none : then()
         })
     }
 
@@ -325,7 +361,7 @@ class Station {
         return self.on.down(why, how)
     }
     proc _end() {
-        if self.scan == none { self.jobs.none_left() }
+        self.jobs.none_left()
         self.moving := false
         self.asking := none
         self.asks := none

@@ -1,0 +1,359 @@
+;;;omg
+
+# tools/wifi/lib/keeper.omg
+#
+# Keeps the computer in a network: joins one that it knows, the strongest, looks for another
+# when that one is gone, and does what people want. It uses a station (station.omg), which it
+# is told of with up() and down(), and tells `on`:
+#
+#     on.changed()             now() says something else than before
+#     on.carrier(yes)          whether frames get through
+#
+# Nothing here waits, as in the station: tick() when wait() milliseconds are over.
+
+import "std/bytes" as bytes
+import "jobs.omg" as jobs
+import "known.omg" as known
+import "security.omg" as security
+
+alloc SOONEST := 4000                   # ms between two times that we look for a network,
+alloc LATEST := 60000                   # and twice as long each time, up to this
+alloc AGAIN := 2000                     # so long an access point that has refused us is left alone
+alloc AGAIN_MOST := 120000              # at first and at most
+alloc WRONG := [10000, 60000, 600000]   # and a network whose password was wrong
+alloc STEADY := 15000                   # it was a real connection when it was there for this long
+alloc WEAK := -70                       # dBm: from here on we look whether another access point of
+alloc STRONGER := 12                    # the same network is stronger, by this much
+alloc CHECK := 20000                    # every so often
+alloc CHECKS := 3                       # and when nothing better is there only every third time
+alloc FAMILIAR := 8                     # dBm that the network we were in last is ahead
+
+# What goes with a name that people can choose: "", or why not.
+proc fault(net) {
+    alloc kind := security.kind(net)
+    if kind == "old" { return "it uses a protection that was broken long ago (WEP or WPA)" }
+    if kind == "company" { return "it wants a name and a password for each person (802.1X)" }
+    if security.choose(net, true) == none and kind != "open" { return "this kind of protection is not possible here" }
+    return ""
+}
+
+# Whether this can be a password at all, "" or what is wrong. The keys of WPA2 have 64 digits.
+proc password_fault(password, kind) {
+    alloc n := length(string_bytes(password))
+    if n == 0 { return "it needs a password" }
+    if kind == "wpa3" { return "" }
+    return n < 8 or n > 64 or n == 64 and _key(password) == none ? "a password has 8 to 63 characters" : ""
+}
+proc _key(password) {
+    if length(password) != 64 { return none }
+    try { return bytes.from_hex(password) } except e { return none }
+}
+
+class Keeper {
+    proc init(station, networks, on) {
+        self.station := station
+        self.known := networks
+        self.on := on
+        self.jobs := jobs.Jobs()
+        self.state := networks.on ? "none" : "off"      # "looking", "joining", "in", "left", "rests"
+        self.net := none                # the access point that we are at, or on our way to,
+        self.entry := none              # and what is known of its network
+        self.why := ""                  # what went wrong last
+        self.wanted := none             # what somebody waits for: {id, name, password, hidden, tried, then}
+        self.trouble := {}              # by address or network: {until, count}
+        self.pause := SOONEST
+        self.next := none
+        self.turn := 0                  # goes up when what was begun does not count any more
+        self.since := 0
+        self.roams := false
+        self.checks := 0
+    }
+    proc wait() { return self.jobs.wait() }
+    proc tick() { return self.jobs.tick() }
+
+    # --- for people -----------------------------------------------------------------
+
+    # How it is.
+    proc now() {
+        alloc shows := self.entry != none and self.state in ["in", "joining"]
+        return {
+            state: self.state, id: shows ? self.entry.id : "", name: shows ? self.entry.name : "",
+            strength: self.state == "in" ? self.station.net == none ? -100 : self.station.net.strength : 0,
+            channel: self.state == "in" ? self.net.channel : 0, kind: shows and self.net != none ? security.kind(self.net) : "", why: self.why,
+        }
+    }
+
+    # Which networks there are, the strongest first: a network is shown once, however many
+    # access points it has. Those that keep their name to themselves are not among them.
+    proc list() {
+        alloc [out, seen] := [[], {}]
+        for n in self.station.around() {
+            alloc id := known.id_of(n.name)
+            if id == "" or has_key(seen, id) { continue }
+            seen[id] := true
+            append(out, {
+                id: id, name: known.text_of(n.name), strength: n.strength, kind: security.kind(n), fault: fault(n),
+                known: self.known.find(id) != none, now: self.state == "in" and self.entry.id == id,
+            })
+        }
+        return out
+    }
+    # Look around, then call then().
+    proc look(then) {
+        if self.state == "off" or self.state == "rests" { return then() }
+        return self.station.look([], then)
+    }
+
+    # Into this network, and remember it when that works. `password` is none for one without, or
+    # for one that is known. then({ok, how, why}): `how` is "password", "away" or "refused".
+    proc join(id, password, hidden, then) {
+        alloc old := self.known.find(id)
+        alloc name := none
+        try { name := bytes.from_hex(id) } except e { }
+        if name == none or length(name) == 0 or length(name) > 32 { return then({ok: false, how: "refused", why: "a name has 1 to 32 bytes"}) }
+        if self.state == "rests" { return then({ok: false, how: "refused", why: "the computer is about to rest"}) }
+        self._enough("something else was wanted", "refused")
+        if not self.known.on { self.known.switch(true) }
+        self.wanted := {id: id, name: known.text_of(name), bytes: name, password: password, hidden: hidden, old: old, tried: [], then: then}
+        return self._go()
+    }
+    proc _enough(why, how) {
+        alloc w := self.wanted
+        self.wanted := none
+        return w == none ? none : w.then({ok: how == "", how: how, why: why})
+    }
+
+    # Out of the network, and into none until somebody wants that.
+    proc leave() {
+        self._out()
+        self._enough("somebody has left the network", "refused")
+        if self.state in ["off", "rests"] { return none }
+        self.why := ""
+        return self._be("left")
+    }
+    proc forget(id) {
+        alloc was := self.known.forget(id)
+        if self.entry != none and self.entry.id == id and self.state in ["in", "joining"] and self.wanted == none {
+            self._out()
+            self.why := ""
+            self._go()
+        }
+        return was
+    }
+    # All of it on or off, now and when the computer starts again.
+    proc switch(yes) {
+        if yes == self.known.on and (self.state == "off") != yes and self.state != "left" { return none }
+        self.known.switch(yes)
+        self.why := ""
+        if self.state == "rests" { return none }
+        if yes { return self._go() }
+        self._out()
+        self._enough("the radio was switched off", "refused")
+        return self._be("off")
+    }
+
+    # The computer is about to sleep, and awake again.
+    proc rest() {
+        self._out()
+        self._enough("the computer is about to rest", "refused")
+        return self._be("rests")
+    }
+    proc awake() {
+        self.trouble := {}
+        self.pause := SOONEST
+        if not self.known.on { return self._be("off") }
+        return self._go()
+    }
+
+    # The adapter is gone, and we with it.
+    proc lost() {
+        self.turn += 1
+        self.jobs.none_left()
+        return self._enough("the adapter was unplugged", "absent")
+    }
+
+    # --- by itself ------------------------------------------------------------------
+
+    proc start() { return self.known.on ? self._go() : none }
+
+    proc _be(state) {
+        self.state := state
+        return self.on.changed()
+    }
+    proc _out() {
+        self.turn += 1
+        self._not_again()
+        alloc was := self.state == "in"
+        self.station.leave()
+        self.net := none
+        self.entry := none
+        self.roams := false
+        if was { self.on.carrier(false) }
+        return none
+    }
+    proc _not_again() {
+        if self.next != none { self.jobs.off(self.next) }
+        self.next := none
+        return none
+    }
+
+    # Look for a network that we want.
+    proc _go() {
+        self._not_again()
+        self.turn += 1
+        alloc turn := self.turn
+        # Whoever is in a network stays there until the other one is found.
+        if self.state != "in" { self._be("looking") }
+        alloc names := self.wanted != none ? [self.wanted.bytes] : [bytes.from_hex(n.id) for n in self.known.networks if n.hidden]
+        return self.station.look(names[:4], proc() { return turn == self.turn ? self._found() : none })
+    }
+    proc _found() {
+        alloc w := self.wanted
+        if w == none {
+            alloc n := self._best()
+            if n != none { return self._join(n, self.known.find(known.id_of(n.name))) }
+            self._be("none")
+            self.next := self.jobs.at(self.pause, proc() { return self._go() })
+            self.pause := self.pause * 2 > LATEST ? LATEST : self.pause * 2
+            return none
+        }
+        alloc last := w.tried == [] ? none : w.tried[length(w.tried) - 1]
+        for n in self.station.around() {
+            if known.id_of(n.name) != w.id or n.address in [t.address for t in w.tried] { continue }
+            alloc why := fault(n)
+            alloc kind := security.kind(n)
+            alloc password := w.password
+            if why == "" and kind != "open" and password == none and w.old != none { password := w.old.password }
+            if why == "" and kind != "open" and (last == none or w.password != none) { why := password_fault(password ?? "", kind) }
+            if why != "" {
+                append(w.tried, {address: n.address, why: why, how: password_fault(password ?? "", kind) == why ? "password" : "refused"})
+                last := w.tried[length(w.tried) - 1]
+                continue
+            }
+            if self.state == "in" { self._out() }
+            return self._join(n, {id: w.id, name: w.name, password: kind == "open" ? none : password, protected: kind != "open", least: kind == "wpa3" ? "wpa3" : "", hidden: w.hidden or n.hidden})
+        }
+        return last == none ? self._give_up("there is no network with this name here", "away") : self._give_up(last.why, last.how)
+    }
+    # What somebody wanted does not work. Back to what there was.
+    proc _give_up(why, how) {
+        self.why := why
+        self._enough(why, how)
+        if self.state == "in" { return self.on.changed() }
+        return self._go()
+    }
+
+    # The best access point of the networks that we know, or none.
+    proc _best() {
+        alloc [best, most, last] := [none, 0, 0]
+        for n in self.known.networks { if n.used > last { last := n.used } }
+        for n in self.station.around() {
+            alloc entry := self.known.find(known.id_of(n.name))
+            if entry == none or not _fits(n, entry) or self._waits(entry.id) or self._waits(known.id_of(n.address)) { continue }
+            alloc points := n.strength + (entry.used == last ? FAMILIAR : 0)
+            if best == none or points > most { [best, most] := [n, points] }
+        }
+        return best
+    }
+    proc _waits(key) { return has_key(self.trouble, key) and self.trouble[key].until > clock_ms() }
+
+    proc _join(n, entry) {
+        self.net := n
+        self.entry := entry
+        if not self.roams { self._be("joining") }
+        alloc secret := {}
+        if entry.protected {
+            alloc key := _key(entry.password ?? "")
+            secret := key != none ? {key: key} : {text: string_bytes(entry.password ?? "")}
+        }
+        return self.station.join(n, secret)
+    }
+
+    # From the station: we are in.
+    proc up() {
+        alloc e := self.entry
+        alloc w := self.wanted
+        if w != none { self.known.keep(e.id, e.name, e.password, e.protected, e.least, e.hidden) } else { self.known.use(e.id) }
+        self.why := self.known.trouble
+        self.pause := SOONEST
+        self.since := clock_ms()
+        self.checks := 0
+        if has_key(self.trouble, e.id) { dict_delete(self.trouble, e.id) }
+        alloc roamed := self.roams
+        self.roams := false
+        self._not_again()
+        self.next := self.jobs.at(CHECK, proc() { return self._check() })
+        self._be("in")
+        if not roamed { self.on.carrier(true) }
+        return self._enough("", "")
+    }
+
+    # From the station: we are not in any more, or it did not work.
+    proc down(why, how) {
+        alloc [n, e, w] := [self.net, self.entry, self.wanted]
+        alloc was := self.state == "in"
+        self.turn += 1
+        self._not_again()
+        if was { self.on.carrier(false) }
+        self.roams := false
+        self.why := why
+        self.net := none
+        if w != none and not was {
+            append(w.tried, {address: n.address, why: why, how: how})
+            self.state := "looking"
+            # The password is the same at all of them.
+            return how == "password" ? self._give_up(why, how) : self._found()
+        }
+        if how == "password" {
+            alloc t := self._count(e.id)
+            t.until := clock_ms() + WRONG[t.count > length(WRONG) ? length(WRONG) - 1 : t.count - 1]
+        } elif not was or clock_ms() - self.since < STEADY {
+            alloc t := self._count(known.id_of(n.address))
+            alloc ms := AGAIN << (t.count > 7 ? 7 : t.count - 1)
+            t.until := clock_ms() + (ms > AGAIN_MOST ? AGAIN_MOST : ms)
+        } elif has_key(self.trouble, known.id_of(n.address)) { dict_delete(self.trouble, known.id_of(n.address)) }
+        self.entry := none
+        self.state := "looking"
+        self.pause := SOONEST
+        return self._go()
+    }
+    proc _count(key) {
+        # It has room for what somebody makes up around us, but not for ever.
+        if length(dict_keys(self.trouble)) > 200 { self.trouble := {} }
+        if not has_key(self.trouble, key) { self.trouble[key] := {count: 0, until: 0} }
+        self.trouble[key].count += 1
+        return self.trouble[key]
+    }
+
+    # Is there an access point of the same network that we hear better by now?
+    proc _check() {
+        self.next := self.jobs.at(CHECK, proc() { return self._check() })
+        if self.station.net == none { return none }
+        self.on.changed()
+        if self.station.net.strength > WEAK { return none }
+        self.checks += 1
+        if self.checks % CHECKS != 1 { return none }
+        alloc turn := self.turn
+        return self.station.look(self.entry.hidden ? [self.net.name] : [], proc() {
+            if turn != self.turn or self.station.net == none { return none }
+            for n in self.station.around() {
+                if known.id_of(n.name) != self.entry.id or not _fits(n, self.entry) or self._waits(known.id_of(n.address)) { continue }
+                if n.address == self.net.address or n.strength < self.station.net.strength + STRONGER { return none }
+                # Nobody has to know: it is the same network.
+                self.roams := true
+                self.station.leave()
+                return self._join(n, self.entry)
+            }
+            return none
+        })
+    }
+}
+
+# Whether this access point can belong to the network that we know: anybody can call theirs
+# the same.
+proc _fits(n, entry) {
+    if fault(n) != "" { return false }
+    alloc kind := security.kind(n)
+    if entry.protected != (kind != "open") { return false }
+    return entry.least != "wpa3" or kind != "wpa2"
+}
