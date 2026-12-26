@@ -706,7 +706,7 @@ the count) but not heard.
   so where the pictures cannot keep up (1280x720 and beyond, on the
   machine above) the player ends up without it.
 - **Fragmented MP4 files** (the kind streaming sites send in pieces).
-- **macOS.** `omg` goes through C there, and the window and sound
-  builtins exist only in the machine-code runtime.
+- **macOS.** The window and sound builtins speak to an X server and to
+  PulseAudio, or to Windows. There is neither on a Mac.
 - On Windows the video stops while the window is being dragged or
   resized, and goes on when the mouse is let go.

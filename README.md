@@ -92,17 +92,17 @@ C compiler, no linker and no other language involved.
 
 |                                              | Linux x86-64, ARM | Windows x86-64 | macOS |
 | -------------------------------------------- | :---: | :---: | :-----: |
-| `omg` ready to run after a clone             | ✓ (`bin/omg`); for ARM [make it](docs/01-quickstart.md#linux-on-arm) with one command | ✓ (`bin\omg.exe`) | build it once, see below |
+| `omg` ready to run after a clone             | ✓ (`bin/omg`); for ARM [make it](docs/01-quickstart.md#linux-on-arm) with one command | ✓ (`bin\omg.exe`) | [make it](docs/01-quickstart.md#macos) with one command |
 | Run programs, REPL, `-e`, `--fmt`, `--test`, `--check`, `--compile`, `--emit-c`, `--emit-js` | ✓ | ✓ | ✓ |
-| `omg --build` (make an executable)           | ✓, nothing needed | ✓, nothing needed | ✓, through a C compiler |
+| `omg --build` (make an executable)           | ✓, nothing needed | ✓, nothing needed | ✓, nothing needed; on Intel through a C compiler |
 | Build for the other system (`--target`)      | ✓ | ✓ | ✓ |
 | Raw-mode keyboard input (`stdin_set_raw`, `stdin_read_key`), so the games run | ✓ | ✓ | ✓ |
 | Pseudo-terminals and `fork` (`pty_*`, `fork`) | ✓ | raise a catchable `ValueError` | ✓ |
-| Native C FFI (`ffi_*`, `std/ffi`)            | ✓, with the C library of the system | ✓ (`bin\omg.exe`, `--build`, `--target c`) | ✓ (`--target c`) |
+| Native C FFI (`ffi_*`, `std/ffi`)            | ✓, with the C library of the system | ✓ (`bin\omg.exe`, `--build`, `--target c`) | ✓ |
 
 OMG writes machine code itself: for x86-64 on Linux and Windows, and for
-64-bit ARM on Linux (a Raspberry Pi, for instance). Anywhere else it goes
-through C: `omg` there is built from one generated C file
+64-bit ARM on Linux (a Raspberry Pi, for instance) and macOS (Apple's own
+processors). Anywhere else it goes through C: `omg` there is built from one generated C file
 with `cc`, and `--build` hands its output to `cc` too.
 [`docs/01-quickstart.md`](docs/01-quickstart.md#other-systems) has the
 three commands, and [`docs/08-windows.md`](docs/08-windows.md) the
@@ -1222,7 +1222,7 @@ Whole-program type inference unboxes proven integer (`int64_t`), float
 (`double`), and boolean locals, globals, parameters, and temporaries,
 emits direct-arity C calls, and eliminates boxing and refcount churn on
 hot byte-list and homogeneous numeric-list indexing. It is how OMG
-reaches macOS, where it is the default.
+reaches systems that it writes no machine code for, where it is the default.
 
 `omg` also ships built-in CLI tooling for one-liners, formatting,
 test discovery, static checking, and source emission:

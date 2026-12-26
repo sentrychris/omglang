@@ -568,12 +568,33 @@ To test on x86-64: `qemu-user`, and for whole suites let the kernel start ARM
 programs with it (binfmt_misc). `omg --build src/omg.omg bin/omg --target
 linux-arm64` in a copy of the repository, then `tests/run.sh`.
 
+### macOS: `src/backends/macho.omg` and `src/runtime/x64/macos.omg`
+
+[ADR 0033](../adr/0033-machine-code-for-macos.md) has the reasons. `macho.omg`
+writes the file with its signature, and has what is different for the runtime:
+
+- `CONSTANTS`: constants of `linux.omg` that have another value. A name that
+  is not in the runtime any more is an error.
+- `route`: a call such as `os_sys3(SYS_OPENAT, ...)` becomes one of `mac_openat` in
+  `macos.omg`, without trailing constants that this proc does not take. So a new
+  system call in `linux.omg` needs a `mac_` proc, or a branch on `OS_MAC` around it;
+  building a program that reaches one without stops with its name.
+- `__ccall(function, a, b, c, d, e, f, variable)` calls a function of
+  `libSystem`, whose address `__import("name")` is. The last word goes on the stack,
+  where macOS has the arguments of functions such as `open` that take any number.
+  An `int` comes back in half a register: `mac_int`.
+- Signals: `gen_signal_stub` is what macOS calls; it saves what C expects to find
+  unchanged and calls a proc of the runtime.
+
+Structs are read by the places in Apple's headers. `tests/macos/machrun.c` has them
+as C structs, with their sizes checked.
+
 ### The machine code runtime: `src/runtime/x64/`
 
 `core.omg` (values, memory, strings, lists, dicts, errors), `float.omg`
 (parsing and printing floats, x87 maths), `builtins.omg` (every
-`bi_*` and `rt_bi_init`), and one system layer, `linux.omg` or
-`windows.omg` (`os_*` procs). They are joined and compiled on every
+`bi_*` and `rt_bi_init`), and one system layer, `linux.omg` (with
+`macos.omg` on macOS) or `windows.omg` (`os_*` procs). They are joined and compiled on every
 `--build` (about 0.1 s) in **raw mode**: one untagged 64-bit word per
 value, wrapping arithmetic, UPPER_CASE top-level Int `alloc` as
 constants, memory and system calls through reserved names (`__peek64`,
@@ -645,7 +666,7 @@ end:
   `omg_collect` those that only hold each other), stores go
   through `omg_assign`, and string literals are static and not counted.
   Builtins borrow their arguments and the generated code drops them. Needs a GNU-compatible C compiler. It is the route for
-  macOS and other systems, and the bootstrap for them.
+  systems without machine code, and the bootstrap for them.
 
 ### JavaScript: `src/backends/native-js.omg` + `src/runtime/omg_rt.js`
 

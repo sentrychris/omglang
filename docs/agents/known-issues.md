@@ -73,6 +73,15 @@ match across all four back ends (`tests/conformance/parity_wave1.omg`).
   try it rather than claiming it works.
 - The browser's window has only been run headless under Wine.
 
+## macOS
+
+- Windows and sound are not there: `window_open` and `audio_open` raise
+  ValueError.
+- `omg --build --debug` and raw programs are for Linux.
+- On a Mac with an Intel processor `omg` goes through C.
+- What browsers download has to be let through by hand
+  ([macOS](../01-quickstart.md#macos)).
+
 ## Behaviour that is intended
 
 - A nested proc that uses an enclosing local declared further down is
@@ -101,9 +110,6 @@ Planned work, with its order and size, is in
 
 - HTTP server: TLS, HTTP/2, WebSockets, compression, more than one
   core.
-- Video: smooth playback above 640x360, fragmented MP4, macOS.
+- Video: smooth playback above 640x360, fragmented MP4.
 - Browser: SVG, HTTP/2, `:hover`, animations, `@font-face`,
   IPv6; JavaScript modules, BigInt, Intl.
-
-Machine code for macOS is planned (backlog, L41); until then `omg` goes
-through C there.

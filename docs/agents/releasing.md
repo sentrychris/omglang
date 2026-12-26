@@ -17,6 +17,7 @@ only when the maintainer has said so for this version.
 | ---- | --- |
 | `omg-VERSION-linux-x64.tar.gz` | Linux x86-64: `bin/omg`, the runtime and standard library it needs beside it, the examples |
 | `omg-VERSION-linux-arm64.tar.gz` | Linux on 64-bit ARM: the same |
+| `omg-VERSION-macos-arm64.tar.gz` | macOS on Apple's processors: the same |
 | `omg-VERSION-windows-x64.zip` | Windows x86-64: the same with `bin/omg.exe` |
 | `omg-VERSION-c.tar.gz` | everything else: the same with `omg.c`, one file to compile |
 | `omg-os-VERSION.zip` | OMG OS: `omgos.img`, `omgos.vhd` and the scripts that start them |

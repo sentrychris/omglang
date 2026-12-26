@@ -338,7 +338,7 @@ The times are from `tests/browser/timing.omg`, which prints them for the
 machine it runs on: a Linux x86-64 build, each secret timed seven times
 in turn with the others, the quickest counted. It sees about 1%. The
 effects of the cache were not measured; that they are there follows from
-the tables. Nor was a build through a C compiler (macOS), which is free
+the tables. Nor was a build for ARM or one through a C compiler, which is free
 to turn any of this into something else.
 
 ## HTML

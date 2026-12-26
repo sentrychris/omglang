@@ -24,22 +24,22 @@ the territory.
   compiler reads the same `.omgb`.
 - There are **three back ends**: machine code, C and
   JavaScript. They are libraries inside `omg`, not separate tools.
-- Nothing else is involved. On Linux (x86-64, 64-bit ARM) and Windows
-  (x86-64) `omg` writes executables itself, its own included: no C compiler, no linker, no
+- Nothing else is involved. On Linux (x86-64, 64-bit ARM), Windows
+  (x86-64) and macOS (64-bit ARM) `omg` writes executables itself, its own included: no C compiler, no linker, no
   other language.
 
 ## What `omg` needs
 
-|                                   | Linux, Windows (x86-64), Linux on ARM | macOS, others        |
+|                                   | Linux, Windows (x86-64), Linux and macOS on ARM | others        |
 | --------------------------------- | ------------------------------ | --------------------------- |
-| Where it is                       | `bin/omg`, `bin\omg.exe`, checked in; for ARM made by any of them or from a release | built once from generated C (see below) |
+| Where it is                       | `bin/omg`, `bin\omg.exe`, checked in; for ARM and macOS made by any of them or from a release | built once from generated C (see below) |
 | Run a program (as machine code, on the VM where there is none), REPL, `--check`, `--compile`, `--disasm`, `--emit-c`, `--emit-js` | nothing | nothing |
 | `--build` (native executable)     | nothing                        | a C compiler (`cc`)         |
 | Rebuild `omg` itself              | nothing                        | a C compiler (`cc`)         |
 
 The machine-code back end covers x86-64 on Linux and Windows and 64-bit
-ARM on Linux. Any `omg` can write for each of them with `--target
-linux-x64`, `windows-x64` or `linux-arm64`, whatever system it runs on. `--target c` goes
+ARM on Linux and macOS. Any `omg` can write for each of them with `--target
+linux-x64`, `windows-x64`, `linux-arm64` or `macos-arm64`, whatever system it runs on. `--target c` goes
 through C instead, and is the default wherever the machine-code back
 end has nothing to offer. [08-windows.md](08-windows.md) has the
 Windows details and the short list of things that behave differently
@@ -107,7 +107,7 @@ Everything is in `src/`:
 | `backends/inline.omg`    | Puts small raw-mode procs in place of their calls. | `native-x64.omg` |
 | `backends/rows.omg`      | Finds rows of tests of one variable that can be one jump. | `kinds.omg`, `inline.omg` |
 | `backends/kinds.omg`     | What the variables, lists and results of a program can hold, worked out from all of it at once, and which lists never change their length. | `native-x64.omg`, `native-c.omg` |
-| `runtime/x64/*.omg` | The runtime for machine code, written in OMG: values, memory, NUL-safe UTF-8 strings, full Unicode `chr`/`ascii`, checked 64-bit integer math, floats, builtins (including `list_pop`, `list_truncate`, `dict_delete`, `str_find`, `list_join`), errors and `try`/`except` frame-unwind cleanup (`core`, `float`, `builtins`), one file per system for talking to it (`linux`, `windows`), and logarithms, powers and angles for ARM, which has no instructions for them (`elementary`). Compiled into every executable `--build` writes. | everything `native-x64.omg` produces |
+| `runtime/x64/*.omg` | The runtime for machine code, written in OMG: values, memory, NUL-safe UTF-8 strings, full Unicode `chr`/`ascii`, checked 64-bit integer math, floats, builtins (including `list_pop`, `list_truncate`, `dict_delete`, `str_find`, `list_join`), errors and `try`/`except` frame-unwind cleanup (`core`, `float`, `builtins`), one file per system for talking to it (`linux`, `windows`, and `macos` behind `linux`), and logarithms, powers and angles for ARM, which has no instructions for them (`elementary`). Compiled into every executable `--build` writes. | everything `native-x64.omg` produces |
 | `runtime/omg_rt.h`  | The same job in C (including length-tracked NUL-safe `OmgStr`, checked 64-bit overflow, and full Unicode `chr`/`ascii`). Pasted at the top of every generated C file. | everything `native-c.omg` produces |
 | `runtime/raw_rt.h` | The intrinsics of raw mode in C, for x86-64 and 64-bit ARM, without a C library. | everything `raw-c.omg` produces |
 | `runtime/omg_rt.js` | The same job for JavaScript. | everything `native-js.omg` produces |
@@ -125,7 +125,7 @@ toolchain becomes a program without anyone else's compiler, and it is
 what `omg --build` uses for your programs.
 
 **C: yes, for reach and as a check.** It is the route to every system
-the machine-code back end does not cover (macOS), and where both
+the machine-code back end does not cover, and where both
 exist the tests build every program both ways and compare.
 
 **JS: yes, for the browser.** The playground and the compiler explorer
