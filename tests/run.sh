@@ -59,6 +59,7 @@ BESIDE=(
     pictures
     music
     films
+    h265
     space
     calculator
     power

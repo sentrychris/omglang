@@ -13,6 +13,10 @@ bin/omg --build tools/apps/films/films.omg omg-films
 - **Pictures** in H.264, which is what cameras, phones and most files have, and in
   VP8, VP9 and AV1, as films from the web, in the colours the film names, turned as the
   phone was held, in any size of the window.
+- **Pictures in H.265** (HEVC), which iPhones and newer cameras write, only if somebody
+  has built the program for them, because [patents](../../../docs/10-video.md#patents) cover
+  it: `bin/omg --build tools/apps/films/hevc.omg omg-films-hevc`, beside `omg-films` or in
+  `PATH`. Films with HDR are made fit for a usual screen.
 - **Sound** in AAC, AC-3 and E-AC-3 (Dolby Digital), MP3, Opus, Vorbis, FLAC, Apple
   Lossless or not packed at all. More than two channels are mixed to two.
   The button with three lines has the other sound tracks of a film.
@@ -75,6 +79,7 @@ Two processes, both of them this program:
 | `letters.omg` | draws subtitles over a picture |
 | `engine.omg` | playing, without a window |
 | `decode.omg` | the process that decodes, and the window's end of the pipe |
+| `hevc.omg` | the same process for H.265, as a program of its own |
 | `state.omg` | what is remembered: `films.json` in `~/.local/state/omg/films` |
 | `tongues.omg`, `signs.omg` | names of languages, pictures for the buttons |
 
@@ -107,8 +112,6 @@ that costs nothing.
 
 ## What is not there
 
-- H.265, which newer cameras and phones write. The player says so and
-  plays the sound.
 - VP9 with 10 bits a sample. AV1 with 10 bits plays, also HDR films, as a usual screen can show them.
 - AV1 at full speed when it is large: see [how fast it is](../../../docs/10-video.md#how-fast-it-is).
 - DTS, which some films from discs have for sound; the upper half of HE-AAC.
