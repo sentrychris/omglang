@@ -189,7 +189,10 @@ alloc CALL_DEPTH := 0
 alloc HOST_GET := false        # proc(handle, object, key) -> value or MISS
 alloc HOST_SET := false        # proc(handle, object, key, value) -> handled?
 alloc HOST_KEYS := false       # proc(handle, object) -> list of keys
-alloc HOST_DELETE := false     # proc(handle, object, key) -> handled?
+alloc HOST_DELETE := false     # proc(handle, object, key) -> what `delete` says, or none
+alloc HOST_OWN := false        # proc(handle, object, key) -> a property of the object itself?
+alloc HOST_WATCH := false      # proc(), when a property of a prototype with flag 16 is another than before
+alloc HOST_AT := false         # proc(handle, object, i) -> the i-th of what is in it, or MISS
 alloc GLOBAL_MISS := false     # proc(name) -> value or MISS, for a global name nothing defines
 alloc PROMISE_NEW := false     # proc() -> promise
 alloc PROMISE_SETTLE := false  # proc(promise, ok?, value)
@@ -202,6 +205,21 @@ alloc IMPORT_HOOK := false     # proc(which module, options, name of the text th
 proc set_host_delete(d) {
     HOST_DELETE := d
     return true
+}
+
+proc set_host_own(own, watch, at) {
+    HOST_OWN := own
+    HOST_WATCH := watch
+    HOST_AT := at
+    return true
+}
+
+# The host reads the properties of some prototypes from tables of its own,
+# and hears when a script has changed one.
+proc face_changed(o) {
+    if (o[4] & 16) != 0 {
+        HOST_WATCH()
+    }
 }
 
 proc set_global_miss(f) {
@@ -1278,6 +1296,15 @@ proc get_elem(v, key) {
                 return ta_get(o[3], it)
             }
         }
+        if o[0] >= 32 and key >= 0.0 and key < 4294967295.0 {
+            alloc ih := int(key)
+            if ih == key {
+                alloc there := HOST_AT(v, o, ih)
+                if type_of(there) != 5 {
+                    return there
+                }
+            }
+        }
     }
     if tk == 3 and type_of(v) == 4 {
         if key >= 0.0 and key < 4294967295.0 {
@@ -1558,6 +1585,7 @@ proc define_accessor(h, k, which, fn) {
     pair[which] := fn
     p[k] := pair
     o[4] |= 1
+    face_changed(o)
     return true
 }
 
@@ -1586,7 +1614,7 @@ proc has_own(h, k) {
         return type_of(func_prop(h, o, k)) != 5
     }
     if c >= 32 {
-        return type_of(HOST_GET(h, o, k)) != 5
+        return HOST_OWN(h, o, k)
     }
     if c == 30 {
         return proxy_has_own(o, k)
@@ -1657,8 +1685,11 @@ proc delete_prop(h, k) {
     if h == GLOBAL and has_key(DECLARED, k) and DECLARED[k][0] == 2 {
         return false                   # var x
     }
-    if o[0] >= 32 and HOST_DELETE != false and HOST_DELETE(h, o, k) {
-        return true
+    if o[0] >= 32 and HOST_DELETE != false {
+        alloc said := HOST_DELETE(h, o, k)
+        if type_of(said) == 1 {
+            return said
+        }
     }
     if has_key(p, k) {
         if length(p) <= 24 {
@@ -1671,6 +1702,7 @@ proc delete_prop(h, k) {
         if o[5] != false and has_key(o[5], k) {
             dict_delete(o[5], k)
         }
+        face_changed(o)
         return true
     }
     if o[0] == 1 {
@@ -2877,6 +2909,16 @@ proc instance_of(v, c) {
     return false
 }
 
+# Is a name in the body of `with (o)` a property of o? Some of them say that
+# they do not want that (Symbol.unscopables).
+proc within(k, o) {
+    if not has_in(k, o) {
+        return false
+    }
+    alloc kept := get(o, "@@unscopables")
+    return not (type_of(kept) == 2 and kept != 0 and to_bool(get(kept, k)))
+}
+
 proc has_in(key, obj) {
     if type_of(obj) != 2 or obj == 0 {
         throw_type("Cannot use 'in' operator to search for '" + to_key(key) + "' in " + show(obj))
@@ -2943,6 +2985,7 @@ proc get_global(name) {
 #   2  anything else   a: the iterator object, b: its next()
 #   3  an OMG list     a: the list, b: the next index
 #   5  a generator     a: its handle
+#   10 like an array   a: its handle, b: the next index, then "keys", "values" or "entries"
 proc make_iter(v) {
     alloc t := type_of(v)
     if t == 4 {
@@ -3284,6 +3327,7 @@ proc iter_step(it) {
             it[2] := i + 1
             return o[3][i]
         }
+        it[2] := OVER
         return DONE
     }
     if k == 3 {
@@ -3317,6 +3361,9 @@ proc iter_step(it) {
     if k == 9 {
         return coll_step(it)
     }
+    if k == 10 {
+        return like_step(it)
+    }
     if it[3] {
         return DONE
     }
@@ -3338,6 +3385,25 @@ proc iter_step(it) {
     r := get_r(r, "value", r)
     it[3] := false
     return r
+}
+
+alloc OVER := 1 << 60          # the place of an iterator that has come to its end, and stays there
+
+# The next key, value or pair of something like an array: as long as it is by
+# now.
+proc like_step(it) {
+    alloc h := it[1]
+    alloc i := it[2]
+    if i == OVER or i >= to_integer(get_r(h, "length", h)) {
+        it[2] := OVER
+        return DONE
+    }
+    it[2] := i + 1
+    if it[3] == "keys" {
+        return i * 1.0
+    }
+    alloc v := get_elem(h, i * 1.0)
+    return it[3] == "values" ? v : new_array([i * 1.0, v])
 }
 
 # Everything an iterable gives, as a new OMG list.
@@ -5435,6 +5501,13 @@ proc exec(base) {
                                                     }
                                                     b[0][b[1]] := S[sp - 1]
                                                     pc := pc + 3
+                                                } elif op == 143 {
+                                                    # 143 WITHIN         [key o] -> [does with (o) give this name?]
+                                                    sp := sp - 1
+                                                    SP := sp + 1
+                                                    f[5] := pc
+                                                    S[sp - 1] := within(S[sp - 1], S[sp])
+                                                    pc := pc + 1
                                                 } elif op == 134 {
                                                     # 134 TRYFIN a       errors from here on go to a, return(v) of a generator too
                                                     guard(f, code[pc + 1], sp, E)
@@ -6183,7 +6256,7 @@ proc exports() {
     return {
         H: H, I: I,
         heap: heap, arg: arg, new_obj: new_obj, intrinsics: intrinsics,
-        set_host_hooks: set_host_hooks, set_host_delete: set_host_delete, set_promise_hooks: set_promise_hooks,
+        set_host_hooks: set_host_hooks, set_host_delete: set_host_delete, set_host_own: set_host_own, face_changed: face_changed, set_promise_hooks: set_promise_hooks,
         set_regex_hook: set_regex_hook, set_compile_hook: set_compile_hook,
         new_target: new_target, native_fn: native_fn, nan: nan, inf: inf, is_obj: is_obj,
         is_nullish: is_nullish, is_callable: is_callable, is_array: is_array,

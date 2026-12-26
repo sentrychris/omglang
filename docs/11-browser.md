@@ -242,7 +242,11 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `paint.omg`, `../draw/canvas.omg` | 4,070 | From boxes to a list of things to draw, and drawing them. |
 | `backdrop.omg` | 320 | What is behind the text of a box: its layers of pictures and gradients, its shadows. |
 | `../draw/gradients.omg`, `shadows.omg`, `filters.omg` | 750 | Colours that run into one another, shadows of boxes, blurring and changing the colours of what is drawn. |
-| `dom.omg` | 8,680 | The page as scripts know it: `document`, elements, events, timers, requests. |
+| `dom.omg` | 10,070 | The page as scripts know it: `document`, elements, events, timers, requests. |
+| `faces.omg` | 360 | Which interface each element has, which properties stand on it, and those that are an attribute under another name. |
+| `lists.omg` | 140 | Lists of nodes, most of which follow what happens to the page. |
+| `rows.omg` | 250 | Tables for scripts: rows, cells, `insertRow()` and the like. |
+| `checks.omg` | 630 | What is wrong with a field: `required`, `pattern`, `min`, dates, addresses. |
 | `loader.omg` | 360 | Modules: fetching them, and the names a page gives them. |
 | `js/` | 20,300 | The JavaScript engine, thirteen files. See [JavaScript](#javascript). |
 | `util.omg`, `../lib/utf8.omg` | 420 | Helpers for strings and bytes. |
@@ -859,6 +863,19 @@ through a small object that names it by number, made the first time
 it is asked for. An element with an `id` is also a global of that
 name, as old pages expect.
 
+The properties of an element are not its own: they are accessors on the
+prototypes of their interfaces, as the standards say, since programs like
+React and Svelte take them from there, or look there for what a browser
+can do. `faces.omg` holds a table of them, and what is not in it is not
+claimed: `"onplay" in element` is false. Reading `element.title` does not
+go through the accessor as long as no script has put another one in its
+place. `node.childNodes`, `form.elements`, `getElementsByTagName()` and
+the like give lists that are alive. Such a list looks for its nodes when it
+is asked something and the page has changed since the last time. Where an
+element stands among its sisters and which ones have an `id` is
+remembered, so that going through 20,000 elements, or adding them, takes
+less than half a second.
+
 Scripts run when the whole document has been parsed: first those that
 stand where they are to run, in the order the document has them, then,
 with `document.readyState` at "interactive", modules and those with
@@ -1150,9 +1167,7 @@ suite is under [What has been run](#what-has-been-run).
 - **For scripts in a page**: no canvas, WebSocket, workers, service
   workers or IndexedDB. A `MutationObserver` is never told anything,
   and custom elements are noted but not made. There is no
-  `rejectionhandled` event. A list such as
-  `getElementsByTagName` gives is what was there when it was asked
-  for and does not follow the page. Requests are carried out one at a
+  `rejectionhandled` event. Requests are carried out one at a
   time while the page waits. There are no `storage` events: a page does
   not hear what another window puts into `localStorage`. Windows cannot
   reach each other (`opener`, `postMessage`).
