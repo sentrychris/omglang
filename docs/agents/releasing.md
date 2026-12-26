@@ -63,6 +63,8 @@ number that the file system of OMG OS takes by chance.
    git push origin vX.Y.Z
    ```
 
+   An agent in a container of claude.ai cannot push tags; the maintainer has to.
+
 The workflow stops before it builds anything if the tag is not the
 version in `src/omg.omg`, is not on `main`, or if CI has not passed on
 `main` for that commit. It stops before it publishes if a file does not
@@ -72,6 +74,8 @@ pre-release.
 
 ## When it goes wrong
 
+- *The job for macOS is cancelled after 15 minutes:* GitHub had no machine for it.
+  Start the failed jobs again; for 0.2.0 it took three times.
 - *Nothing is published yet:* start the failed run again if the fault was
   not in the commit. Otherwise delete the tag
   (`git push origin :vX.Y.Z`), mend it on `main`, and tag again.
