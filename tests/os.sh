@@ -799,6 +799,7 @@ else
     assert_contains "a damaged disk does no harm" "ok damaged disks" "$fat_out"
     assert_contains "nor do full memory, a full table, bad addresses and the like" "ok special cases" "$fat_out"
     assert_contains "partitions are where sfdisk puts them" "ok partitions" "$fat_out"
+    assert_contains "a stick that Windows has encrypted is no FAT" "ok sticks that Windows has encrypted" "$fat_out"
     assert_contains "a volume covers the directory it is mounted on" "ok two volumes" "$fat_out"
 fi
 
