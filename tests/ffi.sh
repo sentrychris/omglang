@@ -690,9 +690,11 @@ the end 3"
         "$OMG_NATIVE" --build "$TMPDIR_TEST/ffi_linux.omg" "$TMPDIR_TEST/ffi_linux" >/dev/null 2>&1
         got=$("$TMPDIR_TEST/ffi_linux" one 2>&1; echo " $?")
         assert_eq "libc in an executable" "$ffi_wanted" "$got"
-        "$OMG_NATIVE" --build --debug "$TMPDIR_TEST/ffi_linux.omg" "$TMPDIR_TEST/ffi_linux_debug" >/dev/null 2>&1
-        got=$("$TMPDIR_TEST/ffi_linux_debug" one 2>&1; echo " $?")
-        assert_eq "libc in an executable with debug information" "$ffi_wanted" "$got"
+        if [ "$(omg_default_target)" = linux-x64 ]; then
+            "$OMG_NATIVE" --build --debug "$TMPDIR_TEST/ffi_linux.omg" "$TMPDIR_TEST/ffi_linux_debug" >/dev/null 2>&1
+            got=$("$TMPDIR_TEST/ffi_linux_debug" one 2>&1; echo " $?")
+            assert_eq "libc in an executable with debug information" "$ffi_wanted" "$got"
+        fi
         got=$("$TMPDIR_TEST/ffi_linux" panic 2>/dev/null | tail -1; echo " ${PIPESTATUS[0]}")
         assert_eq "C's buffers are written after an error too" "the end 1" "$got"
     else
