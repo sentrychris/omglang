@@ -287,10 +287,12 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `sources.omg` | 190 | Which of several files an `<img>` shows: `srcset`, `sizes`, `<picture>`. |
 | `backdrop.omg` | 320 | What is behind the text of a box: its layers of pictures and gradients, its shadows. |
 | `../draw/gradients.omg`, `shadows.omg`, `filters.omg` | 750 | Colours that run into one another, shadows of boxes, blurring and changing the colours of what is drawn. |
-| `dom.omg` | 8,810 | The page as scripts know it: `document`, elements, events, timers, requests. |
-| `faces.omg` | 360 | Which interface each element has, which properties stand on it, and those that are an attribute under another name. |
+| `dom.omg` | 8,850 | The page as scripts know it: `document`, elements, events, timers, requests. |
+| `faces.omg` | 370 | Which interface each element has, which properties stand on it, and those that are an attribute under another name. |
 | `lists.omg` | 140 | Lists of nodes, most of which follow what happens to the page. |
-| `children.omg` | 510 | What scripts do to children and texts (`appendChild` to `replaceChildren`, `splitText`), and why it cannot be done. |
+| `customs.omg` | 680 | Elements that scripts define (`customElements`): the registry, making them, what they are told and when. |
+| `tokenlist.omg` | 200 | `classList`, `relList` and the like: the words of an attribute as a list. |
+| `children.omg` | 540 | What scripts do to children and texts (`appendChild` to `replaceChildren`, `splitText`), and why it cannot be done. |
 | `images.omg` | 330 | What scripts see of an `<img>`: `complete`, `currentSrc`, `decode()`, the events `load` and `error`. |
 | `inner.omg` | 560 | `innerText`: the text of an element as a page shows it. |
 | `attrs.omg` | 560 | Attributes for scripts: reading and changing them, those with a namespace, attribute nodes. |
@@ -1034,6 +1036,19 @@ element stands among its sisters and which ones have an `id` is
 remembered, so that going through 20,000 elements, or adding them, takes
 less than half a second.
 
+A script can define elements of its own (`customElements.define("my-menu",
+class extends HTMLElement { ... })`), also ones that stand for a known
+element (`<p is="my-text">`). `customs.omg` keeps what was defined, and
+makes such an element where its name is met: in `createElement`, in the
+parser, which stops at it so that the constructor runs before the element
+has attributes or children, and in the page as it is when the name is
+defined. What an element is told (`connectedCallback`, `attributeChangedCallback`
+and the others) waits in a line and is told when the call that changed the
+page is done, before the script goes on. The native functions that can change
+a page get such a line only when a page defines its first element, so that
+other pages pay nothing. An element whose constructor throws stays an
+`HTMLUnknownElement`, and the page's `onerror` hears of it.
+
 Every change of the tree goes through a few procs in `dom.omg`
 (`settle()` puts nodes somewhere, `take_out()` and `empty()` take them
 away, `set_words()` changes a text), whoever asks for it: a method of a
@@ -1112,10 +1127,10 @@ on. What they say about the person's computer is little and the same for
 everybody: the language is always "en-US", there are no plugins, and every
 permission that a page asks about is refused.
 
-Scripts run when the whole document has been parsed: first those that
-stand where they are to run, in the order the document has them, then,
-with `document.readyState` at "interactive", modules and those with
-`defer`, and last those with `async`. After them `DOMContentLoaded`
+The parser stops at each script and runs it, and what follows is read when
+it has ended (or has written more text with `document.write`). When the
+whole document has been parsed, with `document.readyState` at "interactive",
+come modules and scripts with `defer`, and last those with `async`. After them `DOMContentLoaded`
 is sent, and `load` when also the scripts, style sheets and pictures
 have come that scripts have added (or after 30 seconds). An
 inline handler (`onclick="..."`) is compiled when it is first needed;
@@ -1475,7 +1490,9 @@ suite is under [What has been run](#what-has-been-run).
   the standard calls wrong are run all the same.
 - **For scripts in a page**: no canvas, WebSocket, workers, service
   workers or IndexedDB. `crypto.subtle` has no Ed25519 and no X25519, and
-  no AES keys of 192 bits (as Chromium). Custom elements are noted but not made. There are
+  no AES keys of 192 bits (as Chromium). Elements that scripts define have no shadow trees
+  (`attachShadow`) and cannot be fields of a form (`attachInternals`), and
+  there is one registry for all, not one for a part of the page. There are
   no documents of XML: `DOMParser` reads them as HTML. There is no
   `rejectionhandled` event. Requests are carried out one at a
   time while the page waits. There are no `storage` events: a page does
