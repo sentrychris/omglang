@@ -40,19 +40,33 @@ The models are the first Game Boy (DMG, chip C) and the Game Boy Color
 | mooneye, Game Boy Color | 82 | 86 | what registers hold right after the start; bits of registers that do nothing |
 | blargg: cpu_instrs, instr_timing, mem_timing 1 and 2, halt_bug, interrupt_time | 22 | 22 | |
 | blargg: dmg_sound, cgb_sound | 24 | 24 | |
-| blargg: oam_bug | 3 | 8 | the fault of the old Game Boy that spoils the sprite table is not there |
+| blargg: oam_bug | 7 | 8 | 7-timing_effect, the exact moments of the fault that spoils the sprite table |
 | dmg-acid2, cgb-acid2, cgb-acid-hell | 3 | 3 | |
-| mealybug-tearoom, Game Boy | 16 | 24 | registers changed in the middle of a line, at most 3 of 100 dots |
+| mealybug-tearoom, Game Boy | 17 | 24 | registers changed in the middle of a line, at most 3 of 100 dots |
 | gbmicrotest | 480 | 513 | |
-| gambatte, Game Boy | 1798 | 1873 | |
-| gambatte, Game Boy Color | 3023 | 3349 | copying between lines (HDMA) at the moment the processor sleeps or changes speed |
+| gambatte, Game Boy | 1808 | 1873 | |
+| gambatte, Game Boy Color | 3101 | 3349 | copying between lines (HDMA) at the moment the processor sleeps or changes speed; a picture that starts an odd number of dots off after a change of speed |
 | gambatte, old cartridge in a Game Boy Color | 3 | 3 | |
 | same-suite | 55 | 78 | channel 4 read out while it runs (chips differ here too) |
-| AGE | 27 | 41 | what the memory of the screen answers at the edges of a line |
+| AGE | 35 | 41 | interrupts and channel 2 right after a change of speed; LCDC changed in the middle of a line |
 | mbc3-tester, rtc3test | 4 | 4 | |
 | scribbltests, turtle-tests, little-things | 5 | 6 | telling LYs: buttons reach the game between two pictures |
-| bully, strikethrough | 0 | 2 | bully wants random memory at the start, ours is all zero; one row of 7 dots |
-| **All** | **5639** | **6130** | |
+| bully, strikethrough | 1 | 2 | bully wants random memory at the start, ours is all zero |
+| **All** | **5741** | **6130** | |
+
+Where SameBoy and a test that was measured on consoles say different things, ours
+follows the test.
+
+## Moments within a line
+
+`tests/gb/moments.omg` writes 121 small programs that read or write one register, the
+sprite table, the video memory or the palettes at every moment of a line, start a DMA
+there, change the speed, or change what is drawn. Their results, in numbers or as
+pictures, stand in `tests/gb/moments.txt`. 117 are the same as in SameBoy. The other
+four are remarks there: STAT in line 153 at double speed, tall sprites on the Color,
+and a window that is switched off before its first tile, where we go by tests from
+consoles. `tests/run.sh gb` runs them whole, in small steps, and with a saved state in
+the middle, and expects the same each time.
 
 ## Test ROMs: Game Boy Advance
 
@@ -109,12 +123,35 @@ least 99 of 100 dots, give or take a few steps of brightness.
 | Game Boy and Game Boy Color | 932 | 940 | SameBoy |
 | Game Boy Advance | 179 | 209 | mGBA |
 
-The 30 GBA games that differ were looked at. Two (`gbamicrojam23` and
-`varooom3d`) write how sprites are turned after every line, which shows one line
-later here than in mGBA, as in the console's picture of the test "OAM Update
-Delay" above. In the others the game was at another moment or had drawn other
-random numbers, and we saw nothing drawn wrongly. That is what looking can tell,
-not a proof.
+Then with random buttons, a new choice every 8 pictures at the same clock, and every dot
+counted that is more than three steps of 31 off (Game Boy) or more than one (Advance):
+
+| | The same | Of | Beside |
+| - | -------: | -: | ------ |
+| Game Boy and Color: 780 pictures with two rows of buttons, 26 compared | 931 | 940 | SameBoy |
+| Advance: 1,800 pictures, 30 compared | 119 | 209 | mGBA |
+| Advance: 1,200 pictures, other buttons, 20 compared | 135 | 209 | mGBA |
+
+The nine Game Boy games that differ: three (`dunked-pooper`, `pie-crust-v1-0`, `stalker`)
+change the speed, which takes some dots longer here, as gambatte's tests say, and then draw
+other random numbers or change a line at another moment; three (`beberg`, `brainfox`,
+`brylknol`) show what is in memory at the start, or are damaged files; in `a-p-a` SameBoy
+copies a second block in one line when an interrupt comes, which we take for a mistake;
+in `madpews-battlegrounds` it shows white after STOP where ours keeps the picture; and
+in `roboto-demo` 8 dots differ where a DMA begins.
+
+The GBA games part more often, because the clocks of the two emulators do: one picture
+more or less while a game loads gives it other random numbers. In 25 of the 90 that
+differed at least 98 of 100 pictures were found again in mGBA, up to 12 pictures
+earlier or later. We looked at the place where they part in 59 of the 90 and in the eight
+that differed only in the second run, and saw nothing drawn wrongly. Four were traced to their cause:
+`toadally-awesome` stores words to the save memory, of which a console keeps one byte and
+mGBA four; `auntflora` asks for a register that only mGBA has; in
+`glitchcauldron_ambushed` mGBA draws a mosaic beyond the edge of a sprite; and
+`thedarknessuser_spelunky-gba` takes a button from its 60th picture on, which came one
+picture earlier here. `gbamicrojam23` and `varooom3d` write how sprites are
+turned after every line, which shows one line later here than in mGBA, as in the console's
+picture of the test "OAM Update Delay" above. That is what looking can tell, not a proof.
 
 Long plays: 111 Game Boy games ran for 70,000 pictures (20 minutes) and 35 GBA
 games for 18,000 (5 minutes) without stopping, which is past the moment when a
@@ -256,8 +293,11 @@ Random tiles, sprites, windows and scrolling, compared with SameBoy, every dot:
 | - | -------: | -: |
 | Still pictures, Game Boy Color | 1000 | 1000 |
 | Still pictures, Game Boy | 1000 | 1000 |
-| Three registers changed after each line, Game Boy Color | 957 | 1000 |
+| Three registers changed after each line, Game Boy Color | 962 | 1000 |
 | Three registers changed after each line, Game Boy | 994 | 1000 |
+| Registers written at any moment of a line, Game Boy | 400 | 400 |
+| Registers written at any moment of a line, Game Boy Color | 400 | 400 |
+| Registers written at any moment of a line, Color at double speed | 397 | 400 |
 
 WX 0 was left out of the still pictures; there a few dots of the window's
 first line differ on the Color. What differs in the others is mostly some dots
@@ -406,4 +446,3 @@ No commercial game was tried with the cable, because we have no such game.
 - The sounds of the Super Game Boy, its programs for the Super Nintendo, and the
   way in which one frame fades into the next.
 - Infrared.
-- The first Game Boy's fault with the sprite table (OAM bug).
