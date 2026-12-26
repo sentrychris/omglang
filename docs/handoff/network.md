@@ -1,0 +1,111 @@
+# Handing over: the network of OMG OS
+
+State of 26 December 2026. What the network can do is described in
+[`tools/os/README.md`](../../tools/os/README.md#network), and how to work on each program in
+[`docs/agents/big-programs.md`](../agents/big-programs.md). This page has what is written nowhere
+else: what is left, which rules hold, what went wrong before, and how things were tested.
+
+## Where everything is
+
+| Part | Where |
+| --- | --- |
+| IPv4, IPv6, TCP (CUBIC, BBR 3, time stamps), UDP, sockets as on Linux, raw and packet sockets, firewall, groups of machines, cards that programs make (`/dev/net/tun`), netlink | the kernel, `tools/os/kernel` |
+| The clock, and the page that programs read it from (vDSO) | `timing.omg`, `walltime.omg`, `adjtime.omg`, `pmtimer.omg`, `vdso.omg` there |
+| Wi-Fi (item K50, [decision 37](../adr/0037-wifi-as-a-program.md)) | [`tools/wifi/`](../../tools/wifi/README.md) |
+| `ip`, `ss`, `net`, `nc`, `curl`, `wget`, `ping`, `traceroute`, `host` | [`tools/unix/`](../../tools/unix/README.md) |
+| Names, and computers on the same network | [`tools/names/`](../../tools/names/README.md) |
+| The time from the network | [`tools/timed/`](../../tools/timed/README.md) |
+| SSH, both sides | [`tools/ssh/`](../../tools/ssh/README.md) |
+| Printing (item G33), network folders (item G35, decision 31) | `tools/print/`, `tools/folders/`, if they are here. Else the branches `claude/net-printing-…` and `claude/net-network-folders-…` |
+
+Branches that are not for main: `claude/net-workbench-17982891247877` has the scripts for comparing
+with Linux, for slow lines and for Wi-Fi with a real hostapd, with a README.
+`claude/net-network-help-17982891247877` has help pages for all these commands; they belong on top of
+the help (`tools/help`).
+
+## What nobody has tried
+
+Everything was tried in QEMU without KVM, or on Linux. **Never on real hardware**: no network
+card, no USB adapter, no Wi-Fi radio, no printer, no phone, no real IPv6 network, no Windows, Mac or
+NAS on the other side. Drivers for cards that QEMU does not have (I210 to I350, I217 to I219,
+8168, 8169) were written from data sheets and OpenBSD's drivers and have never run.
+The cryptography of SSH, SMB, Wi-Fi and TLS is ours and no outsider has reviewed it.
+Translations were not read by native speakers.
+
+## Wi-Fi: what the next person needs
+
+- The only chip is the MT7601U (cheap USB sticks, 2.4 GHz). The driver follows OpenBSD's `mtw(4)`,
+  whose ISC licence and notice must stay. Nothing was copied from Linux's GPL driver.
+- The chip needs a file of its maker, `mt7601u.bin` (45,412 bytes, in linux-firmware under
+  `mediatek/`). Its licence allows passing it on unchanged. It is not in this repository: whether OMG OS
+  brings it along is for the owner to decide. Until then people hand it in, in the settings or
+  with `omg-wifi firmware FILE`. The real file was only tried with the imitated chip.
+- To try it for real: a stick with that chip (USB numbers in `lib/mt7601.omg`), the file, and
+  `service log wifi`. Most likely to be wrong are values that the imitation does not check: transmit
+  power, calibration, how strong a signal is.
+- It works against the real hostapd (imitated air) with WPA2, WPA3 and without a password. Still
+  slow: rates of 802.11b and g only (54 Mbit/s). Next: 802.11n with block acknowledgement, then
+  other chips (RTL8188EU, AR9271, MT7612U), lower rights for the service, OWE.
+- "The password is wrong" is only said when the access point has acknowledged our proof twice and
+  did not go on. A first failure does not count, or the computer ends in a weaker network and
+  stays there.
+
+## Rules
+
+- Linux 6.8 is the reference for every call, also for error numbers and their order. The
+  `.expected` files in `tests/os-net` are what a real Linux printed. A new call gets the same.
+- The object of another program (socket, card) is only looked at with interrupts off. Network code
+  runs under `net_lock`, which sleeps. Fields of a connection that nobody inherits lie behind
+  `SK_SAID_END`; look for a free offset before you add one.
+- A clock never goes back, on no core, nor between the page and the call. Whoever changes how a
+  clock goes calls `vdso_close()` first. `pit_ticks` can rise by 100 at once: compare with `>=`.
+  `net_life()` also counts the time that the computer sleeps, for leases and routers.
+- What reads messages from strangers has no rights (`names`), or is an ordinary program. The logic
+  of names, clock and Wi-Fi touches no clock and no socket, but asks `world`; the tests have a
+  made-up one, where an hour takes a second. New ideas go there first.
+- Certificates are always checked: there is no `-k`. Passwords are never in arguments or logs.
+- What a program does not do, it refuses with a message, as `sshd` does with unknown words.
+
+## Traps
+
+- `tests/run.sh os-net` hears the computer it runs on: compare rules of the firewall, not its counts.
+  QEMU's `hostfwd` takes one call at a time; test many from inside.
+- A machine on a busy computer loses ticks and stands still for a second. Wait 10 s for what must
+  come, never count for a fixed time, and wait for the guest, not for this computer's clock.
+- Writing `RCTL` of QEMU's e1000 makes it deaf for a second. QEMU 8.2 and 10.2 have other
+  addresses for `usb-net`. `usb-redir` needs `nodelay=on`.
+- What TCP holds back for more data must never hold back something that is sent again.
+- `uvdso all`, `uvdso set` and `date -s` set the clock: only in a virtual machine.
+- An outline of a window (`--outline`, `said` files) does not show what is drawn. Look at a picture
+  once when something on the screen is new.
+- The container that this was made in has TCP BBR itself. Compare with Linux in QEMU, not with it.
+
+## Known faults
+
+- In about 1 of 20 runs of `ustorm` (random system calls, part `storm` of `os-boot`) on a busy
+  computer, opening `/proc/sys/vm/drop_caches` afterwards says "not there", and
+  `overcommit_memory` too, while `/proc/meminfo` opens. The caches stay, and the check "all of
+  their memory comes back" can fail by about 20 KiB. It is no leak. The cause is not known;
+  look at `link_follow` and `dev_find` first.
+- `sftp-server` cannot shorten a file to another length than 0 and cannot set the time of reading:
+  the language has no calls for that yet (item L39).
+- With two processors the kernel's one lock limits servers: nginx with new connections does 480
+  in a second where Linux does 805. With one processor OMG OS is not slower.
+
+## Not there
+
+DHCPv6, redirects, routing from one card to another (so no VPN server, no router), nftables and
+iptables, groups only for certain senders, ECN, `PACKET_TX_RING`, `PACKET_FANOUT`, `SO_TIMESTAMPING`,
+`MSG_ZEROCOPY`, eBPF, checksums and segments by the card, 2.5 Gbit/s cards; SOCKS and HTTP/2 in `curl`,
+`wget -r`; `ssh-agent`, RSA and ECDSA keys of one's own, `Match`, `ControlMaster`; DNS over TLS, DNSSEC,
+announcing services of this computer; NTS; an SMB server; printers with passwords, or whose
+certificate they made themselves.
+
+## What I would do next
+
+1. Try a real computer: a wired card first, then a stick with an MT7601U.
+2. Pages in the settings for date and time, firewall, name of the computer and SSH.
+3. 802.11n in the driver; then a second chip.
+4. The time servers of pool.ntp.org want an application from whoever gives out a system
+   (ntppool.org/vendors). `timed` asks `time.cloudflare.com` until somebody has done that.
+5. The runtime of OMG could read the clock from the page too (now it makes the call).
