@@ -1,0 +1,155 @@
+;;;omg
+
+# tools/wifi/lib/tkip.omg
+#
+# The cipher of the first WPA (IEEE 802.11, 12.5.2), only to open frames for everybody. A network
+# that is set to "WPA/WPA2" sends those with it, so that its oldest members understand them,
+# and ARP is one of them: without this nobody would find anybody there. RC4 and the proof
+# "Michael" are broken: in such a network others can send us such frames in the name of the
+# access point. Nothing of ours is ever sent with it.
+
+import "std/bytes" as bytes
+import "../../lib/aes.omg" as aes
+
+alloc M := 0xFFFFFFFF
+
+class Key {
+    # 32 bytes: 16 for the cipher, 8 for the proof of what the access point says, 8 for ours.
+    proc init(b, which) {
+        self.bytes := b
+        self.which := which
+        self.seen := list_repeat(0, 17)
+        self.first := none
+        self.first_for := -1
+        self.first_from := none
+        if length(BOX) == 0 { _table() }
+    }
+}
+
+# The S-box of AES for 16 bits at once: S(x) in one half and twice and three times it in the other.
+alloc BOX := []
+alloc CRC := []
+
+proc _table() {
+    alloc w := aes.key(bytes_repeat(0, 16), 0, 16)
+    for x in 0..256 {
+        alloc s := aes.BOX[x]
+        alloc two := (s << 1) ^ (s > 127 ? 0x11B : 0)
+        append(BOX, (two << 8) | (two ^ s))
+        alloc c := x
+        for i in 0..8 { c := c & 1 != 0 ? (c >> 1) ^ 0xEDB88320 : c >> 1 }
+        append(CRC, c)
+    }
+    return none
+}
+proc _s(v) {
+    alloc h := BOX[v >> 8]
+    return BOX[v & 255] ^ ((h >> 8) | ((h & 255) << 8))
+}
+proc _right(v, n) { return ((v >> n) | (v << (16 - n))) & 0xFFFF }
+
+# The key of RC4 for one frame, in two steps: the first is the same for 65,536 of them.
+proc _mix(key, from, number) {
+    alloc k := key.bytes
+    alloc high := number >> 16
+    if key.first_for != high or key.first_from != from {
+        alloc p := [high & 0xFFFF, high >> 16, bytes.read_u16_le(from, 0), bytes.read_u16_le(from, 2), bytes.read_u16_le(from, 4)]
+        for i in 0..8 {
+            alloc j := 2 * (i & 1)
+            p[0] := (p[0] + _s(p[4] ^ bytes.read_u16_le(k, j))) & 0xFFFF
+            p[1] := (p[1] + _s(p[0] ^ bytes.read_u16_le(k, 4 + j))) & 0xFFFF
+            p[2] := (p[2] + _s(p[1] ^ bytes.read_u16_le(k, 8 + j))) & 0xFFFF
+            p[3] := (p[3] + _s(p[2] ^ bytes.read_u16_le(k, 12 + j))) & 0xFFFF
+            p[4] := (p[4] + _s(p[3] ^ bytes.read_u16_le(k, j)) + i) & 0xFFFF
+        }
+        key.first := p
+        key.first_for := high
+        key.first_from := from
+    }
+    alloc low := number & 0xFFFF
+    alloc q := key.first[:] + [(key.first[4] + low) & 0xFFFF]
+    alloc t := [bytes.read_u16_le(k, 2 * i) for i in 0..8]
+    for i in 0..6 { q[i] := (q[i] + _s(q[(i + 5) % 6] ^ t[i])) & 0xFFFF }
+    q[0] := (q[0] + _right(q[5] ^ t[6], 1)) & 0xFFFF
+    q[1] := (q[1] + _right(q[0] ^ t[7], 1)) & 0xFFFF
+    for i in 2..6 { q[i] := (q[i] + _right(q[i - 1], 1)) & 0xFFFF }
+    alloc out := bytes_repeat(0, 16)
+    out[0] := low >> 8
+    out[1] := (low >> 8 | 0x20) & 0x7F
+    out[2] := low & 255
+    out[3] := (q[5] ^ t[0]) >> 1 & 255
+    for i in 0..6 {
+        out[4 + 2 * i] := q[i] & 255
+        out[5 + 2 * i] := q[i] >> 8
+    }
+    return out
+}
+
+proc rc4(key, b, from) {
+    alloc s := [i for i in 0..256]
+    alloc j := 0
+    for i in 0..256 {
+        j := (j + s[i] + key[i & 15]) & 255
+        alloc x := s[i]
+        s[i] := s[j]
+        s[j] := x
+    }
+    alloc n := length(b) - from
+    alloc out := bytes_repeat(0, n)
+    j := 0
+    for i in 0..n {
+        alloc a := (i + 1) & 255
+        alloc x := s[a]
+        j := (j + x) & 255
+        alloc y := s[j]
+        s[a] := y
+        s[j] := x
+        out[i] := b[from + i] ^ s[(x + y) & 255]
+    }
+    return out
+}
+
+proc _left(v, n) { return ((v << n) | (v >> (32 - n))) & M }
+
+# The proof over both addresses, the kind of traffic, and the data.
+proc michael(key, to, from, sort, b) {
+    alloc all := to + from + to_bytes([sort, 0, 0, 0]) + b + to_bytes([0x5A, 0, 0, 0, 0])
+    loop length(all) % 4 != 0 { append(all, 0) }
+    alloc l := bytes.read_u32_le(key, 0)
+    alloc r := bytes.read_u32_le(key, 4)
+    for i in 0..length(all) // 4 {
+        l := l ^ bytes.read_u32_le(all, 4 * i)
+        r := r ^ _left(l, 17)
+        l := (l + r) & M
+        r := r ^ (((l & 0xFF00FF00) >> 8) | ((l & 0x00FF00FF) << 8))
+        l := (l + r) & M
+        r := r ^ _left(l, 3)
+        l := (l + r) & M
+        r := r ^ _left(l, 30)
+        l := (l + r) & M
+    }
+    return bytes.u32_le(l) + bytes.u32_le(r)
+}
+
+proc crc32(b) {
+    alloc c := M
+    for v in b { c := (c >> 8) ^ CRC[(c ^ v) & 255] }
+    return c ^ M
+}
+
+# The frame without its lock, or none. The number of the frame is around another way than in CCMP.
+proc open(key, f, sort) {
+    alloc head := 24 + (f[0] & 0x80 != 0 ? 2 : 0)
+    if length(f) < head + 8 + 12 or length(key.bytes) != 32 or f[1] & 3 != 2 { return none }
+    alloc number := f[head + 2] | (f[head] << 8) | (f[head + 4] << 16) | (f[head + 5] << 24) | (f[head + 6] << 32) | (f[head + 7] << 40)
+    if number <= key.seen[sort] { return none }
+    alloc clear := rc4(_mix(key, f[10:16], number), f, head + 8)
+    alloc n := length(clear) - 4
+    if crc32(clear[:n]) != bytes.read_u32_le(clear, n) { return none }
+    alloc about := f[0] & 0x80 != 0 ? f[24] & 15 : 0
+    if michael(key.bytes[16:24], f[4:10], f[16:22], about, clear[:n - 8]) != clear[n - 8:n] { return none }
+    key.seen[sort] := number
+    alloc out := f[:head] + clear[:n - 8]
+    out[1] := out[1] & ~0x40
+    return out
+}

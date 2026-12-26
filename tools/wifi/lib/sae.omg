@@ -1,0 +1,231 @@
+;;;omg
+
+# tools/wifi/lib/sae.omg
+#
+# How somebody joins with a password in WPA3: SAE (IEEE 802.11, 12.4), on the curve P-256. Both
+# sides make a point of the curve out of the password, hide it with a random number, exchange
+# what comes out, and have a key in the end if it was the same password. Whoever listens, or
+# answers in place of the access point, can try one password for each time somebody joins, and
+# not a million a second at home as with WPA2.
+#
+#     alloc s := sae.Sae(password, name, us, ap, true)
+#     s.commit(token)          # bytes for the first frame. `token`: what the other side wants to
+#                              # have sent back when it is very busy, or none
+#     s.heard(body)            # the other side's: none, or why it will not do
+#     s.confirm()              # bytes for the second frame
+#     s.confirmed(body)        # whether it has the same password. Then s.pmk is the key
+#
+# There are two ways to the point. The old one ("hunting and pecking") tries numbers until one
+# belongs to the curve. How often it has to do that depends on the password, and the time that
+# takes has given passwords away (CVE-2019-9494), so we always try 40 of them. The new one ("hash
+# to element") computes it. We take the new one wherever the access point knows it.
+#
+# The arithmetic does not take the same time for all numbers (../../browser/pk.omg). What is
+# computed with the password itself is done for as many numbers as said above, or once when the
+# network is joined; everything else has a new random number in it each time.
+
+import "../../browser/pk.omg" as pk
+import "../../browser/sha.omg" as sha
+import "std/bytes" as bytes
+import "std/crypto" as crypto
+
+alloc GROUP := 19
+alloc TRIES := 40
+alloc ZERO := bytes_repeat(0, 32)
+
+# As many bytes as asked for out of a key: SHA-256 again and again, with a counter.
+proc kdf(key, label, context, size) {
+    alloc out := to_bytes([])
+    alloc i := 1
+    loop length(out) < size {
+        out := out + sha.hmac("sha256", key, bytes.u16_le(i) + string_bytes(label) + context + bytes.u16_le(size * 8))
+        i += 1
+    }
+    return out[:size]
+}
+
+# The larger of two addresses first.
+proc _both(a, b) {
+    for i in 0..length(a) { if a[i] != b[i] { return a[i] > b[i] ? a + b : b + a } }
+    return a + b
+}
+
+# x^3 - 3x + b, all in Montgomery's form.
+proc _curve(c, x) {
+    alloc f := c.f
+    alloc three := pk.madd(f, pk.madd(f, x, x), x)
+    return pk.madd(f, pk.msub(f, pk.mmul(f, pk.mmul(f, x, x), x), three), c.b)
+}
+
+# The square root, or false when there is none. p + 1 is a multiple of 4 on this curve.
+proc _root(c, v) {
+    alloc f := c.f
+    alloc e := pk.limbs_of(pk.hex_bytes("3fffffffc0000000400000000000000000000000400000000000000000000000"), c.k, true)
+    alloc y := pk.mexp(f, v, e)
+    return pk.same(pk.mmul(f, y, y), v) ? y : false
+}
+
+proc _odd(c, y) { return pk.from_m(c.f, y)[0] & 1 }
+
+# The point with this x whose y is odd or not, as asked for.
+proc _point(c, x, y, odd) {
+    if _odd(c, y) != odd { y := pk.msub(c.f, list_repeat(0, c.k), y) }
+    return [x, y, c.f.one]
+}
+
+# --- the old way --------------------------------------------------------------------
+
+proc hunt(c, password, us, them) {
+    alloc found := false
+    alloc f := c.f
+    for i in 1..=TRIES {
+        alloc seed := sha.hmac("sha256", _both(us, them), password + to_bytes([i]))
+        alloc value := pk.limbs_of(kdf(seed, "SAE Hunting and Pecking", pk.bytes_of(f.n, 32, true), 32), c.k, true)
+        if pk.geq(value, f.n) { continue }
+        alloc x := pk.to_m(f, value)
+        alloc y := _root(c, _curve(c, x))
+        if y != false and found == false { found := _point(c, x, y, seed[31] & 1) }
+    }
+    return found
+}
+
+# --- the new way --------------------------------------------------------------------
+
+# 48 bytes, which is more than the number has, so that all remainders are equally likely.
+proc _rest(c, b) {
+    alloc f := c.f
+    alloc shift := list_repeat(0, c.k)
+    shift[192 // 28] := 1 << (192 % 28)
+    alloc high := pk.to_m(f, pk.limbs_of(b[:24], c.k, true))
+    return pk.madd(f, pk.mmul(f, high, pk.to_m(f, shift)), pk.to_m(f, pk.limbs_of(b[24:], c.k, true)))
+}
+
+proc _small(c, n) {
+    alloc x := list_repeat(0, c.k)
+    x[0] := n
+    return pk.to_m(c.f, x)
+}
+
+# A number to a point (RFC 9380, 6.6.2, with z = -10 and a = -3).
+proc to_curve(c, u) {
+    alloc f := c.f
+    alloc none_at_all := list_repeat(0, c.k)
+    alloc z := pk.msub(f, none_at_all, _small(c, 10))
+    alloc a := pk.msub(f, none_at_all, _small(c, 3))
+    alloc zu2 := pk.mmul(f, z, pk.mmul(f, u, u))
+    alloc m := pk.madd(f, pk.mmul(f, zu2, zu2), zu2)
+    alloc x1 := none
+    if pk.is_zero(m) {
+        x1 := pk.mmul(f, c.b, pk.minv(f, pk.mmul(f, z, a)))
+    } else {
+        alloc t := pk.minv(f, m)
+        x1 := pk.mmul(f, pk.mmul(f, pk.msub(f, none_at_all, c.b), pk.minv(f, a)), pk.madd(f, f.one, t))
+    }
+    alloc x2 := pk.mmul(f, zu2, x1)
+    alloc y1 := _root(c, _curve(c, x1))
+    alloc y2 := _root(c, _curve(c, x2))
+    return _point(c, y1 != false ? x1 : x2, y1 != false ? y1 : y2, _odd(c, u))
+}
+
+# Out of the password and the name of the network: always the same.
+proc base(c, password, name) {
+    alloc seed := sha.hkdf_extract("sha256", name, password)
+    alloc one := to_curve(c, _rest(c, sha.hkdf_expand("sha256", seed, string_bytes("SAE Hash to Element u1 P1"), 48)))
+    alloc two := to_curve(c, _rest(c, sha.hkdf_expand("sha256", seed, string_bytes("SAE Hash to Element u2 P2"), 48)))
+    return pk.pt_add(c, one, two)
+}
+
+# And with the addresses of both sides in it.
+proc direct(c, base, us, them) {
+    alloc n := c.fn.n
+    alloc v := pk.limbs_of(sha.hmac("sha256", ZERO, _both(us, them)), c.k, true)
+    alloc less := n[:]
+    less[0] := less[0] - 1                      # n is odd
+    if pk.geq(v, less) { v := pk.msub(c.fn, v, less) }
+    v[0] := v[0] + 1
+    for i in 0..c.k - 1 {
+        if v[i] > pk.M {
+            v[i] := 0
+            v[i + 1] := v[i + 1] + 1
+        }
+    }
+    return pk.pt_mul(c, v, base, false, false)
+}
+
+# --- both sides ---------------------------------------------------------------------
+
+class Sae {
+    # `password` and `name` are bytes. `direct_way`: the new one.
+    proc init(password, name, us, them, direct_way) {
+        alloc c := pk.curve("p256")
+        self.c := c
+        self.direct := direct_way
+        self.pmk := none
+        self.pmkid := none
+        self.theirs := none
+        self.confirms := 0
+        self.point := direct_way ? direct(c, base(c, password, name), us, them) : hunt(c, password, us, them)
+        # Two random numbers: their sum goes out, and one of them times the point, negated.
+        loop true {
+            self.secret := pk.ec_keypair("p256")[0]
+            alloc mask := pk.ec_keypair("p256")[0]
+            alloc sum := pk.madd(c.fn, self.secret, mask)
+            if pk.bit_length(sum) < 2 { continue }
+            self.scalar := pk.bytes_of(sum, 32, true)
+            alloc e := pk.pt_affine(c, pk.pt_mul(c, mask, self.point, false, false))
+            self.element := pk.bytes_of(e[0], 32, true) + pk.bytes_of(pk.msub(c.f, list_repeat(0, c.k), e[1]), 32, true)
+            self.sum := sum
+            break
+        }
+    }
+
+    proc commit(token) {
+        alloc said := self.scalar + self.element
+        if token == none { return bytes.u16_le(GROUP) + said }
+        if not self.direct { return bytes.u16_le(GROUP) + token + said }
+        return bytes.u16_le(GROUP) + said + to_bytes([255, length(token) + 1, 93]) + token
+    }
+
+    # The token in the answer of an access point that wants one (status 76).
+    proc token(body) {
+        if length(body) < 3 or bytes.read_u16_le(body, 0) != GROUP { return none }
+        if not self.direct { return body[2:] }
+        return length(body) >= 6 and body[2] == 255 and body[4] == 93 and body[3] >= 1 and length(body) >= 4 + body[3] ? body[5:4 + body[3]] : none
+    }
+
+    proc heard(body) {
+        alloc c := self.c
+        if length(body) < 2 + 96 or bytes.read_u16_le(body, 0) != GROUP { return "the access point wants another group" }
+        alloc scalar := body[2:34]
+        alloc element := body[34:98]
+        if scalar == self.scalar or element == self.element { return "somebody sends back what we have said" }
+        alloc n := pk.limbs_of(scalar, c.k, true)
+        if pk.geq(n, c.fn.n) or pk.bit_length(n) < 2 { return "the access point's number is not a possible one" }
+        alloc e := pk.pt_from(c, element[:32], element[32:])
+        if e == false { return "the access point's point is not on the curve" }
+        # secret * (their number * the point + theirs)
+        alloc both := pk.pt_add(c, pk.pt_mul(c, n, self.point, false, false), e)
+        alloc k := pk.pt_affine(c, pk.pt_mul(c, self.secret, both, false, false))
+        if k == false { return "there is no key" }
+        alloc seed := sha.hmac("sha256", ZERO, pk.bytes_of(k[0], 32, true))
+        alloc about := pk.bytes_of(pk.madd(c.fn, self.sum, n), 32, true)
+        alloc keys := kdf(seed, "SAE KCK and PMK", about, 64)
+        self.kck := keys[:32]
+        self.pmk := keys[32:]
+        self.pmkid := about[:16]
+        self.theirs := [scalar, element]
+        return none
+    }
+
+    proc confirm() {
+        self.confirms += 1
+        alloc count := bytes.u16_le(self.confirms)
+        return count + sha.hmac("sha256", self.kck, count + self.scalar + self.element + self.theirs[0] + self.theirs[1])
+    }
+
+    proc confirmed(body) {
+        if length(body) < 34 or self.theirs == none { return false }
+        alloc right := sha.hmac("sha256", self.kck, body[:2] + self.theirs[0] + self.theirs[1] + self.scalar + self.element)
+        return crypto.constant_time_eq(right, body[2:34])
+    }
+}

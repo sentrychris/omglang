@@ -1,0 +1,244 @@
+;;;omg
+
+# tools/wifi/lib/ccmp.omg
+#
+# How frames are locked in WPA2 and WPA3: CCMP (IEEE 802.11, 12.5.3), which is AES with a key of
+# 128 bits in counter mode, and a proof of eight bytes. And the proof alone, for management
+# frames that are for everybody (BIP, 12.5.4), which is AES-CMAC (RFC 4493).
+#
+# Behind the header of a locked frame are eight bytes with its number, which only goes up. A
+# number that comes twice with one key would give both frames away, so a key is put in once and
+# counts from 1 (Key.next). And whoever has recorded a frame can send it again, so what comes
+# with a number that is not higher than the last one does not count (Key.fresh).
+
+import "../../lib/aes.omg" as aes
+import "std/crypto" as crypto
+import "frames.omg" as frames
+
+alloc M := 0xFFFFFFFF
+
+class Key {
+    # `which` is its number among the keys of the network: 0 for the one that only the access
+    # point and we have, 1 to 3 for the one that everybody has, 4 and 5 for proofs only.
+    proc init(b, which) {
+        self.bytes := b
+        self.which := which
+        self.w := aes.key(b, 0, 16).there
+        self.sent := 0
+        # The highest number that has come, for each kind of traffic, and for management.
+        self.seen := list_repeat(0, 17)
+    }
+    proc next() {
+        self.sent += 1
+        return self.sent
+    }
+    proc fresh(sort, n) {
+        if n <= self.seen[sort] { return false }
+        self.seen[sort] := n
+        return true
+    }
+}
+
+proc _word(b, at) { return b[at] | (b[at + 1] << 8) | (b[at + 2] << 16) | (b[at + 3] << 24) }
+proc _put(b, at, v) {
+    b[at] := v & 255
+    b[at + 1] := v >> 8 & 255
+    b[at + 2] := v >> 16 & 255
+    b[at + 3] := v >> 24 & 255
+}
+
+# What the two halves begin with. The nonce is the kind of traffic, the sender, and the number.
+# The proof also covers those parts of the header that nobody on the way may change.
+proc _begin(f, head, number, n) {
+    alloc data := f[0] & 0x0C == 8
+    alloc qos := data and f[0] & 0x80 != 0
+    alloc nonce := bytes_repeat(0, 13)
+    alloc sort := qos ? f[head - 2 - (f[1] & 0x80 != 0 ? 4 : 0)] & 15 : 0
+    nonce[0] := data ? sort : 0x10
+    bytes_copy(f, 10, nonce, 1, 6)
+    for i in 0..6 { nonce[7 + i] := number >> (40 - 8 * i) & 255 }
+    alloc four := data and f[1] & 3 == 3
+    alloc about := bytes_repeat(0, 22 + (four ? 6 : 0) + (qos ? 2 : 0))
+    about[0] := data ? f[0] & 0x8F : f[0]
+    about[1] := (f[1] & (qos ? 0x47 : 0xC7)) | 0x40
+    bytes_copy(f, 4, about, 2, 18)
+    about[20] := f[22] & 15
+    if four { bytes_copy(f, 24, about, 22, 6) }
+    if qos { about[length(about) - 2] := sort }
+    alloc all := bytes_repeat(0, 16 + (length(about) + 2 + 15) // 16 * 16)
+    all[0] := 0x59
+    bytes_copy(nonce, 0, all, 1, 13)
+    all[14] := n >> 8
+    all[15] := n & 255
+    all[17] := length(about)
+    bytes_copy(about, 0, all, 18, length(about))
+    return [nonce, all]
+}
+
+# `n` bytes of `b` from `from`, locked or opened (`there`), into `out` at `to`. Returns the
+# proof of what is readable.
+proc _run(w, begin, nonce, b, from, n, out, to, there) {
+    alloc sum := [0, 0, 0, 0]
+    alloc pad := [0, 0, 0, 0]
+    alloc i := 0
+    loop i < length(begin) {
+        aes.block(w, sum[0] ^ _word(begin, i), sum[1] ^ _word(begin, i + 4), sum[2] ^ _word(begin, i + 8), sum[3] ^ _word(begin, i + 12), true, sum)
+        i += 16
+    }
+    # The counter is in the last two bytes, the highest first.
+    alloc first := 1 | (nonce[0] << 8) | (nonce[1] << 16) | (nonce[2] << 24)
+    alloc second := _word(nonce, 3)
+    alloc third := _word(nonce, 7)
+    alloc fourth := nonce[11] | (nonce[12] << 8)
+    alloc count := 1
+    i := 0
+    loop i + 16 <= n {
+        aes.block(w, first, second, third, fourth | (count >> 8 << 16) | ((count & 255) << 24), true, pad)
+        alloc at := from + i
+        alloc [p, q, r, s] := [_word(b, at), _word(b, at + 4), _word(b, at + 8), _word(b, at + 12)]
+        alloc [x, y, z, t] := [p ^ pad[0], q ^ pad[1], r ^ pad[2], s ^ pad[3]]
+        _put(out, to + i, x)
+        _put(out, to + i + 4, y)
+        _put(out, to + i + 8, z)
+        _put(out, to + i + 12, t)
+        if there { aes.block(w, sum[0] ^ p, sum[1] ^ q, sum[2] ^ r, sum[3] ^ s, true, sum) } else { aes.block(w, sum[0] ^ x, sum[1] ^ y, sum[2] ^ z, sum[3] ^ t, true, sum) }
+        i += 16
+        count += 1
+    }
+    if i < n {
+        alloc last := bytes_repeat(0, 16)
+        aes.block(w, first, second, third, fourth | (count >> 8 << 16) | ((count & 255) << 24), true, pad)
+        alloc k := 0
+        loop i + k < n {
+            alloc v := b[from + i + k]
+            alloc u := v ^ (pad[k >> 2] >> (8 * (k & 3)) & 255)
+            out[to + i + k] := u
+            last[k] := there ? v : u
+            k += 1
+        }
+        aes.block(w, sum[0] ^ _word(last, 0), sum[1] ^ _word(last, 4), sum[2] ^ _word(last, 8), sum[3] ^ _word(last, 12), true, sum)
+    }
+    aes.block(w, first, second, third, fourth, true, pad)
+    alloc proof := bytes_repeat(0, 8)
+    _put(proof, 0, sum[0] ^ pad[0])
+    _put(proof, 4, sum[1] ^ pad[1])
+    return proof
+}
+
+# A frame as it goes through the air.
+proc lock(key, f) {
+    alloc head := frames.header(f)
+    alloc n := length(f) - head
+    alloc number := key.next()
+    alloc out := bytes_repeat(0, length(f) + 16)
+    bytes_copy(f, 0, out, 0, head)
+    out[1] := out[1] | frames.PROTECTED
+    out[head] := number & 255
+    out[head + 1] := number >> 8 & 255
+    out[head + 3] := 0x20 | (key.which << 6)
+    for i in 0..4 { out[head + 4 + i] := number >> (16 + 8 * i) & 255 }
+    alloc [nonce, begin] := _begin(f, head, number, n)
+    alloc proof := _run(key.w, begin, nonce, f, head, n, out, head + 8, true)
+    bytes_copy(proof, 0, out, head + 8 + n, 8)
+    return out
+}
+
+# Which key a locked frame wants, or -1 when it does not look like one.
+proc wants(f, head) { return length(f) < head + 16 or f[head + 3] & 0x20 == 0 ? -1 : f[head + 3] >> 6 }
+
+# What it was, or none when it is not from who it says, or an old one. `sort` is where its
+# number is counted.
+proc open(key, f, sort) {
+    alloc head := frames.header(f)
+    if head == 0 or length(f) < head + 16 { return none }
+    alloc n := length(f) - head - 16
+    alloc number := f[head] | (f[head + 1] << 8) | (f[head + 4] << 16) | (f[head + 5] << 24) | (f[head + 6] << 32) | (f[head + 7] << 40)
+    if number <= key.seen[sort] { return none }
+    alloc out := bytes_repeat(0, length(f) - 16)
+    bytes_copy(f, 0, out, 0, head)
+    out[1] := out[1] & ~frames.PROTECTED
+    alloc [nonce, begin] := _begin(f, head, number, n)
+    alloc proof := _run(key.w, begin, nonce, f, head + 8, n, out, head, false)
+    if not crypto.constant_time_eq(proof, f[length(f) - 8:]) { return none }
+    key.fresh(sort, number)
+    return out
+}
+
+# --- proofs only --------------------------------------------------------------------
+
+# AES-CMAC: 16 bytes that only somebody with the key can make for `b`.
+proc cmac(w, b) {
+    alloc sum := [0, 0, 0, 0]
+    aes.block(w, 0, 0, 0, 0, true, sum)
+    alloc half := bytes_repeat(0, 16)
+    for i in 0..4 { _put(half, 4 * i, sum[i]) }
+    half := _twice(half)
+    alloc n := length(b)
+    alloc blocks := n == 0 ? 1 : (n + 15) // 16
+    alloc last := bytes_repeat(0, 16)
+    bytes_copy(b, 16 * (blocks - 1), last, 0, n - 16 * (blocks - 1))
+    if n != 16 * blocks {
+        last[n - 16 * (blocks - 1)] := 0x80
+        half := _twice(half)
+    }
+    for i in 0..16 { last[i] := last[i] ^ half[i] }
+    sum := [0, 0, 0, 0]
+    for i in 0..blocks {
+        alloc from := i == blocks - 1 ? last : b
+        alloc at := i == blocks - 1 ? 0 : 16 * i
+        aes.block(w, sum[0] ^ _word(from, at), sum[1] ^ _word(from, at + 4), sum[2] ^ _word(from, at + 8), sum[3] ^ _word(from, at + 12), true, sum)
+    }
+    alloc out := bytes_repeat(0, 16)
+    for i in 0..4 { _put(out, 4 * i, sum[i]) }
+    return out
+}
+
+# Times two, in the field of 128 bits.
+proc _twice(b) {
+    alloc out := bytes_repeat(0, 16)
+    for i in 0..16 { out[i] := (b[i] << 1 & 255) | (i < 15 ? b[i + 1] >> 7 : 0) }
+    if b[0] & 0x80 != 0 { out[15] := out[15] ^ 0x87 }
+    return out
+}
+
+# Whether a management frame for everybody is from the access point. Its last element has the
+# number of the key, that of the frame, and the proof.
+proc proven(key, f) {
+    alloc n := length(f)
+    if n < 24 + 18 or f[n - 18] != frames.E_MMIE or f[n - 17] != 16 { return false }
+    if f[n - 16] | (f[n - 15] << 8) != key.which { return false }
+    alloc number := 0
+    for i in 0..6 { number := number | (f[n - 14 + i] << (8 * i)) }
+    if number <= key.seen[16] { return false }
+    alloc about := to_bytes([f[0], f[1] & 0xC7]) + f[4:22] + f[24:n - 8] + bytes_repeat(0, 8)
+    if not crypto.constant_time_eq(cmac(key.w, about)[:8], f[n - 8:]) { return false }
+    return key.fresh(16, number)
+}
+
+# --- a key inside of a frame --------------------------------------------------------
+
+# Opens what was wrapped with AES (RFC 3394), or none when it was not.
+proc unwrap(b, key) {
+    alloc n := length(b) // 8 - 1
+    if n < 2 or length(b) % 8 != 0 { return none }
+    alloc w := aes.key(key, 0, length(key)).back
+    alloc a := b[:8]
+    alloc r := b[8:]
+    alloc x := [0, 0, 0, 0]
+    alloc j := 5
+    loop j >= 0 {
+        alloc i := n
+        loop i >= 1 {
+            alloc t := n * j + i
+            for k in 0..4 { a[7 - k] := a[7 - k] ^ (t >> (8 * k) & 255) }
+            aes.block(w, _word(a, 0), _word(a, 4), _word(r, 8 * i - 8), _word(r, 8 * i - 4), false, x)
+            _put(a, 0, x[0])
+            _put(a, 4, x[1])
+            _put(r, 8 * i - 8, x[2])
+            _put(r, 8 * i - 4, x[3])
+            i -= 1
+        }
+        j -= 1
+    }
+    return a == bytes_repeat(0xA6, 8) ? r : none
+}
