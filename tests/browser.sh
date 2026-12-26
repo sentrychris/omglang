@@ -398,8 +398,16 @@ $(br_page --keys "Control+f m a i n Space p a r t Escape Tab" tests/browser/page
     }
     assert_eq "what the mouse and the keys select, in a page and in its fields, and what is copied, cut and pasted" \
         "$(tr -d '\r' < tests/browser/want/js-choose.txt)" "$(br_chosen 1000x600 choose)"
+    # In two halves: a command line of Windows has room for 32,767 characters.
+    br_edges() {
+        local br_part
+        for br_part in 1,318p 319,636p; do
+            OMG_FONTS=tools/draw/fonts br_page --page-only --size 1000x600 \
+                --keys "$(sed -n "$br_part" tests/browser/pages/js/edges.txt | tr '\n\r' '  ') Home" tests/browser/pages/js/edges.html
+        done | tr '\n' ' ' | tr -s ' '
+    }
     assert_eq "the mouse selects as in Chromium in lines that go both ways" \
-        "$(tr -d '\r' < tests/browser/want/js-edges.txt)" "$(br_chosen 1000x600 edges)"
+        "$(tr '\n\r' '  ' < tests/browser/want/js-edges.txt | tr -s ' ')" "$(br_edges)"
     # here Chromium has the empty line behind the paragraph too
     assert_eq "three clicks take a paragraph, four put the caret there again" 'click 3 Select me:0 Select me:58 forward "Select me, please: don'"'"'t stop at 3,141.59 here (or there)."
 click 4 Select me:24 Select me:24 none ""' \
