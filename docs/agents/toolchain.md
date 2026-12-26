@@ -705,6 +705,13 @@ known to be one stays a bare Number in expressions and variables (`X_RAW`,
 are put together or taken apart, and a row of tests that is a `switch`, come
 from `kinds.shorter`, as for the C back end.
 
+Of `(x << 25 | x >> 7) & 0xffffffff` nobody sees more than 32 bits, so
+JavaScript's own operators do for all of it. `b.low` in `native-js.omg` has for
+the text of an expression another one with only its low bits, and
+`note_low_bits` puts that in its place when a mask of up to 32 bits comes. For
+`+`, `-` and `*` these are functions of the runtime (`omg_low_mul` and others),
+which still raise the error for what 64 bits are too few for.
+
 Unicode code-point string operations and `chr`/`ascii` match the other
 three back ends. No sockets, ptys, windows, sound, or C FFI (all 10 `ffi_*`
 builtins raise a catchable `ValueError`); no tail calls but those of a
