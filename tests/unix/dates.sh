@@ -141,7 +141,7 @@ echo $(((a - b) / 86400)) $(((b - c) / 86400))
 date -d 10:00 +%T
 date -d 'tomorrow 10:00' +%T
 t -ud @0 -Iseconds
-t -uId
+t -uId -d "$at"
 t -Iu
 [ "$(date -uI)" = "$(date -u +%F)" ] && echo "-uI is today"
 printf '1 Jan 2001\n99999999999999999999999\n@5\n2001-02-03 04:05:06.12000000000000000000\n' > list
