@@ -355,7 +355,8 @@ more headers are put into what it returns.
 - HTTP/1.1, with connections kept open and used again for the next
   request to the same host.
 - Bodies with a `Content-Length`, in chunks, or ended by the server
-  closing; gzip and deflate unpacked.
+  closing; gzip, deflate and Brotli unpacked. Servers are told of Brotli only
+  over HTTPS and on this computer, as in other browsers.
 - Redirects followed, up to twenty in a row, with the method changed
   to GET where the status says so.
 - Cookies as RFC 6265bis has them: `Domain`, `Path`, `Secure`,
@@ -1307,8 +1308,8 @@ string has at most 268,435,456 characters and an array 50,000,000 items on
 every system. A script that wants more gets a `RangeError`.
 
 Functions may call each other 6,000 deep. Where a method of the engine stands
-between them (`forEach`, `sort`, a getter, `toJSON`), 230 are the most, or
-115 where the method itself has to clean up after an error. Then comes a
+between them (`forEach`, `sort`, a getter, `toJSON`), 1,500 are the most, or
+750 where the method itself has to clean up after an error. Then comes a
 `RangeError` that scripts can catch. An element of the page is at most 512
 deep, as in Chromium: what would be deeper stands beside it.
 

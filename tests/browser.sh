@@ -289,7 +289,7 @@ if [ "$(br fonts)" = "found" ]; then
     "$BR_W/browser" tests/browser/pages/paint.html --page-only --size 240x190 \
         --screenshot "$BR_W/paint.png" >/dev/null 2>&1
     assert_eq "a page is painted to the same pixels everywhere" \
-        "a8deb256d3be628ce1b1d4473cca708c114c9fa520fc292f4194c7f745ea4680" "$(br sum "$BR_W/paint.png")"
+        "f4dcee0048aff3c589773311c09cfbffceec38729ee8d2885b3538e0b962c778" "$(br sum "$BR_W/paint.png")"
 
     # drawings and photos in every way that pages show them, round corners,
     # menus, things that are cut off or see-through
@@ -386,6 +386,8 @@ assert_eq "a body sent in chunks is put together" "200 text/plain $BR_AT/chunked
 in three parts" "$(br fetch $BR_AT/chunked)"
 assert_eq "a gzipped body is unpacked" "200 text/plain $BR_AT/gzip
 squeezed, then sent" "$(br fetch $BR_AT/gzip)"
+assert_eq "... and one in Brotli" "200 text/plain $BR_AT/brotli
+squeezed, then sent" "$(br fetch $BR_AT/brotli)"
 assert_eq "a redirect is followed, and the address is the new one" "200 text/plain $BR_AT/landed?from=redirect
 GET /landed?from=redirect [] " "$(br fetch $BR_AT/redirect)"
 assert_eq "a redirect that never ends is given up" \
@@ -556,6 +558,14 @@ if [ "$(br fonts)" = "found" ]; then
     assert_eq "... and in 957 pieces of HTML made up at random" \
         "$(tr -d '\r' < tests/browser/want/js-breaks-wild.txt)" \
         "$(OMG_FONTS=tools/draw/fonts br_page --wait 20000 tests/browser/pages/js/breaks-wild.html)"
+    printf '%s' "<picture><source type=image/avif srcset=$BR_AT/nothing><source type=image/webp srcset=$BR_AT/new.webp><img src=$BR_AT/nothing></picture>" \
+        '<script>onload = () => { var i = document.images[0]; console.log(i.currentSrc.split("/").pop(), i.naturalWidth, i.naturalHeight) }</script>' > "$BR_W/webp.html"
+    assert_eq "a WebP picture is chosen where there is one, and a server that is asked for one knows that it may send it" "new.webp 25 85" "$(br_page "$BR_W/webp.html")"
+    assert_eq "a server hears what the browser would like to have, but not of Brotli where others can look into it" \
+        "text/html,application/xhtml+xml,image/webp,*/*;q=0.8 | gzip, deflate, br
+text/html,application/xhtml+xml,image/webp,*/*;q=0.8 | gzip, deflate" \
+        "$("$BR_W/browser" --dump $BR_AT/wishes 2>&1 | sed -n 's/.*\(text.html,.*[a-z]\)<.*/\1/p'
+        "$BR_W/browser" --dump --proxy 127.0.0.1:$BR_PORT http://other.test/wishes 2>&1 | sed -n 's/.*\(text.html,.*[a-z]\)<.*/\1/p')"
     # to ask for a transform that is not there costs no layout of the page
     printf '%s' '<p>a<p>b<p>c<p>d<p>e<script>for (var p of document.querySelectorAll("p")) { p.style.color = "red"; console.log(getComputedStyle(p).transform) }</script>' > "$BR_W/asked.html"
     assert_eq "questions about styles do not lay the page out again and again" "5 answers, 2 layouts" \
