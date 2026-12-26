@@ -747,7 +747,7 @@ section "OMG-OS: older USB controllers"
     echo 'alloc XH_RING := 64'
     grep -h '^alloc \(USB_\(FULL\|LOW\|HIGH\) \|XR_\|TRB_\|CC_\|HC_\|PORT_\|XH_SLOT_MOST\|CHAN_USB \)' \
         tools/os/kernel/usb.omg tools/os/kernel/xhci.omg tools/os/kernel/usb_files.omg
-    sed -n '/^proc \(ring_[a-z]*\|trb_put\)(/,/^}/p' tools/os/kernel/xhci.omg
+    sed -nE '/^proc (ring_[a-z]*|trb_put)\(/,/^}/p' tools/os/kernel/xhci.omg
     sed -n '/^proc uf_take_back(/,/^}/p' tools/os/kernel/usb_files.omg
     sed 's/__peek32(/get32(/g; s/__poke32(/set32(/g; s/__inw(/get16(/g; s/__out[wl](/set16(/g
         s/__rdtsc()/get_time()/g; s/__pause()/step()/g' tools/os/kernel/usb_old.omg \
