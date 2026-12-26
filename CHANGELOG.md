@@ -38,7 +38,8 @@ requests have the rest.
   and scale.
 - A new window comes up beside the others where there is room. Programs that
   are open follow at once when the user chooses another theme or scale, and
-  their windows grow with their letters.
+  their windows grow with their letters. A terminal is called after the
+  folder or the command that runs in it.
 - `tools/lib/clock.omg`: the date and the time where the user is, with
   the time zones of the world built in.
 - Optional types, `proc add(a: Int, b: Int): Int`, which hold on every back

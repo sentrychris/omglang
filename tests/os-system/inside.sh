@@ -50,7 +50,7 @@ say pictured
 
 # In a terminal Ada becomes root, with her password, and stops a program there.
 OMG_LOGIN=/run/login/1000 /check/as 1000 1000 27,29 /bin/term &
-until_said 'button "sh".*\[open\]'
+until_said 'button "/".*\[open\]'
 say terminal
 until ps -e -o comm= | grep -q -x admin; do sleep 0.2; done
 sleep 0.5
