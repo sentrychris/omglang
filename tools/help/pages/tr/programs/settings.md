@@ -1,0 +1,20 @@
+<!-- Translated from English page bdc83863. -->
+
+# Ayarlar
+
+Masaüstünün görünümü, dili, klavye, saat, ses, ağ ve kişiler için bir pencere.
+
+- **Görünüm**: açık ya da koyu, her şeyin boyutu, arka plan
+- **Erişilebilirlik**: güçlü renkler, büyüteç, ekranı okuyan bir ses, tuşlar ve fare için
+  yardım
+- **Dil**: masaüstünün dili, 18 tane var
+- **Klavye**: tuşlarınızın üzerinde ne yazdığı ve logolu tuşun başlattığı programlar
+- **Tarih ve saat**: 24 ya da 12 saat ve bulunduğunuz yer
+- **Ses**: her şeyin ve ses çıkaran her programın yüksekliği
+- **Ağ**: bilgisayarın nasıl bağlı olduğu; adres yönlendiriciden gelir ya da siz yazarsınız
+- **Kişiler**: adınız ve parolanız, bilgisayarı başka kimin kullandığı
+- **Bu bilgisayar**: sistem, işlemci, bellek
+
+Bir değişiklik hemen geçerli olur. Ağ ve başka kişiler için parolanız sorulur.
+
+[Ayarlar](../guides/settings.md) kılavuzuna da bakın.
