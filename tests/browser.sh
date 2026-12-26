@@ -77,24 +77,29 @@ norsa: 7
 wrong: 0" \
     "$(br crypto tests/browser/rsa-edges.txt)"
 
-# 6320 questions of Project Wycheproof, made to catch the mistakes that
+# 7352 questions of Project Wycheproof, made to catch the mistakes that
 # code like this is known to make. A run takes about a minute of one
 # processor, so four files are done at a time.
 br_built wycheproof
 assert_eq "the Wycheproof vectors: ciphers, key agreement, signatures" \
-"aes_gcm_test: 133, wrong: 0
+"aes_cbc_pkcs5_test: 216, wrong: 0
+aes_gcm_test: 316, wrong: 0
+aes_wrap_test: 165, wrong: 0
 chacha20_poly1305_test: 316, wrong: 0
 ecdh_secp256r1_ecpoint_test: 355, wrong: 0
 ecdh_secp384r1_ecpoint_test: 790, wrong: 0
 ecdh_secp521r1_ecpoint_test: 661, wrong: 0
+ecdsa_secp256r1_sha256_p1363_test: 262, wrong: 0
 ecdsa_secp256r1_sha256_test: 484, wrong: 0
 ecdsa_secp256r1_sha512_test: 554, wrong: 0
 ecdsa_secp384r1_sha384_test: 504, wrong: 0
 ecdsa_secp521r1_sha512_test: 542, wrong: 0
 hkdf_sha256_test: 86, wrong: 0
 hkdf_sha384_test: 83, wrong: 0
+hmac_sha1_test: 170, wrong: 0
 hmac_sha256_test: 174, wrong: 0
 hmac_sha384_test: 174, wrong: 0
+rsa_oaep_2048_sha1_mgf1sha1_test: 36, wrong: 0
 rsa_pss_2048_sha256_mgf1_32_test: 108, wrong: 0
 rsa_pss_2048_sha384_mgf1_48_test: 141, wrong: 0
 rsa_pss_4096_sha512_mgf1_64_test: 179, wrong: 0
@@ -493,6 +498,10 @@ if [ "$(br fonts)" = "found" ]; then
     assert_eq "what a window has around its page: navigator, performance, matchMedia and more, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-around.txt)" \
         "$(br_page --page-only --size 1280x720 tests/browser/pages/js/around.html)"
+    assert_eq "crypto.subtle with secret keys: hashes, HMAC, AES, keys from passwords, every mistake, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-keys.txt)" "$(br_page tests/browser/pages/js/keys.html)"
+    assert_eq "crypto.subtle with pairs of keys: ECDSA, ECDH, RSA, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-pairs.txt)" "$(br_page tests/browser/pages/js/pairs.html)"
     assert_eq "copies of 67 values (structuredClone), and what cannot be copied, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-copies.txt)" "$(br_page tests/browser/pages/js/copies.html)"
     assert_eq "messages through ports, to the window and to all of one name, as in Chromium" \

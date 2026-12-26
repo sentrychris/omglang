@@ -15,7 +15,8 @@
 #
 # The packed files are in tests/browser/wycheproof; README.md says
 # where they come from. Every question goes in where a server's bytes
-# would: signatures to x509.verify, which also takes their DER apart.
+# would: signatures to x509.verify, which also takes their DER apart. What only
+# scripts can ask for (crypto.subtle) goes to ciphers.omg and pairs.omg.
 
 import "../../std/json.omg" as json
 import "../../tools/browser/util.omg" as u
@@ -23,6 +24,8 @@ import "../../tools/browser/sha.omg" as sha
 import "../../tools/browser/aead.omg" as aead
 import "../../tools/browser/pk.omg" as pk
 import "../../tools/browser/x509.omg" as x509
+import "../../tools/browser/ciphers.omg" as ciphers
+import "../../tools/browser/pairs.omg" as pairs
 
 proc text_of(path) {
     alloc b := u.read_bytes(path)
@@ -74,8 +77,8 @@ proc field_text(hex) {
 #   NUMBER RESULT FIELDS...
 #
 # RESULT is v (valid), i (invalid) or a (either will do), an empty
-# field is "-". Questions about sizes that TLS has no use for are left
-# out and counted in a comment.
+# field is "-". Questions about curves and hashes that the browser does not have
+# are left out and counted in a comment.
 proc pack(path) {
     alloc j := json.parse(text_of(path))
     alloc name := u.replace(path, "\\", "/")
@@ -101,6 +104,21 @@ proc pack(path) {
             }
             if g["tagSize"] == 128 and g["ivSize"] == 96 and g["keySize"] != 192 {
                 key := "key aead " + cipher
+            } elif cipher == "aes" {
+                key := "key gcm"
+            }
+        } elif kind == "IndCpaTest" and algorithm == "AES-CBC-PKCS5" {
+            key := "key cbc"
+        } elif kind == "KeywrapTest" and algorithm == "AES-WRAP" {
+            key := "key wrap"
+        } elif kind == "RsaesOaepDecrypt" {
+            if g["sha"] == g["mgfSha"] and (g["sha"] == "SHA-1" or hash_of(g["sha"]) != "") {
+                key := "key oaep " + (g["sha"] == "SHA-1" ? "sha1" : hash_of(g["sha"])) + " " + g["privateKeyPkcs8"]
+            }
+        } elif kind == "EcdsaP1363Verify" {
+            alloc pub1 := g["publicKey"]
+            if hash_of(g["sha"]) != "" and curve_of(pub1["curve"]) != "" {
+                key := "key p1363 " + hash_of(g["sha"]) + " " + curve_of(pub1["curve"]) + " " + pub1["uncompressed"]
             }
         } elif kind == "XdhComp" and g["curve"] == "curve25519" {
             key := "key x25519"
@@ -138,8 +156,14 @@ proc pack(path) {
         }
         for t in g["tests"] {
             alloc f := ["" + t["tcId"], t["result"][0]]
-            if kind == "AeadTest" {
-                f += [t["key"], t["iv"], field_text(t["aad"]), field_text(t["msg"]), t["ct"] + t["tag"]]
+            if kind == "IndCpaTest" {
+                f += [t["key"], t["iv"], field_text(t["msg"]), field_text(t["ct"])]
+            } elif kind == "KeywrapTest" {
+                f += [t["key"], field_text(t["msg"]), field_text(t["ct"])]
+            } elif kind == "RsaesOaepDecrypt" {
+                f += [field_text(t["msg"]), field_text(t["ct"]), field_text(t["label"])]
+            } elif kind == "AeadTest" {
+                f += [t["key"], field_text(t["iv"]), field_text(t["aad"]), field_text(t["msg"]), t["ct"] + t["tag"]]
             } elif kind == "XdhComp" or kind == "EcdhEcpointTest" {
                 f += [t["private"], field_text(t["public"]), field_text(t["shared"])]
             } elif kind == "MacTest" {
@@ -153,7 +177,7 @@ proc pack(path) {
         }
     }
     if left_out > 0 {
-        append(out, f"# {left_out} questions left out: sizes and hashes TLS does not use")
+        append(out, f"# {left_out} questions left out: hashes and curves the browser does not have")
     }
     return out
 }
@@ -184,6 +208,25 @@ proc answer(key, f) {
         }
         return "yes"
     }
+    if kind == "gcm" {
+        alloc opened := ciphers.gcm_open(unhex(f[2]), unhex(f[3]), unhex(f[4]), unhex(f[6]), 16)
+        return opened == false ? "no" : opened == unhex(f[5]) and ciphers.gcm_seal(unhex(f[2]), unhex(f[3]), unhex(f[4]), opened, 16) == unhex(f[6]) ? "yes" : "wrong"
+    }
+    if kind == "cbc" {
+        alloc opened := ciphers.cbc_open(unhex(f[2]), unhex(f[3]), unhex(f[5]))
+        return opened == false ? "no" : opened == unhex(f[4]) and ciphers.cbc_seal(unhex(f[2]), unhex(f[3]), opened) == unhex(f[5]) ? "yes" : "wrong"
+    }
+    if kind == "wrap" {
+        alloc opened := ciphers.unwrap(unhex(f[2]), unhex(f[4]))
+        return opened == false ? "no" : opened == unhex(f[3]) and ciphers.wrap(unhex(f[2]), opened) == unhex(f[4]) ? "yes" : "wrong"
+    }
+    if kind == "oaep" {
+        alloc opened := pairs.show(pairs.from_pkcs8(unhex(key[3])), key[2], unhex(f[3]), unhex(f[4]))
+        return opened == false ? "no" : opened == unhex(f[2]) ? "yes" : "wrong"
+    }
+    if kind == "p1363" {
+        return pairs.ec_check({curve: key[3], point: unhex(key[4])}, key[2], unhex(f[2]), unhex(f[3])) ? "yes" : "no"
+    }
     if kind == "x25519" {
         # tls.omg refuses a shared secret that is all zeros
         if pk.x25519(unhex(f[2]), unhex(f[3])) == unhex(f[4]) {
@@ -205,7 +248,7 @@ proc answer(key, f) {
     if kind == "hmac" {
         # some of the tags are cut short
         alloc want := unhex(f[4])
-        if sha.hmac(key[2], unhex(f[2]), unhex(f[3]))[:length(want)] == want {
+        if ciphers.hmac(key[2], unhex(f[2]), unhex(f[3]))[:length(want)] == want {
             return "yes"
         }
         return "no"
