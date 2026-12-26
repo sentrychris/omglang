@@ -43,6 +43,7 @@ br_build js tools/browser/js/run.omg
 br_build wycheproof tests/browser/wycheproof.omg
 br_build server tests/browser/server.omg
 br_build pour tests/browser/pour.omg
+br_build addresses tests/browser/addresses.omg
 
 section "Browser: its parts (tools/browser)"
 
@@ -200,6 +201,14 @@ assert_eq "91 cases of revoked certificates, and of lists and answers that are w
 
 assert_eq "addresses are taken apart and links resolved" \
     "$(tr -d '\r' < tests/browser/want/urls.txt)" "$(br url tests/browser/urls.txt)"
+br_built addresses
+assert_eq "8645 public questions about addresses, names of servers in all alphabets, types and data: addresses" "urls: 869, wrong: 0
+setters: 274, wrong: 0
+names: 6389, wrong: 0
+mimes: 955, wrong: 0
+base64: 80, wrong: 0
+data: 78, wrong: 0" \
+    "$("$BR_W/addresses" tests/browser/addresses 2>&1 | tr -d '\r')"
 assert_eq "who owns a name, what a site hears about another, what a page may have" "191 rules, 0 wrong" \
     "$(br rules tests/browser/rules.txt)"
 assert_eq "from where a page may have pictures whose rules name some sources, as in Chromium" "198 questions, 0 wrong" \
@@ -550,6 +559,8 @@ if [ "$(br fonts)" = "found" ]; then
         "$(br_page --proxy 127.0.0.1:$BR_PORT http://www.example.com/page/sites.html)"
     assert_eq "fetch: what is sent, what comes back, and what is given up, as in Chromium" "$(tr -d '\r' < tests/browser/want/js-asking.txt)" \
         "$(br_page --proxy 127.0.0.1:$BR_PORT http://www.example.com/page/asking.html)"
+    assert_eq "URL, links and location, as in Chromium" "$(tr -d '\r' < tests/browser/want/js-addresses.txt)" \
+        "$(br_page --proxy 127.0.0.1:$BR_PORT http://www.example.com/page/addresses.html)"
     assert_eq "XMLHttpRequest: its events, its answers and its mistakes, as in Chromium" "$(tr -d '\r' < tests/browser/want/js-older.txt)" \
         "$(br_page --proxy 127.0.0.1:$BR_PORT http://www.example.com/page/older.html)"
     assert_eq "what forms send, byte for byte, as in Chromium" "$(tr -d '\r' < tests/browser/want/js-sent.txt)" \
