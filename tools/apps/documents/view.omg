@@ -1,0 +1,1610 @@
+;;;omg
+
+# tools/apps/documents/view.omg
+#
+# The widgets of the document viewer: Paper, the pages one below the other,
+# and Thumbs, small ones to choose from. Neither reads the document. They say
+# what they need, and get it from read.omg by way of pages.omg:
+#
+#     alloc v := Paper()
+#     v.set_document([[612.0, 792.0], ...])
+#     v.wants()                            # [[key, page, scale, turn, box], ...]
+#     v.give(key, w, h, bytes)             # one of them
+#     v.set_text(page, text, links)
+#     v.set_fields(list)                   # what can be filled in, as read.omg tells it
+#     v.filled(m)                          # these say something else now
+
+import "../../draw/canvas.omg" as canvas
+import "../../lang/say.omg" as say
+import "../../lib/utf8.omg" as utf8
+import "../../ui/core.omg" as core
+import "../../ui/icons.omg" as icons
+import "../../ui/lists.omg" as lists
+import "../../ui/scroll.omg" as scroll
+import "../../ui/theme.omg" as theme
+import "fields.omg" as fields
+
+# The sizes that zooming goes through, 1 being that of the paper.
+alloc STEPS := [0.1, 0.15, 0.25, 0.33, 0.5, 0.67, 0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0]
+alloc WHOLE := 3_000_000           # a page of so many pixels is drawn at once
+alloc TILE := 1024                 # and a larger one in squares
+alloc KEPT := 100_000_000          # bytes of pictures that are kept
+alloc GAP := 10                    # between pages
+
+# --- pixels ------------------------------------------------------------------------------------
+
+# A picture of 3 bytes a pixel, w x h, with its top left at (x, y), as far as it
+# lies in what may be drawn in.
+proc lay(b, w, h, x, y) {
+    if canvas.mirrored() {
+        x := canvas.other_side(x, w)
+        canvas.mirror(false)
+        lay(b, w, h, x, y)
+        canvas.mirror(true)
+        return none
+    }
+    alloc c := canvas.get_clip()
+    alloc px := canvas.pixels()
+    alloc wide := canvas.width()
+    alloc x0 := core.most_of(x, c[0])
+    alloc x1 := core.least_of(x + w, c[2])
+    if x0 >= x1 { return none }
+    for yy in core.most_of(y, c[1])..core.least_of(y + h, c[3]) {
+        alloc s := ((yy - y) * w + x0 - x) * 3
+        alloc d := yy * wide + x0
+        alloc end := yy * wide + x1
+        loop d < end {
+            px[d] := (b[s] << 16) | (b[s + 1] << 8) | b[s + 2]
+            s += 3
+            d += 1
+        }
+    }
+    return none
+}
+# The same made larger or smaller, roughly: it is there for a moment only.
+proc stretch(b, w, h, x, y, dw, dh) {
+    alloc c := canvas.get_clip()
+    alloc px := canvas.pixels()
+    alloc wide := canvas.width()
+    alloc x0 := core.most_of(x, c[0])
+    alloc x1 := core.least_of(x + dw, c[2])
+    if x0 >= x1 { return none }
+    alloc from := [((xx - x) * w // dw) * 3 for xx in x0..x1]
+    for yy in core.most_of(y, c[1])..core.least_of(y + dh, c[3]) {
+        alloc s := ((yy - y) * h // dh) * w * 3
+        alloc d := yy * wide + x0
+        for f in from {
+            px[d] := (b[s + f] << 16) | (b[s + f + 1] << 8) | b[s + f + 2]
+            d += 1
+        }
+    }
+    return none
+}
+# As with a pen for marking: what is dark stays dark.
+proc mark(x0, y0, x1, y1, color) {
+    alloc c := canvas.get_clip()
+    alloc px := canvas.pixels()
+    alloc wide := canvas.width()
+    if x0 < c[0] { x0 := c[0] }
+    if x1 > c[2] { x1 := c[2] }
+    alloc r := (color >> 16) & 255
+    alloc g := (color >> 8) & 255
+    alloc b := color & 255
+    for y in core.most_of(y0, c[1])..core.least_of(y1, c[3]) {
+        alloc d := y * wide + x0
+        alloc end := y * wide + x1
+        loop d < end {
+            alloc v := px[d]
+            px[d] := (((v >> 16) * r // 255) << 16) | ((((v >> 8) & 255) * g // 255) << 8) | ((v & 255) * b // 255)
+            d += 1
+        }
+    }
+    return none
+}
+
+# --- the pages ---------------------------------------------------------------------------------
+
+class Paper extends scroll.Rolling {
+    alloc role := "document"
+    alloc focusable := true
+    alloc clips := true
+    alloc zoom := 1.0
+    alloc fit := "width"           # "width", "page" or "", which is `zoom`
+    alloc turn := 0                # by the user, in degrees
+    alloc two := false             # two pages beside one another
+    alloc alone := false           # one page at a time on black
+    alloc says := ""               # why there are no pages
+    alloc icon := ""
+    alloc on_change := none        # proc(), when another page or size is seen
+    alloc on_need := none          # proc(), when wants() may say something new
+    alloc on_link := none          # proc(to)
+    alloc on_over := none          # proc(to or none), a link under the pointer
+    alloc on_text := none          # proc(page): its text is needed
+    alloc on_fill := none          # proc(serial, field, value) -> false for "no": see fill()
+
+    proc init() {
+        super.init()
+        self.bar_x.from_left := true
+        self.sizes := []
+        self.places := []          # [x, y, w, h, y of its row] of each page, in pixels from the top left of all of them
+        self.all := [0, 0]         # how large that is
+        self.away := none          # the place to come back to
+        self.scale := 1.0          # pixels for a point
+        self.pics := {}            # key: {w, h, b, page, at, used}
+        self.bytes := 0
+        self.missed := {}          # keys that cannot be drawn
+        self.asked := {}           # how often a key was asked for anew
+        self.used := 0
+        self.texts := {}           # page: {text, links}
+        self.sel := none           # what is selected: [page, character, page, character], from where the press was
+        self.words := none         # and in whole words or lines: [kind, first piece]
+        self.hits := {}            # page: [[from, to], ...] that were found
+        self.hit := none           # [page, i], the one that is looked at
+        self.grip := none
+        self.link := none          # under the pointer, or pressed
+        self.last := [0, 0]
+        self.chosen := -1          # the page that was gone to, until something else is done
+        self.note := ""            # said in the corner at the bottom
+        self.want_copy := false
+        self.fields := []
+        self.fields_on := {}       # page: the fields of it
+        self.pen := none          # the widget over the field that is being filled in
+        self.spent := []           # those that were, until the page is drawn anew
+        self.now := -1             # the last field that had the keyboard
+        self.serial := 0
+        self.pending := []         # [serial, page] of what was filled in and is not answered yet
+        self.passing := none       # the button went down on this one
+    }
+
+    # --- the document ---
+
+    proc set_document(sizes) {
+        self.set_fields([])
+        self.sizes := sizes
+        self.pics := {}
+        self.bytes := 0
+        self.missed := {}
+        self.texts := {}
+        self.sel := none
+        self.hits := {}
+        self.hit := none
+        self.link := none
+        self.away := none
+        self.chosen := -1
+        self.top := 0
+        self.left := 0
+        self.says := ""
+        self.lay_out()
+        return self.told()
+    }
+    proc set_says(icon, says) {
+        self.set_document([])
+        self.icon := icon
+        self.says := says
+        self.damage()
+        return none
+    }
+    proc told() {
+        self.damage()
+        self.place_spots()
+        if self.on_change != none { self.on_change() }
+        if self.on_need != none { self.on_need() }
+        return none
+    }
+
+    # --- where the pages are ---
+
+    # A page as it lies here, in points.
+    proc size_of(i) {
+        alloc s := self.sizes[i]
+        return self.turn % 180 == 0 ? s : [s[1], s[0]]
+    }
+    # Pixels for a point where the paper has its own size.
+    proc own_scale() { return theme.now.scale * 96 / 72 }
+    proc zoom_now() { return self.scale / self.own_scale() }
+
+    # The room for pages: [w, h].
+    proc room() {
+        alloc b := self.alone ? 0 : theme.px(scroll.BAR)
+        return [core.most_of(20, self.w - b), core.most_of(20, self.h)]
+    }
+    proc lay_out() {
+        self.places := []
+        alloc n := length(self.sizes)
+        if n == 0 or self.w <= 0 {
+            self.all := [0, 0]
+            return none
+        }
+        alloc gap := self.alone ? 0 : theme.px(GAP)
+        alloc [rw, rh] := self.room()
+        alloc side := self.two ? 2 : 1
+        # The widest and the highest row, in points.
+        alloc wide := 1.0
+        alloc high := 1.0
+        alloc i := 0
+        loop i < n {
+            alloc w := 0.0
+            for k in i..core.least_of(i + side, n) {
+                alloc s := self.size_of(k)
+                w += s[0]
+                if s[1] > high { high := s[1] }
+            }
+            if side == 2 and i + 1 == n and n > 1 { w := w * 2 }
+            if w > wide { wide := w }
+            i += side
+        }
+        alloc fit := self.alone ? "page" : self.fit
+        alloc s := self.zoom * self.own_scale()
+        if fit != "" {
+            s := (rw - gap * (side + 1)) / wide
+            if fit == "page" and (rh - gap * 2) / high < s { s := (rh - gap * 2) / high }
+        }
+        alloc least := STEPS[0] * self.own_scale() / 4
+        alloc most := STEPS[length(STEPS) - 1] * self.own_scale()
+        self.scale := s < least ? least : s > most ? most : s
+        s := self.scale
+        alloc full := core.most_of(rw, ceil(wide * s) + gap * (side + 1))
+        alloc y := gap
+        i := 0
+        loop i < n {
+            alloc end := core.least_of(i + side, n)
+            alloc sum := 0
+            alloc tall := 0
+            for k in i..end {
+                alloc p := self.size_of(k)
+                sum += self.pixels(p[0])
+                tall := core.most_of(tall, self.pixels(p[1]))
+            }
+            alloc slot := self.alone ? core.most_of(rh, tall) : tall
+            # In two columns the pages meet in the middle.
+            alloc x := (full - sum - (side == 2 ? gap : 0)) // 2
+            if side == 2 and n > 1 { x := full // 2 - self.pixels(self.size_of(i)[0]) - gap // 2 }
+            for k in i..end {
+                alloc p := self.size_of(k)
+                append(self.places, [x, y + (slot - self.pixels(p[1])) // 2, self.pixels(p[0]), self.pixels(p[1]), y])
+                x += self.pixels(p[0]) + gap
+            }
+            y += slot + gap
+            i := end
+        }
+        self.all := [full, y]
+        return none
+    }
+    proc pixels(points) { return core.most_of(1, ceil(points * self.scale - 0.01)) }
+    proc full_h() { return self.all[1] }
+    proc full_w() { return self.all[0] }
+    proc view() {
+        alloc b := theme.px(scroll.BAR)
+        return [self.x, self.y, self.w - (self.bar.shown ? b : 0), self.h - (self.bar_x.shown ? b : 0)]
+    }
+    proc wide() { return [theme.px(160), theme.px(560)] }
+    proc tall(w) { return [theme.px(120), theme.px(560)] }
+    proc arrange() {
+        # with no room at all there are no places, until there is some again
+        alloc at := self.place() ?? self.away
+        self.lay_out()
+        self.away := length(self.places) == 0 and length(self.sizes) > 0 ? at : none
+        self.bar.shown := false
+        self.bar_x.shown := false
+        if not self.alone {
+            for i in 0..2 {
+                alloc v := self.view()
+                self.bar.shown := self.all[1] > v[3]
+                self.bar_x.shown := self.all[0] > v[2] and (self.fit == "" or self.all[0] > self.room()[0])
+            }
+        }
+        alloc v := self.view()
+        alloc b := theme.px(scroll.BAR)
+        if self.bar.shown { self.bar.put(self.x + self.w - b, self.y, b, v[3]) }
+        if self.bar_x.shown { self.bar_x.put(self.x, self.y + self.h - b, v[2], b) }
+        if at != none { self.go_to(at) } else { self.roll_to(self.top) }
+        self.roll_x(self.left)
+        return self.told()
+    }
+    proc roll_to(at) {
+        alloc was := self.top
+        super.roll_to(at)
+        if was != self.top {
+            self.chosen := -1
+            self.told()
+        }
+        return none
+    }
+    proc roll_x(at) {
+        alloc was := self.left
+        super.roll_x(at)
+        if was != self.left { self.told() }
+        return none
+    }
+
+    # Which page is at so many pixels from the top of all: the last that begins
+    # above, by halves.
+    proc page_at(y) {
+        alloc low := 0
+        alloc high := length(self.places)
+        loop low + 1 < high {
+            alloc mid := (low + high) // 2
+            if self.places[mid][4] <= y { low := mid } else { high := mid }
+        }
+        # The first of its row.
+        return self.two ? low - low % 2 : low
+    }
+    # The one that was gone to, or else the one that most is seen of.
+    proc at() {
+        if length(self.places) == 0 { return 0 }
+        if self.chosen >= 0 { return self.chosen }
+        alloc h := self.view()[3]
+        alloc best := self.page_at(self.top)
+        alloc most := 0.0
+        alloc [a, b] := self.seen()
+        for i in a..b {
+            alloc p := self.places[i]
+            alloc part := (core.least_of(p[1] + p[3], self.top + h) - core.most_of(p[1], self.top)) / core.least_of(p[3], h)
+            if part > most + 0.001 {
+                most := part
+                best := i
+            }
+        }
+        return best
+    }
+    # Pages of which something is seen: from the first to before the second.
+    proc seen() {
+        if length(self.places) == 0 { return [0, 0] }
+        alloc a := self.page_at(self.top)
+        alloc b := a
+        alloc end := self.top + self.view()[3]
+        loop b < length(self.places) and self.places[b][4] < end { b += 1 }
+        return [a, b]
+    }
+    # Pages are never in the mirror. In a window from right to left, where x is
+    # counted from the other edge, all places here are counted from the left: this is
+    # where pages are seen, and real_x() makes such a place of one that the window says.
+    proc sight() { return self.win == none ? self.view() : self.win.turned_rect(self.view()) }
+    proc real_x(x) { return self.win == none ? x : self.win.turned(x) }
+
+    # Where a page begins.
+    proc corner(i) {
+        alloc p := self.places[i]
+        return [self.sight()[0] + p[0] - self.left, self.y + p[1] - self.top]
+    }
+
+    # Points on a page as it is printed, and as it is turned here.
+    proc turned(i, x, y) {
+        alloc [w, h] := self.sizes[i]
+        match self.turn {
+            case 90 { return [h - y, x] }
+            case 180 { return [w - x, h - y] }
+            case 270 { return [y, w - x] }
+        }
+        return [x, y]
+    }
+    proc turned_back(i, x, y) {
+        alloc [w, h] := self.sizes[i]
+        match self.turn {
+            case 90 { return [y, h - x] }
+            case 180 { return [w - x, h - y] }
+            case 270 { return [w - y, x] }
+        }
+        return [x, y]
+    }
+    # A box in points as pixels: [x0, y0, x1, y1].
+    proc placed(i, b) {
+        alloc [cx, cy] := self.corner(i)
+        alloc p := self.turned(i, b[0], b[1])
+        alloc q := self.turned(i, b[2], b[3])
+        alloc s := self.scale
+        return [
+            cx + floor((p[0] < q[0] ? p[0] : q[0]) * s), cy + floor((p[1] < q[1] ? p[1] : q[1]) * s),
+            cx + ceil((p[0] < q[0] ? q[0] : p[0]) * s), cy + ceil((p[1] < q[1] ? q[1] : p[1]) * s)
+        ]
+    }
+    # The page under a place, or the nearest, and the point on it.
+    proc under(x, y) {
+        if length(self.places) == 0 { return none }
+        alloc i := self.page_at(y - self.y + self.top)
+        # What is nearer to the page below belongs to that.
+        alloc c := self.corner(i)
+        if i + 1 < length(self.places) and not self.two and y > c[1] + self.places[i][3] and self.corner(i + 1)[1] - y < y - c[1] - self.places[i][3] {
+            i += 1
+            c := self.corner(i)
+        }
+        if self.two and i + 1 < length(self.places) and x >= self.corner(i + 1)[0] {
+            i += 1
+            c := self.corner(i)
+        }
+        alloc p := self.turned_back(i, (x - c[0]) / self.scale, (y - c[1]) / self.scale)
+        return [i, p[0], p[1]]
+    }
+
+    # What is seen now: {page, x, y}, the point of a page at the top left.
+    proc place() {
+        if length(self.places) == 0 or self.scale <= 0 { return none }
+        # with the edge of paper above it a page is seen from its beginning
+        alloc i := self.page_at(self.top + (self.alone ? 0 : theme.px(GAP)))
+        alloc p := self.places[i]
+        return {page: i, dx: (self.left - p[0]) / self.scale, dy: (self.top - p[1]) / self.scale}
+    }
+    # Show what place() said, or what a link says: {page, x, y}, in which x and y
+    # may be none.
+    proc go_to(to) {
+        if to.page < 0 or to.page >= length(self.places) { return none }
+        alloc p := self.places[to.page]
+        if has_key(to, "dy") {
+            self.roll_to(p[1] + round(to.dy * self.scale))
+            return self.roll_x(p[0] + round(to.dx * self.scale))
+        }
+        alloc gap := self.alone ? 0 : theme.px(GAP)
+        if self.alone or self.fit == "page" or to.x == none and to.y == none {
+            self.roll_to(p[4] - gap)
+            # a narrow page among wide ones could lie beside what is seen
+            alloc v := self.view()
+            alloc part := core.least_of(p[0] + p[2], self.left + v[2]) - core.most_of(p[0], self.left)
+            if part * 2 < core.least_of(p[2], v[2]) { self.roll_x(p[0] - gap) }
+            self.chosen := to.page
+            return self.told()
+        }
+        alloc at := self.turned(to.page, to.x ?? 0, to.y ?? 0)
+        self.roll_to(p[1] - gap + (to.y == none and self.turn == 0 ? 0 : core.most_of(0, round(at[1] * self.scale))))
+        if to.x != none and self.all[0] > self.view()[2] { self.roll_x(p[0] - gap + round(at[0] * self.scale)) }
+        return none
+    }
+    proc go_page(i) {
+        if length(self.places) == 0 { return none }
+        i := core.most_of(0, core.least_of(i, length(self.places) - 1))
+        return self.go_to({page: i, x: none, y: none})
+    }
+    # The next page, or the one before.
+    proc page_by(by) { return self.go_page(self.at() + by * (self.two ? 2 : 1)) }
+
+    # --- how large ---
+
+    proc set_fit(how) {
+        self.fit := how
+        if how == "" { self.zoom := self.zoom_now() }
+        return self.arrange()
+    }
+    # With what is at (x, y) staying there.
+    proc zoom_at(z, x, y) {
+        if length(self.places) == 0 { return none }
+        alloc most := STEPS[length(STEPS) - 1]
+        z := z < STEPS[0] ? STEPS[0] : z > most ? most : z
+        alloc u := self.under(x, y)
+        alloc c := self.corner(u[0])
+        alloc ax := (x - c[0]) / self.scale
+        alloc ay := (y - c[1]) / self.scale
+        self.fit := ""
+        self.zoom := z
+        self.arrange()
+        alloc p := self.places[u[0]]
+        self.roll_to(p[1] + round(ay * self.scale) - (y - self.y))
+        self.roll_x(p[0] + round(ax * self.scale) - (x - self.sight()[0]))
+        return none
+    }
+    proc zoom_to(z) {
+        alloc v := self.sight()
+        return self.zoom_at(z, v[0] + v[2] // 2, v[1] + v[3] // 3)
+    }
+    proc zoom_by(by, x, y) {
+        alloc now := self.zoom_now()
+        alloc next := now
+        for z in STEPS {
+            if by < 0 and z < now * 0.99 { next := z }
+            if by > 0 and z > now * 1.01 {
+                next := z
+                break
+            }
+        }
+        return self.zoom_at(next, x, y)
+    }
+    proc set_turn(turn) {
+        alloc i := self.at()
+        self.turn := (turn % 360 + 360) % 360
+        self.lay_out()
+        self.arrange()
+        return self.go_page(i)
+    }
+    proc set_two(on) {
+        alloc i := self.at()
+        self.two := on
+        self.lay_out()
+        self.arrange()
+        return self.go_page(i)
+    }
+    proc set_alone(on) {
+        self.settle()
+        alloc i := self.at()
+        self.alone := on
+        self.lay_out()
+        self.arrange()
+        return self.go_page(i)
+    }
+
+    # --- pictures of pages ---
+
+    # The pieces of a page: [[key, [x0, y0, x1, y1]], ...], those only that lie in
+    # the box, which is in pixels of the page, or all.
+    proc pieces(i, box) {
+        alloc [_, _, w, h, _] := self.places[i]
+        # So many digits that a scale is known again and nobody sees the difference.
+        alloc name := f"{i}/{round(self.scale * 10000)}/{self.turn}"
+        if w * h <= WHOLE { return [[name, [0, 0, w, h]]] }
+        alloc out := []
+        for ty in 0..(h + TILE - 1) // TILE {
+            for tx in 0..(w + TILE - 1) // TILE {
+                alloc b := [tx * TILE, ty * TILE, core.least_of(w, (tx + 1) * TILE), core.least_of(h, (ty + 1) * TILE)]
+                if box != none and (b[0] >= box[2] or b[1] >= box[3] or b[2] <= box[0] or b[3] <= box[1]) { continue }
+                append(out, [f"{name}/{tx}/{ty}", b])
+            }
+        }
+        return out
+    }
+    # What is seen of a page, in its pixels.
+    proc part_of(i) {
+        alloc [cx, cy] := self.corner(i)
+        alloc v := self.sight()
+        return [v[0] - cx, v[1] - cy, v[0] + v[2] - cx, v[1] + v[3] - cy]
+    }
+    # Pictures that are needed and not there, the most urgent first.
+    proc wants() {
+        alloc out := []
+        if length(self.places) == 0 or self.w <= 0 { return out }
+        alloc [a, b] := self.seen()
+        alloc main := self.at()
+        alloc order := [i for i in a..b]
+        if main > a and main < b { order := [main] + [i for i in order if i != main] }
+        for i in order { self.want(out, i, self.part_of(i)) }
+        # Then what comes next, if a page is not large.
+        for i in [b, a - 1, b + 1] {
+            if i >= 0 and i < length(self.places) and self.places[i][2] * self.places[i][3] <= WHOLE { self.want(out, i, none) }
+        }
+        return out
+    }
+    proc want(out, i, box) {
+        for [key, b] in self.pieces(i, box) {
+            if has_key(self.pics, key) {
+                for h in self.pics[key].holes { append(out, [f"{key}#{list_join([f"{n}" for n in h], "/")}", i, round(self.scale * 10000) / 10000, self.turn, h]) }
+                continue
+            }
+            if has_key(self.missed, key) { continue }
+            append(out, [key, i, round(self.scale * 10000) / 10000, self.turn, b])
+        }
+        return none
+    }
+    # A picture that was wanted. Pieces of others that nobody sees make room.
+    proc give(key, w, h, b) {
+        if str_find(key, "#") >= 0 { return self.patch(key, w, h, b) }
+        if has_key(self.pics, key) { self.bytes -= length(self.pics[key].b) }
+        self.used += 1
+        alloc parts := split(key)
+        self.pics[key] := {w: w, h: h, b: b, page: int(parts[0]), used: self.used, x: length(parts) > 3 ? int(parts[3]) * TILE : 0, y: length(parts) > 3 ? int(parts[4]) * TILE : 0, whole: length(parts) == 3, holes: []}
+        self.bytes += length(b)
+        if self.bytes > KEPT { self.make_room() }
+        alloc i := self.pics[key].page
+        alloc s := self.seen()
+        if i >= s[0] and i < s[1] { self.damage() }
+        return self.sweep()
+    }
+    # A part of a picture that was no longer right: see renew(). Without pixels it could not
+    # be drawn, and stays as it is.
+    proc patch(key, w, h, b) {
+        alloc at := str_find(key, "#")
+        if not has_key(self.pics, key[:at]) { return none }
+        alloc p := self.pics[key[:at]]
+        alloc hole := [int(n) for n in split(key[at + 1:])]
+        p.holes := [o for o in p.holes if o != hole]
+        alloc x := hole[0] - p.x
+        if b != none and w == hole[2] - hole[0] and h == hole[3] - hole[1] {
+            for y in 0..h { bytes_copy(b, y * w * 3, p.b, ((y + hole[1] - p.y) * p.w + x) * 3, w * 3) }
+        }
+        self.damage()
+        return self.sweep()
+    }
+    # What the pictures of a page show in this box, in points, is no longer right.
+    proc renew(page, box) {
+        alloc now := {pair[0]: pair[1] for pair in self.pieces(page, none)}
+        alloc p := self.turned(page, box[0], box[1])
+        alloc q := self.turned(page, box[2], box[3])
+        # the edge of a field may lie half outside of it
+        alloc x0 := floor((p[0] < q[0] ? p[0] : q[0]) * self.scale) - 3
+        alloc y0 := floor((p[1] < q[1] ? p[1] : q[1]) * self.scale) - 3
+        alloc x1 := ceil((p[0] < q[0] ? q[0] : p[0]) * self.scale) + 3
+        alloc y1 := ceil((p[1] < q[1] ? q[1] : p[1]) * self.scale) + 3
+        for key in dict_keys(self.pics) {
+            alloc pic := self.pics[key]
+            if pic.page != page { continue }
+            if not has_key(now, key) {
+                # of another size, for later: it would be shown as it is
+                self.bytes -= length(pic.b)
+                dict_delete(self.pics, key)
+                continue
+            }
+            alloc b := now[key]
+            alloc h := [core.most_of(x0, b[0]), core.most_of(y0, b[1]), core.least_of(x1, b[2]), core.least_of(y1, b[3])]
+            if h[0] < h[2] and h[1] < h[3] and not h in pic.holes { append(pic.holes, h) }
+        }
+        return none
+    }
+    proc set_missed(key) {
+        if str_find(key, "#") >= 0 { return self.patch(key, 0, 0, none) }
+        self.missed[key] := true
+        return self.sweep()
+    }
+    proc make_room() {
+        alloc [a, b] := self.seen()
+        alloc needed := {}
+        for i in core.most_of(0, a - 1)..core.least_of(length(self.places), b + 2) {
+            for [key, _] in self.pieces(i, none) { needed[key] := true }
+        }
+        loop self.bytes > KEPT * 3 // 4 {
+            alloc oldest := ""
+            for key, p in self.pics {
+                if not has_key(needed, key) and (oldest == "" or p.used < self.pics[oldest].used) { oldest := key }
+            }
+            if oldest == "" { break }
+            self.bytes -= length(self.pics[oldest].b)
+            dict_delete(self.pics, oldest)
+        }
+        return none
+    }
+
+    # --- what is written on them ---
+
+    proc set_text(page, text, links) {
+        self.texts[page] := {text: text, links: links}
+        # Few are kept: only what is seen, selected or was found needs them.
+        if length(self.texts) > 80 {
+            alloc [a, b] := self.seen()
+            alloc s := self.span()
+            for k in dict_keys(self.texts) {
+                alloc i := int(k)
+                if (i < a - 2 or i > b + 2) and (s == none or i < s[0] or i > s[2]) {
+                    dict_delete(self.texts, k)
+                    if length(self.texts) <= 60 { break }
+                }
+            }
+        }
+        self.damage()
+        return none
+    }
+    proc text_of(i) { return has_key(self.texts, i) ? self.texts[i].text : none }
+
+    # The pages whose text should be there.
+    proc texts_wanted() {
+        alloc out := []
+        alloc [a, b] := self.seen()
+        for i in a..b {
+            if not has_key(self.texts, i) { append(out, i) }
+        }
+        alloc s := self.span()
+        if s != none and self.want_copy {
+            for i in s[0]..=s[2] {
+                if not has_key(self.texts, i) and not i in out { append(out, i) }
+            }
+        }
+        return out
+    }
+
+    # The selection in order: [page, from, page, to], or none.
+    proc span() {
+        alloc s := self.sel
+        if s == none or s[0] == s[2] and s[1] == s[3] { return none }
+        return s[0] < s[2] or s[0] == s[2] and s[1] < s[3] ? s : [s[2], s[3], s[0], s[1]]
+    }
+    # What of page i is selected: [from, to] or none.
+    proc selected(i) {
+        alloc s := self.span()
+        if s == none or i < s[0] or i > s[2] { return none }
+        alloc t := self.text_of(i)
+        if t == none { return none }
+        return [i == s[0] ? s[1] : 0, i == s[2] ? s[3] : length(t.chars)]
+    }
+    # The text of it, or none while pages are missing.
+    proc selected_text() {
+        alloc s := self.span()
+        if s == none { return "" }
+        alloc out := []
+        for i in s[0]..=s[2] {
+            alloc r := self.selected(i)
+            if r == none { return none }
+            append(out, self.text_of(i).between(r[0], r[1]))
+        }
+        return list_join(out, "\n")
+    }
+    proc select(page, from, to) {
+        self.sel := [page, from, page, to]
+        self.damage()
+        return none
+    }
+    proc select_all() {
+        if length(self.sizes) == 0 { return none }
+        self.sel := [0, 0, length(self.sizes) - 1, 1_000_000_000]
+        self.damage()
+        return none
+    }
+    proc forget() {
+        self.sel := none
+        self.words := none
+        self.damage()
+        return none
+    }
+
+    # Something that was found: bring it into sight.
+    proc show_hit(page, i) {
+        self.hit := [page, i]
+        self.damage()
+        alloc t := self.text_of(page)
+        if page >= length(self.places) { return none }
+        if t == none {
+            alloc s := self.seen()
+            if page < s[0] or page >= s[1] { self.go_page(page) }
+            return none
+        }
+        if not has_key(self.hits, page) or i >= length(self.hits[page]) { return none }
+        alloc boxes := t.boxes(self.hits[page][i][0], self.hits[page][i][1])
+        if length(boxes) == 0 { return self.go_page(page) }
+        alloc b := self.placed(page, _box(boxes[0]))
+        alloc v := self.sight()
+        alloc by := theme.px(60)
+        if b[1] < v[1] or b[3] > v[1] + v[3] - by { self.roll_to(self.top + b[1] - v[1] - v[3] // 3) }
+        if b[0] < v[0] { self.roll_x(self.left + b[0] - v[0] - by) } elif b[2] > v[0] + v[2] { self.roll_x(self.left + b[2] - v[0] - v[2] + by) }
+        return none
+    }
+
+    # --- filling in a form ---
+
+    proc set_fields(list) {
+        alloc k := self.pen
+        self.pen := none
+        if k != none { self.remove(k) }
+        for g in self.spent { self.remove(g) }
+        self.spent := []
+        self.pending := []
+        self.passing := none
+        self.now := -1
+        self.fields := list
+        self.fields_on := {}
+        for f in list {
+            if not has_key(self.fields_on, f.page) { self.fields_on[f.page] := [] }
+            append(self.fields_on[f.page], f)
+        }
+        self.damage()
+        return none
+    }
+    proc has_open() {
+        for f in self.fields { if f.open { return true } }
+        return false
+    }
+    proc field_at(x, y) {
+        alloc u := self.under(x, y)
+        if u == none or not has_key(self.fields_on, u[0]) { return none }
+        alloc found := none
+        for f in self.fields_on[u[0]] {
+            alloc b := f.box
+            if u[1] >= b[0] and u[1] <= b[2] and u[2] >= b[1] and u[2] <= b[3] and f.kind != "button" { found := f }
+        }
+        return found
+    }
+
+    # Go to a field with the keyboard: it is brought into sight, and can be changed.
+    proc go_into(f) {
+        if self.pen != none and self.pen.field.id == f.id { return self.win.set_focus(self.pen) }
+        self.settle()
+        for g in self.spent { if g.field.id == f.id { self.remove(g) } }
+        self.spent := [g for g in self.spent if g.field.id != f.id]
+        alloc k := fields.over(f)
+        self.now := f.id
+        self.pen := k
+        self.kids := [*self.spent, k, self.bar, self.bar_x]
+        k.attach(self.win, self)
+        self.place_spots()
+        # its name is said as if the pointer were there: not every page has it beside the field
+        if self.on_over != none { self.on_over({field: f}) }
+        return self.win.set_focus(k)
+    }
+    # Whatever is being typed is taken as it is.
+    proc settle() {
+        alloc k := self.pen
+        if k == none { return none }
+        self.pen := none
+        self.passing := none
+        alloc v := k.given()
+        if v != none { self.fill(k.field, v) }
+        k.spent := true
+        k.focusable := false
+        if k is fields.Mark or not self.is_due(k.field.page) { self.remove(k) } else { append(self.spent, k) }
+        if self.on_over != none { self.on_over(none) }
+        self.damage()
+        return none
+    }
+    proc remove(k) {
+        self.kids := [each for each in self.kids if each.id != k.id]
+        return k.detach()
+    }
+    # From the widget: it is finished, the keyboard has gone elsewhere, something was chosen.
+    proc done(k) {
+        self.settle()
+        return self.win.set_focus(self)
+    }
+    proc went_off(k) {
+        if self.pen == none or self.pen.id != k.id { return none }
+        # a menu or a question that it opened itself: it gets the keyboard back
+        alloc l := self.win.top()
+        if l.kind != "base" and l.before != none and l.before.id == k.id { return none }
+        return self.settle()
+    }
+    # False when it was not allowed.
+    proc fill(f, value) {
+        self.serial += 1
+        if self.on_fill == none or self.on_fill(self.serial, f, value) == false { return false }
+        append(self.pending, [self.serial, f.page])
+        f.value := value
+        if f.kind == "choice" { f.said := type_of(value) == 4 ? value : length(value) > 0 ? f.options[value[0]] : "" }
+        if f.kind == "choice" and type_of(value) == 4 { f.value := [] }
+        return true
+    }
+    # Is something typed that nobody was told of?
+    proc is_typing() { return self.pen != none and self.pen.given() != none }
+
+    # The answer: these say something else now. Returns the pages that they are on.
+    proc filled(m) {
+        self.pending := [p for p in self.pending if p[0] != m.serial]
+        alloc pages := []
+        for [id, value, said] in m.fields {
+            alloc f := self.fields[id]
+            f.value := value
+            f.said := said
+            if not f.page in pages { append(pages, f.page) }
+            self.renew(f.page, f.box)
+            if self.pen != none and self.pen.field.id == id { self.pen.renew() }
+        }
+        # what is written on them is to be read anew
+        for i in pages { if has_key(self.texts, i) { dict_delete(self.texts, i) } }
+        self.sweep()
+        self.damage()
+        if self.on_need != none { self.on_need() }
+        return pages
+    }
+    # Bring one into sight without going to it.
+    proc show_field(id) {
+        alloc f := self.fields[id]
+        alloc b := self.placed(f.page, f.box)
+        alloc r := self.win.turned_rect([b[0], b[1], b[2] - b[0], b[3] - b[1]])
+        return self.reveal(r[0], r[1], r[0] + r[2], r[1] + r[3])
+    }
+    # Is a page still to be drawn as it is now?
+    proc is_due(page) {
+        for p in self.pending { if p[1] == page { return true } }
+        if page >= length(self.places) { return false }
+        for [key, _] in self.pieces(page, none) { if has_key(self.pics, key) and length(self.pics[key].holes) > 0 { return true } }
+        return false
+    }
+    # Widgets that nobody needs any more: the page shows what they said.
+    proc sweep() {
+        if length(self.spent) == 0 { return none }
+        alloc rest := []
+        for k in self.spent { if self.is_due(k.field.page) { append(rest, k) } else { self.remove(k) } }
+        self.spent := rest
+        return none
+    }
+
+    # Where the widgets are now.
+    proc place_spots() {
+        if self.win == none or length(self.places) == 0 { return none }
+        for k in self.pen == none ? self.spent : [*self.spent, self.pen] {
+            alloc b := self.placed(k.field.page, k.field.box)
+            alloc [lw, lh] := k.fit(self.scale)
+            alloc w := core.most_of(b[2] - b[0], lw)
+            alloc h := core.most_of(b[3] - b[1], lh)
+            # too small to write in: it grows downwards, and to both sides if there is room
+            alloc r := self.win.turned_rect([w == b[2] - b[0] ? b[0] : core.most_of(self.sight()[0], (b[0] + b[2] - w) // 2), b[1] + (b[3] - b[1] - h) // 2, w, h])
+            if r != [k.x, k.y, k.w, k.h] { k.put(r[0], r[1], r[2], r[3]) }
+        }
+        return none
+    }
+    # In the window, as a widget says it.
+    proc reveal(x0, y0, x1, y1) {
+        alloc v := self.view()
+        alloc by := theme.px(30)
+        if y0 < v[1] { self.roll_to(self.top + y0 - v[1] - by) } elif y1 > v[1] + v[3] { self.roll_to(self.top + y1 - v[1] - v[3] + by) }
+        alloc s := self.sight()
+        alloc r := self.win.turned_rect([x0, y0, x1 - x0, y1 - y0])
+        if r[0] < s[0] { self.roll_x(self.left + r[0] - s[0] - by) } elif r[0] + r[2] > s[0] + s[2] { self.roll_x(self.left + r[0] + r[2] - s[0] - s[2] + by) }
+        return none
+    }
+    # The one that the Tab key goes to: beginning with the page that is seen, or none.
+    proc next_field(by) {
+        alloc n := length(self.fields)
+        alloc [a, b] := self.seen()
+        alloc i := self.now
+        if i >= 0 and self.pen == none and (self.fields[i].page < a or self.fields[i].page >= b) { i := -1 }
+        if i < 0 {
+            if by < 0 { return none }
+            alloc page := self.at()
+            loop i + 1 < n and self.fields[i + 1].page < page { i += 1 }
+        }
+        i += by
+        loop i >= 0 and i < n and not self.fields[i].open { i += by }
+        return i < 0 or i >= n ? none : self.fields[i]
+    }
+
+    # --- drawing ---
+
+    proc paint() {
+        alloc c := theme.color
+        alloc v := self.view()
+        alloc dark := theme.now.name == "dark"
+        canvas.fill(self.x, self.y, self.w, self.h, self.alone ? 0xFF000000 : length(self.places) == 0 ? c.window : dark ? 0xFF14171B : 0xFFC3C8CF)
+        if length(self.places) == 0 { return self.paint_says() }
+        # what the bars move on
+        if v[2] < self.w { canvas.fill(v[0] + v[2], self.y, self.w - v[2], self.h, c.window) }
+        if v[3] < self.h { canvas.fill(self.x, v[1] + v[3], self.w, self.h - v[3], c.window) }
+        alloc was := scroll.clip_to(v[0], v[1], v[2], v[3])
+        if was == none { return none }
+        self.paint_pages()
+        if self.note != "" {
+            alloc cps := utf8.cps(self.note)
+            alloc wide := core.least_of(core.text_width(cps, "small") + theme.px(17), v[2])
+            alloc high := theme.px(24)
+            canvas.fill(v[0], v[1] + v[3] - high, wide, high, c.tip)
+            core.text_in(cps, "small", v[0] + theme.px(8), v[1] + v[3] - high, wide - theme.px(16), high, "start", c.on_tip)
+        }
+        scroll.clip_back(was)
+        return none
+    }
+    proc paint_pages() {
+        alloc turned := canvas.mirror(false)
+        alloc [a, b] := self.seen()
+        for i in a..b { self.paint_page(i) }
+        canvas.mirror(turned)
+        return none
+    }
+    proc set_note(says) {
+        if says != self.note {
+            self.note := says
+            self.damage()
+        }
+        return none
+    }
+    proc paint_page(i) {
+        alloc [cx, cy] := self.corner(i)
+        alloc [_, _, w, h, _] := self.places[i]
+        alloc clip := canvas.get_clip()
+        if cx >= clip[2] or cy >= clip[3] or cx + w <= clip[0] or cy + h <= clip[1] { return none }
+        if not self.alone { canvas.frame(cx - 1, cy - 1, w + 2, h + 2, 1, theme.now.name == "dark" ? 0xFF3A4048 : 0xFF9AA0A8) }
+        alloc missing := []
+        for [key, b] in self.pieces(i, [clip[0] - cx, clip[1] - cy, clip[2] - cx, clip[3] - cy]) {
+            if has_key(self.pics, key) {
+                alloc p := self.pics[key]
+                self.used += 1
+                p.used := self.used
+                lay(p.b, p.w, p.h, cx + b[0], cy + b[1])
+            } else { append(missing, b) }
+        }
+        for b in missing {
+            alloc was := scroll.clip_to(cx + b[0], cy + b[1], b[2] - b[0], b[3] - b[1])
+            if was == none { continue }
+            # As it was at another size, until it is drawn.
+            alloc other := self.other(i)
+            if other != none { stretch(other.b, other.w, other.h, cx, cy, w, h) } else { canvas.fill(cx, cy, w, h, 0xFFFFFFFF) }
+            scroll.clip_back(was)
+        }
+        if has_key(self.fields_on, i) and not self.alone { self.paint_fields(i) }
+        if has_key(self.texts, i) and not self.alone { self.paint_marks(i) }
+        return none
+    }
+    # Where something can be filled in.
+    proc paint_fields(i) {
+        for f in self.fields_on[i] {
+            if not f.open { continue }
+            alloc b := self.placed(i, f.box)
+            mark(b[0], b[1], b[2], b[3], 0xDFEAFF)
+            if theme.now.strong { canvas.frame(b[0], b[1], b[2] - b[0], b[3] - b[1], theme.px(1), 0xFF0000C0) }
+        }
+        return none
+    }
+    proc other(i) {
+        alloc best := none
+        alloc start := f"{i}/"
+        for key, p in self.pics {
+            if p.page == i and p.whole and key[length(key) - length(f"/{self.turn}"):] == f"/{self.turn}" and (best == none or p.w > best.w) { best := p }
+        }
+        return best
+    }
+    proc paint_marks(i) {
+        alloc t := self.texts[i].text
+        if has_key(self.hits, i) {
+            for k, r in self.hits[i] {
+                alloc now := self.hit != none and self.hit[0] == i and self.hit[1] == k
+                self.paint_boxes(i, t.boxes(r[0], r[1]), now ? 0xFFA940 : 0xFFEE80)
+            }
+        }
+        alloc s := self.selected(i)
+        if s != none { self.paint_boxes(i, t.boxes(s[0], s[1]), self.focused() ? 0xA8C8FF : 0xCDD3DB) }
+        return none
+    }
+    proc paint_boxes(i, boxes, color) {
+        for q in boxes {
+            alloc b := self.placed(i, _box(q))
+            if _is_straight(q) { mark(b[0], b[1], b[2], b[3], color) } else {
+                alloc c := self.corner(i)
+                alloc pts := []
+                for k in 0..4 {
+                    alloc p := self.turned(i, q[k * 2], q[k * 2 + 1])
+                    append(pts, c[0] + p[0] * self.scale)
+                    append(pts, c[1] + p[1] * self.scale)
+                }
+                canvas.polygon(pts, 0x70000000 | color)
+            }
+        }
+        return none
+    }
+    proc paint_says() {
+        if self.says == "" { return none }
+        alloc size := theme.px(32)
+        alloc y := self.y + self.h // 2 - theme.px(36)
+        alloc ink := theme.color.muted
+        if self.icon != "" { icons.draw(self.icon, self.x + (self.w - size) // 2, y, size, ink) }
+        alloc line := y + size + theme.px(10)
+        alloc cps := utf8.cps(self.says)
+        alloc room := self.w - theme.px(32)
+        for l in core.wrap(theme.font("body"), cps, 0, length(cps), room) {
+            core.text_in(cps[l[0]:l[1]], "body", self.x + theme.px(16), line, room, theme.px(20), "center", ink)
+            line += theme.px(20)
+        }
+        return none
+    }
+
+    # --- what the user does ---
+
+    proc wheel(turn, x, y) {
+        if length(self.places) == 0 { return false }
+        x := self.real_x(x)
+        alloc held := self.win.wheel_held
+        if (held & core.CTRL) != 0 and not self.alone { self.zoom_by(turn, x, y) } elif self.alone { self.page_by(turn > 0 ? -1 : 1) } elif (held & core.SHIFT) != 0 { self.roll_x(self.left - turn * theme.px(60)) } else { self.roll_to(self.top - turn * theme.px(60)) }
+        return true
+    }
+    proc link_at(x, y) {
+        alloc u := self.under(x, y)
+        if u == none or not has_key(self.texts, u[0]) { return none }
+        for l in self.texts[u[0]].links {
+            alloc b := l.box
+            if u[1] >= b[0] and u[1] <= b[2] and u[2] >= b[1] and u[2] <= b[3] { return l }
+        }
+        return none
+    }
+    proc over_text(x, y) {
+        alloc u := self.under(x, y)
+        if u == none { return false }
+        alloc t := self.text_of(u[0])
+        return t != none and t.over(u[1], u[2])
+    }
+    proc on_page(x, y) {
+        alloc u := self.under(x, y)
+        if u == none { return false }
+        alloc s := self.sizes[u[0]]
+        return u[1] >= 0 and u[2] >= 0 and u[1] <= s[0] and u[2] <= s[1]
+    }
+    proc char_at(x, y) {
+        alloc u := self.under(x, y)
+        if u == none { return none }
+        alloc t := self.text_of(u[0])
+        if t == none { return none }
+        alloc i := t.at(u[1], u[2])
+        return i < 0 ? [u[0], 0] : [u[0], i]
+    }
+
+    proc press(x, y, button, clicks, held) {
+        if length(self.places) == 0 { return false }
+        if self.alone {
+            if button == 1 { self.page_by(1) }
+            return true
+        }
+        x := self.real_x(x)
+        self.last := [x, y]
+        if button == 2 {
+            self.grip := [x, y]
+            return true
+        }
+        if button != 1 { return false }
+        self.passing := none
+        alloc f := self.field_at(x, y)
+        if f != none and f.open {
+            self.go_into(f)
+            self.passing := self.pen
+            if self.pen != none { self.pen.press(self.win.turned(x), y, button, clicks, held) }
+            return true
+        }
+        self.link := clicks == 1 ? self.link_at(x, y) : none
+        if (held & core.SHIFT) != 0 and self.sel != none {
+            self.stretch_to(x, y)
+            return true
+        }
+        # Where there is nothing to select the paper itself is moved.
+        alloc c := self.on_page(x, y) ? self.char_at(x, y) : none
+        self.words := none
+        if c == none or length(self.text_of(c[0]).chars) == 0 {
+            self.forget()
+            self.grip := [x, y]
+            return true
+        }
+        if clicks >= 2 and self.over_text(x, y) {
+            # The letter that was hit, not the gap that is nearest.
+            alloc t := self.text_of(c[0])
+            alloc r := clicks == 2 ? t.word(self.letter_under(c, x, y)) : t.line(c[1])
+            self.words := [clicks == 2 ? "word" : "line", c[0], r]
+            self.sel := [c[0], r[0], c[0], r[1]]
+        } else { self.sel := [c[0], c[1], c[0], c[1]] }
+        self.damage()
+        return true
+    }
+    proc letter_under(c, x, y) {
+        alloc u := self.under(x, y)
+        alloc t := self.text_of(c[0])
+        # at() goes behind a letter in its second half.
+        for i in [c[1] - 1, c[1]] {
+            if i < 0 or i >= length(t.chars) { continue }
+            alloc k := t.of[i]
+            if k < 0 { continue }
+            alloc l := t.letters[k]
+            alloc along := (u[1] - l.x) * l.ux + (u[2] - l.y) * l.uy
+            if along >= 0 and along <= l.far { return i }
+        }
+        return c[1]
+    }
+    proc stretch_to(x, y) {
+        alloc c := self.char_at(x, y)
+        if c == none { return none }
+        if self.words == none { self.sel := [self.sel[0], self.sel[1], c[0], c[1]] } else {
+            alloc [kind, page, r] := self.words
+            alloc t := self.text_of(c[0])
+            alloc now := kind == "word" ? t.word(self.letter_under(c, x, y)) : t.line(c[1])
+            if c[0] < page or c[0] == page and now[0] < r[0] { self.sel := [page, r[1], c[0], now[0]] } else { self.sel := [page, r[0], c[0], now[1]] }
+        }
+        self.damage()
+        return none
+    }
+    proc drag(x, y) {
+        if self.alone { return none }
+        if self.passing != none { return self.passing.drag(x, y) }
+        x := self.real_x(x)
+        if self.grip != none {
+            alloc g := self.grip
+            self.grip := [x, y]
+            if abs(x - self.last[0]) + abs(y - self.last[1]) > theme.px(4) { self.link := none }
+            self.roll_to(self.top + g[1] - y)
+            return self.roll_x(self.left + g[0] - x)
+        }
+        if self.sel == none { return none }
+        if abs(x - self.last[0]) + abs(y - self.last[1]) > theme.px(4) { self.link := none }
+        self.mouse := [x, y]
+        self.stretch_to(x, y)
+        return self.pull()
+    }
+    # While the pointer is held beyond the edge the pages go on.
+    proc pull() {
+        alloc v := self.view()
+        alloc y := self.mouse[1]
+        alloc by := y < v[1] ? y - v[1] : y >= v[1] + v[3] ? y - v[1] - v[3] + 1 : 0
+        if by == 0 or self.pulling { return none }
+        self.pulling := true
+        self.win.after(30, proc() {
+            self.pulling := false
+            if self.win == none or self.win.held == none or self.win.held.id != self.id { return none }
+            self.roll_to(self.top + by // 2 + (by > 0 ? 1 : -1))
+            self.stretch_to(self.mouse[0], self.mouse[1])
+            return self.pull()
+        })
+        return none
+    }
+    alloc pulling := false
+    alloc mouse := [0, 0]
+
+    proc release(x, y, button) {
+        self.grip := none
+        if self.passing != none {
+            alloc k := self.passing
+            self.passing := none
+            return k.release(x, y, button)
+        }
+        alloc l := self.link
+        self.link := none
+        if button == 1 and l != none and self.span() == none and self.on_link != none { self.on_link(l.to) }
+        return none
+    }
+    proc pointer(x, y) {
+        if self.alone or length(self.places) == 0 { return "arrow" }
+        x := self.real_x(x)
+        if self.grip != none { return "move" }
+        if self.link_at(x, y) != none { return "hand" }
+        alloc f := self.field_at(x, y)
+        if f != none and f.open { return f.kind == "text" ? "text" : "hand" }
+        return self.over_text(x, y) ? "text" : "arrow"
+    }
+    proc moved(x, y) {
+        alloc l := self.alone ? none : self.link_at(self.real_x(x), y)
+        alloc f := self.alone or l != none ? none : self.field_at(self.real_x(x), y)
+        if self.on_over != none { self.on_over(l != none ? l.to : f != none ? {field: f} : none) }
+        return none
+    }
+    proc leave() {
+        if self.on_over != none { self.on_over(none) }
+        return super.leave()
+    }
+
+    proc key(name, held) {
+        if length(self.places) == 0 or (held & (core.CTRL | core.ALT)) != 0 { return false }
+        if name == "tab" and not self.alone {
+            alloc f := self.next_field((held & core.SHIFT) != 0 ? -1 : 1)
+            if f != none { self.go_into(f) } else { self.now := -1 }
+            return f != none
+        }
+        # what a field does not want is not for the pages, or one would lose sight of it
+        if self.pen != none and self.pen.focused() { return false }
+        alloc h := self.view()[3]
+        if self.alone {
+            if name in ["right", "down", "pagedown", "space", "enter"] { self.page_by(1)  return true }
+            if name in ["left", "up", "pageup", "backspace"] { self.page_by(-1)  return true }
+        }
+        # from right to left these two come exchanged: see Window.give_key()
+        alloc on := theme.px(self.win.mirrored ? -60 : 60)
+        match name {
+            case "down" { self.roll_to(self.top + theme.px(60)) }
+            case "up" { self.roll_to(self.top - theme.px(60)) }
+            case "pagedown" { self.roll_to(self.top + h - theme.px(40)) }
+            case "pageup" { self.roll_to(self.top - h + theme.px(40)) }
+            case "space" { self.roll_to(self.top + (held == core.SHIFT ? theme.px(40) - h : h - theme.px(40))) }
+            case "home" { self.roll_to(0) }
+            case "end" { self.roll_to(self.all[1]) }
+            case "left" { if self.bar_x.shown { self.roll_x(self.left - on) } else { self.page_by(-1) } }
+            case "right" { if self.bar_x.shown { self.roll_x(self.left + on) } else { self.page_by(1) } }
+            else { return false }
+        }
+        return true
+    }
+
+    proc label() { return self.name }
+    proc value() {
+        if length(self.places) == 0 { return self.says }
+        return say.joined([say.fill("page {1} of {2}", [self.at() + 1, length(self.sizes)]), say.percent(round(self.zoom_now() * 100))])
+    }
+    # The fields that are seen, but for the one that is a widget now.
+    proc parts() {
+        alloc out := []
+        if self.win == none or self.alone { return out }
+        alloc [a, b] := self.seen()
+        alloc v := self.view()
+        for i in a..b {
+            if not has_key(self.fields_on, i) { continue }
+            for f in self.fields_on[i] {
+                if self.pen != none and self.pen.field.id == f.id or f.kind == "button" { continue }
+                alloc p := self.placed(i, f.box)
+                if p[3] <= v[1] or p[1] >= v[1] + v[3] { continue }
+                alloc states := f.kind in ["tick", "one"] and f.value ? ["checked"] : []
+                if not f.open { append(states, "disabled") }
+                append(out, {role: fields.role(f), name: f.label, value: fields.value(f), states: states, rect: self.win.turned_rect([p[0], p[1], p[2] - p[0], p[3] - p[1]]), kids: []})
+            }
+        }
+        return out
+    }
+    # None of them is where the user is: that would be a widget.
+    proc here() { return none }
+}
+
+# "3/15000/0" as ["3", "15000", "0"].
+proc split(key) {
+    alloc out := []
+    alloc from := 0
+    for i in 0..length(key) {
+        if key[i] == "/" {
+            append(out, key[from:i])
+            from := i + 1
+        }
+    }
+    append(out, key[from:])
+    return out
+}
+
+# Four corners as a box, and whether they are one already.
+proc _box(q) {
+    alloc b := [q[0], q[1], q[0], q[1]]
+    for k in 1..4 {
+        alloc x := q[k * 2]
+        alloc y := q[k * 2 + 1]
+        if x < b[0] { b[0] := x }
+        if y < b[1] { b[1] := y }
+        if x > b[2] { b[2] := x }
+        if y > b[3] { b[3] := y }
+    }
+    return b
+}
+proc _is_straight(q) {
+    return (abs(q[0] - q[2]) < 0.5 or abs(q[1] - q[3]) < 0.5) and (abs(q[0] - q[6]) < 0.5 or abs(q[1] - q[7]) < 0.5)
+}
+
+# --- small ones -----------------------------------------------------------------------------------
+
+# Small pages one below the other, with their numbers.
+class Thumbs extends scroll.Rolling {
+    alloc role := "listbox"
+    alloc focusable := true
+    alloc clips := true
+    alloc on_need := none          # proc(), when others are seen
+
+    # fn(i): one was chosen
+    proc init(name, fn) {
+        super.init()
+        self.name := name
+        self.fn := fn
+        self.sizes := []
+        self.names := []
+        self.tops := []
+        self.high := 0
+        self.at := 0
+        self.pics := {}            # page: {w, h, b}, or false
+        self.scale := 0.1
+    }
+    proc set_document(sizes, names) {
+        self.sizes := sizes
+        self.names := names
+        self.pics := {}
+        self.at := 0
+        self.top := 0
+        self.high := 0
+        self.damage()
+        if self.w > 0 { self.arrange() }
+        return none
+    }
+    proc set_at(i) {
+        if i == self.at { return none }
+        self.at := i
+        self.damage()
+        if i < length(self.tops) { self.roll_into(self.tops[i], i + 1 < length(self.tops) ? self.tops[i + 1] : self.high) }
+        return none
+    }
+    proc full_h() { return self.high }
+    proc wide() { return [theme.px(100), theme.px(180)] }
+    proc tall(w) { return [theme.px(100), theme.px(400)] }
+    proc arrange() {
+        alloc wide := 1.0
+        for s in self.sizes { if s[0] > wide { wide := s[0] } }
+        alloc room := self.w - theme.px(scroll.BAR) - theme.px(2) - theme.px(24)
+        alloc scale := core.least_of(room, theme.px(150)) / wide
+        if abs(scale - self.scale) > 0.0005 { self.pics := {} }
+        self.scale := scale
+        self.tops := []
+        alloc y := theme.px(8)
+        for s in self.sizes {
+            append(self.tops, y)
+            y += self.pixels(s[1]) + theme.px(30)
+        }
+        alloc other := y != self.high
+        self.high := y
+        super.arrange()
+        # the page may have been told while this was not to be seen
+        if other and self.at < length(self.tops) { self.roll_into(self.tops[self.at], self.at + 1 < length(self.tops) ? self.tops[self.at + 1] : self.high) }
+        return none
+    }
+    proc pixels(points) { return core.most_of(1, ceil(points * self.scale - 0.01)) }
+    proc roll_to(at) {
+        super.roll_to(at)
+        if self.on_need != none { self.on_need() }
+        return none
+    }
+    proc seen() {
+        alloc n := length(self.tops)
+        if n == 0 { return [0, 0] }
+        alloc low := 0
+        alloc high := n
+        loop low + 1 < high {
+            alloc mid := (low + high) // 2
+            if self.tops[mid] <= self.top { low := mid } else { high := mid }
+        }
+        alloc b := low
+        alloc end := self.top + self.view()[3]
+        loop b < n and self.tops[b] < end { b += 1 }
+        return [low, b]
+    }
+    proc wants() {
+        alloc out := []
+        if self.win == none or not self.usable() { return out }
+        alloc [a, b] := self.seen()
+        for i in a..b {
+            if not has_key(self.pics, i) or type_of(self.pics[i]) == 6 and self.pics[i].old { append(out, [f"small/{i}/{round(self.scale * 100000)}", i, round(self.scale * 100000) / 100000, 0, [0, 0, self.pixels(self.sizes[i][0]), self.pixels(self.sizes[i][1])]]) }
+        }
+        return out
+    }
+    # Something on these pages has changed.
+    proc renew(pages) {
+        for i in pages { if has_key(self.pics, i) and self.pics[i] != false { self.pics[i].old := true } }
+        return none
+    }
+    proc give(key, w, h, b) {
+        alloc p := split(key)
+        if int(p[2]) != round(self.scale * 100000) { return none }
+        if length(self.pics) > 600 { self.pics := {} }
+        self.pics[int(p[1])] := b == none ? false : {w: w, h: h, b: b, old: false}
+        self.damage()
+        return none
+    }
+
+    proc paint() {
+        alloc c := theme.color
+        canvas.fill(self.x, self.y, self.w, self.h, c.window)
+        alloc v := self.view()
+        alloc was := scroll.clip_to(v[0], v[1], v[2], v[3])
+        if was == none { return none }
+        alloc [a, b] := self.seen()
+        for i in a..b {
+            alloc w := self.pixels(self.sizes[i][0])
+            alloc h := self.pixels(self.sizes[i][1])
+            alloc x := v[0] + (v[2] - w) // 2
+            alloc y := v[1] + self.tops[i] - self.top
+            alloc t := theme.px(2)
+            if i == self.at {
+                canvas.round_rect(x - t * 2, y - t * 2, w + t * 4, h + t * 4 + theme.px(20), theme.px(5), 0, self.focused() ? c.pick : c.pick_idle)
+                canvas.frame(x - t, y - t, w + t * 2, h + t * 2, t, c.accent)
+            } else { canvas.frame(x - 1, y - 1, w + 2, h + 2, 1, c.line) }
+            canvas.fill(x, y, w, h, 0xFFFFFFFF)
+            if has_key(self.pics, i) and self.pics[i] != false { lay(self.pics[i].b, self.pics[i].w, self.pics[i].h, x, y) }
+            core.text_in(utf8.cps(self.name_of(i)), "small", v[0], y + h + theme.px(3), v[2], theme.px(16), "center", i == self.at ? c.text : c.muted)
+        }
+        scroll.clip_back(was)
+        return none
+    }
+    proc name_of(i) { return self.names == none or i >= length(self.names) ? f"{i + 1}" : self.names[i] }
+    proc under(x, y) {
+        alloc v := self.view()
+        if x < v[0] or y < v[1] or x >= v[0] + v[2] or y >= v[1] + v[3] { return -1 }
+        alloc [a, b] := self.seen()
+        for i in a..b {
+            alloc top := v[1] + self.tops[i] - self.top
+            if y >= top and y < top + self.pixels(self.sizes[i][1]) + theme.px(22) { return i }
+        }
+        return -1
+    }
+    proc choose(i) {
+        i := core.most_of(0, core.least_of(i, length(self.sizes) - 1))
+        if i < 0 { return none }
+        self.set_at(i)
+        return self.fn(i)
+    }
+    proc press(x, y, button, clicks, held) {
+        if button != 1 { return false }
+        alloc i := self.under(x, y)
+        if i >= 0 { self.choose(i) }
+        return true
+    }
+    proc key(name, held) {
+        if held != 0 or length(self.sizes) == 0 { return false }
+        match name {
+            case "down", "right" { self.choose(self.at + 1) }
+            case "up", "left" { self.choose(self.at - 1) }
+            case "pagedown" { self.choose(self.at + 5) }
+            case "pageup" { self.choose(self.at - 5) }
+            case "home" { self.choose(0) }
+            case "end" { self.choose(length(self.sizes) - 1) }
+            else { return false }
+        }
+        return true
+    }
+    proc value() { return length(self.sizes) == 0 ? "" : self.name_of(self.at) }
+    proc parts() {
+        alloc [a, b] := self.seen()
+        alloc v := self.view()
+        return [{role: "option", name: self.name_of(i), value: "", states: i == self.at ? ["selected"] : [],
+            rect: [v[0], v[1] + self.tops[i] - self.top, v[2], self.pixels(self.sizes[i][1]) + theme.px(22)], kids: []} for i in a..b]
+    }
+}
+
+# --- the contents ---------------------------------------------------------------------------------
+
+# The chapters of a document, those inside of others only while these are open.
+class Contents extends lists.Rows {
+    alloc role := "tree"
+
+    # fn(to): a chapter was chosen
+    proc init(name, fn) {
+        super.init()
+        self.name := name
+        self.go := fn
+        self.fn := proc(k) { return k.at >= 0 ? k.go(k.rows[k.at].to) : none }
+        self.empty := say.of("This document has no list of contents.")
+        self.rows := []
+    }
+    # As about.outline() has it: [{title, to, open, kids}, ...]
+    proc set_outline(list) {
+        self.rows := []
+        self.fill(list, 0, -1)
+        self.at := -1
+        self.top := 0
+        return self.renew()
+    }
+    proc fill(list, depth, up) {
+        for one in list {
+            alloc i := length(self.rows)
+            append(self.rows, {text: one.title, cps: utf8.cps(one.title), depth: depth, up: up, many: length(one.kids) > 0, open: one.open, to: one.to})
+            self.fill(one.kids, depth + 1, i)
+        }
+        return none
+    }
+    # Those of which every one above is open.
+    proc renew() {
+        alloc seen := []
+        alloc out := []
+        for i, r in self.rows {
+            append(seen, r.up < 0 or seen[r.up] and self.rows[r.up].open)
+            if seen[i] { append(out, i) }
+        }
+        self.set_order(out)
+        self.hot_row := -1
+        return self.changed()
+    }
+    proc set_open(i, open) {
+        if self.rows[i].many == false or self.rows[i].open == open { return none }
+        self.rows[i].open := open
+        # what is chosen does not vanish: the one above is chosen instead
+        alloc k := self.at
+        loop k >= 0 and k != i { k := self.rows[k].up }
+        if not open and k == i { self.at := i }
+        return self.renew()
+    }
+    # The chapter that a page belongs to: the last that begins on it or before.
+    # It is shown as chosen, and nothing is opened for it.
+    proc set_page(page) {
+        alloc best := -1
+        for i in self.order {
+            alloc to := self.rows[i].to
+            if type_of(to) == 6 and has_key(to, "page") and to.page <= page and (best < 0 or to.page >= self.rows[best].to.page) {
+                if best < 0 or to.page > self.rows[best].to.page { best := i }
+            }
+        }
+        if self.at >= 0 and best >= 0 {
+            alloc now := self.rows[self.at].to
+            if type_of(now) == 6 and has_key(now, "page") and now.page == self.rows[best].to.page { return none }
+        }
+        if best != self.at { self.set_at(best) }
+        return none
+    }
+
+    proc edge(i) { return theme.px(6 + core.least_of(self.rows[i].depth, 12) * 14) }
+    proc press(x, y, button, clicks, held) {
+        alloc i := self.under(x, y)
+        if button == 1 and i >= 0 and self.rows[i].many {
+            alloc e := self.view()[0] + self.edge(i)
+            if x < e + theme.px(18) {
+                self.set_open(i, not self.rows[i].open)
+                return true
+            }
+        }
+        return super.press(x, y, button, clicks, held)
+    }
+    proc key(name, held) {
+        if held == 0 and self.at >= 0 {
+            alloc r := self.rows[self.at]
+            if name == "right" and r.many {
+                if r.open { return super.key("down", 0) }
+                self.set_open(self.at, true)
+                return true
+            }
+            if name == "left" {
+                if r.many and r.open { self.set_open(self.at, false) } elif r.up >= 0 { self.choose(r.up, 0) }
+                return true
+            }
+        }
+        return super.key(name, held)
+    }
+    proc text_of(i) { return self.rows[i].text }
+    proc paint_cells(i, x, y, w, h, ink, muted) {
+        alloc r := self.rows[i]
+        alloc e := self.edge(i)
+        alloc s := theme.px(12)
+        if r.many { icons.draw(r.open ? "down" : "right", x + e, y + (h - s) // 2, s, muted) }
+        e += theme.px(18)
+        return core.text_in(r.cps, "body", x + e, y, w - e - theme.px(6), h, "start", ink)
+    }
+    proc parts() {
+        alloc out := super.parts()
+        for p in out { p.role := "treeitem" }
+        return out
+    }
+}

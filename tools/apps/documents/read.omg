@@ -1,0 +1,503 @@
+;;;omg
+
+# tools/apps/documents/read.omg
+#
+# The other half of the document viewer: a second process that reads the file
+# and draws its pages, while the window goes on working. A file that is damaged
+# or made to do harm can stop or fill up only that process.
+#
+#     alloc r := Reader(own.again(args), "paper.pdf", proc(m, b) { ... })
+#     r.ask({do: "want", list: [["3/1.5", 3, 1.5, 0, [0, 0, 900, 1200]]]})
+#     loop r.step(20) { ... }              # 20 ms at a time; false: nothing to wait for
+#     r.stop()
+#
+# Both sides send a line of JSON for each thing, and behind that of a picture
+# its pixels. What the window asks for:
+#
+#     {do: "unlock", password}
+#     {do: "want", list}                   pictures: [[key, page, scale, turn, [x0, y0, x1, y1]], ...],
+#                                          the first is the most urgent. What is not
+#                                          in the next such list is not drawn any more
+#     {do: "read", page}                   what is written on it, and its links
+#     {do: "find", id, words, exact, from} on all pages, beginning with `from`
+#     {do: "fill", serial, id, value}      a text, true or false, or the numbers of what is chosen
+#     {do: "reset", names, but}            see Form.reset()
+#     {do: "undo"}, {do: "redo"}
+#     {do: "save", why}                    all of it with what was filled in
+#
+# and what it gets:
+#
+#     {kind: "document", count, sizes, info, outline, labels}
+#     {kind: "locked", wrong}              a password is missing; wrong: that was not it
+#     {kind: "failed", why}                there is nothing to be had
+#     {kind: "picture", key, w, h}         and w * h * 3 bytes: red, green, blue
+#     {kind: "missed", key}                it could not be drawn
+#     {kind: "page", page, text, links}
+#     {kind: "found", id, page, at}        [[from, to], ...], characters of its text
+#     {kind: "searched", id}               that was all
+#     {kind: "form", fields, closed, signed, sums} soon after "document": see field() below
+#     {kind: "filled", serial, fields: [[id, value, said], ...], state, undo, redo}
+#                                          those that look different now. `state` is the same
+#                                          number again when all is as it was before
+#     {kind: "saved", why, state, size}    and that many bytes; or {kind: "unsaved", why, says}
+
+import "std/json" as json
+import "../../pdf/about.omg" as about
+import "../../pdf/document.omg" as document
+import "../../pdf/forms.omg" as forms
+import "../../pdf/looks.omg" as looks
+import "../../pdf/page.omg" as painter
+import "../../pdf/text.omg" as texts
+
+alloc KEPT := 400                      # pages whose text is kept to search in
+alloc MOST := 40_000_000               # pixels of one picture
+alloc ROOM := 64 * 1024 * 1024         # how much larger a file may be than twice what it was
+
+proc plain(e) {
+    alloc at := str_find(e, ": ")
+    return at > 0 and at < 30 ? e[at + 2:] : e
+}
+
+# --- the one that reads -------------------------------------------------------------------
+
+class Worker {
+    # say(message, bytes or none). heard() takes in what was asked meanwhile.
+    proc init(file, say, heard) {
+        self.say := say
+        self.heard := heard
+        self.doc := none
+        self.want := []                # pictures
+        self.now := ""                 # the one that is being drawn
+        self.pages := []               # to read
+        self.form := none
+        self.form_due := false         # nobody has looked for one yet
+        self.fills := []               # what is to be done with it
+        self.search := none            # {id, want, exact, page, left}
+        self.kept := {}                # the text of pages, to search in
+        self.kept_exact := false
+        try {
+            alloc b := file
+            if type_of(file) == 4 {
+                alloc h := file_open(file, "rb")
+                try { b := file_read(h) } finally { file_close(h) }
+            }
+            self.doc := document.open(b)
+            if self.doc.count == 0 and not self.doc.locked and not self.doc.file.named {
+                raise(length(b) == 0 ? "This file is empty." : "This is not a PDF document.")
+            }
+        } except e {
+            self.doc := none
+            say({kind: "failed", why: plain(e)}, none)
+            return none
+        }
+        if self.doc.locked { say({kind: "locked", wrong: false}, none) } else { self.tell() }
+    }
+    proc tell() {
+        alloc d := self.doc
+        d.store.look := proc() { self.look() }
+        self.form_due := true
+        return self.say({
+            kind: "document", count: d.count, sizes: [p.size() for p in d.pages],
+            info: about.info(d), outline: about.outline(d), labels: about.labels(d)
+        }, none)
+    }
+    # While a page is drawn: is it still wanted?
+    proc look() {
+        self.heard()
+        if self.now == "" { return none }
+        for w in self.want {
+            if w[0] == self.now { return none }
+        }
+        raise(painter.STOP)
+    }
+
+    proc take(m) {
+        if self.doc == none { return none }
+        if self.doc.locked and m.do != "unlock" { return none }
+        match m.do {
+            case "unlock" {
+                if not self.doc.locked { return none }
+                alloc fits := false
+                try { fits := self.doc.unlock(m.password) } except e { return self.say({kind: "failed", why: plain(e)}, none) }
+                if fits { self.tell() } else { self.say({kind: "locked", wrong: true}, none) }
+            }
+            case "want" { self.want := m.list }
+            case "read" { append(self.pages, m.page) }
+            # not at once: half of a page may be drawn
+            case "fill", "reset", "undo", "redo", "save" { append(self.fills, m) }
+            case "find" {
+                if m.exact != self.kept_exact {
+                    self.kept := {}
+                    self.kept_exact := m.exact
+                }
+                alloc want := texts.wanted(m.words, m.exact)
+                self.search := length(want) == 0 ? none : {id: m.id, want: want, page: m.from, left: self.doc.count}
+            }
+        }
+        return none
+    }
+
+    # Do one thing. False when there is nothing to do.
+    proc work() {
+        if self.doc == none or self.doc.locked { return false }
+        if length(self.fills) > 0 {
+            alloc m := self.fills[0]
+            self.fills := self.fills[1:]
+            self.fill(m)
+            return true
+        }
+        if length(self.want) > 0 {
+            alloc w := self.want[0]
+            self.draw(w)
+            self.want := [x for x in self.want if x[0] != w[0]]
+            return true
+        }
+        if self.form_due {
+            self.tell_form()
+            return true
+        }
+        if length(self.pages) > 0 {
+            alloc n := self.pages[0]
+            self.pages := self.pages[1:]
+            self.read(n)
+            return true
+        }
+        if self.search != none {
+            self.look_for(self.search)
+            return true
+        }
+        return false
+    }
+    proc draw(w) {
+        alloc [key, n, scale, turn, box] := w
+        self.now := key
+        alloc out := none
+        try {
+            alloc p := self.doc.pages[n]
+            if (box[2] - box[0]) * (box[3] - box[1]) <= MOST { out := self.doc.draw_part(p, scale, turn, box) }
+        } except e {
+            if painter.is_stop(e) {
+                self.now := ""
+                return none
+            }
+        }
+        self.now := ""
+        if out == none { return self.say({kind: "missed", key: key}, none) }
+        alloc px := out.px
+        alloc n3 := length(px) * 3
+        alloc b := bytes_repeat(0, n3)
+        alloc i := 0
+        for c in px {
+            b[i] := c >> 16
+            b[i + 1] := (c >> 8) & 255
+            b[i + 2] := c & 255
+            i += 3
+        }
+        return self.say({kind: "picture", key: key, w: out.w, h: out.h}, b)
+    }
+    proc read(n) {
+        alloc text := none
+        alloc links := []
+        try { text := self.doc.text(self.doc.pages[n]) } except e { text := texts.PageText([]) }
+        try { links := about.links(self.doc, self.doc.pages[n]) } except e { }
+        return self.say({kind: "page", page: n, text: text.packed(), links: links}, none)
+    }
+
+    # --- a form ---
+
+    proc tell_form() {
+        self.form_due := false
+        try { self.form := forms.of(self.doc) } except e { }
+        alloc f := self.form
+        if f == none { return self.say({kind: "form", fields: [], closed: false, signed: false, sums: false}, none) }
+        alloc m := {}                  # of each page
+        alloc list := []
+        for p in f.places {
+            if not has_key(m, p.page) { m[p.page] := self.doc.pages[p.page].matrix(1.0, 0) }
+            append(list, self.field(p, about.placed(m[p.page], p.box)))
+        }
+        return self.say({kind: "form", fields: list, closed: f.closed, signed: f.signed, sums: f.has_sums()}, none)
+    }
+    # A place where something can be filled in. `size` is that of its letters in points, 0 if the
+    # field chooses it.
+    proc field(p, box) {
+        alloc f := self.form
+        alloc kind := p.field.kind
+        alloc out := {id: p.id, page: p.page, box: box, kind: kind, open: f.is_open(p), label: f.label(p), value: f.value(p), said: ""}
+        if kind == "text" {
+            out.size := f.size(p)
+            out.at_right := f.at_right(p)
+            out.many := p.field.has(looks.MANY)
+            out.most := f.most(p)
+        }
+        if kind == "choice" {
+            out.size := f.size(p)
+            out.at_right := f.at_right(p)
+            out.said := f.said(p)
+            out.options := f.options(p)
+            out.folds := p.field.has(looks.COMBO)
+            out.free := p.field.has(looks.COMBO) and p.field.has(looks.FREE)
+            out.several := p.field.has(looks.SEVERAL)
+        }
+        if kind == "one" { out.stays := p.field.has(looks.STAYS) }
+        return out
+    }
+    proc fill(m) {
+        if self.form_due { self.tell_form() }
+        alloc f := self.form
+        if m.do == "save" {
+            alloc b := none
+            alloc why := ""
+            try { b := f == none ? self.doc.file.b : f.saved() } except e { why := plain(e) }
+            if b == none { return self.say({kind: "unsaved", why: m.why, says: why}, none) }
+            return self.say({kind: "saved", why: m.why, state: f == none ? 0 : f.state(), size: length(b)}, b)
+        }
+        alloc now := []
+        alloc serial := has_key(m, "serial") ? m.serial : 0
+        if f != none {
+            try {
+                match m.do {
+                    case "fill" {
+                        if m.id >= 0 and m.id < length(f.places) {
+                            alloc p := f.places[m.id]
+                            now := type_of(m.value) == 4 ? f.write(p, m.value) : type_of(m.value) == 5 ? f.choose(p, m.value) : f.tick(p, m.value)
+                        }
+                    }
+                    case "reset" { now := f.reset(m.names, m.but) }
+                    case "undo" { now := f.undo() }
+                    case "redo" { now := f.redo() }
+                }
+            } except e { }
+        }
+        for p in now { if has_key(self.kept, p.page) { dict_delete(self.kept, p.page) } }
+        return self.say({
+            kind: "filled", serial: serial, fields: [[p.id, f.value(p), p.field.kind == "choice" ? f.said(p) : ""] for p in now],
+            state: f == none ? 0 : f.state(), undo: f != none and length(f.steps) > 0, redo: f != none and length(f.undone) > 0
+        }, none)
+    }
+
+    # One page further.
+    proc look_for(s) {
+        if s.left == 0 {
+            self.search := none
+            return self.say({kind: "searched", id: s.id}, none)
+        }
+        alloc n := s.page
+        s.page := (n + 1) % self.doc.count
+        s.left -= 1
+        alloc key := f"{n}"
+        if not has_key(self.kept, key) {
+            if length(self.kept) >= KEPT { self.kept := {} }
+            alloc f := [[], []]
+            try { f := self.doc.text(self.doc.pages[n]).folded(self.kept_exact) } except e { }
+            self.kept[key] := f
+        }
+        alloc at := texts.search(self.kept[key][0], self.kept[key][1], s.want)
+        if length(at) > 0 { self.say({kind: "found", id: s.id, page: n, at: at}, none) }
+        return none
+    }
+}
+
+# The end of the pipe that this process has.
+class Line {
+    proc init() {
+        self.from := file_open("/dev/stdin", "rb")
+        self.to := file_open("/dev/stdout", "wb")
+        self.rest := to_bytes([])
+        self.asked := []               # what came and was not taken yet
+        self.worker := none
+    }
+    proc say(m, b) {
+        for part in [string_bytes(json.stringify(m) + "\n"), b] {
+            alloc sent := 0
+            loop part != none and sent < length(part) { sent += tcp_write(self.to, part, sent) }
+        }
+        return none
+    }
+    # Take in what is there; ms < 0: wait until there is something.
+    proc hear(ms) {
+        loop length(tcp_poll([self.from], [], ms)[0]) > 0 {
+            alloc b := tcp_read(self.from, 65536)
+            if length(b) == 0 { exit(0) }              # the window is gone
+            self.rest := self.rest + b
+            alloc begin := 0
+            for i, c in self.rest {
+                if c == 10 {
+                    append(self.asked, json.parse(bytes_to_string(self.rest[begin:i])))
+                    begin := i + 1
+                }
+            }
+            self.rest := self.rest[begin:]
+            ms := 0
+        }
+        loop length(self.asked) > 0 and self.worker != none {
+            alloc m := self.asked[0]
+            self.asked := self.asked[1:]
+            self.worker.take(m)
+        }
+        return none
+    }
+}
+
+# The program was started as "PROGRAM --read FILE": do that until the pipe is
+# closed. False when it was started for something else.
+proc serve(args) {
+    if length(args) != 3 or args[1] != "--read" { return false }
+    alloc line := Line()
+    line.worker := Worker(args[2], proc(m, b) { return line.say(m, b) }, proc() { return line.hear(0) })
+    loop true {
+        line.hear(0)
+        if not line.worker.work() { line.hear(-1) }
+    }
+    return true
+}
+
+# --- the one that asks ---------------------------------------------------------------------
+
+class Reader {
+    # helper: how to start this program again. Without one everything is done
+    # here, a piece in each step, and `file` can also be the bytes of one.
+    proc init(helper, file, on) {
+        self.on := on
+        self.p := none
+        self.local := none
+        self.ended := false
+        self.rest := to_bytes([])
+        self.coming := none            # the message whose pixels are on their way
+        self.pixels := none
+        self.at := 0
+        self.waiting := true           # is an answer to come?
+        self.gone := false             # it does not listen any more: step() finds out why
+        self.finding := none           # the id of the search that has not ended
+        self.reading := {}             # pages
+        self.filling := 0              # so many answers about the form are to come
+        self.wanted := {}              # keys
+        self.told := []
+        self.room := ROOM              # for a document that is saved
+        try { self.room += 2 * (type_of(file) == 4 ? file_size(file) : length(file)) } except e { }
+        if helper != none {
+            try { self.p := process_start([*helper, "--read", file], {stdin: "pipe", stdout: "pipe", stderr: "null"}) } except e { }
+        }
+        if self.p == none { self.local := Worker(file, proc(m, b) { append(self.told, [m, b]) }, proc() { return none }) }
+    }
+
+    proc ask(m) {
+        if self.ended { return none }
+        match m.do {
+            case "unlock" { self.waiting := true }
+            case "want" { self.wanted := {w[0]: true for w in m.list} }
+            case "read" { self.reading[f"{m.page}"] := true }
+            case "find" { self.finding := m.words == "" ? none : m.id }
+            case "fill", "reset", "undo", "redo", "save" { self.filling += 1 }
+        }
+        if self.local != none { return self.local.take(m) }
+        alloc b := string_bytes(json.stringify(m) + "\n")
+        alloc sent := 0
+        try {
+            loop sent < length(b) { sent += tcp_write(self.p.stdin, b, sent) }
+        } except e { self.gone := true }
+        return none
+    }
+    # Is something to come?
+    proc busy() { return not self.ended and (self.gone or self.waiting or self.filling > 0 or self.finding != none or length(self.wanted) > 0 or length(self.reading) > 0) }
+
+    # Go on for so many milliseconds. True while something is to come.
+    proc step(ms) {
+        if self.ended { return false }
+        if self.local != none {
+            if length(self.told) == 0 { self.local.work() }
+            loop length(self.told) > 0 {
+                alloc [m, b] := self.told[0]
+                self.told := self.told[1:]
+                self.give(m, b)
+            }
+            return self.busy()
+        }
+        alloc until := time_ms() + ms
+        loop true {
+            alloc left := until - time_ms()
+            alloc wait := self.coming == none ? 0 : left > 2 ? 2 : left
+            if wait < 0 or length(tcp_poll([self.p.stdout], [], wait)[0]) == 0 { return self.busy() }
+            alloc b := to_bytes([])
+            try { b := tcp_read(self.p.stdout, 1048576) } except e { }
+            if length(b) == 0 {
+                self.lost()
+                return false
+            }
+            self.take(b)
+            if self.ended { return false }
+            if time_ms() >= until { return self.busy() }
+        }
+    }
+    proc take(b) {
+        alloc from := 0
+        alloc n := length(b)
+        loop from < n and not self.ended {
+            if self.coming != none {
+                alloc more := length(self.pixels) - self.at
+                if more > n - from { more := n - from }
+                bytes_copy(b, from, self.pixels, self.at, more)
+                from += more
+                self.at += more
+                if self.at == length(self.pixels) {
+                    alloc m := self.coming
+                    self.coming := none
+                    self.give(m, self.pixels)
+                }
+                continue
+            }
+            alloc end := from
+            loop end < n and b[end] != 10 { end += 1 }
+            self.rest := length(self.rest) == 0 ? b[from:end] : self.rest + b[from:end]
+            if end == n { return none }
+            from := end + 1
+            alloc m := none
+            try { m := json.parse(bytes_to_string(self.rest)) } except e { return self.lost() }
+            self.rest := to_bytes([])
+            if m.kind in ["picture", "saved"] {
+                alloc many := m.kind == "saved" ? m.size : m.w < 1 or m.h < 1 or m.w * m.h > MOST ? 0 : m.w * m.h * 3
+                if many < 1 or m.kind == "saved" and many > self.room { return self.lost() }
+                self.coming := m
+                self.pixels := bytes_repeat(0, many)
+                self.at := 0
+            } else { self.give(m, none) }
+        }
+        return none
+    }
+    proc give(m, b) {
+        match m.kind {
+            case "locked", "failed" { self.waiting := false }
+            case "document" {
+                self.waiting := false
+                self.filling += 1      # what there is to fill in is told without being asked
+            }
+            case "form", "filled", "saved", "unsaved" { self.filling -= 1 }
+            case "picture", "missed" { if has_key(self.wanted, m.key) { dict_delete(self.wanted, m.key) } }
+            case "page" { dict_delete(self.reading, f"{m.page}") }
+            case "searched" { if m.id == self.finding { self.finding := none } }
+        }
+        return self.on(m, b)
+    }
+
+    # The other process is gone: it ran out of memory, or somebody ended it.
+    proc lost() {
+        if self.ended { return none }
+        self.stop()
+        return self.on({kind: "failed", why: "There was not enough memory for it, or it is damaged."}, none)
+    }
+    proc stop() {
+        self.ended := true
+        self.local := none
+        if self.p != none {
+            # a program that does not want to hear of its processes has nothing to wait for
+            try {
+                process_stop(self.p.process, true)
+                process_wait(self.p.process, -1)
+            } except e { }
+            tcp_close(self.p.stdout)
+            tcp_close(self.p.stdin)
+            self.p := none
+        }
+        return none
+    }
+}

@@ -20,6 +20,7 @@ so they look and work alike.
 | [`tryout/`](tryout/README.md) | "First try": what works on a computer that OMG OS was started on from a stick, asked and written down |
 | [`backup/`](backup/README.md) | Backups on a USB stick: making them, by themselves too, and getting files back from any version |
 | [`pictures/`](pictures/README.md) | a picture viewer for PNG, JPEG, GIF and WebP files |
+| [`documents/`](documents/README.md) | a viewer for PDF files, with chapters, finding, forms and presentations |
 | [`films/`](films/README.md) | a film player for MP4, MOV, Matroska and WebM files, with subtitles |
 | [`music/`](music/README.md) | a music player for MP3, FLAC, Ogg, Opus, M4A, WAV and AIFF files |
 | [`software/`](software/README.md) | finding, installing, updating and removing programs |
