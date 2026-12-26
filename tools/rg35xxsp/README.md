@@ -13,9 +13,14 @@ emulators of `tools/gb`.
 
 ## A card that starts the handheld by itself
 
-**State:** built, and tried only in QEMU with a model of the handheld
-(`card/qemu`). Nobody has started it on a real RG35XXSP yet, and no speed has
-been measured there.
+**State on 2026-12-26:** it has run on one real RG35XXSP: screen, buttons, sound
+and games work with the small Linux kernel. With the emulators of that day
+Pokemon Red took 2 to 3.5 ms for a picture, Pokemon Emerald about 24 ms, which is
+too slow (a picture may take 16.7 ms). The next version crashed there within
+seconds, with single flipped bits in memory; the cause is most likely the memory's
+voltage (below). The repair, and everything newer, was tried only in QEMU with
+a model of the handheld (`card/qemu`). So was charging: nobody has done that with
+this card in a real one.
 
 What is on it, in the order in which it runs:
 
@@ -34,6 +39,30 @@ answer is kept in `omgos/screen.txt`.
 Each start leaves three files in `omgos/logs`: what the program did and how
 long frames took, the kernel's messages, and the state of the hardware
 (registers, clocks, voltages), which is what OMG OS's own kernel needs to know.
+
+### Voltages, clocks and charging
+
+Only values that an established project uses for this handheld, and never higher
+ones to see whether it helps. The source stands beside each value.
+
+| What | Value | From |
+| ---- | ----- | ---- |
+| memory | LPDDR4 1.1 V, LPDDR3 1.2 V, both 672 MHz | ROCKNIX's two builds of U-Boot for this handheld |
+| processor | up to 1416 MHz at 1.1 V, if the chip's fuses allow it | Linux, `sun50i-h616-cpu-opp.dtsi` |
+| charging | 1024 mA, 4.2 V, no sensor for the battery's heat | Linux, `sun50i-h700-anbernic-rg35xx-2024.dts` |
+
+The loader finds out by training which kind of memory is there and notes it in
+register `0x07000114`. U-Boot then sets 1.1 V for both, as its device tree says;
+`start.cmd` sets 1.2 V again when the note says LPDDR3. The log has a line
+`memory: lpddr3 at 1200 mV`.
+
+### Saves
+
+A handheld is switched off at any moment, and on the FAT of a card a rename is
+several writes. So the program writes `X.sav.new`, and `omg_bare_first.h` makes of
+its `file_rename` something else: mark the new file as whole, write it over
+`X.sav`, remove it. A start finishes what was cut off. `X.sav.bak` is the save
+from before the game was started. A thread waits for the card, not the game.
 
 Build it on Linux (packages: see the beginning of the script):
 
