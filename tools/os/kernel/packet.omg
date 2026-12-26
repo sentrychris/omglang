@@ -1,0 +1,595 @@
+# tools/os/kernel/packet.omg
+#
+# Sockets of the family AF_PACKET (raw-mode x86-64). A program with one sees the frames
+# themselves: those that come in, whoever they are for, and those that go out. And it can
+# send frames that it made. This is how tcpdump, nmap, arping and programs for DHCP work.
+# Only for programs with CAP_NET_RAW.
+#
+# Each socket wants one kind of frame, by the number in its header, or all of them; and at
+# one card, or at each. Only who wants all kinds also sees what goes out. What this machine
+# says to itself is there twice, as on Linux: when it goes out, and when it comes in. Its
+# frames have a header of zeros.
+#
+# One of the type SOCK_DGRAM does not see the header of the frame, and what it sends gets
+# one from us. What was there is in the address that comes with each: struct sockaddr_ll.
+#
+# A socket can have a filter (bpf.omg), and a ring in memory instead of a queue
+# (packet_ring.omg). Linux is the reference (tests/os-net/uframes.omg). There is no ring
+# for sending, and several sockets cannot share the work (PACKET_FANOUT).
+#
+# Everything runs under net_lock, but for what is for tasks.
+
+alloc AF_PACKET         := 17
+alloc SK_PACKET         := 5               # SK_KIND
+alloc PACKET_ALL        := 3               # not a kind of frame, but all of them
+
+# For whom a frame is, in the numbers of Linux.
+alloc FRAME_OURS        := 0
+alloc FRAME_ALL         := 1               # for everybody,
+alloc FRAME_GROUP       := 2
+alloc FRAME_OTHER       := 3               # for another machine,
+alloc FRAME_OUT         := 4               # from this one
+
+# A socket of any other kind has nothing of this. TCP has other things here.
+alloc PK_PROTO          := 1424            # which kind of frame, 0: none
+alloc PK_CARD           := 1432            # at which card, 0: at each
+alloc PK_SEEN           := 1440            # how many it got since the program asked last,
+alloc PK_LOST           := 1448            # for how many there was no room,
+alloc PK_STOOD          := 1456            # and how often its ring stood still
+alloc PK_HAS            := 1464            # PKO_*
+alloc PK_VERSION        := 1472            # of the ring, from 0 on
+alloc PK_RESERVE        := 1480            # bytes that the program wants before each frame there
+alloc PK_TIMES          := 1488            # which clock: only kept, there is one
+alloc PK_MEMBERS        := 1496            # what it wants its card to listen to: PM_*
+alloc PK_RING           := 1504            # a Ring, or 0
+alloc PK_NEXT           := 1512            # its place among all of them (16 bytes)
+
+alloc PKO_COOKED        := 1               # SOCK_DGRAM
+alloc PKO_SAY_MORE      := 2               # a control message with each frame
+alloc PKO_NOT_OUT       := 4               # not what goes out
+alloc PKO_FIRST_CARD    := 8               # these three are only kept: no card here is made of
+alloc PKO_LOSS          := 16              # others, there is no ring for sending,
+alloc PKO_AT_ONCE       := 32              # and no queue
+
+alloc packet_first      := 0               # all of them. 0: nobody listens
+
+# While a program sends a frame: its socket, and what it says the frame is.
+alloc packet_sender     := 0
+alloc packet_says       := 0
+
+# Of the frame that is looked at: TP_*.
+alloc packet_state      := 0
+
+alloc SOL_PACKET        := 263
+alloc PACKET_ADD_MEMBERSHIP := 1
+alloc PACKET_DROP_MEMBERSHIP := 2
+alloc PACKET_RX_RING    := 5
+alloc PACKET_STATISTICS := 6
+alloc PACKET_AUXDATA    := 8
+alloc PACKET_ORIGDEV    := 9
+alloc PACKET_VERSION    := 10
+alloc PACKET_HDRLEN     := 11
+alloc PACKET_RESERVE    := 12
+alloc PACKET_LOSS       := 14
+alloc PACKET_TIMESTAMP  := 17
+alloc PACKET_QDISC_BYPASS := 20
+alloc PACKET_IGNORE_OUTGOING := 23
+
+alloc LL_SIZE           := 20              # a struct sockaddr_ll
+alloc LL_ADDR           := 12              # where in it the address is
+
+proc sock_is_packet(d) {
+    return tk(__peek64(d + FD_FILE), SK_KIND) == SK_PACKET
+}
+
+# === Opening and Naming =============================================================
+
+proc packet_open(type, proto) {
+    net_acquire()
+    alloc sk := sk_new(SK_PACKET, 0)
+    if sk != 0 {
+        tk_set(sk, PK_PROTO, proto)
+        tk_set(sk, PK_HAS, type == SOCK_DGRAM ? PKO_COOKED : 0)
+        chain_put(__addr(packet_first), sk, PK_NEXT)
+    }
+    net_release()
+    return sk == 0 ? NET_ENOMEM : sk
+}
+
+proc packet_close(sk) {
+    net_acquire()
+    chain_out(sk, PK_NEXT)
+    alloc had := tk(sk, PK_MEMBERS) != 0
+    loop tk(sk, PK_MEMBERS) != 0 { packet_part(sk + PK_MEMBERS) }
+    if had { mg_tell_card() }
+    alloc ring := tk(sk, PK_RING)
+    tk_set(sk, PK_RING, 0)
+    net_release()
+    if ring != 0 { pkr_free(ring) }
+    return udp_close(sk)
+}
+
+# A struct sockaddr_ll at `at`. `mac` can be 0.
+proc packet_name(at, proto, card, kind, mac) {
+    __memset(at, 0, LL_SIZE)
+    __poke16(at, AF_PACKET)
+    put_be16(at + 2, proto)
+    __poke32(at + 4, card)
+    if card != 0 {
+        __poke16(at + 8, iface_type(card))
+        __poke8(at + 10, kind)
+        __poke8(at + 11, 6)
+        if mac != 0 { __memcpy(at + LL_ADDR, mac, 6) }
+    }
+    return LL_SIZE
+}
+
+# The one that a program gives, to its buffer. Returns 0 or an error.
+proc packet_name_get(p, uaddr, len) {
+    if len < LL_SIZE or len > 128 {
+        return 0 - EINVAL
+    }
+    alloc buf := __peek64(p + P_BUF)
+    if copy_from_user(__peek64(p + P_AS), buf, uaddr, LL_SIZE) == 0 {
+        return 0 - EFAULT
+    }
+    return __peek16(buf) == AF_PACKET ? 0 : 0 - EINVAL
+}
+
+# Where in the program's buffer the name for the program is made.
+alloc LL_AT             := 64
+
+proc packet_bind(p, sk, uaddr, len) {
+    alloc r := packet_name_get(p, uaddr, len)
+    if r < 0 {
+        return r
+    }
+    alloc buf := __peek64(p + P_BUF)
+    alloc card := to_int(__peek32(buf + 4))
+    if card < 0 or card > iface_count() {
+        return 0 - ENODEV
+    }
+    alloc proto := get_be16(buf + 2)
+    net_acquire()
+    if proto != 0 { tk_set(sk, PK_PROTO, proto) }
+    tk_set(sk, PK_CARD, card)
+    return net_release()
+}
+
+proc packet_name_of(p, sk, uaddr, ulen) {
+    alloc at := __peek64(p + P_BUF) + LL_AT
+    alloc card := tk(sk, PK_CARD)
+    packet_name(at, tk(sk, PK_PROTO), card, 0, card == NET_IFACE ? net_mac : 0)
+    return local_addr_put(p, uaddr, ulen, at, LL_ADDR + (card != 0) * 6)
+}
+
+# === What the Card Listens to =======================================================
+
+# A program can ask for frames that are not for this machine. The same thing can be asked
+# for several times, and has to be given back as often. It ends with the socket.
+alloc PM_NEXT           := 0
+alloc PM_CARD           := 8
+alloc PM_TYPE           := 16              # PM_IS_*
+alloc PM_ADDR           := 24              # an address of 6 bytes, or 0 in all of them
+alloc PM_LEN            := 32              # how long it was
+alloc PM_TIMES          := 40
+alloc PM_SIZE           := 48
+
+alloc PM_IS_GROUP       := 0
+alloc PM_IS_ALL         := 1               # everything there is on the line
+alloc PM_IS_GROUPS      := 2               # all groups
+alloc PM_IS_ADDR        := 3               # what is for another address
+
+# `buf` has a struct packet_mreq: the card, what, and an address with its length.
+proc packet_member(sk, buf, len, join) {
+    if len < 16 or len < 8 + __peek16(buf + 6) {
+        return 0 - EINVAL
+    }
+    alloc card := to_int(__peek32(buf))
+    alloc type := __peek16(buf + 4)
+    alloc size := __peek16(buf + 6)
+    alloc addr := size == 0 ? 0 : __peek64(buf + 8) & ((1 << (min2(size, 6) * 8)) - 1)
+    if join {
+        if card < 1 or card > iface_count() {
+            return 0 - ENODEV
+        }
+        if size > 6 or ((type == PM_IS_GROUP or type == PM_IS_ADDR) and size != 6) {
+            return 0 - EINVAL
+        }
+    }
+    net_acquire()
+    alloc at := sk + PK_MEMBERS
+    loop __peek64(at) != 0 {
+        alloc m := __peek64(at)
+        if __peek64(m + PM_CARD) == card and __peek64(m + PM_TYPE) == type and __peek64(m + PM_ADDR) == addr and __peek64(m + PM_LEN) == size {
+            break
+        }
+        at := m + PM_NEXT
+    }
+    alloc r := 0
+    alloc has := __peek64(at)
+    if join and has != 0 {
+        __poke64(has + PM_TIMES, __peek64(has + PM_TIMES) + 1)
+    } elif join {
+        r := packet_join(sk, card, type, addr, size)
+    } elif has != 0 {
+        packet_part(at)
+    }
+    mg_tell_card()
+    net_release()
+    return r
+}
+
+proc packet_join(sk, card, type, addr, size) {
+    alloc m := kmalloc(PM_SIZE)
+    if m == 0 {
+        return 0 - ENOMEM
+    }
+    __poke64(m + PM_NEXT, tk(sk, PK_MEMBERS))
+    __poke64(m + PM_CARD, card)
+    __poke64(m + PM_TYPE, type)
+    __poke64(m + PM_ADDR, addr)
+    __poke64(m + PM_LEN, size)
+    __poke64(m + PM_TIMES, 1)
+    return tk_set(sk, PK_MEMBERS, m)
+}
+
+# `at` is the word that points to it.
+proc packet_part(at) {
+    alloc m := __peek64(at)
+    alloc times := __peek64(m + PM_TIMES) - 1
+    __poke64(m + PM_TIMES, times)
+    if times > 0 {
+        return 0
+    }
+    __poke64(at, __peek64(m + PM_NEXT))
+    return kfree(m)
+}
+
+# After the groups of the network itself (mg_tell_card).
+proc packet_tell_card() {
+    alloc hear := CARD_HEARS_US
+    alloc sk := packet_first
+    loop sk != 0 {
+        alloc m := tk(sk, PK_MEMBERS)
+        loop m != 0 {
+            if __peek64(m + PM_CARD) == NET_IFACE {
+                alloc type := __peek64(m + PM_TYPE)
+                if type == PM_IS_GROUP { card_group_add(m + PM_ADDR) }
+                if type == PM_IS_GROUPS { hear := max2(hear, CARD_HEARS_GROUPS) }
+                if type == PM_IS_ALL or type == PM_IS_ADDR { hear := CARD_HEARS_ALL }
+            }
+            m := __peek64(m + PM_NEXT)
+        }
+        sk := tk(sk, PK_NEXT)
+    }
+    return card_hear(hear)
+}
+
+# How many programs want everything at a card: for ip -d link.
+proc packet_curious(card) {
+    alloc n := 0
+    alloc sk := packet_first
+    loop sk != 0 {
+        alloc m := tk(sk, PK_MEMBERS)
+        loop m != 0 {
+            n += __peek64(m + PM_CARD) == card and __peek64(m + PM_TYPE) == PM_IS_ALL
+            m := __peek64(m + PM_NEXT)
+        }
+        sk := tk(sk, PK_NEXT)
+    }
+    return n
+}
+
+# === Frames =========================================================================
+
+# For whom a frame is that came in at the card with the address `mine`.
+proc frame_kind(frame, mine) {
+    if __peek32(frame) == __peek32(mine) and __peek16(frame + 4) == __peek16(mine + 4) {
+        return FRAME_OURS
+    }
+    if __peek32(frame) == 0xFFFFFFFF and __peek16(frame + 4) == 0xFFFF and mine != addr_any {
+        return FRAME_ALL                    # inside this machine this is an address like others
+    }
+    return (__peek8(frame) & 1) != 0 ? FRAME_GROUP : FRAME_OTHER
+}
+
+# The same for a packet, by its IP header.
+proc frame_kind_to(h) {
+    if __lsr(__peek8(h), 4) == 6 {
+        return __peek8(h + 24) == 0xFF ? FRAME_GROUP : FRAME_OURS
+    }
+    alloc dst := get_be32(h + 16)
+    if __lsr(dst, 28) == 14 {
+        return FRAME_GROUP
+    }
+    return net_is_broadcast(dst) ? FRAME_ALL : FRAME_OURS
+}
+
+# What is in it. Small numbers there are a length, and then it is something very old.
+proc frame_proto(frame, len) {
+    alloc type := get_be16(frame + 12)
+    if type >= 0x0600 {
+        return type
+    }
+    return len >= ETH_HDR + 2 and __peek16(frame + ETH_HDR) == 0xFFFF ? 1 : 4
+}
+
+# Every socket that wants the frame gets it. Only if packet_first is not 0.
+proc packet_seen(frame, len, card, kind, proto, state) {
+    bpf_link := frame
+    bpf_net := frame + ETH_HDR
+    bpf_card := card
+    bpf_kind := kind
+    bpf_proto := proto
+    packet_state := state
+    alloc sk := packet_first
+    loop sk != 0 {
+        alloc wants := tk(sk, PK_PROTO)
+        alloc at := tk(sk, PK_CARD)
+        alloc takes := wants != 0 and (at == 0 or at == card)
+        if kind == FRAME_OUT {
+            takes := takes and wants == PACKET_ALL and sk != packet_sender and (tk(sk, PK_HAS) & PKO_NOT_OUT) == 0
+        } else {
+            takes := takes and (wants == PACKET_ALL or wants == proto)
+        }
+        if takes { packet_take(sk, frame, len) }
+        sk := tk(sk, PK_NEXT)
+    }
+    return 0
+}
+
+# What goes out at the network card.
+proc packet_out(frame, len) {
+    alloc proto := packet_sender != 0 ? packet_says : get_be16(frame + 12)
+    return packet_seen(frame, len, NET_IFACE, FRAME_OUT, proto, 0)
+}
+
+proc packet_take(sk, frame, len) {
+    if (tk(sk, PK_HAS) & PKO_COOKED) != 0 {
+        frame += ETH_HDR
+        len -= ETH_HDR
+    }
+    alloc keep := len
+    if tk(sk, SK_CODE) != 0 {
+        keep := min2(bpf_run(tk(sk, SK_CODE), frame, len), len)
+        if keep == 0 {
+            return 0
+        }
+    }
+    if tk(sk, PK_RING) != 0 {
+        return pkr_put(sk, tk(sk, PK_RING), frame, len, keep)
+    }
+    # As with datagrams there is room as long as what waits is not more than what may wait.
+    alloc d := 0
+    if tk(sk, SK_RX_BYTES) <= udp_room(sk) { d := kmalloc(DG_HDR + keep) }
+    if d == 0 {
+        tk_set(sk, PK_LOST, tk(sk, PK_LOST) + 1)
+        return tk_set(sk, SK_RX_LOST, tk(sk, SK_RX_LOST) + 1)
+    }
+    __memset(d, 0, DG_HDR)
+    __poke64(d + 8, keep)
+    __poke64(d + DG_IFACE, bpf_card)
+    __poke64(d + DG_TIME, wall_ns())
+    __poke64(d + DG_LOST, tk(sk, SK_RX_LOST))
+    packet_name(d + DG_FRAME, bpf_proto, bpf_card, bpf_kind, bpf_link + 6)
+    __poke32(d + DG_STATE, packet_state)
+    __poke32(d + DG_LONG, len)
+    mem_copy(d + DG_HDR, frame, keep)
+    tk_set(sk, PK_SEEN, tk(sk, PK_SEEN) + 1)
+    return dg_join(sk, d, keep)
+}
+
+# In a datagram that is a frame: its struct sockaddr_ll, instead of the addresses, what is
+# to be said about it, and how long it was before the filter.
+alloc DG_FRAME          := DG_PORT
+alloc DG_STATE          := DG_TOS
+alloc DG_LONG           := DG_TOS + 4
+
+# === For Programs ===================================================================
+
+# The control message about a frame that has come: a struct tpacket_auxdata.
+proc packet_say_more(p, sk, d) {
+    if (tk(sk, PK_HAS) & PKO_SAY_MORE) == 0 {
+        return 0
+    }
+    alloc data := __peek64(p + P_BUF) + CTL_ONE + 16
+    alloc cooked := (tk(sk, PK_HAS) & PKO_COOKED) != 0
+    __memset(data, 0, 20)
+    __poke32(data, __peek32(d + DG_STATE) | TP_THERE)
+    __poke32(data + 4, __peek32(d + DG_LONG))
+    __poke32(data + 8, __peek64(d + 8))
+    __poke16(data + 14, cooked ? 0 : ETH_HDR)
+    return control_give(p, SOL_PACKET, PACKET_AUXDATA, 20)
+}
+
+# Send one frame, or, with SOCK_DGRAM, what goes into one.
+proc packet_send(p, sk, at, n, list, uaddr, len) {
+    alloc buf := __peek64(p + P_BUF)
+    alloc size := pieces_size(p, at, n, list)
+    if size < 0 {
+        return size
+    }
+    alloc card := tk(sk, PK_CARD)
+    alloc proto := tk(sk, PK_PROTO)
+    alloc cooked := (tk(sk, PK_HAS) & PKO_COOKED) != 0
+    alloc room := cooked * ETH_HDR          # for the header that we make
+    alloc to := 0                           # an Ethernet address,
+    alloc named := 0                        # and whether the program has given one
+    if uaddr != 0 {
+        alloc r := packet_name_get(p, uaddr, len)
+        if r < 0 {
+            return r
+        }
+        if len < LL_ADDR + __peek8(buf + 11) {
+            return 0 - EINVAL
+        }
+        proto := get_be16(buf + 2)
+        card := to_int(__peek32(buf + 4))
+        named := __peek8(buf + 11) != 0
+        to := named ? __peek64(buf + LL_ADDR) : 0
+    }
+    if card < 1 or card > iface_count() {
+        return 0 - ENXIO
+    }
+    if size + room > iface_mtu(card) + ETH_HDR {
+        return NET_EMSGSIZE
+    }
+    if size + room < ETH_HDR or (cooked and named == 0 and card != IFACE_LO) {
+        return 0 - EINVAL
+    }
+    alloc frame := kmalloc(size + room)
+    if frame == 0 {
+        return NET_ENOBUFS
+    }
+    alloc r := pieces_copy(p, at, n, list, frame + room, size, 0)
+    if r == 0 {
+        if cooked {
+            __memset(frame, 0, ETH_HDR)
+            __poke32(frame, to)
+            __poke16(frame + 4, __lsr(to, 32))
+            if card == NET_IFACE { __memcpy(frame + 6, net_mac, 6) }
+            put_be16(frame + 12, proto)
+        } elif proto == 0 or proto == PACKET_ALL {
+            proto := get_be16(frame + 12)
+        }
+        r := packet_go(sk, frame, size + room, card, proto)
+    }
+    kfree(frame)
+    return r < 0 ? r : size
+}
+
+proc packet_go(sk, frame, len, card, proto) {
+    net_acquire()
+    alloc r := 1
+    if card == NET_IFACE { net_wait_for_card(1) }
+    packet_sender := sk
+    packet_says := proto
+    if card == IFACE_LO {
+        r := lo_put(frame + ETH_HDR, len - ETH_HDR, IFACE_LO, 1)
+    } elif net_send_frame(frame, len) == 0 {
+        r := NET_ENOBUFS
+    }
+    packet_sender := 0
+    net_release()
+    return r
+}
+
+# --- Options ------------------------------------------------------------------------
+
+proc packet_turn(sk, bit, on) {
+    alloc had := tk(sk, PK_HAS) & (-1 ^ bit)
+    return tk_set(sk, PK_HAS, on ? had | bit : had)
+}
+
+# What options only turn on or off, or 0.
+proc packet_bit(name) {
+    if name == PACKET_AUXDATA { return PKO_SAY_MORE }
+    if name == PACKET_ORIGDEV { return PKO_FIRST_CARD }
+    if name == PACKET_LOSS { return PKO_LOSS }
+    if name == PACKET_QDISC_BYPASS { return PKO_AT_ONCE }
+    if name == PACKET_IGNORE_OUTGOING { return PKO_NOT_OUT }
+    return 0
+}
+
+proc opt_packet(sk, name, v, buf, len) {
+    if name == PACKET_ADD_MEMBERSHIP or name == PACKET_DROP_MEMBERSHIP {
+        return packet_member(sk, buf, len, name == PACKET_ADD_MEMBERSHIP)
+    }
+    if name == PACKET_RX_RING { return pkr_set(sk, buf, len) }
+    alloc bit := packet_bit(name)
+    if bit == 0 and name != PACKET_VERSION and name != PACKET_RESERVE and name != PACKET_TIMESTAMP {
+        return 0 - ENOPROTOOPT
+    }
+    if len < 4 or (len > 4 and name != PACKET_AUXDATA and name != PACKET_ORIGDEV) {
+        return 0 - EINVAL
+    }
+    if name == PACKET_IGNORE_OUTGOING and (v < 0 or v > 1) {
+        return 0 - EINVAL
+    }
+    if name == PACKET_TIMESTAMP { return tk_set(sk, PK_TIMES, v) }
+    if name == PACKET_VERSION and (v < 0 or v > 2) or name == PACKET_RESERVE and v < 0 {
+        return 0 - EINVAL
+    }
+    if tk(sk, PK_RING) != 0 and (bit == 0 or bit == PKO_LOSS) {
+        return 0 - EBUSY
+    }
+    if bit != 0 { return packet_turn(sk, bit, v != 0) }
+    return tk_set(sk, name == PACKET_VERSION ? PK_VERSION : PK_RESERVE, v)
+}
+
+# As ask_socket. `uval` is where the program has its question, for the one that has one.
+proc ask_packet(p, sk, name, buf, uval, room) {
+    if packet_bit(name) != 0 { return ask_say(buf, (tk(sk, PK_HAS) & packet_bit(name)) != 0) }
+    if name == PACKET_STATISTICS {
+        net_acquire()
+        __poke32(buf, tk(sk, PK_SEEN) + tk(sk, PK_LOST))
+        __poke32(buf + 4, tk(sk, PK_LOST))
+        __poke32(buf + 8, tk(sk, PK_STOOD))
+        tk_set(sk, PK_SEEN, 0)
+        tk_set(sk, PK_LOST, 0)
+        tk_set(sk, PK_STOOD, 0)
+        net_release()
+        return tk(sk, PK_VERSION) == RING_BLOCKS ? 12 : 8
+    }
+    if name == PACKET_VERSION { return ask_say(buf, tk(sk, PK_VERSION)) }
+    if name == PACKET_RESERVE { return ask_say(buf, tk(sk, PK_RESERVE)) }
+    if name == PACKET_TIMESTAMP { return ask_say(buf, tk(sk, PK_TIMES)) }
+    if name == PACKET_HDRLEN {
+        if room < 4 {
+            return 0 - EINVAL
+        }
+        if copy_from_user(__peek64(p + P_AS), buf, uval, 4) == 0 {
+            return 0 - EFAULT
+        }
+        alloc version := __peek32(buf)
+        return version > RING_BLOCKS ? 0 - EINVAL : ask_say(buf, pkr_head_size(version))
+    }
+    return 0 - ENOPROTOOPT
+}
+
+# Whether there is something to read, for poll.
+proc packet_ready(sk) {
+    alloc flags := hal_irq_save()
+    alloc ring := tk(sk, PK_RING)
+    alloc yes := tk(sk, SK_RX_COUNT) > 0
+    if ring != 0 { yes := yes or pkr_has(ring) }
+    hal_irq_restore(flags)
+    return yes
+}
+
+# /proc/net/packet
+proc tab_packet(t) {
+    text_say(t, "sk               RefCnt Type Proto  Iface R Rmem   User   Inode\n")
+    if net_ready == 0 {
+        return 0
+    }
+    net_acquire()
+    alloc sk := sk_first()
+    loop sk != 0 {
+        if tk(sk, SK_KIND) == SK_PACKET {
+            alloc runs := tk(sk, PK_PROTO) != 0
+            text_say(t, "0000000000000000 ")
+            tab_left(t, 2 + runs, 6)
+            tab_left(t, (tk(sk, PK_HAS) & PKO_COOKED) != 0 ? SOCK_DGRAM : SOCK_RAW, 4)
+            text_hex(t, tk(sk, PK_PROTO), 4, HEX_LOWER)
+            text_say(t, "   ")
+            tab_left(t, tk(sk, PK_CARD), 5)
+            tab_left(t, runs, 1)
+            tab_left(t, tk(sk, SK_RX_BYTES), 6)
+            tab_left(t, owner_uid(tk(sk, SK_USER)), 6)
+            tab_left(t, tk(sk, SK_NUMBER), 6)
+            text_char(t, 10)
+        }
+        sk := sk_after(sk)
+    }
+    return net_release()
+}
+
+# A number, filled up with spaces on its right, and one more.
+proc tab_left(t, n, width) {
+    alloc from := __peek64(t + T_LEN)
+    text_dec(t, n)
+    loop __peek64(t + T_LEN) - from < width and __peek64(t + T_FAILED) == 0 { text_char(t, 32) }
+    return text_char(t, 32)
+}
