@@ -1596,6 +1596,78 @@ exec 8>&-
 osb_stop
 }
 
+# === Older USB controllers ==================================================
+#
+# EHCI for fast devices, with UHCI (Intel) or OHCI (AMD) beside it for slow ones. What
+# QEMU does not have, a hub that translates for slow devices, is in tests/os/usb_old.omg.
+osb_part_oldusb() {
+section "OMG-OS: USB controllers from before xHCI"
+local intel="-device ich9-usb-ehci1,id=usb,addr=1d.7,multifunction=on"
+intel="$intel -device ich9-usb-uhci1,masterbus=usb.0,firstport=0,addr=1d.0,multifunction=on"
+intel="$intel -device ich9-usb-uhci2,masterbus=usb.0,firstport=2,addr=1d.1"
+local stick="if=none,id=os,format=raw,snapshot=on,file=$osb_img"
+
+(
+    osb_start old-full - -M q35 "${osb_audio[@]}" "${osb_full[@]}" -device usb-ehci,id=usb \
+        -drive "$stick" -device usb-storage,drive=os,bus=usb.0
+    osb_wait '^\[OMG-OS\] Console ready'
+    osb_stop
+) &
+if [ -n "$osb_ovmf" ]; then
+    (
+        # shellcheck disable=SC2086
+        osb_start old-uefi - -M q35,i8042=off -smp 4 -bios "$osb_ovmf" $intel -device usb-ehci,id=more \
+            -fw_cfg "name=opt/omgos/cmdline,string=console=serial" \
+            -drive "$stick" -device usb-storage,drive=os,bus=usb.0,port=1 \
+            -device usb-kbd,usb_version=1,bus=usb.0,port=2 -device usb-mouse,usb_version=1,bus=usb.0,port=3
+        osb_wait '^\[OMG-OS\] Console ready' && osb_wait '^\[OMG-OS\] USB .* keyboard$' \
+            && osb_wait '^\[OMG-OS\] USB .* mouse$' && osb_type "echo 42" && osb_wait '^\[TERM\] 42$'
+        echo "$?" > "$OSB_W/old-uefi.res"
+        osb_stop
+    ) &
+fi
+
+cp "$osb_img" "$OSB_W/old-usb.img"
+osb_start old-usb - -M q35,i8042=off -fw_cfg "name=opt/omgos/cmdline,string=console=serial" \
+    -device usb-ehci,id=usb -device pci-ohci,id=slow \
+    -blockdev "driver=raw,node-name=stick,file.driver=file,file.locking=off,file.filename=$OSB_W/old-usb.img" \
+    -blockdev "driver=raw,node-name=again,file.driver=file,file.locking=off,file.filename=$OSB_W/old-usb.img" \
+    -device usb-storage,id=st1,drive=stick,bus=usb.0 -device usb-hub,bus=slow.0,port=1 \
+    -device usb-kbd,id=kbd,bus=slow.0,port=1.2 -device usb-mouse,bus=slow.0,port=2
+osb_wait '^\[OMG-OS\] Console ready' && osb_wait '^\[OMG-OS\] USB .* keyboard$' \
+    && osb_type "write old.txt on a stick" && osb_wait '^\[TERM\] Saved' \
+    && osb_type "reboot" && osb_wait '^\[OMG-OS\] Console ready' 2 && osb_wait '^\[OMG-OS\] USB .* keyboard$' 2 \
+    && osb_type "cat old.txt" && osb_wait '^\[TERM\] on a stick$'
+assert_eq "started from a stick, with a keyboard behind a hub: a file outlasts a restart" "0" "$?"
+osb_monitor "device_del kbd"
+osb_wait 'keyboard unplugged$'
+osb_plug "usb-kbd,bus=slow.0,port=1.3"
+osb_wait '^\[OMG-OS\] USB .*, keyboard$' 3 && osb_type "echo 54" && osb_wait '^\[TERM\] 54$'
+assert_eq "another keyboard can be plugged in instead" "0" "$?"
+osb_monitor "device_del st1"
+osb_wait 'disk unplugged$'
+osb_type "write lost.txt gone"
+osb_wait '^\[TERM\] Error writing'
+assert_eq "without the stick nothing is reported as saved" "0" "$?"
+osb_plug "usb-storage,id=st2,drive=again,bus=usb.0"
+osb_wait '^\[TERM\] The files on the USB disk can be used now' && osb_type "write back.txt again" \
+    && osb_wait '^\[TERM\] Saved' 2
+assert_eq "and plugged in again it can be written to" "0" "$?"
+osb_stop
+
+wait
+osb_verdict=$(osb_result "$OSB_W/old-full.log")
+case "$osb_verdict" in
+    # These controllers have no interrupt here, so nobody can see one of the disk.
+    *"RESULT PASS "*" fail=0 skip=1") pass "a stick on EHCI, self-test with all but the disk's interrupt: ${osb_verdict#*RESULT }" ;;
+    *) fail "a stick on EHCI, self-test with all but the disk's interrupt" "$osb_verdict $(osb_tail "$OSB_W/old-full.log")" ;;
+esac
+if [ -n "$osb_ovmf" ]; then
+    assert_eq "started by UEFI from there, with a slow keyboard that EHCI hands on to UHCI" "0" "$(cat "$OSB_W/old-uefi.res")"
+fi
+assert_eq "nothing else went wrong" "" "$(grep -h 'PANIC\|BUG' "$OSB_W"/old-u*.log)"
+}
+
 # === USB sticks =============================================================
 osb_part_sticks() {
 section "OMG-OS: USB sticks"
@@ -4127,7 +4199,7 @@ osb_stop
 }
 
 osb_part() { "osb_part_$1"; }
-side_by_side osb_part ${OS_BOOT:-main programs spawn storm maps threads calls clock screen first terminal files machines sata nvme virtio vscsi usb sticks liar fat large foreign gpt install choose update beside crypt cryptupdate power acpi rest network cores uefi sound usbsound usbfiles phones panic broken}
+side_by_side osb_part ${OS_BOOT:-main programs spawn storm maps threads calls clock screen first terminal files machines sata nvme virtio vscsi usb oldusb sticks liar fat large foreign gpt install choose update beside crypt cryptupdate power acpi rest network cores uefi sound usbsound usbfiles phones panic broken}
 assert_eq "no line was waited for in vain" "" "$(cat "$OSB_W/in-vain" 2>/dev/null)"
 
 trap - PIPE
