@@ -109,10 +109,10 @@ What is compared with what: [tests/draw/README.md](../../tests/draw/README.md).
 ### Where the fonts are
 
 A program looks for the fonts in the folder that `OMG_FONTS` names, in
-`fonts` beside itself or in the folder it was started from, in
-`tools/draw/fonts` of the repository around either, and in
-`/usr/share/fonts/omg` and `/usr/local/share/fonts/omg`. Where it finds
-none it takes the system's. With `OMG_FONTS` set, `pick()` takes fonts
+`fonts` beside itself, in `tools/draw/fonts` of the repository around it, in
+`/usr/share/fonts/omg` and `/usr/local/share/fonts/omg`, and only then
+around the place where it was built and the folder it was started from,
+which could be anybody's. Where it finds none it takes the system's. With `OMG_FONTS` set, `pick()` takes fonts
 from there only.
 
 ## Pictures as bytes
