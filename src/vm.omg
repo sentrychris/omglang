@@ -746,15 +746,15 @@ proc resolve_slice_bound(v, default_val) {
 # string concat, list concat, int/float promotion, structural equality,
 # string lexicographic compare, and so on.
 
-# Signal an error from inside step(). We avoid raising it directly because
-# the run-loop's try/except interacts badly with re-raises across nested
-# call frames in the OMG runtime; a sentinel flag is reliable.
+# Raise an error of the program, with its kind in front, from inside step(). The
+# `try` in run() catches what panic() makes of it and hands it to vm_error_text,
+# which finds the text here as it was: a program can raise kinds of its own, and
+# they need not look like one.
+alloc vm_signalled := ""
+
 proc signal_error(msg) {
-    # Used to set vm_pending_error directly and rely on run() to poll
-    # the flag after each step(). Now that run() amortises one try
-    # over a batch of opcodes, fall through to a real panic instead —
-    # the outer except captures the message and the pre-set vm_err_pc.
     vm_err_pc := vm_pc
+    vm_signalled := msg
     panic(msg)
 }
 
@@ -849,6 +849,33 @@ proc vm_trace_line(pc, name) {
     return "  File \"" + loc[0] + "\", line " + loc[1] + ", in " + name + "\n"
 }
 
+# Where the error that was caught last came from: [pc, name] from the proc with the
+# `try` to the one that raised it, and the text of the error. One that is raised
+# again is shown with them, and not as if it began there.
+alloc vm_trail := []
+alloc vm_trail_text := ""
+alloc vm_again := false        # is the error under way one that is raised again?
+alloc VM_TRAIL_MAX := 32
+
+proc vm_frame_name(frames) {
+    return frames > 0 ? vm_display_name(vm_frames[frames - 1][0]) : "<top-level>"
+}
+
+# The error `msg` goes from here to a `try` with `depth` frames.
+proc vm_note_trail(msg, depth) {
+    alloc old := vm_again ? vm_trail : [[vm_err_pc, vm_frame_name(vm_frames_top)]]
+    alloc out := []
+    alloc i := vm_frames_top - (VM_TRAIL_MAX - length(old))
+    if i < depth { i := depth }
+    loop i < vm_frames_top {
+        append(out, [vm_frames[i][1], vm_frame_name(i)])
+        i := i + 1
+    }
+    vm_trail := out + old
+    vm_trail_text := msg
+    vm_again := false
+}
+
 proc vm_format_traceback(err_pc, msg) {
     alloc out := "Traceback (most recent call last):\n"
     alloc nf := vm_frames_top
@@ -865,11 +892,9 @@ proc vm_format_traceback(err_pc, msg) {
     }
     # Error site: pc is err_pc, function is whichever frame we're
     # currently inside (or top-level for zero-frame errors).
-    alloc cur_fn := "<top-level>"
-    if nf > 0 {
-        cur_fn := vm_display_name(vm_frames[nf - 1][0])
+    for [pc, name] in vm_again ? vm_trail : [[err_pc, vm_frame_name(nf)]] {
+        out := out + vm_trace_line(pc, name)
     }
-    out := out + vm_trace_line(err_pc, cur_fn)
     out := out + msg
     return out
 }
@@ -1066,9 +1091,11 @@ proc step_inner() {
             signal_error("ValueError: " + msg)
         } elif kind == 5 {
             signal_error("ModuleImportError: " + msg)
-        } elif kind == 6 {
-            # an error that comes again after `finally`, with its kind in front
-            signal_error(msg)
+        } elif kind >= 6 {
+            # One that comes again, after `finally` or by `raise()`, or one with a
+            # kind of the program's own: it is in front of the text already.
+            vm_again := kind == 6 and msg == vm_trail_text
+            signal_error("" + msg)
         } else {
             signal_error("RuntimeError: " + msg)
         }
@@ -1208,9 +1235,8 @@ proc step_inner() {
             return false
         }
         if (bname == "raise" or bname == "panic") and bargc == 1 {
-            # panic puts a kind of its own in front, which
-            # vm_error_text takes off again.
-            panic("RuntimeError: " + bargs[0])
+            vm_pc := vm_pc - 1
+            signal_error("RuntimeError: " + bargs[0])
         }
         vm_push(call_builtin(bname, bargs))
         return false
@@ -1243,6 +1269,7 @@ proc unwind_to_block(err) {
     alloc saved_env_depth := block[2]
     alloc saved_ret_depth := block[3]
     alloc saved_frame_depth := block[4]
+    vm_note_trail(err, saved_frame_depth)
     # Walk vm_env_stack back to saved_env_depth, restoring vm_env to the
     # frame at each pop so the handler runs with the right local scope.
     loop vm_env_stack_top > saved_env_depth {
@@ -1256,9 +1283,9 @@ proc unwind_to_block(err) {
     vm_pc := target_pc
 }
 
-# The error a program sees for one this VM caught. The panics of the VM
-# itself carry a kind in their text, "TypeError: ...", and panic() puts
-# "RuntimeError: " before it; that goes. An error the host raised as a
+# The error a program sees for one this VM caught. Those of signal_error, and the
+# panics of the VM itself, carry a kind in their text, "TypeError: ...", and
+# panic() puts "RuntimeError: " before it; that goes. An error the host raised as a
 # RuntimeError, such as running out of stack, keeps it.
 proc vm_error_text(err) {
     alloc prefix := "RuntimeError: "
@@ -1267,6 +1294,11 @@ proc vm_error_text(err) {
         return err
     }
     alloc text := err[n:]
+    alloc signalled := vm_signalled
+    vm_signalled := ""
+    if text == signalled {
+        return text
+    }
     alloc a := str_find(text, ": ")
     if a > 5 and text[a - 5:a] == "Error" and str_find(text[0:a], " ") < 0 {
         return text

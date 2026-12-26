@@ -2492,7 +2492,7 @@ export const RAISERS: readonly BuiltinDoc[] = [
         params: [{ name: 'message', doc: 'What went wrong.' }],
         minArgs: 0, maxArgs: 1,
         summary: 'Raises a RuntimeError with the given message.',
-        details: 'Inside `try` the error goes to the `except` block, as the string `"RuntimeError: message"`. Uncaught, the program prints a traceback and exits with status 1. `panic` and `raise` are the same thing.',
+        details: 'Inside `try` the error goes to the `except` block, as the string `"RuntimeError: message"`. Uncaught, the program prints a traceback and exits with status 1. `raise(message)` is the same thing.',
         returns: 'Does not return.',
         returnType: 'never',
         example: 'proc divide(a, b) {\n    if b == 0 {\n        panic("division by zero")\n    }\n    return a / b\n}\n\ntry {\n    emit divide(10, 0)\n} except err {\n    emit err                  # → RuntimeError: division by zero\n}',
@@ -2501,14 +2501,17 @@ export const RAISERS: readonly BuiltinDoc[] = [
     b({
         name: 'raise',
         category: 'Errors',
-        signatures: ['raise(message)'],
-        params: [{ name: 'message', doc: 'What went wrong.' }],
-        minArgs: 0, maxArgs: 1,
-        summary: 'Raises a RuntimeError with the given message. The same as `panic`.',
-        details: 'Inside `try` the error goes to the `except` block, as the string `"RuntimeError: message"`. Uncaught, the program prints a traceback and exits with status 1.',
+        signatures: ['raise(message)', 'raise(kind, message)', 'raise()'],
+        params: [
+            { name: 'kind', doc: 'The kind of the error: a name such as `"ValueError"`, or one of your own. Without it the kind is RuntimeError.' },
+            { name: 'message', doc: 'What went wrong.' }
+        ],
+        minArgs: 0, maxArgs: 2,
+        summary: 'Raises an error with the given message, of the given kind.',
+        details: 'Inside `try` the error goes to the `except` block, as the string `"Kind: message"`. Uncaught, the program prints a traceback and exits with status 1.\n\n`raise()` inside an `except` block raises the error that was caught again, as if it had not been: a traceback shows where it began.',
         returns: 'Does not return.',
         returnType: 'never',
-        example: 'try {\n    raise("not today")\n} except err {\n    emit err                  # → RuntimeError: not today\n}',
+        example: 'proc port(text) {\n    alloc n := int(text)\n    if n > 65535 { raise("ValueError", "no such port: " + n) }\n    return n\n}\n\ntry {\n    emit port("70000")\n} except err: ValueError {\n    emit err                  # → ValueError: no such port: 70000\n}',
         see: ['panic']
     })
 ];

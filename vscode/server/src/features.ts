@@ -12,6 +12,7 @@ import { BUILTINS, BuiltinDoc, RAISERS, RAW_OPS, RESERVED_GLOBALS, callable, raw
 import { Inference, Resolved, Value } from './infer';
 import { HEADER_DOC, OPERATOR_DOCS, keywordDoc } from './language';
 import { Token, isKeyword, offsetAt, positionAt, tokenize } from './lexer';
+import { ERROR_KINDS } from './parser';
 import {
     builtinMarkdown, globalMarkdown, intLiteralMarkdown, keywordMarkdown, operatorMarkdown,
     paramDocOf, paramLabel, rawOpMarkdown, resolvedMarkdown, signatureOf, symbolMarkdown
@@ -231,6 +232,9 @@ export function completion(ws: Workspace, file: FileAnalysis, pos: Position): Co
         });
     }
     if (kind && DECLARING.has(kind)) return [];
+    if (inExceptKinds(toks, bi)) {
+        return kindsOfErrors(file).map((name) => ({ label: name, kind: CompletionItemKind.EnumMember, detail: 'kind of error' }));
+    }
     if (kind === 'IMPORT') return [];
     if (kind === 'STR' && bi >= 1 && toks[bi - 1].kind === 'IMPORT') {
         return [{ label: 'as', kind: CompletionItemKind.Keyword, documentation: md(keywordMarkdown(keywordDoc('as')!)) }];
@@ -392,6 +396,26 @@ function inDestrDecl(toks: Token[], bi: number): boolean {
         }
     }
     return false;
+}
+
+/** Behind the colon or a `|` of `except name: Kind | Kind`. */
+function inExceptKinds(toks: Token[], bi: number): boolean {
+    let j = bi;
+    while (j >= 1 && toks[j].kind === 'PIPE' && toks[j - 1].kind === 'ID') j -= 2;
+    return j >= 2 && toks[j].kind === 'COLON' && toks[j - 1].kind === 'ID' && toks[j - 2].kind === 'EXCEPT';
+}
+
+/** The kinds that the language raises, and those that `raise("Kind", ...)` makes in this file. */
+function kindsOfErrors(file: FileAnalysis): string[] {
+    const own = new Set<string>();
+    for (const { call } of file.calls) {
+        const first = call.args[0];
+        if (call.callee.type === 'id' && call.callee.name === 'raise' && call.args.length === 2 && first.type === 'str'
+            && !ERROR_KINDS.has(first.value)) {
+            own.add(first.value);
+        }
+    }
+    return [...[...own].sort(), ...ERROR_KINDS];
 }
 
 /** Directly inside a `class Name [extends Base] { ... }` body (not inside a method body). */
