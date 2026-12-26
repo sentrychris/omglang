@@ -130,6 +130,9 @@ section "Video: AV1 decoder (tools/video/av1.omg, av1film.omg)"
 # Small films from three encoders, with the sums of the pictures that dav1d gives, 8 to
 # 12 bits a sample (tests/video/README.md); the same as a player gets them; then damaged ones.
 assert_eq "omg --check finds nothing wrong" "" "$("$OMG_NATIVE" --check tests/video/av1_test.omg 2>&1)"
+# Its patents are free for whoever passes this text on, word for word.
+assert_eq "the licence of its patents lies beside it, unchanged" "661fb8e504744e95587b556b94a58343448300606a41bea8c7a9b97125696e61" \
+    "$({ sha256sum < tools/video/AV1-PATENTS.txt 2> /dev/null || shasum -a 256 < tools/video/AV1-PATENTS.txt; } | cut -c 1-64)"
 assert_eq "nothing makes the player's loop slow" "" "$("$OMG_NATIVE" tests/video/certain.omg tools/apps/films/decode.omg squeeze 2>&1 | tr -d '\r')"
 "$OMG_NATIVE" --build tests/video/av1_test.omg "$TMPDIR_TEST/av1_test" >/dev/null 2>&1
 assert_eq "films decode to the pictures dav1d gets, damaged ones end well (built)" "PASS: 13 films, 85 pictures" \
