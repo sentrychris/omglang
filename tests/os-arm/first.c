@@ -13,6 +13,7 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/mman.h>
+#include <sys/sem.h>
 #include <sys/stat.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
@@ -157,6 +158,18 @@ static void threads(void) {
     is("sleeping takes as long as it says", (t1.tv_sec - t0.tv_sec) * 1000000000L + t1.tv_nsec - t0.tv_nsec >= 50000000);
 }
 
+/* Its struct has the time and the count at other places than that of x86-64. */
+static void semaphores(void) {
+    struct semid_ds all;
+    union { int val; struct semid_ds *buf; } arg = { .buf = &all };
+    int id = semget(IPC_PRIVATE, 3, 0600);
+    memset(&all, 0, sizeof all);
+    int r = semctl(id, 0, IPC_STAT, arg);
+    is("semaphores", r == 0 && all.sem_nsems == 3 && all.sem_otime == 0 && labs(time(0) - all.sem_ctime) < 5
+        && (all.sem_perm.mode & 0777) == 0600);
+    semctl(id, 0, IPC_RMID);
+}
+
 int main(int argc, char **argv) {
     struct utsname u;
     if (argc == 1) {
@@ -165,6 +178,7 @@ int main(int argc, char **argv) {
         files();
         signals();
         threads();
+        semaphores();
         execl(argv[0], argv[0], "again", "a b", (char *)0);
     }
     is("a program starts another in its place", argc == 3 && strcmp(argv[2], "a b") == 0);

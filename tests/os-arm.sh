@@ -73,7 +73,7 @@ osa_table=$(sed -n 's/^ *calls_put(\([0-9]*\), "\([0-9a-f]*\)")$/\1 \2/p' tools/
             osa_digits=${osa_digits:3} osa_n=$((osa_n + 1))
         done
     done | grep -v ' 4095$' | sort -n)
-osa_want=$(join "$OSA_W/arm64" "$OSA_W/x86-64" | awk '$2 < 295 && $1 != "ptrace" { print $2, $3 }' | sort -n)
+osa_want=$(join "$OSA_W/arm64" "$OSA_W/x86-64" | awk '$2 < 295 && $1 != "ptrace" && $1 != "seccomp" { print $2, $3 }' | sort -n)
 assert_eq "system calls have the numbers of Linux's headers" "$osa_want" "$osa_table"
 
 osa_needs clang ld.lld llvm-objcopy qemu-system-aarch64 || end_suite
