@@ -628,8 +628,8 @@ typedef struct OmgBlock {
     jmp_buf jb;
 } OmgBlock;
 
-#define OMG_MAX_BLOCKS 256
-static OmgBlock *omg_block_stack[OMG_MAX_BLOCKS];
+static OmgBlock **omg_block_stack = NULL;   /* as long as it has to be */
+static int omg_block_max = 0;
 static int omg_block_top = 0;
 
 /* Heap-allocated string carrying the panic's "Display" form. The except
@@ -638,9 +638,12 @@ static int omg_block_top = 0;
 static Value omg_pending_error;
 
 static void omg_block_push(OmgBlock *b) {
-    if (omg_block_top >= OMG_MAX_BLOCKS) {
-        fprintf(stderr, "VmInvariant: try-block stack overflow\n");
-        exit(1);
+    if (omg_block_top == omg_block_max) {
+        int more = omg_block_max ? omg_block_max * 2 : 64;
+        OmgBlock **blocks = (OmgBlock **)realloc(omg_block_stack, (size_t)more * sizeof *blocks);
+        if (!blocks) { fprintf(stderr, "out of memory\n"); exit(1); }
+        omg_block_stack = blocks;
+        omg_block_max = more;
     }
     b->saved_frame_dropped = omg_frame_dropped;
     omg_block_stack[omg_block_top++] = b;
