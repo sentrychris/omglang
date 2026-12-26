@@ -1,4 +1,4 @@
-<!-- Translated from English page ca6f91c3. -->
+<!-- Translated from English page 204f2ce8. -->
 
 # Tệp và thư mục
 
@@ -18,10 +18,20 @@ của nó. Văn bản mới, ảnh chụp màn hình và những gì bạn giả
 
 ## Thẻ nhớ USB
 
-Thẻ nhớ USB xuất hiện một lát sau khi cắm vào: Tệp hiển thị nó ở bên trái, và các tệp của nó nằm trong `/media`. Trước khi rút ra, hãy chờ đến
-khi mọi thứ được sao chép xong và thêm vài giây nữa: khi đó tất cả đã nằm trên thẻ.
+Thẻ nhớ USB xuất hiện một lát sau khi cắm vào: Tệp hiển thị nó ở bên trái, và các tệp của nó
+nằm trong `/media`. Trước khi rút ra, hãy bấm nút phải vào tên của nó ở đó và chọn “Tháo ra”:
+một thông báo cho biết khi nào mọi thứ đã được ghi xong.
 
-Các loại thẻ nhớ đến 32 GB phần lớn dùng FAT32, hệ thống đọc và ghi được.
+Các loại thẻ nhớ dùng FAT32 hoặc exFAT, hệ thống đọc và ghi được. Các tệp của Windows (NTFS) và
+Linux (ext4, btrfs) thì chỉ đọc được. Nếu thẻ nhớ đã mã hóa, màn hình nền sẽ hỏi mật khẩu của
+nó.
+
+Chương trình [USB](../programs/sticks.md) xóa thẻ nhớ và mã hóa nó.
+
+## Sao lưu
+
+Đĩa có thể hỏng, và máy tính có thể bị mất cắp. Chương trình [Sao lưu](../programs/backup.md)
+giữ các phiên bản cũ của tệp trên thẻ nhớ, cũng tự làm mỗi khi cắm thẻ, và lấy lại từng tệp.
 
 ## Tệp ẩn
 

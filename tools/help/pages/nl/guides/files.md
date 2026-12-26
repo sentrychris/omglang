@@ -1,4 +1,4 @@
-<!-- Translated from English page ca6f91c3. -->
+<!-- Translated from English page 204f2ce8. -->
 
 # Bestanden en mappen
 
@@ -20,10 +20,21 @@ Nieuwe teksten, afbeeldingen van het scherm en wat u uitpakt staan daar ook.
 
 ## Usb-sticks
 
-Een usb-stick is er een ogenblik nadat hij is ingestoken: Bestanden laat hem links zien, en zijn bestanden staan in
-`/media`. Wacht voor u hem eruit trekt tot alles is gekopieerd, en nog een paar seconden: dan staat alles op de stick.
+Een usb-stick is er een ogenblik nadat hij is ingestoken: Bestanden laat hem links zien, en
+zijn bestanden staan in `/media`. Voor u hem eruit trekt, klikt u daar met de rechterknop op
+zijn naam en kiest u „Uitwerpen”: een bericht zegt wanneer alles is geschreven.
 
-Sticks en geheugenkaarten tot 32 GB hebben meestal FAT32, en dat wordt gelezen en geschreven.
+Sticks en geheugenkaarten hebben FAT32 of exFAT, en die worden gelezen en geschreven. Bestanden
+van Windows (NTFS) en Linux (ext4, btrfs) kunnen alleen worden gelezen. Als een stick
+versleuteld is, vraagt het bureaublad naar zijn wachtwoord.
+
+[Usb-sticks](../programs/sticks.md) wist een stick en versleutelt hem.
+
+## Back-ups
+
+Een schijf kan stukgaan en een computer kan worden gestolen. [Back-ups](../programs/backup.md)
+bewaart oudere versies van uw bestanden op een stick, ook vanzelf telkens als de stick wordt
+ingestoken, en haalt losse bestanden terug.
 
 ## Verborgen bestanden
 

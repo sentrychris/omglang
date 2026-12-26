@@ -1,4 +1,4 @@
-<!-- Translated from English page ca6f91c3. -->
+<!-- Translated from English page 204f2ce8. -->
 
 # Arquivos e pastas
 
@@ -18,12 +18,23 @@ novos, imagens da tela e o que você extrai também estão lá.
 - **Liberar espaço**: [Espaço em disco](../programs/space.md) mostra o que ocupa mais. O que está na lixeira ocupa
   espaço até que ela seja esvaziada.
 
-## Pen drives
+## Pendrives
 
-Um pen drive aparece um momento depois de conectado: Arquivos o mostra à esquerda, e os seus arquivos estão em
-`/media`. Antes de tirá-lo, espere até que tudo esteja copiado e mais alguns segundos: então tudo está nele.
+Um pen drive aparece um momento depois de conectado: Arquivos o mostra à esquerda, e os seus
+arquivos estão em `/media`. Antes de tirá-lo, clique ali no nome dele com o botão direito e
+escolha “Ejetar”: uma mensagem diz quando tudo está gravado.
 
-Pen drives e cartões de memória de até 32 GB em geral têm FAT32, que é lido e escrito.
+Pen drives e cartões de memória têm FAT32 ou exFAT, que são lidos e escritos. Arquivos do
+Windows (NTFS) e do Linux (ext4, btrfs) só podem ser lidos. Se um pen drive está criptografado,
+a área de trabalho pede a senha dele.
+
+[Pendrives](../programs/sticks.md) apaga um pen drive e o criptografa.
+
+## Backups
+
+Um disco pode estragar e um computador pode ser roubado. [Backups](../programs/backup.md)
+guarda versões anteriores dos seus arquivos em um pen drive, também sozinho sempre que ele é
+conectado, e recupera arquivos avulsos.
 
 ## Arquivos ocultos
 

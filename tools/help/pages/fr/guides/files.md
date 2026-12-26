@@ -1,4 +1,4 @@
-<!-- Translated from English page ca6f91c3. -->
+<!-- Translated from English page 204f2ce8. -->
 
 # Fichiers et dossiers
 
@@ -21,14 +21,23 @@ extrayez s’y trouvent aussi.
 - **Faire de la place** : [Espace disque](../programs/space.md) montre ce qui en prend le plus.
   Ce qui est dans la corbeille prend de la place jusqu’à ce qu’elle soit vidée.
 
-## Les clés USB
+## Clés USB
 
 Une clé USB apparaît un instant après avoir été branchée : Fichiers la montre à gauche, et ses
-fichiers sont dans `/media`. Avant de la retirer, attendez que tout soit copié, et encore
-quelques secondes : alors tout est sur la clé.
+fichiers sont dans `/media`. Avant de la retirer, cliquez là sur son nom avec le bouton droit
+et choisissez « Éjecter » : un message dit quand tout est écrit.
 
-Les clés et les cartes mémoire jusqu’à 32 Go sont le plus souvent en FAT32, que le système sait
-lire et écrire.
+Les clés et les cartes mémoire sont en FAT32 ou en exFAT, que le système sait lire et écrire.
+Les fichiers de Windows (NTFS) et de Linux (ext4, btrfs) ne peuvent qu’être lus. Si une clé est
+chiffrée, le bureau demande son mot de passe.
+
+[Clés USB](../programs/sticks.md) efface une clé et la chiffre.
+
+## Sauvegardes
+
+Un disque peut tomber en panne et un ordinateur être volé. [Sauvegardes](../programs/backup.md)
+garde d’anciennes versions de vos fichiers sur une clé, aussi de lui-même chaque fois que la
+clé est branchée, et récupère des fichiers un par un.
 
 ## Les fichiers cachés
 
