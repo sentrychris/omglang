@@ -193,7 +193,7 @@ static void bare_keep_tell(void) {
     for (int i = 0; i < bare_keep.count; i++) if (bare_keep.job[i].wrong) wrong = bare_keep.job[i].wrong;
     pthread_mutex_lock(&bare.lock);
     if (wrong) snprintf(bare.alarm, sizeof bare.alarm, "NOT SAVED: %s", bare_card_words(wrong));
-    else if (strncmp(bare.alarm, "NOT SAVED", 9) == 0) bare.alarm[0] = 0;
+    else if (strncmp(bare.alarm, "NO", 2) == 0) bare.alarm[0] = 0;       /* also NO CARD */
     bare.hud_new = 1;
     pthread_mutex_unlock(&bare.lock);
 }

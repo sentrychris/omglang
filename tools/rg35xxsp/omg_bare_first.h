@@ -192,6 +192,7 @@ BARE_FILES(int, fsync, (int fd), (fd))
  * written there is gone with the power. */
 static int bare_card_gone(void) {
     struct stat card, root;
+    bare_card_again();
     if (stat(BARE_CARD, &card) != 0) return ENOMEDIUM;
     return stat("/", &root) == 0 && root.st_dev == card.st_dev ? ENOMEDIUM : 0;
 }
@@ -297,6 +298,7 @@ __attribute__((constructor)) static void omg_first_program(int argc, char **argv
         snprintf(path, sizeof path, "%s-program.txt", base);
         int log = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 0644);
         if (log >= 0) { bare_say("log %s", path); dup2(log, 1); dup2(log, 2); close(log); }
+        strcpy(bare_log, path);
         snprintf(path, sizeof path, "%s-kernel.txt", base);
         bare_kernel_log(path);
         bare_last_time(base);
