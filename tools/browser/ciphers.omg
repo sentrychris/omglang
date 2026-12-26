@@ -1,0 +1,396 @@
+;;;omg
+
+# tools/browser/ciphers.omg
+#
+# What scripts may ask for beside the ciphers of TLS (aead.omg, sha.omg):
+# HMAC with SHA-1, AES in counter mode (CTR), chained (CBC) and around keys (KW,
+# RFC 3394), GCM with nonces and tags of any length, and keys made from passwords
+# (PBKDF2, RFC 8018). Everything takes and gives byte lists. See subtle.omg.
+#
+# As in aead.omg, the time AES takes depends on its key and its text.
+
+import "aead.omg" as aead
+import "sha.omg" as sha
+
+alloc M32 := 0xFFFFFFFF
+alloc IS := []                 # the S-box of AES backwards
+alloc TD := []                 # its rounds backwards: four tables of 256 words
+
+# --- hashes ---------------------------------------------------------------------------------
+
+proc hash(alg, msg) { return alg == "sha1" ? sha.sha1(msg) : sha.hash(alg, msg) }
+proc hash_size(alg) { return alg == "sha1" ? 20 : sha.size(alg) }
+proc block_size(alg) { return alg == "sha1" or alg == "sha256" ? 64 : 128 }
+
+# The state of `alg` after the key of an HMAC, filled up with `pad`.
+proc after_key(alg, key, pad) {
+    alloc n := block_size(alg)
+    alloc b := bytes_repeat(pad, n)
+    alloc i := 0
+    loop i < length(key) {
+        b[i] := key[i] ^ pad
+        i += 1
+    }
+    alloc h := first_state(alg)
+    alloc w := list_repeat(0, 80)
+    fill(alg, w, b)
+    step(alg, h, w)
+    return h
+}
+
+proc first_state(alg) {
+    if alg == "sha1" {
+        return list_repeat(0, 0) + sha.H1
+    }
+    if alg == "sha256" {
+        return list_repeat(0, 0) + sha.H256
+    }
+    return sha.start512(alg == "sha384" ? sha.H384 : sha.H512)
+}
+
+# One block of bytes as the 16 words at the start of `w`.
+proc fill(alg, w, b) {
+    if block_size(alg) == 64 {
+        sha.words32(b, 0, w)
+    } else {
+        alloc i := 0
+        loop i < 16 {
+            w[i] := sha.be64(b, i * 8)
+            i += 1
+        }
+    }
+}
+
+proc step(alg, h, w) {
+    if alg == "sha256" {
+        sha.step256(h, w)
+    } elif alg == "sha1" {
+        sha.step1(h, w)
+    } else {
+        sha.step512(h, w)
+    }
+}
+
+proc hmac(alg, key, msg) {
+    if alg != "sha1" {
+        return sha.hmac(alg, key, msg)
+    }
+    if length(key) > 64 {
+        key := sha.sha1(key)
+    }
+    key := key + bytes_repeat(0, 64 - length(key))
+    return sha.sha1(to_bytes([b ^ 0x5C for b in key]) + sha.sha1(to_bytes([b ^ 0x36 for b in key]) + msg))
+}
+
+# `count` bytes made from a password, with `rounds` rounds of HMAC for each part
+# of them. The key's two halves are hashed only once, and the words of a round go
+# into the next one without becoming bytes.
+proc pbkdf2(alg, password, salt, rounds, count) {
+    alloc key := length(password) > block_size(alg) ? hash(alg, password) : password
+    alloc inner := after_key(alg, key, 0x36)
+    alloc outer := after_key(alg, key, 0x5C)
+    alloc size := hash_size(alg)
+    alloc wide := block_size(alg) == 128
+    alloc words := size // (wide ? 8 : 4)
+    alloc out := bytes_repeat(0, 0)
+    # what follows the words in the last block of a hash: a one, then the length
+    alloc rest := list_repeat(0, 16)
+    rest[words] := wide ? 1 << 63 : 1 << 31
+    rest[15] := (block_size(alg) + size) * 8
+    alloc part := 1
+    loop length(out) < count {
+        alloc u := hmac(alg, key, salt + to_bytes([part >> 24, (part >> 16) & 0xFF, (part >> 8) & 0xFF, part & 0xFF]))
+        alloc w := list_repeat(0, 80)
+        fill(alg, w, u + bytes_repeat(0, 128 - size))
+        alloc sum := w[:words]
+        alloc round := 1
+        loop round < rounds {
+            alloc h := inner[:]
+            alloc i := words
+            loop i < 16 {
+                w[i] := rest[i]
+                i += 1
+            }
+            step(alg, h, w)
+            i := 0
+            loop i < 16 {
+                w[i] := i < words ? h[i] : rest[i]
+                i += 1
+            }
+            h := outer[:]
+            step(alg, h, w)
+            i := 0
+            loop i < words {
+                w[i] := h[i]
+                sum[i] ^= h[i]
+                i += 1
+            }
+            round += 1
+        }
+        out := out + words_out(sum, wide)
+        part += 1
+    }
+    return out[:count]
+}
+
+proc words_out(words, wide) {
+    alloc each := wide ? 8 : 4
+    alloc out := bytes_repeat(0, length(words) * each)
+    for i in 0..length(out) {
+        out[i] := (words[i // each] >> ((each - 1 - i % each) * 8)) & 0xFF
+    }
+    return out
+}
+
+proc hkdf(alg, key, salt, info, count) {
+    alloc prk := hmac(alg, length(salt) == 0 ? bytes_repeat(0, hash_size(alg)) : salt, key)
+    alloc out := bytes_repeat(0, 0)
+    alloc t := out
+    alloc part := 1
+    loop length(out) < count {
+        t := hmac(alg, prk, t + info + to_bytes([part]))
+        out := out + t
+        part += 1
+    }
+    return out[:count]
+}
+
+# Are two byte lists the same? Takes as long whatever they hold.
+proc same(a, b) {
+    if length(a) != length(b) {
+        return false
+    }
+    alloc diff := 0
+    for i in 0..length(a) {
+        diff |= a[i] ^ b[i]
+    }
+    return diff == 0
+}
+
+# --- AES backwards --------------------------------------------------------------------------
+
+proc make_tables() {
+    IS := list_repeat(0, 256)
+    for i in 0..256 {
+        IS[aead.sub_word(i) & 0xFF] := i
+    }
+    TD := [list_repeat(0, 256) for k in 0..4]
+    for i in 0..256 {
+        alloc x := IS[i]
+        alloc x2 := double(x)
+        alloc x4 := double(x2)
+        alloc x8 := double(x4)
+        alloc t := ((x8 ^ x4 ^ x2) << 24) | ((x8 ^ x) << 16) | ((x8 ^ x4 ^ x) << 8) | (x8 ^ x2 ^ x)
+        for k in 0..4 {
+            TD[k][i] := ((t >> (8 * k)) | (t << (32 - 8 * k))) & M32
+        }
+    }
+}
+
+proc double(x) { return (x << 1) ^ (x > 127 ? 0x11B : 0) }
+
+# The round keys the other way round, for from_block().
+proc back_keys(rk) {
+    if length(TD) == 0 {
+        make_tables()
+    }
+    alloc n := length(rk)
+    alloc out := list_repeat(0, n)
+    alloc i := 0
+    loop i < n {
+        alloc v := rk[n - 4 - i // 4 * 4 + i % 4]
+        if i >= 4 and i < n - 4 {
+            alloc s := aead.sub_word(v)
+            v := TD[0][s >> 24] ^ TD[1][(s >> 16) & 0xFF] ^ TD[2][(s >> 8) & 0xFF] ^ TD[3][s & 0xFF]
+        }
+        out[i] := v
+        i += 1
+    }
+    return out
+}
+
+# What the block (a, b, c, d) was before aead.aes_block(), into the four words of
+# `out`; `dk` comes from back_keys().
+proc from_block(dk, a, b, c, d, out) {
+    alloc [T0, T1, T2, T3] := TD
+    alloc rounds := length(dk) // 4 - 1
+    alloc s0 := a ^ dk[0]
+    alloc s1 := b ^ dk[1]
+    alloc s2 := c ^ dk[2]
+    alloc s3 := d ^ dk[3]
+    alloc k := 4
+    alloc r := 1
+    loop r < rounds {
+        alloc t0 := T0[s0 >> 24] ^ T1[(s3 >> 16) & 0xFF] ^ T2[(s2 >> 8) & 0xFF] ^ T3[s1 & 0xFF] ^ dk[k]
+        alloc t1 := T0[s1 >> 24] ^ T1[(s0 >> 16) & 0xFF] ^ T2[(s3 >> 8) & 0xFF] ^ T3[s2 & 0xFF] ^ dk[k + 1]
+        alloc t2 := T0[s2 >> 24] ^ T1[(s1 >> 16) & 0xFF] ^ T2[(s0 >> 8) & 0xFF] ^ T3[s3 & 0xFF] ^ dk[k + 2]
+        alloc t3 := T0[s3 >> 24] ^ T1[(s2 >> 16) & 0xFF] ^ T2[(s1 >> 8) & 0xFF] ^ T3[s0 & 0xFF] ^ dk[k + 3]
+        s0 := t0
+        s1 := t1
+        s2 := t2
+        s3 := t3
+        k += 4
+        r += 1
+    }
+    out[0] := ((IS[s0 >> 24] << 24) | (IS[(s3 >> 16) & 0xFF] << 16) | (IS[(s2 >> 8) & 0xFF] << 8) | IS[s1 & 0xFF]) ^ dk[k]
+    out[1] := ((IS[s1 >> 24] << 24) | (IS[(s0 >> 16) & 0xFF] << 16) | (IS[(s3 >> 8) & 0xFF] << 8) | IS[s2 & 0xFF]) ^ dk[k + 1]
+    out[2] := ((IS[s2 >> 24] << 24) | (IS[(s1 >> 16) & 0xFF] << 16) | (IS[(s0 >> 8) & 0xFF] << 8) | IS[s3 & 0xFF]) ^ dk[k + 2]
+    out[3] := ((IS[s3 >> 24] << 24) | (IS[(s2 >> 16) & 0xFF] << 16) | (IS[(s1 >> 8) & 0xFF] << 8) | IS[s0 & 0xFF]) ^ dk[k + 3]
+    return true
+}
+
+# --- AES over a text ------------------------------------------------------------------------
+
+proc word(b, i) { return (b[i] << 24) | (b[i + 1] << 16) | (b[i + 2] << 8) | b[i + 3] }
+
+proc put_word(b, i, v) {
+    b[i] := v >> 24
+    b[i + 1] := (v >> 16) & 0xFF
+    b[i + 2] := (v >> 8) & 0xFF
+    b[i + 3] := v & 0xFF
+}
+
+proc words_of(b, at) { return [word(b, at), word(b, at + 4), word(b, at + 8), word(b, at + 12)] }
+
+# Chained blocks. The text is filled up to whole blocks with as many bytes as
+# are missing, each of which says how many they are.
+proc cbc_seal(key, iv, text) {
+    alloc rk := aead.aes_keys(key)
+    alloc more := 16 - length(text) % 16
+    alloc src := text + bytes_repeat(more, more)
+    alloc out := bytes_repeat(0, length(src))
+    alloc x := words_of(iv, 0)
+    alloc at := 0
+    loop at < length(src) {
+        aead.aes_block(rk, x[0] ^ word(src, at), x[1] ^ word(src, at + 4), x[2] ^ word(src, at + 8), x[3] ^ word(src, at + 12), x)
+        for i in 0..4 {
+            put_word(out, at + i * 4, x[i])
+        }
+        at += 16
+    }
+    return out
+}
+
+# The text again, or false.
+proc cbc_open(key, iv, data) {
+    alloc n := length(data)
+    if n == 0 or n % 16 != 0 {
+        return false
+    }
+    alloc dk := back_keys(aead.aes_keys(key))
+    alloc out := bytes_repeat(0, n)
+    alloc before := words_of(iv, 0)
+    alloc x := [0, 0, 0, 0]
+    alloc at := 0
+    loop at < n {
+        alloc now := words_of(data, at)
+        from_block(dk, now[0], now[1], now[2], now[3], x)
+        for i in 0..4 {
+            put_word(out, at + i * 4, x[i] ^ before[i])
+        }
+        before := now
+        at += 16
+    }
+    alloc more := out[n - 1]
+    alloc bad := more == 0 or more > 16
+    for i in 0..16 {
+        bad := (i < more and out[n - 1 - i] != more) or bad
+    }
+    return bad ? false : out[:n - more]
+}
+
+# Counter mode, both ways: the last `bits` bits of `counter` are what counts.
+proc ctr(key, counter, bits, text) {
+    alloc rk := aead.aes_keys(key)
+    alloc x := counter[:]
+    alloc out := bytes_repeat(0, length(text))
+    alloc ks := [0, 0, 0, 0]
+    alloc at := 0
+    loop at < length(text) {
+        alloc [a, b, c, d] := words_of(x, 0)
+        aead.aes_block(rk, a, b, c, d, ks)
+        alloc i := 0
+        loop i < 16 and at + i < length(text) {
+            out[at + i] := text[at + i] ^ ((ks[i >> 2] >> (24 - (i & 3) * 8)) & 0xFF)
+            i += 1
+        }
+        at += 16
+        # one more, in as many bits as may change
+        i := 15
+        alloc left := bits
+        loop left > 0 {
+            alloc mask := left >= 8 ? 0xFF : (1 << left) - 1
+            alloc v := ((x[i] & mask) + 1) & mask
+            x[i] := (x[i] & (0xFF ^ mask)) | v
+            left := v == 0 ? left - 8 : 0
+            i -= 1
+        }
+    }
+    return out
+}
+
+# (An empty `iv` would be the same one every time: false.)
+proc gcm_seal(key, iv, more, text, tag_size) {
+    if length(iv) == 0 {
+        return false
+    }
+    alloc n := length(text)
+    alloc out := bytes_repeat(0, n + tag_size)
+    alloc tag := aead.gcm_run(aead.new("aes", key), iv, more, text, 0, n, out, 0, true)
+    bytes_copy(tag, 0, out, n, tag_size)
+    return out
+}
+
+# The text again, or false.
+proc gcm_open(key, iv, more, data, tag_size) {
+    alloc n := length(data) - tag_size
+    if n < 0 or length(iv) == 0 {
+        return false
+    }
+    alloc out := bytes_repeat(0, n)
+    alloc tag := aead.gcm_run(aead.new("aes", key), iv, more, data, 0, n, out, 0, false)
+    return same(tag[:tag_size], data[n:]) ? out : false
+}
+
+# A key around a key (RFC 3394): 8 bytes more than there were.
+proc wrap(key, secret) {
+    alloc rk := aead.aes_keys(key)
+    alloc n := length(secret) // 8
+    alloc out := bytes_repeat(0xA6, 8) + secret
+    alloc x := [0, 0, 0, 0]
+    for j in 0..6 {
+        for i in 1..n + 1 {
+            aead.aes_block(rk, word(out, 0), word(out, 4), word(out, i * 8), word(out, i * 8 + 4), x)
+            put_word(out, 0, x[0])
+            put_word(out, 4, x[1] ^ (n * j + i))
+            put_word(out, i * 8, x[2])
+            put_word(out, i * 8 + 4, x[3])
+        }
+    }
+    return out
+}
+
+# The secret again, or false.
+proc unwrap(key, data) {
+    alloc dk := back_keys(aead.aes_keys(key))
+    alloc n := length(data) // 8 - 1
+    if n < 2 or length(data) % 8 != 0 {
+        return false
+    }
+    alloc out := data[:]
+    alloc x := [0, 0, 0, 0]
+    alloc j := 5
+    loop j >= 0 {
+        alloc i := n
+        loop i > 0 {
+            from_block(dk, word(out, 0), word(out, 4) ^ (n * j + i), word(out, i * 8), word(out, i * 8 + 4), x)
+            put_word(out, 0, x[0])
+            put_word(out, 4, x[1])
+            put_word(out, i * 8, x[2])
+            put_word(out, i * 8 + 4, x[3])
+            i -= 1
+        }
+        j -= 1
+    }
+    return same(out[:8], bytes_repeat(0xA6, 8)) ? out[8:] : false
+}

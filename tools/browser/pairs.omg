@@ -1,0 +1,733 @@
+;;;omg
+
+# tools/browser/pairs.omg
+#
+# What a script does with the secret halves of its own pairs of keys: signing
+# (ECDSA, RSASSA-PKCS1-v1_5, RSA-PSS), agreeing on a secret (ECDH), taking off
+# what RSA-OAEP put on, making new pairs, and writing and reading them as DER.
+# pk.omg has the numbers and what only needs public keys. See subtle.omg.
+#
+# A key of a curve is {curve: "p256", "p384" or "p521", point: 4 and x and y,
+# d: its secret}, one of RSA {n, e, and for the secret half d, p, q, dp, dq, qi},
+# all of them bytes, highest first; those of RSA have no zeros in front.
+#
+# These keys last, so the steps of a computation do not depend on them: a point is
+# multiplied by adding and doubling for each bit whatever it is, a power is taken
+# four bits at a time with a multiplication for each four, and what is multiplied
+# is mixed with chance first. How long a multiplication of two numbers takes and
+# which places of the memory it reads still depends a little on them.
+
+import "ciphers.omg" as ciphers
+import "pk.omg" as pk
+import "sha.omg" as sha
+import "x509.omg" as x509
+
+alloc M := 0x0FFFFFFF
+
+# --- numbers --------------------------------------------------------------------------------
+
+proc number(b) { return pk.limbs_of(b, pk.limbs_for(length(b)), true) }
+proc plain(x, count) { return pk.bytes_of(x, count, true) }
+proc short(x) { return pk.without_zeros(plain(x, (length(x) * 28 + 7) // 8)) }
+
+proc times(a, b) {
+    alloc out := list_repeat(0, length(a) + length(b))
+    for i, x in a {
+        alloc carry := 0
+        for j, y in b {
+            alloc v := out[i + j] + x * y + carry
+            out[i + j] := v & M
+            carry := v >> 28
+        }
+        out[i + length(b)] := carry
+    }
+    return out
+}
+
+# a + b, one limb longer than the longer one.
+proc plus(a, b) {
+    alloc out := list_repeat(0, (length(a) > length(b) ? length(a) : length(b)) + 1)
+    alloc carry := 0
+    for i in 0..length(out) {
+        alloc v := (i < length(a) ? a[i] : 0) + (i < length(b) ? b[i] : 0) + carry
+        out[i] := v & M
+        carry := v >> 28
+    }
+    return out
+}
+
+# a - b, as long as a; b must not be larger.
+proc minus(a, b) {
+    alloc out := a[:]
+    alloc less := 0
+    for i in 0..length(a) {
+        alloc v := a[i] - (i < length(b) ? b[i] : 0) - less
+        out[i] := v & M
+        less := (v >> 28) & 1
+    }
+    return out
+}
+
+proc sized(x, k) { return length(x) >= k ? x[:k] : x + list_repeat(0, k - length(x)) }
+
+# What is left of a when it is divided by m, as long as m: bit by bit.
+proc left_of(a, m) {
+    alloc k := length(m)
+    alloc out := list_repeat(0, k)
+    alloc at := length(a) * 28 - 1
+    loop at >= 0 {
+        alloc carry := (a[at // 28] >> (at % 28)) & 1
+        alloc i := 0
+        loop i < k {
+            alloc v := (out[i] << 1) | carry
+            out[i] := v & M
+            carry := v >> 28
+            i += 1
+        }
+        if carry != 0 or pk.geq(out, m) {
+            out := minus(out, m)
+        }
+        at -= 1
+    }
+    return out
+}
+
+# A long number divided by a short one (fewer than 28 bits): [the result, what
+# is left].
+proc by_short(a, d) {
+    alloc out := a[:]
+    alloc rest := 0
+    alloc i := length(a) - 1
+    loop i >= 0 {
+        alloc v := (rest << 28) | a[i]
+        out[i] := v // d
+        rest := v % d
+        i -= 1
+    }
+    return [out, rest]
+}
+
+# base to the power e modulo the number of the field f, for a secret e of up to
+# `bits` bits. Base and result are in Montgomery's form.
+proc power(f, base, e, bits) {
+    alloc all := [f.one, base]
+    loop length(all) < 16 {
+        append(all, pk.mmul(f, all[length(all) - 1], base))
+    }
+    alloc e2 := sized(e, bits // 28 + 1)
+    alloc out := f.one
+    alloc at := (bits + 3) // 4 * 4 - 4
+    loop at >= 0 {
+        for i in 0..4 {
+            out := pk.mmul(f, out, out)
+        }
+        alloc limb := at // 28
+        out := pk.mmul(f, out, all[(e2[limb] >> (at % 28)) & 15])
+        at -= 4
+    }
+    return out
+}
+
+proc hashed(alg, msg) { return ciphers.hash(alg, msg) }
+
+# --- curves ---------------------------------------------------------------------------------
+
+# d times the point p, d below the curve's order n. What is counted is d + n or
+# d + 2n, whichever has one bit more than n: it gives the same point and always
+# the same steps.
+proc pt_times(c, d, p) {
+    alloc f := c.f
+    alloc bits := pk.bit_length(c.fn.n)
+    alloc k := plus(d, c.fn.n)
+    alloc k2 := plus(k, c.fn.n)
+    if pk.bit_length(k) <= bits {
+        k := k2
+    }
+    # the same point written in one of very many ways
+    alloc mix := chance_below(f.n)
+    alloc mix2 := pk.mmul(f, mix, mix)
+    alloc a := [pk.mmul(f, p[0], mix2), pk.mmul(f, p[1], pk.mmul(f, mix2, mix)), pk.mmul(f, p[2], mix)]
+    alloc b := pk.pt_double(c, a)
+    alloc at := bits - 1
+    loop at >= 0 {
+        alloc sum := pk.pt_add(c, a, b)
+        if pk.bit_at(k, at) == 1 {
+            b := pk.pt_double(c, b)
+            a := sum
+        } else {
+            a := pk.pt_double(c, a)
+            b := sum
+        }
+        at -= 1
+    }
+    return a
+}
+
+# A number from 1 up that is less than m, by chance.
+proc chance_below(m) {
+    loop true {
+        alloc bits := pk.bit_length(m)
+        alloc b := random_bytes((bits + 7) // 8)
+        b[0] := b[0] & (0xFF >> (length(b) * 8 - bits))
+        alloc x := pk.limbs_of(b, length(m), true)
+        if x != false and not pk.is_zero(x) and not pk.geq(x, m) {
+            return x
+        }
+    }
+}
+
+proc new_ec(name) {
+    alloc c := pk.curve(name)
+    alloc d := chance_below(c.fn.n)
+    return {curve: name, point: point_of(c, d), d: plain(d, c.size)}
+}
+
+# The point that goes with the secret d.
+proc point_of(c, d) {
+    alloc [x, y] := pk.pt_affine(c, pt_times(c, d, c.g))
+    return to_bytes([4]) + plain(x, c.size) + plain(y, c.size)
+}
+
+# The secret of a key as a number, or false if it cannot be one.
+proc secret_of(c, b) {
+    alloc d := pk.limbs_of(b, c.k, true)
+    return d == false or pk.is_zero(d) or pk.geq(d, c.fn.n) ? false : d
+}
+
+# Does the secret d belong to the point, and is that one of the curve?
+proc is_ec(key) {
+    alloc c := pk.curve(key.curve)
+    if pk.pt_decode(c, key.point) == false {
+        return false
+    }
+    if has_key(key, "d") {
+        alloc d := secret_of(c, key.d)
+        return d != false and point_of(c, d) == key.point
+    }
+    return true
+}
+
+# A point as it is given: 4, x, y; or 2 or 3 and x alone, which leaves two values
+# for y, one of them odd. false if it is none.
+proc point_from(name, b) {
+    alloc c := pk.curve(name)
+    if length(b) == 1 + c.size and (b[0] == 2 or b[0] == 3) {
+        alloc f := c.f
+        alloc x := pk.limbs_of(b[1:], c.k, true)
+        if x == false or pk.geq(x, f.n) {
+            return false
+        }
+        alloc xm := pk.to_m(f, x)
+        alloc right := pk.madd(f, pk.msub(f, pk.mmul(f, pk.mmul(f, xm, xm), xm), pk.madd(f, pk.madd(f, xm, xm), xm)), c.b)
+        # the root: all these p leave 3 when divided by 4
+        alloc [e, rest] := by_short(plus(f.n, [1]), 4)
+        alloc y := pk.from_m(f, pk.mexp(f, right, e))
+        if (y[0] & 1) != (b[0] & 1) {
+            y := minus(f.n, y)
+        }
+        b := to_bytes([4]) + b[1:] + plain(y, c.size)
+    }
+    return pk.pt_decode(c, b) == false ? false : b[:]
+}
+
+# The secret that two agree on: x of d times the other's point.
+proc agree(key, point) {
+    alloc c := pk.curve(key.curve)
+    alloc p := pk.pt_decode(c, point)
+    alloc s := p == false ? false : pk.pt_affine(c, pt_times(c, number_in(c, key.d), p))
+    return s == false ? false : plain(s[0], c.size)
+}
+
+proc number_in(c, b) { return pk.limbs_of(b, c.k, true) }
+
+# r and s of ECDSA, each as long as the curve's numbers.
+proc ec_sign(key, alg, msg) {
+    alloc c := pk.curve(key.curve)
+    alloc fn := c.fn
+    alloc digest := hashed(alg, msg)
+    if length(digest) > c.size {
+        digest := digest[:c.size]
+    }
+    alloc e := pk.to_m(fn, pk.below(fn, number_in(c, digest)))
+    alloc d := pk.to_m(fn, number_in(c, key.d))
+    loop true {
+        # a number used once: from chance, and should that ever fail, also from
+        # the key and the message
+        alloc seed := key.d + random_bytes(64) + digest
+        alloc once := left_of(number(sha.sha512(seed + to_bytes([0])) + sha.sha512(seed + to_bytes([1]))), fn.n)
+        if pk.is_zero(once) {
+            continue
+        }
+        alloc p := pk.pt_affine(c, pt_times(c, once, c.g))
+        alloc r := pk.below(fn, p[0])
+        # both sides of the division are multiplied by the same chance number
+        alloc mix := chance_below(fn.n)
+        alloc under := pk.minv(fn, pk.mmul(fn, pk.to_m(fn, once), mix))
+        alloc sum := pk.madd(fn, pk.mmul(fn, e, mix), pk.mmul(fn, pk.mmul(fn, d, mix), pk.to_m(fn, r)))
+        alloc s := pk.from_m(fn, pk.mmul(fn, under, sum))
+        if not pk.is_zero(r) and not pk.is_zero(s) {
+            return plain(r, c.size) + plain(s, c.size)
+        }
+    }
+}
+
+proc ec_check(key, alg, msg, sig) {
+    alloc size := pk.curve(key.curve).size
+    return length(sig) == 2 * size and pk.ecdsa_verify(key.curve, key.point, hashed(alg, msg), sig[:size], sig[size:])
+}
+
+# --- RSA ------------------------------------------------------------------------------------
+
+alloc SMALL := []
+
+# The primes below 4,000, without 2.
+proc small_primes() {
+    if SMALL == [] {
+        for n in 3..4000 {
+            alloc ok := n % 2 == 1
+            for p in SMALL {
+                if p * p > n {
+                    break
+                }
+                if n % p == 0 {
+                    ok := false
+                    break
+                }
+            }
+            if ok {
+                append(SMALL, n)
+            }
+        }
+    }
+    return SMALL
+}
+
+# Is n a prime? Each round lets through less than one in four of those that are
+# not (Miller and Rabin), of long numbers far fewer.
+proc is_prime(n, rounds) {
+    alloc f := pk.field(n)
+    alloc minus_one := minus(n, f.one)
+    alloc less := minus(n, [1])
+    alloc twos := 0
+    loop pk.bit_at(less, twos) == 0 {
+        twos += 1
+    }
+    alloc odd := shifted(less, twos)
+    alloc bits := pk.bit_length(odd)
+    for i in 0..rounds {
+        alloc x := power(f, chance_below(n), odd, bits)
+        alloc good := x == f.one or x == minus_one
+        alloc j := 1
+        loop not good and j < twos {
+            x := pk.mmul(f, x, x)
+            good := x == minus_one
+            j += 1
+        }
+        if not good {
+            return false
+        }
+    }
+    return true
+}
+
+proc shifted(x, by) {
+    alloc out := list_repeat(0, length(x))
+    for i in 0..length(x) {
+        alloc at := i * 28 + by
+        alloc limb := at // 28
+        if limb < length(x) {
+            out[i] := ((x[limb] | (limb + 1 < length(x) ? x[limb + 1] << 28 : 0)) >> (at % 28)) & M
+        }
+    }
+    return out
+}
+
+# A prime of `bits` bits whose two highest are set, and for which e has an
+# inverse.
+proc new_prime(bits, e) {
+    loop true {
+        alloc b := random_bytes((bits + 7) // 8)
+        b[0] := b[0] & (0xFF >> (length(b) * 8 - bits))
+        alloc x := pk.limbs_of(b, pk.limbs_for(length(b)), true)
+        x[0] := x[0] | 1
+        for high in [bits - 1, bits - 2] {
+            x[high // 28] := x[high // 28] | (1 << (high % 28))
+        }
+        alloc rests := [[p, by_short(x, p)[1]] for p in small_primes()]
+        alloc rest_e := by_short(x, e)[1]
+        alloc step := 0
+        # from there on, for as long as chance chose the most of it
+        loop step < bits * 4 {
+            alloc ok := (rest_e + step) % e != 1 and (rest_e + step) % e != 0
+            for each in rests {
+                if (each[1] + step) % each[0] == 0 {
+                    ok := false
+                    break
+                }
+            }
+            if ok {
+                alloc n := plus(x, [step])[:length(x)]
+                if pk.bit_length(n) == bits and is_prime(n, 1) and is_prime(n, bits < 512 ? 40 : 12) {
+                    return n
+                }
+            }
+            step += 2
+        }
+    }
+}
+
+# A pair of `bits` bits; e is 3 or 65537.
+proc new_rsa(bits, e) {
+    loop true {
+        alloc p := new_prime((bits + 1) // 2, e)
+        alloc q := new_prime(bits // 2, e)
+        if pk.same(sized(shifted(p, bits // 2 - 100), 4), sized(shifted(q, bits // 2 - 100), 4)) {
+            continue
+        }
+        if length(p) == length(q) and pk.geq(q, p) {
+            alloc other := p
+            p := q
+            q := other
+        }
+        alloc n := times(p, q)
+        if pk.bit_length(n) != bits {
+            continue
+        }
+        alloc phi := times(minus(p, [1]), minus(q, [1]))
+        # 1 + k * phi is a multiple of e for one k below e
+        alloc rest := by_short(phi, e)[1]
+        alloc k := 1
+        loop (1 + k * rest) % e != 0 {
+            k += 1
+        }
+        alloc d := by_short(plus(times(phi, [k]), [1]), e)[0]
+        alloc key := {n: short(n), e: short([e]), d: short(d), p: short(p), q: short(q)}
+        key.dp := short(left_of(d, minus(p, [1])))
+        key.dq := short(left_of(d, minus(q, [1])))
+        alloc f := pk.field(p)
+        key.qi := short(pk.from_m(f, pk.minv(f, pk.to_m(f, left_of(q, p)))))
+        return key
+    }
+}
+
+# Do the numbers of a secret key belong together?
+proc is_rsa(key) {
+    if [name for name in ["n", "e", "d", "p", "q", "dp", "dq", "qi"] if length(key[name]) > 2048] != [] {
+        return false
+    }
+    alloc n := number(key.n)
+    alloc p := number(key.p)
+    alloc q := number(key.q)
+    alloc e := number(key.e)
+    alloc d := number(key.d)
+    if (p[0] & 1) == 0 or (q[0] & 1) == 0 or short(p) == to_bytes([1]) or short(q) == to_bytes([1]) or short(times(p, q)) != key.n {
+        return false
+    }
+    alloc ed := times(e, d)
+    for [prime, part] in [[p, key.dp], [q, key.dq]] {
+        alloc less := minus(prime, [1])
+        if short(left_of(ed, less)) != to_bytes([1]) or short(left_of(d, less)) != part {
+            return false
+        }
+    }
+    alloc qi := number(key.qi)
+    return short(left_of(qi, p)) == key.qi and short(left_of(times(qi, q), p)) == to_bytes([1])
+}
+
+proc bits_of(b) { return pk.bit_length(number(b)) }
+
+# m to the power e modulo n: what everybody can do. false if m is too large.
+proc rsa_open(key, m) {
+    alloc n := number(key.n)
+    alloc x := pk.limbs_of(m, length(n), true)
+    if x == false or pk.geq(x, n) {
+        return false
+    }
+    alloc f := pk.field(n)
+    return plain(pk.from_m(f, pk.mexp(f, pk.to_m(f, x), number(key.e))), length(key.n))
+}
+
+# m to the power d modulo n: by p and by q, which takes a quarter of the time.
+# Each power is taken with another multiple of p - 1 added to it every time.
+proc rsa_secret(key, m) {
+    alloc x := number(m)
+    alloc p := number(key.p)
+    alloc q := number(key.q)
+    alloc parts := []
+    for [prime, part] in [[p, key.dp], [q, key.dq]] {
+        alloc f := pk.field(prime)
+        alloc e := plus(number(part), times(minus(prime, [1]), number(random_bytes(8))))
+        append(parts, pk.from_m(f, power(f, pk.to_m(f, left_of(x, prime)), e, pk.bit_length(prime) + 64)))
+    }
+    alloc fp := pk.field(p)
+    alloc h := pk.mmul(fp, pk.msub(fp, parts[0], left_of(parts[1], p)), pk.to_m(fp, pk.limbs_of(key.qi, length(p), true)))
+    alloc out := plain(plus(times(h, q), parts[1]), length(key.n))
+    # a result that is wrong by a fault would give the key away
+    return rsa_open(key, out) == pk.bytes_of(number(m), length(key.n), true) ? out : false
+}
+
+# --- what is signed ---
+
+# The message of a PKCS #1 v1.5 signature, as long as n; false if n is too short.
+proc old_text(key, alg, msg) {
+    alloc tail := (alg == "sha1" ? pk.hex_bytes("3021300906052b0e03021a05000414") : pk.digest_info(alg)) + hashed(alg, msg)
+    alloc n := length(key.n)
+    if n < length(tail) + 11 {
+        return false
+    }
+    return to_bytes([0, 1]) + bytes_repeat(0xFF, n - length(tail) - 3) + to_bytes([0]) + tail
+}
+
+proc old_sign(key, alg, msg) {
+    alloc text := old_text(key, alg, msg)
+    return text == false ? false : rsa_secret(key, text)
+}
+
+proc old_check(key, alg, msg, sig) {
+    alloc text := old_text(key, alg, msg)
+    return text != false and length(sig) == length(key.n) and rsa_open(key, sig) == text
+}
+
+# `count` bytes that hide others, made from `seed` (MGF1).
+proc mask(alg, seed, count) {
+    alloc out := bytes_repeat(0, 0)
+    alloc i := 0
+    loop length(out) < count {
+        out := out + hashed(alg, seed + to_bytes([i >> 24, (i >> 16) & 0xFF, (i >> 8) & 0xFF, i & 0xFF]))
+        i += 1
+    }
+    return out[:count]
+}
+
+proc mixed(a, b) {
+    alloc out := a[:]
+    for i in 0..length(a) {
+        out[i] := a[i] ^ b[i]
+    }
+    return out
+}
+
+proc pss_sign(key, alg, msg, salt_size) {
+    alloc bits := bits_of(key.n) - 1
+    alloc size := (bits + 7) // 8
+    alloc hs := ciphers.hash_size(alg)
+    if size < hs + salt_size + 2 {
+        return false
+    }
+    alloc salt := salt_size == 0 ? bytes_repeat(0, 0) : random_bytes(salt_size)
+    alloc h := hashed(alg, bytes_repeat(0, 8) + hashed(alg, msg) + salt)
+    alloc text := bytes_repeat(0, size - hs - salt_size - 2) + to_bytes([1]) + salt
+    text := mixed(text, mask(alg, h, length(text)))
+    text[0] := text[0] & (0xFF >> (size * 8 - bits))
+    return rsa_secret(key, text + h + to_bytes([0xBC]))
+}
+
+proc pss_check(key, alg, msg, sig, salt_size) {
+    alloc bits := bits_of(key.n) - 1
+    alloc size := (bits + 7) // 8
+    alloc hs := ciphers.hash_size(alg)
+    alloc text := length(sig) == length(key.n) ? rsa_open(key, sig) : false
+    if text == false or size < hs + salt_size + 2 {
+        return false
+    }
+    if size < length(text) {
+        if text[0] != 0 {
+            return false
+        }
+        text := text[1:]
+    }
+    alloc top := 0xFF >> (size * 8 - bits)
+    if text[size - 1] != 0xBC or (text[0] & (0xFF ^ top)) != 0 {
+        return false
+    }
+    alloc h := text[size - 1 - hs:size - 1]
+    alloc body := mixed(text[:size - 1 - hs], mask(alg, h, size - 1 - hs))
+    body[0] := body[0] & top
+    alloc zeros := length(body) - salt_size - 1
+    if body[:zeros] != bytes_repeat(0, zeros) or body[zeros] != 1 {
+        return false
+    }
+    return hashed(alg, bytes_repeat(0, 8) + hashed(alg, msg) + body[zeros + 1:]) == h
+}
+
+# --- what is hidden ---
+
+# RSA-OAEP: false if there is no room for so much text.
+proc hide(key, alg, text, label) {
+    alloc n := length(key.n)
+    alloc hs := ciphers.hash_size(alg)
+    alloc room := n - 2 * hs - 2
+    if length(text) > room {
+        return false
+    }
+    alloc body := hashed(alg, label) + bytes_repeat(0, room - length(text)) + to_bytes([1]) + text
+    alloc seed := random_bytes(hs)
+    body := mixed(body, mask(alg, seed, length(body)))
+    return rsa_open(key, to_bytes([0]) + mixed(seed, mask(alg, body, hs)) + body)
+}
+
+# The text again, or false; which of the many things was wrong is not to be seen,
+# also not by the time it took.
+proc show(key, alg, data, label) {
+    alloc n := length(key.n)
+    alloc hs := ciphers.hash_size(alg)
+    alloc x := number(data)
+    if length(data) != n or n < 2 * hs + 2 or pk.geq(x, number(key.n)) {
+        return false
+    }
+    alloc all := rsa_secret(key, data)
+    if all == false {
+        return false
+    }
+    alloc body := all[1 + hs:]
+    alloc seed := mixed(all[1:1 + hs], mask(alg, body, hs))
+    body := mixed(body, mask(alg, seed, length(body)))
+    alloc wanted := hashed(alg, label)
+    alloc bad := all[0]
+    for i in 0..hs {
+        bad |= body[i] ^ wanted[i]
+    }
+    # after it come zeros, then a one, then the text
+    alloc from := 0
+    alloc before := 1
+    for i in hs..length(body) {
+        alloc one := body[i] == 1 ? 1 : 0
+        from += before * one * (i + 1)
+        bad |= before * (1 - one) * body[i]
+        before := before * (1 - one)
+    }
+    return bad != 0 or before == 1 ? false : body[from:]
+}
+
+# --- DER ------------------------------------------------------------------------------------
+
+proc der(tag, body) {
+    alloc n := length(body)
+    alloc head := n < 128 ? [tag, n] : n < 256 ? [tag, 0x81, n] : [tag, 0x82, n >> 8, n & 0xFF]
+    return to_bytes(head) + body
+}
+
+# A whole number: with a zero in front where it would look negative.
+proc der_number(b) { return der(2, b[0] >= 128 ? to_bytes([0]) + b : b) }
+
+alloc CURVES := {p256: "1.2.840.10045.3.1.7", p384: "1.3.132.0.34", p521: "1.3.132.0.35"}
+alloc CURVE_BYTES := {p256: "06082a8648ce3d030107", p384: "06052b81040022", p521: "06052b81040023"}
+
+# What kind of key it is, for the two forms below.
+proc der_kind(key) {
+    if has_key(key, "curve") {
+        return der(0x30, pk.hex_bytes("06072a8648ce3d0201" + CURVE_BYTES[key.curve]))
+    }
+    return pk.hex_bytes("300d06092a864886f70d0101010500")
+}
+
+proc to_spki(key) {
+    alloc body := has_key(key, "curve") ? key.point : der(0x30, der_number(key.n) + der_number(key.e))
+    return der(0x30, der_kind(key) + der(3, to_bytes([0]) + body))
+}
+
+proc to_pkcs8(key) {
+    alloc body := pk.hex_bytes("020101")
+    if has_key(key, "curve") {
+        body := body + der(4, key.d) + der(0xA1, der(3, to_bytes([0]) + key.point))
+    } else {
+        body := pk.hex_bytes("020100")
+        for name in ["n", "e", "d", "p", "q", "dp", "dq", "qi"] {
+            body := body + der_number(key[name])
+        }
+    }
+    return der(0x30, pk.hex_bytes("020100") + der_kind(key) + der(4, der(0x30, body)))
+}
+
+# What an element holds, if it has the tag `tag`.
+proc inside(b, t, tag) {
+    if t[0] != tag {
+        raise("broken DER")
+    }
+    return x509.elements(b, t[1], t[2])
+}
+
+proc only(b, from, to) {
+    alloc all := x509.elements(b, from, to)
+    if length(all) != 1 {
+        raise("broken DER")
+    }
+    return all[0]
+}
+
+proc read_number(b, t) { return pk.without_zeros(x509.whole(b, t)) }
+
+# The kind of key: "" for RSA or the curve.
+proc read_kind(b, t) {
+    alloc more := inside(b, t, 0x30)
+    alloc kind := list_pop(more, 0)
+    alloc name := x509.oid(b, kind[1], kind[2])
+    if name == "1.2.840.113549.1.1.1" and length(more) == 1 and more[0][0] == 5 and more[0][1] == more[0][2] {
+        return ""
+    }
+    if name == "1.2.840.10045.2.1" and length(more) == 1 and more[0][0] == 6 {
+        alloc said := x509.oid(b, more[0][1], more[0][2])
+        for curve, id in CURVES {
+            if id == said {
+                return curve
+            }
+        }
+    }
+    raise("another kind of key")
+}
+
+# A public key; false if the bytes are none. Whether a point is on its curve is
+# looked at as well.
+proc from_spki(b) {
+    try {
+        alloc [kind, bits] := inside(b, only(b, 0, length(b)), 0x30)
+        alloc curve := read_kind(b, kind)
+        if bits[0] != 3 or bits[2] - bits[1] < 2 or b[bits[1]] != 0 {
+            return false
+        }
+        if curve != "" {
+            alloc point := point_from(curve, b[bits[1] + 1:bits[2]])
+            return point == false ? false : {curve: curve, point: point}
+        }
+        alloc [n, e] := inside(b, only(b, bits[1] + 1, bits[2]), 0x30)
+        return {n: read_number(b, n), e: read_number(b, e)}
+    } except e {
+        return false
+    }
+}
+
+proc from_pkcs8(b) {
+    try {
+        alloc all := inside(b, only(b, 0, length(b)), 0x30)
+        alloc curve := read_kind(b, all[1])
+        if read_number(b, all[0]) != to_bytes([0]) or all[2][0] != 4 {
+            return false
+        }
+        alloc parts := inside(b, only(b, all[2][1], all[2][2]), 0x30)
+        if curve == "" {
+            alloc key := {}
+            for i, name in ["n", "e", "d", "p", "q", "dp", "dq", "qi"] {
+                key[name] := read_number(b, parts[i + 1])
+            }
+            return is_rsa(key) ? key : false
+        }
+        alloc c := pk.curve(curve)
+        alloc d := secret_of(c, b[parts[1][1]:parts[1][2]])
+        if parts[1][0] != 4 or parts[1][2] - parts[1][1] != c.size or d == false {
+            return false
+        }
+        alloc key := {curve: curve, d: plain(d, c.size), point: point_of(c, d)}
+        # the point may stand there as well, and then it has to be the right one
+        for each in parts[2:] {
+            if each[0] == 0xA1 {
+                alloc bits := only(b, each[1], each[2])
+                if bits[0] != 3 or b[bits[1] + 1:bits[2]] != key.point {
+                    return false
+                }
+            }
+        }
+        return key
+    } except e {
+        return false
+    }
+}
