@@ -1,0 +1,205 @@
+;;;omg
+# tools/crash/crash.omg: omg-crash, which keeps a report of each crash.
+#
+#   omg-crash                  the reports there are, the latest first
+#   omg-crash show [NUMBER]    one of them, the latest without a number
+#   omg-crash remove NUMBER    or "all": for root
+#   omg-crash --service        run by the first program when the computer starts, as root
+#   --root DIRECTORY           before all of these: the files of another system
+#
+# When the kernel stops with a fault, or the computer hangs and somebody restarts it, what
+# the kernel had said is still in memory. The next kernel shows it in /sys/fs/pstore, as
+# Linux does, but only until the computer is switched off. The service makes a file of it in
+# /var/log/crash, which people can read and the log viewer shows, and removes it there.
+#
+# It also has the computer start again by itself after such a fault. The file
+# /etc/crash.toml can have that otherwise:
+#
+#   restart = 30       after so many seconds, in which one can read what is on the screen;
+#                      0: it stays there until somebody comes
+#   keep = 20          so many reports. The oldest ones go
+
+import "std/dict" as dict
+import "std/list" as list
+import "std/str" as str
+import "std/toml" as toml
+import "../lib/clock.omg" as clock
+
+alloc LEFT        := "/sys/fs/pstore"
+alloc REPORTS     := "/var/log/crash"
+alloc SETTINGS    := "/etc/crash.toml"
+alloc AGAIN       := "/proc/sys/kernel/panic"
+alloc CHOICES     := {restart: [30, 0, 86400], keep: [20, 1, 1000]}      # without the file, least, most
+
+alloc st := {root: ""}
+
+proc at(path) { return st.root + path }
+
+proc read(path) {
+    alloc h := file_open(path, "rb")
+    try { return bytes_to_string(file_read(h)) } finally { file_close(h) }
+}
+
+# What somebody has written into the file, or what we would do.
+proc wanted(name) {
+    alloc [choice, least, most] := CHOICES[name]
+    if not file_exists(at(SETTINGS)) { return choice }
+    try {
+        alloc v := dict.get(toml.parse(read(at(SETTINGS))), name, choice)
+        if type_of(v) == 2 and v >= least and v <= most { return v }
+        emit f"{SETTINGS}: {name} has to be a number from {least} to {most}"
+    } except e { emit f"{SETTINGS}: {e}" }
+    return choice
+}
+
+# === The Reports ============================================================
+
+# Their names begin with the time in UTC, so they are in the order in which it happened.
+proc name_of(ms, what) {
+    alloc t := clock.fields(ms // 1000, 0, "UTC")
+    return f"{t.year}-{clock.two(t.month)}-{clock.two(t.day)}-{clock.two(t.hour)}{clock.two(t.minute)}{clock.two(t.second)}-{what}.txt"
+}
+
+proc when(ms) {
+    alloc t := clock.local(ms)
+    return f"{t.year}-{clock.two(t.month)}-{clock.two(t.day)} {clock.two(t.hour)}:{clock.two(t.minute)}"
+}
+
+# The latest first.
+proc reports() {
+    if not is_dir(at(REPORTS)) { return [] }
+    alloc names := list.sort([n for n in read_dir(at(REPORTS)) if str.ends_with(n, ".txt")])
+    return [names[length(names) - 1 - i] for i in 0..length(names)]
+}
+
+# There is the whole report after a power cut, or none.
+proc keep(name, text, ms) {
+    alloc dir := at(REPORTS)
+    # Below /var there may be nothing yet.
+    for part in [at("/var"), at("/var/log"), dir] { if not is_dir(part) { make_dir(part) } }
+    alloc path := f"{dir}/{name}"
+    alloc h := file_open(path + ".new", "wb")
+    try {
+        file_write(h, string_bytes(text))
+        file_sync(h)
+    } finally { file_close(h) }
+    file_set_mtime(path + ".new", ms)
+    file_rename(path + ".new", path)
+    alloc d := open_dir(dir)
+    try { file_sync(d) } finally { file_close(d) }
+    return none
+}
+
+proc fewer() {
+    alloc all := reports()
+    for name in all[wanted("keep"):] { file_remove(at(REPORTS) + "/" + name) }
+    return none
+}
+
+# === What the Last Kernel Has Left ==========================================
+
+# "<6>[    1.204000] [NET] ..." without the first three characters, which are for programs.
+proc plain(line) {
+    return length(line) > 3 and line[0] == "<" and line[2] == ">" ? line[3:] : line
+}
+
+# Why it stopped, in the words of its first line about that.
+proc why(lines) {
+    for line in lines {
+        alloc i := str_find(line, "] [PANIC] ")
+        if i >= 0 { return str.trim(line[i + 10:]) }
+    }
+    return ""
+}
+
+proc kernel_report(ms, text, panicked) {
+    alloc lines := [plain(l) for l in str.split_lines(text) if not str.starts_with(l, "Panic#")]
+    alloc out := []
+    if panicked {
+        append(out, "The kernel stopped with a fault, and the computer with it.")
+    } else {
+        append(out, "The computer came to no proper end: it hung, or somebody restarted it without shutting it down.")
+    }
+    append(out, "")
+    append(out, f"When:   {when(ms)}")
+    if why(lines) != "" { append(out, f"Why:    {why(lines)}") }
+    append(out, "")
+    append(out, "The last that the kernel said:")
+    append(out, "")
+    return list_join(out + lines, "\n") + "\n"
+}
+
+proc take(name) {
+    alloc path := f"{at(LEFT)}/{name}"
+    alloc panicked := str.starts_with(name, "dmesg")
+    alloc ms := file_mtime(path)
+    alloc text := read(path)
+    alloc file := name_of(ms, panicked ? "kernel" : "hang")
+    keep(file, kernel_report(ms, text, panicked), ms)
+    # Not before the report is on the disk.
+    file_remove(path)
+    emit f"{REPORTS}/{file}: {panicked ? "the kernel stopped with a fault" : "the computer came to no proper end"} at {when(ms)}"
+    return none
+}
+
+proc serve() {
+    if is_dir(at(LEFT)) {
+        for name in list.sort(read_dir(at(LEFT))) {
+            try { take(name) } except e { emit f"{LEFT}/{name}: {e}" }
+        }
+    }
+    try { fewer() } except e { emit f"{REPORTS}: {e}" }
+    if file_exists(at(AGAIN)) {
+        try {
+            alloc h := file_open(at(AGAIN), "w")
+            try { file_write(h, f"{wanted("restart")}\n") } finally { file_close(h) }
+        } except e { emit f"{AGAIN}: {e}" }
+    }
+    return none
+}
+
+# === The Command ============================================================
+
+proc short(name) {
+    alloc path := f"{at(REPORTS)}/{name}"
+    alloc text := read(path)
+    alloc said := [str.trim(l[5:]) for l in str.split_lines(text)[:6] if str.starts_with(l, "Why: ")]
+    alloc what := str.ends_with(name, "-hang.txt") ? "the computer came to no proper end" : "the kernel stopped with a fault"
+    return f"{when(file_mtime(path))}  {what}{length(said) > 0 ? ": " + said[0] : ""}"
+}
+
+proc show_all() {
+    alloc all := reports()
+    if length(all) == 0 { emit "nothing has crashed" }
+    for i, name in all { emit f"{i + 1}  {short(name)}" }
+    return none
+}
+
+proc which(text) {
+    alloc n := 0
+    try { n := int(text) } except e { }
+    alloc all := reports()
+    if n < 1 or n > length(all) { exit_with_error(f"omg-crash: there is no report {text}") }
+    return f"{at(REPORTS)}/{all[n - 1]}"
+}
+
+proc main() {
+    alloc given := args[1:]
+    if length(given) >= 2 and given[0] == "--root" {
+        st.root := given[1]
+        given := given[2:]
+    }
+    if given == [] { return show_all() }
+    if given == ["--service"] { return serve() }
+    if given[0] == "show" and length(given) <= 2 {
+        print(read(which(length(given) == 2 ? given[1] : "1")))
+        return none
+    }
+    if given[0] == "remove" and length(given) == 2 {
+        for path in given[1] == "all" ? [f"{at(REPORTS)}/{n}" for n in reports()] : [which(given[1])] { file_remove(path) }
+        return none
+    }
+    return exit_with_error("usage: omg-crash [show [NUMBER] | remove NUMBER | remove all | --service]")
+}
+
+main()
