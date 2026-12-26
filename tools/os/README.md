@@ -404,6 +404,8 @@ Programs with the right to do that (root, `CAP_NET_ADMIN`) can change the networ
 
 A program can also make a network card of its own, by opening `/dev/net/tun`. What is sent through such a card the program reads, and what it writes there has arrived. Programs for VPNs do that, and those for Linux run here unmodified: OpenVPN 2.6 (over UDP with `tun`, and over TCP with `tap` and all traffic through it) and WireGuard (`wireguard-go` with `wg` and `wg-quick`) were tried against a Linux at the other end, in QEMU, and printed what they print on Linux.
 
+Such a card can also be the computer's connection to the outside, which Linux does not have: `ioctl(fd, TUNSETOUTSIDE, &one)` with the number `0x400454F0`, on a card with Ethernet headers (`IFF_TAP`), and with the right to change the network. Then `eth0` goes through it as through a card that the kernel has a driver for, with its Ethernet address, DHCP, IPv6 and the rules of `/etc/firewall`, as soon as the program says that somebody is at the other end (`TUNSETCARRIER`). A cable that is plugged in comes first, and what is in use stays in use until it is gone. That is how [Wi-Fi](../wifi/README.md) gets into the system: the driver is an ordinary program.
+
 Not there yet: DHCPv6, redirects from routers, sending packets on from one card to another, so that this machine could be the server of a VPN or a router, and the filters of Linux for packets (nftables, iptables). `wg-quick` needs those to send everything through the tunnel (`AllowedIPs = 0.0.0.0/0`). At cards of programs the kernel does not say which groups it has joined, and asks for no router.
 
 The address comes from DHCP, or from the text file `/etc/network`:
