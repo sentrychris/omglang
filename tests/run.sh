@@ -63,6 +63,9 @@ BESIDE=(
     typing
     drag
     init
+    cron
+    vi
+    git
     monitor
     help
     pictures
