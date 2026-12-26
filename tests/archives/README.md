@@ -31,6 +31,7 @@ for what unpacks xz, bzip2, Zstandard and Brotli.
   has a word of the dictionary in each of its 121 forms. `list.txt` says what
   is in them, and `damaged.txt` what the reference program makes of them
   with one wrong bit, or cut off: mostly it refuses them, and so has OMG to.
+  `lzo/` has the same for LZO, which only btrfs uses here.
 - **Memory**: 64 MB there and back take less than 24 MB.
 
 For a longer hunt, with a seed and a number of trees, and 20,000 wrong bits:
