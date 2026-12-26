@@ -33,8 +33,12 @@ case "$(uname -s)-$(uname -m)" in
     Linux-*)
         mac_cc=aarch64-linux-gnu-gcc
         if command -v qemu-aarch64 >/dev/null; then MAC_RUN=(qemu-aarch64 -L /usr/aarch64-linux-gnu); else mac_cc="qemu-aarch64"; fi ;;
-    *) mac_cc="a stand-in for it" ;;
+    *) mac_cc=none ;;
 esac
+if [ "$mac_cc" = none ]; then
+    echo "  (running it skipped: the stand-in for macOS is a program for Linux)"
+    return 0 2>/dev/null || exit 0
+fi
 if ! command -v $mac_cc >/dev/null 2>&1; then
     echo "  (running it skipped: no $mac_cc here)"
     return 0 2>/dev/null || exit 0
