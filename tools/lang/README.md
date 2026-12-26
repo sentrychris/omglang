@@ -149,8 +149,7 @@ msgstr[1] "{n} Dateien in {1}"
 
 - Nobody who speaks one of the languages every day has read the texts.
 - The terminal, the commands and the installer without a window speak
-  English, and so do the [voice](../speech/README.md) that reads the
-  screen and what it says between the names of things.
+  English.
 - Errors inside of TLS and about settings files written by hand are in English.
 - The status line, the panel for finding and the scrollbar of the browser do
   not run from right to left, but the rest of its window does.

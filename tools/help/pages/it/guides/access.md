@@ -1,4 +1,4 @@
-<!-- Translated from English page ee15dd56. -->
+<!-- Translated from English page d6fada8d. -->
 
 # Vedere, sentire e usare le mani
 
@@ -29,7 +29,7 @@ non viene mai letta ad alta voce.
 - `Ctrl+Alt+Home`, `Ctrl+Alt+End`: il nome della finestra; i messaggi che contiene
 - `Ctrl+Alt+Page Up`, `Ctrl+Alt+Page Down`: più veloce, più lento
 
-La voce parla solo inglese, e per i display Braille non c’è ancora nulla.
+La voce parla tutte le lingue del desktop: una finestra nella lingua del desktop, una pagina web nella sua. L’arabo e l’ebraico si scrivono senza la maggior parte delle vocali: lì indovina come suonano le parole rare. Le altre lingue non le sa ancora leggere, e per i display Braille non c’è nulla.
 
 Su un computer nuovo il lettore aiuta anche nei primi passi: prema i tasti quando OMG OS chiede il suo nome.
 
