@@ -189,6 +189,7 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/vmm.omg`](kernel/vmm.omg) | Virtual memory: the kernel's page tables (nothing is both writable and executable, page 0 is absent), mapping and unmapping 4 KiB pages, kernel stacks with guard pages |
 | [`tools/os/kernel/lapic.omg`](kernel/lapic.omg) | The 100 Hz clock from the processor's own timer (local APIC), for PCs whose 8254 timer is switched off |
 | [`tools/os/kernel/apart.omg`](kernel/apart.omg) | Programs without the kernel in their page tables, for processors with Meltdown: the way in and out that changes the tables |
+| [`tools/os/kernel/guesses.omg`](kernel/guesses.omg) | What processors guess (Spectre) and leave behind (MDS), what is done against it, and what `/sys` says about that |
 | [`tools/os/kernel/fault.omg`](kernel/fault.omg) | CPU exceptions: ends the task that faulted, or stops the machine with a panic report on COM1 and on the screen |
 | [`tools/os/kernel/drivers.omg`](kernel/drivers.omg) | PS/2 Keyboard (IRQ 1, Scancode Set 1 + `E0` extended keys + Shift/Ctrl/Alt/CapsLock), PS/2 Mouse (IRQ 12, 3-byte & 4-byte Microsoft IntelliMouse scroll-wheel packet decoder), ATA PIO Primary Master (LBA28 R/W, as many sectors at a time as the disk offers, cache flush) |
 | [`tools/os/kernel/hw_ext.omg`](kernel/hw_ext.omg) | Extended bare-metal hardware drivers: real **CPUID** vendor/brand/feature detection & PIT/RDTSC calibrated MHz, **PCI Configuration Space** bus enumerator (`0xCF8`/`0xCFC`, all 256 buses, up to 128 devices), **Sound Blaster 16** ISA DMA Channel 1 driver (base `0x220`, IRQ 5, 11,025 Hz 8-bit auto-init PCM), and the notes of the kernel itself, four at once |
@@ -453,8 +454,12 @@ The console, the filesystems, the network and the drivers all run in ring 0 and 
 Many processors look at memory that a program may not read before they notice that it may not, or guess what comes next, and a program can find out afterwards what they saw. What the kernel does depends on the processor:
 
 - **Meltdown** (Intel's before about 2019): a program runs with page tables in which nothing of the kernel is, except for the page that leads into it, the tables that the processor itself looks at, and the top page of a few stacks. The first instructions of each system call and interrupt change to the kernel's tables, the last ones change back. Where the processor can keep what it knows of both (PCID), it does. In the kernel's tables the memory of programs cannot be run. AMD's processors and newer ones of Intel do without.
+- **Spectre 2**: enhanced or automatic IBRS where there is one, else IBRS on the way in and out if the processor has it; a barrier (IBPB) between programs of different users; the memory of return addresses is filled when the program changes. Processors with none of that, or with none that their firmware has told them about, are left as they are.
+- **MDS and its relatives**: the processor's buffers are cleared on the way back to a program (`VERW`), if the firmware has taught it that. A second program on the same core (hyper-threading) can still look.
+- **L1TF**: entries of page tables that say "absent" hold no address.
+- **Spectre 1** in the kernel's own code: nothing yet.
 
-Emulators show that everything still works with it, but not that nothing gets out, and it has not been tried on real processors yet.
+The files in `/sys/devices/system/cpu/vulnerabilities` say which of these is done, in the words of Linux. The kernel cannot give the processor newer firmware ("microcode"): that comes from the computer's own firmware. Emulators show that everything still works with it, but not that nothing gets out, and it has not been tried on real processors yet.
 
 ### Programs
 
