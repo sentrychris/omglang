@@ -349,6 +349,7 @@ for ((oss_i = 0; oss_i < OSS_TIMEOUT * 10; oss_i++)); do
 done
 oss_keys shift
 oss_check "joined again" "when the computer has rested, it joins it again"
+for ((oss_i = 0; oss_i < OSS_TIMEOUT * 10; oss_i++)); do [ "$(grep -c '^[0-9a-f]* is in$' "$OSS_W/point")" -ge 2 ] && break; sleep 0.1; done
 assert_eq "the access point has seen both, and that it left" "is in, leaves, is in" \
     "$(sed -n 's/^[0-9a-f]* \(is in\|leaves\)$/\1/p' "$OSS_W/point" | tr '\n' ',' | sed 's/,$//; s/,/, /g')"
 assert_eq "and nobody has treated the adapter badly" "" "$(grep complaint "$OSS_W/adapter")"
