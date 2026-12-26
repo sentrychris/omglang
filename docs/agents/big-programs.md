@@ -733,7 +733,7 @@ games **"STAR BOY"** for GBC and **"HYPER STAR ADVANCE"** for GBA),
 `png.omg` (standalone PNG encoder) and `roms.omg` (games in ZIP files; only the
 handheld's program uses it so far).
 `png.omg` (standalone PNG encoder), `patch.omg` (IPS, UPS and BPS changes to a
-game) and `history.omg` (the last minutes of a game as saved states, to go back in).
+game), `cheats.omg` (codes that change a game while it runs) and `history.omg` (the last minutes of a game as saved states, to go back in).
 The last two know nothing of the consoles and are for every program that plays games.
 
 ```sh
