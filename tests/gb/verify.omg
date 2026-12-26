@@ -8,7 +8,8 @@
 #   omg tests/gb/verify.omg <subcommand>
 #   Subcommands:
 #     cpu_alu | cpu_cb | cpu_ctrl | timer | mappers |
-#     ppu_dmg | ppu_gbc | apu | joypad_serial_state | demo_game |
+#     ppu_dmg | ppu_gbc | apu | joypad_serial_state |
+#     super_game_boy | demo_game |
 #     link_rom <master|slave> <out_path> | all
 
 import "../../tools/gb/core.omg" as gb
@@ -3409,6 +3410,182 @@ proc test_joypad_serial_state() {
     return none
 }
 
+# === Super Game Boy ==========================================================
+
+# Sends one command as a game does: a pulse on both lines, 128 bits and a 0 for
+# every 16 bytes. The first byte is the command and how many packets it has.
+proc sgb_send(what, bytes) {
+    alloc n := (length(bytes) + 16) // 16
+    alloc all := [what << 3 | n] + bytes
+    for i in length(all)..16 * n { append(all, 0) }
+    for i in 0..n {
+        gb.wr(0xFF00, 0x00)
+        gb.wr(0xFF00, 0x30)
+        for k in 0..128 {
+            gb.wr(0xFF00, 0x20 >> (all[16 * i + (k >> 3)] >> (k & 7) & 1))
+            gb.wr(0xFF00, 0x30)
+        }
+        gb.wr(0xFF00, 0x20)
+        gb.wr(0xFF00, 0x30)
+    }
+}
+
+# Puts 4096 bytes on the screen: tiles 0 to 255, 20 in a row.
+proc sgb_show(bytes) {
+    gb.wr(0xFF40, 0x11)
+    for i in 0..4096 { gb.wr(0x8000 + i, bytes[i]) }
+    for i in 0..360 { gb.wr(0x9800 + 32 * (i // 20) + i % 20, i & 255) }
+    gb.wr(0xFF47, 0xE4)
+    gb.wr(0xFF40, 0x91)
+    for i in 0..2 { gb.step_frame() }
+}
+
+# The colour of a tile's first dot.
+proc sgb_at(x, y) { return gb.get_fb()[1280 * y + 8 * x] }
+
+proc sgb_rom(colour, knows) {
+    alloc rom := bytes_repeat(0, 32768)
+    rom[0x100] := 0x18              # jr to itself
+    rom[0x101] := 0xFE
+    rom[0x143] := colour
+    rom[0x146] := knows
+    rom[0x14B] := 0x33
+    return rom
+}
+
+proc test_super_game_boy() {
+    gb.set_palette(1)
+    gb.init(sgb_rom(0, 3))
+    check_true("No adapter unless it is asked for", not gb.has_sgb())
+    gb.set_sgb(true)
+    gb.init(sgb_rom(0, 0))
+    check_true("No adapter for a game that does not know it", not gb.has_sgb())
+    gb.init(sgb_rom(0x80, 3))
+    check_true("No adapter for a game of the Color", not gb.has_sgb())
+    gb.init(sgb_rom(0, 3))
+    check_true("The adapter is there", gb.has_sgb())
+    check_hex("Register C at the start", gb.get_regs().c, 0x14)
+
+    # Two joypads take turns, only the first one has buttons.
+    gb.wr(0xFF00, 0x30)
+    check_hex("One joypad", gb.read_mem(0xFF00), 0xFF)
+    sgb_send(0x11, [1])
+    gb.set_button("right", true)
+    alloc seen := []
+    for i in 0..4 {
+        alloc id := gb.read_mem(0xFF00) & 15
+        gb.wr(0xFF00, 0x20)
+        append(seen, id << 4 | gb.read_mem(0xFF00) & 15)
+        gb.wr(0xFF00, 0x10)
+        gb.wr(0xFF00, 0x30)
+    }
+    gb.clear_buttons()
+    alloc [first, second] := [seen[0], seen[1]]
+    if first == 0xEF { [first, second] := [second, first] }
+    check_hex("The first joypad", first, 0xFE)
+    check_hex("The second joypad", second, 0xEF)
+    check_true("They take turns", seen[0] == seen[2] and seen[1] == seen[3] and seen[0] != seen[1])
+    sgb_send(0x11, [0])
+    check_hex("One joypad again", gb.read_mem(0xFF00), 0xFF)
+
+    # A black screen, that is shade 3. Until the game sends colours it looks as
+    # without the adapter.
+    alloc black := bytes_repeat(255, 4096)
+    sgb_show(black)
+    alloc shade := sgb_at(0, 0)
+    gb.set_palette(0)
+    gb.step_frame()
+    check_true("The chosen palette before any colours", sgb_at(0, 0) != shade)
+    gb.set_palette(1)
+
+    # Palettes 0 and 1: red, and green. 2 and 3: blue, and white.
+    sgb_send(0, [0, 0, 0, 0, 0, 0, 0x1F, 0, 0, 0, 0, 0, 0xE0, 0x03])
+    sgb_send(1, [0, 0, 0, 0, 0, 0, 0x00, 0x7C, 0, 0, 0, 0, 0xFF, 0x7F])
+    gb.step_frame()
+    check_hex("Palette 0", sgb_at(19, 17), 0xFF0000)
+    # A box from 3, 2 to 6, 5 with blue in it, white on its edge, green outside.
+    sgb_send(4, [1, 7, 2 | 3 << 2 | 1 << 4, 3, 2, 6, 5])
+    gb.step_frame()
+    check_hex("Outside of the box", sgb_at(2, 2), 0x00FF00)
+    check_hex("The edge of the box", sgb_at(3, 2), 0xFFFFFF)
+    check_hex("The other edge of the box", sgb_at(6, 5), 0xFFFFFF)
+    check_hex("Inside of the box", sgb_at(4, 3), 0x0000FF)
+    check_hex("Below the box", sgb_at(4, 6), 0x00FF00)
+    # Line 7 across, column 9 down.
+    sgb_send(5, [2, 0x80 | 7, 2 << 5 | 9])
+    gb.step_frame()
+    check_hex("A line across", sgb_at(0, 7), 0xFF0000)
+    check_hex("A line down", sgb_at(9, 0), 0x0000FF)
+    # Left of column 10 blue, on it white, right of it red.
+    sgb_send(6, [0 | 2 << 2 | 3 << 4, 10])
+    gb.step_frame()
+    check_hex("Left of the cut", sgb_at(9, 7), 0x0000FF)
+    check_hex("The cut", sgb_at(10, 7), 0xFFFFFF)
+    check_hex("Right of the cut", sgb_at(11, 7), 0xFF0000)
+    # Tile by tile, downwards from 0, 16: 1, 2, 3 and 0. This takes two packets.
+    sgb_send(7, [0, 16, 4, 0, 1, 0x6C, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    gb.step_frame()
+    check_hex("Tile by tile, first", sgb_at(0, 16), 0x00FF00)
+    check_hex("Tile by tile, second", sgb_at(0, 17), 0x0000FF)
+    check_hex("Tile by tile, next column", sgb_at(1, 0), 0xFFFFFF)
+    check_hex("Tile by tile, last", sgb_at(1, 1), 0xFF0000)
+
+    # Tables, sent as a picture: palette 300 is yellow, file 7 has a 1 at 2, 0.
+    alloc table := bytes_repeat(0, 4096)
+    table[300 * 8 + 6] := 0xFF
+    table[300 * 8 + 7] := 0x03
+    sgb_show(table)
+    sgb_send(0x0B, [])
+    for i in 0..4 { gb.step_frame() }
+    table := bytes_repeat(0, 4096)
+    table[7 * 90] := 0x04
+    sgb_show(table)
+    sgb_send(0x15, [])
+    # A picture nobody looks at will do.
+    for i in 0..4 { gb.step_frame_opts(false, false) }
+    sgb_show(black)
+    sgb_send(0x0A, [44, 1, 0, 0, 0, 0, 0, 0, 0x80 | 7])
+    gb.step_frame()
+    check_hex("Palette from the table", sgb_at(0, 0), 0xFFFF00)
+    check_hex("Tile from the file", sgb_at(2, 0), 0x000000)
+    check_hex("The tile after it", sgb_at(3, 0), 0xFFFF00)
+
+    # Masks. A picture that stands still keeps its shades.
+    sgb_send(0x17, [1])
+    sgb_show(bytes_repeat(0, 4096))
+    sgb_send(0, [0xFF, 0x7F, 0, 0, 0, 0, 0x1F, 0])
+    gb.step_frame()
+    check_hex("The picture stands still", sgb_at(0, 0), 0xFF0000)
+    alloc state := gb.save_state()
+    sgb_send(0x17, [2])
+    gb.step_frame()
+    check_hex("The picture is black", sgb_at(0, 0), 0x000000)
+    sgb_send(0x17, [3])
+    sgb_show(black)
+    check_hex("The picture is colour 0", sgb_at(0, 0), 0xFFFFFF)
+    sgb_send(0x16, [0x40 | 7])
+    gb.step_frame()
+    check_hex("The mask is gone", sgb_at(0, 0), 0xFF0000)
+    gb.show_sgb_colours(false)
+    gb.step_frame()
+    check_hex("Without the game's colours", sgb_at(0, 0), shade)
+    gb.show_sgb_colours(true)
+
+    # A saved state holds all of it, and one without the adapter goes without.
+    gb.set_sgb(false)
+    gb.init(sgb_rom(0, 3))
+    alloc plain := gb.save_state()
+    check_true("A state with the adapter", gb.load_state(state) and gb.has_sgb())
+    gb.step_frame()
+    check_hex("Colours from the state", sgb_at(0, 0), 0xFF0000)
+    sgb_send(0x17, [0])
+    gb.step_frame()
+    check_hex("The picture behind the mask", sgb_at(0, 0), 0xFFFFFF)
+    check_true("A state without the adapter", gb.load_state(plain) and not gb.has_sgb())
+    gb.set_palette(0)
+    return none
+}
+
 # === 10. STAR BOY Built-In Demo ROM + PNG Encoder ============================
 
 proc count_unique_colors(fb) {
@@ -3909,6 +4086,8 @@ proc run_subcommand(cmd) {
         test_apu()
     } elif cmd == "joypad_serial_state" {
         test_joypad_serial_state()
+    } elif cmd == "super_game_boy" {
+        test_super_game_boy()
     } elif cmd == "demo_game" {
         test_demo_game()
     } else {
@@ -3919,7 +4098,7 @@ proc run_subcommand(cmd) {
 }
 
 if length(args) < 2 {
-    emit "Usage: verify.omg <cpu_alu|cpu_cb|cpu_ctrl|timer|mappers|cartridges|ppu_dmg|ppu_gbc|apu|joypad_serial_state|demo_game|link_rom|all>"
+    emit "Usage: verify.omg <cpu_alu|cpu_cb|cpu_ctrl|timer|mappers|cartridges|ppu_dmg|ppu_gbc|apu|joypad_serial_state|super_game_boy|demo_game|link_rom|all>"
     exit(2)
 }
 
@@ -3936,7 +4115,8 @@ if sub == "link_rom" {
 if sub == "all" {
     alloc subs := [
         "cpu_alu", "cpu_cb", "cpu_ctrl", "timer", "mappers", "cartridges",
-        "ppu_dmg", "ppu_gbc", "apu", "joypad_serial_state", "demo_game",
+        "ppu_dmg", "ppu_gbc", "apu", "joypad_serial_state", "super_game_boy",
+        "demo_game",
     ]
     alloc all_ok := true
     for s in subs {

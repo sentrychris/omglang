@@ -492,6 +492,12 @@ proc rebuild_dmg_palettes() {
     alloc s1 := DMG_PALETTES[base + 1]
     alloc s2 := DMG_PALETTES[base + 2]
     alloc s3 := DMG_PALETTES[base + 3]
+    if sgb {
+        s0 := SGB_MARK
+        s1 := SGB_MARK + 1
+        s2 := SGB_MARK + 2
+        s3 := SGB_MARK + 3
+    }
     dmg_shade0_rgb := s0
 
     alloc i := 0
@@ -1326,11 +1332,343 @@ proc raise_irq_outside(bits) {
     }
 }
 
+# === Super Game Boy ==========================================================
+#
+# An adapter for the Super Nintendo that gave games of the first Game Boy their
+# colours. A game that knows it, which its header says, sends packets over the
+# two lines that select the buttons, and whole tables as a picture on the screen.
+# Here are the colours and the 2 or 4 joypads. The frame around the picture, the
+# sounds and programs for the console itself are taken and forgotten.
+
+alloc sgb_wanted := false       # see set_sgb
+alloc sgb_coloured := true      # see show_sgb_colours
+alloc sgb := false              # the game that runs has the adapter
+alloc sgb_sent := false         # and has sent colours
+alloc sgb_packet := bytes_repeat(0, 112)
+alloc sgb_bits := 0             # how much of a command is here
+alloc sgb_idle := false         # both lines were high since the last pulse
+alloc sgb_open := false         # a packet has begun
+alloc sgb_stop := false         # 16 bytes are here, a 0 must follow
+alloc sgb_pads := 1
+alloc sgb_pad := 0              # the joypad that answers, 0 is ours
+alloc sgb_mask := 0             # 1 the picture stands still, 2 black, 3 colour 0
+alloc sgb_wait := 0             # the picture after so many more is a table,
+alloc sgb_table := 0            # 1 of palettes, 2 of attribute files
+alloc sgb_full := false         # the last picture was drawn from top to bottom
+alloc sgb_pal := list_repeat(0, 16)          # 4 palettes of 15-bit colours
+alloc sgb_attr := bytes_repeat(0, 360)       # the palette of each of 20 x 18 tiles
+alloc sgb_pals := bytes_repeat(0, 4096)      # 512 palettes the game can choose from
+alloc sgb_files := bytes_repeat(0, 4096)     # 45 times the palettes of all tiles
+alloc sgb_rgb := list_repeat(0, 16)
+alloc sgb_shade := bytes_repeat(0, 23040)    # the picture in shades
+
+# While a game has the adapter, `fb` is drawn in shades with this bit.
+alloc SGB_MARK := 0x1000000
+
+proc sgb_reset() {
+    sgb := sgb_wanted and not is_gbc and length(rom) > 0x14B and rom[0x146] == 3 and rom[0x14B] == 0x33
+    sgb_sent := false
+    sgb_bits := 0
+    sgb_idle := true            # the boot program has sent the header
+    sgb_open := false
+    sgb_stop := false
+    sgb_pads := 1
+    sgb_pad := 0
+    sgb_mask := 0
+    sgb_wait := 0
+    sgb_table := 0
+    alloc i := 0
+    loop i < 16 {
+        # 0 is white, 3 is black.
+        sgb_pal[i] := (3 - (i & 3)) * 0x294A
+        i += 1
+    }
+    sgb_pal[0] := 0x7FFF sgb_pal[4] := 0x7FFF sgb_pal[8] := 0x7FFF sgb_pal[12] := 0x7FFF
+    i := 0
+    loop i < 360 { sgb_attr[i] := 0 i += 1 }
+    i := 0
+    loop i < 4096 { sgb_pals[i] := 0 sgb_files[i] := 0 i += 1 }
+    i := 0
+    loop i < 23040 { sgb_shade[i] := 0 i += 1 }
+    sgb_colours()
+}
+
+proc sgb_colours() {
+    alloc i := 0
+    loop i < 16 {
+        if sgb_sent and sgb_coloured {
+            alloc c := sgb_pal[i]
+            alloc r := c & 31
+            alloc g := (c >> 5) & 31
+            alloc b := (c >> 10) & 31
+            sgb_rgb[i] := (((r << 3) | (r >> 2)) << 16) | (((g << 3) | (g >> 2)) << 8) | (b << 3) | (b >> 2)
+        } else {
+            sgb_rgb[i] := DMG_PALETTES[dmg_palette_idx * 4 + (i & 3)]
+        }
+        i += 1
+    }
+}
+
+# P1 was written. `v` is 3 for both lines high, 0 for both low, which begins a
+# packet, 2 for a 0 and 1 for a 1.
+proc sgb_pulse(v) {
+    if v == 3 {
+        sgb_idle := true
+        return none
+    }
+    if not sgb_idle { return none }
+    if v == 0 {
+        sgb_idle := false
+        sgb_open := true
+        # The next packet of a long command goes on where the last one ended.
+        if (sgb_bits & 127) != 0 or sgb_stop or sgb_bits >= 896 { sgb_bits := 0 }
+        sgb_stop := false
+        return none
+    }
+    if not sgb_open { return none }
+    sgb_idle := false
+    if sgb_stop {
+        sgb_stop := false
+        sgb_open := false
+        if v == 1 {
+            sgb_bits := 0
+        } else if sgb_bits >= (sgb_packet[0] & 7) << 7 {
+            sgb_bits := 0
+            if (sgb_packet[0] & 7) != 0 { sgb_command(sgb_packet[0] >> 3) }
+        }
+        return none
+    }
+    alloc at := (sgb_bits >> 3) % 112
+    if (sgb_bits & 7) == 0 { sgb_packet[at] := 0 }
+    if v == 1 { sgb_packet[at] := sgb_packet[at] | (1 << (sgb_bits & 7)) }
+    sgb_bits += 1
+    sgb_stop := (sgb_bits & 127) == 0
+}
+
+proc sgb_word(at) {
+    return sgb_packet[at] | (sgb_packet[at + 1] << 8)
+}
+
+proc sgb_command(what) {
+    if what < 4 {
+        # Two palettes; the first colour is the same in all four.
+        alloc a := (what & 1) << 1
+        alloc b := 3
+        if what == 0 { b := 1 }
+        else if what == 2 { a := 0 }
+        else if what == 3 { a := 1 b := 2 }
+        alloc i := 0
+        loop i < 4 {
+            sgb_pal[i << 2] := sgb_word(1) & 0x7FFF
+            if i > 0 {
+                sgb_pal[(a << 2) + i] := sgb_word(1 + 2 * i) & 0x7FFF
+                sgb_pal[(b << 2) + i] := sgb_word(7 + 2 * i) & 0x7FFF
+            }
+            i += 1
+        }
+        sgb_sent := true
+        sgb_colours()
+    } else if what == 4 {
+        alloc n := sgb_packet[1]
+        alloc at := 2
+        loop n > 0 and at + 6 <= 112 {
+            sgb_block(at)
+            at += 6
+            n -= 1
+        }
+    } else if what == 5 {
+        alloc n := sgb_packet[1]
+        alloc at := 2
+        loop n > 0 and at < 112 {
+            alloc v := sgb_packet[at]
+            alloc line := v & 31
+            if (v & 0x80) != 0 { sgb_cells(0, line, 19, line, (v >> 5) & 3) }
+            else { sgb_cells(line, 0, line, 17, (v >> 5) & 3) }
+            at += 1
+            n -= 1
+        }
+    } else if what == 6 {
+        # Cuts the picture in two, with a line between them.
+        alloc v := sgb_packet[1]
+        alloc line := sgb_packet[2] & 31
+        sgb_cells(0, 0, 19, 17, v & 3)
+        if (v & 0x40) != 0 {
+            sgb_cells(0, 0, 19, line - 1, (v >> 2) & 3)
+            sgb_cells(0, line, 19, line, (v >> 4) & 3)
+        } else {
+            sgb_cells(0, 0, line - 1, 17, (v >> 2) & 3)
+            sgb_cells(line, 0, line, 17, (v >> 4) & 3)
+        }
+    } else if what == 7 {
+        # One tile after the other.
+        alloc x := sgb_packet[1]
+        alloc y := sgb_packet[2]
+        alloc n := sgb_word(3)
+        alloc i := 0
+        loop i < n and i < 424 and x < 20 and y < 18 {
+            sgb_attr[y * 20 + x] := (sgb_packet[6 + (i >> 2)] >> (6 - ((i & 3) << 1))) & 3
+            if sgb_packet[5] != 0 {
+                y += 1
+                if y == 18 { y := 0 x += 1 }
+            } else {
+                x += 1
+                if x == 20 { x := 0 y += 1 }
+            }
+            i += 1
+        }
+    } else if what == 0x0A {
+        alloc i := 0
+        loop i < 16 {
+            alloc at := ((sgb_word(1 + ((i >> 2) << 1)) & 511) << 3) + ((i & 3) << 1)
+            sgb_pal[i] := (sgb_pals[at] | (sgb_pals[at + 1] << 8)) & 0x7FFF
+            if (i & 3) == 0 { sgb_pal[i] := sgb_pal[0] }
+            i += 1
+        }
+        if (sgb_packet[9] & 0x80) != 0 { sgb_file(sgb_packet[9]) }
+        if (sgb_packet[9] & 0x40) != 0 { sgb_mask := 0 }
+        sgb_sent := true
+        sgb_colours()
+    } else if what == 0x0B {
+        sgb_table := 1
+        sgb_wait := 3
+    } else if what == 0x15 {
+        sgb_table := 2
+        sgb_wait := 3
+    } else if what == 0x11 {
+        sgb_pads := 1
+        if (sgb_packet[1] & 1) != 0 { sgb_pads := (sgb_packet[1] & 2) + 2 }
+        sgb_pad := sgb_pad & (sgb_pads - 1)
+    } else if what == 0x16 {
+        sgb_file(sgb_packet[1])
+        if (sgb_packet[1] & 0x40) != 0 { sgb_mask := 0 }
+    } else if what == 0x17 {
+        sgb_mask := sgb_packet[1] & 3
+    }
+}
+
+# Tiles from x1 to x2 and y1 to y2, both included.
+proc sgb_cells(x1, y1, x2, y2, palette) {
+    if x2 > 19 { x2 := 19 }
+    if y2 > 17 { y2 := 17 }
+    alloc y := y1
+    loop y <= y2 {
+        alloc x := x1
+        loop x <= x2 {
+            sgb_attr[y * 20 + x] := palette
+            x += 1
+        }
+        y += 1
+    }
+}
+
+# A box: what is inside, on its edge and outside get palettes of their own.
+proc sgb_block(at) {
+    alloc what := sgb_packet[at]
+    alloc palettes := sgb_packet[at + 1]
+    alloc x1 := sgb_packet[at + 2] & 31
+    alloc y1 := sgb_packet[at + 3] & 31
+    alloc x2 := sgb_packet[at + 4] & 31
+    alloc y2 := sgb_packet[at + 5] & 31
+    alloc edge := (palettes >> 2) & 3
+    alloc has_edge := (what & 2) != 0
+    # With one of the others alone, the edge goes with it.
+    if (what & 7) == 1 { edge := palettes & 3 has_edge := true }
+    if (what & 7) == 4 { edge := (palettes >> 4) & 3 has_edge := true }
+    alloc y := 0
+    loop y < 18 {
+        alloc x := 0
+        loop x < 20 {
+            if x < x1 or x > x2 or y < y1 or y > y2 {
+                if (what & 4) != 0 { sgb_attr[y * 20 + x] := (palettes >> 4) & 3 }
+            } else if x > x1 and x < x2 and y > y1 and y < y2 {
+                if (what & 1) != 0 { sgb_attr[y * 20 + x] := palettes & 3 }
+            } else if has_edge {
+                sgb_attr[y * 20 + x] := edge
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+proc sgb_file(n) {
+    n := n & 63
+    if n > 44 { return none }
+    alloc i := 0
+    loop i < 360 {
+        sgb_attr[i] := (sgb_files[n * 90 + (i >> 2)] >> (6 - ((i & 3) << 1))) & 3
+        i += 1
+    }
+}
+
+# A picture is finished: takes the table that it holds, and colours it.
+proc sgb_picture() {
+    if sgb_wait > 0 {
+        if sgb_wait > 1 { sgb_wait -= 1 }
+        else if sgb_full {
+            sgb_wait := 0
+            # 256 tiles from left to right, 16 bytes each.
+            alloc i := 0
+            loop i < 2048 {
+                alloc tile := i >> 3
+                alloc at := ((tile // 20) * 8 + (i & 7)) * 160 + (tile % 20) * 8
+                alloc lo := 0
+                alloc hi := 0
+                alloc x := 0
+                loop x < 8 {
+                    lo := (lo << 1) | (fb[at + x] & 1)
+                    hi := (hi << 1) | ((fb[at + x] >> 1) & 1)
+                    x += 1
+                }
+                if sgb_table == 1 {
+                    sgb_pals[i << 1] := lo
+                    sgb_pals[(i << 1) + 1] := hi
+                } else {
+                    sgb_files[i << 1] := lo
+                    sgb_files[(i << 1) + 1] := hi
+                }
+                i += 1
+            }
+        }
+    }
+    alloc p := 0
+    loop p < 23040 {
+        # Eight dots of a tile at a time.
+        alloc palette := sgb_attr[(p // 1280) * 20 + (p % 160 >> 3)] << 2
+        alloc end := p + 8
+        loop p < end {
+            alloc v := fb[p]
+            if v >= SGB_MARK and sgb_mask != 1 { sgb_shade[p] := v & 3 }
+            v := sgb_rgb[palette | sgb_shade[p]]
+            if sgb_mask > 1 {
+                v := 0
+                if sgb_mask == 3 { v := sgb_rgb[0] }
+            }
+            fb[p] := v
+            p += 1
+        }
+    }
+}
+
+# Whether the games that are loaded from now on, or reset, get the adapter if
+# they know it. It takes effect for no others.
+proc set_sgb(on) { sgb_wanted := not (not on) }
+
+# Whether the game that runs has the adapter.
+proc has_sgb() { return sgb }
+
+# Whether the colours that a game has sent are shown, or those of set_palette.
+proc show_sgb_colours(on) {
+    sgb_coloured := not (not on)
+    sgb_colours()
+}
+
 # The four lines of the joypad, 0 for a button that is down in a row that P1
 # selects. A line that goes from 1 to 0 asks for an interrupt, whether it was the
 # button or P1 that did it.
 proc joy_lines() {
     alloc v := 0x0F
+    if sgb_pad != 0 { return v }
     if (reg_p1 & 0x10) == 0 { v &= joy_dpad }
     if (reg_p1 & 0x20) == 0 { v &= joy_btns }
     return v
@@ -2574,9 +2912,10 @@ proc ppu_event() {
         stat_update()
         win_line := -1
         frame_vblank_hit := true
+        sgb_full := drawing
         if lcd_new {
             lcd_new := false
-            drawing := opt_render_video
+            drawing := opt_render_video or sgb_wait > 0
             if drawing and not lcd_keep { blank_fb() }
         }
         # The frame ends here, unless it has only just begun.
@@ -3796,6 +4135,8 @@ proc io_read(addr) {
         return apu_read(addr)
     }
     if addr == 0xFF00 {
+        # With no row selected the adapter says which joypad it is.
+        if (reg_p1 & 0x30) == 0x30 { return 0xFF - sgb_pad }
         return 0xC0 | (reg_p1 & 0x30) | joy_lines()
     }
     if addr == 0xFF01 { return reg_sb }
@@ -3900,6 +4241,12 @@ proc io_write(addr, val) {
     }
     if addr == 0xFF00 {
         alloc was := joy_lines()
+        if sgb {
+            if sgb_pads > 1 and (val & 0x20) != 0 and (reg_p1 & 0x20) == 0 {
+                sgb_pad := (sgb_pad + 1) & (sgb_pads - 1)
+            }
+            sgb_pulse((val >> 4) & 3)
+        }
         reg_p1 := val & 0x30
         if (was & ~joy_lines()) != 0 { raise_irq(0x10) }
         return none
@@ -5353,11 +5700,18 @@ proc reset() {
     audio_len := 0
     apu_gains()
 
+    sgb_reset()
+    if sgb {
+        reg_f := 0x00
+        reg_b := 0x00 reg_c := 0x14
+        reg_e := 0x00
+        reg_h := 0xC0 reg_l := 0x60
+    }
     rebuild_dmg_palettes()
     rebuild_cgb_palettes()
 
     # Clear framebuffer to white / shade 0.
-    alloc clear_col := dmg_shade0_rgb
+    alloc clear_col := DMG_PALETTES[dmg_palette_idx * 4]
     if is_gbc { clear_col := 0xFFFFFF }
     alloc fi := 0
     loop fi < 23040 {
@@ -5447,7 +5801,7 @@ proc step_frame_opts(render_video, render_audio) {
     # the LCD is off. The line more keeps those two apart.
     end_at := now + 70224
     if (reg_lcdc & 0x80) != 0 { end_at += 456 }
-    drawing := opt_render_video and not lcd_new
+    drawing := (opt_render_video or sgb_wait > 0) and not lcd_new
     cpu_run()
     apu_sync()
     apu_flush()
@@ -5455,6 +5809,7 @@ proc step_frame_opts(render_video, render_audio) {
         # No picture has come for a whole frame, so the LCD is or was off.
         if (reg_lcdc & 0x80) == 0 or (lcd_new and not lcd_keep) { blank_fb() }
     }
+    if sgb and (opt_render_video or sgb_wait > 0) { sgb_picture() }
     opt_render_video := true
     opt_render_audio := true
     total_cycles += (now - frame_t) << ds
@@ -5517,6 +5872,7 @@ proc set_palette(idx) {
         rebuild_cgb_palettes()
     }
     rebuild_dmg_palettes()
+    sgb_colours()
 }
 
 proc get_fb() {
@@ -5674,7 +6030,8 @@ proc serial_complete_master(reply_byte) {
 # it is given and stores it, or the one that is read from the state. Times are kept
 # as the distance from now. The last 4 bytes are a checksum: a file that a bad card
 # or a lost battery has damaged is refused, where it would stop the emulator later.
-# Version 3 is the same without the checksum.
+# Version 3 is the same without the checksum. A game with the Super Game Boy's
+# adapter has the adapter's state between the cartridge's memory and the checksum.
 
 alloc ST_COUNT := 0
 alloc ST_SAVE := 1
@@ -5975,6 +6332,53 @@ proc state_memory(pos) {
     }
 }
 
+alloc SGB_SIZE := 11 + 32 + 112 + 360 + 8192 + 5760
+
+proc state_sgb(pos) {
+    st_pos := pos
+    sgb_bits := (st(sgb_bits, 2) & 0xFFFF) % 897
+    sgb_idle := stb(sgb_idle) sgb_open := stb(sgb_open) sgb_stop := stb(sgb_stop)
+    sgb_pads := st1(sgb_pads)
+    if sgb_pads != 2 and sgb_pads != 4 { sgb_pads := 1 }
+    sgb_pad := st1(sgb_pad) & (sgb_pads - 1)
+    sgb_mask := st1(sgb_mask) & 3
+    sgb_wait := st1(sgb_wait) & 3
+    sgb_table := st1(sgb_table)
+    sgb_sent := stb(sgb_sent)
+    alloc i := 0
+    loop i < 16 {
+        sgb_pal[i] := st(sgb_pal[i], 2) & 0x7FFF
+        i += 1
+    }
+    if st_mode == ST_SAVE {
+        bytes_copy(sgb_packet, 0, st_buf, st_pos, 112)
+        bytes_copy(sgb_attr, 0, st_buf, st_pos + 112, 360)
+        bytes_copy(sgb_pals, 0, st_buf, st_pos + 472, 4096)
+        bytes_copy(sgb_files, 0, st_buf, st_pos + 4568, 4096)
+        st_pos += 8664
+        i := 0
+        loop i < 23040 {
+            st_buf[st_pos + (i >> 2)] := sgb_shade[i] | (sgb_shade[i + 1] << 2) | (sgb_shade[i + 2] << 4) | (sgb_shade[i + 3] << 6)
+            i += 4
+        }
+    } else {
+        bytes_copy(st_buf, st_pos, sgb_packet, 0, 112)
+        bytes_copy(st_buf, st_pos + 112, sgb_attr, 0, 360)
+        bytes_copy(st_buf, st_pos + 472, sgb_pals, 0, 4096)
+        bytes_copy(st_buf, st_pos + 4568, sgb_files, 0, 4096)
+        i := 0
+        loop i < 360 { sgb_attr[i] := sgb_attr[i] & 3 i += 1 }
+        st_pos += 8664
+        i := 0
+        loop i < 23040 {
+            sgb_shade[i] := (st_buf[st_pos + (i >> 2)] >> ((i & 3) << 1)) & 3
+            i += 1
+        }
+        # The upper part of this picture may not be here.
+        if sgb_wait == 1 { sgb_wait := 2 }
+    }
+}
+
 proc state_size() {
     st_mode := ST_COUNT
     st_pos := 0
@@ -5988,6 +6392,8 @@ proc save_state() {
     if snd_t < apu_t { apu_flush() }
     sweep_catch_up()
     alloc size := 9 + state_size() + MEM_SIZE + ram_size
+    alloc extra := size
+    if sgb { size += SGB_SIZE }
     alloc out := bytes_repeat(0, size + 4)
     out[0] := 0x4F out[1] := 0x47 out[2] := 0x42 out[3] := 0x53
     out[4] := 4
@@ -5998,6 +6404,7 @@ proc save_state() {
     state_fields()
     state_memory(st_pos)
     if ram_size > 0 { bytes_copy(eram, 0, out, st_pos + MEM_SIZE, ram_size) }
+    if sgb { state_sgb(extra) }
     st_buf := to_bytes([])
     put_le(out, size, bytes_crc32(out, size), 4)
     return out
@@ -6013,7 +6420,7 @@ proc load_state(state_bytes) {
     if data[4] == 4 {
         n -= 4
         if n < need or get_le(data, n, 4) != bytes_crc32(data, n) { return false }
-    } elif data[4] != 3 {
+    } else if data[4] != 3 {
         return false
     }
     st_buf := data
@@ -6021,13 +6428,21 @@ proc load_state(state_bytes) {
     st_pos := 5
     alloc saved_ram := st(0, 4)
     if saved_ram < 0 or need + saved_ram > n { return false }
+    alloc extra := need + saved_ram
     apu_flush()
     state_fields()
     state_memory(st_pos)
+    # Whether the game has the adapter is settled when it starts.
+    sgb := not is_gbc and n - extra == SGB_SIZE
+    sgb_pad := 0
     if saved_ram > ram_size { saved_ram := ram_size }
     if saved_ram > 0 {
         bytes_copy(data, st_pos + MEM_SIZE, eram, 0, saved_ram)
         sram_dirty_flag := true
+    }
+    if sgb {
+        state_sgb(extra)
+        sgb_colours()
     }
     st_buf := to_bytes([])
 

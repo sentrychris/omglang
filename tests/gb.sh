@@ -55,6 +55,7 @@ run_gb_subsystem ppu_dmg             "DMG PPU BG, scroll, STAT split, Window, DM
 run_gb_subsystem ppu_gbc             "GBC PPU double speed, WRAM/VRAM banks, palettes, attrs & GDMA/HDMA"
 run_gb_subsystem apu                 "APU CH1..CH4, sweep, Wave RAM, LFSR, stereo panning, length & CRC"
 run_gb_subsystem joypad_serial_state "Joypad matrix & IRQ, Serial standalone/link API & bit-exact save states"
+run_gb_subsystem super_game_boy      "Super Game Boy: packets, palettes, tables, masks, joypads & saved states"
 run_gb_subsystem demo_game           "STAR BOY demo ROM (GBC + DMG), controls, pause & PNG encoder"
 
 # VM vs AOT parity check on CPU ALU + 4096-case DAA
