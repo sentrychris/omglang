@@ -58,6 +58,7 @@ BESIDE=(
     monitor
     pictures
     music
+    films
     space
     calculator
     power

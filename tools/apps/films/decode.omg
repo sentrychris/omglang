@@ -1,0 +1,442 @@
+;;;omg
+
+# tools/apps/films/decode.omg
+#
+# The pictures of a film, decoded in a process of their own, so that the
+# window goes on while a large one takes its time, and on another processor
+# if there is one.
+#
+#     alloc p := decode.Pictures(own.again(args), "holiday.mkv", 1)   # track 1
+#     p.seek(61500000, false)                    # from this moment on
+#     loop true {
+#         p.step()
+#         for pic in p.ready { ... }             # take them out of p.ready
+#     }
+#     p.close()
+#
+# The program starts itself again as "PROGRAM --pictures FILE TRACK", which is
+# serve(). It hears lines:
+#
+#     seek N US 0       the pictures from this moment on; N comes back with them
+#     seek N US 1       only one from about there, and quickly
+#     clock US 1        the film is here now, and plays; 0: it stands still
+#
+# and says for each picture 64 bytes, and then its planes: Y, U and V, with
+# nothing between the rows. What it says in between has a kind of its own:
+# "Z", the film is over, and "E", why there are no pictures.
+#
+# It decodes as fast as its pictures are taken: a pipe takes no more than it has
+# room for. When it is late it leaves out pictures that no other one needs, and
+# when it is very late it goes on at the next one that needs no others.
+
+import "../../video/film.omg" as film
+import "../../video/h264.omg" as h264
+
+alloc HEAD := 64                       # bytes in front of each picture
+alloc AHEAD := 17                      # packets that are looked at to know the order of pictures
+alloc FAR := 1000                      # packets that are looked through for one that needs no others
+alloc LATE := 1500000                  # us after which that is done
+alloc MOST := 1 << 27                  # bytes of a picture
+alloc clock := [proc() { return time_ms() }]    # tests have one of their own
+
+# Whether pictures of a track can be decoded.
+proc can(track) { return track.format == "h264" }
+
+# --- the process --------------------------------------------------------------------
+
+proc put32(b, p, v) {
+    for i in 0..4 { b[p + i] := v >> 8 * i & 255 }
+    return none
+}
+proc put64(b, p, v) {
+    for i in 0..8 { b[p + i] := v >> 8 * i & 255 }
+    return none
+}
+proc get32(b, p) { return b[p] | b[p + 1] << 8 | b[p + 2] << 16 | b[p + 3] << 24 }
+proc get64(b, p) { return get32(b, p) | get32(b, p + 4) << 32 }
+
+class Decoder {
+    proc init(path, id, from, to) {
+        self.from := from              # where orders come from
+        self.to := to
+        self.heard := ""               # an order that is not all there
+        self.film := film.open(path)
+        self.track := self.film.tracks[id - 1]
+        self.film.want([self.track.id])
+        self.number := 0               # of the last order to go somewhere
+        self.busy := false             # there is something to do
+        self.single := false           # only one picture is wanted
+        self.target := 0               # nothing before this moment is wanted
+        self.queue := []               # packets that are not decoded yet
+        self.all := false              # there are no more behind them
+        self.held := []                # pictures that wait for earlier ones: [at, long, pic]
+        self.clock := [0, 0, false]    # where the film was, when that was, whether it plays
+        self.good := 0                 # how many could be decoded
+        self.trouble := ""
+        self.look := none
+        self.out := bytes_repeat(0, 0)
+        self.begin()
+    }
+
+    proc begin() {
+        h264.reset()
+        h264.set_config(self.track.config)
+        return none
+    }
+
+    # Everything that was said, waiting for it so many milliseconds. False:
+    # nobody is there any more.
+    proc orders(ms) {
+        loop length(tcp_poll([self.from], [], ms)[0]) > 0 {
+            alloc b := tcp_read(self.from, 4096)
+            if length(b) == 0 { return false }
+            self.heard := self.heard + bytes_to_string(b)
+            ms := 0
+        }
+        loop true {
+            alloc end := str_find(self.heard, "\n")
+            if end < 0 { return true }
+            self.order(words_of(self.heard[0:end]))
+            self.heard := self.heard[end + 1:]
+        }
+    }
+
+    proc order(words) {
+        if words[0] == "clock" {
+            self.clock := [int(words[1]), clock[0](), words[2] == "1"]
+        } elif words[0] == "seek" {
+            self.drop()
+            self.number := int(words[1])
+            self.target := int(words[2])
+            self.single := words[3] == "1"
+            self.clock := [self.target, clock[0](), false]
+            self.queue := []
+            self.all := false
+            self.busy := true
+            self.film.seek(self.target // 1000)
+            self.begin()
+        }
+        return none
+    }
+
+    # Give back the pictures that were not sent.
+    proc drop() {
+        for h in self.held { h264.release(h[2]) }
+        self.held := []
+        return none
+    }
+
+    proc fill(many) {
+        loop length(self.queue) < many and not self.all {
+            alloc p := self.film.next()
+            if p == false { self.all := true } else { append(self.queue, p) }
+        }
+        return none
+    }
+
+    # Where the film is now, or -1 when it stands still.
+    proc now() { return self.clock[2] ? self.clock[0] + (clock[0]() - self.clock[1]) * 1000 : -1 }
+
+    # One packet, or a picture that can go. False when all is done.
+    proc step() {
+        self.fill(AHEAD)
+        # the first of the pictures that are held can go when nothing earlier
+        # is still to be decoded
+        if length(self.held) > 0 {
+            alloc first := 0
+            for i, h in self.held { if h[0] < self.held[first][0] { first := i } }
+            alloc least := self.held[first][0]
+            alloc earlier := false
+            for p in self.queue { if p.at < least { earlier := true } }
+            if not earlier or self.single {
+                alloc h := list_pop(self.held, first)
+                if h[0] + h[1] > self.target or self.single or length(self.held) == 0 and length(self.queue) == 0 { self.send(h) }
+                h264.release(h[2])
+                if self.single {
+                    self.drop()
+                    self.busy := false
+                }
+                return none
+            }
+        }
+        if length(self.queue) == 0 {
+            self.say("Z", "")
+            self.busy := false
+            return none
+        }
+        alloc now := self.now()
+        if now >= 0 and self.queue[0].at + self.queue[0].long < now - LATE { self.hurry(now) }
+        alloc p := list_pop(self.queue, 0)
+        alloc end := p.at + p.long
+        try {
+            # nobody would see it, and nothing needs it
+            if (end < self.target or now >= 0 and end < now) and h264.droppable(p.data) { return none }
+            alloc pic := h264.decode(p.data)
+            if pic == false { return none }
+            self.good += 1
+            self.look := h264.info()
+            if p.skip > 0 and p.skip >= p.long { h264.release(pic) } else { append(self.held, [p.at, p.long - p.skip, pic]) }
+        } except e {
+            self.broken(f"{e}")
+        }
+        return none
+    }
+
+    # Go on at a later picture that needs no others, if it is time for it.
+    proc hurry(now) {
+        self.fill(FAR)
+        alloc best := 0
+        for i, p in self.queue {
+            if p.at > now { break }
+            if p.key { best := i }
+        }
+        if best > 0 {
+            self.drop()
+            self.queue := self.queue[best:]
+            self.begin()
+        }
+        return none
+    }
+
+    # Something could not be decoded. The next picture that needs no others is
+    # the next chance.
+    proc broken(why) {
+        self.trouble := why
+        self.drop()
+        loop true {
+            self.fill(AHEAD)
+            if length(self.queue) == 0 { break }
+            if self.queue[0].key { break }
+            self.queue := self.queue[1:]
+        }
+        if self.good == 0 and length(self.queue) == 0 {
+            self.say("E", plain(why))
+            self.busy := false
+        }
+        try { self.begin() } except e { }
+        return none
+    }
+
+    proc say(kind, text) {
+        alloc b := to_bytes(text)
+        alloc head := bytes_repeat(0, HEAD)
+        head[0] := to_bytes(kind)[0]
+        put32(head, 4, self.number)
+        put32(head, 24, length(b))
+        self.write(head, HEAD)
+        if length(b) > 0 { self.write(b, length(b)) }
+        return none
+    }
+
+    proc send(h) {
+        alloc [at, long, pic] := h
+        alloc s := self.look
+        alloc w := s.width
+        alloc h := s.height
+        alloc cw := (w + 1) // 2
+        alloc ch := (h + 1) // 2
+        alloc size := w * h + 2 * cw * ch
+        if length(self.out) != HEAD + size { self.out := bytes_repeat(0, HEAD + size) }
+        alloc out := self.out
+        out[0] := to_bytes("P")[0]
+        put32(out, 4, self.number)
+        put64(out, 8, at)
+        put64(out, 16, long)
+        put32(out, 24, size)
+        put32(out, 28, w)
+        put32(out, 32, h)
+        put32(out, 36, s.pixel[0])
+        put32(out, 40, s.pixel[1])
+        put32(out, 44, s.colours)
+        put32(out, 48, s.full ? 1 : 0)
+        alloc o := HEAD
+        for plane in 0..3 {
+            alloc from := plane == 0 ? pic.y : plane == 1 ? pic.u : pic.v
+            alloc stride := plane == 0 ? s.coded_width : s.coded_width // 2
+            alloc wide := plane == 0 ? w : cw
+            alloc p := plane == 0 ? s.crop_top * stride + s.crop_left : s.crop_top // 2 * stride + s.crop_left // 2
+            for y in 0..(plane == 0 ? h : ch) {
+                bytes_copy(from, p, out, o, wide)
+                p += stride
+                o += wide
+            }
+        }
+        self.write(out, HEAD + size)
+        return none
+    }
+
+    proc write(b, n) {
+        alloc at := 0
+        loop at < n { at += tcp_write(self.to, b, at) }
+        return none
+    }
+}
+
+proc words_of(line) {
+    alloc out := []
+    alloc from := 0
+    for i in 0..length(line) + 1 {
+        if i == length(line) or line[i] == " " {
+            append(out, line[from:i])
+            from := i + 1
+        }
+    }
+    return out
+}
+
+# "RuntimeError: h264: this and that" is "this and that".
+proc plain(e) {
+    loop true {
+        alloc at := str_find(e, ": ")
+        if at < 0 or at > 20 { return e }
+        e := e[at + 2:]
+    }
+}
+
+# The other end of the pipe. False when the program was not started for this.
+proc serve(args) {
+    if length(args) != 4 or args[1] != "--pictures" { return false }
+    alloc from := file_open("/dev/stdin", "rb")
+    alloc to := file_open("/dev/stdout", "wb")
+    alloc d := none
+    try {
+        d := Decoder(args[2], int(args[3]), from, to)
+    } except e {
+        alloc b := to_bytes(plain(f"{e}"))
+        alloc head := bytes_repeat(0, HEAD)
+        head[0] := to_bytes("E")[0]
+        put32(head, 24, length(b))
+        file_write(to, head)
+        file_write(to, b)
+        file_close(to)
+        return true
+    }
+    try {
+        loop d.orders(d.busy ? 0 : -1) { if d.busy { d.step() } }
+    } except e {
+        # nobody reads what is written any more
+    }
+    return true
+}
+
+# --- the window's side -----------------------------------------------------------------
+
+class Pictures {
+    alloc over := false                # the last one is in `ready`, or was
+    alloc error := ""
+
+    proc init(helper, path, id) {
+        self.ready := []               # {at, long, w, h, pixel, colours, full, b}, in the order of time
+        self.free := []                # rooms for pictures that are not needed any more
+        self.room := 4                 # how many may wait in `ready`
+        self.number := 0
+        self.head := bytes_repeat(0, HEAD)
+        self.have := 0                 # bytes of the head, or of what follows it
+        self.about := none             # what the head says, while the rest is on its way
+        self.b := none
+        self.p := process_start([*helper, "--pictures", path, f"{id}"], {stdin: "pipe", stdout: "pipe", stderr: "null"})
+        tcp_nonblocking(self.p.stdin, false)
+    }
+
+    proc tell(line) {
+        if self.p == none { return none }
+        try { tcp_write(self.p.stdin, line + "\n") } except e { self.lost() }
+        return none
+    }
+
+    # Pictures from this moment on, or with `quick` one from about there.
+    proc seek(us, quick) {
+        self.number += 1
+        self.over := false
+        for pic in self.ready { self.give_back(pic) }
+        self.ready := []
+        return self.tell(f"seek {self.number} {us} {quick ? 1 : 0}")
+    }
+
+    proc clock(us, plays) { return self.tell(f"clock {us} {plays ? 1 : 0}") }
+
+    # A picture whose room can be used again.
+    proc give_back(pic) {
+        if length(self.free) < 3 { append(self.free, pic.b) }
+        return none
+    }
+
+    # Take what is there. True if there is a new picture. One that has begun
+    # to come is waited for: a pipe holds only a small part of it, but the rest
+    # is on its heels.
+    proc step() {
+        alloc before := length(self.ready)
+        loop self.p != none and length(self.ready) < self.room {
+            alloc wait := self.about != none or self.have > 0 ? 20 : 0
+            if length(tcp_poll([self.p.stdout], [], wait)[0]) == 0 { break }
+            alloc want := self.about == none ? HEAD - self.have : self.about.size - self.have
+            alloc b := tcp_read(self.p.stdout, want)
+            if length(b) == 0 {
+                self.lost()
+                break
+            }
+            bytes_copy(b, 0, self.about == none ? self.head : self.b, self.have, length(b))
+            self.have += length(b)
+            if length(b) == want { self.whole() }
+        }
+        return length(self.ready) > before
+    }
+
+    proc whole() {
+        self.have := 0
+        if self.about == none {
+            alloc h := self.head
+            alloc size := get32(h, 24)
+            self.about := {kind: chr(h[0]), number: get32(h, 4), at: get64(h, 8), long: get64(h, 16), size: size, w: get32(h, 28), h: get32(h, 32),
+                           pixel: [get32(h, 36), get32(h, 40)], colours: get32(h, 44), full: h[48] == 1}
+            if size > MOST { return self.lost() }
+            if size > 0 {
+                self.b := none
+                loop length(self.free) > 0 and self.b == none {
+                    alloc b := list_pop(self.free)
+                    if length(b) == size { self.b := b }
+                }
+                if self.b == none { self.b := bytes_repeat(0, size) }
+                return none
+            }
+        }
+        alloc a := self.about
+        self.about := none
+        if a.kind == "E" {
+            self.error := bytes_to_string(self.b)
+        } elif a.number != self.number {
+            # of before the last order
+            if a.kind == "P" { append(self.free, self.b) }
+        } elif a.kind == "Z" {
+            self.over := true
+        } elif a.kind == "P" {
+            a.b := self.b
+            append(self.ready, a)
+        }
+        self.b := none
+        return none
+    }
+
+    # The process has ended, which it should not.
+    proc lost() {
+        if self.error == "" { self.error := "decoding has stopped" }
+        self.over := true
+        return self.close()
+    }
+
+    proc close() {
+        if self.p == none { return none }
+        alloc p := self.p
+        self.p := none
+        try { tcp_close(p.stdin) } except e { }
+        try { tcp_close(p.stdout) } except e { }
+        # it ends by itself, but not always at once
+        try {
+            if process_wait(p.process, 0) == none {
+                process_stop(p.process, true)
+                process_wait(p.process, 2000)
+            }
+        } except e { }
+        return none
+    }
+}
