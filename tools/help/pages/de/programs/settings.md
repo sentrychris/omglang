@@ -1,4 +1,4 @@
-<!-- Translated from English page 785e1e64. -->
+<!-- Translated from English page 049a1ab5. -->
 
 # Einstellungen
 
@@ -12,8 +12,8 @@ Ton, das Netzwerk und die Benutzer.
 - **Tastatur**: was auf Ihren Tasten steht, und Programme, die mit der Logo-Taste starten
 - **Datum und Uhrzeit**: 24 oder 12 Stunden, und Ihr Ort
 - **Ton**: wie laut, für alles und für jedes Programm, das etwas abspielt
-- **Netzwerk**: wie der Computer verbunden ist; die Adresse kommt vom Router, oder Sie
-  tippen sie ein
+- **Netzwerk**: wie der Computer verbunden ist, und die WLAN-Netze; die Adresse kommt vom
+  Router, oder Sie tippen sie ein
 - **Benutzer**: Ihr Name und Passwort, und wer den Computer sonst benutzt
 - **Verschlüsselter Datenträger**: die Passwörter, die ihn öffnen, wenn der Computer startet,
   und ein Wiederherstellungsschlüssel. Nur wo die Dateien verschlüsselt sind

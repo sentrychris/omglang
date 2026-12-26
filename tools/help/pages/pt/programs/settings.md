@@ -1,4 +1,4 @@
-<!-- Translated from English page 785e1e64. -->
+<!-- Translated from English page 049a1ab5. -->
 
 # Configurações
 
@@ -13,7 +13,8 @@ rede e as pessoas.
   inicia
 - **Data e hora**: 24 ou 12 horas, e o seu lugar
 - **Som**: o volume, de tudo e de cada programa que toca algo
-- **Rede**: como o computador está conectado; o endereço vem do roteador, ou você o digita
+- **Rede**: como o computador está conectado, e as redes sem fio; o endereço vem do roteador, ou
+  você o digita
 - **Pessoas**: seu nome e sua senha, e quem mais usa o computador
 - **Disco criptografado**: as senhas que abrem o disco quando o computador inicia, e uma chave
   de recuperação. Só onde os arquivos estão criptografados

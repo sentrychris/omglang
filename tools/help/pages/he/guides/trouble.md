@@ -1,4 +1,4 @@
-<!-- Translated from English page 654df2c0. -->
+<!-- Translated from English page cd50ace4. -->
 
 # כשמשהו משתבש
 
@@ -30,6 +30,7 @@
 
 - `card none`: אין כרטיס רשת, או שיש אחד ש־OMG OS אינה מכירה.
 - `link down`: כדאי לבדוק את הכבל.
+- Wi-Fi:‏ [omg-wifi](../commands/omg-wifi.md) מראה מה המצב ומה השתבש לאחרונה.
 - `state asking`: הנתב עוד לא נתן כתובת. האם הוא דולק?
 - `state taken`: למחשב אחר יש הכתובת שהוקלדה ביד.
 - דף אחד אינו נפתח לפי שמו, אבל אחרים כן: השרת איננו, לא הרשת שלך.

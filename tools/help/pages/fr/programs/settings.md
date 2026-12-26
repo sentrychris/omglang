@@ -1,4 +1,4 @@
-<!-- Translated from English page 785e1e64. -->
+<!-- Translated from English page 049a1ab5. -->
 
 # Paramètres
 
@@ -13,7 +13,8 @@ et les personnes.
   lance
 - **Date et heure**: 24 ou 12 heures, et votre lieu
 - **Son**: le volume, pour tout et pour chaque programme qui joue quelque chose
-- **Réseau**: comment l’ordinateur est relié ; l’adresse vient du routeur, ou vous la tapez
+- **Réseau**: comment l’ordinateur est relié, et les réseaux sans fil ; l’adresse vient du
+  routeur, ou vous la tapez
 - **Personnes**: votre nom et votre mot de passe, et qui d’autre utilise l’ordinateur
 - **Disque chiffré**: les mots de passe qui ouvrent le disque au démarrage de l’ordinateur, et
   une clé de récupération. Seulement là où les fichiers sont chiffrés
