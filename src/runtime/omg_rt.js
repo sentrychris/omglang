@@ -970,6 +970,7 @@ function _omg_joined(high, low) {
 function omg_band(a, b) {
     if (typeof a === 'number' && typeof b === 'number') {
         if ((a | 0) === a && (b | 0) === b) return a & b;
+        if ((a >>> 0) === a && (b >>> 0) === b) return (a & b) >>> 0;
         return _omg_joined(Math.floor(a / _OMG_2_32) & Math.floor(b / _OMG_2_32), a & b);
     }
     return omg_int_of(_omg_big_operand(a, '&') & _omg_big_operand(b, '&'));
@@ -977,6 +978,7 @@ function omg_band(a, b) {
 function omg_bor(a, b) {
     if (typeof a === 'number' && typeof b === 'number') {
         if ((a | 0) === a && (b | 0) === b) return a | b;
+        if ((a >>> 0) === a && (b >>> 0) === b) return (a | b) >>> 0;
         return _omg_joined(Math.floor(a / _OMG_2_32) | Math.floor(b / _OMG_2_32), a | b);
     }
     return omg_int_of(_omg_big_operand(a, '|') | _omg_big_operand(b, '|'));
@@ -984,6 +986,7 @@ function omg_bor(a, b) {
 function omg_bxor(a, b) {
     if (typeof a === 'number' && typeof b === 'number') {
         if ((a | 0) === a && (b | 0) === b) return a ^ b;
+        if ((a >>> 0) === a && (b >>> 0) === b) return (a ^ b) >>> 0;
         return _omg_joined(Math.floor(a / _OMG_2_32) ^ Math.floor(b / _OMG_2_32), a ^ b);
     }
     return omg_int_of(_omg_big_operand(a, '^') ^ _omg_big_operand(b, '^'));
@@ -1019,6 +1022,51 @@ function omg_shr(a, b) {
     }
     const big = _omg_big_operand(a, '>>'), n = _omg_shift_count(b, '>>');
     return omg_int_of(big >> BigInt(n));
+}
+
+// The low 32 bits of an Int as JavaScript's own operators give them, and of
+// what an operator gives for two. `(a * b + c) & 0xffffffff` and the like are
+// written with these (see low_bits in native-js.omg), so that numbers that are
+// too large for a Number on the way need no BigInt. Math.imul has the low 32
+// bits of any product; the product itself, rounded, says whether 64 bits
+// were enough for it.
+const _OMG_SURE = 9.2e18;
+
+function omg_low(a) {
+    return typeof a === 'number' ? a | 0 : Number(BigInt.asIntN(32, _omg_big_operand(a, '&')));
+}
+function omg_low_add(a, b) {
+    if (typeof a === 'number' && typeof b === 'number') return (a | 0) + (b | 0) | 0;
+    return omg_low(omg_add(a, b));
+}
+function omg_low_sub(a, b) {
+    if (typeof a === 'number' && typeof b === 'number') return (a | 0) - (b | 0) | 0;
+    return omg_low(omg_sub(a, b));
+}
+function omg_low_mul(a, b) {
+    if (typeof a === 'number' && typeof b === 'number') {
+        const r = a * b;
+        if (r < _OMG_SURE && r > -_OMG_SURE) return Math.imul(a, b);
+    }
+    return omg_low(omg_mul(a, b));
+}
+function omg_low_mul_add(a, b, c) {
+    if (typeof a === 'number' && typeof b === 'number' && typeof c === 'number') {
+        const r = a * b;
+        if (r < _OMG_SURE && r > -_OMG_SURE) return Math.imul(a, b) + (c | 0) | 0;
+    }
+    return omg_low(omg_add(omg_mul(a, b), c));
+}
+function omg_low_shl(a, b) {
+    if (typeof a === 'number' && b >= 0 && b < 32 && typeof b === 'number') return a << b;
+    return omg_low(omg_shl(a, b));
+}
+function omg_low_shr(a, b) {
+    if (typeof a === 'number' && b >= 0 && b < 32 && typeof b === 'number') {
+        if ((a | 0) === a) return a >> b;
+        if ((a >>> 0) === a) return a >>> b | 0;
+    }
+    return omg_low(omg_shr(a, b));
 }
 
 // === Indexing / slicing ====================================================
@@ -1069,11 +1117,19 @@ function _omg_index_others(base, idx) {
 }
 
 function omg_index_set(base, idx, val) {
-    if (typeof idx === 'number' && Array.isArray(base)) {
-        const i = idx < 0 ? idx + base.length : idx;
-        if (i >= 0 && i < base.length) {
-            base[i] = val;
-            return;
+    if (typeof idx === 'number') {
+        if (Array.isArray(base)) {
+            const i = idx < 0 ? idx + base.length : idx;
+            if (i >= 0 && i < base.length) {
+                base[i] = val;
+                return;
+            }
+        } else if (base instanceof OmgBytes) {
+            const i = idx < 0 ? idx + base.n : idx;
+            if (i >= 0 && i < base.n && typeof val === 'number' && val >= 0 && val <= 255) {
+                base.a[i] = val;
+                return;
+            }
         }
     }
     _omg_index_set_others(base, idx, val);

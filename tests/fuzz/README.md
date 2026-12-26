@@ -152,9 +152,11 @@ Do that after a change to `generate.omg`, and add a mistake for each new
 thing that it writes. On 2026-12-25 it reported 6 of the first 19 that were
 tried; the mazes and the names that hide each other came from that. Now it
 reports all 42 in the file, most of them within 75 seconds; the slowest
-needed three minutes. Some are chance (`aliases-leak-in`,
-`aliases-not-back`, `check-either`, `kinds-row`, `kinds-word`): one that is
-missed deserves another seed before it is called missed.
+needed three minutes. (The file has more since. A mistake in a runtime counts
+only since 2026-12-26: before, the copy in which it was put was not the one
+that is used.) Some are chance (`aliases-leak-in`, `aliases-not-back`,
+`check-either`, `kinds-row`, `kinds-word`): one that is missed deserves another
+seed before it is called missed.
 
 ## What it does not cover
 
