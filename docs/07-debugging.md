@@ -222,6 +222,9 @@ A few quirks:
 - **Caught exceptions** print no traceback — only the final, uncaught
   one does. The trace itself goes to stderr, so `... 2>/dev/null`
   hides it while preserving any `emit` output.
+- **Errors that go on** show where they began, also when they came through
+  `finally`, past an `except` for other kinds or were raised again with
+  `raise()`. `raise(err)` makes a new error, whose trace begins there.
 - **REPL chunks** show `File "<repl>", line N` — `<repl>` is a
   placeholder because the chunk wasn't read from disk.
 - **Empty source map** (hand-built bytecode) falls back to a bare

@@ -206,6 +206,13 @@ Traceback (most recent call last):
 ValueError: something went wrong
 ```
 
+An error that is caught and goes on, through `finally`, past an `except` for
+other kinds or with `raise()`, keeps the places it came through:
+`rt_trail_note` writes down the 32 innermost return addresses when an error is
+caught, and `rt_again` says that the next one is the same. The traceback shows
+the frames that are still there and behind them these.
+The C and JavaScript runtimes and the VM do the same (`omg_trail`, `vm_trail`).
+
 Recursion is bounded by the machine stack. Every proc compares the
 stack pointer with a limit on entry, and running out is an ordinary
 `RuntimeError: maximum recursion depth exceeded` that `try` can catch,

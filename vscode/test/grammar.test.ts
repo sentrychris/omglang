@@ -230,6 +230,16 @@ test('types', () => {
     hasNot('emit ok ? f(x) : Int', 'Int', 'support.type');
 });
 
+test('kinds of errors', () => {
+    const src = 'try { f() } except err: KeyError | Lost { emit {a: err} } except { raise() }';
+    has(src, 'except', 'keyword.control.exception');
+    has(src, 'err', 'variable.other.readwrite');
+    has(src, 'KeyError', 'entity.name.type');
+    has(src, 'Lost', 'entity.name.type');
+    has(src, 'emit', 'keyword.other.emit');
+    has(src, 'raise', 'keyword.control.exception');
+});
+
 test('calls, builtins and members', () => {
     has('emit length(xs)', 'length', 'support.function.builtin');
     has('emit tcp_nonblocking(h, true)', 'tcp_nonblocking', 'support.function.builtin');

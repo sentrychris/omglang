@@ -290,10 +290,10 @@ proc parse_port(text) {
     try {
         alloc p := int(text)
         if p < 1 or p > 65535 {
-            raise("port out of range: " + text)
+            raise("ValueError", "port out of range: " + text)
         }
         return p
-    } except e {
+    } except e: TypeError | ValueError {    # int() raises a TypeError for "http"
         emit "bad port (" + e + ")"
         return false
     }
@@ -301,9 +301,13 @@ proc parse_port(text) {
 ```
 
 - Return `false` for expected failures, `raise` for real errors.
-- To handle one kind only, test the prefix and re-raise the rest:
-  `if e[:8] != "KeyError" { raise(e) }`. The re-raised error is a
-  RuntimeError whose message starts with the old kind.
+- Say in `except` which kinds you can do something about. `except e`
+  without one also takes the mistakes in your own program, a misspelt key
+  for example, and hides them.
+- An error that callers should be able to tell from others gets a kind of its
+  own: `raise("ConfigError", "no port")`, `except e: ConfigError { }`.
+- To do something and let the error go on, end the block with `raise()`. The
+  traceback still shows where it began.
 
 ## Input and output
 

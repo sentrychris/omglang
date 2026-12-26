@@ -591,7 +591,31 @@ re-raising an uncaught error (preserving its exact error kind), and on
 
 The error kinds you'll see: `RuntimeError`, `TypeError`, `ValueError`,
 `IndexError`, `KeyError`, `ZeroDivisionError`, `AssertionError`,
-`UndefinedIdentError`, `ModuleImportError`, `FrozenWriteError`.
+`UndefinedIdentError`, `ModuleImportError`, `FrozenWriteError`, and those
+that programs make themselves.
+
+An `except` can say which kinds it is for. The first one that fits runs, one
+without a kind takes what is left and comes last, and an error that none of
+them is for goes on to the next `try` around:
+
+```omg
+proc port_of(settings) {
+    try {
+        return int(settings.port)
+    } except _: KeyError {
+        return 80                       # nobody said
+    } except err: TypeError | ValueError {
+        raise("ConfigError", "the port is not a number")
+    }
+}
+
+emit port_of({})                        # 80
+try {
+    port_of({port: "http"})
+} except err: ConfigError {
+    emit err                            # ConfigError: the port is not a number
+}
+```
 
 **Uncaught** errors print a Python-style traceback to stderr — file,
 line, and the chain of `proc` calls that led to the failure — before
@@ -605,12 +629,31 @@ for examples.
 ```omg
 panic("something went wrong")         # → RuntimeError: something went wrong
 raise("bad input")                    # functionally identical to panic
+raise("ValueError", "bad input")      # → ValueError: bad input
+raise("ConfigError", "no port")       # a kind of its own: any name will do
 facts x > 0                           # like `assert x > 0` — fails as AssertionError
 ```
 
-`panic` and `raise` produce the same `RuntimeError: ...` and are catchable
-with try/except. `exit_with_error("msg")` prints to stderr verbatim (no kind
-prefix) and exits 1; mostly used by `vm.omg`.
+`panic(text)` and `raise(text)` produce the same `RuntimeError: ...` and are
+catchable with try/except. `exit_with_error("msg")` prints to stderr verbatim
+(no kind prefix) and exits 1; mostly used by `vm.omg`.
+
+`raise()` in an `except` block raises the error that was caught again, as if
+nobody had caught it. Its kind and text stay what they were, and the traceback
+shows where it began:
+
+```omg
+try {
+    save(document)
+} except err {
+    log("could not save: " + err)
+    raise()
+}
+```
+
+A kind is a name, not a class: there is nothing to declare and nothing to
+import. `omg --check` says when an `except` is for a kind that nothing raises
+and that looks like one that is: `did you mean 'KeyError'?`
 
 ## Imports
 
@@ -755,7 +798,7 @@ JavaScript cannot raise it. There the program ends with a message and
 exit code 1.)
 
 **Errors**
-`panic(msg)`, `raise(msg)`, `exit_with_error(msg)`
+`panic(msg)`, `raise(msg)`, `raise(kind, msg)`, `raise()`, `exit_with_error(msg)`
 
 **Networking**
 `tcp_listen(host, port)`, `tcp_accept(listener)`, `tcp_connect(host, port)`
