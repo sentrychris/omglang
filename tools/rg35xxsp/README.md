@@ -156,6 +156,8 @@ set on a real RG35XXSP (`start-NNN-machine.txt`): they are the same where both u
 | `u-boot-both-memories.patch` | one loader for LPDDR4 and LPDDR3 |
 | `files/` | what a person finds on the card |
 | `qemu/` | `-M rg35xxsp` for QEMU 10.2.0: the parts of the H700 that all of this uses |
+| `qemu/drive.py` | starts a card in it, presses keys and takes pictures of the screen |
+| `speed.sh` | counts the instructions of the emulators; run it before a card gets a new program |
 
 ---
 
