@@ -31,6 +31,7 @@ five that give it sound, then the video tools built on them.
 - [Films of any kind](#films-of-any-kind)
 - [Decoding H.264](#decoding-h264)
 - [Decoding VP8](#decoding-vp8)
+- [Decoding VP9](#decoding-vp9)
 - [Colours](#colours)
 - [Decoding AAC](#decoding-aac)
 - [How fast it is](#how-fast-it-is)
@@ -649,6 +650,42 @@ steps that are out of range, and to the golden and the alternate picture when th
 change places) it does as libvpx, which nearly all films were made with. Samples whose
 numbers do not fit into 16 bits, which no encoder writes, come out otherwise.
 
+## Decoding VP9
+
+`tools/video/vp9.omg` decodes VP9, which most films of the web are in. It is used as
+`vp8.omg` is, but there is no `droppable`: a picture that no other one is built from
+can still say how the blocks of the next one move.
+
+| File | What it does |
+| ---- | ------------ |
+| `vp9.omg` | reads what is written: the head of a picture, how it is divided, how each block is guessed and what the guess is wrong by |
+| `vp9guess.omg` | guesses blocks, from what is around them or from other pictures |
+| `vp9turn.omg` | turns numbers into differences: cosines and sines of 4 to 32 samples |
+| `vp9smooth.omg` | smooths the edges between blocks |
+| `vp9tables.omg` | the numbers that the standard gives |
+
+What is different from VP8:
+
+- **Blocks of any size** from 64x64 down to 4x4. A calm sky is a few large blocks, and an
+  edge many small ones.
+- **It learns.** After each picture the decoder counts how often everything came, and
+  changes the chances for the next one. A film has four sets of them to go on from.
+- **Eight pictures to build from**, of which each picture names three. They may
+  have another size, so a film can change its size without a new beginning.
+- **Vectors in eighths of a pixel**, guessed from those of the blocks around and of the
+  picture before, and four filters of eight samples.
+- **Several pictures in one packet**, of which only the last is shown: that is how
+  libvpx sends pictures that are only there for others to be built from.
+
+Most of the time goes into loops that work on eight samples at once, as those of H.264
+do. Numbers that are turned are two in one Int, 32 bits for each, as long as all of a block
+together are small enough for that; the few blocks with larger ones go the way
+that the standard describes, one number at a time. A block of 32x32 whose numbers are all in one
+corner is turned only as far as they go.
+
+It reads profile 0: 8 bits a sample, and half as much colour each way. The other three,
+for films with 10 or 12 bits or more colour, are refused with an error.
+
 ## Colours
 
 A decoded picture is brightness in one plane and colour in two planes of a quarter
@@ -759,16 +796,21 @@ Ints until one is not; the samples are kept in
 list spends sixteen; eight of them that are read side by side are one load; and a block
 that is taken unchanged from an earlier picture is copied by `bytes_copy`.
 
-VP8, the same two sources at the quality of `ffmpeg -c:v libvpx -crf 23 -b:v 20M`, on
-one processor (the best of three runs):
+VP8 and VP9, the same two sources at the quality of `ffmpeg -c:v libvpx -crf 23 -b:v 20M`
+and `-c:v libvpx-vp9 -crf 23 -b:v 20M -cpu-used 4`, on one processor (the best of three to five
+runs, in ms a picture):
 
 | Video | Decoding, hard | Decoding, easy | ffmpeg decoding, hard and easy |
 | ----- | -------------- | -------------- | ------------------------------ |
-| 640x360 | 7.4 | 2.4 | 1.7, 0.8 |
-| 1280x720 | 25 | 8.3 | 5.3, 2.7 |
-| 1920x1080 | 49 | 17 | 9.4, 5.4 |
+| VP8, 640x360 | 6.3 | 2.3 | 1.8, 0.9 |
+| VP8, 1280x720 | 22 | 7.8 | 5.5, 2.7 |
+| VP8, 1920x1080 | 42 | 16 | 9.7, 5.3 |
+| VP9, 640x360 | 6.1 | 2.8 | 2.0, 1.0 |
+| VP9, 1280x720 | 19 | 10 | 5.9, 3.3 |
+| VP9, 1920x1080 | 37 | 24 | 11, 7.9 |
 
-VP8 is decoded by one processor only, so a hard film of 1920x1080 loses pictures.
+Both are decoded by one processor only, so a hard film of 1920x1080 with 30 pictures a
+second loses some of them.
 
 Sound costs little next to that. A second of stereo at 48000 Hz
 decodes in 22 to 26 ms, so playing it takes a fortieth of one core.
@@ -813,6 +855,12 @@ libvpx. They found two mistakes that the official films had not shown. 27 tiny o
 are checked in. Of 1,500 small mistakes put into the decoder, one at a time, 1,314
 changed a picture of some random film, and these 27 notice all of those.
 
+VP9 was compared in the same way: the 159 films of libvpx's own tests that are of profile 0
+and nearly 2,000 random ones, which come out as from libvpx, but for one random film in 20
+that has numbers of more than 16 bits. 31 tiny ones are checked
+in; 1,600 small mistakes were tried, and the suite notices every one of the 1,463 that changed
+anything at all.
+
 The window is tested on Linux with Xvfb, an X server that draws into
 memory, when it is installed: a program opens a window, draws, polls
 and closes, and the player plays a clip to its end. On Windows the
@@ -854,7 +902,7 @@ the count) but not heard.
 - **Speed for large pictures.** See [above](#how-fast-it-is): beyond
   1280x720 `play` shows only a part of the pictures, and gives up the sound when
   they fall too far behind it. OMG Films gets to 1920x1080.
-- **Other codecs** (H.265, VP9, AV1). `film.open` reads the file and
+- **Other codecs** (H.265, AV1). `film.open` reads the file and
   names the codec; nothing decodes it.
 - **Other sound.** DTS tracks are named and not played, and `play` knows
   only AAC. Of AAC, the Main, SSR and LTP profiles are refused by name. HE-AAC,

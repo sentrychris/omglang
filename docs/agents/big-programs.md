@@ -89,7 +89,8 @@ read by the built one and back).
   subtitles, `tools/audio/packets.omg` the sound of a track, `colour.omg` makes
   pixels of a picture. `h264.omg` (H.264 Baseline, Main and High decoder, 8-bit
   4:2:0 progressive, bit-exact with ffmpeg), `vp8.omg` (VP8, bit-exact with libvpx;
-  the half of it that WebP pictures need too is `tools/draw/vp8.omg`), `decoder.omg` (all
+  the half of it that WebP pictures need too is `tools/draw/vp8.omg`), `vp9.omg` (VP9 with
+  8 bits, bit-exact with libvpx, in five files `vp9*.omg`), `decoder.omg` (all
   of them used in one way), `team.omg` (the same on several
   processors: copies of the program that share the pictures; whatever changes the
   books of `h264.omg` has to do so in all of them alike, also for pictures that they do
