@@ -5,7 +5,7 @@ There are two ways to run it:
 - **A card that starts the handheld by itself** ([below](#a-card-that-starts-the-handheld-by-itself)).
   Nothing of Anbernic's system is used. This is the first step towards OMG OS
   with its own kernel on this machine.
-- **An app inside Anbernic's own system** ([further below](#omg-os-sp--native-omg-handheld-os-for-anbernic-rg35xxsp)),
+- **An app inside Anbernic's own system** ([further below](#an-app-inside-anbernics-own-system)),
   which draws and plays through SDL2.
 
 Both are the same program, `omgos_sp.omg`: the list of games and the
@@ -86,11 +86,9 @@ card or when there are two such cards. For another card, look at it with
 ### OMG OS's own kernel on this processor
 
 The kernel in `tools/os/kernel` is written in [raw mode](../../docs/12-raw-mode.md),
-which only has a machine code back end for x86-64. `raw-c.omg` is another way
-to build raw mode: it writes C, and a C compiler makes code for 64-bit ARM of
-it. `raw-to-c.omg` is the program for it, `raw_rt.h` has the intrinsics, and
-`tests/run.sh raw-c` runs the programs of `tests/raw` through it on both
-processors. The kernel's part for this processor is not in the repository yet.
+which `omg` also writes as C (`omg --emit-c --raw`), and a C compiler makes code for
+64-bit ARM of that. The program is ready for it: `omg_bare_os.h` is its side for that
+kernel. The kernel's own part for this processor is not in the repository yet.
 
 | File in `card/` | What it is |
 | --------------- | ---------- |
@@ -105,7 +103,7 @@ processors. The kernel's part for this processor is not in the repository yet.
 
 ---
 
-# OMG-OS SP — Native OMG Handheld OS for Anbernic RG35XXSP
+## An app inside Anbernic's own system
 
 **OMG-OS SP** runs the pure-OMG Game Boy (`DMG`), Game Boy Color (`GBC`), and Game Boy Advance (`GBA`) emulator suite (`tools/gb/`) natively on the **Anbernic RG35XXSP** (Allwinner H700 ARM64 Linux) via a custom zero-overhead **SDL2 Hardware Abstraction Layer** (`omg_sdl_hal.h`).
 
