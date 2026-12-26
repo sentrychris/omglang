@@ -1,4 +1,4 @@
-<!-- Translated from English page dac49683. -->
+<!-- Translated from English page 819b29d5. -->
 
 # 第一步
 
@@ -10,6 +10,7 @@ OMG OS 是一個帶有桌面的系統，它的所有程式都用同一種語言 
 - [按鍵](keys.md): 不用滑鼠能做什麼
 - [設定](settings.md): 顏色、整體大小、鍵盤、時鐘
 - [看、聽和操作](access.md): 放大、朗讀、不用滑鼠
+- [點字](braille.md): 用手指閱讀和書寫
 - [語言和鍵盤](languages.md): 用您的語言顯示桌面，以及鍵盤上沒有的字母和符號
 - [書寫中文、日文、韓文等](typing.md)
 - [網路](network.md): 如何連線，以及誰可以連進來

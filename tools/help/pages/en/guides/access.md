@@ -32,8 +32,9 @@ out.
 
 The voice speaks all languages of the desktop: a window in the language of the desktop,
 a web page in its own. Arabic and Hebrew are written without most of their vowels, so
-there it guesses how rarer words sound. Other languages it cannot read yet, and there is
-nothing for Braille displays.
+there it guesses how rarer words sound. Other languages it cannot read yet.
+
+Everything can also be read with the fingers, on a [Braille display](braille.md).
 
 On a new computer the reader helps with the first steps as well: press the keys when
 OMG OS asks for your name.

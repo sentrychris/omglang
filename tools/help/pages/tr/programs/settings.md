@@ -1,12 +1,12 @@
-<!-- Translated from English page 3f740e69. -->
+<!-- Translated from English page 8f18c236. -->
 
 # Ayarlar
 
 Masaüstünün görünümü, dili, klavye, saat, ses, ağ ve kişiler için bir pencere.
 
 - **Görünüm**: açık ya da koyu, her şeyin boyutu, arka plan
-- **Erişilebilirlik**: güçlü renkler, büyüteç, ekranı okuyan bir ses, tuşlar ve fare için
-  yardım
+- **Erişilebilirlik**: güçlü renkler, büyüteç, ekranı okuyan bir ses, Braille ekranlar,
+  tuşlar ve fare için yardım
 - **Dil**: masaüstünün dili, 19 tane var
 - **Klavye**: tuşlarınızın üzerinde ne yazdığı ve logolu tuşun başlattığı programlar
 - **Tarih ve saat**: 24 ya da 12 saat ve bulunduğunuz yer
