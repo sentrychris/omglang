@@ -180,7 +180,7 @@ What passes, what does not and what is missing: [ACCURACY.md](ACCURACY.md).
   - On **GB/GBC**, enabled automatically for cartridges declaring battery-backed RAM (`MBC1+RAM+BATTERY`, `MBC2+BATTERY`, `MBC3+TIMER+RAM+BATTERY`, `MBC5+RAM+BATTERY` and the rarer ones). The clock stands behind the memory, as in other emulators.
   - On **GBA**, enabled automatically for ROMs using **SRAM 32K**, **Flash 64K**, **Flash 128K**, or **EEPROM** (as well as homebrew that writes to `0x0E000000` SRAM).
   - `omggb` computes `<rom_without_ext>.sav` (stripping `.gb`, `.gbc`, `.sgb`, or `.gba`), auto-loads an existing `.sav` at startup, auto-saves dirty save data every ~3 seconds (180 frames), and flushes on clean exit (`Escape`, closing the window, or `Ctrl-C`).
-- **Save States (`.state1` – `.state5`):** Atomic validated binary snapshots — `"OGBS"` v3 for GB/GBC and `"OGAS"` v2 for GBA (v1 still loads) — capturing full CPU, registers, timers, interrupts, mappers/DMA, PPU, APU, RAMs, and save media. Select a slot with `1`–`5`, save with `F5`, and restore with `F8`.
+- **Save States (`.state1` – `.state5`):** Atomic validated binary snapshots — `"OGBS"` v4 for GB/GBC (v3 still loads) and `"OGAS"` v2 for GBA (v1 still loads) — capturing full CPU, registers, timers, interrupts, mappers/DMA, PPU, APU, RAMs, and save media. Select a slot with `1`–`5`, save with `F5`, and restore with `F8`.
 
 ---
 

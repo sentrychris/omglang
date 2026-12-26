@@ -2,11 +2,19 @@
 
 What `core.omg` (Game Boy, Game Boy Color) and `gba_core.omg` (Game Boy
 Advance) were tested with, what passes, and what is known to be wrong or
-missing. All figures are from 2026-12-26. No commercial game was used for
-any of them, and none of this was compared with a real console by us: the
-test ROMs carry the answers their authors measured on consoles, and the
-free games were compared with two other emulators,
+missing. All figures are from 2026-12-26. Apart from the speed, no
+commercial game was used for them, and none of this was compared with a real
+console by us: the test ROMs carry the answers their authors measured on
+consoles, and the free games were compared with two other emulators,
 [SameBoy](https://sameboy.github.io/) and [mGBA](https://mgba.io/).
+
+## Speed
+
+On an Anbernic RG35XXSP (one Cortex-A53 at 1416 MHz, the cores through C with
+`clang -O3`) a large commercial GBA game took 4.0 to 5.2 ms a picture on
+average and 9.0 ms at most, over 14,317 pictures with sound; there are 16.7 ms
+for each. The core of that day was the one of commit 668c0ee. A game for the
+Game Boy Color has not been measured there yet.
 
 ## Test ROMs: Game Boy and Game Boy Color
 
@@ -119,6 +127,14 @@ one that was never set, and the game's clock then runs on from the saved time.
 
 Save states were made at odd moments, loaded into a fresh emulator and played
 on: no difference in 159 of 159 for the GBA, one in 354 for the Game Boy.
+
+## Damaged files
+
+`tests/gb/broken.omg` changes bytes of ROMs, saves and saved states, or cuts
+them short, and plays on. More than 25,000 such files, made from the games
+above, raise no error in either core; the three faults they found are mended.
+A saved state of the Game Boy carries a checksum and is refused when
+it does not fit.
 
 ## Not there
 
