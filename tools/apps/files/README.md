@@ -119,6 +119,11 @@ After five seconds without an answer it says so, and goes on trying. The one thi
 can still have to wait, up to 20 seconds, is the last step of an archive that is unpacked or made
 there. A file that is thrown away goes to a bin in that folder, as on every other disk.
 
+Cameras and phones on USB are at the left as soon as they are plugged in (`phones.omg`). A click,
+or Enter, asks [`omg-folder`](../../folders/README.md) for a folder with their files, and says
+meanwhile what has to be done, such as unlocking the phone. "Eject" in the menu closes it. The
+places are looked for again whenever something is mounted or plugged in.
+
 ## What opens a file
 
 1. The program that somebody has chosen for this kind of file: "Open
@@ -166,6 +171,7 @@ another disk, all of it stays where it was, beside the copy.
 | `listing.omg` | the table of files |
 | `far.omg` | what is in a folder of another computer, by a second process |
 | `apart.omg` | jobs, searches and counting in a second process, and what the window does when that one stands still |
+| `phones.omg` | cameras and phones on USB |
 | `ask.omg` | the questions: a name, something in the way, which program |
 | `jobs.omg` | copying, moving, throwing away and deleting, in small pieces, and taking them back |
 | `archive.omg` | unpacking and compressing, by a second process |

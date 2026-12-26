@@ -316,6 +316,8 @@ out, both end.
 - **Messages** come up in the corner above the bar for six seconds, and
   stay while the mouse is on them. They wait while a window fills the
   whole screen. A program that ends with an error leaves one too.
+- **A camera or a phone** that is plugged in is offered to be looked into, for half a
+  minute. The [file manager](../apps/files/README.md#folders-of-other-computers) shows its files.
 - **When something is wrong** a message stays until it is answered or no
   longer true, and most of them do not wait for a window that fills the
   screen:
@@ -469,6 +471,7 @@ lists and menus.
 | `shell/apps.omg` | Which programs are installed |
 | `shell/pictures.omg` | Their pictures |
 | `shell/silent.omg`, `disk.omg`, `battery.omg`, `memory.omg` | What to do about programs that do not answer, a full disk, an empty battery, no memory |
+| `shell/sticks.omg`, `phones.omg` | What to offer when an encrypted stick, a camera or a phone is plugged in |
 | `shell/capture.omg` | Pictures of the screen, with the key Print |
 | `shell/bar.omg`, `volume.omg`, `wireless.omg`, `calendar.omg`, `launcher.omg`, `background.omg`, `messages.omg` | What there is to see |
 
@@ -482,9 +485,8 @@ lists and menus.
 - With `--outline FILE` it writes down what a screen reader would say
   about its windows, whenever that changes. The tests wait for that
   instead of comparing pictures. With `OMG_TROUBLE=FOLDER` it looks there
-  for how full the disk and the battery are and for the networks, and
-  not at the computer
-  for how full the disk, the battery and memory are, and not at the computer
+  for how full the disk, the battery and memory are, for the networks and for what is on USB,
+  and not at the computer
   (`tests/desktop-shell/do.sh` writes the files).
 - On Linux, at 1024 x 768 with nothing to do, it used less than a
   hundredth of a second of processor time in ten seconds, the server

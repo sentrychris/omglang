@@ -131,6 +131,15 @@ for kind in phone phone:plain phone:plain:apart:half:lively; do
     is "what is left of it can go" "" "$(rm "$D/usb/SD card/large" 2>&1; ls "$D/usb/SD card" | grep "large\|part")"
     no_usb
 done
+# It takes a file and says when it is closed that it did not get it.
+on_usb phone:plain:spills
+for size in 3000 20000000; do
+    head -c $size "$D/large" > "$D/moved"
+    is "the file manager keeps a file of $size bytes that did not arrive" "[the disk cannot be read or written here, not all of it could be copied, so it is still here too] $size" \
+        "$("$BIN/files_test" --move "$D/moved" "$at/moved" 2>&1) $(stat -c %s "$D/moved")"
+done
+is "and nothing of it stays there" "" "$(ls -A "$at" | grep "moved\|part")"
+no_usb
 on_usb camera
 is "the pictures of a camera" "5" "$(find "$D/usb" -name '*.JPG' -type f -size +0 | wc -l)"
 is "it takes no files" "Read-only file system" "$(cp "$D/large" "$(find "$D/usb" -name '*.JPG' -printf '%h' -quit)/x" 2>&1 | grep -o "Read-only file system")"

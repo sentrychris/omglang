@@ -3823,15 +3823,19 @@ fi
 "$OMG_NATIVE" --build tests/fixtures/os/usb_thing.omg "$OSB_W/usb_phone" >/dev/null 2>&1
 "$OMG_NATIVE" --build tests/usb/files_test.omg "$OSB_W/files_test" >/dev/null 2>&1
 "$OMG_NATIVE" --build --raw tools/usb/raw/talk.omg "$OSB_W/omg-usb-talk" >/dev/null 2>&1
-osb_build=$("$OSB_W/build_os" --size 64 --add "$OSB_W/files_test=bin/files_test" --add "$OSB_W/omg-usb-talk=bin/omg-usb-talk" "$OSB_W/phones-os" 2>&1)
-assert_contains "the disk with the programs for cameras and phones builds" "12 files" "$osb_build"
+"$OMG_NATIVE" --build tests/fixtures/os/ufolder.omg "$OSB_W/ufolder" >/dev/null 2>&1
+"$OMG_NATIVE" --build tools/folders/folder.omg "$OSB_W/omg-folder" >/dev/null 2>&1
+"$OMG_NATIVE" --build --raw tools/unix/raw/mount.omg "$OSB_W/mount" >/dev/null 2>&1
+osb_build=$("$OSB_W/build_os" --size 64 --add "$OSB_W/files_test=bin/files_test" --add "$OSB_W/omg-usb-talk=bin/omg-usb-talk" --add "$OSB_W/ufolder=bin/ufolder" \
+    --add "$OSB_W/omg-folder=bin/omg-folder" --add "$OSB_W/mount=bin/mount" --add "$OSB_W/mount=bin/umount" "$OSB_W/phones-os" 2>&1)
+assert_contains "the disk with the programs for cameras and phones builds" "16 files" "$osb_build"
 osb_start phones "$OSB_W/phones-os.img" -snapshot -M q35 -smp 4 -device qemu-xhci,id=usb \
     -fw_cfg "name=opt/omgos/cmdline,string=console=serial" \
     -chardev "socket,id=phone,path=$OSB_W/phone.sock,server=on,wait=off" -device usb-redir,chardev=phone,bus=usb.0
 osb_wait '^\[OMG-OS\] Console ready'
 local n=1 kind pid
 # Each is plugged in when the one before it is out, and gets the next number.
-for kind in camera:apart:stalls phone:old; do
+for kind in camera:apart:stalls phone:old:lingers; do
     n=$((n + 1))
     timeout $((OSB_TIMEOUT * 4)) "$OSB_W/usb_phone" "$OSB_W/phone.sock" "$kind" > "$OSB_W/phone-$n.txt" 2>&1 &
     pid=$!
@@ -3840,16 +3844,29 @@ for kind in camera:apart:stalls phone:old; do
     osb_wait '^\[TERM\] .*: OMG ' "$((n - 1))"
     osb_type "files_test $kind /dev/bus/usb/001/00$n /bin/omg-usb-talk"
     osb_wait '^\[TERM\] \(all is as it should be\|[0-9]* mistakes\)' "$((n - 1))"
-    [ "$kind" = phone:old ] && {
-        osb_type "files_test random 5 150 phone:old /dev/bus/usb/001/00$n /bin/omg-usb-talk"
+    [ "$kind" = phone:old:lingers ] && {
+        osb_type "files_test random 5 150 phone:old:lingers /dev/bus/usb/001/00$n /bin/omg-usb-talk"
         osb_wait '^\[TERM\] \(all is as it should be\|[0-9]* mistakes\)' 3
         osb_type "files_test left /dev/bus/usb/001/00$n /bin/omg-usb-talk"
         osb_wait '^\[TERM\] \(all is as it should be\|[0-9]* mistakes\)' 4
+        osb_type "ufolder"
+        osb_wait '^\[TERM\] folder: pull it out' 1
     }
     kill "$pid" 2>/dev/null
     wait "$pid" 2>/dev/null
 done
+osb_wait '^\[TERM\] folder: over' 1
 osb_stop
+assert_eq "a phone as a folder for all programs: opened, opened again at once, and pulled out" \
+"true 0 /net/OMG_Phone [Internal shared storage, SD card]
+closed 0 , still there false
+again 0 /net/OMG_Phone true
+from OMG OS, in use 1, still there true
+pull it out
+it goes away by itself true []
+1 omg-folder: nothing is plugged in at usb://1-5
+over" \
+    "$(tr -d '\r' < "$OSB_LOG" | sed -n 's/^\[TERM\] folder: //p')"
 assert_eq "which of them is what, also when only a name says it" "camera: OMG Camera, phone: OMG Phone" \
     "$(tr -d '\r' < "$OSB_LOG" | sed -n 's/^\[TERM\] \(.*: OMG .*\)/\1/p' | paste -s -d , | sed 's/,/, /')"
 assert_eq "every question to a camera and to a phone, three programs at once, and one that is cut off" \
