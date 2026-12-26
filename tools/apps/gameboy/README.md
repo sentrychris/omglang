@@ -1,0 +1,96 @@
+# OMG Boy
+
+Plays games for the Game Boy, the Game Boy Color and the Game Boy Advance in a
+window, with [the emulators of `tools/gb`](../../gb/README.md).
+
+```sh
+bin/omg --build tools/apps/gameboy/gameboy.omg omg-gameboy
+./omg-gameboy                         # the games there are
+./omg-gameboy puzzle.gba              # play this one
+./omg-gameboy --full puzzle.gba       # on the whole screen
+```
+
+- **Your games** are shown side by side: those you played last with the picture
+  where you left them, then those in the folder `Games` of your own or another
+  that you choose, and two that come with the program. Files end with `.gb`,
+  `.gbc`, `.sgb`, `.cgb`, `.gba` or `.agb`, or are ZIP files with one of these
+  inside. The [file manager](../files/README.md) opens them with two clicks, and
+  they can be dropped on the window.
+- **It goes on where you stopped**, unless you say otherwise in the menu "Play" or
+  have played on with the same save in another program since.
+- **What a game saves** is beside it, as `puzzle.sav`, half a second after the game
+  has finished writing it, and is the old one or the new one also when the power
+  goes. Other emulators and the [handheld](../../rg35xxsp/README.md) use the same
+  files. Where the folder cannot be written to, it is kept with the program's own
+  things.
+- **States**: nine places for each game (F5 saves, F8 loads, F6 shows all with
+  their pictures), and as files. Ctrl+Z takes back the last one that was loaded.
+- **Back in time**: hold R and the game runs backwards, or go back 10 seconds with
+  Ctrl+Left. There are 48 MB for this: ten minutes and more for most games.
+- **Faster**: hold Tab, or Ctrl+F; two, three or four times, or as fast as it goes.
+- **Translations and other changes**: an IPS, UPS or BPS file with the name of the
+  game beside it is put on when the game is opened. The game on the disk is not
+  changed. UPS and BPS files say which game they are for, and are not put on
+  another one.
+- **Full screen** with F11 or two clicks. The menus come when the pointer is at the
+  upper edge.
+- **Keys**, which can be changed (Ctrl+K), two for each button:
+
+| Console | Key | | Program | Key |
+| - | - | - | - | - |
+| the cross | the arrows | | pause | Space |
+| A, B | X, Z | | next picture, while it is paused | . |
+| L, R | A, S | | fast forward | Tab |
+| Start | Enter | | back in time | R |
+| Select | Backspace | | louder, quieter, mute | Ctrl+Up, Ctrl+Down, Ctrl+M |
+
+It never changes a game, and it does not look for games on the network.
+
+## How it works
+
+- **When a picture is due** says the clock of the computer: 59.73 in a second. The
+  sound pulls that by up to half a percent, because no two clocks are the same, so
+  that there are always about 60 ms of sound under way. When it runs dry all the
+  same, there are 20 ms more from then on. A computer that is too slow leaves out
+  pictures, not the game's time.
+- **Going back** needs a saved state for every fifth picture. Of each only what
+  differs from the one after it is kept
+  ([`tools/gb/history.omg`](../../gb/history.omg)): about 1 of 420 KB for a game of
+  the Advance, in 0.2 ms.
+- **The picture** is enlarged with sharp edges, only where it has changed, and goes
+  to the window without being drawn into it first.
+- What it remembers is in `$XDG_STATE_HOME/omg/gameboy`, which is
+  `~/.local/state/omg/gameboy` (`%LOCALAPPDATA%\omg\gameboy` on Windows):
+  `settings.json`, `games.json`, and a folder for each game, whose name comes from
+  what is in the game. `OMG_GAMEBOY_STATE` names another one.
+
+Measured on one core of a shared cloud machine (December 2026, on the desktop's own
+window server): HYPER STAR ADVANCE at 59.7 pictures a second takes 23 % of the core
+in the usual window and 50 % on a screen of 1920 x 1080, half of which is
+the way of the picture to the window server.
+
+## Limits
+
+- No game pads yet: only the keyboard. No link cable: that has
+  [`omggb`](../../gb/README.md), the same emulators for a terminal.
+- No cheats, no border and no sound of the Super Game Boy.
+- An IPS file does not say which game it is for, and neither does a saved state from
+  a file: one of another game stops this one, and Ctrl+Z brings it back.
+- What the emulators themselves cannot do is in
+  [`ACCURACY.md`](../../gb/ACCURACY.md).
+- On Windows it has only been built, not tried.
+
+## Files
+
+| File | |
+| ---- | - |
+| [`gameboy.omg`](gameboy.omg) | the program |
+| [`pages.omg`](pages.omg) | the window, its menus and dialogs |
+| [`engine.omg`](engine.omg) | when a picture is due, sound, saves, states, back in time |
+| [`machine.omg`](machine.omg) | the two emulators as one console |
+| [`cartridge.omg`](cartridge.omg) | reads games, also out of ZIP files, and puts changes on |
+| [`keep.omg`](keep.omg) | what the program remembers |
+| [`keys.omg`](keys.omg) | which key is which button, and the dialog for that |
+| [`screen.omg`](screen.omg) | the picture, and how the window is divided |
+
+Tests: `tests/run.sh gameboy`, see [`tests/gameboy/`](../../../tests/gameboy/README.md).

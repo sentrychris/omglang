@@ -626,6 +626,17 @@ The film player ([`films/`](../../tools/apps/films/README.md)):
   to be known: a layer of the toolkit is, a widget is not (`screen.under`).
 - Suites: `tests/run.sh films video`.
 
+The program for Game Boy games ([`gameboy/`](../../tools/apps/gameboy/README.md)):
+
+- It has nothing of the emulators in it: what a console does belongs into `tools/gb/`,
+  and `machine.omg` is the only file that calls them. Both keep their game in their
+  module, so there is one console in a process.
+- `engine.omg` decides when a picture comes and when a save goes to the disk. It asks
+  `self.clock()` and a `Speaker`, which the tests replace.
+- A game's save must be the old one or the new one at every moment: write files only
+  with `keep.write_whole`.
+- Suite: `tests/run.sh gameboy`.
+
 The installer ([`installer/`](../../tools/apps/installer/README.md)) is
 only the window. `omg-install --talk` does the work as root and must
 never trust it: whatever has to be checked before a disk is erased is
@@ -721,6 +732,9 @@ ARM/THUMB assemblers), `demo.omg` & `gba_demo.omg` (bundled playable
 games **"STAR BOY"** for GBC and **"HYPER STAR ADVANCE"** for GBA),
 `png.omg` (standalone PNG encoder) and `roms.omg` (games in ZIP files; only the
 handheld's program uses it so far).
+`png.omg` (standalone PNG encoder), `patch.omg` (IPS, UPS and BPS changes to a
+game) and `history.omg` (the last minutes of a game as saved states, to go back in).
+The last two know nothing of the consoles and are for every program that plays games.
 
 ```sh
 bin/omg --build tools/gb/omggb.omg omggb
