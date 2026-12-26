@@ -132,6 +132,21 @@ ada /bin/sh -c "head -c $((rest - 16000000)) /dev/zero > /home/ada/large"
 until_said 'alert "The disk is nearly full"'
 grep -A 2 'alert "The disk' $said > /check/disk
 rm /home/ada/large
+say full
+
+# A program that takes all memory: she is warned, and then hears which one was
+# ended. All the others go on.
+for name in init omg-login omg-desktop omg-shell soundd settings; do
+    echo "$name $(cat "/proc/$(ps -e -o pid=,comm= | awk -v n=$name '$2 == n { print $1; exit }')/oom_score_adj")"
+done > /check/ranks
+ada /check/eat /home/ada/more &
+until_said 'alert "Memory is nearly used up"'
+grep -A 2 'alert "Memory' $said > /check/memory
+say little
+ada touch /home/ada/more
+until_said 'alert "eat was ended, as all memory was used up"'
+grep -A 2 'alert "eat' $said >> /check/memory
+say eaten
 
 # directories of hers, where the disk is and not in memory
 ada mkdir /home/ada/files /home/ada/program /home/ada/carried
