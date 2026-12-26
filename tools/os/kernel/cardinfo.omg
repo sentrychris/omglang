@@ -114,7 +114,7 @@ proc iface_ethtool(p, uarg) {
 proc ethtool_answer(p, iface, q, uvalue) {
     alloc what := __peek32(q)
     if what == 0xA {                            # ETHTOOL_GLINK
-        __poke32(q + 4, iface == IFACE_LO or net_link_up() != 0)
+        __poke32(q + 4, iface_works(iface))
         return 8
     }
     if what == 0x41 {                           # ETHTOOL_GET_TS_INFO
@@ -131,12 +131,13 @@ proc ethtool_answer(p, iface, q, uvalue) {
         if copy_from_user(__peek64(p + P_AS), q, uvalue, 8) == 0 {
             return 0 - EFAULT
         }
-        if __peek32(q + 4) < 6 {
+        alloc n := iface_mac_len(iface)
+        if __peek32(q + 4) < n {
             return 0 - ETOOSMALL
         }
-        __poke32(q + 4, 6)
-        if iface != IFACE_LO { __memcpy(q + 8, net_mac, 6) }
-        return 14
+        __poke32(q + 4, n)
+        __memcpy(q + 8, iface_mac(iface), n)
+        return 8 + n
     }
     if ethtool_is_secret(what) and user_can(p, CAP_NET_ADMIN) == 0 {
         return 0 - EPERM
@@ -240,7 +241,7 @@ proc cardinfo_dir(path) {
     path := cardinfo_rest(path + 1)
     if __peek8(path) == 0 or cstr_eq_omg(path, "/") { return iface << 4 | 2 }
     if cstr_eq_omg(path, "/statistics") or cstr_eq_omg(path, "/statistics/") { return iface << 4 | 3 }
-    if iface != IFACE_LO and (cstr_eq_omg(path, "/device") or cstr_eq_omg(path, "/device/")) { return iface << 4 | 4 }
+    if iface == NET_IFACE and (cstr_eq_omg(path, "/device") or cstr_eq_omg(path, "/device/")) { return iface << 4 | 4 }
     return 0
 }
 
@@ -253,8 +254,14 @@ proc cardinfo_rest(path) {
 # The number of the card whose name is first in the path, or 0.
 proc cardinfo_card(path) {
     alloc n := cardinfo_rest(path) - path
-    if n == 2 and cstr_starts_omg(path, "lo") { return IFACE_LO }
-    if net_present != 0 and n == 4 and cstr_starts_omg(path, "eth0") { return NET_IFACE }
+    alloc iface := iface_after(0)
+    loop iface != 0 {
+        alloc name := Iface(iface_at(iface)).name
+        if cstr_len(name) == n {
+            if __memcmp(name, path, n) == 0 { return iface }
+        }
+        iface := iface_after(iface)
+    }
     return 0
 }
 
@@ -272,15 +279,19 @@ proc cardinfo_path(which, out) {
 # Name number i in one of them: its type, or 0 when there are no more.
 proc cardinfo_name(which, i, out) {
     if which == 1 {
-        if i >= iface_count() { return 0 }
-        iface_name(i + 1, out)
-        return DIRENT_DIR
+        alloc iface := iface_after(0)
+        loop i > 0 and iface != 0 {
+            iface := iface_after(iface)
+            i -= 1
+        }
+        iface_name(iface, out)
+        return iface == 0 ? 0 : DIRENT_DIR
     }
-    alloc names := "statistics device address addr_len broadcast carrier dormant duplex flags ifalias ifindex iflink link_mode mtu operstate speed tx_queue_len type uevent "
+    alloc names := "statistics device address addr_len broadcast carrier dormant duplex flags ifalias ifindex iflink link_mode mtu operstate speed tx_queue_len type uevent group owner tun_flags "
     if (which & 15) == 3 { names := "collisions multicast rx_bytes rx_dropped rx_errors rx_packets tx_bytes tx_dropped tx_errors tx_packets " }
     if (which & 15) == 4 { names := card_driver == card_usb ? "uevent " : "device uevent vendor " }
     alloc at := omg_cstr(names)
-    if (which & 15) == 2 and __lsr(which, 4) == IFACE_LO and i > 0 { i += 1 }        # it is no device
+    if (which & 15) == 2 and __lsr(which, 4) != NET_IFACE and i > 0 { i += 1 }       # it is no device
     alloc k := i
     loop k > 0 {
         if __peek8(at) == 0 { return 0 }
@@ -288,7 +299,7 @@ proc cardinfo_name(which, i, out) {
         at += 1
         k -= 1
     }
-    if __peek8(at) == 0 { return 0 }
+    if __peek8(at) == 0 or (i > 18 and (which & 15) == 2 and Iface(iface_at(__lsr(which, 4))).tun == 0) { return 0 }
     alloc n := 0
     loop __peek8(at + n) != 32 {
         __poke8(out + n, __peek8(at + n))
@@ -300,9 +311,9 @@ proc cardinfo_name(which, i, out) {
 
 proc cardinfo_mac(t, byte, iface) {
     alloc i := 0
-    loop i < 6 {
+    loop i < iface_mac_len(iface) {
         if i > 0 { text_char(t, 58) }
-        alloc v := byte >= 0 ? byte : __peek8(net_mac + i)
+        alloc v := byte >= 0 ? byte : __peek8(iface_mac(iface) + i)
         if iface == IFACE_LO { v := 0 }
         text_char(t, klog_digit(__lsr(v, 4)))
         text_char(t, klog_digit(v & 15))
@@ -328,16 +339,20 @@ proc cardinfo_text(t, path) {
     if __peek8(name) != 47 { return 0 - ENOENT }
     name += 1
     if cstr_starts_omg(name, "statistics/") { return cardinfo_count(t, iface, name + 11) }
-    if cstr_starts_omg(name, "device/") and iface != IFACE_LO { return cardinfo_device(t, name + 7) }
-    alloc up := iface == IFACE_LO or net_link_up() != 0
+    if cstr_starts_omg(name, "device/") and iface == NET_IFACE { return cardinfo_device(t, name + 7) }
+    alloc up := iface_works(iface)
     if cstr_eq_omg(name, "address")   { return cardinfo_mac(t, -1, iface) }
     if cstr_eq_omg(name, "broadcast") { return cardinfo_mac(t, 0xFF, iface) }
     if cstr_eq_omg(name, "operstate") {
-        return text_line(t, iface == IFACE_LO ? "unknown" : (up ? "up" : "down"))
+        return text_line(t, iface == IFACE_LO or (iface != NET_IFACE and up) ? "unknown" : (up ? "up" : "down"))
     }
     if cstr_eq_omg(name, "speed") or cstr_eq_omg(name, "duplex") {
         # As on Linux only a card that is there has them.
         if iface == IFACE_LO { return 0 - EINVAL }
+        if iface != NET_IFACE {
+            if iface_is_up(iface) == 0 { return 0 - EINVAL }
+            return text_line(t, cstr_eq_omg(name, "duplex") ? "full" : "10000")
+        }
         alloc speed := card_speed()
         if cstr_eq_omg(name, "duplex") { return text_line(t, speed == 0 ? "unknown" : (speed > 0 ? "full" : "half")) }
         if speed == 0 { return text_line(t, "-1") }
@@ -348,7 +363,12 @@ proc cardinfo_text(t, path) {
         alloc flags := iface_flags(iface) & (-1 ^ IFF_RUNNING)
         return cardinfo_hex(t, flags, flags > 0xFFF ? 4 : (flags > 0xF ? 2 : 1))
     }
-    if cstr_eq_omg(name, "ifalias") { return 0 }                    # it has no other name
+    if cstr_eq_omg(name, "ifalias") {
+        alloc alias := Iface(iface_at(iface)).alias
+        if alias == 0 { return 0 }
+        text_cstr(t, alias)
+        return text_char(t, 10)
+    }
     if cstr_eq_omg(name, "uevent") {
         text_say(t, "INTERFACE=")
         iface_name(iface, t + T_DIGITS)
@@ -357,15 +377,18 @@ proc cardinfo_text(t, path) {
         text_dec(t, iface)
         return text_char(t, 10)
     }
+    if tun_text(t, iface_at(iface), name) == 0 { return 0 }
+    # Nobody knows whether anything gets through one that is switched off.
+    if cstr_eq_omg(name, "carrier") and iface_is_up(iface) == 0 { return 0 - EINVAL }
     alloc v := -1
-    if cstr_eq_omg(name, "addr_len")     { v := 6 }
+    if cstr_eq_omg(name, "addr_len")     { v := iface_mac_len(iface) }
     if cstr_eq_omg(name, "carrier")      { v := up }
     if cstr_eq_omg(name, "dormant")      { v := 0 }
     if cstr_eq_omg(name, "ifindex")      { v := iface }
     if cstr_eq_omg(name, "iflink")       { v := iface }
     if cstr_eq_omg(name, "link_mode")    { v := 0 }
     if cstr_eq_omg(name, "mtu")          { v := iface_mtu(iface) }
-    if cstr_eq_omg(name, "tx_queue_len") { v := IFACE_QUEUE }
+    if cstr_eq_omg(name, "tx_queue_len") { v := iface_queue(iface) }
     if cstr_eq_omg(name, "type")         { v := iface_type(iface) }
     if v < 0 { return 0 - ENOENT }
     text_dec(t, v)
@@ -373,16 +396,16 @@ proc cardinfo_text(t, path) {
 }
 
 proc cardinfo_count(t, iface, name) {
-    alloc lo := iface == IFACE_LO
     alloc v := -1
-    if cstr_eq_omg(name, "collisions") or cstr_eq_omg(name, "rx_dropped") or cstr_eq_omg(name, "tx_errors") { v := 0 }
-    if cstr_eq_omg(name, "multicast")  { v := 0 }
-    if cstr_eq_omg(name, "rx_bytes")   { v := lo ? lo_bytes : net_rx_bytes }
-    if cstr_eq_omg(name, "tx_bytes")   { v := lo ? lo_bytes : net_tx_bytes }
-    if cstr_eq_omg(name, "rx_packets") { v := lo ? lo_packets : net_rx_frames }
-    if cstr_eq_omg(name, "tx_packets") { v := lo ? lo_packets : net_tx_frames }
-    if cstr_eq_omg(name, "rx_errors")  { v := lo ? 0 : net_rx_errors }
-    if cstr_eq_omg(name, "tx_dropped") { v := lo ? 0 : net_tx_dropped }
+    if cstr_eq_omg(name, "collisions") or cstr_eq_omg(name, "multicast") { v := 0 }
+    if cstr_eq_omg(name, "rx_bytes")   { v := iface_count(iface, IC_RX_BYTES) }
+    if cstr_eq_omg(name, "tx_bytes")   { v := iface_count(iface, IC_TX_BYTES) }
+    if cstr_eq_omg(name, "rx_packets") { v := iface_count(iface, IC_RX_PACKETS) }
+    if cstr_eq_omg(name, "tx_packets") { v := iface_count(iface, IC_TX_PACKETS) }
+    if cstr_eq_omg(name, "rx_errors")  { v := iface_count(iface, IC_RX_ERRORS) }
+    if cstr_eq_omg(name, "tx_errors")  { v := iface_count(iface, IC_TX_ERRORS) }
+    if cstr_eq_omg(name, "rx_dropped") { v := iface_count(iface, IC_RX_DROPPED) }
+    if cstr_eq_omg(name, "tx_dropped") { v := iface_count(iface, IC_TX_DROPPED) }
     if v < 0 { return 0 - ENOENT }
     text_dec(t, v)
     return text_char(t, 10)

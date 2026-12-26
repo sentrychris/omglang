@@ -1,0 +1,745 @@
+# tools/os/kernel/routes.omg
+#
+# Our addresses with IPv4, and which way a packet goes (raw-mode x86-64). IPv6 is in
+# routes6.omg, and which cards there are in ifaces.omg.
+#
+# The settings (netcfg.omg, dhcp.omg) give the network card an address and a router, with
+# ip_configure. Programs can change that and add more, through netlink or ioctl (netset.omg):
+# this is how a program for a VPN leads what is for its network to itself.
+#
+# As on Linux there are several tables of routes, and rules that say who looks in which: at
+# first in the one with our own addresses (R4_LOCAL), then in the main one. In a table the
+# route for the smallest network wins, and of two for the same network the one with the
+# lower metric. Everything here is under net_lock.
+
+# === Addresses ==============================================================
+
+alloc Addr4 := __layout({
+    next: "Addr4",                          # in the order in which they came
+    addr: [1, 16],                          # as an address in memory (ip.omg)
+    ip: 8,
+    peer: 8,                                # who is at the other end; else the same as `ip`
+    bits: 8,                                # so many of them are the network,
+    mask: 8,                                # and the same as a mask
+    everybody: 8,                           # the address of all in the network, 0: none
+    card: 8,
+    scope: 4, flags: 4,                     # as Linux shows them
+    label: [1, IFACE_NAME],
+    metric: 8,                              # of the route to its network
+    prefer: 8, until: 8,                    # how long it is good: net_life, or ND_FOREVER
+    settings: 8                             # 1: it is from the settings
+})
+
+alloc A4_SECOND        := 0x01            # there is an older one in the same network
+alloc A4_NO_ROUTE      := 0x200           # do not make the route to its network
+alloc A4_FOREVER       := 0x80
+alloc A4_MOST          := 1024
+
+alloc a4_list          := Addr4(0)
+alloc a4_many          := 0
+alloc r4_special       := 0               # 1: there are others besides 127.0.0.1 and net_ip,
+                                          # or a program has made routes to this machine
+
+alloc net_hands_off    := 0               # 1: a program has taken over the network card's
+                                          # address, and netcfg.omg leaves it alone
+
+proc mask_of(bits) {
+    return bits == 0 ? 0 : (0xFFFFFFFF << (32 - bits)) & 0xFFFFFFFF
+}
+
+# Whether an address of ours is at this card, 0: any. For those at none of them, which only
+# have a route, it is so too.
+proc a4_is_at(ip, card) {
+    alloc a := a4_list
+    alloc other := 0
+    loop a != 0 and card != 0 {
+        if a.ip == ip {
+            if a.card == card { return 1 }
+            other := 1
+        }
+        a := a.next
+    }
+    return other == 0
+}
+
+# The first address of a card, or 0.
+proc a4_of(card) {
+    alloc a := a4_list
+    loop a != 0 {
+        if a.card == card { return a }
+        a := a.next
+    }
+    return 0
+}
+
+# Whether one of them is this.
+proc a4_mine(ip) {
+    alloc a := a4_list
+    loop a != 0 {
+        if a.ip == ip { return a }
+        a := a.next
+    }
+    return 0
+}
+
+# Whether it is on a line that we are at: it is in the network of one of our addresses.
+proc a4_near(ip) {
+    alloc a := a4_list
+    loop a != 0 {
+        if a.card != IFACE_LO and ((ip ^ a.peer) & a.mask) == 0 { return a }
+        a := a.next
+    }
+    return 0
+}
+
+# Whose network's everybody this is, or 0.
+proc a4_is_everybody(ip) {
+    alloc a := a4_list
+    loop a != 0 {
+        if a.everybody == ip and a.everybody != 0 { return a }
+        a := a.next
+    }
+    return 0
+}
+
+# Which of ours fits to this one for a card: the one in the same network, or its first.
+proc a4_for(card, ip) {
+    alloc a := a4_list
+    alloc first := Addr4(0)
+    loop a != 0 {
+        if a.card == card {
+            if ((ip ^ a.peer) & a.mask) == 0 and (a.flags & A4_SECOND) == 0 { return a }
+            if first == 0 { first := a }
+        }
+        a := a.next
+    }
+    return first
+}
+
+# What the rest of the kernel looks at most: the first address of the network card.
+proc a4_changed() {
+    alloc a := Addr4(a4_of(NET_IFACE))
+    alloc ip := a == 0 ? 0 : a.ip
+    if ip != net_ip {
+        arp_announce := 2
+        arp_announce_at := pit_ticks
+    }
+    net_ip := ip
+    net_mask := a == 0 ? 0 : a.mask
+    addr_set_v4(net_ip_addr, ip)
+    r4_simple()
+    way_forget()
+    return net_event()
+}
+
+# A new one, with the routes that belong to it. The text at `label` can be 0. Returns it, or
+# an error.
+proc a4_add(card, ip, peer, bits, everybody, scope, label) {
+    alloc a := Addr4(a4_list)
+    alloc second := 0
+    loop a != 0 {
+        if a.card == card and a.bits == bits and ((a.peer ^ peer) & a.mask) == 0 {
+            if a.ip == ip { return 0 - EEXIST }
+            second := A4_SECOND
+        }
+        a := a.next
+    }
+    if a4_many >= A4_MOST {
+        return NET_ENOBUFS
+    }
+    a := Addr4(kcalloc(__sizeof(Addr4)))
+    if a == 0 {
+        return NET_ENOBUFS
+    }
+    a.ip := ip
+    addr_set_v4(a.addr, ip)
+    a.peer := peer
+    a.bits := bits
+    a.mask := mask_of(bits)
+    a.everybody := everybody
+    a.card := card
+    a.scope := scope
+    a.flags := second
+    if label == 0 { iface_name(card, a.label) } else { cstr_copy(a.label, label, IFACE_NAME) }
+    a.prefer := ND_FOREVER
+    a.until := ND_FOREVER
+    a.flags := a.flags | A4_FOREVER
+    # Those of one card stand together, the first ones of each network before the others.
+    alloc at := __addr(a4_list)
+    loop __peek64(at) != 0 {
+        alloc other := Addr4(__peek64(at))
+        if other.card > card or (other.card == card and second == 0 and (other.flags & A4_SECOND) != 0) { break }
+        at := other + Addr4.next
+    }
+    a.next := __peek64(at)
+    __poke64(at, a)
+    a4_many += 1
+    return a
+}
+
+# It is there now: everybody may know.
+proc a4_begin(a) {
+    a := Addr4(a)
+    a4_changed()
+    tell_address4(a, RTM_ADDR)
+    return r4_address_on(a, 1)
+}
+
+# Take it away, with its routes. With the first one of a network the others go too.
+proc a4_drop(a) {
+    a := Addr4(a)
+    alloc card := a.card
+    if (a.flags & A4_SECOND) == 0 {
+        alloc other := a4_list
+        loop other != 0 {
+            alloc after := other.next
+            if other != a and other.card == card and other.bits == a.bits and ((other.peer ^ a.peer) & a.mask) == 0 {
+                a4_drop(other)
+            }
+            other := Addr4(after)
+        }
+    }
+    alloc at := __addr(a4_list)
+    loop __peek64(at) != a { at := __peek64(at) + Addr4.next }
+    __poke64(at, a.next)
+    a4_many -= 1
+    a4_changed()
+    tell_address4(a, RTM_ADDR + 1)
+    r4_address_off(a)
+    if a4_of(card) == 0 { r4_card_empty(card) }
+    return kfree(a)
+}
+
+# A card is gone. Here Linux begins with the first address, and says nothing about the routes
+# of those that belong to it.
+proc a4_card_gone(card) {
+    alloc a := a4_of(card)
+    if a == 0 {
+        return 0
+    }
+    loop a != 0 {
+        a := Addr4(a)
+        alloc at := __addr(a4_list)
+        loop __peek64(at) != a { at := __peek64(at) + Addr4.next }
+        __poke64(at, a.next)
+        a4_many -= 1
+        a4_changed()
+        tell_address4(a, RTM_ADDR + RTM_DELETE)
+        if (a.flags & A4_SECOND) == 0 { r4_address_off(a) }
+        kfree(a)
+        a := a4_of(card)
+    }
+    return r4_card_empty(card)
+}
+
+# Those whose time is over. Runs a few times a second.
+proc a4_tick() {
+    alloc now := net_life()
+    alloc a := a4_list
+    loop r4_special and a != 0 {
+        alloc after := a.next
+        if now >= a.until and a.settings == 0 {
+            a4_drop(a)
+            return 0                        # others can have gone with it
+        }
+        a := Addr4(after)
+    }
+    return 0
+}
+
+# === Routes =================================================================
+
+alloc R4_LOCAL         := 255
+alloc R4_MAIN          := 254
+alloc R4_DEFAULT       := 253
+alloc R4_MOST          := 4096
+
+# What becomes of a packet, in the numbers of Linux.
+alloc GOES_ON          := 1
+alloc GOES_HERE        := 2               # to this machine
+alloc GOES_ALL         := 3               # to everybody on the line
+alloc GOES_TO_GROUP    := 5               # to those in a group: for IPv6
+alloc GOES_NOWHERE     := 6               # it is lost,
+alloc GOES_NO_HOST     := 7               # and the sender is told that there is no such machine
+alloc GOES_FORBIDDEN   := 8               # or that he may not
+alloc GOES_BACK        := 9               # look in the next table
+
+alloc Route4 := __layout({
+    next: "Route4",                         # which one wins,
+    later: "Route4",                        # and the order in which Linux shows them
+    net: 8, mask: 8, bits: 8,
+    hop: 8,                                 # the router, 0: it is right on the line
+    card: 8,
+    from: [1, 16],                          # our address for it, as in Addr4.addr,
+    from_ip: 8,                             # 0: whichever fits
+    metric: 8,
+    mtu: 8,                                 # 0: as long as the card takes
+    direct: 8,                              # 1: the router is this machine itself, which
+                                            # means that everybody is right on the line
+    kind: 4, scope: 4,
+    made: 4, flags: 4,                      # by whom (MADE_*), and NEXT_*
+    settings: 8                             # 1: it is from the settings
+})
+
+alloc NEXT_ON_LINE     := 4               # the router can be reached, whatever it looks like
+alloc NEXT_NO_CARD     := 16              # nothing gets through the card
+
+alloc Table4 := __layout({
+    next: "Table4",                         # by the last eight bits of their numbers
+    number: 8,
+    first: "Route4", shown: "Route4"
+})
+
+alloc r4_tables        := Table4(0)
+alloc r4_main          := Table4(0)
+alloc r4_local         := Table4(0)
+alloc r4_many          := 0
+
+# Who made a route.
+alloc MADE_KERNEL      := 2
+alloc MADE_BOOT        := 3
+alloc MADE_STATIC      := 4
+alloc MADE_ROUTER      := 9
+alloc MADE_DHCP        := 16
+
+# How far it reaches.
+alloc SCOPE_EVERYWHERE := 0
+alloc SCOPE_SITE       := 200
+alloc SCOPE_LINK       := 253
+alloc SCOPE_HOST       := 254
+
+# What r4_look has found: the card, the router or the machine itself, our address for it as
+# in Addr4.addr, or 0, and how long a packet can be.
+alloc to_card          := 0
+alloc to_hop           := 0
+alloc to_from          := 0
+alloc to_mtu           := 0
+alloc to_route         := Route4(0)
+
+proc r4_init() {
+    r4_local := Table4(r4_table(R4_LOCAL, 1))
+    r4_main := Table4(r4_table(R4_MAIN, 1))
+    if r4_local == 0 or r4_main == 0 or rules_init() == 0 {
+        return 0
+    }
+    alloc a := a4_add(IFACE_LO, 0x7F000001, 0x7F000001, 8, 0, SCOPE_HOST, 0)
+    return a > 0 and r4_address_on(a, 1)
+}
+
+# See r4_special. After a change of our addresses, or of the table with them.
+proc r4_simple() {
+    alloc special := a4_many - 1 > (a4_of(NET_IFACE) != 0)
+    alloc r := r4_local.first
+    loop r != 0 {
+        if r.made != MADE_KERNEL { special := 1 }
+        r := r.next
+    }
+    r4_special := special
+    return 0
+}
+
+# What this address is by the table with our own: GOES_HERE, GOES_ALL, or 0.
+proc r4_here(ip) {
+    alloc r := Route4(r4_in(r4_local, ip, 0, 0))
+    return r == 0 ? 0 : r.kind
+}
+
+# The table with this number, or 0. With `make` there will be one.
+proc r4_table(number, make) {
+    alloc t := r4_tables
+    loop t != 0 {
+        if t.number == number { return t }
+        t := t.next
+    }
+    alloc new := Table4(make == 0 ? 0 : kcalloc(__sizeof(Table4)))
+    if new == 0 {
+        return 0
+    }
+    # Linux has them in 256 lists, and in each the newest first.
+    alloc at := __addr(r4_tables)
+    loop __peek64(at) != 0 {
+        if (Table4(__peek64(at)).number & 255) >= (number & 255) { break }
+        at := __peek64(at) + Table4.next
+    }
+    new.number := number
+    new.next := __peek64(at)
+    __poke64(at, new)
+    return new
+}
+
+# Whether `a` stands before `b` where the first that fits wins.
+proc r4_before(a, b) {
+    a := Route4(a)
+    b := Route4(b)
+    return a.bits != b.bits ? a.bits > b.bits : a.metric < b.metric
+}
+
+# And where they are shown.
+proc r4_shown_before(a, b) {
+    a := Route4(a)
+    b := Route4(b)
+    if a.net != b.net { return a.net < b.net }
+    return a.bits != b.bits ? a.bits > b.bits : a.metric < b.metric
+}
+
+# Put it into a table, behind those that are like it, or with `first` before them.
+proc r4_join(t, r, first) {
+    r := Route4(r)
+    alloc at := t + Table4.first
+    loop __peek64(at) != 0 {
+        if r4_before(r, __peek64(at)) or (first and r4_before(__peek64(at), r) == 0) { break }
+        at := __peek64(at) + Route4.next
+    }
+    r.next := __peek64(at)
+    __poke64(at, r)
+    at := t + Table4.shown
+    loop __peek64(at) != 0 {
+        if r4_shown_before(r, __peek64(at)) or (first and r4_shown_before(__peek64(at), r) == 0) { break }
+        at := __peek64(at) + Route4.later
+    }
+    r.later := __peek64(at)
+    __poke64(at, r)
+    r4_many += 1
+    if t == r4_local { r4_simple() }
+    way_forget()
+    return r
+}
+
+# Take it out of its table, and forget it. The caller has told whoever wants to know.
+proc r4_drop(t, r) {
+    r := Route4(r)
+    alloc at := t + Table4.first
+    loop __peek64(at) != r { at := __peek64(at) + Route4.next }
+    __poke64(at, r.next)
+    at := t + Table4.shown
+    loop __peek64(at) != r { at := __peek64(at) + Route4.later }
+    __poke64(at, r.later)
+    r4_many -= 1
+    if t == r4_local { r4_simple() }
+    way_forget()
+    return kfree(r)
+}
+
+proc r4_new(kind, net, bits, card, scope, made) {
+    alloc r := Route4(kcalloc(__sizeof(Route4)))
+    if r != 0 {
+        r.kind := kind
+        r.net := net
+        r.bits := bits
+        r.mask := mask_of(bits)
+        r.card := card
+        r.scope := scope
+        r.made := made
+    }
+    return r
+}
+
+proc r4_set_from(r, ip) {
+    r := Route4(r)
+    r.from_ip := ip
+    return addr_set_v4(r.from, ip)
+}
+
+# --- Those that belong to an address ----------------------------------------
+
+# One of them, if it is not there yet.
+proc r4_magic(t, kind, net, bits, a, scope, metric) {
+    a := Addr4(a)
+    alloc r := Table4(t).first
+    loop r != 0 {
+        if r.net == net and r.bits == bits and r.kind == kind and r.metric == metric and r.card == a.card and r.from_ip == a.ip { return 0 }
+        r := r.next
+    }
+    r := Route4(r4_new(kind, net, bits, a.card, scope, MADE_KERNEL))
+    if r == 0 {
+        return 0
+    }
+    r4_set_from(r, a.ip)
+    r.metric := metric
+    r4_join(t, r, 0)
+    return tell_route4(t, r, RTM_ROUTE)
+}
+
+# The first one in the network of an address: it is what Linux says where that comes from.
+proc a4_older(a) {
+    a := Addr4(a)
+    alloc o := a4_list
+    loop (a.flags & A4_SECOND) != 0 and o != 0 {
+        if o.card == a.card and o.bits == a.bits and (o.flags & A4_SECOND) == 0 and ((o.peer ^ a.peer) & a.mask) == 0 { return o }
+        o := o.next
+    }
+    return a
+}
+
+# An address is there, or with `whole` 0 its card is switched on again.
+proc r4_address_on(a, whole) {
+    a := Addr4(a)
+    if whole { r4_magic(r4_local, GOES_HERE, a.ip, 32, a4_older(a), SCOPE_HOST, 0) }
+    if iface_is_up(a.card) == 0 {
+        return 1
+    }
+    if a.everybody != 0 and a.everybody != IP_BROADCAST { r4_magic(r4_local, GOES_ALL, a.everybody, 32, a4_older(a), SCOPE_LINK, 0) }
+    alloc net := a.peer & a.mask
+    if __lsr(net, 24) == 0 or (a.flags & A4_SECOND) != 0 or (net == a.ip and a.bits == 32) {
+        return 1
+    }
+    alloc lo := a.card == IFACE_LO
+    if (a.flags & A4_NO_ROUTE) == 0 {
+        r4_magic(lo ? r4_local : r4_main, lo ? GOES_HERE : GOES_ON, net, a.bits, a, lo ? SCOPE_HOST : SCOPE_LINK, a.metric)
+    }
+    if a.bits < 31 { r4_magic(r4_local, GOES_ALL, net | (a.mask ^ 0xFFFFFFFF), 32, a, SCOPE_LINK, 0) }
+    return 1
+}
+
+# Take away one of them.
+proc r4_unmagic(t, kind, net, bits, a) {
+    a := Addr4(a)
+    alloc r := Table4(t).shown
+    loop r != 0 {
+        if r.net == net and r.bits == bits and r.kind == kind and r.made == MADE_KERNEL and r.card == a.card and r.from_ip == a.ip { return r4_gone(t, r) }
+        r := r.later
+    }
+    return 0
+}
+
+# It is gone from the list, and with it go its routes, but not those that others of the
+# card still need. In everything as on Linux, where there are more reasons to need one than
+# one would think.
+proc r4_address_off(a) {
+    a := Addr4(a)
+    alloc first := Addr4(a4_older(a))
+    alloc lo := a.card == IFACE_LO
+    alloc net := a.peer & a.mask
+    alloc last := net | (a.mask ^ 0xFFFFFFFF)
+    alloc whole := (a.flags & A4_SECOND) == 0 and __lsr(net, 24) != 0 and (net != a.ip or a.bits < 32)
+    if whole and (a.flags & A4_NO_ROUTE) == 0 { r4_unmagic(lo ? r4_local : r4_main, lo ? GOES_HERE : GOES_ON, net, a.bits, first) }
+    alloc need_ip := 0
+    alloc need_all := a.everybody == 0
+    alloc need_last := 0
+    alloc again := 0                        # our address is the first of another network too
+    alloc b := a4_list
+    loop b != 0 {
+        alloc its := b.card == a.card
+        alloc lead := b
+        if its and (b.flags & A4_SECOND) != 0 {
+            lead := Addr4(a4_older(b))
+            its := lead == first or (again and lead != b and lead.ip == first.ip)
+        } elif its {
+            its := b.ip == first.ip
+            if its and b != first { again := 1 }
+        }
+        if its {
+            if b.ip == a.ip { need_ip := 1 }
+            if b.everybody == a.everybody { need_all := 1 }
+            if b.everybody == last { need_last := 1 }
+            alloc low := b.peer & b.mask
+            if lead == b and b.bits < 31 and __lsr(low, 24) != 0 {
+                alloc high := low | (b.mask ^ 0xFFFFFFFF)
+                if a.everybody == high or a.everybody == low { need_all := 1 }
+                if last == high or last == low { need_last := 1 }
+            }
+        }
+        b := b.next
+    }
+    if need_all == 0 { r4_unmagic(r4_local, GOES_ALL, a.everybody, 32, first) }
+    if whole and a.bits < 31 and need_last == 0 { r4_unmagic(r4_local, GOES_ALL, last, 32, first) }
+    if need_ip {
+        return 0
+    }
+    r4_unmagic(r4_local, GOES_HERE, a.ip, 32, first)
+    if r4_here(a.ip) == GOES_HERE and __lsr(a.ip, 24) != 127 {
+        return 0
+    }
+    # Those that say that it is our address for them. As on Linux only in the main table.
+    alloc r := r4_main.shown
+    loop r != 0 {
+        alloc after := r.later
+        if r.from_ip == a.ip { r4_gone(r4_main, r) }
+        r := Route4(after)
+    }
+    return 0
+}
+
+proc r4_gone(t, r) {
+    tell_route4(t, r, RTM_ROUTE + 1)
+    return r4_drop(t, r)
+}
+
+# --- And to a card ----------------------------------------------------------
+
+proc r4_card_on(card) {
+    alloc a := a4_list
+    loop a != 0 {
+        if a.card == card { r4_address_on(a, 0) }
+        a := a.next
+    }
+    return 0
+}
+
+# Nothing goes there any more. Its addresses are still ours, and with `all` 0 the routes
+# that say so stay. Linux says nothing about it: whoever sees that the card is off knows.
+proc r4_card_lost(card, all) {
+    alloc t := r4_tables
+    loop t != 0 {
+        alloc r := t.first
+        loop r != 0 {
+            alloc after := r.next
+            if r.card == card and (all or r.kind != GOES_HERE) { r4_drop(t, r) }
+            r := Route4(after)
+        }
+        t := t.next
+    }
+    arp_clear(card)
+    return 0
+}
+
+proc r4_card_off(card) { return r4_card_lost(card, 0) }
+
+# It has lost its last address.
+proc r4_card_empty(card) { return r4_card_lost(card, 1) }
+
+# The number of the table that a route is in.
+proc r4_table_of(r) {
+    alloc t := r4_tables
+    loop t != 0 {
+        alloc o := t.first
+        loop o != 0 and o != r { o := o.next }
+        if o != 0 { return t.number }
+        t := t.next
+    }
+    return 0
+}
+
+# === Finding the Way ========================================================
+
+# The best route in a table: through this card, 0 for any, and with `near` 1 one without a
+# router.
+proc r4_in(t, ip, card, near) {
+    alloc r := Table4(t).first
+    loop r != 0 {
+        if ((ip ^ r.net) & r.mask) == 0 and (card == 0 or r.card == card or r.kind > GOES_ALL) and (near == 0 or r.scope >= SCOPE_LINK) {
+            return r
+        }
+        r := r.next
+    }
+    return 0
+}
+
+# Where a packet for `ip` goes, which is not one of ours, by to_*. Returns 0 or an error.
+# From a socket that only uses one card, whatever is not known is right on its line.
+proc r4_look(ip, card, near) {
+    alloc r := Route4(rules_many == 0 ? r4_in(r4_main, ip, card, near) : rules_look(ip, card, near))
+    to_route := r
+    to_from := 0
+    to_hop := ip
+    if r == 0 {
+        if card == 0 or iface_is(card) == 0 {
+            return NET_ENETUNREACH
+        }
+        to_card := card
+        to_mtu := iface_mtu(card)
+        return 0
+    }
+    if r.kind > GOES_ALL {
+        if r.kind == GOES_NO_HOST { return r == rules_stop ? NET_ENETUNREACH : NET_EHOSTUNREACH }
+        return r.kind == GOES_NOWHERE ? NET_EINVAL : NET_EACCES
+    }
+    to_card := r.card
+    if r.hop != 0 and r.direct == 0 { to_hop := r.hop }
+    if r.from_ip != 0 { to_from := r.from }
+    to_mtu := iface_mtu(to_card)
+    if r.mtu != 0 { to_mtu := min2(to_mtu, r.mtu) }
+    return 0
+}
+
+# Our address for packets to `ip`, as an address in memory. Without a way it is the one of
+# the network card, which may be 0.0.0.0.
+proc r4_source(ip, card) {
+    if r4_look(ip, card, 0) < 0 {
+        return net_ip_addr
+    }
+    if to_from != 0 {
+        return to_from
+    }
+    alloc a := Addr4(to_card == IFACE_LO ? 0 : a4_for(to_card, to_hop))
+    if a == 0 { a := Addr4(a4_any()) }
+    return a == 0 ? net_ip_addr : a.addr
+}
+
+# Any that others could know.
+proc a4_any() {
+    alloc a := a4_list
+    loop a != 0 {
+        if a.scope < SCOPE_LINK { return a }
+        a := a.next
+    }
+    return 0
+}
+
+# The router that the most goes through, over the network card: 0 when there is none.
+proc r4_gateway() {
+    alloc r := r4_main.first
+    loop r != 0 {
+        if r.bits == 0 and r.card == NET_IFACE and r.hop != 0 { return r.hop }
+        r := r.next
+    }
+    return 0
+}
+
+# === What the Settings Say ==================================================
+
+# An address for the network card and a router, 0 for none, in place of what the settings
+# said before.
+proc r4_settings(ip, mask, gateway, made) {
+    alloc a := a4_list
+    alloc was := Addr4(0)
+    loop a != 0 {
+        if a.settings != 0 { was := a }
+        a := a.next
+    }
+    alloc r := r4_main.first
+    loop r != 0 {
+        alloc after := r.next
+        if r.settings != 0 { r4_gone(r4_main, r) }
+        r := Route4(after)
+    }
+    if was != 0 {
+        if was.ip != ip or was.mask != mask { a4_drop(was) } else { ip := 0 }
+    }
+    if ip != 0 {
+        # A program may have set the same one. It is ours now.
+        a := Addr4(a4_mine(ip))
+        if a != 0 { if a.card == NET_IFACE { a4_drop(a) } }
+        a := Addr4(a4_add(NET_IFACE, ip, ip, mask_bits(mask), ip | (mask ^ 0xFFFFFFFF), SCOPE_EVERYWHERE, 0))
+        if a > 0 {
+            a.settings := 1
+            a4_first(a)
+            a4_begin(a)
+        }
+    }
+    if gateway != 0 {
+        r := Route4(r4_new(GOES_ON, 0, 0, NET_IFACE, SCOPE_EVERYWHERE, made))
+        if r != 0 {
+            r.hop := gateway
+            r.settings := 1
+            r4_join(r4_main, r, 1)
+            tell_route4(r4_main, r, RTM_ROUTE)
+        }
+    }
+    return 0
+}
+
+# The one from the settings stands before all others of its card.
+proc a4_first(a) {
+    a := Addr4(a)
+    alloc at := __addr(a4_list)
+    loop __peek64(at) != a { at := __peek64(at) + Addr4.next }
+    __poke64(at, a.next)
+    at := __addr(a4_list)
+    loop __peek64(at) != 0 {
+        if Addr4(__peek64(at)).card >= a.card { break }
+        at := __peek64(at) + Addr4.next
+    }
+    a.next := __peek64(at)
+    return __poke64(at, a)
+}

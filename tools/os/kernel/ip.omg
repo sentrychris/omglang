@@ -47,7 +47,7 @@ alloc NET_EHOSTUNREACH  := -113
 
 # === State ==================================================================
 
-alloc net_ip            := 0               # 0: not configured yet
+alloc net_ip            := 0               # the network card's first, 0: it has none yet
 alloc net_ip_addr       := 0               # the same as an address in memory
 alloc net_mask          := 0
 alloc net_gateway       := 0
@@ -386,12 +386,16 @@ proc parse_addr(cstr, out) {
 
 alloc ARP_MAX           := 32
 alloc ARP_STRIDE        := 64
-alloc ARP_STATE         := 0               # 0 free, 1 asked, 2 known
+alloc ARP_STATE         := 0               # 0 free, 1 asked, or ARP_KNOWN
 alloc ARP_IP            := 8
 alloc ARP_MAC           := 16
 alloc ARP_TIME          := 24              # when to ask again, or to forget it
 alloc ARP_TRIES         := 32
 alloc ARP_HELD          := 40              # frames to send once it is known, and what they cost: held_add
+alloc ARP_CARD          := 56              # at which card
+
+alloc ARP_KNOWN         := 2
+alloc ARP_FAILED        := 3               # nobody has answered, and it is about to go
 
 alloc ARP_KEEP_TICKS    := 30_000          # five minutes
 alloc ARP_RETRY_TICKS   := 100
@@ -411,11 +415,11 @@ alloc arp_announce_at   := 0
 alloc ARP_DEFEND_TICKS  := 1000
 alloc ARP_RIVAL_TICKS   := 60_000          # then it is forgotten
 
-proc arp_find(ip) {
+proc arp_find(ip, card) {
     alloc i := 0
     loop i < ARP_MAX {
         alloc e := arp_table + i * ARP_STRIDE
-        if __peek64(e + ARP_STATE) != 0 and __peek64(e + ARP_IP) == ip {
+        if __peek64(e + ARP_STATE) != 0 and __peek64(e + ARP_IP) == ip and __peek64(e + ARP_CARD) == card {
             return e
         }
         i += 1
@@ -424,13 +428,21 @@ proc arp_find(ip) {
 }
 
 proc arp_drop(e) {
+    if __peek64(e + ARP_STATE) != 0 { tell_neigh4(e, RTM_NEIGH + RTM_DELETE) }
     held_drop(e + ARP_HELD)
     __memset(e, 0, ARP_STRIDE)
     return 0
 }
 
+# Forget it, as Linux does: at first it has failed.
+proc arp_fail(e) {
+    __poke64(e + ARP_STATE, ARP_FAILED)
+    tell_neigh4(e, RTM_NEIGH)
+    return arp_drop(e)
+}
+
 # An empty entry, or else the one that has been known the longest.
-proc arp_new(ip) {
+proc arp_new(ip, card) {
     alloc oldest := arp_table
     alloc i := 0
     loop i < ARP_MAX {
@@ -446,12 +458,21 @@ proc arp_new(ip) {
     }
     arp_drop(oldest)
     __poke64(oldest + ARP_IP, ip)
+    __poke64(oldest + ARP_CARD, card)
     return oldest
 }
 
-# op 1 asks, 2 answers. `mac` is whom the frame goes to; 0 means everybody.
-proc arp_send(op, mac, ip) {
+# Ask at a card who has the address. Whoever answers does that to one of ours that fits.
+proc arp_ask(ip, card) {
+    alloc a := Addr4(a4_for(card, ip))
+    return arp_send(1, 0, ip, card, a == 0 ? 0 : a.ip)
+}
+
+# op 1 asks, 2 answers, as `from`, an address of ours. `mac` is whom the frame goes to; 0
+# means everybody.
+proc arp_send(op, mac, ip, card, from) {
     alloc f := arp_frame
+    alloc ours := iface_mac(card)
     if mac == 0 {
         __memset(f, 0xFF, 6)
         __memset(f + 32, 0, 6)
@@ -459,24 +480,27 @@ proc arp_send(op, mac, ip) {
         __memcpy(f, mac, 6)
         __memcpy(f + 32, mac, 6)
     }
-    __memcpy(f + 6, net_mac, 6)
+    __memcpy(f + 6, ours, 6)
     put_be16(f + 12, ETH_ARP)
     put_be16(f + 14, 1)                     # Ethernet
     put_be16(f + 16, ETH_IP)
     __poke8(f + 18, 6)
     __poke8(f + 19, 4)
     put_be16(f + 20, op)
-    __memcpy(f + 22, net_mac, 6)
-    put_be32(f + 28, net_ip)
+    __memcpy(f + 22, ours, 6)
+    put_be32(f + 28, from)
     put_be32(f + 38, ip)
-    return net_send_frame(f, 42)
+    return iface_send(card, f, 42)
 }
 
-proc arp_known(e, mac) {
+# Its Ethernet address, good until then.
+proc arp_known(e, mac, until) {
+    alloc new := __peek64(e + ARP_STATE) != ARP_KNOWN or __memcmp(e + ARP_MAC, mac, 6) != 0 or (until == ND_FOREVER) != (__peek64(e + ARP_TIME) == ND_FOREVER)
     __memcpy(e + ARP_MAC, mac, 6)
-    __poke64(e + ARP_STATE, 2)
-    __poke64(e + ARP_TIME, pit_ticks + ARP_KEEP_TICKS)
-    return held_send(e + ARP_HELD, mac)
+    __poke64(e + ARP_STATE, ARP_KNOWN)
+    __poke64(e + ARP_TIME, until)
+    if new { tell_neigh4(e, RTM_NEIGH) }
+    return held_send(e + ARP_HELD, mac, __peek64(e + ARP_CARD))
 }
 
 proc arp_rival_seen(mac) {
@@ -489,6 +513,7 @@ proc arp_input(p, len) {
     if len < 28 or get_be16(p) != 1 or get_be16(p + 2) != ETH_IP or get_be16(p + 4) != 0x0604 {
         return 0
     }
+    alloc card := net_in_card
     alloc op := get_be16(p + 6)
     alloc sender := p + 8
     alloc ip := get_be32(p + 14)
@@ -496,35 +521,39 @@ proc arp_input(p, len) {
     if (__peek8(sender) & 1) != 0 {
         return 0                            # nobody's address is a group's
     }
-    if __memcmp(sender, net_mac, 6) == 0 {
+    if __memcmp(sender, iface_mac(card), 6) == 0 {
         return 0                            # our own, come back
     }
     # Somebody has the address that we would like, or would like it too.
-    if arp_probe_ip != 0 and (ip == arp_probe_ip or (ip == 0 and op == 1 and target == arp_probe_ip)) {
+    if arp_probe_ip != 0 and card == NET_IFACE and (ip == arp_probe_ip or (ip == 0 and op == 1 and target == arp_probe_ip)) {
         return arp_rival_seen(sender)
     }
-    if net_ip != 0 and ip == net_ip {
+    if net_ip != 0 and ip == net_ip and card == NET_IFACE {
         # Somebody claims to be us. Set the others right, but do not get into
         # an endless exchange of claims.
         if pit_ticks >= arp_defended_at + ARP_DEFEND_TICKS {
             arp_defended_at := pit_ticks
-            arp_send(1, 0, net_ip)
+            arp_send(1, 0, net_ip, card, net_ip)
         }
         return arp_rival_seen(sender)
+    }
+    if ip != 0 and net_is_ours(ip) != 0 {
+        return 0
     }
     # Only believe what we asked for, or what whoever wants to talk to us says.
     alloc e := 0
     if ip != 0 {
-        e := arp_find(ip)
-        if e == 0 and op == 1 and target == net_ip and net_ip != 0 and net_is_local(ip) != 0 {
-            e := arp_new(ip)
+        e := arp_find(ip, card)
+        if e == 0 and op == 1 and net_is_local(ip) != 0 and net_is_ours(target) != 0 and __lsr(target, 24) != 127 {
+            e := arp_new(ip, card)
         }
-        if e != 0 {
-            arp_known(e, sender)
+        if e != 0 and __peek64(e + ARP_TIME) != ND_FOREVER {
+            arp_known(e, sender, pit_ticks + ARP_KEEP_TICKS)
         }
     }
-    if op == 1 and net_ip != 0 and target == net_ip {
-        arp_send(2, sender, ip)
+    # As on Linux, for each of our addresses, at whichever card it is.
+    if op == 1 and net_is_ours(target) != 0 and __lsr(target, 24) != 127 {
+        arp_send(2, sender, ip, card, target)
     }
     return 0
 }
@@ -535,7 +564,7 @@ proc arp_tick() {
         # Whoever knows another machine by this address learns ours.
         arp_announce -= 1
         arp_announce_at := pit_ticks + 200
-        arp_send(1, 0, net_ip)
+        arp_send(1, 0, net_ip, NET_IFACE, net_ip)
     }
     if arp_rival != 0 and pit_ticks >= arp_rival_at + ARP_RIVAL_TICKS {
         arp_rival := 0
@@ -556,12 +585,14 @@ proc arp_tick() {
                         held := __peek64(held + HE_NEXT)
                     }
                     net_event()
+                    arp_fail(e)
+                } else {
+                    arp_drop(e)
                 }
-                arp_drop(e)
             } else {
                 __poke64(e + ARP_TRIES, tries)
                 __poke64(e + ARP_TIME, pit_ticks + ARP_RETRY_TICKS)
-                arp_send(1, 0, __peek64(e + ARP_IP))
+                arp_ask(__peek64(e + ARP_IP), __peek64(e + ARP_CARD))
             }
         }
         i += 1
@@ -569,10 +600,12 @@ proc arp_tick() {
     return 0
 }
 
-proc arp_clear() {
+# Nothing is known any more about who is at a card.
+proc arp_clear(card) {
     alloc i := 0
     loop i < ARP_MAX {
-        arp_drop(arp_table + i * ARP_STRIDE)
+        alloc e := arp_table + i * ARP_STRIDE
+        if __peek64(e + ARP_CARD) == card { arp_drop(e) }
         i += 1
     }
     return 0
@@ -607,13 +640,21 @@ alloc net_sums          := 1               # 0: and it came from the kernel, so 
 # At which card the packet that is looked at has come in. What this machine sends to a
 # group, or to everybody, comes back to it as if the network card had brought it.
 alloc net_in_card       := NET_IFACE
+alloc net_in_home       := 0               # for one from here to an address of ours: whose it is
 
-proc lo_send(pkt, len, card) {
-    return lo_put(pkt, len, card, 0)
+# At which card it is for a socket. As on Linux that is the one that has the address, even if
+# the packet has never left this machine.
+proc in_card() {
+    return net_in_home != 0 ? net_in_home : net_in_card
 }
 
-# With `made` a program has made the frame, whose header is before the packet.
-proc lo_put(pkt, len, card, made) {
+proc lo_send(pkt, len, card) {
+    return lo_put(pkt, len, card, 0, 0)
+}
+
+# `home`: the card that has the address it is for, 0: that is not the question. With `made` a
+# program has made the frame, whose header is before the packet.
+proc lo_put(pkt, len, card, home, made) {
     if lo_ring == 0 {
         lo_ring := kmalloc(LO_SIZE)
         if lo_ring == 0 {
@@ -633,7 +674,7 @@ proc lo_put(pkt, len, card, made) {
         __poke64(lo_ring + at, 0)
         at := 0
     }
-    __poke64(lo_ring + at, len | (card << 32) | ((net_by_hand or made) << 40) | (made << 48))
+    __poke64(lo_ring + at, len | (card << 32) | ((net_by_hand or made) << 40) | (made << 48) | (home << 56))
     alloc h := lo_ring + at + LO_HEAD
     mem_copy(h, pkt, len)
     if made { __memcpy(h - ETH_HDR, pkt - ETH_HDR, ETH_HDR) } else { lo_header(h) }
@@ -717,6 +758,7 @@ proc lo_poll() {
         alloc len := __peek32(b)
         net_in_card := __peek8(b + 4)
         net_sums := __peek8(b + 5)
+        net_in_home := __peek8(b + 7)
         alloc h := b + LO_HEAD
         if __peek64(b) == 0 {
             lo_out += LO_SIZE - (lo_out & (LO_SIZE - 1))
@@ -740,6 +782,7 @@ proc lo_poll() {
     lo_now := 0
     net_sums := 1
     net_in_card := NET_IFACE
+    net_in_home := 0
     return 0
 }
 
@@ -763,18 +806,46 @@ proc lo_settle() {
 
 # === IPv4: Sending ==========================================================
 
+#
+# Mostly there is only one address besides 127.0.0.1, and one card. As long as that is so,
+# r4_special is 0, and nobody has to look in the lists of routes.omg.
+
+# Whether it is on one of the lines that we are at.
 proc net_is_local(ip) {
+    if r4_special { return a4_near(ip) != 0 }
     return net_ip != 0 and (ip & net_mask) == (net_ip & net_mask)
 }
 
 proc net_is_ours(ip) {
-    return __lsr(ip, 24) == 127 or (net_ip != 0 and ip == net_ip)
+    if __lsr(ip, 24) == 127 or (net_ip != 0 and ip == net_ip) {
+        return 1
+    }
+    return r4_special ? r4_here(ip) == GOES_HERE : 0
+}
+
+# Which card has this address of ours, for a packet that may only use the card `only`, 0:
+# any. 0: the packet has to leave, also if another card has the address. Nothing leaves lo.
+proc ip4_home(ip, only) {
+    if only == IFACE_LO { return IFACE_LO }
+    if __lsr(ip, 24) == 127 { return only == 0 ? IFACE_LO : 0 }
+    if r4_special == 0 {
+        return net_ip != 0 and ip == net_ip and only <= NET_IFACE ? NET_IFACE : 0
+    }
+    if r4_here(ip) != GOES_HERE { return 0 }
+    if only != 0 { return a4_is_at(ip, only) ? only : 0 }
+    alloc a := Addr4(a4_mine(ip))
+    return a == 0 ? IFACE_LO : a.card
+}
+
+proc addr_home(a, only) {
+    return addr_is_v4(a) ? ip4_home(addr_v4(a), only) : ip6_home(a, only)
 }
 
 proc net_is_broadcast(ip) {
     if ip == IP_BROADCAST {
         return 1
     }
+    if r4_special { return r4_here(ip) == GOES_ALL }
     return net_ip != 0 and net_mask != 0 and ip == (net_ip | (net_mask ^ 0xFFFFFFFF))
 }
 
@@ -791,10 +862,15 @@ proc net_source_for(dst) {
     if addr_is_v4(dst) == 0 {
         return ip6_source_for(dst)
     }
-    if __lsr(addr_v4(dst), 24) == 127 {
-        return dst
+    alloc ip := addr_v4(dst)
+    if __lsr(ip, 24) == 127 {
+        return addr_self
     }
-    return net_ip_addr
+    if net_is_ours(ip) {
+        alloc r := Route4(r4_in(r4_local, ip, 0, 0))
+        return r == 0 or r.from_ip == 0 ? dst : r.from
+    }
+    return r4_source(ip, 0)
 }
 
 # Whether a packet can go from `src`, an address of ours, to `dst`: 0 or an error.
@@ -826,12 +902,45 @@ proc ip_send(proto, src, dst, len) {
 # The same for a socket, which can have its own idea of two fields in the header, and of
 # the way that a packet takes.
 proc sk_send(sk, proto, src, dst, len) {
-    net_only := __peek64(sk + SK_CARD)
-    net_near := (__peek64(sk + SK_OPTIONS) & SKO_NEAR) != 0
+    sk_ask(sk, __peek64(sk + SK_CARD))
     alloc r := ip_send_with(__peek64(sk + SK_CUT), __peek64(sk + SK_HOPS), __peek64(sk + SK_TOS), proto, src, dst, len)
+    sk_ask_end()
+    return r
+}
+
+# The way that packets take is now that for this socket, and through this card, 0: any.
+proc sk_ask(sk, card) {
+    net_only := card
+    net_near := (__peek64(sk + SK_OPTIONS) & SKO_NEAR) != 0
+    if rules_many != 0 or rules6_many != 0 {
+        ask_mark := __peek64(sk + SK_SAID + SD_MARK)
+        ask_user := owner_uid(__peek64(sk + SK_USER))
+    }
+    return 0
+}
+
+proc sk_ask_end() {
     net_only := 0
     net_near := 0
-    return r
+    ask_mark := 0
+    ask_user := 0
+    return 0
+}
+
+# How many bytes behind its header a packet from this socket to `addr` can have: on the
+# whole way as far as we know, and on our own line.
+proc sk_room(sk, addr) {
+    sk_ask(sk, __peek64(sk + SK_CARD))
+    alloc room := ip_room(addr)
+    sk_ask_end()
+    return room
+}
+
+proc sk_line_room(sk, addr) {
+    sk_ask(sk, __peek64(sk + SK_CARD))
+    alloc room := ip_line_room(addr)
+    sk_ask_end()
+    return room
 }
 
 # A datagram, with what dg_begin has found out.
@@ -844,20 +953,11 @@ proc dg_send(proto, addr, len) {
 
 # From now on, packets take the way that dg_begin has found; and with 0 the usual one.
 proc dg_way(on) {
+    if on { sk_ask(dg_sk, dg_only) } else { sk_ask_end() }
     net_via := on ? dg_via : NET_IFACE
     net_us := on ? dg_us : 0
-    net_only := on ? dg_only : 0
     net_near := on ? dg_near : 0
     return 0
-}
-
-# Whether a packet does not leave this machine: it is for us, unless the socket only uses
-# the network card, or the socket only uses the inside.
-proc ip_stays(ours, inside) {
-    if net_only == IFACE_LO {
-        return 1
-    }
-    return ours != 0 and (net_only == 0 or inside == 0)
 }
 
 proc ip_send_with(cut, hops, tos, proto, src, dst, len) {
@@ -915,9 +1015,18 @@ proc ip4_sent(proto, len, r) {
 # One packet, whose data is at `at`. Before that is room for the headers. `split` is what
 # the header says about pieces.
 proc ip4_put(at, proto, src, dst, len, id, split) {
-    alloc ours := ip_stays(net_is_ours(dst), __lsr(dst, 24) == 127)
-    if len > IP_MOST - IP_HDR or (len > IP_MTU - IP_HDR and ours == 0) {
+    alloc ours := ip4_home(dst, net_only)
+    if len > IP_MOST - IP_HDR {
         return NET_EMSGSIZE
+    }
+    if ours == 0 {
+        alloc r := ip4_way(src, dst)
+        if r < 0 {
+            return r
+        }
+        if len > to_mtu - IP_HDR {
+            return NET_EMSGSIZE
+        }
     }
     alloc size := IP_HDR
     if proto == IP_IGMP and net_by_hand == 0 {
@@ -939,22 +1048,55 @@ proc ip4_put(at, proto, src, dst, len, id, split) {
     return ip4_out(h, size + len, src, dst, ours)
 }
 
+# Which way a packet from `src` takes that does not stay in this machine: to_card, to_hop
+# and to_mtu. Returns 0 or an error.
+proc ip4_way(src, dst) {
+    alloc group := __lsr(dst, 28) == 14
+    if group == 0 and net_is_broadcast(dst) == 0 {
+        if rules_many != 0 { ask_from := addr_set_v4(rules_from, src) }
+        alloc r := r4_look(dst, net_only, net_near)
+        ask_from := 0
+        if r == 0 and to_card == NET_IFACE and net_present == 0 {
+            return NET_ENETUNREACH
+        }
+        return r
+    }
+    # To a group, or to everybody. The way there is only looked for when nobody has said it,
+    # and when nothing leads there it is the network card.
+    alloc card := net_only
+    if card == 0 and group { card := net_via }
+    if card == 0 {
+        card := NET_IFACE
+        if r4_look(dst, 0, 0) == 0 { card := to_card }
+        alloc a := Addr4(group ? 0 : a4_is_everybody(dst))
+        if a != 0 { card := a.card }
+    }
+    if iface_is_up(card) == 0 {
+        return NET_ENETUNREACH
+    }
+    to_card := card
+    to_hop := dst
+    to_mtu := iface_mtu(card)
+    return 0
+}
+
 # The packet of `len` bytes at h goes to `dst`. Before it is room for the header of
-# Ethernet. `ours`: it stays in this machine.
+# Ethernet. `ours`: it stays in this machine, whose card this is; else, with 0, ip4_way has
+# found where it goes.
 proc ip4_out(h, len, src, dst, ours) {
     alloc frame := h - ETH_HDR
     if ours != 0 {
-        return lo_send(h, len, IFACE_LO)
+        return lo_put(h, len, IFACE_LO, ours, 0)
     }
     alloc group := __lsr(dst, 28) == 14
     if group { tally_many(AT_IP4 + IpCount.out_mcast, len) }
     if group and net_via == IFACE_LO {
         return lo_send(h, len, IFACE_LO)
     }
-    if net_present == 0 {
-        return NET_ENETUNREACH
-    }
-    __memcpy(frame + 6, net_mac, 6)
+    alloc card := to_card
+    alloc has_mac := iface_mac_len(card) != 0
+    __memset(frame, 0, 12)
+    if has_mac { __memcpy(frame + 6, iface_mac(card), 6) }
     put_be16(frame + 12, ETH_IP)
     alloc total := ETH_HDR + len
     if group or net_is_broadcast(dst) != 0 {
@@ -962,46 +1104,31 @@ proc ip4_out(h, len, src, dst, ours) {
         alloc back := net_us != 0 and src != 0
         if group {
             mg_mac_of(frame, addr_set_v4(mg_scratch, dst))
-            if back { back := mg_is_ours4(NET_IFACE, dst) }
+            if back { back := mg_is_ours4(card, dst) }
         } else {
             tally_many(AT_IP4 + IpCount.out_bcast, len)
         }
-        if back { lo_send(h, len, NET_IFACE) }
+        if back { lo_send(h, len, card) }
         if __peek8(h + 8) == 0 {
             return 1                        # not even over the cable
         }
-        if net_send_frame(frame, total) == 0 {
-            return NET_ENOBUFS
-        }
-        return 1
+        return iface_send(card, frame, total) == 0 ? NET_ENOBUFS : 1
+    }
+    if has_mac == 0 {
+        return iface_send(card, frame, total) == 0 ? NET_ENOBUFS : 1
     }
 
-    # The next machine on the way: the one it is for, or the gateway.
-    alloc hop := dst
-    if net_ip == 0 {
-        return NET_ENETUNREACH
-    }
-    if net_is_local(dst) == 0 {
-        hop := net_gateway
-        if hop == 0 and net_only != 0 {
-            hop := dst                      # the program has said that it is at this card
-        } elif hop == 0 or net_near != 0 {
-            return NET_ENETUNREACH
-        }
-    }
-    alloc e := arp_find(hop)
+    # The next machine on the way: the one it is for, or a router.
+    alloc e := arp_find(to_hop, card)
     if e != 0 and __peek64(e + ARP_STATE) == 2 {
         __memcpy(frame, e + ARP_MAC, 6)
-        if net_send_frame(frame, total) == 0 {
-            return NET_ENOBUFS
-        }
-        return 1
+        return iface_send(card, frame, total) == 0 ? NET_ENOBUFS : 1
     }
     if e == 0 {
-        e := arp_new(hop)
+        e := arp_new(to_hop, card)
         __poke64(e + ARP_STATE, 1)
         __poke64(e + ARP_TIME, pit_ticks + ARP_RETRY_TICKS)
-        arp_send(1, 0, hop)
+        arp_ask(to_hop, card)
     }
     return held_add(e + ARP_HELD, frame, total)
 }
@@ -1047,11 +1174,11 @@ proc held_drop(at) {
     return 0
 }
 
-proc held_send(at, mac) {
+proc held_send(at, mac, card) {
     loop __peek64(at) != 0 {
         alloc one := __peek64(at)
         __memcpy(one + HE_FRAME, mac, 6)
-        net_send_frame(one + HE_FRAME, __peek64(one + HE_LEN))
+        iface_send(card, one + HE_FRAME, __peek64(one + HE_LEN))
         held_free_first(at)
     }
     return 0
@@ -1090,14 +1217,15 @@ proc ip_input(h, len) {
     }
     alloc src := get_be32(h + 12)
     alloc dst := get_be32(h + 16)
-    # Before there is an address, an offer of one may already be sent to it.
+    # Before there is an address, an offer of one may already be sent to it. And what a socket
+    # says that belongs to lo is for whoever hears it here, whatever the address.
     alloc ours := net_is_ours(dst)
     alloc bcast := net_is_broadcast(dst)
     if __lsr(dst, 28) == 14 {
         if mg_is_ours4(net_in_card, dst) == 0 {
             return 0
         }
-    } elif ours == 0 and bcast == 0 and net_ip != 0 {
+    } elif ours == 0 and bcast == 0 and (net_ip != 0 or net_in_card != NET_IFACE) and net_in_home != IFACE_LO {
         return tally(AT_IP4 + IpCount.in_addr_errors)
     }
     # Nobody can be answered at no address, a group's or everybody's. Some switches have
@@ -1158,20 +1286,23 @@ proc ip_input(h, len) {
     return icmp_complain(h, ICMP_UNREACHABLE, 2)
 }
 
-# One frame from the card (net_input).
+# The packet at h came in from outside. One from this machine itself never does that, and
+# 127.x.x.x never leaves or enters one.
+proc ip4_frame(h, len) {
+    if len >= IP_HDR {
+        if net_is_ours(get_be32(h + 12)) != 0 or __peek8(h + 16) == 127 {
+            ip_rx_bad += 1
+            return tally_came(AT_IP4, len)
+        }
+    }
+    return ip_input(h, len)
+}
+
+# One frame from a card (net_input).
 proc eth_input(frame, len) {
     alloc type := get_be16(frame + 12)
     if type == ETH_IP {
-        # A packet from this machine itself never comes over the wire, and
-        # 127.x.x.x never leaves or enters one.
-        if len >= ETH_HDR + IP_HDR {
-            alloc src := get_be32(frame + ETH_HDR + 12)
-            if net_is_ours(src) != 0 or __peek8(frame + ETH_HDR + 16) == 127 {
-                ip_rx_bad += 1
-                return tally_came(AT_IP4, len - ETH_HDR)
-            }
-        }
-        return ip_input(frame + ETH_HDR, len - ETH_HDR)
+        return ip4_frame(frame + ETH_HDR, len - ETH_HDR)
     }
     if type == ETH_ARP {
         return arp_input(frame + ETH_HDR, len - ETH_HDR)
@@ -1202,16 +1333,42 @@ alloc WAY_ADDR          := 0
 alloc WAY_ROOM          := 16              # bytes behind the IP header
 alloc WAY_UNTIL         := 24              # then we try again
 alloc way_table         := 0
+alloc ways_turn         := 1               # another number whenever a way may be a new one
+
+# Runs a few times a second. What some router said long ago does not count any more.
+proc way_tick() {
+    alloc i := 0
+    loop i < WAY_MAX {
+        alloc e := way_table + i * WAY_SIZE
+        if __peek64(e + WAY_UNTIL) != 0 and net_life() >= __peek64(e + WAY_UNTIL) {
+            __poke64(e + WAY_UNTIL, 0)
+            ways_turn += 1
+        }
+        i += 1
+    }
+    return 0
+}
 
 # How many bytes behind its header a packet to `dst` can have on our own line.
 proc ip_line_room(dst) {
-    if addr_is_ours(dst) != 0 {
+    if addr_home(dst, net_only) != 0 {
         return addr_is_v4(dst) ? IP_MOST - IP_HDR : LO_ROOM
     }
     if addr_is_v4(dst) == 0 {
-        return ip6_mtu - IP6_HDR
+        return (ip6_way(dst) < 0 ? ip6_mtu : to6_mtu) - IP6_HDR
     }
-    return IP_MTU - IP_HDR
+    return (ip4_way(0, addr_v4(dst)) < 0 ? IP_MTU : to_mtu) - IP_HDR
+}
+
+# Everything that routers have said about longer packets is forgotten: the ways are others.
+proc way_forget() {
+    ways_turn += 1
+    alloc i := 0
+    loop way_table != 0 and i < WAY_MAX {
+        __poke64(way_table + i * WAY_SIZE + WAY_UNTIL, 0)
+        i += 1
+    }
+    return 0
 }
 
 # And on the whole way, as far as we know.
@@ -1248,7 +1405,7 @@ proc ip_too_big(proto, src, dst, p, room) {
     }
     alloc sk := 0
     if proto == IP_TCP {
-        sk := tcp_find(src, get_be16(p), dst, get_be16(p + 2))
+        sk := tcp_find(src, get_be16(p), dst, get_be16(p + 2), in_card())
         if sk != 0 {
             if tcp_is_out(sk, get_be32(p + 4)) == 0 {
                 sk := 0
@@ -1280,6 +1437,7 @@ proc ip_too_big(proto, src, dst, p, room) {
     addr_copy(oldest + WAY_ADDR, dst)
     __poke64(oldest + WAY_ROOM, room)
     __poke64(oldest + WAY_UNTIL, net_life() + 600 * pit_hz)
+    ways_turn += 1
     if proto == IP_TCP {
         tcp_too_big(sk, room)
     }
@@ -1305,7 +1463,7 @@ alloc SD_FIXED          := 96              # as TK_FIXED
 alloc SD_SIZE           := 104
 
 alloc SK_SAID_END       := 2144            # TCP: from here on it is about the connection again
-alloc SK_SIZE           := 2288
+alloc SK_SIZE           := 2304
 
 alloc SK_KIND           := 0
 alloc SK_LPORT          := 8
@@ -1439,7 +1597,7 @@ alloc ONCE_SIZE         := 56
 alloc DG_PORT           := 16              # who sent it
 alloc DG_ADDR           := 24
 alloc DG_TO             := 40              # to which of our addresses
-alloc DG_IFACE          := 56              # at which card it came: IFACE_LO or NET_IFACE
+alloc DG_IFACE          := 56              # at which card it came, see in_card
 alloc DG_HOPS           := 64              # how many routers it could still have passed
 alloc DG_TOS            := 72
 alloc DG_WHY            := 80              # only in SK_WHY: a struct sock_extended_err,
@@ -1641,9 +1799,23 @@ proc udp_name(sk) {
     return 0
 }
 
+# Whether this address of ours can be that of something behind this card, 0: any. One of
+# another card can, unless it only means something on the line there.
+proc addr_can_be(a, card) {
+    if addr_is_v4(a) == 0 and (ip6_is_link_local(a) or addr_same(a, ip6_self)) {
+        return ip6_home(a, card) != 0
+    }
+    return addr_is_ours(a)
+}
+
 # Whether it may take this address: one of ours, or any if the program has said so.
 proc sk_may_take(sk, addr) {
-    if addr_is_none(addr) or addr_is_ours(addr) or addr_is_many(addr) {
+    return sk_may_be(sk, addr, __peek64(sk + SK_CARD))
+}
+
+# The same if it belonged to this card.
+proc sk_may_be(sk, addr, card) {
+    if addr_is_none(addr) or addr_is_many(addr) or addr_can_be(addr, card) {
         return 1
     }
     if (__peek64(sk + SK_OPTIONS) & (SKO_FREE | SKO_CLEAR)) != 0 {
@@ -1662,7 +1834,7 @@ proc sk_apart(a, b) {
 # Whether the packet that is looked at has come in at a card that it listens to.
 proc sk_at_card(sk) {
     alloc card := __peek64(sk + SK_CARD)
-    return card == 0 or card == net_in_card
+    return card == 0 or card == in_card()
 }
 
 # Open a socket on `port`, or on a free one when that is 0. Returns the socket,
@@ -1760,6 +1932,7 @@ proc sk_spread(a, b) {
 proc udp_leave(sk) {
     net_acquire()
     sk_forget_way(sk)
+    __poke64(sk + SK_CARD, 0)               # as on Linux, even if the program had said it
     return net_release()
 }
 
@@ -1767,6 +1940,7 @@ proc udp_leave(sk) {
 # our own addresses it uses, too.
 proc udp_connect(sk, addr, port) {
     net_acquire()
+    sk_ask(sk, __peek64(sk + SK_CARD))
     alloc src := sk + SK_LADDR
     alloc r := 0
     alloc keep := addr_is_many(src)         # bound to a group it gets that and nothing else
@@ -1783,6 +1957,7 @@ proc udp_connect(sk, addr, port) {
         addr_copy(sk + SK_RADDR, addr)
         __poke64(sk + SK_RPORT, port)
     }
+    sk_ask_end()
     net_release()
     return r
 }
@@ -1867,7 +2042,10 @@ proc dg_everybody(sk, addr) {
     if udp_may(sk, addr) {
         return 0
     }
-    return net_ip == 0 and __peek64(sk + SK_CARD) == 0 ? NET_ENETUNREACH : NET_EACCES
+    if __peek64(sk + SK_CARD) != 0 or a4_is_everybody(addr_v4(addr)) != 0 or net_ip != 0 {
+        return NET_EACCES
+    }
+    return r4_look(addr_v4(addr), 0, 0) < 0 ? NET_ENETUNREACH : NET_EACCES
 }
 
 # What a datagram is sent with: from which address, and two fields of its header.
@@ -1880,9 +2058,10 @@ alloc dg_us             := 0               # and whether it comes back to us
 alloc dg_only           := 0               # through this card and no other, 0: any
 alloc dg_near           := 0               # 1: not through a router
 alloc dg_from           := 0               # an address
+alloc dg_sk             := 0               # which socket sends it
 
 # The last four, for ip4_put and ip6_put.
-alloc net_via           := NET_IFACE
+alloc net_via           := NET_IFACE       # 0: as the routes say
 alloc net_us            := 0
 alloc net_only          := 0
 alloc net_near          := 0
@@ -1907,37 +2086,61 @@ proc sk_source_for(sk, addr, card) {
         if card == __peek64(sk + SK_GROUP_CARD) and __peek64(sk + SK_GROUP_FROM) != 0 {
             return addr_set_v4(dg_from, __peek64(sk + SK_GROUP_FROM))
         }
-        if card == IFACE_LO and net_ip == 0 {
+        if card == IFACE_LO and a4_any() == 0 {
             return addr_self                # else, as on Linux, the one that others know
         }
     }
-    if __peek64(sk + SK_CARD) == NET_IFACE and addr_is_v4(addr) and addr_is_inside(addr) {
-        return net_ip_addr
+    if card == 0 { card := __peek64(sk + SK_CARD) }
+    if addr_is_v4(addr) == 0 {
+        if card == 0 and addr_is_group(addr) { card := ip6_first_card() }
+        return card == 0 or ip6_home(addr, card) != 0 ? ip6_source_for(addr) : ip6_source_on(addr, card)
     }
-    return net_source_for(addr)
+    if card == 0 or (card == IFACE_LO and addr_is_inside(addr)) {
+        return net_source_for(addr)
+    }
+    return r4_source(addr_v4(addr), card)
 }
 
-# Whether nothing leads to `addr` when it has to be through this card, or without a router:
-# 0 or the error.
+# Whether something leads to `addr`, through this card if it is not 0, and with `near`
+# without a router: 0 or the error.
 proc sk_no_way(sk, addr, card, near) {
-    if card > NET_IFACE {
-        return 0 - ENODEV
+    alloc four := addr_is_v4(addr)
+    if card != 0 and iface_is(card) == 0 {
+        return four ? 0 - ENODEV : NET_ENETUNREACH
+    }
+    if four == 0 and card > IFACE_LO and addr_is_inside(addr) {
+        return NET_ENETUNREACH
+    }
+    if addr_home(addr, card) != 0 or addr_is_many(addr) {
+        return 0
     }
     if addr_is_v4(addr) == 0 {
-        return card == NET_IFACE and addr_is_inside(addr) ? NET_ENETUNREACH : 0
+        return rt6_look(addr, card)
     }
-    if near == 0 and (__peek64(sk + SK_OPTIONS) & SKO_NEAR) == 0 {
-        return 0
-    }
-    if addr_is_ours(addr) or addr_is_many(addr) or net_is_local(addr_v4(addr)) {
-        return 0
-    }
-    return NET_ENETUNREACH
+    if (__peek64(sk + SK_OPTIONS) & SKO_NEAR) != 0 { near := 1 }
+    return r4_look(addr_v4(addr), card, near)
 }
 
 # Under the lock: before a datagram of `size` bytes behind the IP header is put together.
 # Sets those four. Returns 0 or an error.
 proc dg_begin(sk, once, addr, port, size) {
+    dg_sk := sk
+    dg_only := __peek64(sk + SK_CARD)
+    if dg_only == 0 and addr_is_group(addr) == 0 {
+        dg_only := __peek64(sk + (addr_is_v4(addr) ? SK_CARD_ONE : SK_CARD_ONE6))
+    }
+    if once != 0 { if __peek64(once + ONCE_CARD) != 0 { dg_only := __peek64(once + ONCE_CARD) } }
+    # What the kernel asks by itself concerns the network card, whose routers it knows.
+    if dg_only == 0 and __peek64(sk + SK_IN_FILE) == 0 and addr_is_v4(addr) == 0 {
+        if ip6_is_link_local(addr) { dg_only := NET_IFACE }
+    }
+    sk_ask(sk, dg_only)
+    alloc r := dg_prepare(sk, once, addr, port, size)
+    sk_ask_end()
+    return r
+}
+
+proc dg_prepare(sk, once, addr, port, size) {
     alloc header := IP_HDR
     alloc most := IP_MOST - IP_HDR
     alloc whole := 0
@@ -1980,12 +2183,8 @@ proc dg_begin(sk, once, addr, port, size) {
     dg_tos := __peek64(sk + SK_TOS)
     dg_via := sk_group_card(sk, addr)
     dg_us := 1
-    dg_only := __peek64(sk + SK_CARD)
     dg_near := (__peek64(sk + SK_OPTIONS) & SKO_NEAR) != 0
     alloc group := addr_is_group(addr)
-    if dg_only == 0 and group == 0 {
-        dg_only := __peek64(sk + (addr_is_v4(addr) ? SK_CARD_ONE : SK_CARD_ONE6))
-    }
     if group {
         alloc four := addr_is_v4(addr)
         dg_hops := __peek64(sk + SK_GROUP_HOPS6)
@@ -1997,10 +2196,7 @@ proc dg_begin(sk, once, addr, port, size) {
         dg_src := once + ONCE_FROM
         if __peek64(once + ONCE_HOPS) != 0 { dg_hops := __peek64(once + ONCE_HOPS) }
         dg_tos := __peek64(once + ONCE_TOS)
-        if __peek64(once + ONCE_CARD) != 0 {
-            dg_via := __peek64(once + ONCE_CARD)
-            dg_only := dg_via
-        }
+        if __peek64(once + ONCE_CARD) != 0 { dg_via := dg_only }
         if __peek64(once + ONCE_NEAR) != 0 { dg_near := 1 }
     }
     err := sk_no_way(sk, addr, dg_only, dg_near)
@@ -2013,7 +2209,7 @@ proc dg_begin(sk, once, addr, port, size) {
         return NET_ENETUNREACH              # as on Linux
     }
     if addr_is_none(dg_src) or addr_is_many(dg_src) {
-        dg_src := sk_source_for(sk, addr, dg_via)
+        dg_src := sk_source_for(sk, addr, dg_only != 0 ? dg_only : dg_via)
         if group and addr_is_none(dg_src) {
             tally(ip_at(addr) + IpCount.out_no_routes)
             return NET_ENETUNREACH
@@ -2178,7 +2374,7 @@ proc dg_put(sk, src, port, dst, p, n) {
     __poke64(d + DG_PORT, port)
     addr_copy(d + DG_ADDR, src)
     addr_copy(d + DG_TO, dst)
-    __poke64(d + DG_IFACE, net_in_card)
+    __poke64(d + DG_IFACE, in_card())
     __poke64(d + DG_HOPS, net_in_hops)
     __poke64(d + DG_TOS, net_in_tos)
     __poke64(d + DG_WHY, 0)
@@ -2280,23 +2476,21 @@ proc ip_init() {
     fail_by := addrs + 80
     dg_from := addrs + 96
     way_table := kcalloc(WAY_MAX * WAY_SIZE)
-    if way_table == 0 or counters_init() == 0 or sk_init() == 0 or tcp_init() == 0 or settings_init() == 0 or fr_init() == 0 or mg_init() == 0 {
+    if way_table == 0 or iface_init() == 0 or r4_init() == 0 or rt6_init() == 0 or counters_init() == 0 or sk_init() == 0 or tcp_init() == 0 or settings_init() == 0 or fr_init() == 0 or mg_init() == 0 {
         return 0
     }
     return ip6_init()
 }
 
-# Take an address, or give it up with 0.
-proc ip_configure(ip, mask, gateway, dns) {
+# Take an address, or give it up with 0. `made` is MADE_*: who has said so.
+proc ip_configure(ip, mask, gateway, dns, made) {
     net_acquire()
-    arp_clear()
+    arp_clear(NET_IFACE)
     fr_clear()
     dns_forget()
-    net_ip := ip
-    addr_set_v4(net_ip_addr, ip)
-    net_mask := mask
     net_gateway := gateway
     net_dns := dns
+    r4_settings(ip, mask, gateway, made)
     arp_announce := 2
     arp_announce_at := pit_ticks
     net_release()

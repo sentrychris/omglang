@@ -1,0 +1,361 @@
+# tools/os/kernel/ifaces.omg
+#
+# The places where packets leave this machine and come in (raw-mode x86-64). Linux calls
+# them interfaces, and here they mostly are called cards. There are three kinds:
+#
+#   lo      the machine itself, number 1
+#   eth0    the network card or adapter that is in use (net.omg), number NET_IFACE
+#   others  a program has made them, and it is what they lead to: tun.omg. They get the
+#           numbers from 3 on, and none is used twice.
+#
+# Which addresses each of them has, and what goes where, is in routes.omg. Everything here
+# is under net_lock.
+
+alloc IFACE_LO         := 1
+alloc NET_IFACE        := 2
+
+# What a card is, in the bits of Linux.
+alloc IFF_UP           := 0x1
+alloc IFF_BROADCAST    := 0x2
+alloc IFF_LOOPBACK     := 0x8
+alloc IFF_POINT        := 0x10            # there is only one at the other end
+alloc IFF_RUNNING      := 0x40
+alloc IFF_NOARP        := 0x80
+alloc IFF_MULTICAST    := 0x1000
+alloc IFF_LOWER_UP     := 0x10000         # the cable is in; only netlink tells
+
+alloc IFACE_NAME       := 16              # bytes, with the NUL at the end
+alloc IFACE_QUEUE      := 1000            # packets that may wait to be sent
+alloc IFACE_MOST       := 1024
+
+# What it is, in the numbers of Linux.
+alloc TYPE_ETHER       := 1
+alloc TYPE_LOOP        := 772
+alloc TYPE_NONE        := 0xFFFE          # packets of IP, with nothing in front
+
+alloc Iface := __layout({
+    next: "Iface",                          # the one with the next higher number
+    number: 8,
+    name: [1, IFACE_NAME],
+    type: 4,
+    flags: 4,                               # IFF_*, but for those that say how it is now
+    mtu: 8,
+    queue: 8,                               # how many packets may wait
+    group: 8,                               # only kept
+    alias: 8,                               # what somebody calls it besides, or 0
+    mac: [1, 8],
+    no6: 8,                                 # 1: no IPv6 here
+    ready6: 8,                              # 1: it has had its address for its own line
+    maced: 8,                               # 1: it has frames of Ethernet, or as lo looks like it
+    tun: "Tun",                             # what tun.omg knows about it, or 0
+    # Of one that a program has made:
+    carrier: 8,                             # whether anything can go through it
+    leaving: 8,                             # 1: it goes with its program, so nothing can
+    lately: 8,                              # 1: until just now something could
+    used: 8,                                # 1: it has been switched on before
+    rx_packets: 8, rx_bytes: 8, rx_dropped: 8, rx_errors: 8,
+    tx_packets: 8, tx_bytes: 8, tx_dropped: 8, tx_errors: 8
+})
+
+alloc iface_list       := Iface(0)
+alloc iface_last       := NET_IFACE       # the highest number that one has had
+alloc iface_many       := 0               # how many programs have made
+
+# lo and eth0. Returns 0 when there is no memory.
+proc iface_init() {
+    alloc lo := iface_new(IFACE_LO, "lo", TYPE_LOOP, IFF_UP | IFF_LOOPBACK, LO_MTU)
+    alloc eth := iface_new(NET_IFACE, "eth0", TYPE_ETHER, IFF_UP | IFF_BROADCAST | IFF_MULTICAST, IP_MTU)
+    return lo != 0 and eth != 0
+}
+
+proc iface_new(number, omg_name, type, flags, mtu) {
+    alloc f := Iface(kcalloc(__sizeof(Iface)))
+    if f == 0 {
+        return 0
+    }
+    f.number := number
+    cstr_copy_omg(f.name, omg_name, IFACE_NAME)
+    f.type := type
+    f.flags := flags
+    f.mtu := mtu
+    f.queue := IFACE_QUEUE
+    f.maced := type != TYPE_NONE
+    iface_join(f)
+    return f
+}
+
+# Into the list, by its number.
+proc iface_join(f) {
+    alloc before := Iface(0)
+    alloc at := iface_list
+    loop at != 0 {
+        if at.number > Iface(f).number { break }
+        before := at
+        at := at.next
+    }
+    __poke64(f + Iface.next, at)
+    if before == 0 { iface_list := Iface(f) } else { before.next := f }
+    return f
+}
+
+# The one with this number, or 0. eth0 is only there when there is a network card.
+proc iface_at(number) {
+    alloc f := iface_list
+    loop f != 0 {
+        if f.number == number {
+            return number != NET_IFACE or net_present != 0 ? f : 0
+        }
+        f := f.next
+    }
+    return 0
+}
+
+proc iface_is(number) {
+    return iface_at(number) != 0
+}
+
+# The number after this one, 0 at the end. It begins with 0.
+proc iface_after(number) {
+    alloc f := iface_list
+    loop f != 0 {
+        if f.number > number and (f.number != NET_IFACE or net_present != 0) {
+            return f.number
+        }
+        f := f.next
+    }
+    return 0
+}
+
+proc iface_name(number, out) {
+    alloc f := Iface(iface_at(number))
+    if f == 0 {
+        __poke8(out, 0)
+        return 0
+    }
+    return cstr_copy(out, f.name, IFACE_NAME)
+}
+
+# The number of the one with that name, or 0. What follows a colon is another address of
+# the same card, for the calls that know such names.
+proc iface_named(name) {
+    alloc f := iface_list
+    loop f != 0 {
+        if cstr_eq(f.name, name) != 0 { return iface_is(f.number) * f.number }
+        f := f.next
+    }
+    return 0
+}
+
+# Whether one can be called that: as Linux sees it.
+proc iface_name_ok(name) {
+    alloc n := cstr_len(name)
+    if n == 0 or n >= IFACE_NAME or cstr_eq_omg(name, ".") or cstr_eq_omg(name, "..") {
+        return 0
+    }
+    alloc i := 0
+    loop i < n {
+        alloc c := __peek8(name + i)
+        if c == 47 or c == 58 or c == 32 or (c >= 9 and c <= 13) { return 0 }
+        i += 1
+    }
+    return 1
+}
+
+# Make a name of one like "tun%d", with the lowest number that is free. Returns 1 or an
+# error.
+proc iface_name_fill(name) {
+    alloc at := 0
+    loop __peek8(name + at) != 0 and __peek8(name + at) != 37 { at += 1 }
+    if __peek8(name + at) == 0 {
+        return 1
+    }
+    if __peek8(name + at + 1) != 100 {
+        return 0 - EINVAL
+    }
+    alloc i := at + 2
+    loop __peek8(name + i) != 0 {
+        if __peek8(name + i) == 37 { return 0 - EINVAL }
+        i += 1
+    }
+    alloc rest := kcalloc(IFACE_NAME)
+    alloc whole := kcalloc(64)
+    alloc n := 0
+    alloc found := 0
+    loop rest != 0 and whole != 0 and found == 0 and n <= IFACE_MOST {
+        if n == 0 { cstr_copy(rest, name + at + 2, IFACE_NAME) }
+        __memcpy(whole, name, at)
+        fmt_dec(whole + at, n)
+        cstr_cat(whole, rest, 64)
+        found := iface_named(whole) == 0
+        n += 1
+    }
+    if found and cstr_len(whole) < IFACE_NAME { cstr_copy(name, whole, IFACE_NAME) } else { found := 0 }
+    kfree(rest)
+    kfree(whole)
+    return found ? 1 : 0 - ENFILE
+}
+
+# === How It Is ==============================================================
+
+# Whether anything can get through.
+proc iface_works(number) {
+    if number == IFACE_LO { return 1 }
+    return iface_is_up(number) != 0 and iface_carrier(number) != 0
+}
+
+# Whether there is somebody at the other end, also when it is switched off.
+proc iface_carrier(number) {
+    if number == IFACE_LO { return 1 }
+    if number == NET_IFACE { return net_present != 0 and (card_link_up() != 0 or net_resting == 1 or pit_ticks < net_waking) }
+    alloc f := Iface(iface_at(number))
+    return f != 0 and f.carrier != 0
+}
+
+proc iface_is_up(number) {
+    alloc f := Iface(iface_at(number))
+    return f != 0 and (f.flags & IFF_UP) != 0
+}
+
+proc iface_flags(number) {
+    alloc f := Iface(iface_at(number))
+    if f == 0 {
+        return 0
+    }
+    return f.flags | iface_works(number) * IFF_RUNNING
+}
+
+proc iface_mtu(number) {
+    alloc f := Iface(iface_at(number))
+    return f == 0 ? IP_MTU : f.mtu
+}
+
+proc iface_queue(number) {
+    alloc f := Iface(iface_at(number))
+    return f == 0 ? 0 : f.queue
+}
+
+proc iface_type(number) {
+    alloc f := Iface(iface_at(number))
+    return f == 0 ? TYPE_NONE : f.type
+}
+
+# How long its addresses are: 6 bytes, or 0 when it has none.
+proc iface_mac_len(number) {
+    alloc f := Iface(iface_at(number))
+    return f == 0 ? 0 : f.maced * 6
+}
+
+# Whether others are on its line, who are asked for their Ethernet addresses.
+proc iface_asks(number) { return number != IFACE_LO and iface_mac_len(number) != 0 }
+
+# Where its Ethernet address is. lo has one of zeros.
+proc iface_mac(number) {
+    if number == NET_IFACE { return net_mac }
+    alloc f := Iface(iface_at(number))
+    return f == 0 ? net_mac : f.mac
+}
+
+# What went through it so far: IC_*.
+alloc IC_RX_PACKETS    := 0
+alloc IC_TX_PACKETS    := 1
+alloc IC_RX_BYTES      := 2
+alloc IC_TX_BYTES      := 3
+alloc IC_RX_ERRORS     := 4
+alloc IC_TX_ERRORS     := 5
+alloc IC_RX_DROPPED    := 6
+alloc IC_TX_DROPPED    := 7
+
+proc iface_count(number, what) {
+    if number == IFACE_LO {
+        if what == IC_RX_PACKETS or what == IC_TX_PACKETS { return lo_packets }
+        return what == IC_RX_BYTES or what == IC_TX_BYTES ? lo_bytes : 0
+    }
+    if number == NET_IFACE {
+        if what == IC_RX_PACKETS { return net_rx_frames }
+        if what == IC_TX_PACKETS { return net_tx_frames }
+        if what == IC_RX_BYTES   { return net_rx_bytes }
+        if what == IC_TX_BYTES   { return net_tx_bytes }
+        if what == IC_RX_ERRORS  { return net_rx_errors }
+        return what == IC_TX_DROPPED ? net_tx_dropped : 0
+    }
+    alloc f := Iface(iface_at(number))
+    if f == 0 { return 0 }
+    if what == IC_RX_PACKETS { return f.rx_packets }
+    if what == IC_TX_PACKETS { return f.tx_packets }
+    if what == IC_RX_BYTES   { return f.rx_bytes }
+    if what == IC_TX_BYTES   { return f.tx_bytes }
+    if what == IC_RX_ERRORS  { return f.rx_errors }
+    if what == IC_TX_ERRORS  { return f.tx_errors }
+    return what == IC_RX_DROPPED ? f.rx_dropped : f.tx_dropped
+}
+
+# A frame of `len` bytes goes out. A card without Ethernet takes only the packet in it.
+# Returns 0 when it is lost.
+proc iface_send(number, frame, len) {
+    if number == IFACE_LO { return 1 }      # a route leads there, and nobody has the address
+    return number == NET_IFACE ? net_send_frame(frame, len) : tun_send(iface_at(number), frame, len)
+}
+
+# === Changes ================================================================
+
+# Switch it on or off. Off, it loses its routes but not its addresses.
+proc iface_switch(number, on) { return iface_switch_as(number, on, IFF_UP) }
+
+# `changed` is what the news say: Linux says more about one that is about to go.
+proc iface_switch_as(number, on, changed) {
+    alloc f := Iface(iface_at(number))
+    if f == 0 or ((f.flags & IFF_UP) != 0) == (on != 0) {
+        return 0
+    }
+    f.flags := f.flags ^ IFF_UP
+    if on { f.used := 1 }
+    tell_link(number, changed)
+    if on { r4_card_on(number) } else { r4_card_off(number) }
+    if on { a6_begin(rt6_card_on(number)) } else { rt6_card_off(number) }
+    if number == NET_IFACE {
+        if on and cfg_now != 0 { ip6_configure(cfg_now) }
+        net_event()
+    }
+    if f.tun != 0 { tun_switched(f, on) }
+    return 0
+}
+
+# Whether anything can go through one that a program has made. `held` 1: a program has just let
+# go of it, and as on Linux its card is told of twice then.
+proc iface_carry(f, on, held) {
+    f := Iface(f)
+    if (f.carrier != 0) == (on != 0) {
+        return 0
+    }
+    f.carrier := on != 0
+    way_forget()
+    if (f.flags & IFF_UP) == 0 {
+        return 0
+    }
+    if held {
+        f.lately := 1
+        tell_link(f.number, 0)
+        f.lately := 0
+    }
+    alloc e := on ? rt6_card_on(f.number) : 0
+    tell_link(f.number, 0)
+    return a6_begin(e)
+}
+
+# It is gone for good, with all that belongs to it. For those that a program has made.
+proc iface_remove(number) {
+    alloc f := Iface(iface_at(number))
+    if f == 0 or number <= NET_IFACE {
+        return 0
+    }
+    iface_switch_as(number, 0, IFF_UP | IFF_RUNNING)
+    a4_card_gone(number)
+    rt6_card_gone(number)
+    tell_link_gone(number)
+    alloc before := iface_list
+    loop before.next != f { before := before.next }
+    before.next := f.next
+    iface_many -= 1
+    kfree(f.alias)
+    return kfree(f)
+}

@@ -26,8 +26,6 @@ alloc ICMP6_PROBLEM     := 4
 alloc ICMP6_ECHO        := 128
 alloc ICMP6_ECHO_REPLY  := 129
 
-alloc NET_IFACE         := 2               # the card's number for programs
-
 alloc ip6_self          := 0               # ::1
 
 # === Addresses ==============================================================
@@ -106,9 +104,20 @@ proc ip6_sent(proto, len, r) {
 
 # One packet, whose data is at `at`. Before that is room for the headers.
 proc ip6_put(at, proto, src, dst, len, hops) {
-    alloc ours := ip_stays(ip6_is_ours(dst), addr_is_inside(dst))
-    if len > LO_ROOM or (len > IP_MTU - IP6_HDR and ours == 0) {
+    alloc ours := ip6_home(dst, net_only)
+    if len > LO_ROOM {
         return NET_EMSGSIZE
+    }
+    if ours == 0 {
+        if rules6_many != 0 { ask_from := src }
+        alloc r := ip6_way(dst)
+        ask_from := 0
+        if r < 0 {
+            return r
+        }
+        if len > to6_mtu - IP6_HDR {
+            return NET_EMSGSIZE
+        }
     }
     alloc h := at - IP6_HDR
     put_be32(h, 0x60000000 | (net_tos << 20))
@@ -120,36 +129,60 @@ proc ip6_put(at, proto, src, dst, len, hops) {
     return ip6_out(h, IP6_HDR + len, src, dst, hops, ours)
 }
 
-# As ip4_out.
+# Which way a packet to `dst` takes that does not stay in this machine: to6_*. Returns 0 or
+# an error. What is for a group goes to the network card, unless somebody has said more.
+proc ip6_way(dst) {
+    if __peek8(dst) != 0xFF {
+        return rt6_look(dst, net_only)
+    }
+    alloc card := net_only != 0 ? net_only : net_via
+    if card == 0 { card := ip6_first_card() }
+    if iface_is_up(card) == 0 {
+        return NET_ENETUNREACH
+    }
+    to6_card := card
+    to6_hop := dst
+    to6_from := 0
+    to6_mtu := card == NET_IFACE ? min2(ip6_mtu, iface_mtu(card)) : iface_mtu(card)
+    return 0
+}
+
+# The network card, or without one, or when it has no IPv6, another. 0: there is none.
+proc ip6_first_card() {
+    alloc card := iface_after(IFACE_LO)
+    loop card != 0 and iface_has6(card) == 0 { card := iface_after(card) }
+    return card
+}
+
+# As ip4_out, after ip6_way.
 proc ip6_out(h, len, src, dst, hops, ours) {
     alloc frame := h - ETH_HDR
     if ours != 0 {
-        return lo_send(h, len, IFACE_LO)
+        return lo_put(h, len, IFACE_LO, ours, 0)
     }
-    if net_present == 0 {
-        return NET_ENETUNREACH
-    }
-    __memcpy(frame + 6, net_mac, 6)
+    alloc card := to6_card
+    alloc has_mac := iface_mac_len(card) != 0
+    __memset(frame, 0, 12)
+    if has_mac { __memcpy(frame + 6, iface_mac(card), 6) }
     put_be16(frame + 12, ETH_IP6)
     alloc total := ETH_HDR + len
     if __peek8(dst) == 0xFF {
         tally_many(AT_IP6 + IpCount.out_mcast, len)
         ip6_group_mac(frame, dst)
-        if net_us != 0 and mg_is_ours(NET_IFACE, dst) { lo_send(h, len, NET_IFACE) }
+        if net_us != 0 and mg_is_ours(card, dst) { lo_send(h, len, card) }
         if hops == 0 {
             return 1                        # not even over the cable
         }
-        if net_send_frame(frame, total) == 0 {
-            return NET_ENOBUFS
-        }
-        return 1
+        return iface_send(card, frame, total) == 0 ? NET_ENOBUFS : 1
     }
     # Only a question for an address of our own may come from nowhere.
-    alloc hop := nd_next_hop(dst)
-    if hop == 0 or addr_is_none(src) {
+    if addr_is_none(src) {
         return NET_ENETUNREACH
     }
-    return nd_send(hop, frame, total)
+    if has_mac == 0 {
+        return iface_send(card, frame, total) == 0 ? NET_ENOBUFS : 1
+    }
+    return nd_send(to6_hop, card, frame, total)
 }
 
 # === Receiving ==============================================================
@@ -157,10 +190,10 @@ proc ip6_out(h, len, src, dst, hops, ours) {
 # From the card. No address of our own comes from there, and ::1 never goes over
 # a wire.
 proc ip6_frame(h, len) {
-    if len < IP6_HDR or ip6_on == 0 {
+    if len < IP6_HDR or iface_has6(net_in_card) == 0 {
         return 0
     }
-    if ip6_is_ours(h + 8) != 0 or addr_same(h + 24, ip6_self) {
+    if addr_can_be(h + 8, net_in_card) != 0 or addr_same(h + 8, ip6_self) or addr_same(h + 24, ip6_self) {
         ip_rx_bad += 1
         return tally_came(AT_IP6, len)
     }
@@ -227,7 +260,7 @@ proc ip6_input(h, len) {
     if __peek8(src) == 0xFF or addr_is_v4(src) or addr_is_v4(dst) {
         return ip6_bad()
     }
-    alloc ours := ip6_is_ours(dst)
+    alloc ours := addr_can_be(dst, in_card())
     alloc group := __peek8(dst) == 0xFF
     if group and fr_whole == 0 { tally_many(AT_IP6 + IpCount.in_mcast, IP6_HDR + left) }
     if ours == 0 and (group == 0 or mg_is_ours(net_in_card, dst) == 0) {
@@ -310,6 +343,16 @@ proc icmp6_send(proto, skip, src, dst, len, hops) {
     return ip6_send(proto, src, dst, skip + len, hops)
 }
 
+# An answer of `len` bytes goes back to `dst`, on the same line if its address only means
+# something there. `src` is 0 if we choose which of ours it comes from.
+proc icmp6_answer(src, dst, len) {
+    if ip6_is_link_local(dst) { net_only := in_card() }
+    if src == 0 { src := ip6_source_for(dst) }
+    alloc r := icmp6_send(IP6_ICMP, 0, src, dst, len, ip6_hops)
+    net_only := 0
+    return r
+}
+
 # Whether the packet is such a message itself. Nobody complains about those, or two
 # machines could do so for ever (RFC 4443, 2.4).
 proc icmp6_is_error(h) {
@@ -341,16 +384,14 @@ proc icmp6_complain(h, type, code, about) {
         return tally(AT_ICMP6 + IcmpCount.out_limited)
     }
     alloc src := h + 24
-    if __peek8(src) == 0xFF {
-        src := ip6_source_for(dst)
-    }
+    if __peek8(src) == 0xFF { src := 0 }
     alloc n := min2(IP6_HDR + get_be16(h + 4), IP6_MTU_MIN - IP6_HDR - 8)
     alloc m := net_tx + IP_PAYLOAD
     __poke8(m, type)
     __poke8(m + 1, code)
     put_be32(m + 4, about)
     __memcpy(m + 8, h, n)
-    return icmp6_send(IP6_ICMP, 0, src, dst, 8 + n, ip6_hops)
+    return icmp6_answer(src, dst, 8 + n)
 }
 
 proc icmp6_input(h, p, len) {
@@ -393,13 +434,11 @@ proc icmp6_input(h, p, len) {
         if addr_is_none(src) or fw_in(IP_ICMP, src, 0) != FW_ALLOW {
             return 0
         }
-        if __peek8(dst) == 0xFF {
-            dst := ip6_source_for(src)
-        }
+        if __peek8(dst) == 0xFF { dst := 0 }
         mem_copy(net_tx + IP_PAYLOAD, p, len)
         __poke8(net_tx + IP_PAYLOAD, ICMP6_ECHO_REPLY)
         net_tos := net_in_tos
-        alloc r := icmp6_send(IP6_ICMP, 0, dst, src, len, ip6_hops)
+        alloc r := icmp6_answer(dst, src, len)
         net_tos := 0
         return r
     }
@@ -431,5 +470,5 @@ proc ip6_init() {
         return 0
     }
     __poke8(ip6_self + 15, 1)
-    return nd_init()
+    return nd_init() != 0 and rt6_here_new(GOES_HERE, ip6_self, 128, IFACE_LO, 0) == 0
 }

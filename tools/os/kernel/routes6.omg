@@ -1,0 +1,534 @@
+# tools/os/kernel/routes6.omg
+#
+# Which way a packet goes with IPv6 (raw-mode x86-64). What the network card needs is found
+# out in nd.omg: which networks are on its cable, and who is a router. Here are the routes
+# that programs have made, and those to the networks of the addresses that programs have
+# given a card. The one for the smallest network wins, wherever it is from, and then the
+# one with the lower metric. As in routes.omg there can be several tables.
+#
+# Everything here is under net_lock.
+
+alloc Route6 := __layout({
+    next: "Route6",                         # which one wins: the smallest network first
+    net: [1, 16], bits: 8,
+    hop: [1, 16], has_hop: 8,               # the router
+    from: [1, 16], has_from: 8,             # our address for it
+    card: 8,
+    metric: 8,
+    mtu: 8,                                 # 0: as long as the card takes
+    kind: 4, made: 4, flags: 4, _: 4,       # GOES_*, MADE_* and NEXT_*
+    until: 8,                               # how long it is good: net_life, or 0 for ever
+    found: 4, lent: 4                       # a router has told us; and see rt6_lend
+})
+
+alloc Table6 := __layout({next: "Table6", number: 8, first: "Route6"})
+
+alloc rt6_tables       := Table6(0)
+alloc rt6_main         := Table6(0)
+alloc rt6_local        := Table6(0)       # our own addresses: only to be shown
+alloc rt6_many         := 0               # how many there are in the others
+alloc METRIC_NEAR      := 256             # of a network that we are in,
+alloc METRIC_FAR       := 1024            # and of what is behind a router
+
+# What rt6_look has found, as in routes.omg. The first two are addresses in memory.
+alloc to6_hop          := 0
+alloc to6_from         := 0               # 0: whichever fits
+alloc to6_card         := 0
+alloc to6_mtu          := 0
+alloc to6_route        := Route6(0)       # 0: it was found out in nd.omg
+
+proc rt6_table(number, make) {
+    alloc t := rt6_tables
+    loop t != 0 {
+        if t.number == number { return t }
+        t := t.next
+    }
+    alloc new := Table6(make == 0 ? 0 : kcalloc(__sizeof(Table6)))
+    if new == 0 {
+        return 0
+    }
+    alloc at := __addr(rt6_tables)
+    loop __peek64(at) != 0 {
+        if (Table6(__peek64(at)).number & 255) >= (number & 255) { break }
+        at := __peek64(at) + Table6.next
+    }
+    new.number := number
+    new.next := __peek64(at)
+    __poke64(at, new)
+    return new
+}
+
+# The number of the table that a route is in.
+proc rt6_table_of(r) {
+    alloc t := rt6_tables
+    loop t != 0 {
+        alloc o := t.first
+        loop o != 0 and o != r { o := o.next }
+        if o != 0 { return t.number }
+        t := t.next
+    }
+    return 0
+}
+
+proc rt6_init() {
+    rt6_main := Table6(rt6_table(R4_MAIN, 1))
+    rt6_local := Table6(rt6_table(R4_LOCAL, 1))
+    return rt6_main != 0 and rt6_local != 0
+}
+
+proc rt6_new(kind, net, bits, card, metric, made) {
+    alloc r := Route6(kcalloc(__sizeof(Route6)))
+    if r != 0 {
+        r.kind := kind
+        addr_copy(r.net, net)
+        r.bits := bits
+        r.card := card
+        r.metric := metric
+        r.made := made
+    }
+    return r
+}
+
+# Which of two stands first, below 0: the first. It is the order in which Linux shows them,
+# by their addresses, but a small network before the one that it is a part of. So the first
+# that fits to an address is the right one.
+proc rt6_order(a, b) {
+    a := Route6(a)
+    b := Route6(b)
+    alloc same := ip6_common(a.net, b.net)
+    if same >= min2(a.bits, b.bits) {
+        return a.bits != b.bits ? b.bits - a.bits : a.metric - b.metric
+    }
+    return (__peek8(a.net + __lsr(same, 3)) << (same & 7)) & 0x80 ? 1 : -1
+}
+
+proc rt6_put(t, r) {
+    r := Route6(r)
+    alloc at := t + Table6.first
+    loop __peek64(at) != 0 {
+        if rt6_order(r, __peek64(at)) < 0 { break }
+        at := __peek64(at) + Route6.next
+    }
+    r.next := __peek64(at)
+    __poke64(at, r)
+    return r
+}
+
+proc rt6_join(t, r) {
+    rt6_many += t != rt6_local
+    way_forget()
+    return rt6_put(t, r)
+}
+
+proc rt6_drop(t, r) {
+    alloc at := t + Table6.first
+    loop __peek64(at) != r { at := __peek64(at) + Route6.next }
+    __poke64(at, Route6(r).next)
+    rt6_many -= t != rt6_local
+    way_forget()
+    return kfree(r)
+}
+
+proc rt6_gone(t, r) {
+    tell_route6(t, r, RTM_ROUTE + 1)
+    return rt6_drop(t, r)
+}
+
+# --- What nd.omg Has Found Out ----------------------------------------------
+#
+# That is not in the tables, but others see it as if it were.
+
+# The route to a network on the cable, or 0.
+proc rt6_of_near(net, bits, until, from) {
+    alloc r := Route6(rt6_new(GOES_ON, net, bits, NET_IFACE, METRIC_NEAR, MADE_KERNEL))
+    if r != 0 {
+        r.until := until == ND_FOREVER ? 0 : until
+        r.found := from == FROM_ROUTER
+    }
+    return r
+}
+
+# The one through a router, which is an entry of r6_table.
+proc rt6_of_router(e) {
+    alloc told := __peek64(e + R6_FROM) == FROM_ROUTER
+    alloc r := Route6(rt6_new(GOES_ON, addr_any, 0, NET_IFACE, METRIC_FAR, told ? MADE_ROUTER : MADE_BOOT))
+    if r != 0 {
+        addr_copy(r.hop, e + R6_ADDR)
+        r.has_hop := 1
+        r.until := __peek64(e + R6_UNTIL) == ND_FOREVER ? 0 : __peek64(e + R6_UNTIL)
+        r.found := told
+    }
+    return r
+}
+
+# Put all of them into the main table, for as long as somebody shows it. Then rt6_unlend.
+proc rt6_lend() {
+    if net_present == 0 or ip6_on == 0 or iface_is_up(NET_IFACE) == 0 {
+        return 0
+    }
+    __memset(nd_scratch, 0, 16)
+    put_be16(nd_scratch, 0xFE80)            # everybody on the same cable
+    rt6_lend_one(rt6_of_near(nd_scratch, 64, ND_FOREVER, FROM_SELF))
+    alloc i := 0
+    loop i < P6_MAX {
+        alloc e := p6_table + i * P6_SIZE
+        if __peek64(e + P6_BITS) != 0 and __peek64(e + P6_UNTIL) > net_life() {
+            rt6_lend_one(rt6_of_near(e + P6_ADDR, __peek64(e + P6_BITS), __peek64(e + P6_UNTIL), __peek64(e + P6_FROM)))
+        }
+        i += 1
+    }
+    i := 0
+    loop i < R6_MAX {
+        alloc e := r6_table + i * R6_SIZE
+        if __peek64(e + R6_UNTIL) > net_life() { rt6_lend_one(rt6_of_router(e)) }
+        i += 1
+    }
+    return 0
+}
+
+proc rt6_lend_one(r) {
+    if r == 0 {
+        return 0
+    }
+    r := Route6(r)
+    r.lent := 1
+    return rt6_put(rt6_main, r)
+}
+
+proc rt6_unlend() {
+    alloc at := rt6_main + Table6.first
+    loop __peek64(at) != 0 {
+        alloc r := Route6(__peek64(at))
+        if r.lent {
+            __poke64(at, r.next)
+            kfree(r)
+        } else {
+            at := r + Route6.next
+        }
+    }
+    return 0
+}
+
+# --- Our Own Addresses ------------------------------------------------------
+
+# The route in the local table for all groups at a card (`bits` 8), or for an address of
+# ours, or 0.
+proc rt6_here(a, bits, card) {
+    alloc r := rt6_local.first
+    loop r != 0 {
+        if r.bits == bits and r.card == card and (bits == 8 or addr_same(r.net, a)) { return r }
+        r := r.next
+    }
+    return 0
+}
+
+proc rt6_here_new(kind, a, bits, card, metric) {
+    if rt6_here(a, bits, card) != 0 {
+        return 0
+    }
+    alloc r := rt6_new(kind, a, bits, card, metric, MADE_KERNEL)
+    if r == 0 {
+        return 0
+    }
+    ip6_cut(Route6(r).net, bits)
+    rt6_join(rt6_local, r)
+    return tell_route6(rt6_local, r, RTM_ROUTE)
+}
+
+# An address can be used now.
+proc rt6_here_on(e) {
+    if iface_is_up(__peek64(e + A6_CARD)) == 0 {
+        return 0
+    }
+    rt6_here_new(GOES_HERE, e + A6_ADDR, 128, __peek64(e + A6_CARD), 0)
+    return rt6_peer_on(e)
+}
+
+# The way to the one at the other end, if the address says who that is.
+proc rt6_peer_on(e) {
+    if addr_is_none(e + A6_PEER) {
+        return 0
+    }
+    alloc metric := __peek64(e + A6_METRIC)
+    alloc r := Route6(rt6_new(GOES_ON, e + A6_PEER, 128, __peek64(e + A6_CARD), metric == 0 ? METRIC_NEAR : metric, MADE_KERNEL))
+    if r == 0 {
+        return 0
+    }
+    rt6_join(rt6_main, r)
+    return tell_route6(rt6_main, r, RTM_ROUTE)
+}
+
+proc rt6_peer_off(e) {
+    if addr_is_none(e + A6_PEER) {
+        return 0
+    }
+    alloc r := rt6_main.first
+    loop r != 0 {
+        if r.bits == 128 and r.made == MADE_KERNEL and r.card == __peek64(e + A6_CARD) and addr_same(r.net, e + A6_PEER) { return rt6_gone(rt6_main, r) }
+        r := r.next
+    }
+    return 0
+}
+
+proc rt6_here_off(e) {
+    alloc r := rt6_here(e + A6_ADDR, 128, __peek64(e + A6_CARD))
+    return r == 0 ? 0 : rt6_gone(rt6_local, r)
+}
+
+# === Finding the Way ========================================================
+
+proc rt6_in(t, a, card) {
+    alloc r := Table6(t).first
+    loop r != 0 {
+        if (card == 0 or r.card == card or r.kind > GOES_ALL) and ip6_common(r.net, a) >= r.bits { return r }
+        r := r.next
+    }
+    return 0
+}
+
+# Where a packet for the address at `a` goes, which is not one of ours, by to6_*. Returns 0
+# or an error.
+proc rt6_look(a, card) {
+    alloc r := Route6(0)
+    if rt6_many != 0 { r := Route6(rules6_many == 0 ? rt6_in(rt6_main, a, card) : rules_look6(a, card)) }
+    to6_from := 0
+    to6_route := r
+    to6_hop := a
+    alloc bits := r == 0 ? -1 : r.bits
+    if (card == 0 or card == NET_IFACE) and net_present != 0 and ip6_on != 0 {
+        alloc hop := 0
+        if ip6_is_link_local(a) and (r == 0 or r.card == NET_IFACE) {
+            hop := a
+        } elif r == 0 or r.kind <= GOES_ALL {
+            alloc near := p6_bits(a)
+            if near > max2(bits, 0) or (near == bits and near > 0 and r.metric > METRIC_NEAR) { hop := a }
+        }
+        if hop == 0 and (r == 0 or (bits == 0 and r.metric > METRIC_FAR)) {
+            alloc router := r6_best()
+            if router != 0 { hop := router + R6_ADDR }
+        }
+        if hop != 0 {
+            to6_route := Route6(0)
+            to6_card := NET_IFACE
+            to6_hop := hop
+            to6_mtu := min2(ip6_mtu, iface_mtu(NET_IFACE))
+            return 0
+        }
+    }
+    if r == 0 {
+        return NET_ENETUNREACH
+    }
+    if r.kind > GOES_ALL {
+        if r.kind == GOES_NO_HOST { return r == rules_stop6 ? NET_ENETUNREACH : NET_EHOSTUNREACH }
+        return r.kind == GOES_NOWHERE ? NET_EINVAL : NET_EACCES
+    }
+    to6_card := r.card
+    to6_mtu := iface_mtu(to6_card)
+    if to6_card == NET_IFACE { to6_mtu := min2(ip6_mtu, to6_mtu) }
+    if r.mtu != 0 { to6_mtu := min2(to6_mtu, r.mtu) }
+    if r.has_hop { to6_hop := r.hop }
+    if r.has_from { to6_from := r.from }
+    return 0
+}
+
+# === Addresses That Programs Set ============================================
+
+# Whether another address of the same card is in the same network.
+proc a6_shares(e) {
+    alloc bits := __peek64(e + A6_BITS)
+    alloc o := a6_table
+    alloc end := o + a6_room
+    loop o < end {
+        if o != e and __peek64(o + A6_STATE) != 0 and __peek64(o + A6_CARD) == __peek64(e + A6_CARD) and __peek64(o + A6_FROM) >= FROM_PROGRAM {
+            if __peek64(o + A6_BITS) == bits and ip6_common(o + A6_ADDR, e + A6_ADDR) >= bits { return 1 }
+        }
+        o += A6_SIZE
+    }
+    return 0
+}
+
+# The route to the network of an address that a program has set.
+proc rt6_address_on(e) {
+    if iface_is_up(__peek64(e + A6_CARD)) == 0 or (__peek64(e + A6_FLAGS) & A4_NO_ROUTE) != 0 {
+        return 0
+    }
+    alloc card := __peek64(e + A6_CARD)
+    alloc bits := __peek64(e + A6_BITS)
+    alloc r := rt6_main.first
+    loop r != 0 {
+        if r.card == card and r.bits == bits and r.made == MADE_KERNEL and ip6_common(r.net, e + A6_ADDR) >= bits { return 0 }
+        r := r.next
+    }
+    alloc metric := __peek64(e + A6_METRIC)
+    r := Route6(rt6_new(GOES_ON, e + A6_ADDR, bits, card, metric == 0 ? METRIC_NEAR : metric, MADE_KERNEL))
+    if r == 0 {
+        return 0
+    }
+    ip6_cut(r.net, bits)
+    rt6_join(rt6_main, r)
+    return tell_route6(rt6_main, r, RTM_ROUTE)
+}
+
+proc rt6_address_off(e) {
+    alloc t := rt6_tables
+    alloc shares := a6_shares(e)
+    loop t != 0 {
+        alloc r := t.first
+        loop r != 0 {
+            alloc after := r.next
+            alloc its := r.has_from and addr_same(r.from, e + A6_ADDR)
+            if t == rt6_main and shares == 0 and r.made == MADE_KERNEL and r.card == __peek64(e + A6_CARD) {
+                its := its or (r.bits == __peek64(e + A6_BITS) and ip6_common(r.net, e + A6_ADDR) >= r.bits)
+            }
+            if its { rt6_gone(t, r) }
+            r := Route6(after)
+        }
+        t := t.next
+    }
+    return 0
+}
+
+# Only the first bits of an address: those of its network.
+proc ip6_cut(a, bits) {
+    alloc i := 0
+    loop i < 16 {
+        alloc left := bits - i * 8
+        if left <= 0 {
+            __poke8(a + i, 0)
+        } elif left < 8 {
+            __poke8(a + i, __peek8(a + i) & (0xFF00 >> left) & 0xFF)
+        }
+        i += 1
+    }
+    return a
+}
+
+# What everybody may know about a new address of a card, with the routes that belong to it.
+# One that still has to be checked can be used later (a6_tick). `e` 0: there is none.
+proc a6_begin(e) {
+    if e == 0 {
+        return 0
+    }
+    alloc st := __peek64(e + A6_STATE)
+    rt6_address_on(e)
+    # Of one that a program has set Linux says at first that it has to be checked, unless he
+    # has said that it does not.
+    if __peek64(e + A6_FROM) == FROM_PROGRAM and (__peek64(e + A6_FLAGS) & IFA_UNASKED) == 0 {
+        __poke64(e + A6_STATE, A6_CHECKING)
+        tell_address6(e, RTM_ADDR)
+        __poke64(e + A6_STATE, st)
+    }
+    if st != A6_OK {
+        return 0
+    }
+    tell_address6(e, RTM_ADDR)
+    return rt6_here_on(e)
+}
+
+# Whatever goes to a group can go out there.
+proc rt6_groups_on(card) {
+    if iface_is_up(card) == 0 {
+        return 0
+    }
+    __memset(nd_scratch, 0, 16)
+    __poke8(nd_scratch, 0xFF)
+    return rt6_here_new(GOES_TO_GROUP, nd_scratch, 8, card, METRIC_NEAR)
+}
+
+# A card is switched on: those of its addresses that programs have set have their routes
+# again. One that a program has made gets an address for its own line, as eth0 does in
+# nd.omg, but only when something can go through it: then this comes back, for a6_begin.
+proc rt6_card_on(card) {
+    alloc f := Iface(iface_at(card))
+    if iface_has6(card) == 0 or (f.tun != 0 and f.carrier == 0) or f.ready6 {
+        return 0
+    }
+    f.ready6 := 1
+    rt6_groups_on(card)
+    alloc e := a6_table
+    alloc end := e + a6_room
+    loop e < end {
+        if __peek64(e + A6_STATE) != 0 and __peek64(e + A6_CARD) == card {
+            if __peek64(e + A6_FROM) >= FROM_PROGRAM { rt6_address_on(e) }
+            if __peek64(e + A6_STATE) == A6_OK { rt6_here_on(e) }
+        }
+        e += A6_SIZE
+    }
+    if f.tun == 0 {
+        return 0
+    }
+    alloc a := a6_own(f.maced ? f.mac : 0)
+    if f.maced == 0 { a6_random(a) }
+    e := a6_add_at(card, a, 64, FROM_CARD, ND_FOREVER, ND_FOREVER, 0)
+    if e == 0 {
+        return 0
+    }
+    if f.maced == 0 { __poke64(e + A6_FLAGS, A6_MADE_UP) }
+    rt6_address_on(e)
+    return e
+}
+
+# Switched off it loses its routes and, as on Linux, its addresses too.
+proc rt6_card_off(card) {
+    alloc f := Iface(iface_at(card))
+    f.ready6 := 0
+    alloc t := rt6_tables
+    loop t != 0 {
+        alloc r := t.first
+        loop r != 0 {
+            alloc after := r.next
+            if r.card == card { rt6_gone(t, r) }
+            r := Route6(after)
+        }
+        t := t.next
+    }
+    if card == NET_IFACE { return nd_forget() }
+    n6_clear(card)
+    loop a6_after(card, 0) != 0 { a6_drop(a6_after(card, 0)) }
+    return 0
+}
+
+proc rt6_card_gone(card) { return rt6_card_off(card) }
+
+# === Without IPv6 ===========================================================
+
+alloc rt6_no6          := 0               # 1: a card that will be made has none
+
+# Whether there is IPv6 at this card. The machine itself always has it.
+proc iface_has6(card) {
+    if card == NET_IFACE { return ip6_on }
+    alloc f := Iface(iface_at(card))
+    return card == IFACE_LO or (f != 0 and f.no6 == 0)
+}
+
+# /proc/sys/net/ipv6/conf: switch it off or on, for 0 at cards that will be made, and for -1
+# at those and at all that there are. For eth0 that is good until /etc/network is written.
+proc iface_set6(card, on) {
+    if card <= 0 { rt6_no6 := on == 0 }
+    alloc f := iface_list
+    loop card != 0 and f != 0 {
+        if (card < 0 or f.number == card) and iface_has6(f.number) != on {
+            if f.number == NET_IFACE {
+                __poke64(cfg_now + CFG_NO6, on == 0)
+                ip6_configure(cfg_now)
+            } elif f.number != IFACE_LO {
+                f.no6 := on == 0
+                if on == 0 { rt6_card_off(f.number) } elif (f.flags & IFF_UP) != 0 { a6_begin(rt6_card_on(f.number)) }
+                way_forget()
+            }
+        }
+        f := f.next
+    }
+    return 0
+}
+
+# Whether a machine is in the network of an address that a program has set.
+proc a6_near(a) {
+    alloc e := a6_table
+    alloc end := e + a6_room
+    loop e < end {
+        if __peek64(e + A6_STATE) == A6_OK and __peek64(e + A6_FROM) == FROM_PROGRAM and ip6_common(e + A6_ADDR, a) >= __peek64(e + A6_BITS) { return 1 }
+        e += A6_SIZE
+    }
+    return 0
+}
