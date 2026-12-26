@@ -1,0 +1,286 @@
+;;;omg
+
+# tools/pdf/write.omg
+#
+# Values as bytes, and changes to a document written behind it (ISO 32000,
+# 7.5.6): the file stays as it is, and at its end stand the objects that are new or
+# different, with a table of their places. What was there can still be found, and a
+# signature still holds for the part that it was given for.
+#
+#     alloc font := file.add({Type: "Font", ...})      # see file.omg
+#     file.change(12, dict)
+#     alloc b := file.b + write.behind(file)
+#
+# A file with a password keeps it: what is new is encrypted as the rest is.
+
+import "../lib/deflate.omg" as deflate
+import "file.omg" as files
+import "objects.omg" as objects
+
+alloc SMALL := 256                     # bytes of a stream that are not worth packing
+alloc FAR := 9_999_999_999             # the last place that a table of the old kind can name
+
+proc put(out, s) {
+    for c in string_bytes(s) { append(out, c) }
+    return none
+}
+proc put_bytes(out, b) {
+    for c in b { append(out, c) }
+    return none
+}
+
+# Numbers have no exponent here, and six digits behind the point are more than
+# anybody can see.
+proc number(v) {
+    if type_of(v) == 2 { return f"{v}" }
+    if v != v or v > 1.0e15 or v < -1.0e15 { return "0" }
+    alloc sign := v < 0 ? "-" : ""
+    v := abs(v)
+    alloc whole := floor(v)
+    alloc part := round((v - whole) * 1000000)
+    if part >= 1000000 {
+        whole += 1
+        part -= 1000000
+    }
+    if part == 0 { return whole == 0 ? "0" : f"{sign}{whole}" }
+    alloc digits := f"{1000000 + part}"[1:]
+    alloc n := 6
+    loop digits[n - 1] == "0" { n -= 1 }
+    return f"{sign}{whole}.{digits[:n]}"
+}
+
+# A String is a name, each character of it one byte.
+proc name(out, s) {
+    append(out, 47)
+    for i in 0..length(s) {
+        alloc c := ascii(s[i]) & 255
+        if c > 32 and c < 127 and c != 35 and objects.KIND[c] == 0 { append(out, c) } else {
+            append(out, 35)
+            put(out, _two(c))
+        }
+    }
+    return none
+}
+proc _two(c) { return c < 16 ? "0" + hex(c) : hex(c) }
+
+proc text(out, b) {
+    alloc plain := true
+    for c in b {
+        if c < 32 or c > 126 { plain := false }
+    }
+    if not plain {
+        append(out, 60)
+        for c in b { put(out, _two(c)) }
+        append(out, 62)
+        return none
+    }
+    append(out, 40)
+    for c in b {
+        if c == 40 or c == 41 or c == 92 { append(out, 92) }
+        append(out, c)
+    }
+    append(out, 41)
+    return none
+}
+
+# Any value. seal(bytes, "text" or "stream") encrypts what is in it; none: it is not to be.
+proc value(out, v, seal) {
+    match type_of(v) {
+        case 0 { put(out, "null") }
+        case 1 { put(out, v ? "true" : "false") }
+        case 2, 3 { put(out, number(v)) }
+        case 4 { name(out, v) }
+        case 5 {
+            append(out, 91)
+            for i, x in v {
+                if i > 0 { append(out, 32) }
+                value(out, x, seal)
+            }
+            append(out, 93)
+        }
+        case 6 {
+            if v is objects.Text { return text(out, seal == none ? v.b : seal(v.b, "text")) }
+            if v is objects.Ref { return put(out, f"{v.num} {v.gen} R") }
+            if v is objects.Stream { return _stream(out, v, seal) }
+            if v is objects.Word { return put(out, "null") }
+            put(out, "<<")
+            for k, x in v {
+                name(out, k)
+                append(out, 32)
+                value(out, x, seal)
+            }
+            put(out, ">>")
+        }
+        else { put(out, "null") }
+    }
+    return none
+}
+
+# Only streams that were made here: their bytes are in `b`, as they are.
+proc _stream(out, st, seal) {
+    alloc d := {**st.d}
+    alloc b := st.b
+    if length(b) > SMALL and not has_key(d, "Filter") {
+        alloc packed := deflate.zlib(b)
+        if length(packed) < length(b) {
+            b := packed
+            d.Filter := "FlateDecode"
+        }
+    }
+    if seal != none { b := seal(b, "stream") }
+    d.Length := length(b)
+    value(out, d, seal)
+    put(out, "\nstream\n")
+    put_bytes(out, b)
+    put(out, "\nendstream")
+    return none
+}
+
+# --- behind a file ------------------------------------------------------------------------
+
+# What is to stand behind the bytes of the file. Nothing when nothing has changed.
+proc behind(file) {
+    alloc out := to_bytes([])
+    alloc nums := in_order([int(k) for k in dict_keys(file.changed)])
+    if length(nums) == 0 { return out }
+    # A file whose own tables lead nowhere gets one of all its objects.
+    alloc whole := file.repaired or file.base > 0 or file.table < 0
+    if file.size > 0 and file.b[file.size - 1] != 10 { append(out, 10) }
+    alloc start := file.size - file.base       # places are counted from where the file begins
+    alloc places := {}                         # number: [where, which one of its number]
+    alloc size := file.at(file.trailer, "Size")
+    alloc top := type_of(size) == 2 and size > 0 and size <= files.MOST ? size : 1
+    for num in nums {
+        alloc gen := num < length(file.kind) and file.kind[num] == files.PLACE ? file.gen[num] : 0
+        if num >= top { top := num + 1 }
+        places[num] := [start + length(out), gen]
+        put(out, f"{num} {gen} obj\n")
+        value(out, file.changed[num], file.lock == none ? none : proc(b, what) { return file.lock.sealed(b, num, gen, what) })
+        put(out, "\nendobj\n")
+    }
+
+    # The table. In a file with a table of one kind the new one is of that kind as well.
+    alloc streams := file.table_new
+    alloc entries := []                        # [number, kind, where, which one]
+    if whole {
+        streams := false
+        for num in 0..length(file.kind) {
+            if file.kind[num] == files.FREE or has_key(places, num) { continue }
+            alloc where := file.where[num]
+            if file.kind[num] == files.PACKED { streams := true } else {
+                where := file.begin_of(num)
+                if where < 0 { continue }
+                where -= file.base
+            }
+            if num >= top { top := num + 1 }
+            append(entries, [num, file.kind[num], where, file.gen[num]])
+        }
+    }
+    for num in nums { append(entries, [num, files.PLACE, places[num][0], places[num][1]]) }
+    if whole { entries := _by_number(entries) }
+
+    alloc d := {Size: top}
+    for k in ["Root", "Info", "Encrypt"] {
+        if has_key(file.trailer, k) { d[k] := file.trailer[k] }
+    }
+    # The first half says which document it is, and opens its lock. The other says which version.
+    alloc id := file.at(file.trailer, "ID")
+    alloc first := type_of(id) == 5 and length(id) > 0 ? file.get(id[0]) : none
+    alloc now := objects.Text(random_bytes(16))
+    if first is objects.Text { d.ID := [first, now] } elif file.lock == none { d.ID := [now, now] }
+    if not whole { d.Prev := file.table }
+
+    alloc at := start + length(out)
+    if streams or at > FAR {
+        alloc num := top
+        d.Size := top + 1
+        d.Type := "XRef"
+        append(entries, [num, files.PLACE, at, 0])
+        put(out, f"{num} 0 obj\n")
+        value(out, _table(entries, d), none)
+        put(out, "\nendobj\n")
+    } else {
+        put(out, "xref\n")
+        # A table of its own begins with the number that nothing ever has.
+        if whole {
+            entries := [x for x in entries if x[0] > 0]
+            put(out, "0 1\n0000000000 65535 f \n")
+        }
+        for [from, count] in _runs(entries) {
+            put(out, f"{entries[from][0]} {count}\n")
+            for i in from..from + count { put(out, f"{_digits(entries[i][2], 10)} {_digits(entries[i][3], 5)} n \n") }
+        }
+        put(out, "trailer\n")
+        value(out, d, none)
+        put(out, "\n")
+    }
+    put(out, f"startxref\n{at}\n%%EOF\n")
+    return out
+}
+proc _digits(v, n) {
+    alloc s := f"{v}"
+    loop length(s) < n { s := "0" + s }
+    return s
+}
+proc in_order(list) { return [x[0] for x in _by_number([[v] for v in list])] }
+# By merging: most often they are in order already.
+proc _by_number(list) {
+    alloc n := length(list)
+    if n < 2 { return list }
+    alloc sorted := true
+    for i in 1..n {
+        if list[i - 1][0] > list[i][0] {
+            sorted := false
+            break
+        }
+    }
+    if sorted { return list }
+    alloc a := _by_number(list[:n // 2])
+    alloc b := _by_number(list[n // 2:])
+    alloc out := []
+    alloc i := 0
+    alloc k := 0
+    loop i < length(a) or k < length(b) {
+        if k == length(b) or i < length(a) and a[i][0] <= b[k][0] {
+            append(out, a[i])
+            i += 1
+        } else {
+            append(out, b[k])
+            k += 1
+        }
+    }
+    return out
+}
+# Entries whose numbers follow one another: [[from, how many], ...].
+proc _runs(entries) {
+    alloc out := []
+    for i, e in entries {
+        if i > 0 and entries[i - 1][0] + 1 == e[0] { out[length(out) - 1][1] += 1 } else { append(out, [i, 1]) }
+    }
+    return out
+}
+
+proc _table(entries, d) {
+    alloc wide := 2
+    alloc last := 2
+    for e in entries {
+        loop wide < 8 and e[2] >> (wide * 8) != 0 { wide += 1 }
+        loop last < 8 and e[3] >> (last * 8) != 0 { last += 1 }
+    }
+    alloc b := to_bytes([])
+    for e in entries {
+        append(b, e[1])
+        for [v, w] in [[e[2], wide], [e[3], last]] {
+            for i in 0..w { append(b, (v >> ((w - 1 - i) * 8)) & 255) }
+        }
+    }
+    d.W := [1, wide, last]
+    d.Index := []
+    for [from, count] in _runs(entries) {
+        append(d.Index, entries[from][0])
+        append(d.Index, count)
+    }
+    alloc st := objects.Stream(d, 0, 0)
+    st.b := b
+    return st
+}

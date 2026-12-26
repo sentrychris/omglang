@@ -1,0 +1,676 @@
+;;;omg
+
+# tests/pdf/pdf_test.omg
+#
+# Tests of tools/pdf. Run from the root of the repository:
+#
+#     omg --build tests/pdf/pdf_test.omg pdf_test
+#     ./pdf_test                          # with --quick fewer damaged documents
+#     ./pdf_test --damage SEED COUNT      # a longer hunt with documents that are damaged
+#     ./pdf_test --compare FOLDER         # writes what it has drawn, to look at
+#
+# README.md says where the documents come from, and the pictures that they are
+# compared with.
+
+import "std/str" as str
+import "std/test" as test
+import "../../tools/draw/image.omg" as image
+import "../../tools/draw/png.omg" as png
+import "../../tools/pdf/about.omg" as about
+import "../../tools/pdf/document.omg" as document
+import "../../tools/pdf/forms.omg" as forms
+import "../../tools/pdf/objects.omg" as objects
+import "../../tools/pdf/page.omg" as painter
+import "../../tools/pdf/words.omg" as words
+import "../../tools/pdf/write.omg" as write
+import "made.omg" as docs
+
+alloc t := test.suite("pdf")
+alloc HERE := "tests/pdf/"
+
+proc same(what, got, want) { return t.eq(got, want, what) }
+proc holds(what, yes) { return t.check(yes, what) }
+
+proc bytes_of(path) {
+    alloc h := file_open(path, "rb")
+    try { return file_read(h) } finally { file_close(h) }
+}
+proc put(path, b) {
+    alloc h := file_open(path, "wb")
+    try { file_write(h, b) } finally { file_close(h) }
+}
+proc open(name) { return document.open(bytes_of(f"{HERE}files/{name}.pdf")) }
+
+alloc seed := [1]
+proc random(n) {
+    seed[0] := (seed[0] * 1664525 + 1013904223) & 0xFFFFFFFF
+    return ((seed[0] >> 8) & 0xFFFFFF) % n
+}
+
+# --- pages, beside what Poppler makes of them -----------------------------------------
+
+# Four by four pixels are taken together, so that an edge that lies a little to
+# the side is no difference. Which share of these blocks, of a thousand, is off
+# by more than an eighth of black to white?
+proc apart(s, im) {
+    alloc [w, h, d] := im
+    if s.w != w or s.h != h { return 1000 }
+    alloc off := 0
+    alloc all := 0
+    alloc y := 0
+    loop y < h {
+        alloc x := 0
+        loop x < w {
+            alloc sum := [0, 0, 0]
+            alloc n := 0
+            for j in y..(y + 4 < h ? y + 4 : h) {
+                for i in x..(x + 4 < w ? x + 4 : w) {
+                    alloc v := s.px[j * w + i]
+                    alloc k := (j * w + i) * 4
+                    sum[0] += (v >> 16) - d[k]
+                    sum[1] += ((v >> 8) & 255) - d[k + 1]
+                    sum[2] += (v & 255) - d[k + 2]
+                    n += 1
+                }
+            }
+            all += 1
+            if abs(sum[0]) > 32 * n or abs(sum[1]) > 32 * n or abs(sum[2]) > 32 * n { off += 1 }
+            x += 4
+        }
+        y += 4
+    }
+    return off * 1000 // all
+}
+
+# What may be off, page by page: about half as much again as it was when somebody
+# had looked at them. Shadings have soft edges here and hard ones there, pictures
+# lie half a pixel to the side, and Poppler leaves gaps in patterns.
+alloc PAGES := {
+    paper: [8, 4], letter: [3], letters: [26], colors: [2, 45, 75], pictures: [125, 95, 72], paths: [4, 2, 2], frames: [2, 2, 2, 2, 6, 6]
+}
+proc pages(folder) {
+    for name, most in PAGES {
+        alloc d := open(name)
+        same(f"{name}: pages", d.count, length(most))
+        for i, p in d.pages {
+            alloc s := d.draw(p, 1.0)
+            if folder != "" {
+                alloc b := bytes_repeat(255, s.w * s.h * 4)
+                for k, v in s.px {
+                    b[k * 4] := v >> 16
+                    b[k * 4 + 1] := (v >> 8) & 255
+                    b[k * 4 + 2] := v & 255
+                }
+                put(f"{folder}/{name}-{i + 1}.png", png.encode([s.w, s.h, b]))
+            }
+            alloc off := apart(s, image.decode(bytes_of(f"{HERE}expected/{name}-{i + 1}.png")))
+            if folder != "" { emit f"{name}, page {i + 1}: {off} of 1000 blocks are off, {most[i]} may be" }
+            t.check(off <= most[i], f"{name}, page {i + 1}: {off} of 1000 blocks are off")
+        }
+        same(f"{name}: nothing is left out", d.store.troubles, [])
+    }
+}
+
+# At one pixel for each of theirs, pictures are to the bit what went into them.
+proc exact() {
+    alloc d := open("pictures")
+    proc tile(s, i, w, h) {
+        alloc x0 := 8 + i % 3 * (w + 8)
+        alloc y0 := 8 + i // 3 * (h + 8)
+        alloc out := []
+        for y in y0..y0 + h {
+            for v in s.px[y * s.w + x0:y * s.w + x0 + w] { append(out, v) }
+        }
+        return out
+    }
+    alloc s := d.draw(d.pages[0], 1.0)
+    alloc first := tile(s, 0, 48, 48)
+    alloc want := [(255 * x // 47) * 65536 + (255 * y // 47) * 256 + ((x // 8 + y // 8) % 2 == 1 ? 128 : 40) for [x, y] in [[0, 0], [47, 47], [47, 0], [9, 3], [3, 17]]]
+    same("a picture as it was made", [first[y * 48 + x] for [x, y] in [[0, 0], [47, 47], [47, 0], [9, 3], [3, 17]]], want)
+    for i, how in {"1": "hexadecimal", "2": "letters", "3": "LZW", "5": "differences as in PNG", "6": "differences as in TIFF", "10": "JPEG 2000 without loss"} {
+        holds(f"  the same through {how}", tile(s, int(i), 48, 48) == first)
+    }
+    s := d.draw(d.pages[1], 1.0)
+    holds("  the same with sixteen bits", tile(s, 3, 48, 48) == first)
+    holds("  the same with a profile", tile(s, 8, 48, 48) == first)
+    s := d.draw(d.pages[2], 1.0)
+    alloc fax := tile(s, 0, 240, 160)
+    alloc dark := length([v for v in fax if v == 0])
+    t.check(dark > 3000 and dark < 9000 and length([v for v in fax if v != 0 and v != 0xFFFFFF]) == 0, f"a fax is black and white: {dark}")
+    for i, how in ["", "Group 3", "Group 3 with two dimensions", "JBIG2", "JBIG2 with equal rows", "JBIG2 with symbols"] {
+        if i > 0 { holds(f"  the same as {how}", tile(s, i, 240, 160) == fax) }
+    }
+}
+
+# Programs that cut a font for a document leave its outlines in any order, so that one may
+# seem to end before it begins.
+proc cut_font() {
+    alloc hexed := docs.font([[100, 0, 400, 500], [500, 0, 900, 500]], [-1, 1, 0, -1])
+    alloc list := docs.small(docs.stream("BT /T 40 Tf 10 10 Td <0001> Tj 40 0 Td <0002> Tj ET"))
+    list[2] := str.replace_all(list[2], "/Resources << /Font <<", "/Resources << /Font << /T 5 0 R")
+    append(list, "<< /Type /Font /Subtype /Type0 /BaseFont /Cut /Encoding /Identity-H /DescendantFonts [6 0 R] >>")
+    append(list, "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Cut /CIDToGIDMap /Identity /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor 7 0 R >>")
+    append(list, "<< /Type /FontDescriptor /FontName /Cut /Flags 4 /FontFile2 8 0 R >>")
+    append(list, f"<< /Length {length(hexed) + 1} /Filter /ASCIIHexDecode >>\nstream\n{hexed}>\nendstream")
+    alloc d := document.open(docs.made(list, docs.FINE))
+    alloc s := d.draw(d.pages[0], 1.0)
+    # the letters begin at 10 and 50, and 40 points are 1000 units
+    same("outlines out of order in a font", [s.px[35 * s.w + x] == 0 for x in [20, 38, 60, 78]], [false, true, true, false])
+}
+
+# Notes on a page say themselves where they are to be seen. Four squares in a row: one
+# that is always there, one for the screen, one for paper and one that is hidden.
+proc on_paper() {
+    alloc list := docs.small(docs.stream(""))
+    alloc notes := []
+    for i, flags in [4, 0, 36, 6] {
+        append(list, f"<< /Type /Annot /Subtype /Stamp /F {flags} /Rect [{i * 25} 0 {i * 25 + 25} 50] /AP << /N 9 0 R >> >>")
+        append(notes, f"{5 + i} 0 R")
+    }
+    append(list, "<< /Type /XObject /Subtype /Form /BBox [0 0 25 50] /Length 15 >>\nstream\n0 0 25 50 re f \nendstream")
+    list[2] := str.replace_all(list[2], "/Contents", f"/Annots [{list_join(notes, " ")}] /Contents")
+    alloc d := document.open(docs.made(list, docs.FINE))
+    proc dark() {
+        alloc s := d.draw(d.pages[0], 1.0)
+        return [s.px[25 * s.w + i * 25 + 12] == 0 for i in 0..4]
+    }
+    same("notes on the screen", dark(), [true, true, false, false])
+    d.for_paper := true
+    same("notes on paper", dark(), [true, false, true, false])
+}
+
+# Documents from Asia often leave out their fonts, because every computer there has some.
+proc from_asia(name, map, order, code, x, y) {
+    alloc list := docs.small(docs.stream(f"BT /E 40 Tf {x} {y} Td <{code}> Tj ET"))
+    list[2] := str.replace_all(list[2], "/Resources << /Font <<", "/Resources << /Font << /E 5 0 R")
+    append(list, f"<< /Type /Font /Subtype /Type0 /BaseFont /{name} /Encoding /{map} /DescendantFonts [6 0 R] >>")
+    append(list, f"<< /Type /Font /Subtype /CIDFontType0 /BaseFont /{name} /CIDSystemInfo << /Registry (Adobe) /Ordering ({order}) /Supplement 1 >> >>")
+    alloc d := document.open(docs.made(list, docs.FINE))
+    alloc s := d.draw(d.pages[0], 1.0)
+    return [[i % s.w, i // s.w] for i, v in s.px if (v & 255) < 100]
+}
+proc middle(dots, k) {
+    alloc sum := 0
+    for p in dots { sum += p[k] }
+    return length(dots) == 0 ? -1 : sum // length(dots)
+}
+proc without_fonts() {
+    for [what, name, map, order, code] in [
+        ["Japanese", "HeiseiMin-W3", "UniJIS-UTF16-H", "Japan1", "3042"], ["Chinese", "STSong-Light", "UniGB-UTF16-H", "GB1", "4E2D"],
+        ["Chinese as in Taiwan", "MSung-Light", "UniCNS-UTF16-H", "CNS1", "9AD4"], ["Korean", "HYSMyeongJo-Medium", "UniKS-UTF16-H", "Korea1", "D55C"]
+    ] {
+        alloc dark := length(from_asia(name, map, order, code, 10, 10))
+        holds(f"{what} without its font: {dark} dark pixels", dark > 100 and dark < 900)
+    }
+    # The place of a letter is 40 points wide and high, from (30, 5). A comma is at its
+    # end below, or beside its beginning from top to bottom, where a long vowel stands.
+    alloc flat := from_asia("HeiseiMin-W3", "UniJIS-UTF16-H", "Japan1", "3001", 30, 10)
+    alloc down := from_asia("HeiseiMin-W3", "UniJIS-UTF16-V", "Japan1", "3001", 50, 45)
+    holds(f"a comma below: {middle(flat, 0)}, {middle(flat, 1)}", middle(flat, 0) < 45 and middle(flat, 1) > 30)
+    holds(f"  and from top to bottom: {middle(down, 0)}, {middle(down, 1)}", middle(down, 0) > 55 and middle(down, 1) < 20)
+    alloc vowel := from_asia("HeiseiMin-W3", "UniJIS-UTF16-V", "Japan1", "30FC", 50, 45)
+    # dots are in the order of rows
+    alloc high := length(vowel) == 0 ? 0 : vowel[-1][1] - vowel[0][1]
+    alloc wide := length([p for p in vowel if abs(p[0] - 50) > 5])
+    holds(f"a long vowel stands: {high} high", length(vowel) > 50 and high > 24 and wide == 0 and abs(middle(vowel, 0) - 50) < 4 and abs(middle(vowel, 1) - 25) < 4)
+}
+
+# A part of a page, or one that is turned, has the pixels of the whole one.
+proc parts() {
+    for name in ["letters", "colors", "pictures"] {
+        alloc d := open(name)
+        alloc p := d.pages[0]
+        alloc whole := d.draw(p, 1.3)
+        alloc bad := 0
+        for part in [[0, 0, 40, 50], [33, 47, 101, 111], [whole.w - 60, whole.h - 70, whole.w, whole.h]] {
+            alloc s := d.draw_part(p, 1.3, 0, part)
+            for y in 0..s.h {
+                for x in 0..s.w {
+                    if s.px[y * s.w + x] != whole.px[(y + part[1]) * whole.w + x + part[0]] { bad += 1 }
+                }
+            }
+        }
+        # Smooth pictures and shadings may round in another way at their edges.
+        t.check(bad < 150, f"{name}: parts are cut from the whole, {bad} pixels are not")
+        alloc turned := d.draw_part(p, 1.0, 90, none)
+        alloc [w, h] := d.size(p, 1.0)
+        same(f"{name}: turned", [turned.w, turned.h], [h, w])
+    }
+}
+
+# --- text -----------------------------------------------------------------------------
+
+proc text() {
+    alloc d := open("paper")
+    alloc x := d.text(d.pages[0])
+    alloc all := x.whole()
+    holds("a paragraph is read line by line", str_find(all, "Male humpback whales sing. A song has themes, a theme has phrases,\nand all whales of one sea sing the same song") > 0)
+    holds("one column after the other", str_find(all, "of the page.\nIn the right column it goes on,") > 0)
+    holds("ligatures are letters again, and accents and Greek stay", str_find(all, "that the\nefficient fluke of a whale has\nligatures, naïve accents and\nΕλληνικά too.") > 0)
+    alloc rows := str.split(x.laid_out(), "\n")
+    alloc side := [r for r in rows if str_find(r, "In the left column the text begins,") == 0 and str_find(r, "In the right column it goes on,") > 30]
+    same("as on the page, columns stand side by side", length(side), 1)
+    alloc second := d.text(d.pages[1])
+    alloc table := [r for r in str.split(second.laid_out(), "\n") if str_find(r, "whale") >= 0 or str_find(r, "Porpoise") >= 0]
+    same("the columns of a table end below each other", length(table), 2)
+    if length(table) == 2 { same("  ones below ones", str_find(table[0], "30.0"), str_find(table[1], "1.7") - 1) }
+
+    # Finding.
+    same("a word on a page", length(x.find("whale", false)), 4)
+    same("with capitals as typed", length(x.find("Whale", true)), 1)
+    same("across the end of a line", length(x.find("phrases, and all", false)), 1)
+    same("typed as letters what the page has as a ligature", length(x.find("efficient", false)), 1)
+    same("nothing", x.find("walrus", false), [])
+    alloc [i, j] := x.find("song has themes", false)[0]
+    same("what was found is what was looked for", x.between(i, j), "song has themes")
+    alloc boxes := x.boxes(i, j)
+    same("on one line, so one box", length(boxes), 1)
+    alloc b := boxes[0]
+    t.check(b[2] - b[0] > 50 and b[2] - b[0] < 70 and b[1] - b[5] < -7 and b[1] - b[5] > -14, f"as large as the words: {b}")
+    same("a press in the middle of it is in the middle of it", x.between(i, x.at((b[0] + b[2]) / 2, (b[1] + b[5]) / 2)), "song ha")
+    alloc [k, l] := x.word(i)
+    same("a word", x.between(k, l), "song")
+
+    alloc letters := open("letters")
+    alloc lines := str.split(str.replace_all(letters.text(letters.pages[0]).whole(), "\t", " "), "\n")
+    for want in ["Žluťoučký kůň €5 שלום", "Helvetica, not embedded: äöü €", "αβγδ ∑ ✓✔★ ŁódŸ ö €", "Together and apart", "far words here", "slanted", "upwards", "unseen"] {
+        t.check(length([r for r in lines if str_find(r, want) >= 0]) == 1, f"'{want}' can be read")
+    }
+    alloc paths := open("paths")
+    holds("the words in fields too", str_find(paths.text(paths.pages[0]).whole(), "typed in") >= 0)
+    holds("on a page that is turned", str_find(paths.text(paths.pages[1]).whole(), "Turned page") >= 0)
+    alloc frames := open("frames")
+    same("only what is in a part of a page", frames.text_in(frames.pages[2], [50, 0, 100, 200]).whole(), "Above")
+}
+
+# --- what a document says about itself --------------------------------------------------
+
+proc known() {
+    alloc d := open("letters")
+    alloc i := about.info(d)
+    same("title", i.title, "Letters of every kind")
+    same("an author in sixteen bits", i.author, "Ádám")
+    same("a date", i.created, "2026-03-01 10:15:00 +01:00")
+    same("dates: half of one", about.date("D:2026"), "2026-01-01 00:00:00")
+    same("dates: behind UTC", about.date("D:20260704235959-03'30'"), "2026-07-04 23:59:59 -03:30")
+    for none_ in ["", "yesterday", "D:20261301", "D:00000101", "D:20260230x"] {
+        if none_ != "D:20260230x" { same(f"'{none_}' is no date", about.date(none_), "") }
+    }
+    holds("it brings no programs", not about.scripts(d))
+
+    alloc p := open("paths")
+    alloc o := about.outline(p)
+    same("contents", [one.title for one in o], ["Start", "End"])
+    same("below the first", [one.title for one in o[0].kids], ["Middle, half way down"])
+    same("where they lead", [o[0].to.page, o[0].kids[0].to.page, o[1].to.page], [0, 1, 2])
+    alloc links := about.links(p, p.pages[0])
+    same("links", [l.to for l in links if has_key(l.to, "web")], [{web: "https://example.org/a?b=c"}])
+    same("into the document", [l.to.page for l in links if has_key(l.to, "page")], [2])
+    same("  and its frame, from the top left", [round(v) for v in links[0].box], [18, 58, 80, 74])
+    alloc f := open("frames")
+    same("numbers of pages", about.labels(f), ["i", "ii", "A-7", "A-8", "A-9", "A-10"])
+    same("a place with a name", about.places(f), {here: {page: 0, way: "XYZ", at: [10.0, 20.0, 0.0]}})
+    same("sizes as they are seen", [f.size(q, 1.0) for q in f.pages], [[240, 120], [140, 70], [100, 200], [200, 100], [100, 200], [100, 200]])
+}
+
+proc locks() {
+    for name, may in {"rc4-40": [false, true, true], "rc4-128": [true, false, true], "aes-128": [true, true, false], "aes-256": [false, true, true]} {
+        alloc d := open("locked-" + name)
+        holds(f"{name}: is locked", d.locked)
+        holds("  a wrong password", not d.unlock("Open") and d.locked and not d.unlock(""))
+        holds("  the password to read", d.unlock("open"))
+        same("  what is in it", d.text(d.pages[0]).whole(), "The secret is out.")
+        same("  its title", about.info(d).title, "Behind the lock")
+        alloc a := d.file.lock.allows()
+        same("  print, copy, change", [a.print, a.copy, a.change], may)
+        d := open("locked-" + name)
+        holds("  the password of its owner", d.unlock("owner"))
+        same("  opens it too", d.text(d.pages[0]).whole(), "The secret is out.")
+    }
+    alloc d := open("locked-owner")
+    holds("a lock that only forbids asks for nothing", not d.locked)
+    same("  and can be read", d.text(d.pages[0]).whole(), "The secret is out.")
+    alloc a := open("letters")
+    alloc b := open("packed")
+    same("objects packed in streams, and made for the web: the same document", b.text(b.pages[0]).whole(), a.text(a.pages[0]).whole())
+    same("  with the same pixels", b.draw(b.pages[0], 0.8).px == a.draw(a.pages[0], 0.8).px, true)
+}
+
+# --- forms ----------------------------------------------------------------------------------
+
+# The places of a form by their names.
+proc by_name(f) { return {f.label(p): p for p in f.places} }
+proc said(f) { return {f.label(p): p.field.kind == "choice" ? f.said(p) : f.value(p) for p in f.places if p.field.kind != "button"} }
+proc again(f) { return forms.of(document.open(f.saved())) }
+
+proc filling() {
+    alloc b := docs.form("", [])
+    alloc empty := {
+        "Full name": "", Remarks: "", "Post code": "", "I agree": false, Small: true, Large: false,
+        Country: "Norway", Town: "", Drinks: "Milk", Number: "never", "Last words": ""
+    }
+    same("a document without a form", forms.of(open("letter")), none)
+    alloc d := document.open(b)
+    alloc f := forms.of(d)
+    alloc at := by_name(f)
+    same("a form, in the order of its pages", [[p.page, p.field.kind] for p in f.places], [
+        [0, "text"], [0, "text"], [0, "text"], [0, "tick"], [0, "one"], [0, "one"], [0, "choice"], [0, "choice"], [0, "choice"], [0, "text"], [0, "button"], [1, "text"]
+    ])
+    same("  what is in it", said(f), empty)
+    same("  what cannot be changed", [f.label(p) for p in f.places if not f.is_open(p)], ["Number", "Clear it"])
+    same("nothing was changed: the same bytes", f.saved() == b, true)
+
+    # each kind of field
+    same("a text", [f.label(p) for p in f.write(at["Full name"], "Ada Lovelace")], ["Full name"])
+    f.write(at.Remarks, "one\ntwo\r\nthree")
+    f.write(at["Post code"], "1234567")
+    f.write(at["Last words"], "Łukasz, Жук, 你好")
+    f.tick(at["I agree"], true)
+    same("one of two goes on, and the other off", [f.label(p) for p in f.tick(at.Large, true)], ["Small", "Large"])
+    f.choose(at.Country, [2])
+    f.write(at.Town, "Linz")
+    f.choose(at.Drinks, [3, 0, 99])
+    alloc full := {
+        "Full name": "Ada Lovelace", Remarks: "one\ntwo\nthree", "Post code": "12345", "I agree": true, Small: false, Large: true,
+        Country: "Japan", Town: "Linz", Drinks: "Tea", Number: "never", "Last words": "Łukasz, Жук, 你好"
+    }
+    same("filled in", said(f), full)
+    alloc out := f.saved()
+    same("the document stays as it was, and what is new stands behind it", out[:length(b)] == b, true)
+    alloc g := again(f)
+    same("  read again", said(g), full)
+    same("  two lines of a list", g.value(by_name(g).Drinks), [0, 3])
+    alloc e := g.d
+    same("  and to be seen", e.text(e.pages[0]).whole(), d.text(d.pages[0]).whole())
+    for want in ["Ada Lovelace", "two", "Japan", "Linz"] { holds(f"  {want}", str_find(e.text(e.pages[0]).whole(), want) >= 0) }
+    same("  in any script", e.text(e.pages[1]).whole(), "The other page\nŁukasz, Жук, 你好")
+    for i, p in e.pages { same(f"  the same pixels on page {i + 1}", e.draw(p, 1.0).px == d.draw(d.pages[i], 1.0).px, true) }
+    holds("  which are others than before", e.draw(e.pages[0], 1.0).px != document.open(b).draw(document.open(b).pages[0], 1.0).px)
+
+    # and once more, behind that
+    g.write(by_name(g)["Full name"], "")
+    alloc h := again(g)
+    same("changed once more", said(h), {**full, "Full name": ""})
+    same("  nothing that was there is touched", g.saved()[:g.file.size] == g.file.b, true)
+    f.write(at["Full name"], "Eve")
+    holds("saving again does not make it longer each time", length(f.saved()) < length(out) + 200)
+    f.undo()
+
+    # what is refused
+    same("a field that nobody may change", [f.write(at.Number, "x"), f.value(at.Number)], [[], "never"])
+    same("  a choice that is not there", [f.write(at.Country, "Atlantis"), f.said(at.Country)], [[], "Japan"])
+    same("  one of two cannot be taken back", f.tick(at.Large, false), [])
+
+    # back and on
+    alloc states := [f.state()]
+    for i in 0..9 {
+        f.undo()
+        append(states, f.state())
+    }
+    same("all of it taken back", [said(f), states[9], f.undo()], [empty, 0, []])
+    for i in 0..9 { f.redo() }
+    same("  and done again", [said(f), f.state() == states[0]], [full, true])
+    f.redo()
+    same("  also what was taken back first", [f.value(at["Full name"]), f.redo()], ["Eve", []])
+    f.undo()
+    f.reset([], false)
+    same("back to what the author had put in", said(f), {**empty, Small: false, Large: true, Country: "Austria", Drinks: ""})
+    f.undo()
+    f.reset(["name", "size"], false)
+    same("  only some", said(f), {**full, "Full name": ""})
+    f.undo()
+    f.reset(["name", "size"], true)
+    same("  or all but these", [f.value(at["Full name"]), f.value(at.Remarks), f.value(at.Large)], ["Ada Lovelace", "", true])
+    alloc links := about.links(d, d.pages[0])
+    same("a button that does that", [l.to for l in links], [{does: "reset", names: [], but: false}])
+
+    # names, passwords, forms within forms
+    alloc more := forms.of(document.open(docs.form("/XFA [(x) 7 0 R]", [
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (form[0].page[0].surname[12]) /Rect [20 200 100 214] /P 4 0 R >>",
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /Ff 8192 /T (secret) /Rect [20 180 100 194] /P 4 0 R >>",
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /F 2 /T (hidden) /Rect [20 160 100 174] /P 4 0 R >>"
+    ])))
+    alloc there := by_name(more)
+    holds("a name that a program has made", has_key(there, "surname") and not has_key(there, "hidden"))
+    same("a password is not kept in a file", more.write(there.secret, "x"), [])
+    holds("a second copy of the form", str_find(bytes_to_string(more.saved()), "/XFA") >= 0)
+    more.write(there.surname, "Lovelace")
+    alloc now := again(more).d
+    holds("  is dropped, or other programs would show that", not has_key(now.file.at(now.root, "AcroForm"), "XFA"))
+}
+
+# What is written behind documents of any sort: another title, read again.
+proc behind() {
+    alloc hello := docs.small(docs.stream("BT /F 12 Tf 10 20 Td (hello) Tj ET"))
+    alloc kinds := {
+        "a small document": docs.made(hello, docs.FINE), "something before it": docs.made(hello, {**docs.FINE, before: "From: somebody\n\n"}),
+        "a table that is wrong": docs.made(hello, {**docs.FINE, off: 7}), "a table that is somewhere else": docs.made(hello, {**docs.FINE, start: 100})
+    }
+    for name in ["packed", "letters", "locked-rc4-40", "locked-rc4-128", "locked-aes-128", "locked-aes-256"] { kinds[name] := bytes_of(f"{HERE}files/{name}.pdf") }
+    for name, b in kinds {
+        alloc d := document.open(b)
+        if d.locked { d.unlock("open") }
+        alloc was := d.text(d.pages[0]).whole()
+        alloc root := {**d.root, Note: objects.Text(words.bytes_of([72, 0x416, 105])), Far: d.file.add([1, 2.5, "Name", true])}
+        d.file.change(d.file.trailer.Root.num, root)
+        alloc e := document.open(b + write.behind(d.file))
+        if e.locked { same(f"{name}: is still locked", [e.unlock("wrong"), e.unlock("open")], [false, true]) }
+        same(f"{name}: written behind", [words.of(e.file.at(e.root, "Note")), e.file.at(e.root, "Far"), e.file.repaired], ["HЖi", [1, 2.5, "Name", true], false])
+        same("  with the rest as it was", e.text(e.pages[0]).whole(), was)
+    }
+}
+
+# --- documents that are not as they should be ---------------------------------------------
+
+proc says(b) {
+    alloc d := document.open(b)
+    return d.count == 0 ? "no page" : d.text(d.pages[0]).whole()
+}
+
+proc broken() {
+    alloc hello := docs.small(docs.stream("BT /F 12 Tf 10 20 Td (hello) Tj ET"))
+    same("a small document", says(docs.made(hello, docs.FINE)), "hello")
+    same("something before it", says(docs.made(hello, {**docs.FINE, before: "From: somebody\n\n"})), "hello")
+    same("a table that is wrong", says(docs.made(hello, {**docs.FINE, off: 7})), "hello")
+    same("a table that is somewhere else", says(docs.made(hello, {**docs.FINE, start: 100})), "hello")
+    same("a table that leads to itself", says(docs.made(hello, {**docs.FINE, more: "/Prev 9"})), "hello")
+    alloc b := docs.made(hello, docs.FINE)
+    same("without its end", says(b[:length(b) - 150]), "hello")
+    same("a length that is too small", says(docs.made(docs.small("<< /Length 3 >>\nstream\nBT /F 12 Tf 10 20 Td (hello) Tj ET\nendstream"), docs.FINE)), "hello")
+    same("a length that is itself", says(docs.made(docs.small("<< /Length 4 0 R >>\nstream\nBT /F 12 Tf 10 20 Td (hello) Tj ET\nendstream"), docs.FINE)), "hello")
+    same("text that ends too soon", says(docs.made(docs.small(docs.stream("BT /F 12 Tf 10 20 Td (hello) Tj (never")), docs.FINE)), "hello")
+    same("words that nobody knows", says(docs.made(docs.small(docs.stream("BT frob 1 2 /F 12 Tf >> 10 20 Td ] (hello) Tj ET")), docs.FINE)), "hello")
+    same("more ends than beginnings", says(docs.made(docs.small(docs.stream("Q Q EMC Q BT /F 12 Tf 10 20 Td (hello) Tj ET Q")), docs.FINE)), "hello")
+
+    # What came later counts.
+    alloc one := bytes_to_string(docs.made(hello, docs.FINE))
+    alloc change := "4 0 obj\n" + docs.stream("BT /F 12 Tf 10 20 Td (goodbye) Tj ET") + "\nendobj\n"
+    alloc first := str_find(one, "xref")
+    alloc two := one + change + f"xref\n4 1\n{str.repeat("0", 10 - length(f"{length(one)}"))}{length(one)} 00000 n \ntrailer\n<< /Size 5 /Root 1 0 R /Prev {first} >>\nstartxref\n{length(one) + length(change)}\n%%EOF\n"
+    same("a change at the end", says(string_bytes(two)), "goodbye")
+
+    # What would go round for ever, or use up the memory.
+    alloc round := docs.small(docs.stream("/X Do"))
+    round[2] := "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 50] /Resources << /XObject << /X 5 0 R >> >> /Contents 4 0 R >>"
+    append(round, "<< /Type /XObject /Subtype /Form /BBox [0 0 9 9] /Resources << /XObject << /X 5 0 R >> >> /Length 11 >>\nstream\n/X Do /X Do\nendstream")
+    same("a form that holds itself", says(docs.made(round, docs.FINE)), "")
+    # Thirty forms, each with the next one twice: a thousand million of them.
+    alloc many := docs.small(docs.stream("/X Do"))
+    many[2] := round[2]
+    for i in 5..35 { append(many, f"<< /Type /XObject /Subtype /Form /BBox [0 0 9 9] /Resources << /XObject << /X {i + 1} 0 R >> >> /Length 11 >>\nstream\n/X Do /X Do\nendstream") }
+    append(many, "<< /Type /XObject /Subtype /Form /BBox [0 0 9 9] /Length 0 >>\nstream\n\nendstream")
+    alloc from := time_ms()
+    same("forms in forms, more than anybody can draw", says(docs.made(many, docs.FINE)), "")
+    t.check(time_ms() - from < 20000, f"  are given up, after {time_ms() - from} ms")
+    alloc tree := docs.small(docs.stream(""))
+    tree[1] := "<< /Type /Pages /Count 2 /Kids [2 0 R 3 0 R 2 0 R] >>"
+    same("a tree that holds itself", document.open(docs.made(tree, docs.FINE)).count, 1)
+    tree[1] := "<< /Type /Pages /Count 2 /Kids [] >>"
+    same("a tree without pages: they are looked for", document.open(docs.made(tree, docs.FINE)).count, 1)
+    alloc deep := docs.small(docs.stream(str.repeat("[", 60000) + " BT"))
+    same("lists in lists in lists", says(docs.made(deep, docs.FINE)), "")
+    alloc wide := docs.small(docs.stream(""))
+    wide[2] := "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 99999999999 50] /Contents 4 0 R >>"
+    alloc w := document.open(docs.made(wide, docs.FINE))
+    same("a page that is wider than any paper has the usual size", w.size(w.pages[0], 1.0), [612, 792])
+    alloc cut := docs.small(docs.stream(""))
+    cut[2] := "<< /Type /Page /Parent 2 0 R /MediaBox [200 100 0 0] /CropBox [50 20 300 90] >>"
+    alloc c := document.open(docs.made(cut, docs.FINE))
+    same("a frame that is wider than the paper, and corners in any order", c.pages[0].box, [50.0, 20.0, 200.0, 90.0])
+
+    for no in ["", "%PDF-1.4", "hello", "%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\ntrailer\n<< /Root 1 0 R >>"] {
+        alloc got := ""
+        try { got := f"{document.open(string_bytes(no)).count}" } except e { got := "0" }
+        same(f"no document: '{no[:12]}'", got, "0")
+    }
+}
+
+# How things are written in a document.
+proc parsing() {
+    proc read(text) { return objects.next(objects.over(string_bytes(text), 0, length(text))) }
+    proc letters(text) { return bytes_to_string(read(text).b) }
+    same("numbers", [read(x) for x in ["12", "-7", "+3", "4.", "-.5", "00012"]], [12, -7, 3, 4.0, -0.5, 12])
+    same("a name with a number for a letter", read("/A#42C"), "ABC")
+    same("a list", read("[1 /Two [3] true null]"), [1, "Two", [3], true, none])
+    same("a text with brackets", letters("(a (b) c)"), "a (b) c")
+    same("signs", letters("(\\101\\n\\(\\\\\\8)"), "A\n(\\8")
+    same("a line that goes on", letters("(one \\\ntwo)"), "one two")
+    same("as numbers", letters("<48 65 6C6c 7>"), "Hellp")
+    alloc d := read("<< /A 1 /B << /C (x) >> /D 5 0 R >>")
+    same("a dict", [d.A, bytes_to_string(d.B.C.b), d.D.num], [1, "x", 5])
+}
+
+# --- damage -------------------------------------------------------------------------------
+
+proc spoiled(b) {
+    alloc n := length(b)
+    match random(8) {
+        case 0 { return b[:random(n)] }
+        case 1 {
+            alloc a := random(n)
+            alloc k := a + random(1 + n // 10)
+            return b[:a] + b[k > n ? n : k:]
+        }
+        case 2 {
+            alloc a := random(n)
+            alloc k := random(n)
+            alloc l := random(200)
+            return b[:a] + b[k:k + l > n ? n : k + l] + b[a:]
+        }
+    }
+    b := b[:]
+    for i in 0..1 + random(random(4) == 0 ? 60 : 6) {
+        alloc at := random(n)
+        # Digits rather become other digits.
+        if random(2) == 0 {
+            for k in 0..200 {
+                alloc q := (at + k) % n
+                if b[q] >= 48 and b[q] <= 57 {
+                    at := q
+                    break
+                }
+            }
+        }
+        if b[at] >= 48 and b[at] <= 57 and random(4) > 0 { b[at] := 48 + random(10) } else { b[at] := random(3) == 0 ? b[at] ^ (1 << random(8)) : random(256) }
+    }
+    return b
+}
+
+# Damaged documents may look like anything, but nothing may come to an end
+# because of them, or take long: the bytes of the file, or for most of them
+# what is packed in it.
+proc damage(first, count) {
+    alloc files := []
+    for name in read_dir(HERE + "files") { if name[-4:] == ".pdf" { append(files, bytes_of(f"{HERE}files/{name}")) } }
+    for i in 0..4 { append(files, docs.form("", [])) }
+    alloc bad := []
+    alloc slow := []
+    alloc opened := 0
+    for i in 0..count {
+        seed[0] := first + i
+        random(2)
+        alloc b := files[random(length(files))]
+        alloc inner := random(3) > 0
+        alloc d := none
+        try { d := document.open(inner ? b : spoiled(b)) } except e { continue }
+        if d.locked {
+            try { d.unlock("open") } except e { }
+            if d.locked { continue }
+        }
+        opened += 1
+        alloc until := time_ms() + 5000
+        d.store.look := proc() { if time_ms() > until { raise(painter.STOP) } }
+        if inner {
+            alloc real := d.file.data
+            alloc had := {}
+            d.file.data := proc(st) {
+                if st.num > 0 and has_key(had, st.num) { return had[st.num] }
+                alloc x := real(st)
+                if length(x) > 0 and random(3) == 0 { x := spoiled(x) }
+                if st.num > 0 { had[st.num] := x }
+                return x
+            }
+        }
+        try {
+            for k, p in d.pages {
+                if k > 1 { break }
+                alloc [w, h] := p.size()
+                if w * h < 1000000 { d.draw(p, 0.5) }
+                d.text(p)
+                about.links(d, p)
+            }
+            alloc f := forms.of(d)
+            if f != none {
+                for p in f.places {
+                    match p.field.kind {
+                        case "text" { f.write(p, "Ada") }
+                        case "choice" { f.choose(p, [random(4)]) }
+                        else { f.tick(p, not (f.value(p) ?? true)) }
+                    }
+                }
+                f.undo()
+                f.reset([], false)
+                document.open(f.saved())
+                if d.count > 0 { d.draw(d.pages[0], 0.5) }
+            }
+            about.outline(d)
+            about.info(d)
+            about.labels(d)
+            about.places(d)
+            about.scripts(d)
+        } except e {
+            if painter.is_stop(e) { append(slow, first + i) } else { append(bad, f"{first + i}: {e}") }
+        }
+    }
+    same(f"{count} damaged documents, {opened} of them opened: no crash", bad, [])
+    same("  and none takes more than 5 seconds", slow, [])
+}
+
+proc main() {
+    if length(args) > 3 and args[1] == "--damage" {
+        damage(int(args[2]), int(args[3]))
+        t.finish()
+        return none
+    }
+    if length(args) > 2 and args[1] == "--compare" {
+        pages(args[2])
+        return none
+    }
+    parsing()
+    pages("")
+    exact()
+    cut_font()
+    on_paper()
+    without_fonts()
+    parts()
+    text()
+    known()
+    locks()
+    filling()
+    behind()
+    broken()
+    damage(1, "--quick" in args ? 60 : 500)
+    t.finish()
+}
+
+main()

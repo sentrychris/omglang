@@ -1,0 +1,442 @@
+;;;omg
+
+# tools/pdf/forms.omg
+#
+# Forms (ISO 32000, 12.7): the fields that somebody can fill in, and how to do it.
+#
+#     alloc f := forms.of(d)                   # none when the document has no form
+#     for p in f.places { ... }                # each place of a field on a page, see Place
+#     f.write(p, "Ada Lovelace")               # a text, or what is typed into a choice
+#     f.tick(p, true)                          # a box to tick, or one of several
+#     f.choose(p, [2])                         # lines of a list, counted from 0
+#     f.undo()                                 # and f.redo()
+#     f.saved()                                # the whole document with that in it, as bytes
+#
+# All that change something return the places that look different now.
+#
+# What a field has been filled with is drawn as well, so that every program shows it. The
+# small programs that documents bring with them to add up sums or to check a date are not
+# run: such fields are filled in by hand like all others.
+
+import "embed.omg" as embed
+import "looks.omg" as looks
+import "objects.omg" as objects
+import "words.omg" as words
+import "write.omg" as write
+
+# What it says when a form cannot be filled in.
+alloc CLOSED := "The author of this document does not allow it to be filled in."
+
+# A field, which may have several places.
+class Field {
+    proc init(name, kind, bits) {
+        self.name := name
+        self.kind := kind                      # "text", "tick", "one", "choice", "button" or "sign"
+        self.bits := bits
+        self.nodes := []                       # [dict, what has to be written with it, its mark]
+        self.places := []
+    }
+    proc has(bit) { return (self.bits & bit) != 0 }
+    # Is the place the field itself, and not something below it?
+    proc is_node(p) {
+        for n in self.nodes { if n[2] == p.mark { return true } }
+        return false
+    }
+}
+
+# Where a field is to be seen.
+class Place {
+    proc init(field, a, held, page, box) {
+        self.field := field
+        self.a := a
+        self.held := held                      # [number, object]: what has changed with it
+        self.page := page                      # counted from 0
+        self.box := box                        # in points from the lower left of the paper
+        self.mark := ""                        # tells dictionaries apart that hold the same
+        self.id := 0
+        self.on := ""                          # what a button to tick is called while it is on
+        self.look := none                      # the drawing that was made here
+    }
+}
+
+proc of(d) {
+    if type_of(looks.form_of(d.file)) != 6 { return none }
+    alloc f := Form(d)
+    return length(f.places) == 0 ? none : f
+}
+
+class Form {
+    proc init(d) {
+        self.d := d
+        self.file := d.file
+        self.places := []
+        self.fields := []
+        self.named := {}
+        self.changed := false
+        self.steps := []                       # what was done, as {id, list: [[field, what it held, what it holds], ...]}
+        self.undone := []
+        self.serial := 0
+        self.signed := false                   # did somebody sign it already?
+        self.closed := d.file.lock != none and not d.file.lock.allows().fill
+        self.e := embed.Embedder(proc(v) { return d.file.add(v) })
+        for i in 0..length(d.pages) {
+            try { self.gather(i) } except e { }
+        }
+    }
+
+    proc gather(n) {
+        alloc file := self.file
+        alloc page := self.d.pages[n]
+        if not has_key(page.d, "Annots") { return none }
+        alloc list := file.at(page.d, "Annots")
+        if type_of(list) != 5 { return none }
+        alloc from := _held(file, page.d.Annots, [page.ref, page.d], list)
+        alloc found := []
+        for i, v in list {
+            try {
+                alloc a := file.get(v)
+                if type_of(a) != 6 or file.at(a, "Subtype") != "Widget" { continue }
+                alloc bits := file.at(a, "F")
+                alloc box := self.d.rect(file.at(a, "Rect"))
+                alloc held := _held(file, v, from, a)
+                alloc mark := _mark(v, f"{n}/{i}")
+                alloc field := self.field_of(a, held, mark)
+                if field == none { continue }
+                alloc p := Place(field, a, held, n, box)
+                p.mark := mark
+                if field.kind in ["tick", "one"] { p.on := looks.name_on(file, a) }
+                append(field.places, p)
+                # What is hidden goes along with the others of its field, but nobody can reach it.
+                if box == none or type_of(bits) == 2 and (bits & 0x23) != 0 { continue }
+                append(found, p)
+            } except e { }
+        }
+        # In the order in which the Tab key goes through them.
+        alloc way := file.at(page.d, "Tabs")
+        if way in ["R", "C"] { found := _in_rows(found, way == "C") }
+        for p in found {
+            p.id := length(self.places)
+            append(self.places, p)
+        }
+        return none
+    }
+
+    # The field that a place on a page belongs to: its name is made of those of all above it.
+    proc field_of(a, held, mark) {
+        alloc file := self.file
+        alloc parts := []
+        alloc node := none
+        alloc own_held := held
+        alloc own_mark := mark
+        alloc at := a
+        for i in 0..20 {
+            if type_of(at) != 6 { break }
+            if has_key(at, "T") {
+                if node == none { node := [at, held, mark] }
+                parts := [words.of(file.at(at, "T")), *parts]
+            }
+            if not has_key(at, "Parent") { break }
+            alloc up := file.get(at.Parent)
+            held := _held(file, at.Parent, held, up)
+            mark := _mark(at.Parent, mark + "/")
+            at := up
+        }
+        if node == none { node := [a, own_held, own_mark] }
+        alloc bits := looks.flags(file, a)
+        alloc kind := ""
+        match looks.given(file, a, "FT") {
+            case "Tx" { kind := "text" }
+            case "Ch" { kind := "choice" }
+            case "Sig" { kind := "sign" }
+            case "Btn" { kind := (bits & looks.PUSH) != 0 ? "button" : (bits & looks.ROUND) != 0 ? "one" : "tick" }
+            else { return none }
+        }
+        alloc name := list_join(parts, ".")
+        alloc f := none
+        # Two fields with the same name are one.
+        if name != "" and has_key(self.named, name) and self.named[name].kind == kind { f := self.named[name] } else {
+            f := Field(name, kind, bits)
+            append(self.fields, f)
+            if name != "" { self.named[name] := f }
+        }
+        alloc known := false
+        for n in f.nodes { if n[2] == node[2] { known := true } }
+        if not known { append(f.nodes, node) }
+        if kind == "sign" and type_of(looks.given(file, a, "V")) == 6 { self.signed := true }
+        return f
+    }
+
+    # --- what is in it ---
+
+    # May the user change this one?
+    proc is_open(p) {
+        alloc f := p.field
+        if self.closed or f.has(looks.READ_ONLY) or f.kind in ["sign", "button"] { return false }
+        if f.kind == "text" and (f.has(looks.SECRET) or f.has(looks.FILE)) { return false }       # neither may be kept in a file
+        return not f.kind in ["tick", "one"] or p.on != ""
+    }
+    # For people: what the author calls it, or else the last part of its name. Programs that
+    # make forms number these, as in "form[0].page[0].surname[0]".
+    proc label(p) {
+        alloc says := words.of(looks.given(self.file, p.a, "TU"))
+        if says != "" { return says }
+        alloc name := p.field.name
+        alloc from := 0
+        for i in 0..length(name) - 1 { if name[i] == "." { from := i + 1 } }
+        alloc end := length(name)
+        if end > from + 3 and name[end - 1] == "]" {
+            alloc at := end - 2
+            loop at > from and name[at] >= "0" and name[at] <= "9" { at -= 1 }
+            if at > from and at < end - 2 and name[at] == "[" { end := at }
+        }
+        return name[from:end]
+    }
+    # A text, whether it is ticked, or the numbers of what is chosen.
+    proc value(p) {
+        alloc file := self.file
+        match p.field.kind {
+            case "text" { return _string(looks.clean(looks.shown(file, p.a), p.field.has(looks.MANY))) }
+            case "tick", "one" { return p.on != "" and file.at(p.a, "AS") == p.on }
+            case "choice" { return looks.chosen(file, p.a, looks.options(file, p.a)) }
+        }
+        return none
+    }
+    # What a choice shows: also what is not in its list.
+    proc said(p) { return _string(looks.clean(looks.shown(self.file, p.a), false)) }
+    proc options(p) { return [_string(looks.clean(o[1], false)) for o in looks.options(self.file, p.a)] }
+    # How large its letters are, in points; 0 when they are as large as there is room.
+    proc size(p) { return looks.manner(self.file, p.a).size }
+    # Does what is written there stand at the right?
+    proc at_right(p) { return looks.side_of(self.file, p.a) == 2 }
+    # Does the document work something out from what is filled in? That is not done here.
+    proc has_sums() {
+        alloc list := self.file.at(looks.form_of(self.file), "CO")
+        return type_of(list) == 5 and length(list) > 0
+    }
+    # At most so many letters, 0 for any number.
+    proc most(p) {
+        alloc v := looks.given(self.file, p.a, "MaxLen")
+        return type_of(v) == 2 and v > 0 ? v : 0
+    }
+
+    # --- filling it in ---
+
+    proc write(p, text) {
+        alloc f := p.field
+        if not self.is_open(p) { return [] }
+        alloc cps := looks.clean([ascii(c) for c in text], f.has(looks.MANY))
+        alloc most := self.most(p)
+        if f.kind == "text" and most > 0 and length(cps) > most { cps := cps[:most] }
+        if f.kind == "choice" {
+            for i, o in looks.options(self.file, p.a) { if o[1] == cps { return self.choose(p, [i]) } }
+            if not f.has(looks.FREE) or not f.has(looks.COMBO) { return [] }
+        }
+        return self.step(f, [length(cps) == 0 ? none : objects.Text(words.bytes_of(cps)), none])
+    }
+
+    proc choose(p, list) {
+        alloc f := p.field
+        if not self.is_open(p) or f.kind != "choice" { return [] }
+        alloc all := looks.options(self.file, p.a)
+        list := write.in_order([i for i in list if i >= 0 and i < length(all)])
+        if length(list) > 1 and not f.has(looks.SEVERAL) { list := list[:1] }
+        alloc kept := [objects.Text(words.bytes_of(all[i][0])) for i in list]
+        return self.step(f, [length(kept) == 0 ? none : length(kept) == 1 ? kept[0] : kept, f.has(looks.COMBO) or length(list) == 0 ? none : list])
+    }
+
+    proc tick(p, on) {
+        alloc f := p.field
+        if not self.is_open(p) or not f.kind in ["tick", "one"] or on == self.value(p) { return [] }
+        # One of several cannot be taken back, only exchanged.
+        if not on and f.kind == "one" and f.has(looks.STAYS) { return [] }
+        return self.step(f, on ? [p] : [])
+    }
+
+    # What a field holds: [V, I] of a text or a choice, or the places that are ticked.
+    proc held(f) {
+        if f.kind in ["tick", "one"] { return [p for p in f.places if self.value(p)] }
+        alloc d := f.nodes[0][0]
+        return [looks.given(self.file, d, "V"), self.file.at(d, "I")]
+    }
+    proc set(f, what) {
+        if f.kind in ["tick", "one"] { return self.set_on(f, what) }
+        return self.put(f, what[0], what[1])
+    }
+    proc step(f, what) { return self.steps_for([[f, what]]) }
+    # list: [[field, what it is to hold], ...]
+    proc steps_for(list) {
+        self.serial += 1
+        append(self.steps, {id: self.serial, list: [[f, self.held(f), what] for [f, what] in list]})
+        self.undone := []
+        return self.set_all(list)
+    }
+    proc set_all(list) {
+        alloc out := []
+        for [f, what] in list { for p in self.set(f, what) { append(out, p) } }
+        return out
+    }
+    proc undo() {
+        if length(self.steps) == 0 { return [] }
+        alloc s := list_pop(self.steps)
+        append(self.undone, s)
+        return self.set_all([[f, was] for [f, was, _] in s.list])
+    }
+    proc redo() {
+        if length(self.undone) == 0 { return [] }
+        alloc s := list_pop(self.undone)
+        append(self.steps, s)
+        return self.set_all([[f, now] for [f, _, now] in s.list])
+    }
+    # Back to what the author has put into the fields: into those with these names (with one
+    # of these in front, for a whole group of them), into all but those, or into all.
+    proc reset(names, but) {
+        alloc list := []
+        for f in self.fields {
+            if f.has(looks.READ_ONLY) or self.closed or f.kind in ["sign", "button"] or length(f.places) == 0 { continue }
+            alloc named := false
+            for n in names { if f.name == n or f.name[:length(n) + 1] == n + "." { named := true } }
+            if length(names) > 0 and named == but { continue }
+            alloc first := looks.given(self.file, f.nodes[0][0], "DV")
+            alloc what := [first, none]
+            if f.kind in ["tick", "one"] { what := [p for p in f.places if p.on != "" and p.on == first] }
+            if f.kind == "choice" and not f.has(looks.COMBO) {
+                alloc a := {**f.places[0].a, V: first}
+                if has_key(a, "I") { dict_delete(a, "I") }
+                alloc nums := first == none ? [] : looks.chosen(self.file, a, looks.options(self.file, a))
+                what[1] := length(nums) == 0 ? none : nums
+            }
+            append(list, [f, what])
+        }
+        return length(list) == 0 ? [] : self.steps_for(list)
+    }
+    # A number for what all of the form holds now: the same again after undo() as before.
+    proc state() { return length(self.steps) == 0 ? 0 : self.steps[length(self.steps) - 1].id }
+
+    proc put(f, v, nums) {
+        self.begin()
+        for [d, held, _] in f.nodes {
+            if v == none { dict_delete(d, "V") } else { d.V := v }
+            if has_key(d, "I") { dict_delete(d, "I") }
+            if nums != none { d.I := nums }
+            # the same text with bold words and the like, which it no longer is
+            if has_key(d, "RV") { dict_delete(d, "RV") }
+            self.file.change(held[0], held[1])
+        }
+        for p in f.places {
+            if not f.is_node(p) { for k in ["V", "I", "RV"] { if has_key(p.a, k) { dict_delete(p.a, k) } } }
+            self.draw(p)
+        }
+        return self.done(f.places)
+    }
+
+    # `list`: what the user has ticked; those that go along with it are ticked too.
+    proc set_on(f, list) {
+        self.begin()
+        alloc file := self.file
+        for [d, held, _] in f.nodes {
+            d.V := length(list) > 0 ? list[0].on : "Off"
+            file.change(held[0], held[1])
+        }
+        alloc out := []
+        for q in f.places {
+            # Those of the same name go together, but for circles, unless they say so.
+            alloc now := false
+            for p in list { if q.on == p.on and (q.mark == p.mark or f.kind == "tick" or f.has(looks.TOGETHER)) { now := true } }
+            alloc was := file.at(q.a, "AS") == q.on
+            if not f.is_node(q) and has_key(q.a, "V") { dict_delete(q.a, "V") }
+            q.a.AS := now ? q.on : "Off"
+            self.draw_button(q)
+            file.change(q.held[0], q.held[1])
+            if now != was { append(out, q) }
+        }
+        return self.done(out)
+    }
+
+    # Before the first change: what holds a second copy of the form is dropped, because other
+    # programs would show that one.
+    proc begin() {
+        if self.changed { return none }
+        self.changed := true
+        alloc file := self.file
+        alloc root := file.at(file.trailer, "Root")
+        alloc form := file.at(root, "AcroForm")
+        if has_key(form, "XFA") {
+            dict_delete(form, "XFA")
+            alloc held := _held(file, root.AcroForm, _held(file, file.trailer.Root, [-1, root], root), form)
+            if held[0] >= 0 { file.change(held[0], held[1]) }
+        }
+        return none
+    }
+
+    proc draw(p) {
+        alloc file := self.file
+        if p.box == none { return none }
+        self.take(p, looks.of(file, p.a, p.box, self.e, none))
+        p.a.AP := {N: objects.Ref(p.look, 0)}
+        return file.change(p.held[0], p.held[1])
+    }
+    # One object for each place, however often it changes.
+    proc take(p, st) {
+        if p.look == none { p.look := self.file.add(st).num } else {
+            st.num := p.look
+            self.file.change(p.look, st)
+        }
+        return none
+    }
+    # Buttons mostly bring both of their looks with them.
+    proc draw_button(p) {
+        alloc file := self.file
+        alloc on := file.at(file.at(p.a, "AP"), "N")
+        if type_of(on) == 6 and on is not objects.Stream and file.at(on, p.on) is objects.Stream or p.box == none { return none }
+        alloc both := {}
+        for [name, now] in [[p.on, true], ["Off", false]] { both[name] := file.add(looks.of(file, p.a, p.box, self.e, now)) }
+        p.a.AP := {N: both}
+        return none
+    }
+    proc done(places) {
+        if self.e.finish() {
+            # A font has more letters than before: what was read of it is old.
+            for _, c in self.e.carried {
+                for r in [c.ref, c.below.FontDescriptor] {
+                    alloc key := f"{r.num}"
+                    if has_key(self.d.store.fonts, key) { dict_delete(self.d.store.fonts, key) }
+                }
+                for st in [c.file, c.texts] { self.file.change(st.num, st) }
+            }
+        }
+        alloc pages := {}
+        for p in places { pages[p.page] := true }
+        self.d.forget_text(pages)
+        return [p for p in places if p.box != none]
+    }
+
+    # --- the document with all that ---
+
+    proc saved() { return self.changed ? self.file.b + write.behind(self.file) : self.file.b }
+}
+
+# What has to be written anew when `v`, which stands in `outer`, is no longer the same.
+proc _held(file, v, outer, value) { return type_of(v) == 6 and v is objects.Ref ? [v.num, value] : outer }
+
+proc _mark(v, other) { return type_of(v) == 6 and v is objects.Ref ? f"{v.num}" : other }
+
+proc _string(cps) { return list_join([chr(c) for c in cps], "") }
+
+# From top to bottom, and from left to right in what stands on one line.
+proc _in_rows(list, columns) {
+    alloc out := []
+    for p in list {
+        alloc i := length(out)
+        loop i > 0 and _before(p.box, out[i - 1].box, columns) { i -= 1 }
+        out := [*out[:i], p, *out[i:]]
+    }
+    return out
+}
+proc _before(a, b, columns) {
+    if columns {
+        if a[0] >= b[2] or b[0] >= a[2] { return a[0] < b[0] }
+        return a[3] > b[3]
+    }
+    if a[1] >= b[3] or b[1] >= a[3] { return a[3] > b[3] }
+    return a[0] < b[0]
+}

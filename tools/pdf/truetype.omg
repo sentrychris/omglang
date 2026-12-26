@@ -1,0 +1,340 @@
+;;;omg
+
+# tools/pdf/truetype.omg
+#
+# TrueType fonts as documents carry them: only the letters that are used, and
+# often without the tables that say what is what. The outlines are read by
+# draw/font.omg; this finds out which of them to draw.
+#
+#     alloc t := truetype.parse(bytes)      # none if it is not one
+#     truetype.lookup(t, t.unicode, 65)     # which outline; 0 when it has none
+#     truetype.outline(t, g)                # a path as in cff.omg
+
+import "cff.omg" as cff
+import "../draw/truetype.omg" as inside
+
+proc _u16(b, p) { return p + 1 < length(b) ? (b[p] << 8) | b[p + 1] : 0 }
+proc _u32(b, p) { return (_u16(b, p) << 16) | _u16(b, p + 2) }
+
+proc parse(b) {
+    try { return _parse(b) } except e { return none }
+}
+
+proc _parse(b) {
+    if length(b) < 12 { return none }
+    alloc base := 0
+    alloc kind := _u32(b, 0)
+    if kind == 0x74746366 {
+        base := _u32(b, 12)
+        kind := _u32(b, base)
+    }
+    if not kind in [0x00010000, 0x74727565, 0x4F54544F, 0x00020000] { return none }
+    alloc t := {}
+    for i in 0.._u16(b, base + 4) {
+        alloc p := base + 12 + i * 16
+        if p + 16 > length(b) { break }
+        alloc name := bytes_to_string(b[p:p + 4])
+        alloc at := _u32(b, p + 8)
+        if at < length(b) { t[name] := at }
+    }
+    alloc out := {
+        b: b, tables: t, units: 1000, ng: 0, nhm: 0, long: false, glyf: 0, loca: 0, hmtx: 0,
+        unicode: none, symbol: none, mac: none, names: none, cff: none, back: none
+    }
+    if has_key(t, "head") {
+        out.units := _u16(b, t["head"] + 18)
+        out.long := _u16(b, t["head"] + 50) != 0
+        # Bytes in the wrong order, or no table at all.
+        if _u16(b, t["head"] + 50) > 1 { return none }
+    }
+    if out.units == 0 { out.units := 1000 }
+    if has_key(t, "maxp") { out.ng := _u16(b, t["maxp"] + 4) }
+    if has_key(t, "hhea") and has_key(t, "hmtx") {
+        out.nhm := _u16(b, t["hhea"] + 34)
+        out.hmtx := t["hmtx"]
+    }
+    if has_key(t, "CFF ") {
+        out.cff := cff.parse(b, t["CFF "])
+        if out.cff == none { return none }
+        out.ng := out.cff.count
+    } else {
+        if not has_key(t, "glyf") or not has_key(t, "loca") { return none }
+        out.glyf := t["glyf"]
+        out.loca := t["loca"]
+    }
+    if has_key(t, "cmap") {
+        alloc c := t["cmap"]
+        for i in 0.._u16(b, c + 2) {
+            alloc plat := _u16(b, c + 4 + i * 8)
+            alloc enc := _u16(b, c + 6 + i * 8)
+            alloc sub := c + _u32(b, c + 8 + i * 8)
+            if sub >= length(b) { continue }
+            if plat == 3 and enc == 0 { out.symbol := sub } elif plat == 1 { out.mac := sub } elif plat == 3 and (enc == 1 or enc == 10) or plat == 0 {
+                if _u16(b, sub) in [0, 4, 6, 10, 12] and (out.unicode == none or plat == 3) { out.unicode := sub }
+            }
+        }
+    }
+    return out
+}
+
+# The outline for a code in one of the tables of the font.
+proc lookup(t, sub, code) {
+    if sub == none { return 0 }
+    alloc b := t.b
+    match _u16(b, sub) {
+        case 0 { return code < 256 and sub + 6 + code < length(b) ? b[sub + 6 + code] : 0 }
+        case 4 {
+            if code > 0xFFFF { return 0 }
+            alloc n := _u16(b, sub + 6) // 2
+            alloc ends := sub + 14
+            alloc starts := ends + n * 2 + 2
+            alloc deltas := starts + n * 2
+            alloc ranges := deltas + n * 2
+            # One after the other: in fonts that somebody has cut they are not always in order.
+            for i in 0..n {
+                if code > _u16(b, ends + i * 2) { continue }
+                alloc start := _u16(b, starts + i * 2)
+                if code < start { continue }
+                alloc r := _u16(b, ranges + i * 2)
+                alloc d := _u16(b, deltas + i * 2)
+                if r == 0 or r == 0xFFFF { return (code + d) & 0xFFFF }
+                alloc g := _u16(b, ranges + i * 2 + r + (code - start) * 2)
+                return g == 0 ? 0 : (g + d) & 0xFFFF
+            }
+        }
+        case 6 {
+            alloc first := _u16(b, sub + 6)
+            if code >= first and code < first + _u16(b, sub + 8) { return _u16(b, sub + 10 + (code - first) * 2) }
+        }
+        case 10 {
+            alloc first := _u32(b, sub + 12)
+            if code >= first and code < first + _u32(b, sub + 16) { return _u16(b, sub + 20 + (code - first) * 2) }
+        }
+        case 12 {
+            alloc low := 0
+            alloc high := _u32(b, sub + 12)
+            if high > length(b) { return 0 }
+            loop low < high {
+                alloc mid := (low + high) // 2
+                if _u32(b, sub + 20 + mid * 12) < code { low := mid + 1 } else { high := mid }
+            }
+            alloc p := sub + 16 + low * 12
+            if low < _u32(b, sub + 12) and code >= _u32(b, p) and code <= _u32(b, p + 4) { return _u32(b, p + 8) + code - _u32(b, p) }
+        }
+    }
+    return 0
+}
+
+# Which character an outline is, as the font itself says: the lowest that
+# leads to it, or 0.
+proc character(t, g) {
+    if t.back == none { t.back := _turned(t) }
+    return has_key(t.back, g) ? t.back[g] : 0
+}
+proc _turned(t) {
+    alloc out := {}
+    alloc sub := t.unicode
+    if sub == none { return out }
+    alloc b := t.b
+    match _u16(b, sub) {
+        case 4 {
+            alloc n := _u16(b, sub + 6) // 2
+            alloc ends := sub + 14
+            alloc starts := ends + n * 2 + 2
+            for i in 0..n {
+                alloc from := _u16(b, starts + i * 2)
+                alloc to := _u16(b, ends + i * 2)
+                alloc d := _u16(b, starts + (n + i) * 2)
+                alloc at := starts + (2 * n + i) * 2
+                alloc r := _u16(b, at)
+                for c in from..=to {
+                    alloc g := r == 0 or r == 0xFFFF ? (c + d) & 0xFFFF : _u16(b, at + r + (c - from) * 2)
+                    if r != 0 and r != 0xFFFF and g != 0 { g := (g + d) & 0xFFFF }
+                    _keep(out, g, c)
+                }
+            }
+        }
+        case 12 {
+            for i in 0.._u32(b, sub + 12) {
+                alloc p := sub + 16 + i * 12
+                if p + 12 > length(b) { break }
+                alloc from := _u32(b, p)
+                alloc to := _u32(b, p + 4)
+                if to - from > 0x20000 { continue }
+                for c in from..=to { _keep(out, _u32(b, p + 8) + c - from, c) }
+            }
+        }
+        else {
+            for c in 0..0x10000 { _keep(out, lookup(t, sub, c), c) }
+        }
+    }
+    return out
+}
+proc _keep(out, g, c) {
+    if g == 0 or c < 32 or c >= 0xE000 and c < 0xF900 or c == 0xFFFF { return none }
+    if not has_key(out, g) or out[g] > c { out[g] := c }
+    return none
+}
+
+# The outline that the font itself calls by a name.
+proc by_name(t, name) {
+    if t.cff != none and not t.cff.by_number {
+        alloc g := cff.by_name(t.cff, name)
+        return g < 0 ? 0 : g
+    }
+    if t.names == none {
+        t.names := {}
+        if has_key(t.tables, "post") {
+            alloc b := t.b
+            alloc p := t.tables["post"]
+            alloc kind := _u32(b, p)
+            if kind == 0x00010000 {
+                for i, w in MAC_NAMES { t.names[w] := i }
+            } elif kind == 0x00020000 {
+                alloc n := _u16(b, p + 32)
+                alloc q := p + 34 + n * 2
+                alloc own := []
+                loop q < length(b) and length(own) < 65536 {
+                    alloc size := b[q]
+                    if q + 1 + size > length(b) { break }
+                    append(own, b[q + 1:q + 1 + size])
+                    q += 1 + size
+                }
+                for g in 0..n {
+                    alloc i := _u16(b, p + 34 + g * 2)
+                    alloc w := ""
+                    if i < 258 { w := MAC_NAMES[i] } elif i - 258 < length(own) {
+                        try { w := bytes_to_string(own[i - 258]) } except e { }
+                    }
+                    if w != "" and not has_key(t.names, w) { t.names[w] := g }
+                }
+            }
+        }
+    }
+    if has_key(t.names, name) { return t.names[name] }
+    # Names that programs make up for outlines without one: g123, cid123, glyph123.
+    alloc p := 0
+    loop p < length(name) and not _digit(name[p]) { p += 1 }
+    if p == length(name) or not name[:p] in ["g", "cid", "glyph", "G", "index", "gid"] or length(name) - p > 5 { return 0 }
+    alloc g := 0
+    for c in name[p:] {
+        if not _digit(c) { return 0 }
+        g := g * 10 + ascii(c) - 48
+    }
+    return g < t.ng ? g : 0
+}
+proc _digit(c) { return c >= "0" and c <= "9" }
+
+# How far the pen moves on after an outline, in the units of the font.
+proc advance(t, g) {
+    if t.hmtx == 0 or t.nhm == 0 { return none }
+    return _u16(t.b, t.hmtx + (g < t.nhm ? g : t.nhm - 1) * 4)
+}
+
+proc outline(t, g) {
+    if t.cff != none { return cff.outline(t.cff, g)[0] }
+    alloc parts := []
+    try { parts := inside.outline({**t, cff: false, slide: false}, g, 0) } except e { return [] }
+    return path(parts)
+}
+
+# Curves as draw/shape.omg has them (x, y, on, ...) as a path with curves that
+# two points pull.
+proc path(parts) {
+    alloc out := []
+    for c in parts {
+        alloc n := length(c) // 3
+        if n < 2 { continue }
+        # Begin at a point that the curve goes through.
+        alloc first := 0
+        loop first < n and c[first * 3 + 2] != 1 { first += 1 }
+        alloc sx := 0.0
+        alloc sy := 0.0
+        if first == n {
+            sx := (c[0] + c[n * 3 - 3]) / 2
+            sy := (c[1] + c[n * 3 - 2]) / 2
+            first := -1
+        } else {
+            sx := c[first * 3] + 0.0
+            sy := c[first * 3 + 1] + 0.0
+        }
+        append(out, 0)
+        append(out, sx)
+        append(out, sy)
+        alloc x := sx
+        alloc y := sy
+        alloc have := false
+        alloc kx := 0.0
+        alloc ky := 0.0
+        for i in 1..=n {
+            alloc k := (first + i) % n
+            alloc last := first >= 0 and i == n
+            alloc px := c[k * 3]
+            alloc py := c[k * 3 + 1]
+            if c[k * 3 + 2] == 1 {
+                if have { _pulled(out, x, y, kx, ky, px, py) } elif not last {
+                    append(out, 1)
+                    append(out, px)
+                    append(out, py)
+                }
+                have := false
+                x := px
+                y := py
+            } else {
+                if have {
+                    alloc mx := (kx + px) / 2
+                    alloc my := (ky + py) / 2
+                    _pulled(out, x, y, kx, ky, mx, my)
+                    x := mx
+                    y := my
+                }
+                kx := px
+                ky := py
+                have := true
+            }
+        }
+        if have { _pulled(out, x, y, kx, ky, sx, sy) }
+    }
+    return out
+}
+
+proc _pulled(out, x, y, kx, ky, tx, ty) {
+    append(out, 2)
+    append(out, x + (kx - x) * 2 / 3)
+    append(out, y + (ky - y) * 2 / 3)
+    append(out, tx + (kx - tx) * 2 / 3)
+    append(out, ty + (ky - ty) * 2 / 3)
+    append(out, tx)
+    append(out, ty)
+    return none
+}
+
+# The names that TrueType fonts know without writing them down, by number.
+alloc MAC_NAMES := [
+    ".notdef", ".null", "nonmarkingreturn", "space", "exclam", "quotedbl", "numbersign", "dollar", "percent",
+    "ampersand", "quotesingle", "parenleft", "parenright", "asterisk", "plus", "comma", "hyphen", "period",
+    "slash", "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "colon",
+    "semicolon", "less", "equal", "greater", "question", "at", "A", "B", "C", "D", "E", "F", "G", "H", "I", "J",
+    "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z", "bracketleft", "backslash",
+    "bracketright", "asciicircum", "underscore", "grave", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k",
+    "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "braceleft", "bar", "braceright",
+    "asciitilde", "Adieresis", "Aring", "Ccedilla", "Eacute", "Ntilde", "Odieresis", "Udieresis", "aacute",
+    "agrave", "acircumflex", "adieresis", "atilde", "aring", "ccedilla", "eacute", "egrave", "ecircumflex",
+    "edieresis", "iacute", "igrave", "icircumflex", "idieresis", "ntilde", "oacute", "ograve", "ocircumflex",
+    "odieresis", "otilde", "uacute", "ugrave", "ucircumflex", "udieresis", "dagger", "degree", "cent",
+    "sterling", "section", "bullet", "paragraph", "germandbls", "registered", "copyright", "trademark", "acute",
+    "dieresis", "notequal", "AE", "Oslash", "infinity", "plusminus", "lessequal", "greaterequal", "yen", "mu",
+    "partialdiff", "summation", "product", "pi", "integral", "ordfeminine", "ordmasculine", "Omega", "ae",
+    "oslash", "questiondown", "exclamdown", "logicalnot", "radical", "florin", "approxequal", "Delta",
+    "guillemotleft", "guillemotright", "ellipsis", "nonbreakingspace", "Agrave", "Atilde", "Otilde", "OE", "oe",
+    "endash", "emdash", "quotedblleft", "quotedblright", "quoteleft", "quoteright", "divide", "lozenge",
+    "ydieresis", "Ydieresis", "fraction", "currency", "guilsinglleft", "guilsinglright", "fi", "fl",
+    "daggerdbl", "periodcentered", "quotesinglbase", "quotedblbase", "perthousand", "Acircumflex",
+    "Ecircumflex", "Aacute", "Edieresis", "Egrave", "Iacute", "Icircumflex", "Idieresis", "Igrave", "Oacute",
+    "Ocircumflex", "apple", "Ograve", "Uacute", "Ucircumflex", "Ugrave", "dotlessi", "circumflex", "tilde",
+    "macron", "breve", "dotaccent", "ring", "cedilla", "hungarumlaut", "ogonek", "caron", "Lslash", "lslash",
+    "Scaron", "scaron", "Zcaron", "zcaron", "brokenbar", "Eth", "eth", "Yacute", "yacute", "Thorn", "thorn",
+    "minus", "multiply", "onesuperior", "twosuperior", "threesuperior", "onehalf", "onequarter",
+    "threequarters", "franc", "Gbreve", "gbreve", "Idotaccent", "Scedilla", "scedilla", "Cacute", "cacute",
+    "Ccaron", "ccaron", "dcroat"
+]

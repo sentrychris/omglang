@@ -1,0 +1,241 @@
+;;;omg
+
+# tools/pdf/make_cmaps.omg
+#
+# Writes cmap_data.omg: the maps from bytes to letters that documents only
+# name, for Chinese, Japanese and Korean, and which characters these letters
+# are. They come from Adobe's CMap resources, as the Debian package
+# poppler-data has them in usr/share/poppler/cMap. Run it from the root of the
+# repository, about a minute:
+#
+#   bin/omg tools/pdf/make_cmaps.omg FOLDER > /tmp/t.omg && mv /tmp/t.omg tools/pdf/cmap_data.omg
+#
+# Most of these maps say nearly the same as another one, so only what differs
+# is kept. Those from Unicode are kept once for all ways to write Unicode down.
+
+import "std/list" as list
+import "std/str" as str
+import "../lib/deflate.omg" as deflate
+import "cmap.omg" as cmap
+
+# The names of ISO 32000, table 118, and some that are met in documents too:
+# [name, the one that it is most like]. The first is that of Unicode.
+alloc SETS := {
+    "GB1": [
+        ["UniGB-UTF16", ""], ["UniGB-UCS2", "UniGB-UTF16"], ["GBK2K", ""], ["GBK-EUC", "GBK2K"],
+        ["GBKp-EUC", "GBK-EUC"], ["GB-EUC", "GBK-EUC"], ["GBpc-EUC", "GB-EUC"], ["GB", ""]
+    ],
+    "CNS1": [
+        ["UniCNS-UTF16", ""], ["UniCNS-UCS2", "UniCNS-UTF16"], ["HKscs-B5", ""], ["ETen-B5", "HKscs-B5"],
+        ["ETenms-B5", "ETen-B5"], ["B5pc", "ETen-B5"], ["CNS-EUC", ""]
+    ],
+    "Japan1": [
+        ["UniJIS-UTF16", ""], ["UniJIS2004-UTF16", "UniJIS-UTF16"], ["UniJIS-UCS2", "UniJIS-UTF16"],
+        ["UniJIS-UCS2-HW", "UniJIS-UCS2"], ["90ms-RKSJ", ""], ["90msp-RKSJ", "90ms-RKSJ"], ["90pv-RKSJ", "90ms-RKSJ"],
+        ["83pv-RKSJ", "90pv-RKSJ"], ["Add-RKSJ", "90ms-RKSJ"], ["Ext-RKSJ", "90ms-RKSJ"], ["EUC", ""], ["", ""]
+    ],
+    "Korea1": [
+        ["UniKS-UTF16", ""], ["UniKS-UCS2", "UniKS-UTF16"], ["KSCms-UHC", ""], ["KSCms-UHC-HW", "KSCms-UHC"],
+        ["KSC-EUC", "KSCms-UHC"], ["KSCpc-EUC", "KSC-EUC"]
+    ],
+    "KR": [["UniAKR-UTF16", ""]]
+}
+alloc folder := args[1]
+alloc errors := file_open("/dev/stderr", "w")
+
+proc full(name, way) { return name == "" ? way : name + "-" + way }
+
+proc parsed(set, name) {
+    alloc b := string_bytes(read_file(f"{folder}/Adobe-{set}/{name}"))
+    return cmap.read(b, proc (other) { return parsed(set, other) })
+}
+
+# {size * 2^32 + code: number}, with what the maps below it say.
+proc spread(m) {
+    alloc out := m.base == none ? {} : spread(m.base)
+    for r in m.ranges {
+        for i in 0..=r[2] - r[1] { out[r[0] * 0x100000000 + r[1] + i] := r[3] + i }
+    }
+    for k, v in m.singles { out[int(k)] := v }
+    return out
+}
+# The same with the character in place of its two or four bytes.
+proc by_character(d) {
+    alloc out := {}
+    for k, v in d {
+        alloc code := int(k) & 0xFFFFFFFF
+        if int(k) >> 32 == 4 { code := 0x10000 + (((code >> 16) - 0xD800) << 10) + (code & 0xFFFF) - 0xDC00 }
+        out[0x200000000 + code] := v
+    }
+    return out
+}
+
+proc number(out, v) {
+    loop v >= 128 {
+        append(out, 128 | (v & 127))
+        v := v >> 7
+    }
+    append(out, v)
+    return none
+}
+proc signed(out, v) { return number(out, v < 0 ? -v * 2 - 1 : v * 2) }
+
+# What `d` says differently from `base`, as ranges: how far the next begins
+# behind the last, how long it is, and how far its number is from the one
+# that would have followed. A number of -1 is for codes that mean nothing.
+proc packed(out, d, base) {
+    alloc keys := []
+    for k, v in d {
+        if not has_key(base, k) or base[k] != v { append(keys, int(k)) }
+    }
+    for k, _ in base {
+        if not has_key(d, k) { append(keys, int(k)) }
+    }
+    keys := list.sort(keys)
+    alloc starts := to_bytes([])
+    alloc sizes := to_bytes([])
+    alloc values := to_bytes([])
+    alloc ranges := 0
+    alloc last := 0
+    alloc cid := 0
+    alloc i := 0
+    loop i < length(keys) {
+        alloc k := keys[i]
+        alloc v := has_key(d, k) ? d[k] : -1
+        alloc n := 1
+        loop i + n < length(keys) and keys[i + n] == k + n and (has_key(d, k + n) ? d[k + n] : -1) == (v < 0 ? -1 : v + n) { n += 1 }
+        number(starts, k - last)
+        number(sizes, n - 1)
+        signed(values, v - cid)
+        last := k + n
+        cid := v < 0 ? cid : v + n
+        ranges += 1
+        i += n
+    }
+    number(out, ranges)
+    for part in [starts, sizes, values] {
+        number(out, length(part))
+        for c in part { append(out, c) }
+    }
+    return none
+}
+
+alloc SIGNS := string_bytes("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+proc written(b) {
+    alloc lines := []
+    alloc line := to_bytes([])
+    loop length(b) % 3 != 0 { append(b, 0) }
+    for i in 0..length(b) // 3 {
+        alloc v := (b[i * 3] << 16) | (b[i * 3 + 1] << 8) | b[i * 3 + 2]
+        for s in [18, 12, 6, 0] { append(line, SIGNS[(v >> s) & 63]) }
+        if length(line) == 116 or i == length(b) // 3 - 1 {
+            append(lines, bytes_to_string(line))
+            line := to_bytes([])
+        }
+    }
+    return list_join(lines, "\n")
+}
+
+proc set_of(set) {
+    alloc blob := to_bytes([])
+    alloc done := {}
+    alloc rows := []
+    alloc unicode := none
+    for [name, like] in SETS[set] {
+        alloc wide := length(rows) == 0 or str.contains(name, "Uni")
+        for way in ["H", "V"] {
+            alloc whole := full(name, way)
+            if not file_exists(f"{folder}/Adobe-{set}/{whole}") { continue }
+            alloc m := parsed(set, whole)
+            alloc d := spread(m)
+            if wide { d := by_character(d) }
+            if unicode == none { unicode := d }
+            alloc base := way == "V" ? full(name, "H") : like == "" ? "" : full(like, "H")
+            alloc spaces := [f"[{s[0]}, {s[1]}, {s[2]}]" for s in m.spaces]
+            append(rows, f"    \"{whole}\": [\"{set}\", {length(blob)}, \"{base}\", {wide ? "true" : "false"}, [{list_join(spaces, ", ")}]]")
+            packed(blob, d, base == "" ? {} : done[base])
+            done[whole] := d
+        }
+    }
+    # Which character a letter is: the first that leads to it, unless Adobe says another.
+    alloc back := {}
+    for k, v in unicode {
+        alloc c := int(k) & 0xFFFFFFFF
+        if not has_key(back, v) or back[v] > c { back[v] := c }
+    }
+    alloc said := {}
+    for k, v in back { said[k] := v }
+    alloc m := parsed(set, f"Adobe-{set}-UCS2")
+    alloc more := []
+    alloc tell := proc (cid, all) {
+        # Without the signs that only choose between two shapes of a letter.
+        alloc chars := [c for c in all if (c < 0xFE00 or c > 0xFE0F) and c < 0xE0000]
+        if length(chars) == 1 {
+            if chars[0] != 0xFFFD { said[cid] := chars[0] }
+        } else { append(more, f"\"{cid}\": [{list_join([f"{c}" for c in chars], ", ")}]") }
+        return none
+    }
+    for k, v in m.texts { tell(int(k) & 0xFFFFFFFF, v) }
+    for r in m.text_ranges {
+        for i in 0..=r[2] - r[1] { tell(r[1] + i, r[3][:length(r[3]) - 1] + [r[3][length(r[3]) - 1] + i]) }
+    }
+    alloc at := length(blob)
+    packed(blob, said, back)
+    alloc small := deflate.raw(blob)
+    file_write(errors, f"{set}: {length(blob)} bytes, packed {length(small)}, {length(more)} letters of several characters\n")
+    return {rows: rows, back: f"    \"{set}\": [\"{full(SETS[set][0][0], "H")}\", {at}, " + "{" + list_join(more, ", ") + "}]", blob: written(small)}
+}
+
+alloc sets := []
+for set, _ in SETS { append(sets, [set, set_of(set)]) }
+emit ";;;omg
+
+# tools/pdf/cmap_data.omg
+#
+# Maps from bytes to letters for Chinese, Japanese and Korean documents, and
+# which characters the letters are. Written by make_cmaps.omg: do not edit.
+# cmaps.omg reads it. The maps are those of Adobe's CMap resources:
+#
+# Copyright 1990-2022 Adobe. All rights reserved.
+#
+# Redistribution and use in source and binary forms, with or without
+# modification, are permitted provided that the following conditions are met:
+#
+# Redistributions of source code must retain the above copyright notice, this
+# list of conditions and the following disclaimer.
+#
+# Redistributions in binary form must reproduce the above copyright notice, this
+# list of conditions and the following disclaimer in the documentation and/or
+# other materials provided with the distribution.
+#
+# Neither the name of Adobe nor the names of its contributors may be used to
+# endorse or promote products derived from this software without specific prior
+# written permission.
+#
+# THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS \"AS IS\"
+# AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+# IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+# DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+# FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+# DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+# SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+# CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+# OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+# OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+# name: [collection, where it begins, the map that it differs from, is it one
+# from Unicode, the bytes of its codes].
+alloc MAPS := {"
+emit list_join([list_join(s[1].rows, ",\n") for s in sets], ",\n")
+emit "}
+
+# collection: [its map from Unicode, where the characters begin, the letters
+# that are several characters].
+alloc BACK := {"
+emit list_join([s[1].back for s in sets], ",\n")
+emit "}
+
+# Packed as in gzip, in base64.
+alloc PACKED := {"
+emit list_join([f"    \"{s[0]}\": \"\n{s[1].blob}\"" for s in sets], ",\n")
+emit "}"

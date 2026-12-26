@@ -1,0 +1,245 @@
+;;;omg
+
+# tools/pdf/lock.omg
+#
+# Files that are encrypted (ISO 32000, 7.6): with RC4 or AES, and a password
+# that is often empty. Such a file can be opened by everybody and only asks
+# not to be printed or copied.
+#
+#     l := lock.of(dict of /Encrypt, first part of /ID)
+#     l.open(password)                      # does it fit? A String
+#     l.plain(bytes, num, gen, "stream")    # what was in object num
+
+import "aes.omg" as aes
+import "../lib/digests.omg" as digests
+import "../lib/utf8.omg" as utf8
+import "objects.omg" as objects
+
+alloc PAD := to_bytes([
+    0x28, 0xBF, 0x4E, 0x5E, 0x4E, 0x75, 0x8A, 0x41, 0x64, 0x00, 0x4E, 0x56, 0xFF, 0xFA, 0x01, 0x08,
+    0x2E, 0x2E, 0x00, 0xB6, 0xD0, 0x68, 0x3E, 0x80, 0x2F, 0x0C, 0xA9, 0xFE, 0x64, 0x53, 0x69, 0x7A
+])
+
+proc _sum(kind, parts) {
+    alloc s := digests.of(kind)
+    for b in parts { s.add(b, 0, length(b)) }
+    return s.end()
+}
+
+proc rc4(key, b) {
+    alloc s := [i for i in 0..256]
+    alloc j := 0
+    alloc n := length(key)
+    for i in 0..256 {
+        j := (j + s[i] + key[i % n]) & 255
+        alloc t := s[i]
+        s[i] := s[j]
+        s[j] := t
+    }
+    alloc size := length(b)
+    alloc out := bytes_repeat(0, size)
+    alloc x := 0
+    alloc y := 0
+    alloc i := 0
+    loop i < size {
+        x := (x + 1) & 255
+        alloc a := s[x]
+        y := (y + a) & 255
+        alloc c := s[y]
+        s[x] := c
+        s[y] := a
+        out[i] := b[i] ^ s[(a + c) & 255]
+        i += 1
+    }
+    return out
+}
+
+# AES with the 16 bytes to start with in front, and 1 to 16 bytes behind the
+# end that say how many they are.
+proc _open_aes(k, b) {
+    if length(b) < 32 { return to_bytes([]) }
+    alloc out := aes.cbc_open(k, b[0:16], b[16:])
+    alloc n := out[length(out) - 1]
+    return n >= 1 and n <= 16 ? out[:length(out) - n] : out
+}
+
+proc _padded(b) {
+    alloc out := PAD[:]
+    if length(b) >= 32 { return b[0:32] }
+    bytes_copy(PAD, 0, out, length(b), 32 - length(b))
+    bytes_copy(b, 0, out, 0, length(b))
+    return out
+}
+
+proc _bytes_of(d, key) {
+    return has_key(d, key) and d[key] is objects.Text ? d[key].b : to_bytes([])
+}
+
+proc _int_of(d, key, other) {
+    return has_key(d, key) and type_of(d[key]) == 2 ? d[key] : other
+}
+
+# A lock that this knows how to open, or an error that says why not.
+proc of(d, id) {
+    if has_key(d, "Filter") and d.Filter != "Standard" { raise("locked in a way that this program does not know") }
+    alloc v := _int_of(d, "V", 0)
+    if not v in [1, 2, 4, 5] { raise("locked in a way that this program does not know") }
+    return Lock(d, id, v)
+}
+
+class Lock {
+    proc init(d, id, v) {
+        self.v := v
+        self.r := _int_of(d, "R", 2)
+        self.id := id
+        self.o := _bytes_of(d, "O")
+        self.u := _bytes_of(d, "U")
+        self.oe := _bytes_of(d, "OE")
+        self.ue := _bytes_of(d, "UE")
+        self.rights := _int_of(d, "P", -1)
+        self.meta := not has_key(d, "EncryptMetadata") or d.EncryptMetadata != false
+        alloc bits := v == 1 ? 40 : _int_of(d, "Length", 40)
+        if bits < 40 { bits := bits * 8 }          # some count in bytes
+        self.size := bits // 8 > 16 ? 16 : bits // 8
+        self.key := none
+        self.ready := none                         # the key of version 5, made ready
+        self.how := {stream: "rc4", text: "rc4"}
+        if v >= 4 {
+            self.size := 16
+            self.how := {stream: self.filter_of(d, "StmF"), text: self.filter_of(d, "StrF")}
+        }
+    }
+    # Some files lock only what is attached to them. Everybody can read the rest.
+    proc is_apart() { return self.how.stream == "none" and self.how.text == "none" }
+
+    # Each file names the ways it uses, one for streams and one for texts.
+    proc filter_of(d, which) {
+        alloc name := has_key(d, which) ? d[which] : "Identity"
+        if name == "Identity" { return "none" }
+        if not has_key(d, "CF") or not has_key(d.CF, name) or not has_key(d.CF[name], "CFM") { return "none" }
+        match d.CF[name].CFM {
+            case "V2" { return "rc4" }
+            case "AESV2" { return "aes" }
+            case "AESV3" { return "aes3" }
+        }
+        return "none"
+    }
+
+    # Does the password fit? The one to read with, or that of the owner.
+    proc open(password) {
+        if self.v == 5 {
+            alloc p := string_bytes(password)
+            return self.open5(length(p) > 127 ? p[0:127] : p)
+        }
+        # Old files keep a password in one byte for a letter.
+        alloc p := to_bytes([c < 256 ? c : 63 for c in utf8.cps(password)])
+        return self.fits(p) or self.fits(self.from_owner(p)) or self.fits(string_bytes(password))
+    }
+
+    proc fits(p) {
+        alloc rights := to_bytes([(self.rights >> (8 * i)) & 255 for i in 0..4])
+        alloc parts := [_padded(p), self.o[0:32], rights, self.id]
+        if self.r >= 4 and not self.meta { append(parts, to_bytes([255, 255, 255, 255])) }
+        alloc key := _sum("md5", parts)
+        if self.r >= 3 {
+            for i in 0..50 { key := _sum("md5", [key[0:self.size]]) }
+        }
+        key := key[0:self.r == 2 ? 5 : self.size]
+        alloc ok := false
+        if self.r == 2 {
+            ok := rc4(key, PAD) == self.u[0:32]
+        } else {
+            alloc x := _sum("md5", [PAD, self.id])
+            for i in 0..20 { x := rc4(to_bytes([k ^ i for k in key]), x) }
+            ok := x == self.u[0:16]
+        }
+        if ok { self.key := key }
+        return ok
+    }
+
+    # The password to read with, which the password of the owner opens.
+    proc from_owner(p) {
+        alloc key := _sum("md5", [_padded(p)])
+        if self.r >= 3 {
+            for i in 0..50 { key := _sum("md5", [key]) }
+        }
+        key := key[0:self.r == 2 ? 5 : self.size]
+        alloc x := self.o[0:32]
+        if self.r == 2 { return rc4(key, x) }
+        for i in 0..20 { x := rc4(to_bytes([k ^ (19 - i) for k in key]), x) }
+        return x
+    }
+
+    proc open5(p) {
+        if length(self.u) < 48 or length(self.o) < 48 or length(self.ue) < 32 or length(self.oe) < 32 { return false }
+        alloc none_ := to_bytes([])
+        alloc user := self.u[0:48]
+        alloc key := none
+        if self.hash(p, self.u[32:40], none_) == self.u[0:32] {
+            key := aes.cbc_open(aes.key(self.hash(p, self.u[40:48], none_)), bytes_repeat(0, 16), self.ue[0:32])
+        } elif self.hash(p, self.o[32:40], user) == self.o[0:32] {
+            key := aes.cbc_open(aes.key(self.hash(p, self.o[40:48], user)), bytes_repeat(0, 16), self.oe[0:32])
+        }
+        if key == none { return false }
+        self.key := key
+        self.ready := aes.key(key)
+        return true
+    }
+
+    # Revision 5 took one sum. Revision 6 takes 64 rounds and more of three
+    # sums and AES, so that trying many passwords takes longer.
+    proc hash(p, salt, user) {
+        alloc k := _sum("sha256", [p, salt, user])
+        if self.r < 6 { return k }
+        alloc round := 0
+        loop true {
+            alloc once := p + k + user
+            alloc all := bytes_repeat(0, length(once) * 64)
+            for i in 0..64 { bytes_copy(once, 0, all, i * length(once), length(once)) }
+            alloc e := aes.cbc_seal(aes.key(k[0:16]), k[16:32], all)
+            alloc rest := 0
+            for b in e[0:16] { rest += b }             # 256 is 1 when three divides, so the sum says it
+            k := _sum(rest % 3 == 0 ? "sha256" : rest % 3 == 1 ? "sha384" : "sha512", [e])
+            round += 1
+            if round >= 64 and e[length(e) - 1] <= round - 32 { break }
+        }
+        return k[0:32]
+    }
+
+    # What was encrypted in object `num`. `what` is "stream" or "text".
+    proc plain(b, num, gen, what) {
+        alloc how := self.how[what]
+        if how == "none" { return b }
+        if how == "aes3" { return _open_aes(self.ready, b) }
+        alloc key := self.key_for(num, gen, how)
+        return how == "aes" ? _open_aes(aes.key(key), b) : rc4(key, b)
+    }
+    # Each object has a key of its own, but for those of version 5.
+    proc key_for(num, gen, how) {
+        alloc own := to_bytes([num & 255, (num >> 8) & 255, (num >> 16) & 255, gen & 255, (gen >> 8) & 255])
+        alloc parts := [self.key, own]
+        if how == "aes" { append(parts, string_bytes("sAlT")) }
+        alloc size := length(self.key) + 5
+        return _sum("md5", parts)[0:size > 16 ? 16 : size]
+    }
+
+    # The other way round: what is to be written in object `num`.
+    proc sealed(b, num, gen, what) {
+        alloc how := self.how[what]
+        if how == "none" { return b }
+        if how == "rc4" { return self.plain(b, num, gen, what) }
+        alloc more := 16 - length(b) % 16
+        alloc start := random_bytes(16)
+        return start + aes.cbc_seal(how == "aes3" ? self.ready : aes.key(self.key_for(num, gen, how)), start, b + bytes_repeat(more, more))
+    }
+
+    # What the owner allows: a dict of `print`, `copy`, `change`, `note` and `fill`, which
+    # is to fill in forms.
+    proc allows() {
+        alloc note := (self.rights & 32) != 0
+        return {
+            print: (self.rights & 4) != 0, change: (self.rights & 8) != 0, copy: (self.rights & 16) != 0, note: note,
+            fill: note or self.r >= 3 and (self.rights & 256) != 0
+        }
+    }
+}

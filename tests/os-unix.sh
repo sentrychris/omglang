@@ -96,6 +96,7 @@ osu_machine() {
         fi
         add+=(--add "$(osu_script "$name").sh=check/scripts/$name.sh")
         if [ "$name" = unpack ]; then add+=(--add tests/archives/packed=check/archives/packed --add tests/archives/given=check/archives/given); fi
+        if [ "$name" = pdf ]; then add+=(--add tests/pdf/files=check/pdf/files); fi
     done
     "$OMG_NATIVE" tools/os/build_system.omg --omg "$OMG_NATIVE" --list tests/os-unix/system.toml --size 128 \
         --add tests/os-unix/inside.sh=check/inside.sh --add tests/os-unix/check.toml=etc/services/check.toml \
@@ -105,7 +106,7 @@ osu_machine() {
 }
 
 # Two machines beside each other, with about the same work.
-osu_one=(awk calc curl dates deep diff edit host lines list names patch ping ss sums typing unpack vi)
+osu_one=(awk calc curl dates deep diff edit host lines list names patch pdf ping ss sums typing unpack vi)
 osu_two=(bytes extras find modes nc net network pages raw signals sort space swap system text traceroute wget xargs)
 if [ -n "${OS_UNIX:-}" ]; then
     read -ra osu_one <<< "$OS_UNIX"
