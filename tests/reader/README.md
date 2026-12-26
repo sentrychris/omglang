@@ -23,10 +23,12 @@ with a number for each text, and makes no sound.
 | `settings` | the page for all of this in the settings |
 | `edit` | a text in the [editor](../../tools/apps/edit/README.md) |
 | `files` | the [file manager](../../tools/apps/files/README.md): several rows, a new folder, a search |
+| `music` | the [music player](../../tools/apps/music/README.md) with three songs of two albums (`songs.omg`): the pictures of the albums, and opening one |
 | `long` | reading on in a page of 14,000 lines |
 | `trouble` | a program that does not answer, a full disk and [what is on it](../../tools/apps/space/README.md), a battery |
 | `kept` | what the keys change where the settings cannot be written, as at the login screen |
 | `spy` | `spy.omg`, a program that tries to find out what other programs tell the reader (`spied.expected`: nothing), and then says nonsense about itself |
+| `speaking` | `speaking.omg`, no script: the voice itself, while the sound server ends and another one starts |
 
 When a change is meant to change what is said, run it with
 `READER_KEEP=1`, which writes the expected files anew, and read the
