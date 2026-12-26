@@ -1,0 +1,548 @@
+;;;omg
+
+# tools/apps/gameboy/engine.omg
+#
+# Plays a game: when the next picture is due, the sound, what the battery
+# keeps, saved states, and the way back. It has no window. pages.omg calls
+# step() again after as many milliseconds as it says:
+#
+#     alloc e := engine.Engine(engine.Speaker(), keep.Keep(""))
+#     e.open("/home/ada/Games/puzzle.gba")        # raises when it is no game
+#     loop true {
+#         alloc ms := e.step()
+#         if e.fresh { show(e.machine.fb())  e.fresh := false }
+#         sleep_ms(ms)
+#     }
+#     e.close()
+#
+# The clock of the computer says when a picture is due, and the sound pulls
+# that a little to one side, since no two clocks are the same: there is always
+# about the same amount of sound under way.
+
+import "../../lib/sum32.omg" as sum32
+import "../../draw/png.omg" as png
+import "../files/sys.omg" as sys
+import "cartridge.omg" as cartridge
+import "history.omg" as history
+import "keep.omg" as keeping
+import "machine.omg" as machine
+
+alloc FRAME := machine.FRAME
+alloc RATE := machine.RATE
+alloc QUIET := 500_000                 # us without a write after which the battery's memory goes to the disk
+alloc RESTLESS := 10_000_000           # ... and for games that never stop writing
+alloc PAUSE := 3_000_000               # between two of these
+alloc STEP := 5                        # pictures between two states to go back to
+alloc BACK := 33_000                   # us that one of them is seen on the way back
+alloc MEMORY := 48_000_000             # bytes for the way back
+alloc LATE := 100_000                  # us after which a delay is not made up for
+alloc PREPARED := 130                  # ms that a sound server wants before it begins
+alloc NEAR := 60                       # ms of sound under way, to begin with
+alloc FAR := 200                       # ... and at most
+alloc STUCK := 2_000_000               # us after which a loudspeaker that does not move is given up
+
+# What sound goes to. Tests have one of their own.
+class Speaker {
+    proc init() { self.h := none }
+    proc open() {
+        self.h := audio_open(RATE, 2)
+        return none
+    }
+    # How many of the numbers in `pcm` from `at` on were taken.
+    proc write(pcm, at) { return audio_write(self.h, pcm, at) }
+    # How many moments have been heard.
+    proc played() { return audio_played(self.h) }
+    proc close() { return audio_close(self.h) }
+}
+
+class Engine {
+    proc init(speaker, keep) {
+        self.speaker := speaker
+        self.keep := keep
+        self.machine := machine.Machine()
+        self.clock := proc() { return time_us() }
+        self.game := none              # what cartridge.read() gives
+        self.id := ""
+        self.held := true              # nothing goes on: a pause
+        self.speed := 1                # 1, or how many times as fast; 0 for as fast as it goes
+        self.fast := false             # the key for it is down
+        self.quick := 0                # the speed for that key
+        self.backing := false          # and the one for going back
+        self.volume := 100
+        self.fresh := false            # there is another picture
+        self.pictures := 0             # how many were made
+        self.trouble := ""             # what the user should hear about; troubles goes up with each
+        self.troubles := 0
+        self.due := 0
+        self.past := history.History(MEMORY)
+        self.before := none            # the game before a state was loaded, to undo that
+        # sound
+        self.out := false              # the loudspeaker is open
+        self.deaf := false             # there is none
+        self.written := 0
+        self.near := NEAR
+        self.moved := [0, 0]           # what was heard, and when that was more than before
+        # what the battery keeps
+        self.saved := none             # as it is on the disk
+        self.wrote := 0                # when the game wrote last, 0 when all of it is on the disk
+        self.since := 0                # and when it began to
+        self.stored := 0               # when it went to the disk last
+        self.own_save := false         # it is in our folder, since that of the game cannot be written to
+        self.unsaved := false          # it could not be written
+        self.lasted := 0               # us that it was played and nobody has written down
+    }
+
+    proc complain(text) {
+        self.trouble := text
+        self.troubles += 1
+        return none
+    }
+
+    # --- a game ---
+
+    # Raises what is wrong with it. `resume`: go on where the user left it, if
+    # nobody has played it somewhere else since. True if it does.
+    proc open(path, resume) { return self.insert(cartridge.read(path), resume) }
+    proc insert(c, resume) {
+        self.close()
+        self.machine.insert(c.rom, c.kind)
+        self.game := c
+        self.id := id_of(c.rom)
+        self.held := false
+        self.fast := false
+        self.backing := false
+        self.past.clear()
+        self.before := none
+        self.saved := none
+        self.wrote := 0
+        self.stored := 0
+        self.unsaved := false
+        self.lasted := 0
+        self.pictures := 0
+        self.load_battery()
+        alloc went := resume and self.resume()
+        self.due := self.clock()
+        self.fresh := true
+        if c.trouble != "" { self.complain(c.trouble) }
+        c.rom := none                  # the console has it now
+        return went
+    }
+    # Write down everything, and take the game out.
+    proc close() {
+        if self.game == none { return none }
+        self.leave()
+        self.silence()
+        self.game := none
+        self.machine.on := false
+        self.past.clear()
+        self.before := none
+        self.held := true
+        return none
+    }
+    # Write down everything, so that the program may end at any time.
+    proc leave() {
+        if self.game == none { return none }
+        self.flush()
+        self.keep.add_time(self.id, self.lasted // 1_000_000)
+        self.lasted := self.lasted % 1_000_000
+        alloc b := self.machine.battery()
+        # when the battery's memory is another one the next time, the user has
+        # played on somewhere else, and that counts
+        alloc mark := bytes_repeat(0, 4)
+        if b != none { put(mark, 0, sum_of(self.saved ?? to_bytes([]))) }
+        self.keep.store(self.id, "last.state", joined(mark, self.machine.freeze()))
+        self.keep.store(self.id, "last.png", self.picture())
+        return none
+    }
+    proc resume() {
+        alloc b := self.keep.load(self.id, "last.state")
+        if b == none or length(b) < 8 { return false }
+        alloc mark := b[0] | b[1] << 8 | b[2] << 16 | b[3] << 24
+        if mark != 0 and mark != sum_of(self.saved ?? to_bytes([])) { return false }
+        return self.thaw(b[4:])
+    }
+    proc thaw(b) {
+        try { return self.machine.thaw(b) == true } except e { return false }
+    }
+    # From the beginning, as if it had been switched off and on.
+    proc restart() {
+        if self.game == none { return none }
+        self.flush()
+        self.before := self.machine.freeze()
+        self.machine.reset()
+        self.go_on()
+        return none
+    }
+    proc picture() {
+        alloc m := self.machine
+        return png.encode([m.w, m.h, pixels_of(m.fb(), m.w * m.h)])
+    }
+
+    # --- time ---
+
+    proc running() { return self.game != none and not self.held }
+    proc hold(yes) {
+        if yes == self.held or self.game == none { return none }
+        self.held := yes
+        if yes {
+            self.machine.let_go()
+            self.flush_soon()
+        } else { self.go_on() }
+        return none
+    }
+    # The next picture is due now, whatever was before.
+    proc go_on() {
+        self.held := false
+        self.due := self.clock()
+        return none
+    }
+
+    # Do what is due. How many ms from now it wants to be called again.
+    proc step() {
+        if self.game == none { return 1000 }
+        alloc now := self.clock()
+        if self.held {
+            self.look_at_battery(now)
+            return self.wrote == 0 ? 1000 : 100
+        }
+        if self.backing { return self.step_back(now) }
+        alloc times := self.fast ? self.quick : self.speed
+        if times != 1 { return self.step_fast(now, times) }
+        if now < self.due - 500 { return (self.due - now) // 1000 }
+        if now - self.due > LATE { self.due := now }
+        # one picture, or up to four when there was no time for them: only the last is seen
+        alloc late := (now - self.due) // FRAME
+        if late > 3 { late := 3 }
+        loop late > 0 {
+            self.one(false, true)
+            late -= 1
+        }
+        self.one(true, true)
+        self.look_at_battery(now)
+        alloc left := self.due - self.clock()
+        return left <= 0 ? 0 : left // 1000
+    }
+
+    # While it is held: the next picture, and no more.
+    proc advance() {
+        if self.game == none or not self.held { return none }
+        self.one(true, false)
+        return none
+    }
+    # One picture of the game.
+    proc one(seen, heard) {
+        self.machine.run(seen, heard)
+        self.pictures += 1
+        self.lasted += FRAME
+        self.due += FRAME
+        if heard { self.due += self.play() }
+        if seen { self.fresh := true }
+        if self.pictures % STEP == 0 { self.past.add(self.machine.freeze()) }
+        return none
+    }
+
+    # As many pictures as belong between two that are seen, or as there is time for.
+    proc step_fast(now, times) {
+        if now < self.due - 500 { return (self.due - now) // 1000 }
+        if now - self.due > LATE { self.due := now }
+        alloc start := self.due
+        alloc n := times == 0 ? 60 : times
+        loop n > 1 and self.clock() - now < 12_000 {
+            self.one(false, false)
+            n -= 1
+        }
+        self.one(true, false)
+        self.due := start + FRAME
+        self.look_at_battery(now)
+        alloc left := self.due - self.clock()
+        return left <= 0 ? 0 : left // 1000
+    }
+
+    proc step_back(now) {
+        if now < self.due - 500 { return (self.due - now) // 1000 }
+        self.due := now + BACK
+        # the first one stays, so that there is always something to go on from
+        alloc b := self.past.back()
+        if b == none { return BACK // 1000 }
+        if self.past.count() == 0 { self.past.add(b) }
+        self.thaw(b)
+        # the state has no picture of its own
+        self.machine.run(true, false)
+        self.fresh := true
+        return BACK // 1000
+    }
+
+    # So many seconds back at once. False when there is nothing to go back to.
+    proc back_by(seconds) {
+        alloc n := seconds * 1_000_000 // (FRAME * STEP)
+        alloc b := none
+        loop n > 0 and self.past.count() > 0 {
+            b := self.past.back()
+            n -= 1
+        }
+        if b == none { return false }
+        self.past.add(b)
+        self.thaw(b)
+        self.show_again()
+        return true
+    }
+
+    proc press(name, down) {
+        if self.game == none or self.held and down { return none }
+        return self.machine.press(name, down)
+    }
+    proc set_fast(yes) {
+        if self.fast == yes { return none }
+        self.fast := yes
+        return self.go_on_if()
+    }
+    proc set_back(yes) {
+        if self.backing == yes { return none }
+        self.backing := yes
+        return self.go_on_if()
+    }
+    proc set_speed(times) {
+        self.speed := times
+        return self.go_on_if()
+    }
+    proc go_on_if() {
+        if not self.held { self.go_on() }
+        return none
+    }
+
+    # --- sound ---
+
+    # Give the sound of a picture to the loudspeaker. How many microseconds
+    # later than usual the next picture should come.
+    proc play() {
+        if self.deaf { return 0 }
+        if not self.out and not self.open_speaker() { return 0 }
+        alloc m := self.machine
+        alloc n := m.heard()
+        if n <= 0 { return 0 }
+        try {
+            alloc now := self.clock()
+            alloc heard := self.speaker.played()
+            if heard > self.moved[0] { self.moved := [heard, now] }
+            alloc under := self.written - heard        # moments that are still to be heard
+            if under <= 0 {
+                # it ran dry: more has to be under way
+                if self.written > 0 and self.near < FAR and now - self.moved[1] < STUCK { self.near += 20 }
+                self.prepare()
+                self.moved := [heard, now]
+                under := self.written - heard
+            } elif now - self.moved[1] > STUCK { raise("stuck") }
+            alloc want := self.near * RATE // 1000
+            # what was only there to make the server begin, or too much of anything else: let it be heard first
+            if under > want + RATE // 20 { return 0 }
+            alloc b := louder(m.sound(), n, self.volume)
+            alloc at := 0
+            loop at < n {
+                alloc took := self.speaker.write(b, at)
+                if took <= 0 { break }
+                at += took
+            }
+            self.written += at // 2
+            alloc off := (under + at // 2 - want) * 1_000_000 // RATE
+            # never more than half a percent of a picture
+            alloc pull := off // 200
+            return pull > 80 ? 80 : pull < -80 ? -80 : pull
+        } except e {
+            self.silence()
+            self.deaf := true
+            self.complain("The sound does not go on, so the game is played without it.")
+            return 0
+        }
+    }
+    proc open_speaker() {
+        try {
+            self.speaker.open()
+        } except e {
+            self.deaf := true
+            return false
+        }
+        self.out := true
+        self.written := 0
+        self.moved := [0, self.clock()]
+        return true
+    }
+    # Servers begin when they have some sound, and this program has only that
+    # of one picture: what is missing is silence.
+    proc prepare() {
+        alloc n := PREPARED * RATE // 1000 * 2
+        alloc none_at_all := list_repeat(0, n)
+        alloc at := 0
+        loop at < n {
+            alloc took := self.speaker.write(none_at_all, at)
+            if took <= 0 { break }
+            at += took
+        }
+        self.written += at // 2
+        return none
+    }
+    proc silence() {
+        if self.out { try { self.speaker.close() } except e { } }
+        self.out := false
+        return none
+    }
+    # The user wants to hear something again.
+    proc listen() {
+        self.deaf := false
+        return none
+    }
+
+    # --- the battery ---
+
+    proc battery_file() { return self.own_save ? self.keep.place(self.id, "battery.sav") : self.game.save }
+    proc load_battery() {
+        if self.machine.battery() == none and not self.machine.advance { return none }
+        # the newer one, if the folder of the game could not be written to once
+        self.own_save := false
+        alloc p := self.game.save
+        if p == "" or self.keep.time(self.id, "battery.sav") > (file_exists(p) ? file_mtime(p) : 0) { self.own_save := true }
+        alloc from := self.battery_file()
+        if from == "" or not file_exists(from) { return none }
+        try {
+            alloc b := keeping.bytes_of(from)
+            if length(b) > 0 {
+                self.machine.put_battery(b)
+                self.saved := b
+            }
+        } except e {
+            self.complain(f"{sys.leaf(from)}: {e}")
+        }
+        self.machine.wrote()
+        return none
+    }
+    # A game writes its save a byte at a time. It goes to the disk when the game
+    # has stopped to write, and in between for one that never does.
+    proc look_at_battery(now) {
+        if self.machine.wrote() {
+            if self.wrote == 0 { self.since := now }
+            self.wrote := now
+        }
+        if self.wrote == 0 { return none }
+        if now - self.wrote < QUIET and now - self.since < RESTLESS { return none }
+        if now - self.stored < PAUSE { return none }
+        return self.flush()
+    }
+    proc flush_soon() {
+        if self.wrote != 0 { self.stored := 0 }
+        return none
+    }
+    # To the disk now, if it is not there. False if that cannot be done.
+    proc flush() {
+        if self.game == none { return true }
+        if self.machine.wrote() { self.wrote := self.clock() }
+        if self.wrote == 0 { return true }
+        alloc b := self.machine.battery()
+        self.stored := self.clock()
+        if b == none or self.saved != none and b == self.saved {
+            self.wrote := 0
+            return true
+        }
+        loop true {
+            try {
+                if self.own_save and self.keep.folder == "" { raise("there is no folder for it") }
+                if self.own_save { keeping.make_dirs(sys.parent(self.battery_file())) }
+                keeping.write_whole(self.battery_file(), b)
+                break
+            } except e {
+                if not self.own_save {
+                    # a disc, a folder of somebody else: then into ours
+                    self.own_save := true
+                    continue
+                }
+                self.own_save := self.game.save == ""
+                if not self.unsaved { self.complain(f"The save of the game could not be written: {e}") }
+                self.unsaved := true
+                self.since := self.clock()
+                self.wrote := self.since
+                return false
+            }
+        }
+        self.saved := b
+        self.wrote := 0
+        self.unsaved := false
+        return true
+    }
+
+    # --- saved states ---
+
+    # Under the number 1 to 9. True when it is on the disk.
+    proc save(number) {
+        if self.game == none { return false }
+        # the picture first: a state without one is still a state
+        self.keep.store(self.id, f"{number}.png", self.picture())
+        return self.keep.store(self.id, f"{number}.state", self.machine.freeze())
+    }
+    proc load(number) { return self.put(self.keep.load(self.id, f"{number}.state")) }
+    # Go on from this state. False if it is none of this game.
+    proc put(b) {
+        if self.game == none or b == none { return false }
+        alloc now := self.machine.freeze()
+        if not self.thaw(b) {
+            self.thaw(now)
+            return false
+        }
+        self.before := now
+        self.show_again()
+        return true
+    }
+    # Back to before the last state was loaded, or the game was started again. And
+    # back from there with another call.
+    proc undo() { return self.put(self.before) }
+    # A state has no picture: make the next one.
+    proc show_again() {
+        self.machine.let_go()
+        self.machine.run(true, false)
+        self.fresh := true
+        # what the state has in the battery's memory counts now
+        self.wrote := self.clock()
+        self.since := self.wrote
+        return self.go_on_if()
+    }
+}
+
+proc sum_of(b) {
+    alloc s := sum32.add(0, b, 0, length(b))
+    return s == 0 ? 1 : s
+}
+proc put(b, at, v) {
+    for k in 0..4 { b[at + k] := v >> k * 8 & 255 }
+    return none
+}
+proc joined(a, b) {
+    alloc out := bytes_repeat(0, length(a) + length(b))
+    bytes_copy(a, 0, out, 0, length(a))
+    bytes_copy(b, 0, out, length(a), length(b))
+    return out
+}
+proc hex(v) {
+    alloc out := ""
+    for k in 0..8 { out := "0123456789abcdef"[v >> k * 4 & 15] + out }
+    return out
+}
+# The same for every copy of a game, whatever its name.
+proc id_of(rom) { return f"{hex(sum32.add(0, rom, 0, length(rom)))}-{length(rom)}" }
+
+# The numbers of an emulator, 0xRRGGBB, as png.omg and image.omg have pictures:
+# four bytes each, red first.
+proc pixels_of(fb, n) {
+    alloc out := bytes_repeat(255, n * 4)
+    for i in 0..n {
+        alloc v := fb[i]
+        out[i * 4] := v >> 16 & 255
+        out[i * 4 + 1] := v >> 8 & 255
+        out[i * 4 + 2] := v & 255
+    }
+    return out
+}
+
+# The first n numbers of the sound, as loud as the user wants it. Ears hear a
+# tenth of the strength as about half as loud, so half way is not half of it.
+proc louder(b, n, volume) {
+    if volume >= 100 { return b[:n] }
+    alloc by := volume * volume * 65536 // 10000
+    return [b[i] * by >> 16 for i in 0..n]
+}
