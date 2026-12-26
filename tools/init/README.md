@@ -64,6 +64,9 @@ wrong kind of value is an error: the service is not started, and
   `owns` is a directory below `/run` that is made for that user before
   the service starts, and `keeps` one below `/var/lib`, where things are
   still there after the computer was off.
+- `memory_rank` says how late a service has to end when memory is used up:
+  -1000 is never, 1000 is before all others. It is the `oom_score_adj` of
+  Linux.
 - `service off NAME` writes `enabled = false` into the file in
   `/etc/services`, and leaves the rest of it alone.
 

@@ -23,7 +23,7 @@
 #   crash     the shell is killed and comes back
 #   leave     out of the desktop, with a window that does not close
 #   silent    a program that does not answer: waiting, and ending it
-#   trouble   a disk that fills up and a battery that runs down
+#   trouble   a disk that fills up, a battery that runs down, and no memory left
 #   print     pictures of the screen and of a window with the key Print
 #   memory    windows, messages and the calendar 40 times: it gives all back
 #
@@ -166,7 +166,7 @@ else
     ds_check crash "the shell comes back after a crash and knows the windows"
     ds_check leave "logging out asks about a window that does not close"
     ds_check silent "a program that does not answer can be ended"
-    ds_check trouble "a disk that is nearly full, and a battery that is nearly empty"
+    ds_check trouble "a disk that is nearly full, a battery that is nearly empty, and no memory left"
     ds_check print "the key Print saves pictures of the screen and of a window"
     # 40 windows were 160 KB, before what is made for each was given back
     assert_eq "windows, messages and the calendar leave no memory behind" "window message calendar " \

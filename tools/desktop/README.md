@@ -334,6 +334,14 @@ out, both end.
     [Disk space](../apps/space/README.md).
   - A battery that is used and holds 10 percent, and again at 5 percent,
     with "Switch off".
+  - Memory that is nearly used up: less than a sixteenth of it is free, and
+    less than 400 MB, for three seconds. The message names the program that has
+    the most, and "Show programs" opens the
+    [system monitor](../apps/monitor/README.md).
+  - No memory at all: then the kernel ends the program that has the most. The
+    message says which one that was, and starts it again if it was started here.
+    The window server, the login service, the sound and this shell go last
+    ([`shortage.omg`](../lib/shortage.omg)).
 
 | Keys | |
 | ---- | - |
@@ -460,7 +468,7 @@ lists and menus.
 | `shell/desk.omg` | The windows of all programs, and starting programs |
 | `shell/apps.omg` | Which programs are installed |
 | `shell/pictures.omg` | Their pictures |
-| `shell/silent.omg`, `disk.omg`, `battery.omg` | What to do about programs that do not answer, a full disk, an empty battery |
+| `shell/silent.omg`, `disk.omg`, `battery.omg`, `memory.omg` | What to do about programs that do not answer, a full disk, an empty battery, no memory |
 | `shell/capture.omg` | Pictures of the screen, with the key Print |
 | `shell/bar.omg`, `volume.omg`, `wireless.omg`, `calendar.omg`, `launcher.omg`, `background.omg`, `messages.omg` | What there is to see |
 
@@ -476,6 +484,7 @@ lists and menus.
   instead of comparing pictures. With `OMG_TROUBLE=FOLDER` it looks there
   for how full the disk and the battery are and for the networks, and
   not at the computer
+  for how full the disk, the battery and memory are, and not at the computer
   (`tests/desktop-shell/do.sh` writes the files).
 - On Linux, at 1024 x 768 with nothing to do, it used less than a
   hundredth of a second of processor time in ten seconds, the server
