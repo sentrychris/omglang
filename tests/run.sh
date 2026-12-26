@@ -38,6 +38,7 @@ BESIDE=(
     memory
     sound
     usb
+    wifi
     shell
     unix
     tools

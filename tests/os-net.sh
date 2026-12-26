@@ -323,6 +323,63 @@ osn_first() {
 }
 osn_later osn_first
 
+# osn_wifi: a machine whose only way out is an adapter for Wi-Fi, which a program imitates
+# (tests/fixtures/os/usb_wifi.omg), with an access point that is one too. It does not have to
+# be told that keys are new, that the access point was switched off, or that somebody has
+# pulled out the adapter and put it in again.
+osn_wifi() {
+    local run="$OSN_W/wifi" qemu adapter="" port point i
+    trap '' PIPE
+    mkfifo "$run.mon" "$run.do"
+    port=$((12000 + ($$ * 17 + RANDOM) % 7000))
+    "$OSN_QEMU" -m 256M -display none -snapshot -drive "format=raw,file=$OSN_W/wifi-disk.img" \
+        -serial "file:$run.log" -monitor stdio -nic none -device qemu-xhci,id=usb \
+        -chardev "socket,id=c1,server=on,wait=off,path=$run.1.sock" -chardev "socket,id=c2,server=on,wait=off,path=$run.2.sock" \
+        -device usb-redir,chardev=c1,id=adapter,bus=usb.0 \
+        -fw_cfg "name=opt/omgos/cmdline,string=console=serial" < "$run.mon" > "$run.qemu" 2>&1 &
+    qemu=$!
+    exec 8> "$run.mon"
+    for point in 1 2; do
+        for i in $(seq 100); do [ -S "$run.$point.sock" ] && break; sleep 0.1; done
+        "$OSN_W/usb_wifi" "$run.$point.sock" $((port + point)) quiet > "$run.$point.usb" 2>&1 &
+        adapter="$adapter $!"
+    done
+    "$OSN_W/wifi-point" $((port + 1)) Home wpa2/wpa3 "a good password" 6 < "$run.do" > "$run.point" 2>&1 &
+    exec 7> "$run.do"
+    osn_wait "$run.log" '^\[OMG-OS\] Console ready'
+    osn_type "sh /check/wifi.sh"
+    osn_wait "$run.log" '^\[NET\] address 192\.168\.7\.50'
+    osn_type "ping 192.168.7.1"
+    osn_wait "$run.log" '^\[TERM\] 4 sent, '
+    echo renew >&7
+    osn_wait "$run.point" 'has the new keys for everybody'
+    osn_type "ping 192.168.7.1 3"
+    osn_wait "$run.log" '^\[TERM\] 3 sent, '
+    echo off >&7
+    osn_wait "$run.log" '^\[NET\] address given up'
+    echo on >&7
+    osn_times 2 "$run.log" '^\[NET\] address 192\.168\.7\.50'
+    echo end >&7
+    exec 7>&-
+    echo "device_del adapter" >&8
+    osn_times 2 "$run.log" '^\[NET\] address given up'
+    mkfifo "$run.again"
+    "$OSN_W/wifi-point" $((port + 2)) Home wpa2/wpa3 "a good password" 11 < "$run.again" > "$run.point2" 2>&1 &
+    exec 7> "$run.again"
+    echo "device_add usb-redir,chardev=c2,id=other,bus=usb.0" >&8
+    osn_times 3 "$run.log" '^\[NET\] address 192\.168\.7\.50'
+    osn_type "ping 192.168.7.1 2"
+    osn_wait "$run.log" '^\[TERM\] 2 sent, '
+    osn_type "omg-wifi"
+    osn_wait "$run.log" '^\[TERM\] \* Home'
+    echo quit >&8 2>/dev/null
+    exec 8>&- 7>&-
+    wait "$qemu"
+    kill $adapter 2>/dev/null
+}
+osn_later osn_wifi
+
+
 # A web server on this computer, which the machine sees as 10.0.2.2.
 osn_build=$("$OMG_NATIVE" --build tools/site/http_server.omg "$OSN_W/http_server" 2>&1)
 assert_contains "the web server builds" "built:" "$osn_build"
@@ -383,6 +440,19 @@ osn_build=$("$OSN_W/build_os" --add "$osn_ca" --add "$OSN_W/firewall-command=bin
 assert_contains "a disk image with programs builds" "OMG-OS Image Build Complete" "$osn_build"
 osn_build=$("$OSN_W/build_os" --add "$OSN_W/usock=bin/usock" --add "$OSN_W/fixed=etc/network" "$OSN_W/fixed-disk" 2>&1)
 assert_contains "and one with an address in /etc/network" "OMG-OS Image Build Complete" "$osn_build"
+for osn_p in tools/wifi/wifi.omg:omg-wifi tools/shell/shell.omg:sh tools/unix/mkdir.omg:mkdir tools/unix/sleep.omg:sleep tools/unix/grep.omg:grep tests/fixtures/os/usb_wifi.omg:usb_wifi tests/wifi/point.omg:wifi-point; do
+    osn_build=$("$OMG_NATIVE" --build "${osn_p%:*}" "$OSN_W/${osn_p#*:}" 2>&1)
+    assert_contains "${osn_p%:*} builds" "built:" "$osn_build"
+done
+for osn_p in tools/wifi/raw/tap.omg:omg-tap tools/usb/raw/talk.omg:omg-usb-talk; do
+    osn_build=$("$OMG_NATIVE" --build --raw "${osn_p%:*}" "$OSN_W/${osn_p#*:}" 2>&1)
+    assert_contains "${osn_p%:*} builds" "built:" "$osn_build"
+done
+# As long as a real one: 45064 bytes, 1024 bytes, and what they are does not matter here.
+{ printf '\x08\xb0\0\0\0\x04\0\0'; head -c 46112 /dev/urandom; } > "$OSN_W/mt7601u.bin"
+osn_build=$("$OSN_W/build_os" --add "$OSN_W/sh=bin/sh" --add "$OSN_W/mkdir=bin/mkdir" --add "$OSN_W/sleep=bin/sleep" --add "$OSN_W/grep=bin/grep" --add "$OSN_W/omg-wifi=bin/omg-wifi" --add "$OSN_W/omg-tap=bin/omg-tap" --add "$OSN_W/omg-usb-talk=bin/omg-usb-talk" \
+    --add "$OSN_W/mt7601u.bin=usr/lib/firmware/mt7601u.bin" --add tests/os-net/wifi.sh=check/wifi.sh "$OSN_W/wifi-disk" 2>&1)
+assert_contains "and one for Wi-Fi" "OMG-OS Image Build Complete" "$osn_build"
 
 # osn_address: the machine for tests/os-net/peer_addr.omg, which says when it
 # is time to type something.
@@ -943,6 +1013,25 @@ assert_eq "a machine without any card uses the first one that somebody plugs in"
     "$(tr -d '\r' < "$OSN_W/first.log" | sed -n 's/^\[TERM\] \(4 sent, [0-9]* answered\).*/\1/p')"
 assert_eq "the phone hears that the machine is still there" "1" "$(grep -c '^ok' "$OSN_W/phone.usb")"
 assert_eq "and nothing panicked" "" "$(grep '^\[FAULT\]\|^\[PANIC\]' "$OSN_W/phone.log")"
+
+section "OMG-OS: a wireless network"
+osn_said() { tr -d '\r' < "$1" | sed -n "$2"; }
+assert_eq "the machine joins it with a password, and by itself when the access point or the adapter was away" \
+    "omg-wifi: the password is wrong
+Connected with Home.
+4 sent, 4 answered
+3 sent, 3 answered
+2 sent, 2 answered
+Connected with Home: channel 11, -45 dBm, WPA2 and WPA3." \
+    "$(osn_said "$OSN_W/wifi.log" 's/^\[TERM\] \(omg-wifi: .*\|Connected.*\|[0-9] sent, [0-9]* answered\).*/\1/p')"
+assert_eq "the access point hears of one that joins it, with new keys after a while" "has another password
+is in
+has new keys
+has the new keys for everybody
+is in" "$(osn_said "$OSN_W/wifi.point" 's/.*\(has .*\|is in\)$/\1/p')"
+assert_eq "and the adapters find nothing wrong with their driver" "0 complaints
+0 complaints" "$(cat "$OSN_W"/wifi.*.usb | sed -n 's/.*\(complaint: .*\|[0-9][0-9]* complaints\)$/\1/p')"
+assert_eq "nor does anything panic" "" "$(grep '^\[FAULT\]\|^\[PANIC\]' "$OSN_W/wifi.log")"
 
 section "OMG-OS: several network cards, and one that does not interrupt"
 osn_cards() { grep '^\[OMG-OS\] Network: \|^\[NET\] address fe80\|answered' "$OSN_W/$1.log" | tr -d '\r' | sed 's/^\[[^ ]* //; s/, fastest.*//; s/ irq=[0-9][0-9]*/ irq/'; }
