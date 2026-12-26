@@ -75,7 +75,7 @@ it writes to its save memory, next to those of mGBA 0.10.2 in the same tests:
 | DMA | 0 | 16 |
 | Serial registers | 65 | 64 |
 | Serial timing | 4 | 4 |
-| Others | 9 | 9 |
+| Others | 8 | 9 |
 
 Its seven video tests hold pictures of what a console draws. Ours were compared
 with them dot by dot, and so were mGBA's:
