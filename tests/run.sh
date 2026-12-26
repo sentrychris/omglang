@@ -62,6 +62,7 @@ BESIDE=(
     process
     raw
     raw-c
+    handheld-saves
     gdb
     os
     os-boot

@@ -79,6 +79,8 @@ static struct {
     int pic_room;
     int pic_w, pic_h, pic_new, stop;
     char hud[2][96];
+    int hud_new;                        /* other words than before */
+    char alarm[96];                     /* a save failed; until one succeeds */
 
     /* What it cost, for the log. */
     int64_t shown_count, dropped, scale_us, scale_max;
@@ -140,15 +142,30 @@ static void bare_read_cmdline(void);
 static int bare_option(const char *name, char *to, size_t room);
 static void bare_ask_screen(void);
 
-static void bare_scale(BareBuffer *b, const uint32_t *pic, int pw, int ph) {
+/* What is around the game: words that reached over its edge would stay there. */
+static void bare_clear_around(BareBuffer *b, int x0, int y0, int dw, int dh) {
+    for (int y = 0; y < bare.h; y++) {
+        uint32_t *line = (uint32_t *)(b->mem + (size_t)b->pitch * (size_t)y);
+        if (y < y0 || y >= y0 + dh) {
+            memset(line, 0, (size_t)bare.w * 4);
+        } else {
+            memset(line, 0, (size_t)x0 * 4);
+            memset(line + x0 + dw, 0, (size_t)(bare.w - x0 - dw) * 4);
+        }
+    }
+}
+
+static void bare_scale(BareBuffer *b, const uint32_t *pic, int pw, int ph, int words) {
     static BareSteps sx, sy;
     static uint32_t line[2][2048];
-    static int last_w, last_h, clear_left;
+    static int last_w, last_h, clear_left, around_left;
     int dw = bare.w, dh = ph * bare.w / pw;
     if (dh > bare.h) { dh = bare.h; dw = pw * bare.h / ph; }
     int x0 = (bare.w - dw) / 2, y0 = (bare.h - dh) / 2;
     if (last_w != pw || last_h != ph) { last_w = pw; last_h = ph; clear_left = BARE_BUFFERS; }
+    if (words) around_left = BARE_BUFFERS;
     if (clear_left > 0) { clear_left--; memset(b->mem, 0, (size_t)b->pitch * (size_t)bare.h); }
+    if (around_left > 0) { around_left--; bare_clear_around(b, x0, y0, dw, dh); }
     int stride = (int)(b->pitch / 4);
     uint32_t *mem = (uint32_t *)b->mem;
     if (dw == pw && dh == ph) {
@@ -191,13 +208,14 @@ static void *bare_show(void *arg) {
             own_room = own ? bare.pic_room : 0;
         }
         if (own) memcpy(own, bare.pic[0], (size_t)pw * (size_t)ph * 4);
-        bare.pic_new = 0;
+        int words = bare.hud_new;
+        bare.pic_new = bare.hud_new = 0;
         pthread_mutex_unlock(&bare.lock);
         if (!own) continue;
 
         BareBuffer *b = bare_next_buffer();
         int64_t t0 = bare_us();
-        bare_scale(b, own, pw, ph);
+        bare_scale(b, own, pw, ph, words);
         bare_hud((uint32_t *)b->mem, (int)(b->pitch / 4));
         int64_t dt = bare_us() - t0;
         bare.scale_us += dt;
@@ -460,6 +478,7 @@ static Value omg_builtin_window_title(Value win, Value title) {
     pthread_mutex_lock(&bare.lock);
     snprintf(bare.hud[0], sizeof bare.hud[0], "%.*s", bar ? (int)(bar - s) : (int)strlen(s), s);
     snprintf(bare.hud[1], sizeof bare.hud[1], "%s", bar ? bar + 1 : "");
+    bare.hud_new = 1;
     pthread_mutex_unlock(&bare.lock);
     return omg_none();
 }

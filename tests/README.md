@@ -142,6 +142,7 @@ take its place:
 | `tests/gdb.sh`         | Debug information (`omg --build --debug`): what gdb and readelf find in a program, in a raw-mode one and in the file beside a kernel image. The parts for gdb and readelf need them installed |
 | `tests/raw.sh`         | Raw mode ([docs/12-raw-mode.md](../docs/12-raw-mode.md)): programs built with `--build --raw` and run on Linux, the bytes of the privileged instructions, the 256 interrupt stubs of a kernel image, and mistakes reported with their line |
 | `tests/raw-c.sh`       | The same programs translated to C (`tools/rg35xxsp/raw-c.omg`), on x86-64 and, with `aarch64-linux-gnu-gcc` and `qemu-aarch64`, on 64-bit ARM |
+| `tests/handheld-saves.sh` | How the handheld saves (`tools/rg35xxsp/omg_bare_saves.h`): right after each other, on a card that fails, cut off at any moment. On Linux with a C compiler |
 | `tests/bench.sh`       | The benchmark programs in `benchmarks/` build, run and give the right answers. It does not judge the times. A toolchain made slow on purpose has to be noticed when two are compared |
 | `tests/parity.sh`      | The compiler compiled vs interpreted (same bytecode for its own source); every example built vs interpreted, through C, and as JS |
 | `tests/rebuild.sh`     | The toolchain rebuilds itself, writes the same C for itself afterwards, and gives the same file, byte for byte, the second time. It replaces `bin/omg`, so it runs last and alone |
