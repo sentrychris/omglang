@@ -18,11 +18,13 @@
 import "std/str" as str
 import "../../lib/users.omg" as users
 import "address.omg" as address
+import "by_usb.omg" as by_usb
 import "lines.omg" as lines
 import "places.omg" as places
 import "words.omg" as words
 
 alloc LEAVING := 3000               # ms
+alloc GOODBYE := 13_000             # the same for a device: see LAST in user.omg and FAREWELL in by_usb.omg
 
 proc run(uid) {
     alloc asker := lines.mine()
@@ -41,6 +43,8 @@ proc open(asker, uid, o) {
     alloc where := address.read(o.open)
     alloc old := places.find(uid, where.text)
     if old != none { return asker.say({ready: old.dir, already: true}) }
+    # The one before may still be saying goodbye, and only one can speak with it.
+    if where.kind == "usb" { _wait(proc() { return _is_watched(where.text) }, GOODBYE) }
     alloc h := none
     try { h := file_open("/dev/fuse", "rb+") } except e { raise("this system cannot show such folders: it has no /dev/fuse") }
     alloc how := {stdin: "pipe", stdout: "pipe", stderr: "null", session: true, dir: "/", fds: {"3": h}}
@@ -50,6 +54,12 @@ proc open(asker, uid, o) {
         if p == none { raise(f"there is no user {uid}") }
         how.user := {uid: uid, gid: p.gid, groups: users.groups_of(db, p)}
         how.env := {HOME: p.home, USER: p.name, LOGNAME: p.name}
+    }
+    alloc ends := none
+    if where.kind == "usb" {
+        for d in by_usb.all() { if d.url == where.text { where.name := address.name(d.name, "") } }
+        ends := tcp_pair()
+        how.fds["4"] := ends[1]
     }
     alloc p := process_start([executable_path(), "--serve"], how)
     alloc user := lines.Lines(p.stdout, p.stdin)
@@ -72,8 +82,9 @@ proc open(asker, uid, o) {
         if has_key(said, "mount") and dir == none {
             try {
                 dir := _mount(h, where, uid, how)
+                if ends != none { _watch(uid, where.text, dir, ends) }
             } except e {
-                _end(p, none)
+                _end(p, dir)
                 raise(words.of(e))
             }
             user.say({mounted: dir})
@@ -106,14 +117,50 @@ proc _mount(h, where, uid, how) {
         alloc there := file_info(dir, false)
         if there == none or there.kind == "dir" and length(read_dir(dir)) == 0 { break }
     }
-    make_dir(dir)
-    umask(was)
     alloc gid := has_key(how, "user") ? how.user.gid : user_ids().gid
-    alloc m := process_start(["/bin/mount", "-i", "-t", places.KIND, "-o", f"nosuid,nodev,fd=0,rootmode=40000,user_id={uid},group_id={gid}", where.text, dir],
-        {stdin: h, stdout: "null", stderr: "pipe"})
-    alloc why := tcp_read(m.stderr, 4096)
-    if process_wait(m.process, -1) != 0 { raise(f"{dir} cannot be used: {bytes_to_string(why)}") }
-    return dir
+    alloc why := ""
+    for again in 0..3 {
+        make_dir(dir)
+        alloc m := process_start(["/bin/mount", "-i", "-t", places.KIND, "-o", f"nosuid,nodev,fd=0,rootmode=40000,user_id={uid},group_id={gid}", where.text, dir],
+            {stdin: h, stdout: "null", stderr: "pipe"})
+        why := bytes_to_string(tcp_read(m.stderr, 4096))
+        if process_wait(m.process, -1) == 0 {
+            umask(was)
+            return dir
+        }
+        # Whoever takes away the directory of a folder that has just ended may have taken this one.
+        if file_info(dir, false) != none { break }
+    }
+    umask(was)
+    raise(f"{dir} cannot be used: {why}")
+}
+
+# A camera or a phone that is pulled out has no folder any more. The program that answered for it
+# ends then, and nobody else has the other end of what is our input: so that ends as well.
+proc _watch(uid, url, dir, ends) {
+    process_start([executable_path(), "--watch", f"{uid}", url, dir], {stdin: ends[0], stdout: "null", stderr: "null", session: true, dir: "/"})
+    for h in ends { tcp_close(h) }
+    return none
+}
+# Meanwhile the directory may be that of another folder. It is not one of the same device,
+# because only one program can have that.
+proc watch(uid, url, dir) {
+    alloc h := file_open("/dev/fd/0", "rb")
+    loop length(tcp_read(h, 1000)) > 0 { }
+    for p in places.all(none) { if p.dir == dir { return p.uid == uid and p.url == url ? _umount(dir, true) : none } }
+    # OMG OS closes a folder when nobody answers for it any more, Linux does not.
+    return _no_more(dir)
+}
+
+# Whether somebody waits for the end of the program that answers for this device.
+proc _is_watched(url) {
+    for p in _programs() { if p.args[1] == "--watch" and p.args[3] == url { return true } }
+    return false
+}
+proc _wait(busy, most) {
+    alloc until := clock_ms() + most
+    loop busy() and clock_ms() < until { sleep_ms(50) }
+    return none
 }
 
 # "" when it is done, else why not. By force: whoever has files open there gets errors.
@@ -121,9 +168,13 @@ proc _umount(dir, force) {
     alloc m := process_start(["/bin/umount", *(force ? ["-l"] : []), dir], {stdin: "null", stdout: "null", stderr: "pipe"})
     alloc why := bytes_to_string(tcp_read(m.stderr, 4096))
     if process_wait(m.process, -1) != 0 { return why == "" ? "it does not work" : why }
-    # An empty directory would only look like a folder with nothing in it.
-    try { remove_dir(dir) } except e { }
+    _no_more(dir)
     return ""
+}
+# An empty directory would only look like a folder with nothing in it.
+proc _no_more(dir) {
+    try { remove_dir(dir) } except e { }
+    return none
 }
 
 proc close(asker, uid, o) {
@@ -134,6 +185,8 @@ proc close(asker, uid, o) {
     if why != "" {
         for q in places.all(uid) { if q.dir == p.dir { raise(f"{p.dir} is in use: a program has files open there, or has gone into it") } }
     }
+    # Whoever hears that it is closed may pull the cable.
+    if str.starts_with(p.url, "usb://") { _wait(proc() { return _is_watched(p.url) }, GOODBYE) }
     return asker.say({closed: p.dir})
 }
 
@@ -143,17 +196,21 @@ proc leave(uid) {
     alloc all := places.all(uid)
     if length(all) == 0 { return none }
     for p in all { _umount(p.dir, true) }
-    alloc until := clock_ms() + LEAVING
-    loop _still_there(uid) and clock_ms() < until { sleep_ms(50) }
-    return none
+    return _wait(proc() { return _still_there(uid) }, LEAVING)
 }
 proc _still_there(uid) {
+    for p in _programs() { if p.args[1] == "--serve" and p.uid == uid { return true } }
+    return false
+}
+# All that run as this program: [{args, uid}, ...]
+proc _programs() {
+    alloc out := []
     for name in read_dir("/proc") {
         if name[0] < "0" or name[0] > "9" { continue }
         try {
-            alloc a := str.split(bytes_to_string(places.read_all(f"/proc/{name}/cmdline")), "\0")
-            if length(a) > 1 and a[1] == "--serve" and a[0] == executable_path() and file_info("/proc/" + name, true).uid == uid { return true }
+            alloc a := [x for x in str.split(bytes_to_string(places.read_all(f"/proc/{name}/cmdline")), "\0") if x != ""]
+            if length(a) > 1 and a[0] == executable_path() { append(out, {args: a, uid: file_info("/proc/" + name, true).uid}) }
         } except e { }          # it has just ended
     }
-    return false
+    return out
 }

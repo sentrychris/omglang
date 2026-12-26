@@ -110,6 +110,38 @@ ls "$D/m" > /dev/null 2>&1
 is "a list that cannot be read is an error" "Input/output error" "$(sleep 1.5; ls "$D/m" 2>&1 > /dev/null | grep -o "Input/output error" | head -1)"
 no_memory
 
+# --- cameras and phones on USB, which do not exist (tests/usb) -------------------------------------
+
+mkdir -p "$D/usb"
+on_usb() { # KIND
+    "$BIN/usb-folder" "$D/usb" "$1" "$BIN/usb-stand_in" > "$D/usb.log" 2>&1 &
+    USB=$!
+    until_ 10 says ready "$D/usb.log" || echo "FAILED a $1 is mounted: $(tail -1 "$D/usb.log")"
+}
+no_usb() { umount "$D/usb"; wait $USB; is "nothing is left open there" "over, 0 requests without an answer, 0 files open" "$(tail -1 "$D/usb.log")"; }
+# phone:plain only takes files as a whole
+for kind in phone phone:plain phone:plain:apart:half:lively; do
+    on_usb $kind
+    at="$D/usb/Internal shared storage"
+    same "1500 random calls on a $kind" "$at" 109 1500 simple
+    for i in 1 2 3; do ( same "at the same time as two others, $i" "$at" $((i + 210)) 500 simple ) & done
+    wait $(jobs -p | grep -v "^$USB$")
+    is "20 MB there and back" "$(md5sum < "$D/large")" "$(cp -p "$D/large" "$at/large" 2>&1; mv "$at/large" "$at/Music/large" 2>&1; echo 3 > /proc/sys/vm/drop_caches; md5sum < "$at/Music/large")"
+    is "a file that is too large for it is an error" "No space left on device" "$(cp "$D/large" "$D/usb/SD card/large" 2>&1 | grep -o "No space left on device" | head -1)"
+    is "what is left of it can go" "" "$(rm "$D/usb/SD card/large" 2>&1; ls "$D/usb/SD card" | grep "large\|part")"
+    no_usb
+done
+on_usb camera
+is "the pictures of a camera" "5" "$(find "$D/usb" -name '*.JPG' -type f -size +0 | wc -l)"
+is "it takes no files" "Read-only file system" "$(cp "$D/large" "$(find "$D/usb" -name '*.JPG' -printf '%h' -quit)/x" 2>&1 | grep -o "Read-only file system")"
+no_usb
+on_usb phone:gone=60
+is "one that is pulled out is an error for all who read there" "" "$(timeout 20 cat "$D/usb"/*/*/*/*.mp4 2> /dev/null | head -c 1000000000 > /dev/null; [ $? = 124 ] && echo "somebody still waits")"
+until_ 5 says "^over" "$D/usb.log"
+is "and the end" "over: it was unplugged" "$(tail -1 "$D/usb.log")"
+wait $USB
+umount -l "$D/usb"
+
 # --- the command, over SSH ------------------------------------------------------------------------
 
 export HOME="$D/home" USER=root
