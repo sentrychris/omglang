@@ -220,6 +220,23 @@ done
 [ "$(echo "$want" | wc -l)" = 3 ] || out="$out sfdisk"
 if [ -z "$out" ]; then echo "ok partitions"; else echo "partitions: WRONG$out"; fi
 
+# What Windows has encrypted for sticks begins like FAT32. Writing to it would damage it.
+encrypted() {
+    mkfs.fat -F 32 -s 1 to-go.img >/dev/null
+    { printf 'MSWIN4.1' | dd of=to-go.img bs=1 seek=3 conv=notrunc
+      # shellcheck disable=SC2059
+      printf "$1"'\0\0\x10\0\0\0\0\0\0\0\x20\0\0\0\0\0\0\0\x30' | dd of=to-go.img bs=1 seek=424 conv=notrunc; } 2>/dev/null
+    dd if=to-go.img of=to-go-in.img bs=512 seek=2048 conv=notrunc 2>/dev/null
+    echo "$("$FAT" list to-go.img | grep -c FAT) $("$FAT" list to-go-in.img | grep -c FAT)"
+}
+truncate -s 40M to-go.img
+table to-go-in.img 'label: dos
+start=2048,size=100000,type=c'
+out="$(encrypted '\x3b\xd6\x67\x49\x29\x2e\xd8\x4a\x83\x99\xf6\xa3\x39\xe3\xd0\x01'), $(
+    encrypted '\x3b\x4d\xa8\x92\x80\xdd\x0e\x4d\x9e\x4e\xb1\xe3\x28\x4e\xae\xd8'), $(
+    encrypted '\x3b\x4d\xa8\x92\x80\xdd\x0e\x4d\x9e\x4e\xb1\xe3\x28\x4e\xae\xd9')"
+if [ "$out" = "0 0, 0 0, 1 1" ]; then echo "ok sticks that Windows has encrypted"; else echo "sticks that Windows has encrypted: $out"; fi
+
 # One of these is mounted in a directory of the other.
 for at in 2048 20480; do mkfs.fat -F 16 -s 1 --offset $at was-fat.img 8192 >/dev/null 2>&1; done
 out=$("$FAT" two was-fat.img 2>&1)
