@@ -7,8 +7,8 @@ and the people.
 - **Keyboard**: what is printed on your keys, and programs that the logo key starts
 - **Date and time**: 24 or 12 hours, and your place
 - **Sound**: how loud, for everything and for each program that plays
-- **Network**: how the computer is connected; the address comes from the router, or
-  you type it
+- **Network**: how the computer is connected, and the wireless networks; the address comes
+  from the router, or you type it
 - **People**: your name and password, and who else uses the computer
 - **This computer**: the system, the processor, the memory
 
