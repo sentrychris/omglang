@@ -89,9 +89,9 @@ disasm is usually the first place to look.
 ### Looking at a machine-code executable
 
 `omg --build --debug` (or `-g`) puts debug information into an
-executable for Linux x86-64: the names of the procs, which code belongs
-to which line, where the variables are, and how to find the way back
-from any instruction. The code is the same as without, and nothing of
+executable for Linux, on x86-64 or ARM: the names of the procs, which code
+belongs to which line, where the variables are, and how to find the way
+back from any instruction. The code is the same as without, and nothing of
 it is loaded when the program runs; the file is larger by about half
 for a small program.
 
@@ -135,6 +135,9 @@ a C program. A method is `break 'Dog.speak'`. The rest of what to know:
 - The runtime's procs have names (`rt_add`) and no lines. perf shows
   yours as `omg:add`.
 - A global of an imported module has its plain name if no other has it.
+- On another computer, or for ARM in the emulator:
+  `qemu-aarch64 -g 1234 ./foo` waits for `gdb-multiarch ./foo` with
+  `target remote :1234`, and then it is `continue` in place of `run`.
 - For Windows there is no debug information yet, and `--target c` has
   its own way: [below](#inspecting-generated-c).
 
