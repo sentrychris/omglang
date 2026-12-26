@@ -70,6 +70,7 @@ ssh_begin() {
     printf '%s\n' "Port 0" "ListenAddress 127.0.0.1" "HostKey $W/host" "PidFile none" "StrictModes no" "PermitRootLogin yes" "$@" \
         | grep -v '^PidFile' > "$W/$name.conf"
     grep -q '^AuthorizedKeysFile' "$W/$name.conf" || echo "AuthorizedKeysFile $W/allowed" >> "$W/$name.conf"
+    : > "$W/$name.log"                  # the one before may have said where it is
     "$W/bin/sshd" -f "$W/$name.conf" > "$W/$name.log" 2>&1 &
     SSH_PID=$!
     SSH_PIDS="$SSH_PIDS $SSH_PID"
@@ -193,6 +194,7 @@ ssh_begin strict "StrictModes yes" "AuthorizedKeysFile $W/keys/mine"
 sed -i '/^StrictModes no/d' "$W/strict.conf"
 kill $SSH_PID
 ssh_again() {
+    : > "$W/strict.log"
     "$W/bin/sshd" -f "$W/strict.conf" "$@" > "$W/strict.log" 2>&1 &
     SSH_PID=$!
     SSH_PIDS="$SSH_PIDS $SSH_PID"
@@ -220,6 +222,10 @@ assert_eq "ten who say nothing from one address" "3 taken, and not for long" "$(
 assert_eq "and then others get in again" "in" "$($T -p "$PORT" 127.0.0.1 'echo in' < /dev/null 2> /dev/null)"
 kill $SSH_PID
 assert_eq "150 who say broken things" "some got in" "$(within 300 "$W/helper" broken "$HERE" "$W/one" 1 150)"
+# On a busy computer some of them are still busy with the last words of those. While they are,
+# nobody else from this address gets in.
+tries=0
+until [ -z "$(ssh_children $MAIN)" ] || [ $tries -ge 200 ]; do sleep 0.1; tries=$((tries + 1)); done
 assert_eq "20 who are in and say odd things" "20 got in" "$(within 300 "$W/helper" broken "$HERE" "$W/one" 2 20 in)"
 assert_eq "it still lets others in" "in" "$($S 127.0.0.1 'echo in' < /dev/null 2>&1)"
 sleep 1
