@@ -227,17 +227,16 @@ alloc TCP_MSS           := 1460
 alloc TCP_MSS_DEFAULT   := 536             # when the other side says nothing
 alloc TCP_RTO_FIRST     := 100             # ticks of 10 ms
 alloc TCP_RTO_MIN       := 20
-alloc TCP_RTO_MAX       := 6000
-alloc TCP_TRIES_CALL    := 6
+alloc TCP_RTO_MAX       := 12000
+alloc TCP_TRIES_CALL    := 6               # then the time between two is the longest
 alloc TCP_TRIES_EVEN    := 4               # and before that so many without waiting longer
-alloc TCP_TRIES_ANSWER  := 5
-alloc TCP_TRIES         := 12
+alloc TCP_TRIES_DATA    := 9               # the same for data, where it begins with TCP_RTO_MIN
+alloc TCP_TRIES_LEFT    := 8               # for a connection that no program holds any more
 alloc TCP_TRIES_THIN    := 6
 alloc TCP_ACK_DELAY     := 4
 alloc TCP_HOLD          := 20              # so long a program can hold back part of a segment
 alloc TCP_QUICK         := 16
 alloc TCP_TIME_WAIT     := 6000
-alloc TCP_BACKLOG_MAX   := 4096
 alloc TCP_CALLERS_LEAST := 16              # so many callers are always remembered
 alloc TCP_LATE_SHARE    := 4               # part of all sockets that may be in TIME_WAIT
 
@@ -324,11 +323,9 @@ proc tcp_new() {
     if sk == 0 {
         return 0
     }
-    tk_set(sk, TK_TX_MOST, TCP_TX_FIRST)
-    tk_set(sk, TK_RX_MOST, TCP_RX_FIRST)
-    tk_set(sk, TK_KEEP_IDLE, 7200)
-    tk_set(sk, TK_KEEP_EVERY, 75)
-    tk_set(sk, TK_KEEP_COUNT, 9)
+    tk_set(sk, TK_TX_MOST, setting(Setting.tcp_tx + 8))
+    tk_set(sk, TK_RX_MOST, setting(Setting.tcp_rx + 8))
+    tk_set(sk, TK_RENO, setting(Setting.reno))
     tcp_unused(sk)
     return sk
 }
@@ -520,11 +517,12 @@ proc tcp_segment(sk, seq, len, flags) {
         # the question had them.
         put_be32(p + 20, 0x02040000 | tcp_want(sk, sk + SK_RADDR))
         hlen := 24
-        if (flags & TF_ACK) == 0 or tk(sk, TK_RCV_SCALE) != 0 {
+        alloc call := (flags & TF_ACK) == 0
+        if call and setting(Setting.scale) or tk(sk, TK_RCV_SCALE) != 0 {
             put_be32(p + 24, 0x01030300 | TCP_RX_SCALE)
             hlen := 28
         }
-        if (flags & TF_ACK) == 0 or tk(sk, TK_SACK_OK) != 0 {
+        if call and setting(Setting.sack) or tk(sk, TK_SACK_OK) != 0 {
             put_be32(p + hlen, 0x01010402)
             hlen += 4
         }
@@ -796,7 +794,7 @@ proc tcp_output(sk) {
             tcp_start_timer(sk)
         }
         tcp_plan_probe(sk)
-        if tk(sk, TK_UNSENT) != 0 { tcp_tell_room(sk) }
+        if tcp_unsent_most(sk) != 0 { tcp_tell_room(sk) }
     }
     if tk(sk, TK_ACK_NOW) != 0 and st >= TS_ESTABLISHED {
         tcp_segment(sk, tk(sk, TK_SND_NXT), 0, TF_ACK)
@@ -819,7 +817,7 @@ proc tcp_send_syn(sk) {
 # How often we call, or answer a call, without hearing anything.
 proc tcp_tries_syn(sk) {
     alloc tries := tk(sk, TK_SYN_TRIES)
-    if tries == 0 { tries := TCP_TRIES_ANSWER }
+    if tries == 0 { tries := setting(Setting.answers) }
     return tk(sk, TK_ACKED) != 0 ? max2(tries, tk(sk, TK_DEFER)) : tries
 }
 
@@ -827,10 +825,21 @@ proc tcp_tries_syn(sk) {
 # between two would double from the start: that is how long it lasts, 127 seconds if it
 # has not said anything.
 proc tcp_called_enough(sk, tries) {
-    alloc n := tk(sk, TK_SYN_TRIES)
-    if n == 0 { n := TCP_TRIES_CALL }
+    alloc n := tk_or(sk, TK_SYN_TRIES, Setting.calls)
     alloc seconds := (2 << min2(n, TCP_TRIES_CALL)) - 1 + 120 * max2(n - TCP_TRIES_CALL, 0)
     return tries > n + TCP_TRIES_EVEN or pit_ticks - tk(sk, TK_WAITS_SINCE) >= seconds * pit_hz
+}
+
+# The same for data that nobody acknowledges. It lasts as long as so many times take when
+# the first wait is the shortest that there is: 15 minutes, or 100 seconds when no program
+# holds the connection. While the other side has no room, only how often counts.
+proc tcp_sent_enough(sk, tries) {
+    alloc n := tk(sk, TK_DETACHED) != 0 ? TCP_TRIES_LEFT : setting(Setting.tries)
+    if tk(sk, TK_SND_WND) == 0 or tk(sk, TK_SND_MAX) == tk(sk, TK_SND_UNA) {
+        return tries > n
+    }
+    alloc ticks := ((2 << min2(n, TCP_TRIES_DATA)) - 1) * TCP_RTO_MIN + max2(n - TCP_TRIES_DATA, 0) * TCP_RTO_MAX
+    return tries > 1 and pit_ticks - tk(sk, TK_WAITS_SINCE) >= ticks
 }
 
 # The next time it takes twice as long, but not for the first few calls. A connection with
@@ -870,7 +879,7 @@ proc tcp_on_timer(sk) {
         if st == TS_SYN_SENT { tally(AT_TCP + TcpCount.timeouts) }
         return tcp_send_syn(sk)
     }
-    if tries > TCP_TRIES {
+    if tcp_sent_enough(sk, tries) {
         return tcp_end(sk, NET_ETIMEDOUT)
     }
     alloc una := tk(sk, TK_SND_UNA)
@@ -925,14 +934,14 @@ proc tcp_keeps(sk) {
 
 # When to ask next.
 proc tcp_keep_at(sk) {
-    return tk(sk, TK_HEARD) + (tk(sk, TK_KEEP_IDLE) + tk(sk, TK_KEEP_ASKED) * tk(sk, TK_KEEP_EVERY)) * pit_hz
+    return tk(sk, TK_HEARD) + (tk_or(sk, TK_KEEP_IDLE, Setting.keep_idle) + tk(sk, TK_KEEP_ASKED) * tk_or(sk, TK_KEEP_EVERY, Setting.keep_every)) * pit_hz
 }
 
 # It has been silent, and it owes us nothing. A segment with a number from before what
 # it has makes it say where it is (RFC 9293, 3.8.4).
 proc tcp_keep(sk) {
     alloc asked := tk(sk, TK_KEEP_ASKED)
-    alloc over := asked >= tk(sk, TK_KEEP_COUNT)
+    alloc over := asked >= tk_or(sk, TK_KEEP_COUNT, Setting.keep_count)
     if tk(sk, TK_PATIENCE) != 0 {
         over := asked > 0 and (pit_ticks - tk(sk, TK_HEARD)) * 1000 >= tk(sk, TK_PATIENCE) * pit_hz
     }
@@ -1234,7 +1243,7 @@ proc tcp_wait_end(sk) {
         tcp_end(sk, 0)
         return 0
     }
-    alloc ticks := sec != 0 ? max2(sec * pit_hz, __lsr(tk(sk, TK_RTO) * 7, 1)) : TCP_TIME_WAIT
+    alloc ticks := max2(tk_or(sk, TK_LINGER2, Setting.end_waits) * pit_hz, __lsr(tk(sk, TK_RTO) * 7, 1))
     tcp_at(sk, TK_END_AT, pit_ticks + ticks)
     return 1
 }
@@ -1437,14 +1446,14 @@ proc tcp_take_syn(sk) {
     tk_set(sk, TK_RCV_TOLD, seq_add(sg_seq, 1))
     tk_set(sk, TK_MSS, min2(sg_mss, ip_room(sk + SK_RADDR) - TCP_HDR))
     if tk(sk, TK_MOST) != 0 { tk_set(sk, TK_MSS, min2(tk(sk, TK_MSS), tk(sk, TK_MOST))) }
-    if sg_scale >= 0 {
+    if sg_scale >= 0 and setting(Setting.scale) {
         tk_set(sk, TK_SND_SCALE, sg_scale)
         tk_set(sk, TK_RCV_SCALE, TCP_RX_SCALE)
     } else {
         tk_set(sk, TK_SND_SCALE, 0)
         tk_set(sk, TK_RCV_SCALE, 0)
     }
-    tk_set(sk, TK_SACK_OK, sg_sack_ok)
+    tk_set(sk, TK_SACK_OK, sg_sack_ok and setting(Setting.sack))
     tk_set(sk, TK_SND_WND, sg_window)       # never scaled in a SYN
     tk_set(sk, TK_SND_WND_MAX, sg_window)
     tk_set(sk, TK_SND_WL1, sg_seq)
@@ -1522,8 +1531,9 @@ proc tcp_on_listen(parent) {
     # One that does not answer costs memory for a minute, and who calls may be forged.
     # So only as many are remembered as may wait. The others get everything about their
     # call back with our answer, and bring it with them.
-    if tk(parent, TK_CALLERS + QU_COUNT) >= max2(tk(parent, TK_BACKLOG), TCP_CALLERS_LEAST) {
-        return tcp_send_cookie(parent)
+    alloc cookies := setting(Setting.cookies)
+    if cookies == 2 or tk(parent, TK_CALLERS + QU_COUNT) >= max2(tk(parent, TK_BACKLOG), TCP_CALLERS_LEAST) {
+        return cookies != 0 ? tcp_send_cookie(parent) : tcp_no_place(0)
     }
     alloc sk := tcp_child(parent)
     if sk == 0 {
@@ -1951,8 +1961,8 @@ proc stream_listen(sk, backlog) {
     } elif st == TS_CLOSED and tcp_port_used(sk, sk + SK_LADDR, tk(sk, SK_LPORT)) != 0 {
         r := NET_EADDRINUSE
     } else {
-        if backlog < 0 { backlog := TCP_BACKLOG_MAX }
-        tk_set(sk, TK_BACKLOG, min2(backlog, TCP_BACKLOG_MAX))
+        alloc most := setting(Setting.waiting_most)
+        tk_set(sk, TK_BACKLOG, backlog < 0 ? most : min2(backlog, most))
         if st == TS_CLOSED { sk_take_port(sk, tk(sk, SK_LPORT)) }   # a call may have chosen it
         tk_set(sk, TK_STATE, TS_LISTEN)
     }
@@ -2136,13 +2146,19 @@ proc stream_put(sk, space, data, len, ticks, more) {
 # How many bytes more would go into the buffer for sending.
 proc stream_room(sk) {
     alloc room := max2(tcp_tx_most(sk) - tk(sk, TK_TX_LEN), 0)
-    alloc most := tk(sk, TK_UNSENT)
+    alloc most := tcp_unsent_most(sk)
     if most != 0 {
         # As on Linux one segment more fits as long as less than that waits.
         alloc waits := tcp_unsent(sk)
         room := waits < most ? min2(room, most - waits + tk(sk, TK_MSS)) : 0
     }
     return room
+}
+
+# How much may wait that has not been sent for the first time, or 0: as much as there is room.
+proc tcp_unsent_most(sk) {
+    alloc most := tk_or(sk, TK_UNSENT, Setting.tcp_unsent)
+    return most >= INT_MOST ? 0 : most
 }
 
 # How much of what is in it has never been sent.
@@ -2153,7 +2169,8 @@ proc tcp_unsent(sk) {
 # Whether that is as much as poll waits for.
 proc stream_has_room(sk) {
     alloc most := tcp_tx_most(sk)
-    if tk(sk, TK_UNSENT) != 0 and tcp_unsent(sk) >= tk(sk, TK_UNSENT) {
+    alloc few := tcp_unsent_most(sk)
+    if few != 0 and tcp_unsent(sk) >= few {
         return 0
     }
     return most - tk(sk, TK_TX_LEN) >= __lsr(most, 2)
@@ -2436,8 +2453,8 @@ proc stream_leave(sk) {
     alloc nodelay := tk(sk, TK_NODELAY)
     alloc cork := tk(sk, TK_CORK)
     alloc fixed := tk(sk, TK_FIXED)
-    alloc tx_most := (fixed & 1) != 0 ? tk(sk, TK_TX_MOST) : TCP_TX_FIRST
-    alloc rx_most := (fixed & 2) != 0 ? tk(sk, TK_RX_MOST) : TCP_RX_FIRST
+    alloc tx_most := (fixed & 1) != 0 ? tk(sk, TK_TX_MOST) : setting(Setting.tcp_tx + 8)
+    alloc rx_most := (fixed & 2) != 0 ? tk(sk, TK_RX_MOST) : setting(Setting.tcp_rx + 8)
     # All that tcp.omg has about it. What lies between is of every socket: see SK_SIZE.
     __memset(sk + TK_DETACHED, 0, SK_IN_FILE - TK_DETACHED)
     __memset(sk + TK_MORE, 0, 8)
