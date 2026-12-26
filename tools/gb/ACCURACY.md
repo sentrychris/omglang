@@ -1,0 +1,128 @@
+# How exact the emulators are
+
+What `core.omg` (Game Boy, Game Boy Color) and `gba_core.omg` (Game Boy
+Advance) were tested with, what passes, and what is known to be wrong or
+missing. All figures are from 2026-12-25. No commercial game was used for
+any of them, and none of this was compared with a real console by us: the
+test ROMs carry the answers their authors measured on consoles, and the
+free games were compared with two other emulators,
+[SameBoy](https://sameboy.github.io/) and [mGBA](https://mgba.io/).
+
+## Test ROMs: Game Boy and Game Boy Color
+
+The [collection of c-sp](https://github.com/c-sp/game-boy-test-roms), run by
+
+```sh
+CC_FLAGS=-O2 tests/gb/test_roms.py path/to/the/unpacked/collection
+```
+
+The models are the first Game Boy (DMG, chip C) and the Game Boy Color
+(CGB, chip C). Tests for other models only are not counted.
+
+| Tests | Passed | Of | What fails |
+| ----- | -----: | -: | ---------- |
+| mooneye, Game Boy | 94 | 94 | |
+| mooneye, Game Boy Color | 82 | 86 | what registers hold right after the start; bits of registers that do nothing |
+| blargg: cpu_instrs, instr_timing, mem_timing 1 and 2, halt_bug, interrupt_time | 22 | 22 | |
+| blargg: dmg_sound, cgb_sound | 24 | 24 | |
+| blargg: oam_bug | 3 | 8 | the fault of the old Game Boy that spoils the sprite table is not there |
+| dmg-acid2, cgb-acid2, cgb-acid-hell | 3 | 3 | |
+| mealybug-tearoom, Game Boy | 16 | 24 | registers changed in the middle of a line, at most 3 of 100 dots |
+| gbmicrotest | 480 | 513 | |
+| gambatte, Game Boy | 1798 | 1873 | |
+| gambatte, Game Boy Color | 3023 | 3349 | copying between lines (HDMA) at the moment the processor sleeps or changes speed |
+| gambatte, old cartridge in a Game Boy Color | 3 | 3 | |
+| same-suite | 55 | 78 | channel 4 read out while it runs (chips differ here too) |
+| AGE | 27 | 41 | what the memory of the screen answers at the edges of a line |
+| mbc3-tester, rtc3test | 4 | 4 | |
+| scribbltests, turtle-tests, little-things | 5 | 6 | telling LYs: buttons reach the game between two pictures |
+| bully, strikethrough | 0 | 2 | bully wants random memory at the start, ours is all zero; one row of 7 dots |
+| **All** | **5639** | **6130** | |
+
+## Test ROMs: Game Boy Advance
+
+[jsmolka's gba-tests](https://github.com/jsmolka/gba-tests): `arm`, `thumb`,
+`memory`, `bios`, `unsafe`, `nes`, and the ones for saves (`none`, `sram`,
+`flash64`, `flash128`) all pass.
+
+[mGBA's suite](https://github.com/mgba-emu/suite), failures counted from what
+it writes to its save memory, next to those of mGBA 0.10.2 in the same tests:
+
+| Group | Ours | mGBA |
+| ----- | ---: | ---: |
+| Memory | 0 | 0 |
+| I/O registers | 0 | 0 |
+| Timing | 548 | 252 |
+| Timer count-up | 491 | 297 |
+| Timer interrupts | 30 | 20 |
+| Shifter | 0 | 0 |
+| Carry | 0 | 0 |
+| Multiply long | 20 | 20 |
+| BIOS math | 0 | 24 |
+| DMA | 0 | 16 |
+| Serial registers | 65 | 64 |
+| Serial timing | 4 | 4 |
+| Others | 9 | 9 |
+
+The timing groups are the weak side: memory and timers are counted for each
+access, but the queue in front of the cartridge (prefetch) and the first
+cycles of a timer are not followed to the cycle.
+
+## Free games beside other emulators
+
+The games of the [Homebrew Hub](https://hh.gbdev.io/) were played for 600
+pictures with the same buttons pressed at the same moments, and the pictures
+60, 200, 400 and 600 compared. A game counts when all four are the same in at
+least 99 of 100 dots, give or take a few steps of brightness.
+
+| | The same | Of | Beside |
+| - | -------: | -: | ------ |
+| Game Boy and Game Boy Color | 932 | 940 | SameBoy |
+| Game Boy Advance | 180 | 209 | mGBA |
+
+The 29 GBA games that differ were looked at: the game was at another moment
+or had drawn other random numbers, and we saw nothing drawn wrongly. That is
+what looking can tell, not a proof.
+
+The sound of 117 Game Boy games was compared with SameBoy's as well: 109 are
+close.
+
+## Cartridges and saves
+
+The chips were compared by sending the same random orders to them in both
+emulators and comparing every answer.
+
+| Cartridge | State |
+| --------- | ----- |
+| No chip, MBC1, MBC2, MBC3 with clock, MBC5 with rumble | work, no differences found |
+| MBC1 and MMM01 with several games | work, no differences found |
+| MBC7 (tilt) | works; follows the memory chip's data sheet where SameBoy does not |
+| HuC1, HuC3 with clock | work; infrared sees nothing |
+| Game Boy Camera | registers, pictures and memory work; it films a pattern, there is no lens |
+| MBC6, TAMA5, chips of pirated cartridges | **missing** |
+| GBA: SRAM, flash 64 and 128 KB, EEPROM 512 bytes and 8 KB | work, no differences found |
+| GBA: clock, light, gyro, tilt, rumble | work; the clock differs from mGBA in the PM flag of the 12-hour mode |
+| GBA: NES Classics | work with their EEPROM (tested by jsmolka's `nes` and our own checks) |
+| GBA: e-Reader, Play-Yan, wireless adapter, link cable | **missing** |
+
+What kind of save memory a GBA game has is guessed from a text in the ROM and
+corrected by the first thing the game does with it.
+
+The files are the ones other emulators read: the clock stands behind the
+memory (48 bytes for MBC3, 17 for HuC3), and an EEPROM is kept with the first
+byte of each block first. **OMG versions before this one wrote the 8 bytes of
+an EEPROM block the other way round**; such a `.sav` has to be started anew
+or turned round. Flash and SRAM saves are not affected.
+
+A clock that shows a year before 2020 (Game Boy) or 2000 (GBA) is taken for
+one that was never set, and the game's clock then runs on from the saved time.
+
+Save states were made at odd moments, loaded into a fresh emulator and played
+on: no difference in 159 of 159 for the GBA, one in 354 for the Game Boy.
+
+## Not there
+
+- The link cable of the GBA, and four players on the Game Boy.
+- The Super Game Boy's borders and colours.
+- Infrared.
+- The first Game Boy's fault with the sprite table (OAM bug).
