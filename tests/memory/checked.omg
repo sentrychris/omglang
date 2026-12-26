@@ -1,0 +1,330 @@
+# What a runtime for machine code does at these places that looks after its
+# memory. Not a program: tests/memory.sh puts it behind x64/core.omg. A proc
+# of the runtime with the same name as one here is called `plain_...` then, and
+# whoever called it calls the one here.
+#
+# What is freed is filled with CK_FREED and waits before it is given out again,
+# and the block around it says how large it was. When its turn comes, and at the
+# end of the program, all of it still has to be there. So it is found out when
+# something
+#
+#   - is freed twice, or with another size than it has
+#   - is written to after it was freed, also a count that goes up or down
+#   - is written to behind its end
+#   - is held by a list, dict, closure or cell although it was freed
+#   - is read after it was freed: the pattern is a tag above all tags and an
+#     address that no processor takes
+#
+# New memory has CK_NEW in it, for those who take it for zeros.
+#
+# A program that comes to its end without an error also has to hold all that is
+# left: a count that is larger than the number of those that hold a
+# value means memory that nobody will ever give back.
+
+alloc CK_FREED := 7740398493674204011      # 0x6b6b6b6b6b6b6b6b
+alloc CK_NEW := 6799976246779207262        # 0x5e5e5e5e5e5e5e5e
+alloc CK_LIVE := 5497853135693827148           # 0x4c4c4c4c4c4c4c4c
+alloc CK_SLOTS := 1048576                  # so many wait at most,
+alloc CK_MOST := 134217728                 # with so many bytes together
+alloc CK_FRONT := 48                       # before a block: [the one before it, the next, its tag, 0, size, CK_LIVE]
+alloc CK_ROOM := 64                        # that, and twice CK_LIVE behind it
+
+alloc ck_ring := 0             # [address, size or free list] for each that waits
+alloc ck_first := 0
+alloc ck_count := 0
+alloc ck_bytes := 0
+alloc ck_newest := 0           # the blocks that are in use, linked
+alloc ck_over := 0             # 1: the program is ending
+alloc ck_cut := 0              # 1: it ends with an error, whose text is left
+
+# --- Saying so -----------------------------------------------------------
+
+proc ck_say(text, at) {
+    ck_over := 1
+    rt_out_flush()
+    alloc b := rt_buf_new()
+    rt_buf_str(b, "memory: ")
+    rt_buf_str(b, text)
+    rt_buf_str(b, ", at ")
+    rt_buf_int(b, at)
+    rt_buf_byte(b, 10)
+    os_write_all(2, __peek64(b), __peek64(b + 8))
+    rt_traceback(__rbp())
+    plain_os_exit(99)
+    return 0
+}
+
+proc ck_fill(p, size, what) {
+    alloc end := p + size
+    loop p < end {
+        __poke64(p, what)
+        p := p + 8
+    }
+    return 0
+}
+
+# --- Those that wait -----------------------------------------------------
+
+proc ck_node_size(bin) {
+    alloc k := bin - rt_bins
+    if k == BIN_LIST { return rt_block_size(L_SIZE) }
+    if k == BIN_DICT { return rt_block_size(D_SIZE) }
+    if k == BIN_CELL { return rt_block_size(CELL_SIZE) }
+    alloc c := (k - BIN_CLOSURES) >> 3
+    return c <= 64 ? c << 4 : 1 << (c - 64)
+}
+
+# Still as it was when it was freed?
+proc ck_look(at, what) {
+    if what <= BIG_BLOCK {
+        alloc p := at
+        loop p < at + what {
+            if __peek64(p) != CK_FREED { ck_say("a block was written to after it was freed", p) }
+            p := p + 8
+        }
+        if __peek64(at - 8) != CK_FREED { ck_say("the word before a block that was freed is another", at) }
+        return 0
+    }
+    alloc p := at
+    loop p < at + ck_node_size(what) {
+        if __peek64(p) != CK_FREED and p != at + NODE_FREE { ck_say("a list, dict, closure or cell was written to after it was freed", p) }
+        p := p + 8
+    }
+    if __peek64(at + NODE_FREE) != -1 { ck_say("a list, dict, closure or cell was written to after it was freed", at + NODE_FREE) }
+    return 0
+}
+
+proc ck_next() {
+    alloc slot := ck_ring + ck_first * 16
+    alloc at := __peek64(slot)
+    alloc what := __peek64(slot + 8)
+    ck_look(at, what)
+    ck_first := (ck_first + 1) & (CK_SLOTS - 1)
+    ck_count := ck_count - 1
+    if what <= BIG_BLOCK {
+        ck_bytes := ck_bytes - what
+        plain_rt_free(at - CK_FRONT, what + CK_ROOM)
+    } else {
+        ck_bytes := ck_bytes - ck_node_size(what)
+        plain_rt_node_free(what, at)
+    }
+    return 0
+}
+
+proc ck_wait(at, what, size) {
+    if ck_ring == 0 { ck_ring := os_alloc(CK_SLOTS * 16) }
+    loop ck_count == CK_SLOTS or ck_bytes > CK_MOST { ck_next() }
+    alloc slot := ck_ring + ((ck_first + ck_count) & (CK_SLOTS - 1)) * 16
+    __poke64(slot, at)
+    __poke64(slot + 8, what)
+    ck_count := ck_count + 1
+    ck_bytes := ck_bytes + size
+    return 0
+}
+
+# --- Blocks --------------------------------------------------------------
+
+proc rt_alloc(size) {
+    if size >= BIG_BLOCK { return plain_rt_alloc(size) }
+    alloc real := rt_block_size(size)
+    alloc p := plain_rt_alloc(real + CK_ROOM) + CK_FRONT
+    __poke64(p - 48, 0)
+    __poke64(p - 40, ck_newest)
+    if ck_newest != 0 { __poke64(ck_newest - 48, p) }
+    ck_newest := p
+    __poke64(p - 32, 0)
+    __poke64(p - 16, real)
+    __poke64(p - 8, CK_LIVE)
+    ck_fill(p, real, CK_NEW)
+    __poke64(p + real, CK_LIVE)
+    __poke64(p + real + 8, CK_LIVE)
+    return p
+}
+
+proc rt_free(p, size) {
+    if size >= BIG_BLOCK { return plain_rt_free(p, size) }
+    alloc real := rt_block_size(size)
+    if __peek64(p - 8) == CK_FREED { ck_say("a block is freed twice", p) }
+    if __peek64(p - 8) != CK_LIVE { ck_say("what is freed is no block, or something was written before it", p) }
+    if __peek64(p - 16) != real { ck_say("a block is freed with another size than it has", p) }
+    if __peek64(p + real) != CK_LIVE or __peek64(p + real + 8) != CK_LIVE { ck_say("something was written behind the end of a block", p) }
+    alloc before := __peek64(p - 48)
+    alloc next := __peek64(p - 40)
+    if next != 0 { __poke64(next - 48, before) }
+    if before != 0 { __poke64(before - 40, next) } else { ck_newest := next }
+    ck_fill(p, real, CK_FREED)
+    __poke64(p - 8, CK_FREED)
+    return ck_wait(p, real, real)
+}
+
+proc rt_str_alloc(nbytes) {
+    alloc s := plain_rt_str_alloc(nbytes)
+    if rt_str_size(nbytes) < BIG_BLOCK { __poke64(s - 32, T_STR) }
+    return s
+}
+
+proc rt_bytes_alloc(cap) {
+    alloc b := plain_rt_bytes_alloc(cap)
+    __poke64(b - 32, T_BYTES)
+    return b
+}
+
+# --- Lists, dicts, closures and cells ------------------------------------
+
+proc rt_node_alloc(bin, size, tag) {
+    alloc v := plain_rt_node_alloc(bin, size, tag)
+    ck_fill(v, ck_node_size(bin), CK_NEW)
+    return v
+}
+
+proc rt_node_free(bin, v) {
+    if __peek64(v + NODE_FREE) == -1 { ck_say("a list, dict, closure or cell is freed twice", v) }
+    alloc size := ck_node_size(bin)
+    ck_fill(v, size, CK_FREED)
+    __poke64(v + NODE_FREE, -1)
+    return ck_wait(v, bin, size)
+}
+
+# --- Counts --------------------------------------------------------------
+
+proc ck_held(tag, v) {
+    if tag < T_STR { return 0 }
+    if tag > T_BYTES { ck_say("a value has a tag that there is not", tag) }
+    alloc n := __peek64(v)
+    if n < 1 { ck_say("a value is held that has no count left", v) }
+    if n >= CK_FREED - 65536 and n <= CK_FREED + 65536 { ck_say("a value is held that was freed", v) }
+    return 0
+}
+
+proc rt_inc(tag, v) {
+    ck_held(tag, v)
+    return plain_rt_inc(tag, v)
+}
+
+proc rt_drop(tag, v) {
+    ck_held(tag, v)
+    return plain_rt_drop(tag, v)
+}
+
+# --- At the end ----------------------------------------------------------
+
+proc rt_throw(kind, msg) {
+    if rt_try_top == 0 { ck_cut := 1 }
+    return plain_rt_throw(kind, msg)
+}
+
+# One that holds the value less.
+proc ck_less(tag, v) {
+    if tag >= T_STR and __peek64(v) < FOREVER { __poke64(v, __peek64(v) - 1) }
+    return 0
+}
+
+# Goes over all that lists, dicts, closures and cells hold. `less` = 0: is it
+# still there? 1: takes the counts away that they have on texts and bytes.
+proc ck_holders(less) {
+    alloc page := rt_pages
+    loop page != 0 {
+        alloc tag := __peek64(page + PAGE_TAG)
+        alloc v := page + PAGE_NODES
+        loop v < __peek64(page + PAGE_END) {
+            if __peek64(v + NODE_FREE) != -1 { ck_holder(tag, v, less) }
+            v := v + __peek64(page + PAGE_STEP)
+        }
+        page := __peek64(page)
+    }
+    return 0
+}
+
+proc ck_one(tag, v, less) {
+    if less == 0 { return ck_held(tag, v) }
+    if tag == T_STR or tag == T_BYTES { ck_less(tag, v) }
+    return 0
+}
+
+proc ck_holder(tag, v, less) {
+    alloc at := v + 8
+    alloc end := v + 24
+    alloc step := 16
+    if tag == T_LIST {
+        at := __peek64(v + L_ITEMS)
+        end := at + __peek64(v + L_LEN) * 16
+    } elif tag == T_DICT {
+        at := __peek64(v + D_ENTRIES) + 16
+        end := at + __peek64(v + D_USED) * 32
+        step := 32
+    } elif tag == T_CLOSURE {
+        alloc k := 0
+        loop k < __peek32(v + C_NCAPS) {
+            alloc cell := __peek64(v + C_CAPS + k * 8)
+            if cell != 0 { ck_one(T_CELL, cell, less) }
+            k := k + 1
+        }
+        return 0
+    }
+    loop at < end {
+        ck_one(__peek64(at + 8), __peek64(at), less)
+        if step == 32 and __peek64(at - 16) != 0 { ck_one(T_STR, __peek64(at - 16), less) }
+        at := at + step
+    }
+    return 0
+}
+
+proc ck_left(tag, v) {
+    alloc text := tag == T_CLOSURE ? __peek64(v + C_NAME) : rt_to_str(tag, v)
+    alloc n := __peek64(text + S_BYTES)
+    os_write_all(2, text + S_DATA, n > 400 ? 400 : n)
+    os_write_all(2, "\n" + S_DATA, 1)
+    ck_say("nobody holds this value, and it is still there", v)
+    return 0
+}
+
+# The counts of lists, dicts, closures and cells are without those that they
+# have from each other here. What is left is from the program's variables.
+proc ck_leaks() {
+    alloc i := 0
+    loop i < rt_prog(0) {
+        ck_less(__peek64(rt_globals_at + i * 16 + 8), __peek64(rt_globals_at + i * 16))
+        i := i + 1
+    }
+    # What the runtime itself keeps.
+    ck_less(T_STR, rt_cwd)
+    ck_less(T_STR, rt_first_arg)
+    if rt_fn_dict != 0 { ck_less(T_DICT, rt_fn_dict) }
+    if rt_bi_dict != 0 { ck_less(T_DICT, rt_bi_dict) }
+    if rt_call_hold != 0 { ck_less(T_CLOSURE, rt_call_hold) }
+    ck_holders(1)
+    alloc page := rt_pages
+    loop page != 0 {
+        alloc v := page + PAGE_NODES
+        loop v < __peek64(page + PAGE_END) {
+            if __peek64(v + NODE_FREE) != -1 and __peek64(v) < FOREVER and (__peek64(v) & (LEAF - 1)) != 0 {
+                ck_left(__peek64(page + PAGE_TAG), v)
+            }
+            v := v + __peek64(page + PAGE_STEP)
+        }
+        page := __peek64(page)
+    }
+    alloc p := ck_newest
+    loop p != 0 {
+        if __peek64(p - 32) != 0 and __peek64(p) != 0 and __peek64(p) < FOREVER {
+            if __peek64(p) < 0 { ck_say("the count of a text or of bytes is smaller than the number of those that hold it", p) }
+            ck_left(__peek64(p - 32), p)
+        }
+        p := __peek64(p - 40)
+    }
+    return 0
+}
+
+proc os_exit(code) {
+    if ck_over == 0 {
+        ck_over := 1
+        # The variables of all procs that have not ended, and of the top level.
+        rt_unwind_frames(__rbp(), 0, -1)
+        ck_holders(0)
+        loop ck_count > 0 { ck_next() }
+        rt_uncount_all()
+        if rt_miscounted { ck_say("the count of a value is smaller than the number of those that hold it", 0) }
+        if ck_cut == 0 { ck_leaks() }
+    }
+    return plain_os_exit(code)
+}
