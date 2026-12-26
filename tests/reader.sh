@@ -16,12 +16,16 @@
 #   settings  the page of the settings for all of this
 #   edit      a text in the editor
 #   files     folders and files, chosen and searched for
+#   music     albums, and one of them opened
 #   long      a page with more in it than can be told at once
 #   kept      the keys, where the settings cannot be written
 #   trouble   a program that does not answer, a full disk and what takes the
 #             room on it (tools/apps/space), a battery
 #   spy       what other programs cannot find out, and programs that say
 #             nonsense about themselves
+#
+# The voice itself is tried once (speaking.omg): the sound server ends while
+# it speaks, and there is another one later.
 #
 # With READER_KEEP=1 what was heard becomes what is expected: look at the
 # difference before it is committed.
@@ -62,6 +66,7 @@ rd_run() {
     cp tests/reader/letter.txt "$at/home/letter.txt"
     cp tests/reader/letter.txt "$at/home/notes.txt"
     touch -d "2020-02-03 04:05" "$at/home"/*
+    if [ "$1" = music ]; then "$RD/bin/songs" "$at/home/Music"; fi
     if [ "$1" = trouble ]; then
         rd_app space "Disk space" "" "$RD/bin/space $at/films"
         mkdir -p "$at/films/Long"
@@ -81,6 +86,33 @@ rd_run() {
         sed -E -e "s|$at|DIR|g" -e "s|$REPO_ROOT|REPO|g" -e 's/ [0-9]{2}:[0-9]{2}, button, .*/ TIME, button, DATE/' -e 's/, table, [A-Z][a-z]+ [0-9]{4}$/, table, MONTH/' \
         -e 's/, Today [0-9]{2}:[0-9]{2}, /, TODAY, /' -e '/^[0-9]+ Line [0-9]+ has /d' -e 's/^([0-9]+) (January|February|March|April|May|June|July|August|September|October|November|December) [0-9]{4}$/\1 MONTH/' \
         -e 's/[0-9.]+ [kM]B/ROOM/g' -e '/ROOM/s/[0-9]+%/PART/' > "$RD/$1.out"
+}
+
+# rd_soundd, rd_until <line> <file>, rd_speaking: for the voice
+rd_soundd() { "$RD/bin/soundd" --socket "$RD/voice.sock" --out none > "$RD/soundd.out" 2>&1 & }
+rd_until() {
+    local i
+    for ((i = 0; i < 600; i++)); do
+        grep -q -- "$1" "$2" 2> /dev/null && return
+        sleep 0.05
+    done
+}
+rd_speaking() {
+    local server speaking
+    rd_soundd
+    server=$!
+    rd_until listening "$RD/soundd.out"
+    PULSE_SERVER="unix:$RD/voice.sock" "$RD/bin/speaking" > "$RD/speaking.out" 2>&1 &
+    speaking=$!
+    rd_until "it speaks" "$RD/speaking.out"
+    kill $server
+    wait $server
+    rd_until "gone" "$RD/speaking.out"
+    rd_soundd
+    server=$!
+    wait $speaking
+    kill $server
+    wait $server
 }
 
 # rd_check <script> <what it is about>
@@ -114,6 +146,10 @@ else
         rd_build spy tests/reader/spy.omg &
         rd_build space tools/apps/space/space.omg &
         rd_build hang tests/desktop/hang.omg &
+        rd_build music tools/apps/music/music.omg &
+        rd_build songs tests/reader/songs.omg &
+        rd_build soundd tools/desktop/sound/soundd.omg &
+        rd_build speaking tests/reader/speaking.omg &
         wait)"
     cp tests/desktop-shell/do.sh "$RD/bin/"
 
@@ -125,12 +161,14 @@ else
     rd_run settings "$RD/bin/settings" &
     rd_run edit "$RD/bin/edit" "$RD/edit/letter" &
     rd_run files "$RD/bin/files" "$RD/files/home" &
+    rd_run music "$RD/bin/music" &
     wait
     awk 'BEGIN {
         print "<title>A long page</title><a href=\"#\">Contents</a>"
         for (i = 0; i < 14000; i++) print "<p>Line " i " has some words in it that nobody needs to hear at all, not even once." (i == 9000 ? " <a href=\"#\">Here</a> it ends." : "")
     }' > "$RD/long.html"
     rd_run long "$RD/bin/browser" "$RD/long.html" &
+    rd_speaking &
     reader=false rd_run kept "$RD/bin/gallery" &
     rd_run spy "$RD/bin/gallery" &
     rd_run trouble "$RD/bin/omg-shell" &
@@ -142,11 +180,14 @@ else
     rd_check settings "the settings for it"
     rd_check edit "a text in the editor, without the number of the line after each key"
     rd_check files "files: rows, several of them, a new folder, an empty one, a search"
+    rd_check music "the music player: albums, and the songs of one"
     # whether the reader is there before the page is another matter each time
     sed -i -E -e '/ Loading$/d' -e 's/^[0-9]+ //' -e 's/^OMG browser$/A long page/' "$RD/long.out"
     uniq "$RD/long.out" > "$RD/long.once" && mv "$RD/long.once" "$RD/long.out"
     rd_check long "reading on in a very long page, from the link that has the keyboard"
     rd_check kept "what the keys have changed stays, also where it cannot be written down"
+    assert_eq "the voice goes on when there is a sound server again" \
+        $'it speaks\nthe sound is gone\nit speaks again\nall is said\nand the sound is let go' "$(cat "$RD/speaking.out" 2>&1)"
     rd_check trouble "a program that hangs, a full disk, what is on it, a battery"
     rd_check spy "programs that say nonsense are only named"
     [ -z "${READER_KEEP:-}" ] || cp "$RD/spy/spied" tests/reader/spied.expected
