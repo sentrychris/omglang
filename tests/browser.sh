@@ -44,6 +44,7 @@ br_build wycheproof tests/browser/wycheproof.omg
 br_build server tests/browser/server.omg
 br_build pour tests/browser/pour.omg
 br_build addresses tests/browser/addresses.omg
+br_build letters tests/browser/letters.omg
 
 section "Browser: its parts (tools/browser)"
 
@@ -209,6 +210,9 @@ mimes: 955, wrong: 0
 base64: 80, wrong: 0
 data: 78, wrong: 0" \
     "$("$BR_W/addresses" tests/browser/addresses 2>&1 | tr -d '\r')"
+br_built letters
+assert_eq "kinds, capitals, small letters and normal forms of all characters, as in Chromium" "1047 asked, 0 wrong" \
+    "$("$BR_W/letters" tests/browser/letters.txt 2>&1 | tr -d '\r')"
 assert_eq "who owns a name, what a site hears about another, what a page may have" "191 rules, 0 wrong" \
     "$(br rules tests/browser/rules.txt)"
 assert_eq "from where a page may have pictures whose rules name some sources, as in Chromium" "198 questions, 0 wrong" \
@@ -433,6 +437,12 @@ for br_js in $br_scripts; do
 done
 assert_eq "the scripts print the same while memory is collected at every chance" "" "$br_bad"
 
+# Patterns that would run for years, or keep more than there is room for, end with an error.
+printf '%s\n' 'for (const f of [() => /(a+)+b/.test("a".repeat(40)), () => /(?:(a)|b)*c/.test("ab".repeat(3000000))]) {' \
+    '    try { console.log(f()) } catch (e) { console.log(e.name) }' '}' > "$BR_W/endless.js"
+assert_eq "regular expressions that would never end are given up" "Error RangeError" \
+    "$("$BR_W/js" "$BR_W/endless.js" 2>&1 | tr -d '\r' | tr '\n' ' ' | sed 's/ $//')"
+
 # Then pages, whose scripts print with console.log; want/js-*.txt is
 # what Chromium prints for the same page. The boxes these pages ask
 # the size of hold no text. `br_page ADDRESS`: what the page printed,
@@ -559,6 +569,12 @@ if [ "$(br fonts)" = "found" ]; then
         "$(br_page --proxy 127.0.0.1:$BR_PORT http://www.example.com/page/sites.html)"
     assert_eq "fetch: what is sent, what comes back, and what is given up, as in Chromium" "$(tr -d '\r' < tests/browser/want/js-asking.txt)" \
         "$(br_page --proxy 127.0.0.1:$BR_PORT http://www.example.com/page/asking.html)"
+    assert_eq "what is wrong with 282 patterns, sets of characters, 3,000 patterns made up at random, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-patterns.txt)" "$(br_page tests/browser/pages/js/patterns.html)"
+    assert_eq "exec, match, replace and split, with regular expressions and with what only looks like one, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-matches.txt)" "$(br_page tests/browser/pages/js/matches.html)"
+    assert_eq "capitals of single languages, names of languages, normal forms, which name comes first, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-letters.txt)" "$(br_page tests/browser/pages/js/letters.html)"
     assert_eq "URL, links and location, as in Chromium" "$(tr -d '\r' < tests/browser/want/js-addresses.txt)" \
         "$(br_page --proxy 127.0.0.1:$BR_PORT http://www.example.com/page/addresses.html)"
     assert_eq "XMLHttpRequest: its events, its answers and its mistakes, as in Chromium" "$(tr -d '\r' < tests/browser/want/js-older.txt)" \

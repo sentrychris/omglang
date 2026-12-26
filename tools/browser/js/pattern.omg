@@ -1,0 +1,1015 @@
+;;;omg
+
+# tools/browser/js/pattern.omg
+#
+# Reads the pattern of a regular expression, as ECMAScript 2025 and its annex
+# for the Web say, into a tree. matcher.omg makes a program of it and runs that.
+#
+# read(source, flags) gives a dict:
+#   wrong    what is wrong with the pattern, or ""
+#   tree     the tree
+#   groups   how many groups are remembered
+#   names    {name: [numbers of the groups with it]}
+#
+# A node of the tree is a list, its kind first; see below. Flags do not have to
+# be asked again: letters have become sets with all their forms, "." is a set
+# too, and ^ and $ say which of their two kinds they are.
+#
+# With one of the flags u and v all that is not said by the standard is an
+# error. Without them almost everything is allowed, as old pages want it: a "{"
+# that begins no number of times is a letter, \7 may be a character, \q is a q.
+#
+# After the first error the reading goes to the end of the pattern at once, so
+# no proc has to look whether the one that it called went wrong.
+#
+# Strings are made of whole characters here. A pattern that spells one in two
+# halves (\ud83d\ude00, [\ud800-\udbff][\udc00-\udfff]) means the character.
+
+import "../classes.omg" as classes
+import "../util.omg" as u
+
+# Kinds of nodes.
+alloc CHAR := 0                # [_, character]
+alloc SET := 1                 # [_, set]: one character of a set, see classes.omg
+alloc ROW := 2                 # [_, [nodes]]: one after the other
+alloc ANY_OF := 3              # [_, [nodes]]: the first that fits
+alloc GROUP := 4               # [_, node, number]: remembered; without a number it is only a node
+alloc TIMES := 5               # [_, node, least, most or -1, as many as possible, from, to]: with groups
+# that have a number from `from` to before `to`
+alloc EDGE := 6                # [_, which]: see the numbers below
+alloc AGAIN := 7               # [_, [numbers], case, unicode]: what a group has matched
+alloc LOOK := 8                # [_, node, behind, not]
+alloc TEXTS := 9               # [_, [texts, each a list of characters], case]: the longest that fits
+
+# Edges.
+alloc START := 0
+alloc END := 1
+alloc LINE_START := 2
+alloc LINE_END := 3
+alloc WORD_EDGE := 4
+alloc NO_WORD_EDGE := 5
+alloc WORD_EDGE_MORE := 6      # when two more letters are letters of words (flags i and u)
+alloc NO_WORD_EDGE_MORE := 7
+
+alloc DEEPEST := 1000          # groups inside of each other
+
+alloc DIGIT := [48, 57]
+alloc WORD := [48, 57, 65, 90, 95, 95, 97, 122]
+alloc WORD_MORE := [48, 57, 65, 90, 95, 95, 97, 122, 0x17F, 0x17F, 0x212A, 0x212A]
+alloc SPACE := [9, 13, 32, 32, 160, 160, 5760, 5760, 8192, 8202, 8232, 8233, 8239, 8239, 8287, 8287, 12288, 12288, 65279, 65279]
+alloc IN_LINE := [0, 9, 11, 12, 14, 0x2027, 0x202A, 0x10FFFF]
+alloc ALL := [0, 0x10FFFF]
+
+alloc PT := []                 # the pattern, as characters
+alloc PN := 0
+alloc PP := 0
+alloc WRONG := ""
+alloc STRICT := false          # one of the flags u and v
+alloc SETS := false            # the flag v
+alloc CASE := false            # the flags i, m and s, which a group can change
+alloc LINES := false
+alloc DOT_ALL := false
+alloc ONLY_LOOK := false       # the tree is not wanted, only what is wrong
+alloc AT := 0                  # number of the group read last
+alloc COUNTED := none          # [how many there are in all, whether one has a name]
+alloc NAMES := {}
+alloc HERE := [{}]             # names that can take part together with the next one: in this
+# alternative, in the one around it, ...
+alloc AROUND := []             # names of the groups that the next one is in
+alloc OPEN := []               # nodes that name a group, which may come later: [node, name]
+alloc DEPTH := 0
+
+proc read(source, flags) {
+    PT := []
+    for ch in source {
+        append(PT, ascii(ch))
+    }
+    PN := length(PT)
+    PP := 0
+    WRONG := ""
+    SETS := "v" in flags
+    STRICT := SETS or "u" in flags
+    CASE := "i" in flags
+    LINES := "m" in flags
+    DOT_ALL := "s" in flags
+    AT := 0
+    COUNTED := none
+    NAMES := {}
+    HERE := [{}]
+    AROUND := []
+    OPEN := []
+    DEPTH := 0
+    alloc tree := read_alternatives()
+    if PP < PN {
+        bad("Unmatched ')'")
+    }
+    for [node, name] in OPEN {
+        if has_key(NAMES, name) {
+            node[1] := NAMES[name]
+        } else {
+            bad("Invalid named capture referenced")
+        }
+    }
+    PT := []
+    return {wrong: WRONG, tree: tree, groups: AT, names: NAMES}
+}
+
+# What is wrong with a pattern, or "". Quicker than read().
+proc check(source, flags) {
+    ONLY_LOOK := true
+    alloc wrong := read(source, flags).wrong
+    ONLY_LOOK := false
+    return wrong
+}
+
+proc bad(text) {
+    if WRONG == "" {
+        WRONG := text
+    }
+    PP := PN
+    return [ROW, []]
+}
+
+# The character at PP or some places after it, or -1.
+proc next(more) { return PP + more < PN ? PT[PP + more] : -1 }
+
+proc is_next(text) {
+    for i, ch in text {
+        if next(i) != ascii(ch) {
+            return false
+        }
+    }
+    return true
+}
+
+proc is_digit(c) { return c >= 48 and c <= 57 }
+
+# --- letters without regard to case ---------------------------------------------------
+
+proc widened(set) { return CASE and not ONLY_LOOK ? classes.any_case(set, STRICT) : set }
+
+proc letter(c) {
+    if not CASE or (c < 128 and not (c >= 65 and c <= 90) and not (c >= 97 and c <= 122)) {
+        return [CHAR, c]
+    }
+    alloc set := widened([c, c])
+    return length(set) == 2 and set[0] == set[1] ? [CHAR, c] : [SET, set]
+}
+
+# --- the parts of a pattern -----------------------------------------------------------------
+
+proc read_alternatives() {
+    alloc all := {}
+    alloc nodes := []
+    DEPTH += 1
+    if DEPTH > DEEPEST {
+        bad("Regular expression too large")
+    }
+    loop true {
+        append(HERE, {})
+        append(nodes, read_row())
+        all := {**all, **list_pop(HERE)}
+        if next(0) != 124 {
+            break
+        }
+        PP += 1
+    }
+    DEPTH -= 1
+    for name in all {
+        HERE[length(HERE) - 1][name] := true
+    }
+    return length(nodes) == 1 ? nodes[0] : [ANY_OF, nodes]
+}
+
+# Two groups may have the same name when only one of them can match.
+proc new_name(name) {
+    if name in AROUND or length([1 for names in HERE if has_key(names, name)]) > 0 {
+        bad("Duplicate capture group name")
+    }
+    HERE[length(HERE) - 1][name] := true
+}
+
+proc read_row() {
+    alloc nodes := []
+    loop PP < PN and PT[PP] != 124 and PT[PP] != 41 {
+        alloc first := AT + 1
+        alloc node := read_one()
+        if node[0] == LOOK and (node[2] or STRICT) {
+            if next(0) in [42, 43, 63] or (next(0) == 123 and read_braces() != none) {
+                bad("Invalid quantifier")
+            } elif STRICT and next(0) == 123 {
+                bad("Incomplete quantifier")
+            }
+        } elif node[0] != EDGE {
+            node := read_times(node, first)
+        }
+        append(nodes, node)
+    }
+    return length(nodes) == 1 ? nodes[0] : [ROW, whole_characters(nodes)]
+}
+
+# The number of times after a node.
+proc read_times(node, first) {
+    alloc [least, most] := [0, -1]
+    match next(0) {
+        case 42 { PP += 1 }
+        case 43 {
+            least := 1
+            PP += 1
+        }
+        case 63 {
+            most := 1
+            PP += 1
+        }
+        case 123 {
+            alloc both := read_braces()
+            if both == none {
+                return STRICT ? bad("Incomplete quantifier") : node
+            }
+            [least, most] := both
+            if most >= 0 and most < least {
+                return bad("numbers out of order in {} quantifier")
+            }
+        }
+        else { return node }
+    }
+    alloc lazy := next(0) == 63
+    if lazy {
+        PP += 1
+    }
+    return [TIMES, node, least, most, not lazy, first, AT + 1]
+}
+
+# {2}, {2,} or {2,3} at PP: [least, most], or none when it is no such thing.
+proc read_braces() {
+    alloc from := PP
+    PP += 1
+    alloc least := read_number()
+    alloc most := least
+    if least >= 0 and next(0) == 44 {
+        PP += 1
+        most := read_number()
+    }
+    if least < 0 or next(0) != 125 {
+        PP := from
+        return none
+    }
+    PP += 1
+    return [least, most]
+}
+
+# -1 when there is none. So many times nobody can tell apart.
+proc read_number() {
+    alloc n := is_digit(next(0)) ? 0 : -1
+    loop is_digit(next(0)) {
+        n := u.min(n * 10 + PT[PP] - 48, 0x7FFFFFFF)
+        PP += 1
+    }
+    return n
+}
+
+proc read_one() {
+    alloc c := PT[PP]
+    match c {
+        case 94 {
+            PP += 1
+            return [EDGE, LINES ? LINE_START : START]
+        }
+        case 36 {
+            PP += 1
+            return [EDGE, LINES ? LINE_END : END]
+        }
+        case 46 {
+            PP += 1
+            return [SET, DOT_ALL ? ALL : IN_LINE]
+        }
+        case 40 {
+            PP += 1
+            return read_group()
+        }
+        case 91 {
+            PP += 1
+            return SETS ? read_big_class() : [SET, read_class()]
+        }
+        case 92 {
+            PP += 1
+            return read_escape()
+        }
+        case 42 { return bad("Nothing to repeat") }
+        case 43 { return bad("Nothing to repeat") }
+        case 63 { return bad("Nothing to repeat") }
+        case 123 {
+            if read_braces() != none {
+                return bad("Nothing to repeat")
+            }
+        }
+    }
+    if STRICT and c in [123, 125, 93] {
+        return bad("Lone quantifier brackets")
+    }
+    PP += 1
+    return letter(c)
+}
+
+# After a "(".
+proc read_group() {
+    if next(0) != 63 {
+        AT += 1
+        return rest_of_group(AT)
+    }
+    PP += 1
+    alloc c := next(0)
+    if c == 60 and next(1) != 61 and next(1) != 33 {
+        PP += 1
+        alloc name := read_name()
+        AT += 1
+        NAMES[name] := [*(has_key(NAMES, name) ? NAMES[name] : []), AT]
+        append(AROUND, name)
+        alloc node := rest_of_group(AT)
+        list_pop(AROUND)
+        new_name(name)
+        return node
+    }
+    if c == 60 or c == 61 or c == 33 {
+        alloc behind := c == 60
+        PP += behind ? 1 : 0
+        alloc not_there := next(0) == 33
+        PP += 1
+        return [LOOK, rest_of_group(0), behind, not_there]
+    }
+    if c == 58 {
+        PP += 1
+        return rest_of_group(0)
+    }
+    return read_changed()
+}
+
+proc rest_of_group(number) {
+    alloc [before, lines, dot] := [CASE, LINES, DOT_ALL]
+    alloc node := read_alternatives()
+    if next(0) != 41 {
+        return bad("Unterminated group")
+    }
+    PP += 1
+    [CASE, LINES, DOT_ALL] := [before, lines, dot]
+    if number != 0 {
+        return [GROUP, node, number]
+    }
+    # (?:^)* is allowed, ^* is not
+    return node[0] == EDGE or node[0] == LOOK ? [ROW, [node]] : node
+}
+
+# (?i-s:...): other flags for a part of the pattern.
+proc read_changed() {
+    alloc before := [CASE, LINES, DOT_ALL]
+    alloc seen := []
+    alloc on := true
+    loop next(0) != 58 {
+        alloc c := next(0)
+        if c == 45 {
+            if not on {
+                return bad("Multiple dashes in flag group")
+            }
+            on := false
+        } elif c == 105 or c == 109 or c == 115 {
+            if c in seen {
+                return bad("Repeated flag in flag group")
+            }
+            append(seen, c)
+            match c {
+                case 105 { CASE := on }
+                case 109 { LINES := on }
+                else { DOT_ALL := on }
+            }
+        } else {
+            return bad("Invalid group")
+        }
+        PP += 1
+    }
+    if length(seen) == 0 {
+        return bad("Invalid flag group")
+    }
+    PP += 1
+    alloc node := rest_of_group(0)
+    [CASE, LINES, DOT_ALL] := before
+    return node
+}
+
+# The name of a group, after its "<" and with its ">".
+proc read_name() {
+    alloc wrong := "Invalid capture group name"
+    alloc out := ""
+    loop next(0) != 62 {
+        alloc c := next(0)
+        PP += 1
+        if c == 92 {
+            c := -1
+            if next(0) == 117 {
+                PP += 1
+                c := next(0) == 123 ? read_in_braces() : read_pair()
+                wrong := c < 0 ? "Invalid Unicode escape" : wrong
+            }
+        }
+        if c < 0 or not in_a_name(c, out == "") {
+            bad(wrong)
+            return ""
+        }
+        out += chr(c)
+    }
+    PP += 1
+    if out == "" {
+        bad(wrong)
+    }
+    return out
+}
+
+proc in_a_name(c, first) {
+    if c < 128 {
+        return (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or c == 95 or c == 36 or (not first and is_digit(c))
+    }
+    return classes.has(classes.having(first ? "ID_Start" : "ID_Continue"), c) or (not first and (c == 0x200C or c == 0x200D))
+}
+
+# [how many groups there are, whether one of them has a name]
+proc counted() {
+    if COUNTED != none {
+        return COUNTED
+    }
+    alloc [groups, named, inside, i] := [0, false, 0, 0]
+    loop i < PN {
+        alloc c := PT[i]
+        if c == 92 {
+            i += 1
+        } elif c == 91 {
+            inside := SETS ? inside + 1 : 1
+        } elif c == 93 {
+            inside := inside > 0 ? inside - 1 : 0
+        } elif c == 40 and inside == 0 {
+            if i + 1 >= PN or PT[i + 1] != 63 {
+                groups += 1
+            } elif i + 3 < PN and PT[i + 2] == 60 and PT[i + 3] != 61 and PT[i + 3] != 33 {
+                groups += 1
+                named := true
+            }
+        }
+        i += 1
+    }
+    COUNTED := [groups, named]
+    return COUNTED
+}
+
+# --- escapes ----------------------------------------------------------------------------
+
+# After a backslash that is in no class.
+proc read_escape() {
+    alloc c := next(0)
+    if c < 0 {
+        return bad("\\ at end of pattern")
+    }
+    if c == 98 or c == 66 {
+        PP += 1
+        return [EDGE, (c == 98 ? WORD_EDGE : NO_WORD_EDGE) + (CASE and STRICT ? 2 : 0)]
+    }
+    if c >= 49 and c <= 57 {
+        alloc from := PP
+        alloc number := read_number()
+        if number <= AT or number <= counted()[0] {
+            return [AGAIN, [number], CASE, STRICT]
+        }
+        if STRICT {
+            return bad("Invalid escape")
+        }
+        PP := from
+    }
+    if c == 107 and (STRICT or counted()[1]) {
+        PP += 1
+        if next(0) != 60 {
+            return bad("Invalid named reference")
+        }
+        PP += 1
+        alloc name := read_name()
+        alloc node := [AGAIN, [], CASE, STRICT]
+        append(OPEN, [node, name])
+        return node
+    }
+    alloc set := read_set(c, false)
+    if set != none {
+        return length(set) == 2 and length(set[1]) > 0 ? both_kinds(set[0], set[1]) : [SET, set[0]]
+    }
+    return letter(read_character(false))
+}
+
+# A set that an escape stands for, at its letter: [set, [longer texts]], or none
+# when it stands for something else.
+proc read_set(c, in_class) {
+    alloc set := []
+    match c | 32 {
+        case 100 { set := DIGIT }
+        case 115 { set := SPACE }
+        case 119 { set := CASE and STRICT ? WORD_MORE : WORD }
+        case 112 { return STRICT ? read_property(c == 80, in_class) : none }
+        else { return none }
+    }
+    PP += 1
+    return [(c & 32) == 0 ? classes.others(set) : set, []]
+}
+
+# \p{Letter}, at the p or P.
+proc read_property(inverted, in_class) {
+    alloc wrong := "Invalid property name" + (in_class ? " in character class" : "")
+    PP += 1
+    if next(0) != 123 {
+        bad(wrong)
+        return [[], []]
+    }
+    PP += 1
+    alloc names := [""]
+    loop next(0) != 125 {
+        alloc c := next(0)
+        if c == 61 and length(names) == 1 {
+            append(names, "")
+        } elif c < 128 and in_a_name(c, false) {
+            names[length(names) - 1] += chr(c)
+        } else {
+            bad(wrong)
+            return [[], []]
+        }
+        PP += 1
+    }
+    PP += 1
+    alloc set := classes.property(names[0], length(names) == 2 ? names[1] : none)
+    if set != none {
+        # Without v letters are compared later: \P{Lu} has all of them then.
+        if SETS {
+            set := widened(set)
+        }
+        set := inverted ? classes.others(set) : set
+        return [SETS ? set : widened(set), []]
+    }
+    alloc texts := SETS and not inverted and length(names) == 1 ? classes.emoji(names[0]) : none
+    if texts == none {
+        bad(wrong)
+        return [[], []]
+    }
+    alloc single := []
+    for each in texts {
+        if length(each) == 1 {
+            add(single, each[0])
+        }
+    }
+    return [classes.set_of(single), [each for each in texts if length(each) > 1]]
+}
+
+# The one character that an escape stands for, at what follows the backslash.
+proc read_character(in_class) {
+    alloc c := next(0)
+    PP += 1
+    match c {
+        case 110 { return 10 }
+        case 114 { return 13 }
+        case 116 { return 9 }
+        case 118 { return 11 }
+        case 102 { return 12 }
+        case 99 {
+            alloc d := next(0)
+            if (d >= 65 and d <= 90) or (d >= 97 and d <= 122) or (in_class and not STRICT and (is_digit(d) or d == 95)) {
+                PP += 1
+                return d & 31
+            }
+            if STRICT {
+                bad("Invalid Unicode escape")
+                return 0
+            }
+            PP -= 1
+            return 92
+        }
+        case 120 {
+            alloc n := read_hex(2)
+            if n < 0 and STRICT {
+                bad("Invalid escape")
+            }
+            return n < 0 ? c : n
+        }
+        case 117 {
+            if STRICT and next(0) == 123 {
+                alloc n := read_in_braces()
+                if n < 0 {
+                    bad("Invalid Unicode escape")
+                }
+                return n < 0 ? c : n
+            }
+            alloc n := STRICT ? read_pair() : read_hex(4)
+            if n < 0 and STRICT {
+                bad("Invalid Unicode escape")
+            }
+            return n < 0 ? c : n
+        }
+    }
+    if is_digit(c) {
+        if STRICT {
+            if c != 48 or is_digit(next(0)) {
+                bad(c >= 56 ? "Invalid escape" : "Invalid decimal escape")
+            }
+            return 0
+        }
+        if c >= 56 {
+            return c                             # \8 is an 8
+        }
+        alloc n := c - 48
+        for _ in 0..2 {
+            if next(0) >= 48 and next(0) <= 55 and n * 8 + next(0) - 48 < 256 {
+                n := n * 8 + PT[PP] - 48
+                PP += 1
+            }
+        }
+        return n
+    }
+    if STRICT ? c >= 128 or not (chr(c) in "^$\\.*+?()[]{}|/") : c == 107 and counted()[1] {
+        bad("Invalid escape")
+        return 0
+    }
+    return c
+}
+
+# So many digits of a number with the base 16, or -1 and nothing is read.
+proc read_hex(count) {
+    alloc n := 0
+    for i in 0..count {
+        alloc digit := hex_digit(next(i))
+        if digit < 0 {
+            return -1
+        }
+        n := n * 16 + digit
+    }
+    PP += count
+    return n
+}
+
+proc hex_digit(c) {
+    if is_digit(c) {
+        return c - 48
+    }
+    alloc small := c | 32
+    return c > 0 and small >= 97 and small <= 102 ? small - 87 : -1
+}
+
+# {1F600} after \u, or -1.
+proc read_in_braces() {
+    alloc from := PP
+    PP += 1
+    alloc n := hex_digit(next(0))
+    loop n >= 0 and n <= 0x10FFFF {
+        PP += 1
+        if next(0) == 125 {
+            PP += 1
+            return n
+        }
+        alloc digit := hex_digit(next(0))
+        n := digit < 0 ? -1 : n * 16 + digit
+    }
+    PP := from
+    return -1
+}
+
+# Four digits after \u, or two times four for one character.
+proc read_pair() {
+    alloc high := read_hex(4)
+    if high >= 0xD800 and high < 0xDC00 and is_next("\\u") {
+        PP += 2
+        alloc low := read_hex(4)
+        if low >= 0xDC00 and low < 0xE000 {
+            return 0x10000 + ((high - 0xD800) << 10) + low - 0xDC00
+        }
+        PP -= low < 0 ? 2 : 6
+    }
+    return high
+}
+
+# --- classes ------------------------------------------------------------------------------
+
+# [a-z\d] after its "[", without the flag v: its set.
+proc read_class() {
+    alloc inverted := next(0) == 94
+    PP += inverted ? 1 : 0
+    alloc set := []
+    loop next(0) != 93 {
+        if PP >= PN {
+            bad("Unterminated character class")
+            return []
+        }
+        alloc from := read_member()
+        alloc to := from
+        if next(0) == 45 and next(1) != 93 and PP + 1 < PN {
+            PP += 1
+            to := read_member()
+            if type_of(from) == 5 or type_of(to) == 5 {
+                if STRICT {
+                    bad("Invalid character class")
+                    return []
+                }
+                # [\w-a]: the dash is one of them
+                add(set, from)
+                add(set, 45)
+                add(set, to)
+                continue
+            }
+            if to < from and WRONG == "" {
+                bad("Range out of order in character class")
+                return []
+            }
+            append(set, from)
+            append(set, to)
+            continue
+        }
+        add(set, from)
+    }
+    PP += 1
+    if ONLY_LOOK {
+        return []
+    }
+    set := widened(classes.set_of(set))
+    return inverted ? classes.others(set) : set
+}
+
+proc add(set, what) {
+    if type_of(what) == 5 {
+        for x in what {
+            append(set, x)
+        }
+    } else {
+        append(set, what)
+        append(set, what)
+    }
+}
+
+# A character of a class, or a set as a list.
+proc read_member() {
+    alloc c := next(0)
+    PP += 1
+    if c != 92 {
+        return c
+    }
+    c := next(0)
+    if c < 0 {
+        bad("\\ at end of pattern")
+        return 0
+    }
+    if c == 98 {
+        PP += 1
+        return 8
+    }
+    if c == 45 and STRICT {
+        PP += 1
+        return 45
+    }
+    alloc set := read_set(c, true)
+    return set == none ? read_character(true) : set[0]
+}
+
+# A class with the flag v, after its "[": as a node.
+proc read_big_class() {
+    alloc [set, texts, _] := read_nested()
+    return length(texts) == 0 ? [SET, set] : both_kinds(set, [cps for _, cps in texts])
+}
+
+# Longer texts are tried first, the empty one comes last.
+proc both_kinds(set, texts) {
+    alloc long := [each for each in texts if length(each) > 1]
+    alloc nodes := []
+    if length(long) > 0 {
+        append(nodes, [TEXTS, long, CASE])
+    }
+    if length(set) > 0 or length(texts) == 0 {
+        append(nodes, [SET, set])
+    }
+    if length(long) < length(texts) {
+        append(nodes, [ROW, []])
+    }
+    return length(nodes) == 1 ? nodes[0] : [ANY_OF, nodes]
+}
+
+# What a class with the flag v is made of: [set, {name: longer text}, whether
+# there may be longer texts, as the standard counts it]. Sets have all forms of
+# their letters already, and longer texts are named by one form of theirs.
+proc read_nested() {
+    alloc inverted := next(0) == 94
+    PP += inverted ? 1 : 0
+    DEPTH += 1
+    if DEPTH > DEEPEST {
+        bad("Regular expression too large")
+    }
+    alloc all := read_operands()
+    DEPTH -= 1
+    if WRONG == "" and next(0) != 93 {
+        bad(PP >= PN ? "Unterminated character class" : "Invalid character in character class")
+    }
+    PP += 1
+    if inverted {
+        if all[2] {
+            bad("Negated character class may contain strings")
+        }
+        return [classes.others(all[0]), {}, false]
+    }
+    return all
+}
+
+proc read_operands() {
+    if PP >= PN or next(0) == 93 {
+        return [[], {}, false]
+    }
+    alloc one := read_operand()
+    if is_next("--") or is_next("&&") {
+        return read_operation(one, next(0))
+    }
+    alloc [set, texts, may] := [[], {}, false]
+    loop true {
+        if next(0) == 45 and next(1) != 45 {
+            if one[3] < 0 {
+                bad("Invalid character class")
+                break
+            }
+            PP += 1
+            if PP >= PN {
+                break
+            }
+            alloc to := read_operand()[3]
+            if to < one[3] {
+                bad(to < 0 ? "Invalid character class" : "Range out of order in character class")
+                break
+            }
+            add(set, widened([one[3], to]))
+            if next(0) == 45 and next(1) != 45 {
+                bad("Invalid character class")
+                break
+            }
+        } else {
+            add(set, one[0])
+            texts := {**texts, **one[1]}
+            may := may or one[2]
+        }
+        if PP >= PN or next(0) == 93 {
+            break
+        }
+        if is_next("--") or is_next("&&") {
+            bad("Invalid set operation in character class")
+            break
+        }
+        one := read_operand()
+    }
+    return [classes.set_of(set), texts, may]
+}
+
+# a--b--c or a&&b&&c, at the first sign.
+proc read_operation(one, sign) {
+    alloc [set, texts, may] := one[:3]
+    loop PP < PN and next(0) != 93 {
+        if next(0) != sign or next(1) != sign {
+            bad("Invalid set operation in character class")
+            break
+        }
+        PP += 2
+        if sign == 38 and next(0) == 38 {
+            bad("Invalid character in character class")
+            break
+        }
+        alloc other := read_operand()
+        if sign == 38 {
+            set := classes.in_both(set, other[0])
+            texts := {name: cps for name, cps in texts if has_key(other[1], name)}
+            may := may and other[2]
+        } else {
+            set := classes.without(set, other[0])
+            texts := {name: cps for name, cps in texts if not has_key(other[1], name)}
+        }
+    }
+    return [set, texts, may]
+}
+
+# One of the things a class with the flag v is made of: as read_nested(), and the
+# character when it is only one, else -1.
+proc read_operand() {
+    alloc c := next(0)
+    if c == 91 {
+        PP += 1
+        return [*read_nested(), -1]
+    }
+    if c == 92 and next(1) == 113 and next(2) == 123 {
+        PP += 3
+        return read_texts()
+    }
+    if c == 92 and next(1) >= 0 {
+        PP += 1
+        alloc set := read_set(next(0), true)
+        if set != none {
+            return [set[0], {name_of(cps): cps for cps in set[1]}, length(set[1]) > 0, -1]
+        }
+        PP -= 1
+    }
+    c := read_member_of_big()
+    return [widened([c, c]), {}, false, c]
+}
+
+# A character in a class with the flag v.
+proc read_member_of_big() {
+    alloc c := next(0)
+    PP += 1
+    if c == 92 {
+        c := next(0)
+        if c < 0 {
+            bad("\\ at end of pattern")
+            return 0
+        }
+        if c == 98 or (c < 128 and chr(c) in "&-!#%,:;<=>@`~") {
+            PP += 1
+            return c == 98 ? 8 : c
+        }
+        return read_character(true)
+    }
+    if c >= 0 and c < 128 {
+        if chr(c) in "()[]{}/-|" {
+            bad("Invalid character in character class")
+        } elif c == next(0) and chr(c) in "&!#$%*+,.:;<=>?@^`~" {
+            bad("Invalid set operation in character class")
+        }
+    }
+    return c < 0 ? 0 : c
+}
+
+# \q{one|two}, after its "{".
+proc read_texts() {
+    alloc [set, texts, may, cps] := [[], {}, false, []]
+    loop true {
+        if PP >= PN {
+            bad("Unterminated character class")
+            break
+        }
+        alloc c := next(0)
+        if c != 124 and c != 125 {
+            append(cps, read_member_of_big())
+            continue
+        }
+        PP += 1
+        if length(cps) == 1 {
+            add(set, widened([cps[0], cps[0]]))
+        } else {
+            texts[name_of(cps)] := cps
+            may := true
+        }
+        cps := []
+        if c == 125 {
+            break
+        }
+    }
+    return [classes.set_of(set), texts, may, -1]
+}
+
+# The same for texts that differ only in case, when that does not matter.
+proc name_of(cps) { return list_join([chr(CASE ? classes.fold(c) : c) for c in cps], "") }
+
+# --- characters in two halves -----------------------------------------------------------------
+
+# The numbers of a node that is one half of a character, from `low` to `high`, or none.
+proc halves(node, low, high) {
+    if node[0] == TIMES and low == 0xDC00 and node[2] <= 1 and node[3] != 0 {
+        return halves(node[1], low, high)            # there is never more than one
+    }
+    if node[0] == CHAR {
+        return node[1] >= low and node[1] <= high ? [node[1], node[1]] : none
+    }
+    if node[0] != SET or length(node[1]) == 0 or node[1][0] < low or node[1][-1] > high {
+        return none
+    }
+    return node[1]
+}
+
+# The nodes of a row, with two halves of a character as one node.
+proc whole_characters(nodes) {
+    if STRICT {
+        return nodes
+    }
+    alloc out := []
+    alloc i := 0
+    loop i < length(nodes) {
+        alloc high := i + 1 < length(nodes) ? halves(nodes[i], 0xD800, 0xDBFF) : none
+        alloc low := high == none ? none : halves(nodes[i + 1], 0xDC00, 0xDFFF)
+        if low == none {
+            append(out, nodes[i])
+            i += 1
+            continue
+        }
+        alloc set := []
+        for h in 0..length(high) // 2 {
+            for k in 0..length(low) // 2 {
+                alloc [from, to] := [low[2 * k] - 0xDC00, low[2 * k + 1] - 0xDC00]
+                alloc rows := from == 0 and to == 0x3FF ? [[high[2 * h], high[2 * h + 1]]] : [[c, c] for c in high[2 * h]..=high[2 * h + 1]]
+                for [first, last] in rows {
+                    append(set, 0x10000 + ((first - 0xD800) << 10) + from)
+                    append(set, 0x10000 + ((last - 0xD800) << 10) + to)
+                }
+            }
+        }
+        append(out, [SET, classes.set_of(set)])
+        i += 2
+    }
+    return out
+}
