@@ -64,6 +64,7 @@ BESIDE=(
     gba
     process
     raw
+    handheld-saves
     gdb
     os
     os-boot
