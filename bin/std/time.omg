@@ -1,0 +1,766 @@
+;;;omg
+
+# std/time.omg: dates, times of day and time zones.
+#
+#   import "std/time" as time
+#
+#   alloc now := time_ms()
+#   emit time.format(now, "%A, %-d %B %Y, %H:%M")      # Saturday, 26 December 2026, 11:30
+#   emit time.format(now, "%H:%M %Z", "Asia/Tokyo")    # 19:30 JST
+#   emit time.iso(now)                                 # 2026-12-26T10:30:00.123Z
+#   emit time.fields(now).weekday                      # 6: 0 is Sunday
+#
+#   alloc start := time.parse("2026-12-26T09:30:00+01:00")
+#   alloc party := time.moment({year: 2027, month: 1, day: 1, hour: 20})
+#   emit time.add(party, {months: 1, days: -1})
+#   emit time.days_between(now, party)
+#
+# A moment is a number, the milliseconds since the beginning of 1970 in UTC, as
+# time_ms() gives them. It is the same number everywhere on earth. What a clock on
+# the wall shows at that moment depends on where the wall is, so every proc that
+# has to do with years, days or hours takes a zone as its last argument:
+#
+#   ""                   where this computer is, which is what counts without one
+#   "UTC"
+#   "Europe/Berlin"      a name of the IANA database
+#   "+05:30"             so far ahead of UTC all year
+#   "CET-1CEST,M3.5.0,M10.5.0/3"   a rule, as POSIX has them for the variable TZ
+#
+# Where the computer is says the variable TZ, and without it the system. The past of
+# a zone is in the system's files (/usr/share/zoneinfo). Where there are none, as on
+# Windows and in a browser, a zone has the rule that it has today for all years.
+#
+# What is wrong raises a ValueError: a date that there is not, a text that is no time,
+# a zone that nobody knows.
+
+import "std/str" as strs
+import "std/zones" as zones
+
+alloc SECOND := 1000
+alloc MINUTE := 60000
+alloc HOUR := 3600000
+alloc DAY := 86400000
+alloc WEEK := 604800000
+
+alloc MONTHS := ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
+    "November", "December"]
+alloc DAYS := ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+
+# === Days ===================================================================
+
+# Days from 1970-01-01 to a date, below 0 before it. Counted from the first of March
+# of the year 0, a year ends with the day that is not always there, and 400 years
+# are 146097 days. The day may lie outside of the month: 0 is the last one before it.
+proc days_of(year: Int, month: Int, day: Int): Int {
+    alloc y := month <= 2 ? year - 1 : year
+    alloc m := month <= 2 ? month + 9 : month - 3
+    return y * 365 + y // 4 - y // 100 + y // 400 + (153 * m + 2) // 5 + day - 719469
+}
+
+# The way back: [year, month, day].
+proc date_of(days: Int): [Int] {
+    alloc z := days + 719468
+    alloc era := z // 146097
+    alloc day := z - era * 146097
+    alloc year := (day - day // 1460 + day // 36524 - day // 146096) // 365
+    alloc in_year := day - (365 * year + year // 4 - year // 100)
+    alloc m := (5 * in_year + 2) // 153
+    return [
+        year + era * 400 + (m < 10 ? 0 : 1),
+        m < 10 ? m + 3 : m - 9,
+        in_year - (153 * m + 2) // 5 + 1
+    ]
+}
+
+proc is_leap(year: Int): Bool {
+    return year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)
+}
+
+proc days_in(year: Int, month: Int): Int {
+    if month < 1 or month > 12 { raise("ValueError", f"time: there is no month {month}") }
+    return month == 2 ? (is_leap(year) ? 29 : 28) : 30 + (month + month // 8) % 2
+}
+
+# The day of the week, 0 is Sunday.
+proc weekday_of(days: Int): Int { return (days + 4) % 7 }
+
+# === A Zone in One Line =====================================================
+#
+# "CET-1CEST,M3.5.0,M10.5.0/3": the name in winter and how many hours it is behind
+# UTC, the name in summer, and on which days they begin.
+
+proc _no_zone(name) { raise("ValueError", f"time: no time zone: '{name}'") }
+
+proc _is_digit(s, i) { return i < length(s) and s[i] >= "0" and s[i] <= "9" }
+
+proc _is_letter(c) { return (c >= "A" and c <= "Z") or (c >= "a" and c <= "z") }
+
+# The number at s[i:] and what comes behind it, of `most` digits.
+proc _number(s, i, most) {
+    alloc n := 0
+    alloc from := i
+    loop i - from < most and _is_digit(s, i) {
+        n := n * 10 + ascii(s[i]) - 48
+        i += 1
+    }
+    return i == from ? none : [n, i]
+}
+
+# The name of a zone at s[i:]: letters, or anything in < >.
+proc _zone_name(s, i) {
+    if i < length(s) and s[i] == "<" {
+        alloc end := str_find(s, ">", i)
+        return end < 0 ? none : [s[i + 1:end], end + 1]
+    }
+    alloc from := i
+    loop i < length(s) and _is_letter(s[i]) { i += 1 }
+    return i - from < 3 ? none : [s[from:i], i]
+}
+
+# [+-]hh[:mm[:ss]] in seconds.
+proc _zone_time(s, i) {
+    alloc sign := 1
+    if i < length(s) and (s[i] == "-" or s[i] == "+") {
+        sign := s[i] == "-" ? -1 : 1
+        i += 1
+    }
+    alloc sec := 0
+    for unit in [3600, 60, 1] {
+        alloc got := _number(s, i, 3)
+        if got == none { return none }
+        sec += got[0] * unit
+        i := got[1]
+        if i >= length(s) or s[i] != ":" { break }
+        if unit > 1 { i += 1 }
+    }
+    return [sec * sign, i]
+}
+
+# The day when a clock begins: Mmonth.week.day, Jday or day, and /time.
+proc _zone_day(s, i) {
+    alloc r := {kind: "n", month: 0, week: 0, day: 0, time: 7200}
+    if i < length(s) and s[i] == "M" {
+        alloc got := [0, i]
+        r.kind := "M"
+        for part in ["month", "week", "day"] {
+            got := _number(s, got[1] + 1, 2)
+            if got == none or (part != "day" and (got[1] >= length(s) or s[got[1]] != ".")) { return none }
+            r[part] := got[0]
+        }
+        if r.month < 1 or r.month > 12 or r.week < 1 or r.week > 5 or r.day > 6 { return none }
+        i := got[1]
+    } else {
+        if i < length(s) and s[i] == "J" {
+            r.kind := "J"
+            i += 1
+        }
+        alloc got := _number(s, i, 3)
+        if got == none or got[0] > 365 or (r.kind == "J" and got[0] < 1) { return none }
+        r.day := got[0]
+        i := got[1]
+    }
+    if i < length(s) and s[i] == "/" {
+        alloc got := _zone_time(s, i + 1)
+        if got == none { return none }
+        r.time := got[0]
+        i := got[1]
+    }
+    return [r, i]
+}
+
+# The parts of a rule, or none when the text is not one.
+proc _rule(s) {
+    alloc name := _zone_name(s, 0)
+    if name == none { return none }
+    alloc west := _zone_time(s, name[1])
+    if west == none { return none }
+    alloc r := {winter: [0 - west[0], name[0]], summer: none, from: none, to: none}
+    if west[1] == length(s) { return r }
+    alloc other := _zone_name(s, west[1])
+    if other == none { return none }
+    alloc at := other[1]
+    alloc ahead := 3600 - west[0]
+    if at < length(s) and s[at] != "," {
+        alloc got := _zone_time(s, at)
+        if got == none { return none }
+        ahead := 0 - got[0]
+        at := got[1]
+    }
+    r.summer := [ahead, other[0]]
+    # Without days it is up to us, and those of the United States are usual.
+    alloc days := at < length(s) ? s[at:] : ",M3.2.0,M11.1.0"
+    if days[0] != "," { return none }
+    alloc from := _zone_day(days, 1)
+    if from == none or from[1] >= length(days) or days[from[1]] != "," { return none }
+    alloc to := _zone_day(days, from[1] + 1)
+    if to == none or to[1] != length(days) { return none }
+    r.from := from[0]
+    r.to := to[0]
+    return r
+}
+
+# When such a day comes in a year, on a clock that is `offset` ahead, in seconds.
+proc _comes(r, year, offset) {
+    alloc days := 0
+    if r.kind == "M" {
+        alloc first := days_of(year, r.month, 1)
+        alloc day := (r.day - weekday_of(first)) % 7 + (r.week - 1) * 7
+        if day >= days_in(year, r.month) { day -= 7 }
+        days := first + day
+    } else {
+        # J counts from 1 and never the 29th of February.
+        days := days_of(year, 1, 1) + (r.kind == "J" ? r.day - 1 + (r.day >= 60 and is_leap(year) ? 1 : 0) : r.day)
+    }
+    return days * 86400 + r.time - offset
+}
+
+# How far the clock is ahead of UTC and what it is called: [offset, name].
+proc _by_rule(r, sec) {
+    if r.summer == none { return r.winter }
+    alloc year := date_of((sec + r.winter[0]) // 86400)[0]
+    alloc from := _comes(r.from, year, r.winter[0])
+    alloc to := _comes(r.to, year, r.summer[0])
+    alloc summer := from < to ? sec >= from and sec < to : sec >= from or sec < to
+    return summer ? r.summer : r.winter
+}
+
+# === The Files of the System ================================================
+#
+# TZif (RFC 9636): the moments when the clock was changed, what it was from then on,
+# and the rule for the time behind the last one.
+
+# n bytes as a number, the largest first, below 0 when the first bit says so.
+proc _big_end(b, at, n) {
+    alloc v := b[at] < 128 ? b[at] : b[at] - 256
+    for i in 1..n { v := v * 256 + b[at + i] }
+    return v
+}
+
+proc _tzif(b) {
+    if length(b) < 44 or b[:4] != string_bytes("TZif") { return none }
+    alloc at := 0
+    alloc wide := 4
+    if b[4] >= 50 {
+        # The same again with 64 bits for a time.
+        at := 44 + _big_end(b, 32, 4) * 5 + _big_end(b, 36, 4) * 6 + _big_end(b, 40, 4) + _big_end(b, 28, 4) * 8 +
+            _big_end(b, 24, 4) + _big_end(b, 20, 4)
+        wide := 8
+    }
+    alloc marks := _big_end(b, at + 20, 4) + _big_end(b, at + 24, 4)
+    alloc leaps := _big_end(b, at + 28, 4)
+    alloc n := _big_end(b, at + 32, 4)
+    alloc kinds := _big_end(b, at + 36, 4)
+    alloc letters := _big_end(b, at + 40, 4)
+    at += 44
+    alloc times := [_big_end(b, at + i * wide, wide) for i in 0..n]
+    at += n * wide
+    alloc which := b[at:at + n]
+    at += n
+    alloc types := []
+    alloc names := at + kinds * 6
+    for i in 0..kinds {
+        alloc from := names + b[at + i * 6 + 5]
+        alloc to := from
+        loop b[to] != 0 { to += 1 }
+        append(types, [_big_end(b, at + i * 6, 4), bytes_to_string(b[from:to])])
+    }
+    if length(types) == 0 or length([w for w in which if w >= length(types)]) > 0 { return none }
+    at := names + letters + leaps * (wide + 4) + marks
+    alloc rule := none
+    if wide == 8 and at + 2 < length(b) {
+        alloc end := at + 1
+        loop end < length(b) and b[end] != 10 { end += 1 }
+        rule := _rule(bytes_to_string(b[at + 1:end]))
+    }
+    return {times: times, which: which, types: types, rule: rule}
+}
+
+proc _zone_file(path) {
+    try {
+        alloc f := file_open(path, "rb")
+        try { return _tzif(file_read(f)) } finally { file_close(f) }
+    } except e { }
+    return none
+}
+
+proc _clock_at(z, sec) {
+    alloc n := length(z.times)
+    if z.rule != none and (n == 0 or sec >= z.times[n - 1]) { return _by_rule(z.rule, sec) }
+    if n == 0 or sec < z.times[0] { return z.types[0] }
+    alloc low := 0
+    alloc high := n
+    loop high - low > 1 {
+        alloc mid := (low + high) // 2
+        if z.times[mid] <= sec { low := mid } else { high := mid }
+    }
+    return z.types[z.which[low]]
+}
+
+# === Which Zone =============================================================
+
+alloc _PLACES := "/usr/share/zoneinfo/"
+
+proc _fixed(offset, name) { return {times: [], which: [], types: [[offset, name]], rule: none} }
+
+# "+05:30", "-0330", "+1".
+proc _by_offset(name) {
+    alloc digits := str_find(name, ":") == 3 ? name[1:3] + name[4:] : name[1:]
+    if length(digits) == 0 or length(digits) == 3 or length(digits) > 4 { return none }
+    alloc got := _number(digits, 0, 4)
+    if got == none or got[1] != length(digits) { return none }
+    alloc minutes := length(digits) == 4 ? got[0] // 100 * 60 + got[0] % 100 : got[0] * 60
+    if minutes >= 1440 or got[0] % 100 >= 60 { return none }
+    return _fixed(name[0] == "-" ? -60 * minutes : 60 * minutes, name)
+}
+
+# Whether this can be the name of a place. It may come from somebody else, and it
+# becomes part of the path of a file.
+proc _is_place(name) {
+    if name[0] == "/" or str_find(name, "..") >= 0 { return false }
+    for c in name {
+        if not (_is_letter(c) or (c >= "0" and c <= "9") or str_find("/_+-", c) >= 0) { return false }
+    }
+    return true
+}
+
+proc _find(name) {
+    if name == "UTC" or name == "Etc/UTC" { return _fixed(0, "UTC") }
+    if name[0] == "+" or name[0] == "-" { return _by_offset(name) }
+    if _is_place(name) {
+        alloc z := _zone_file(_PLACES + name)
+        if z != none { return z }
+    }
+    alloc known := zones.rule_of(name)
+    alloc r := _rule(known == "" ? name : known)
+    return r == none ? none : {times: [], which: [], types: [r.winter], rule: r}
+}
+
+# What TZ says, or the system: this one may name any file. UTC when it is nothing.
+proc _find_here(name) {
+    if name != "" and name[0] == ":" { name := name[1:] }
+    if name == "" { return _fixed(0, "UTC") }
+    return (name[0] == "/" ? _zone_file(name) : _find(name)) ?? _fixed(0, "UTC")
+}
+
+alloc _seen := {}
+alloc _here := {name: none, zone: none, read: 0}
+
+proc _zone(name) {
+    if name != "" {
+        if not has_key(_seen, name) {
+            alloc z := _find(name)
+            if z == none { _no_zone(name) }
+            if length(_seen) >= 1000 { for old in dict_keys(_seen) { dict_delete(_seen, old) } }
+            _seen[name] := z
+        }
+        return _seen[name]
+    }
+    # Somebody who travels changes the zone of a computer while programs run.
+    alloc here := env_get("TZ") ?? time_zone()
+    alloc now := clock_ms()
+    if _here.name != here or now - _here.read > 60000 {
+        _here.zone := _find_here(here)
+        _here.name := here
+        _here.read := now
+    }
+    return _here.zone
+}
+
+# Is this a zone, so that nothing here raises because of it?
+proc is_zone(name: String): Bool { return name == "" or has_key(_seen, name) or _find(name) != none }
+
+# The names of all places, in the order of the alphabet: "Africa/Abidjan" and so on.
+proc zone_names(): [String] { return zones.names() }
+
+# === Moments and Clocks =====================================================
+
+# What a clock and a calendar show at a moment: {year, month, day, hour, minute,
+# second, ms, weekday, yearday, offset, zone}. `month` and `day` count from 1,
+# `weekday` from 0, which is Sunday, `yearday` from 1. `offset` is how many seconds
+# the clock is ahead of UTC then, and `zone` what it is called: "CET", "CEST".
+proc fields(ms: Int, zone: String := ""): Dict {
+    alloc sec := ms // 1000
+    alloc [offset, name] := _clock_at(_zone(zone), sec)
+    alloc days := (sec + offset) // 86400
+    alloc rest := sec + offset - days * 86400
+    alloc [year, month, day] := date_of(days)
+    return {
+        year: year, month: month, day: day, hour: rest // 3600, minute: rest // 60 % 60, second: rest % 60,
+        ms: ms % 1000, weekday: weekday_of(days), yearday: days - days_of(year, 1, 1) + 1, offset: offset, zone: name
+    }
+}
+
+# The moment when a clock that shows `local` seconds, counted as if it were in UTC,
+# does so in this zone. Twice a year that is a question. The hour that comes twice
+# is meant the first time, unless `wish` is the offset of the second. A time in the
+# hour that is left out is as late as it would be had the clock not been changed.
+proc _moment_of(z, local, wish) {
+    alloc before := _clock_at(z, local - 86400)[0]
+    alloc after := _clock_at(z, local + 86400)[0]
+    if wish == after and _clock_at(z, local - after)[0] == after { return local - after }
+    if before != after and _clock_at(z, local - before)[0] != before and _clock_at(z, local - after)[0] == after {
+        return local - after
+    }
+    return local - before
+}
+
+alloc _PARTS := freeze({year: 1, month: 1, day: 1, hour: 1, minute: 1, second: 1, ms: 1, weekday: 1, yearday: 1,
+    offset: 1, zone: 1})
+
+# The way back: the moment when a clock and a calendar show this. What is not said is
+# the first there is, so {year: 2027} is midnight before the first of January. A
+# dict that fields() gave can be changed and handed in; `weekday`, `yearday` and
+# `zone` in it count for nothing, and `offset` only for an hour that comes twice.
+proc moment(what: Dict, zone: String := ""): Int {
+    for key in dict_keys(what) {
+        if not has_key(_PARTS, key) { raise("ValueError", f"time: no part of a time: '{key}'") }
+    }
+    alloc part := proc(key, low, high) {
+        if not has_key(what, key) { return low }
+        alloc v := what[key]
+        if type_of(v) != type_of(0) { raise("TypeError", f"time: {key} is a whole number") }
+        if v < low or v > high { raise("ValueError", f"time: there is no {key} {v}") }
+        return v
+    }
+    if not has_key(what, "year") { raise("ValueError", "time: a time needs a year") }
+    alloc year := part("year", -100000000, 100000000)
+    alloc month := part("month", 1, 12)
+    alloc days := days_of(year, month, part("day", 1, days_in(year, month)))
+    alloc sec := part("hour", 0, 23) * 3600 + part("minute", 0, 59) * 60 + part("second", 0, 60)
+    alloc wish := has_key(what, "offset") ? what["offset"] : none
+    return _moment_of(_zone(zone), days * 86400 + sec, wish) * 1000 + part("ms", 0, 999)
+}
+
+# Midnight before a day.
+proc date(year: Int, month: Int, day: Int, zone: String := ""): Int {
+    return moment({year: year, month: month, day: day}, zone)
+}
+
+# === Counting ===============================================================
+
+alloc _EXACT := freeze({hours: HOUR, minutes: MINUTE, seconds: SECOND, ms: 1})
+
+# A moment so much later, or earlier for numbers below 0: {years, months, weeks,
+# days, hours, minutes, seconds, ms}. Years to days keep the time of day, also
+# when the clock is changed in between, and a month that is too short ends with
+# its last day: a month after the 31st of January is the 28th or 29th of February.
+# Hours and what is smaller are added behind that, and are always as long.
+proc add(ms: Int, much: Dict, zone: String := ""): Int {
+    alloc exact := 0
+    alloc months := 0
+    alloc days := 0
+    for key in dict_keys(much) {
+        alloc n := much[key]
+        if type_of(n) != type_of(0) { raise("TypeError", f"time: {key} is a whole number") }
+        if key == "years" { months += n * 12 }
+        elif key == "months" { months += n }
+        elif key == "weeks" { days += n * 7 }
+        elif key == "days" { days += n }
+        elif has_key(_EXACT, key) { exact += n * _EXACT[key] }
+        else { raise("ValueError", f"time: nothing to add: '{key}'") }
+    }
+    if months == 0 and days == 0 { return ms + exact }
+    alloc t := fields(ms, zone)
+    alloc month := t.year * 12 + t.month - 1 + months
+    alloc year := month // 12
+    month := month % 12 + 1
+    alloc last := days_in(year, month)
+    alloc day := days_of(year, month, t.day < last ? t.day : last) + days
+    alloc sec := t.hour * 3600 + t.minute * 60 + t.second
+    return _moment_of(_zone(zone), day * 86400 + sec, t.offset) * 1000 + t.ms + exact
+}
+
+# How many midnights are between two moments, below 0 when `to` is earlier.
+proc days_between(from: Int, to: Int, zone: String := ""): Int {
+    alloc z := _zone(zone)
+    return (to // 1000 + _clock_at(z, to // 1000)[0]) // 86400 - (from // 1000 + _clock_at(z, from // 1000)[0]) // 86400
+}
+
+# The beginning of the "year", "month", "week" (its Monday), "day", "hour" or
+# "minute" that a moment is in.
+proc start_of(ms: Int, unit: String, zone: String := ""): Int {
+    alloc t := fields(ms, zone)
+    if unit == "minute" { return ms - t.second * 1000 - t.ms }
+    if unit == "hour" { return ms - t.minute * 60000 - t.second * 1000 - t.ms }
+    alloc day := none
+    if unit == "day" { day := days_of(t.year, t.month, t.day) }
+    elif unit == "week" { day := days_of(t.year, t.month, t.day) - (t.weekday + 6) % 7 }
+    elif unit == "month" { day := days_of(t.year, t.month, 1) }
+    elif unit == "year" { day := days_of(t.year, 1, 1) }
+    else { raise("ValueError", f"time: nothing that begins: '{unit}'") }
+    return _moment_of(_zone(zone), day * 86400, none) * 1000
+}
+
+# The number of a week as calendars in Europe have it (ISO 8601), and the year that
+# the week belongs to: [year, week]. A week begins on Monday, and the first one of a
+# year is the one with its first Thursday.
+proc week_of(ms: Int, zone: String := ""): [Int] {
+    alloc t := fields(ms, zone)
+    alloc thursday := days_of(t.year, t.month, t.day) + 3 - (t.weekday + 6) % 7
+    alloc year := date_of(thursday)[0]
+    return [year, (thursday - days_of(year, 1, 1)) // 7 + 1]
+}
+
+# === Writing ================================================================
+
+proc _offset_text(offset, colon) {
+    alloc far := (offset < 0 ? -offset : offset) // 60
+    return f"{offset < 0 ? "-" : "+"}{far // 60:02}{colon}{far % 60:02}"
+}
+
+# Patterns that stand for others.
+alloc _LONGER := freeze({F: "%Y-%m-%d", T: "%H:%M:%S", R: "%H:%M", D: "%m/%d/%y", c: "%a %b %e %H:%M:%S %Y"})
+
+# A moment as text. In the pattern stand for something:
+#
+#   %Y 2026   %y 26     %m 01..12  %B December  %b Dec
+#   %d 01..31 %e with a space      %j 001..366  %A Saturday  %a Sat
+#   %u 1..7, Monday is 1           %w 0..6, Sunday is 0      %V the week, %G its year
+#   %H 00..23 %I 01..12 %p AM PM   %M 00..59    %S 00..60    %L milliseconds, 000..999
+#   %z +0100  %:z +01:00           %Z CET       %s seconds since 1970
+#   %F = %Y-%m-%d  %T = %H:%M:%S  %R = %H:%M  %D = %m/%d/%y  %c = %a %b %e %T %Y
+#   %% a percent sign
+#
+# With - behind the % a number has no zeros in front: %-d.%-m. The names are English.
+proc format(ms: Int, pattern: String, zone: String := ""): String {
+    alloc out := []
+    _format(out, fields(ms, zone), ms, pattern, zone)
+    return list_join(out, "")
+}
+
+proc _format(out, t, ms, pattern, zone) {
+    alloc at := 0
+    loop true {
+        alloc next := str_find(pattern, "%", at)
+        if next < 0 {
+            append(out, pattern[at:])
+            return none
+        }
+        append(out, pattern[at:next])
+        alloc c := next + 1 < length(pattern) ? pattern[next + 1] : ""
+        alloc bare := c == "-"
+        if bare or c == ":" {
+            next += 1
+            c := next + 1 < length(pattern) ? pattern[next + 1] : ""
+            if not bare and c != "z" { raise("ValueError", f"time: no pattern for a time: '{pattern}'") }
+        }
+        at := next + 2
+        alloc two := proc(n) { append(out, bare ? f"{n}" : f"{n:02}") }
+        match c {
+            case "Y" { append(out, bare ? f"{t.year}" : f"{t.year:04}") }
+            case "y" { two(t.year % 100) }
+            case "m" { two(t.month) }
+            case "d" { two(t.day) }
+            case "e" { append(out, bare ? f"{t.day}" : f"{t.day:2}") }
+            case "H" { two(t.hour) }
+            case "I" { two((t.hour + 11) % 12 + 1) }
+            case "M" { two(t.minute) }
+            case "S" { two(t.second) }
+            case "L" { append(out, bare ? f"{t.ms}" : f"{t.ms:03}") }
+            case "j" { append(out, bare ? f"{t.yearday}" : f"{t.yearday:03}") }
+            case "V" { two(week_of(ms, zone)[1]) }
+            case "G" { append(out, f"{week_of(ms, zone)[0]:04}") }
+            case "u" { append(out, f"{(t.weekday + 6) % 7 + 1}") }
+            case "w" { append(out, f"{t.weekday}") }
+            case "A" { append(out, DAYS[t.weekday]) }
+            case "a" { append(out, DAYS[t.weekday][:3]) }
+            case "B" { append(out, MONTHS[t.month - 1]) }
+            case "b" { append(out, MONTHS[t.month - 1][:3]) }
+            case "p" { append(out, t.hour < 12 ? "AM" : "PM") }
+            case "z" { append(out, _offset_text(t.offset, pattern[next] == ":" ? ":" : "")) }
+            case "Z" { append(out, t.zone) }
+            case "s" { append(out, f"{ms // 1000}") }
+            case "%" { append(out, "%") }
+            else {
+                if c == "" or not has_key(_LONGER, c) { raise("ValueError", f"time: no pattern for a time: '{pattern}'") }
+                _format(out, t, ms, _LONGER[c], zone)
+            }
+        }
+    }
+}
+
+# As ISO 8601 and RFC 3339 have it: 2026-12-26T10:30:00Z, with .123 behind the
+# seconds where there are milliseconds. In a zone it ends with the offset: +01:00.
+proc iso(ms: Int, zone: String := "UTC"): String {
+    return format(ms, ms % 1000 == 0 ? "%FT%T" : "%FT%T.%L", zone) + (zone == "UTC" ? "Z" : format(ms, "%:z", zone))
+}
+
+# === Reading ================================================================
+
+proc _no_time(text) { raise("ValueError", f"time: no time: '{text}'") }
+
+# "+01:00", "+0100", "+01" or "Z" at text[i:]: [seconds, next], or none.
+proc _read_offset(text, i) {
+    if i >= length(text) { return none }
+    if text[i] == "Z" or text[i] == "z" { return [0, i + 1] }
+    if text[i] != "+" and text[i] != "-" { return none }
+    alloc hours := _number(text, i + 1, 2)
+    if hours == none or hours[1] != i + 3 { return none }
+    alloc at := hours[1]
+    alloc sec := hours[0] * 3600
+    alloc more := _number(text, at < length(text) and text[at] == ":" ? at + 1 : at, 2)
+    if more != none {
+        if more[0] > 59 { return none }
+        sec += more[0] * 60
+        at := more[1]
+    }
+    return hours[0] > 23 ? none : [text[i] == "-" ? -sec : sec, at]
+}
+
+# The moment that a text means as ISO 8601 and RFC 3339 write it: "2026-12-26",
+# "2026-12-26 09:30", "2026-12-26T09:30:15.250+01:00". One that does not say how far
+# its clock is ahead of UTC is meant in `zone`.
+proc parse(text: String, zone: String := ""): Int {
+    alloc t := {}
+    alloc at := 0
+    alloc read := proc(key, width) {
+        alloc got := _number(text, at, width)
+        if got == none or got[1] != at + width { _no_time(text) }
+        t[key] := got[0]
+        at := got[1]
+    }
+    alloc is_next := proc(c) {
+        if at >= length(text) or text[at] != c { return false }
+        at += 1
+        return true
+    }
+    read("year", 4)
+    if not is_next("-") { _no_time(text) }
+    read("month", 2)
+    if not is_next("-") { _no_time(text) }
+    read("day", 2)
+    if at < length(text) {
+        if not (is_next("T") or is_next(" ") or is_next("t")) { _no_time(text) }
+        read("hour", 2)
+        if not is_next(":") { _no_time(text) }
+        read("minute", 2)
+        if is_next(":") {
+            read("second", 2)
+            if is_next(".") or is_next(",") {
+                # As many digits as somebody likes. Three of them count.
+                alloc from := at
+                loop _is_digit(text, at) { at += 1 }
+                if at == from { _no_time(text) }
+                t.ms := int((text[from:at] + "00")[:3])
+            }
+        }
+    }
+    return _read_end(text, t, at, zone)
+}
+
+# What stands behind the time is its offset or nothing.
+proc _read_end(text, t, at, zone) {
+    alloc offset := _read_offset(text, at)
+    if (offset == none ? at : offset[1]) != length(text) { _no_time(text) }
+    return _meant(text, t, offset == none ? none : offset[0], zone)
+}
+
+proc _meant(text, t, offset, zone) {
+    if offset == none { _zone(zone) }
+    try {
+        return offset == none ? moment(t, zone) : moment(t, "UTC") - offset * 1000
+    } except e {
+        _no_time(text)
+    }
+}
+
+# Which of these names is at text[i:], whole or its first three letters: [index,
+# next]. Small letters are as good as large ones.
+proc _read_name(text, i, names) {
+    for k, name in names {
+        for piece in [name, name[:3]] {
+            if strs.to_lower(text[i:i + length(piece)]) == strs.to_lower(piece) { return [k, i + length(piece)] }
+        }
+    }
+    return none
+}
+
+alloc _WIDTHS := freeze({Y: 4, y: 2, m: 2, d: 2, e: 2, H: 2, I: 2, M: 2, S: 2, L: 3, j: 3, s: 18})
+alloc _NAMES := freeze({Y: "year", m: "month", d: "day", e: "day", H: "hour", M: "minute", S: "second", L: "ms"})
+
+# The moment that a text means that is written after a pattern of format():
+#
+#   time.parse_as("26.12.2026 09:30", "%d.%m.%Y %H:%M")
+#   time.parse_as("Sat, 26 Dec 2026 08:30:00 GMT", "%a, %d %b %Y %H:%M:%S %Z")
+#
+# Numbers may have fewer digits, a space stands for any number of spaces, and a year
+# of two digits is one from 1969 to 2068. %Z is UTC, GMT or Z, as the letters of
+# other zones mean several. The name of a day is read and counts for nothing.
+proc parse_as(text: String, pattern: String, zone: String := ""): Int {
+    alloc got := {at: 0, offset: none, pm: none, yearday: none, whole: none, time: {}}
+    _read(text, pattern, got)
+    if got.at != length(text) { _no_time(text) }
+    if got.whole != none { return got.whole }
+    alloc t := got.time
+    if got.pm != none {
+        if not has_key(t, "hour") or t.hour < 1 or t.hour > 12 { _no_time(text) }
+        t.hour := t.hour % 12 + got.pm
+    }
+    if got.yearday != none and has_key(t, "year") {
+        if got.yearday < 1 or got.yearday > (is_leap(t.year) ? 366 : 365) { _no_time(text) }
+        alloc [year, month, day] := date_of(days_of(t.year, 1, 1) + got.yearday - 1)
+        t.month := month
+        t.day := day
+    }
+    return _meant(text, t, got.offset, zone)
+}
+
+proc _read(text, pattern, got) {
+    alloc i := 0
+    loop i < length(pattern) {
+        alloc c := pattern[i]
+        i += 1
+        if c == " " {
+            loop got.at < length(text) and text[got.at] == " " { got.at += 1 }
+            continue
+        }
+        if c != "%" {
+            if got.at >= length(text) or text[got.at] != c { _no_time(text) }
+            got.at += 1
+            continue
+        }
+        if i < length(pattern) and (pattern[i] == "-" or pattern[i] == ":") { i += 1 }
+        c := i < length(pattern) ? pattern[i] : ""
+        i += 1
+        alloc found := none
+        if has_key(_WIDTHS, c) {
+            if c == "e" { loop got.at < length(text) and text[got.at] == " " { got.at += 1 } }
+            found := _number(text, got.at, _WIDTHS[c])
+            if found == none { _no_time(text) }
+            alloc n := found[0]
+            if has_key(_NAMES, c) { got.time[_NAMES[c]] := n }
+            elif c == "y" { got.time.year := n < 69 ? 2000 + n : 1900 + n }
+            elif c == "j" { got.yearday := n }
+            elif c == "s" { got.whole := n * 1000 }
+            else {
+                got.time.hour := n
+                got.pm := got.pm ?? 0
+            }
+        } elif c == "a" or c == "A" {
+            found := _read_name(text, got.at, DAYS)
+        } elif c == "b" or c == "B" {
+            found := _read_name(text, got.at, MONTHS)
+            if found != none { got.time.month := found[0] + 1 }
+        } elif c == "p" {
+            found := _read_name(text, got.at, ["AM", "PM"])
+            if found != none { got.pm := found[0] * 12 }
+        } elif c == "z" or c == "Z" {
+            if c == "Z" {
+                for name in ["UTC", "GMT"] {
+                    if text[got.at:got.at + 3] == name { found := [0, got.at + 3] }
+                }
+            }
+            if found == none and (c == "z" or text[got.at:got.at + 1] == "Z") { found := _read_offset(text, got.at) }
+            if found != none { got.offset := found[0] }
+        } elif c == "%" {
+            if text[got.at:got.at + 1] == "%" { found := [0, got.at + 1] }
+        } elif c != "" and has_key(_LONGER, c) {
+            _read(text, _LONGER[c], got)
+            found := [0, got.at]
+        } else {
+            raise("ValueError", f"time: no pattern to read a time: '{pattern}'")
+        }
+        if found == none { _no_time(text) }
+        got.at := found[1]
+    }
+}
