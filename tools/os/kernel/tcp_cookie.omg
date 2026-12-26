@@ -9,15 +9,19 @@
 # caller's first number, the time, and how long its segments may be. Whoever really is
 # there sends it back with the third packet, plus one. Only then there is a socket.
 #
-# The cookie has no room for all that a call can ask for. Such a connection does without
-# selective acknowledgements, and its windows have at most 64 KiB. That is why the
-# first calls are remembered as usual.
+# The cookie has no room for all that a call can ask for. The rest is in our time stamp,
+# which comes back too. A connection without stamps then has no selective acknowledgements
+# either, and its windows have at most 64 KiB. That is why the first calls are remembered as
+# usual.
 #
 # The lower three bits are a row of cookie_sizes, and the others come from a secret, so
 # that a stranger has to guess 29 bits. A cookie is good for one to two minutes.
 
 alloc COOKIE_TIME       := 6400            # ticks
 alloc COOKIE_SIZES      := 8
+alloc COOKIE_STAMPS     := 64              # in our time stamp: these many say what the call had
+alloc COOKIE_NO_SCALE   := 15
+alloc COOKIE_SACK       := 16
 
 
 # Lengths of segments, by how a line usually shortens them. The last is for ourselves.
@@ -49,7 +53,27 @@ proc tcp_send_cookie(parent) {
     tally(AT_TCP + TcpCount.cookies_sent)
     tally(AT_TCP + TcpCount.req_full_cookies)
     alloc first := cookie_make(sg_seq, __udiv(pit_ticks, COOKIE_TIME), size)
-    return tcp_say(first, seq_add(sg_seq, 1), TF_SYN | TF_ACK, 65535, tcp_want(parent, sg_src))
+    alloc most := tcp_want(parent, sg_src)
+    alloc offers := 0
+    if sg_stamped and setting(Setting.stamps) {
+        offers := OFFER_STAMPS
+        if sg_sack_ok and setting(Setting.sack) { offers += OFFER_SACK }
+        if sg_scale >= 0 and setting(Setting.scale) { offers += OFFER_SCALE }
+    }
+    alloc n := tcp_offers(net_tx + IP_PAYLOAD + TCP_HDR, most, offers, cookie_stamp(offers), sg_stamp)
+    alloc window := tcp_first_window(65535, offers != 0 ? most - STAMP_LEN : most)
+    return tcp_say(first, seq_add(sg_seq, 1), TF_SYN | TF_ACK, window, n)
+}
+
+# Our time stamp comes back too, so its lower six bits say what else the call had: a moment
+# ago they were like that. Their first four are by how much windows are shifted.
+proc cookie_stamp(offers) {
+    alloc said := (offers & OFFER_SCALE) != 0 ? sg_scale : COOKIE_NO_SCALE
+    if (offers & OFFER_SACK) != 0 { said := said | COOKIE_SACK }
+    alloc now := tcp_ms()
+    alloc then := (now & (-1 ^ (COOKIE_STAMPS - 1))) | said
+    if then > now { then -= COOKIE_STAMPS }
+    return then + stamp_base(tcp_place(sg_dst, sg_dport, sg_src, sg_sport))
 }
 
 # The segment is not for a connection that we know. When it brings a cookie back, make
@@ -83,11 +107,17 @@ proc tcp_take_cookie(parent) {
     sg_mss := cookie_size(size)
     sg_scale := -1
     sg_sack_ok := 0
+    alloc place := tcp_place(sg_dst, sg_dport, sg_src, sg_sport)
+    if sg_stamped and setting(Setting.stamps) {
+        alloc said := (sg_echo - stamp_base(place)) & (COOKIE_STAMPS - 1)
+        if (said & 15) != COOKIE_NO_SCALE { sg_scale := said & 15 }
+        sg_sack_ok := (said & COOKIE_SACK) != 0
+    }
     tcp_take_syn(sk)
     sg_seq := seq
     tk_set(sk, TK_RCV_ADV, seq_add(seq, 65535))
     tk_set(sk, TK_RCV_TOLD, seq_add(seq, 65535))
-    tcp_begin_at(sk, TS_SYN_RCVD, cookie)
-    tk_set(sk, TK_RTX_TRIES, 255)           # nobody knows how long the answer took
+    tcp_begin_at(sk, TS_SYN_RCVD, cookie, place)
+    tk_set(sk, TK_RTX_TRIES, TCP_TRIES_UNKNOWN)     # nobody knows how long the answer took
     return sk
 }

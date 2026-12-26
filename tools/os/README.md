@@ -254,6 +254,7 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/tcp_loss.omg`](kernel/tcp_loss.omg) | What TCP has lost: selective acknowledgements, loss detection by time (RACK) and a probe for the last segments of a row. NewReno for an other side without selective acknowledgements |
 | [`tools/os/kernel/tcp_rate.omg`](kernel/tcp_rate.omg) | How much TCP may have on its way at once: HyStart++ at first, CUBIC after a loss, and an even way down (PRR) |
 | [`tools/os/kernel/tcp_info.omg`](kernel/tcp_info.omg) | What a program can ask about a connection (`TCP_INFO`) |
+| [`tools/os/kernel/tcp_stamps.omg`](kernel/tcp_stamps.omg) | Time stamps in segments: old ones are thrown away, and a repair that was not needed is taken back |
 | [`tools/os/kernel/tcp_urgent.omg`](kernel/tcp_urgent.omg) | Urgent data: `MSG_OOB`, `SIOCATMARK`, `SO_OOBINLINE`, `SIGURG` |
 | [`tools/os/kernel/dns.omg`](kernel/dns.omg) | The address behind a name: asks the DNS servers that DHCP, an IPv6 router or `/etc/network` named, over UDP and, for long answers, TCP, and remembers 16 names |
 | [`tools/os/kernel/net_test.omg`](kernel/net_test.omg) | The network's part of the boot self-test, and the services that `tests/os-net` talks to with `net=echo` |
@@ -355,9 +356,11 @@ A datagram can be longer than a packet on the line. It is split then, and put to
 
 A program can join groups of machines (multicast) with the calls of Linux: `IP_ADD_MEMBERSHIP`, `IPV6_JOIN_GROUP` or `MCAST_JOIN_GROUP`, and say how far and from which card its own datagrams to a group go. Several programs can share a port with `SO_REUSEADDR` and all get what is sent to a group or to everybody, or share the work of a port with `SO_REUSEPORT`. Routers and switches are told with IGMP 3 and MLD 2, or the versions before them if that is what they speak. `/proc/net/igmp`, `igmp6` and `dev_mcast` list the groups. Joining a group only for certain senders is not there.
 
-How many connections there can be is a question of memory: an eighth of it at most is for sockets, and a quarter for what waits in the buffers of TCP. A buffer begins with nothing and grows while the connection needs more, so a silent one costs less than 2 KiB. A server can let up to 4,096 finished calls wait for `accept`. When more callers than that have not answered yet, the next ones get an answer that needs no memory here (SYN cookies). Such a connection has no selective acknowledgements and no window above 64 KiB.
+How many connections there can be is a question of memory: an eighth of it at most is for sockets, and a quarter for what waits in the buffers of TCP. A buffer begins with nothing and grows while the connection needs more, so a silent one costs a little more than 2 KiB. A server can let up to 4,096 finished calls wait for `accept`. When more callers than that have not answered yet, the next ones get an answer that needs no memory here (SYN cookies). Such a connection has no selective acknowledgements and no window above 64 KiB, unless the caller sends time stamps.
 
-Not there yet: DHCPv6, redirects from routers, and time stamps in TCP.
+Segments of TCP carry time stamps (RFC 7323) when the other side wants them too. What is older than a segment that has arrived already is thrown away, and when an answer was only late, TCP notices that nothing was lost and goes on as fast as before. Where the clock begins is different for each connection. `/proc/sys/net/ipv4/tcp_timestamps` turns them off, or with 2 leaves that out.
+
+Not there yet: DHCPv6 and redirects from routers.
 
 The address comes from DHCP, or from the text file `/etc/network`:
 
@@ -389,7 +392,7 @@ echo 1024 > /proc/sys/net/core/somaxconn
 echo "40000 49999" > /proc/sys/net/ipv4/ip_local_port_range
 ```
 
-There are only the files that do something here. A few say what cannot be changed, and take only the value that they have: this kernel sends no packets on from one network to another (`ip_forward`), has no TCP time stamps, and does not answer a `ping` to everybody.
+There are only the files that do something here. A few say what cannot be changed, and take only the value that they have: this kernel sends no packets on from one network to another (`ip_forward`), and does not answer a `ping` to everybody.
 
 Programs can read `/proc/net/status`, which has a word and its value on each line:
 
