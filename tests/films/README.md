@@ -16,7 +16,7 @@ server.
   ([`../video/mkv/make.py`](../video/mkv/make.py)), jumps in them, and 400 damaged
   films, which may be refused but must not raise anything unforeseen.
 - **Playing**: to the end, held, jumps, single pictures, other sound tracks, sound
-  that begins later, seven kinds of sound with clicks at known moments, a
+  that begins later, nine kinds of sound with clicks at known moments, a
   loudspeaker that is missing, goes away, stands still, for good or for a moment, or
   takes its time to open, a decoding process that is killed.
 - **Somebody who does anything** to the engine, 400 times: picture, sound and
@@ -56,3 +56,5 @@ Compared with ffmpeg by hand on 26 December 2026, with files that ffmpeg wrote:
 - **Sound** of 39 files, 20 of them with samples that are not packed: at most 2 of
   32,768 apart. Only in the last 11 milliseconds of Opus in MP4 there is up to 44 between
   ours and ffmpeg's own decoder; from libopus it is 1.
+- **AC-3 and E-AC-3** of eight recordings (those that ffmpeg's own tests use), put into
+  MP4 and Matroska files: the same numbers as from the bare files, also after a jump.

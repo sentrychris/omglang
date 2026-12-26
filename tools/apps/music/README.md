@@ -1,7 +1,7 @@
 # OMG Music
 
 Plays the music in your folders: MP3, FLAC, Ogg Vorbis, Opus, M4A (AAC and
-Apple Lossless), AAC, WAV and AIFF.
+Apple Lossless), AAC, AC-3, WAV and AIFF.
 
 ```sh
 bin/omg --build tools/apps/music/music.omg omg-music

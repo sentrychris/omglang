@@ -1,6 +1,6 @@
 #!/bin/bash
 # The readers of music in tools/audio: MP3, FLAC, Ogg Vorbis, Opus, AAC, Apple
-# Lossless, WAV, AIFF, and what files say about themselves.
+# Lossless, AC-3, WAV, AIFF, and what files say about themselves.
 #
 # tests/audio/audio_test.omg does the testing: tests/audio/README.md says
 # where the files come from and with what they were compared.
@@ -38,7 +38,7 @@ else
     fail "songs, jumps, titles and broken files" "$(printf '%s\n' "$au_out" | tail -n 11 | cut -c 1-2000)"
 fi
 
-AU_FEW="[11, []] [15, []]"
+AU_FEW="[15, []] [15, []]"
 wait $au_vm
 assert_eq "the same sound and titles on the VM" "$AU_FEW" "$(tr '\n' ' ' < "$AU_W/vm.txt" | sed 's/ $//')"
 if command -v node >/dev/null 2>&1; then

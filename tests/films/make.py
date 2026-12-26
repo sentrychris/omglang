@@ -68,7 +68,7 @@ for at in (4800, 12000, 21600):
         clicks[at + k] = round(24000 * math.exp(-(k / 12) ** 2))
 clicks = raw("clicks.raw", clicks)
 for name, codec in [("aac.mp4", ["aac", "-b:a", "96k"]), ("mp3.mkv", ["libmp3lame", "-b:a", "96k"]), ("opus.webm", ["libopus", "-b:a", "64k"]), ("vorbis.webm", ["libvorbis", "-q:a", "3"]),
-                    ("big.mov", ["pcm_s24be"]), ("float.mkv", ["pcm_f32le"])]:
+                    ("big.mov", ["pcm_s24be"]), ("float.mkv", ["pcm_f32le"]), ("ac3.mkv", ["ac3", "-b:a", "96k"]), ("eac3.mp4", ["eac3", "-b:a", "96k"])]:
     ffmpeg("-f", "s16le", "-ar", "48000", "-ac", "1", "-i", clicks, "-t", "0.6", "-ar", "8000" if codec[0][:3] == "pcm" else "48000", "-c:a", *codec, f"sound/{name}")
 
 with open(f"{here}/films.txt", "w", newline="\n") as out:

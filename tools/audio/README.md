@@ -28,6 +28,7 @@ audio.close(song)
 | `flac.omg` | FLAC, 4 to 32 bits, up to eight channels |
 | `ogg.omg`, with `vorbis.omg`, `opus.omg` (`silk.omg`, `celt.omg`, `odds.omg`) | Ogg Vorbis and Opus, also several songs one after the other in a file |
 | `m4a.omg`, with `alac.omg` | MP4 files with AAC-LC or Apple Lossless, and bare AAC (`.aac`). The AAC decoder and the MP4 reader are those of the film player (`tools/video`) |
+| `dolby.omg`, with `ac3.omg` | AC-3 and E-AC-3 (Dolby Digital, Dolby Digital Plus), as files and in films, any number of channels mixed to two as the file says it |
 | `wav.omg` | WAV and AIFF: whole and floating point numbers, A-law and mu-law |
 | `tags.omg` | title, artists, album, genre, year, number, cover, loudness: ID3, APE, the comments of FLAC, Vorbis and Opus, MP4, RIFF and AIFF |
 | `packets.omg` | the sound track of a film, packet by packet (`tools/video/film.omg` hands them out) |
@@ -49,11 +50,14 @@ and `seek(moment)`.
   sums of them.
 - One minute of stereo takes 0.4 s (FLAC), 0.6 s (Apple Lossless), 0.7 s
   (Vorbis), 0.9 s (MP3, AAC) and 1.7 s (Opus) on one core of a Xeon with
-  2.1 GHz.
+  2.1 GHz. One minute of AC-3 with six channels takes 0.8 s, of E-AC-3 with two 0.6 s.
 - One song with AAC at a time; of the others as many as wanted.
 
 ## What is not there
 
+- The channels that E-AC-3 adds for seven loudspeakers and more: the six that every
+  such file has are played, which hold all of the sound. Nor what E-AC-3 can say to take away the noise in front
+  of sudden sounds.
 - HE-AAC sounds muffled: its upper half of the pitches is not made
   (`aac.omg` says so in `info().sbr`).
 - MP2, WMA, APE, Musepack, WavPack, DSD, FLAC in Ogg, ADPCM in WAV files, and

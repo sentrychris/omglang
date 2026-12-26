@@ -13,7 +13,8 @@ bin/omg --build tools/apps/films/films.omg omg-films
 - **Pictures** in H.264, which is what cameras, phones and most files have, in
   the colours the film names, turned as the phone was held, in any size of the
   window.
-- **Sound** in AAC, MP3, Opus, Vorbis, FLAC, Apple Lossless or not packed at all.
+- **Sound** in AAC, AC-3 and E-AC-3 (Dolby Digital), MP3, Opus, Vorbis, FLAC, Apple
+  Lossless or not packed at all. More than two channels are mixed to two.
   The button with three lines has the other sound tracks of a film.
 - **Subtitles** in the film, and those in files beside it that begin with its
   name: for `Holiday.mkv` the files `Holiday.srt`, `Holiday.en.srt`,
@@ -100,7 +101,7 @@ that costs nothing.
 
 - H.265, VP8, VP9 and AV1: many files from web sites have them. The player says
   so and plays the sound.
-- AC-3 and DTS, which films from discs have for sound; the upper half of HE-AAC.
+- DTS, which some films from discs have for sound; the upper half of HE-AAC.
 - Subtitles that are pictures (those of DVD and Blu-ray); the movements and shapes
   that SubStation can draw.
 - Chapters, playlists, films from the network, discs.
