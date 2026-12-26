@@ -567,6 +567,43 @@ static void omg_trace_line(uint32_t file, unsigned line, const char *name) {
     omg_err_text(name);
     omg_err_text("\n");
 }
+/* Where the error that was caught last came from: the lines from the proc with
+ * the `try` to the one that raised it, from the outside in. One that is raised
+ * again is shown with them, and not as if it began there. It is known by the
+ * address of its text; nothing holds that for this. */
+#define OMG_TRAIL_MAX 32
+static struct {
+    const OmgStr *of;
+    int n;
+    OmgFrame at[OMG_TRAIL_MAX];     /* the place, and the proc that it is in */
+} omg_trail;
+static int omg_again = 0;           /* is this error one that is raised again? */
+
+static const char *omg_frame_name(int frames) {
+    return frames > 0 ? omg_frame_stack[frames - 1].name : "<top-level>";
+}
+
+/* The error `full` goes from here to a `try` with `depth` frames. */
+static void omg_trail_note(const OmgStr *full, int depth) {
+    OmgFrame old[OMG_TRAIL_MAX];
+    int kept = omg_again ? omg_trail.n : 0, n = 0, i;
+    memcpy(old, omg_trail.at, (size_t)kept * sizeof(OmgFrame));
+    int first = omg_frame_top - (OMG_TRAIL_MAX - 1 - kept);
+    for (i = first > depth ? first : depth; i < omg_frame_top; i++) {
+        omg_trail.at[n] = omg_frame_stack[i];
+        omg_trail.at[n++].name = omg_frame_name(i);
+    }
+    if (omg_again) {
+        for (i = 0; i < kept && n < OMG_TRAIL_MAX; i++) omg_trail.at[n++] = old[i];
+    } else {
+        omg_trail.at[n].call_file_idx = omg_current_file_idx;
+        omg_trail.at[n].call_line = omg_current_line;
+        omg_trail.at[n++].name = omg_frame_name(omg_frame_top);
+    }
+    omg_trail.n = n;
+    omg_trail.of = full;
+}
+
 static void omg_emit_traceback(const char *fullmsg) {
     omg_err_text("Traceback (most recent call last):\n");
     /* Top-level entry: where main called the outermost frame from. */
@@ -582,10 +619,14 @@ static void omg_emit_traceback(const char *fullmsg) {
     }
     /* Error site: pc -> omg_current_*, function is whichever frame
      * we're currently inside (or top-level for zero-frame errors). */
-    const char *cur_fn = (omg_frame_top > 0)
-        ? omg_frame_stack[omg_frame_top - 1].name
-        : "<top-level>";
-    omg_trace_line(omg_current_file_idx, omg_current_line, cur_fn);
+    if (omg_again) {
+        for (int i = 0; i < omg_trail.n; i++) {
+            const OmgFrame *f = &omg_trail.at[i];
+            omg_trace_line(f->call_file_idx, f->call_line, f->name);
+        }
+    } else {
+        omg_trace_line(omg_current_file_idx, omg_current_line, omg_frame_name(omg_frame_top));
+    }
     omg_err_line(fullmsg, strlen(fullmsg));
 }
 
@@ -660,6 +701,8 @@ OMG_NORETURN static void omg_throw(OmgStr *full) {
     if (omg_block_top > 0) {
         omg_pending_error = omg_str_from_obj(full);
         OmgBlock *b = omg_block_stack[--omg_block_top];
+        omg_trail_note(full, b->saved_frame_top);
+        omg_again = 0;
         /* Restore the frame stack to its depth at SETUP_EXCEPT so a
          * later uncaught panic doesn't include frames pushed inside
          * the now-unwound try body. */
@@ -789,9 +832,12 @@ OMG_NORETURN static void omg_raise(int kind, Value msg) {
     char buf[64];
     size_t mlen = 0;
     const char *m = omg_value_to_bytes(msg, buf, sizeof(buf), &mlen);
-    /* 6: an error that comes again after `finally`, with its kind in front. */
-    OmgStr *full = kind == 6 ? omg_str_n(m, mlen).v.s : omg_format_error_n(omg_kind_prefix(kind), m, mlen);
+    /* 6: one that comes again, after `finally` or by `raise()`; 7: one with a kind of
+     * the program's own. The kind is in front of the text already. */
+    omg_again = kind == 6 && msg.tag == OMG_STR && msg.v.s == omg_trail.of;
+    OmgStr *full = omg_again ? msg.v.s : kind >= 6 ? omg_str_n(m, mlen).v.s : omg_format_error_n(omg_kind_prefix(kind), m, mlen);
     omg_bytes_done(msg, m);
+    if (omg_again) omg_throw(full);
     omg_dec(msg);
     omg_throw(full);
 }

@@ -306,7 +306,7 @@ export function documentSymbols(file: FileAnalysis): DocumentSymbol[] {
                         break;
                     case 'try':
                         visit(s.body.stmts);
-                        if (s.handler) visit(s.handler.stmts);
+                        for (const h of s.handlers) visit(h.body.stmts);
                         if (s.finallyBody) visit(s.finallyBody.stmts);
                         break;
                     default:
@@ -409,7 +409,7 @@ export function foldingRanges(file: FileAnalysis): FoldingRange[] {
                 }
                 case 'try':
                     fold(s.body);
-                    if (s.handler) fold(s.handler);
+                    for (const h of s.handlers) fold(h.body);
                     if (s.finallyBody) fold(s.finallyBody);
                     break;
                 default: {

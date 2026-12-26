@@ -93,7 +93,8 @@ alloc EK_TYPE           := 2
 alloc EK_UNDEF_IDENT    := 3
 alloc EK_VALUE          := 4
 alloc EK_MODULE_IMPORT  := 5
-alloc EK_AGAIN          := 6      # the text has its kind in front already
+alloc EK_AGAIN          := 6      # one that was caught; its kind is in front of the text
+alloc EK_NAMED          := 7      # so is the program's own kind, in a new error
 
 # Bytecode version: same packed layout as the Rust runtime
 # (MAJOR<<16) | (MINOR<<8) | PATCH = 0.2.0. Bumped from 0.1.1 when
@@ -1802,7 +1803,20 @@ proc parse_postfix(i) {
                 }
             }
             j := expect("RPAREN", j)
-            r := [["call", r[0], args, line], j]
+            if length(args) == 0 and r[0][0] == "id" and r[0][1] == "raise" and length(parse_handlers) > 0 {
+                parse_handlers[-1][1] := true
+                append(parse_written, [raise_again(parse_handlers[-1][0], line), ["call", r[0], args, line]])
+                r := [parse_written[-1][0], j]
+            } else {
+                r := [["call", r[0], args, line], j]
+                if length(args) == 2 and r[0][1][0] == "id" and r[0][1][1] == "raise" {
+                    if args[0][0] == "str" {
+                        cc_kinds_raised[args[0][1]] := true
+                    } else {
+                        cc_kinds_unknown := true
+                    }
+                }
+            }
         } elif k == "LBRACK" {
             alloc line := tok_line(r[1])
             alloc j := r[1] + 1
@@ -1972,7 +1986,7 @@ proc parse_primary(i) {
     }
     if k == "FUNC" {
         alloc pr := parse_params(i + 1)
-        alloc body := parse_block(pr[1])
+        alloc body := parse_body(pr[1])
         if pr[2] != false {
             return [["anon_func", pr[0], body[0], line, pr[2], line], body[1]]
         }
@@ -2193,6 +2207,120 @@ proc parse_block(i) {
     return [["block", stmts, line], j + 1]
 }
 
+# The block of a proc. It runs when somebody calls it, so an `except` around it
+# has no error for a `raise()` in it.
+proc parse_body(i) {
+    alloc around := parse_handlers
+    parse_handlers := []
+    alloc r := parse_block(i)
+    parse_handlers := around
+    return r
+}
+
+# The `except` blocks that the parser is in, from the outside in: the name of the
+# variable with the error, and whether there is a `raise()` that needs it.
+alloc parse_handlers := []
+
+# The nodes that are not what is written there, and what is: a `try` has its `except`
+# blocks for some kinds before its line, [name or false, kinds, block], and `raise()` is
+# a call like others. For who prints or runs the tree of a text (tests/fuzz): after
+# show_as_written() it has those, and the compiler cannot use it any more.
+alloc parse_written := []
+
+proc show_as_written() {
+    for [node, written] in parse_written {
+        list_truncate(node, 0)
+        for part in written { append(node, part) }
+    }
+    parse_written := []
+}
+
+# For --check: the kinds of errors in the `except` of a program, [name, file, line],
+# those that it raises by name, and whether it raises others too.
+alloc cc_kinds_caught := []
+alloc cc_kinds_raised := {}
+alloc cc_kinds_unknown := false
+
+# The kinds of errors that the runtimes raise.
+alloc ERROR_KINDS := ["RuntimeError", "SyntaxError", "TypeError", "ValueError", "IndexError", "KeyError",
+    "ZeroDivisionError", "AssertionError", "UndefinedIdentError", "FrozenWriteError", "ModuleImportError"]
+
+proc raise_again(name, line) {
+    return ["call", ["id", "_omg_raise_again", line], [["id", name, line]], line]
+}
+
+# The `except` blocks behind a `try`, from the first `except` on. Returns the name
+# that the error gets, one block for all of them, and what comes next.
+#
+#     except err: KeyError | IndexError { A }
+#     except other { B }
+#
+# is what `except X { if X[0:9] == "KeyError:" or ... { err is X, A } else { other is X,
+# B } }` would be, so nothing behind the parser knows more. Without the last one
+# the `else` raises the error again. X is a variable of the parser, "__err_" and a
+# number, which the program cannot change; `raise()` reads it too. A lone
+# `except err` without one has no need of it.
+proc parse_excepts(i) {
+    alloc own := "__err_" + i
+    alloc line := tok_line(i)
+    alloc parts := []                   # [name or false, kinds, block]
+    alloc again := false
+    alloc j := i
+    loop true {
+        if length(parts) > 0 and length(parts[-1][1]) == 0 {
+            syntax_error("Nothing is left for this 'except': the one before it takes every error", j)
+        }
+        j := j + 1
+        alloc name := false
+        alloc wanted := []
+        if tok_kind(j) == "ID" {
+            name := tok_val(j)
+            if tok_kind(j + 1) != "COLON" and name in ERROR_KINDS {
+                syntax_error("'except " + name + "' takes every error and calls it '" + name + "'. For this kind alone write 'except err: " + name + "'", j)
+            }
+            j := j + 1
+            loop tok_kind(j) == (length(wanted) == 0 ? "COLON" : "PIPE") {
+                j := skip_newlines(j + 1)
+                if tok_kind(j) != "ID" {
+                    syntax_error("Expected the name of a kind of error", j)
+                }
+                append(wanted, tok_val(j))
+                append(cc_kinds_caught, [tok_val(j), parse_file(), tok_line(j)])
+                j := j + 1
+            }
+        }
+        append(parse_handlers, [own, false])
+        alloc r := parse_block(j)
+        if list_pop(parse_handlers)[1] { again := true }
+        append(parts, [name, wanted, r[0]])
+        j := r[1]
+        if tok_kind(skip_newlines(j)) != "EXCEPT" { break }
+        j := skip_newlines(j)
+    }
+    if again == false and length(parts[0][1]) == 0 {
+        return [parts[0][0], parts[0][2], j]
+    }
+    alloc rest := ["block", [["expr_stmt", raise_again(own, line), line]], line]
+    alloc k := length(parts) - 1
+    loop k >= 0 {
+        alloc [name, wanted, body] := parts[k]
+        alloc at := body[2]
+        if name != false {
+            body := ["block", [["caught", name, own, at], body], at]
+        }
+        alloc test := false
+        for kind in wanted {
+            alloc front := ["slice", ["id", own, at], ["num", 0, at], ["num", length(kind) + 1, at], at]
+            alloc one := ["bin", "eq", front, ["str", kind + ":", at], at]
+            test := test == false ? one : ["bin", "or", test, one, at]
+        }
+        rest := test == false ? body : ["if", test, body, rest, at]
+        k := k - 1
+    }
+    alloc last := length(parts[-1][1]) == 0 ? list_pop(parts) : [false, [], false]
+    return [own, rest, j, [last[0], last[2], parts]]
+}
+
 proc parse_lvalue(i) {
     alloc node := false
     if tok_kind(i) == "ID" {
@@ -2337,7 +2465,7 @@ proc parse_class(i) {
                 }
                 static_method_set[sm_name] := true
                 alloc mpr := parse_params(mj + 1)
-                alloc mbody := parse_block(mpr[1])
+                alloc mbody := parse_body(mpr[1])
                 append(static_methods, mpr[2] == false ? [sm_name, mpr[0], mbody[0], mline] : [sm_name, mpr[0], mbody[0], mline, mpr[2], mline])
                 j := skip_newlines(mbody[1])
             } else {
@@ -2375,7 +2503,7 @@ proc parse_class(i) {
             }
             inst_method_set[m_name] := true
             alloc mpr := parse_params(mj + 1)
-            alloc mbody := parse_block(mpr[1])
+            alloc mbody := parse_body(mpr[1])
             append(inst_methods, mpr[2] == false ? [m_name, mpr[0], mbody[0], mline] : [m_name, mpr[0], mbody[0], mline, mpr[2], mline])
             j := skip_newlines(mbody[1])
         } else {
@@ -2504,7 +2632,7 @@ proc parse_stmt(i) {
         }
         alloc name := tok_val(j)
         alloc pr := parse_params(j + 1)
-        alloc body := parse_block(pr[1])
+        alloc body := parse_body(pr[1])
         if pr[2] != false {
             return [["func", name, pr[0], body[0], line, pr[2], line], body[1]]
         }
@@ -2573,15 +2701,13 @@ proc parse_stmt(i) {
         alloc exc_name := false
         alloc eb := false
         alloc fb := false
+        alloc written := false
         if tok_kind(j) == "EXCEPT" {
-            j := j + 1
-            if tok_kind(j) == "ID" {
-                exc_name := tok_val(j)
-                j := j + 1
-            }
-            alloc ebr := parse_block(j)
-            eb := ebr[0]
-            j := ebr[1]
+            alloc ebr := parse_excepts(j)
+            exc_name := ebr[0]
+            eb := ebr[1]
+            j := ebr[2]
+            if length(ebr) > 3 { written := ebr[3] }
             alloc j_after := skip_newlines(j)
             if tok_kind(j_after) == "FINALLY" {
                 alloc fbr := parse_block(j_after + 1)
@@ -2595,7 +2721,12 @@ proc parse_stmt(i) {
         } else {
             syntax_error("Expected 'except' or 'finally' after 'try' block", j)
         }
-        return [["try", tb[0], exc_name, eb, fb, line], j]
+        alloc node := ["try", tb[0], exc_name, eb, fb, line]
+        if written != false {
+            alloc [name, block, some] := written
+            append(parse_written, [node, length(some) > 0 ? ["try", tb[0], name, block, fb, some, line] : ["try", tb[0], name, block, fb, line]])
+        }
+        return [node, j]
     }
     if k == "SELF" {
         alloc s_next := tok_kind(i + 1)
@@ -2684,6 +2815,7 @@ proc parse_stmt(i) {
 
 proc parse_program(file, tokens) {
     set_parse_state(file, tokens)
+    parse_handlers := []
     alloc i := skip_newlines(0)
     alloc stmts := []
     loop tok_kind(i) != "EOF" {
@@ -3005,6 +3137,7 @@ proc cc_raise_kind(name) {
     if name == "panic" or name == "raise" {
         return EK_GENERIC
     }
+    if name == "_omg_raise_again"                   { return EK_AGAIN         }
     if name == "_omg_vm_syntax_error_handle"        { return EK_SYNTAX        }
     if name == "_omg_vm_type_error_handle"          { return EK_TYPE          }
     if name == "_omg_vm_undef_ident_error_handle"   { return EK_UNDEF_IDENT   }
@@ -3013,10 +3146,27 @@ proc cc_raise_kind(name) {
     return -1
 }
 
-# `raise(msg)`, `panic(msg)` and the VM's own ways to raise. Without a
-# message the text is empty; with more than one argument it is a
-# TypeError, as for any other builtin.
+# `raise(msg)`, `raise(kind, msg)`, `panic(msg)` and the VM's own ways to raise.
+# Without a message the text is empty; with more arguments it is a TypeError, as
+# for any other builtin.
 proc compile_raise(name, kind, args) {
+    if name == "raise" and length(args) == 2 {
+        if args[0][0] == "str" {
+            if cc_is_kind_name(args[0][1]) == false {
+                panic("SyntaxError: The kind of an error is a name such as 'ValueError' on line " + cc_current_line + " in " + cc_current_file)
+            }
+            cc_emit(["PUSH_STR", args[0][1] + ": "])
+        } else {
+            compile_expr(args[0])
+            cc_emit(["EXPECT", ["the kind of an error must be String", 16]])
+            cc_emit(["PUSH_STR", ": "])
+            cc_emit_simple("ADD")
+        }
+        compile_expr(args[1])
+        cc_emit_simple("ADD")
+        cc_emit(["RAISE", EK_NAMED])
+        return false
+    }
     if length(args) > 1 {
         return compile_builtin_call(name, args)
     }
@@ -3029,6 +3179,20 @@ proc compile_raise(name, kind, args) {
     # logically unbalanced; the unwinding does not care.
     cc_emit(["RAISE", kind])
     return false
+}
+
+# Letters, digits and _, and no digit in front: what can stand behind `except err:`.
+proc cc_is_kind_name(text) {
+    alloc i := 0
+    loop i < length(text) {
+        alloc c := ascii(text[i])
+        alloc letter := (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95
+        if letter == false and (i == 0 or c < 48 or c > 57) {
+            return false
+        }
+        i := i + 1
+    }
+    return i > 0
 }
 
 proc cc_is_reserved(name) {
@@ -3212,6 +3376,10 @@ proc cc_collect_declared(node, acc) {
         cc_collect_declared(node[3], acc)
         return acc
     }
+    if kind == "caught" {
+        acc[node[1]] := true
+        return acc
+    }
     if kind == "try" {
         cc_collect_declared(node[1], acc)
         if node[2] != false {
@@ -3339,6 +3507,8 @@ proc cc_first_touch(node, name) {
             return 1
         }
         return cc_first_touch(node[3], name)
+    } elif kind == "caught" {
+        return node[1] == name ? 1 : 0
     } elif kind == "try" {
         t := cc_first_touch(node[1], name)
         if t == 0 and node[2] == name {
@@ -3413,6 +3583,9 @@ proc cc_always_set(node, name) {
     }
     if kind == "for" {
         return cc_mentions(node[2], name) == false and (cc_for_binds(node, name) or cc_always_set(node[3], name))
+    }
+    if kind == "caught" {
+        return node[1] == name
     }
     if kind == "try" {
         return cc_always_set(node[1], name) and (node[2] == name or cc_always_set(node[3], name)) and cc_always_set(node[4], name)
@@ -6327,6 +6500,10 @@ proc cc_count_top_decls(node, counts) {
         cc_count_top_decls(node[3], counts)
         return false
     }
+    if kind == "caught" {
+        cc_bump_count(counts, node[1])
+        return false
+    }
     if kind == "try" {
         cc_count_top_decls(node[1], counts)
         if node[2] != false {
@@ -8637,6 +8814,13 @@ proc compile_stmt(stmt) {
         cc_for_depth := cc_for_depth - 1
         return false
     }
+    if kind == "caught" {
+        cc_emit(["LOAD", cc_resolve_load(stmt[2])])
+        cc_emit_expect_for(stmt[1], ["str", "", 0])
+        cc_declare_local(stmt[1])
+        cc_emit(["STORE_LOCAL", cc_resolve_store(stmt[1])])
+        return false
+    }
     if kind == "try" {
         alloc try_body := stmt[1]
         alloc exc_name := stmt[2]
@@ -8792,7 +8976,7 @@ proc compile_stmt(stmt) {
             alloc rk := cc_raise_kind(cname)
             if rk != -1 {
                 compile_raise(cname, rk, expr[2])
-                if length(expr[2]) > 1 {
+                if length(expr[2]) > (cname == "raise" ? 2 : 1) {
                     cc_emit_simple("RET")
                 }
                 return false
@@ -9843,6 +10027,7 @@ proc cc_decode_floats(code) {
 # state lives in the VM's globals/funcs, not here).
 proc compile_reset() {
     keep_places(false)
+    parse_written := []
     cc_code := []
     cc_lines := []
     cc_src_files := []
@@ -10328,6 +10513,10 @@ proc chk_stmt(stmt) {
         chk_block(stmt[3])
         return false
     }
+    if kind == "caught" {
+        chk_declare(stmt[1])
+        return false
+    }
     if kind == "try" {
         chk_block(stmt[1])
         if stmt[2] != false {
@@ -10472,12 +10661,25 @@ proc checked_units() {
     return chk_units
 }
 
+# The kinds of errors that the program checked last catches and nothing in it raises,
+# [name, file, line]. None if it raises some whose names only turn up while it runs.
+proc never_raised() {
+    return [c for c in cc_kinds_caught if not (cc_kinds_unknown or c[0] in ERROR_KINDS or has_key(cc_kinds_raised, c[0]))]
+}
+
+proc known_kinds() {
+    return ERROR_KINDS + dict_keys(cc_kinds_raised)
+}
+
 proc check_file(in_path) {
     alloc src := read_file(in_path)
     if src == false {
         panic("ModuleImportError: cannot read '" + in_path + "'")
     }
     alloc abs_path := cc_absolute_normalised(in_path)
+    cc_kinds_caught := []
+    cc_kinds_raised := {}
+    cc_kinds_unknown := false
     alloc tokens := tokenize(src, abs_path)
     alloc ast := parse_program(abs_path, tokens)
     compile_reset()

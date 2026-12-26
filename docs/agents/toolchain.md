@@ -108,7 +108,7 @@ State lives in `cc_*` globals; `compile_reset` clears them.
   `compile_function_body`, `compile_import`. Instructions are
   `[OPNAME, payload]`. Name resolution: `cc_resolve_load`,
   `cc_resolve_store`; builtins: `cc_builtins`, `cc_is_builtin`;
-  `panic`/`raise` → `cc_raise_kind`; reserved globals `args`,
+  `panic`/`raise` → `cc_raise_kind`, `compile_raise`; reserved globals `args`,
   `module_file`, `current_dir` → `cc_is_reserved`.
   - **Constant folding & dead-branch elimination**: `cc_const_val` /
     `cc_emit_const` evaluate pure compile-time literal expressions
@@ -132,7 +132,9 @@ State lives in `cc_*` globals; `compile_reset` clears them.
     destructuring, bare `return`, `match`/`case`), Wave 6 syntax (`??`,
     `|>`, `**`, dict comprehensions, list/dict spread `*`/`**`, 3-arg
     slice steps via `cc_emit_slice_step_helper`, `try`/`except`/`finally`
-    with a re-raise of the same error (`cc_emit_reraise`),
+    with a re-raise of the same error (`cc_emit_reraise`), `except` for
+    some kinds (`parse_excepts` makes one block of all with an `if` that
+    compares the front of the text),
     destructuring `for`), and first-class OOP (`class`, `extends`,
     `super`, implicit `self`, `static`, `is`/`is not` via
     `cc_compile_class`, `cc_emit_class_helpers`, `cc_emit_is_helper`)
@@ -225,7 +227,9 @@ Strings are `u32 len + UTF-8` inline; there is no constant pool.
 
 47 to 51 are unused. RAISE kinds: 0 generic (RuntimeError), 1 syntax,
 2 type, 3 undefined identifier, 4 value, 5 module import, 6 an error that
-comes again after `finally` (the text has its kind in front).
+comes again after `finally` or with `raise()` (the text has its kind in
+front, and the place where it began is kept), 7 one with a kind that the
+program chose (`raise(kind, text)`: the text has it in front too).
 
 Layout and conventions (see them with `bin/omg --disasm f.omg`):
 
