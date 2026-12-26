@@ -59,19 +59,10 @@ match across all four back ends (`tests/conformance/parity_wave1.omg`).
   CI checks `bin/` by source-hash stamp for that reason.
 - A raw-mode runtime proc may not have 500 or more locals.
 - A text with the name of a proc can be called like the proc, which is how
-  imports work inside and nothing to use in a program. Machine code and C
-  expect the inner name of a module's proc (`__mod_1__f`) only where the
-  program has that text as a whole; one that puts it together from pieces
-  and calls it may get a wrong result.
-
-## Processes
-
-- `process_start` with `foreground` or `group` can wait for ever, in
-  machine code, in C and on the VM. The new process has the terminal a
-  moment before it is the program. When Ctrl-Z (or any TSTP or STOP) comes
-  in between, it is halted there, and never says that it has begun. At the
-  shell that looks like a terminal which is dead. Rare: seen once in
-  hundreds of runs on a machine that was kept busy. L40 in the backlog.
+  imports work inside and nothing to use in a program. What is built expects
+  the inner name of a module's proc (`__mod_1__f`) only where the program has
+  that text as a whole. One that puts it together from pieces and calls it
+  may get a wrong result, or an error because the proc was left out.
 
 ## Windows
 

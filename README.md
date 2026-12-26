@@ -1310,6 +1310,7 @@ omglang/
 │   │   ├── backend.omg      what the back ends share (scope analysis)
 │   │   ├── native-x64.omg   x86-64 back end: machine code, ELF and PE files (`omg --build`)
 │   │   ├── dwarf.omg        debug information for those (`omg --build --debug`)
+│   │   ├── needed.omg       leaves out the procs that nothing can reach
 │   │   ├── kinds.omg        works out what each variable and list can hold
 │   │   ├── sources.omg      guesses which lists hold bytes
 │   │   ├── homes.omg        gives the variables of raw mode their registers

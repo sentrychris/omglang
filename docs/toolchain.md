@@ -101,6 +101,7 @@ Everything is in `src/`:
 | `backends/raw-c.omg` | [Raw mode](12-raw-mode.md#through-c-for-other-processors) as C, for processors without a machine-code back end. What constants and layouts mean it asks `native-x64.omg`. | `omg.omg` (`--raw` with `--target c` or `--emit-c`) |
 | `backends/native-js.omg` | The JS back end: bytecode to one JavaScript file. | `omg.omg` (`--emit-js`), the explorer |
 | `backends/backend.omg`   | What the back ends have in common: working out, for every name in every proc, whether it is a parameter, a local, captured from an enclosing proc, or a global. | all three back ends |
+| `backends/needed.omg`    | Leaves out the procs that nothing in a program can reach, and puts what a name of an import stands for in place of the name. | `omg.omg` (`--build`, `--emit-c`, `--emit-js`, and before it runs a program as machine code) |
 | `backends/homes.omg`     | Which variables of a raw-mode proc live in registers. | `native-x64.omg` |
 | `backends/inline.omg`    | Puts small raw-mode procs in place of their calls. | `native-x64.omg` |
 | `backends/rows.omg`      | Finds rows of tests of one variable that can be one jump. | `kinds.omg`, `inline.omg` |
