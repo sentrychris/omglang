@@ -1,0 +1,262 @@
+;;;omg
+
+# tools/wifi/lib/frames.omg
+#
+# What goes through the air: the frames of IEEE 802.11, without the checksum at their end,
+# which the chips look after. Numbers are little endian. A frame begins with
+#
+#   2  kind: bits 2 and 3 say management (0), control (1) or data (2), bits 4 to 7 which one,
+#      and the second byte is flags
+#   2  for how long the air is taken, which the chip fills in
+#   6  to whom, 6 from whom, 6 the network (its access point's address)
+#   2  the frame's number, in units of 16; below it the number of the piece
+#
+# A management frame goes on with fixed fields and then elements: a number, a length, bytes.
+#
+# Nothing that arrives is believed: everybody within a hundred metres can send anything. What
+# is too short or says that it is longer than it is counts as not there.
+
+import "std/bytes" as bytes
+
+# The first byte of a frame.
+alloc ASSOC := 0x00
+alloc ASSOC_ANSWER := 0x10
+alloc REASSOC := 0x20
+alloc REASSOC_ANSWER := 0x30
+alloc PROBE := 0x40
+alloc PROBE_ANSWER := 0x50
+alloc BEACON := 0x80
+alloc LEAVE := 0xA0                     # "disassociation",
+alloc AUTH := 0xB0
+alloc GONE := 0xC0                      # "deauthentication"
+alloc ACTION := 0xD0
+alloc BLOCK_ASK := 0x84
+alloc DATA := 0x08
+alloc NULL := 0x48
+alloc QOS := 0x88
+alloc QOS_NULL := 0xC8
+
+# And its flags.
+alloc TO_AP := 0x01
+alloc FROM_AP := 0x02
+alloc MORE := 0x04                      # another piece follows
+alloc AGAIN := 0x08
+alloc SLEEPS := 0x10                    # the sender will not listen after this
+alloc PROTECTED := 0x40
+
+# Elements.
+alloc E_SSID := 0
+alloc E_RATES := 1
+alloc E_CHANNEL := 3
+alloc E_COUNTRY := 7
+alloc E_HT := 45
+alloc E_RSN := 48
+alloc E_MORE_RATES := 50
+alloc E_HT_NOW := 61
+alloc E_MMIE := 76                      # proves a frame for everybody
+alloc E_CAPS := 127
+alloc E_VENDOR := 221
+alloc E_RSNX := 244
+
+alloc EVERYBODY := to_bytes([255, 255, 255, 255, 255, 255])
+
+# --- the header ---------------------------------------------------------------------
+
+# How long the header is, 0 when the frame is no management or data frame or is too short.
+proc header(f) {
+    if length(f) < 24 { return 0 }
+    alloc kind := f[0] & 0x0C
+    alloc n := 24
+    if kind == 8 {
+        if f[1] & 3 == 3 { n += 6 }
+        if f[0] & 0x80 != 0 {
+            n += 2
+            if f[1] & 0x80 != 0 { n += 4 }
+        }
+    } elif kind == 0 {
+        if f[1] & 0x80 != 0 { n += 4 }
+    } else { return 0 }
+    return n > length(f) or f[0] & 3 != 0 ? 0 : n
+}
+
+proc number(f) { return (f[22] | (f[23] << 8)) >> 4 }
+proc piece(f) { return f[22] & 15 }
+# Which of the eight kinds of traffic it is, for frames of the kind QOS.
+proc traffic(f) { return f[0] & 0x8C == 0x88 ? f[24] & 15 : 0 }
+
+proc build(kind, flags, to, from, network, body) {
+    return to_bytes([kind, flags, 0, 0]) + to + from + network + to_bytes([0, 0]) + body
+}
+
+# --- elements -----------------------------------------------------------------------
+
+proc element(which, b) { return to_bytes([which, length(b)]) + b }
+
+# All of them from `at` on, as [number, bytes]. The first one that is cut off ends it.
+proc elements(b, at) {
+    alloc out := []
+    loop at + 2 <= length(b) {
+        alloc n := b[at + 1]
+        if at + 2 + n > length(b) { break }
+        append(out, [b[at], b[at + 2:at + 2 + n]])
+        at += 2 + n
+    }
+    return out
+}
+
+# The first with that number, or none.
+proc find(all, which) {
+    for e in all { if e[0] == which { return e[1] } }
+    return none
+}
+
+# The first of a maker's own that begins with those four bytes: its number and the kind.
+proc find_vendor(all, four) {
+    for e in all { if e[0] == E_VENDOR and length(e[1]) >= 4 and e[1][:4] == four { return e[1][4:] } }
+    return none
+}
+
+alloc WMM := to_bytes([0x00, 0x50, 0xF2, 2])
+
+# --- networks -----------------------------------------------------------------------
+
+# What an access point says about itself, in a beacon or when it is asked:
+#   {address, name (bytes), hidden, channel, every, private, rates, wmm, country, rsn (security.omg reads it),
+#    rsnx, ht, ht_now, strength}, or none when it is no such frame.
+proc network(f, channel, strength) {
+    if length(f) < 36 or (f[0] != BEACON and f[0] != PROBE_ANSWER) { return none }
+    alloc all := elements(f, 36)
+    alloc name := find(all, E_SSID)
+    if name == none or length(name) > 32 { return none }
+    alloc hidden := true
+    for c in name { if c != 0 { hidden := false } }
+    alloc at := find(all, E_CHANNEL)
+    alloc now := find(all, E_HT_NOW)
+    if at != none and length(at) == 1 { channel := at[0] } elif now != none and length(now) > 0 { channel := now[0] }
+    alloc country := find(all, E_COUNTRY)
+    return {
+        address: f[16:22], name: hidden ? to_bytes([]) : name, hidden: hidden, channel: channel,
+        every: bytes.read_u16_le(f, 32), private: f[34] & 0x10 != 0,
+        rates: rates_of(all), wmm: find_vendor(all, WMM) != none,
+        country: country != none and length(country) >= 3 ? country : none,
+        rsn: find(all, E_RSN), rsnx: find(all, E_RSNX),
+        ht: find(all, E_HT), ht_now: now, strength: strength,
+    }
+}
+
+# In units of 500 kbit/s; the highest bit says that everybody in the network must know it.
+proc rates_of(all) {
+    alloc out := to_bytes([])
+    for which in [E_RATES, E_MORE_RATES] {
+        alloc r := find(all, which)
+        if r != none { out := out + r }
+    }
+    return out
+}
+
+# The rates that a radio for 2.4 GHz has, ours: four of 802.11b and eight of 802.11g.
+alloc RATES := to_bytes([2, 4, 11, 22, 12, 18, 24, 36, 48, 72, 96, 108])
+
+# Those of ours that they know as well, with their highest bits, and whether we know all that
+# they insist on. Two of their numbers are no rates but conditions (802.11, 9.4.2.3): 0xFF
+# that we speak 802.11n, 0xFB that we join only with SAE and hash to element.
+proc rates_shared(theirs) {
+    alloc out := to_bytes([])
+    alloc fine := true
+    for r in theirs {
+        if (r & 0x7F) in RATES { append(out, r) } elif r & 0x80 != 0 and r != 0xFF and r != 0xFB { fine := false }
+    }
+    return [out, fine]
+}
+
+# --- frames that we send ------------------------------------------------------------
+
+proc with_rates(rates) {
+    if length(rates) <= 8 { return element(E_RATES, rates) }
+    return element(E_RATES, rates[:8]) + element(E_MORE_RATES, rates[8:])
+}
+
+# "Who is there?" With a name only the networks of that name answer, also hidden ones.
+proc probe(me, name) {
+    return build(PROBE, 0, EVERYBODY, me, EVERYBODY, element(E_SSID, name) + with_rates(RATES))
+}
+
+# The first step into a network. `how` is 0 for none and WPA2, 3 for SAE.
+proc auth(me, ap, how, step, status, body) {
+    return build(AUTH, 0, ap, me, ap, bytes.u16_le(how) + bytes.u16_le(step) + bytes.u16_le(status) + body)
+}
+
+# The second. `more` are the elements about its security and what the radio can do.
+proc assoc(me, ap, private, name, rates, more) {
+    alloc able := 0x0401 | (private ? 0x10 : 0)             # an access point's, with short slots
+    return build(ASSOC, 0, ap, me, ap, bytes.u16_le(able) + bytes.u16_le(10) + element(E_SSID, name) + with_rates(rates) + more)
+}
+
+# We leave, and say why. 3 is that we go.
+proc gone(me, ap, why) { return build(GONE, 0, ap, me, ap, bytes.u16_le(why)) }
+
+proc action(me, ap, body) { return build(ACTION, 0, ap, me, ap, body) }
+
+# Nothing, only for the flag that says whether we listen.
+proc null(me, ap, sleeps) { return build(NULL, TO_AP | (sleeps ? SLEEPS : 0), ap, me, ap, to_bytes([])) }
+
+# --- data ---------------------------------------------------------------------------
+
+# Ethernet has two addresses and the kind, 802.11 has this in front of the kind.
+alloc SNAP := to_bytes([0xAA, 0xAA, 3, 0, 0, 0])
+alloc SNAP_BRIDGE := to_bytes([0xAA, 0xAA, 3, 0, 0, 0xF8])
+
+# An Ethernet frame on its way to the access point. `sort` is the kind of traffic, or -1 when
+# the network does not know them.
+proc from_ethernet(e, me, ap, sort) {
+    alloc head := to_bytes([sort < 0 ? DATA : QOS, TO_AP, 0, 0]) + ap + me + e[0:6] + to_bytes([0, 0])
+    if sort >= 0 { head := head + to_bytes([sort, 0]) }
+    return head + SNAP + e[12:]
+}
+
+# The Ethernet frames in a data frame from the access point, which is not protected any more.
+# Some put several into one.
+proc to_ethernet(f, head) {
+    if f[1] & 3 != 2 { return [] }
+    if f[0] & 0x80 != 0 and f[24] & 0x80 != 0 { return taken_apart(f, head) }
+    alloc e := ethernet(f[4:10], f[16:22], f[head:])
+    return e == none ? [] : [e]
+}
+
+proc ethernet(to, from, b) {
+    if length(b) < 8 { return none }
+    if b[:6] == SNAP or b[:6] == SNAP_BRIDGE { return to + from + b[6:] }
+    return to + from + bytes.u16_be(length(b)) + b
+}
+
+# Each has its own header: to whom, from whom, how long, and a gap to the next multiple of 4.
+# Whoever sits between us and the access point can turn an ordinary frame into one that looks
+# like this (CVE-2020-24588), and then the first of them is for an address that begins like the
+# one for SNAP.
+proc taken_apart(f, head) {
+    alloc out := []
+    alloc at := head
+    if length(f) >= head + 6 and f[head:head + 6] == SNAP { return [] }
+    loop at + 14 <= length(f) {
+        alloc n := bytes.read_u16_be(f, at + 12)
+        if at + 14 + n > length(f) { return out }
+        alloc e := ethernet(f[at:at + 6], f[at + 6:at + 12], f[at + 14:at + 14 + n])
+        if e != none { append(out, e) }
+        at += (14 + n + 3) // 4 * 4
+    }
+    return out
+}
+
+# --- names --------------------------------------------------------------------------
+
+proc mac(b) {
+    alloc h := bytes.to_hex(b)
+    alloc out := h[:2]
+    for i in 1..6 { out := out + ":" + h[2 * i:2 * i + 2] }
+    return out
+}
+
+proc megahertz(channel) {
+    if channel == 14 { return 2484 }
+    return channel < 14 ? 2407 + 5 * channel : 5000 + 5 * channel
+}
