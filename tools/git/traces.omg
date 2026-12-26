@@ -1,0 +1,206 @@
+;;;omg
+
+# tools/git/traces.omg: the history of some lines (log -L)
+#
+# Going back from the newest commit, each says which of the lines it changed
+# and where the others stood in the commit before. Lines that a change took the
+# place of are followed in the old text; so lines can become more or fewer on
+# the way. The walk (walk.omg) calls `judge` when it has found all commits.
+
+import "../unix/lib/cmd.omg" as cmd
+import "changes.omg" as changes
+import "colours.omg" as colours
+import "commits.omg" as commits
+import "modes.omg" as modes
+import "names.omg" as names
+import "patch.omg" as patch
+import "paths.omg" as paths
+import "ranges.omg" as ranges
+import "say.omg" as say
+import "store.omg" as store
+import "trees.omg" as trees
+import "walk.omg" as walk
+
+# For how lines are compared: as they are.
+alloc PLAIN := {**patch.usual(), by_indent: false}
+
+class Traces {
+    # `words` are what stands behind each -L, `d` what is known of renames.
+    proc init(words, d) {
+        self.words := words
+        self.d := d
+        self.wanted := {}              # commit -> {path: its ranges, each [from, end)}
+        self.parts := {}               # commit -> what it did to them, for put()
+        self.texts := {}
+    }
+
+    # The lines of a file by its id.
+    proc lines(id) {
+        if id == none { return [] }
+        if not has_key(self.texts, id) { self.texts[id] := patch.split(store.read(id, "blob")) }
+        return self.texts[id]
+    }
+
+    # What the words mean in the commit in which the search begins.
+    proc begin(c) {
+        alloc by_path := {}
+        for w in self.words {
+            alloc [range, name] := ranges.apart(w)
+            alloc path := paths.below(name, name)
+            if has_key(by_path, path) { append(by_path[path], range) } else { by_path[path] := [range] }
+        }
+        alloc out := {}
+        for path, list in by_path {
+            alloc at := trees.find(c.tree, path)
+            if at == none or not modes.is_file(at[0]) { say.die(f"there is no file {path} in commit {names.short(c.id)}") }
+            out[path] := ranges.read(list, self.lines(at[1]), path)
+        }
+        self.wanted[c.id] := out
+    }
+
+    proc judge(walker, list) {
+        for i, c in list {
+            if i == 0 { self.begin(c) }
+            alloc mine := has_key(self.wanted, c.id) ? self.wanted[c.id] : {}
+            if length(mine) == 0 {
+                # nothing of them was there yet
+                walker.parents[c.id] := []
+                walker.flags[c.id] := walker.flags[c.id] | walk.SAME
+                continue
+            }
+            alloc parents := walker.parents_of(c)
+            if length(parents) == 0 {
+                self.parts[c.id] := self.against("", c, mine).parts
+                continue
+            }
+            alloc all := []
+            alloc from := none
+            for p in parents {
+                alloc r := self.against(commits.read(p).tree, c, mine)
+                append(all, r)
+                if length(r.parts) == 0 {
+                    # nothing new since there: the other sides do not matter
+                    from := p
+                    break
+                }
+            }
+            if from != none {
+                walker.parents[c.id] := [from]
+                walker.flags[c.id] := walker.flags[c.id] | walk.SAME
+                self.pass(from, all[length(all) - 1].before)
+                continue
+            }
+            for i, p in parents { self.pass(p, all[i].before) }
+            # what a merge did cannot be said against one text
+            self.parts[c.id] := length(parents) == 1 ? all[0].parts : []
+        }
+    }
+
+    proc pass(id, before) {
+        if not has_key(self.wanted, id) { self.wanted[id] := {} }
+        alloc now := self.wanted[id]
+        for path, list in before { now[path] := ranges.joined([*(has_key(now, path) ? now[path] : []), *list]) }
+    }
+
+    # What a commit did to its lines when compared with an older tree:
+    # {parts, before: where the lines were}.
+    proc against(tree, c, mine) {
+        alloc out := {parts: [], before: {}}
+        for path, list in mine {
+            alloc new := trees.find(c.tree, path)
+            alloc old := tree == "" ? none : trees.find(tree, path)
+            alloc from := path
+            if old != none and not modes.is_file(old[0]) { old := none }
+            if old == none and tree != "" and self.d.renames {
+                for x in changes.with_names(changes.between_trees(tree, c.tree, paths.everything()), self.d.least, false, self.d.limit, true, []) {
+                    if x.path == path and x.status == "R" {
+                        from := x.from
+                        old := [x.old_mode, x.old]
+                    }
+                }
+            }
+            if old != none and old[1] == new[1] {
+                out.before[from] := list
+                continue
+            }
+            alloc a := self.lines(old == none ? none : old[1])
+            alloc b := self.lines(new[1])
+            alloc hunks := patch.between(a, b, PLAIN)
+            alloc hit := [h for h in hunks if touches(h, list)]
+            if length(hit) > 0 { append(out.parts, {path: path, from: old == none ? none : from, a: a, b: b, ranges: list, hunks: hit}) }
+            if old != none {
+                alloc before := places_before(list, hunks, hit)
+                if length(before) > 0 { out.before[from] := before }
+            }
+        }
+        return out
+    }
+
+    # Writes what a commit did to the lines, for `d.o` of difference.omg.
+    proc put(c, o) {
+        for p in (has_key(self.parts, c.id) ? self.parts[c.id] : []) {
+            alloc from := patch.name(o.before + (p.from ?? p.path))
+            alloc to := patch.name(o.after + p.path)
+            patch.meta(f"diff --git {from} {to}")
+            patch.meta("--- " + (p.from == none ? "/dev/null" : from))
+            patch.meta(f"+++ {to}")
+            for r in p.ranges { put_range(p, r) }
+        }
+    }
+}
+
+# Whether a change is in one of the ranges. What only takes lines away has to
+# stand between two lines of it.
+proc touches(h, list) {
+    for r in list { if h.b + h.new > r[0] and h.b < r[1] { return true } }
+    return false
+}
+
+# Where the lines of `list` were before the changes `hunks`, of which `hit` are
+# those that touch them.
+proc places_before(list, hunks, hit) {
+    alloc out := []
+    for r in list {
+        # the pieces that nobody touched only stood further up or down
+        alloc at := r[0]
+        for h in hit {
+            if h.b >= r[1] or h.b + h.new <= at { continue }
+            if h.b > at { append(out, [at, h.b]) }
+            at := h.b + h.new
+        }
+        if at < r[1] { append(out, [at, r[1]]) }
+    }
+    for i, r in out {
+        alloc by := 0
+        for h in hunks { if h.b <= r[0] { by += h.gone - h.new } }
+        out[i] := [r[0] + by, r[1] + by]
+    }
+    return ranges.joined([*out, *[[h.a, h.a + h.gone] for h in hit if h.gone > 0]])
+}
+
+proc put_range(p, r) {
+    alloc hunks := [h for h in p.hunks if touches(h, [r])]
+    if length(hunks) == 0 { return none }
+    alloc first := hunks[0]
+    alloc last := hunks[length(hunks) - 1]
+    # the same range in the old text, with all that the changes at its ends took away
+    alloc from := first.a - (r[0] < first.b ? first.b - r[0] : 0)
+    alloc end := last.a + last.gone + (r[1] > last.b + last.new ? r[1] - last.b - last.new : 0)
+    cmd.text(colours.paint("diff.frag", f"@@ -{end == 0 ? "0,0" : f"{from + 1},{end - from}"} +{r[0] + 1},{r[1] - r[0]} @@") + "\n")
+    alloc at := r[0]
+    for h in hunks {
+        loop at < h.b {
+            patch.put_line(" ", p.b[at], "diff.context", none, false)
+            at += 1
+        }
+        for i in h.a..h.a + h.gone { patch.put_line("-", p.a[i], "diff.old", none, false) }
+        loop at < h.b + h.new and at < r[1] {
+            patch.put_line("+", p.b[at], "diff.new", none, false)
+            at += 1
+        }
+    }
+    loop at < r[1] {
+        patch.put_line(" ", p.b[at], "diff.context", none, false)
+        at += 1
+    }
+}

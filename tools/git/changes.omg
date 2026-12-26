@@ -1,0 +1,520 @@
+;;;omg
+
+# tools/git/changes.omg: which files differ
+#
+# Between two trees, a tree and the index, or either and the work folder. A
+# change is {status, path, from, old_mode, new_mode, old, new, score, work}:
+# `status` is A, D, M, T (it became another kind of thing), R (`from` has the
+# old name), C or U (being merged). `old` and `new` are the objects; with
+# `work` the new one is the file itself, and `new` is only known when somebody
+# asks. `inner` says what was done in a repository inside of this one, see
+# submodules.state.
+
+import "ids.omg" as ids
+import "index.omg" as index
+import "modes.omg" as modes
+import "paths.omg" as paths
+import "store.omg" as store
+import "submodules.omg" as submodules
+import "trees.omg" as trees
+import "work.omg" as work
+
+alloc ALL := 60000                     # two files that are the same
+
+proc change(status, path, old_mode, old, new_mode, new) {
+    return {status: status, path: path, from: path, old_mode: old_mode, new_mode: new_mode, old: old, new: new, score: 0, work: false, sizes: none, inner: none}
+}
+
+proc by_modes(path, old_mode, old, new_mode, new) {
+    alloc status := old_mode == 0 ? "A" : new_mode == 0 ? "D" : (old_mode & 0o170000) != (new_mode & 0o170000) ? "T" : "M"
+    return change(status, path, old_mode, old, new_mode, new)
+}
+
+proc between_trees(a, b, spec) {
+    alloc out := []
+    trees.compare(a, b, "", false, paths.chooser(spec), proc(path, old_mode, old, new_mode, new) {
+        append(out, by_modes(path, old_mode, old, new_mode, new))
+    })
+    return sorted(out)
+}
+
+# The same with a change for each folder in front of what is in it.
+proc with_folders(a, b, spec) {
+    alloc out := []
+    trees.compare(a, b, "", true, paths.chooser(spec), proc(path, m, i, n, j) { append(out, by_modes(path, m, i, n, j)) })
+    return out
+}
+
+# With folders in between the order of the trees is not that of the paths.
+proc sorted(list) {
+    alloc right := true
+    for i in 1..length(list) { if list[i].path < list[i - 1].path { right := false } }
+    if right { return list }
+    proc sort(list) {
+        if length(list) < 2 { return list }
+        alloc mid := length(list) // 2
+        alloc a := sort(list[:mid])
+        alloc b := sort(list[mid:])
+        alloc out := []
+        alloc i := 0
+        alloc j := 0
+        loop i < length(a) or j < length(b) {
+            if j == length(b) or (i < length(a) and a[i].path <= b[j].path) {
+                append(out, a[i])
+                i += 1
+            } else {
+                append(out, b[j])
+                j += 1
+            }
+        }
+        return out
+    }
+    return sort(list)
+}
+
+# What a commit would change: the index against a tree ("" for none).
+proc in_index(tree, spec) { return index_against(tree, spec, false) }
+
+# The same. Files that were only announced (add -N) are in the index with
+# nothing in them; `visible` says whether that counts.
+proc index_against(tree, spec, visible) {
+    alloc out := []
+    alloc list := index.list()
+    alloc at := 0
+    alloc n := length(list)
+    alloc before := files_of(tree, spec)
+    alloc i := 0
+    alloc m := length(before)
+    loop at < n or i < m {
+        alloc e := at < n ? list[at] : none
+        if e != none and (e.bits & index.COMING) != 0 and not visible {
+            at += 1
+            continue
+        }
+        if e != none and not paths.fits(spec, e.path) {
+            at += 1
+            continue
+        }
+        if e == none or (i < m and before[i][0] < e.path) {
+            append(out, change("D", before[i][0], before[i][1], before[i][2], 0, ids.NONE))
+            i += 1
+            continue
+        }
+        alloc old := i < m and before[i][0] == e.path ? before[i] : none
+        if e.stage != 0 {
+            append(out, change("U", e.path, old == none ? 0 : old[1], old == none ? ids.NONE : old[2], 0, ids.NONE))
+            alloc path := e.path
+            loop at < n and list[at].path == path { at += 1 }
+            if old != none { i += 1 }
+            continue
+        }
+        at += 1
+        if old == none {
+            append(out, change("A", e.path, 0, ids.NONE, e.mode, e.id))
+        } else {
+            i += 1
+            if old[1] != e.mode or old[2] != e.id { append(out, by_modes(e.path, old[1], old[2], e.mode, e.id)) }
+        }
+    }
+    return out
+}
+
+# All files of a tree, or of the index, as if they had not changed: what a new
+# file can be a copy of.
+proc unchanged(tree) {
+    if tree == none { return [change("M", e.path, e.mode, e.id, e.mode, e.id) for e in index.list() if e.stage == 0] }
+    return [change("M", f[0], f[1], f[2], f[1], f[2]) for f in files_of(tree, paths.everything())]
+}
+
+# [path, mode, id] of all files in a tree, in the order of their paths.
+proc files_of(tree, spec) {
+    alloc out := []
+    if tree == "" { return out }
+    alloc choose := paths.chooser(spec)
+    trees.walk(tree, "", false, choose, proc(path, mode, id) { if choose == none or choose(path) { append(out, [path, modes.usual(mode), id]) } })
+    alloc right := true
+    for i in 1..length(out) { if out[i][0] < out[i - 1][0] { right := false } }
+    if right { return out }
+    return [[c.path, c.mode, c.id] for c in sorted([{path: f[0], mode: f[1], id: f[2]} for f in out])]
+}
+
+# Notes what was done in a repository inside of this one. As long as it has the
+# commit that the index says, that is the new side.
+proc note_inner(c, inner, e) {
+    c.inner := inner
+    if inner != none and not inner.moved { c.new := e.id }
+}
+
+# What was done to files since they were put in the index.
+proc in_work(spec) { return work_against(spec, false) }
+
+proc work_against(spec, visible) {
+    alloc out := []
+    alloc last := none
+    for e in index.list() {
+        if not paths.fits(spec, e.path) { continue }
+        if e.stage != 0 {
+            if last != e.path {
+                last := e.path
+                append(out, change("U", e.path, 0, ids.NONE, 0, ids.NONE))
+            }
+            continue
+        }
+        alloc [how, mode] := work.compared(e)
+        alloc inner := none
+        if e.mode == modes.OTHER and mode == modes.OTHER {
+            inner := submodules.state(e, how == "changed")
+            if inner == none { continue }
+            how := "changed"
+        }
+        if how == "same" { continue }
+        alloc coming := (e.bits & index.COMING) != 0 and not visible
+        if how == "gone" {
+            append(out, change("D", e.path, e.mode, e.id, 0, ids.NONE))
+        } else {
+            alloc c := coming ? change("A", e.path, 0, ids.NONE, mode, ids.NONE) : by_modes(e.path, e.mode, e.id, mode, ids.NONE)
+            c.work := true
+            note_inner(c, inner, e)
+            append(out, c)
+        }
+    }
+    return out
+}
+
+# The files as they are against a tree.
+proc since(tree, spec) {
+    alloc out := []
+    alloc before := {}
+    for f in files_of(tree, spec) { before[f[0]] := f }
+    alloc last := none
+    for e in index.list() {
+        if e.path == last or not paths.fits(spec, e.path) { continue }
+        last := e.path
+        alloc old := has_key(before, e.path) ? before[e.path] : none
+        dict_delete(before, e.path)
+        alloc about := e.stage != 0 ? work.info(e.path) : none
+        alloc [how, mode] := e.stage != 0 ? [about == none ? "gone" : "changed", about == none ? 0 : work.mode_of(about, e)] : work.compared(e)
+        alloc inner := none
+        if e.stage == 0 and e.mode == modes.OTHER and mode == modes.OTHER {
+            inner := submodules.state(e, how == "changed")
+            how := inner == none ? "same" : "changed"
+        }
+        if e.stage != 0 { append(out, change("U", e.path, 0, ids.NONE, 0, ids.NONE)) }
+        if how == "gone" {
+            if old != none { append(out, change("D", e.path, old[1], old[2], 0, ids.NONE)) }
+            continue
+        }
+        if old == none {
+            alloc c := change("A", e.path, 0, ids.NONE, mode, how == "same" ? e.id : ids.NONE)
+            c.work := how != "same"
+            note_inner(c, inner, e)
+            append(out, c)
+        } elif how != "same" or old[1] != e.mode or old[2] != e.id {
+            alloc c := by_modes(e.path, old[1], old[2], mode, how == "same" ? e.id : ids.NONE)
+            c.work := how != "same"
+            note_inner(c, inner, e)
+            # it may have been changed back
+            if c.work and e.stage == 0 and mode == old[1] and mode != modes.OTHER and ids.of("blob", new_content(c)) == old[2] { continue }
+            append(out, c)
+        }
+    }
+    for path, f in before { append(out, change("D", path, f[1], f[2], 0, ids.NONE)) }
+    return sorted(out)
+}
+
+# --- what is in them --------------------------------------------------------------------
+
+proc blob(mode, id) {
+    if mode == 0 { return to_bytes([]) }
+    if mode == modes.OTHER { return string_bytes(f"Subproject commit {id}\n") }
+    return store.read(id, "blob")
+}
+
+proc old_content(c) { return blob(c.old_mode, c.old) }
+
+# Whether something is in it that no commit has.
+proc is_dirty(c) { return c.inner != none and (c.inner.modified or c.inner.untracked) }
+
+proc new_content(c) {
+    if not c.work { return blob(c.new_mode, c.new) }
+    if c.new_mode == modes.OTHER { return string_bytes(f"Subproject commit {work.other_head(c.path) ?? c.new}{is_dirty(c) ? "-dirty" : ""}\n") }
+    alloc about := work.info(c.path)
+    return about == none ? to_bytes([]) : work.content_told(c.path, about)
+}
+
+# The name of the new object, also when it is only a file yet.
+proc new_id(c) {
+    if not c.work or c.new != ids.NONE or c.new_mode == 0 { return c.new }
+    if c.new_mode == modes.OTHER { return work.other_head(c.path) ?? c.new }
+    return ids.of("blob", new_content(c))
+}
+
+# --- files with another name ---------------------------------------------------------------
+
+alloc BASE := 107927
+
+# How many bytes there are in lines (or pieces of 64 bytes) of each kind: a
+# dict. A return before the end of a line does not count in texts.
+proc pieces(b) {
+    alloc out := {}
+    alloc binary := false
+    alloc n := length(b)
+    for c in b[:8000] { if c == 0 { binary := true } }
+    alloc one := 0
+    alloc two := 0
+    alloc size := 0
+    alloc i := 0
+    loop i < n {
+        alloc c := b[i]
+        i += 1
+        if not binary and c == 13 and i < n and b[i] == 10 { continue }
+        alloc old := one
+        one := ((one << 7) ^ (two >> 25)) & 0xFFFFFFFF
+        two := ((two << 7) ^ (old >> 25)) & 0xFFFFFFFF
+        one := (one + c) & 0xFFFFFFFF
+        size += 1
+        if size < 64 and c != 10 and i < n { continue }
+        alloc key := ((one + two * 0x61) & 0xFFFFFFFF) % BASE
+        out[key] := (has_key(out, key) ? out[key] : 0) + size
+        size := 0
+        one := 0
+        two := 0
+    }
+    return out
+}
+
+class Sides {
+    # Contents and what they consist of, for as long as names are looked for.
+    proc init() {
+        self.known := {}
+        self.bytes := {}
+    }
+    proc content(key, get) {
+        if not has_key(self.bytes, key) { self.bytes[key] := get() }
+        return self.bytes[key]
+    }
+    proc parts(key, get) {
+        if not has_key(self.known, key) { self.known[key] := pieces(self.content(key, get)) }
+        return self.known[key]
+    }
+}
+
+# How much of `a` is still in `b`, out of ALL.
+proc likeness(sides, a, b, least) {
+    proc of_a() { return old_content(a) }
+    proc of_b() { return new_content(b) }
+    alloc x := sides.content("a" + a.path, of_a)
+    alloc y := sides.content("b" + b.path, of_b)
+    alloc n := length(x)
+    alloc m := length(y)
+    alloc most := n > m ? n : m
+    if n == 0 or m == 0 or most * (ALL - least) < (n > m ? n - m : m - n) * ALL { return 0 }
+    alloc p := sides.parts("a" + a.path, of_a)
+    alloc q := sides.parts("b" + b.path, of_b)
+    return in_both(p, q) * ALL // most
+}
+
+# How many bytes of what `pieces` has found are on both sides.
+proc in_both(p, q) {
+    alloc same := 0
+    for key, count in p {
+        if has_key(q, key) {
+            alloc other := q[key]
+            same += count < other ? count : other
+        }
+    }
+    return same
+}
+
+proc last_part(path) {
+    alloc at := length(path)
+    loop at > 0 and path[at - 1] != "/" { at -= 1 }
+    return path[at:]
+}
+
+# Joins what went and what came where the content says that it is the same
+# file: "R", and with `copies` also "C" for what is still there. `least` is how
+# much must be left of it, out of ALL.
+proc with_names(list, least, copies, limit, empties, others) {
+    alloc gone := [c for c in list if c.status == "D"]
+    alloc came := [c for c in list if c.status == "A"]
+    alloc sources := gone
+    if copies { sources := sorted([*gone, *[c for c in list if c.status == "M" or c.status == "T"], *others]) }
+    if length(came) == 0 or length(sources) == 0 { return list }
+    alloc pairs := {}                  # new path to [the change with the old one, score]
+    alloc used := {}
+    alloc empty := "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+
+    proc pair(a, b, score) {
+        pairs[b.path] := [a, score]
+        used[a.path] := (has_key(used, a.path) ? used[a.path] : 0) + 1
+    }
+    # those with the same content
+    alloc by_id := {}
+    for a in sources {
+        if a.old == empty and not empties { continue }
+        if has_key(by_id, a.old) { append(by_id[a.old], a) } else { by_id[a.old] := [a] }
+    }
+    for b in came {
+        alloc id := new_id(b)
+        if not has_key(by_id, id) or b.work and b.new_mode == modes.OTHER { continue }
+        alloc best := none
+        alloc best_score := -1
+        alloc turns := 0
+        for a in by_id[id] {
+            if (a.old_mode & 0o170000) != (b.new_mode & 0o170000) { continue }
+            if has_key(used, a.path) and not copies { continue }
+            alloc score := (has_key(used, a.path) ? 0 : 1) + (last_part(a.path) == last_part(b.path) ? 1 : 0)
+            if score > best_score {
+                best := a
+                best_score := score
+                if score == 2 { break }
+            }
+            turns += 1
+            if turns > 100 { break }
+        }
+        if best != none { pair(best, b, ALL) }
+    }
+    if least < ALL {
+        alloc sides := Sides()
+        proc wants(b) { return not has_key(pairs, b.path) and modes.is_file(b.new_mode) }
+        proc offers(a) { return modes.is_file(a.old_mode) and (copies or not has_key(used, a.path)) }
+        if not copies {
+            # a name that is there only once on both sides is tried first
+            alloc names_a := {}
+            alloc names_b := {}
+            for a in sources { if offers(a) {
+                alloc name := last_part(a.path)
+                names_a[name] := has_key(names_a, name) ? none : a
+            } }
+            for b in came { if wants(b) {
+                alloc name := last_part(b.path)
+                names_b[name] := has_key(names_b, name) ? none : b
+            } }
+            alloc high := least + (ALL - least) // 2
+            for name, a in names_a {
+                if a == none or not has_key(names_b, name) or names_b[name] == none { continue }
+                alloc score := likeness(sides, a, names_b[name], high)
+                if score >= high { pair(a, names_b[name], score) }
+            }
+        }
+        alloc left_a := [a for a in sources if offers(a)]
+        alloc left_b := [b for b in came if wants(b)]
+        if limit <= 0 or length(left_a) * length(left_b) <= limit * limit {
+            alloc found := []
+            for j, b in left_b {
+                alloc mine := []
+                for i, a in left_a {
+                    alloc score := likeness(sides, a, b, least)
+                    if score < least { continue }
+                    append(mine, [score, last_part(a.path) == last_part(b.path) ? 1 : 0, a, b])
+                }
+                # four for each are enough
+                found := [*found, *best_first(mine)[:4]]
+            }
+            for f in best_first(found) {
+                if has_key(pairs, f[3].path) or (not copies and has_key(used, f[2].path)) { continue }
+                pair(f[2], f[3], f[0])
+            }
+        }
+    }
+    if length(pairs) == 0 { return list }
+    # the last one that has the content of a file that went is where it went to
+    alloc out := []
+    for c in list {
+        if c.status == "D" and has_key(used, c.path) { continue }
+        if c.status == "A" and has_key(pairs, c.path) {
+            alloc [a, score] := pairs[c.path]
+            used[a.path] -= 1
+            alloc r := {**c}
+            r.from := a.path
+            r.old := a.old
+            r.old_mode := a.old_mode
+            r.score := score
+            r.status := a.status == "D" and used[a.path] == 0 ? "R" : "C"
+            append(out, r)
+            continue
+        }
+        append(out, c)
+    }
+    return out
+}
+
+# --- files that were written anew -------------------------------------------------
+
+# Smaller files are never taken apart.
+alloc SMALL := 400
+
+# How much of the old file is gone, out of ALL, if that and what came are
+# `from` or more. Otherwise none.
+proc written_anew(c, from) {
+    if not modes.is_file(c.old_mode) or not modes.is_file(c.new_mode) { return ALL }
+    if c.old == new_id(c) { return none }
+    alloc a := old_content(c)
+    alloc b := new_content(c)
+    alloc n := length(a)
+    alloc m := length(b)
+    alloc most := n > m ? n : m
+    if most < SMALL or n == 0 { return none }
+    alloc p := pieces(a)
+    alloc q := pieces(b)
+    alloc same := in_both(p, q)
+    alloc came := 0
+    for key, count in q { came += count }
+    came -= same
+    alloc gone := n - same
+    alloc share := gone * ALL // n
+    if share > from { return share }
+    if (gone + came) * ALL // most < from { return none }
+    # a file that has only lost much is no other file
+    if n * from < gone * ALL and came * 20 < gone and came * 20 < same { return none }
+    return share
+}
+
+# Every file that was written anew as one that went and one that came, so that
+# both can have to do with files of other names. `least` is how much must be
+# gone to call it so in the end.
+proc apart(list, from, least) {
+    alloc out := []
+    for c in list {
+        if c.status != "M" and c.status != "T" or c.old_mode == modes.OTHER or c.new_mode == modes.OTHER {
+            append(out, c)
+            continue
+        }
+        alloc share := written_anew(c, from)
+        if share == none {
+            append(out, c)
+            continue
+        }
+        alloc whole := share < least ? c : {**c, rewrite: share}
+        append(out, {**c, status: "D", new_mode: 0, new: ids.NONE, work: false, whole: whole})
+        append(out, {**c, status: "A", old_mode: 0, old: ids.NONE, whole: whole})
+    }
+    return out
+}
+
+# And together again where nothing else has been found.
+proc together(list) {
+    alloc still := {}
+    for c in list { if c.status == "A" and has_key(c, "whole") { still[c.path] := true } }
+    alloc out := []
+    for c in list {
+        if has_key(c, "whole") and c.status == "D" { continue }
+        if has_key(c, "whole") and c.status == "A" { c := c.whole } elif c.status == "R" and has_key(still, c.from) { c := {**c, status: "C"} }
+        append(out, c)
+    }
+    return out
+}
+
+proc best_first(list) {
+    for i in 1..length(list) {
+        alloc x := list[i]
+        alloc j := i
+        loop j > 0 and (x[0] > list[j - 1][0] or (x[0] == list[j - 1][0] and x[1] > list[j - 1][1])) {
+            list[j] := list[j - 1]
+            j -= 1
+        }
+        list[j] := x
+    }
+    return list
+}

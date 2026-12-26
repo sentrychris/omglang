@@ -1,0 +1,186 @@
+;;;omg
+
+# tools/git/commands/sparse.omg: sparse-checkout
+
+import "../../unix/lib/cmd.omg" as cmd
+import "../config.omg" as config
+import "../index.omg" as index
+import "../locks.omg" as locks
+import "../options.omg" as options
+import "../patch.omg" as patch
+import "../repo.omg" as repo
+import "../say.omg" as say
+import "../sparse.omg" as sparse
+import "../store.omg" as store
+import "../work.omg" as work
+
+alloc USAGE := "sparse-checkout (init | list | set | add | reapply | disable | check-rules) [<options>]"
+alloc INIT := "sparse-checkout init [--cone] [--[no-]sparse-index]"
+alloc LIST := "sparse-checkout list"
+alloc SET := "sparse-checkout set [--[no-]cone] [--[no-]sparse-index] [--skip-checks] (--stdin | <patterns>)"
+alloc ADD := "sparse-checkout add [--skip-checks] (--stdin | <patterns>)"
+alloc REAPPLY := "sparse-checkout reapply [--[no-]cone] [--[no-]sparse-index]"
+alloc DISABLE := "sparse-checkout disable"
+alloc CHECK := "sparse-checkout check-rules [-z] [--skip-checks][--[no-]cone] [--rules-file <file>]"
+
+proc run(words) {
+    repo.need()
+    if length(words) == 0 {
+        say.error("need a subcommand")
+        say.usage(options.shown(USAGE))
+    }
+    alloc rest := words[1:]
+    match words[0] {
+        case "init" { init(rest) }
+        case "list" { list(rest) }
+        case "set" { set(rest) }
+        case "add" { add(rest) }
+        case "reapply" { reapply(rest) }
+        case "disable" { disable(rest) }
+        case "check-rules" { check_rules(rest) }
+        case "-h" { options.print_usage(USAGE) }
+        else {
+            if words[0][:1] == "-" { options.read(words, "", USAGE) }
+            say.error(f"unknown subcommand: `{words[0]}'")
+            say.usage(options.shown(USAGE))
+        }
+    }
+}
+
+# Whether the rules are for whole folders: as it is said now, else as it was.
+proc wants_cone(o) { return o.cone ?? (not sparse.is_on() or sparse.is_cone()) }
+
+# Puts new lines in force, none for those that are there already.
+proc change(lines, cone, o) {
+    alloc lock := index.take_lock()
+    index.load()
+    sparse.choose(lines, cone)
+    if o.sparse_index != none {
+        # the index is always written with an entry for each file, so this
+        # only matters to other programs
+        config.put(repo.st.dir + "/config.worktree", "index.sparse", o.sparse_index ? "true" : "false")
+        sparse.settings_again()
+    }
+    if not file_exists(repo.index_file()) { return locks.drop(lock) }
+    sparse.apply()
+    index.save(lock, work.still_same)
+}
+
+proc init(words) {
+    repo.need_work()
+    alloc o := options.read(words, "cone sparse-index", INIT)
+    change(file_exists(sparse.file()) ? none : ["/*", "!/*/"], wants_cone(o), o)
+}
+
+proc list(words) {
+    repo.need_work()
+    options.read(words, "", LIST)
+    if not sparse.is_on() { say.die("this worktree is not sparse") }
+    alloc r := sparse.rules()
+    if r.cone { for f in sparse.folders_of(r) { cmd.line(patch.quoted(f, false)) } } else { for p in r.list { cmd.line(p.line) } }
+}
+
+proc set(words) {
+    repo.need_work()
+    alloc o := options.read(words, "cone sparse-index skip-checks stdin", SET)
+    alloc cone := wants_cone(o)
+    alloc given := asked_for(o, cone)
+    # without a word the files at the top are left
+    change(cone ? sparse.lines_for(given) : length(given) == 0 and o.stdin != true ? ["/*", "!/*/"] : given, cone, o)
+}
+
+proc add(words) {
+    repo.need_work()
+    alloc o := options.read(words, "skip-checks stdin", ADD)
+    if not sparse.is_on() { say.die("no sparse-checkout to add to") }
+    alloc r := sparse.rules()
+    alloc given := asked_for(o, sparse.is_cone())
+    change(r.cone ? sparse.lines_for([*sparse.folders_of(r), *given]) : [*sparse.lines(), *given], sparse.is_cone(), {sparse_index: none})
+}
+
+proc reapply(words) {
+    repo.need_work()
+    alloc o := options.read(words, "cone sparse-index", REAPPLY)
+    if not sparse.is_on() { say.die("must be in a sparse-checkout to reapply sparsity patterns") }
+    change(none, wants_cone(o), o)
+}
+
+proc disable(words) {
+    repo.need_work()
+    options.read(words, "", DISABLE)
+    alloc lock := index.take_lock()
+    index.load()
+    sparse.arrange(proc(path) { return true }, true)
+    sparse.set_up(false, false)
+    if not file_exists(repo.index_file()) { return locks.drop(lock) }
+    index.save(lock, work.still_same)
+}
+
+# What the user names, on the command line or with --stdin: folders from the
+# top, or patterns as they are.
+proc asked_for(o, cone) {
+    if o.stdin == true { return read_lines(bytes_to_string(cmd.all_of("-")), cone) }
+    if not cone and repo.st.prefix != "" and length(o.rest) > 0 { say.die("please run from the toplevel directory in non-cone mode") }
+    alloc out := []
+    for word in o.rest {
+        if cone and o.skip_checks != true {
+            if word[:1] == "/" { say.die("specify directories rather than patterns (no leading slash)") }
+            if word[:1] == "!" { say.die("in this mode there are only names of folders, and no '!'. If the name of a folder begins with it, add --skip-checks") }
+            for c in word { if c in ["*", "?", "[", "]"] { say.die("in this mode there are only names of folders, and no patterns. If the name of a folder has one of '*?[]\\' in it, add --skip-checks") } }
+        }
+        alloc path := cone ? folder(repo.st.prefix + word) : word
+        if o.skip_checks != true and index.find(path) != none {
+            if cone { say.die(f"'{path}' is not a directory; to treat it as a directory anyway, rerun with --skip-checks") }
+            say.warning(f"'{path}' stands for files of that name in every folder. For this one only, begin with a slash.")
+        }
+        if path != "" { append(out, path) }
+    }
+    return out
+}
+
+proc read_lines(text, cone) {
+    alloc out := []
+    for line in store.split(text, "\n") {
+        if not cone {
+            if line != "" { append(out, line) }
+            continue
+        }
+        line := repo.trimmed(line)
+        if line == "" { continue }
+        alloc path := folder(patch.unquoted(line))
+        if path != "" { append(out, path) }
+    }
+    return out
+}
+
+# "./a//b/" is "a/b".
+proc folder(word) {
+    alloc depth := 0
+    for part in store.split(word, "/") {
+        if part == ".." { depth -= 1 } elif part != "" and part != "." { depth += 1 }
+        if depth < 0 { say.die(f"could not normalize path {word}") }
+    }
+    return repo.tidy("/" + word)[1:]
+}
+
+# Which of the paths on stdin are wanted.
+proc check_rules(words) {
+    alloc o := options.read(words, "z cone rules-file=", CHECK)
+    alloc cone := wants_cone(o)
+    alloc r := none
+    if o.rules_file != none {
+        alloc text := none
+        try { text := read_file(repo.whole(o.rules_file)) } except e { say.die(f"could not open '{o.rules_file}': {cmd.why(e)}") }
+        alloc given := read_lines(text, cone)
+        r := sparse.read(cone ? sparse.lines_for(given) : given, cone)
+    } else {
+        if not file_exists(sparse.file()) { say.die("unable to load existing sparse-checkout patterns") }
+        r := sparse.read(sparse.lines(), cone)
+    }
+    alloc end := o.z == true ? "\0" : "\n"
+    for line in store.split(bytes_to_string(cmd.all_of("-")), end) {
+        if line == "" { continue }
+        alloc path := o.z == true ? line : patch.unquoted(line)
+        if sparse.fits(r, path) { cmd.text((o.z == true ? path : patch.quoted(path, false)) + end) }
+    }
+}

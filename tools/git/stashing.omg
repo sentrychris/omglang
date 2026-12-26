@@ -1,0 +1,277 @@
+;;;omg
+
+# tools/git/stashing.omg: changes put aside in a commit of their own, and got
+# back; what merge and rebase do with changes of the user in the meantime
+
+import "../unix/lib/cmd.omg" as cmd
+import "changes.omg" as changes
+import "choosing.omg" as choosing
+import "commits.omg" as commits
+import "files.omg" as files
+import "ident.omg" as ident
+import "ids.omg" as ids
+import "index.omg" as index
+import "locks.omg" as locks
+import "merging.omg" as merging
+import "modes.omg" as modes
+import "names.omg" as names
+import "paths.omg" as paths
+import "refs.omg" as refs
+import "repo.omg" as repo
+import "say.omg" as say
+import "solved.omg" as solved
+import "store.omg" as store
+import "switching.omg" as switching
+import "work.omg" as work
+
+alloc STASH := "refs/stash"
+
+# What a stash consists of: a commit with the files as they were, whose
+# parents are the commit it was made on, a commit with the index, and, if they
+# were taken as well, one with the files that git did not know.
+
+proc who(role) { return ident.line(ident.with_name(role, "git", "git@stash")) }
+
+# The index as {path: [mode, id]}, for comparing.
+proc needs_merge() {
+    for path in index.merging() { cmd.line(f"{path}: needs merge") }
+    return length(index.merging()) > 0
+}
+
+# Makes the commits. `o`: {spec, text, untracked: "", "yes" or "all", staged,
+# choose: whether the user is asked about each part}.
+# Returns {id, text, untracked: paths}, none when nothing has changed, or
+# "wrong" after saying what is.
+proc create(o) {
+    alloc head := refs.id("HEAD")
+    if head == none {
+        say.err("You do not have the initial commit yet\n")
+        return "wrong"
+    }
+    index.load()
+    if needs_merge() { return "wrong" }
+    alloc c := commits.read(head)
+    # what was done in submodules stays there
+    proc is_file(x) { return not (x.old_mode in [0, modes.OTHER] and x.new_mode in [0, modes.OTHER]) }
+    alloc staged := [x for x in changes.in_index(c.tree, o.spec) if is_file(x)]
+    alloc touched := o.staged ? staged : [x for x in changes.since(c.tree, o.spec) if is_file(x)]
+    # what the work folder has other than the index: that need not be other than
+    # the commit
+    alloc open := o.staged or o.choose ? [] : [x for x in changes.in_work(o.spec) if is_file(x)]
+    alloc loose := []
+    if o.untracked != "" {
+        alloc found := files.others(o.spec, {all: true, ignored: o.untracked == "all" ? "all" : "", empty: false})
+        loose := cmd.sorted([p for p in [*found.new, *found.ignored] if p[length(p) - 1] != "/"], proc(a, b) { return a < b })
+    }
+    if length(staged) == 0 and length(touched) == 0 and length(loose) == 0 { return none }
+    alloc branch := refs.head_branch()
+    alloc on := f"{branch == none ? "(no branch)" : refs.short(branch)}: {names.short(head)} {commits.subject(c)}\n"
+    alloc me := who("author")
+    alloc by := who("committer")
+    alloc whole := index.write_tree()
+    alloc kept := commits.write(whole, [head], me, by, string_bytes("index on " + on), "", [])
+    alloc parents := [head, kept]
+    alloc before := index.packed()
+    alloc other := none
+    if length(loose) > 0 {
+        index.clear()
+        for path in loose { put(path) }
+        other := commits.write(index.write_tree(), [], me, by, string_bytes("untracked files on " + on), "", [])
+        append(parents, other)
+    }
+    alloc tree := whole
+    if o.choose {
+        alloc list := changes.since(c.tree, o.spec)
+        index.read_tree(c.tree)
+        choosing.choose(list, "stash", false)
+        tree := index.write_tree()
+        if tree == c.tree {
+            say.err("No changes selected\n")
+            return "wrong"
+        }
+    } elif not o.staged {
+        index.read_tree(whole)
+        for x in [*touched, *open] { put(x.path) }
+        tree := index.write_tree()
+    }
+    alloc text := o.text == "" ? "WIP on " + message_of(on) : f"On {branch == none ? "(no branch)" : refs.short(branch)}: {o.text}"
+    alloc id := commits.write(tree, parents, me, by, string_bytes(text), "", [])
+    index.forget()
+    return {id: id, text: text, untracked: loose, tree: tree, index: whole, head: c}
+}
+
+proc message_of(text) { return text[length(text) - 1] == "\n" ? text[:length(text) - 1] : text }
+
+# A path as it is in the work folder, into the index in memory.
+proc put(path) {
+    alloc about := work.info(path)
+    alloc old := index.find(path)
+    if about == none or work.is_behind_link(path) {
+        index.remove(path)
+        return none
+    }
+    if about.kind == "dir" {
+        alloc id := work.other_head(path)
+        index.remove(path)
+        if id != none { index.put(index.entry(path, modes.OTHER, id, 0)) }
+        return none
+    }
+    index.put(index.entry(path, work.mode_of(about, old), store.write("blob", work.content(path, about)), 0))
+}
+
+# Keeps a stash as the newest one. False if that does not work.
+proc keep(id, text) {
+    alloc path := refs.log_of(STASH)
+    if not file_exists(path) { locks.plain(path, "") }
+    alloc why := refs.change(STASH, id, none, text)
+    if why != none { say.error(why) }
+    return why == none
+}
+
+# Takes one of them away: number `n`, 0 is the newest.
+proc drop(n) {
+    alloc list := refs.log(STASH)
+    alloc at := length(list) - 1 - n
+    alloc gone := list[at]
+    list := [*list[:at], *list[at + 1:]]
+    # the notes stay a chain
+    for i, e in list { e.old := i == 0 ? ids.NONE : list[i - 1].new }
+    if length(list) == 0 {
+        refs.remove([STASH])
+        return gone.new
+    }
+    refs.write_log(STASH, list)
+    if n == 0 { locks.save(refs.path_of(STASH), list[length(list) - 1].new + "\n") }
+    return gone.new
+}
+
+# --- getting them back -----------------------------------------------------------------------
+
+# {id, tree, base, index, untracked} of a commit, none if it is no stash.
+proc look(id) {
+    alloc c := commits.read(id)
+    if length(c.parents) < 2 or length(c.parents) > 3 { return none }
+    return {
+        id: id, tree: c.tree, at: c.parents[0], base: commits.read(c.parents[0]).tree, index: commits.read(c.parents[1]).tree,
+        untracked: length(c.parents) > 2 ? commits.read(c.parents[2]).tree : none
+    }
+}
+
+# Brings the changes back. `with_index`: what was in the index goes there
+# again. True if nothing is in conflict, none if it was not even tried.
+proc apply(s, with_index, quiet) {
+    alloc lock := index.take_lock()
+    index.load()
+    if needs_merge() {
+        locks.drop(lock)
+        return none
+    }
+    alloc now := index.write_tree()
+    alloc again := none
+    if with_index and s.base != s.index and now != s.index {
+        alloc r := merging.merge(s.base, now, s.index, merging.usual())
+        if not r.clean {
+            locks.drop(lock)
+            say.error("conflicts in index. Try without --index.")
+            return none
+        }
+        again := r.tree
+        note_reset()
+    }
+    alloc how := merging.usual()
+    how.names := [now == s.base ? "Version stash was based on" : "Updated upstream", "Stash base", "Stashed changes"]
+    alloc r := merging.merge(s.base, now, s.tree, how)
+    alloc good := true
+    if s.tree == s.base and not quiet { cmd.line("Already up to date.") }
+    if not merging.land(r, now, "merge", "merge") {
+        say.err("Aborting\n")
+        good := false
+        locks.drop(lock)
+        index.forget()
+    } else {
+        if r.clean { merging.bring(now) }
+        merging.tell(r)
+        good := r.clean
+        if good {
+            if again != none { index.read_tree(again) } else {
+                # what is new stays in the index, everything else is only in the files
+                for x in changes.in_index(now, paths.everything()) { if x.old_mode != 0 {
+                    index.remove(x.path)
+                    index.put(index.entry(x.path, x.old_mode, x.old, 0))
+                } }
+            }
+        }
+        index.save(lock, work.still_same)
+        if not good { solved.look(none) }
+    }
+    if not good and with_index { say.err("Index was not unstashed.\n") }
+    if s.untracked != none and not put_back(s.untracked) {
+        say.error("could not restore untracked files from stash")
+        good := false
+    }
+    return good
+}
+
+# What `git reset` leaves in the logs, which these steps are for the user.
+proc note_reset() {
+    alloc head := refs.id("HEAD")
+    refs.set("ORIG_HEAD", head, none, "")
+    refs.set("HEAD", head, none, "reset: moving to HEAD")
+}
+
+# The files that git did not know, only if nothing stands there now.
+proc put_back(tree) {
+    alloc good := true
+    for f in changes.files_of(tree, paths.everything()) {
+        if work.info(f[0]) != none {
+            say.err(f"{f[0]} already exists, no checkout\n")
+            good := false
+            continue
+        }
+        work.write(index.entry(f[0], f[1], f[2], 0))
+    }
+    return good
+}
+
+# --- changes that are in the way for a moment ---------------------------------------------------------
+
+# Puts them aside before a merge or rebase; the name goes into a file. Returns
+# whether there were any.
+proc aside(name) {
+    alloc made := create({spec: paths.everything(), text: "autostash", untracked: "", staged: false, choose: false})
+    if made == none { return false }
+    if made == "wrong" { say.die("Cannot autostash") }
+    locks.plain(repo.file(name), made.id + "\n")
+    cmd.line(f"Created autostash: {names.short(made.id)}")
+    alloc lock := index.take_lock()
+    index.load()
+    switching.force(made.head.tree)
+    index.save(lock, work.still_same)
+    return true
+}
+
+# And back, or into the list if that does not work.
+proc again(name) {
+    alloc path := repo.file(name)
+    if not file_exists(path) { return none }
+    alloc id := repo.trimmed(read_file(path))
+    file_remove(path)
+    back(id, true)
+}
+
+proc back(id, try_it) {
+    alloc said := []
+    if try_it and quietly(id) {
+        say.err("Applied autostash.\n")
+        return none
+    }
+    keep(id, "autostash")
+    say.err((try_it ? "Applying autostash resulted in conflicts." : "Autostash exists; creating a new stash entry.") + "\nYour changes are safe in the stash:\n\"git stash pop\" brings them back, \"git stash drop\" forgets them.\n")
+}
+
+proc quietly(id) {
+    alloc good := {yes: false}
+    index.forget()
+    cmd.caught(proc() { good.yes := apply(look(id), false, false) == true })
+    return good.yes
+}

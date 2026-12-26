@@ -1,0 +1,185 @@
+;;;omg
+
+# tools/git/along.omg: submodules that go along with fetch, pull and push
+#
+# A commit names a commit of each submodule. Whoever fetches the one needs the
+# other as well, and whoever pushes it should not forget that others need it.
+# With "on-demand" only the submodules are looked at of which the commits that
+# came, or that go, name another commit; with "yes" all of them.
+
+import "changes.omg" as changes
+import "commits.omg" as commits
+import "config.omg" as config
+import "guard.omg" as guard
+import "index.omg" as index
+import "modes.omg" as modes
+import "paths.omg" as paths
+import "refs.omg" as refs
+import "repo.omg" as repo
+import "say.omg" as say
+import "submodules.omg" as submodules
+import "trees.omg" as trees
+import "walk.omg" as walk
+
+# What the user wants: "yes", "no", "on-demand" and for push "check" or "only";
+# none if nothing was said. `given` is the option; without it the last of the
+# settings `key` and submodule.recurse counts.
+proc way(given, key) {
+    alloc said := none
+    alloc push := key == "push.recursesubmodules"
+    if given != none { said := given == true ? "yes" : given == false ? "no" : given } else {
+        for s in config.st.list {
+            if s.name == key and key != "submodule.recurse" { said := s.value ?? "yes" } elif s.name == "submodule.recurse" {
+                said := config.truth(s.value ?? "yes") != true ? "no" : push ? "on-demand" : "yes"
+            }
+        }
+    }
+    if said == none or said == "on-demand" or (push and said in ["check", "only"]) { return said }
+    alloc truth := config.truth(said)
+    if truth == none or (truth and push) { say.die(f"bad recurse-submodules argument: {said}") }
+    return truth ? "yes" : "no"
+}
+
+proc has_any() {
+    if repo.st.work == none { return false }
+    index.load()
+    for e in index.list() { if e.mode == modes.OTHER { return true } }
+    return is_dir(repo.st.common + "/modules")
+}
+
+# The commits of submodules that are named in what `new` leads to and `old` does
+# not: {name: {path, ids: [id], at: the commit that names them}}.
+proc named(new, old) {
+    alloc out := {}
+    alloc names := {}                  # of a .gitmodules: {path: name}
+
+    proc name_of(tree, path) {
+        alloc notes := trees.find(tree, ".gitmodules")
+        if notes == none { return none }
+        if not has_key(names, notes[1]) { names[notes[1]] := {s.path: s.name for s in submodules.read_from(submodules.text_in(notes)) if s.path != none} }
+        return has_key(names[notes[1]], path) ? names[notes[1]][path] : none
+    }
+
+    for id in walk.between(new, old) {
+        alloc c := commits.read(id)
+        alloc before := length(c.parents) == 0 ? [""] : [commits.read(p).tree for p in c.parents]
+        alloc lists := [changes.between_trees(tree, c.tree, paths.everything()) for tree in before]
+        for x in lists[0] {
+            if x.new_mode != modes.OTHER { continue }
+            # what a merge has from one of its parents was there before
+            alloc own := true
+            for i in 1..length(lists) { if length([1 for y in lists[i] if y.path == x.path]) == 0 { own := false } }
+            if not own { continue }
+            alloc name := name_of(c.tree, x.path) ?? x.path
+            if not has_key(out, name) { out[name] := {path: x.path, ids: [], at: id} }
+            if not (x.new in out[name].ids) { append(out[name].ids, x.new) }
+        }
+    }
+    return out
+}
+
+# --- fetch ----------------------------------------------------------------------------------------------------
+
+# After a fetch. `old` are the commits that were here before, `new` those that
+# the names stand for now. how: {way, usual: for those about which nothing was
+# said, words: options that go along, quiet, prefix: in front of a path}.
+# Returns the number to end with.
+proc fetch(old, new, how) {
+    if how.way == "no" or not has_any() { return 0 }
+    alloc came := named(new, old)
+    alloc failed := []
+    alloc seen := {}
+    alloc lost := false
+
+    # Fetches in one. It may be one that is not in the work folder: `dir` is not
+    # none then, and those inside of it have to wait until it is there again.
+    proc get(path, dir, said, more, note) {
+        if not how.quiet { say.err(f"Fetching submodule {how.prefix}{path}{note}\n") }
+        alloc list := ["fetch", *how.words, *(dir == none ? [f"--submodule-prefix={how.prefix}{path}/", f"--recurse-submodules-default={said}"] : ["--no-recurse-submodules"]), *more]
+        if submodules.let(dir == none ? path : "", dir == none ? list : [f"--git-dir={dir}", "--work-tree=.", *list]) == 0 { return true }
+        append(failed, how.prefix + path)
+        return false
+    }
+    proc missing(dir, name) { return has_key(came, name) ? [id for id in came[name].ids if not submodules.has_commit(dir, id)] : [] }
+
+    for e in index.list() {
+        if e.mode != modes.OTHER or e.stage != 0 { continue }
+        alloc s := submodules.by_path(e.path)
+        alloc name := s == none ? e.path : s.name
+        seen[name] := true
+        alloc said := how.way
+        if said == none { said := way(config.get(f"submodule.{name}.fetchrecursesubmodules", s == none ? none : s.fetch) ?? how.usual, "") }
+        if said == "no" { continue }
+        alloc here := submodules.dir_of(e.path) != none
+        alloc dir := submodules.kept(e.path)
+        if dir == none {
+            alloc whole := repo.in_work(e.path)
+            if said == "yes" or has_key(came, name) { if file_exists(whole) { if not is_dir(whole) or length(read_dir(whole)) > 0 {
+                say.err(f"Could not access submodule '{e.path}'\n")
+                lost := true
+            } } }
+            continue
+        }
+        if said == "on-demand" and length(missing(dir, name)) == 0 { continue }
+        if not get(e.path, here ? none : dir, said, [], "") { continue }
+        # commits that no branch there leads to can still be asked for
+        alloc still := missing(dir, name)
+        if length(still) > 0 { get(e.path, here ? none : dir, said, [here ? submodules.line(e.path, ["submodule--remote"]) ?? "origin" : "origin", *still], "") }
+    }
+    # those that only other branches have
+    for name, c in came {
+        if has_key(seen, name) or not guard.is_module_name(name) or how.way == "no" { continue }
+        alloc home := submodules.home(name)
+        if not repo.is_repository(home) { continue }
+        if length(missing(home, name)) == 0 { continue }
+        get(c.path, home, "no", [], f" at commit {c.at[:7]}")
+    }
+    if length(failed) > 0 { say.err("Errors during submodule fetch:\n" + list_join([f"\t{p}\n" for p in failed], "")) }
+    return length(failed) > 0 or lost ? 1 : 0
+}
+
+# All commits that names stand for here.
+proc tips() {
+    alloc out := {}
+    for r in [["HEAD", refs.id("HEAD")], *refs.list("refs/")] { if r[1] != none {
+        alloc id := commits.behind(r[1])
+        if id != none { out[id] := true }
+    } }
+    return dict_keys(out)
+}
+
+# --- push -----------------------------------------------------------------------------------------------------
+
+# Paths of the submodules of which commits would be missed there: those that
+# `new` needs and that no other repository has as far as we know.
+proc unpushed(new, remote) {
+    if length(new) == 0 or not has_any() { return [] }
+    alloc out := []
+    for name, c in named(new, [r[1] for r in refs.list(f"refs/remotes/{remote}/")]) {
+        alloc dir := submodules.dir_of(c.path)
+        if dir == none { continue }
+        # what was not fetched here cannot be asked about
+        if length([1 for id in c.ids if not submodules.has_commit(dir, id)]) > 0 { continue }
+        if (submodules.line(c.path, ["rev-list", "-n", "1", *c.ids, "--not", "--remotes"]) ?? "") != "" { append(out, c.path) }
+    }
+    return out
+}
+
+# Before a push of the commits `new`: false if nothing more is to be done.
+proc push(new, remote, how) {
+    if how.way == none or how.way == "no" { return true }
+    if how.way != "check" { for path in unpushed(new, remote) {
+        if not how.quiet { say.err(f"Pushing submodule '{path}'\n") }
+        if submodules.let(path, ["push", "--recurse-submodules=on-demand", *how.words]) != 0 {
+            say.err(f"Unable to push submodule '{path}'\n")
+            say.die("failed to push all needed submodules")
+        }
+    } }
+    alloc left := how.dry and how.way != "check" ? [] : unpushed(new, remote)
+    if length(left) > 0 {
+        say.err("These submodules have commits that are in no other repository yet:\n" + list_join([f"  {p}\n" for p in left], ""))
+        if how.way == "check" { say.err("Push them as well with 'git push --recurse-submodules=on-demand', or go there\nand push from a branch.\n") } else { say.err("Go there and push them from a branch.\n") }
+        say.die("Aborting.")
+    }
+    return how.way != "only"
+}

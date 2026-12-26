@@ -1,0 +1,480 @@
+;;;omg
+
+# tools/git/commands/tidying.omg: gc, repack, prune, prune-packed, pack-refs
+#
+# New objects are files of their own. From time to time they are put together in
+# one pack, where most of them are only the difference to another one, and what
+# nothing leads to any more is thrown away, once it is two weeks old: something
+# that is being made just now is not named by anything yet either.
+
+import "std/process" as process
+import "../../unix/lib/cmd.omg" as cmd
+import "../config.omg" as config
+import "../dates.omg" as dates
+import "../hooks.omg" as hooks
+import "../ids.omg" as ids
+import "../locks.omg" as locks
+import "../options.omg" as options
+import "../packing.omg" as packing
+import "../reaching.omg" as reaching
+import "../refs.omg" as refs
+import "../remotes.omg" as remotes
+import "../repo.omg" as repo
+import "../say.omg" as say
+import "../solved.omg" as solved
+import "../store.omg" as store
+import "../upkeep.omg" as upkeep
+import "history.omg" as history
+import "worktree.omg" as worktree
+
+alloc AGE := "2.weeks.ago"
+
+proc pack_refs(words) {
+    repo.need()
+    alloc o := options.read(words, "all auto prune include= exclude=", "pack-refs [--all] [--no-prune]")
+    refs.pack(o.all == true or config.yes("pack.packrefs", false), o.prune != false)
+}
+
+# --- objects in files of their own ------------------------------------------------------------------
+
+proc size_of(path) { return file_info(path).size }
+
+# Takes the files of objects away that are in a pack here.
+proc clear_packed(dry) {
+    alloc mine := store.st.dirs[0]
+    alloc list := [p for p in store.packed() if repo.above(p.path) == mine + "/pack"]
+    for sub in store.folders(mine) {
+        for name in read_dir(f"{mine}/{sub}") {
+            if length(name) != 38 or not ids.is_hex(name) { continue }
+            alloc raw := ids.raw(sub + name)
+            for p in list { if p.find(raw) >= 0 {
+                if dry { cmd.line(f"rm -f {mine}/{sub}/{name}") } else { remove(f"{mine}/{sub}/{name}") }
+                break
+            } }
+        }
+        if not dry { empty_folder(f"{mine}/{sub}") }
+    }
+}
+
+proc remove(path) { try { file_remove(path) } except e { say.warning(f"unable to unlink '{path}': {cmd.why(e)}") } }
+proc empty_folder(dir) { try { remove_dir(dir) } except e { } }
+
+proc prune_packed(words) {
+    repo.need()
+    alloc o := options.read(words, "n,dry-run q,quiet", "prune-packed [-n | --dry-run] [-q | --quiet]")
+    if length(o.rest) > 0 { say.usage(options.shown("prune-packed [-n | --dry-run] [-q | --quiet]")) }
+    clear_packed(o.dry_run == true)
+}
+
+proc prune(words) {
+    repo.need()
+    alloc usage := "prune [-n] [-v] [--progress] [--expire <time>] [--] [<head>...]"
+    alloc o := options.read(words, "n,dry-run v,verbose progress expire= exclude-promisor-objects", usage)
+    alloc more := []
+    for w in o.rest {
+        if not ids.is_id(w) { say.die(f"unrecognized argument: {w}") }
+        append(more, w)
+    }
+    clear_lost(o.expire == none ? time_ms() + 1000 : dates.limit(o.expire), more, o.dry_run == true, o.verbose == true)
+}
+
+# Throws away what nothing leads to and what was written before `limit`.
+proc clear_lost(limit, more, dry, tell) {
+    alloc mine := store.st.dirs[0]
+    alloc seen := none
+    for sub in store.folders(mine) {
+        for name in read_dir(f"{mine}/{sub}") {
+            alloc path := f"{mine}/{sub}/{name}"
+            alloc info := file_info(path)
+            if info == none { continue }
+            if info.mtime >= limit { continue }
+            # left behind by one that ended too early
+            if name[:8] == "tmp_obj_" and not dry { remove(path) }
+            if length(name) != 38 or not ids.is_hex(name) { continue }
+            # only now it is worth the work
+            seen := seen ?? reaching.everything(more, true, none).seen
+            alloc id := sub + name
+            if has_key(seen, id) { continue }
+            if dry or tell { cmd.line(f"{id} {store.kind(id) ?? "unknown"}") }
+            if not dry { remove(path) }
+        }
+        if not dry { empty_folder(f"{mine}/{sub}") }
+    }
+    clear_packed(dry)
+    alloc dir := mine + "/pack"
+    if is_dir(dir) { for name in read_dir(dir) {
+        if (name[:9] == "tmp_pack_" or name[:8] == "tmp_idx_" or name[:4] == ".tmp" or str_find(name, "-tmp") > 0) and file_info(dir + "/" + name).mtime < limit {
+            if dry { cmd.line(f"Removing stale temporary file {dir}/{name}") } else { remove(dir + "/" + name) }
+        }
+    } }
+}
+
+# --- packs ------------------------------------------------------------------------------------------
+
+alloc REPACK := "repack [-a] [-A] [-d] [-f] [-F] [-l] [-n] [-q] [-b] [--window=<n>] [--depth=<n>] [--threads=<n>] [--keep-pack=<pack-name>] [--write-midx]"
+
+proc repack(words) {
+    repo.need()
+    alloc o := options.read(words, "a A cruft cruft-expiration= d f F n q,quiet l,local b,write-bitmap-index i,delta-islands unpack-unreachable= k,keep-unreachable window= window-memory= depth= threads= pack-kept-objects keep-pack= g,geometric= m,write-midx ", REPACK)
+    if length(o.rest) > 0 { say.usage(options.shown(REPACK)) }
+    if o.geometric != none {
+        if o.a == true or o.A == true or o.cruft == true { say.die("options '--geometric' and '-A/-a' cannot be used together") }
+        alloc factor := options.number(o.geometric, "geometric")
+        if factor < 2 { say.die("--geometric: the factor is 2 or more") }
+        return geometric(factor, o.d == true, o.quiet == true)
+    }
+    put_together({
+        all: o.a == true or o.A == true or o.cruft == true, loosen: o.A == true or o.cruft == true, clear: o.d == true, keep_lost: o.keep_unreachable == true,
+        until: o.unpack_unreachable ?? o.cruft_expiration, fresh: o.f == true or o.F == true, own: o.local == true, window: o.window, depth: o.depth, quiet: o.quiet == true,
+        keep: options.all(o, "keep-pack"), kept_too: o.pack_kept_objects ?? config.yes("repack.packkeptobjects", false)
+    })
+}
+
+proc usual() { return {all: true, loosen: false, clear: true, keep_lost: false, until: none, fresh: false, own: true, window: none, depth: none, quiet: true, keep: [], kept_too: false} }
+
+# Makes a new pack. `o` as in repack: `all` puts everything in it that is needed,
+# otherwise only what is in none; `clear` takes away what it replaces; `loosen`
+# gives what nobody needs a file of its own again, unless it is older than `until`.
+proc put_together(o) {
+    alloc mine := store.st.dirs[0]
+    alloc folder := mine + "/pack"
+    alloc tell := not o.quiet and cmd.is_terminal(2)
+    alloc old := []
+    alloc stay := []
+    for p in store.packed() {
+        if repo.above(p.path) != folder { continue }
+        alloc name := repo.last_part(p.path)
+        if file_exists(p.path + ".keep") or (name in o.keep) or (name + ".pack" in o.keep) { append(stay, p) } else { append(old, p) }
+    }
+    alloc found := reaching.everything([], true, none)
+    proc is_in(list, id) {
+        alloc raw := ids.raw(id)
+        for p in list { if p.find(raw) >= 0 { return true } }
+        return false
+    }
+    alloc lent := length(store.st.dirs) > 1
+    alloc list := []
+    for x in found.list {
+        if not o.kept_too and is_in(stay, x.id) { continue }
+        if not o.all { if store.in_pack(x.id) != none { continue } } elif lent and o.own {
+            if not is_in(old, x.id) and not file_exists(store.loose(mine, x.id)) { continue }
+        }
+        # the empty folder may be named without being there
+        if not store.is_kept(x.id) { continue }
+        append(list, x)
+    }
+    alloc lost := []
+    if o.all and o.clear and (o.loosen or o.keep_lost) {
+        alloc seen := {x.id: true for x in list}
+        for p in old {
+            alloc time := file_info(p.path + ".pack").mtime
+            for i in 0..p.count {
+                alloc id := p.name(i)
+                if has_key(seen, id) or is_in(stay, id) { continue }
+                seen[id] := true
+                append(lost, [id, time])
+            }
+        }
+        if o.keep_lost { for l in lost { append(list, {id: l[0], kind: "", path: "", near: []}) } }
+    }
+    if length(list) == 0 {
+        if not o.quiet { cmd.line("Nothing new to pack.") }
+        finish(o, o.all and not o.keep_lost ? old : [], lost, none)
+        return none
+    }
+    alloc how := packing.usual()
+    how.tell := tell
+    alloc window := o.window ?? config.get("pack.window", none)
+    alloc depth := o.depth ?? config.get("pack.depth", none)
+    if window != none { how.window := options.number(window, "window") }
+    if depth != none { how.depth := options.number(depth, "depth") }
+    if o.fresh { how.reuse := false }
+    if tell { say.err(f"Enumerating objects: {length(list)}, done.\n") }
+    alloc made := packing.keep(list, how, folder + "/pack")
+    if tell { say.err(packing.told(made.packer)) }
+    finish(o, o.all ? old : [], o.keep_lost ? [] : lost, made.name)
+}
+
+# --geometric: each pack is to have `factor` times as many objects as the next
+# smaller one. The small ones that break the row become one, together with what
+# is in none.
+proc geometric(factor, clear, quiet) {
+    alloc folder := store.st.dirs[0] + "/pack"
+    alloc list := cmd.sorted([p for p in store.packed() if repo.above(p.path) == folder and not file_exists(p.path + ".keep")], proc(a, b) { return size(a) < size(b) })
+    alloc from := length(list) - 1
+    loop from > 0 and size(list[from]) >= factor * size(list[from - 1]) { from -= 1 }
+    # what is joined is itself one of the row
+    alloc sum := 0
+    for p in from > 0 ? list[:from + 1] : [] { sum += size(p) }
+    alloc end := from > 0 ? from + 1 : 0
+    loop end > 0 and end < length(list) and size(list[end]) < factor * sum {
+        sum += size(list[end])
+        end += 1
+    }
+    alloc small := list[:end]
+    alloc rest := {}
+    alloc all := []
+    proc add(id) {
+        if has_key(rest, id) { return none }
+        rest[id] := true
+        append(all, {id: id, kind: "", path: "", near: []})
+    }
+    for p in small { for i in 0..p.count { add(p.name(i)) } }
+    for id in store.all_loose() { if store.in_pack(id) == none { add(id) } }
+    if length(all) == 0 or length(small) == 1 and length(all) == size(small[0]) {
+        if not quiet { cmd.line("Nothing new to pack.") }
+        if clear { clear_packed(false) }
+        return none
+    }
+    # names of files let those that are alike stand side by side
+    for x in reaching.everything([], true, none).list { if has_key(rest, x.id) { rest[x.id] := x } }
+    alloc how := packing.usual()
+    how.tell := not quiet and cmd.is_terminal(2)
+    alloc made := packing.keep([rest[x.id] == true ? x : rest[x.id] for x in all], how, folder + "/pack")
+    if how.tell { say.err(packing.told(made.packer)) }
+    finish({clear: clear, loosen: false}, small, [], made.name)
+}
+
+proc size(p) {
+    p.open_index()
+    return p.count
+}
+
+# The new pack is there: what it holds is not needed twice.
+proc finish(o, old, lost, name) {
+    if not o.clear { return none }
+    if o.loosen and length(lost) > 0 {
+        alloc limit := o.until == none ? 0 : dates.limit(o.until)
+        for l in lost { if l[1] >= limit { store.loosen(l[0], l[1]) } }
+    }
+    for p in old {
+        if name != none and repo.last_part(p.path) == "pack-" + name { continue }
+        p.close()
+        # the index first: a pack without one is not looked at
+        for end in [".idx", ".rev", ".bitmap", ".mtimes", ".promisor", ".pack"] { if file_exists(p.path + end) { remove(p.path + end) } }
+    }
+    alloc more := store.st.dirs[0] + "/pack/multi-pack-index"
+    if length(old) > 0 and file_exists(more) { remove(more) }
+    store.again()
+    clear_packed(false)
+}
+
+# Lists for those who only get files from here, without the protocol.
+proc server_info(words) {
+    repo.need()
+    options.read(words, "f,force", "update-server-info [-f | --force]")
+    write_info()
+}
+
+proc write_info() {
+    alloc text := ""
+    for r in refs.list("refs/") {
+        alloc end := refs.peeled(r[1])[1]
+        text += f"{r[1]}\t{r[0]}\n" + (end == r[1] ? "" : f"{end}\t{r[0]}^{{}}\n")
+    }
+    locks.save(repo.st.common + "/info/refs", text)
+    text := ""
+    for p in store.packed() { if repo.above(p.path) == store.st.dirs[0] + "/pack" { text += f"P {repo.last_part(p.path)}.pack\n" } }
+    locks.save(store.st.dirs[0] + "/info/packs", text + "\n")
+}
+
+# --- all of it --------------------------------------------------------------------------------------
+
+alloc GC := "gc [--aggressive] [--auto] [--[no-]detach] [--quiet] [--prune=<date> | --no-prune] [--force] [--keep-largest-pack]"
+
+proc gc(words) {
+    repo.need()
+    alloc o := options.read(words, "q,quiet prune: cruft aggressive auto detach force keep-largest-pack", GC)
+    if length(o.rest) > 0 { say.usage(options.shown(GC)) }
+    if o.auto == true {
+        if not upkeep.is_time() or upkeep.trouble() != none { return none }
+        if hooks.run("pre-auto-gc", [], none, {}) != 0 { return none }
+        if o.quiet != true { say.err("Packing the objects of this repository for better speed; see 'git help gc'.\n") }
+    }
+    alloc lock := locked(o.force == true)
+    if lock == none {
+        if o.auto == true { return none }
+        say.die("gc is already running on this repository (use --force if not)")
+    }
+    try { whole(o) } finally { try { file_remove(lock) } except e { } }
+}
+
+# Only one at a time: gc.pid says who, and counts for twelve hours.
+proc locked(force) {
+    alloc path := repo.st.common + "/gc.pid"
+    if file_exists(path) and not force {
+        alloc parts := store.split(repo.trimmed(read_file(path)), " ")
+        alloc pid := config.number(parts[0]) ?? 0
+        if file_info(path).mtime > time_ms() - 43_200_000 and pid != getpid() and is_running(pid) { return none }
+    }
+    alloc h := file_open(path, "wb")
+    file_write(h, string_bytes(f"{getpid()} {hostname()}"))
+    file_close(h)
+    append(say.st.last, proc() { if file_exists(path) { file_remove(path) } })
+    return path
+}
+
+proc is_running(pid) { return pid > 0 and is_dir(f"/proc/{pid}") }
+proc hostname() { try { return repo.trimmed(read_file("/proc/sys/kernel/hostname")) } except e { return "localhost" } }
+
+proc whole(o) {
+    alloc auto := o.auto == true
+    if config.get("gc.packrefs", "true") != "false" and not (repo.st.bare and config.get("gc.packrefs", "true") == "notbare") { refs.pack(true, true) }
+    history.expire(["--all"])
+    alloc until := o.prune == false ? "never" : o.prune == none or o.prune == true ? config.get("gc.pruneexpire", AGE) : o.prune
+    dates.limit(until)
+    alloc how := {**usual(), loosen: true, until: until, quiet: o.quiet == true or auto}
+    if o.aggressive == true {
+        how.fresh := true
+        how.window := config.get("gc.aggressivewindow", "250")
+        how.depth := config.get("gc.aggressivedepth", "50")
+    }
+    # when there are only many small files, the packs may stay as they are
+    if auto and upkeep.count_packs() <= config.count("gc.autopacklimit", 50) { how.all := false }
+    if o.keep_largest_pack == true { how.keep := largest() }
+    put_together(how)
+    if until != "never" { clear_lost(dates.limit(until), [], false, false) }
+    solved.clear_old()
+    worktree.clear_lost(dates.limit(config.get("gc.worktreepruneexpire", "3.months.ago")) // 1000, false, false)
+    if config.yes("repack.updateserverinfo", true) { write_info() }
+    alloc log := repo.st.common + "/gc.log"
+    if auto and upkeep.is_time() {
+        alloc text := "There are many objects that nothing leads to and that are not old enough to go; 'git prune' removes them at once."
+        locks.plain(log, text + "\n")
+        say.warning(text)
+    } elif file_exists(log) { remove(log) }
+}
+
+proc largest() {
+    alloc best := none
+    for p in store.packed() {
+        alloc size := size_of(p.path + ".pack")
+        if best == none or size > best[0] { best := [size, repo.last_part(p.path)] }
+    }
+    return best == none ? [] : [best[1]]
+}
+
+alloc MAINTENANCE := "maintenance run [--auto] [--[no-]quiet] [--task=<task>] [--schedule=<frequency>]
+maintenance (start | stop)
+maintenance (register | unregister) [--config-file <path>] [--force]"
+
+# How often each is done with maintenance.strategy=incremental.
+alloc TASKS := {"gc": none, "commit-graph": "hourly", "prefetch": "hourly", "loose-objects": "daily", "incremental-repack": "daily", "pack-refs": "weekly"}
+alloc OFTEN := ["weekly", "daily", "hourly"]
+
+proc maintenance(words) {
+    if length(words) == 0 { say.usage(options.shown(MAINTENANCE)) }
+    match words[0] {
+        case "run" { return upkeeping(words[1:]) }
+        case "register" { return registered(words[1:], true) }
+        case "unregister" { return registered(words[1:], false) }
+        case "start" {
+            registered([], true)
+            return timetable(true)
+        }
+        case "stop" { return timetable(false) }
+        else {
+            say.error(f"unknown subcommand: `{words[0]}'")
+            say.usage(options.shown(MAINTENANCE))
+        }
+    }
+}
+
+proc upkeeping(words) {
+    repo.need()
+    alloc o := options.read(words, "auto quiet task= schedule=", MAINTENANCE)
+    if length(o.rest) > 0 { say.usage(options.shown(MAINTENANCE)) }
+    if o.auto == true and o.schedule != none { say.die("use at most one of --auto and --schedule=<frequency>") }
+    if o.schedule != none and not (o.schedule in OFTEN) { say.die(f"unrecognized --schedule argument '{o.schedule}'") }
+    alloc list := []
+    for t in options.all(o, "task") {
+        if not has_key(TASKS, t) { no_task(f"'{t}' is not a valid task") }
+        if t in list { no_task(f"task '{t}' cannot be selected multiple times") }
+        append(list, t)
+    }
+    alloc quiet := o.quiet ?? not cmd.is_terminal(2)
+    alloc steady := config.get("maintenance.strategy", "none") == "incremental"
+    if length(list) == 0 { for t, often in TASKS {
+        alloc on := config.yes(f"maintenance.{t}.enabled", o.schedule == none ? t == "gc" : steady and often != none)
+        if o.schedule != none {
+            alloc said := config.get(f"maintenance.{t}.schedule", steady ? often ?? "none" : "none")
+            # what is due each hour is due each day too
+            on := on and said in OFTEN and place(said) >= place(o.schedule)
+        }
+        if on { append(list, t) }
+    } }
+    for t in list { one_task(t, o.auto == true, quiet) }
+}
+
+proc no_task(why) {
+    say.error(why)
+    say.leave(129)
+}
+
+proc place(often) {
+    for i, x in OFTEN { if x == often { return i } }
+}
+
+proc one_task(name, auto, quiet) {
+    match name {
+        case "gc" { gc([*(auto ? ["--auto"] : []), *(quiet ? ["--quiet"] : [])]) }
+        case "pack-refs" { pack_refs(["--all", "--prune"]) }
+        case "commit-graph" { }                       # nothing here needs one
+        case "loose-objects" {
+            clear_packed(false)
+            if length(store.all_loose()) > 0 { put_together({**usual(), all: false, quiet: true}) }
+        }
+        case "incremental-repack" { geometric(2, true, true) }
+        case "prefetch" {
+            for r in remotes.all() {
+                if config.yes(f"remote.{r}.skipfetchall", false) { continue }
+                cmd.flush()
+                alloc p := process_start([executable_path(), "--git-dir=" + repo.st.dir, "fetch", r, "--prefetch", "--prune", "--no-tags", "--no-write-fetch-head", "--recurse-submodules=no", "--quiet"], {})
+                if process_wait(p.process, -1) != 0 {
+                    say.error(f"failed to prefetch {r}")
+                    cmd.st.code := 1
+                }
+            }
+        }
+    }
+}
+
+# Writes into the settings of the user that this repository is to be looked
+# after, or takes it out again.
+proc registered(words, yes) {
+    repo.need()
+    alloc o := options.read(words, "config-file= f,force", MAINTENANCE)
+    alloc dir := repo.st.work ?? repo.st.dir
+    alloc file := o.config_file ?? config.user_files()[length(config.user_files()) - 1]
+    alloc said := [e.value for e in config.parse(file_exists(file) ? read_file(file) : "", file) if e.name == "maintenance.repo"]
+    if yes {
+        config.set(repo.st.common + "/config", "maintenance.auto", "false", proc(v) { return true })
+        if not config.has("maintenance.strategy") { config.set(repo.st.common + "/config", "maintenance.strategy", "incremental", proc(v) { return true }) }
+        if not (dir in said) { config.set(file, "maintenance.repo", dir, none) }
+        return none
+    }
+    if dir in said { config.unset(file, "maintenance.repo", proc(v) { return v == dir }) } elif o.force != true { say.die(f"repository '{dir}' is not registered") }
+}
+
+alloc BEGIN := "# BEGIN GIT MAINTENANCE SCHEDULE"
+alloc END := "# END GIT MAINTENANCE SCHEDULE"
+
+# Our lines in the table of `crontab`.
+proc timetable(yes) {
+    alloc r := none
+    try { r := process.run(["crontab", "-l"], {stderr: "null"}) } except e { say.die(f"cannot run crontab, which does things at set times: {cmd.why(e)}") }
+    alloc lines := []
+    alloc ours := false
+    for l in store.split(r.code == 0 ? r.stdout : "", "\n") {
+        if l == BEGIN { ours := true } elif l == END { ours := false } elif not ours { append(lines, l) }
+    }
+    loop length(lines) > 0 and lines[length(lines) - 1] == "" { list_pop(lines, length(lines) - 1) }
+    if yes {
+        # not everybody at the same minute
+        alloc minute := random_bytes(1)[0] % 60
+        alloc call := f"\"{executable_path()}\" for-each-repo --config=maintenance.repo maintenance run --schedule="
+        lines := [*lines, BEGIN, "# git maintenance stop takes these lines away", f"{minute} 1-23 * * * {call}hourly", f"{minute} 0 * * 1-6 {call}daily", f"{minute} 0 * * 0 {call}weekly", END]
+    }
+    r := process.run(["crontab", "-"], {input: length(lines) == 0 ? "" : list_join(lines, "\n") + "\n"})
+    if r.code != 0 { say.die("crontab did not take the new table: " + repo.trimmed(r.stderr)) }
+}

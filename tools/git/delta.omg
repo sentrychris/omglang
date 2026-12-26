@@ -1,0 +1,184 @@
+;;;omg
+
+# tools/git/delta.omg: what makes one content out of another one
+#
+# A delta is a list of two things: "copy so many bytes from there in the old
+# content", and "here are some bytes that are new" (gitformat-pack). What it
+# makes is in packs.omg, `applied`; here it is written.
+#
+# The places of the old content are entered into a table under what stands
+# there, 8 bytes each; then the new content is gone through from the
+# beginning, and where the table knows a place, the longest run of equal bytes
+# around it is copied.
+
+alloc TRIES := 24                  # so many places with the same 8 bytes are looked at
+alloc ENOUGH := 512                # a run of that length is not improved on
+alloc LEAST := 12                  # a copy takes up to 7 bytes itself
+
+# What is known about an old content: {b, size, bits, step, heads, next}
+proc table(old) {
+    alloc n := length(old)
+    alloc b := bytes_repeat(0, n + 8)          # so that 8 bytes can be read everywhere
+    bytes_copy(old, 0, b, 0, n)
+    alloc step := n < 100_000 ? 4 : n < 2_000_000 ? 8 : 16
+    alloc bits := 8
+    loop 1 << bits < n // step { bits += 1 }
+    alloc heads := list_repeat(-1, 1 << bits)
+    alloc next := list_repeat(-1, n // step + 1)
+    alloc turn := 40 - bits
+    alloc p := 0
+    alloc i := 0
+    alloc last := -1
+    loop p + 8 <= n {
+        alloc v := b[p] | b[p + 1] << 8 | b[p + 2] << 16 | b[p + 3] << 24 | b[p + 4] << 32 | b[p + 5] << 40 | b[p + 6] << 48 | b[p + 7] << 56
+        alloc h := ((v & 0xFFFFFFFF) * 0x2F0B4C47 ^ (v >> 32 & 0xFFFFFFFF) * 0x1D8AF067) >> turn & (1 << bits) - 1
+        # of a long row of the same only the first
+        if v != last {
+            next[i] := heads[h]
+            heads[h] := i
+        }
+        last := v
+        p += step
+        i += 1
+    }
+    return {b: b, size: n, bits: bits, step: step, heads: heads, next: next}
+}
+
+# Writes a number in pieces of 7 bits at out[w]. Returns where it ends.
+proc put_number(out, w, v) {
+    loop v >= 128 {
+        out[w] := v & 127 | 128
+        w += 1
+        v >>= 7
+    }
+    out[w] := v
+    return w + 1
+}
+
+# The same for "here are new bytes": b[from:to]
+proc put_new(out, w, b, from, to) {
+    loop from < to {
+        alloc k := to - from < 127 ? to - from : 127
+        out[w] := k
+        bytes_copy(b, from, out, w + 1, k)
+        w += k + 1
+        from += k
+    }
+    return w
+}
+
+# "Copy `count` bytes from `at`."
+proc put_copy(out, w, at, count) {
+    loop count > 0 {
+        alloc k := count < 0x10000 ? count : 0x10000
+        alloc place := w
+        alloc sign := 0x80
+        w += 1
+        for bit in 0..4 {
+            alloc c := at >> 8 * bit & 255
+            if c != 0 {
+                out[w] := c
+                w += 1
+                sign |= 1 << bit
+            }
+        }
+        if k < 0x10000 {
+            if (k & 255) != 0 {
+                out[w] := k & 255
+                w += 1
+                sign |= 16
+            }
+            if k >> 8 != 0 {
+                out[w] := k >> 8
+                w += 1
+                sign |= 32
+            }
+        }
+        out[place] := sign
+        at += k
+        count -= k
+    }
+    return w
+}
+
+# The delta from what `t` knows to `new`, or none if it would be longer than
+# `most` bytes (0: as long as it has to be).
+proc between(t, new, most) {
+    alloc a := bytes_repeat(0, 0)
+    a := t.b
+    alloc size := t.size
+    alloc n := length(new)
+    alloc b := bytes_repeat(0, n + 8)
+    bytes_copy(new, 0, b, 0, n)
+    alloc heads := t.heads
+    alloc next := t.next
+    alloc step := t.step
+    alloc turn := 40 - t.bits
+    alloc mask := (1 << t.bits) - 1
+    # all of it as new bytes, which is the worst
+    if most <= 0 or most > n + n // 127 + 32 { most := n + n // 127 + 32 }
+    alloc out := bytes_repeat(0, most + 300)
+    alloc w := put_number(out, put_number(out, 0, size), n)
+
+    alloc from := 0                    # what is before it is in the delta already
+    alloc p := 0
+    loop p + 8 <= n {
+        alloc v := b[p] | b[p + 1] << 8 | b[p + 2] << 16 | b[p + 3] << 24 | b[p + 4] << 32 | b[p + 5] << 40 | b[p + 6] << 48 | b[p + 7] << 56
+        alloc i := heads[((v & 0xFFFFFFFF) * 0x2F0B4C47 ^ (v >> 32 & 0xFFFFFFFF) * 0x1D8AF067) >> turn & mask]
+        if i < 0 {
+            p += 1
+            continue
+        }
+        alloc best := 0
+        alloc best_a := 0
+        alloc best_b := 0
+        alloc tries := 0
+        loop i >= 0 and tries < TRIES {
+            alloc q := i * step
+            alloc old := a[q] | a[q + 1] << 8 | a[q + 2] << 16 | a[q + 3] << 24 | a[q + 4] << 32 | a[q + 5] << 40 | a[q + 6] << 48 | a[q + 7] << 56
+            if v == old {
+                # how far does it go on?
+                alloc x := q + 8
+                alloc y := p + 8
+                alloc end := n - y < size - x ? n : y + size - x
+                loop y + 8 <= end {
+                    alloc c := a[x] | a[x + 1] << 8 | a[x + 2] << 16 | a[x + 3] << 24 | a[x + 4] << 32 | a[x + 5] << 40 | a[x + 6] << 48 | a[x + 7] << 56
+                    alloc d := b[y] | b[y + 1] << 8 | b[y + 2] << 16 | b[y + 3] << 24 | b[y + 4] << 32 | b[y + 5] << 40 | b[y + 6] << 48 | b[y + 7] << 56
+                    if c != d { break }
+                    x += 8
+                    y += 8
+                }
+                loop y < end and a[x] == b[y] {
+                    x += 1
+                    y += 1
+                }
+                # and backwards, into what was not sent yet
+                alloc s := p
+                loop s > from and q > 0 and b[s - 1] == a[q - 1] {
+                    s -= 1
+                    q -= 1
+                }
+                if y - s > best {
+                    best := y - s
+                    best_a := q
+                    best_b := s
+                    if best >= ENOUGH { break }
+                }
+            }
+            tries += 1
+            i := next[i]
+        }
+        if best < LEAST {
+            p += 1
+            continue
+        }
+        if w + (best_b - from) * 128 // 127 + 8 * (best // 0x10000 + 1) > most + 290 { return none }
+        w := put_copy(out, put_new(out, w, b, from, best_b), best_a, best)
+        p := best_b + best
+        from := p
+        if w > most { return none }
+    }
+    if w + n - from + (n - from) // 127 + 1 > most + 300 { return none }
+    w := put_new(out, w, b, from, n)
+    return w > most ? none : out[:w]
+}

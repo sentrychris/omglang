@@ -1,0 +1,468 @@
+;;;omg
+
+# tools/git/work.omg: the files that people work on
+#
+# What is in a file and what is kept of it can differ: the ends of lines, and
+# whatever a filter makes of it. "Clean" is the way in, "smudge" the way out.
+
+import "std/process" as process
+import "../unix/lib/cmd.omg" as cmd
+import "attributes.omg" as attributes
+import "config.omg" as config
+import "guard.omg" as guard
+import "ids.omg" as ids
+import "index.omg" as index
+import "modes.omg" as modes
+import "packs.omg" as packs
+import "repo.omg" as repo
+import "say.omg" as say
+import "store.omg" as store
+
+# `real` are folders that were seen to be folders and no links.
+# `told`: whether to say that ends of lines will not be the same again.
+# others: what is done with submodules, {write(path, id), remove(path)}, or none
+#   when they stay as they are
+alloc st := {auto: none, eol: none, safe: none, told: false, real: {}, modes: none, links: none, others: none}
+
+proc settings() {
+    if st.auto != none { return none }
+    alloc auto := config.get("core.autocrlf", "false")
+    st.auto := config.small(auto) == "input" ? "input" : config.truth(auto) == true ? "true" : ""
+    alloc eol := config.get("core.eol", "native")
+    st.eol := st.auto == "true" ? "crlf" : st.auto == "input" ? "lf" : eol == "crlf" ? "crlf" : "lf"
+    alloc safe := config.small(config.get("core.safecrlf", "warn") ?? "true")
+    st.safe := safe == "warn" ? "warn" : config.truth(safe) == true ? "die" : ""
+    st.modes := config.yes("core.filemode", true)
+    st.links := config.yes("core.symlinks", true)
+}
+
+# How a file is changed on its way: {text: "yes", "no", "auto", out: "lf" or
+# "crlf", filter, ident}.
+proc way(path) {
+    settings()
+    alloc a := attributes.of(path)
+    proc get(name) { return has_key(a, name) ? a[name] : none }
+    alloc text := get("text")
+    alloc eol := get("eol")
+    alloc old := get("crlf")               # what "text" was called once
+    if text == none and old != none { if old == "input" { eol := "lf" } else { text := old } }
+    alloc w := {text: "no", out: "lf", filter: none, ident: get("ident") == true}
+    if text == false {
+        w.text := "no"
+    } elif text == "auto" {
+        w.text := "auto"
+        w.out := eol == "crlf" or eol == "lf" ? eol : st.eol
+    } elif text == true or eol == "lf" or eol == "crlf" {
+        w.text := "yes"
+        w.out := eol == "crlf" or eol == "lf" ? eol : st.eol
+    } elif st.auto != "" {
+        w.text := "auto"
+        w.out := st.eol
+    }
+    alloc name := get("filter")
+    if type_of(name) == 4 { w.filter := name }
+    return w
+}
+
+# {crlf, lf, cr, binary}: how lines end in it.
+proc ends(b) {
+    alloc out := {crlf: 0, lf: 0, cr: 0, binary: false}
+    alloc n := length(b)
+    alloc odd := 0
+    alloc plain := 0
+    alloc zero := false
+    alloc i := 0
+    loop i < n {
+        alloc c := b[i]
+        if c == 13 {
+            if i + 1 < n and b[i + 1] == 10 {
+                out.crlf += 1
+                i += 1
+            } else { out.cr += 1 }
+        } elif c == 10 {
+            out.lf += 1
+        } elif c == 0 {
+            zero := true
+            odd += 1
+        } elif c == 127 or (c < 32 and c != 8 and c != 9 and c != 27 and c != 12) {
+            odd += 1
+        } else {
+            plain += 1
+        }
+        i += 1
+    }
+    # one Ctrl-Z at the end is from another time
+    if n > 0 and b[n - 1] == 26 { odd -= 1 }
+    out.binary := zero or out.cr > 0 or (plain >> 7) < odd
+    return out
+}
+
+proc without_returns(b) {
+    alloc n := length(b)
+    alloc out := bytes_repeat(0, n)
+    alloc at := 0
+    for i in 0..n {
+        if b[i] == 13 and i + 1 < n and b[i + 1] == 10 { continue }
+        out[at] := b[i]
+        at += 1
+    }
+    return out[:at]
+}
+
+proc with_returns(b) {
+    alloc n := length(b)
+    alloc more := 0
+    for c in b { if c == 10 { more += 1 } }
+    alloc out := bytes_repeat(0, n + more)
+    alloc at := 0
+    for i, c in b {
+        if c == 10 and (i == 0 or b[i - 1] != 13) {
+            out[at] := 13
+            at += 1
+        }
+        out[at] := c
+        at += 1
+    }
+    return out[:at]
+}
+
+# --- filters ----------------------------------------------------------------------------
+
+proc quoted(text) {
+    alloc out := "'"
+    for c in text { out += c == "'" ? "'\\''" : c }
+    return out + "'"
+}
+
+proc filtered(name, how, path, b) {
+    alloc program := config.get(f"filter.{name}.{how}", "")
+    if program == "" {
+        if config.yes(f"filter.{name}.required", false) { say.die(f"{path}: {how} filter '{name}' failed") }
+        return b
+    }
+    alloc line := ""
+    alloc i := 0
+    loop i < length(program) {
+        if program[i:i + 2] == "%f" {
+            line += quoted(path)
+            i += 2
+        } elif program[i:i + 2] == "%%" {
+            line += "%"
+            i += 2
+        } else {
+            line += program[i]
+            i += 1
+        }
+    }
+    cmd.flush()
+    alloc r := process.run(["/bin/sh", "-c", line], {input: b, bytes: true, stderr: ">>/dev/fd/2", dir: repo.st.work ?? repo.st.dir})
+    if r.code != 0 {
+        say.error(f"external filter '{program}' failed {r.code}")
+        if config.yes(f"filter.{name}.required", false) { say.die(f"{path}: {how} filter '{name}' failed") }
+        return b
+    }
+    return r.stdout
+}
+
+# "$Id: 1234 $" and "$Id$"
+proc with_ident(b, id) {
+    alloc out := []
+    alloc from := 0
+    alloc i := 0
+    alloc n := length(b)
+    loop i + 3 < n {
+        if b[i] == 36 and b[i + 1] == 73 and b[i + 2] == 100 and (b[i + 3] == 36 or b[i + 3] == 58) {
+            alloc end := i + 3
+            loop end < n and b[end] != 36 and b[end] != 10 { end += 1 }
+            if end < n and b[end] == 36 {
+                append(out, b[from:i])
+                append(out, string_bytes(id == none ? "$Id$" : f"$Id: {id} $"))
+                i := end + 1
+                from := i
+                continue
+            }
+        }
+        i += 1
+    }
+    if length(out) == 0 { return b }
+    append(out, b[from:])
+    return cmd.join(out)
+}
+
+# What is kept of a file with these bytes.
+proc clean(path, b) { return cleaned(path, b, true) }
+
+proc cleaned(path, b, with_ends) {
+    alloc w := way(path)
+    if w.filter != none { b := filtered(w.filter, "clean", path, b) }
+    if with_ends and w.text != "no" and length(b) > 0 {
+        alloc e := ends(b)
+        alloc go := e.crlf > 0
+        if w.text == "auto" and go {
+            if e.binary { go := false } else {
+                # one that is kept with such ends stays as it is
+                alloc now := repo.st.dir == none ? none : index.find(path)
+                if now != none and modes.is_file(now.mode) {
+                    alloc old := store.look(now.id)
+                    if old != none and ends(old[1]).crlf > 0 { go := false }
+                }
+            }
+        }
+        if st.told and st.safe != "" { compare_ends(path, w, e, go) }
+        if go { b := without_returns(b) }
+    }
+    if w.ident { b := with_ident(b, none) }
+    return b
+}
+
+# Says so if the file would have other ends of lines when it is written again.
+proc compare_ends(path, w, e, go) {
+    alloc lf := e.lf + (go ? e.crlf : 0)
+    alloc crlf := go ? 0 : e.crlf
+    if w.out == "crlf" and lf > 0 and not (w.text == "auto" and (crlf > 0 or e.binary)) {
+        crlf += lf
+        lf := 0
+    }
+    alloc change := e.crlf > 0 and crlf == 0 ? ["CRLF", "LF"] : e.lf > 0 and lf == 0 ? ["LF", "CRLF"] : none
+    if change == none { return none }
+    if st.safe == "die" { say.die(f"{change[0]} would be replaced by {change[1]} in {path}") }
+    say.warning(f"in the working copy of '{path}', {change[0]} will be replaced by {change[1]} the next time Git touches it")
+}
+
+# The content of a file on its way into the index or onto a screen.
+proc content_told(path, about) {
+    st.told := true
+    try { return content(path, about) } finally { st.told := false }
+}
+
+# What the file is to have in it for what is kept.
+proc smudge(path, b, id) {
+    alloc w := way(path)
+    if w.ident { b := with_ident(b, id) }
+    if w.text != "no" and w.out == "crlf" and length(b) > 0 {
+        alloc e := ends(b)
+        if e.lf > 0 and not (w.text == "auto" and (e.crlf > 0 or e.binary)) { b := with_returns(b) }
+    }
+    if w.filter != none { b := filtered(w.filter, "smudge", path, b) }
+    return b
+}
+
+# --- reading -------------------------------------------------------------------------------
+
+proc info(path) { try { return file_info(repo.in_work(path)) } except e { return none } }
+
+# What is kept of the file as it is now: bytes. For another repository in it
+# that is the name of its commit.
+proc content(path, about) {
+    alloc whole := repo.in_work(path)
+    if about.kind == "link" { return string_bytes(link_target(whole)) }
+    return clean(path, packs.whole(whole))
+}
+
+# The same, but the ends of its lines stay.
+proc content_with_returns(path, about) {
+    return about.kind == "link" ? content(path, about) : cleaned(path, packs.whole(repo.in_work(path)), false)
+}
+
+# Whether a path leads through a link, so that it is not in the work folder.
+proc is_behind_link(path) {
+    alloc at := str_find(path, "/")
+    loop at >= 0 {
+        alloc dir := path[:at]
+        if not has_key(st.real, dir) {
+            alloc about := info(dir)
+            if about == none or about.kind != "dir" { return true }
+            st.real[dir] := true
+        }
+        at := str_find(path, "/", at + 1)
+    }
+    return false
+}
+
+# The commit that another repository in a folder has, or none.
+proc other_head(path) {
+    alloc dir := repo.in_work(path) + "/.git"
+    try {
+        if not is_dir(dir) {
+            alloc text := repo.trimmed(read_file(dir))
+            if text[:8] != "gitdir: " { return none }
+            dir := repo.tidy(text[8] == "/" ? text[8:] : repo.in_work(path) + "/" + text[8:])
+        }
+        alloc name := "HEAD"
+        for i in 0..5 {
+            alloc text := ""
+            if file_exists(dir + "/" + name) { text := repo.trimmed(read_file(dir + "/" + name)) } else {
+                for line in store.split(read_file(dir + "/packed-refs"), "\n") { if line[41:] == name { text := line[:40] } }
+            }
+            if text[:5] != "ref: " { return ids.is_id(text) ? text : none }
+            name := text[5:]
+        }
+    } except e { }
+    return none
+}
+
+# The mode that a file would get. What this system cannot say stays.
+proc mode_of(about, before) {
+    settings()
+    alloc mode := modes.of(about)
+    if before != none {
+        if mode == modes.PROGRAM or mode == modes.FILE {
+            if not st.links and before.mode == modes.LINK { return modes.LINK }
+            if not st.modes and modes.is_file(before.mode) { return before.mode }
+        }
+    }
+    return mode
+}
+
+# How a file stands to its entry in the index: "same", "gone", "type" or
+# "changed", and the mode that it has now. When it only looks different, the
+# entry learns how it looks now.
+proc compared(e) {
+    if (e.bits & (index.UNCHANGED | index.SKIP)) != 0 { return ["same", e.mode] }
+    alloc about := info(e.path)
+    if about == none or is_behind_link(e.path) { return ["gone", 0] }
+    if e.mode == modes.OTHER {
+        if about.kind != "dir" { return ["type", modes.of(about)] }
+        alloc id := other_head(e.path)
+        return [id == none or id == e.id ? "same" : "changed", modes.OTHER]
+    }
+    if about.kind == "dir" or modes.of(about) == none { return ["gone", 0] }
+    alloc mode := mode_of(about, e)
+    if (mode & 0o170000) != (e.mode & 0o170000) { return ["type", mode] }
+    if (e.bits & index.COMING) != 0 { return ["changed", mode] }
+    if mode == e.mode and index.looks_same(e, about) and not index.is_fresh(e) { return ["same", mode] }
+    if not is_same_content(e, about) { return ["changed", mode] }
+    if mode != e.mode { return ["changed", mode] }
+    if not index.looks_same(e, about) {
+        index.remember(e, about)
+        index.st.touched := true
+    }
+    return ["same", mode]
+}
+
+index.st.touched := false
+
+# The same, whatever was said about the file.
+proc really(e) { return compared({**e, bits: e.bits & ~(index.UNCHANGED | index.SKIP)})[0] }
+
+proc is_same_content(e, about) {
+    if about.kind == "file" and about.size != packs.four(e.stat, 36) and packs.four(e.stat, 36) > 0 and way(e.path).filter == none {
+        # another size than the last time that it was the same
+        if way(e.path).text == "no" { return false }
+    }
+    return ids.of("blob", content(e.path, about)) == e.id
+}
+
+# Puts a file as it is now into the index. `what`: the entry that was there,
+# or none.
+proc put_into_index(path, about, before) {
+    if about.kind == "dir" {
+        alloc id := other_head(path)
+        if id == none { say.die(f"'{path}/' does not have a commit checked out") }
+        alloc e := index.entry(path, modes.OTHER, id, 0)
+        index.put(e)
+        return e
+    }
+    alloc e := index.entry(path, mode_of(about, before), store.write("blob", content_told(path, about)), 0)
+    index.remember(e, about)
+    if before != none { e.bits := before.bits & ~index.COMING }
+    index.put(e)
+    return e
+}
+
+# For index.save: whether a file that looks unchanged is.
+proc still_same(e) {
+    if e.mode == modes.OTHER { return true }
+    alloc about := info(e.path)
+    if about == none or not index.looks_same(e, about) { return true }
+    return ids.of("blob", content(e.path, about)) == e.id
+}
+
+# --- writing -------------------------------------------------------------------------------
+
+# Makes the folders for a path. A file or a link that stands in the way goes:
+# the caller has looked whether it may.
+proc make_folders(path) {
+    alloc at := str_find(path, "/")
+    loop at >= 0 {
+        alloc dir := path[:at]
+        if not has_key(st.real, dir) {
+            alloc about := info(dir)
+            if about != none and about.kind != "dir" {
+                file_remove(repo.in_work(dir))
+                about := none
+            }
+            if about == none { make_dir(repo.in_work(dir)) }
+            st.real[dir] := true
+        }
+        at := str_find(path, "/", at + 1)
+    }
+}
+
+# Takes a file away, and the folders above it that are empty then.
+proc remove(path) {
+    if is_behind_link(path) { return none }
+    alloc about := info(path)
+    if about != none and about.kind != "dir" { file_remove(repo.in_work(path)) }
+    if about != none and about.kind == "dir" and st.others != none { st.others.remove(path) }
+    if about != none and about.kind == "dir" { try { remove_dir(repo.in_work(path)) } except e { say.warning(f"unable to rmdir '{path}': {cmd.why(e)}") } }
+    alloc dir := path
+    loop true {
+        alloc at := length(dir) - 1
+        loop at >= 0 and dir[at] != "/" { at -= 1 }
+        if at <= 0 { return none }
+        dir := dir[:at]
+        # the user may stand there
+        if (dir + "/") == repo.st.prefix[:length(dir) + 1] { return none }
+        try { remove_dir(repo.in_work(dir)) } except e { return none }
+        dict_delete(st.real, dir)
+    }
+}
+
+proc clear(whole) {
+    alloc about := none
+    try { about := file_info(whole) } except e { }
+    if about == none { return none }
+    if about.kind != "dir" { file_remove(whole) } else {
+        for name in read_dir(whole) { clear(whole + "/" + name) }
+        remove_dir(whole)
+    }
+}
+
+# Writes the file that an entry of the index stands for, and notes how it
+# looks then.
+proc write(e) {
+    put(e.path, e.mode, e.mode == modes.OTHER ? none : store.read(e.id, "blob"), e.id)
+    if e.mode != modes.OTHER { index.remember(e, file_info(repo.in_work(e.path))) }
+}
+
+# Writes a file with this content. `id` is only for those that want their own
+# name in the text.
+proc put(path, mode, b, id) {
+    guard.need(path, mode)
+    make_folders(path)
+    alloc whole := repo.in_work(path)
+    alloc about := info(path)
+    if mode == modes.OTHER {
+        if about != none and st.others != none { if about.kind != "dir" {
+            file_remove(whole)
+            about := none
+        } }
+        if about == none { make_dir(whole) }
+        if st.others != none { st.others.write(path, id) }
+        return none
+    }
+    if about != none {
+        if about.kind == "dir" { clear(whole) } else { file_remove(whole) }
+        forget(path)
+    }
+    settings()
+    if mode == modes.LINK and st.links { return make_link(bytes_to_string(b), whole) }
+    if mode != modes.LINK { b := smudge(path, b, id) }
+    alloc h := file_open(whole, "xb", mode == modes.PROGRAM ? 0o777 : 0o666)
+    try { file_write(h, b) } finally { file_close(h) }
+}
+
+proc forget(path) {
+    for dir in dict_keys(st.real) { if dir == path or dir[:length(path) + 1] == path + "/" { dict_delete(st.real, dir) } }
+}

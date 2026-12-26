@@ -1,0 +1,713 @@
+;;;omg
+
+# tools/git/config.omg: settings
+#
+#   [user]
+#       name = Ada
+#   [remote "origin"]
+#       url = ...
+#
+# A setting has a name as "remote.origin.url": the first and the last part in
+# small letters, what is between them as it is. A later file wins over an
+# earlier one: that of the system, of the user, of the repository, and what
+# was said with -c. Some settings have several values.
+
+import "../lib/users.omg" as users
+import "../unix/lib/cmd.omg" as cmd
+import "locks.omg" as locks
+import "say.omg" as say
+import "wild.omg" as wilds
+
+# `list` has every setting as it came: {name, value, file, scope, line}. A name
+# without "=" has the value none, which means yes.
+alloc st := {list: [], names: none, given: [], dir: none, common: none, branch: none}
+
+proc is_space(c) { return c == " " or c == "\t" }
+
+proc is_letter(c) { return (c >= "a" and c <= "z") or (c >= "A" and c <= "Z") }
+
+proc is_digit(c) { return c >= "0" and c <= "9" }
+
+proc small(text) {
+    alloc b := string_bytes(text)
+    for i, c in b { if c >= 65 and c <= 90 { b[i] := c + 32 } }
+    return bytes_to_string(b)
+}
+
+# "Remote.Origin.URL" as it is kept: none if it is no name.
+proc normal(name) {
+    alloc first := str_find(name, ".")
+    alloc last := length(name) - 1
+    loop last >= 0 and name[last] != "." { last -= 1 }
+    if first <= 0 or last == length(name) - 1 { return none }
+    if not is_letter(name[last + 1]) { return none }
+    for c in name[last + 1:] { if not (is_letter(c) or is_digit(c) or c == "-") { return none } }
+    for c in name[:first] { if not (is_letter(c) or is_digit(c) or c == "-") { return none } }
+    if first == last { return small(name) }
+    return small(name[:first]) + name[first:last] + small(name[last:])
+}
+
+# === reading ================================================================
+
+# The settings in a text, with the lines [from, to) that each stands in. A
+# section has the name "" and stands there with its own name in `section`.
+proc parse(text, file) {
+    alloc out := []
+    alloc bad := parse_into(text, out)
+    if bad != none { say.die(f"bad config line {bad + 1} in file {file}") }
+    return out
+}
+
+# The same into a list. Returns the line that cannot be understood, or none.
+proc parse_into(text, out) {
+    alloc p := {at: 0, line: 0, bad: none}
+    try { parse_all(text, out, p) } except e { if p.bad == none { raise(e) } }
+    return p.bad
+}
+
+proc parse_all(text, out, p) {
+    alloc n := length(text)
+    alloc section := none
+
+    proc wrong(line) {
+        p.bad := line
+        raise("not a setting")
+    }
+
+    # The value from here to the end of the line, which "\" makes longer.
+    proc value() {
+        alloc from := p.line
+        alloc parts := ""
+        alloc blanks := ""             # may be the end, which does not count
+        alloc quoted := false
+        loop p.at < n {
+            alloc c := text[p.at]
+            p.at += 1
+            if c == "\r" and p.at < n and text[p.at] == "\n" { continue }
+            if c == "\n" {
+                if quoted { wrong(from) }
+                p.at -= 1
+                break
+            }
+            if not quoted and is_space(c) {
+                if parts != "" { blanks += c }
+                continue
+            }
+            if not quoted and (c == "#" or c == ";") {
+                loop p.at < n and text[p.at] != "\n" { p.at += 1 }
+                break
+            }
+            parts += blanks
+            blanks := ""
+            if c == "\\" {
+                if p.at >= n { wrong(from) }
+                c := text[p.at]
+                p.at += 1
+                if c == "\r" and p.at < n and text[p.at] == "\n" {
+                    c := "\n"
+                    p.at += 1
+                }
+                if c == "\n" {
+                    p.line += 1
+                    continue
+                }
+                if c == "t" { parts += "\t" } elif c == "n" { parts += "\n" } elif c == "b" { parts += "\b" } elif c == "\\" or c == "\"" { parts += c } else { wrong(from) }
+                continue
+            }
+            if c == "\"" { quoted := not quoted } else { parts += c }
+        }
+        if quoted { wrong(from) }
+        return parts
+    }
+
+    if length(text) > 0 and text[0] == "\u{feff}" { p.at := 1 }
+    loop p.at < n {
+        alloc c := text[p.at]
+        if c == "\n" {
+            p.line += 1
+            p.at += 1
+        } elif is_space(c) or c == "\r" {
+            p.at += 1
+        } elif c == "#" or c == ";" {
+            loop p.at < n and text[p.at] != "\n" { p.at += 1 }
+        } elif c == "[" {
+            p.at += 1
+            alloc from := p.at
+            loop p.at < n and (is_letter(text[p.at]) or is_digit(text[p.at]) or text[p.at] == "-" or text[p.at] == ".") { p.at += 1 }
+            section := small(text[from:p.at])
+            if p.at < n and is_space(text[p.at]) {
+                loop p.at < n and is_space(text[p.at]) { p.at += 1 }
+                if p.at >= n or text[p.at] != "\"" { wrong(p.line) }
+                p.at += 1
+                section += "."
+                loop true {
+                    if p.at >= n or text[p.at] == "\n" { wrong(p.line) }
+                    if text[p.at] == "\"" { break }
+                    if text[p.at] == "\\" { p.at += 1 }
+                    if p.at < n { section += text[p.at] }
+                    p.at += 1
+                }
+                p.at += 1
+            }
+            if p.at >= n or text[p.at] != "]" { wrong(p.line) }
+            p.at += 1
+            append(out, {name: "", section: section, from: p.line, to: p.line + 1})
+        } elif is_letter(c) and section != none {
+            alloc from := p.at
+            alloc line := p.line
+            loop p.at < n and (is_letter(text[p.at]) or is_digit(text[p.at]) or text[p.at] == "-") { p.at += 1 }
+            alloc name := section + "." + small(text[from:p.at])
+            loop p.at < n and is_space(text[p.at]) { p.at += 1 }
+            alloc v := none
+            if p.at < n and text[p.at] == "=" {
+                p.at += 1
+                v := value()
+            } elif p.at < n and text[p.at] != "\n" and text[p.at] != "\r" and text[p.at] != "#" and text[p.at] != ";" {
+                wrong(p.line)
+            }
+            append(out, {name: name, section: section, value: v, from: line, to: p.line + 1})
+        } else {
+            wrong(p.line)
+        }
+    }
+}
+
+proc text_of(path) {
+    if not file_exists(path) or is_dir(path) { return none }
+    try { return read_file(path) } except e {
+        say.warning(f"unable to access '{path}': {cmd.why(e)}")
+        return none
+    }
+}
+
+proc home() { return has_env("HOME") ? env_get("HOME") : "" }
+
+proc has_env(name) { return env_get(name) != none }
+
+# "~/x" and "~ada/x" as a path.
+proc spread(path) {
+    if path == "" or path[0] != "~" { return path }
+    alloc slash := str_find(path, "/")
+    alloc who := slash < 0 ? path[1:] : path[1:slash]
+    alloc rest := slash < 0 ? "" : path[slash:]
+    if who == "" { return home() + rest }
+    alloc p := users.person(users.read(""), who)
+    return p == none ? path : p.home + rest
+}
+
+proc folder(path) {
+    alloc at := length(path) - 1
+    loop at >= 0 and path[at] != "/" { at -= 1 }
+    return at < 0 ? "." : path[:at]
+}
+
+# Whether what stands under [includeIf "..."] counts here.
+proc holds(condition, file) {
+    alloc kind := condition[:7] == "gitdir:" ? 7 : condition[:9] == "gitdir/i:" ? 9 : condition[:9] == "onbranch:" ? -9 : 0
+    if kind == 0 { return false }
+    if kind < 0 {
+        if st.branch == none { return false }
+        alloc branch := st.branch()
+        alloc form := condition[9:]
+        if form != "" and form[length(form) - 1] == "/" { form += "**" }
+        return branch != none and wild(form, branch, false)
+    }
+    if st.dir == none { return false }
+    alloc form := condition[kind:]
+    if form[:2] == "~/" { form := spread(form) }
+    if form[:2] == "./" { form := folder(file) + form[1:] } elif form == "" or form[0] != "/" { form := "**/" + form }
+    if form[length(form) - 1] == "/" { form += "**" }
+    return wild(form, st.dir, kind == 9)
+}
+
+# As in .gitignore: "*" stays in a folder, "**" does not.
+proc wild(form, name, fold) { return wilds.fits(string_bytes(form), string_bytes(name), true, fold) }
+
+proc take(file, scope, depth) {
+    alloc text := text_of(file)
+    if text == none { return false }
+    if depth > 10 { say.die("exceeded maximum include depth (10) while including\n\t" + file) }
+    for s in parse(text, file) {
+        if s.name == "" { continue }
+        append(st.list, {name: s.name, value: s.value, file: file, scope: scope, line: s.from + 1})
+        alloc path := none
+        if s.name == "include.path" { path := s.value }
+        if s.name[:10] == "includeif." and s.name[length(s.name) - 5:] == ".path" and holds(s.name[10:length(s.name) - 5], file) { path := s.value }
+        if path != none {
+            path := spread(path)
+            take(path != "" and path[0] == "/" ? path : folder(file) + "/" + path, scope, depth + 1)
+        }
+    }
+    return true
+}
+
+proc system_file() { return has_env("GIT_CONFIG_SYSTEM") ? env_get("GIT_CONFIG_SYSTEM") : "/etc/gitconfig" }
+
+# Both files of the user; the second is the older place, and wins.
+proc user_files() {
+    if has_env("GIT_CONFIG_GLOBAL") { return [env_get("GIT_CONFIG_GLOBAL")] }
+    alloc out := []
+    if has_env("XDG_CONFIG_HOME") and env_get("XDG_CONFIG_HOME") != "" {
+        append(out, env_get("XDG_CONFIG_HOME") + "/git/config")
+    } elif home() != "" {
+        append(out, home() + "/.config/git/config")
+    }
+    if home() != "" { append(out, home() + "/.gitconfig") }
+    return out
+}
+
+# "a.b=c", as -c has it.
+proc give(text) {
+    alloc eq := str_find(text, "=")
+    alloc name := normal(eq < 0 ? text : text[:eq])
+    if name == none { say.die(f"bogus config parameter: {text}") }
+    append(st.given, {name: name, value: eq < 0 ? none : text[eq + 1:]})
+}
+
+# Reads all of them. `dir` is the repository's own folder, or none.
+proc load(dir, common) {
+    st.dir := dir
+    st.common := common
+    st.list := []
+    st.names := none
+    if env_get("GIT_CONFIG_NOSYSTEM") == none { take(system_file(), "system", 0) }
+    for file in user_files() { take(file, "global", 0) }
+    if common != none {
+        take(common + "/config", "local", 0)
+        if is_yes_word(last_of("extensions.worktreeconfig")) { take(dir + "/config.worktree", "worktree", 0) }
+    }
+    if has_env("GIT_CONFIG_COUNT") {
+        for i in 0..int(env_get("GIT_CONFIG_COUNT")) {
+            alloc name := normal(env_get(f"GIT_CONFIG_KEY_{i}") ?? "")
+            if name == none { say.die(f"missing config key GIT_CONFIG_KEY_{i}") }
+            append(st.list, {name: name, value: env_get(f"GIT_CONFIG_VALUE_{i}"), file: "", scope: "command", line: 0})
+        }
+    }
+    for s in st.given { append(st.list, {name: s.name, value: s.value, file: "", scope: "command", line: 0}) }
+    st.names := none
+}
+
+proc last_of(name) {
+    for i in 0..length(st.list) {
+        alloc s := st.list[length(st.list) - 1 - i]
+        if s.name == name { return s.value == none ? "true" : s.value }
+    }
+    return none
+}
+
+# === asking =================================================================
+
+proc by_name() {
+    if st.names == none {
+        st.names := {}
+        for s in st.list {
+            if has_key(st.names, s.name) { append(st.names[s.name], s.value) } else { st.names[s.name] := [s.value] }
+        }
+    }
+    return st.names
+}
+
+# What is set in a section, such as "skiplist" in "fsck".
+proc below(section) {
+    alloc n := length(section) + 1
+    return [name[n:] for name in dict_keys(by_name()) if name[:n] == section + "." and str_find(name, ".", n) < 0]
+}
+
+proc has(name) { return has_key(by_name(), name) }
+
+# What only the settings of this work folder say, config.worktree, and what is
+# given for this one run.
+proc own(name) {
+    alloc out := none
+    for s in st.list { if s.name == name and (s.scope == "worktree" or s.scope == "command") { out := s.value ?? "true" } }
+    return out
+}
+
+# All values of a setting, the last one counts most.
+proc all(name) { return has(name) ? st.names[name] : [] }
+
+# Its value, or `usual`.
+proc get(name, usual) {
+    if not has(name) { return usual }
+    alloc list := st.names[name]
+    alloc v := list[length(list) - 1]
+    return v == none ? "" : v
+}
+
+proc is_yes_word(v) {
+    if v == none { return false }
+    v := small(v)
+    return v == "true" or v == "yes" or v == "on" or v == "1"
+}
+
+# true or false, none when it is neither.
+proc truth(v) {
+    if v == none { return true }
+    v := small(v)
+    if v == "true" or v == "yes" or v == "on" { return true }
+    if v == "false" or v == "no" or v == "off" or v == "" { return false }
+    alloc n := number(v)
+    return n == none ? none : n != 0
+}
+
+proc yes(name, usual) {
+    if not has(name) { return usual }
+    alloc list := st.names[name]
+    alloc v := truth(list[length(list) - 1])
+    if v == none { say.die(f"bad boolean config value '{list[length(list) - 1]}' for '{name}'") }
+    return v
+}
+
+# 12, 12k, 12m, 12g; none if it is no number.
+proc number(text) {
+    if text == "" { return none }
+    alloc by := 1
+    alloc c := small(text[length(text) - 1])
+    if c == "k" { by := 1024 } elif c == "m" { by := 1048576 } elif c == "g" { by := 1073741824 }
+    if by != 1 { text := text[:length(text) - 1] }
+    alloc sign := 1
+    if text != "" and (text[0] == "-" or text[0] == "+") {
+        if text[0] == "-" { sign := -1 }
+        text := text[1:]
+    }
+    if text == "" { return none }
+    # as in C: 022 is octal and 0x1f hexadecimal
+    alloc n := 0
+    alloc base := 10
+    if small(text[:2]) == "0x" and length(text) > 2 {
+        base := 16
+        text := text[2:]
+    } elif text[0] == "0" { base := 8 }
+    for c in small(text) {
+        alloc d := is_digit(c) ? ascii(c) - 48 : c >= "a" and c <= "f" ? ascii(c) - 87 : 99
+        if d >= base { return none }
+        n := n * base + d
+    }
+    return n * by * sign
+}
+
+proc count(name, usual) {
+    if not has(name) { return usual }
+    alloc v := number(get(name, ""))
+    if v == none { say.die(f"bad numeric config value '{get(name, "")}' for '{name}': invalid unit") }
+    return v
+}
+
+# How hard to compress, from 0 to 9, or -1 for as usual.
+proc level(name) {
+    for n in [name, "core.compression"] {
+        if not has(n) { continue }
+        alloc v := count(n, -1)
+        if v < -1 or v > 9 { say.die(f"bad {n == "pack.compression" ? "pack" : "zlib"} compression level {v}") }
+        return v
+    }
+    return -1
+}
+
+proc path(name, usual) { return has(name) ? spread(get(name, "")) : usual }
+
+# A hint that can be turned off by its name.
+proc advise(name, text) {
+    alloc said := get("advice." + small(name), none)
+    if said != none and truth(said) == false { return none }
+    say.hint(text + (said == none ? f"\nDisable this message with \"git config advice.{name} false\"" : ""))
+}
+
+# The names of what stands between the first and the last part, as the remotes
+# in "remote.origin.url", in the order in which they first came.
+proc parts(section) {
+    alloc seen := {}
+    alloc n := length(section)
+    for name in dict_keys(by_name()) {
+        if name[:n + 1] == section + "." {
+            alloc last := length(name) - 1
+            loop name[last] != "." { last -= 1 }
+            if last > n { seen[name[n + 1:last]] := true }
+        }
+    }
+    return dict_keys(seen)
+}
+
+# === writing ================================================================
+
+# A value as it stands in a file.
+proc written(v) {
+    alloc quoted := v != "" and (is_space(v[0]) or is_space(v[length(v) - 1]))
+    alloc out := ""
+    for c in v {
+        if c == "#" or c == ";" { quoted := true }
+        out += c == "\n" ? "\\n" : c == "\t" ? "\\t" : c == "\b" ? "\\b" : c == "\"" ? "\\\"" : c == "\\" ? "\\\\" : c
+    }
+    return quoted ? f"\"{out}\"" : out
+}
+
+# [section, key] of a name.
+proc split(name) {
+    alloc last := length(name) - 1
+    loop name[last] != "." { last -= 1 }
+    return [name[:last], name[last + 1:]]
+}
+
+proc head(section) {
+    alloc dot := str_find(section, ".")
+    if dot < 0 { return f"[{section}]" }
+    alloc out := ""
+    for c in section[dot + 1:] { out += c == "\"" or c == "\\" ? "\\" + c : c }
+    return f"[{section[:dot]} \"{out}\"]"
+}
+
+proc lines_of(text) {
+    alloc out := []
+    alloc from := 0
+    loop from < length(text) {
+        alloc end := str_find(text, "\n", from)
+        if end < 0 { end := length(text) }
+        append(out, text[from:end])
+        from := end + 1
+    }
+    return out
+}
+
+# Writes a file anew: `change` gets its lines and its settings, and returns the
+# lines that it should have, or none if nothing changes.
+proc edit(file, change) {
+    alloc info := file_info(file, true)
+    alloc real := info != none and file_info(file).kind == "link" ? cmd.whole_path(file) : file
+    alloc lock := locks.take(real, "config file")
+    alloc text := info == none ? "" : read_file(file)
+    alloc lines := change(lines_of(text), parse(text, file))
+    if lines == none {
+        locks.drop(lock)
+        return false
+    }
+    locks.write(lock, length(lines) == 0 ? "" : list_join(lines, "\n") + "\n")
+    if info != none { chmod(real + ".lock", info.mode) }
+    locks.keep(lock)
+    return true
+}
+
+# A line of a file without the setting in it: what stands before it, as in
+# "[user] name = Ada", stays.
+proc before(line, key) {
+    alloc end := str_find(line, "]")
+    return line != "" and line[0] == "[" and end >= 0 ? line[:end + 1] : none
+}
+
+# Sets a name. `which(value)` says which of the present ones are replaced, none
+# stands for a new one beside them. `key` is the last part as it was typed.
+# Returns false if nothing could be replaced and that was asked for.
+proc set(file, as_given, value, which) {
+    alloc name := normal(as_given)
+    alloc [section, _] := split(name)
+    alloc [shown, key] := split(as_given)
+    alloc line := "\t" + key + " = " + written(value)
+    edit(file, proc(lines, settings) {
+        alloc out := []
+        alloc hit := []
+        if which != none { hit := [s for s in settings if s.name == name and which(s.value == none ? "" : s.value)] }
+        if length(hit) > 0 {
+            alloc at := 0
+            for i, s in hit {
+                loop at < s.from {
+                    append(out, lines[at])
+                    at += 1
+                }
+                alloc rest := before(lines[at], key)
+                if rest != none { append(out, rest) }
+                at := s.to
+                if i == length(hit) - 1 { append(out, line) }
+            }
+            return [*out, *lines[at:]]
+        }
+        # after the last setting of the last section of that name
+        alloc last := -1
+        for s in settings { if s.section == section { last := s.to } }
+        if last < 0 {
+            append(lines, head(shown))
+            append(lines, line)
+            return lines
+        }
+        return [*lines[:last], line, *lines[last:]]
+    })
+}
+
+# One value for a setting, whatever it was before: "core.fileMode".
+proc put(file, name, value) {
+    set(file, name, value, proc(old) { return true })
+}
+
+# Takes the ones away that `which` names; a section that is empty then goes too.
+# Returns how many there were.
+proc unset(file, name, which) {
+    alloc [section, _] := split(name)
+    alloc found := {count: 0}
+    edit(file, proc(lines, settings) {
+        alloc gone := {}
+        for s in settings {
+            if s.name == name and which(s.value == none ? "" : s.value) {
+                found.count += 1
+                s.gone := true
+                for i in s.from..s.to { gone[f"{i}"] := before(lines[i], "") }
+            }
+        }
+        if found.count == 0 { return none }
+        # sections with nothing left, not even a comment
+        for i, s in settings {
+            if s.name != "" or s.section != section { continue }
+            alloc empty := true
+            alloc touched := false
+            alloc j := i + 1
+            loop j < length(settings) and settings[j].name != "" {
+                if has_key(settings[j], "gone") { touched := true } else { empty := false }
+                j += 1
+            }
+            alloc end := j < length(settings) ? settings[j].from : length(lines)
+            if not empty or not touched { continue }
+            for k in s.from..end {
+                if k > s.from and not has_key(gone, f"{k}") and blank(lines[k]) != true { empty := false }
+                if k > 0 and k == s.from and comment(lines[k - 1]) { empty := false }
+            }
+            if empty { for k in s.from..end { gone[f"{k}"] := none } }
+        }
+        alloc out := []
+        for i, line in lines {
+            if not has_key(gone, f"{i}") { append(out, line) } elif gone[f"{i}"] != none { append(out, gone[f"{i}"]) }
+        }
+        return out
+    })
+    return found.count
+}
+
+proc blank(line) {
+    for c in line { if not is_space(c) and c != "\r" { return false } }
+    return true
+}
+
+proc comment(line) {
+    for c in line { if not is_space(c) { return c == "#" or c == ";" } }
+    return false
+}
+
+# Makes a second section like one that is there.
+proc copy(file, old, new) {
+    if text_of(file) == none { return false }
+    alloc found := {count: 0}
+    edit(file, proc(lines, settings) {
+        alloc heads := [s for s in settings if s.name == ""]
+        alloc out := [*lines]
+        for i, s in heads {
+            if s.section != old { continue }
+            found.count += 1
+            out := [*out, head(new), *lines[s.from + 1:i + 1 < length(heads) ? heads[i + 1].from : length(lines)]]
+        }
+        return found.count == 0 ? none : out
+    })
+    return found.count > 0
+}
+
+# Gives a section another name, or takes it away when `new` is none.
+proc rename(file, old, new) {
+    alloc found := {count: 0}
+    if text_of(file) == none { return false }
+    edit(file, proc(lines, settings) {
+        alloc out := []
+        alloc heads := [s for s in settings if s.name == ""]
+        alloc from := 0
+        for i, s in heads {
+            if s.section != old { continue }
+            found.count += 1
+            out := [*out, *lines[from:s.from]]
+            if new == none {
+                from := i + 1 < length(heads) ? heads[i + 1].from : length(lines)
+            } else {
+                append(out, head(new))
+                from := s.from + 1
+            }
+        }
+        return found.count == 0 ? none : [*out, *lines[from:]]
+    })
+    return found.count > 0
+}
+
+# --- settings for some addresses only ------------------------------------------
+
+# How well an address fits "https://*.example.org/path": the length of what
+# they have in common, -1 if it does not fit.
+proc address_fits(form, address) {
+    alloc a := parts_of(form)
+    alloc b := parts_of(address)
+    if a == none or b == none or a.kind != b.kind or a.port != b.port { return -1 }
+    if a.user != "" and a.user != b.user { return -1 }
+    alloc x := cut(a.host)
+    alloc y := cut(b.host)
+    if length(x) != length(y) { return -1 }
+    alloc score := 1
+    for i, part in x {
+        if part == "*" { continue }
+        if part != y[i] { return -1 }
+        score += length(part) + 1
+    }
+    alloc path := a.path
+    loop path != "" and path[length(path) - 1] == "/" { path := path[:length(path) - 1] }
+    if b.path[:length(path)] != path or (length(b.path) > length(path) and b.path[length(path)] != "/") { return -1 }
+    return score * 1000 + length(path) * 2 + (a.user == "" ? 0 : 1)
+}
+
+# The settings of a section that are for this address, in their order: those of
+# http.<address>.proxy, and those of http.proxy for all of them. `every` leaves
+# in what a setting before them says for fewer addresses: [key, setting].
+proc matching(list, section, address, every) {
+    alloc out := []
+    alloc best := {}
+    for s in list {
+        if s.name[:length(section) + 1] != section + "." { continue }
+        alloc rest := s.name[length(section) + 1:]
+        alloc at := length(rest) - 1
+        loop at >= 0 and rest[at] != "." { at -= 1 }
+        alloc key := rest[at + 1:]
+        alloc size := at <= 0 ? 0 : address_fits(rest[:at], address)
+        if size < 0 { continue }
+        if not every and has_key(best, key) { if best[key] > size { continue } }
+        best[key] := size
+        append(out, [key, s])
+    }
+    return out
+}
+
+proc cut(host) {
+    alloc out := []
+    alloc part := ""
+    for c in host { if c == "." {
+        append(out, part)
+        part := ""
+    } else { part += c } }
+    append(out, part)
+    return out
+}
+
+# {kind, user, host, port, path} of an address, none if it is none.
+proc parts_of(address) {
+    alloc at := str_find(address, "://")
+    if at < 0 { return none }
+    alloc kind := small(address[:at])
+    alloc rest := address[at + 3:]
+    alloc slash := str_find(rest, "/")
+    alloc place := slash < 0 ? rest : rest[:slash]
+    alloc path := slash < 0 ? "/" : rest[slash:]
+    alloc user := ""
+    alloc sign := str_find(place, "@")
+    if sign >= 0 {
+        user := place[:sign]
+        place := place[sign + 1:]
+        alloc colon := str_find(user, ":")
+        if colon >= 0 { user := user[:colon] }
+    }
+    alloc colon := length(place) - 1
+    loop colon >= 0 and is_digit(place[colon]) { colon -= 1 }
+    alloc port := kind == "https" ? "443" : kind == "http" ? "80" : ""
+    if colon >= 0 and place[colon] == ":" {
+        if colon + 1 < length(place) { port := place[colon + 1:] }
+        place := place[:colon]
+    }
+    return {kind: kind, user: user, host: small(place), port: port, path: path}
+}

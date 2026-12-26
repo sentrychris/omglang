@@ -1,0 +1,358 @@
+;;;omg
+
+# tools/git/commands/stash.omg: stash
+
+import "../../unix/lib/cmd.omg" as cmd
+import "../changes.omg" as changes
+import "../choosing.omg" as choosing
+import "../config.omg" as config
+import "../index.omg" as index
+import "../names.omg" as names
+import "../options.omg" as options
+import "../paths.omg" as paths
+import "../refs.omg" as refs
+import "../repo.omg" as repo
+import "../say.omg" as say
+import "../sparse.omg" as sparse
+import "../stashing.omg" as stashing
+import "../store.omg" as store
+import "../switching.omg" as switching
+import "../three.omg" as three
+import "../trees.omg" as trees
+import "../work.omg" as work
+import "basics.omg" as basics
+import "difference.omg" as difference
+import "history.omg" as history
+import "moving.omg" as moving
+
+alloc PUSH := "stash [push [-p | --patch] [-S | --staged] [-k | --[no-]keep-index] [-q | --quiet]
+          [-u | --include-untracked] [-a | --all] [(-m | --message) <message>]
+          [--pathspec-from-file=<file> [--pathspec-file-nul]]
+          [--] [<pathspec>...]]"
+alloc ALL := "stash list [<log-options>]
+stash show [-u | --include-untracked | --only-untracked] [<diff-options>] [<stash>]
+stash drop [-q | --quiet] [<stash>]
+stash pop [--index] [-q | --quiet] [<stash>]
+stash apply [--index] [-q | --quiet] [<stash>]
+stash branch <branchname> [<stash>]
+" + PUSH + "
+stash save [-p | --patch] [-S | --staged] [-k | --[no-]keep-index] [-q | --quiet]
+          [-u | --include-untracked] [-a | --all] [<message>]
+stash clear
+stash create [<message>]
+stash store [(-m | --message) <message>] [-q | --quiet] <commit>"
+
+proc stash(words) {
+    repo.need_work()
+    if length(words) == 0 { return push(words, false) }
+    alloc rest := words[1:]
+    match words[0] {
+        case "push" { push(rest, true) }
+        case "save" { save(rest) }
+        case "list" { if refs.exists(stashing.STASH) { history.log(["--format=%gd: %gs", "-g", "--first-parent", "-m", *rest, stashing.STASH, "--"]) } }
+        case "show" { show(rest) }
+        case "drop" { drop(rest) }
+        case "pop" { apply(rest, true) }
+        case "apply" { apply(rest, false) }
+        case "branch" { branch(rest) }
+        case "clear" { clear(rest) }
+        case "create" { create(rest) }
+        case "store" { put(rest) }
+        else {
+            if words[0][:1] != "-" { say.die(f"subcommand wasn't specified; 'push' can't be assumed due to unexpected token '{words[0]}'") }
+            push(words, false)
+        }
+    }
+}
+
+proc wrong() { say.leave(1) }
+
+# --- putting aside -------------------------------------------------------------------------------
+
+alloc SPEC := "k,keep-index S,staged p,patch q,quiet u,include-untracked a,all m,message= pathspec-from-file= pathspec-file-nul"
+
+proc push(words, said) {
+    alloc o := options.read(words, SPEC, PUSH)
+    if length(o.rest) > 0 and not said and o.dash != 0 and o.patch != true { say.die(f"subcommand wasn't specified; 'push' can't be assumed due to unexpected token '{o.rest[0]}'") }
+    do_push(o, basics.from_file(o, o.rest), o.message ?? "")
+}
+
+proc save(words) {
+    alloc o := options.read_first(words, SPEC, "stash save [-p | --patch] [-S | --staged] [-k | --[no-]keep-index] [-q | --quiet]\n          [-u | --include-untracked] [-a | --all] [<message>]")
+    do_push(o, [], length(o.rest) > 0 ? list_join(o.rest, " ") : o.message ?? "")
+}
+
+proc do_push(o, list, text) {
+    alloc untracked := o.all == true ? "all" : o.include_untracked == true ? "yes" : ""
+    alloc staged := o.staged == true
+    if staged and untracked != "" {
+        say.err("Can't use --staged and --include-untracked or --all at the same time\n")
+        wrong()
+    }
+    alloc spec := paths.read(list)
+    index.load()
+    if length(list) > 0 {
+        for e in index.list() { paths.fits(spec, e.path) }
+        if untracked == "" {
+            alloc unknown := paths.all_unused(spec)
+            for word in unknown { say.error(f"pathspec '{word}' did not match any file(s) known to git") }
+            if length(unknown) > 0 {
+                say.err("Did you forget to 'git add'?\n")
+                wrong()
+            }
+        }
+    }
+    if o.patch == true and (staged or untracked != "") {
+        say.err(f"Can't use --patch and {staged ? "--staged" : "--include-untracked or --all"} at the same time\n")
+        wrong()
+    }
+    alloc made := stashing.create({spec: spec, text: text, untracked: untracked, staged: staged, choose: o.patch == true})
+    if made == "wrong" { wrong() }
+    if made == none and staged {
+        alloc some := stashing.create({spec: spec, text: "", untracked: "", staged: false, choose: false})
+        if some != none {
+            say.err("No staged changes\n")
+            wrong()
+        }
+    }
+    if made == none {
+        if o.quiet != true { cmd.line("No local changes to save") }
+        return none
+    }
+    if not stashing.keep(made.id, made.text) {
+        say.err("Cannot save the current status\n")
+        wrong()
+    }
+    if o.quiet != true { cmd.line("Saved working directory and index state " + made.text) }
+
+    # the changes go
+    alloc keep := o.keep_index == true or o.keep_index == none and staged
+    for path in made.untracked { work.remove(path) }
+    if staged {
+        without_staged(made)
+        return stashing.note_reset()
+    }
+    if o.patch == true {
+        choosing.take_back(made.head.tree, made.tree)
+        if o.keep_index == false { moving.reset(["-q"]) }
+        return none
+    }
+    if length(list) == 0 {
+        moving.reset(["--hard", "-q"])
+        if keep and made.index != made.head.tree {
+            alloc lock := index.take_lock()
+            index.load()
+            switching.force(made.index)
+            index.save(lock, work.still_same)
+        }
+        return none
+    }
+    alloc lock := index.take_lock()
+    index.load()
+    alloc back := keep ? made.index : made.head.tree
+    alloc there := {}
+    for f in changes.files_of(back, spec) { if paths.fits(spec, f[0]) { there[f[0]] := f } }
+    for x in [*changes.since(back, spec), *changes.in_index(back, spec)] {
+        if has_key(there, x.path) {
+            alloc f := there[x.path]
+            alloc e := index.entry(x.path, f[1], f[2], 0)
+            index.remove(x.path)
+            sparse.write(e)
+            index.put(e)
+        } else {
+            work.remove(x.path)
+            index.remove(x.path)
+        }
+    }
+    sparse.settle(false)
+    index.save(lock, work.still_same)
+}
+
+# Takes back only what was in the index; other changes stay in the files.
+proc without_staged(made) {
+    alloc lock := index.take_lock()
+    index.load()
+    alloc ready := []
+    for x in changes.between_trees(made.index, made.head.tree, paths.everything()) {
+        alloc e := index.find(x.path)
+        if e == none or work.compared(e)[0] == "same" or work.compared(e)[0] == "gone" {
+            append(ready, [x, none])
+            continue
+        }
+        alloc r := x.new_mode == 0 or x.old_mode == 0 ? none : three.merge(store.read(x.old, "blob"), work.content(x.path, work.info(x.path)), store.read(x.new, "blob"), three.usual())
+        if r == none or r.conflicts > 0 {
+            alloc before := cmd.lines_of(store.read(x.old, "blob"))
+            alloc after := cmd.lines_of(store.read(x.new, "blob"))
+            alloc first := 0
+            loop first < length(before) and first < length(after) and before[first] == after[first] { first += 1 }
+            say.error(f"patch failed: {x.path}:{first < 1 ? 1 : first}")
+            say.error(f"{x.path}: patch does not apply")
+            say.err("Cannot remove worktree changes\n")
+            wrong()
+        }
+        append(ready, [x, r.text])
+    }
+    for [x, text] in ready {
+        index.remove(x.path)
+        if x.new_mode == 0 {
+            work.remove(x.path)
+            continue
+        }
+        alloc e := index.entry(x.path, x.new_mode, x.new, 0)
+        work.write(text == none ? e : index.entry(x.path, x.new_mode, store.write("blob", text), 0))
+        index.put(e)
+    }
+    index.save(lock, work.still_same)
+}
+
+# --- which one ------------------------------------------------------------------------------------------
+
+# {name, n: its number in the list or none, id, s}
+proc chosen(list) {
+    if length(list) > 1 {
+        say.err("Too many revisions specified:" + list_join([" '" + w + "'" for w in list], "") + "\n")
+        wrong()
+    }
+    if length(list) == 0 and not refs.exists(stashing.STASH) {
+        say.err("No stash entries found.\n")
+        wrong()
+    }
+    alloc word := length(list) == 0 ? stashing.STASH + "@{0}" : names.is_number(list[0]) ? stashing.STASH + "@{" + list[0] + "}" : list[0]
+    alloc open := str_find(word, "@{")
+    alloc start := open < 0 ? word : word[:open]
+    alloc is_ours := start == "stash" or start == stashing.STASH
+    alloc n := not is_ours ? none : open < 0 ? 0 : names.is_number(word[open + 2:length(word) - 1]) ? int(word[open + 2:length(word) - 1]) : none
+    alloc id := none
+    if n != none {
+        alloc all := refs.log(stashing.STASH)
+        if length(all) > 0 and n >= length(all) { say.die(f"log for '{start}' only has {length(all)} entries") }
+        if length(all) > 0 { id := all[length(all) - 1 - n].new }
+    } else { id := names.find(word, "") }
+    if id == none {
+        say.error(f"{word} is not a valid reference")
+        wrong()
+    }
+    id := names.peel(id, "commit")
+    alloc s := id == none ? none : stashing.look(id)
+    if s == none { say.die(f"'{word}' is not a stash-like commit") }
+    return {name: word, n: n, id: id, s: s}
+}
+
+proc need_ours(x) {
+    if x.n == none {
+        say.error(f"'{x.name}' is not a stash reference")
+        wrong()
+    }
+}
+
+proc apply(words, pop) {
+    alloc o := options.read(words, "q,quiet index", f"stash {pop ? "pop" : "apply"} [--index] [-q | --quiet] [<stash>]")
+    alloc x := chosen(o.rest)
+    if pop { need_ours(x) }
+    alloc good := stashing.apply(x.s, o.index == true, o.quiet == true)
+    if o.quiet != true and good != none { put_status() }
+    if good != true {
+        if pop { cmd.line("The stash entry is kept in case you need it again.") }
+        cmd.st.code := 1
+        return none
+    }
+    if pop { do_drop(x, o.quiet == true) }
+}
+
+proc put_status() {
+    index.forget()
+    basics.show_status([])
+}
+
+proc drop(words) {
+    alloc o := options.read(words, "q,quiet", "stash drop [-q | --quiet] [<stash>]")
+    alloc x := chosen(o.rest)
+    need_ours(x)
+    do_drop(x, o.quiet == true)
+}
+
+proc do_drop(x, quiet) {
+    alloc id := stashing.drop(x.n)
+    if not quiet { cmd.line(f"Dropped {x.name} ({id})") }
+}
+
+proc clear(words) {
+    alloc o := options.read(words, "", "stash clear")
+    if length(o.rest) > 0 {
+        say.error("git stash clear with arguments is unimplemented")
+        wrong()
+    }
+    if refs.exists(stashing.STASH) { refs.remove([stashing.STASH]) }
+}
+
+proc create(words) {
+    alloc made := stashing.create({spec: paths.everything(), text: list_join(words, " "), untracked: "", staged: false, choose: false})
+    if made == "wrong" { wrong() }
+    if made != none { cmd.line(made.id) }
+}
+
+proc put(words) {
+    alloc o := options.read(words, "q,quiet m,message=", "stash store [(-m | --message) <message>] [-q | --quiet] <commit>")
+    if length(o.rest) != 1 {
+        if o.quiet != true { say.err("\"git stash store\" requires one <commit> argument\n") }
+        wrong()
+    }
+    alloc id := names.find(o.rest[0], "")
+    if id == none {
+        if o.quiet != true { say.err(f"Cannot update refs/stash with {o.rest[0]}\n") }
+        wrong()
+    }
+    id := names.peel(id, "commit")
+    if id == none or stashing.look(id) == none { say.die(f"'{id}' is not a stash-like commit") }
+    if not stashing.keep(id, o.message ?? "Created via \"git stash store\".") { wrong() }
+}
+
+proc branch(words) {
+    alloc o := options.read(words, "", "stash branch <branchname> [<stash>]")
+    if length(o.rest) == 0 {
+        say.err("No branch name specified\n")
+        wrong()
+    }
+    alloc x := chosen(o.rest[1:])
+    moving.checkout(["-b", o.rest[0], x.s.at])
+    index.forget()
+    alloc good := stashing.apply(x.s, true, false)
+    put_status()
+    if good != true {
+        cmd.st.code := 1
+        return none
+    }
+    if x.n != none { do_drop(x, false) }
+}
+
+# --- looking -------------------------------------------------------------------------------------------------
+
+proc show(words) {
+    alloc how := []
+    alloc list := []
+    alloc loose := config.yes("stash.showincludeuntracked", false) ? "too" : ""
+    alloc open := true
+    for w in words {
+        if w == "--" { open := false } elif open and (w == "-u" or w == "--include-untracked") { loose := "too" } elif open and w == "--no-include-untracked" { loose := "" } elif open and w == "--only-untracked" { loose := "only" } elif open and w[:1] == "-" { append(how, w) } else { append(list, w) }
+    }
+    alloc x := chosen(list)
+    if length(how) == 0 {
+        if config.yes("stash.showstat", true) { append(how, "--stat") }
+        if config.yes("stash.showpatch", false) { append(how, "-p") }
+        if length(how) == 0 { return none }
+    }
+    alloc from := x.s.base
+    alloc to := x.s.tree
+    if x.s.untracked != none and loose != "" {
+        if loose == "only" {
+            from := trees.EMPTY
+            to := x.s.untracked
+        } else {
+            index.read_tree(to)
+            for f in changes.files_of(x.s.untracked, paths.everything()) { index.put(index.entry(f[0], f[1], f[2], 0)) }
+            to := index.write_tree()
+            index.forget()
+        }
+    } elif loose == "only" { to := from }
+    difference.diff([*how, from, to])
+}

@@ -1,0 +1,457 @@
+;;;omg
+
+# tools/git/status.omg: how things stand, for people and for scripts
+
+import "../unix/lib/cmd.omg" as cmd
+import "changes.omg" as changes
+import "colours.omg" as colours
+import "columns.omg" as columns
+import "commits.omg" as commits
+import "config.omg" as config
+import "files.omg" as files
+import "ids.omg" as ids
+import "index.omg" as index
+import "modes.omg" as modes
+import "names.omg" as names
+import "patch.omg" as patch
+import "paths.omg" as paths
+import "refs.omg" as refs
+import "repo.omg" as repo
+import "sparse.omg" as sparse
+import "store.omg" as store
+import "work.omg" as work
+
+# --- what is going on -----------------------------------------------------------------------
+
+proc has(name) { return file_exists(repo.st.dir + "/" + name) }
+
+proc first_line(name) {
+    if not has(name) { return "" }
+    alloc text := read_file(repo.st.dir + "/" + name)
+    alloc end := str_find(text, "\n")
+    return end < 0 ? text : text[:end]
+}
+
+# {merge, pick, revert, rebase: folder or none, am, bisect}
+proc going_on() {
+    alloc out := {merge: has("MERGE_HEAD"), pick: has("CHERRY_PICK_HEAD"), revert: has("REVERT_HEAD"), rebase: none, am: false, bisect: has("BISECT_LOG")}
+    if has("rebase-merge") { out.rebase := "rebase-merge" } elif has("rebase-apply") { if has("rebase-apply/applying") { out.am := true } else { out.rebase := "rebase-apply" } }
+    return out
+}
+
+# The whole name of what a branch follows, or none.
+proc followed(branch) {
+    alloc up := names.upstream(refs.short(branch))
+    return up == none ? none : up.ref
+}
+
+# How something stands to its branch elsewhere: {name, full, ahead, behind,
+# gone}, or none when it has none.
+proc against(branch) {
+    if branch == none { return none }
+    alloc up := followed(branch)
+    if up == none { return none }
+    alloc there := refs.id(up)
+    alloc here := refs.id(branch)
+    if there == none { return {name: refs.short(up), full: up, ahead: 0, behind: 0, gone: true} }
+    if here == none { return none }
+    alloc d := commits.distance(here, there)
+    return {name: refs.short(up), full: up, ahead: d[0], behind: d[1], gone: false}
+}
+
+proc told(up) {
+    if up == none { return "" }
+    alloc help := config.yes("advice.statushints", true)
+    if up.gone { return f"Your branch is based on '{up.name}', but the upstream is gone.\n" + (help ? "  (use \"git branch --unset-upstream\" to fixup)\n" : "") }
+    if up.ahead == 0 and up.behind == 0 { return f"Your branch is up to date with '{up.name}'.\n" }
+    if up.behind == 0 { return f"Your branch is ahead of '{up.name}' by {up.ahead} commit{up.ahead == 1 ? "" : "s"}.\n" + (help ? "  (use \"git push\" to publish your local commits)\n" : "") }
+    if up.ahead == 0 { return f"Your branch is behind '{up.name}' by {up.behind} commit{up.behind == 1 ? "" : "s"}, and can be fast-forwarded.\n" + (help ? "  (use \"git pull\" to update your local branch)\n" : "") }
+    return f"Your branch and '{up.name}' have diverged,\nand have {up.ahead} and {up.behind} different commits each, respectively.\n" + (help ? "  (use \"git pull\" if you want to integrate the remote branch with yours)\n" : "")
+}
+
+# --- finding out ---------------------------------------------------------------------------------
+
+# How a path stands that is being merged: "DD", "AU", "UD", "UA", "DU", "AA"
+# or "UU".
+proc pair(path) {
+    alloc bits := (index.at_stage(path, 1) == none ? 0 : 1) | (index.at_stage(path, 2) == none ? 0 : 2) | (index.at_stage(path, 3) == none ? 0 : 4)
+    return ["", "DD", "AU", "UD", "UA", "DU", "AA", "UU"][bits]
+}
+
+# Everything that a status says. `how`: {spec, untracked: "no", "normal" or
+# "all", ignored: "no", "traditional" or "matching", tree: the tree that the
+# index is compared with, or none for that of HEAD, renames}.
+proc find(how) {
+    alloc head := refs.id("HEAD")
+    alloc tree := how.tree ?? (head == none ? "" : commits.read(head).tree)
+    alloc s := {branch: refs.head_branch(), head: head, staged: [], changed: [], merging: [], new: [], ignored: [], how: how}
+    for c in changes.in_index(tree, how.spec) { if c.status != "U" { append(s.staged, c) } }
+    for c in changes.in_work(how.spec) { if c.status == "U" { append(s.merging, c.path) } else { append(s.changed, c) } }
+    if how.renames != "no" {
+        s.staged := changes.with_names(s.staged, how.likeness, how.renames == "copies", how.limit, true, [])
+        s.changed := changes.with_names(s.changed, how.likeness, how.renames == "copies", how.limit, true, [])
+    }
+    if how.untracked != "no" {
+        alloc o := files.others(how.spec, {all: how.untracked == "all", ignored: how.ignored == "no" ? "" : how.ignored == "matching" ? "whole" : "too", empty: false})
+        s.new := o.new
+        s.ignored := o.ignored
+    }
+    return s
+}
+
+proc usual() {
+    alloc renames := config.get("status.renames", config.get("diff.renames", "true"))
+    alloc untracked := config.get("status.showuntrackedfiles", "normal")
+    if untracked == "true" or untracked == "yes" { untracked := "normal" } elif untracked == "false" { untracked := "no" }
+    return {spec: paths.everything(), untracked: untracked, ignored: "no", tree: none,
+        renames: renames == "copies" or renames == "copy" ? "copies" : config.truth(renames) == false ? "no" : "yes",
+        likeness: changes.ALL // 2, limit: config.count("status.renamelimit", config.count("diff.renamelimit", 1000)), amend: false, committing: false, quiet: false, ahead: config.yes("status.aheadbehind", true), columns: columns.wish("status", none)}
+}
+
+# --- in many words ----------------------------------------------------------------------------------
+
+alloc BOTH := {"DD": "both deleted:", "AU": "added by us:", "UD": "deleted by them:", "UA": "added by them:", "DU": "deleted by us:", "AA": "both added:", "UU": "both modified:"}
+alloc KINDS := {"A": "new file:", "C": "copied:", "D": "deleted:", "M": "modified:", "R": "renamed:", "T": "typechange:", "U": "unmerged:"}
+
+proc wide(text, n) {
+    loop length(text) < n { text += " " }
+    return text
+}
+
+proc line(text) { cmd.text(text + "\n") }
+
+# A path as the user would type it, in quotes when it has to be.
+proc shown(path) {
+    alloc p := config.yes("status.relativepaths", true) ? repo.from_here(path) : path
+    return patch.name(p == "" ? "./" : p)
+}
+
+proc put_long(s) {
+    alloc help := not s.how.quiet and config.yes("advice.statushints", true)
+    alloc now := going_on()
+    alloc how := s.how
+    if s.branch != none {
+        if now.rebase == none { line("On branch " + colours.paint("status.branch", refs.short(s.branch))) } else { line("On branch " + refs.short(s.branch)) }
+    } elif now.rebase != none and has(now.rebase + "/interactive") {
+        line(colours.paint("status.nobranch", "interactive rebase in progress; onto ") + names.short(first_line(now.rebase + "/onto")))
+    } elif now.rebase != none {
+        line(colours.paint("status.nobranch", "rebase in progress; onto ") + names.short(first_line(now.rebase + "/onto")))
+    } elif s.head == none { line("Not currently on any branch.") } else {
+        alloc from := names.detached_at()
+        line(colours.paint("status.nobranch", from == none ? "Not currently on any branch." : from[1] == s.head ? "HEAD detached at " : "HEAD detached from ") + (from == none ? "" : from[0]))
+    }
+    if s.branch != none and how.ahead {
+        alloc text := told(against(s.branch))
+        if text != "" { line(text[:length(text) - 1] + "\n") }
+    }
+    put_state(s, now, help)
+    alloc share := sparse.share()
+    if share != none { line(f"You are in a sparse checkout with {share}% of tracked files present.\n") }
+    if s.head == none and not how.amend { line(how.committing ? "\nInitial commit\n" : "\nNo commits yet\n") }
+
+    alloc conflicts := length(s.merging) > 0
+    if length(s.staged) > 0 {
+        line("Changes to be committed:")
+        if help and (s.head == none or not now.merge and not now.pick) { line(s.head == none ? "  (use \"git rm --cached <file>...\" to unstage)" : how.amend ? "  (use \"git restore --source=HEAD^1 --staged <file>...\" to unstage)" : "  (use \"git restore --staged <file>...\" to unstage)") }
+        for c in s.staged { put_change(c, "status.added") }
+        line("")
+    }
+    if conflicts {
+        line("Unmerged paths:")
+        if help {
+            if s.head == none { line("  (use \"git rm --cached <file>...\" to unstage)") } elif not now.merge and not now.pick { line("  (use \"git restore --staged <file>...\" to unstage)") }
+            alloc gone := false
+            alloc both_gone := false
+            alloc other := false
+            for p in s.merging {
+                alloc k := pair(p)
+                if k == "DD" { both_gone := true } elif k == "UD" or k == "DU" { gone := true } else { other := true }
+            }
+            if gone or both_gone and other { line("  (use \"git add/rm <file>...\" as appropriate to mark resolution)") } elif both_gone { line("  (use \"git rm <file>...\" to mark resolution)") } else { line("  (use \"git add <file>...\" to mark resolution)") }
+        }
+        for p in s.merging { cmd.text("\t" + colours.paint("status.unmerged", wide(BOTH[pair(p)], 17) + shown(p)) + "\n") }
+        line("")
+    }
+    if length(s.changed) > 0 {
+        alloc gone := false
+        for c in s.changed { if c.status == "D" { gone := true } }
+        line("Changes not staged for commit:")
+        if help {
+            line(f"  (use \"git add{gone ? "/rm" : ""} <file>...\" to update what will be committed)")
+            line("  (use \"git restore <file>...\" to discard changes in working directory)")
+            if length([c for c in s.changed if changes.is_dirty(c)]) > 0 { line("  (commit or discard the untracked or modified content in submodules)") }
+        }
+        for c in s.changed { put_change(c, "status.changed") }
+        line("")
+    }
+    if how.untracked != "no" {
+        if length(s.new) > 0 { put_names("Untracked files:", "add", s.new, help, how.columns) }
+        if length(s.ignored) > 0 { put_names("Ignored files:", "add -f", s.ignored, help, how.columns) }
+    } elif length(s.staged) > 0 {
+        line("Untracked files not listed" + (help ? " (use -u option to show untracked files)" : ""))
+    }
+}
+
+# And the line that says why there is nothing to commit.
+proc put_nothing(s) {
+    alloc help := not s.how.quiet and config.yes("advice.statushints", true)
+    alloc how := s.how
+    alloc conflicts := length(s.merging) > 0
+    if how.quiet or length(s.staged) > 0 or going_on().merge and not conflicts { return none }
+    if conflicts or length(s.changed) > 0 {
+        line("no changes added to commit" + (help ? " (use \"git add\" and/or \"git commit -a\")" : ""))
+    } elif length(s.new) > 0 {
+        line("nothing added to commit but untracked files present" + (help ? " (use \"git add\" to track)" : ""))
+    } elif s.head == none {
+        line("nothing to commit" + (help ? " (create/copy files and use \"git add\" to track)" : ""))
+    } elif how.untracked == "no" {
+        line("nothing to commit" + (help ? " (use -u to show untracked files)" : ""))
+    } else { line("nothing to commit, working tree clean") }
+}
+
+proc put_change(c, part) {
+    alloc text := wide(KINDS[c.status], 12) + (c.status == "R" or c.status == "C" ? shown(c.from) + " -> " : "") + shown(c.path)
+    if c.inner != none {
+        alloc what := [*(c.inner.moved ? ["new commits"] : []), *(c.inner.modified ? ["modified content"] : []), *(c.inner.untracked ? ["untracked content"] : [])]
+        cmd.text("\t" + colours.paint(part, text) + f" ({list_join(what, ", ")})\n")
+        return none
+    }
+    cmd.text("\t" + colours.paint(part, text) + "\n")
+}
+
+proc put_names(title, by, list, help, side) {
+    line(title)
+    if help { line(f"  (use \"git {by} <file>...\" to include in what will be committed)") }
+    alloc names := [colours.paint("status.untracked", shown(p)) for p in list]
+    side.indent := "\t"
+    columns.put(names, side)
+    line("")
+}
+
+# What the user is in the middle of.
+proc put_state(s, now, help) {
+    alloc open := length(s.merging) > 0
+    alloc said := false
+    if now.merge {
+        if now.rebase != none { if has(now.rebase + "/interactive") {
+            put_steps(now.rebase, help)
+            line("")
+        } }
+        if open {
+            line("You have unmerged paths.")
+            if help { line("  (fix conflicts and run \"git commit\")\n  (use \"git merge --abort\" to abort the merge)") }
+        } else {
+            line("All conflicts fixed but you are still merging.")
+            if help { line("  (use \"git commit\" to conclude merge)") }
+        }
+        said := true
+    } elif now.am {
+        line("You are in the middle of an am session.")
+        alloc bare := has("rebase-apply/patch") and file_info(repo.file("rebase-apply/patch")).size == 0
+        if bare { line("The current patch is empty.") }
+        if help { line((bare ? "" : "  (fix conflicts and then run \"git am --continue\")\n") + "  (use \"git am --skip\" to skip this patch)\n" + (bare ? "  (use \"git am --allow-empty\" to record this patch as an empty commit)\n" : "") + "  (use \"git am --abort\" to restore the original branch)") }
+        said := true
+    } elif now.rebase != none {
+        said := put_rebase(s, now, help, open)
+    } elif now.pick {
+        line(f"You are currently cherry-picking commit {names.short(first_line("CHERRY_PICK_HEAD"))}.")
+        if help { line("  (" + (open ? "fix conflicts and run" : "all conflicts fixed: run") + " \"git cherry-pick --continue\")\n  (use \"git cherry-pick --skip\" to skip this patch)\n  (use \"git cherry-pick --abort\" to cancel the cherry-pick operation)") }
+        said := true
+    } elif now.revert {
+        line(f"You are currently reverting commit {names.short(first_line("REVERT_HEAD"))}.")
+        if help { line("  (" + (open ? "fix conflicts and run" : "all conflicts fixed: run") + " \"git revert --continue\")\n  (use \"git revert --skip\" to skip this patch)\n  (use \"git revert --abort\" to cancel the revert operation)") }
+        said := true
+    } elif has("sequencer/todo") {
+        alloc picks := first_line("sequencer/todo")[:4] == "pick"
+        line(picks ? "Cherry-pick currently in progress." : "Revert currently in progress.")
+        if help {
+            alloc verb := picks ? "cherry-pick" : "revert"
+            line(f"  (run \"git {verb} --continue\" to continue)\n  (use \"git {verb} --skip\" to skip this patch)\n  (use \"git {verb} --abort\" to cancel the {verb} operation)")
+        }
+        said := true
+    }
+    if said { line("") }
+    if now.bisect {
+        line(f"You are currently bisecting, started from branch '{first_line("BISECT_START")}'.")
+        if help { line("  (use \"git bisect reset\" to get back to the original branch)") }
+        line("")
+    }
+}
+
+proc steps(name) {
+    if not has(name) { return [] }
+    return [l for l in store.split(read_file(repo.st.dir + "/" + name), "\n") if l != "" and l[0] != "#"]
+}
+
+# The last of what a rebase has done, and the next of what it will do.
+proc put_steps(dir, help) {
+    alloc done := steps(dir + "/done")
+    alloc todo := steps(dir + "/git-rebase-todo")
+    proc small(l) {
+        # the names of commits in their short form
+        alloc words := store.split(l, " ")
+        for i, w in words { if i == 1 and ids.is_id(w) { words[i] := names.short(w) } }
+        return list_join(words, " ")
+    }
+    if length(done) == 0 { line("No commands done.") } else {
+        line(length(done) == 1 ? "Last command done (1 command done):" : f"Last commands done ({length(done)} commands done):")
+        for l in done[length(done) < 2 ? 0 : length(done) - 2:] { line("   " + small(l)) }
+        if length(done) > 2 and help { line(f"  (see more in file {repo.st.dir == repo.st.work + "/.git" ? ".git" : repo.st.dir}/rebase-merge/done)") }
+    }
+    if length(todo) == 0 { line("No commands remaining.") } else {
+        line(length(todo) == 1 ? "Next command to do (1 remaining command):" : f"Next commands to do ({length(todo)} remaining commands):")
+        for l in todo[:2] { line("   " + small(l)) }
+        if help { line("  (use \"git rebase --edit-todo\" to view and edit)") }
+    }
+}
+
+# Whether the user has gone back from the commit at which the rebase stopped,
+# to make several ones out of it.
+proc is_splitting(s, dir) {
+    if not has(dir + "/amend") or length(s.changed) == 0 and not s.how.amend { return false }
+    alloc at := first_line(dir + "/amend")
+    if at == first_line(dir + "/orig-head") { return s.head != at }
+    return first_line("ORIG_HEAD") != first_line(dir + "/orig-head")
+}
+
+proc put_rebase(s, now, help, open) {
+    alloc dir := now.rebase
+    if has(dir + "/interactive") { put_steps(dir, help) }
+    alloc branch := first_line(dir + "/head-name")
+    alloc onto := first_line(dir + "/onto")
+    alloc middle := branch != "" and branch[:5] == "refs/" ? f" branch '{refs.short(branch)}' on '{names.short(onto)}'" : ""
+    if open {
+        line(middle == "" ? "You are currently rebasing." : f"You are currently rebasing{middle}.")
+        if help { line("  (fix conflicts and then run \"git rebase --continue\")\n  (use \"git rebase --skip\" to skip this patch)\n  (use \"git rebase --abort\" to check out the original branch)") }
+    } elif dir == "rebase-apply" or has("MERGE_MSG") {
+        line(middle == "" ? "You are currently rebasing." : f"You are currently rebasing{middle}.")
+        if help { line("  (all conflicts fixed: run \"git rebase --continue\")") }
+    } elif is_splitting(s, dir) {
+        line(middle == "" ? "You are currently splitting a commit during a rebase." : f"You are currently splitting a commit while rebasing{middle}.")
+        if help { line("  (Once your working directory is clean, run \"git rebase --continue\")") }
+    } else {
+        line(middle == "" ? "You are currently editing a commit during a rebase." : f"You are currently editing a commit while rebasing{middle}.")
+        if help { line("  (use \"git commit --amend\" to amend the current commit)\n  (use \"git rebase --continue\" once you are satisfied with your changes)") }
+    }
+    return true
+}
+
+# --- in few words, for scripts --------------------------------------------------------------------------
+
+# Two letters for each path: [path, from, x, y, old change, new change]
+proc rows(s) {
+    alloc all := {}
+    proc at(path) {
+        if not has_key(all, path) { all[path] := {path: path, from: none, x: " ", y: " ", y_short: none, index: none, work: none} }
+        return all[path]
+    }
+    for c in s.staged {
+        alloc r := at(c.path)
+        r.x := c.status
+        r.index := c
+        if c.status == "R" or c.status == "C" { r.from := c.from }
+    }
+    for c in s.changed {
+        alloc r := at(c.path)
+        r.y := c.status
+        r.y_short := c.inner == none or c.inner.moved ? c.status : c.inner.modified ? "m" : "?"
+        r.work := c
+        if c.status == "R" or c.status == "C" { r.from := c.from }
+    }
+    for p in s.merging {
+        alloc r := at(p)
+        r.x := pair(p)[0]
+        r.y := pair(p)[1]
+    }
+    return [all[k] for k in cmd.sorted(dict_keys(all), proc(a, b) { return a < b })]
+}
+
+proc put_short(s, o) {
+    alloc end := o.zeros ? "\0" : "\n"
+    proc named(path) {
+        if o.zeros { return path }
+        alloc p := o.scripts ? path : (config.yes("status.relativepaths", true) ? repo.from_here(path) : path)
+        if p == "" { p := "./" }
+        alloc q := patch.name(p)
+        return q == p and str_find(p, " ") >= 0 ? "\"" + p + "\"" : q
+    }
+    proc tinted(part, text) { return o.scripts ? text : colours.paint(part, text) }
+    if o.branch { put_branch(s, o, end) }
+    for r in rows(s) {
+        alloc merging := r.index == none and r.work == none
+        cmd.text((r.x == " " ? " " : tinted(merging ? "status.unmerged" : "status.added", r.x)) + (r.y == " " ? " " : tinted(merging ? "status.unmerged" : "status.changed", o.scripts ? r.y : r.y_short ?? r.y)) + " ")
+        if r.from != none and not o.zeros { cmd.text(named(r.from) + " -> " + named(r.path)) } else { cmd.text(named(r.path)) }
+        cmd.text(end)
+        if r.from != none and o.zeros { cmd.text(r.from + end) }
+    }
+    for p in s.new { cmd.text(tinted("status.untracked", "??") + " " + named(p) + end) }
+    for p in s.ignored { cmd.text(tinted("status.untracked", "!!") + " " + named(p) + end) }
+}
+
+proc put_branch(s, o, end) {
+    proc tinted(part, text) { return o.scripts ? text : colours.paint(part, text) }
+    alloc text := tinted("status.header", "## ")
+    if s.branch == none { return cmd.text(text + tinted("status.nobranch", "HEAD (no branch)") + end) }
+    if s.head == none { text += tinted("status.header", "No commits yet on ") }
+    text += tinted("status.localbranch", refs.short(s.branch))
+    alloc up := against(s.branch)
+    if up == none and s.head == none {
+        alloc full := followed(s.branch)
+        if full != none { up := {name: refs.short(full), ahead: 0, behind: 0, gone: refs.id(full) == none} }
+    }
+    if up != none {
+        text += "..." + tinted("status.remotebranch", up.name)
+        if up.gone or up.ahead > 0 or up.behind > 0 {
+            text += tinted("status.header", " [")
+            if up.gone { text += tinted("status.header", "gone") } else {
+                if up.ahead > 0 { text += tinted("status.header", "ahead ") + tinted("status.localbranch", f"{up.ahead}") }
+                if up.ahead > 0 and up.behind > 0 { text += tinted("status.header", ", ") }
+                if up.behind > 0 { text += tinted("status.header", "behind ") + tinted("status.remotebranch", f"{up.behind}") }
+            }
+            text += tinted("status.header", "]")
+        }
+    }
+    cmd.text(text + end)
+}
+
+# The form with more in it, --porcelain=v2.
+proc put_full(s, o) {
+    alloc end := o.zeros ? "\0" : "\n"
+    proc named(path) { return o.zeros ? path : patch.name(path) }
+    if o.branch {
+        cmd.text(f"# branch.oid {s.head ?? "(initial)"}{end}# branch.head {s.branch == none ? "(detached)" : refs.short(s.branch)}{end}")
+        alloc full := s.branch == none ? none : followed(s.branch)
+        if full != none {
+            cmd.text(f"# branch.upstream {refs.short(full)}{end}")
+            alloc up := against(s.branch)
+            if up != none and not up.gone { cmd.text(f"# branch.ab +{up.ahead} -{up.behind}{end}") }
+        }
+    }
+    if o.stash {
+        alloc n := length(refs.log("refs/stash"))
+        if n > 0 { cmd.text(f"# stash {n}{end}") }
+    }
+    alloc head := s.head == none ? "" : commits.read(s.head).tree
+    alloc before := {}
+    for f in changes.files_of(head, s.how.spec) { before[f[0]] := f }
+    for r in rows(s) {
+        if r.index == none and r.work == none {
+            alloc parts := [index.at_stage(r.path, k) for k in 1..4]
+            alloc about := work.info(r.path)
+            cmd.text(f"u {r.x}{r.y} N... " + list_join([modes.text(p == none ? 0 : p.mode) for p in parts], " ") + f" {modes.text(about == none ? 0 : work.mode_of(about, none))} " + list_join([p == none ? ids.NONE : p.id for p in parts], " ") + f" {named(r.path)}{end}")
+            continue
+        }
+        alloc e := index.find(r.path)
+        alloc old := r.from != none and r.index != none and r.index.status != "A" ? [r.from, r.index.old_mode, r.index.old] : has_key(before, r.path) ? before[r.path] : [r.path, 0, ids.NONE]
+        alloc now := r.work != none ? r.work.new_mode : e == none ? 0 : e.mode
+        alloc coming := e != none and (e.bits & index.COMING) != 0
+        alloc other := e != none and e.mode == modes.OTHER ? "S" + (r.work == none or r.work.inner == none ? "..." : (r.work.inner.moved ? "C" : ".") + (r.work.inner.modified ? "M" : ".") + (r.work.inner.untracked ? "U" : ".")) : "N..."
+        alloc line := f"{r.x == " " ? "." : r.x}{r.y == " " ? "." : r.y} {other} {modes.text(old[1])} {modes.text(e == none or coming ? 0 : e.mode)} {modes.text(now)} {old[2]} {e == none or coming ? ids.NONE : e.id}"
+        if r.from == none { cmd.text(f"1 {line} {named(r.path)}{end}") } else {
+            alloc c := r.index != none and r.index.status != "M" ? r.index : r.work
+            cmd.text(f"2 {line} {c.status}{c.score * 100 // changes.ALL} {named(r.path)}{o.zeros ? "\0" : "\t"}{named(r.from)}{end}")
+        }
+    }
+    for p in s.new { cmd.text(f"? {named(p)}{end}") }
+    for p in s.ignored { cmd.text(f"! {named(p)}{end}") }
+}

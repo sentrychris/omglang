@@ -1,0 +1,473 @@
+;;;omg
+
+# tools/git/commands/remotes.omg: remote
+
+import "../../unix/lib/cmd.omg" as cmd
+import "../../unix/lib/pattern.omg" as pattern
+import "../addresses.omg" as addresses
+import "../commits.omg" as commits
+import "../config.omg" as config
+import "../names.omg" as names
+import "../options.omg" as options
+import "../refs.omg" as refs
+import "../remotes.omg" as remotes
+import "../repo.omg" as repo
+import "../say.omg" as say
+import "../store.omg" as store
+import "getting.omg" as getting
+
+alloc REMOTE := "remote [-v | --verbose]
+remote add [-t <branch>] [-m <master>] [-f] [--tags | --no-tags] [--mirror=<fetch|push>] <name> <url>
+remote rename [--[no-]progress] <old> <new>
+remote remove <name>
+remote set-head <name> (-a | --auto | -d | --delete | <branch>)
+remote [-v | --verbose] show [-n] <name>
+remote prune [-n | --dry-run] <name>
+remote [-v | --verbose] update [-p | --prune] [(<group> | <remote>)...]
+remote set-branches [--add] <name> <branch>...
+remote get-url [--push] [--all] <name>
+remote set-url [--push] <name> <newurl> [<oldurl>]
+remote set-url --add <name> <newurl>
+remote set-url --delete <name> <url>"
+
+proc remote(words) {
+    repo.need()
+    alloc o := options.read_first(words, "v,verbose", REMOTE)
+    alloc list := o.rest
+    if length(list) == 0 { return show_all(o.verbose == true) }
+    alloc rest := list[1:]
+    match list[0] {
+        case "add" { add(rest) }
+        case "rename" { rename(rest) }
+        case "rm" { remove(rest) }
+        case "remove" { remove(rest) }
+        case "set-head" { set_head(rest) }
+        case "set-branches" { set_branches(rest) }
+        case "get-url" { get_url(rest) }
+        case "set-url" { set_url(rest) }
+        case "show" { show(rest, o.verbose == true) }
+        case "prune" { prune(rest) }
+        case "update" { update(rest, o.verbose == true) }
+        else {
+            say.error(f"unknown subcommand: `{list[0]}'")
+            say.usage(options.shown(REMOTE))
+        }
+    }
+}
+
+proc file() { return repo.st.common + "/config" }
+
+# How one part of the command is called.
+proc usage_of(name) { return list_join([l for l in store.split(REMOTE, "\n") if str_find(l, " " + name) >= 0], "\n") }
+
+proc wrong(name) { say.usage(options.shown(usage_of(name))) }
+
+# The remote of that name, which has to be there.
+proc known(name, colon) {
+    if not (name in remotes.all()) {
+        say.error(f"No such remote{colon} '{name}'")
+        say.leave(2)
+    }
+    return remotes.find(name)
+}
+
+proc sorted(list) { return cmd.sorted(list, proc(a, b) { return a < b }) }
+
+proc show_all(more) {
+    for name in sorted(remotes.all()) {
+        if not more {
+            cmd.line(name)
+            continue
+        }
+        alloc r := remotes.find(name)
+        cmd.line(f"{name}\t{r.urls[0]} (fetch)")
+        for url in r.push_urls { cmd.line(f"{name}\t{url} (push)") }
+    }
+}
+
+proc check_name(name) { if not refs.is_valid(f"refs/remotes/{name}/test") { say.die(f"'{name}' is not a valid remote name") } }
+
+proc add(words) {
+    alloc o := options.read(words, "f,fetch tags t,track= m,master= mirror:", usage_of("add"))
+    if length(o.rest) != 2 { wrong("add") }
+    alloc [name, url] := o.rest
+    alloc mirror := o.mirror == none or o.mirror == false ? "" : o.mirror == true ? "both" : o.mirror
+    if not (mirror in ["", "both", "fetch", "push"]) {
+        say.error(f"unknown mirror argument: {mirror}")
+        say.leave(129)
+    }
+    if mirror != "" and o.master != none { say.die("specifying a master branch makes no sense with --mirror") }
+    if mirror == "push" and o.track != none { say.die("specifying branches to track makes sense only with fetch mirrors") }
+    if mirror == "both" { say.warning("--mirror alone may be dangerous: better say --mirror=fetch or --mirror=push") }
+    if name in remotes.all() {
+        say.error(f"remote {name} already exists.")
+        say.leave(3)
+    }
+    check_name(name)
+    config.set(file(), f"remote.{name}.url", url, none)
+    if mirror != "push" {
+        for b in o.track == none ? ["*"] : options.all(o, "track") { config.set(file(), f"remote.{name}.fetch", mirror == "" ? rule_for(name, b) : f"+refs/{b}:refs/{b}", none) }
+    }
+    if mirror == "both" or mirror == "push" { config.set(file(), f"remote.{name}.mirror", "true", none) }
+    if o.tags != none { config.set(file(), f"remote.{name}.tagOpt", o.tags ? "--tags" : "--no-tags", none) }
+    if o.fetch == true { if fetch(["fetch", name], name) != 0 {
+        say.error(f"Could not fetch {name}")
+        say.leave(1)
+    } }
+    if o.master != none { refs.point(f"refs/remotes/{name}/HEAD", f"refs/remotes/{name}/{o.master}", "remote add") }
+}
+
+proc rule_for(name, branch) { return f"+refs/heads/{branch}:refs/remotes/{name}/{branch}" }
+
+# Runs "git fetch", which reads the settings again.
+proc fetch(words, name) {
+    if name != none { cmd.line(f"Updating {name}") }
+    cmd.flush()
+    alloc p := process_start([executable_path(), "--git-dir=" + repo.st.dir, *(repo.st.work == none ? [] : ["--work-tree=" + repo.st.work]), *words], {})
+    return process_wait(p.process, -1)
+}
+
+proc rename(words) {
+    alloc o := options.read(words, "progress", usage_of("rename"))
+    if length(o.rest) != 2 { wrong("rename") }
+    alloc [old, new] := o.rest
+    known(old, ":")
+    if old == new { return none }
+    if new in remotes.all() {
+        say.error(f"remote {new} already exists.")
+        say.leave(3)
+    }
+    check_name(new)
+    config.rename(file(), "remote." + old, "remote." + new)
+    alloc rules := config.all(f"remote.{old}.fetch")
+    alloc from := f":refs/remotes/{old}/"
+    alloc changed := false
+    alloc fresh := []
+    for r in rules {
+        if str_find(r, from) >= 0 { changed := true } elif r[:1] != "^" { say.warning(f"Not updating non-default fetch refspec\n\t{r}\n\tIf it needs a change, make it in the configuration.") }
+        append(fresh, store.replaced(r, from, f":refs/remotes/{new}/"))
+    }
+    if changed {
+        config.unset(file(), f"remote.{new}.fetch", proc(v) { return true })
+        for r in fresh { config.set(file(), f"remote.{new}.fetch", r, none) }
+    }
+    for name in branches_with("remote", old) { config.put(file(), f"branch.{name}.remote", new) }
+    for name in branches_with("pushremote", old) { config.put(file(), f"branch.{name}.pushRemote", new) }
+    if config.get("remote.pushdefault", none) == old { config.put(file(), "remote.pushDefault", new) }
+    if not changed { return none }
+
+    # names that are kept here
+    alloc list := [r for r in refs.list(f"refs/remotes/{old}/")]
+    alloc links := []
+    for r in list {
+        alloc raw := refs.raw(r[0]) ?? {}
+        if has_key(raw, "to") { append(links, [r[0], raw.to]) }
+    }
+    alloc logs := {r[0]: refs.log(r[0]) for r in list}
+    alloc plain := [r for r in list if not has_key(refs.raw(r[0]) ?? {}, "to")]
+    refs.remove([r[0] for r in list])
+    proc moved(name) { return f"refs/remotes/{new}/" + name[length(f"refs/remotes/{old}/"):] }
+    for r in plain {
+        alloc to := moved(r[0])
+        refs.set(to, r[1], none, "")
+        if length(logs[r[0]]) > 0 {
+            refs.write_log(to, logs[r[0]])
+            refs.note(to, r[1], r[1], f"remote: renamed {r[0]} to {to}")
+        }
+    }
+    for l in links { refs.point(moved(l[0]), moved(l[1]), f"remote: renamed {l[0]} to {moved(l[0])}") }
+}
+
+# Branches whose setting `key` is `value`.
+proc branches_with(key, value) {
+    alloc out := []
+    for name in dict_keys(config.by_name()) {
+        if name[:7] != "branch." or name[length(name) - length(key) - 1:] != "." + key { continue }
+        if config.get(name, none) == value { append(out, name[7:length(name) - length(key) - 1]) }
+    }
+    return out
+}
+
+proc remove(words) {
+    alloc o := options.read(words, "", usage_of("remove"))
+    if length(o.rest) != 1 { wrong("remove") }
+    alloc name := o.rest[0]
+    alloc r := known(name, ":")
+    for b in branches_with("remote", name) { for key in ["remote", "merge", "rebase"] { config.unset(file(), f"branch.{b}.{key}", proc(v) { return true }) } }
+    for b in branches_with("pushremote", name) { config.unset(file(), f"branch.{b}.pushremote", proc(v) { return true }) }
+    if config.get("remote.pushdefault", none) == name { config.unset(file(), "remote.pushdefault", proc(v) { return true }) }
+    alloc gone := []
+    alloc left := []
+    for x in refs.list("refs/") {
+        alloc mine := false
+        for rule in r.fetch { if remotes.reversed(rule, x[0]) != none { mine := true } }
+        if not mine and x[0][:length(name) + 14] != f"refs/remotes/{name}/" { continue }
+        # what another one keeps under the same name stays
+        mine := true
+        for other in remotes.all() { if other != name { for rule in remotes.find(other).fetch { if remotes.reversed(rule, x[0]) != none { mine := false } } } }
+        if not mine { continue }
+        if x[0][:13] == "refs/remotes/" { append(gone, x[0]) } elif x[0][:11] == "refs/heads/" { append(left, refs.short(x[0])) }
+    }
+    refs.remove(gone)
+    config.rename(file(), "remote." + name, none)
+    if length(left) > 0 {
+        say.err(length(left) == 1 ? "Note: a branch that this one kept outside of refs/remotes/ is still there.\nThis deletes it:\n" : "Note: branches that this one kept outside of refs/remotes/ are still there.\nThis deletes them:\n")
+        for b in left { say.err(f"  git branch -d {b}\n") }
+    }
+}
+
+proc set_head(words) {
+    alloc o := options.read(words, "a,auto d,delete", usage_of("set-head"))
+    if length(o.rest) == 0 or length(o.rest) > 2 { wrong("set-head") }
+    alloc name := o.rest[0]
+    alloc head := f"refs/remotes/{name}/HEAD"
+    alloc to := none
+    if o["delete"] == true {
+        if length(o.rest) != 1 { wrong("set-head") }
+        if refs.raw(head) != none { refs.remove([head]) }
+        return none
+    }
+    if o.auto == true {
+        if length(o.rest) != 1 { wrong("set-head") }
+        alloc about := asked(known(name, ""))
+        if length(about.heads) == 0 {
+            say.error("Cannot determine remote HEAD")
+            say.leave(1)
+        }
+        if length(about.heads) > 1 {
+            say.error("Multiple remote HEAD branches. Please choose one explicitly with:")
+            for h in about.heads { say.err(f"  git remote set-head {name} {h}\n") }
+            say.leave(1)
+        }
+        to := about.heads[0]
+    } elif length(o.rest) == 2 { to := o.rest[1] } else { wrong("set-head") }
+    alloc full := f"refs/remotes/{name}/{to}"
+    if refs.id(full) == none {
+        say.error(f"Not a valid ref: {full}")
+        say.leave(1)
+    }
+    refs.point(head, full, "remote set-head")
+    if o.auto == true { cmd.line(f"{name}/HEAD set to {to}") }
+}
+
+proc set_branches(words) {
+    alloc o := options.read(words, "add", usage_of("set-branches"))
+    if length(o.rest) == 0 {
+        say.error("no remote specified")
+        wrong("set-branches")
+    }
+    alloc name := o.rest[0]
+    alloc r := known(name, "")
+    if o.add != true { config.unset(file(), f"remote.{name}.fetch", proc(v) { return true }) }
+    for b in o.rest[1:] { config.set(file(), f"remote.{name}.fetch", r.mirror ? f"+refs/{b}:refs/{b}" : rule_for(name, b), none) }
+}
+
+proc get_url(words) {
+    alloc o := options.read(words, "push all", usage_of("get-url"))
+    if length(o.rest) != 1 { wrong("get-url") }
+    alloc r := known(o.rest[0], "")
+    alloc list := o.push == true ? r.push_urls : r.urls
+    for url in o.all == true ? list : list[:1] { cmd.line(url) }
+}
+
+proc set_url(words) {
+    alloc o := options.read(words, "push add delete", usage_of("set-url"))
+    alloc n := length(o.rest)
+    if o.add == true and o["delete"] == true { say.die("--add --delete doesn't make sense") }
+    if n < 2 or n > 3 or (o.add == true or o["delete"] == true) and n != 2 { wrong("set-url") }
+    alloc name := o.rest[0]
+    known(name, "")
+    alloc url := o.rest[1]
+    alloc key := f"remote.{name}." + (o.push == true ? "pushurl" : "url")
+    if o.add == true { return config.set(file(), key, url, none) }
+    if n == 2 and o["delete"] != true { return config.put(file(), key, url) }
+    alloc form := o["delete"] == true ? url : o.rest[2]
+    alloc fits := matcher(form)
+    alloc hit := 0
+    alloc other := 0
+    for v in config.all(key) { if fits(v ?? "") { hit += 1 } else { other += 1 } }
+    if o["delete"] == true {
+        if hit == 0 { say.die(f"No such URL found: {form}") }
+        if other == 0 and o.push != true { say.die("Will not delete all non-push URLs") }
+        config.unset(file(), key, fits)
+        return none
+    }
+    if hit == 0 { say.die(f"No such URL found: {form}") }
+    config.set(file(), key, url, fits)
+}
+
+proc matcher(form) {
+    alloc p := none
+    try { p := pattern.compile([string_bytes(form)], {extended: true}) } except e { say.die(f"Invalid old URL pattern: {form}") }
+    return proc(v) { return pattern.found(p, string_bytes(v)) }
+}
+
+# --- what is there -----------------------------------------------------------------------------------------------------
+
+# Asks another repository: {list, heads}. `heads` are the branches that its HEAD
+# may stand for.
+proc asked(r) {
+    alloc s := getting.open(r, r.urls[0], "upload-pack", none, true)
+    alloc list := s.list([])
+    s.close()
+    alloc heads := []
+    if has_key(list, "HEAD") {
+        alloc h := list["HEAD"]
+        if h.to != none { append(heads, refs.short(h.to)) } else { for name, x in list { if name[:11] == "refs/heads/" and x.id == h.id { append(heads, refs.short(name)) } } }
+    }
+    return {list: list, heads: heads}
+}
+
+proc show(words, more) {
+    alloc o := options.read(words, "n", usage_of("show"))
+    if length(o.rest) == 0 { return show_all(more) }
+    for name in o.rest { show_one(name, o.n != true) }
+}
+
+proc show_one(name, ask) {
+    alloc r := remotes.find(name)
+    if not r.known {
+        alloc a := addresses.parse(name)
+        if a.kind == "file" and not getting.is_there(name) { getting.open(r, name, "upload-pack", none, true) }
+    }
+    alloc about := ask ? asked(r) : {list: {}, heads: []}
+    alloc list := about.list
+    cmd.line(f"* remote {name}")
+    cmd.line(f"  Fetch URL: {length(r.urls) > 0 ? r.urls[0] : "(no URL)"}")
+    for url in r.push_urls { cmd.line(f"  Push  URL: {url}") }
+    if length(r.push_urls) == 0 { cmd.line("  Push  URL: (no URL)") }
+    if not ask { cmd.line("  HEAD branch: (not queried)") } elif length(about.heads) == 0 { cmd.line("  HEAD branch: (unknown)") } elif length(about.heads) == 1 { cmd.line(f"  HEAD branch: {about.heads[0]}") } else {
+        cmd.line("  HEAD branch (remote HEAD is ambiguous, may be one of the following):")
+        for h in about.heads { cmd.line("    " + h) }
+    }
+
+    # branches there, and those that have gone
+    alloc rows := []
+    if ask {
+        for full, x in list {
+            if full[:11] != "refs/heads/" or remotes.is_left_out(r.fetch, full) { continue }
+            alloc to := remotes.kept_as(r, full)
+            if to == none { continue }
+            append(rows, [full[11:], refs.id(to) != none ? "tracked" : f"new (next fetch will store in remotes/{name})"])
+        }
+        for x in getting.stale(r.fetch, list) { append(rows, [x, "stale (use 'git remote prune' to remove)"]) }
+        # what is not fetched is not worth a word, but it is counted among the branches
+        for full, x in list { if full[:11] == "refs/heads/" and remotes.is_left_out(r.fetch, full) { append(rows, [full[11:], "skipped"]) } }
+        rows := cmd.sorted(rows, proc(a, b) { return a[0] < b[0] })
+    } else { for x in refs.list("refs/") {
+        for rule in r.fetch {
+            if has_key(refs.raw(x[0]) ?? {}, "to") { continue }
+            alloc from := remotes.reversed(rule, x[0])
+            if from != none { append(rows, [from[:11] == "refs/heads/" ? from[11:] : from, ""]) }
+        }
+    } }
+    put_rows(length(rows) == 1 ? "  Remote branch:" : "  Remote branches:", ask ? "" : " (status not queried)", rows, " ")
+
+    # what "git pull" does
+    alloc pulls := []
+    for full in branches_with("remote", name) {
+        alloc merge := config.all(f"branch.{full}.merge")
+        if length(merge) == 0 { continue }
+        alloc how := config.get(f"branch.{full}.rebase", none)
+        alloc rebase := how != none and config.truth(how) != false
+        append(pulls, [full, how != none and how[:1] == "i" ? "interactive" : how != none and (how == "merges" or how == "m") ? "merges" : rebase ? "yes" : "", [refs.short(m) for m in merge]])
+    }
+    if length(pulls) > 0 {
+        cmd.line(length(pulls) == 1 ? "  Local branch configured for 'git pull':" : "  Local branches configured for 'git pull':")
+        alloc wide := 0
+        alloc any := false
+        for p in pulls {
+            if length(p[0]) > wide { wide := length(p[0]) }
+            if p[1] != "" { any := true }
+        }
+        for p in cmd.sorted(pulls, proc(a, b) { return a[0] < b[0] }) {
+            alloc text := f"    {getting.filled(p[0], wide)} "
+            if p[1] != "" {
+                cmd.line(text + (p[1] == "interactive" ? "rebases interactively onto remote " : p[1] == "merges" ? "rebases interactively (with merges) onto remote " : "rebases onto remote ") + p[2][0])
+                continue
+            }
+            cmd.line(text + (any ? " " : "") + f"merges with remote {p[2][0]}")
+            for m in p[2][1:] { cmd.line(f"    {getting.filled("", wide)} {any ? " " : ""}   and with remote {m}") }
+        }
+    }
+
+    # what "git push" does
+    alloc pushes := []
+    if r.mirror { return cmd.line("  Local refs will be mirrored by 'git push'") }
+    if ask {
+        alloc rules := length(r.push) > 0 ? r.push : [remotes.rule(":")]
+        for x in refs.list("refs/") {
+            for rule in rules {
+                alloc to := rule.text == ":" or rule.text == "+:" ? (x[0][:11] == "refs/heads/" and has_key(list, x[0]) ? x[0] : none) : target(rule, x[0])
+                if to == none { continue }
+                alloc there := has_key(list, to) ? list[to].id : none
+                alloc state := there == none ? "create" : there == x[1] ? "up to date" : not store.has(there) ? "local out of date" : store.kind(there) == "commit" and store.kind(x[1]) == "commit" and commits.is_before(there, x[1]) ? "fast-forwardable" : "local out of date"
+                append(pushes, [getting.plain(x[0]), getting.plain(to), state, rule.force])
+            }
+        }
+        for rule in rules { if rule.from == "" and rule.text != ":" and rule.text != "+:" {
+            alloc full := remotes.complete(list, rule.to ?? "")
+            if full == none { say.error(f"unable to delete '{rule.to ?? ""}': remote ref does not exist") } else { append(pushes, ["(delete)", getting.plain(full), "delete", rule.force]) }
+        } }
+    } elif length(r.push) == 0 { append(pushes, ["(matching)", "(matching)", "", false]) } else { for rule in r.push { 
+        alloc whole := str_find(rule.from, "*") >= 0
+        append(pushes, [rule.from == "" ? "(delete)" : whole ? rule.from : getting.plain(rule.from), whole ? rule.to ?? rule.from : getting.plain(rule.to ?? rule.from), "", rule.force])
+     } }
+    if length(pushes) > 0 {
+        cmd.line((length(pushes) == 1 ? "  Local ref configured for 'git push'" : "  Local refs configured for 'git push'") + (ask ? ":" : " (status not queried):"))
+        alloc one := 0
+        alloc two := 0
+        for p in pushes {
+            if length(p[0]) > one { one := length(p[0]) }
+            if length(p[1]) > two { two := length(p[1]) }
+        }
+        for p in cmd.sorted(pushes, proc(a, b) { return a[0] < b[0] or a[0] == b[0] and a[1] < b[1] }) {
+            cmd.line(f"    {getting.filled(p[0], one)} {p[3] ? "forces to" : "pushes to"} " + (p[2] == "" ? p[1] : f"{getting.filled(p[1], two)} ({p[2]})"))
+        }
+    }
+}
+
+proc target(rule, name) {
+    if rule.from == "" { return none }
+    if rule.star { return remotes.applied(rule.to == none ? {**rule, to: rule.from} : rule, name) }
+    alloc full := names.reference(rule.from)
+    if full != name { return none }
+    alloc to := rule.to ?? full
+    return to[:5] == "refs/" ? to : "refs/heads/" + to
+}
+
+proc put_rows(title, more, rows, between) {
+    if length(rows) == 0 { return none }
+    cmd.line(title + more)
+    alloc wide := 0
+    for r in rows { if length(r[0]) > wide { wide := length(r[0]) } }
+    for r in rows { cmd.line("    " + (r[1] == "" ? r[0] : getting.filled(r[0], wide) + between + r[1])) }
+}
+
+proc prune(words) {
+    alloc o := options.read(words, "n,dry-run", usage_of("prune"))
+    if length(o.rest) == 0 { wrong("prune") }
+    for name in o.rest {
+        alloc r := remotes.find(name)
+        alloc list := asked(r).list
+        alloc gone := getting.stale(r.fetch, list)
+        if length(gone) == 0 { continue }
+        cmd.line(f"Pruning {name}")
+        cmd.line(f"URL: {r.urls[0]}")
+        alloc hanging := getting.hanging(gone)
+        if o.dry_run != true { refs.remove(gone) }
+        for x in gone { cmd.line(f" * [{o.dry_run == true ? "would prune" : "pruned"}] {getting.plain(x)}") }
+        for x in hanging { cmd.line(f"   {x} {o.dry_run == true ? "will become" : "has become"} dangling!") }
+    }
+}
+
+proc update(words, more) {
+    alloc o := options.read(words, "p,prune", usage_of("update"))
+    alloc list := ["fetch"]
+    if o.prune != none { append(list, o.prune ? "--prune" : "--no-prune") }
+    if more { append(list, "-v") }
+    alloc rest := o.rest
+    if length(rest) == 0 { rest := ["default"] }
+    if length(rest) == 1 and rest[0] == "default" and not config.has("remotes.default") { say.leave(fetch([*list, "--all"], none)) }
+    say.leave(fetch([*list, "--multiple", *rest], none))
+}

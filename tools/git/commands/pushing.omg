@@ -1,0 +1,424 @@
+;;;omg
+
+# tools/git/commands/pushing.omg: push
+
+import "../../unix/lib/cmd.omg" as cmd
+import "../addresses.omg" as addresses
+import "../along.omg" as along
+import "../commits.omg" as commits
+import "../config.omg" as config
+import "../hooks.omg" as hooks
+import "../ids.omg" as ids
+import "../names.omg" as names
+import "../options.omg" as options
+import "../refs.omg" as refs
+import "../remotes.omg" as remotes
+import "../repo.omg" as repo
+import "../say.omg" as say
+import "../sending.omg" as sending
+import "../store.omg" as store
+import "getting.omg" as getting
+
+alloc PUSH := "push [<options>] [<repository> [<refspec>...]]"
+alloc SPEC := "v,verbose q,quiet repo= all branches mirror d,delete tags n,dry-run porcelain f,force force-with-lease: force-if-includes recurse-submodules= thin receive-pack,exec= u,set-upstream progress prune verify follow-tags signed: atomic o,push-option= 4,ipv4 6,ipv6"
+
+proc push(words) {
+    repo.need()
+    alloc o := options.read(words, SPEC, PUSH)
+    addresses.take(o)
+    if o["delete"] == true {
+        if o.all == true or o.mirror == true or o.tags == true { say.die("options '--delete' and '--all/--branches/--mirror/--tags' cannot be used together") }
+        if length(o.rest) < 2 { say.die("--delete doesn't make sense without any refs") }
+    }
+    alloc all := o.all == true or o.branches == true
+    if all and o.tags == true { say.die("options '--all' and '--tags' cannot be used together") }
+    if all and o.mirror == true { say.die("options '--all' and '--mirror' cannot be used together") }
+    if o.mirror == true and o.tags == true { say.die("options '--mirror' and '--tags' cannot be used together") }
+    if o.signed != none and o.signed != false and o.signed != "false" and o.signed != "if-asked" { say.die("the receiving end does not support --signed push") }
+    alloc name := length(o.rest) > 0 ? o.rest[0] : o.repo ?? remotes.for_push()
+    alloc remote := remotes.find(name)
+    if not remote.known and length(o.rest) == 0 and o.repo == none and name == "origin" {
+        say.die("No configured push destination.\nSay where to: a URL, or a remote that has a name:\n\n    git remote add <name> <url>\n    git push <name>\n")
+    }
+    if remote.mirror { o.mirror := true }
+    alloc rules := []
+    alloc i := 1
+    loop i < length(o.rest) {
+        alloc w := o.rest[i]
+        i += 1
+        if w == "tag" {
+            if i == length(o.rest) { say.die("tag shorthand without <tag>") }
+            w := (o["delete"] == true ? "" : f"refs/tags/{o.rest[i]}") + f":refs/tags/{o.rest[i]}"
+            i += 1
+        } elif o["delete"] == true {
+            if str_find(w, ":") >= 0 { say.die("--delete only accepts plain target ref names") }
+            w := ":" + w
+        }
+        alloc r := remotes.rule(w)
+        if w != ":" and w != "+:" and not is_fine(r) { say.die(f"invalid refspec '{w}'") }
+        append(rules, r)
+    }
+    if length(rules) > 0 and all { say.die("--all can't be combined with refspecs") }
+    if length(rules) > 0 and o.mirror == true { say.die("--mirror can't be combined with refspecs") }
+    alloc explicit := length(rules) > 0
+    if all { rules := [remotes.rule("refs/heads/*:refs/heads/*")] } elif o.mirror == true { rules := [remotes.rule("+refs/*:refs/*")] }
+    if length(rules) == 0 and o.tags != true {
+        rules := remote.push
+        if length(rules) == 0 { rules := usual(name, remote, o) }
+    }
+    if o.tags == true { append(rules, remotes.rule("refs/tags/*")) }
+    alloc code := 0
+    for url in remote.push_urls { if not to_one(remote, url, rules, o, explicit) { code := 1 } }
+    say.leave(code)
+}
+
+# What stands before ":" may be anything that means a commit.
+proc is_fine(r) {
+    if r.star { return remotes.is_fine(r) }
+    return r.to == none or r.to == "" and r.from == "" or r.to != "" and refs.is_valid("refs/" + r.to)
+}
+
+# What is pushed if nobody says so: push.default
+proc usual(name, remote, o) {
+    alloc how := config.get("push.default", "simple")
+    if how == "nothing" { say.die("You didn't specify any refspecs to push, and push.default is \"nothing\".") }
+    if how == "matching" { return [remotes.rule(":")] }
+    alloc branch := refs.head_branch()
+    if branch == none { say.die(f"You are not currently on a branch.\nTo push what HEAD has, say to which branch:\n\n    git push {name} HEAD:<name-of-remote-branch>\n") }
+    alloc short := refs.short(branch)
+    # whether we get from there, too, or from nowhere
+    alloc same := name == remotes.usual() or not remotes.find(remotes.usual()).known
+    alloc to := none
+    alloc at := config.get(f"branch.{short}.remote", none)
+    alloc merge := config.all(f"branch.{short}.merge")
+    if at != none and length(merge) == 1 and (at == name or how != "simple") { to := merge[0] }
+    if how == "current" or how == "simple" and not same {
+        if config.yes("push.autosetupremote", false) and to == none and same { o.set_upstream := true }
+        return [remotes.rule(f"{branch}:{branch}")]
+    }
+    if how in ["upstream", "tracking"] and not same { say.die(f"'{name}' is not the upstream of the branch '{short}', and\nnothing says which branch there is to get what.") }
+    if to == none {
+        if config.yes("push.autosetupremote", false) {
+            o.set_upstream := true
+            return [remotes.rule(f"{branch}:{branch}")]
+        }
+        if length(merge) > 1 { say.die(f"The current branch {short} has multiple upstream branches, refusing to push.") }
+        say.die(f"The current branch {short} has no upstream branch.\nTo push it, and to note where it belongs:\n\n    git push --set-upstream {name} {short}\n\nThe setting push.autoSetupRemote=true always does so.\n")
+    }
+    if how == "simple" and to != branch {
+        say.die(f"The upstream branch of your current branch has another name than it. To push\nto the upstream branch:\n\n    git push {name} HEAD:{refs.short(to)}\n\nTo push to the branch of the same name:\n\n    git push {name} HEAD\n\nWhat happens without a name is the setting push.default.")
+    }
+    return [remotes.rule(f"{branch}:{to}")]
+}
+
+# --- which names change ------------------------------------------------------------------------------------------------
+
+# All names that a short one may mean: those that count, and the others.
+proc meant(list, name) {
+    alloc strong := []
+    alloc weak := []
+    for before in ["", "refs/", "refs/tags/", "refs/heads/", "refs/remotes/"] { if has_key(list, before + name) {
+        alloc full := before + name
+        append(full == name or full[:11] == "refs/heads/" or full[:10] == "refs/tags/" ? strong : weak, full)
+    } }
+    return length(strong) > 0 ? strong : weak
+}
+
+# {name, from, old, new, force} for each, or none after a message.
+proc changes(rules, theirs, o) {
+    alloc ours := {r[0]: r[1] for r in refs.list("refs/")}
+    if refs.id("HEAD") != none { ours["HEAD"] := refs.id("HEAD") }
+    alloc out := {}
+    alloc fine := true
+    alloc order := []
+    proc add(name, from, new, force) {
+        if has_key(out, name) {
+            if out[name].from != from {
+                say.error(f"dst ref {name} receives from more than one src")
+                fine := false
+            }
+            return none
+        }
+        out[name] := {name: name, from: from, old: has_key(theirs, name) ? theirs[name].id : ids.NONE, new: new, force: force or o.force == true, why: "", answer: none, forced: false}
+        append(order, name)
+    }
+    for r in rules {
+        if r.no { continue }
+        if r.text == ":" or r.text == "+:" {
+            # branches that both have
+            for name, id in ours { if name[:11] == "refs/heads/" and has_key(theirs, name) { add(name, name, id, r.force) } }
+            continue
+        }
+        if r.star {
+            for name, id in ours {
+                if name == "HEAD" or remotes.is_left_out(rules, name) { continue }
+                alloc to := remotes.applied(r.to == none ? {**r, to: r.from} : r, name)
+                if to != none and to != "" { add(to, name, id, r.force) }
+            }
+            continue
+        }
+        if r.from == "" {
+            alloc hit := meant(theirs, r.to)
+            if length(hit) == 0 {
+                say.error(f"unable to delete '{r.to}': remote ref does not exist")
+                fine := false
+            } elif length(hit) > 1 {
+                say.error(f"dst refspec {r.to} matches more than one")
+                fine := false
+            } else { add(hit[0], none, ids.NONE, true) }
+            continue
+        }
+        # --- what ---
+        alloc hit := meant(ours, r.from == "@" ? "HEAD" : r.from)
+        alloc from := length(hit) == 1 ? hit[0] : none
+        alloc id := from == none ? none : ours[from]
+        if length(hit) > 1 {
+            say.error(f"src refspec {r.from} matches more than one")
+            fine := false
+            continue
+        }
+        if from == none {
+            id := names.find(r.from, "")
+            if id == none {
+                say.error(f"src refspec {r.from} does not match any")
+                fine := false
+                continue
+            }
+        }
+        # --- where to ---
+        alloc branch := from == "HEAD" ? refs.head_branch() : from
+        if r.to == none or r.to == "" {
+            if branch == none {
+                say.error(f"{r.from} cannot be resolved to branch")
+                fine := false
+                continue
+            }
+            alloc same := meant(theirs, branch)
+            add(length(same) == 1 ? same[0] : branch, from == "HEAD" ? "HEAD" : from, id, r.force)
+            continue
+        }
+        alloc there := meant(theirs, r.to)
+        if length(there) > 1 {
+            say.error(f"dst refspec {r.to} matches more than one")
+            fine := false
+        } elif length(there) == 1 { add(there[0], from ?? r.from, id, r.force) } elif r.to[:5] == "refs/" { add(r.to, from ?? r.from, id, r.force) } elif branch != none and (branch[:11] == "refs/heads/" or branch[:10] == "refs/tags/") {
+            add((branch[:11] == "refs/heads/" ? "refs/heads/" : "refs/tags/") + r.to, from, id, r.force)
+        } else {
+            alloc kind := store.kind(id)
+            say.error(f"'{r.to}' does not say whether it is a branch or a tag, and '{r.from}' is\nneither. Give the whole name, for example:\n\n    git push {o.where} {r.from}:refs/{kind == "tag" ? "tags" : "heads"}/{r.to}\n")
+            fine := false
+        }
+    }
+    if not fine { return none }
+    if o.mirror == true or o.prune == true {
+        for name in dict_keys(theirs) {
+            if has_key(out, name) or name == "HEAD" { continue }
+            alloc from := none
+            for r in rules { if from == none { from := r.text == ":" ? (name[:11] == "refs/heads/" ? name : none) : remotes.reversed(r.to == none ? {**r, to: r.from} : r, name) } }
+            if from != none { if not has_key(ours, from) { add(name, none, ids.NONE, true) } }
+        }
+    }
+    if o.follow_tags ?? config.yes("push.followtags", false) {
+        alloc tips := [out[n].new for n in order if out[n].new != ids.NONE and store.kind(refs.peeled(out[n].new)[1]) == "commit"]
+        for name, id in ours {
+            if name[:10] != "refs/tags/" or has_key(out, name) or has_key(theirs, name) or store.kind(id) != "tag" { continue }
+            alloc end := refs.peeled(id)
+            alloc inside := false
+            if end[0] == "commit" { for t in tips { if not inside { inside := commits.is_before(end[1], refs.peeled(t)[1]) } } }
+            if inside { add(name, name, id, false) }
+        }
+    }
+    # those that are there already come first, in their order
+    return [*[out[n] for n in dict_keys(theirs) if has_key(out, n)], *[out[n] for n in order if not has_key(theirs, n)]]
+}
+
+# --force-if-includes: whether the branch here has ever held what is there now.
+proc has_seen(c) {
+    if c.from == none or c.from[:11] != "refs/heads/" { return true }
+    for e in refs.log(c.from) { if e.new != ids.NONE and (e.new == c.old or store.has(e.new) and goes_on(c.old, e.new)) { return true } }
+    return false
+}
+
+# Whether a change may be made, before anybody is asked: sets `why`.
+proc judge(c, leases, remote, careful) {
+    if c.new == c.old {
+        c.why := "same"
+        return none
+    }
+    if c.old == ids.NONE and not has_key(leases, c.name) { return none }
+    alloc wrong := ""
+    if has_key(leases, c.name) or has_key(leases, "*") {
+        alloc expected := has_key(leases, c.name) ? leases[c.name] : "kept"
+        if expected == "kept" {
+            alloc kept := remotes.kept_as(remote, c.name)
+            expected := kept == none ? none : refs.id(kept)
+        }
+        if expected != c.old { wrong := "stale info" } elif careful and not has_key(leases, c.name) and c.old != ids.NONE and not has_seen(c) { wrong := "remote ref updated since checkout" } else {
+            c.forced := c.old != ids.NONE and c.new != ids.NONE and not goes_on(c.old, c.new)
+            return none
+        }
+    } elif c.new == ids.NONE { return none } elif c.name[:10] == "refs/tags/" { wrong := "already exists" } elif not store.has(c.old) { wrong := "fetch first" } elif store.kind(c.old) != "commit" or store.kind(c.new) != "commit" { wrong := "needs force" } elif not commits.is_before(c.old, c.new) { wrong := "non-fast-forward" }
+    if wrong == "" { return none }
+    if c.force { c.forced := true } else { c.why := wrong }
+}
+
+proc goes_on(old, new) { return store.has(old) and store.kind(old) == "commit" and store.kind(new) == "commit" and commits.is_before(old, new) }
+
+# --- one repository --------------------------------------------------------------------------------------------------------
+
+proc to_one(remote, url, rules, o, explicit) {
+    alloc shown := addresses.shown(url)
+    alloc quiet := o.quiet == true
+    alloc porcelain := o.porcelain == true
+    if o.verbose == true { say.err(f"Pushing to {shown}\n") }
+    alloc s := getting.open(remote, url, "receive-pack", o.exec, quiet)
+    alloc theirs := s.list([])
+    o.where := remote.name
+    proc failed() {
+        s.close()
+        say.error(f"failed to push some refs to '{shown}'")
+        return false
+    }
+    if o.mirror != true and length(rules) == 1 and rules[0].text == ":" and length(theirs) == 0 {
+        s.close()
+        say.err("No refs in common and none specified; doing nothing.\nName the branch that is to be pushed.\n")
+        say.error(f"failed to push some refs to '{shown}'")
+        return false
+    }
+    alloc list := changes(rules, theirs, o)
+    if list == none { return failed() }
+
+    # --- may they be changed? ---
+    alloc leases := {}
+    for g in o.given { if g[0] == "force-with-lease" {
+        if g[1] == false { leases := {} } elif g[1] == true { leases["*"] := "kept" } else {
+            alloc colon := str_find(g[1], ":")
+            alloc name := colon < 0 ? g[1] : g[1][:colon]
+            alloc hit := meant(theirs, name)
+            alloc full := length(hit) == 1 ? hit[0] : name[:5] == "refs/" ? name : "refs/heads/" + name
+            if colon < 0 { leases[full] := "kept" } elif g[1][colon + 1:] == "" { leases[full] := ids.NONE } else {
+                alloc id := names.find(g[1][colon + 1:], "")
+                if id == none { say.die(f"cannot parse expected object name '{g[1][colon + 1:]}'") }
+                leases[full] := id
+            }
+        }
+    } }
+    for c in list {
+        judge(c, leases, remote, o.force_if_includes ?? config.yes("push.useforceifincludes", false))
+        if c.why == "" and c.new == ids.NONE and not has_key(s.can, "delete-refs") { c.why := "remote does not support deleting refs" }
+    }
+    alloc able := [c for c in list if c.why == ""]
+    alloc refused := [c for c in list if c.why != "" and c.why != "same"]
+    alloc atomic := o.atomic == true
+    if atomic and length(refused) > 0 {
+        for c in refused { say.error(f"atomic push failed for ref {c.name}") }
+        for c in able { c.why := "atomic push failed" }
+        able := []
+    }
+
+    # --- the submodules, the hook, then the rest ---
+    alloc along_way := along.way(o.recurse_submodules, "push.recursesubmodules")
+    if along_way != none and along_way != "no" {
+        alloc named := length(o.rest) > 0 and remote.known
+        alloc words := [*(o.dry_run == true ? ["--dry-run"] : []), *(quiet ? ["--quiet"] : []), *(named ? [remote.name, *o.rest[1:]] : [])]
+        if not along.push([c.new for c in list if c.new != ids.NONE], remote.name, {way: along_way, words: words, quiet: quiet, dry: o.dry_run == true}) {
+            s.close()
+            return true
+        }
+    }
+    if o.verify != false {
+        alloc text := list_join([f"{c.new == ids.NONE ? "(delete)" : c.from} {c.new} {c.name} {c.old}\n" for c in able], "")
+        if hooks.run("pre-push", [remote.name == url and not remote.known ? shown : remote.name, shown], text, {}) != 0 { return failed() }
+    }
+    alloc fine := true
+    alloc dry := o.dry_run == true
+    if length(able) > 0 and not dry {
+        alloc tell := not quiet and (o.progress == true or o.progress == none and cmd.is_terminal(2))
+        try {
+            fine := sending.push(s, able, {tell: tell, quiet: quiet or o.progress != true and not cmd.is_terminal(2), atomic: atomic, options: [*options.all(o, "push-option"), *(o.push_option == none ? [v for v in config.all("push.pushoption") if v != ""] : [])], thin: o.thin != false})
+        } except e {
+            s.line.close()
+            say.die(cmd.why(e))
+        }
+    }
+    s.close()
+    alloc any_bad := length(refused) > 0
+    for c in able { if not dry and c.answer != "ok" {
+        any_bad := true
+        fine := false
+    } }
+
+    # --- what became of it ---
+    alloc wide := 7
+    for c in list { for id in [c.old, c.new] { if id != ids.NONE and store.has(id) { if length(names.short(id)) > wide { wide := length(names.short(id)) } } } }
+    alloc report := {begun: false, wide: 2 * wide + 3}
+    proc line(sign, what, c, why) {
+        if quiet and sign != "!" { return none }
+        if not report.begun {
+            report.begun := true
+            if porcelain { cmd.line(f"To {shown}") } else { say.err(f"To {shown}\n") }
+        }
+        if porcelain { return cmd.line(f"{sign}\t{c.from ?? ""}:{c.name}\t{what}{why == "" ? "" : f" ({why})"}") }
+        say.err(f" {sign} {getting.filled(what, report.wide)} {c.from == none ? "" : getting.plain(c.from) + " -> "}{getting.plain(c.name)}{why == "" ? "" : f" ({why})"}\n")
+    }
+    if o.verbose == true or porcelain { for c in list { if c.why == "same" { line("=", "[up to date]", c, "") } } }
+    alloc done := [c for c in able if dry or c.answer == "ok"]
+    for c in done {
+        if c.new == ids.NONE { line("-", "[deleted]", c, "") } elif c.old == ids.NONE { line("*", c.name[:10] == "refs/tags/" ? "[new tag]" : c.name[:11] == "refs/heads/" ? "[new branch]" : "[new reference]", c, "") } else { line(c.forced ? "+" : " ", f"{names.short(c.old)}{c.forced ? "..." : ".."}{names.short(c.new)}", c, c.forced ? "forced update" : "") }
+    }
+    for c in list {
+        if c.why != "" and c.why != "same" { line("!", "[rejected]", c, c.why) } elif c.why == "" and not dry and c.answer != "ok" {
+            if c.answer == none { line("!", "[remote failure]", c, "remote failed to report status") } else { line("!", "[remote rejected]", c, c.answer) }
+        }
+    }
+
+    # --- what is known here about it ---
+    if not dry { for c in list {
+        if c.why != "same" and not (c.why == "" and c.answer == "ok") { continue }
+        alloc kept := remotes.kept_as(remote, c.name)
+        if kept == none { continue }
+        if o.verbose == true { say.err(f"updating local tracking ref '{kept}'\n") }
+        if c.new == ids.NONE { if refs.id(kept) != none { refs.remove([kept]) } } elif refs.id(kept) != c.new { refs.change(kept, c.new, none, "update by push") }
+    } }
+    if o.set_upstream == true { for c in list { if c.why == "same" or c in done { follow(remote, c, dry, quiet) } } }
+    if porcelain and fine { cmd.line("Done") }
+    if not fine or any_bad {
+        say.error(f"failed to push some refs to '{shown}'")
+        advise(refused)
+        return false
+    }
+    if length(able) == 0 and not quiet and not porcelain { say.err("Everything up-to-date\n") }
+    return true
+}
+
+proc follow(remote, c, dry, quiet) {
+    alloc from := c.from == "HEAD" ? refs.head_branch() : c.from
+    if from == none { return none }
+    if from[:11] != "refs/heads/" or c.name[:11] != "refs/heads/" { return none }
+    alloc kept := remotes.kept_as(remote, c.name)
+    if dry { return cmd.line(f"Would set upstream of '{refs.short(from)}' to '{refs.short(c.name)}' of '{remote.name}'") }
+    alloc file := repo.st.common + "/config"
+    config.put(file, f"branch.{refs.short(from)}.remote", remote.name)
+    config.put(file, f"branch.{refs.short(from)}.merge", c.name)
+    if not quiet { cmd.line(kept == none ? f"branch '{refs.short(from)}' set up to track '{c.name}'." : f"branch '{refs.short(from)}' set up to track '{getting.plain(kept)}'.") }
+}
+
+# What to do about it.
+proc advise(refused) {
+    if not config.yes("advice.pushupdaterejected", true) { return none }
+    alloc whys := {c.why: true for c in refused}
+    alloc branch := refs.head_branch()
+    alloc text := ""
+    if has_key(whys, "non-fast-forward") {
+        alloc own := false
+        for c in refused { if c.why == "non-fast-forward" and (c.from == branch or c.from == "HEAD") { own := true } }
+        text := own ? "The branch there has commits that yours has not. Get them first, with\n'git pull', then push again." : "A branch there has commits that the one here has not. Check that branch\nout and get them with 'git pull', then push again."
+    } elif has_key(whys, "fetch first") {
+        text := "The branch there has commits that you do not have here: somebody else has\npushed. Get them first, with 'git pull', then push again."
+    } elif has_key(whys, "already exists") {
+        text := "There is a tag of that name there already."
+    } elif has_key(whys, "needs force") { text := "It would stand for something else than a commit then: only '--force' does that." } elif has_key(whys, "remote ref updated since checkout") {
+        text := "The branch there has commits that were fetched but never taken over into\nyours. Get them first, with 'git pull', then push again."
+    }
+    if text != "" { say.hint(text) }
+}

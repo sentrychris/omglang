@@ -1,0 +1,723 @@
+;;;omg
+
+# tools/git/commands/moving.omg: to another commit, and files back to what they
+# were: checkout, switch, restore, reset
+
+import "../../unix/lib/cmd.omg" as cmd
+import "../branching.omg" as branching
+import "../changes.omg" as changes
+import "../choosing.omg" as choosing
+import "../colours.omg" as colours
+import "../commits.omg" as commits
+import "../committing.omg" as committing
+import "../config.omg" as config
+import "../files.omg" as files
+import "../follow.omg" as follow
+import "../hooks.omg" as hooks
+import "../ids.omg" as ids
+import "../index.omg" as index
+import "../merging.omg" as merging
+import "../modes.omg" as modes
+import "../names.omg" as names
+import "../options.omg" as options
+import "../patch.omg" as patch
+import "../paths.omg" as paths
+import "../refs.omg" as refs
+import "../repo.omg" as repo
+import "../say.omg" as say
+import "../sparse.omg" as sparse
+import "../status.omg" as status
+import "../store.omg" as store
+import "../submodules.omg" as submodules
+import "../switching.omg" as switching
+import "../trees.omg" as trees
+import "../walk.omg" as walk
+import "../work.omg" as work
+import "../worktrees.omg" as worktrees
+import "basics.omg" as basics
+
+# --- going to another commit ----------------------------------------------------------------
+
+alloc ADVICE := "
+HEAD is not on a branch now ('detached HEAD'). You can look around here,
+and also make commits, but no branch will lead to them: once you go to
+another branch, only their numbers do.
+
+To keep what you do here, make a branch of it, now or later:
+
+  git switch -c <new-branch-name>
+
+To go back to where you were:
+
+  git switch -
+
+This text goes away with: git config --global advice.detachedHead false
+
+"
+
+proc tell_detached(name) { if config.yes("advice.detachedhead", true) { say.err(f"Note: switching to '{name}'.\n{ADVICE}") } }
+
+proc at_commit(text, id) { say.err(f"{text} {names.short(id)} {commits.subject(commits.read(id))}\n") }
+
+# What the user has changed, one line for each file.
+proc put_changes(tree) {
+    submodules.choose(config.get("diff.ignoresubmodules", "none"), false)
+    alloc o := patch.usual()
+    colours.stop("diff")
+    patch.put_names([c for c in changes.since(tree, paths.everything()) if c.status != "U"], o, true)
+}
+
+# Moves HEAD and the files. `to`: {id, branch: whole name or none, name: as the
+# user wrote it}. `o`: {force, merge, quiet, create: none or the name of a new
+# branch, reset, track, start, orphan, detach, style, guessed, list: whether to
+# say what the user has changed}.
+proc go(to, o) {
+    alloc lock := index.take_lock()
+    index.load()
+    follow.start(o.force)
+    alloc old_branch := refs.head_branch()
+    alloc old := refs.id("HEAD")
+    if not o.force and length(index.merging()) > 0 {
+        for path in index.merging() { cmd.line(f"{path}: needs merge") }
+        say.error("you need to resolve your current index first")
+        say.leave(1)
+    }
+    alloc tree := commits.read(to.id).tree
+    alloc before := old == none ? "" : commits.read(old).tree
+    if o.force { switching.force(tree) } else {
+        alloc p := switching.plan(before, tree)
+        if switching.is_free(p) { switching.go(p) } elif not o.merge or old == none {
+            switching.complain(p, "checkout", "switch branches")
+            say.err("Aborting\n")
+            say.leave(1)
+        } else { take_along(before, tree, to, old_branch, old, o) }
+    }
+    index.save(lock, work.still_same)
+    if o.list and not o.quiet and not o.force { put_changes(tree) }
+    if not o.quiet and old_branch == none and old != none and to.id != old { left_behind(old, to.id) }
+
+    # --- HEAD ---
+    alloc made := false
+    if o.create != none {
+        made := refs.id("refs/heads/" + o.create) == none
+        # a branch that is made anew counts as another one
+        branching.create(o.create, o.start, {force: o.reset, switching: true, track: o.track, quiet: o.quiet})
+        to := {id: to.id, branch: "refs/heads/" + o.create, name: o.create}
+    }
+    alloc note := f"checkout: moving from {old_branch == none ? old ?? "(invalid)" : refs.short(old_branch)} to {to.name}"
+    if to.branch == none {
+        if to.name != "HEAD" or o.detach {
+            refs.detach(to.id, note)
+            if not o.quiet {
+                if old_branch != none and not o.detach { tell_detached(to.name) }
+                at_commit("HEAD is now at", to.id)
+            }
+        }
+    } else {
+        refs.point("HEAD", to.branch, note)
+        if not o.quiet {
+            alloc name := refs.short(to.branch)
+            if old_branch == to.branch { say.err(o.create != none ? f"Reset branch '{name}'\n" : f"Already on '{name}'\n") } elif o.create != none { say.err(made ? f"Switched to a new branch '{name}'\n" : f"Switched to and reset branch '{name}'\n") } else { say.err(f"Switched to branch '{name}'\n") }
+        }
+    }
+    committing.clear_state(true)
+    if not o.quiet and (to.branch != none or to.name == "HEAD") { cmd.text(status.told(status.against(refs.head_branch()))) }
+    alloc code := hooks.run("post-checkout", [old ?? ids.NONE, to.id, "1"], "", {})
+    if code != 0 { cmd.st.code := code }
+}
+
+# Commits to which no name leads any more.
+proc left_behind(old, new) {
+    alloc known := [new]
+    for r in refs.list("refs/") {
+        alloc c := commits.behind(r[1])
+        if c != none { append(known, c) }
+    }
+    alloc list := walk.between([old], known)
+    alloc n := length(list)
+    if n == 0 {
+        at_commit("Previous HEAD position was", old)
+        return none
+    }
+    alloc text := f"Warning: you are leaving {n} commit{n == 1 ? "" : "s"} behind, not connected to\nany of your branches:\n\n"
+    for id in list[:4] { text += f"  {names.short(id)} {commits.subject(commits.read(id))}\n" }
+    if n > 4 { text += f" ... and {n - 4} more.\n" }
+    say.err(text + "\n")
+    if config.yes("advice.detachedhead", true) { say.err(f"To keep {n == 1 ? "it" : "them"}, make a branch there now:\n\n git branch <new-branch-name> {names.short(old)}\n\n") }
+}
+
+# Merges what the user has changed into the new files (checkout -m).
+proc take_along(before, tree, to, old_branch, old, o) {
+    # everything as it is now, as a tree
+    basics.update(paths.everything(), proc(how, path) { }, false, true)
+    alloc mine := index.write_tree()
+    switching.force(tree)
+    alloc how := merging.usual()
+    if o.style != none { how.style := o.style }
+    how.names := [to.name, old_branch == none ? names.short(old) : refs.short(old_branch), "local"]
+    alloc r := merging.merge(before, tree, mine, how)
+    merging.land(r, tree, "checkout", "switch branches")
+    merging.bring(tree)
+    # the index is that of the new commit, but for what could not be merged
+    alloc kept := [e for e in index.list() if e.stage != 0]
+    index.read_tree(tree)
+    for e in kept { index.remove(e.path) }
+    for e in kept { index.put(e) }
+}
+
+# A branch without commits: only HEAD changes, and with switch the files go.
+proc orphan(name, o) {
+    branching.check_name(name)
+    alloc full := "refs/heads/" + name
+    if refs.exists(full) { say.die(f"a branch named '{name}' already exists") }
+    alloc lock := index.take_lock()
+    index.load()
+    follow.start(o.force)
+    alloc old := refs.id("HEAD")
+    if o.start != none {
+        alloc id := names.commit(o.start)
+        alloc tree := o.empty ? trees.EMPTY : commits.read(id).tree
+        if o.force { switching.force(tree) } else {
+            alloc p := switching.plan(old == none ? "" : commits.read(old).tree, tree)
+            if not switching.is_free(p) {
+                switching.complain(p, "checkout", "switch branches")
+                say.err("Aborting\n")
+                say.leave(1)
+            }
+            switching.go(p)
+        }
+        if not o.quiet and not o.force and not o.empty { put_changes(tree) }
+    }
+    index.save(lock, work.still_same)
+    refs.point("HEAD", full, none)
+    committing.clear_state(true)
+    if not o.quiet { say.err(f"Switched to a new branch '{name}'\n") }
+}
+
+# What a word stands for: {id, branch, name}, or none. "-" is where one was
+# before.
+proc target(word) {
+    if word == "-" { word := "@{-1}" }
+    alloc name := branching.spelled(word)
+    if refs.is_branch_name(name) and refs.id("refs/heads/" + name) != none { return {id: refs.id("refs/heads/" + name), branch: "refs/heads/" + name, name: name, object: refs.id("refs/heads/" + name)} }
+    if str_find(word, "...") >= 0 { return {id: names.commit_between(word), branch: none, name: word, object: names.commit_between(word)} }
+    alloc id := names.find(word, "commit")
+    if id == none { return none }
+    return {id: names.peel(id, "commit"), branch: none, name: word, object: id}
+}
+
+proc is_file_here(word) {
+    if repo.st.work == none { return false }
+    try { return file_info(repo.whole(word)) != none } except e { return false }
+}
+
+# --- checkout -----------------------------------------------------------------------------------------
+
+alloc CHECKOUT := "checkout [<options>] <branch>
+checkout [<options>] [<branch>] -- <file>..."
+
+proc checkout(words) {
+    repo.need_work()
+    alloc o := options.read(words, "b= B= l q,quiet progress d,detach orphan= t,track: f,force m,merge conflict= guess ignore-other-worktrees recurse-submodules: overlay p,patch 2,ours 3,theirs overwrite-ignore pathspec-from-file= pathspec-file-nul ignore-skip-worktree-bits", CHECKOUT)
+    if o.overwrite_ignore == false { switching.st.keeps_ignored := true }
+    follow.wish(o.recurse_submodules)
+    alloc list := o.rest
+    alloc word := none
+    alloc spec := none
+    alloc known := none
+    alloc guessed := none
+    alloc create := o.b ?? o.B
+    if o.b != none and o.B != none or (o.orphan != none and create != none) { say.die("options '-b', '-B', and '--orphan' cannot be used together") }
+    alloc guess := (o.guess ?? config.yes("checkout.guess", true)) and create == none and o.detach != true and o.track == none and o.orphan == none
+    if length(list) > 0 and o.dash != 0 {
+        # is the first word a commit?
+        word := list[0]
+        known := target(word)
+        if known != none and known.id == none and o.dash != 1 and length(list) == 1 { say.die(f"Cannot switch branch to a non-commit '{word}'") }
+        if known == none and o.dash == 1 {
+            guessed := guess and length(list) == 1 ? branching.elsewhere(word) : none
+            if guessed == none { say.die(f"invalid reference: {word}") }
+        }
+        if known == none and guessed == none and o.dash < 0 {
+            alloc here := is_file_here(word)
+            if guess and length(list) == 1 {
+                guessed := branching.elsewhere(word)
+                if guessed != none and here { say.die(f"'{word}' could be both a local file and a tracking branch.\nPut -- before it for the file, or behind it for the branch.") }
+            }
+        }
+        if known != none and o.dash < 0 {
+            if length(list) > 1 and is_file_here(word) { say.die(f"ambiguous argument '{word}': both revision and filename\nPut '--' between commits and files:\n'git <command> [<revision>...] -- [<file>...]'") }
+        }
+        if known != none or guessed != none { spec := list[1:] } else {
+            spec := list
+            word := none
+        }
+    } else { spec := list }
+    if o.pathspec_from_file != none { spec := basics.from_file(o, spec) }
+    if length(spec) > 0 or o.patch == true or (o.dash >= 0 and guessed == none and (known == none or length(list) > 1)) {
+        if o.detach == true { say.die("'--detach' cannot be used with updating paths") }
+        if o.track != none { say.die("'--track' cannot be used with updating paths") }
+        if create != none { say.die(known == none ? f"'{spec[0]}' is not a commit and a branch '{create}' cannot be created from it" : f"Cannot update paths and switch to branch '{create}' at the same time.") }
+        if options.count(o, "ours") + options.count(o, "theirs") + options.count(o, "merge") > 1 or (known != none and (o.ours == true or o.theirs == true or o.merge == true)) { say.die(known == none ? "only one of --ours, --theirs, --force and --merge can be used for files of the index" : "'--merge', '--ours', or '--theirs' cannot be used when checking out of a tree") }
+        if o.patch == true {
+            for [name, given] in [["ours", o.ours], ["theirs", o.theirs], ["merge", o.merge], ["force", o.force], ["conflict", o.conflict]] { if given != none and given != false { say.die(f"options '--patch' and '--{name}' cannot be used together") } }
+            return choosing.from_tree(known == none ? none : names.peel(known.object, "tree"), word, "both", paths.read(spec))
+        }
+        return put_back({
+            tree: known == none ? none : names.peel(known.object, "tree"), word: word, spec: spec, index: true, files: true, overlay: o.overlay ?? true, force: o.force == true, quiet: o.quiet == true, every: o.ignore_skip_worktree_bits == true,
+            stage: o.ours == true ? 2 : o.theirs == true ? 3 : 0, merge: o.merge == true or o.conflict != none, style: o.conflict, count: o.quiet != true and o.dash < 0, unmerged: false, none_is_wrong: true
+        })
+    }
+    start(word, known, guessed, {force: o.force == true, merge: o.merge == true or o.conflict != none, quiet: o.quiet == true, create: create, reset: o.B != none, track: o.track, orphan: o.orphan, detach: o.detach == true, style: o.conflict, empty: false, shared: o.ignore_other_worktrees == true}, true)
+}
+
+# What checkout and switch have in common once it is clear that no files are
+# meant.
+proc start(word, known, guessed, o, may_detach) {
+    alloc track := o.track == true ? "direct" : o.track
+    if o.orphan != none {
+        if o.track != none { say.die("options '--orphan' and '--track' cannot be used together") }
+        return orphan(o.orphan, {**o, start: o.empty ? "HEAD" : word})
+    }
+    if o.detach {
+        if o.track != none { say.die("'--detach' cannot be used with '-t'") }
+        if o.create != none { say.die("'--detach' cannot be used with '-b/-B/--orphan'") }
+    }
+    if guessed != none {
+        o.create := word
+        track := track ?? "direct"
+        known := {id: refs.id(guessed.ref), branch: none, name: refs.short(guessed.ref)}
+        word := guessed.ref
+    }
+    if track != none and track != false and o.create == none {
+        if word == none { say.die("--track needs a branch name") }
+        alloc name := word
+        if name[:5] == "refs/" { name := name[5:] }
+        if name[:8] == "remotes/" { name := name[8:] }
+        alloc slash := str_find(name, "/")
+        if slash < 0 or slash == length(name) - 1 { say.die("missing branch name; try -b") }
+        o.create := name[slash + 1:]
+    }
+    if o.create != none {
+        o.create := branching.spelled(o.create)
+        branching.check_name(o.create)
+        if refs.id("refs/heads/" + o.create) != none and not o.reset { say.die(f"a branch named '{o.create}' already exists") }
+    }
+    alloc aim := o.create != none ? "refs/heads/" + o.create : known == none or o.detach ? none : known.branch
+    if aim != none and not o.shared and refs.head_branch() != aim {
+        alloc user := worktrees.user_of(aim, true)
+        if user != none { say.die(f"'{refs.short(aim)}' is already used by worktree at '{user}'") }
+    }
+    alloc head := refs.id("HEAD")
+    # only another name for where we are: then nothing is new about the files
+    alloc list := known != none or track != none or o.merge or not (o.create != none and not (o.reset and may_detach) or o.detach and not may_detach)
+    if known == none {
+        if head == none {
+            # nothing has been committed yet: only the name of the branch changes
+            if o.create == none { say.die(f"You are on a branch yet to be born") }
+            refs.point("HEAD", "refs/heads/" + o.create, none)
+            if not o.quiet { say.err(f"Switched to a new branch '{o.create}'\n") }
+            return none
+        }
+        known := {id: head, branch: refs.head_branch(), name: "HEAD"}
+        word := "HEAD"
+        if o.create == none and not o.detach {
+            # only what is different is wanted
+            known.name := known.branch == none ? "HEAD" : refs.short(known.branch)
+            if o.force { return go_nowhere(head, o) }
+            index.load()
+            if length(index.merging()) > 0 {
+                for path in index.merging() { cmd.line(f"{path}: needs merge") }
+                say.error("you need to resolve your current index first")
+                say.leave(1)
+            }
+            if not o.quiet {
+                put_changes(commits.read(head).tree)
+                cmd.text(status.told(status.against(refs.head_branch())))
+            }
+            return none
+        }
+    }
+    if known.id == none { say.die(f"Cannot switch branch to a non-commit '{word}'") }
+    if not may_detach and known.branch == none and o.create == none and not o.detach {
+        alloc ref := names.look(word, "commit").ref
+        alloc what := ref == none ? "commit" : ref[:10] == "refs/tags/" ? "tag" : ref[:13] == "refs/remotes/" ? "remote branch" : "commit"
+        say.err(f"fatal: a branch is expected, got {what} '{word}'\n")
+        if config.yes("advice.suggestdetachinghead", true) { say.hint("If you want to detach HEAD at the commit, try again with the --detach option.") }
+        say.leave(128)
+    }
+    if o.create != none or o.detach { known := {id: known.id, branch: none, name: word} }
+    go(known, {force: o.force, merge: o.merge, quiet: o.quiet, create: o.create, reset: o.reset, track: track, start: word, detach: o.detach, style: o.style, list: list})
+}
+
+# checkout -f without a name: the files as they were.
+proc go_nowhere(head, o) {
+    alloc lock := index.take_lock()
+    index.load()
+    switching.force(commits.read(head).tree)
+    index.save(lock, work.still_same)
+    committing.clear_state(true)
+    if not o.quiet { cmd.text(status.told(status.against(refs.head_branch()))) }
+}
+
+proc choose_for_index(word, list, kind) {
+    if kind != none { say.die("options '--patch' and '--{hard,mixed,soft}' cannot be used together") }
+    alloc id := names.find(word, "tree")
+    if id == none and refs.id("HEAD") != none { say.die(f"Failed to resolve '{word}' as a valid tree.") }
+    choosing.from_tree(id == none ? "" : names.peel(id, "tree"), word, "index", paths.read(list))
+}
+
+# --- switch ---------------------------------------------------------------------------------------------
+
+proc switch_to(words) {
+    repo.need_work()
+    alloc o := options.read(words, "c,create= C,force-create= guess discard-changes q,quiet progress d,detach orphan= t,track: f,force m,merge conflict= ignore-other-worktrees recurse-submodules: overwrite-ignore", "switch [<options>] [<branch>]")
+    if o.overwrite_ignore == false { switching.st.keeps_ignored := true }
+    follow.wish(o.recurse_submodules)
+    alloc now := status.going_on()
+    alloc busy := now.merge ? "merging\nConsider \"git merge --quit\"" : now.am ? "in the middle of an am session\nConsider \"git am --quit\"" : now.rebase != none ? "rebasing\nConsider \"git rebase --quit\"" : now.pick ? "cherry-picking\nConsider \"git cherry-pick --quit\"" : now.revert ? "reverting\nConsider \"git revert --quit\"" : none
+    if now.am or now.rebase != none or now.merge or now.pick or now.revert {
+        say.die((now.am ? "cannot switch branch " : "cannot switch branch while ") + busy + " or \"git worktree add\".")
+    }
+    if now.bisect { say.warning("you are switching branch while bisecting") }
+    alloc create := o.create ?? o.force_create
+    if o.create != none and o.force_create != none or (o.orphan != none and create != none) { say.die("options '-c', '-C', and '--orphan' cannot be used together") }
+    if length(o.rest) > 1 { say.die("only one reference expected") }
+    alloc word := length(o.rest) == 0 ? none : o.rest[0]
+    if word == none and create == none and o.detach != true and o.orphan == none { say.die("missing branch or commit argument") }
+    if o.orphan != none and word != none { say.die("'--orphan' cannot take <start-point>") }
+    alloc known := word == none ? none : target(word)
+    alloc guessed := none
+    if word != none and known == none {
+        if (o.guess ?? config.yes("checkout.guess", true)) and create == none and o.detach != true and o.track == none { guessed := branching.elsewhere(word) }
+        if guessed == none { say.die(f"invalid reference: {word}") }
+    }
+    start(word, known, guessed, {force: o.force == true or o.discard_changes == true, merge: o.merge == true or o.conflict != none, quiet: o.quiet == true, create: create, reset: o.force_create != none, track: o.track, orphan: o.orphan, detach: o.detach == true, style: o.conflict, empty: true, shared: o.ignore_other_worktrees == true}, false)
+}
+
+# --- files back to what they were -----------------------------------------------------------------------
+
+proc restore(words) {
+    repo.need_work()
+    alloc o := options.read(words, "s,source= S,staged W,worktree ignore-unmerged overlay q,quiet progress recurse-submodules: 2,ours 3,theirs m,merge conflict= p,patch ignore-skip-worktree-bits pathspec-from-file= pathspec-file-nul", "restore [<options>] [--source=<branch>] <file>...")
+    follow.wish(o.recurse_submodules)
+    alloc staged := o.staged == true
+    alloc files := o.worktree ?? not staged
+    if not staged and not files { say.die("neither '--staged' or '--worktree' is specified") }
+    alloc list := basics.from_file(o, o.rest)
+    if length(list) == 0 and o.patch != true { say.die("you must specify path(s) to restore") }
+    alloc special := o.ours == true or o.theirs == true or o.merge == true or o.conflict != none
+    if staged and special { say.die("'--ours/--theirs' cannot be used with '--staged'") }
+    alloc word := o.source ?? (staged ? "HEAD" : none)
+    alloc tree := none
+    if word != none {
+        alloc known := target(word)
+        if known == none {
+            if word != "HEAD" or o.source != none { say.die(f"could not resolve {word}") }
+            tree := trees.EMPTY
+        } else { tree := names.peel(known.object, "tree") }
+        if special { say.die("'--merge', '--ours', or '--theirs' cannot be used when checking out of a tree") }
+    }
+    if o.patch == true {
+        if special { say.die(f"options '--patch' and '{o.ours == true ? "--ours" : o.theirs == true ? "--theirs" : "--merge"}' cannot be used together") }
+        return choosing.from_tree(tree, word, staged ? files ? "both" : "index" : "files", paths.read(list))
+    }
+    put_back({tree: tree, word: word, spec: list, index: staged, files: files, overlay: o.overlay == true, force: false, quiet: o.quiet == true, stage: o.ours == true ? 2 : o.theirs == true ? 3 : 0, merge: o.merge == true or o.conflict != none, style: o.conflict, count: false, unmerged: o.ignore_unmerged == true, none_is_wrong: true, every: o.ignore_skip_worktree_bits == true})
+}
+
+# Files as they stand in the index or in a tree. `o`: {tree: none for the index,
+# word, spec, index, files: which of them change, overlay: whether files stay
+# that are not there, force, quiet, stage: 2 for ours, 3 for theirs, merge,
+# style, count, unmerged: whether what is being merged is passed over, every:
+# also files that are not here on purpose}.
+proc put_back(o) {
+    alloc spec := paths.read(o.spec)
+    alloc lock := index.take_lock()
+    index.load()
+    follow.start(o.force)
+    alloc wanted := []                 # [path, mode, id]
+    alloc there := {}
+    if o.tree != none {
+        for f in changes.files_of(o.tree, paths.everything()) {
+            alloc old := o.every ? none : index.find(f[0])
+            # not here on purpose, and there is nothing new to it
+            if old != none { if (old.bits & index.SKIP) != 0 and old.mode == f[1] and old.id == f[2] { continue } }
+            if not paths.fits(spec, f[0]) { continue }
+            append(wanted, f)
+            there[f[0]] := true
+        }
+    }
+    if o.merge { for path in dict_keys(index.st.solved) { if paths.fits(spec, path) { index.unsolve(path) } } }
+    alloc tracked := o.tree != none and o.overlay ? [] : [e for e in index.list() if (o.every or (e.bits & index.SKIP) == 0) and paths.fits(spec, e.path)]
+    alloc bad := false
+    for word in paths.all_unused(spec) {
+        say.error(f"pathspec '{word}' did not match any file(s) known to git")
+        bad := true
+    }
+    if bad { say.leave(1) }
+    alloc conflicts := 0
+    alloc redo := {}
+    if o.tree == none {
+        alloc last := none
+        for e in tracked {
+            if e.stage == 0 {
+                append(wanted, [e.path, e.mode, e.id])
+                continue
+            }
+            if e.path == last { continue }
+            last := e.path
+            if o.stage != 0 {
+                alloc s := index.at_stage(e.path, o.stage)
+                if s == none {
+                    if not o.overlay {
+                        redo[e.path] := {gone: true}
+                        continue
+                    }
+                    say.error(f"path '{e.path}' does not have {o.stage == 2 ? "our" : "their"} version")
+                    bad := true
+                } else { append(wanted, [s.path, s.mode, s.id]) }
+            } elif o.merge {
+                alloc a := index.at_stage(e.path, 2)
+                alloc b := index.at_stage(e.path, 3)
+                if a == none or b == none {
+                    say.error(f"path '{e.path}' does not have all necessary versions")
+                    bad := true
+                    continue
+                }
+                redo[e.path] := {a: a, b: b, base: index.at_stage(e.path, 1)}
+            } elif o.force or o.unmerged {
+                say.warning(f"path '{e.path}' is unmerged")
+            } else {
+                say.error(f"path '{e.path}' is unmerged")
+                bad := true
+            }
+        }
+        if bad { say.leave(1) }
+    }
+    if o.tree != none and not o.overlay {
+        # what is being merged and not in the tree has nothing to go back to
+        alloc said := {}
+        for e in tracked {
+            if e.stage == 0 or has_key(there, e.path) or has_key(said, e.path) { continue }
+            said[e.path] := true
+            if o.force or o.unmerged { say.warning(f"path '{e.path}' is unmerged") } else { say.error(f"path '{e.path}' is unmerged") }
+        }
+        if length(said) > 0 and not (o.force or o.unmerged) { say.leave(1) }
+        tracked := [e for e in tracked if not has_key(said, e.path)]
+    }
+    alloc count := 0
+    for f in wanted {
+        alloc old := index.find(f[0])
+        alloc e := index.entry(f[0], f[1], f[2], 0)
+        if old != none and old.mode == e.mode and old.id == e.id { e := old }
+        if o.files and (o.every or (e.bits & index.SKIP) == 0) {
+            if work.info(f[0]) == none or e != old or (follow.st.on and e.mode == modes.OTHER) or work.compared(e)[0] != "same" {
+                work.write(e)
+                e.bits := e.bits & ~index.SKIP
+                count += 1
+            }
+        }
+        if o.index and o.tree != none { index.put(e) } elif o.files and old != none and e != old and o.tree == none { index.put(e) }
+    }
+    if not o.overlay and o.tree != none {
+        for e in tracked {
+            if has_key(there, e.path) { continue }
+            if o.files { work.remove(e.path) }
+            if o.index { index.remove(e.path) }
+        }
+    }
+    for path, r in redo {
+        if has_key(r, "gone") {
+            work.remove(path)
+            continue
+        }
+        alloc how := merging.usual()
+        if o.style != none { how.style := o.style }
+        alloc texts := [r.base == none ? to_bytes([]) : store.read(r.base.id, "blob"), store.read(r.a.id, "blob"), store.read(r.b.id, "blob")]
+        alloc m := merging.texts_merged(path, texts, ["ours", "base", "theirs"], how, 0)
+        work.write(index.entry(path, r.a.mode, store.write("blob", m.text), 0))
+        conflicts += 1
+    }
+    index.save(lock, work.still_same)
+    if o.count and o.files {
+        if conflicts > 0 { say.err(f"Recreated {conflicts} merge conflict{conflicts == 1 ? "" : "s"}\n") }
+        if count > 0 or conflicts == 0 { say.err(f"Updated {count} path{count == 1 ? "" : "s"} from {o.tree == none ? "the index" : names.short(o.tree)}\n") }
+    }
+    if o.files {
+        alloc head := refs.id("HEAD") ?? ids.NONE
+        alloc code := hooks.run("post-checkout", [head, head, "0"], "", {})
+        if code != 0 { cmd.st.code := code }
+    }
+}
+
+# --- reset ------------------------------------------------------------------------------------------------
+
+alloc RESET := "reset [--mixed | --soft | --hard | --merge | --keep] [-q] [<commit>]
+reset [-q] [<tree-ish>] [--] <pathspec>...
+reset [-q] [--pathspec-from-file [--pathspec-file-nul]] [<tree-ish>]
+reset --patch [<tree-ish>] [--] [<pathspec>...]"
+
+proc reset(words) {
+    repo.need()
+    alloc o := options.read(words, "q,quiet refresh mixed soft hard merge keep recurse-submodules: p,patch N,intent-to-add pathspec-from-file= pathspec-file-nul", RESET)
+    follow.wish(o.recurse_submodules)
+    alloc kind := none
+    for g in o.given { if g[1] == true and g[0] in ["mixed", "soft", "hard", "merge", "keep"] {
+        kind := g[0]
+    } }
+    alloc list := o.rest
+    alloc word := "HEAD"
+    alloc given := false
+    if length(list) > 0 and o.dash != 0 {
+        alloc first := list[0] == "-" ? "@{-1}" : list[0]
+        alloc id := names.find(first, "")
+        if o.dash == 1 {
+            if id == none { say.die(f"Failed to resolve '{list[0]}' as a valid revision.") }
+            word := first
+            list := list[1:]
+        } elif id != none and (length(list) == 1 ? names.peel(id, "commit") : names.peel(id, "tree")) != none {
+            if is_file_here(first) { say.die(f"ambiguous argument '{first}': both revision and filename\nPut '--' between commits and files:\n'git <command> [<revision>...] -- [<file>...]'") }
+            word := first
+            list := list[1:]
+        } elif not is_file_here(first) and o.dash < 0 and not is_known(first) { names.unknown(first) }
+        given := word != "HEAD"
+    }
+    if o.pathspec_from_file != none { list := basics.from_file(o, list) }
+    alloc head := refs.id("HEAD")
+    if repo.st.work == none and (kind ?? "mixed") != "soft" { say.die(f"{kind ?? "mixed"} reset is not allowed in a bare repository") }
+    if length(list) > 0 or (o.dash == 0 or o.dash == 1) and length(o.rest) > o.dash {
+        if o.patch == true { return choose_for_index(word, list, kind) }
+        if kind == "mixed" { say.warning("--mixed with paths is deprecated; use 'git reset -- <paths>' instead.") } elif kind != none { say.die(f"Cannot do {kind} reset with paths.") }
+        alloc id := names.find(word, "tree")
+        if id == none and head != none { say.die(f"Failed to resolve '{word}' as a valid tree.") }
+        return reset_paths(id == none ? "" : names.peel(id, "tree"), paths.read(list), o)
+    }
+    if o.patch == true { return choose_for_index(word, [], kind) }
+    alloc id := head == none and word == "HEAD" ? none : names.find(word, "commit")
+    if id != none { id := names.peel(id, "commit") }
+    if id == none and head != none { say.die(f"Failed to resolve '{word}' as a valid revision.") }
+    if id == none and given { say.die(f"Failed to resolve '{word}' as a valid revision.") }
+    alloc tree := id == none ? trees.EMPTY : commits.read(id).tree
+    kind := kind ?? "mixed"
+    alloc before := head == none ? "" : commits.read(head).tree
+    if kind == "soft" {
+        index.load()
+        if status.has("MERGE_HEAD") or length(index.merging()) > 0 { say.die("Cannot do a soft reset in the middle of a merge.") }
+    } else {
+        alloc lock := index.take_lock()
+        index.load()
+        follow.start(kind == "hard")
+        if kind == "hard" { switching.force(tree) } elif kind == "mixed" {
+            alloc old := o.intent_to_add == true ? index.list() : []
+            # `git checkout -m` can still make the conflicts again
+            for path in index.merging() { index.remove(path) }
+            alloc solved := index.st.solved
+            index.read_tree(tree)
+            index.st.solved := solved
+            for e in old { if index.find(e.path) == none and e.stage == 0 { put_coming(e.path) } }
+        } elif kind == "keep" { keep_changes(before, tree, word) } else { merge_back(before, tree, word) }
+        index.save(lock, work.still_same)
+        if kind == "mixed" and o.quiet != true and not config.yes("reset.quiet", false) { tell_changes() }
+    }
+    if id != none {
+        if head != none { refs.set("ORIG_HEAD", head, none, "") }
+        refs.set("HEAD", id, none, f"reset: moving to {word == "@{-1}" ? "-" : word}")
+        if kind == "hard" and o.quiet != true { cmd.line(f"HEAD is now at {names.short(id)} {commits.subject(commits.read(id))}") }
+    }
+    committing.clear_state(true)
+}
+
+proc is_known(word) {
+    if repo.st.work == none { return false }
+    if word[:1] == ":" { return true }
+    for c in word { if c == "*" or c == "?" or c == "[" { return true } }
+    return false
+}
+
+proc put_coming(path) {
+    alloc e := index.entry(path, modes.FILE, store.write("blob", to_bytes([])), 0)
+    alloc about := work.info(path)
+    if about == none { return none }
+    e.mode := work.mode_of(about, none)
+    e.bits := e.bits | index.COMING
+    index.put(e)
+}
+
+proc tell_changes() {
+    alloc list := changes.in_work(paths.everything())
+    if length(list) == 0 { return none }
+    cmd.line("Unstaged changes after reset:")
+    for c in list { cmd.line(f"{c.status}\t{patch.name(c.path)}") }
+}
+
+proc reset_paths(tree, spec, o) {
+    alloc lock := index.take_lock()
+    index.load()
+    alloc there := {}
+    for f in changes.files_of(tree, spec) { if paths.fits(spec, f[0]) { there[f[0]] := f } }
+    for e in [e for e in index.list() if paths.fits(spec, e.path)] {
+        if has_key(there, e.path) { continue }
+        index.remove(e.path)
+        if o.intent_to_add == true { put_coming(e.path) }
+    }
+    for path, f in there {
+        alloc old := index.find(path)
+        if old != none and old.mode == f[1] and old.id == f[2] and (old.bits & index.COMING) == 0 { continue }
+        alloc e := index.entry(path, f[1], f[2], 0)
+        if sparse.is_away(path) or (old != none ? old.bits & index.SKIP : 0) != 0 { e.bits := index.SKIP }
+        index.remove(path)
+        index.put(e)
+    }
+    index.save(lock, work.still_same)
+    if o.quiet != true and repo.st.work != none and not config.yes("reset.quiet", false) { tell_changes() }
+}
+
+proc stop(path, word, why) {
+    say.error(f"Entry '{path}' {why}. Cannot merge.")
+    say.die(f"Could not reset index file to revision '{word}'.")
+}
+
+# reset --keep: like going to another commit; changes stay where the commits
+# do not differ.
+proc keep_changes(before, tree, word) {
+    if length(index.merging()) > 0 { say.die("Cannot do a keep reset in the middle of a merge.") }
+    alloc p := switching.plan(before, tree)
+    if length(p.local) > 0 { stop(p.local[0], word, "not uptodate") }
+    if not switching.is_free(p) {
+        switching.complain(p, "reset", "reset")
+        say.die(f"Could not reset index file to revision '{word}'.")
+    }
+    switching.go(p)
+    # what was in the index only is in the files as well
+    alloc looks := {}
+    for e in index.list() { looks[e.path] := e.stat }
+    index.read_tree(tree)
+}
+
+# reset --merge: the files are those of the commit where the index differed
+# from it; what was only changed in the files stays.
+proc merge_back(before, tree, word) {
+    alloc wanted := {}
+    for f in changes.files_of(tree, paths.everything()) { wanted[f[0]] := f }
+    alloc list := index.list()
+    alloc seen := {}
+    alloc write := []
+    alloc remove := []
+    for e in list {
+        if has_key(seen, e.path) { continue }
+        seen[e.path] := true
+        alloc f := has_key(wanted, e.path) ? wanted[e.path] : none
+        if e.stage != 0 {
+            if f == none { append(remove, e.path) } else { append(write, f) }
+            continue
+        }
+        if f != none and f[1] == e.mode and f[2] == e.id { continue }
+        if not switching.is_clean(e) { stop(e.path, word, "not uptodate") }
+        if f == none { append(remove, e.path) } else { append(write, f) }
+    }
+    for path, f in wanted { if not has_key(seen, path) { append(write, f) } }
+    for path in remove { work.remove(path) }
+    for f in write { sparse.write(index.entry(f[0], f[1], f[2], 0)) }
+    index.read_tree(tree)
+    sparse.settle(true)
+}

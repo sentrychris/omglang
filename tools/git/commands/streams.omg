@@ -1,0 +1,285 @@
+;;;omg
+
+# tools/git/commands/streams.omg: git fast-export and git fast-import
+
+import "../../unix/lib/cmd.omg" as cmd
+import "../commits.omg" as commits
+import "../config.omg" as config
+import "../difference.omg" as difference
+import "../exporting.omg" as exporting
+import "../importing.omg" as importing
+import "../locks.omg" as locks
+import "../options.omg" as options
+import "../packs.omg" as packs
+import "../patch.omg" as patch
+import "../refs.omg" as refs
+import "../remotes.omg" as remotes
+import "../repo.omg" as repo
+import "../say.omg" as say
+import "../store.omg" as store
+import "../walk.omg" as walk
+import "history.omg" as history
+
+alloc EXPORT := "fast-export [<options>] <commit>... [--] [<path>...]"
+alloc OWN := "progress= signed-tags= tag-of-filtered-object= reencode= export-marks= import-marks= import-marks-if-exists= fake-missing-tagger full-tree use-done-feature data " +
+    "refspec= anonymize anonymize-map= reference-excluded-parents show-original-ids mark-tags"
+
+proc fast_export(words) {
+    repo.need()
+    if length(words) == 0 { say.usage(options.shown(EXPORT)) }
+    alloc o := options.read(words, f"{history.WALK} {history.SHOW} {difference.SPEC} {OWN}", EXPORT)
+    alloc how := exporting.usual()
+    if o.progress != none { how.progress := options.number(o.progress, "progress") }
+    how.signed := one_of(o.signed_tags, "signed-tags mode", {"abort": "abort", "verbatim": "verbatim", "ignore": "verbatim", "warn": "warn", "warn-verbatim": "warn", "warn-strip": "warn-strip", "strip": "strip"})
+    how.filtered := one_of(o.tag_of_filtered_object, "tag-of-filtered mode", {"abort": "abort", "drop": "drop", "rewrite": "rewrite"})
+    how.reencode := one_of(o.reencode, "reencoding mode", {"abort": "abort", "yes": "yes", "true": "yes", "on": "yes", "no": "no", "false": "no", "off": "no"})
+    how.fake_tagger := o.fake_missing_tagger == true
+    how.full := o.full_tree == true
+    how.done := o.use_done_feature == true
+    how.data := o.data != false
+    how.by_id := o.reference_excluded_parents == true
+    how.originals := o.show_original_ids == true
+    how.mark_tags := o.mark_tags == true
+    if o.anonymize == true { how.hidden := exporting.Hidden(kept(options.all(o, "anonymize-map"))) } elif o.anonymize_map != none { say.die("the option '--anonymize-map' requires '--anonymize'") }
+    for text in options.all(o, "refspec") {
+        alloc r := remotes.rule(text)
+        if not remotes.is_fine(r) or (r.to == none and not r.no) { say.die(f"invalid refspec '{text}'") }
+        append(how.rules, r)
+    }
+
+    # the oldest first, and nothing before what it stands on
+    if o.date_order != true and o.author_date_order != true { o.topo_order := true }
+    o.reverse := true
+    alloc d := difference.read(o, "")
+    d.renames := length([1 for g in o.given if g[0] in ["find-renames", "find-copies", "find-copies-harder"] and g[1] != false]) > 0
+    alloc walker := history.walk_for(o, [], d)[0]
+    how.spec := walker.o.paths
+    how.d := d
+
+    alloc e := exporting.Exporter(how)
+    if o.import_marks != none and o.import_marks_if_exists != none { say.die("options '--import-marks' and '--import-marks-if-exists' cannot be used together") }
+    alloc from := o.import_marks ?? o.import_marks_if_exists
+    if from != none and (o.import_marks != none or file_exists(repo.whole(from))) {
+        alloc text := none
+        try { text := bytes_to_string(packs.whole(repo.whole(from))) } except x { say.die(f"could not open '{from}' for reading: {cmd.why(x)}") }
+        e.load_marks(from, text)
+    }
+    alloc had := {**e.marks}
+
+    # which name goes with which commit
+    proc renamed(ref) {
+        if remotes.is_left_out(how.rules, ref) { return none }
+        for r in how.rules { if not r.no {
+            alloc to := remotes.applied(r, ref)
+            if to != none { return to }
+        } }
+        return ref
+    }
+    alloc starts := []
+    alloc seen := {}
+    alloc more := []                   # names that no commit brings along
+    alloc tags := []                   # and those with a text of their own
+    alloc blobs := []
+    for t in walker.tips {
+        alloc word := t.shown
+        alloc id := t.id
+        alloc full := t.full == "HEAD" ? refs.head_branch() ?? "HEAD" : t.full
+        alloc is_ref := full != none
+        if is_ref { full := renamed(full) }
+        if full == none and is_ref { continue }
+        alloc tag := id
+        loop store.kind(id) == "tag" {
+            if is_ref { append(tags, [full, id]) }
+            id := commits.read_tag(id).id
+        }
+        alloc kind := store.kind(id)
+        if kind == "blob" { append(blobs, id) }
+        if kind == "tree" { say.warning("Tag points to object of unexpected type tree, skipping.") }
+        if kind != "commit" { continue }
+        if tag != id {
+            # its name comes with the tag
+            append(starts, [full ?? word, id, false])
+            continue
+        }
+        if not is_ref {
+            # the commit is on no branch: it keeps the word it was asked for with
+            append(starts, [word, id, false])
+            continue
+        }
+        if has_key(seen, full) { continue }
+        seen[full] := true
+        if has_key(had, id) or length([1 for s in starts if s[1] == id]) > 0 { append(more, [full, id]) } else { append(starts, [full, id, true]) }
+    }
+    walker.sources := {}
+    for s in starts { if not has_key(walker.sources, s[1]) { walker.sources[s[1]] := s[0] } }
+    how.sources := walker.sources
+    alloc list := []
+    loop true {
+        alloc c := walker.next()
+        if c == none { break }
+        append(list, c)
+    }
+
+    # what stands before a commit, among those that are written
+    alloc plain := walker.o.paths.all
+    how.parents_of := proc(c) { return plain ? c.parents : walker.visible_parents(c) }
+    how.behind := proc(id) {
+        alloc at := id
+        loop at != none and not has_key(e.marks, at) {
+            if not has_key(walker.flags, at) or (walker.flags[at] & walk.NOT) != 0 { return how.by_id ? at : none }
+            alloc c := commits.read(at)
+            at := length(c.parents) == 0 ? none : c.parents[0]
+        }
+        return at
+    }
+
+    if how.done { cmd.line("feature done") }
+    for id in blobs { e.put_blob(id) }
+    for c in list { if not has_key(e.marks, c.id) { e.put_commit(c) } }
+    # a branch whose last commit was left out ends at the one before, which may
+    # have been written under another name
+    alloc left := [[s[0], s[1]] for s in starts if s[2] and not has_key(e.marks, s[1]) and (not has_key(e.ends, s[0]) or e.ends[s[0]] != how.behind(s[1]))]
+    e.put_names([*left, *more])
+    for i in 0..length(tags) {
+        alloc [name, id] := tags[length(tags) - 1 - i]
+        e.put_tag(name, id)
+    }
+    for r in how.rules { if r.from == "" and r.to != "" and r.to != none { e.put_reset(r.to, "0000000000000000000000000000000000000000") } }
+    if how.done { cmd.line("done") }
+    if o.export_marks != none { keep_marks(o.export_marks, e.marks_text()) }
+}
+
+proc keep_marks(path, text) {
+    try { locks.plain(repo.whole(path), text) } except x { say.die(f"Unable to open marks file {path} for writing: {cmd.why(x)}") }
+}
+
+proc one_of(value, what, words) {
+    if value == none or value == false { return "abort" }
+    if has_key(words, value) { return words[value] }
+    say.error(f"Unknown {what}: {value}")
+    say.usage(options.shown(EXPORT))
+}
+
+# "from:to", or "word" for one that stays as it is.
+proc kept(list) {
+    alloc out := {}
+    for text in list {
+        alloc colon := str_find(text, ":")
+        alloc from := colon < 0 ? text : text[:colon]
+        alloc to := colon < 0 ? text : text[colon + 1:]
+        if from == "" or to == "" { say.die("--anonymize-map token cannot be empty") }
+        out[from] := to
+    }
+    return out
+}
+
+# --- fast-import ---------------------------------------------------------------------------------
+
+alloc IMPORT := "fast-import [--date-format=<format>] [--force] [--quiet] [--done] [--depth=<n>] [--active-branches=<n>] [--max-pack-size=<n>] [--import-marks=<file>] [--export-marks=<file>]"
+
+proc fast_import(words) {
+    repo.need()
+    alloc o := options.read(words, "date-format= max-pack-size= big-file-threshold= depth= active-branches= export-marks= import-marks= import-marks-if-exists= relative-marks force quiet stats " +
+        "done cat-blob-fd= allow-unsafe-features export-pack-edges= rewrite-submodules-from= rewrite-submodules-to=", IMPORT)
+    if length(o.rest) > 0 { say.usage(options.shown(IMPORT)) }
+    alloc how := importing.usual()
+    alloc input := cmd.stdin()
+    how.more := proc() {
+        # who asked something may wait for the answer
+        cmd.flush()
+        return cmd.piece(input)
+    }
+    alloc limit := config.number(config.get("fastimport.unpacklimit", config.get("transfer.unpacklimit", "100")))
+    if limit != none { how.few := limit < 1 ? 1 : limit }
+    if o.depth != none { how.depth := options.number(o.depth, "depth") }
+    if o.active_branches != none { how.active := options.number(o.active_branches, "active-branches") }
+    if o.max_pack_size != none { how.most := size_of(o.max_pack_size) }
+    how.unsafe := o.allow_unsafe_features == true
+    if o.cat_blob_fd != none { how.answers := file_open(f"/dev/fd/{options.number(o.cat_blob_fd, "cat-blob-fd")}", "ab") }
+
+    alloc i := importing.Importer(how)
+    alloc said := {}                   # what the command line has said counts more than the stream
+    alloc loads := []
+    proc take(name, value) {
+        match name {
+            case "date-format" {
+                if not (value in ["raw", "raw-permissive", "rfc2822", "now"]) { say.die(f"unknown --date-format argument {value}") }
+                how.date := value
+            }
+            case "import-marks" { append(loads, [value, false, how.relative]) }
+            case "import-marks-if-exists" { append(loads, [value, true, how.relative]) }
+            case "export-marks" { how.marks_out := i.marks_place(value) }
+            case "relative-marks" { how.relative := true }
+            case "no-relative-marks" { how.relative := false }
+            case "force" { how.force := true }
+            case "quiet" { how.quiet := true }
+            case "stats" { how.quiet := false }
+            case "done" { how.done := true }
+            case "depth" { i.pack.depth := options.number(value, "depth") }
+            case "active-branches" { how.active := options.number(value, "active-branches") }
+            case "max-pack-size" { i.pack.most := size_of(value) }
+            case "big-file-threshold" { }
+            else { return false }
+        }
+        return true
+    }
+    proc load_marks() {
+        for [path, may_miss, relative] in loads {
+            alloc was := how.relative
+            how.relative := relative
+            i.load_marks(path, may_miss)
+            how.relative := was
+        }
+        loads := []
+    }
+    for [name, value] in o.given {
+        said[name] := true
+        if name == "relative-marks" and value == false { name := "no-relative-marks" }
+        if name in ["rewrite-submodules-from", "rewrite-submodules-to"] {
+            alloc colon := str_find(value, ":")
+            if colon < 0 { say.die(f"Expected format name:filename for --{name}") }
+            alloc marks := importing.marks_in(bytes_to_string(packs.whole(repo.whole(value[colon + 1:]))))
+            for n, id in marks { if name == "rewrite-submodules-from" { how.from[id] := value[:colon] + n } else { how.to[value[:colon] + n] := id } }
+        } elif name != "cat-blob-fd" { take(name, value) }
+    }
+    load_marks()
+    say.st.at_end := proc(code) {
+        i.report(say.st.why)
+        return code
+    }
+
+    # "feature x=y" is something that has to be known here, "option git x=y"
+    # a wish.
+    i.run(proc(text, is_feature) {
+        alloc eq := str_find(text, "=")
+        alloc name := eq < 0 ? text : text[:eq]
+        alloc value := eq < 0 ? none : text[eq + 1:]
+        if not is_feature { name := name[:2] == "--" ? name[2:] : name }
+        if is_feature and name in ["import-marks", "import-marks-if-exists", "export-marks"] and not how.unsafe { say.die(f"feature '{name}' forbidden in input without --allow-unsafe-features") }
+        if name in ["cat-blob", "get-mark", "ls", "notes"] and is_feature { return none }
+        if name in ["import-marks", "import-marks-if-exists"] and (has_key(said, "import-marks") or has_key(said, "import-marks-if-exists")) { return none }
+        if has_key(said, name) { return none }
+        alloc known := is_feature ? ["date-format", "import-marks", "import-marks-if-exists", "export-marks", "relative-marks", "no-relative-marks", "done", "force"] : ["quiet", "stats", "active-branches", "big-file-threshold", "depth", "max-pack-size"]
+        if not (name in known) or not take(name, value) { say.die(is_feature ? f"This version of fast-import does not support feature {text}." : f"This version of fast-import does not support option: {text}") }
+        load_marks()
+    })
+    say.st.at_end := none
+    if not how.quiet { say.err(told(i)) }
+    if i.failed { cmd.st.code := 1 }
+}
+
+proc size_of(text) {
+    alloc n := config.number(text)
+    if n == none { say.die(f"max-pack-size: '{text}' is no size") }
+    # a small number was meant in megabytes, long ago
+    return n > 0 and n < 8192 ? n * 1_048_576 : n
+}
+
+proc told(i) {
+    alloc p := i.pack
+    alloc out := "fast-import statistics:\n"
+    for kind, title in {blob: "blobs", tree: "trees", commit: "commits", tag: "tags"} {
+        out += f"  {patch.padded(f"{p.made[kind]}", 8)} {title}" + (p.deltas[kind] > 0 ? f", {p.deltas[kind]} of them as deltas" : "") + (p.known[kind] > 0 ? f"; {p.known[kind]} were here already" : "") + "\n"
+    }
+    return out + f"  {patch.padded(f"{length(i.branches)}", 8)} branches, {length(i.marks)} marks\n"
+}

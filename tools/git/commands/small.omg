@@ -1,0 +1,219 @@
+;;;omg
+
+# tools/git/commands/small.omg: version, hook, check-mailmap, column,
+# fmt-merge-msg, for-each-repo, unpack-file, mktag, show-index, verify-commit
+# and verify-tag
+
+import "../../unix/lib/cmd.omg" as cmd
+import "std/process" as process
+import "../columns.omg" as columns
+import "../commits.omg" as commits
+import "../config.omg" as config
+import "../hooks.omg" as hooks
+import "../ids.omg" as ids
+import "../locks.omg" as locks
+import "../mailmap.omg" as mailmap
+import "../names.omg" as names
+import "../options.omg" as options
+import "../packs.omg" as packs
+import "../refs.omg" as refs
+import "../repo.omg" as repo
+import "../say.omg" as say
+import "../sound.omg" as sound
+import "../store.omg" as store
+import "../talk.omg" as talk
+import "../titles.omg" as titles
+
+proc version(words, number) {
+    alloc o := options.read(words, "build-options", "version [--build-options]")
+    cmd.line(f"git version {number} (OMG)")
+    if o.build_options == true { cmd.line("written in: OMG\nobject format: sha1") }
+}
+
+# --- hook ------------------------------------------------------------------------------------
+
+alloc HOOK := "hook run [--ignore-missing] [--to-stdin=<path>] <hook-name> [-- <hook-args>]"
+
+proc hook(words) {
+    if length(words) == 0 or words[0] != "run" {
+        if length(words) > 0 and words[0] == "-h" { options.print_usage(HOOK) } else {
+            say.error(length(words) == 0 ? "need a subcommand" : f"unknown subcommand: `{words[0]}'")
+            say.usage(options.shown(HOOK))
+        }
+        say.leave(129)
+    }
+    alloc o := options.read_first(words[1:], "ignore-missing to-stdin=", HOOK)
+    if length(o.rest) == 0 or o.dash == 0 { say.usage(options.shown(HOOK)) }
+    alloc more := o.rest[1:]
+    if length(more) > 0 {
+        if more[0] != "--" { say.usage(options.shown(HOOK)) }
+        more := more[1:]
+    }
+    repo.need()
+    if hooks.find(o.rest[0]) == none {
+        if o.ignore_missing == true { return none }
+        say.error(f"cannot find a hook named {o.rest[0]}")
+        say.leave(1)
+    }
+    cmd.st.code := hooks.run(o.rest[0], more, o.to_stdin == none ? "" : cmd.needed(repo.whole(o.to_stdin)), {})
+}
+
+# --- people ----------------------------------------------------------------------------------
+
+proc check_mailmap(words) {
+    repo.need()
+    alloc o := options.read(words, "stdin", "check-mailmap [<options>] <contact>...")
+    if length(o.rest) == 0 and o.stdin != true { say.die("no contacts specified") }
+    proc one(text) {
+        alloc a := str_find(text, "<")
+        alloc b := a < 0 ? -1 : str_find(text, ">", a)
+        if b < 0 { say.die(f"unable to parse contact: {text}") }
+        alloc [name, email] := mailmap.now(mailmap.trim(text[:a]), text[a + 1:b])
+        cmd.line(f"{name}{name == "" ? "" : " "}<{email}>")
+    }
+    for text in o.rest { one(text) }
+    if o.stdin == true { talk.each(false, proc(line) { one(repo.trimmed(line)) }) }
+}
+
+# --- column ----------------------------------------------------------------------------------
+
+proc column(words) {
+    alloc o := options.read(words, "command= mode: raw-mode= width= indent= nl= padding=", "column [<options>]")
+    if o.command != none and options.key(o.given[0][0]) != "command" { say.die("--command must be the first argument") }
+    alloc how := columns.wish(o.command ?? "ui", o.mode)
+    if o.width != none { how.width := options.number(o.width, "width") }
+    if o.padding != none { how.padding := options.number(o.padding, "padding") }
+    if how.padding < 0 { say.die("--padding must be non-negative") }
+    how.indent := o.indent ?? ""
+    how.end := o.nl ?? "\n"
+    alloc list := store.split(bytes_to_string(cmd.all_of("-")), "\n")
+    if length(list) > 0 and list[length(list) - 1] == "" { list_pop(list, length(list) - 1) }
+    columns.put(list, how)
+}
+
+# --- the message of a merge ------------------------------------------------------------------
+
+alloc FMT := "fmt-merge-msg [-m <message>] [--log[=<n>] | --no-log] [--into-name <branch>] [-F <file>]"
+
+proc fmt_merge_msg(words) {
+    repo.need()
+    alloc o := options.read(words, "log: summary: m,message= into-name= F,file=", FMT)
+    if length(o.rest) > 0 { say.usage(options.shown(FMT)) }
+    alloc log := o.log ?? o.summary ?? config.get("merge.log", config.get("merge.summary", false))
+    if type_of(log) == 4 and config.number(log) == none { log := config.truth(log) ?? log }
+    alloc size := log == true ? 20 : log == false or log == none ? 0 : options.number(log, "log")
+    alloc things := []
+    for line in store.split(bytes_to_string(cmd.all_of(o.file ?? "-")), "\n") {
+        # "ID<tab>not-for-merge<tab>branch 'x' of URL"
+        alloc parts := store.split(line, "\t")
+        if length(parts) >= 3 and parts[1] == "" and ids.is_id(parts[0]) { append(things, titles.fetched(parts[0], parts[2])) }
+    }
+    # what HEAD has already is nothing to speak of
+    alloc head := refs.id("HEAD")
+    alloc apart := commits.apart([*(head == none ? [] : [head]), *[t.id for t in things]])
+    things := [t for t in things if t.id != head and t.id in apart]
+    if length(things) == 0 { return none }
+    alloc branch := refs.head_branch()
+    alloc text := titles.message(things, {title: o.message == none, log: size, into: o.into_name ?? (branch == none ? "HEAD" : refs.short(branch)), credit: true, head: head})
+    if o.message != none { cmd.line(o.message) }
+    cmd.text(text)
+}
+
+# --- several repositories ----------------------------------------------------------------------
+
+proc for_each_repo(words) {
+    alloc o := options.read_first(words, "config= keep-going", "for-each-repo --config=<config> [--] <arguments>")
+    if o.config == none { say.die("missing --config=<config>") }
+    if repo.st.dir == none and not repo.find() { config.load(none, none) }
+    for dir in config.all(o.config) {
+        cmd.flush()
+        alloc code := process.run([executable_path(), "-C", dir, *(length(o.rest) > 0 and o.rest[0] == "--" ? o.rest[1:] : o.rest)], {stdout: ">>/dev/fd/1", stderr: ">>/dev/fd/2"}).code
+        if code != 0 {
+            cmd.st.code := code
+            if o.keep_going != true { return none }
+        }
+    }
+}
+
+# --- objects ------------------------------------------------------------------------------------
+
+proc unpack_file(words) {
+    repo.need()
+    if length(words) != 1 or words[0] == "-h" { say.usage(options.shown("unpack-file <blob>")) }
+    alloc id := names.find(words[0], "")
+    if id == none { say.die(f"Not a valid object name {words[0]}") }
+    if store.kind(id) != "blob" { say.die(f"unable to read blob object {id}") }
+    alloc path := f"{repo.st.cwd}/.merge_file_{getpid()}"
+    locks.plain(path, store.read(id, "blob"))
+    cmd.line(path[length(repo.st.cwd) + 1:])
+}
+
+proc mktag(words) {
+    repo.need()
+    alloc o := options.read(words, "strict", "mktag")
+    alloc b := cmd.all_of("-")
+    alloc bad := false
+    alloc [lines, _] := sound.head(b)
+    alloc flaws := sound.in_tag(b)
+    if length(flaws) == 0 and length(lines) > 4 { flaws := ["extraHeaderEntry"] }
+    alloc judge := sound.Judge("fsck", o.strict != false)
+    for f in flaws {
+        alloc weight := f == "extraHeaderEntry" ? (o.strict == false ? "warn" : "error") : judge.weight(f)
+        if weight == "ignore" { continue }
+        if weight == "info" { weight := o.strict == false ? "warn" : "error" }
+        alloc text := f"tag input does not pass fsck: {f}: {f == "extraHeaderEntry" ? "there are more lines after 'tagger'" : sound.WORDS[f]}"
+        if weight == "error" {
+            say.error(text)
+            bad := true
+        } else { say.warning(text) }
+    }
+    if bad { say.die("tag on stdin did not pass our strict fsck check") }
+    alloc id := lines[0][7:]
+    if not store.has(id) { say.die(f"could not read tagged object '{id}'") }
+    if store.kind(id) != lines[1][5:] { say.die(f"object '{id}' tagged as '{lines[1][5:]}', but is a '{store.kind(id)}' type") }
+    cmd.line(store.write("tag", b))
+}
+
+proc show_index(words) {
+    alloc o := options.read(words, "object-format=", "show-index [--object-format=<hash-algorithm>]")
+    if o.object_format != none and o.object_format != "sha1" { say.die("Unknown hash algorithm") }
+    alloc b := cmd.all_of("-")
+    if length(b) < 1072 { say.die("unable to read header") }
+    alloc p := packs.Pack("")
+    try { p.use_index(b) } except e { say.die(cmd.why(e)) }
+    for i in 0..p.count { cmd.line(f"{p.place(i)} {p.name(i)}" + (p.wide == 20 ? f" ({hex(packs.four(b, p.sums + 4 * i))})" : "")) }
+}
+
+proc hex(n) {
+    alloc out := ""
+    for i in 0..8 { out += "0123456789abcdef"[n >> (28 - 4 * i) & 15] }
+    return out
+}
+
+# --- signatures ----------------------------------------------------------------------------------
+
+proc verify_commit(words) { verify(words, "commit") }
+proc verify_tag(words) { verify(words, "tag") }
+
+# Nothing here can check a signature, so nothing is ever called good.
+proc verify(words, kind) {
+    repo.need()
+    alloc o := options.read(words, "v,verbose raw format=", f"verify-{kind} [-v | --verbose] [--raw] <{kind}>...")
+    if length(o.rest) == 0 { say.usage(options.shown(f"verify-{kind} [-v | --verbose] [--raw] <{kind}>...")) }
+    for word in o.rest {
+        cmd.st.code := 1
+        alloc id := names.find(word, "")
+        if id == none {
+            say.error(f"{kind} '{word}' not found.")
+            continue
+        }
+        if store.kind(id) != kind {
+            say.error(f"{word}: cannot verify a {kind == "tag" ? "non-tag" : "non-commit"} object of type {store.kind(id)}.")
+            continue
+        }
+        alloc b := store.read(id, kind)
+        if o.verbose == true { cmd.put(b) }
+        alloc is_signed := kind == "tag" ? str_find(bytes_to_string(commits.read_tag(id).message), "-----BEGIN ") >= 0 : length([1 for l in sound.head(b)[0] if l[:7] == "gpgsig "]) > 0
+        say.error(is_signed ? f"{word}: this git cannot check signatures" : "no signature found")
+    }
+}

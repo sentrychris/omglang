@@ -1,0 +1,1226 @@
+;;;omg
+
+# tools/git/commands/history.omg: log, show, shortlog, reflog and rev-list
+
+import "../../unix/lib/cmd.omg" as cmd
+import "../changes.omg" as changes
+import "../colours.omg" as colours
+import "../combined.omg" as combined
+import "../commits.omg" as commits
+import "../config.omg" as config
+import "../dates.omg" as dates
+import "../difference.omg" as difference
+import "../graph.omg" as graph
+import "../halving.omg" as halving
+import "../ident.omg" as ident
+import "../ids.omg" as ids
+import "../index.omg" as index
+import "../listing.omg" as listing
+import "../locks.omg" as locks
+import "../merges.omg" as merges
+import "../message.omg" as message
+import "../modes.omg" as modes
+import "../names.omg" as names
+import "../notes.omg" as notes
+import "../options.omg" as options
+import "../patch.omg" as patch
+import "../patch_ids.omg" as patch_ids
+import "../paths.omg" as paths
+import "../pretty.omg" as pretty
+import "../refs.omg" as refs
+import "../repo.omg" as repo
+import "../say.omg" as say
+import "../sieve.omg" as sieve
+import "../store.omg" as store
+import "../traces.omg" as traces
+import "../trees.omg" as trees
+import "../walk.omg" as walk
+import "../wild.omg" as wild
+import "../worktrees.omg" as worktrees
+
+alloc WALK := "n,#,max-count= skip= since= after= until= before= max-age= min-age= author= committer= grep= all-match invert-grep i,regexp-ignore-case E,extended-regexp basic-regexp " +
+    "F,fixed-strings P,perl-regexp merges min-parents= max-parents= first-parent topo-order date-order author-date-order reverse all reflog single-worktree branches: tags: remotes: glob= exclude= not " +
+    "full-history dense sparse show-pulls remove-empty simplify-merges simplify-by-decoration parents children left-right left-only right-only ancestry-path: cherry-pick cherry-mark cherry boundary walk: ignore-missing stdin g,walk-reflogs merge"
+
+alloc SHOW := "pretty: format= oneline abbrev-commit decorate: decorate-refs= decorate-refs-exclude= date= relative-date graph notes: show-notes: standard-notes follow source mailmap use-mailmap " +
+    "L= m,each-parent c,combined cc combined-all-paths diff-merges= remerge-diff dd root full-diff log-size show-signature encoding= expand-tabs: clear-decorations r,recursive"
+
+# Sets the walk up by the options. Returns [walk, the words that are paths].
+proc walk_for(o, usual_words, d) {
+    alloc w := walk.usual()
+    if o.max_count != none { w.most := options.number(o.max_count, "max-count") }
+    if o.skip != none { w.skip := options.number(o.skip, "skip") }
+    alloc since := o.since ?? o.after
+    alloc until := o.until ?? o.before
+    if since != none { w.since := dates.loose(since) }
+    if until != none { w.until := dates.loose(until) }
+    if o.max_age != none { w.since := options.number(o.max_age, "max-age") }
+    if o.min_age != none { w.until := options.number(o.min_age, "min-age") }
+    w.author := options.all(o, "author")
+    w.committer := options.all(o, "committer")
+    w.grep := options.all(o, "grep")
+    w.all_match := o.all_match == true
+    w.invert := o.invert_grep == true
+    w.fold := o.regexp_ignore_case == true
+    alloc kind := config.get("grep.patterntype", config.yes("grep.extendedregexp", false) ? "extended" : "basic")
+    w.kind := o.fixed_strings == true ? "fixed" : o.extended_regexp == true or o.perl_regexp == true ? "extended" : o.basic_regexp == true ? "basic" : kind == "perl" ? "extended" : kind == "default" ? "basic" : kind
+    for [name, value] in o.given {
+        match name {
+            case "merges" { if value == true { w.least_parents := 2 } else { w.most_parents := 1 } }
+            case "min-parents" { w.least_parents := value == false ? 0 : options.number(value, name) }
+            case "max-parents" { w.most_parents := value == false ? -1 : options.number(value, name) }
+        }
+    }
+    w.first_parent := o.first_parent == true
+    if o.topo_order == true { w.order := "topo" }
+    if o.date_order == true { w.order := "date" }
+    if o.author_date_order == true { w.order := "author" }
+    w.reverse := o.reverse == true
+    # who wants to see merges against each parent wants to see them all
+    w.full := o.full_history == true or o.simplify_merges == true or o.simplify_by_decoration == true or o.ancestry_path != none and o.ancestry_path != false or merges.single(o)
+    w.sparse := options.last(o, ["sparse", "dense"]) == "sparse"
+    w.pulls := o.show_pulls == true
+    w.no_empty := o.remove_empty == true
+    w.sides := o.left_right == true
+    if o.left_only == true { w.only := "left" }
+    if o.right_only == true { w.only := "right" }
+    if o.cherry_pick == true { w.cherry := "pick" }
+    if o.cherry_mark == true { w.cherry := "mark" }
+    if o.cherry == true {
+        w.cherry := "mark"
+        w.only := "right"
+        w.most_parents := 1
+    }
+    w.edge := o.boundary == true
+    if o.walk == false { w.walk := false }
+    w.parents := o.parents == true or o.children == true
+    w.children := o.children == true
+    w.chain := o.ancestry_path != none and o.ancestry_path != false
+    if w.chain { w.through := [names.commit(g[1]) for g in o.given if g[0] == "ancestry-path" and type_of(g[1]) == 4 and g[1] != ""] }
+    if o.simplify_merges == true or o.simplify_by_decoration == true {
+        w.simplify := true
+        w.parents := true
+        if w.order == "" { w.order := "topo" }
+        if o.simplify_by_decoration == true { w.by_names := pretty.marks() }
+    }
+    alloc graphic := has_key(o, "graph") and o.graph == true
+    if o.children == true and (o.parents == true or w.simplify or graphic) { options.refuse_both("parents", "children") }
+    if graphic and w.reverse { options.refuse_both("reverse", "graph") }
+    if graphic and not w.walk { options.refuse_both("no-walk", "graph") }
+    if o.left_only == true and o.right_only == true { options.refuse_both("left-only", "right-only") }
+    if o.left_only == true and o.cherry == true { options.refuse_both("left-only", "cherry") }
+    if o.cherry_pick == true and o.cherry_mark == true { options.refuse_both("cherry-pick", "cherry-mark") }
+    if graphic {
+        w.parents := true
+        if w.order == "" { w.order := "topo" }
+    }
+    # two that change nothing are the same too
+    w.patch_id := proc(c) {
+        if w.paths.all or o.full_diff == true { return patch_id(c) ?? "" }
+        return patch_ids.of([x for x in patch_ids.changes_of(c) if paths.fits(w.paths, x.path)]) ?? ""
+    }
+
+    # names of commits first, then files; "--" stands between
+    alloc rest := o.rest
+    alloc words := o.dash >= 0 ? rest[:o.dash] : rest
+    alloc files := o.dash >= 0 ? rest[o.dash:] : []
+    alloc walker := walk.Walk(w)
+    alloc any := false
+    alloc hidden := []
+    alloc of_merge := has_key(o, "merge") and o.merge == true
+    if of_merge {
+        # what both sides did to the files that are in conflict
+        if refs.id("MERGE_HEAD") == none { say.die("--merge is only for the time of a merge: there is no MERGE_HEAD") }
+        if refs.id("HEAD") == none { say.die("--merge needs a commit in HEAD") }
+        words := ["HEAD...MERGE_HEAD", *words]
+    }
+
+    # "--not" and "^" are for what is not wanted, and both together for what is
+    proc take(shown, full, id) { if not walker.turned { append(walker.tips, {shown: shown, full: full, id: id}) } }
+
+    proc take_word(word) {
+        alloc list := walker.turned and word[:1] == "^" ? [word[1:]] : walker.turned ? [] : walk.named(word)
+        for name in list {
+            alloc id := names.find(name, "")
+            if id != none { append(walker.tips, {shown: name, full: name == "HEAD" ? name : names.reference(name), id: id}) }
+        }
+    }
+
+    proc add_refs(prefix, form) {
+        any := true
+        for r in refs.list(prefix) {
+            if form != none and not fits_glob(form, r[0], prefix) { continue }
+            alloc out := false
+            alloc name := prefix == "refs/" ? r[0] : r[0][length(prefix):]
+            for h in hidden { if wild.fits(string_bytes(h), string_bytes(name), false, false) { out := true } }
+            if out { continue }
+            take(prefix == "refs/" ? r[0] : r[0][length(prefix):], r[0], r[1])
+            alloc c := commits.behind(r[1])
+            if c != none { walker.add(c, false, 0) }
+        }
+        hidden := []
+    }
+
+    # Options that stand for many commits, in their order: "--exclude" is for
+    # the next of them, "--not" for all that follows.
+    proc add_many(name, value) {
+        alloc form := value == true ? none : value
+        match name {
+            case "not" { walker.turn() }
+            case "exclude" { append(hidden, value) }
+            case "all" {
+                add_refs("refs/", none)
+                alloc head := refs.id("HEAD")
+                if head != none {
+                    take("HEAD", "HEAD", head)
+                    walker.add(head, false, 0)
+                }
+                if o.single_worktree != true { for w in worktrees.all() { if not worktrees.current(w) and w.id != none { walker.add(w.id, false, 0) } } }
+            }
+            case "branches" { add_refs("refs/heads/", form) }
+            case "tags" { add_refs("refs/tags/", form) }
+            case "remotes" { add_refs("refs/remotes/", form) }
+            case "glob" { add_refs("refs/", value[:5] == "refs/" ? value[5:] : value) }
+            case "reflog" {
+                any := true
+                for name in with_logs(o.single_worktree == true) { for e in refs.log(name) { for id in [e.old, e.new] {
+                    alloc c := id == ids.NONE or not store.has(id) ? none : commits.behind(id)
+                    if c != none { walker.add(c, false, 0) }
+                } } }
+            }
+        }
+    }
+
+    alloc g := 0
+    proc add_options(before) {
+        loop g < length(o.given) and o.places[g] <= before {
+            if o.given[g][1] != false { add_many(o.given[g][0], o.given[g][1]) }
+            g += 1
+        }
+    }
+
+    alloc i := 0
+    loop i < length(words) {
+        add_options(i)
+        if not walk.add_word(walker, words[i]) {
+            if has_key(o, "objects") and o.objects == true and words[i] != "" and names.find(words[i], "") != none {
+                # a tree or a file has its place in a list of objects
+                take_word(words[i])
+                any := true
+                i += 1
+                continue
+            }
+            if o.dash >= 0 {
+                if o.ignore_missing == true {
+                    i += 1
+                    continue
+                }
+                say.die(f"bad revision '{words[i]}'")
+            }
+            # from here on they are files, and have to be there
+            files := words[i:]
+            check_files(files, words[i])
+            break
+        }
+        take_word(words[i])
+        # a name that is a file as well is not clear
+        if o.dash < 0 and repo.st.work != none and words[i] != "" and str_find(words[i], "..") < 0 and exists(words[i]) { say.die(f"ambiguous argument '{words[i]}': both revision and filename\nPut '--' between commits and files:\n'git <command> [<revision>...] -- [<file>...]'") }
+        any := true
+        i += 1
+    }
+    add_options(length(rest))
+    if o.stdin == true {
+        # "--not" in here is for what stands in here, and the one before is not
+        if walker.turned { walker.turn() }
+        alloc lines := store.split(bytes_to_string(cmd.all_of("-")), "\n")
+        for k, line in lines {
+            if line == "" { continue }
+            if line == "--" {
+                files := [*files, *[l for l in lines[k + 1:] if l != ""]]
+                break
+            }
+            any := true
+            if line[:2] == "--" {
+                alloc at := str_find(line, "=")
+                alloc name := at < 0 ? line[2:] : line[2:at]
+                if not (name in ["not", "all", "branches", "tags", "remotes", "glob", "exclude"]) or (at < 0 and name in ["glob", "exclude"]) { say.die(f"invalid option '{line}' in --stdin mode") }
+                add_many(name, at < 0 ? true : line[at + 1:])
+            } elif walk.add_word(walker, line) { take_word(line) } else { say.die(f"bad revision '{line}'") }
+        }
+        if walker.turned { walker.turn() }
+    }
+    if not any {
+        for word in usual_words {
+            if not walk.add_word(walker, word) {
+                alloc branch := refs.head_branch()
+                if word == "HEAD" and branch != none { say.die(f"your current branch '{refs.short(branch)}' does not have any commits yet") }
+                say.die(f"bad default revision '{word}'")
+            }
+            take_word(word)
+        }
+    }
+    if length(files) > 0 { w.paths := paths.read(files) }
+    if of_merge {
+        index.load()
+        alloc all := w.paths ?? paths.everything()
+        files := [":(top,literal)" + path for path in index.merging() if paths.fits(all, path)]
+        w.paths := paths.read(files)
+    }
+    return [walker, files]
+}
+
+proc fits_glob(form, name, prefix) {
+    form := prefix + form
+    if not wild.has_signs(form) { form += (form[length(form) - 1] == "/" ? "*" : "/*") }
+    return wild.fits(string_bytes(form), string_bytes(name), false, false)
+}
+
+proc exists(word) {
+    if word[0] == ":" or word[0] == "-" { return false }
+    try { return file_info(repo.whole(word)) != none } except e { return false }
+}
+
+proc check_files(files, first) {
+    if repo.st.work == none { names.unknown(first) }
+    for f in files {
+        if f[:1] == ":" or str_find(f, "*") >= 0 { continue }
+        if not exists(f) {
+            if f == first { names.unknown(f) }
+            say.die(f"ambiguous argument '{f}': unknown revision or path not in the working tree.\nPut '--' between commits and files:\n'git <command> [<revision>...] -- [<file>...]'")
+        }
+    }
+}
+
+# --- how commits are shown ----------------------------------------------------------------------
+
+proc set_pretty(o, usual) {
+    pretty.st.date := o.relative_date == true ? "relative" : o.date ?? config.get("log.date", "")
+    if pretty.st.date == "auto" or pretty.st.date[:5] == "auto:" { pretty.st.date := cmd.is_terminal(1) or colours.st.pager ? (pretty.st.date == "auto" ? "human" : pretty.st.date[5:]) : "" }
+    if pretty.st.date != "" and not dates.is_form(pretty.st.date) { say.die(f"unknown date format {pretty.st.date}") }
+    pretty.st.short := o.abbrev_commit ?? config.yes("log.abbrevcommit", false)
+    alloc form := usual
+    for g in o.given {
+        if g[0] == "pretty" { form := g[1] == true ? "medium" : g[1] } elif g[0] == "format" { form := g[1] } elif g[0] == "oneline" and g[1] {
+            form := "oneline"
+            if o.abbrev_commit != false { pretty.st.short := true }
+        }
+    }
+    pretty.set(form)
+    alloc names_wanted := o.decorate == none ? config.get("log.decorate", "auto") : o.decorate == true ? "short" : o.decorate == false ? "no" : o.decorate
+    if names_wanted == "auto" { names_wanted := cmd.is_terminal(1) or colours.st.pager ? "short" : "no" }
+    pretty.st.names := names_wanted == "full" ? "full" : names_wanted == "no" or names_wanted == "false" ? "" : "short"
+    # which names are shown: what --clear-decorations follows does not count
+    if config.get("log.initialdecorationset", "") == "all" { pretty.st.every := true }
+    pretty.st.usually_never := config.all("log.excludedecoration")
+    for g in o.given {
+        match g[0] {
+            case "decorate-refs" { append(pretty.st.only, g[1]) }
+            case "decorate-refs-exclude" { append(pretty.st.never, g[1]) }
+            case "clear-decorations" {
+                pretty.st.only := []
+                pretty.st.never := []
+                pretty.st.every := true
+            }
+            case "expand-tabs" {
+                pretty.st.tabs := g[1] == true ? 8 : g[1] == false ? 0 : options.number(g[1], "expand-tabs")
+                if pretty.st.tabs < 0 { say.die(f"--expand-tabs={g[1]}: a width is not below zero") }
+            }
+        }
+    }
+    pretty.choose_coding(o.encoding)
+    pretty.st.sizes := o.log_size == true
+    pretty.st.parents := o.parents == true
+    alloc wanted := [g[0] == "standard-notes" ? g[1] == true : g[1] for g in o.given if g[0] in ["notes", "show-notes", "standard-notes"]]
+    notes.choose(wanted)
+    pretty.st.notes := length(wanted) > 0 ? wanted[length(wanted) - 1] != false : not (pretty.st.form in ["own", "oneline", "raw"])
+    pretty.st.mailmap := (o.mailmap ?? o.use_mailmap ?? config.yes("log.mailmap", true)) and pretty.st.form != "raw"
+    if o.abbrev != none and type_of(o.abbrev) == 4 { pretty.st.least := difference.smallest(options.number(o.abbrev, "abbrev")) }
+}
+
+# The changes that a commit made, against one parent.
+proc changes_of(c, parent, spec, d) {
+    alloc old := parent == none ? "" : commits.read(parent).tree
+    return difference.chosen(d.trees ? changes.with_folders(old, c.tree, spec) : changes.between_trees(old, c.tree, spec), d, proc() { return changes.unchanged(old) })
+}
+
+alloc sums := {}
+
+# A number for what a commit changes, wherever in the files it does that.
+proc patch_id(c) {
+    if has_key(sums, c.id) { return sums[c.id] }
+    alloc id := patch_ids.of(patch_ids.changes_of(c))
+    sums[c.id] := id
+    return id
+}
+
+# Shows commits one after the other. `next()` gives them, `how` says what about
+# them: {d, spec, merges, graph, sides, root}.
+proc put_all(next, walker, how) {
+    alloc d := how.d
+    # with -z a commit ends in a NUL, since its message has lines too
+    pretty.st.end := d.o.ending
+    alloc count := 0
+    alloc spec := how.spec
+    alloc g := how.graph ? graph.Graph() : none
+    alloc room := difference.columns()
+    # between two commits there is a blank line in most forms
+    alloc between := pretty.st.form != "oneline" and pretty.st.form != "reference" and not (pretty.st.form == "own" and pretty.st.ends)
+
+    # What stands in front of each row, for a graph.
+    proc put_rows(b, mark) {
+        alloc list := cmd.lines_of(b)
+        alloc open := length(b) > 0 and b[length(b) - 1] != 10
+        loop true {
+            alloc [text, is_commit] := g.draw(mark)
+            if is_commit {
+                cmd.text(text)
+                if length(list) > 0 { cmd.put(list_pop(list, 0)) }
+                cmd.text(open and length(list) == 0 ? "" : "\n")
+                break
+            }
+            cmd.text(text + "\n")
+        }
+        for i, line in list {
+            cmd.text(g.draw(mark)[0])
+            cmd.put(line)
+            if not open or i < length(list) - 1 { cmd.text("\n") }
+        }
+        return open
+    }
+
+    # whether something stands between a commit and what it changes
+    proc has_gap(of_merge) { return (of_merge or pretty.st.form != "oneline") and not (pretty.st.form == "own" and pretty.st.own == "") }
+
+    # what a commit did to the lines that -L names
+    proc put_traced(c) {
+        cmd.text("\n")
+        how.traces.put(c, d.o)
+    }
+
+    alloc first := true
+    alloc open := false
+    loop true {
+        alloc c := next()
+        if c == none { break }
+        alloc told := walker == none ? c : {**c, parents: walker.all_parents(c), true_parents: c.parents}
+        if walker != none { c := {**c, parents: walker.compared(c, spec.all)} }
+        alloc sign := walker == none ? "" : walker.sign(c, how.sides)
+        alloc mark := sign == "" ? "*" : sign == "-" ? "o" : sign
+        pretty.st.mark := walker == none ? ">" : walker.mark(c)
+        if g != none { sign := "" }
+        alloc spec_now := has_key(how, "follow") and how.follow != none ? how.follow_spec(c) : spec
+        alloc diffs := []              # [list, which parent] of what is to be shown
+        alloc merged := none
+        alloc shown := d
+        alloc traced := has_key(how, "traces") and how.traces != none
+        if (d.any or how.only_with) and not traced and not (length(c.parents) > 1 and how.merges == "none") {
+            if length(c.parents) == 0 {
+                if how.root { append(diffs, [changes_of(c, none, spec_now, d), 0]) }
+            } elif length(c.parents) == 1 or how.merges == "first" {
+                append(diffs, [changes_of(c, c.parents[0], spec_now, d), 0])
+            } elif how.merges == "each" {
+                for i, p in c.parents {
+                    alloc list := changes_of(c, p, spec_now, d)
+                    if length(list) > 0 { append(diffs, [list, i + 1]) }
+                }
+            } elif how.merges == "again" {
+                alloc [list, notes] := merges.made_again(c, spec_now, d)
+                shown := {**d, o: {**d.o, told: notes}}
+                append(diffs, [list, 0])
+            } else {
+                merged := combined.of_merge(c, spec_now, d)
+                if d.stat or d.numbers or d.short or d.summary { append(diffs, [changes_of(c, c.parents[0], spec_now, d), 0]) }
+            }
+        }
+        if how.only_with and (length(diffs) == 0 or length(diffs[0][0]) == 0) and merged == none and length(shown.o.told) == 0 { continue }
+        # parents that are left out are none for the reader
+        alloc parts := {message: to_bytes([])}
+        alloc text := cmd.caught(proc() {
+            alloc rounds := length(diffs) == 0 ? [[[], 0]] : diffs
+            for i, round in rounds {
+                alloc head := cmd.caught(proc() {
+                    if round[1] > 0 {
+                        if i > 0 and between { cmd.text(pretty.st.end) }
+                        put_from(told, sign, c.parents[round[1] - 1])
+                    } elif i == 0 { pretty.put(told, sign, pretty.st.entry == none ? none : pretty.st.entry.title) }
+                })
+                if i == 0 { parts.message := head } else { cmd.put(head) }
+                if merged != none and has_gap(true) { cmd.text(pretty.st.end) }
+                if length(round[0]) > 0 or d.patch and length(shown.o.told) > 0 {
+                    if merged == none and d.any and has_gap(false) { cmd.text(d.patch and d.stat ? "---\n" : "\n") }
+                    difference.put(round[0], merged == none ? shown : {**d, patch: false, raw: false, names: false, letters: false}, room - (g == none ? 0 : g.wide))
+                }
+            }
+            if merged != none and length(merged) > 0 {
+                alloc listed := d.raw or d.names or d.letters
+                if listed { combined.put_list(merged, d) }
+                if d.patch {
+                    if listed or d.stat or d.numbers or d.short or d.summary { cmd.text(pretty.st.end) }
+                    combined.put(merged, d.o, how.merges == "dense")
+                }
+            }
+        })
+        alloc more := text
+        text := cmd.join([parts.message, text])
+        if g != none {
+            g.take(c.id, walker == none ? told.parents : walker.wanted(told.parents))
+            if between and not first { cmd.text(pretty.st.end == "\0" ? "\0" : g.gap() + "\n") }
+            # with -z the NUL stands behind the last row
+            alloc ends := pretty.st.end == "\0" and length(text) > 0 and text[length(text) - 1] == 0
+            if length(parts.message) == 0 or length(more) == 0 { put_rows(ends ? text[:length(text) - 1] : text, mark) } else {
+                # all rows of the commit stand before what it changed
+                if put_rows(parts.message, mark) {
+                    loop not g.is_done() { cmd.text("\n" + g.draw("*")[0]) }
+                    if more[0] == 10 {
+                        cmd.text("\n")
+                        more := more[1:]
+                    }
+                }
+                loop not g.is_done() { cmd.text(g.draw("*")[0] + "\n") }
+                alloc rows := cmd.lines_of(more)
+                for i, line in rows {
+                    cmd.text(g.draw("*")[0])
+                    cmd.put(line)
+                    if i < length(rows) - 1 or not ends and more[length(more) - 1] == 10 { cmd.text("\n") }
+                }
+            }
+            if traced and not d.silent {
+                loop not g.is_done() { cmd.text(g.draw("*")[0] + "\n") }
+                for line in cmd.lines_of(cmd.caught(proc() { put_traced(c) })) {
+                    cmd.text(g.draw("*")[0])
+                    cmd.put(line)
+                    cmd.text("\n")
+                }
+            }
+            # rows that the picture still needs
+            if ends {
+                loop not g.is_done() { cmd.text("\n" + g.draw("*")[0]) }
+                cmd.text("\0")
+            }
+            loop not g.is_done() { cmd.text(g.draw("*")[0] + "\n") }
+        } else {
+            if between and not first { cmd.text(pretty.st.end) }
+            cmd.put(text)
+            if traced and not d.silent { put_traced(c) }
+        }
+        first := false
+        count += 1
+        open := length(text) > 0 and text[length(text) - 1] != 10 and not (pretty.st.end == "\0" and text[length(text) - 1] == 0)
+    }
+    if open and pretty.st.form != "own" { cmd.text("\n") }
+    return count
+}
+
+# "commit X (from Y)", for a merge against each of its parents.
+proc put_from(c, sign, parent) {
+    alloc text := bytes_to_string(cmd.caught(proc() { pretty.put(c, sign, none) }))
+    alloc end := str_find(text, "\n")
+    if pretty.st.form == "own" { return cmd.text(text) }
+    if pretty.st.form == "oneline" {
+        alloc at := str_find(text, " ")
+        cmd.text(text[:at] + f" (from {pretty.st.short ? pretty.short(parent) : parent})" + text[at:])
+        return none
+    }
+    # still in the colour of the line
+    if text[end - length(colours.END):end] == colours.END { end -= length(colours.END) }
+    cmd.text(text[:end] + f" (from {parent})" + text[end:])
+}
+
+# --- the commands -----------------------------------------------------------------------------------
+
+proc log(words) {
+    repo.need()
+    alloc o := options.read(words, f"{WALK} {SHOW} {difference.SPEC}", "log [<options>] [<revision-range>] [[--] <path>...]")
+    if o.walk_reflogs == true { return show_log(o, o.rest) }
+    show_history(o, "")
+}
+
+proc whatchanged(words) {
+    repo.need()
+    alloc o := options.read(words, f"{WALK} {SHOW} {difference.SPEC}", "whatchanged [<options>] [<revision-range>] [[--] <path>...]")
+    show_history(o, "raw")
+}
+
+proc show_history(o, kind) {
+    alloc d := difference.read(o, merges.form(o, kind))
+    d.mild := true
+    set_pretty(o, config.get("format.pretty", "medium"))
+    alloc [walker, files] := walk_for(o, ["HEAD"], d)
+    alloc how := {d: d, spec: walker.o.paths, merges: merges.wanted(o, "none"), graph: o.graph == true, sides: o.left_right == true, root: config.yes("log.showroot", true), traces: none, only_with: d.needle != none or d.filter != "" or kind == "raw", follow: none}
+    if o.full_diff == true { how.spec := paths.everything() }
+    if o.L != none {
+        if length(files) > 0 { say.die("-L names the file itself: there can be no other paths") }
+        if d.raw or d.numbers or d.stat or d.short or d.summary or d.names or d.letters or d.check or d.shares != none { say.die("-L shows patches, and nothing else") }
+        if length({t.id: true for t in walker.tips}) > 1 { say.die("-L begins in one commit, not in several") }
+        how.traces := traces.Traces(options.all(o, "L"), d)
+        walker.o.traces := how.traces
+        if walker.o.order == "" { walker.o.order := "topo" }
+    }
+    if o.follow == true or (length(files) == 1 and config.yes("log.follow", false)) {
+        if length(files) != 1 { say.die("--follow requires exactly one pathspec") }
+        follow(walker, how, d)
+    }
+    # what -S and the like leave out does not count for -n
+    if how.only_with and walker.o.filter == none {
+        walker.o.filter := proc(c) {
+            if length(c.parents) > 1 {
+                match how.merges {
+                    case "none" { return kind != "raw" and d.needle == none and d.filter == "" }
+                    case "each" { return length([1 for p in c.parents if length(changes_of(c, p, how.spec, d)) > 0]) > 0 }
+                    case "again" {
+                        alloc [list, told] := merges.made_again(c, how.spec, d)
+                        return length(list) > 0 or length(told) > 0
+                    }
+                    case "first" { }
+                    else { return true }
+                }
+            }
+            return length(changes_of(c, length(c.parents) == 0 ? none : c.parents[0], how.spec, d)) > 0
+        }
+    }
+    if walker.o.children { pretty.st.children := walker.children }
+    pretty.st.show_source := o.source == true
+    if o.source == true or (pretty.st.form == "own" and str_find(pretty.st.own, "S") >= 0) {
+        walker.sources := {}
+        for t in walker.tips {
+            alloc id := commits.behind(t.id)
+            if id != none and not has_key(walker.sources, id) { walker.sources[id] := t.shown }
+        }
+        pretty.st.sources := walker.sources
+    }
+    put_all(proc() { return walker.next() }, walker, how)
+}
+
+# --follow: when the file begins in a commit, it may have had another name
+# before.
+proc follow(walker, how, d) {
+    alloc specs := {}
+    alloc now := {spec: walker.o.paths}
+    d.renames := true
+    walker.o.paths := paths.everything()
+    how.follow := true
+    how.follow_spec := proc(c) { return has_key(specs, c.id) ? specs[c.id] : now.spec }
+    walker.o.filter := proc(c) {
+        if length(c.parents) > 1 { return false }
+        alloc spec := now.spec
+        alloc old := length(c.parents) == 0 ? "" : commits.read(c.parents[0]).tree
+        alloc list := changes.between_trees(old, c.tree, spec)
+        if length(list) == 0 { return false }
+        specs[c.id] := spec
+        if length(list) == 1 and list[0].status == "A" and old != "" {
+            for x in changes.with_names(changes.between_trees(old, c.tree, paths.everything()), d.least, false, d.limit, true, []) {
+                if x.path == list[0].path and x.status == "R" {
+                    now.spec := paths.read([":(top,literal)" + x.from])
+                    # both names are shown in this one
+                    specs[c.id] := paths.read([":(top,literal)" + x.from, ":(top,literal)" + x.path])
+                }
+            }
+        }
+        return true
+    }
+}
+
+proc show(words) {
+    repo.need()
+    alloc o := options.read(words, f"{WALK} {SHOW} {difference.SPEC}", "show [<options>] <object>...")
+    alloc d := difference.read(o, "patch")
+    d.mild := true
+    set_pretty(o, config.get("format.pretty", "medium"))
+    alloc list := o.dash >= 0 ? o.rest[:o.dash] : o.rest
+    alloc files := o.dash >= 0 ? o.rest[o.dash:] : []
+    # what is no name is a file
+    if o.dash < 0 {
+        for i, w in list {
+            if str_find(w, "..") < 0 and w[:1] != "^" and names.find(w, "") == none {
+                files := list[i:]
+                list := list[:i]
+                if length(list) == 0 and not exists(w) { bad_object(w) }
+                check_files(files, w)
+                break
+            }
+        }
+    }
+    if o.L != none { say.die("-L is for 'git log'") }
+    if length(list) == 0 { list := ["HEAD"] }
+    pretty.st.show_source := o.source == true
+    alloc spec := paths.read(files)
+    alloc how := {d: d, spec: spec, merges: merges.wanted(o, "dense"), graph: false, sides: false, root: true, only_with: d.needle != none or d.filter != "", follow: none}
+    alloc first := true
+    alloc any_range := false
+    for w in list { if str_find(w, "..") >= 0 or w[:1] == "^" { any_range := true } }
+    if any_range {
+        o.rest := [*list, *files]
+        o.dash := length(list)
+        alloc walker := walk_for(o, [], d)[0]
+        put_all(proc() { return walker.next() }, walker, how)
+        return none
+    }
+    for w in list {
+        alloc r := names.look(w, "")
+        if r == none { bad_object(w) }
+        alloc id := r.id
+        alloc again := first
+        loop true {
+            alloc kind := store.kind(id)
+            if kind == none { say.die(f"bad object {w}") }
+            if kind == "tag" {
+                if not first { cmd.text("\n") }
+                first := false
+                alloc t := commits.read_tag(id)
+                cmd.text(colours.of("diff.commit") + f"tag {t.name}" + colours.end("diff.commit") + "\n")
+                if t.tagger != "" { put_tagger(pretty.person(t.tagger)) }
+                cmd.text("\n")
+                cmd.put(t.message)
+                id := t.id
+                continue
+            }
+            if kind == "blob" {
+                cmd.put(store.read(id, "blob"))
+            } elif kind == "tree" {
+                if not first { cmd.text("\n") }
+                cmd.text(colours.of("diff.commit") + f"tree {w}" + colours.end("diff.commit") + "\n\n")
+                for e in trees.list(id) { cmd.text(e[0] + (e[1] == modes.FOLDER ? "/" : "") + "\n") }
+            } else {
+                pretty.st.sources := {}
+                pretty.st.sources[id] := w
+                if not first and pretty.st.form != "oneline" and pretty.st.form != "reference" and not (pretty.st.form == "own" and pretty.st.ends) { cmd.text(pretty.st.end) }
+                alloc given := {done: false}
+                alloc c := commits.read(id)
+                if length(files) > 0 and length(c.parents) > 0 and (length(c.parents) == 1 or how.merges in ["all", "dense", "none"]) {
+                    # only when it did something to these files
+                    alloc same := false
+                    for p in c.parents { if length(changes.between_trees(commits.read(p).tree, c.tree, spec)) == 0 { same := true } }
+                    if same { break }
+                }
+                put_all(proc() {
+                    if given.done { return none }
+                    given.done := true
+                    return c
+                }, none, how)
+            }
+            first := false
+            break
+        }
+    }
+}
+
+proc put_tagger(p) {
+    match pretty.st.form {
+        case "oneline" { }
+        case "medium" { cmd.text(f"Tagger: {p.name} <{p.email}>\nDate:   {pretty.date(p)}\n") }
+        case "fuller" { cmd.text(f"Tagger:     {p.name} <{p.email}>\nTaggerDate: {pretty.date(p)}\n") }
+        case "email" { cmd.text(f"From: {p.name} <{p.email}>\nDate: {dates.text(p.sec, p.zone, "rfc")}\n") }
+        case "mboxrd" { cmd.text(f"From: {p.name} <{p.email}>\nDate: {dates.text(p.sec, p.zone, "rfc")}\n") }
+        else { cmd.text(f"Tagger: {p.name} <{p.email}>\n") }
+    }
+}
+
+proc bad_object(w) {
+    alloc colon := str_find(w, ":")
+    if colon > 0 and names.find(w[:colon], "tree") != none {
+        alloc path := names.place_in(w[colon + 1:])
+        if repo.st.work != none and exists(w[colon + 1:]) { say.die(f"path '{path}' exists on disk, but not in '{w[:colon]}'") }
+        say.die(f"path '{path}' does not exist in '{w[:colon]}'")
+    }
+    if ids.is_id(w) { say.die(f"bad object {w}") }
+    names.unknown(w)
+}
+
+# --- reflog ---
+
+proc reflog(words) {
+    repo.need()
+    if length(words) > 0 {
+        match words[0] {
+            case "show" { words := words[1:] }
+            case "list" {
+                for r in [["HEAD"], *refs.list("refs/")] { if file_exists(refs.log_of(r[0])) { cmd.line(r[0]) } }
+                return none
+            }
+            case "exists" {
+                if length(words) != 2 or not file_exists(refs.log_of(words[1])) { say.leave(1) }
+                return none
+            }
+            case "expire" { return expire(words[1:]) }
+            case "delete" { return delete_notes(words[1:]) }
+        }
+    }
+    alloc o := options.read(words, f"{WALK} {SHOW} {difference.SPEC}", "reflog [show] [<log-options>] [<ref>]\nreflog list\nreflog expire [--expire=<time>] [--expire-unreachable=<time>] [--all] [--dry-run] [<refs>...]\nreflog delete <ref>@{<specifier>}...\nreflog exists <ref>")
+    alloc shown_short := false
+    for g in o.given { if g[0] == "pretty" or g[0] == "format" or g[0] == "oneline" { shown_short := true } }
+    if not shown_short {
+        append(o.given, ["oneline", true])
+        o.oneline := true
+    }
+    show_log(o, o.rest)
+}
+
+# What a name meant before, the newest first.
+proc show_log(o, words) {
+    alloc d := difference.read(o, "")
+    set_pretty(o, "medium")
+    alloc word := length(words) == 0 ? "HEAD" : words[0]
+    alloc from := 0
+    alloc by_date := o.date != none
+    alloc open := str_find(word, "@{")
+    if open >= 0 {
+        alloc what := word[open + 2:length(word) - 1]
+        if names.is_number(what) { from := int(what) } else { by_date := true }
+        word := word[:open]
+        if word == "" { word := refs.short(refs.head_branch() ?? "HEAD") }
+    }
+    if word == "@" { word := "HEAD" }
+    alloc full := names.reference(word)
+    if full == none { names.unknown(word) }
+    # only branches are called by a shorter name here
+    if word != "HEAD" and full != "refs/heads/" + word and full != "refs/" + word { word := full }
+    alloc list := refs.log(full)
+    alloc at := {i: length(list) - 1 - from, n: from}
+    alloc walker := walk.usual()
+    alloc left := {count: o.max_count == none ? -1 : options.number(o.max_count, "max-count")}
+    alloc tests := walk.Walk({**walker, grep: options.all(o, "grep"), author: options.all(o, "author")})
+    alloc how := {d: d, spec: paths.everything(), merges: merges.wanted(o, "none"), graph: false, sides: false, root: true, only_with: false, follow: none}
+    put_all(proc() {
+        loop at.i >= 0 and left.count != 0 {
+            alloc e := list[at.i]
+            alloc n := at.n
+            at.i -= 1
+            at.n += 1
+            if e.new == ids.NONE or not store.has(e.new) { continue }
+            alloc p := ident.read(e.who)
+            alloc mark := by_date ? dates.text(p.sec, p.zone, pretty.st.date == "" ? "default" : pretty.st.date) : f"{n}"
+            alloc title := word + "@{" + mark + "}"
+            pretty.st.entry := {name: refs.short(full) + "@{" + mark + "}", full_name: full + "@{" + mark + "}", title: title + ":", message: e.message, who: e.who, who_text: f"{p.name} <{p.email}>"}
+            if store.kind(e.new) != "commit" { continue }
+            if left.count > 0 { left.count -= 1 }
+            return commits.read(e.new)
+        }
+        return none
+    }, none, how)
+}
+
+# All names that may have notes about what they were, those of other work
+# folders too.
+proc with_logs(single) {
+    alloc others := single ? [] : [w.name == "" ? "main-worktree/HEAD" : f"worktrees/{w.name}/HEAD" for w in worktrees.all() if not worktrees.current(w)]
+    return ["HEAD", *others, *[r[0] for r in refs.list("refs/")]]
+}
+
+# Takes notes away that are old.
+proc expire(words) {
+    alloc o := options.read(words, "expire= expire-unreachable= all n,dry-run rewrite updateref stale-fix v,verbose single-worktree", "reflog expire [--expire=<time>] [--expire-unreachable=<time>] [--all] [--dry-run] [<refs>...]")
+    proc limit(said, name, days) {
+        alloc text := said ?? config.get(name, f"{days}.days.ago")
+        if text == "never" or text == "false" { return 0 }
+        if text == "all" or text == "now" { return dates.now() + 1 }
+        return dates.loose(text)
+    }
+    alloc old := limit(o.expire, "gc.reflogexpire", 90)
+    alloc lost := limit(o.expire_unreachable, "gc.reflogexpireunreachable", 30)
+    alloc list := o.all == true ? [[name] for name in with_logs(o.single_worktree == true)] : [[names.reference(w) ?? w] for w in o.rest]
+    # What is laid aside with `git stash` stands nowhere but in its log, so that
+    # one is kept unless the user has said something else. A setting such as
+    # gc.<pattern>.reflogexpire is for the logs that fit it.
+    proc own(name, said, key) {
+        if said != none { return none }
+        for x in config.st.list {
+            if x.name[:3] == "gc." and x.name[length(x.name) - length(key):] == key and length(x.name) > length(key) + 3 {
+                if wild.fits(string_bytes(x.name[3:length(x.name) - length(key)]), string_bytes(name), true, false) { return limit(x.value, key, 0) }
+            }
+        }
+        return name == "refs/stash" ? 0 : none
+    }
+    alloc usual := [old, lost]
+    for r in list {
+        alloc said := refs.log(r[0])
+        if length(said) == 0 { continue }
+        old := own(r[0], o.expire, ".reflogexpire") ?? usual[0]
+        lost := own(r[0], o.expire_unreachable, ".reflogexpireunreachable") ?? usual[1]
+        alloc top := refs.id(r[0])
+        alloc seen := {}
+        if lost > old and top != none and store.kind(top) == "commit" { for id in walk.between([top], []) { seen[id] := true } }
+        alloc kept := []
+        for e in said {
+            alloc sec := ident.read(e.who).sec
+            if sec < old { continue }
+            if sec < lost and not has_key(seen, e.new) { continue }
+            if o.stale_fix == true and not (is_whole(e.old) and is_whole(e.new)) { continue }
+            append(kept, e)
+        }
+        if o.verbose == true { for e in said { cmd.text(f"{e in kept ? "keep" : o.dry_run == true ? "would prune" : "prune"} {e.message}\n") } }
+        if length(kept) < length(said) and o.dry_run != true { put_log(r[0], said, kept, o) }
+    }
+}
+
+# The log without some of its notes. --rewrite lets each begin where the one
+# before it ends, --updateref lets the name stand for the last one.
+proc put_log(name, said, kept, o) {
+    if o.rewrite == true {
+        alloc before := ids.NONE
+        for e in kept {
+            e.old := before
+            before := e.new
+        }
+    }
+    refs.write_log(name, kept)
+    if o.updateref != true or length(kept) == 0 { return none }
+    alloc raw := refs.raw(name)
+    alloc last := kept[length(kept) - 1].new
+    if raw == none or has_key(raw, "to") or last == said[length(said) - 1].new { return none }
+    locks.save(refs.path_of(name), last + "\n")
+}
+
+alloc whole := {}
+
+# Whether a commit is there with everything that belongs to it.
+proc is_whole(id) {
+    if id == ids.NONE { return true }
+    proc has_tree(id) {
+        if has_key(whole, id) { return whole[id] }
+        whole[id] := store.kind(id) == "tree"
+        if whole[id] { for e in trees.list(id) {
+            alloc good := e[1] == modes.OTHER or (e[1] == modes.FOLDER ? has_tree(e[2]) : store.has(e[2]))
+            if not good {
+                whole[id] := false
+                break
+            }
+        } }
+        return whole[id]
+    }
+    alloc waiting := [id]
+    alloc seen := []
+    alloc good := true
+    loop good and length(waiting) > 0 {
+        alloc next := list_pop(waiting, length(waiting) - 1)
+        if has_key(whole, next) {
+            good := whole[next]
+            continue
+        }
+        if store.kind(next) != "commit" { good := false } else {
+            alloc c := commits.read(next)
+            good := has_tree(c.tree)
+            # for now, so that nothing is looked at twice
+            whole[next] := good
+            append(seen, next)
+            for p in c.parents { append(waiting, p) }
+        }
+    }
+    if not good {
+        for x in seen { dict_delete(whole, x) }
+        whole[id] := false
+    }
+    return good
+}
+
+proc delete_notes(words) {
+    alloc o := options.read(words, "rewrite updateref n,dry-run v,verbose", "reflog delete <ref>@{<specifier>}...")
+    if length(o.rest) == 0 { say.die("no reflog specified to delete") }
+    for w in o.rest {
+        alloc open := str_find(w, "@{")
+        if open < 0 { say.die(f"not a reflog: {w}") }
+        alloc name := names.reference(open == 0 ? "HEAD" : w[:open])
+        alloc n := options.number(w[open + 2:length(w) - 1], "")
+        alloc list := name == none ? [] : refs.log(name)
+        if n >= length(list) { continue }
+        alloc kept := [e for i, e in list if i != length(list) - 1 - n]
+        if o.verbose == true { cmd.text(f"{o.dry_run == true ? "would prune" : "prune"} {list[length(list) - 1 - n].message}\n") }
+        if o.dry_run != true { put_log(name, list, kept, o) }
+    }
+}
+
+# --- shortlog ---
+
+proc shortlog(words) {
+    alloc spec := ""
+    for w in store.split(WALK, " ") { spec += (w == "n,#,max-count=" ? "#,max-count=" : w) + " " }
+    alloc o := options.read(words, spec + "z s,summary n,numbered e,email c,by-committer w: group= format= date=", "shortlog [<options>] [<revision-range>] [[--] <path>...]\nlog --pretty=short | git shortlog [<options>]")
+    alloc people := {}
+    proc add(name, subject) { if has_key(people, name) { append(people[name], subject) } else { people[name] := [subject] } }
+    alloc inside := repo.find()
+    if not inside or (length(o.rest) == 0 and o.all != true and o.reflog != true and o.branches == none and not cmd.is_terminal(0)) {
+        # what log has written
+        alloc name := none
+        alloc want := o.by_committer == true ? "Commit:" : "Author:"
+        for line in pretty.lines_of(cmd.all_of("-")) {
+            if line[:7] == want {
+                alloc p := pretty.person(line[7:] + " 0 +0000")
+                name := pretty.plain(p.name) + (o.email == true ? f" <{p.email}>" : "")
+            } elif name != none and line[:4] == "    " and line[4:] != "" {
+                add(name, pretty.plain(line))
+                name := none
+            }
+        }
+    } else {
+        if o.format != none { pretty.set(o.format) }
+        alloc walker := walk_for(o, ["HEAD"], none)[0]
+        loop true {
+            alloc c := walker.next()
+            if c == none { break }
+            alloc p := pretty.person(o.by_committer == true or o.group == "committer" ? c.committer : c.author)
+            add(p.name + (o.email == true ? f" <{p.email}>" : ""), o.format != none ? pretty.own(pretty.st.own, c, "") : without_patch(pretty.halves(c)[0]))
+        }
+    }
+    if o.w == none or o.w == false { return put_people(people, o.numbered == true, o.summary == true, "      ", none) }
+    # -w76,6,9: how wide, and what stands before the first line and the others
+    alloc parts := o.w == true ? [] : store.split(o.w, ",")
+    proc at(i, usual) { return i < length(parts) and parts[i] != "" ? options.number(parts[i], "w") : usual }
+    alloc how := {wide: at(0, 76), first: at(1, 6), next: at(2, 9)}
+    if how.wide > 0 and (how.first >= how.wide or how.next >= how.wide) {
+        say.error("-w: the lines would be all indentation")
+        say.leave(129)
+    }
+    put_people(people, o.numbered == true, o.summary == true, "", how)
+}
+
+# {name: [subjects, the newest first]}, as shortlog shows them.
+# `folds` is none or {wide, first, next}: long subjects take more lines.
+proc put_people(people, by_count, only_counts, indent, folds) {
+    alloc list := cmd.sorted([[name, subjects] for name, subjects in people], proc(a, b) {
+        if by_count and length(a[1]) != length(b[1]) { return length(a[1]) > length(b[1]) }
+        return a[0] < b[0]
+    })
+    for l in list {
+        if only_counts {
+            cmd.line(f"{patch.padded(f"{length(l[1])}", 6)}\t{l[0]}")
+            continue
+        }
+        cmd.line(f"{l[0]} ({length(l[1])}):")
+        alloc i := length(l[1]) - 1
+        loop i >= 0 {
+            if folds == none { cmd.line(indent + l[1][i]) } else { put_folded(l[1][i], folds) }
+            i -= 1
+        }
+        cmd.line("")
+    }
+}
+
+proc put_folded(text, how) {
+    alloc line := patch.many(" ", how.first)
+    alloc begun := false
+    for word in store.split(text, " ") {
+        if word == "" { continue }
+        if begun and how.wide > 0 and pretty.columns(line) + 1 + pretty.columns(word) > how.wide {
+            cmd.line(line)
+            line := patch.many(" ", how.next)
+            begun := false
+        }
+        line += (begun ? " " : "") + word
+        begun := true
+    }
+    cmd.line(line)
+}
+
+# "[PATCH 1/2] fix it" is about "fix it".
+proc without_patch(text) {
+    if text[:6] != "[PATCH" { return text }
+    alloc end := str_find(text, "]")
+    return end < 0 ? text : pretty.plain(text[end + 1:])
+}
+
+# --- rev-list ---
+
+proc rev_list(words) {
+    repo.need()
+    alloc o := options.read(words, f"{WALK} {SHOW} {difference.SPEC} count objects objects-edge timestamp header disk-usage: commit-header bisect bisect-vars bisect-all object-names filter= filter-print-omitted", "rev-list [<options>] <commit>... [--] [<path>...]")
+    if o.L != none { say.die("-L is for 'git log'") }
+    if length(o.rest) == 0 and o.all != true and o.reflog != true and o.branches == none and o.tags == none and o.remotes == none and o.glob == none and o.stdin != true { say.usage("usage: git rev-list [<options>] <commit>... [--] [<path>...]\n") }
+    alloc d := difference.read(o, "")
+    alloc formed := o.pretty != none or o.format != none or o.oneline == true
+    if formed { set_pretty(o, "medium") } elif o.abbrev_commit == true { pretty.st.short := true }
+    if o.walk_reflogs == true {
+        if not formed {
+            append(o.given, ["format", "%H"])
+            set_pretty(o, "medium")
+        }
+        return show_log(o, o.rest)
+    }
+    alloc [walker, files] := walk_for(o, [], d)
+    if o.bisect == true or o.bisect_vars == true or o.bisect_all == true { return put_middle(o, walker) }
+    if o.graph == true and o.count != true and o.quiet != true {
+        alloc line := "%H" + (o.parents == true ? " %P" : "")
+        if not formed {
+            append(o.given, ["format", line])
+            set_pretty(o, "medium")
+        } elif pretty.st.form == "own" and o.commit_header != false { pretty.st.own := f"commit {line}%n{pretty.st.own}" }
+        return put_all(proc() { return walker.next() }, walker, {d: d, spec: walker.o.paths, merges: "none", graph: true, sides: o.left_right == true, root: false, only_with: false, follow: none})
+    }
+    if o.disk_usage != none and o.disk_usage != false {
+        if o.disk_usage != true and o.disk_usage != "human" { say.die(f"--disk-usage={o.disk_usage}: only 'human' is known") }
+        alloc sum := 0
+        for line in cmd.lines_of(cmd.caught(proc() { list_ids({**o, count: false, quiet: false, left_right: false, timestamp: false, header: false}, walker, false) })) { sum += store.disk_size(bytes_to_string(line[:40])) }
+        return cmd.line(o.disk_usage == true ? f"{sum}" : listing.human(sum))
+    }
+    list_ids(o, walker, formed)
+}
+
+proc list_ids(o, walker, formed) {
+    alloc count := [0, 0, 0]
+    alloc last := []
+    loop true {
+        alloc c := walker.next()
+        if c == none { break }
+        append(last, c)
+        alloc parents := walker.all_parents(c)
+        alloc twice := walker.o.cherry == "mark" and has_key(walker.twice, c.id)
+        if o.count == true {
+            count[twice ? 2 : o.left_right == true and walker.is_left(c) ? 1 : 0] += 1
+            continue
+        }
+        if o.quiet == true { continue }
+        alloc sign := walker.sign(c, o.left_right == true)
+        alloc line := (o.timestamp == true ? f"{c.date} " : "") + sign + (o.abbrev_commit == true ? pretty.short(c.id) : c.id)
+        if o.parents == true { for p in parents { line += " " + p } }
+        if o.children == true and has_key(walker.children, c.id) { for x in walker.children[c.id] { line += " " + x } }
+        if not formed {
+            cmd.line(line)
+            if o.header == true {
+                # what it says stands four blanks in, as raw commits have it
+                alloc in_head := true
+                for l in patch.split(store.read(c.id, "commit")) {
+                    if not in_head { cmd.text("    ") }
+                    if length(l) == 1 { in_head := false }
+                    cmd.put(l)
+                }
+                cmd.text("\0")
+            }
+        } elif pretty.st.form == "oneline" {
+            cmd.line(line + " " + commits.subject(c))
+        } else {
+            if o.commit_header != false { cmd.line("commit " + line) }
+            if pretty.st.form == "own" { cmd.line(pretty.own(pretty.st.own, {**c, parents: parents}, sign)) } else {
+                alloc text := bytes_to_string(cmd.caught(proc() { pretty.put({**c, parents: parents}, sign, none) }))
+                cmd.text(text[str_find(text, "\n") + 1:] + "\n")
+            }
+        }
+    }
+    if o.count == true {
+        if o.left_right == true { cmd.line(f"{count[1]}\t{count[0]}" + (walker.o.cherry == "mark" ? f"\t{count[2]}" : "")) } else { cmd.line(f"{count[0]}" + (walker.o.cherry == "mark" ? f"\t{count[2]}" : "")) }
+    } elif o.objects == true or o.objects_edge == true {
+        put_objects(last, walker, o)
+    }
+}
+
+# --bisect: the commit in the middle, or all with how much they say.
+proc put_middle(o, walker) {
+    if o.bisect == true { for r in refs.list("refs/bisect/") {
+        alloc name := r[0][12:]
+        if name == "bad" { walker.add(r[1], false, 0) } elif name[:5] == "good-" { walker.add(r[1], true, 0) }
+    } }
+    walker.any_not := true
+    walker.start()
+    alloc r := halving.find(walker, o.bisect_all == true)
+    if o.bisect_all == true {
+        for x in r.list {
+            alloc on := pretty.decoration(x.id, false, "", "", ", ", false)
+            cmd.line(f"{x.id} ({on}{on == "" ? "" : ", "}dist={x.distance})")
+        }
+    }
+    if length(r.list) == 0 { return none }
+    alloc best := r.list[0]
+    if o.bisect_vars == true {
+        if o.bisect_all == true { cmd.line("------") }
+        alloc after := r.all - best.weight - 1
+        cmd.line(f"bisect_rev='{best.id}'\nbisect_nr={best.weight - 1 > after ? best.weight - 1 : after}\nbisect_good={after}\nbisect_bad={best.weight - 1}\nbisect_all={r.all}\nbisect_steps={halving.steps(r.all)}")
+    } elif o.bisect_all != true { cmd.line(best.id) }
+}
+
+# The trees and files that these commits have, without those that others have
+# that are not wanted.
+proc put_objects(list, walker, o) {
+    alloc seen := {}
+    alloc rules := o.filter == none ? none : sieve.read(o.filter)
+    alloc spec := walker.o.paths ?? paths.everything()
+    alloc left_out := []
+    proc hide(id) {
+        if has_key(seen, id) { return none }
+        seen[id] := true
+        for e in trees.list(id) { if e[1] == modes.FOLDER { hide(e[2]) } else { seen[e[2]] := true } }
+    }
+    for id, bits in walker.flags { if (bits & walk.NOT) != 0 and store.has(id) { hide(commits.read(id).tree) } }
+    proc line(id, name) { cmd.line(o.object_names == false ? id : f"{id} {name}") }
+    # `depth` as in sieve.omg. What is left out can still be there again higher up.
+    proc show(id, kind, path, depth) {
+        if has_key(seen, id) { return none }
+        if rules == none or sieve.keeps(rules, id, kind, depth) {
+            seen[id] := true
+            line(id, path)
+        } elif rules.depth == none or kind != "tree" {
+            if o.filter_print_omitted == true and not (id in left_out) { append(left_out, id) }
+            if kind == "tree" { seen[id] := true }
+        } else {
+            if o.filter_print_omitted == true and not (id in left_out) { append(left_out, id) }
+            return none
+        }
+        if kind != "tree" { return none }
+        for e in trees.list(id) {
+            alloc below := path == "" ? e[0] : path + "/" + e[0]
+            if e[1] == modes.OTHER or not (e[1] == modes.FOLDER ? paths.may(spec, below) : paths.fits(spec, below)) { continue }
+            show(e[2], e[1] == modes.FOLDER ? "tree" : "blob", below, depth + 1)
+        }
+    }
+    alloc others := []
+    for t in walker.tips {
+        alloc id := t.id
+        loop store.kind(id) == "tag" {
+            alloc tag := commits.read_tag(id)
+            if not has_key(seen, id) and (rules == none or sieve.keeps(rules, id, "tag", -1)) { line(id, tag.name) }
+            seen[id] := true
+            id := tag.id
+        }
+        alloc kind := store.kind(id)
+        if kind != "commit" { append(others, [id, kind, t.id == id ? "" : t.shown]) }
+    }
+    for x in others { show(x[0], x[1], x[2], 0) }
+    for c in list { show(c.tree, "tree", "", 0) }
+    for id in left_out { if not has_key(seen, id) { cmd.line("~" + id) } }
+}
+
+# Which commits of this branch the other one does not have yet: "+" for those,
+# "-" for one whose change is there, as another commit.
+proc cherry(words) {
+    alloc usage := "cherry [-v] [<upstream> [<head> [<limit>]]]"
+    alloc o := options.read(words, "v,verbose abbrev:", usage)
+    if length(o.rest) > 3 { say.usage(options.shown(usage)) }
+    repo.need()
+    alloc other := none
+    if length(o.rest) > 0 { other := o.rest[0] } else {
+        alloc branch := refs.head_branch()
+        alloc up := branch == none ? none : names.upstream(branch)
+        if up == none or up.ref == none {
+            say.err("Could not find a tracked remote branch, please specify <upstream> manually.\n")
+            say.usage(options.shown(usage))
+        }
+        other := up.ref
+    }
+    proc one(word) {
+        alloc id := names.find(word, none)
+        alloc c := id == none ? none : names.peel(id, "commit")
+        if c == none { say.die(f"unknown commit {word}") }
+        return c
+    }
+    alloc head := one(length(o.rest) > 1 ? o.rest[1] : "HEAD")
+    alloc up := one(other)
+    alloc limit := length(o.rest) > 2 ? one(o.rest[2]) : none
+    if head == up { return none }
+
+    proc only(yes, no) {
+        alloc w := walk.Walk({**walk.usual(), most_parents: 1})
+        w.add(yes, false, 0)
+        for id in no { w.add(id, true, 0) }
+        alloc out := []
+        loop true {
+            alloc c := w.next()
+            if c == none { return out }
+            append(out, c)
+        }
+    }
+    alloc theirs := {}
+    for c in only(up, [head]) { theirs[patch_id(c) ?? ""] := true }
+    alloc mine := only(head, limit == none ? [up] : [up, limit])
+    if o.abbrev != none and type_of(o.abbrev) == 4 { pretty.st.least := difference.smallest(options.number(o.abbrev, "abbrev")) }
+    for i in 1..=length(mine) {
+        alloc c := mine[length(mine) - i]
+        alloc id := patch_id(c)
+        cmd.line((id != none and has_key(theirs, id) ? "- " : "+ ") + (o.abbrev == none or o.abbrev == false ? c.id : pretty.short(c.id)) + (o.verbose == true ? " " + pretty.halves(c)[0] : ""))
+    }
+}

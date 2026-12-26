@@ -1,0 +1,714 @@
+;;;omg
+
+# tools/git/walk.omg: from commit to commit
+#
+# Which commits a command such as log is about: those that some names lead to
+# and others do not, in some order, perhaps only those that changed some
+# files.
+
+import "../unix/lib/cmd.omg" as cmd
+import "../unix/lib/pattern.omg" as pattern
+import "commits.omg" as commits
+import "config.omg" as config
+import "ident.omg" as ident
+import "ids.omg" as ids
+import "names.omg" as names
+import "paths.omg" as paths
+import "say.omg" as say
+import "trees.omg" as trees
+
+alloc SEEN := 1
+alloc NOT := 2                         # leads to nothing that is wanted
+alloc SAME := 4                        # changed none of the files
+alloc LEFT := 8                        # from the left side of a...b
+alloc SHOWN := 16
+alloc EDGE := 32                       # the first behind the last
+alloc ADDED := 64                      # its parents were looked at
+alloc LIMIT := 128                     # named as not wanted: where the history that counts begins
+alloc PULL := 256                      # not as its first parent
+alloc BEHIND := 512                    # a child of it was shown
+
+proc usual() {
+    return {most: -1, skip: 0, since: none, until: none, least_parents: 0, most_parents: -1, first_parent: false, order: "", reverse: false,
+        author: [], committer: [], grep: [], all_match: false, invert: false, fold: false, kind: "basic", paths: paths.everything(), full: false, sparse: false,
+        parents: false, children: false, sides: false, cherry: "", only: "", edge: false, walk: true, filter: none, simplify: false, pulls: false, no_empty: false, by_names: none, chain: false, through: [], traces: none}
+}
+
+class Walk {
+    proc init(o) {
+        self.o := o
+        self.flags := {}
+        self.starts := []
+        self.unwanted := []            # those of them that were named as such
+        self.turned := false
+        self.queue := commits.Newest()
+        self.list := none              # when all of them had to be found first
+        self.at := 0
+        self.any_not := false
+        self.left := o.most
+        self.skip := o.skip
+        self.limited := false
+        self.judges := false           # whether some commits are left out, because of their files or names
+        self.parents := {}             # the parents that count, where those are others than in the commit
+        self.even := {}                # for merges: which of them had the same files
+        self.straight := {}            # the parents before those without changes were left out
+        self.children := {}
+        self.behind := []              # for the edge: parents of what was shown, in order
+        self.edges := none
+        self.tests := none
+        self.twice := {}               # those that both sides have
+        self.tips := []                # the names that were asked for: {shown, full, id}; full is none for a word like main~1
+        self.sources := none           # by which name each was found, if somebody has put in the first ones
+    }
+
+    # After "--not" it is the other way round.
+    proc turn() { self.turned := not self.turned }
+
+    proc add(id, not_this, side) {
+        not_this := not_this != self.turned
+        alloc now := has_key(self.flags, id) ? self.flags[id] : 0
+        self.flags[id] := now | (not_this ? NOT | LIMIT : 0) | side
+        if not_this {
+            self.any_not := true
+            append(self.unwanted, id)
+        }
+        append(self.starts, id)
+    }
+
+    # The parents of a commit that count, after commits that changed nothing
+    # were left out.
+    proc all_parents(c) { return has_key(self.parents, c.id) ? self.parents[c.id] : c.parents }
+
+    # Those that are followed.
+    proc parents_of(c) {
+        alloc list := self.all_parents(c)
+        return self.o.first_parent and length(list) > 1 ? list[:1] : list
+    }
+
+    # For the differences of a commit: `whole` is whether they are shown for
+    # other files too.
+    proc compared(c, whole) { return whole and has_key(self.straight, c.id) ? self.straight[c.id] : self.all_parents(c) }
+
+    # Does it belong to the history that is wanted, or to its beginning?
+    proc counts(id) { return not has_key(self.flags, id) or (self.flags[id] & (NOT | LIMIT)) != NOT }
+
+    # --- did it change the files? ---
+
+    proc same_files(a, b) {
+        alloc spec := self.o.paths
+        if a == b { return true }
+        if spec.plain {
+            for p in spec.items {
+                alloc path := p.path[length(p.path) - 1:] == "/" ? p.path[:length(p.path) - 1] : p.path
+                alloc x := a == "" ? none : trees.find(a, path)
+                alloc y := b == "" ? none : trees.find(b, path)
+                if x == none and y == none { continue }
+                if x == none or y == none or x != y { return false }
+            }
+            return true
+        }
+        alloc found := {any: false}
+        trees.compare(a, b, "", false, paths.chooser(spec), proc(path, m, i, n, j) { found.any := true })
+        return not found.any
+    }
+
+    # Is there none of the files?
+    proc is_bare(c) { return self.o.paths.all ? c.tree == trees.EMPTY : self.same_files("", c.tree) }
+
+    # A commit with a name counts as one with changes, if names are what is
+    # wanted.
+    proc is_even(c, parent) {
+        alloc by_names := self.o.by_names
+        if by_names != none {
+            if has_key(by_names, c.id) { return false }
+            if self.o.paths.all { return true }
+        }
+        return self.same_files(commits.read(parent).tree, c.tree)
+    }
+
+    # Marks a commit that changed nothing. Without `full` only the parent is
+    # followed that had the same, if there is one: what the others did had no
+    # effect.
+    proc judge(c) {
+        if not self.judges { return none }
+        alloc o := self.o
+        alloc list := self.all_parents(c)
+        if length(list) == 0 {
+            if self.is_bare(c) { self.flags[c.id] := self.flags[c.id] | SAME }
+            return none
+        }
+        if o.sparse and length(list) == 1 { return none }
+        alloc even := []
+        for i, p in list {
+            if i > 0 and o.first_parent { break }
+            append(even, self.is_even(c, p))
+            if even[i] {
+                if not o.full and self.counts(p) {
+                    self.parents[c.id] := [p]
+                    # with --show-pulls it is shown what brought it here
+                    if not o.pulls or i == 0 { self.flags[c.id] := self.flags[c.id] | SAME }
+                    return none
+                }
+                continue
+            }
+            # what is behind the moment at which the files came is not wanted
+            if o.no_empty and not (o.by_names != none and has_key(o.by_names, c.id)) and self.is_bare(commits.read(p)) { self.parents[p] := [] }
+            if i == 0 { self.flags[c.id] := self.flags[c.id] | PULL }
+        }
+        if length(list) > 1 and not o.first_parent { self.even[c.id] := even }
+        self.weigh(c.id, list, even)
+    }
+
+    # Parents that are not wanted say nothing about a commit, if there are
+    # others.
+    proc weigh(id, list, even) {
+        alloc inner := 0
+        alloc changed := false
+        alloc changed_outside := false
+        # with --first-parent the second one still says whether there are others
+        for p in list[:length(even) + 1] { if self.counts(p) { inner += 1 } }
+        for i, is_even in even { if not is_even { if self.counts(list[i]) { changed := true } else { changed_outside := true } } }
+        self.flags[id] := (inner > 0 ? changed : changed_outside) ? self.flags[id] & ~SAME : self.flags[id] | SAME
+    }
+
+    # The only parent that counts, or none.
+    proc only_one(list) {
+        if length(list) == 0 { return none }
+        if self.o.first_parent or length(list) == 1 { return list[0] }
+        alloc out := none
+        for p in list { if self.counts(p) {
+            if out != none { return none }
+            out := p
+        } }
+        return out
+    }
+
+    # Leaves commits without changes out from among the parents of one that is
+    # shown.
+    proc straighten(c) {
+        if has_key(self.straight, c.id) { return none }
+        alloc list := self.all_parents(c)
+        alloc out := []
+        for p in list {
+            alloc at := p
+            loop at != none {
+                alloc d := commits.read(at)
+                if not self.limited { self.push_parents(d) }
+                alloc bits := has_key(self.flags, at) ? self.flags[at] : 0
+                if (bits & NOT) != 0 or (bits & SAME) == 0 { break }
+                alloc more := self.all_parents(d)
+                alloc next := self.only_one(more)
+                if next == none and length(more) > 0 { break }
+                at := next
+            }
+            if at != none and not member(out, at) { append(out, at) }
+        }
+        self.straight[c.id] := list
+        self.parents[c.id] := out
+    }
+
+    # --- finding them ---
+
+    proc mark_not(id) {
+        # everything behind it that was seen already
+        alloc open := [id]
+        loop length(open) > 0 {
+            alloc x := list_pop(open)
+            if not has_key(self.flags, x) {
+                self.flags[x] := NOT
+                continue
+            }
+            if (self.flags[x] & NOT) != 0 { continue }
+            self.flags[x] := self.flags[x] | NOT
+            if (self.flags[x] & SEEN) != 0 { for p in commits.read(x).parents { append(open, p) } }
+        }
+    }
+
+    proc push_parents(c) {
+        alloc bits := has_key(self.flags, c.id) ? self.flags[c.id] : 0
+        if (bits & ADDED) != 0 { return none }
+        self.flags[c.id] := bits | ADDED
+        if (bits & NOT) != 0 {
+            for p in c.parents {
+                self.mark_not(p)
+                for q in commits.read(p).parents { self.mark_not(q) }
+                if (self.flags[p] & SEEN) == 0 {
+                    self.flags[p] := self.flags[p] | SEEN
+                    self.queue.put(commits.read(p))
+                }
+            }
+            return none
+        }
+        self.judge(c)
+        for p in self.parents_of(c) {
+            if self.sources != none and has_key(self.sources, c.id) and not has_key(self.sources, p) { self.sources[p] := self.sources[c.id] }
+            alloc now := has_key(self.flags, p) ? self.flags[p] : 0
+            self.flags[p] := now | bits & LEFT
+            if (now & SEEN) == 0 {
+                self.flags[p] := self.flags[p] | SEEN
+                self.queue.put(commits.read(p))
+            }
+        }
+    }
+
+    proc start() {
+        for id in self.starts {
+            if (self.flags[id] & SEEN) != 0 { continue }
+            self.flags[id] := self.flags[id] | SEEN
+            self.queue.put(commits.read(id))
+        }
+        for id in self.unwanted { for p in commits.read(id).parents { self.mark_not(p) } }
+        if not self.o.walk {
+            self.list := [commits.read(id) for id in self.starts if (self.flags[id] & NOT) == 0]
+            return none
+        }
+        alloc o := self.o
+        self.judges := not o.paths.all or o.by_names != none
+        self.limited := self.any_not or o.order != "" or o.cherry != "" or o.chain or o.children or o.simplify or o.traces != none
+        if self.limited { self.find_all() }
+    }
+
+    proc find_all() {
+        alloc found := []
+        alloc slack := 5
+        loop self.queue.size() > 0 {
+            alloc c := self.queue.take()
+            if self.o.since != none and c.date < self.o.since { self.flags[c.id] := self.flags[c.id] | NOT }
+            self.push_parents(c)
+            if (self.flags[c.id] & NOT) != 0 {
+                # go on for a little when all that is left is not wanted, since
+                # clocks may have been wrong
+                alloc wanted := false
+                alloc newest := 0
+                for e in self.queue.heap {
+                    if (self.flags[e[2].id] & NOT) == 0 { wanted := true }
+                    if e[0] > newest { newest := e[0] }
+                }
+                alloc oldest := length(found) == 0 ? 0 : found[length(found) - 1].date
+                if wanted or (length(found) > 0 and newest >= oldest) { slack := 5 } else { slack -= 1 }
+                if slack <= 0 { break }
+                continue
+            }
+            if self.o.until == none or c.date <= self.o.until or self.o.traces != none { append(found, c) }
+        }
+        found := [c for c in found if (self.flags[c.id] & NOT) == 0]
+        if self.o.cherry != "" { self.find_copies(found) }
+        for c in found { if self.o.only != "" and (self.o.only == "left") != ((self.flags[c.id] & LEFT) != 0) { self.flags[c.id] := self.flags[c.id] | SHOWN } }
+        if self.o.chain { found := self.on_the_way(found) }
+        # by now it is known which parents count
+        if self.judges and self.o.full and not self.o.sparse {
+            for c in found { if has_key(self.even, c.id) and (self.flags[c.id] & SAME) == 0 { self.weigh(c.id, self.all_parents(c), self.even[c.id]) } }
+        }
+        if self.o.order != "" { found := self.in_order(found) }
+        if self.o.traces != none { self.o.traces.judge(self, self.o.order == "topo" ? found : self.sorted(found, "topo")) }
+        if self.o.simplify and self.judges { found := self.simplified(found) }
+        self.list := found
+        if self.o.children {
+            for c in found { for p in self.all_parents(c) { self.children[p] := [c.id, *(has_key(self.children, p) ? self.children[p] : [])] } }
+        }
+    }
+
+    # Those that come after one that was named as not wanted, or that lead
+    # through the commits that were named.
+    proc on_the_way(found) {
+        alloc good := {}
+        alloc list := self.sorted(found, "topo")
+        alloc ends := length(self.o.through) == 0 ? self.unwanted : self.o.through
+        if length(ends) == 0 { say.die("--ancestry-path given but there are no bottom commits") }
+        for id in ends { good[id] := true }
+        # with names of commits: what comes before those is on the way as well
+        alloc before := {id: true for id in self.o.through}
+        for c in list { if has_key(before, c.id) { for p in self.parents_of(c) { before[p] := true } } }
+        alloc i := length(list) - 1
+        loop i >= 0 {
+            for p in self.parents_of(list[i]) { if has_key(good, p) { good[list[i].id] := true } }
+            i -= 1
+        }
+        for c in found { if not has_key(good, c.id) and not has_key(before, c.id) { self.flags[c.id] := self.flags[c.id] | NOT } }
+        return [c for c in found if (self.flags[c.id] & NOT) == 0]
+    }
+
+    # What is left when merges that say nothing go as well: each parent makes
+    # way for what is left of it, one that the others lead to is no parent any
+    # more, and what then has one parent and changed nothing goes. The parents
+    # stand behind their children in the list.
+    proc simplified(found) {
+        alloc now := {}                # what became of a commit
+        alloc i := length(found) - 1
+        loop i >= 0 {
+            alloc c := found[i]
+            i -= 1
+            now[c.id] := c.id
+            alloc old := self.all_parents(c)
+            if length(old) == 0 { continue }
+            alloc list := [has_key(now, p) ? now[p] : p for p in old]
+            if self.o.first_parent { list := [list[0], *old[1:]] } else {
+                alloc even := has_key(self.even, c.id) ? self.even[c.id] : none
+                alloc keep := [k for k in 0..length(list) if not member(list[:k], list[k])]
+                if length(keep) > 1 { keep := self.needed(list, keep, even) }
+                if length(keep) < length(list) {
+                    list := [list[k] for k in keep]
+                    even := [even[k] for k in keep]
+                    self.even[c.id] := even
+                    if length(list) > 1 { if (self.flags[c.id] & SAME) == 0 { self.weigh(c.id, list, even) } } else {
+                        alloc is_same := length(list) == 0 ? self.is_bare(c) : even[0] and not self.o.sparse
+                        self.flags[c.id] := is_same ? self.flags[c.id] | SAME : self.flags[c.id] & ~SAME
+                    }
+                }
+            }
+            self.parents[c.id] := list
+            alloc parent := self.only_one(list)
+            if (self.flags[c.id] & SAME) == 0 or parent == none or (self.o.pulls and (self.flags[c.id] & PULL) != 0) { continue }
+            now[c.id] := has_key(now, parent) ? now[parent] : parent
+        }
+        return [c for c in found if now[c.id] == c.id]
+    }
+
+    # Is `old` among what lies before `id`? --remove-empty has cut some lines.
+    proc leads(id, old) {
+        if not self.o.no_empty { return commits.is_before(old, id) }
+        alloc seen := {}
+        seen[id] := true
+        alloc open := [id]
+        loop length(open) > 0 {
+            alloc x := list_pop(open)
+            if x == old { return true }
+            for p in self.all_parents(commits.read(x)) { if not has_key(seen, p) {
+                seen[p] := true
+                append(open, p)
+            } }
+        }
+        return false
+    }
+
+    # Which of these parents of a merge stay: not those that others lead to, and
+    # no beginnings of a history without the files, but one with the same files.
+    proc needed(list, keep, even) {
+        alloc gone := {}
+        for k in keep {
+            alloc p := list[k]
+            for m in keep { if m != k and self.leads(list[m], p) { gone[p] := true } }
+            if length(self.all_parents(commits.read(p))) == 0 and has_key(self.flags, p) and (self.flags[p] & SAME) != 0 { gone[p] := true }
+        }
+        alloc like := [k for k in keep if even[k]]
+        if length(like) > 0 and length([k for k in like if not has_key(gone, list[k])]) == 0 { dict_delete(gone, list[like[0]]) }
+        return [k for k in keep if not has_key(gone, list[k])]
+    }
+
+    # No parent before all of its children. "topo" keeps lines of work
+    # together, "date" goes by time as far as that allows, "author" by the
+    # time of writing.
+    proc in_order(found) { return self.sorted(found, self.o.order) }
+
+    proc sorted(found, how) {
+        alloc waits := {}
+        for c in found { waits[c.id] := 1 }
+        for c in found { for p in self.all_parents(c) { if has_key(waits, p) { waits[p] += 1 } } }
+        alloc out := []
+        alloc tips := [c for c in found if waits[c.id] == 1]
+        if how == "topo" {
+            alloc stack := []
+            for i in 0..length(tips) { append(stack, tips[length(tips) - 1 - i]) }
+            loop length(stack) > 0 {
+                alloc c := list_pop(stack)
+                for p in self.all_parents(c) {
+                    if not has_key(waits, p) { continue }
+                    waits[p] -= 1
+                    if waits[p] == 1 { append(stack, commits.read(p)) }
+                }
+                append(out, c)
+            }
+            return out
+        }
+        alloc queue := commits.Newest()
+        proc dated(c) { return how == "author" ? {date: ident.read(c.author).sec, c: c} : {date: c.date, c: c} }
+        for c in tips { queue.put(dated(c)) }
+        loop queue.size() > 0 {
+            alloc c := queue.take().c
+            for p in self.all_parents(c) {
+                if not has_key(waits, p) { continue }
+                waits[p] -= 1
+                if waits[p] == 1 { queue.put(dated(commits.read(p))) }
+            }
+            append(out, c)
+        }
+        return out
+    }
+
+    # For a...b: commits that make the same change on both sides.
+    proc find_copies(found) {
+        alloc sums := {}
+        alloc keys := {}
+        for c in found {
+            if length(c.parents) > 1 { continue }
+            alloc key := self.o.patch_id(c)
+            if key == none { continue }
+            keys[c.id] := key
+            alloc side := (self.flags[c.id] & LEFT) != 0 ? 1 : 2
+            sums[key] := (has_key(sums, key) ? sums[key] : 0) | side
+        }
+        alloc twice := proc(c) { return has_key(keys, c.id) and sums[keys[c.id]] == 3 }
+        for c in found { if twice(c) { if self.o.cherry == "mark" { self.twice[c.id] := true } else { self.flags[c.id] := self.flags[c.id] | SHOWN } } }
+    }
+
+    # The first ones that are not shown, behind those that are.
+    proc find_edges() {
+        alloc list := []
+        for p in self.behind {
+            if (self.flags[p] & (SHOWN | EDGE)) != 0 { continue }
+            self.flags[p] := self.flags[p] | EDGE
+            list := [commits.read(p), *list]
+        }
+        return self.sorted(list, self.o.order == "" ? "topo" : self.o.order)
+    }
+
+    # --- which of them are shown ---
+
+    proc prepare_tests() {
+        alloc o := self.o
+        proc all(list) {
+            return [pattern.compile([o.kind == "fixed" ? literal(w) : string_bytes(w)], {extended: o.kind != "basic", fold: o.fold}) for w in list]
+        }
+        self.tests := {author: all(o.author), committer: all(o.committer), grep: all(o.grep)}
+    }
+
+    proc fits(c) {
+        if not self.belongs(c) or self.o.filter != none and not self.o.filter(c) { return false }
+        if self.straightens() { self.straighten(c) }
+        return true
+    }
+
+    # Whether commits without changes make way in the lists of parents.
+    proc straightens() { return self.o.parents and not self.o.sparse and (self.judges or self.o.traces != none) }
+
+    proc belongs(c) {
+        alloc o := self.o
+        alloc bits := has_key(self.flags, c.id) ? self.flags[c.id] : 0
+        if (bits & SHOWN) != 0 or (bits & NOT) != 0 and o.walk { return false }
+        if o.since != none and c.date < o.since { return false }
+        if o.until != none and c.date > o.until { return false }
+        alloc list := self.all_parents(c)
+        if length(list) < o.least_parents or (o.most_parents >= 0 and length(list) > o.most_parents) { return false }
+        if (bits & SAME) != 0 and not o.sparse {
+            if not o.parents { return false }
+            # a merge stays when the lines of a graph need it
+            if not (o.pulls and (bits & PULL) != 0) and length([1 for p in list if self.counts(p)]) < 2 { return false }
+        }
+        if length(o.author) + length(o.committer) + length(o.grep) > 0 {
+            if self.tests == none { self.prepare_tests() }
+            alloc t := self.tests
+            alloc good := true
+            if length(t.author) > 0 and not any(t.author, bare(c.author)) { good := false }
+            if length(t.committer) > 0 and not any(t.committer, bare(c.committer)) { good := false }
+            if length(t.grep) > 0 {
+                alloc lines := cmd.lines_of(c.message)
+                alloc hits := 0
+                for re in t.grep {
+                    alloc hit := false
+                    for line in lines { if not hit and pattern.found(re, line) { hit := true } }
+                    if hit { hits += 1 }
+                }
+                if hits < (o.all_match ? length(t.grep) : 1) { good := false }
+            }
+            if good == o.invert { return false }
+        }
+        return true
+    }
+
+    # The next commit, or none at the end.
+    proc next() {
+        if self.starts != none {
+            self.start()
+            self.starts := none
+            if self.o.reverse {
+                # the last ones first; how many is counted from the new end
+                alloc all := []
+                loop true {
+                    alloc c := self.step()
+                    if c == none { break }
+                    append(all, c)
+                }
+                alloc back := []
+                for i in 0..length(all) { append(back, all[length(all) - 1 - i]) }
+                self.ready := back
+                self.at_ready := 0
+            }
+        }
+        if self.o.reverse {
+            if self.at_ready >= length(self.ready) { return none }
+            self.at_ready += 1
+            return self.ready[self.at_ready - 1]
+        }
+        return self.step()
+    }
+
+    proc step() {
+        alloc c := self.edges == none ? self.one() : none
+        if not self.o.edge { return c }
+        if c != none {
+            for p in self.all_parents(c) {
+                alloc bits := has_key(self.flags, p) ? self.flags[p] : 0
+                if (bits & (SHOWN | BEHIND)) != 0 { continue }
+                self.flags[p] := bits | BEHIND
+                append(self.behind, p)
+            }
+            return c
+        }
+        if self.edges == none { self.edges := self.find_edges() }
+        return length(self.edges) == 0 ? none : list_pop(self.edges, 0)
+    }
+
+    proc one() {
+        loop self.left != 0 {
+            alloc c := none
+            if self.list != none {
+                if self.at >= length(self.list) { return none }
+                c := self.list[self.at]
+                self.at += 1
+            } else {
+                if self.queue.size() == 0 { return none }
+                c := self.queue.take()
+                if self.o.since != none and c.date < self.o.since { continue }
+                self.push_parents(c)
+            }
+            if not self.fits(c) { continue }
+            if self.skip > 0 {
+                self.skip -= 1
+                continue
+            }
+            if self.left > 0 { self.left -= 1 }
+            self.flags[c.id] := self.flags[c.id] | SHOWN
+            return c
+        }
+        return none
+    }
+
+    # The nearest ones behind a commit that are shown.
+    proc visible_parents(c) {
+        self.straighten(c)
+        return self.all_parents(c)
+    }
+
+    # Those of the parents of `c` that a graph has lines to.
+    proc wanted(parents) {
+        if self.o.first_parent { parents := parents[:1] }
+        return [p for p in parents if (self.o.edge and (self.flags[p] & BEHIND) != 0) or self.belongs(commits.read(p))]
+    }
+
+    proc is_left(c) { return (self.flags[c.id] & LEFT) != 0 }
+
+    # Where a commit comes from, as a sign.
+    proc mark(c) { return (self.flags[c.id] & EDGE) != 0 ? "-" : has_key(self.twice, c.id) ? "=" : self.is_left(c) ? "<" : ">" }
+
+    # The sign in front of a commit, "" for none. `sides` is whether they are
+    # wanted.
+    proc sign(c, sides) {
+        alloc mark := self.mark(c)
+        return sides or mark == "-" or mark == "=" ? mark : self.o.cherry == "mark" ? "+" : ""
+    }
+}
+
+proc member(list, x) {
+    for y in list { if x == y { return true } }
+    return false
+}
+
+proc any(list, b) {
+    for re in list { if pattern.found(re, b) { return true } }
+    return false
+}
+
+# "Ada <ada@example.org>" without the time.
+proc bare(line) {
+    alloc p := ident.read(line)
+    return string_bytes(f"{p.name} <{p.email}>")
+}
+
+# A text in which no sign means anything else, as an expression.
+proc literal(text) {
+    alloc out := to_bytes([])
+    for c in string_bytes(text) {
+        if c in [36, 40, 41, 42, 43, 46, 63, 91, 92, 94, 123, 124] { append(out, 92) }
+        append(out, c)
+    }
+    return out
+}
+
+# The names in one word: "main", "main~3..side", "a...b". Those after ^ are none.
+proc named(word) {
+    if word[:1] == "^" { return [] }
+    alloc three := str_find(word, "...")
+    if three >= 0 { return [word[:three] == "" ? "HEAD" : word[:three], word[three + 3:] == "" ? "HEAD" : word[three + 3:]] }
+    alloc two := str_find(word, "..")
+    if two >= 0 { return [word[two + 2:] == "" ? "HEAD" : word[two + 2:]] }
+    return [word]
+}
+
+# Adds what a word means: a name, ^name, a..b, a...b, a^@, a^!, a^-. False if it is
+# no name of a commit.
+proc add_word(w, word) {
+    alloc dots := str_find(word, "..")
+    if dots >= 0 and word != ".." {
+        alloc three := word[dots:dots + 3] == "..."
+        alloc a := word[:dots]
+        alloc b := word[dots + (three ? 3 : 2):]
+        alloc one := names.find(a == "" ? "HEAD" : a, "commit")
+        alloc two := names.find(b == "" ? "HEAD" : b, "commit")
+        if one == none or two == none { return false }
+        one := names.peel(one, "commit")
+        two := names.peel(two, "commit")
+        if one == none or two == none { return false }
+        if three {
+            for base in commits.bases(one, [two]) { w.add(base, true, 0) }
+            for id, bits in commits.common(one, [two])[1] { if (bits & 3) == 3 { w.flags[id] := (has_key(w.flags, id) ? w.flags[id] : 0) | NOT } }
+            w.add(one, false, LEFT)
+            w.add(two, false, 0)
+        } else {
+            w.add(one, true, 0)
+            w.add(two, false, 0)
+        }
+        return true
+    }
+    alloc n := length(word)
+    if n > 2 and (word[n - 2:] == "^@" or word[n - 2:] == "^!") {
+        alloc id := names.find(word[:n - 2], "commit")
+        id := id == none ? none : names.peel(id, "commit")
+        if id == none { return false }
+        if word[n - 1] == "!" { w.add(id, false, 0) }
+        for p in commits.read(id).parents { w.add(p, word[n - 1] == "!", 0) }
+        return true
+    }
+    # x^- is x^1..x, x^-2 is x^2..x
+    alloc at := str_find(word, "^-")
+    if at > 0 {
+        alloc which := at + 2 == n ? 1 : config.number(word[at + 2:])
+        alloc id := names.find(word[:at], "commit")
+        id := id == none ? none : names.peel(id, "commit")
+        if id == none or which == none { return false }
+        alloc parents := commits.read(id).parents
+        if which < 1 or which > length(parents) { return false }
+        w.add(id, false, 0)
+        w.add(parents[which - 1], true, 0)
+        return true
+    }
+    alloc not_this := word[:1] == "^"
+    alloc id := names.find(not_this ? word[1:] : word, "commit")
+    if id == none { return false }
+    alloc c := names.peel(id, "commit")
+    if c == none { return false }
+    w.add(c, not_this, 0)
+    return true
+}
+
+# All that is reached from some and not from others, the newest first: ids.
+proc between(wanted, others) {
+    alloc w := Walk(usual())
+    for id in wanted { w.add(id, false, 0) }
+    for id in others { w.add(id, true, 0) }
+    alloc out := []
+    loop true {
+        alloc c := w.next()
+        if c == none { return out }
+        append(out, c.id)
+    }
+}

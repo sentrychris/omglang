@@ -461,6 +461,42 @@ The desktop speaks 19 languages ([its README](../../tools/lang/README.md),
   [the toolkit](../../tools/ui/README.md#from-right-to-left).
 - Suites: `tests/run.sh lang ui`, and `desktop-shell` for the shell.
 
+## Tasks at set times: `tools/cron/`
+
+- `crond.omg` is the service, `table.omg` reads a crontab and says when a line
+  comes next, `moment.omg` reads the times of `at`. The commands are in
+  `tools/unix/` and talk to it over a socket.
+- `tests/run.sh cron` gives the service a clock that stands still until the
+  script moves it. Whatever has to do with time is tested that way, not by
+  waiting.
+- It runs as root, so it opens no file of a user: `tools/lib/theirs.omg`.
+- Docs: its [`README.md`](../../tools/cron/README.md).
+
+## The editor vi: `tools/vi/`
+
+- One record in `state.omg` is what all parts share. The text changes only through
+  `set`, `add` and `cut` of `text.omg`, or `u` and the marks go wrong.
+- When a key or a command does something else than people expect, look at what vim
+  does, add the line to `tests/vi/cases.txt` or `commands.txt`, and then repair it.
+  `tools/vi/README.md` lists what is different on purpose.
+- `tests/unix/terminal.omg` is a person at a terminal: use it for every program
+  that takes the whole screen.
+- Suite: `tests/run.sh vi`.
+
+## git: `tools/git/`
+
+- The git of the machine is the judge: `tests/git.sh --system NAME` plays a script
+  with it and with ours. Before repairing something, write such a script; one line is
+  one bash, and only the folder stays from line to line.
+- Read `NAME.differs` before you commit it. It is for words of our own and for
+  places where git 2.43 is wrong, not for what is not done yet.
+- Never copy from git's source or its tests: they are under the GPL. Its formats
+  and protocols are described in its documentation.
+- An option that is not known has to be refused. Taking it in silence was the mistake
+  found most often.
+- Building it takes `omg` ten seconds. `omg --check tools/unix/git.omg` is quick.
+- Suite: `tests/run.sh git`.
+
 ## The first program of OMG OS: `tools/init/`
 
 Process 1 and the `service` command

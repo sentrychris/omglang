@@ -1,0 +1,199 @@
+;;;omg
+
+# tools/git/steps.omg: the list of what a rebase has to do, one line each:
+#
+#   pick 1234abc The subject of the commit
+#   exec make test
+#
+# A step is {do, flag: "-C", "-c" or "", id: a commit or none, word: what
+# comes after it}. One with "" as `do` is a line for the reader only.
+
+import "commits.omg" as commits
+import "config.omg" as config
+import "message.omg" as message
+import "names.omg" as names
+import "pretty.omg" as pretty
+import "say.omg" as say
+
+alloc LETTERS := {"p": "pick", "r": "reword", "e": "edit", "s": "squash", "f": "fixup", "x": "exec", "b": "break", "d": "drop", "l": "label", "t": "reset", "m": "merge", "u": "update-ref", "noop": "noop"}
+alloc WITH_COMMIT := {"pick": true, "reword": true, "edit": true, "squash": true, "fixup": true, "drop": true}
+
+proc step(do_, id, word) { return {do: do_, flag: "", id: id, word: word} }
+
+proc is_blank(c) { return c == " " or c == "\t" }
+
+# [the first word, the rest without blanks before it]
+proc cut(text) {
+    alloc end := 0
+    loop end < length(text) and not is_blank(text[end]) { end += 1 }
+    alloc from := end
+    loop from < length(text) and is_blank(text[from]) { from += 1 }
+    return [text[:end], text[from:]]
+}
+
+# Reads a list. `wrong` is told about each line that nobody can follow.
+proc read(text, wrong) {
+    alloc out := []
+    alloc mark := message.sign()
+    for i, line in message.lines_of(text) {
+        alloc whole := line
+        loop length(line) > 0 and is_blank(line[0]) { line := line[1:] }
+        if line == "" or line[:length(mark)] == mark { continue }
+        alloc [word, rest] := cut(line)
+        if has_key(LETTERS, word) { word := LETTERS[word] }
+        alloc s := step(word, none, rest)
+        alloc why := ""
+        if word == "noop" or word == "break" {
+            if rest != "" { why := f"{word} does not accept arguments: '{rest}'" }
+        } elif word in ["exec", "label", "reset", "update-ref"] {
+            if rest == "" { why := f"missing arguments for {word}" }
+            if word == "label" and why == "" and not is_label(rest) { why := f"'{rest}' is not a valid label" }
+            if word == "update-ref" and why == "" and rest[:5] != "refs/" { why := f"update-ref requires a fully qualified refname e.g. refs/heads/{rest}" }
+        } elif has_key(WITH_COMMIT, word) or word == "merge" {
+            if rest == "" { why := f"missing arguments for {word}" } else {
+                alloc [a, more] := cut(rest)
+                if (a == "-C" or a == "-c") and (word == "fixup" or word == "merge") {
+                    s.flag := a
+                    [a, more] := cut(more)
+                }
+                if word != "merge" or s.flag != "" {
+                    alloc id := names.find(a, "commit")
+                    if id != none { id := names.peel(id, "commit") }
+                    if id == none { why := f"could not parse '{a}'" }
+                    s.id := id
+                    s.word := more
+                }
+            }
+        } else { why := f"invalid command '{word}'" }
+        if why != "" {
+            say.error(why)
+            wrong(i + 1, whole)
+            continue
+        }
+        append(out, s)
+    }
+    return out
+}
+
+proc is_label(text) {
+    if text == "#" or str_find(text, " ") >= 0 { return false }
+    return true
+}
+
+proc written(s, short) {
+    if s.do == "" { return s.word }
+    if s.id == none { return s.do + (s.word == "" ? "" : " " + s.word) }
+    return s.do + (s.flag == "" ? "" : " " + s.flag) + " " + (short ? names.short(s.id) : s.id) + " " + s.word
+}
+
+proc text_of(list, short) {
+    alloc letters := {}
+    if short and config.yes("rebase.abbreviatecommands", false) { for letter, word in LETTERS { if length(letter) == 1 { letters[word] := letter } } }
+    alloc out := ""
+    for s in list { out += written(has_key(letters, s.do) ? {**s, do: letters[s.do]} : s, short) + "\n" }
+    return out
+}
+
+# What can be done, for those who change the list by hand.
+proc help(first, count) {
+    alloc text := first == "" ? "" : f"{first} ({count} command{count == 1 ? "" : "s"})\n\n"
+    text += "One step in each line, done from the first to the last. They may change
+places. A step begins with a word or its letter:
+
+ p, pick <commit>       take the commit
+ r, reword <commit>     take it and change its message
+ e, edit <commit>       take it and stop, to change what is in it
+ s, squash <commit>     join it with the one before, and write one message
+ f, fixup <commit>      join it with the one before, whose message stays;
+                        with -C the message of this one is taken,
+                        with -c it is taken and changed
+ d, drop <commit>       leave it out
+ x, exec <command>      run a command of the shell
+ b, break               stop; \"git rebase --continue\" goes on
+ l, label <name>        remember this place under a name
+ t, reset <name>        go to such a place
+ m, merge [-C <commit> | -c <commit>] <name> [# <subject>]
+                        merge what is there, with the message of that commit
+ u, update-ref <ref>    let a branch point to this place at the end
+
+A commit whose line you take away is gone from the branch.
+"
+    text += first == "" ? "\nThe rebase is going on. Say \"git rebase --continue\" after this.\n" : "Without any line, nothing is done at all.\n"
+    return "\n" + message.remarks(text)
+}
+
+# --- making it -----------------------------------------------------------------------------------
+
+# The subjects say where these belong: "fixup! The subject of another".
+proc squashed(list) {
+    alloc first := {}                  # subject: the first step with it
+    alloc by_id := {}
+    alloc subjects := []
+    alloc after := {}                  # step: those that go behind it
+    alloc gone := {}
+    for i, s in list {
+        if s.id == none or not has_key(WITH_COMMIT, s.do) {
+            append(subjects, none)
+            continue
+        }
+        alloc subject := commits.subject(commits.read(s.id))
+        append(subjects, subject)
+        by_id[s.id] := i
+        alloc kind := ""
+        alloc rest := subject
+        loop true {
+            alloc word := rest[:7] == "fixup! " ? "fixup" : rest[:8] == "squash! " ? "squash" : rest[:7] == "amend! " ? "amend" : ""
+            if word == "" { break }
+            if kind == "" { kind := word }
+            rest := rest[length(word) + 2:]
+            loop length(rest) > 0 and is_blank(rest[0]) { rest := rest[1:] }
+        }
+        alloc target := none
+        if kind != "" {
+            if has_key(first, rest) { target := first[rest] } elif str_find(rest, " ") < 0 {
+                alloc id := names.find(rest, "commit")
+                if id != none { id := names.peel(id, "commit") }
+                if id != none and has_key(by_id, id) and by_id[id] < i { target := by_id[id] }
+            }
+            if target == none { for k in 0..i { if target == none and subjects[k] != none { if subjects[k][:length(rest)] == rest { target := k } } } }
+        }
+        if target != none {
+            # behind the one that this one belongs to itself
+            loop has_key(gone, f"{target}") { target := gone[f"{target}"] }
+            gone[f"{i}"] := target
+            if not has_key(after, f"{target}") { after[f"{target}"] := [] }
+            append(after[f"{target}"], kind == "amend" ? {**s, do: "fixup", flag: "-C"} : {**s, do: kind})
+        } elif not has_key(first, subject) { first[subject] := i }
+    }
+    alloc out := []
+    for i, s in list {
+        if has_key(gone, f"{i}") { continue }
+        append(out, s)
+        if has_key(after, f"{i}") { for x in after[f"{i}"] { append(out, x) } }
+    }
+    return out
+}
+
+# Commands after each commit, with those that are joined with it.
+proc with_commands(list, commands) {
+    if length(commands) == 0 { return list }
+    alloc out := []
+    alloc open := false
+    proc put() {
+        if open { for c in commands { append(out, step("exec", none, c)) } }
+        open := false
+    }
+    for s in list {
+        if s.do != "fixup" and s.do != "squash" { put() }
+        append(out, s)
+        if s.do == "pick" or s.do == "merge" or s.do == "fixup" or s.do == "squash" { open := true }
+    }
+    put()
+    return out
+}
+
+# How a line in the list ends.
+proc title(c) {
+    alloc form := config.get("rebase.instructionformat", none)
+    return form == none or form == "" ? commits.subject(c) : pretty.own(form, c, "")
+}

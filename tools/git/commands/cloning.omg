@@ -1,0 +1,329 @@
+;;;omg
+
+# tools/git/commands/cloning.omg: clone
+
+import "std/files" as files
+import "std/process" as process
+import "../../unix/lib/cmd.omg" as cmd
+import "../addresses.omg" as addresses
+import "../bundles.omg" as bundles
+import "../commits.omg" as commits
+import "../config.omg" as config
+import "../hooks.omg" as hooks
+import "../ids.omg" as ids
+import "../index.omg" as index
+import "../locks.omg" as locks
+import "../options.omg" as options
+import "../refs.omg" as refs
+import "../remotes.omg" as remotes
+import "../repo.omg" as repo
+import "../say.omg" as say
+import "../sparse.omg" as sparse
+import "../store.omg" as store
+import "../submodules.omg" as submodules
+import "../switching.omg" as switching
+import "../work.omg" as work
+import "basics.omg" as basics
+import "getting.omg" as getting
+import "moving.omg" as moving
+
+alloc CLONE := "clone [<options>] [--] <repo> [<dir>]"
+alloc SPEC := "v,verbose q,quiet progress reject-shallow n checkout bare mirror l,local hardlinks s,shared recurse-submodules: recursive: j,jobs= template= reference= reference-if-able= dissociate o,origin= b,branch= u,upload-pack= depth= shallow-since= shallow-exclude= single-branch tags shallow-submodules remote-submodules separate-git-dir= c,config= server-option= 4,ipv4 6,ipv6 filter= sparse deepen= unshallow"
+
+proc clone(words) {
+    alloc o := options.read(words, SPEC, CLONE)
+    addresses.take(o)
+    if length(o.rest) == 0 { say.usage("fatal: You must specify a repository to clone.\n\n" + options.shown(CLONE)) }
+    if length(o.rest) > 2 { say.usage("fatal: Too many arguments.\n\n" + options.shown(CLONE)) }
+    alloc mirror := o.mirror == true
+    alloc bare := o.bare == true or mirror
+    if bare and o.separate_git_dir != none { say.die("options '--bare' and '--separate-git-dir' cannot be used together") }
+    if o.reject_shallow == none { o.reject_shallow := config.yes("clone.rejectshallow", false) }
+    alloc deep := o.depth != none or o.shallow_since != none or o.shallow_exclude != none
+    alloc single := o.single_branch ?? deep
+    repo.st.dir := none
+    alloc get := getting.how_deep(o)
+    get.fresh := true
+    get.few := 0
+    alloc quiet := o.quiet == true
+    # which repositories inside of it are wanted too
+    alloc inner_ones := [g[1] == true ? "." : g[1] for g in o.given if (g[0] == "recurse-submodules" or g[0] == "recursive") and g[1] != false]
+
+    # --- from where ---
+    alloc given := o.rest[0]
+    alloc url := given
+    alloc a := none
+    alloc here := getting.is_there(given) or is_file(given)
+    if here { url := given[:1] == "/" ? given : repo.st.cwd + "/" + given } else {
+        a := addresses.parse(addresses.replaced(given, false))
+        if a.kind == "file" and a.path == a.whole and a.whole == given { say.die(f"repository '{given}' does not exist") }
+    }
+
+    # --- to where ---
+    alloc dir := length(o.rest) == 2 ? o.rest[1] : guessed(given, bare)
+    loop length(dir) > 1 and dir[length(dir) - 1] == "/" { dir := dir[:length(dir) - 1] }
+    alloc top := repo.whole(dir)
+    alloc there := is_dir(top)
+    if there { there := length(read_dir(top)) > 0 }
+    if there or file_exists(top) and not is_dir(top) { say.die(f"destination path '{dir}' already exists and is not an empty directory.") }
+    alloc origin := o.origin ?? config.get("clone.defaultremotename", "origin")
+    if not refs.is_valid("refs/remotes/" + origin + "/x") { say.die(f"'{origin}' is not a valid remote name") }
+    if not quiet { say.err(bare ? f"Cloning into bare repository '{dir}'...\n" : f"Cloning into '{dir}'...\n") }
+
+    # what was made goes again if it does not work
+    alloc made := not is_dir(top)
+    alloc own := o.separate_git_dir == none ? none : repo.whole(o.separate_git_dir)
+    alloc state := {fine: false}
+    append(say.st.last, proc() { if not state.fine {
+        if made { if is_dir(top) { files.remove_tree(top) } } elif is_dir(top) { for name in read_dir(top) { files.remove_tree(top + "/" + name) } }
+        if own != none { if is_dir(own) { files.remove_tree(own) } }
+    } })
+    try { make_dir(top) } except e { say.die(f"could not create work tree dir '{dir}': {cmd.why(e)}") }
+    alloc inner := own ?? (bare ? top : top + "/.git")
+    basics.make(inner, bare, top, none, none, o.template)
+    if own != none { locks.plain(top + "/.git", f"gitdir: {own}\n") }
+    alloc file := inner + "/config"
+    for pair in options.all(o, "config") {
+        alloc eq := str_find(pair, "=")
+        config.set(file, eq < 0 ? pair : pair[:eq], eq < 0 ? "true" : pair[eq + 1:], none)
+    }
+    for form in inner_ones { config.set(file, "submodule.active", form, none) }
+    repo.st.cwd := bare ? top : repo.st.cwd
+    repo.open(inner, bare ? none : top)
+    repo.st.bare := bare
+    commits.end_at([])
+
+    # --- objects that somebody else has ---
+    alloc borrowed := []
+    for name in [*options.all(o, "reference"), *options.all(o, "reference-if-able")] {
+        alloc objects := objects_of(repo.whole(name))
+        if objects != none { append(borrowed, objects) } elif name in options.all(o, "reference") { say.die(f"reference repository '{name}' is not a local repository.") } else { say.err(f"info: Could not add alternate for '{name}': reference repository '{name}' is not a local repository.\n") }
+    }
+    alloc source := here and not is_file(given) ? objects_of(repo.whole(url)) : none
+    alloc direct := source != none and o.local != false
+    if direct {
+        if file_exists(repo.above(source) + "/shallow") {
+            if o.reject_shallow { say.die("source repository is shallow, reject to clone.") }
+            if o.local == true { say.warning("source repository is shallow, ignoring --local") }
+            direct := false
+        }
+        if deep { say.warning(f"--{o.depth != none ? "depth" : o.shallow_since != none ? "shallow-since" : "shallow-exclude"} is ignored in local clones; use file:// instead.") }
+    }
+    if direct and o.shared == true { append(borrowed, source) }
+    if length(borrowed) > 0 {
+        locks.plain(store.st.dirs[0] + "/info/alternates", list_join([b + "\n" for b in borrowed], ""))
+        store.open(store.st.dirs[0])
+    }
+
+    # --- names ---
+    alloc shown := addresses.shown(url)
+    config.put(file, f"remote.{origin}.url", url)
+    alloc where := getting.open({upload: none, receive: none}, here ? url : addresses.replaced(url, false), "upload-pack", o.upload_pack, quiet)
+    alloc list := where.list(mirror ? [] : ["HEAD", "refs/heads/", "refs/tags/"])
+    alloc head := has_key(list, "HEAD") ? list["HEAD"] : none
+    alloc head_name := head == none ? where.unborn : head.to ?? same_as(list, head.id)
+    # a bundle without HEAD
+    alloc usual := "refs/heads/" + config.get("init.defaultbranch", "master")
+    if head_name == none and head == none and has_key(list, usual) { head_name := usual }
+    alloc ours := head_name
+    if o.branch != none {
+        ours := has_key(list, "refs/heads/" + o.branch) ? "refs/heads/" + o.branch : has_key(list, "refs/tags/" + o.branch) ? "refs/tags/" + o.branch : none
+        if ours == none {
+            where.close()
+            say.die(f"Remote branch {o.branch} not found in upstream {origin}")
+        }
+    }
+    alloc rules := []
+    if mirror { rules := ["+refs/*:refs/*"] } elif single {
+        if ours != none { if has_key(list, ours) { rules := [ours[:10] == "refs/tags/" ? f"+{ours}:{ours}" : f"+{ours}:{bare ? ours : f"refs/remotes/{origin}/" + ours[11:]}"] } }
+    } else { rules := [bare ? "+refs/heads/*:refs/heads/*" : f"+refs/heads/*:refs/remotes/{origin}/*"] }
+    alloc no_tags := o.tags == false
+    alloc map := []
+    for r in [*rules, *(mirror or single or no_tags ? [] : ["refs/tags/*:refs/tags/*"])] { map := [*map, *getting.taken_by(list, remotes.rule(r), false)] }
+    if single and length(rules) == 0 and head != none { map := [{name: "HEAD", id: head.id, to: none}] }
+    # HEAD may stand for no branch at all
+    alloc loose := head != none and head_name == none and o.branch == none
+    if loose and not single { append(map, {name: "HEAD", id: head.id, to: none}) }
+
+    # --- objects ---
+    if length(map) > 0 {
+        if direct {
+            if o.shared != true { copy_objects(source, store.st.dirs[0]) }
+            store.open(store.st.dirs[0])
+        } else {
+            alloc wants := [m.id for m in map]
+            if length(borrowed) > 0 {
+                wants := [id for id in wants if not store.has(id)]
+                get.fresh := false
+                get.lent := tips(borrowed)
+            }
+            if length(wants) > 0 {
+                alloc got := where.get(wants, {**get, tags: not no_tags})
+                if o.reject_shallow == true and not deep and length(got.ends) > 0 { say.die("source repository is shallow, reject to clone.") }
+            }
+        }
+    }
+    where.close()
+    if single and not no_tags and not mirror { map := [*map, *getting.tags_for(list, map)] }
+
+    # --- settings and names here ---
+    if no_tags { config.put(file, f"remote.{origin}.tagopt", "--no-tags") }
+    if mirror {
+        config.put(file, f"remote.{origin}.fetch", rules[0])
+        config.put(file, f"remote.{origin}.mirror", "true")
+    } elif not bare and length(rules) > 0 { config.put(file, f"remote.{origin}.fetch", rules[0]) } elif not bare { config.put(file, f"remote.{origin}.fetch", f"+refs/heads/*:refs/remotes/{origin}/*") }
+    if length([m for m in map if m.to != none]) > 0 { refs.write_packed([[m.to, m.id, refs.peeled(m.id)[1] == m.id ? none : refs.peeled(m.id)[1]] for m in map if m.to != none]) }
+    repo.open(inner, bare ? none : top)
+    repo.st.bare := bare
+    alloc note := f"clone: from {shown}"
+    if head != none and head_name != none and not bare {
+        alloc to := f"refs/remotes/{origin}/" + refs.short(head_name)
+        if refs.id(to) != none { refs.point(f"refs/remotes/{origin}/HEAD", to, note) }
+    }
+    alloc detached := none
+    if ours != none and ours[:11] == "refs/heads/" {
+        locks.plain(repo.file("HEAD"), f"ref: {ours}\n")
+        if has_key(list, ours) {
+            if bare { if refs.id(ours) != none { refs.note("HEAD", ids.NONE, list[ours].id, note) } } else { refs.set(ours, list[ours].id, none, note) }
+        }
+        if not bare { follow(file, refs.short(ours), origin, ours) }
+    } elif ours != none { detached := refs.peeled(list[ours].id)[1] } elif head != none { detached := head.id }
+    if detached != none { refs.detach(detached, note) }
+
+    if length(list) == 0 { say.warning("You appear to have cloned an empty repository.") }
+    if direct and not quiet { say.err("done.\n") }
+    if o.dissociate == true and length(borrowed) > 0 { take_home() }
+    state.fine := true
+    if bare or o.n == true or o.checkout == false { return none }
+
+    # --- files ---
+    alloc id := refs.id("HEAD")
+    if id == none {
+        if length(list) > 0 { say.warning("remote HEAD refers to nonexistent ref, unable to checkout") }
+        return none
+    }
+    if detached != none and not quiet { moving.tell_detached(id) }
+    alloc lock := index.take_lock()
+    if o.sparse == true { sparse.choose(["/*", "!/*/"], true) }
+    index.clear()
+    switching.force(commits.read(id).tree)
+    index.save(lock, work.still_same)
+    alloc code := hooks.run("post-checkout", [ids.NONE, id, "1"], "", {})
+    if code != 0 { cmd.st.code := code }
+    if length(inner_ones) > 0 {
+        alloc more := [*(quiet ? ["--quiet"] : []), *(o.progress == true ? ["--progress"] : []), *(o.shallow_submodules == true ? ["--depth", "1"] : []), *(o.remote_submodules == true ? ["--remote"] : []), *(single and o.single_branch != none ? ["--single-branch"] : [])]
+        cmd.flush()
+        alloc r := process.run(submodules.words_of(["submodule", "update", "--require-init", "--recursive", *more]), {dir: top, env: submodules.free(), stdout: ">>/dev/fd/1", stderr: ">>/dev/fd/2"})
+        if r.code != 0 { cmd.st.code := r.code }
+    }
+}
+
+proc is_file(path) { return file_exists(repo.whole(path)) and not is_dir(repo.whole(path)) }
+
+# "https://host/a/b.git/" makes "b".
+proc guessed(url, bare) {
+    alloc at := str_find(url, "://")
+    alloc text := at >= 0 ? url[at + 3:] : url
+    loop text != "" and (text[length(text) - 1] == "/" or text[length(text) - 1] <= " ") { text := text[:length(text) - 1] }
+    if text[length(text) - 5:] == "/.git" {
+        text := text[:length(text) - 5]
+        loop text != "" and text[length(text) - 1] == "/" { text := text[:length(text) - 1] }
+    }
+    alloc from := 0
+    for i, c in text { if c == "/" or c == ":" and str_find(text, "/", i) < 0 { from := i + 1 } }
+    alloc name := text[from:]
+    # only a host: without the user and the port
+    if at >= 0 and str_find(text, "/") < 0 {
+        name := text[addresses.last(text, "@") + 1:]
+        alloc colon := str_find(name, ":")
+        if colon >= 0 { name := name[:colon] }
+    }
+    for end in [".git", ".bundle"] { if length(name) > length(end) and name[length(name) - length(end):] == end {
+        name := name[:length(name) - length(end)]
+        break
+    } }
+    name := list_join([c < " " or c == "\x7f" ? " " : c for c in name], "")
+    if name == "" or name == "." or name == ".." { say.die("No directory name could be guessed.\nPlease specify a directory on the command line") }
+    return bare ? name + ".git" : name
+}
+
+# The folder with the objects of a repository on this machine.
+proc objects_of(path) {
+    if bundles.is_one(path) { return none }
+    for end in ["/.git", "", ".git/.git", ".git"] {
+        alloc dir := path + end
+        if not file_exists(dir) { continue }
+        if not is_dir(dir) { dir := repo.led_by(dir) }
+        if repo.is_repository(dir) { return repo.shared(dir) + "/objects" }
+    }
+    return none
+}
+
+# Older servers do not say what HEAD stands for: a branch at the same commit.
+proc same_as(list, id) {
+    for name in ["refs/heads/" + config.get("init.defaultbranch", "main"), "refs/heads/master"] { if has_key(list, name) { if list[name].id == id { return name } } }
+    for name, x in list { if name[:11] == "refs/heads/" and x.id == id { return name } }
+    return none
+}
+
+# Copies all files with objects. What somebody packs in the meantime is there
+# twice then, but nothing is missing: packs come last.
+proc copy_objects(from, to) {
+    for name in [*[n for n in read_dir(from) if n != "pack"], "pack"] {
+        if not is_dir(f"{from}/{name}") { continue }
+        if name == "info" {
+            # names of others that count from there
+            if file_exists(from + "/info/alternates") {
+                alloc out := []
+                for l in store.split(read_file(from + "/info/alternates"), "\n") { if l != "" and l[0] != "#" { append(out, (l[0] == "/" ? l : repo.tidy(from + "/" + l)) + "\n") } }
+                alloc before := file_exists(to + "/info/alternates") ? read_file(to + "/info/alternates") : ""
+                locks.plain(to + "/info/alternates", before + list_join(out, ""))
+            }
+            continue
+        }
+        if not is_dir(f"{to}/{name}") { make_dir(f"{to}/{name}") }
+        # an index comes after its pack
+        alloc list := read_dir(f"{from}/{name}")
+        for f in [*[f for f in list if f[length(f) - 4:] != ".idx"], *[f for f in list if f[length(f) - 4:] == ".idx"]] {
+            if f[:4] == "tmp_" or file_exists(f"{to}/{name}/{f}") { continue }
+            copy_file(f"{from}/{name}/{f}", f"{to}/{name}/{f}")
+        }
+    }
+}
+
+proc copy_file(from, to) {
+    alloc a := file_open(from, "rb")
+    try {
+        alloc b := file_open(to, "wb", 0o444)
+        try {
+            loop true {
+                alloc part := file_read(a, 1_048_576)
+                if length(part) == 0 { break }
+                file_write(b, part)
+            }
+        } finally { file_close(b) }
+    } finally { file_close(a) }
+}
+
+# What the names of the others lead to: that is here already.
+proc tips(borrowed) {
+    alloc out := []
+    for dir in borrowed {
+        alloc r := process.run([executable_path(), "--git-dir=" + repo.above(dir), "for-each-ref", "--format=%(objectname)"], {}).stdout
+        for l in store.split(r, "\n") { if ids.is_id(l) { append(out, l) } }
+    }
+    return out
+}
+
+proc follow(file, branch, remote, name) {
+    config.put(file, f"branch.{branch}.remote", remote)
+    config.put(file, f"branch.{branch}.merge", name)
+    alloc rebase := config.get("branch.autosetuprebase", "never")
+    if rebase == "always" or rebase == "remote" { config.put(file, f"branch.{branch}.rebase", "true") }
+}
+
+# Everything that is only lent becomes ours.
+proc take_home() {
+    alloc p := process_start([executable_path(), "repack", "-a", "-d", "-q"], {dir: repo.st.work ?? repo.st.dir})
+    if process_wait(p.process, -1) == 0 { file_remove(store.st.dirs[0] + "/info/alternates") }
+}

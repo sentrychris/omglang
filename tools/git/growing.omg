@@ -1,0 +1,187 @@
+;;;omg
+
+# tools/git/growing.omg: a pack that objects are put into one after the other
+#
+# A program that makes many objects would leave as many files behind. Here they
+# go into one pack at once, and can be read again while it is still open. When
+# it is finished it gets its number of objects, its sum and its index; if there
+# were only a few in it, they become files of their own after all.
+
+import "../lib/deflate.omg" as deflate
+import "../lib/digests.omg" as digests
+import "../lib/sum32.omg" as sum32
+import "delta.omg" as delta
+import "ids.omg" as ids
+import "locks.omg" as locks
+import "packing.omg" as packing
+import "packs.omg" as packs
+import "store.omg" as store
+import "unpacking.omg" as unpacking
+
+alloc ROOM := 262_144                  # so much waits before it is written
+alloc MOST := 16_777_216               # what is longer is not compared with others
+
+class Growing {
+    # `few` is the number of objects from which on it stays a pack, `depth` how
+    # many deltas may stand on each other.
+    proc init(few, depth) {
+        self.few := few
+        self.depth := depth
+        self.level := packing.usual().level
+        self.most := 0                 # how long the pack may become, 0: as long as it likes
+        self.made := {blob: 0, tree: 0, commit: 0, tag: 0}
+        self.deltas := {blob: 0, tree: 0, commit: 0, tag: 0}
+        self.tried := {blob: 0, tree: 0, commit: 0, tag: 0}
+        self.known := {blob: 0, tree: 0, commit: 0, tag: 0}
+        self.packs := 0
+        self.empty()
+        append(store.st.growing, self)
+    }
+
+    proc empty() {
+        self.h := none
+        self.path := ""
+        self.at := {}                  # {name: which one}
+        self.names := []
+        self.places := []
+        self.crcs := []
+        self.depths := []
+        self.kinds := []
+        self.end := 0
+        self.wait := []
+        self.waiting := 0
+        self.pack := none              # the same file, for reading
+    }
+
+    proc open() {
+        alloc dir := store.st.dirs[0] + "/pack"
+        if not is_dir(dir) { make_dir(dir) }
+        self.path := f"{dir}/tmp_pack_{getpid()}"
+        self.h := file_open(self.path + ".pack", "wb", 0o444)
+        self.pack := packs.Pack(self.path)
+        self.out(to_bytes([80, 65, 67, 75, 0, 0, 0, 2, 0, 0, 0, 0]))
+    }
+
+    proc out(b) {
+        append(self.wait, b)
+        self.waiting += length(b)
+        self.end += length(b)
+        if self.waiting >= ROOM { self.flush() }
+    }
+
+    proc flush() {
+        if self.waiting == 0 { return none }
+        file_write(self.h, packs.joined(self.wait, self.waiting))
+        self.wait := []
+        self.waiting := 0
+        # the last piece that was read may have been a short one
+        self.pack.pieces := {}
+    }
+
+    # Keeps an object. `near` is none or [name, content] of one that is
+    # probably like it. Returns its name.
+    proc put(kind, content, near) {
+        alloc id := ids.of(kind, content)
+        if has_key(self.at, id) or store.is_kept(id) {
+            self.known[kind] += 1
+            return id
+        }
+        if self.h == none { self.open() }
+        alloc d := none
+        alloc depth := 0
+        alloc base := near == none or not has_key(self.at, near[0]) ? -1 : self.at[near[0]]
+        if base >= 0 and self.kinds[base] == kind and self.depths[base] < self.depth and length(content) > 32 and length(content) < MOST and length(near[1]) > length(content) // 32 and length(near[1]) < MOST {
+            self.tried[kind] += 1
+            d := delta.between(delta.table(near[1]), content, length(content) // 2 - 20)
+            if d != none { depth := self.depths[base] + 1 }
+        }
+        alloc place := self.end
+        alloc head := packs.head(d == none ? packs.NUMBERS[kind] : packs.BY_PLACE, length(d ?? content))
+        if d != none { head += packing.way_back(place - self.places[base]) }
+        alloc body := deflate.zlib_with(d ?? content, self.level)
+        if self.most > 0 and place + length(head) + length(body) + 20 > self.most and length(self.names) > 0 {
+            # this one is full
+            self.finish()
+            return self.put(kind, content, none)
+        }
+        self.out(head)
+        self.out(body)
+        self.at[id] := length(self.names)
+        append(self.names, id)
+        append(self.places, place)
+        append(self.crcs, sum32.add(sum32.add(0, head, 0, length(head)), body, 0, length(body)))
+        append(self.depths, depth)
+        append(self.kinds, kind)
+        self.made[kind] += 1
+        if d != none { self.deltas[kind] += 1 }
+        self.pack.remember(place, [kind, content])
+        return id
+    }
+
+    # --- as the store asks a pack ----
+
+    proc find(raw) {
+        alloc id := ids.at(raw, 0)
+        return has_key(self.at, id) ? self.at[id] : -1
+    }
+
+    proc place(i) { return self.places[i] }
+
+    proc read(at, other) {
+        alloc r := self.pack.known(at)
+        if r != none { return r }
+        self.flush()
+        return self.pack.read(at, other)
+    }
+
+    proc about(at, other) {
+        self.flush()
+        return self.pack.about(at, other)
+    }
+
+    # --- the end ----
+
+    proc finish() {
+        if self.h == none { return none }
+        self.flush()
+        alloc path := self.path + ".pack"
+        alloc n := length(self.names)
+        if n < self.few {
+            file_close(self.h)
+            for i, id in self.names {
+                alloc [kind, content] := self.read(self.places[i], store.really)
+                store.put_loose(id, string_bytes(f"{kind} {length(content)}\0") + content)
+            }
+            self.pack.close()
+            file_remove(path)
+            self.empty()
+            return none
+        }
+        alloc count := to_bytes([n >> 24 & 255, n >> 16 & 255, n >> 8 & 255, n & 255])
+        file_seek(self.h, 8)
+        file_write(self.h, count)
+        # the sum is over all of it, so that the number has to be there first
+        alloc s := digests.of("sha1")
+        alloc from := file_open(path, "rb")
+        try {
+            loop true {
+                alloc b := file_read(from, 1_048_576)
+                if length(b) == 0 { break }
+                s.add(b, 0, length(b))
+            }
+        } finally { file_close(from) }
+        alloc sum := s.end()
+        file_seek(self.h, self.end)
+        file_write(self.h, sum)
+        locks.settle(self.h)
+        file_close(self.h)
+        self.pack.close()
+        alloc raw := bytes_repeat(0, 20 * n)
+        for i, id in self.names { bytes_copy(ids.raw(id), 0, raw, 20 * i, 20) }
+        alloc name := f"{store.st.dirs[0]}/pack/pack-{ids.at(sum, 0)}"
+        unpacking.write_index(name + ".idx", raw, self.places, self.crcs, sum, proc() { file_rename(path, name + ".pack") })
+        self.packs += 1
+        self.empty()
+        store.again()
+    }
+}

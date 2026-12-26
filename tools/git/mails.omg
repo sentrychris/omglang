@@ -1,0 +1,526 @@
+;;;omg
+
+# tools/git/mails.omg: patches out of mails, the other direction of mail.omg
+#
+# A mailbox is taken apart into its mails, and a mail into who wrote the
+# change and when, its subject and message, and the patch. Mails come in many
+# forms (RFC 5322, 2045 to 2047, 3676): in parts, in base64, in another
+# character set, with lines that go on in the next one. What is at the top of
+# the mail may be said again, and better, at the top of its text.
+
+import "../../std/bytes.omg" as raw
+import "../lib/charset.omg" as charset
+import "../unix/lib/cmd.omg" as cmd
+import "committing.omg" as committing
+import "config.omg" as config
+import "hunks.omg" as hunks
+import "patch.omg" as patch
+import "say.omg" as say
+import "store.omg" as store
+
+# keep: how much of "[PATCH] " in a subject stays: "" for nothing, "other" for
+# brackets without PATCH, "all". set: the characters of the message, none for
+# as they are. cut: whether what is above a line with scissors is left out.
+# id: whether the message ends with the number of the mail. returns: what to do
+# about returns that were packed ("warn", "nowarn", "strip").
+proc usual() {
+    alloc returns := config.get("mailinfo.quotedcr", "warn")
+    return {keep: "", set: config.get("i18n.commitencoding", "UTF-8"), cut: config.yes("mailinfo.scissors", false), id: false, returns: returns}
+}
+
+proc is_returns(text) { return text in ["warn", "nowarn", "strip"] }
+
+# --- a mailbox --------------------------------------------------------------------------------
+
+proc is_digit(c) { return c >= 48 and c <= 57 }
+
+# "From somebody Mon Sep 17 00:00:00 2001" begins a mail, "From here on" does
+# not: there has to be a time with a year behind it.
+proc is_begin(line) {
+    if not hunks.begins(line, "From ") { return false }
+    alloc at := length(line) - 1
+    loop at >= 10 and line[at] != 58 { at -= 1 }
+    if at < 10 or at + 4 >= length(line) or not (is_digit(line[at - 1]) and is_digit(line[at - 2]) and is_digit(line[at + 1]) and is_digit(line[at + 2])) { return false }
+    alloc year := 0
+    at += 3
+    loop at < length(line) and line[at] == 32 { at += 1 }
+    loop at < length(line) and is_digit(line[at]) {
+        year := year * 10 + line[at] - 48
+        at += 1
+    }
+    return year > 90
+}
+
+# A line without the return before its end.
+proc without_return(line) {
+    alloc n := length(line)
+    return n > 1 and line[n - 1] == 10 and line[n - 2] == 13 ? cmd.join([line[:n - 2], line[n - 1:]]) : line
+}
+
+# The mails in it. o: {returns: whether lines keep their returns, quoted:
+# whether ">From " stands for "From " (mboxrd), bare: whether it may be a
+# single mail without a line before it}. none if this is no mailbox.
+proc split(b, o) {
+    alloc lines := patch.split(b)
+    alloc from := 0
+    loop from < length(lines) and patch.is_blank(lines[from]) { from += 1 }
+    if from == length(lines) { return [] }
+    if not o.bare and not is_begin(lines[from]) { return none }
+    alloc out := []
+    alloc now := []
+    for i in from..length(lines) {
+        alloc line := lines[i]
+        if i > from and is_begin(line) {
+            append(out, cmd.join(now))
+            now := []
+        }
+        if not o.returns { line := without_return(line) }
+        if o.quoted and line[0] == 62 {
+            alloc at := 0
+            loop at < length(line) and line[at] == 62 { at += 1 }
+            if bytes_to_string(line[at:at + 5]) == "From " { line := line[1:] }
+        }
+        append(now, line)
+    }
+    append(out, cmd.join(now))
+    return out
+}
+
+# --- the lines at the top ---------------------------------------------------------------------
+
+proc trimmed(text) {
+    alloc from := 0
+    alloc end := length(text)
+    loop from < end and str_find(" \t\n\r", text[from]) >= 0 { from += 1 }
+    loop end > from and str_find(" \t\n\r", text[end - 1]) >= 0 { end -= 1 }
+    return text[from:end]
+}
+
+# One blank where several are.
+proc spaced(text) {
+    alloc out := ""
+    for word in store.split(store.replaced(store.replaced(store.replaced(text, "\t", " "), "\n", " "), "\r", " "), " ") { if word != "" { out += (out == "" ? "" : " ") + word } }
+    return out
+}
+
+proc is_key(line) {
+    for i, c in line {
+        if c == 58 { return i > 0 }
+        if c < 33 or c > 126 { return false }
+    }
+    return false
+}
+
+# Splits off the lines at the top: [{key, text}, ...] and the number of the
+# line where the rest begins. A line that begins with a blank belongs to the
+# one before it.
+proc head_of(lines, from) {
+    alloc out := []
+    alloc i := from
+    loop i < length(lines) {
+        alloc line := lines[i]
+        if patch.is_blank(line) and length(line) <= 2 { return [out, i + 1] }
+        if is_key(line) {
+            alloc text := hunks.text_of(line)
+            alloc at := str_find(text, ":")
+            append(out, {key: config.small(text[:at]), text: trimmed(text[at + 1:])})
+        } elif (line[0] == 32 or line[0] == 9) and length(out) > 0 { out[length(out) - 1].text += " " + trimmed(hunks.text_of(line)) } elif not (hunks.begins(line, "From ") or hunks.begins(line, ">From ")) { return [out, i] }
+        i += 1
+    }
+    return [out, i]
+}
+
+proc value(head, key) {
+    for h in head { if h.key == key { return h.text } }
+    return none
+}
+
+# "boundary" of `multipart/mixed; boundary="XX"`, or none.
+proc setting(text, key) {
+    alloc small := config.small(text)
+    alloc from := 0
+    loop true {
+        alloc at := str_find(small, key + "=", from)
+        if at < 0 { return none }
+        from := at + length(key) + 1
+        if at > 0 and str_find("; \t", small[at - 1]) < 0 { continue }
+        if text[from:from + 1] == "\"" {
+            alloc end := str_find(text, "\"", from + 1)
+            return text[from + 1:end < 0 ? length(text) : end]
+        }
+        alloc end := from
+        loop end < length(text) and str_find("; \t", text[end]) < 0 { end += 1 }
+        return text[from:end]
+    }
+}
+
+# --- letters ------------------------------------------------------------------------------------
+
+proc nibble(c) { return c >= 48 and c <= 57 ? c - 48 : c >= 65 and c <= 70 ? c - 55 : c >= 97 and c <= 102 ? c - 87 : -1 }
+
+# "=C3=BC" and the like. In the lines at the top "_" is a blank.
+proc unquoted(b, in_head) {
+    alloc out := to_bytes([])
+    alloc i := 0
+    loop i < length(b) {
+        alloc c := b[i]
+        if c == 61 and i + 2 < length(b) + 0 and nibble(b[i + 1]) >= 0 and nibble(b[i + 2]) >= 0 {
+            append(out, nibble(b[i + 1]) << 4 | nibble(b[i + 2]))
+            i += 3
+            continue
+        }
+        append(out, in_head and c == 95 ? 32 : c)
+        i += 1
+    }
+    return out
+}
+
+# base64, where whatever is no sign of it is passed over.
+proc unpacked(b) {
+    alloc good := to_bytes([])
+    for c in b { if c >= 48 and c <= 57 or c >= 65 and c <= 90 or c >= 97 and c <= 122 or c == 43 or c == 47 { append(good, c) } }
+    if length(good) % 4 == 1 { good := good[:length(good) - 1] }
+    loop length(good) % 4 != 0 { append(good, 61) }
+    return raw.base64_decode(bytes_to_string(good))
+}
+
+# Bytes in another character set. none if nobody knows it.
+proc turned(b, set, wanted) {
+    if wanted == none { return b }
+    if set == "" and not committing.is_utf8(b) { return b }
+    alloc from := set == "" ? "utf-8" : config.small(set)
+    alloc to := config.small(wanted)
+    if from == to or from in ["utf-8", "utf8"] and to in ["utf-8", "utf8"] { return b }
+    alloc is_plain := true
+    for c in b { if c >= 128 { is_plain := false } }
+    if is_plain and str_find(from, "utf-16") < 0 and str_find(from, "utf-32") < 0 and str_find(from, "2022") < 0 {
+        if from in ["utf-8", "utf8", "us-ascii", "iso-8859-1"] { return b }
+    }
+    alloc a := charset.open(from)
+    alloc z := charset.open(to)
+    if a == none or z == none { return none }
+    alloc points := charset.to_points(a, b)
+    if to in ["utf-8", "utf8"] { return string_bytes(list_join([chr(p) for p in points], "")) }
+    alloc out := to_bytes([])
+    charset.encode(z, points, 0, out)
+    return out
+}
+
+# "=?UTF-8?q?J=C3=BCrgen?=" (RFC 2047). Between two such words blanks do not count.
+proc decoded(text, wanted) {
+    alloc out := []
+    alloc at := 0
+    alloc after := false               # whether there was such a word just before
+    loop true {
+        alloc from := str_find(text, "=?", at)
+        if from < 0 { break }
+        alloc a := str_find(text, "?", from + 2)
+        alloc b := a < 0 ? -1 : str_find(text, "?", a + 1)
+        alloc end := b < 0 ? -1 : str_find(text, "?=", b + 1)
+        if end < 0 { break }
+        alloc way := config.small(text[a + 1:b])
+        if way != "q" and way != "b" { break }
+        alloc between := text[at:from]
+        if not after or trimmed(between) != "" { append(out, string_bytes(between)) }
+        alloc part := string_bytes(text[b + 1:end])
+        alloc set := text[from + 2:a]
+        alloc good := turned(way == "q" ? unquoted(part, true) : unpacked(part), set, wanted)
+        if good == none {
+            say.error(f"cannot convert from {set} to {wanted}")
+            return text
+        }
+        append(out, good)
+        at := end + 2
+        after := true
+    }
+    append(out, string_bytes(text[at:]))
+    return bytes_to_string(cmd.join(out))
+}
+
+# --- who and what ---------------------------------------------------------------------------------
+
+# "A B <a@b.c>", "a@b.c (A B)" and what else there is: [name, address].
+proc person(text) {
+    # marks around parts of a name go, with what is behind a backslash kept
+    alloc plain := ""
+    alloc i := 0
+    alloc quoted := false
+    alloc deep := 0
+    loop i < length(text) {
+        alloc c := text[i]
+        if c == "\\" and (quoted or deep > 0) and i + 1 < length(text) {
+            i += 1
+            plain += text[i]
+        } elif c == "\"" and deep == 0 { quoted := not quoted } else {
+            if not quoted and c == "(" { deep += 1 } elif not quoted and c == ")" and deep > 0 { deep -= 1 }
+            plain += c
+        }
+        i += 1
+    }
+    alloc at := str_find(plain, "@")
+    if at < 0 {
+        # an address without a computer, "John <john>"
+        alloc a := str_find(plain, "<")
+        alloc b := a < 0 ? -1 : str_find(plain, ">", a)
+        return b < 0 ? ["", ""] : [sane(spaced(plain[:a]), plain[a + 1:b]), plain[a + 1:b]]
+    }
+    alloc from := at
+    loop from > 0 and str_find(" \t\n\r<", plain[from - 1]) < 0 { from -= 1 }
+    alloc end := at
+    loop end < length(plain) and str_find(" \t\n\r>", plain[end]) < 0 { end += 1 }
+    alloc email := plain[from:end]
+    if from > 0 and plain[from - 1] == "<" { from -= 1 }
+    alloc name := spaced(plain[:from] + " " + plain[end + 1:])
+    if name[:1] == "(" and name[length(name) - 1] == ")" { name := spaced(name[1:length(name) - 1]) }
+    return [sane(name, email), email]
+}
+
+# Something that cannot be a name is none.
+proc sane(name, email) {
+    if name == "" or length(name) > 60 { return email }
+    for c in name { if c == "@" or c == "<" or c == ">" { return email } }
+    return name
+}
+
+# A subject without "Re:" and "[PATCH 1/2]".
+proc bare_subject(text, keep) {
+    if keep == "all" { return text }
+    alloc stays := ""
+    alloc rest := text
+    loop rest != "" {
+        if config.small(rest[:3]) == "re:" {
+            rest := rest[3:]
+            continue
+        }
+        if str_find(" \t:", rest[0]) >= 0 {
+            rest := rest[1:]
+            continue
+        }
+        if rest[0] != "[" { break }
+        alloc end := str_find(rest, "]")
+        if end < 0 { break }
+        if keep == "other" and str_find(rest[:end], "PATCH") < 0 {
+            stays += rest[:end + 1]
+            rest := rest[end + 1:]
+            if rest[:1] == " " { stays += " " }
+            continue
+        }
+        rest := rest[end + 1:]
+    }
+    return spaced(stays + rest)
+}
+
+# --- the text -------------------------------------------------------------------------------------
+
+# Whether a line is one to cut along: "-- >8 --", "8< --- cut here --- 8<". It
+# has scissors, and is long enough and mostly made of scissors and dashes.
+proc is_cut(line) {
+    alloc text := trimmed(hunks.text_of(line))
+    alloc marks := 0                   # signs that belong to such a line, with blanks between them
+    alloc other := 0
+    alloc scissors := false
+    alloc i := 0
+    alloc inside := false
+    loop i < length(text) {
+        alloc two := text[i:i + 2]
+        if two in [">8", "8<", ">%", "%<"] {
+            scissors := true
+            inside := true
+            marks += 2
+            i += 2
+            continue
+        }
+        if text[i] == "-" {
+            inside := true
+            marks += 1
+        } elif text[i] == " " { if inside { marks += 1 } } else {
+            inside := false
+            other += 1
+        }
+        i += 1
+    }
+    return scissors and length(text) >= 8 and length(text) < marks * 3 and other < marks
+}
+
+# Whether the patch begins with this line.
+proc is_patch(line) {
+    if hunks.begins(line, "diff -") or hunks.begins(line, "Index: ") { return true }
+    if not hunks.begins(line, "---") { return false }
+    if length(line) > 4 and line[3] == 32 and not patch.is_space(line[4]) { return true }
+    return patch.is_blank(line[3:])
+}
+
+# The text of a mail with its parts one after the other: adds {line, set} for
+# each line to `out`.
+proc gather(lines, head, from, end, o, out, about) {
+    alloc kind := value(head, "content-type") ?? ""
+    alloc edge := setting(kind, "boundary")
+    if edge != none and config.small(trimmed(kind))[:10] == "multipart/" {
+        alloc mark := "--" + edge
+        alloc begin := -1
+        alloc i := from
+        alloc closed := false
+        proc part(until) {
+            if begin < 0 { return none }
+            alloc [own, at] := head_of(lines[:until], begin)
+            gather(lines, own, at, until, o, out, about)
+        }
+        loop i < end and not closed {
+            if hunks.begins(lines[i], mark) {
+                alloc rest := trimmed(hunks.text_of(lines[i])[length(mark):])
+                if rest == "" or rest == "--" {
+                    part(i)
+                    begin := i + 1
+                    if rest == "--" { closed := true }
+                }
+            }
+            i += 1
+        }
+        if not closed { part(end) }
+        return none
+    }
+    alloc set := setting(kind, "charset") ?? ""
+    alloc some := lines[from:end]
+    alloc packing := config.small(trimmed(value(head, "content-transfer-encoding") ?? ""))
+    if packing == "base64" { some := patch.split(unpacked(cmd.join(some))) } elif packing == "quoted-printable" {
+        alloc all := []
+        for line in some {
+            alloc stop := length(line)
+            loop stop > 0 and patch.is_space(line[stop - 1]) { stop -= 1 }
+            append(all, stop > 0 and line[stop - 1] == 61 ? line[:stop - 1] : line)
+        }
+        some := patch.split(unquoted(cmd.join(all), false))
+    }
+    for word in ["utf-16", "utf-32", "ucs-"] { if o.set != none and config.small(set)[:length(word)] == word {
+        # its lines cannot be found by their bytes
+        alloc good := turned(cmd.join(some), set, "utf-8")
+        if good != none {
+            some := patch.split(good)
+            set := "utf-8"
+        }
+    } }
+    for i, line in some {
+        alloc bare := without_return(line)
+        if length(bare) != length(line) {
+            if o.returns == "strip" { some[i] := bare } else { about.returns := true }
+        }
+    }
+    if config.small(setting(kind, "format") ?? "") == "flowed" { some := joined(some, config.small(setting(kind, "delsp") ?? "") == "yes") }
+    for line in some { append(out, {line: line, set: set}) }
+}
+
+# Lines that end with a blank go on in the next one (RFC 3676).
+proc joined(lines, without_blank) {
+    alloc out := []
+    alloc held := none
+    for line in lines {
+        alloc text := line
+        if text[0] == 32 { text := text[1:] }
+        alloc n := length(text)
+        alloc is_end := bytes_to_string(text) == "-- \n"
+        if held != none {
+            text := cmd.join([held, text])
+            held := none
+        }
+        n := length(text)
+        if not is_end and n >= 2 and text[n - 1] == 10 and text[n - 2] == 32 {
+            held := text[:without_blank ? n - 2 : n - 1]
+            continue
+        }
+        append(out, text)
+    }
+    if held != none { append(out, cmd.join([held, [10]])) }
+    return out
+}
+
+# What a mail says: {name, email, date, subject, id, text, patch, good}. Text
+# and patch are bytes; date, subject and id are none if it has none.
+proc read(b, o) {
+    alloc lines := patch.split(b)
+    alloc [head, from] := head_of(lines, 0)
+    alloc about := {returns: false, good: true}
+    alloc all := []
+    gather(lines, head, from, length(lines), o, all, about)
+    alloc id := value(head, "message-id")
+
+    # what the text says itself about who and what
+    alloc said := {}
+    alloc at_top := true
+    alloc last := none
+    alloc text := []
+    alloc i := 0
+    alloc found := false
+    loop i < length(all) {
+        alloc line := all[i].line
+        if o.cut and is_cut(line) {
+            # what was above it does not count
+            i += 1
+            said := {}
+            text := []
+            at_top := true
+            last := none
+            continue
+        }
+        if is_patch(line) {
+            found := true
+            break
+        }
+        i += 1
+        alloc good := turned(line, all[i - 1].set, o.set)
+        if good == none {
+            say.error(f"cannot convert from {config.small(all[i - 1].set)} to {o.set}")
+            about.good := false
+            break
+        }
+        line := good
+        if at_top {
+            if patch.is_blank(line) {
+                if last != none { at_top := false }
+                continue
+            }
+            if last != none and (line[0] == 32 or line[0] == 9) {
+                said[last] += " " + trimmed(hunks.text_of(line))
+                continue
+            }
+            alloc key := own_key(line)
+            if key != none and (not has_key(said, key) or key == "from") {
+                alloc words := hunks.text_of(line)
+                last := key
+                said[key] := words[:7] == "[PATCH]" ? words : trimmed(words[length(key) + 1:])
+                continue
+            }
+            # the line with which format-patch begins
+            if last == none and is_begin(line) and str_find(hunks.text_of(line), " Mon Sep 17 00:00:00 2001") == 45 { continue }
+            at_top := false
+        }
+        append(text, line)
+    }
+    if about.returns and o.returns == "warn" { say.warning("quoted CRLF detected") }
+    if o.id and id != none and about.good and found { append(text, string_bytes(f"Message-ID: {id}\n")) }
+
+    alloc changes := found ? cmd.join([x.line for x in all[i:]]) : to_bytes([])
+    # what the text says counts only when there is a patch below it
+    proc best(key) {
+        alloc text := found and has_key(said, key) ? said[key] : value(head, key)
+        return text == none ? none : decoded(text, o.set)
+    }
+    alloc who := person(best("from") ?? "")
+    alloc subject := best("subject")
+    if subject != none { subject := bare_subject(trimmed(subject), o.keep) }
+    return {name: who[0], email: who[1], date: best("date"), subject: subject, id: id, text: cmd.join(text), patch: changes, good: about.good}
+}
+
+# Which of the lines at the top one in the text stands for.
+proc own_key(line) {
+    if hunks.begins(line, "[PATCH]") and length(line) > 7 and patch.is_space(line[7]) { return "subject" }
+    for key in ["from", "subject", "date"] {
+        alloc n := length(key)
+        if length(line) > n + 1 and config.small(bytes_to_string(line[:n + 1])) == key + ":" and patch.is_space(line[n + 1]) { return key }
+    }
+    return none
+}
+
+# As `git mailinfo` prints it.
+proc told(m) {
+    return f"Author: {m.name}\nEmail: {m.email}\n" + (m.subject == none ? "" : f"Subject: {m.subject}\n") + (m.date == none ? "" : f"Date: {m.date}\n") + "\n"
+}

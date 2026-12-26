@@ -1,0 +1,1408 @@
+;;;omg
+
+# tools/git/commands/rebasing.omg: rebase
+#
+# The commits of a branch are taken over onto another place, one after the
+# other. What is still to be done is in .git/rebase-merge/git-rebase-todo, what
+# was done in "done". HEAD stands for no branch in the meantime; the branch
+# only moves at the end.
+#
+# With --apply they are taken over as patches, by the same proc that takes
+# mails (taking.omg), and what is to be remembered is in .git/rebase-apply.
+
+import "../../unix/lib/cmd.omg" as cmd
+import "../changes.omg" as changes
+import "../colours.omg" as colours
+import "../commits.omg" as commits
+import "../committing.omg" as committing
+import "../config.omg" as config
+import "../difference.omg" as difference
+import "../hooks.omg" as hooks
+import "../ident.omg" as ident
+import "../ids.omg" as ids
+import "../index.omg" as index
+import "../locks.omg" as locks
+import "../merging.omg" as merging
+import "../message.omg" as message
+import "../modes.omg" as modes
+import "../names.omg" as names
+import "../notes.omg" as notes
+import "../options.omg" as options
+import "../patch.omg" as patch
+import "../paths.omg" as paths
+import "../refs.omg" as refs
+import "../repo.omg" as repo
+import "../say.omg" as say
+import "../sequence.omg" as sequence
+import "../solved.omg" as solved
+import "../stashing.omg" as stashing
+import "../status.omg" as status
+import "../steps.omg" as steps
+import "../store.omg" as store
+import "../switching.omg" as switching
+import "../trees.omg" as trees
+import "../walk.omg" as walk
+import "../work.omg" as work
+import "../worktrees.omg" as worktrees
+import "basics.omg" as basics
+import "history.omg" as history
+import "joining.omg" as joining
+import "plumbing.omg" as plumbing
+import "taking.omg" as taking
+
+alloc REBASE := "rebase [-i] [options] [--exec <cmd>] [--onto <newbase> | --keep-base] [<upstream> [<branch>]]
+rebase [-i] [options] [--exec <cmd>] [--onto <newbase>] --root [<branch>]
+rebase --continue | --abort | --skip | --edit-todo"
+alloc SPEC := "onto= keep-base verify q,quiet v,verbose n stat signoff committer-date-is-author-date reset-author-date ignore-date ignore-whitespace C= whitespace= f,force-rebase ff " +
+    "continue skip abort quit edit-todo show-current-patch apply m,merge i,interactive rerere-autoupdate empty= k,keep-empty autosquash update-refs S,gpg-sign: autostash x,exec= allow-empty-message " +
+    "r,rebase-merges: fork-point s,strategy= X,strategy-option= root reschedule-failed-exec reapply-cherry-picks"
+
+alloc MERGING := "rebase-merge"
+alloc APPLYING := "rebase-apply"
+
+alloc st := {dir: MERGING}
+
+proc file(name) { return repo.file(st.dir + "/" + name) }
+proc has(name) { return file_exists(file(name)) }
+proc keep(name, text) { locks.plain(file(name), text) }
+proc first_line(name) { return status.first_line(st.dir + "/" + name) }
+proc drop(list) { for name in list { if has(name) { file_remove(file(name)) } } }
+
+proc action() { return env_get("GIT_REFLOG_ACTION") ?? "rebase" }
+
+proc rebase(words) {
+    repo.need_work()
+    alloc o := options.read(words, SPEC, REBASE)
+    alloc verb := none
+    for name in ["continue", "skip", "abort", "quit", "edit-todo", "show-current-patch"] { for g in o.given { if g[0] == name and g[1] == true {
+        if length(words) != 1 { say.usage(options.shown(REBASE)) }
+        verb := name
+    } } }
+    if o.gpg_sign != none and o.gpg_sign != false { say.die("signing commits is not there") }
+    if verb != none {
+        if file_exists(repo.file(APPLYING + "/applying")) { say.die("A 'git am' has not ended: go on with that one, or end it.") }
+        if file_exists(repo.file(APPLYING + "/rebasing")) { return go_on_with_patches(verb) }
+        if not is_dir(repo.file(MERGING)) { say.die("No rebase in progress?") }
+        match verb {
+            case "continue" { go_on() }
+            case "skip" { skip() }
+            case "abort" { abort() }
+            case "quit" { quit() }
+            case "edit-todo" { edit_again() }
+            else { history.show(["REBASE_HEAD"]) }
+        }
+        return none
+    }
+    if is_dir(repo.file(MERGING)) or is_dir(repo.file(APPLYING)) {
+        alloc dir := is_dir(repo.file(MERGING)) ? MERGING : APPLYING
+        say.die(f"It seems that there is already a {dir} directory: another rebase has not ended.\nGo on with it, or end it:\n\tgit rebase (--continue | --abort | --skip)\nIf there is none, take the directory away:\n\trm -fr \"{repo.relative_file(repo.file(dir))}\"\nNothing has been changed.")
+    }
+    start(o)
+}
+
+# --- beginning --------------------------------------------------------------------------------------------
+
+proc is_wanted(o, name, setting, usual) { return o[name] ?? config.yes(setting, usual) }
+
+proc start(o) {
+    alloc list := o.rest
+    alloc root := o.root == true
+    if length(list) > (root ? 1 : 2) { say.usage(options.shown(REBASE)) }
+    if o.keep_base == true and o.onto != none { say.die("options '--keep-base' and '--onto' cannot be used together") }
+    if o.keep_base == true and root { say.die("options '--keep-base' and '--root' cannot be used together") }
+    if o.empty != none and not (o.empty in ["drop", "keep", "ask", "stop"]) { say.die(f"unrecognized empty type '{o.empty}'; valid values are \"drop\", \"keep\", and \"ask\".") }
+
+    alloc word := none                  # what the user calls the other branch
+    alloc upstream := none
+    alloc by_default := false
+    if not root {
+        if length(list) == 0 {
+            word := usual_upstream()
+            by_default := true
+        } else {
+            word := list[0] == "-" ? "@{-1}" : list[0]
+            list := list[1:]
+        }
+        upstream := committed(word)
+        if upstream == none { say.die(f"invalid upstream '{word}'") }
+    }
+    alloc branch := refs.head_branch()
+    alloc head := refs.id("HEAD")
+    alloc name := none                  # the branch that was asked for
+    if length(list) > 0 {
+        name := list[0]
+        if refs.exists("refs/heads/" + name) {
+            branch := "refs/heads/" + name
+            alloc user := worktrees.user_of(branch, true)
+            if user != none { say.die(f"'{name}' is already used by worktree at '{user}'") }
+            head := refs.id(branch)
+        } else {
+            branch := none
+            head := committed(name)
+            if head == none { say.die(f"no such branch/commit '{name}'") }
+        }
+    }
+    if head == none { say.die("Could not resolve HEAD to a commit") }
+
+    alloc onto := upstream
+    alloc onto_word := word
+    if o.keep_base == true {
+        alloc bases := commits.bases(upstream, [head])
+        if length(bases) != 1 { say.die(f"'{word}': need exactly one merge base with branch") }
+        onto := bases[0]
+        onto_word := word + "..." + (name ?? (branch == none ? "HEAD" : refs.short(branch)))
+    } elif o.onto != none {
+        onto_word := o.onto
+        if str_find(o.onto, "...") >= 0 {
+            alloc at := str_find(o.onto, "...")
+            alloc a := committed(at == 0 ? "HEAD" : o.onto[:at])
+            alloc b := committed(at + 3 >= length(o.onto) ? "HEAD" : o.onto[at + 3:])
+            alloc bases := a == none or b == none ? [] : commits.bases(a, [b])
+            if length(bases) != 1 { say.die(f"'{o.onto}': need exactly one merge base") }
+            onto := bases[0]
+        } else {
+            onto := committed(o.onto)
+            if onto == none { say.die(f"Does not point to a valid commit '{o.onto}'") }
+        }
+    } elif root {
+        # a commit without anything, that will be gone at the end
+        onto := none
+    }
+    alloc commands := options.all(o, "exec")
+    alloc by_patches := is_by_patches(o, commands, root)
+    alloc left := none                 # where the branch left the other one
+    if (o.fork_point ?? (by_default and config.yes("rebase.forkpoint", true))) and upstream != none and names.reference(word) != none { left := plumbing.fork_point(word, head) }
+
+    alloc how := {
+        branch: branch, onto: onto, start: head, quiet: o.quiet == true, verbose: o.verbose == true, signoff: o.signoff == true,
+        same_date: o.committer_date_is_author_date == true, no_date: o.reset_author_date == true or o.ignore_date == true,
+        empty: o.empty == "stop" ? "ask" : o.empty ?? (o.interactive == true ? "ask" : "drop"), program: o.strategy ?? "ort", settings: options.all(o, "strategy-option"), how: merging.usual(), solve: o.rerere_autoupdate,
+        again: is_wanted(o, "reschedule_failed_exec", "rebase.reschedulefailedexec", false), force: false, interactive: o.interactive == true, squash_onto: none, word: onto_word, twice: {}, cousins: false,
+        words: [], by_patches: by_patches
+    }
+    use(how)
+    if o.ignore_whitespace == true { append(how.settings, "ignore-space-change") }
+    how.force := o.force_rebase == true or o.ff == false or how.signoff or how.same_date or how.no_date
+    alloc merges := o.rebase_merges ?? config.get("rebase.rebasemerges", "false")
+    if type_of(merges) == 4 {
+        how.cousins := merges == "rebase-cousins"
+        if not how.cousins and merges != "no-rebase-cousins" {
+            if config.truth(merges) == none { say.die(f"Unknown rebase-merges mode: {merges}") }
+            merges := config.truth(merges)
+        } else { merges := true }
+    }
+    for c in commands { if c == "" or str_find(c, "\n") >= 0 { say.die(c == "" ? "empty exec command" : "exec commands cannot contain newlines") } }
+    alloc squash := o.autosquash == true or o.autosquash == none and how.interactive and config.yes("rebase.autosquash", false)
+
+    # --- what is not committed ---
+    alloc stash := false
+    if is_wanted(o, "autostash", "rebase.autostash", false) { stash := stashing.aside("AUTOSTASH_FOR_REBASE") } elif not is_clean("rebase", "Please commit or stash them.") { say.leave(1) }
+
+    # --- is there anything to do? ---
+    alloc easy := not how.interactive and length(commands) == 0 and not squash and not root
+    if by_patches { for g in o.given {
+        if g[0] == "whitespace" {
+            append(how.words, f"--whitespace={g[1]}")
+            # there may be blanks to mend
+            if g[1] == "fix" or g[1] == "strip" { easy := false }
+        } elif g[0] == "C" { append(how.words, f"-C{g[1]}") } elif g[0] == "ignore-whitespace" and g[1] { append(how.words, "--ignore-whitespace") }
+    } }
+    if easy and onto != none and is_straight(onto, upstream, left, head) {
+        alloc title := branch == none ? "HEAD" : f"Current branch {refs.short(branch)}"
+        if not how.force {
+            if name != none { go_to_branch(how, name) }
+            if not how.quiet { cmd.line(f"{title} is up to date.") }
+            if stash { stashing.again("AUTOSTASH_FOR_REBASE") }
+            return none
+        }
+        if not how.quiet { cmd.line(f"{title} is up to date, rebase forced.") }
+    }
+    if o.verify != false { if hooks.run("pre-rebase", [root ? "--root" : word, *(name == none ? [] : [name])], "", {}) != 0 { say.die("The pre-rebase hook refused to rebase.") } }
+    if (o.stat ?? (o.n == true ? false : how.verbose or config.yes("rebase.stat", false))) and onto != none { put_changes(how, commits.bases(onto, [head])) }
+
+    # --- the list ---
+    if by_patches { st.dir := APPLYING }
+    make_dir(repo.file(st.dir))
+    if by_patches { keep("rebasing", "") }
+    if stash { file_rename(repo.file("AUTOSTASH_FOR_REBASE"), file("autostash")) }
+    if by_patches { return take_patches(how, o, upstream, left, head, name) }
+    alloc todo := []
+    if merges { todo := with_merges(how, o, upstream, left, head) } else { todo := plain_list(how, o, upstream, left, head) }
+    if o.update_refs ?? config.yes("rebase.updaterefs", false) { todo := with_branches(how, todo) }
+    if squash { todo := steps.squashed(todo) }
+    todo := steps.with_commands(todo, commands)
+    if length(todo) == 0 { append(todo, steps.step("noop", none, "")) }
+    alloc count := length([s for s in todo if s.do != ""])
+    if onto == none {
+        alloc me := ident.line(ident.of("committer", none))
+        how.squash_onto := commits.write(trees.EMPTY, [], me, me, "", "", [])
+        how.onto := how.squash_onto
+    }
+    keep_state(how, o)
+    alloc title := f"Rebase {root ? "" : names.short(onto) + ".."}{names.short(head)} onto {names.short(how.onto)}"
+    alloc text := steps.text_of(todo, true) + steps.help(title, count)
+    keep("git-rebase-todo", text)
+    keep("git-rebase-todo.backup", steps.text_of(todo, false) + steps.help(title, count))
+    if how.interactive {
+        if not message.edit(file("git-rebase-todo"), env_get("GIT_SEQUENCE_EDITOR") ?? config.get("sequence.editor", none) ?? message.editor()) {
+            leave_it()
+            say.leave(1)
+        }
+        text := read_file(file("git-rebase-todo"))
+        if message.cleaned(text, "strip") == "" {
+            say.error("nothing to do")
+            leave_it()
+            say.leave(1)
+        }
+        alloc before := todo
+        todo := read_list(text, how)
+        look_for_lost(before, todo, how)
+    }
+    todo := [s for s in todo if s.do != ""]
+
+    # --- the first ones may be where they have to be ---
+    alloc done := []
+    alloc base := how.onto
+    if not how.force and onto != none {
+        loop length(todo) > 0 {
+            if todo[0].do == "pick" {
+                alloc c := commits.read(todo[0].id)
+                if length(c.parents) != 1 { break }
+                if c.parents[0] != base { break }
+                base := c.id
+            } elif todo[0].do != "noop" and todo[0].do != "drop" { break }
+            append(done, todo[0])
+            todo := todo[1:]
+        }
+    }
+    keep("git-rebase-todo", steps.text_of(todo, false))
+    if length(done) > 0 { keep("done", steps.text_of(done, false)) }
+    keep("end", f"{length(done) + length(todo)}\n")
+    keep("msgnum", f"{length(done)}\n")
+
+    leave_branch(how, base)
+    run(how, todo)
+}
+
+# Away from the branch, to the commit from which it goes on.
+proc leave_branch(how, base) {
+    alloc now := refs.id("HEAD")
+    alloc lock := index.take_lock()
+    index.forget()
+    index.load()
+    alloc p := switching.plan(now == none ? "" : commits.read(now).tree, commits.read(base).tree)
+    if not switching.is_free(p) {
+        switching.complain(p, "checkout", "switch branches")
+        say.err("Aborting\n")
+        say.error("could not detach HEAD")
+        locks.drop(lock)
+        leave_it()
+        say.leave(1)
+    }
+    switching.go(p)
+    index.save(lock, work.still_same)
+    refs.set("ORIG_HEAD", how.start, none, "")
+    refs.detach(base, f"{action()} (start): checkout {how.word ?? base}")
+    tell_moved(now, base)
+}
+
+proc tell_moved(from, to) { hooks.run("post-checkout", [from ?? ids.NONE, to, "1"], "", {}) }
+
+proc committed(word) {
+    alloc id := names.find(word, "commit")
+    if id == none { return none }
+    alloc c := names.peel(id, "commit")
+    if c == none { say.error(f"object {id} is a {store.kind(id)}, not a commit") }
+    return c
+}
+
+proc usual_upstream() {
+    alloc branch := refs.head_branch()
+    alloc up := branch == none ? none : names.upstream(branch)
+    if up != none { if up.ref != none { if refs.exists(up.ref) { return up.ref } } }
+    if branch == none { cmd.line("You are not currently on a branch.") } else { cmd.line("There is no tracking information for the current branch.") }
+    cmd.line("Say onto which one it is to go:\n\n    git rebase '<branch>'\n")
+    if branch != none { cmd.line(f"or which one it always follows:\n\n    git branch --set-upstream-to={up == none ? "<remote>/<branch>" : up.remote + "/<branch>"} {refs.short(branch)}\n") }
+    say.leave(1)
+}
+
+# Nothing that is not committed, apart from new files and from submodules, which
+# stay as they are.
+proc is_clean(what, then) {
+    index.forget()
+    index.load()
+    alloc open := is_touched()
+    alloc head := refs.id("HEAD")
+    alloc staged := length(index.merging()) == 0 and has_files(changes.in_index(head == none ? "" : commits.read(head).tree, paths.everything()))
+    if open { say.error(f"cannot {what}: You have unstaged changes.") }
+    if staged { say.error(open ? "additionally, your index contains uncommitted changes." : f"cannot {what}: Your index contains uncommitted changes.") }
+    if (open or staged) and then != "" { say.error(then) }
+    return not open and not staged
+}
+
+proc is_touched() {
+    if length(index.merging()) > 0 { return true }
+    return has_files(changes.in_work(paths.everything()))
+}
+
+proc has_files(list) {
+    for c in list { if not (c.old_mode in [0, modes.OTHER] and c.new_mode in [0, modes.OTHER]) { return true } }
+    return false
+}
+
+# Whether all commits stand in one row on the place where they are to go.
+proc is_straight(onto, upstream, left, head) {
+    alloc bases := commits.bases(onto, [head])
+    if length(bases) != 1 { return false }
+    if bases[0] != onto { return false }
+    if left != none and left != onto { return false }
+    if upstream != none and upstream != onto {
+        bases := commits.bases(upstream, [head])
+        if length(bases) != 1 { return false }
+        if bases[0] != onto { return false }
+    }
+    alloc at := head
+    loop at != onto {
+        alloc c := commits.read(at)
+        if length(c.parents) != 1 { return false }
+        at := c.parents[0]
+    }
+    return true
+}
+
+proc go_to_branch(how, name) {
+    alloc lock := index.take_lock()
+    index.forget()
+    index.load()
+    alloc now := refs.id("HEAD")
+    alloc p := switching.plan(now == none ? "" : commits.read(now).tree, commits.read(how.start).tree)
+    if not switching.is_free(p) {
+        switching.complain(p, "checkout", "switch branches")
+        say.err("Aborting\n")
+        locks.drop(lock)
+        say.die(f"could not switch to {name}")
+    }
+    switching.go(p)
+    index.save(lock, work.still_same)
+    if how.branch == none { refs.detach(how.start, f"{action()}: checkout {name}") } else { refs.point("HEAD", how.branch, f"{action()}: checkout {name}") }
+    tell_moved(now, how.start)
+}
+
+proc put_changes(how, bases) {
+    alloc from := length(bases) == 1 ? bases[0] : none
+    if how.verbose { cmd.line(from == none ? f"Changes to {how.onto}:" : f"Changes from {from} to {how.onto}:") }
+    alloc list := changes.with_names(changes.between_trees(from == none ? "" : commits.read(from).tree, commits.read(how.onto).tree, paths.everything()), changes.ALL // 2, false, 1000, true, [])
+    colours.start("diff", none)
+    patch.put_stat(list, patch.usual(), difference.columns(), 0, 0, false)
+    patch.put_summary(list, patch.usual())
+}
+
+proc use(how) {
+    joining.choose(how.how, how.settings)
+    if not (how.program in ["ort", "recursive", "resolve"]) { say.die(f"the strategy {how.program} is not there") }
+}
+
+# --- the list ------------------------------------------------------------------------------------------------
+
+# The commits that are only on the branch, the oldest first. Those that the
+# other side has as well, as another commit with the same changes, are left
+# out.
+proc chosen(how, o, upstream, left, head, merges) {
+    alloc w := walk.usual()
+    w.order := "topo"
+    if not merges { w.most_parents := 1 }
+    alloc again := o.reapply_cherry_picks ?? (o.keep_base == true)
+    alloc other := upstream ?? how.onto
+    if not again and other != none {
+        w.cherry := "mark"
+        w.only := "right"
+        w.sides := true
+        w.patch_id := proc(c) { return history.patch_id(c) }
+    }
+    alloc walker := walk.Walk(w)
+    if other != none {
+        if again { walker.add(other, true, 0) } else {
+            for b in commits.bases(other, [head]) { walker.add(b, true, 0) }
+            walker.add(other, false, walk.LEFT)
+        }
+    }
+    if left != none { walker.add(left, true, 0) }
+    walker.add(head, false, 0)
+    alloc out := []
+    alloc skipped := []
+    loop true {
+        alloc c := walker.next()
+        if c == none { break }
+        if not again and has_key(walker.twice, c.id) {
+            append(skipped, c.id)
+            how.twice[c.id] := true
+            if not merges { continue }
+        }
+        append(out, c)
+    }
+    if not how.quiet and not how.by_patches { for i in 0..length(skipped) { say.warning(f"skipped previously applied commit {names.short(skipped[length(skipped) - 1 - i])}") } }
+    if length(skipped) > 0 and not how.by_patches { config.advise("skippedCherryPicks", "use --reapply-cherry-picks to include skipped commits") }
+    return [out[length(out) - 1 - i] for i in 0..length(out)]
+}
+
+proc is_empty(c) { return length(c.parents) < 2 and c.tree == (length(c.parents) == 0 ? "" : commits.read(c.parents[0]).tree) }
+
+proc plain_list(how, o, upstream, left, head) {
+    alloc out := []
+    for c in chosen(how, o, upstream, left, head, false) {
+        alloc empty := is_empty(c)
+        if empty and o.keep_empty == false { continue }
+        append(out, steps.step("pick", c.id, steps.title(c) + (empty ? f" {message.sign()} empty" : "")))
+    }
+    return out
+}
+
+# The other branches that point to one of the commits move along.
+proc with_branches(how, list) {
+    alloc at := {}
+    for r in refs.list("refs/heads/") {
+        if r[0] == how.branch { continue }
+        if not has_key(at, r[1]) { at[r[1]] := [] }
+        append(at[r[1]], r[0])
+    }
+    alloc out := []
+    alloc said := ""
+    for s in list {
+        append(out, s)
+        if s.id == none or s.do != "pick" and s.do != "merge" { continue }
+        if has_key(at, s.id) { for name in at[s.id] {
+            append(out, steps.step("update-ref", none, name))
+            said += f"{name}\n{s.id}\n{ids.NONE}\n"
+        } append(out, steps.step("", none, "")) }
+    }
+    if said != "" { keep("update-refs", said) }
+    return out
+}
+
+proc read_list(text, how) {
+    alloc good := {yes: true}
+    alloc list := steps.read(text, proc(line, shown) {
+        say.error(f"invalid line {line}: {shown}")
+        good.yes := false
+    })
+    # joined with what?
+    alloc any := has("done") and message.cleaned(read_file(file("done")), "strip") != ""
+    for s in list {
+        if (s.do == "squash" or s.do == "fixup") and not any {
+            say.error(f"cannot '{s.do}' without a previous commit")
+            good.yes := false
+        }
+        if s.do in ["pick", "reword", "edit", "squash", "fixup", "merge", "reset"] { any := true }
+    }
+    if not good.yes {
+        say.err("Mend the list with 'git rebase --edit-todo', then go on with 'git rebase --continue'.\nOr give up with 'git rebase --abort'.\n")
+        # everything is ready, so that these can be used
+        if not has("msgnum") { stand_ready(how) }
+        say.leave(1)
+    }
+    return list
+}
+
+# The list is wrong, but the rebase has begun: HEAD goes to its new place.
+proc stand_ready(how) {
+    keep("msgnum", "0\n")
+    alloc lock := index.take_lock()
+    index.forget()
+    index.load()
+    alloc p := switching.plan(commits.read(refs.id("HEAD")).tree, commits.read(how.onto).tree)
+    if switching.is_free(p) {
+        switching.go(p)
+        index.save(lock, work.still_same)
+        refs.set("ORIG_HEAD", how.start, none, "")
+        refs.detach(how.onto, f"{action()} (start): checkout {how.word ?? how.onto}")
+    } else { locks.drop(lock) }
+}
+
+# Whether a commit has gone from the list without "drop".
+proc look_for_lost(before, now, how) {
+    alloc level := config.small(config.get("rebase.missingcommitscheck", "ignore"))
+    if level != "warn" and level != "error" { return none }
+    alloc there := {}
+    for s in now { if s.id != none { there[s.id] := true } }
+    alloc lost := [s for s in before if s.id != none and not has_key(there, s.id)]
+    if length(lost) == 0 { return none }
+    alloc text := "Warning: some commits may have been dropped accidentally.\nDropped commits (newer to older):\n"
+    for i in 0..length(lost) {
+        alloc s := lost[length(lost) - 1 - i]
+        text += f" - {names.short(s.id)} {commits.subject(commits.read(s.id))}\n"
+    }
+    say.err(text + "A line with \"drop\" leaves a commit out without this message.\n\nThe setting rebase.missingCommitsCheck says what happens then: ignore, warn or error.\n\n")
+    if level == "warn" { return none }
+    keep("dropped", "")
+    say.err("Mend the list with 'git rebase --edit-todo', then go on with 'git rebase --continue'.\nOr give up with 'git rebase --abort'.\n")
+    if not has("msgnum") { stand_ready(how) }
+    say.leave(1)
+}
+
+# The list was refused because commits were missing: are they there now?
+proc look_again(list, how) {
+    look_for_lost(steps.read(read_file(file("git-rebase-todo.backup")), proc(a, b) { }), list, how)
+    drop(["dropped"])
+}
+
+# --- what is remembered ------------------------------------------------------------------------------------------
+
+proc keep_state(how, o) {
+    keep("head-name", (how.branch ?? "detached HEAD") + "\n")
+    keep("onto", how.onto + "\n")
+    keep("orig-head", how.start + "\n")
+    keep("interactive", "")
+    if how.quiet { keep("quiet", "\n") }
+    if how.verbose { keep("verbose", "") }
+    if how.signoff { keep("signoff", "--signoff\n") }
+    if how.same_date { keep("cdate_is_adate", "") }
+    if how.no_date { keep("ignore_date", "") }
+    if how.empty == "drop" { keep("drop_redundant_commits", "") }
+    if how.empty == "keep" { keep("keep_redundant_commits", "") }
+    if how.program != "ort" { keep("strategy", how.program + "\n") }
+    if length(how.settings) > 0 { keep("strategy_opts", list_join([" --" + x for x in how.settings], "") + "\n") }
+    keep(how.again ? "reschedule-failed-exec" : "no-reschedule-failed-exec", "")
+    if how.squash_onto != none { keep("squash-onto", how.squash_onto + "\n") }
+    if how.force { keep("force-rebase", "") }
+    if how.solve != none { keep("allow_rerere_autoupdate", (how.solve ? "--rerere-autoupdate" : "--no-rerere-autoupdate") + "\n") }
+}
+
+proc read_state() {
+    alloc name := first_line("head-name")
+    alloc how := {
+        branch: name[:5] == "refs/" ? name : none, onto: first_line("onto"), start: first_line("orig-head"), quiet: st.dir == APPLYING ? first_line("quiet") == "t" : has("quiet"), verbose: has("verbose"),
+        signoff: has("signoff"), same_date: has("cdate_is_adate"), no_date: has("ignore_date"), empty: has("drop_redundant_commits") ? "drop" : has("keep_redundant_commits") ? "keep" : "ask",
+        program: has("strategy") ? first_line("strategy") : "ort", settings: [], how: merging.usual(), again: has("reschedule-failed-exec"), force: has("force-rebase"), interactive: true,
+        squash_onto: has("squash-onto") ? first_line("squash-onto") : none, word: none,
+        solve: has("allow_rerere_autoupdate") ? first_line("allow_rerere_autoupdate") == "--rerere-autoupdate" : none
+    }
+    for w in store.split(first_line("strategy_opts"), " ") { if w[:2] == "--" { append(how.settings, w[2:]) } }
+    use(how)
+    return how
+}
+
+proc remove_state(all) {
+    alloc dir := repo.file(st.dir)
+    if is_dir(dir) {
+        for name in read_dir(dir) { file_remove(dir + "/" + name) }
+        remove_dir(dir)
+    }
+    for r in refs.list("refs/rewritten/") { refs.remove([r[0]]) }
+    if all and file_exists(repo.file("REBASE_HEAD")) { file_remove(repo.file("REBASE_HEAD")) }
+}
+
+# Not begun after all.
+proc leave_it() {
+    alloc aside := has("autostash") ? first_line("autostash") : ""
+    remove_state(true)
+    if aside != "" { stashing.back(aside, true) }
+}
+
+# --- one step after the other ----------------------------------------------------------------------------------------
+
+proc clear_line(how) { if not how.verbose { say.err("\r" + (cmd.is_terminal(2) ? "\x1b[K" : list_join([" " for _ in 0..80], "") + "\r")) } }
+
+proc run(how, todo) {
+    alloc total := int(first_line("end"))
+    alloc count := total - length(todo)
+    loop length(todo) > 0 {
+        alloc s := todo[0]
+        todo := todo[1:]
+        count += 1
+        keep("git-rebase-todo", steps.text_of(todo, false))
+        keep("done", (has("done") ? read_file(file("done")) : "") + steps.text_of([s], false))
+        keep("msgnum", f"{count}\n")
+        drop(["message", "author-script", "stopped-sha", "amend", "patch"])
+        if file_exists(repo.file("REBASE_HEAD")) { file_remove(repo.file("REBASE_HEAD")) }
+        if not how.quiet { say.err(f"Rebasing ({count}/{total})" + (how.verbose ? "\n" : "\r")) }
+        if s.do == "noop" or s.do == "drop" { continue }
+        alloc next := length(todo) == 0 ? "" : todo[0].do
+        match s.do {
+            case "break" {
+                clear_line(how)
+                alloc c := commits.read(refs.id("HEAD"))
+                say.err(f"Stopped at {sequence.named(c)}\n")
+                return none
+            }
+            case "exec" {
+                if not do_command(how, s, todo) { return say.leave(1) }
+                index.forget()
+                # the command may have changed the list
+                if steps.text_of(todo, false) != steps.text_of(steps.read(read_file(file("git-rebase-todo")), proc(a, b) { }), false) {
+                    todo := read_list(read_file(file("git-rebase-todo")), how)
+                    total := count + length(todo)
+                    keep("end", f"{total}\n")
+                }
+            }
+            case "label" { refs.set("refs/rewritten/" + s.word, refs.id("HEAD"), none, f"{action()} (label) '{s.word}'") }
+            case "reset" { if not do_reset(how, s) {
+                once_more(s)
+                return say.leave(1)
+            } }
+            case "merge" { if not do_merge(how, s) { return say.leave(1) } }
+            case "update-ref" { note_ref(s.word) }
+            else { do_pick(how, s, next == "squash" or next == "fixup") }
+        }
+    }
+    finish(how)
+}
+
+proc settings_for(how, s) {
+    alloc o := sequence.usual("rebase")
+    o.note := f"{action()} ({s.do})"
+    o.how := how.how
+    o.signoff := how.signoff
+    o.empty := true
+    o.keep := how.empty == "keep"
+    o.drop := how.empty == "drop"
+    o.nameless := true
+    o.cleanup := "verbatim"
+    o.tell := false
+    o.forward := not how.force
+    o.same_date := how.same_date
+    o.no_date := how.no_date
+    o.nothing := how.squash_onto
+    o.solve := how.solve
+    return o
+}
+
+# It was not possible: the step stays on the list.
+proc once_more(s) {
+    keep("git-rebase-todo", steps.text_of([s], false) + read_file(file("git-rebase-todo")))
+    if config.yes("advice.rescheduled", true) { say.hint(f"This step was not possible:\n\n    {steps.written(s, true)}\n\nIt is on the list again. Change it with \"git rebase --edit-todo\" if it has to be\nanother one, then run \"git rebase --continue\".") }
+}
+
+proc is_joined(s) { return s.do == "squash" or s.do == "fixup" }
+
+proc do_pick(how, s, more) {
+    alloc o := settings_for(how, s)
+    alloc c := commits.read(s.id)
+    alloc before := refs.id("HEAD")
+    if is_joined(s) {
+        o.amend := true
+        o.forward := false
+        o.signoff := false
+        join(s, c)
+        o.text := proc(c, text) { return read_file(file("message-squash")) }
+        o.edit := true
+    } elif s.do == "reword" { o.edit := true }
+    alloc r := sequence.take("pick", s.id, o)
+    match r.how {
+        case "conflict" {
+            stop(how, s, is_joined(s) ? read_file(file("message-squash")) : bytes_to_string(c.message) + "\n")
+            if is_joined(s) {
+                locks.plain(repo.file("MERGE_MSG"), read_file(file("message-squash")))
+                keep("amend", refs.id("HEAD") + "\n")
+            }
+            say.err(f"Could not apply {names.short(s.id)}... {s.word}\n")
+            say.leave(1)
+        }
+        case "wrong" {
+            once_more(s)
+            say.leave(1)
+        }
+        case "empty" {
+            stop(how, s, bytes_to_string(c.message) + "\n")
+            say.err("The previous cherry-pick is now empty: nothing is left of its changes.\nTo make the commit all the same:\n\n    git commit --allow-empty\n\nTo leave it out: 'git rebase --skip'\n")
+            index.forget()
+            alloc now := status.find(status.usual())
+            say.err(bytes_to_string(cmd.caught(proc() {
+                status.put_long(now)
+                status.put_nothing(now)
+            })))
+            say.err(f"Could not apply {names.short(s.id)}... {s.word}\n")
+            say.leave(1)
+        }
+        case "dropped" { return none }
+        case "edit" {
+            if is_joined(s) { if more { commit_joined(how, s) } else { end_joining(how, s.do, f"{action()} ({s.do})") } } else {
+                note_message(c, bytes_to_string(c.message))
+                keep("amend", before + "\n")
+                file_remove(file("amend"))
+                by_command(how, c.author, ["--edit", "--allow-empty"], f"{action()} (reword)")
+            }
+        }
+        case "forward" { if s.do == "reword" { by_command(how, none, ["--amend", "--edit", "--allow-empty"], f"{action()} (reword)") } }
+        else { }
+    }
+    if s.do == "edit" {
+        stop(how, s, bytes_to_string(c.message) + "\n")
+        keep("amend", refs.id("HEAD") + "\n")
+        clear_line(how)
+        say.err(f"Stopped at {names.short(s.id)}...  {s.word}\nYou can amend the commit now, with\n\n  git commit --amend \n\nOnce you are satisfied with your changes, run\n\n  git rebase --continue\n")
+        say.leave(0)
+    }
+    rewritten(s.id, is_joined(s) and more or more)
+}
+
+# The command "commit" makes it, with its editor and its hooks.
+proc by_command(how, author, words, note) {
+    committing.st.action := note
+    committing.st.author := author
+    index.forget()
+    basics.commit([*words, *(how.quiet ? ["-q"] : [])])
+    committing.st.action := none
+    committing.st.author := none
+    index.forget()
+}
+
+# What stands for the commit at which it stopped: for --continue, for the
+# user, and for `git status`.
+proc stop(how, s, text) {
+    alloc c := commits.read(s.id)
+    locks.plain(repo.file("REBASE_HEAD"), s.id + "\n")
+    keep("stopped-sha", s.id + "\n")
+    note_message(c, text)
+    keep("patch", cmd.caught(proc() {
+        alloc list := changes.between_trees(length(c.parents) == 0 ? "" : commits.read(c.parents[0]).tree, c.tree, paths.everything())
+        colours.stop("diff")
+        for x in list { patch.put(x, patch.usual()) }
+    }))
+}
+
+proc note_message(c, text) {
+    keep("message", text)
+    alloc p := ident.read(c.author)
+    keep("author-script", f"GIT_AUTHOR_NAME={quoted(p.name)}\nGIT_AUTHOR_EMAIL={quoted(p.email)}\nGIT_AUTHOR_DATE={quoted(f"@{p.sec} {p.zone}")}\n")
+}
+
+# For the shell.
+proc quoted(text) { return "'" + store.replaced(text, "'", "'\\''") + "'" }
+
+# --- joining commits ------------------------------------------------------------------------------------------------------
+
+# How many are joined already, without the first.
+proc joined() { return has("current-fixups") ? length(message.lines_of(read_file(file("current-fixups")))) : 0 }
+
+# Adds the message of one to those of the ones before. The file has a line for
+# each of them: they are remarks, and so gone at the end.
+proc join(s, c) {
+    alloc mark := message.sign()
+    alloc n := joined()
+    alloc text := ""
+    if n == 0 {
+        alloc first := bytes_to_string(commits.read(refs.id("HEAD")).message)
+        if s.do == "fixup" and s.flag == "" { keep("message-fixup", first) }
+        text := f"{mark} {s.flag != "" ? "The 1st commit message will be skipped" : "This is the 1st commit message"}:\n\n" + (s.flag != "" ? message.remarks(first) : first)
+    } else {
+        text := read_file(file("message-squash"))
+        text := text[str_find(text, "\n") + 1:]
+        if s.flag != "" { text := all_remarks(text) }
+    }
+    alloc own := bytes_to_string(c.message)
+    if s.flag != "" { own := without_first(own, "amend! ") }
+    if s.do == "squash" or s.flag != "" {
+        drop(["message-fixup"])
+        alloc shown := own
+        if s.do == "squash" and (own[:8] == "squash! " or own[:7] == "fixup! ") { shown := message.remarks(message.lines_of(own)[0]) + own[str_find(own + "\n", "\n") + 1:] }
+        text += f"\n{mark} This is the commit message #{n + 2}:\n\n" + shown
+    } else { text += f"\n{mark} The commit message #{n + 2} will be skipped:\n\n" + message.remarks(own) }
+    if text[length(text) - 1] != "\n" { text += "\n" }
+    keep("message-squash", f"{mark} This is a combination of {n + 2} commits.\n" + text)
+    keep("current-fixups", (has("current-fixups") ? read_file(file("current-fixups")) + "\n" : "") + f"{s.do}{s.flag == "" ? "" : " " + s.flag} {c.id}")
+}
+
+proc without_first(text, word) {
+    if text[:length(word)] != word { return text }
+    text := text[str_find(text + "\n", "\n") + 1:]
+    loop text[:1] == "\n" { text := text[1:] }
+    return text
+}
+
+proc all_remarks(text) {
+    alloc mark := message.sign()
+    alloc out := ""
+    for line in message.lines_of(text) { out += (line[:length(mark)] == mark or line == "" ? line : f"{mark} {line}") + "\n" }
+    return out
+}
+
+# One in the middle: the message stays as it is until the last.
+proc commit_joined(how, s) {
+    alloc o := settings_for(how, s)
+    o.amend := true
+    sequence.commit(o, {tree: index_tree(), head: refs.id("HEAD"), author: commits.read(refs.id("HEAD")).author, text: read_file(file("message-squash"))})
+}
+
+proc index_tree() {
+    index.forget()
+    index.load()
+    return index.write_tree()
+}
+
+# The last one: now the message is made.
+proc end_joining(how, kind, note) {
+    alloc asks := false
+    for line in message.lines_of(read_file(file("current-fixups"))) { if line[:6] == "squash" or line[:8] == "fixup -c" { asks := true } }
+    alloc text := read_file(file(has("message-fixup") ? "message-fixup" : "message-squash"))
+    if asks {
+        locks.plain(repo.file("SQUASH_MSG"), text)
+        by_command(how, none, ["--amend", "--edit", "--allow-empty", "--no-verify", "-F", repo.file("SQUASH_MSG")], note)
+    } else {
+        alloc o := settings_for(how, {do: kind})
+        o.amend := true
+        o.note := note
+        if not has("message-fixup") { o.cleanup := "strip" }
+        sequence.commit(o, {tree: index_tree(), head: refs.id("HEAD"), author: commits.read(refs.id("HEAD")).author, text: text})
+    }
+    drop(["message-fixup", "message-squash", "current-fixups"])
+}
+
+# --- the other steps ---------------------------------------------------------------------------------------------------------
+
+proc do_command(how, s, todo) {
+    clear_line(how)
+    say.err(f"Executing: {s.word}\n")
+    cmd.flush()
+    alloc code := 0
+    try { code := process_wait(process_start(["/bin/sh", "-c", s.word], {dir: repo.st.work}).process, -1) } except e { code := 127 }
+    index.forget()
+    index.load()
+    if code == 0 {
+        if is_clean("rebase", "") { return true }
+        say.warning(f"execution succeeded: {s.word}\nbut it has changed files that are not committed.\nCommit or stash them, then go on with\n\n  git rebase --continue\n\n")
+        return false
+    }
+    if how.again {
+        keep("git-rebase-todo", steps.text_of([s, *todo], false))
+        alloc done := message.lines_of(read_file(file("done")))
+        keep("done", list_join([l + "\n" for l in done[:length(done) - 1]], ""))
+    }
+    alloc clean := is_quietly_clean()
+    say.warning(f"execution failed: {s.word}\n{clean ? "" : "and made changes to the index and/or the working tree.\n"}You can fix the problem, and then run\n\n  git rebase --continue\n\n")
+    return false
+}
+
+proc is_quietly_clean() {
+    index.forget()
+    index.load()
+    return not is_touched() and not has_files(changes.in_index(commits.read(refs.id("HEAD")).tree, paths.everything()))
+}
+
+proc labelled(word) { return refs.id("refs/rewritten/" + word) ?? committed(word) }
+
+proc do_reset(how, s) {
+    alloc word := steps.cut(s.word)[0]
+    alloc id := word == "[new" ? none : labelled(word)
+    if id == none and word == "[new" {
+        if how.squash_onto == none {
+            alloc me := ident.line(ident.of("committer", none))
+            how.squash_onto := commits.write(trees.EMPTY, [], me, me, "", "", [])
+            keep("squash-onto", how.squash_onto + "\n")
+        }
+        id := how.squash_onto
+    }
+    if id == none {
+        say.error(f"could not resolve '{word}'")
+        return false
+    }
+    alloc lock := index.take_lock()
+    index.forget()
+    index.load()
+    alloc p := switching.plan(commits.read(refs.id("HEAD")).tree, commits.read(id).tree)
+    if not switching.is_free(p) {
+        switching.complain(p, "merge", "merge")
+        locks.drop(lock)
+        return false
+    }
+    switching.go(p)
+    index.save(lock, work.still_same)
+    refs.set("HEAD", id, none, f"{action()} (reset): '{word}'")
+    return true
+}
+
+# "merge -C 1234 topic # Merge branch 'topic'"
+proc do_merge(how, s) {
+    alloc at := str_find(s.word, "#")
+    alloc subject := at < 0 ? "" : s.word[at + 1:]
+    loop subject[:1] == " " { subject := subject[1:] }
+    alloc labels := [w for w in store.split(at < 0 ? s.word : s.word[:at], " ") if w != ""]
+    alloc others := []
+    for w in labels {
+        alloc id := labelled(w)
+        if id == none {
+            say.error(f"could not resolve '{w}'")
+            once_more(s)
+            return false
+        }
+        append(others, id)
+    }
+    alloc head := refs.id("HEAD")
+    if length(others) == 1 and commits.is_before(others[0], head) { return true }
+    alloc old := s.id == none ? none : commits.read(s.id)
+    # the same as it was: HEAD may just go there
+    if old != none and not how.force {
+        alloc same := length(old.parents) == length(others) + 1 and old.parents[0] == head
+        for i, id in others { if same { if old.parents[i + 1] != id { same := false } } }
+        if same {
+            alloc lock := index.take_lock()
+            index.forget()
+            index.load()
+            alloc p := switching.plan(commits.read(head).tree, old.tree)
+            if switching.is_free(p) {
+                switching.go(p)
+                index.save(lock, work.still_same)
+                refs.set("HEAD", s.id, head, "rebase: fast-forward")
+                if s.flag == "-c" { by_command(how, none, ["--amend", "--edit", "--allow-empty"], f"{action()} (merge)") }
+                rewritten(s.id, false)
+                return true
+            }
+            locks.drop(lock)
+        }
+    }
+    alloc text := old != none ? bytes_to_string(old.message) : (subject != "" ? subject : length(labels) > 1 ? f"Merge branches '{list_join(labels, "' and '")}'" : f"Merge branch '{labels[0]}'") + "\n"
+    alloc lock := index.take_lock()
+    index.forget()
+    index.load()
+    alloc tree := commits.read(head).tree
+    alloc r := {tree: tree, clean: true, stages: [], notes: [], inner: []}
+    alloc now := head
+    for i, id in others {
+        alloc o := {**how.how, names: ["HEAD", "", length(others) > 1 ? labels[i] : "refs/rewritten/" + labels[i]]}
+        r := i == 0 ? merging.merge_commits(head, id, none, o) : merging.merge(commits.read(commits.bases(head, [id])[0]).tree, r.tree, commits.read(id).tree, o)
+        if not r.clean and i < length(others) - 1 { break }
+    }
+    if not merging.land(r, tree, "merge", "merge") {
+        locks.drop(lock)
+        once_more(s)
+        return false
+    }
+    index.save(lock, work.still_same)
+    locks.plain(repo.file("MERGE_MSG"), text)
+    if not r.clean {
+        merging.tell(r)
+        locks.plain(repo.file("MERGE_HEAD"), list_join([id + "\n" for id in others], ""))
+        locks.plain(repo.file("MERGE_MODE"), "no-ff")
+        committing.add_conflicts("verbatim")
+        solved.look(how.solve)
+        if old != none { stop(how, s, text) } else { keep("message", text) }
+        say.err(f"Could not apply {s.id == none ? s.word : names.short(s.id) + "... " + s.word}\n")
+        return false
+    }
+    alloc o := settings_for(how, s)
+    alloc author := old == none ? none : old.author
+    if s.flag == "-c" or s.id == none {
+        locks.plain(repo.file("MERGE_HEAD"), list_join([id + "\n" for id in others], ""))
+        locks.plain(repo.file("MERGE_MODE"), "no-ff")
+        by_command(how, author, ["--edit", "--allow-empty"], f"{action()} (merge)")
+    } else {
+        o.parents := [head, *others]
+        sequence.commit(o, {tree: r.tree, head: head, author: author, text: text})
+    }
+    if s.id != none { rewritten(s.id, false) }
+    return true
+}
+
+# --- branches that move along ----
+
+proc note_ref(name) {
+    if not has("update-refs") { return none }
+    alloc list := message.lines_of(read_file(file("update-refs")))
+    alloc i := 0
+    loop i + 2 < length(list) {
+        if list[i] == name { list[i + 2] := refs.id("HEAD") }
+        i += 3
+    }
+    keep("update-refs", list_join([l + "\n" for l in list], ""))
+}
+
+proc move_branches(how) {
+    if not has("update-refs") { return none }
+    alloc list := message.lines_of(read_file(file("update-refs")))
+    alloc good := ""
+    alloc bad := ""
+    alloc i := 0
+    loop i + 2 < length(list) {
+        if list[i + 2] != ids.NONE {
+            if refs.change(list[i], list[i + 2], list[i + 1], "rewritten during rebase") == none { good += f"\t{list[i]}\n" } else { bad += f"\t{list[i]}\n" }
+        }
+        i += 3
+    }
+    if how.quiet { return none }
+    if good != "" { say.err("Updated the following refs with --update-refs:\n" + good) }
+    if bad != "" { say.err("Failed to update the following refs with --update-refs:\n" + bad) }
+}
+
+# --- which commit became which -----------------------------------------------------------------------------------------------
+
+# `more`: whether others will be joined with it.
+proc rewritten(old, more) {
+    keep("rewritten-pending", (has("rewritten-pending") ? read_file(file("rewritten-pending")) : "") + old + "\n")
+    if not more { flush_rewritten() }
+}
+
+proc flush_rewritten() {
+    if not has("rewritten-pending") { return none }
+    alloc new := refs.id("HEAD")
+    alloc text := has("rewritten-list") ? read_file(file("rewritten-list")) : ""
+    for old in message.lines_of(read_file(file("rewritten-pending"))) { text += f"{old} {new}\n" }
+    drop(["rewritten-pending"])
+    if text != "" { keep("rewritten-list", text) }
+}
+
+# --- the end ----------------------------------------------------------------------------------------------------------------------
+
+proc finish(how) {
+    flush_rewritten()
+    alloc new := refs.id("HEAD")
+    move_back(how, new)
+    if how.verbose {
+        alloc list := changes.with_names(changes.between_trees(commits.read(how.start).tree, commits.read(new).tree, paths.everything()), changes.ALL // 2, false, 1000, true, [])
+        colours.start("diff", none)
+        patch.put_stat(list, patch.usual(), difference.columns(), 0, 0, false)
+        patch.put_summary(list, patch.usual())
+    }
+    tell_rewritten("rewritten-list")
+    alloc aside := has("autostash") ? first_line("autostash") : ""
+    if aside != "" { stashing.back(aside, true) }
+    if not how.quiet {
+        clear_line(how)
+        say.err(f"Successfully rebased and updated {how.branch ?? "detached HEAD"}.\n")
+    }
+    move_branches(how)
+    remove_state(false)
+}
+
+proc move_back(how, new) {
+    if how.branch == none { return none }
+    refs.set(how.branch, new, how.start, f"{action()} (finish): {how.branch} onto {how.onto}")
+    refs.point("HEAD", how.branch, f"{action()} (finish): returning to {how.branch}")
+}
+
+# The notes go along with their commits. In `name`: old and new ones.
+proc tell_rewritten(name) {
+    alloc text := has(name) ? read_file(file(name)) : ""
+    if text == "" { return none }
+    notes.go_along([store.split(l, " ") for l in message.lines_of(text)], "rebase", none, st.dir == APPLYING ? "rebase" : "notes copy")
+    hooks.run("post-rewrite", ["rebase"], text, {})
+}
+
+# --- by patches --------------------------------------------------------------------------------------------------------------------
+
+alloc BLANKS := ["nowarn", "warn", "error", "error-all", "fix", "strip"]
+
+# Whether the commits go over as patches. That is only for a plain list of
+# commits: nearly all that can be asked for needs merging.
+proc is_by_patches(o, commands, root) {
+    alloc backend := config.get("rebase.backend", "merge")
+    if not (backend in ["merge", "apply"]) { say.die(f"Unknown rebase backend: {backend}") }
+    for w in options.all(o, "whitespace") { if not (w in BLANKS) { say.die(f"Invalid whitespace option: '{w}'") } }
+    for n in options.all(o, "C") { if type_of(n) != 4 or not is_number(n) { say.die("switch `C' expects a numerical value") } }
+    alloc asked := o.apply == true or o.whitespace != none or o.C != none
+    alloc only := none                 # what needs merging
+    if length(commands) > 0 { only := "--exec" } elif o.empty != none { only := "--empty" } elif o.rebase_merges != none and o.rebase_merges != false { only := "--rebase-merges" } elif o.strategy != none or o.strategy_option != none { only := "--strategy" } elif root and o.onto == none { only := "--root without --onto" } elif o.keep_empty != none { only := (o.keep_empty ? "--" : "--no-") + "keep-empty" } elif o.update_refs == true { only := "--update-refs" } elif o.autosquash == true { only := "--autosquash" } elif o.reapply_cherry_picks != none and o.keep_base != true { only := (o.reapply_cherry_picks ? "--" : "--no-") + "reapply-cherry-picks" }
+    alloc merging := o.interactive == true or o.merge == true
+    if not asked { return backend == "apply" and only == none and not merging }
+    if merging or o.apply != true and only == "--exec" { say.die("apply options and merge options cannot be used together") }
+    if only != none { say.die(f"{only} requires the merge backend") }
+    if o.reschedule_failed_exec == true { say.die("--reschedule-failed-exec requires --exec or --interactive") }
+    for [key, name, option, given] in [["rebase.autosquash", "autoSquash", "autosquash", o.autosquash], ["rebase.rebasemerges", "rebaseMerges", "rebase-merges", o.rebase_merges], ["rebase.updaterefs", "updateRefs", "update-refs", o.update_refs]] {
+        if is_set(key, given) { say.die(f"apply options are incompatible with rebase.{name}. Add --no-{option} if it does not matter.") }
+    }
+    return true
+}
+
+proc is_number(text) {
+    try { return int(text) >= 0 } except e { return false }
+}
+
+# A setting that counts, because no option says otherwise.
+proc is_set(key, given) { return given == none and config.get(key, "false") != "false" and config.truth(config.get(key, "false")) != false }
+
+proc take_patches(how, o, upstream, left, head, name) {
+    alloc list := chosen(how, o, upstream, left, head, false)
+    keep("head-name", (how.branch ?? "detached HEAD") + "\n")
+    keep("onto", how.onto + "\n")
+    keep("orig-head", how.start + "\n")
+    leave_branch(how, how.onto)
+    if not how.quiet { cmd.line("First, rewinding head to replay your work on top of it...") }
+    if length(commits.bases(how.onto, [head])) == 1 and commits.bases(how.onto, [head])[0] == head {
+        if not how.quiet { cmd.line(f"Fast-forwarded {how.branch == none ? name ?? "HEAD" : refs.short(how.branch)} to {how.word}.") }
+        return finish_patches(how)
+    }
+    index.forget()
+    alloc s := taking.begin_over(list, how)
+    taking.run(s, false)
+    finish_patches(how)
+}
+
+proc finish_patches(how) {
+    tell_rewritten("rewritten")
+    move_back(how, refs.id("HEAD"))
+    leave_it()
+}
+
+proc go_on_with_patches(verb) {
+    st.dir := APPLYING
+    if verb == "abort" { return abort() }
+    if verb == "quit" { return quit() }
+    if verb == "edit-todo" { say.die("There is no list to edit: commits are taken over as patches, not with -i.") }
+    if verb == "show-current-patch" or verb == "show" { return history.show(["REBASE_HEAD"]) }
+    alloc how := read_state()
+    alloc s := taking.loaded_over()
+    if verb == "skip" {
+        go_back()
+        taking.skip(s)
+    } elif verb == "retry" { taking.run(s, true) } else {
+        look_for_open()
+        taking.go_on(s, verb == "allow-empty")
+    }
+    finish_patches(how)
+}
+
+proc am(words) { taking.am(words, go_on_with_patches) }
+
+# --- going on ------------------------------------------------------------------------------------------------------------------------
+
+proc go_on() {
+    alloc how := read_state()
+    look_for_open()
+    alloc todo := read_list(read_file(file("git-rebase-todo")), how)
+    if has("dropped") { look_again(todo, how) }
+    commit_rest(how, todo)
+    alloc stopped := has("stopped-sha") ? first_line("stopped-sha") : ""
+    if stopped != "" { rewritten(stopped, length(todo) > 0 and is_joined(todo[0])) }
+    keep("end", f"{int(first_line("msgnum")) + length(todo)}\n")
+    index.forget()
+    run(how, todo)
+}
+
+# Stops when something is not solved.
+proc look_for_open() {
+    index.load()
+    alloc open := index.merging()
+    if length(open) == 0 and not is_touched() { return none }
+    for path in open { cmd.line(f"{patch.name(path)}: needs merge") }
+    cmd.line("Not all is solved yet: edit the files, then say so\nwith git add.")
+    say.leave(1)
+}
+
+# What the user has prepared becomes the commit at which it stopped.
+proc commit_rest(how, todo) {
+    index.forget()
+    index.load()
+    alloc head := refs.id("HEAD")
+    alloc clean := index.write_tree() == commits.read(head).tree and not status.has("MERGE_HEAD")
+    alloc chain := joined()
+    alloc last := chain > 0 and (length(todo) == 0 or not is_joined(todo[0]))
+    alloc amend := has("amend")
+    if amend and first_line("amend") != head {
+        # somebody has made commits by hand
+        if not clean {
+            say.error("you have uncommitted changes in your working tree. Commit them\nfirst, then go on with 'git rebase --continue'.")
+            say.leave(1)
+        }
+        amend := false
+    }
+    if chain > 0 and not has("message") { chain := 0 }
+    if clean and chain == 0 {
+        for name in ["CHERRY_PICK_HEAD", "MERGE_MSG"] { if file_exists(repo.file(name)) { file_remove(repo.file(name)) } }
+        return none
+    }
+    if chain > 0 {
+        if clean and has("amend") and not amend {
+            # the user has made the commit that this was to be
+            if last { drop(["current-fixups", "message-squash", "message-fixup"]) }
+            return none
+        }
+        if clean { take_back_joining() }
+        if joined() == 0 { return none }
+        alloc kind := store.split(message.lines_of(read_file(file("current-fixups")))[joined() - 1], " ")[0]
+        if last { end_joining(how, kind, f"{action()} (continue)") } elif not clean { commit_joined(how, {do: kind}) }
+        return none
+    }
+    if amend {
+        by_command(how, none, ["--amend", "--edit", "--allow-empty", "--no-verify"], f"{action()} (continue)")
+        return none
+    }
+    if not has("message") {
+        say.error("there are staged changes, but it is not clear to which commit they belong.\nTo have them in the last commit:\n\n  git commit --amend\n\nTo have them in a new one:\n\n  git commit\n\nThen go on with:\n\n  git rebase --continue\n")
+        say.leave(1)
+    }
+    by_command(how, has("author-script") ? author_of_script() : none, ["--edit", "--allow-empty", "--no-verify", "-F", file("message")], f"{action()} (continue)")
+}
+
+# The last one was left out with --skip: its message goes too.
+proc take_back_joining() {
+    alloc list := message.lines_of(read_file(file("current-fixups")))
+    alloc n := length(list)
+    if first_line("stopped-sha") == "" or str_find(list[n - 1], first_line("stopped-sha")) < 0 { return none }
+    if n == 1 { return drop(["current-fixups", "message-squash", "message-fixup"]) }
+    keep("current-fixups", list_join(list[:n - 1], "\n"))
+    alloc mark := message.sign()
+    alloc text := read_file(file("message-squash"))
+    alloc at := -1
+    for form in [f"\n{mark} This is the commit message #{n + 1}:", f"\n{mark} The commit message #{n + 1} will be skipped:"] { if at < 0 { at := str_find(text, form) } }
+    if at >= 0 { text := text[:at] }
+    keep("message-squash", f"{mark} This is a combination of {n} commits.\n" + text[str_find(text, "\n") + 1:])
+}
+
+proc author_of_script() {
+    alloc v := {}
+    for line in message.lines_of(read_file(file("author-script"))) {
+        alloc eq := str_find(line, "=")
+        if eq < 0 { continue }
+        alloc x := line[eq + 1:]
+        if length(x) > 1 and x[0] == "'" { x := store.replaced(x[1:length(x) - 1], "'\\''", "'") }
+        v[line[:eq]] := x
+    }
+    alloc date := v["GIT_AUTHOR_DATE"]
+    return f"{v["GIT_AUTHOR_NAME"]} <{v["GIT_AUTHOR_EMAIL"]}> {date[:1] == "@" ? date[1:] : date}"
+}
+
+# The files are again as in HEAD.
+proc go_back() {
+    alloc lock := index.take_lock()
+    index.load()
+    switching.force(commits.read(refs.id("HEAD")).tree)
+    index.save(lock, work.still_same)
+    solved.clear()
+}
+
+proc skip() {
+    alloc how := read_state()
+    go_back()
+    committing.clear_merge(true)
+    alloc todo := read_list(read_file(file("git-rebase-todo")), how)
+    commit_rest(how, todo)
+    keep("end", f"{int(first_line("msgnum")) + length(todo)}\n")
+    index.forget()
+    run(how, todo)
+}
+
+proc abort() {
+    alloc how := read_state()
+    alloc lock := index.take_lock()
+    index.load()
+    switching.force(commits.read(how.start).tree)
+    index.save(lock, work.still_same)
+    alloc note := f"{action()} (abort): returning to {how.branch ?? how.start}"
+    if how.branch != none { refs.point("HEAD", how.branch, note) } else { refs.detach(how.start, note) }
+    solved.clear()
+    committing.clear_merge(true)
+    leave_it()
+}
+
+proc quit() {
+    alloc aside := has("autostash") ? first_line("autostash") : ""
+    remove_state(false)
+    if aside != "" { stashing.back(aside, false) }
+}
+
+proc edit_again() {
+    alloc how := read_state()
+    alloc before := steps.read(read_file(file("git-rebase-todo")), proc(a, b) { })
+    alloc path := file("git-rebase-todo")
+    locks.plain(path, steps.text_of(before, true) + steps.help("", 0))
+    if not message.edit(path, env_get("GIT_SEQUENCE_EDITOR") ?? config.get("sequence.editor", none) ?? message.editor()) {
+        locks.plain(path, steps.text_of(before, false))
+        say.leave(1)
+    }
+    alloc text := message.cleaned(read_file(path), "strip")
+    locks.plain(path, text)
+    alloc now := read_list(text, how)
+    locks.plain(path, steps.text_of(now, false))
+    if has("dropped") { look_again(now, how) } else { look_for_lost(before, now, how) }
+}
+
+# --- keeping merges ---------------------------------------------------------------------------------------------------------------------
+
+# The list for commits with their merges. Each branch that was merged gets a
+# part of its own that ends with a label; the last part is what HEAD had as its
+# first parents, with the merges in it.
+proc with_merges(how, o, upstream, left, head) {
+    alloc list := chosen(how, o, upstream, left, head, true)
+    alloc mark := message.sign()
+    alloc there := {c.id: c for c in list}
+    alloc labels := {}                 # commit: its label
+    alloc taken := {onto: true}
+    alloc other := upstream ?? (how.onto ?? none)
+    if other != none {
+        alloc bases := commits.bases(other, [head])
+        if length(bases) > 0 { labels[bases[0]] := "onto" }
+    }
+
+    # Gives a commit a name that nobody else has. What is not taken over needs
+    # none, except for a place in the list.
+    proc label(id, wanted) {
+        if has_key(labels, id) { return labels[id] }
+        alloc name := wanted
+        if name == "" { name := (has_key(there, id) ? "rev-" : "") + names.short(id) }
+        alloc full := name
+        alloc n := 2
+        loop has_key(taken, full) or ids.is_id(full) {
+            full := f"{name}-{n}"
+            n += 1
+        }
+        taken[full] := true
+        labels[id] := full
+        return full
+    }
+
+    # --- names, from the oldest on ---
+    alloc has_child := {}
+    alloc tips := []
+    alloc merges := {}                 # merge: the names of what it takes in
+    for c in list {
+        alloc wanted := length(c.parents) > 1 ? label_from(commits.subject(c)) : ""
+        for i, p in c.parents {
+            if i == 0 {
+                # a second one that begins here: this is where branches part
+                if has_key(has_child, p) and has_key(there, p) { label(p, "branch-point") }
+                has_child[p] := true
+                continue
+            }
+            if has_key(there, p) { append(tips, p) }
+            has_child[p] := true
+            if not has_key(merges, c.id) { merges[c.id] := [] }
+            append(merges[c.id], label(p, has_key(there, p) ? wanted : ""))
+        }
+    }
+    append(tips, head)
+
+    # --- the parts ---
+    alloc out := [steps.step("label", none, "onto")]
+    alloc shown := {}
+    for tip in tips {
+        if has_key(shown, tip) or not has_key(there, tip) { continue }
+        append(out, steps.step("", none, ""))
+        if has_key(labels, tip) { append(out, steps.step("", none, f"{mark} Branch {labels[tip]}")) }
+        alloc row := []
+        alloc at := tip
+        loop at != none and has_key(there, at) and not has_key(shown, at) {
+            append(row, at)
+            shown[at] := true
+            alloc p := there[at].parents
+            at := length(p) == 0 ? none : p[0]
+        }
+        if at == none { append(out, steps.step("reset", none, how.cousins or how.onto != none ? "onto" : "[new root]")) } else {
+            alloc to := has_key(labels, at) ? labels[at] : how.cousins ? "onto" : label(at, "")
+            append(out, steps.step("reset", none, to == "onto" ? to : f"{to} {mark} {commits.subject(commits.read(at))}"))
+        }
+        for i in 0..length(row) {
+            alloc c := there[row[length(row) - 1 - i]]
+            alloc empty := is_empty(c)
+            if length(c.parents) > 1 { append(out, {**steps.step("merge", c.id, f"{list_join(merges[c.id], " ")} {mark} {steps.title(c)}"), flag: "-C"}) } elif not has_key(how.twice, c.id) and not (empty and o.keep_empty == false) {
+                append(out, steps.step("pick", c.id, steps.title(c) + (empty ? f" {mark} empty" : "")))
+            }
+            if has_key(labels, c.id) { append(out, steps.step("label", none, labels[c.id])) }
+        }
+    }
+    return out
+}
+
+# "Merge branch 'topic'" was "topic"; with other titles it is the whole title.
+# A label is a name for a file as well: letters and figures, joined by lines.
+proc label_from(title) {
+    alloc text := title
+    if title[:6] == "Merge " {
+        alloc a := str_find(title, "'")
+        alloc b := a < 0 ? -1 : str_find(title, "'", a + 1)
+        if b > a { text := title[a + 1:b] } elif title[:19] == "Merge pull request " and str_find(title, " from ") > 0 { text := title[str_find(title, " from ") + 6:] }
+    }
+    alloc out := ""
+    for c in text {
+        if c > "\x7f" or c >= "0" and c <= "9" or c >= "a" and c <= "z" or c >= "A" and c <= "Z" { out += c } elif out != "" and out[length(out) - 1] != "-" { out += "-" }
+        if length(to_bytes(out)) >= 233 { break }
+    }
+    return out
+}

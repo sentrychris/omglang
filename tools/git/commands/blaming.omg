@@ -1,0 +1,414 @@
+;;;omg
+
+# tools/git/commands/blaming.omg: blame, annotate
+
+import "../../unix/lib/cmd.omg" as cmd
+import "../blame.omg" as blames
+import "../colours.omg" as colours
+import "../commits.omg" as commits
+import "../config.omg" as config
+import "../dates.omg" as dates
+import "../ids.omg" as ids
+import "../index.omg" as index
+import "../mailmap.omg" as mailmap
+import "../ident.omg" as ident
+import "../names.omg" as names
+import "../options.omg" as options
+import "../packs.omg" as packs
+import "../patch.omg" as patch
+import "../paths.omg" as paths
+import "../pretty.omg" as pretty
+import "../ranges.omg" as ranges
+import "../refs.omg" as refs
+import "../repo.omg" as repo
+import "../say.omg" as say
+import "../store.omg" as store
+import "../trees.omg" as trees
+import "../walk.omg" as walk
+import "../work.omg" as work
+
+alloc USAGE := "blame [<options>] [<rev-opts>] [<rev>] [--] <file>"
+
+# How wide a date is in each form, so that what follows stands in one column.
+alloc WIDTHS := {rfc: 31, "rfc2822": 31, "iso-strict": 25, "iso8601-strict": 25, iso: 25, iso8601: 25, raw: 16, unix: 10, short: 10, relative: 22, human: 18, "default": 30, "normal": 30}
+
+proc blame(words) { return about(words, false) }
+proc annotate(words) { return about(words, true) }
+
+proc about(words, old_form) {
+    repo.need()
+    alloc o := options.read(words, "incremental b root progress f,show-name n,show-number p,porcelain line-porcelain c t l s e,show-email w color-lines color-by-age minimal contents= C: M: L= abbrev= " +
+        "ignore-rev= ignore-revs-file= first-parent reverse since= after= until= before= date= encoding= all not indent-heuristic diff-algorithm= histogram patience ignore-space-change ignore-space-at-eol ignore-cr-at-eol", USAGE)
+    pretty.choose_coding(o.encoding)
+    alloc place := asked(o)
+    alloc how := blames.usual()
+    how.by_indent := o.indent_heuristic ?? config.yes("diff.indentheuristic", true)
+    how.way := o.minimal == true ? "minimal" : o.histogram == true ? "histogram" : o.patience == true ? "patience" : o.diff_algorithm != none ? patch.way_of(o.diff_algorithm) : ""
+    how.space := o.w == true ? "w" : o.ignore_space_change == true ? "b" : o.ignore_space_at_eol == true ? "e" : o.ignore_cr_at_eol == true ? "c" : ""
+    how.first_parent := o.first_parent == true
+    how.root := o.root == true or config.yes("blame.showroot", false)
+    alloc since := o.since ?? o.after
+    if since != none { how.since := dates.loose(since) }
+    if o.M != none and o.M != false { how.moves := least(o.M, 20) }
+    if o.C != none {
+        how.copies := least(o.C, 40)
+        how.moves := how.moves ?? 20
+        how.copy_level := options.count(o, "C")
+    }
+    for w in options.all(o, "ignore-rev") {
+        alloc id := names.find(w, "commit")
+        id := id == none ? none : names.peel(id, "commit")
+        if id == none { say.die(f"cannot find revision {w} to ignore") }
+        how.ignore[id] := true
+    }
+    alloc files := config.all("blame.ignorerevsfile")
+    for g in o.given { if g[0] == "ignore-revs-file" { files := g[1] == false or g[1] == "" ? [] : [*files, g[1]] } }
+    for f in files { if f != "" { read_ignored(f, how.ignore) } }
+
+    alloc b := blames.Blame(how)
+    alloc top := begin(o, place, how, b)
+    b.read(top)
+    alloc all := length(top.lines)
+    alloc wanted := length(options.all(o, "L")) == 0 ? [[0, all]] : ranges.read(options.all(o, "L"), top.lines, top.path)
+    alloc text := top.lines
+    b.put(top, [{at: r[0], count: r[1] - r[0], from: r[0], odd: ""} for r in wanted if r[1] > r[0]])
+    alloc form := settings(o, old_form, b)
+    if o.incremental == true { how.found := proc(v, pieces) {
+        for p in blames.joined(pieces) { put_head(p, v, form, false) }
+        cmd.flush()
+    } }
+    alloc list := b.run()
+    if o.incremental == true { return none }
+    if o.porcelain == true or o.line_porcelain == true {
+        alloc paths_of := {}
+        for p in list {
+            if not has_key(paths_of, p.who.commit) { paths_of[p.who.commit] := {} }
+            paths_of[p.who.commit][p.who.path] := true
+        }
+        form.many := {id: true for id, all in paths_of if length(all) > 1}
+        for p in list { put_porcelain(p, text, form, o.line_porcelain == true) }
+        return none
+    }
+    put_plain(list, text, top, form)
+}
+
+proc least(said, usual) {
+    if said == true { return usual }
+    return options.number(said, "score")
+}
+
+proc read_ignored(file, into) {
+    alloc text := none
+    try { text := bytes_to_string(packs.whole(repo.whole(file))) } except e { say.die(f"could not open object name list: {file}") }
+    for l in store.split(text, "\n") {
+        alloc at := str_find(l, "#")
+        l := repo.trimmed(at < 0 ? l : l[:at])
+        if l == "" { continue }
+        if not ids.is_id(l) { say.die(f"invalid object name: {l}") }
+        alloc c := commits.behind(l)
+        if c != none { into[c] := true }
+    }
+}
+
+# --- what is asked about ----------------------------------------------------------------------------
+
+# The words: names of commits, and one file.
+proc asked(o) {
+    alloc rest := o.rest
+    alloc words := []
+    alloc file := none
+    if o.dash >= 0 {
+        if length(rest) - o.dash == 1 {
+            words := rest[:o.dash]
+            file := rest[o.dash]
+        } elif length(rest) - o.dash == 2 and o.dash == 0 {
+            # "git blame -- file rev", as it once was
+            file := rest[0]
+            words := [rest[1]]
+        } else { say.usage(options.shown(USAGE)) }
+    } else {
+        if length(rest) == 0 { say.usage(options.shown(USAGE)) }
+        file := rest[length(rest) - 1]
+        words := rest[:length(rest) - 1]
+        if length(rest) == 2 and not exists(file) and exists(rest[0]) {
+            file := rest[0]
+            words := [rest[1]]
+        }
+    }
+    return {words: words, path: paths.tidy(repo.st.prefix + file), given: file, written: o.dash >= 0}
+}
+
+proc exists(file) {
+    if repo.st.work == none { return false }
+    try { return file_info(repo.whole(file)) != none } except e { return false }
+}
+
+# The version it begins with, and where it ends.
+proc begin(o, place, how, b) {
+    alloc w := {**walk.usual(), first_parent: how.first_parent, until: o.until == none and o.before == none ? none : dates.loose(o.until ?? o.before)}
+    alloc walker := walk.Walk(w)
+    for word in place.words {
+        if o.reverse == true and str_find(word, "..") < 0 { word := word + "..HEAD" }
+        if not walk.add_word(walker, word) {
+            say.die(f"bad revision '{word}'")
+        }
+    }
+    if o.all == true { for r in refs.list("refs/") {
+        alloc c := commits.behind(r[1])
+        if c != none { walker.add(c, false, 0) }
+    } }
+    alloc starts := []
+    for id in walker.starts { if (walker.flags[id] & walk.NOT) == 0 and not (id in starts) { append(starts, id) } }
+    if length(starts) == 0 and repo.st.work == none and o.contents == none {
+        alloc head := refs.id("HEAD")
+        if head != none { append(starts, head) }
+    }
+    alloc limited := walker.any_not
+    if limited { walker.start() }
+    if limited { for id, bits in walker.flags { if (bits & walk.NOT) != 0 { b.ends[id] := true } } }
+    if o.reverse == true { return begin_old(place, walker, starts, how, b) }
+    if length(starts) > 1 { say.die(f"More than one commit to dig from {length(place.words) > 1 ? place.words[1] : starts[1]} and {length(place.words) > 0 ? place.words[0] : starts[0]}?") }
+    alloc top := none
+    if length(starts) == 1 and o.contents == none {
+        top := in_commit(starts[0], length(place.words) == 0 ? "HEAD" : place.words[0], place, b)
+    } else {
+        top := in_work(o, place, starts, b)
+    }
+    return top
+}
+
+proc in_commit(id, name, place, b) {
+    alloc e := trees.find(commits.read(id).tree, place.path)
+    if e == none { say.die(f"no such path {place.path} in {name}") }
+    if not blames.is_file(e[0]) { say.die(f"unsupported file type {place.path}") }
+    return b.version(id, place.path, e[1])
+}
+
+# The file as it is now: a commit that is not made yet.
+proc in_work(o, place, starts, b) {
+    if repo.st.work == none and o.contents == none { say.die("this operation must be run in a work tree") }
+    alloc parents := starts
+    if length(starts) == 0 {
+        alloc head := refs.id("HEAD")
+        if head == none { say.die("no such ref: HEAD") }
+        parents := [head]
+        for id in repo_lines("MERGE_HEAD") { append(parents, id) }
+    }
+    if o.contents == none {
+        alloc known := false
+        for id in parents { if trees.find(commits.read(id).tree, place.path) != none { known := true } }
+        if not known {
+            index.load()
+            if index.find(place.path) == none and not index.is_merging(place.path) {
+                if not exists(place.given) { say.die(f"Cannot lstat '{place.path}': No such file or directory") }
+                say.die(f"no such path '{place.path}' in HEAD")
+            }
+        }
+    }
+    alloc now := dates.now()
+    alloc zone := dates.zone_here(now)
+    alloc whom := o.contents == none ? "Not Committed Yet <not.committed.yet>" : "External file (--contents) <external.file>"
+    alloc title := f"Version of {place.path} from {o.contents == none ? place.path : o.contents == "-" ? "standard input" : o.contents}"
+    commits.st.known[ids.NONE] := {id: ids.NONE, tree: none, parents: parents, author: f"{whom} {now} {zone}", committer: f"{whom} {now} {zone}", date: now, encoding: "", more: [], message: string_bytes(title)}
+    alloc content := none
+    if o.contents == none {
+        alloc about := none
+        try { about := file_info_of(place.path) } except e { }
+        if about == none { say.die(f"Cannot lstat '{place.path}': No such file or directory") }
+        if about.kind == "dir" { say.die(f"unsupported file type {place.path}") }
+        work.settings()
+        content := work.content(place.path, about)
+    } elif o.contents == "-" { content := cmd.all_of("-") } else {
+        try { content := packs.whole(repo.whole(o.contents)) } except e { say.die(f"Cannot stat '{o.contents}': {cmd.why(e)}") }
+        content := work.clean(place.path, content)
+    }
+    alloc top := b.version(ids.NONE, place.path, none)
+    b.give(top, content)
+    return top
+}
+
+proc file_info_of(path) { return work.info(path) }
+
+proc repo_lines(name) {
+    alloc path := repo.file(name)
+    return file_exists(path) ? [l for l in store.split(repo.trimmed(read_file(path)), "\n") if ids.is_id(l)] : []
+}
+
+# --reverse: from an old version to the newer ones, up to when a line was still there.
+proc begin_old(place, walker, starts, how, b) {
+    if length(starts) != 1 { say.die("--reverse needs one commit where it ends, as in <old>..<new>") }
+    alloc old := none
+    for id in walker.starts { if (walker.flags[id] & walk.NOT) != 0 { old := old ?? id } }
+    if old == none { say.die("No commit to dig up from?") }
+    alloc after := {}
+    for c in walker.list { for p in walker.parents_of(c) { after[p] := [*(has_key(after, p) ? after[p] : []), c.id] } }
+    b.queue.turned := true
+    how.other := proc(id) { return has_key(after, id) ? after[id] : [] }
+    return in_commit(old, old, place, b)
+}
+
+# --- how it is shown --------------------------------------------------------------------------------
+
+proc settings(o, old_form, b) {
+    alloc form := {o: o, ends: b.ends, told: {}, many: {}, old: old_form or o.c == true, date: "iso", mail: o.show_email ?? config.yes("blame.showemail", false), blank: o.b == true or config.yes("blame.blankboundary", false),
+        mark_kept: config.yes("blame.markunblamablelines", false), mark_passed: config.yes("blame.markignoredlines", false), people: {}}
+    alloc said := o.date ?? config.get("blame.date", none)
+    if said != none {
+        if not dates.is_form(said) { say.die(f"unknown date format {said}") }
+        form.date := said
+    }
+    mailmap.all()
+    return form
+}
+
+# Name, address and time of who wrote it.
+proc person(id, form, role) {
+    alloc key := id + role
+    if not has_key(form.people, key) {
+        alloc c := commits.read(id)
+        alloc p := ident.read(role == "author" ? c.author : c.committer)
+        alloc now := mailmap.now(p.name, p.email)
+        p.name := bytes_to_string(pretty.coded(string_bytes(now[0])))
+        p.email := now[1]
+        form.people[key] := p
+    }
+    return form.people[key]
+}
+
+proc when(p, form) {
+    if form.o.t == true { return f"{p.sec} {p.zone}" }
+    alloc t := dates.text(p.sec, p.zone, form.date)
+    alloc wide := has_key(WIDTHS, form.date) ? WIDTHS[form.date] : form.date[:7] == "format:" or form.date[:13] == "format-local:" ? patch.columns(dates.text(0, "+0000", form.date)) : 0
+    return t + patch.many(" ", wide - patch.columns(t))
+}
+
+proc put_plain(list, text, top, form) {
+    alloc o := form.o
+    alloc sizes := {id: 0, path: 0, name: 0, line: 0, from: 0}
+    alloc other_name := o.show_name == true
+    alloc least := names.least()
+    for p in list {
+        alloc n := length(names.cut(p.who.commit, least))
+        if n > sizes.id { sizes.id := n }
+        if p.who.path != top.path { other_name := true }
+        alloc path := patch.columns(p.who.path)
+        if path > sizes.path { sizes.path := path }
+        alloc who := person(p.who.commit, form, "author")
+        alloc name := patch.columns(form.mail ? f"<{who.email}>" : who.name)
+        if name > sizes.name { sizes.name := name }
+        if p.from + p.count > sizes.from { sizes.from := p.from + p.count }
+        if p.at + p.count > sizes.line { sizes.line := p.at + p.count }
+    }
+    alloc wide := sizes.id + 1
+    if o.abbrev == false { wide := 40 } elif o.abbrev != none {
+        alloc n := options.number(o.abbrev, "abbrev")
+        wide := n <= 0 or n >= 40 ? 40 : n < 4 ? 5 : n + 1
+    }
+    if o.l == true { wide := 40 }
+    alloc digits_line := length(f"{sizes.line}")
+    alloc digits_from := length(f"{sizes.from}")
+    colours.start("blame", none)
+    alloc colour := colouring(o)
+    for p in list {
+        alloc id := p.who.commit
+        alloc who := person(id, form, "author")
+        alloc name := form.mail ? f"<{who.email}>" : who.name
+        alloc time := when(who, form)
+        alloc sign := ""
+        alloc room := wide
+        alloc shown := id
+        if has_key(form.ends, id) {
+            if form.blank { shown := patch.many(" ", 40) } elif not form.old {
+                room -= 1
+                sign := "^"
+            }
+        }
+        if form.mark_kept and p.odd == "*" {
+            room -= 1
+            sign += "*"
+        }
+        if form.mark_passed and p.odd == "?" {
+            room -= 1
+            sign += "?"
+        }
+        for i in 0..p.count {
+            alloc c := colour(who, i)
+            alloc out := c + sign + shown[:room]
+            if form.old {
+                out += f"\t({patch.padded(name, 10)}\t{patch.padded(time, 10)}\t{p.at + i + 1})"
+            } else {
+                if other_name { out += " " + p.who.path + patch.many(" ", sizes.path - patch.columns(p.who.path)) }
+                if o.show_number == true { out += " " + patch.padded(f"{p.from + i + 1}", digits_from) }
+                if o.s != true { out += f" ({name}{patch.many(" ", sizes.name - patch.columns(name))} {patch.padded(time, 10)}" }
+                out += " " + patch.padded(f"{p.at + i + 1}", digits_line) + ") "
+            }
+            cmd.text(out + (c == "" ? "" : colours.END))
+            put_line(text[p.at + i])
+        }
+    }
+}
+
+proc put_line(line) {
+    cmd.put(line)
+    if length(line) == 0 or line[length(line) - 1] != 10 { cmd.text("\n") }
+}
+
+# The colour of the head of a line: a proc of who wrote it and which line of the piece it is.
+proc colouring(o) {
+    alloc said := config.get("blame.coloring", "none")
+    if o.color_lines != true and o.color_by_age != true and not colours.wanted("ui", none) { return proc(who, i) { return "" } }
+    if o.color_lines == true or (said == "repeatedLines" and o.color_by_age != true) {
+        alloc c := colours.code(config.get("color.blame.repeatedlines", "cyan")) ?? ""
+        return proc(who, i) { return i > 0 ? c : "" }
+    }
+    if o.color_by_age == true or said == "highlightRecent" {
+        # colours and the times between them, the oldest first
+        alloc parts := [repo.trimmed(x) for x in store.split(config.get("color.blame.highlightrecent", "blue,12 month ago,white,1 month ago,red"), ",")]
+        alloc steps := []
+        for i, x in parts { if i % 2 == 0 { append(steps, [colours.code(x) ?? "", i + 1 < length(parts) ? dates.loose(parts[i + 1]) : none]) } }
+        return proc(who, i) {
+            for s in steps { if s[1] == none { return s[0] } elif who.sec < s[1] { return s[0] } }
+            return ""
+        }
+    }
+    return proc(who, i) { return "" }
+}
+
+# --- for programs -----------------------------------------------------------------------------------
+
+proc put_about(v, form, again) {
+    alloc id := v.commit
+    alloc first := again or not has_key(form.told, id)
+    form.told[id] := true
+    if first {
+        for role in ["author", "committer"] {
+            alloc p := person(id, form, role)
+            cmd.text(f"{role} {p.name}\n{role}-mail <{p.email}>\n{role}-time {p.sec}\n{role}-tz {p.zone}\n")
+        }
+        cmd.text("summary ")
+        alloc title := commits.subject(commits.read(id))
+        cmd.put(pretty.coded(string_bytes((title == "" ? f"({id})" : title) + "\n")))
+        if has_key(form.ends, id) { cmd.text("boundary\n") }
+    }
+    return first
+}
+
+proc put_name(v) {
+    if v.before != none { cmd.text(f"previous {v.before.commit} {patch.quoted(v.before.path, false)}\n") }
+    cmd.text(f"filename {patch.quoted(v.path, false)}\n")
+}
+
+proc put_head(p, v, form, again) {
+    cmd.text(f"{v.commit} {p.from + 1} {p.at + 1} {p.count}\n")
+    put_about(v, form, again)
+    put_name(v)
+}
+
+proc put_porcelain(p, text, form, again) {
+    for i in 0..p.count {
+        cmd.text(f"{p.who.commit} {p.from + i + 1} {p.at + i + 1}" + (i == 0 ? f" {p.count}" : "") + "\n")
+        if i == 0 or again { if put_about(p.who, form, again) or has_key(form.many, p.who.commit) { put_name(p.who) } }
+        cmd.text("\t")
+        put_line(text[p.at + i])
+    }
+}

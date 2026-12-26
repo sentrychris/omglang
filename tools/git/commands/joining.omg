@@ -1,0 +1,536 @@
+;;;omg
+
+# tools/git/commands/joining.omg: merge, and what it consists of: merge-base,
+# merge-tree, merge-file
+
+import "../../unix/lib/cmd.omg" as cmd
+import "../changes.omg" as changes
+import "../colours.omg" as colours
+import "../commits.omg" as commits
+import "../committing.omg" as committing
+import "../config.omg" as config
+import "../difference.omg" as difference
+import "../hooks.omg" as hooks
+import "../ident.omg" as ident
+import "../index.omg" as index
+import "../locks.omg" as locks
+import "../merging.omg" as merging
+import "../message.omg" as message
+import "../modes.omg" as modes
+import "../names.omg" as names
+import "../options.omg" as options
+import "../patch.omg" as patch
+import "../paths.omg" as paths
+import "../refs.omg" as refs
+import "../repo.omg" as repo
+import "../say.omg" as say
+import "../solved.omg" as solved
+import "../stashing.omg" as stashing
+import "../status.omg" as status
+import "../store.omg" as store
+import "../switching.omg" as switching
+import "../talk.omg" as talk
+import "../titles.omg" as titles
+import "../trailers.omg" as trailers
+import "../work.omg" as work
+import "basics.omg" as basics
+import "history.omg" as history
+import "moving.omg" as moving
+
+# --- merge ----------------------------------------------------------------------------------------
+
+alloc MERGE := "merge [<options>] [<commit>...]
+merge --abort
+merge --continue"
+alloc MERGE_SPEC := "n stat summary compact-summary log: squash commit e,edit cleanup= ff ff-only rerere-autoupdate verify-signatures s,strategy= X,strategy-option= m,message= F,file= into-name= v,verbose q,quiet abort quit continue allow-unrelated-histories progress S,gpg-sign: autostash overwrite-ignore signoff verify"
+alloc WAYS := ["octopus", "ours", "recursive", "resolve", "subtree"]
+
+proc merge(words) {
+    repo.need_work()
+    alloc branch := refs.head_branch()
+    alloc more := branch == none ? none : config.get(f"branch.{refs.short(branch)}.mergeoptions", none)
+    alloc given := more == none ? words : [*[w for w in store.split(more, " ") if w != ""], *words]
+    alloc o := options.read(given, MERGE_SPEC, MERGE)
+    if o.overwrite_ignore == false { switching.st.keeps_ignored := true }
+    for name in ["abort", "quit", "continue"] { if o[name] == true and length(words) != 1 {
+        say.err(f"fatal: --{name} expects no arguments\n\n")
+        say.usage(options.shown(MERGE))
+    } }
+    if o.abort == true { return stop() }
+    if o.quit == true { return committing.clear_state(true) }
+    if o["continue"] == true {
+        if not status.has("MERGE_HEAD") { say.die("There is no merge in progress (MERGE_HEAD missing).") }
+        return basics.commit([])
+    }
+    index.load()
+    if length(index.merging()) > 0 { unfinished("Merging") }
+    if status.has("MERGE_HEAD") { say.die("You have not concluded your merge (MERGE_HEAD exists)." + (config.yes("advice.resolveconflict", true) ? "\nPlease, commit your changes before you merge." : "")) }
+    if status.has("CHERRY_PICK_HEAD") { say.die("You have not concluded your cherry-pick (CHERRY_PICK_HEAD exists)." + (config.yes("advice.resolveconflict", true) ? "\nPlease, commit your changes before you merge." : "")) }
+    if o.squash == true and o.ff == false { say.die("options '--squash' and '--no-ff.' cannot be used together") }
+    if o.squash == true and o.commit == true { say.die("options '--squash' and '--commit.' cannot be used together") }
+    alloc list := o.rest
+    if length(list) == 0 {
+        if not config.yes("merge.defaulttoupstream", true) { say.die("No commit specified and merge.defaultToUpstream not set.") }
+        list := [upstream(branch)]
+    } elif length(list) == 1 and list[0] == "-" { list := ["@{-1}"] }
+    alloc things := []
+    for w in list {
+        if w == "FETCH_HEAD" {
+            for t in fetched() { append(things, t) }
+            continue
+        }
+        alloc t := titles.thing(w)
+        if t == none {
+            say.err(f"merge: {w} - not something we can merge\n")
+            maybe(w)
+            say.leave(1)
+        }
+        append(things, t)
+    }
+    join(things, o)
+}
+
+proc unfinished(what) {
+    say.error(f"{what} is not possible because you have unmerged files.")
+    if config.yes("advice.resolveconflict", true) { say.hint("Solve the conflicts in the files, then use 'git add <file>' or\n'git rm <file>' for each of them, and commit.") }
+    say.die("Exiting because of an unresolved conflict.")
+}
+
+# Branches of other repositories that have the name.
+proc maybe(word) {
+    alloc found := []
+    for r in refs.list("refs/remotes/") {
+        alloc short := refs.short(r[0])
+        alloc slash := str_find(short, "/")
+        if slash >= 0 and short[slash + 1:] == word { append(found, short) }
+    }
+    if length(found) > 0 { say.err(f"\nDid you mean {length(found) == 1 ? "this" : "one of these"}?\n\t{list_join(found, "\n\t")}\n") }
+}
+
+proc upstream(branch) {
+    if branch == none { say.die("No current branch.") }
+    alloc up := names.upstream(branch)
+    if config.get(f"branch.{refs.short(branch)}.remote", none) == none { say.die("No remote for the current branch.") }
+    if up == none { say.die("No default upstream defined for the current branch.") }
+    if up.ref == none { say.die(f"No remote-tracking branch for {up.branch} from {up.remote}") }
+    return up.ref
+}
+
+# What the last fetch has brought for merging.
+proc fetched() {
+    if not status.has("FETCH_HEAD") { say.die("could not open '.git/FETCH_HEAD' for reading: No such file or directory") }
+    alloc out := []
+    for line in store.split(read_file(repo.file("FETCH_HEAD")), "\n") {
+        alloc parts := store.split(line, "\t")
+        if length(parts) >= 3 and parts[1] == "" { append(out, titles.fetched(parts[0], parts[2])) }
+    }
+    return out
+}
+
+proc stop() {
+    if not status.has("MERGE_HEAD") { say.die("There is no merge to abort (MERGE_HEAD missing).") }
+    alloc aside := status.first_line("MERGE_AUTOSTASH")
+    if aside != "" { file_remove(repo.file("MERGE_AUTOSTASH")) }
+    moving.reset(["--merge"])
+    if aside != "" { stashing.back(aside, true) }
+}
+
+# How many commits a message lists, 0 for none.
+proc log_size(o) {
+    if o.log == false { return 0 }
+    if o.log != none { return o.log == true or o.log == "" ? 20 : options.number(o.log, "log") }
+    alloc said := config.get("merge.log", config.get("merge.summary", none))
+    if said == none { return 0 }
+    alloc yes := config.truth(said)
+    if names.is_number(said) { return int(said) }
+    return yes == true ? 20 : 0
+}
+
+# Brings the commits of `things` into the current branch.
+proc join(things, o) {
+    alloc head := refs.id("HEAD")
+    alloc branch := refs.head_branch()
+    alloc quiet := o.quiet == true
+    alloc squash := o.squash == true
+    alloc said := config.get("merge.ff", none)
+    alloc ff := o.ff_only == true ? "only" : o.ff == false ? "no" : o.ff == true ? "yes" : said == none ? "yes" : said == "only" ? "only" : config.truth(said) == false ? "no" : "yes"
+    for g in o.given { if g[0] == "ff-only" and g[1] == true { ff := "only" } elif g[0] == "ff" { ff := g[1] == true ? "yes" : "no" } }
+    if squash { if ff == "no" { ff := "yes" } }
+    # who asks for "ours" wants a merge that brings nothing
+    if is_in(options.all(o, "strategy"), "ours") { ff := "no" }
+    alloc commit := squash ? false : o.commit != false
+    alloc action := env_get("GIT_REFLOG_ACTION")
+
+    if head == none {
+        if squash { say.die("Squash commit into empty head not supported yet") }
+        if ff == "no" { say.die("Non-fast-forward commit does not make sense into an empty head") }
+        if length(things) != 1 { say.die("Can merge only exactly one commit into empty head") }
+        alloc lock := index.take_lock()
+        index.load()
+        alloc p := switching.plan("", commits.read(things[0].id).tree)
+        if not switching.is_free(p) {
+            switching.complain(p, "merge", "merge")
+            say.err("Aborting\n")
+            say.leave(128)
+        }
+        switching.go(p)
+        index.save(lock, work.still_same)
+        return refs.set("HEAD", things[0].id, none, "initial pull")
+    }
+
+    # only those that bring something
+    alloc apart := commits.apart([head, *[t.id for t in things]])
+    alloc seen := {}
+    alloc coming := []
+    for t in things { if t.id != head and is_in(apart, t.id) and not has_key(seen, t.id) {
+        seen[t.id] := true
+        append(coming, t)
+    } }
+    alloc behind := not is_in(apart, head)       # all of HEAD is in one of them
+    if o.verify_signatures == true { say.die(f"Commit {names.short(things[0].id)} does not have a GPG signature.") }
+    if ff != "only" and length(coming) == 1 and coming[0].tag != none and coming[0].kind != "tag" { ff := "no" }
+    alloc texts := options.all(o, "message")
+    alloc size := log_size(o)
+    alloc into := o.into_name ?? (branch == none ? "HEAD" : refs.short(branch))
+    alloc edit := o.edit == true or o.edit == none and length(texts) == 0 and o.file == none and wants_editor()
+    alloc text := ""
+    if o.file != none { texts := [bytes_to_string(o.file == "-" ? cmd.all_of("-") : cmd.needed(repo.whole(o.file)))] }
+    if length(coming) > 0 {
+        if length(texts) == 0 or size > 0 { text := titles.message(coming, {title: length(texts) == 0, log: size, into: into, credit: edit, head: head}) }
+        if length(texts) > 0 {
+            alloc own := o.file != none ? texts[0] : list_join(texts, "\n\n")
+            text := own + (own != "" and own[length(own) - 1] != "\n" and text != "" ? "\n" : "") + text
+        }
+    }
+    alloc noted := f"{action ?? "merge " + list_join([t.word for t in coming], " ")}: "
+    refs.set("ORIG_HEAD", head, none, "")
+    alloc bases := length(coming) == 1 ? commits.bases(head, [coming[0].id]) : [head]
+    if length(coming) == 1 and length(bases) == 0 and o.allow_unrelated_histories != true { say.die("refusing to merge unrelated histories") }
+    if length(coming) == 0 or length(coming) == 1 and length(bases) == 1 and bases[0] == coming[0].id {
+        if not quiet { cmd.line("Already up to date." + (squash ? " (nothing to squash)" : "")) }
+        return committing.clear_state(true)
+    }
+    alloc autostash := o.autostash ?? config.yes("merge.autostash", false)
+    alloc how := {o: o, head: head, tree: commits.read(head).tree, coming: coming, quiet: quiet, squash: squash, noted: noted, ff: ff}
+
+    # nothing of our own: HEAD only moves
+    if ff != "no" and length(coming) == 1 and length(bases) == 1 and bases[0] == head {
+        if not quiet { cmd.line(f"Updating {names.short(head)}..{names.short(coming[0].id)}") }
+        if autostash { stashing.aside("MERGE_AUTOSTASH") }
+        alloc lock := index.take_lock()
+        index.forget()
+        index.load()
+        alloc p := switching.plan(how.tree, commits.read(coming[0].id).tree)
+        if not switching.is_free(p) {
+            switching.complain(p, "merge", "merge")
+            say.err("Aborting\n")
+            locks.drop(lock)
+            stashing.again("MERGE_AUTOSTASH")
+            return say.leave(1)
+        }
+        switching.go(p)
+        index.save(lock, work.still_same)
+        return finish(how, coming[0].id, "Fast-forward")
+    }
+    if length(coming) > 1 and ff != "no" and length(bases) == 1 {
+        alloc all := true
+        for t in coming { if not commits.is_before(t.id, head) { all := false } }
+        if all {
+            if not quiet { cmd.line("Already up to date.") }
+            return committing.clear_state(true)
+        }
+    }
+    if ff == "only" {
+        config.advise("diverging", "Both sides have commits that the other has not. Join them with\n\n\tgit merge --no-ff\n\nor put yours on top of the others with\n\n\tgit rebase\n")
+        say.die("Not possible to fast-forward, aborting.")
+    }
+
+    # a new commit
+    alloc ways := []
+    for w in options.all(o, "strategy") {
+        if w == "ort" { w := "recursive" }
+        if not is_in(WAYS, w) {
+            say.err(f"Could not find merge strategy '{w}'.\nAvailable strategies are: {list_join(WAYS, " ")}.\n")
+            say.leave(1)
+        }
+        append(ways, w)
+    }
+    alloc way := length(ways) > 0 ? ways[0] : length(coming) > 1 ? "octopus" : config.get("pull.twohead", "recursive")
+    if way == "ort" { way := "recursive" }
+    if way == "subtree" { say.die("the strategy subtree is not there") }
+    alloc settings := merging.usual()
+    choose(settings, options.all(o, "strategy-option"))
+    if way == "resolve" { settings.renames := false }
+    if length(coming) > 1 and way != "octopus" and way != "ours" { say.die("Not handling anything other than two heads merge.") }
+    alloc title := way == "recursive" ? "ort" : way
+    if autostash { stashing.aside("MERGE_AUTOSTASH") }
+    alloc lock := index.take_lock()
+    index.forget()
+    index.load()
+    alloc touched := changes.in_index(how.tree, paths.everything())
+    alloc r := none
+    alloc parents := behind and ff != "no" ? [t.id for t in coming] : [head, *[t.id for t in coming]]
+    if length(touched) > 0 {
+        say.error("Your local changes to the following files would be overwritten by merge:\n  " + list_join([c.path for c in touched], "\n  "))
+    } elif way == "ours" { r := {tree: how.tree, clean: true, stages: [], notes: [], inner: []} } elif way == "octopus" {
+        r := many(how, settings)
+    } else {
+        settings.names := ["HEAD", "", coming[0].word]
+        r := merging.merge_commits(head, coming[0].id, bases, settings)
+    }
+    if r != none and not merging.land(r, how.tree, "merge", "merge") {
+        say.err("Aborting\n")
+        r := none
+    }
+    if r == none {
+        locks.drop(lock)
+        say.err(f"Merge with strategy {title} failed.\n")
+        stashing.again("MERGE_AUTOSTASH")
+        return say.leave(2)
+    }
+    index.save(lock, work.still_same)
+    if way != "octopus" { merging.tell(r) }
+    if r.clean and commit {
+        alloc id := close(how, r.tree, parents, text, edit)
+        return finish(how, id, f"Merge made by the '{title}' strategy.")
+    }
+
+    if squash { finish(how, none, none) } else { keep_state(how, text) }
+    if r.clean {
+        say.err("Automatic merge went well; stopped before committing as requested\n")
+        return none
+    }
+    committing.add_conflicts(o.cleanup)
+    solved.look(o.rerere_autoupdate)
+    cmd.line("Automatic merge failed; fix conflicts and then commit the result.")
+    if status.has("MERGE_AUTOSTASH") { cmd.line("When finished, apply stashed changes with `git stash pop`") }
+    cmd.st.code := 1
+}
+
+proc is_in(list, x) {
+    for y in list { if x == y { return true } }
+    return false
+}
+
+proc wants_editor() {
+    alloc said := env_get("GIT_MERGE_AUTOEDIT")
+    if said != none {
+        alloc yes := config.truth(said)
+        if yes == none { say.die(f"Bad value '{said}' in environment 'GIT_MERGE_AUTOEDIT'") }
+        return yes
+    }
+    return cmd.is_terminal(0) and cmd.is_terminal(1)
+}
+
+# Several at once: one after the other, and only the last may be in conflict.
+proc many(how, settings) {
+    alloc now := how.tree
+    alloc last := [how.head]
+    alloc all := [how.head]
+    alloc r := {tree: now, clean: true, stages: [], notes: [], inner: []}
+    for t in how.coming {
+        if not r.clean {
+            cmd.line("Automated merge did not work.\nShould not be doing an octopus.")
+            return none
+        }
+        alloc bases := commits.bases(t.id, all)
+        if length(bases) == 0 { say.die(f"Unable to find common commit with {t.word}") }
+        if is_in(bases, t.id) {
+            cmd.line(f"Already up to date with {t.word}")
+            continue
+        }
+        if length(all) == 1 and length(bases) == 1 and bases[0] == all[0] {
+            cmd.line(f"Fast-forwarding to: {t.word}")
+            all := [t.id]
+            r := {tree: commits.read(t.id).tree, clean: true, stages: [], notes: [], inner: []}
+            continue
+        }
+        append(all, t.id)
+        cmd.line(f"Trying simple merge with {t.word}")
+        alloc o := {**settings, names: ["HEAD", "", t.word], renames: false}
+        r := merging.merge(commits.read(bases[0]).tree, r.tree, commits.read(t.id).tree, o)
+        for text in r.notes { cmd.line(text) }
+    }
+    return r
+}
+
+proc keep_state(how, text) {
+    alloc out := ""
+    for t in how.coming { out += (t.tag != none ? t.full : t.id) + "\n" }
+    locks.plain(repo.file("MERGE_HEAD"), out)
+    locks.plain(repo.file("MERGE_MSG"), text + (text != "" and text[length(text) - 1] != "\n" ? "\n" : ""))
+    locks.plain(repo.file("MERGE_MODE"), how.ff == "no" ? "no-ff" : "")
+}
+
+proc give_up(how, text, why) {
+    if why != "" { say.error(why) }
+    say.err("Not committing merge; use 'git commit' to complete the merge.\n")
+    keep_state(how, text)
+    say.leave(1)
+}
+
+# Makes the commit, after the hooks and the user have had their say.
+proc close(how, tree, parents, text, edit) {
+    alloc o := how.o
+    alloc cleanup := o.cleanup ?? config.get("commit.cleanup", "default")
+    if cleanup == "default" { cleanup := edit ? "strip" : "whitespace" }
+    alloc mark := message.sign()
+    alloc own := text
+    if edit {
+        alloc help := "Say above why this merge is made, above all if it brings the newest\nstate of the main branch into a branch for one topic.\n\n"
+        if cleanup == "scissors" {
+            text += f"{mark} {message.CUT}\n" + message.remarks("Leave the line above as it is: all that is below it is left out.\n\n" + help + "Without a message there is no commit.\n")
+        } else { text += message.remarks(help + f"Lines that begin with '{mark}' are left out. Without a message there is\nno commit.\n") }
+    }
+    if o.signoff == true { text := trailers.with_line(text, message.signature()) }
+    alloc checked := o.verify != false
+    alloc env := {GIT_EDITOR: edit ? message.editor() : ":"}
+    if checked and hooks.find("pre-merge-commit") != none {
+        if hooks.run("pre-merge-commit", [], "", env) != 0 { give_up(how, own, "") }
+        index.forget()
+        tree := index.write_tree()
+    }
+    keep_state(how, text)
+    alloc path := repo.file("MERGE_MSG")
+    if hooks.run("prepare-commit-msg", [".git/MERGE_MSG", "merge"], "", env) != 0 { give_up(how, read_file(path), "") }
+    if edit and not message.edit(path, message.editor()) { give_up(how, read_file(path), "") }
+    if checked and hooks.run("commit-msg", [".git/MERGE_MSG"], "", env) != 0 { give_up(how, read_file(path), "") }
+    alloc final := message.cleaned(read_file(path), cleanup)
+    if final == "" { give_up(how, own, "Empty commit message.") }
+    return commits.write(tree, parents, ident.line(ident.of("author", none)), ident.line(ident.of("committer", none)), string_bytes(final), "", [])
+}
+
+# Moves HEAD to what has come out, and says what has changed. `id` is none
+# when there is no commit, for --squash.
+proc finish(how, id, what) {
+    alloc o := how.o
+    if what != none and not how.quiet { cmd.line(what) }
+    if how.squash {
+        locks.plain(repo.file("SQUASH_MSG"), squashed(how))
+        if not how.quiet { cmd.line("Squash commit -- not updating HEAD") }
+    } else { refs.set("HEAD", id, how.head, how.noted + what) }
+    alloc wanted := o.n == true ? false : o.compact_summary == true ? true : o.stat ?? o.summary ?? (config.get("merge.stat", "true") == "compact" or config.yes("merge.stat", true))
+    if id != none and wanted and not how.quiet {
+        alloc list := changes.with_names(changes.between_trees(how.tree, commits.read(id).tree, paths.everything()), changes.ALL // 2, false, 1000, true, [])
+        colours.start("diff", none)
+        alloc compact := o.compact_summary == true or config.get("merge.stat", "") == "compact"
+        patch.put_stat(list, patch.usual(), difference.columns(), 0, 0, compact)
+        if not compact { patch.put_summary(list, patch.usual()) }
+    }
+    if not how.squash { committing.clear_merge(true) }
+    hooks.run("post-merge", [how.squash ? "1" : "0"], "", {})
+    if id != none { stashing.again("MERGE_AUTOSTASH") }
+}
+
+# All commits that come, as `git log` shows them.
+proc squashed(how) {
+    alloc b := cmd.caught(proc() {
+        colours.stop("diff")
+        history.log(["--no-merges", "--no-decorate", "--no-color", *[t.id for t in how.coming], "^" + how.head])
+    })
+    return "Squashed commit of the following:\n\n" + bytes_to_string(b)
+}
+
+# --- merge-tree ------------------------------------------------------------------------------
+
+# Merges without a work folder, for scripts: what comes out is a tree.
+alloc MERGE_TREE := "merge-tree [--write-tree] [<options>] <branch1> <branch2>"
+
+proc merge_tree(words) {
+    repo.need()
+    alloc o := options.read(words, "write-tree z name-only messages allow-unrelated-histories merge-base= X,strategy-option= stdin", MERGE_TREE)
+    if o.stdin == true {
+        if o.merge_base != none { say.die("options '--merge-base' and '--stdin' cannot be used together") }
+        if length(o.rest) > 0 { say.usage(options.shown(MERGE_TREE)) }
+        o.z := true
+        talk.each(false, proc(line) {
+            alloc list := [w for w in store.split(line, " ") if w != ""]
+            alloc based := length(list) == 4 and list[1] == "--"
+            if length(list) != 2 and not based { say.die(f"malformed input line: '{line}'.") }
+            alloc r := one_tree(based ? list[2] : list[0], based ? list[3] : list[1], based ? list[0] : none, o)
+            cmd.text(r.clean ? "1\0" : "0\0")
+            put_tree(r, o)
+            cmd.text("\0")
+        })
+        return none
+    }
+    if length(o.rest) != 2 { say.usage(options.shown(MERGE_TREE)) }
+    alloc r := one_tree(o.rest[0], o.rest[1], o.merge_base, o)
+    put_tree(r, o)
+    if not r.clean { cmd.st.code := 1 }
+}
+
+proc one_tree(ours, theirs, base, o) {
+    alloc how := merging.usual()
+    choose(how, options.all(o, "strategy-option"))
+    how.names := [ours, "", theirs]
+    if base != none {
+        how.names[1] := names.short(names.commit(base))
+        return merging.merge(tree_of(base), tree_of(ours), tree_of(theirs), how)
+    }
+    alloc a := names.commit(ours)
+    alloc b := names.commit(theirs)
+    alloc bases := commits.bases(a, [b])
+    if length(bases) == 0 and o.allow_unrelated_histories != true { say.die("refusing to merge unrelated histories") }
+    return merging.merge_commits(a, b, bases, how)
+}
+
+# The tree, then what is in conflict, then the messages; with -z for programs.
+proc put_tree(r, o) {
+    alloc zeros := o.z == true
+    alloc end := zeros ? "\0" : "\n"
+    cmd.text(r.tree + end)
+    if not r.clean {
+        alloc last := ""
+        for s in r.stages { for i, v in s.v { if v != none {
+            if o.name_only == true {
+                if s.path != last { cmd.text((zeros ? s.path : patch.name(s.path)) + end) }
+                last := s.path
+            } else { cmd.text(f"{modes.text(v[0])} {v[1]} {i + 1}\t{zeros ? s.path : patch.name(s.path)}{end}") }
+        } } }
+    }
+    if not (o.messages ?? not r.clean) { return none }
+    cmd.text(end)
+    if not zeros { return merging.tell(r) }
+    for n in r.notes { cmd.text(f"{length(n.paths)}\0{list_join(n.paths, "\0")}\0{n.kind}\0{n.text}\n\0") }
+}
+
+proc tree_of(word) {
+    alloc id := names.find(word, "tree")
+    if id == none { say.die(f"could not parse as tree '{word}'") }
+    return names.peel(id, "tree")
+}
+
+# What stands behind -X.
+proc choose(how, list) {
+    for x in list {
+        alloc eq := str_find(x, "=")
+        alloc value := eq < 0 ? none : x[eq + 1:]
+        match eq < 0 ? x : x[:eq] {
+            case "ours" { how.favour := "ours" }
+            case "theirs" { how.favour := "theirs" }
+            case "patience" { how.way := "patience" }
+            case "histogram" { how.way := "histogram" }
+            case "minimal" { how.way := "minimal" }
+            case "diff-algorithm" { how.way := patch.way_of(value) }
+            case "ignore-space-change" { how.space := "b" }
+            case "ignore-all-space" { how.space := "w" }
+            case "ignore-space-at-eol" { how.space := "e" }
+            case "ignore-cr-at-eol" { how.space := "c" }
+            case "renormalize" { how.renormal := true }
+            case "no-renormalize" { how.renormal := false }
+            case "no-renames" { how.renames := false }
+            case "find-renames" { likeness(how, value, x) }
+            case "rename-threshold" { likeness(how, value, x) }
+            else { say.die(f"unknown strategy option: -X{x}") }
+        }
+    }
+}
+
+proc likeness(how, value, x) {
+    how.renames := true
+    if value == none { return none }
+    alloc n := difference.share(value)
+    if n == none { say.die(f"unknown strategy option: -X{x}") }
+    how.least := n
+}

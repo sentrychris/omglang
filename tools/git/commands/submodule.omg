@@ -1,0 +1,642 @@
+;;;omg
+
+# tools/git/commands/submodule.omg: other repositories as parts of this one
+
+import "std/files" as files
+import "std/process" as process
+import "../../unix/lib/cmd.omg" as cmd
+import "../commits.omg" as commits
+import "../config.omg" as config
+import "../guard.omg" as guard
+import "../ids.omg" as ids
+import "../ignored.omg" as ignored
+import "../index.omg" as index
+import "../modes.omg" as modes
+import "../names.omg" as names
+import "../options.omg" as options
+import "../paths.omg" as paths
+import "../refs.omg" as refs
+import "../repo.omg" as repo
+import "../say.omg" as say
+import "../store.omg" as store
+import "../submodules.omg" as submodules
+import "../trees.omg" as trees
+import "../work.omg" as work
+import "cloning.omg" as cloning
+
+alloc USAGE := "submodule [--quiet] [--cached]
+submodule [--quiet] add [-b <branch>] [-f|--force] [--name <name>] [--reference <repository>] [--] <repository> [<path>]
+submodule [--quiet] status [--cached] [--recursive] [--] [<path>...]
+submodule [--quiet] init [--] [<path>...]
+submodule [--quiet] deinit [-f|--force] (--all| [--] <path>...)
+submodule [--quiet] update [--init [--filter=<filter-spec>]] [--remote] [-N|--no-fetch] [-f|--force] [--checkout|--merge|--rebase] [--[no-]recommend-shallow] [--reference <repository>] [--recursive] [--[no-]single-branch] [--] [<path>...]
+submodule [--quiet] set-branch (--default|--branch <branch>) [--] <path>
+submodule [--quiet] set-url [--] <path> <newurl>
+submodule [--quiet] summary [--cached|--files] [--summary-limit <n>] [commit] [--] [<path>...]
+submodule [--quiet] foreach [--recursive] <command>
+submodule [--quiet] sync [--recursive] [--] [<path>...]
+submodule [--quiet] absorbgitdirs [--] [<path>...]"
+
+# `prefix` stands before every path that is shown, when this runs for a
+# repository that contains this one.
+alloc st := {quiet: false, prefix: ""}
+
+proc run(words) {
+    repo.need_work()
+    alloc cached := false
+    loop length(words) > 0 {
+        if words[0] == "-q" or words[0] == "--quiet" { st.quiet := true } elif words[0] == "--cached" { cached := true } elif words[0] == "-h" or words[0] == "--help" { options.print_usage(USAGE) } elif words[0][:1] == "-" { wrong_use() } else { break }
+        words := words[1:]
+    }
+    index.load()
+    alloc verb := length(words) == 0 ? "status" : words[0]
+    alloc rest := words[1:]
+    if cached {
+        if verb != "status" and verb != "summary" { wrong_use() }
+        rest := ["--cached", *rest]
+    }
+    match verb {
+        case "add" { add(rest) }
+        case "status" { status(rest) }
+        case "init" { init(rest) }
+        case "deinit" { deinit(rest) }
+        case "update" { update(rest) }
+        case "set-branch" { set_branch(rest) }
+        case "set-url" { set_url(rest) }
+        case "summary" { summary(rest) }
+        case "foreach" { for_each(rest) }
+        case "sync" { sync(rest) }
+        case "absorbgitdirs" { absorb(rest) }
+        else { wrong_use() }
+    }
+}
+
+proc wrong_use() {
+    say.err(options.shown(USAGE))
+    say.leave(1)
+}
+
+proc read(words, spec, usage) {
+    alloc o := options.read(words, spec + " q,quiet super-prefix=", "submodule " + usage)
+    if o.quiet == true { st.quiet := true }
+    if o.super_prefix != none { st.prefix := o.super_prefix }
+    return o
+}
+
+proc shown(path) { return st.prefix != "" ? st.prefix + path : repo.from_here(path) }
+
+proc told(text) { if not st.quiet { cmd.line(text) } }
+
+# The entries for other repositories that the words mean; ends the program when
+# a word means nothing at all.
+proc chosen(words) {
+    alloc spec := paths.read(words)
+    alloc out := []
+    alloc last := none
+    for e in index.list() {
+        if e.path == last or not paths.fits(spec, e.path) { continue }
+        last := e.path
+        if e.mode == modes.OTHER { append(out, e) }
+    }
+    alloc bad := paths.all_unused(spec)
+    for w in bad { say.error(f"pathspec '{w}' did not match any file(s) known to git") }
+    if length(bad) > 0 { say.leave(1) }
+    return out
+}
+
+# Without words only those that submodule.active names, when it is there.
+proc usual(words) {
+    alloc list := chosen(words)
+    if length(words) > 0 or not config.has("submodule.active") { return list }
+    return [e for e in list if is_wanted(e.path)]
+}
+
+proc is_wanted(path) {
+    alloc s := submodules.by_path(path)
+    return s != none and submodules.is_active(s)
+}
+
+proc needed(path) {
+    alloc s := submodules.by_path(path)
+    if s == none { say.die(f"no submodule mapping found in .gitmodules for path '{path}'") }
+    return s
+}
+
+proc file() { return repo.st.common + "/config" }
+
+# After a change of the settings.
+proc reread() { config.load(repo.st.dir, repo.st.common) }
+
+# This command once more, inside of one, for those that are in there.
+proc inside(path, words) { return submodules.let(path, ["submodule", *(st.quiet ? ["--quiet"] : []), words[0], f"--super-prefix={shown(path)}/", *words[1:]]) }
+
+# --- which there are ------------------------------------------------------------------------------------------
+
+proc status(words) {
+    alloc o := read(words, "cached recursive", "status [--quiet] [--cached] [--recursive] [<path>...]")
+    for e in chosen(o.rest) {
+        alloc path := e.path
+        needed(path)
+        if e.stage != 0 {
+            cmd.line(f"U{ids.NONE} {shown(path)}")
+            continue
+        }
+        if not is_wanted(path) or submodules.dir_of(path) == none {
+            told(f"-{e.id} {shown(path)}")
+            continue
+        }
+        alloc head := work.other_head(path)
+        alloc same := head == e.id
+        alloc id := same or o.cached == true ? e.id : head
+        if head == none { say.die(f"could not resolve HEAD ref inside the submodule '{path}'") }
+        alloc name := place(path, id)
+        told(f"{same ? " " : "+"}{id} {shown(path)}{name == none ? "" : f" ({name})"}")
+        if o.recursive == true { if inside(path, ["status", "--recursive", *(o.cached == true ? ["--cached"] : [])]) != 0 { say.die(f"failed to recurse into submodule '{path}'") } }
+    }
+}
+
+# How a commit can be called there: by a tag, or by a branch.
+proc place(path, id) {
+    for how in [[], ["--tags"], ["--contains"], ["--all", "--always"]] {
+        alloc name := submodules.line(path, ["describe", *how, id])
+        if name != none and name != "" { return name }
+    }
+    return none
+}
+
+# --- wanting one ----------------------------------------------------------------------------------------------
+
+proc init(words) {
+    alloc o := read(words, "", "init [<options>] [<path>]")
+    for e in usual(o.rest) { init_one(e.path) }
+}
+
+proc init_one(path) {
+    alloc s := needed(path)
+    alloc key := f"submodule.{s.name}."
+    if not submodules.is_active(s) { config.put(file(), key + "active", "true") }
+    if config.get(key + "url", none) == none {
+        if s.url == none { say.die(f"No url found for submodule path '{shown(path)}' in .gitmodules") }
+        alloc url := submodules.whole(s.url, false)
+        config.put(file(), key + "url", url)
+        if not st.quiet { say.err(f"Submodule '{s.name}' ({url}) registered for path '{shown(path)}'\n") }
+    }
+    if s.update != none and not config.has(key + "update") { config.put(file(), key + "update", s.update) }
+    reread()
+}
+
+proc deinit(words) {
+    alloc o := read(words, "f,force all", "deinit [--quiet] [-f | --force] [--all | [--] [<path>...]]")
+    if o.all == true and length(o.rest) > 0 {
+        say.error("pathspec and --all are incompatible")
+        say.usage(options.shown("submodule deinit [--quiet] [-f | --force] [--all | [--] [<path>...]]"))
+    }
+    if o.all != true and length(o.rest) == 0 { say.die("Use '--all' if you really want to deinitialize all submodules") }
+    for e in chosen(o.rest) {
+        alloc s := submodules.by_path(e.path)
+        if s == none { continue }
+        alloc whole := repo.in_work(e.path)
+        if is_dir(whole) {
+            if is_dir(whole + "/.git") {
+                say.warning(f"Submodule work tree '{shown(e.path)}' has a .git directory of its own; it goes to the repository around it, as with absorbgitdirs.")
+                absorb_one(e.path)
+            }
+            if o.force != true {
+                cmd.flush()
+                if process.run(submodules.words_of(["rm", "-qn", e.path]), {dir: repo.st.work, stdout: ">>/dev/fd/1", stderr: ">>/dev/fd/2"}).code != 0 { say.die(f"Submodule work tree '{shown(e.path)}' contains local modifications; use '-f' to discard them") }
+            }
+            try {
+                files.remove_tree(whole)
+                told(f"Cleared directory '{shown(e.path)}'")
+            } except x { told(f"Could not remove submodule work tree '{shown(e.path)}'") }
+        }
+        if not file_exists(whole) { make_dir(whole) }
+        alloc url := config.get(f"submodule.{s.name}.url", none)
+        if length([1 for x in dict_keys(config.by_name()) if x[:11 + length(s.name)] == f"submodule.{s.name}."]) > 0 {
+            config.rename(file(), "submodule." + s.name, none)
+            reread()
+            if url != none { told(f"Submodule '{s.name}' ({s.url}) unregistered for path '{shown(e.path)}'") }
+        }
+    }
+}
+
+# --- getting them ---------------------------------------------------------------------------------------------
+
+alloc CLONING := "depth= reference= dissociate progress single-branch filter= "
+alloc UPDATE := "update [--init [--filter=<filter-spec>]] [--remote] [-N|--no-fetch] [-f|--force] [--checkout|--merge|--rebase] [--[no-]recommend-shallow] [--reference <repository>] [--recursive] [--[no-]single-branch] [--] [<path>...]"
+
+proc update(words) {
+    alloc o := read(words, CLONING + "init require-init remote N,no-fetch fetch f,force checkout merge rebase recursive recommend-shallow j,jobs=", UPDATE)
+    alloc list := usual(o.rest)
+    if o.init == true or o.require_init == true { for e in list { if e.stage == 0 { init_one(e.path) } } }
+    if o.filter != none and o.init != true and o.require_init != true { say.usage(options.shown("submodule " + UPDATE)) }
+
+    # first those that are not there yet
+    alloc todo := []
+    alloc failed := []
+    for e in list {
+        if e.stage != 0 {
+            say.err(f"Skipping unmerged submodule {shown(e.path)}\n")
+            continue
+        }
+        alloc s := submodules.by_path(e.path)
+        proc not_wanted() { if length(o.rest) > 0 { say.err(f"Submodule path '{shown(e.path)}' not initialized\nMaybe you want to use 'update --init'?\n") } }
+        if s == none {
+            not_wanted()
+            continue
+        }
+        alloc how := config.get(f"submodule.{s.name}.update", s.update ?? "checkout")
+        if o.checkout == true { how := "checkout" } elif o.merge == true { how := "merge" } elif o.rebase == true { how := "rebase" } elif how == "none" {
+            say.err(f"Skipping submodule '{shown(e.path)}'\n")
+            continue
+        }
+        if not (how in ["checkout", "merge", "rebase", "none"]) and how[:1] != "!" { say.die(f"Invalid update mode '{how}' configured for submodule path '{e.path}'") }
+        if not submodules.is_active(s) {
+            not_wanted()
+            continue
+        }
+        alloc fresh := submodules.dir_of(e.path) == none
+        if fresh {
+            alloc url := submodules.whole(config.get(f"submodule.{s.name}.url", s.url), true)
+            if url == none { say.die(f"cannot clone submodule '{s.name}' without a URL") }
+            alloc few := o.depth ?? (o.recommend_shallow != false and s.shallow != none and config.truth(s.shallow) == true ? "1" : none)
+            alloc about := {**o, depth: few, empty: o.require_init == true}
+            if not get(s, url, about) {
+                say.err(f"Failed to clone '{e.path}'. Retry scheduled\n")
+                append(failed, [s, url, about])
+            }
+            how := "checkout"
+        }
+        append(todo, {path: e.path, id: e.id, s: s, how: how, fresh: fresh})
+    }
+    # a computer that did not answer may do so now
+    for [s, url, about] in failed { if not get(s, url, about) {
+        say.err(f"Failed to clone '{s.path}' a second time, aborting\n")
+        say.leave(1)
+    } }
+    alloc bad := 0
+    for x in todo {
+        alloc code := bring(x, o)
+        if code == 128 { say.leave(128) }
+        if code != 0 { bad := code }
+    }
+    if bad != 0 { say.leave(bad) }
+}
+
+# Clones one into .git/modules, unless it is there from before. False if that
+# did not work: the user knows then.
+proc get(s, url, o) {
+    if guard.is_option(url) { say.die(f"clone of '{url}' into submodule path '{s.path}' failed") }
+    no_links(s.path)
+    alloc home := submodules.home(s.name)
+    alloc whole := repo.in_work(s.path)
+    # "a/b" must not lie in the repository of "a"
+    alloc at := str_find(s.name, "/")
+    loop at >= 0 {
+        if repo.is_repository(submodules.home(s.name[:at])) { say.die(f"refusing to create/use '{home}' in another submodule's git dir") }
+        at := str_find(s.name, "/", at + 1)
+    }
+    if not is_dir(home) {
+        if o.empty { if is_dir(whole) { if length(read_dir(whole)) > 0 { say.die(f"directory not empty: '{s.path}'") } } }
+        if not is_dir(repo.above(home)) { make_dir(repo.above(home)) }
+        alloc words := ["clone", "--no-checkout", *(st.quiet ? ["--quiet"] : []), *(o.progress == true ? ["--progress"] : []), *(o.depth == none ? [] : ["--depth", o.depth]), *(o.dissociate == true ? ["--dissociate"] : []), *(o.single_branch == none ? [] : [o.single_branch ? "--single-branch" : "--no-single-branch"]), *(o.filter == none ? [] : [f"--filter={o.filter}"])]
+        for r in options.all(o, "reference") { words := [*words, "--reference", r] }
+        cmd.flush()
+        alloc r := process.run(submodules.words_of([*words, "--separate-git-dir", home, "--", url, whole]), {dir: repo.st.work, env: {**submodules.free(), GIT_PROTOCOL_FROM_USER: env_get("GIT_PROTOCOL_FROM_USER") ?? "0"}, stdout: ">>/dev/fd/1", stderr: ">>/dev/fd/2"})
+        if r.code != 0 {
+            say.err(f"fatal: clone of '{url}' into submodule path '{whole}' failed\n")
+            return false
+        }
+    } else {
+        if not is_dir(whole) { make_dir(whole) }
+        if file_exists(home + "/index") { file_remove(home + "/index") }
+    }
+    submodules.connect(s.path, home)
+    return true
+}
+
+# Whoever put a link into the way could lead us anywhere.
+proc no_links(path) {
+    alloc at := -1
+    loop true {
+        at := str_find(path, "/", at + 1)
+        alloc about := work.info(at < 0 ? path : path[:at])
+        if about == none { return none }
+        if about.kind == "link" { say.die(f"expected submodule path '{path}' not to be a symbolic link") }
+        if at < 0 { return none }
+    }
+}
+
+# Brings one to the commit that it should have.
+proc bring(x, o) {
+    alloc path := x.path
+    alloc named := shown(path)
+    alloc id := x.id
+    no_links(path)
+    alloc fetch := o.no_fetch != true and o.fetch != false
+    if o.remote == true {
+        alloc remote := submodules.line(path, ["submodule--remote"]) ?? "origin"
+        alloc branch := config.get(f"submodule.{x.s.name}.branch", x.s.branch)
+        if branch == "." {
+            if refs.head_branch() == none { say.die(f"Submodule ({x.s.name}) branch configured to inherit branch from superproject, but the superproject is not on any branch") }
+            branch := refs.short(refs.head_branch())
+        }
+        if fetch and not x.fresh { if submodules.let(path, ["fetch", *(st.quiet ? ["--quiet"] : []), *(o.depth == none ? [] : [f"--depth={o.depth}"])]) != 0 { say.die(f"Unable to fetch in submodule path '{path}'") } }
+        alloc name := f"refs/remotes/{remote}/{branch ?? "HEAD"}"
+        id := submodules.line(path, ["rev-parse", "--verify", "-q", name])
+        if id == none { say.die(f"Unable to find {name} revision in submodule path '{path}'") }
+    }
+    alloc code := 0
+    if work.other_head(path) != id or x.fresh or o.force == true {
+        proc there() { return submodules.line(path, ["rev-list", "-n", "1", id, "--not", "--all"]) == "" }
+        if fetch and not there() {
+            proc more(words) { return submodules.let(path, ["fetch", *(st.quiet ? ["--quiet"] : []), *(o.depth == none ? [] : [f"--depth={o.depth}"]), *words]) }
+            alloc has := proc() { return submodules.ask(path, ["cat-file", "-e", id + "^{commit}"], {stderr: "null"}).code == 0 }
+            if (x.fresh ? 0 : more([])) != 0 { say.err(f"Unable to fetch in submodule path '{named}'; trying to directly fetch {id}:\n") }
+            if not there() and not has() { if more([submodules.line(path, ["submodule--remote"]) ?? "origin", id]) != 0 { say.die(f"Fetched in submodule path '{named}', but it did not contain {id}. Direct fetching of that commit failed.") } }
+        }
+        code := go(x, id, named, o.force == true or x.fresh)
+    }
+    if code == 0 and o.recursive == true and submodules.dir_of(path) != none {
+        alloc more := ["update", "--recursive", *(o.init == true or o.require_init == true ? ["--init"] : []), *(o.force == true ? ["--force"] : []), *(fetch ? [] : ["--no-fetch"]), *(o.remote == true ? ["--remote"] : []), *(o.checkout == true ? ["--checkout"] : o.merge == true ? ["--merge"] : o.rebase == true ? ["--rebase"] : []), *(o.progress == true ? ["--progress"] : []), *(o.depth == none ? [] : ["--depth", o.depth])]
+        code := inside(path, more)
+        if code != 0 and code != 128 { say.err(f"fatal: Failed to recurse into submodule path '{named}'\n") }
+    }
+    return code
+}
+
+proc go(x, id, named, force) {
+    alloc path := x.path
+    alloc words := []
+    alloc failed := ""
+    alloc done := ""
+    if x.how == "checkout" or x.how == "none" {
+        words := ["checkout", "-q", *(force ? ["-f"] : []), id]
+        failed := f"Unable to checkout '{id}' in submodule path '{named}'"
+        done := f"Submodule path '{named}': checked out '{id}'"
+    } elif x.how == "rebase" {
+        words := ["rebase", *(st.quiet ? ["--quiet"] : []), id]
+        failed := f"Unable to rebase '{id}' in submodule path '{named}'"
+        done := f"Submodule path '{named}': rebased into '{id}'"
+    } elif x.how == "merge" {
+        words := ["merge", *(st.quiet ? ["--quiet"] : []), id]
+        failed := f"Unable to merge '{id}' in submodule path '{named}'"
+        done := f"Submodule path '{named}': merged in '{id}'"
+    } else {
+        alloc line := x.how[1:]
+        failed := f"Execution of '{line} {id}' failed in submodule path '{named}'"
+        done := f"Submodule path '{named}': '{line} {id}'"
+        cmd.flush()
+        if process.run(["/bin/sh", "-c", line + " \"$@\"", line, id], {dir: repo.in_work(path), env: submodules.free(), stdout: ">>/dev/fd/1", stderr: ">>/dev/fd/2"}).code != 0 {
+            say.err(f"fatal: {failed}\n")
+            return 128
+        }
+        told(done)
+        return 0
+    }
+    if submodules.let(path, words) != 0 {
+        say.err(f"fatal: {failed}\n")
+        return x.how == "checkout" ? 1 : 128
+    }
+    told(done)
+    return 0
+}
+
+# --- a new one ------------------------------------------------------------------------------------------------
+
+proc add(words) {
+    alloc o := read(words, CLONING + "b,branch= f,force name=", "add [<options>] [--] <repository> [<path>]")
+    if length(o.rest) == 0 or length(o.rest) > 2 { wrong_use() }
+    alloc force := o.force == true
+    alloc url := o.rest[0]
+    alloc path := length(o.rest) == 2 ? o.rest[1] : cloning.guessed(url, false)
+    loop length(path) > 1 and path[length(path) - 1] == "/" { path := path[:length(path) - 1] }
+    if repo.st.prefix != "" and path[:1] != "/" { path := repo.st.prefix + path }
+    alloc from := url
+    if submodules.is_relative(url) {
+        if repo.st.prefix != "" { say.die("Relative path can only be used from the toplevel of the working tree") }
+        from := submodules.whole(url, true)
+    } elif str_find(url, ":") < 0 and url[:1] != "/" { say.die(f"repo URL: '{url}' must be absolute or begin with ./|../") }
+    alloc inner := repo.tidy(path[:1] == "/" ? path : repo.in_work(path))
+    if inner[:length(repo.st.work) + 1] != repo.st.work + "/" { say.die(f"'{path}' is outside repository at '{repo.st.work}'") }
+    path := inner[length(repo.st.work) + 1:]
+    guard.need(path, 0)
+
+    # --- may it be there ---
+    alloc e := index.find(path)
+    if e != none or index.is_merging(path) or index.has_folder(path) {
+        if not force { say.die(f"'{path}' already exists in the index") }
+        if e == none or e.mode != modes.OTHER { say.die(f"'{path}' already exists in the index and is not a submodule") }
+    }
+    alloc at := str_find(path, "/")
+    loop at >= 0 {
+        alloc above := index.find(path[:at])
+        if above != none { if above.mode == modes.OTHER { say.die(f"Pathspec '{path}' is in submodule '{path[:at]}'") } }
+        at := str_find(path, "/", at + 1)
+    }
+    no_links(path)
+    alloc there := work.info(path) != none
+    if there and is_dir(inner) { if work.other_head(path) == none and submodules.dir_of(path) != none { say.die(f"'{path}' does not have a commit checked out") } }
+    if not force and ignored.is_ignored(path, true) {
+        say.err(f"The following paths are ignored by one of your .gitignore files:\n{path}\n")
+        say.hint("With -f they are added all the same.\nThe setting advice.addIgnoredFile=false turns this message off.")
+        say.leave(1)
+    }
+    alloc name := o.name ?? path
+    alloc old := submodules.by_name(name)
+    if old != none and old.path != path {
+        if not force { say.die(f"submodule name '{name}' already used for path '{old.path}'") }
+        alloc n := 1
+        loop submodules.by_name(f"{name}{n}") != none { n += 1 }
+        name := f"{name}{n}"
+    }
+    if not guard.is_module_name(name) { say.die(f"'{name}' is not a valid submodule name") }
+
+    # --- its files ---
+    alloc full := there ? is_dir(inner) ? length(read_dir(inner)) > 0 : true : false
+    if full {
+        if submodules.dir_of(path) == none { say.die(f"'{path}' already exists and is not a valid git repo") }
+        told(f"Adding existing repo at '{path}' to the index")
+    } else {
+        alloc home := submodules.home(name)
+        if is_dir(home) {
+            if not force {
+                say.err(f"fatal: A git directory for '{name}' is found locally with remote(s):\n")
+                alloc r := process.run([executable_path(), "--git-dir=" + home, "--bare", "remote", "-v"], {env: submodules.free()})
+                for l in store.split(r.stdout, "\n") { if l[length(l) - 7:] == "(fetch)" { say.err("  " + l[:length(l) - 8] + "\n") } }
+                say.err(f"--force takes this one instead of cloning again from\n  {from}\nIf it has nothing to do with that, give the new one another name with --name.\n")
+                say.leave(128)
+            }
+            told(f"Reactivating local git directory for submodule '{name}'")
+        }
+        if not get({name: name, path: path}, from, {**o, empty: false}) { say.leave(128) }
+        alloc more := o.branch == none ? [] : ["-B", o.branch, "origin/" + o.branch]
+        if submodules.let(path, ["checkout", "-f", "-q", *more]) != 0 { say.die(f"unable to checkout submodule '{path}'") }
+    }
+
+    # --- what is noted ---
+    config.put(file(), f"submodule.{name}.url", from)
+    reread()
+    cmd.flush()
+    proc git(list) { return process.run(submodules.words_of(list), {dir: repo.st.work, stdout: ">>/dev/fd/1", stderr: ">>/dev/fd/2"}).code }
+    if git(["-c", "advice.addEmbeddedRepo=false", "add", *(force ? ["--force"] : []), "--", path]) != 0 { say.die(f"Failed to add submodule '{path}'") }
+    alloc notes := submodules.file()
+    config.put(notes, f"submodule.{name}.path", path)
+    config.put(notes, f"submodule.{name}.url", url)
+    if o.branch != none { config.put(notes, f"submodule.{name}.branch", o.branch) }
+    if git(["add", "--force", "--", ".gitmodules"]) != 0 { say.die(f"Failed to register submodule '{path}'") }
+    submodules.forget()
+    alloc s := submodules.by_name(name)
+    if not config.has("submodule.active") or not submodules.is_active(s) { config.put(file(), f"submodule.{name}.active", "true") }
+}
+
+# --- addresses and branches -----------------------------------------------------------------------------------
+
+proc set_url(words) {
+    alloc o := read(words, "", "set-url [--quiet] <path> <newurl>")
+    if length(o.rest) != 2 or o.rest[0] == "" or o.rest[1] == "" { say.usage(options.shown("submodule set-url [--quiet] <path> <newurl>")) }
+    alloc path := paths.one(o.rest[0]).path
+    alloc s := needed(path)
+    change_notes(proc(notes) { config.put(notes, f"submodule.{s.name}.url", o.rest[1]) })
+    submodules.forget()
+    sync_one(submodules.by_path(path), false)
+}
+
+proc set_branch(words) {
+    alloc usage := "set-branch [-q|--quiet] (-d|--default) <path>\nsubmodule set-branch [-q|--quiet] (-b|--branch) <branch> <path>"
+    alloc o := read(words, "d,default b,branch=", usage)
+    if o.branch == none and o.default != true { say.die("--branch or --default required") }
+    if o.branch != none and o.default == true { say.die("options '--branch' and '--default' cannot be used together") }
+    if length(o.rest) != 1 { say.usage(options.shown("submodule " + usage)) }
+    alloc s := needed(paths.one(o.rest[0]).path)
+    change_notes(proc(notes) { if o.branch != none { config.put(notes, f"submodule.{s.name}.branch", o.branch) } else { config.unset(notes, f"submodule.{s.name}.branch", proc(v) { return true }) } })
+}
+
+proc change_notes(change) {
+    if work.info(".gitmodules") == none { say.die("please make sure that the .gitmodules file is in the working tree") }
+    change(submodules.file())
+}
+
+proc sync(words) {
+    alloc o := read(words, "recursive", "sync [--quiet] [--recursive] [<path>]")
+    for e in usual(o.rest) {
+        if not is_wanted(e.path) { continue }
+        sync_one(needed(e.path), o.recursive == true)
+    }
+}
+
+# The addresses in .gitmodules count again, here and in there.
+proc sync_one(s, deep) {
+    if not submodules.is_active(s) { return none }
+    alloc url := s.url == none ? "" : submodules.whole(s.url, true)
+    told(f"Synchronizing submodule url for '{shown(s.path)}'")
+    config.put(file(), f"submodule.{s.name}.url", url)
+    alloc dir := submodules.dir_of(s.path)
+    if dir == none { return none }
+    # as seen from there
+    alloc inner := s.url == none ? "" : url
+    alloc remote := submodules.line(s.path, ["submodule--remote"]) ?? "origin"
+    config.put(repo.shared(dir) + "/config", f"remote.{remote}.url", inner)
+    if deep { if inside(s.path, ["sync", "--recursive"]) != 0 { say.die(f"failed to recurse into submodule '{s.path}'") } }
+}
+
+# For the commands above: which remote is meant in a repository.
+proc remote_name(words) {
+    repo.need()
+    cmd.line(submodules.usual_remote())
+}
+
+# --- in each of them ------------------------------------------------------------------------------------------
+
+proc for_each(words) {
+    alloc usage := "foreach [--quiet] [--recursive] [--] <command>"
+    alloc o := options.read_first(words, "recursive q,quiet super-prefix=", "submodule " + usage)
+    if o.quiet == true { st.quiet := true }
+    if o.super_prefix != none { st.prefix := o.super_prefix }
+    alloc list := o.rest
+    if length(list) > 0 { if list[0] == "--" { list := list[1:] } }
+    for e in chosen([":/"]) {
+        alloc s := needed(e.path)
+        if submodules.dir_of(e.path) == none { continue }
+        told(f"Entering '{shown(e.path)}'")
+        if length(list) > 0 {
+            alloc env := {**submodules.free(), name: s.name, sm_path: e.path, path: e.path, displaypath: shown(e.path), sha1: e.id, toplevel: repo.st.work}
+            alloc argv := length(list) == 1 ? ["/bin/sh", "-c", list[0]] : ["/bin/sh", "-c", "\"$@\"", list[0], *list]
+            cmd.flush()
+            if process.run(argv, {dir: repo.in_work(e.path), env: env, stdout: ">>/dev/fd/1", stderr: ">>/dev/fd/2"}).code != 0 { say.die(f"run_command returned non-zero status for {shown(e.path)}\n.") }
+        }
+        if o.recursive == true { if inside(e.path, ["foreach", "--recursive", *list]) != 0 { say.die(f"run_command returned non-zero status while recursing in the nested submodules of {shown(e.path)}\n.") } }
+    }
+}
+
+# --- what is new in them --------------------------------------------------------------------------------------
+
+proc summary(words) {
+    alloc o := read(words, "cached files n,summary-limit=", "summary [<options>] [<commit>] [--] [<path>]")
+    alloc list := o.rest
+    alloc start := none
+    if length(list) > 0 and o.dash != 0 { start := names.find(list[0], "commit") }
+    if start != none { list := list[1:] } else { start := refs.id("HEAD") }
+    if o.files == true {
+        if o.cached == true { say.die("options '--cached' and '--files' cannot be used together") }
+    }
+    alloc most := o.summary_limit == none ? -1 : options.number(o.summary_limit, "summary-limit")
+    if most == 0 { return none }
+    alloc spec := paths.read(list)
+    alloc before := {}
+    alloc known := {}
+    for e in index.list() { if e.stage == 0 and paths.fits(spec, e.path) { known[e.path] := e } }
+    if o.files == true { for path, e in known { before[path] := [e.mode, e.id] } } else {
+        alloc tree := start == none ? trees.EMPTY : commits.read(names.peel(start, "commit")).tree
+        trees.walk(tree, "", false, paths.chooser(spec), proc(path, mode, id) { if paths.fits(spec, path) { before[path] := [mode, id] } })
+    }
+    alloc all := {}
+    for path in dict_keys(before) { all[path] := true }
+    for path in dict_keys(known) { all[path] := true }
+    for path in cmd.sorted(dict_keys(all), proc(a, b) { return a < b }) {
+        alloc old := has_key(before, path) ? before[path] : [0, ids.NONE]
+        alloc new := has_key(known, path) ? [known[path].mode, known[path].id] : [0, ids.NONE]
+        if old[0] != modes.OTHER and new[0] != modes.OTHER { continue }
+        if o.cached != true and new[0] != 0 {
+            alloc about := work.info(path)
+            if about == none { new := [0, ids.NONE] } elif about.kind == "dir" { new := [modes.OTHER, work.other_head(path) ?? new[1]] } else { new := [work.mode_of(about, none), ids.of("blob", work.content(path, about))] }
+        }
+        if old[0] == new[0] and old[1] == new[1] { continue }
+        if new[0] == modes.OTHER {
+            if submodules.dir_of(path) == none { continue }
+            alloc s := submodules.by_path(path)
+            if s != none { if config.get(f"submodule.{s.name}.ignore", s.ignore) == "all" { continue } }
+        }
+        put_summary(path, old, new, most)
+    }
+}
+
+proc put_summary(path, old, new, most) {
+    alloc a := old[1] == ids.NONE ? "0000000" : old[1][:7]
+    alloc b := new[1] == ids.NONE ? "0000000" : new[1][:7]
+    alloc both := (old[0] == modes.OTHER or old[0] == 0) and (new[0] == modes.OTHER or new[0] == 0)
+    alloc lost := []
+    alloc list := none
+    if both and new[1] != ids.NONE and submodules.dir_of(path) != none {
+        for id in [old[1], new[1]] { if id != ids.NONE { if submodules.ask(path, ["cat-file", "-e", id + "^{commit}"], {stderr: "null"}).code != 0 { append(lost, id) } } }
+        if length(lost) == 0 { list := submodules.commits_between(path, old[1], new[1]) }
+    }
+    alloc between := both ? "..." : "->"
+    proc kind(mode) { return both or mode == 0 ? "" : mode == modes.OTHER ? "(submodule)" : "(blob)" }
+    cmd.line(f"* {shown(path)} {a}{kind(old[0])}{between}{b}{kind(new[0])}" + (list == none ? "" : f" ({length(list)})") + ":")
+    if length(lost) == 1 { cmd.line(f"  Warn: {shown(path)} doesn't contain commit {lost[0]}") } elif length(lost) == 2 { cmd.line(f"  Warn: {shown(path)} doesn't contain commits {lost[0]} and {lost[1]}") }
+    if list != none { for i, l in list { if most < 0 or i < most { cmd.line(l) } } }
+    cmd.line("")
+}
+
+# --- where the repositories are -------------------------------------------------------------------------------
+
+proc absorb(words) {
+    alloc o := read(words, "", "absorbgitdirs [<options>] [<path>...]")
+    for e in chosen(o.rest) { absorb_one(e.path) }
+}
+
+proc absorb_one(path) {
+    submodules.absorb(path, shown(path), st.quiet)
+    if submodules.dir_of(path) != none { inside(path, ["absorbgitdirs"]) }
+}

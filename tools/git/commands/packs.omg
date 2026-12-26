@@ -1,0 +1,261 @@
+;;;omg
+
+# tools/git/commands/packs.omg: pack-objects, index-pack, unpack-objects,
+# verify-pack
+
+import "../../unix/lib/cmd.omg" as cmd
+import "../config.omg" as config
+import "../gathering.omg" as gathering
+import "../ids.omg" as ids
+import "../index.omg" as index
+import "../locks.omg" as locks
+import "../meters.omg" as meters
+import "../modes.omg" as modes
+import "../names.omg" as names
+import "../options.omg" as options
+import "../packing.omg" as packing
+import "../packs.omg" as packs
+import "../refs.omg" as refs
+import "../repo.omg" as repo
+import "../say.omg" as say
+import "../sound.omg" as sound
+import "../store.omg" as store
+import "../unpacking.omg" as unpacking
+
+alloc PACK := "pack-objects --stdout [<options>] [< <ref-list> | < <object-list>]
+pack-objects [<options>] <base-name> [< <ref-list> | < <object-list>]"
+
+proc pack_objects(words) {
+    repo.need()
+    alloc o := options.read(words, "stdout revs all thin shallow q,quiet progress all-progress all-progress-implied window= depth= window-memory= threads= compression= reuse-delta reuse-object delta-base-offset include-tag non-empty local honor-pack-keep incremental unpacked reflog indexed-objects sparse", PACK)
+    if (o.stdout == true) == (length(o.rest) == 1) { say.usage(options.shown(PACK)) }
+    alloc tell := o.quiet != true and (o.progress == true or o.all_progress == true or cmd.is_terminal(2))
+    alloc how := packing.usual()
+    how.tell := tell
+    how.by_place := o.delta_base_offset == true
+    if o.window != none { how.window := int(o.window) }
+    if o.depth != none { how.depth := int(o.depth) }
+    if o.reuse_delta == false or o.reuse_object == false { how.reuse := false }
+    if o.reuse_object == false { how.reuse_whole := false }
+    alloc lines := o.all == true and cmd.is_terminal(0) ? [] : [l for l in store.split(bytes_to_string(cmd.all_of("-")), "\n") if l != ""]
+    alloc list := []
+    if o.revs == true or o.all == true or o.thin == true {
+        alloc wanted := []
+        alloc known := []
+        alloc not_this := false
+        for l in lines {
+            if l == "--not" {
+                not_this := not not_this
+                continue
+            }
+            alloc no := l[0] == "^"
+            alloc id := names.find(no ? l[1:] : l, "")
+            if id == none { say.die(f"bad revision '{l}'") }
+            append(no != not_this ? known : wanted, id)
+        }
+        if o.all == true { for r in refs.list("refs/") { append(wanted, r[1]) } }
+        if o.all == true and refs.id("HEAD") != none { append(wanted, refs.id("HEAD")) }
+        if o.indexed_objects == true {
+            index.load()
+            for e in index.list() { if e.mode != modes.OTHER { append(wanted, e.id) } }
+        }
+        if o.reflog == true { for name in ["HEAD", *[r[0] for r in refs.list("refs/")]] { for e in refs.log(name) { for id in [e.old, e.new] { if id != ids.NONE and store.has(id) { append(wanted, id) } } } } }
+        alloc found := gathering.find(wanted, known, none)
+        list := found.list
+        if o.include_tag == true {
+            # a tag goes along with what it stands for
+            for r in refs.list("refs/tags/") {
+                if store.kind(r[1]) == "tag" and not has_key(found.seen, r[1]) and has_key(found.seen, refs.peeled(r[1])[1]) {
+                    append(list, {id: r[1], kind: "tag", path: "", near: []})
+                }
+            }
+        }
+        if o.thin == true and length(known) > 0 { how.outside := proc(id) { return not has_key(found.seen, id) } }
+    } else {
+        alloc seen := {}
+        for l in lines {
+            alloc at := str_find(l, " ")
+            alloc id := at < 0 ? l : l[:at]
+            if not ids.is_id(id) { say.die(f"expected object ID, got garbage:\n {l}") }
+            if has_key(seen, id) { continue }
+            seen[id] := true
+            append(list, {id: id, kind: "", path: at < 0 ? "" : l[at + 1:], near: []})
+        }
+    }
+    if o.incremental == true or o.unpacked == true or o.local == true or o.honor_pack_keep == true { list := [x for x in list if is_wanted(x.id, o)] }
+    if length(list) == 0 and o.non_empty == true { return none }
+    if o.stdout == true {
+        alloc p := packing.Packer(list, how)
+        p.run(proc(b) { cmd.put(b) })
+        if tell { say.err(packing.told(p)) }
+        return none
+    }
+    cmd.line(packing.keep(list, how, repo.whole(o.rest[0])).name)
+}
+
+# Whether an object is to go into the new pack although it may be in others.
+proc is_wanted(id, o) {
+    alloc raw := ids.raw(id)
+    alloc mine := store.st.dirs[0]
+    for p in store.packed() {
+        p.open_index()
+        if p.find(raw) < 0 { continue }
+        if o.incremental == true or o.unpacked == true { return false }
+        if o.local == true and repo.above(p.path) != mine + "/pack" { return false }
+        if o.honor_pack_keep == true and file_exists(p.path + ".keep") { return false }
+    }
+    if o.local != true { return true }
+    for dir in store.st.dirs[1:] { if file_exists(store.loose(dir, id)) { return file_exists(store.loose(mine, id)) } }
+    return true
+}
+
+alloc INDEX := "index-pack [-v] [-o <index-file>] [--keep | --keep=<msg>] [--[no-]rev-index] [--verify] [--strict] (<pack-file> | --stdin [--fix-thin] [<pack-file>])"
+
+proc index_pack(words) {
+    alloc inside := repo.find()
+    alloc o := options.read(words, "v o= keep: rev-index verify strict: stdin fix-thin check-self-contained-and-connected threads= pack_header= max-input-size= progress-title= fsck-objects:", INDEX)
+    if o.stdin != true and length(o.rest) != 1 { say.usage(options.shown(INDEX)) }
+    alloc how := unpacking.usual()
+    how.tell := o.v == true
+    how.links := o.strict != none and o.strict != false
+    if how.links or o.fsck_objects != none and o.fsck_objects != false {
+        how.judge := sound.Judge("", true)
+        for said in [o.strict, o.fsck_objects] { if type_of(said) == 4 { how.judge.set(said) } }
+    }
+    how.outside := o.fix_thin == true and inside
+    if o.stdin == true {
+        if not inside { say.die("--stdin requires a git repository") }
+        how.more := from_input(o.max_input_size, true)
+        how.dir := store.st.dirs[0] + "/pack"
+        alloc r := take(how)
+        cmd.line((o.keep != none and o.keep != false ? "keep\t" : "pack\t") + (r.name ?? ids.NONE))
+        if o.keep != none and o.keep != false and r.name != none { locks.plain(f"{how.dir}/pack-{r.name}.keep", o.keep == true ? "" : o.keep + "\n") }
+        return none
+    }
+    if o.verify == true {
+        alloc name := repo.whole(o.rest[0])
+        if name[length(name) - 5:] == ".pack" { name := name[:length(name) - 5] }
+        try { check_pack(name) } except e { say.die(cmd.why(e)) }
+        return none
+    }
+    # the index for a pack that stands somewhere
+    alloc path := repo.whole(o.rest[0])
+    alloc to := o.o != none ? repo.whole(o.o) : path[length(path) - 5:] == ".pack" ? path[:length(path) - 5] + ".idx" : say.die("packfile name '" + o.rest[0] + "' does not end with '.pack'")
+    alloc h := none
+    try { h := file_open(path, "rb") } except e { say.die(f"could not open '{path}' for reading: {cmd.why(e)}") }
+    how.more := proc() { return file_read(h, 1_048_576) }
+    how.dir := repo.above(to)
+    how.index_only := to
+    alloc r := take(how)
+    file_close(h)
+    if o.keep != none and o.keep != false { locks.plain(path[:length(path) - 5] + ".keep", o.keep == true ? "" : o.keep + "\n") }
+    cmd.line(r.name)
+}
+
+proc take(how) { try { return unpacking.take(how) } except e { say.die(cmd.why(e)) } }
+
+# What comes on standard input, in pieces.
+proc from_input(most, telling) {
+    alloc h := file_open("/dev/stdin", "rb")
+    alloc limit := most == none ? 0 : config.number(most) ?? 0
+    alloc sum := {bytes: 0}
+    return proc() {
+        alloc b := file_read(h, 262_144)
+        sum.bytes += length(b)
+        if limit > 0 and sum.bytes > limit { say.die("pack exceeds maximum allowed size" + (telling ? f" ({meters.size(limit)})" : "")) }
+        return b
+    }
+}
+
+alloc UNPACK := "unpack-objects [-n] [-q] [-r] [--strict]"
+
+proc unpack_objects(words) {
+    repo.need()
+    alloc o := options.read(words, "n q r strict: max-input-size= pack_header=", UNPACK)
+    if length(o.rest) > 0 { say.usage(options.shown(UNPACK)) }
+    alloc how := unpacking.usual()
+    how.more := from_input(o.max_input_size, false)
+    how.dir := store.st.dirs[0] + "/pack"
+    how.few := 0x100000000
+    how.outside := true
+    how.tell := o.q != true and cmd.is_terminal(2)
+    how.keep := o.n != true
+    if how.keep and o.strict != none and o.strict != false {
+        how.links := true
+        how.judge := sound.Judge("", true)
+        if type_of(o.strict) == 4 { how.judge.set(o.strict) }
+    }
+    take(how)
+}
+
+alloc VERIFY := "verify-pack [-v | --verbose] [-s | --stat-only] [--] <pack>.idx..."
+
+proc verify_pack(words) {
+    repo.find()
+    alloc o := options.read(words, "v,verbose s,stat-only object-format=", VERIFY)
+    if length(o.rest) == 0 { say.usage(options.shown(VERIFY)) }
+    for name in o.rest {
+        alloc path := repo.whole(name)
+        for end in [".idx", ".pack"] { if path[length(path) - length(end):] == end { path := path[:length(path) - length(end)] } }
+        alloc good := true
+        try { check_pack(path) } except e {
+            say.error(cmd.why(e))
+            good := false
+        }
+        if o.verbose == true or o.stat_only == true {
+            if good { list_pack(path, o.stat_only != true) }
+            if o.verbose == true { cmd.line(f"{path}.pack: {good ? "ok" : "bad"}") }
+        }
+        if not good { cmd.st.code := 1 }
+    }
+}
+
+# Unpacks everything in it, and compares the names with those in the index.
+proc check_pack(path) {
+    alloc p := packs.Pack(path)
+    p.open_index()
+    alloc b := p.index
+    if ids.sum([b[:length(b) - 20]]) != b[length(b) - 20:] { raise(f"{path}.idx is damaged") }
+    alloc how := unpacking.usual()
+    alloc h := file_open(path + ".pack", "rb")
+    how.more := proc() { return file_read(h, 1_048_576) }
+    how.dir := repo.above(path)
+    how.keep := false
+    alloc count := {n: 0}
+    how.each := proc(kind, content, id) {
+        if p.find(ids.raw(id)) < 0 { raise(f"{id} is in {path}.pack but not in its index") }
+        count.n += 1
+    }
+    unpacking.take(how)
+    file_close(h)
+    if count.n != p.count { raise(f"{path}.idx names {p.count} objects, but there are {count.n}") }
+}
+
+proc list_pack(path, names_too) {
+    alloc p := packs.Pack(path)
+    alloc chains := {}
+    alloc depth := {}
+    alloc longest := 0
+    alloc whole := 0
+    for pair in p.in_order() {
+        alloc [at, i] := pair
+        alloc h := p.head(at)
+        alloc id := p.name(i)
+        alloc end := p.at_place(at)[1]
+        alloc text := f"{id} "
+        alloc d := 0
+        alloc about := p.about(at, store.look)
+        text += f"{about[0]}{list_join([" " for _ in length(about[0])..6], "")} {h.size} {end - at} {at}"
+        if h.kind > 4 {
+            alloc base := h.name ?? p.name(p.at_place(h.base)[0])
+            d := (has_key(depth, base) ? depth[base] : 0) + 1
+            text += f" {d} {base}"
+            chains[f"{d}"] := (has_key(chains, f"{d}") ? chains[f"{d}"] : 0) + 1
+            if d > longest { longest := d }
+        } else { whole += 1 }
+        depth[id] := d
+        if names_too { cmd.line(text) }
+    }
+    if whole > 0 { cmd.line(f"non delta: {whole} object{whole == 1 ? "" : "s"}") }
+    for d in 1..=longest { if has_key(chains, f"{d}") { cmd.line(f"chain length = {d}: {chains[f"{d}"]} object{chains[f"{d}"] == 1 ? "" : "s"}") } }
+}

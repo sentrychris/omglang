@@ -1,0 +1,296 @@
+;;;omg
+
+# tools/git/repo.omg: which repository this is about
+#
+# A repository is a folder, mostly ".git" in the folder with the files that
+# people work on. This program cannot change its own folder, so all paths in
+# it are whole ones; `prefix` is where the user stands below the work folder,
+# "" or with "/" at the end.
+
+import "../lib/deflate.omg" as deflate
+import "../unix/lib/who.omg" as who
+import "config.omg" as config
+import "say.omg" as say
+import "store.omg" as store
+
+# `dir` is this repository's own folder and `common` the one that it shares
+# with others: they differ when it has several work folders.
+alloc st := {dir: none, common: none, work: none, bare: false, prefix: "", cwd: "", asked: none, asked_work: none, index: none, literal: false, above: "", standing: ""}
+
+proc start() { if st.cwd == "" { st.cwd := current_dir } }
+
+# A path as the user typed it, as a whole one without "." and "..".
+proc whole(path) { return tidy(path != "" and path[0] == "/" ? path : st.cwd + "/" + path) }
+
+proc tidy(path) {
+    alloc out := []
+    for part in store.split(path, "/") {
+        if part == "" or part == "." { continue }
+        if part == ".." { if length(out) > 0 { list_pop(out) } } else { append(out, part) }
+    }
+    return "/" + list_join(out, "/")
+}
+
+# The same with links followed, as far as there is something.
+proc real(path) {
+    path := tidy(path)
+    alloc parts := store.split(path[1:], "/")
+    alloc at := ""
+    alloc hops := 0
+    loop length(parts) > 0 {
+        alloc part := list_pop(parts, 0)
+        if part == "" { continue }
+        if part == ".." {
+            loop at != "" and at[length(at) - 1] != "/" { at := at[:length(at) - 1] }
+            if at != "" { at := at[:length(at) - 1] }
+            continue
+        }
+        alloc next := at + "/" + part
+        alloc about := none
+        try { about := file_info(next) } except e { }
+        if about != none and about.kind == "link" and hops < 40 {
+            hops += 1
+            alloc to := link_target(next)
+            if to[0] == "/" { at := "" }
+            parts := [*store.split(to, "/"), *parts]
+        } else {
+            at := next
+        }
+        parts := [p for p in parts if p != "."]
+    }
+    return at == "" ? "/" : at
+}
+
+proc above(path) {
+    alloc at := length(path) - 1
+    loop at > 0 and path[at] != "/" { at -= 1 }
+    return at <= 0 ? "/" : path[:at]
+}
+
+proc last_part(path) {
+    alloc at := length(path)
+    loop at > 0 and path[at - 1] != "/" { at -= 1 }
+    return path[at:]
+}
+
+proc is_repository(dir) {
+    if not is_dir(dir) { return false }
+    alloc head := none
+    try { head := file_info(dir + "/HEAD") } except e { return false }
+    if head == none { return false }
+    if head.kind == "file" {
+        alloc text := trimmed(read_file(dir + "/HEAD"))
+        if text[:4] != "ref:" and length(text) != 40 { return false }
+    }
+    alloc common := shared(dir)
+    return is_dir(common + "/refs") and (is_dir(common + "/objects") or env_get("GIT_OBJECT_DIRECTORY") != none)
+}
+
+proc trimmed(text) {
+    alloc end := length(text)
+    loop end > 0 and (text[end - 1] == "\n" or text[end - 1] == "\r" or text[end - 1] == " ") { end -= 1 }
+    return text[:end]
+}
+
+# The folder with what several work folders share.
+proc shared(dir) {
+    alloc said := env_get("GIT_COMMON_DIR")
+    if said != none { return whole(said) }
+    if not file_exists(dir + "/commondir") { return dir }
+    alloc path := trimmed(read_file(dir + "/commondir"))
+    return tidy(path[0] == "/" ? path : dir + "/" + path)
+}
+
+# Where the file `.git` leads, which stands for a folder.
+proc led_by(path) {
+    alloc text := trimmed(read_file(path))
+    if text[:8] != "gitdir: " { say.die(f"invalid gitfile format: {path}") }
+    alloc to := text[8:]
+    to := tidy(to[0] == "/" ? to : above(path) + "/" + to)
+    if not is_repository(to) { say.die(f"not a git repository: {to}") }
+    return to
+}
+
+# Whether it is safe to believe what a repository says: its settings can name
+# programs. That of somebody else is only read if the user agreed to it.
+proc is_ours(path) {
+    alloc me := who.me().uid
+    alloc owner := file_info(path, true).uid
+    if owner == me { return true }
+    alloc sudo := env_get("SUDO_UID")
+    if me == 0 and sudo != none and sudo == f"{owner}" { return true }
+    config.load(none, none)
+    alloc yes := false
+    for dir in config.all("safe.directory") {
+        if dir == none or dir == "" { yes := false } elif dir == "*" or tidy(config.spread(dir)) == path { yes := true }
+    }
+    return yes
+}
+
+proc check_owner(dir, work) {
+    for path in work == none ? [dir] : [work, dir] {
+        if not is_ours(path) {
+            alloc name := work ?? dir
+            say.die(f"detected dubious ownership in repository at '{name}'\nIf you trust its owner, say so with:\n\n\tgit config --global --add safe.directory {name}")
+        }
+    }
+}
+
+# Looks for the repository. Returns false if there is none.
+proc find() {
+    start()
+    if st.dir != none { return true }
+    alloc dir := st.asked ?? env_get("GIT_DIR")
+    alloc work := st.asked_work ?? env_get("GIT_WORK_TREE")
+    if dir != none {
+        dir := whole(dir)
+        if file_exists(dir) and not is_dir(dir) { dir := led_by(dir) }
+        if not is_repository(dir) { say.die(f"not a git repository: '{st.asked ?? env_get("GIT_DIR")}'") }
+        open(dir, none)
+        if work != none { st.work := whole(work) } elif said("core.worktree") != none { st.work := by_setting(dir) } elif not is_bare() or st.bare { st.work := st.bare ? none : st.cwd }
+        st.bare := st.work == none
+        place()
+        return true
+    }
+    alloc ends := env_get("GIT_CEILING_DIRECTORIES")
+    alloc stop := {}
+    if ends != none { for path in store.split(ends, ":") { if path != "" { stop[real(path)] := true } } }
+    alloc at := st.cwd
+    loop true {
+        alloc inner := at == "/" ? "/.git" : at + "/.git"
+        alloc found := none
+        if is_dir(inner) { if is_repository(inner) { found := inner } } elif file_exists(inner) { found := led_by(inner) }
+        if found != none {
+            check_owner(found, at)
+            open(found, at)
+            if work != none { st.work := whole(work) } elif said("core.worktree") != none { st.work := by_setting(found) } elif is_bare() { st.work := none }
+            st.bare := st.work == none
+            place()
+            return true
+        }
+        if is_repository(at) {
+            check_owner(at, none)
+            # one that came with the files of somebody else can bring settings
+            # that start programs; only settings from outside count here
+            if last_part(at) != ".git" {
+                config.load(none, none)
+                if config.small(config.get("safe.barerepository", "all")) == "explicit" { say.die(f"cannot use bare repository '{at}' (safe.bareRepository is 'explicit')") }
+            }
+            open(at, none)
+            # inside of ".git" there is no work folder, but the repository has one
+            st.bare := config.yes("core.bare", last_part(at) != ".git")
+            st.work := work == none ? none : whole(work)
+            place()
+            return true
+        }
+        if at == "/" or has_key(stop, above(at)) { return false }
+        alloc dev := file_info(at, true).dev
+        if file_info(above(at), true).dev != dev and not config.is_yes_word(env_get("GIT_DISCOVERY_ACROSS_FILESYSTEM")) {
+            st.asked := at
+            return false
+        }
+        at := above(at)
+    }
+}
+
+# Where the files of the first work folder are, and whether there is one at all,
+# says nothing about the others.
+proc said(name) { return st.dir == st.common ? config.get(name, none) : config.own(name) }
+
+proc is_bare() { return config.truth(said("core.bare") ?? "false") == true }
+
+proc by_setting(dir) {
+    alloc path := said("core.worktree")
+    return tidy(path[0] == "/" ? path : dir + "/" + path)
+}
+
+proc place() {
+    st.prefix := ""
+    if st.work == none { return none }
+    alloc work := st.work == "/" ? "" : st.work
+    if st.cwd == st.work { return none }
+    if st.cwd[:length(work) + 1] == work + "/" { st.prefix := st.cwd[length(work) + 1:] + "/" } else {
+        alloc a := real(st.cwd)
+        alloc b := real(st.work)
+        if a[:length(b) + 1] == b + "/" { st.prefix := a[length(b) + 1:] + "/" }
+    }
+}
+
+proc open(dir, work) {
+    st.dir := dir
+    st.common := shared(dir)
+    st.work := work
+    config.load(st.dir, st.common)
+    alloc version := config.count("core.repositoryformatversion", 0)
+    if version > 1 { say.die(f"Expected git repo version <= 1, found {version}") }
+    if version == 0 {
+        for what in ["objectformat", "refstorage"] { if config.has("extensions." + what) { say.die(f"repo version is 0, but v1-only extension found:\n\t{what}") } }
+    } else {
+        for name in dict_keys(config.by_name()) {
+            if name[:11] != "extensions." { continue }
+            alloc what := name[11:]
+            alloc value := config.get(name, "")
+            if (what == "objectformat" and value == "sha1") or (what == "refstorage" and value == "files") or what == "worktreeconfig" or what == "noop" or what == "preciousobjects" or what == "partialclone" { continue }
+            say.die(what == "objectformat" or what == "refstorage" ? f"this git does not know repositories with '{name} = {value}'" : f"unknown repository extension found:\n\t{what}")
+        }
+    }
+    store.open(env_get("GIT_OBJECT_DIRECTORY") == none ? st.common + "/objects" : whole(env_get("GIT_OBJECT_DIRECTORY")))
+    if not config.yes("core.usereplacerefs", true) { store.st.plain := true }
+    alloc level := config.level("core.loosecompression")
+    if level >= 0 { store.st.level := deflate.places(level) }
+}
+
+# For the few commands that also work where there is no repository.
+proc outside() {
+    config.load(none, none)
+    st.work := st.cwd
+    st.prefix := ""
+}
+
+proc need() {
+    if find() { return none }
+    if st.asked != none {
+        say.die(f"not a git repository (or any parent up to mount point {st.asked})\nStopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).")
+    }
+    say.die("not a git repository (or any of the parent directories): .git")
+}
+
+proc need_work() {
+    need()
+    if st.work == none { say.die("this operation must be run in a work tree") }
+}
+
+# A file in the repository's folder.
+proc file(name) { return st.dir + "/" + name }
+
+proc index_file() { return env_get("GIT_INDEX_FILE") == none ? st.dir + "/index" : whole(env_get("GIT_INDEX_FILE")) }
+
+# A path that counts from the work folder, as a whole one.
+proc in_work(path) { return st.work == "/" ? "/" + path : st.work + "/" + path }
+
+# A path of the work folder as seen from where the user stands.
+proc from_here(path) { return st.above == "" ? relative(path, st.prefix) : relative(st.above + path, st.standing) }
+
+proc relative(path, prefix) {
+    if prefix == "" { return path }
+    if path[:length(prefix)] == prefix { return path == prefix ? "./" : path[length(prefix):] }
+    alloc same := 0                    # up to the last "/" that both have
+    alloc i := 0
+    loop i < length(path) and i < length(prefix) and path[i] == prefix[i] {
+        i += 1
+        if path[i - 1] == "/" { same := i }
+    }
+    alloc out := ""
+    for c in prefix[same:] { if c == "/" { out += "../" } }
+    # the folder itself
+    if path + "/" == prefix[:length(path) + 1] and path != "" {
+        out := ""
+        for c in prefix[length(path) + 1:] { if c == "/" { out += "../" } }
+        return out == "" ? "./" : out
+    }
+    return out + path[same:]
+}
+
+# A file of the repository as it is shown to the user: from the work folder
+# when it is in it.
+proc relative_file(path) { return st.cwd == st.work and path[:length(st.work) + 1] == st.work + "/" ? path[length(st.work) + 1:] : path }
