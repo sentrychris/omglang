@@ -43,7 +43,7 @@ sudo cryptsetup open /dev/sdb3 omgos          # or: losetup -P -f --show disk.im
 
 Linux does not know OMGFS, so that gives the decrypted partition and not yet the files.
 
-What `cryptsetup luksFormat` makes can be opened here, if it is AES-XTS with 256 bits (`--key-size 512`) and Argon2id, which it takes by itself, with 512 or 4096 bytes encrypted together (`--sector-size`). Here that is as many as a sector of the disk has; `cryptsetup` often takes 4096 on a disk with sectors of 512 bytes too. Others are refused with a reason. A password that was made with much memory (`--pbkdf-memory`, which `cryptsetup` chooses by itself, up to 1 GiB) can only be tried on a computer that has twice as much.
+What `cryptsetup luksFormat` makes can be opened here, if it is AES-XTS with 256 bits (`--key-size 512`) and Argon2id, which it takes by itself, or Argon2i, which it took before version 2.4, with 512 or 4096 bytes encrypted together (`--sector-size`). Here that is as many as a sector of the disk has; `cryptsetup` often takes 4096 on a disk with sectors of 512 bytes too. Others are refused with a reason, but [`omg-mount`](../foreign/README.md) can read many of them. A password that was made with much memory (`--pbkdf-memory`, which `cryptsetup` chooses by itself, up to 1 GiB) can only be tried on a computer that has twice as much.
 
 ## An encrypted disk by hand
 
@@ -81,4 +81,4 @@ To look at the screen that asks without starting anything: `unlock --root DIR` o
 
 - Encrypting or decrypting a disk that has files on it.
 - Anything that notices a changed disk or a changed kernel.
-- Sectors of 4,096 bytes, and other ciphers than AES-XTS and Argon2id.
+- Other ciphers than AES-XTS, and other ways to a key than Argon2.

@@ -719,6 +719,8 @@ if command -v cryptsetup >/dev/null; then
     assert_eq "what cryptsetup makes is opened here" "0" "$("$OS_W/crypt_test" open "$OS_W/luks.img" "made on Linux")"
     printf 'made on Linux' | cryptsetup luksFormat --batch-mode --type luks2 --key-size 512 --sector-size 4096 "${os_fast[@]}" --key-file - "$OS_W/luks.img" 2>&1
     assert_eq "with sectors of 4096 bytes as well" "0" "$("$OS_W/crypt_test" open "$OS_W/luks.img" "made on Linux")"
+    printf 'made on Linux' | cryptsetup luksFormat --batch-mode --type luks2 --key-size 512 --sector-size 512 "${os_fast[@]/argon2id/argon2i}" --key-file - "$OS_W/luks.img" 2>&1
+    assert_eq "and with Argon2i, as Linux did it until 2021" "0" "$("$OS_W/crypt_test" open "$OS_W/luks.img" "made on Linux")"
 elif [ -n "${OMG_OS_REQUIRE_QEMU:-}" ]; then
     fail "cryptsetup is installed" "OMG_OS_REQUIRE_QEMU is set and it is not there"
 else
