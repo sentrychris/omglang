@@ -400,7 +400,10 @@ is in `tools/gb/ACCURACY.md`; `tests/gb/test_roms.py` runs those for the
 Game Boy (they are not in the repository), and `tests/gb/run_rom.omg` plays
 any ROM without a window and writes its pictures and sound. A change to a
 core must not lose any of them. `tests/gb/broken.omg SEED ROUNDS [ROM...]`
-damages ROMs, saves and saved states and must find no error. Docs:
+damages ROMs, saves and saved states and must find no error.
+`tests/gb/random_code.omg SEED ROUNDS` runs random ARM and THUMB code on the
+fast path of the GBA's processor (`cpu_run`) and in single steps
+(`exec_arm`, `exec_thumb`): a change to an instruction goes into both. Docs:
 `tools/gb/README.md`.
 
 ## Bare-metal 64-bit x86-64 operating system: `tools/os/`

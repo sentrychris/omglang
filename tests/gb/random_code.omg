@@ -1,0 +1,361 @@
+;;;omg
+
+# Random programs for the GBA, run twice: by the fast part of the emulator
+# (cpu_run, which keeps code it has read) and one instruction at a time. Both
+# must end with the same registers and the same memory.
+#
+#   random_code SEED ROUNDS
+#
+# A program copies blocks of random ARM and THUMB code to RAM, or runs them in
+# the cartridge, changes some of their instructions and runs them again. The
+# values and shifts are often the extreme ones, where a sum can become too
+# large. In half of the programs a timer interrupts all the time. The others
+# must take the same time, too: with interrupts it may differ, because single
+# steps see the timers a few cycles later, after the fetch of the instruction.
+
+import "../../tools/gb/gba_core.omg" as gba
+
+alloc RESULTS := 0x02008000
+alloc PARTS := 8
+alloc END := 0x08000000 + 0x1000 + PARTS * 0x200
+alloc ALWAYS := 14 << 28
+
+alloc seed := 1
+alloc interrupts := false
+
+# a number from 0 to n - 1
+proc random(n) {
+    seed := (seed * 1103515245 + 12345) & 0x7FFFFFFF
+    return (seed >> 8) % n
+}
+
+proc one_of(items) { return items[random(length(items))] }
+
+proc value() {
+    if random(5) < 3 {
+        return one_of([0xFFFFFFFF, 0xFFFFFFFE, 0x80000000, 0xC0000000, 0x7FFFFFFF, 0xFFFF8000, 0xFFFFFF80, 0, 1, 2, 31, 32, 33, 0xFF, 0x100, 0x8000, 0xFFFF, 0x80000001])
+    }
+    return random(0x10000) << 16 | random(0x10000)
+}
+
+proc amount() {
+    if random(5) < 2 { return one_of([0, 1, 30, 31]) }
+    return random(32)
+}
+
+proc condition() {
+    if random(3) == 0 { return random(14) << 28 }
+    return ALWAYS
+}
+
+# One ARM instruction that writes only r0 to r(top - 1). r10 and r11 point to
+# memory that it may use.
+proc arm(top) {
+    alloc c := condition()
+    alloc k := random(100)
+    alloc rd := random(top)
+    alloc b := 10 + random(2)
+    if k < 58 {                                 # calculating
+        alloc op := random(16)
+        alloc s := random(2)
+        alloc rn := one_of([random(10), random(13), 15])
+        alloc operand := 0x02000000 | random(4096)
+        k := random(10)
+        if k < 5 {
+            operand := amount() << 7 | random(4) << 5 | one_of([random(13), random(13), 15])
+        } elif k < 7 {
+            operand := random(10) << 8 | random(4) << 5 | 16 | random(13)
+            if rn == 15 { rn := 0 }
+        }
+        if op >= 8 and op < 12 {
+            s := 1
+            rd := 0
+        }
+        return c | operand | op << 21 | s << 20 | rn << 16 | rd << 12
+    }
+    if k < 66 {                                 # MUL, MLA
+        alloc add := random(2)
+        return c | add << 21 | random(2) << 20 | rd << 16 | (random(10) * add) << 12 | random(10) << 8 | 0x90 | random(10)
+    }
+    if k < 74 {                                 # the long ones
+        return c | 0x00800000 | random(4) << 21 | random(2) << 20 | rd << 16 | ((rd + 1 + random(top - 1)) % top) << 12 | random(10) << 8 | 0x90 | random(10)
+    }
+    if k < 84 {                                 # words and bytes
+        return c | 0x05000000 | random(8) << 20 & 0x00500000 | random(2) << 23 | b << 16 | rd << 12 | random(0x200)
+    }
+    if k < 91 {                                 # half words
+        alloc load := random(2)
+        return c | 0x01400090 | random(2) << 23 | load << 20 | b << 16 | rd << 12 | random(16) << 8 | (1 + random(3) * load) << 5 | random(16)
+    }
+    if k < 96 {                                 # blocks
+        alloc load := random(2)
+        return c | 0x08000000 | random(4) << 23 | load << 20 | b << 16 | 1 + random((1 << top) - 1)
+    }
+    if k < 98 { return c | 0x01000090 | random(2) << 22 | b << 16 | rd << 12 | random(10) }       # SWP
+    if k < 99 { return c | 0x010F0000 | rd << 12 }                                                # MRS
+    return c | 0x0328F200 | random(16)                                                            # MSR
+}
+
+# One THUMB instruction. r6 and r7 point to memory.
+proc thumb(top) {
+    alloc rd := random(top)
+    alloc k := random(100)
+    if k < 15 { return random(3) << 11 | amount() << 6 | random(8) << 3 | rd }
+    if k < 27 { return 0x1800 | random(4) << 9 | random(8) << 6 | random(8) << 3 | rd }
+    if k < 40 { return 0x2000 | random(4) << 11 | rd << 8 | random(256) }
+    if k < 64 { return 0x4000 | random(16) << 6 | random(8) << 3 | rd }
+    if k < 70 { return 0x4400 | random(3) << 8 | random(2) << 6 | random(8) << 3 | rd }
+    if k < 73 { return 0x4800 | rd << 8 | random(16) }
+    if k < 93 { return one_of([0x6000, 0x6800, 0x7000, 0x7800, 0x8000, 0x8800]) | random(32) << 6 | (6 + random(2)) << 3 | rd }
+    if k < 97 { return 0xA000 | random(2) << 11 | rd << 8 | random(256) }
+    return 0xB000 | random(2) << 7 | random(4)
+}
+
+# Loads and stores that move their base (r12, or r6 and r7).
+proc arm_moving(top) {
+    alloc c := condition()
+    alloc rd := random(top)
+    alloc base := ALWAYS | 0x0280C000 | (10 + random(2)) << 16 | random(256)
+    alloc up := random(2) << 23
+    alloc how := one_of([0, 0x01200000])        # behind it, or in front and written back
+    alloc load := random(2)
+    alloc k := random(4)
+    if k == 0 { return [base, c | 0x04000000 | how | up | random(2) << 22 | load << 20 | 12 << 16 | rd << 12 | random(256)] }
+    if k == 1 {
+        alloc i := random(top)
+        return [ALWAYS | 0x02000000 | i << 16 | i << 12 | random(256), base, c | 0x06000000 | how | up | random(2) << 22 | load << 20 | 12 << 16 | rd << 12 | random(3) << 7 | i]
+    }
+    if k == 2 { return [base, c | how | up | 0x00400090 | load << 20 | 12 << 16 | rd << 12 | random(16) << 8 | (1 + random(3) * load) << 5 | random(16)] }
+    return [base, c | 0x08200000 | random(4) << 23 | load << 20 | 12 << 16 | 1 + random((1 << top) - 1)]
+}
+
+proc bits_in(v) {
+    alloc n := 0
+    loop v != 0 {
+        n += v & 1
+        v := v >> 1
+    }
+    return n
+}
+
+proc thumb_moving(top) {
+    alloc b := 6 + random(2)
+    alloc list := 1 + random((1 << top) - 1)
+    alloc k := random(4)
+    if k == 0 { return [0xB400 | list, 0x1800 | random(0x800) & 0x7F8 | random(5), 0xBC00 | list] }
+    if k == 1 { return [one_of([0xC000, 0xC800]) | b << 8 | list, 0x3800 | b << 8 | 4 * bits_in(list)] }
+    if k == 2 {
+        alloc i := random(top)
+        return [0x2000 | i << 8 | random(256), 0x5000 | random(8) << 9 | i << 6 | b << 3 | random(top)]
+    }
+    return [one_of([0x9000, 0x9800]) | random(top) << 8 | random(64)]
+}
+
+proc some(is_thumb, top_arm, top_thumb) {
+    if random(6) == 0 {
+        if is_thumb { return thumb_moving(top_thumb) }
+        return arm_moving(top_arm)
+    }
+    if is_thumb { return [thumb(top_thumb)] }
+    return [arm(top_arm)]
+}
+
+# A block of about n instructions with jumps over a few of them and loops.
+proc block(is_thumb, n) {
+    alloc out := []
+    loop length(out) < n {
+        alloc k := random(100)
+        alloc inner := []
+        if k < 12 {
+            for i in 0..1 + random(4) { inner := inner + some(is_thumb, 10, 6) }
+            if is_thumb { out := out + [0xD000 | random(14) << 8 | length(inner) - 1] + inner }
+            else { out := out + [random(14) << 28 | 0x0A000000 | length(inner) - 1] + inner }
+        } elif k < 18 {
+            for i in 0..1 + random(6) { inner := inner + some(is_thumb, 8, 5) }
+            alloc back := 0 - length(inner) - 3
+            if is_thumb { out := out + [0x2500 | 1 + random(30)] + inner + [0x3D01, 0xD100 | back & 0xFF] }
+            else { out := out + [0xE3A08001 + random(30)] + inner + [0xE2588001, 0x1A000000 | back & 0xFFFFFF] }
+        } else {
+            out := out + some(is_thumb, 10, 6)
+        }
+    }
+    return out
+}
+
+# May this instruction be changed without breaking a loop?
+proc plain(is_thumb, w) {
+    if is_thumb {
+        alloc top := w >> 12
+        return top == 0 or top == 1 or top == 4 or top == 6 or top == 7 or top == 8 or top == 10
+    }
+    if (w >> 25 & 7) == 5 or (w >> 16 & 15) == 12 or (w >> 12 & 15) == 12 { return false }
+    return w != 0xE2588001 and (w & 0xFFFFF000) != 0xE3A08000 and (w & 0x0FE00000) != 0x02000000
+}
+
+alloc rom := bytes_repeat(0, 0x20000)
+
+proc put16(at, v) {
+    rom[at] := v & 255
+    rom[at + 1] := v >> 8 & 255
+}
+
+proc put32(at, v) {
+    put16(at, v & 0xFFFF)
+    put16(at + 2, v >> 16)
+}
+
+# Code that loads its constants from words behind it: a constant is a list of
+# the register and the value.
+proc put_code(at, code) {
+    alloc words := at + 4 * length(code)
+    for x in code {
+        if type_of(x) == 5 {
+            put32(at, 0xE59F0000 | x[0] << 12 | words - at - 8)
+            put32(words, x[1])
+            words += 4
+        } else {
+            put32(at, x)
+        }
+        at += 4
+    }
+}
+
+proc make_program() {
+    for i in 0..length(rom) { rom[i] := 0 }
+    for i in 0..0x200 { put32(0x6000 + 4 * i, value()) }
+    rom[0xB2] := 0x96
+    put32(0, 0xEA00002E)
+    # the handler of the interrupt: says that it was here, and spoils r0 to r3 and r12
+    put_code(0x400, [
+        0xE3A03301, 0xE2833C02, 0xE1D300B2, 0xE1C300B2, 0xE2433C02, 0xE5131008, 0xE1811000, 0xE5031008,
+        0xE3A0C000, 0xE1B00000, 0xE3E01000, 0xE12FFF1E,
+    ])
+    alloc enable := 0
+    interrupts := random(2) == 0
+    if interrupts { enable := 1 }
+    put_code(0xC0, [
+        [0, 0x08000400], [1, 0x03007FFC], 0xE5810000,
+        [0, 0x04000000], [1, 0x00C00000 | 0x10000 - one_of([310, 401, 523, 1000, 3001])], 0xE5801100,
+        [1, 0x00800000], 0xE5801108, [1, 0x00840000], 0xE580110C,       # timers 2 and 3 measure the time
+        [1, 8], 0xE5801200, [1, enable], 0xE5801208,
+        [12, 0x08001000], 0xE12FFF1C,
+    ])
+    alloc homes := [0x03002000, 0x03004000 + 4 * random(64), 0x02002000 + 4 * random(32), 0x08008000]
+    alloc blocks := [none, none, none, none]
+    for part in 0..PARTS {
+        alloc h := random(4)
+        alloc code := []
+        if blocks[h] == none or (h != 3 and random(3) == 0) {           # a new block, copied to its place
+            alloc is_thumb := random(2) == 1
+            alloc words := block(is_thumb, 8 + random(60))
+            alloc from := 0x8000
+            if h != 3 { from := 0xA000 + part * 0x800 }
+            for i in 0..length(words) {
+                if is_thumb { put16(from + 2 * i, words[i]) } else { put32(from + 4 * i, words[i]) }
+            }
+            if is_thumb { put16(from + 2 * length(words), 0x4770) } else { put32(from + 4 * length(words), 0xE12FFF1E) }
+            blocks[h] := [is_thumb, words]
+            alloc size := length(words) + 1
+            if h != 3 {
+                if random(2) == 0 {
+                    code := [[0, 0x08000000 + from], [1, homes[h]], [2, 0x84000000 + size], [3, 0x040000D4], 0xE8830007]
+                } else {
+                    code := [[0, 0x08000000 + from], [1, homes[h]], [2, size], 0xE4903004, 0xE4813004, 0xE2522001, 0x1AFFFFFB]
+                }
+            }
+        } elif h != 3 {                                                 # some of its instructions change
+            for i in 0..1 + random(5) {
+                alloc is_thumb := blocks[h][0]
+                alloc at := random(length(blocks[h][1]))
+                if plain(is_thumb, blocks[h][1][at]) {
+                    alloc new := 0
+                    if is_thumb { new := thumb(5) } else { new := arm(8) }
+                    blocks[h][1][at] := new
+                    if is_thumb { code := code + [[0, new], [1, homes[h] + 2 * at], 0xE1C100B0] }
+                    else { code := code + [[0, new], [1, homes[h] + 4 * at], 0xE5810000] }
+                }
+            }
+        }
+        alloc to := homes[h]
+        alloc regs := []
+        for i in 0..12 { regs := regs + [value()] }
+        regs[10] := 0x02001000 + random(4)
+        regs[11] := 0x03001000 + random(4)
+        if blocks[h][0] {
+            to += 1
+            regs[6] := 0x02001000 + random(3)
+            regs[7] := 0x03001000 + random(3)
+        }
+        for i in 0..12 { put32(0x800 + part * 48 + 4 * i, regs[i]) }
+        code := code + [
+            [12, 0x08000800 + part * 48], 0xE89C0FFF, 0xE328F200 | random(16), [13, 0x03006800],
+            [12, to], 0xE1A0E00F, 0xE12FFF1C,
+            0xE10FC000, [14, RESULTS + 64 * part], 0xE88E3FFF,                                    # its registers
+            [0, 0x04000108], 0xE1D010B0, 0xE1D020B4, 0xE1812802, 0xE58E2038,                      # and the time
+            [12, 0x08001000 + (part + 1) * 0x200], 0xE12FFF1C,
+        ]
+        put_code(0x1000 + part * 0x200, code)
+    }
+    put32(END - 0x08000000, 0xEAFFFFFE)
+}
+
+proc run(fast) {
+    gba.load_rom(rom[0:length(rom)])
+    alloc n := 0
+    if fast {
+        loop gba.get_pc() != END and n < 200 {
+            gba.step_frame_opts(false, false)
+            n += 1
+        }
+    } else {
+        loop gba.get_pc() != END and n < 5000000 {
+            gba.step_instruction()
+            n += 1
+        }
+    }
+    alloc out := [gba.get_pc()]
+    for i in 0..PARTS * 16 {
+        alloc v := gba.read32(RESULTS + 4 * i)
+        if i % 16 == 14 and interrupts { v := 0 }                       # the time
+        out := out + [v]
+    }
+    alloc sum := 0
+    for i in 0..0x1800 {
+        sum := (sum * 31 + gba.read32(0x02000000 + 4 * i)) & 0xFFFFFFFF
+        sum := (sum * 31 + gba.read32(0x03000000 + 4 * i)) & 0xFFFFFFFF
+    }
+    return out + [sum]
+}
+
+proc main() {
+    if length(args) < 3 {
+        emit "Usage: random_code SEED ROUNDS"
+        exit(2)
+    }
+    alloc first := int(args[1])
+    alloc bad := 0
+    for round in first..first + int(args[2]) {
+        seed := (round * 2654435 + 97) & 0x7FFFFFFF
+        make_program()
+        alloc a := run(false)
+        alloc b := run(true)
+        for i in 0..length(a) {
+            if a[i] != b[i] {
+                bad += 1
+                alloc what := "memory"
+                if i == 0 { what := "the end" }
+                elif i < length(a) - 1 { what := f"part {(i - 1) // 16}, word {(i - 1) % 16}" }
+                emit f"program {round}: {what} is {hex(a[i])} in single steps, {hex(b[i])} on the fast path"
+                break
+            }
+        }
+        if a[0] != END {
+            emit f"program {round} does not end"
+            bad += 1
+        }
+    }
+    if bad > 0 { exit(1) }
+    emit f"{args[2]} programs end the same in single steps and on the fast path"
+}
+
+main()

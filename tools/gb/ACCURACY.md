@@ -136,6 +136,22 @@ above, raise no error in either core; the three faults they found are mended.
 A saved state of the Game Boy carries a checksum and is refused when
 it does not fit.
 
+## Random programs for the GBA's processor
+
+30,300 programs of 24 blocks of random ARM and THUMB code each, copied to RAM,
+changed and run again, end with the same registers and memory as in mGBA
+0.10.2; 6,300 of them while a timer interrupts all the time. Three things were
+left out, because the two differ and ours follows ARM's description or
+jsmolka's tests: the carry after an ARM multiplication (ARM gives it no
+meaning; ours leaves it alone), the overflow flag of `NEG 0x80000000`, and a
+block store with writeback whose base is in the list, but not first. One fault
+was found and mended: an addition with an operand shifted by 31 could stop the
+emulator.
+
+`tests/gb/random_code.omg SEED ROUNDS` makes such programs, too, and compares
+the fast path of the processor with single steps. It needs no other emulator
+and is part of `tests/run.sh gba`.
+
 ## Not there
 
 - The link cable of the GBA, and four players on the Game Boy.
