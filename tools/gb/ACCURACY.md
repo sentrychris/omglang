@@ -138,6 +138,17 @@ about them:
   Kitty Collection - Miracle Fashion Maker and Sonic Pinball Party wait in a loop for
   what a DMA leaves behind. The value was there, but the emulator took the loop for one
   that only waits and jumped over the moment. Now it does not.
+- The sleep that many GBA games have in their menus stops everything but the buttons.
+  It was the same as waiting for an interrupt before, so a game could wake up again
+  at once. Holding a button asked for the buttons' interrupt again with every
+  picture; now only pressing it does.
+
+**The calls of the GBA's BIOS** are our own code. The registers that copying and
+unpacking leave behind are the same as in mGBA (21 calls compared), whose list of
+changes has a report of a game that went on with them. How a sprite or a background
+is turned is counted with 14 bits, cut off; mGBA rounds otherwise, by 1 of 256 at
+most. That comes from what is known of the BIOS, not from a console. The calls that
+make music (0x1A to 0x1E, 0x20 to 0x24 and 0x28 to 0x2A) do nothing.
 
 The sound of 117 Game Boy games was compared with SameBoy's as well: 109 are
 close.
