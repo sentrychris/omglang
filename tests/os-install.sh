@@ -44,7 +44,7 @@ OSI_TELL=(tests/os-system/inside.sh=check/inside.sh tests/os-system/check.toml=e
 osi_said=$("$OMG_NATIVE" tools/os/build_system.omg --omg "$OMG_NATIVE" $(printf -- '--add %s ' "${OSI_TELL[@]}") "$OSI_W/os" 2>&1)
 assert_eq "the disk with the system is built" "0" "$?"
 [ -e "$OSI_W/os.img" ] || { echo "$osi_said" | tail -n 20; end_suite; }
-truncate -s 700M "$OSI_W/new.img"
+truncate -s 1G "$OSI_W/new.img"
 mkfifo "$OSI_W/monitor"
 
 # A disk with a stand-in for another system, before and behind its free space. OMG OS
