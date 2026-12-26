@@ -11,6 +11,8 @@ cd "$REPO_ROOT"
 
 ZONES_W="$TMPDIR_TEST/zones"
 mkdir -p "$ZONES_W/files"
+# Git Bash would make a path of Windows out of Europe/Berlin.
+export MSYS2_ENV_CONV_EXCL=TZ
 
 section "The time zone of the machine"
 
@@ -74,16 +76,18 @@ else
         done
     done
     assert_eq "$count files that end too early, and $count with a wrong byte" "" "$bad"
-    # And what this computer has, held against its own `date`.
-    if date -d @0 +%Z >/dev/null 2>&1 && [ -f /usr/share/zoneinfo/Europe/Berlin ]; then
-        assert_eq "date says the same here" "$(for t in 0 1798281000 1814400000; do env -u TZ date -d "@$t" '+%F %T %z %Z'; done)" \
+    # And what this computer has, held against GNU's `date`. Ubuntu 26.04 calls that
+    # `gnudate`; its `date` is another program (uutils).
+    date=$(command -v gnudate || echo date)
+    if "$date" --version 2>/dev/null | grep -q GNU && [ -f /usr/share/zoneinfo/Europe/Berlin ]; then
+        assert_eq "date says the same here" "$(for t in 0 1798281000 1814400000; do env -u TZ "$date" -d "@$t" '+%F %T %z %Z'; done)" \
             "$(env -u TZ "$ZONES_W/clock" 0 1798281000 1814400000)"
         bad=""
         for z in Europe/London Europe/Moscow Europe/Dublin America/Sao_Paulo America/St_Johns America/Caracas Asia/Tehran \
             Asia/Kathmandu Asia/Pyongyang Africa/Casablanca Africa/Monrovia Australia/Lord_Howe Pacific/Apia Pacific/Chatham; do
             times="-3000000000 -1000000000 -300000000 0 200000000 800000000 1325239200 1400000000 1500000000 1700000000 1720000000 3000000000 3015000000"
             # shellcheck disable=SC2086
-            [ "$(for t in $times; do TZ=$z date -d "@$t" '+%F %T %z %Z'; done)" = "$(TZ=$z "$ZONES_W/clock" $times)" ] || bad="$bad $z"
+            [ "$(for t in $times; do TZ=$z "$date" -d "@$t" '+%F %T %z %Z'; done)" = "$(TZ=$z "$ZONES_W/clock" $times)" ] || bad="$bad $z"
         done
         assert_eq "and in 14 zones with a past" "" "$bad"
     fi

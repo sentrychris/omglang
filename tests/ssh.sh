@@ -122,7 +122,7 @@ assert_eq "a terminal: its size, Ctrl-C, another size, and the end" "30 100
 interrupted
 40 120
 [9]" "$(within 40 "$W/helper" terminal -e 100 '^C' -e interrupted 'size 40 120' -- "$W/bin/ssh" $OPTIONS -p "$HERE" -i "$W/one" -t 127.0.0.1 \
-    "stty -echo -echoctl; stty size; trap 'echo interrupted' INT; sleep 20; until stty size | grep 120; do sleep 0.1; done; exit 9" 2>&1 | grep -v '^$')"
+    "stty -echo -echoctl; trap 'echo interrupted' INT; stty size; sleep 20; until stty size | grep 120; do sleep 0.1; done; exit 9" 2>&1 | grep -v '^$')"
 assert_contains "~. ends it from here" "was closed from here
 [255]" "$(within 40 "$W/helper" terminal -e ready $'^M~.' -- "$W/bin/ssh" $OPTIONS -p "$HERE" -i "$W/one" -t 127.0.0.1 'echo ready; sleep 20' 2>&1)"
 echo "[127.0.0.1]:$HERE $(cut -d' ' -f1,2 "$W/three.pub")" > "$W/wrong"

@@ -83,9 +83,11 @@ else
 fi
 
 # debug_gdb SCRIPT PROGRAM: what gdb says, without addresses, which depend on
-# the size of the runtime.
+# the size of the runtime. On Windows it writes the sharp s in the code page of
+# the console.
 debug_gdb() {
-    LC_ALL=C.UTF-8 debug_run gdb -nx -q -batch -x "$1" "$2" | sed -E '/^\[(New )?Thread /d; s/0x[0-9a-f]+/@/g'
+    LC_ALL=C.UTF-8 debug_run gdb -nx -q -batch -x "$1" "$2" | LC_ALL=C sed $'s/\337/\303\237/g' |
+        sed -E '/^\[(New )?Thread /d; s/0x[0-9a-f]+/@/g'
 }
 
 # The same for a program for ARM, which the emulator runs and stops.

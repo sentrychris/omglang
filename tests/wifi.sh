@@ -30,6 +30,8 @@ done < <("$WF_W/vectors" 2>&1)
 section "Wi-Fi: into networks, out of them, and back"
 
 "$WF_W/networks" "$WF_W/known.json" 2>&1 | tr -d '\r' > "$WF_W/networks.out"
+# Windows has no permissions of this kind, and says 0666 of every file.
+if [ -n "$OMG_WINDOWS" ]; then sed -i 's/permissions 438$/permissions 384/' "$WF_W/networks.out"; fi
 # A part of the output for each situation.
 wf_part() { awk -v name="--- $1" '$0 == name { on = 1; next } /^--- / { on = 0 } on' "$2"; }
 while IFS= read -r wf_name; do
