@@ -1,0 +1,504 @@
+;;;omg
+
+# tools/pkg/pkg.omg
+#
+# omg-pkg: the packages of a project, and programs to install. The guide
+# is docs/13-packages.md. The modules beside this file do the work, and
+# this one reads the command line and prints.
+
+import "std/cli" as cli
+import "std/str" as str
+import "std/path" as path
+import "../lang/say.omg" as lang
+import "disk.omg" as disk
+import "names.omg" as names
+import "version.omg" as version
+import "manifest.omg" as manifest
+import "archive.omg" as archive
+import "source.omg" as source
+import "project.omg" as project
+import "programs.omg" as programs
+import "publish.omg" as publish
+import "home.omg" as home
+
+alloc HELP := "omg-pkg: packages for projects in OMG, and programs to install
+
+In a project:
+  new NAME [--program]     start a package in a new directory
+  add NAME[@VERSION]       use a package (--from SOURCE, or --path DIR)
+  remove NAME              stop using it
+  fetch                    get everything that omg.toml names into packages/
+                           (--locked: exactly what omg.lock says; --offline)
+  update [NAME...]         take the newest versions that go together
+  list                     what the project uses, and why
+  check                    is everything as it should be?
+  pack [-o FILE]           make the archive of this package
+
+Programs:
+  install NAME[@VERSION]   build and install the programs of a package
+  install DIR              the same for a package on this computer
+  uninstall NAME
+  upgrade [NAME...]        install newer versions
+  installed
+                           (--prefix DIR for all: DIR/bin and DIR/share
+                           instead of ~/.local; --instead for install and
+                           upgrade: also programs that are called like others)
+
+Where packages come from:
+  search [WORD]
+  show NAME
+  source add NAME URL [--key KEY]
+  source remove NAME
+  source list
+
+Running a source:
+  source new DIR NAME      make one in a directory, and its key
+  publish DIR              put this package into it
+  withdraw DIR NAME VERSION WHY
+                           (--key FILE: the secret key, if it is elsewhere)
+"
+
+proc say(line) {
+    emit line
+    return true
+}
+
+proc count(n) { return n == 1 ? "1 package" : f"{n} packages" }
+
+proc usage(line) {
+    print_error(f"omg-pkg: {line}\nomg-pkg --help shows how it is used")
+    exit(2)
+}
+
+proc print_error(text) {
+    alloc h := file_open("/dev/stderr", "w")
+    file_write(h, names.printable(text) + "\n")
+    file_close(h)
+    return true
+}
+
+# "shapes@1.2" as ["shapes", what was written after the @, or ""].
+proc cut_version(text) {
+    alloc at := str_find(text, "@")
+    alloc name := at >= 0 ? text[:at] : text
+    if not names.is_package(name) { usage(f"{name} cannot be the name of a package") }
+    alloc v := at >= 0 ? text[at + 1:] : ""
+    if at >= 0 and version.parse_need(v) == none { usage(f"{v} is not a version; one is like 1.2 or 1.2.3") }
+    return [name, v]
+}
+
+# --- projects ------------------------------------------------------------------------------------------
+
+proc options_of(o, fresh) {
+    alloc omg := home.find_omg()
+    return {locked: o.locked, offline: o.offline, fresh: fresh, omg: home.omg_version(omg)}
+}
+
+proc tell(done) {
+    for n in done.new { say(f"+ {n}") }
+    for n in done.gone { say(f"- {n}") }
+    if length(done.new) + length(done.gone) == 0 {
+        alloc n := length(dict_keys(done.chosen))
+        say(n == 0 ? "this project needs no packages" : f"all is there: {count(n)}")
+    }
+    return true
+}
+
+proc cmd_new(o, a) {
+    alloc name := a[0]
+    if not names.is_package(name) { usage(f"{name} cannot be the name of a package: small letters, digits and _, a letter first") }
+    if file_exists(name) { panic(f"{name} is there already") }
+    disk.directory(name)
+    alloc programs_ := o.program ? f"\n[programs]\n{name} = \"main.omg\"\n" : ""
+    disk.write(f"{name}/{manifest.FILE}", f"[package]\nname = \"{name}\"\nversion = \"0.1.0\"\ndescription = \"\"\nlicense = \"\"\n{programs_}", none)
+    alloc file := o.program ? "main.omg" : f"{name}.omg"
+    alloc text := o.program ? ";;;omg\n\nemit \"Hello\"\n" : ";;;omg\n\n# Others use this with\n#\n#     import \"packages/" + name + "\" as " + name + "\n\nproc hello(who) {\n    return \"Hello, \" + who\n}\n"
+    disk.write(f"{name}/{file}", text, none)
+    say(f"{name}/{manifest.FILE} and {name}/{file} are there")
+    return true
+}
+
+# Change omg.toml, get what it says then, and put it back if that fails.
+proc changing(p, o, fresh, change) {
+    alloc file := f"{p.dir}/{manifest.FILE}"
+    alloc before := disk.text(file)
+    alloc ready := false
+    try {
+        change()
+        tell(project.fetch(project.open(p.dir), options_of(o, fresh)))
+        ready := true
+    } finally {
+        if not ready { disk.write(file, before, none) }
+    }
+    return true
+}
+
+proc cmd_add(o, a) {
+    alloc p := project.open(disk.current())
+    if o.path != "" {
+        if length(a) > 1 { usage("add --path takes one name") }
+        alloc dir := disk.seen_from(disk.current(), o.path)
+        alloc m := manifest.in_directory(dir)
+        if m == none { panic(f"there is no {manifest.FILE} in {dir}") }
+        manifest.check_package(m)
+        if length(a) == 1 and a[0] != m.name { panic(f"the package in {dir} is called {m.name}") }
+        return changing(p, o, false, proc() { return manifest.change(p.dir, "needs", m.name, f"{{ path = {manifest.quoted(path.is_abs(o.path) ? dir : project.relative(p.dir + "/x", dir))} }}") })
+    }
+    if length(a) == 0 { usage("add what?") }
+    alloc sources := home.sources_for(p)
+    alloc lists := home.lists_of(sources, o.from, o.offline)
+    return changing(p, o, false, proc() {
+        for one in a {
+            alloc c := cut_version(one)
+            alloc from := home.which(sources, lists, c[0], o.from)
+            alloc x := home.newest(lists[from].packages[c[0]], c[1], c[0])
+            alloc need := c[1] == "" ? version.as_need(x.version) : c[1]
+            if not has_key(p.manifest.sources, from) and not has_key(manifest.in_directory(p.dir).sources, from) {
+                alloc s := sources[from]
+                manifest.change(p.dir, "sources", from, home.written_source({url: source.is_web(s.url) ? s.url : project.relative(p.dir + "/x", s.url), key: s.key}))
+            }
+            # Without --from only one source has it, and nothing is to be said.
+            alloc several := length(dict_keys(manifest.in_directory(p.dir).sources)) > 1
+            manifest.change(p.dir, "needs", c[0], o.from != "" and several ? f"{{ version = \"{need}\", from = \"{from}\" }}" : f"\"{need}\"")
+        }
+        return true
+    })
+}
+
+proc cmd_remove(o, a) {
+    alloc p := project.open(disk.current())
+    for n in a {
+        if not has_key(p.manifest.needs, n) { panic(f"{p.manifest.where} does not name {n}") }
+    }
+    return changing(p, o, false, proc() {
+        for n in a { manifest.change(p.dir, "needs", n, none) }
+        return true
+    })
+}
+
+proc cmd_fetch(o, a) {
+    tell(project.fetch(project.open(disk.current()), options_of(o, false)))
+    return true
+}
+
+proc cmd_update(o, a) {
+    alloc p := project.open(disk.current())
+    for n in a {
+        if not has_key(p.manifest.needs, n) { panic(f"{p.manifest.where} does not name {n}") }
+    }
+    alloc some := length(a) > 0 ? a : dict_keys(p.manifest.needs)
+    some := [n for n in some if p.manifest.needs[n].path == ""]
+    if length(some) == 0 {
+        say("nothing here comes from a source")
+        return true
+    }
+    alloc sources := {}
+    for n in dict_keys(p.manifest.sources) { sources[n] := project.placed(p.dir, p.manifest.sources[n]) }
+    alloc lists := home.lists_of(sources, o.from, o.offline)
+    alloc later := []
+    changing(p, o, true, proc() {
+        for n in some {
+            alloc need := p.manifest.needs[n]
+            alloc all := lists[home.which(sources, lists, n, need.from)].packages[n]
+            alloc x := none
+            for y in all {
+                if y.withdrawn != "" { continue }
+                if version.fits(y.version, need.version) {
+                    x := y
+                } elif version.compare(y.version, need.version) > 0 {
+                    append(later, f"there is also {n} {version.text(y.version)}, which may need changes in this project: omg-pkg add {n}@{version.as_need(y.version)}")
+                }
+            }
+            if x == none or version.compare(x.version, need.version) <= 0 { continue }
+            alloc v := version.as_need(x.version)
+            manifest.change(p.dir, "needs", n, need.from == "" ? f"\"{v}\"" : f"{{ version = \"{v}\", from = \"{need.from}\" }}")
+        }
+        return true
+    })
+    for l in later { say(l) }
+    return true
+}
+
+proc cmd_list(o, a) {
+    alloc p := project.open(disk.current())
+    alloc chosen := project.choose(p, options_of(o, false))
+    alloc seen := {}
+    proc show(needs, indent) {
+        for n in archive.by_name(dict_keys(needs)) {
+            alloc x := chosen[n]
+            alloc v := x.version == none ? "" : " " + version.text(x.version)
+            alloc again := has_key(seen, n) and length(dict_keys(x.needs)) > 0
+            say(f"{indent}{n}{v}{x.source == none ? f" ({x.path})" : f" ({x.source})"}{again ? " (as above)" : ""}")
+            if not has_key(seen, n) {
+                seen[n] := true
+                show(x.needs, indent + "    ")
+            }
+        }
+        return true
+    }
+    show(p.manifest.needs, "")
+    if length(dict_keys(chosen)) == 0 { say("this project needs no packages") }
+    return true
+}
+
+proc cmd_check(o, a) {
+    alloc faults := project.check(project.open(disk.current()), {offline: o.offline})
+    if length(faults) == 0 {
+        say("all is well")
+        return true
+    }
+    for f in faults { say(f) }
+    exit(1)
+}
+
+proc cmd_pack(o, a) {
+    alloc p := project.open(disk.current())
+    alloc b := archive.pack(p.dir, p.manifest)
+    alloc file := o.output != "" ? o.output : archive.file_name(p.manifest.name, p.manifest.version)
+    disk.write(file, b, none)
+    say(f"{file}: {length(archive.members(p.dir, p.manifest))} files, {length(b)} bytes")
+    return true
+}
+
+# --- programs --------------------------------------------------------------------------------------------
+
+proc place_of(o) {
+    alloc to := programs.place(o.prefix == "" ? "" : disk.seen_from(disk.current(), o.prefix))
+    for n in programs.recover(to) { say(f"{n}: finished what was cut off") }
+    return to
+}
+
+# May a program come before another one that has its name?
+proc may(o) {
+    return proc(clashes) {
+        if not o.instead { panic(f"now {str.join(clashes, ", and ")}. What this package brings would be found first: --instead installs it all the same") }
+        return true
+    }
+}
+
+proc tell_installed(to, name, r) {
+    for f in r.kept { say(f"{f} is what somebody had changed") }
+    say(f"{name} is installed: {str.join(r.programs, ", ")}")
+    for p in r.programs {
+        alloc other := programs.hidden_by(to, p)
+        if other != "" { say(f"but {p} is {other}, which comes first in PATH; this one is {to.bin}/{p}") }
+    }
+    if not programs.in_path(to) { say(f"{to.bin} is not in PATH, so they are found only with their whole path") }
+    return true
+}
+
+proc cmd_install(o, a) {
+    alloc to := place_of(o)
+    for one in a {
+        if one == "." or str.contains(one, "/") or str.contains(one, "\\") {
+            alloc dir := disk.seen_from(disk.current(), one)
+            alloc m := manifest.in_directory(dir)
+            if m == none { panic(f"there is no {manifest.FILE} in {dir}") }
+            alloc p := {dir: dir, manifest: m}
+            project.fetch(p, options_of(o, false))
+            alloc r := programs.install_here(to, p, {instead: may(o), omg: home.need_omg()}, say)
+            tell_installed(to, f"{m.name} {version.text(m.version)}", r)
+            continue
+        }
+        alloc c := cut_version(one)
+        alloc did := home.install(to, c[0], c[1], {from: o.from, offline: o.offline, instead: may(o)}, say)
+        tell_installed(to, f"{c[0]} {version.text(did.version)}", did)
+    }
+    return true
+}
+
+proc cmd_uninstall(o, a) {
+    alloc to := place_of(o)
+    for n in a {
+        for f in programs.uninstall(to, n) { say(f"{f} stays, because somebody changed it") }
+        say(f"{n} is gone")
+    }
+    return true
+}
+
+proc cmd_upgrade(o, a) {
+    alloc to := place_of(o)
+    alloc all := programs.installed(to)
+    for n in a {
+        if programs.record(to, n) == none { panic(f"{n} is not installed") }
+    }
+    alloc sources := home.known_sources()
+    alloc some := [r for r in all if (length(a) == 0 or r.name in a) and r.source != ""]
+    if length(some) == 0 {
+        say("nothing is installed that came from a source")
+        return true
+    }
+    alloc lists := home.lists_of(sources, o.from, o.offline)
+    alloc done := 0
+    for r in some {
+        # the same source, whatever it is called now
+        alloc from := programs.source_of(r, sources)
+        if o.from != "" and from != o.from { continue }
+        if not has_key(lists, from) or not has_key(lists[from].packages, r.name) {
+            say(f"{r.name} came from {r.source}, which does not have it any more")
+            continue
+        }
+        alloc x := home.newest(lists[from].packages[r.name], "", r.name)
+        if version.compare(x.version, r.version) <= 0 { continue }
+        alloc omg := home.need_omg()
+        alloc did := programs.install(to, sources[from], lists[from], x, {offline: o.offline, instead: may(o), omg: omg, version: home.omg_version(omg)}, say)
+        tell_installed(to, f"{r.name} {version.text(x.version)}", did)
+        done += 1
+    }
+    if done == 0 { say("there is nothing newer") }
+    return true
+}
+
+proc cmd_installed(o, a) {
+    alloc to := place_of(o)
+    alloc all := programs.installed(to)
+    for r in all { say(f"{r.name} {version.text(r.version)} ({r.source == "" ? r.url : r.source}): {str.join(r.programs, ", ")}") }
+    if length(all) == 0 { say("nothing is installed") }
+    return true
+}
+
+# --- sources ----------------------------------------------------------------------------------------------
+
+proc here() {
+    alloc dir := project.root_of(disk.current())
+    return dir == none ? none : project.open(dir)
+}
+
+proc cmd_search(o, a) {
+    alloc word := names.lower(str.join(a, " "))
+    alloc sources := home.sources_for(here())
+    alloc lists := {}
+    alloc wrong := []
+    for n in dict_keys(sources) {
+        # for a look around, those that can be read will do
+        try { lists[n] := source.list_of(sources[n], o.offline) } except e { append(wrong, without_kind(e)) }
+    }
+    if length(dict_keys(sources)) == 0 { panic("no source of packages is known yet: omg-pkg source add NAME URL") }
+    if length(dict_keys(lists)) == 0 { panic(str.join(wrong, "\n")) }
+    for w in wrong { print_error(f"omg-pkg: {w}") }
+    alloc found := 0
+    for s in dict_keys(lists) {
+        for n in archive.by_name(dict_keys(lists[s].packages)) {
+            alloc all := [x for x in lists[s].packages[n] if x.withdrawn == ""]
+            if length(all) == 0 { continue }
+            alloc x := all[length(all) - 1]
+            if not str.contains(names.lower(f"{n} {x.title} {x.description} {str.join(x.programs, " ")}"), word) { continue }
+            say(f"{n} {version.text(x.version)} ({s}){x.description == "" ? "" : ": " + x.description}")
+            found += 1
+        }
+    }
+    if found == 0 { say("nothing found") }
+    return true
+}
+
+proc cmd_show(o, a) {
+    alloc c := cut_version(a[0])
+    alloc sources := home.sources_for(here())
+    alloc lists := home.lists_of(sources, o.from, o.offline)
+    alloc from := home.which(sources, lists, c[0], o.from)
+    alloc all := lists[from].packages[c[0]]
+    alloc x := home.newest(all, c[1], c[0])
+    say(f"{x.name} {version.text(x.version)}")
+    if x.title != "" { say(x.title) }
+    if x.description != "" { say(x.description) }
+    say(f"source: {from} ({sources[from].url})")
+    for k in ["license", "website"] {
+        if x[k] != "" { say(f"{k}: {x[k]}") }
+    }
+    if x.omg != none { say(f"needs omg {version.as_need(x.omg)}") }
+    for n in dict_keys(x.needs) { say(f"needs {n} {version.as_need(x.needs[n])}") }
+    if length(x.programs) > 0 { say(f"programs: {str.join(x.programs, ", ")}") }
+    say(f"size: {x.size} bytes, SHA-256 {x.sha256}")
+    say(f"versions: {str.join([version.text(y.version) + (y.withdrawn == "" ? "" : f" (withdrawn: {y.withdrawn})") for y in all], ", ")}")
+    return true
+}
+
+proc cmd_source(o, a) {
+    if length(a) == 0 or a[0] == "list" {
+        alloc mine := home.sources_for(here())
+        for n in dict_keys(mine) {
+            alloc l := source.known_list(mine[n])
+            say(f"{n} {mine[n].url}\n    key {mine[n].key}\n    {l == none ? "never read" : f"{count(length(dict_keys(l.packages)))}, as of {l.made}"}")
+        }
+        if length(dict_keys(mine)) == 0 { say("no source of packages is known yet: omg-pkg source add NAME URL") }
+        return true
+    }
+    if a[0] == "add" and length(a) == 3 {
+        alloc found := home.look_at(a[1], a[2], o.key, disk.current())
+        home.remember(found.source)
+        say(f"{a[1]} is known now: {count(length(dict_keys(found.list.packages)))}, as of {found.list.made}")
+        if found.seen { say(f"its key is {found.source.key}\nwhich is trusted from now on. Compare it with one that its owner told you in another way") }
+        return true
+    }
+    if a[0] == "remove" and length(a) == 2 {
+        home.forget(a[1])
+        say(has_key(home.known_sources(), a[1]) ? f"{a[1]} is still there, for everybody on this computer" : f"{a[1]} is forgotten")
+        return true
+    }
+    if a[0] == "new" and length(a) == 3 {
+        alloc dir := disk.seen_from(disk.current(), a[1])
+        alloc secret := publish.create(dir, a[2])
+        say(f"{dir} is a source now, with nothing in it: omg-pkg publish {a[1]}")
+        say(f"Its secret key is {secret}. Whoever has it can put packages there, and nobody can make a second one: keep a copy")
+        return true
+    }
+    usage("source is followed by add NAME URL, remove NAME, list, or new DIR NAME")
+}
+
+proc cmd_publish(o, a) {
+    alloc p := project.open(disk.current())
+    alloc omg := home.need_omg()
+    alloc new := publish.publish(disk.seen_from(disk.current(), a[0]), p, o.key, omg, home.omg_version(omg))
+    say(f"{p.manifest.name} {version.text(p.manifest.version)} is {new ? "published" : "there already, just like this"}")
+    return true
+}
+
+proc cmd_withdraw(o, a) {
+    alloc v := version.parse(a[2])
+    if v == none { usage(f"{a[2]} is not a version, like 1.2.0") }
+    publish.withdraw(disk.seen_from(disk.current(), a[0]), a[1], v, str.join(a[3:], " "), o.key)
+    say(f"{a[1]} {a[2]} is withdrawn")
+    return true
+}
+
+# --- the command line -----------------------------------------------------------------------------------------
+
+# An error's text without its kind, all of it.
+proc without_kind(e) {
+    alloc at := str_find(e, ": ")
+    return at >= 0 ? e[at + 2:] : e
+}
+
+# What each command is, and how many words it takes.
+alloc COMMANDS := {
+    new: [cmd_new, 1, 1], add: [cmd_add, 0, 99], remove: [cmd_remove, 1, 99], fetch: [cmd_fetch, 0, 0],
+    update: [cmd_update, 0, 99], list: [cmd_list, 0, 0], check: [cmd_check, 0, 0], pack: [cmd_pack, 0, 0],
+    install: [cmd_install, 1, 99], uninstall: [cmd_uninstall, 1, 99], upgrade: [cmd_upgrade, 0, 99],
+    installed: [cmd_installed, 0, 0], search: [cmd_search, 0, 99], show: [cmd_show, 1, 1],
+    source: [cmd_source, 0, 3], publish: [cmd_publish, 1, 1], withdraw: [cmd_withdraw, 4, 99]
+}
+
+proc main(words) {
+    lang.use("en")                 # like all commands; the window has its messages in other languages
+    alloc c := cli.make_parser("omg-pkg", "")
+    for f in ["program", "locked", "offline", "instead"] { c.flag(f, "", "") }
+    for f in ["from", "path", "prefix", "key"] { c.option(f, "", "str", "", "") }
+    c.option("output", "o", "str", "", "")
+    alloc r := c.parse(words)
+    if r.help or length(words) == 0 {
+        print(HELP)
+        return true
+    }
+    if not r.ok { usage(r.error) }
+    if length(r.args) == 0 or not has_key(COMMANDS, r.args[0]) { usage(length(r.args) == 0 ? "what is to be done?" : f"there is no command {r.args[0]}") }
+    alloc cmd := COMMANDS[r.args[0]]
+    alloc rest := r.args[1:]
+    if length(rest) < cmd[1] or length(rest) > cmd[2] { usage(f"{r.args[0]} takes {cmd[1] == cmd[2] ? (cmd[1] == 0 ? "nothing" : f"{cmd[1]}") : f"at least {cmd[1]}"} after it") }
+    try { cmd[0](r.values, rest) } except e {
+        print_error("omg-pkg: " + without_kind(e))
+        exit(1)
+    }
+    return true
+}
+
+main(args[1:])

@@ -1,0 +1,30 @@
+# omg
+
+Runs programs that are written in OMG, and makes programs of them that run
+by themselves.
+
+    omg PROGRAM.omg [ARGUMENT]...
+    omg --build PROGRAM.omg [PROGRAM]
+
+Without anything it reads what you type and says what comes out: a good
+place to try something.
+
+- `--build IN OUT`: a program for this machine; `--target windows-x64` one for
+  Windows, `--debug` one that debuggers can look into
+- `-e CODE`: runs what stands here
+- `--check FILE`: looks for mistakes, and does not run it
+- `--fmt FILE`: puts a source in order; `--check` before the name only looks
+  whether it is
+- `--test FOLDER`: runs the tests in files that end with `_test.omg`
+- `--profile FILE`: runs it, and says where the time went
+- `--emit-js IN OUT`, `--emit-c IN OUT`: writes it as JavaScript or C
+- `--vm FILE`: runs it step by step, which is slower
+- `--version`: says which one this is
+- `--help`: lists the rest
+
+## Examples
+
+    omg -e 'emit 6 * 7'
+    omg --build hello.omg hello && ./hello
+
+The guide [Writing programs](../guides/programming.md) begins at the beginning.

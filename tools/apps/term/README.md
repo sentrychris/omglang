@@ -27,6 +27,8 @@ Every key goes to the program, except these:
 | --- | --- |
 | Ctrl+Shift+C, Ctrl+Shift+V | copy what is selected, paste |
 | Ctrl+Shift+A | select all of it |
+| Ctrl+. | emoji and other signs, [by what they are called](../../typing/README.md#using-them) |
+| Ctrl+Shift+M | select with the keys: the arrows, Home, End and Page Up move a mark, with Shift or after Space they select, Enter copies, Escape ends |
 | Ctrl+Shift+F | find; Enter looks further up, Shift+Enter down |
 | Shift+Page Up, Page Down, Home, End | look back at what has scrolled away |
 | Ctrl+Shift+T, Ctrl+Shift+W | another tab, close this one |
@@ -91,8 +93,13 @@ that it left in the background still has the terminal.
 | `keys.omg` | what a program is sent for keys, the mouse and pasted text |
 | `boxes.omg` | lines, corners, blocks and braille |
 | `colors.omg` | the 256 colours, for a dark and a light background |
-| `width.omg` | how many cells a character takes |
 | `program.omg` | a program with a terminal of its own |
+
+How many cells a character takes is in [`tools/lib/width.omg`](../../lib/width.omg).
+An emoji takes two, and one with a mark such as U+FE0F after it, whose
+letter takes one, is drawn small. The two halves of a flag make one
+picture. A family is one picture for each of its people, because programs
+count the cells that way.
 
 `screen.omg` and `view.omg` know nothing of programs, so another window
 can show a terminal in itself:

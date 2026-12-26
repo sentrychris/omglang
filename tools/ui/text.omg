@@ -10,7 +10,9 @@
 
 import "../draw/canvas.omg" as canvas
 import "../draw/font.omg" as letters
+import "../draw/unicode.omg" as unicode
 import "../lib/utf8.omg" as utf8
+import "../lang/say.omg" as say
 import "theme.omg" as theme
 import "icons.omg" as icons
 import "core.omg" as core
@@ -28,6 +30,7 @@ alloc LONG := 400                  # letters in a row, from which on only those 
 class Area extends scroll.Rolling {
     alloc role := "textbox"
     alloc focusable := true
+    alloc plain_keys := true
     alloc kind := "body"           # a kind of text: see theme.TEXT
     alloc wrap := true             # lines that are too long go on below; otherwise it scrolls sideways
     alloc one := false             # a single line: see Field
@@ -51,8 +54,12 @@ class Area extends scroll.Rolling {
     alloc wides := []              # for each line, how wide it is, or -1
     alloc starts := []             # for each line, the number of its first row
     alloc rows_for := ""           # the width and font that these are for
-    alloc pens_of := [-1, 0, 0]    # the row that `pens_list` is for: its line, from and to
-    alloc pens_list := []
+    alloc way := "auto"            # which way lines run: as their first letter does; or "left", always from there
+    alloc row_known := [-1, 0, 0]  # the row that `row_line` is for: its line, from and to
+    alloc row_line := none
+    alloc para_known := -1         # the line that `para` is for
+    alloc known_mirror := false    # did the window run from right to left then?
+    alloc para := none
     alloc want_x := -1             # where the caret would be if the lines above and below were long enough
     alloc was_high := 0            # what view() had when it was laid out last
     alloc blink := 0               # the timer
@@ -64,7 +71,8 @@ class Area extends scroll.Rolling {
 
     proc init(name, text, fn) {
         super.init()
-        self.name := name
+        self.bar_x.from_left := true
+        self.name := say.of(name)
         self.fn := fn
         self.edit := edit.Edit(text)
         self.forget_rows()
@@ -77,6 +85,7 @@ class Area extends scroll.Rolling {
 
     # Say what is wrong with the text, "" when nothing is.
     proc set_bad(says) {
+        says := say.of(says)
         if says != self.bad {
             self.bad := says
             self.damage()
@@ -94,12 +103,49 @@ class Area extends scroll.Rolling {
         self.after_change()
         return none
     }
+    proc spot() {
+        alloc s := self.caret_spot()
+        return [s[0], s[1], theme.px(1), self.row_h()]
+    }
     proc value() {
         if self.secret { return "" }
         return self.edit.text()
     }
+    proc reading() {
+        alloc e := self.edit
+        alloc [row, col] := e.caret
+        alloc line := e.lines[row]
+        # what is not finished yet is said for itself
+        if e.held != none {
+            col := e.held.a[1]
+            line := [*line[:col], *line[e.held.end[1]:]]
+        }
+        # how long a password is may be known, and nothing else
+        if self.secret { return {secret: true, line: "", row: 0, rows: 1, col: length(line), part: none, selected: e.has_selection() ? "all" : "", out: none} }
+        alloc from := core.most_of(0, col - 2000)
+        alloc to := core.least_of(length(line), from + 4000)
+        alloc [a, b] := [e.start(), e.end()]
+        if b[0] - a[0] > 40 { b := [a[0] + 40, 0] }
+        # the row that a long line has the caret on
+        alloc part := none
+        if self.one == false and self.wrap {
+            self.check_rows()
+            alloc rs := self.rows_of(row)
+            alloc r := rs[self.row_of(e.caret)[0] - self.starts[row]]
+            if length(rs) > 1 { part := [core.most_of(r[0] - from, 0), core.least_of(core.most_of(r[1] - from, 0), to - from)] }
+        }
+        return {secret: false, line: utf8.encode(line[from:to]), row: row, rows: length(e.lines), col: col - from, part: part, selected: e.has_selection() ? e.text_in(a, b) : "", out: none}
+    }
+    proc read_from(row, col) {
+        alloc now := self.edit.caret
+        # of a very long line only what is around the caret was told
+        if row == now[0] and not self.secret { col += core.most_of(0, now[1] - 2000) }
+        return self.go([row, col], false)
+    }
     proc states() {
         alloc out := []
+        if self.one == false { append(out, "multiline") }
+        if self.secret { append(out, "secret") }
         if self.readonly { append(out, "readonly") }
         if self.bad != "" { append(out, f"invalid: {self.bad}") }
         if self.focused() and self.edit.has_selection() and self.secret == false { append(out, f"selected: {self.edit.selected()}") }
@@ -121,17 +167,34 @@ class Area extends scroll.Rolling {
         alloc g := self.gutter()
         return [v[0] + p + g, v[1], v[2] - p * 2 - g, v[3]]
     }
+    # Letters are never turned round: in page() all is counted from its left
+    # edge, also in a window from right to left. This is a place in the
+    # window in there,
+    proc inward(x) {
+        alloc v := self.page()
+        return self.win.mirrored ? v[0] + v[2] - 1 - x : x - v[0]
+    }
+    # and this is where in the window something w wide is.
+    proc outward(x, w) {
+        alloc v := self.page()
+        return self.win.mirrored ? v[0] + v[2] - x - w : v[0] + x
+    }
     proc forget_rows() {
-        self.pens_of := [-1, 0, 0]
+        self.forget_row()
         self.rows := list_repeat(none, length(self.edit.lines))
         self.wides := list_repeat(-1, length(self.edit.lines))
         self.starts := []
         return none
     }
+    proc forget_row() {
+        self.row_known := [-1, 0, 0]
+        self.para_known := -1
+        return none
+    }
     # Lines have changed: `old` of them from `line` on are now `new`.
     proc lines_changed(line, old, new) {
         if self.on_lines != none { self.on_lines(line, old, new) }
-        self.pens_of := [-1, 0, 0]
+        self.forget_row()
         if old == new {
             # typing, mostly: when each is as many rows as before, the rest
             # stays where it is, and that may be a great many lines
@@ -201,8 +264,7 @@ class Area extends scroll.Rolling {
         alloc w := 0
         for i, known in self.wides {
             if known < 0 {
-                alloc p := self.pens(i, 0, length(self.edit.lines[i]))
-                known := p[length(p) - 1]
+                known := self.shape(i, 0, length(self.edit.lines[i])).width
                 self.wides[i] := known
             }
             if known > w { w := known }
@@ -213,25 +275,68 @@ class Area extends scroll.Rolling {
         alloc cps := self.edit.lines[line]
         return self.secret ? list_repeat(0x2022, length(cps)) : cps
     }
-    # How far the pen is before each letter of a row, and after the last.
-    proc pens(line, from, to) {
-        # the same row is asked for several times for each picture
-        alloc key := self.pens_of
-        if key[0] == line and key[1] == from and key[2] == to { return self.pens_list }
-        self.pens_list := self.measure(line, from, to)
-        self.pens_of := [line, from, to]
-        return self.pens_list
+    # From where line `line` runs: "right" or "left", as its letters do, or
+    # when it has none, those of the text before it. "" if there are none.
+    proc way_of(line) {
+        if self.way != "auto" { return self.way }
+        if self.secret { return "" }
+        alloc i := line
+        loop i >= 0 and line - i < 20 {
+            alloc cps := self.edit.lines[i]
+            alloc n := core.least_of(length(cps), 1000)
+            if letters.from_right(cps, 0, n, letters.FROM_RIGHT) == false { return "left" }
+            if letters.from_right(cps, 0, n, letters.FROM_LEFT) { return "right" }
+            i -= 1
+        }
+        return ""
     }
-    proc measure(line, from, to) {
+    proc in_mirror() { return self.win != none and self.win.mirrored }
+    # Does it run from right to left? Without any letters it does when the
+    # window does, but for numbers.
+    proc from_right(line) {
+        alloc s := self.way_of(line)
+        if s != "" or not self.in_mirror() { return s == "right" }
+        if not self.secret { for cp in self.edit.lines[line] { if cp >= 48 and cp < 58 { return false } } }
+        return true
+    }
+    # Does it stand at the right? Numbers do too, then.
+    proc leans(line) {
+        alloc s := self.way_of(line)
+        return s == "right" or s == "" and self.in_mirror()
+    }
+    # The letters of a row and where they stand: see line() in font.omg.
+    proc shape(line, from, to) {
+        # another language can turn the window round
+        if self.known_mirror != self.in_mirror() {
+            self.known_mirror := self.in_mirror()
+            self.forget_row()
+        }
+        # the same row is asked for several times for each picture
+        alloc key := self.row_known
+        if key[0] == line and key[1] == from and key[2] == to { return self.row_line }
+        self.row_line := self.shape_new(line, from, to)
+        self.row_line.leans := self.leans(line)
+        self.row_known := [line, from, to]
+        return self.row_line
+    }
+    proc shape_new(line, from, to) {
         alloc f := self.font()
         alloc cps := self.cps_shown(line)
         alloc tab := false
         for i in from..to {
             if cps[i] == 9 { tab := true }
         }
-        if tab == false { return letters.places(f, cps, from, to) }
+        alloc right := self.from_right(line)
         alloc stop := letters.advance(f, 32) * core.TAB
-        alloc out := [0.0]
+        if right or letters.needs_line(cps, from, to) {
+            if self.para_known != line {
+                self.para := letters.paragraph(cps, 0, length(cps), right ? letters.FROM_RIGHT : letters.FROM_LEFT)
+                self.para_known := line
+            }
+            return tab ? letters.tabbed_line(f, cps, self.para, from, to, stop) : letters.part_line(f, cps, self.para, from, to)
+        }
+        alloc out := letters.plain_line(f, cps, from, tab ? from : to)
+        if tab == false { return out }
         alloc x := 0.0
         for i2 in from..to {
             if cps[i2] == 9 {
@@ -240,9 +345,23 @@ class Area extends scroll.Rolling {
                 x += letters.advance(f, cps[i2])
                 if i2 + 1 < to { x += letters.kern(f, cps[i2], cps[i2 + 1]) }
             }
-            append(out, x)
+            append(out.at, x)
         }
+        out.to := to
+        out.width := x
         return out
+    }
+    # How far from the left a row begins: 0, but for one that stands at the
+    # right.
+    proc origin(l) {
+        if not l.leans { return 0 }
+        alloc w := self.page()[2]
+        if self.one {
+            w := core.most_of(w, ceil(l.width) + theme.px(2)) - theme.px(2)
+        } elif self.wrap == false {
+            w := core.most_of(w, self.full_w() - theme.px(self.pad * 2 + 4) - self.gutter())
+        }
+        return w - l.width
     }
 
     # The row that a place in the text is on, and how far into it.
@@ -251,8 +370,8 @@ class Area extends scroll.Rolling {
         alloc rs := self.rows_of(p[0])
         alloc k := 0
         loop k + 1 < length(rs) and p[1] >= rs[k + 1][0] { k += 1 }
-        alloc pens := self.pens(p[0], rs[k][0], rs[k][1])
-        return [self.starts[p[0]] + k, pens[core.least_of(p[1] - rs[k][0], length(pens) - 1)]]
+        alloc l := self.shape(p[0], rs[k][0], rs[k][1])
+        return [self.starts[p[0]] + k, self.origin(l) + letters.caret(l, core.least_of(p[1], rs[k][1]))]
     }
     # The place in the text on row r nearest to x.
     proc place_on(r, x) {
@@ -263,19 +382,21 @@ class Area extends scroll.Rolling {
         alloc line := self.line_at(r)
         alloc rs := self.rows_of(line)
         alloc k := r - self.starts[line]
-        alloc pens := self.pens(line, rs[k][0], rs[k][1])
-        alloc i := 0
-        loop i + 1 < length(pens) and (pens[i] + pens[i + 1]) / 2 <= x { i += 1 }
+        alloc l := self.shape(line, rs[k][0], rs[k][1])
+        alloc c := letters.index_at(l, x - self.origin(l))
         # the end of a row that goes on below is the start of the next
-        if k + 1 < length(rs) and i == length(pens) - 1 and i > 0 { i -= 1 }
+        if k + 1 < length(rs) and c == rs[k][1] and c > rs[k][0] { c -= 1 }
+        # not between a letter and its marks
         alloc cps := self.edit.lines[line]
-        alloc c := rs[k][0] + i
-        loop c > 0 and c < length(cps) and edit.is_mark(cps[c]) { c -= 1 }
+        if c > 0 and c < length(cps) and cps[c] >= 0x300 {
+            alloc before := unicode.step_back(cps, c)
+            if unicode.step_on(cps, before) != c { c := before }
+        }
         return [line, c]
     }
     proc place_under(x, y) {
         alloc v := self.page()
-        return self.place_on(self.one ? 0 : (y - v[1] - self.lift()) // self.row_h(), x - v[0] + self.left)
+        return self.place_on(self.one ? 0 : (y - v[1] - self.lift()) // self.row_h(), self.inward(x) + self.left)
     }
     # What lies between the top of view() and the first row, scrolled.
     proc lift() { return theme.px(self.pad) // 2 - self.top }
@@ -284,8 +405,7 @@ class Area extends scroll.Rolling {
     proc caret_spot() { return self.spot_of(self.edit.caret) }
     proc spot_of(p) {
         alloc r := self.row_of(p)
-        alloc v := self.page()
-        return [v[0] + floor(r[1] + 0.5) - self.left, v[1] + self.lift() + r[0] * self.row_h()]
+        return [self.outward(floor(r[1] + 0.5) - self.left, theme.px(1.4)), self.page()[1] + self.lift() + r[0] * self.row_h()]
     }
 
     # --- its size ---
@@ -317,9 +437,12 @@ class Area extends scroll.Rolling {
     proc after_change() {
         if self.win == none or self.w == 0 { return none }
         # laying it out again is slow for a long text, and only needed when
-        # a bar comes or goes
+        # a bar comes or goes. Lines that are broken beside a bar may need
+        # less room without it
         alloc v := self.view()
-        if self.one == false and (self.full_h() > v[3]) == self.bar.shown and (self.full_w() > v[2]) == self.bar_x.shown {
+        alloc high := self.full_h()
+        alloc doubt := self.bar.shown and self.wrap and high < v[3] * 2
+        if self.one == false and doubt == false and (high > v[3]) == self.bar.shown and (self.full_w() > v[2]) == self.bar_x.shown {
             self.roll_to(self.top)
             self.roll_x(self.left)
         } else {
@@ -385,6 +508,25 @@ class Area extends scroll.Rolling {
         return none
     }
 
+    # --- input methods: see typing.omg ---
+
+    alloc held_parts := []
+    proc writes() { return self.readonly == false and self.secret == false }
+    proc hold(cps, caret, parts) {
+        self.held_parts := parts
+        self.edit.hold(cps, caret)
+        self.want_x := -1
+        self.after_change()
+        return true
+    }
+    proc held_spot(at) {
+        if self.edit.held == none { return self.spot() }
+        alloc a := self.edit.held.a
+        alloc p := self.spot_of([a[0], a[1] + at])
+        return [p[0], p[1], theme.px(1), self.row_h()]
+    }
+    proc type_in(text) { return self.put_in(utf8.cps(text), "type") }
+
     # --- commands: for keys, and for the menus of a program ---
 
     proc copy() {
@@ -421,14 +563,15 @@ class Area extends scroll.Rolling {
             return i
         }
         return [
-            it("Undo", "Ctrl+Z", e.can_undo() and self.readonly == false, proc() { self.undo() }),
-            it("Redo", "Ctrl+Y", e.can_redo() and self.readonly == false, proc() { self.redo() }),
+            it(say.of("Undo"), "Ctrl+Z", e.can_undo() and self.readonly == false, proc() { self.undo() }),
+            it(say.of("Redo"), "Ctrl+Y", e.can_redo() and self.readonly == false, proc() { self.redo() }),
             menus.line(),
-            it("Cut", "Ctrl+X", some and self.readonly == false and self.secret == false, proc() { self.cut() }),
-            it("Copy", "Ctrl+C", some and self.secret == false, proc() { self.copy() }),
-            it("Paste", "Ctrl+V", self.readonly == false, proc() { self.paste() }),
+            it(say.of("Cut"), "Ctrl+X", some and self.readonly == false and self.secret == false, proc() { self.cut() }),
+            it(say.of("Copy"), "Ctrl+C", some and self.secret == false, proc() { self.copy() }),
+            it(say.of("Paste"), "Ctrl+V", self.readonly == false, proc() { self.paste() }),
+            it(say.of("Emoji and signs"), "Ctrl+.", self.writes(), proc() { self.win.open_signs() }),
             menus.line(),
-            it("Select all", "Ctrl+A", true, proc() { self.select_all() })
+            it(say.of("Select all"), "Ctrl+A", true, proc() { self.select_all() })
         ]
     }
 
@@ -445,8 +588,10 @@ class Area extends scroll.Rolling {
         alloc ctrl := (held & core.CTRL) != 0
         if (held & core.ALT) != 0 and not (ctrl and length(name) == 1) { return false }
         if name == "left" or name == "right" {
-            if e.has_selection() and not extend and not ctrl { return self.done(e.go(name == "left" ? e.start() : e.end(), false)) }
-            if name == "left" { return self.done(e.go(ctrl ? e.word_left(e.caret) : e.left_of(e.caret), extend)) }
+            # in a line that runs from right to left, left is on
+            alloc back := (name == "left") != self.from_right(e.caret[0])
+            if e.has_selection() and not extend and not ctrl { return self.done(e.go(back ? e.start() : e.end(), false)) }
+            if back { return self.done(e.go(ctrl ? e.word_left(e.caret) : e.left_of(e.caret), extend)) }
             return self.done(e.go(ctrl ? e.word_right(e.caret) : e.right_of(e.caret), extend))
         }
         if name == "home" { return self.done(e.go(ctrl ? e.first() : self.row_end(0), extend)) }
@@ -467,7 +612,7 @@ class Area extends scroll.Rolling {
             }
         }
         if name == "backspace" {
-            self.take_out(ctrl ? e.word_left(e.caret) : (e.caret[1] > 0 ? [e.caret[0], e.caret[1] - 1] : e.left_of(e.caret)))
+            self.take_out(ctrl ? e.word_left(e.caret) : (e.caret[1] > 0 ? [e.caret[0], unicode.erase_from(e.lines[e.caret[0]], e.caret[1])] : e.left_of(e.caret)))
             return true
         }
         if name == "delete" {
@@ -548,14 +693,36 @@ class Area extends scroll.Rolling {
     proc on_selected(x, y) {
         alloc e := self.edit
         if e.has_selection() == false or self.secret { return false }
-        alloc p := self.place_under(x, y)
-        if edit.before(p, e.start()) or edit.before(e.end(), p) { return false }
-        # the place is the nearest one: it may be beside what is selected, or
-        # beside the end of a line
-        alloc s := self.spot_of(p)
-        alloc h := self.row_h()
-        if p == e.start() and x < s[0] or p == e.end() and x >= s[0] { return false }
-        return abs(x - s[0]) <= h and y >= s[1] and y < s[1] + h
+        self.check_rows()
+        alloc v := self.page()
+        alloc r := self.one ? 0 : (y - v[1] - self.lift()) // self.row_h()
+        if r < 0 or r >= self.row_count() { return false }
+        for piece in self.picked(r) {
+            alloc at := self.inward(x) + self.left
+            if at >= piece[0] and at < piece[1] { return true }
+        }
+        return false
+    }
+    # Where the selection is on row r: pieces [left, right], as wide as the
+    # letters. What goes on with the next line has a bit more at its end.
+    proc picked(r) {
+        alloc e := self.edit
+        alloc a := e.start()
+        alloc b := e.end()
+        alloc line := self.line_at(r)
+        alloc row := self.rows_of(line)[r - self.starts[line]]
+        if edit.before(b, [line, row[0]]) or edit.before([line, row[1]], a) { return [] }
+        alloc l := self.shape(line, row[0], row[1])
+        alloc at := self.origin(l)
+        alloc from := edit.before(a, [line, row[0]]) ? row[0] : a[1]
+        alloc past := edit.before([line, row[1]], b)
+        alloc out := []
+        for k in letters.spans(l, from, past ? row[1] : b[1]) { append(out, [at + k[0], at + k[1]]) }
+        if past and row[1] == length(self.edit.lines[line]) {
+            alloc more := theme.px(5)
+            if l.base == 1 { append(out, [at - more, at]) } else { append(out, [at + l.width, at + l.width + more]) }
+        }
+        return out
     }
     proc press(x, y, button, clicks, held) {
         if button == 3 { return false }
@@ -658,9 +825,9 @@ class Area extends scroll.Rolling {
     }
     proc offer(load, p, held) {
         if load.kind != "words" or self.readonly { return "" }
-        if load.from != self.id { return "Put it here" }
+        if load.from != self.id { return say.of("Put it here") }
         if not edit.before(p, self.edit.start()) and not edit.before(self.edit.end(), p) { return "" }
-        return (held & core.CTRL) != 0 ? "Copy it here" : ["Move it here", "move"]
+        return (held & core.CTRL) != 0 ? say.of("Copy it here") : [say.of("Move it here"), "move"]
     }
     # The new text is selected.
     proc take(load, p, held) {
@@ -752,7 +919,9 @@ class Area extends scroll.Rolling {
         if self.numbers { self.paint_numbers(v, p) }
         alloc inner := scroll.clip_to(p[0] - theme.px(3), v[1], p[2] + theme.px(6), v[3])
         if inner != none {
-            self.paint_rows(p)
+            alloc turned := canvas.mirror(false)
+            self.paint_rows(turned ? [canvas.other_side(p[0], p[2]), *p[1:]] : p)
+            canvas.mirror(turned)
             scroll.clip_back(inner)
         }
         scroll.clip_back(back)
@@ -780,8 +949,6 @@ class Area extends scroll.Rolling {
         alloc f := self.font()
         alloc h := self.row_h()
         alloc e := self.edit
-        alloc a := e.start()
-        alloc b := e.end()
         alloc here := self.focused()
         # a field shows what is selected only while it has the keyboard, or
         # its own menu is open
@@ -799,35 +966,47 @@ class Area extends scroll.Rolling {
             alloc row := self.rows_of(line)[r - self.starts[line]]
             alloc cps := self.cps_shown(line)
             if y + h > clip[1] {
-                alloc pens := none
                 if self.band and here and some == false and line == e.caret[0] { canvas.fill(clip[0], y, clip[2] - clip[0], h, c.hover) }
                 if self.marks != none {
                     for m in self.marks(line) {
-                        alloc m0 := core.most_of(m[0], row[0])
-                        alloc m1 := core.least_of(m[1], row[1])
-                        if m0 < m1 {
-                            if pens == none { pens := self.pens(line, row[0], row[1]) }
-                            alloc mx := floor(x + pens[m0 - row[0]])
-                            canvas.fill(mx, y + theme.px(1), ceil(x + pens[m1 - row[0]]) - mx, h - theme.px(2), c[m[2]])
+                        if m[0] < row[1] and m[1] > row[0] {
+                            alloc l := self.shape(line, row[0], row[1])
+                            alloc at := x + self.origin(l)
+                            for k in letters.spans(l, m[0], m[1]) {
+                                alloc mx := floor(at + k[0])
+                                canvas.fill(mx, y + theme.px(1), ceil(at + k[1]) - mx, h - theme.px(2), c[m[2]])
+                            }
                         }
                     }
                 }
-                if some and not edit.before(b, [line, row[0]]) and not edit.before([line, row[1]], a) {
-                    if pens == none { pens := self.pens(line, row[0], row[1]) }
-                    alloc from := edit.before(a, [line, row[0]]) ? 0 : a[1] - row[0]
-                    alloc past := edit.before([line, row[1]], b)
-                    alloc to := past ? row[1] - row[0] : b[1] - row[0]
-                    alloc x0 := floor(x + pens[from])
-                    alloc x1 := ceil(x + pens[to]) + (past and row[1] == length(cps) ? theme.px(5) : 0)
-                    canvas.fill(x0, y, x1 - x0, h, here or self.strong ? c.pick : c.pick_idle)
+                if some {
+                    for k2 in self.picked(r) {
+                        alloc x0 := floor(x + k2[0])
+                        canvas.fill(x0, y, ceil(x + k2[1]) - x0, h, here or self.strong ? c.pick : c.pick_idle)
+                    }
                 }
                 self.paint_row(line, cps, row, x, y + (h - f.asc - f.desc) // 2 + f.asc, ink)
+                if e.held != none and line == e.held.a[0] { self.underline(line, row, x, y + h, ink) }
             }
             r += 1
         }
         if here and self.lit and self.readonly == false and some == false {
-            alloc s := self.caret_spot()
-            canvas.fill(s[0], s[1] + theme.px(1), theme.px(1.4), h - theme.px(2), c.text)
+            alloc s := self.row_of(e.caret)
+            canvas.fill(x + floor(s[1] + 0.5), p[1] + self.lift() + s[0] * h + theme.px(1), theme.px(1.4), h - theme.px(2), c.text)
+        }
+        return none
+    }
+    # What an input method has not finished yet, in a row that ends at
+    # `bottom`.
+    proc underline(line, row, x, bottom, ink) {
+        alloc a := self.edit.held.a[1]
+        alloc l := self.shape(line, row[0], row[1])
+        for [from, to, strong] in self.held_parts {
+            for k in letters.spans(l, core.most_of(a + from, row[0]), core.least_of(a + to, row[1])) {
+                alloc left := floor(x + self.origin(l) + k[0])
+                alloc high := theme.px(strong ? 2 : 1)
+                canvas.fill(left, bottom - theme.px(2) - high, core.most_of(ceil(k[1] - k[0]) - theme.px(1), 1), high, ink)
+            }
         }
         return none
     }
@@ -843,8 +1022,19 @@ class Area extends scroll.Rolling {
             }
         }
         alloc long := row[1] - row[0] > LONG
-        if tab == false and long == false and length(list) == 0 { return canvas.text(f, cps, row[0], row[1], x, base, ink) }
-        alloc pens := self.pens(line, row[0], row[1])
+        alloc right := self.leans(line)
+        if right == false and tab == false and long == false and length(list) == 0 { return canvas.text(f, cps, row[0], row[1], x, base, ink) }
+        alloc l := self.shape(line, row[0], row[1])
+        x += self.origin(l)
+        if l.plain == false {
+            if length(list) == 0 { return canvas.line(l, x, base, ink) }
+            alloc colors := list_repeat(ink, row[1] - row[0])
+            for k in list {
+                for i2 in core.most_of(k[0], row[0])..core.least_of(k[1], row[1]) { colors[i2 - row[0]] := theme.color[k[2]] }
+            }
+            return canvas.line(l, x, base, proc(i) { return colors[i - row[0]] })
+        }
+        alloc pens := l.at
         alloc first := row[0]
         alloc last := row[1]
         if long {
@@ -917,8 +1107,7 @@ class Field extends Area {
     proc full_h() { return 0 }
     proc full_w() {
         alloc cps := self.edit.lines[0]
-        alloc p := self.pens(0, 0, length(cps))
-        return ceil(p[length(p) - 1]) + theme.px(self.pad * 2 + 2)
+        return ceil(self.shape(0, 0, length(cps)).width) + theme.px(self.pad * 2 + 2)
     }
     proc arrange() { return self.roll_x(self.left) }
     proc wheel(turn, x, y) { return false }
@@ -963,13 +1152,14 @@ class Number extends Field {
         self.told_fn := fn
         self.fn := proc(f) { f.read() }
     }
+    proc writes() { return false }
     proc read() {
         alloc n := none
         try {
             n := float(self.text())
             if type_of(self.step) == 2 and n == floor(n) { n := floor(n) }
         } except e { }
-        self.bad := n == none or not (n >= self.low and n <= self.high) ? f"a number from {self.low} to {self.high}" : ""
+        self.bad := n == none or not (n >= self.low and n <= self.high) ? say.fill("a number from {1} to {2}", [self.low, self.high]) : ""
         if self.bad == "" and n != self.at {
             self.at := n
             if self.told_fn != none { self.told_fn(n) }

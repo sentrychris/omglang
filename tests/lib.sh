@@ -31,6 +31,10 @@ case "$(uname -s 2>/dev/null)" in
     *) OMG_WINDOWS="${OMG_WINDOWS:-}" ;;
 esac
 
+# Programs with windows speak the language of whoever starts them; the
+# tests read English.
+export OMG_LANGUAGE=en
+
 # Per-suite tempdir. Cleaned up by the runner; tests just write into it.
 TMPDIR_TEST="${TMPDIR_TEST:-/tmp/omg-tests-$$}"
 mkdir -p "$TMPDIR_TEST"
@@ -65,6 +69,16 @@ omg_linux() {
         linux-*) return 0 ;;
         *) return 1 ;;
     esac
+}
+
+# desktop_log <log>: what the programs of a desktop have written, without
+# the farewell of its shell, which notices at some time that the window server
+# has ended. That line is written in two pieces, first the text and then its
+# end, and what another program writes in between is a line of its own.
+desktop_log() {
+    sed -e '/^DISPLAY=/d' -e '/^omg-shell: the window server is gone$/d' \
+        -e '/^omg-shell: the window server is gone/{' -e 's/^omg-shell: the window server is gone//' \
+        -e ':on' -e 'n' -e '/./b on' -e 'd' -e '}' "$1"
 }
 
 # The C compiler `omg --build --target c` would find, or nothing.

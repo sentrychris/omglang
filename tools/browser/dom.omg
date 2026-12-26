@@ -33,7 +33,10 @@ import "html.omg" as html
 import "css.omg" as css
 import "url.omg" as url
 import "site.omg" as site
+import "csp.omg" as csp
+import "ranges.omg" as ranges
 import "util.omg" as u
+import "../lang/say.omg" as say
 import "../lib/utf8.omg" as utf8
 
 alloc X := c.exports()
@@ -83,7 +86,7 @@ alloc C_TOKENS := 40
 alloc C_URL := 41
 alloc C_HISTORY := 42
 alloc C_PARAMS := 43
-alloc NCLASS := 12
+alloc NCLASS := 14         # with those of ranges.omg
 
 alloc NODES := []        # number -> node
 alloc PARENT := []       # number -> its parent's number, or -1
@@ -224,6 +227,10 @@ proc global_miss(name) {
 proc host_delete(h, o, k) {
     if o[0] == C_DATASET and is_symbol_name(k) == false {
         return dataset_delete(o, k)
+    }
+    if o[0] == C_STORAGE and storage_get(h, o[3], k) != MISS {
+        storage_drop(o[3], k)
+        return true
     }
     return false
 }
@@ -382,9 +389,21 @@ proc wrap_list(nodes) {
 }
 
 proc dom_error(name, msg) {
+    throw_val(new_dom_error(name, msg))
+}
+proc new_dom_error(name, msg) {
     alloc e := make_error(8, msg)
+    H[e][1] := P["DOMException"]
     define_hidden(e, "name", name)
-    throw_val(e)
+    define_hidden(e, "code", (has_key(CODES, name) ? CODES[name] : 0) * 1.0)
+    return e
+}
+# The numbers that such errors had before they had names.
+alloc CODES := {
+    IndexSizeError: 1, HierarchyRequestError: 3, WrongDocumentError: 4, InvalidCharacterError: 5, NoModificationAllowedError: 7,
+    NotFoundError: 8, NotSupportedError: 9, InUseAttributeError: 10, InvalidStateError: 11, SyntaxError: 12,
+    InvalidModificationError: 13, NamespaceError: 14, InvalidAccessError: 15, SecurityError: 18, NetworkError: 19, AbortError: 20,
+    URLMismatchError: 21, QuotaExceededError: 22, TimeoutError: 23, InvalidNodeTypeError: 24, DataCloneError: 25
 }
 
 # --- the tree -------------------------------------------------------------------------------
@@ -444,6 +463,9 @@ proc touched(parent) {
     restyle(parent)
     if parent.t == 1 {
         css.number_kids(parent)
+        if parent.tag == "script" {
+            wake_script(parent)
+        }
     } elif parent.t == 9 {
         for k in parent.kids {
             if k.t == 1 {
@@ -454,6 +476,21 @@ proc touched(parent) {
     return true
 }
 
+# A script that stands in the page and had nothing to run is given something.
+proc wake_script(node) {
+    if not has_key(node, "ran") and not has_key(node, "parsed") and is_connected(node) {
+        notice(node, true)
+    }
+}
+
+# The rules in a <meta> that a script put into the head, or changed there.
+proc hear_meta(node) {
+    alloc parent := parent_of(node)
+    if parent != false and parent.t == 1 and parent.tag == "head" and is_connected(node) {
+        csp.add(csp.of_meta(node), true)
+    }
+}
+
 # Something in the subtree that matters beyond the tree itself: a
 # style sheet, or a script that has not run.
 proc notice(node, added) {
@@ -461,11 +498,16 @@ proc notice(node, added) {
         return true
     }
     alloc tag := node.tag
+    if added {
+        csp.hide_nonce(node)
+        if tag == "meta" {
+            hear_meta(node)
+        }
+    }
     if tag == "style" or tag == "link" {
         SHEETS := true
     } elif tag == "script" {
-        if added and has_key(node, "ran") == false {
-            node.ran := true
+        if added and starts(node) {
             if has_key(node.attrs, "src") {
                 append(TASKS, [0, node])
             } else {
@@ -482,8 +524,25 @@ proc notice(node, added) {
     return true
 }
 
+# What is about to be taken off the page cannot have the keyboard any more:
+# the children of `node`, or it itself too (`whole`).
+proc let_go(node, whole) {
+    if FOCUS == false {
+        return false
+    }
+    alloc up := whole ? FOCUS.nid : PARENT[FOCUS.nid]
+    loop up >= 0 and up != node.nid {
+        up := PARENT[up]
+    }
+    if up < 0 or is_connected(node) == false {
+        return false
+    }
+    return move_focus(false, false)
+}
+
 # Take a node out of its parent.
 proc detach(node) {
+    let_go(node, true)
     alloc pid := PARENT[node.nid]
     if pid < 0 {
         return false
@@ -491,6 +550,7 @@ proc detach(node) {
     alloc parent := NODES[pid]
     alloc i := index_in(parent, node)
     if i >= 0 {
+        ranges.goes(parent, node, i)
         alloc kids := parent.kids
         alloc rest := kids[:i]
         alloc j := i + 1
@@ -539,8 +599,8 @@ proc insert_before(parent, node, ref) {
         up := PARENT[up]
     }
     if ref != false and ref.nid == node.nid {
-        # in front of itself: where it is
-        return node
+        # in front of itself: taken out, and put in where it was
+        ref := sibling(node, 1, false)
     }
     detach(node)
     alloc kids := parent.kids
@@ -565,6 +625,7 @@ proc insert_before(parent, node, ref) {
         parent.kids := out
     }
     PARENT[node.nid] := parent.nid
+    ranges.came(parent, at, 1)
     touched(parent)
     if is_connected(parent) {
         notice(node, true)
@@ -573,6 +634,8 @@ proc insert_before(parent, node, ref) {
 }
 
 proc remove_all(parent) {
+    let_go(parent, false)
+    ranges.all_go(parent)
     alloc was := is_connected(parent)
     alloc old := parent.kids
     parent.kids := []
@@ -601,10 +664,33 @@ proc new_element(tag) {
     return node
 }
 
-# What innerHTML is given, as nodes that are numbered and ready.
-proc fragment_nodes(text, context) {
+# Scripts that text brought in, and not a script with createElement: rules
+# such as 'strict-dynamic' tell them apart (see csp.omg). With `dead` they
+# never run.
+proc mark_scripts(node, dead) {
+    if node.t == 3 or node.t == 8 {
+        return none
+    }
+    if node.t == 1 and node.tag == "script" {
+        node.parsed := true
+        if dead {
+            node.ran := true
+        }
+    }
+    for k in node.kids {
+        mark_scripts(k, dead)
+    }
+}
+
+# What innerHTML is given, as nodes that are numbered and ready. `scripts`
+# says what becomes of those in it: "dead", as everywhere but in
+# document.write() ("parsed") and createContextualFragment() ("free").
+proc fragment_nodes(text, context, scripts) {
     alloc nodes := html.parse_fragment(text, context)
     for n in nodes {
+        if scripts != "free" {
+            mark_scripts(n, scripts == "dead")
+        }
         adopt(n, -1)
         if n.t == 1 {
             css.prepare(n)
@@ -616,14 +702,8 @@ proc fragment_nodes(text, context) {
 
 proc set_text_content(node, s) {
     if node.t == 3 or node.t == 8 {
-        node.text := s
-        DIRTY := true
-        VERSION := VERSION + 1
-        alloc p := parent_of(node)
-        if p != false and p.t == 1 and p.tag == "style" {
-            SHEETS := true
-        }
-        return true
+        ranges.words_change(node, 0, length(node.text), 0)
+        return set_words(node, s)
     }
     remove_all(node)
     if s != "" {
@@ -634,6 +714,18 @@ proc set_text_content(node, s) {
             # new text, a new sheet: what scripts had inserted is gone
             node.rules_of := false
         }
+        SHEETS := true
+    }
+    return true
+}
+
+# Give a text or a comment other words.
+proc set_words(node, s) {
+    node.text := s
+    DIRTY := true
+    VERSION := VERSION + 1
+    alloc p := parent_of(node)
+    if p != false and p.t == 1 and p.tag == "style" {
         SHEETS := true
     }
     return true
@@ -660,6 +752,12 @@ proc copy_node(node, deep) {
         }
         if has_key(node, "checked") {
             out.checked := node.checked
+        }
+        # what was decided about it (see csp.omg and css.own_style)
+        for name in ["ran", "nonce", "trusted", "ignored"] {
+            if has_key(node, name) {
+                out[name] := node[name]
+            }
         }
     } else {
         out := {t: 11, kids: []}
@@ -808,6 +906,13 @@ proc collect(node, tag, cls, out) {
 
 proc set_attr(node, name, value) {
     node.attrs[name] := value
+    if name == "nonce" {
+        node.nonce := value
+    } elif node.tag == "meta" and (name == "http-equiv" or name == "content") {
+        hear_meta(node)
+    } elif node.tag == "script" and name == "src" {
+        wake_script(node)
+    }
     DIRTY := true
     restyle_around(node)
     VERSION := VERSION + 1
@@ -829,6 +934,9 @@ proc remove_attr(node, name) {
         return false
     }
     dict_delete(node.attrs, name)
+    if name == "nonce" {
+        node.nonce := ""
+    }
     DIRTY := true
     restyle_around(node)
     VERSION += 1
@@ -1021,7 +1129,7 @@ proc set_inner_html(node, text) {
             node := template_content(node)
         }
     }
-    alloc nodes := fragment_nodes(text, context)
+    alloc nodes := fragment_nodes(text, context, "dead")
     remove_all(node)
     for n in nodes {
         insert_before(node, n, false)
@@ -1050,10 +1158,7 @@ proc s_outer_html(h, node, v) {
     if p.t == 1 {
         context := p.tag
     }
-    for n in fragment_nodes(to_str(v), context) {
-        insert_before(p, n, node)
-    }
-    detach(node)
+    replace(p, node, fragment_nodes(to_str(v), context, "dead"))
 }
 
 proc visible_text(node, parts) {
@@ -1173,12 +1278,18 @@ proc sub_object(h, node, key, cls) {
     return s
 }
 
+proc g_nonce(h, node) { return csp.plain_nonce(node) }
+
+proc s_nonce(h, node, v) {
+    node.nonce := to_str(v)
+}
+
 proc g_style(h, node) {
     return sub_object(h, node, "CSSStyleDeclaration", C_STYLE)
 }
 
 proc s_style(h, node, v) {
-    set_attr(node, "style", to_str(v))
+    set_style(node, to_str(v))
 }
 
 proc g_dataset(h, node) {
@@ -1314,8 +1425,9 @@ proc s_value(h, node, v) {
             set_attr(node, "value", s)
             return true
         }
+        alloc was := control_value(node)
         node.value := s
-        node.caret := length(utf8.cps(s))
+        ranges.new_value(node, was)
         DIRTY := true
         return true
     }
@@ -1908,7 +2020,7 @@ alloc REFLECT := {
     placeholder: [0, "placeholder"], rel: [0, "rel"], target: [0, "target"], htmlFor: [0, "for"],
     accept: [0, "accept"], media: [0, "media"], srcset: [0, "srcset"], sizes: [0, "sizes"],
     charset: [0, "charset"], crossOrigin: [0, "crossorigin"], integrity: [0, "integrity"],
-    nonce: [0, "nonce"], role: [0, "role"], slot: [0, "slot"], method: [0, "method"],
+    role: [0, "role"], slot: [0, "slot"], method: [0, "method"],
     enctype: [0, "enctype"], autocomplete: [0, "autocomplete"], pattern: [0, "pattern"],
     min: [0, "min"], max: [0, "max"], step: [0, "step"], download: [0, "download"],
     loading: [0, "loading"], decoding: [0, "decoding"], referrerPolicy: [0, "referrerpolicy"],
@@ -2107,7 +2219,7 @@ proc style_value(node, name) {
         return ""
     }
     alloc found := ""
-    for d in style_decls(node.attrs["style"]) {
+    for d in style_decls(css.own_style(node)) {
         if d[0] == name {
             found := d[1]
         }
@@ -2157,9 +2269,16 @@ proc plain_color(value) {
     return f"rgb({rgb})"
 }
 
+# Scripts may set styles whatever the page's rules say about those that
+# stand in it.
+proc set_style(node, text) {
+    css.trust_style(node, text)
+    set_attr(node, "style", text)
+}
+
 proc style_put(node, name, value) {
     value := plain_color(value)
-    alloc decls := style_decls(attr_or(node, "style", ""))
+    alloc decls := style_decls(css.own_style(node))
     alloc out := []
     alloc done := false
     for d in decls {
@@ -2178,7 +2297,7 @@ proc style_put(node, name, value) {
     if length(out) == 0 and has_key(node.attrs, "style") == false {
         return true
     }
-    set_attr(node, "style", decls_text(out))
+    set_style(node, decls_text(out))
     return true
 }
 
@@ -2215,22 +2334,22 @@ proc style_set(h, id, k, v) {
 
 proc style_keys(h, id) {
     alloc out := []
-    for d in style_decls(attr_or(NODES[id], "style", "")) {
+    for d in style_decls(css.own_style(NODES[id])) {
         append(out, camel_name(d[0]))
     }
     return out
 }
 
 proc g_css_text(h, id) {
-    return decls_text(style_decls(attr_or(NODES[id], "style", "")))
+    return decls_text(style_decls(css.own_style(NODES[id])))
 }
 
 proc s_css_text(h, id, v) {
-    set_attr(NODES[id], "style", style_text(v))
+    set_style(NODES[id], style_text(v))
 }
 
 proc g_style_length(h, id) {
-    return float(length(style_decls(attr_or(NODES[id], "style", ""))))
+    return float(length(style_decls(css.own_style(NODES[id]))))
 }
 
 proc style_this(this) {
@@ -2278,7 +2397,7 @@ proc n_style_get_property_priority(this, args) {
 
 proc n_style_item(this, args) {
     alloc s := style_this(this)
-    alloc decls := style_decls(attr_or(NODES[H[s][3]], "style", ""))
+    alloc decls := style_decls(css.own_style(NODES[H[s][3]]))
     alloc i := to_integer(arg(args, 0))
     if i >= 0.0 and i < float(length(decls)) {
         return decls[int(i)][0]
@@ -2513,22 +2632,92 @@ proc tokens_get(h, id, k) {
 
 # --- localStorage and sessionStorage --------------------------------------------------------
 #
-# Kept while the browser runs, one store for each site; nothing is
-# written to the disk.
+# One for each origin and kind. HOST["storage"] may have a place for
+# localStorage that outlives the browser (see profile.omg); everything else
+# ends with it.
 
-alloc STORES := {}       # "origin kind" -> [dict]
+# {origin, items: what is in it, or none before anybody has asked, size: how
+# long all of it is, place: a keep.Store or none, lasting: can it have one?}
+alloc STORES := {}                   # "origin kind" -> such a one
+alloc STORAGE_MOST := 5242880
 
 proc store_of(kind) {
-    alloc key := ADDRESS
     alloc p := url.parse(ADDRESS)
-    if p != false {
-        key := url.origin(p)
-    }
-    key := key + " " + kind
+    alloc origin := p != false ? url.origin(p) : ADDRESS
+    alloc key := origin + " " + kind
+    alloc lasting := kind == "localStorage" and p != false and p.scheme in ["https", "http"] and has_key(HOST, "storage")
     if has_key(STORES, key) == false {
-        STORES[key] := [{}]
+        STORES[key] := {origin: origin, items: none, size: 0, place: none, lasting: lasting}
+    }
+    if lasting {
+        # What is on the disk may have been changed by other running browsers,
+        # or be gone: each page looks again. What earlier ones had need not
+        # stay here.
+        alloc there := HOST["storage"](origin, false) != none
+        for other, box in STORES {
+            if box.lasting and (box.place != none or (there and other == key)) {
+                box.items := none
+                box.place := none
+            }
+        }
     }
     return STORES[key]
+}
+
+# The user wants all of it forgotten; a page that is open starts anew too.
+proc forget_storage() {
+    for key, box in STORES {
+        box.items := {}
+        box.size := 0
+    }
+}
+
+proc storage_items(box) {
+    if box.items == none {
+        box.items := {}
+        box.size := 0
+        if box.lasting {
+            box.place := HOST["storage"](box.origin, false)
+        }
+        if box.place != none {
+            for name in box.place.names() {
+                if name[:1] == "=" {
+                    box.items[name[1:]] := box.place.get(name)
+                    box.size += length(name) - 1 + length(box.place.get(name))
+                }
+            }
+        }
+    }
+    return box.items
+}
+
+proc storage_put(box, k, v) {
+    alloc items := storage_items(box)
+    alloc size := box.size + length(v) + (has_key(items, k) ? -length(items[k]) : length(k))
+    if size > STORAGE_MOST {
+        dom_error("QuotaExceededError", f"Failed to execute 'setItem' on 'Storage': Setting the value of '{k}' exceeded the quota.")
+    }
+    box.size := size
+    items[k] := v
+    if box.lasting {
+        if box.place == none {
+            box.place := HOST["storage"](box.origin, true)
+        }
+        if box.place != none {
+            box.place.put("=" + k, v)
+        }
+    }
+}
+
+proc storage_drop(box, k) {
+    alloc items := storage_items(box)
+    if has_key(items, k) {
+        box.size -= length(k) + length(items[k])
+        dict_delete(items, k)
+        if box.place != none {
+            box.place.drop("=" + k)
+        }
+    }
 }
 
 proc storage_box(this) {
@@ -2539,34 +2728,34 @@ proc storage_box(this) {
 }
 
 proc n_storage_get_item(this, args) {
-    alloc box := storage_box(this)
+    alloc items := storage_items(storage_box(this))
     alloc k := to_str(arg(args, 0))
-    if has_key(box[0], k) {
-        return box[0][k]
+    if has_key(items, k) {
+        return items[k]
     }
     return 0
 }
 
 proc n_storage_set_item(this, args) {
-    alloc box := storage_box(this)
-    box[0][to_str(arg(args, 0))] := to_str(arg(args, 1))
+    storage_put(storage_box(this), to_str(arg(args, 0)), to_str(arg(args, 1)))
     return U
 }
 
 proc n_storage_remove_item(this, args) {
-    alloc box := storage_box(this)
-    dict_delete(box[0], to_str(arg(args, 0)))
+    storage_drop(storage_box(this), to_str(arg(args, 0)))
     return U
 }
 
 proc n_storage_clear(this, args) {
     alloc box := storage_box(this)
-    box[0] := {}
+    for k in dict_keys(storage_items(box)) {
+        storage_drop(box, k)
+    }
     return U
 }
 
 proc n_storage_key(this, args) {
-    alloc keys := dict_keys(storage_box(this)[0])
+    alloc keys := dict_keys(storage_items(storage_box(this)))
     alloc i := to_integer(arg(args, 0))
     if i >= 0.0 and i < float(length(keys)) {
         return keys[int(i)]
@@ -2575,15 +2764,16 @@ proc n_storage_key(this, args) {
 }
 
 proc g_storage_length(h, box) {
-    return float(length(box[0]))
+    return float(length(storage_items(box)))
 }
 
 alloc STORAGE_SKIP := {getItem: 1, setItem: 1, removeItem: 1, clear: 1, key: 1, constructor: 1,
                        toString: 1, valueOf: 1, hasOwnProperty: 1, "__proto__": 1}
 
 proc storage_get(h, box, k) {
-    if has_key(STORAGE_SKIP, k) == false and has_key(box[0], k) {
-        return box[0][k]
+    alloc items := storage_items(box)
+    if has_key(STORAGE_SKIP, k) == false and has_key(items, k) {
+        return items[k]
     }
     return MISS
 }
@@ -2592,12 +2782,12 @@ proc storage_set(h, box, k, v) {
     if has_key(STORAGE_SKIP, k) or is_symbol_name(k) {
         return false
     }
-    box[0][k] := to_str(v)
+    storage_put(box, k, to_str(v))
     return true
 }
 
 proc storage_keys(h, box) {
-    return dict_keys(box[0])
+    return dict_keys(storage_items(box))
 }
 
 # --- what a node can be asked to do ---------------------------------------------------------
@@ -2646,6 +2836,29 @@ proc n_remove_child(this, args) {
     return args[0]
 }
 
+# Put other nodes in the place of `old`, which goes first.
+proc replace(parent, old, nodes) {
+    alloc ref := old
+    alloc mine := true
+    loop mine and ref != false {
+        ref := sibling(ref, 1, false)
+        mine := false
+        for n in nodes {
+            if contains(n, parent) {
+                dom_error("HierarchyRequestError", "The new child element contains the parent.")
+            }
+            if ref != false and n.nid == ref.nid {
+                mine := true
+            }
+        }
+    }
+    detach(old)
+    for n in nodes {
+        insert_before(parent, n, ref)
+    }
+    return true
+}
+
 proc n_replace_child(this, args) {
     alloc parent := node_of(this, "replaceChild")
     alloc node := arg_node(args, 0, "replaceChild")
@@ -2653,10 +2866,7 @@ proc n_replace_child(this, args) {
     if PARENT[old.nid] != parent.nid {
         dom_error("NotFoundError", "Failed to execute 'replaceChild' on 'Node': The node to be replaced is not a child of this node.")
     }
-    if old.nid != node.nid {
-        insert_before(parent, node, old)
-        detach(old)
-    }
+    replace(parent, old, [node])
     return args[1]
 }
 
@@ -2744,10 +2954,7 @@ proc n_replace_with(this, args) {
     if parent == false {
         return U
     }
-    for a in args {
-        insert_before(parent, node_or_text(a), node)
-    }
-    detach(node)
+    replace(parent, node, [node_or_text(a) for a in args])
     return U
 }
 
@@ -2965,7 +3172,7 @@ proc n_insert_adjacent_html(this, args) {
     if parent.t == 1 {
         context := parent.tag
     }
-    for n in fragment_nodes(text, context) {
+    for n in fragment_nodes(text, context, "dead") {
         insert_before(parent, n, ref)
     }
     return U
@@ -3059,27 +3266,63 @@ proc n_empty_array(this, args) {
     return new_array([])
 }
 
-# Can the element be the one that keys go to?
+# Is a control switched off, itself or with the <fieldset> it is in? That
+# spares what is in its first <legend>.
+proc switched_off(node) {
+    if has_key(node.attrs, "disabled") {
+        return true
+    }
+    alloc below := node
+    alloc at := parent_of(node)
+    loop at != false and at.t == 1 {
+        if at.tag == "fieldset" and has_key(at.attrs, "disabled") {
+            alloc legend := false
+            for k in at.kids {
+                if k.t == 1 and k.tag == "legend" {
+                    legend := has_key(k, "nid") and k.nid == below.nid
+                    break
+                }
+            }
+            if legend == false {
+                return true
+            }
+        }
+        below := at
+        at := parent_of(at)
+    }
+    return false
+}
+
+# Can the element be the one that keys go to? The page is laid out for the
+# answer: what is not shown cannot.
 proc focusable(node) {
-    if node.t != 1 or has_key(node.attrs, "disabled") or is_connected(node) == false {
+    if node.t != 1 or not_shown(node) or css.computed_text(node.style, "visibility") != "visible" {
         return false
     }
     alloc tag := node.tag
-    if tag == "input" {
-        return u.lower(attr_or(node, "type", "")) != "hidden"
-    }
-    if tag == "select" or tag == "textarea" or tag == "button" {
-        return true
+    if tag == "input" or tag == "select" or tag == "textarea" or tag == "button" {
+        return switched_off(node) == false and (tag != "input" or u.lower(attr_or(node, "type", "")) != "hidden")
     }
     if (tag == "a" or tag == "area") and has_key(node.attrs, "href") {
         return true
     }
-    return has_key(node.attrs, "tabindex") or has_key(node.attrs, "contenteditable")
+    if tag == "summary" {
+        alloc around := parent_of(node)
+        for k in around.kids {
+            if k.t == 1 and k.tag == "summary" {
+                if around.tag == "details" and has_key(k, "nid") and k.nid == node.nid {
+                    return true
+                }
+                break
+            }
+        }
+    }
+    return u.to_int(u.trim(attr_or(node, "tabindex", "")), "") != "" or u.lower(attr_or(node, "contenteditable", "false")) != "false"
 }
 
 # A script moves the focus (to nothing, with false): the page is
-# told here, and the browser only shows it.
-proc move_focus(node) {
+# told here, and the browser only shows it, and rolls there with `roll`.
+proc move_focus(node, roll) {
     alloc old := FOCUS
     if old == false and node == false {
         return false
@@ -3087,17 +3330,22 @@ proc move_focus(node) {
     if old != false and node != false and old.nid == node.nid {
         return false
     }
-    FOCUS := node
+    FOCUS := false
     if old != false {
         fire(old.nid, "blur", false, false, {}, "FocusEvent")
         fire(old.nid, "focusout", true, false, {}, "FocusEvent")
+        if FOCUS != false {
+            # who listened to that has put it elsewhere
+            return true
+        }
     }
-    if node != false and FOCUS != false and FOCUS.nid == node.nid {
+    if node != false and is_connected(node) {
+        FOCUS := node
         fire(node.nid, "focus", false, false, {}, "FocusEvent")
         fire(node.nid, "focusin", true, false, {}, "FocusEvent")
     }
     if has_key(HOST, "focus") {
-        HOST["focus"](FOCUS)
+        HOST["focus"](FOCUS, roll)
     }
     return true
 }
@@ -3105,7 +3353,9 @@ proc move_focus(node) {
 proc n_focus(this, args) {
     alloc node := node_of(this, "focus")
     if focusable(node) {
-        move_focus(node)
+        alloc opts := arg(args, 0)
+        alloc still := type_of(opts) == 2 and opts != 0 and to_bool(get(opts, "preventScroll"))
+        move_focus(node, still == false)
     }
     return U
 }
@@ -3113,7 +3363,7 @@ proc n_focus(this, args) {
 proc n_blur(this, args) {
     alloc node := node_of(this, "blur")
     if FOCUS != false and FOCUS.nid == node.nid {
-        move_focus(false)
+        move_focus(false, false)
     }
     return U
 }
@@ -3276,8 +3526,10 @@ proc n_normalize(this, args) {
     for k in node.kids {
         if k.t == 3 {
             if k.text == "" {
+                ranges.goes(node, k, length(out))
                 PARENT[k.nid] := -1
             } elif last != false {
+                ranges.joined(node, k, length(out), last, length(last.text))
                 last.text := last.text + k.text
                 PARENT[k.nid] := -1
             } else {
@@ -3307,22 +3559,22 @@ proc n_split_text(this, args) {
     if at < 0 or at > length(cps) {
         dom_error("IndexSizeError", "The offset is larger than the text's length.")
     }
+    return wrap(split_text(node, at))
+}
+
+# Split a text before character `at`: returns the second half, which stands
+# behind the first now.
+proc split_text(node, at) {
+    alloc cps := utf8.cps(node.text)
     alloc rest := new_text(utf8.encode_range(cps, at, length(cps)))
-    node.text := utf8.encode_range(cps, 0, at)
     alloc parent := parent_of(node)
     if parent != false {
         insert_before(parent, rest, sibling(node, 1, false))
     }
+    ranges.was_split(node, at, rest, parent, parent == false ? 0 : index_in(parent, node))
+    node.text := utf8.encode_range(cps, 0, at)
     DIRTY := true
-    return wrap(rest)
-}
-
-proc n_append_data(this, args) {
-    alloc node := node_of(this, "appendData")
-    if node.t == 3 or node.t == 8 {
-        set_text_content(node, node.text + to_str(arg(args, 0)))
-    }
-    return U
+    return rest
 }
 
 proc n_node_to_string(this, args) {
@@ -3394,6 +3646,10 @@ proc n_get_elements_by_name(this, args) {
 
 # document.write(): what is written goes where the script that
 # writes it stands, or at the end of the body.
+# What the body began with when a script in the head first wrote something
+# that belongs there: a node, or false for an empty body.
+alloc BODY_FROM := none
+
 proc n_write(this, args) {
     alloc text := ""
     for a in args {
@@ -3410,18 +3666,37 @@ proc n_write(this, args) {
         if ref != false and PARENT[ref.nid] != parent.nid {
             ref := false
         }
-        if parent.t != 1 or parent.tag == "head" or parent.tag == "html" {
-            parent := DOC.body
-            ref := false
-        }
     }
     if parent == false {
         return U
     }
-    for n in fragment_nodes(text, parent.tag) {
+    alloc nodes := fragment_nodes(text, parent.t == 1 and not (parent.tag in ["head", "html"]) ? parent.tag : "body", "parsed")
+    for n in nodes {
+        if parent.t != 1 or parent.tag == "html" or parent.tag == "head" and not for_head(n) {
+            # the body begins with this, before what stands in it
+            parent := DOC.body
+            if parent == false {
+                return U
+            }
+            if BODY_FROM == none {
+                BODY_FROM := length(parent.kids) > 0 ? parent.kids[0] : false
+            }
+            ref := BODY_FROM
+            if ref != false and PARENT[ref.nid] != parent.nid {
+                ref := false
+            }
+        }
         insert_before(parent, n, ref)
     }
     return U
+}
+
+# May this stay in the head of a page?
+proc for_head(node) {
+    if node.t == 3 {
+        return u.trim(node.text) == ""
+    }
+    return node.t == 8 or node.tag in ["base", "link", "meta", "noscript", "script", "style", "template", "title"]
 }
 
 proc n_import_node(this, args) {
@@ -3442,39 +3717,47 @@ proc n_element_from_point(this, args) {
 
 proc n_range_fragment(this, args) {
     alloc frag := new_fragment()
-    for n in fragment_nodes(to_str(arg(args, 0)), "div") {
+    for n in fragment_nodes(to_str(arg(args, 0)), ranges.element_of(this), "free") {
         insert_before(frag, n, false)
     }
     return wrap(frag)
 }
 
-proc n_create_range(this, args) {
-    alloc r := new_object()
-    for name in ["setStart", "setEnd", "setStartBefore", "setEndAfter", "collapse", "selectNode", "selectNodeContents", "detach", "deleteContents", "insertNode"] {
-        def(r, name, n_nothing, 0)
+# What an event about the clipboard has in it, and what a script put there.
+proc new_clip(text) { return ranges.clip_of(text) }
+proc clip_text(clip) { return ranges.clip_text(clip) }
+
+# "select" and "selectionchange" come as soon as no script runs. The second
+# comes once, however often it changed until then.
+proc tell_later(node, name) {
+    if name == "selectionchange" {
+        for task in TASKS[TASK_AT:] {
+            if type_of(task) == 5 and task[0] == 3 and task[1].nid == node.nid and task[2] == name {
+                return true
+            }
+        }
     }
-    def(r, "createContextualFragment", n_range_fragment, 1)
-    def(r, "getBoundingClientRect", n_zero_rect, 0)
-    def(r, "getClientRects", n_empty_array, 0)
-    put(r, "collapsed", true)
-    return r
+    append(TASKS, [3, node, name, true])
+    return true
 }
 
-proc n_zero_rect(this, args) {
-    return new_rect(0, 0, 0, 0)
-}
+proc tell_document(name) { return tell_later(DOC, name) }
 
-proc n_get_selection(this, args) {
-    alloc s := new_object()
-    for name in ["removeAllRanges", "addRange", "collapse", "empty", "selectAllChildren"] {
-        def(s, name, n_nothing, 0)
+# What ranges.omg takes from here.
+proc for_ranges() {
+    return {
+        wrap: wrap, node_of: node_of, parent_of: parent_of, index_in: index_in, insert_before: insert_before,
+        detach: detach, copy_node: copy_node, new_fragment: new_fragment, split_text: split_text, sibling: sibling,
+        set_words: set_words, dom_error: dom_error, new_dom_error: new_dom_error, is_connected: is_connected,
+        view: view, rect_of: rect_of, new_rect: new_rect, control_value: control_value, lower: u.lower,
+        document: proc() { return DOC }, protos: proc() { return P },
+        host: proc(name) { return has_key(HOST, name) ? HOST[name] : none },
+        type_of_field: proc(node) { return node.tag == "input" ? u.lower(attr_or(node, "type", "text")) : node.tag },
+        focus: proc(node) { return focusable(node) ? move_focus(node, false) : false },
+        later: tell_later,
+        touch: proc() { DIRTY := true },
+        iface_with: proc(name, fn, nargs) { return iface_with(name, I[1], fn == none ? n_illegal_ctor : fn, nargs, name) }
     }
-    def(s, "toString", n_empty_string, 0)
-    put(s, "rangeCount", 0.0)
-    put(s, "isCollapsed", true)
-    put(s, "anchorNode", 0)
-    put(s, "focusNode", 0)
-    return s
 }
 
 proc n_empty_string(this, args) {
@@ -3662,11 +3945,14 @@ alloc EVENT_DEFAULTS := {
     UIEvent: {detail: 0.0},
     FocusEvent: {relatedTarget: 0},
     InputEvent: {data: 0, inputType: "", isComposing: false},
+    ClipboardEvent: {clipboardData: 0},
+    CompositionEvent: {data: ""},
     WheelEvent: {deltaX: 0.0, deltaY: 0.0, deltaZ: 0.0, deltaMode: 0.0, clientX: 0.0, clientY: 0.0},
     PointerEvent: {clientX: 0.0, clientY: 0.0, pageX: 0.0, pageY: 0.0, button: 0.0, buttons: 0.0, pointerId: 1.0, pointerType: "mouse", isPrimary: true, altKey: false, ctrlKey: false, shiftKey: false, metaKey: false},
     ErrorEvent: {message: "", filename: "", lineno: 0.0, colno: 0.0, error: 0},
     MessageEvent: {data: 0, origin: "", source: 0},
     HashChangeEvent: {oldURL: "", newURL: ""},
+    SecurityPolicyViolationEvent: {blockedURI: "", violatedDirective: "", effectiveDirective: "", originalPolicy: "", documentURI: "", referrer: "", disposition: "enforce", sample: "", sourceFile: "", statusCode: 0.0, lineNumber: 0.0, columnNumber: 0.0},
     PopStateEvent: {state: 0},
     ProgressEvent: {lengthComputable: false, loaded: 0.0, total: 0.0},
     StorageEvent: {key: 0, oldValue: 0, newValue: 0},
@@ -3835,9 +4121,15 @@ proc on_handler(id, name) {
         }
         alloc fn := 0
         try {
-            fn := js.make_function("event", node.attrs[key])
+            if csp.may_run("handler", node.attrs[key], node) {
+                fn := js.make_function("event", node.attrs[key])
+            } else {
+                promise.report(f"The rules of this page do not let {key}=\"...\" run")
+            }
         } except e {
             promise.report(caught(e))
+        }
+        if fn == 0 {
             if has_key(node, "badon") == false {
                 node.badon := {}
             }
@@ -4799,11 +5091,28 @@ proc n_url_to_string(this, args) {
 }
 
 alloc BLOBS := 0
+alloc blobs := {}                    # address -> [bytes, type]
 
 proc n_create_object_url(this, args) {
+    alloc of := arg(args, 0)
     BLOBS := BLOBS + 1
-    return "blob:null/" + BLOBS
+    alloc where := "blob:null/" + BLOBS
+    if type_of(of) == 2 and of != 0 and has_own(of, "@@blob") {
+        blobs[where] := [blob_bytes(of), to_str(get(of, "type"))]
+    }
+    return where
 }
+
+proc n_revoke_object_url(this, args) {
+    alloc where := to_str(arg(args, 0))
+    if has_key(blobs, where) {
+        dict_delete(blobs, where)
+    }
+    return U
+}
+
+# [bytes, type] of such an address, or none.
+proc blob_at(where) { return has_key(blobs, where) ? blobs[where] : none }
 
 proc params_x(this) {
     if type_of(this) == 2 and this != 0 and H[this][0] == C_PARAMS {
@@ -5294,11 +5603,34 @@ proc n_report_error(this, args) {
     return U
 }
 
+# window.open(): a window of its own is for the browser to open, and it only
+# does when the user has just done something. The page hears nothing of it
+# (null), as if it had said "noopener".
 proc n_open(this, args) {
-    if length(args) > 0 and to_str(args[0]) != "" {
-        navigate(to_str(args[0]), false)
+    alloc where := length(args) > 0 and args[0] != U ? to_str(args[0]) : ""
+    alloc name := length(args) > 1 and args[1] != U ? to_str(args[1]) : ""
+    alloc features := length(args) > 2 and args[2] != U ? to_str(args[2]) : ""
+    alloc target := where == "" ? "about:blank" : url.resolve(BASE, where)
+    if target == "" or url.parse(target) == false {
+        dom_error("SyntaxError", "this is not an address")
+    }
+    if length(name) > 0 and u.lower(name) in ["_self", "_parent", "_top"] {
+        if where != "" {
+            navigate(where, false)
+        }
+        return I[0]
+    }
+    if has_key(HOST, "open") {
+        HOST["open"](target, "noreferrer" in [u.trim(each) for each in u.split(u.lower(features), ",")])
     }
     return 0
+}
+
+proc n_close(this, args) {
+    if has_key(HOST, "close") {
+        HOST["close"]()
+    }
+    return U
 }
 
 proc n_image_ctor(this, args) {
@@ -5343,7 +5675,7 @@ proc n_dom_exception(this, args) {
         name := to_str(args[1])
     }
     define_hidden(e, "name", name)
-    define_hidden(e, "code", 0.0)
+    define_hidden(e, "code", (has_key(CODES, name) ? CODES[name] : 0) * 1.0)
     return e
 }
 
@@ -6249,6 +6581,24 @@ proc script_runs(node) {
     return lang == "" or u.starts_with(lang, "javascript") or lang == "jscript" or lang == "ecmascript"
 }
 
+# Is it this script's turn, the one it gets? One without anything in it,
+# or of a kind that is not known, keeps its turn: pages change such scripts
+# (or copies of them) into real ones later.
+proc starts(node) {
+    if has_key(node, "ran") {
+        return false
+    }
+    if script_runs(node) == false or not has_key(node.attrs, "src") and u.trim(html.text_of(node)) == "" {
+        # what becomes of it now is the work of a script
+        if has_key(node, "parsed") {
+            dict_delete(node, "parsed")
+        }
+        return false
+    }
+    node.ran := true
+    return true
+}
+
 # Old pages hide their scripts from browsers that know none: the
 # text starts with "<!--", which JavaScript takes for a comment.
 proc unhide(text) {
@@ -6273,9 +6623,6 @@ proc unhide(text) {
 # Run the script of a <script> element: fetched when it names a
 # file, its own text otherwise.
 proc run_script_node(node, later) {
-    if script_runs(node) == false {
-        return false
-    }
     alloc bytes := bytes_repeat(0, 0)
     alloc name := ""
     alloc external := has_key(node.attrs, "src")
@@ -6309,6 +6656,10 @@ proc run_script_node(node, later) {
         if u.trim(text) == "" {
             return false
         }
+        if not csp.may_run("script", text, node) {
+            promise.report("The rules of this page do not let a script that stands in it run")
+            return false
+        }
         bytes := string_bytes(unhide(text))
         INLINE_COUNT := INLINE_COUNT + 1
         name := "script " + INLINE_COUNT + " of the page"
@@ -6332,14 +6683,16 @@ proc run_script_node(node, later) {
 # somewhere else).
 proc run_scripts(stop) {
     for node in collect(DOC, "script", [], []) {
-        if has_key(node, "ran") or is_connected(node) == false {
+        if is_connected(node) == false or starts(node) == false {
             continue
         }
-        node.ran := true
         run_script_node(node, false)
         if stop() {
             return false
         }
+    }
+    if READY != "loading" {
+        return true                  # the page has heard this already
     }
     READY := "interactive"
     fire(DOC_NID, "readystatechange", false, false, {}, "Event")
@@ -6372,7 +6725,7 @@ proc run_task(task) {
         } elif kind == 2 {
             run_xhr(task[1], task[2])
         } elif kind == 3 {
-            fire(task[1].nid, task[2], false, false, {}, "Event")
+            fire(task[1].nid, task[2], length(task) > 3 and task[1].nid != DOC_NID, false, {}, "Event")
         } elif kind == 4 {
             fire(0, "hashchange", false, false, {oldURL: task[1], newURL: task[2]}, "HashChangeEvent")
         } elif kind == 5 {
@@ -6405,6 +6758,15 @@ proc say_errors() {
 # True when something ran.
 proc pump() {
     alloc did := false
+    for r in csp.refusals() {
+        # the page hears what its rules have kept from it
+        alloc at := r.node != false and has_key(r.node, "nid") and is_connected(r.node) ? r.node.nid : DOC_NID
+        fire(at, "securitypolicyviolation", true, false, {
+            blockedURI: r.what, violatedDirective: r.directive, effectiveDirective: r.directive, originalPolicy: r.policy,
+            documentURI: url.without_frag(ADDRESS), referrer: g_referrer(0, 0), disposition: "enforce", statusCode: 200.0
+        }, "SecurityPolicyViolationEvent")
+        did := true
+    }
     alloc n := 0
     loop TASK_AT < length(TASKS) and n < 8 {
         alloc task := TASKS[TASK_AT]
@@ -6434,7 +6796,7 @@ proc pump() {
 # How long the browser may sleep before pump() has work: 0 when
 # there is some now, -1 when none is in sight.
 proc wait_ms() {
-    if TASK_AT < length(TASKS) {
+    if TASK_AT < length(TASKS) or csp.waiting() {
         return 0
     }
     alloc due := promise.next_due()
@@ -6550,6 +6912,12 @@ proc gc_tree(node) {
 proc host_trace(h, o) {
     alloc cls := o[0]
     alloc x := o[3]
+    if cls == ranges.C_RANGE or cls == ranges.C_SELECTION {
+        for id in ranges.gc_nodes(x) {
+            gc_node(id)
+        }
+        return true
+    }
     if cls == 32 or cls == C_STYLE or cls == C_DATASET or cls == C_COMPUTED or cls == C_TOKENS {
         if type_of(x) == 2 {
             gc_node(x)
@@ -6586,7 +6954,7 @@ proc gc_roots() {
             }
         }
     }
-    alloc out := [P, TAG_PROTO, NODELIST, LOCATION, HIST]
+    alloc out := [P, TAG_PROTO, NODELIST, LOCATION, HIST, ranges.gc_roots()]
     alloc i := TASK_AT
     loop i < length(TASKS) {
         alloc task := TASKS[i]
@@ -6682,6 +7050,7 @@ proc gc_done() {
         }
     }
     RESTYLE := stale
+    ranges.gc_done()
     TRACED := bytes_repeat(0, 0)
     QUEUE := []
     QN := 0
@@ -6860,6 +7229,7 @@ alloc TAG_NAMES := {
 # DOMParser. It is never shown.
 proc other_document(text) {
     alloc d := html.parse(string_bytes(text))
+    mark_scripts(d, true)
     adopt(d, -1)
     css.prepare_doc(d)
     return wrap(d)
@@ -6921,6 +7291,17 @@ proc s_nothing(h, node, v) {
     return true
 }
 
+# What navigator.languages says, which is what net.languages() asks for.
+proc tongues() {
+    match say.now.code {
+        case "en" { return ["en-US", "en"] }
+        case "pt" { return ["pt-BR", "pt", "en"] }
+        case "zh" { return ["zh-CN", "zh", "en"] }
+        case "zh-Hant" { return ["zh-TW", "zh", "en"] }
+        else { return [say.now.code, "en"] }
+    }
+}
+
 proc setup() {
     P := {}
     TAG_PROTO := {}
@@ -6964,7 +7345,8 @@ proc setup() {
     for name in ["click", "dblclick", "mousedown", "mouseup", "mousemove", "mouseover", "mouseout",
                  "mouseenter", "mouseleave", "keydown", "keyup", "keypress", "input", "change",
                  "submit", "reset", "focus", "blur", "focusin", "focusout", "load", "error",
-                 "scroll", "wheel", "contextmenu", "select", "toggle"] {
+                 "scroll", "wheel", "contextmenu", "select", "toggle",
+                 "selectstart", "selectionchange", "copy", "cut", "paste", "beforeinput"] {
         define_hidden(np, "on" + name, 0)
         define_hidden(g, "on" + name, 0)
     }
@@ -7004,9 +7386,9 @@ proc setup() {
         submit: n_submit, requestSubmit: n_request_submit, reset: n_reset,
         compareDocumentPosition: n_compare_document_position, getRootNode: n_get_root_node,
         isSameNode: n_is_same_node, isEqualNode: n_is_equal_node, normalize: n_normalize,
-        splitText: n_split_text, appendData: n_append_data, toString: n_node_to_string,
+        splitText: n_split_text, toString: n_node_to_string,
         getContext: n_get_context, play: n_play, pause: n_nothing, load: n_nothing,
-        select: n_nothing, setSelectionRange: n_nothing, setCustomValidity: n_nothing,
+        setCustomValidity: n_nothing,
         checkValidity: n_true, reportValidity: n_true, scrollTo: n_nothing, scroll: n_nothing,
         scrollBy: n_nothing, getAnimations: n_empty_array, setPointerCapture: n_nothing,
         releasePointerCapture: n_nothing, hasPointerCapture: n_false, showModal: n_nothing,
@@ -7028,7 +7410,14 @@ proc setup() {
                       isSameNode: 1, isEqualNode: 1, normalize: 1, toString: 1}
     alloc on_child := {remove: 1, before: 1, after: 1, replaceWith: 1}
     alloc on_parent := {append: 1, prepend: 1, replaceChildren: 1, querySelector: 1, querySelectorAll: 1}
-    alloc on_text := {splitText: 1, appendData: 1}
+    alloc on_text := {splitText: 1}
+    for name, fn in ranges.METHODS {
+        methods[name] := fn
+    }
+    for name, fn in ranges.ON_TEXT {
+        methods[name] := fn
+        on_text[name] := 1
+    }
     for name2, fn2 in methods {
         if has_key(on_node, name2) {
             def(np, name2, fn2, 1)
@@ -7086,8 +7475,10 @@ proc setup() {
         createDocumentFragment: n_create_document_fragment, createEvent: n_create_event,
         getElementsByName: n_get_elements_by_name, write: n_write, writeln: n_write,
         open: n_nothing, close: n_nothing, hasFocus: n_true, importNode: n_import_node,
-        adoptNode: n_adopt_node, elementFromPoint: n_element_from_point, execCommand: n_false,
-        queryCommandSupported: n_false, getSelection: n_get_selection, createRange: n_create_range
+        adoptNode: n_adopt_node, elementFromPoint: n_element_from_point, execCommand: ranges.n_exec_command,
+        queryCommandSupported: ranges.n_query_command_supported, queryCommandEnabled: ranges.n_query_command_supported,
+        getSelection: ranges.n_get_selection, createRange: ranges.n_range_ctor,
+        caretRangeFromPoint: ranges.n_caret_range_from_point, caretPositionFromPoint: ranges.n_caret_position_from_point
     }
     for name3, fn3 in doc_methods {
         def(dp, name3, fn3, 1)
@@ -7104,7 +7495,7 @@ proc setup() {
                previousElementSibling: g_previous_element_sibling,
                nextElementSibling: g_next_element_sibling}
     NODE_S := {nodeValue: s_node_value, textContent: s_text_content}
-    EL_G := {tagName: g_tag_name, localName: g_local_name, id: g_id, className: g_class_name,
+    EL_G := {tagName: g_tag_name, nonce: g_nonce, localName: g_local_name, id: g_id, className: g_class_name,
              classList: g_class_list, innerHTML: g_inner_html, outerHTML: g_outer_html,
              innerText: g_inner_text, attributes: g_attributes, hidden: g_hidden, style: g_style,
              dataset: g_dataset, tabIndex: g_tab_index, value: g_value, checked: g_checked,
@@ -7121,7 +7512,7 @@ proc setup() {
              height: g_height, content: g_content_template, namespaceURI: g_namespace,
              shadowRoot: g_null, isContentEditable: g_false, contentEditable: g_content_editable,
              sheet: g_sheet, assignedSlot: g_null, method: g_method}
-    EL_S := {id: s_id, className: s_class_name, classList: s_class_list, innerHTML: s_inner_html,
+    EL_S := {id: s_id, nonce: s_nonce, className: s_class_name, classList: s_class_list, innerHTML: s_inner_html,
              outerHTML: s_outer_html, innerText: s_inner_text, hidden: s_hidden, style: s_style,
              tabIndex: s_tab_index, value: s_value, checked: s_checked, selected: s_selected,
              selectedIndex: s_selected_index, text: s_text, type: s_type, scrollTop: s_scroll_top,
@@ -7142,6 +7533,18 @@ proc setup() {
               designMode: s_nothing, dir: s_nothing}
     TEXT_G := {data: g_data, length: g_text_length, wholeText: g_data}
     TEXT_S := {data: s_data}
+
+    # -- what is selected, see ranges.omg
+    ranges.begin(for_ranges())
+    def(P["Range"], "createContextualFragment", n_range_fragment, 1)
+    GETS[ranges.C_RANGE - 32] := ranges.RANGE_G
+    GETS[ranges.C_SELECTION - 32] := ranges.SELECTION_G
+    for name, fn in ranges.FIELD_G {
+        EL_G[name] := fn
+    }
+    for name, fn in ranges.FIELD_S {
+        EL_S[name] := fn
+    }
 
     # -- style, dataset, classList
     alloc ssp := iface("CSSStyleSheet", object_proto)
@@ -7224,10 +7627,10 @@ proc setup() {
     alloc mp := iface_with("MouseEvent", uip, n_event_ctor, 1, "MouseEvent")
     iface_with("PointerEvent", mp, n_event_ctor, 1, "PointerEvent")
     iface_with("WheelEvent", mp, n_event_ctor, 1, "WheelEvent")
-    for ek in ["KeyboardEvent", "FocusEvent", "InputEvent", "TouchEvent"] {
+    for ek in ["KeyboardEvent", "FocusEvent", "InputEvent", "CompositionEvent", "TouchEvent"] {
         iface_with(ek, uip, n_event_ctor, 1, ek)
     }
-    for ek2 in ["CustomEvent", "ErrorEvent", "MessageEvent", "HashChangeEvent", "PopStateEvent", "ProgressEvent", "StorageEvent", "TransitionEvent", "AnimationEvent", "SubmitEvent"] {
+    for ek2 in ["CustomEvent", "ErrorEvent", "MessageEvent", "HashChangeEvent", "SecurityPolicyViolationEvent", "PopStateEvent", "ProgressEvent", "StorageEvent", "ClipboardEvent", "TransitionEvent", "AnimationEvent", "SubmitEvent"] {
         iface_with(ek2, evp, n_event_ctor, 1, ek2)
     }
     GETS[C_EVENT - 32] := {type: g_ev_type, bubbles: g_ev_bubbles, cancelable: g_ev_cancelable,
@@ -7270,7 +7673,7 @@ proc setup() {
     alloc url_ctor := get(up, "constructor")
     def(url_ctor, "canParse", n_url_can_parse, 1)
     def(url_ctor, "createObjectURL", n_create_object_url, 1)
-    def(url_ctor, "revokeObjectURL", n_nothing, 1)
+    def(url_ctor, "revokeObjectURL", n_revoke_object_url, 1)
     define_hidden(g, "webkitURL", url_ctor)
     GETS[C_URL - 32] := {href: g_url_href, protocol: g_url_protocol, host: g_url_host,
                          hostname: g_url_hostname, port: g_url_port, pathname: g_url_pathname,
@@ -7375,8 +7778,8 @@ proc setup() {
                       cancelIdleCallback: n_cancel_timer, scrollTo: n_scroll_to, scroll: n_scroll_to,
                       scrollBy: n_scroll_by, postMessage: n_post_message,
                       structuredClone: n_structured_clone, reportError: n_report_error,
-                      open: n_open, close: n_nothing, focus: n_nothing, blur: n_nothing,
-                      print: n_nothing, stop: n_nothing, getSelection: n_get_selection,
+                      open: n_open, close: n_close, focus: n_nothing, blur: n_nothing,
+                      print: n_nothing, stop: n_nothing, getSelection: ranges.n_get_selection,
                       captureEvents: n_nothing, releaseEvents: n_nothing}
     for name6, wfn in win_fns {
         def(g, name6, wfn, 1)
@@ -7407,7 +7810,7 @@ proc setup() {
     alloc nav_values := {userAgent: "Mozilla/5.0 (X11; Linux x86_64) OMGBrowser/0.1", appName: "Netscape",
                          appCodeName: "Mozilla", appVersion: "5.0 (X11)", platform: "Linux x86_64",
                          product: "Gecko", productSub: "20030107", vendor: "", vendorSub: "",
-                         language: "en-US", onLine: true, cookieEnabled: true, javaEnabled: 0,
+                         language: tongues()[0], onLine: true, cookieEnabled: true, javaEnabled: 0,
                          hardwareConcurrency: 1.0, maxTouchPoints: 0.0, doNotTrack: 0,
                          webdriver: false, pdfViewerEnabled: false}
     for name8, nval in nav_values {
@@ -7415,11 +7818,18 @@ proc setup() {
             put(nav, name8, nval)
         }
     }
-    put(nav, "languages", new_array(["en-US", "en"]))
+    put(nav, "languages", new_array(tongues()))
     put(nav, "plugins", new_array([]))
     put(nav, "mimeTypes", new_array([]))
     def(nav, "javaEnabled", n_false, 0)
     def(nav, "sendBeacon", n_false, 2)
+    alloc at := url.parse(ADDRESS)
+    if at != false and (at.scheme == "https" or at.scheme == "file" or at.host == "localhost" or u.starts_with(at.host, "127.")) {
+        alloc clip := new_obj(0, iface("Clipboard", object_proto))
+        def(P["Clipboard"], "writeText", ranges.n_write_text, 1)
+        def(P["Clipboard"], "readText", ranges.n_read_text, 0)
+        put(nav, "clipboard", clip)
+    }
     define_hidden(g, "navigator", nav)
     define_hidden(g, "clientInformation", nav)
 
@@ -7499,6 +7909,7 @@ proc n_list_named_item(this, args) {
 # from, and `host` what the browser does for the page (see the top).
 proc attach(doc, address, base, host) {
     js.start()
+    js.set_may_eval(csp.may_eval)
     NODES := []
     PARENT := []
     WRAP := []
@@ -7521,6 +7932,7 @@ proc attach(doc, address, base, host) {
     TASK_AT := 0
     READY := "loading"
     CURRENT_SCRIPT := false
+    BODY_FROM := none
     FOCUS := false
     HIST := [[address, 0]]
     HIST_AT := 0
@@ -7528,6 +7940,7 @@ proc attach(doc, address, base, host) {
     INLINE_COUNT := 0
     START := time_ms() * 1.0
     register({t: 0, kids: []}, -1)
+    mark_scripts(doc, false)
     adopt(doc, -1)
     css.prepare_doc(doc)
     setup()
@@ -7542,6 +7955,7 @@ proc attached() {
 # The page is going away.
 proc leave() {
     DOC := false
+    blobs := {}
     NODES := []
     PARENT := []
     WRAP := []

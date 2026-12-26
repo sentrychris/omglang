@@ -1,0 +1,196 @@
+;;;omg
+
+# tools/pkg/home.omg
+#
+# What there is on somebody's computer besides the packages themselves:
+# `omg`, which builds them, and the sources that they know. Both the
+# command line (pkg.omg) and the window (tools/apps/software) begin here.
+#
+# Sources are kept in ~/.config/omg/packages.toml, and those for everybody
+# on the computer in /etc/omg/packages.toml:
+#
+#   [sources]
+#   home = { url = "https://example.org/omg", key = "RWT..." }
+
+import "std/str" as str
+import "std/path" as path
+import "std/process" as process
+import "std/toml" as toml
+import "../lang/say.omg" as lang
+import "disk.omg" as disk
+import "names.omg" as names
+import "version.omg" as version
+import "manifest.omg" as manifest
+import "signify.omg" as signify
+import "source.omg" as source
+import "project.omg" as project
+import "programs.omg" as programs
+
+# --- the toolchain --------------------------------------------------------------------------------
+
+# Where `omg` is: OMG in the environment, beside this program, or in PATH.
+proc find_omg() {
+    alloc given := env_get("OMG") ?? ""
+    if given != "" { return given }
+    alloc name := disk.WINDOWS ? "omg.exe" : "omg"
+    alloc own := executable_path()
+    if own != false {
+        own := str.replace_all(own, "\\", "/")
+        if path.basename(own) == name { return own }
+        if disk.is_file(f"{path.dirname(own)}/{name}") { return f"{path.dirname(own)}/{name}" }
+    }
+    for dir in str.split(env_get("PATH") ?? "", disk.WINDOWS ? ";" : ":") {
+        if dir != "" and disk.is_file(f"{dir}/{name}") { return f"{dir}/{name}" }
+    }
+    return ""
+}
+
+# Its version, or none. "omg-native-build: v0.2.0"
+proc omg_version(omg) {
+    if omg == "" { return none }
+    try {
+        alloc r := process.run([omg, "--version"], {})
+        for word in str.split(str.trim(r.stdout), " ") {
+            if length(word) > 1 and word[0] == "v" and version.parse(word[1:]) != none { return version.parse(word[1:]) }
+        }
+    } except { }
+    return none
+}
+
+proc need_omg() {
+    alloc omg := find_omg()
+    if omg == "" { panic(lang.of("omg is not found, and it is needed to build programs: put it into PATH, or say where it is in the variable OMG")) }
+    return omg
+}
+
+# --- sources that are known -------------------------------------------------------------------------
+
+# For everybody on this computer, and one's own.
+proc settings_file() { return f"{disk.config()}/packages.toml" }
+
+proc known_sources() {
+    alloc out := {}
+    for file in ["/usr/share/omg/packages.toml", "/etc/omg/packages.toml", settings_file()] {
+        if not disk.is_file(file) { continue }
+        alloc all := {}
+        try { all := toml.parse(disk.text(file) ?? "") } except e { panic(f"{file}: {disk.why(e)}") }
+        alloc list := has_key(all, "sources") and type_of(all.sources) == 6 ? all.sources : {}
+        for n in dict_keys(list) { out[n] := manifest.source_of(file, n, list[n]) }
+    }
+    return out
+}
+
+proc save_sources(change, name) {
+    alloc file := settings_file()
+    disk.directory(path.dirname(file))
+    if not disk.is_file(file) { disk.write(file, "# Where omg-pkg finds packages.\n", none) }
+    manifest.change_file(file, "sources", name, change)
+    return true
+}
+
+proc written_source(s) { return f"{{ url = {manifest.quoted(s.url)}, key = {manifest.quoted(s.key)} }}" }
+
+# Those of the project first, then the person's. p may be none.
+proc sources_for(p) {
+    alloc out := {}
+    if p != none {
+        for n in dict_keys(p.manifest.sources) { out[n] := project.placed(p.dir, p.manifest.sources[n]) }
+    }
+    alloc mine := known_sources()
+    for n in dict_keys(mine) {
+        alloc there := [k for k in dict_keys(out) if out[k].key == mine[n].key]
+        if length(there) == 0 and not has_key(out, n) { out[n] := mine[n] }
+    }
+    return out
+}
+
+# The lists of sources: {name: list}. Only that of `from` if it is not "".
+# Every one of them has to be there: a package could be in one that is not,
+# too, and then the choice would be another one.
+proc lists_of(sources, from, offline) {
+    if length(dict_keys(sources)) == 0 { panic("no source of packages is known yet: omg-pkg source add NAME URL") }
+    alloc out := {}
+    for n in dict_keys(sources) {
+        if from == "" or from == n { out[n] := source.list_of(sources[n], offline) }
+    }
+    return out
+}
+
+# The source that has the package, by name. Panics when none has it, or
+# more than one and `from` does not say which.
+proc which(sources, lists, name, from) {
+    if from != "" {
+        if not has_key(sources, from) { panic(f"no source is called {from}; there are {str.join(dict_keys(sources), ", ")}") }
+        if not has_key(lists, from) { panic(f"the source {from} cannot be read") }
+        if not has_key(lists[from].packages, name) { panic(lang.fill("there is no package {1} in {2}", [name, from])) }
+        return from
+    }
+    alloc have := [n for n in dict_keys(lists) if has_key(lists[n].packages, name)]
+    if length(have) == 0 { panic(f"there is no package {name} in {str.join(dict_keys(lists), " or ")}") }
+    if length(have) > 1 { panic(f"{name} is in {str.join(have, " and in ")}; say which one with --from {have[0]}") }
+    return have[0]
+}
+
+# The newest version in a list that is asked for with "", "1", "1.2" or
+# "1.2.3"; the last means exactly that one.
+proc newest(all, wanted, name) {
+    alloc need := wanted == "" ? none : version.parse_need(wanted)
+    alloc exactly := wanted == "" ? none : version.parse(wanted)
+    alloc best := none
+    alloc last := ""
+    for x in all {
+        if exactly != none and x.version != exactly { continue }
+        if need != none and not version.fits(x.version, need) { continue }
+        if x.withdrawn != "" {
+            last := f"; {version.text(x.version)} was withdrawn: {x.withdrawn}"
+            continue
+        }
+        best := x
+    }
+    if best == none { panic(f"there is no {name}{wanted == "" ? "" : " " + wanted}{last == "" ? f"; there are {str.join([version.text(x.version) for x in all], ", ")}" : last}") }
+    return best
+}
+
+# Get to know a source: read its list with the key, or, when `key` is "",
+# with the one that lies there, which is trusted from then on. Gives
+# {source, list, seen}; `seen` says that nobody vouched for the key.
+# Nothing is kept yet: that is what `remember` does.
+proc look_at(name, where, key, dir) {
+    if not names.is_source(name) { panic(lang.fill("no source can be called {1}", [name == "" ? "\"\"" : name])) }
+    alloc url := source.is_web(where) ? where : disk.seen_from(dir, where)
+    loop str.ends_with(url, "/") and length(url) > 1 { url := url[:length(url) - 1] }
+    alloc seen := key == ""
+    if seen {
+        if str.starts_with(url, "http://") { panic(lang.of("over http anybody on the way can put in a key of their own, so say which one it has") + ": --key RWQ...") }
+        key := source.key_of(url)
+    } else {
+        alloc public := signify.read_public(disk.is_file(key) ? disk.text(key) : key)
+        if public == none { panic(lang.fill("{1} is not a public key", [key])) }
+        key := signify.line(public)
+    }
+    alloc s := {name: name, url: url, key: key}
+    return {source: s, list: source.list_of(s, false), seen: seen}
+}
+
+proc remember(s) { return save_sources(written_source(s), s.name) }
+
+proc forget(name) {
+    if not has_key(known_sources(), name) { panic(f"no source is called {name}") }
+    return save_sources(none, name)
+}
+
+# --- installing -------------------------------------------------------------------------------------
+
+# Install the newest version of a package that is not withdrawn, or the
+# newest that `wanted` allows. `options`: from, offline, and instead, a
+# proc as for `programs.install`.
+# Gives {version, programs, kept}.
+proc install(to, name, wanted, options, say) {
+    alloc sources := known_sources()
+    alloc lists := lists_of(sources, options.from, options.offline)
+    alloc from := which(sources, lists, name, options.from)
+    alloc x := newest(lists[from].packages[name], wanted, name)
+    alloc omg := need_omg()
+    alloc r := programs.install(to, sources[from], lists[from], x, {offline: options.offline, instead: options.instead, omg: omg, version: omg_version(omg)}, say)
+    return {version: x.version, programs: r.programs, kept: r.kept}
+}

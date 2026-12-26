@@ -26,7 +26,7 @@ mkdir -p "$BR_W"
 
 br() { "$BR_W/check" "$@" 2>&1 | tr -d '\r'; }
 
-# The five programs of this suite are built at the same time, the largest
+# The six programs of this suite are built at the same time, the largest
 # first. Where omg builds through a C compiler (macOS) each of them keeps
 # a processor busy for up to a minute. `br_built NAME` waits for one.
 br_build() {
@@ -42,6 +42,7 @@ br_build check tests/browser/check.omg
 br_build js tools/browser/js/run.omg
 br_build wycheproof tests/browser/wycheproof.omg
 br_build server tests/browser/server.omg
+br_build pour tests/browser/pour.omg
 
 section "Browser: its parts (tools/browser)"
 
@@ -196,8 +197,12 @@ assert_eq "addresses are taken apart and links resolved" \
     "$(tr -d '\r' < tests/browser/want/urls.txt)" "$(br url tests/browser/urls.txt)"
 assert_eq "who owns a name, what a site hears about another, what a page may have" "191 rules, 0 wrong" \
     "$(br rules tests/browser/rules.txt)"
+assert_eq "from where a page may have pictures whose rules name some sources, as in Chromium" "198 questions, 0 wrong" \
+    "$(br sources tests/browser/sources.txt)"
 assert_eq "151 made-up series of visits leave the cookies that they leave in Chromium" "151 stories, 0 wrong" \
     "$(br cookies tests/browser/cookies.txt)"
+assert_eq "which servers are only asked over HTTPS (RFC 6797)" "49 questions, 0 wrong" \
+    "$(br https tests/browser/https.txt)"
 assert_eq "the HTML parser builds the expected tree" \
     "$(tr -d '\r' < tests/browser/want/dom.txt)" "$(br dom tests/browser/pages/dom.html)"
 assert_eq "a gzip file unpacks to what was packed" \
@@ -254,6 +259,23 @@ if [ "$(br fonts)" = "found" ]; then
         --screenshot "$BR_W/text.png" >/dev/null 2>&1
     assert_eq "... and so is one with text, in our own fonts" \
         "91c32c7c68b9226ff628ffa2326242c842679bb2268f8ea0d0911ad00a8cabf4" "$(br sum "$BR_W/text.png")"
+
+    assert_eq "selected text stays where it is, in colours of high contrast" \
+        "letters, 0 points of them gone, 0 where there were none" "$(OMG_FONTS=tools/draw/fonts br marked tests/browser/pages/marked.html 500)"
+
+    # Text that runs from right to left, or both ways.
+    assert_eq "letters stand where Chromium puts them, in text of both directions" \
+        "$(tr -d '\r' < tests/browser/want/ways.txt)" "$(br ways tests/browser/ways.txt tests/browser)"
+    assert_eq "... and so they do three times as large" \
+        "$(tr -d '\r' < tests/browser/want/ways.txt)" "$(br ways tests/browser/ways.txt tests/browser 3)"
+    OMG_FONTS=tools/draw/fonts "$BR_W/browser" tests/browser/pages/ways.html --page-only --size 420x700 \
+        --screenshot "$BR_W/ways.png" >/dev/null 2>&1
+    assert_eq "Hebrew, Arabic and Thai are painted to the same pixels everywhere" \
+        "54580f32e86177b13e6d575593fd9fbba7c3ee88f692d93c58be8be9aba28453" "$(br sum "$BR_W/ways.png")"
+    OMG_FONTS=tools/draw/fonts "$BR_W/browser" tests/browser/pages/scripts.html --page-only --size 480x640 \
+        --screenshot "$BR_W/scripts.png" >/dev/null 2>&1
+    assert_eq "... and so are Hindi, Khmer, Burmese and others" \
+        "c49cb06579a3eec671f7f02eaa3c7fc2832ebf8d778c383081f72a84d8b74a01" "$(br sum "$BR_W/scripts.png")"
 
     "$BR_W/browser" tests/browser/pages/dom.html --screenshot "$BR_W/dom.png" >/dev/null 2>&1
     assert_eq "a page with text is drawn (the window as a PNG file)" "89504e47" \
@@ -346,7 +368,7 @@ assert_eq "the scripts print the same while memory is collected at every chance"
 # without what the browser itself says about a file it could not get.
 br_page() {
     "$BR_W/browser" --console --dump --wait 3000 "$@" 2>&1 | tr -d '\r' |
-        sed '/^<html>/,$d' | grep -v '^Could not \(load the script\|fetch\)'
+        sed '/^<html>/,$d' | grep -v '^Could not \(load the script\|fetch\)\|^The rules of this page do not'
 }
 if [ "$(br fonts)" = "found" ]; then
     assert_eq "scripts read and change the page as in Chromium" \
@@ -355,6 +377,65 @@ if [ "$(br fonts)" = "found" ]; then
         "$(tr -d '\r' < tests/browser/want/js-random.txt)" "$(br_page tests/browser/pages/js/random.html)"
     assert_eq "events, forms, timers, styles and sizes as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-events.txt)" "$(br_page tests/browser/pages/js/events.html)"
+    assert_eq "which scripts run, and when, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-turns.txt)" "$(br_page tests/browser/pages/js/turns.html)"
+    # without a mouse: Tab, Enter, Space and arrows, and :focus in styles
+    br_keys="$(tr '\n\r' '  ' < tests/browser/pages/js/keys.txt)"
+    assert_eq "Tab goes where it goes in Chromium, and keys do the same there" \
+        "$(tr -d '\r' < tests/browser/want/js-keys.txt)" \
+        "$(br_page --page-only --size 1000x600 --keys "$br_keys" tests/browser/pages/js/keys.html)"
+    assert_eq "text that is found: the keyboard goes on from there" "focus a2
+focus a4" "$(br_page --keys "Control+f B O L D Escape" tests/browser/pages/js/keys.html | grep '^focus')
+$(br_page --keys "Control+f m a i n Space p a r t Escape Tab" tests/browser/pages/js/keys.html | grep '^focus')"
+    assert_eq "scripts and autofocus: who gets the keyboard is who gets it in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-focus.txt)" \
+        "$(for br_part in "" "#main" "#plain"; do br_page --page-only --size 1000x600 "$BR_AT/page/focus.html$br_part"; done)"
+    assert_eq "a line is as high as the fonts of all its letters want, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-heights.txt)" \
+        "$(OMG_FONTS=tools/draw/fonts br_page --page-only --size 700x700 tests/browser/pages/js/heights.html)"
+    br_chosen() {
+        OMG_FONTS=tools/draw/fonts br_page --page-only --size "$1" --keys "$(tr '\n\r' '  ' < "tests/browser/pages/js/$2.txt")" "tests/browser/pages/js/$2.html"
+    }
+    assert_eq "what the mouse and the keys select, in a page and in its fields, and what is copied, cut and pasted" \
+        "$(tr -d '\r' < tests/browser/want/js-choose.txt)" "$(br_chosen 1000x600 choose)"
+    assert_eq "the mouse selects as in Chromium in lines that go both ways" \
+        "$(tr -d '\r' < tests/browser/want/js-edges.txt)" "$(br_chosen 1000x600 edges)"
+    # here Chromium has the empty line behind the paragraph too
+    assert_eq "three clicks take a paragraph, four put the caret there again" 'click 3 Select me:0 Select me:58 forward "Select me, please: don'"'"'t stop at 3,141.59 here (or there)."
+click 4 Select me:24 Select me:24 none ""' \
+        "$(OMG_FONTS=tools/draw/fonts br_page --page-only --size 1000x600 --keys "$(for br_part in 1 2 3 4; do echo "down:300,23 up:300,23"; done | tr '\n' ' ')" tests/browser/pages/js/choose.html | tail -n +3)"
+    br_ranges() {
+        for br_part in select ranges; do
+            OMG_FONTS=tools/draw/fonts br_page --page-only --size 600x700 "$@" "tests/browser/pages/js/$br_part.html"
+        done
+    }
+    assert_eq "scripts select, and ranges stay where they were in a document that changes, as in Chromium" \
+        "$(cat tests/browser/want/js-select.txt tests/browser/want/js-ranges.txt | tr -d '\r')" "$(br_ranges)"
+    assert_eq "... and when memory is collected at every chance" \
+        "$(cat tests/browser/want/js-select.txt tests/browser/want/js-ranges.txt | tr -d '\r')" "$(br_ranges --collect-always)"
+    # Chinese, Japanese and Korean (tools/typing): in fields, never in one for
+    # a password, and in the bar that looks for text. The list is open when
+    # the picture is taken.
+    br_writes() {
+        echo "-- $1"
+        XDG_DATA_HOME="$BR_W/${3:-words}" br_page ${4:-} --write-with "$1" --keys "$2" --size 700x500 --screenshot "$BR_W/compose.png" tests/browser/pages/js/compose.html
+    }
+    assert_eq "what a page hears of text from an input method" \
+        "$(tr -d '\r' < tests/browser/want/js-compose.txt)" \
+        "$(br_writes jp-us "Tab Home Right Right n e k o Space Enter , Tab a"
+           br_writes cn "Tab Tab Tab Home n i h a o Space w o Escape x i"
+           br_writes kr "Control+f g k s r n r d j Escape Tab"
+           br_writes de "Tab End Control+. k a t z e Down Enter x")"
+    br_writes de "Tab End Control+. k a t z e Down Enter x" private-words --private >/dev/null
+    assert_eq "... and what is chosen is remembered, but not from a private window" "signs.txt | " \
+        "$(cd "$BR_W/words/omg/typing" && echo *) | $(find "$BR_W/private-words" -type f 2>/dev/null)"
+    # pages twice as large in a window twice as large
+    assert_eq "scripts measure the same on a page that is enlarged" \
+        "$(tr -d '\r' < tests/browser/want/js-dom.txt)
+$(tr -d '\r' < tests/browser/want/js-events.txt)" \
+        "$(br_page --page-only --size 2176x1436 --zoom 2 tests/browser/pages/js/dom.html)
+$(br_page --page-only --size 2176x1436 --zoom 2 tests/browser/pages/js/events.html)"
+
     # the test server hands the page out, so that its scripts may ask
     # the same server for more
     assert_eq "fetch, XMLHttpRequest, cookies and added scripts as in Chromium" \
@@ -366,6 +447,9 @@ if [ "$(br fonts)" = "found" ]; then
     assert_eq "going back and loading again: who asked stays the same" \
         "$(tr -d '\r' < tests/browser/want/js-back.txt)" \
         "$(br_page --proxy 127.0.0.1:$BR_PORT "http://www.example.com/say/1?h=Content-Type:%20text/html&b=%3Cscript%20src%3D%22/page/back.js%22%3E%3C/script%3E")"
+    assert_eq "what a page's own rules (Content-Security-Policy) keep from it, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-csp.txt)" \
+        "$(br_page --proxy 127.0.0.1:$BR_PORT http://www.example.com/page/csp.html)"
     # elements and listeners that scripts hold in every way there is,
     # while timers make and drop thousands of others
     assert_eq "what scripts still hold is there after timers made garbage" \
@@ -382,6 +466,15 @@ $(br_page --collect-always tests/browser/pages/js/events.html)
 $(br_page --collect-always "$BR_AT/page/net.html")"
     assert_eq "with --no-js the scripts of a page do not run" "" \
         "$("$BR_W/browser" --no-js --console --dump tests/browser/pages/js/dom.html 2>&1 | tr -d '\r' | sed '/^<html>/,$d')"
+
+    section "Browser: what it remembers"
+    source tests/browser/memory.sh
+
+    section "Browser: files that it saves, and windows"
+    source tests/browser/saving.sh
+
+    section "Browser: bookmarks"
+    source tests/browser/bookmarks.sh
 else
     echo "  (no TrueType font found on this machine: pages with scripts not tested)"
 fi
@@ -463,6 +556,56 @@ if [ -z "$OMG_WINDOWS" ] && command -v openssl >/dev/null 2>&1; then
     br_tls "a server with only TLS 1.1 is refused" \
         "failed: the secure connection to 127.0.0.1 failed: the server refused: no TLS version in common" rsa \
         -tls1_1 -cipher DEFAULT@SECLEVEL=0
+
+    # A server says that it is only to be asked over HTTPS, also in the next
+    # run. The server of the other tests stands in between, as a proxy: names
+    # on this machine are left out of this.
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+        -keyout "$BR_W/bank.key" -out "$BR_W/bank.pem" -days 2 -subj "/CN=bank.test" \
+        -addext "subjectAltName=DNS:bank.test,DNS:www.bank.test" >/dev/null 2>&1
+    printf 'HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nStrict-Transport-Security: max-age=1000\r\nConnection: close\r\n\r\nsafe' > "$BR_W/account"
+    (cd "$BR_W" && exec openssl s_server -accept $BR_TLS_PORT -cert bank.pem -key bank.key -HTTP -quiet >/dev/null 2>&1) &
+    br_pid=$!
+    "$BR_W/server" $BR_PORT "$BR_W" $BR_TLS_PORT &
+    br_proxy=$!
+    sleep 0.5
+    br_bank() {
+        "$BR_W/browser" --dump --wait 200 --proxy 127.0.0.1:$BR_PORT --ca-file "$BR_W/bank.pem" --profile "$BR_W/bank" "$1/account" 2>&1 |
+            sed -E 's/<[^>]*>//g; s/.*GET.*/in the open/'
+    }
+    assert_eq "a server that wants to be asked over HTTPS only is, in the next run too" "in the open
+safe
+safe
+in the open" "$(br_bank http://bank.test; br_bank https://bank.test; br_bank http://bank.test; br_bank http://www.bank.test)"
+    # a page there leads to files, one of them in the open
+    curl -s --raw -i "http://127.0.0.1:$BR_PORT/gzip?application/gzip" > "$BR_W/packed-there"
+    for br_c in https://bank.test/packed-there "http://other.test/gzip?application/gzip" "http://other.test/say/1?s=302&h=Location:%20https://bank.test/packed-there"; do
+        printf 'HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<script>location.href = "%s"</script>' "$br_c" > "$BR_W/leads"
+        "$BR_W/browser" --dump --wait 200 --proxy 127.0.0.1:$BR_PORT --ca-file "$BR_W/bank.pem" --downloads "$BR_W/safe" https://bank.test/leads 2>&1 |
+            sed -n 's/.*is not saved/not saved/p' >> "$BR_W/leads.txt"
+    done
+    assert_eq "files come over HTTPS, and to a page from there in no other way" "not saved: the page came over HTTPS, and this would not
+not saved: the page came over HTTPS, and this would not
+packed" "$(cat "$BR_W/leads.txt"; ls "$BR_W/safe")"
+    kill $br_pid $br_proxy 2>/dev/null
+    wait $br_pid $br_proxy 2>/dev/null
+    BR_TLS_PORT=$((BR_TLS_PORT + 1))
+
+    # Two files whose length nobody says. One server says goodbye at the end,
+    # the line to the other is cut.
+    for br_c in whole cut; do
+        openssl s_server -accept $BR_TLS_PORT -cert "$BR_W/ec.pem" -key "$BR_W/ec.key" -quiet -naccept 1 >/dev/null 2>&1 \
+            < <(printf 'HTTP/1.1 200 OK\r\nContent-Type: application/x-foo\r\n\r\nall of it'; sleep $([ $br_c = cut ] && echo 3 || echo 1)) &
+        br_pid=$!
+        sleep 0.4
+        "$BR_W/browser" --dump --wait 100 --ca-file "$BR_W/ec.pem" --downloads "$BR_W/ended" "https://127.0.0.1:$BR_TLS_PORT/$br_c" 2>&1 | sed -n 's/^browser: //p' &
+        br_job=$!
+        [ $br_c = cut ] && sleep 0.5 && kill -9 $br_pid && wait $br_pid
+        wait $br_job
+        BR_TLS_PORT=$((BR_TLS_PORT + 1))
+    done > "$BR_W/ended.txt" 2>/dev/null
+    assert_eq "a file over HTTPS is there when its server says that this was all" "cut is not saved: the connection was lost
+whole" "$(cat "$BR_W/ended.txt"; ls "$BR_W/ended")"
 
     # the same server, but its certificate is not on the list
     openssl s_server -accept $BR_TLS_PORT -cert "$BR_W/ec.pem" -key "$BR_W/ec.key" -www -quiet >/dev/null 2>&1 &

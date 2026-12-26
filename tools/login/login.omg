@@ -25,6 +25,7 @@ import "std/str" as str
 import "../desktop/settings.omg" as settings
 import "../desktop/server/keyboard.omg" as keyboard
 import "../init/control.omg" as control
+import "../lang/say.omg" as lang
 import "../lib/users.omg" as users
 import "../os/firmware/menu.omg" as firmware
 import "asroot.omg" as asroot
@@ -42,6 +43,8 @@ alloc REQUEST := 65536
 alloc BEHIND := 262144               # bytes that somebody may not have read yet
 alloc SLOWEST := 30000               # ms after many wrong passwords
 alloc GREETER := "/etc/login"        # the settings of the login screen
+# those without which somebody may not be able to log in at all
+alloc HELP := ["magnifier", "reader", "pace", "pitch", "sticky", "pad", "steady"]
 
 alloc st := {
     root: "", bin: "/bin", same: false, display: 0,
@@ -51,6 +54,7 @@ alloc st := {
     listener: false, path: "", clients: [],
     wrong: 0, until: 0,               # passwords in a row that did not fit, and when the next may come
     chosen: none,                     # who has just logged in
+    was_aloud: false, aloud: none,    # was the login screen read aloud at first, and have they changed that
     seat: {},                         # DISPLAY and XAUTHORITY of the session
     left: []                          # processes that root ran for somebody who has gone
 }
@@ -145,19 +149,19 @@ proc runtime_dir(p) {
     return dir
 }
 
-# The home directory of somebody new, with the keyboard that they have
-# chosen on the login screen. Nobody but root can write in it until it is
-# given to them, at the end.
-proc make_home(p, layout) {
+# The home directory of somebody new, with the keyboard and the language
+# that were chosen on the login screen (`wishes`, "" for none). Nobody but
+# root can write in it until it is given to them, at the end.
+proc make_home(p, wishes) {
     alloc home := st.root + p.home
     if file_exists(home) { return none }
     place(st.root + "/home", 0o755)
     make_dir(home)
     chmod(home, 0o700)
     alloc mine := [home]
-    if layout != "" {
+    if wishes.layout != "" or wishes.language != "" {
         make_dir(home + "/.config/omg")
-        settings.put(home + "/.config/omg/desktop.toml", "layout", layout)
+        for key, v in wishes { if v != "" { settings.put(home + "/.config/omg/desktop.toml", key, v) } }
         mine := [home + "/.config/omg/desktop.toml", home + "/.config/omg", home + "/.config", home]
     }
     return own(p, mine)
@@ -173,7 +177,7 @@ proc remember_look(p) {
         alloc about := file_info(from, false)
         if about.kind != "file" or about.size > 65536 { return none }
         alloc wish := settings.read(from)
-        for key in ["theme", "scale", "clock", "zone", "layout"] { remember(to, key, wish[key]) }
+        for key in ["theme", "contrast", "scale", "clock", "language", "zone", "layout", *HELP] { remember(to, key, wish[key]) }
     } except e { }
     return none
 }
@@ -191,7 +195,13 @@ proc remember(path, key, v) {
 # mouse only through it. Returns what programs need to know, or none.
 proc open_server(p, env) {
     alloc db := users.read(st.root)
-    alloc video := users.group(db, "video")
+    # The server starts what reads the screen, which has to be heard at the login
+    # screen too, and to find a Braille display.
+    alloc more := []
+    for name in ["video", "audio", "plugdev"] {
+        alloc g := users.group(db, name)
+        if g != none and (name == "video" or st.who == none or users.is_in(db, p.name, name)) { append(more, g.gid) }
+    }
     alloc secret := f"{env.XDG_RUNTIME_DIR}/omg-desktop/display-{st.display}"
     try { file_remove(secret) } except e { }
     # The directory of the sockets belongs to root, so that nobody can take
@@ -202,8 +212,12 @@ proc open_server(p, env) {
         # user and root can remove that.
         try { file_remove(f"/tmp/.X11-unix/X{st.display}") } except e { }
     }
+    # The server writes that into the settings, not we: a directory there may
+    # be a link to one of ours.
+    alloc aloud := st.who == none or st.aloud == none ? [] : ["--aloud", st.aloud ? "on" : "off"]
+    st.aloud := none
     try {
-        st.server := start(p, video == none ? [] : [video.gid], [st.bin + "/omg-desktop", "--screen", "--display", f"{st.display}"], "/", env)
+        st.server := start(p, more, [st.bin + "/omg-desktop", "--screen", "--display", f"{st.display}", *aloud], "/", env)
     } except e {
         say(f"the window server cannot be started: {e}")
         return none
@@ -257,6 +271,13 @@ proc environment(p, home, runtime) {
         PATH: f"{env_get("PATH") ?? "/bin"}:/opt/bin:{home}/.local/bin",
         XDG_RUNTIME_DIR: runtime, OMG_LOGIN: st.path
     }
+}
+
+# Where the sound server is. It may come up later than we do.
+proc add_sound(env) {
+    alloc path := st.root + "/run/pulse/native"
+    if not st.same or file_exists(path) { env.PULSE_SERVER := "unix:" + path }
+    return none
 }
 
 # Run `command` on a window server of its own, both as `p`, until it ends
@@ -326,6 +347,8 @@ proc greet() {
     listen(p)
     alloc env := environment(p, "/", runtime_dir(p))
     env.XDG_CONFIG_HOME := st.root + GREETER
+    add_sound(env)
+    st.was_aloud := settings.read(f"{st.root}{GREETER}/omg/desktop.toml").reader
     alloc well := seat(p, [], [st.bin + "/omg-greeter"], "/", env)
     hang_up()
     return well
@@ -341,11 +364,11 @@ proc session(p) {
     sticks.begin()
     alloc db := users.read(st.root)
     alloc groups := [g for g in users.groups_of(db, p) if g != p.gid]
-    make_home(p, "")
+    make_home(p, {layout: "", language: ""})
     remember_look(p)
     listen(p)
     alloc env := environment(p, st.root + p.home, runtime_dir(p))
-    if file_exists(st.root + "/run/pulse/native") { env.PULSE_SERVER := f"unix:{st.root}/run/pulse/native" }
+    add_sound(env)
     say(f"{p.name} has logged in")
     alloc well := seat(p, groups, [st.bin + "/omg-shell"], st.root + p.home, env)
     hang_up()
@@ -469,6 +492,15 @@ proc hang_up() {
     return none
 }
 
+# Why not. The service speaks English: it is a program of its own, and who
+# asks shows the answer in the language of whoever reads it. For that they
+# are written down here, for tools/lang/collect.omg:
+#
+# say: "Please wait a moment", "That is not the password", "Nobody can switch this off"
+# say: "There is somebody already, who can add others in the settings", "You have been removed"
+# say: "You may not change the system", "Your password is needed for that", "There is nobody with that name"
+# say: "Somebody has to be able to change the system", "You are logged in", "Which program?"
+# say: "The login service does not answer"
 proc no(why) { return {ok: false, why: why} }
 
 # Is it the password of `name`? After a wrong one the next has to wait, and
@@ -527,12 +559,25 @@ proc set_layout(name) {
     return {ok: true}
 }
 
+proc set_language(code) {
+    if code != "" and not has_key(lang.LANGUAGES, code) { return no(f"There is no language {code}") }
+    remember(f"{st.root}{GREETER}/omg/desktop.toml", "language", code)
+    return {ok: true}
+}
+
 # Somebody new, with everything that belongs to them.
-proc create(name, real, password, layout, groups) {
+proc create(name, real, password, wishes, groups) {
     alloc p := users.add(st.root, name, real, password, groups)
-    make_home(p, layout)
+    make_home(p, wishes)
     say(f"{name} is new")
     return p
+}
+
+# The session is theirs, as soon as the login screen has ended.
+proc choose(p, r) {
+    st.chosen := p
+    st.aloud := has_key(r, "reader") and yes_in(r, "reader") != st.was_aloud ? yes_in(r, "reader") : none
+    return none
 }
 
 # From the login screen.
@@ -543,19 +588,21 @@ proc greeter_wants(r, what) {
         return {ok: true, first: length(all) == 0, people: all}
     }
     if what == "layout" { return set_layout(text_in(r, "layout")) }
+    if what == "language" { return set_language(text_in(r, "language")) }
     if what == "login" {
         alloc p := users.person(db, text_in(r, "name"))
         if p != none and p.uid < users.FIRST { p := none }
         alloc a := allowed(p == none ? "" : p.name, text_in(r, "password"))
-        if a.ok { st.chosen := p }
+        if a.ok { choose(p, r) }
         return a
     }
     if what == "create" {
         if length(users.somebody(db)) > 0 { return no("There is somebody already, who can add others in the settings") }
-        alloc layout := text_in(r, "layout")
-        alloc fault := layout == "" ? {ok: true} : set_layout(layout)
-        if not fault.ok { return fault }
-        st.chosen := create(text_in(r, "name"), text_in(r, "real"), text_in(r, "password"), layout, users.MAY_ALL)
+        alloc wishes := {layout: text_in(r, "layout"), language: text_in(r, "language")}
+        for fault in [wishes.layout == "" ? {ok: true} : set_layout(wishes.layout), wishes.language == "" ? {ok: true} : set_language(wishes.language)] {
+            if not fault.ok { return fault }
+        }
+        choose(create(text_in(r, "name"), text_in(r, "real"), text_in(r, "password"), wishes, users.MAY_ALL), r)
         return {ok: true}
     }
     return none
@@ -592,7 +639,7 @@ proc person_wants(c, r, what) {
         return a2
     }
     # Sticks are for whoever sits at the computer, and that program touches nothing else.
-    if what == "sticks" { return run(c, [st.bin + "/omg-sticks", "--talk", "--for", f"{st.who.uid}:{st.who.gid}"], proc(argv, how) { return asroot.Piped(argv, how) }, "/", {}) }
+    if what == "sticks" { return run(c, [st.bin + "/omg-sticks", "--talk", "--for", f"{st.who.uid}:{st.who.gid}"], proc(argv, how) { return asroot.Piped(argv, how) }, "/", language_of(r)) }
     for known in ["add", "remove", "reset", "admin", "rename", "network", "run"] {
         if what == known {
             if not c.unlocked { return {ok: false, why: "Your password is needed for that", locked: true} }
@@ -618,7 +665,13 @@ proc run_as_root(c, r) {
     say(f"{st.who.name} runs as root: {json.stringify(argv)}")
     return run(c, argv, proc(argv, how) {
         return yes_in(r, "pipes") ? asroot.Piped(argv, how) : asroot.Work(argv, how, rows, columns)
-    }, is_dir(dir) ? dir : "/", {TERM: text_in(r, "term"), **st.seat})
+    }, is_dir(dir) ? dir : "/", {TERM: text_in(r, "term"), **st.seat, **language_of(r)})
+}
+
+# What a program that runs for a window says things in: one of our languages, as the window has asked.
+proc language_of(r) {
+    alloc code := text_in(r, "language")
+    return {OMG_LANGUAGE: has_key(lang.LANGUAGES, code) ? code : none}
 }
 
 # start(argv, how) starts it, and gives what asroot.omg has.
@@ -697,7 +750,7 @@ proc admin_wants(db, r, what) {
         return {ok: true}
     }
     if what == "add" {
-        create(text_in(r, "name"), text_in(r, "real"), text_in(r, "password"), "", yes_in(r, "admin") ? users.MAY_ALL : users.MAY_USE)
+        create(text_in(r, "name"), text_in(r, "real"), text_in(r, "password"), {layout: "", language: ""}, yes_in(r, "admin") ? users.MAY_ALL : users.MAY_USE)
         return {ok: true}
     }
     alloc p := users.person(db, text_in(r, "name"))

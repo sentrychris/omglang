@@ -26,3 +26,13 @@ printf '# A\n\n[here](#a) [gone](nowhere.md) [no](#b)\n\n{%% extends %%}\n' > "$
 docs_bad=$(cd "$REPO_ROOT" && "$OMG_NATIVE" tests/docs/check.omg "$TMPDIR_TEST/docs/bad.md" 2>&1 | tr -d '\r' | tail -n 1)
 assert_eq "a page with a dead link, a dead heading and a tag is reported" \
     "1 files, 3 links, 3 problems" "$docs_bad"
+
+# A translated page of the help may lead to a page that is only there in
+# English, and to nothing else that is not there.
+mkdir -p "$TMPDIR_TEST/docs/tools/help/pages/en" "$TMPDIR_TEST/docs/tools/help/pages/xx"
+printf '# A\n' > "$TMPDIR_TEST/docs/tools/help/pages/en/a.md"
+printf '# B\n\n[English](a.md) [gone](b.md)\n' > "$TMPDIR_TEST/docs/tools/help/pages/xx/c.md"
+docs_help=$(cd "$TMPDIR_TEST/docs" && "$OMG_NATIVE" "$REPO_ROOT/tests/docs/check.omg" tools/help/pages/xx/c.md 2>&1 | tr -d '\r')
+assert_eq "a translated help page may lead to an English one" \
+    "tools/help/pages/xx/c.md:3: link to b.md, which is not there
+1 files, 2 links, 1 problems" "$docs_help"

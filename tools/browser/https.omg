@@ -1,0 +1,183 @@
+;;;omg
+
+# tools/browser/https.omg
+#
+# Servers that are only ever asked over HTTPS, because they said so
+# ("Strict-Transport-Security", RFC 6797). Somebody on the way, in a café
+# for example, could otherwise wait for the first request without it, answer
+# in the place of the server, and read the password.
+#
+#   https.hear(p, line)       # what the server of the address `p` said
+#   https.must("example.com") # has it, or a name above it, said so?
+#
+# What a server said is remembered as long as it asks for, a year at most.
+# With keep_in(store) it outlives the browser, see profile.omg.
+
+import "util.omg" as u
+import "url.omg" as url
+import "names.omg" as names
+
+alloc YEAR := 365 * 86400
+alloc LITTLE := 3600000              # ms by which the store may be behind
+alloc PER_OWNER := 100               # names; with "*.example.com" one can have any number
+
+# Names whose owners promise it for all that is below them. From the list
+# that Chromium comes with, as of January 2025; that has a hundred thousand
+# names of single sites as well, which are not here.
+alloc PROMISED := ["amazon", "android", "app", "audible", "azure", "bank", "bing", "boo", "channel", "chrome", "dad", "day",
+    "dev", "eat", "esq", "fire", "fly", "foo", "fujitsu", "gle", "gmail", "google", "hangout", "hotmail", "imdb", "ing",
+    "insurance", "kindle", "meet", "meme", "microsoft", "mov", "new", "nexus", "office", "page", "phd", "play", "prime", "prof",
+    "rsvp", "search", "silk", "skype", "windows", "xbox", "xn--cckwcxetd", "xn--jlq480n2rg", "youtube", "zappos", "zip"]
+
+alloc said := {}                     # host -> [until, also for the names below it]
+alloc store := none                  # where it is kept, see keep_in()
+
+# The time now, in ms; a test has one of its own.
+alloc clock := proc() { return time_ms() }
+proc set_clock(now) { clock := now }
+
+# The parts of the header: {name: value}, or false when it is not one. A
+# part that is there twice makes it none.
+proc read(line) {
+    alloc out := {}
+    for part in u.split(line, ";") {
+        alloc text := u.trim(part)
+        if text == "" {
+            continue
+        }
+        alloc at := u.find(text, "=")
+        alloc name := u.lower(u.trim(at < 0 ? text : text[:at]))
+        alloc value := at < 0 ? "" : u.trim(text[at + 1:])
+        if length(value) > 1 and value[:1] == "\"" and u.ends_with(value, "\"") {
+            value := value[1:length(value) - 1]
+        }
+        if name == "" or has_key(out, name) {
+            return false
+        }
+        out[name] := value
+    }
+    return out
+}
+
+# Programs on this machine have a port each, and what one of them wants does
+# not hold for the others. Chromium and Firefox leave them out as well.
+proc is_here(host) { return host == "localhost" or u.ends_with(host, ".localhost") }
+
+# "example.org." is the same server.
+proc plain(host) { return u.ends_with(host, ".") ? host[:length(host) - 1] : host }
+
+# A server that was asked over HTTPS said this. Of several such headers only
+# the first counts.
+proc hear(p, line) {
+    alloc host := plain(p.host)
+    if p.scheme != "https" or url.is_address(host) or is_here(host) {
+        return false
+    }
+    alloc parts := read(u.split(line, ",")[0])
+    if parts == false or not has_key(parts, "max-age") {
+        return false
+    }
+    alloc age := 0
+    for c in string_bytes(parts["max-age"]) {
+        if c < 48 or c > 57 {
+            return false
+        }
+        age := u.min(age * 10 + c - 48, YEAR)
+    }
+    if parts["max-age"] == "" or (has_key(parts, "includesubdomains") and parts["includesubdomains"] != "") {
+        return false
+    }
+    if age == 0 {
+        forget(host)
+        return true
+    }
+    if not has_key(said, host) {
+        clean()
+        if length([name for name, what in said if names.same_owner(name, host)]) >= PER_OWNER {
+            return false
+        }
+    }
+    alloc until := clock() + age * 1000
+    alloc below := has_key(parts, "includesubdomains")
+    said[host] := [until, below]
+    if store != none {
+        # each answer says it again: a little more is not worth writing
+        alloc old := store.get(host) ?? [0, false]
+        if old[1] != below or until - old[0] > u.min(LITTLE, age * 100) or until < old[0] {
+            store.put(host, said[host])
+        }
+    }
+    return true
+}
+
+proc forget(host) {
+    if has_key(said, host) {
+        dict_delete(said, host)
+    }
+    if store != none {
+        store.drop(host)
+    }
+}
+
+# Forget what has run out.
+proc clean() {
+    alloc now := clock()
+    for host in dict_keys(said) {
+        if said[host][0] <= now {
+            dict_delete(said, host)
+            # another browser may know better, and not have written it yet
+            if store != none and store.has(host) and store.get(host)[0] + LITTLE <= now {
+                store.retire(host)
+            }
+        }
+    }
+}
+
+# May this server only be asked over HTTPS?
+proc must(host) {
+    host := plain(host)
+    if url.is_address(host) or is_here(host) {
+        return false
+    }
+    alloc labels := u.split(host, ".")
+    alloc from := 0
+    loop from < length(labels) {
+        alloc name := list_join(labels[from:], ".")
+        if has_key(said, name) {
+            alloc [until, below] := said[name]
+            if until <= clock() {
+                clean()
+            } elif from == 0 or below {
+                return true
+            }
+        }
+        from += 1
+    }
+    return length(labels) > 1 and labels[length(labels) - 1] in PROMISED
+}
+
+# Keep it in a store, and take what is there.
+proc keep_in(kept) {
+    store := kept
+    for name in kept.names() {
+        said[name] := kept.get(name)
+    }
+    clean()
+}
+
+# Other running browsers have changed these.
+proc changed(names) {
+    for name in names {
+        if store.has(name) {
+            said[name] := store.get(name)
+        } elif has_key(said, name) {
+            dict_delete(said, name)
+        }
+    }
+}
+
+proc clear() { said := {} }
+
+# For another window, which cannot find them on the disk.
+proc all() { return said }
+proc take(list) { said := list }

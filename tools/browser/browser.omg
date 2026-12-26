@@ -9,9 +9,10 @@
 #
 # It fetches pages over HTTP and HTTPS, reads HTML and CSS, lays the
 # page out, draws it with the system's fonts, shows pictures (PNG,
-# JPEG, GIF, WebP), follows links, goes back and forward, scrolls, and fills
-# in and sends forms. It runs the scripts of pages, in a JavaScript
-# engine of its own (js/), with the page as scripts know it (dom.omg).
+# JPEG, GIF, WebP), follows links, goes back and forward, scrolls, fills in
+# and sends forms, saves files, and keeps bookmarks. It runs the scripts
+# of pages, in a JavaScript engine of its own (js/), with the page as
+# scripts know it (dom.omg). Each window is a browser of its own.
 #
 # Options:
 #
@@ -28,40 +29,78 @@
 #                         may go on at most, in ms (3000)
 #     --dump              load the page, print it as HTML as its scripts
 #                         left it, and leave (alone, or with --screenshot)
+#     --private           remember nothing, and use nothing of earlier runs
+#     --profile DIR       remember things in this folder (profile.omg)
+#     --downloads DIR     save files in this folder (saving.omg)
 #     --verbose           say how long each step took
 #     --collect-always    for testing: free the objects scripts no longer
 #                         reach at every chance, not when enough gathered
+#     --zoom N            pages N times as large
+#     --keys "Tab x"      for testing: press these keys before the picture
+#     --write-with cn     for testing: they go to this input method
 #
 # Keys: Ctrl+L address, Enter go, Alt+Left / Backspace back, Alt+Right
-# forward, F5 / Ctrl+R reload, Escape stop, arrows, Space, PageUp,
-# PageDown, Home and End scroll, Ctrl+Q quit.
+# forward, F5 / Ctrl+R reload, Escape stop, Tab from link to link, Ctrl+F
+# find, Ctrl++ and Ctrl+- larger and smaller, arrows, Space, PageUp,
+# PageDown, Home and End scroll, Ctrl+N a window, Ctrl+Shift+N a private
+# one, Ctrl+D a bookmark, Ctrl+B all of them, Ctrl+H the history, Ctrl+J
+# saved files, Ctrl+S save the page, Ctrl+Q quit. Ctrl+A, Ctrl+C select and
+# copy, Ctrl+Shift+H lists the headings; F7 puts a caret into the page, which
+# the arrows move, and H and 1 to 6 to the next heading.
 #
 # The parts, each a file next to this one: url (addresses), net and
 # io (fetching), tls with its helpers (HTTPS), inflate (unpacking),
+# site, csp, cookies and https (what pages may do), profile (what is kept
+# on the disk), windows (other windows), saving (files from the web),
 # html and entities (parsing), css (styles), layout (where things
-# go), paint and gfx (drawing), font (letters), image (pictures),
-# dom (the page for scripts: nodes, events, timers, requests) and the
-# folder js (the JavaScript engine: parse, compile, core, lib_*).
+# go), paint and gfx (drawing), reach (without a mouse), chosen (selecting
+# text), typed (keys in fields), compose (input methods), aloud (for the
+# screen reader), font (letters), image (pictures), dom (the page for
+# scripts: nodes, events, timers, requests), ranges (what is selected, for
+# them) and the folder js (the JavaScript engine: parse, compile, core, lib_*).
 
+import "std/path" as path
 import "util.omg" as u
 import "../lib/utf8.omg" as utf8
+import "../lib/clock.omg" as local
 import "../draw/font.omg" as font
+import "../draw/unicode.omg" as unicode
 import "../draw/canvas.omg" as gfx
 import "html.omg" as html
 import "css.omg" as css
 import "layout.omg" as lay
 import "paint.omg" as paint
+import "reach.omg" as reach
 import "url.omg" as url
 import "io.omg" as io
 import "net.omg" as net
 import "site.omg" as site
+import "csp.omg" as csp
 import "cookies.omg" as cookies
+import "profile.omg" as profile
+import "windows.omg" as windows
+import "saving.omg" as saving
 import "tls.omg" as tls
 import "../draw/image.omg" as image
+import "../apps/files/kinds.omg" as kinds
+import "../apps/files/sys.omg" as sys
+import "../ui/theme.omg" as theme
+import "../ui/xwindow.omg" as xwindow
+import "../ui/access.omg" as access
+import "compose.omg" as compose
+import "aloud.omg" as aloud
+import "typed.omg" as typed
+import "chosen.omg" as chosen
 import "dom.omg" as dom
+import "../lang/say.omg" as say
+import "../lang/keys.omg" as keys
 
+alloc ADDRESS := 108           # where the field for the address begins
 alloc BAR := 42                # the height of the bar at the top
 alloc SB := 12                 # the width of the scroll bar
+alloc bare := false            # --page-only: neither of the two
+alloc zoom := 1.0              # what the user made of the size of pages
+alloc ZOOMS := [0.5, 0.67, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0]
 alloc W := 1100
 alloc H := 760
 alloc win := false
@@ -76,6 +115,7 @@ alloc doc := false
 alloc root := false
 alloc page_url := "about:blank"
 alloc page_policy := site.USUAL   # what it lets others know about its address, see site.referrer
+alloc whole := false          # everything that belongs to it was there, or was given up
 alloc page_from := ""         # what the server heard about where we came from
 alloc base_url := "about:blank"
 alloc title := ""
@@ -97,6 +137,7 @@ alloc stale_styles := false    # for the next reflow: the subtrees to do again, 
 alloc layout_stale := false    # styles are up to date (a script asked for one) but the layout is not
 alloc style_fresh := false     # for the next reflow: leave the styles alone
 alloc js_stale := false        # scripts changed the page since it was last laid out
+alloc pictures_due := false    # and since its pictures were last looked for
 alloc console_out := false     # --console: what scripts log goes to the terminal
 alloc sheet_cache := {}        # see sheet_key: -> [bytes, where they came from, referrer policy], for this page
 alloc js_down := false         # the element the mouse went down on
@@ -109,6 +150,8 @@ alloc focus_value := ""        # what was in the field when it got the keyboard
 alloc JS_HOST := {}
 
 # where the user has been
+alloc shown_at := -1           # the entry of the page on show; `at` is ahead when going back takes a while
+alloc sent_back := none        # what the server gave for a form that was sent with POST: {bytes, type}
 alloc past := []               # each [address, scroll, how to ask for it again (see once_more)]
 alloc at := -1
 
@@ -116,6 +159,8 @@ alloc at := -1
 alloc busy := false
 alloc pending := false         # a page asked for while another was loading
 alloc halt := false
+alloc unstyled := false        # some style sheets were not fetched because of that
+alloc news := ""               # what to say when the next page is here
 alloc status := ""
 alloc hover := false
 alloc cursor := "arrow"
@@ -123,18 +168,48 @@ alloc last_draw := 0
 alloc blink_at := 0
 
 # the address field
-alloc addr := []
-alloc addr_caret := 0
+alloc addr := typed.field("")
 alloc addr_focus := false
-alloc addr_all := false
+alloc found := []              # pages the user has been to that fit: [address, title]
+alloc found_at := -1           # the one that was chosen with the arrow keys
+
+alloc private := false         # nothing is remembered, see profile.omg
+alloc touched := false         # has the user done something since note_visit() wrote one down?
+alloc noted := none            # what that was, see there
 
 # the form control being typed in, and an open drop-down list
+# the element of the page that the keyboard belongs to; by_key: the user
+# got there with the keyboard, and has to be shown where that is
 alloc focus := false
-alloc popup := false           # [select node, x, y, w, option nodes, first shown]
+alloc by_key := false
+alloc keys_last := false       # what the user did last was to press a key
+alloc reach_from := false      # with no focus: where Tab goes on from
+alloc finding := false         # {text, caret, hits, at} while something is looked for
+alloc popup := false           # [select node or none, x, y, w, option nodes, first shown, the one under the pointer]
 alloc press := false           # what the mouse went down on
+alloc star := none             # is there a bookmark for the page on show? none when there can be none
+alloc star_for := ""           # the page that this is about
+alloc star_seen := 0
 alloc drag := -1               # dragging the scroll bar: where in the thumb it was caught
 alloc mx := 0
 alloc my := 0
+alloc mods := 0                # Shift 1, Ctrl 2, Alt 4: what was held with the last event
+alloc acted := 0               # when the user last did something for which a page may open a window
+alloc told := false            # another window has said what this one is to show
+
+# files that are saved
+alloc to_save := []            # what the page or the user wants to have: see save_link()
+alloc on_page := false         # the mouse button went down there, and not on what is around it
+alloc saving_now := false      # save_link() waits for a server
+alloc old_list := false        # the page with the files is out of date
+alloc strip_was := 0
+alloc had_window := false      # one was opened for what the user did then,
+alloc had_file := false        # and one saved
+alloc was_file := false        # what was loaded last went to the disk, or was refused
+alloc uninvited := 0           # how many the page began to save since the user did something
+alloc flowing := false         # some come in right now
+alloc drawn := 0               # when the window last showed how far they are
+alloc leaving := false         # the window is closed when they are here
 
 proc view_w() {
     return W - SB
@@ -159,8 +234,29 @@ proc ui_text(s, x, y, color) {
     return gfx.text(ui, cps, 0, length(cps), x, y, color)
 }
 
+# The address as a line, which runs from the left whatever is in it.
+proc addr_line() {
+    alloc cps := utf8.cps(addr.value)
+    if addr_focus {
+        cps := paint.with_held(cps, addr.caret)
+    }
+    return font.line(ui, cps, 0, length(cps), font.FROM_LEFT)
+}
+
+# How far that is moved to the left so that the caret shows. The field is as
+# wide as it was drawn last: a star or the word "Private" can be behind it.
+alloc addr_wide := 0
+
+proc addr_off(l) {
+    if addr_focus == false {
+        return 0
+    }
+    addr.slide := paint.slid(has_key(addr, "slide") ? addr.slide : 0, l.width, addr_wide - px(20), font.caret(l, addr.caret + paint.held.caret))
+    return 0 - addr.slide
+}
+
 proc clamp_scroll() {
-    alloc most := doc_h - view_h()
+    alloc most := doc_h - view_h() + H - strip_top()   # what the strip hides can be reached
     if sy > most {
         sy := most
     }
@@ -185,77 +281,144 @@ proc thumb() {
         return false
     }
     alloc th := vh * vh // doc_h
-    if th < 30 {
-        th := 30
+    if th < px(30) {
+        th := px(30)
     }
     alloc ty := BAR + (vh - th) * sy // (doc_h - vh)
     return [ty, th]
 }
 
+# Pixels for a measure at a scale of 1; p() without rounding.
+proc px(v) {
+    return floor(v * theme.now.scale + 0.5)
+}
+proc p(v) {
+    return v * theme.now.scale
+}
+
+# The bar is in the mirror for those who read from right to left, but an
+# address runs from the left for everybody. How far from its beginning a
+# place in the bar is, and where the field for the address is on the screen.
+proc in_bar(x) {
+    return say.from_right() ? W - 1 - x : x
+}
+proc address_x() {
+    return say.from_right() ? W - px(ADDRESS) - addr_wide : px(ADDRESS)
+}
+
+proc arrow(way, tip, mid, color) {
+    alloc x := p(way)
+    gfx.polygon([tip - x * 9, mid - p(7), tip - x * 11, mid - p(5), tip - x * 4, mid, tip - x * 11, mid + p(5), tip - x * 9, mid + p(7), tip, mid], color)
+    return true
+}
+
 proc draw_bar() {
     gfx.unclip()
-    gfx.fill(0, 0, W, BAR - 1, 0xFFF0F1F4)
-    gfx.fill(0, BAR - 1, W, 1, 0xFFCCCCCC)
-    alloc dim := 0xFFB4B4B4
-    alloc ink := 0xFF50525E
+    alloc c0 := theme.color
+    gfx.mirror(say.from_right())
+    gfx.fill(0, 0, W, BAR - 1, c0.head)
+    gfx.fill(0, BAR - 1, W, 1, c0.line)
+    alloc dim := c0.off
+    alloc ink := c0.muted
     alloc mid := (BAR - 1) // 2
     # back
     alloc c := dim
     if at > 0 {
         c := ink
     }
-    gfx.polygon([24, mid - 7, 26, mid - 5, 19, mid, 26, mid + 5, 24, mid + 7, 15, mid], c)
+    arrow(-1, px(15), mid, c)
     # forward
     c := dim
     if at < length(past) - 1 {
         c := ink
     }
-    gfx.polygon([50, mid - 7, 48, mid - 5, 55, mid, 48, mid + 5, 50, mid + 7, 59, mid], c)
+    arrow(1, px(59), mid, c)
     # reload, or stop while a page is coming
     if busy {
-        gfx.polygon([78, mid - 6, 80, mid - 8, 86, mid - 2, 92, mid - 8, 94, mid - 6, 88, mid, 94, mid + 6, 92, mid + 8, 86, mid + 2, 80, mid + 8, 78, mid + 6, 84, mid], ink)
+        gfx.polygon([p(78), mid - p(6), p(80), mid - p(8), p(86), mid - p(2), p(92), mid - p(8), p(94), mid - p(6), p(88), mid,
+                     p(94), mid + p(6), p(92), mid + p(8), p(86), mid + p(2), p(80), mid + p(8), p(78), mid + p(6), p(84), mid], ink)
     } else {
-        gfx.round_rect(79, mid - 7, 15, 15, 7, 2, ink)
-        gfx.fill(88, mid - 8, 7, 7, 0xFFF0F1F4)
-        gfx.polygon([87, mid - 9, 94, mid - 5, 87, mid - 1], ink)
+        gfx.round_rect(px(79), mid - px(7), px(15), px(15), px(7), px(2), ink)
+        gfx.fill(px(88), mid - px(8), px(7), px(7), c0.head)
+        gfx.polygon([p(87), mid - p(9), p(94), mid - p(5), p(87), mid - p(1)], ink)
     }
     # the address
-    alloc fx := 108
-    alloc fw := W - fx - 10
-    alloc fy := 7
-    alloc fh := BAR - 15
-    gfx.round_rect(fx, fy, fw, fh, 6, 0, 0xFFFFFFFF)
-    if addr_focus {
-        gfx.round_rect(fx, fy, fw, fh, 6, 2, 0xFF1976D2)
-    } else {
-        gfx.round_rect(fx, fy, fw, fh, 6, 1, 0xFFCCCCCC)
+    alloc fx := px(ADDRESS)
+    alloc fw := W - fx - px(10)
+    alloc fy := px(7)
+    alloc fh := BAR - px(15)
+    if private {
+        alloc word := say.meant("a window", "Private")
+        alloc room := ceil(font.measure(ui, utf8.cps(word), 0, length(word))) + px(20)
+        gfx.round_rect(W - px(10) - room, fy, room, fh, px(6), 0, c0.tip)
+        ui_text(word, W - room, fy + (fh - ui.asc - ui.desc) // 2 + ui.asc, c0.on_tip)
+        fw -= room + px(8)
     }
-    alloc tx := fx + 10
+    if star_for != page_url {
+        look_at_star()
+    }
+    gfx.round_rect(fx, fy, fw, fh, px(6), 0, c0.surface)
+    if addr_focus {
+        gfx.round_rect(fx, fy, fw, fh, px(6), px(2), c0.focus)
+    } else {
+        gfx.round_rect(fx, fy, fw, fh, px(6), px(1), c0.edge)
+    }
+    if star != none {
+        draw_star(fx + fw - px(16), fy + fh // 2)
+        fw -= px(STAR)
+    }
+    gfx.mirror(false)
+    addr_wide := fw
+    fx := address_x()
+    alloc tx := fx + px(10)
     alloc base := fy + (fh - ui.asc - ui.desc) // 2 + ui.asc
     gfx.clip(tx - 2, fy + 1, fx + fw - 8, fy + fh - 1)
-    alloc n := length(addr)
-    alloc off := 0
-    if addr_focus {
-        alloc cxp := font.measure(ui, addr, 0, addr_caret)
-        if cxp > fw - 24 {
-            off := floor(cxp - fw + 24)
-        }
-        if addr_all and n > 0 {
-            gfx.fill(tx - off, base - ui.asc - 1, ceil(font.measure(ui, addr, 0, n)), ui.asc + ui.desc + 2, 0xFFB7DEFF)
-        }
+    alloc l := addr_line()
+    alloc off := addr_off(l)
+    if addr_focus and paint.held.cps == [] {
+        draw_picked(addr, l, tx - off, base)
     }
-    gfx.text(ui, addr, 0, n, tx - off, base, 0xFF202020)
-    if addr_focus and paint_caret() and not addr_all {
-        gfx.fill(tx - off + floor(font.measure(ui, addr, 0, addr_caret)), base - ui.asc, 1, ui.asc + ui.desc, 0xFF000000)
+    gfx.line(l, tx - off, base, c0.text)
+    if addr_focus and paint.held.cps != [] {
+        paint.underline(l, 0, l.to, addr.caret, tx - off, base + px(2), c0.text)
+    }
+    if addr_focus and paint_caret() and not typed.has_selection(addr) {
+        gfx.fill(tx - off + floor(font.caret(l, addr.caret + paint.held.caret)), base - ui.asc, 1, ui.asc + ui.desc, c0.text)
     }
     gfx.unclip()
     if busy {
         # a thin line that says "working"
         alloc span := W // 4
         alloc lead := (time_ms() // 4) % (W + span) - span
-        gfx.fill(lead, BAR - 3, span, 2, 0xFF1976D2)
+        gfx.fill(lead, BAR - px(3), span, px(2), c0.accent)
     }
     return true
+}
+
+# What is selected in a field of the browser, behind its text.
+proc draw_picked(field, l, x, base) {
+    alloc [a, b] := typed.span(field)
+    for s in font.spans(l, a, b) {
+        gfx.fill(x + floor(s[0]), base - ui.asc - 1, ceil(s[1] - s[0]), ui.asc + ui.desc + 2, theme.color.pick)
+    }
+    return true
+}
+
+# The star in the address field: a click makes a bookmark, or removes it.
+alloc STAR := 28
+
+proc look_at_star() {
+    star_for := page_url
+    star := profile.may_mark(page_url) ? profile.is_marked(page_url) : none
+}
+
+proc draw_star(x, y) {
+    alloc points := [0, -8, 2, -3, 8, -2, 4, 2, 5, 7, 0, 5, -5, 7, -4, 2, -8, -2, -2, -3]
+    alloc s := theme.now.scale * 1.0
+    gfx.polygon([(i % 2 == 0 ? x : y) + points[i] * s for i in 0..length(points)], star ? 0xFFF2A900 : theme.color.muted)
+    if not star {
+        gfx.polygon([(i % 2 == 0 ? x : y) + points[i] * 0.72 * s for i in 0..length(points)], theme.color.surface)
+    }
 }
 
 proc paint_caret() {
@@ -264,14 +427,14 @@ proc paint_caret() {
 
 proc draw_scrollbar() {
     alloc x := W - SB
-    gfx.fill(x, BAR, SB, H - BAR, 0xFFF1F1F1)
+    gfx.fill(x, BAR, SB, H - BAR, theme.color.window)
     alloc t := thumb()
     if t != false {
-        alloc c := 0xFFC0C0C0
+        alloc c := theme.color.bar
         if drag >= 0 {
-            c := 0xFF888888
+            c := theme.color.bar_hover
         }
-        gfx.round_rect(x + 2, t[0] + 2, SB - 4, t[1] - 4, 4, 0, c)
+        gfx.round_rect(x + px(2), t[0] + px(2), SB - px(4), t[1] - px(4), px(4), 0, c)
     }
     return true
 }
@@ -285,12 +448,13 @@ proc draw_status() {
     if n > 110 {
         n := 110
     }
-    alloc w := ceil(font.measure(ui, cps, 0, n)) + 16
-    alloc h := ui.asc + ui.desc + 8
-    gfx.fill(0, H - h, w, h, 0xFFF0F1F4)
-    gfx.fill(0, H - h, w, 1, 0xFFCCCCCC)
-    gfx.fill(w - 1, H - h, 1, h, 0xFFCCCCCC)
-    gfx.text(ui, cps, 0, n, 8, H - h + 4 + ui.asc, 0xFF50525E)
+    alloc w := ceil(font.measure(ui, cps, 0, n)) + px(16)
+    alloc h := ui.asc + ui.desc + px(8)
+    alloc y := strip_top() - h
+    gfx.fill(0, y, w, h, theme.color.head)
+    gfx.fill(0, y, w, 1, theme.color.edge)
+    gfx.fill(w - 1, y, 1, h, theme.color.edge)
+    gfx.text(ui, cps, 0, n, px(8), y + px(4) + ui.asc, theme.color.text)
     return true
 }
 
@@ -308,43 +472,232 @@ proc draw_popup() {
     if shown > most {
         shown := most
     }
-    gfx.fill(x, y, w, shown * row + 2, 0xFFFFFFFF)
-    gfx.frame(x, y, w, shown * row + 2, 1, 0xFF888888)
+    gfx.fill(x, y, w, shown * row + 2, theme.color.surface)
+    gfx.frame(x, y, w, shown * row + 2, 1, theme.color.edge)
     alloc i := 0
     loop i < shown {
         alloc o := opts[popup[5] + i]
         alloc ry := y + 1 + i * row
-        alloc ink := 0xFF202020
-        if mx >= x and mx < x + w and my >= ry and my < ry + row {
-            gfx.fill(x + 1, ry, w - 2, row, 0xFF1976D2)
-            ink := 0xFFFFFFFF
+        alloc ink := can_pick(o) ? theme.color.text : theme.color.off
+        if popup[5] + i == popup[6] {
+            gfx.fill(x + 1, ry, w - 2, row, theme.color.accent)
+            ink := theme.color.on_accent
         }
         gfx.clip(x + 1, ry, x + w - 1, ry + row)
-        ui_text(lay.option_label(o), x + 6, ry + 3 + ui.asc, ink)
+        alloc label := lay.option_label(o)
+        if has_key(o, "deep") == false {
+            ui_text(label, x + 6, ry + 3 + ui.asc, ink)
+        } elif say.from_right() {
+            alloc cps := utf8.cps(label)
+            ui_text(label, x + w - 8 - o.deep * px(16) - ceil(font.measure(ui, cps, 0, length(cps))), ry + 3 + ui.asc, ink)
+        } else {
+            ui_text(label, x + 8 + o.deep * px(16), ry + 3 + ui.asc, ink)
+        }
         gfx.unclip()
         i += 1
     }
     return true
 }
 
+# Below the address field: where the user has been before.
+proc found_row() { return ui.asc + ui.desc + px(10) }
+
+# Where the list begins: a little over the lower edge of the bar.
+proc found_top() { return BAR - px(5) }
+proc found_left() { return say.from_right() ? px(10) : px(ADDRESS) }
+
+proc draw_found() {
+    if addr_focus == false or length(found) == 0 {
+        return false
+    }
+    alloc c := theme.color
+    alloc x := found_left()
+    alloc w := W - px(ADDRESS + 10)
+    alloc row := found_row()
+    alloc top := found_top()
+    gfx.unclip()
+    gfx.fill(x, top - 1, w, length(found) * row + 2, c.surface)
+    gfx.frame(x, top - 1, w, length(found) * row + 2, 1, c.edge)
+    alloc y := top
+    alloc i := 0
+    for each in found {
+        alloc here := i == found_at or (mx >= x and mx < x + w and my >= y and my < y + row)
+        if here {
+            gfx.fill(x + 1, y, w - 2, row, c.pick)
+        }
+        gfx.clip(x + 1, y, x + w - px(8), y + row)
+        alloc cps := utf8.cps(each[0])
+        ui_text(each[0], x + px(10), y + px(5) + ui.asc, c.text)
+        ui_text(each[1], x + px(26) + ceil(font.measure(ui, cps, 0, length(cps))), y + px(5) + ui.asc, here ? c.text : c.muted)
+        gfx.unclip()
+        y += row
+        i += 1
+    }
+    return true
+}
+
+# Look again for pages that fit what is in the address field.
+proc find_visits() {
+    found := profile.fitting(addr.value, 7)
+    found_at := -1
+}
+
+proc enter_addr() {
+    addr_focus := true
+    typed.select_all(addr)
+    found := []
+    found_at := -1
+}
+
+proc leave_addr() {
+    addr_focus := false
+    if has_key(addr, "slide") {
+        dict_delete(addr, "slide")
+    }
+    found := []
+    found_at := -1
+}
+
 proc redraw() {
+    settle_focus(true)
+    compose.settle()
     dirty := false
     last_draw := time_ms()
     if headless == false and win == false {
         return true
     }
     paint.set_caret(paint_caret())
+    # a selection of the page is found again after it was laid out anew
+    if chosen.is_set() {
+        chosen.look()
+    }
+    paint.set_ring(focus != false and by_key ? paint.places_of(root, focus) : [], theme.color.focus)
     paint.draw(0, BAR, view_w(), view_h(), sx, sy)
+    draw_walk()
     if BAR > 0 {
         draw_scrollbar()
         draw_bar()
         draw_status()
+        draw_find()
+    }
+    if win != false {
+        draw_strip()
     }
     draw_popup()
+    draw_found()
+    gfx.unclip()
+    compose.draw()
     if win != false {
-        window_draw(win, gfx.pixels(), W)
+        win.draw(gfx.picture(), [[0, 0, W, H]])
+        tell_spot()
+        if win.reader() != 0 {
+            tell_reader()
+        }
     }
     return true
+}
+
+# The caret in the text of the page.
+proc draw_walk() {
+    if walking == false or focus != false or addr_focus or finding != false or doc == false or chosen.caret() == none or paint_caret() == false {
+        return none
+    }
+    alloc s := chosen.spot(chosen.caret())
+    if s != none {
+        alloc r := seen_at([s[0], s[1], s[0], s[2], s[3]])
+        gfx.clip(0, BAR, view_w(), H)
+        gfx.fill(floor(r[0]) - 1, floor(r[1]), 4, ceil(r[3]), 0xA0FFFFFF)
+        gfx.fill(floor(r[0]), floor(r[1]), 2, ceil(r[3]), theme.color.focus)
+        gfx.unclip()
+    }
+    return none
+}
+
+# Where the user is who uses the keyboard, for a magnifier.
+alloc told_spot := []
+
+proc tell_spot() {
+    alloc r := []
+    if addr_focus {
+        r := [say.from_right() ? 0 : px(ADDRESS), 0, W - px(ADDRESS), BAR]
+    } elif finding != false and finding.at >= 0 and length(finding.hits[finding.at]) > 0 {
+        r := seen_at(finding.hits[finding.at][0])
+    } elif popup != false {
+        alloc row := ui.asc + ui.desc + 6
+        r := [popup[1], popup[2] + (popup[6] - popup[5]) * row, popup[3], row]
+    } elif focus != false {
+        alloc list := paint.places_of(root, focus)
+        if length(list) > 0 {
+            r := seen_at(list[0])
+        }
+    } elif walking and doc != false and chosen.caret() != none and chosen.spot(chosen.caret()) != none {
+        alloc s := chosen.spot(chosen.caret())
+        r := seen_at([s[0], s[1], s[0] + 2, s[2], s[3]])
+    }
+    if length(r) > 0 and r != told_spot {
+        told_spot := r
+        win.attend([floor(v) for v in r])
+    }
+    return true
+}
+
+# The same for a program that reads aloud (tools/ui/access.omg), when it is
+# something else than the last time.
+alloc told_reader := ""
+alloc told_whom := 0              # and which reader that was
+
+proc tell_reader() {
+    alloc out := {title: title != "" ? title : (page_url == "about:blank" ? "OMG browser" : page_url), language: say.now.code, box: none, path: [], at: none, live: [[-1, "status", say.of(busy ? "Loading" : "Page ready")]]}
+    if title != "" and doc != false { out.title_language := aloud.language_in(doc.root) ?? "" }
+    if doc != false and busy == false {
+        out.live := out.live + aloud.live(doc.root, uid_of)
+    }
+    if remarked != "" {
+        # another number is something new, although it says the same
+        append(out.live, [-6 - remarks % 2, "status", remarked])
+    }
+    if addr_focus {
+        out.at := {id: -1, role: "textbox", name: say.of("Address"), value: "", states: [], tip: "", quiet: false, here: none, text: aloud.text_at(addr, false)}
+    } elif finding != false {
+        alloc says := finding.value == "" ? "" : found_text()
+        out.at := {id: -2, role: "textbox", name: say.of("Find"), value: "", states: [], tip: "", quiet: false,
+            here: says == "" ? none : {role: "status", name: says, value: "", states: [], at: 0, of: 0, cells: []},
+            text: aloud.text_at(finding, false)}
+    } elif popup != false and popup[0] == none {
+        alloc o := popup[4][popup[6]]
+        out.at := {id: -5, role: "listbox", name: say.of("Headings"), value: "", states: [], tip: "", quiet: false, text: none,
+            here: {role: "heading", language: aloud.language_of(doc, o.goes), name: lay.option_label(o), value: f"level {o.level}", states: ["selected"], at: popup[6] + 1, of: length(popup[4]), cells: []}}
+    } elif focus != false and doc != false {
+        out.at := aloud.thing(doc, focus)
+        if popup != false and popup[6] >= 0 and popup[6] < length(popup[4]) {
+            out.at.here := {role: "option", name: lay.option_label(popup[4][popup[6]]), value: "", states: ["selected"], at: popup[6] + 1, of: length(popup[4]), cells: []}
+        }
+    } elif doc != false and busy == false {
+        # the page itself, where the arrows roll it
+        out.at := {id: -3, role: "page", name: "", value: "", states: [], tip: "", quiet: false, here: none, text: none}
+        if (walking or chosen.has()) and chosen.caret() != none {
+            alloc [line, col, row, rows] := chosen.row_text(chosen.caret())
+            alloc around := chosen.element_at(doc, chosen.caret())
+            if around != none { out.at.language := aloud.language_of(doc, around) }
+            out.at.text := {secret: false, line: line, row: row, rows: rows, col: col, part: none, selected: chosen.has() ? access.cut(chosen.text(), access.MOST) : "", out: none}
+        }
+    }
+    # what the input method would take
+    if compose.says() != "" {
+        append(out.live, [-4, "status", compose.says()])
+    }
+    alloc text := access.packed(out)
+    if text != told_reader or win.reader() != told_whom {
+        told_reader := text
+        told_whom := win.reader()
+        win.tell(text)
+    }
+    return true
+}
+
+# A rectangle of the page as [x, y, w, h] in the window.
+proc seen_at(r) {
+    return [r[0] - (r[4] ? 0 : sx), r[1] - (r[4] ? 0 : sy) + BAR, r[2] - r[0], r[3] - r[1]]
 }
 
 proc set_status(s) {
@@ -355,20 +708,46 @@ proc set_status(s) {
     return true
 }
 
+# The same for what somebody who hears the page has to know too, each time
+# that it is said. It stays when the mouse moves (also when a new window opens
+# under the mouse), until the user does something.
+alloc remarked := ""
+alloc remarks := 0
+alloc stays := ""
+proc remark(s) {
+    remarked := s
+    remarks += 1
+    stays := s
+    return set_status(s)
+}
+
+# The user goes on: what was said is read.
+proc heard_that() {
+    if stays != "" and status == stays {
+        set_status("")
+    }
+    stays := ""
+}
+
 proc set_cursor(shape) {
     if shape != cursor {
         cursor := shape
         if win != false {
-            window_cursor(win, shape)
+            win.cursor(shape)
         }
     }
     return true
 }
 
 proc set_addr(text) {
-    addr := utf8.cps(text)
-    addr_caret := length(addr)
-    addr_all := false
+    typed.set(addr, text)
+    return true
+}
+# Where the browser is now. It does not take away what the user is typing.
+proc show_addr(text) {
+    if addr_focus == false {
+        set_addr(text)
+    }
     return true
 }
 
@@ -397,6 +776,7 @@ proc reflow_inner() {
     lay.layout(root, view_w(), view_h())
     alloc t3 := time_ms()
     paint.render(root)
+    chosen.forget()
     if verbose {
         emit f"style {t1 - t0} ms, boxes {t2 - t1} ms, layout {t3 - t2} ms, display list {time_ms() - t3} ms"
     }
@@ -414,7 +794,7 @@ proc reflow() {
         if verbose {
             emit "" + e
         }
-        doc := html.parse(string_bytes(error_page(page_url, f"The browser could not lay this page out ({e})")))
+        doc := html.parse(string_bytes(error_page(page_url, say.fill("The browser could not lay this page out ({1})", [e]))))
         styled := false
         stale_styles := false
         js_on := false
@@ -422,6 +802,7 @@ proc reflow() {
         css.reset()
         reflow_inner()
     }
+    laid += 1
     alloc size := paint.size()
     doc_w := size[0]
     doc_h := size[1]
@@ -433,14 +814,17 @@ proc reflow() {
 proc repaint() {
     if root != false {
         paint.render(root)
+        chosen.forget()
         dirty := true
     }
     return true
 }
 
 # Number the forms and what belongs to them, so that a control can
-# name its form without pointing at it.
-proc index_forms(node, form, details) {
+# name its form without pointing at it. `off`: inside a <fieldset> that is
+# disabled.
+proc index_forms(node, form, details, off) {
+    alloc legend := off and node.t == 1 and node.tag == "fieldset"
     for k in node.kids {
         if k.t != 1 {
             continue
@@ -456,15 +840,36 @@ proc index_forms(node, form, details) {
             forms["" + d] := k
         } elif tag == "input" or tag == "select" or tag == "textarea" or tag == "button" {
             k.form := f
+            k.off := off or has_key(k.attrs, "disabled")
         } elif tag == "summary" {
             k.form := d
         }
-        index_forms(k, f, d)
+        # the first <legend> of a <fieldset> is not switched off with the rest
+        alloc spared := legend and tag == "legend"
+        if spared {
+            legend := false
+        }
+        index_forms(k, f, d, off and not spared or tag == "fieldset" and has_key(k.attrs, "disabled"))
     }
     return true
 }
 
-proc show_document(bytes, charset, address, policy) {
+proc hide_nonces(node) {
+    for k in node.kids {
+        if k.t == 1 {
+            csp.hide_nonce(k)
+            hide_nonces(k)
+        }
+    }
+}
+
+# Does the page on show get scripts? One that its site shuts in (`sandbox`)
+# without its own origin gets none, whatever else it says: here is no way to
+# run them as somebody else.
+proc may_script() { return scripting and not csp.without("allow-scripts") and not csp.without("allow-same-origin") }
+
+# `says` are the page's own rules, as its server sent them (see csp.omg).
+proc show_document(bytes, charset, address, policy, says, boxes) {
     alloc d := html.parse(html.to_utf8(bytes, charset))
     styled := false
     js_stale := false
@@ -473,18 +878,35 @@ proc show_document(bytes, charset, address, policy) {
     sheet_cache := {}
     js_down := false
     js_over := false
+    acted := 0                       # what the user did was on the page before
+    whole := false
+    unstyled := true
     doc := d
     root := false
     page_url := address
     page_policy := policy
+    csp.begin(url.parse(address), boxes)
+    csp.add(says, false)
     base_url := url.without_frag(address)
     for m in html.find_all(d, "meta", []) {
         if has_key(m.attrs, "name") and has_key(m.attrs, "content") and u.lower(u.trim(m.attrs["name"])) == "referrer" {
             page_policy := site.policy(m.attrs["content"], page_policy)
         }
     }
+    # others can write into the body, so only what is in the head counts
+    for head in html.find_all(d, "head", [])[:1] {
+        for m in head.kids {
+            if m.t == 1 and m.tag == "meta" {
+                csp.add(csp.of_meta(m), true)
+            }
+        }
+    }
+    hide_nonces(d)
     forms := {}
     focus := false
+    reach_from := false
+    css.set_focus([], false)
+    end_find()
     popup := false
     hover := false
     paint.set_focus(0)
@@ -492,7 +914,7 @@ proc show_document(bytes, charset, address, policy) {
     for b in html.find_all(d, "base", []) {
         if has_key(b.attrs, "href") {
             alloc bu := url.resolve(base_url, b.attrs["href"])
-            if bu != "" {
+            if bu != "" and csp.may_have("base", url.parse(bu), b, false) {
                 base_url := bu
             }
             break
@@ -505,12 +927,12 @@ proc show_document(bytes, charset, address, policy) {
     }
     if win != false {
         if title == "" {
-            window_title(win, address)
+            win.title(address)
         } else {
-            window_title(win, title)
+            win.title(title)
         }
     }
-    index_forms(d, 0, 0)
+    index_forms(d, 0, 0, false)
     return true
 }
 
@@ -522,7 +944,18 @@ alloc sheet_count := 0
 proc ask_for(kind, node) {
     alloc w := net.ask(kind, page_url)
     w.policy := page_policy
+    w.sandbox := csp.boxed(false)
+    if kind != "page" or (node != false and node.tag == "form") {
+        w.may := proc(to, first) { return csp.may_have(kind == "page" ? "form" : kind, to, node, first) }
+    }
+    if csp.upgrades() {
+        w.upgrade := w.may == false ? "own" : "all"
+    }
+    w.nonce := kind == "style" ? csp.nonce_of(node) : ""
     if node != false {
+        if (kind == "script" or kind == "style") and has_key(node.attrs, "integrity") {
+            w.integrity := node.attrs["integrity"]
+        }
         if has_key(node.attrs, "rel") and "noreferrer" in u.words(u.lower(node.attrs["rel"])) {
             w.policy := "no-referrer"
         } elif has_key(node.attrs, "referrerpolicy") {
@@ -544,6 +977,7 @@ proc once_more(w) {
     again.page := w.page
     again.source := w.page
     again.policy := w.policy
+    again.sandbox := w.sandbox
     return again
 }
 
@@ -556,7 +990,7 @@ proc is_sheet(r) {
 
 # What is fetched in another way may have another outcome.
 proc sheet_key(where, w) {
-    return f"{w.mode} {w.credentials} {where}"
+    return f"{w.mode} {w.credentials} {w.integrity} {w.nonce} {where}"
 }
 
 # Fetch a style sheet, the sheets it imports first. `w` says how.
@@ -574,7 +1008,7 @@ proc load_sheet(address, media, depth, w) {
         }
         return had != false
     }
-    set_status(f"Loading {address}")
+    set_status(say.fill("Loading {1}", [address]))
     tick()
     alloc r := net.fetch(address, w)
     if r.status == 200 and not is_sheet(r) {
@@ -621,7 +1055,7 @@ proc load_styles() {
     if has_key(doc, "quirks") and doc.quirks {
         css.add_quirks()
     }
-    if scripting {
+    if may_script() {
         # what a page says to browsers without scripts is not for this one
         css.add_sheet(string_bytes("noscript { display: none !important }"), 0, -1)
     }
@@ -646,7 +1080,9 @@ proc load_styles() {
                 # (sheet.insertRule): its rules are the sheet now
                 text := u.join(node.rules, "\n")
             }
-            add_sheet(string_bytes(text), base_url, media, 0, false)
+            if may_style(node) {
+                add_sheet(string_bytes(text), base_url, media, 0, false)
+            }
         } else {
             alloc where := url.resolve(base_url, node.attrs["href"])
             if where != "" {
@@ -655,7 +1091,18 @@ proc load_styles() {
         }
     }
     css.set_base(base_url)
+    unstyled := halt
     return true
+}
+
+# Do the page's rules let this <style> count? They are asked once for each
+# text that it has.
+proc may_style(node) {
+    alloc text := html.text_of(node)
+    if not has_key(node, "judged") or node.judged[0] != text {
+        node.judged := [text, u.trim(text) == "" or csp.may_run("style", text, node)]
+    }
+    return node.judged[1]
 }
 
 proc collect_styles(node, out) {
@@ -706,7 +1153,7 @@ proc picture_address(node) {
 # otherwise find out what the user has looked at.
 proc picture_key(where, w) {
     alloc who := site.is_web(w.page) ? site.origin(w.page) : url.without_frag(page_url)
-    return f"{who} {w.mode} {w.credentials} {where}"
+    return f"{who} {w.mode} {w.credentials} {w.upgrade} {csp.about("picture")} {where}"
 }
 
 # The picture at an address, or false. `w` says how it is asked for.
@@ -736,9 +1183,22 @@ proc get_picture(where, w) {
     return im
 }
 
+# The <img> of a page, but for what it has for browsers without scripts.
+proc shown_pictures(node, out) {
+    for k in node.kids {
+        if k.t == 1 and k.tag == "img" {
+            append(out, k)
+        } elif k.t == 1 and (k.tag != "noscript" or not may_script()) {
+            shown_pictures(k, out)
+        }
+    }
+    return out
+}
+
 # Fetch the pictures of the page, showing them as they come.
 proc load_pictures() {
-    alloc nodes := html.find_all(doc, "img", [])
+    pictures_due := false
+    alloc nodes := shown_pictures(doc, [])
     alloc changed := false
     alloc last := time_ms()
     alloc count := 0
@@ -756,7 +1216,7 @@ proc load_pictures() {
         count += 1
         alloc w := ask_for("picture", node)
         if not has_key(pictures, picture_key(where, w)) {
-            set_status(f"Loading {where}")
+            set_status(say.fill("Loading {1}", [where]))
             tick()
         }
         alloc im := get_picture(where, w)
@@ -790,7 +1250,7 @@ proc load_pictures() {
             n += 1
             alloc full := url.resolve(base_url, where2)
             if full != "" {
-                set_status(f"Loading {full}")
+                set_status(say.fill("Loading {1}", [full]))
                 tick()
                 paint.set_image(where2, get_picture(full, ask_for("picture", false)))
             }
@@ -801,10 +1261,271 @@ proc load_pictures() {
     return true
 }
 
-alloc HOME := "<!DOCTYPE html><title>OMG browser</title><style>body{font-family:sans-serif;max-width:640px;margin:70px auto;color:#222;line-height:1.5}h1{font-size:34px;margin-bottom:0}p.s{color:#666;margin-top:4px}code{background:#f1f3f4;padding:1px 5px;border-radius:4px}li{margin:6px 0}</style><h1>OMG browser</h1><p class=s>A web browser written in OMG.</p><p>Type an address or a search in the bar above and press Enter.</p><ul><li><code>Ctrl+L</code> goes to the address bar<li><code>Alt+Left</code> and <code>Alt+Right</code> go back and forward<li><code>F5</code> loads the page again, <code>Escape</code> stops<li>arrows, <code>Space</code>, <code>PageUp</code>, <code>PageDown</code>, <code>Home</code> and <code>End</code> scroll</ul><p>Places to start: <a href=\"https://example.com/\">example.com</a>, <a href=\"https://en.wikipedia.org/wiki/Web_browser\">Wikipedia on web browsers</a>, <a href=\"https://news.ycombinator.com/\">Hacker News</a>, <a href=\"https://lite.duckduckgo.com/lite/\">DuckDuckGo</a>.</p><p>JavaScript runs here, in an engine written in OMG like the rest; <code>--no-js</code> turns it off.</p>"
+# A page of the browser's own, in the language and direction it speaks.
+proc own_page(name, style, body) {
+    return f"<!DOCTYPE html><html lang={say.now.code} dir={say.from_right() ? "rtl" : "ltr"}><title>{name}</title><style>body{{font-family:sans-serif;margin:70px auto;color:#222;line-height:1.5}}{style}</style>{body}"
+}
+
+# The page that a window begins with has the bookmarks as well.
+proc home_page() {
+    alloc style := "body{max-width:640px}h1{font-size:34px;margin-bottom:0}p.s{color:#666;margin-top:4px}code{background:#f1f3f4;padding:1px 5px;border-radius:4px}li{margin:6px 0}"
+    alloc key := proc(name) { return f"<code dir=ltr>{keys.shown(name)}</code>" }
+    alloc link := proc(where, name) { return f"<a href=\"{where}\">{name}</a>" }
+    alloc about := say.now.code == "en" ? link("https://en.wikipedia.org/wiki/Web_browser", "Wikipedia on web browsers") : link(f"https://{say.in_chinese() ? "zh" : say.now.code}.wikipedia.org/", "Wikipedia")
+    alloc hints := [
+        say.fill("{1} goes to the address bar", [key("Ctrl+L")]),
+        say.fill("{1} and {2} go back and forward", [key("Alt+Left"), key("Alt+Right")]),
+        say.fill("{1} loads the page again, {2} stops", [key("F5"), key("Escape")]),
+        say.fill("{1} goes from link to link, {2} finds text, {3} makes pages larger", [key("Tab"), key("Ctrl+F"), key("Ctrl++")]),
+        say.fill("arrows, {1}, {2}, {3}, {4} and {5} scroll", [key("Space"), key("PageUp"), key("PageDown"), key("Home"), key("End")]),
+        say.fill("{1} puts a caret into the page, {2} lists its headings", [key("F7"), key("Ctrl+Shift+H")])
+    ]
+    alloc places := [
+        link("https://example.com/", "example.com"), about, link("https://news.ycombinator.com/", "Hacker News"), link("https://lite.duckduckgo.com/lite/", "DuckDuckGo")
+    ]
+    alloc parts := [
+        f"<h1>OMG browser</h1><p class=s>{say.of("A web browser written in OMG.")}</p>",
+        f"<p>{say.of("Type an address or a search in the bar above and press Enter.")}</p>",
+        f"<ul><li>{list_join(hints, "<li>")}</ul>",
+        f"<p>{say.fill("Places to start: {1}, {2}, {3}, {4}.", places)}</p>",
+        f"<p>{say.fill("JavaScript runs here, in an engine written in OMG like the rest; {1} turns it off.", [key("--no-js")])}</p>"
+    ]
+    alloc marks := headless ? [] : profile.bookmarks()
+    if length(marks) > 0 {
+        alloc rows := [f"<li>{link(net.html_escape(each.address), net.html_escape(each.title))}" for each in marks[:40]]
+        append(parts, f"<p>{say.of("Your bookmarks:")}</p><ul>{list_join(rows, "")}</ul>")
+        if length(marks) > 40 {
+            append(parts, f"<p>{link("about:bookmarks", say.of("All of them"))}</p>")
+        }
+    }
+    return own_page("OMG browser", style, list_join(parts, ""))
+}
 
 proc error_page(address, why) {
-    return f"<!DOCTYPE html><title>Problem loading page</title><style>body{{font-family:sans-serif;max-width:560px;margin:90px auto;color:#222;line-height:1.5}}h1{{font-size:24px}}p.a{{color:#666;word-break:break-all}}</style><h1>This page could not be loaded</h1><p>{net.html_escape(why)}.</p><p class=a>{net.html_escape(address)}</p>"
+    alloc style := "body{max-width:560px;margin-top:90px}h1{font-size:24px}p.a{color:#666;word-break:break-all}"
+    alloc body := f"<h1>{say.of("This page could not be loaded")}</h1><p>{net.html_escape(say.sentence(why))}</p><p class=a dir=ltr>{net.html_escape(address)}</p>"
+    return own_page(say.of("Problem loading page"), style, body)
+}
+
+# Once a second: what is new goes to the disk, and what other running
+# browsers have written comes from there.
+proc remember(now) {
+    windows.listen()
+    if now - star_seen > 1000 or now < star_seen {
+        star_seen := now
+        alloc before := star
+        look_at_star()               # another window may have changed it
+        dirty := dirty or star != before
+    }
+    if profile.tick(now) {
+        dom.forget_storage()
+        found := []
+        noted := none
+    }
+}
+
+# --- the browser's own pages -----------------------------------------------------------------
+
+# What they show was written by others in part. They need no scripts, and
+# nothing from anywhere.
+alloc OWN_PAGE := "default-src 'none'; style-src 'unsafe-inline'"
+
+proc list_page(head, body) {
+    alloc style := "body{max-width:820px;margin:40px auto;padding:0 16px}h1{font-size:26px}h2{font-size:15px;color:#666;margin:26px 0 6px}p.v{margin:0;padding:3px 0}span.t{color:#888}a{text-decoration:none}span.a{color:#888;word-break:break-all}a.x{color:#999;margin-inline-start:10px}"
+    return own_page(head, style, f"<h1>{head}</h1>{body}")
+}
+
+proc history_page() {
+    if private {
+        return list_page(say.of("History"), f"<p>{say.of("This is a private window: nothing of what you do in it is remembered.")}</p>")
+    }
+    if profile.keeps() == false {
+        alloc why := profile.trouble() == "" ? say.of("there is no place for it") : profile.trouble()
+        return list_page(say.of("History"), f"<p>{net.html_escape(say.ended(say.about(say.of("Nothing is remembered"), why)))}</p>")
+    }
+    alloc parts := []
+    alloc day := ""
+    for each in profile.latest(400) {
+        alloc t := local.local(each[0])
+        alloc now := say.date(t, "long")
+        if now != day {
+            append(parts, f"<h2>{now}</h2>")
+            day := now
+        }
+        alloc where := net.html_escape(each[1])
+        alloc name := net.html_escape(each[2] == "" ? each[1] : each[2])
+        alloc short := length(each[1]) > 100 ? net.html_escape(each[1][:100]) + " ..." : where
+        append(parts, f"<p class=v><span class=t>{say.time(t, "24")}</span> <a href=\"{where}\">{name}</a> <span class=a>{short}</span> <a class=x href=\"about:forget-page?{net.html_escape(url.escape(each[1], true))}\" title=\"{say.of("Forget this page")}\">{say.meant("a page", "forget")}</a>")
+    }
+    if length(parts) == 0 {
+        append(parts, f"<p>{say.of("Nowhere yet.")}</p>")
+    }
+    return list_page(say.of("History"), f"<p><a href=about:forget>{say.of("Forget everything...")}</a></p>{list_join(parts, "")}")
+}
+
+# Asks once more: a click on a link is quickly done.
+proc forget_page() {
+    return list_page(say.of("Forget everything"), f"<p>{say.of("The browser forgets where you have been, all cookies, and what sites have stored. You will be logged out everywhere. Bookmarks stay, and so do files that you have saved.")}</p><p><a href=about:forget-everything>{say.of("Forget everything")}</a></p><p><a href=about:history>{say.of("Leave it as it is")}</a></p>")
+}
+
+proc forget(address) {
+    if address == "about:forget-everything" {
+        dom.forget_storage()
+        if profile.forget_all() == false {
+            set_status(f"{say.of("Not all of it could be removed yet.")} {profile.trouble()}")
+        }
+    } elif u.starts_with(address, "about:forget-page?") {
+        profile.forget_visit(bytes_to_string(url.unescape_bytes(address[length("about:forget-page?"):])))
+    }
+}
+
+# A bookmark for the page on show, or none any more.
+proc mark_page() {
+    look_at_star()
+    if star == none {
+        set_status(private ? say.of("This is a private window: nothing is remembered") : say.of("There can be no bookmark for this page"))
+        return true
+    }
+    if star {
+        profile.unmark(page_url)
+    } else {
+        profile.mark(page_url, title)
+    }
+    star := not star
+    if profile.save() {
+        set_status(star ? say.fill("There is a bookmark for this page now. {1} shows all.", [keys.shown("Ctrl+B")]) : say.of("The bookmark is gone"))
+    } else {
+        remark(say.about(say.of("This will not last"), profile.trouble()))
+    }
+    dirty := true
+    return true
+}
+
+proc bookmarks_page() {
+    if profile.keeps() == false {
+        return list_page(say.of("Bookmarks"), f"<p>{private ? say.of("This is a private window: it does not show them.") : say.of("Nothing is remembered.")}</p>")
+    }
+    alloc parts := []
+    for each in profile.bookmarks() {
+        alloc where := net.html_escape(each.address)
+        alloc short := length(each.address) > 100 ? net.html_escape(each.address[:100]) + " ..." : where
+        append(parts, f"<p class=v><a href=\"{where}\">{net.html_escape(each.title)}</a> <span class=a>{short}</span> <a class=x href=\"about:bookmark-remove?{net.html_escape(url.escape(each.address, true))}\">{say.meant("a bookmark", "remove")}</a>")
+    }
+    if length(parts) == 0 {
+        append(parts, f"<p>{say.fill("None yet. {1} makes one for the page on show, and so does the star beside its address.", [keys.shown("Ctrl+D")])}</p>")
+    } else {
+        append(parts, f"<p style=\"margin-top:30px\"><a href=about:bookmark-export>{say.of("Save them as a file that other browsers can read")}</a></p>")
+    }
+    append(parts, f"<form action=about:bookmark-import style=\"margin-top:30px\">{say.of("Take over those of another browser. It can save them as a file (HTML); where is that?")}<br><input name=file size=60 dir=ltr> <button>{say.of("Take over")}</button></form>")
+    return list_page(say.of("Bookmarks"), list_join(parts, ""))
+}
+
+proc about_bookmark(address) {
+    alloc at := u.find(address, "?")
+    alloc does := address[length("about:bookmark-"):at < 0 ? length(address) : at]
+    alloc what := at < 0 ? "" : address[at + 1:]
+    if does == "remove" {
+        profile.unmark(bytes_to_string(url.unescape_bytes(what)))
+    } elif does == "export" {
+        alloc rows := [f"    <DT><A HREF=\"{net.html_escape(each.address)}\" ADD_DATE=\"{each.time // 1000}\">{net.html_escape(each.title)}</A>" for each in profile.bookmarks()]
+        alloc head := "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n<META HTTP-EQUIV=\"Content-Type\" CONTENT=\"text/html; charset=UTF-8\">\n<TITLE>Bookmarks</TITLE>\n<H1>Bookmarks</H1>\n<DL><p>\n"
+        saving.save("bookmarks.html", "about:bookmarks", {}, none, string_bytes(f"{head}{list_join(rows, "\n")}\n</DL><p>\n"))
+    } elif does == "import" and u.starts_with(what, "file=") {
+        import_bookmarks(u.trim(bytes_to_string(url.unescape_bytes(u.replace(what[length("file="):], "+", " ")))))
+    }
+    star_for := ""
+}
+
+# Take over what another browser has saved, or this one: a page with links.
+proc import_bookmarks(file) {
+    alloc count := 0
+    try {
+        alloc h := file_open(sys.typed(file, sys.typed(current_dir, "/", ""), env_get("HOME") ?? env_get("USERPROFILE") ?? ""), "rb")
+        alloc bytes := file_read(h, 50000000)
+        file_close(h)
+        alloc links := html.find_all(html.parse(html.to_utf8(bytes, "utf-8")), "a", [])
+        for a in links[:5000] {
+            alloc where := has_key(a.attrs, "href") ? url.parse(u.trim(a.attrs["href"])) : false
+            if where != false and profile.may_mark(url.to_string(where)) and not profile.is_marked(url.to_string(where)) {
+                profile.mark(url.to_string(where), u.trim(html.text_of(a)))
+                count += 1
+            }
+        }
+        alloc says := [say.many(count, "{n} new bookmark.", "{n} new bookmarks.", [])]
+        if length(links) > 5000 {
+            append(says, say.fill("Only the first {1} links of the file were read.", [say.number(5000)]))
+        }
+        if profile.save() == false {
+            append(says, say.about(say.of("This will not last"), profile.trouble()))
+        }
+        set_status(list_join(says, " "))
+    } except e {
+        remark(say.about(say.of("This file cannot be read"), file))
+    }
+}
+
+# Files that were saved: those of this window, also when nothing is
+# remembered, and then the others.
+proc downloads_page() {
+    alloc parts := []
+    alloc mine := {}
+    for d in saving.list {
+        mine[d.id] := true
+        if d.state == "runs" or not profile.keeps() {
+            parts := [download_row(d, d.state == "runs" ? [["stop", say.of("Stop")]] : []), *parts]
+        }
+    }
+    if profile.keeps() {
+        for about in profile.downloads() {
+            append(parts, download_row(about, [["remove", say.of("Remove from this list")]]))
+        }
+    }
+    if length(parts) == 0 {
+        append(parts, f"<p>{say.of("None yet.")}</p>")
+    }
+    alloc where := saving.where() == "" ? say.of("There is no folder for them.") : f"{say.fill("They go to {1}.", [f"<span dir=ltr>{net.html_escape(saving.where())}</span>"])} <a href=\"about:download-folder\">{say.of("Open it")}</a>"
+    return list_page(say.of("Downloads"), f"<p>{where}</p>{list_join(parts, "")}")
+}
+
+proc download_row(d, more) {
+    alloc there := d.path != "" and file_exists(d.path)
+    alloc links := []
+    if there and saving.can_open(d.path) {
+        append(links, ["open", say.of("Open")])
+    }
+    if there {
+        append(links, ["show", say.of("Show folder")])
+    }
+    alloc said := has_key(d, "progress") ? d.progress() : (d.state == "failed" ? say.fill("Not saved: {1}", [d.why]) : (there ? saving.amount(d.size) : say.of("It is not there any more")))
+    alloc list := list_join([f"<a class=x href=\"about:download-{does}?{d.id}\">{label}</a>" for [does, label] in [*links, *more]], " ")
+    return f"<h2>{net.html_escape(d.name)}</h2><p class=v>{net.html_escape(said)} {list}</p><p class=v><span class=a>{net.html_escape(d.address[:150])}</span></p>"
+}
+
+proc about_download(address) {
+    alloc does := u.split(address[length("about:download-"):], "?")
+    if does[0] == "folder" {
+        try {
+            make_dir(saving.where())
+            windows.mind(saving.open(saving.where(), kinds.FOLDER))
+        } except e {
+            remark(say.about(saving.where(), sys.told(e)))
+        }
+        return none
+    }
+    alloc id := length(does) > 1 ? does[1] : ""
+    for d in [*saving.list, *profile.downloads()] {
+        if d.id != id {
+            continue
+        }
+        if does[0] == "open" or does[0] == "show" {
+            open_saved(d.path, does[0] == "show")
+        } elif does[0] == "stop" and d.state == "runs" {
+            d.stop()
+        } elif does[0] == "remove" {
+            profile.forget_download(id)
+        }
+        return none
+    }
 }
 
 proc charset_of(ctype) {
@@ -829,9 +1550,9 @@ proc load(address, w, how, scroll_to) {
     busy := true
     halt := false
     io.restart()
-    set_status("Loading " + address)
+    set_status(say.fill("Loading {1}", [address]))
     if how == 0 {
-        set_addr(address)
+        show_addr(address)
     }
     dirty := true
     tick()
@@ -840,31 +1561,79 @@ proc load(address, w, how, scroll_to) {
     alloc charset := "utf-8"
     alloc final := address
     alloc refreshes := 0
+    alloc sent := none
+    if w.page == false {
+        uninvited := 0               # what the page before had is not held against this one
+    }
+    alloc failed := false
     alloc policy := site.USUAL
     loop true {
         alloc from := ""
+        alloc says := ""
+        alloc back := none
         alloc p := url.parse(final)
         if p != false and p.scheme == "about" {
             if p.path == "blank" {
                 bytes := string_bytes("<!DOCTYPE html><title></title>")
+            } elif p.path == "history" {
+                bytes := string_bytes(history_page())
+                says := OWN_PAGE
+            } elif p.path == "bookmarks" {
+                bytes := string_bytes(bookmarks_page())
+                says := OWN_PAGE
+            } elif p.path == "downloads" {
+                bytes := string_bytes(downloads_page())
+                says := OWN_PAGE
+            } elif p.path == "forget" {
+                bytes := string_bytes(forget_page())
+                says := OWN_PAGE
             } else {
-                bytes := string_bytes(HOME)
+                bytes := string_bytes(home_page())
             }
         } else {
+            w.save := saving.where() == "" ? false : saving.is_for_disk
             alloc r := net.fetch(final, w)
+            if has_key(r, "rest") or (saving.where() != "" and r.status == 200 and u.starts_with(r.url, "http") and saving.is_binary(r.headers, r.body)) {
+                set_status("")
+                was_file := true
+                keep_file(r, "", w, false)
+                if refreshes > 0 {
+                    news := status
+                    final := page_url    # the page that has led there stays
+                    failed := false
+                    break
+                }
+                busy := false
+                at := shown_at
+                show_addr(page_url)
+                dirty := true
+                return false
+            }
             if r.status == 0 {
+                if r.error == "stopped" and refreshes > 0 {
+                    final := page_url    # the page that has led there stays
+                    failed := false
+                    if pending == false {
+                        halt := false
+                        io.restart()
+                    }
+                    break
+                }
                 if r.error == "stopped" {
+                    at := pending == false ? shown_at : at
                     busy := false
                     set_status("")
                     dirty := true
                     return false
                 }
                 bytes := string_bytes(error_page(final, r.error))
+                failed := true
             } else {
                 final := r.url
                 from := r.referrer
                 policy := has_key(r.headers, "referrer-policy") ? site.policy(r.headers["referrer-policy"], site.USUAL) : site.USUAL
                 bytes := r.body
+                back := w.method == "POST" ? {bytes: r.body, type: has_key(r.headers, "content-type") ? r.headers["content-type"] : "text/html"} : none
                 kind := "text/html"
                 charset := ""
                 if has_key(r.headers, "content-type") {
@@ -876,25 +1645,29 @@ proc load(address, w, how, scroll_to) {
                     }
                     kind := u.lower(u.trim(ct))
                 }
+                if kind in ["text/html", "application/xhtml+xml", ""] and has_key(r.headers, "content-security-policy") {
+                    says := r.headers["content-security-policy"]
+                }
                 if u.starts_with(kind, "image/") {
                     alloc esc_final := net.html_escape(final)
                     bytes := string_bytes(f"<!DOCTYPE html><title>{esc_final}</title><body style=\"margin:0;background:#222;text-align:center\"><img src=\"{esc_final}\" style=\"max-width:100%\">")
                     charset := "utf-8"
                 } elif kind != "text/html" and kind != "application/xhtml+xml" and kind != "" {
-                    if u.starts_with(kind, "text/") or kind == "application/json" or kind == "application/xml" or kind == "application/javascript" {
+                    if saving.is_shown(kind) or u.starts_with(kind, "text/") {
                         alloc text := bytes_to_string(html.to_utf8(bytes, charset))
                         alloc esc_text := u.replace(net.html_escape(text), ">", "&gt;")
                         bytes := string_bytes(f"<!DOCTYPE html><title>{net.html_escape(final)}</title><pre style=\"white-space:pre-wrap;word-break:break-all\">{esc_text}</pre>")
                         charset := "utf-8"
                     } else {
-                        bytes := string_bytes(error_page(final, f"The browser cannot show this kind of file ({kind})"))
+                        bytes := string_bytes(error_page(final, say.fill("The browser cannot show this kind of file ({1})", [kind])))
                         charset := "utf-8"
                     }
                 }
             }
         }
         page_from := from
-        show_document(bytes, charset, final, policy)
+        sent := back
+        show_document(bytes, charset, final, policy, says, w.sandbox)
         # a page that only says "go there"
         alloc next := ""
         if refreshes < 5 {
@@ -930,6 +1703,7 @@ proc load(address, w, how, scroll_to) {
     sy := 0
     if how == 0 {
         # what came after this point in the history is forgotten
+        at := shown_at
         list_truncate(past, at + 1)
         append(past, [final, 0, once_more(w)])
         at := length(past) - 1
@@ -937,16 +1711,46 @@ proc load(address, w, how, scroll_to) {
         past[at][0] := final
         past[at][2] := once_more(w)
     }
-    set_addr(final)
-    addr_focus := false
-    if scripting and not halt and dom.wants_engine(doc) {
-        js_boot(final)
+    shown_at := at
+    sent_back := sent
+    show_addr(final)
+    complete(false, scroll_to)
+    touched := touched or w.page == false
+    if failed {
+        noted := none
+    } else {
+        note_visit(how != 0, true)
+        profile.save()               # not only with the next second: a login may be in it
+    }
+    busy := false
+    stays := news
+    set_status(news)
+    news := ""
+    dirty := true
+    return true
+}
+
+# Run the scripts of the page on show, and fetch its pictures. That is given up
+# when the user or a script goes elsewhere. When nothing comes of that, as
+# when it is a file to be saved, this goes on where it was (`again`).
+proc complete(again, scroll_to) {
+    if again and unstyled {
+        load_styles()
+        styled := false
+    }
+    if js_on {
+        js_scripts()
+    } elif may_script() and not halt and dom.wants_engine(doc) {
+        js_boot(page_url)
     }
     reflow()
-    goto_fragment(final)
-    if scroll_to > 0 {
-        sy := scroll_to
-        clamp_scroll()
+    alloc aimed := again
+    if not again {
+        aimed := goto_fragment(page_url) or take_autofocus(scroll_to == 0)
+        if scroll_to > 0 {
+            sy := scroll_to
+            clamp_scroll()
+        }
     }
     set_status("")
     tick()
@@ -959,20 +1763,21 @@ proc load(address, w, how, scroll_to) {
         sy := scroll_to
         clamp_scroll()
     }
+    whole := pending == false
     if js_on and not halt and pending == false {
         in_script += 1
         dom.finish_load()
         in_script -= 1
-        if js_refresh() {
+        js_refresh()
+        if pictures_due {
             load_pictures()
+        }
+        if aimed == false {
+            take_autofocus(false)
         }
     }
     js_sx := sx
     js_sy := sy
-    busy := false
-    set_status("")
-    dirty := true
-    return true
 }
 
 proc goto_fragment(address) {
@@ -988,6 +1793,18 @@ proc goto_fragment(address) {
     sy := floor(y)
     clamp_scroll()
     dirty := true
+    # the keyboard goes there too, or at least on from there
+    alloc node := by_id(doc, name)
+    if node != false {
+        uid_of(node)
+        if reach.can_have(node, false) {
+            by_key := keys_last
+            set_focus(node)
+        } else {
+            set_focus(false)
+        }
+        reach_from := node
+    }
     return true
 }
 
@@ -995,11 +1812,16 @@ proc goto_fragment(address) {
 # and nothing else happens.
 proc refused(address, w) {
     alloc p := url.parse(address)
-    alloc why := p == false ? "this is not an address the browser understands" : site.refusal("page", w.page, p, false)
-    if w.page == false or why == "" or p != false and p.scheme == "about" {
+    alloc why := p == false ? say.of("this is not an address the browser understands") : site.refusal("page", w.page, p, false)
+    if p != false and p.scheme == "about" {
+        # the browser's own pages are for the user, not for others to lead to
+        # (net.ask counts what one of them asks for as the user's)
+        why := p.path == "blank" ? "" : say.of("this is a page of the browser itself")
+    }
+    if w.page == false or why == "" {
         return false
     }
-    set_status(f"Not opened: {why}")
+    remark(say.fill("Not opened: {1}", [why]))
     return true
 }
 
@@ -1008,6 +1830,15 @@ proc refused(address, w) {
 proc go(address, w, how, scroll_to) {
     if address == "" or refused(address, w) {
         return false
+    }
+    # what the browser's own pages do; refused() lets only the user do it
+    for [begins, act, then] in [["about:forget-", forget, "about:history"], ["about:bookmark-", about_bookmark, "about:bookmarks"], ["about:download-", about_download, "about:downloads"]] {
+        if u.starts_with(address, begins) {
+            set_status("")
+            act(address)
+            address := then
+            news := status           # loading the page says other things
+        }
     }
     if busy or in_script > 0 {
         # what is under way lets go first: a download, or the script
@@ -1021,7 +1852,7 @@ proc go(address, w, how, scroll_to) {
     if how == 0 and w.method == "GET" and doc != false and url.without_frag(address) == url.without_frag(page_url) and u.contains(address, "#") {
         same_page(address)
         page_url := address
-        set_addr(address)
+        show_addr(address)
         goto_fragment(address)
         if js_on {
             dom.moved_to(address)
@@ -1032,7 +1863,8 @@ proc go(address, w, how, scroll_to) {
     # back or forward between parts of the page on show
     if how == 1 and w.method == "GET" and doc != false and address != page_url and url.without_frag(address) == url.without_frag(page_url) {
         page_url := address
-        set_addr(address)
+        shown_at := at
+        show_addr(address)
         sy := scroll_to
         clamp_scroll()
         if js_on {
@@ -1041,25 +1873,369 @@ proc go(address, w, how, scroll_to) {
         dirty := true
         return true
     }
-    if at >= 0 and at < length(past) {
-        past[at][1] := sy
+    if shown_at >= 0 and shown_at < length(past) {
+        past[shown_at][1] := sy
     }
     load(address, w, how, scroll_to)
-    loop pending != false and running {
-        alloc p := pending
-        pending := false
-        load(p[0], p[1], p[2], p[3])
+    loop running and (pending != false or (doc != false and not whole)) {
+        if pending != false {
+            alloc p := pending
+            pending := false
+            load(p[0], p[1], p[2], p[3])
+        } else {
+            alloc said := status     # why a file is not saved, for example
+            busy := true
+            halt := false
+            io.restart()
+            complete(true, 0)
+            busy := false
+            set_status(said)
+            dirty := true
+        }
     }
     return true
 }
 
+# --- saving files --------------------------------------------------------------------------
+
+# May what `w` asks for be saved? The user may have anything. A page may save
+# one file without being asked, and then one for each thing that the user does.
+proc may_save(w) {
+    if w.page == false {
+        return true
+    }
+    alloc now := time_ms()
+    if csp.without("allow-downloads") or csp.is_missing("allow-downloads", w.sandbox) {
+        remark(say.fill("Not saved: {1}", [say.of(net.NOT_ALLOWED)]))
+        return false
+    }
+    if now - acted <= 5000 and now >= acted and not had_file {
+        had_file := true
+        uninvited := 1               # the page has had its one
+        return true
+    }
+    uninvited += 1
+    if uninvited > 1 {
+        remark(say.fill("Not saved: {1}", [say.of("the page wants you to have more than one file")]))
+        return false
+    }
+    return true
+}
+
+# Save what the server has answered. `asked`: may_save() has said yes.
+proc keep_file(r, wish, w, asked) {
+    alloc rest := has_key(r, "rest") ? r.rest : none
+    alloc name := saving.name_for(r.headers, wish, r.url)
+    alloc p := url.parse(r.url)
+    if asked or may_save(w) {
+        if w.page == false or w.page.scheme != "https" or p == false or not r.open {
+            saving.save(name, r.url, r.headers, rest, r.body)
+            dirty := true
+            return true
+        }
+        saving.failed(name, r.url, "the page came over HTTPS, and this would not")
+    }
+    if rest != none {
+        rest.close()
+    }
+    dirty := true
+    return false
+}
+
+# Save what is at an address, and not go there: {address, w, wish}. `w` is as
+# for net.fetch, `wish` the name that the page has for it. With `bytes` and
+# `type` it is here already.
+proc save_link(o) {
+    if has_key(o, "bytes") {
+        return keep_file({url: o.address, headers: {"content-type": o.type}, body: o.bytes, open: false}, o.wish, o.w, true)
+    }
+    saving_now := true
+    busy := true
+    halt := false
+    io.restart()
+    set_status(say.fill("Loading {1}", [o.address]))
+    o.w.save := proc(status, headers) { return status >= 200 and status < 300 and status != 204 and status != 205 }
+    alloc r := net.fetch(o.address, o.w)
+    busy := false
+    saving_now := false
+    set_status("")
+    if has_key(r, "rest") {
+        return keep_file(r, o.wish, o.w, true)
+    }
+    if r.error != "stopped" {
+        saving.failed(saving.name_for({}, o.wish, o.address), o.address, r.status == 0 ? r.error : (r.status < 300 ? say.of("the server sent nothing") : say.fill("the server does not have it ({1})", [r.status])))
+        dirty := true
+    } elif pending != false and running {
+        append(to_save, o)           # the user goes elsewhere: after that
+    }
+    return false
+}
+
+# A link that says "download" is for saving, when it leads to the same origin
+# or to something that the page has made itself. False when it is not.
+proc wants_saving(node) {
+    if not has_key(node.attrs, "download") or saving.where() == "" {
+        return false
+    }
+    alloc o := {address: href_of(node), w: ask_for("page", node), wish: node.attrs["download"]}
+    if u.starts_with(u.trim(node.attrs["href"]), "blob:") {
+        alloc blob := dom.blob_at(u.trim(node.attrs["href"]))
+        if blob == none {
+            return false
+        }
+        o := {**o, address: "", bytes: blob[0], type: blob[1]}
+    } else {
+        alloc p := url.parse(o.address)
+        if p != false and p.scheme == "data" {
+            alloc r := net.fetch_data(o.address, p)
+            if r.status == 0 {
+                remark(say.fill("Not saved: {1}", [r.error]))
+                return true
+            }
+            o := {**o, address: "", bytes: r.body, type: r.headers["content-type"]}
+        } elif p == false or not (p.scheme in ["http", "https"]) or not site.same_origin(o.w.page, p) {
+            return false
+        }
+    }
+    if may_save(o.w) {
+        append(to_save, o)
+    }
+    return true
+}
+
+# Is anything still to come?
+proc is_saving() { return saving_now or length(to_save) > 0 or length(saving.running()) > 0 }
+
+# Go on with what is on its way to the disk.
+proc save_on() {
+    flowing := length(saving.list) > 0 and saving.step()
+    for d in saving.list {
+        if d.state in ["done", "failed"] and not d.noted {
+            d.noted := true
+            if d.state == "failed" and win != false {
+                leaving := false     # the user has to see that
+            }
+            profile.saved(d.id, {name: d.name, path: d.path, address: d.address[:2000], size: d.size, state: d.state, why: d.why})
+            drawn := 0
+        }
+    }
+    if leaving and not is_saving() {
+        leave()
+    }
+    if my < strip_top() {
+        for d in saving.list {
+            if d.state == "done" and not d.put_away and time_ms() - d.heard > 20000 {
+                d.put_away := true
+                dirty := true
+            }
+        }
+    }
+    if flowing and time_ms() - drawn > 100 or drawn == 0 {
+        drawn := time_ms()
+        dirty := true
+        old_list := page_url == "about:downloads"
+    }
+    # their page is made anew, but not under the hands of the user
+    if old_list and busy == false and addr_focus == false and press == false and drag < 0 {
+        old_list := false
+        if page_url == "about:downloads" {
+            news := status           # that nothing came, and why, for example
+            go("about:downloads", net.ask("page", ""), 1, sy)
+        }
+    }
+    # when the strip has become lower the page may end higher
+    if strip_was != strip_top() {
+        strip_was := strip_top()
+        clamp_scroll()
+        dirty := true
+    }
+}
+
+# What the window says about them, at its bottom.
+alloc STRIP := 34                    # the height of a row
+
+proc strip() {
+    if page_url == "about:downloads" and not leaving {
+        return []                    # it says the same
+    }
+    alloc rows := [d for d in saving.list if not d.put_away and d.state != "runs"]
+    rows := rows + saving.running()
+    return rows[u.max(0, length(rows) - 3):]
+}
+
+proc strip_top() { return headless ? H : H - px(STRIP) * length(strip()) }
+
+# The buttons of a row, from the right: [[label, x, width, what it does] ...].
+proc strip_buttons(d) {
+    alloc all := [[say.of("Close"), proc() { d.put_away := true }]]
+    if d.state == "runs" {
+        all := [[say.of("Stop"), proc() { d.stop() }]]
+    } elif d.state == "done" {
+        append(all, [say.of("Show folder"), proc() { open_saved(d.path, true) }])
+        if saving.can_open(d.path) {
+            append(all, [say.of("Open"), proc() { open_saved(d.path, false) }])
+        }
+    }
+    alloc out := []
+    alloc x := W - px(8)
+    for [label, act] in all {
+        alloc wide := ceil(font.measure(ui, utf8.cps(label), 0, length(label))) + px(22)
+        x -= wide
+        append(out, [label, x, wide, act])
+        x -= px(8)
+    }
+    return out
+}
+
+proc open_saved(place, in_folder) {
+    alloc started := []
+    if file_exists(place) {
+        started := saving.open(in_folder ? sys.parent(place) : place, in_folder ? kinds.FOLDER : kinds.type_of_file(place))
+        windows.mind(started)
+    }
+    if length(started) == 0 {
+        set_status(file_exists(place) ? say.fill("There is no program here that opens it. It is {1}", [place]) : say.of("It is not there any more"))
+    }
+    return length(started) > 0
+}
+
+proc draw_strip() {
+    alloc c := theme.color
+    alloc row := px(STRIP)
+    alloc y := strip_top()
+    for d in strip() {
+        alloc warns := leaving and d.state == "runs"
+        gfx.fill(0, y, W, row, c.head)
+        gfx.fill(0, y, W, 1, c.edge)
+        if warns {
+            gfx.fill(0, y, px(4), row, c.danger)
+        }
+        alloc base := y + (row - ui.asc - ui.desc) // 2 + ui.asc
+        alloc end := W - px(8)
+        for [label, x, wide, act] in strip_buttons(d) {
+            alloc here := mx >= x and mx < x + wide and my >= y + px(5) and my < y + row - px(5)
+            gfx.round_rect(x, y + px(5), wide, row - px(10), px(5), 0, here ? c.raised_hover : c.raised)
+            gfx.round_rect(x, y + px(5), wide, row - px(10), px(5), px(1), c.edge)
+            ui_text(label, x + px(11), base, c.text)
+            end := x - px(12)
+        }
+        alloc about := warns ? say.of("The window closes when all of it is here. Close it once more to give it up.") : d.progress()
+        alloc cps := utf8.cps(d.name)
+        alloc wide := ceil(font.measure(ui, cps, 0, length(cps)))
+        alloc room := u.max(px(60), end - px(40) - ceil(font.measure(ui, utf8.cps(about), 0, length(about))))
+        gfx.clip(px(12), y, px(12) + room, y + row)
+        ui_text(d.name, px(12), base, c.text)
+        gfx.unclip()
+        gfx.clip(0, y, end, y + row)
+        ui_text(about, px(26) + u.min(wide, room), base, d.state == "failed" or warns ? c.danger : c.muted)
+        gfx.unclip()
+        if d.state == "runs" and d.size > 0 {
+            gfx.fill(0, y + row - px(3), W * u.min(d.got, d.size) // d.size, px(3), c.accent)
+        }
+        y += row
+    }
+}
+
+# Save the page on show, as its server has it.
+proc save_page() {
+    alloc p := url.parse(page_url)
+    if p == false or not (p.scheme in ["http", "https"]) or saving.where() == "" {
+        remark(say.of("There is nothing here that could be saved"))
+        return false
+    }
+    # a page is seldom called after its address
+    alloc o := {address: url.without_frag(page_url), w: {**past[at][2], page: false}, wish: u.ends_with(p.path, "/") ? saving.for_title(title) : ""}
+    # what came back for a form is not to be had once more
+    append(to_save, sent_back == none ? o : {**o, **sent_back})
+    return true
+}
+
+# A click on it.
+proc press_strip(x, y) {
+    alloc d := strip()[(y - strip_top()) // px(STRIP)]
+    for [label, from, wide, act] in strip_buttons(d) {
+        if x >= from and x < from + wide {
+            act()
+            break
+        }
+    }
+    dirty := true
+}
+
+# May the window be closed? Not at once when files are under way: it is when
+# they are here, unless the user goes on with something, or closes it again.
+proc may_leave() {
+    if leaving or not is_saving() {
+        return true
+    }
+    leaving := true
+    dirty := true
+    return false
+}
+
+proc leave() {
+    running := false
+    halt := true                     # also when a page is on its way
+    io.stop()
+}
+
 # The page on show has another entry in the history, after the present one.
 # Whoever asked for the page asked for that as well.
+# Open an address in a window of its own. When a page wants that, once for
+# each thing that the user does.
+proc open_window(address, w) {
+    alloc now := time_ms()
+    if headless or refused(address, w) {
+        return false
+    }
+    if w.page != false {
+        if csp.without("allow-popups") or had_window or now - acted > 5000 or now < acted {
+            remark(say.fill("Not opened: {1}", [say.fill("a window for {1}", [address])]))
+            return false
+        }
+        had_window := true
+    }
+    w.sandbox := w.page == false ? [] : csp.boxed(true)
+    profile.save()                   # the new one looks there for cookies
+    return new_window(address, w, private, profile.keeps() == false)
+}
+
+proc new_window(address, w, hidden, jar) {
+    alloc mark := hidden ? "" : profile.expect()
+    alloc good := windows.open(address, w, ["--size", f"{W}x{H}", *(hidden ? ["--private"] : [])], jar, mark)
+    if good == false {
+        profile.has_come(mark)
+        remark(say.of("No other window can be opened now"))
+    }
+    return good
+}
+
+# Does what this link or form leads to belong in a window of its own? There
+# are no frames, so any name stands for another window.
+proc wants_window(node, by) {
+    alloc name := ""
+    if has_key(by.attrs, "formtarget") {
+        name := by.attrs["formtarget"]
+    } elif has_key(node.attrs, "target") {
+        name := node.attrs["target"]
+    } else {
+        for base in html.find_all(doc, "base", []) {
+            if has_key(base.attrs, "target") {
+                name := base.attrs["target"]
+                break
+            }
+        }
+    }
+    return not (u.lower(name) in ["", "_self", "_parent", "_top"])
+}
+
 proc same_page(address) {
+    at := shown_at
     past[at][1] := sy
     list_truncate(past, at + 1)
     append(past, [address, 0, past[at][2]])
     at += 1
+    shown_at := at
     return true
 }
 
@@ -1136,7 +2312,7 @@ proc submit(by) {
 proc send_form(form, by) {
     alloc pair_list := []
     for c in controls_of(form, []) {
-        if not has_key(c.attrs, "name") or has_key(c.attrs, "disabled") {
+        if not has_key(c.attrs, "name") or is_off(c) {
             continue
         }
         alloc name := c.attrs["name"]
@@ -1188,19 +2364,34 @@ proc send_form(form, by) {
         return false
     }
     alloc w := ask_for("page", form)
+    alloc to := url.parse(action)
+    if to != false {
+        net.secured(w, to)
+    }
+    if csp.without("allow-forms") or (to != false and not csp.may_have("form", to, form, false)) {
+        remark(say.fill("Not sent: {1}", [say.of(net.NOT_ALLOWED)]))
+        return false
+    }
+    # The page's rules about where forms go hold for redirects as well, and
+    # another window does not know them: then the form stays in this one.
+    alloc send := wants_window(form, by) and not csp.is_said("form") ? open_window : proc(where, w) { return go(where, w, 0, 0) }
     if method == "POST" {
         w.method := "POST"
         w.body := string_bytes(pairs)
         w.headers := [["Content-Type", "application/x-www-form-urlencoded"]]
-        go(action, w, 0, 0)
+        send(action, w)
     } else {
         alloc p := url.parse(action)
         if p == false {
             return false
         }
-        p.query := "?" + pairs
+        if p.scheme in ["http", "https", "file"] {
+            p.query := "?" + pairs
+        } else {
+            p.path := u.split(p.path, "?")[0] + "?" + pairs
+        }
         p.frag := ""
-        go(url.to_string(p), w, 0, 0)
+        send(url.to_string(p), w)
     }
     return true
 }
@@ -1209,29 +2400,52 @@ proc set_focus(node) {
     alloc old := focus
     alloc same := old != false and node != false and uid_of(old) == uid_of(node)
     if js_on and same == false {
-        dom.set_focus(node)
-        if old != false and js_live() {
+        focus := false
+        dom.set_focus(false)
+        if old != false and js_hears() {
             if has_key(old, "value") and old.value != focus_value {
                 js_event(old, "change", true, false, {}, "Event")
             }
             js_event(old, "blur", false, false, {}, "FocusEvent")
             js_event(old, "focusout", true, false, {}, "FocusEvent")
+            if focus != false or node != false and dom.is_connected(node) == false {
+                # the page has put it elsewhere, or taken the element away
+                reach_from := old
+                paint.set_focus(focus == false ? 0 : uid_of(focus))
+                style_focus(old, focus)
+                dirty := true
+                return true
+            }
         }
+        dom.set_focus(node)
     }
     focus := node
     if node == false {
         paint.set_focus(0)
+        if old != false {
+            reach_from := old
+        }
     } else {
-        paint.set_focus(uid_of(node))
-        if has_key(node, "value") == false {
-            node.value := lay.control_text(node)
+        if is_text_field(node) {
+            if has_key(node, "value") == false {
+                node.value := lay.control_text(node)
+            }
+            if has_key(node, "caret") == false {
+                typed.select(node, 0, 0)
+            }
+            if same == false {
+                enter(node)
+            }
         }
-        if has_key(node, "caret") == false {
-            node.caret := length(utf8.cps(node.value))
-        }
+        show_keys()
+    }
+    if same == false {
+        style_focus(old, node)
+    }
+    if node != false {
         if same == false {
-            focus_value := node.value
-            if js_live() {
+            focus_value := has_key(node, "value") ? node.value : ""
+            if js_hears() {
                 js_event(node, "focus", false, false, {}, "FocusEvent")
                 js_event(node, "focusin", true, false, {}, "FocusEvent")
             }
@@ -1239,6 +2453,553 @@ proc set_focus(node) {
     }
     blink_at := time_ms()
     dirty := true
+    return true
+}
+
+# The selection goes into a field, which is told of it. While it is somewhere
+# else, the field shows none, although it may have the keyboard.
+proc enter(node) {
+    if chosen.enter(node, uid_of(node)) == false {
+        return false
+    }
+    show_keys()
+    if js_on {
+        dom.tell_later(node, "selectionchange")
+    }
+    return true
+}
+proc show_keys() {
+    alloc away := focus != false and is_text_field(focus) and (chosen.in_field() == none or uid_of(chosen.in_field()) != uid_of(focus))
+    paint.set_focus(focus == false or away ? 0 : uid_of(focus))
+    dirty := true
+    return true
+}
+
+# The page hears where the keyboard went even while its pictures are coming.
+proc js_hears() {
+    return js_on and in_script == 0
+}
+
+# The field that a page wants the keyboard to go to (<input autofocus>), when
+# nothing else has it.
+proc take_autofocus(roll) {
+    if focus != false or addr_focus or finding != false {
+        return false
+    }
+    alloc node := reach.autofocus(doc.root)
+    if node != false {
+        uid_of(node)
+        by_key := keys_last
+        set_focus(node)
+        if roll {
+            reveal(node)
+        }
+    }
+    return node != false
+}
+
+# --- the element with the keyboard, as the page shows it -------------------------------------------
+
+alloc focus_stale := []        # elements that got or lost the keyboard since the styles were worked out
+
+proc style_focus(old, node) {
+    alloc way := node == false ? false : reach.path_to(doc, node)
+    css.set_focus(way == false ? [] : way[0], by_key or node != false and is_text_field(node))
+    if css.focus_asked() == 0 or styled == false {
+        return true
+    }
+    for n in [old, node] {
+        if n != false {
+            append(focus_stale, n)
+        }
+    }
+    return true
+}
+
+proc styles_in(node, out) {
+    append(out, has_key(node, "style") ? node.style : false)
+    for k in node.kids {
+        if k.t == 1 {
+            styles_in(k, out)
+        }
+    }
+    return out
+}
+
+# Rules like `a:focus` see a difference now. If that changed anything the
+# page is laid out again: at once, or (`now` is false) by js_refresh().
+proc settle_focus(now) {
+    if length(focus_stale) == 0 or busy or root == false or styled == false {
+        return false
+    }
+    alloc ways := []
+    for n in focus_stale {
+        alloc way := reach.path_to(doc, n)
+        if way != false {
+            append(ways, way)
+        }
+    }
+    focus_stale := []
+    if length(ways) == 0 {
+        return false
+    }
+    # what is beside them may have changed too, and with :focus-within what
+    # is around them, up to where the two meet
+    alloc depths := [u.max(1, length(way[0]) - 1) for way in ways]
+    if (css.focus_asked() & 2) != 0 {
+        alloc d := 0
+        if length(ways) == 2 {
+            loop d < length(ways[0][0]) and d < length(ways[1][0]) and reach.same_node(ways[0][0][d], ways[1][0][d]) {
+                d += 1
+            }
+        }
+        ways := [ways[0]]
+        depths := [u.max(1, d)]
+    }
+    alloc changed := false
+    for i, way in ways {
+        alloc top := way[0][depths[i] - 1]
+        alloc was := styles_in(top, [])
+        css.restyle(way[0][:depths[i]], way[1][:depths[i]])
+        if styles_in(top, []) != was {
+            changed := true
+        }
+    }
+    if changed and now {
+        style_fresh := true
+        reflow()
+        style_fresh := false
+    } elif changed {
+        layout_stale := true
+    }
+    return changed
+}
+
+# The user goes on to the next element (by is 1) or back to the one before
+# (-1), and from the last one to the address bar.
+proc go_on(by) {
+    alloc node := reach.next(doc, focus == false ? reach_from : focus, by)
+    if node == false {
+        set_focus(false)
+        reach_from := false
+        if BAR > 0 {
+            take_address()
+        }
+        return true
+    }
+    show_focus(node)
+    return true
+}
+
+proc show_focus(node) {
+    by_key := true
+    set_focus(node)
+    if pending != false or focus == false {
+        return true
+    }
+    if is_text_field(node) and node.tag == "input" {
+        alloc was := typed.span(node)
+        typed.select_all(node)
+        tell_selection(node, was)
+    }
+    reveal(node)
+    set_status(href_of(node))
+    return true
+}
+
+# Who reads the page with their fingers has pressed the key above a cell of the Braille
+# display (tools/ui/access.omg): the keyboard goes to the thing with this number, and in
+# a text to a character of a line. tell_reader() has given the numbers below 0.
+proc go_to(id, row, col) {
+    if id == -1 or id == -2 and finding != false {
+        alloc h := id == -1 ? addr : finding
+        alloc to := aloud.place_in(h, row, col)
+        typed.select(h, to, to)
+    } elif id == -3 and chosen.caret() != none {
+        walk_to(chosen.in_row(chosen.caret(), col), false)
+    } elif doc != false {
+        alloc node := aloud.find(doc.root, proc(k) { return has_key(k, "uid") and k.uid == id })
+        if node == false { return false }
+        if focus == false or uid_of(focus) != id { show_focus(node) }
+        if row >= 0 and focus != false and uid_of(focus) == id and is_text_field(node) and lay.input_type(node) != "password" {
+            alloc was := typed.span(node)
+            alloc to := aloud.place_in(node, row, col)
+            typed.select(node, to, to)
+            tell_selection(node, was)
+        }
+    }
+    blink_at := time_ms()
+    dirty := true
+    return true
+}
+
+# Scroll until the element can be seen.
+proc reveal(node) {
+    uid_of(node)
+    settle_focus(true)
+    return reveal_places(paint.places_of(root, node))
+}
+proc reveal_places(list) {
+    if length(list) == 0 or list[0][4] {
+        return false
+    }
+    alloc x0 := list[0][0]
+    alloc y0 := list[0][1]
+    alloc x1 := list[0][2]
+    alloc y1 := list[0][3]
+    for r in list {
+        x0 := u.min(x0, r[0])
+        y0 := u.min(y0, r[1])
+        x1 := u.max(x1, r[2])
+        y1 := u.max(y1, r[3])
+    }
+    if y0 < sy or y1 > sy + view_h() {
+        sy := floor(y1 - y0 > view_h() ? y0 - 20 : (y0 + y1 - view_h()) / 2)
+    }
+    if x0 < sx or x1 > sx + view_w() {
+        sx := floor(x1 - x0 > view_w() ? x0 - 20 : (x0 + x1 - view_w()) / 2)
+    }
+    clamp_scroll()
+    dirty := true
+    return true
+}
+
+# The user clicks the element with the keyboard.
+proc click_by_key(node) {
+    if is_off(node) {
+        return true
+    }
+    alloc t := lay.input_type(node)
+    if t == "checkbox" or t == "radio" {
+        press_on(node, -1)
+    }
+    if js_live() and js_event(node, "click", true, true, mouse_props(0, 0, 0, 0), "MouseEvent") == false {
+        if t == "checkbox" {
+            node.checked := is_checked(node) == false
+        }
+        return true
+    }
+    if pending != false {
+        return true
+    }
+    return activate(node)
+}
+
+# A key while the keyboard belongs to something that is no field for text.
+# False when it has no use for it: then the page scrolls.
+proc key_on(node, name, held) {
+    alloc t := lay.input_type(node)
+    if (held & 2) != 0 {
+        return false
+    }
+    if t == "select" {
+        alloc opts := lay.options_of(node, [])
+        alloc i := chosen_at(node, opts)
+        if name == "enter" or name == "space" or (held & 4) != 0 and (name == "down" or name == "up") {
+            alloc r := paint.places_of(root, node)
+            if length(r) > 0 {
+                r := r[0]
+                open_popup(node, r[4] ? [r[0] + sx, r[1] + sy, r[2] + sx, r[3] + sy] : r)
+            }
+        } elif name == "down" or name == "right" {
+            pick_option(node, option_near(opts, i + 1, 1, i))
+        } elif name == "up" or name == "left" {
+            pick_option(node, option_near(opts, i - 1, -1, i))
+        } elif name == "home" {
+            pick_option(node, option_near(opts, 0, 1, i))
+        } elif name == "end" {
+            pick_option(node, option_near(opts, length(opts) - 1, -1, i))
+        } elif length(utf8.cps(name)) == 1 {
+            pick_option(node, option_by_letter(opts, i, name))
+        } else {
+            return false
+        }
+        return true
+    }
+    if t == "radio" and (name == "down" or name == "right" or name == "up" or name == "left") {
+        alloc all := reach.radios(doc, node)
+        alloc n := length(all)
+        for i in 0..n {
+            if reach.same_node(all[i], node) {
+                alloc to := all[(i + (name == "down" or name == "right" ? 1 : n - 1)) % n]
+                if n > 1 {
+                    show_focus(to)
+                    click_by_key(to)
+                }
+                break
+            }
+        }
+        return true
+    }
+    if name == "enter" {
+        if t == "checkbox" or t == "radio" {
+            submit(node)
+            return true
+        }
+        if t == "a" or t == "button" or t == "summary" or node.tag == "input" {
+            click_by_key(node)
+            return true
+        }
+        return false
+    }
+    if name == "space" and (held & 5) == 0 and (t == "button" or t == "summary" or node.tag == "input") {
+        # when the key comes up again
+        if t != "radio" or is_checked(node) == false {
+            click_later := node
+        }
+        return true
+    }
+    return false
+}
+
+alloc click_later := false
+
+proc is_off(node) {
+    return has_key(node, "off") and node.off
+}
+
+proc take_address() {
+    addr_focus := true
+    typed.select_all(addr)
+    end_find()
+    set_focus(false)
+    dirty := true
+    return true
+}
+
+# --- finding text on the page -----------------------------------------------------------------------
+
+alloc laid := 0                # counts how often the page was laid out
+
+proc start_find() {
+    if finding == false {
+        finding := typed.field(last_found)
+        finding.hits := []
+        finding.at := -1
+        finding.laid := laid
+        look_for(false)
+    }
+    typed.select_all(finding)
+    addr_focus := false
+    set_focus(false)
+    dirty := true
+    return true
+}
+
+alloc last_found := ""
+
+proc end_find() {
+    if finding == false {
+        return false
+    }
+    alloc hit := finding.at >= 0 and finding.at < length(finding.hits) ? finding.hits[finding.at] : false
+    finding := false
+    paint.set_marks([], -1)
+    dirty := true
+    if hit != false and length(hit) > 0 and root != false {
+        # on a link: the keyboard goes there; else Tab goes on from here
+        alloc r := hit[0]
+        alloc x := (r[0] + r[2]) / 2
+        alloc y := (r[1] + r[3]) / 2
+        alloc node := r[4] ? paint.hit(x, y, 0, 0) : paint.hit(x - sx, y - sy, sx, sy)
+        if node != false and node.tag != "label" and is_off(node) == false {
+            show_focus(node)
+        } else {
+            alloc near := paint.node_at(root, x, y)
+            if near != false {
+                uid_of(near)
+                reach_from := near
+            }
+        }
+    }
+    return true
+}
+
+# Look for the words again. `stay`: the same hit goes on being the one that
+# is looked at; else it is the first one from what can be seen on.
+proc look_for(stay) {
+    finding.hits := root == false ? [] : reach.find(paint.texts(), utf8.cps(finding.value))
+    finding.laid := laid
+    if stay == false {
+        finding.at := length(finding.hits) > 0 ? 0 : -1
+        for i, hit in finding.hits {
+            if length(hit) > 0 and (hit[0][4] or hit[0][1] >= sy) {
+                finding.at := i
+                break
+            }
+        }
+        show_hit()
+    } elif finding.at >= length(finding.hits) {
+        finding.at := length(finding.hits) - 1
+    }
+    paint.set_marks(finding.hits, finding.at)
+    dirty := true
+    return true
+}
+
+proc show_hit() {
+    if finding.at >= 0 {
+        reveal_places(finding.hits[finding.at])
+    }
+    paint.set_marks(finding.hits, finding.at)
+    dirty := true
+    return true
+}
+
+proc found_text() {
+    alloc n := length(finding.hits)
+    return n == 0 ? say.of("not found") : say.fill("{1} of {2}", [say.number(finding.at + 1), say.number(n)])
+}
+proc find_next(by) {
+    alloc n := length(finding.hits)
+    if n > 0 {
+        finding.at := (finding.at + by + n) % n
+        show_hit()
+    }
+    return true
+}
+
+proc find_key(name, held) {
+    if name == "enter" or name == "f3" or (held & 2) != 0 and (name == "g" or name == "G") {
+        return find_next((held & 1) != 0 ? -1 : 1)
+    }
+    if name == "tab" {
+        end_find()
+        if focus == false {
+            go_on((held & 1) != 0 ? -1 : 1)
+        }
+        return true
+    }
+    if name == "up" or name == "down" {
+        scroll_by(name == "up" ? -px(50) : px(50))
+        return true
+    }
+    alloc does := plan_own(finding, name, held)
+    if does != none {
+        alloc text := finding.value
+        does.run()
+        if finding.value != text {
+            last_found := finding.value
+            look_for(false)
+        }
+        dirty := true
+    }
+    return true
+}
+
+alloc find_x := 0              # where its text begins
+
+proc draw_find() {
+    if finding == false {
+        return true
+    }
+    if finding.laid != laid {
+        look_for(true)
+    }
+    alloc c := theme.color
+    alloc w := u.min(px(380), W - SB)
+    alloc h := px(36)
+    alloc x := W - SB - w
+    alloc says := finding.value == "" ? "" : found_text()
+    alloc cps := utf8.cps(says)
+    alloc room := w - ceil(font.measure(ui, cps, 0, length(cps))) - px(74)
+    alloc base := BAR + (h - ui.asc - ui.desc) // 2 + ui.asc
+    gfx.fill(x, BAR, w, h, c.head)
+    gfx.frame(x, BAR - 1, w, h + 1, 1, c.edge)
+    ui_text("Find", x + px(10), base, c.muted)
+    ui_text(says, x + w - px(10) - ceil(font.measure(ui, cps, 0, length(cps))), base, length(finding.hits) == 0 ? c.danger : c.muted)
+    alloc left := x + px(44)
+    gfx.round_rect(left, BAR + px(5), room, h - px(11), px(5), 0, c.surface)
+    gfx.round_rect(left, BAR + px(5), room, h - px(11), px(5), px(2), c.focus)
+    alloc shown := paint.with_held(utf8.cps(finding.value), finding.caret)
+    alloc l := font.line(ui, shown, 0, length(shown), font.FROM_LEFT)
+    alloc at := floor(font.caret(l, finding.caret + paint.held.caret))
+    alloc off := u.max(0, at - room + px(18))
+    gfx.clip(left + px(6), BAR + px(5), left + room - px(5), BAR + h - px(6))
+    if paint.held.cps == [] {
+        draw_picked(finding, l, left + px(8) - off, base)
+    }
+    gfx.line(l, left + px(8) - off, base, c.text)
+    find_x := left + px(8) - off
+    if paint.held.cps != [] {
+        paint.underline(l, 0, length(shown), finding.caret, find_x, base + px(2), c.text)
+    }
+    if paint_caret() {
+        gfx.fill(left + px(8) - off + at, base - ui.asc, 1, ui.asc + ui.desc, c.text)
+    }
+    gfx.unclip()
+    return true
+}
+
+# The colours of the window are those of the theme. A page is told whether it
+# is a dark one, and with a theme of high contrast it has to do with the
+# theme's colours.
+proc follow_theme() {
+    alloc c := theme.color
+    ui := font.pick(["sans-serif"], 14 * theme.now.scale, false, false)
+    if bare == false {
+        BAR := px(42)
+        SB := px(12)
+    }
+    css.set_zoom(theme.now.scale * zoom)
+    css.set_wishes(theme.now.dark, theme.now.strong ? {
+        canvas: c.window, text: c.text, link: c.accent, off: c.off, mark: c.accent, on_mark: c.on_accent, accent: c.accent
+    } : false)
+    return true
+}
+
+# The page again, with the colours and the size that the user wants now.
+proc look_again(was) {
+    if doc == false or busy or in_script > 0 {
+        return false
+    }
+    load_styles()
+    proc again(node) {
+        if node.t == 1 {
+            css.prepare_attrs(node)
+        }
+        for k in node.kids {
+            if k.t == 1 {
+                again(k)
+            }
+        }
+        return true
+    }
+    again(doc)
+    sy := floor(sy * css.zoomed(1.0) / was)
+    sx := floor(sx * css.zoomed(1.0) / was)
+    popup := false
+    stale_styles := false
+    reflow()
+    tell_size()
+    return true
+}
+
+# Pages larger (by is 1), smaller (-1) or as they were (0).
+proc zoom_by(by) {
+    alloc to := 1.0
+    if by != 0 {
+        alloc i := by > 0 ? 0 : length(ZOOMS) - 1
+        loop i > 0 and by < 0 and ZOOMS[i] >= zoom - 0.001 { i -= 1 }
+        loop i < length(ZOOMS) - 1 and by > 0 and ZOOMS[i] <= zoom + 0.001 { i += 1 }
+        to := ZOOMS[i]
+    }
+    alloc was := css.zoomed(1.0)
+    zoom := to
+    css.set_zoom(theme.now.scale * zoom)
+    look_again(was)
+    remark(say.percent(round(zoom * 100)))
+    dirty := true
+    return true
+}
+
+proc tell_size() {
+    if js_live() {
+        in_script += 1
+        dom.fire_window("resize", {}, "UIEvent")
+        in_script -= 1
+        js_after()
+    }
     return true
 }
 
@@ -1253,79 +3014,570 @@ proc is_text_field(node) {
     return t == "text" or t == "password"
 }
 
-# A key typed into a line of text: returns [characters, caret], or
-# false when the key is not one for editing.
-proc edit(cps, caret, name, held) {
-    alloc n := length(cps)
-    if caret > n {
-        caret := n
-    }
-    if name == "left" {
-        if caret > 0 {
-            caret -= 1
-        }
-        return [cps, caret]
-    }
-    if name == "right" {
-        if caret < n {
-            caret += 1
-        }
-        return [cps, caret]
-    }
-    if name == "home" {
-        return [cps, 0]
-    }
-    if name == "end" {
-        return [cps, n]
-    }
-    alloc put := []
-    if name == "backspace" {
-        if caret == 0 {
-            return [cps, caret]
-        }
-        alloc out := cps[:caret - 1]
-        for c in cps[caret:] {
-            append(out, c)
-        }
-        return [out, caret - 1]
-    }
-    if name == "delete" {
-        if caret >= n {
-            return [cps, caret]
-        }
-        alloc out2 := cps[:caret]
-        for c2 in cps[caret + 1:] {
-            append(out2, c2)
-        }
-        return [out2, caret]
-    }
-    if (held & 2) != 0 and (name == "v" or name == "V") {
-        if win != false {
-            for pc in utf8.cps(clipboard_get(win)) {
-                if pc >= 32 or pc == 10 {
-                    append(put, pc)
-                }
-            }
-        }
-    } elif (held & 6) != 0 {
-        return false
-    } elif name == "space" {
-        put := [32]
+# --- what is typed into, and what is selected -------------------------------------------------
+#
+# typed.omg does it in a field, chosen.omg in the text of the page. Here is
+# where the mouse and the keys come from.
+
+alloc board := ""              # the clipboard where there is no window
+
+proc copy_text(text) {
+    if win != false {
+        win.copy(text)
     } else {
-        alloc kc := utf8.cps(name)
-        if length(kc) != 1 {
+        board := text
+    }
+    return none
+}
+proc paste_text() { return win != false ? win.paste() : board }
+
+# What may be done in a field of the page, and in one of the browser's own.
+proc rules_of(node) {
+    alloc how := typed.allows(copy_text, paste_text)
+    how.lines := node.tag == "textarea"
+    how.fixed := has_key(node.attrs, "readonly") or is_off(node)
+    how.secret := lay.input_type(node) == "password"
+    how.rtl := css.is_rtl(node.style)
+    if how.lines {
+        how.row := proc() {
+            alloc rect := field_rect(node)
+            return rect == none ? typed.line_at(node, node.caret) : paint.row_of(node, rect, node.caret)
+        }
+    }
+    if has_key(node.attrs, "maxlength") {
+        how.most := u.to_int(node.attrs["maxlength"], -1)
+    }
+    return how
+}
+proc plan_own(field, name, held) { return typed.plan(field, name, held, typed.allows(copy_text, paste_text)) }
+
+# Copy what is selected in a field, or with none on the page, or cut it out.
+# The page is told, and may put something else on the clipboard.
+proc copy_or_cut(field, name) {
+    if js_on {
+        alloc clip := dom.new_clip(none)
+        alloc to := field != none ? field : target_of_choice()
+        if to != false and js_event(to, name, true, true, {clipboardData: clip}, "ClipboardEvent") == false {
+            alloc text := dom.clip_text(clip)
+            if text != none {
+                copy_text(text)
+            }
+            return true
+        }
+        if pending != false or js_on == false {
+            return true
+        }
+    }
+    if field == none {
+        if name == "cut" or chosen.has() == false {
             return false
         }
-        put := kc
+        copy_text(chosen.text())
+        return true
     }
-    alloc out3 := cps[:caret]
-    for c3 in put {
-        append(out3, c3)
+    if typed.has_selection(field) == false or lay.input_type(field) == "password" {
+        return false
     }
-    for c4 in cps[caret:] {
-        append(out3, c4)
+    if name == "copy" {
+        copy_text(typed.selected(field))
+        return true
     }
-    return [out3, caret + length(put)]
+    if rules_of(field).fixed {
+        return false
+    }
+    change_field(field, typed.plan(field, "x", 2, rules_of(field)))
+    return true
+}
+# The element that hears of it: the one where the selection begins.
+proc target_of_choice() {
+    alloc a := chosen.anchor()
+    alloc el := a == none ? none : chosen.element_at(doc, a)
+    return el != none ? el : (type_of(doc.body) == 6 ? doc.body : false)
+}
+# The page may take care of what is pasted.
+proc may_paste(node) {
+    if js_live() == false {
+        return true
+    }
+    return js_event(node, "paste", true, true, {clipboardData: dom.new_clip(paste_text())}, "ClipboardEvent") and pending == false
+}
+
+# Do in a field of the page what a key asks for, or an input method. The page
+# may be against it, and hears of it.
+proc change_field(node, does) {
+    alloc live := js_live()
+    alloc says := {data: does.data ?? 0, inputType: does.kind}
+    if does.kind != "" and live and (js_event(node, "beforeinput", true, true, says, "InputEvent") == false or js_live() == false) {
+        return true
+    }
+    alloc text := node.value
+    alloc was := typed.span(node)
+    does.run()
+    dirty := true
+    if rules_of(node).fixed {
+        live := false
+    }
+    if live and (node.value != text or does.of == "paste" or (does.data ?? "") != "") {
+        js_event(node, "input", true, false, {data: does.data == "" and does.of == "paste" ? 0 : does.data ?? 0, inputType: does.kind}, "InputEvent")
+    }
+    tell_selection(node, was)
+    return true
+}
+
+# A key in the field with the keyboard. False when it is not for one.
+proc key_in_field(node, name, held) {
+    if node.tag == "textarea" and (name == "up" or name == "down") and (held & 6) == 0 {
+        return row_in_field(node, name == "up" ? -1 : 1, (held & 1) != 0)
+    }
+    if node.tag == "textarea" and (name == "pageup" or name == "pagedown") and (held & 6) == 0 {
+        # as many lines as there are in it, but for one
+        alloc rect := field_rect(node)
+        alloc rows := rect == none ? 1 : floor((rect[3] - rect[1]) / paint.spot_in(node, rect, 0)[2]) - 1
+        goal_x := none
+        return row_in_field(node, (rows < 1 ? 1 : rows) * (name == "pageup" ? -1 : 1), (held & 1) != 0)
+    }
+    alloc rules := rules_of(node)
+    alloc does := typed.plan(node, name, held, rules)
+    if does == none {
+        return false
+    }
+    goal_x := none
+    if (does.of == "copy" or does.of == "cut") and rules.secret {
+        return true
+    }
+    if does.of == "copy" or does.of == "cut" {
+        return copy_or_cut(node, does.of) or true
+    }
+    if does.of == "paste" {
+        if may_paste(node) == false {
+            return true
+        }
+        # its text may be another one now
+        does := typed.plan(node, name, held, rules)
+    }
+    if does.of == "all" and may_start(node) == false {
+        return true
+    }
+    return change_field(node, does)
+}
+
+alloc goal_x := none           # where the caret wants to be in a line that is long enough, while it goes up and down
+
+proc row_in_field(node, by, more) {
+    alloc rect := field_rect(node)
+    if rect == none {
+        return true
+    }
+    alloc s := paint.spot_in(node, rect, node.caret)
+    if goal_x == none {
+        goal_x := s[0]
+    }
+    alloc was := typed.span(node)
+    alloc to := paint.place_in(node, rect, goal_x, s[1] + s[2] / 2 + by * s[2])
+    if paint.spot_in(node, rect, to)[1] == s[1] {
+        # there is none: to the beginning, or to the end
+        to := by < 0 ? 0 : length(utf8.cps(node.value))
+    }
+    typed.select(node, more and has_key(node, "anchor") ? node.anchor : (more ? node.caret : to), to)
+    tell_selection(node, was)
+    dirty := true
+    return true
+}
+
+# Where a field is on the page, or none.
+proc field_rect(node) {
+    alloc list := paint.places_of(root, node)
+    if length(list) == 0 {
+        return none
+    }
+    alloc r := list[0]
+    return r[4] ? [r[0] + sx, r[1] + sy, r[2] + sx, r[3] + sy] : r
+}
+
+# The page is told that something else is selected.
+proc tell_selection(node, was) {
+    alloc now := typed.span(node)
+    if chosen.enter(node, uid_of(node)) {
+        show_keys()
+        was := none
+    }
+    if now == was or js_on == false {
+        return true
+    }
+    if now[0] != now[1] {
+        dom.tell_later(node, "select")
+    }
+    return dom.tell_later(node, "selectionchange")
+}
+proc tell_choice() {
+    show_keys()
+    return js_on ? dom.tell_document("selectionchange") : true
+}
+
+# How often in a row the button went down at this place.
+alloc clicks := 0
+alloc click_was := [0, 0, 0]
+
+proc count_click(x, y) {
+    alloc now := time_ms()
+    alloc near := x - click_was[1] < 5 and click_was[1] - x < 5 and y - click_was[2] < 5 and click_was[2] - y < 5
+    clicks := near and now - click_was[0] < 500 ? clicks + 1 : 1
+    click_was := [now, x, y]
+    return none
+}
+# Once puts the caret there, twice takes a word, three times a paragraph.
+proc clicks_by() {
+    return (clicks - 1) % 3 + 1
+}
+
+# While the button is held after that, the selection goes to where the mouse
+# is: {what: "address", "find", "field" or "page", field, by: how it goes on
+# (as `clicks_by`), from and to: what was selected first, moved}.
+alloc picking := none
+
+# The place under the mouse in what is being selected.
+proc place_under(what, field, x, y) {
+    if what == "address" {
+        alloc l := addr_line()
+        return font.index_at(l, x - address_x() - px(10) + addr_off(l))
+    }
+    if what == "find" {
+        alloc cps := utf8.cps(field.value)
+        return font.index_at(font.line(ui, cps, 0, length(cps), font.FROM_LEFT), x - find_x)
+    }
+    if what == "field" {
+        alloc rect := field_rect(field)
+        return rect == none ? field.caret : paint.place_in(field, rect, x + sx, y - BAR + sy)
+    }
+    return chosen.at(x + sx, y - BAR + sy, sx, sy)
+}
+# What belongs together there: a word, a paragraph, or only the place.
+proc unit_under(what, field, place, by) {
+    if what == "page" {
+        return by == 1 ? chosen.unit_at(place) : (by == 2 ? chosen.word_at(place) : chosen.paragraph_at(place))
+    }
+    if by == 1 {
+        return [place, place]
+    }
+    if what == "field" and lay.input_type(field) == "password" {
+        return [0, length(utf8.cps(field.value))]
+    }
+    return by == 2 ? typed.word_at(field, place) : typed.line_at(field, place)
+}
+proc is_before(a, b) { return type_of(a) == 5 ? chosen.before(a, b) : a < b }
+
+proc begin_pick(what, field, x, y, by) {
+    alloc place := place_under(what, field, x, y)
+    if place == none {
+        return false
+    }
+    alloc [a, b] := unit_under(what, field, place, by)
+    if (mods & 1) != 0 {
+        # with Shift it goes on from where it began before
+        alloc was := what == "page" ? chosen.anchor() : (has_key(field, "anchor") ? field.anchor : field.caret)
+        if was != none {
+            picking := {what: what, field: field, by: by, from: was, to: was, moved: true}
+            return pick_to(a, b)
+        }
+    }
+    picking := {what: what, field: field, by: by, from: a, to: b, moved: by > 1}
+    return pick(a, b)
+}
+proc pick(a, b) {
+    dirty := true
+    blink_at := time_ms()
+    goal_x := none
+    if picking.what == "page" {
+        if chosen.set(a, b) {
+            tell_choice()
+        }
+        return true
+    }
+    alloc was := typed.span(picking.field)
+    typed.select(picking.field, a, b)
+    if picking.what == "field" {
+        tell_selection(picking.field, was)
+    }
+    return true
+}
+# To the unit a..b, whichever side of the first one that is on.
+proc pick_to(a, b) {
+    return is_before(a, picking.from) ? pick(picking.to, a) : pick(picking.from, is_before(b, picking.to) ? picking.to : b)
+}
+
+proc drag_pick(x, y) {
+    if picking.moved == false {
+        alloc dx := x - click_was[1]
+        alloc dy := y - click_was[2]
+        if dx < 3 and dx > -3 and dy < 3 and dy > -3 {
+            return true
+        }
+        if picking.what == "address" and typed.span(picking.field) != [picking.from, picking.to] {
+            # the click that came into the field had selected all of it
+            typed.select(picking.field, picking.from, picking.to)
+        }
+        picking.moved := true
+    }
+    if picking.what == "page" and picking.by == 1 and picking.from == picking.to {
+        alloc ends := chosen.from_to(picking.from, click_was[1] + sx, x + sx, y - BAR + sy, sx, sy)
+        if ends == none {
+            return true
+        }
+        # what `user-select: all` keeps together is taken whole, further down
+        if chosen.unit_at(ends[1]) == [ends[1], ends[1]] {
+            return pick(ends[0], ends[1])
+        }
+    }
+    alloc place := place_under(picking.what, picking.field, x, y)
+    if place == none {
+        return true
+    }
+    alloc [a, b] := unit_under(picking.what, picking.field, place, picking.by)
+    return pick_to(a, b)
+}
+
+# The mouse is held above or below the page: it rolls, and more is selected.
+proc roll_pick(now) {
+    if picking == none or picking.what != "page" or picking.moved == false or now - rolled_at < 30 {
+        return none
+    }
+    alloc by := my < BAR ? my - BAR : (my >= H ? my - H + 1 : 0)
+    if my >= strip_top() and by == 0 {
+        by := px(10)
+    }
+    if by == 0 {
+        return none
+    }
+    rolled_at := now
+    alloc was := sy
+    scroll_by(u.max(-px(60), u.min(px(60), by)))
+    if sy != was {
+        drag_pick(mx, my)
+    }
+    return none
+}
+alloc rolled_at := 0
+
+# Something is selected from here on: the page may be against it.
+proc may_start(node) {
+    return js_live() == false or node == false or (js_event(node, "selectstart", true, true, {}, "Event") and pending == false)
+}
+
+# May the text at this place of the window be selected?
+proc may_pick(x, y) {
+    if root == false or doc == false {
+        return false
+    }
+    alloc node := paint.node_at(root, x + sx, y - BAR + sy)
+    if node != false and node.t != 1 {
+        return chosen.is_aside(node) == false
+    }
+    return node == false or has_key(node, "style") == false or css.get(node.style, "user-select") != "none"
+}
+
+# A key for the text of the page. True when it was one. `walking` says that
+# there is a caret in it, which F7 brings and takes away.
+alloc walking := false
+
+proc key_in_page(name, held) {
+    alloc more := (held & 1) != 0
+    alloc ctrl := (held & 2) != 0
+    if doc == false or root == false or (held & 4) != 0 {
+        return false
+    }
+    if ctrl and (name == "a" or name == "A") {
+        if may_start(type_of(doc.body) == 6 ? doc.body : false) == false {
+            return true
+        }
+        if chosen.is_empty() == false and chosen.set(chosen.first(), chosen.last()) {
+            tell_choice()
+        }
+        dirty := true
+        return true
+    }
+    if ctrl and (name == "c" or name == "C" or name == "insert") {
+        copy_or_cut(none, "copy")
+        return true
+    }
+    if chosen.is_empty() or walking == false and (more == false or chosen.has() == false) {
+        return false
+    }
+    if walking and ctrl == false and more == false and name == "enter" {
+        alloc link := chosen.link_at(chosen.caret())
+        if link != false {
+            click_by_key(link)
+        }
+        return link != false
+    }
+    if chosen.caret() == none {
+        begin_walk()
+    }
+    if walking and ctrl == false and (name == "h" or name == "H") {
+        return next_heading(more ? -1 : 1, 0)
+    }
+    if walking and ctrl == false and name in ["1", "2", "3", "4", "5", "6"] {
+        return next_heading(1, u.to_int(name, 0))
+    }
+    alloc spot := chosen.spot(chosen.caret())
+    if spot == none {
+        return false
+    }
+    if (name == "up" or name == "down" or name == "pageup" or name == "pagedown") and goal_x == none {
+        goal_x := spot[0]
+    }
+    alloc to := none
+    if name == "pageup" or name == "pagedown" {
+        alloc by := (view_h() - px(60)) * (name == "pageup" ? -1 : 1)
+        to := chosen.at(goal_x, spot[1] + by, sx, sy)
+    } else {
+        to := chosen.go(chosen.caret(), name, ctrl, goal_x)
+        if to != none and name != "up" and name != "down" {
+            goal_x := none
+        }
+    }
+    if to == none {
+        return false
+    }
+    return walk_to(to, more)
+}
+
+# Put the caret of the page there; with `more` the selection goes with it.
+proc walk_to(to, more) {
+    if chosen.set(more ? chosen.anchor() : to, to) {
+        tell_choice()
+    }
+    blink_at := time_ms()
+    dirty := true
+    if focus != false and more == false {
+        set_focus(false)
+    }
+    # Tab goes on from here
+    alloc near := chosen.element_at(doc, to)
+    if near != none {
+        uid_of(near)
+        reach_from := near
+    }
+    alloc spot := chosen.spot(to)
+    if spot != none {
+        reveal_places([[spot[0], spot[1], spot[0] + 1, spot[2], spot[3]]])
+    }
+    return true
+}
+
+# The caret comes to what has the keyboard, or to the first text in sight.
+proc begin_walk() {
+    if chosen.caret() != none {
+        return none
+    }
+    alloc r := focus == false ? [] : paint.places_of(root, focus)
+    alloc to := length(r) > 0 ? chosen.at(r[0][0] + 1, r[0][1] + 1, sx, sy) : chosen.at(sx, sy + px(4), sx, sy)
+    if to != none {
+        chosen.set(to, to)
+        tell_choice()
+    }
+    return none
+}
+proc walk_or_not() {
+    walking := walking == false
+    if walking {
+        if chosen.is_empty() == false {
+            begin_walk()
+        }
+        if focus != false and is_text_field(focus) == false {
+            set_focus(false)
+        }
+    }
+    blink_at := time_ms()
+    remark(say.of(walking ? "The arrow keys move a caret through the page (F7 to stop)" : "The arrow keys roll the page"))
+    dirty := true
+    return true
+}
+
+# --- headings ---------------------------------------------------------------------------------
+
+# A list of them, to go to one: each a little further in than the one it
+# belongs to. The one that the user is reading under is marked.
+proc list_headings() {
+    alloc list := doc == false or root == false ? [] : aloud.headings(doc)
+    if length(list) == 0 {
+        return remark(say.of("This page has no headings"))
+    }
+    leave_addr()
+    alloc least := list[0].level
+    for h in list {
+        least := u.min(least, h.level)
+    }
+    alloc opts := []
+    alloc w := px(200)
+    alloc at := 0
+    for i, h in list {
+        alloc deep := u.min(h.level - least, 8)
+        append(opts, {t: 1, tag: "option", attrs: {label: h.name}, kids: [], deep: deep, level: h.level, goes: h.node})
+        alloc cps := utf8.cps(h.name)
+        w := u.max(w, ceil(font.measure(ui, cps, 0, length(cps))) + 16 + deep * px(16))
+        uid_of(h.node)
+        alloc r := paint.places_of(root, h.node)
+        if length(r) > 0 and r[0][1] <= sy + px(40) {
+            at := i
+        }
+    }
+    w := u.min(w, view_w() - px(40))
+    popup := [none, say.from_right() ? W - px(20) - w : px(20), BAR + px(10), w, opts, 0, at]
+    popup_show()
+    set_status(say.of("Headings: Enter goes there"))
+    dirty := true
+    return true
+}
+
+# The heading comes to the top, and Tab goes on from there. Who has a caret
+# in the page or hears it read has the caret there.
+proc go_to_heading(node) {
+    uid_of(node)
+    set_focus(false)
+    reach_from := node
+    alloc r := paint.places_of(root, node)
+    if length(r) > 0 and r[0][4] == false {
+        sy := floor(r[0][1]) - px(8)
+        clamp_scroll()
+    }
+    if win != false and win.reader() != 0 {
+        walking := true
+    }
+    alloc to := walking ? chosen.start_of(doc, node) : none
+    if to != none {
+        goal_x := none
+        walk_to(to, false)
+    }
+    set_status("")
+    dirty := true
+    return true
+}
+
+# The next heading behind the caret, or the one before it; of one level, or
+# of any with 0.
+proc next_heading(by, level) {
+    alloc at := chosen.caret()
+    alloc to := none
+    for h in aloud.headings(doc) {
+        if level > 0 and h.level != level {
+            continue
+        }
+        alloc p := chosen.start_of(doc, h.node)
+        if p == none or at == none {
+            continue
+        }
+        if by > 0 and chosen.before(at, p) {
+            to := h.node
+            break
+        }
+        if by < 0 and chosen.before(p, at) {
+            to := h.node
+        }
+    }
+    if to == none {
+        return remark(say.of(by > 0 ? "There is no such heading further down" : "There is no such heading further up"))
+    }
+    return go_to_heading(to)
 }
 
 # --- what the user does -----------------------------------------------------------------------
@@ -1346,27 +3598,69 @@ proc key(name, held) {
     alloc ctrl := (held & 2) != 0
     alloc alt := (held & 4) != 0
     if ctrl and (name == "q" or name == "Q") {
-        running := false
-        io.stop()
+        if may_leave() == false {
+            return true
+        }
+        leave()
         return true
     }
+    if name == "f7" {
+        return walk_or_not()
+    }
     if ctrl and (name == "l" or name == "L") {
-        addr_focus := true
-        addr_all := true
-        addr_caret := length(addr)
-        set_focus(false)
-        dirty := true
+        popup := false
+        return take_address()
+    }
+    if ctrl and (name == "f" or name == "F") or name == "f3" and finding == false {
+        popup := false
+        return start_find()
+    }
+    if ctrl and (name == "+" or name == "=" or name == "-" or name == "0") {
+        return zoom_by(name == "0" ? 0 : (name == "-" ? -1 : 1))
+    }
+    if ctrl and (name == "n" or name == "N") {
+        # with Shift one that keeps nothing
+        return new_window("about:home", net.ask("page", ""), (held & 1) != 0, false)
+    }
+    if ctrl and (name == "d" or name == "D") {
+        return mark_page()
+    }
+    if ctrl and (name == "b" or name == "B") {
+        leave_addr()
+        go("about:bookmarks", net.ask("page", ""), 0, 0)
+        return true
+    }
+    if ctrl and (name == "j" or name == "J") {
+        leave_addr()
+        go("about:downloads", net.ask("page", ""), 0, 0)
+        return true
+    }
+    if ctrl and (name == "s" or name == "S") {
+        save_page()
+        return true
+    }
+    if ctrl and (held & 1) != 0 and (name == "h" or name == "H") {
+        popup := false
+        return list_headings()
+    }
+    if ctrl and (name == "h" or name == "H") {
+        leave_addr()
+        go("about:history", net.ask("page", ""), 0, 0)
         return true
     }
     if name == "f5" or (ctrl and (name == "r" or name == "R")) {
+        leave_addr()
         reload()
         return true
     }
-    if alt and name == "left" {
+    # back is where the text comes from
+    if alt and name == (say.from_right() ? "right" : "left") {
+        leave_addr()
         go_back()
         return true
     }
-    if alt and name == "right" {
+    if alt and name == (say.from_right() ? "left" : "right") {
+        leave_addr()
         go_forward()
         return true
     }
@@ -1376,8 +3670,13 @@ proc key(name, held) {
         } elif busy {
             halt := true
             io.stop()
+        } elif finding != false {
+            end_find()
+        } elif addr_focus and length(found) > 0 {
+            found := []
+            found_at := -1
         } elif addr_focus {
-            addr_focus := false
+            leave_addr()
             set_addr(page_url)
         } else {
             set_focus(false)
@@ -1385,35 +3684,37 @@ proc key(name, held) {
         dirty := true
         return true
     }
+    if popup != false {
+        return popup_key(name)
+    }
+    if finding != false {
+        return find_key(name, held)
+    }
     if addr_focus {
         if name == "enter" {
-            alloc typed := utf8.encode(addr)
-            addr_focus := false
-            go(url.from_typed(typed), net.ask("page", ""), 0, 0)
+            alloc says := addr.value
+            leave_addr()
+            go(url.from_typed(says), net.ask("page", ""), 0, 0)
             return true
         }
-        if ctrl and (name == "a" or name == "A") {
-            addr_all := true
+        if name == "tab" {
+            addr_focus := false
+            set_addr(page_url)
+            return go_on((held & 1) != 0 ? -1 : 1)
+        }
+        if (name == "down" or name == "up") and length(found) > 0 {
+            found_at := (found_at + (name == "down" ? 1 : length(found) - 1 + (found_at < 0 ? 1 : 0))) % length(found)
+            set_addr(found[found_at][0])
             dirty := true
             return true
         }
-        if ctrl and (name == "c" or name == "C") {
-            if win != false {
-                clipboard_set(win, utf8.encode(addr))
+        alloc does := plan_own(addr, name, held)
+        if does != none {
+            alloc text := addr.value
+            does.run()
+            if addr.value != text {
+                find_visits()
             }
-            return true
-        }
-        alloc base := addr
-        alloc caret := addr_caret
-        if addr_all and name != "left" and name != "right" and name != "home" and name != "end" {
-            base := []
-            caret := 0
-        }
-        alloc r := edit(base, caret, name, held)
-        if r != false {
-            addr := r[0]
-            addr_caret := r[1]
-            addr_all := false
             dirty := true
         }
         return true
@@ -1435,53 +3736,54 @@ proc key(name, held) {
                 }
             }
             if pending == false and js_on {
-                js_event(kt, "keyup", true, true, key_props(name, held), "KeyboardEvent")
+                # to the element that has the keyboard now
+                alloc now := focus != false ? focus : (type_of(doc.body) == 6 ? doc.body : kt)
+                if js_event(now, "keyup", true, true, key_props(name, held), "KeyboardEvent") == false {
+                    click_later := false
+                }
             }
+            click_now()
             return true
         }
     }
-    return key_default(name, held)
+    key_default(name, held)
+    return click_now()
+}
+
+proc click_now() {
+    alloc node := click_later
+    click_later := false
+    if node != false and pending == false {
+        click_by_key(node)
+    }
+    return true
 }
 
 # What a key does when the page has not said otherwise.
 proc key_default(name, held) {
+    if name == "tab" {
+        return (held & 6) == 0 ? go_on((held & 1) != 0 ? -1 : 1) : true
+    }
     if focus != false and is_text_field(focus) {
         if name == "enter" and focus.tag != "textarea" {
             submit(focus)
             return true
         }
-        if name == "tab" {
-            set_focus(false)
-            return true
-        }
-        alloc cps := utf8.cps(focus.value)
-        alloc r2 := false
-        if name == "enter" {
-            alloc out := cps[:focus.caret]
-            append(out, 10)
-            for c in cps[focus.caret:] {
-                append(out, c)
-            }
-            r2 := [out, focus.caret + 1]
-        } else {
-            r2 := edit(cps, focus.caret, name, held)
-        }
-        if r2 != false {
-            alloc before := focus.value
-            focus.value := utf8.encode(r2[0])
-            focus.caret := r2[1]
-            dirty := true
-            if js_live() and focus.value != before {
-                js_event(focus, "input", true, false, {data: 0, inputType: "insertText"}, "InputEvent")
-            }
+        if key_in_field(focus, name, held) {
             return true
         }
     }
-    alloc page := view_h() - 60
+    if focus != false and is_text_field(focus) == false and key_on(focus, name, held) {
+        return true
+    }
+    if key_in_page(name, held) {
+        return true
+    }
+    alloc page := view_h() - px(60)
     if name == "down" {
-        scroll_by(50)
+        scroll_by(px(50))
     } elif name == "up" {
-        scroll_by(-50)
+        scroll_by(-px(50))
     } elif name == "pagedown" or (name == "space" and (held & 1) == 0) {
         scroll_by(page)
     } elif name == "pageup" or name == "space" {
@@ -1491,11 +3793,11 @@ proc key_default(name, held) {
     } elif name == "end" {
         scroll_by(doc_h)
     } elif name == "left" {
-        sx -= 50
+        sx -= px(50)
         clamp_scroll()
         dirty := true
     } elif name == "right" {
-        sx += 50
+        sx += px(50)
         clamp_scroll()
         dirty := true
     } elif name == "backspace" {
@@ -1506,7 +3808,7 @@ proc key_default(name, held) {
 
 # What the mouse is over: the link, button or field, or false.
 proc under(x, y) {
-    if y < BAR or x >= W - SB {
+    if y < BAR or x >= W - SB or y >= strip_top() {
         return false
     }
     return paint.hit(x, y - BAR, sx, sy)
@@ -1533,28 +3835,45 @@ proc moved(x, y) {
         return true
     }
     if popup != false {
+        if popup_row(x, y) >= 0 {
+            popup[6] := popup_row(x, y)
+        }
         dirty := true
         set_cursor("arrow")
         return true
     }
-    if y < BAR {
-        if x >= 108 {
+    if picking != none and picking.what != "page" and picking.what != "field" {
+        return drag_pick(x, y)
+    }
+    if y < BAR and picking == none {
+        alloc along := in_bar(x)
+        if star != none and along >= W - px(10 + STAR) and along < W - px(10) {
+            set_cursor("hand")
+        } elif along >= px(ADDRESS) {
             set_cursor("text")
         } else {
             set_cursor("arrow")
         }
-        set_status("")
+        set_status(stays)
+        return true
+    }
+    if y >= strip_top() and picking == none {
+        dirty := true                # its buttons show where the mouse is
+        set_cursor("arrow")
         return true
     }
     if js_live() {
         js_move(x, y)
     }
+    if picking != none {
+        return drag_pick(x, y)
+    }
     alloc node := under(x, y)
     hover := node
     if node == false {
-        set_cursor("arrow")
+        set_cursor(paint.is_text(x, y - BAR, sx, sy) ? "text" : "arrow")
         if busy == false {
-            set_status("")
+            set_status(stays)
         }
         return true
     }
@@ -1564,23 +3883,23 @@ proc moved(x, y) {
         set_status(link)
     } elif is_text_field(node) {
         set_cursor("text")
-        set_status("")
+        set_status(stays)
     } elif node.tag == "button" or node.tag == "summary" or node.tag == "select" or node.tag == "label" or node.tag == "input" {
         set_cursor("hand")
-        set_status("")
+        set_status(stays)
     } else {
         set_cursor("arrow")
-        set_status("")
+        set_status(stays)
     }
     return true
 }
 
-proc open_popup(node) {
+# The list of a <select>, below the rectangle r of the page.
+proc open_popup(node, r) {
     alloc opts := lay.options_of(node, [])
     if length(opts) == 0 {
         return false
     }
-    alloc r := paint.last_hit()
     alloc w := r[2] - r[0]
     for o in opts {
         alloc cps := utf8.cps(lay.option_label(o))
@@ -1599,8 +3918,131 @@ proc open_popup(node) {
             py := BAR
         }
     }
-    popup := [node, px, py, floor(w), opts, 0]
+    popup := [node, px, py, floor(w), opts, 0, chosen_at(node, opts)]
+    popup_show()
     dirty := true
+    return true
+}
+
+# How many rows of it there is room for.
+proc popup_room() {
+    return (H - popup[2] - 4) // (ui.asc + ui.desc + 6)
+}
+
+# The row at a place in the window, or -1.
+proc popup_row(x, y) {
+    if x < popup[1] or x >= popup[1] + popup[3] or y < popup[2] + 1 {
+        return -1
+    }
+    alloc i := (y - popup[2] - 1) // (ui.asc + ui.desc + 6) + popup[5]
+    return i < length(popup[4]) ? i : -1
+}
+
+# Scroll so that the row the keys are at can be seen.
+proc popup_show() {
+    if popup[6] < popup[5] {
+        popup[5] := popup[6]
+    }
+    if popup[6] >= popup[5] + popup_room() {
+        popup[5] := popup[6] - popup_room() + 1
+    }
+    if popup[5] < 0 {
+        popup[5] := 0
+    }
+    return true
+}
+
+proc popup_key(name) {
+    alloc n := length(popup[4])
+    alloc i := popup[6]
+    if name == "enter" or name == "space" or name == "tab" {
+        alloc [node, opts] := [popup[0], popup[4]]
+        popup := false
+        if node == none {
+            go_to_heading(opts[i].goes)
+        } else {
+            pick_option(node, i)
+        }
+    } elif name == "down" or name == "right" {
+        popup[6] := option_near(popup[4], i + 1, 1, i)
+    } elif name == "up" or name == "left" {
+        popup[6] := option_near(popup[4], i - 1, -1, i)
+    } elif name == "pagedown" {
+        popup[6] := option_near(popup[4], u.min(i + popup_room() - 1, n - 1), -1, i)
+    } elif name == "pageup" {
+        popup[6] := option_near(popup[4], u.max(i - popup_room() + 1, 0), 1, i)
+    } elif name == "home" {
+        popup[6] := option_near(popup[4], 0, 1, i)
+    } elif name == "end" {
+        popup[6] := option_near(popup[4], n - 1, -1, i)
+    } else {
+        popup[6] := option_by_letter(popup[4], i, name)
+    }
+    if popup != false {
+        popup_show()
+    }
+    dirty := true
+    return true
+}
+
+proc can_pick(o) {
+    return has_key(o.attrs, "disabled") == false
+}
+
+# The option that a <select> shows, by its number.
+proc chosen_at(node, opts) {
+    if has_key(node, "sel") and node.sel < length(opts) {
+        return node.sel
+    }
+    for i, o in opts {
+        if has_key(o.attrs, "selected") {
+            return i
+        }
+    }
+    return 0
+}
+
+# The first one from `i` on that can be chosen, or `other`.
+proc option_near(opts, i, by, other) {
+    loop i >= 0 and i < length(opts) {
+        if can_pick(opts[i]) {
+            return i
+        }
+        i += by
+    }
+    return other
+}
+
+# The next one that begins with the letter of a key.
+proc option_by_letter(opts, i, name) {
+    alloc key := utf8.cps(name)
+    if length(key) == 1 {
+        for k in 1..length(opts) + 1 {
+            alloc o := opts[(i + k) % length(opts)]
+            alloc says := utf8.cps(lay.option_label(o))
+            if can_pick(o) and length(says) > 0 and unicode.small(says[0]) == unicode.small(key[0]) {
+                return (i + k) % length(opts)
+            }
+        }
+    }
+    return i
+}
+
+proc pick_option(node, i) {
+    if node == none {
+        # it is the list of the headings
+        return false
+    }
+    alloc had := chosen_at(node, lay.options_of(node, []))
+    if i == had {
+        return true
+    }
+    node.sel := i
+    dirty := true
+    if js_live() {
+        js_event(node, "input", true, false, {}, "Event")
+        js_event(node, "change", true, false, {}, "Event")
+    }
     return true
 }
 
@@ -1640,32 +4082,23 @@ proc labelled(node) {
 # was pressed, so there is no place in the text to aim for.
 proc press_on(node, x) {
     alloc tag := node.tag
+    if is_off(node) {
+        return true
+    }
     if is_text_field(node) {
         set_focus(node)
-        if tag == "input" and x >= 0 {
+        if x >= 0 and focus != false and uid_of(focus) == uid_of(node) {
             # the caret goes where the click was
-            alloc r := paint.last_hit()
-            alloc f := lay.font_of(node.style)
-            alloc cps := utf8.cps(node.value)
-            alloc want2 := x + sx - r[0] - 4
-            alloc k2 := 0
-            alloc acc2 := 0
-            loop k2 < length(cps) {
-                alloc a2 := font.advance(f, cps[k2])
-                if acc2 + a2 / 2 > want2 {
-                    break
-                }
-                acc2 := acc2 + a2
-                k2 := k2 + 1
-            }
-            node.caret := k2
+            begin_pick("field", node, x, my, clicks_by())
         }
         return true
     }
-    set_focus(false)
+    if tag != "label" {
+        set_focus(node)
+    }
     if tag == "select" {
         if x >= 0 {
-            open_popup(node)
+            open_popup(node, paint.last_hit())
         }
         return true
     }
@@ -1698,78 +4131,80 @@ proc mouse_down(x, y, button) {
     mx := x
     my := y
     blink_at := time_ms()
+    if button == 2 {
+        press := under(x, y)
+    }
     if button != 1 {
         return true
     }
+    count_click(x, y)
+    picking := none
+    if compose.click(x, y) {
+        return true
+    }
+    compose.finish()
     if popup != false {
-        alloc row := ui.asc + ui.desc + 6
-        if x >= popup[1] and x < popup[1] + popup[3] and y >= popup[2] + 1 {
-            alloc i := (y - popup[2] - 1) // row + popup[5]
-            if i < length(popup[4]) {
-                alloc chose := popup[0]
-                alloc had := -1
-                if has_key(chose, "sel") {
-                    had := chose.sel
-                }
-                chose.sel := i
-                popup := false
-                dirty := true
-                if js_live() and had != i {
-                    js_event(chose, "input", true, false, {}, "Event")
-                    js_event(chose, "change", true, false, {}, "Event")
-                }
-                return true
-            }
+        alloc i := popup_row(x, y)
+        alloc [node, opts] := [popup[0], popup[4]]
+        alloc may := i >= 0 and can_pick(opts[i])
+        if may or i < 0 {
+            popup := false
         }
-        popup := false
+        if may and node == none {
+            go_to_heading(opts[i].goes)
+        } elif may {
+            pick_option(node, i)
+        }
         dirty := true
+        return true
+    }
+    if addr_focus and length(found) > 0 and x >= found_left() and x < found_left() + W - px(ADDRESS + 10) and y >= found_top() and y < found_top() + length(found) * found_row() {
+        alloc page := found[(y - found_top()) // found_row()][0]
+        leave_addr()
+        go(page, net.ask("page", ""), 0, 0)
         return true
     }
     if y < BAR {
         set_focus(false)
-        if x < 36 {
-            addr_focus := false
+        alloc along := in_bar(x)
+        if along < px(36) {
+            leave_addr()
             go_back()
-        } elif x < 66 {
-            addr_focus := false
+        } elif along < px(66) {
+            leave_addr()
             go_forward()
-        } elif x < 104 {
-            addr_focus := false
+        } elif along < px(104) {
+            leave_addr()
             if busy {
                 halt := true
                 io.stop()
             } else {
                 reload()
             }
+        } elif star != none and along >= W - px(10 + STAR) {
+            leave_addr()
+            mark_page()
         } else {
             if addr_focus == false {
-                addr_focus := true
-                addr_all := true
-                addr_caret := length(addr)
+                # all of it, unless the mouse is held and goes on
+                enter_addr()
+                alloc at := place_under("address", addr, x, y)
+                picking := {what: "address", field: addr, by: 1, from: at, to: at, moved: false}
             } else {
-                # put the caret where the click was
-                addr_all := false
-                alloc want := x - 118
-                alloc k := 0
-                alloc acc := 0
-                loop k < length(addr) {
-                    alloc a := font.advance(ui, addr[k])
-                    if acc + a / 2 > want {
-                        break
-                    }
-                    acc := acc + a
-                    k := k + 1
-                }
-                addr_caret := k
+                begin_pick("address", addr, x, y, clicks_by())
             }
         }
         dirty := true
         return true
     }
     if addr_focus {
-        addr_focus := false
+        leave_addr()
         set_addr(page_url)
         dirty := true
+    }
+    if y >= strip_top() {
+        press_strip(x, y)
+        return true
     }
     if x >= W - SB {
         alloc t := thumb()
@@ -1777,9 +4212,9 @@ proc mouse_down(x, y, button) {
             if y >= t[0] and y < t[0] + t[1] {
                 drag := y - t[0]
             } elif y < t[0] {
-                scroll_by(0 - (view_h() - 60))
+                scroll_by(0 - (view_h() - px(60)))
             } else {
-                scroll_by(view_h() - 60)
+                scroll_by(view_h() - px(60))
             }
             dirty := true
         }
@@ -1803,7 +4238,24 @@ proc mouse_down(x, y, button) {
     alloc node := under(x, y)
     press := node
     if node == false {
-        set_focus(false)
+        if (mods & 1) == 0 or chosen.anchor() == none {
+            set_focus(false)
+        }
+        alloc near := root == false ? false : paint.node_at(root, x + sx, y - BAR + sy)
+        if may_pick(x, y) {
+            if may_start(near) == false {
+                return true
+            }
+            begin_pick("page", none, x, y, clicks_by())
+        }
+        # Tab goes on from what was clicked
+        if near != false and near.t != 1 {
+            near := chosen.anchor() == none ? false : chosen.element_at(doc, chosen.anchor()) ?? false
+        }
+        if near != false {
+            uid_of(near)
+            reach_from := near
+        }
         return true
     }
     press_on(node, x)
@@ -1818,14 +4270,29 @@ proc mouse_up(x, y, button) {
         dirty := true
         return true
     }
+    if picking != none {
+        alloc own := picking.what == "address" or picking.what == "find"
+        picking := none
+        if own {
+            return true
+        }
+    }
     if js_live() and y >= BAR {
         alloc jt := js_target(x, y)
         alloc down := js_down
         js_down := false
         if jt != false {
             js_event(jt, "mouseup", true, true, mouse_props(x, y, button, 0), "MouseEvent")
+            if pending == false and js_on and button == 2 and js_event(jt, "auxclick", true, true, mouse_props(x, y, button, 0), "MouseEvent") == false {
+                press := false
+                return true
+            }
             if pending == false and js_on and button == 1 and down != false and has_key(down, "nid") and has_key(jt, "nid") and down.nid == jt.nid {
-                if js_event(jt, "click", true, true, mouse_props(x, y, button, 0), "MouseEvent") == false {
+                alloc goes := js_event(jt, "click", true, true, mouse_props(x, y, button, 0), "MouseEvent")
+                if clicks == 2 and pending == false and js_on {
+                    js_event(jt, "dblclick", true, true, mouse_props(x, y, button, 0), "MouseEvent")
+                }
+                if goes == false {
                     press := false
                     return true
                 }
@@ -1836,7 +4303,7 @@ proc mouse_up(x, y, button) {
             }
         }
     }
-    if button != 1 or press == false {
+    if (button != 1 and button != 2) or press == false {
         return true
     }
     alloc node := under(x, y)
@@ -1845,16 +4312,29 @@ proc mouse_up(x, y, button) {
     if node == false or uid_of(node) != uid_of(was) {
         return true
     }
+    if button == 2 {
+        # the middle button opens a link in a window of its own
+        alloc link := href_of(node)
+        return link == "" or u.starts_with(link, "javascript:") ? true : open_window(link, ask_for("page", node))
+    }
     return activate(node)
 }
 
 # What a click on a link, a button or a field does.
 proc activate(node) {
+    if is_off(node) {
+        return true
+    }
     if node.tag == "a" and has_key(node.attrs, "href") and u.starts_with(u.lower(u.trim(node.attrs["href"])), "javascript:") {
         if js_on {
-            alloc code := u.trim(node.attrs["href"])
-            js_run(bytes_to_string(url.unescape_bytes(code[11:])))
+            alloc code := bytes_to_string(url.unescape_bytes(u.trim(node.attrs["href"])[11:]))
+            if csp.may_run("link", code, node) {
+                js_run(code)
+            }
         }
+        return true
+    }
+    if node.tag == "a" and has_key(node.attrs, "href") and wants_saving(node) {
         return true
     }
     if node.tag == "input" and js_live() {
@@ -1869,9 +4349,14 @@ proc activate(node) {
     if link != "" {
         alloc p := url.parse(link)
         if p != false and (p.scheme == "http" or p.scheme == "https" or p.scheme == "file" or p.scheme == "about" or p.scheme == "data") {
-            go(link, ask_for("page", node), 0, 0)
+            alloc apart := (mods & 3) != 0 and in_script == 0   # with Shift or Ctrl
+            if apart or wants_window(node, node) {
+                open_window(link, ask_for("page", node))
+            } else {
+                go(link, ask_for("page", node), 0, 0)
+            }
         } else {
-            set_status("The browser cannot open " + link)
+            remark(say.fill("The browser cannot open {1}", [link]))
         }
         return true
     }
@@ -1932,17 +4417,124 @@ proc resized(w, h) {
     popup := false
     reflow()
     dirty := true
-    if js_live() {
-        in_script += 1
-        dom.fire_window("resize", {}, "UIEvent")
-        in_script -= 1
-        js_after()
+    tell_size()
+    return true
+}
+
+# Is this key for the page, and not one that makes the browser do something?
+proc is_for_page(name, held) { return (held & 6) == 0 and name != "escape" and not (length(name) > 1 and u.starts_with(name, "f")) }
+# --- text from an input method (compose.omg) ----------------------------------------------------------
+
+alloc write_with := ""         # for testing: the method, where there is no window to ask
+
+proc compose_host() {
+    return {at: writes_at, hold: hold_text, spot: held_spot, type_in: type_text, room: list_room, again: draw_again}
+}
+
+# What text is typed into.
+proc writes_at() {
+    if popup != false {
+        return ""
     }
+    if finding != false {
+        return "find"
+    }
+    if addr_focus {
+        return "address"
+    }
+    return focus != false and is_text_field(focus) and lay.input_type(focus) != "password" ? f"{uid_of(focus)}" : ""
+}
+
+proc hold_text(cps, caret, parts) {
+    if length(cps) > 0 {
+        # it takes the place of what is selected
+        alloc field := finding != false ? finding : (addr_focus ? addr : focus)
+        if field != false and typed.has_selection(field) {
+            typed.put(field, [], "", typed.allows(copy_text, paste_text))
+            if finding != false {
+                look_for(false)
+            }
+        }
+    }
+    paint.set_held(cps, caret, parts)
+    dirty := true
+    return true
+}
+
+proc held_spot(i) {
+    if finding != false {
+        alloc cps := paint.with_held(utf8.cps(finding.value), finding.caret)
+        alloc l := font.line(ui, cps, 0, length(cps), font.FROM_LEFT)
+        return [find_x + floor(font.caret(l, finding.caret + i)), BAR, 1, px(36)]
+    }
+    if addr_focus {
+        alloc l := addr_line()
+        return [address_x() + px(10) - addr_off(l) + floor(font.caret(l, addr.caret + i)), 0, 1, BAR]
+    }
+    alloc list := paint.places_of(root, focus)
+    if length(list) == 0 {
+        return [0, BAR, 1, 0]
+    }
+    alloc s := paint.spot_in(focus, list[0], focus.caret + i)
+    alloc r := seen_at(list[0])
+    return [r[0] + floor(s[0]) - list[0][0], r[1] + floor(s[1]) - list[0][1], 1, ceil(s[2])]
+}
+
+proc type_text(text) {
+    dirty := true
+    if finding != false or addr_focus {
+        for c in utf8.cps(text) {
+            key(c == 32 ? "space" : utf8.encode([c]), 0)
+        }
+        return true
+    }
+    alloc node := focus
+    alloc live := js_live()
+    if live {
+        js_event(node, "compositionstart", true, true, {data: ""}, "CompositionEvent")
+        js_event(node, "compositionupdate", true, false, {data: text}, "CompositionEvent")
+    }
+    typed.put(node, utf8.cps(text), "type", rules_of(node))
+    if live and js_live() {
+        js_event(node, "input", true, false, {data: text, inputType: "insertCompositionText", isComposing: true}, "InputEvent")
+        js_event(node, "compositionend", true, false, {data: text}, "CompositionEvent")
+    }
+    return true
+}
+
+proc list_room() {
+    return [0, 0, W, H]
+}
+
+proc draw_again() {
+    dirty := true
     return true
 }
 
 proc handle(ev) {
     alloc kind := ev[0]
+    if kind == "down" or (kind == "key" and not (ev[1] in ["q", "Q"])) {
+        leaving := false
+    }
+    if kind == "down" or kind == "key" {
+        heard_that()
+    }
+    touched := touched or kind == "down" or kind == "key"
+    if kind == "down" or kind == "up" or kind == "key" {
+        mods := ev[length(ev) - 1]
+        # what is meant for the browser itself is not for the page
+        if kind == "down" {
+            on_page := ev[1] < W - SB and ev[2] >= BAR and ev[2] < strip_top()
+        }
+        if kind == "key" ? is_for_page(ev[1], ev[2]) and addr_focus == false : on_page {
+            acted := time_ms()
+            if kind != "up" {        # that is a part of the same click
+                had_window := false
+                had_file := false
+                uninvited := 0
+            }
+        }
+    }
     if kind == "move" {
         moved(ev[1], ev[2])
     } elif kind == "wheel" {
@@ -1954,23 +4546,70 @@ proc handle(ev) {
             if popup[5] < 0 {
                 popup[5] := 0
             }
+            popup[6] := popup_row(mx, my)
             dirty := true
+        } elif compose.wheel(ev[3], mx, my) {
+            dirty := true
+        } elif length(ev) > 4 and (ev[4] & 2) != 0 {
+            zoom_by(ev[3] > 0 ? 1 : -1)
         } else {
-            scroll_by(-ev[3] * 80)
+            scroll_by(-ev[3] * px(80))
         }
     } elif kind == "down" {
+        keys_last := false
+        by_key := false
         mouse_down(ev[1], ev[2], ev[3])
     } elif kind == "up" {
         mouse_up(ev[1], ev[2], ev[3])
     } elif kind == "key" {
-        key(ev[1], ev[2])
+        keys_last := true
+        if compose.key(win == false ? write_with : win.layout(), win == false ? write_with : win.method(), ev[1], ev[2], length(ev) > 3 and ev[3]) {
+            blink_at := time_ms()
+        } else {
+            key(ev[1], ev[2])
+        }
     } elif kind == "resize" {
         resized(ev[1], ev[2])
-    } elif kind == "close" {
-        running := false
+    } elif kind == "whole" {
+        alloc at := focus == false ? -1 : uid_of(focus)
+        win.whole(access.packed_whole(doc == false or doc.root == false ? [] : aloud.whole(doc, at, uid_of)))
+    } elif kind == "go" {
+        go_to(ev[1], ev[2], ev[3])
+    } elif kind == "look" {
+        # the desktop has another look now
+        if theme.now.name != ev[2] or theme.now.scale != ev[1] {
+            alloc was := css.zoomed(1.0)
+            alloc more := ev[1] / theme.now.scale
+            theme.apply(ev[1], ev[2])
+            follow_theme()
+            look_again(was)
+            dirty := true
+            if more != 1.0 {
+                win.size(round(W * more), round(H * more))
+            }
+        }
+    } elif kind == "carry" {
+        # a file that is dragged here is opened
+        win.carry_answer(ev[4].kind == "paths" ? "copy" : "")
+    } elif kind == "carry-drop" {
+        if ev[1].kind == "paths" and length(ev[1].paths) > 0 {
+            win.carry_done("copy")
+            go(url.from_path(ev[1].paths[0]), net.ask("page", ""), 0, 0)
+        } else {
+            win.carry_done("")
+        }
+    } elif kind == "away" {
+        compose.finish()
+    } elif kind == "close" and is_saving() and (sys.windows[0] or win.handle == false) {
+        # there, and on an X server, the window is gone already; what is on
+        # its way still comes
         win := false
-        halt := true
-        io.stop()
+        leaving := true
+    } elif kind == "closing" or kind == "close" {
+        if may_leave() {
+            win := false
+            leave()
+        }
     }
     return true
 }
@@ -1980,25 +4619,35 @@ proc handle(ev) {
 # waits, which is what keeps the window alive during a download.
 proc tick() {
     if win == false {
+        if leaving {
+            save_on()
+        }
         return true
     }
-    alloc ev := window_poll(win)
+    alloc ev := win.poll()
     alloc n := 0
-    loop ev != false and running and n < 200 {
+    loop ev != false and running {
         js_settle()
         handle(ev)
         n := n + 1
         if win == false {
             return true
         }
-        ev := window_poll(win)
+        # what comes after the last one is for the next time
+        ev := n < 200 ? win.poll() : false
     }
     if js_on and busy == false and in_script == 0 and in_after == false {
         js_pump()
     }
     js_settle()
+    save_on()
+    if win.reader() != 0 and win.reader() != told_whom {
+        tell_reader()
+    }
     alloc now := time_ms()
-    if busy or addr_focus or focus != false {
+    remember(now)
+    roll_pick(now)
+    if busy or addr_focus or finding != false or walking or focus != false and is_text_field(focus) {
         # the caret blinks, the "working" line moves
         if now - last_draw > 120 {
             dirty := true
@@ -2036,9 +4685,9 @@ proc js_title() {
         title := t
         if win != false {
             if t == "" {
-                window_title(win, page_url)
+                win.title(page_url)
             } else {
-                window_title(win, t)
+                win.title(t)
             }
         }
     }
@@ -2050,19 +4699,21 @@ proc js_refresh() {
     if js_on == false {
         return false
     }
+    settle_focus(false)
     alloc d := dom.take_dirty()
     if d[0] == false and d[1] == false {
         if (styled == false or root == false) and doc != false {
             # a script asks before the page was ever laid out
+            pictures_due := true
             forms := {}
-            index_forms(doc, 0, 0)
+            index_forms(doc, 0, 0, false)
             js_title()
             reflow()
             return true
         }
         if layout_stale {
             forms := {}
-            index_forms(doc, 0, 0)
+            index_forms(doc, 0, 0, false)
             js_title()
             style_fresh := true
             reflow()
@@ -2071,11 +4722,12 @@ proc js_refresh() {
         }
         return false
     }
+    pictures_due := true
     if d[1] and halt == false {
         load_styles()
     }
     forms := {}
-    index_forms(doc, 0, 0)
+    index_forms(doc, 0, 0, false)
     js_title()
     if d[1] == false {
         stale_styles := d[2]
@@ -2091,16 +4743,18 @@ proc js_restyle() {
     if js_on == false or styled == false or doc == false {
         return js_refresh()
     }
+    settle_focus(false)
     alloc d := dom.take_dirty()
     if d[0] == false and d[1] == false {
         return false
     }
+    pictures_due := true
     if d[1] or d[2] == false {
         if d[1] and halt == false {
             load_styles()
         }
         forms := {}
-        index_forms(doc, 0, 0)
+        index_forms(doc, 0, 0, false)
         js_title()
         reflow()
         return true
@@ -2131,10 +4785,12 @@ proc js_settle() {
     }
     js_stale := false
     in_after := true
-    if js_refresh() and halt == false and pending == false {
+    # a script that has measured something has had the page laid out already
+    js_refresh()
+    if pictures_due and halt == false and pending == false {
         load_pictures()
         if busy == false {
-            set_status("")
+            set_status(stays)
         }
     }
     in_after := false
@@ -2143,11 +4799,16 @@ proc js_settle() {
 
 # Start an engine for the page and run the scripts it came with.
 proc js_boot(address) {
-    set_status("Running the scripts of " + address)
+    set_status(say.fill("Running the scripts of {1}", [address]))
     tick()
-    alloc t0 := time_ms()
     dom.attach(doc, address, base_url, JS_HOST)
     js_on := true
+    js_scripts()
+}
+
+# Those that have not run yet.
+proc js_scripts() {
+    alloc t0 := time_ms()
     in_script += 1
     dom.run_scripts(js_stopped)
     in_script -= 1
@@ -2159,7 +4820,7 @@ proc js_boot(address) {
         load_styles()
     }
     forms := {}
-    index_forms(doc, 0, 0)
+    index_forms(doc, 0, 0, false)
     js_title()
     return true
 }
@@ -2222,8 +4883,13 @@ proc js_held() {
 
 # From the outermost loop only: go where a script asked to go.
 proc js_idle() {
-    if busy or in_script > 0 {
+    if busy or in_script > 0 or running == false {
         return false
+    }
+    if length(to_save) > 0 {
+        alloc first := to_save[0]
+        to_save := to_save[1:]
+        save_link(first)
     }
     if js_hist != 0 {
         alloc d := js_hist
@@ -2253,6 +4919,7 @@ proc js_step(step) {
     alloc ok := dom.history_step(step, past[at][0])
     in_script -= 1
     if ok {
+        shown_at := at
         now_at(past[at][0])
         js_after()
         dirty := true
@@ -2262,7 +4929,7 @@ proc js_step(step) {
 
 # The element at a place in the window, for an event.
 proc js_target(x, y) {
-    if root == false or y < BAR or x >= W - SB {
+    if root == false or y < BAR or x >= W - SB or y >= strip_top() {
         return false
     }
     alloc node := paint.node_at(root, x + sx, y - BAR + sy)
@@ -2282,9 +4949,11 @@ proc mouse_props(x, y, button, held) {
     } elif button == 3 {
         b := 2.0
     }
-    return {clientX: x * 1.0, clientY: (y - BAR) * 1.0, pageX: (x + sx) * 1.0, pageY: (y - BAR + sy) * 1.0,
-            screenX: x * 1.0, screenY: y * 1.0, offsetX: 0.0, offsetY: 0.0, button: b, buttons: held * 1.0,
-            detail: 1.0, which: b + 1.0}
+    alloc z := css.zoomed(1.0)
+    return {clientX: x / z, clientY: (y - BAR) / z, pageX: (x + sx) / z, pageY: (y - BAR + sy) / z,
+            screenX: x / z, screenY: y / z, offsetX: 0.0, offsetY: 0.0, button: b, buttons: held * 1.0,
+            detail: (button == 1 ? clicks : (button > 0 ? 1 : 0)) * 1.0, which: b + 1.0,
+            shiftKey: (mods & 1) != 0, ctrlKey: (mods & 2) != 0, altKey: (mods & 4) != 0}
 }
 
 alloc KEYS := {enter: ["Enter", "Enter", 13], escape: ["Escape", "Escape", 27], space: [" ", "Space", 32],
@@ -2354,7 +5023,7 @@ proc js_move(x, y) {
 # A script asks for something, or is asked for. `node` is the element that
 # names it, or false; `more` has what else is to be said (see net.ask).
 proc js_fetch(kind, where, node, more) {
-    set_status("Loading " + where)
+    set_status(say.fill("Loading {1}", [where]))
     alloc w := ask_for(kind, node)
     for name, value in more {
         w[name] := value
@@ -2382,6 +5051,38 @@ proc js_navigate(where, replace) {
 
 # The page moved to another part of itself, or (with pushState) says
 # it is somewhere else now.
+# The page on show has another address: another one was `loaded`, or its
+# script says so. A script can have any number of them. So for each thing that
+# the user does at most two are remembered: where that led, and where the page
+# went by itself later, the last of those. What comes at once after the first
+# one takes its place.
+proc note_visit(again, loaded) {
+    alloc now := time_ms()
+    alloc known := none
+    if touched {
+        known := profile.visited(page_url, title, again)
+        noted := {address: page_url, at: now, by_itself: false}
+    } elif noted != none and noted.known != none and (noted.by_itself or now - noted.at < 10000) {
+        known := profile.moved(noted.address, page_url, title, noted.known)
+        if known == "gone" {
+            if loaded == false {
+                noted := none
+                return false
+            }
+            known := profile.visited(page_url, title, again)
+        }
+        noted.address := page_url
+    } elif loaded {
+        known := profile.visited(page_url, title, again)
+        noted := {address: page_url, at: now, by_itself: true}
+    } else {
+        return false
+    }
+    noted.known := known
+    touched := false
+    return true
+}
+
 proc js_moved_to(target, replace) {
     if at < 0 {
         return false
@@ -2392,6 +5093,7 @@ proc js_moved_to(target, replace) {
         same_page(target)
     }
     now_at(target)
+    note_visit(replace, false)
     dirty := true
     return true
 }
@@ -2402,7 +5104,7 @@ proc now_at(address) {
         base_url := url.without_frag(address)
     }
     page_url := address
-    set_addr(address)
+    show_addr(address)
     return true
 }
 
@@ -2432,22 +5134,29 @@ proc js_restyle_host() {
     return true
 }
 
+# Lengths as the page counts them.
+proc for_script(list) {
+    alloc z := css.zoomed(1.0)
+    return z == 1.0 ? list : [v / z for v in list]
+}
+
 proc js_rect(node) {
     js_refresh()
     if root == false or has_key(node, "nid") == false {
         return false
     }
-    return paint.rect_of(root, node.nid)
+    alloc r := paint.rect_of(root, node.nid)
+    return r == false ? false : for_script(r)
 }
 
 proc js_view() {
-    return [view_w(), view_h(), sx, sy, doc_w, doc_h]
+    return for_script([view_w(), view_h(), sx, sy, doc_w, doc_h])
 }
 
 proc js_scroll(x, y) {
     js_refresh()
-    sx := x
-    sy := y
+    sx := floor(css.zoomed(x))
+    sy := floor(css.zoomed(y))
     clamp_scroll()
     dirty := true
     return true
@@ -2455,6 +5164,9 @@ proc js_scroll(x, y) {
 
 proc js_set_title(text) {
     js_title()
+    if busy == false and noted != none and noted.address == page_url {
+        profile.titled(page_url, title)
+    }
     return true
 }
 
@@ -2488,13 +5200,38 @@ proc js_alert(text) {
     return true
 }
 
-proc js_focus(node) {
+proc js_focus(node, roll) {
     if node == false {
         set_focus(false)
-    } elif node.t == 1 and is_text_field(node) and has_key(node, "style") {
-        set_focus(node)
+        return true
+    }
+    by_key := keys_last
+    set_focus(node)
+    if roll {
+        js_refresh()
+        reveal(node)
     }
     return true
+}
+
+# window.open(). A page can close only a window that was opened for it.
+proc js_open(where, silent) {
+    alloc w := ask_for("page", false)
+    if silent {
+        w.policy := "no-referrer"
+    }
+    open_window(where, w)
+}
+
+proc js_close() {
+    if told and length(past) < 2 {
+        if is_saving() {
+            leaving := true          # only the user can give files up
+            dirty := true
+        } else {
+            leave()
+        }
+    }
 }
 
 proc js_activate(node) {
@@ -2532,7 +5269,7 @@ proc js_submit(form) {
 
 proc js_hit(x, y) {
     js_refresh()
-    return js_target(x, y + BAR)
+    return js_target(floor(css.zoomed(x)), floor(css.zoomed(y)) + BAR)
 }
 
 proc js_picture(node) {
@@ -2542,23 +5279,167 @@ proc js_picture(node) {
     return [0, 0]
 }
 
+# A place for the localStorage of an origin, see profile.omg.
+proc js_storage(origin, make) { return profile.storage(origin, make) }
+
+# --- what is selected, for ranges.omg ---
+
+proc js_choose(a, b) {
+    if a == none {
+        chosen.clear()
+    } else {
+        chosen.set_nodes(a, b)
+    }
+    show_keys()
+    return true
+}
+proc js_chosen_text() {
+    alloc field := chosen.in_field()
+    if field != none {
+        return lay.input_type(field) == "password" ? "" : typed.selected(field)
+    }
+    js_refresh()
+    return chosen.text()
+}
+# A script selected something in a field. Only in the one with the keyboard
+# is that the selection. True when it was somewhere else.
+proc js_enter(node) { return focus != false and uid_of(focus) == uid_of(node) and enter(node) }
+# The rectangles [x, y, w, h] of the characters a..b of a text, in the window.
+proc js_spots(node, a, b) {
+    js_refresh()
+    if root == false {
+        return []
+    }
+    return [for_script([r[0] - (r[4] ? 0 : sx), r[1] - (r[4] ? 0 : sy), r[2] - r[0], r[3] - r[1]]) for r in chosen.rects(node, a, b)]
+}
+proc js_caret_at(x, y) {
+    js_refresh()
+    if root == false {
+        return none
+    }
+    alloc p := chosen.at(css.zoomed(x) + sx, css.zoomed(y) + sy, sx, sy)
+    return p == none ? none : chosen.in_document(p)
+}
+alloc STEPS := {character: "left", word: "left", line: "up", lineboundary: "home", documentboundary: "home", paragraphboundary: "home", sentence: "left", paragraph: "up"}
+proc js_go_step(more, way, by) {
+    js_refresh()
+    if chosen.caret() == none or has_key(STEPS, by) == false {
+        return false
+    }
+    alloc on := way == "forward" or way == "right"
+    alloc back := {left: "right", up: "down", home: "end"}
+    alloc name := on ? back[STEPS[by]] : STEPS[by]
+    if name == "up" or name == "down" {
+        alloc s := chosen.spot(chosen.caret())
+        goal_x := goal_x == none and s != none ? s[0] : (goal_x ?? 0)
+    }
+    alloc to := chosen.go(chosen.caret(), name, by == "word" or by == "documentboundary", goal_x)
+    if more == false and by == "character" and chosen.has() {
+        # from a selection it goes to the end of that
+        to := chosen.ends()[on ? 1 : 0]
+    }
+    if to != none {
+        chosen.set(more ? chosen.anchor() : to, to)
+    }
+    dirty := true
+    return true
+}
+# Only what the user does brings something to the clipboard.
+proc js_copy(text) {
+    if time_ms() - acted > 5000 {
+        return false
+    }
+    copy_text(text)
+    return true
+}
+# document.execCommand(), as far as it is about what is selected.
+proc js_command(name, value) {
+    alloc field := focus != false and is_text_field(focus) ? focus : none
+    if name == "selectall" {
+        if field != none {
+            typed.select_all(field)
+        } elif js_refresh() != none and chosen.is_empty() == false {
+            chosen.set(chosen.first(), chosen.last())
+        }
+        dirty := true
+        return true
+    }
+    if name == "unselect" {
+        return js_choose(none, none)
+    }
+    if (name == "copy" or name == "cut") and time_ms() - acted <= 5000 {
+        return copy_or_cut(field, name)
+    }
+    if field == none or rules_of(field).fixed or name != "delete" and name != "inserttext" {
+        return false
+    }
+    typed.put(field, name == "delete" ? [] : utf8.cps(value), "", rules_of(field))
+    dirty := true
+    js_event(field, "input", true, false, {data: name == "delete" ? 0 : value, inputType: name == "delete" ? "deleteContentBackward" : "insertText"}, "InputEvent")
+    return true
+}
+
 proc js_host() {
-    return {fetch: js_fetch, referrer: js_referrer, navigate: js_navigate, fragment: js_fragment, push_state: js_moved_to,
+    return {open: js_open, close: js_close, fetch: js_fetch, referrer: js_referrer, navigate: js_navigate, fragment: js_fragment, push_state: js_moved_to,
             history: js_history, history_length: js_history_length, reflow: js_reflow, restyle: js_restyle_host, rect: js_rect,
             view: js_view, scroll: js_scroll, title: js_set_title, cookie_get: js_cookie_get,
-            cookie_set: js_cookie_set, log: js_log, alert: js_alert, focus: js_focus,
-            activate: js_activate, submit: js_submit, hit: js_hit, picture: js_picture, held: js_held}
+            cookie_set: js_cookie_set, storage: js_storage, log: js_log, alert: js_alert, focus: js_focus,
+            activate: js_activate, submit: js_submit, hit: js_hit, picture: js_picture, held: js_held,
+            chosen: chosen.nodes, choose: js_choose, enter: js_enter, chosen_text: js_chosen_text, spots: js_spots, caret_at: js_caret_at,
+            step: js_go_step, copy: js_copy, command: js_command, drawn: draw_again}
+}
+
+# Press a key as a test says it: "Tab", "Shift+ArrowDown", "x"; or a button
+# of the mouse, or move it.
+proc press_key(says) {
+    alloc held := 0
+    alloc more := true
+    loop more {
+        more := false
+        for n, name in ["Shift+", "Control+", "Alt+"] {
+            if u.starts_with(says, name) {
+                says := says[length(name):]
+                held := held | 1 << n
+                more := true
+            }
+        }
+    }
+    alloc name := length(says) > 1 ? u.lower(says) : says
+    for k in KEYS {
+        if KEYS[k][1] == says {
+            name := k
+        }
+    }
+    alloc at := u.find(name, ":")
+    if at > 0 {
+        # the mouse: "down:20,35", "move:...", "up:..."
+        alloc [x, y] := [u.to_int(n, 0) for n in u.split(name[at + 1:], ",")]
+        # twice at one place is a double click, however slow this machine is
+        click_was[0] := time_ms()
+        handle(name[:at] == "move" ? ["move", x, y, held] : [name[:at], x, y, 1, held])
+    } else {
+        handle(["key", name, held])
+    }
+    js_settle()
+    js_pump()
+    js_settle()
+    js_idle()
+    return true
 }
 
 # --- start --------------------------------------------------------------------------------------
 
 proc main() {
-    alloc start := "about:home"
+    alloc start := "about:home"      # where to go first, and for whom (see net.ask)
     alloc shot := ""
-    alloc shot_scroll := 0
+    alloc shot_scroll := -1
     alloc page_only := false
     alloc dump := false
+    alloc press_keys := []
     alloc patience := 3000
+    alloc folder := ""
+    alloc into := ""
+    alloc w := net.ask("page", "")
     alloc i := 1
     loop i < length(args) {
         alloc a := args[i]
@@ -2577,15 +5458,43 @@ proc main() {
             i += 1
         } elif a == "--verbose" {
             verbose := true
+            windows.pass_on([a])
         } elif a == "--collect-always" {
             # for testing: free what scripts no longer reach at every chance
             dom.collect_always()
         } elif a == "--no-js" {
             scripting := false
+            windows.pass_on([a])
         } elif a == "--console" {
             console_out := true
+            windows.pass_on([a])
+        } elif a == "--private" {
+            private := true
+        } elif a == "--profile" and i + 1 < length(args) {
+            folder := args[i + 1]
+            windows.pass_on(args[i:i + 2])
+            i += 1
+        } elif a == "--downloads" and i + 1 < length(args) {
+            into := path.normalize(path.is_abs(args[i + 1]) ? args[i + 1] : f"{current_dir}/{args[i + 1]}")
+            windows.pass_on(["--downloads", into])
+            i += 1
+        } elif a == "--told" {
+            # from another window, see windows.omg
+            told := true
         } elif a == "--dump" {
             dump := true
+        } elif a == "--zoom" and i + 1 < length(args) {
+            zoom := u.to_number(args[i + 1], 1.0) * 1.0
+            css.set_zoom(theme.now.scale * zoom)
+            i += 1
+        } elif a == "--keys" and i + 1 < length(args) {
+            # for testing: keys to press, by the names scripts have for them
+            press_keys := u.words(args[i + 1])
+            i += 1
+        } elif a == "--write-with" and i + 1 < length(args) {
+            # for testing: they go to this input method (cn, jp-us, kr)
+            write_with := args[i + 1]
+            i += 1
         } elif a == "--wait" and i + 1 < length(args) {
             patience := u.to_int(args[i + 1], patience)
             i += 1
@@ -2593,6 +5502,7 @@ proc main() {
             page_only := true
         } elif a == "--proxy" and i + 1 < length(args) {
             alloc hp := args[i + 1]
+            windows.pass_on(args[i:i + 2])
             if u.contains(hp, "://") {
                 hp := hp[u.find(hp, "://") + 3:]
             }
@@ -2608,6 +5518,7 @@ proc main() {
             if not tls.add_ca_file(args[i + 1]) {
                 emit f"browser: cannot read certificates from {args[i + 1]}"
             }
+            windows.pass_on(args[i:i + 2])
             i += 1
         } elif u.starts_with(a, "--") {
             emit f"browser: unknown option {a}"
@@ -2621,25 +5532,51 @@ proc main() {
         }
         i += 1
     }
-    ui := font.pick(["sans-serif"], 14, false, false)
+    theme.apply_wanted()
+    follow_theme()
     if ui == false {
         emit "browser: no usable font found on this system"
         return 1
     }
+    compose.keep_words(not private)
+    # a picture of a page is the same whoever asks for it, unless they say more
+    if private == false {
+        profile.begin(folder != "" ? folder : (shot != "" or dump ? "" : profile.usual()))
+        if profile.trouble() != "" {
+            emit f"browser: nothing will be remembered: {profile.trouble()}"
+        }
+    }
+    if told {
+        alloc by := windows.told(w)
+        start := by[0]
+        profile.has_come(by[1])
+        touched := true              # it was the user who wanted this window
+    }
+    saving.set_folder(into != "" or shot != "" or dump ? into : saving.usual())
     JS_HOST := js_host()
+    css.set_may_count(proc(text, node) { return csp.may_run("attribute", text, node) })
+    compose.set_host(compose_host())
+    chosen.set_source(proc() { return [root, *paint.painted(), doc] })
     if shot != "" or dump {
         headless := true
         if page_only {
+            bare := true
             BAR := 0
             SB := 0
         }
         gfx.resize(W, H)
-        go(start, net.ask("page", ""), 0, 0)
+        go(start, w, 0, 0)
+        if doc == false {
+            go("about:blank", net.ask("page", ""), 0, 0)   # it was a file
+        }
         # let the page's scripts have their say: timers, requests
         alloc until := time_ms() + patience
+        alloc latest := until + patience
         loop js_on or pending != false {
             js_pump()
             js_idle()
+            save_on()
+            remember(time_ms())
             if js_on == false {
                 continue
             }
@@ -2648,39 +5585,84 @@ proc main() {
                 break
             }
             if w > 0 {
-                sleep_ms(w)
+                # as in a window, new pictures are fetched while scripts
+                # wait; that is not time that the scripts have had
+                alloc began := time_ms()
+                if js_settle() {
+                    until += time_ms() - began
+                    if until > latest {
+                        until := latest
+                    }
+                } else {
+                    sleep_ms(w)
+                }
+            }
+        }
+        loop length(saving.running()) > 0 {
+            save_on()
+            sleep_ms(flowing ? 0 : 5)
+        }
+        for d in saving.list {
+            if d.state == "failed" {
+                emit f"browser: {d.name} is not saved: {d.why}"
             }
         }
         js_settle()
+        for k in press_keys {
+            press_key(k)
+        }
         if dump {
             emit html.outer_html(doc)
         }
         if shot != "" {
-            sy := shot_scroll
+            if shot_scroll >= 0 or length(press_keys) == 0 {
+                # keys may have rolled the page
+                sy := u.max(shot_scroll, 0)
+            }
             clamp_scroll()
             redraw()
             gfx.save_png(shot)
         }
         net.close_all()
+        end_profile()
         return 0
     }
+    W := px(W)
+    H := px(H)
     gfx.resize(W, H)
-    win := window_open("OMG browser", W, H)
+    win := xwindow.system_host("OMG browser", W, H)
     io.set_idle(tick)
     redraw()
-    go(start, net.ask("page", ""), 0, 0)
+    go(start, w, 0, 0)
+    if doc == false and running {
+        news := status
+        go(was_file ? "about:downloads" : "about:blank", net.ask("page", ""), 0, 0)
+        if not was_file and page_url == "about:blank" {
+            show_addr(start)         # the user has stopped it, and may want it again
+        }
+    }
     loop running {
         tick()
         js_idle()
-        if running and dirty == false {
+        if running and win == false {
             sleep_ms(8)
+        } elif running and dirty == false and flowing == false {
+            win.wait(js_on or busy or is_saving() ? 8 : 60)
         }
     }
+    saving.end()
     if win != false {
-        window_close(win)
+        win.close()
     }
     net.close_all()
+    end_profile()
     return 0
+}
+
+proc end_profile() {
+    if profile.end() == false {
+        emit f"browser: not everything will be remembered: {profile.trouble()}"
+    }
 }
 
 exit(main())

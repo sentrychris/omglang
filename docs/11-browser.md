@@ -60,30 +60,190 @@ them the JavaScript engine.
 | `--console` | Print what scripts write with `console.log` and its relatives on the terminal, and the errors nothing caught. |
 | `--dump` | Load the page, print it as HTML the way its scripts left it, and leave. Alone or with `--screenshot`. |
 | `--wait MS` | With `--screenshot` or `--dump`: how long timers and requests of scripts may go on before the picture is taken, 3000 when not given. The browser leaves sooner when nothing is waiting. |
+| `--private` | Keep nothing of this run, and use nothing of earlier ones. "Private" stands beside the address then. |
+| `--profile DIR` | Remember things in this folder instead of the [usual one](#what-it-remembers). With `--screenshot` and `--dump` nothing is remembered without this. |
+| `--downloads DIR` | Save files in this folder instead of the [usual one](#files-from-the-web). With `--screenshot` and `--dump` no file is saved without this. |
 | `--verbose` | Say on the terminal how long each step took. |
+| `--zoom N` | Pages N times as large. |
+| `--keys "Tab Shift+Tab x"` | For testing, with `--screenshot` or `--dump`: press these keys when the page is there, by the names that scripts have for them. |
 | `--collect-always` | For testing: free the objects scripts no longer reach at every chance, not when enough have gathered. |
 
 | Key | What it does |
 | --- | ------------ |
-| Ctrl+L | Put the cursor in the address bar. Enter goes there. |
+| Ctrl+L | Put the cursor in the address bar. Enter goes there. Bookmarks and pages you have been to that fit what you type are listed below it; Down and Up choose one, and so does a click. |
+| Tab, Shift+Tab | To the next link, button or field, and back. It gets a ring and is scrolled into sight; behind the last one comes the address bar. A page that says which field is to begin with (`autofocus`, or `focus()` in a script) is heard. |
+| Enter, Space | Follow the link, press the button, tick the box, open the list. Arrows go through a list or a group of radio buttons, a letter to the next choice that begins with it. |
+| Ctrl+F | Find text on the page. Enter goes to the next place, Shift+Enter to the one before; after Escape, Tab goes on from what was found. |
+| Ctrl+. | In a field: emoji and other signs, [by what they are called](../tools/typing/README.md#using-them). |
+| Ctrl++, Ctrl+-, Ctrl+0 | Pages larger, smaller, as they were. Ctrl and the wheel do it too. |
+| Ctrl+N, Ctrl+Shift+N | [Another window](#windows), or a private one. |
+| Ctrl+D | Make a bookmark for the page, or remove it. The star beside the address does the same. |
+| Ctrl+B | The [bookmarks](#bookmarks). |
+| Ctrl+H | The history: where you have been. |
+| Ctrl+J | The [files](#files-from-the-web) that you have saved. |
+| Ctrl+S | Save the page as a file. |
 | Alt+Left, Backspace | Back. |
 | Alt+Right | Forward. |
 | F5, Ctrl+R | Load the page again. |
 | Escape | Stop, or leave the field being typed in. |
 | Arrows, Space, PageUp, PageDown, Home, End | Scroll. The mouse wheel and the scroll bar do too. |
-| Ctrl+V | Paste, in the address bar or a text field. |
-| Ctrl+A, Ctrl+C | Select and copy the address. |
+| Ctrl+A, Ctrl+C, Ctrl+X, Ctrl+V | [Select](#selecting-and-copying) everything, copy, cut, paste: on the page, in a field, in the address bar. |
+| Ctrl+Shift+H | The headings of the page in a list. Enter goes to one. |
+| F7 | A caret in the page, or none again. With it the arrows go through the text. |
 | Ctrl+Q | Leave. |
 
+The window has the colours and the size of the desktop's theme, also
+while it changes (elsewhere `OMG_THEME` and `OMG_SCALE` say which). With
+a dark theme a page is asked for its dark side, if it has one
+(`prefers-color-scheme`). With one of high contrast a page has to do with
+the colours of the theme: one ground, one colour for text and one for
+links, lines around everything that had some or that only its ground made
+a button, and a plain ground under text that stands on a picture
+(`forced-colors: active` and `prefers-contrast: more` are true then).
+
 A click on a link follows it, and the status line at the bottom shows
-where a link leads while the pointer is over it. Text fields, password
+where a link leads while the pointer is over it. With the middle button, or
+with Ctrl or Shift held, the link opens in another window. Text fields, password
 fields, text areas, check boxes, radio buttons, drop-down lists and
-buttons work, and a form is sent with GET or POST as it asks. Cookies
-are kept while the browser runs and forgotten when it closes.
+buttons work, and a form is sent with GET or POST as it asks.
 
 When something goes wrong (no such host, a certificate that cannot be
 trusted, a page that never answers) the browser shows a page saying
 what happened, in words, and stays usable.
+
+## Selecting and copying
+
+Pull the mouse over the text with the button held, and Ctrl+C copies what
+is selected. Two clicks take a word, three a paragraph, and pulling on
+after them goes by words or paragraphs. With Shift a click or the arrow
+keys move the end of the selection, with Ctrl too by whole words. When the
+mouse leaves the window above or below, the page rolls on.
+
+What is copied is text, with new lines where the page shows them, an empty
+line after a paragraph and a tab between the cells of a table. A page can
+say that something is not to be selected (`user-select: none`: numbers of
+lines, the text of a button), and it is left out.
+
+F7 puts a caret into the page, for selecting without a mouse:
+
+| Key | With the caret |
+| --- | -------------- |
+| Arrows, Home, End, PageUp, PageDown | Through the text; with Ctrl by words, or to the beginning and the end of the page. |
+| The same with Shift | Select. |
+| Enter | Follow the link in which the caret stands. |
+| H, Shift+H | To the next heading, and the one before. |
+| 1 to 6 | To the next heading of this level. |
+| F7 | No caret any more. |
+
+In a field the same keys and clicks work, and Ctrl+Z and Ctrl+Y take back
+what was done and do it again. A password can be selected and written
+over, but not copied.
+
+For who hears the page with the [screen
+reader](../tools/desktop/reader/README.md), going to a heading of the list
+puts the caret there, and the arrows read on line by line.
+
+## Windows
+
+There are no tabs: each page that is to stay open has a window of its own.
+Each window is a program of its own too, so a page that keeps one busy
+does not hold up the others. They share the logins and everything else under
+[What it remembers](#what-it-remembers).
+
+A link or a form that asks for a new window (`target="_blank"` or any name)
+gets one. A script (`window.open`) gets one only just after you have
+clicked or pressed a key on the page, one for each time, and cannot reach
+into it: `window.open` returns `null`. Sites whose login is a small window
+that reports back to the page behind it do not work for that reason. What
+a page's `Content-Security-Policy` says about forms cannot be checked in
+another window, so such a form stays in this one. What a site has shut in
+(`sandbox`) stays so in the windows that it opens, unless the site says
+otherwise.
+
+Windows that a private window opens are private as well. They start with
+its cookies, and from then on each has its own.
+
+## Files from the web
+
+What the browser cannot show, and what a server says is to be saved
+(`Content-Disposition: attachment`, or a link with `download`), goes to the
+disk while the page stays as it is. A strip at the bottom shows how far it
+is, and lets you stop it, open the file, or show its folder. Ctrl+J lists
+all of them, with where they came from.
+
+- They go to the folder that your desktop names for this
+  (`XDG_DOWNLOAD_DIR` in `user-dirs.dirs`), else to `Downloads` in your
+  home folder.
+- The server says what the file is called. The browser takes only the last
+  part of it, and changes what is dangerous: names of devices on Windows,
+  a dot or `-` in front, characters that nobody sees or that turn the
+  direction of writing (so that a program looks like a picture), and names
+  that are too long. Shortcuts and the like, on which a system acts as soon
+  as they lie in a folder (`.lnk`, `.url`, `.desktop`), get `.download` at
+  the end. Programs keep their names. Nothing is written over: there is
+  `x (2).txt` then.
+- Until all of it is there the name ends in `.part`. One that ends too
+  early, is refused by the disk, or hears nothing for a minute is removed,
+  and the strip says why. It is not resumed.
+- A page can save one file without being asked, and one more each time that
+  you click or press a key on it.
+- A page that came over HTTPS cannot save a file that did not.
+- On Windows the file is marked as one that came from the web.
+- With files under way the window asks before it closes. On Windows it
+  cannot: it goes, and the browser ends when the files are there.
+
+## Bookmarks
+
+The star beside the address, or Ctrl+D, makes one. They are on the page
+that a new window begins with, on their own page (Ctrl+B), and first among
+what the address field offers. "Forget everything" leaves them alone.
+
+On their page they can be saved as the kind of file that all browsers read
+and write (`bookmarks.html`), and those of another browser be taken over
+from such a file, up to 5,000. Folders are not kept, and links that are
+scripts are left out.
+
+## What it remembers
+
+When it is started again, the browser still has
+
+- the cookies that say for how long they are meant, so whoever was
+  logged in still is. Those that do not say it end when the last window
+  closes (or when the next one opens, should the last one have crashed);
+- which servers have said that they are only to be asked over HTTPS
+  (`Strict-Transport-Security`). Nobody on the way can then answer in
+  their place, in a café for example;
+- what sites have put into `localStorage`, up to 5 MiB for each origin
+  about 50 MiB for all names of one owner, and 500 MiB in all. What
+  nobody has come back to for 400 days goes, and where there is too much
+  what was not used for longest;
+- where you have been in the last 90 days, 5,000 pages at most, and 1,000
+  of one owner. Of the addresses that a page goes to by itself only the
+  last is there. Ctrl+H shows it. A single page can be forgotten there, and so can everything.
+  That covers all of this list, in other running browsers too, and
+  nothing of it is left in the files. A single page is out of the files
+  some minutes later, or with the next start. A drive may keep blocks
+  that no file has any more; only an encrypted disk helps against that.
+
+All of it is in one folder: `$XDG_DATA_HOME/omg/browser`, which is
+`~/.local/share/omg/browser` when that is not set, and
+`%LOCALAPPDATA%\omg\browser` on Windows. Only its owner can look into it.
+What is in the files is not encrypted: a program that runs as the same
+user can read them, and with the cookies be logged in as you are.
+
+Several browsers can run at the same time and share it. A login in one is
+one in the others a second later. What a site stores in `localStorage`
+the others see with the next page that they load. A crash of the browser
+costs what was new in the last second (more where a page stores
+megabytes again and again: they are written at 100 KB a second), and a power cut what the system had
+not yet written to the disk, on Linux up to half a minute. What was there
+before is not harmed by either.
+How that works is at the top of `tools/lib/keep.omg`.
+
+`--private` and Ctrl+Shift+N start a browser that has none of it and leaves
+nothing but the files that you save.
+Pages from the web cannot open the browser's own pages, so none of them
+can have you forget everything.
 
 ## The parts
 
@@ -93,13 +253,24 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 
 | File | Lines | What it is |
 | ---- | ----- | ---------- |
-| `browser.omg` | 2,670 | The window: the bar, history, scrolling, the mouse and keys, forms; what scripts ask of the window. |
-| `url.omg` | 610 | Addresses: taking them apart, one way to write each host, resolving a relative one, percent escapes. |
-| `net.omg`, `io.omg` | 1,010 | The HTTP/1.1 client; `file:` and `data:` addresses. |
+| `browser.omg` | 5,610 | The window: the bar, history, scrolling, the mouse and keys, forms, finding text; what scripts ask of the window. |
+| `reach.omg` | 300 | A page without a mouse: the order of Tab, and where a text stands. |
+| `chosen.omg` | 980 | The text of a page as one can select it: which letter is under the mouse, where the words and lines are, what is copied. |
+| `ranges.omg` | 970 | The same for scripts: `Selection` and `Range`. |
+| `typed.omg` | 270 | What a key does in a field. |
+| `aloud.omg` | 370 | A page in words, for the [screen reader](../tools/desktop/reader/README.md): what each thing is called and what it is; the list of headings. |
+| `compose.omg` | 95 | Chinese, Japanese and Korean from the keyboard, and emoji by their names, by the [input methods](../tools/typing/README.md) of the desktop. |
+| `url.omg` | 650 | Addresses: taking them apart, one way to write each host, resolving a relative one, percent escapes. |
+| `net.omg`, `io.omg` | 1,170 | The HTTP/1.1 client; `file:` and `data:` addresses. |
 | `site.omg` | 380 | What a page may do outside of itself, and what it says about where it is. |
-| `cookies.omg` | 380 | Cookies: which are taken, and which go to whom. |
+| `csp.omg` | 420 | The rules that a page brings itself, and checksums. |
+| `cookies.omg` | 480 | Cookies: which are taken, and which go to whom. |
+| `https.omg` | 180 | Which servers are only asked over HTTPS. |
+| `profile.omg`, `../lib/keep.omg` | 1,540 | What is still known in the next run; the files for that. |
+| `windows.omg` | 80 | Opening another window, which is another program. |
+| `saving.omg` | 560 | Files that go to the disk: which, under what name, and writing them. |
 | `names.omg`, `suffixes.omg` | 1,820 | Who owns the name of a server; the list for that (generated by `mksuffixes.omg`). |
-| `tls.omg` | 900 | TLS 1.3 and 1.2, the client's side. |
+| `tls.omg` | 940 | TLS 1.3 and 1.2, the client's side. |
 | `sha.omg` | 380 | SHA-256, SHA-384, SHA-512, HMAC, HKDF; SHA-1 for names only. |
 | `aead.omg` | 690 | ChaCha20-Poly1305 and AES-GCM. |
 | `pk.omg` | 800 | Big numbers; X25519, P-256, P-384 and P-521; ECDSA and RSA signature checks. |
@@ -108,14 +279,14 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `roots.omg` | 250 | The certificate authorities trusted to begin with (generated by `mkroots.omg`). |
 | `../lib/inflate.omg` | 400 | Unpacking gzip and zlib. |
 | `html.omg`, `entities.omg` | 1,460 | From the bytes of a page to a tree of elements. |
-| `css.omg` | 4,730 | Style sheets: parsing, matching, the cascade, computing values. |
-| `layout.omg` | 4,280 | Where everything goes: blocks, lines, floats, tables, flexbox, grid. |
-| `../draw/font.omg`, `shape.omg` | 1,930 | TrueType files: finding them, reading them, turning outlines into pixels. |
+| `css.omg` | 5,020 | Style sheets: parsing, matching, the cascade, computing values. |
+| `layout.omg` | 4,870 | Where everything goes: blocks, lines, floats, tables, flexbox, grid; from the left or from the right. |
+| `../draw/font.omg` and five more | 5,130 | TrueType files: finding them, reading them, turning outlines into pixels; letters that join, and the order of mixed text. |
 | `../draw/image.omg`, `jpeg.omg`, `webp.omg`, `vp8.omg` | 4,400 | PNG, JPEG, GIF and WebP decoders. |
-| `paint.omg`, `../draw/canvas.omg` | 2,360 | From boxes to a list of things to draw, and drawing them. |
-| `dom.omg` | 7,500 | The page as scripts know it: `document`, elements, events, timers, requests. |
+| `paint.omg`, `../draw/canvas.omg` | 2,840 | From boxes to a list of things to draw, and drawing them. |
+| `dom.omg` | 7,950 | The page as scripts know it: `document`, elements, events, timers, requests. |
 | `js/` | 19,100 | The JavaScript engine, twelve files. See [JavaScript](#javascript). |
-| `util.omg`, `../lib/utf8.omg` | 410 | Helpers for strings and bytes. |
+| `util.omg`, `../lib/utf8.omg` | 420 | Helpers for strings and bytes. |
 
 A page goes through them in this order:
 
@@ -152,8 +323,7 @@ more headers are put into what it returns.
 - Cookies as RFC 6265bis has them: `Domain`, `Path`, `Secure`,
   `HttpOnly`, `SameSite`, `Max-Age`, `Expires`, and the names that begin
   with `__Secure-` and `__Host-`. At most 180 for each owner of a name
-  and 3,000 in all, none for longer than 400 days or than the browser
-  runs.
+  and 3,000 in all, none for longer than 400 days.
 - Through a proxy when asked: plain requests are handed to it, HTTPS
   goes through a `CONNECT` tunnel.
 - `file:` reads from the disk and turns a directory into a page listing
@@ -175,8 +345,10 @@ looked at again for every redirect.
 | The address bar | `history.pushState` and `replaceState` can change the path, the query and the fragment, never the origin. |
 | Where one comes from | Another origin hears only the origin of the page, and a server without HTTPS nothing about a page that had it. A page can ask for less or more with `Referrer-Policy`, `<meta name="referrer">`, `referrerpolicy` and `rel="noreferrer"`. |
 | Cookies | Those of another site go along only if they say `SameSite=None; Secure`, or when the user follows a link there. A page cannot set one for a name that others share, such as `co.uk` or `github.io`. |
+| HTTPS only | A server that has asked for it with `Strict-Transport-Security` is asked over HTTPS, whatever a link says, and so are all names below 51 endings such as `.dev` and `.app` whose owners promise it. The long list of single sites that other browsers come with is not here. |
 | Without HTTPS | A page that came over HTTPS gets no scripts, style sheets and data without it, and its pictures are asked for over HTTPS. This computer itself is as good as HTTPS. |
 | Scripts and style sheets | They may come from anywhere, but have to be some: a picture is not run as a script, and with `X-Content-Type-Options: nosniff` the type has to be right. A style sheet has to be called `text/css`, but for old pages with sheets of their own origin. |
+| Its own rules | A page can come with rules that take away more (`Content-Security-Policy`, in a header or a `<meta>`): from where it has scripts, styles, pictures and data, whether what stands in it may run, where its forms lead. They are kept as in Chromium, with nonces, sums, `'strict-dynamic'`, `upgrade-insecure-requests` and the event `securitypolicyviolation`. `integrity` on scripts and style sheets is kept too. |
 | Other servers | Ports of servers that are not for the web, such as 25 for mail, are not asked. |
 
 Which names people share is known from the
@@ -189,9 +361,10 @@ compared: small letters, `xn--` for letters outside of ASCII, and
 `127.0.0.1` for `2130706433` and `0x7f.1`. A name that is not possible is
 no address.
 
-What is missing here: a page's own rules about what it may load
-(`Content-Security-Policy`) are not kept, and `integrity` on scripts is
-not looked at. The server of a picture that a style sheet asks for hears
+What is missing here: rules in a `<meta>` count for the whole page, also
+for what stands before it, and nothing is reported to servers
+(`report-to`). A page that its site shuts in with `sandbox` gets no
+scripts unless it says `allow-scripts allow-same-origin`. The server of a picture that a style sheet asks for hears
 of the page, and not of the sheet. A page from the web can still make the browser ask servers
 in the home network, though not read their answers.
 
@@ -388,11 +561,16 @@ hex, `rgb()`, `hsl()`, `currentcolor`, `light-dark()`.
 | | |
 | - | - |
 | Boxes | `display` (block, inline, inline-block, list-item, none, flex, inline-flex, grid, the table values, contents), `position` (static, relative, absolute, fixed, sticky), `float`, `clear`, `width`, `height`, their `min-` and `max-`, `box-sizing`, `margin`, `padding`, `border` and its parts, `inset` and `top` to `left`, `z-index`, `overflow`, `visibility`, `aspect-ratio` |
-| Text | `font` and its parts, `line-height`, `color`, `text-align`, `text-indent`, `text-decoration`, `text-transform`, `letter-spacing`, `white-space`, `word-break`, `overflow-wrap`, `text-overflow`, `vertical-align` |
+| Text | `font` and its parts, `line-height`, `color`, `text-align`, `text-indent`, `text-decoration`, `text-transform`, `letter-spacing`, `direction`, `unicode-bidi`, `white-space`, `word-break`, `overflow-wrap`, `text-overflow`, `vertical-align` |
 | Paint | `background` (colour, picture, repeat, position, size, linear gradients), `border-radius`, `opacity`, `object-fit` |
 | Lists and tables | `list-style`, `border-collapse`, `border-spacing`, `caption-side`, `table-layout` |
 | Flexbox | `flex` and its parts, `flex-direction`, `flex-wrap`, `justify-content`, `align-items`, `align-self`, `align-content`, `order`, `gap` |
 | Grid | `grid-template-columns` (with `repeat()`, `fr`, `minmax()`), `grid-column`, `gap` |
+
+The logical names (`margin-inline-start`, `padding-inline`,
+`float: inline-end` and so on) mean left or right by the `direction` of
+the element, and the `dir` attribute, `<bdi>` and `<bdo>` set that as the
+HTML standard says, `dir="auto"` from the first letter.
 
 A declaration that is not understood is dropped, as the standard says,
 so an earlier one that is understood stays in force.
@@ -425,6 +603,29 @@ element looks only at the rules filed under its own.
   positioned box, fixed against the window. A sticky box stays where
   the flow puts it.
 
+**From right to left.** Hebrew, Arabic and the like are kept in the order
+in which they are read. Lines are filled in that order, and then the
+pieces of each are put where Unicode's rules for mixed text want them
+(`bidi.omg`), with the edges of inline elements at their own ends. In an
+element with `direction: rtl` lines begin at the right, and so do
+blocks that are narrower than their room, the bullets of lists, the
+columns of tables and grids, the rows of flexboxes, and the text of
+form fields. Arabic letters join (`shaping.omg`). A block in which
+nothing runs to the left takes no part in this and costs nothing more.
+A large article of 30,000 Hebrew words is laid out in half a second.
+
+What does not have room for itself there sticks out at the right, not at
+the left, because the window cannot scroll to the left of the page.
+
+**Text from an input method.** While the keyboard writes Chinese, Japanese,
+Korean, Vietnamese or Amharic, the keys go to it before the page hears of them, in every field
+but those for a password, in the bar for the address and in the one that
+looks for text. What is not finished stands underlined where it will be,
+but is not in the field yet. When it is, scripts are told in the order of
+Chromium: `compositionstart`, `compositionupdate`, `input` with the text and
+`isComposing`, `compositionend`. They hear nothing before that, neither of
+the text while it changes nor of the keys.
+
 Boxes point at their children and never back at their parent. OMG
 frees a value when the last reference to it goes, and two values that
 point at each other would never go.
@@ -440,16 +641,17 @@ and quadratic curves. To draw it, the outline is scaled, the curves
 are cut into short lines, and for every pixel the part of it inside
 the outline is worked out exactly, which gives smooth edges without
 drawing large and shrinking. Each letter at each size is drawn once
-and kept. A character the chosen font lacks is looked for in the
-others. On a system without fonts the browser takes those that come with
+and kept, and so are the words of scripts whose letters join or carry
+marks. A character the chosen font lacks is looked for in the
+others. Emoji are drawn in colours, with the font of OMG. On a system without fonts the browser takes those that come with
 OMG, and with `OMG_FONTS=FOLDER` in the environment it takes them from
 that folder only.
 
 There is no hinting, and the browser does not use the kerning that
-`font.omg` can read. Fonts whose outlines are in the CFF format (most
-`.otf` files) are drawn too, with `cff.omg`. Of a font with a sliding
-weight the browser draws the usual one: `font.at` can give the others, but
-the browser does not ask it yet.
+`font.omg` can read for writing from left to right. Fonts whose outlines
+are in the CFF format (most `.otf` files) are drawn too, with `cff.omg`.
+Of a font with a sliding weight the browser draws the usual one:
+`font.at` can give the others, but the browser does not ask it yet.
 
 ## Pictures
 
@@ -578,6 +780,14 @@ standard says, capture and bubble, and a handler that calls
 `preventDefault()` stops what the browser would have done: the link
 is not followed, the form is not sent, the letter is not typed.
 
+What the user has selected is there as `getSelection()`, with ranges
+(`document.createRange()`) that stay where they were while the document
+changes, and in a field as `selectionStart` and `selectionEnd`; scripts can
+select, and hear of it (`selectstart`, `selectionchange`, `select`). Of
+what is typed and pasted they hear before (`beforeinput`, `copy`, `cut`,
+`paste`), and can do something else instead. There is no
+`contenteditable`.
+
 The browser does one thing at a time. A request a script makes with
 `fetch` or `XMLHttpRequest` is carried out when the script has
 returned, and the page stands still while it is; timers run between
@@ -670,7 +880,7 @@ not check it again.
 
 `tests/browser.sh` (run by `tests/run.sh browser`) builds
 `tests/browser/check.omg`, a program that exposes each part on the
-command line, and asks 118 things of it, of the browser and of the
+command line, and asks 120 things of it, of the browser and of the
 JavaScript engine. Nothing in it needs the network or a screen.
 
 - **Ciphers and hashes**: 116 vectors in `tests/browser/vectors.txt`,
@@ -715,11 +925,25 @@ JavaScript engine. Nothing in it needs the network or a screen.
   Python's `cryptography` package.
 - **Sites**: 191 rules about who owns a name and what a page may have
   (`tests/browser/rules.txt`), 151 series of visits that set cookies in
-  odd ways (`cookies.txt`), and a page that asks its own site and two
+  odd ways (`cookies.txt`), 198 lists of sources from which a page may
+  have pictures (`sources.txt`), and a page that asks its own site and two
   others for everything in some ninety ways (`pages/js/sites.html`). What
   its scripts get and what the servers hear are the same 226 lines as
   with Chromium. Another page goes back and loads itself again
-  (`pages/js/back.js`).
+  (`pages/js/back.js`), and one has rules of its own (`pages/js/csp.html`).
+- **What it remembers**: 49 questions about servers that want HTTPS
+  (`https.txt`), then runs of the browser one after the other and at the
+  same time, one of them stopped by force, with a look at the files: who
+  can read them, and that nothing of what was forgotten is left. A user
+  made of text goes through the history in a window (`memory.script`). The
+  store itself has a suite of its own, `tests/keep.sh`, with four programs
+  that write at once and are stopped at random.
+- **Windows, files and bookmarks**: users made of text open and close
+  windows, save files and make bookmarks (`windows.script`,
+  `saving.script`, `trouble.script`, `bookmarks.script`), while a server sends slowly, too
+  little, or in odd ways (`pour.omg`). 245 names that servers might give a
+  file are compared with what Chromium calls them, but where the browser
+  is more careful (`files.txt`).
 - **Addresses, HTML, unpacking**: files of cases with the wanted
   answers beside them in `tests/browser/want/`.
 - **Pictures**: nine files covering the kinds of PNG, GIF and JPEG,
@@ -789,7 +1013,12 @@ for about twenty; in those the browser keeps to the letter of the
 standard where Chromium does not, or Chromium asked twice. 1,960 series
 of visits with cookies, 20,000 addresses with odd hosts and 61,105 names
 of sites were compared too, the names with another program that reads
-the same list. What was done with scripts beyond the
+the same list. The rules that a page brings itself were compared on 700
+made-up pages, each with rules made up as well, and on 3,500 lists of
+sources: no difference was left. Of 136 pages with forms, `sandbox` and
+`upgrade-insecure-requests` 15 differ. This browser also asks over HTTPS
+where a server sends it on, says so to the script that asked, and runs no
+scripts where it cannot keep them shut in. What was done with scripts beyond the
 suite is under [What has been run](#what-has-been-run).
 
 ## What is not there
@@ -806,8 +1035,9 @@ suite is under [What has been run](#what-has-been-run).
   whole document has been read, not while it is. A list such as
   `getElementsByTagName` gives is what was there when it was asked
   for and does not follow the page. Requests are carried out one at a
-  time while the page waits. `localStorage` lasts as long as the
-  browser runs.
+  time while the page waits. There are no `storage` events: a page does
+  not hear what another window puts into `localStorage`. Windows cannot
+  reach each other (`opener`, `postMessage`).
 - **SVG pictures**, and so many logos and icons. Animated GIFs and
   WebPs stand still. No video or sound.
 - **HTTP/2 and HTTP/3.** Every server asked so far still speaks 1.1.
@@ -817,18 +1047,17 @@ suite is under [What has been run](#what-has-been-run).
   policies, no session resumption, no client certificates, and arithmetic whose time
   [depends on its secrets](#what-takes-a-time-that-depends-on-secrets).
   IPv6 addresses are not understood.
-- **In CSS**: `:hover` and the other states that change as the page is
-  used never match; no animations, transitions or transforms; no
+- **In CSS**: `:hover`, `:active` and `:visited` never match (`:focus`
+  and its relatives do); no animations, transitions or transforms; no
   `@font-face` (letters come from the system's fonts); no shadows;
   gradients are not clipped to rounded corners; grid has columns but
   not named areas or row templates; a box with `overflow: scroll`
   grows to hold its content.
 - **In HTML**: misnested tags are closed simply, not by the standard's
   full algorithm; no frames or iframes.
-- **In the window**: no tabs, bookmarks or downloads; no selecting
-  text on the page and no search in it; text is laid out left to right
-  only. Nothing is cached on disk and nothing is remembered after the
-  browser closes.
+- **In the window**: no tabs, no menu for the right button. What is
+  copied is text without its look, and what is selected cannot be pulled
+  elsewhere with the mouse. Pages and pictures are not cached on disk.
 - **On Windows**, the build is tested without a window (files, HTTP,
   and the screenshot checksum, under Wine). The window itself uses the
   same builtins as the video player, but the browser has not been

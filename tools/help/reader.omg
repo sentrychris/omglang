@@ -1,0 +1,781 @@
+;;;omg
+
+# tools/help/reader.omg: a page of the help, as a widget of the toolkit
+#
+#   alloc page := reader.Reader(proc(link) { open(link) })
+#   page.set_page(markdown.parts(read_file("ls.md")), [])
+#
+# It breaks lines, scrolls, and says which link somebody has followed. The
+# arrows, Page Up and Page Down, the space bar, Home and End move the page; Tab
+# goes from link to link and on to the next widget, Enter follows one. Text can
+# be selected with the mouse and copied.
+#
+# A page runs from right to left when its title does. Rows are made in the
+# direction of reading; then each is put in the order in which it is written, and
+# from there on every x is counted from the left edge of the page, whatever way
+# the window runs.
+
+import "../draw/bidi.omg" as bidi
+import "../draw/canvas.omg" as canvas
+import "../draw/font.omg" as letters
+import "../draw/unicode.omg" as unicode
+import "../draw/words.omg" as words
+import "../lib/utf8.omg" as utf8
+import "../ui/core.omg" as core
+import "../ui/edit.omg" as edit
+import "../ui/menus.omg" as menus
+import "../ui/scroll.omg" as scroll
+import "../ui/theme.omg" as theme
+import "markdown.omg" as markdown
+
+alloc WIDEST := 660                # a longer line is hard to read
+alloc PAD := 22
+alloc TERM := 170                  # room for what a list explains, at its left
+
+proc font_of(style, kind) { return style == "code" ? "code" : (style == "strong" and kind == "body" ? "strong" : kind) }
+
+# Where what begins at i ends, so that a row may: a word, or a letter or two of
+# writing without spaces. `begins` says where words of Thai and its like begin.
+proc end_of_word(cps, i, begins) {
+    alloc n := length(cps)
+    loop i < n and cps[i] != 32 {
+        i += 1
+        if i < n and (cps[i - 1] >= 0x2E80 and letters.ends_line(cps, i, n) or has_key(begins, i)) { break }
+    }
+    return i
+}
+proc begins_in(cps) { return letters.needs_line(cps, 0, length(cps)) ? words.places(cps, 0, length(cps), true) : {} }
+
+# May a row end between these two, where one span ends and the next begins?
+proc may_part(before, cp) { return (before >= 0x2E80 or cp >= 0x2E80) and not unicode.stays(before, cp) }
+
+# What stands behind a word without a blank between them, such as the comma
+# after a name in code: its width, from this span on.
+proc rest_of_word(spans, at, kind) {
+    alloc w := 0
+    alloc last := utf8.cps(spans[at - 1][0])[-1]
+    loop at < length(spans) {
+        alloc [text, style, _] := spans[at]
+        alloc cps := utf8.cps(text)
+        if may_part(last, cps[0]) { break }
+        alloc n := end_of_word(cps, 0, begins_in(cps))
+        w += letters.measure(theme.font(font_of(style, kind)), cps, 0, n) + (style == "code" and kind != "code" ? theme.px(8) : 0)
+        if n < length(cps) { break }
+        last := cps[-1]
+        at += 1
+    }
+    return w
+}
+
+# The letters of a piece where they stand: see font.omg. They are asked for when
+# they are drawn, which for most of a long page is never.
+proc line_of(p) {
+    if p.line == none { p.line := letters.run(theme.font(p.font), p.cps, p.from, p.to, p.back) }
+    return p.line
+}
+
+class Reader extends scroll.Rolling {
+    alloc role := "document"
+    alloc focusable := true
+    alloc step := 60
+
+    proc init(fn) {
+        super.init()
+        self.fn := fn
+        self.page := []            # what markdown.parts() gave
+        self.words := []           # looked for, in small letters: they are marked
+        self.rows := []            # {y, h, base, pieces, text, after}
+        self.backs := []           # behind code: {y, h, x, w, text}
+        self.rules := []           # [x, y, w]
+        self.links := []           # {to, text, rects: [[x, y, w, h], ...]}
+        self.back := false         # does the page run from right to left?
+        self.said := []            # what a screen reader says: {role, name, y, h}
+        self.high := 0
+        self.made_for := ""        # the width and the scale that all of this is for
+        self.link := -1            # the one that has the keyboard
+        self.hot_link := -1
+        self.down := none          # where the button went down: a place in the text
+        self.picked := none        # [from, to] in the text, in the order they were made
+    }
+
+    proc set_page(page, words) {
+        self.page := page
+        self.words := [core.lower(w) for w in words]
+        self.made_for := ""
+        self.link := -1
+        self.hot_link := -1
+        self.down := none
+        self.picked := none
+        self.top := 0
+        self.changed()
+        if self.w > 0 {
+            self.arrange()
+            self.to_word()
+        }
+        return none
+    }
+
+    proc wide() { return [theme.px(240), theme.px(WIDEST)] }
+    proc tall(w) { return [theme.px(120), theme.px(400)] }
+    proc full_h() { return self.high }
+    proc restyled() {
+        self.made_for := ""
+        return super.restyled()
+    }
+    proc arrange() {
+        # with the bar there is less room, and so more lines
+        for turn in 0..2 {
+            self.lay()
+            super.arrange()
+        }
+        return none
+    }
+
+    # --- from parts to rows ---
+
+    proc lay() {
+        alloc v := self.view()
+        alloc made := f"{v[2]} {theme.now.serial}"
+        if made == self.made_for { return none }
+        self.made_for := made
+        # what is selected stays so when the lines are broken elsewhere
+        alloc held := self.down == none or self.down.place == none ? none : self.number_of(self.down.place)
+        alloc picked := self.picked == none ? none : [self.number_of(p) for p in self.picked]
+        self.rows := []
+        self.backs := []
+        self.rules := []
+        self.links := []
+        self.said := []
+        alloc x := theme.px(PAD)
+        alloc wide := core.most_of(theme.px(80), core.least_of(v[2] - x * 2, theme.px(WIDEST)))
+        alloc y := theme.px(18)
+        alloc before := ""
+        alloc term := 0
+        self.back := self.runs_back()
+        for i, part in self.page {
+            alloc from := y
+            match part.kind {
+                case "head" {
+                    if before != "" { y += theme.px(part.level == 1 ? 0 : (part.level == 2 ? 14 : 10)) }
+                    y := self.flow(part.spans, x, y, wide, part.level == 1 ? "title" : (part.level == 2 ? "heading" : "strong"), "\n") + theme.px(6)
+                    append(self.said, {role: "heading", name: markdown.plain(part.spans), y: from, h: y - from})
+                }
+                case "text" {
+                    y := self.flow(part.spans, x, y + theme.px(before == "text" ? 4 : 0), wide, "body", "\n") + theme.px(6)
+                    append(self.said, {role: "paragraph", name: markdown.plain(part.spans), y: from, h: y - from})
+                }
+                case "item" {
+                    if before != "item" { term := self.term_width(i, wide) }
+                    alloc left := x + theme.px(18) * part.depth
+                    alloc spoken := markdown.plain(part.spans)
+                    if part.term != none {
+                        alloc need := self.width_of(part.term)
+                        alloc first := length(self.rows)
+                        alloc end := self.flow(part.term, left, y, wide - left + x, "body", need + theme.px(12) <= term ? "  " : "\n    ")
+                        if length(part.spans) > 0 {
+                            # beside it, or below when it is too long for that
+                            if need + theme.px(12) <= term {
+                                alloc base := self.rows[first]
+                                alloc second := length(self.rows)
+                                y := core.most_of(end, self.flow(part.spans, left + term, y, wide - term - left + x, "body", "\n"))
+                                self.level(base, second)
+                            } else {
+                                y := self.flow(part.spans, left + term, end, wide - term - left + x, "body", "\n")
+                            }
+                        } else {
+                            y := end
+                        }
+                        spoken := markdown.plain(part.term) + (spoken != "" ? ": " + spoken : "")
+                    } else {
+                        self.mark(part.mark, left, y)
+                        y := self.flow(part.spans, left + theme.px(18), y, wide - theme.px(18) - left + x, "body", "\n")
+                    }
+                    y += theme.px(5)
+                    append(self.said, {role: "listitem", name: spoken, y: from, h: y - from})
+                }
+                case "code" {
+                    y += theme.px(4)
+                    alloc top := y
+                    y += theme.px(8)
+                    for line in part.lines { y := self.flow([[line, "plain", none]], x + theme.px(12), y, wide - theme.px(24), "code", "\n") }
+                    y += theme.px(8)
+                    append(self.backs, {x: x, y: top, w: wide, h: y - top, text: list_join(part.lines, "\n")})
+                    append(self.said, {role: "code", name: list_join(part.lines, "\n"), y: from, h: y - from})
+                    y += theme.px(10)
+                }
+                case "table" {
+                    y := self.table(part.rows, x, y, wide) + theme.px(8)
+                    append(self.said, {role: "table", name: list_join([list_join([markdown.plain(c) for c in row], ", ") for row in part.rows], "\n"), y: from, h: y - from})
+                }
+                case "line" {
+                    append(self.rules, [x, y + theme.px(6), wide])
+                    y += theme.px(14)
+                }
+            }
+            # a list stands closer than two paragraphs do
+            if part.kind == "item" and (i + 1 == length(self.page) or self.page[i + 1].kind != "item") { y += theme.px(8) }
+            before := part.kind
+        }
+        self.high := y + theme.px(18)
+        self.settle(v[2])
+        if held != none { self.down.place := self.place_of(held) }
+        if picked != none { self.picked := [self.place_of(n) for n in picked] }
+        return none
+    }
+
+    # The first letter of the page says which way it runs.
+    proc runs_back() {
+        for part in self.page {
+            if has_key(part, "spans") {
+                alloc cps := utf8.cps(markdown.plain(part.spans))
+                return letters.from_right(cps, 0, length(cps), letters.FROM_LEFT)
+            }
+        }
+        return false
+    }
+
+    # From places in the direction of reading to places from the left edge, for a
+    # page that is so wide. And then it is known where the links are.
+    proc settle(wide) {
+        if self.back {
+            for r in self.rows { for p in r.pieces { p.x := wide - p.x - p.full } }
+            for b in self.backs { b.x := wide - b.x - b.w }
+            for l in self.rules { l[0] := wide - l[0] - l[2] }
+        }
+        for r2 in self.rows {
+            for p2 in r2.pieces {
+                if p2.link < 0 or p2.w == 0 { continue }
+                # blanks at the end of a piece are at its left if it runs that way
+                append(self.links[p2.link].rects, [p2.back ? p2.x + p2.full - p2.w : p2.x, r2.y, p2.w, r2.h])
+            }
+        }
+        return none
+    }
+
+    # The room for the terms of a list that begins with this part.
+    proc term_width(i, wide) {
+        alloc most := theme.px(40)
+        loop i < length(self.page) and self.page[i].kind == "item" {
+            if self.page[i].term != none {
+                alloc need := self.width_of(self.page[i].term) + theme.px(12)
+                if need <= theme.px(TERM) and need > most { most := need }
+            }
+            i += 1
+        }
+        return core.least_of(most, wide // 2)
+    }
+
+    # A row of its own height beside others: letters stand on one line.
+    proc level(row, second) {
+        if second >= length(self.rows) { return none }
+        alloc other := self.rows[second]
+        alloc by := row.y + row.base - other.y - other.base
+        if by != 0 { for r in self.rows[second:] { r.y += by } }
+        return none
+    }
+
+    proc mark(text, x, y) {
+        alloc cps := utf8.cps(text == "" ? "•" : text)
+        alloc line := letters.line(theme.font("body"), cps, 0, length(cps), self.back ? letters.FROM_RIGHT : letters.FROM_LEFT)
+        append(self.rows, {y: y, h: self.row_h("body"), base: theme.font("body").asc, side: true, text: "", after: "",
+            pieces: [{x: x + theme.px(4), w: line.width, full: line.width, cps: cps, from: 0, to: length(cps), end: length(cps), at: 0, line: line, back: false,
+                font: "body", color: "muted", link: -1, box: false, goes_on: false}]})
+        return none
+    }
+
+    proc row_h(kind) { return theme.font(kind).line + theme.px(4) }
+
+    # What the spans are wide without breaking them.
+    proc width_of(spans) {
+        alloc w := 0
+        for [text, style, _] in spans {
+            w += core.text_width(utf8.cps(text), style == "code" ? "code" : "body") + (style == "code" ? theme.px(8) : 0)
+        }
+        return w
+    }
+
+    # Put spans into rows of this width, and return where the next can go.
+    # `after` is what stands behind them when they are copied.
+    proc flow(spans, x, y, wide, kind, after) {
+        alloc high := self.row_h(kind)
+        alloc base := theme.font(kind).asc
+        alloc row := {y: y, h: high, base: base, side: false, pieces: [], text: "", after: after}
+        alloc pen := 0.0
+        alloc free := true         # may a row begin here?
+        spans := [one for one in spans if one[0] != ""]
+        alloc all := self.paragraph(spans, kind)
+        for at, [text, style, link] in spans {
+            alloc font := font_of(style, kind)
+            alloc f := theme.font(font)
+            alloc cps := utf8.cps(text)
+            alloc n := length(cps)
+            alloc number := -1
+            if link != none {
+                number := length(self.links)
+                append(self.links, {to: link, text: text, rects: []})
+            }
+            alloc box := style == "code" and kind != "code"
+            alloc side := box ? theme.px(4) : 0
+            alloc piece := none
+            alloc begins := begins_in(cps)
+            alloc i := 0
+            loop i < n {
+                alloc j := end_of_word(cps, i, begins)
+                alloc k := j
+                loop k < n and cps[k] == 32 { k += 1 }
+                alloc w := letters.measure(f, cps, i, j)
+                if pen > 0 and free and pen + w + side * 2 + (k == n and j == n ? rest_of_word(spans, at + 1, kind) : 0) > wide {
+                    self.finish(row, all, x, wide)
+                    row.after := " "
+                    row := {y: row.y + high, h: high, base: base, side: false, pieces: [], text: "", after: after}
+                    pen := 0.0
+                    piece := none
+                }
+                if w > wide {
+                    # one word that is wider than the page
+                    j := i + 1
+                    loop j < n and letters.measure(f, cps, i, j + 1) <= wide { j += 1 }
+                    k := j
+                }
+                if piece == none {
+                    piece := {x: 0, w: 0, full: 0, cps: cps, from: i, to: i, end: i, at: length(row.text), line: none, back: false,
+                        font: font, color: number >= 0 ? "accent" : (style == "soft" ? "muted" : "text"), link: number, box: box, goes_on: false, span: at}
+                    append(row.pieces, piece)
+                    pen += side * 2
+                }
+                piece.to := k
+                if j > i { piece.end := j }
+                row.text := row.text + utf8.encode(cps[i:k])
+                pen += letters.measure(f, cps, i, k)
+                free := k > j or w > wide or j < n or at + 1 < length(spans) and may_part(cps[n - 1], ascii(spans[at + 1][0][0]))
+                i := k
+            }
+        }
+        self.finish(row, all, x, wide)
+        return row.y + high
+    }
+
+    # The spans as one paragraph, if it is not simply written from left to
+    # right: {way, starts}, where `starts` says where in it each span begins.
+    # Code keeps its own order, whatever is around it.
+    proc paragraph(spans, kind) {
+        alloc base := self.back and kind != "code" ? 1 : 0
+        alloc cps := []
+        alloc starts := []
+        for [text, style, _] in spans {
+            alloc alone := style == "code" and kind != "code"
+            if alone { append(cps, 0x2066) }
+            append(starts, length(cps))
+            cps := [*cps, *utf8.cps(text)]
+            if alone { append(cps, 0x2069) }
+        }
+        alloc way := bidi.paragraph(cps, 0, length(cps), base)
+        return way.plain ? none : {way: way, starts: starts}
+    }
+
+    # A row has all its pieces: put them where they stand.
+    proc finish(row, all, x, wide) {
+        append(self.rows, row)
+        if all != none { row.pieces := self.ordered(row, all) }
+        alloc pen := 0.0
+        for i, p in row.pieces {
+            alloc f := theme.font(p.font)
+            alloc side := p.box ? theme.px(4) : 0
+            p.full := letters.measure(f, p.cps, p.from, p.to)
+            p.w := p.end == p.to ? p.full : (p.end > p.from ? letters.measure(f, p.cps, p.from, p.end) : 0)
+            # code in which some letters run the other way has one box
+            p.goes_on := p.box and i + 1 < length(row.pieces) and row.pieces[i + 1].span == p.span
+            if i == 0 or not row.pieces[i - 1].goes_on { pen += side }
+            p.x := pen
+            pen += p.full + (p.goes_on ? 0 : side)
+        }
+        # in the direction of reading, as long as the page is made
+        alloc turned := all != none and all.way.base == 1
+        for p2 in row.pieces { p2.x := x + (self.back ? (turned ? pen : wide) - p2.x - p2.full : p2.x) }
+        return none
+    }
+
+    # The pieces from left to right. One in which some letters run the other way
+    # comes in several.
+    proc ordered(row, all) {
+        if length(row.pieces) == 0 { return [] }
+        alloc first := row.pieces[0]
+        alloc last := row.pieces[-1]
+        alloc out := []
+        for [from, to, level] in bidi.runs(all.way, all.starts[first.span] + first.from, all.starts[last.span] + last.to) {
+            alloc back := (level & 1) == 1
+            for p in back ? row.pieces[::-1] : row.pieces {
+                alloc start := all.starts[p.span]
+                alloc a := core.most_of(p.from, from - start)
+                alloc b := core.least_of(p.to, to - start)
+                if a < b { append(out, {**p, from: a, to: b, end: core.most_of(a, core.least_of(p.end, b)), at: p.at + a - p.from, back: back}) }
+            }
+        }
+        return out
+    }
+
+    # Columns as wide as what is in them, or as there is room.
+    proc table(rows, x, y, wide) {
+        alloc wides := []
+        for row in rows {
+            for i, cell in row {
+                if i == length(wides) { append(wides, 0) }
+                wides[i] := core.most_of(wides[i], self.width_of(cell) + theme.px(16))
+            }
+        }
+        alloc given := core.divide([[core.least_of(w, theme.px(60)), w] for w in wides], [0 for w in wides], wide)
+        for at, row in rows {
+            alloc end := y
+            alloc left := x
+            for i, cell in row {
+                end := core.most_of(end, self.flow(cell, left, y, given[i] - theme.px(12), at == 0 ? "strong" : "body", i + 1 < length(row) ? "\t" : "\n"))
+                left += given[i]
+            }
+            y := end + theme.px(3)
+            append(self.rules, [x, y, wide])
+            y += theme.px(4)
+        }
+        return y
+    }
+
+    # --- drawing ---
+
+    proc paint() {
+        alloc v := self.view()
+        alloc c := theme.color
+        canvas.fill(self.x, self.y, self.w, self.h, c.surface)
+        alloc was := scroll.clip_to(v[0], v[1], v[2], v[3])
+        if was == none { return none }
+        alloc turned := canvas.mirror(false)
+        alloc x := turned ? canvas.other_side(v[0], v[2]) : v[0]
+        alloc y := v[1] - self.top
+        for b in self.backs {
+            if y + b.y + b.h > v[1] and y + b.y < v[1] + v[3] { canvas.round_rect(x + b.x, y + b.y, b.w, b.h, theme.px(5), 0, c.window) }
+        }
+        for r in self.rules { canvas.fill(x + r[0], y + r[1], r[2], theme.px(1), c.line) }
+        alloc range := self.range()
+        for at, r in self.rows {
+            if y + r.y + r.h < v[1] or y + r.y > v[1] + v[3] { continue }
+            if range != none and not r.side { self.paint_picked(at, r, range, x, y) }
+            alloc wide := 0.0          # what the pieces before this one take that share its box
+            for p in r.pieces {
+                if p.box and range == none and not p.goes_on {
+                    canvas.round_rect(floor(x + p.x - wide) - theme.px(3), y + r.y, ceil(wide + p.w) + theme.px(6), r.h - theme.px(2), theme.px(3), 0, c.window)
+                }
+                wide := p.goes_on ? wide + p.full : 0.0
+            }
+            for p in r.pieces {
+                canvas.line(line_of(p), x + p.x, y + r.y + r.base + theme.px(1), c[p.color])
+            }
+            for [from, to] in self.marks(r) {
+                for [a, b2] in self.stretches(r, from, to) { canvas.fill(floor(x + a), y + r.y + r.h - theme.px(3), ceil(b2 - a), theme.px(2), c.warning) }
+            }
+        }
+        for i, l in self.links {
+            if i != self.hot_link and (i != self.link or not self.focused()) { continue }
+            for r2 in l.rects { canvas.fill(floor(x + r2[0]), y + r2[1] + theme.font("body").asc + theme.px(3), ceil(r2[2]), theme.px(1), c.accent) }
+        }
+        if self.link >= 0 and self.ringed() {
+            for r3 in self.links[self.link].rects { core.ring(floor(x + r3[0]), y + r3[1], ceil(r3[2]), r3[3] - theme.px(1), theme.px(2)) }
+        }
+        canvas.mirror(turned)
+        scroll.clip_back(was)
+        if self.link < 0 and self.ringed() { canvas.round_rect(self.x, self.y, self.w, self.h, 0, theme.px(2), c.focus) }
+        return none
+    }
+
+    proc paint_picked(at, r, range, x, y) {
+        alloc a := range[0]
+        alloc b := range[1]
+        if at < a[0] or at > b[0] { return none }
+        for [from, to] in self.stretches(r, at == a[0] ? a[1] : 0, at == b[0] ? b[1] : length(r.text)) {
+            canvas.fill(floor(x + from), y + r.y, ceil(to - from), r.h, theme.color[self.focused() ? "pick" : "pick_idle"])
+        }
+        return none
+    }
+
+    # Where in a row the words are that somebody has looked for.
+    proc marks(r) {
+        alloc out := []
+        if length(self.words) == 0 or r.side { return out }
+        alloc text := core.lower(r.text)
+        for w in self.words {
+            alloc at := str_find(text, w)
+            loop at >= 0 {
+                append(out, [at, at + length(w)])
+                at := str_find(text, w, at + length(w))
+            }
+        }
+        return out
+    }
+
+    # Down to the first of these words, if it is not in sight.
+    proc to_word() {
+        for r in self.rows {
+            if length(self.marks(r)) == 0 { continue }
+            if r.y + r.h > self.view()[3] { self.roll_to(r.y - self.view()[3] // 3) }
+            return none
+        }
+        return none
+    }
+
+    # --- places in the text: [row, letter] ---
+
+    # What a window calls x, from the left edge of the page, and back: where in
+    # the window something is that is w wide.
+    proc inward(x) {
+        alloc v := self.view()
+        return self.win != none and self.win.mirrored ? v[0] + v[2] - 1 - x : x - v[0]
+    }
+    proc outward(x, w) {
+        alloc v := self.view()
+        return self.win != none and self.win.mirrored ? v[0] + v[2] - x - w : v[0] + x
+    }
+
+    # Where the letters from..to of a row are: [[left, right], ...].
+    proc stretches(r, from, to) {
+        alloc out := []
+        for p in r.pieces {
+            alloc a := core.most_of(from - p.at, 0)
+            alloc b := core.least_of(to - p.at, p.to - p.from)
+            if a >= b { continue }
+            for [left, right] in letters.spans(line_of(p), p.from + a, p.from + b) {
+                # the edges of code are no gap
+                if length(out) > 0 and p.x + left - out[-1][1] < theme.px(9) { out[-1][1] := p.x + right } else { append(out, [p.x + left, p.x + right]) }
+            }
+        }
+        return out
+    }
+
+    proc place_at(x, y) {
+        alloc v := self.view()
+        x := self.inward(x)
+        y -= v[1] - self.top
+        alloc best := -1
+        alloc far := 0
+        for i, r in self.rows {
+            if r.side or length(r.pieces) == 0 { continue }
+            alloc last := r.pieces[-1]
+            alloc up := y < r.y ? r.y - y : (y >= r.y + r.h ? y - r.y - r.h + 1 : 0)
+            alloc side := x < r.pieces[0].x ? r.pieces[0].x - x : (x > last.x + last.full ? x - last.x - last.full : 0)
+            alloc away := up * 10000 + side
+            if best < 0 or away < far {
+                best := i
+                far := away
+            }
+        }
+        if best < 0 { return none }
+        alloc pieces := self.rows[best].pieces
+        for i2, p in pieces {
+            if x < p.x + p.full or i2 == length(pieces) - 1 { return [best, p.at + letters.index_at(line_of(p), x - p.x) - p.from] }
+        }
+    }
+
+    # Such a place as one number, which does not depend on where the lines
+    # are broken, and the place that has this number.
+    proc number_of(place) {
+        alloc n := place[1]
+        for r in self.rows[0:place[0]] { n += length(r.text) + (r.after == " " ? 0 : 1) }
+        return n
+    }
+    proc place_of(n) {
+        for i, r in self.rows {
+            alloc here := length(r.text)
+            if n < here or (n == here and r.after != " ") { return [i, n] }
+            n -= here + (r.after == " " ? 0 : 1)
+        }
+        alloc last := length(self.rows) - 1
+        return [last, length(self.rows[last].text)]
+    }
+
+    proc range() {
+        if self.picked == none { return none }
+        alloc a := self.picked[0]
+        alloc b := self.picked[1]
+        if a == b { return none }
+        return a[0] < b[0] or (a[0] == b[0] and a[1] < b[1]) ? [a, b] : [b, a]
+    }
+
+    proc picked_text() {
+        alloc range := self.range()
+        if range == none { return "" }
+        alloc out := []
+        alloc a := range[0]
+        alloc b := range[1]
+        for i in a[0]..=b[0] {
+            alloc r := self.rows[i]
+            if r.side { continue }
+            alloc text := r.text[i == a[0] ? a[1] : 0:i == b[0] ? b[1] : length(r.text)]
+            append(out, text)
+            # a row that was broken ends with its blank
+            if i < b[0] and r.after != " " { append(out, r.after) }
+        }
+        return list_join(out, "")
+    }
+
+    proc pick_all() {
+        alloc last := length(self.rows) - 1
+        if last < 0 { return none }
+        self.picked := [[0, 0], [last, length(self.rows[last].text)]]
+        return self.damage()
+    }
+
+    proc copy() {
+        alloc text := self.picked_text()
+        if text != "" and self.win != none { self.win.copy(text) }
+        return none
+    }
+
+    # --- the mouse ---
+
+    proc link_at(x, y) {
+        alloc v := self.view()
+        x := self.inward(x)
+        y -= v[1] - self.top
+        for i, l in self.links {
+            for r in l.rects { if x >= r[0] and x < r[0] + r[2] and y >= r[1] and y < r[1] + r[3] { return i } }
+        }
+        return -1
+    }
+    proc pointer(x, y) { return self.link_at(x, y) >= 0 ? "hand" : (self.place_near(x, y) ? "text" : "arrow") }
+    proc place_near(x, y) {
+        alloc v := self.view()
+        y -= v[1] - self.top
+        for r in self.rows { if not r.side and length(r.pieces) > 0 and y >= r.y and y < r.y + r.h { return true } }
+        return false
+    }
+    proc moved(x, y) {
+        alloc now := self.link_at(x, y)
+        if now != self.hot_link {
+            self.hot_link := now
+            self.damage()
+        }
+        return none
+    }
+    proc leave() {
+        self.hot_link := -1
+        self.damage()
+        return super.leave()
+    }
+    proc press(x, y, button, clicks, held) {
+        if button != 1 { return false }
+        self.down := {place: self.place_at(x, y), link: self.link_at(x, y), moved: false}
+        if self.down.place == none { return true }
+        self.picked := none
+        if clicks == 2 { self.pick_word(self.down.place) }
+        if clicks == 3 { self.picked := [[self.down.place[0], 0], [self.down.place[0], length(self.rows[self.down.place[0]].text)]] }
+        self.damage()
+        return true
+    }
+    proc pick_word(place) {
+        alloc cps := utf8.cps(self.rows[place[0]].text)
+        alloc [from, to] := edit.around(cps, core.least_of(place[1], length(cps) - 1), true)
+        self.picked := [[place[0], from], [place[0], to]]
+        return none
+    }
+    proc drag(x, y) {
+        if self.down == none or self.down.place == none { return none }
+        alloc v := self.view()
+        self.roll_to(self.top + (y < v[1] ? y - v[1] : (y > v[1] + v[3] ? y - v[1] - v[3] : 0)))
+        alloc to := self.place_at(x, y)
+        if to != self.down.place or self.down.moved {
+            self.down.moved := true
+            self.picked := [self.down.place, to]
+            self.damage()
+        }
+        return none
+    }
+    proc release(x, y, button) {
+        alloc down := self.down
+        self.down := none
+        if down != none and down.link >= 0 and not down.moved and self.link_at(x, y) == down.link { self.follow(down.link) }
+        return none
+    }
+    proc follow(i) {
+        alloc to := self.links[i].to
+        if self.fn != none { self.fn(to) }
+        return none
+    }
+
+    # Over an example the menu copies all of it.
+    proc menu_at(x, y) {
+        alloc out := []
+        if self.range() != none { append(out, menus.item("Copy", "Ctrl+C", proc() { return self.copy() })) }
+        alloc v := self.view()
+        for b in self.backs {
+            alloc top := v[1] - self.top + b.y
+            if y >= top and y < top + b.h { append(out, menus.item("Copy this example", "", proc() { return self.win.copy(b.text) })) }
+        }
+        append(out, menus.item("Select all", "Ctrl+A", proc() { return self.pick_all() }))
+        return out
+    }
+
+    # --- the keyboard ---
+
+    proc key(name, held) {
+        if held == core.CTRL {
+            if name == "c" or name == "C" {
+                self.copy()
+                return true
+            }
+            if name == "a" or name == "A" {
+                self.pick_all()
+                return true
+            }
+        }
+        if name == "tab" and (held == 0 or held == core.SHIFT) { return self.step_link(held == 0 ? 1 : -1) }
+        if held != 0 and not (name == " " and held == core.SHIFT) { return false }
+        alloc page := self.view()[3] - theme.px(40)
+        match name {
+            case "enter" {
+                if self.link < 0 { return false }
+                self.follow(self.link)
+            }
+            case "up" { self.roll_to(self.top - theme.px(40)) }
+            case "down" { self.roll_to(self.top + theme.px(40)) }
+            case "pageup" { self.roll_to(self.top - page) }
+            case "pagedown" { self.roll_to(self.top + page) }
+            case " " { self.roll_to(self.top + (held == 0 ? page : -page)) }
+            case "home" { self.roll_to(0) }
+            case "end" { self.roll_to(self.high) }
+            else { return false }
+        }
+        return true
+    }
+    proc step_link(by) {
+        alloc next := self.link + by
+        if self.link < 0 { next := by > 0 ? 0 : -1 }
+        if next < 0 or next >= length(self.links) {
+            self.link := -1
+            self.damage()
+            return false
+        }
+        self.link := next
+        alloc r := self.links[next].rects
+        if length(r) > 0 { self.roll_into(r[0][1] - theme.px(20), r[length(r) - 1][1] + r[length(r) - 1][3] + theme.px(20)) }
+        self.damage()
+        return true
+    }
+    proc blur() {
+        self.link := -1
+        return super.blur()
+    }
+
+    # --- for a screen reader, and for tests ---
+
+    proc value() { return self.focused() and self.link >= 0 ? self.links[self.link].text : "" }
+    proc parts() {
+        alloc out := []
+        alloc v := self.view()
+        for s in self.said {
+            append(out, {role: s.role, name: s.name, value: "", states: [], rect: [v[0], v[1] - self.top + s.y, v[2], s.h], kids: []})
+        }
+        for i, l in self.links {
+            if length(l.rects) == 0 { continue }
+            alloc r := l.rects[0]
+            append(out, {role: "link", name: l.text, value: l.to, states: i == self.link and self.focused() ? ["focused"] : [],
+                rect: [floor(self.outward(r[0], r[2])), v[1] - self.top + r[1], ceil(r[2]), r[3]], kids: []})
+        }
+        return out
+    }
+}

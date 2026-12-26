@@ -1,0 +1,128 @@
+# Languages, accessibility and packages: where this work stands
+
+Written on 2026-12-26, when the work went to other hands. It covers text in
+every direction, the screen reader and its voice, Braille displays, input
+methods, the desktop in 18 languages, the help window, and packages with the
+Software program. How each part works stands in its own guide; this page has
+what the guides do not say.
+
+| Part | Guide | Decision | Suites |
+| ---- | ----- | -------- | ------ |
+| Drawing text: right to left, joined letters, Indic scripts, emoji | `tools/draw/README.md` | | `draw` |
+| Screen reader, contrast, magnifier, keyboard only | `tools/desktop/reader/README.md`, `tools/ui/README.md` | [19](../adr/0019-reading-the-screen-aloud.md) | `reader`, `desktop-shell`, `ui`, `login` |
+| Voice, 19 languages | `tools/speech/README.md`, `tests/speech/README.md` | | `speech` |
+| Braille | `tools/braille/README.md`, `tests/braille/README.md` | [35](../adr/0035-braille-displays.md) | `braille`, `reader`, `login` |
+| Input methods, the list of emoji | `tools/typing/README.md`, `tests/typing/README.md` | [21](../adr/0021-input-methods-in-the-program.md) | `typing` |
+| Texts, dates, sorting in 18 languages besides English | `tools/lang/README.md` | [26](../adr/0026-the-desktop-in-other-languages.md) | `lang` |
+| Help pages, `man`, F1 | `tools/help/README.md` | | `help` |
+| Packages, `omg-pkg`, Software | `docs/13-packages.md` | [11](../adr/0011-packages.md) | `pkg`, `software` |
+
+## What a new program with a window has to do
+
+1. Every text goes through `tools/lang/say.omg`, or to the toolkit as a plain
+   string, which looks it up. Then `omg tools/lang/collect.omg` puts it into
+   `tools/lang/data/*.po`, and somebody translates it in all of them;
+   `collect.omg --check` and the suite `lang` find what is left. Never build a
+   sentence out of pieces: `say.fill("Copy {1} to {2}", [...])`. A word with
+   two meanings: `say.meant("of a stick", "Format")`. An error of the system is
+   shown with `tools/lang/errors.omg`, never with `f"{e}"`.
+2. Every control has a name. A line that changes by itself has the role
+   `status` and a short form in `news`; a warning has the role `alert`; pages
+   that take turns have the role `region` and a name; a list says with `empty`
+   why there is nothing in it.
+3. A help page in `tools/help/pages/en/programs` (or `commands`, with every
+   option). The suite `help` compares the pages with the programs.
+4. Look at it in German (long words), Arabic (everything in the mirror) and
+   Japanese: `OMG_LANGUAGE=ar omg tools/apps/...`. Widgets count x in the
+   direction of reading and need nothing for that. Rows of buttons are a
+   `ui.Flow`, because they do not fit in every language.
+5. Hear it: `READER_KEEP=1 tests/run.sh reader` writes down what is said
+   now; then look at the difference.
+
+## What is not there
+
+- **In English only:** everything on a terminal, with the help pages of the
+  commands; the guides about the network, programming and the system; the
+  installer without a window; the screen that asks for the password of an
+  encrypted disk when the computer starts (`tools/os/unlock`, which has only
+  4 MiB on the disk and so draws its few letters itself; it is not read aloud
+  either); errors inside TLS.
+- **Braille displays on OMG OS itself** need `/dev/bus/usb`, which the kernel
+  got on a branch of its own. If `tools/usb/usb.omg` exists and `omg-usb-talk` is in
+  `tools/os/system.toml`, this is done. On Linux it works without it.
+- Bluetooth displays, and those with a protocol of their own.
+- Cantonese and Cangjie, a font with the Japanese shapes of the signs.
+- Installing packages for everybody on OMG OS, and sources over https have
+  not been tried.
+- `:hover` in the browser. Programs without our toolkit say only their title.
+
+## What nobody has tried
+
+Say so whenever these parts are described.
+
+- **No native speaker** has read the translations, heard the voices or
+  written with the input methods. Claude translated all texts. The voices were
+  measured with programs that listen (`tests/speech/README.md`): that finds
+  sounds that are wrong, not a voice that is unpleasant.
+- **Nobody who is blind** has used the screen reader, and nobody who reads
+  Braille has seen the output. No real Braille display was ever plugged in;
+  the tests imitate two kinds (`tests/braille/things.omg`).
+- `omg-pkg` on Windows and macOS.
+
+The best next step is not more code. It is one person who uses such a
+display or a screen reader every day, and one reader for each language.
+
+## Rules that are easy to break
+
+- **Licences.** These were only compared with, and nothing of them may be
+  copied: espeak-ng, liblouis, BRLTTY, NVDA, CC-CEDICT, libchewing, the rule
+  book of Unified English Braille, translations of other systems. Data that
+  is in the repository says where it comes from (`LICENSES.txt` beside it, or the head of
+  the file). Share-alike licences (CC BY-SA) do not go in, although word pairs
+  of open-gram would make Chinese about three points better.
+- **The English voice stays as it is**, to the bit: `tests/speech` has a sum of it.
+- Adding a language means: `tools/lang/data/CODE.po`, `places/CODE.po`, a
+  keyboard, `tools/speech/tongues/`, `tools/braille/codes/`, help pages,
+  `tests/braille/CODE.txt`. `tools/lang/README.md` has the order.
+- Sort and search names with `tools/lang/order.omg`, never with `<` and
+  `str.to_lower`. Names of keys: `tools/lang/keys.omg`.
+- Traditional Chinese is a language of its own (`zh-Hant`), not a font for
+  `zh`; `say.in_chinese()` is true for both.
+- Programs that work as root for a window get its language from the login
+  service; on a terminal they speak English.
+
+## Traps
+
+- An X11 request has at most 65,535 words, so long properties are sent in
+  pieces (`set_property`).
+- Two procs with one name in a file: the later one wins, silently.
+- A variable of a module that is assigned anew there keeps its old value for
+  whoever has imported it. Change a dict or a list in place, or ask a proc.
+- `x or ""` gives true or false, not `x`.
+- A window that does not answer within 0.4 seconds is called by its title
+  alone. Tests start the reader with `--patience 5000`, because machines
+  under load are slower.
+- `audio_write` raises when the sound server has ended.
+- Tests set `XDG_DATA_HOME`, or they change the learned words of whoever runs
+  them. A script for `omg-desktop --script` ends with `quit`, or it waits 200 s.
+- Built programs contain the path of their source, so `omg-pkg` builds in a
+  fixed directory to get the same bytes. Changing `archive.pack` or
+  `tools/lib/deflate.omg` changes the hashes of newly packed archives.
+- File names on OMG OS have at most 63 bytes; packages keep to that.
+- With all languages the system takes about 345 MB. Its disk has 512 MiB, and
+  the installer wants 840 MB, because it keeps room for a second system.
+  Tests that install need disks larger than that.
+
+## How mistakes were found
+
+- Copies of the window tests, run in every language, that save a picture and
+  the outline of every state. Then all pictures were looked at. This found
+  texts that were cut off, English left over, and arrows that pointed the wrong way.
+- Dates, plurals, numbers and sorting were compared with `Intl` in node
+  (`tests/lang/expected.js`); lines and carets with Chromium; Vietnamese
+  typing with UniKey; Braille with liblouis; signatures with OpenSSL and signify.
+- Users who press anything (`tests/desktop-shell`, `tests/braille/user.omg`):
+  after each step the outline, what is said, and what is on the display have
+  to agree.
+- The sound of a machine in QEMU, recorded and given to a program that
+  listens: `-device intel-hda -device hda-output -audiodev wav,...`.

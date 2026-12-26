@@ -21,12 +21,16 @@
 import "../draw/canvas.omg" as canvas
 import "../draw/font.omg" as letters
 import "../lib/utf8.omg" as utf8
+import "../lang/say.omg" as say
 import "theme.omg" as theme
 import "core.omg" as core
 import "screen.omg" as screen
 import "xwindow.omg" as xwindow
 import "menus.omg" as menus
 import "drag.omg" as dragging
+import "access.omg" as access
+import "typing.omg" as typing
+import "guide.omg" as guide
 
 # How a key with what was held down is written: "ctrl+shift+s", "f5",
 # "ctrl++". Shift counts for letters and for keys with a name.
@@ -74,16 +78,54 @@ class Window {
     alloc on_close := none         # proc(), when the user has closed the window
     alloc may_close := none        # proc() -> false for "not yet", where the program is asked: see shut_by_user()
     alloc on_resize := none        # proc(w, h), in pixels
+    alloc help := none             # the page that F1 opens: "programs/files", "" for the one about this program, none for nothing.
+                                   # run() makes "" of none; who calls start() may be a login screen, which must start no program
+    alloc on_help := none          # proc(page), instead of opening it
+    alloc on_look := none          # proc(), when there is another scale or theme
+    alloc told := none             # the part with the keyboard, as the host was told last
+    alloc read := 0                # to whom tell_reader() has said something, 0 for nobody
+    alloc read_out := ""           # and what that was
     alloc drawn := 0               # how often a picture was shown
+    alloc mirrored := say.from_right()       # is it from right to left? Then all x are counted from the right edge.
 
     # A window whose inside is w x h at a scale of 1.
     proc init(title, w, h) {
-        self.title := title
+        self.title := say.of(title)
         self.styled := theme.now.serial
+        self.scale := theme.now.scale          # that it has its size for
         self.w := theme.px(w)
         self.h := theme.px(h)
-        self.pic := canvas.make(self.w, self.h)
+        self.pic := self.sheet(self.w, self.h)
         self.dirty := [[0, 0, self.w, self.h]]
+    }
+
+    # --- from right to left ---
+    #
+    # In the languages that are written so, the whole window is laid out in
+    # the mirror. Widgets need not know: for them x grows as they read. Only
+    # here, where the screen is, it is turned round, and canvas.omg does the
+    # same with what they draw.
+
+    proc sheet(w, h) {
+        alloc pic := canvas.make(w, h)
+        pic.flip := self.mirrored
+        return pic
+    }
+    # A place in the window as the screen counts it, or the other way.
+    proc turned(x) { return self.mirrored ? self.w - 1 - x : x }
+    proc turned_rect(r) { return self.mirrored ? [self.w - r[0] - r[2], r[1], r[2], r[3]] : r }
+    # [x0, y0, x1, y1] of one or both.
+    proc turned_part(r) { return self.mirrored ? [self.w - r[2], r[1], self.w - r[0], r[3]] : r }
+    # The program speaks another language now.
+    proc take_side() {
+        if self.mirrored == say.from_right() { return none }
+        self.close_popups()
+        self.hide_hint()
+        self.mirrored := not self.mirrored
+        self.pic := self.sheet(self.w, self.h)
+        self.stale := true
+        self.damage_all()
+        return none
     }
 
     proc now() {
@@ -160,7 +202,9 @@ class Window {
             self.let_go()
             self.set_focus(none)
             t.root.detach()
-            if t.before != none and t.before.win != none and t.before.usable() { self.set_focus(t.before) }
+            if t.before == none or t.before.win == none { continue }
+            # That may be on a page that is not shown any more.
+            if t.before.usable() and is_shown(t.before) { self.set_focus(t.before) } else { self.focus_first() }
         }
         self.pointer_again(false)
         for t2 in gone {
@@ -208,12 +252,22 @@ class Window {
         self.hide_hint()
         self.stale := true
         self.damage_all()
+        if self.on_look != none { self.on_look() }
+        return none
+    }
+    # The desktop has another look now: follow it, and grow or shrink with
+    # what is in the window.
+    proc follow_look(scale, name) {
+        if theme.now.scale != scale or theme.now.name != name { theme.apply(scale, name) }
+        alloc was := self.scale
+        self.scale := theme.now.scale
+        if was != self.scale and self.open { self.host.size(floor(self.w * self.scale / was + 0.5), floor(self.h * self.scale / was + 0.5)) }
         return none
     }
 
     proc set_title(text) {
-        self.title := text
-        if self.open { self.host.title(text) }
+        self.title := say.of(text)
+        if self.open { self.host.title(self.title) }
         return none
     }
 
@@ -236,7 +290,8 @@ class Window {
     # This part must be drawn again. Rectangles that overlap become one.
     proc damage_rect(x0, y0, x1, y1) {
         for l in self.layers {
-            if l.apart != none and overlap(l.rect, [x0, y0, x1, y1]) { l.apart.dirty := true }
+            alloc b := l.rect
+            if l.apart != none and overlap([b[0], b[1], b[0] + b[2], b[1] + b[3]], [x0, y0, x1, y1]) { l.apart.dirty := true }
         }
         alloc r := [core.most_of(x0, 0), core.most_of(y0, 0), core.least_of(x1, self.w), core.least_of(y1, self.h)]
         if r[0] >= r[2] or r[1] >= r[3] { return none }
@@ -256,14 +311,18 @@ class Window {
     # Where popups can go, counted from the corner of the window.
     proc room() {
         alloc r := self.open ? self.host.room() : none
-        return r == none ? [0, 0, self.w, self.h] : r
+        return r == none ? [0, 0, self.w, self.h] : self.turned_part(r)
     }
     # A window of its own for a popup, or none if it goes inside this one.
-    proc apart(rect) {
+    proc apart(rect) { return self.beside(rect, false) }
+    # One that never has the keyboard.
+    proc strip(rect) { return self.beside(rect, true) }
+    proc beside(rect, quiet) {
         if self.open == false or self.host.room() == none { return none }
-        alloc host := self.host.popup(rect[0], rect[1], rect[2], rect[3])
+        alloc [x, y, w, h] := self.turned_rect(rect)
+        alloc host := quiet ? self.host.strip(x, y, w, h) : self.host.popup(x, y, w, h)
         if host == none { return none }
-        return {host: host, pic: canvas.make(rect[2], rect[3]), dirty: true}
+        return {host: host, pic: self.sheet(rect[2], rect[3]), dirty: true}
     }
 
     proc layout() {
@@ -314,22 +373,28 @@ class Window {
     proc draw(k) {
         if k.shown == false or k.w <= 0 or k.h <= 0 { return none }
         alloc c := canvas.get_clip()
-        alloc o := theme.px(3)
-        if k.x - o >= c[2] or k.x + k.w + o <= c[0] or k.y - o >= c[3] or k.y + k.h + o <= c[1] { return none }
+        alloc o := theme.px(core.MARGIN)
+        alloc a := [core.most_of(c[0], k.x - o), core.most_of(c[1], k.y - o), core.least_of(c[2], k.x + k.w + o), core.least_of(c[3], k.y + k.h + o)]
+        if a[0] >= a[2] or a[1] >= a[3] { return none }
+        # What sticks out further is cut off, of itself as of its kids, which
+        # do so where there is too little room: a part of the window that does
+        # not touch k is drawn without asking it.
+        canvas.clip(a[0], a[1], a[2], a[3])
         k.paint()
         if length(k.kids) > 0 {
-            # Where there is too little room a kid can stick out. It is cut
-            # off there, since a part of the window that does not touch k is
-            # drawn without asking its kids.
-            alloc i := k.clips ? k.inside() : [k.x - o, k.y - o, k.x + k.w + o, k.y + k.h + o]
-            alloc n := [core.most_of(c[0], i[0]), core.most_of(c[1], i[1]), core.least_of(c[2], i[2]), core.least_of(c[3], i[3])]
+            alloc n := a
+            if k.clips {
+                alloc i := k.inside()
+                n := [core.most_of(a[0], i[0]), core.most_of(a[1], i[1]), core.least_of(a[2], i[2]), core.least_of(a[3], i[3])]
+            }
             if n[0] < n[2] and n[1] < n[3] {
                 canvas.clip(n[0], n[1], n[2], n[3])
                 for each in k.kids { self.draw(each) }
-                canvas.clip(c[0], c[1], c[2], c[3])
+                canvas.clip(a[0], a[1], a[2], a[3])
             }
         }
         k.paint_after()
+        canvas.clip(c[0], c[1], c[2], c[3])
         return none
     }
 
@@ -353,6 +418,10 @@ class Window {
             if self.drag != none {
                 self.drag.paint_mark()
                 self.drag.paint_note()
+            }
+            if self.typing != none {
+                self.typing.paint_over()
+                if self.typing.apart == none { self.typing.paint() }
             }
             if self.hint != none and self.hint.apart == none {
                 alloc t := self.hint.rect
@@ -388,6 +457,7 @@ class Window {
             a.host.draw(a.pic, [[0, 0, r[2], r[3]]])
             any := true
         }
+        if self.typing != none and self.typing.draw_apart() { any := true }
         return any
     }
 
@@ -396,17 +466,38 @@ class Window {
     proc tick() {
         self.run_timers()
         if self.styled != theme.now.serial { self.restyled() }
+        self.take_side()
         if self.stale {
             self.layout()
             self.pointer_again(false)
         }
         alloc any := self.draw_apart()
+        if self.open and (any or length(self.dirty) > 0) { self.tell_spot() }
+        alloc who := self.open ? self.host.reader() : 0
+        if who != 0 and (any or length(self.dirty) > 0 or self.read != who) { self.tell_reader(who) }
+        self.read := who
         if length(self.dirty) == 0 { return any }
         alloc parts := self.dirty
         self.draw_all()
         self.drawn += 1
-        if self.open { self.host.draw(self.pic, parts) }
+        if self.open { self.host.draw(self.pic, [self.turned_part(r) for r in parts]) }
         return true
+    }
+
+    proc tell_spot() {
+        alloc r := self.focused == none ? none : self.focused.spot()
+        if r != self.told and r != none { self.host.attend(self.turned_rect(r)) }
+        self.told := r
+        return none
+    }
+
+    # What the user is at, for a program that reads it aloud. It is said
+    # again only when it is something else.
+    proc tell_reader(who) {
+        alloc text := access.packed(access.now(self))
+        if text != self.read_out or self.read != who { self.host.tell(text) }
+        self.read_out := text
+        return none
     }
 
     # --- time ---
@@ -450,6 +541,7 @@ class Window {
 
     proc set_focus(k) {
         if k != none and k.id == self.focus_id { return none }
+        self.finish_typing()
         alloc old := self.focused
         self.focused := k
         self.focus_id := k == none ? 0 : k.id
@@ -457,6 +549,14 @@ class Window {
         if k != none {
             k.focus()
             self.reveal(k)
+            # what a button with only a picture is for, for eyes too
+            if self.by_key and k.tip != "" {
+                self.hide_hint()
+                self.hint_timer := self.after(600, proc() {
+                    self.hint_timer := 0
+                    if k.focused() { self.show_hint(k, [k.x, k.y, k.h + theme.px(4)]) }
+                })
+            }
         }
         return none
     }
@@ -484,6 +584,18 @@ class Window {
         alloc out := []
         collect(self.top().root, out)
         return out
+    }
+
+    # What the user reads elsewhere, on a Braille display, is where the keyboard is to go:
+    # to the widget of this number, and in a text to a character of a line, unless that
+    # is -1.
+    proc go_to(id, row, col) {
+        for k in self.stops() {
+            if k.id != id { continue }
+            self.set_focus(k)
+            if row >= 0 { k.read_from(row, col) }
+        }
+        return none
     }
 
     proc focus_first() {
@@ -537,7 +649,36 @@ class Window {
         return none
     }
 
-    proc on_key(name, held) {
+    # Where text is being put together, if anywhere (typing.omg).
+    alloc typing := none
+    proc typing_for(k) {
+        alloc keyboard := self.host == none ? "" : self.host.method()
+        if self.typing != none and self.typing.keyboard == "signs" and self.typing.method.busy() and k != none { return self.typing }
+        if self.typing != none and self.typing.keyboard != keyboard {
+            self.typing.finish()
+            self.typing := none
+        }
+        if keyboard == "" or k == none or k.usable() == false or k.writes() == false { return none }
+        if self.typing == none { self.typing := typing.Typing(self, keyboard) }
+        return self.typing.method == none ? none : self.typing
+    }
+    # The list of emoji and other signs, for the widget with the keyboard.
+    # False when no text can be typed there.
+    proc open_signs() {
+        alloc k := self.focused
+        if k == none or k.usable() == false or k.writes() == false or self.host == none { return false }
+        self.finish_typing()
+        self.typing := typing.Signs(self, self.host.layout(), self.host.method())
+        return self.typing.open(k)
+    }
+    # Something else happens now: what was typed so far is taken as it is.
+    proc finish_typing() {
+        if self.typing != none { self.typing.finish() }
+        return none
+    }
+
+    # `pad`: the number pad has written it, or "dots", the keys of a Braille display.
+    proc on_key(name, held, pad) {
         self.hide_hint()
         if self.drag != none {
             if name == "escape" and self.drag.guest == false { self.let_go() }
@@ -547,10 +688,20 @@ class Window {
             self.by_key := true
             if self.focused != none { self.focused.damage() }
         }
+        if typing.wants_signs(name, held) and self.open_signs() { return true }
+        alloc method := self.typing_for(self.focused)
+        if method != none and method.take_key(self.focused, name, held, pad) { return true }
+        return self.give_key(name, held)
+    }
+    # A key for the widget with the keyboard, or for those around it.
+    # From right to left the key "left" goes on, and "right" goes back.
+    proc give_key(name, held) {
         alloc k := self.focused
+        alloc own := name
+        if self.mirrored and (name == "left" or name == "right") { name := name == "left" ? "right" : "left" }
         if k != none and k.usable() {
             loop k != none {
-                if k.key(name, held) { return true }
+                if k.key(k.plain_keys ? own : name, held) { return true }
                 k := k.up
             }
         } elif self.top().root.key(name, held) {
@@ -560,7 +711,7 @@ class Window {
         if name == "tab" and (held & (core.CTRL | core.ALT)) == 0 {
             return self.step_focus((held & core.SHIFT) != 0 ? -1 : 1)
         }
-        if name == "f10" and held == core.SHIFT {
+        if name == "f10" and held == core.SHIFT or name == "menu" {
             k := self.focused
             loop k != none {
                 alloc s := k.menu_spot()
@@ -590,7 +741,17 @@ class Window {
                 return true
             }
         }
+        if name == "f1" and held == 0 { return self.show_help() }
         return false
+    }
+
+    proc show_help() {
+        if self.on_help != none {
+            self.on_help(self.help)
+            return true
+        }
+        if self.help == none { return false }
+        try { return guide.open(self.help) } except { return false }
     }
 
     # --- the mouse ---
@@ -695,6 +856,8 @@ class Window {
             self.landing.stop()
         }
         if self.held != none or self.drag != none { return none }          # another button while one is down
+        if self.typing != none and self.typing.click(x, y) { return none }
+        self.finish_typing()
         self.grip := none
         self.mouse := [x, y]
         if self.by_key {
@@ -836,6 +999,7 @@ class Window {
     proc on_wheel(x, y, turn) {
         self.hide_hint()
         self.mouse := [x, y]
+        if self.typing != none and self.typing.wheel(turn, x, y) { return none }
         alloc k := self.at(x, y)
         loop k != none {
             if k.wheel(turn, x, y) {
@@ -877,19 +1041,20 @@ class Window {
         alloc id := k.id
         self.hint_timer := self.after(600, proc() {
             self.hint_timer := 0
-            if self.held == none and k.win != none { self.show_hint(k) }
+            if self.held == none and k.win != none { self.show_hint(k, [self.mouse[0], self.mouse[1], theme.px(20)]) }
         })
         return none
     }
 
-    proc show_hint(k) {
+    # at: [x, y, how far below y].
+    proc show_hint(k, at) {
         alloc cps := utf8.cps(k.tip)
         alloc room := self.room()
         alloc w := core.least_of(core.text_width(cps, "small") + theme.px(17), room[2] - room[0])
         alloc h := theme.px(24)
-        alloc x := core.most_of(room[0], core.least_of(self.mouse[0], room[2] - w))
-        alloc y := self.mouse[1] + theme.px(20)
-        if y + h > room[3] { y := self.mouse[1] - h - theme.px(6) }
+        alloc x := core.most_of(room[0], core.least_of(at[0], room[2] - w))
+        alloc y := at[1] + at[2]
+        if y + h > room[3] { y := at[1] - h - theme.px(6) }
         self.hint := {cps: cps, rect: [x, y, w, h], apart: self.apart([x, y, w, h])}
         if self.hint.apart == none {
             self.damage_rect(x, y, x + w, y + h)
@@ -947,11 +1112,19 @@ class Window {
             self.shut()
             if self.on_close != none { self.on_close() }
         } elif kind == "closing" {
+            self.finish_typing()
             if self.may_close == none or self.may_close() { self.shut_by_user() }
+        } elif kind == "look" {
+            self.follow_look(ev[1], ev[2])
+        } elif kind == "whole" {
+            self.host.whole(access.packed_whole(access.whole(self)))
+        } elif kind == "go" {
+            self.go_to(ev[1], ev[2], ev[3])
         } elif length(self.layers) == 0 {
             return none
         } elif kind == "away" {
             self.hide_hint()
+            self.finish_typing()
             self.close_popups()
         } elif kind == "resize" {
             if ev[1] > 0 and ev[2] > 0 { self.resized(ev[1], ev[2]) }
@@ -961,7 +1134,7 @@ class Window {
             if kind[0:5] == "carry" {
                 self.on_carry(kind, ev)
             } elif kind == "key" {
-                self.on_key(ev[1], ev[2])
+                self.on_key(ev[1], ev[2], length(ev) > 3 and ev[3])
             } elif kind == "move" {
                 self.on_move(ev[1], ev[2], length(ev) > 3 ? ev[3] : 0)
             } elif kind == "down" {
@@ -980,9 +1153,10 @@ class Window {
             self.damage_all()
             return none
         }
+        self.finish_typing()
         self.w := w
         self.h := h
-        self.pic := canvas.make(w, h)
+        self.pic := self.sheet(w, h)
         self.hide_hint()
         self.stale := true
         self.damage_all()
@@ -994,7 +1168,7 @@ class Window {
     # screen.
     proc start() {
         if self.host == none {
-            self.host := system_host(self.title, self.w, self.h)
+            self.host := xwindow.system_host(self.title, self.w, self.h)
         } else {
             self.host.open(self.title, self.w, self.h)
         }
@@ -1011,6 +1185,7 @@ class Window {
             if self.open and l.apart != none and self.take_events(l.apart.host, l) { some := true }
         }
         if self.open and self.hint != none and self.hint.apart != none { self.take_events(self.hint.apart.host, self.hint) }
+        if self.open and self.typing != none and self.typing.apart != none { self.take_events(self.typing.apart.host, self.typing) }
         if self.open == false { return true }
         return self.tick() or some
     }
@@ -1024,6 +1199,7 @@ class Window {
             alloc ev := host.poll()
             if ev == false { break }
             n += 1
+            ev := self.turned_event(ev, l == none ? self.w : l.rect[2])
             if l != none { ev := self.from_layer(l, ev) }
             if ev == none { continue }
             if ev[0] == "move" {
@@ -1037,6 +1213,11 @@ class Window {
         }
         if move != none { self.handle(move) }
         return n > 0
+    }
+    # What the screen says about a place in a window `w` wide.
+    proc turned_event(ev, w) {
+        if self.mirrored == false or ev[0] not in ["move", "down", "up", "wheel", "carry"] or ev[1] == -1 and ev[2] == -1 { return ev }
+        return [ev[0], w - 1 - ev[1], *ev[2:]]
     }
     # An event of a layer in the coordinates of the window, or none if it
     # says nothing here.
@@ -1053,6 +1234,7 @@ class Window {
     # Show the window until it is closed or quit() is called.
     proc run() {
         self.ended := false
+        if self.help == none { self.help := "" }
         return run([self])
     }
 
@@ -1077,6 +1259,7 @@ class Window {
     # It is not on the screen any more, and its popups go too.
     proc shut() {
         self.hide_hint()
+        if self.typing != none { self.typing.leave() }
         for l in self.layers {
             if l.apart != none { l.apart.host.close() }
             l.apart := none
@@ -1095,6 +1278,7 @@ class Window {
             alloc d := l.root.describe()
             append(kids, l.kind == "dialog" ? {role: "dialog", name: l.root.label(), value: "", states: ["modal"], rect: l.rect, kids: [d]} : d)
         }
+        if self.typing != none and self.typing.rows > 0 { append(kids, self.typing.describe()) }
         if self.drag != none { append(kids, self.drag.describe()) }
         return {role: "window", name: self.title, value: "", states: [], rect: [0, 0, self.w, self.h], kids: kids}
     }
@@ -1136,24 +1320,6 @@ proc run(windows) {
     }
 }
 
-# A window of the system: on an X server one that speaks to it itself,
-# unless OMG_WINDOW is "runtime", and otherwise that of window_open().
-proc system_host(title, w, h) {
-    alloc why := ""
-    if env_get("DISPLAY") != none and env_get("OMG_WINDOW") != "runtime" {
-        alloc x := xwindow.XWindow()
-        try {
-            x.open(title, w, h)
-            return x
-        } except e { why := e }
-    }
-    alloc n := screen.Native()
-    try {
-        n.open(title, w, h)
-    } except e2 { raise(why == "" ? e2 : why) }
-    return n
-}
-
 proc outline_of(d, depth, out) {
     alloc quiet := (d.role == "group" or d.role == "none") and d.name == ""
     if not quiet {
@@ -1162,12 +1328,21 @@ proc outline_of(d, depth, out) {
         line += d.role
         if d.name != "" { line += f" \"{d.name}\"" }
         if d.value != "" { line += f" = {d.value}" }
-        for s in d.states { line += f" [{s}]" }
+        # what kind of field it is never changes, and is left out
+        for s in d.states { if s != "multiline" and s != "secret" { line += f" [{s}]" } }
         append(out, line)
         depth += 1
     }
     for k in d.kids { outline_of(k, depth, out) }
     return none
+}
+
+proc is_shown(k) {
+    loop k != none {
+        if k.shown == false { return false }
+        k := k.up
+    }
+    return true
 }
 
 proc collect(k, out) {

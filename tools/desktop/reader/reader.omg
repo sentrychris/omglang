@@ -1,0 +1,659 @@
+;;;omg
+
+# tools/desktop/reader/reader.omg: omg-reader, which reads the screen aloud, and
+# writes it on a Braille display.
+#
+# The window server starts it (../server/reader.omg) while the setting
+# `reader` is on or a Braille display is plugged in, and gives it the key with
+# which it may hear what programs say about themselves. The voice is
+# tools/speech, what is said is worked out by words.omg. The display is
+# tools/braille, what is on it is worked out by fingers.omg, and what its keys
+# mean by keys.omg.
+#
+#   omg-reader [--log FILE] [--braille | --usb DIR]
+#
+# With --log it writes what it would say to a file, a line with a number for
+# each text, and makes no sound: for tests. It looks for a display with
+# --braille, and with --usb in a directory instead of the system: `sys` and
+# `dev` in it are like /sys/bus/usb/devices and /dev/bus/usb, and `talk` is a
+# program like omg-usb-talk.
+#
+# Keys: Ctrl makes it stop. With Ctrl and Alt held down:
+#
+#   Up             where am I? The window, what is around, and the thing itself
+#   Down           read on from here
+#   Left, Right    the thing before and after in the window, without going there
+#   Home           the name of the window
+#   End            its messages
+#   Page Up, Down  faster and slower
+
+import "std/json" as json
+import "std/path" as path
+import "std/str" as str
+import "../x11.omg" as x11
+import "../server/wire.omg" as w
+import "../settings.omg" as settings
+import "../../lang/say.omg" as say
+import "../../speech/speech.omg" as speech
+import "../../braille/displays/display.omg" as display
+import "../../braille/typing.omg" as typing
+import "words.omg" as words
+import "speaker.omg" as speaker
+import "fingers.omg" as fingers
+import "keys.omg" as keys
+import "view.omg" as view
+
+alloc HELD := 12                   # Ctrl and Alt
+alloc KEYS := {"111": "where", "116": "on", "113": "before", "114": "after", "110": "title", "115": "messages", "112": "faster", "117": "slower"}
+alloc FRESH := 3000                # ms in which the window is not asked again for all it has
+alloc EMPTY := 700                 # ms without a window until the display says so: between two of them there is none either
+alloc PROGRAM := 0 - 0x200000       # the part of a window's number that says whose it is
+
+alloc st := {
+    x: none,
+    front: 0, due: 0,              # the window with the keyboard, and until when to wait for what it says
+    last: none, of_last: 0,        # what was said by the window that was in front, and which it was
+    patience: 400,                 # ms that a new window has to say what is in it; tests on a busy computer give more
+    none_since: false,             # has no window been in front after that one?
+    empty: 0,                      # when that is to be on the Braille display
+    greets: false,                 # it has just begun, and says so to the end
+    why: "",                       # there is no sound
+    language: "en",                # that of the desktop
+    file: settings.file(), seen: none, looked: 0, pace: 1.0, told: 0,
+    asked: "",                     # why a window was asked for all it has: "on", "before", "after"
+    by_hand: false,                # was that a key of the Braille display? Then nothing is said
+    items: [], at: -1, of: 0,      # and the answer, for going through it; which window it is of
+    voice: true,                   # is anything to be heard
+    start: 0, list_at: 0,          # which of them has the keyboard, and when they were asked for
+    display: none, up: [],         # the Braille display, and the cells that it was given last
+    has_cells: false,              # is it there
+    view: none, wants_view: false, view_again: 0,        # its picture on the screen, and when that is tried again
+    beside: none,                  # where the line is that is on it, when that is not where the keyboard is
+    writes: typing.Typing(),       # the word that is being written with its keys
+    line: "", col: 0,              # in which line that is, and where the caret was
+    wrote: 0, blank: 0,            # when it was last changed, and when the last word ended
+    sent: false, shows: 0          # was anything typed for the last key? Until when its cells stay on the display
+}
+alloc known := {}                  # what each window has said last
+alloc met := {}                    # those that have been in front
+
+# --- saying -------------------------------------------------------------------------------------
+
+proc speak(list) {
+    if not st.voice { return none }
+    alloc first := true
+    for x in list {
+        if first and not x.polite and not st.greets { speaker.stop() }
+        st.greets := false
+        first := false
+        speaker.add(x.text, x.letters, x.language != "" and speech.speaks(x.language) ? x.language : say.now.code)
+    }
+    return none
+}
+proc tell(text) { return both([words.one(text)]) }
+# Said, and on the display for a while.
+proc both(list) {
+    fingers.message(for_fingers(list))
+    return speak(list)
+}
+proc for_fingers(list) { return [{text: x.text, language: x.language == "" ? say.now.code : x.language, polite: x.polite} for x in list] }
+
+# What a window says is read in the language of that window, and the words of
+# the reader between it as well, which is not that of the desktop when it
+# was open before that was changed. English where there is no voice.
+proc language_of(now) {
+    alloc code := now == none ? "" : words.told_in(now, "language")
+    if code == "" { code := st.language }
+    return speech.speaks(code) ? code : "en"
+}
+
+# --- what programs say ----------------------------------------------------------------------------
+
+proc title_of(id) {
+    alloc t := x11.get_text(st.x, id, "_NET_WM_NAME")
+    return t == none or t == "" ? say.of("Window without a name") : t
+}
+
+# What a window says now, or none.
+proc fetch(id, name) {
+    alloc text := x11.get_text(st.x, id, name)
+    if text == none or text == "" { return none }
+    try { return json.parse(text) } except e { }
+    return none
+}
+
+# A window has something new to say.
+proc heard(id) {
+    alloc now := fetch(id, "_OMG_ACCESS")
+    if now == none { return none }
+    alloc key := f"{id}"
+    alloc was := has_key(known, key) ? known[key] : none
+    known[key] := now
+    if id != st.front {
+        # of the others only messages matter, and on a locked screen nobody
+        # is to know of those
+        alloc list := [{**words.later(x), language: x.language == "" ? language_of(now) : x.language} for x in words.live_news(was, now) if not x.polite]
+        return length(list) == 0 or x11.lock_of(st.x) != 0 ? none : both(list)
+    }
+    if st.due > 0 { return arrive(now, was) }
+    st.last := now
+    say.use(language_of(now))
+    touch(now, was)
+    return speak(words.news(was, now, was))
+}
+# The same for the display.
+proc touch(now, own) {
+    st.list_at := 0
+    if length(st.writes.cells) > 0 and moved(now) { stop_writing() }
+    if st.shows > 0 { show_writing(now) }
+    fingers.at(words.touch(now), for_fingers(words.live_news(own, now)))
+    if not fingers.away() { st.beside := none }
+    return none
+}
+
+# The window in front has said what it is.
+proc arrive(now, own) {
+    st.due := 0
+    # one that opens where there was nothing
+    alloc key := f"{st.front}"
+    if st.none_since and not has_key(met, key) { st.last := none }
+    st.none_since := false
+    met[key] := true
+    # the menus of a program are windows too, with its name
+    alloc was := st.last != none and st.last.title == now.title and (st.of_last & PROGRAM) == (st.front & PROGRAM) ? st.last : none
+    st.last := now
+    st.of_last := st.front
+    say.use(language_of(now))
+    touch(now, own)
+    return speak(words.news(was, now, own))
+}
+
+proc look_at_front() {
+    alloc id := x11.front(st.x)
+    if id == st.front { return none }
+    st.front := id
+    stop_writing()
+    st.at := -1
+    st.due := 0
+    st.empty := 0
+    if id == 0 {
+        st.none_since := true
+        st.empty := time_ms() + EMPTY
+        return none
+    }
+    alloc key := f"{id}"
+    if has_key(known, key) { return arrive(known[key], known[key]) }
+    alloc now := fetch(id, "_OMG_ACCESS")
+    if now != none {
+        known[key] := now
+        return arrive(now, none)
+    }
+    st.due := time_ms() + st.patience
+    return none
+}
+
+# It says nothing: a program that knows nothing of readers.
+proc give_up_waiting() {
+    st.due := 0
+    st.last := none
+    say.use(language_of(none))
+    alloc title := title_of(st.front)
+    fingers.at([{text: title, language: say.now.code, id: "title " + title}], [])
+    return speak([words.one(title)])
+}
+
+# The last window has gone, or there was none: whoever only reads would not know why
+# nothing is there, or read on in what is gone.
+proc nothing_there() {
+    st.empty := 0
+    say.use(language_of(none))
+    alloc text := say.of("No window")
+    return fingers.at([{text: text, language: say.now.code, id: "title " + text}], [])
+}
+
+# --- keys -------------------------------------------------------------------------------------------
+
+proc now_of_front() {
+    alloc key := f"{st.front}"
+    return has_key(known, key) ? known[key] : none
+}
+
+proc ask(why, by_hand) {
+    if now_of_front() == none { return by_hand ? none : tell(say.of("This window says nothing.")) }
+    st.asked := why
+    st.by_hand := by_hand
+    # going on soon after the last time, and nothing has happened there
+    if by_hand and st.of == st.front and length(st.items) > 0 and time_ms() - st.list_at < FRESH { return go_on(st.front) }
+    return x11.tell(st.x, st.front, "_OMG_WHOLE", [])
+}
+
+proc pressed(what) {
+    alloc now := now_of_front()
+    say.use(language_of(now))
+    if what == "where" {
+        st.beside := none
+        fingers.here()
+        return now == none and st.front != 0 ? tell(title_of(st.front)) : speak(words.where(now))
+    }
+    if what == "title" { return both([now == none ? words.one(st.front == 0 ? say.of("No window") : title_of(st.front)) : words.title_of(now)]) }
+    if what == "messages" {
+        alloc list := now == none ? [] : [words.message(x) for x in now.live if words.whole_of(x) != ""]
+        return both(length(list) == 0 ? [words.one(say.of("No messages"))] : list)
+    }
+    if what == "faster" or what == "slower" {
+        alloc p := st.pace * (what == "faster" ? 1.15 : 1.0 / 1.15)
+        p := floor((p < 0.5 ? 0.5 : (p > 4.0 ? 4.0 : p)) * 10.0 + 0.5) / 10.0
+        st.pace := p
+        speaker.use(p, speaker.st.pitch)
+        tell(say.percent(floor(p * 100 + 0.5)))
+        try { settings.put(st.file, "pace", p) } except e { }
+        return none
+    }
+    return ask(what, false)
+}
+
+# The window has answered with all that is in it: `items` are the lines of that, and
+# for each what is said of it, the number of the thing and the line of its text.
+proc answered(id) {
+    alloc list := fetch(id, "_OMG_WHOLE")
+    if list == none or id != st.front or st.asked == "" { return none }
+    alloc here := now_of_front()
+    alloc at := here == none ? none : here.at
+    st.items := []
+    st.start := 0
+    alloc row := none                  # what to look for in the list that has the keyboard
+    for d in list {
+        alloc rows := words.rows_of(d)
+        if row != none and d.role == row.role and d.name == row.name {
+            st.start := length(st.items)
+            row := none
+        }
+        if st.start == 0 and has_key(d, "here") {
+            st.start := length(st.items)
+            if at != none and at.text != none { for i, r in rows { if r >= 0 and r <= at.text.row { st.start := length(st.items) + i } } } elif at != none { row := at.here }
+        }
+        for i, l in words.lines(d) { append(st.items, {says: l, id: has_key(d, "id") ? d.id : none, row: rows[i]}) }
+    }
+    if st.of != id { st.at := -1 }
+    st.of := id
+    return go_on(id)
+}
+proc go_on(id) {
+    alloc why := st.asked
+    st.asked := ""
+    alloc n := length(st.items)
+    if n == 0 { return st.by_hand ? none : tell(say.of("There is nothing here.")) }
+    alloc all := []
+    if why == "on" {
+        for l in st.items[st.start:] { for x in l.says { append(all, x) } }
+        return speak(all)
+    }
+    # where it was, if that is still so
+    alloc step := why == "after" ? 1 : -1
+    alloc at := st.at >= 0 ? st.at + step : st.start
+    if st.by_hand {
+        at := (st.at >= 0 and fingers.away() ? st.at : st.start) + step
+        if at < 0 or at >= n { return none }
+        st.list_at := time_ms()
+    }
+    st.at := at < 0 ? 0 : (at < n ? at : n - 1)
+    if at != st.at { append(all, words.one(say.of(at < 0 ? "first" : "last"))) }
+    st.beside := st.items[st.at]
+    fingers.turn_to(for_fingers(st.items[st.at].says), st.by_hand and step < 0)
+    return st.by_hand ? none : speak(all + st.items[st.at].says)
+}
+
+# --- the Braille display -----------------------------------------------------------------------------------
+
+alloc SPACE := 57
+alloc ENTER := 28
+alloc S := 31
+alloc BY_SPACE := ["button", "checkbox", "switch", "radio"]
+alloc HELD_NAMES := [[keys.CTRL, "Ctrl"], [keys.ALT, "Alt"], [keys.SHIFT, "Shift"], [keys.LOGO, "Logo"]]
+
+proc type_key(code, held) { return x11.wish(st.x, st.x.root, "_OMG_TYPE", [0, code, held]) }
+
+proc touched(list) {
+    for a in keys.take(list) {
+        alloc now := now_of_front()
+        say.use(language_of(now))
+        if a[0] == "turn" {
+            if not fingers.turn(a[1]) { ask(a[1] ? "after" : "before", true) }
+        } elif a[0] == "cell" { point(fingers.under(a[1]), now) } elif a[0] == "tell" { pressed(a[1] == "here" ? "where" : a[1]) } elif a[0] == "switch" { switch_over(a[1]) } elif a[0] == "held" {
+            alloc names := [name for [bit, name] in HELD_NAMES if a[1] & bit != 0]
+            fingers.dismiss()
+            if length(names) > 0 { fingers.message([{text: list_join(names, "+"), language: "en"}]) }
+        } else {
+            fingers.back()
+            st.beside := none
+            st.sent := false
+            if a[0] == "write" { write(a[1], a[2], now) } elif a[0] == "blank" {
+                send(st.writes.end(how_to_write(now)), now)
+                type_key(SPACE, a[1])
+                st.blank := time_ms()
+            } elif a[1] == BACKSPACE and a[2] == 0 and length(st.writes.cells) > 0 { send(st.writes.undo(how_to_write(now)), now) } else {
+                # Escape first takes back what is no text yet
+                alloc only := a[1] == ESCAPE and length(st.writes.open) > 0
+                if a[1] == ESCAPE { st.writes.forget() } else { send(st.writes.end(how_to_write(now)), now) }
+                if not only { type_key(a[1], a[2]) }
+            }
+            # what has just become a text stays until the window shows that
+            if st.sent { st.shows := time_ms() + SOON } else { show_writing(now) }
+        }
+    }
+    return put_up()
+}
+
+# --- writing with it --------------------------------------------------------------------------------------
+
+alloc BACKSPACE := 14
+alloc ESCAPE := 1
+# The language that somebody writes with a keyboard, where that is not the one of the
+# desktop: of the layout, or of its second alphabet while that is on.
+alloc WRITES := {
+    de: "de", "de-nodead": "de", ch: "de", fr: "fr", ca: "fr", "ch-fr": "fr", be: "fr", es: "es", latam: "es", it: "it", nl: "nl", pl: "pl", pt: "pt", br: "pt", tr: "tr",
+    ru: "ru", by: "ru", bg: "ru", ua: "uk", il: "he", ara: "ar", "in-hi": "hi", "in-hi-phonetic": "hi", "in-mr": "hi", np: "hi", vn: "vi", "vn-vni": "vi", kr: "ko",
+    jp: "ja", "jp-us": "ja", cn: "zh", tw: "zh-Hant", "tw-pinyin": "zh-Hant"
+}
+# These come as sounds, and the input method makes a text of them.
+alloc BY_SOUND := ["ja", "zh", "zh-Hant"]
+alloc ANY := ["us", "gb", "us-intl", "us-dvorak", "us-colemak", "ie"]
+
+# In which code, with short forms or not, and what is before the caret.
+proc how_to_write(now) {
+    alloc k := x11.keyboard(st.x)
+    alloc known := has_key(WRITES, k.layout)
+    alloc own := known and (k.second or WRITES[k.layout] in ["de", "fr", "es", "it", "nl", "pl", "pt", "tr"])
+    alloc language := own ? WRITES[k.layout] : (k.layout in ANY and say.now.code in ["de", "fr", "es", "it", "nl", "pl", "pt", "tr", "vi"] ? say.now.code : "en")
+    alloc text := now == none or now.at == none ? none : now.at.text
+    alloc before := text == none or text.secret ? "" : text.line[:text.col]
+    alloc from := length(before)
+    loop from > 0 and before[from - 1] != " " and length(before) - from < 60 { from -= 1 }
+    # in a terminal and in a list each letter is wanted at once
+    alloc whole := text != none and not text.secret and now.at.role == "textbox"
+    return {language: language, contracted: fingers.st.short and whole, before: before[from:], opened: before[:from], by: k.layout == "tw-pinyin" ? "pinyin" : "", sound: language in BY_SOUND}
+}
+proc col_of(now) { return now == none or now.at == none or now.at.text == none ? 0 : now.at.text.col }
+# Is the caret somewhere else than where this word was begun? What has been typed moves it
+# too, a little later.
+proc moved(now) {
+    if line_of(now) != st.line { return true }
+    alloc was := st.col
+    st.col := col_of(now)
+    return st.col != was and st.writes.text == "" and time_ms() - st.wrote > SETTLED and time_ms() - st.blank > SETTLED
+}
+proc line_of(now) { return now == none or now.at == none ? "" : f"{st.front} {now.at.id} {now.at.text == none ? 0 : now.at.text.row}" }
+
+proc write(cell, held, now) {
+    alloc how := how_to_write(now)
+    if held & (keys.CTRL | keys.ALT | keys.LOGO) != 0 {
+        send(st.writes.end(how), now)
+        alloc c := typing.letter(cell)
+        return c == "" ? none : x11.wish(st.x, st.x.root, "_OMG_TYPE", [2, ascii(c), held])
+    }
+    if length(st.writes.cells) > 0 and not still_there(how) { st.writes.forget() }
+    # the blank before this word may not be there yet
+    if length(st.writes.cells) == 0 and time_ms() - st.blank < SETTLED { how.before := "" }
+    if length(st.writes.cells) == 0 { st.col := col_of(now) }
+    st.line := line_of(now)
+    return send(st.writes.take(held & keys.SHIFT != 0 ? cell | 64 : cell, how), now)
+}
+# Is what was typed for this word still before the caret? The user may have a keyboard as
+# well, and programs change what is typed. They need a moment for saying so.
+proc still_there(how) {
+    if how.sound or time_ms() - st.wrote < SETTLED or how.before == "" { return true }
+    alloc text := st.writes.text
+    return length(how.before) >= length(text) and how.before[length(how.before) - length(text):] == text
+}
+alloc SETTLED := 1000
+
+proc send(change, now) {
+    for _ in 0..change.back { type_key(BACKSPACE, 0) }
+    alloc kind := st.writes.how != none and st.writes.how.language in BY_SOUND ? 1 : 2
+    for c in change.text {
+        if c == " " { type_key(SPACE, 0) } else { x11.wish(st.x, st.x.root, "_OMG_TYPE", [kind, ascii(c), 0]) }
+    }
+    if change.back > 0 or change.text != "" {
+        st.sent := true
+        st.wrote := time_ms()
+    }
+    return none
+}
+# The cells that are no text yet; not those of a password.
+proc show_writing(now) {
+    st.shows := 0
+    return fingers.writes(now != none and now.at != none and now.at.text != none and now.at.text.secret ? [] : st.writes.open)
+}
+alloc SOON := 300
+proc stop_writing() {
+    st.writes.forget()
+    return fingers.writes([])
+}
+
+proc switch_over(what) {
+    # the window server knows whether it is heard, and has a key for that
+    if what == "voice" { return type_key(S, keys.LOGO | keys.ALT) }
+    fingers.use(not fingers.st.short)
+    try { settings.put(st.file, "contracted", fingers.st.short) } except e { }
+    return tell(say.of(fingers.st.short ? "Short forms" : "Letter by letter"))
+}
+
+# A key above a cell was pressed. In a text the caret goes there. Something else gets the
+# keyboard, and when it has that already, it is pressed.
+proc point(on, now) {
+    if on == none { return none }
+    if on.kind == "message" { return fingers.dismiss() }
+    if now == none { return none }
+    if on.kind == "side" {
+        alloc to := st.beside
+        if to == none or to.id == none { return none }
+        fingers.back()
+        st.beside := none
+        return x11.tell(st.x, st.front, "_OMG_GO", [to.id & 0xFFFFFFFF, to.row & 0xFFFFFFFF, on.i])
+    }
+    if on.part >= length(fingers.st.parts) or now.at == none { return none }
+    alloc part := fingers.st.parts[on.part]
+    if part.id == "line" and not has_key(part, "stars") { return x11.tell(st.x, st.front, "_OMG_GO", [now.at.id & 0xFFFFFFFF, now.at.text.row & 0xFFFFFFFF, on.i]) }
+    return has_key(part, "core") and part.id != "line" ? type_key(now.at.role in BY_SPACE ? SPACE : ENTER, 0) : none
+}
+
+# Give the display what is to be on it, if that is something else than before.
+proc put_up() {
+    if not fingers.there() { return none }
+    alloc cells := fingers.shown()
+    if cells == st.up { return none }
+    st.up := cells
+    if st.view != none { st.view.show({cells: fingers.st.cells, rows: fingers.st.rows, shown: cells, words: fingers.legend()}) }
+    return st.has_cells ? st.display.show(cells) : none
+}
+
+proc has_display(cells, rows, name) {
+    keys.forget()
+    st.up := []
+    st.has_cells := cells > 0
+    # without one the picture is of one as many people have
+    if cells == 0 and st.view != none { fingers.size(VIEW, 1) } else { fingers.size(cells, rows) }
+    if cells > 0 { emit f"omg-reader: {name}, {rows} x {cells} cells" }
+    return put_up()
+}
+
+# --- a picture of it on the screen ------------------------------------------------------------------------
+
+alloc VIEW := 40
+# While the setting wants it, it is there; one that has broken down comes back in a while.
+proc keep_view() {
+    if not st.wants_view and st.view != none { return close_view() }
+    if not st.wants_view or st.view != none or time_ms() < st.view_again { return none }
+    st.view_again := time_ms() + 10000
+    try { st.view := view.View([path.join(path.dirname(args[0]), "omg-braille-view")], {keys: touched}) } except e {
+        emit f"omg-reader: no picture of a Braille display: {e}"
+        return none
+    }
+    st.up := []
+    if not fingers.there() { fingers.size(VIEW, 1) }
+    return put_up()
+}
+proc close_view() {
+    st.view.end()
+    st.view := none
+    if not st.has_cells { fingers.size(0, 0) }
+    return none
+}
+
+# --- the program -----------------------------------------------------------------------------------------
+
+proc look_at_settings() {
+    alloc now := time_ms()
+    if now - st.looked < 1000 and now >= st.looked { return none }
+    st.looked := now
+    alloc t := settings.changed(st.file)
+    if t == st.seen { return none }
+    st.seen := t
+    alloc s := settings.read(st.file)
+    # the keys may have changed it where the file cannot be written
+    if s.pace != st.told {
+        st.told := s.pace
+        st.pace := float(s.pace)
+    }
+    speaker.use(st.pace, s.pitch)
+    fingers.use(s.contracted)
+    st.wants_view := s.braille_view
+    st.language := say.use(s.language)
+    say.use(language_of(now_of_front()))
+    return none
+}
+
+proc event(e) {
+    alloc code := e[0] & 127
+    if code == 2 {
+        alloc key := f"{e[1]}"
+        if has_key(KEYS, key) { pressed(KEYS[key]) }
+        return none
+    }
+    if code != 28 { return none }
+    alloc id := w.u32(e, 4)
+    alloc what := x11.atom_name(st.x, w.u32(e, 8))
+    if id == st.x.root {
+        if what == "_NET_ACTIVE_WINDOW" { return look_at_front() }
+        if what == "_OMG_HUSH" { return speaker.stop() }
+        if what == "_OMG_READER" { return hear_voice() }
+        if what == "_NET_CLIENT_LIST" { return tidy() }
+        return none
+    }
+    if e[16] == 1 { return none }
+    # what a program says may be nonsense
+    try {
+        if what == "_OMG_ACCESS" { heard(id) }
+        if what == "_OMG_WHOLE" { answered(id) }
+    } except err {
+        emit f"omg-reader: {title_of(id)} says nonsense: {err}"
+        dict_delete(known, f"{id}")
+    }
+    return none
+}
+# Is there to be a voice? The window server says so.
+proc hear_voice() {
+    alloc list := x11.get_numbers(st.x, st.x.root, "_OMG_READER")
+    alloc yes := length(list) < 2 or list[1] != 0
+    if yes == st.voice { return none }
+    if st.voice { tell(say.of("Screen reader off")) }
+    st.voice := yes
+    if yes { tell(say.of("Screen reader on")) }
+    return none
+}
+# Forget windows that are gone, as soon as there are many.
+proc tidy() {
+    if length(dict_keys(known)) < 200 { return none }
+    for each in [known, met] {
+        for key in dict_keys(each) { if int(key) != st.front { dict_delete(each, key) } }
+    }
+    return none
+}
+
+proc connect() {
+    alloc key := env_get("OMG_READER") ?? ""
+    if length(key) != 32 { exit_with_error("omg-reader: this is started by omg-desktop: switch it on with the logo key, Alt and S, or in the settings") }
+    alloc x := x11.connect(none)
+    st.x := x
+    alloc numbers := []
+    for i in 0..4 {
+        alloc v := 0
+        for c in key[i * 8:i * 8 + 8] { v := v * 16 + str_find("0123456789abcdef", c) }
+        append(numbers, v)
+    }
+    x11.wish(x, x.root, "_OMG_READER", numbers)
+    x11.watch(x, x.root, x11.PROPERTIES)
+    for k in KEYS { x11.grab_key(x, int(k), HELD) }
+    x11.settle(x)
+    return none
+}
+
+proc main() {
+    alloc i := 1
+    alloc braille := none
+    alloc usage := "usage: omg-reader [--log FILE] [--patience MS] [--braille | --usb DIR]"
+    loop i < length(args) {
+        alloc more := i + 1 < length(args)
+        if args[i] == "--braille" { braille := {talk: [path.join(path.dirname(args[0]), "omg-usb-talk")]} } elif not more { exit_with_error(usage) } elif args[i] == "--log" { speaker.log_to(args[i + 1]) } elif args[i] == "--patience" { st.patience := int(args[i + 1]) } elif args[i] == "--usb" { braille := {talk: [args[i + 1] + "/talk"], where: args[i + 1] + "/sys", files: args[i + 1] + "/dev"} } else { exit_with_error(usage) }
+        i += args[i] == "--braille" ? 1 : 2
+    }
+    look_at_settings()
+    connect()
+    interrupted()
+    alloc numbers := x11.get_numbers(st.x, st.x.root, "_OMG_READER")
+    st.voice := length(numbers) < 2 or numbers[1] != 0
+    speak([words.one(say.of("Screen reader on"))])
+    st.greets := true
+    if braille != none { st.display := display.Display(braille, {size: has_display, keys: touched}) }
+    st.empty := time_ms() + EMPTY
+    look_at_front()
+    loop st.x.open and interrupted() == 0 {
+        look_at_settings()
+        alloc ms := speaker.tick()
+        if speaker.st.why != st.why {
+            st.why := speaker.st.why
+            if st.why != "" { emit f"omg-reader: no sound: {st.why}" }
+        }
+        if st.due > 0 {
+            alloc left := st.due - time_ms()
+            if left <= 0 { give_up_waiting() } elif left < ms { ms := left }
+        }
+        if st.empty > 0 {
+            alloc left := st.empty - time_ms()
+            if left <= 0 { nothing_there() } elif left < ms { ms := left }
+        }
+        keep_view()
+        if st.display != none or st.view != none {
+            alloc left := fingers.tick()
+            if st.shows > 0 {
+                if time_ms() >= st.shows { show_writing(now_of_front()) } elif left > SOON { left := SOON }
+            }
+            put_up()
+            alloc [r, w, more] := st.display == none ? [[], [], 1000] : st.display.wants()
+            alloc [r2, w2] := st.view == none ? [[], []] : st.view.wants()
+            left := left < more ? left : more
+            ms := x11.waits(st.x) ? 0 : (left < ms ? left : ms)
+            alloc [a, b] := tcp_poll([st.x.fd, *r, *r2], [*w, *w2], ms)
+            if st.display != none { st.display.turn(a, b) }
+            if st.view != none and not st.view.turn(a, b) { close_view() }
+            ms := 0
+        }
+        alloc e := x11.event(st.x, ms)
+        loop e != none {
+            event(e)
+            e := x11.event(st.x, 0)
+        }
+    }
+    if st.display != none { st.display.end() }
+    if st.view != none { st.view.end() }
+    if st.x.open {
+        speak([words.one(say.of("Screen reader off"))])
+        alloc end := time_ms() + 3000
+        loop speaker.busy() and speaker.st.why == "" and time_ms() < end { sleep_ms(speaker.tick() > 20 ? 20 : 5) }
+        speaker.stop()
+        x11.close(st.x)
+    }
+    return none
+}
+
+main()

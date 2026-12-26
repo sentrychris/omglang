@@ -8,7 +8,7 @@ until_said() { until grep -q -e "$1" /tmp/said-installer 2> /dev/null; do sleep 
 
 until_said 'textbox "Your password" \[focused\]'
 say "installer: the password"
-until_said 'sdb, 734 MB'
+until_said 'sdb, 1[.]0 GB'
 say "installer: the disks"
 until_said 'textbox "Name of the computer".*\[focused\]'
 say "installer: the computer"
@@ -39,7 +39,7 @@ bar_said 'textbox "Search" \[focused\]'
 say "launcher again"
 until_said 'textbox "Your password" \[focused\]'
 say "installer again: the password"
-until_said 'sdc, 765 MB'
+until_said 'sdc, 965 MB'
 say "installer again: the disks"
 until_said 'textbox "Name of the computer".*\[focused\]'
 say "installer again: the computer"

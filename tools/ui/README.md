@@ -4,14 +4,16 @@ Buttons, text fields, lists, tables, menus and dialogs for programs that
 open a window. It is written in OMG, draws with
 [`tools/draw`](../draw/README.md), and needs nothing else: no C, no
 system library. A window looks the same on every system, in a light and
-a dark theme and at any scale, and all of it can be used from the
-keyboard.
+a dark theme, both also with high contrast, and at any scale. All of it
+can be used from the keyboard, and on OMG's desktop a
+[screen reader](../desktop/reader/README.md) reads it aloud.
 
 To see everything it has:
 
 ```sh
 bin/omg --build tools/ui/gallery/gallery.omg gallery && ./gallery
 OMG_SCALE=2 OMG_THEME=dark ./gallery
+OMG_THEME=strong-light ./gallery         # or strong-dark
 ```
 
 ## A first window
@@ -62,7 +64,7 @@ same as when the user chooses.
 
 | To read | |
 | --- | --- |
-| `Label(text)`, `paragraph(text)` | one line, or as many as it takes; `kind` is `"body"`, `"strong"`, `"small"`, `"title"`, `"heading"` or `"code"`; `set_text(s)` |
+| `Label(text)`, `paragraph(text)` | one line, or as many as it takes; `kind` is `"body"`, `"strong"`, `"small"`, `"title"`, `"heading"` or `"code"`; `set_text(s)`. With `as_is` it shows a name, which is not to be translated |
 | `Line()` | between things |
 | `Picture(image, name)` | what `tools/draw/image.omg` reads |
 | `Progress(name, at)` | `at` is 0 to 1, or -1 when nobody knows; `set_at(n)` |
@@ -75,9 +77,9 @@ same as when the user chooses.
 | `Slider(name, low, high, at, fn)` | the value. `step`, `shows` (value to text) |
 | `Field(name, text, fn)` | the field; `text()`, `set_text(s)`. `hint`, `icon`, `limit`, `secret`, `readonly`, `set_bad(s)` (what is wrong with the text, "" for nothing), `on_enter` |
 | `Number(name, low, high, at, fn)` | the number. `step` |
-| `Area(name, text, fn)` | the area, for many lines. `wrap`, `numbers`, `tabs`, `kind`; `inks` (colours for parts of a line), `marks` (colours behind them), `sign` (a line that something is wrong with), `framed: false` where it fills a window |
+| `Area(name, text, fn)` | the area, for many lines. `wrap`, `numbers`, `tabs`, `kind`; `inks` (colours for parts of a line), `marks` (colours behind them), `sign` (a line that something is wrong with), `way: "left"` for lines that all begin at the left, whatever they are written in, `framed: false` where it fills a window |
 | `List(name, items, fn)` | the list; `at` is the row chosen, `many` allows several (`picks()`), `on_open` is for two clicks or Enter |
-| `Table(name, columns, rows, fn)` | the same, with heads that sort; see `column()`. `main` is the column that says what a row is (0), the others are grey; `set_columns(columns)` for others, and rows that fit them right after |
+| `Table(name, columns, rows, fn)` | the same, with heads that sort: numbers as they are, texts as a dictionary does; see `column()`. `main` is the column that says what a row is (0), the others are grey; `set_columns(columns)` for others, and rows that fit them right after |
 | `MenuBar([["File", items], ...])` | nothing |
 
 Items of a menu are `item(text, key, fn)`, `tick(text, on, fn)`,
@@ -118,7 +120,8 @@ each class.
 - `win.shortcut("Ctrl+F", fn)` for keys that are in no menu.
 - `win.restyle(scale, theme)` changes the scale and the theme of the
   whole program at once. `ui.use_wishes()` takes them from `OMG_SCALE` and
-  `OMG_THEME` before the window is made.
+  `OMG_THEME` before the window is made, and on OMG's desktop from the
+  settings while the program runs.
 - `win.copy(text)` and `win.paste()` are the clipboard.
 - `win.set_focus(widget)` gives the keyboard to a widget.
 - `win.to_front()` brings the window before those of other programs, for
@@ -138,6 +141,11 @@ each class.
   window. It can say false, ask them something in a dialog, and close it
   later with `win.shut_by_user()`. `win.on_close` is called when it is
   gone.
+- `win.help := "programs/files"` is the page that F1 opens in
+  [the help](../apps/help/README.md). `win.run()` sets it to the one with
+  the name of the program, so most programs need not. A window that is
+  shown with `win.start()` alone has none: login screens do that, and must
+  start nothing. `win.on_help := proc(page) { ... }` shows it another way.
 
 On an X server (every Linux desktop, and that of OMG OS) a window speaks
 to the server itself, in [`xwindow.omg`](xwindow.omg); elsewhere, and with
@@ -160,10 +168,12 @@ user is offered to end it.
 | arrows, Home, End, Page Up, Page Down | choose in a list, a table, tabs, a slider, a menu |
 | letters | in a list or a menu, to the next row that starts with them, one letter or several |
 | F10, or Alt with the first letter of a menu | to the menu bar |
-| Shift+F10 | the menu of the right mouse button |
+| Shift+F10, or the key with the menu | the menu of the right mouse button |
 | Ctrl+Page Up, Ctrl+Page Down | turn the pages of `Tabs` |
 | Escape | closes the menu or the dialog |
+| F1 | the page about this program in the help |
 | Ctrl+C, X, V, A, Z, Y | in text, as everywhere |
+| Ctrl+. | in text: [emoji and other signs](../typing/README.md#using-them) by what they are called |
 
 ## A widget of your own
 
@@ -198,12 +208,60 @@ mouse and the keys. Compare widgets by `id`, never with `==`, which
 would compare all that is in them. A class can hold the names `x`, `y`,
 `w` and `h` only for its place, which `put()` sets.
 
-`role`, `name`, `value()` and `states()` are what a screen reader would
-say, with the roles of [ARIA](https://www.w3.org/TR/wai-aria/).
-`win.outline()` gives them as text for the whole window. Nothing passes
-them on to a screen reader yet; the tests read them. For tests of whole
-machines [`outline.omg`](outline.omg) writes them to a file whenever they
-change.
+A widget that draws shades and lines of its own takes its colours from
+`ui.color` and draws lines around what is selected when `theme.now.strong`
+is true, because a shade alone says little there. `shade()` in `core.omg`
+does both.
+
+### For who does not see it
+
+`role`, `name`, `value()` and `states()` are what a screen reader says,
+with the roles of [ARIA](https://www.w3.org/TR/wai-aria/).
+`win.outline()` gives them as text for the whole window, which is what
+the tests read; for tests of whole machines
+[`outline.omg`](outline.omg) writes it to a file whenever it changes.
+Everything that can be used needs a `name`, also a button
+that shows nothing but an icon. For more there is:
+
+| | |
+| --- | --- |
+| `parts()` | the rows, items or pages in a widget, each with its `role`, `name`, `states` and `rect` |
+| `here()` | which of them the arrow keys have come to; found through the states unless the class says otherwise |
+| `reading()` | for a text: the line with the caret, where in it that is, and what is selected |
+| `spot()` | the rectangle that the magnifier follows |
+| `leads` | a list that the arrow keys go through while this widget has the keyboard, as below a field to search in; what is chosen there is said |
+| `quiet` | true for what changes by itself, like a clock: said only when somebody asks |
+| `role: "status"`, `role: "alert"` | a label that tells the user something: it is said when it changes, at the next pause or at once |
+| `news` | what of that is said by itself, if not all: `"Saved"`, but not the number of the line, which changes with every key. Of a list: what is said after its name and its row |
+| `role: "region"` | one of several pages that take turns in a window, as in the installer: its `name` and the texts on it are said when it is shown, like those of a dialog |
+
+[`access.omg`](access.omg) makes of these what the reader is told, and
+says how a program without the toolkit can tell the same.
+
+### From right to left
+
+In a language that is written from right to left
+([`tools/lang`](../lang/README.md)) the whole window is laid out in the
+mirror: the first of a row is on the right, a menu opens to the left, the
+arrow keys go where they point. A widget need not know. For it `x` grows
+in the direction of reading, and the window turns events and rectangles
+round where the screen is, and `canvas.omg` does so with what is painted.
+Letters and pictures are not turned, but icons that point somewhere are
+exchanged for the ones that point the other way.
+
+What does not follow the direction of reading says so:
+
+| | |
+| --- | --- |
+| `plain_keys` | true for a widget that wants the arrow keys as they are on the keyboard: a text, a terminal |
+| `from_left` | true for a `Grid` that is the same everywhere, like the keys of a calculator, and for a `Scroll` with code in it |
+| `canvas.mirror(false)` | in `paint()`, for a drawing that has a left and a right of its own; it returns what to set again afterwards |
+| `win.mirrored` | whether this window is in the mirror |
+
+Words take more room in other languages. A label that has to stay in one
+piece says so with `whole: true`, or it is cut off with … where there is too
+little room. The columns of a table are at least as wide as their titles, and
+`table.fit(k)` makes a column as wide as the longest text in it.
 
 ## Testing a program
 
@@ -285,6 +343,7 @@ again. [`drag.omg`](drag.omg) says the rest.
 | [`controls.omg`](controls.omg), [`icons.omg`](icons.omg) | labels, buttons, sliders, tabs; icons drawn from lines |
 | [`edit.omg`](edit.omg), [`text.omg`](text.omg) | text and its undo; the widgets that show it |
 | [`scroll.omg`](scroll.omg), [`lists.omg`](lists.omg) | scrolling; lists and tables |
+| [`access.omg`](access.omg) | what a screen reader is told |
 | [`drag.omg`](drag.omg), [`xdnd.omg`](xdnd.omg) | what is dragged from one widget to another, and from one program to another |
 | [`menus.omg`](menus.omg), [`dialogs.omg`](dialogs.omg) | menus, choices, dialogs |
 | [`files.omg`](files.omg) | a table that shows a folder; asking for a file |
@@ -298,8 +357,9 @@ again. [`drag.omg`](drag.omg) says the rest.
 - There is no tree.
 - Times of files are told by how long ago they were, and by the date in
   UTC after a day, because OMG does not know the time zone.
-- Text runs from left to right only, and there is no input method for
-  Chinese, Japanese or Korean.
+- Chinese, Japanese, Korean, Vietnamese and Amharic are written with
+  [input methods](../typing/README.md) of our own; those of other desktops
+  are not used.
 - On Windows, and with `OMG_WINDOW=runtime`, the user cannot be asked
   "Save first?" when they close the window, and things are dragged only
   inside one window.

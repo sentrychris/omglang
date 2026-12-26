@@ -1,0 +1,426 @@
+;;;omg
+
+# tools/pkg/programs.omg
+#
+# Programs that somebody installs, for themselves or for everybody:
+#
+#   PREFIX/bin/draw                              the programs of the package
+#   PREFIX/share/applications/draw.desktop       what its directory share/ has
+#   PREFIX/share/icons/...
+#   PREFIX/share/shapes/...
+#   PREFIX/share/omg-pkg/shapes.toml             what is installed, with the
+#                                                hash of each of these files
+#
+# PREFIX is ~/.local, where Linux and OMG OS look for a person's own
+# programs. Packages are source, so they are built here. Nothing that is
+# in a package runs meanwhile.
+#
+# Everything new is first put into share/omg-pkg/.new-NAME, and at the end
+# of that the file that says what it is. From there on the step can be cut
+# off at any point: the next omg-pkg finishes it.
+
+import "std/toml" as toml
+import "std/str" as str
+import "std/path" as path
+import "std/files" as files
+import "std/crypto" as crypto
+import "std/process" as process
+import "../lang/say.omg" as lang
+import "disk.omg" as disk
+import "names.omg" as names
+import "version.omg" as version
+import "manifest.omg" as manifest
+import "archive.omg" as archive
+import "source.omg" as source
+import "resolve.omg" as resolve
+import "project.omg" as project
+
+alloc FORMAT := 1
+alloc RECORD := "record.toml"
+
+# Where things go: {bin, share}. `prefix` is "" for the person's own.
+proc place(prefix) {
+    if prefix != "" { return {bin: f"{prefix}/bin", share: f"{prefix}/share"} }
+    if disk.WINDOWS {
+        alloc base := (env_get("LOCALAPPDATA") ?? "") == "" ? f"{disk.home()}/.local" : str.replace_all(env_get("LOCALAPPDATA"), "\\", "/") + "/omg"
+        return {bin: f"{base}/bin", share: f"{base}/share"}
+    }
+    alloc data := env_get("XDG_DATA_HOME") ?? ""
+    return {bin: f"{disk.home()}/.local/bin", share: data != "" ? data : f"{disk.home()}/.local/share"}
+}
+
+proc _records(to) { return f"{to.share}/omg-pkg" }
+
+# "bin/draw" or "share/icons/x.png" as a path.
+proc _full(to, f) {
+    if str.starts_with(f, "bin/") { return f"{to.bin}/{f[4:]}" }
+    return f"{to.share}/{f[6:]}"
+}
+
+proc _hash(p) {
+    alloc b := disk.bytes(p)
+    return b == none ? "" : crypto.sha256_hex(b)
+}
+
+# --- what is installed --------------------------------------------------------------------------
+
+proc _read_record(file) {
+    alloc all := {}
+    try { all := toml.parse(disk.text(file) ?? "") } except { return none }
+    if not has_key(all, "format") or all.format != FORMAT or not has_key(all, "files") { return none }
+    for f in dict_keys(all.files) {
+        # it says what will be deleted, so it is read with care
+        if names.path_fault(f) != "" or not (str.starts_with(f, "bin/") or str.starts_with(f, "share/")) { return none }
+    }
+    try {
+        alloc v := version.parse(all.version)
+        return v == none ? none : {
+            name: all.name, version: v, source: all.source, url: all.url, key: all.key, sha256: all.sha256, title: all.title,
+            description: all.description, programs: all.programs, files: all.files
+        }
+    } except { return none }
+}
+
+proc _write_record(file, r) {
+    alloc out := ["# Written by omg-pkg.", f"format = {FORMAT}", f"name = \"{r.name}\"", f"version = \"{version.text(r.version)}\""]
+    for k in ["source", "url", "key", "sha256", "title", "description"] { append(out, f"{k} = {manifest.quoted(r[k])}") }
+    append(out, f"programs = [{str.join([f"\"{x}\"" for x in r.programs], ", ")}]")
+    append(out, "")
+    append(out, "[files]")
+    for f in archive.by_name(dict_keys(r.files)) { append(out, f"\"{f}\" = \"{r.files[f]}\"") }
+    disk.write(file, list_join(out, "\n") + "\n", none)
+    return true
+}
+
+# The package `name` as it is installed, or none.
+proc record(to, name) {
+    alloc file := f"{_records(to)}/{name}.toml"
+    return disk.is_file(file) ? _read_record(file) : none
+}
+
+# All that is installed, by name.
+proc installed(to) {
+    if not is_dir(_records(to)) { return [] }
+    alloc out := []
+    for f in read_dir(_records(to)) {
+        if f[0] == "." or not str.ends_with(f, ".toml") { continue }
+        alloc r := record(to, f[:length(f) - 5])
+        if r != none { append(out, r) }
+    }
+    return out
+}
+
+# The source that an installed package came from, by the name that it has
+# now, or "" when it is not known any more. Its key says which one it is: a
+# name or an address can be given to another one.
+proc source_of(r, sources) {
+    if r.key == "" { return "" }
+    for n in [r.source, *dict_keys(sources)] {
+        if has_key(sources, n) and sources[n].key == r.key { return n }
+    }
+    return ""
+}
+
+# --- putting files in their places ------------------------------------------------------------------
+
+proc _move(from, to) {
+    disk.directory(path.dirname(to))
+    try {
+        file_rename(from, to)
+        return true
+    } except { }
+    # Another omg-pkg may have been faster, or this is another disk.
+    if not file_exists(from) { return true }
+    alloc aside := f"{path.dirname(to)}/.move{getpid()}"
+    disk.write(aside, disk.bytes(from), file_info(from).mode & 0o777)
+    if disk.WINDOWS and file_exists(to) {
+        # a program that runs cannot be replaced there, but renamed
+        alloc old := f"{to}.old"
+        if file_exists(old) { file_remove(old) }
+        file_rename(to, old)
+    }
+    file_rename(aside, to)
+    file_remove(from)
+    return true
+}
+
+# Remove the directories above `p` that are empty now, up to `stop`.
+proc _tidy(p, stop) {
+    alloc up := path.dirname(p)
+    loop length(up) > length(stop) and str.starts_with(up, stop) {
+        try { remove_dir(up) } except { return true }
+        up := path.dirname(up)
+    }
+    return true
+}
+
+# Move what lies in `new` to its places. It can be done twice.
+# Gives the files that somebody had changed, which are kept.
+proc _finish(to, new) {
+    alloc r := _read_record(f"{new}/{RECORD}")
+    if r == none { panic(f"{new} is damaged; delete it") }
+    alloc before := record(to, r.name)
+    alloc old := before == none ? {} : before.files
+    alloc kept := []
+    for f in dict_keys(r.files) {
+        alloc from := f"{new}/{f}"
+        alloc full := _full(to, f)
+        if not file_exists(from) { continue }
+        if has_key(old, f) and disk.is_file(full) and not (_hash(full) in [old[f], r.files[f]]) {
+            file_rename(full, f"{full}.before")
+            append(kept, f"{full}.before")
+        }
+        _move(from, full)
+    }
+    for f in dict_keys(old) {
+        if has_key(r.files, f) { continue }
+        kept := kept + _take_away(to, f, old[f])
+    }
+    _move(f"{new}/{RECORD}", f"{_records(to)}/{r.name}.toml")
+    files.remove_tree(new)
+    return kept
+}
+
+proc _take_away(to, f, hash) {
+    alloc full := _full(to, f)
+    if file_info(full) == none { return [] }
+    if _hash(full) != hash { return [full] }
+    file_remove(full)
+    _tidy(full, str.starts_with(f, "bin/") ? to.bin : to.share)
+    return []
+}
+
+# Take away what earlier runs were making in `dir` when they were cut
+# off. They may still run, so only what is more than an hour old.
+proc _sweep(dir, beginnings) {
+    if not is_dir(dir) { return false }
+    for f in read_dir(dir) {
+        for b in beginnings {
+            if str.starts_with(f, b) and time_ms() - file_mtime(f"{dir}/{f}") > 3_600_000 { files.remove_tree(f"{dir}/{f}") }
+        }
+    }
+    return true
+}
+
+# Finish what was cut off, and throw away what had not come far enough.
+proc recover(to) {
+    _sweep(f"{disk.cache()}/build", [""])
+    if not is_dir(_records(to)) { return [] }
+    alloc done := []
+    for f in read_dir(_records(to)) {
+        if not str.starts_with(f, ".new-") { continue }
+        alloc new := f"{_records(to)}/{f}"
+        if not disk.is_file(f"{new}/{RECORD}") { continue }
+        alloc r := _read_record(f"{new}/{RECORD}")
+        _finish(to, new)
+        append(done, r.name)
+    }
+    _sweep(_records(to), [".new-"])
+    return done
+}
+
+# --- installing -------------------------------------------------------------------------------------
+
+# Build the program from `file` in `dir`. Panics with what the compiler said.
+proc build(omg, dir, name, program, out) {
+    alloc argv := program.raw ? [omg, "--build", "--raw", f"{dir}/{program.file}", out] : [omg, "--build", f"{dir}/{program.file}", out]
+    alloc r := process.run(argv, {})
+    if r.code != 0 or not disk.is_file(out) {
+        panic(lang.fill("{1} cannot be built:", [name]) + "\n" + str.trim(r.stdout + r.stderr))
+    }
+    return true
+}
+
+# Compile a file without building anything from it. Panics like `build`.
+proc compile(omg, file, name) {
+    if not disk.is_file(file) { panic(f"{name} has neither programs nor a file {name}.omg, so there is nothing to use in it") }
+    alloc r := process.run([omg, "--compile", file, f"{file}b"], {})
+    if r.code != 0 { panic(lang.fill("{1} cannot be compiled:", [name]) + "\n" + str.trim(r.stdout + r.stderr)) }
+    return true
+}
+
+# A desktop file with the program of the package written with its whole
+# path: the desktop may have been started without ~/.local/bin.
+proc _desktop(text, m, to) {
+    alloc out := []
+    for line in str.split(text, "\n") {
+        for key in ["Exec=", "TryExec="] {
+            if not str.starts_with(line, key) { continue }
+            alloc rest := line[length(key):]
+            alloc end := str_find(rest, " ")
+            alloc word := end >= 0 ? rest[:end] : str.trim(rest)
+            if has_key(m.programs, word) { line := key + (key == "Exec=" ? _quoted(f"{to.bin}/{word}") : str.replace_all(f"{to.bin}/{word}", "\\", "\\\\")) + (end >= 0 ? rest[end:] : "") }
+        }
+        append(out, line)
+    }
+    return list_join(out, "\n")
+}
+
+# A path as the first word of Exec: there % begins something else, between
+# quotes some signs have a \ before them, and in a desktop file every \ is
+# written twice.
+proc _quoted(p) {
+    alloc out := []
+    alloc plain := true
+    for c in p {
+        if c in " \t\"'\\$`&;<>|*?#()~" { plain := false }
+        append(out, c == "%" ? "%%" : (c in "\"\\$`" ? "\\\\" + (c == "\\" ? "\\\\" : c) : c))
+    }
+    return plain ? list_join(out, "") : "\"" + list_join(out, "") + "\""
+}
+
+# What the directory share/ of a package brings: only what is named after
+# the package or its programs, so none gets in the way of another.
+proc shared(m, list) {
+    alloc out := []
+    for f in list {
+        if not str.starts_with(f, "share/") { continue }
+        alloc parts := str.split(f, "/")
+        alloc base := parts[length(parts) - 1]
+        alloc dot := str_find(base, ".")
+        alloc stem := dot >= 0 ? base[:dot] : base
+        alloc ours := stem == m.name or has_key(m.programs, stem) or str.starts_with(stem, m.name + "-")
+        alloc good := parts[1] == m.name
+        if parts[1] == "applications" { good := length(parts) == 3 and ours and str.ends_with(base, ".desktop") }
+        if parts[1] == "icons" or parts[1] == "man" { good := ours }
+        if not good or length(parts) < 3 {
+            panic(f"{m.where}: {f} cannot be installed. In share/ there may be {m.name}/ with anything, and in applications/ (as .desktop files), icons/ and man/ files that are called like the package or one of its programs")
+        }
+        append(out, f)
+    }
+    return out
+}
+
+# Install the package that lies in `dir` with everything it needs.
+# `from`: {source, url, key, sha256}, where it comes from, and `instead`, which
+# is given a list of what would no longer be found, because this has the
+# same name and comes first, and says whether that is all right. `say` is
+# called with what is being done. Gives {programs, kept}.
+proc _install(to, dir, m, list, from, omg, say) {
+    if length(dict_keys(m.programs)) == 0 { panic(f"{m.name} has no programs to install. It is for use in other programs: omg-pkg add {m.name}") }
+    alloc before := record(to, m.name)
+    alloc ending := disk.WINDOWS ? ".exe" : ""
+    alloc r := {name: m.name, version: m.version, source: from.source, url: from.url, key: from.key, sha256: from.sha256, title: source.printable(m.title), description: source.printable(m.description), programs: archive.by_name(dict_keys(m.programs)), files: {}}
+    alloc share := shared(m, list)
+    for f in [*[f"bin/{p}{ending}" for p in r.programs], *share] {
+        if file_info(_full(to, f)) != none and (before == none or not has_key(before.files, f)) {
+            panic(lang.fill("{1} is there already, and does not belong to {2}", [_full(to, f), m.name]))
+        }
+    }
+    alloc clashes := []
+    for f in [*[f"bin/{p}{ending}" for p in r.programs], *share] {
+        # one that was let in before does not have to ask again
+        if before != none and has_key(before.files, f) { continue }
+        alloc other := str.starts_with(f, "bin/") ? instead_of(to, f[4:]) : entry_like(to, f)
+        if other != "" { append(clashes, str.starts_with(f, "bin/") ? lang.fill("the command {1} starts {2}", [f[4:], other]) : lang.fill("the menu of the desktop shows {1}", [other])) }
+    }
+    if length(clashes) > 0 and not from.instead(clashes) { panic(lang.of("nothing was installed")) }
+    alloc new := f"{disk.directory(_records(to))}/.new-{m.name}-{getpid()}"
+    files.remove_tree(new)
+    alloc ready := false
+    try {
+        disk.directory(f"{new}/bin")
+        for p in r.programs {
+            say(lang.fill("building {1}", [p]))
+            alloc out := f"{new}/bin/{p}{ending}"
+            build(omg, dir, p, m.programs[p], out)
+            r.files[f"bin/{p}{ending}"] := _hash(out)
+        }
+        for f in share {
+            alloc b := disk.bytes(f"{dir}/{f}")
+            if str.starts_with(f, "share/applications/") { b := string_bytes(_desktop(bytes_to_string(b), m, to)) }
+            disk.directory(path.dirname(f"{new}/{f}"))
+            disk.write(f"{new}/{f}", b, none)
+            r.files[f] := crypto.sha256_hex(b)
+        }
+        _write_record(f"{new}/{RECORD}", r)
+        ready := true
+    } finally {
+        if not ready { files.remove_tree(new) }
+    }
+    return {programs: r.programs, kept: _finish(to, new)}
+}
+
+# Install the entry x of the source s, whose list is `list`. `options`:
+# offline, instead, omg (the program), version (of it).
+proc install(to, s, list, x, options, say) {
+    alloc needs := {}
+    needs[x.name] := {version: x.version, from: s.name, path: ""}
+    alloc lists := {}
+    lists[s.name] := list.packages
+    if x.withdrawn != "" { panic(lang.fill("{1} was withdrawn: {2}", [f"{x.name} {version.text(x.version)}", x.withdrawn])) }
+    alloc chosen := resolve.resolve(needs, lists, {})
+    for n in dict_keys(chosen) { project.check_omg(f"{n} needs", chosen[n].omg, options.version) }
+    # Always the same place: a program knows the names of its files, for
+    # when it has to say where it failed.
+    alloc work := f"{disk.directory(disk.cache())}/build/{x.name}-{version.text(x.version)}"
+    files.remove_tree(work)
+    try {
+        say(lang.fill("fetching {1}", [f"{x.name} {version.text(x.version)}"]))
+        alloc o := project.opened(x, source.archive_of(s, x, options.offline))
+        disk.directory(work)
+        archive.unpack(o, work)
+        dict_delete(chosen, x.name)
+        project.fill({dir: work}, chosen, proc(y) { return source.archive_of(s, y, options.offline) })
+        return _install(to, work, o.manifest, [f[0] for f in o.files], {source: s.name, url: s.url, key: s.key, sha256: x.sha256, instead: options.instead}, options.omg, say)
+    } finally { files.remove_tree(work) }
+}
+
+# Install the package in the project p, whose packages are fetched.
+proc install_here(to, p, options, say) {
+    alloc m := manifest.check_package(p.manifest)
+    return _install(to, p.dir, m, archive.members(p.dir, m), {source: "", url: p.dir, key: "", sha256: "", instead: options.instead}, options.omg, say)
+}
+
+# Take a package away. Gives the files that stay because somebody changed them.
+proc uninstall(to, name) {
+    alloc r := record(to, name)
+    if r == none { panic(f"{name} is not installed") }
+    alloc kept := []
+    for f in dict_keys(r.files) { kept := kept + _take_away(to, f, r.files[f]) }
+    file_remove(f"{_records(to)}/{name}.toml")
+    return kept
+}
+
+# Where another program called like this is found before ours, or "".
+proc hidden_by(to, name) {
+    for dir in str.split(env_get("PATH") ?? "", disk.WINDOWS ? ";" : ":") {
+        dir := str.replace_all(dir, "\\", "/")
+        if dir == to.bin { return "" }
+        if dir != "" and disk.is_file(f"{dir}/{name}{disk.WINDOWS ? ".exe" : ""}") { return f"{dir}/{name}" }
+    }
+    return ""
+}
+
+# Which file is found in PATH now by this name (with .exe on Windows), when
+# ours would come before it, or "".
+proc instead_of(to, name) {
+    alloc after := false
+    for dir in str.split(env_get("PATH") ?? "", disk.WINDOWS ? ";" : ":") {
+        dir := str.replace_all(dir, "\\", "/")
+        if dir == to.bin {
+            after := true
+        } elif after and dir != "" and disk.is_file(f"{dir}/{name}") {
+            return f"{dir}/{name}"
+        }
+    }
+    return ""
+}
+
+# The desktop file of somebody else that is called like our file `f`, or "":
+# of two, the desktop takes that of the person.
+proc entry_like(to, f) {
+    if not str.starts_with(f, "share/applications/") { return "" }
+    alloc others := env_get("XDG_DATA_DIRS") ?? ""
+    for dir in str.split(others == "" ? "/opt/share:/usr/local/share:/usr/share" : others, disk.WINDOWS ? ";" : ":") {
+        if dir != "" and dir != to.share and disk.is_file(f"{dir}/{f[6:]}") { return f"{dir}/{f[6:]}" }
+    }
+    return ""
+}
+
+proc in_path(to) {
+    for dir in str.split(env_get("PATH") ?? "", disk.WINDOWS ? ";" : ":") {
+        if str.replace_all(dir, "\\", "/") == to.bin { return true }
+    }
+    return false
+}

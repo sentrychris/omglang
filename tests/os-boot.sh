@@ -3780,6 +3780,52 @@ assert_eq "every question to a camera and to a phone, three programs at once, an
 assert_eq "nothing else went wrong" "" "$(grep 'PANIC\|BUG' "$OSB_LOG")"
 }
 
+# Braille displays that do not exist, through the kernel: tests/braille.sh has the same without it.
+osb_part_braille() {
+section "OMG-OS: Braille displays"
+if ! "$OSB_QEMU" -device help 2>/dev/null | grep -q '"usb-redir"'; then
+    if [ -n "${OMG_OS_REQUIRE_QEMU:-}" ]; then
+        fail "QEMU has usb-redir" "OMG_OS_REQUIRE_QEMU is set and this QEMU cannot do that"
+    else
+        echo "  (skipped: this QEMU has no usb-redir)"
+    fi
+    return
+fi
+"$OMG_NATIVE" --build tests/braille/plugged.omg "$OSB_W/plugged" >/dev/null 2>&1
+"$OMG_NATIVE" --build tests/braille/on_os.omg "$OSB_W/on_os" >/dev/null 2>&1
+"$OMG_NATIVE" --build --raw tools/usb/raw/talk.omg "$OSB_W/braille-talk" >/dev/null 2>&1
+osb_build=$("$OSB_W/build_os" --size 64 --add "$OSB_W/on_os=bin/on_os" --add "$OSB_W/braille-talk=bin/omg-usb-talk" "$OSB_W/braille-os" 2>&1)
+assert_contains "the disk with the program for Braille displays builds" "12 files" "$osb_build"
+osb_start braille "$OSB_W/braille-os.img" -snapshot -M q35 -smp 4 -device qemu-xhci,id=usb \
+    -fw_cfg "name=opt/omgos/cmdline,string=console=serial" \
+    -chardev "socket,id=dots,path=$OSB_W/dots.sock,server=on,wait=off" -device usb-redir,chardev=dots,bus=usb.0
+osb_wait '^\[OMG-OS\] Desktop ready'
+osb_type "on_os 3 /bin/omg-usb-talk"
+osb_wait '^\[TERM\] on_os: ready'
+local n=0 kind pid
+for kind in hid:cells=20:numbered baum:cells=40 hid:mouse; do
+    n=$((n + 1))
+    timeout $((OSB_TIMEOUT * 4)) "$OSB_W/plugged" "$kind" "$OSB_W/dots-$n" "$OSB_W/dots.sock" &
+    pid=$!
+    if [ "$kind" = hid:mouse ]; then
+        osb_wait '^\[TERM\] .*: user ' "$n"
+    else
+        osb_wait '^\[TERM\] a display with' "$n"
+        osb_says '⠎⠑⠑⠝' "$OSB_W/dots-$n.shown"
+        printf 'dot1 space\ncell3\n' >> "$OSB_W/dots-$n.keys"
+        osb_wait '^\[TERM\] held: cell' "$n"
+    fi
+    kill "$pid" 2>/dev/null
+    wait "$pid" 2>/dev/null
+    osb_wait '^\[TERM\] gone' "$n"
+done
+osb_wait '^\[TERM\] on_os: over'
+osb_stop
+assert_eq "people may use displays and not a mouse, and what is written and pressed arrives" \
+    "$(cat tests/braille/on_os.expected)" "$(tr -d '\r' < "$OSB_LOG" | sed -n 's/^\[TERM\] //p' | sed -n '/^on_os: ready/,/^on_os: over/p')"
+assert_eq "nothing else went wrong" "" "$(grep 'PANIC\|BUG' "$OSB_LOG")"
+}
+
 # === Encrypted disks ========================================================
 # osb_password <count> <password>: type it when the computer asks for the <count>th time.
 osb_password() {
@@ -4127,7 +4173,7 @@ osb_stop
 }
 
 osb_part() { "osb_part_$1"; }
-side_by_side osb_part main programs spawn storm maps threads calls clock screen first terminal files machines sata nvme virtio vscsi usb sticks liar fat large foreign gpt install choose update beside crypt cryptupdate power acpi rest network cores uefi sound usbsound usbfiles phones panic broken
+side_by_side osb_part main programs spawn storm maps threads calls clock screen first terminal files machines sata nvme virtio vscsi usb sticks liar fat large foreign gpt install choose update beside crypt cryptupdate power acpi rest network cores uefi sound usbsound usbfiles phones braille panic broken
 assert_eq "no line was waited for in vain" "" "$(cat "$OSB_W/in-vain" 2>/dev/null)"
 
 trap - PIPE

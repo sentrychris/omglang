@@ -13,7 +13,9 @@
 #   - What another site makes the browser do does not carry them along
 #     ("SameSite"), unless they ask for it, and then only with "Secure".
 #
-# They are gone when the browser ends.
+# Those that say for how long outlive the browser when there is a place for
+# them (keep_in, see profile.omg). The others are there as well, for all
+# windows, and gone when the last of them is closed.
 
 import "util.omg" as u
 import "url.omg" as url
@@ -21,15 +23,18 @@ import "names.omg" as names
 
 # {name, value, domain, alone, path, secure, hidden, site, until, born, since, used}.
 # `alone` is for the host itself only, `hidden` HttpOnly; `site` is "none",
-# "lax", "strict", or "" when it did not say, which is nearly as lax.
+# "lax", "strict", or "" when it did not say, which is nearly as lax. `until`
+# is 0 for those that end with the browser.
 alloc jar := []
-alloc born := 0                      # how many there were
+alloc born := 0                      # which came first, also among those of several browsers
+alloc store := none                  # where they are kept
 
 alloc LONGEST := 4096                # name and value, in bytes
 alloc FURTHEST := 400 * 86400000     # nobody is remembered longer without coming back
 alloc PER_OWNER := 180
 alloc MOST := 3000
 alloc YOUNG := 120000                # see may_go()
+alloc DAY := 86400000
 
 # The time now, in ms; a test has one of its own.
 alloc clock := proc() { return time_ms() }
@@ -227,8 +232,9 @@ proc set(p, line, script, near) {
     alloc c := {
         name: said.name, value: said.value, domain: p.host, alone: true, path: directory(p.path),
         secure: has_key(said.set, "secure"), hidden: has_key(said.set, "httponly"), site: "",
-        until: end_of(said.set, now), born: born, since: now, used: now
+        until: end_of(said.set, now), born: u.max(born + 1, now), since: now, used: now
     }
+    born := c.born
     if has_key(said.set, "path") and u.starts_with(said.set["path"], "/") {
         c.path := said.set["path"]
     }
@@ -273,6 +279,7 @@ proc set(p, line, script, near) {
     alloc kept := []
     for old in jar {
         if old.until != 0 and old.until <= now {
+            unkeep(old, false)
             continue
         }
         alloc meets := path_matches(c.path, old.path) and (domain_matches(old.domain, c.domain) or domain_matches(c.domain, old.domain))
@@ -289,9 +296,11 @@ proc set(p, line, script, near) {
             append(kept, old)
         }
     }
-    born += 1
     if c.until == 0 or c.until > now {
         append(kept, c)
+        keep(c)
+    } else {
+        unkeep(c, true)
     }
     jar := kept
     make_room(c)
@@ -322,9 +331,87 @@ proc forget_oldest(list) {
             oldest := c
         }
     }
-    jar := [c for c in jar if c.born != oldest.born]
+    unkeep(oldest, false)
+    alloc gone := key_of(oldest)
+    jar := [c for c in jar if c.born != oldest.born or key_of(c) != gone]
     return none
 }
+
+# --- keeping them ---------------------------------------------------------------------------
+
+# What makes it another cookie, and not a new value of the same.
+proc key_of(c) { return list_join([c.domain, c.alone ? "alone" : "all", c.path, c.name], "\n") }
+
+proc keep(c) {
+    if store != none {
+        store.put(key_of(c), c)
+    }
+}
+
+# Not if another browser has changed it in the meantime, unless `sure`: then
+# its server wants that.
+proc unkeep(c, sure) {
+    if store != none and sure {
+        store.drop(key_of(c))
+    } elif store != none and is_kept(c) {
+        store.retire(key_of(c))
+    }
+}
+
+# Is it this one that is in the store, and not a newer one?
+proc is_kept(c) {
+    alloc there := store.get(key_of(c))
+    return there != none and there.value == c.value and there.until == c.until and there.born == c.born
+}
+
+# Keep them in this store (tools/lib/keep.omg), and take those that are there.
+# `first`: no other window is open, and what ends with the browser has ended.
+proc keep_in(kept, first) {
+    store := kept
+    if first {
+        end_session()
+    }
+    changed(kept.names())
+}
+
+# Another version of the browser may have kept something else there.
+proc is_one(c) { return type_of(c) == 6 and has_key(c, "until") and has_key(c, "born") }
+
+# The browser ends: some cookies go with it.
+proc end_session() {
+    for key in store.names() {
+        if not is_one(store.get(key)) or store.get(key).until == 0 {
+            store.retire(key)
+        }
+    }
+}
+
+# Other running browsers have changed those with these keys.
+proc changed(keys) {
+    if length(keys) == 0 {
+        return none
+    }
+    alloc now := clock()
+    alloc which := {}
+    for key in keys {
+        which[key] := store.get(key)
+    }
+    jar := [c for c in jar if not has_key(which, key_of(c))]
+    for key, c in which {
+        if c == none {
+            continue
+        }
+        if is_one(c) and (c.until == 0 or c.until > now) {
+            append(jar, {**c})
+            born := u.max(born, c.born)
+        } else {
+            store.retire(key)
+        }
+    }
+}
+
+# Somebody has had another running browser forget everything.
+proc forget_lost() { jar := [c for c in jar if is_kept(c)] }
 
 # --- sending them ----------------------------------------------------------------------------
 
@@ -374,12 +461,25 @@ proc header(p, how, script) {
                 at -= 1
             }
             out := [*out[:at], c, *out[at:]]
+            if now - c.used > DAY {
+                # that it is still of use is worth knowing once a day
+                c.used := now
+                if store != none and is_kept(c) {
+                    store.amend(key_of(c), c)
+                }
+            }
             c.used := now
         }
     }
     return list_join([c.name == "" ? c.value : f"{c.name}={c.value}" for c in out], "; ")
 }
 
-# All that there are, and forgetting them.
+# All that there are, giving them to another window, and forgetting them.
 proc all() { return jar }
-proc clear() { jar := [] }
+proc take(list) { jar := list }
+proc clear() {
+    jar := []
+    if store != none {
+        store.clear()
+    }
+}

@@ -42,7 +42,7 @@ say login
 until_said 'button "Programs"'
 say desktop
 if [ -n "$again" ]; then
-    until_said 'button "Volume" = 90 %'
+    until_said 'button "Volume" = 90%'
     say softer
     # How full the battery is: a byte of the second serial port (tests/power/qemu.asl).
     printf '\120' | dd of=/dev/port bs=1 seek=767 conv=notrunc 2> /dev/null
@@ -69,9 +69,12 @@ until_said 'button "note.txt.*\[open\]'
 say editor
 
 until grep -q written /home/ada/note.txt; do sleep 0.2; done
-say saved
 ps -e -o user=,comm= > /check/running
 ls -l /home /run/user /home/ada/note.txt > /check/owners
+say saved
+until_said 'button "Text editor - Help" \[open\]'
+man -f ls > /check/man
+say helped
 until ls /home/ada/Pictures/*.png > /dev/null 2>&1; do sleep 0.2; done
 ls -l /home/ada/Pictures | sed 1d > /check/pictures
 cp /home/ada/Pictures/*.png /check/screen.png
@@ -127,6 +130,9 @@ say copied
 cd /home/ada/program
 ada /bin/sh -c 'echo "emit \"compiled here: \" + (6 * 7)" > hello.omg
 omg --build hello.omg hello > /dev/null && ./hello' > /check/hello.out
+# and one that she gets from a source of packages
+HOME=/home/ada PATH=/bin:/home/ada/.local/bin ada /bin/sh -c 'omg-pkg source new source home && omg-pkg new --program hi &&
+cd hi && omg-pkg publish ../source && cd .. && omg-pkg source add home source && omg-pkg install hi && hi && omg-pkg installed' > /check/package.out 2>&1
 uname -s > /check/uname.out
 say compiled
 
@@ -148,7 +154,7 @@ rm -f /tmp/said-desktop || echo "not the files of others in /tmp"
 { firewall && firewall allow tcp 8080 from network && firewall; } > /check/firewall 2>&1
 
 # Two programs at once. The bar has a loudspeaker for them.
-until_said 'button "Volume" = 100 %'
+until_said 'button "Volume" = 100%'
 PULSE_SERVER=unix:/run/pulse/native
 export PULSE_SERVER
 ada /check/pattern play low 144000 > /check/low.out &
@@ -194,7 +200,7 @@ until_music "paused 1/3 Silence - Part 1"
 say stopped
 while grep -q 'alert "The disk' $said; do sleep 0.2; done
 volume 50
-until_said 'button "Volume" = 50 %'
+until_said 'button "Volume" = 50%'
 volume 100
 
 # A film, first in its window and then on all of the screen

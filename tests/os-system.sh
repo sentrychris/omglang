@@ -158,11 +158,42 @@ elif [ -n "${OMG_OS_REQUIRE_QEMU:-}" ]; then
     fail "dosfstools, mtools and fdisk are installed" "OMG_OS_REQUIRE_QEMU is set and one of them is missing"
 fi
 
+# A Braille display that does not exist, on USB from the start: Ada writes her name with it.
+oss_dots=()
+if "$OSS_QEMU" -device help 2> /dev/null | grep -q '"usb-redir"'; then
+    "$OMG_NATIVE" --build tests/braille/plugged.omg "$OSS_W/plugged" > /dev/null
+    oss_dots=(-device "qemu-xhci,id=usb2" -chardev "socket,id=dots,path=$OSS_W/dots.sock,server=on,wait=off" -device "usb-redir,chardev=dots,bus=usb2.0")
+    "$OSS_W/plugged" hid:cells=40 "$OSS_W/dots" "$OSS_W/dots.sock" 9>&- > "$OSS_W/plugged.out" 2>&1 &
+elif [ -n "${OMG_OS_REQUIRE_QEMU:-}" ]; then
+    fail "QEMU has usb-redir" "OMG_OS_REQUIRE_QEMU is set and this QEMU cannot do that"
+fi
+
+# oss_shows <cells>: wait until they are on the display
+oss_shows() {
+    local i
+    for ((i = 0; i < OSS_TIMEOUT * 10; i++)); do
+        grep -q -- "$1" "$OSS_W/dots.shown" 2> /dev/null && return 0
+        kill -0 "$OSS_PID" 2> /dev/null || return 1
+        sleep 0.1
+    done
+    return 1
+}
+
 # QEMU writes what the machine plays into a file.
-oss_start bios "${oss_stick[@]}" -device intel-hda -device hda-output,audiodev=snd0 \
+oss_start bios "${oss_stick[@]}" "${oss_dots[@]}" -device intel-hda -device hda-output,audiodev=snd0 \
     -audiodev "wav,id=snd0,path=$OSS_W/heard.wav,out.frequency=48000"
 oss_check login "a new system asks who uses it"
-oss_keys a d a tab tab e n g i n e tab e n g i n e ret
+if [ ${#oss_dots[@]} -gt 0 ]; then
+    # Your name
+    oss_shows '⠠⠽⠕⠥⠗⠀⠝⠁⠍⠑'
+    assert_eq "a Braille display works at the login screen" "0" "$?"
+    printf 'dot1\ndot1 dot4 dot5\ndot1\n' >> "$OSS_W/dots.keys"
+    oss_shows '⠁⠙⠁'
+    assert_eq "and what is written with it is there" "0" "$?"
+else
+    oss_keys a d a
+fi
+oss_keys tab tab e n g i n e tab e n g i n e ret
 oss_check desktop "the first user gets a desktop"
 oss_keys meta_l s e t
 oss_check launcher "a key opens the launcher, and what is typed at once is for it"
@@ -171,6 +202,15 @@ oss_check settings "Enter starts the program that was found"
 oss_check editor "the editor opens a file"
 oss_keys w r i t t e n spc shift-h e r e ret ctrl-s
 oss_check saved "what is typed there is saved"
+if [ ${#oss_dots[@]} -gt 0 ]; then
+    # the line that the caret is in, "first", and what the editor says: Saved
+    oss_shows '⣋⠊⠗⠎⠞.*⠠⠎⠁⠧⠑⠙'
+    assert_eq "the Braille display is there for whoever has logged in" "0" "$?"
+fi
+oss_keys f1
+oss_check helped "F1 opens the page about the editor"
+echo "screendump $OSS_W/help.ppm" 2> /dev/null >&9
+oss_keys ctrl-q
 oss_keys print
 oss_check pictured "the key Print saves a picture"
 oss_check terminal "a terminal opens"
@@ -239,6 +279,7 @@ oss_file() {
 }
 
 assert_contains "nothing is wrong with the disk" "0 problems" "$(oss_image check "$OSS_W/os.img" 2>&1)"
+assert_eq "man knows the commands" "ls  Shows what is in a folder." "$(oss_file check/man)"
 assert_contains "and what is typed on the way there is no command" "No such file" "$(oss_file check/typed)"
 assert_eq "the file from the editor" "$(printf 'written Here\nfirst')" "$(oss_file home/ada/note.txt)"
 assert_eq "the picture is of the whole screen, and hers" "1024x768 ada" \
@@ -246,9 +287,13 @@ assert_eq "the picture is of the whole screen, and hers" "1024x768 ada" \
 assert_eq "the commands about files do what GNU's do on Linux" "" \
     "$(oss_file check/files.out | diff tests/unix/files.expected - | head -n 20)"
 assert_eq "a program compiled on OMG OS runs there" "compiled here: 42" "$(oss_file check/hello.out)"
+assert_eq "and so does one that omg-pkg builds and installs" "hi 0.1.0 is installed: hi|Hello|hi 0.1.0 (home): hi|" \
+    "$(oss_file check/package.out | tail -n 3 | tr '\n' '|')"
 assert_eq "it says what it is" "OMG-OS" "$(oss_file check/uname.out)"
+oss_reads=
+[ ${#oss_dots[@]} = 0 ] || oss_reads="ada:omg-reader "
 assert_eq "each program runs as who it should" \
-    "ada:edit ada:omg-desktop ada:omg-shell ada:settings root:init root:omg-login root:omg-power sound:soundd" \
+    "ada:edit ada:omg-desktop ${oss_reads}ada:omg-shell ${oss_reads:+ada:omg-usb-talk }ada:settings root:init root:omg-login root:omg-power sound:soundd" \
     "$(oss_file check/running | grep -v 'sys/\| ps$\| sh$\| as$\| sleep$' | sed 's/  */:/' | LC_ALL=C sort -u | tr '\n' ' ' | sed 's/ $//')"
 assert_contains "how loud the sound was is known when it starts again" '"left":65536,"right":65536,"muted":false' "$(oss_file var/lib/sound/cards.json)"
 assert_eq "what somebody may not do" "$(cat tests/os-system/ada.expected)" "$(oss_file check/ada.out)"

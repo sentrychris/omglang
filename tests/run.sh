@@ -51,11 +51,17 @@ BESIDE=(
     files
     settings
     login
+    software
     desktop
     desktop-shell
+    reader
+    speech
+    braille
+    typing
     drag
     init
     monitor
+    help
     pictures
     music
     films
@@ -64,6 +70,8 @@ BESIDE=(
     power
     crash
     archives
+    keep
+    lang
     installer
     sticks
     backup
@@ -71,6 +79,7 @@ BESIDE=(
     gb
     gba
     process
+    pkg
     raw
     macos
     handheld-saves

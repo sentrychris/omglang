@@ -19,6 +19,8 @@
 #             somebody watches.
 #   keyboards dead keys, Caps Lock and a second alphabet, as a program is
 #             told of them. All keyboards, without a server, are in keys.omg.
+#   access    the magnifier, windows by keyboard, and help for hands that
+#             cannot hold two keys or a mouse.
 #   nested    the server in a window of another one, which is how
 #             `--window` works on any desktop.
 #
@@ -100,6 +102,11 @@ else
     assert_eq "keyboards: what the server says" "" "$(cat "$DT/keyboards.out")"
     assert_eq "keyboards: what the program was told" "$(cat tests/desktop/typed.expected)" "$(dt_told "$DT/ktwo")"
     assert_eq "keyboards: and the one behind it" "$(printf '%s\n' "[key, e, 0]" "[keyup, e, 0]" "[close]")" "$(dt_told "$DT/kone")"
+
+    dt_run access "$DT/server"
+    assert_eq "without a mouse, or good eyes: what the server says" "$(cat tests/desktop/access.expected)" "$(cat "$DT/access.out")"
+    assert_eq "... and what two programs were told" "$(cat tests/desktop/access-told.expected)" \
+        "$(dt_told "$DT/aone"; echo; dt_told "$DT/atwo")"
 
     printf '#!/bin/sh\nexec "%s" > "%s" 2>&1\n' "$DT/protocol" "$DT/protocol.said" > "$DT/protocol.sh"
     chmod +x "$DT/protocol.sh"
@@ -185,6 +192,7 @@ else
     # One that was killed leaves its socket there, and the next one of the
     # same number has to get past it.
     for again in 1 2; do
+        : > "$DT/again.out"            # what the first one said is not to be taken for the second one's
         "$DT/server" --display 187 > "$DT/again.out" 2>&1 &
         dt_pid=$!
         tries=0

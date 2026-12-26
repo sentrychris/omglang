@@ -16,6 +16,8 @@
 #             the sound server tools/desktop/sound; a second sound card, and none
 #   songs     the keys for music are told to the program for them
 #   keyboards two alphabets on one, and digits that need Shift
+#   typing    writing with an input method
+#   language  German, and Arabic with everything on the other side
 #   crash     the shell is killed and comes back
 #   leave     out of the desktop, with a window that does not close
 #   silent    a program that does not answer: waiting, and ending it
@@ -74,8 +76,8 @@ ds_run() {
         "$DS/bin/omg-desktop" --script "$at/script" --session "$at/session" >> "$at/log" 2>&1
     echo "ended with $?" >> "$at/log"
     [ -z "$sound" ] || kill "$sound" 2> /dev/null
-    # the time is another one every time, and the shell can end after the server
-    sed -E -e '/^DISPLAY=/d; /the window server is gone$/d; s/^omg-shell: the window server is gone//' -e "s|$at|DIR|g" -e 's/button "[0-9]{1,2}:[0-9]{2}( [AP]M)?"/button "TIME\1"/; s/Screenshot [-0-9]{10} [.0-9]{8}( \([0-9]\))?/Screenshot NOW/' "$at/log" > "$DS/$1.out"
+    # the time is another one every time
+    desktop_log "$at/log" | sed -E -e "s|$at|DIR|g" -e 's/button "[0-9]{1,2}:[0-9]{2}( [AP]M)?"/button "TIME\1"/; s/Screenshot [-0-9]{10} [.0-9]{8}( \([0-9]\))?/Screenshot NOW/' > "$DS/$1.out"
 }
 
 # ds_check <script> <what it is about>
@@ -127,7 +129,7 @@ else
     assert_eq "every program has an entry and a picture" "all of them" \
         "$("$OMG_NATIVE" tests/desktop-shell/entries.omg "$DS/icons" 2>&1)"
 
-    for name in launcher bar messages settings follow volume songs keyboards crash leave silent trouble print memory; do ds_run $name & done
+    for name in launcher bar messages settings follow volume songs keyboards typing language keys crash leave silent trouble print memory; do ds_run $name & done
     wait
     ds_check launcher "the launcher finds programs and starts them"
     ds_check bar "the bar shows windows, and its menus and the logo key work"
@@ -139,6 +141,9 @@ else
     ds_check volume "the volume, for everything and for one program"
     ds_check songs "the keys for music"
     ds_check keyboards "the bar says which alphabet is on, and numbers are keys"
+    ds_check typing "Korean, Chinese and Japanese are written in the launcher"
+    ds_check language "the desktop turns into German, and into Arabic from right to left"
+    ds_check keys "all of it without a mouse, and keys one after the other"
     ds_check crash "the shell comes back after a crash and knows the windows"
     ds_check leave "logging out asks about a window that does not close"
     ds_check silent "a program that does not answer can be ended"

@@ -1,0 +1,1200 @@
+;;;omg
+
+# tools/draw/truetype.omg
+#
+# Reads TrueType font files: which outline draws a character, how wide it
+# is, how much closer two letters stand, and the picture of an outline.
+# font.omg finds the files and is what programs use; shaping.omg reads
+# the tables for scripts whose letters change with their neighbours.
+#
+# A font file holds, for each character, a list of closed curves made
+# of straight lines and quadratic Bezier arcs, in a grid of (usually)
+# 1000 or 2048 units to the letter height. Drawing a letter at 16
+# pixels is scaling those curves and working out, for every pixel, how
+# much of it lies inside them.
+#
+# cff.omg reads the outlines of the other kind of font, whose arcs are
+# cubic (most .otf files). slide.omg moves the points of fonts with a
+# sliding weight, of which at() gives the look that is wanted.
+#
+# Not here: hinting (the programs fonts carry to snap themselves to the
+# pixel grid).
+
+import "cff.omg" as cff
+import "shape.omg" as shape
+import "slide.omg" as slide
+
+alloc faces := {}              # path -> a font read from it, or false
+alloc count := [0]
+
+proc u16(b, p) {
+    return (b[p] << 8) | b[p + 1]
+}
+
+proc s16(b, p) {
+    alloc v := (b[p] << 8) | b[p + 1]
+    if v >= 0x8000 {
+        return v - 0x10000
+    }
+    return v
+}
+
+proc u32(b, p) {
+    return (b[p] << 24) | (b[p + 1] << 16) | (b[p + 2] << 8) | b[p + 3]
+}
+
+# All the bytes of a file, or false.
+proc read_bytes(path) {
+    try {
+        alloc h := file_open(path, "rb")
+        alloc b := file_read(h)
+        file_close(h)
+        return b
+    } except e {
+        return false
+    }
+}
+
+# --- reading a font file -------------------------------------------------------
+
+# The font in the bytes b (number `index` of a collection), or false
+# when it is not one this can draw.
+proc parse(b, index) {
+    if length(b) < 12 {
+        return false
+    }
+    alloc base := 0
+    alloc tag := u32(b, 0)
+    if tag == 0x74746366 {                       # "ttcf": several fonts in one file
+        if index >= u32(b, 8) {
+            return false
+        }
+        base := u32(b, 12 + index * 4)
+        tag := u32(b, base)
+    }
+    if tag != 0x00010000 and tag != 0x74727565 and tag != 0x4F54544F {
+        return false
+    }
+    alloc ntab := u16(b, base + 4)
+    alloc t := {}
+    alloc sizes := {}
+    alloc i := 0
+    loop i < ntab {
+        alloc p := base + 12 + i * 16
+        t[tag4(b, p)] := u32(b, p + 8)
+        sizes[tag4(b, p)] := u32(b, p + 12)
+        i += 1
+    }
+    alloc cubic := has_key(t, "glyf") ? "" : has_key(t, "CFF2") ? "CFF2" : has_key(t, "CFF ") ? "CFF " : ""
+    for need in ["head", "hhea", "maxp", "hmtx", "cmap", *(cubic != "" ? [] : ["loca", "glyf"])] {
+        if not has_key(t, need) {
+            return false
+        }
+    }
+    alloc head := t["head"]
+    alloc hhea := t["hhea"]
+    alloc asc := s16(b, hhea + 4)
+    alloc desc := s16(b, hhea + 6)
+    alloc gap := s16(b, hhea + 8)
+    if asc == 0 and desc == 0 and has_key(t, "OS/2") {
+        asc := u16(b, t["OS/2"] + 74)
+        desc := 0 - u16(b, t["OS/2"] + 76)
+    }
+    # The table that says which outline belongs to which character:
+    # the widest one this understands.
+    alloc cm := t["cmap"]
+    alloc ncm := u16(b, cm + 2)
+    alloc best := 0
+    alloc best_score := 0
+    alloc best_fmt := 0
+    i := 0
+    loop i < ncm {
+        alloc plat := u16(b, cm + 4 + i * 8)
+        alloc enc := u16(b, cm + 6 + i * 8)
+        alloc sub := cm + u32(b, cm + 8 + i * 8)
+        alloc fmt := u16(b, sub)
+        alloc score := 0
+        if fmt == 12 and (plat == 0 or (plat == 3 and enc == 10)) {
+            score := 4
+        } elif fmt == 4 and (plat == 0 or (plat == 3 and enc == 1)) {
+            score := 3
+        } elif fmt == 4 and plat == 3 and enc == 0 {
+            score := 1
+        }
+        if score > best_score {
+            best := sub
+            best_score := score
+            best_fmt := fmt
+        }
+        i += 1
+    }
+    if best == 0 {
+        return false
+    }
+    alloc units := u16(b, head + 18)
+    if units < 16 {
+        return false
+    }
+    alloc axes := has_key(t, "fvar") and cubic != "CFF " ? slide.axes(b, t["fvar"]) : []
+    count[0] += 1
+    return {
+        b: b,
+        id: count[0],
+        cff: cubic != "" ? cff.read(b, t[cubic], sizes[cubic], units, length(axes)) : false,
+        glyf: cubic != "" ? 0 : t["glyf"],
+        loca: cubic != "" ? 0 : t["loca"],
+        long: s16(b, head + 50) != 0,
+        hmtx: t["hmtx"],
+        nhm: u16(b, hhea + 34),
+        ng: u16(b, t["maxp"] + 4),
+        units: units,
+        asc: asc,
+        desc: desc,
+        gap: gap,
+        cmap: best,
+        fmt: best_fmt,
+        kern: has_key(t, "kern") ? t["kern"] : 0,
+        gpos: has_key(t, "GPOS") ? t["GPOS"] : 0,
+        gsub: has_key(t, "GSUB") ? t["GSUB"] : 0,
+        gdef: has_key(t, "GDEF") ? t["GDEF"] : 0,
+        colr: has_key(t, "COLR") and has_key(t, "CPAL") ? t["COLR"] : 0,
+        cpal: has_key(t, "CPAL") ? t["CPAL"] : 0,
+        down: 0,                                 # how far it is drawn below its place, in units
+        shaper: false,                           # what shaping.omg keeps
+        heavy: has_key(t, "OS/2") and u16(b, t["OS/2"] + 4) >= 600,
+        kerner: false,
+        pairs: [],
+        pairx: {},
+        ga: list_repeat(-1, 128),
+        gx: {},
+        sizes: {},
+        tables: t,
+        axes: axes,
+        slide: false,                            # how points move, when it is not the usual look
+        swaps: length(axes) == 0 ? [] : slide.swaps(b, t, list_repeat(0, length(axes))),
+        usual: none,                             # and the face with the usual look
+        looks: {}
+    }
+}
+
+# The face of a font with a sliding weight that has the given values, such
+# as {"wght": 650}. face.axes says which there are, and from where to where
+# they go: a list of [name, least, usual, most]. Values that lie outside
+# are moved to the nearest, and those that the font does not have count for
+# nothing. For any other font it is the face itself.
+proc at(face, values) {
+    if length(face.axes) == 0 {
+        return face
+    }
+    if face.slide != false {
+        face := face.usual
+    }
+    alloc t := face.tables
+    alloc place := []
+    alloc key := ""
+    try {
+        place := slide.place(face.b, face.axes, has_key(t, "avar") ? t["avar"] : 0, values)
+        for v in place {
+            key += f"{v} "
+        }
+        if not has_key(face.looks, key) {
+            if length(face.looks) >= 100 {       # a page may go through all of them
+                face.looks := {}
+            }
+            face.looks[key] := look(face, place)
+        }
+        return face.looks[key]
+    } except e {
+        return face                              # a damaged font: the usual look
+    }
+}
+
+proc look(face, place) {
+    alloc moved := false
+    for v in place {
+        moved := moved or v != 0
+    }
+    if not moved {
+        return face
+    }
+    count[0] += 1
+    alloc s := slide.read(face.b, face.tables, place)
+    proc line(name) {
+        return has_key(s.lines, name) ? s.lines[name] : 0
+    }
+    return {
+        **face,
+        asc: face.asc + line("hasc"),
+        desc: face.desc + line("hdsc"),
+        gap: face.gap + line("hlgp"),
+        id: count[0],
+        shaper: false,
+        kerner: false,
+        pairs: [],
+        pairx: {},
+        ga: list_repeat(-1, 128),
+        gx: {},
+        sizes: {},
+        usual: face,
+        slide: s,
+        cff: face.cff == false ? false : cff.at_place(face.cff, place),
+        swaps: slide.swaps(face.b, face.tables, place)
+    }
+}
+
+# The font in a file, read once; false when it cannot be used.
+proc load(path) {
+    if has_key(faces, path) {
+        return faces[path]
+    }
+    alloc face := false
+    alloc b := read_bytes(path)
+    if b != false {
+        try {
+            face := parse(b, 0)
+        } except e {
+            face := false
+        }
+    }
+    faces[path] := face
+    return face
+}
+
+proc cmap_lookup(face, cp) {
+    alloc b := face.b
+    alloc sub := face.cmap
+    if face.fmt == 4 {
+        if cp > 0xFFFF {
+            return 0
+        }
+        alloc segx2 := u16(b, sub + 6)
+        alloc ends := sub + 14
+        alloc starts := ends + segx2 + 2
+        alloc deltas := starts + segx2
+        alloc ranges := deltas + segx2
+        alloc lo := 0
+        alloc hi := segx2 // 2 - 1
+        loop lo < hi {
+            alloc mid := (lo + hi) // 2
+            if u16(b, ends + mid * 2) < cp {
+                lo := mid + 1
+            } else {
+                hi := mid
+            }
+        }
+        alloc start := u16(b, starts + lo * 2)
+        if start > cp or u16(b, ends + lo * 2) < cp {
+            return 0
+        }
+        alloc delta := u16(b, deltas + lo * 2)
+        alloc ro := u16(b, ranges + lo * 2)
+        if ro == 0 {
+            return (cp + delta) & 0xFFFF
+        }
+        alloc at := ranges + lo * 2 + ro + (cp - start) * 2
+        if at + 1 >= length(b) {
+            return 0
+        }
+        alloc g := u16(b, at)
+        if g == 0 {
+            return 0
+        }
+        return (g + delta) & 0xFFFF
+    }
+    # format 12: groups of [first character, last character, first glyph]
+    alloc n := u32(b, sub + 12)
+    alloc lo2 := 0
+    alloc hi2 := n - 1
+    loop lo2 < hi2 {
+        alloc mid2 := (lo2 + hi2) // 2
+        if u32(b, sub + 16 + mid2 * 12 + 4) < cp {
+            lo2 := mid2 + 1
+        } else {
+            hi2 := mid2
+        }
+    }
+    if n == 0 {
+        return 0
+    }
+    alloc gp := sub + 16 + lo2 * 12
+    if u32(b, gp) > cp or u32(b, gp + 4) < cp {
+        return 0
+    }
+    return u32(b, gp + 8) + cp - u32(b, gp)
+}
+
+# The outline that this weight takes in place of g.
+proc swapped(face, g) {
+    alloc b := face.b
+    for tables in face.swaps {
+        for p in tables {
+            alloc i := covered(b, p + u16(b, p + 2), g)
+            if i >= 0 {
+                g := u16(b, p) == 1 ? (g + u16(b, p + 4)) & 0xFFFF : u16(b, p + 6 + i * 2)
+                break
+            }
+        }
+    }
+    return g
+}
+
+# Which outline of the font draws character cp; 0 when it has none.
+proc glyph_index(face, cp) {
+    if cp < 128 {
+        alloc g := face.ga[cp]
+        if g < 0 {
+            g := find_glyph(face, cp)
+            face.ga[cp] := g
+        }
+        return g
+    }
+    alloc gx := face.gx
+    if has_key(gx, cp) {
+        return gx[cp]
+    }
+    alloc g2 := find_glyph(face, cp)
+    gx[cp] := g2
+    return g2
+}
+proc find_glyph(face, cp) {
+    alloc g := 0
+    try {
+        g := cmap_lookup(face, cp)
+        if length(face.swaps) > 0 {
+            g := swapped(face, g)
+        }
+    } except e { }                               # a damaged font
+    return g
+}
+
+# How far the pen moves after outline g, in font units.
+proc units_advance(face, g) {
+    alloc glyph := g
+    if g >= face.nhm {
+        g := face.nhm - 1
+    }
+    alloc at := face.hmtx + g * 4
+    alloc width := g < 0 or at + 1 >= length(face.b) ? 0 : u16(face.b, at)
+    if face.slide == false {
+        return width
+    }
+    alloc more := slide.wider(face.slide, glyph)
+    if more == none {
+        # the right edge of the letter moves, and perhaps the left one
+        points.left := MOST_POINTS
+        alloc n := count_points(face, glyph)
+        alloc edges := slide.move(face.slide, glyph, list_repeat(0, n), list_repeat(0, n), none, spend)
+        more := edges[1] - edges[0]
+    }
+    return width + more < 0 ? 0 : width + more
+}
+
+# How many points glyph g has, or of how many parts it is made.
+proc count_points(face, g) {
+    alloc b := face.b
+    alloc p := outline_at(face, g)
+    if p == 0 {
+        return 0
+    }
+    alloc nc := s16(b, p)
+    if nc >= 0 {
+        return nc == 0 ? 0 : u16(b, p + 8 + nc * 2) + 1
+    }
+    p += 10
+    alloc n := 0
+    loop true {
+        alloc fl := u16(b, p)
+        n += 1
+        spend(16)
+        if (fl & 0x20) == 0 {
+            return n
+        }
+        p += part_size(fl)
+    }
+}
+
+# How many bytes a part of a glyph takes that has these flags.
+proc part_size(fl) {
+    return 4 + ((fl & 0x01) != 0 ? 4 : 2) + ((fl & 0x08) != 0 ? 2 : (fl & 0x40) != 0 ? 4 : (fl & 0x80) != 0 ? 8 : 0)
+}
+
+# A font from a web page can ask for more work than there is time for. No
+# outline of a real one is made of so many points, where a part of an outline
+# counts as 16 and each time that a point moves as one, no lines of a real
+# one go through so many rows of pixels, and no letter has so many colours.
+alloc MOST_POINTS := 200000
+alloc MOST_ROWS := 1000000
+alloc MOST_LAYERS := 1000
+alloc MOST_PIXELS := 16000000
+alloc MOST_KERNING := 1000000
+alloc points := {left: 0}
+proc spend(n) {
+    points.left -= n
+    if points.left < 0 { raise("ValueError: a damaged font") }
+}
+
+# What glyph g is painted of when it has colours, as emoji do: outlines
+# one over the other, the lowest first, each with its colour 0xAARRGGBB.
+# Empty when it has none. A font can ask for the colour of the text; that
+# is black here. The gradients of newer fonts (COLR version 1) are not read.
+proc layers(face, g) {
+    alloc out := []
+    if face.colr == 0 {
+        return out
+    }
+    alloc b := face.b
+    alloc p := face.colr
+    alloc first := p + u32(b, p + 4)
+    alloc lo := 0
+    alloc hi := u16(b, p + 2) - 1
+    loop lo < hi {
+        alloc mid := (lo + hi) // 2
+        if u16(b, first + mid * 6) < g {
+            lo := mid + 1
+        } else {
+            hi := mid
+        }
+    }
+    if hi < 0 or u16(b, first + lo * 6) != g {
+        return out
+    }
+    alloc at := p + u32(b, p + 8) + u16(b, first + lo * 6 + 2) * 4
+    alloc c := face.cpal
+    alloc colors := c + u32(b, c + 8) + u16(b, c + 12) * 4
+    alloc many := u16(b, first + lo * 6 + 4)
+    for i in 0..(many < MOST_LAYERS ? many : MOST_LAYERS) {
+        alloc n := u16(b, at + i * 4 + 2)
+        alloc q := colors + n * 4
+        append(out, [u16(b, at + i * 4), n == 0xFFFF ? 0xFF000000 : (b[q + 3] << 24) | (b[q + 2] << 16) | (b[q + 1] << 8) | b[q]])
+    }
+    return out
+}
+
+# Where in the file the outline of glyph g is, 0 when it is empty.
+proc outline_at(face, g) {
+    if g < 0 or g >= face.ng or face.cff != false {
+        return 0
+    }
+    alloc b := face.b
+    alloc o0 := 0
+    alloc o1 := 0
+    if face.long {
+        o0 := u32(b, face.loca + g * 4)
+        o1 := u32(b, face.loca + g * 4 + 4)
+    } else {
+        o0 := u16(b, face.loca + g * 2) * 2
+        o1 := u16(b, face.loca + g * 2 + 2) * 2
+    }
+    if o1 <= o0 {
+        return 0
+    }
+    return face.glyf + o0
+}
+
+# Does the font say that the curves of glyph g lie over one another?
+# Fonts made from ones with a sliding weight often leave them so.
+proc overlaps(face, g, depth) {
+    if length(face.axes) > 0 {                   # those always may
+        return true
+    }
+    if depth == 0 { points.left := MOST_POINTS }
+    spend(1)
+    alloc b := face.b
+    alloc p := outline_at(face, g)
+    if p == 0 or depth > 6 {
+        return false
+    }
+    alloc nc := s16(b, p)
+    if nc >= 0 {
+        p += 10 + nc * 2
+        return nc > 0 and (b[p + 2 + u16(b, p)] & 0x40) != 0
+    }
+    p += 10
+    loop true {
+        alloc fl := u16(b, p)
+        if (fl & 0x400) != 0 or overlaps(face, u16(b, p + 2), depth + 1) {
+            return true
+        }
+        if (fl & 0x20) == 0 {
+            return false
+        }
+        p += part_size(fl)
+    }
+}
+
+# The outline of glyph g: a list of closed curves, each a flat list
+# x, y, on, x, y, on ... in font units. `on` is 1 for a point the
+# curve goes through and 0 for one that only pulls it.
+proc outline(face, g, depth) {
+    if face.cff != false {
+        return g < 0 or g >= face.ng ? [] : cff.outline(face.cff, g)
+    }
+    if depth == 0 { points.left := MOST_POINTS }
+    spend(1)
+    alloc b := face.b
+    alloc out := []
+    alloc p := outline_at(face, g)
+    if p == 0 {
+        return out
+    }
+    alloc nc := s16(b, p)
+    p += 10
+    alloc i := 0
+    if nc >= 0 {
+        alloc ends := []
+        alloc before := -1
+        loop i < nc {
+            alloc end := u16(b, p + i * 2)
+            if end < before { raise("ValueError: a damaged font") }
+            append(ends, end)
+            before := end
+            i += 1
+        }
+        p += nc * 2
+        alloc npts := 0
+        if nc > 0 {
+            npts := ends[nc - 1] + 1
+        }
+        spend(npts + nc)
+        p += 2 + u16(b, p)                       # the hinting program: skipped
+        alloc flags := bytes_repeat(0, npts)
+        i := 0
+        loop i < npts {
+            alloc f := b[p]
+            p += 1
+            flags[i] := f
+            i += 1
+            if (f & 0x08) != 0 {
+                alloc r := b[p]
+                p += 1
+                loop r > 0 and i < npts {
+                    flags[i] := f
+                    i += 1
+                    r -= 1
+                }
+            }
+        }
+        alloc xs := list_repeat(0, npts)
+        alloc ys := list_repeat(0, npts)
+        alloc v := 0
+        i := 0
+        loop i < npts {
+            alloc fx := flags[i]
+            if (fx & 0x02) != 0 {
+                if (fx & 0x10) != 0 {
+                    v += b[p]
+                } else {
+                    v -= b[p]
+                }
+                p += 1
+            } elif (fx & 0x10) == 0 {
+                v += s16(b, p)
+                p += 2
+            }
+            xs[i] := v
+            i += 1
+        }
+        v := 0
+        i := 0
+        loop i < npts {
+            alloc fy := flags[i]
+            if (fy & 0x04) != 0 {
+                if (fy & 0x20) != 0 {
+                    v += b[p]
+                } else {
+                    v -= b[p]
+                }
+                p += 1
+            } elif (fy & 0x20) == 0 {
+                v += s16(b, p)
+                p += 2
+            }
+            ys[i] := v
+            i += 1
+        }
+        if face.slide != false {
+            alloc left := slide.move(face.slide, g, xs, ys, ends, spend)[0]
+            if left != 0 and depth == 0 {
+                for k in 0..npts {
+                    xs[k] := xs[k] - left
+                }
+            }
+        }
+        alloc start := 0
+        alloc c := 0
+        loop c < nc {
+            alloc contour := []
+            alloc j := start
+            loop j <= ends[c] {
+                append(contour, xs[j])
+                append(contour, ys[j])
+                append(contour, flags[j] & 1)
+                j += 1
+            }
+            append(out, contour)
+            start := ends[c] + 1
+            c += 1
+        }
+        return out
+    }
+    # A glyph made of other glyphs, each moved and perhaps scaled.
+    if depth > 6 {
+        return out
+    }
+    alloc more := true
+    alloc mx := []                               # how far each part moves
+    alloc my := []
+    alloc part := 0
+    if face.slide != false {
+        alloc many := count_points(face, g)
+        mx := list_repeat(0, many)
+        my := list_repeat(0, many)
+        alloc left := slide.move(face.slide, g, mx, my, none, spend)[0]
+        if left != 0 and depth == 0 {
+            for k in 0..many {
+                mx[k] := mx[k] - left
+            }
+        }
+    }
+    loop more {
+        spend(16)
+        alloc fl := u16(b, p)
+        alloc gi := u16(b, p + 2)
+        p += 4
+        alloc dx := 0
+        alloc dy := 0
+        if (fl & 0x01) != 0 {
+            dx := s16(b, p)
+            dy := s16(b, p + 2)
+            p += 4
+        } else {
+            dx := b[p]
+            dy := b[p + 1]
+            if dx >= 128 {
+                dx -= 256
+            }
+            if dy >= 128 {
+                dy -= 256
+            }
+            p += 2
+        }
+        if (fl & 0x02) == 0 {
+            # the numbers name points to line up, not a distance: rare, not followed
+            dx := 0
+            dy := 0
+        } elif face.slide != false {
+            dx += mx[part]
+            dy += my[part]
+        }
+        part += 1
+        alloc m00 := 1.0
+        alloc m01 := 0.0
+        alloc m10 := 0.0
+        alloc m11 := 1.0
+        alloc scaled := false
+        if (fl & 0x08) != 0 {
+            m00 := s16(b, p) / 16384
+            m11 := m00
+            p += 2
+            scaled := true
+        } elif (fl & 0x40) != 0 {
+            m00 := s16(b, p) / 16384
+            m11 := s16(b, p + 2) / 16384
+            p += 4
+            scaled := true
+        } elif (fl & 0x80) != 0 {
+            m00 := s16(b, p) / 16384
+            m01 := s16(b, p + 2) / 16384
+            m10 := s16(b, p + 4) / 16384
+            m11 := s16(b, p + 6) / 16384
+            p += 8
+            scaled := true
+        }
+        alloc sub := outline(face, gi, depth + 1)
+        for sc in sub {
+            alloc k := 0
+            alloc n := length(sc)
+            loop k < n {
+                if scaled {
+                    alloc px := sc[k]
+                    alloc py := sc[k + 1]
+                    sc[k] := m00 * px + m10 * py + dx
+                    sc[k + 1] := m01 * px + m11 * py + dy
+                } else {
+                    sc[k] += dx
+                    sc[k + 1] += dy
+                }
+                k += 3
+            }
+            append(out, sc)
+        }
+        more := (fl & 0x20) != 0
+    }
+    return out
+}
+
+# The box around outline g, [left, bottom, right, top] in font units, or
+# none when there is nothing to see.
+proc box(face, g) {
+    if face.cff != false or face.slide != false {
+        # the font does not say it, so look at the points
+        alloc out := none
+        for c in outline(face, g, 0) {
+            for i in 0..length(c) // 3 {
+                alloc x := c[i * 3]
+                alloc y := c[i * 3 + 1]
+                if out == none { out := [x, y, x, y] }
+                out := [x < out[0] ? x : out[0], y < out[1] ? y : out[1], x > out[2] ? x : out[2], y > out[3] ? y : out[3]]
+            }
+        }
+        return out
+    }
+    alloc p := outline_at(face, g)
+    if p == 0 {
+        return none
+    }
+    alloc b := face.b
+    return [s16(b, p + 2), s16(b, p + 4), s16(b, p + 6), s16(b, p + 8)]
+}
+
+# --- kerning ----------------------------------------------------------------------
+#
+# How much closer (or further) two letters stand than their widths say.
+# Newer fonts keep this in the GPOS table: for each script ("latn",
+# "cyrl", ...) a list of lookups, each a list of subtables that name
+# pairs of outlines, one by one or by classes. Older ones have a plain
+# sorted list of pairs in the kern table. Where a font has both, GPOS
+# counts, as in every other program.
+
+proc tag4(b, p) {
+    return bytes_to_string(b[p:p + 4])
+}
+
+# What the font says about kerning, in a form quick to search:
+# {scripts: script -> lookups, lists: [where its pairs start, how many]
+# for each list in the kern table}. A lookup is a list of places of
+# subtables.
+proc read_kerning(face) {
+    alloc b := face.b
+    alloc out := {scripts: {}, lists: []}
+    alloc work := 0
+    if face.gpos != 0 {
+        alloc gp := face.gpos
+        alloc scripts := gp + u16(b, gp + 4)
+        alloc features := gp + u16(b, gp + 6)
+        alloc lookups := gp + u16(b, gp + 8)
+        for i in 0..u16(b, scripts) {
+            alloc sp := scripts + u16(b, scripts + 2 + i * 6 + 4)
+            alloc lang := u16(b, sp)
+            if lang == 0 {
+                continue
+            }
+            alloc found := {}
+            for k in 0..u16(b, sp + lang + 4) {
+                work += 1
+                alloc fr := features + 2 + u16(b, sp + lang + 6 + k * 2) * 6
+                if tag4(b, fr) == "kern" {
+                    alloc fp := features + u16(b, fr + 4)
+                    alloc many := u16(b, fp + 2)
+                    work += many
+                    if work > MOST_KERNING { raise("ValueError: a damaged font") }
+                    for j in 0..many { found[u16(b, fp + 4 + j * 2)] := true }
+                }
+            }
+            alloc subs := []
+            for each in dict_keys(found) {
+                alloc lp := lookups + u16(b, lookups + 2 + int(each) * 2)
+                alloc list := pair_subtables(b, lp)
+                work += u16(b, lp + 4)
+                if work > MOST_KERNING { raise("ValueError: a damaged font") }
+                if length(list) > 0 {
+                    append(subs, list)
+                }
+            }
+            out.scripts[tag4(b, scripts + 2 + i * 6)] := subs
+        }
+    }
+    if face.kern != 0 and u16(b, face.kern) == 0 {
+        alloc p := face.kern + 4
+        for i in 0..u16(b, face.kern + 2) {
+            # only sorted lists of pairs, for text that runs across
+            if (u16(b, p + 4) & 0xFF07) == 1 {
+                append(out.lists, [p + 14, u16(b, p + 6)])
+            }
+            p += u16(b, p + 2)
+        }
+    }
+    return out
+}
+
+# The subtables of a lookup that move pairs, leaving out other kinds.
+proc pair_subtables(b, lp) {
+    alloc out := []
+    for i in 0..u16(b, lp + 4) {
+        alloc kind := u16(b, lp)
+        alloc at := lp + u16(b, lp + 6 + i * 2)
+        if kind == 9 {                           # a longer way to say where it is
+            kind := u16(b, at + 2)
+            at += u32(b, at + 4)
+        }
+        if kind == 2 {
+            append(out, at)
+        }
+    }
+    return out
+}
+
+# The place of outline g in a coverage table, or -1.
+proc covered(b, p, g) {
+    alloc lo := 0
+    alloc hi := u16(b, p + 2) - 1
+    if u16(b, p) == 1 {
+        loop lo <= hi {
+            alloc mid := (lo + hi) // 2
+            alloc v := u16(b, p + 4 + mid * 2)
+            if v == g {
+                return mid
+            }
+            if v < g {
+                lo := mid + 1
+            } else {
+                hi := mid - 1
+            }
+        }
+        return -1
+    }
+    loop lo <= hi {
+        alloc mid2 := (lo + hi) // 2
+        alloc r := p + 4 + mid2 * 6
+        if u16(b, r + 2) < g {
+            lo := mid2 + 1
+        } elif u16(b, r) > g {
+            hi := mid2 - 1
+        } else {
+            return u16(b, r + 4) + g - u16(b, r)
+        }
+    }
+    return -1
+}
+
+# The class of outline g in a class table: 0 for one it does not name.
+proc class_of(b, p, g) {
+    if u16(b, p) == 1 {
+        alloc first := u16(b, p + 2)
+        if g < first or g >= first + u16(b, p + 4) {
+            return 0
+        }
+        return u16(b, p + 6 + (g - first) * 2)
+    }
+    alloc lo := 0
+    alloc hi := u16(b, p + 2) - 1
+    loop lo <= hi {
+        alloc mid := (lo + hi) // 2
+        alloc r := p + 4 + mid * 6
+        if u16(b, r + 2) < g {
+            lo := mid + 1
+        } elif u16(b, r) > g {
+            hi := mid - 1
+        } else {
+            return u16(b, r + 4)
+        }
+    }
+    return 0
+}
+
+# How many bytes a record of changes takes: two for each kind it holds.
+proc value_size(fmt) {
+    alloc n := 0
+    loop fmt != 0 {
+        n += (fmt & 1) * 2
+        fmt >>= 1
+    }
+    return n
+}
+
+# Where one subtable has its record of changes for the pair g1 g2, or 0
+# when it is silent and the next one is asked.
+proc pair_at(b, p, g1, g2) {
+    alloc ci := covered(b, p + u16(b, p + 2), g1)
+    if ci < 0 {
+        return 0
+    }
+    alloc size := value_size(u16(b, p + 4)) + value_size(u16(b, p + 6))
+    if u16(b, p) == 1 {
+        # a sorted list of second letters for each first one
+        alloc set := p + u16(b, p + 10 + ci * 2)
+        alloc lo := 0
+        alloc hi := u16(b, set) - 1
+        loop lo <= hi {
+            alloc mid := (lo + hi) // 2
+            alloc r := set + 2 + mid * (2 + size)
+            alloc v := u16(b, r)
+            if v == g2 {
+                return r + 2
+            }
+            if v < g2 {
+                lo := mid + 1
+            } else {
+                hi := mid - 1
+            }
+        }
+        return 0
+    }
+    # a grid: the class of the first letter by that of the second
+    alloc c1 := class_of(b, p + u16(b, p + 8), g1)
+    alloc c2 := class_of(b, p + u16(b, p + 10), g2)
+    if c2 != 0 and c1 < u16(b, p + 12) and c2 < u16(b, p + 14) {
+        return p + 16 + (c1 * u16(b, p + 14) + c2) * size
+    }
+    return 0
+}
+
+# How much closer it puts them, or none when it is silent.
+proc pair_value(face, p, g1, g2) {
+    alloc b := face.b
+    alloc at := pair_at(b, p, g1, g2)
+    if at == 0 {
+        return none
+    }
+    alloc format := u16(b, p + 4)
+    if (format & 4) == 0 {                       # nothing about the width
+        return 0
+    }
+    alloc v := s16(b, at + value_size(format & 3))
+    if face.slide != false and (format & 0x40) != 0 {
+        v += by_weight(face, pair_base(b, p, g1), at + value_size(format & 0x3F))
+    }
+    return v
+}
+
+# From where a record of pair_at() counts the places of what it points to.
+proc pair_base(b, p, g1) {
+    return u16(b, p) == 1 ? p + u16(b, p + 10 + covered(b, p + u16(b, p + 2), g1) * 2) : p
+}
+
+# How much a number of a record changes at the weight of this face. `at` is
+# where the font says it, as a place counted from `base`.
+proc by_weight(face, base, at) {
+    if face.slide == false {
+        return 0
+    }
+    alloc b := face.b
+    alloc more := u16(b, at)
+    if more == 0 or u16(b, base + more + 4) != 0x8000 {
+        return 0
+    }
+    return slide.change(face.slide.others, u16(b, base + more), u16(b, base + more + 2))
+}
+
+# The script a character belongs to, "" for those that all share.
+proc script_of(cp) {
+    if cp < 0x370 {
+        if (cp >= 65 and cp <= 90) or (cp >= 97 and cp <= 122) or (cp >= 0xC0 and cp != 0xD7 and cp != 0xF7) {
+            return "latn"
+        }
+        return ""
+    }
+    if cp <= 0x3FF or (cp >= 0x1F00 and cp <= 0x1FFF) {
+        return "grek"
+    }
+    if cp <= 0x52F {
+        return "cyrl"
+    }
+    if cp >= 0x1E00 and cp <= 0x1EFF {
+        return "latn"
+    }
+    return ""
+}
+
+proc kern_slow(face, a, b) {
+    alloc g1 := glyph_index(face, a)
+    alloc g2 := glyph_index(face, b)
+    if g1 == 0 or g2 == 0 {
+        return 0
+    }
+    alloc bytes := face.b
+    alloc k := kerner(face)
+    alloc script := script_of(a)
+    if script == "" {
+        script := script_of(b)
+    }
+    alloc lookups := []
+    for tag in [script, "DFLT", "latn"] {
+        if has_key(k.scripts, tag) {
+            lookups := k.scripts[tag]
+            break
+        }
+    }
+    alloc sum := 0
+    if length(lookups) > 0 {
+        for subs in lookups {
+            for p in subs {
+                alloc v := pair_value(face, p, g1, g2)
+                if v != none {
+                    sum += v
+                    break
+                }
+            }
+        }
+        return sum
+    }
+    return old_pair(face, g1, g2)
+}
+
+# The tables of a font for kerning, read once.
+proc kerner(face) {
+    if face.kerner == false {
+        face.kerner := {scripts: {}, lists: []}
+        try {
+            face.kerner := read_kerning(face)
+        } except e { }
+    }
+    return face.kerner
+}
+
+# The same for two outlines, from the lists of pairs that fonts had before
+# GPOS.
+proc old_pair(face, g1, g2) {
+    alloc bytes := face.b
+    alloc sum := 0
+    alloc want := (g1 << 16) | g2
+    for list in kerner(face).lists {
+        alloc lo := 0
+        alloc hi := list[1] - 1
+        loop lo <= hi {
+            alloc mid := (lo + hi) // 2
+            alloc r := list[0] + mid * 6
+            alloc have := u32(bytes, r)
+            if have == want {
+                sum += s16(bytes, r + 4)
+                break
+            }
+            if have < want {
+                lo := mid + 1
+            } else {
+                hi := mid - 1
+            }
+        }
+    }
+    return sum
+}
+
+# How much character b moves when it follows a, in font units.
+proc units_kern(face, a, b) {
+    alloc plain := a < 128 and b < 128
+    if plain {
+        if length(face.pairs) == 0 {
+            face.pairs := list_repeat(none, 128 * 128)
+        }
+        alloc v := face.pairs[a * 128 + b]
+        if v != none {
+            return v
+        }
+    } else {
+        alloc key := (a << 21) | b
+        if has_key(face.pairx, key) {
+            return face.pairx[key]
+        }
+    }
+    alloc got := 0
+    try {
+        got := kern_slow(face, a, b)
+    } except e2 { }                              # a damaged table: no kerning
+    if plain {
+        face.pairs[a * 128 + b] := got
+    } else {
+        face.pairx[(a << 21) | b] := got
+    }
+    return got
+}
+
+# --- from outline to pixels ---------------------------------------------------------
+
+# The picture of glyph g of a font at `scale` pixels a unit:
+# [width, height, left, top, coverage], a coverage map as in shape.omg.
+# The picture's top left pixel belongs `left` pixels right of the pen
+# and `top` pixels below the baseline (so `top` is negative for anything
+# that stands on the line). `shear` leans the letter (0.2 for a made-up
+# italic), `bold` thickens it by a pixel, `shift` moves it to the right
+# by a part of one, and `times` is how closely curves are followed.
+proc raster(face, g, scale, shear, bold, shift, times) {
+    alloc cs := outline(face, g, 0)
+    alloc rows := 0
+    alloc before := 0
+    for c in cs {
+        alloc n := length(c)
+        alloc i := 0
+        loop i < n {
+            alloc up := c[i + 1] - face.down
+            c[i] := (c[i] + up * shear) * scale + shift
+            c[i + 1] := 0.0 - up * scale
+            rows += up > before ? up - before : before - up
+            before := up
+            i += 3
+        }
+    }
+    if rows * scale > MOST_ROWS {
+        raise("ValueError: this glyph is too large")
+    }
+    # only a damaged font has outlines that are more than forty times its size
+    alloc em := 40 * face.units * scale
+    alloc map := times == 2 and overlaps(face, g, 0) ? shape.union(cs) : shape.cover_with(cs, times, em < shape.MOST ? em : shape.MOST)
+    return bold ? shape.thicker(map) : map
+}
+
+# The picture of a glyph with colours, for layers(): [width, height, left,
+# top, coverage, colours]. The colours are 0xRRGGBB, each part of it already
+# multiplied by the coverage.
+proc painted(face, list, scale, shift, times) {
+    alloc maps := []
+    alloc x0 := 0
+    alloc y0 := 0
+    alloc x1 := 0
+    alloc y1 := 0
+    alloc left := MOST_PIXELS
+    for l in list {
+        alloc m := raster(face, l[0], scale, 0.0, false, shift, times)
+        left -= m[0] * m[1]
+        if left < 0 { break }
+        if m[0] == 0 or m[1] == 0 {
+            continue
+        }
+        alloc none_yet := length(maps) == 0
+        if none_yet or m[2] < x0 { x0 := m[2] }
+        if none_yet or m[3] < y0 { y0 := m[3] }
+        if none_yet or m[2] + m[0] > x1 { x1 := m[2] + m[0] }
+        if none_yet or m[3] + m[1] > y1 { y1 := m[3] + m[1] }
+        append(maps, [m, l[1]])
+    }
+    alloc w := x1 - x0
+    if w * (y1 - y0) > MOST_PIXELS { raise("ValueError: a damaged font") }
+    alloc cover := bytes_repeat(0, w * (y1 - y0))
+    alloc colors := list_repeat(0, w * (y1 - y0))
+    for m2 in maps {
+        alloc [mw, mh, left, top, bm] := m2[0]
+        alloc alpha := (m2[1] >> 24) & 0xFF
+        alloc rb := m2[1] & 0xFF00FF
+        alloc green := m2[1] & 0x00FF00
+        alloc si := 0
+        for row in 0..mh {
+            alloc di := (top - y0 + row) * w + left - x0
+            alloc end := si + mw
+            loop si < end {
+                alloc c := bm[si]
+                if c != 0 {
+                    if alpha != 0xFF {
+                        c := (c * alpha + 127) // 255
+                    }
+                    alloc a256 := c + (c >> 7)
+                    alloc ia := 256 - a256
+                    alloc d := colors[di]
+                    colors[di] := (((rb * a256 + (d & 0xFF00FF) * ia) >> 8) & 0xFF00FF) | (((green * a256 + (d & 0x00FF00) * ia) >> 8) & 0x00FF00)
+                    cover[di] := (255 * a256 + cover[di] * ia) >> 8
+                }
+                si += 1
+                di += 1
+            }
+        }
+    }
+    return [w, y1 - y0, x0, y0, cover, colors]
+}

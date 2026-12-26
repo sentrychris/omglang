@@ -15,14 +15,19 @@ tools/
 ├── unix/        the commands of OMG OS: ls, cat, cp, grep, sort, find, sed, awk and many more
 ├── *.omg        json, base64, tmpl, md2html, nano.omg (the terminal editor)
 ├── dev/         tools for working on OMG code: omg-fmt, omg-bundle, omg-deps, http-bench
+├── pkg/         omg-pkg: packages for projects, programs to install, and sources of both
 ├── db/          omgdb, a small SQL database
 ├── site/        a static-site generator, an HTTP server, an example web app and a sample site
 ├── video/       an MP4 reader, an H.264 decoder and a video player
-├── desktop/     the OMG desktop: its window server, and the shell with bar, launcher and messages
+├── desktop/     the OMG desktop: its window server, the shell with bar, launcher and messages, a screen reader
+├── speech/      a voice that reads aloud in eighteen languages, and `omg-say`
+├── braille/     texts in Braille in 19 languages and back, and Braille displays
+├── typing/      input methods: Chinese, Japanese, Korean, Vietnamese, Amharic; emoji by their names
+├── lang/        the desktop in 19 languages: texts, dates, numbers, and how to add one
 ├── browser/     a web browser: HTTP, TLS, HTML, CSS, layout, fonts, pictures
 ├── draw/        the drawing library: fonts, shapes, pictures, and the fonts that come with OMG
 ├── ui/          the toolkit: buttons, text fields, lists, menus, dialogs, and a gallery of them
-├── apps/        desktop applications: a text editor, a terminal, a system monitor, a log viewer, what takes room on a disk, a picture viewer, a calculator
+├── apps/        desktop applications: a text editor, a terminal, a system monitor, a log viewer, what takes room on a disk, a picture viewer, a calculator, installing programs
 ├── backup/      omg-backup: older versions of files on a USB stick
 ├── shell/       a command shell: pipes, jobs, history, completion
 ├── gb/          OMG Boy: Game Boy (DMG), Game Boy Color (GBC), and Game Boy Advance (GBA) emulator
@@ -32,7 +37,7 @@ tools/
 ├── pulse/       Pulse: full-stack web framework (router, Jinja SSR templates, ORM, JWT auth, OpenAPI /docs, TestClient)
 ├── init/        the first program of OMG OS, which starts the others, and the `service` command
 ├── power/       omg-power: battery, cable, lid, power button and sleep on OMG OS
-├── lib/         modules the tools import: lib.omg (helpers), http.omg (the HTTP server library), inflate.omg and deflate.omg (gzip and zlib), big.omg (whole numbers of any size), utf8.omg
+├── lib/         modules the tools import: lib.omg (helpers), http.omg (the HTTP server library), inflate.omg and deflate.omg (gzip and zlib), keep.omg (names and values on disk that several running programs share), big.omg (whole numbers of any size), ed25519.omg (signatures), utf8.omg
 └── test-all.omg runs every tool once and reports pass or fail
 ```
 
@@ -88,7 +93,8 @@ that's a *compile-time* path concern, not a runtime one.)
 |------------------|--------------|
 | `dev/omg-fmt.omg`    | Minimal formatter: re-indents every line using 4-space units sized by accumulated `{ } ( ) [ ]` depth, strips trailing whitespace, preserves blank lines and the contents of strings, `f"..."` interpolated strings, and block comments. Idempotent. |
 | `dev/omg-bundle.omg` | Inlines `import` statements into a single self-contained `.omg` file. Top-level names from each imported module are mangled to `__alias__name` (including inside `f"..."` interpolations) and exposed via a `freeze({ ... })` namespace dict; calls like `math.is_prime(97)` continue to work because the dict holds first-class closures. |
-| `dev/omg-deps.omg`   | Prints the import graph of an OMG program as an indented tree. Detects cycles, marks unreadable files. |
+| `dev/omg-deps.omg`   | Prints the import graph of an OMG program as an indented tree, also into the packages of a project. Detects cycles, marks unreadable files. |
+| `pkg/pkg.omg` | `omg-pkg`: fetches the packages that a project names in `omg.toml`, chooses their versions, keeps them in `omg.lock`, builds and installs programs, and runs the signed directories that packages come from. The guide is [`docs/13-packages.md`](../docs/13-packages.md). |
 | `dev/http-bench.omg` | A load generator for HTTP servers (`-c` connections, `-n` requests or `-t` seconds): requests a second, failures, and how long answers took. A non-blocking client in one loop around `tcp_poll`. |
 
 ### Advanced

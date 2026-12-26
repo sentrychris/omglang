@@ -718,12 +718,14 @@ section "OMG-OS: programs that use USB devices themselves"
     printf 'alloc %s\n' 'XH_RING := 48' 'usb_task_slot := 0' 'usb_wanted := 0'
     grep -h '^alloc \(UD_\|USB_\(FULL\|LOW\|HIGH\|LIMIT_US\|ANSWER\)\|XR_\|TRB_\|CC_\|HC_\|UR_\|CHAN_USB\)' \
         tools/os/kernel/usb.omg tools/os/kernel/xhci.omg
+    grep '^alloc HID_REPORT' tools/os/kernel/usb_hid.omg
     grep -h '^alloc \(E[A-Z]*\|FD_\(FLAGS\|POS\|FILE\)\|O_ACCMODE\|O_RDONLY\|POLL_\(OUT\|ERROR\|HANG_UP\)\) *:=' \
         tools/os/kernel/fs.omg tools/os/kernel/icmp.omg tools/os/kernel/proc.omg tools/os/kernel/syscall.omg
     sed -n '/^proc \(ring_[a-z]*\|trb_put\)(/,/^}/p' tools/os/kernel/xhci.omg
     sed -n '/^proc usb_\(sleep\|endpoint_command\|endpoint_clear\|control\|control_now\|descriptor\|context\|input_[a-z]*\|exponent\|open\|address_again\)(/,/^}/p' \
         tools/os/kernel/usb.omg
     sed -n '/^proc cstr_eq\(_omg\)\?(/,/^}/p' tools/os/kernel/hal.omg
+    sed -n '/^proc hid_is_of(/,/^}/p' tools/os/kernel/usb_hid.omg
     cat tools/os/kernel/usb_files.omg tools/os/kernel/usb_calls.omg tests/os/usb_around.omg tests/os/usb_files.omg
 } > "$OS_W/usb_files.omg"
 uf_out=$("$OMG_NATIVE" --build --raw --target linux-x64 "$OS_W/usb_files.omg" "$OS_W/usb_files" 2>&1)
@@ -1409,10 +1411,10 @@ assert_contains "an update is made from an image" "7 files, " "$("$OS_W/build_up
     --name "The next one" --when 1800000000 "$OS_W/omgos.img" "$OS_UP/next.update" 2>&1)"
 assert_contains "whoever has the key can read it" "The next one, made 2027-01-15, 7 files, " \
     "$("$OS_W/update" --key "$OS_UP/good.pub" --check "$OS_UP/next.update" 2>&1)"
-assert_contains "without it nobody trusts it" "signed with the key 'good', which this system does not know" \
+assert_contains "without it nobody trusts it" "signed with the key “good”, which this system does not know" \
     "$("$OS_W/update" --key "$OS_UP/other.pub" --check "$OS_UP/next.update" 2>&1)"
 sed 's/ other / good /' "$OS_UP/other.pub" > "$OS_UP/false.pub"
-assert_contains "nor with another one of the same name" "is not what was signed with the key 'good'" \
+assert_contains "nor with another one of the same name" "is not what was signed with the key “good”" \
     "$("$OS_W/update" --key "$OS_UP/false.pub" --check "$OS_UP/next.update" 2>&1)"
 for os_do in "$OS_UP/next.update" --back --works --when-up ""; do
     out=$("$OS_W/update" --key "$OS_UP/good.pub" $os_do 2>&1)

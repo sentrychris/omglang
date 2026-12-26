@@ -1,0 +1,286 @@
+;;;omg
+
+# tools/lib/charset_guess.omg
+#
+# Which character set a text is in that does not say so. A file of an older
+# Windows, a mail or an archive is only bytes: 0xE0 is an à in France, an а in
+# Russia and an א in Israel.
+#
+#     guess.marked(bytes)                  # ["UTF-16LE", 2] when it begins with a byte order mark
+#     guess.sets(bytes, "ru", guess.FILE)  # ["WINDOWS-1251", "KOI8-U", ...], the likely ones first
+#
+# How: read the text in each set, and ask how probable what is seen is in each
+# of the languages that the set was made for. charset_letters.omg knows how often
+# they use each letter; a capital in the middle of a word and an accent
+# beside an accent are improbable everywhere. The language of the user, "" if it is
+# not known, counts for as much as one or two letters.
+#
+# All costs are -2 ln(p), so that they are small whole numbers.
+#
+# Names of sets are those of charset.omg. UTF-8 is not among the answers: it is easy
+# to see whether a text is that, and nothing else is so by accident.
+
+import "std/list" as list
+import "std/math" as math
+import "std/str" as str
+import "./charset.omg" as charset
+import "./charset_letters.omg" as letters
+import "./utf8.omg" as utf8
+
+# [name, its languages, the cost of being one that is rare in files, and in names of old archives; -1 for never]
+alloc SETS := [
+    ["WINDOWS-1252", ["en", "fr", "de", "es", "it", "pt", "nl", "sv", "da", "no", "fi", "is", "ca", "sq"], 0, 6],
+    ["WINDOWS-1250", ["pl", "cs", "sk", "hu", "sl", "hr", "ro", "sq", "de"], 0, 6],
+    ["WINDOWS-1251", ["ru", "uk", "be", "bg", "sr", "mk"], 0, 6],
+    ["WINDOWS-1253", ["el"], 0, 6],
+    ["WINDOWS-1254", ["tr"], 0, 6],
+    ["WINDOWS-1255", ["he"], 0, 6],
+    ["WINDOWS-1256", ["ar", "fa", "ur"], 0, 6],
+    ["WINDOWS-1257", ["lt", "lv", "et"], 0, 6],
+    ["WINDOWS-1258", ["vi"], 3, 6],
+    ["WINDOWS-874", ["th"], 0, 0],
+    ["ISO-8859-2", ["pl", "cs", "sk", "hu", "sl", "hr", "ro"], 3, -1],
+    ["ISO-8859-5", ["ru", "uk", "be", "bg", "sr", "mk"], 9, -1],
+    ["ISO-8859-6", ["ar"], 9, -1],
+    ["KOI8-U", ["ru", "uk", "be", "bg"], 3, 9],
+    ["CP437", ["en", "fr", "de", "es", "it", "pt", "nl", "sv", "da", "no", "fi", "is", "ca"], -1, 0],
+    ["CP850", ["fr", "de", "es", "it", "pt", "nl", "sv", "da", "no", "fi", "is", "ca"], 8, 1],
+    ["CP852", ["pl", "cs", "sk", "hu", "sl", "hr", "ro"], 9, 0],
+    ["CP857", ["tr"], 9, 0],
+    ["CP737", ["el"], 9, 0],
+    ["CP775", ["lt", "lv", "et"], 9, 0],
+    ["CP862", ["he"], 9, 0],
+    ["CP866", ["ru", "uk", "be", "bg"], 6, 0],
+    ["SHIFT_JIS", ["ja"], 0, 0],
+    ["EUC-JP", ["ja"], 0, 6],
+    ["GB18030", ["zh"], 0, 0],
+    ["BIG5", ["zh-Hant"], 0, 0],
+    ["EUC-KR", ["ko"], 0, 0]
+]
+# Where a text comes from: the number of the column above.
+alloc FILE := 2
+alloc NAMES := 3
+
+# So much of a text is looked at: the lines that ASCII cannot say, up to this many bytes.
+alloc ENOUGH := 3000
+# What the language of the user is worth, and what a byte costs that means nothing.
+alloc HINT := 8
+alloc BROKEN := 36
+
+# Signs that belong to a text; all others are improbable in one.
+alloc SIGNS := [
+    [0xA0, 13], [0xA1, 14], [0xA7, 14], [0xA9, 16], [0xAA, 17], [0xAB, 12], [0xA3, 15], [0xAE, 17], [0xB0, 14], [0xB2, 15], [0xB3, 16], [0xB7, 17], [0xBA, 16], [0xBB, 12], [0xBD, 16], [0xBF, 14], [0xD7, 16],
+    [0x2013, 12], [0x2014, 12], [0x2018, 14], [0x2019, 11], [0x201A, 14], [0x201C, 12], [0x201D, 12], [0x201E, 13], [0x2022, 14], [0x2026, 13], [0x20AC, 14], [0x2116, 14]
+]
+# a letter or a sign that has no business there, and what is no character
+alloc ODD := 28
+alloc CONTROL := 41
+
+# The language of who reads it, for sets(): "cs" for the locale "cs_CZ.UTF-8", "" for "C".
+proc language_of(locale) {
+    alloc code := ""
+    for c in str.to_lower(locale) {
+        if c < "a" or c > "z" { break }
+        code += c
+    }
+    if code == "zh" { for place in ["TW", "HK", "MO", "Hant"] { if str_find(locale, place) > 0 { return "zh-Hant" } } }
+    if code in ["nb", "nn"] { return "no" }
+    return code == "iw" ? "he" : (length(code) == 2 ? code : "")
+}
+
+# --- letters --------------------------------------------------------------------
+
+proc is_letter(c) { return c >= 0xC0 and c < 0x2000 and c != 0xD7 and c != 0xF7 or c >= 0x3041 and c < 0xFFE0 and c not in [0x3099, 0x309A, 0x309B, 0x309C, 0x30FB] and (c < 0xE000 or c >= 0xF900) and (c < 0xFF00 or c >= 0xFF21) }
+proc is_ascii_letter(c) { return c >= 65 and c <= 90 or c >= 97 and c <= 122 }
+
+# The small letter of a capital, of the alphabets that old sets have.
+proc small(c) {
+    if c >= 65 and c <= 90 { return c + 32 }
+    if c < 0xC0 or c >= 0x500 { return c }
+    if c < 0x100 { return c <= 0xDE and c != 0xD7 ? c + 32 : c }
+    if c < 0x180 {
+        if c == 0x178 { return 0xFF }
+        if c >= 0x139 and c <= 0x148 or c >= 0x179 { return c % 2 == 1 and c != 0x17F ? c + 1 : c }
+        return c % 2 == 0 and c != 0x138 ? c + 1 : c
+    }
+    if c >= 0x386 and c <= 0x3AB {
+        if c == 0x386 { return 0x3AC }
+        if c <= 0x38A { return c + 37 }
+        if c == 0x38C { return 0x3CC }
+        return c <= 0x38F ? c + 63 : (c == 0x390 ? c : c + 32)
+    }
+    if c >= 0x400 and c < 0x410 { return c + 80 }
+    if c >= 0x410 and c < 0x430 { return c + 32 }
+    return c == 0x490 ? 0x491 : c
+}
+
+# --- languages --------------------------------------------------------------------
+
+# {cost, latin, wide, tones, block}: what each letter costs by its number, 0 for
+# one that the language does not have; whether it has the letters of ASCII, or
+# thousands of signs, or writes the tone behind a letter; and the 256
+# characters that its first letter is among.
+alloc known := {}
+proc language(code) {
+    if has_key(known, code) { return known[code] }
+    alloc wide := code in ["ja", "zh", "zh-Hant", "ko"]
+    alloc cost := list_repeat(0, wide ? 0x10000 : 0x2000)
+    alloc first := 0
+    alloc now := 0
+    for c in utf8.cps(code == "en" ? "1é 5èçñöüï" : letters.OFTEN[code]) {
+        if c == 32 { now := 0 } elif c < 128 { now := now * 10 + c - 48 } else {
+            # a letter that is nearly the only one has a cost too
+            cost[c] := now == 0 ? 1 : now
+            if first == 0 { first := c }
+        }
+    }
+    # what each letter costs because it is one of ASCII, or none
+    alloc share := (code == "en" ? 1 : (has_key(letters.SHARE, code) ? letters.SHARE[code] : 500)) / 1000
+    known[code] := {ascii: share > 0.2 ? -2 * math.LN2 * math.log2(1 - share) : 0, other: share > 0.2 ? 0 - 2 * math.LN2 * math.log2(share) - 6.4 : 0, cost: cost, latin: first < 0x180 and not wide or code == "vi", wide: wide, tones: code == "vi", block: first >> 8}
+    return known[code]
+}
+
+# How improbable these characters are in a language: only those that ASCII
+# lacks count, and those beside them.
+proc cost_of(cps, l) {
+    alloc out := 0
+    alloc before := 32
+    alloc cost := l.cost
+    alloc many := length(cost)
+    alloc plain := 0
+    alloc others := 0
+    for c in cps {
+        if c < 128 {
+            if is_ascii_letter(c) { plain += 1 }
+            if before >= 128 and is_ascii_letter(c) and is_letter(before) and not l.wide {
+                if not l.latin { out += 8 }
+                if c <= 90 and small(before) == before { out += 9 }
+            }
+            before := c
+            continue
+        }
+        if is_letter(c) {
+            others += 1
+            alloc low := small(c)
+            alloc one := low < many ? cost[low] : 0
+            if one == 0 { one := other_letter(low, l) }
+            out += one
+            alloc word := is_letter(before) or is_ascii_letter(before)
+            if l.wide {
+                # half of a katakana: a text that is none looks like a row of them
+                if c >= 0xFF61 and c < 0xFFA0 { out += 9 }
+            } else {
+                if l.latin { if before >= 128 and word and not l.tones { out += 5 } } elif before < 128 and word { out += 8 }
+                # a capital: seldom, and hardly ever behind a small letter
+                if low != c { out += not word ? 5 : (small(before) == before ? 12 : 1) }
+            }
+        } else { out += sign_cost(c) + (l.wide ? 6 : 0) }
+        before := c
+    }
+    if l.latin { return round(out + plain * l.ascii + others * l.other) }
+    # words in ASCII between those of another alphabet: seldom, but in a program there are many
+    return out + (plain > 24 ? 12 : plain // 2)
+}
+proc other_letter(c, l) {
+    if l.latin { return c < 0x180 ? 17 : ODD }
+    if l.wide { return c >= 0x4E00 and c < 0xD7A4 ? 22 : ODD }
+    return c >> 8 == l.block ? 18 : ODD
+}
+
+proc sign_cost(c) {
+    if c < 0xA0 { return CONTROL }
+    for s in SIGNS { if s[0] == c { return s[1] } }
+    return ODD
+}
+
+# --- bytes ------------------------------------------------------------------------
+
+# The byte order mark at the start: [the set, its length], or ["", 0].
+proc marked(b) {
+    alloc n := length(b)
+    if n >= 3 and b[0] == 0xEF and b[1] == 0xBB and b[2] == 0xBF { return ["UTF-8", 3] }
+    if n >= 4 and b[0] == 0xFF and b[1] == 0xFE and b[2] == 0 and b[3] == 0 { return ["UTF-32LE", 4] }
+    if n >= 4 and b[0] == 0 and b[1] == 0 and b[2] == 0xFE and b[3] == 0xFF { return ["UTF-32BE", 4] }
+    if n >= 2 and b[0] == 0xFF and b[1] == 0xFE { return ["UTF-16LE", 2] }
+    if n >= 2 and b[0] == 0xFE and b[1] == 0xFF { return ["UTF-16BE", 2] }
+    return ["", 0]
+}
+
+# "UTF-16LE" or "UTF-16BE" for a text of two bytes for each character that has
+# no mark, "" for anything else. There is an ASCII character now and
+# then in every text, at least at the end of a line: one of its bytes is 0, and
+# always the same one.
+proc in_twos(b) {
+    alloc n := length(b) < 8000 ? length(b) : 8000
+    if length(b) % 2 == 1 or n < 4 { return "" }
+    alloc zeros := [0, 0]
+    alloc i := 0
+    loop i + 1 < n {
+        if b[i] == 0 and b[i + 1] == 0 { return "" }
+        if b[i] == 0 { zeros[0] += 1 }
+        if b[i + 1] == 0 { zeros[1] += 1 }
+        i += 2
+    }
+    if zeros[0] == 0 and zeros[1] > 0 { return "UTF-16LE" }
+    return zeros[1] == 0 and zeros[0] > 0 ? "UTF-16BE" : ""
+}
+
+# Mail from Japan: only ASCII, with an ESC before and behind the Japanese.
+proc in_escapes(b) {
+    alloc i := 0
+    alloc some := false
+    loop i + 2 < length(b) {
+        if b[i] > 127 { return false }
+        if b[i] == 27 and b[i + 1] == 36 and (b[i + 2] == 64 or b[i + 2] == 66) { some := true }
+        i += 1
+    }
+    return some
+}
+
+# The lines of a text that have more than ASCII in them, up to ENOUGH bytes.
+proc telling(b) {
+    alloc out := []
+    alloc from := 0
+    alloc some := false
+    for i, c in b {
+        if c > 127 { some := true }
+        if c == 10 or i == length(b) - 1 {
+            if some { out := [*out, *b[from:(i + 1 - from > ENOUGH ? from + ENOUGH : i + 1)]] }
+            from := i + 1
+            some := false
+            if length(out) >= ENOUGH { break }
+        }
+    }
+    return to_bytes(out)
+}
+
+# The sets that a text can be in, the likely ones first. `for_what` is FILE or
+# NAMES, `hint` the language of who reads it. None for a text in ASCII.
+proc sets(b, hint, for_what) {
+    b := telling(b)
+    if length(b) == 0 { return [] }
+    alloc found := []
+    for s in SETS {
+        if s[for_what] < 0 { continue }
+        alloc set := charset.open(s[0])
+        alloc cps := []
+        alloc cost := s[for_what]
+        alloc at := 0
+        loop at < length(b) {
+            at := charset.decode(set, b, at, length(b), cps)
+            if at < length(b) {
+                # cut off at the end, or wrong
+                if set.bad == 0 { break }
+                cost += BROKEN
+                at += set.bad
+            }
+        }
+        alloc best := none
+        for code in s[1] {
+            alloc c := cost_of(cps, language(code)) - (code == hint ? HINT : 0)
+            if best == none or c < best { best := c }
+        }
+        append(found, [cost + best, s[0]])
+    }
+    return [f[1] for f in list.sort_by(found, proc(a, c) { return a[0] - c[0] })]
+}

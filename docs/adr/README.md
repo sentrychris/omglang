@@ -17,6 +17,7 @@ replaced it.
 | [8](0008-layouts-in-raw-mode.md) | Raw mode names what is where in memory | accepted |
 | [9](0009-an-installed-disk.md) | An installed disk has a GPT, two ways to start, and one OMGFS | accepted; built |
 | [10](0010-users-and-logging-in.md) | Users, passwords and logging in | accepted; built |
+| [11](0011-packages.md) | Packages: source from places that anyone can run, signed | accepted; built |
 | [12](0012-updates-that-can-be-undone.md) | Two systems on a disk; an update is tried once and has to prove itself | accepted; built |
 | [13](0013-optional-types.md) | Types may be written, and what is written holds | accepted; built |
 | [14](0014-revoked-certificates.md) | The browser looks for revoked certificates on the authorities' lists | accepted; built |
@@ -24,10 +25,15 @@ replaced it.
 | [16](0016-workers-are-copies.md) | Work on several processors is done by copies of the program | accepted; built |
 | [17](0017-pages-kept-apart.md) | The browser keeps pages apart as the standards say, with Chromium as the judge | accepted; built |
 | [18](0018-values-that-hold-each-other.md) | Values that hold each other are looked for now and then | accepted; built |
+| [19](0019-reading-the-screen-aloud.md) | Programs tell a screen reader what the user is at, and the voice is our own | accepted; built |
+| [20](0020-what-the-browser-remembers.md) | What the browser remembers stands in files that running browsers share without a lock | accepted; built |
+| [21](0021-input-methods-in-the-program.md) | Input methods run in the program that is typed into | accepted; built |
 | [22](0022-names-in-an-open-folder.md) | A path can be a name in a folder that is open | accepted; built |
 | [23](0023-usb-sticks.md) | Whoever is logged in may open, eject and erase USB sticks | accepted; built |
+| [23](0023-a-window-is-a-program.md) | Each window of the browser is a program, and saves its own files | accepted; built |
 | [24](0024-filesystem.md) | OMGFS 3: nothing is written over, everything has a checksum | accepted; built |
 | [25](0025-who-runs-next.md) | Whoever has had least of the processor runs next, and the kernel's memory grows | accepted; built |
+| [26](0026-the-desktop-in-other-languages.md) | Texts stand in the programs in English and are looked up when they are shown | accepted; built |
 | [27](0027-default-values-of-parameters.md) | A parameter can have a default value | accepted; built |
 | [28](0028-backups.md) | A backup is a directory of ZIP files that any computer can read | accepted; built |
 | [29](0029-beside-another-system.md) | OMG OS beside another system: three partitions of its own, and nothing else written | accepted; built |
@@ -35,6 +41,7 @@ replaced it.
 | [32](0032-machine-code-for-arm.md) | Machine code for ARM comes from the same back end, with its instructions apart | accepted; built |
 | [33](0033-machine-code-for-macos.md) | Programs for macOS call its C library, and `omg` writes and signs the file | accepted; built |
 | [34](0034-sleep.md) | Sleep is standing still, and a program decides when | accepted; built, on no real notebook yet |
+| [35](0035-braille-displays.md) | The screen reader writes Braille itself | accepted; built |
 
 To add one, copy the headings of a page here: *Context*, *Decision*,
 *Why not something else*, *Consequences*. Keep it to a page.

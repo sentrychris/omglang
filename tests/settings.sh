@@ -24,7 +24,7 @@ else
     fail "the tests build"
 fi
 # Only the fonts that come with OMG, and nobody's own scale or theme.
-st_out=$(env -u OMG_SCALE -u OMG_THEME -u TZ OMG_FONTS=tools/draw/fonts "$ST_W/settings_test" "$ST_W/files" 2>&1 | tr -d '\r')
+st_out=$(env -u OMG_SCALE -u OMG_THEME -u TZ XDG_DATA_HOME="$ST_W/files/data" OMG_FONTS=tools/draw/fonts "$ST_W/settings_test" "$ST_W/files" 2>&1 | tr -d '\r')
 st_summary=$(printf '%s\n' "$st_out" | sed -n 's/^PASS \[settings\]: \([0-9]*\/[0-9]*\) checks passed$/\1/p')
 if [ -n "$st_summary" ]; then
     pass "every page, the file, time zones, facts about the computer: $st_summary checks"

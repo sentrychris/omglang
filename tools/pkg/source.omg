@@ -1,0 +1,253 @@
+;;;omg
+
+# tools/pkg/source.omg
+#
+# Where packages come from. A source is a directory of plain files, on a
+# disk or behind a web server:
+#
+#   packages.signed               the list of everything in it, signed
+#   key.pub                       the key that it is signed with
+#   packages/shapes-1.2.0.tar.gz  the packages
+#
+# The list is TOML after the two lines of the signature:
+#
+#   format = 1
+#   name = "home"
+#   serial = 12                   # one more with every change
+#   made = "2026-12-25T06:00:00Z"
+#
+#   [[package]]
+#   name = "shapes"
+#   version = "1.2.0"
+#   sha256 = "9f86d0..."
+#   size = 6867
+#   title = "Shapes"
+#   description = "Areas and outlines of plane figures"
+#   license = "MIT"
+#   omg = "0.2"
+#   programs = ["draw"]
+#   needs = { colors = "1.0" }
+#   withdrawn = "loses files"     # why nobody should choose it any more
+#
+# The list that was read last is kept, and one with a lower serial is not
+# taken for it: somebody on the way could hand out an old one, in which
+# something is missing that was repaired since.
+
+import "std/toml" as toml
+import "std/str" as str
+import "std/crypto" as crypto
+import "../browser/net.omg" as net
+import "../browser/url.omg" as urls
+import "../lang/say.omg" as say
+import "../lib/http.omg" as http
+import "disk.omg" as disk
+import "names.omg" as names
+import "version.omg" as version
+import "manifest.omg" as manifest
+import "signify.omg" as signify
+import "archive.omg" as archive
+
+alloc LIST := "packages.signed"
+alloc KEY := "key.pub"
+alloc DIR := "packages"
+alloc FORMAT := 1
+alloc MOST_LIST := 33_554_432                # 32 MB
+
+proc is_web(url) { return str.starts_with(url, "https://") or str.starts_with(url, "http://") }
+
+# The proxy for an address, [host, port], or none. `through` and `without` are
+# what the variables http_proxy and no_proxy say.
+proc proxy_for(address, through, without) {
+    alloc to := urls.parse(address)
+    alloc host := to == false ? "" : to.host
+    for x in str.split(without + ",localhost,127.0.0.1,[::1]", ",") {
+        x := str.to_lower(str.trim(x))
+        if x != "" and (x == "*" or host == x or str.ends_with(host, x[0] == "." ? x : "." + x)) { return none }
+    }
+    if through == "" { return none }
+    alloc p := urls.parse(str.contains(through, "://") ? through : "http://" + through)
+    if p == false or p.host == "" { panic(say.about(through, say.of("could not reach the proxy"))) }
+    return [str.starts_with(p.host, "[") ? p.host[1:length(p.host) - 1] : p.host, p.port == 0 ? (p.scheme == "https" ? 443 : 80) : p.port]
+}
+
+# Go through the proxy that the environment names, or through none: the last
+# source may have had one.
+proc _through(address) {
+    alloc small := str.starts_with(address, "https://") ? "https_proxy" : "http_proxy"
+    alloc p := proxy_for(address, env_get(small) ?? env_get(str.to_upper(small)) ?? "", env_get("no_proxy") ?? env_get("NO_PROXY") ?? "")
+    return p == none ? net.no_proxy() : net.set_proxy(p[0], p[1])
+}
+
+# The bytes of a file of the source at `url`, of `most` bytes at the most.
+# Panics when there is none.
+proc _get(url, file, most) {
+    alloc full := f"{url}/{file}"
+    if not is_web(url) {
+        if not disk.is_file(full) { panic(say.fill("there is no {1}", [full])) }
+        if file_size(full) > most { panic(say.fill("{1} is too large", [full])) }
+        alloc b := disk.bytes(full)
+        if b == none { panic(say.fill("{1} cannot be read", [full])) }
+        return b
+    }
+    _through(url)
+    net.fetch_files("omg-pkg", most)
+    alloc r := net.fetch(full, net.ask("page", ""))
+    if r.status == 0 { panic(say.fill("{1} cannot be fetched: {2}", [full, r.error])) }
+    if r.status != 200 { panic(say.fill("{1} cannot be fetched: the server answers {2}", [full, f"{r.status} {http.reason(r.status)}"])) }
+    return r.body
+}
+
+# --- the list ---------------------------------------------------------------------------------
+
+proc _is_hash(s) {
+    if type_of(s) != 4 or length(s) != 64 { return false }
+    for c in string_bytes(s) {
+        if not (c >= 48 and c <= 57 or c >= 97 and c <= 102) { return false }
+    }
+    return true
+}
+
+# One package of a list, checked. `where` is what holds it.
+proc entry(p, where) {
+    alloc name := has_key(p, "name") ? p.name : ""
+    alloc bad := f"{where}: the package {name}"
+    if type_of(name) != 4 or not names.is_package(name) { panic(f"{where} has a package without a proper name") }
+    alloc v := has_key(p, "version") and type_of(p.version) == 4 ? version.parse(p.version) : none
+    if v == none { panic(f"{bad} has no proper version") }
+    if not has_key(p, "sha256") or not _is_hash(p.sha256) { panic(f"{bad} has no proper SHA-256") }
+    if not has_key(p, "size") or type_of(p.size) != 2 or p.size < 0 { panic(f"{bad} has no proper size") }
+    alloc needs := {}
+    alloc wanted := has_key(p, "needs") and type_of(p.needs) == 6 ? p.needs : {}
+    for n in dict_keys(wanted) {
+        alloc w := type_of(wanted[n]) == 4 ? version.parse_need(wanted[n]) : none
+        if not names.is_package(n) or w == none { panic(f"{bad} has a need that makes no sense: {n}") }
+        needs[n] := w
+    }
+    alloc out := {name: name, version: v, sha256: p.sha256, size: p.size, needs: needs}
+    for k in ["title", "description", "license", "website", "withdrawn"] {
+        # printed on somebody's terminal, so on one line and without tricks
+        out[k] := has_key(p, k) and type_of(p[k]) == 4 ? printable(p[k]) : ""
+    }
+    out.omg := has_key(p, "omg") and type_of(p.omg) == 4 ? version.parse_need(p.omg) : none
+    out.programs := has_key(p, "programs") and type_of(p.programs) == 5 ? [x for x in p.programs if type_of(x) == 4 and names.is_program(x)] : []
+    return out
+}
+
+proc printable(s) { return str.replace_all(names.printable(s), "\n", " ") }
+
+# A list from its text: {name, serial, made, packages: {name: [oldest, ..., newest]}}.
+proc read_list(text, where) {
+    alloc all := {}
+    try { all := toml.parse(text) } except e { panic(f"{where} cannot be read: {disk.why(e)}") }
+    alloc format := has_key(all, "format") ? all.format : 0
+    if format != FORMAT { panic(f"{where} is written in the format {format}; this omg-pkg knows only {FORMAT}") }
+    if not has_key(all, "serial") or type_of(all.serial) != 2 { panic(f"{where} has no serial number") }
+    alloc packages := {}
+    alloc seen := {}
+    for p in has_key(all, "package") ? all.package : [] {
+        alloc x := entry(p, where)
+        alloc full := f"{x.name} {version.text(x.version)}"
+        if has_key(seen, full) { panic(f"{where} has {full} twice") }
+        seen[full] := true
+        if not has_key(packages, x.name) { packages[x.name] := [] }
+        append(packages[x.name], x)
+    }
+    for n in dict_keys(packages) { packages[n] := version.sorted(packages[n], proc(x) { return x.version }) }
+    return {
+        name: has_key(all, "name") and type_of(all.name) == 4 ? printable(all.name) : "",
+        made: has_key(all, "made") and type_of(all.made) == 4 ? printable(all.made) : "",
+        serial: all.serial,
+        packages: packages
+    }
+}
+
+proc needs_text(needs) {
+    alloc parts := [f"{n} = \"{version.text(needs[n])}\"" for n in dict_keys(needs)]
+    return length(parts) == 0 ? "" : "{ " + str.join(parts, ", ") + " }"
+}
+
+proc write_list(list) {
+    alloc out := [f"format = {FORMAT}", f"name = {manifest.quoted(list.name)}", f"serial = {list.serial}", f"made = {manifest.quoted(list.made)}", ""]
+    for n in archive.by_name(dict_keys(list.packages)) {
+        for x in list.packages[n] {
+            append(out, "[[package]]")
+            append(out, f"name = \"{x.name}\"")
+            append(out, f"version = \"{version.text(x.version)}\"")
+            append(out, f"sha256 = \"{x.sha256}\"")
+            append(out, f"size = {x.size}")
+            for k in ["title", "description", "license", "website", "withdrawn"] {
+                if x[k] != "" { append(out, f"{k} = {manifest.quoted(x[k])}") }
+            }
+            if x.omg != none { append(out, f"omg = \"{version.text(x.omg)}\"") }
+            if length(x.programs) > 0 { append(out, f"programs = [{str.join([f"\"{p}\"" for p in x.programs], ", ")}]") }
+            if length(dict_keys(x.needs)) > 0 { append(out, f"needs = {needs_text(x.needs)}") }
+            append(out, "")
+        }
+    }
+    return list_join(out, "\n")
+}
+
+# --- using a source ---------------------------------------------------------------------------
+
+# Two sources with the same key are the same one, whatever they are called
+# and wherever they are.
+proc _kept(source) { return f"{disk.cache()}/lists/{crypto.sha256_hex(source.key)[:32]}" }
+
+proc _checked(source, b, where) {
+    alloc public := signify.read_public(source.key)
+    if public == none { panic(say.fill("the key of the source {1} is none", [source.name])) }
+    return read_list(signify.text_of(public, b, where), where)
+}
+
+# The list that was read last, or none.
+proc known_list(source) {
+    alloc b := disk.bytes(_kept(source))
+    if b == none { return none }
+    try { return _checked(source, b, "the list that was kept") } except { return none }
+}
+
+# The list of a source {name, url, key}. `offline`: what was read last.
+proc list_of(source, offline) {
+    alloc before := known_list(source)
+    if offline {
+        if before == none { panic(f"the list of the source {source.name} was never fetched, so nothing is known about it offline") }
+        return before
+    }
+    alloc where := f"{source.url}/{LIST}"
+    alloc b := _get(source.url, LIST, MOST_LIST)
+    alloc list := _checked(source, b, where)
+    if before != none and list.serial < before.serial {
+        panic(say.fill("{1} is older than one that was here before: number {2} of {3}, and there was number {4} of {5}. Somebody may be holding back what was changed since", [where, list.serial, list.made, before.serial, before.made]))
+    }
+    disk.directory(f"{disk.cache()}/lists")
+    if before == none or list.serial != before.serial { disk.write(_kept(source), b, none) }
+    return list
+}
+
+# The public key that lies in a source, for somebody who adds it.
+proc key_of(url) {
+    alloc b := _get(url, KEY, 4096)
+    alloc public := signify.read_public(bytes_to_string(b))
+    if public == none { panic(say.fill("{1} is not a public key", [f"{url}/{KEY}"])) }
+    return signify.line(public)
+}
+
+proc cached(sha256) { return f"{disk.cache()}/files/{sha256[:32]}.tar.gz" }
+
+# The bytes of an archive: {name, version, sha256, size}. Kept once
+# fetched, and checked every time.
+proc archive_of(source, x, offline) {
+    alloc full := f"{x.name} {version.text(x.version)}"
+    alloc b := disk.bytes(cached(x.sha256))
+    if b != none and crypto.sha256_hex(b) == x.sha256 { return b }
+    if offline { panic(f"{full} was never fetched, so it is not there offline") }
+    if source == none { panic(f"no source is known that has {full}") }
+    if x.size > archive.MOST_PACKED { panic(say.fill("{1} is too large", [full])) }
+    alloc file := f"{DIR}/{archive.file_name(x.name, x.version)}"
+    b := _get(source.url, file, archive.MOST_PACKED)
+    alloc found := crypto.sha256_hex(b)
+    if found != x.sha256 { panic(say.fill("{1} is not what was signed: its SHA-256 is {2} and not {3}", [f"{source.url}/{file}", found, x.sha256])) }
+    disk.directory(f"{disk.cache()}/files")
+    disk.write(cached(x.sha256), b, none)
+    return b
+}

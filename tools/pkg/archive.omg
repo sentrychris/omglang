@@ -1,0 +1,274 @@
+;;;omg
+
+# tools/pkg/archive.omg
+#
+# The file that a package travels in, NAME-VERSION.tar.gz: an ordinary
+# tar file, made smaller with gzip, with everything in a directory
+# NAME-VERSION. `tar xzf` unpacks it too.
+#
+# The same files always make the same bytes: they are in the order of
+# their names, and there are no times, owners or permissions.
+#
+# Reading believes nothing. Only plain files with names that are good on
+# every system are taken, no two of which differ only in capital letters,
+# and there are limits for how much it can be.
+
+import "std/str" as str
+import "std/bytes" as raw
+import "../lib/deflate.omg" as deflate
+import "../lib/inflate.omg" as inflate
+import "disk.omg" as disk
+import "names.omg" as names
+import "manifest.omg" as manifest
+import "signify.omg" as signify
+import "version.omg" as version
+
+alloc MOST_PACKED := 67_108_864              # 64 MB
+alloc MOST := 268_435_456                    # 256 MB
+alloc MOST_FILES := 20_000
+
+alloc BLOCK := 512
+
+proc file_name(name, v) { return f"{name}-{version.text(v)}.tar.gz" }
+
+# --- which files ------------------------------------------------------------------------------
+
+proc _left_out(p, list) {
+    for x in list {
+        if p == x or str.starts_with(p, x + "/") { return true }
+    }
+    return false
+}
+
+# The files that belong to the package in `dir`, by name. Hidden ones, the
+# packages it uses and its lock file do not.
+proc members(dir, m) {
+    alloc out := []
+    alloc todo := [""]
+    loop length(todo) > 0 {
+        alloc here := list_pop(todo)
+        for name in read_dir(here == "" ? dir : f"{dir}/{here}") {
+            alloc p := here == "" ? name : f"{here}/{name}"
+            if name[0] == "." or p in ["packages", "omg.lock"] or _left_out(p, m.leave_out) { continue }
+            alloc at := file_info(f"{dir}/{p}")
+            if at == none { continue }
+            if at.kind == "dir" {
+                append(todo, p)
+                continue
+            }
+            if at.kind != "file" { panic(f"{p} is not a plain file, and only those can be in a package; leave_out in {manifest.FILE} can name it") }
+            alloc fault := names.path_fault(p)
+            if fault != "" { panic(f"{p} cannot be in a package: {fault}") }
+            append(out, p)
+            if length(out) > MOST_FILES { panic(f"these are more than {MOST_FILES} files, which is too many for a package") }
+        }
+    }
+    return by_name(out)
+}
+
+# A list of names in the order of their characters.
+proc by_name(list) {
+    if length(list) < 2 { return list }
+    alloc half := length(list) // 2
+    alloc a := by_name(list[:half])
+    alloc b := by_name(list[half:])
+    alloc out := []
+    alloc i := 0
+    alloc j := 0
+    loop i < length(a) and j < length(b) {
+        if a[i] <= b[j] {
+            append(out, a[i])
+            i += 1
+        } else {
+            append(out, b[j])
+            j += 1
+        }
+    }
+    return [*out, *a[i:], *b[j:]]
+}
+
+# --- writing ----------------------------------------------------------------------------------
+
+proc _put(head, at, text) {
+    alloc b := string_bytes(text)
+    bytes_copy(b, 0, head, at, length(b))
+    return true
+}
+
+proc _octal(n, digits) {
+    alloc out := ""
+    for i in 0..digits { out := chr(48 + ((n >> (3 * i)) & 7)) + out }
+    return out
+}
+
+proc _sum(head) {
+    alloc n := 0
+    for i, b in head { n += i >= 148 and i < 156 ? 32 : b }
+    return n
+}
+
+proc _head(p, size) {
+    alloc head := bytes_repeat(0, BLOCK)
+    # A long name is cut at a / into two fields, of 155 and 100 bytes.
+    alloc cut := 0
+    if length(p) > 100 {
+        alloc at := str_find(p, "/", length(p) - 101)
+        if at < 0 or at > 155 or at == length(p) - 1 { panic(f"{p} is too long a name for a file in a package") }
+        _put(head, 345, p[:at])
+        cut := at + 1
+    }
+    _put(head, 0, p[cut:])
+    _put(head, 100, "0000644")
+    _put(head, 108, "0000000")
+    _put(head, 116, "0000000")
+    _put(head, 124, _octal(size, 11))
+    _put(head, 136, "00000000000")
+    _put(head, 156, "0")
+    _put(head, 257, "ustar")
+    _put(head, 263, "00")
+    _put(head, 148, _octal(_sum(head), 6) + "\0 ")
+    return head
+}
+
+# The bytes of the archive of the package in `dir`, whose manifest is `m`.
+proc pack(dir, m) {
+    manifest.check_package(m)
+    alloc list := members(dir, m)
+    _check_names(list)
+    for name in dict_keys(m.programs) {
+        if not m.programs[name].file in list { panic(f"{m.where}: the program {name} is made from {m.programs[name].file}, which is not in the package") }
+    }
+    alloc parts := []
+    alloc total := 0
+    for p in list {
+        alloc b := disk.bytes(f"{dir}/{p}")
+        if b == none { panic(f"{dir}/{p} cannot be read") }
+        if signify.is_secret(b) { panic(f"{p} holds a secret key, which must not get into a package") }
+        total += length(b)
+        if total > MOST { panic("the package is larger than 256 MB") }
+        append(parts, _head(f"{m.name}-{version.text(m.version)}/{p}", length(b)))
+        append(parts, b)
+        append(parts, bytes_repeat(0, (BLOCK - length(b) % BLOCK) % BLOCK))
+    }
+    append(parts, bytes_repeat(0, 2 * BLOCK))
+    alloc out := deflate.gzip(raw.concat(parts))
+    if length(out) > MOST_PACKED { panic("the archive is larger than 64 MB") }
+    return out
+}
+
+# --- reading ----------------------------------------------------------------------------------
+
+proc _is_zero(b) {
+    for x in b {
+        if x != 0 { return false }
+    }
+    return true
+}
+
+# A number of a head, in octal digits up to a blank or a 0, or -1.
+proc _number(b) {
+    alloc n := 0
+    alloc any := false
+    for x in b {
+        if x == 0 or x == 32 { break }
+        if x < 48 or x > 55 { return -1 }
+        n := n * 8 + x - 48
+        any := true
+    }
+    return any ? n : -1
+}
+
+proc _text(b) {
+    alloc end := raw.find(b, to_bytes([0]), 0)
+    return bytes_to_string(end >= 0 ? b[:end] : b)
+}
+
+# No name twice, also not with other capital letters, and no file where
+# another one needs a directory.
+proc _check_names(list) {
+    alloc seen := {}
+    for p in list {
+        alloc small := names.lower(p)
+        if has_key(seen, small) { panic(f"the package has {seen[small]} and {p}, which are one file on some systems") }
+        seen[small] := p
+    }
+    for p in list {
+        alloc small := names.lower(p)
+        for i, c in small {
+            if c == "/" and has_key(seen, small[:i]) { panic(f"the package has {seen[small[:i]]} as a file and as a directory") }
+        }
+    }
+    return true
+}
+
+# What is in an archive: {manifest, files: [[name, bytes]]}. `where` is
+# what to call it in messages.
+proc open(packed, where) {
+    if length(packed) > MOST_PACKED { panic(f"{where} is larger than 64 MB") }
+    alloc b := inflate.gunzip_most(packed, MOST + BLOCK * (2 * MOST_FILES + 2))
+    if b == false { panic(f"{where} cannot be unpacked: it is no gzip file, or damaged, or too large") }
+    alloc files := []
+    alloc top := ""
+    alloc at := 0
+    alloc ended := false
+    loop at + BLOCK <= length(b) {
+        alloc head := b[at:at + BLOCK]
+        at += BLOCK
+        if _is_zero(head) {
+            ended := true
+            break
+        }
+        if _number(head[148:156]) != _sum(head) or bytes_to_string(head[257:262]) != "ustar" { panic(f"{where} is damaged, or no tar file") }
+        alloc name := _text(head[:100])
+        alloc before := _text(head[345:500])
+        if before != "" { name := f"{before}/{name}" }
+        alloc size := _number(head[124:136])
+        if size < 0 or size > MOST or at + size > length(b) { panic(f"{where} is damaged: {name} ends after it") }
+        alloc kind := head[156]
+        # a directory has nothing to say that the files in it do not
+        alloc is_dir := kind == 53 and size == 0
+        if is_dir and str.ends_with(name, "/") { name := name[:length(name) - 1] }
+        alloc fault := names.path_fault(name)
+        if fault != "" { panic(f"{where} has a file with the name \"{name}\": {fault}") }
+        if not is_dir and kind != 48 and kind != 0 { panic(f"{where}: {name} is not a plain file") }
+        alloc cut := str_find(name, "/")
+        alloc first := cut >= 0 ? name[:cut] : name
+        if top == "" { top := first }
+        if first != top or cut < 0 and not is_dir { panic(f"{where} has files outside of the directory {top}") }
+        if not is_dir { append(files, [name[cut + 1:], b[at:at + size]]) }
+        if length(files) > MOST_FILES { panic(f"{where} has more than {MOST_FILES} files") }
+        at += (size + BLOCK - 1) // BLOCK * BLOCK
+    }
+    if not ended { panic(f"{where} is cut off") }
+    _check_names([f[0] for f in files])
+    alloc m := none
+    for f in files {
+        if f[0] == manifest.FILE { m := manifest.read(bytes_to_string(f[1]), f"{manifest.FILE} in {where}") }
+    }
+    if m == none { panic(f"{where} has no {manifest.FILE}") }
+    manifest.check_package(m)
+    if top != f"{m.name}-{version.text(m.version)}" { panic(f"{where} has the directory {top}, but its {manifest.FILE} says {m.name} {version.text(m.version)}") }
+    return {manifest: m, files: files}
+}
+
+# Write the files of an opened archive into the new directory `dir`.
+proc unpack(opened, dir) {
+    alloc made := {}
+    for f in opened.files {
+        alloc full := f"{dir}/{f[0]}"
+        alloc up := full[:_last_slash(full)]
+        if not has_key(made, up) { disk.directory(up) }
+        made[up] := true
+        try {
+            alloc h := file_open(full, "wb")
+            try { file_write(h, f[1]) } finally { file_close(h) }
+        } except e { panic(f"{full} cannot be written: {disk.why(e)}") }
+    }
+    return true
+}
+
+proc _last_slash(p) {
+    alloc at := length(p) - 1
+    loop p[at] != "/" { at -= 1 }
+    return at
+}

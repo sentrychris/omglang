@@ -1,0 +1,997 @@
+;;;omg
+
+# tools/browser/chosen.omg
+#
+# The text on a page that the user has selected, or a script has: with the
+# mouse, with keys, or by its place in the document.
+#
+# A place in the text of a page is [text, character]: the pieces of text of
+# the page are numbered in the order in which they stand in the document,
+# and in each the characters are counted as layout.omg left them, with one
+# space for many. That is a place in this layout only, so what is kept
+# besides is the place in the document, [node, character], from which the
+# other can be found again after the page was laid out anew.
+#
+#     chosen.set_source(proc() { return [boxes, painted, pinned, document] })
+#     chosen.forget()                    the page was laid out or painted anew
+#     chosen.at(x, y, sx, sy)            the place nearest to a point, or none
+#     chosen.from_to(place, was_x, x, y, sx, sy)   what is selected when the mouse goes to a point from
+#                                        a place, where it was at was_x
+#     chosen.set(from, to)               select that: it can be seen, and
+#     chosen.text()                      this is what is copied
+#
+# What cannot be selected (`user-select: none`, what style sheets write
+# before and after an element, the numbers of a list) is not among the texts.
+
+import "css.omg" as css
+import "layout.omg" as lay
+import "../draw/font.omg" as font
+import "../draw/unicode.omg" as unicode
+import "../lib/utf8.omg" as utf8
+import "../ui/edit.omg" as edit
+
+alloc source := none
+alloc known := false           # are the lists below those of the page as it is?
+
+alloc texts := []              # {box, node, gap}: `gap` is what stands between it and the one before
+alloc parts := []              # what was painted of them, see Part
+alloc parts_of := []           # text -> its parts
+alloc rows := []               # the lines of the page, each a list of parts
+alloc row_of_line := {}        # number of a painted line -> which of `rows`
+alloc asides := {}             # the same for one that cannot be selected -> its box
+alloc numbers := {}            # number of a text node -> its text
+alloc next_number := 1
+
+alloc from_node := none        # where the selection begins and ends: [node, character],
+alloc to_node := none          # or [element, how many of its children are before]
+alloc from := none             # the same in this layout
+alloc to := none
+alloc shown := []              # boxes that know which part of them is selected
+
+proc set_source(fn) {
+    source := fn
+    return none
+}
+proc forget() {
+    known := false
+    return none
+}
+
+# --- the texts of the page, and where they are ---------------------------------------------------------
+
+# One piece of text on the screen: characters first..last of text `i`, with
+# the left end of its baseline at (x, base).
+class Part {
+    proc init(i, box, x, base, f, line, first, last, gap, w, pinned, back) {
+        self.i := i
+        self.x := x
+        self.base := base
+        self.f := f
+        self.line := line                        # what font.omg made of it, if it had to
+        self.first := first
+        self.last := last
+        self.gap := gap                          # more room after each character
+        self.w := w
+        self.pinned := pinned
+        self.back := back                        # spaces that go from right to left, and have no line
+        self.row := 0
+        self.cps := box.cps
+        alloc m := lay.metrics(box.st)
+        self.top := self.base - (m[1] > self.f.asc ? m[1] : self.f.asc)
+        self.bottom := self.base + (m[2] > self.f.desc ? m[2] : self.f.desc)
+    }
+    proc rtl() { return self.back or self.line != none and self.line.base == 1 }
+    proc spans(a, b) {
+        alloc out := spans(self.f, self.cps, self.first, self.last, self.gap, self.w, self.line, a, b)
+        return self.back ? [[self.w - s[1], self.w - s[0]] for s in out] : out
+    }
+    # How far from its left end a caret before character c is.
+    proc caret(c) {
+        if self.line != none { return font.caret(whole_run(self.f, self.cps, self.first, self.last, self.line), c - self.first) }
+        alloc at := c >= self.last ? self.w : (c <= self.first ? 0 : font.measure(self.f, self.cps, self.first, c) + self.gap * (c - self.first))
+        return self.back ? self.w - at : at
+    }
+    proc nearest(x) {
+        x := self.back ? self.x + self.w - x : x - self.x
+        if self.line != none { return self.first + font.index_at(whole_run(self.f, self.cps, self.first, self.last, self.line), x) }
+        alloc c := self.first
+        alloc pen := 0.0
+        loop c < self.last {
+            alloc on := unicode.step_on(self.cps, c)
+            if on > self.last { on := self.last }
+            alloc w := on == self.last ? self.w - pen : font.measure(self.f, self.cps, c, on) + self.gap * (on - c)
+            if x < pen + w / 2 { return c }
+            pen += w
+            c := on
+        }
+        return c
+    }
+}
+
+# A run as layout.omg keeps it does not know where its characters are.
+proc whole_run(f, cps, first, last, line) { return font.run(f, cps[first:last], 0, last - first, line.base == 1) }
+
+# Where characters a..b are in a piece of text, as [left, right].
+proc spans(f, cps, first, last, gap, w, line, a, b) {
+    if a < first { a := first }
+    if b > last { b := last }
+    if a >= b { return [] }
+    if a == first and b == last { return [[0, w]] }
+    if line != none { return font.spans(whole_run(f, cps, first, last, line), a - first, b - first) }
+    alloc left := a == first ? 0 : font.measure(f, cps, first, a) + gap * (a - first)
+    return [[left, b == last ? w : left + font.measure(f, cps, a, b) + gap * (b - a)]]
+}
+
+proc can_select(st) { return css.get(st, "visibility") == "visible" and css.get(st, "user-select") != "none" }
+
+# Does something stand by itself, with a new line before and after it?
+proc is_apart(box) { return box.inl == false and box.kind != lay.K_INLINE and box.d != "table-cell" }
+
+# What comes between the last text and the next, as Chromium has it: `n` new
+# lines, or tabs between the cells of a table. `open` says that something
+# stands in the line so far. A <br> ends that line, or else is an empty one.
+proc new_line(st) {
+    st.n := st.open ? 1 : st.n + 1
+    st.m += 1
+    st.open := false
+    return none
+}
+# A block begins or ends: the line does, if it has not yet. After a paragraph
+# that is one by name there is an empty line.
+proc new_block(st, n) {
+    if st.n < n { st.n := n }
+    st.open := false
+    return none
+}
+proc between(st) {
+    alloc c := st.n > 0 ? "\n" : "\t"
+    alloc n := st.n > 0 ? st.n : st.tabs
+    st.n := 0
+    st.tabs := 0
+    st.open := true
+    return length(texts) == 0 ? "" : list_join(list_repeat(c, n), "")
+}
+
+proc walk(box, st) {
+    alloc first := length(texts)
+    alloc cells := 0
+    for k in box.kids {
+        if k.kind == lay.K_TEXT {
+            if k.node == false or not has_key(k, "cps") or length(k.cps) == 0 { continue }
+            if not has_key(k.node, "tn") {
+                k.node.tn := next_number
+                next_number += 1
+            }
+            if can_select(k.st) {
+                k.nth := length(texts)
+                numbers[k.node.tn] := k.nth
+                append(texts, {box: k, node: k.node, gap: between(st), short: st.m})
+                append(parts_of, [])
+                st.m := 0
+            } else {
+                # it is there, but only scripts ask where
+                k.aside := []
+                asides[k.node.tn] := k
+            }
+            continue
+        }
+        if k.kind == lay.K_BR {
+            if not k.wbr { new_line(st) }
+            continue
+        }
+        if k.kind == lay.K_REPL { continue }
+        alloc apart := is_apart(k)
+        if apart {
+            new_block(st, 1)
+            if st.m == 0 { st.m := 1 }
+        }
+        if k.d == "table-cell" {
+            if cells > 0 { st.tabs += 1 }
+            cells += 1
+        } elif apart {
+            st.tabs := 0
+        }
+        walk(k, st)
+        if apart { new_block(st, k.node != false and k.node.tag == "p" ? 2 : 1) }
+    }
+    box.picks := [first, length(texts)]
+    return none
+}
+
+# Look at the page, if it is another than the last time.
+proc look() {
+    if known or source == none { return none }
+    known := true
+    texts := []
+    parts := []
+    parts_of := []
+    rows := []
+    row_of_line := {}
+    numbers := {}
+    asides := {}
+    shown := []
+    alloc [root, painted, pinned, doc] := source()
+    if root == false { return none }
+    walk(root, {n: 0, open: false, tabs: 0, m: 0})
+    for still in 0..2 {
+        for cmd in (still == 0 ? painted : pinned) {
+            if cmd[0] != 2 and cmd[0] != 12 { continue }
+            alloc run := cmd[0] == 12
+            if length(cmd) < (run ? 11 : 12) { continue }
+            alloc box := run ? cmd[6] : cmd[9]
+            if not has_key(box, "nth") and not has_key(box, "aside") { continue }
+            alloc i := has_key(box, "nth") ? box.nth : -1
+            alloc line := run ? cmd[10] : cmd[11]
+            alloc p := run ? Part(i, box, cmd[1], cmd[2], cmd[3], cmd[4], cmd[7], cmd[8], 0, cmd[9], still == 1, false) : Part(i, box, cmd[1], cmd[2], cmd[3], none, cmd[5], cmd[6], cmd[8], cmd[10], still == 1, length(cmd) > 12)
+            if i < 0 {
+                p.row := line
+                append(box.aside, p)
+                continue
+            }
+            append(parts_of[i], p)
+            append(parts, p)
+            if not has_key(row_of_line, line) {
+                row_of_line[line] := length(rows)
+                append(rows, [])
+            }
+            p.row := row_of_line[line]
+            append(rows[p.row], p)
+        }
+    }
+    # where the selection is now
+    if from_node != none { find_again(doc) }
+    show()
+    return none
+}
+
+proc is_empty() {
+    look()
+    return length(texts) == 0
+}
+
+# How long a text is without the space or the new line at the end of its
+# paragraph, which cannot be seen.
+proc fin(i) {
+    alloc box := texts[i].box
+    alloc n := length(box.cps)
+    if n > 0 and box.cps[n - 1] == 10 and (i + 1 == length(texts) or texts[i + 1].gap != "") { return n - 1 }
+    if n > 0 and box.cps[n - 1] == 32 and (i + 1 == length(texts) or texts[i + 1].gap != "") and not_kept(i) { n -= 1 }
+    return n
+}
+
+proc before(a, b) { return edit.before(a, b) }
+proc first() { return [0, 0] }
+proc last() { return [length(texts) - 1, fin(length(texts) - 1)] }
+
+# --- the text under a point ---
+#
+# As in Chromium: first the deepest box there that has a text in it. In
+# that the line at this height, and in the line what is nearest. Above its
+# first line is the beginning of that, below its last one the end. Between two
+# blocks it is the one below.
+
+proc has_texts(k) { return k.kind != lay.K_TEXT and k.kind != lay.K_BR and k.kind != lay.K_REPL and k.picks[0] < k.picks[1] }
+proc is_afloat(k) { return k.fl != "none" or k.pos == "absolute" or k.pos == "fixed" }
+proc left_of(k, ax) { return ax + k.x + (has_key(k, "rx") ? k.rx : 0) }
+proc top_of(k, ay) { return ay + k.y + (has_key(k, "ry") ? k.ry : 0) }
+
+# The place in the deepest box at (x, y), or none when no box in this one is
+# there. (ax, ay) is where this one is.
+proc under(box, x, y, ax, ay, sx, sy) {
+    alloc i := length(box.kids) - 1
+    loop i >= 0 {
+        alloc k := box.kids[i]
+        i -= 1
+        if not has_texts(k) { continue }
+        if k.kind == lay.K_INLINE {
+            alloc r := under(k, x, y, ax, ay, sx, sy)
+            if r != none { return r }
+            continue
+        }
+        alloc px := k.pos == "fixed" ? x - sx : x
+        alloc py := k.pos == "fixed" ? y - sy : y
+        alloc kx := left_of(k, ax)
+        alloc ky := top_of(k, ay)
+        alloc r := under(k, px, py, kx, ky, sx, sy)
+        if r != none { return r }
+        if px >= kx and px < kx + k.w and py >= ky and py < ky + k.h { return nearest_in(k, px, py, kx, ky) }
+    }
+    return none
+}
+
+# The boxes in a box that are laid out in it, and have a text.
+proc blocks_in(box, out) {
+    for k in box.kids {
+        if not has_texts(k) { continue }
+        if k.kind == lay.K_INLINE {
+            blocks_in(k, out)
+        } elif not is_afloat(k) {
+            append(out, k)
+        }
+    }
+    return out
+}
+
+proc nearest_in(box, x, y, ax, ay) {
+    if has_key(box, "lines") {
+        alloc r := in_lines(box, x, y, ax, ay)
+        if r != none { return r }
+    }
+    alloc list := blocks_in(box, [])
+    alloc best := none
+    if box.kind == lay.K_ROW or box.kind == lay.K_FLEX or box.kind == lay.K_GRID {
+        alloc far := 0
+        for k in list {
+            alloc kx := left_of(k, ax)
+            alloc ky := top_of(k, ay)
+            alloc dx := x < kx ? kx - x : (x > kx + k.w ? x - kx - k.w : 0)
+            alloc dy := y < ky ? ky - y : (y > ky + k.h ? y - ky - k.h : 0)
+            if best == none or dx * dx + dy * dy <= far {
+                best := k
+                far := dx * dx + dy * dy
+            }
+        }
+    } else {
+        for k in list {
+            best := k
+            if y < top_of(k, ay) + k.h { break }
+        }
+    }
+    if best != none { return nearest_in(best, x, y, left_of(best, ax), top_of(best, ay)) }
+    # what there is stands somewhere else
+    return box.picks[0] < box.picks[1] ? [box.picks[0], 0] : none
+}
+
+proc is_piece(fr) { return fr[0] == 1 ? has_key(fr[8], "nth") : fr[0] == 3 and has_texts(fr[1]) }
+
+proc in_lines(box, x, y, ax, ay) {
+    alloc above := none
+    alloc below := none
+    alloc empty := 0
+    for l in box.lines {
+        alloc pieces := [fr for fr in l[3] if is_piece(fr)]
+        if length(pieces) == 0 {
+            # an empty line of a text that keeps its new lines
+            empty += 1
+            alloc fr := above == none ? none : above[length(above) - 1]
+            if fr == none or fr[0] == 3 or y < ay + l[0] or y >= ay + l[0] + l[1] { continue }
+            alloc cps := fr[8].cps
+            alloc c := fr[7] + empty
+            if c < length(cps) and cps[c - 1] == 10 and cps[c] == 10 { return [fr[8].nth, c] }
+            continue
+        }
+        empty := 0
+        if y < ay + l[0] {
+            below := below ?? pieces
+        } elif y >= ay + l[0] + l[1] {
+            above := pieces
+        } else {
+            alloc best := none
+            alloc which := 0
+            alloc far := 0
+            alloc side := 0
+            for i, fr in pieces {
+                alloc left := fr[0] == 1 ? ax + fr[1] : left_of(fr[1], ax)
+                alloc right := left + (fr[0] == 1 ? fr[3] : fr[1].w)
+                alloc now := x < left ? -1 : (x > right ? 1 : 0)
+                side := best == none or side == now ? now : 0
+                alloc d := x < left ? left - x : (x > right ? x - right : 0)
+                if best == none or d < far {
+                    best := fr
+                    which := i
+                    far := d
+                }
+            }
+            # beside the line is its beginning or its end
+            if side != 0 { return edge_of(pieces, (side < 0) == (css.get(box.st, "direction") != "rtl")) }
+            if best[0] == 3 { return nearest_in(best[1], x, y, left_of(best[1], ax), top_of(best[1], ay)) }
+            alloc line := length(best) > 10 ? best[10] : none
+            alloc c := Part(best[8].nth, best[8], ax + best[1], 0, best[4], line, best[6], best[7], best[9], best[3], false, line == none and length(best) > 11 and (best[11] & 1) == 1).nearest(x)
+            c := no_space(best, pieces, [best[8].nth, c])[1]
+            return where_ways_meet(pieces, which, c, css.get(box.st, "direction") == "rtl" ? 1 : 0)
+        }
+    }
+    return below == none and above == none ? none : edge_of(below ?? above, below != none)
+}
+# The first place of a line, or its last.
+proc edge_of(pieces, first) {
+    alloc out := none
+    alloc end := none
+    for fr in pieces {
+        alloc p := fr[0] == 3 ? (first ? [fr[1].picks[0], 0] : [fr[1].picks[1] - 1, fin(fr[1].picks[1] - 1)]) : [fr[8].nth, first ? fr[6] : least(fr[7], fin(fr[8].nth))]
+        if out == none or before(p, out) == first {
+            out := p
+            end := fr
+        }
+    }
+    return first or end[0] == 3 ? out : no_space(end, pieces, out)
+}
+# A place without the space where the line was broken: that is behind its end.
+proc no_space(fr, pieces, place) {
+    alloc [i, c] := place
+    if c == fr[7] and c > fr[6] and is_last(fr, pieces) and not_kept(i) and texts[i].box.cps[c - 1] == 32 { c -= 1 }
+    return [i, c]
+}
+proc least(a, b) { return a < b ? a : b }
+proc is_last(fr, pieces) {
+    for p in pieces { if p[0] == 3 or before([fr[8].nth, fr[6]], [p[8].nth, p[6]]) { return false } }
+    return true
+}
+# Are spaces at the end of a line not kept in this text?
+proc not_kept(i) { return not (css.get(texts[i].box.st, "white-space") in ["pre", "pre-wrap", "break-spaces"]) }
+
+# In a line that has text from left to right and from right to left, one edge
+# of a letter can be two places: in "abc CBA" (which is written from its A to
+# its C) left of the C is the end of the Hebrew, and is where it begins for
+# somebody who comes from the c. A place is meant to go on as the paragraph
+# does; but whoever is in a part already and pulls to its edge wants that part
+# up to there. Both are as in Chromium. `pieces` are those of the line, `k` is
+# the one that was met, `c` the place in it, and `way` the paragraph's level.
+alloc pulled := none           # where the mouse was pressed, while it pulls
+alloc pulled_right := false    # and is it to the right of that now?
+proc where_ways_meet(pieces, k, c, way) {
+    alloc met := pieces[k]
+    alloc place := [met[8].nth, c]
+    proc level(i) { return pieces[i][0] == 3 ? way : (length(pieces[i]) > 11 ? pieces[i][11] : 0) }
+    alloc own := level(k)
+    # the pieces around one that are all at least on this level, and their ends
+    proc part_around(i, least_level) {
+        alloc a := i
+        alloc b := i
+        loop a > 0 and level(a - 1) >= least_level { a -= 1 }
+        loop b + 1 < length(pieces) and level(b + 1) >= least_level { b += 1 }
+        return [a, b, edge_of(pieces[a:b + 1], true), edge_of(pieces[a:b + 1], false)]
+    }
+    proc is_in(p, part) { return p != none and before(flat(part[2]), flat(p)) and before(flat(p), flat(part[3])) }
+    proc is_at(p, q) { return p != none and flat(p) == flat(q) }
+    if own != way {
+        alloc part := part_around(k, own)
+        if is_in(place, part) {
+            # from the edge into it: that edge is where the part begins or ends
+            if is_at(pulled, part[2]) or is_at(pulled, part[3]) { pulled := part[pulled_right == ((own & 1) == 0) ? 2 : 3] }
+        } elif is_in(pulled, part) { return place }
+    }
+    alloc left := (own & 1) == 0 ? c == met[6] : c == met[7]
+    alloc next := left ? k - 1 : k + 1
+    if not left and (own & 1) == 0 and c < met[7] or not left and (own & 1) == 1 and c > met[6] { return place }
+    alloc beyond := next >= 0 and next < length(pieces) ? level(next) : -1
+    if beyond > own and is_in(pulled, part_around(next, own + 1)) {
+        # out of a part that is inside of this one
+        alloc fr := pieces[next]
+        return [fr[8].nth, left == ((beyond & 1) == 0) ? fr[7] : fr[6]]
+    }
+    if beyond == own or (own & 1) == way { return place }
+    alloc part := part_around(beyond > own ? next : k, beyond > own ? own + 1 : own)
+    alloc which := (beyond > own) == left ? part[0] : part[1]
+    alloc fr := pieces[which]
+    if fr[0] == 3 { return place }
+    return [fr[8].nth, left == ((level(which) & 1) == 0) ? fr[7] : fr[6]]
+}
+# The end of a text and the beginning of the next one are one place.
+proc flat(place) {
+    alloc [i, c] := place
+    loop c == 0 and i > 0 and texts[i].gap == "" {
+        i -= 1
+        c := length(texts[i].box.cps)
+    }
+    return [i, c]
+}
+
+# The place in the text that belongs to the point (x, y) of the page, which
+# is rolled by (sx, sy). none on a page without text.
+proc at(x, y, sx, sy) {
+    look()
+    alloc root := source()[0]
+    if root == false or length(texts) == 0 { return none }
+    return under(root, x, y, 0, 0, sx, sy) ?? nearest_in(root, x, y, 0, 0)
+}
+
+# The mouse was pressed at a place, when it was at was_x, and is held at the
+# point (x, y): where the selection begins and ends. none on a page without
+# text.
+proc from_to(place, was_x, x, y, sx, sy) {
+    pulled := place
+    pulled_right := x > was_x
+    alloc end := at(x, y, sx, sy)
+    alloc begin := pulled
+    pulled := none
+    return end == none ? none : [begin, end]
+}
+
+# Is this one of the texts that cannot be selected?
+proc is_aside(node) {
+    look()
+    return has_key(node, "tn") and has_key(asides, node.tn)
+}
+
+# The piece that a caret at this place stands in, or none.
+proc part_at(place) {
+    alloc best := none
+    for p in parts_of[place[0]] {
+        if place[1] >= p.first and place[1] < p.last { return p }
+        if place[1] >= p.last and (best == none or p.last > best.last) or best == none { best := p }
+    }
+    return best
+}
+
+# Where a caret is: [x, top, bottom, pinned], or none.
+proc spot(place) {
+    look()
+    alloc p := part_at(place)
+    return p == none ? none : [p.x + p.caret(place[1]), p.top, p.bottom, p.pinned]
+}
+
+# --- words and paragraphs -------------------------------------------------------------------------------
+
+# The paragraph that a place is in, which may go through many texts, and in
+# one with lines of its own is one of these: its characters, the pieces that
+# it is made of, [text, from, to], and where each begins in it.
+proc paragraph(place) {
+    alloc [i, c] := place
+    alloc back := []
+    alloc on := []
+    loop true {
+        alloc cps := texts[i].box.cps
+        alloc from := c
+        loop from > 0 and cps[from - 1] != 10 { from -= 1 }
+        append(back, [i, from, c])
+        if from > 0 or i == 0 or texts[i].gap != "" { break }
+        i -= 1
+        c := length(texts[i].box.cps)
+    }
+    alloc [k, d] := place
+    loop true {
+        alloc cps := texts[k].box.cps
+        alloc to := d
+        loop to < length(cps) and cps[to] != 10 { to += 1 }
+        append(on, [k, d, to])
+        if to < length(cps) or k + 1 == length(texts) or texts[k + 1].gap != "" { break }
+        k += 1
+        d := 0
+    }
+    alloc list := [back[length(back) - 1 - n] for n in 0..length(back) - 1]
+    append(list, [place[0], back[0][1], on[0][2]])
+    for n in 1..length(on) { append(list, on[n]) }
+    alloc cps := []
+    alloc starts := []
+    for p in list {
+        append(starts, length(cps))
+        for cp in texts[p[0]].box.cps[p[1]:p[2]] { append(cps, cp) }
+    }
+    # the space at its end cannot be seen
+    alloc n := length(cps)
+    alloc last := list[length(list) - 1]
+    if last[2] == length(texts[last[0]].box.cps) { n -= last[2] - (last[1] > fin(last[0]) ? last[1] : fin(last[0])) }
+    return {parts: list, cps: cps, starts: starts, size: n, at: starts[length(back) - 1] + place[1] - back[0][1]}
+}
+# Character n of a paragraph as a place; `end` says that the text that ends
+# there is meant, and not the one that begins.
+proc place_in(para, n, end) {
+    alloc k := length(para.starts) - 1
+    loop k > 0 and (para.starts[k] > n or end and para.starts[k] == n) { k -= 1 }
+    return [para.parts[k][0], para.parts[k][1] + n - para.starts[k]]
+}
+
+proc word_at(place) {
+    alloc para := paragraph(place)
+    alloc n := para.at < para.size ? para.at : para.size - 1
+    if n < 0 { return [place, place] }
+    alloc [a, b] := edit.around(para.cps, n, true)
+    return [place_in(para, a, false), place_in(para, b, true)]
+}
+proc paragraph_at(place) {
+    alloc para := paragraph(place)
+    return [place_in(para, 0, false), place_in(para, para.size, true)]
+}
+# All that `user-select: all` keeps together around a place.
+proc unit_at(place) {
+    proc is_one(i) { return css.get(texts[i].box.st, "user-select") == "all" }
+    if not is_one(place[0]) { return [place, place] }
+    alloc a := place[0]
+    alloc b := a
+    loop a > 0 and is_one(a - 1) { a -= 1 }
+    loop b + 1 < length(texts) and is_one(b + 1) { b += 1 }
+    return [[a, 0], [b, fin(b)]]
+}
+
+# --- going through it with keys --------------------------------------------------------------------------
+
+proc on_by_one(place) {
+    alloc [i, c] := place
+    alloc n := fin(i)
+    if c < n { return [i, unicode.step_on(texts[i].box.cps, c)] }
+    if i + 1 >= length(texts) { return [i, n] }
+    # a new line is one step; in the middle of one the next letter is
+    return texts[i + 1].gap != "" ? [i + 1, 0] : [i + 1, unicode.step_on(texts[i + 1].box.cps, 0)]
+}
+proc back_by_one(place) {
+    alloc [i, c] := place
+    if c > fin(i) { c := fin(i) }
+    if c > 0 { return [i, unicode.step_back(texts[i].box.cps, c)] }
+    if i == 0 { return place }
+    alloc n := fin(i - 1)
+    return texts[i].gap != "" or n == 0 ? [i - 1, n] : [i - 1, unicode.step_back(texts[i - 1].box.cps, n)]
+}
+proc word_on(place) {
+    alloc para := paragraph(place)
+    loop para.at >= para.size {
+        alloc next := on_by_one(place)
+        if next == place { return place }
+        place := next
+        para := paragraph(place)
+    }
+    return place_in(para, words_of(para).word_right([0, para.at])[1], true)
+}
+proc word_back(place) {
+    alloc para := paragraph(place)
+    loop para.at == 0 {
+        alloc next := back_by_one(place)
+        if next == place { return place }
+        place := next
+        para := paragraph(place)
+    }
+    return place_in(para, words_of(para).word_left([0, para.at])[1], false)
+}
+proc words_of(para) {
+    alloc e := edit.Edit("")
+    e.prose := true
+    e.set_cps(para.cps)
+    return e
+}
+
+# The first and the last place of the line on the screen.
+proc row_ends(place) {
+    alloc p := part_at(place)
+    if p == none { return [place, place] }
+    alloc a := place
+    alloc b := place
+    for q in rows[p.row] {
+        if before([q.i, q.first], a) { a := [q.i, q.first] }
+        alloc end := q.last < fin(q.i) ? q.last : fin(q.i)
+        if before(b, [q.i, end]) { b := [q.i, end] }
+    }
+    # the space where the line was broken is the last of it, and what comes
+    # behind that is in the next
+    alloc cps := texts[b[0]].box.cps
+    if b[1] > 0 and b[1] < length(cps) and cps[b[1] - 1] == 32 { b := [b[0], b[1] - 1] }
+    return [a, b]
+}
+
+# The place under this one (by 1) or above it (-1), as near as can be to `x`.
+proc row_by(place, by, x) {
+    alloc p := part_at(place)
+    if p == none { return place }
+    alloc r := p.row + by
+    loop r >= 0 and r < length(rows) {
+        # those beside it are no lines under it
+        alloc q := rows[r][0]
+        if by > 0 and q.top >= p.bottom - 1 or by < 0 and q.bottom <= p.top + 1 or q.pinned != p.pinned or not beside(p, q) { break }
+        r += by
+    }
+    if r < 0 { return first() }
+    if r >= length(rows) { return last() }
+    alloc best := none
+    alloc far := 0
+    for q in rows[r] {
+        alloc d := x < q.x ? q.x - x : (x > q.x + q.w ? x - q.x - q.w : 0)
+        if best == none or d < far {
+            best := q
+            far := d
+        }
+    }
+    alloc c := best.nearest(x)
+    alloc ends := row_ends([best.i, best.first])
+    return before(ends[1], [best.i, c]) ? ends[1] : [best.i, c]
+}
+proc beside(p, q) { return q.top < p.bottom - 1 and q.bottom > p.top + 1 }
+
+# Where a key leads from here, or none for one that leads nowhere. `x` is
+# where the caret would like to be in a line that is long enough.
+proc go(place, name, ctrl, x) {
+    look()
+    if name == "left" or name == "right" {
+        alloc back := (name == "left") != css.is_rtl(texts[place[0]].box.st)
+        if ctrl { return back ? word_back(place) : word_on(place) }
+        return back ? back_by_one(place) : on_by_one(place)
+    }
+    if name == "home" { return ctrl ? first() : row_ends(place)[0] }
+    if name == "end" { return ctrl ? last() : row_ends(place)[1] }
+    if name == "up" or name == "down" { return row_by(place, name == "up" ? -1 : 1, x) }
+    return none
+}
+
+# The line that a place is in, for who reads it aloud: [its text, how many
+# characters are before the place, which line, how many there are].
+proc row_text(place) {
+    look()
+    alloc p := part_at(place)
+    if p == none { return ["", 0, 0, 1] }
+    alloc [a, b] := row_ends(place)
+    return [text_between(a, b), length(utf8.cps(text_between(a, before(b, place) ? b : place))), p.row, length(rows)]
+}
+
+# The other way round: the place of a character in the line that `place` is in.
+proc in_row(place, col) {
+    look()
+    alloc [a, b] := row_ends(place)
+    alloc p := a
+    loop before(p, b) and length(utf8.cps(text_between(a, p))) < col {
+        alloc on := on_by_one(p)
+        if not before(p, on) { break }
+        p := on
+    }
+    return p
+}
+
+# The link or button that a place is in, or false.
+proc link_at(place) {
+    look()
+    return texts[place[0]].box.link
+}
+
+# The element that the text at a place is in, or none.
+proc element_at(doc, place) {
+    alloc node := texts[place[0]].node
+    proc visit(n) {
+        for k in n.kids {
+            if k.t == 3 {
+                if has_key(k, "tn") and k.tn == node.tn { return n }
+            } else {
+                alloc r := visit(k)
+                if r != none { return r }
+            }
+        }
+        return none
+    }
+    return visit(doc)
+}
+
+# --- the selection ----------------------------------------------------------------------------------------
+
+proc has() {
+    look()
+    return from != none and from != to
+}
+proc is_set() { return from_node != none }
+
+# There is one selection. While it is in a field, it is not in the page.
+alloc field := none
+alloc field_id := 0
+proc in_field() { return field }
+# It goes into a field, whose number is `id`. True when it was somewhere else.
+proc enter(node, id) {
+    if field != none and id == field_id { return false }
+    clear()
+    field := node
+    field_id := id
+    return true
+}
+
+# Where it began, and where the caret is; none when there is neither.
+proc anchor() {
+    look()
+    return from
+}
+proc caret() {
+    look()
+    return to
+}
+proc ends() {
+    look()
+    return from == none ? none : (before(to, from) ? [to, from] : [from, to])
+}
+
+proc clear() {
+    field := none
+    from_node := none
+    to_node := none
+    from := none
+    to := none
+    show()
+    return none
+}
+
+# Select from place a to place b, where the caret is. True when that is
+# another selection than before.
+proc set(a, b) {
+    look()
+    if from == a and to == b { return false }
+    field := none
+    from := a
+    to := b
+    from_node := in_document(a)
+    to_node := in_document(b)
+    show()
+    return true
+}
+
+# Where it begins and where the caret is in the document, or none. Of a field
+# only which one it is, as the third.
+proc nodes() {
+    if field != none { return [none, none, field] }
+    return from_node == none ? none : [from_node, to_node]
+}
+
+# The same with places in the document.
+proc set_nodes(a, b) {
+    field := none
+    from_node := a
+    to_node := b
+    if known { find_again(source()[3]) } else { look() }
+    show()
+    return none
+}
+
+# Tell the boxes what of them is selected.
+proc show() {
+    for box in shown {
+        if has_key(box, "sel") { dict_delete(box, "sel") }
+    }
+    shown := []
+    if from == none or from == to { return none }
+    alloc [a, b] := before(to, from) ? [to, from] : [from, to]
+    for i in a[0]..=b[0] {
+        alloc box := texts[i].box
+        box.sel := [i == a[0] ? a[1] : 0, i == b[0] ? b[1] : length(box.cps)]
+        append(shown, box)
+    }
+    return none
+}
+
+proc text_between(a, b) {
+    alloc out := []
+    for i in a[0]..=b[0] {
+        alloc p := i == a[0] ? a[1] : 0
+        alloc q := i == b[0] ? b[1] : fin(i)
+        if i == b[0] and q == 0 and i > a[0] { break }
+        if i > a[0] {
+            # beginning behind the last letter of a block, its end says nothing
+            alloc bare := i == a[0] + 1 and a[1] == fin(a[0]) and length(texts[i].gap) > 0 and texts[i].gap[0] == "\n"
+            append(out, bare ? list_join(list_repeat("\n", texts[i].short), "") : texts[i].gap)
+        }
+        if p < q { append(out, utf8.encode(texts[i].box.cps[p:q])) }
+    }
+    return list_join(out, "")
+}
+proc text() {
+    alloc e := ends()
+    return e == none ? "" : text_between(e[0], e[1])
+}
+
+# The rectangles [x0, y0, x1, y1, pinned] around the characters from..to of a
+# text of the document, one for each line.
+proc rects(node, from, to) {
+    look()
+    if not has_key(node, "tn") { return [] }
+    alloc list := []
+    alloc box := none
+    if has_key(numbers, node.tn) {
+        list := parts_of[numbers[node.tn]]
+        box := texts[numbers[node.tn]].box
+    } elif has_key(asides, node.tn) {
+        box := asides[node.tn]
+        list := box.aside
+    } else {
+        return []
+    }
+    alloc out := []
+    alloc row := none
+    alloc a := in_box(box, from)
+    alloc b := in_box(box, to)
+    alloc even := css.get(box.st, "text-align") == "justify"
+    alloc behind := -1
+    for p in list {
+        # a space at the end of its line takes no room
+        if p.i >= 0 and p.last == p.first + 1 and p.cps[p.first] == 32 and is_row_end(p) and not_kept(p.i) { continue }
+        for s in p.spans(a, b) {
+            alloc r := [p.x + s[0], p.base - p.f.asc, p.x + s[1], p.base + p.f.desc, p.pinned]
+            alloc last := length(out) - 1
+            if row == p.row and p.line == none and (near(out[last][2], r[0]) or even and p.first == behind) {
+                out[last][2] := r[2]
+            } elif row == p.row and p.line == none and near(r[2], out[last][0]) {
+                out[last][0] := r[0]
+            } else {
+                append(out, r)
+            }
+            row := p.row
+            behind := p.last
+        }
+    }
+    return out
+}
+proc is_row_end(p) {
+    alloc q := rows[p.row][length(rows[p.row]) - 1]
+    return q.i == p.i and q.first == p.first
+}
+proc near(a, b) { return a - b < 0.5 and b - a < 0.5 }
+
+# --- places in the document ---------------------------------------------------------------------------------
+
+# Character c of a text as layout.omg left it, counted in the document.
+proc in_document(place) {
+    alloc t := texts[place[0]]
+    alloc n := length(utf8.cps(t.node.text))
+    alloc at := place[1]
+    if has_key(t.box, "jumps") {
+        for k, j in t.box.jumps {
+            if j[0] > place[1] { break }
+            at := j[1] + place[1] - j[0]
+            if k + 1 < length(t.box.jumps) and at > t.box.jumps[k + 1][1] { at := t.box.jumps[k + 1][1] }
+        }
+    }
+    return [t.node, at > n ? n : at]
+}
+proc in_layout(i, at) { return [i, in_box(texts[i].box, at)] }
+proc in_box(box, at) {
+    alloc c := at
+    if has_key(box, "jumps") {
+        for k, j in box.jumps {
+            if j[1] > at {
+                if c > j[0] { c := j[0] }
+                break
+            }
+            c := j[0] + at - j[1]
+        }
+    }
+    return c > length(box.cps) ? length(box.cps) : c
+}
+
+# The place that belongs to one in the document. In what has no text of its
+# own that is the next text; as the `end` of something, the one before.
+proc place_of(doc, spot, end) {
+    alloc [node, at] := spot
+    if node.t == 3 and has_key(node, "tn") and has_key(numbers, node.tn) { return in_layout(numbers[node.tn], at) }
+    if length(texts) == 0 { return none }
+    node.here := true
+    alloc st := {past: false, found: -1, met: false}
+    proc visit(n) {
+        alloc mine := has_key(n, "here")
+        if mine { st.met := true }
+        if n.t == 3 {
+            if mine { st.past := true }
+            if st.past and has_key(n, "tn") and has_key(numbers, n.tn) { st.found := numbers[n.tn] }
+            return none
+        }
+        for i, k in n.kids {
+            if mine and i >= at { st.past := true }
+            visit(k)
+            if st.found >= 0 { return none }
+        }
+        if mine { st.past := true }
+        return none
+    }
+    visit(doc)
+    dict_delete(node, "here")
+    if not st.met { return none }
+    if st.found < 0 { return last() }
+    return end and st.found > 0 ? [st.found - 1, fin(st.found - 1)] : [st.found, 0]
+}
+
+# The first place in an element of the document, or none.
+proc start_of(doc, node) {
+    look()
+    return place_of(doc, [node, 0], false)
+}
+
+# From and to between two places in the document, in this order, or none.
+proc places_of(doc, a, b) {
+    look()
+    alloc p := place_of(doc, a, false)
+    alloc q := place_of(doc, b, false)
+    if p == none or q == none { return none }
+    if before(p, q) {
+        q := place_of(doc, b, true)
+        if before(q, p) { q := p }
+    } elif before(q, p) {
+        p := place_of(doc, a, true)
+        if before(p, q) { p := q }
+    }
+    return [p, q]
+}
+
+proc find_again(doc) {
+    alloc r := places_of(doc, from_node, to_node)
+    from := r == none ? none : r[0]
+    to := r == none ? none : r[1]
+    return none
+}

@@ -10,6 +10,7 @@ What comes next: lane G of the [backlog](../../BACKLOG.md).
 | ---- | ---------- |
 | [`server/`](server/) | The window server |
 | [`shell/`](shell/) | Bar, launcher, background and messages |
+| [`reader/`](reader/README.md) | The screen reader: says what is on the screen, with the voice of [`tools/speech`](../speech/README.md), and writes it on a [Braille](../braille/README.md) display |
 | [`settings.omg`](settings.omg) | What the user wants: read by the server and the shell, written by [`tools/apps/settings`](../apps/settings/README.md) |
 | [`usr/`](usr/) | The desktop's part of `/usr` on OMG OS: its programs for the launcher with their pictures, and the service that starts it |
 | [`icons/`](icons/make_icons.omg) | Draws those pictures |
@@ -44,6 +45,9 @@ desktop.
 | | With neither, the picture stays in memory, which is for tests |
 | `--size WxH` | How large the screen is, 1024x768 unless said otherwise. With `--screen` the machine decides |
 | `--layout NAME` | What is printed on the keys: `us`, `gb`, `de` and [many more](#keyboards). One in the [settings](#settings) goes before |
+| `--reader PROGRAM` | What reads the screen aloud when the user wants it: `omg-reader` beside the server, unless said otherwise. With options in one argument: `"./omg-reader --log said"` |
+| `--usb DIR` | Where Braille displays are looked for, for tests ([how](../../tests/braille/README.md)). Without it that is the system with `--screen`, and nowhere otherwise |
+| `--aloud on`, `--aloud off` | Write that into the settings first. The [login](../login/README.md) uses it: who had the login screen read aloud goes on that way |
 | `--display N` | The number of the display; the first free one from 20 on |
 | `--script FILE` | Take mouse and keyboard from a file. [`script.omg`](server/script.omg) lists the steps |
 | `--run COMMAND ...` | Start this program too. Must come last |
@@ -53,8 +57,31 @@ desktop.
 give it another size, and click the title twice to fill the screen or
 come back. **With the keyboard:** Alt+Tab goes to the window used before,
 and further back while Alt stays down; Alt+F4 closes; Alt+F10 fills the
-screen or comes back. Inside a window (`--window`) the desktop around it
-may keep some of these for itself.
+screen or comes back; Alt+F9 minimises. Alt+F7 moves the window and
+Alt+F8 changes its size, both with the arrows (with Shift in small
+steps) until Enter, or Escape to take it back. The logo key with the
+arrows left and right puts a window into that half of the screen, up
+makes it as large as it goes, and down brings it back. Inside a window
+(`--window`) the desktop around it may keep some of these for itself.
+
+### For eyes, ears and hands
+
+All of this is in the [settings](#settings) too, on the page
+"Accessibility", works at the login screen and on a locked one, and is
+off until somebody wants it.
+
+| | |
+| - | - |
+| Contrast | Few and strong colours, light or dark, in all programs with the [toolkit](../ui/README.md) and on [web pages](../../docs/11-browser.md) |
+| Logo + `+`, `-` | The magnifier: the screen up to eight times as large. What is seen moves along with the pointer, and with what the keyboard is at. The logo key and the wheel do it too, Logo + `0` ends it |
+| Logo + Alt + S | The [screen reader](reader/README.md), which has keys of its own |
+| Shift, Ctrl and Alt one after the other | Pressed alone they count for the next key, pressed twice until the third time |
+| The number pad as a mouse | While Num Lock is off. 5 is a click, `+` two of them, `0` holds the button down and `.` lets go; `/ * -` say which button |
+| Keys that bounce | A key that goes down again too soon does not count |
+
+Everything can be done without a mouse. What the shell shows is reached
+with the keys [below](#the-shell), and what a program shows with those of
+the [toolkit](../ui/README.md#the-keyboard).
 
 **A program that does not answer:** when somebody types or clicks in a
 window, or closes it, its program is asked whether it is still there.
@@ -65,15 +92,22 @@ not asked.
 
 ### Keyboards
 
-There are 39, by these names:
+There are 118, by these names:
 
 | | |
 | - | - |
 | English | `us`, `us-intl` (with dead keys), `us-dvorak`, `us-colemak`, `gb` |
-| West | `de`, `de-nodead` (without dead keys), `ch`, `ch-fr`, `fr`, `be`, `nl`, `ca`, `es`, `latam`, `pt`, `br`, `it` |
-| North | `dk`, `no`, `se`, `fi`, `is`, `ee`, `lv`, `lt` |
-| East and south | `pl`, `cz`, `sk`, `hu`, `ro`, `si`, `hr`, `tr` |
-| With a second alphabet | `bg`, `gr`, `ru`, `rs`, `ua` |
+| West | `de`, `de-nodead` (without dead keys), `ch`, `ch-fr`, `fr`, `be`, `nl`, `ca`, `es`, `es-cat` (Catalan), `latam`, `pt`, `br`, `it`, `mt`, `ie` |
+| North | `dk`, `no`, `se`, `fi`, `is`, `fo`, `ee`, `lv`, `lt` |
+| East and south | `pl`, `cz`, `sk`, `hu`, `ro`, `si`, `hr`, `ba`, `al`, `tr`, `az`, `tm`, `uz` |
+| Africa and the Pacific | `ng-ha`, `ng-ig`, `ng-yo` (Hausa, Igbo, Yoruba), `gh`, `ml`, `sn`, `tg`; `mi` (Māori), `haw` |
+| Of no country | `eo` (Esperanto) |
+| Greek, Cyrillic, Caucasus | `gr`; `bg`, `ru`, `rs`, `ua`, `by`, `mk`, `kz`, `kg`, `tj`, `mn`; `am`, `ge` |
+| From right to left | `ara`, `ir` (Persian), `af` (Dari), `af-ps` (Pashto), `pk` and `in-ur` (Urdu), `ku` (Sorani), `ug` (Uyghur); `il` (Hebrew), `syc` (Syriac), `dv` (Dhivehi), `nqo` (N'Ko) |
+| South Asia | `in-hi`, `in-hi-phonetic`, `in-mr`, `np`, `bd`, `in-bn`, `in-bn-probhat`, `in-as`, `in-pa`, `in-gu`, `in-or`, `in-ta`, `in-te`, `in-kn`, `in-ml`, `in-mni` (Manipuri), `in-sat` (Santali), `lk`, `bt`, `bo` (Tibetan) |
+| Southeast Asia | `th`, `la`, `kh`, `mm`, `mm-shn`, `mm-mnw` (Shan, Mon), `jv` (Javanese) |
+| Others | `zgh` (Tamazight), `iu` (Inuktitut), `chr` (Cherokee) |
+| With an [input method](../typing/README.md) | `cn` (Chinese, by pinyin), `tw`, `tw-pinyin` (the same in traditional characters, by zhuyin and by pinyin), `jp`, `jp-us` (Japanese), `kr` (Korean), `vn`, `vn-vni` (Vietnamese, Telex and VNI), `et` (Amharic, Tigrinya), `in-ta99` (Tamil99) |
 
 - **Dead keys**: `´` writes nothing, and `e` after it becomes é. Two of
   them go onto one letter (΄ ¨ ι is ΐ). With Space, or pressed twice, the
@@ -81,12 +115,21 @@ There are 39, by these names:
   letter that it does not go onto, both are written. On `us-intl` the
   keys with ' and " go onto vowels and c (ç) only, so "it's" and "don't"
   need no Space.
-- **A second alphabet**: these have the letters of `us` too, and start
+- **A second alphabet**: all from Greek on have one. They have the letters of `us` too, and start
   with them, because names and passwords mostly need those. The logo key
   with Space goes to the other alphabet and back, and so does a click on
   the sign in the bar that says which one is on (ABC or РУС). Shortcuts
   are always those of `us`: Ctrl+C is on the same key in both. A locked
   screen begins with the letters of `us` as well.
+- **More than a letter to a key**: an Arabic keyboard has one that writes لا,
+  and a Khmer one some for two vowels. Shift or AltGr and Space write the
+  sign that keeps two letters apart in Persian, Hindi and others. In Khmer
+  Space alone writes the end of a word, which nobody sees and where a line
+  may break; Shift and Space write a space.
+- **An input method** is changed to in the same way, and on keyboards of
+  Japan and Korea with 半角/全角, カタカナ/ひらがな and 한/영. The server only
+  says that it is on (`_OMG_KEYBOARD`); each program turns the letters into
+  text itself.
 - **Caps Lock** is for letters only, and for all of them: é becomes É,
   also where Shift makes a 2 of that key.
 
@@ -124,6 +167,9 @@ loop around `tcp_poll`.
 | `screen.omg` | The picture on the screen and which parts of it changed |
 | `input.omg` | Who hears of a key or a click; dragging; shortcuts |
 | `pulse.omg` | Which programs do not answer |
+| `hands.omg` | Shift and its like one after the other, the number pad as a mouse, keys that bounce |
+| `zoom.omg` | The magnifier |
+| `reader.omg` | What the screen reader may know, and nobody else |
 | `keyboard.omg` | What the keys write, with [`compose.omg`](compose.omg) for dead keys |
 | `layouts.omg` | The keyboards, written by `make_layouts.omg` |
 | `clipboard.omg` | Copy and paste |
@@ -142,7 +188,10 @@ loop around `tcp_poll`.
   and names is limited; one that does not read what it is sent is cut
   off; and it cannot look into the windows of another, change them, send
   them keys, watch what is typed, or see the screen (but for [the one with
-  the key Print](#for-a-shell)).
+  the key Print](#for-a-shell)). What programs tell the screen reader
+  can only be read by the one that the server started, and only that one
+  may type for the user, who may have nothing but the keys of a Braille
+  display.
 - Programs have to know a secret, which the server writes to a file that
   only its own user can read and deletes when it ends.
 
@@ -198,11 +247,24 @@ desktops on X11 share (EWMH):
 
 `tests/desktop/protocol.omg` does all of this and is a good example.
 
+### For any program
+
 A program that uses `x11.omg` for a window of its own can take part in
 the question whether it still answers: it adds `_NET_WM_PING` to the
 window's `WM_PROTOCOLS`, and calls `x11.answer_ping` for a message that
 says so, in the loop that does its work. The [toolkit](../ui/README.md)
 does that.
+
+It can also have its window read aloud and magnified, with two
+properties of it. The toolkit does this too:
+
+- `_OMG_ACCESS`, as JSON: what the user is at. `_OMG_WHOLE`: all that
+  there is, after the reader has asked with a message of that name.
+  [`tools/ui/access.omg`](../ui/access.omg) says what is in them. They
+  are only wanted while the number in `_OMG_READER` of the root window is
+  not 0, and have to be written again when it is another one.
+- `_OMG_FOCUS`, four numbers: the rectangle in the window where the user
+  is. The magnifier follows it.
 
 ## The shell
 
@@ -272,8 +334,9 @@ out, both end.
 | Print | A picture of the screen, in the folder `Pictures`; a message says so, and a click on it opens the picture. With the key with the logo as well it is the same |
 | Alt + Print | One of the window in front, with its frame and what lies over it |
 | Logo + D | All windows out of the way, and back |
+| Logo + B | To the bar, and with Escape back again |
+| Logo + M | To the last message, or to its buttons, and with the next press to the one before it. One that has gone from the screen comes back. Delete puts it away |
 | Logo + L | Lock the screen, for who has a password |
-| Logo + M | The keyboard goes to a message with buttons, and with the next press to the one before it |
 | Alt+Tab, Alt+F4, Alt+F10 | As [above](#the-window-server): these are the server's |
 | Tab, arrows, Enter, Escape | Everything in the bar, the launcher and the menus |
 
@@ -287,10 +350,22 @@ out:
 ```toml
 wallpaper = "#3B6EA5"            # a colour, or a picture (PNG, JPEG, GIF, WebP)
 theme     = "light"              # or "dark"
+contrast  = false                # true: black, white and few strong colours
 scale     = 1.0                  # 1.0 to 3.0; for the shell and new windows. Left out, it
                                  # follows from the size of the screen (see below)
+magnifier = 1.0                  # the screen, up to 8 times as large
+reader    = false                # read the screen aloud
+pace      = 1.0                  # how fast, 0.5 to 4.0
+pitch     = 110                  # of its voice, 60 to 250 vibrations a second
+braille   = true                 # write on a Braille display when one is plugged in,
+contracted = false               # with the short forms of English and German
+braille_view = false             # and a picture of it at the top of the screen
+sticky    = false                # Shift, Ctrl and Alt one after the other with keys
+pad       = false                # the number pad moves the pointer
+steady    = 0                    # ms after which the same key counts again, to 1000
 pinned    = []                   # in the bar, by the names of their files: ["browser"]
 clock     = "24"                 # or "12"
+language  = ""                   # what the system says (LANG); or a code: "de"
 zone      = ""                   # what the computer says; or a place: "Europe/Berlin"
 layout    = ""                   # as the server was started; or one of the keyboards above
 lock      = 10                   # lock the screen after so many minutes without a key or
@@ -309,6 +384,11 @@ screen's own words are in `/sys/class/graphics/fb0/edid`, if the computer
 started from UEFI. When nobody knows the size, it is 1.0, or 1.75 on a
 screen with 2000 rows or more.
 
+With another [language](../lang/README.md) the bar, the launcher, messages and
+the frames of windows change at once. Programs that are started from then
+on find it in `OMG_LANGUAGE` and `LANGUAGE`. In Arabic and Hebrew the
+bar begins on the right, and the buttons of a window are on its left.
+
 ### Programs
 
 A program is installed when there is a file for it, `NAME.desktop`, in
@@ -319,6 +399,7 @@ the format that Linux desktops share, in `~/.local/share/applications`,
 [Desktop Entry]
 Type=Application
 Name=Web browser
+Name[de]=Webbrowser
 Comment=Look at pages on the internet
 Exec=/bin/browser %u
 Icon=browser
@@ -332,8 +413,10 @@ Without one the program gets a tile with its first letter. The pictures
 of OMG OS's own programs are drawn by
 [`make_icons.omg`](icons/make_icons.omg), which is the place to change
 them or to add one; a test compares. [`apps.omg`](shell/apps.omg)
-says which keys count. A program finds the theme and the scale of the
-user in `OMG_THEME` and `OMG_SCALE`; the [toolkit](../ui/README.md)
+says which keys count. Names in other languages stand in the file, as
+`Name[de]`, or in those of [`tools/lang`](../lang/README.md). A program finds the theme and the scale of the
+user in `OMG_THEME` and `OMG_SCALE`, and in `_OMG_LOOK` of the root
+window, which changes with the settings; the [toolkit](../ui/README.md)
 takes care of that.
 
 Those of OMG OS itself are in [`usr/`](usr/), together with the service
@@ -409,15 +492,12 @@ Tests: `tests/run.sh desktop-shell`.
 - As on X11, every program that is let in can see the titles of all
   windows, read the clipboard, and ask for a window to be closed.
 - One screen, at one size that is set at the start, 96 dots to an inch.
-- Programs that are open keep their theme and scale until they are
-  started again.
 - Which program a window belongs to is known from its title, or because
   the program was just started: the runtime does not tell the server a
   name yet (L26 in the backlog). A guess can be wrong.
-- No input methods, so no Chinese, Japanese or Korean can be typed, and
-  no keyboards for alphabets that are written from right to left. The
-  keyboards were compared with those of X11 by program; nobody has typed on
-  real ones.
+- The keyboards were compared with those of X11 by program; nobody has
+  typed on real ones, and nobody who writes these languages every day has
+  tried them or the input methods.
 
 ## Speed of the window server
 
@@ -435,4 +515,4 @@ and of two runs:
 With nothing to do it uses no processor time that could be measured in
 five seconds, and 5 MB of memory at 1024 x 768.
 
-Tests: `tests/run.sh desktop`.
+Tests: `tests/run.sh desktop` and `tests/run.sh reader`.

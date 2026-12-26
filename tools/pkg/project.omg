@@ -1,0 +1,419 @@
+;;;omg
+
+# tools/pkg/project.omg
+#
+# A project and the packages that it uses: omg.toml says what it needs,
+# omg.lock what it got, and packages/ has the files.
+#
+# omg.lock is TOML, too, and belongs in the repository. An archive with
+# other bytes than it says is refused, whoever signed it.
+#
+# Every package in packages/ has a file .omg-package, with the hash of its
+# archive and of each of its files. So what this program put there can be
+# told from what somebody made or changed, which it leaves alone.
+
+import "std/toml" as toml
+import "std/str" as str
+import "std/path" as path
+import "std/files" as files
+import "std/crypto" as crypto
+import "disk.omg" as disk
+import "names.omg" as names
+import "version.omg" as version
+import "manifest.omg" as manifest
+import "signify.omg" as signify
+import "archive.omg" as archive
+import "source.omg" as source
+import "resolve.omg" as resolve
+
+alloc LOCK := "omg.lock"
+alloc MARK := ".omg-package"
+alloc FORMAT := 1
+
+# The directory of the project that `dir`, an absolute path, is in: the
+# first one upwards with an omg.toml, or none.
+proc root_of(dir) {
+    dir := path.normalize(dir)
+    loop true {
+        if disk.is_file(f"{dir}/{manifest.FILE}") { return dir }
+        alloc up := path.dirname(dir)
+        if up == dir { return none }
+        dir := up
+    }
+}
+
+proc open(dir) {
+    alloc root := root_of(dir)
+    if root == none { panic(f"there is no {manifest.FILE} here or in a directory above; omg-pkg new makes one") }
+    return {dir: root, manifest: manifest.in_directory(root)}
+}
+
+# Where a source is: a directory is written as seen from the project.
+proc placed(dir, s) {
+    return {name: s.name, url: source.is_web(s.url) ? s.url : disk.seen_from(dir, s.url), key: s.key}
+}
+
+# --- the lock file ------------------------------------------------------------------------------
+
+proc read_lock(dir) {
+    alloc file := f"{dir}/{LOCK}"
+    if not disk.is_file(file) { return none }
+    alloc all := {}
+    try { all := toml.parse(disk.text(file) ?? "") } except e { panic(f"{file}: {disk.why(e)}") }
+    if not has_key(all, "format") or all.format != FORMAT { panic(f"{file} was written by another version of omg-pkg") }
+    alloc out := {}
+    for p in has_key(all, "package") ? all.package : [] {
+        # the same rules as for the list of a source
+        if type_of(p) != 6 or not has_key(p, "source") or type_of(p.source) != 4 { panic(f"{file} is damaged; delete it, and omg-pkg fetch writes a new one") }
+        alloc x := source.entry(p, file)
+        x.source := p.source
+        out[x.name] := x
+    }
+    return out
+}
+
+proc write_lock(dir, chosen) {
+    alloc out := ["# Written by omg-pkg. It belongs in the repository; to change it, change omg.toml.", f"format = {FORMAT}", ""]
+    alloc any := false
+    for n in archive.by_name(dict_keys(chosen)) {
+        alloc x := chosen[n]
+        if x.source == none { continue }
+        any := true
+        for line in ["[[package]]", f"name = \"{n}\"", f"version = \"{version.text(x.version)}\"", f"source = \"{x.source}\"", f"sha256 = \"{x.sha256}\"", f"size = {x.size}"] { append(out, line) }
+        if length(dict_keys(x.needs)) > 0 { append(out, f"needs = {source.needs_text(x.needs)}") }
+        append(out, "")
+    }
+    alloc file := f"{dir}/{LOCK}"
+    if not any {
+        if file_exists(file) { file_remove(file) }
+        return true
+    }
+    alloc text := list_join(out, "\n")
+    if disk.text(file) != text { disk.write(file, text, none) }
+    return true
+}
+
+# --- choosing -----------------------------------------------------------------------------------
+
+# The packages that are directories of this computer: those that the
+# project names, and those that they name.
+proc _locals(p) {
+    alloc out := {}
+    alloc todo := [[p.dir, p.manifest]]
+    loop length(todo) > 0 {
+        alloc t := list_pop(todo)
+        for n in dict_keys(t[1].needs) {
+            alloc need := t[1].needs[n]
+            if need.path == "" or has_key(out, n) { continue }
+            alloc dir := disk.seen_from(t[0], need.path)
+            alloc m := manifest.in_directory(dir)
+            if m == none { panic(f"{t[1].where}: {n} should be in {dir}, where there is no {manifest.FILE}") }
+            if m.name != n { panic(f"{t[1].where}: {n} should be in {dir}, but the package there is called {m.name}") }
+            out[n] := {name: n, version: m.version, needs: m.needs, omg: m.omg, path: dir, source: none}
+            append(todo, [dir, m])
+        }
+    }
+    return out
+}
+
+# What the project gets: {name: entry}. The lock file is followed while it
+# fits. `options`: locked (it has to fit), offline, fresh (without it).
+proc choose(p, options) {
+    alloc locals := _locals(p)
+    alloc lock := options.fresh ? none : read_lock(p.dir)
+    alloc why := f"there is no {LOCK}"
+    if lock != none {
+        # With nothing to choose from but what it has, it fits or fails.
+        alloc lists := {}
+        for n in dict_keys(p.manifest.sources) { lists[n] := {} }
+        for n in dict_keys(lock) {
+            if not has_key(lists, lock[n].source) { lists[lock[n].source] := {} }
+            lists[lock[n].source][n] := [lock[n]]
+        }
+        try {
+            alloc out := resolve.resolve(p.manifest.needs, lists, locals)
+            alloc more := [n for n in dict_keys(lock) if not has_key(out, n) or out[n].source == none]
+            if length(more) == 0 { return out }
+            why := f"it has {str.join(more, ", ")}, which nobody needs"
+        } except e { why := disk.why(e) }
+    }
+    alloc lists := {}
+    alloc outside := [n for n in dict_keys(p.manifest.needs) if not has_key(locals, n)]
+    for l in dict_keys(locals) { outside := outside + [n for n in dict_keys(locals[l].needs) if not has_key(locals, n)] }
+    if options.locked and (lock != none or length(outside) > 0) { panic(f"{LOCK} does not fit {manifest.FILE}: {why}") }
+    if length(outside) > 0 {
+        for n in dict_keys(p.manifest.sources) {
+            lists[n] := source.list_of(placed(p.dir, p.manifest.sources[n]), options.offline).packages
+        }
+    }
+    return resolve.resolve(p.manifest.needs, lists, locals)
+}
+
+# --- the directory packages -----------------------------------------------------------------------
+
+proc _mark(files_, hash) {
+    alloc out := [hash]
+    for f in files_ { append(out, f"{crypto.sha256_hex(f[1])} {f[0]}") }
+    return list_join(out, "\n") + "\n"
+}
+
+# What the mark in a directory says: {hash, files: {name: hash}}, or none.
+proc _marked(dir) {
+    alloc text := disk.text(f"{dir}/{MARK}")
+    if text == none { return none }
+    alloc lines := str.split_lines(text)
+    if length(lines) == 0 { return none }
+    alloc out := {hash: lines[0], files: {}}
+    for l in lines[1:] {
+        if length(l) > 65 { out.files[l[65:]] := l[:64] }
+    }
+    return out
+}
+
+# The names of the files in `dir`, without the mark.
+proc _files_in(dir) {
+    alloc skip := length(dir) + 1
+    alloc out := []
+    for f in files.walk(dir) {
+        if f[skip:] != MARK and file_info(f).kind != "dir" { append(out, f[skip:]) }
+    }
+    return out
+}
+
+# How a directory differs from {name: hash of the file}: a list of lines.
+proc differences(dir, want) {
+    alloc out := []
+    alloc seen := {}
+    for f in _files_in(dir) {
+        seen[f] := true
+        if not has_key(want, f) {
+            append(out, f"{f} was added")
+        } elif crypto.sha256_hex(disk.bytes(f"{dir}/{f}") ?? "") != want[f] or file_info(f"{dir}/{f}").kind != "file" {
+            append(out, f"{f} was changed")
+        }
+    }
+    for f in dict_keys(want) {
+        if not has_key(seen, f) { append(out, f"{f} is missing") }
+    }
+    return out
+}
+
+# Take away packages/NAME, if nothing in it is somebody's own work.
+proc _clear(dir, name) {
+    alloc at := file_info(dir)
+    if at == none { return true }
+    if at.kind == "link" {
+        # what it leads to stays
+        file_remove(dir)
+        return true
+    }
+    alloc mark := at.kind == "dir" ? _marked(dir) : none
+    if mark == none { panic(f"{dir} was not put there by omg-pkg, so it is left alone; move it away") }
+    if mark.hash != "copy" {
+        alloc d := differences(dir, mark.files)
+        if length(d) > 0 { panic(f"{dir} is left alone, because somebody worked in it: {d[0]}. Move it away, or use the package from another directory with path in {manifest.FILE}") }
+    }
+    alloc old := disk.aside(path.dirname(dir), f"old-{name}")
+    file_rename(dir, old)
+    files.remove_tree(old)
+    return true
+}
+
+# Put the files of an opened archive into the directory `dir`, all or none.
+proc put(opened, hash, dir) {
+    alloc new := disk.aside(path.dirname(dir), "new")
+    files.remove_tree(new)
+    disk.directory(new)
+    archive.unpack(opened, new)
+    disk.write(f"{new}/{MARK}", _mark(opened.files, hash), none)
+    _clear(dir, path.basename(dir))
+    file_rename(new, dir)
+    return true
+}
+
+# A package that is a directory of this computer: a link to it, so that
+# work in it counts at once. Where there are no links, a copy.
+proc _put_local(x, dir) {
+    # as seen from here, so that it goes on working when both are moved
+    alloc target := relative(dir, x.path)
+    alloc at := file_info(dir)
+    if at != none and at.kind == "link" and link_target(dir) == target { return false }
+    _clear(dir, x.name)
+    try {
+        make_link(target, dir)
+        return true
+    } except { }
+    alloc new := disk.aside(path.dirname(dir), "new")
+    files.remove_tree(new)
+    disk.directory(new)
+    for f in archive.members(x.path, manifest.in_directory(x.path)) {
+        disk.directory(path.dirname(f"{new}/{f}"))
+        disk.write(f"{new}/{f}", disk.bytes(f"{x.path}/{f}"), none)
+    }
+    disk.write(f"{new}/{MARK}", "copy\n", none)
+    file_rename(new, dir)
+    return true
+}
+
+# `to` as seen from the directory that `from` is in.
+proc relative(from, to) {
+    alloc a := path.split_parts(path.dirname(path.normalize(from)))
+    alloc b := path.split_parts(path.normalize(to))
+    alloc i := 0
+    loop i < length(a) and i < length(b) and a[i] == b[i] { i += 1 }
+    if i == 0 { return to }
+    return list_join([*[".." for x in a[i:]], *b[i:]], "/")
+}
+
+proc _packages(dir) { return f"{dir}/packages" }
+
+# Make packages/ what was chosen. `get(x)` gives the bytes of an archive.
+# Gives the names of what is new, and of what went.
+proc fill(p, chosen, get) {
+    alloc dir := _packages(p.dir)
+    alloc new := []
+    alloc gone := []
+    if length(dict_keys(chosen)) > 0 and not is_dir(dir) {
+        disk.directory(dir)
+        # to be fetched, not committed; who wants them committed deletes this
+        disk.write(f"{dir}/.gitignore", "*\n", none)
+    }
+    if not is_dir(dir) { return {new: [], gone: []} }
+    for n in read_dir(dir) {
+        # left over from a run that was cut off
+        if str.starts_with(n, ".new-") or str.starts_with(n, ".old-") { files.remove_tree(f"{dir}/{n}") }
+    }
+    for n in dict_keys(chosen) {
+        alloc x := chosen[n]
+        if x.source == none {
+            if _put_local(x, f"{dir}/{n}") { append(new, f"{n} (a link to {x.path})") }
+            continue
+        }
+        alloc at := file_info(f"{dir}/{n}")
+        if at != none and at.kind == "dir" {
+            alloc mark := _marked(f"{dir}/{n}")
+            if mark != none and mark.hash == x.sha256 { continue }
+        }
+        put(opened(x, get(x)), x.sha256, f"{dir}/{n}")
+        append(new, f"{n} {version.text(x.version)}")
+    }
+    for n in read_dir(dir) {
+        if n[0] == "." or has_key(chosen, n) { continue }
+        alloc link := file_info(f"{dir}/{n}").kind == "link"
+        if not link and _marked(f"{dir}/{n}") == none { continue }
+        _clear(f"{dir}/{n}", n)
+        append(gone, n)
+    }
+    return {new: new, gone: gone}
+}
+
+# What is in the archive of the entry x, which has to be what x says.
+proc opened(x, b) {
+    alloc full := f"{x.name} {version.text(x.version)}"
+    alloc o := archive.open(b, full)
+    alloc m := o.manifest
+    if m.name != x.name or m.version != x.version { panic(f"the archive of {full} holds {m.name} {version.text(m.version)}") }
+    alloc needs := {}
+    for n in dict_keys(m.needs) { needs[n] := m.needs[n].version }
+    if needs != x.needs { panic(f"the archive of {full} needs other packages than the list says") }
+    return o
+}
+
+# Everything that `omg-pkg fetch` does. `options` as for choose, and omg,
+# the version of the toolchain.
+proc fetch(p, options) {
+    alloc chosen := choose(p, options)
+    for n in dict_keys(chosen) { check_omg(f"{n} needs", chosen[n].omg, options.omg) }
+    check_omg("this project needs", p.manifest.omg, options.omg)
+    alloc done := fill(p, chosen, proc(x) {
+        alloc s := has_key(p.manifest.sources, x.source) ? placed(p.dir, p.manifest.sources[x.source]) : none
+        return source.archive_of(s, x, options.offline)
+    })
+    if not options.locked { write_lock(p.dir, chosen) }
+    done.chosen := chosen
+    return done
+}
+
+# `there`: the version of omg, or none when that is not known.
+proc check_omg(who, need, there) {
+    if need != none and there != none and version.compare(there, need) < 0 {
+        panic(f"{who} omg {version.as_need(need)} or later, and this is {version.text(there)}")
+    }
+    return true
+}
+
+# --- looking whether everything is right ------------------------------------------------------------
+
+# The packages that a file imports.
+proc _imports(text) {
+    alloc out := []
+    for l in str.split_lines(text) {
+        l := str.trim(l)
+        if not str.starts_with(l, "import \"packages/") { continue }
+        alloc rest := l[17:]
+        alloc end := 0
+        loop end < length(rest) and not (rest[end] in "/\"") { end += 1 }
+        append(out, rest[:end])
+    }
+    return out
+}
+
+proc _check_imports(who, m, list, text_of, out) {
+    for f in list {
+        if not str.ends_with(f, ".omg") { continue }
+        for n in _imports(text_of(f)) {
+            if not has_key(m.needs, n) and n != m.name {
+                append(out, f"{who}{f} imports packages/{n}, and {n} is not in [needs]")
+            }
+        }
+    }
+    return true
+}
+
+# What is wrong with the files of the project itself, as a list of lines.
+proc own_faults(p) {
+    alloc out := []
+    alloc own := archive.members(p.dir, p.manifest)
+    _check_imports("", p.manifest, own, proc(f) { return disk.text(f"{p.dir}/{f}") ?? "" }, out)
+    for n in dict_keys(p.manifest.programs) {
+        if not p.manifest.programs[n].file in own { append(out, f"the program {n} is made from {p.manifest.programs[n].file}, which is not there") }
+    }
+    return out
+}
+
+# The same with everything that it uses.
+proc check(p, options) {
+    alloc out := own_faults(p)
+    alloc dir := _packages(p.dir)
+    alloc chosen := none
+    try {
+        chosen := choose(p, {locked: true, offline: options.offline, fresh: false})
+    } except e {
+        append(out, disk.why(e))
+        return out
+    }
+    for n in dict_keys(chosen) {
+        alloc x := chosen[n]
+        if not is_dir(f"{dir}/{n}") {
+            append(out, f"packages/{n} is not there; omg-pkg fetch gets it")
+            continue
+        }
+        if x.source == none { continue }
+        alloc s := has_key(p.manifest.sources, x.source) ? placed(p.dir, p.manifest.sources[x.source]) : none
+        alloc o := opened(x, source.archive_of(s, x, options.offline))
+        alloc want := {}
+        alloc texts := {}
+        for f in o.files {
+            want[f[0]] := crypto.sha256_hex(f[1])
+            texts[f[0]] := f[1]
+        }
+        for d in differences(f"{dir}/{n}", want) { append(out, f"packages/{n}: {d}") }
+        _check_imports(f"packages/{n}/", o.manifest, dict_keys(want), proc(f) { return bytes_to_string(texts[f]) }, out)
+    }
+    if is_dir(dir) {
+        for n in read_dir(dir) {
+            if n[0] != "." and not has_key(chosen, n) { append(out, f"packages/{n} is not in {manifest.FILE}") }
+        }
+    }
+    return out
+}
