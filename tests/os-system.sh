@@ -73,8 +73,12 @@ mkdir "$OSS_W/songs" "$OSS_W/silence"
 "$OMG_NATIVE" --build tools/unix/sleep.omg "$OSS_W/sleep" > /dev/null
 "$OMG_NATIVE" --build tests/os-system/as.omg "$OSS_W/as" > /dev/null
 "$OMG_NATIVE" --build tests/desktop/hang.omg "$OSS_W/hang" > /dev/null
+"$OMG_NATIVE" --build tests/fixtures/os/usb_wifi.omg "$OSS_W/usb_wifi" > /dev/null
+"$OMG_NATIVE" --build tests/wifi/point.omg "$OSS_W/wifi-point" > /dev/null
+# as long as the maker's file for that adapter, and nothing else of it
+{ printf '\x08\xb0\0\0\0\x04\0\0'; head -c 46112 /dev/urandom; } > "$OSS_W/mt7601u.bin"
 oss_said=$("$OMG_NATIVE" tools/os/build_system.omg --omg "$OMG_NATIVE" \
-    --add "$OSS_W/pattern=check/pattern" --add "$OSS_W/songs=check/songs" --add "$OSS_W/silence=check/silence" --add tests/films/film.mkv=check/film.mkv --add "$OSS_W/sleep=check/sleep-long" --add "$OSS_W/as=check/as" --add "$OSS_W/hang=check/hang" --add tests/os-system/inside.sh=check/inside.sh --add tests/unix/files.sh=check/files.sh \
+    --add "$OSS_W/pattern=check/pattern" --add "$OSS_W/songs=check/songs" --add "$OSS_W/silence=check/silence" --add tests/films/film.mkv=check/film.mkv --add "$OSS_W/sleep=check/sleep-long" --add "$OSS_W/as=check/as" --add "$OSS_W/hang=check/hang" --add "$OSS_W/mt7601u.bin=usr/lib/firmware/mt7601u.bin" --add tests/os-system/inside.sh=check/inside.sh --add tests/unix/files.sh=check/files.sh \
     --add tests/os-system/check.toml=etc/services/check.toml --add tests/os-system/desktop.toml=etc/services/desktop.toml \
     "$OSS_W/os" 2>&1)
 assert_eq "the disk is built" "0" "$?"
@@ -248,7 +252,7 @@ assert_eq "the commands about files do what GNU's do on Linux" "" \
 assert_eq "a program compiled on OMG OS runs there" "compiled here: 42" "$(oss_file check/hello.out)"
 assert_eq "it says what it is" "OMG-OS" "$(oss_file check/uname.out)"
 assert_eq "each program runs as who it should" \
-    "ada:edit ada:omg-desktop ada:omg-shell ada:settings root:init root:omg-login root:omg-power sound:soundd" \
+    "ada:edit ada:omg-desktop ada:omg-shell ada:settings root:init root:omg-login root:omg-power root:omg-wifi sound:soundd" \
     "$(oss_file check/running | grep -v 'sys/\| ps$\| sh$\| as$\| sleep$' | sed 's/  */:/' | LC_ALL=C sort -u | tr '\n' ' ' | sed 's/ $//')"
 assert_contains "how loud the sound was is known when it starts again" '"left":65536,"right":65536,"muted":false' "$(oss_file var/lib/sound/cards.json)"
 assert_eq "what somebody may not do" "$(cat tests/os-system/ada.expected)" "$(oss_file check/ada.out)"
@@ -293,9 +297,17 @@ if [ -z "$OSS_OVMF" ]; then
     end_suite
 fi
 # This time everything is typed on a USB keyboard, which has keys for the volume, too, and
-# the computer is a notebook with a battery (tests/power/qemu.asl).
-oss_start uefi -bios "$OSS_OVMF" -device qemu-xhci -device usb-kbd -acpitable file=tests/power/qemu.aml \
-    -device intel-hda -device hda-output,audiodev=snd0 -audiodev none,id=snd0
+# the computer is a notebook with a battery (tests/power/qemu.asl), and with an adapter for
+# wireless networks that a program imitates, like the access point.
+oss_start uefi -bios "$OSS_OVMF" -device qemu-xhci,id=usb -device usb-kbd -acpitable file=tests/power/qemu.aml \
+    -device intel-hda -device hda-output,audiodev=snd0 -audiodev none,id=snd0 \
+    -chardev "socket,id=adapter,server=on,wait=off,path=$OSS_W/adapter.sock" -device usb-redir,chardev=adapter,bus=usb.0
+for ((oss_i = 0; oss_i < 100; oss_i++)); do [ -S "$OSS_W/adapter.sock" ] && break; sleep 0.1; done
+oss_port=$((12000 + ($$ * 17 + RANDOM) % 7000))
+"$OSS_W/usb_wifi" "$OSS_W/adapter.sock" "$oss_port" quiet > "$OSS_W/adapter" 2>&1 &
+mkfifo "$OSS_W/point.do"
+"$OSS_W/wifi-point" "$oss_port" Home wpa2/wpa3 "a good password" 6 < "$OSS_W/point.do" > "$OSS_W/point" 2>&1 &
+exec 8> "$OSS_W/point.do"
 oss_check "note: written Here" "what was saved is there after a restart"
 oss_check login "now it asks for a password"
 oss_keys e n g i n e ret
@@ -303,6 +315,17 @@ oss_check desktop "the desktop comes up there too"
 oss_keys volumedown volumedown
 oss_check softer "the volume keys of a USB keyboard change the volume"
 oss_check battery "the battery is in the bar"
+oss_check joined "she joins a wireless network, and the bar says so"
+for ((oss_i = 0; oss_i < OSS_TIMEOUT * 10; oss_i++)); do
+    grep -q '^\[OMG-OS\] At rest' "$OSS_LOG" && break
+    sleep 0.1
+done
+oss_keys shift
+oss_check "joined again" "when the computer has rested, it joins it again"
+assert_eq "the access point has seen both, and that it left" "is in, leaves, is in" \
+    "$(sed -n 's/^[0-9a-f]* \(is in\|leaves\)$/\1/p' "$OSS_W/point" | tr '\n' ',' | sed 's/,$//; s/,/, /g')"
+assert_eq "and nobody has treated the adapter badly" "" "$(grep complaint "$OSS_W/adapter")"
+exec 8>&-
 echo system_powerdown 2> /dev/null >&9
 for ((oss_i = 0; oss_i < OSS_TIMEOUT * 10; oss_i++)); do
     kill -0 "$OSS_PID" 2> /dev/null || break
