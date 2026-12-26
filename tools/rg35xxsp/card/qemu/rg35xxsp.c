@@ -11,6 +11,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
+#include "qemu/bcd.h"
 #include "qemu/units.h"
 #include "qemu/error-report.h"
 #include "qemu/log.h"
@@ -33,6 +34,7 @@
 #include "system/block-backend.h"
 #include "system/blockdev.h"
 #include "system/reset.h"
+#include "system/rtc.h"
 #include "system/runstate.h"
 #include "system/system.h"
 #include "target/arm/arm-powerctl.h"
@@ -134,6 +136,43 @@ static void pmic_class(ObjectClass *c, const void *d)
 {
     I2CSlaveClass *k = I2C_SLAVE_CLASS(c);
     k->event = pmic_event; k->recv = pmic_recv; k->send = pmic_send;
+}
+
+/* === The clock chip (PCF8563): the time of -rtc, and it takes another ======= */
+
+typedef struct { I2CSlave i2c; uint8_t regs[16], ptr, count; time_t offset; } ClockChip;
+#define TYPE_CLOCK "rg35xxsp_pcf8563"
+DECLARE_INSTANCE_CHECKER(ClockChip, CLOCKCHIP, TYPE_CLOCK)
+
+static int clock_event(I2CSlave *i, enum i2c_event e)
+{
+    ClockChip *c = CLOCKCHIP(i);
+    c->count = 0;
+    if (e == I2C_START_RECV) {
+        struct tm t;
+        qemu_get_timedate(&t, c->offset);
+        c->regs[2] = to_bcd(t.tm_sec); c->regs[3] = to_bcd(t.tm_min); c->regs[4] = to_bcd(t.tm_hour);
+        c->regs[5] = to_bcd(t.tm_mday); c->regs[6] = t.tm_wday; c->regs[7] = to_bcd(t.tm_mon + 1); c->regs[8] = to_bcd(t.tm_year % 100);
+    }
+    return 0;
+}
+static uint8_t clock_recv(I2CSlave *i) { ClockChip *c = CLOCKCHIP(i); return c->regs[c->ptr++ & 15]; }
+static int clock_send(I2CSlave *i, uint8_t v)
+{
+    ClockChip *c = CLOCKCHIP(i);
+    if (c->count++ == 0) { c->ptr = v; return 0; }
+    c->regs[c->ptr & 15] = v;
+    if ((c->ptr++ & 15) == 8) {
+        struct tm t = { .tm_sec = from_bcd(c->regs[2] & 0x7f), .tm_min = from_bcd(c->regs[3] & 0x7f), .tm_hour = from_bcd(c->regs[4] & 0x3f),
+            .tm_mday = from_bcd(c->regs[5] & 0x3f), .tm_mon = from_bcd(c->regs[7] & 0x1f) - 1, .tm_year = 100 + from_bcd(v) };
+        c->offset = qemu_timedate_diff(&t);
+    }
+    return 0;
+}
+static void clock_class(ObjectClass *o, const void *d)
+{
+    I2CSlaveClass *k = I2C_SLAVE_CLASS(o);
+    k->event = clock_event; k->recv = clock_recv; k->send = clock_send;
 }
 
 /* === Memory: right only with the right kind, voltage and shape ============ */
@@ -533,6 +572,7 @@ static void sp_init(MachineState *m)
     sysbus_mmio_map(SYS_BUS_DEVICE(&s->r_i2c), 0, 0x07081400);
     sysbus_connect_irq(SYS_BUS_DEVICE(&s->r_i2c), 0, s->spi[105]);
     s->pmic = i2c_slave_create_simple(I2C_BUS(qdev_get_child_bus(DEVICE(&s->r_i2c), "i2c")), TYPE_PMIC, 0x34);
+    i2c_slave_create_simple(I2C_BUS(qdev_get_child_bus(DEVICE(&s->r_i2c), "i2c")), TYPE_CLOCK, 0x51);
 
     object_initialize_child(OBJECT(m), "pit", &s->pit, TYPE_AW_A10_PIT);
     object_property_set_int(OBJECT(&s->pit), "clk0-freq", 32768, &error_fatal);
@@ -585,6 +625,7 @@ static void sp_class(ObjectClass *c, const void *d)
 
 static const TypeInfo sp_types[] = {
     { .name = TYPE_PMIC, .parent = TYPE_I2C_SLAVE, .instance_size = sizeof(Pmic), .instance_init = pmic_init, .class_init = pmic_class },
+    { .name = TYPE_CLOCK, .parent = TYPE_I2C_SLAVE, .instance_size = sizeof(ClockChip), .class_init = clock_class },
     { .name = TYPE_SP, .parent = TYPE_MACHINE, .instance_size = sizeof(Sp), .class_init = sp_class,
       .interfaces = arm_aarch64_machine_interfaces },
 };
