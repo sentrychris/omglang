@@ -13,6 +13,9 @@ goes on with the result when it begins with a sign such as `+`.
 Numbers are exact: 0.1 + 0.2 is 0.3. `=` stands before a result that is exactly that,
 and `≈` before one that is rounded.
 
+Where people write `1,5` for one and a half, as in French, the calculator does too. Then a
+`;` stands between the numbers for a function: `root(27; 3)`.
+
 - `Ctrl+1`, `Ctrl+2`, `Ctrl+3`: simple keys, functions, keys for programmers
 - `Up`, `Down`: earlier sums
 - `Ctrl+C`: copies the result
