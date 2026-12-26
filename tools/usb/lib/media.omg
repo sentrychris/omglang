@@ -1,0 +1,1107 @@
+;;;omg
+# tools/usb/lib/media.omg: the files on a camera or a phone, by their paths
+#
+#     alloc m := media.Media(c, {
+#         begun: proc() { ... },              # its files can be used
+#         say: proc(text) { ... },            # something that a person has to know or do
+#     }, "/tmp")
+#
+# `c` is a connection that has begun (ptp.omg). The first part of a path is the name of a
+# card or store in the device: "SD card/DCIM/a.jpg". Its procs are those that
+# tools/folders/lib/tree.omg wants of the other side, and call `then(fault, value)`, with a
+# number of Linux as the fault.
+#
+# A device knows its files by numbers and says what is in a folder with one question for
+# each file, or on phones with one for all. So a folder is asked about once. After that only
+# the numbers in it are asked for, and what is new among them; the device also says when
+# something comes or goes.
+#
+# PTP has no way to change a part of a file. Phones with Android have, and there a file grows
+# as it is written. For others it is collected in a file without a name below `room` and sent
+# when it is closed. A file that takes the place of another has a name of its own until all of
+# it is there.
+#
+# What there is not: owners, permissions, links, and times that can be set. To set one of
+# these does nothing, and is no error, because `cp -p` and file managers always try.
+
+import "std/bytes" as bytes
+import "std/str" as str
+import "ptp.omg" as ptp
+
+alloc ENOENT := 2                       # as in tools/lib/fuse.omg
+alloc EIO := 5
+alloc EACCES := 13
+alloc EBUSY := 16
+alloc EEXIST := 17
+alloc EXDEV := 18
+alloc ENOTDIR := 20
+alloc EISDIR := 21
+alloc EINVAL := 22
+alloc EFBIG := 27
+alloc ENOSPC := 28
+alloc EROFS := 30
+alloc ENAMETOOLONG := 36
+alloc ENOTEMPTY := 39
+alloc EOPNOTSUPP := 95
+
+alloc FRESH := 2_000                    # ms for which the numbers in a folder are believed
+alloc FRESH_TOLD := 60_000              # the same on a device that says when they change
+alloc FEW := 8                          # new files in a folder that are asked about one by one
+alloc WAIT := 1_500                     # ms between questions whether a phone is unlocked
+alloc TIMES := 20                       # how often it is asked for a card that gives no answer
+alloc CARDS := 64                       # more than any device has
+alloc HUGE := 1 << 50                   # a size from here on means that it does not know
+alloc PIECE := 1 << 20                  # of a file, when all of it is sent or fetched
+alloc AT_ONCE := 16                     # questions about files that stand in the line together
+
+alloc P_STORE := 0xDC01                 # what a phone knows of a file
+alloc P_KIND := 0xDC02
+alloc P_PROTECTED := 0xDC03
+alloc P_SIZE := 0xDC04
+alloc P_NAME := 0xDC07
+alloc P_MADE := 0xDC08
+alloc P_CHANGED := 0xDC09
+alloc P_PARENT := 0xDC0B
+alloc TOP := 0xFFFFFFFF                 # the folder of what is in no folder
+alloc ANY := 0xFFFFFFFF
+
+class Media {
+    proc init(c, on, room) {
+        self.c := c
+        self.on := on
+        self.room := room
+        self.stores := none             # [{number, name, may, total, free}]
+        self.things := {}               # what is known, by number
+        self.folders := {}              # and what is in a folder: see _folder
+        self.told := false              # the device has said once that something changed
+        self.at := none                 # when it is asked again whether it is unlocked
+        self.said := false
+        self.looks := 0                 # how often it was asked without a good answer
+        self.era := 0                   # grows when a card goes: answers from before are void
+        self.drafts := 0
+        self.others := 0                # names for the time between
+        self.began := time_ms()
+        self._look()
+    }
+
+    # --- the cards ---
+
+    proc _look() {
+        self.at := none
+        return self._certain(ptp.STORES, [], none, proc(code, values, b) {
+            alloc list := none
+            if code == ptp.OK { try { list := ptp.Reader(b).list32() } except e { list := none } }
+            if list == none and self.stores != none { return self._look_again() }
+            # One that is not in there has nothing in its lower half.
+            list := list == none ? [] : [n for n in list if n & 0xFFFF != 0][:CARDS]
+            if length(list) > 0 { return self._know(list) }
+            if self.stores == none {
+                if not self.said {
+                    self.said := true
+                    self.on.say(self.c.about.by == 6 ? "Unlock the phone, and allow it to give files to this computer." : "There is no card in the camera.")
+                }
+            } else {
+                for s in self.stores { self._lose(s.number) }
+                self.stores := []
+            }
+            # Not all say when there is one.
+            self.at := clock_ms() + WAIT
+            return none
+        })
+    }
+    proc _look_again() {
+        self.looks += 1
+        if self.looks < TIMES { self.at := clock_ms() + WAIT }
+        return none
+    }
+    proc _know(list) {
+        alloc found := []
+        alloc left := [length(list)]
+        alloc unsure := [false]
+        for number in list {
+            self._certain(ptp.ABOUT_STORE, [number], none, proc(code, values, b) {
+                if code == ptp.OK {
+                    try { append(found, {number: number, **ptp.read_store(b)}) } except e { code := ptp.WRONG }
+                }
+                if code != ptp.OK and code != ptp.NO_STORE and code != ptp.NO_STORE_NOW {
+                    unsure[0] := true
+                    # What was known of it is still good.
+                    if self.stores != none { for s in self.stores { if s.number == number { append(found, s) } } }
+                }
+                left[0] -= 1
+                if left[0] > 0 { return none }
+                if unsure[0] { self._look_again() } else { self.looks := 0 }
+                alloc first := self.stores == none
+                if first and length(found) == 0 {
+                    self.at := clock_ms() + WAIT
+                    return none
+                }
+                alloc names := {}
+                for s in found {
+                    s.name := _only(names, _fit(s.name == "" ? "Card" : s.name))
+                    names[s.name] := true
+                }
+                if not first { for s in self.stores { if length([x for x in found if x.number == s.number]) == 0 { self._lose(s.number) } } }
+                self.stores := found
+                return first ? self.on.begun() : none
+            })
+        }
+        return none
+    }
+    # A card has gone: the next one can have the same numbers for other files. 0 stands for all.
+    proc _lose(store) {
+        self.era += 1
+        for key, t in {**self.things} {
+            if store != 0 and t.store != store { continue }
+            if t.file != none { t.file.lost := true }
+            dict_delete(self.things, key)
+        }
+        for key, f in {**self.folders} { if store == 0 or f.store == store { dict_delete(self.folders, key) } }
+        return none
+    }
+
+    # --- the folders ---
+
+    # {things: {name: thing}, list: [thing], until, waits: [...]} of a folder. The names are those
+    # that programs see: no two are the same, and each one can be the name of a file. `unknown`
+    # says how many more things there are, about which the device did not answer.
+    proc _folder(store, number) {
+        alloc key := f"{store}/{number}"
+        if not has_key(self.folders, key) { self.folders[key] := {store: store, number: number, names: {}, unknown: 0, until: 0, waits: [], turn: 0} }
+        return self.folders[key]
+    }
+
+    # Call then(fault, folder) when it is known what is in it. `now`: ask the device in any case.
+    proc _fill(f, now, then) {
+        if not now and f.until > clock_ms() { return then(0, f) }
+        append(f.waits, then)
+        if length(f.waits) > 1 { return none }
+        f.turn += 1
+        alloc turn := f.turn
+        alloc era := self.era
+        proc done(fault) {
+            if fault == 0 and era != self.era { fault := EIO }
+            if fault == 0 { f.until := clock_ms() + (self.told and f.unknown == 0 ? FRESH_TOLD : FRESH) }
+            if f.turn != turn { f.until := 0 }          # it has changed meanwhile
+            alloc waits := f.waits
+            f.waits := []
+            for w in waits { w(fault, fault == 0 ? f : none) }
+            return none
+        }
+        return self.c.ask(ptp.THINGS, [f.store, 0, f.number], proc(code, values, b) {
+            if era != self.era { return done(EIO) }
+            alloc numbers := none
+            if code == ptp.OK { try { numbers := ptp.Reader(b).list32() } except e { numbers := none } }
+            if numbers == none { return done(code == ptp.OK ? EIO : fault_of(code)) }
+            alloc new := [n for n in numbers if not has_key(self.things, f"{n}") or self.things[f"{n}"].old]
+            f.unknown := 0
+            proc ask_each(list) {
+                if length(list) == 0 { return self._sort(f, numbers, done) }
+                alloc next := [0]
+                alloc left := [length(list)]
+                proc more() {
+                    if next[0] == length(list) { return none }
+                    alloc number := list[next[0]]
+                    next[0] += 1
+                    return self._learn(number, proc(fault, t) {
+                        if fault != 0 and not has_key(self.things, f"{number}") { f.unknown += 1 }
+                        left[0] -= 1
+                        if left[0] == 0 { return self._sort(f, numbers, done) }
+                        return more()
+                    })
+                }
+                for i in 0..AT_ONCE { more() }
+                return none
+            }
+            if length(new) <= FEW or not self.c.can(ptp.VALUES) { return ask_each(new) }
+            return self.c.ask(ptp.VALUES, [f.number == TOP ? 0 : f.number, 0, ANY, 0, 1], proc(code, values, b) {
+                if era != self.era { return done(EIO) }
+                if code == ptp.OK { try { self._learn_all(ptp.read_values(b)) } except e { code := ptp.WRONG } }
+                return ask_each([n for n in new if not has_key(self.things, f"{n}") or self.things[f"{n}"].old])
+            })
+        })
+    }
+
+    # Give the things in the folder their names.
+    proc _sort(f, numbers, done) {
+        f.names := {}
+        for n in numbers {
+            if not has_key(self.things, f"{n}") { continue }
+            alloc t := self.things[f"{n}"]
+            t.store := f.store
+            t.folder := f.number
+            t.seen := _only(f.names, _fit(t.name))
+            f.names[t.seen] := t
+        }
+        return done(0)
+    }
+
+    proc _thing(number) {
+        alloc key := f"{number}"
+        if not has_key(self.things, key) {
+            self.things[key] := {number: number, store: 0, folder: 0, kind: 0, name: "", seen: "", size: 0, made: none, changed: none, protected: false,
+                old: true, unsized: false, file: none, changing: 0}
+        }
+        return self.things[key]
+    }
+
+    # Ask about one thing. then(fault, thing)
+    proc _learn(number, then) {
+        alloc era := self.era
+        return self._certain(ptp.ABOUT_THING, [number], none, proc(code, values, b) {
+            if era != self.era { return then(EIO, none) }
+            alloc i := none
+            if code == ptp.OK { try { i := ptp.read_thing(b) } except e { i := none } }
+            if i == none {
+                if code == ptp.NO_THING { self._forget(number) }
+                return then(code == ptp.OK ? EIO : fault_of(code), none)
+            }
+            alloc t := self._thing(number)
+            for k in ["kind", "name", "protected", "made", "changed"] { t[k] := i[k] }
+            t.old := false
+            # While it is being written we know better.
+            if t.changing > 0 { return then(0, t) }
+            t.size := i.size
+            t.unsized := i.size == ptp.NO_LENGTH and t.kind != ptp.FOLDER
+            if not t.unsized or not self.c.can(ptp.VALUE) { return then(0, t) }
+            return self._certain(ptp.VALUE, [number, P_SIZE], none, proc(code, values, b) {
+                if code == ptp.OK and length(b) == 8 {
+                    t.size := ptp.Reader(b).u64()
+                    t.unsized := false
+                }
+                return then(0, t)
+            })
+        })
+    }
+
+    # What VALUES says of all in a folder. A thing of which not all is said stays old.
+    proc _learn_all(rows) {
+        alloc now := {}
+        for [number, what, v] in rows {
+            alloc key := f"{number}"
+            if not has_key(now, key) { now[key] := {} }
+            now[key][f"{what}"] := v
+        }
+        for key, v in now {
+            alloc whole := true
+            for k in [P_KIND, P_SIZE, P_NAME] { if not has_key(v, f"{k}") or v[f"{k}"] == none { whole := false } }
+            if not whole { continue }
+            alloc t := self._thing(int(key))
+            t.kind := v[f"{P_KIND}"]
+            t.name := v[f"{P_NAME}"]
+            if t.changing == 0 {
+                t.size := v[f"{P_SIZE}"]
+                t.unsized := false
+            }
+            t.protected := has_key(v, f"{P_PROTECTED}") and v[f"{P_PROTECTED}"] == 1
+            for [name, k] in [["made", P_MADE], ["changed", P_CHANGED]] {
+                t[name] := has_key(v, f"{k}") and v[f"{k}"] != none ? ptp.read_time(v[f"{k}"]) : none
+            }
+            t.old := false
+        }
+        return none
+    }
+    proc _forget(number) {
+        alloc key := f"{number}"
+        if has_key(self.things, key) {
+            alloc t := self.things[key]
+            dict_delete(self.things, key)
+            alloc f := self._folder(t.store, t.folder)
+            _drop(f, t)
+        }
+        return none
+    }
+    proc _stale(f) {
+        f.until := 0
+        f.turn += 1
+        return none
+    }
+
+    # Something went wrong on the way, so nobody knows whether it was done.
+    proc _doubt(t) {
+        t.old := true
+        return self._stale(self._folder(t.store, t.folder))
+    }
+
+    # The device says that something has changed.
+    proc news(code, number) {
+        if code == ptp.ADDED or code == ptp.REMOVED or code == ptp.CHANGED_IT { self.told := true }
+        if code == ptp.ADDED {
+            # It does not say in which folder.
+            for k, f in self.folders { self._stale(f) }
+        } elif code == ptp.REMOVED {
+            self._forget(number)
+        } elif code == ptp.CHANGED_IT {
+            if has_key(self.things, f"{number}") { self._doubt(self.things[f"{number}"]) }
+        } elif code == ptp.STORE_ADDED or code == ptp.STORE_REMOVED {
+            self._lose(number)
+            self.looks := 0
+            self._look()
+        }
+        return none
+    }
+
+    # --- paths ---
+
+    # then(fault, {store, thing}): both none for "", and only the store for one of the cards.
+    proc _find(path, then) {
+        if path == "" { return then(0, {store: none, thing: none}) }
+        alloc parts := str.split(path, "/")
+        alloc store := none
+        for s in self.stores { if s.name == parts[0] { store := s } }
+        if store == none { return then(ENOENT, none) }
+        proc step(i, thing) {
+            if i == length(parts) { return then(0, {store: store, thing: thing}) }
+            if thing != none and thing.kind != ptp.FOLDER { return then(ENOTDIR, none) }
+            alloc f := self._folder(store.number, thing == none ? TOP : thing.number)
+            alloc before := f.until
+            return self._fill(f, false, proc(fault, f) {
+                if fault != 0 { return then(fault, none) }
+                if has_key(f.names, parts[i]) { return step(i + 1, f.names[parts[i]]) }
+                return then(ENOENT, none)
+            })
+        }
+        return step(1, none)
+    }
+    # then(fault, {store, folder, name, thing}): where it is or would be; `thing` is none when it
+    # is not there.
+    proc _place(path, then) {
+        alloc cut := str.last_index_of(path, "/")
+        if cut < 0 { return then(EACCES, none) }                    # the cards are as they are
+        return self._find(path[0:cut], proc(fault, at) {
+            if fault != 0 { return then(fault, none) }
+            if at.thing != none and at.thing.kind != ptp.FOLDER { return then(ENOTDIR, none) }
+            alloc name := path[cut + 1:]
+            return self._fill(self._folder(at.store.number, at.thing == none ? TOP : at.thing.number), false, proc(fault, f) {
+                if fault != 0 { return then(fault, none) }
+                return then(0, {store: at.store, folder: f, name: name, thing: has_key(f.names, name) ? f.names[name] : none})
+            })
+        })
+    }
+
+    proc _facts(store, t) {
+        alloc writes := store != none and store.may == 0 and self.c.can(ptp.SEND)
+        # Files can go from a folder also where none can be put.
+        alloc folder := writes or (store != none and store.may != 1 and self.c.can(ptp.REMOVE)) ? 0o755 : 0o555
+        # The device itself and its cards have no time.
+        alloc when := (t == none ? self.began : t.changed != none ? t.changed : t.made != none ? t.made : self.began) * 1_000_000
+        if t == none or t.kind == ptp.FOLDER { return {kind: "dir", size: 4096, mode: folder, atime: when, mtime: when, ctime: when} }
+        # Where only whole files can be sent, a program sees what others have written before that.
+        return {kind: "file", size: _has_draft(t) ? t.file.draft.size : t.size, mode: writes and not t.protected ? 0o644 : 0o444, atime: when, mtime: when, ctime: when}
+    }
+
+    # --- what tree.omg asks ---
+
+    proc list(path, then) {
+        if path == "" { return then(0, [{name: s.name, **self._facts(s, none)} for s in self.stores]) }
+        return self._find(path, proc(fault, at) {
+            if fault != 0 { return then(fault, none) }
+            if at.thing != none and at.thing.kind != ptp.FOLDER { return then(ENOTDIR, none) }
+            return self._fill(self._folder(at.store.number, at.thing == none ? TOP : at.thing.number), false, proc(fault, f) {
+                if fault != 0 { return then(fault, none) }
+                alloc out := []
+                for name, t in f.names { append(out, {name: name, **self._facts(at.store, t)}) }
+                return then(0, out)
+            })
+        })
+    }
+
+    proc about(path, then) {
+        return self._find(path, proc(fault, at) {
+            if fault != 0 { return then(fault, none) }
+            if at.thing == none or not at.thing.old or _has_draft(at.thing) { return then(0, self._facts(at.store, at.thing)) }
+            return self._learn(at.thing.number, proc(fault, t) { return fault != 0 ? then(fault, none) : then(0, self._facts(at.store, t)) })
+        })
+    }
+
+    proc space(then) {
+        alloc left := [length(self.stores)]
+        if left[0] == 0 { return then(0, {total: 0, used: 0, free: 0, files: 0, files_free: 0}) }
+        for s in self.stores {
+            self.c.ask(ptp.ABOUT_STORE, [s.number], proc(code, values, b) {
+                if code == ptp.OK {
+                    try {
+                        alloc i := ptp.read_store(b)
+                        s.total := i.total
+                        s.free := i.free
+                    } except e { code := ptp.WRONG }
+                }
+                left[0] -= 1
+                if left[0] > 0 { return none }
+                alloc [total, free] := [0, 0]
+                for s in self.stores {
+                    if s.total >= HUGE { continue }
+                    total += s.total
+                    free += s.free < s.total ? s.free : s.total
+                }
+                return then(0, {total: total, used: total - free, free: free, files: 0, files_free: 0})
+            })
+        }
+        return none
+    }
+
+    # Whether something can be put in the place: 0, or why not.
+    proc _may_send(store, name) {
+        if store.may != 0 or not self.c.can(ptp.SEND) or not self.c.can(ptp.SEND_ABOUT) { return EROFS }
+        return ptp.text(name) == none ? ENAMETOOLONG : 0
+    }
+    proc _can_change() { return self.c.can(ptp.SEND_PART) and self.c.can(ptp.CHANGE) and self.c.can(ptp.CHANGED) and self.c.can(ptp.CUT) }
+
+    # Send what is described first and then its bytes, {size, read}. then(fault, thing)
+    proc _put(f, name, kind, source, then) {
+        alloc size := source == none ? 0 : source.size
+        alloc b := ptp.write_thing(f.store, kind, size, f.number == TOP ? 0 : f.number, name, time_ms())
+        if b == none { return then(ENAMETOOLONG, none) }
+        return self.c.ask_with(ptp.SEND_ABOUT, [f.store, f.number], b, none, proc(code, values, _) {
+            if code != ptp.OK or length(values) < 3 {
+                self._stale(f)
+                return then(code != ptp.OK ? fault_of(code) : EIO, none)
+            }
+            alloc number := values[2]
+            proc done() {
+                alloc t := self._thing(number)
+                t.store := f.store
+                t.folder := f.number
+                t.kind := kind
+                t.name := name
+                t.seen := name
+                t.size := size
+                t.unsized := false
+                t.changed := time_ms()
+                t.old := false
+                f.names[name] := t
+                f.turn += 1             # whoever is asking what is in it asks once more
+                return then(0, t)
+            }
+            if source == none { return done() }
+            # Nothing may come in between: the device knows only what was described last.
+            return self.c.ask_now(ptp.SEND, [], source, proc(code, values, _) {
+                if code == ptp.OK { return done() }
+                # What is there of it is of no use.
+                self.c.ask(ptp.REMOVE, [number, 0], proc(code, values, _) { return none })
+                self._stale(f)
+                return then(fault_of(code), none)
+            })
+        })
+    }
+
+    # When the answer got lost it is asked again, for what can be done twice without harm.
+    proc _certain(what, values, out, then) { return self._tried(3, what, values, out, then) }
+    proc _tried(tries, what, values, out, then) {
+        return self.c.ask_with(what, values, out, none, proc(code, got, b) {
+            return code == ptp.WRONG and tries > 1 ? self._tried(tries - 1, what, values, out, then) : then(code, got, b)
+        })
+    }
+
+    proc _remove(t, then) {
+        # It may be gone already, and its number that of another one.
+        alloc key := f"{t.number}"
+        if not has_key(self.things, key) or self.things[key].seen != t.seen or self.things[key].folder != t.folder { return then(ENOENT) }
+        return self._certain(ptp.REMOVE, [t.number, 0], none, proc(code, values, _) {
+            if code != ptp.OK and code != ptp.NO_THING {
+                self._doubt(t)
+                return then(fault_of(code))
+            }
+            alloc f := self._folder(t.store, t.folder)
+            self._forget(t.number)
+            f.turn += 1
+            return then(0)
+        })
+    }
+
+    # A name for the time between: short enough, and nobody else has it, nor had it since we are
+    # here, because of what is there after an answer got lost we may not know.
+    proc _other_name(f, name) {
+        loop 1 {
+            self.others += 1
+            alloc other := f"{name[0:200]}.{self.others}.part"
+            if not _taken(f, other) { return other }
+        }
+    }
+    proc _call(t, name, then) {
+        alloc b := ptp.text(name)
+        if b == none { return then(ENAMETOOLONG) }
+        if not self.c.can(ptp.SET_VALUE) { return then(EXDEV) }
+        return self._certain(ptp.SET_VALUE, [t.number, P_NAME], b, proc(code, values, _) {
+            if code != ptp.OK {
+                self._doubt(t)
+                return then(fault_of(code))
+            }
+            t.name := name
+            self._named(t, name)
+            return then(0)
+        })
+    }
+
+    # --- open files ---
+
+    # A handle is {file, how, changing, fault, broken}, and all handles of one thing have the
+    # same `file`: {thing, store, name, draft, dirty, before, unnamed, users, sending, waits,
+    # gone, lost}. On a device that takes files only as a whole, `draft` is what programs see, `dirty` says
+    # that the device does not have it yet, `before` are the things it takes the place of, and
+    # `unnamed` that it has the name for the time between. `gone` is one that was removed, and
+    # `lost` one whose card was taken out.
+    proc open(path, how, then) {
+        return self._place(path, proc(fault, at) {
+            if fault != 0 { return then(fault == EACCES ? EISDIR : fault, none) }
+            alloc t := at.thing
+            if t != none and t.kind == ptp.FOLDER { return then(EISDIR, none) }
+            if t == none and not how.create { return then(ENOENT, none) }
+            if t != none and how.create and how.new { return then(EEXIST, none) }
+            # Whoever only reads can still want a file to be empty first.
+            if how.write or how.empty or t == none {
+                alloc no := self._may_send(at.store, at.name)
+                if no != 0 { return then(no, none) }
+                if t != none and t.protected { return then(EACCES, none) }
+            }
+            if t == none {
+                # It is there for others as soon as it is made, as everywhere.
+                return self._put(at.folder, at.name, _kind_of(at.name), _nothing(), proc(fault, t) {
+                    if fault != 0 { return then(fault, none) }
+                    alloc h := self._use(t, at.store, how)
+                    return then(0, [h, self._now(h)])
+                })
+            }
+            if t.old and not _has_draft(t) {
+                return self._learn(t.number, proc(fault, t) { return fault != 0 ? then(fault, none) : self.open(path, how, then) })
+            }
+            alloc h := self._use(t, at.store, how)
+            proc ready(fault) {
+                return fault != 0 ? self.close(h, proc(f, v) { return then(fault, none) }) : then(0, [h, self._now(h)])
+            }
+            if how.empty and self._now(h).size != 0 { return self._resize(h, 0, ready) }
+            # So large that it does not say how large. A program that is told a wrong size would
+            # leave out what is behind it, so all of it is fetched first.
+            return t.unsized and not _has_draft(t) ? self._fetch(h.file, ready) : ready(0)
+        })
+    }
+    proc _use(t, store, how) {
+        if t.file == none { t.file := {thing: t, store: store, name: t.seen, draft: none, dirty: false, before: [], unnamed: false, users: 0, sending: false, waits: [], gone: false, lost: false} }
+        t.file.users += 1
+        return {file: t.file, how: how, changing: false, fault: 0, broken: false}
+    }
+    proc _now(h) { return self._facts(h.file.store, h.file.thing) }
+
+    proc read(h, at, n, then) {
+        if h.file.draft != none { return then(0, h.file.draft.read(at, n)) }
+        if h.file.lost { return then(EIO, none) }
+        alloc t := h.file.thing
+        if at >= t.size { return then(0, to_bytes([])) }
+        if n > t.size - at { n := t.size - at }
+        alloc got := []
+        proc ask(at, n) {
+            alloc wide := self.c.can(ptp.GET_PART_64)
+            return self.c.ask(wide ? ptp.GET_PART_64 : ptp.GET_PART, wide ? [t.number, at & 0xFFFFFFFF, at >> 32, n] : [t.number, at, n], proc(code, values, b) {
+                if code != ptp.OK { return then(fault_of(code), none) }
+                append(got, b)
+                # Fewer than there should be: the rest is asked for, but not for ever.
+                if length(b) < n and length(b) > 0 { return ask(at + length(b), n - length(b)) }
+                return then(0, length(got) == 1 ? got[0] : bytes.concat(got))
+            })
+        }
+        if self.c.can(ptp.GET_PART_64) or (self.c.can(ptp.GET_PART) and at + n <= 0xFFFFFFFF) { return ask(at, n) }
+        # Only as a whole.
+        return self._fetch(h.file, proc(fault) { return fault != 0 ? then(fault, none) : then(0, h.file.draft.read(at, n)) })
+    }
+
+    # All of it, into a draft that everybody has from then on.
+    proc _fetch(f, then) {
+        if f.draft != none { return then(0) }
+        if f.lost { return then(EIO) }
+        alloc d := self._draft()
+        if d == none { return then(ENOSPC) }
+        if f.thing.size == 0 {
+            f.draft := d
+            return then(0)
+        }
+        alloc bad := [0]
+        return self.c.ask_with(ptp.GET, [f.thing.number], none, proc(b) {
+            if bad[0] == 0 { bad[0] := d.write(d.size, b) }
+            return none
+        }, proc(code, values, b) {
+            if code != ptp.OK or bad[0] != 0 {
+                d.close()
+                return then(code != ptp.OK ? fault_of(code) : bad[0])
+            }
+            if f.thing.unsized {
+                f.thing.size := d.size
+                f.thing.unsized := false
+            }
+            # Somebody else may have been faster, or nobody has it open any more.
+            if f.draft == none and f.users > 0 { f.draft := d } else { d.close() }
+            return then(f.draft == none ? EIO : 0)
+        })
+    }
+    proc _draft() {
+        loop 1 {
+            self.drafts += 1
+            alloc path := f"{self.room}/usb-{getpid()}-{self.drafts}"
+            if file_exists(path) { continue }
+            try { return Draft(path) } except e { return none }
+        }
+    }
+    # Calls `go` when the draft may be changed: not while it is on its way to the device.
+    proc _when_free(f, go) {
+        if not f.sending { return go() }
+        append(f.waits, proc() { return self._when_free(f, go) })
+        return none
+    }
+    # act(draft) changes it and gives 0 or what is wrong. then(fault)
+    proc _edit(f, act, then) {
+        return self._fetch(f, proc(fault) {
+            if fault != 0 { return then(fault) }
+            return self._when_free(f, proc() {
+                alloc fault := act(f.draft)
+                f.dirty := true
+                f.thing.changed := time_ms()
+                return then(fault)
+            })
+        })
+    }
+
+    proc write(h, at, b, then) {
+        if h.fault != 0 { return then(h.fault, none) }
+        if h.file.lost { return then(EIO, none) }
+        if not self._can_change() { return self._edit(h.file, proc(d) { return d.write(at, b) }, proc(fault) { return then(fault, none) }) }
+        # The device does not leave holes.
+        return self._grow(h, at, proc(fault) { return fault != 0 ? then(fault, none) : self._part(h, at, b, then) })
+    }
+    # Put zeros at its end until it is as large as that, one piece after the other, and then
+    # call then(fault). Whoever wants to change the file meanwhile has to wait.
+    proc _grow(h, size, then) {
+        alloc f := h.file
+        return self._when_free(f, proc() {
+            self._change(h)
+            alloc t := f.thing
+            if t.size >= size { return then(h.fault) }
+            f.sending := true
+            proc more(fault, v) {
+                if t.size < size and h.fault == 0 {
+                    return self._part(h, t.size, bytes_repeat(0, size - t.size < PIECE ? size - t.size : PIECE), more)
+                }
+                f.sending := false
+                then(h.fault)
+                return _go_on(f)
+            }
+            return more(0, none)
+        })
+    }
+    proc _part(h, at, b, then) {
+        alloc t := h.file.thing
+        if at + length(b) > t.size { t.size := at + length(b) }
+        return self.c.ask_with(ptp.SEND_PART, [t.number, at & 0xFFFFFFFF, at >> 32, length(b)], b, none, proc(code, values, _) {
+            if code != ptp.OK {
+                h.fault := fault_of(code)
+                h.broken := true
+            }
+            return then(h.fault, none)
+        })
+    }
+    # Say that it is going to be changed, once for all who do.
+    proc _change(h) {
+        if h.changing { return none }
+        h.changing := true
+        alloc t := h.file.thing
+        t.changing += 1
+        t.changed := time_ms()
+        if t.changing > 1 { return none }
+        return self.c.ask(ptp.CHANGE, [t.number], proc(code, values, _) {
+            if code != ptp.OK { h.fault := fault_of(code) }
+            return none
+        })
+    }
+    proc _resize(h, size, then) {
+        if h.file.lost { return then(EIO) }
+        if not self._can_change() {
+            # Nobody needs what is cut off at once.
+            if size == 0 and h.file.draft == none {
+                h.file.draft := self._draft()
+                if h.file.draft == none { return then(ENOSPC) }
+            }
+            return self._edit(h.file, proc(d) { return d.cut(size) }, then)
+        }
+        alloc t := h.file.thing
+        return self._grow(h, size, proc(fault) {
+            if fault != 0 { return then(fault) }
+            t.size := size
+            t.unsized := false
+            return self.c.ask(ptp.CUT, [t.number, size & 0xFFFFFFFF, size >> 32], proc(code, values, _) {
+                if code != ptp.OK {
+                    h.broken := true
+                    return then(fault_of(code))
+                }
+                return then(h.fault)
+            })
+        })
+    }
+
+    # Bring what was written to the device. A program hears of it when it closes the file.
+    proc flush(h, then) {
+        if h.fault != 0 {
+            alloc fault := h.fault
+            h.fault := 0
+            return then(fault, none)
+        }
+        alloc f := h.file
+        if f.lost { return then(f.dirty ? EIO : 0, none) }
+        if f.draft == none or f.gone { return then(0, none) }
+        return self._when_free(f, proc() {
+            f.sending := true
+            proc over(fault) {
+                f.sending := false
+                _go_on(f)
+                return then(fault, none)
+            }
+            return f.dirty and not f.gone ? self._send(f, over) : self._in_place(f, over)
+        })
+    }
+    proc _send(f, then) {
+        alloc old := f.thing
+        alloc folder := self._folder(old.store, old.folder)
+        f.dirty := false
+        proc sent(fault, t) {
+            if fault != 0 {
+                f.dirty := true
+                return then(fault)
+            }
+            t.file := f
+            f.thing := t
+            return self._in_place(f, then)
+        }
+        if self.c.can(ptp.SET_VALUE) {
+            return self._put(folder, self._other_name(folder, f.name), old.kind, f.draft.source(), proc(fault, t) {
+                if fault == 0 {
+                    append(f.before, old)
+                    f.unnamed := true
+                }
+                return sent(fault, t)
+            })
+        }
+        # Without another name for the time between, the old one has to go first.
+        return self._remove(old, proc(fault) {
+            return fault != 0 and fault != ENOENT ? sent(fault, none) : self._put(folder, f.name, old.kind, f.draft.source(), sent)
+        })
+    }
+    # The new one is there: those before go, and it gets its name. That is tried again when the
+    # file is closed, if need be.
+    proc _in_place(f, then) {
+        if length(f.before) > 0 {
+            return self._remove(f.before[0], proc(fault) {
+                if fault != 0 and fault != ENOENT { return then(fault) }
+                list_pop(f.before, 0)
+                return self._in_place(f, then)
+            })
+        }
+        if not f.unnamed or f.gone { return then(0) }
+        self._named(f.thing, f.name)
+        return self._call(f.thing, f.name, proc(fault) {
+            if fault == 0 { f.unnamed := false }
+            return then(fault)
+        })
+    }
+    # From now on it is found under that name.
+    proc _named(t, name) {
+        alloc f := self._folder(t.store, t.folder)
+        _drop(f, t)
+        t.seen := name
+        f.names[name] := t
+        f.turn += 1
+        return none
+    }
+    proc sync(h, then) { return self.flush(h, then) }
+    proc close(h, then) {
+        return self.flush(h, proc(fault, v) {
+            alloc f := h.file
+            alloc t := f.thing
+            f.users -= 1
+            if f.users == 0 {
+                t.file := none
+                for b in f.before { b.file := none }
+                if f.draft != none { f.draft.close() }
+                f.draft := none
+            }
+            # How it is now nobody knows but the device.
+            if h.broken { self._doubt(t) }
+            if h.changing {
+                h.changing := false
+                t.changing -= 1
+                if t.changing == 0 and not f.lost {
+                    return self.c.ask(ptp.CHANGED, [t.number], proc(code, values, _) {
+                        if code != ptp.OK { self._doubt(t) }
+                        return then(code != ptp.OK and fault == 0 ? fault_of(code) : fault, none)
+                    })
+                }
+            }
+            return then(fault, none)
+        })
+    }
+
+    proc set(path, h, want, then) {
+        if h == none and has_key(want, "size") {
+            return self.open(path, {read: true, write: true, create: false, new: false, empty: want.size == 0, mode: 0}, proc(fault, v) {
+                if fault != 0 { return then(fault, none) }
+                return self.set(path, v[0], want, proc(fault, a) {
+                    return self.close(v[0], proc(worse, x) { return fault != 0 or worse != 0 ? then(fault != 0 ? fault : worse, none) : self.about(path, then) })
+                })
+            })
+        }
+        if not has_key(want, "size") { return h == none ? self.about(path, then) : then(0, self._now(h)) }
+        if self._now(h).size == want.size { return then(0, self._now(h)) }
+        return self._resize(h, want.size, proc(fault) { return fault != 0 ? then(fault, none) : then(0, self._now(h)) })
+    }
+
+    # --- names ---
+
+    proc make_dir(path, mode, then) {
+        return self._place(path, proc(fault, at) {
+            if fault != 0 { return then(fault, none) }
+            if at.thing != none { return then(EEXIST, none) }
+            alloc no := self._may_send(at.store, at.name)
+            if no != 0 { return then(no, none) }
+            return self._put(at.folder, at.name, ptp.FOLDER, none, proc(fault, t) { return fault != 0 ? then(fault, none) : then(0, self._facts(at.store, t)) })
+        })
+    }
+    proc make_link(path, target, then) { return then(EOPNOTSUPP, none) }
+    proc link_of(path, then) { return then(EINVAL, none) }
+
+    proc _may_go(at) {
+        if at.thing == none { return ENOENT }
+        if at.store.may == 1 or not self.c.can(ptp.REMOVE) { return EROFS }
+        return at.thing.protected ? EACCES : 0
+    }
+    proc remove(path, then) {
+        return self._place(path, proc(fault, at) {
+            if fault != 0 { return then(fault == EACCES ? EISDIR : fault, none) }
+            alloc no := self._may_go(at)
+            if no == 0 and at.thing.kind == ptp.FOLDER { no := EISDIR }
+            if no != 0 { return then(no, none) }
+            if _is_sent(at.thing) { return self._when_free(at.thing.file, proc() { return self.remove(path, then) }) }
+            return self._remove(at.thing, proc(fault) {
+                if fault == 0 { _is_gone(at.thing) }
+                return then(fault, none)
+            })
+        })
+    }
+    # To remove a folder would remove all that is in it.
+    proc remove_dir(path, then) {
+        return self._place(path, proc(fault, at) {
+            if fault != 0 { return then(fault, none) }
+            alloc no := self._may_go(at)
+            if no == 0 and at.thing.kind != ptp.FOLDER { no := ENOTDIR }
+            if no != 0 { return then(no, none) }
+            return self._empty(at.thing, proc(fault) {
+                if fault != 0 { return then(fault, none) }
+                return self._remove(at.thing, proc(fault) { return then(fault, none) })
+            })
+        })
+    }
+    proc _empty(t, then) {
+        return self._fill(self._folder(t.store, t.number), true, proc(fault, f) {
+            if fault != 0 { return then(fault) }
+            return then(length(f.names) > 0 or f.unknown > 0 ? ENOTEMPTY : 0)
+        })
+    }
+
+    # A device that cannot do it says that they are on two disks, and `mv` copies.
+    proc rename(from, to, keep, then) {
+        return self._place(from, proc(fault, a) {
+            if fault != 0 { return then(fault, none) }
+            alloc no := self._may_go(a)
+            if no != 0 { return then(no, none) }
+            return self._place(to, proc(fault, b) {
+                if fault != 0 { return then(fault, none) }
+                alloc no := self._may_send(b.store, b.name)
+                if no != 0 { return then(no, none) }
+                alloc t := a.thing
+                alloc old := b.thing
+                if old != none and old.number == t.number { return then(0, none) }
+                for x in [t, old] { if x != none and _is_sent(x) { return self._when_free(x.file, proc() { return self.rename(from, to, keep, then) }) } }
+                if old != none and keep { return then(EEXIST, none) }
+                if str.starts_with(to, from + "/") { return then(EINVAL, none) }
+                alloc moves := a.folder != b.folder
+                if (moves and not self.c.can(ptp.MOVE)) or not self.c.can(ptp.SET_VALUE) { return then(EXDEV, none) }
+                proc come(fault) {
+                    # Whoever has it open will write it to the new place.
+                    if fault == 0 and t.file != none {
+                        t.file.name := b.name
+                        t.file.store := b.store
+                        t.file.unnamed := false
+                    }
+                    return then(fault, none)
+                }
+                if old == none { return self._bring(t, b, moves, come) }
+                if old.protected { return then(EACCES, none) }
+                if old.kind == ptp.FOLDER and t.kind != ptp.FOLDER { return then(EISDIR, none) }
+                if old.kind != ptp.FOLDER and t.kind == ptp.FOLDER { return then(ENOTDIR, none) }
+                # The one that was there goes last.
+                proc over(fault) {
+                    if fault != 0 { return then(fault, none) }
+                    return self._call(old, self._other_name(b.folder, b.name), proc(fault) {
+                        if fault != 0 { return then(fault, none) }
+                        return self._bring(t, b, moves, proc(fault) {
+                            if fault != 0 { return self._call(old, b.name, proc(f) { return then(fault, none) }) }
+                            _is_gone(old)
+                            # What was asked for is done, also when the other one stays under a
+                            # name of its own.
+                            return self._remove(old, proc(fault) { return come(0) })
+                        })
+                    })
+                }
+                return old.kind == ptp.FOLDER ? self._empty(old, over) : over(0)
+            })
+        })
+    }
+    # then(fault)
+    proc _bring(t, b, moves, then) {
+        proc call() { return t.name == b.name and t.seen == b.name ? then(0) : self._call(t, b.name, then) }
+        if not moves { return call() }
+        alloc was := t.name
+        proc moved() {
+            alloc f := self._folder(t.store, t.folder)
+            _drop(f, t)
+            f.turn += 1
+            t.store := b.folder.store
+            t.folder := b.folder.number
+            b.folder.names[t.seen] := t
+            b.folder.turn += 1
+            return call()
+        }
+        proc stays(fault) {
+            proc over(f) {
+                self._doubt(t)
+                self._stale(b.folder)
+                return then(fault)
+            }
+            return t.name == was ? over(0) : self._call(t, was, over)
+        }
+        proc move() {
+            return self.c.ask(ptp.MOVE, [t.number, b.folder.store, b.folder.number == TOP ? 0 : b.folder.number], proc(code, values, _) {
+                if code == ptp.OK { return moved() }
+                if code != ptp.WRONG { return stays(code == ptp.CANNOT ? EXDEV : fault_of(code)) }
+                # The answer got lost: where is it now?
+                return self._certain(ptp.ABOUT_THING, [t.number], none, proc(code, values, x) {
+                    alloc i := none
+                    if code == ptp.OK { try { i := ptp.read_thing(x) } except e { i := none } }
+                    alloc there := i != none and i.store == b.folder.store and (i.parent == b.folder.number or (i.parent == 0 and b.folder.number == TOP))
+                    return there ? moved() : stays(EIO)
+                })
+            })
+        }
+        # Two with one name cannot be in a folder, also not for a moment.
+        if _taken(b.folder, t.name) {
+            return self._call(t, self._other_name(b.folder, b.name), proc(fault) { return fault != 0 ? then(fault) : move() })
+        }
+        return move()
+    }
+
+    # --- the way ---
+
+    proc asks() { return self.c.busy() }
+    proc wants() {
+        alloc [r, w, ms] := self.c.wants()
+        if self.at == none or self.c.over { return [r, w, ms] }
+        alloc left := self.at - clock_ms()
+        if left < 0 { left := 0 }
+        return [r, w, ms < 0 or left < ms ? left : ms]
+    }
+    proc turn(r, w) {
+        self.c.turn(r, w)
+        if self.at != none and not self.c.over and clock_ms() >= self.at { self._look() }
+        return none
+    }
+}
+
+# A file that is collected here. It has no name any more as soon as it is open, so nothing
+# stays when we end.
+class Draft {
+    proc init(path) {
+        self.h := file_open(path, "xb+", 0o600)
+        file_remove(path)
+        self.size := 0
+    }
+    proc read(at, n) {
+        if at >= self.size { return to_bytes([]) }
+        file_seek(self.h, at)
+        return file_read(self.h, n < self.size - at ? n : self.size - at)
+    }
+    proc write(at, b) {
+        try {
+            if at > self.size { file_truncate(self.h, at) }
+            file_seek(self.h, at)
+            file_write(self.h, b)
+        } except e { return ENOSPC }
+        if at + length(b) > self.size { self.size := at + length(b) }
+        return 0
+    }
+    proc cut(size) {
+        try { file_truncate(self.h, size) } except e { return ENOSPC }
+        self.size := size
+        return 0
+    }
+    proc source() { return {size: self.size, read: self.read} }
+    proc close() {
+        file_close(self.h)
+        return none
+    }
+}
+
+proc _nothing() { return {size: 0, read: proc(at, n) { return to_bytes([]) }} }
+
+proc _kind_of(name) {
+    alloc cut := str.last_index_of(name, ".")
+    alloc end := cut < 0 ? "" : str.to_lower(name[cut + 1:])
+    return has_key(ptp.KINDS, end) ? ptp.KINDS[end] : ptp.FILE
+}
+
+proc _has_draft(t) { return t.file != none and t.file.draft != none }
+# Call those who have waited for that.
+proc _go_on(f) {
+    alloc waits := f.waits
+    f.waits := []
+    for go in waits { go() }
+    return none
+}
+proc _is_sent(t) { return t.file != none and t.file.sending }
+# What is open of it is not brought to the device any more.
+proc _is_gone(t) {
+    if t.file != none { t.file.gone := true }
+    return none
+}
+
+# A name that a file can have. Whoever makes the names on a device does not ask Linux.
+proc _fit(name) {
+    if name == "" or name == "." or name == ".." { return "_" + name }
+    return str.replace_all(name, "/", "_")
+}
+# The same with a number when it is taken: "a.jpg", "a (2).jpg".
+proc _only(taken, name) {
+    if not has_key(taken, name) { return name }
+    alloc cut := str.last_index_of(name, ".")
+    if cut <= 0 { cut := length(name) }
+    alloc i := 2
+    loop has_key(taken, f"{name[0:cut]} ({i}){name[cut:]}") { i += 1 }
+    return f"{name[0:cut]} ({i}){name[cut:]}"
+}
+# Whether something in the folder is called that, here or on the device.
+proc _taken(f, name) {
+    if has_key(f.names, name) { return true }
+    for seen, t in f.names { if t.name == name { return true } }
+    return false
+}
+# It is not called that any more.
+proc _drop(f, t) {
+    if has_key(f.names, t.seen) and f.names[t.seen].number == t.number { dict_delete(f.names, t.seen) }
+    return none
+}
+
+proc fault_of(code) {
+    if code == ptp.OK { return 0 }
+    if code == ptp.NO_THING or code == ptp.NO_FOLDER or code == ptp.NO_STORE or code == ptp.NO_STORE_NOW { return ENOENT }
+    if code == ptp.PROTECTED or code == ptp.FORBIDDEN { return EACCES }
+    if code == ptp.READ_ONLY { return EROFS }
+    if code == ptp.FULL { return ENOSPC }
+    if code == ptp.CANNOT { return EOPNOTSUPP }
+    if code == ptp.BUSY { return EBUSY }
+    if code == 0xA809 { return EFBIG }              # larger than a file can be there
+    return EIO
+}

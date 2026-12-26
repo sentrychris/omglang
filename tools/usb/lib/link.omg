@@ -1,0 +1,194 @@
+;;;omg
+# tools/usb/lib/link.omg: a USB device, for a program in OMG
+#
+#     alloc d := link.Link(["omg-usb-talk"], "/dev/bus/usb/001/005", {
+#         begun: proc(said) { ... },            # it is open: its descriptors (devices.omg reads them)
+#         lost: proc(why) { ... },              # it cannot be opened (first), or it is over
+#     })
+#     d.claim(0, proc(code, bytes) { ... })
+#
+# Nothing here waits. Each request calls `then(code, bytes)` when it is through: `code` is how
+# many bytes went, or -errno, and `bytes` what came in, if something did. A transfer that comes
+# in ends when all of it is there or the device sends a packet that is not full.
+#
+# Whoever has several things to wait for asks `wants()` for [handles to read, handles to
+# write, ms or -1], gives them to tcp_poll and what that says to `turn(r, w)`. A program with
+# nothing else to do calls `run(d, proc() { return finished })`.
+#
+# The device itself is with a small program of its own, talk.omg, which says what goes between
+# the two.
+
+import "std/bytes" as bytes
+
+alloc MOST := 262144                    # bytes in one transfer
+alloc HEAD := 12
+alloc PIPE := 65536
+
+alloc CONTROL := 1
+alloc OUT := 2
+alloc IN := 3
+alloc CLAIM := 4
+alloc RELEASE := 5
+alloc SETTING := 6
+alloc GO_ON := 7
+alloc RESET := 8
+alloc CALL_OFF := 9
+alloc CONFIGURE := 10
+
+# What can become of a transfer, with the numbers of Linux, negated.
+alloc GONE := -19                       # the device was pulled out
+alloc STOPPED := -32                    # it does not want this: go_on() before the next one
+alloc OFF := -2                         # called off,
+alloc OFF_TOO := -104                   # or
+alloc BUSY := -16                       # another program has it
+alloc FORBIDDEN := -13
+
+class Link {
+    proc init(argv, path, on) {
+        self.on := on
+        self.over := false
+        self.waiting := {}              # requests by number: what to call
+        self.last := 0
+        self.out := []                  # records for the program, and how much of the first one went
+        self.sent := 0
+        self.came := []                 # what came from it, and how many bytes that is
+        self.came_n := 0
+        self.p := process_start(argv + [path], {stdin: "pipe", stdout: "pipe", group: true})
+        tcp_nonblocking(self.p.stdin, true)
+    }
+
+    # --- requests ---
+
+    # The number of the request, for call_off.
+    proc _ask(what, which, setting, b, then) {
+        if self.over {
+            then(GONE, none)
+            return 0
+        }
+        self.last := self.last % 0x7FFFFFFF + 1
+        self.waiting[f"{self.last}"] := then
+        alloc head := bytes_repeat(0, HEAD)
+        bytes.write_u32_le(head, 0, length(b))
+        bytes.write_u32_le(head, 4, self.last)
+        head[8] := what
+        head[9] := which
+        bytes.write_u16_le(head, 10, setting)
+        # a small one goes in one piece
+        if length(b) <= 4096 { append(self.out, head + b) } else {
+            append(self.out, head)
+            append(self.out, b)
+        }
+        return self.last
+    }
+    # `kind` is the first byte of the request: 0x80 is set when bytes come back, at most `n`.
+    proc control(kind, request, value, index, n, b, then) {
+        alloc setup := bytes_repeat(0, 8)
+        setup[0] := kind
+        setup[1] := request
+        bytes.write_u16_le(setup, 2, value)
+        bytes.write_u16_le(setup, 4, index)
+        bytes.write_u16_le(setup, 6, b == none ? n : length(b))
+        return self._ask(CONTROL, 0, 0, b == none ? setup : setup + b, then)
+    }
+    proc send(endpoint, b, then) { return self._ask(OUT, endpoint, 0, b, then) }
+    proc take(endpoint, n, then) { return self._ask(IN, endpoint, 0, bytes.u32_le(n), then) }
+    proc claim(number, then) { return self._ask(CLAIM, number, 0, to_bytes([]), then) }
+    proc release(number, then) { return self._ask(RELEASE, number, 0, to_bytes([]), then) }
+    proc setting(number, which, then) { return self._ask(SETTING, number, which, to_bytes([]), then) }
+    proc go_on(endpoint, then) { return self._ask(GO_ON, endpoint, 0, to_bytes([]), then) }
+    proc reset(then) { return self._ask(RESET, 0, 0, to_bytes([]), then) }
+    proc configure(number, then) { return self._ask(CONFIGURE, number, 0, to_bytes([]), then) }
+    # It ends with OFF or OFF_TOO, unless it was through before.
+    proc call_off(number) { return self._ask(CALL_OFF, 0, 0, bytes.u32_le(number), proc(code, b) { return none }) }
+
+    # --- the other program ---
+
+    proc wants() { return self.over ? [[], [], -1] : [[self.p.stdout], length(self.out) > 0 ? [self.p.stdin] : [], -1] }
+    proc turn(r, w) {
+        if self.over { return none }
+        if self.p.stdout in r { self._read() }
+        if not self.over and length(self.out) > 0 { self._write() }
+        return none
+    }
+    proc _write() {
+        loop length(self.out) > 0 {
+            alloc n := 0
+            try { n := tcp_write(self.p.stdin, self.out[0], self.sent) } except e { return none }     # _read sees why
+            if n == 0 { return none }
+            self.sent := self.sent + n
+            if self.sent >= length(self.out[0]) {
+                list_pop(self.out, 0)
+                self.sent := 0
+            }
+        }
+        return none
+    }
+    proc _read() {
+        alloc b := none
+        try { b := tcp_read(self.p.stdout, MOST) } except e { b := to_bytes([]) }
+        if length(b) == 0 { return self._lost(GONE) }
+        append(self.came, b)
+        self.came_n := self.came_n + length(b)
+        loop not self.over and self.came_n >= HEAD {
+            if length(self.came[0]) < HEAD { self.came := [bytes.concat(self.came)] }
+            alloc n := HEAD + bytes.read_u32_le(self.came[0], 0)
+            if self.came_n < n { return none }
+            alloc all := length(self.came) == 1 ? self.came[0] : bytes.concat(self.came)
+            self.came := length(all) > n ? [all[n:]] : []
+            self.came_n := length(all) - n
+            alloc number := bytes.read_u32_le(all, 4)
+            alloc code := bytes.read_u32_le(all, 8)
+            if code >= 0x80000000 { code := code - 0x100000000 }
+            self._answer(number, code, all[HEAD:n])
+        }
+        return none
+    }
+    proc _answer(number, code, b) {
+        if number == 0 { return code < 0 ? self._lost(code) : self.on.begun(b) }
+        alloc key := f"{number}"
+        if not has_key(self.waiting, key) { return none }
+        alloc then := self.waiting[key]
+        dict_delete(self.waiting, key)
+        return then(code, b)
+    }
+    proc _lost(code) {
+        if self.over { return none }
+        self.end()
+        return self.on.lost(code)
+    }
+
+    # Give everything back. What is still being waited for does not come any more.
+    proc end() {
+        if self.over { return none }
+        self.over := true
+        self.waiting := {}
+        tcp_close(self.p.stdin)
+        tcp_close(self.p.stdout)
+        if process_wait(self.p.process, 1000) == none {
+            process_kill(self.p.pid, true)
+            process_wait(self.p.process, -1)
+        }
+        return none
+    }
+}
+
+# Until `finished()` says so, or the device is gone.
+proc run(d, finished) {
+    loop not d.over and not finished() {
+        alloc [r, w, ms] := d.wants()
+        alloc [a, b] := tcp_poll(r, w, ms)
+        d.turn(a, b)
+    }
+    return not d.over
+}
+
+# Why something did not work, for people.
+proc why(code) {
+    if code == GONE { return "it was unplugged" }
+    if code == BUSY { return "another program is using it" }
+    if code == FORBIDDEN { return "you may not use it" }
+    if code == STOPPED { return "it does not do that" }
+    if code == -2 { return "it is not there" }
+    if code == -110 { return "it does not answer" }
+    return f"an error on the way (number {-code})"
+}

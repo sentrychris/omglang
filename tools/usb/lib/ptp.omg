@@ -1,0 +1,678 @@
+;;;omg
+# tools/usb/lib/ptp.omg: the language of cameras (PTP, ISO 15740) and phones (MTP)
+#
+#     alloc c := ptp.Ptp(d, interface, {
+#         begun: proc() { ... },              # c.about says what it is and what it can do
+#         lost: proc(why) { ... },            # a text for people; the end
+#         news: proc(code, value) { ... },    # ADDED, REMOVED and so on, and which thing
+#     })
+#     c.ask(ptp.STORES, [], proc(code, values, data) { ... })
+#
+# `d` is a device that is open (link.omg) and `interface` one of its interfaces, as
+# devices.media() finds it. Nothing here waits; see link.omg for how it is driven, with wants()
+# and turn() of this in place of the ones there.
+#
+# A camera does one thing after the other, so requests stand in a line. Each one is a number,
+# up to five values, and data in one direction. The answer is a number, OK or what is wrong,
+# up to five values, and what came in.
+#
+# Phones say that they do not know what they do not want, end their data early, send the end
+# of it in a packet of its own or with something else in front. So what comes is taken as one
+# line of bytes, in which each part says how long it is, and nothing in it is believed that
+# would take more memory than has been asked for.
+
+import "std/bytes" as bytes
+import "std/str" as str
+import "../../lib/clock.omg" as clock
+import "devices.omg" as devices
+import "link.omg" as link
+
+# Requests
+alloc ABOUT := 0x1001
+alloc BEGIN := 0x1002
+alloc END := 0x1003
+alloc STORES := 0x1004
+alloc ABOUT_STORE := 0x1005
+alloc THINGS := 0x1007
+alloc ABOUT_THING := 0x1008
+alloc GET := 0x1009
+alloc GET_SMALL := 0x100A               # a small picture of a picture
+alloc REMOVE := 0x100B
+alloc SEND_ABOUT := 0x100C
+alloc SEND := 0x100D
+alloc MOVE := 0x1019
+alloc GET_PART := 0x101B
+alloc VALUE := 0x9803                   # MTP: one thing that is known of a file,
+alloc SET_VALUE := 0x9804
+alloc VALUES := 0x9805                  # or several, of all in a folder
+alloc GET_PART_64 := 0x95C1             # Android: beyond 4 GiB,
+alloc SEND_PART := 0x95C2               # and files that are changed
+alloc CUT := 0x95C3
+alloc CHANGE := 0x95C4
+alloc CHANGED := 0x95C5
+
+# Answers
+alloc OK := 0x2001
+alloc WRONG := 0x2002
+alloc NO_SESSION := 0x2003
+alloc CANNOT := 0x2005
+alloc NO_STORE := 0x2008
+alloc NO_THING := 0x2009
+alloc FULL := 0x200C
+alloc PROTECTED := 0x200D
+alloc READ_ONLY := 0x200E
+alloc FORBIDDEN := 0x200F
+alloc PARTLY := 0x2012                  # only some were removed
+alloc NO_STORE_NOW := 0x2013
+alloc BUSY := 0x2019
+alloc NO_FOLDER := 0x201A
+alloc HAS_SESSION := 0x201E
+alloc CALLED_OFF := 0x201F
+
+# News
+alloc ADDED := 0x4002
+alloc REMOVED := 0x4003
+alloc STORE_ADDED := 0x4004
+alloc STORE_REMOVED := 0x4005
+alloc CHANGED_IT := 0x4007
+alloc STORE_CHANGED := 0x400C
+
+# Kinds of files
+alloc FILE := 0x3000
+alloc FOLDER := 0x3001
+alloc KINDS := {
+    txt: 0x3004, htm: 0x3005, html: 0x3005, wav: 0x3008, mp3: 0x3009, avi: 0x300A, mpg: 0x300B, mpeg: 0x300B,
+    jpg: 0x3801, jpeg: 0x3801, bmp: 0x3804, gif: 0x3807, png: 0x380B, tif: 0x380D, tiff: 0x380D,
+    wma: 0xB901, ogg: 0xB902, aac: 0xB903, flac: 0xB906, wmv: 0xB981, mp4: 0xB982, "3gp": 0xB984,
+}
+
+alloc COMMAND := 1                      # what a part of the line is
+alloc DATA := 2
+alloc ANSWER := 3
+alloc HEAD := 12
+alloc PIECE := 65536                    # bytes in one transfer that comes in
+alloc PIECES := 4                       # and so many at a time
+alloc NO_LENGTH := 0xFFFFFFFF
+alloc MOST_DATA := 64 << 20             # of an answer that is kept in memory
+alloc PATIENCE := 60_000                # ms without a word, then it is taken for dead
+alloc FIRST_PATIENCE := 5_000           # the same for its first word
+alloc RECOVERY := 5_000                 # for so long it is asked whether it can go on,
+alloc RECOVERY_STEP := 50               # and after so many ms once more
+
+class Ptp {
+    proc init(d, interface, on) {
+        self.d := d
+        self.on := on
+        self.interface := interface
+        alloc [i, o, e] := [devices.endpoint(interface, devices.BULK, true), devices.endpoint(interface, devices.BULK, false), devices.endpoint(interface, devices.INTERRUPT, true)]
+        self.in_ := i.address
+        self.out_ := o.address
+        self.packet := o.size == 0 ? 512 : o.size
+        self.news := e == none ? none : e.address
+        self.about := none
+        self.over := false
+        self.again := true              # it may be started anew once, if it says nothing
+        self.number := 0                # of the last request
+        self.line := []                 # requests that wait
+        self.now := none                # the one that is under way
+        self.until := none              # when it has been quiet for too long
+        self.soon := none               # {at, go}: something that is done at that time
+        self.asked := 0                 # how many requests there were
+        self.coming := 0                # transfers that are asked for
+        self.offs := 0                  # how often in a row one was called off
+        self.start := 1                 # grows with a reset: what was asked for before does not count
+        self.part := none               # what is being read
+        self.rest := to_bytes([])       # the beginning of a head
+        d.claim(interface.number, proc(code, b) {
+            if code < 0 { return self.lost(link.why(code)) }
+            return self._begin()
+        })
+    }
+
+    proc can(code) { return self.about != none and has_key(self.about.can, f"{code}") }
+
+    # `out` is what goes with the request: none, bytes, or {size, read}, where read(at, n) gives
+    # n of them. `into(b)` gets what comes in, piece by piece; without it `then` gets it.
+    proc ask(code, values, then) { return self.ask_with(code, values, none, none, then) }
+    proc ask_with(code, values, out, into, then) {
+        if self.over { return then(CALLED_OFF, [], to_bytes([])) }
+        append(self.line, self._question(code, values, out, into, then))
+        return self._next()
+    }
+    # The same before all others, for what belongs to the last answer. Only good in its `then`.
+    proc ask_now(code, values, out, then) {
+        if self.over { return then(CALLED_OFF, [], to_bytes([])) }
+        self.line := [self._question(code, values, out, none, then)] + self.line
+        return self._next()
+    }
+    proc _question(code, values, out, into, then) {
+        self.asked += 1
+        return {id: self.asked, code: code, values: values, out: out, into: into, then: then, number: 0, got: [], got_n: 0, short: false, sent: 0, flying: [], state: ""}
+    }
+    proc _is_now(q) { return self.now != none and self.now.id == q.id }
+    proc busy() { return self.now != none or length(self.line) > 0 }
+
+    # --- the beginning ---
+
+    proc _begin() {
+        self.until := clock_ms() + FIRST_PATIENCE
+        return self.ask(ABOUT, [], proc(code, values, b) {
+            alloc about := none
+            if code == OK { try { about := read_about(b) } except e { about := none } }
+            if about == none { return self.again and not self.over ? self._once_more() : self.lost("it does not say what it is") }
+            return self._open(about, 3)
+        })
+    }
+    proc _open(about, tries) {
+        return self.ask(BEGIN, [1], proc(code, values, b) {
+            if code == HAS_SESSION and tries > 1 {      # somebody has gone without a word
+                return self.ask(END, [], proc(code, values, b) { return self._open(about, 1) })
+            }
+            if code != OK and code != HAS_SESSION {
+                return tries > 1 and not self.over ? self._open(about, tries - 1) : self.lost(f"it does not want to begin ({why(code)})")
+            }
+            self.about := about
+            self.again := false
+            if self.news != none { self._listen() }
+            return self.on.begun()
+        })
+    }
+    # It says nothing, or nonsense: maybe another program was cut off in the middle of something.
+    proc _once_more() {
+        self.again := false
+        self.start := self.start + 1
+        self.coming := 0
+        self.line := []
+        self.now := none
+        self.until := none
+        self.soon := none
+        return self.d.reset(proc(code, b) {
+            if code < 0 { return self.lost(link.why(code)) }
+            self.part := none
+            self.rest := to_bytes([])
+            return self.d.claim(self.interface.number, proc(code, b) {
+                return code < 0 ? self.lost(link.why(code)) : self._begin()
+            })
+        })
+    }
+
+    proc _listen() {
+        return self.d.take(self.news, 1024, proc(code, b) {
+            if self.over { return none }
+            if code == link.STOPPED {
+                self.d.go_on(self.news, proc(code, b) { return code < 0 ? none : self._listen() })
+                return none
+            }
+            if code < 0 { return none }
+            # Several may come at once.
+            alloc at := 0
+            loop at + HEAD <= length(b) {
+                alloc n := bytes.read_u32_le(b, at)
+                if n < HEAD or at + n > length(b) { break }
+                self.on.news(bytes.read_u16_le(b, at + 6), n >= HEAD + 4 ? bytes.read_u32_le(b, at + HEAD) : 0)
+                at += n
+            }
+            return self.over ? none : self._listen()
+        })
+    }
+
+    # --- one request ---
+
+    proc _next() {
+        if self.now != none or length(self.line) == 0 or self.over { return none }
+        alloc q := list_pop(self.line, 0)
+        self.now := q
+        # What comes before there is a session has the number 0.
+        self.number := q.code == ABOUT and self.about == none or q.code == BEGIN ? 0 : self.number % 0xFFFFFFFE + 1
+        q.number := self.number
+        if q.code == BEGIN { self.number := 0 }
+        alloc b := _head(COMMAND, q.code, q.number, 4 * length(q.values))
+        for v in q.values { b := b + bytes.u32_le(v) }
+        self.until := clock_ms() + (self.about != none ? PATIENCE : FIRST_PATIENCE)
+        q.state := "command"
+        return self._send(q, b, proc() {
+            if q.out != none { return self._pour(q) }
+            q.state := "answer"
+            return self._want()
+        })
+    }
+    proc _send(q, b, then) {
+        alloc number := [0]
+        number[0] := self.d.send(self.out_, b, proc(code, none_) {
+            if self.over or not self._is_now(q) or q.state == "stopped" { return none }
+            q.flying := [n for n in q.flying if n != number[0]]
+            if code == link.STOPPED { return self._stopped(q) }
+            if code < 0 { return self.lost(link.why(code)) }
+            self._moved()
+            return then()
+        })
+        append(q.flying, number[0])
+        return none
+    }
+    proc _moved() { if self.about != none { self.until := clock_ms() + PATIENCE } }
+
+    # Send its data, some pieces at a time.
+    proc _pour(q) {
+        alloc whole := type_of(q.out) == type_of({}) ? q.out : {size: length(q.out), read: proc(at, n) { return q.out[at:at + n] }}
+        alloc all := HEAD + whole.size
+        q.state := "data"
+        proc more() {
+            if not self._is_now(q) or q.state != "data" { return none }
+            loop length(q.flying) < 3 and q.sent < all {
+                alloc b := none
+                if q.sent == 0 {
+                    alloc n := all < link.MOST ? all : link.MOST
+                    b := _head(DATA, q.code, q.number, whole.size) + whole.read(0, n - HEAD)
+                } else {
+                    b := whole.read(q.sent - HEAD, all - q.sent < link.MOST ? all - q.sent : link.MOST)
+                }
+                q.sent := q.sent + length(b)
+                self._send(q, b, more)
+            }
+            if length(q.flying) > 0 or q.sent < all { return none }
+            q.state := "answer"
+            # The end of a transfer is a packet that is not full.
+            if all % self.packet == 0 { self._send(q, to_bytes([]), proc() { return none }) }
+            return self._want()
+        }
+        return more()
+    }
+
+    # Ask for what comes next, not for more than there can be.
+    proc _want() {
+        if self.now == none or self.now.state != "answer" { return none }
+        alloc left := self.part == none ? 0 : self.part.left == none ? PIECE : self.part.left
+        loop self.coming == 0 or (self.coming < PIECES and left > self.coming * PIECE) {
+            self.coming := self.coming + 1
+            alloc start := self.start
+            self.d.take(self.in_, PIECE, proc(code, b) {
+                if self.over or self.start != start { return none }
+                self.coming := self.coming - 1
+                if code == link.STOPPED { return self.now == none ? none : self._stopped(self.now) }
+                # Somebody else has called it off, such as a system that lets go of the device:
+                # then there is an error the next time.
+                if (code == link.OFF or code == link.OFF_TOO) and self.offs < 8 {
+                    self.offs += 1
+                    return self._want()
+                }
+                if code < 0 { return self.lost(link.why(code)) }
+                self.offs := 0
+                self._moved()
+                self._came(b, length(b) < PIECE)
+                return self.over ? none : self._want()
+            })
+        }
+        return none
+    }
+
+    # One transfer: `short` when the device has ended it.
+    proc _came(b, short) {
+        alloc at := 0
+        loop at < length(b) {
+            alloc q := self.now
+            if self.part == none {
+                alloc n := HEAD - length(self.rest)
+                self.rest := self.rest + b[at:at + n]
+                at += n
+                if length(self.rest) < HEAD { return none }
+                alloc size := bytes.read_u32_le(self.rest, 0)
+                self.part := {
+                    kind: bytes.read_u16_le(self.rest, 4), code: bytes.read_u16_le(self.rest, 6), number: bytes.read_u32_le(self.rest, 8),
+                    left: size == NO_LENGTH ? none : size - HEAD, values: to_bytes([]),
+                }
+                alloc p := self.part
+                self.rest := to_bytes([])
+                if (p.left != none and p.left < 0) or (p.kind != DATA and p.kind != ANSWER) or (p.kind == ANSWER and (p.left == none or p.left > 64)) {
+                    return self.lost("what it says makes no sense")
+                }
+                if p.kind == DATA and p.left != none and q != none and q.into == none and p.left > MOST_DATA { return self.lost("it says too much") }
+                # A head alone in its packet: the rest comes in the next one.
+                if at >= length(b) and p.left != 0 { return none }
+            }
+            alloc p := self.part
+            alloc n := length(b) - at
+            if p.left != none and p.left < n { n := p.left }
+            if n > 0 { self._some(p, at == 0 and n == length(b) ? b : b[at:at + n]) }
+            if self.over { return none }
+            at += n
+            if p.left != none { p.left := p.left - n }
+            if p.left == 0 { self._whole(p) }
+            if self.over { return none }
+        }
+        # It ends here, whatever the head has promised.
+        if short and self.part != none {
+            if self.now != none and self.part.kind == DATA { self.now.short := self.part.left != none }
+            self._whole(self.part)
+        }
+        return none
+    }
+    proc _some(p, b) {
+        if p.kind == ANSWER {
+            p.values := p.values + b
+            return none
+        }
+        alloc q := self.now
+        if q == none or p.number != q.number { return none }        # left over from before
+        if q.into != none { return q.into(b) }
+        q.got_n := q.got_n + length(b)
+        if q.got_n > MOST_DATA { return self.lost("it says too much") }
+        append(q.got, b)
+        return none
+    }
+    proc _whole(p) {
+        self.part := none
+        alloc q := self.now
+        if p.kind != ANSWER or q == none or p.number != q.number { return none }
+        alloc values := [bytes.read_u32_le(p.values, 4 * i) for i in 0..length(p.values) // 4]
+        return self._done(q, p.code == OK and q.short ? WRONG : p.code, values)
+    }
+    proc _done(q, code, values) {
+        # It has started again, and the numbers of its files are others now.
+        if code == NO_SESSION and self.about != none and q.code != BEGIN and q.code != END { return self.lost(why(code)) }
+        self.now := none
+        self.until := none
+        q.then(code, values, bytes.concat(q.got))
+        return self._next()
+    }
+
+    # It does not want to go on: ask it why until it is ready again (USB Still Image Class, 5.2).
+    proc _stopped(q) {
+        if q.state == "stopped" { return none }
+        q.state := "stopped"
+        self.part := none
+        self.rest := to_bytes([])
+        alloc end := clock_ms() + RECOVERY
+        alloc said := WRONG
+        proc ask() {
+            return self.d.control(0xA1, 0x67, 0, self.interface.number, 64, none, proc(code, b) {
+                if self.over { return none }
+                if code >= 4 { said := bytes.read_u16_le(b, 2) }
+                if code >= 4 and said == BUSY and clock_ms() < end {
+                    self.soon := {at: clock_ms() + RECOVERY_STEP, go: ask}
+                    return none
+                }
+                return self._done(q, said == OK or said == BUSY ? WRONG : said, [])
+            })
+        }
+        # What it did not take must not reach it afterwards.
+        for n in q.flying { self.d.call_off(n) }
+        self.d.go_on(self.in_, proc(code, b) { return none })
+        self.d.go_on(self.out_, proc(code, b) { return ask() })
+        return none
+    }
+
+    # --- the way ---
+
+    proc wants() {
+        alloc [r, w, ms] := self.d.wants()
+        if self.until == none or self.over { return [r, w, ms] }
+        alloc at := self.soon != none and self.soon.at < self.until ? self.soon.at : self.until
+        alloc left := at - clock_ms()
+        return [r, w, left < 0 ? 0 : left]
+    }
+    proc turn(r, w) {
+        self.d.turn(r, w)
+        if self.over or self.until == none { return none }
+        if self.soon != none and clock_ms() >= self.soon.at {
+            alloc go := self.soon.go
+            self.soon := none
+            return go()
+        }
+        if clock_ms() < self.until { return none }
+        return self.again and self.about == none ? self._once_more() : self.lost("it does not answer")
+    }
+
+    # What was asked for and has no answer gets one.
+    proc lost(text) {
+        if self.over { return none }
+        self.over := true
+        self.d.end()
+        alloc open := self.now == none ? self.line : [self.now] + self.line
+        self.now := none
+        self.line := []
+        for q in open { q.then(CALLED_OFF, [], to_bytes([])) }
+        return self.on.lost(text)
+    }
+    # Say goodbye. `then` is called when it is over.
+    proc end(then) {
+        if self.over { return then() }
+        proc close() {
+            self.over := true
+            self.d.end()
+            return then()
+        }
+        if self.about == none { return close() }
+        return self.ask(END, [], proc(code, values, b) { return self.over ? then() : close() })
+    }
+}
+
+proc _head(kind, code, number, n) {
+    alloc b := bytes_repeat(0, HEAD)
+    bytes.write_u32_le(b, 0, n + HEAD > NO_LENGTH ? NO_LENGTH : n + HEAD)
+    bytes.write_u16_le(b, 4, kind)
+    bytes.write_u16_le(b, 6, code)
+    bytes.write_u32_le(b, 8, number)
+    return b
+}
+
+# --- what is in the data ---
+
+# Reads one thing after the other. Whatever is not there raises an error.
+class Reader {
+    proc init(b) {
+        self.b := b
+        self.at := 0
+    }
+    proc _take(n) {
+        if self.at + n > length(self.b) { raise("the data ends too early") }
+        alloc at := self.at
+        self.at := at + n
+        return at
+    }
+    proc left() { return length(self.b) - self.at }
+    proc u8() { return self.b[self._take(1)] }
+    proc u16() { return bytes.read_u16_le(self.b, self._take(2)) }
+    proc u32() { return bytes.read_u32_le(self.b, self._take(4)) }
+    # What does not fit in a number of ours is as good as endless.
+    proc u64() {
+        alloc low := self.u32()
+        alloc high := self.u32()
+        return high >= 0x80000000 ? 0x7FFFFFFFFFFFFFFF : (high << 32) | low
+    }
+    # UTF-16 with its length in front and a zero at the end.
+    proc text() {
+        alloc n := self.u8()
+        alloc at := self._take(2 * n)
+        return from_utf16(self.b[at:at + 2 * n])
+    }
+    proc list16() { return [self.u16() for i in 0..self._count(2)] }
+    proc list32() { return [self.u32() for i in 0..self._count(4)] }
+    proc _count(size) {
+        alloc n := self.u32()
+        if n * size > self.left() { raise("the data ends too early") }
+        return n
+    }
+    # A value with its kind in front, as MTP has them.
+    proc value(kind) {
+        if kind == 1 or kind == 2 { return self.u8() }
+        if kind == 3 or kind == 4 { return self.u16() }
+        if kind == 5 or kind == 6 { return self.u32() }
+        if kind == 7 or kind == 8 { return self.u64() }
+        if kind == 9 or kind == 10 {
+            self._take(16)
+            return none
+        }
+        if kind == 0xFFFF { return self.text() }
+        if kind > 0x4000 and kind <= 0x400A {
+            alloc size := [1, 1, 2, 2, 4, 4, 8, 8, 16, 16][kind - 0x4001]
+            self._take(size * self._count(size))
+            return none
+        }
+        raise(f"a value of the kind {kind}")
+    }
+}
+
+# Up to the first zero. Halves of a pair that are alone become U+FFFD.
+proc from_utf16(b) {
+    alloc out := []
+    alloc i := 0
+    loop i + 1 < length(b) {
+        alloc c := bytes.read_u16_le(b, i)
+        i += 2
+        if c == 0 { break }
+        if c >= 0xD800 and c < 0xE000 {
+            alloc low := c < 0xDC00 and i + 1 < length(b) ? bytes.read_u16_le(b, i) : 0
+            if low >= 0xDC00 and low < 0xE000 {
+                c := 0x10000 + ((c - 0xD800) << 10) + low - 0xDC00
+                i += 2
+            } else {
+                c := 0xFFFD
+            }
+        }
+        append(out, chr(c))
+    }
+    return str.join(out, "")
+}
+
+# A text for it, or none when it has more than the 254 characters that fit.
+proc text(s) {
+    alloc out := []
+    for c in s {
+        alloc n := ascii(c)
+        if n >= 0x10000 {
+            append(out, 0xD800 + ((n - 0x10000) >> 10))
+            append(out, 0xDC00 + ((n - 0x10000) & 0x3FF))
+        } else {
+            append(out, n)
+        }
+    }
+    if length(out) == 0 { return to_bytes([0]) }
+    if length(out) > 254 { return none }
+    alloc b := bytes_repeat(0, 3 + 2 * length(out))
+    b[0] := length(out) + 1
+    for i, n in out { bytes.write_u16_le(b, 1 + 2 * i, n) }
+    return b
+}
+
+proc read_about(b) {
+    alloc r := Reader(b)
+    r.u16()
+    alloc by := r.u32()                 # 6: MTP
+    r.u16()
+    alloc more := r.text()              # "microsoft.com: 1.0; android.com: 1.0;"
+    r.u16()
+    alloc can := {}
+    for code in r.list16() { can[f"{code}"] := true }
+    r.list16()
+    r.list16()
+    r.list16()
+    alloc kinds := r.list16()
+    alloc out := {by: by, more: more, can: can, kinds: kinds, maker: "", model: "", version: "", serial: ""}
+    # Some leave out what stands at the end.
+    try {
+        out.maker := r.text()
+        out.model := r.text()
+        out.version := r.text()
+        out.serial := r.text()
+    } except e { return out }
+    return out
+}
+
+# {kind, how, may, total, free, name}: `may` is 0 when things can be written there.
+proc read_store(b) {
+    alloc r := Reader(b)
+    alloc [kind, how, may, total, free] := [r.u16(), r.u16(), r.u16(), r.u64(), r.u64()]
+    r.u32()
+    alloc name := r.text()
+    alloc label := r.left() > 0 ? r.text() : ""
+    return {kind: kind, how: how, may: may, total: total, free: free, name: name == "" ? label : name}
+}
+
+# {store, kind, protected, size, parent, name, made, changed}. A size of NO_LENGTH stands for
+# all that are larger; times are in ms, or none.
+proc read_thing(b) {
+    alloc r := Reader(b)
+    alloc [store, kind, protected, size] := [r.u32(), r.u16(), r.u16(), r.u32()]
+    r.u16()
+    r._take(24)
+    alloc parent := r.u32()
+    r.u16()
+    r._take(8)
+    alloc name := r.text()
+    alloc made := r.left() > 0 ? read_time(r.text()) : none
+    alloc changed := r.left() > 0 ? read_time(r.text()) : none
+    return {store: store, kind: kind, protected: protected != 0, size: size, parent: parent, name: name, made: made, changed: changed}
+}
+
+# What goes in front of a file that is sent, or none when the name is too long.
+proc write_thing(store, kind, size, parent, name, changed) {
+    alloc t := text(name)
+    if t == none { return none }
+    alloc when := changed == none ? to_bytes([0]) : text(write_time(changed))
+    return bytes.concat([
+        bytes.u32_le(store), bytes.u16_le(kind), bytes.u16_le(0), bytes.u32_le(size > NO_LENGTH ? NO_LENGTH : size), bytes_repeat(0, 26),
+        bytes.u32_le(parent), bytes.u16_le(kind == FOLDER ? 1 : 0), bytes_repeat(0, 8), t, when, when, to_bytes([0]),
+    ])
+}
+
+# [[number, property, value], ...]
+proc read_values(b) {
+    alloc r := Reader(b)
+    alloc n := r.u32()
+    if n * 8 > r.left() { raise("the data ends too early") }
+    alloc out := []
+    loop length(out) < n {
+        alloc number := r.u32()
+        alloc property := r.u16()
+        append(out, [number, property, r.value(r.u16())])
+    }
+    return out
+}
+
+# "20261226T041500", with ".0" and "Z" or "+0100" behind it. Without a zone it is the time
+# where the camera is, and that is taken for the one here. In ms since 1970, or none.
+proc read_time(s) {
+    if length(s) < 15 or s[8] != "T" { return none }
+    alloc v := []
+    for [from, to] in [[0, 4], [4, 6], [6, 8], [9, 11], [11, 13], [13, 15]] {
+        for i in from..to { if s[i] < "0" or s[i] > "9" { return none } }
+        append(v, int(s[from:to]))
+    }
+    if v[1] < 1 or v[1] > 12 or v[2] < 1 or v[2] > clock.days_in(v[0], v[1]) or v[0] < 1970 { return none }
+    alloc ms := (clock.days_of(v[0], v[1], v[2]) * 86400 + v[3] * 3600 + v[4] * 60 + v[5]) * 1000
+    alloc zone := s[15:]
+    if str.ends_with(zone, "Z") { return ms }
+    alloc at := length(zone) - 5
+    if at >= 0 and (zone[at] == "+" or zone[at] == "-") {
+        alloc minutes := 0
+        try { minutes := int(zone[at + 1:at + 3]) * 60 + int(zone[at + 3:at + 5]) } except e { return none }
+        return zone[at] == "+" ? ms - minutes * 60000 : ms + minutes * 60000
+    }
+    return ms - _ahead(ms - _ahead(ms))
+}
+proc write_time(ms) {
+    alloc t := clock.local(ms)
+    alloc two := proc(n) { return str.pad_left(f"{n}", 2, "0") }
+    return f"{str.pad_left(f"{t.year}", 4, "0")}{two(t.month)}{two(t.day)}T{two(t.hour)}{two(t.minute)}{two(t.second)}"
+}
+# How many ms the clock here is ahead of UTC at that time.
+proc _ahead(ms) {
+    alloc t := clock.local(ms)
+    return (clock.days_of(t.year, t.month, t.day) * 86400 + t.hour * 3600 + t.minute * 60 + t.second) * 1000 - (ms - ms % 1000)
+}
+
+# For people.
+proc why(code) {
+    if code == NO_SESSION { return "it has forgotten that we are there" }
+    if code == CANNOT { return "it cannot do that" }
+    if code == NO_STORE or code == NO_STORE_NOW { return "there is no card in it" }
+    if code == NO_THING { return "it is not there any more" }
+    if code == FULL { return "there is no room left" }
+    if code == PROTECTED { return "it is protected" }
+    if code == READ_ONLY { return "it can only be read" }
+    if code == FORBIDDEN { return "it does not allow that" }
+    if code == BUSY { return "it is busy" }
+    if code == NO_FOLDER { return "that folder is not there" }
+    if code == CALLED_OFF { return "it is gone" }
+    return f"error {code}"
+}

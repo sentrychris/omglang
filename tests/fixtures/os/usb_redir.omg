@@ -36,6 +36,7 @@ alloc REFUSED := 4
 
 # What we can do: say how long packets are, numbers of 64 bits, and long transfers.
 alloc CAN := 0x72
+alloc NOTHING := to_bytes([])
 
 proc little(v, n) { return to_bytes([(v >> (8 * i)) & 255 for i in 0..n]) }
 
@@ -73,6 +74,17 @@ proc configuration(value, body) {
     return says([2, [9 + length(body), 2], length(dict_keys(interfaces)), value, 0, 0x80, 50]) + body
 }
 
+# A message that is made while it goes out: `n` bytes, of which read(at, count) gives some.
+class Flow {
+    alloc n := 0
+    alloc at := 0
+    alloc read := none
+    proc init(n, read) {
+        self.n := n
+        self.read := read
+    }
+}
+
 class Device {
     alloc speed := 2                    # 0 low, 1 full, 2 high, 3 super
     alloc numbers := [0x1209, 1]        # its maker's and its own
@@ -87,6 +99,9 @@ class Device {
     alloc waits := {}                   # IN endpoints: [number, how much] of what QEMU asks for
     alloc has := {}                     # and what the device has to say: messages
     alloc others := []                  # other connections to look after
+    alloc ends := false                 # an empty packet ends a message that whole packets fill,
+                                        # also when it is as long as what was asked for
+    alloc wire := none                  # somebody else who wants what goes to QEMU otherwise
 
     # --- what a device does; these are for others to replace ---
 
@@ -105,9 +120,13 @@ class Device {
     # It has just been given another setting, or was reset.
     proc changed() { return none }
 
+    # Called a few times each second.
+    proc tick() { return none }
+
     # --- the wire ---
 
     proc send(kind, id, body) {
+        if self.wire != none { return self.wire(kind, id, body) }
         alloc b := little(kind, 4) + little(length(body), 4) + little(id, kind == HELLO ? 4 : 8) + body
         alloc at := 0
         try {
@@ -120,9 +139,10 @@ class Device {
         alloc parts := []
         alloc have := 0
         loop have < n {
-            alloc left := self.until == 0 ? 1000 : self.until - time_ms()
+            alloc left := self.until == 0 ? 200 : self.until - time_ms()
             if self.until > 0 and left <= 0 { panic(PULLED) }
-            alloc ready := tcp_poll([self.h] + self.others, [], left)[0]
+            alloc ready := tcp_poll([self.h] + self.others, [], left < 200 ? left : 200)[0]
+            self.tick()
             alloc ours := false
             for r in ready {
                 if r == self.h { ours := true } else { self.other(r) }
@@ -198,7 +218,7 @@ class Device {
             return says([1, [self.speed == 3 ? 0x300 : 0x200, 2], self.cls, 0, 0, self.speed == 3 ? 9 : 64, [self.numbers[0], 2], [self.numbers[1], 2], [0x0123, 2], 1, 2, 3, length(self.configs)])
         }
         if what == 2 { return (value & 255) < length(self.configs) ? self.configs[value & 255] : none }
-        if what != 3 or value & 255 > 3 { return none }
+        if what != 3 or value & 255 > length(self.texts) { return none }
         if value & 255 == 0 { return to_bytes([4, 3, 9, 4]) }
         alloc units := []
         for c in self.texts[(value & 255) - 1] {
@@ -219,7 +239,7 @@ class Device {
         alloc body := none
         if kind == 0x80 and request == 6 {
             body := self.about(value)
-        } elif kind == 0x80 and request == 0 {
+        } elif kind >= 0x80 and kind <= 0x82 and request == 0 {
             body := to_bytes([0, 0])
         } elif kind == 2 and request == 1 {
             body := to_bytes([])                    # CLEAR_FEATURE: the endpoint goes on
@@ -257,11 +277,15 @@ class Device {
             if not has_key(self.has, address) or length(self.has[address]) == 0 { return none }
             alloc message := self.has[address][0]
             list_pop(self.waits[address], 0)
-            alloc part := length(message) > most ? message[:most] : message
-            if length(part) < length(message) {
-                self.has[address][0] := message[most:]
+            alloc flows := type_of(message) != type_of(NOTHING)
+            alloc left := flows ? message.n - message.at : length(message)
+            alloc n := left > most ? most : left
+            alloc part := flows ? message.read(message.at, n) : (left > most ? message[:most] : message)
+            if left > n {
+                if flows { message.at += n } else { self.has[address][0] := message[most:] }
             } else {
                 list_pop(self.has[address], 0)
+                if self.ends and n == most and n % 512 == 0 and n > 0 { self.has[address] := [NOTHING] + self.has[address] }
             }
             self.send(BULK, id, self.bulk_head(address, OK, length(part)) + part)
         }
