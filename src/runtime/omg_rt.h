@@ -6059,6 +6059,7 @@ typedef struct {
     int valid;
     int own;    /* a stream of the program itself */
     int reads;  /* opened to read; not every system tells otherwise */
+    int only_reads;
 } OmgFileEntry;
 
 #define OMG_MAX_FILES 256
@@ -6213,6 +6214,7 @@ static Value omg_builtin_file_open3(Value path, Value mode, Value allowed) {
     int h = omg_file_alloc(fp, binary);
     omg_file_table[h - 1].own = own >= 0;
     omg_file_table[h - 1].reads = fm[0] == 'r' || strchr(fm, '+') != NULL;
+    omg_file_table[h - 1].only_reads = fm[0] == 'r' && strchr(fm, '+') == NULL;
     return omg_int((int64_t)h);
 }
 
@@ -6821,10 +6823,11 @@ static Value omg_builtin_file_close(Value h) {
         return omg_none();
     }
     /* What was written last goes out only now. */
+    int only_reads = e->only_reads;
     int why = fclose(e->fp) != 0 ? errno : 0;
     e->fp = NULL;
     e->valid = 0;
-    if (why && omg_is_full(why)) {
+    if (why && !only_reads && why != EINTR && why != EBADF) {
         omg_panicf("ValueError", "file_close: %s (os error %d)", strerror(why), why);
     }
     return omg_none();
