@@ -1,0 +1,254 @@
+# tools/os/kernel/apart.omg
+#
+# Programs without the kernel in their page tables (raw-mode x86-64), for processors that
+# give away what ring 3 may not read.
+#
+# Intel's processors before about 2019 look up what a program reads before they see that it
+# may not, and the program can find out afterwards what was there (Meltdown, CVE-2017-5754).
+# All of the memory is in the direct map, so any program could read all of it. The only way
+# out is that there is nothing to look up: while a program runs, the page tables have the
+# program in them and of the kernel only the gate, which is what the processor needs to get
+# into it.
+#
+#   the kernel's tables      a program's twin
+#   0..127   its memory      the same tables, so a new page is at once in both
+#   128      direct map      the page of the way in and out, GDT, IDT, TSS and the stubs
+#   129      stacks          of each core the top page of the gate's stack and of those for
+#                            faults that arrive at any time
+#   130      devices         -
+#
+# In the kernel's tables the program's entries say no-execute: if the way out ever forgot
+# to change the tables, the program would not run a single instruction.
+#
+# An interrupt arrives at the gate's stack, which is the same for all tasks of a core. The
+# code there changes to the kernel's tables and takes what the processor has put there to the
+# stack of the task. The way back is the same the other way round. A system call can do
+# without that stack, because nothing is on it before the tables are changed.
+#
+# With process-context identifiers (PCID) the processor keeps what it knows of both, else it
+# begins anew with each change. The kernel is 0 and programs are 1; bit 63 of CR3 says that
+# what is known is still good. When the kernel changes a page of a program it takes that bit
+# out of the value for the next way back.
+#
+# Other processors keep one table for both. The options "pti=on" and "pti=off" decide
+# differently, as on Linux.
+
+alloc apart_on         := 0
+alloc apart_pcid       := 0               # 1 with PCID, which is also what CR3 says for programs
+alloc apart_gate       := 0               # a PML4 with entries 128 and 129 of all twins
+
+alloc APART_TWIN       := 4088            # in the kernel's PML4, entry 511: where the twin is
+
+# What the way in and out has to know, for each core. It lies in the page of the TSS.
+alloc GATES            := DIRECT_BASE + 0x2BC00
+alloc GATE_SIZE        := 64
+alloc GATE_KERNEL      := 0               # CR3 for the kernel, with this program
+alloc GATE_USER        := 8               # and for the program
+alloc GATE_STACK       := 16              # the top of the task's stack
+alloc GATE_TOP         := 24              # and of the gate's
+alloc GATE_RSP         := 32              # the program's stack, for a few instructions
+
+alloc OP_APART         := 3328
+alloc OP_APART_CALL    := 3394            # where a system call goes on
+
+alloc MSR_CAPABILITIES := 0x10A
+alloc CR4_PCIDE        := 0x20000
+
+proc gate_at(core) { return GATES + core * GATE_SIZE }
+
+# === Which Processors =======================================================
+
+# Whether this processor reads for programs what they may not read. Whoever does not say that
+# it does not, does. AMD's never have, nor have the oldest of Intel's Atoms, which do nothing
+# before its turn.
+proc apart_needed() {
+    __cpuid(0, 0, CPU_ZERO + 16)
+    alloc most := __peek32(CPU_ZERO + 16)
+    alloc vendor := __peek32(CPU_ZERO + 20)
+    if vendor == 0x6874_7541 or vendor == 0x6F67_7948 { return 0 }      # "Auth", "Hygo"
+    alloc sort := cpu_cpuid_reg(1, 0, 0)
+    alloc model := __lsr(sort, 4) & 15 | (__lsr(sort, 12) & 0xF0)
+    if vendor == 0x756E_6547 and (sort & 0xF00) == 0x600 {              # "Genu", family 6
+        if model == 0x1C or model == 0x26 or model == 0x27 or model == 0x35 or model == 0x36 { return 0 }
+    }
+    if __ult(most, 7) or (cpu_cpuid_reg(7, 0, 3) & 0x2000_0000) == 0 { return 1 }
+    return (cpu_rdmsr(MSR_CAPABILITIES) & 1) == 0
+}
+
+# Before the instructions of the way in are written.
+proc apart_decide() {
+    apart_on := apart_needed()
+    if boot_opt("pti=on") { apart_on := 1 }
+    if boot_opt("pti=off") { apart_on := 0 }
+    apart_pcid := apart_on and (cpu_cpuid_reg(1, 0, 2) & 0x20000) != 0
+    # Global pages stay known when the tables change.
+    if apart_on { vmm_global := 0 }
+    return apart_on
+}
+
+# === The Way In and Out =====================================================
+
+# What cpu_isr_init writes for other processors is in the same order, see there.
+proc apart_asm() {
+    alloc from_core := GATES - SEL_TSS * 4
+    # cld; test byte [rsp+24],3 (cs); jz kernel; push rax; push rcx; str eax
+    alloc p := cpu_asm(OP_APART, "fc f644241803 7453 50 51 0f00c8 488d0d")
+    # lea rcx,[from_core]; lea rcx,[rcx+rax*4]; mov rax,[rcx+GATE_KERNEL]; mov cr3,rax
+    p := cpu_asm_to(p, from_core, 0)
+    # mov rax,rsp; mov rsp,[rcx+GATE_STACK]; then push what the processor has pushed, the vector,
+    # rax, rbx and rcx again: [rax+64] to [rax+8], rbx, [rax]; jmp rest
+    p := cpu_asm(p - CPU_OPS, "488d0c81 488b01 0f22d8 4889e0 488b6110")
+    p := cpu_asm(p - CPU_OPS, "ff7040 ff7038 ff7030 ff7028 ff7020 ff7018 ff7010 ff7008 53 ff30 eb03")
+    # call: push rax; push rbx; push rcx
+    if p != CPU_OPS + OP_APART_CALL { kernel_panic("the way in is not where system calls look for it") }
+    p := cpu_asm(p - CPU_OPS, "50 53 51")
+    # rest: push rdx, rsi, rdi, rbp, r8-r15; jmp own
+    p := cpu_asm(p - CPU_OPS, "52 56 57 55 4150 4151 4152 4153 4154 4155 4156 4157 eb3d")
+    # kernel: push rax, rbx, rcx, rdx, rsi, rdi, rbp, r8-r15; str eax; lea rdx,[from_core]
+    p := cpu_asm(p - CPU_OPS, "50 53 51 52 56 57 55 4150 4151 4152 4153 4154 4155 4156 4157 0f00c8 488d15")
+    p := cpu_asm_to(p, from_core, 0)
+    # lea rdx,[rdx+rax*4]; mov r12,cr3; mov rax,r12; xor rax,[rdx+GATE_USER]; add rax,rax; jnz own
+    # What is told at any time can arrive between ring 3 and the change of the tables. Then:
+    # mov rax,[rdx+GATE_KERNEL]; mov cr3,rax; jmp go
+    p := cpu_asm(p - CPU_OPS, "488d1482 410f20dc 4c89e0 48334208 4801c0 7508 488b02 0f22d8 eb03")
+    # own: xor r12d,r12d. go: mov rbx,rsp; and rsp,-16; sub rsp,8; push rbx; call isr_dispatch
+    p := cpu_asm(p - CPU_OPS, "4531e4 4889e3 4883e4f0 4883ec08 53 e8")
+    p := cpu_asm_to(p, isr_dispatch, 0)
+    # mov rsp,rax; test byte [rsp+IFRAME_RFLAGS+1],2; jz unlocked; str eax; cmp eax,[KLOCK]
+    p := cpu_asm_to(cpu_asm(p - CPU_OPS, "4889c4 f6842499000000 02 7415 0f00c8 3b05"), KLOCK, 0)
+    # jne unlocked; mov dword [KLOCK],0
+    p := cpu_asm32(cpu_asm_to(cpu_asm(p - CPU_OPS, "750a c705"), KLOCK, 4), 0)
+    # unlocked: test byte [rsp+IFRAME_CS],3; jz inside; pop r15-r8, rbp, rdi, rsi, rdx; str eax
+    p := cpu_asm(p - CPU_OPS, "f684249000000003 7450 415f 415e 415d 415c 415b 415a 4159 4158 5d 5f 5e 5a 0f00c8")
+    # lea rbx,[from_core]; lea rbx,[rbx+rax*4]; mov rax,rsp; mov rsp,[rbx+GATE_TOP]; push what
+    # iretq takes, [rax+72] to [rax+40], and rax, rbx, rcx: [rax+16], [rax+8], [rax]
+    p := cpu_asm_to(cpu_asm(p - CPU_OPS, "488d1d"), from_core, 0)
+    p := cpu_asm(p - CPU_OPS, "488d1c83 4889e0 488b6318 ff7048 ff7040 ff7038 ff7030 ff7028 ff7010 ff7008 ff30")
+    # mov rax,[rbx+GATE_USER]; mov byte [rbx+GATE_USER+7],0x80 (or 0 without PCID); mov cr3,rax
+    # pop rcx; pop rbx; pop rax; iretq
+    p := cpu_asm(p - CPU_OPS, "488b4308 c6430f")
+    __poke8(p, apart_pcid << 7)
+    p := cpu_asm(p + 1 - CPU_OPS, "0f22d8 59 5b 58 48cf")
+    # inside: test r12,r12; jz plain; mov cr3,r12
+    # plain: pop r15-r8, rbp, rdi, rsi, rdx, rcx, rbx, rax; add rsp,16; iretq
+    cpu_asm(p - CPU_OPS, "4d85e4 7404 410f22dc 415f 415e 415d 415c 415b 415a 4159 4158 5d 5f 5e 5a 59 5b 58 4883c410 48cf")
+    return CPU_OPS + OP_APART
+}
+
+# Where SYSCALL lands. There is no register free, but rsp is not needed any more once it
+# is kept.
+proc apart_syscall_stub(core) {
+    alloc gate := gate_at(core)
+    # mov [GATE_RSP],rsp; mov rsp,[GATE_KERNEL]; mov cr3,rsp; mov rsp,[GATE_STACK]
+    alloc p := cpu_asm_to(cpu_asm(OP_SYSCALL + core * OP_SYSCALL_SIZE, "488925"), gate + GATE_RSP, 0)
+    p := cpu_asm_to(cpu_asm(p - CPU_OPS, "488b25"), gate + GATE_KERNEL, 0)
+    p := cpu_asm_to(cpu_asm(p - CPU_OPS, "0f22dc 488b25"), gate + GATE_STACK, 0)
+    # push user ss; push [GATE_RSP]; push r11; push user cs; push rcx; push 0; push 0x80
+    p := cpu_asm_to(cpu_asm(p - CPU_OPS, "6a1b ff35"), gate + GATE_RSP, 0)
+    p := cpu_asm32(cpu_asm(p - CPU_OPS, "4153 6a23 51 6a00 68"), VEC_SYSCALL)
+    cpu_asm_to(cpu_asm(p - CPU_OPS, "e9"), CPU_OPS + OP_APART_CALL, 0)
+    return 1
+}
+
+# === Tables =================================================================
+
+# A page of the kernel's that is in the twins as well.
+proc apart_show(va, flags) {
+    return vmm_map(apart_gate, va & (0 - PAGE_SIZE), vmm_entry(vmm_kernel_pml4, va) & PTE_ADDR_MASK, flags)
+}
+
+# The gate, once the kernel's own tables are complete. 0 without memory.
+proc apart_init() {
+    if apart_on == 0 { return 1 }
+    apart_gate := pmm_alloc_page()
+    if apart_gate == 0 { return 0 }
+    apart_show(GDT_ADDR, vmm_nx)
+    apart_show(IDT_ADDR, vmm_nx)
+    apart_show(CPU_OPS, 0)
+    apart_show(TSS_ADDR, PTE_W | vmm_nx)
+    alloc at := isr_common_at & (0 - PAGE_SIZE)
+    alloc past := isr_common_at + 8
+    alloc v := 0
+    loop v < 256 {
+        at := min2(at, isr_stub(v) & (0 - PAGE_SIZE))
+        past := max2(past, isr_stub(v) + 16)
+        v += 1
+    }
+    loop at < past {
+        apart_show(at, 0)
+        at += PAGE_SIZE
+    }
+    return vmm_oom == 0
+}
+
+# A core's own part of it, when its stacks for faults are there. The processor and the way in
+# use only the last page of each with the program's tables.
+proc apart_core(core) {
+    if apart_on == 0 { return 1 }
+    alloc i := 0
+    loop i < IST_COUNT {
+        apart_show(kstack_top(KSTACK_FAULT + core * IST_COUNT + i) - PAGE_SIZE, PTE_W | vmm_nx)
+        i += 1
+    }
+    alloc top := kstack_get(KSTACK_GATE + core)
+    if top == 0 { return 0 }
+    apart_show(top - PAGE_SIZE, PTE_W | vmm_nx)
+    __poke64(gate_at(core) + GATE_TOP, top)
+    tss_set_rsp0(core, top)
+    return vmm_oom == 0
+}
+
+# The twin of a program's new tables. 0 without memory.
+proc apart_new(pml4) {
+    if apart_on == 0 { return 1 }
+    alloc twin := pmm_alloc_page()
+    if twin == 0 { return 0 }
+    __poke64(twin + 128 * 8, __peek64(apart_gate + 128 * 8))
+    __poke64(twin + 129 * 8, __peek64(apart_gate + 129 * 8))
+    # To the processor this is an entry with nothing in it.
+    __poke64(pml4 + APART_TWIN, virt_to_phys(twin))
+    return 1
+}
+
+proc apart_free(pml4) {
+    if apart_on == 0 { return 0 }
+    return pmm_free_page(phys_to_virt(__peek64(pml4 + APART_TWIN)))
+}
+
+# The program has a page below the entry at `at` of its PML4. When that is new, the twin gets
+# it too, and the kernel's forbids to run anything there.
+proc apart_top(pml4, at) {
+    alloc e := __peek64(at)
+    if e < 0 { return 0 }                   # the no-execute bit is the sign
+    __poke64(phys_to_virt(__peek64(pml4 + APART_TWIN)) + at - pml4, e)
+    return __poke64(at, e | vmm_nx)
+}
+
+# === Changing Tables ========================================================
+
+# From now on this core uses these tables, whether or not it did before: it forgets all that it
+# knows of them. Interrupts are off.
+proc tables_use(tables) {
+    __write_cr3(tables)
+    if apart_on == 0 { return 0 }
+    alloc gate := gate_at(core_self())
+    __poke64(gate + GATE_KERNEL, tables | (apart_pcid << 63))
+    return __poke64(gate + GATE_USER, __peek64(phys_to_virt(tables) + APART_TWIN) | apart_pcid)
+}
+
+# This core forgets one page of the program that it runs.
+proc address_forget(va) {
+    __invlpg(va)
+    if apart_pcid != 0 {
+        # One byte, so that this is right also where interrupts are on: on another core there is
+        # nothing to forget, and there it does no harm.
+        __poke8(gate_at(core_self()) + GATE_USER + 7, 0)
+    }
+    return 0
+}
+
+# Where interrupts from ring 3 arrive from now on, or are taken to.
+proc stack_use(core, top) {
+    if apart_on != 0 { return __poke64(gate_at(core) + GATE_STACK, top) }
+    return tss_set_rsp0(core, top)
+}
