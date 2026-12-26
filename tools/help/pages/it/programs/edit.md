@@ -1,4 +1,4 @@
-<!-- Translated from English page 2e9cc0fd. -->
+<!-- Translated from English page 42d7c2e2. -->
 
 # Editor di testo
 
@@ -31,3 +31,10 @@ cambia solo quando lo salva con `Ctrl+S`.
 
 Ciò che si cerca è un modello: `.` è una lettera qualsiasi, `[0-9]+` un numero e `\.` un
 punto.
+
+## File di computer più vecchi
+
+Un programma vecchio può scrivere con un insieme di caratteri diverso da UTF-8, per esempio
+Windows-1251. L’editor scopre quale, lo mostra in basso e salva il file con lo stesso. Se le
+lettere sono sbagliate, scegliere «Caratteri» nel menu «File», e lì l’insieme con cui sono
+giuste.

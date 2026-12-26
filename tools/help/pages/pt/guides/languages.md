@@ -1,4 +1,4 @@
-<!-- Translated from English page 78ca654a. -->
+<!-- Translated from English page 259e975d. -->
 
 # Idiomas e teclados
 
@@ -44,3 +44,8 @@ seu teclado: “gato”, “diferente de”, “euro”.
 
 Árabe e hebraico são escritos da direita para a esquerda em todo lugar, também no meio de um texto em português. Uma linha
 deles começa à direita, e a seta para a esquerda avança nela.
+
+## Encontrar nomes chineses e coreanos
+
+Com a área de trabalho em chinês, `wenjian` encontra 文件, e `wj`, as primeiras letras, também: no menu
+de programas, nas listas e na busca de arquivos. Em coreano, `ㅍㅇ` encontra 파일.

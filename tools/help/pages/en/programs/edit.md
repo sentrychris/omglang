@@ -29,3 +29,10 @@ file itself changes only when you save it with `Ctrl+S`.
 
 What you search for is a pattern: `.` is any letter, `[0-9]+` a number, and `\.` a
 dot.
+
+## Files from older computers
+
+An older program may write another character set than UTF-8, such as Windows-1251. The
+editor finds out which, shows it at the bottom, and saves the file in the same. If the
+letters are wrong, choose "Characters" in the menu "File", and there the set in which
+they are right.

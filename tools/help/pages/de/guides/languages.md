@@ -1,4 +1,4 @@
-<!-- Translated from English page 78ca654a. -->
+<!-- Translated from English page 259e975d. -->
 
 # Sprachen und Tastaturen
 
@@ -48,3 +48,8 @@ Englisch oder in der Sprache Ihrer Tastatur: „Katze“, „ungleich“, „Eur
 
 Arabisch und Hebräisch werden überall von rechts nach links geschrieben, auch mitten in einem
 deutschen Text. Eine Zeile davon beginnt rechts, und der Pfeil nach links geht darin weiter.
+
+## Chinesische und koreanische Namen finden
+
+Ist die Oberfläche chinesisch, findet `wenjian` 文件, und auch `wj`, die ersten Buchstaben: im
+Starter, in Listen und bei der Suche nach Dateien. Im Koreanischen findet `ㅍㅇ` 파일.

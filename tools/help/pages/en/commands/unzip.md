@@ -15,6 +15,10 @@ Takes files out of a `.zip`.
 - `-L`: makes all names small
 - `-D`: gives folders the time of now, and not the one they had; `-DD` the files too
 - `-q`: says less
+- `-O SET`: the character set of the names, such as `CP866`, when they come out wrong
+
+Old programs do not say in which character set the names of the files are. `unzip` finds
+out from the names and from your language.
 
 Nothing is ever written outside the folder in which you unpack.
 

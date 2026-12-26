@@ -1,4 +1,4 @@
-<!-- Translated from English page 78ca654a. -->
+<!-- Translated from English page 259e975d. -->
 
 # Talen en toetsenborden
 
@@ -44,3 +44,8 @@ tot Vietnam.
 
 Arabisch en Hebreeuws worden overal van rechts naar links geschreven, ook midden in een Nederlandse tekst. Een regel daarvan
 begint rechts, en de pijl naar links gaat erin verder.
+
+## Chinese en Koreaanse namen vinden
+
+Als het bureaublad in het Chinees is, vindt `wenjian` 文件, en `wj`, de eerste letters, ook: in de
+starter, in lijsten en bij het zoeken naar bestanden. In het Koreaans vindt `ㅍㅇ` 파일.
