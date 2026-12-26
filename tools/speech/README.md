@@ -1,13 +1,13 @@
 # The voice
 
 Reads aloud, in eighteen languages: Arabic (as in the news), Chinese
-(Putonghua), Dutch, English, French, German, Hebrew, Hindi, Italian, Japanese,
+(Mandarin, as in China and as in Taiwan), Dutch, English, French, German, Hebrew, Hindi, Italian, Japanese,
 Korean, Polish, Portuguese (as in Brazil), Russian, Spanish (as in America),
 Turkish, Ukrainian and Vietnamese (as in Hanoi). It is what the
 [screen reader](../desktop/reader/README.md) speaks with, and a command,
 `omg-say`. It is written in OMG from the text to the sound wave, records
 nothing of anybody, and needs few files beside the program: how Chinese and
-Japanese words sound ([`data/`](data/), 5.5 MB), without which it does not speak
+Japanese words sound ([`data/`](data/), 6.4 MB), without which it does not speak
 these two, and the names of emoji and rare signs
 ([`signs.words`](../typing/README.md#how-it-works)), without which it says
 "picture", or nothing.
@@ -22,7 +22,7 @@ bin/omg --build tools/speech/say.omg omg-say
 
 | Option | |
 | ------ | - |
-| `--language CODE` | `ar`, `de`, `en`, `es`, `fr`, `he`, `hi`, `it`, `ja`, `ko`, `nl`, `pl`, `pt`, `ru`, `tr`, `uk`, `vi` or `zh`; English unless said |
+| `--language CODE` | `ar`, `de`, `en`, `es`, `fr`, `he`, `hi`, `it`, `ja`, `ko`, `nl`, `pl`, `pt`, `ru`, `tr`, `uk`, `vi`, `zh` or `zh-Hant` (`zh-TW` is the same); English unless said |
 | `--pace N` | How fast, 0.5 to 4; 1 is about 160 words a minute |
 | `--pitch N` | How high: the vibrations of the voice in a second, 60 to 250, 110 unless said |
 | `--letters` | Spell it |
@@ -82,6 +82,7 @@ round, rules with a list of what breaks them:
 | Korean | What letters make of each other (`국물` is gungmul), and words where the spelling does not tell |
 | Vietnamese | The spelling says it all, and the tone; what cannot be a syllable is English |
 | Chinese | How 21,000 signs and 72,000 words are read, with their tones ([`chinese.omg`](tongues/chinese.omg)), and how tones change beside each other. A row of signs is cut into words by how common those are |
+| Chinese of Taiwan | The same with 74,000 words in its own signs, and some that sound different there: 垃圾 is lèsè, 企業 qìyè ([`taiwan.omg`](tongues/taiwan.omg)). Signs of China are read by the other voice, and the other way round, whatever the text says it is |
 | Japanese | 143,000 texts with their sound, for half of them where the voice falls ([`japanese.omg`](tongues/japanese.omg)), and what can follow what; how endings, particles and things that are counted change that |
 | Russian, Ukrainian | Which vowel is strong, for about 5,000 and 3,000 words and beginnings of words ([`russian.omg`](tongues/russian.omg), [`ukrainian.omg`](tongues/ukrainian.omg)): nothing in the spelling tells. An accent that is written (`за́мок`) is obeyed |
 | Arabic, Hebrew | Most vowels are not written. About 2,300 and 2,600 words with theirs ([`ar_words.omg`](tongues/ar_words.omg), [`he_words.omg`](tongues/he_words.omg)), what is written together with them in front and behind ("and in his files" is one word), and the forms that words have, by which the others are guessed. Vowels that are written are obeyed |
@@ -93,8 +94,8 @@ dates ("eine Stunde", "две минуты", "am dritten Mai"). A new language a
 needs its tests: [`tests/speech/README.md`](../../tests/speech/README.md).
 
 These lists and rules were written for this voice, by Claude. What is in
-[`data/`](data/) comes from others: [`make_chinese.omg`](make_chinese.omg) and
-[`make_japanese.omg`](make_japanese.omg) make it, and
+[`data/`](data/) comes from others: [`make_chinese.omg`](make_chinese.omg),
+[`make_taiwan.omg`](make_taiwan.omg) and [`make_japanese.omg`](make_japanese.omg) make it, and
 [`LICENSES.txt`](data/LICENSES.txt) says whose it is. Nobody who grew up with
 one of these languages has listened to the voice yet.
 
@@ -125,7 +126,8 @@ is high or low on each beat. There a sound carries its tone (`a^2`), and
 - Of a text in letters that no voice here knows, only their name is said:
   "Greek text".
 - A Chinese sign that is read in several ways (行, 长) is right in words that are
-  known, and else as it is read most often. Chinese signs in a text of another
+  known, and else as it is read most often. There is no Cantonese: texts of Hong
+  Kong are read in Mandarin. Chinese signs in a text of another
   language are taken for Japanese only with kana between them.
 - A word from another language in the same letters ("Download" in a French
   text) is read by the rules of the text, but for some that are common on
