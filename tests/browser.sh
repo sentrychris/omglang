@@ -484,8 +484,15 @@ if [ "$(br fonts)" = "found" ]; then
     assert_eq "what they see of six pages that change and scroll at random, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-views.txt)" \
         "$(br_page --wait 9000 --page-only --size 1280x720 tests/browser/pages/js/views.html)"
+    assert_eq "each kind of event: what it carries and what it can be made with, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-kinds.txt)" "$(br_page tests/browser/pages/js/kinds.html)"
+    assert_eq "events that are sent twice, stopped, cancelled, and window.event, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-twice.txt)" "$(br_page tests/browser/pages/js/twice.html)"
     assert_eq "what JavaScript has got since 2023, and what it keeps for old pages, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-newer.txt)" "$(br_page tests/browser/pages/js/newer.html)"
+    assert_eq "what a window has around its page: navigator, performance, matchMedia and more, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-around.txt)" \
+        "$(br_page --page-only --size 1280x720 tests/browser/pages/js/around.html)"
     assert_eq "copies of 67 values (structuredClone), and what cannot be copied, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-copies.txt)" "$(br_page tests/browser/pages/js/copies.html)"
     assert_eq "messages through ports, to the window and to all of one name, as in Chromium" \

@@ -259,6 +259,8 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `walk.omg` | 370 | `TreeWalker` and `NodeIterator`. |
 | `frames.omg` | 630 | What happens once for each picture that is drawn: `requestAnimationFrame()`, `ResizeObserver`, `IntersectionObserver`. |
 | `posts.omg` | 410 | Values that a page sends, and copies of them: `structuredClone()`, `MessageChannel`, `BroadcastChannel`, `postMessage()`. |
+| `happen.omg` | 580 | The kinds of events, what each of them carries, and how a script makes one. |
+| `around.omg` | 690 | What a window has around its document: `navigator`, `screen`, `performance`, `matchMedia()`, `document.fonts` and more. |
 | `rects.omg` | 110 | `DOMRect`: where something is, as scripts are told. |
 | `rows.omg` | 250 | Tables for scripts: rows, cells, `insertRow()` and the like. |
 | `checks.omg` | 650 | What is wrong with a field: `required`, `pattern`, `min`, dates, addresses. |
@@ -952,6 +954,15 @@ everything in it, so nobody sees later changes: this is what
 until it is started, and can be sent through another port itself, as the
 bytes of an `ArrayBuffer` can; whoever sent them then has none. All of it
 stays within one page: a `BroadcastChannel` does not reach other windows.
+
+`happen.omg` holds a table of the 30 kinds of events: what each carries,
+what it is called there and what a script may give when it makes one. An event
+of the browser itself is made from the same table and says `isTrusted`; one that
+a script made never does. `around.omg` is what stands around the document:
+`navigator`, `screen`, `performance`, `matchMedia()`, `visualViewport` and so
+on. What they say about the person's computer is little and the same for
+everybody: the language is always "en-US", there are no plugins, and every
+permission that a page asks about is refused.
 
 Scripts run when the whole document has been parsed: first those that
 stand where they are to run, in the order the document has them, then,
