@@ -1,0 +1,714 @@
+;;;omg
+# Cameras and phones that do not exist, for usb_thing.omg: they speak PTP (ISO 15740), phones
+# with what MTP and Android add to it. The files on them are made up, but what is written to
+# a phone stays there until it is pulled out.
+#
+# The real gphoto2 and libmtp work with them, see tests/usb/README.md.
+#
+# No two makers have read the standard in the same way, so each can be odd (`mood`):
+#
+#     apart     the head of an answer comes in a packet of its own
+#     endless   the head does not say how long the data is
+#     slow      takes its time for each question
+#     half      gives half of the part of a file that one asks for
+#     stalls    stops its endpoint when it does not want something
+#     mute      says nothing until it is reset
+#     old       a phone that does not say that it is one, but for a name
+#     plain     a phone without the additions of Android and without lists of values
+#     garbled   its lists of values make no sense
+#     locked    has no files for the first two seconds, and says when it has
+#     lively    takes pictures on its own, and removes them
+#     sulks     says what it is, and then nothing until it is reset
+#     vague     does not say what its film is, only that there is something
+#     modest    does not say how large its film is, as with those of more than 4 GiB
+#     swaps     gets another card after a second and a half, with the same numbers for other files
+#     hasty     says at that time that there is a new card, and is busy when it is asked for it
+#     proud     does not move files
+#     twins     has two pictures of one name, and gives files only as a whole
+#     clings    is busy when it shall remove something for the first time
+#     tired     needs a moment after it has stopped its endpoint
+#     vast      does not know how much fits on its second card
+#     lingers   takes a second to say goodbye
+#     spills    takes a file and says at the end that it did not get it
+import "usb_redir.omg" as redir
+import "std/str" as str
+
+alloc FILE := 0x3000            # what a thing is: a file of no known kind, a folder, a picture ...
+alloc FOLDER := 0x3001
+alloc KINDS := {jpg: 0x3801, jpeg: 0x3801, png: 0x380B, txt: 0x3004, mp3: 0x3009, mp4: 0xB982, pdf: 0x3000}
+
+alloc COMMAND := 1
+alloc DATA := 2
+alloc ANSWER := 3
+alloc EVENT := 4
+
+alloc DONE := 0x2001            # answers
+alloc NO_SESSION := 0x2003
+alloc CANNOT := 0x2005
+alloc WRONG_LENGTH := 0x2007
+alloc NO_STORE := 0x2008
+alloc NO_THING := 0x2009
+alloc NO_PROPERTY := 0x200A
+alloc FULL := 0x200C
+alloc PROTECTED := 0x200D
+alloc READ_ONLY := 0x200E
+alloc NO_THUMBNAIL := 0x2010
+alloc NOT_DESCRIBED := 0x2015
+alloc NO_FOLDER := 0x201A
+alloc BUSY := 0x2019
+alloc WRONG_NUMBER := 0x201D
+alloc HAS_SESSION := 0x201E
+alloc NO_SUCH_KIND_OF_VALUE := 0xA801
+
+alloc ADDED := 0x4002           # events
+alloc REMOVED := 0x4003
+
+# Kinds of numbers.
+alloc U16 := 4
+alloc U32 := 6
+alloc U64 := 8
+alloc U128 := 10
+alloc TEXT := 0xFFFF
+
+alloc P_STORE := 0xDC01
+alloc P_KIND := 0xDC02
+alloc P_PROTECTED := 0xDC03
+alloc P_SIZE := 0xDC04
+alloc P_NAME := 0xDC07
+alloc P_CHANGED := 0xDC09
+alloc P_PARENT := 0xDC0B
+alloc P_ID := 0xDC41
+alloc P_TITLE := 0xDC44
+alloc PROPERTIES := [[P_STORE, U32], [P_KIND, U16], [P_PROTECTED, U16], [P_SIZE, U64], [P_NAME, TEXT], [P_CHANGED, TEXT], [P_PARENT, U32], [P_ID, U128], [P_TITLE, TEXT]]
+
+proc u16(v) { return redir.little(v, 2) }
+proc u32(v) { return redir.little(v, 4) }
+proc u64(v) { return redir.little(v, 8) }
+
+# How many letters with the one that ends it, and then UTF-16.
+proc text(s) {
+    if s == "" { return to_bytes([0]) }
+    alloc out := []
+    for c in s {
+        alloc n := ascii(c)
+        if n > 0xFFFF {
+            append(out, 0xD800 + ((n - 0x10000) >> 10))
+            n := 0xDC00 + (n & 0x3FF)
+        }
+        append(out, n)
+    }
+    append(out, 0)
+    alloc b := to_bytes([length(out)])
+    for n in out { b := b + u16(n) }
+    return b
+}
+
+proc numbers(list) {
+    alloc b := u32(length(list))
+    for n in list { b := b + u16(n) }
+    return b
+}
+
+proc longer(list) {
+    alloc b := u32(length(list))
+    for n in list { b := b + u32(n) }
+    return b
+}
+
+# A text at `at`: [the text, where it ends].
+proc read_text(b, at) {
+    alloc n := b[at]
+    alloc units := [redir.from_little(b, at + 1 + 2 * i, 2) for i in 0..n]
+    alloc out := []
+    alloc i := 0
+    loop i < n and units[i] != 0 {
+        alloc c := units[i]
+        i += 1
+        if c >= 0xD800 and c < 0xDC00 and i < n {
+            c := 0x10000 + ((c & 0x3FF) << 10) + (units[i] & 0x3FF)
+            i += 1
+        }
+        append(out, chr(c))
+    }
+    return [list_join(out, ""), at + 1 + 2 * n]
+}
+
+# What stands at each place of a file that was not written by anybody.
+proc made(seed, at, n) { return to_bytes([((i >> 9) + i * 7 + seed) & 255 for i in at..at + n]) }
+
+class Thing {
+    alloc number := 0
+    alloc store := 0
+    alloc parent := 0
+    alloc name := ""
+    alloc kind := FILE
+    alloc size := 0
+    alloc has := none                   # its bytes, or none when they are made up
+    alloc changed := "20261224T180000"
+    alloc protected := false
+
+    proc read(at, n) {
+        n := max(min(n, self.size - at), 0)
+        return self.has == none ? made(self.number, at, n) : self.has[at:at + n]
+    }
+
+    proc write(at, data) {
+        if self.has == none { self.has := self.read(0, self.size) }
+        if length(self.has) < at { self.has := self.has + bytes_repeat(0, at - length(self.has)) }
+        self.has := self.has[:at] + data + self.has[at + length(data):]
+        self.size := length(self.has)
+        return none
+    }
+}
+
+proc min(a, b) { return a < b ? a : b }
+proc max(a, b) { return a > b ? a : b }
+
+class Media extends redir.Device {
+    alloc maker := "OMG"
+    alloc model := "Media"
+    alloc packet := 512
+    alloc stores := []                  # [number, its name, how much it can take, may be written]
+    alloc things := {}
+    alloc last := 0                     # the number of the newest thing
+    alloc can := []                     # what it can be asked
+    alloc about_it := ""                # which additions it has
+    alloc session := 0
+    alloc now := none                   # what was asked and waits for data: [code, transaction, numbers]
+    alloc data := []                    # and as much of that as has come
+    alloc missing := 0
+    alloc coming := none                # a file that is described and not sent yet
+    alloc apart := false                # the head of an answer comes for itself
+    alloc slow := 0                     # ms for each question
+    alloc moods := {}
+    alloc halted := 0                   # why its endpoint has stopped
+    alloc rests := 0                    # until then it does not want to go on
+    alloc since := 0                    # when it was asked for the first time
+    alloc steps := 0
+    alloc log := []
+
+    proc init() {
+        self.ends := true
+        self.faces(6, 1, 1)
+    }
+
+    proc mood(name) {
+        self.moods[name] := true
+        if name == "apart" { self.apart := true }
+        if name == "slow" { self.slow := 20 }
+        if name == "tired" { self.moods["stalls"] := true }
+        if name == "twins" {
+            self.can := [c for c in self.can if c != 0x101B and c < 0x95C0 or c > 0x9900 or (c > 0x9800 and c != 0x9805)]
+            self.add(self.things["2"].store, 2, self.things["3"].name, 700)
+        }
+        if name == "old" { self.faces(255, 255, 0) }
+        if name == "plain" {
+            self.about_it := "microsoft.com: 1.0;"
+            self.can := [c for c in self.can if c < 0x95C0 or c > 0x9900 or (c > 0x9800 and c != 0x9805)]
+        }
+        return none
+    }
+    proc odd(name) { return has_key(self.moods, name) }
+
+    # Its interface, which has a name when there is a fourth text.
+    proc faces(cls, sub, protocol) {
+        alloc name := length(self.texts) > 3 ? 4 : 0
+        self.configs := [redir.configuration(1, redir.says([4, 0, 0, 3, cls, sub, protocol, name]) + redir.bulk(0x81, self.packet) + redir.bulk(2, self.packet) + redir.news(0x83, 28, 6))]
+        return none
+    }
+
+    # What it does by itself.
+    proc tick() {
+        if self.session == 0 or self.since == 0 { return none }
+        alloc past := time_ms() - self.since
+        if self.odd("locked") and self.steps == 0 and past > 2000 {
+            self.steps := 1
+            for s in self.stores { self.event(0x4004, s[0]) }
+        }
+        if self.odd("swaps") and self.steps == 0 and past > 1500 {
+            self.steps := 1
+            alloc before := self.things
+            self.things := {}
+            self.last := 0
+            for i in 1..length(before) + 1 { self.add(self.stores[0][0], 0, f"OTHER_{i}.JPG", 100 * i) }
+            self.event(0x4005, self.stores[0][0])
+            self.event(0x4004, self.stores[0][0])
+        }
+        if self.odd("hasty") and self.steps == 0 and past > 1500 {
+            self.steps := 1
+            self.event(0x4004, 0x00090001)
+        }
+        if self.odd("lively") {
+            alloc folder := self.things["2"]
+            if self.steps == 0 and past > 1500 {
+                self.steps := 1
+                self.event(ADDED, self.add(folder.store, folder.number, "NEW.JPG", 1234).number)
+            } elif self.steps == 1 and past > 3000 {
+                self.steps := 2
+                self.event(REMOVED, self.last)
+                self.remove(self.things[self.last])
+            }
+        }
+        return none
+    }
+    proc refuses(address) { return address == 0x81 and self.halted != 0 }
+    proc went_on(address) { return none }
+
+    proc add(store, parent, name, size) {
+        alloc t := Thing()
+        self.last += 1
+        t.number := self.last
+        t.store := store
+        t.parent := parent
+        t.name := name
+        t.size := size
+        if size < 0 {
+            t.kind := FOLDER
+            t.size := 0
+        } else {
+            alloc parts := str.split(str.to_lower(name), ".")
+            if has_key(KINDS, parts[-1]) { t.kind := KINDS[parts[-1]] }
+        }
+        self.things[t.number] := t
+        return t
+    }
+
+    proc used(store) {
+        alloc n := 0
+        for k, t in self.things { if t.store == store { n += t.size } }
+        return n
+    }
+
+    proc store(number) {
+        for s in self.stores { if s[0] == number { return s } }
+        return none
+    }
+
+    proc all() {
+        alloc out := []
+        for k, t in self.things { append(out, t) }
+        return out
+    }
+
+    # Those in a folder: 0 is any, and -1 (or 0xFFFFFFFF) what is in no folder.
+    proc inside(store, kind, parent) {
+        return [t for t in self.all() if (store == 0xFFFFFFFF or t.store == store) and (kind == 0 or t.kind == kind) and (parent == 0 or t.parent == (parent == 0xFFFFFFFF ? 0 : parent))]
+    }
+
+    # --- on the wire ---
+
+    proc head(kind, code, transaction, n) { return u32(min(n + 12, 0xFFFFFFFF)) + u16(kind) + u16(code) + u32(transaction) }
+
+    proc give_data(b) {
+        alloc h := self.head(DATA, self.now[0], self.now[1], self.odd("endless") ? 0xFFFFFFFF : length(b))
+        if self.apart {
+            self.say(0x81, h)
+            return self.say(0x81, b)
+        }
+        return self.say(0x81, h + b)
+    }
+
+    proc answer(code, values) {
+        alloc b := to_bytes([])
+        for v in values { b := b + u32(v) }
+        return self.say(0x81, self.head(ANSWER, code, self.now[1], length(b)) + b)
+    }
+
+    proc event(code, value) {
+        return self.call(0x83, self.head(EVENT, code, 0xFFFFFFFF, 4) + u32(value))
+    }
+
+    proc told(address, b) {
+        if address != 2 { return redir.REFUSED }
+        if self.missing > 0 {
+            append(self.data, b)
+            self.missing -= length(b)
+            if self.missing <= 0 or length(b) == 0 { self.all_there() }
+            return redir.OK
+        }
+        if length(b) == 0 { return redir.OK }
+        if length(b) < 12 { return redir.REFUSED }
+        alloc [size, kind, code, transaction] := [redir.from_little(b, 0, 4), redir.from_little(b, 4, 2), redir.from_little(b, 6, 2), redir.from_little(b, 8, 4)]
+        if kind == DATA and self.now != none {
+            self.data := [b[12:]]
+            self.missing := size - length(b)
+            if self.missing <= 0 { self.all_there() }
+            return redir.OK
+        }
+        if kind != COMMAND { return redir.REFUSED }
+        alloc values := [redir.from_little(b, 12 + 4 * i, 4) for i in 0..(length(b) - 12) // 4]
+        loop length(values) < 5 { append(values, 0) }
+        self.now := [code, transaction, values]
+        if self.since == 0 { self.since := time_ms() }
+        if self.slow > 0 { sleep_ms(self.slow) }
+        if self.odd("mute") or (self.odd("sulks") and code == 0x1002) { return redir.OK }
+        if not (code in self.can) {
+            self.answer(CANNOT, [])
+        } elif self.session == 0 and code != 0x1001 and code != 0x1002 {
+            self.answer(NO_SESSION, [])
+        } elif not (code in [0x100C, 0x100D, 0x1016, 0x9804, 0x95C2]) {
+            alloc r := self.does(code, values)
+            if r != DONE and type_of(r) != 5 and self.odd("stalls") {
+                self.halted := r
+                self.rests := time_ms() + 300
+                self.give(0x81)
+                return redir.OK
+            }
+            if type_of(r) == 5 { self.answer(r[0], r[1:]) } else { self.answer(r, []) }
+        }
+        return redir.OK
+    }
+
+    proc all_there() {
+        alloc size := 0
+        for part in self.data { size += length(part) }
+        alloc b := bytes_repeat(0, size)
+        alloc at := 0
+        for part in self.data {
+            bytes_copy(part, 0, b, at, length(part))
+            at += length(part)
+        }
+        self.data := []
+        self.missing := 0
+        alloc r := self.takes(self.now[0], self.now[2], b)
+        if type_of(r) == 5 { self.answer(r[0], r[1:]) } else { self.answer(r, []) }
+        return none
+    }
+
+    # Requests of the class: call off, start anew, and how it is.
+    proc asked(kind, request, value, index, len, data) {
+        if kind == 0x21 and request == 0x64 {
+            self.changed()
+            return to_bytes([])
+        }
+        if kind == 0x21 and request == 0x66 {
+            self.changed()
+            self.session := 0
+            return to_bytes([])
+        }
+        if kind == 0xA1 and request == 0x67 {
+            if self.odd("tired") and time_ms() < self.rests { return u16(4) + u16(BUSY) }
+            alloc how := self.halted == 0 ? DONE : self.halted
+            self.halted := 0
+            return u16(4) + u16(how)
+        }
+        return none
+    }
+
+    # What was reset can be talked to again.
+    proc start_over(config) {
+        if self.since != 0 {
+            for name in ["mute", "sulks"] { if self.odd(name) { dict_delete(self.moods, name) } }
+        }
+        self.session := 0
+        self.halted := 0
+        return super.start_over(config)
+    }
+
+    proc changed() {
+        self.has[0x81] := []
+        self.data := []
+        self.missing := 0
+        self.now := none
+        self.coming := none
+        return none
+    }
+
+    # --- what it is asked ---
+
+    proc about_device() {
+        return u16(100) + u32(self.about_it == "" ? 0 : 6) + u16(100) + text(self.about_it) + u16(0) + numbers(self.can) + numbers([ADDED, REMOVED]) + numbers([0x5001]) + numbers([0x3801]) + numbers([FILE, FOLDER, 0x3004, 0x3009, 0x3801, 0x380B, 0xB982]) + text(self.maker) + text(self.model) + text("1.0") + text(self.texts[2])
+    }
+
+    proc about_store(s) {
+        if self.odd("vast") and s[0] != self.stores[0][0] { return u16(4) + u16(2) + u16(0) + bytes_repeat(255, 8) + bytes_repeat(255, 8) + u32(0xFFFFFFFF) + text(s[1]) + text("") }
+        return u16(4) + u16(2) + u16(s[3] ? 0 : 1) + u64(s[2]) + u64(max(s[2] - self.used(s[0]), 0)) + u32(0xFFFFFFFF) + text(s[1]) + text("")
+    }
+
+    proc about_thing(t) {
+        alloc thumb := self.thumbnail(t)
+        alloc size := self.odd("modest") and t.kind == 0xB982 ? 0xFFFFFFFF : min(t.size, 0xFFFFFFFF)
+        return u32(t.store) + u16(t.kind) + u16(t.protected ? 1 : 0) + u32(size) + u16(thumb == none ? 0 : 0x3801) + u32(thumb == none ? 0 : length(thumb)) + u32(thumb == none ? 0 : 160) + u32(thumb == none ? 0 : 120) + u32(0) + u32(0) + u32(0) + u32(t.parent) + u16(t.kind == FOLDER ? 1 : 0) + u32(0) + u32(0) + text(t.name) + text(t.changed) + text(t.changed) + text("")
+    }
+
+    proc thumbnail(t) { return t.kind == 0x3801 ? made(t.number + 100, 0, 700) : none }
+
+    proc property(t, code) {
+        if code == P_STORE { return u32(t.store) }
+        if code == P_KIND { return u16(t.kind) }
+        if code == P_PROTECTED { return u16(t.protected ? 1 : 0) }
+        if code == P_SIZE { return u64(t.size) }
+        if code == P_NAME or code == P_TITLE { return text(t.name) }
+        if code == P_CHANGED { return text(t.changed) }
+        if code == P_PARENT { return u32(t.parent) }
+        return u64(t.number) + u64(0)
+    }
+
+    proc remove(t) {
+        for inner in self.inside(0xFFFFFFFF, 0, t.number) { self.remove(inner) }
+        return dict_delete(self.things, t.number)
+    }
+
+    # Whether something can be put there: DONE, or what is wrong.
+    proc fits(store, parent, size) {
+        alloc s := self.store(store)
+        if s == none { return NO_STORE }
+        if not s[3] { return READ_ONLY }
+        if parent != 0 and (not has_key(self.things, parent) or self.things[parent].kind != FOLDER) { return NO_FOLDER }
+        return self.used(store) + size > s[2] ? FULL : DONE
+    }
+
+    # Returns an answer, or a list of one and numbers with it.
+    proc does(code, v) {
+        if code == 0x1001 {
+            self.give_data(self.about_device())
+            return DONE
+        }
+        if code == 0x1002 {
+            if v[0] == 0 { return WRONG_NUMBER }
+            if self.session != 0 { return [HAS_SESSION, self.session] }
+            self.session := v[0]
+            return DONE
+        }
+        if code == 0x1003 {
+            if self.odd("lingers") { sleep_ms(1000) }
+            self.session := 0
+            return DONE
+        }
+        if code == 0x1004 {
+            if self.odd("hasty") and self.steps > 0 and self.steps < 4 {
+                self.steps += 1
+                return BUSY
+            }
+            self.give_data(longer(self.odd("locked") and self.steps == 0 ? [] : [s[0] for s in self.stores]))
+            return DONE
+        }
+        if code == 0x1005 {
+            if self.store(v[0]) == none { return NO_STORE }
+            self.give_data(self.about_store(self.store(v[0])))
+            return DONE
+        }
+        if code == 0x1006 or code == 0x1007 {
+            if v[0] != 0xFFFFFFFF and self.store(v[0]) == none { return NO_STORE }
+            if v[2] != 0 and v[2] != 0xFFFFFFFF and not has_key(self.things, v[2]) { return NO_FOLDER }
+            alloc list := self.inside(v[0], v[1], v[2])
+            if code == 0x1006 { return [DONE, length(list)] }
+            self.give_data(longer([t.number for t in list]))
+            return DONE
+        }
+        if code == 0x9801 {
+            self.give_data(numbers([p[0] for p in PROPERTIES]))
+            return DONE
+        }
+        if code == 0x9802 {
+            for p in PROPERTIES {
+                if p[0] == v[0] {
+                    alloc nothing := p[1] == TEXT ? text("") : bytes_repeat(0, p[1] == U16 ? 2 : (p[1] == U32 ? 4 : (p[1] == U64 ? 8 : 16)))
+                    self.give_data(u16(p[0]) + u16(p[1]) + to_bytes([p[0] == P_NAME ? 1 : 0]) + nothing + u32(0) + to_bytes([0]))
+                    return DONE
+                }
+            }
+            return NO_SUCH_KIND_OF_VALUE
+        }
+        if code == 0x9805 { return self.many(v) }
+        if code == 0x1014 or code == 0x1015 { return NO_PROPERTY }
+
+        # From here on it is about one thing.
+        alloc t := has_key(self.things, v[0]) ? self.things[v[0]] : none
+        if code == 0x100B and v[0] == 0xFFFFFFFF {
+            self.things := {}
+            return DONE
+        }
+        if t == none { return NO_THING }
+        if code == 0x1008 {
+            if self.odd("vague") and t.kind == 0xB982 { return 0x2002 }
+            self.give_data(self.about_thing(t))
+            return DONE
+        }
+        if code == 0x1009 {
+            if t.kind == FOLDER { return NO_THING }
+            return self.pour(t, 0, t.size, [])
+        }
+        if code == 0x100A {
+            if self.thumbnail(t) == none { return NO_THUMBNAIL }
+            self.give_data(self.thumbnail(t))
+            return DONE
+        }
+        if code == 0x101B or code == 0x95C1 {
+            alloc at := code == 0x101B ? v[1] : v[1] | (v[2] << 32)
+            alloc n := max(min(code == 0x101B ? v[2] : v[3], t.size - at), 0)
+            if self.odd("half") and n > 1 { n := n // 2 }
+            return self.pour(t, at, n, [n])
+        }
+        if code == 0x9803 {
+            if not (v[1] in [p[0] for p in PROPERTIES]) { return NO_SUCH_KIND_OF_VALUE }
+            self.give_data(self.property(t, v[1]))
+            return DONE
+        }
+        if code == 0x9810 {
+            self.give_data(longer([]))
+            return DONE
+        }
+        if code == 0x95C4 or code == 0x95C5 { return DONE }
+        if not self.store(t.store)[3] { return READ_ONLY }
+        if t.protected { return PROTECTED }
+        if code == 0x100B {
+            if self.odd("clings") and not has_key(self.moods, f"clings to {t.number}") {
+                self.moods[f"clings to {t.number}"] := true
+                return BUSY
+            }
+            self.remove(t)
+            return DONE
+        }
+        if code == 0x1019 {
+            if self.odd("proud") { return CANNOT }
+            alloc r := self.fits(v[1], v[2], v[1] == t.store ? 0 : t.size)
+            if r != DONE { return r }
+            alloc up := v[2]
+            loop up != 0 {
+                if up == t.number { return NO_FOLDER }
+                up := self.things[up].parent
+            }
+            t.store := v[1]
+            t.parent := v[2]
+            return DONE
+        }
+        if code == 0x95C3 {
+            alloc size := v[1] | (v[2] << 32)
+            if size > t.size { t.write(size, to_bytes([])) } else {
+                t.has := t.read(0, size)
+                t.size := size
+            }
+            return DONE
+        }
+        return CANNOT
+    }
+
+    # A part of a file. A large one goes out piece by piece, as it is asked for.
+    proc pour(t, at, n, says) {
+        alloc h := self.head(DATA, self.now[0], self.now[1], self.odd("endless") ? 0xFFFFFFFF : n)
+        if self.apart {
+            self.say(0x81, h)
+            h := to_bytes([])
+        }
+        alloc skip := length(h)
+        self.say(0x81, redir.Flow(n + skip, proc(from, count) {
+            if from >= skip { return t.read(at + from - skip, count) }
+            return (h + t.read(at, max(from + count - skip, 0)))[from:from + count]
+        }))
+        return [DONE] + says
+    }
+
+    # The values of many things at once.
+    proc many(v) {
+        alloc list := []
+        if v[0] == 0xFFFFFFFF {
+            list := self.all()
+        } elif v[4] == 0 {
+            if not has_key(self.things, v[0]) { return NO_THING }
+            list := [self.things[v[0]]]
+        } elif v[4] == 1 {
+            list := self.inside(0xFFFFFFFF, 0, v[0] == 0 ? 0xFFFFFFFF : v[0])
+        } else {
+            return 0xA807                       # so deep it cannot
+        }
+        alloc rows := [p for p in PROPERTIES if v[2] == 0xFFFFFFFF or p[0] == v[2]]
+        if length(rows) == 0 { return NO_SUCH_KIND_OF_VALUE }
+        alloc parts := [u32(length(list) * length(rows))]
+        for t in list {
+            for p in rows { append(parts, u32(t.number) + u16(p[0]) + u16(p[1]) + self.property(t, p[0])) }
+        }
+        alloc b := to_bytes([])
+        for part in parts { b := b + part }
+        self.give_data(self.odd("garbled") ? b[:length(b) // 2] : b)
+        return DONE
+    }
+
+    # Something that came with data.
+    proc takes(code, v, b) {
+        if code == 0x100C {
+            alloc kind := redir.from_little(b, 4, 2)
+            alloc size := redir.from_little(b, 8, 4)
+            alloc [name, end] := read_text(b, 52)
+            alloc made_at := read_text(b, end)
+            alloc changed := read_text(b, made_at[1])[0]
+            alloc store := v[0] == 0 ? self.stores[0][0] : v[0]
+            alloc parent := v[1] == 0xFFFFFFFF ? 0 : v[1]
+            alloc r := self.fits(store, parent, size == 0xFFFFFFFF ? 0 : size)
+            if r != DONE { return r }
+            alloc t := self.add(store, parent, name, kind == FOLDER ? -1 : 0)
+            t.kind := kind
+            t.has := to_bytes([])
+            if changed != "" { t.changed := changed }
+            self.coming := kind == FOLDER ? none : [t.number, size]
+            return [DONE, store, v[1], t.number]
+        }
+        if code == 0x100D {
+            if self.coming == none { return NOT_DESCRIBED }
+            alloc [number, size] := self.coming
+            self.coming := none
+            if self.odd("spills") and size > 0 { return 0x2002 }
+            if length(b) != size and size != 0xFFFFFFFF {
+                dict_delete(self.things, number)
+                return WRONG_LENGTH
+            }
+            self.things[number].write(0, b)
+            return DONE
+        }
+        if code == 0x1016 { return NO_PROPERTY }
+        if not has_key(self.things, v[0]) { return NO_THING }
+        alloc t := self.things[v[0]]
+        if not self.store(t.store)[3] { return READ_ONLY }
+        if code == 0x9804 {
+            if v[1] != P_NAME { return NO_SUCH_KIND_OF_VALUE }
+            t.name := read_text(b, 0)[0]
+            return DONE
+        }
+        alloc more := (v[1] | (v[2] << 32)) + length(b) - t.size
+        if more > 0 and self.fits(t.store, 0, more) != DONE { return FULL }
+        t.write(v[1] | (v[2] << 32), b)
+        return [DONE, length(b)]
+    }
+}
+
+# As a camera of about 2010: nothing but PTP, and a card that one can only read and empty.
+class Camera extends Media {
+    alloc model := "Camera"
+    alloc texts := ["OMG", "Camera", "C-0001"]
+    alloc can := [0x1001, 0x1002, 0x1003, 0x1004, 0x1005, 0x1006, 0x1007, 0x1008, 0x1009, 0x100A, 0x100B, 0x1014, 0x1015, 0x101B]
+    alloc stores := [[0x00010001, "CARD", 8 << 30, true]]
+
+    proc init() {
+        super.init()
+        alloc top := self.add(0x00010001, 0, "DCIM", -1)
+        alloc first := self.add(0x00010001, top.number, "100OMGCA", -1)
+        for i in 1..6 { self.add(0x00010001, first.number, f"DSC_000{i}.JPG", 100_000 * i + 24 + 488 * (i % 2)) }
+        self.things[first.number + 2].protected := true
+        alloc second := self.add(0x00010001, top.number, "101OMGCA", -1)
+        self.add(0x00010001, second.number, "MOV_0006.MP4", 3_000_000)
+    }
+}
+
+# As an Android phone: two stores, names in all scripts, a film of more than 4 GiB.
+class Phone extends Media {
+    alloc model := "Phone"
+    alloc texts := ["OMG", "Phone", "P-0001"]
+    alloc about_it := "microsoft.com: 1.0; android.com: 1.0;"
+    alloc can := [0x1001, 0x1002, 0x1003, 0x1004, 0x1005, 0x1006, 0x1007, 0x1008, 0x1009, 0x100A, 0x100B, 0x100C, 0x100D, 0x1014, 0x1015, 0x1016, 0x1019, 0x101B, 0x9801, 0x9802, 0x9803, 0x9804, 0x9805, 0x9810, 0x95C1, 0x95C2, 0x95C3, 0x95C4, 0x95C5]
+    alloc stores := [[0x00010001, "Internal shared storage", 64 << 30, true], [0x00020001, "SD card", 1 << 20, true]]
+
+    proc init() {
+        super.init()
+        self.texts := self.texts + ["MTP"]
+        self.faces(6, 1, 1)
+        alloc pictures := self.add(0x00010001, 0, "DCIM", -1)
+        alloc camera := self.add(0x00010001, pictures.number, "Camera", -1)
+        self.add(0x00010001, camera.number, "IMG_20261224_180000.jpg", 2_345_678)
+        self.add(0x00010001, camera.number, "VID_20261224_181500.mp4", 5 << 30)
+        alloc got := self.add(0x00010001, 0, "Download", -1)
+        self.add(0x00010001, got.number, "Reise – Übersicht 😀.pdf", 4096 * 3 - 12)
+        self.add(0x00010001, got.number, "empty.txt", 0)
+        self.add(0x00010001, 0, "Music", -1)
+        self.add(0x00020001, 0, "写真.jpg", 512)
+    }
+}

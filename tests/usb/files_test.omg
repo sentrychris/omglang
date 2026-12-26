@@ -1,0 +1,672 @@
+;;;omg
+# The files of a camera or a phone (tools/usb/lib/media.omg), with one that does not exist:
+#
+#     files_test camera             # every question and what comes of it
+#     files_test phone:apart:slow   # in all the ways in which stand_in.omg can be odd
+#     files_test odd vague          # what one that misbehaves must not lead to, see ODD
+#     files_test random SEED STEPS phone:rough=7
+#     files_test left /dev/bus/usb/001/002 /bin/omg-usb-talk
+#
+# The last one does things at random and keeps in mind what has to be there. A third argument
+# to the first forms is a real device or one in QEMU, /dev/bus/usb/001/002, and then the fourth
+# the program that speaks with it.
+
+import "std/bytes" as bytes
+import "std/str" as str
+import "../../tools/usb/lib/devices.omg" as devices
+import "../../tools/usb/lib/link.omg" as link
+import "../../tools/usb/lib/ptp.omg" as ptp
+import "../../tools/usb/lib/media.omg" as media
+
+alloc OMG := env_get("OMG") == none ? "bin/omg" : env_get("OMG")
+alloc bad := [0]
+
+# The interface of a device that gives files, from what it says about itself. Its texts are not
+# in there, and some have nothing else to know them by.
+proc its_files(said) {
+    alloc interfaces := devices.parse(said).configurations[0].interfaces
+    for i in interfaces { i.name := "MTP" }
+    return devices.media({interfaces: interfaces})
+}
+
+class Connection {
+    proc init(argv, path) {
+        self.m := none
+        self.c := none
+        self.why := none
+        self.begun := false
+        self.said := []
+        self.calm := true
+        self.later := []                # what to do next, one after the other
+        self.l := link.Link(argv, path, {begun: self._open, lost: self._lost})
+        loop not self.begun and self.why == none { self.step(-1) }
+    }
+    proc _lost(why) {
+        self.why := type_of(why) == type_of("") ? why : link.why(why)
+        return none
+    }
+    proc _open(said) {
+        self.c := ptp.Ptp(self.l, its_files(said), {begun: proc() {
+            self.m := media.Media(self.c, {begun: proc() {
+                self.begun := true
+                return none
+            }, say: proc(text) {
+                append(self.said, text)
+                return none
+            }}, "/tmp")
+            return none
+        }, lost: self._lost, news: proc(code, n) { return self.m == none ? none : self.m.news(code, n) }})
+        return none
+    }
+    proc step(most) {
+        if length(self.later) > 0 {
+            alloc list := self.later
+            self.later := []
+            for go in list { go() }
+            return none
+        }
+        alloc it := self.m != none ? self.m : self.c != none ? self.c : self.l
+        alloc [r, w, ms] := it.wants()
+        if most >= 0 and (ms < 0 or ms > most) { ms := most }
+        alloc [a, b] := tcp_poll(r, w, ms)
+        it.turn(a, b)
+        return none
+    }
+    proc wait(ms) {
+        alloc end := clock_ms() + ms
+        loop clock_ms() < end and self.why == none { self.step(end - clock_ms()) }
+        return none
+    }
+    # What came of `go(then)`: [fault, value]
+    proc ask(go) {
+        alloc got := []
+        go(proc(fault, value) {
+            append(got, [fault, value])
+            return none
+        })
+        loop length(got) == 0 {
+            if self.why != none { return [-1, self.why] }
+            self.step(-1)
+        }
+        if length(got) > 1 { wrong("an answer came twice") }
+        return got[0]
+    }
+    proc end() {
+        alloc over := [self.c == none]
+        if self.c != none { self.c.end(proc() {
+            over[0] := true
+            return none
+        }) }
+        loop not over[0] { self.step(1000) }
+        return none
+    }
+}
+
+proc wrong(text) {
+    emit f"WRONG: {text}"
+    bad[0] += 1
+    return none
+}
+proc same(what, want, got) { return want == got ? none : wrong(f"{what}: {got} and not {want}") }
+
+proc read_all(t, h, size, piece) {
+    alloc parts := []
+    alloc at := 0
+    loop at < size {
+        alloc [fault, b] := t.ask(proc(then) { return t.m.read(h, at, piece, then) })
+        if fault != 0 { return fault }
+        if length(b) == 0 { break }
+        append(parts, b)
+        at += length(b)
+    }
+    return bytes.concat(parts)
+}
+
+alloc READ := {read: true, write: false, create: false, new: false, empty: false, mode: 0}
+alloc MAKE := {read: true, write: true, create: true, new: true, empty: false, mode: 0o644}
+alloc OVER := {read: false, write: true, create: true, new: false, empty: true, mode: 0o644}
+alloc CHANGE := {read: true, write: true, create: false, new: false, empty: false, mode: 0}
+
+proc some(seed, n) { return to_bytes([((i >> 9) + i * 7 + seed) & 255 for i in 0..n]) }
+
+proc file(t, path) {
+    alloc [fault, v] := t.ask(proc(then) { return t.m.open(path, READ, then) })
+    if fault != 0 { return fault }
+    alloc b := read_all(t, v[0], v[1].size, 131072)
+    t.ask(proc(then) { return t.m.close(v[0], then) })
+    return b
+}
+proc put(t, path, how, pieces) {
+    alloc [fault, v] := t.ask(proc(then) { return t.m.open(path, how, then) })
+    if fault != 0 { return fault }
+    for [at, b] in pieces {
+        alloc f := t.ask(proc(then) { return t.m.write(v[0], at, b, then) })[0]
+        if f != 0 { fault := f }
+    }
+    alloc f := t.ask(proc(then) { return t.m.flush(v[0], then) })[0]
+    if fault == 0 { fault := f }
+    t.ask(proc(then) { return t.m.close(v[0], then) })
+    return fault
+}
+
+proc tree(t, path, depth) {
+    alloc [fault, list] := t.ask(proc(then) { return t.m.list(path, then) })
+    if fault != 0 { return wrong(f"list {path}: {fault}") }
+    for a in list {
+        emit f"{str.pad_left("", 2 * depth, " ")}{a.name} {a.kind} {a.size} {a.mode & 0o222 != 0 ? "rw" : "r"} {a.mtime // 1_000_000_000 > 1_700_000_000 or a.mtime == 0}"
+        if a.kind == "dir" { tree(t, path == "" ? a.name : path + "/" + a.name, depth + 1) }
+    }
+    return none
+}
+
+proc camera(t) {
+    tree(t, "", 0)
+    same("a picture", true, bytes.equal(some(3, 100512), file(t, "CARD/DCIM/100OMGCA/DSC_0001.JPG")))
+    same("a film", 3000000, length(file(t, "CARD/DCIM/101OMGCA/MOV_0006.MP4")))
+    same("what is not there", 2, file(t, "CARD/DCIM/100OMGCA/DSC_0009.JPG"))
+    same("a folder that is not there", 2, file(t, "CARD/MUSIC/a"))
+    same("a file as a folder", 20, file(t, "CARD/DCIM/100OMGCA/DSC_0001.JPG/a"))
+    same("a folder as a file", 21, file(t, "CARD/DCIM"))
+    same("nothing can be put there", 30, put(t, "CARD/DCIM/a.txt", MAKE, []))
+    same("a folder neither", 30, t.ask(proc(then) { return t.m.make_dir("CARD/DCIM/x", 0o755, then) })[0])
+    same("what is protected stays", 13, t.ask(proc(then) { return t.m.remove("CARD/DCIM/100OMGCA/DSC_0002.JPG", then) })[0])
+    same("others go", 0, t.ask(proc(then) { return t.m.remove("CARD/DCIM/100OMGCA/DSC_0001.JPG", then) })[0])
+    same("and are gone", 2, file(t, "CARD/DCIM/100OMGCA/DSC_0001.JPG"))
+    same("a folder with something in it stays", 39, t.ask(proc(then) { return t.m.remove_dir("CARD/DCIM/101OMGCA", then) })[0])
+    same("nothing can get another name", 30, t.ask(proc(then) { return t.m.rename("CARD/DCIM/100OMGCA/DSC_0003.JPG", "CARD/DCIM/100OMGCA/x.jpg", false, then) })[0])
+    same("the room", true, t.ask(t.m.space)[1].total == 8 << 30)
+    return none
+}
+
+proc phone(t) {
+    tree(t, "", 0)
+    alloc inside := "Internal shared storage"
+    same("a name in many scripts", some(6, 12276), file(t, f"{inside}/Download/Reise – Übersicht 😀.pdf"))
+    same("the other card", 512, length(file(t, "SD card/写真.jpg")))
+    alloc film := f"{inside}/DCIM/Camera/VID_20261224_181500.mp4"
+    alloc [fault, v] := t.ask(proc(then) { return t.m.open(film, READ, then) })
+    same("a film", 5 << 30, v[1].size)
+    for at in [0, (4 << 30) - 100, (4 << 30) + 5, (5 << 30) - 10] {
+        # Without the addition of Android it would have to fetch all of it.
+        if t.c.can(ptp.GET_PART_64) or at + 200 < 4 << 30 {
+            alloc [fault, b] := t.ask(proc(then) { return t.m.read(v[0], at, 200, then) })
+            alloc n := (5 << 30) - at < 200 ? (5 << 30) - at : 200
+            same(f"the film at {at}", [0, [((i >> 9) + i * 7 + 4) & 255 for i in at..at + n]], [fault, [x for x in b]])
+        }
+    }
+    t.ask(proc(then) { return t.m.close(v[0], then) })
+
+    # writing
+    alloc a := f"{inside}/Download/a.txt"
+    same("a new file", 0, put(t, a, MAKE, [[0, some(1, 200000)], [200000, some(2, 100000)]]))
+    same("is there", some(1, 200000) + some(2, 100000), file(t, a))
+    same("there cannot be a second one", 17, put(t, a, MAKE, []))
+    same("a part of it is changed", 0, put(t, a, CHANGE, [[100, some(9, 50)]]))
+    same("and nothing else", some(1, 200000)[:100] + some(9, 50) + some(1, 200000)[150:] + some(2, 100000), file(t, a))
+    same("a hole", 0, put(t, a, OVER, [[5000, some(3, 10)], [0, some(4, 5)]]))
+    same("is full of zeros", some(4, 5) + bytes_repeat(0, 4995) + some(3, 10), file(t, a))
+    same("it is cut", 100, t.ask(proc(then) { return t.m.set(a, none, {size: 100}, then) })[1].size)
+    same("it grows", 300, t.ask(proc(then) { return t.m.set(a, none, {size: 300}, then) })[1].size)
+    same("as it should", some(4, 5) + bytes_repeat(0, 295), file(t, a))
+    same("times and permissions do nothing", 300, t.ask(proc(then) { return t.m.set(a, none, {mode: 0o600, mtime: 0}, then) })[1].size)
+    same("more than there is room for", 28, put(t, "SD card/big", MAKE, [[0, bytes_repeat(1, 900000)], [900000, bytes_repeat(1, 900000)]]))
+    same("and it goes", 0, t.ask(proc(then) { return t.m.remove("SD card/big", then) })[0])
+    same("nothing", 0, put(t, f"{inside}/Download/nothing", MAKE, []))
+    same("is something", to_bytes([]), file(t, f"{inside}/Download/nothing"))
+
+    # folders and names
+    same("a folder", 0, t.ask(proc(then) { return t.m.make_dir(f"{inside}/Music/Neu", 0o755, then) })[0])
+    same("only once", 17, t.ask(proc(then) { return t.m.make_dir(f"{inside}/Music/Neu", 0o755, then) })[0])
+    same("another name", 0, t.ask(proc(then) { return t.m.rename(a, f"{inside}/Download/b.txt", false, then) })[0])
+    same("the old one", 2, file(t, a))
+    same("the new one", 300, length(file(t, f"{inside}/Download/b.txt")))
+    same("another folder", 0, t.ask(proc(then) { return t.m.rename(f"{inside}/Download/b.txt", f"{inside}/Music/Neu/c.txt", false, then) })[0])
+    same("has it", 300, length(file(t, f"{inside}/Music/Neu/c.txt")))
+    same("another card", 0, t.ask(proc(then) { return t.m.rename(f"{inside}/Music/Neu/c.txt", "SD card/写真.jpg", false, then) })[0])
+    same("in place of what was there", 300, length(file(t, "SD card/写真.jpg")))
+    same("not in place of it", 17, t.ask(proc(then) { return t.m.rename("SD card/写真.jpg", f"{inside}/Download/empty.txt", true, then) })[0])
+    same("a folder does not go into itself", 22, t.ask(proc(then) { return t.m.rename(f"{inside}/Music", f"{inside}/Music/Neu/x", false, then) })[0])
+    same("a folder that is not empty", 39, t.ask(proc(then) { return t.m.remove_dir(f"{inside}/Music", then) })[0])
+    same("one that is", 0, t.ask(proc(then) { return t.m.remove_dir(f"{inside}/Music/Neu", then) })[0])
+    same("the cards stay", 13, t.ask(proc(then) { return t.m.remove_dir("SD card", then) })[0])
+    same("too long a name", 36, put(t, f"{inside}/{str.pad_left("", 255, "x")}", MAKE, []))
+    tree(t, "", 0)
+    return none
+}
+
+# --- devices that misbehave ---
+
+# What each of them did to us once, or could have: [the device, what is tried].
+alloc INSIDE := "Internal shared storage"
+proc code_of(t, go) { return t.ask(go)[0] }
+proc names(t, path) {
+    alloc [fault, list] := t.ask(proc(then) { return t.m.list(path, then) })
+    return fault != 0 ? fault : [a.name for a in list]
+}
+
+alloc ODD := {
+    sulks: ["camera:sulks", proc(t) { same("its files", ["100OMGCA", "101OMGCA"], names(t, "CARD/DCIM")) }],
+
+    # A folder with something in it that the device does not describe is not empty: to remove it
+    # would remove that as well.
+    vague: ["camera:vague", proc(t) {
+        same("what it does not describe is not shown", [], names(t, "CARD/DCIM/101OMGCA"))
+        same("but the folder stays", 39, code_of(t, proc(then) { return t.m.remove_dir("CARD/DCIM/101OMGCA", then) }))
+        same("and is there", ["100OMGCA", "101OMGCA"], names(t, "CARD/DCIM"))
+    }],
+
+    # Whoever copies it must get all of it.
+    modest: ["camera:modest", proc(t) {
+        alloc path := "CARD/DCIM/101OMGCA/MOV_0006.MP4"
+        same("a film of unknown size", 3_000_000, length(file(t, path)))
+        same("has one then", 3_000_000, t.ask(proc(then) { return t.m.about(path, then) })[1].size)
+    }],
+
+    swaps: ["camera:swaps", proc(t) {
+        alloc v := t.ask(proc(then) { return t.m.open("CARD/DCIM/100OMGCA/DSC_0001.JPG", READ, then) })[1]
+        same("the first card", 10, length(code_of(t, proc(then) { return t.m.read(v[0], 0, 10, then) }) == 0 ? t.ask(proc(then) { return t.m.read(v[0], 0, 10, then) })[1] : []))
+        t.wait(2200)
+        same("an open file of it", 5, code_of(t, proc(then) { return t.m.read(v[0], 0, 10, then) }))
+        t.ask(proc(then) { return t.m.close(v[0], then) })
+        same("is not there", 2, file(t, "CARD/DCIM/100OMGCA/DSC_0001.JPG"))
+        same("those of the other one are", [f"OTHER_{i}.JPG" for i in 1..10], names(t, "CARD"))
+        same("with their own size", 300, length(file(t, "CARD/OTHER_3.JPG")))
+    }],
+
+    hasty: ["camera:hasty", proc(t) {
+        t.wait(2200)
+        same("its files", ["100OMGCA", "101OMGCA"], names(t, "CARD/DCIM"))
+        t.wait(5000)
+        same("are still there", ["100OMGCA", "101OMGCA"], names(t, "CARD/DCIM"))
+    }],
+
+    # `mv` copies then, for which the file has to have its name.
+    proud: ["phone:proud", proc(t) {
+        alloc a := f"{INSIDE}/Download/empty.txt"
+        same("one of the same name", 0, put(t, f"{INSIDE}/Music/empty.txt", MAKE, [[0, some(1, 10)]]))
+        same("it does not move it", 18, code_of(t, proc(then) { return t.m.rename(a, f"{INSIDE}/Music/other.txt", false, then) }))
+        same("it is where it was", to_bytes([]), file(t, a))
+        same("and nothing else", ["Reise – Übersicht 😀.pdf", "empty.txt"], names(t, f"{INSIDE}/Download"))
+        same("is there", ["empty.txt"], names(t, f"{INSIDE}/Music"))
+    }],
+
+    # To read a file must not change it.
+    twins: ["phone:twins", proc(t) {
+        alloc second := f"{INSIDE}/DCIM/Camera/IMG_20261224_180000 (2).jpg"
+        same("the second", 700, length(file(t, second)))
+        same("has the name that it had", 2, length([x for k, x in t.m.things if x.name == "IMG_20261224_180000.jpg"]))
+    }],
+
+    # It is written whole each time, and what was there goes afterwards.
+    clings: ["phone:plain:clings", proc(t) {
+        alloc a := f"{INSIDE}/Music/a.txt"
+        same("a file", 0, put(t, a, MAKE, []))
+        alloc h := t.ask(proc(then) { return t.m.open(a, CHANGE, then) })[1][0]
+        same("is changed", 0, code_of(t, proc(then) { return t.m.write(h, 0, some(1, 1000), then) }))
+        same("but what was there does not go", 16, code_of(t, proc(then) { return t.m.sync(h, then) }))
+        same("it is changed again", 0, code_of(t, proc(then) { return t.m.write(h, 1000, some(2, 1000), then) }))
+        same("and that not either", 16, code_of(t, proc(then) { return t.m.sync(h, then) }))
+        same("in the end", 0, code_of(t, proc(then) { return t.m.close(h, then) }))
+        same("there is one", ["a.txt"], names(t, f"{INSIDE}/Music"))
+        same("with all of it", some(1, 1000) + some(2, 1000), file(t, a))
+
+        # One takes the place of another while it is open.
+        alloc doc := f"{INSIDE}/Download/doc"
+        same("a document", 0, put(t, doc, MAKE, []))
+        alloc h := t.ask(proc(then) { return t.m.open(f"{INSIDE}/Download/tmp", MAKE, then) })[1][0]
+        same("its new contents", 0, code_of(t, proc(then) { return t.m.write(h, 0, some(3, 500), then) }))
+        same("take its place", 0, code_of(t, proc(then) { return t.m.rename(f"{INSIDE}/Download/tmp", doc, false, then) }))
+        loop code_of(t, proc(then) { return t.m.sync(h, then) }) == 16 {}
+        same("and are closed", 0, code_of(t, proc(then) { return t.m.close(h, then) }))
+        same("the document", some(3, 500), file(t, doc))
+        same("the other name", 2, file(t, f"{INSIDE}/Download/tmp"))
+    }],
+
+    # It is asked until it can go on, and what is wrong is what it says then.
+    tired: ["camera:tired", proc(t) {
+        alloc got := []
+        t.c.ask(ptp.ABOUT_THING, [999], proc(code, values, b) {
+            append(got, code)
+            return none
+        })
+        loop length(got) == 0 and t.why == none { t.step(1000) }
+        same("what is not there", [ptp.NO_THING], got)
+    }],
+
+    vast: ["phone:vast", proc(t) {
+        alloc [fault, a] := t.ask(t.m.space)
+        same("the room that is known", [0, 64 << 30], [fault, a.total])
+        same("and is free", true, a.free > 50 << 30 and a.free < 64 << 30)
+    }],
+
+    # The zeros of 20 GiB do not all have to be here at once.
+    large: ["phone", proc(t) {
+        same("a small file", 0, put(t, "SD card/large", MAKE, []))
+        same("for which there is no room", 28, code_of(t, proc(then) { return t.m.set("SD card/large", none, {size: 20 << 30}, then) }))
+        alloc h := t.ask(proc(then) { return t.m.open("SD card/large", CHANGE, then) })[1][0]
+        same("neither with something far behind its end", 28, code_of(t, proc(then) { return t.m.write(h, 20 << 30, some(1, 10), then) }))
+        t.ask(proc(then) { return t.m.close(h, then) })
+    }],
+}
+
+# --- at random ---
+
+# One of several that use the same phone at the same time, each in a folder of its own. It knows
+# what has to be in there: `files` by path, and none for a folder.
+class User {
+    proc init(t, home, seed, steps) {
+        self.t := t
+        self.home := home
+        self.seed := seed
+        self.left := steps
+        self.files := {}
+        self.done := false
+        self.faults := 0
+        self.names := 0
+        self.make(home, self.next)
+    }
+    proc pick(n) {
+        self.seed := (self.seed * 1103515245 + 12345) & 0x7FFFFFFF
+        return (self.seed >> 8) % n
+    }
+    proc data(n) { return some(self.pick(250), n) }
+    proc size() { return [0, 1, self.pick(600), self.pick(5000), 488 + 512 * self.pick(4), self.pick(300000)][self.pick(6)] }
+
+    # The folders and files that there are, and names that there are not.
+    proc folders() { return [""] + [p for p in dict_keys(self.files) if self.files[p] == none] }
+    proc some_file() {
+        alloc list := [p for p in dict_keys(self.files) if self.files[p] != none]
+        return length(list) == 0 ? none : list[self.pick(length(list))]
+    }
+    proc new_name() {
+        alloc list := self.folders()
+        self.names += 1
+        return list[self.pick(length(list))] + "/" + ["a", "ü ", "x.y.", "名前"][self.pick(4)] + f"{self.names}" + [".txt", "", ".JPG"][self.pick(3)]
+    }
+
+    proc make(path, then) {
+        return self.t.m.make_dir(path, 0o755, proc(fault, v) {
+            if fault == 0 or fault == 17 { return then() }
+            if self.t.why != none { return none }
+            self.faults += 1
+            if self.faults > 1000 { return wrong("no folder can be made") }
+            append(self.t.later, proc() { return self.make(path, then) })
+            return none
+        })
+    }
+
+    # The next thing. What comes of it is compared with what is known; when it went wrong
+    # because the device was rough, `what` are the paths that may be either way.
+    proc next() {
+        append(self.t.later, self.now)
+        return none
+    }
+    proc now() {
+        if self.left == 0 {
+            if self.done { return none }
+            return self.look([], proc() {
+                self.done := true
+                return none
+            })
+        }
+        self.left -= 1
+        alloc file := self.some_file()
+        alloc what := self.pick(9)
+        if file == none { what := self.pick(2) }
+        if what == 0 { return self.write(self.new_name(), false) }
+        if what == 1 {
+            alloc p := self.new_name()
+            return self.t.m.make_dir(self.home + p, 0o755, proc(fault, v) {
+                if fault != 0 { return self.trouble(fault, [p], "make_dir") }
+                self.files[p] := none
+                return self.next()
+            })
+        }
+        if what == 2 { return self.write(file, true) }
+        if what == 3 { return self.change(file) }
+        if what == 4 { return self.compare(file) }
+        if what == 5 {
+            alloc size := self.size()
+            return self.t.m.set(self.home + file, none, {size: size}, proc(fault, a) {
+                if fault != 0 { return self.trouble(fault, [file], "set") }
+                alloc b := self.files[file]
+                self.files[file] := size <= length(b) ? b[:size] : b + bytes_repeat(0, size - length(b))
+                same("the size", size, a.size)
+                return self.next()
+            })
+        }
+        if what == 6 {
+            alloc other := self.some_file()
+            alloc to := self.pick(3) == 0 and other != file ? other : self.new_name()
+            return self.t.m.rename(self.home + file, self.home + to, false, proc(fault, v) {
+                if fault == 18 { return self.next() }           # it cannot: mv copies
+                # It may have come into the other folder and not have its new name yet.
+                alloc between := to[0:str.last_index_of(to, "/")] + file[str.last_index_of(file, "/"):]
+                if fault != 0 { return self.trouble(fault, [file, to, between], "rename") }
+                self.files[to] := self.files[file]
+                dict_delete(self.files, file)
+                return self.next()
+            })
+        }
+        if what == 7 {
+            alloc folders := self.folders()
+            alloc p := folders[self.pick(length(folders))]
+            if p == "" or self.pick(2) == 0 {
+                return self.t.m.remove(self.home + file, proc(fault, v) {
+                    if fault != 0 { return self.trouble(fault, [file], "remove") }
+                    dict_delete(self.files, file)
+                    return self.next()
+                })
+            }
+            alloc full := false
+            for q in dict_keys(self.files) { if str.starts_with(q, p + "/") { full := true } }
+            return self.t.m.remove_dir(self.home + p, proc(fault, v) {
+                if full and fault == 39 { return self.next() }
+                if fault != 0 { return self.trouble(fault, [p], "remove_dir") }
+                if full { wrong("a folder is gone with what was in it") }
+                dict_delete(self.files, p)
+                return self.next()
+            })
+        }
+        return self.look([], self.next)
+    }
+
+    proc write(path, there) {
+        alloc pieces := []
+        alloc all := to_bytes([])
+        for i in 0..self.pick(4) {
+            alloc b := self.data(self.size())
+            append(pieces, [length(all), b])
+            all := all + b
+        }
+        alloc how := {read: false, write: true, create: true, new: not there, empty: there, mode: 0o644}
+        return self.t.m.open(self.home + path, how, proc(fault, v) {
+            if fault != 0 { return self.trouble(fault, [path], "open to write") }
+            return self.pour(v[0], pieces, 0, proc(fault) {
+                if fault != 0 { return self.trouble(fault, [path], "write") }
+                self.files[path] := all
+                return self.next()
+            })
+        })
+    }
+    # Write the pieces, all at once, flush and close.
+    proc pour(h, pieces, bad, then) {
+        alloc left := [length(pieces) + 1, bad]
+        proc one(fault, v) {
+            if fault != 0 { left[1] := fault }
+            left[0] -= 1
+            if left[0] > 0 { return none }
+            return self.t.m.flush(h, proc(fault, v) {
+                if fault != 0 { left[1] := fault }
+                return self.t.m.close(h, proc(fault, v) { return then(left[1] != 0 ? left[1] : fault) })
+            })
+        }
+        for [at, b] in pieces { self.t.m.write(h, at, b, one) }
+        return one(0, none)
+    }
+
+    proc change(path) {
+        alloc b := self.files[path]
+        return self.t.m.open(self.home + path, CHANGE, proc(fault, v) {
+            if fault != 0 { return self.trouble(fault, [], "open to change") }
+            alloc pieces := []
+            for i in 0..1 + self.pick(3) {
+                alloc piece := self.data(1 + self.pick(3000))
+                alloc at := self.pick(length(b) + 2000)
+                if at > length(b) { b := b + bytes_repeat(0, at - length(b)) }
+                b := b[:at] + piece + b[at + length(piece):]
+                append(pieces, [at, piece])
+            }
+            return self.pour(v[0], pieces, 0, proc(fault) {
+                if fault != 0 { return self.trouble(fault, [path], "change") }
+                self.files[path] := b
+                return self.next()
+            })
+        })
+    }
+
+    # then(fault, bytes)
+    proc fetch(path, then) {
+        return self.t.m.open(self.home + path, READ, proc(fault, v) {
+            if fault != 0 { return then(fault, none) }
+            alloc size := v[1].size
+            alloc n := 131072
+            alloc parts := bytes_repeat(0, size)
+            alloc left := [1, 0]
+            proc over() {
+                left[0] -= 1
+                if left[0] > 0 { return none }
+                return self.t.m.close(v[0], proc(fault, x) { return then(left[1], parts) })
+            }
+            for i in 0..(size + n - 1) // n {
+                left[0] += 1
+                self.t.m.read(v[0], i * n, n, proc(fault, b) {
+                    if fault != 0 { left[1] := fault } else {
+                        if length(b) != (size - i * n < n ? size - i * n : n) { wrong(f"{path}: {length(b)} bytes at {i * n} of {size}") }
+                        bytes_copy(b, 0, parts, i * n, length(b))
+                    }
+                    return over()
+                })
+            }
+            return over()
+        })
+    }
+    proc compare(path) {
+        return self.fetch(path, proc(fault, b) {
+            if fault != 0 { return self.trouble(fault, [], "read") }
+            if b != self.files[path] { wrong(f"{self.home}{path} has {length(b)} other bytes, not those {length(self.files[path])}") }
+            return self.next()
+        })
+    }
+
+    # Everything that is there, and whether it is right. The paths in `open` may be there or
+    # not, with anything in them, and are known afterwards.
+    proc look(open, then) {
+        alloc found := {}
+        proc folder(p, then) {
+            return self.t.m.list(self.home + p, proc(fault, list) {
+                if fault != 0 { return then(fault) }
+                proc step(i) {
+                    if i == length(list) { return then(0) }
+                    alloc a := list[i]
+                    found[p + "/" + a.name] := a
+                    if a.kind == "dir" { return folder(p + "/" + a.name, proc(fault) { return fault != 0 ? then(fault) : step(i + 1) }) }
+                    return step(i + 1)
+                }
+                return step(0)
+            })
+        }
+        return folder("", proc(fault) {
+            if fault != 0 { return self.trouble(fault, open, "list") }
+            for p, b in self.files {
+                if p in open or [q for q in open if str.starts_with(p, q + "/")] != [] { continue }
+                if not has_key(found, p) {
+                    wrong(f"{self.home}{p} is not there")
+                } elif b != none and found[p].size != length(b) {
+                    wrong(f"{self.home}{p} has {found[p].size} bytes and not {length(b)}")
+                }
+            }
+            alloc new := []
+            for p, a in found {
+                if has_key(self.files, p) and not (p in open) { continue }
+                if length(open) == 0 and not str.ends_with(p, ".part") { wrong(f"{self.home}{p} should not be there") }
+                append(new, p)
+            }
+            for p in open { if not has_key(found, p) and has_key(self.files, p) { dict_delete(self.files, p) } }
+            proc learn(i) {
+                if i == length(new) { return then() }
+                if found[new[i]].kind == "dir" {
+                    self.files[new[i]] := none
+                    return learn(i + 1)
+                }
+                return self.fetch(new[i], proc(fault, b) {
+                    if fault != 0 { return self.trouble(fault, open + new, "read again") }
+                    self.files[new[i]] := b
+                    return learn(i + 1)
+                })
+            }
+            return learn(0)
+        })
+    }
+
+    proc trouble(fault, open, what) {
+        if self.t.calm { wrong(f"{what} {open}: {fault}") }
+        self.faults += 1
+        if self.faults > 5000 { return wrong("nothing works any more") }
+        if fault == -1 or self.t.why != none { return none }
+        append(self.t.later, proc() { return self.look(open, self.next) })
+        return none
+    }
+}
+
+proc at_random(t, seed, steps) {
+    alloc users := [User(t, f"Internal shared storage/user {i}", seed * 7 + i, steps) for i in 0..3]
+    loop t.why == none and bad[0] == 0 and [u for u in users if not u.done] != [] { t.step(-1) }
+    alloc n := 0
+    for u in users { n += u.faults }
+    if t.why != none and not ends { wrong(t.why) }
+    if n > 0 { emit f"{n} faults" }
+    return none
+}
+
+if args[1] == "which" {
+    for f in devices.with_files() { emit f"{f.kind}: {f.name}" }
+    exit(0)
+}
+
+# Whoever speaks with the device for us ends with us, also when it waits for as much as it can
+# at an endpoint that says nothing.
+if args[1] == "left" {
+    alloc p := process_start([args[3], args[2]], {stdin: "pipe", stdout: "pipe"})
+    alloc said := tcp_read(p.stdout, 65536)
+    alloc number := its_files(said[12:]).number
+    alloc record := proc(id, what, which, b) { return bytes.u32_le(length(b)) + bytes.u32_le(id) + to_bytes([what, which, 0, 0]) + b }
+    alloc all := record(1, 4, number, to_bytes([]))
+    for i in 2..42 { all := all + record(i, 3, 0x83, bytes.u32_le(64)) }
+    tcp_write(p.stdin, all, 0)
+    sleep_ms(300)
+    tcp_close(p.stdin)
+    tcp_close(p.stdout)
+    if process_wait(p.process, 3000) == none { wrong("the one that speaks with the device does not end") }
+    emit bad[0] == 0 ? "all is as it should be" : f"{bad[0]} mistakes"
+    exit(bad[0])
+}
+
+alloc random := args[1] == "random"
+alloc odd := args[1] == "odd"
+alloc spec := random ? args[4] : odd ? ODD[args[2]][0] : args[1]
+# A device that is pulled out, or starts again: then there are errors for everybody, and an end.
+alloc ends := str.contains(spec, "gone=") or str.contains(spec, "anew=")
+alloc more := random ? args[5:] : odd ? args[3:] : args[2:]
+alloc t := length(more) > 1 ? Connection(more[0] == "none" ? [more[1], spec] : [more[1]], more[0]) : Connection([OMG, "tests/usb/stand_in.omg", spec], "none")
+t.calm := not str.contains(spec, "rough=") and not ends
+if t.why != none {
+    emit t.why
+    exit(1)
+}
+for s in t.said { emit s }
+if random { at_random(t, int(args[2]), int(args[3])) } elif odd { ODD[args[2]][1](t) } elif str.starts_with(spec, "camera") { camera(t) } else { phone(t) }
+if t.why != none { emit t.why }
+t.end()
+emit bad[0] == 0 ? "all is as it should be" : f"{bad[0]} mistakes"
+exit(bad[0] == 0 ? 0 : 1)

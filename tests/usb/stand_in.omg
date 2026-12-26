@@ -1,0 +1,150 @@
+;;;omg
+# In place of omg-usb-talk (tools/usb/raw/talk.omg) and a device: the two in one program.
+#
+#     stand_in KIND PATH
+#
+# KIND is one of those of tests/fixtures/os/usb_thing.omg, such as phone:slow, and PATH is only
+# there because link.omg gives one. So the libraries of tools/usb can be tried without QEMU.
+# With another part `rough=SEED` transfers go wrong at random, `gone=N` pulls it out after N of
+# them, `anew=N` has it start again then, and `busy` is a device that another program has.
+
+import "std/bytes" as bytes
+import "std/str" as str
+import "../fixtures/os/usb_redir.omg" as redir
+import "../fixtures/os/usb_media.omg" as media
+
+alloc KINDS := {camera: media.Camera, phone: media.Phone}
+
+alloc parts := str.split(args[1], ":")
+alloc thing := KINDS[parts[0]]()
+alloc rough := 0
+alloc gone := 0
+alloc anew := 0
+alloc busy := false
+for mood in parts[1:] {
+    if str.starts_with(mood, "rough=") { rough := int(mood[6:]) } elif str.starts_with(mood, "gone=") { gone := int(mood[5:]) } elif str.starts_with(mood, "anew=") { anew := int(mood[5:]) } elif mood == "busy" { busy := true } else { thing.mood(mood) }
+}
+
+alloc input := file_open("/dev/stdin", "rb")
+alloc output := file_open("/dev/stdout", "wb")
+
+proc chance(n) {
+    rough := (rough * 1103515245 + 12345) & 0x7FFFFFFF
+    return (rough >> 8) % n
+}
+
+proc answer(id, code, b) {
+    alloc all := bytes.u32_le(length(b)) + bytes.u32_le(id) + bytes.u32_le(code & 0xFFFFFFFF) + b
+    alloc at := 0
+    loop at < length(all) { at += tcp_write(output, all, at) }
+    return none
+}
+
+# Transfers of the interrupt endpoint that wait, and news that wait for one.
+alloc waits := []
+alloc news := []
+proc give_news() {
+    loop length(waits) > 0 and length(news) > 0 {
+        alloc b := list_pop(news, 0)
+        answer(list_pop(waits, 0), length(b), b)
+    }
+    return none
+}
+
+# What would go to QEMU.
+thing.wire := proc(kind, id, b) {
+    if kind == redir.BULK {
+        alloc part := b[10:]
+        if b[1] != redir.OK { return answer(id, b[1] == redir.CANCELLED ? -2 : -32, to_bytes([])) }
+        if b[0] >= 0x80 { return answer(id, length(part), part) }
+        return answer(id, redir.from_little(b, 2, 2) | (redir.from_little(b, 8, 2) << 16), to_bytes([]))
+    }
+    if kind == redir.CONTROL {
+        if b[3] != redir.OK { return answer(id, -32, to_bytes([])) }
+        return answer(id, redir.from_little(b, 8, 2), b[10:])
+    }
+    if kind == redir.NEWS {
+        append(news, b[4:])
+        return give_news()
+    }
+    return none
+}
+
+proc take(n) {
+    alloc parts := []
+    alloc have := 0
+    loop have < n {
+        if length(tcp_poll([input], [], 100)[0]) == 0 {
+            thing.tick()
+            continue
+        }
+        alloc b := tcp_read(input, n - have)
+        if length(b) == 0 { exit(0) }
+        append(parts, b)
+        have += length(b)
+    }
+    return length(parts) == 1 ? parts[0] : bytes.concat(parts)
+}
+
+thing.start_over(1)
+alloc device := thing.about(0x100)
+answer(0, 0, bytes.concat([device] + thing.configs))
+alloc n := 0
+loop true {
+    alloc head := take(12)
+    alloc size := bytes.read_u32_le(head, 0)
+    alloc id := bytes.read_u32_le(head, 4)
+    alloc [what, which] := [head[8], head[9]]
+    alloc b := size > 0 ? take(size) : to_bytes([])
+    thing.tick()
+    n += 1
+    if anew > 0 and n == anew { thing.session := 0 }
+    if gone > 0 and n > gone {
+        answer(id, -19, to_bytes([]))
+        answer(0, -19, to_bytes([]))
+        exit(0)
+    }
+    if rough > 0 and what <= 3 and chance(40) == 0 {
+        if chance(3) > 0 and what != 1 {
+            # It stops in the middle, and what it wanted to say is lost.
+            if which != 0x83 {
+                thing.halted := 0x2002
+                thing.changed()
+            }
+            answer(id, -32, to_bytes([]))
+            continue
+        }
+        sleep_ms(chance(20))
+    }
+    if what == 1 {
+        # as QEMU puts it: the request before the kind
+        thing.on_control(id, to_bytes([0, b[1], b[0], 0]) + b[2:4] + b[4:6] + b[6:8] + b[8:])
+    } elif what == 2 {
+        thing.on_bulk(id, to_bytes([which, 0]) + redir.little(size & 0xFFFF, 2) + redir.little(0, 4) + redir.little(size >> 16, 2) + b)
+    } elif what == 3 {
+        alloc most := bytes.read_u32_le(b, 0)
+        if which == 0x83 {
+            append(waits, id)
+            give_news()
+        } else {
+            thing.on_bulk(id, to_bytes([which, 0]) + redir.little(most & 0xFFFF, 2) + redir.little(0, 4) + redir.little(most >> 16, 2))
+        }
+    } elif what == 4 {
+        answer(id, busy ? -16 : 0, to_bytes([]))
+    } elif what == 7 {
+        thing.went_on(which)
+        answer(id, 0, to_bytes([]))
+    } elif what == 8 {
+        # What was under way ends.
+        for address, list in thing.waits { for w in list { answer(w[0], -108, to_bytes([])) } }
+        for w in waits { answer(w, -108, to_bytes([])) }
+        thing.start_over(1)
+        waits := []
+        answer(id, 0, to_bytes([]))
+    } elif what == 9 {
+        thing.forget(bytes.read_u32_le(b, 0))
+        answer(id, 0, to_bytes([]))
+    } else {
+        answer(id, 0, to_bytes([]))
+    }
+}
