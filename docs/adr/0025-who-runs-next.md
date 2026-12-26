@@ -67,7 +67,8 @@ A desktop with a few programs, each with some threads and pipes, runs into all o
   `a8470d6f` against this branch). Most of that comes from 4.
 - Whoever makes a task ready has to put it into the queue (`turn_ready`). Forgetting it
   means that it never runs again. The self-test compares the queues with the tasks.
-- There is nothing for programs that must run at a certain moment: `SCHED_FIFO` and
-  `SCHED_RR` are refused.
+- Programs that must run at a certain moment (`SCHED_FIFO`, `SCHED_RR`) are not in this
+  queue. They have one of their own, which came later (`urgent.omg`), and have at most
+  950 of 1,000 ms, so that the others can always do something.
 - Two tasks cannot share a turn: a program with ten threads gets ten times as much as
   one with a single thread. Linux does the same without groups.
