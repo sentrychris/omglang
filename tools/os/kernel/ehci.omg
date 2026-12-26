@@ -1,0 +1,644 @@
+# tools/os/kernel/ehci.omg
+#
+# USB through EHCI controllers (Enhanced Host Controller Interface 1.0), the ones for fast
+# devices (480 Mbit/s) in PCs from about 2003 to 2015. usb_old.omg has the rest of the driver.
+#
+# The controller goes round and round a circle of queue heads, one for each endpoint for
+# control and bulk. From each head hangs a list of transfer descriptors (qTDs), of up to
+# 20 KiB each. For interrupt endpoints there is a second list of heads for each millisecond.
+# It copies the descriptor in work into the head, and works there.
+#
+# The descriptors of an endpoint are a ring here, in which each names the next for good. The
+# controller stops at the first one that is not marked as active, and looks at it again and
+# again. So adding work is only a matter of marking, the first one last, and there is never a
+# moment in which it could miss something.
+#
+# Ports: a device that is not fast is of no use to this controller. It hands the port to its
+# neighbour, an OHCI or UHCI controller that is wired to the same sockets. In Intel's
+# chipsets from 2009 on, it has instead a hub behind its only port, which translates. For
+# that, a head names the hub, and the controller asks twice: one packet that starts the slow
+# transfer (start split), and some that fetch what came of it (complete split).
+#
+# Not here: sound (isochronous transfers).
+
+# === Registers (BAR 0) ======================================================
+
+alloc EH_PARAMS        := 0x04
+alloc EH_CPARAMS       := 0x08
+
+# From HC_OP on.
+alloc EH_CMD           := 0x00
+alloc EH_STS           := 0x04
+alloc EH_INTR          := 0x08
+alloc EH_FRAME         := 0x0C            # the time, in 1/8 ms
+alloc EH_SEGMENT       := 0x10            # the upper half of all addresses
+alloc EH_TIMES         := 0x14            # where the lists for each millisecond are
+alloc EH_CIRCLE        := 0x18            # and where the circle is
+alloc EH_CONFIGURED    := 0x40            # 1: all ports are its own, but those it hands on
+alloc EH_PORTS         := 0x44
+
+alloc EH_CMD_RUN       := 0x01
+alloc EH_CMD_RESET     := 0x02
+alloc EH_CMD_TIMES     := 0x10            # work through the lists
+alloc EH_CMD_CIRCLE    := 0x20            # and through the circle
+alloc EH_CMD_LET_GO    := 0x40            # say when it has let go of a head
+alloc EH_CMD_SOON      := 0x00010000      # interrupts within 1/8 ms
+
+alloc EH_STS_PORT      := 0x0004
+alloc EH_STS_BAD       := 0x0010
+alloc EH_STS_LET_GO    := 0x0020
+alloc EH_STS_NEWS      := 0x003F
+alloc EH_STS_HALTED    := 0x1000
+alloc EH_STS_TIMES     := 0x4000
+alloc EH_STS_CIRCLE    := 0x8000
+
+# A port. Writing a one to a change bit clears it.
+alloc EP_CONNECTED     := 0x0001
+alloc EP_CONN_CHANGE   := 0x0002
+alloc EP_ENABLED       := 0x0004
+alloc EP_ENABLE_CHANGE := 0x0008
+alloc EP_OVER_CHANGE   := 0x0020
+alloc EP_CHANGES       := 0x002A
+alloc EP_RESET         := 0x0100
+alloc EP_LINES         := 0x0C00
+alloc EP_LINES_LOW     := 0x0400          # a slow device pulls the other line up
+alloc EP_POWER         := 0x1000
+alloc EP_HANDED_ON     := 0x2000
+
+# === Heads and Descriptors ==================================================
+
+# A head, in 128 bytes: 68 are the controller's.
+alloc QH_LINK          := 0
+alloc QH_CHARS         := 4
+alloc QH_CAPS          := 8
+alloc QH_CURRENT       := 12
+alloc QH_NEXT          := 16              # from here on, the descriptor in work
+alloc QH_ALT           := 20
+alloc QH_TOKEN         := 24
+
+alloc QH_IS_HEAD       := 2               # in a link: to a head
+alloc EH_NOTHING       := 1               # in a link: to nothing
+
+# A descriptor, 64 bytes apart.
+alloc QT_NEXT          := 0
+alloc QT_ALT           := 4               # where to go on when the device had less to send
+alloc QT_TOKEN         := 8
+alloc QT_BUFS          := 12
+
+alloc QT_ACTIVE        := 0x80
+alloc QT_HALTED        := 0x40
+alloc QT_TOO_SLOW      := 0x20
+alloc QT_BABBLE        := 0x10
+alloc QT_GARBLED       := 0x08
+alloc QT_FETCHES       := 0x02            # the hub that translates has begun, and is asked for it
+alloc QT_TRIES         := 0x0C00
+alloc QT_OUT           := 0x0000
+alloc QT_IN            := 0x0100
+alloc QT_SETUP         := 0x0200
+alloc QT_TOGGLE        := 0x80000000
+
+# In the page of an endpoint.
+alloc EH_SETUPS        := 128
+alloc EH_ROWS          := 1024
+alloc EH_PLACES        := 48
+
+alloc EH_IDLE_TICKS    := 5
+alloc EH_TRIES_MOST    := 32              # each of them is three
+alloc EH_EIGHTH_MOST   := 100             # microseconds of an eighth of a millisecond
+
+proc eh_row(e, place) {
+    return OldEnd(e).rows + place * 64
+}
+
+# Set or clear bits of the command register. Interrupts are off.
+proc eh_order(hc, set, clear) {
+    alloc reg := __peek64(hc + HC_OP) + EH_CMD
+    return __poke32(reg, (__peek32(reg) & ~clear) | set)
+}
+
+# === An Endpoint ============================================================
+
+proc eh_open(e) {
+    e := OldEnd(e)
+    if e.kind == 1 { return 0 }
+    e.hard := e.page
+    e.setups := e.page + EH_SETUPS
+    e.rows := e.page + EH_ROWS
+    e.places := EH_PLACES
+    alloc i := 0
+    loop i < EH_PLACES {
+        __poke32(eh_row(e, i) + QT_NEXT, virt_to_phys(eh_row(e, i + 1 == EH_PLACES ? 0 : i + 1)))
+        __poke32(eh_row(e, i) + QT_ALT, EH_NOTHING)
+        i += 1
+    }
+    alloc speed := e.speed == USB_HIGH ? 2 : (e.speed == USB_LOW ? 1 : 0)
+    alloc chars := (__lsr(e.number, 1) << 8) | (speed << 12)
+    if e.kind == 0 {
+        chars := chars | 0x4000                 # the toggle is in the descriptors
+        if e.speed != USB_HIGH { chars := chars | 0x08000000 }
+    }
+    # How often a device may say "not now" before the circle has gone round once more.
+    if e.kind != 3 and e.speed == USB_HIGH { chars := chars | 0x40000000 }
+    alloc caps := (e.hub << 16) | (e.hub_port << 23) | ((min2(e.burst, 2) + 1) << 30)
+    if e.kind == 3 {
+        alloc mask := eh_take_time(e)
+        if mask == 0 { return 0 }
+        caps := caps | mask
+    }
+    __poke32(e.hard + QH_CHARS, chars)
+    __poke32(e.hard + QH_CAPS, caps)
+    __poke32(e.hard + QH_LINK, EH_NOTHING)
+    return 1
+}
+
+# When in its millisecond an interrupt endpoint is asked. Returns the bits for the head: in
+# which eighths a transfer starts, and above them in which the hub is asked what came of it.
+# 0 when there is no time left.
+#
+# The hub passes a packet on in the eighth after the start, and it takes slow devices some
+# 0.1 ms to answer. So it is asked in the second, third and fourth eighth after the start.
+proc eh_take_time(e) {
+    e := OldEnd(e)
+    alloc fast := e.speed == USB_HIGH
+    alloc bytes := e.packet * (e.burst + 1)
+    alloc load := fast ? 3 * (e.burst + 1) + __udiv(bytes, 50) : 4 + __udiv(bytes, 50)
+    alloc often := 1                            # how many times in a millisecond
+    alloc starts := 8
+    if fast and e.every < 3 {
+        starts := 1 << e.every
+        often := 8 >> e.every
+    }
+    if fast == 0 { starts := 4 }
+    if uo_take_time(e, load * often) == 0 { return 0 }
+    alloc fine := OldHost(__peek64(e.hc + HC_OWN)).loads + 32 * 4
+    alloc best := 0
+    alloc least := EH_EIGHTH_MOST + 1
+    alloc s := 0
+    loop s < starts {
+        alloc mask := eh_mask(e, s)
+        alloc most := 0
+        alloc ms := e.branch
+        loop ms < 32 {
+            alloc i := 0
+            loop i < 8 {
+                if ((mask >> i) & 0x101) != 0 { most := max2(most, __peek8(fine + ms * 8 + i) + load) }
+                i += 1
+            }
+            ms += 1 << e.level
+        }
+        if most < least {
+            best := mask
+            least := most
+        }
+        s += 1
+    }
+    if best == 0 {
+        uo_give_time(e)
+        return 0
+    }
+    eh_count_time(e, best, load)
+    return best
+}
+
+proc eh_mask(e, start) {
+    e := OldEnd(e)
+    if e.speed != USB_HIGH { return (0x1C01 << start) & 0xFFFF }
+    if e.every == 0 { return 0xFF }
+    if e.every == 1 { return 0x55 << start }
+    if e.every == 2 { return 0x11 << start }
+    return 1 << start
+}
+
+proc eh_count_time(e, mask, load) {
+    e := OldEnd(e)
+    alloc fine := OldHost(__peek64(e.hc + HC_OWN)).loads + 32 * 4
+    alloc ms := e.branch
+    loop ms < 32 {
+        alloc i := 0
+        loop i < 8 {
+            alloc at := fine + ms * 8 + i
+            if ((mask >> i) & 0x101) != 0 { __poke8(at, __peek8(at) + load) }
+            i += 1
+        }
+        ms += 1 << e.level
+    }
+    return 1
+}
+
+proc eh_give_time(e) {
+    e := OldEnd(e)
+    alloc bytes := e.packet * (e.burst + 1)
+    alloc load := e.speed == USB_HIGH ? 3 * (e.burst + 1) + __udiv(bytes, 50) : 4 + __udiv(bytes, 50)
+    return eh_count_time(e, __peek32(e.hard + QH_CAPS) & 0xFFFF, 0 - load)
+}
+
+proc eh_aim(e, anew) {
+    e := OldEnd(e)
+    alloc qh := e.hard
+    alloc toggle := anew != 0 ? 0 : __peek32(qh + QH_TOKEN) & QT_TOGGLE
+    __poke32(qh + QH_CHARS, (__peek32(qh + QH_CHARS) & 0xF800FF80) | e.address | (e.packet << 16))
+    __poke32(qh + QH_CURRENT, 0)
+    __poke32(qh + QH_NEXT, virt_to_phys(eh_row(e, e.first)))
+    __poke32(qh + QH_ALT, EH_NOTHING)
+    __poke32(qh + QH_TOKEN, toggle)
+    return 1
+}
+
+proc eh_put(e, place, what, inward, toggle, len, quiet) {
+    alloc row := eh_row(e, place)
+    alloc token := (len << 16) | QT_TRIES | (inward != 0 ? QT_IN : QT_OUT)
+    if what == UO_SETUP { token := (len << 16) | QT_TRIES | QT_SETUP }
+    if OldEnd(e).kind == 0 and toggle != 0 { token := token | QT_TOGGLE }
+    if quiet == 0 { token := token | QT_ACTIVE }
+    alloc i := 0
+    loop i < 5 {
+        # Those behind the last one are never used.
+        alloc from := __peek64(uo_at + i * 8)
+        __poke32(row + QT_BUFS + i * 4, from & 0xFFFFFFFF)
+        __poke32(row + QT_BUFS + 20 + i * 4, __lsr(from, 32))
+        i += 1
+    }
+    __poke32(row + QT_ALT, EH_NOTHING)
+    __mfence()
+    return __poke32(row + QT_TOKEN, token)
+}
+
+# The pieces from the nth on are a whole transfer. When the device has less to send than one
+# of them could take, the controller goes on behind the last of them, but with control at
+# the status.
+proc eh_ends(e, n) {
+    e := OldEnd(e)
+    alloc to := uo_place(e, e.kind == 0 ? e.count - 1 : e.count)
+    loop n < e.count {
+        alloc place := uo_place(e, n)
+        if OldPiece(uo_piece(e, place)).what == UO_DATA { __poke32(eh_row(e, place) + QT_ALT, virt_to_phys(eh_row(e, to))) }
+        n += 1
+    }
+    return 1
+}
+
+proc eh_go(e, place) {
+    alloc token := eh_row(e, place) + QT_TOKEN
+    __mfence()
+    return __poke32(token, __peek32(token) | QT_ACTIVE)
+}
+
+proc eh_seen(e, place) {
+    e := OldEnd(e)
+    alloc at := eh_row(e, place) + QT_TOKEN
+    alloc token := __peek32(at)
+    if (token & QT_ACTIVE) != 0 { return -1 }
+    uo_left := __lsr(token, 16) & 0x7FFF
+    if (token & QT_HALTED) == 0 { return CC_OK }
+    if (token & QT_BABBLE) != 0 { return CC_BABBLE }
+    if (token & QT_TRIES) != 0 { return CC_STALL }
+    # Three times in a row there was no answer, or a garbled one. That can pass: a spark from
+    # a light switch is enough. The head is halted, so it is ours, and it goes on where it was.
+    if e.tries < EH_TRIES_MOST {
+        e.tries += 1
+        token := (token & 0xFFFFF300) | QT_ACTIVE | QT_TRIES
+        __poke32(at, token)
+        __mfence()
+        __poke32(e.hard + QH_TOKEN, token)
+        return -1
+    }
+    return (token & QT_TOO_SLOW) != 0 ? CC_BAD_DATA : CC_LOST
+}
+
+proc eh_clear(e, place) {
+    return __poke32(eh_row(e, place) + QT_TOKEN, 0)
+}
+
+proc eh_partly(e) {
+    e := OldEnd(e)
+    if (__peek32(e.hard + QH_CURRENT) & -32) != virt_to_phys(eh_row(e, e.first)) { return 0 }
+    return max2(OldPiece(uo_piece(e, e.first)).len - (__lsr(__peek32(e.hard + QH_TOKEN), 16) & 0x7FFF), 0)
+}
+
+# === The Lists ==============================================================
+
+# The head in front of those that belong together: the circle's for control and bulk, or the
+# branch of an interrupt endpoint.
+proc eh_front(e) {
+    e := OldEnd(e)
+    alloc lists := OldHost(__peek64(e.hc + HC_OWN)).lists
+    return e.kind == 3 ? lists + (uo_branch(e.level, e.branch) + 1) * 128 : lists
+}
+
+# Have the controller work through the circle or the lists. It must not be told so while it is
+# still on its way to do the opposite. Interrupts are off.
+proc eh_run(hc, order, state) {
+    alloc op := __peek64(hc + HC_OP)
+    if (__peek32(op + EH_CMD) & order) != 0 { return 1 }
+    alloc deadline := deadline_us(2000)
+    loop (__peek32(op + EH_STS) & state) != 0 and deadline_passed(deadline) == 0 { __pause() }
+    return eh_order(hc, order, 0)
+}
+
+proc eh_list(e) {
+    e := OldEnd(e)
+    alloc front := eh_front(e)
+    __poke32(e.hard + QH_LINK, __peek32(front + QH_LINK))
+    __mfence()
+    return __poke32(front + QH_LINK, virt_to_phys(e.hard) | QH_IS_HEAD)
+}
+
+# There is something to do for an endpoint. The controller may be resting (eh_watch).
+proc eh_wake(e) {
+    e := OldEnd(e)
+    if e.kind == 3 { return eh_run(e.hc, EH_CMD_TIMES, EH_STS_TIMES) }
+    alloc own := OldHost(__peek64(e.hc + HC_OWN))
+    own.idle := pit_ticks
+    return eh_run(e.hc, EH_CMD_CIRCLE, EH_STS_CIRCLE)
+}
+
+proc eh_unlist(e) {
+    e := OldEnd(e)
+    if e.kind == 3 and e.speed != USB_HIGH { eh_wait_end(e.hc) }
+    alloc flags := hal_irq_save()
+    alloc before := eh_front(e)
+    alloc own := virt_to_phys(e.hard)
+    alloc left := 256
+    loop left > 0 and (__peek32(before + QH_LINK) & -32) != own {
+        before := phys_to_virt(__peek32(before + QH_LINK) & -32)
+        left -= 1
+    }
+    if left > 0 { __poke32(before + QH_LINK, __peek32(e.hard + QH_LINK)) }
+    hal_irq_restore(flags)
+    if left == 0 or (e.kind == 3 ? eh_wait_times(e.hc) : eh_wait_circle(e.hc)) == 0 { return 0 }
+    e.listed := 0
+    # A translating hub does not keep what it has for the timetable longer than a millisecond.
+    if e.kind == 3 { __poke32(e.hard + QH_TOKEN, __peek32(e.hard + QH_TOKEN) & ~QT_FETCHES) }
+    return 1
+}
+
+proc eh_at_hub(e) {
+    e := OldEnd(e)
+    return e.speed != USB_HIGH and (__peek32(e.hard + QH_TOKEN) & (QT_ACTIVE | QT_FETCHES)) == (QT_ACTIVE | QT_FETCHES)
+}
+
+# Wait for the last eighth of a millisecond. Whoever leaves the timetable then has fetched
+# from the hub what was begun in this one, and begins nothing more.
+proc eh_wait_end(hc) {
+    alloc op := __peek64(hc + HC_OP)
+    if (__peek32(op + EH_STS) & EH_STS_TIMES) == 0 { return 0 }
+    alloc since := __rdtsc()
+    alloc deadline := deadline_us(5_000)
+    loop (__peek32(op + EH_FRAME) & 7) != 7 and deadline_passed(deadline) == 0 { poll_relax(since) }
+    return 0
+}
+
+# It reads the list of a millisecond ahead of time, but not by a whole one.
+proc eh_wait_times(hc) {
+    alloc op := __peek64(hc + HC_OP)
+    if ((__peek32(op + EH_STS) & EH_STS_TIMES) | (__peek32(op + EH_CMD) & EH_CMD_TIMES)) == 0 { return 1 }
+    alloc from := __peek32(op + EH_FRAME)
+    alloc since := __rdtsc()
+    alloc deadline := deadline_us(100_000)
+    loop 1 {
+        alloc late := deadline_passed(deadline)
+        if ((__peek32(op + EH_FRAME) - from) & 0x3FFF) >= 16 { return 1 }
+        if late != 0 { return 0 }
+        poll_relax(since)
+    }
+    return 0
+}
+
+# It can still be at the head that was taken out. It says when it has gone on, if it is asked.
+# Not all controllers are said to do so every time, but all stop.
+proc eh_wait_circle(hc) {
+    alloc op := __peek64(hc + HC_OP)
+    alloc own := OldHost(__peek64(hc + HC_OWN))
+    alloc flags := hal_irq_save()
+    alloc on := __peek32(op + EH_CMD) & EH_CMD_CIRCLE
+    own.idle := pit_ticks                       # so eh_watch does not switch it off meanwhile
+    hal_irq_restore(flags)
+    if on == 0 { return poll_reg32(op + EH_STS, EH_STS_CIRCLE, 0, 100_000) }
+    poll_reg32(op + EH_STS, EH_STS_CIRCLE, EH_STS_CIRCLE, 10_000)
+    flags := hal_irq_save()
+    __poke32(op + EH_STS, EH_STS_LET_GO)
+    eh_order(hc, EH_CMD_LET_GO, 0)
+    hal_irq_restore(flags)
+    if poll_reg32(op + EH_STS, EH_STS_LET_GO, EH_STS_LET_GO, 20_000) != 0 {
+        __poke32(op + EH_STS, EH_STS_LET_GO)    # QEMU's rests until this was seen
+        return 1
+    }
+    if (__peek32(op + EH_STS) & (EH_STS_HALTED | EH_STS_BAD)) != 0 { return 0 }
+    flags := hal_irq_save()
+    eh_order(hc, 0, EH_CMD_CIRCLE)
+    hal_irq_restore(flags)
+    alloc stopped := poll_reg32(op + EH_STS, EH_STS_CIRCLE, 0, 100_000)
+    flags := hal_irq_save()
+    if stopped != 0 { eh_order(hc, EH_CMD_CIRCLE, 0) }
+    hal_irq_restore(flags)
+    return stopped
+}
+
+proc eh_watch(hc) {
+    alloc op := __peek64(hc + HC_OP)
+    alloc status := __peek32(op + EH_STS)
+    if status == 0xFFFFFFFF { return 0 }
+    if (status & EH_STS_PORT) != 0 {
+        __poke32(op + EH_STS, EH_STS_PORT)
+        __poke64(hc + HC_CHANGED, 1)
+        sched_wake(CHAN_USB)
+    }
+    # Round and round for nothing costs memory's time and electricity.
+    if (status & EH_STS_CIRCLE) == 0 { return 0 }
+    alloc own := OldHost(__peek64(hc + HC_OWN))
+    alloc e := own.ends
+    loop e != 0 {
+        if e.kind != 3 and e.count > 0 {
+            own.idle := pit_ticks
+            return 0
+        }
+        e := e.next
+    }
+    if pit_ticks - own.idle > EH_IDLE_TICKS { eh_order(hc, 0, EH_CMD_CIRCLE) }
+    return 0
+}
+
+# === Ports ==================================================================
+
+proc eh_port(hc, n) {
+    return __peek64(hc + HC_OP) + EH_PORTS + (n - 1) * 4
+}
+
+# Change a port without touching what else its register holds.
+proc eh_port_set(hc, n, set, clear) {
+    alloc reg := eh_port(hc, n)
+    return __poke32(reg, (__peek32(reg) & ~(EP_CHANGES | clear)) | set)
+}
+
+proc eh_port_state(hc, n) {
+    alloc has := __peek32(eh_port(hc, n))
+    alloc state := (has & EP_POWER) != 0 ? PORT_POWER : 0
+    if (has & EP_HANDED_ON) != 0 { return state }
+    if (has & EP_CONNECTED) != 0 { state := state | PORT_CONNECTED }
+    if (has & EP_ENABLED) != 0 { state := state | PORT_ENABLED | (USB_HIGH << 10) }
+    # A port that was switched off after an error has lost its device as well.
+    if (has & EP_CONN_CHANGE) != 0 or (has & (EP_ENABLE_CHANGE | EP_ENABLED)) == EP_ENABLE_CHANGE {
+        state := state | PORT_CONN_CHANGE
+    }
+    return state
+}
+
+proc eh_port_seen(hc, n) {
+    return eh_port_set(hc, n, EP_CHANGES, 0)
+}
+
+# Bring the device at a port to its first state, or hand the port on when it is a slow one.
+proc eh_port_reset(hc, n) {
+    alloc reg := eh_port(hc, n)
+    alloc has := __peek32(reg)
+    if (has & EP_CONNECTED) == 0 { return 0 }
+    if (has & (EP_LINES | EP_ENABLED)) == EP_LINES_LOW { return eh_hand_on(hc, n) }
+    eh_port_set(hc, n, EP_RESET, EP_ENABLED)
+    usb_sleep(6)
+    eh_port_set(hc, n, 0, EP_RESET)
+    if poll_reg32(reg, EP_RESET, 0, 10_000) == 0 { return 0 }
+    udelay(200)
+    has := __peek32(reg)
+    eh_port_set(hc, n, EP_ENABLE_CHANGE, 0)
+    if (has & EP_CONNECTED) == 0 { return 0 }
+    if (has & EP_ENABLED) != 0 { return 1 }
+    return eh_hand_on(hc, n)
+}
+
+proc eh_hand_on(hc, n) {
+    if OldHost(__peek64(hc + HC_OWN)).small == 0 { return 0 }
+    eh_port_set(hc, n, EP_HANDED_ON, 0)
+    return 0
+}
+
+# === Starting ===============================================================
+
+proc eh_broken(hc) {
+    return (__peek32(__peek64(hc + HC_OP) + EH_STS) & (EH_STS_HALTED | EH_STS_BAD)) != 0
+}
+
+proc eh_halt(hc) {
+    alloc flags := hal_irq_save()
+    eh_order(hc, 0, EH_CMD_RUN | EH_CMD_TIMES | EH_CMD_CIRCLE | EH_CMD_LET_GO)
+    hal_irq_restore(flags)
+    return poll_reg32(__peek64(hc + HC_OP) + EH_STS, EH_STS_HALTED, EH_STS_HALTED, 100_000)
+}
+
+proc eh_start(hc) {
+    alloc op := __peek64(hc + HC_OP)
+    alloc own := OldHost(__peek64(hc + HC_OWN))
+    if __peek32(op + EH_STS) == 0xFFFFFFFF { return 0 }
+    eh_halt(hc)
+    pci_enable(__peek64(hc + HC_ENT))
+    __poke32(op + EH_CMD, EH_CMD_RESET)
+    udelay(1000)
+    if poll_reg32(op + EH_CMD, EH_CMD_RESET, 0, 1_000_000) == 0 { return 0 }
+
+    # The circle is one head that never has anything to do. So are the branches.
+    __memset(own.lists, 0, 64 * 128)
+    __memset(own.loads, 0, 32 * 4 + 32 * 8)
+    alloc i := 0
+    loop i < 64 {
+        alloc qh := own.lists + i * 128
+        __poke32(qh + QH_CHARS, 0x2000)
+        __poke32(qh + QH_CAPS, 0x40000001)
+        __poke32(qh + QH_NEXT, EH_NOTHING)
+        __poke32(qh + QH_ALT, EH_NOTHING)
+        __poke32(qh + QH_TOKEN, QT_HALTED)
+        i += 1
+    }
+    __poke32(own.lists + QH_CHARS, 0xA000)      # a circle needs a mark where it begins
+    __poke32(own.lists + QH_CAPS, 0x40000000)
+    __poke32(own.lists + QH_LINK, virt_to_phys(own.lists) | QH_IS_HEAD)
+    alloc level := 0
+    loop level < UO_LEVELS {
+        alloc b := 0
+        loop b < 1 << level {
+            alloc link := EH_NOTHING
+            if level > 0 {
+                alloc to := uo_branch(level - 1, b & ((1 << (level - 1)) - 1))
+                link := virt_to_phys(own.lists + (to + 1) * 128) | QH_IS_HEAD
+            }
+            __poke32(own.lists + (uo_branch(level, b) + 1) * 128 + QH_LINK, link)
+            b += 1
+        }
+        level += 1
+    }
+    i := 0
+    loop i < 1024 {
+        alloc to := own.lists + (uo_branch(UO_LEVELS - 1, i & 31) + 1) * 128
+        __poke32(own.table + i * 4, virt_to_phys(to) | QH_IS_HEAD)
+        i += 1
+    }
+
+    __poke32(op + EH_INTR, 0)
+    __poke32(op + EH_STS, EH_STS_NEWS)
+    if (__peek32(__peek64(hc + HC_REGS) + EH_CPARAMS) & 1) != 0 { __poke32(op + EH_SEGMENT, 0) }
+    __poke32(op + EH_TIMES, virt_to_phys(own.table))
+    __poke32(op + EH_CIRCLE, virt_to_phys(own.lists))
+    __poke32(op + EH_CMD, EH_CMD_SOON | EH_CMD_RUN)
+    if poll_reg32(op + EH_STS, EH_STS_HALTED, 0, 100_000) == 0 { return 0 }
+    __poke32(op + EH_CONFIGURED, 1)
+    __peek32(op + EH_CONFIGURED)
+    udelay(5000)
+    alloc n := 1
+    loop n <= __peek64(hc + HC_PORTS) {
+        eh_port_set(hc, n, EP_POWER, 0)
+        n += 1
+    }
+    udelay(20_000)
+    return 1
+}
+
+# The firmware may be using the controller, for a keyboard or the disk that it started from.
+# Ask it to let go, and switch off what interrupts it.
+proc eh_take_over(hc, ent) {
+    alloc at := __lsr(__peek32(__peek64(hc + HC_REGS) + EH_CPARAMS), 8) & 0xFC
+    alloc left := 16
+    loop at >= 0x40 and left > 0 {
+        alloc head := pci_ent_read32(ent, at)
+        if (head & 0xFF) == 1 {
+            if (head & 0x00010000) != 0 {
+                pci_ent_write32(ent, at, head | 0x01000000)
+                alloc deadline := deadline_us(1_000_000)
+                loop (pci_ent_read32(ent, at) & 0x00010000) != 0 {
+                    if deadline_passed(deadline) != 0 {
+                        xhci_warn(hc, ": the firmware does not let go of it")
+                        pci_ent_write32(ent, at, (head | 0x01000000) & ~0x00010000)
+                        break
+                    }
+                    udelay(100)
+                }
+            }
+            pci_ent_write32(ent, at + 4, 0xE0000000)
+        }
+        at := __lsr(head, 8) & 0xFC
+        left -= 1
+    }
+    return 0
+}
+
+proc eh_add(ent) {
+    pci_enable(ent)
+    alloc regs := pci_bar(ent, 0)
+    alloc hc := uo_host(ent, UO_EHCI)
+    if regs == 0 or hc == 0 { return 0 }
+    alloc caps := __peek32(regs)
+    if caps == 0xFFFFFFFF {
+        xhci_warn(hc, " does not answer")
+        return 0
+    }
+    alloc own := OldHost(__peek64(hc + HC_OWN))
+    __poke64(hc + HC_REGS, regs)
+    __poke64(hc + HC_OP, regs + (caps & 0xFF))
+    alloc params := __peek32(regs + EH_PARAMS)
+    own.small := __lsr(params, 12) & 15
+    own.lists := dma_alloc(64 * 128)
+    own.table := dma_alloc(PAGE_SIZE)
+    if own.lists == 0 or own.table == 0 {
+        xhci_warn(hc, ": not enough memory")
+        return 0
+    }
+    eh_take_over(hc, ent)
+    return uo_add(hc, params & 15, 2)
+}

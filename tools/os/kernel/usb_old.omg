@@ -1,0 +1,1203 @@
+# tools/os/kernel/usb_old.omg
+#
+# USB controllers from before xHCI: EHCI for fast devices, and UHCI and OHCI for slow
+# ones. PCs up to about 2012 have only these, and some up to about 2016 have them beside
+# an xHCI controller.
+#
+# An xHCI controller does much by itself: it gives a device its address, keeps what it knows
+# of each endpoint, and works through rings of records. All of usb.omg and what stands on it
+# is written for that. So this file is an xHCI controller in software. It takes the same
+# commands (uo_command), reads the same rings, cuts what they ask for into pieces that an old
+# controller understands, and tells of each transfer what xHCI would tell (uo_tell). No
+# driver of a device has to know which kind of controller its device is at.
+#
+# What is different in each kind is in a file of its own:
+#
+#   ehci.omg    480 Mbit/s, and slower devices through a hub that translates for them.
+#               One that is at a port of the controller itself is left to its neighbour,
+#   ohci.omg    in PCs with a chipset by AMD, ATI, NVIDIA, SiS or ALi,
+#   uhci.omg    or in those with one by Intel or VIA.
+#
+# Each brings the same set of procs, which the ones under "Which Kind" choose from. A piece
+# has a place in the ring of its endpoint, and that is all they have to know.
+#
+# None of these controllers sends its interrupts as messages, so the timer looks at them, and
+# whoever waits for a transfer (xhci_poll).
+
+alloc UO_EHCI          := 1               # in HC_KIND
+alloc UO_OHCI          := 2
+alloc UO_UHCI          := 3
+
+# What xHCI says about how it went, besides those in xhci.omg.
+alloc CC_BAD_DATA      := 2               # the controller was too slow for the bus
+alloc CC_LOST          := 4               # no answer, or a garbled one
+alloc CC_BAD_RECORD    := 5
+alloc CC_NO_TIME       := 8
+alloc CC_NO_SLOT       := 9
+alloc CC_WRONG_STATE   := 19
+alloc CC_STOPPED       := 26
+
+# The states of an endpoint, as in its context.
+alloc UO_RUNS          := 1
+alloc UO_HALTED        := 2               # after an error
+alloc UO_STOPPED       := 3
+
+alloc UO_SETUP         := 1               # what a piece is
+alloc UO_DATA          := 2
+alloc UO_STATUS        := 3
+
+alloc UO_PLACES_MOST   := 64
+alloc UO_ADDRESS_US    := 1_000_000
+alloc UO_LOAD_MOST     := 800             # microseconds of a millisecond, for interrupts
+
+alloc UR_SET_ADDRESS   := 5
+alloc UR_CLEAR_BUFFER  := 8               # of a hub that translates
+
+# An endpoint. Its memory for the controller is one page: `hard` is where the controller
+# finds the endpoint, `rows` a row for each piece, `setups` 8 bytes for each.
+alloc OldEnd := __layout({
+    next: "OldEnd",                         # of the same controller
+    hc: 8,
+    slot: 4,
+    number: 4,                              # as xHCI counts: twice the endpoint, + 1 if inward
+    address: 4,                             # of the device
+    kind: 4,                                # 0 control, 1 isochronous, 2 bulk, 3 interrupt
+    inward: 4,
+    packet: 4,
+    burst: 4,                               # packets in 1/8 ms, less one
+    every: 4,                               # interrupt: 2 ** this, in 1/8 ms
+    speed: 4,
+    hub: 4, hub_port: 4,                    # the hub that translates for it, or 0
+    state: 4,
+    listed: 4,                              # the controller works on it
+    tries: 4,                               # after garbled answers
+
+    # Where the next piece comes from.
+    take: 8,                                # a record in the ring,
+    cycle: 4,                               # what its cycle bit is when it counts,
+    inside: 4,                              # whether it is in the middle of a transfer,
+    off: 8,                                 # and how many of its bytes are cut off already
+    td: 8,                                  # the first record of that transfer
+    td_cycle: 4,
+    toggle: 4,                              # of the next packet, where the controller asks for it
+
+    # The pieces that the controller has, oldest first.
+    first: 4, count: 4, places: 4,
+    moved: 4,                               # bytes of the oldest transfer, before these
+    told: 4,                                # it has been said that it had less to send
+    pieces: 8,
+
+    page: 8, hard: 8, rows: 8, setups: 8,
+    level: 4, branch: 4, load: 4,           # its place in the timetable
+    spare: 8,                               # memory for packets that lie on two pages (uhci.omg)
+    kept: 4, kept_since: 4                  # a place that must stay empty for a moment, + 1
+})
+
+alloc OldPiece := __layout({
+    td: 8, cycle: 4,                        # its transfer: the first record, and where it counts
+    what: 4,
+    len: 4,
+    toggle: 4,
+    last: 4                                 # of its transfer
+})
+
+# What a controller of this kind has besides the fields of xhci.omg, in HC_OWN.
+alloc OldHost := __layout({
+    ends: "OldEnd",
+    slots: 8,                               # a bit for each that is in use
+    page: 8,                                # records for giving out addresses, and more
+    ready: 4,                               # an answer to those has come:
+    answer: 4,
+    port: 8,                                # where its registers are, for uhci.omg
+    lists: 8,                               # memory for its own lists
+    table: 8,                               # what it does in which millisecond
+    loads: 8,                               # how much of each is taken (32 x 4 bytes), and for
+                                            # ehci.omg of each eighth of it (32 x 8)
+    idle: 4,                                # how long there was nothing to do
+    small: 4                                # has slower neighbours (ehci.omg)
+})
+
+alloc uo_left          := 0               # what uo_seen says besides: bytes that did not come
+alloc uo_toggle        := 0               # and of the last piece that is done: its toggle
+
+# Where the bytes of a piece are, as the controller counts: the first can begin inside a
+# page, and all others are whole pages, but for the last one's end.
+alloc uo_at            := 0
+alloc UO_AT_MOST       := 5
+
+# === Which Kind =============================================================
+
+proc uo_kind(e) {
+    return __peek64(OldEnd(e).hc + HC_KIND)
+}
+
+# Make the memory of a new endpoint ready. It is not on any list yet.
+proc uo_open(e) {
+    alloc kind := uo_kind(e)
+    if kind == UO_EHCI { return eh_open(e) }
+    if kind == UO_OHCI { return oh_open(e) }
+    return uh_open(e)
+}
+
+# How many bytes can be in one piece, if they begin with a page.
+proc uo_bytes_most(e) {
+    return uo_kind(e) == UO_EHCI ? 5 * PAGE_SIZE : 2 * PAGE_SIZE
+}
+
+# Write the row for a piece: `inward` for its direction, `len` bytes at uo_at. While `quiet`
+# is not 0 the controller must not go on to it, as what comes behind is not there yet.
+proc uo_put(e, place, what, inward, toggle, len, quiet) {
+    alloc kind := uo_kind(e)
+    if kind == UO_EHCI { return eh_put(e, place, what, inward, toggle, len, quiet) }
+    if kind == UO_OHCI { return oh_put(e, place, what, inward, toggle, len) }
+    return uh_put(e, place, what, inward, toggle, len, quiet)
+}
+
+# From this place on there are new pieces, and all of them are complete.
+proc uo_go(e, place) {
+    alloc kind := uo_kind(e)
+    if kind == UO_EHCI { return eh_go(e, place) }
+    if kind == UO_OHCI { return oh_go(e) }
+    return uh_go(e, place)
+}
+
+# How the piece at a place went: -1 when it is not done, or else what xHCI calls it. uo_left
+# is how many bytes are missing.
+proc uo_seen(e, place) {
+    alloc kind := uo_kind(e)
+    if kind == UO_EHCI { return eh_seen(e, place) }
+    if kind == UO_OHCI { return oh_seen(e, place) }
+    return uh_seen(e, place)
+}
+
+# The row of a piece is not needed any more.
+proc uo_clear(e, place) {
+    alloc kind := uo_kind(e)
+    if kind == UO_EHCI { return eh_clear(e, place) }
+    if kind == UO_OHCI { return 0 }
+    return uh_clear(e, place)
+}
+
+# The device had less to send. The pieces that were to take the rest are cleared, and the
+# controller, which has stopped at that or gone on by itself, is to go on with e.first.
+proc uo_skipped(e) {
+    alloc kind := uo_kind(e)
+    if kind == UO_EHCI { return 0 }
+    if kind == UO_OHCI { return oh_skipped(e) }
+    return uh_skipped(e)
+}
+
+# Take the endpoint from the controller's lists, and wait until it has let go of it. Not with
+# interrupts off, but for the start of the kernel. Returns 0 if it never does.
+proc uo_unlist(e) {
+    alloc kind := uo_kind(e)
+    if OldEnd(e).listed == 0 { return 1 }
+    if kind == UO_EHCI { return eh_unlist(e) }
+    if kind == UO_OHCI { return oh_unlist(e) }
+    return uh_unlist(e)
+}
+
+# Have the controller work on an endpoint, with the pieces that it has. Interrupts are off.
+proc uo_list(e) {
+    e := OldEnd(e)
+    alloc kind := uo_kind(e)
+    if e.listed == 0 {
+        e.listed := 1
+        if kind == UO_EHCI {
+            eh_list(e)
+        } elif kind == UO_OHCI {
+            oh_list(e)
+        } else {
+            uh_list(e)
+        }
+    }
+    return kind == UO_EHCI ? eh_wake(e) : 1
+}
+
+# The endpoint is on no list. It goes on with the piece at e.first, as if there had been none
+# before. `anew`: with the first toggle, too. This also takes over a new address and a new
+# size of packets.
+proc uo_aim(e, anew) {
+    alloc kind := uo_kind(e)
+    if kind == UO_EHCI { return eh_aim(e, anew) }
+    if kind == UO_OHCI { return oh_aim(e, anew) }
+    return uh_aim(e, anew)
+}
+
+# How many bytes of the piece at e.first are done, now that the controller has let go of it.
+proc uo_partly(e) {
+    alloc kind := uo_kind(e)
+    if kind == UO_EHCI { return eh_partly(e) }
+    if kind == UO_OHCI { return oh_partly(e) }
+    return 0
+}
+
+# What is to be done each tick, and each time that somebody looks.
+proc uo_watch(hc) {
+    alloc kind := __peek64(hc + HC_KIND)
+    if kind == UO_EHCI { return eh_watch(hc) }
+    if kind == UO_OHCI { return oh_watch(hc) }
+    return uh_watch(hc)
+}
+
+# Whether the controller has stopped by itself, or is gone.
+proc uo_broken(hc) {
+    alloc kind := __peek64(hc + HC_KIND)
+    if kind == UO_EHCI { return eh_broken(hc) }
+    if kind == UO_OHCI { return oh_broken(hc) }
+    return uh_broken(hc)
+}
+
+# The state of a port in the bits of xHCI.
+proc uo_port_state(hc, n) {
+    alloc kind := __peek64(hc + HC_KIND)
+    if kind == UO_EHCI { return eh_port_state(hc, n) }
+    if kind == UO_OHCI { return oh_port_state(hc, n) }
+    return uh_port_state(hc, n)
+}
+
+# It was seen that something has changed there.
+proc uo_port_seen(hc, n) {
+    alloc kind := __peek64(hc + HC_KIND)
+    if kind == UO_EHCI { return eh_port_seen(hc, n) }
+    if kind == UO_OHCI { return oh_port_seen(hc, n) }
+    return uh_port_seen(hc, n)
+}
+
+proc uo_port_reset(hc, n) {
+    alloc kind := __peek64(hc + HC_KIND)
+    if kind == UO_EHCI { return eh_port_reset(hc, n) }
+    if kind == UO_OHCI { return oh_port_reset(hc, n) }
+    return uh_port_reset(hc, n)
+}
+
+proc uo_halt(hc) {
+    alloc kind := __peek64(hc + HC_KIND)
+    if kind == UO_EHCI { return eh_halt(hc) }
+    if kind == UO_OHCI { return oh_halt(hc) }
+    return uh_halt(hc)
+}
+
+# From any state to one where it works, with no endpoints.
+proc uo_start(hc) {
+    alloc kind := __peek64(hc + HC_KIND)
+    alloc own := OldHost(__peek64(hc + HC_OWN))
+    alloc flags := hal_irq_save()
+    __memset(__peek64(hc + HC_DEVS), 0, 256 * 8)
+    __memset(__peek64(hc + HC_PORT_DEV), 0, 256 * 8)
+    own.slots := 1                          # xHCI has no slot 0
+    hal_irq_restore(flags)
+    alloc good := 0
+    if kind == UO_EHCI {
+        good := eh_start(hc)
+    } elif kind == UO_OHCI {
+        good := oh_start(hc)
+    } else {
+        good := uh_start(hc)
+    }
+    if good == 0 { return 0 }
+    __poke64(hc + HC_CHANGED, 1)
+    __poke64(hc + HC_DEAD, 0)
+    return 1
+}
+
+# === From Records to Pieces =================================================
+
+proc uo_piece(e, place) {
+    return OldPiece(OldEnd(e).pieces + place * __sizeof(OldPiece))
+}
+
+proc uo_place(e, n) {
+    e := OldEnd(e)
+    alloc at := e.first + n
+    return at >= e.places ? at - e.places : at
+}
+
+# Go on to the next record, through the link at the end of the ring.
+proc uo_step(e) {
+    e := OldEnd(e)
+    alloc trb := e.take + 16
+    alloc control := __peek32(trb + 12)
+    if (__lsr(control, 10) & 63) == TRB_LINK {
+        if (control & TRB_TOGGLE) != 0 { e.cycle := e.cycle ^ 1 }
+        trb := phys_to_virt(__peek64(trb) & -16)
+    }
+    e.take := trb
+    e.off := 0
+    return trb
+}
+
+# Cut the next piece off what the ring asks for, for the place behind the last one. Returns 1,
+# or 0 when the ring has nothing more, or -1 for something that cannot be done.
+proc uo_cut(e, quiet) {
+    e := OldEnd(e)
+    alloc trb := e.take
+    alloc control := __peek32(trb + 12)
+    if e.inside == 0 {
+        if (control & 1) != e.cycle { return 0 }
+        e.td := trb
+        e.td_cycle := e.cycle
+    }
+    alloc place := uo_place(e, e.count)
+    alloc piece := OldPiece(uo_piece(e, place))
+    piece.td := e.td
+    piece.cycle := e.td_cycle
+    piece.last := 0
+    piece.len := 0
+    piece.toggle := e.toggle
+    alloc kind := __lsr(control, 10) & 63
+    if e.kind == 0 and kind == TRB_SETUP and e.inside == 0 {
+        alloc setup := e.setups + place * 8
+        __poke64(setup, __peek64(trb))
+        __poke64(uo_at, virt_to_phys(setup))
+        piece.what := UO_SETUP
+        piece.len := 8
+        uo_put(e, place, UO_SETUP, 0, 0, 8, quiet)
+        e.toggle := 1
+        e.inside := 1
+        e.count += 1
+        uo_step(e)
+        return 1
+    }
+    if e.kind == 0 and kind == TRB_STATUS and e.inside != 0 {
+        piece.what := UO_STATUS
+        piece.last := 1
+        uo_put(e, place, UO_STATUS, (control & TRB_IN) != 0, 1, 0, quiet)
+        e.inside := 0
+        e.count += 1
+        uo_step(e)
+        return 1
+    }
+    if e.kind == 0 and e.inside == 0 { return -1 }
+    if kind != TRB_NORMAL and (kind != TRB_DATA or e.kind != 0) { return -1 }
+
+    alloc inward := e.kind == 0 ? ((__peek32(e.td + 12) >> 16) & 3) == 3 : e.inward
+    # A piece is made of full packets, but for the last one of a transfer.
+    alloc bytes := uo_bytes_most(e) - ((__peek64(trb) + e.off) & (PAGE_SIZE - 1))
+    if uo_kind(e) == UO_UHCI { bytes := e.packet }
+    bytes -= __umod(bytes, e.packet)
+    alloc len := 0
+    alloc n := 0
+    alloc last := 0                             # bytes from the record that was read last
+    alloc more := 1
+    loop more {
+        alloc size := (__peek32(e.take + 8) & 0x1FFFF) - e.off
+        alloc from := __peek64(e.take) + e.off
+        last := 0
+        loop size > last and len < bytes {
+            alloc part := min2(min2(size - last, PAGE_SIZE - ((from + last) & (PAGE_SIZE - 1))), bytes - len)
+            __poke64(uo_at + n * 8, from + last)
+            last += part
+            len += part
+            n += 1
+        }
+        e.off += last
+        if last < size { break }                # it is full
+        control := __peek32(e.take + 12)
+        if (control & TRB_CHAIN) == 0 {
+            piece.last := e.kind != 0
+            e.inside := e.kind == 0             # there is still the status
+            more := 0
+            uo_step(e)
+        } else {
+            e.inside := 1
+            uo_step(e)
+            # The rest can only be in the same piece when it goes on with a whole page, just
+            # behind one.
+            if ((from + last) & (PAGE_SIZE - 1)) != 0 or (__peek64(e.take) & (PAGE_SIZE - 1)) != 0 { break }
+            if len == bytes { break }
+        }
+    }
+    if more {
+        # Only the last piece may end with a packet that is not full.
+        alloc over := __umod(len, e.packet)
+        if over > e.off or over == len { return -1 }
+        e.inside := 1
+        e.off -= over
+        len -= over
+    }
+    piece.what := UO_DATA
+    piece.len := len
+    uo_put(e, place, UO_DATA, inward, e.toggle, len, quiet)
+    e.toggle := e.toggle ^ (max2(__udiv(len + e.packet - 1, e.packet), 1) & 1)
+    e.count += 1
+    return 1
+}
+
+# Give the controller as many pieces as there is room for. Interrupts are off.
+#
+# An EHCI controller goes on by itself after a transfer for which the device had less to send
+# than it could have, so it has to know then already where the next one is: it gets only
+# whole transfers. The others stop there, and can have a part of one.
+proc uo_kept(e, place) { return OldEnd(e).kept == place + 1 and uh_kept(e) != 0 }
+
+proc uo_fill(e) {
+    e := OldEnd(e)
+    alloc whole := uo_kind(e) == UO_EHCI
+    alloc before := e.count
+    alloc bad := 0
+    alloc more := 1
+    loop more and bad == 0 {
+        alloc take := e.take
+        alloc cycle := e.cycle
+        alloc inside := e.inside
+        alloc off := e.off
+        alloc toggle := e.toggle
+        alloc count := e.count
+        alloc r := 1
+        loop r > 0 {
+            r := e.count == e.places - 1 or uo_kept(e, uo_place(e, e.count)) != 0 ? 0 : uo_cut(e, e.count == before)
+            if e.inside == 0 { break }
+        }
+        if r < 0 or (whole and e.inside != 0) {
+            # Take back what there is of this one.
+            bad := r < 0 or count == 0
+            loop e.count > count {
+                e.count -= 1
+                uo_clear(e, uo_place(e, e.count))
+            }
+            e.take := take
+            e.cycle := cycle
+            e.inside := inside
+            e.off := off
+            e.toggle := toggle
+            more := 0
+        } elif r == 0 {
+            more := 0
+        } elif whole {
+            eh_ends(e, count)
+        }
+    }
+    if e.count > before { uo_go(e, uo_place(e, before)) }
+    if bad == 0 or e.count > 0 { return 0 }
+    alloc td := e.td
+    uo_state(e, UO_HALTED)
+    return uo_tell(e, td, UO_DATA, 0, CC_BAD_RECORD)
+}
+
+# === From Pieces to Events ==================================================
+
+proc uo_state(e, state) {
+    e := OldEnd(e)
+    e.state := state
+    alloc ctx := uo_context(e.hc, e.slot, e.number)
+    if ctx == 0 { return 0 }
+    return __poke32(ctx, (__peek32(ctx) & -8) | state)
+}
+
+# The context of an endpoint, or with 0 of the device, for others to read.
+proc uo_context(hc, slot, number) {
+    alloc page := __peek64(__peek64(hc + HC_SLOTS) + slot * 8)
+    return page == 0 ? 0 : phys_to_virt(page) + number * 32
+}
+
+proc uo_event(e, trb, cc, left) {
+    e := OldEnd(e)
+    alloc own := OldHost(__peek64(e.hc + HC_OWN))
+    if trb >= own.page and trb < own.page + PAGE_SIZE {
+        if trb == own.page + 16 or cc != CC_OK {        # uo_give_address
+            own.answer := cc
+            own.ready := 1
+        }
+        return 0
+    }
+    alloc dev := __peek64(__peek64(e.hc + HC_DEVS) + e.slot * 8)
+    if dev == 0 { return 0 }
+    return usb_on_transfer(dev, e.number, virt_to_phys(trb), cc, left)
+}
+
+# A transfer is over, or stopped: `moved` bytes of its data were moved. Tell so for each of
+# its records that asks for it, as xHCI does: with a device that had less, or an error, for
+# the record where that was.
+proc uo_tell(e, td, what, moved, cc) {
+    e := OldEnd(e)
+    alloc trb := td
+    alloc told := 0
+    alloc left := 64 * PAGE_SIZE                # no transfer has so many records
+    loop left > 0 {
+        left -= 1
+        alloc control := __peek32(trb + 12)
+        alloc kind := __lsr(control, 10) & 63
+        alloc size := __peek32(trb + 8) & 0x1FFFF
+        # What it says now, before somebody writes the next transfer over it.
+        alloc next := trb + 16
+        if (__lsr(__peek32(next + 12), 10) & 63) == TRB_LINK { next := phys_to_virt(__peek64(next) & -16) }
+        alloc chained := (control & TRB_CHAIN) != 0
+        if kind == TRB_SETUP or kind == TRB_STATUS {
+            alloc here := kind == TRB_SETUP ? UO_SETUP : UO_STATUS
+            if cc != CC_OK and what == here { return uo_event(e, trb, cc, 0) }
+            if kind == TRB_STATUS { return (control & TRB_IOC) != 0 ? uo_event(e, trb, CC_OK, 0) : 0 }
+        } elif cc != CC_OK and what == UO_DATA and (moved < size or chained == 0) {
+            return uo_event(e, trb, cc, max2(size - moved, 0))
+        } elif told == 0 and moved < size {
+            told := 1
+            if (control & (TRB_IOC | TRB_SAY_SHORT)) != 0 and e.told == 0 { uo_event(e, trb, CC_SHORT, size - moved) }
+            if e.kind != 0 { return 0 }
+            moved := 0
+        } elif told == 0 {
+            moved -= size
+            if (control & TRB_IOC) != 0 { uo_event(e, trb, CC_OK, 0) }
+        }
+        if chained == 0 and e.kind != 0 { return 0 }
+        trb := next
+    }
+    return 0
+}
+
+# The oldest piece is done with.
+proc uo_drop(e) {
+    e := OldEnd(e)
+    uo_clear(e, e.first)
+    e.first := uo_place(e, 1)
+    e.count -= 1
+    return 0
+}
+
+# See what the controller is done with. Interrupts are off. Returns how many transfers.
+proc uo_look(e) {
+    e := OldEnd(e)
+    alloc over := 0
+    loop e.count > 0 {
+        alloc cc := uo_seen(e, e.first)
+        if cc < 0 { break }
+        alloc piece := OldPiece(uo_piece(e, e.first))
+        alloc td := piece.td
+        alloc what := piece.what
+        alloc last := piece.last
+        uo_toggle := piece.toggle
+        e.tries := 0
+        if what == UO_DATA { e.moved += piece.len - uo_left }
+        alloc moved := e.moved
+        if cc != CC_OK {
+            loop e.count > 0 { uo_drop(e) }
+            e.moved := 0
+            uo_state(e, UO_HALTED)
+            uo_tell(e, td, what, moved, cc)
+            return over + 1
+        }
+        uo_drop(e)
+        if what == UO_DATA and uo_left > 0 and last == 0 {
+            # It had less to send than there was room for. The rest is not wanted.
+            loop e.count > 0 and OldPiece(uo_piece(e, e.first)).td == td and OldPiece(uo_piece(e, e.first)).what == UO_DATA { uo_drop(e) }
+            if e.inside != 0 and e.td == td {
+                loop (__lsr(__peek32(e.take + 12), 10) & 63) != TRB_STATUS {
+                    alloc chained := __peek32(e.take + 12) & TRB_CHAIN
+                    uo_step(e)
+                    if e.kind != 0 and chained == 0 {
+                        e.inside := 0
+                        break
+                    }
+                }
+            }
+            uo_skipped(e)
+            last := e.kind != 0
+        } elif what == UO_DATA and uo_left > 0 {
+            uo_skipped(e)
+        }
+        if last {
+            e.moved := 0
+            over += 1
+            uo_tell(e, td, what, moved, CC_OK)
+            e.told := 0
+        }
+        if e.state != UO_RUNS { break }
+        uo_fill(e)
+    }
+    return over
+}
+
+# As xhci_poll.
+proc uo_poll(hc) {
+    if __peek64(hc + HC_DEAD) != 0 { return 0 }
+    alloc e := OldHost(__peek64(hc + HC_OWN)).ends
+    alloc over := 0
+    loop e != 0 {
+        if e.count > 0 { over += uo_look(e) }
+        e := e.next
+    }
+    uo_watch(hc)
+    return over
+}
+
+# === Commands ===============================================================
+
+proc uo_end(hc, slot, number) {
+    alloc e := OldHost(__peek64(hc + HC_OWN)).ends
+    loop e != 0 {
+        if e.slot == slot and e.number == number { return e }
+        e := e.next
+    }
+    return 0
+}
+
+# As xhci_ring_bell. Interrupts are off.
+# Does the hub that translates for a slow device still have a packet of this endpoint? It
+# keeps that until somebody fetches it, so an endpoint that goes on after it was stopped
+# loses nothing.
+proc uo_at_hub(e) { return uo_kind(e) == UO_EHCI ? eh_at_hub(e) : 0 }
+
+proc uo_bell(hc, slot, number) {
+    if __peek64(hc + HC_DEAD) != 0 { return 0 }
+    alloc e := OldEnd(uo_end(hc, slot, number))
+    if e == 0 { return 0 }
+    if e.state == UO_STOPPED { uo_state(e, UO_RUNS) }
+    if e.state != UO_RUNS { return 0 }
+    uo_fill(e)
+    # An empty one stays away, so that the controller can rest.
+    if e.count > 0 { uo_list(e) }
+    return 0
+}
+
+# Have the controller let go of an endpoint, or give up on the controller.
+proc uo_hold(e) {
+    if uo_unlist(e) != 0 { return 1 }
+    __poke64(OldEnd(e).hc + HC_DEAD, 1)
+    return 0
+}
+
+# A new endpoint. `ctx` describes it as for xHCI. Returns it, or 0.
+proc uo_new(hc, slot, number, address, ctx) {
+    alloc own := OldHost(__peek64(hc + HC_OWN))
+    alloc device := uo_context(hc, slot, 0)
+    alloc e := OldEnd(kcalloc(__sizeof(OldEnd)))
+    if e == 0 { return 0 }
+    alloc kind := __lsr(__peek32(ctx + 4), 3) & 7
+    e.hc := hc
+    e.slot := slot
+    e.number := number
+    e.address := address
+    e.kind := kind & 3
+    e.inward := kind >> 2
+    e.packet := max2(__lsr(__peek32(ctx + 4), 16) & 0x7FF, 1)
+    e.burst := __lsr(__peek32(ctx + 4), 8) & 15
+    e.every := __lsr(__peek32(ctx), 16) & 15
+    e.speed := __lsr(__peek32(device), 20) & 15
+    e.hub := __peek32(device + 8) & 0xFF
+    e.hub_port := __lsr(__peek32(device + 8), 8) & 0xFF
+    e.page := dma_alloc(PAGE_SIZE)
+    e.pieces := kcalloc(UO_PLACES_MOST * __sizeof(OldPiece))
+    if e.page == 0 or e.pieces == 0 or uo_open(e) == 0 {
+        uo_free(e)
+        return 0
+    }
+    uo_turn(e, __peek64(ctx + 8))
+    uo_aim(e, 1)
+    alloc flags := hal_irq_save()
+    e.next := own.ends
+    own.ends := e
+    hal_irq_restore(flags)
+    return e
+}
+
+# The ring goes on at this address, with the cycle bit in its lowest bit.
+proc uo_turn(e, at) {
+    e := OldEnd(e)
+    e.take := phys_to_virt(at & -16)
+    e.cycle := at & 1
+    e.inside := 0
+    e.off := 0
+    e.moved := 0
+    e.told := 0
+    return 0
+}
+
+proc uo_free(e) {
+    e := OldEnd(e)
+    dma_free(e.page, PAGE_SIZE)
+    if e.spare != 0 { dma_free(e.spare, 2 * PAGE_SIZE) }
+    if e.pieces != 0 { kfree(e.pieces) }
+    return kfree(e)
+}
+
+# Do without an endpoint. The controller works no longer, or lets go of it.
+proc uo_close(e) {
+    e := OldEnd(e)
+    alloc own := OldHost(__peek64(e.hc + HC_OWN))
+    if __peek64(e.hc + HC_DEAD) == 0 {
+        if uo_hold(e) == 0 {
+            xhci_quiet(e.hc)
+        } elif uo_at_hub(e) != 0 {
+            uo_clear_hub(e)
+        }
+    }
+    alloc flags := hal_irq_save()
+    if own.ends == e {
+        own.ends := e.next
+    } else {
+        alloc before := own.ends
+        loop before.next != e { before := before.next }
+        before.next := e.next
+    }
+    hal_irq_restore(flags)
+    if e.load != 0 {
+        if uo_kind(e) == UO_EHCI { eh_give_time(e) }
+        uo_give_time(e)
+    }
+    return uo_free(e)
+}
+
+# All endpoints of a device, but for the one for control if `most` says so.
+proc uo_close_all(hc, slot, but_control) {
+    alloc e := OldHost(__peek64(hc + HC_OWN)).ends
+    loop e != 0 {
+        alloc next := e.next
+        if e.slot == slot and (but_control == 0 or e.number != 1) { uo_close(e) }
+        e := next
+    }
+    return 0
+}
+
+# Take back all pieces from the nth on, and have the ring go on where they came from.
+proc uo_untake(e, n) {
+    e := OldEnd(e)
+    if e.count <= n { return 0 }
+    alloc piece := OldPiece(uo_piece(e, uo_place(e, n)))
+    alloc take := piece.td
+    alloc cycle := piece.cycle
+    e.toggle := piece.toggle
+    loop e.count > n {
+        e.count -= 1
+        uo_clear(e, uo_place(e, e.count))
+    }
+    e.take := take
+    e.cycle := cycle
+    e.inside := 0
+    e.off := 0
+    if uo_kind(e) == UO_OHCI { oh_go(e) }
+    return 0
+}
+
+# Stop an endpoint, but so that it can go on in the middle of a transfer.
+proc uo_stop(e) {
+    e := OldEnd(e)
+    if e.state != UO_RUNS { return CC_WRONG_STATE }
+    if uo_hold(e) == 0 { return CC_NONE }
+    alloc flags := hal_irq_save()
+    uo_look(e)
+    if e.state != UO_RUNS {
+        hal_irq_restore(flags)
+        return CC_WRONG_STATE
+    }
+    # What was over in that moment can have brought something new.
+    alloc again := e.listed
+    hal_irq_restore(flags)
+    if again and uo_hold(e) == 0 { return CC_NONE }
+    flags := hal_irq_save()
+    uo_state(e, UO_STOPPED)
+    if e.count > 0 {
+        alloc piece := OldPiece(uo_piece(e, e.first))
+        alloc td := piece.td
+        alloc what := piece.what
+        alloc moved := e.moved
+        if what == UO_DATA { moved += uo_partly(e) }
+        alloc begun := moved > 0 or (e.kind == 0 and what != UO_SETUP) or uo_at_hub(e) != 0
+        # Of the transfers behind it, nothing has been done yet.
+        alloc n := 0
+        if begun {
+            loop n < e.count and OldPiece(uo_piece(e, uo_place(e, n))).td == td { n += 1 }
+        }
+        uo_untake(e, n)
+        if n == 0 {
+            e.moved := 0
+            uo_aim(e, 0)
+        }
+        uo_tell(e, td, what, moved, CC_STOPPED)
+        # It may go on, but that is not said again.
+        e.told := what == UO_STATUS
+    }
+    uo_say_where(e)
+    hal_irq_restore(flags)
+    return CC_OK
+}
+
+# Where in the ring it goes on, for others to read: the record that is in work.
+proc uo_say_where(e) {
+    e := OldEnd(e)
+    alloc trb := e.take
+    alloc cycle := e.cycle
+    if e.count > 0 {
+        alloc piece := OldPiece(uo_piece(e, e.first))
+        trb := piece.td
+        cycle := piece.cycle
+    }
+    alloc ctx := uo_context(e.hc, e.slot, e.number)
+    return ctx == 0 ? 0 : __poke64(ctx + 8, virt_to_phys(trb) | cycle)
+}
+
+# An endpoint is to go on somewhere else.
+proc uo_move(e, at) {
+    e := OldEnd(e)
+    if e.state != UO_STOPPED { return CC_WRONG_STATE }
+    if uo_hold(e) == 0 { return CC_NONE }
+    if uo_at_hub(e) != 0 { uo_clear_hub(e) }
+    alloc flags := hal_irq_save()
+    if e.count > 0 { e.toggle := OldPiece(uo_piece(e, e.first)).toggle }
+    loop e.count > 0 { uo_drop(e) }
+    uo_turn(e, at)
+    uo_aim(e, 0)
+    uo_say_where(e)
+    hal_irq_restore(flags)
+    return CC_OK
+}
+
+# An endpoint that has met an error may go on, but only at another place in its ring.
+proc uo_reset(e) {
+    e := OldEnd(e)
+    if e.state != UO_HALTED { return CC_WRONG_STATE }
+    if uo_hold(e) == 0 { return CC_NONE }
+    alloc flags := hal_irq_save()
+    uo_state(e, UO_STOPPED)
+    uo_aim(e, 1)
+    hal_irq_restore(flags)
+    return CC_OK
+}
+
+# After an error, or when it is stopped, a hub that translates can still have a packet of the
+# endpoint, and would take it for the next one's.
+proc uo_clear_hub(e) {
+    e := OldEnd(e)
+    if e.hub == 0 or e.kind == 1 or e.kind == 3 { return 0 }
+    alloc hub := __peek64(__peek64(e.hc + HC_DEVS) + e.hub * 8)
+    if hub == 0 { return 0 }
+    alloc what := __lsr(e.number, 1) | (e.address << 4) | (e.kind << 11)
+    # The hub has one translator for all ports, as long as nobody asks it for more.
+    if e.kind == 0 or e.inward == 0 { usb_control(hub, 0x23, UR_CLEAR_BUFFER, what, 1, 0, 0) }
+    if e.kind == 0 or e.inward != 0 { usb_control(hub, 0x23, UR_CLEAR_BUFFER, what | 0x8000, 1, 0, 0) }
+    return 0
+}
+
+# Give the device in a slot, which listens to address 0, an address of its own.
+proc uo_give_address(hc, slot) {
+    alloc own := OldHost(__peek64(hc + HC_OWN))
+    alloc input := __peek64(hc + HC_INPUT)
+    alloc ctx := uo_context(hc, slot, 0)
+    if ctx == 0 { return CC_WRONG_STATE }
+    alloc e := OldEnd(uo_end(hc, slot, 1))
+    if e != 0 { uo_close(e) }
+    __memcpy(ctx, input + 32, 64)
+    __poke32(ctx + 12, 0)
+
+    # A ring of three records asks the device to listen to the address: a request without
+    # data, and its answer. The third is not there, so it ends.
+    __memset(own.page, 0, 64)
+    __poke64(own.page, (slot << 16) | (UR_SET_ADDRESS << 8))
+    __poke32(own.page + 8, 8)
+    __poke32(own.page + 12, (TRB_SETUP << 10) | TRB_IDT | 1)
+    __poke32(own.page + 28, (TRB_STATUS << 10) | TRB_IOC | TRB_IN | 1)
+    __poke64(input + 64 + 8, virt_to_phys(own.page) | 1)
+    alloc turn := __peek64(ctx + 32 + 8)
+    e := uo_new(hc, slot, 1, 0, input + 64)
+    if e == 0 { return CC_NO_SLOT }
+    own.ready := 0
+    own.answer := CC_NONE
+    alloc flags := hal_irq_save()
+    uo_state(e, UO_RUNS)
+    uo_bell(hc, slot, 1)
+    hal_irq_restore(flags)
+    alloc since := __rdtsc()
+    alloc deadline := deadline_us(UO_ADDRESS_US)
+    loop 1 {
+        alloc late := deadline_passed(deadline)
+        flags := hal_irq_save()
+        uo_poll(hc)
+        hal_irq_restore(flags)
+        if own.ready != 0 or late != 0 or __peek64(hc + HC_DEAD) != 0 { break }
+        poll_relax(since)
+    }
+    if uo_hold(e) == 0 { return CC_NONE }
+    if own.ready == 0 or own.answer != CC_OK {
+        uo_clear_hub(e)
+        return CC_LOST
+    }
+    flags := hal_irq_save()
+    e.address := slot
+    uo_turn(e, turn)
+    uo_aim(e, 1)
+    __poke32(ctx + 12, slot | (2 << 27))
+    uo_say_where(e)
+    hal_irq_restore(flags)
+    return CC_OK
+}
+
+# Take on and let go of endpoints, as the input says.
+proc uo_configure(hc, slot) {
+    alloc input := __peek64(hc + HC_INPUT)
+    alloc ctx := uo_context(hc, slot, 0)
+    if ctx == 0 { return CC_WRONG_STATE }
+    alloc drops := __peek32(input)
+    alloc adds := __peek32(input + 4)
+    if (adds & 1) != 0 {
+        alloc state := __peek32(ctx + 12)
+        __memcpy(ctx, input + 32, 12)
+        __poke32(ctx + 12, (state & 0x07FFFFFF) | (3 << 27))
+    }
+    alloc n := 2
+    loop n < 32 {
+        if ((drops >> n) & 1) != 0 {
+            alloc e := uo_end(hc, slot, n)
+            if e != 0 { uo_close(e) }
+            __memset(ctx + n * 32, 0, 32)
+        }
+        if ((adds >> n) & 1) != 0 {
+            if uo_end(hc, slot, n) != 0 { return CC_WRONG_STATE }
+            alloc from := input + (n + 1) * 32
+            alloc e := uo_new(hc, slot, n, slot, from)
+            if e == 0 {
+                # All of them or none.
+                loop n > 2 {
+                    n -= 1
+                    e := uo_end(hc, slot, n)
+                    if ((adds >> n) & 1) != 0 and e != 0 { uo_close(e) }
+                }
+                return CC_NO_TIME
+            }
+            __memcpy(ctx + n * 32, from, 20)
+            uo_state(e, UO_RUNS)
+        }
+        n += 1
+    }
+    return __peek64(hc + HC_DEAD) != 0 ? CC_NONE : CC_OK
+}
+
+# Packets for control are longer or shorter than was thought.
+proc uo_evaluate(hc, slot) {
+    alloc e := OldEnd(uo_end(hc, slot, 1))
+    if e == 0 { return CC_WRONG_STATE }
+    if uo_hold(e) == 0 { return CC_NONE }
+    alloc said := __peek32(__peek64(hc + HC_INPUT) + 64 + 4)
+    alloc flags := hal_irq_save()
+    __poke32(uo_context(hc, slot, 1) + 4, said)
+    e.packet := max2(__lsr(said, 16) & 0x7FF, 1)
+    uo_aim(e, 1)
+    hal_irq_restore(flags)
+    return CC_OK
+}
+
+# As xhci_command: carry it out, and say how it ended.
+proc uo_command(hc, param, control) {
+    alloc own := OldHost(__peek64(hc + HC_OWN))
+    alloc kind := __lsr(control, 10) & 63
+    alloc slot := __lsr(control, 24) & 0xFF
+    if kind == TRB_FREE_SLOT {
+        if __peek64(hc + HC_DEAD) != 0 { xhci_quiet(hc) }
+        uo_close_all(hc, slot, 0)
+        own.slots := own.slots & ~(1 << slot)
+        return CC_OK
+    }
+    if __peek64(hc + HC_DEAD) != 0 { return CC_NONE }
+    if kind == TRB_NEW_SLOT {
+        slot := 1
+        loop slot < XH_SLOT_MOST and ((own.slots >> slot) & 1) != 0 { slot += 1 }
+        if slot == XH_SLOT_MOST { return CC_NO_SLOT }
+        own.slots := own.slots | (1 << slot)
+        __poke64(hc + HC_SLOT, slot)
+        return CC_OK
+    }
+    if kind == TRB_ADDRESS { return uo_give_address(hc, slot) }
+    if kind == TRB_CONFIGURE { return uo_configure(hc, slot) }
+    if kind == TRB_EVALUATE { return uo_evaluate(hc, slot) }
+    if kind == TRB_RESET_SLOT {
+        uo_close_all(hc, slot, 1)
+        alloc ctx := uo_context(hc, slot, 0)
+        if ctx != 0 { __memset(ctx + 64, 0, 30 * 32) }
+        return CC_OK
+    }
+    alloc e := OldEnd(uo_end(hc, slot, __lsr(control, 16) & 31))
+    if e == 0 { return CC_WRONG_STATE }
+    if kind == TRB_MOVE_EP { return uo_move(e, param) }
+    if kind == TRB_STOP_EP { return uo_stop(e) }
+    if kind != TRB_RESET_EP { return CC_BAD_RECORD }
+    alloc cc := uo_reset(e)
+    if cc == CC_OK { uo_clear_hub(e) }
+    return cc
+}
+
+# === The Timetable ==========================================================
+#
+# Keyboards and mice are asked every so many milliseconds. All three kinds of controller work
+# through a list for each millisecond, and all begin again after some power of two of them.
+# So the lists are the branches of a tree: 32 for what is due every 32 ms, which grow together
+# into 16, and so on, to the one that is worked through every time.
+#
+#   the list for ms 5, 37...  ->  every 32: branch 5  ->  every 16: branch 5  ->  every 8:
+#                                 branch 5  ->  every 4: branch 1  ->  every 2: branch 1  ->
+#                                 every ms: branch 0
+#
+# Each branch begins with an entry for no device, so there is always something to add to.
+
+alloc UO_LEVELS        := 6
+alloc UO_BRANCHES      := 63
+
+# The entry that a branch begins with. Level 0 is the one for every millisecond.
+proc uo_branch(level, branch) {
+    return (1 << level) - 1 + branch
+}
+
+# Find the emptiest branch for an endpoint, and note what it takes: `load`, in microseconds
+# of each millisecond in which it is due. Returns 0 when there is no room any more.
+proc uo_take_time(e, load) {
+    e := OldEnd(e)
+    alloc loads := OldHost(__peek64(e.hc + HC_OWN)).loads
+    e.level := min2(max2(e.every - 3, 0), UO_LEVELS - 1)
+    alloc branches := 1 << e.level
+    alloc best := -1
+    alloc least := 0
+    alloc b := 0
+    loop b < branches {
+        alloc most := 0
+        alloc ms := b
+        loop ms < 32 {
+            most := max2(most, __peek32(loads + ms * 4))
+            ms += branches
+        }
+        if best < 0 or most < least {
+            best := b
+            least := most
+        }
+        b += 1
+    }
+    if least + load > UO_LOAD_MOST { return 0 }
+    e.branch := best
+    e.load := load
+    return uo_count_time(e, load)
+}
+
+proc uo_count_time(e, load) {
+    e := OldEnd(e)
+    alloc loads := OldHost(__peek64(e.hc + HC_OWN)).loads
+    alloc ms := e.branch
+    loop ms < 32 {
+        __poke32(loads + ms * 4, __peek32(loads + ms * 4) + load)
+        ms += 1 << e.level
+    }
+    return 1
+}
+
+# The same for a device of 12 or 1.5 Mbit/s, at a controller for those.
+proc uo_slow_load(e) {
+    e := OldEnd(e)
+    return e.speed == USB_LOW ? 80 + e.packet * 6 : 10 + e.packet
+}
+
+proc uo_give_time(e) {
+    e := OldEnd(e)
+    uo_count_time(e, 0 - e.load)
+    e.load := 0
+    return 1
+}
+
+# === Starting ===============================================================
+
+# As xhci_quiet: from here on the controller does not touch memory.
+proc uo_quiet(hc) {
+    __poke64(hc + HC_DEAD, 1)
+    return uo_halt(hc)
+}
+
+# The record of a new controller, with the memory that is the same for all kinds, or 0.
+proc uo_host(ent, kind) {
+    alloc hc := kcalloc(HC_SIZE)
+    alloc own := OldHost(kcalloc(__sizeof(OldHost)))
+    if hc == 0 or own == 0 { return 0 }
+    if uo_at == 0 { uo_at := kcalloc(UO_AT_MOST * 8) }
+    __poke64(hc + HC_KIND, kind)
+    __poke64(hc + HC_OWN, own)
+    __poke64(hc + HC_NUM, xhci_count)
+    __poke64(hc + HC_ENT, ent)
+    __poke64(hc + HC_CTX, 32)
+    __poke64(hc + HC_DEAD, 1)
+    own.page := dma_alloc(PAGE_SIZE)
+    own.loads := kcalloc(32 * 4 + 32 * 8)
+    alloc good := uo_at != 0 and own.page != 0 and own.loads != 0
+    alloc field := HC_SLOTS
+    loop field <= HC_PORT_INFO {
+        alloc p := field >= HC_DEVS ? kcalloc(256 * 8) : dma_alloc(PAGE_SIZE)
+        __poke64(hc + field, p)
+        good := good and p != 0
+        field += 8
+    }
+    if good == 0 {
+        xhci_warn(hc, ": not enough memory")
+        return 0
+    }
+    return hc
+}
+
+alloc uo_counts        := 0               # how many of each kind, 8 bits for each
+
+# It is all there: start it, and add it to the others.
+proc uo_add(hc, ports, version) {
+    if ports < 1 or ports > 15 { return 0 }
+    __poke64(hc + HC_PORTS, ports)
+    alloc p := 1
+    loop p <= ports {
+        __poke64(__peek64(hc + HC_PORT_INFO) + p * 8, version << 8)
+        p += 1
+    }
+    if uo_start(hc) == 0 {
+        xhci_quiet(hc)
+        xhci_warn(hc, " does not start")
+        return 0
+    }
+    uo_counts += 1 << (__peek64(hc + HC_KIND) * 8)
+    if guest_on != 0 { uo_describe(hc) }
+    return xhci_enlist(hc)
+}
+
+# As xhci_describe, for the report of a first try.
+proc uo_describe(hc) {
+    alloc kind := __peek64(hc + HC_KIND)
+    ser_puts(kind == UO_EHCI ? "[OMG-OS] EHCI " : (kind == UO_OHCI ? "[OMG-OS] OHCI " : "[OMG-OS] UHCI "))
+    ser_dec(__peek64(hc + HC_NUM))
+    ser_puts(":")
+    if kind != UO_UHCI {
+        alloc regs := __peek64(hc + HC_REGS)
+        alloc from := kind == UO_EHCI ? 0 : OH_HUB_A
+        ser_puts(" parameters ")
+        ser_hex(__peek32(regs + from))
+        ser_puts(" ")
+        ser_hex(__peek32(regs + from + 4))
+        ser_puts(" ")
+        ser_hex(__peek32(regs + from + 8))
+    }
+    ser_puts(" ports")
+    alloc p := 1
+    loop p <= __peek64(hc + HC_PORTS) {
+        alloc has := 0
+        if kind == UO_EHCI {
+            has := __peek32(eh_port(hc, p))
+        } elif kind == UO_OHCI {
+            has := __peek32(oh_port(hc, p))
+        } else {
+            has := uh_get(hc, UH_PORTS + (p - 1) * 2)
+        }
+        ser_puts(" ")
+        ser_hex(has)
+        p += 1
+    }
+    return ser_nl()
+}
+
+# After the xHCI controllers, which can take ports from these. The fast ones come first: they
+# are the ones that hand ports to their neighbours.
+proc uo_init() {
+    alloc kind := UO_EHCI
+    loop kind <= UO_UHCI {
+        alloc progif := kind == UO_EHCI ? 0x20 : (kind == UO_OHCI ? 0x10 : 0)
+        alloc nth := 0
+        loop 1 {
+            alloc ent := pci_find_class(0x0C, 0x03, progif, nth)
+            if ent == 0 { break }
+            if kind == UO_EHCI {
+                eh_add(ent)
+            } elif kind == UO_OHCI {
+                oh_add(ent)
+            } else {
+                uh_add(ent)
+            }
+            nth += 1
+        }
+        kind += 1
+    }
+    return uo_counts
+}
