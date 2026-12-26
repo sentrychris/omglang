@@ -79,7 +79,7 @@ of floats. Worth knowing:
 - After code was written to memory call `__sync_code(p, n)` before it runs.
 - `__fsin` and its like are procs of the runtime there and not in a raw-mode
   program: an error when it is built. So is what only x86-64 has.
-- There is no kernel image for ARM (`generate_bare`), and no `--debug`.
+- There is no kernel image for ARM (`generate_bare`).
 
 ## Through C, for other processors
 

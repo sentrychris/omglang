@@ -2,7 +2,7 @@
 
 # dwarf.omg
 #
-# Debug information for x86-64 executables (omg --build --debug): what gdb,
+# Debug information for Linux executables (omg --build --debug): what gdb,
 # perf and objdump need to show lines of the source, procs, variables and
 # the calls that led somewhere. DWARF version 4, in the 32-bit format.
 #
@@ -10,6 +10,7 @@
 # of the sections by name. It knows nothing of the back end:
 #
 #   p.name, p.dir     the source file, and the directory it was built in
+#   p.arm             is it for 64-bit ARM, and not for x86-64?
 #   p.code, p.size    where the code is in memory, and how long
 #   p.files           paths
 #   p.lines           flat: offset in the code, number of a file, line; by
@@ -21,8 +22,8 @@
 #                     is it a parameter?, type]
 #   p.frames          flat: offset in the code, and how the caller is found
 #                     from there on in the same proc, one of BARE, PUSHED,
-#                     FRAMED and INTERRUPT below; by offset. A proc begins
-#                     with BARE
+#                     FRAMED, INTERRUPT and LINKED below; by offset. A proc
+#                     begins with BARE
 #   p.globals         [name, address, type]
 #   p.raw             are the variables plain words, as in raw mode? Then a
 #                     type is false for a number, or ["at", type], as
@@ -255,10 +256,18 @@ alloc FRAMED := 2                      # after mov rbp, rsp as well
 # is the address of 15 registers, a number, an error code, and what the
 # processor put there: rip, cs, rflags, rsp, ss.
 alloc INTERRUPT := 3
+# On ARM the stack is where x20 points (arm64.omg), rbp is x29, and the way
+# back is in x30 until it is put on the stack. There it is in the same place
+# as on x86-64 once rbp is pushed.
+alloc LINKED := 4                      # only the way back is on the stack
+# BARE + 8 * n: n arguments were taken off as well, just before the ret.
 
 alloc RBP_NO := 6
 alloc RSP_NO := 7
 alloc RETURN_NO := 16
+alloc ARM_FRAME := 29
+alloc ARM_STACK := 20
+alloc ARM_LINK := 30
 
 # DW_CFA_def_cfa: the frame begins `distance` bytes above a register.
 proc frame_at(out, register, distance) {
@@ -311,10 +320,53 @@ proc saved(out, register, at) {
     sleb(out, 0 - at // 8)
 }
 
+proc arm_common(out) {
+    alloc entry := length(out)
+    u32(out, 0)
+    u32(out, -1)
+    u8(out, 4)
+    text(out, "")
+    u8(out, 8)
+    u8(out, 0)
+    uleb(out, 4)
+    sleb(out, -8)
+    uleb(out, ARM_LINK)
+    frame_at(out, ARM_STACK, 0)
+    # The caller's x20 is where the frame begins, and its sp is as it was.
+    u8(out, 20)
+    uleb(out, ARM_STACK)
+    uleb(out, 0)
+    u8(out, 8)
+    uleb(out, 31)
+    frame_end(out, entry)
+    return entry
+}
+
+# From here on in the code for ARM the caller is found like this.
+proc arm_state(out, state) {
+    if state & 7 == BARE {
+        u8(out, 18)                    # DW_CFA_def_cfa_sf: n words below
+        uleb(out, ARM_STACK)
+        sleb(out, state >> 3)
+        u8(out, 192 | ARM_FRAME)
+        u8(out, 192 | ARM_LINK)
+        return none
+    }
+    frame_at(out, state == FRAMED ? ARM_FRAME : ARM_STACK, state == LINKED ? 8 : 16)
+    if state == LINKED {
+        u8(out, 192 | ARM_FRAME)
+    } else {
+        u8(out, 128 | ARM_FRAME)
+        uleb(out, 2)
+    }
+    u8(out, 128 | ARM_LINK)
+    uleb(out, 1)
+}
+
 proc frame_section(p) {
     alloc out := to_bytes([])
     alloc frames := p.frames
-    alloc called := frame_common(out, "")
+    alloc called := p.arm ? arm_common(out) : frame_common(out, "")
     alloc interrupted := called
     alloc states := {}
     for k in 0..length(frames) // 2 { states["" + frames[2 * k + 1]] := true }
@@ -330,17 +382,23 @@ proc frame_section(p) {
         u64(out, q[2] - q[1])
         if q[0] == "_start" {
             u8(out, 7)                 # nobody called this
-            uleb(out, RETURN_NO)
+            uleb(out, p.arm ? ARM_LINK : RETURN_NO)
         }
         alloc at := q[1]
         alloc now := BARE
         loop i < length(frames) and frames[i] < q[2] {
             alloc next := frames[i + 1]
+            if i + 2 < length(frames) and frames[i + 2] == frames[i] {
+                i := i + 2                 # the later one is right
+                continue
+            }
             # What was said at the end of the proc before is not about this one.
             if next != now and frames[i] > q[1] {
-                advance(out, frames[i] - at)
+                advance(out, p.arm ? frames[i] - at >> 2 : frames[i] - at)
                 at := frames[i]
-                if next == BARE {
+                if p.arm {
+                    arm_state(out, next)
+                } elif next == BARE {
                     frame_at(out, RSP_NO, 8)
                     u8(out, 192 | RBP_NO)
                 } elif next == INTERRUPT {

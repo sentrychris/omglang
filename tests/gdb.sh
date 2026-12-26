@@ -3,8 +3,9 @@
 # program that was built with it. The programs and what gdb is told to do
 # are in tests/gdb/.
 #
-# Only for Linux on x86-64; elsewhere omg says so. The parts that need
-# gdb or readelf are skipped where they are not installed.
+# Only for Linux; elsewhere omg says so. The parts that need gdb or readelf
+# are skipped where they are not installed. Programs for 64-bit ARM are looked
+# at on x86-64 as well, if there are qemu-aarch64 and gdb-multiarch.
 
 set -u
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -17,13 +18,13 @@ mkdir -p "$DEBUG_W"
 
 section "Debug information (omg --build --debug)"
 
-if [ "$(omg_default_target)" != linux-x64 ]; then
-    assert_contains "--debug says which system it is for" "only linux-x64 is supported" \
+if ! omg_linux; then
+    assert_contains "--debug says which system it is for" "only linux-x64 and linux-arm64 are supported" \
         "$("$OMG_NATIVE" --build --debug tests/gdb/program.omg "$DEBUG_W/program" 2>&1)"
     return 0
 fi
 
-assert_contains "--debug says which system it is for" "only linux-x64 is supported" \
+assert_contains "--debug says which system it is for" "only linux-x64 and linux-arm64 are supported" \
     "$("$OMG_NATIVE" --build --debug tests/gdb/program.omg "$DEBUG_W/program" --target windows-x64 2>&1)"
 
 "$OMG_NATIVE" --build --debug tests/gdb/program.omg "$DEBUG_W/program" >/dev/null 2>"$DEBUG_W/log" ||
@@ -53,17 +54,33 @@ else
     echo "  (readelf is not installed: its part is skipped)"
 fi
 
-# Without addresses, which depend on the size of the runtime.
+# debug_gdb SCRIPT PROGRAM: what gdb says, without addresses, which depend on
+# the size of the runtime.
 debug_gdb() {
     LC_ALL=C.UTF-8 timeout 100 gdb -nx -q -batch -x "$1" "$2" 2>&1 | sed -E 's/0x[0-9a-f]+/@/g'
 }
 
-if ! command -v gdb >/dev/null 2>&1; then
-    echo "  (gdb is not installed: its part is skipped)"
-elif ! gdb -nx -q -batch -ex run "$DEBUG_W/plain" 2>&1 | grep -q "Rex says"; then
-    echo "  (gdb may not run programs here: its part is skipped)"
-else
-    out=$(debug_gdb tests/gdb/program.gdb "$DEBUG_W/program")
+# The same for a program for ARM, which the emulator runs and stops.
+debug_gdb_arm() {
+    local script="$DEBUG_W/arm.${1##*.}" socket="$DEBUG_W/arm.socket"
+    case "$1" in
+        *.py) sed "s|^gdb.execute(\"run\".*|gdb.execute('target remote $socket')\ngdb.execute('continue', to_string=True)|" "$1" ;;
+        *) sed "s|^run\$|target remote $socket\ncontinue|" "$1" ;;
+    esac > "$script"
+    {
+        timeout 100 qemu-aarch64 -s 70000000 -g "$socket" "$2" &
+        local tries=0
+        until [ -S "$socket" ] || [ $tries = 100 ]; do sleep 0.05; tries=$((tries + 1)); done
+        LC_ALL=C.UTF-8 timeout 100 gdb-multiarch -nx -q -batch -x "$script" "$2"
+        wait
+    } 2>&1 | sed -E 's/0x[0-9a-f]+/@/g'
+    rm -f "$socket"
+}
+
+# debug_looks GDB PROGRAM RAW: what gdb finds in both.
+debug_looks() {
+    local out
+    out=$("$1" tests/gdb/program.gdb "$2")
     assert_contains "gdb stops in a proc, after its frame is made" "add (a=..., b=...) at tests/gdb/program.omg:18
 18	    alloc sum := a + b" "$out"
     assert_contains "and knows the calls that led there" "#1  @ in walk (n=...) at tests/gdb/program.omg:34
@@ -87,7 +104,7 @@ x = 11" "$out"
     assert_contains "and the program goes on to its end" "65
 [Inferior 1 (process " "$out"
 
-    out=$(debug_gdb tests/gdb/raw.gdb "$DEBUG_W/raw")
+    out=$("$1" tests/gdb/raw.gdb "$3")
     assert_contains "raw mode: numbers, and addresses of layouts" "touch (p=@, k=5) at $PWD/tests/gdb/raw.omg:15" "$out"
     assert_contains "a layout is shown with its fields" 'x = 15, y = 5, kind = 0 '"'\\000'"', name = "Hi' "$out"
     assert_contains "and the caller's variables too" "l = @
@@ -95,6 +112,17 @@ sum = 0
 \$2 = {0, 77, 0}
 \$3 = 1
 \$4 = 1" "$out"
+
+    assert_contains "the way back is found from 3000 instructions in a row, also in the runtime" \
+        "3000 instructions in many procs, 0 wrong" "$("$1" tests/gdb/stacks.py "$2" | tail -n 6)"
+}
+
+if ! command -v gdb >/dev/null 2>&1; then
+    echo "  (gdb is not installed: its part is skipped)"
+elif ! gdb -nx -q -batch -ex run "$DEBUG_W/plain" 2>&1 | grep -q "Rex says"; then
+    echo "  (gdb may not run programs here: its part is skipped)"
+else
+    debug_looks debug_gdb "$DEBUG_W/program" "$DEBUG_W/raw"
 
     # Through C the variables have a letter before their name.
     if command -v cc >/dev/null; then
@@ -105,7 +133,17 @@ sum = 0
         assert_contains "raw mode through C: its lines" ", a_k=5) at $PWD/tests/gdb/raw.omg:15" "$out"
         assert_contains "and the line of the call" "p_main () at $PWD/tests/gdb/raw.omg:23" "$out"
     fi
+fi
 
-    assert_contains "the way back is found from 3000 instructions in a row, also in the runtime" \
-        "3000 instructions in many procs, 0 wrong" "$(debug_gdb tests/gdb/stacks.py "$DEBUG_W/program" | tail -n 6)"
+if [ "$(omg_default_target)" = linux-x64 ]; then
+    if command -v qemu-aarch64 >/dev/null && command -v gdb-multiarch >/dev/null; then
+        section "Debug information in programs for 64-bit ARM"
+        "$OMG_NATIVE" --build --debug tests/gdb/program.omg "$DEBUG_W/program.arm" --target linux-arm64 >/dev/null 2>"$DEBUG_W/log" ||
+            fail "a program for ARM builds with --debug" "$(cat "$DEBUG_W/log")"
+        "$OMG_NATIVE" --build --raw -g tests/gdb/raw.omg "$DEBUG_W/raw.arm" --target linux-arm64 >/dev/null 2>"$DEBUG_W/log" ||
+            fail "a raw-mode program for ARM builds with -g" "$(cat "$DEBUG_W/log")"
+        debug_looks debug_gdb_arm "$DEBUG_W/program.arm" "$DEBUG_W/raw.arm"
+    else
+        echo "  (programs for ARM skipped: needs qemu-aarch64 and gdb-multiarch)"
+    fi
 fi

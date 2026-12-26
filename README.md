@@ -1238,7 +1238,7 @@ test discovery, static checking, and source emission:
 | `omg --test [path...]` | Discover and run `*_test.omg` suites with timing and pass/fail summary |
 | `omg --check <file.omg>` | Static-check undefined names and static-module exports/arities (no run) |
 | `omg --build <in.omg> [<out>] [--target <t>]` | Build a standalone executable (`linux-x64`, `windows-x64`, or `c`) |
-| `omg --build --debug <in.omg> [<out>]` | The same with lines, variables and calls for gdb and perf (Linux x86-64; [more](docs/07-debugging.md#looking-at-a-machine-code-executable)) |
+| `omg --build --debug <in.omg> [<out>]` | The same with lines, variables and calls for gdb and perf (Linux; [more](docs/07-debugging.md#looking-at-a-machine-code-executable)) |
 | `omg --compile <in.omg> <out.omgb>` | Compile to portable `.omgb` bytecode |
 | `omg --build --raw <in.omg> [<out>] [--target c]` | Build a program in [raw mode](docs/12-raw-mode.md), with no runtime in it, for Linux: x86-64, or through C the processor of this computer |
 | `omg --emit-c [--raw] <in> <out.c>` | Emit standalone C source |
