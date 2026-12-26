@@ -22,6 +22,7 @@ once, other programs when they are started the next time.
 | `order.omg` | sorts texts as a dictionary does, and finds them without accents |
 | `keys.omg` | what keys are called: Ctrl+Shift+Left is Strg+Umschalt+Links |
 | `places.omg` | what the places of time zones are called: Europe/Vienna is Wien, Österreich |
+| `errors.omg` | what an error of the system means: "No space left on device" is "the disk is full" |
 | `keyboards.omg` | what keyboards are called: German (Switzerland) is Deutsch (Schweiz) |
 | `collect.omg` | finds the texts in the programs, for those who translate |
 | `make_formats.omg` | makes `data/CODE.txt` and `data/places` from Unicode's CLDR |
@@ -56,6 +57,8 @@ say.sentence(why)                                 # capital in front, full stop 
   a whole sentence is one text with gaps.
 - Texts are looked up when they are shown, not when the program begins: a
   table at the top of a file holds the English ones.
+- An error is shown with `errors.told(e)` or, as a sentence, `errors.sentence(e)`,
+  never with `f"{e}"`: people read what it means, not what the call was named.
 - What programs write into files, what they read, and what goes to a
   terminal stays in English.
 - Do not count on the length of a text. German and Russian need up to half
