@@ -1,0 +1,388 @@
+# tools/os/kernel/counters.omg
+#
+# How often what has happened in the network since the machine started, for netstat -s,
+# nstat, ss -s and whoever wants to know why something does not arrive (raw-mode x86-64).
+# They are read from /proc/net/snmp (IPv4, and TCP for both), snmp6 (IPv6) and netstat
+# (more of both), in the format of Linux 6.8. When something counts there it counts here.
+# Two that need a word:
+#
+#   - a datagram has arrived when a program has read it, not when it is in the queue;
+#   - OutRequests and OutTransmits count a packet before it is cut into pieces.
+#
+# snmp and snmp6 have all of Linux's columns; what cannot happen here stays 0. netstat has
+# about 130 for TCP there, and here only those that are counted.
+#
+# Everything here runs under net_lock, but for the tables. They may be one behind.
+
+alloc counts            := 0
+
+# Of one kind of IP: the columns of "Ip:" behind the first two, and those of "IpExt:".
+alloc IpCount := __layout({
+    in_receives: 8, in_hdr_errors: 8, in_addr_errors: 8, forw_datagrams: 8,
+    in_unknown_protos: 8, in_discards: 8, in_delivers: 8,
+    out_requests: 8, out_discards: 8, out_no_routes: 8,
+    reasm_timeout: 8, reasm_reqds: 8, reasm_oks: 8, reasm_fails: 8,
+    frag_oks: 8, frag_fails: 8, frag_creates: 8, out_transmits: 8,
+    in_no_routes: 8, in_truncated: 8,
+    in_mcast: 8, out_mcast: 8, in_bcast: 8, out_bcast: 8,
+    in_octets: 8, out_octets: 8, in_mcast_octets: 8, out_mcast_octets: 8, in_bcast_octets: 8, out_bcast_octets: 8,
+    in_csum_errors: 8,
+    in_no_ect: 8, in_ect1: 8, in_ect0: 8, in_ce: 8,         # by the two bits in the header
+    reasm_overlaps: 8,
+    in_too_big: 8                                           # only IPv6 has this one
+})
+
+# Of one kind of ICMP. The messages are also counted by their type.
+alloc IcmpCount := __layout({
+    in_msgs: 8, in_errors: 8, in_csum_errors: 8, out_msgs: 8, out_errors: 8, out_limited: 8,
+    in_types: [8, 256], out_types: [8, 256]
+})
+
+# Of UDP over one kind of IP.
+alloc UdpCount := __layout({
+    in_datagrams: 8, no_ports: 8, in_errors: 8, out_datagrams: 8, rcvbuf_errors: 8,
+    sndbuf_errors: 8, in_csum_errors: 8, ignored_multi: 8, mem_errors: 8
+})
+
+# Of TCP over both: "Tcp:" but for the first four, with a gap for CurrEstab, and "TcpExt:".
+alloc TcpCount := __layout({
+    active_opens: 8, passive_opens: 8, attempt_fails: 8, estab_resets: 8,
+    in_segs: 8, out_segs: 8, retrans_segs: 8, in_errs: 8, out_rsts: 8, in_csum_errors: 8,
+
+    cookies_sent: 8, cookies_recv: 8, cookies_failed: 8, embryonic_rsts: 8,
+    time_waits: 8, delayed_acks: 8, delayed_ack_lost: 8,
+    listen_overflows: 8, listen_drops: 8,
+    reno_recovery: 8, sack_recovery: 8, dsack_undo: 8,
+    fast_retrans: 8, slow_start_retrans: 8, timeouts: 8, loss_probes: 8, loss_probe_recovery: 8,
+    dsack_old_sent: 8, dsack_ofo_sent: 8, dsack_recv: 8,
+    abort_on_data: 8, abort_on_close: 8, abort_on_timeout: 8, abort_on_linger: 8,
+    min_ttl_drop: 8, req_full_cookies: 8, ofo_queue: 8, challenge_ack: 8, syn_challenge: 8,
+    syn_retrans: 8, orig_data_sent: 8, win_probe: 8, keep_alive: 8, delivered: 8,
+    end: 8
+})
+
+# Where they lie, one behind the other.
+alloc AT_IP4            := 0
+alloc AT_IP6            := AT_IP4 + __sizeof(IpCount)
+alloc AT_ICMP4          := AT_IP6 + __sizeof(IpCount)
+alloc AT_ICMP6          := AT_ICMP4 + __sizeof(IcmpCount)
+alloc AT_UDP4           := AT_ICMP6 + __sizeof(IcmpCount)
+alloc AT_UDP6           := AT_UDP4 + __sizeof(UdpCount)
+alloc AT_TCP            := AT_UDP6 + __sizeof(UdpCount)
+alloc AT_END            := AT_TCP + __sizeof(TcpCount)
+
+proc counters_init() {
+    counts := kcalloc(AT_END)
+    return counts != 0
+}
+
+proc tally(at) {
+    return __poke64(counts + at, __peek64(counts + at) + 1)
+}
+
+proc tally_by(at, n) {
+    return __poke64(counts + at, __peek64(counts + at) + n)
+}
+
+proc counted(at) {
+    return counts != 0 ? __peek64(counts + at) : 0
+}
+
+# Those of the IP, or the UDP, that an address belongs to.
+proc ip_at(addr) {
+    return addr_is_v4(addr) ? AT_IP4 : AT_IP6
+}
+
+proc udp_at(addr) {
+    return addr_is_v4(addr) ? AT_UDP4 : AT_UDP6
+}
+
+# === What Goes Out ==========================================================
+
+# A packet with `len` bytes behind its header is on its way, or not, as `r` says: what
+# ip_send returns. Returns that.
+proc tally_sent(at, header, len, r) {
+    if r == NET_ENETUNREACH {
+        tally(at + IpCount.out_no_routes)
+        return r
+    }
+    if r == NET_EMSGSIZE {
+        return r
+    }
+    tally(at + IpCount.out_requests)
+    tally(at + IpCount.out_transmits)
+    tally_by(at + IpCount.out_octets, header + len)
+    if r != 1 { tally(at + IpCount.out_discards) }
+    return r
+}
+
+# For a group, or for everybody.
+proc tally_many(at, len) {
+    tally(at)
+    return tally_by(at + IpCount.in_mcast_octets - IpCount.in_mcast, len)
+}
+
+proc tally_icmp_out(at, type) {
+    tally(at + IcmpCount.out_msgs)
+    return tally(at + IcmpCount.out_types + type * 8)
+}
+
+# === What Comes In ==========================================================
+
+# Any packet, before anybody has looked at it. One that was in pieces has been counted.
+proc tally_came(at, len) {
+    if fr_whole != 0 {
+        return 0
+    }
+    tally(at + IpCount.in_receives)
+    return tally_by(at + IpCount.in_octets, len)
+}
+
+# A message of ICMP that cannot be used.
+proc tally_icmp_bad(at) {
+    return tally(at + IcmpCount.in_errors)
+}
+
+# A datagram whose sum is wrong.
+proc tally_udp_sum(at) {
+    tally(at + UdpCount.in_csum_errors)
+    return tally(at + UdpCount.in_errors)
+}
+
+# One for which its socket has no room, or this machine no memory.
+proc tally_udp_lost(at, memory) {
+    tally(at + (memory ? UdpCount.mem_errors : UdpCount.rcvbuf_errors))
+    return tally(at + UdpCount.in_errors)
+}
+
+# === The Tables =============================================================
+
+proc tab_values(t, from, to) {
+    loop from < to {
+        text_next(t, counted(from))
+        from += 8
+    }
+    return 0
+}
+
+# How many connections there are in which both could talk, or this side still can.
+proc tcp_standing() {
+    alloc n := 0
+    if net_ready == 0 {
+        return 0
+    }
+    net_acquire()
+    alloc sk := sk_first()
+    loop sk != 0 {
+        if __peek64(sk + SK_KIND) == SK_TCP {
+            alloc st := tk(sk, TK_STATE)
+            n += st == TS_ESTABLISHED or st == TS_CLOSE_WAIT
+        }
+        sk := sk_after(sk)
+    }
+    net_release()
+    return n
+}
+
+# The types of ICMP that have a column, in Linux's order, each in five bits.
+alloc ICMP_COLUMNS      := 3 | (11 << 5) | (12 << 10) | (4 << 15) | (5 << 20) | (8 << 25) | (0 << 30) | (13 << 35) | (14 << 40) | (17 << 45) | (18 << 50)
+
+proc tab_icmp_types(t, from) {
+    alloc i := 0
+    loop i < 11 {
+        text_next(t, counted(from + (__lsr(ICMP_COLUMNS, i * 5) & 31) * 8))
+        i += 1
+    }
+    return 0
+}
+
+# "IcmpMsg:": every type that has been there.
+proc tab_icmp_every(t) {
+    alloc values := 0
+    loop values < 2 {
+        alloc some := 0
+        alloc i := 0
+        loop i < 512 {
+            alloc n := counted(AT_ICMP4 + IcmpCount.in_types + i * 8)
+            if n != 0 {
+                if some == 0 { text_say(t, "IcmpMsg:") }
+                some := 1
+                if values {
+                    text_next(t, n)
+                } else {
+                    text_say(t, i < 256 ? " InType" : " OutType")
+                    text_dec(t, i & 255)
+                }
+            }
+            i += 1
+        }
+        if some { text_char(t, 10) }
+        values += 1
+    }
+    return 0
+}
+
+proc tab_snmp(t) {
+    text_say(t, "Ip: Forwarding DefaultTTL InReceives InHdrErrors InAddrErrors ForwDatagrams InUnknownProtos InDiscards InDelivers OutRequests OutDiscards OutNoRoutes ReasmTimeout ReasmReqds ReasmOKs ReasmFails FragOKs FragFails FragCreates OutTransmits\nIp: 2")
+    text_next(t, IP_HOPS)
+    tab_values(t, AT_IP4 + IpCount.in_receives, AT_IP4 + IpCount.in_no_routes)
+    text_say(t, "\nIcmp: InMsgs InErrors InCsumErrors InDestUnreachs InTimeExcds InParmProbs InSrcQuenchs InRedirects InEchos InEchoReps InTimestamps InTimestampReps InAddrMasks InAddrMaskReps OutMsgs OutErrors OutRateLimitGlobal OutRateLimitHost OutDestUnreachs OutTimeExcds OutParmProbs OutSrcQuenchs OutRedirects OutEchos OutEchoReps OutTimestamps OutTimestampReps OutAddrMasks OutAddrMaskReps\nIcmp:")
+    tab_values(t, AT_ICMP4 + IcmpCount.in_msgs, AT_ICMP4 + IcmpCount.out_msgs)
+    tab_icmp_types(t, AT_ICMP4 + IcmpCount.in_types)
+    tab_values(t, AT_ICMP4 + IcmpCount.out_msgs, AT_ICMP4 + IcmpCount.in_types)
+    text_next(t, 0)
+    tab_icmp_types(t, AT_ICMP4 + IcmpCount.out_types)
+    text_char(t, 10)
+    tab_icmp_every(t)
+    text_say(t, "Tcp: RtoAlgorithm RtoMin RtoMax MaxConn ActiveOpens PassiveOpens AttemptFails EstabResets CurrEstab InSegs OutSegs RetransSegs InErrs OutRsts InCsumErrors\nTcp: 1")
+    text_next(t, __udiv(TCP_RTO_MIN * 1000, pit_hz))
+    text_next(t, __udiv(TCP_RTO_MAX * 1000, pit_hz))
+    text_say(t, " -1")
+    tab_values(t, AT_TCP + TcpCount.active_opens, AT_TCP + TcpCount.in_segs)
+    text_next(t, tcp_standing())
+    tab_values(t, AT_TCP + TcpCount.in_segs, AT_TCP + TcpCount.cookies_sent)
+    text_say(t, "\nUdp: InDatagrams NoPorts InErrors OutDatagrams RcvbufErrors SndbufErrors InCsumErrors IgnoredMulti MemErrors\nUdp:")
+    tab_values(t, AT_UDP4, AT_UDP4 + __sizeof(UdpCount))
+    return text_say(t, "\nUdpLite: InDatagrams NoPorts InErrors OutDatagrams RcvbufErrors SndbufErrors InCsumErrors IgnoredMulti MemErrors\nUdpLite: 0 0 0 0 0 0 0 0 0\n")
+}
+
+proc tab_netstat(t) {
+    text_say(t, "TcpExt: SyncookiesSent SyncookiesRecv SyncookiesFailed EmbryonicRsts TW DelayedACKs DelayedACKLost ListenOverflows ListenDrops TCPRenoRecovery TCPSackRecovery TCPDSACKUndo TCPFastRetrans TCPSlowStartRetrans TCPTimeouts TCPLossProbes TCPLossProbeRecovery TCPDSACKOldSent TCPDSACKOfoSent TCPDSACKRecv TCPAbortOnData TCPAbortOnClose TCPAbortOnTimeout TCPAbortOnLinger TCPMinTTLDrop TCPReqQFullDoCookies TCPOFOQueue TCPChallengeACK TCPSYNChallenge TCPSynRetrans TCPOrigDataSent TCPWinProbe TCPKeepAlive TCPDelivered\nTcpExt:")
+    tab_values(t, AT_TCP + TcpCount.cookies_sent, AT_TCP + TcpCount.end)
+    text_say(t, "\nIpExt: InNoRoutes InTruncatedPkts InMcastPkts OutMcastPkts InBcastPkts OutBcastPkts InOctets OutOctets InMcastOctets OutMcastOctets InBcastOctets OutBcastOctets InCsumErrors InNoECTPkts InECT1Pkts InECT0Pkts InCEPkts ReasmOverlaps\nIpExt:")
+    tab_values(t, AT_IP4 + IpCount.in_no_routes, AT_IP4 + IpCount.in_too_big)
+    return text_char(t, 10)
+}
+
+# === IPv6: A Name and a Number in Each Line =================================
+
+proc tab_line6(t, name, n) {
+    alloc from := __peek64(t + T_LEN)
+    text_say(t, name)
+    loop __peek64(t + T_LEN) - from < 32 and __peek64(t + T_FAILED) == 0 { text_char(t, 32) }
+    text_char(t, 9)
+    text_dec(t, n)
+    return text_char(t, 10)
+}
+
+proc tab_ip6(t, name, field) {
+    return tab_line6(t, name, counted(AT_IP6 + field))
+}
+
+proc tab_icmp6(t, name, field) {
+    return tab_line6(t, name, counted(AT_ICMP6 + field))
+}
+
+# The types that have a name, in one direction.
+proc tab_icmp6_in(t, name, type) {
+    return tab_icmp6(t, name, IcmpCount.in_types + type * 8)
+}
+
+proc tab_icmp6_out(t, name, type) {
+    return tab_icmp6(t, name, IcmpCount.out_types + type * 8)
+}
+
+proc tab_icmp6_types(t) {
+    tab_icmp6_in(t, "Icmp6InDestUnreachs", 1)
+    tab_icmp6_in(t, "Icmp6InPktTooBigs", 2)
+    tab_icmp6_in(t, "Icmp6InTimeExcds", 3)
+    tab_icmp6_in(t, "Icmp6InParmProblems", 4)
+    tab_icmp6_in(t, "Icmp6InEchos", 128)
+    tab_icmp6_in(t, "Icmp6InEchoReplies", 129)
+    tab_icmp6_in(t, "Icmp6InGroupMembQueries", 130)
+    tab_icmp6_in(t, "Icmp6InGroupMembResponses", 131)
+    tab_icmp6_in(t, "Icmp6InGroupMembReductions", 132)
+    tab_icmp6_in(t, "Icmp6InRouterSolicits", 133)
+    tab_icmp6_in(t, "Icmp6InRouterAdvertisements", 134)
+    tab_icmp6_in(t, "Icmp6InNeighborSolicits", 135)
+    tab_icmp6_in(t, "Icmp6InNeighborAdvertisements", 136)
+    tab_icmp6_in(t, "Icmp6InRedirects", 137)
+    tab_icmp6_in(t, "Icmp6InMLDv2Reports", 143)
+    tab_icmp6_out(t, "Icmp6OutDestUnreachs", 1)
+    tab_icmp6_out(t, "Icmp6OutPktTooBigs", 2)
+    tab_icmp6_out(t, "Icmp6OutTimeExcds", 3)
+    tab_icmp6_out(t, "Icmp6OutParmProblems", 4)
+    tab_icmp6_out(t, "Icmp6OutEchos", 128)
+    tab_icmp6_out(t, "Icmp6OutEchoReplies", 129)
+    tab_icmp6_out(t, "Icmp6OutGroupMembQueries", 130)
+    tab_icmp6_out(t, "Icmp6OutGroupMembResponses", 131)
+    tab_icmp6_out(t, "Icmp6OutGroupMembReductions", 132)
+    tab_icmp6_out(t, "Icmp6OutRouterSolicits", 133)
+    tab_icmp6_out(t, "Icmp6OutRouterAdvertisements", 134)
+    tab_icmp6_out(t, "Icmp6OutNeighborSolicits", 135)
+    tab_icmp6_out(t, "Icmp6OutNeighborAdvertisements", 136)
+    tab_icmp6_out(t, "Icmp6OutRedirects", 137)
+    return tab_icmp6_out(t, "Icmp6OutMLDv2Reports", 143)
+}
+
+# And every one that has been there, by its number.
+proc tab_icmp6_every(t) {
+    alloc i := 0
+    loop i < 512 {
+        alloc n := counted(AT_ICMP6 + IcmpCount.in_types + i * 8)
+        if n != 0 {
+            alloc from := __peek64(t + T_LEN)
+            text_say(t, i < 256 ? "Icmp6InType" : "Icmp6OutType")
+            text_dec(t, i & 255)
+            loop __peek64(t + T_LEN) - from < 32 and __peek64(t + T_FAILED) == 0 { text_char(t, 32) }
+            text_char(t, 9)
+            text_dec(t, n)
+            text_char(t, 10)
+        }
+        i += 1
+    }
+    return 0
+}
+
+proc tab_snmp6(t) {
+    tab_ip6(t, "Ip6InReceives", IpCount.in_receives)
+    tab_ip6(t, "Ip6InHdrErrors", IpCount.in_hdr_errors)
+    tab_ip6(t, "Ip6InTooBigErrors", IpCount.in_too_big)
+    tab_ip6(t, "Ip6InNoRoutes", IpCount.in_no_routes)
+    tab_ip6(t, "Ip6InAddrErrors", IpCount.in_addr_errors)
+    tab_ip6(t, "Ip6InUnknownProtos", IpCount.in_unknown_protos)
+    tab_ip6(t, "Ip6InTruncatedPkts", IpCount.in_truncated)
+    tab_ip6(t, "Ip6InDiscards", IpCount.in_discards)
+    tab_ip6(t, "Ip6InDelivers", IpCount.in_delivers)
+    tab_ip6(t, "Ip6OutForwDatagrams", IpCount.forw_datagrams)
+    tab_ip6(t, "Ip6OutRequests", IpCount.out_requests)
+    tab_ip6(t, "Ip6OutDiscards", IpCount.out_discards)
+    tab_ip6(t, "Ip6OutNoRoutes", IpCount.out_no_routes)
+    tab_ip6(t, "Ip6ReasmTimeout", IpCount.reasm_timeout)
+    tab_ip6(t, "Ip6ReasmReqds", IpCount.reasm_reqds)
+    tab_ip6(t, "Ip6ReasmOKs", IpCount.reasm_oks)
+    tab_ip6(t, "Ip6ReasmFails", IpCount.reasm_fails)
+    tab_ip6(t, "Ip6FragOKs", IpCount.frag_oks)
+    tab_ip6(t, "Ip6FragFails", IpCount.frag_fails)
+    tab_ip6(t, "Ip6FragCreates", IpCount.frag_creates)
+    tab_ip6(t, "Ip6InMcastPkts", IpCount.in_mcast)
+    tab_ip6(t, "Ip6OutMcastPkts", IpCount.out_mcast)
+    tab_ip6(t, "Ip6InOctets", IpCount.in_octets)
+    tab_ip6(t, "Ip6OutOctets", IpCount.out_octets)
+    tab_ip6(t, "Ip6InMcastOctets", IpCount.in_mcast_octets)
+    tab_ip6(t, "Ip6OutMcastOctets", IpCount.out_mcast_octets)
+    tab_ip6(t, "Ip6InBcastOctets", IpCount.in_bcast_octets)
+    tab_ip6(t, "Ip6OutBcastOctets", IpCount.out_bcast_octets)
+    tab_ip6(t, "Ip6InNoECTPkts", IpCount.in_no_ect)
+    tab_ip6(t, "Ip6InECT1Pkts", IpCount.in_ect1)
+    tab_ip6(t, "Ip6InECT0Pkts", IpCount.in_ect0)
+    tab_ip6(t, "Ip6InCEPkts", IpCount.in_ce)
+    tab_ip6(t, "Ip6OutTransmits", IpCount.out_transmits)
+    tab_icmp6(t, "Icmp6InMsgs", IcmpCount.in_msgs)
+    tab_icmp6(t, "Icmp6InErrors", IcmpCount.in_errors)
+    tab_icmp6(t, "Icmp6OutMsgs", IcmpCount.out_msgs)
+    tab_icmp6(t, "Icmp6OutErrors", IcmpCount.out_errors)
+    tab_icmp6(t, "Icmp6InCsumErrors", IcmpCount.in_csum_errors)
+    tab_icmp6(t, "Icmp6OutRateLimitHost", IcmpCount.out_limited)
+    tab_icmp6_types(t)
+    tab_icmp6_every(t)
+    tab_line6(t, "Udp6InDatagrams", counted(AT_UDP6 + UdpCount.in_datagrams))
+    tab_line6(t, "Udp6NoPorts", counted(AT_UDP6 + UdpCount.no_ports))
+    tab_line6(t, "Udp6InErrors", counted(AT_UDP6 + UdpCount.in_errors))
+    tab_line6(t, "Udp6OutDatagrams", counted(AT_UDP6 + UdpCount.out_datagrams))
+    tab_line6(t, "Udp6RcvbufErrors", counted(AT_UDP6 + UdpCount.rcvbuf_errors))
+    tab_line6(t, "Udp6SndbufErrors", counted(AT_UDP6 + UdpCount.sndbuf_errors))
+    tab_line6(t, "Udp6InCsumErrors", counted(AT_UDP6 + UdpCount.in_csum_errors))
+    tab_line6(t, "Udp6IgnoredMulti", counted(AT_UDP6 + UdpCount.ignored_multi))
+    return tab_line6(t, "Udp6MemErrors", counted(AT_UDP6 + UdpCount.mem_errors))
+}
