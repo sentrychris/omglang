@@ -6,7 +6,8 @@
 #    IRQ priority, Timer, MBC0/1/2/3+RTC/5, saved clocks and rarer
 #    cartridges, DMG PPU, GBC PPU + double speed + GDMA/HDMA, 4-channel APU,
 #    Joypad / Serial / Save States, Super Game Boy, STAR BOY + PNG), plus VM
-#    vs AOT parity on cpu_alu.
+#    vs AOT parity on cpu_alu. tests/gb/verify_cheats.omg: codes of GameShark,
+#    Game Genie, Action Replay and CodeBreaker, for both emulators.
 # 2. Builds tools/gb/omggb.omg and tests CLI modes (--info, --demo, --dump-demo,
 #    --dmg, --crc, --screenshot) and live two-process TCP Game Link Cable exchange.
 # 3. Builds tests/gb/verify_ui.omg and verifies OMG Boy's headless Desktop GUI
@@ -63,6 +64,14 @@ run_gb_subsystem demo_game           "STAR BOY demo ROM (GBC + DMG), controls, p
 aot_alu=$(gb_verify cpu_alu)
 vm_alu=$("$OMG_NATIVE" --vm tests/gb/verify.omg cpu_alu 2>&1 | tr -d '\r')
 assert_eq "SM83 CPU ALU + 4096-case DAA: VM == AOT parity" "$aot_alu" "$vm_alu"
+
+gb_cheats=$("$OMG_NATIVE" tests/gb/verify_cheats.omg 2>&1 | tr -d '\r')
+gb_summary=$(printf '%s\n' "$gb_cheats" | sed -n 's/^PASS \[cheats\]: \([0-9]*\/[0-9]*\) checks passed$/\1/p')
+if [ -n "$gb_summary" ]; then
+    pass "Cheats: files, encrypted codes, questions, changes of the ROM ($gb_summary checks)"
+else
+    fail "Cheats: files, encrypted codes, questions, changes of the ROM" "$(printf '%s\n' "$gb_cheats" | tail -n 25)"
+fi
 
 # === omggb CLI & Two-Process TCP Game Link Cable =============================
 section "Game Boy: omggb CLI, headless rendering & TCP Game Link Cable"
