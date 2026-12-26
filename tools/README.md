@@ -21,12 +21,13 @@ tools/
 ├── video/       an MP4 reader, an H.264 decoder and a video player
 ├── desktop/     the OMG desktop: its window server, the shell with bar, launcher and messages, a screen reader
 ├── speech/      a voice that reads aloud in eighteen languages, and `omg-say`
+├── braille/     texts in Braille in 19 languages and back, and Braille displays
 ├── typing/      input methods: Chinese, Japanese, Korean, Vietnamese, Amharic; emoji by their names
 ├── lang/        the desktop in 19 languages: texts, dates, numbers, and how to add one
 ├── browser/     a web browser: HTTP, TLS, HTML, CSS, layout, fonts, pictures
 ├── draw/        the drawing library: fonts, shapes, pictures, and the fonts that come with OMG
 ├── ui/          the toolkit: buttons, text fields, lists, menus, dialogs, and a gallery of them
-├── apps/        desktop applications: a text editor, a terminal, a system monitor, a log viewer, what takes room on a disk, a picture viewer, a calculator
+├── apps/        desktop applications: a text editor, a terminal, a system monitor, a log viewer, what takes room on a disk, a picture viewer, a calculator, installing programs
 ├── backup/      omg-backup: older versions of files on a USB stick
 ├── shell/       a command shell: pipes, jobs, history, completion
 ├── gb/          OMG Boy: Game Boy (DMG), Game Boy Color (GBC), and Game Boy Advance (GBA) emulator
@@ -36,7 +37,7 @@ tools/
 ├── pulse/       Pulse: full-stack web framework (router, Jinja SSR templates, ORM, JWT auth, OpenAPI /docs, TestClient)
 ├── init/        the first program of OMG OS, which starts the others, and the `service` command
 ├── power/       omg-power: battery, cable, lid, power button and sleep on OMG OS
-├── lib/         modules the tools import: lib.omg (helpers), http.omg (the HTTP server library), inflate.omg and deflate.omg (gzip and zlib), big.omg (whole numbers of any size), utf8.omg
+├── lib/         modules the tools import: lib.omg (helpers), http.omg (the HTTP server library), inflate.omg and deflate.omg (gzip and zlib), keep.omg (names and values on disk that several running programs share), big.omg (whole numbers of any size), ed25519.omg (signatures), utf8.omg
 └── test-all.omg runs every tool once and reports pass or fail
 ```
 
