@@ -127,7 +127,7 @@ oss_keys() {
     local key
     for key in "$@"; do
         echo "sendkey $key 20" 2> /dev/null >&9
-        sleep 0.05
+        sleep 0.2
     done
 }
 

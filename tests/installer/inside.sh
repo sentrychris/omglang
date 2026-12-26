@@ -6,6 +6,21 @@
 say() { echo "test: $*" > /dev/kmsg; }
 until_said() { until grep -q -e "$1" /tmp/said-installer 2> /dev/null; do sleep 0.2; done; }
 
+# progress <who>: until it is installed. How long that takes is up to the disk, so it is
+# told how far it is.
+progress() {
+    far=; same=0
+    until grep -q '"OMG OS is installed"' /tmp/said-installer; do
+        now=$(sed -n 's/.*progressbar "Installing" = //p' /tmp/said-installer)
+        same=$((same + 1))
+        [ "$now" = "$far" ] || { say "$1: $now"; same=0; }
+        far=$now
+        # A minute without a step: what does the window show?
+        [ $same != 120 ] || while IFS= read -r line; do echo "look: $line" > /dev/kmsg; done < /tmp/said-installer
+        sleep 0.5
+    done
+}
+
 until_said 'textbox "Your password" \[focused\]'
 say "installer: the password"
 until_said 'sdb, 1[.]0 GB'
@@ -16,17 +31,7 @@ until_said 'checkbox "Encrypt the files".*\[focused\]'
 say "installer: encryption"
 until_said 'type: erase sdb'
 say "installer: the last question"
-# How long this takes is up to the disk, so it is told how far it is.
-far=; same=0
-until grep -q '"OMG OS is installed"' /tmp/said-installer; do
-    now=$(sed -n 's/.*progressbar "Installing" = //p' /tmp/said-installer)
-    same=$((same + 1))
-    [ "$now" = "$far" ] || { say "installer: $now"; same=0; }
-    far=$now
-    # A minute without a step: what does the window show?
-    [ $same != 120 ] || while IFS= read -r line; do echo "look: $line" > /dev/kmsg; done < /tmp/said-installer
-    sleep 0.5
-done
+progress installer
 say "installer: installed"
 
 # Then the same for the free space of the third disk, if there is one.
@@ -47,5 +52,5 @@ until_said 'checkbox "Encrypt the files".*\[focused\]'
 say "installer again: encryption"
 until_said 'type: add to sdc'
 say "installer again: the last question"
-until_said '"OMG OS is installed"'
+progress "installer again"
 say "installer again: installed"
