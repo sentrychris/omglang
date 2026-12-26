@@ -622,7 +622,7 @@ package in such a folder itself, among its neighbours. `"packages/shapes"`
 is `packages/shapes/shapes.omg`, and `"packages/shapes/round"` is
 `packages/shapes/round.omg`. Nothing outside the project is searched.
 
-OMG ships 19 zero-dependency pure-OMG standard library modules:
+OMG ships 21 zero-dependency pure-OMG standard library modules:
 
 | Module | What it provides |
 | ------ | ---------------- |
@@ -642,6 +642,7 @@ OMG ships 19 zero-dependency pure-OMG standard library modules:
 | `std/heap` | Binary heap & priority queue `make_heap(cmp_fn)`, `make_min_heap()`, `make_max_heap()`, O(N log N) `heap_sort(xs)`, O(N log k) `nlargest(xs, k)` / `nsmallest(xs, k)` |
 | `std/set` | Insertion-ordered, cross-type-safe hash set `make()`, `from_list(xs)` with `add`, `remove`, `has`, `size`, `is_empty`, `clear`, `to_list`, `union`, `intersect`, `diff`, `sym_diff`, `is_subset`, `is_superset`, `is_disjoint` |
 | `std/url` | RFC 3986 URL & query codec: `encode_component`, `decode_component`, `parse_query`, `parse_query_pairs`, `build_query`, `parse`, `format` (IPv6 literals, userinfo, ports, relative URLs) |
+| `std/time` | Dates and time zones. A moment is an Int, the ms of `time_ms()`; the last argument of nearly all is a zone: `""` (default) is where the computer is, `"UTC"`, `"Europe/Berlin"`, `"+05:30"`, a POSIX rule. `fields(ms, zone)` gives `{year, month, day, hour, minute, second, ms, weekday (0 is Sunday), yearday, offset, zone}`, `moment(fields, zone)` the way back, `date(y, m, d, zone)`; `format(ms, "%Y-%m-%d %H:%M", zone)`, `iso(ms, zone := "UTC")`, `parse(text, zone)` for ISO 8601, `parse_as(text, pattern, zone)`; `add(ms, {months: 1, days: -1}, zone)`, `days_between(from, to, zone)`, `start_of(ms, "week", zone)`, `week_of(ms, zone)`; `is_zone(name)`, `zone_names()`; `days_of(y, m, d)`, `date_of(days)`, `days_in(y, m)`, `is_leap(y)`; `SECOND` to `WEEK`, `MONTHS`, `DAYS`. A wrong date, text or zone raises a RuntimeError |
 | `std/toml` | Pure-OMG TOML 1.0 `parse` and lossless `stringify` (tables, arrays of tables `[[...]]`, dotted keys, inline tables, multiline & literal strings, Unicode escapes, radix integers) |
 | `std/process` | `run(argv, options)` and `pipeline(commands, options)`: run programs, feed them `input`, and get `{code, codes, stdout, stderr, timed_out}`; options also `stdin`, `stdout`, `stderr`, `dir`, `env`, `user`, `timeout_ms`, `bytes`. Not in JavaScript |
 | `std/workers` | `map(work, items)` and `map_with(work, items, {workers, classes})`: what `[work(x) for x in items]` gives, made by copies of the program on all processors (one after the other on Windows and in JavaScript). What `work` changes stays in its copy; results are what `value_to_bytes` takes. An error is a RuntimeError `item N: ...`, for the first item that has one. `count()`: how many processors |
@@ -820,6 +821,7 @@ file_close(home)
 | `stdin_readline()` | a line without its newline, or `false` at end of input |
 | `stdin_read()`, `stdin_read_bytes()` | all of stdin as a string or a byte list |
 | `stdin_set_raw(on)`, `stdin_read_key()` | terminal raw mode; a key as a string or `false` (does not wait) |
+| `time_zone()` | where the computer is, as the variable TZ would say it: `":/etc/localtime"` on Unix, a rule on Windows, a name in JavaScript. `std/time` uses it |
 | `time_ms()`, `sleep_ms(n)` | the time of day in ms since 1970, which jumps when somebody sets the clock |
 | `time_set(ms)` | sets the machine's clock, in ms from 1970 to the end of 9999; who may not gets a ValueError |
 | `clock_ms()` | ms on a clock that nobody sets and that never goes back, from a moment that means nothing: for how long something takes, and until when to wait |

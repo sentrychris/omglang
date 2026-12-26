@@ -187,6 +187,7 @@ and `rebuild` replaces `bin/omg`. Put a new suite in one of the two lists in `te
 | `edit` | the text editor: files, colours, finding, drafts, running programs, a random user, its window |
 | `term` | the terminal: compared with tmux, keys, pictures, `nano.omg` in it, a random program and user, its window |
 | `settings` | the settings window: every page, the files it writes, the table of time zones |
+| `zones` | `std/time` where a computer's time zone comes from: `TZ`, damaged and made-up zone files, a computer with none; the names in the table against the system's |
 | `desktop` | the window server, driven by a script, with no screen; what it answers to a program that speaks the protocol itself; random requests; a made-up screen, mouse and keyboard (Linux only) |
 | `init` | the first program of OMG OS (`tools/init`) with a directory of its own: order, crashes, the `service` command, logs, nonsense requests (Linux only) |
 | `power` | batteries, mains, lids, buttons and sleep (`tools/power`): the machine language in a computer's tables, a made-up notebook, damaged tables |

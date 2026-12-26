@@ -654,6 +654,7 @@ pure OMG under [`std/`](../std/). Import any module with
 | `std/heap` | Binary heap & priority queue `make_heap`, `make_min_heap`, `make_max_heap`, `heap_sort`, `nlargest`, `nsmallest` |
 | `std/set` | Insertion-ordered, cross-type-safe hash set `make`, `from_list`, `union`, `intersect`, `diff`, `sym_diff`, subset/superset/disjoint |
 | `std/url` | RFC 3986 `parse`, `format`, `encode_component`, `decode_component`, `parse_query`, `parse_query_pairs`, `build_query` |
+| `std/time` | Dates and time zones: `fields`, `moment`, `date`, `format`, `iso`, `parse`, `parse_as`, `add`, `days_between`, `start_of`, `week_of`, `is_zone`, `zone_names` ([below](#dates-and-time-zones)) |
 | `std/toml` | Pure-OMG TOML 1.0 `parse` and lossless `stringify` (tables, `[[arrays]]`, dotted keys, multiline strings, radix ints) |
 | `std/process` | `run(argv, options)` and `pipeline(commands, options)`: run other programs, feed them, and keep what they print ([Starting programs](#starting-programs)) |
 | `std/workers` | `map(work, items)`: the same work for many items, on all processors ([below](#work-on-several-processors)) |
@@ -1120,6 +1121,39 @@ The copies send their results with `value_to_bytes(v)`, which makes a
 byte list of any value, and `bytes_to_value(b)`, which gives the value
 again. Both are there for programs too: to keep a value in a file, or to
 send it to another program.
+
+## Dates and time zones
+
+`time_ms()` gives a moment as a number, the milliseconds since 1970. It is
+the same number everywhere on earth. `std/time` says what a clock on the
+wall shows then, which depends on where the wall is:
+
+```omg
+import "std/time" as time
+
+alloc now := time_ms()
+emit time.format(now, "%A, %-d %B %Y, %H:%M")     # Saturday, 26 December 2026, 11:30
+emit time.format(now, "%H:%M %Z", "Asia/Tokyo")   # 19:30 JST
+emit time.iso(now)                                # 2026-12-26T10:30:00.123Z
+emit time.fields(now).yearday                     # 360
+
+alloc party := time.moment({year: 2027, month: 1, day: 1, hour: 20})
+emit time.days_between(now, party)                # 6
+emit time.iso(time.add(party, {months: 1, days: -1}))
+emit time.parse("2026-12-26T09:30:00+01:00")      # 1798273800000
+emit time.parse_as("26.12.2026 9:30", "%d.%m.%Y %H:%M")
+```
+
+The last argument of all of them is a zone: a name such as
+`"Europe/Berlin"`, `"UTC"`, an offset such as `"+05:30"`, or a rule as
+POSIX has them for the variable `TZ`. Without one it is the zone of the
+computer. `time.add` knows calendars: a month after the 31st of January is
+the last day of February, and a day later it is the same time of day, also
+when the clocks were changed in the night. An hour is always an hour.
+
+The past of a zone is in the files of the system (`/usr/share/zoneinfo`).
+Windows and browsers have none, and there a zone has the rule of today for
+all years. The names of months and days are English.
 
 ## CLI args
 
