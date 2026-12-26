@@ -1,0 +1,436 @@
+# tools/os/kernel/uhci.omg
+#
+# USB through UHCI controllers (Universal Host Controller Interface 1.1), for devices of up to
+# 12 Mbit/s: keyboards and mice, mostly. PCs with a chipset by Intel up to 2009, or by VIA,
+# have them beside an EHCI controller, which leaves its slow devices to them. usb_old.omg has
+# the rest of the driver.
+#
+# This is the simplest kind. For each millisecond it has a list of queues to work through,
+# and a queue has a descriptor for each packet. It goes down a queue for as long as packets
+# are answered, and stops for good at one that brings less than was asked for: then the
+# driver has to say where to go on, and put the toggles of all later packets right. The
+# descriptors of an endpoint are a ring here, and one that is not active is the end.
+#
+# Not here: sound (isochronous transfers).
+
+# === Registers (I/O, BAR 4) =================================================
+
+alloc UH_CMD           := 0x00            # 16 bits, as all but the address
+alloc UH_STS           := 0x02
+alloc UH_INTR          := 0x04
+alloc UH_FRAME         := 0x06
+alloc UH_TIMES         := 0x08
+alloc UH_PORTS         := 0x10
+
+alloc UH_CMD_RUN       := 0x01
+alloc UH_CMD_RESET     := 0x02
+alloc UH_CMD_OURS      := 0x40            # says to nobody but us that it is in use
+alloc UH_CMD_LONG      := 0x80            # packets of 64 bytes near the end of a millisecond
+
+alloc UH_STS_BAD       := 0x18
+alloc UH_STS_HALTED    := 0x20
+
+alloc UP_CONNECTED     := 0x0001
+alloc UP_CONN_CHANGE   := 0x0002          # writing a one clears these two
+alloc UP_ENABLED       := 0x0004
+alloc UP_ENABLE_CHANGE := 0x0008
+alloc UP_ALWAYS        := 0x0080          # that is how a port is told from nothing
+alloc UP_LOW           := 0x0100
+alloc UP_RESET         := 0x0200
+
+alloc UH_REG_LEGACY    := 0xC0            # in the configuration space
+
+# === Queues and Descriptors =================================================
+
+alloc UQ_LINK          := 0               # a queue, 16 bytes
+alloc UQ_WORK          := 4               # its first descriptor that is not done
+
+alloc UH_NOTHING       := 1               # in a link
+alloc UH_IS_QUEUE      := 2
+alloc UH_GO_ON         := 4               # with this queue, not with the next one
+
+alloc TD_NEXT          := 0               # a descriptor, 16 bytes
+alloc TD_STATE         := 4
+alloc TD_PACKET        := 8
+alloc TD_AT            := 12
+
+alloc TD_TIMED_OUT     := 0x00060000      # or garbled
+alloc TD_BABBLE        := 0x00100000
+alloc TD_TOO_SLOW      := 0x00200000
+alloc TD_STALLED       := 0x00400000
+alloc TD_ACTIVE        := 0x00800000
+alloc TD_LOW           := 0x04000000
+alloc TD_TRIES         := 0x18000000
+alloc TD_STOP_SHORT    := 0x20000000
+
+alloc TD_TOGGLE        := 0x00080000      # in TD_PACKET
+alloc TD_PID_IN        := 0x69
+alloc TD_PID_OUT       := 0xE1
+alloc TD_PID_SETUP     := 0x2D
+
+# In the page of an endpoint.
+alloc UH_SETUPS        := 128
+alloc UH_ROWS          := 1024
+alloc UH_PLACES        := 64
+
+alloc UH_TRIES_MOST    := 32              # each of them is three
+alloc UH_WAIT_FRAMES   := 2
+
+proc uh_get(hc, reg) {
+    return __inw(OldHost(__peek64(hc + HC_OWN)).port + reg)
+}
+
+proc uh_set(hc, reg, v) {
+    return __outw(OldHost(__peek64(hc + HC_OWN)).port + reg, v)
+}
+
+# Wait until some bits of a register are as wanted.
+proc uh_poll(hc, reg, mask, want, us) {
+    alloc since := __rdtsc()
+    alloc deadline := deadline_us(us)
+    loop 1 {
+        alloc late := deadline_passed(deadline)
+        if (uh_get(hc, reg) & mask) == want { return 1 }
+        if late != 0 { return 0 }
+        poll_relax(since)
+    }
+    return 0
+}
+
+proc uh_row(e, place) {
+    return OldEnd(e).rows + place * 16
+}
+
+# === An Endpoint ============================================================
+
+proc uh_open(e) {
+    e := OldEnd(e)
+    if e.kind == 1 or e.packet > 64 { return 0 }
+    e.spare := dma_alloc(2 * PAGE_SIZE)
+    if e.spare == 0 { return 0 }
+    e.hard := e.page
+    e.setups := e.page + UH_SETUPS
+    e.rows := e.page + UH_ROWS
+    e.places := UH_PLACES
+    alloc i := 0
+    loop i < UH_PLACES {
+        __poke32(uh_row(e, i) + TD_NEXT, virt_to_phys(uh_row(e, i + 1 == UH_PLACES ? 0 : i + 1)) | UH_GO_ON)
+        i += 1
+    }
+    return e.kind != 3 or uo_take_time(e, uo_slow_load(e)) != 0
+}
+
+proc uh_aim(e, anew) {
+    e := OldEnd(e)
+    if anew != 0 { e.toggle := 0 }
+    return __poke32(e.hard + UQ_WORK, virt_to_phys(uh_row(e, e.first)))
+}
+
+proc uh_put(e, place, what, inward, toggle, len, quiet) {
+    e := OldEnd(e)
+    alloc row := uh_row(e, place)
+    alloc from := __peek64(uo_at)
+    alloc pid := inward != 0 ? TD_PID_IN : TD_PID_OUT
+    if what == UO_SETUP { pid := TD_PID_SETUP }
+    alloc state := TD_TRIES
+    if e.speed == USB_LOW { state := state | TD_LOW }
+    if inward != 0 and what == UO_DATA { state := state | TD_STOP_SHORT }
+    if quiet == 0 { state := state | TD_ACTIVE }
+    alloc part := PAGE_SIZE - (from & (PAGE_SIZE - 1))
+    if len > part and __peek64(uo_at + 8) != from + part { from := uh_lend(e, place, inward, len) }
+    __poke32(row + TD_AT, len > 0 ? from : 0)
+    __poke32(row + TD_PACKET, pid | (e.address << 8) | (__lsr(e.number, 1) << 15) | (toggle * TD_TOGGLE) | (((len - 1) & 0x7FF) << 21))
+    __mfence()
+    return __poke32(row + TD_STATE, state)
+}
+
+# A packet that begins on one page and ends on another one, elsewhere: it goes through memory
+# of our own. Behind that is written where it belongs.
+proc uh_lend(e, place, inward, len) {
+    e := OldEnd(e)
+    alloc whose := e.spare + PAGE_SIZE + place * 16
+    __poke64(whose, __peek64(uo_at))
+    __poke64(whose + 8, __peek64(uo_at + 8))
+    if inward == 0 { uh_lent(e, place, len, 0) }
+    return virt_to_phys(e.spare + place * 64)
+}
+
+proc uh_lent(e, place, len, back) {
+    alloc lent := OldEnd(e).spare + place * 64
+    alloc whose := OldEnd(e).spare + PAGE_SIZE + place * 16
+    alloc one := phys_to_virt(__peek64(whose))
+    alloc two := phys_to_virt(__peek64(whose + 8))
+    alloc part := min2(PAGE_SIZE - (one & (PAGE_SIZE - 1)), len)
+    if back != 0 {
+        __memcpy(one, lent, part)
+        return __memcpy(two, lent + part, len - part)
+    }
+    __memcpy(lent, one, part)
+    return __memcpy(lent + part, two, len - part)
+}
+
+proc uh_go(e, place) {
+    alloc state := uh_row(e, place) + TD_STATE
+    __mfence()
+    return __poke32(state, __peek32(state) | TD_ACTIVE)
+}
+
+proc uh_seen(e, place) {
+    e := OldEnd(e)
+    alloc row := uh_row(e, place)
+    alloc state := __peek32(row + TD_STATE)
+    if (state & TD_ACTIVE) != 0 { return -1 }
+    alloc got := (state + 1) & 0x7FF
+    uo_left := max2(OldPiece(uo_piece(e, place)).len - got, 0)
+    if (state & TD_STALLED) == 0 {
+        alloc at := phys_to_virt(__peek32(row + TD_AT))
+        if at >= e.spare and at < e.spare + PAGE_SIZE and (__peek32(row + TD_PACKET) & 0xFF) == TD_PID_IN { uh_lent(e, place, got, 1) }
+        return CC_OK
+    }
+    uo_left := OldPiece(uo_piece(e, place)).len
+    if (state & TD_BABBLE) != 0 { return CC_BABBLE }
+    if (state & (TD_TIMED_OUT | TD_TOO_SLOW)) == 0 or (state & TD_TRIES) != 0 { return CC_STALL }
+    # Three times in a row there was no answer, or a garbled one. That can pass (ehci.omg).
+    if e.tries < UH_TRIES_MOST {
+        e.tries += 1
+        __poke32(row + TD_STATE, (state & (TD_LOW | TD_STOP_SHORT)) | TD_TRIES | TD_ACTIVE)
+        return -1
+    }
+    return (state & TD_TOO_SLOW) != 0 ? CC_BAD_DATA : CC_LOST
+}
+
+proc uh_clear(e, place) {
+    return __poke32(uh_row(e, place) + TD_STATE, 0)
+}
+
+# The queue has stopped at the packet that was short. It goes on with e.first, and there the
+# toggle follows that packet's.
+proc uh_skipped(e) {
+    e := OldEnd(e)
+    if e.kind != 0 {
+        alloc toggle := uo_toggle ^ 1
+        alloc n := 0
+        loop n < e.count {
+            alloc place := uo_place(e, n)
+            alloc packet := uh_row(e, place) + TD_PACKET
+            __poke32(packet, (__peek32(packet) & ~TD_TOGGLE) | (toggle * TD_TOGGLE))
+            alloc piece := OldPiece(uo_piece(e, place))
+            piece.toggle := toggle
+            toggle := toggle ^ 1
+            n += 1
+        }
+        e.toggle := toggle
+    }
+    # The controller can have read just now which packet is next, and look there a moment
+    # later. So nothing new may be in that place before this millisecond is over.
+    e.kept := __udiv((__peek32(e.hard + UQ_WORK) & -16) - virt_to_phys(e.rows), 16) + 1
+    e.kept_since := uh_get(e.hc, UH_FRAME)
+    __mfence()
+    return __poke32(e.hard + UQ_WORK, virt_to_phys(uh_row(e, e.first)))
+}
+
+proc uh_kept(e) {
+    e := OldEnd(e)
+    if e.kept == e.first + 1 or ((uh_get(e.hc, UH_FRAME) - e.kept_since) & 0x7FF) >= UH_WAIT_FRAMES { e.kept := 0 }
+    return e.kept
+}
+
+# === The Lists ==============================================================
+
+# Each list begins with an empty queue: 63 for the branches, then one for control and one for
+# bulk, which follow on the branch for every millisecond.
+proc uh_front(e) {
+    e := OldEnd(e)
+    alloc n := e.kind == 3 ? uo_branch(e.level, e.branch) : (e.kind == 0 ? UO_BRANCHES : UO_BRANCHES + 1)
+    return OldHost(__peek64(e.hc + HC_OWN)).lists + n * 16
+}
+
+proc uh_list(e) {
+    e := OldEnd(e)
+    alloc front := uh_front(e)
+    __poke32(e.hard + UQ_LINK, __peek32(front + UQ_LINK))
+    __mfence()
+    return __poke32(front + UQ_LINK, virt_to_phys(e.hard) | UH_IS_QUEUE)
+}
+
+proc uh_unlist(e) {
+    e := OldEnd(e)
+    alloc flags := hal_irq_save()
+    alloc before := uh_front(e)
+    alloc own := virt_to_phys(e.hard)
+    alloc left := 256
+    loop left > 0 and (__peek32(before + UQ_LINK) & -16) != own {
+        before := phys_to_virt(__peek32(before + UQ_LINK) & -16)
+        left -= 1
+    }
+    if left > 0 { __poke32(before + UQ_LINK, __peek32(e.hard + UQ_LINK)) }
+    hal_irq_restore(flags)
+    if left == 0 { return 0 }
+    alloc from := uh_get(e.hc, UH_FRAME)
+    alloc since := __rdtsc()
+    alloc deadline := deadline_us(100_000)
+    loop ((uh_get(e.hc, UH_FRAME) - from) & 0x7FF) < UH_WAIT_FRAMES {
+        if deadline_passed(deadline) != 0 { return 0 }
+        poll_relax(since)
+    }
+    e.listed := 0
+    return 1
+}
+
+# A queue for bulk goes on for as long as the millisecond has room and the device has
+# something to say. So that the others get their turn, the first one goes to the end now and
+# then. A controller that is just there misses the rest of the list once, at most.
+proc uh_next_turn(front) {
+    alloc first := __peek32(front + UQ_LINK)
+    if (first & UH_NOTHING) != 0 { return 0 }
+    alloc at := phys_to_virt(first & -16)
+    alloc last := at
+    loop (__peek32(last + UQ_LINK) & UH_NOTHING) == 0 { last := phys_to_virt(__peek32(last + UQ_LINK) & -16) }
+    if last == at { return 0 }
+    __poke32(front + UQ_LINK, __peek32(at + UQ_LINK))
+    __mfence()
+    __poke32(at + UQ_LINK, UH_NOTHING)
+    __mfence()
+    return __poke32(last + UQ_LINK, first)
+}
+
+# It does not say when something happens at a port. So look, but not more than each tick.
+proc uh_watch(hc) {
+    alloc own := OldHost(__peek64(hc + HC_OWN))
+    if own.idle == (pit_ticks & 0x7FFFFFFF) { return 0 }
+    own.idle := pit_ticks & 0x7FFFFFFF
+    uh_next_turn(own.lists + (UO_BRANCHES + 1) * 16)
+    alloc n := 1
+    loop n <= __peek64(hc + HC_PORTS) {
+        alloc has := uh_get(hc, UH_PORTS + (n - 1) * 2)
+        if (has & UP_CONN_CHANGE) != 0 and has != 0xFFFF and __peek64(hc + HC_CHANGED) == 0 {
+            __poke64(hc + HC_CHANGED, 1)
+            sched_wake(CHAN_USB)
+        }
+        n += 1
+    }
+    return 0
+}
+
+# === Ports ==================================================================
+
+# Change a port without touching what else its register holds.
+proc uh_port_set(hc, n, set, clear) {
+    alloc reg := UH_PORTS + (n - 1) * 2
+    return uh_set(hc, reg, (uh_get(hc, reg) & ~(UP_CONN_CHANGE | UP_ENABLE_CHANGE | clear)) | set)
+}
+
+proc uh_port_state(hc, n) {
+    alloc has := uh_get(hc, UH_PORTS + (n - 1) * 2)
+    alloc state := PORT_POWER
+    if (has & UP_CONNECTED) != 0 { state := state | PORT_CONNECTED | (((has & UP_LOW) != 0 ? USB_LOW : USB_FULL) << 10) }
+    if (has & UP_ENABLED) != 0 { state := state | PORT_ENABLED }
+    # A port that was switched off after an error has lost its device as well.
+    if (has & UP_CONN_CHANGE) != 0 or (has & (UP_ENABLE_CHANGE | UP_ENABLED)) == UP_ENABLE_CHANGE {
+        state := state | PORT_CONN_CHANGE
+    }
+    return state
+}
+
+proc uh_port_seen(hc, n) {
+    return uh_port_set(hc, n, UP_CONN_CHANGE | UP_ENABLE_CHANGE, 0)
+}
+
+proc uh_port_reset(hc, n) {
+    alloc reg := UH_PORTS + (n - 1) * 2
+    uh_port_set(hc, n, UP_RESET, 0)
+    usb_sleep(6)
+    uh_port_set(hc, n, 0, UP_RESET)
+    udelay(10)
+    alloc looks := 10
+    loop looks > 0 {
+        uh_port_set(hc, n, UP_ENABLED, 0)
+        usb_sleep(1)
+        alloc has := uh_get(hc, reg)
+        if (has & UP_CONNECTED) == 0 { return 0 }
+        # The reset itself can look like a change.
+        if (has & (UP_CONN_CHANGE | UP_ENABLE_CHANGE)) != 0 {
+            uh_port_set(hc, n, UP_CONN_CHANGE | UP_ENABLE_CHANGE, 0)
+        } elif (has & UP_ENABLED) != 0 {
+            return 1
+        }
+        looks -= 1
+    }
+    return 0
+}
+
+# === Starting ===============================================================
+
+proc uh_broken(hc) {
+    return (uh_get(hc, UH_STS) & (UH_STS_HALTED | UH_STS_BAD)) != 0
+}
+
+proc uh_halt(hc) {
+    uh_set(hc, UH_INTR, 0)
+    uh_set(hc, UH_CMD, uh_get(hc, UH_CMD) & ~UH_CMD_RUN)
+    return uh_poll(hc, UH_STS, UH_STS_HALTED, UH_STS_HALTED, 100_000)
+}
+
+proc uh_start(hc) {
+    alloc own := OldHost(__peek64(hc + HC_OWN))
+    if uh_get(hc, UH_CMD) == 0xFFFF { return 0 }
+    pci_enable(__peek64(hc + HC_ENT))
+    uh_halt(hc)
+    uh_set(hc, UH_CMD, UH_CMD_RESET)
+    udelay(100)
+    if uh_poll(hc, UH_CMD, UH_CMD_RESET, 0, 100_000) == 0 { return 0 }
+
+    __memset(own.lists, 0, PAGE_SIZE)
+    __memset(own.loads, 0, 32 * 4)
+    alloc level := 0
+    loop level < UO_LEVELS {
+        alloc b := 0
+        loop b < 1 << level {
+            alloc to := level == 0 ? UO_BRANCHES : uo_branch(level - 1, b & ((1 << (level - 1)) - 1))
+            __poke32(own.lists + uo_branch(level, b) * 16 + UQ_LINK, virt_to_phys(own.lists + to * 16) | UH_IS_QUEUE)
+            b += 1
+        }
+        level += 1
+    }
+    __poke32(own.lists + UO_BRANCHES * 16 + UQ_LINK, virt_to_phys(own.lists + (UO_BRANCHES + 1) * 16) | UH_IS_QUEUE)
+    __poke32(own.lists + (UO_BRANCHES + 1) * 16 + UQ_LINK, UH_NOTHING)
+    alloc i := 0
+    loop i < UO_BRANCHES + 2 {
+        __poke32(own.lists + i * 16 + UQ_WORK, UH_NOTHING)
+        i += 1
+    }
+    i := 0
+    loop i < 1024 {
+        alloc to := uo_branch(UO_LEVELS - 1, i & 31)
+        __poke32(own.table + i * 4, virt_to_phys(own.lists + to * 16) | UH_IS_QUEUE)
+        i += 1
+    }
+    uh_set(hc, UH_INTR, 0)
+    uh_set(hc, UH_STS, 0x3F)
+    uh_set(hc, UH_FRAME, 0)
+    __outl(own.port + UH_TIMES, virt_to_phys(own.table))
+    uh_set(hc, UH_CMD, UH_CMD_RUN | UH_CMD_OURS | UH_CMD_LONG)
+    return uh_poll(hc, UH_STS, UH_STS_HALTED, 0, 100_000)
+}
+
+proc uh_add(ent) {
+    pci_enable(ent)
+    alloc bar := pci_ent_read32(ent, PCI_REG_BAR0 + 16)
+    if (bar & 1) == 0 or (bar & 0xFFE0) == 0 { return 0 }
+    alloc hc := uo_host(ent, UO_UHCI)
+    if hc == 0 { return 0 }
+    alloc own := OldHost(__peek64(hc + HC_OWN))
+    own.port := bar & 0xFFE0
+    own.lists := dma_alloc(PAGE_SIZE)
+    own.table := dma_alloc(PAGE_SIZE)
+    if own.lists == 0 or own.table == 0 {
+        xhci_warn(hc, ": not enough memory")
+        return 0
+    }
+    # Whatever the firmware does with it, to make a USB keyboard look like an old one, ends:
+    # no more interrupts for it, and what has come of them is cleared.
+    pci_ent_write32(ent, UH_REG_LEGACY, 0x8F00)
+    alloc ports := 0
+    loop ports < 8 and (uh_get(hc, UH_PORTS + ports * 2) & UP_ALWAYS) != 0 and uh_get(hc, UH_PORTS + ports * 2) != 0xFFFF { ports += 1 }
+    return uo_add(hc, ports, 1)
+}

@@ -1,0 +1,439 @@
+# tools/os/kernel/ohci.omg
+#
+# USB through OHCI controllers (Open Host Controller Interface 1.0a), for devices of up to
+# 12 Mbit/s: keyboards and mice, mostly. PCs with a chipset by AMD, ATI, NVIDIA, SiS or ALi
+# have them beside an EHCI controller, which leaves its slow devices to them, up to about
+# 2016. usb_old.omg has the rest of the driver.
+#
+# The controller has a record of its own for each endpoint (ED), in a list for control, one
+# for bulk, and one for each millisecond. From each hangs a list of transfer descriptors
+# (TDs) of up to two pages. It takes them off one by one, up to the one that the record
+# names as the end. The descriptors of an endpoint are a ring here, so adding work means to
+# move the end.
+#
+# Not here: sound (isochronous transfers).
+
+# === Registers (BAR 0) ======================================================
+
+alloc OH_REVISION      := 0x00
+alloc OH_CONTROL       := 0x04
+alloc OH_COMMAND       := 0x08
+alloc OH_STATUS        := 0x0C
+alloc OH_INTR_OFF      := 0x14
+alloc OH_TIMES         := 0x18            # the lists for each millisecond
+alloc OH_CONTROL_HEAD  := 0x20
+alloc OH_CONTROL_NOW   := 0x24
+alloc OH_BULK_HEAD     := 0x28
+alloc OH_BULK_NOW      := 0x2C
+alloc OH_INTERVAL      := 0x34            # how long a millisecond is
+alloc OH_FRAME         := 0x3C
+alloc OH_LISTS_START   := 0x40            # how much of it is for control and bulk
+alloc OH_SLOW_MOST     := 0x44
+alloc OH_HUB_A         := 0x48
+alloc OH_HUB_STATUS    := 0x50
+alloc OH_PORTS         := 0x54
+
+alloc OH_BY_FOUR       := 0x003           # of five turns four are for control
+alloc OH_TIMES_ON      := 0x004
+alloc OH_CONTROL_ON    := 0x010
+alloc OH_BULK_ON       := 0x020
+alloc OH_STATE         := 0x0C0
+alloc OH_WORKS         := 0x080           # one of four states. 0 is reset
+alloc OH_FIRMWARE      := 0x100           # has it
+alloc OH_WAKES         := 0x200           # left as the firmware has set it
+
+alloc OH_RESET         := 0x01            # commands
+alloc OH_NEW_CONTROL   := 0x02
+alloc OH_NEW_BULK      := 0x04
+alloc OH_GIVE_IT       := 0x08
+
+alloc OH_STS_BAD       := 0x10
+alloc OH_STS_PORT      := 0x40
+
+# A port. What it is, what has changed (writing a one clears it), and what it is told.
+alloc OP_CONNECTED     := 0x0001
+alloc OP_ENABLED       := 0x0002
+alloc OP_RESET         := 0x0010
+alloc OP_POWER         := 0x0100
+alloc OP_LOW           := 0x0200
+alloc OP_CONN_CHANGE   := 0x00010000
+alloc OP_ENABLE_CHANGE := 0x00020000
+alloc OP_RESET_DONE    := 0x00100000
+alloc OP_CHANGES       := 0x001F0000
+
+# === Records ================================================================
+
+# Of an endpoint, 16 bytes.
+alloc ED_CHARS         := 0
+alloc ED_TAIL          := 4               # the first place that is not used
+alloc ED_HEAD          := 8               # the one in work
+alloc ED_NEXT          := 12
+
+alloc ED_LOW           := 0x2000
+alloc ED_SKIP          := 0x4000
+alloc ED_HALTED        := 1               # in ED_HEAD
+alloc ED_TOGGLE        := 2
+
+# Of a piece, 16 bytes.
+alloc OT_CHARS         := 0
+alloc OT_AT            := 4               # the next byte, or 0 when all are there
+alloc OT_NEXT          := 8
+alloc OT_END           := 12              # the last byte
+
+alloc OT_SHORT_OK      := 0x00040000
+alloc OT_OUT           := 0x00080000
+alloc OT_IN            := 0x00100000
+alloc OT_QUIET         := 0x00E00000      # no interrupt
+alloc OT_TOGGLE        := 0x02000000      # is in bit 24, not with the endpoint
+alloc OT_NOT_DONE      := 0xF0000000
+
+# In the page of an endpoint.
+alloc OH_SETUPS        := 128
+alloc OH_ROWS          := 1024
+alloc OH_PLACES        := 64
+
+proc oh_reg(hc) {
+    return __peek64(hc + HC_REGS)
+}
+
+proc oh_row(e, place) {
+    return OldEnd(e).rows + place * 16
+}
+
+# === An Endpoint ============================================================
+
+proc oh_open(e) {
+    e := OldEnd(e)
+    if e.kind == 1 { return 0 }
+    e.hard := e.page
+    e.setups := e.page + OH_SETUPS
+    e.rows := e.page + OH_ROWS
+    e.places := OH_PLACES
+    return e.kind != 3 or uo_take_time(e, uo_slow_load(e)) != 0
+}
+
+# In the middle of a piece the toggle is there, and with the endpoint only when it is done.
+proc oh_toggle(e) {
+    e := OldEnd(e)
+    alloc head := __peek32(e.hard + ED_HEAD)
+    if e.kind != 0 and (head & -16) != __peek32(e.hard + ED_TAIL) {
+        alloc chars := __peek32(phys_to_virt(head & -16) + OT_CHARS)
+        if (chars & OT_TOGGLE) != 0 { return (chars >> 23) & ED_TOGGLE }
+    }
+    return head & ED_TOGGLE
+}
+
+proc oh_aim(e, anew) {
+    e := OldEnd(e)
+    alloc toggle := anew != 0 ? 0 : oh_toggle(e)
+    alloc way := e.kind == 0 ? 0 : (e.inward != 0 ? 2 : 1)
+    alloc chars := e.address | (__lsr(e.number, 1) << 7) | (way << 11) | (e.packet << 16)
+    if e.speed == USB_LOW { chars := chars | ED_LOW }
+    __poke32(e.hard + ED_CHARS, chars)
+    __poke32(e.hard + ED_HEAD, virt_to_phys(oh_row(e, e.first)) | toggle)
+    return __poke32(e.hard + ED_TAIL, virt_to_phys(oh_row(e, uo_place(e, e.count))))
+}
+
+proc oh_put(e, place, what, inward, toggle, len) {
+    e := OldEnd(e)
+    alloc row := oh_row(e, place)
+    alloc chars := OT_NOT_DONE | OT_QUIET
+    if what != UO_SETUP { chars := chars | (inward != 0 ? OT_IN : OT_OUT) }
+    if e.kind == 0 { chars := chars | OT_TOGGLE | (toggle << 24) }
+    # With less than it asked for, the controller stops, but for the last piece of the data.
+    if OldPiece(uo_piece(e, place)).last != 0 or (e.kind == 0 and (__lsr(__peek32(e.take + 12), 10) & 63) == TRB_STATUS) {
+        chars := chars | OT_SHORT_OK
+    }
+    alloc from := 0
+    alloc end := 0
+    if len > 0 {
+        from := __peek64(uo_at)
+        alloc part := PAGE_SIZE - (from & (PAGE_SIZE - 1))
+        end := len <= part ? from + len - 1 : __peek64(uo_at + 8) + len - part - 1
+    }
+    __poke32(row + OT_AT, from)
+    __poke32(row + OT_END, end)
+    __poke32(row + OT_NEXT, virt_to_phys(oh_row(e, place + 1 == e.places ? 0 : place + 1)))
+    return __poke32(row + OT_CHARS, chars)
+}
+
+proc oh_go(e) {
+    e := OldEnd(e)
+    __mfence()
+    __poke32(e.hard + ED_TAIL, virt_to_phys(oh_row(e, uo_place(e, e.count))))
+    return oh_new(e)
+}
+
+# There is something new for the list that the endpoint is on.
+proc oh_new(e) {
+    e := OldEnd(e)
+    if e.kind == 3 { return 1 }
+    __mfence()
+    return __poke32(oh_reg(e.hc) + OH_COMMAND, e.kind == 0 ? OH_NEW_CONTROL : OH_NEW_BULK)
+}
+
+# How many bytes a piece still has to go.
+proc oh_left(row) {
+    alloc at := __peek32(row + OT_AT)
+    alloc end := __peek32(row + OT_END)
+    if at == 0 { return 0 }
+    if __lsr(at, 12) == __lsr(end, 12) { return end - at + 1 }
+    return PAGE_SIZE - (at & (PAGE_SIZE - 1)) + (end & (PAGE_SIZE - 1)) + 1
+}
+
+alloc oh_stopped       := 0               # at the piece that was seen last, as it was short
+
+proc oh_seen(e, place) {
+    e := OldEnd(e)
+    alloc row := oh_row(e, place)
+    alloc code := __lsr(__peek32(row + OT_CHARS), 28)
+    # It writes the piece first, and then into the endpoint that it goes on with the next one.
+    if code >= 14 or (__peek32(e.hard + ED_HEAD) & -16) == virt_to_phys(row) { return -1 }
+    uo_left := oh_left(row)
+    oh_stopped := code == 9
+    if code == 0 or code == 9 { return CC_OK }
+    if code == 4 { return CC_STALL }
+    if code == 8 { return CC_BABBLE }
+    if code == 12 or code == 13 { return CC_BAD_DATA }
+    return CC_LOST
+}
+
+# If it was not the last piece of the data, the controller has stopped at the endpoint. When it
+# was, the controller has gone on, and may have stopped at an error since, which has to stay.
+proc oh_skipped(e) {
+    e := OldEnd(e)
+    alloc head := __peek32(e.hard + ED_HEAD)
+    if oh_stopped == 0 or (head & ED_HALTED) == 0 { return 1 }
+    __poke32(e.hard + ED_HEAD, virt_to_phys(oh_row(e, e.first)) | (head & ED_TOGGLE))
+    return oh_new(e)
+}
+
+proc oh_partly(e) {
+    e := OldEnd(e)
+    alloc len := OldPiece(uo_piece(e, e.first)).len
+    return len == 0 ? 0 : max2(len - oh_left(oh_row(e, e.first)), 0)
+}
+
+# === The Lists ==============================================================
+
+# Each list begins with an endpoint that is skipped: 63 for the branches, then one for control
+# and one for bulk.
+proc oh_front(e) {
+    e := OldEnd(e)
+    alloc n := e.kind == 3 ? uo_branch(e.level, e.branch) : (e.kind == 0 ? UO_BRANCHES : UO_BRANCHES + 1)
+    return OldHost(__peek64(e.hc + HC_OWN)).lists + n * 16
+}
+
+proc oh_list(e) {
+    e := OldEnd(e)
+    alloc front := oh_front(e)
+    __poke32(e.hard + ED_CHARS, __peek32(e.hard + ED_CHARS) & ~ED_SKIP)
+    __poke32(e.hard + ED_NEXT, __peek32(front + ED_NEXT))
+    __mfence()
+    __poke32(front + ED_NEXT, virt_to_phys(e.hard))
+    return oh_new(e)
+}
+
+# The controller remembers where in the lists for control and bulk it was, also while there is
+# nothing to do. So such a list is switched off first, and begins anew.
+proc oh_unlist(e) {
+    e := OldEnd(e)
+    alloc regs := oh_reg(e.hc)
+    alloc on := e.kind == 3 ? 0 : (e.kind == 0 ? OH_CONTROL_ON : OH_BULK_ON)
+    alloc flags := hal_irq_save()
+    __poke32(e.hard + ED_CHARS, __peek32(e.hard + ED_CHARS) | ED_SKIP)
+    __poke32(regs + OH_CONTROL, __peek32(regs + OH_CONTROL) & ~on)
+    alloc before := oh_front(e)
+    alloc own := virt_to_phys(e.hard)
+    alloc left := 256
+    loop left > 0 and __peek32(before + ED_NEXT) != own {
+        before := phys_to_virt(__peek32(before + ED_NEXT))
+        left -= 1
+    }
+    hal_irq_restore(flags)
+    if left == 0 or oh_wait(e.hc) == 0 { return 0 }
+    flags := hal_irq_save()
+    # Others can have come to the front meanwhile, but not between these two.
+    __poke32(before + ED_NEXT, __peek32(e.hard + ED_NEXT))
+    hal_irq_restore(flags)
+    # With this list off, no part of it is in work. The others may still be.
+    if on == 0 and oh_wait(e.hc) == 0 { return 0 }
+    flags := hal_irq_save()
+    if on != 0 {
+        __poke32(regs + (e.kind == 0 ? OH_CONTROL_NOW : OH_BULK_NOW), 0)
+        __poke32(regs + OH_CONTROL, __peek32(regs + OH_CONTROL) | on)
+        __poke32(regs + OH_COMMAND, e.kind == 0 ? OH_NEW_CONTROL : OH_NEW_BULK)
+    }
+    e.listed := 0
+    hal_irq_restore(flags)
+    return 1
+}
+
+# Wait until a new millisecond has begun.
+proc oh_wait(hc) {
+    alloc reg := oh_reg(hc) + OH_FRAME
+    alloc from := __peek32(reg)
+    alloc since := __rdtsc()
+    alloc deadline := deadline_us(100_000)
+    loop 1 {
+        alloc late := deadline_passed(deadline)
+        if ((__peek32(reg) - from) & 0xFFFF) >= 2 { return 1 }
+        if late != 0 { return 0 }
+        poll_relax(since)
+    }
+    return 0
+}
+
+proc oh_watch(hc) {
+    alloc reg := oh_reg(hc) + OH_STATUS
+    alloc status := __peek32(reg)
+    if (status & OH_STS_PORT) == 0 or status == 0xFFFFFFFF { return 0 }
+    __poke32(reg, OH_STS_PORT)
+    __poke64(hc + HC_CHANGED, 1)
+    return sched_wake(CHAN_USB)
+}
+
+# === Ports ==================================================================
+
+proc oh_port(hc, n) {
+    return oh_reg(hc) + OH_PORTS + (n - 1) * 4
+}
+
+proc oh_port_state(hc, n) {
+    alloc has := __peek32(oh_port(hc, n))
+    alloc state := (has & OP_POWER) != 0 ? PORT_POWER : 0
+    if (has & OP_CONNECTED) != 0 { state := state | PORT_CONNECTED | (((has & OP_LOW) != 0 ? USB_LOW : USB_FULL) << 10) }
+    if (has & OP_ENABLED) != 0 { state := state | PORT_ENABLED }
+    # A port that was switched off after an error has lost its device as well.
+    if (has & OP_CONN_CHANGE) != 0 or (has & (OP_ENABLE_CHANGE | OP_ENABLED)) == OP_ENABLE_CHANGE {
+        state := state | PORT_CONN_CHANGE
+    }
+    return state
+}
+
+proc oh_port_seen(hc, n) {
+    return __poke32(oh_port(hc, n), OP_CHANGES)
+}
+
+# The controller does this for 10 ms, but some devices need the 50 ms that the standard says.
+proc oh_port_reset(hc, n) {
+    alloc reg := oh_port(hc, n)
+    alloc turns := 5
+    loop turns > 0 {
+        if (__peek32(reg) & OP_CONNECTED) == 0 { return 0 }
+        __poke32(reg, OP_RESET)
+        if poll_reg32(reg, OP_RESET_DONE, OP_RESET_DONE, 200_000) == 0 { return 0 }
+        __poke32(reg, OP_RESET_DONE | OP_ENABLE_CHANGE)
+        turns -= 1
+    }
+    udelay(200)
+    return (__peek32(reg) & (OP_CONNECTED | OP_ENABLED)) == (OP_CONNECTED | OP_ENABLED)
+}
+
+# === Starting ===============================================================
+
+proc oh_broken(hc) {
+    alloc control := __peek32(oh_reg(hc) + OH_CONTROL)
+    return control == 0xFFFFFFFF or (control & OH_STATE) != OH_WORKS or (__peek32(oh_reg(hc) + OH_STATUS) & OH_STS_BAD) != 0
+}
+
+proc oh_halt(hc) {
+    alloc regs := oh_reg(hc)
+    __poke32(regs + OH_INTR_OFF, 0xFFFFFFFF)
+    __poke32(regs + OH_CONTROL, __peek32(regs + OH_CONTROL) & OH_WAKES)
+    __peek32(regs + OH_CONTROL)
+    udelay(2000)                                # the millisecond that has begun
+    return 1
+}
+
+proc oh_start(hc) {
+    alloc regs := oh_reg(hc)
+    alloc own := OldHost(__peek64(hc + HC_OWN))
+    if __peek32(regs + OH_REVISION) == 0xFFFFFFFF { return 0 }
+    alloc interval := __peek32(regs + OH_INTERVAL) & 0x3FFF
+    if interval == 0 { interval := 0x2EDF }
+    pci_enable(__peek64(hc + HC_ENT))
+    oh_halt(hc)
+    udelay(50_000)
+    __poke32(regs + OH_COMMAND, OH_RESET)
+    if poll_reg32(regs + OH_COMMAND, OH_RESET, 0, 10_000) == 0 { return 0 }
+
+    __memset(own.lists, 0, PAGE_SIZE)
+    __memset(own.table, 0, PAGE_SIZE)
+    __memset(own.loads, 0, 32 * 4)
+    alloc i := 0
+    loop i < UO_BRANCHES + 2 {
+        __poke32(own.lists + i * 16 + ED_CHARS, ED_SKIP)
+        i += 1
+    }
+    alloc level := 1
+    loop level < UO_LEVELS {
+        alloc b := 0
+        loop b < 1 << level {
+            alloc to := uo_branch(level - 1, b & ((1 << (level - 1)) - 1))
+            __poke32(own.lists + uo_branch(level, b) * 16 + ED_NEXT, virt_to_phys(own.lists + to * 16))
+            b += 1
+        }
+        level += 1
+    }
+    i := 0
+    loop i < 32 {
+        __poke32(own.table + i * 4, virt_to_phys(own.lists + uo_branch(UO_LEVELS - 1, i) * 16))
+        i += 1
+    }
+    alloc control := own.lists + UO_BRANCHES * 16
+    __poke32(regs + OH_TIMES, virt_to_phys(own.table))
+    __poke32(regs + OH_CONTROL_HEAD, virt_to_phys(control))
+    __poke32(regs + OH_CONTROL_NOW, 0)
+    __poke32(regs + OH_BULK_HEAD, virt_to_phys(control + 16))
+    __poke32(regs + OH_BULK_NOW, 0)
+    __poke32(regs + OH_STATUS, 0x7FFFFFFF)
+    __poke32(regs + OH_INTR_OFF, 0xFFFFFFFF)
+    # It has to work within 2 ms after the reset.
+    __poke32(regs + OH_CONTROL, (__peek32(regs + OH_CONTROL) & OH_WAKES) | OH_BY_FOUR | OH_TIMES_ON | OH_CONTROL_ON | OH_BULK_ON | OH_WORKS)
+    alloc longest := __udiv(6 * (interval - 210), 7)
+    __poke32(regs + OH_INTERVAL, ((__peek32(regs + OH_INTERVAL) & 0x80000000) ^ 0x80000000) | (longest << 16) | interval)
+    __poke32(regs + OH_LISTS_START, __udiv(interval * 9, 10))
+    __poke32(regs + OH_SLOW_MOST, 0x628)
+    if (__peek32(regs + OH_CONTROL) & OH_STATE) != OH_WORKS { return 0 }
+
+    __poke32(regs + OH_HUB_STATUS, 0x00010000)
+    i := 1
+    loop i <= __peek64(hc + HC_PORTS) {
+        __poke32(oh_port(hc, i), OP_POWER)
+        i += 1
+    }
+    udelay(max2(__lsr(__peek32(regs + OH_HUB_A), 24) * 2000, 20_000))
+    return 1
+}
+
+# The firmware may be using the controller, for a keyboard. Ask it to let go.
+proc oh_take_over(hc) {
+    alloc regs := oh_reg(hc)
+    if (__peek32(regs + OH_CONTROL) & OH_FIRMWARE) == 0 { return 1 }
+    __poke32(regs + OH_COMMAND, OH_GIVE_IT)
+    if poll_reg32(regs + OH_CONTROL, OH_FIRMWARE, 0, 1_000_000) != 0 { return 1 }
+    return xhci_warn(hc, ": the firmware does not let go of it")
+}
+
+proc oh_add(ent) {
+    pci_enable(ent)
+    alloc regs := pci_bar(ent, 0)
+    alloc hc := uo_host(ent, UO_OHCI)
+    if regs == 0 or hc == 0 { return 0 }
+    __poke64(hc + HC_REGS, regs)
+    __poke64(hc + HC_OP, regs)
+    if (__peek32(regs + OH_REVISION) & 0xF0) != 0x10 {
+        xhci_warn(hc, " does not answer")
+        return 0
+    }
+    alloc own := OldHost(__peek64(hc + HC_OWN))
+    own.lists := dma_alloc(PAGE_SIZE)
+    own.table := dma_alloc(PAGE_SIZE)
+    if own.lists == 0 or own.table == 0 {
+        xhci_warn(hc, ": not enough memory")
+        return 0
+    }
+    oh_take_over(hc)
+    return uo_add(hc, __peek32(regs + OH_HUB_A) & 0xFF, 1)
+}
