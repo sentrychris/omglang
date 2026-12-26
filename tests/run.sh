@@ -78,6 +78,7 @@ BESIDE=(
     gdb
     os
     os-boot
+    os-arm
     os-system
     os-unix
     os-install
