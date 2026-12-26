@@ -3,7 +3,7 @@
 # ICMP (RFC 792): what machines tell each other about the network, for IPv4. ip6.omg
 # has the same for IPv6. Here is also what both share: why a packet of ours did not
 # arrive and who is told, the command `ping`, and the sockets with which programs send
-# echo requests (SK_PING) or whole ICMP messages (SK_RAW).
+# echo requests (SK_PING). Those for whole messages are in rawip.omg.
 #
 # Everything runs under net_lock, but for what is for tasks.
 
@@ -40,7 +40,6 @@ proc icmp_input(h, p, len) {
     alloc type := __peek8(p)
     tally(AT_ICMP4 + IcmpCount.in_types + type * 8)
     alloc code := __peek8(p + 1)
-    raw_input(IP_ICMP, ip_src, ip_dst, type, h, get_be16(h + 2))
     if type == ICMP_ECHO {
         if setting(Setting.echo_deaf) {
             return 0
@@ -53,7 +52,7 @@ proc icmp_input(h, p, len) {
         __poke8(r, ICMP_ECHO_REPLY)
         __poke16(r + 2, 0)
         __poke16(r + 2, net_sum_end(net_sum(0, r, len)))
-        return ip4_send(IP_ICMP, ip_dst, ip_src, len)
+        return icmp_answer(len, net_in_tos)
     }
     if type == ICMP_CLOCK and len >= 20 {
         # What our clock says, in milliseconds since midnight, twice.
@@ -68,7 +67,7 @@ proc icmp_input(h, p, len) {
         put_be32(a + 16, now)
         __poke16(a + 2, 0)
         __poke16(a + 2, net_sum_end(net_sum(0, a, 20)))
-        return ip4_send(IP_ICMP, ip_dst, ip_src, 20)
+        return icmp_answer(20, net_in_tos)
     }
     if type == ICMP_ECHO_REPLY {
         ping_input(IP_ICMP, ip_src, ip_dst, p, len)
@@ -107,6 +106,7 @@ alloc fail_code         := 0
 alloc fail_info         := 0
 alloc fail_left         := 0
 alloc fail_by           := 0               # an address
+alloc fail_head         := 0               # where the IP header of our packet is
 
 alloc EHOSTDOWN         := 112
 alloc EHOSTUNREACH      := 113
@@ -171,6 +171,7 @@ proc ip4_failed(h) {
     }
     addr_set_v4(ip_src, get_be32(h + 12))
     addr_set_v4(ip_dst, get_be32(h + 16))
+    fail_head := h
     return ip_failed(__peek8(h + 9), ip_src, ip_dst, h + (__peek8(h) & 15) * 4)
 }
 
@@ -187,6 +188,7 @@ proc ip6_failed(h, left, mtu) {
         p += 8
         fail_left -= 8
     }
+    fail_head := h
     if mtu != 0 { ip_too_big(proto, h + 8, h + 24, p, mtu - IP6_HDR) }
     return ip_failed(proto, h + 8, h + 24, p)
 }
@@ -194,6 +196,7 @@ proc ip6_failed(h, left, mtu) {
 # The same for both kinds of IP. What was in it is at p, fail_left bytes of it. The
 # socket that has sent it is told.
 proc ip_failed(proto, src, dst, p) {
+    raw_failed(proto, src, dst, p)
     if proto == IP_TCP {
         if fail_no == EMSGSIZE {
             return 0                        # that is for ip_too_big
@@ -215,7 +218,6 @@ proc ip_failed(proto, src, dst, p) {
             }
             if fail_no != EMSGSIZE { ping_answered(p, NET_EHOSTUNREACH) }
         }
-        return raw_failed(proto, src, dst, p)
     }
     return 0
 }
@@ -363,41 +365,27 @@ proc icmp_complain(h, type, code) {
     __poke16(r + 2, net_sum_end(net_sum(0, r, 8 + n)))
     addr_set_v4(ip_src, get_be32(h + 12))
     addr_set_v4(ip_dst, get_be32(h + 16))
-    return ip4_send(IP_ICMP, ip_dst, ip_src, 8 + n)
+    # It is more urgent than what it is about.
+    return icmp_answer(8 + n, 0xC0 | (__peek8(h + 1) & 0x1E))
+}
+
+# The message of `len` bytes goes back to where the packet came from. Routers may split it.
+proc icmp_answer(len, tos) {
+    return ip_send_with(CUT_ANYWHERE, 0, tos, IP_ICMP, ip_dst, ip_src, len)
 }
 
 # === Sockets for ICMP =======================================================
 #
 # With SK_PING a program sends echo requests and gets the answers to them. The kernel
 # sees to the number that tells one program's from another's, which is SK_LPORT (a
-# program can choose one that is taken: then the first one gets the answers). With
-# SK_RAW, for root only, it gets every ICMP message that comes in, for IPv4 with the
-# IP header, and sends what it wants. SK_LPORT is the protocol there.
+# program can choose one that is taken: then the first one gets the answers).
 
-proc icmp_open(kind, speaks) {
-    alloc proto := IP_ICMP
-    if speaks != SPEAKS_4 { proto := IP6_ICMP }
+proc icmp_open(speaks) {
     net_acquire()
-    alloc sk := sk_new(kind, speaks)
-    if sk != 0 {
-        __poke64(sk + SK_PROTO, proto)
-        if kind == SK_RAW { sk_take_port(sk, proto) }
-    }
+    alloc sk := sk_new(SK_PING, speaks)
+    if sk != 0 { __poke64(sk + SK_PROTO, speaks == SPEAKS_4 ? IP_ICMP : IP6_ICMP) }
     net_release()
-    if sk == 0 {
-        return NET_ENOMEM
-    }
-    return sk
-}
-
-# Our address for a raw socket, or for the other kind also the number.
-proc icmp_bind(sk, addr, port) {
-    if __peek64(sk + SK_KIND) == SK_RAW {
-        net_acquire()
-        addr_copy(sk + SK_LADDR, addr)
-        return net_release()
-    }
-    return udp_bind(sk, addr, port)
+    return sk == 0 ? NET_ENOMEM : sk
 }
 
 # Whether the socket takes what comes from `src` to our address `dst`.
@@ -428,67 +416,32 @@ proc ping_input(proto, src, dst, p, len) {
     return 0
 }
 
-# Any ICMP message, for every raw socket that wants its type.
-proc raw_input(proto, src, dst, type, p, len) {
-    alloc sk := sk_port_first(proto)
-    loop sk != 0 {
-        if __peek64(sk + SK_KIND) == SK_RAW and icmp_takes(sk, proto, src, dst) {
-            if (__peek8(sk + SK_FILTER + __lsr(type, 3)) & (1 << (type & 7))) == 0 {
-                dg_put(sk, src, 0, dst, p, len)
-            }
-        }
-        sk := sk_port_next(sk)
-    }
-    return 0
-}
-
-proc raw_failed(proto, src, dst, p) {
-    alloc sk := sk_port_first(proto)
-    loop sk != 0 {
-        if __peek64(sk + SK_KIND) == SK_RAW and icmp_takes(sk, proto, dst, src) {
-            sk_failed(sk, dst, 0, p, fail_left)
-        }
-        sk := sk_port_next(sk)
-    }
-    return 0
-}
-
 # Send the ICMP message of `len` bytes at `data`. Returns `len`, or an error. For tasks.
 # `once` as for udp_send_with.
 proc icmp_send_with(sk, once, addr, data, len) {
-    alloc kind := __peek64(sk + SK_KIND)
     alloc proto := __peek64(sk + SK_PROTO)
     if len < 0 or len > IP_MOST {
         return NET_EMSGSIZE
     }
-    if kind == SK_PING {
-        alloc want := ICMP_ECHO
-        if proto == IP6_ICMP { want := ICMP6_ECHO }
-        if len < 8 {
-            return NET_EINVAL
-        }
-        if __peek8(data) != want or __peek8(data + 1) != 0 {
-            return NET_EINVAL
-        }
+    if len < 8 {
+        return NET_EINVAL
+    }
+    if __peek8(data) != (proto == IP6_ICMP ? ICMP6_ECHO : ICMP_ECHO) or __peek8(data + 1) != 0 {
+        return NET_EINVAL
     }
     net_acquire()
     alloc r := dg_begin(sk, once, addr, 0, len)
-    if r == 0 {
-        if proto == IP6_ICMP { r := fw_out(IP_ICMP, addr, 0) } else { r := fw_out(proto, addr, 0) }
-    }
+    if r == 0 { r := fw_out(IP_ICMP, addr, 0) }
     if r < 0 {
         net_release()
         return r
     }
     alloc m := net_tx + IP_PAYLOAD
     mem_copy(m, data, len)
-    if kind == SK_PING { put_be16(m + 4, __peek64(sk + SK_LPORT)) }
-    if len >= 4 and (kind == SK_PING or proto == IP6_ICMP) {
-        alloc sum := 0
-        if proto == IP6_ICMP { sum := net_sum_pseudo(dg_src, addr, proto, len) }
-        __poke16(m + 2, 0)
-        __poke16(m + 2, net_sum_end(net_sum(sum, m, len)))
-    }
+    put_be16(m + 4, __peek64(sk + SK_LPORT))
+    __poke16(m + 2, 0)
+    alloc sum := proto == IP6_ICMP ? net_sum_pseudo(dg_src, addr, proto, len) : 0
+    __poke16(m + 2, net_sum_end(net_sum(sum, m, len)))
     r := dg_send(proto, addr, len)
     lo_settle()
     net_release()
