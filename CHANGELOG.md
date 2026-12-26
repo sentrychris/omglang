@@ -19,6 +19,8 @@ larger changes are listed; the pull requests have the rest.
 - JavaScript: a proc with some hundreds of tests of one name can be read by
   browsers with a small stack. The playground stopped with "Maximum call stack
   size exceeded" in Chrome on Windows.
+- The file manager and Disk space leave no finished program behind in the
+  list of processes after a copy, a search or a count.
 
 ## 0.2.0 (2026-12-26)
 
