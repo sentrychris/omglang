@@ -567,6 +567,43 @@ static void omg_trace_line(uint32_t file, unsigned line, const char *name) {
     omg_err_text(name);
     omg_err_text("\n");
 }
+/* Where the error that was caught last came from: the lines from the proc with
+ * the `try` to the one that raised it, from the outside in. One that is raised
+ * again is shown with them, and not as if it began there. It is known by the
+ * address of its text; nothing holds that for this. */
+#define OMG_TRAIL_MAX 32
+static struct {
+    const OmgStr *of;
+    int n;
+    OmgFrame at[OMG_TRAIL_MAX];     /* the place, and the proc that it is in */
+} omg_trail;
+static int omg_again = 0;           /* is this error one that is raised again? */
+
+static const char *omg_frame_name(int frames) {
+    return frames > 0 ? omg_frame_stack[frames - 1].name : "<top-level>";
+}
+
+/* The error `full` goes from here to a `try` with `depth` frames. */
+static void omg_trail_note(const OmgStr *full, int depth) {
+    OmgFrame old[OMG_TRAIL_MAX];
+    int kept = omg_again ? omg_trail.n : 0, n = 0, i;
+    memcpy(old, omg_trail.at, (size_t)kept * sizeof(OmgFrame));
+    int first = omg_frame_top - (OMG_TRAIL_MAX - 1 - kept);
+    for (i = first > depth ? first : depth; i < omg_frame_top; i++) {
+        omg_trail.at[n] = omg_frame_stack[i];
+        omg_trail.at[n++].name = omg_frame_name(i);
+    }
+    if (omg_again) {
+        for (i = 0; i < kept && n < OMG_TRAIL_MAX; i++) omg_trail.at[n++] = old[i];
+    } else {
+        omg_trail.at[n].call_file_idx = omg_current_file_idx;
+        omg_trail.at[n].call_line = omg_current_line;
+        omg_trail.at[n++].name = omg_frame_name(omg_frame_top);
+    }
+    omg_trail.n = n;
+    omg_trail.of = full;
+}
+
 static void omg_emit_traceback(const char *fullmsg) {
     omg_err_text("Traceback (most recent call last):\n");
     /* Top-level entry: where main called the outermost frame from. */
@@ -582,10 +619,14 @@ static void omg_emit_traceback(const char *fullmsg) {
     }
     /* Error site: pc -> omg_current_*, function is whichever frame
      * we're currently inside (or top-level for zero-frame errors). */
-    const char *cur_fn = (omg_frame_top > 0)
-        ? omg_frame_stack[omg_frame_top - 1].name
-        : "<top-level>";
-    omg_trace_line(omg_current_file_idx, omg_current_line, cur_fn);
+    if (omg_again) {
+        for (int i = 0; i < omg_trail.n; i++) {
+            const OmgFrame *f = &omg_trail.at[i];
+            omg_trace_line(f->call_file_idx, f->call_line, f->name);
+        }
+    } else {
+        omg_trace_line(omg_current_file_idx, omg_current_line, omg_frame_name(omg_frame_top));
+    }
     omg_err_line(fullmsg, strlen(fullmsg));
 }
 
@@ -660,6 +701,8 @@ OMG_NORETURN static void omg_throw(OmgStr *full) {
     if (omg_block_top > 0) {
         omg_pending_error = omg_str_from_obj(full);
         OmgBlock *b = omg_block_stack[--omg_block_top];
+        omg_trail_note(full, b->saved_frame_top);
+        omg_again = 0;
         /* Restore the frame stack to its depth at SETUP_EXCEPT so a
          * later uncaught panic doesn't include frames pushed inside
          * the now-unwound try body. */
@@ -789,9 +832,12 @@ OMG_NORETURN static void omg_raise(int kind, Value msg) {
     char buf[64];
     size_t mlen = 0;
     const char *m = omg_value_to_bytes(msg, buf, sizeof(buf), &mlen);
-    /* 6: an error that comes again after `finally`, with its kind in front. */
-    OmgStr *full = kind == 6 ? omg_str_n(m, mlen).v.s : omg_format_error_n(omg_kind_prefix(kind), m, mlen);
+    /* 6: one that comes again, after `finally` or by `raise()`; 7: one with a kind of
+     * the program's own. The kind is in front of the text already. */
+    omg_again = kind == 6 && msg.tag == OMG_STR && msg.v.s == omg_trail.of;
+    OmgStr *full = omg_again ? msg.v.s : kind >= 6 ? omg_str_n(m, mlen).v.s : omg_format_error_n(omg_kind_prefix(kind), m, mlen);
     omg_bytes_done(msg, m);
+    if (omg_again) omg_throw(full);
     omg_dec(msg);
     omg_throw(full);
 }
@@ -5160,6 +5206,49 @@ static Value omg_builtin_print(Value v) {
  * sets the clock. */
 static Value omg_builtin_time_ms(void) {
     return omg_int(omg_os_time_ms());
+}
+
+/* time_zone(): where this machine is, as the variable TZ would say it: a name
+ * (Europe/Berlin), a rule (CET-1CEST,M3.5.0,M10.5.0/3), or a colon and the
+ * file that has it. */
+#ifdef _WIN32
+/* A clock that is so many minutes behind UTC: "<+0530>-5:30". */
+static int omg_zone_clock(char *to, size_t room, long behind) {
+    long far_ = behind < 0 ? -behind : behind;
+    int n = snprintf(to, room, far_ % 60 ? "<%c%02ld%02ld>" : "<%c%02ld>", behind > 0 ? '-' : '+', far_ / 60, far_ % 60);
+    return n + snprintf(to + n, room - n, far_ % 60 ? "%s%ld:%02ld" : "%s%ld", behind < 0 ? "-" : "", far_ / 60, far_ % 60);
+}
+
+/* When it begins: ",M3.5.0/2", the last Sunday of March at two. */
+static int omg_zone_day(char *to, size_t room, const SYSTEMTIME *t) {
+    /* With a year it is one date. 23:59:59.999 is how some say midnight. */
+    int which = t->wYear ? (t->wDay - 1) / 7 + 1 : t->wDay;
+    int sec = t->wHour * 3600 + t->wMinute * 60 + t->wSecond + (t->wMilliseconds + 500) / 1000;
+    int n = snprintf(to, room, ",M%d.%d.%d/%d", t->wMonth, which, t->wDayOfWeek, sec / 3600);
+    if (sec % 3600) n += snprintf(to + n, room - n, ":%02d", sec / 60 % 60);
+    if (sec % 60) n += snprintf(to + n, room - n, ":%02d", sec % 60);
+    return n;
+}
+#endif
+
+static Value omg_builtin_time_zone(void) {
+#ifdef _WIN32
+    TIME_ZONE_INFORMATION z;
+    char out[256];
+    int n = 0, changes;
+    if (GetTimeZoneInformation(&z) == TIME_ZONE_ID_INVALID) return omg_str("UTC0");
+    changes = z.StandardDate.wMonth && z.DaylightDate.wMonth;
+    if (z.Bias + z.StandardBias == 0 && !changes) return omg_str("UTC0");
+    n = omg_zone_clock(out, sizeof out, z.Bias + z.StandardBias);
+    if (changes) {
+        n += omg_zone_clock(out + n, sizeof out - n, z.Bias + z.DaylightBias);
+        n += omg_zone_day(out + n, sizeof out - n, &z.DaylightDate);
+        n += omg_zone_day(out + n, sizeof out - n, &z.StandardDate);
+    }
+    return omg_str_n(out, (size_t)n);
+#else
+    return omg_str(":/etc/localtime");
+#endif
 }
 
 /* time_set(ms): set the clock of the machine, for time_ms and everybody
@@ -11705,6 +11794,7 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "stdin_read_bytes") == 0)  return omg_builtin_stdin_read_bytes();
         if (strcmp(n, "stdin_read_key") == 0)    return omg_builtin_stdin_read_key();
         if (strcmp(n, "time_ms") == 0)           return omg_builtin_time_ms();
+        if (strcmp(n, "time_zone") == 0)         return omg_builtin_time_zone();
         if (strcmp(n, "clock_ms") == 0)          return omg_builtin_clock_ms();
         if (strcmp(n, "time_us") == 0)           return omg_builtin_time_us();
         if (strcmp(n, "clock_us") == 0)          return omg_builtin_clock_us();
