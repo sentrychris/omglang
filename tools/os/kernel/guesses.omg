@@ -1,0 +1,148 @@
+# tools/os/kernel/guesses.omg
+#
+# What processors guess, and what is left of it (raw-mode x86-64). Meltdown is in apart.omg;
+# here is the rest that the kernel can do something about.
+#
+# Where a program goes with an indirect jump is guessed from what came before, also from
+# what other programs did, and the wrong guess leaves traces (Spectre variant 2,
+# CVE-2017-5715). Against that:
+#
+#   - Newer processors can be told once that guesses made in ring 3 are not for ring 0:
+#     enhanced IBRS (Intel), automatic IBRS (AMD).
+#   - Older ones of Intel have to be told with every way in, and that it is over with every
+#     way out (IBRS). That costs time, but the kernel's calls are ordinary ones.
+#   - Older ones of AMD cannot, and there the kernel is not protected.
+#   - Between programs of different users the guesses are thrown away (IBPB).
+#   - Where a return leads is guessed from the last 32 calls. These are replaced when
+#     another program's turn comes.
+#
+# Buffers inside of the processor can show the next program what went through them (MDS,
+# CVE-2018-12126 and others, RFDS). With new microcode the old instruction VERW empties
+# them, so that is what the way out does.
+#
+# Page table entries without a page can lead older processors to read at the address that is
+# still in them (L1TF, CVE-2018-3620). The kernel leaves no address of a page there that is
+# not the program's own.
+#
+# There is no emulator that does any of this wrong, so what can be tested is that the kernel
+# still works, not that it helps. /sys/devices/system/cpu/vulnerabilities says what is done.
+
+alloc MSR_GUESSES      := 0x48            # IA32_SPEC_CTRL: bit 0 is IBRS
+alloc MSR_FORGET       := 0x49            # IA32_PRED_CMD: bit 0 is IBPB
+alloc EFER_AUTO_IBRS   := 0x200000
+
+alloc GUESS_NONE       := 0               # nothing can be done
+alloc GUESS_ONCE       := 1               # enhanced IBRS
+alloc GUESS_AUTO       := 2               # automatic IBRS
+alloc GUESS_EACH       := 3               # with each way in and out
+
+alloc guess_how        := 0               # GUESS_*
+alloc guess_forgets    := 0               # 1: there is IBPB
+alloc guess_empties    := 0               # 1: VERW empties the buffers
+alloc guess_vendor     := 0
+alloc guess_caps       := 0               # what the processor says it does not do wrong
+
+alloc GUESS_SELECTOR   := DIRECT_BASE + 0x2BB00      # for VERW: SEL_KDATA, in the page of the TSS
+alloc GATE_WHO         := 40              # the user of the last program on this core, plus one
+
+alloc OP_CALLS         := 3712
+
+alloc VENDOR_INTEL     := 0x756E_6547     # "Genu"
+alloc VENDOR_AMD       := 0x6874_7541     # "Auth"
+alloc VENDOR_HYGON     := 0x6F67_7948     # "Hygo"
+
+# Before the way in is written.
+proc guess_decide() {
+    alloc most := cpu_cpuid_reg(0, 0, 0)
+    guess_vendor := cpu_cpuid_reg(0, 0, 1)
+    alloc has := __ult(most, 7) ? 0 : cpu_cpuid_reg(7, 0, 3)
+    if (has & 0x2000_0000) != 0 { guess_caps := cpu_rdmsr(MSR_CAPABILITIES) }
+    guess_empties := (has & 0x400) != 0 or (guess_caps & 0x1000_0000) != 0
+    alloc more := cpu_cpuid_reg(0x8000_0000, 0, 0)
+    alloc amd := 0
+    if __ult(more, 0x8000_0008) == 0 { amd := cpu_cpuid_reg(0x8000_0008, 0, 1) }
+    guess_forgets := (has & 0x400_0000) != 0 or (amd & 0x1000) != 0
+    if (has & 0x400_0000) != 0 {
+        guess_how := (guess_caps & 2) != 0 ? GUESS_ONCE : GUESS_EACH
+    } elif __ult(more, 0x8000_0021) == 0 {
+        if (cpu_cpuid_reg(0x8000_0021, 0, 0) & 0x100) != 0 { guess_how := GUESS_AUTO }
+    }
+    guess_asm()
+    return guess_how
+}
+
+# Each core for itself.
+proc guess_core() {
+    __poke16(GUESS_SELECTOR, SEL_KDATA)
+    if guess_how == GUESS_ONCE or guess_how == GUESS_EACH { cpu_wrmsr(MSR_GUESSES, 1) }
+    if guess_how == GUESS_AUTO { cpu_wrmsr(MSR_EFER, cpu_rdmsr(MSR_EFER) | EFER_AUTO_IBRS) }
+    return 0
+}
+
+# Thirty-two calls that nobody returns from. Whoever guesses that one does waits for good.
+proc guess_asm() {
+    # mov ecx,16; again: call next; wait: pause; lfence; jmp wait; next: call last
+    # wait: pause; lfence; jmp wait; last: dec ecx; jnz again; add rsp,256; lfence; ret
+    return cpu_asm(OP_CALLS, "b910000000 e807000000 f390 0faee8 ebf9 e807000000 f390 0faee8 ebf9 ffc9 75e4 4881c400010000 0faee8 c3")
+}
+
+# The way in from ring 3, when all registers are kept. Returns where the next instruction goes.
+proc guess_asm_in(p) {
+    if guess_how != GUESS_EACH { return p }
+    # mov ecx,MSR_GUESSES; mov eax,1; xor edx,edx; wrmsr
+    return cpu_asm(p - CPU_OPS, "b948000000 b801000000 31d2 0f30")
+}
+
+# The way out to ring 3, before the registers are back.
+proc guess_asm_out(p) {
+    # mov ecx,MSR_GUESSES; xor eax,eax; xor edx,edx; wrmsr
+    if guess_how == GUESS_EACH { p := cpu_asm(p - CPU_OPS, "b948000000 31c0 31d2 0f30") }
+    # verw [GUESS_SELECTOR]
+    if guess_empties { p := cpu_asm_to(cpu_asm(p - CPU_OPS, "0f002d"), GUESS_SELECTOR, 0) }
+    return p
+}
+
+# This core goes on with the memory of another program, or of none. Interrupts are off.
+proc guess_other(core, task) {
+    __icall0(CPU_OPS + OP_CALLS)
+    alloc p := __peek64(task + TASK_PROC)
+    if guess_forgets == 0 or p == 0 { return 0 }
+    alloc who := __peek64(p + P_UID) + 1
+    alloc last := gate_at(core) + GATE_WHO
+    if __peek64(last) != who {
+        __poke64(last, who)
+        cpu_wrmsr(MSR_FORGET, 1)
+    }
+    return 0
+}
+
+# === What Is Done ===========================================================
+
+# /sys/devices/system/cpu/vulnerabilities/..., in the words that Linux has for it.
+proc guess_text(t, name) {
+    alloc amd := guess_vendor == VENDOR_AMD or guess_vendor == VENDOR_HYGON
+    if cstr_eq_omg(name, "meltdown") != 0 {
+        if apart_on != 0 { return text_line(t, "Mitigation: PTI") }
+        return text_line(t, apart_needed() ? "Vulnerable" : "Not affected")
+    }
+    if cstr_eq_omg(name, "l1tf") != 0 {
+        return text_line(t, apart_needed() ? "Mitigation: PTE Inversion" : "Not affected")
+    }
+    if cstr_eq_omg(name, "mds") != 0 {
+        if amd or (guess_caps & 0x20) != 0 { return text_line(t, "Not affected") }
+        return text_line(t, guess_empties ? "Mitigation: Clear CPU buffers; SMT vulnerable" : "Vulnerable")
+    }
+    if cstr_eq_omg(name, "spectre_v1") != 0 { return text_line(t, "Vulnerable") }
+    if cstr_eq_omg(name, "spectre_v2") != 0 {
+        if guess_how == GUESS_NONE {
+            text_say(t, "Vulnerable")
+        } elif guess_how == GUESS_EACH {
+            text_say(t, "Mitigation: IBRS")
+        } else {
+            text_say(t, "Mitigation: Enhanced / Automatic IBRS")
+        }
+        if guess_forgets { text_say(t, "; IBPB: conditional") }
+        return text_line(t, "; RSB filling")
+    }
+    return 0 - ENOENT
+}
