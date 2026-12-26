@@ -21,7 +21,7 @@ process_check() {
     shift 2
     # A short path, because the path of a socket has 107 bytes at most.
     local dir
-    dir=$(mktemp -d "${TMPDIR:-/tmp}/omgp.XXXXXX")
+    dir=$(cd "$(mktemp -d "${TMPDIR:-/tmp}/omgp.XXXXXX")" && pwd -P)
     [ -n "$OMG_WINDOWS" ] && command -v cygpath >/dev/null 2>&1 && dir=$(cygpath -m "$dir")
     # With nothing masked, a file has the permissions its program gave it.
     # Into a file: a child that is left over would hold a pipe open.
@@ -78,7 +78,7 @@ process_suite() {
         [ "$target" = c ] && { [ -z "$(omg_c_compiler)" ] || [ "$(omg_default_target)" = c ]; } && continue
         label="${target:+through C}"
         "$OMG_NATIVE" --build tests/process/race_test.omg "$PROC_W/race$target" ${target:+--target $target} >/dev/null 2>&1
-        dir=$(mktemp -d "${TMPDIR:-/tmp}/omgp.XXXXXX")
+        dir=$(cd "$(mktemp -d "${TMPDIR:-/tmp}/omgp.XXXXXX")" && pwd -P)
         # Each one that does not get the name has called who has it. Three
         # times 40 calls fit into anybody's queue: with a full one, the
         # program that listens would wait for itself.
@@ -101,7 +101,7 @@ process_suite() {
         [ "$target" = c ] && [ -z "$(omg_c_compiler)" ] && continue
         label="${target:+through C}"
         "$OMG_NATIVE" --build tests/process/busy_test.omg "$PROC_W/busy$target" ${target:+--target $target} >/dev/null 2>&1
-        dir=$(mktemp -d "${TMPDIR:-/tmp}/omgp.XXXXXX")
+        dir=$(cd "$(mktemp -d "${TMPDIR:-/tmp}/omgp.XXXXXX")" && pwd -P)
         assert_eq "a server that does not answer keeps its name (${label:-built})" "in use" \
             "$(within 20 "$PROC_W/busy$target" "$dir/name.sock" 2>&1)"
         rm -rf "$dir"
