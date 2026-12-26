@@ -1,4 +1,4 @@
-<!-- Translated from English page 654df2c0. -->
+<!-- Translated from English page cd50ace4. -->
 
 # Wenn etwas schiefgeht
 
@@ -35,6 +35,7 @@ Die Seite „Netzwerk“ der Einstellungen sagt, was der Computer weiß. Im Term
 
 - `card none`: Es gibt keine Netzwerkkarte oder eine, die OMG OS nicht kennt.
 - `link down`: Sehen Sie nach dem Kabel.
+- WLAN: [omg-wifi](../commands/omg-wifi.md) sagt, wie es steht und was zuletzt schiefging.
 - `state asking`: Der Router hat noch keine Adresse vergeben. Ist er an?
 - `state taken`: Ein anderer Computer hat die Adresse, die von Hand eingetippt wurde.
 - Eine Seite geht mit ihrem Namen nicht auf, andere aber doch: Der Server ist weg, nicht Ihr

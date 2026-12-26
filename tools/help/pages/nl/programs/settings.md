@@ -1,4 +1,4 @@
-<!-- Translated from English page 785e1e64. -->
+<!-- Translated from English page 049a1ab5. -->
 
 # Instellingen
 
@@ -12,7 +12,8 @@ geluid, het netwerk en de mensen.
 - **Toetsenbord**: wat er op uw toetsen staat, en programma’s die de logotoets start
 - **Datum en tijd**: 24 of 12 uur, en uw plaats
 - **Geluid**: hoe hard, voor alles en voor elk programma dat iets afspeelt
-- **Netwerk**: hoe de computer verbonden is; het adres komt van de router, of u typt het
+- **Netwerk**: hoe de computer verbonden is, en de draadloze netwerken; het adres komt van de
+  router, of u typt het
 - **Mensen**: uw naam en wachtwoord, en wie de computer nog meer gebruikt
 - **Versleutelde schijf**: de wachtwoorden die de schijf openen als de computer start, en een
   herstelsleutel. Alleen als de bestanden versleuteld zijn

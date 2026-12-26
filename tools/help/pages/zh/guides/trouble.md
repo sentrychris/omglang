@@ -1,4 +1,4 @@
-<!-- Translated from English page 654df2c0. -->
+<!-- Translated from English page cd50ace4. -->
 
 # 出问题时
 
@@ -28,6 +28,7 @@
 
 - `card none`: 没有网卡，或者是 OMG OS 不认识的网卡。
 - `link down`: 请检查网线。
+- Wi-Fi：[omg-wifi](../commands/omg-wifi.md) 会说明当前状态，以及上次出了什么问题。
 - `state asking`: 路由器还没有分配地址。它开着吗？
 - `state taken`: 手动输入的地址已被另一台计算机使用。
 - 某个网页用名称打不开，但其他网页可以: 问题在服务器，而不是您的网络。

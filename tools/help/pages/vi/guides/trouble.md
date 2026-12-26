@@ -1,4 +1,4 @@
-<!-- Translated from English page 654df2c0. -->
+<!-- Translated from English page cd50ace4. -->
 
 # Khi có gì đó không ổn
 
@@ -30,6 +30,7 @@ Trang “Mạng” trong cài đặt nói những gì máy tính biết. Trong c
 
 - `card none`: không có cạc mạng, hoặc OMG OS không biết cạc đó.
 - `link down`: hãy xem lại dây cáp.
+- Wi-Fi: [omg-wifi](../commands/omg-wifi.md) cho biết tình trạng và lần gần nhất đã hỏng ở đâu.
 - `state asking`: bộ định tuyến chưa cấp địa chỉ. Nó có đang bật không?
 - `state taken`: một máy tính khác đang có địa chỉ được gõ bằng tay.
 - Một trang không mở được bằng tên, nhưng các trang khác thì được: do máy chủ, không phải do mạng của bạn.
