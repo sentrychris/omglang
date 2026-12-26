@@ -19,6 +19,8 @@
 #   --layout NAME     what is printed on the keys: us, gb, de, fr and more; what the
 #                     user has chosen in the settings goes before
 #   --devices DIR     with --screen: DIR/dev/fb0 and so on, for tests
+#   --usb DIR         where Braille displays are looked for, as omg-reader has it: the
+#                     system for a server with --screen, and nowhere for others if left out
 #   --reader PROGRAM  what reads the screen aloud when the user wants that, with
 #                     its options: omg-reader beside this program if left out
 #   --aloud on        read it aloud, or `off`: this changes the settings
@@ -40,6 +42,8 @@ import "zoom.omg" as zoom
 import "requests.omg" as requests
 import "pulse.omg" as pulse
 import "reader.omg" as reader
+import "../../braille/displays/display.omg" as displays
+import "../../usb/lib/devices.omg" as plugged
 import "clipboard.omg" as clipboard
 import "selections.omg" as selections
 import "keyboard.omg" as keyboard
@@ -51,10 +55,10 @@ import "devices.omg" as devices
 
 alloc FRAME := 8                     # the least time between two pictures, in ms
 
-alloc opt := {display: -1, w: 1024, h: 768, kind: "none", script: false, run: [], devices: "", reader: "", reader_options: [], aloud: ""}
+alloc opt := {display: -1, w: 1024, h: 768, kind: "none", script: false, run: [], devices: "", reader: "", reader_options: [], usb: "", aloud: ""}
 
 proc usage(why) {
-    exit_with_error(f"omg-desktop: {why}\nusage: omg-desktop [--window | --screen] [--size WxH] [--display N] [--layout NAME] [--reader PROGRAM] [--aloud on|off] [--script FILE] [--run COMMAND ... | --session COMMAND ...]")
+    exit_with_error(f"omg-desktop: {why}\nusage: omg-desktop [--window | --screen] [--size WxH] [--display N] [--layout NAME] [--reader PROGRAM] [--usb DIR] [--aloud on|off] [--script FILE] [--run COMMAND ... | --session COMMAND ...]")
 }
 
 proc number(text, low, high) {
@@ -92,6 +96,8 @@ proc read_options() {
             keyboard.use(v)
         } elif a == "--devices" {
             opt.devices := v
+        } elif a == "--usb" {
+            opt.usb := v
         } elif a == "--reader" {
             alloc words := [x for x in str.split(v, " ") if x != ""]
             if length(words) == 0 { usage("--reader needs a program") }
@@ -164,17 +170,40 @@ proc start(command, secret) {
     return none
 }
 
-# The program that reads the screen aloud runs while the user wants it to
-# (reader.omg). When it crashes it is started again, and less and less soon.
+# The program that reads the screen aloud runs while the user wants it to, or has a
+# Braille display (reader.omg). When it crashes it is started again, and less and less
+# soon.
 alloc helper := {process: none, again: 0, since: 0, delay: 500, ending: 0}
 alloc LAST_WORDS := 5000             # ms that it has to say that it ends
+
+# Is there a display? What is plugged in is looked at every second, and one that comes
+# back within some seconds has a bad plug.
+alloc touch := {looked: 0, mark: "", there: false, gone: 0}
+alloc LET_GO := 5000
+
+proc has_display(now) {
+    if not wish.braille or opt.usb == "" and opt.kind != "screen" { return false }
+    if now - touch.looked >= 1000 or now < touch.looked {
+        touch.looked := now
+        alloc [where, files] := opt.usb == "" ? [plugged.WHERE, plugged.FILES] : [opt.usb + "/sys", opt.usb + "/dev"]
+        alloc mark := plugged.mark_at(where)
+        if mark != touch.mark {
+            touch.mark := mark
+            alloc found := displays.may_have(where, files)
+            if touch.there and not found { touch.gone := now }
+            touch.there := found
+        }
+    }
+    return touch.there or touch.gone > 0 and now - touch.gone < LET_GO
+}
+proc wants_reader(now) { return wish.reader or has_display(now) }
 
 proc keep_reader(secret, now) {
     if helper.process != none {
         if process_wait(helper.process, 0) == none {
             if helper.ending > 0 {
                 if now - helper.ending > LAST_WORDS { process_stop(helper.process, true) }
-            } elif not wish.reader {
+            } elif not wants_reader(now) {
                 helper.ending := now
                 process_stop(helper.process, false)
             }
@@ -185,11 +214,13 @@ proc keep_reader(secret, now) {
         helper.delay := now - helper.since > 10000 ? 500 : (helper.delay < 16000 ? helper.delay * 2 : 16000)
         helper.again := now + helper.delay
     }
-    if not wish.reader or now < helper.again { return none }
+    if not wants_reader(now) or now < helper.again { return none }
     helper.since := now
     helper.again := now + helper.delay
     try {
-        helper.process := process_start([opt.reader, *opt.reader_options], {
+        alloc more := opt.usb != "" ? ["--usb", opt.usb] : (opt.kind == "screen" ? ["--braille"] : [])
+        reader.aloud(wish.reader)
+        helper.process := process_start([opt.reader, *opt.reader_options, *more], {
             env: {"DISPLAY": f":{opt.display}", "XAUTHORITY": secret, "OMG_READER": reader.fresh_key()}
         }).process
     } except e {
@@ -202,6 +233,7 @@ proc keep_reader(secret, now) {
 # so tomorrow; where that cannot be, it is so for now.
 proc turn_reader() {
     wish.reader := not wish.reader
+    reader.aloud(wish.reader)
     helper.again := 0
     helper.delay := 500
     try { settings.put(wish.file, "reader", wish.reader) } except e { }
@@ -313,7 +345,7 @@ proc listen() {
 
 # What the user wants (../settings.omg): scale, theme, keyboard. We look
 # at the file every second, as the shell does.
-alloc wish := {file: settings.file(), seen: none, looked: 0, layout: "", magnifier: 1.0, reader: false, told: none}
+alloc wish := {file: settings.file(), seen: none, looked: 0, layout: "", magnifier: 1.0, reader: false, braille: true, told: none}
 
 proc look_at_settings(now) {
     if now - wish.looked < 1000 and now >= wish.looked { return none }
@@ -331,7 +363,9 @@ proc look_at_settings(now) {
     if s.reader != wish.told {
         wish.told := s.reader
         wish.reader := s.reader
+        reader.aloud(wish.reader)
     }
+    wish.braille := s.braille
     if s.magnifier != wish.magnifier {
         wish.magnifier := s.magnifier
         alloc [px, py] := input.place()
@@ -418,6 +452,7 @@ proc main() {
         input.go_on(time_ms())
         clipboard.tick()
         selections.tick()
+        input.from_reader()
         requests.tick(time_ms())
         pulse.turn(time_ms())
         ask_after()
