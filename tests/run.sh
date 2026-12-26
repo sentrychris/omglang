@@ -65,6 +65,7 @@ BESIDE=(
     gba
     process
     raw
+    macos
     handheld-saves
     gdb
     os

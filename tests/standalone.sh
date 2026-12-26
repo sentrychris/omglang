@@ -37,7 +37,7 @@ if [ ! -x "$OMG_NATIVE" ]; then
 fi
 default=$(omg_default_target)
 case "$default" in
-    linux-x64|linux-arm64|windows-x64) pass "omg builds for $default by default" ;;
+    linux-*|windows-*|macos-*) pass "omg builds for $default by default" ;;
     *) fail "omg builds machine code by default" "default target: '${default:-unknown}'"; exit 1 ;;
 esac
 
@@ -102,10 +102,12 @@ for target in linux-x64 linux-arm64; do
         *) fail "--target $target writes a Linux executable" ;;
     esac
 done
+"$OMG_NATIVE" --build examples/hello_world.omg "$TMPDIR_TEST/cross-macos-arm64" --target macos-arm64 >/dev/null 2>&1
+assert_eq "--target macos-arm64 writes a macOS executable" cffaedfe "$(file_magic "$TMPDIR_TEST/cross-macos-arm64")"
 # The one for this system has to run, whichever it is.
 ran=""
 case "$default" in
-    linux-*) ran=$("$TMPDIR_TEST/cross-$default" 2>&1) ;;
+    linux-*|macos-*) ran=$("$TMPDIR_TEST/cross-$default" 2>&1) ;;
     *) ran=$("$TMPDIR_TEST/cross-win.exe" 2>&1 | tr -d '\r') ;;
 esac
 assert_eq "and the one for this system runs" "Hello, World!" "$ran"

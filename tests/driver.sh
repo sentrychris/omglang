@@ -161,7 +161,7 @@ emit args[1] + " " + between(30000000)
 exit(3)
 EOF
 case "$(omg_default_target)" in
-    linux-x64|linux-arm64|windows-x64)
+    linux-*|windows-*|macos-*)
         profile_out=$("$OMG_NATIVE" --profile --stacks "$TMPDIR_TEST/stacks.txt" "$TMPDIR_TEST/hot.omg" hello 2> "$TMPDIR_TEST/report.txt")
         profile_code=$?
         [ "$profile_code" = 3 ] || cat "$TMPDIR_TEST/report.txt"
@@ -270,7 +270,7 @@ section "Driver: omg --build --target"
 
 default_target=$(omg_default_target)
 case "$default_target" in
-    linux-x64|linux-arm64|windows-x64|c) pass "--help names the default target ($default_target)" ;;
+    linux-*|windows-*|macos-*|c) pass "--help names the default target ($default_target)" ;;
     *) fail "--help names the default target" "got: '$default_target'" ;;
 esac
 

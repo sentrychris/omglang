@@ -190,7 +190,7 @@ assert_stdout "interpreter: 100,000-deep recursion" "100000" \
 # is right about the kind and the result still has to be refused.
 section "Conformance: x86-64 strictness"
 case "$(omg_default_target)" in
-linux-x64|linux-arm64|windows-x64)
+linux-*|windows-*|macos-*)
 cat > "$CONF_DIR/strict.omg" <<'OMG'
 ;;;omg
 proc kind(err) {
