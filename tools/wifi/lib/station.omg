@@ -88,6 +88,8 @@ class Station {
         if self.scan != none {
             if then != none { append(self.scan.then, then) }
             for n in names { if not (n in self.scan.names) { append(self.scan.names, n) } }
+            # Whoever asks now wants to know what there is from now on.
+            self.scan.left := self.scan.left + [c for c in self.radio.channels if not (c in self.scan.left)]
             return none
         }
         self.scan := {left: self.radio.channels[:], names: names[:], then: then == none ? [] : [then], since: 0, home: true}
@@ -173,7 +175,11 @@ class Station {
     # `secret` has `text`, the password as bytes, or `key`, the main key of WPA2, or neither for
     # an open network.
     proc join(net, secret) {
-        if self.scan != none { return self.look([], proc() { return self.join(net, secret) }) }
+        if self.scan != none {
+            # The radio has other things to do now.
+            self.scan.left := []
+            return append(self.scan.then, proc() { return self.join(net, secret) })
+        }
         self._end()
         self.net := net
         self.secret := secret
@@ -251,8 +257,8 @@ class Station {
             return self._ask(proc() { return self._auth(3, 2, 0, self.sae.confirm()) })
         }
         if step == 2 and self.step == 2 {
-            if status != 0 { return self._fail("the password is wrong", "password") }
-            if not self.sae.confirmed(body) { return self._fail("the password is wrong", "password") }
+            if status != 0 { return self._fail(security.WRONG, "password") }
+            if not self.sae.confirmed(body) { return self._fail(security.WRONG, "password") }
             self.pmk := self.sae.pmk
             return self._assoc()
         }
@@ -283,9 +289,17 @@ class Station {
         if self.way == none { return self._up() }
         self.state := "keys"
         if self.pmk == none { self.pmk := has_key(self.secret, "key") ? self.secret.key : security.main_key(self.secret.text, self.net.name) }
-        self.asking := self.at(SHAKE, proc() { return self._fail("the access point does not go on, perhaps the password is wrong", "password") })
+        self.arrived := 0
+        self.asking := self.at(SHAKE, proc() { return self._unproven() })
         self.shake := security.Handshake(self.pmk, self.way, self.radio.address, self.net.address, self.said, [self.net.rsn, self.net.rsnx], self)
         return none
+    }
+
+    # The access point does not go on. That is what they do when the password is wrong, but also
+    # when they do not hear us. Whoever hears our proof and wants another one says that it is wrong.
+    proc _unproven() {
+        alloc wrong := self.shake.keys == none and (self.arrived >= 2 or self.arrived == 0 and self.shake.wrong > 2)
+        return wrong ? self._fail(security.WRONG, "password") : self._fail("the access point does not go on, perhaps it is too far away", "away")
     }
 
     # For the handshake. What it says goes the way that the question came: before the access
@@ -411,7 +425,11 @@ class Station {
         self.said_at := jobs.now()
         self.stats.sent += 1
         alloc rate := length(to) == 0 ? self.pace.lowest : self.pace.rate(length(f))
-        return self.radio.send(f, rate, length(to) == 0 ? none : proc(there) { return self.pace.went(rate, there) })
+        return self.radio.send(f, rate, proc(there) {
+            if length(to) > 0 { return self.pace.went(rate, there) }
+            if there { self.arrived += 1 }
+            return none
+        })
     }
 
     # --- hearing --------------------------------------------------------------------
@@ -490,7 +508,8 @@ class Station {
             alloc why := bytes.read_u16_le(f, 24)
             # Anybody can send this one, unless it is locked. Then we ask the access point.
             if self.state == "up" and self.way != none and self.way.protect and not locked { return self._still_in() }
-            return self._fail(_goodbye(why, self.state == "up"), self.state == "keys" and why != 3 ? "password" : "refused")
+            if self.state == "keys" and not (why in [3, 4, 5, 8]) { return self._unproven() }
+            return self._fail(_goodbye(why), "refused")
         }
         if kind == frames.ACTION and ours and length(f) >= 26 { return self._on_action(f, locked) }
         return none
@@ -556,7 +575,7 @@ class Station {
                 self.asked_with := locked ? self.opened_with : none
                 alloc before := self.shake.done
                 alloc why := self.shake.message(e[14:], locked)
-                if why != none { return self._fail(why, "password") }
+                if why != none { return why == security.WRONG ? self._unproven() : self._fail(why, "refused") }
                 if self.shake == none { return none }
                 if self.shake.done and not before { self._up() }
                 continue
@@ -603,15 +622,15 @@ proc _sort(e) {
 # Why an access point does not want us, in words.
 proc _reason(status) {
     if status == 1 { return "the access point does not say why it refuses" }
-    if status == 15 { return "the password is wrong" }
+    if status == 15 { return security.WRONG }
     if status == 17 { return "the access point has too many others" }
     if status == 18 { return "the access point wants rates that this radio does not have" }
     if status == 31 { return "the access point wants protected management frames" }
     if status == 40 or status == 43 { return "the access point does not know this way to join" }
     return f"the access point refuses (number {status})"
 }
-proc _goodbye(why, up) {
-    if why == 2 or why == 14 or why == 15 or why == 16 { return up ? "the access point wants to begin from the start" : "the password is wrong" }
+proc _goodbye(why) {
+    if why == 2 or why == 14 or why == 15 or why == 16 { return "the access point wants to begin from the start" }
     if why == 3 or why == 8 { return "the access point switches off" }
     if why == 4 { return "the access point has heard nothing of us for too long" }
     if why == 5 { return "the access point has too many others" }
