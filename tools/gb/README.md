@@ -355,5 +355,6 @@ Everything under `tools/gb/` is written in pure OMG with zero third-party depend
 | `tools/gb/roms.omg` | The games in a file or a ZIP file: which there are, for which system, and their bytes. The handheld's program uses it. |
 | `tools/gb/png.omg` | Standalone 8-bit truecolor RGB PNG encoder (zlib stored DEFLATE + Adler-32 + CRC-32) used for `--screenshot` and `F12` captures at both `160×144` and `240×160`. |
 | `tools/gb/patch.omg` | IPS, UPS and BPS changes to a game, as translations come: `patch.apply(rom, bytes)`, in memory only |
+| `tools/gb/blend.omg` | Mixes what a game shows in every other picture only, as the slow screens of the consoles did: `blend.next(fb, dots, blend.FLICKER)` |
 | `tools/gb/cheats.omg` | Codes of GameShark, Game Genie, Action Replay, CodeBreaker and Xploder: `cheats.All(cheats.read(text), "gba")`, and `run(peek, poke)` after every picture |
 | `tools/gb/history.omg` | The last minutes of a game as saved states, of which only the differences are kept, to go back in |
