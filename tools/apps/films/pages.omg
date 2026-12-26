@@ -1,0 +1,536 @@
+;;;omg
+
+# tools/apps/films/pages.omg
+#
+# What the window of the film player shows and does, apart from films.omg so
+# that tests/films/films_test.omg can drive it with no window on a screen:
+#
+#     alloc f := pages.Films(win, {helper: own.again(args), language: "en", speaker: engine.Speaker()})
+#     win.show(f.root)
+#     f.open("/home/ada/holiday.mkv")
+
+import "../../ui/core.omg" as core
+import "../../ui/files.omg" as places
+import "../../ui/menus.omg" as menus
+import "../../ui/theme.omg" as theme
+import "../../ui/ui.omg" as ui
+import "../../video/film.omg" as film
+import "../../video/words.omg" as words
+import "../files/sys.omg" as sys
+import "engine.omg" as engine
+import "signs.omg" as signs
+import "stage.omg" as stage
+import "state.omg" as state
+import "tongues.omg" as tongues
+
+alloc NAME := "Films"
+alloc SAID := 6000                     # ms that a message stays
+alloc QUIET := 2500                    # ms without the pointer after which the buttons go, in full screen
+alloc AWAKE := 30000                   # ms after which the screen is told again that somebody watches
+alloc SECOND := 1000000
+# Sizes of the subtitles
+alloc SIZES := [["Small", 0.75], ["Normal", 1.0], ["Large", 1.3], ["Very large", 1.7]]
+
+proc time_text(seconds) {
+    alloc n := seconds < 0 ? 0 : seconds
+    if n < 3600 { return f"{n // 60}:{two(n % 60)}" }
+    return f"{n // 3600}:{two(n // 60 % 60)}:{two(n % 60)}"
+}
+proc two(n) { return n < 10 ? f"0{n}" : f"{n}" }
+
+class Films {
+    proc init(win, o) {
+        self.win := win
+        self.helper := o.helper
+        self.speaker := o.speaker
+        self.language := o.language
+        self.film := none
+        self.path := ""
+        self.full := false
+        self.seen_troubles := 0
+        self.said_until := 0
+        self.moved := 0                # when the pointer was moved last
+        self.stirred := 0              # when the screen was told that somebody is there
+        self.kept_at := 0              # when the place in the film was written down last
+        self.pressed := 0              # a click that may become a double one
+        self.asks_file := ui.open_file
+        self.over := false
+        self.timer := 0
+        alloc kept := state.load()
+        self.volume_at := kept.volume
+        self.muted := false
+        self.make()
+        self.screen.size := kept.size
+        self.win.on_close := proc() { self.leave() }
+        self.fit()
+        self.turn()
+    }
+
+    # --- what is in the window ---
+
+    proc make() {
+        self.screen := stage.Screen("The film")
+        self.screen.on_click := proc(clicks) { self.click(clicks) }
+        self.screen.on_wheel := proc(turn) { self.louder(turn * 5) }
+        self.screen.on_move := proc() { self.stir() }
+        self.screen.menu := proc() { return self.items() }
+        self.screen.takes := {
+            offer: proc(k, load, part, held) { return load.kind == "paths" and length(load.data) > 0 ? "Play" : "" },
+            take: proc(k, load, part, held) { return self.given(load.data[0]) },
+            wait: none
+        }
+
+        self.play := ui.set(ui.Button("", proc() { self.toggle() }), {icon: "play", icon_size: 20, flat: true, tip: "Play"})
+        self.back := ui.set(ui.Button("", proc() { self.skip(-10) }), {icon: "back-10", icon_size: 20, flat: true, tip: "10 seconds back"})
+        self.on := ui.set(ui.Button("", proc() { self.skip(10) }), {icon: "on-10", icon_size: 20, flat: true, tip: "10 seconds on"})
+        self.time := ui.set(ui.Label("0:00"), {kind: "small", place: "end", width: 48})
+        self.line := stage.Timeline("Place in the film")
+        self.line.on_look := proc(ms) { self.look(ms) }
+        self.line.on_seek := proc(ms) { self.seek(ms * 1000) }
+        self.line.shows := proc(ms) { return time_text(ms // 1000) }
+        self.length := ui.set(ui.Label("0:00"), {kind: "small", color: "muted", width: 48})
+        self.quiet := ui.set(ui.Button("", proc() { self.mute() }), {icon: "sound", flat: true, tip: "Mute"})
+        self.volume := ui.set(ui.Slider("Volume", 0, 100, self.volume_at, proc(v) { self.set_volume(v) }), {step: 1, width: 80})
+        self.volume.shows := proc(v) { return f"{v} %" }
+        self.texts := ui.set(ui.Button("", proc() { self.below(self.texts, self.text_items()) }), {icon: "subtitles", flat: true, tip: "Subtitles"})
+        self.more := ui.set(ui.Button("", proc() { self.below(self.more, self.items()) }), {icon: "menu", flat: true, tip: "More"})
+        self.wide := ui.set(ui.Button("", proc() { self.set_full(not self.full) }), {icon: "full", flat: true, tip: "Full screen"})
+        self.says := ui.set(ui.Label(""), {grow: 1, role: "status", wrap: true, widest: 420})
+        self.shut := ui.set(ui.Button("", proc() { self.say("") }), {icon: "close", flat: true, tip: "Close"})
+        self.panel := ui.set(ui.Box(ui.set(ui.Row([self.says, self.shut]), {gap: 8})), {pad: 6, fill: "head", framed: true, shown: false})
+        self.bar := ui.set(ui.Box(ui.set(ui.Row([
+            self.play, self.back, self.on, self.time, self.line, self.length, self.quiet, self.volume, self.texts, self.more, self.wide
+            ]), {gap: 4})), {pad: 5, fill: "head"})
+        self.root := stage.Stage(self.screen, self.panel, self.bar)
+
+        for [key, fn] in [
+            ["Space", proc() { self.toggle() }], ["K", proc() { self.toggle() }],
+            ["Left", proc() { self.skip(-5) }], ["Right", proc() { self.skip(5) }],
+            ["Shift+Left", proc() { self.skip(-60) }], ["Shift+Right", proc() { self.skip(60) }],
+            ["J", proc() { self.skip(-10) }], ["L", proc() { self.skip(10) }],
+            ["Up", proc() { self.louder(5) }], ["Down", proc() { self.louder(-5) }],
+            ["M", proc() { self.mute() }], ["F", proc() { self.set_full(not self.full) }], ["F11", proc() { self.set_full(not self.full) }],
+            ["Escape", proc() { self.set_full(false) }], ["Home", proc() { self.seek(0) }],
+            [".", proc() { self.one(true) }], [",", proc() { self.one(false) }],
+            ["S", proc() { self.next_text() }], ["A", proc() { self.next_sound() }],
+            ["Ctrl+O", proc() { self.ask() }], ["O", proc() { self.ask() }], ["Ctrl+Q", proc() { self.finish() }], ["Q", proc() { self.finish() }]
+        ] { self.win.shortcut(key, fn) }
+        self.win.on_resize := proc(w, h) { self.resized() }
+        return none
+    }
+
+    # A narrow window has no room for everything.
+    proc fit() {
+        alloc w := self.win.w / theme.now.scale
+        self.volume.show(w >= 560)
+        self.back.show(w >= 480)
+        self.on.show(w >= 480)
+        self.texts.show(w >= 420)
+        self.length.show(w >= 380)
+        alloc some := self.film != none
+        for k in [self.play, self.back, self.on, self.line, self.texts] { k.enable(some) }
+        return none
+    }
+
+    proc below(button, items) { return menus.open_at(self.win, items, button.x, button.y + button.h) }
+
+    proc items() {
+        alloc some := self.film != none
+        return [
+            ui.set(ui.item("Open a film...", "Ctrl+O", proc() { self.ask() }), {icon: "open"}),
+            ui.line(),
+            ui.set(ui.item(some and self.film.playing ? "Pause" : "Play", "Space", proc() { self.toggle() }), {icon: some and self.film.playing ? "pause" : "play", enabled: some}),
+            ui.set(ui.item("1 minute on", "Shift+Right", proc() { self.skip(60) }), {enabled: some}),
+            ui.set(ui.item("1 minute back", "Shift+Left", proc() { self.skip(-60) }), {enabled: some}),
+            ui.set(ui.item("Next picture", ".", proc() { self.one(true) }), {enabled: some and self.film.video != false}),
+            ui.set(ui.item("Previous picture", ",", proc() { self.one(false) }), {enabled: some and self.film.video != false}),
+            ui.line(),
+            ui.set(ui.more("Sound", self.sound_items()), {enabled: some}),
+            ui.set(ui.more("Subtitles", self.text_items()), {enabled: some}),
+            ui.set(ui.more("Turn the picture", [self.turn_item(0, "As it is"), self.turn_item(90, "To the right"), self.turn_item(180, "Upside down"), self.turn_item(270, "To the left")]), {enabled: some and self.film.video != false}),
+            ui.line(),
+            ui.set(ui.item("About this film", "", proc() { self.about() }), {icon: "info", enabled: some}),
+            ui.set(ui.item("Full screen", "F", proc() { self.set_full(not self.full) }), {on: self.full})
+        ]
+    }
+    proc turn_item(by, name) {
+        alloc own := self.film == none or self.film.video == false ? 0 : self.film.video.turned
+        return ui.set(ui.item(name, "", proc() { self.screen.turned := (own + by) % 360 self.screen.redo() }), {on: self.screen.turned == (own + by) % 360})
+    }
+    proc sound_items() {
+        if self.film == none { return [] }
+        alloc out := []
+        for i, t in self.film.sounds { append(out, self.sound_item(t, i)) }
+        append(out, ui.set(ui.item("No sound", "", proc() { self.film.choose_sound(none) }), {on: self.film.sound == none}))
+        return out
+    }
+    proc sound_item(t, i) {
+        return ui.set(ui.item(self.sound_name(t, i), "", proc() { self.film.choose_sound(t) }), {on: self.film.sound != none and self.film.sound.id == t.id})
+    }
+    proc sound_name(t, i) {
+        alloc n := tongues.name(t.language, t.name)
+        return n == "" ? f"Track {i + 1}" : n
+    }
+    proc text_items() {
+        if self.film == none { return [] }
+        alloc f := self.film
+        alloc out := [ui.set(ui.item("None", "", proc() { self.show_text(none) }), {on: f.text == none})]
+        for i, t in f.texts { append(out, self.text_item(t, i)) }
+        append(out, ui.line())
+        append(out, ui.item("From a file...", "", proc() { self.ask_text() }))
+        append(out, ui.more("Size", [self.size_item(s) for s in SIZES]))
+        return out
+    }
+    proc text_item(t, i) {
+        alloc f := self.film
+        return ui.set(ui.item(self.text_name(t, i), "", proc() { self.show_text(t) }), {on: f.text != none and f.text.id == t.id and f.text.path == t.path})
+    }
+    proc text_name(t, i) { return t.name == "" ? f"Subtitles {i + 1}" : t.name }
+    proc size_item(s) {
+        return ui.set(ui.item(s[0], "", proc() {
+            self.screen.size := s[1]
+            self.screen.redo()
+            state.set("size", s[1])
+        }), {on: self.screen.size == s[1]})
+    }
+
+    # --- a film ---
+
+    proc ask() {
+        alloc kinds := [["Films", ["." + e for e in film.ENDS]], ["All files", []]]
+        alloc folder := self.path == "" ? sys.join(places.home(), "Videos") : sys.parent(self.path)
+        self.asks_file(self.win, {title: "Open a film", folder: is_dir(folder) ? folder : "", kinds: kinds}, proc(path) { self.open(path) })
+        return none
+    }
+    proc ask_text() {
+        if self.film == none { return none }
+        self.asks_file(self.win, {title: "Open subtitles", folder: sys.parent(self.path), kinds: [["Subtitles", ["." + e for e in words.ENDS]], ["All files", []]]}, proc(path) { self.film.add_text(path) })
+        return none
+    }
+    # A file that was dropped here.
+    proc given(path) {
+        alloc end := tongues.small(sys.stem(sys.leaf(path))[1])
+        if self.film != none and end[1:] in words.ENDS { return self.film.add_text(path) }
+        return self.open(path)
+    }
+
+    proc open(path) {
+        self.close()
+        self.say("")
+        self.path := path
+        try {
+            self.film := engine.Film(path, self.helper, self.speaker, self.language)
+        } except e {
+            self.film := none
+            self.path := ""
+            self.fit()
+            self.win.set_title(NAME)
+            return self.say(f"{sys.leaf(path)}: {why(e, path)}")
+        }
+        alloc f := self.film
+        self.seen_troubles := 0
+        f.set_volume(self.muted ? 0 : self.volume_at)
+        self.screen.turned := f.video == false ? 0 : f.video.turned
+        self.screen.set_picture(none)
+        self.win.set_title(f"{f.file.title == "" ? sys.stem(sys.leaf(path))[0] : f.file.title} - {NAME}")
+        self.length.set_text(time_text(f.length // SECOND))
+        self.fit()
+        alloc at := state.place(path)
+        if at > 0 and at < f.length {
+            f.seek(at, false)
+            self.say(f"It goes on where you stopped. Press Home for the beginning.")
+        }
+        f.go_on()
+        self.tell()
+        self.win.set_focus(self.screen)
+        return self.again(1)
+    }
+
+    # Write down where the user was, and forget the film.
+    proc close() {
+        if self.film == none { return none }
+        self.keep()
+        self.film.close()
+        self.film := none
+        self.screen.set_cues([])
+        return none
+    }
+    proc keep() {
+        alloc f := self.film
+        if f == none { return none }
+        alloc at := f.now()
+        self.kept_at := self.win.now()
+        # neither the first moments nor the names at the end are a place to go back to
+        alloc near := f.length > 0 and at > f.length - f.length // 20
+        return state.keep(self.path, f.length < 120 * SECOND or at < 20 * SECOND or near or f.ended ? 0 : at)
+    }
+    proc leave() {
+        if self.over { return none }
+        self.over := true
+        if self.timer != 0 { self.win.cancel(self.timer) }
+        return self.close()
+    }
+    proc finish() {
+        self.leave()
+        return self.win.quit()
+    }
+
+    # --- what the user does ---
+
+    proc toggle() {
+        if self.film == none { return self.ask() }
+        self.film.toggle()
+        self.stir()
+        self.tell()
+        return self.again(1)
+    }
+    # One click holds the film, two fill the screen. Nobody knows at the first
+    # whether there is another one, so it waits a little.
+    proc click(clicks) {
+        if self.pressed != 0 { self.win.cancel(self.pressed) }
+        self.pressed := 0
+        if clicks >= 2 { return self.set_full(not self.full) }
+        self.pressed := self.win.after(300, proc() {
+            self.pressed := 0
+            if self.film != none { self.toggle() }
+        })
+        return none
+    }
+    proc seek(us) {
+        if self.film == none { return none }
+        self.film.seek(us, false)
+        self.tell()
+        return self.again(1)
+    }
+    proc look(ms) {
+        if self.film == none { return none }
+        self.film.seek(ms * 1000, true)
+        self.time.set_text(time_text(ms // 1000))
+        return self.again(1)
+    }
+    proc skip(seconds) {
+        if self.film == none { return none }
+        self.stir()
+        return self.seek(self.film.now() + seconds * SECOND)
+    }
+    proc one(on) {
+        if self.film == none { return none }
+        if on { self.film.step_on() } else { self.film.step_back() }
+        self.tell()
+        return self.again(1)
+    }
+    proc set_volume(v) {
+        self.volume_at := v
+        self.muted := false
+        if self.film != none { self.film.set_volume(v) }
+        state.set("volume", v)
+        return self.tell()
+    }
+    proc louder(by) {
+        alloc v := self.volume_at + by
+        self.set_volume(v < 0 ? 0 : v > 100 ? 100 : v)
+        self.volume.set_at(self.volume_at)
+        self.stir()
+        return none
+    }
+    proc mute() {
+        self.muted := not self.muted
+        if self.film != none { self.film.set_volume(self.muted ? 0 : self.volume_at) }
+        return self.tell()
+    }
+    proc show_text(t) {
+        self.film.show_text(t)
+        return self.show_cues()
+    }
+    proc next_text() {
+        alloc f := self.film
+        if f == none { return none }
+        if length(f.texts) == 0 { return self.say("This film has no subtitles.") }
+        alloc at := -1
+        for i, t in f.texts { if f.text != none and t.id == f.text.id and t.path == f.text.path { at := i } }
+        at += 1
+        if at == length(f.texts) {
+            self.show_text(none)
+            return self.say("Subtitles: None")
+        }
+        self.show_text(f.texts[at])
+        return self.say(f"Subtitles: {self.text_name(f.texts[at], at)}")
+    }
+    proc next_sound() {
+        alloc f := self.film
+        if f == none or length(f.sounds) < 2 { return none }
+        alloc at := -1
+        for i, t in f.sounds { if f.sound != none and t.id == f.sound.id { at := i } }
+        at := (at + 1) % length(f.sounds)
+        f.choose_sound(f.sounds[at])
+        return self.say(f"Sound: {self.sound_name(f.sounds[at], at)}")
+    }
+
+    proc about() {
+        alloc f := self.film
+        alloc rows := [["File", self.path], ["Length", time_text(f.length // SECOND)]]
+        for t in f.file.tracks {
+            if t.kind == "video" { append(rows, ["Pictures", f"{engine.called(t)}, {t.width} × {t.height}"]) }
+        }
+        for i, t in f.sounds {
+            alloc many := t.channels == 1 ? "one channel" : t.channels == 2 ? "stereo" : f"{t.channels} channels"
+            append(rows, ["Sound", f"{self.sound_name(t, i)}: {engine.called(t)}, {many}, {t.rate} Hz"])
+        }
+        for i, t in f.texts { append(rows, ["Subtitles", self.text_name(t, i)]) }
+        alloc grid := ui.set(ui.Grid([[ui.set(ui.Label(r[0]), {color: "muted"}), ui.set(ui.Label(r[1]), {wrap: true, widest: 420})] for r in rows]), {columns: [0, 1]})
+        ui.dialog(self.win, "About this film", grid, [["Close", none, "primary"]], none)
+        return none
+    }
+
+    # --- full screen ---
+
+    proc set_full(yes) {
+        if yes == self.full { return none }
+        if not self.win.set_full(yes) { return self.say("A window cannot fill the screen on this system.") }
+        return self.shape(yes)
+    }
+    proc shape(yes) {
+        self.full := yes
+        self.root.full := yes
+        self.wide.icon := yes ? "small" : "full"
+        self.wide.tip := yes ? "Back to the window" : "Full screen"
+        self.stir()
+        self.root.changed()
+        return none
+    }
+    proc resized() {
+        # the desktop has ways of its own to fill the screen, and to end it
+        alloc yes := self.win.is_full()
+        if yes != self.full and self.win.open { self.shape(yes) }
+        self.fit()
+        return none
+    }
+
+    # The user is there: show the buttons and the pointer.
+    proc stir() {
+        self.moved := self.win.now()
+        if not self.bar.shown {
+            self.bar.show(true)
+            self.root.changed()
+        }
+        self.hide_pointer(false)
+        return none
+    }
+    proc hide_pointer(yes) {
+        if self.screen.hidden == yes { return none }
+        self.screen.hidden := yes
+        self.win.set_shape(yes ? "none" : "arrow")
+        return none
+    }
+    proc unseen() {
+        if not self.full or self.film == none or not self.film.playing { return none }
+        if self.win.now() - self.moved < QUIET or length(self.win.layers) > 1 or self.line.holding or not self.screen.hot { return none }
+        if self.bar.shown {
+            self.bar.show(false)
+            self.root.changed()
+        }
+        return self.hide_pointer(true)
+    }
+
+    # --- time ---
+
+    proc say(what) {
+        self.says.set_text(what)
+        self.said_until := self.win.now() + SAID
+        if self.panel.shown != (what != "") {
+            self.panel.show(what != "")
+            self.root.changed()
+        }
+        if what != "" { self.stir() }
+        return none
+    }
+
+    # What the buttons say.
+    proc tell() {
+        alloc f := self.film
+        alloc plays := f != none and f.playing
+        alloc icon := plays ? "pause" : "play"
+        if self.play.icon != icon {
+            self.play.icon := icon
+            self.play.tip := plays ? "Pause" : "Play"
+            self.play.damage()
+        }
+        alloc sign := self.muted or self.volume_at == 0 ? "sound-off" : "sound"
+        if self.quiet.icon != sign {
+            self.quiet.icon := sign
+            self.quiet.tip := self.muted ? "Sound on" : "Mute"
+            self.quiet.damage()
+        }
+        if f == none { return none }
+        alloc at := f.now()
+        if not self.line.holding and self.bar.shown {
+            alloc text := time_text(at // SECOND)
+            if self.time.text != text { self.time.set_text(text) }
+            self.line.set_time(at // 1000, f.length // 1000)
+        }
+        return none
+    }
+
+    proc show_cues() { return self.film == none ? none : self.screen.set_cues(self.film.cues()) }
+
+    proc again(ms) {
+        if self.over { return none }
+        if self.timer != 0 { self.win.cancel(self.timer) }
+        self.timer := self.win.after(ms, proc() { self.turn() })
+        return none
+    }
+
+    # Again and again: see that the film goes on, and show what there is.
+    proc turn() {
+        if self.over { return none }
+        self.timer := 0
+        alloc now := self.win.now()
+        if self.panel.shown and now > self.said_until { self.say("") }
+        alloc f := self.film
+        if f == none { return self.again(200) }
+        alloc was := f.playing
+        alloc fresh := f.step()
+        if fresh {
+            # both at once, or the words would be drawn twice
+            self.screen.cues := f.cues()
+            self.screen.set_picture(f.picture)
+        } elif f.playing or fresh { self.show_cues() }
+        if f.troubles != self.seen_troubles {
+            self.seen_troubles := f.troubles
+            self.say(f.trouble)
+        }
+        if f.playing {
+            if now - self.stirred > AWAKE {
+                self.stirred := now
+                if self.win.open { self.win.host.awake() }
+            }
+            if now - self.kept_at > 10000 { self.keep() }
+        }
+        self.tell()
+        self.unseen()
+        if was and f.ended {
+            self.keep()
+            self.set_full(false)
+        }
+        return self.again(self.pause_for(f))
+    }
+
+    # For how many milliseconds nothing is to be done.
+    proc pause_for(f) {
+        if f.waiting or f.one { return 4 }
+        if not f.playing { return 100 }
+        if f.pictures == none { return 30 }
+        if length(f.pictures.ready) == 0 { return 5 }
+        alloc ms := (f.pictures.ready[0].at - f.now()) // 1000
+        return ms < 1 ? 1 : ms > 20 ? 20 : ms
+    }
+}
+
+# Why a file cannot be played, for people.
+proc why(e, path) {
+    if not file_exists(path) { return "The file is gone." }
+    if is_dir(path) { return "This is a folder." }
+    alloc text := f"{e}"
+    if str_find(text, "Pictures of") >= 0 or str_find(text, "Sound of") >= 0 { return engine.plain(text) }
+    return "This is not a film that can be played here."
+}

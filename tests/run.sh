@@ -57,6 +57,7 @@ BESIDE=(
     monitor
     pictures
     music
+    films
     space
     calculator
     archives
