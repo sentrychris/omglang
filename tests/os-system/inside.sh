@@ -91,10 +91,12 @@ umask 022; cp tree/private copy; ls -l copy; cp -r tree /media/ADAS_STICK/copied
 mv tree /media/ADAS_STICK/moved && echo moved; ls; mv /media/ADAS_STICK/moved back && echo back
 cat back/private back/deep/x; ls -A /media/ADAS_STICK' > /check/stick.out 2>&1
 fi
+say copied
 cd /home/ada/program
 ada /bin/sh -c 'echo "emit \"compiled here: \" + (6 * 7)" > hello.omg
 omg --build hello.omg hello > /dev/null && ./hello' > /check/hello.out
 uname -s > /check/uname.out
+say compiled
 
 # What Ada may not do
 ada /bin/sh -c '

@@ -176,6 +176,9 @@ oss_keys tab
 oss_check end "Tab goes to its buttons"
 oss_keys ret
 oss_check ended "and the program can be ended"
+oss_check copied "files are copied, also to a stick"
+oss_check compiled "a program is compiled and runs"
+oss_check heard "two programs play at once"
 oss_check playing "songs are played"
 oss_keys audionext
 oss_check "next song" "a key goes to the next one"
