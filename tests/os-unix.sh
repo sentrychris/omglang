@@ -11,9 +11,10 @@
 # it, as diff prints it: programs with the rights of their file's owner do
 # not exist there, and a directory has no size and nothing counts its links.
 #
-# Two programs run there as well: `typing` types at the shell
-# (tests/shell/typing.omg), and `swap` puts links in the way of commands
-# (tests/unix/swap.omg).
+# Other programs run there as well: `typing` types at the shell
+# (tests/shell/typing.omg), `swap` puts links in the way of commands
+# (tests/unix/swap.omg), and `vi` is the table of commands and the session on
+# a terminal of tests/vi.
 #
 #   OS_UNIX="sed awk" tests/run.sh os-unix      only these
 #
@@ -87,6 +88,12 @@ osu_machine() {
             add+=(--add "$at/swap=check/swap")
             continue
         fi
+        if [ "$name" = vi ]; then
+            "$OMG_NATIVE" --build tests/vi/screens.omg "$at/screens" > "$at/build" 2>&1 || return 1
+            "$OMG_NATIVE" --build tests/vi/commands.omg "$at/commands" > "$at/build" 2>&1 || return 1
+            add+=(--add "$at/screens=check/vi/screens" --add "$at/commands=check/vi/commands" --add tests/vi/commands.txt=check/vi/commands.txt)
+            continue
+        fi
         add+=(--add "$(osu_script "$name").sh=check/scripts/$name.sh")
         if [ "$name" = unpack ]; then add+=(--add tests/archives/packed=check/archives/packed --add tests/archives/given=check/archives/given); fi
     done
@@ -98,7 +105,7 @@ osu_machine() {
 }
 
 # Two machines beside each other, with about the same work.
-osu_one=(awk calc curl dates deep diff edit host lines list names patch ping ss sums typing unpack)
+osu_one=(awk calc curl dates deep diff edit host lines list names patch ping ss sums typing unpack vi)
 osu_two=(bytes extras find modes nc net network pages raw signals sort space swap system text traceroute wget xargs)
 if [ -n "${OS_UNIX:-}" ]; then
     read -ra osu_one <<< "$OS_UNIX"
@@ -122,6 +129,10 @@ for osu_at in one two; do
         fi
         if [ "$osu_name" = swap ]; then
             assert_eq "somebody swaps a folder for a link while rm, find, chmod and cp work" "everything as wanted" "$(cat "$osu_said")"
+            continue
+        fi
+        if [ "$osu_name" = vi ]; then
+            assert_eq "vi: what commands do, and a session on a terminal" $'125 commands\neverything as wanted' "$(cat "$osu_said")"
             continue
         fi
         diff -a "$(osu_script "$osu_name").expected" "$osu_said" > "$OSU_W/$osu_name.differs"

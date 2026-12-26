@@ -1,0 +1,328 @@
+;;;omg
+
+# tools/vi/files.omg: reading and writing files
+#
+# The lines of a file are byte lists, whatever is in them, so a file that is
+# written again has the bytes that it had, but for a last line without an
+# end, which gets one unless :set nofixendofline is there.
+
+import "state.omg" as state
+import "text.omg" as text
+import "chars.omg" as chars
+import "std/path" as path
+import "../unix/lib/cmd.omg" as cmd
+import "../unix/lib/glob.omg" as glob
+import "../lib/users.omg" as users
+
+alloc ed := state.ed
+alloc set := state.set
+alloc stop := state.stop
+
+alloc PIECE := 1048576
+
+# What is known of the file since it was read or written: {mtime, size, dev,
+# inode}, or none for one that is not there.
+alloc f := {about: none, folder: ""}
+
+# A program stays in the folder that it was started in, so after :cd names
+# are made whole here.
+proc there(file) { return f.folder == "" or file == "" or path.is_abs(file) ? file : path.join(f.folder, file) }
+
+proc enter(folder) {
+    folder := absolute(folder)
+    if not is_dir(folder) { stop(f"{folder} is no folder") }
+    # The files that are open keep their places.
+    if ed.path != "" { ed.path := absolute(ed.path) }
+    if ed.other != "" { ed.other := absolute(ed.other) }
+    ed.args := [absolute(one) for one in ed.args]
+    f.folder := folder
+}
+
+# === names ===================================================================
+
+proc home() { return env_get("HOME") ?? "" }
+
+# The name as it was typed after a command: % is this file and # the one
+# before, ~ and $NAME are what they are in a shell, a backslash takes the
+# meaning of a sign away. Returns a list, since * ? and [ can fit several.
+proc names(typed) {
+    alloc b := to_bytes(typed)
+    alloc out := []
+    alloc i := 0
+    loop i < length(b) {
+        loop i < length(b) and chars.is_blank(b[i]) { i += 1 }
+        if i >= length(b) { break }
+        alloc from := i
+        loop i < length(b) and not chars.is_blank(b[i]) { i += b[i] == 92 and i + 1 < length(b) ? 2 : 1 }
+        out := [*out, *one_name(b[from:i < length(b) ? i : length(b)])]
+    }
+    return out
+}
+
+# A single name, in which blanks are part of it, or "" if there is none.
+proc name(typed) {
+    alloc b := to_bytes(typed)
+    alloc end := length(b)
+    loop end > 0 and chars.is_blank(b[end - 1]) and not (end > 1 and b[end - 2] == 92) { end -= 1 }
+    alloc i := chars.first_sign(b)
+    if i >= end { return "" }
+    alloc found := one_name(b[i:end])
+    if length(found) > 1 { stop("More than one file has such a name") }
+    return found[0]
+}
+
+proc one_name(b) {
+    alloc out := to_bytes([])       # as an expression: what is no sign has a \ before it
+    alloc plain := to_bytes([])
+    alloc fits := false
+    alloc i := 0
+    if b[0] == 126 {
+        alloc end := 1
+        loop end < length(b) and b[end] != 47 { end += 1 }
+        alloc whose := bytes_to_string(b[1:end])
+        alloc folder := none
+        if whose == "" { folder := home() } else {
+            alloc one := users.person(users.read(""), whose)
+            if one != none { folder := one.home }
+        }
+        if folder != none and folder != "" {
+            out := quoted(to_bytes(folder))
+            plain := to_bytes(folder)
+            i := end
+        }
+    }
+    loop i < length(b) {
+        alloc c := b[i]
+        alloc more := none
+        i += 1
+        if c == 92 and i < length(b) {
+            more := to_bytes([b[i]])
+            i += 1
+        } elif c == 37 or c == 35 {
+            alloc file := c == 37 ? ed.path : ed.other
+            if file == "" { stop(c == 37 ? "There is no name for %" : "There was no other file for #") }
+            loop i + 1 < length(b) and b[i] == 58 and b[i + 1] in [104, 116, 114, 101, 112] {
+                file := part(file, b[i + 1])
+                i += 2
+            }
+            more := to_bytes(file)
+        } elif c == 36 and i < length(b) and is_letter(b[i]) {
+            alloc end := i
+            loop end < length(b) and (is_letter(b[end]) or b[end] >= 48 and b[end] <= 57) { end += 1 }
+            alloc value := env_get(bytes_to_string(b[i:end]))
+            if value == none { more := b[i - 1:end] } else { more := to_bytes(value) }
+            i := end
+        } elif c == 42 or c == 63 or c == 91 {
+            fits := true
+            append(out, c)
+            append(plain, c)
+            continue
+        } else {
+            append(out, c)
+            append(plain, c)
+            continue
+        }
+        out := out + quoted(more)
+        plain := plain + more
+    }
+    if fits {
+        alloc found := fitting(out)
+        if length(found) > 0 { return found }
+    }
+    return [bytes_to_string(plain)]
+}
+
+proc is_letter(c) { return c >= 65 and c <= 90 or c >= 97 and c <= 122 or c == 95 }
+
+proc quoted(b) {
+    alloc out := to_bytes([])
+    for c in b {
+        if c in [42, 63, 91, 93, 92] { append(out, 92) }
+        append(out, c)
+    }
+    return out
+}
+
+# %:h is the folder of the file, %:t its name in it, %:r all but the ending
+# and %:e the ending, %:p the whole path.
+proc part(file, letter) {
+    match letter {
+        case 104 {
+            alloc folder := path.dirname(file)
+            return folder == "" ? "." : folder
+        }
+        case 116 { return path.basename(file) }
+        case 112 { return absolute(file) }
+    }
+    alloc base := path.basename(file)
+    alloc dot := length(base) - 1
+    loop dot > 0 and base[dot] != "." { dot -= 1 }
+    if letter == 101 { return dot > 0 ? base[dot + 1:] : "" }
+    return dot > 0 ? file[:length(file) - (length(base) - dot)] : file
+}
+
+proc absolute(p) { return path.is_abs(p) ? path.normalize(p) : path.normalize(path.join(f.folder == "" ? current_dir : f.folder, p)) }
+
+# The files that fit, folder by folder.
+proc fitting(b) {
+    alloc parts := cmd.parts_of(b, 47)
+    alloc found := length(b) > 0 and b[0] == 47 ? ["/"] : [""]
+    for one in parts {
+        if length(one) == 0 { continue }
+        alloc next := []
+        alloc has_signs := false
+        alloc k := 0
+        loop k < length(one) {
+            if one[k] == 92 { k += 1 } elif one[k] in [42, 63, 91] { has_signs := true }
+            k += 1
+        }
+        for folder in found {
+            alloc before := folder == "" or folder == "/" ? folder : folder + "/"
+            if not has_signs {
+                alloc plain := to_bytes([])
+                k := 0
+                loop k < length(one) {
+                    if one[k] == 92 { k += 1 }
+                    append(plain, one[k])
+                    k += 1
+                }
+                alloc whole := before + bytes_to_string(plain)
+                if file_exists(there(whole)) { append(next, whole) }
+                continue
+            }
+            alloc g := glob.compile(bytes_to_string(one), false)
+            alloc entries := []
+            try { entries := read_dir(there(folder == "" ? "." : folder)) } except e { }
+            for entry in entries {
+                if entry[0] == "." and one[0] != 46 { continue }
+                if glob.fits(g, entry) { append(next, before + entry) }
+            }
+        }
+        found := next
+    }
+    return found
+}
+
+# === reading =================================================================
+
+# All bytes of a file, or of what a program says.
+proc bytes_from(h) {
+    alloc parts := []
+    loop true {
+        alloc piece := tcp_read(h, PIECE)
+        if length(piece) == 0 { break }
+        append(parts, piece)
+    }
+    return length(parts) == 0 ? to_bytes([]) : length(parts) == 1 ? parts[0] : cmd.join(parts)
+}
+
+proc about(file) {
+    alloc info := none
+    try { info := file_info(there(file), true) } except e { }
+    return info == none ? none : {mtime: info.mtime, size: info.size, dev: info.dev, inode: info.inode, mode: info.mode, kind: info.kind, special: info.special}
+}
+
+# What is in a file: {lines, bytes, ends, dos, about}; `ends` says whether
+# the last line has an end, `dos` whether all lines end in CR LF. None when
+# there is no such file.
+proc load(file) {
+    alloc info := about(file)
+    if info == none {
+        alloc why := ""
+        try { file_close(file_open(there(file), "rb")) } except e { why := cmd.why(e) }
+        if why == "" or str_find(why, "No such file") >= 0 { return none }
+        stop(f"{file}: {why}")
+    }
+    if info.kind == "dir" { stop(f"{file} is a folder") }
+    alloc b := none
+    try {
+        alloc h := file_open(there(file), "rb")
+        try { b := bytes_from(h) } finally { file_close(h) }
+    } except e {
+        stop(f"{file}: {cmd.why(e)}")
+    }
+    alloc r := into_lines(b)
+    r["about"] := info
+    return r
+}
+
+proc into_lines(b) {
+    alloc size := length(b)
+    alloc lines := []
+    alloc from := 0
+    alloc dos := size > 0
+    for i in 0..size {
+        if b[i] == 10 {
+            if dos and (i == from or b[i - 1] != 13) { dos := false }
+            append(lines, b[from:i])
+            from := i + 1
+        }
+    }
+    alloc ends := from == size
+    if not ends {
+        append(lines, b[from:])
+        if b[size - 1] != 13 { dos := dos and length(lines) > 1 }
+    }
+    if dos {
+        for n in 0..length(lines) {
+            alloc one := lines[n]
+            if length(one) > 0 and one[length(one) - 1] == 13 { lines[n] := one[:length(one) - 1] }
+        }
+    }
+    return {lines: lines, bytes: size, ends: ends, dos: dos}
+}
+
+# === writing =================================================================
+
+# The bytes of the lines a to b, in pieces.
+proc pieces(a, b, whole) {
+    alloc out := []
+    alloc end := set.fileformat == "dos" ? to_bytes([13, 10]) : to_bytes([10])
+    alloc last := whole and not set.endofline and not set.fixendofline ? b : 0
+    if a == 1 and b == 1 and text.t.empty { return out }
+    alloc parts := []
+    alloc size := 0
+    for n in a..=b {
+        alloc line := text.line(n)
+        append(parts, line)
+        if n != last { append(parts, end) }
+        size += length(line) + 2
+        if size >= PIECE or n == b {
+            append(out, cmd.join(parts))
+            parts := []
+            size := 0
+        }
+    }
+    return out
+}
+
+# Will a file of this size have room where the old one is? Finding that out
+# while it is written would leave neither the old nor the new one.
+proc has_room(file, size) {
+    alloc old := about(file)
+    if old != none and old.kind != "file" { return true }
+    try {
+        alloc folder := path.dirname(there(file))
+        alloc disk := disk_space(folder == "" ? "." : folder)
+        return disk.total == 0 or disk.free + (old == none ? 0 : old.size) >= size
+    } except e {
+        return true
+    }
+}
+
+# Writes the lines a to b into a file; `mode` is "wb" or "ab". The file keeps
+# its owner, its rights and its other names, since it is written over and not
+# replaced. Returns how many bytes there are.
+proc store(file, a, b, mode) {
+    alloc all := pieces(a, b, a == 1 and b == text.count())
+    alloc size := 0
+    for one in all { size += length(one) }
+    if mode == "wb" and not has_room(file, size) { stop(f"{file} is not written: there is no room for it on the disk") }
+    try {
+        alloc h := file_open(there(file), mode)
+        try { for one in all { cmd.write_all(h, one) } } finally { file_close(h) }
+    } except e {
+        stop(f"{file} is not written: {cmd.why(e)}")
+    }
+    return size
+}

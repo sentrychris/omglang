@@ -35,6 +35,7 @@ tools/
 ├── rg35xxsp/    OMG-OS Handheld Edition: native ARM64 SDL2 OS + OMG Boy + boot splash for Anbernic RG35XXSP
 ├── doom/        OMG-DOOM (Neon Citadel): 3D textured raycaster FPS engine with OOP entities & synth-metal audio
 ├── pulse/       Pulse: full-stack web framework (router, Jinja SSR templates, ORM, JWT auth, OpenAPI /docs, TestClient)
+├── vi/          the editor vi, also as ex and view
 ├── cron/        things that are done at set times: the service behind `crontab` and `at`
 ├── init/        the first program of OMG OS, which starts the others, and the `service` command
 ├── power/       omg-power: battery, cable, lid, power button and sleep on OMG OS

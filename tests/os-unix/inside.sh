@@ -46,4 +46,12 @@ if [ -e /check/swap ]; then
     say swap
     /check/swap /bin /home/swapped 5000 > /check/said/swap 2>&1
 fi
+# The editor vi (tests/vi).
+if [ -e /check/vi ]; then
+    say vi
+    mkdir -p /home/vi/files
+    ln -s /bin /home/vi/bin
+    env -i PATH=/bin HOME=/home/vi LC_ALL=C.UTF-8 /check/vi/commands /bin/ex /home/vi/files < /check/vi/commands.txt > /check/said/vi 2>&1
+    env -i PATH=/bin HOME=/home/vi OMG_VI_STATE=/home/vi/state OMG_TEST_PATIENCE=60000 /check/vi/screens /home/vi /bin/sh >> /check/said/vi 2>&1
+fi
 poweroff

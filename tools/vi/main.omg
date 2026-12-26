@@ -1,0 +1,464 @@
+;;;omg
+
+# tools/vi/main.omg: the programs vi, view and ex
+
+import "state.omg" as state
+import "text.omg" as text
+import "keys.omg" as keys
+import "registers.omg" as registers
+import "insert.omg" as insert
+import "normal.omg" as normal
+import "prompt.omg" as prompt
+import "changes.omg" as changes
+import "chars.omg" as chars
+import "swap.omg" as swap
+import "files.omg" as files
+import "opened.omg" as opened
+import "options.omg" as options
+import "programs.omg" as programs
+import "copies.omg" as copies
+import "screen.omg" as screen
+import "term.omg" as term
+import "ex.omg" as ex
+import "std/path" as path
+import "../unix/lib/cmd.omg" as cmd
+import "../lib/signals.omg" as signals
+
+alloc ed := state.ed
+alloc set := state.set
+
+alloc HELP := [
+    "vi has two states. Keys are commands, until i or a begins typing; Escape ends that.",
+    "",
+    "  h j k l, arrows   left, down, up, right       w b e   by words",
+    "  0 ^ $             begin, first sign, end      gg G    first and last line, 12G line 12",
+    "  i a I A o O       type here, behind, at the first sign, at the end, in a new line",
+    "  x dd dw D         delete a sign, a line, to the next word, to the end of the line",
+    "  yy yw p P         copy, and put in behind or before",
+    "  u Ctrl-R .        take back, do again, repeat the last change",
+    "  /text n N         look for it, the next one, the one before",
+    "  v V Ctrl-V        select signs, lines, a block, for d y c > < and others",
+    "",
+    "  :w  :w NAME       save                        :q  :q!  leave, without saving",
+    "  :wq  ZZ           save and leave              :e NAME  another file",
+    "  :%s/a/b/g         b for every a               :r NAME  put a file in",
+    "  :set              settings, as in :set number shiftwidth=4 expandtab",
+    "",
+    "man vi has all of it."
+]
+
+alloc m := {
+    said: [],                       # lines that a command says
+    typed: none,                    # what ex reads when there is no terminal
+    wrong: false                    # -s: something did not work
+}
+
+# --- one command, whatever happens -------------------------------------------
+
+# Does something and says why if it does not work.
+proc safely(does) {
+    try {
+        does()
+        return true
+    } except e {
+        alloc why := state.words_of(e)
+        if why == none {
+            alloc text := f"{e}"
+            why := "This is a mistake in vi, please report it: " + (length(text) > 200 ? text[:200] : text)
+            text_is_whole()
+        }
+        keys.forget()
+        prompt.p.sign := ""
+        if why != "" { state.complain(why) }
+        # What was begun is over, but a selection stays.
+        if state.inserting() { ed.mode := "normal" }
+        state.keep_inside()
+        return false
+    }
+}
+
+# After a mistake in the middle of a command.
+proc text_is_whole() {
+    text.t.keep_open := 0
+    text.close_step()
+    text.pick_none()
+    ex.x.global := false
+    ex.x.inside := 0
+    if text.count() == 0 { text.begin([]) }
+    return none
+}
+
+# === the screen ==============================================================
+
+# What a command said is shown: in the last row if it fits there.
+proc show_said(heading) {
+    if length(m.said) == 0 { return none }
+    alloc lines := m.said
+    m.said := []
+    if length(lines) == 1 and chars.cell_at(lines[0], length(lines[0]), 1) < ed.columns - 1 and not ed.is_wrong {
+        state.say(bytes_to_string(lines[0]))
+        return none
+    }
+    if ed.is_wrong {
+        append(lines, to_bytes(ed.message))
+        ed.message := ""
+        ed.is_wrong := false
+    }
+    screen.pages(lines, heading)
+}
+
+proc on_signal(name) {
+    match name {
+        case "WINCH" { screen.size() }
+        case "CONT" {
+            if term.t.raw { screen.forget() }
+        }
+        else {
+            # The terminal is gone, or the machine goes down.
+            alloc kept := text.is_changed() and copies.keep()
+            term.give()
+            if kept { cmd.to_stderr(f"vi: ended by {name}. vi -r{ed.path == "" ? "" : " " + ed.path} brings back what was not saved\n") }
+            cmd.finish(1)
+        }
+    }
+}
+
+proc go_to_sleep() {
+    term.give()
+    signals.treat("TSTP", "default")
+    alloc group := terminal_group()
+    try { process_signal(group == none ? getpid() : -group, "TSTP") } except e { }
+    # Here it goes on.
+    term.take()
+    screen.forget()
+}
+
+proc visual_loop() {
+    term.open()
+    term.t.before := screen.draw
+    term.t.signal := on_signal
+    term.t.idle := copies.idle
+    keys.k.typed := term.key
+    keys.k.waits := proc() { return set.timeout ? term.waits(set.timeoutlen) : true }
+    ex.x.suspend := go_to_sleep
+    programs.p.leave := term.give
+    programs.p.come := proc(wait) {
+        if wait {
+            cmd.text("\nPress Enter to go on")
+            cmd.flush()
+            stdin_readline()
+        }
+        term.take()
+        screen.forget()
+    }
+    swap.w.confirm := ask_in_place
+    ex.x.show := proc(line) { append(m.said, line) }
+    ex.x.input := proc() {
+        alloc line := prompt.read(" ", "")
+        list_truncate(keys.k.done, 0)
+        return line
+    }
+    screen.size()
+    term.take()
+    screen.forget()
+    loop ed.done == none and not ex.x.ex {
+        show_said(ed.message != "" and not ed.is_wrong and length(m.said) > 0 ? ed.message : "")
+        alloc before := ed.says
+        safely(normal.command)
+        # A message stays until the next command.
+        if ed.says == before { ed.message := "" }
+        if keys.k.ended {
+            # Nobody types any more.
+            on_signal("HUP")
+        }
+    }
+    term.give()
+}
+
+proc ask_in_place(line, from, to) {
+    alloc asks := f"Replace with {bytes_to_string(ed.swap.with)}? (y)es (n)o (a)ll (q)uit (l)ast"
+    if length(asks) >= ed.columns { asks := "Replace? y n a(ll) q(uit) l(ast)" }
+    ed.line := line
+    ed.at := from
+    screen.s.hit := [line, from, to]
+    screen.s.asks := asks
+    alloc answer := ""
+    loop answer == "" {
+        alloc name := keys.shown(keys.next(""))
+        if name in ["y", "n", "a", "q", "l"] { answer := name }
+        if name in ["^[", "^C"] or keys.k.ended { answer := "q" }
+        if name == "^E" { normal.roll(1) }
+        if name == "^Y" { normal.roll(-1) }
+    }
+    screen.s.hit := none
+    screen.s.asks := ""
+    return answer
+}
+
+# === ex ======================================================================
+
+# A line of commands, from the terminal or from a file.
+proc next_line(sign) {
+    if sign != "" and not ex.x.quiet {
+        cmd.text(sign)
+        cmd.flush()
+    }
+    alloc line := stdin_readline()
+    return line == false ? none : to_bytes(line)
+}
+
+proc ask_in_ex(line, from, to) {
+    alloc b := text.line(line)
+    cmd.line_of(b)
+    alloc before := chars.cell_at(b, from, set.tabstop)
+    alloc wide := chars.cell_at(b, to, set.tabstop) - before
+    cmd.line(list_join(list_repeat(" ", before), "") + list_join(list_repeat("^", wide > 0 ? wide : 1), ""))
+    alloc answer := next_line("replace? ")
+    if answer == none { return "q" }
+    alloc said := bytes_to_string(answer)
+    return said != "" and said[0] in ["y", "a", "q", "l"] ? said[0] : "n"
+}
+
+proc say_in_ex() {
+    if ed.message != "" {
+        if ed.is_wrong {
+            m.wrong := true
+            # In a script nobody looks at the output, which can be a file.
+            if ex.x.quiet { cmd.warn(ed.message) } else { cmd.line(ed.message) }
+        } elif not ex.x.quiet {
+            cmd.line(ed.message)
+        }
+    }
+    ed.message := ""
+    ed.is_wrong := false
+}
+
+proc ex_loop() {
+    term.give()
+    ex.x.show := cmd.line_of
+    ex.x.input := proc() { return next_line("") }
+    swap.w.confirm := ask_in_ex
+    programs.p.leave := cmd.flush
+    programs.p.come := none
+    ed.mode := "normal"
+    say_in_ex()
+    loop ed.done == none and ex.x.ex {
+        alloc line := next_line(":")
+        if line == none {
+            # The commands have ended without one that ends ex.
+            ed.done := text.is_changed() ? 1 : 0
+            break
+        }
+        # A line that ends in \ goes on in the next one.
+        loop length(line) > 0 and line[length(line) - 1] == 92 {
+            alloc more := next_line("")
+            if more == none { break }
+            line := line[:length(line) - 1] + to_bytes([10]) + more
+        }
+        safely(proc() {
+            registers.r.command := bytes_to_string(line)
+            ex.run(line)
+        })
+        say_in_ex()
+        cmd.flush()
+    }
+}
+
+# === the beginning ===========================================================
+
+# Commands that are done first: those in EXINIT, or in ~/.exrc if nobody else
+# can write to it.
+proc first_settings(file) {
+    if file == "NONE" { return none }
+    if file != none { return safely(proc() { ex.read_commands(file) }) }
+    alloc given := env_get("EXINIT")
+    if given != none { return safely(proc() { ex.follow("EXINIT", swap.split(to_bytes(given))) }) }
+    alloc home := files.home()
+    if home == "" { return none }
+    alloc own := path.join(home, ".exrc")
+    alloc about := cmd.info(own, true)
+    if about == none or about.kind != "file" { return none }
+    if about.uid != user_ids().uid or (about.mode & 0o022) != 0 {
+        state.complain("~/.exrc is not read, since others can write to it")
+        return none
+    }
+    safely(proc() { ex.read_commands(own) })
+}
+
+alloc USAGE := "[-eRs] [-r [FILE]] [-c COMMAND] [-u FILE] [+COMMAND] [FILE]..."
+
+proc options_of(words) {
+    alloc o := {ex: cmd.st.name == "ex", quiet: false, read_only: cmd.st.name == "view", recover: false, commands: [], first: none, files: []}
+    alloc i := 0
+    alloc mixed := true
+    proc value(rest, letter) {
+        if rest != "" { return rest }
+        i += 1
+        if i >= length(words) { cmd.bad_usage(f"-{letter} needs a value") }
+        return words[i]
+    }
+    loop i < length(words) {
+        alloc word := words[i]
+        if mixed and word == "--" { mixed := false } elif mixed and word == "--help" {
+            cmd.line(f"usage: {cmd.st.name} {USAGE}")
+            cmd.finish(0)
+        } elif mixed and word == "--version" {
+            cmd.line("vi of OMG OS, written in OMG")
+            cmd.finish(0)
+        } elif mixed and length(word) > 1 and word[0] == "-" {
+            alloc k := 1
+            loop k < length(word) {
+                alloc letter := word[k]
+                alloc rest := word[k + 1:]
+                k += 1
+                match letter {
+                    case "e" { o.ex := true }
+                    case "E" { o.ex := true }
+                    case "v" { o.ex := false }
+                    case "s" { o.quiet := true }
+                    case "R" { o.read_only := true }
+                    case "n" { copies.c.folder := "" }
+                    case "r" { o.recover := true }
+                    case "L" { o.recover := true }
+                    case "c" {
+                        append(o.commands, value(rest, "c"))
+                        break
+                    }
+                    case "u" {
+                        o.first := value(rest, "u")
+                        break
+                    }
+                    case "w" {
+                        alloc size := value(rest, "w")
+                        append(o.commands, f"set scroll={cmd.number(size, "size") // 2}")
+                        break
+                    }
+                    else { cmd.bad_usage(f"there is no option -{letter}") }
+                }
+            }
+        } elif mixed and length(word) > 0 and word[0] == "+" {
+            append(o.commands, word == "+" ? "$" : word[1:])
+        } else {
+            append(o.files, word)
+        }
+        i += 1
+    }
+    if o.quiet and not o.ex { cmd.bad_usage("-s is only for ex") }
+    return o
+}
+
+# Without a terminal as standard input it is looked for elsewhere: this
+# program starts itself once more, and what comes through a pipe is handed on
+# for the file "-".
+proc apart() {
+    alloc code := 1
+    try {
+        alloc h := file_open("/dev/fd/0", "rb")
+        alloc q := process_start([executable_path(), *args[1:]], {stdin: "</dev/tty", fds: {"9": h}, env: {OMG_VI_PIPE: "9"}})
+        code := process_wait(q.process, -1)
+    } except e {
+        cmd.fail(f"the terminal cannot be read: {cmd.why(e)}")
+    }
+    cmd.finish(code)
+}
+
+proc open_first(o) {
+    if o.recover {
+        if length(o.files) == 0 {
+            alloc lines := copies.list()
+            if length(lines) == 0 { cmd.line("There are no copies of texts that were not saved") }
+            for line in lines { cmd.line(line) }
+            cmd.finish(0)
+        }
+        ed.args := o.files
+        return safely(proc() { copies.recover(o.files[0]) })
+    }
+    if o.files == ["-"] and not o.ex {
+        alloc handed := env_get("OMG_VI_PIPE")
+        if handed == none { cmd.bad_usage("- is for a text that comes through a pipe") }
+        return safely(proc() {
+            alloc h := file_open(f"/dev/fd/{handed}", "rb")
+            alloc got := files.into_lines(files.bytes_from(h))
+            text.begin(got.lines)
+            if length(got.lines) > 0 { text.never_saved() }
+            state.say(f"{length(got.lines)} lines came through the pipe")
+        })
+    }
+    ed.args := o.files
+    if length(o.files) > 0 {
+        safely(proc() { opened.go_to(0, true) })
+    }
+}
+
+proc main() {
+    cmd.st.usage := USAGE
+    alloc o := options_of(args[1:])
+    if not o.ex and not o.recover or o.recover and length(o.files) > 0 and not o.ex {
+        if not cmd.is_terminal(1) { cmd.fail("this needs a terminal; ex -s FILE takes commands from a file or a pipe") }
+        if not cmd.is_terminal(0) { apart() }
+    }
+    alloc shell := env_get("SHELL") ?? ""
+    set.shell := shell == "" ? "/bin/sh" : shell
+    options.usual.shell := set.shell
+    ex.x.ex := o.ex
+    ex.x.quiet := o.quiet
+    ex.x.help := [line for line in HELP]
+    ex.x.copy := copies.keep
+    ex.x.recover := copies.recover
+    ex.x.show := o.ex ? cmd.line_of : proc(line) { append(m.said, line) }
+    normal.n.ex := proc(line) { ex.run(line) }
+    normal.n.file_info := proc() { state.say(opened.about()) }
+    normal.n.other_file := proc() { opened.other(false) }
+    normal.n.at_file := go_to_file_here
+    normal.n.to_ex := proc() {
+        ex.x.ex := true
+        state.say("These are lines of commands now. The command vi goes back to the screen")
+    }
+    normal.n.leave := proc(how) { ex.run(how == "Z" ? "x" : "q!") }
+    insert.s.command := proc() { safely(normal.command) }
+    if not o.quiet { opened.o.guard := copies.guard }
+    opened.o.kept := proc(file) { if file == none { copies.drop() } else { copies.saved() } }
+    screen.size()
+    # In ex -s nothing changes how commands work but the commands themselves.
+    if not o.quiet or o.first != none { first_settings(o.first) }
+    alloc complained := ed.is_wrong ? ed.message : ""
+    open_first(o)
+    if o.read_only { set.readonly := true }
+    if o.ex and ed.message != "" and not ed.is_wrong and text.count() > 0 { ed.line := text.count() }
+    if complained != "" and not ed.is_wrong { state.complain(complained) }
+    if not o.recover and not o.quiet and not ed.is_wrong {
+        alloc warning := copies.warning()
+        if warning != "" { state.complain(warning) }
+    }
+    alloc before := [ed.message, ed.is_wrong]
+    for command in o.commands {
+        if ed.done != none { break }
+        if o.ex { say_in_ex() }
+        safely(proc() { ex.run(command) })
+        if o.ex { say_in_ex() }
+    }
+    loop ed.done == none { if ex.x.ex { ex_loop() } else { visual_loop() } }
+    copies.drop()
+    cmd.finish(ed.done == 0 and m.wrong and ex.x.quiet ? 1 : ed.done)
+}
+
+# gf
+proc go_to_file_here() {
+    alloc b := state.line()
+    alloc is_part := proc(c) { return c > 32 and not (c in [34, 39, 40, 41, 44, 58, 59, 60, 62, 91, 93, 123, 125, 96, 42, 124]) }
+    alloc i := ed.at
+    loop i < length(b) and not is_part(b[i]) { i += 1 }
+    if i >= length(b) { state.stop("There is no name here") }
+    alloc from := i
+    loop from > 0 and is_part(b[from - 1]) { from -= 1 }
+    loop i < length(b) and is_part(b[i]) { i += 1 }
+    alloc file := bytes_to_string(b[from:i])
+    if length(file) > 1 and file[length(file) - 1] == "." and not file_exists(files.there(file)) { file := file[:length(file) - 1] }
+    if file[0] != "/" and not file_exists(files.there(file)) and ed.path != "" {
+        # Beside the file that names it
+        alloc beside := path.join(path.dirname(ed.path), file)
+        if file_exists(files.there(beside)) { file := beside }
+    }
+    if not file_exists(files.there(file)) { state.stop(f"There is no file {file}") }
+    opened.open(file, false)
+}

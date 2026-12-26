@@ -1,0 +1,162 @@
+;;;omg
+
+# tools/vi/term.omg: the terminal: its keys, and giving it away for a while
+#
+# key() waits for the next key. What a terminal sends for an arrow and its
+# like begins with Escape, so after an Escape it is waited for a moment
+# whether there is more.
+
+import "chars.omg" as chars
+import "keys.omg" as keys
+import "../unix/lib/cmd.omg" as cmd
+import "../lib/signals.omg" as signals
+
+alloc PATIENCE := 50               # ms for the rest of what a key sends
+
+alloc t := {
+    h: none,                        # the terminal
+    b: to_bytes([]), at: 0,         # what came from it and is not used yet
+    ended: false,
+    raw: false,
+    before: none,                   # () is called before somebody is waited for
+    idle: none,                     # () now and then while nobody types; how many ms until the next time, or -1
+    signal: none                    # (name) is called for a signal
+}
+
+proc open() {
+    if t.h != none { return none }
+    t.h := file_open("/dev/fd/0", "rb")
+    for name in ["WINCH", "HUP", "TERM", "CONT"] { signals.treat(name, "count") }
+}
+
+# All keys come here as they are, and none does something by itself.
+proc take() {
+    stdin_set_raw(true)
+    t.raw := true
+    # The other screen, and marks around what is pasted.
+    cmd.text("\x1b[?1049h\x1b[?2004h")
+    cmd.flush()
+}
+
+proc give() {
+    if not t.raw { return none }
+    cmd.text("\x1b[?2004l\x1b[?25h\x1b[0m\x1b[?1049l")
+    cmd.flush()
+    stdin_set_raw(false)
+    t.raw := false
+}
+
+proc has_key_waiting() { return t.at < length(t.b) }
+
+# Reads what there is within so many ms, for ever with -1. False when nothing
+# came.
+proc more(ms) {
+    if t.ended { return false }
+    if length(tcp_poll([t.h], [], ms)[0]) == 0 { return false }
+    alloc b := none
+    try { b := tcp_read(t.h, 65536) } except e { b := to_bytes([]) }
+    if length(b) == 0 {
+        # The terminal is gone.
+        t.ended := true
+        return false
+    }
+    t.b := t.at < length(t.b) ? t.b[t.at:] + b : b
+    t.at := 0
+    return true
+}
+
+# Does another key come within so many ms?
+proc waits(ms) { return has_key_waiting() or more(ms) }
+
+proc key() {
+    loop true {
+        loop not has_key_waiting() {
+            if t.ended { return none }
+            alloc before := t.before
+            if before != none { before() }
+            alloc idle := t.idle
+            alloc pause := idle == none ? -1 : idle()
+            more(pause)
+            for name in signals_seen() {
+                alloc signal := t.signal
+                if signal != none { signal(name) }
+            }
+        }
+        alloc one := read_one()
+        if one != none { return one }
+    }
+}
+
+# One key out of the bytes, or none for something that is no key.
+proc read_one() {
+    alloc c := t.b[t.at]
+    if c >= 0xC2 and c < 0xF5 {
+        alloc n := c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4
+        loop t.at + n > length(t.b) and more(PATIENCE) { }
+        alloc one := chars.code(t.b, t.at)
+        t.at += chars.size(t.b, t.at)
+        return one
+    }
+    if c != 27 {
+        t.at += 1
+        # The system makes a new line of the key Enter.
+        return c == 10 ? 13 : c
+    }
+    if t.at + 1 >= length(t.b) and not more(PATIENCE) {
+        t.at += 1
+        return 27
+    }
+    alloc d := t.b[t.at + 1]
+    if d != 91 and d != 79 {
+        # Alt and a key are an Escape and that key.
+        t.at += 1
+        return 27
+    }
+    alloc i := t.at + 2
+    loop true {
+        loop i >= length(t.b) {
+            alloc used := i - t.at
+            if not more(PATIENCE) {
+                t.at += 1
+                return 27
+            }
+            i := t.at + used
+        }
+        if t.b[i] >= 0x40 and t.b[i] <= 0x7E and not (t.b[i] == 91 and i == t.at + 2) { break }
+        if t.b[i] < 0x20 or t.b[i] > 0x7E {
+            t.at += 1
+            return 27
+        }
+        i += 1
+    }
+    alloc what := bytes_to_string(t.b[t.at + 1:i + 1])
+    t.at := i + 1
+    return named(what)
+}
+
+alloc LETTERS := {A: keys.UP, B: keys.DOWN, C: keys.RIGHT, D: keys.LEFT, H: keys.HOME, F: keys.END, P: keys.F1, Q: keys.F1 - 1, R: keys.F1 - 2, S: keys.F1 - 3}
+alloc NUMBERS := {"1": keys.HOME, "2": keys.INSERT, "3": keys.DELETE, "4": keys.END, "5": keys.PAGE_UP, "6": keys.PAGE_DOWN, "7": keys.HOME, "8": keys.END,
+    "11": keys.F1, "12": keys.F1 - 1, "13": keys.F1 - 2, "14": keys.F1 - 3, "15": keys.F1 - 4, "17": keys.F1 - 5, "18": keys.F1 - 6, "19": keys.F1 - 7,
+    "20": keys.F1 - 8, "21": keys.F1 - 9, "23": keys.F1 - 10, "24": keys.F1 - 11, "200": keys.PASTE, "201": keys.PASTED}
+
+proc named(what) {
+    alloc last := what[length(what) - 1]
+    alloc rest := what[1:length(what) - 1]
+    alloc parts := cmd.fields_of(rest, ";")
+    alloc held := length(parts) > 1 ? parts[1] : ""
+    alloc found := none
+    if what[0] == "[" and last == "~" {
+        if length(parts) > 0 and has_key(NUMBERS, parts[0]) { found := NUMBERS[parts[0]] }
+    } elif what[:2] == "[[" {
+        # The console of Linux: F1 to F5
+        if last >= "A" and last <= "E" { found := keys.F1 - ascii(last) + 65 }
+    } elif has_key(LETTERS, last) {
+        found := LETTERS[last]
+    } elif last == "I" or last == "O" {
+        return keys.FOCUS
+    }
+    # With Ctrl or Shift the arrows go by words.
+    if held in ["5", "2"] and found == keys.LEFT { found := keys.CTRL_LEFT }
+    if held in ["5", "2"] and found == keys.RIGHT { found := keys.CTRL_RIGHT }
+    return found
+}

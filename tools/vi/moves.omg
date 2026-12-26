@@ -1,0 +1,1327 @@
+;;;omg
+
+# tools/vi/moves.omg: moving through the text
+#
+#   alloc kind := moves.move(name, count, given, op)
+#
+# moves the cursor as the command `name` says, `count` times (`given` says
+# whether that was typed), and tells which text an operator takes that was
+# typed before it: "x" for that between the two places without the last
+# character, "i" for that with it, "l" for whole lines, and "" when `name` is
+# no move. A move that cannot be done raises, through state.stop.
+
+import "state.omg" as state
+import "text.omg" as text
+import "chars.omg" as chars
+import "keys.omg" as keys
+import "expr.omg" as expr
+import "view.omg" as view
+
+alloc ed := state.ed
+alloc set := state.set
+alloc stop := state.stop
+alloc line := state.line
+alloc put := state.put
+
+# What a move tells beside its kind.
+alloc m := {
+    many: false,                    # what is deleted goes to "1, even if it is less than a line
+    exact: false,                   # the end stays where it is, even at the start of a line
+    ends_line: false                # $ was typed
+}
+
+# === single steps ============================================================
+
+# One character on. 0: in the line, 2: behind its last one, 1: to the next
+# line, -1: this is the end.
+proc on() {
+    alloc b := line()
+    if ed.at < length(b) {
+        ed.at := chars.after(b, ed.at)
+        return ed.at < length(b) ? 0 : 2
+    }
+    if ed.line == text.count() { return -1 }
+    ed.line += 1
+    ed.at := 0
+    return 1
+}
+
+# One character back. 0: in the line, 1: behind the end of the one before.
+proc back() {
+    if ed.at > 0 {
+        ed.at := chars.before(line(), ed.at)
+        return 0
+    }
+    if ed.line == 1 { return -1 }
+    ed.line -= 1
+    ed.at := length(line())
+    return 1
+}
+
+# The same, but never behind the end of a line that is not empty.
+proc on_text() {
+    alloc r := on()
+    return r >= 1 and ed.at > 0 ? on() : r
+}
+
+proc back_text() {
+    alloc r := back()
+    return r == 1 and ed.at > 0 ? back() : r
+}
+
+proc char_here() {
+    alloc b := line()
+    return ed.at < length(b) ? chars.code(b, ed.at) : 0
+}
+
+proc is_empty() { return ed.at == 0 and length(line()) == 0 }
+
+# The kind of the character at the cursor. For W, B and E there are only
+# blanks and others.
+proc kind_here(large) {
+    alloc b := line()
+    if ed.at >= length(b) { return chars.BLANK }
+    alloc k := chars.kind(b, ed.at)
+    return large and k != chars.BLANK ? chars.SIGN : k
+}
+
+# Leaves the end of the line, where a cursor cannot stand.
+proc step_in() {
+    alloc b := line()
+    if ed.at > 0 and ed.at >= length(b) and not state.selecting() {
+        ed.at := chars.last(b)
+        return true
+    }
+    return false
+}
+
+# === words ===================================================================
+
+# To the start of the next word. For an operator the last word ends with its
+# line.
+proc word_on(count, large, op) {
+    for n in 0..count {
+        alloc ends := op and n == count - 1
+        alloc was := kind_here(large)
+        alloc last := ed.line == text.count()
+        alloc r := on()
+        if r == -1 or (r >= 1 and last) { return false }
+        if r >= 1 and ends { return true }
+        if was != 0 {
+            loop kind_here(large) == was {
+                r := on()
+                if r == -1 or (r >= 1 and ends) { return true }
+            }
+        }
+        loop kind_here(large) == 0 and not is_empty() {
+            r := on()
+            if r == -1 or (r >= 1 and (last or ends)) { return true }
+        }
+    }
+    return true
+}
+
+# To the end of a word. With `stay` one that ends here counts.
+proc word_end(count, large, stay, at_empty) {
+    for n in 0..count {
+        alloc was := kind_here(large)
+        if on() == -1 { return false }
+        if kind_here(large) == was and was != 0 {
+            loop kind_here(large) == was { if on() == -1 { return false } }
+        } elif not (stay and n == 0) or was == 0 {
+            alloc found := false
+            loop kind_here(large) == 0 and not found {
+                if at_empty and is_empty() { found := true } elif on() == -1 { return false }
+            }
+            if found { continue }
+            was := kind_here(large)
+            loop kind_here(large) == was { if on() == -1 { return false } }
+        }
+        back()
+    }
+    return true
+}
+
+proc word_back(count, large, stay) {
+    for n in 0..count {
+        alloc was := kind_here(large)
+        if back() == -1 { return false }
+        if not (stay and n == 0) or was == kind_here(large) or was == 0 {
+            alloc found := false
+            loop kind_here(large) == 0 and not found {
+                if is_empty() { found := true } elif back() == -1 { return true }
+            }
+            if found { continue }
+            was := kind_here(large)
+            loop kind_here(large) == was { if back() == -1 { return true } }
+        }
+        on()
+    }
+    return true
+}
+
+# To the end of the word before.
+proc word_end_back(count, large, in_line) {
+    for n in 0..count {
+        alloc was := kind_here(large)
+        alloc r := back()
+        if r == -1 { return false }
+        if in_line and r == 1 { return true }
+        if was != 0 {
+            loop kind_here(large) == was {
+                r := back()
+                if r == -1 or (in_line and r == 1) { return true }
+            }
+        }
+        loop kind_here(large) == 0 and not is_empty() {
+            r := back()
+            if r == -1 or (in_line and r == 1) { return true }
+        }
+    }
+    return true
+}
+
+# === paragraphs and sentences ================================================
+
+# Does a paragraph begin or end at this line? Those are empty lines, and for
+# { and } also macros of nroff.
+proc is_border(n) {
+    alloc b := text.line(n)
+    if length(b) == 0 { return true }
+    if b[0] == 12 { return true }
+    return b[0] == 46 and length(b) > 1 and is_macro(b)
+}
+
+alloc MACROS := "SHNHH HUnhshIPLPPPQPP TPHPLIPpLpItpplpipbp"
+
+proc is_macro(b) {
+    alloc k := 0
+    loop k < length(MACROS) {
+        if ascii(MACROS[k]) == b[1] and (MACROS[k + 1] == " " ? length(b) == 2 or b[2] == 32 : length(b) > 2 and b[2] == ascii(MACROS[k + 1])) { return true }
+        k += 2
+    }
+    return false
+}
+
+# { and }: true when the end of the text is part of what is taken.
+proc paragraph(count, by) {
+    alloc n := ed.line
+    for k in 0..count {
+        alloc skipped := false
+        alloc first := true
+        loop true {
+            if length(text.line(n)) > 0 { skipped := true }
+            if not first and skipped and is_border(n) { break }
+            first := false
+            n += by
+            if n < 1 or n > text.count() {
+                if k < count - 1 { stop("") }
+                n -= by
+                break
+            }
+        }
+    }
+    state.leave_mark()
+    ed.line := n
+    ed.at := 0
+    if n == text.count() and by > 0 and length(line()) > 0 {
+        ed.at := chars.last(line())
+        return true
+    }
+    return false
+}
+
+proc in_signs(c, signs) { return c != 0 and c < 128 and chr(c) in signs }
+
+proc is_space(c) { return c == 32 or c == 9 }
+
+# ( and )
+proc sentence(count, ahead) {
+    alloc from := state.place()
+    alloc left := count
+    loop left > 0 {
+        left -= 1
+        alloc was := state.place()
+        alloc found := false
+        alloc skip := true
+        if char_here() == 0 {
+            loop true {
+                if (ahead ? on_text() : back_text()) == -1 { break }
+                if char_here() != 0 { break }
+            }
+            found := ahead
+        } elif ahead and ed.at == 0 and is_border(ed.line) {
+            if ed.line == text.count() { return sentence_failed(from) }
+            ed.line += 1
+            found := true
+        } elif not ahead {
+            back_text()
+        }
+        if not found {
+            # Back over the end of the sentence before.
+            alloc dot := false
+            loop true {
+                alloc c := char_here()
+                if not (is_space(c) or in_signs(c, ".!?)]\"'")) { break }
+                alloc here := state.place()
+                alloc end := back_text() == -1
+                alloc before := state.place()
+                alloc before_c := char_here()
+                alloc empty := length(line()) == 0
+                put(here)
+                if end or (empty and ahead) or dot { break }
+                if in_signs(c, ".!?") { dot := true }
+                if in_signs(c, ")]\"'") and not in_signs(before_c, ".!?)]\"'") { break }
+                put(before)
+            }
+            alloc start := ed.line
+            loop true {
+                alloc c := char_here()
+                if c == 0 or (ed.at == 0 and is_border(ed.line)) {
+                    if not ahead and ed.line != start {
+                        ed.line += 1
+                        ed.at := 0
+                    }
+                    break
+                }
+                if in_signs(c, ".!?") {
+                    alloc here := state.place()
+                    alloc r := on()
+                    loop r != -1 and in_signs(char_here(), ")]\"'") { r := on() }
+                    alloc next := char_here()
+                    if r == -1 or next == 0 or is_space(next) {
+                        if next == 0 { on() }
+                        break
+                    }
+                    put(here)
+                }
+                if (ahead ? on_text() : back_text()) == -1 {
+                    if left > 0 { return sentence_failed(from) }
+                    skip := false
+                    break
+                }
+            }
+        }
+        loop skip and is_space(char_here()) { if on_text() == -1 { break } }
+        if state.place() == was {
+            if (ahead ? on_text() : back_text()) == -1 {
+                if left > 0 { return sentence_failed(from) }
+                break
+            }
+            left += 1
+        }
+    }
+    return true
+}
+
+proc sentence_failed(from) {
+    put(from)
+    return false
+}
+
+# [[ ]] [] ][: to a line that begins with `sign` or that is a border.
+proc section(count, by, sign) {
+    alloc n := ed.line
+    for k in 0..count {
+        loop true {
+            n += by
+            if n < 1 or n > text.count() {
+                if k < count - 1 { stop("") }
+                n -= by
+                break
+            }
+            alloc b := text.line(n)
+            if length(b) > 0 and (b[0] == sign or b[0] == 12 or (sign == 123 and b[0] == 46 and length(b) > 1 and str_find("SHNHH HUnhsh", bytes_to_string(b[1:3])) >= 0)) { break }
+        }
+    }
+    state.leave_mark()
+    ed.line := n
+    ed.at := 0
+}
+
+# === in the line =============================================================
+
+# f F t T with character c.
+proc seek(letter, c, count, again) {
+    alloc b := line()
+    alloc at := ed.at
+    alloc sort := keys.small(letter)
+    alloc short := sort == "t"
+    alloc ahead := letter == sort
+    if again and short and count == 1 {
+        # What t stopped at the last time is not found once more.
+        alloc next := ahead ? chars.after(b, at) : at > 0 ? chars.before(b, at) : -1
+        if next >= 0 and next < length(b) and chars.code(b, next) == c { at := next }
+    }
+    for k in 0..count {
+        loop true {
+            if ahead {
+                if at >= length(b) { stop("") }
+                at := chars.after(b, at)
+                if at >= length(b) { stop("") }
+            } else {
+                if at == 0 { stop("") }
+                at := chars.before(b, at)
+            }
+            if chars.code(b, at) == c { break }
+        }
+    }
+    if short { at := ahead ? chars.before(b, at) : chars.after(b, at) }
+    ed.at := at
+    ed.fresh := true
+    return ahead ? "i" : "x"
+}
+
+# === brackets ================================================================
+
+alloc PAIRS := [[40, 41], [123, 125], [91, 93]]
+
+# The other one of a bracket, and whether it comes after it.
+proc partner(c) {
+    for [a, b] in pairs_now() {
+        if c == a { return [b, true] }
+        if c == b { return [a, false] }
+    }
+    return none
+}
+
+proc pairs_now() {
+    if set.matchpairs == "(:),{:},[:]" { return PAIRS }
+    alloc out := []
+    alloc b := to_bytes(set.matchpairs)
+    alloc i := 0
+    loop i + 2 < length(b) {
+        append(out, [b[i], b[i + 2]])
+        i += 4
+    }
+    return out
+}
+
+# Is the character at i written behind an odd number of \?
+proc is_escaped(b, i) {
+    alloc n := 0
+    loop i > 0 and b[i - 1] == 92 {
+        n += 1
+        i -= 1
+    }
+    return n % 2 == 1
+}
+
+# The bracket that belongs to the one at the cursor, or the first one behind
+# it in the line. [line, place], or none.
+proc match_here() {
+    alloc b := line()
+    alloc at := ed.at
+    if at < length(b) {
+        alloc c := b[at]
+        alloc next := at + 1 < length(b) ? b[at + 1] : 0
+        alloc prev := at > 0 ? b[at - 1] : 0
+        if c == 47 and next == 42 { return comment_end(at + 1) }
+        if c == 42 and prev == 47 { return comment_end(at) }
+        if c == 42 and next == 47 { return comment_start(at) }
+        if c == 47 and prev == 42 { return comment_start(at - 1) }
+    }
+    if at > 0 and at >= length(b) { at := chars.last(b) }
+    loop at < length(b) and partner(b[at]) == none { at := chars.after(b, at) }
+    if at >= length(b) { return none }
+    alloc c := b[at]
+    alloc [other, ahead] := partner(c)
+    return find_other(ed.line, at, c, other, ahead, 0)
+}
+
+proc comment_end(at) {
+    alloc n := ed.line
+    alloc from := at + 1
+    loop n <= text.count() {
+        alloc b := text.line(n)
+        for i in from..length(b) - 1 { if b[i] == 42 and b[i + 1] == 47 { return [n, i + 1] } }
+        n += 1
+        from := 0
+    }
+    return none
+}
+
+# Back to the first /* that has no */ between it and the place.
+proc comment_start(at) {
+    alloc n := ed.line
+    alloc best := none
+    loop n >= 1 {
+        alloc b := text.line(n)
+        alloc i := at - 1
+        loop i >= 1 {
+            if b[i - 1] == 47 and b[i] == 42 and (i == 1 or b[i - 2] != 42) {
+                best := [n, i - 1]
+            } elif b[i - 1] == 42 and b[i] == 47 {
+                return best
+            }
+            i -= 1
+        }
+        n -= 1
+        if n >= 1 { at := length(text.line(n)) }
+    }
+    return best
+}
+
+# Marks what stands in quotes on a line that has an even number of them: for
+# each byte 1 inside of "...", 2 for a bracket between single quotes.
+proc quoted(b) {
+    alloc out := bytes_repeat(0, length(b) + 1)
+    alloc signs := 0
+    alloc i := 0
+    loop i < length(b) {
+        if b[i] == 34 and not (i > 0 and b[i - 1] == 39 and i + 1 < length(b) and b[i + 1] == 39) { signs += 1 }
+        i += b[i] == 92 ? 2 : 1
+    }
+    alloc inside := false
+    i := 0
+    loop i < length(b) {
+        if b[i] == 34 and signs % 2 == 0 and signs > 0 and not is_escaped(b, i) and not (i > 0 and b[i - 1] == 39 and i + 1 < length(b) and b[i + 1] == 39) {
+            inside := not inside
+        } elif inside {
+            out[i] := 1
+        }
+        if b[i] == 39 {
+            if i + 2 < length(b) and b[i + 2] == 39 and b[i + 1] != 92 { out[i + 1] := 2 }
+            if i + 3 < length(b) and b[i + 3] == 39 and b[i + 1] == 92 { out[i + 2] := 2 }
+        }
+        i += 1
+    }
+    return out
+}
+
+# Looks from a place on for the bracket `other`, over pairs of `c` and it.
+# `deep` is how many are open already.
+proc find_other(n, at, c, other, ahead, deep) {
+    alloc b := text.line(n)
+    alloc quotes := quoted(b)
+    alloc began := at < length(b) and quotes[at] == 1
+    alloc escaped := at < length(b) and is_escaped(b, at)
+    loop true {
+        if ahead {
+            at += 1
+            loop at >= length(b) {
+                if n == text.count() { return none }
+                n += 1
+                b := text.line(n)
+                quotes := quoted(b)
+                began := false
+                at := 0
+            }
+        } else {
+            loop at == 0 {
+                if n == 1 { return none }
+                n -= 1
+                b := text.line(n)
+                quotes := quoted(b)
+                began := false
+                at := length(b)
+            }
+            at -= 1
+        }
+        alloc here := b[at]
+        if (here == c or here == other) and (quotes[at] == 0 or (began and quotes[at] == 1)) and is_escaped(b, at) == escaped {
+            if here == other {
+                if deep == 0 { return [n, at] }
+                deep -= 1
+            } else {
+                deep += 1
+            }
+        }
+        if b[at] == 34 and began and quotes[at] == 0 { began := false }
+    }
+}
+
+# === looking for text ========================================================
+
+proc compile(b, no_smart) {
+    try {
+        return expr.compile(b, {ic: set.ignorecase, scs: set.smartcase and not no_smart, magic: set.magic, last: ed.swapped})
+    } except e {
+        alloc said := f"{e}"
+        stop("Bad expression: " + (said[:14] == "RuntimeError: " ? said[14:] : said))
+    }
+}
+
+proc prepare() {
+    expr.s.cursor := state.place()
+    expr.s.tab := set.tabstop
+    expr.s.visual := none
+}
+
+# The match that comes next after a place, or before it: [line, place, line
+# and place of its end, groups], or none. In a line matches do not overlap,
+# as they come from its start on. `at_end` compares with their last
+# character.
+proc find(re, from, ahead, at_end) {
+    prepare()
+    alloc [start, at] := from
+    alloc count := text.count()
+    alloc n := start
+    for turn in 0..2 {
+        loop n >= 1 and n <= count {
+            alloc best := none
+            for hit in matches(re, n) {
+                alloc [l, i] := at_end ? last_of(hit) : [hit[0], hit[1]]
+                alloc b := text.line(l <= count ? l : count)
+                if ahead {
+                    alloc seen := i >= length(b) and i > 0 ? i - 1 : i
+                    if turn == 1 or l > start or (l == start and seen > at) {
+                        best := hit
+                        break
+                    }
+                } elif turn == 1 or l < start or (l == start and i < at) {
+                    best := hit
+                } else {
+                    break
+                }
+            }
+            if best != none { return best }
+            if turn == 1 and n == start { return none }
+            n += ahead ? 1 : -1
+        }
+        if not set.wrapscan { return none }
+        state.say(ahead ? "search hit the end, going on at the top" : "search hit the top, going on at the end")
+        n := ahead ? 1 : count
+    }
+    return none
+}
+
+# The last character of a match.
+proc last_of(hit) {
+    alloc [l, i, l2, i2, _] := hit
+    if l == l2 and i == i2 { return [l, i] }
+    if i2 == 0 { return [l2 - 1, length(text.line(l2 - 1))] }
+    return [l2, chars.before(text.line(l2), i2)]
+}
+
+# All matches that begin in line n, one behind the other.
+proc matches(re, n) {
+    alloc out := []
+    alloc b := text.line(n)
+    alloc from := 0
+    loop true {
+        alloc hit := expr.find(re, text, n, from)
+        if hit == none { return out }
+        append(out, hit)
+        if hit[2] > n or hit[0] > n { return out }
+        from := hit[3] > hit[1] ? hit[3] : chars.after(b, hit[3])
+        if from >= length(b) { return out }
+    }
+}
+
+# Goes to the match number `count` of what was looked for last. `turned` is
+# for N: the other way.
+proc search(count, turned) {
+    if ed.look == none { stop("Nothing was looked for so far") }
+    alloc look := ed.look
+    alloc ahead := look.ahead != turned
+    if look.re == none or look.key != [set.ignorecase, set.smartcase, set.magic] {
+        look.re := compile(look.bytes, look.no_smart)
+        look.key := [set.ignorecase, set.smartcase, set.magic]
+    }
+    ed.bright := true
+    alloc from := state.place()
+    alloc offset := look.offset
+    alloc at_end := offset != none and offset[0] == "e"
+    if offset != none and offset[0] != "lines" and offset[1] != 0 {
+        # The offset went into this place, so it is taken off first.
+        alloc here := state.place()
+        for k in 0..magnitude(offset[1]) { if (offset[1] > 0 ? back_text() : on_text()) == -1 { break } }
+        from := state.place()
+        put(here)
+    }
+    alloc hit := none
+    for k in 0..count {
+        hit := find(look.re, from, ahead, at_end)
+        if hit == none { stop(f"Not found: {bytes_to_string(look.bytes)}") }
+        from := at_end ? last_of(hit) : [hit[0], hit[1]]
+    }
+    state.leave_mark()
+    if from[0] > text.count() { from := [text.count(), length(text.line(text.count()))] }
+    state.go(from[0], from[1])
+    if offset == none { return "x" }
+    if offset[0] == "lines" {
+        state.go(clamped(ed.line + offset[1]), 0)
+        return "l"
+    }
+    for k in 0..magnitude(offset[1]) { if (offset[1] > 0 ? on_text() : back_text()) == -1 { break } }
+    return at_end ? "i" : "x"
+}
+
+proc magnitude(n) { return n < 0 ? -n : n }
+
+proc clamped(n) { return n < 1 ? 1 : n > text.count() ? text.count() : n }
+
+# What was typed behind / or ?: the expression, and after the same sign an
+# offset. An empty expression is the last one. After ";" the next one comes.
+proc look_for(typed, ahead, count) {
+    alloc sign := ahead ? 47 : 63
+    alloc end := end_of_pattern(typed, 0, sign)
+    alloc b := typed[:end]
+    alloc offset := ed.look == none ? none : ed.look.offset
+    alloc rest := end < length(typed) ? typed[end + 1:] : to_bytes([])
+    if length(typed) > 0 { offset := none }
+    if length(b) == 0 {
+        if ed.look == none { stop("Nothing was looked for so far") }
+        b := ed.look.bytes
+    } else {
+        b := without_escape(b, sign)
+    }
+    alloc i := 0
+    if length(rest) > 0 and rest[0] != 59 {
+        alloc sort := "lines"
+        if rest[0] == 101 { sort := "e" }
+        if rest[0] == 115 or rest[0] == 98 { sort := "s" }
+        if sort != "lines" { i := 1 }
+        alloc by := 0
+        if i < length(rest) and (rest[i] == 43 or rest[i] == 45 or is_digit(rest[i])) {
+            alloc down := rest[i] == 45
+            if not is_digit(rest[i]) { i += 1 }
+            by := 1
+            if i < length(rest) and is_digit(rest[i]) {
+                by := 0
+                loop i < length(rest) and is_digit(rest[i]) {
+                    by := by * 10 + rest[i] - 48
+                    i += 1
+                }
+            }
+            if down { by := -by }
+        }
+        offset := [sort, by]
+    }
+    ed.look := {bytes: b, offset: offset, ahead: ahead, no_smart: false, re: none, key: none}
+    alloc kind := search(count, false)
+    if i < length(rest) and rest[i] == 59 and i + 1 < length(rest) and (rest[i + 1] == 47 or rest[i + 1] == 63) {
+        return look_for(rest[i + 2:], rest[i + 1] == 47, 1)
+    }
+    return kind
+}
+
+proc is_digit(c) { return c >= 48 and c <= 57 }
+
+# Where the sign stands that ends an expression.
+proc end_of_pattern(b, i, sign) {
+    loop i < length(b) and b[i] != sign {
+        if b[i] == 91 and set.magic {
+            alloc end := i + 1
+            if end < length(b) and b[end] == 94 { end += 1 }
+            if end < length(b) and b[end] == 93 { end += 1 }
+            loop end < length(b) and b[end] != 93 { end += b[end] == 92 ? 2 : 1 }
+            if end < length(b) { i := end }
+        } elif b[i] == 92 and i + 1 < length(b) {
+            i += 1
+        }
+        i += 1
+    }
+    return i < length(b) ? i : length(b)
+}
+
+# \/ is a plain / in the expression, and \? in one that looks back is a ?.
+proc without_escape(b, sign) {
+    if sign != 63 { return b }
+    alloc out := to_bytes([])
+    alloc i := 0
+    loop i < length(b) {
+        if b[i] == 92 and i + 1 < length(b) {
+            if b[i + 1] != sign { append(out, 92) }
+            i += 1
+        }
+        append(out, b[i])
+        i += 1
+    }
+    return out
+}
+
+# * and #: the word at the cursor or behind it.
+proc look_for_word(ahead, whole, count) {
+    alloc b := line()
+    alloc at := ed.at
+    alloc is_word := proc(i) { return chars.kind(b, i) >= chars.WORD }
+    alloc i := at
+    # A word here, or the next one in the line, or other signs.
+    loop i < length(b) and not is_word(i) { i := chars.after(b, i) }
+    if i < length(b) {
+        loop i > 0 and chars.kind(b, chars.before(b, i)) == chars.kind(b, i) { i := chars.before(b, i) }
+    } else {
+        i := at
+        loop i < length(b) and chars.kind(b, i) == 0 { i := chars.after(b, i) }
+        if i >= length(b) { stop("There is no word here") }
+        loop i > 0 and chars.kind(b, chars.before(b, i)) == chars.SIGN { i := chars.before(b, i) }
+    }
+    return i
+}
+
+# === all moves ===============================================================
+
+proc wraps(key) { return str_find(set.whichwrap, key) >= 0 }
+
+proc move(name, count, given, op) {
+    m.many := false
+    m.exact := false
+    m.ends_line := false
+    alloc selects := state.selecting()
+    match name {
+        case "h" { return left(count, op, wraps("h")) }
+        case "<left>" { return left(count, op, wraps("<")) }
+        case "^H" { return left(count, op, wraps("b")) }
+        case "^?" { return left(count, op, wraps("b")) }
+        case "l" { return right(count, op, wraps("l")) }
+        case "<right>" { return right(count, op, wraps(">")) }
+        case " " { return right(count, op, wraps("s")) }
+        case "j" { return down(count) }
+        case "<down>" { return down(count) }
+        case "^N" { return down(count) }
+        case "^J" { return down(count) }
+        case "k" { return up(count) }
+        case "<up>" { return up(count) }
+        case "^P" { return up(count) }
+        case "+" { return down_first(count) }
+        case "^M" { return down_first(count) }
+        case "-" {
+            up(count)
+            state.to_first()
+            return "l"
+        }
+        case "_" {
+            if count > 1 { down(count - 1) }
+            if op != "y" { state.to_first() }
+            return "l"
+        }
+        case "0" {
+            state.go(ed.line, 0)
+            return "x"
+        }
+        case "<home>" {
+            state.go(ed.line, 0)
+            return "x"
+        }
+        case "^" {
+            state.to_first()
+            return "x"
+        }
+        case "$" { return to_end(count) }
+        case "<end>" { return to_end(count) }
+        case "|" {
+            ed.want := given ? count - 1 : 0
+            state.to_cell(ed.want)
+            ed.fresh := false
+            return "x"
+        }
+        case "w" { return words(count, false, op) }
+        case "W" { return words(count, true, op) }
+        case "<c-right>" { return words(count, true, op) }
+        case "e" { return ends(count, false, op) }
+        case "E" { return ends(count, true, op) }
+        case "b" { return starts(count, false) }
+        case "B" { return starts(count, true) }
+        case "<c-left>" { return starts(count, true) }
+        case "f" { return seek_typed(name, count) }
+        case "F" { return seek_typed(name, count) }
+        case "t" { return seek_typed(name, count) }
+        case "T" { return seek_typed(name, count) }
+        case ";" {
+            if ed.seek == none { stop("") }
+            return seek(ed.seek[0], ed.seek[1], count, true)
+        }
+        case "," {
+            if ed.seek == none { stop("") }
+            alloc letter := ed.seek[0]
+            return seek(letter >= "a" ? chr(ascii(letter) - 32) : keys.small(letter), ed.seek[1], count, true)
+        }
+        case "%" {
+            m.many := not given
+            if given {
+                if count > 100 { stop("") }
+                state.leave_mark()
+                state.to_start_of(clamped((text.count() * count + 99) // 100))
+                return "l"
+            }
+            alloc other := match_here()
+            if other == none { stop("") }
+            state.leave_mark()
+            state.go(other[0], other[1])
+            return "i"
+        }
+        case "G" {
+            state.leave_mark()
+            state.to_start_of(given ? clamped(count) : text.count())
+            return "l"
+        }
+        case "H" {
+            view.fit()
+            return in_window(view.from_top(count - 1))
+        }
+        case "M" {
+            view.fit()
+            return in_window(view.middle())
+        }
+        case "L" {
+            view.fit()
+            return in_window(view.from_bottom(count - 1))
+        }
+        case "(" { return sentences(count, false) }
+        case ")" { return sentences(count, true) }
+        case "{" {
+            m.many := true
+            ed.fresh := true
+            paragraph(count, -1)
+            return "x"
+        }
+        case "}" {
+            m.many := true
+            ed.fresh := true
+            alloc whole := paragraph(count, 1)
+            return whole ? "i" : "x"
+        }
+        case "n" {
+            m.many := true
+            return search(count, false)
+        }
+        case "N" {
+            m.many := true
+            return search(count, true)
+        }
+        case "*" { return word_here(true, true, count) }
+        case "#" { return word_here(false, true, count) }
+        case "'" { return to_mark(true) }
+        case "`" { return to_mark(false) }
+        case "g" { return with_g(count, given, op) }
+        case "[" { return with_bracket(false, count) }
+        case "]" { return with_bracket(true, count) }
+        case "^A" { return "" }
+    }
+    return ""
+}
+
+proc left(count, op, wraps) {
+    for n in 0..count {
+        if ed.at > 0 {
+            ed.at := chars.before(line(), ed.at)
+        } elif wraps and ed.line > 1 {
+            ed.line -= 1
+            ed.at := state.selecting() ? length(line()) : chars.last(line())
+            if (op == "d" or op == "c") and length(line()) > 0 {
+                ed.at := length(line())
+                m.exact := true
+            }
+        } else {
+            if op == "" and n == 0 { stop("") }
+            break
+        }
+    }
+    ed.fresh := true
+    return "x"
+}
+
+proc right(count, op, wraps) {
+    alloc kind := "x"
+    alloc behind := state.selecting()
+    for n in 0..count {
+        alloc b := line()
+        alloc next := chars.after(b, ed.at)
+        if behind ? ed.at >= length(b) : next >= length(b) {
+            if wraps and ed.line < text.count() {
+                # An operator takes the end of the line with it.
+                if op != "" and kind == "x" and ed.at < length(b) {
+                    kind := "i"
+                } else {
+                    ed.line += 1
+                    ed.at := 0
+                    kind := "x"
+                }
+                continue
+            }
+            if op == "" {
+                if n == 0 { stop("") }
+            } elif length(b) > 0 {
+                kind := "i"
+            }
+            break
+        }
+        ed.at := next
+    }
+    ed.fresh := true
+    return kind
+}
+
+proc down(count) {
+    if ed.line >= text.count() and count > 0 { stop("") }
+    state.to_line(clamped(ed.line + count))
+    return "l"
+}
+
+proc up(count) {
+    if ed.line <= 1 and count > 0 { stop("") }
+    state.to_line(clamped(ed.line - count))
+    return "l"
+}
+
+proc down_first(count) {
+    down(count)
+    state.to_first()
+    return "l"
+}
+
+proc to_end(count) {
+    ed.want := -1
+    ed.fresh := false
+    if count > 1 { down(count - 1) }
+    state.to_cell(-1)
+    m.ends_line := true
+    return "i"
+}
+
+proc words(count, large, op) {
+    alloc from := state.place()
+    alloc ok := true
+    alloc kind := "x"
+    alloc change := op == "c" and char_here() != 0
+    if change and not is_space(char_here()) {
+        kind := "i"
+        ok := word_end(count, large, true, false)
+    } else {
+        ok := word_on(count, large, op != "")
+    }
+    if state.is_before(from, state.place()) and step_in() { kind := "i" }
+    if not ok and op == "" { stop("") }
+    ed.fresh := true
+    return kind
+}
+
+proc ends(count, large, op) {
+    alloc from := state.place()
+    alloc ok := word_end(count, large, false, false)
+    ed.fresh := true
+    if state.is_before(from, state.place()) { step_in() }
+    if not ok and op == "" { stop("") }
+    return "i"
+}
+
+proc starts(count, large) {
+    ed.fresh := true
+    if not word_back(count, large, false) { stop("") }
+    return "x"
+}
+
+proc seek_typed(name, count) {
+    alloc key := keys.next("")
+    if key == 22 { key := keys.next("") }
+    if key < 0 or key == keys.ESCAPE { stop("") }
+    ed.seek := [name, key]
+    return seek(name, key, count, false)
+}
+
+proc sentences(count, ahead) {
+    m.many := true
+    alloc from := state.place()
+    if not sentence(count, ahead) { stop("") }
+    alloc to := state.place()
+    put(from)
+    state.leave_mark()
+    put(to)
+    ed.fresh := true
+    return step_in() ? "i" : "x"
+}
+
+proc in_window(n) {
+    state.leave_mark()
+    state.to_start_of(clamped(n))
+    return "l"
+}
+
+proc word_here(ahead, whole, count) {
+    m.many := true
+    alloc at := look_for_word(ahead, whole, count)
+    alloc b := line()
+    alloc kind := chars.kind(b, at)
+    alloc end := at
+    loop end < length(b) and chars.kind(b, end) == kind { end := chars.after(b, end) }
+    alloc found := to_bytes([])
+    if whole and kind >= chars.WORD { found := to_bytes("\\<") }
+    for i in at..end {
+        if b[i] in [92, 47, 46, 42, 36, 94, 126, 91] { append(found, 92) }
+        append(found, b[i])
+    }
+    if whole and kind >= chars.WORD { found := found + to_bytes("\\>") }
+    state.leave_mark()
+    ed.look := {bytes: found, offset: none, ahead: ahead, no_smart: true, re: none, key: none}
+    ed.at := at
+    return search(count, false)
+}
+
+# The place of a mark, or none.
+proc mark(name) {
+    if name == "`" { name := "'" }
+    if name == "(" or name == ")" or name == "{" or name == "}" {
+        alloc here := state.place()
+        if name == "(" or name == ")" { sentence(1, name == ")") } else { paragraph(1, name == "}" ? 1 : -1) }
+        alloc there := state.place()
+        put(here)
+        return there
+    }
+    if name == "'" and not has_key(text.t.marks, "'") { return [1, 0] }
+    if not has_key(text.t.marks, name) { return none }
+    alloc [n, at] := text.t.marks[name]
+    if n < 1 or n > text.count() { return none }
+    alloc size := length(text.line(n))
+    return [n, at > size ? size : at]
+}
+
+proc to_mark(whole) {
+    alloc name := keys.shown(keys.next(""))
+    if name == "[" or name == "]" or name == "<" or name == ">" { }
+    alloc there := mark(name)
+    if there == none { stop(f"There is no mark {name}") }
+    state.leave_mark()
+    state.go(there[0], there[1])
+    if whole {
+        state.to_first()
+        return "l"
+    }
+    m.many := true
+    state.keep_inside()
+    return "x"
+}
+
+# g and another key. What is no move is given back as "g" with the key in
+# `second`.
+alloc second := {key: ""}
+
+proc with_g(count, given, op) {
+    alloc name := keys.shown(keys.next("n"))
+    second.key := name
+    match name {
+        case "g" {
+            state.leave_mark()
+            state.to_start_of(clamped(given ? count : 1))
+            return "l"
+        }
+        case "e" { return ends_back(count, false) }
+        case "E" { return ends_back(count, true) }
+        case "_" {
+            ed.want := -1
+            ed.fresh := false
+            if count > 1 { down(count - 1) }
+            alloc b := line()
+            alloc at := length(b)
+            loop at > 0 and chars.is_blank(b[at - 1]) { at -= 1 }
+            state.go(ed.line, at > 0 ? chars.before(b, at) : 0)
+            return "i"
+        }
+        case "j" { return rows_down(count, op) }
+        case "k" { return rows_down(-count, op) }
+        case "<down>" { return rows_down(count, op) }
+        case "<up>" { return rows_down(-count, op) }
+        case "0" { return in_row(0) }
+        case "^" {
+            in_row(0)
+            alloc b := line()
+            loop ed.at < length(b) and chars.is_blank(b[ed.at]) { ed.at += 1 }
+            step_in()
+            return "x"
+        }
+        case "$" {
+            if count > 1 { rows_down(count - 1, op) }
+            in_row(view.columns() - 1)
+            return "i"
+        }
+        case "m" { return in_row(view.columns() // 2) }
+        case "M" {
+            alloc cells := chars.cell_at(line(), length(line()), set.tabstop)
+            ed.want := (cells + (given ? 0 : 1)) * (given ? count : 50) // 100
+            state.to_cell(ed.want)
+            ed.fresh := false
+            return "x"
+        }
+        case "o" {
+            state.leave_mark()
+            alloc left := given ? count - 1 : 0
+            alloc n := 1
+            loop n < text.count() and left > length(text.line(n)) {
+                left -= length(text.line(n)) + 1
+                n += 1
+            }
+            state.go(n, left)
+            state.keep_inside()
+            return "x"
+        }
+        case "*" { return word_here(true, false, count) }
+        case "#" { return word_here(false, false, count) }
+        case "'" { return quiet_mark(true) }
+        case "`" { return quiet_mark(false) }
+        case "d" {
+            # To where the word is first used in this function: where it is
+            # most likely declared.
+            return declared()
+        }
+    }
+    return ""
+}
+
+proc quiet_mark(whole) {
+    alloc jumps := [text.t.jumps, text.t.jump, has_key(text.t.marks, "'") ? text.t.marks["'"] : none]
+    alloc kind := to_mark(whole)
+    text.t.jumps := jumps[0]
+    text.t.jump := jumps[1]
+    if jumps[2] == none { dict_delete(text.t.marks, "'") } else { text.t.marks["'"] := jumps[2] }
+    return kind
+}
+
+proc declared() {
+    alloc at := look_for_word(true, true, 1)
+    alloc b := line()
+    if chars.kind(b, at) < chars.WORD { stop("") }
+    alloc end := at
+    alloc kind := chars.kind(b, at)
+    loop end < length(b) and chars.kind(b, end) == kind { end := chars.after(b, end) }
+    ed.look := {bytes: to_bytes("\\<") + b[at:end] + to_bytes("\\>"), offset: none, ahead: true, no_smart: true, re: none, key: none}
+    alloc re := compile(ed.look.bytes, true)
+    alloc from := ed.line
+    loop from > 1 and not (length(text.line(from)) > 0 and text.line(from)[0] == 123) { from -= 1 }
+    loop from > 1 and length(text.line(from - 1)) > 0 { from -= 1 }
+    prepare()
+    for n in from..=text.count() {
+        alloc hit := expr.find(re, text, n, 0)
+        if hit != none {
+            state.leave_mark()
+            state.go(hit[0], hit[1])
+            ed.bright := true
+            return "x"
+        }
+    }
+    stop("")
+}
+
+proc ends_back(count, large) {
+    ed.fresh := true
+    if not word_end_back(count, large, false) { stop("") }
+    return "i"
+}
+
+# gj and gk: rows of the screen, which are parts of a long line.
+proc rows_down(by, op) {
+    if not set.wrap { return by > 0 ? down(by) : up(-by) }
+    alloc width := view.columns()
+    state.find_want()
+    alloc cell := state.cursor_cell()
+    alloc want := ed.want < 0 ? width - 1 : ed.want % width
+    alloc row := cell // width
+    for n in 0..magnitude(by) {
+        if by > 0 {
+            alloc last := view.last_cell(ed.line) // width
+            if row < last { row += 1 } elif ed.line < text.count() {
+                ed.line += 1
+                row := 0
+            } else {
+                if n == 0 { stop("") }
+                break
+            }
+        } elif row > 0 { row -= 1 } elif ed.line > 1 {
+            ed.line -= 1
+            row := view.last_cell(ed.line) // width
+        } else {
+            if n == 0 { stop("") }
+            break
+        }
+    }
+    state.to_cell(row * width + want)
+    ed.want := row * width + want
+    ed.fresh := false
+    return "x"
+}
+
+proc in_row(cell) {
+    alloc width := view.columns()
+    alloc here := chars.cell_at(line(), ed.at, set.tabstop)
+    state.to_cell(set.wrap ? here // width * width + cell : cell)
+    ed.fresh := true
+    return "x"
+}
+
+proc with_bracket(ahead, count) {
+    alloc key := keys.next("")
+    alloc name := keys.shown(key)
+    second.key := name
+    m.many := true
+    match name {
+        case "[" {
+            section(count, ahead ? 1 : -1, ahead ? 125 : 123)
+            ed.fresh := true
+            return section_kind(ahead)
+        }
+        case "]" {
+            section(count, ahead ? 1 : -1, ahead ? 123 : 125)
+            ed.fresh := true
+            return section_kind(ahead)
+        }
+        case "'" { return near_mark(ahead, true, count) }
+        case "`" { return near_mark(ahead, false, count) }
+        case "*" { return near_comment(ahead) }
+        case "/" { return near_comment(ahead) }
+    }
+    alloc want := {"(": 40, "{": 123, ")": 41, "}": 125}
+    if has_key(want, name) and (name == ")" or name == "}") == ahead {
+        # The bracket that is open here, or that one's end.
+        alloc c := want[name]
+        alloc [other, _] := partner(c)
+        alloc at := [ed.line, ed.at]
+        for k in 0..count {
+            alloc there := find_other(at[0], at[1], other, c, ahead, 0)
+            if there == none {
+                if k == 0 { stop("") }
+                break
+            }
+            at := there
+        }
+        state.leave_mark()
+        state.go(at[0], at[1])
+        return ahead ? "i" : "x"
+    }
+    return ""
+}
+
+proc section_kind(ahead) {
+    if ahead and ed.line == text.count() and length(line()) > 0 and not (line()[0] in [123, 125]) {
+        ed.at := chars.last(line())
+        return "i"
+    }
+    return "x"
+}
+
+# To the next small letter mark.
+proc near_mark(ahead, whole, count) {
+    alloc at := state.place()
+    if whole and ahead { at := [ed.line, 0x7FFFFFFF] }
+    if whole and not ahead { at := [ed.line, 0] }
+    for k in 0..count {
+        alloc best := none
+        for name in dict_keys(text.t.marks) {
+            if name < "a" or name > "z" { continue }
+            alloc one := text.t.marks[name]
+            if ahead ? state.is_before(at, one) and (best == none or state.is_before(one, best)) : state.is_before(one, at) and (best == none or state.is_before(best, one)) {
+                best := one
+            }
+        }
+        if best == none {
+            if k == 0 { stop("") }
+            break
+        }
+        at := best
+    }
+    state.leave_mark()
+    state.go(at[0], at[1])
+    if whole {
+        state.to_first()
+        return "l"
+    }
+    state.keep_inside()
+    return "x"
+}
+
+proc near_comment(ahead) {
+    alloc there := ahead ? comment_end(ed.at) : comment_start(ed.at + 1)
+    if there == none { stop("") }
+    state.leave_mark()
+    state.go(there[0], there[1])
+    return ahead ? "i" : "x"
+}

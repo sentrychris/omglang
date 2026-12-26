@@ -1,0 +1,225 @@
+;;;omg
+
+# tools/vi/copies.omg: what is typed and not saved is kept, so that it is
+# there when the machine or vi stops
+#
+# Each vi with changes has a file of its own in ~/.local/state/omg/vi, that
+# nobody else can read: a line of JSON, {path, pid, time, dos}, and then the
+# text. It is written a few seconds after the last key, and removed when vi
+# ends or the text is saved. Those that are left over are found by vi -r.
+
+import "std/json" as json
+import "std/path" as path
+import "state.omg" as state
+import "text.omg" as text
+import "files.omg" as files
+import "opened.omg" as opened
+import "../unix/lib/cmd.omg" as cmd
+import "../unix/lib/moment.omg" as moment
+import "../lib/clock.omg" as clock
+import "../lib/signals.omg" as signals
+
+alloc ed := state.ed
+alloc set := state.set
+
+alloc QUIET := 3000                # so many ms after the last change
+alloc MOST := 30000                # but at least so often while somebody types
+
+alloc c := {
+    folder: none,                   # where they are, "" if there is no such place
+    file: "",                       # the one that this vi has now
+    from: "",                       # the one that this text came from
+    changes: -1,                    # the state of the text that is in it
+    seen: -1, since: 0,             # the last change that was seen, and when
+    first: 0,                       # when the oldest change came that is not in the copy
+    cost: 0                         # how long writing it took
+}
+
+proc folder() {
+    if c.folder != none { return c.folder }
+    alloc place := env_get("OMG_VI_STATE") ?? ""
+    if place == "" {
+        alloc base := env_get("XDG_STATE_HOME") ?? ""
+        if base == "" { base := files.home() == "" ? "" : path.join(files.home(), ".local/state") }
+        place := base == "" ? "" : path.join(base, "omg/vi")
+    }
+    c.folder := place
+    return place
+}
+
+proc prepare() {
+    alloc place := folder()
+    if place == "" { return false }
+    try {
+        if not file_exists(place) {
+            make_dir(place)
+            chmod(place, 0o700)
+        }
+    } except e {
+        c.folder := ""
+        return false
+    }
+    return true
+}
+
+# Writes the copy. False when that cannot be done.
+proc keep() {
+    if not prepare() { return false }
+    alloc began := clock_ms()
+    if c.file == "" { c.file := path.join(folder(), f"{getpid()}-{time_ms()}") }
+    alloc head := json.stringify({path: ed.path == "" ? "" : files.absolute(ed.path), pid: getpid(), time: time_ms(), dos: set.fileformat == "dos", name: cmd.st.name})
+    try {
+        alloc h := file_open(c.file + ".new", "wb", 0o600)
+        try {
+            cmd.write_all(h, to_bytes(head + "\n"))
+            for piece in files.pieces(1, text.count(), false) { cmd.write_all(h, piece) }
+        } finally { file_close(h) }
+        file_rename(c.file + ".new", c.file)
+    } except e {
+        try { file_remove(c.file + ".new") } except e2 { }
+        return false
+    }
+    c.changes := text.t.changes
+    c.first := 0
+    c.cost := clock_ms() - began
+    return true
+}
+
+# Looks whether a copy is due, and says in how many ms to look again, or -1.
+proc idle() {
+    if not text.is_changed() {
+        if c.file != "" { drop() }
+        c.changes := text.t.changes
+        c.seen := text.t.changes
+        return -1
+    }
+    if text.t.changes == c.changes or folder() == "" { return -1 }
+    alloc now := clock_ms()
+    if c.first == 0 { c.first := now }
+    if text.t.changes != c.seen {
+        c.seen := text.t.changes
+        c.since := now
+    }
+    # A large text that takes long to write is written less often.
+    alloc quiet := c.cost * 20 > QUIET ? c.cost * 20 : QUIET
+    alloc due := c.since + quiet
+    if c.first + quiet + MOST < due { due := c.first + quiet + MOST }
+    if now < due { return due - now }
+    if not keep() { c.changes := text.t.changes }
+    return -1
+}
+
+# The copy has all that is in the text, or is made now.
+proc guard() { if text.is_changed() and (c.file == "" or c.changes != text.t.changes) { keep() } }
+
+proc remove(file) { try { file_remove(file) } except e { } }
+
+# There is nothing any more that could be lost.
+proc drop() {
+    if c.file != "" { remove(c.file) }
+    c.file := ""
+}
+
+# The text was saved, so the copy that it came from has done its work.
+proc saved() {
+    drop()
+    if c.from != "" { remove(c.from) }
+    c.from := ""
+}
+
+# --- those of others ---------------------------------------------------------
+
+# Is the vi that wrote it still there?
+proc is_alive(one) {
+    if one.pid == getpid() { return true }
+    if signals.send(one.pid, "EXIT") == "No such process" { return false }
+    # The number can belong to another program by now.
+    try {
+        alloc h := file_open(f"/proc/{one.pid}/cmdline", "rb")
+        alloc words := file_read(h)
+        file_close(h)
+        return str_find(bytes_to_string(words), one.name) >= 0
+    } except e {
+        return true
+    }
+}
+
+proc read_head(file) {
+    try {
+        alloc h := file_open(file, "rb")
+        alloc b := none
+        try { b := tcp_read(h, 65536) } finally { file_close(h) }
+        alloc end := 0
+        loop end < length(b) and b[end] != 10 { end += 1 }
+        alloc one := json.parse(bytes_to_string(b[:end]))
+        if type_of(one) != 6 or not has_key(one, "path") or not has_key(one, "pid") or not has_key(one, "time") { return none }
+        return {path: one.path, pid: one.pid, time: one.time, dos: has_key(one, "dos") and one.dos == true, name: has_key(one, "name") ? one.name : "vi", file: file, size: end + 1}
+    } except e {
+        return none
+    }
+}
+
+# All copies, the newest first.
+proc all() {
+    alloc out := []
+    if folder() == "" or not is_dir(folder()) { return out }
+    for name in read_dir(folder()) {
+        if length(name) > 4 and name[-4:] == ".new" { continue }
+        alloc one := read_head(path.join(folder(), name))
+        if one != none { append(out, one) }
+    }
+    return cmd.sorted(out, proc(a, b) { return a.time > b.time })
+}
+
+proc time_of(one) { return moment.text("%Y-%m-%d %H:%M", one.time, clock.local(one.time)) }
+
+# What there is to say when a file is opened, "" for nothing.
+proc warning() {
+    if ed.path == "" { return "" }
+    alloc whole := files.absolute(ed.path)
+    for one in all() {
+        if one.path != whole or one.file == c.file or one.file == c.from { continue }
+        if is_alive(one) { return f"Another vi (process {one.pid}) has changes of this file that are not saved" }
+        return f":recover brings back changes of {time_of(one)} that were not saved"
+    }
+    return ""
+}
+
+proc list() {
+    alloc out := []
+    for one in all() {
+        append(out, f"{time_of(one)}  {one.path == "" ? "(no name) " + one.file : one.path}{is_alive(one) ? "  (open now)" : ""}")
+    }
+    return out
+}
+
+# Takes the text of a copy: the newest one of a file, or the one that `file`
+# is itself.
+proc recover(file) {
+    if file == "" { file := ed.path }
+    alloc found := none
+    if file != "" {
+        alloc whole := files.absolute(file)
+        for one in all() {
+            if (one.path == whole or one.file == whole) and one.file != c.file and not is_alive(one) {
+                found := one
+                break
+            }
+        }
+    }
+    if found == none { state.stop(file == "" ? "Which file?" : f"There is no copy of {file}") }
+    alloc got := files.load(found.file)
+    if got == none { state.stop("The copy is gone") }
+    drop()
+    alloc name := found.path == "" ? "" : file == found.file ? found.path : file
+    text.begin(got.lines[1:])
+    text.never_saved()
+    if name != ed.path { ed.path := name }
+    files.f.about := name == "" ? none : files.about(name)
+    set.fileformat := found.dos ? "dos" : "unix"
+    set.endofline := true
+    set.readonly := name != "" and not opened.may_write(name)
+    c.from := found.file
+    state.go(1, 0)
+    state.say(f"This is the copy of {time_of(found)}. {name == "" ? ":w NAME" : ":w"} saves it, and then the copy goes")
+}

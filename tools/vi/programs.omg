@@ -1,0 +1,130 @@
+;;;omg
+
+# tools/vi/programs.omg: other programs, for :! and what goes through them
+
+import "state.omg" as state
+import "files.omg" as files
+import "../unix/lib/cmd.omg" as cmd
+import "../lib/signals.omg" as signals
+
+alloc set := state.set
+
+alloc p := {
+    leave: none,                    # () gives the terminal away, and
+    come: none,                     # (wait) takes it back, with `wait` after a key
+    last: ""                        # the command that ! stands for
+}
+
+# The command with ! as the one before, but for \!.
+proc expanded(command) {
+    alloc out := ""
+    alloc i := 0
+    loop i < length(command) {
+        if command[i] == "\\" and i + 1 < length(command) and command[i + 1] == "!" {
+            out += "!"
+            i += 2
+            continue
+        }
+        if command[i] == "!" {
+            if p.last == "" { state.stop("There was no command before this one") }
+            out += p.last
+        } else {
+            out += command[i]
+        }
+        i += 1
+    }
+    p.last := out
+    return out
+}
+
+# What is typed at the terminal is for the program, and Ctrl-C ends that and
+# not vi.
+proc meanwhile(does) {
+    alloc was := {}
+    for name in ["INT", "QUIT", "TSTP"] {
+        was[name] := signals.action(name)
+        signals.treat(name, "ignore")
+    }
+    try { return does() } finally {
+        for name in dict_keys(was) { signals.treat(name, was[name]) }
+    }
+}
+
+proc where(options) {
+    if files.f.folder != "" { options["dir"] := files.f.folder }
+    return options
+}
+
+# Starts a shell with a command, or one that takes its commands from the
+# terminal for "". Returns how it ended.
+proc run(command, wait) {
+    alloc leave := p.leave
+    alloc come := p.come
+    if leave != none { leave() }
+    alloc code := 0
+    try {
+        code := meanwhile(proc() {
+            alloc q := process_start(command == "" ? [set.shell] : [set.shell, "-c", command], where({}))
+            return process_wait(q.process, -1)
+        })
+        if code != 0 and command != "" { cmd.to_stderr(f"The command ended with {code}\n") }
+    } except e {
+        cmd.to_stderr(f"{set.shell}: {cmd.why(e)}\n")
+        code := 127
+    }
+    if come != none { come(wait) }
+    return code
+}
+
+# What a command says, on both of its streams, to these pieces of bytes: [bytes,
+# how it ended]. With `input` none it may ask at the terminal.
+proc through(command, input) {
+    try {
+        return meanwhile(proc() { return talk(command, input) })
+    } except e {
+        if state.words_of(e) != none { raise(f"{e}") }
+        state.stop(f"{set.shell}: {cmd.why(e)}")
+    }
+}
+
+proc talk(command, input) {
+    alloc options := {stdout: "pipe", stderr: "stdout"}
+    if input != none { options["stdin"] := "pipe" }
+    alloc q := process_start([set.shell, "-c", command], where(options))
+    alloc parts := []
+    alloc to_write := q.stdin
+    alloc k := 0
+    alloc at := 0
+    if to_write != none { tcp_nonblocking(to_write, true) }
+    loop true {
+        if to_write != none and k >= length(input) {
+            tcp_close(to_write)
+            to_write := none
+        }
+        alloc [readable, writable] := tcp_poll([q.stdout], to_write == none ? [] : [to_write], -1)
+        if length(writable) > 0 {
+            alloc done := -1
+            # A program that ends before it has read all is no mistake.
+            try { done := tcp_write(to_write, input[k], at) } except e { }
+            if done < 0 {
+                tcp_close(to_write)
+                to_write := none
+            } else {
+                at += done
+                if at >= length(input[k]) {
+                    k += 1
+                    at := 0
+                }
+            }
+        }
+        if length(readable) > 0 {
+            alloc piece := tcp_read(q.stdout, 65536)
+            if length(piece) == 0 { break }
+            append(parts, piece)
+        }
+    }
+    if to_write != none { tcp_close(to_write) }
+    tcp_close(q.stdout)
+    alloc code := process_wait(q.process, -1)
+    return [length(parts) == 0 ? to_bytes([]) : cmd.join(parts), code]
+}

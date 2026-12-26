@@ -1,0 +1,1271 @@
+;;;omg
+
+# tools/vi/normal.omg: the commands that are keys
+#
+# command() reads one and does it: an optional register, a count, and then a
+# move, an operator with a move or an object behind it, or one of the others.
+# With a selection the operators take that.
+
+import "state.omg" as state
+import "text.omg" as text
+import "chars.omg" as chars
+import "keys.omg" as keys
+import "registers.omg" as registers
+import "moves.omg" as moves
+import "objects.omg" as objects
+import "changes.omg" as changes
+import "insert.omg" as insert
+import "prompt.omg" as prompt
+import "view.omg" as view
+
+alloc ed := state.ed
+alloc set := state.set
+alloc stop := state.stop
+alloc place := state.place
+alloc is_before := state.is_before
+
+alloc n := {
+    change: false,                  # the command changed something and can be repeated
+    last: none,                     # that command: {keys, count, given, register, area}
+    area: none,                     # what a repeated command takes instead of a selection
+    macro: "",                      # the register that @@ means
+    ends: -1,                       # the file of the command line at which vi was asked to end before
+    ex: none,                       # does a line that was typed after ":"
+    file_info: none,                # says what Ctrl-G says
+    other_file: none,               # goes to the file before this one
+    at_file: none,                  # goes to the file whose name is at the cursor
+    leave: none,                    # ZZ and ZQ
+    to_ex: none                     # Q
+}
+
+alloc OPERATORS := ["d", "c", "y", ">", "<", "!", "=", "g~", "gu", "gU", "g?", "gq", "gw"]
+
+# === reading =================================================================
+
+# Reads a register and a count into c, and gives the name of the key behind
+# them. They are no part of what . does again.
+proc prefix(c, mode) {
+    loop true {
+        alloc key := keys.next(mode)
+        alloc name := keys.shown(key)
+        if name == "\"" {
+            if mode == "o" { stop("") }
+            alloc which := keys.shown(keys.next(""))
+            if length(which) != 1 or not registers.is_name(which) { stop("") }
+            c.register := which
+            list_pop(keys.k.done)
+            list_pop(keys.k.done)
+            ed.pending += "\"" + which
+        } elif (name >= "1" and name <= "9" and length(name) == 1) or (name == "0" and c.given) {
+            c.count := (c.given ? c.count * 10 : 0) + key - 48
+            if c.count > 999999999 { c.count := 999999999 }
+            c.given := true
+            list_pop(keys.k.done)
+            ed.pending += name
+        } elif name == "<del>" and c.given {
+            list_pop(keys.k.done)
+            c.count := c.count // 10
+            c.given := c.count > 0
+        } else {
+            ed.pending += name
+            return name
+        }
+    }
+}
+
+proc command() {
+    alloc c := {register: "", count: 1, given: false}
+    keys.k.done := []
+    ed.pending := ""
+    ed.mark_before := none
+    n.change := false
+    n.area := none
+    state.note_cursor()
+    try {
+        if state.selecting() {
+            alloc name := prefix(c, "v")
+            begin(c)
+            selected(name, c)
+        } else {
+            alloc name := prefix(c, "n")
+            begin(c)
+            plain(name, c)
+        }
+        finish(c)
+    } finally {
+        # A jump to where one is already does not count.
+        if ed.mark_before != none and text.t.marks["'"] == place() { text.t.marks["'"] := ed.mark_before }
+    }
+}
+
+proc begin(c) {
+    text.t.watch := true
+    text.close_step()
+    state.note_cursor()
+}
+
+proc finish(c) {
+    ed.pending := ""
+    if n.change and length(keys.k.done) > 0 {
+        n.last := {keys: keys.k.done, count: c.count, given: c.given, register: c.register, area: n.area}
+    }
+    if not state.inserting() { state.keep_inside() }
+}
+
+# === commands without a selection ============================================
+
+proc plain(name, c) {
+    if name in OPERATORS { return operate(name, c) }
+    alloc count := c.count
+    match name {
+        case "x" { return as_operator("dl", c) }
+        case "<del>" { return as_operator("dl", c) }
+        case "X" { return as_operator("dh", c) }
+        case "D" { return as_operator("d$", c) }
+        case "C" { return as_operator("c$", c) }
+        case "s" { return as_operator("cl", c) }
+        case "S" { return as_operator("cc", c) }
+        case "Y" { return as_operator("yy", c) }
+        case "i" { return typing(state.place(), c, "") }
+        case "<insert>" { return typing(state.place(), c, "") }
+        case "a" { return typing([ed.line, chars.after(state.line(), ed.at)], c, "") }
+        case "I" { return typing([ed.line, chars.first_sign(state.line())], c, "") }
+        case "A" { return typing([ed.line, length(state.line())], c, "") }
+        case "o" { return typing(none, c, "o") }
+        case "O" { return typing(none, c, "O") }
+        case "R" {
+            n.change := true
+            insert.run("replace", count, "", false)
+            return none
+        }
+        case "p" { return paste(name, c) }
+        case "P" { return paste(name, c) }
+        case "J" { return join(c, true) }
+        case "r" { return replace(c) }
+        case "~" {
+            if set.tildeop { return operate("g~", c) }
+            return swap_letters(count)
+        }
+        case "&" {
+            n.change := true
+            alloc ex := n.ex
+            return ex("s")
+        }
+        case "u" { return undo(count, true) }
+        case "^R" { return undo(count, false) }
+        case "U" {
+            alloc there := text.line_back()
+            if there == none { stop("There is nothing to take back in a line") }
+            state.go(there[0], there[1])
+            return none
+        }
+        case "." { return again(c) }
+        case "v" { return select("visual", c) }
+        case "V" { return select("lines", c) }
+        case "^V" { return select("block", c) }
+        case "^Q" { return select("block", c) }
+        case "^A" { return add(count) }
+        case "^X" { return add(-count) }
+        case "z" { return scroll(c) }
+        case "Z" {
+            alloc leave := n.leave
+            alloc how := keys.shown(keys.next(""))
+            if how != "Z" and how != "Q" { stop("") }
+            return leave(how)
+        }
+        case "^Z" {
+            alloc ex := n.ex
+            return ex(to_bytes("suspend"))
+        }
+        case "Q" {
+            alloc to_ex := n.to_ex
+            return to_ex()
+        }
+        case "^^" {
+            alloc other_file := n.other_file
+            return other_file()
+        }
+        case "^[" { return none }
+        case "^W" {
+            # There are no windows, but it is a command of two keys.
+            keys.next("")
+            stop("vi shows one file at a time")
+        }
+        case "^C" {
+            state.say("Type  :q!  and Enter to leave vi without saving")
+            return none
+        }
+    }
+    if both(name, c) { return none }
+    alloc second := moves.second
+    second.key := ""
+    alloc kind := move(name, c, "")
+    if kind == "" {
+        name := name + second.key
+        if name in OPERATORS { return operate(name, c) }
+        alloc done := with_two(name, c)
+        if not done { stop("") }
+        return none
+    }
+    moves.step_in()
+}
+
+# A move, or a search that is typed.
+proc move(name, c, op) {
+    if name == "/" or name == "?" {
+        alloc typed := prompt.read(name, "")
+        if typed == none { stop("") }
+        moves.m.many := true
+        moves.m.exact := false
+        alloc before := state.place()
+        return moves.look_for(typed, name == "/", c.count)
+    }
+    alloc kind := moves.move(name, c.count, c.given, op)
+    # To the next section, but its line may begin with blanks.
+    if op == "" and kind != "" and (name == "[" or name == "]") and (moves.second.key == "[" or moves.second.key == "]") { state.to_first() }
+    return kind
+}
+
+# Commands of two keys that are no moves.
+proc with_two(name, c) {
+    match name {
+        case "gv" {
+            if ed.last_area == none { stop("") }
+            alloc [mode, from, to, want] := ed.last_area
+            ed.mode := mode
+            ed.from := [moves.clamped(from[0]), from[1]]
+            state.put(to)
+            state.keep_inside()
+            if ed.from[1] > length(text.line(ed.from[0])) { ed.from := [ed.from[0], length(text.line(ed.from[0]))] }
+            ed.want := want
+            ed.fresh := want >= 0
+        }
+        case "gi" {
+            alloc there := has_key(text.t.marks, "^") ? text.t.marks["^"] : [ed.line, ed.at]
+            alloc line := moves.clamped(there[0])
+            alloc size := length(text.line(line))
+            # Done again it is an i.
+            keys.k.done := [105]
+            typing([line, there[1] > size ? size : there[1]], c, "")
+        }
+        case "gI" { typing([ed.line, 0], c, "") }
+        case "gJ" { join(c, false) }
+        case "gp" { paste(name, c) }
+        case "gP" { paste(name, c) }
+        case "[p" { paste_indented(true, c) }
+        case "]p" { paste_indented(false, c) }
+        case "ga" { tell_character() }
+        case "g8" {
+            alloc b := state.line()
+            state.say(length(b) == 0 ? "NUL" : list_join([two_digits(one) for one in b[ed.at:chars.after(b, ed.at)]], " "))
+        }
+        case "gQ" {
+            alloc to_ex := n.to_ex
+            return to_ex()
+        }
+        case "gf" {
+            alloc at_file := n.at_file
+            at_file()
+        }
+        case "g&" {
+            alloc ex := n.ex
+            n.change := true
+            ex("%s//~/&")
+        }
+        case "gR" {
+            n.change := true
+            insert.run("replace", c.count, "", false)
+        }
+        else { return false }
+    }
+    return true
+}
+
+proc two_digits(byte) { return ("0" + hex(byte))[-2:] }
+
+proc tell_character() {
+    alloc b := state.line()
+    if length(b) == 0 {
+        state.say("NUL")
+        return none
+    }
+    alloc parts := []
+    alloc i := ed.at
+    loop i < chars.after(b, ed.at) {
+        alloc one := chars.code(b, i)
+        append(parts, f"<{bytes_to_string(chars.shown(b, i))}> {one}, hex {hex(one)}, octal {changes.in_base(one, 8)}")
+        i += chars.size(b, i)
+    }
+    state.say(list_join(parts, "  "))
+}
+
+# Commands that do the same with a selection. False when it is none of them.
+proc both(name, c) {
+    match name {
+        case ":" {
+            alloc given := state.selecting() ? "'<,'>" : c.given ? (c.count == 1 ? "." : f".,.+{c.count - 1}") : ""
+            alloc typed := prompt.read(":", given)
+            if state.selecting() { leave_selection() }
+            keys.k.done := []
+            if typed != none {
+                alloc ex := n.ex
+                registers.r.command := bytes_to_string(typed)
+                ex(typed)
+            }
+        }
+        case "m" {
+            alloc which := keys.shown(keys.next(""))
+            if which == "`" { which := "'" }
+            if not (which == "'" or which == "[" or which == "]" or which == "<" or which == ">" or (length(which) == 1 and which >= "a" and which <= "z")) { stop("") }
+            if which == "<" or which == ">" {
+                if ed.last_area == none { ed.last_area := ["visual", place(), place(), 0] } else { ed.last_area[which == "<" ? 1 : 2] := place() }
+            }
+            text.t.marks[which] := place()
+        }
+        case "q" { record() }
+        case "@" { play(c.count) }
+        case "^G" {
+            alloc about_it := n.file_info
+            about_it()
+        }
+        case "^L" { ed.message := "" }
+        case "^O" { jump(-c.count) }
+        case "^I" { jump(c.count) }
+        case "^D" { half_page(c, 1) }
+        case "^U" { half_page(c, -1) }
+        case "^F" { page(c.count) }
+        case "<pagedown>" { page(c.count) }
+        case "^B" { page(-c.count) }
+        case "<pageup>" { page(-c.count) }
+        case "^E" { roll(c.count) }
+        case "^Y" { roll(-c.count) }
+        case "<focus>" { }
+        case "<paste>" {
+            # Pasted text is text, whatever vi would make of its letters.
+            if state.selecting() { leave_selection() }
+            if length(state.line()) > 0 { ed.at := chars.after(state.line(), ed.at) }
+            insert.paste()
+            moves.step_in()
+        }
+        else { return false }
+    }
+    return true
+}
+
+# === operators ===============================================================
+
+# x is dl, and so on.
+proc as_operator(sequence, c) {
+    keys.k.done := [ascii(sequence[0])]
+    keys.push([ascii(sequence[1])], true)
+    return operate(sequence[0], c)
+}
+
+# Reads what the operator is for, and does it.
+proc operate(op, c) {
+    alloc more := {register: c.register, count: 1, given: false}
+    alloc start := place()
+    if not set.startofline { state.find_want() }
+    alloc force := ""
+    alloc name := ""
+    loop true {
+        name := prefix(more, "o")
+        if name in ["v", "V", "^V"] { force := name } else { break }
+    }
+    if more.given {
+        c.count := c.count * more.count
+        c.given := true
+    }
+    c.register := more.register
+    if name == "^[" or name == "^C" { stop("") }
+    alloc area := none
+    alloc last_key := op[length(op) - 1]
+    if name == last_key or (name == "g" and length(op) == 2 and peeked(last_key)) {
+        # Twice the same: whole lines.
+        if c.count > 1 { moves.down(c.count - 1) }
+        alloc end := op == "y" ? [ed.line, start[1]] : [ed.line, chars.first_sign(state.line())]
+        if op != "y" {
+            state.to_first()
+            end := place()
+        }
+        area := area_of(start, end, "l", force, op)
+    } elif name == "i" or name == "a" {
+        alloc found := objects.pick(name == "a", keys.shown(keys.next("")), c.count)
+        if found == none { stop("") }
+        start := found[0]
+        area := area_of(start, found[1], found[2], force, op)
+    } else {
+        moves.second.key := ""
+        alloc kind := move(name, c, op == "c" and is_word_move(name) ? "c" : op)
+        if kind == "" and name == "g" and moves.second.key == "v" and ed.last_area != none {
+            alloc [mode, from, to, want] := ed.last_area
+            ed.from := from
+            state.put(to)
+            ed.mode := mode
+            ed.want := want
+            area := selection(op)
+            ed.mode := "normal"
+        } elif kind == "" {
+            stop("")
+        } else {
+            area := area_of(start, place(), kind, force, op)
+            area.many := moves.m.many and not (name in ["'"])
+        }
+    }
+    state.put(start)
+    do(op, area, c)
+}
+
+proc is_word_move(name) { return name == "w" or name == "W" }
+
+# After "g" in the middle of an operator: is the next key this one?
+proc peeked(letter) {
+    alloc key := keys.next("")
+    if key == ascii(letter) { return true }
+    keys.push([key], true)
+    list_pop(keys.k.done)
+    return false
+}
+
+# The area between two places, for a move of this kind.
+proc area_of(a, b, kind, force, op) {
+    if is_before(b, a) { [a, b] := [b, a] }
+    if force == "V" { kind := "l" }
+    if force == "v" { kind := kind == "l" ? "x" : kind == "x" ? "i" : "x" }
+    # Both corners are part of it, wherever the move would have ended.
+    if force == "^V" { return block_between(a, b, true, false) }
+    if kind == "l" { return {kind: "lines", from: a, to: b, forced: force != "", many: false, visual: false} }
+    alloc [last, at] := b
+    if kind == "x" and at == 0 and last > a[0] and not moves.m.exact {
+        # Up to the start of a line means up to the end of the one before,
+        # and whole lines if nothing stands before the start.
+        last -= 1
+        if chars.first_sign(text.line(a[0])) >= a[1] { return {kind: "lines", from: a, to: [last, 0], forced: force != "", many: false, visual: false} }
+        at := length(text.line(last))
+    } elif kind == "i" {
+        # C in an empty line empties the register as well.
+        if length(text.line(last)) == 0 and last == a[0] { return {kind: "part", from: a, to: b, blank: true, forced: false, many: false, visual: false} }
+        at := chars.after(text.line(last), at)
+    }
+    return {kind: "part", from: a, to: [last, at], open: kind == "x", forced: force != "", many: false, visual: false}
+}
+
+# The block whose corners are two places.
+proc block_between(a, b, with_last, to_end) {
+    alloc lines := [text.line(a[0]), text.line(b[0])]
+    alloc first := chars.cell_at(lines[0], a[1], set.tabstop)
+    alloc second := chars.cell_at(lines[1], b[1], set.tabstop)
+    alloc end := first + (a[1] < length(lines[0]) ? chars.cells(lines[0], a[1], first, set.tabstop) : 1) - 1
+    alloc end2 := second + (b[1] < length(lines[1]) ? chars.cells(lines[1], b[1], second, set.tabstop) : 1) - 1
+    if not with_last {
+        if second > first { end2 := second - 1 } else { end := first - 1 }
+    }
+    alloc left := first < second ? first : second
+    alloc right := to_end ? -1 : end > end2 ? end : end2
+    return {kind: "block", from: a, to: b, left: left, right: right, forced: true, many: false, visual: false}
+}
+
+# Does what an operator does with an area.
+proc do(op, area, c) {
+    # Undoing puts the cursor back to where the area begins.
+    alloc here := place()
+    state.put(area.from)
+    state.note_cursor()
+    if op in [">", "<", "!", "=", "gq", "gw"] and area.kind == "part" { area := {**area, kind: "lines"} }
+    match op {
+        case "y" {
+            changes.copy(area, c.register)
+            to_front(area)
+        }
+        case "d" {
+            n.change := true
+            changes.delete(area, c.register, false)
+        }
+        case "c" { change(area, c) }
+        case ">" {
+            n.change := true
+            changes.shift(area, area.visual ? c.count : 1)
+        }
+        case "<" {
+            n.change := true
+            changes.shift(area, area.visual ? -c.count : -1)
+        }
+        case "g~" { letters(area, changes.swap_case) }
+        case "gu" { letters(area, chars.lower) }
+        case "gU" { letters(area, chars.upper) }
+        case "g?" { letters(area, changes.rot13) }
+        case "gq" {
+            n.change := true
+            changes.fill(area.from[0], area.to[0])
+        }
+        case "gw" {
+            n.change := true
+            changes.fill(area.from[0], area.to[0])
+            state.put(here)
+        }
+        case "!" {
+            alloc [a, b] := [area.from[0], area.to[0]]
+            ed.line := a
+            alloc given := a == b ? ".!" : b == text.count() and a == 1 ? "%!" : f".,.+{b - a}!"
+            alloc typed := prompt.read(":", given)
+            keys.k.done := []
+            if typed != none {
+                alloc ex := n.ex
+                registers.r.command := bytes_to_string(typed)
+                ex(typed)
+            }
+        }
+        case "=" {
+            stop("vi cannot indent by itself; > and < move lines")
+        }
+    }
+    ed.fresh := true
+}
+
+# Where the cursor is after an operator that left the text as it was.
+proc to_front(area) {
+    state.put(area.from)
+    if area.kind == "block" {
+        alloc [at, _] := chars.at_cell(state.line(), area.left, set.tabstop)
+        ed.at := at
+    }
+    ed.fresh := true
+}
+
+proc letters(area, each) {
+    n.change := true
+    changes.each_char(area, each)
+}
+
+proc change(area, c) {
+    n.change := true
+    if area.kind == "block" { return change_block(area, c) }
+    changes.delete(area, c.register, true)
+    alloc indented := area.kind == "lines" and ed.at > 0
+    insert.run("insert", 1, "", indented)
+}
+
+# === typing ==================================================================
+
+proc typing(where, c, opened) {
+    n.change := true
+    alloc indented := false
+    if opened != "" { indented := insert.open(opened == "o") } else {
+        state.put(where)
+        state.note_cursor()
+    }
+    insert.run("insert", c.count, opened, indented)
+}
+
+# What is typed at one line of a block goes into the others as well.
+proc type_in_block(area, key, to_ends, count) {
+    alloc behind := key == "A"
+    alloc [a, b] := [area.from[0], area.to[0]]
+    alloc first := text.line(a)
+    alloc before := length(first)
+    alloc at := ed.at
+    alloc rest := length(first) - at
+    text.t.keep_open += 1
+    insert.run("insert", count, "", false)
+    alloc now := text.line(a)
+    if ed.line == a and length(now) - rest >= at and now[:at] == first[:at] {
+        alloc typed := now[at:length(now) - rest]
+        if length(typed) > 0 {
+            for k in a + 1..=b {
+                alloc line := text.line(k)
+                if to_ends {
+                    text.set(k, line + typed)
+                    continue
+                }
+                alloc cell := behind ? area.right + 1 : area.left
+                alloc [i, begin] := chars.at_cell(line, cell, set.tabstop)
+                if i >= length(line) and begin < cell {
+                    if behind { text.set(k, line + changes.spaces(cell - begin) + typed) }
+                    continue
+                }
+                if begin < cell and line[i] == 9 {
+                    # In the middle of a tab, which becomes spaces.
+                    alloc wide := chars.cells(line, i, begin, set.tabstop)
+                    text.set(k, line[:i] + changes.spaces(cell - begin) + typed + changes.spaces(begin + wide - cell) + line[i + 1:])
+                } elif begin < cell {
+                    # In the middle of a wide character, which stays whole.
+                    text.set(k, line[:i] + changes.spaces(cell - begin) + typed + line[i:])
+                } else {
+                    text.set(k, line[:i] + typed + line[i:])
+                }
+            }
+        }
+        # After I and A the cursor goes back to the corner of the block.
+        if ed.line == a and key != "c" and length(typed) > 0 {
+            alloc [corner, _] := chars.at_cell(text.line(a), area.left, set.tabstop)
+            ed.at := corner
+        }
+    }
+    text.t.keep_open -= 1
+}
+
+proc change_block(area, c) {
+    alloc to_ends := area.right < 0
+    text.t.keep_open += 1
+    changes.delete(area, c.register, true)
+    text.t.keep_open -= 1
+    alloc [at, _] := chars.at_cell(state.line(), area.left, set.tabstop)
+    ed.at := at
+    type_in_block(area, "c", to_ends, 1)
+}
+
+# === other changes ===========================================================
+
+proc paste(name, c) {
+    n.change := true
+    alloc what := registers.get(c.register)
+    if what == none { stop("There is nothing in this register") }
+    changes.put(what, name[length(name) - 1] == "p", c.count, length(name) > 1 ? {behind: true} : {})
+    ed.fresh := true
+}
+
+# [p: whole lines get the indentation of this one.
+proc paste_indented(before, c) {
+    n.change := true
+    alloc what := registers.get(c.register)
+    if what == none { stop("There is nothing in this register") }
+    if what[0] == "lines" {
+        alloc by := changes.indent_of(state.line()) - changes.indent_of(what[1][0])
+        what := ["lines", [length(one) == 0 ? one : changes.indented(one, changes.indent_of(one) + by) for one in what[1]], 0]
+    }
+    changes.put(what, not before, c.count, {})
+    ed.fresh := true
+}
+
+proc join(c, spaced) {
+    alloc many := c.count < 2 ? 2 : c.count
+    alloc end := ed.line + many - 1
+    if ed.line == text.count() { stop("") }
+    if end > text.count() { end := text.count() }
+    n.change := true
+    changes.join(ed.line, end, spaced)
+    ed.fresh := true
+}
+
+# The key that r takes: a character, or none for Escape.
+proc typed_char() {
+    alloc key := keys.next("")
+    if key == 22 {
+        key := keys.next("")
+        if key == 13 { return -13 }
+    }
+    if key == 27 or key < 0 { return none }
+    return key
+}
+
+proc replace(c) {
+    alloc key := typed_char()
+    if key == none { stop("") }
+    alloc b := state.line()
+    alloc end := ed.at
+    for k in 0..c.count {
+        if end >= length(b) { stop("") }
+        end := chars.after(b, end)
+    }
+    n.change := true
+    if key == 13 or key == 10 {
+        alloc fill := set.autoindent ? b[:chars.first_sign(b)] : to_bytes([])
+        alloc rest := b[end:]
+        if set.autoindent { rest := rest[chars.first_sign(rest):] }
+        text.replace(ed.line, ed.line, [b[:ed.at], fill + rest])
+        ed.line += 1
+        ed.at := length(fill)
+    } else {
+        alloc one := key == -13 ? to_bytes([13]) : chars.bytes_of(key)
+        text.set(ed.line, b[:ed.at] + changes.repeated(one, c.count) + b[end:])
+        alloc from := ed.at
+        ed.at += length(one) * (c.count - 1)
+        changes.mark_change([ed.line, from], [ed.line, ed.at])
+    }
+    ed.fresh := true
+}
+
+proc swap_letters(count) {
+    if length(state.line()) == 0 and not moves.wraps("~") { stop("") }
+    n.change := true
+    alloc from := state.place()
+    alloc last := from
+    loop true {
+        alloc b := state.line()
+        alloc start := ed.at
+        alloc end := start
+        loop count > 0 and end < length(b) {
+            end := chars.after(b, end)
+            count -= 1
+        }
+        if end > start {
+            text.set(ed.line, changes.mapped(b, start, end, changes.swap_case))
+            last := [ed.line, chars.before(b, end)]
+        }
+        ed.at := end
+        if end < length(b) or not moves.wraps("~") or ed.line == text.count() { break }
+        # Behind the last sign it goes on in the next line.
+        state.put([ed.line + 1, 0])
+        if count == 0 { break }
+        if length(state.line()) == 0 { count -= 1 }
+    }
+    changes.mark_change(from, last)
+    state.keep_inside()
+    ed.fresh := true
+}
+
+proc add(by) {
+    if not changes.add(ed.line, ed.at, by, false) { stop("") }
+    n.change := true
+    ed.fresh := true
+}
+
+proc undo(count, back) {
+    alloc last := none
+    for k in 0..count {
+        alloc one := back ? text.back() : text.again()
+        if one == none { break }
+        last := one
+    }
+    if last == none { stop(back ? "This is how it began" : "Nothing more was taken back") }
+    alloc [line, at, more, fewer] := last
+    ed.line := line
+    if at == none { state.to_first() } else { ed.at := at }
+    ed.fresh := true
+    state.keep_inside()
+    alloc diff := more - fewer
+    if diff > 0 { state.say(f"{diff} more {diff == 1 ? "line" : "lines"}") } elif diff < 0 { state.say(f"{-diff} fewer {diff == -1 ? "line" : "lines"}") } else { state.say("changed back") }
+}
+
+# The last change once more, with another count if there is one.
+proc again(c) {
+    if n.last == none { stop("") }
+    alloc last := n.last
+    if not c.given {
+        c.count := last.count
+        c.given := last.given
+    }
+    if c.register == "" {
+        c.register := last.register
+        if length(last.register) == 1 and last.register >= "1" and last.register < "9" { c.register := chr(ascii(last.register) + 1) }
+    }
+    keys.k.done := []
+    keys.push(last.keys, true)
+    if last.area != none {
+        select_again(last.area)
+        n.area := last.area
+        alloc name := keys.shown(keys.next(""))
+        # It works on as much text as before, whatever number is given now.
+        if not (name in ["p", "P"]) { c.count := last.count }
+        selected(name, c)
+    } else {
+        alloc name := keys.shown(keys.next(""))
+        plain(name, c)
+    }
+}
+
+# === macros ==================================================================
+
+proc record() {
+    if keys.k.register != "" {
+        # The q that ends it is no part of it.
+        alloc typed := keys.k.recorded
+        if length(typed) > 0 { list_pop(typed) }
+        alloc name := keys.k.register
+        alloc old := name >= "A" and name <= "Z" ? registers.get(name) : none
+        alloc what := ["part", registers.split(keys.to_text(typed)), 0]
+        if old != none { what := registers.joined(old, what) }
+        registers.r.all[keys.small(name)] := what
+        keys.k.register := ""
+        return none
+    }
+    alloc name := keys.shown(keys.next(""))
+    if not (length(name) == 1 and ((name >= "a" and name <= "z") or (name >= "A" and name <= "Z") or (name >= "0" and name <= "9") or name == "\"")) { stop("") }
+    keys.k.register := name
+    keys.k.recorded := []
+}
+
+proc play(count) {
+    alloc name := keys.shown(keys.next(""))
+    if name == "@" { name := n.macro }
+    if name == "" { stop("No macro was used so far") }
+    n.macro := name
+    if name == ":" {
+        if registers.r.command == "" { stop("No command was given so far") }
+        for k in 0..count {
+            alloc ex := n.ex
+            ex(registers.r.command)
+        }
+        return none
+    }
+    alloc b := registers.bytes(name)
+    if b == none { stop("There is nothing in this register") }
+    alloc typed := keys.from_text(b)
+    alloc all := []
+    for k in 0..count {
+        all := [*all, *typed]
+        if length(all) > 10000000 { break }
+    }
+    keys.push(all, false)
+}
+
+# === selections ==============================================================
+
+proc select(mode, c) {
+    # Where j and k go to, before a tab is selected from its beginning.
+    state.find_want()
+    ed.mode := mode
+    ed.from := place()
+    if c.given and n.last != none and n.last.area != none { select_again({**n.last.area, times: c.count}) }
+    ed.message := ""
+}
+
+proc leave_selection() {
+    ed.last_area := [ed.mode, ed.from, place(), ed.want]
+    keep_marks()
+    ed.mode := "normal"
+}
+
+# '< and '>
+proc keep_marks() {
+    alloc [a, b] := is_before(place(), ed.from) ? [place(), ed.from] : [ed.from, place()]
+    if ed.mode == "lines" {
+        a := [a[0], 0]
+        b := [b[0], 0x7FFFFFFF]
+    }
+    text.t.marks["<"] := a
+    text.t.marks[">"] := b
+}
+
+# The selection as an area.
+proc selection(op) {
+    alloc [a, b] := is_before(place(), ed.from) ? [place(), ed.from] : [ed.from, place()]
+    if ed.mode == "lines" { return {kind: "lines", from: is_before(place(), ed.from) and a[0] < b[0] and op != "r" ? a : [a[0], 0], to: b, visual: true, many: false, forced: false} }
+    if ed.mode == "block" {
+        return {**block_between(a, b, true, not ed.fresh and ed.want < 0), visual: true}
+    }
+    alloc [last, at] := b
+    alloc line := text.line(last)
+    if at < length(line) { at := chars.after(line, at) } elif last < text.count() and not (op in ["A", ">", "<", "!", "=", "gq", "gw", "J", "gJ"]) {
+        last += 1
+        at := 0
+    }
+    return {kind: "part", from: a, to: [last, at], visual: true, many: false, forced: false}
+}
+
+# How large a selection is, so that . can take as much from elsewhere.
+proc size_of(area) {
+    alloc [a, i] := area.from
+    alloc [b, k] := place()
+    if is_before(place(), ed.from) { [b, k] := ed.from }
+    alloc to_end := not ed.fresh and ed.want < 0
+    alloc cells := 0
+    if ed.mode == "visual" {
+        alloc line := text.line(b)
+        alloc end := chars.cell_at(line, k, set.tabstop) + (k < length(line) ? chars.cells(line, k, chars.cell_at(line, k, set.tabstop), set.tabstop) : 1)
+        cells := a == b ? end - chars.cell_at(line, i, set.tabstop) : end - 1
+    } elif ed.mode == "block" {
+        cells := area.right - area.left + 1
+    }
+    return {mode: ed.mode, lines: b - a + 1, cells: cells, to_end: to_end}
+}
+
+proc select_again(size) {
+    ed.mode := size.mode
+    ed.from := place()
+    alloc cell := chars.cell_at(state.line(), ed.at, set.tabstop)
+    ed.line := moves.clamped(ed.line + size.lines - 1)
+    if size.to_end {
+        ed.want := -1
+        ed.fresh := false
+        state.to_cell(-1)
+    } elif size.mode == "visual" {
+        ed.want := size.lines <= 1 ? cell + size.cells - 1 : size.cells
+        state.to_cell(ed.want)
+        ed.fresh := false
+    } elif size.mode == "block" {
+        ed.want := cell + size.cells - 1
+        state.to_cell(ed.want)
+        ed.fresh := false
+    }
+}
+
+proc selected(name, c) {
+    if both(name, c) { return none }
+    match name {
+        case "^[" { return leave_with_escape() }
+        case "^C" { return leave_with_escape() }
+        case "v" { return other_mode("visual") }
+        case "V" { return other_mode("lines") }
+        case "^V" { return other_mode("block") }
+        case "^Q" { return other_mode("block") }
+        case "o" {
+            alloc was := ed.from
+            ed.from := place()
+            state.go(was[0], was[1])
+            return none
+        }
+        case "O" { return other_corner() }
+        case "i" { return grow(false, c) }
+        case "a" { return grow(true, c) }
+        case "u" { return with_selection("gu", c, "") }
+        case "U" { return with_selection("gU", c, "") }
+        case "~" { return with_selection("g~", c, "") }
+        case "x" { return with_selection("d", c, "") }
+        case "<del>" { return with_selection("d", c, "") }
+        case "X" { return with_selection("d", c, "lines") }
+        case "D" { return with_selection("d", c, "end") }
+        case "Y" { return with_selection("y", c, "lines") }
+        case "s" { return with_selection("c", c, "") }
+        case "S" { return with_selection("c", c, "all lines") }
+        case "R" { return with_selection("c", c, "all lines") }
+        case "C" { return with_selection("c", c, "end") }
+        case "J" { return with_selection("J", c, "") }
+        case "r" { return with_selection("r", c, "") }
+        case "I" { return with_selection("I", c, "lines") }
+        case "A" { return with_selection("A", c, "") }
+        case "z" { return scroll(c) }
+        case "p" { return paste_over(true, c) }
+        case "P" { return paste_over(false, c) }
+        case "^A" { return add_all(c.count, 0) }
+        case "^X" { return add_all(-c.count, 0) }
+    }
+    if name in OPERATORS { return with_selection(name, c, "") }
+    moves.second.key := ""
+    if name in ["w", "W", "b", "B", "e", "E", "(", ")", "{", "}", "<c-left>", "<c-right>"] { ed.fresh := true }
+    alloc kind := move(name, c, "")
+    if kind != "" { return none }
+    name := name + moves.second.key
+    if name in OPERATORS { return with_selection(name, c, "") }
+    match name {
+        case "gJ" { return with_selection("gJ", c, "") }
+        case "g^A" { return add_all(c.count, c.count) }
+        case "g^X" { return add_all(-c.count, -c.count) }
+        case "gv" {
+            if ed.last_area == none { stop("") }
+            alloc now := [ed.mode, ed.from, place(), ed.want]
+            alloc [mode, from, to, want] := ed.last_area
+            ed.mode := mode
+            ed.from := from
+            state.put(to)
+            ed.want := want
+            ed.last_area := now
+            return none
+        }
+    }
+    stop("")
+}
+
+# After $ in a selection j does not go for the ends of the lines any more.
+proc leave_with_escape() {
+    leave_selection()
+    ed.fresh := true
+}
+
+proc other_mode(mode) {
+    if ed.mode == mode { return leave_selection() }
+    ed.mode := mode
+}
+
+# O: to the other corner of a block in the same line.
+proc other_corner() {
+    if ed.mode != "block" {
+        alloc was := ed.from
+        ed.from := place()
+        state.go(was[0], was[1])
+        return none
+    }
+    alloc area := block_between(place(), ed.from, true, false)
+    alloc here := place()
+    ed.from := place_in(ed.from[0], area.left)
+    state.put(place_in(here[0], area.right))
+    ed.want := area.right
+    if place() == here {
+        ed.from := place_in(ed.from[0], area.right)
+        state.put(place_in(here[0], area.left))
+        ed.want := area.left
+    }
+    ed.fresh := false
+}
+
+proc place_in(n, cell) {
+    alloc here := place()
+    ed.line := n
+    state.to_cell(cell)
+    alloc there := place()
+    state.put(here)
+    return there
+}
+
+proc grow(around, c) {
+    alloc name := keys.shown(keys.next(""))
+    ed.fresh := true
+    alloc found := objects.pick(around, name, c.count)
+    if found == none { stop("") }
+    alloc [from, to, kind] := found
+    ed.from := from
+    state.go(to[0], to[1])
+    # A block stays one with words and quotes only.
+    if kind == "l" { ed.mode := "lines" } elif name != "p" and (ed.mode == "lines" or not (name in ["w", "W", "\"", "'", "`"])) { ed.mode := "visual" }
+    if kind == "x" { moves.back_text() }
+}
+
+# Does an operator with the selection. `how`: "lines" for whole lines but
+# for blocks, "all lines" for those as well, "end" for a block up to the ends
+# of its lines and whole lines otherwise.
+proc with_selection(op, c, how) {
+    alloc key := op == "r" ? typed_char() : none
+    if op == "r" and key == none { return none }
+    alloc mode := ed.mode
+    alloc original := [mode, ed.from, place(), ed.want]
+    keep_marks()
+    if how == "all lines" or ((how == "lines" or how == "end") and mode != "block") { ed.mode := "lines" }
+    if how == "end" and mode == "block" {
+        ed.want := -1
+        ed.fresh := false
+    }
+    alloc area := selection(op)
+    n.area := size_of(area)
+    ed.last_area := original
+    ed.mode := "normal"
+    state.put(area.from)
+    if area.kind == "block" { ed.at := chars.at_cell(state.line(), area.left, set.tabstop)[0] }
+    # Undoing brings the cursor back to here, but for what is typed behind it.
+    if op != "A" { state.note_cursor() }
+    match op {
+        case "J" { join_area(area, true) }
+        case "gJ" { join_area(area, false) }
+        case "r" {
+            n.change := true
+            if key == 13 or key == 10 { key := 13 }
+            if area.kind == "block" { changes.fill_block(area, key) } else { changes.each_char(area, proc(c) { return key }) }
+            ed.fresh := true
+        }
+        case "I" {
+            n.change := true
+            if area.kind == "block" {
+                alloc line := state.line()
+                alloc [at, cell] := chars.at_cell(line, area.left, set.tabstop)
+                if cell < area.left and at < length(line) and line[at] == 9 {
+                    text.set(ed.line, line[:at] + changes.spaces(area.left - cell) + changes.spaces(cell + chars.cells(line, at, cell, set.tabstop) - area.left) + line[at + 1:])
+                    at += area.left - cell
+                }
+                ed.at := at
+                type_in_block(area, "I", false, c.count)
+            } else {
+                ed.at := 0
+                insert.run("insert", c.count, "", false)
+            }
+        }
+        case "A" {
+            n.change := true
+            if area.kind == "block" {
+                alloc line := state.line()
+                alloc to_ends := area.right < 0
+                if to_ends { ed.at := length(line) } else {
+                    alloc [at, cell] := chars.at_cell(line, area.right + 1, set.tabstop)
+                    if at >= length(line) and cell < area.right + 1 {
+                        text.set(ed.line, line + changes.spaces(area.right + 1 - cell))
+                        at := length(state.line())
+                    }
+                    ed.at := at
+                }
+                type_in_block(area, "A", to_ends, c.count)
+            } else {
+                ed.line := area.to[0]
+                ed.at := area.kind == "part" ? area.to[1] : length(state.line())
+                insert.run("insert", c.count, "", false)
+            }
+        }
+        else { do(op, area, c) }
+    }
+}
+
+proc join_area(area, spaced) {
+    alloc [a, b] := [area.from[0], area.to[0]]
+    if a == b { b += 1 }
+    if b > text.count() { stop("") }
+    n.change := true
+    changes.join(a, b, spaced)
+    ed.fresh := true
+}
+
+# The register takes the place of the selection, whose text goes to the
+# register without a name, unless `keep` is false.
+proc paste_over(keep, c) {
+    alloc what := registers.get(c.register) ?? ["part", [to_bytes([])], 0]
+    alloc mode := ed.mode
+    alloc last := registers.r.last
+    text.t.keep_open += 1
+    alloc register := c.register
+    c.register := keep ? "" : "_"
+    alloc area := selection("d")
+    alloc [first, at] := area.from
+    with_selection("d", c, "")
+    alloc all := text.t.empty
+    alloc ahead := ed.line < first
+    state.keep_inside()
+    if mode != "lines" {
+        if mode == "block" { [at, _] := chars.at_cell(state.line(), area.left, set.tabstop) }
+        ahead := ed.at < at
+    }
+    if all { ahead := false }
+    if mode == "lines" and what[0] != "lines" {
+        changes.put(what, ahead, c.count, {lines: true})
+    } elif mode == "visual" and what[0] == "lines" {
+        changes.put(what, ahead, c.count, {split: true})
+    } elif mode == "block" and what[0] == "lines" {
+        if keep { ed.line := area.to[0] }
+        changes.put(what, keep or ahead, c.count, {})
+    } elif mode == "block" and what[0] == "part" and length(what[1]) == 1 {
+        # A piece of a line goes into every line.
+        changes.put_in_each(what, area.to[0], ahead, c.count)
+    } else {
+        changes.put(what, ahead, c.count, {})
+    }
+    if all and length(text.line(text.count())) == 0 and text.count() > 1 {
+        text.cut(text.count(), text.count())
+        if ed.line > text.count() { ed.line := text.count() }
+    }
+    if not keep { registers.r.last := last }
+    c.register := register
+    text.t.keep_open -= 1
+    if has_key(text.t.marks, "[") { ed.last_area := ["visual", text.t.marks["["], text.t.marks["]"], 0] }
+    ed.fresh := true
+}
+
+# Ctrl-A for all lines of a selection; with g each one gets more than the one
+# before.
+proc add_all(by, step) {
+    alloc area := selection("^A")
+    n.area := size_of(area)
+    leave_selection()
+    alloc [a, b] := [area.from[0], area.to[0]]
+    alloc found := false
+    alloc now := by
+    for k in a..=b {
+        alloc at := area.kind == "block" ? chars.at_cell(text.line(k), area.left, set.tabstop)[0] : area.kind == "part" and k == a ? area.from[1] : 0
+        if changes.add(k, at, now, true) {
+            found := true
+            now += step
+        }
+    }
+    state.put(area.from)
+    if not found { stop("") }
+    n.change := true
+    ed.fresh := true
+}
+
+# === places that were left ===================================================
+
+proc jump(by) {
+    alloc t := text.t
+    alloc to := t.jump + by
+    if to < 0 or to >= length(t.jumps) { stop("") }
+    if t.jump >= length(t.jumps) {
+        # From the newest place on the way back leads here.
+        alloc here := place()
+        alloc jumps := [one for one in t.jumps if one[0] != here[0]]
+        to -= length(t.jumps) - length(jumps)
+        append(jumps, here)
+        t.jumps := jumps
+        if to < 0 { stop("") }
+    }
+    t.jump := to
+    alloc there := t.jumps[to]
+    state.go(moves.clamped(there[0]), there[1])
+    state.keep_inside()
+}
+
+# === what is on the screen ===================================================
+
+proc half_page(c, by) {
+    view.fit()
+    if c.given { ed.half := c.count }
+    alloc rows := ed.half > 0 ? ed.half : view.height() > 1 ? view.height() // 2 : 1
+    if by > 0 {
+        if ed.line == text.count() { stop("") }
+        if view.bottom() < text.count() {
+            rows := view.lines_in(ed.top, rows, false)
+            ed.top := moves.clamped(ed.top + rows)
+        }
+        ed.line := moves.clamped(ed.line + rows)
+    } else {
+        if ed.line == 1 { stop("") }
+        if ed.top > 1 {
+            rows := view.lines_in(ed.top, rows, true)
+            ed.top := moves.clamped(ed.top - rows)
+        }
+        ed.line := moves.clamped(ed.line - rows)
+    }
+    state.to_start_of(ed.line)
+}
+
+proc page(count) {
+    view.fit()
+    alloc rows := view.height() > 2 ? view.height() - 2 : 1
+    if count > 0 {
+        if ed.line == text.count() and view.bottom() == text.count() { stop("") }
+        for k in 0..count {
+            if view.bottom() == text.count() {
+                ed.top := text.count()
+                break
+            }
+            ed.top := moves.clamped(ed.top + view.lines_in(ed.top, rows, false))
+        }
+        if ed.line < ed.top { ed.line := ed.top }
+    } else {
+        if ed.top == 1 { stop("") }
+        for k in 0..-count { ed.top := moves.clamped(ed.top - view.lines_in(ed.top, rows, true)) }
+        ed.line := view.bottom()
+    }
+    state.to_start_of(ed.line)
+}
+
+# Ctrl-E and Ctrl-Y: the text moves, and the cursor only when it has to.
+proc roll(by) {
+    view.fit()
+    ed.top := moves.clamped(ed.top + by)
+    state.find_want()
+    alloc rest := set.scrolloff
+    alloc last := view.bottom()
+    if ed.line < ed.top + rest and ed.top > 1 { state.to_line(moves.clamped(ed.top + rest)) }
+    if ed.line > last - rest and last < text.count() { state.to_line(last - rest < ed.top ? ed.top : last - rest) }
+}
+
+proc scroll(c) {
+    view.fit()
+    alloc name := keys.shown(keys.next(""))
+    if c.given and name in ["t", "z", "b", "^M", ".", "-", "<up>", "<down>"] {
+        ed.line := moves.clamped(c.count)
+        state.keep_inside()
+        ed.fresh := true
+    }
+    match name {
+        case "t" { ed.top := ed.line - set.scrolloff }
+        case "^M" { ed.top := ed.line - set.scrolloff }
+        case "z" { view.center(true, false) }
+        case "." { view.center(true, false) }
+        case "b" { view.to_bottom() }
+        case "-" { view.to_bottom() }
+        case "+" {
+            # The line of the count, or the first one below the screen.
+            ed.line := moves.clamped(c.given ? c.count : view.bottom() + 1)
+            ed.top := ed.line - set.scrolloff
+        }
+        case "^" {
+            # The one above the screen comes to its end. With a count the
+            # screen is the one that ends with that line.
+            if c.given {
+                ed.line := moves.clamped(c.count)
+                view.to_bottom()
+            }
+            ed.line := moves.clamped(ed.top - 1)
+            view.to_bottom()
+        }
+        case "g" { stop("") }
+        else { stop("") }
+    }
+    if ed.top < 1 { ed.top := 1 }
+    if name in ["^M", ".", "-", "+", "^"] { state.to_first() }
+}
