@@ -17,10 +17,11 @@ if command -v node >/dev/null 2>&1; then
 
         # The build must not leave this machine's paths in what it
         # writes, or two machines would publish different files: the
-        # source files are named from the repository root.
-        if grep -q -F '"src/compiler.omg"' "$WEB_OUT/omg-web.js" &&
-           grep -q -F '"src/compiler.omg"' "$WEB_OUT/omg-explorer.js"; then
-            pass "the bundles name their sources from the repository root"
+        # source files are named from src/browser/.
+        if grep -q -F '"../compiler.omg"' "$WEB_OUT/omg-web.js" &&
+           grep -q -F '"../compiler.omg"' "$WEB_OUT/omg-explorer.js" &&
+           ! grep -q -F "$REPO_ROOT" "$WEB_OUT/omg-web.js" "$WEB_OUT/omg-explorer.js"; then
+            pass "the bundles name their sources from their own folder"
         else
             fail "the bundles name their sources by this checkout's path" \
                 "$(grep -m 3 -F 'compiler.omg"' "$WEB_OUT/omg-web.js")"

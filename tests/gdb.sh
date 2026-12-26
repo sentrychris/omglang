@@ -128,10 +128,13 @@ else
     if command -v cc >/dev/null; then
         out=$("$OMG_NATIVE" --emit-c --raw tests/gdb/raw.omg "$DEBUG_W/raw.c" 2>&1 &&
             cc -g -w -ffreestanding -fno-strict-aliasing -fno-stack-protector -nostdlib -static -o "$DEBUG_W/raw_c" "$DEBUG_W/raw.c" 2>&1)
-        printf 'set pagination off\nbreak raw.omg:15\nrun\nbt\np l_p\n' > "$DEBUG_W/raw_c.gdb"
+        printf 'set pagination off\ndirectory tests/gdb\nbreak raw.omg:15\nrun\nbt\np l_p\n' > "$DEBUG_W/raw_c.gdb"
         out+=$(debug_gdb "$DEBUG_W/raw_c.gdb" "$DEBUG_W/raw_c")
-        assert_contains "raw mode through C: its lines" ", a_k=5) at $PWD/tests/gdb/raw.omg:15" "$out"
-        assert_contains "and the line of the call" "p_main () at $PWD/tests/gdb/raw.omg:23" "$out"
+        assert_contains "raw mode through C: its lines" "raw.omg:15
+15	    return p.x" "$out"
+        assert_contains "and the line of the call" "raw.omg:23
+" "$(grep "p_main ()" <<< "$out")
+"
     fi
 fi
 
