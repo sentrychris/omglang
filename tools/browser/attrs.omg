@@ -1,0 +1,560 @@
+;;;omg
+
+# tools/browser/attrs.omg
+#
+# The attributes of elements as scripts see them: getAttribute() and its
+# like, those with a namespace, el.attributes and the Attr nodes in it. A part
+# of dom.omg, where an attribute is set and taken away. DOM standard,
+# "Interface NamedNodeMap" and "Interface Attr".
+#
+# An element has `attrs`, a dictionary from the name of each to its text,
+# and that is all that the rest of the browser looks at. A name in there is
+# nearly always the one that scripts use too. But
+#
+#   - names in drawings stand there in small letters: "viewbox" is what a script
+#     calls viewBox (html.written);
+#   - two can have the same name, one in a namespace, or one that is written
+#     in other letters. The second has "\0" and its namespace behind its name;
+#   - `spaces` says in which namespace one is, when that is not the usual
+#     one, which is none, but for some in drawings (KNOWN).
+#
+# An Attr node is {t: 2, name, space, text, owner, key}: `owner` is the number
+# of its element and `key` its name in there; or -1, and it has its own text.
+# The element knows those that a script has seen: `attr_nodes`, by key.
+
+import "js/core.omg" as c
+import "html.omg" as html
+import "lists.omg" as lists
+import "util.omg" as u
+
+alloc X := c.exports()
+alloc H := X["H"]
+alloc arg := X["arg"]
+alloc to_str := X["to_str"]
+alloc to_bool := X["to_bool"]
+alloc is_nullish := X["is_nullish"]
+alloc throw_type := X["throw_type"]
+alloc U := none
+
+alloc D := {}                  # what dom.omg lends: node, node_of, element, register, wrap, set, remove, error
+
+alloc XLINK := "http://www.w3.org/1999/xlink"
+alloc XML := "http://www.w3.org/XML/1998/namespace"
+alloc XMLNS := "http://www.w3.org/2000/xmlns/"
+
+# Those that the reader of pages puts into a namespace, in drawings.
+alloc KNOWN := {"xml:lang": XML, "xml:space": XML, "xmlns": XMLNS, "xmlns:xlink": XMLNS}
+for name in ["actuate", "arcrole", "href", "role", "show", "title", "type"] {
+    KNOWN["xlink:" + name] := XLINK
+}
+
+proc begin(lent) {
+    D := lent
+}
+
+# --- names ----------------------------------------------------------------------------------
+
+alloc GOOD := {}               # names that have been found to be good
+alloc FEED := bytes_to_string(bytes_repeat(12, 1))
+
+# May an attribute have this name? Gives the character that is wrong, or "".
+proc wrong_in(name) {
+    for ch in name {
+        if ch in "\t\n\r \0/=>" or ch == FEED {
+            return ch
+        }
+    }
+    return ""
+}
+
+proc is_good(name) {
+    if has_key(GOOD, name) {
+        return true
+    }
+    if name == "" or wrong_in(name) != "" {
+        return false
+    }
+    if length(GOOD) > 5000 {
+        GOOD := {}
+    }
+    GOOD[name] := true
+    return true
+}
+
+# ... and an element? It has to begin with a letter, ":", "_" or something
+# that is not ASCII, and with the last three, only ordinary ones may follow.
+proc wrong_in_tag(name) {
+    alloc b := string_bytes(name)
+    if length(b) == 0 {
+        return ""
+    }
+    alloc is_letter := proc(ch) { return ch >= 65 and ch <= 90 or ch >= 97 and ch <= 122 }
+    if is_letter(b[0]) {
+        for ch in name {
+            if ch in "\t\n\r \0/>" or ch == FEED {
+                return ch
+            }
+        }
+        return ""
+    }
+    alloc first := true
+    for ch in name {
+        alloc code := string_bytes(ch)[0]
+        if not (code >= 128 or ch == ":" or ch == "_" or not first and (is_letter(code) or code >= 48 and code <= 57 or ch == "-" or ch == ".")) {
+            return ch
+        }
+        first := false
+    }
+    return ""
+}
+
+# "Validate and extract": the parts [namespace, prefix, local name] of a name,
+# or an error. `wrong` says what is not right with one, `what` who asks.
+proc parts_of(space, name, wrong, what, bad_space) {
+    alloc fail := proc(why) { D.error("InvalidCharacterError", f"Failed to execute '{what}': The qualified name provided {why}") }
+    if name == "" {
+        fail("is empty.")
+    }
+    alloc at := str_find(name, ":")
+    if at == 0 {
+        fail(f"('{name}') has an empty namespace prefix.")
+    }
+    if at == length(name) - 1 {
+        fail(f"('{name}') has an empty local name.")
+    }
+    alloc prefix := at < 0 ? "" : name[:at]
+    alloc local := name[at + 1:]
+    for part in [prefix, local] {
+        alloc ch := wrong(part)
+        if ch != "" {
+            fail(f"('{name}') contains the invalid character '{ch}'.")
+        }
+    }
+    if prefix != "" and space == "" or prefix == "xml" and space != XML or (prefix == "xmlns" or name == "xmlns") != (space == XMLNS) {
+        D.error("NamespaceError", f"Failed to execute '{what}': " + bad_space(space, name))
+    }
+    return [space, prefix, local]
+}
+
+proc attr_parts(space, name, what) {
+    alloc of_document := u.ends_with(what, "'Document")
+    return parts_of(is_nullish(space) ? "" : to_str(space), name, wrong_in, what, proc(space, name) {
+        return of_document ? f"The namespace URI provided ('{space}') is not valid for the qualified name provided ('{name}')." : f"'{space}' is an invalid namespace for attributes."
+    })
+}
+
+# ... for an element. A prefix that a page made up is as good as none.
+proc tag_parts(space, name) {
+    return parts_of(is_nullish(space) ? "" : to_str(space), name, wrong_in_tag, "createElementNS' on 'Document", proc(space, name) {
+        return f"The namespace URI provided ('{space}') is not valid for the qualified name provided ('{name}')."
+    })
+}
+
+# --- what an attribute of an element is called ----------------------------------------------
+
+proc is_drawing(node) { return has_key(node, "ns") }
+
+# The name that a script knows it by.
+proc name_of(node, key) {
+    if has_key(node, "spaces") and has_key(node.spaces, key) {
+        alloc at := str_find(key, "\0")
+        if at >= 0 {
+            return key[:at]
+        }
+    }
+    return is_drawing(node) ? html.written(node, key) : key
+}
+
+# Its namespace, "" for none.
+proc space_of(node, key) {
+    if has_key(node, "spaces") and has_key(node.spaces, key) {
+        return node.spaces[key]
+    }
+    return is_drawing(node) and has_key(KNOWN, key) ? KNOWN[key] : ""
+}
+
+proc local_of(node, key) {
+    alloc name := name_of(node, key)
+    return space_of(node, key) == "" ? name : name[str_find(name, ":") + 1:]
+}
+
+# The key of the attribute with a name, or false.
+proc key_of(node, name) {
+    if not is_drawing(node) and not has_key(node, "spaces") {
+        name := u.lower(name)
+        return has_key(node.attrs, name) ? name : false
+    }
+    alloc likely := u.lower(name)
+    if not is_drawing(node) {
+        name := likely
+    }
+    if has_key(node.attrs, likely) and not has_key(node, "spaces") and name_of(node, likely) == name {
+        return likely
+    }
+    for key in node.attrs {
+        if name_of(node, key) == name {
+            return key
+        }
+    }
+    return false
+}
+
+proc key_in(node, space, local) {
+    if space == "" and not is_drawing(node) and not has_key(node, "spaces") {
+        return has_key(node.attrs, local) ? local : false
+    }
+    for key in node.attrs {
+        if space_of(node, key) == space and local_of(node, key) == local {
+            return key
+        }
+    }
+    return false
+}
+
+# The key for one that is not there yet.
+proc new_key(node, name, space) {
+    alloc key := name
+    if is_drawing(node) {
+        alloc small := u.lower(name)
+        if html.written(node, small) == name {
+            key := small
+        } elif html.written(node, name) != name {
+            key := name + "\0"            # "viewbox", which is not viewBox
+        }
+    }
+    if has_key(node.attrs, key) {
+        key := name + "\0" + space
+    }
+    if space != space_of(node, key) or str_find(key, "\0") >= 0 {
+        if not has_key(node, "spaces") {
+            node.spaces := {}
+        }
+        node.spaces[key] := space
+    }
+    return key
+}
+
+proc value_of(node, key) { return key == false ? 0 : node.attrs[key] }
+
+# --- methods of elements --------------------------------------------------------------------
+
+proc need(args, n, what) {
+    if length(args) < n {
+        throw_type(f"Failed to execute '{what}': {n} argument{n == 1 ? "" : "s"} required, but only {length(args)} present.")
+    }
+}
+
+proc element(this, args, n, what) {
+    alloc node := D.element(this, what)
+    need(args, n, f"{what}' on 'Element")
+    return node
+}
+
+proc n_get(this, args) {
+    alloc node := element(this, args, 1, "getAttribute")
+    return value_of(node, key_of(node, to_str(args[0])))
+}
+
+proc n_get_ns(this, args) {
+    alloc node := element(this, args, 2, "getAttributeNS")
+    return value_of(node, key_in(node, is_nullish(args[0]) ? "" : to_str(args[0]), to_str(args[1])))
+}
+
+proc n_has(this, args) {
+    alloc node := element(this, args, 1, "hasAttribute")
+    return key_of(node, to_str(args[0])) != false
+}
+
+proc n_has_ns(this, args) {
+    alloc node := element(this, args, 2, "hasAttributeNS")
+    return key_in(node, is_nullish(args[0]) ? "" : to_str(args[0]), to_str(args[1])) != false
+}
+
+proc checked_name(name, what) {
+    if not is_good(name) {
+        D.error("InvalidCharacterError", f"Failed to execute '{what}' on 'Element': '{name}' is not a valid attribute name.")
+    }
+    return name
+}
+
+proc set_named(node, name, value) {
+    alloc key := key_of(node, name)
+    if key == false {
+        key := new_key(node, is_drawing(node) ? name : u.lower(name), "")
+    }
+    D.set(node, key, value)
+}
+
+proc n_set(this, args) {
+    alloc node := element(this, args, 2, "setAttribute")
+    alloc name := checked_name(to_str(args[0]), "setAttribute")
+    set_named(node, name, to_str(args[1]))
+    return U
+}
+
+proc n_set_ns(this, args) {
+    alloc node := element(this, args, 3, "setAttributeNS")
+    alloc name := to_str(args[1])
+    alloc value := to_str(args[2])
+    alloc [space, prefix, local] := attr_parts(args[0], name, "setAttributeNS' on 'Element")
+    alloc key := key_in(node, space, local)
+    D.set(node, key == false ? new_key(node, name, space) : key, value)
+    return U
+}
+
+proc n_remove(this, args) {
+    alloc node := element(this, args, 1, "removeAttribute")
+    alloc key := key_of(node, to_str(args[0]))
+    if key != false {
+        D.remove(node, key)
+    }
+    return U
+}
+
+proc n_remove_ns(this, args) {
+    alloc node := element(this, args, 2, "removeAttributeNS")
+    alloc key := key_in(node, is_nullish(args[0]) ? "" : to_str(args[0]), to_str(args[1]))
+    if key != false {
+        D.remove(node, key)
+    }
+    return U
+}
+
+proc n_toggle(this, args) {
+    alloc node := element(this, args, 1, "toggleAttribute")
+    alloc name := checked_name(to_str(args[0]), "toggleAttribute")
+    alloc key := key_of(node, name)
+    alloc want := length(args) > 1 and type_of(args[1]) != 0 ? to_bool(args[1]) : key == false
+    if want and key == false {
+        set_named(node, name, "")
+    } elif not want and key != false {
+        D.remove(node, key)
+    }
+    return want
+}
+
+proc n_names(this, args) {
+    alloc node := D.element(this, "getAttributeNames")
+    return X["new_array"]([name_of(node, key) for key in node.attrs])
+}
+
+proc n_has_any(this, args) { return length(D.element(this, "hasAttributes").attrs) > 0 }
+
+# --- Attr nodes -----------------------------------------------------------------------------
+
+proc made(name, space, text) {
+    alloc a := {t: 2, name: name, space: space, text: text, owner: -1, key: "", kids: []}
+    D.register(a)
+    return a
+}
+
+# The one that stands for an attribute of an element.
+proc node_at(node, key) {
+    if not has_key(node, "attr_nodes") {
+        node.attr_nodes := {}
+    }
+    if has_key(node.attr_nodes, key) {
+        return D.node(node.attr_nodes[key])
+    }
+    alloc a := made(name_of(node, key), space_of(node, key), "")
+    give(node, key, a)
+    return a
+}
+
+proc give(node, key, a) {
+    if not has_key(node, "attr_nodes") {
+        node.attr_nodes := {}
+    }
+    a.owner := node.nid
+    a.key := key
+    node.attr_nodes[key] := a.nid
+}
+
+# An attribute has gone: it had the text `old`.
+proc gone(node, key, old) {
+    if has_key(node, "attr_nodes") and has_key(node.attr_nodes, key) {
+        alloc a := D.node(node.attr_nodes[key])
+        a.text := old
+        a.owner := -1
+        dict_delete(node.attr_nodes, key)
+    }
+    if has_key(node, "spaces") and has_key(node.spaces, key) {
+        dict_delete(node.spaces, key)
+        if length(node.spaces) == 0 {
+            dict_delete(node, "spaces")
+        }
+    }
+}
+
+proc all_of(node, what) { return [node_at(node, key) for key in node.attrs] }
+
+proc text_of(a) { return a.owner < 0 ? a.text : D.node(a.owner).attrs[a.key] }
+
+proc set_text(a, text) {
+    if a.owner < 0 {
+        a.text := text
+    } else {
+        D.set(D.node(a.owner), a.key, text)
+    }
+}
+
+proc copy_of(a) { return made(a.name, a.space, text_of(a)) }
+
+proc prefix_in(a) { return a.space == "" or str_find(a.name, ":") < 0 ? "" : a.name[:str_find(a.name, ":")] }
+proc local_in(a) { return a.space == "" ? a.name : a.name[str_find(a.name, ":") + 1:] }
+
+proc or_null(text) { return text == "" ? 0 : text }
+
+alloc GETTERS := {
+    "Attr.name": proc(h, a) { return a.name },
+    "Attr.localName": proc(h, a) { return local_in(a) },
+    "Attr.prefix": proc(h, a) { return or_null(prefix_in(a)) },
+    "Attr.namespaceURI": proc(h, a) { return or_null(a.space) },
+    "Attr.value": proc(h, a) { return text_of(a) },
+    "Attr.ownerElement": proc(h, a) { return a.owner < 0 ? 0 : D.wrap(D.node(a.owner)) },
+    "Attr.specified": proc(h, a) { return true }
+}
+alloc SETTERS := {"Attr.value": proc(h, a, v) { return set_text(a, to_str(v)) }}
+
+# An argument that must be an Attr.
+proc attr_in(args, what) {
+    need(args, 1, what)
+    alloc a := D.node_of(args[0])
+    if a == false or a.t != 2 {
+        throw_type(f"Failed to execute '{what}': parameter 1 is not of type 'Attr'.")
+    }
+    return a
+}
+
+proc wrap_at(node, key) { return key == false ? 0 : D.wrap(node_at(node, key)) }
+
+proc put_attr(node, a, what) {
+    if a.owner == node.nid {
+        return D.wrap(a)
+    }
+    if a.owner >= 0 {
+        D.error("InUseAttributeError", f"Failed to execute '{what}': The node provided is an attribute node that is already an attribute of another Element; attribute nodes must be explicitly cloned.")
+    }
+    alloc key := key_in(node, a.space, local_in(a))
+    alloc before := 0
+    if key == false {
+        key := new_key(node, a.name, a.space)
+    } else {
+        alloc old := node_at(node, key)
+        before := D.wrap(old)
+        old.text := node.attrs[key]
+        old.owner := -1
+    }
+    alloc text := a.text
+    give(node, key, a)
+    D.set(node, key, text)
+    return before
+}
+
+proc take_attr(node, a) {
+    D.remove(node, a.key)
+    return D.wrap(a)
+}
+
+proc n_get_node(this, args) {
+    alloc node := element(this, args, 1, "getAttributeNode")
+    return wrap_at(node, key_of(node, to_str(args[0])))
+}
+
+proc n_get_node_ns(this, args) {
+    alloc node := element(this, args, 2, "getAttributeNodeNS")
+    return wrap_at(node, key_in(node, is_nullish(args[0]) ? "" : to_str(args[0]), to_str(args[1])))
+}
+
+proc n_set_node(this, args) {
+    alloc node := D.element(this, "setAttributeNode")
+    return put_attr(node, attr_in(args, "setAttributeNode' on 'Element"), "setAttributeNode' on 'Element")
+}
+
+proc n_remove_node(this, args) {
+    alloc node := D.element(this, "removeAttributeNode")
+    alloc a := attr_in(args, "removeAttributeNode' on 'Element")
+    if a.owner != node.nid {
+        D.error("NotFoundError", "Failed to execute 'removeAttributeNode' on 'Element': The node provided is owned by another element.")
+    }
+    return take_attr(node, a)
+}
+
+proc n_create(this, args) {
+    need(args, 1, "createAttribute' on 'Document")
+    alloc name := to_str(args[0])
+    if not is_good(name) {
+        D.error("InvalidCharacterError", f"Failed to execute 'createAttribute' on 'Document': The localName provided ('{name}') contains an invalid character.")
+    }
+    return D.wrap(made(u.lower(name), "", ""))
+}
+
+proc n_create_ns(this, args) {
+    need(args, 2, "createAttributeNS' on 'Document")
+    alloc name := to_str(args[1])
+    alloc [space, prefix, local] := attr_parts(args[0], name, "createAttributeNS' on 'Document")
+    return D.wrap(made(name, space, ""))
+}
+
+# --- el.attributes --------------------------------------------------------------------------
+
+proc of_map(this) {
+    alloc x := lists.list_of(this)
+    return D.node(x[0])
+}
+
+proc n_map_get(this, args) {
+    alloc node := of_map(this)
+    need(args, 1, "getNamedItem' on 'NamedNodeMap")
+    return wrap_at(node, key_of(node, to_str(args[0])))
+}
+
+proc n_map_get_ns(this, args) {
+    alloc node := of_map(this)
+    need(args, 2, "getNamedItemNS' on 'NamedNodeMap")
+    return wrap_at(node, key_in(node, is_nullish(args[0]) ? "" : to_str(args[0]), to_str(args[1])))
+}
+
+proc n_map_set(this, args) { return put_attr(of_map(this), attr_in(args, "setNamedItem' on 'NamedNodeMap"), "setNamedItem' on 'NamedNodeMap") }
+
+proc n_map_remove(this, args) {
+    alloc node := of_map(this)
+    need(args, 1, "removeNamedItem' on 'NamedNodeMap")
+    alloc name := to_str(args[0])
+    return removed(node, key_of(node, name), "removeNamedItem", name)
+}
+
+proc n_map_remove_ns(this, args) {
+    alloc node := of_map(this)
+    need(args, 2, "removeNamedItemNS' on 'NamedNodeMap")
+    alloc space := is_nullish(args[0]) ? "" : to_str(args[0])
+    alloc name := to_str(args[1])
+    return removed(node, key_in(node, space, name), "removeNamedItemNS", f"{space}::{name}")
+}
+
+proc removed(node, key, what, name) {
+    if key == false {
+        D.error("NotFoundError", f"Failed to execute '{what}' on 'NamedNodeMap': No item with name '{name}' was found.")
+    }
+    return take_attr(node, node_at(node, key))
+}
+
+alloc METHODS := {
+    Element: {
+        getAttribute: [n_get, 1], getAttributeNS: [n_get_ns, 2], getAttributeNames: [n_names, 0],
+        getAttributeNode: [n_get_node, 1], getAttributeNodeNS: [n_get_node_ns, 2], hasAttribute: [n_has, 1],
+        hasAttributeNS: [n_has_ns, 2], hasAttributes: [n_has_any, 0], removeAttribute: [n_remove, 1],
+        removeAttributeNS: [n_remove_ns, 2], removeAttributeNode: [n_remove_node, 1], setAttribute: [n_set, 2],
+        setAttributeNS: [n_set_ns, 3], setAttributeNode: [n_set_node, 1], setAttributeNodeNS: [n_set_node, 1],
+        toggleAttribute: [n_toggle, 1]
+    },
+    Document: {
+        createAttribute: [n_create, 1], createAttributeNS: [n_create_ns, 2]
+    }
+}
+
+# Methods of NamedNodeMap, next to those that every list has.
+alloc OF_MAPS := {
+    getNamedItem: [n_map_get, 1], getNamedItemNS: [n_map_get_ns, 2], setNamedItem: [n_map_set, 1], setNamedItemNS: [n_map_set, 1],
+    removeNamedItem: [n_map_remove, 1], removeNamedItemNS: [n_map_remove_ns, 2]
+}
