@@ -1,0 +1,1173 @@
+;;;omg
+
+# tools/video/av1smooth.omg
+#
+# What goes over a whole picture of AV1 once its blocks are there: the filter that smooths their
+# edges (7.14 of the standard), one that takes away what rings around sharp lines (CDEF, 7.15), the
+# way back from a picture that was stored narrower than it is (7.16), and one that
+# restores what the coarse numbers took away (7.17).
+
+import "av1tables.omg" as tables
+
+proc get(p, o) { return p[o] | p[o + 1] << 8 }
+proc put(p, o, v) {
+    p[o] := v & 255
+    p[o + 1] := v >> 8
+    return none
+}
+proc least(a, b) { return a < b ? a : b }
+proc most_of(a, b) { return a > b ? a : b }
+proc within(low, high, v) { return v < low ? low : (v > high ? high : v) }
+proc size_of(v) { return v < 0 ? 0 - v : v }
+
+# --- edges --------------------------------------------------------------------------------------------
+#
+# Four places of an edge are smoothed together. Their samples have room in an Int, 16 bits each, and are compared, added
+# and multiplied at once. The samples across the edge are
+#
+#     p6 p5 p4 p3 p2 p1 p0 | q0 q1 q2 q3 q4 q5 q6
+
+alloc WIDE := [0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 5, 0, 2, 1, 3, 2, 4]
+alloc HIGH := [0, 1, 0, 1, 2, 1, 2, 3, 2, 3, 4, 3, 4, 5, 4, 5, 2, 0, 3, 1, 4, 2]
+alloc TWIDE := [0, 1, 2, 3, 4, 0, 1, 1, 2, 2, 3, 3, 4, 0, 2, 1, 3, 2, 4]
+alloc THIGH := [0, 1, 2, 3, 4, 1, 0, 2, 1, 3, 2, 4, 3, 2, 0, 3, 1, 4, 2]
+
+alloc ONES := 0x0001000100010001
+alloc PAIR := 0x0000FFFF0000FFFF
+alloc PAIR_HIGH := ~PAIR
+alloc LOW := 0xFFFFFFFF
+alloc LOW_HIGH := ~LOW
+alloc MIDDLE := 0x4000400040004000          # bit 14 of each is set where something is not negative
+alloc FIT := 0x2000200020002000
+alloc HALVES := 0x7FFF7FFF7FFF7FFF
+
+# For each level, four times: how much samples may differ next to each other, how much on both sides of the edge, and more than
+# what is steep.
+alloc limits := list_repeat(0, 64)
+alloc sums := list_repeat(0, 64)
+alloc roughs := list_repeat(0, 64)
+alloc levels := bytes_repeat(0, 8 * 4 * 16)     # how strong: for each part of the picture, each of four kinds of edges (upright ones
+                                                # of bright samples, level ones, and two colours), each picture referred to, and how
+
+proc prepare(h, bits) {
+    alloc sharp := int(h.edge_sharp)
+    for v in 0..64 {
+        alloc limit := v >> (sharp > 4 ? 2 : (sharp > 0 ? 1 : 0))
+        if sharp > 0 { limit := least(limit, 9 - sharp) }
+        limit := most_of(limit, 1)
+        limits[v] := MIDDLE + (limit << bits - 8) * ONES
+        sums[v] := MIDDLE + FIT + (2 * (v + 2) + limit << bits - 8) * ONES
+        roughs[v] := MIDDLE + (v >> 4 << bits - 8) * ONES
+    }
+    for i in 0..length(levels) { levels[i] := strength(h, int(h.edge[i >> 4 & 3]), i >> 6, i >> 4 & 3, i >> 1 & 7, i & 1) }
+    return none
+}
+proc strength(h, level, part, which, ref, moved) {       # of an edge, 0 to 63
+    alloc v := int(level)
+    if h.parts and h.part_on[part * 8 + 1 + which] { v := within(0, 63, v + h.part_data[part * 8 + 1 + which]) }
+    if h.edge_vary {
+        alloc n := v >> 5
+        v += h.edge_refs[ref] << n
+        if ref > 0 { v += h.edge_modes[moved] << n }
+        v := within(0, 63, v)
+    }
+    return v
+}
+alloc MOVED := bytes_repeat(0, 256)         # which ways to guess count as moved
+for i in 13..256 { MOVED[i] := i == 15 or i == 23 ? 0 : 1 }
+
+# The edges of the plane i. info, parts, sizes: what is known of each unit of 4 x 4 samples, and `by`: how much it differs
+# from the usual, if that is said.
+proc edges(h, p, line, i, sx, sy, bits, info, parts, sizes, by) {
+    if i == 0 and h.edge[0] + h.edge[1] == 0 or i > 0 and (h.edge[0] + h.edge[1] == 0 or h.edge[i + 1] == 0) { return none }
+    alloc wide := (h.w + 3 >> 2) + sx >> sx
+    alloc high := (h.h + 3 >> 2) + sy >> sy
+    alloc y := 0
+    loop y < high {
+        upright(h, p, line, i == 0 ? 0 : i + 1, i, sx, sy, bits, info, parts, sizes, by, int(h.cols), wide, y, int(least(y + 16, high)))
+        level(h, p, line, i == 0 ? 1 : i + 1, i, sx, sy, bits, info, parts, sizes, by, int(h.cols), wide, y, int(least(y + 16, high)))
+        y += 16
+    }
+    return none
+}
+proc varied(h, by, o, which, info, parts) {
+    alloc ref := int(info[o * 8 + 2])
+    return strength(h, within(0, 63, h.edge[which] + by[o * 4 + (h.edge_steps_many ? which : 0)] - 64), int(parts[o]), which, ref, int(MOVED[info[o * 8 + 1]]))
+}
+proc upright(h, p, line, which, i, sx, sy, bits, info, parts, sizes, by, cols, wide, y0, y1) {
+    alloc usual := length(by) == 0
+    for y in y0..y1 {
+        alloc x := 1 << TWIDE[sizes[y * cols]]
+        alloc row := (y << sy | sy) * cols + sx
+        alloc at := y * 4 * line
+        loop x < wide {
+            alloc o := row + (x << sx)
+            alloc n := int(TWIDE[sizes[y * cols + x]])
+            alloc bn := WIDE[info[o * 8]] - sx
+            if info[o * 8 + 4] & 1 == 0 or info[o * 8 + 2] == 0 or bn <= 0 or x & (1 << bn) - 1 == 0 {
+                alloc m := int(TWIDE[sizes[y * cols + x - 1]])
+                alloc b := o - (1 << sx)
+                alloc v := usual ? int(levels[parts[o] << 6 | which << 4 | info[o * 8 + 2] << 1 | MOVED[info[o * 8 + 1]]]) : int(varied(h, by, o, which, info, parts))
+                if v == 0 { v := usual ? int(levels[parts[b] << 6 | which << 4 | info[b * 8 + 2] << 1 | MOVED[info[b * 8 + 1]]]) : int(varied(h, by, b, which, info, parts)) }
+                if v > 0 { four_upright(p, at + x * 8, line, i == 0 ? (n < m ? (n > 2 ? 2 : n) : (m > 2 ? 2 : m)) : (n > 0 and m > 0 ? 3 : 0), v, bits) }
+            }
+            x += 1 << n
+        }
+    }
+    return none
+}
+proc level(h, p, line, which, i, sx, sy, bits, info, parts, sizes, by, cols, wide, y0, y1) {
+    alloc usual := length(by) == 0
+    for y in (y0 == 0 ? 1 : y0)..y1 {
+        alloc row := (y << sy | sy) * cols + sx
+        alloc at := y * 4 * line
+        for x in 0..wide {
+            alloc n := int(THIGH[sizes[y * cols + x]])
+            if y & (1 << n) - 1 != 0 { continue }
+            alloc o := row + (x << sx)
+            alloc bn := HIGH[info[o * 8]] - sy
+            if info[o * 8 + 4] & 1 == 0 or info[o * 8 + 2] == 0 or bn <= 0 or y & (1 << bn) - 1 == 0 {
+                alloc m := int(THIGH[sizes[(y - 1) * cols + x]])
+                alloc b := o - (cols << sy)
+                alloc v := usual ? int(levels[parts[o] << 6 | which << 4 | info[o * 8 + 2] << 1 | MOVED[info[o * 8 + 1]]]) : int(varied(h, by, o, which, info, parts))
+                if v == 0 { v := usual ? int(levels[parts[b] << 6 | which << 4 | info[b * 8 + 2] << 1 | MOVED[info[b * 8 + 1]]]) : int(varied(h, by, b, which, info, parts)) }
+                if v > 0 { four_level(p, at + x * 8, line, i == 0 ? (n < m ? (n > 2 ? 2 : n) : (m > 2 ? 2 : m)) : (n > 0 and m > 0 ? 3 : 0), v, bits) }
+            }
+        }
+    }
+    return none
+}
+
+# p6 to q6, four places of each.
+alloc c := list_repeat(0, 16)
+# Four places of an edge whose first sample behind it is at o. kind: 0 if four samples are looked at, 1 for 8, 2 for 16, and 3
+# for 6 of them.
+proc four_level(p, o, line, kind, v, bits) {
+    alloc two := line + line
+    alloc a := o - two
+    alloc b := o - line
+    alloc d := o + line
+    c[5] := (p[a] | p[a + 1] << 8 | p[a + 2] << 16 | p[a + 3] << 24 | p[a + 4] << 32 | p[a + 5] << 40 | p[a + 6] << 48 | p[a + 7] << 56)
+    c[6] := (p[b] | p[b + 1] << 8 | p[b + 2] << 16 | p[b + 3] << 24 | p[b + 4] << 32 | p[b + 5] << 40 | p[b + 6] << 48 | p[b + 7] << 56)
+    c[7] := (p[o] | p[o + 1] << 8 | p[o + 2] << 16 | p[o + 3] << 24 | p[o + 4] << 32 | p[o + 5] << 40 | p[o + 6] << 48 | p[o + 7] << 56)
+    c[8] := (p[d] | p[d + 1] << 8 | p[d + 2] << 16 | p[d + 3] << 24 | p[d + 4] << 32 | p[d + 5] << 40 | p[d + 6] << 48 | p[d + 7] << 56)
+    if kind > 0 {
+        alloc e := a - line
+        alloc f := o + two
+        c[4] := (p[e] | p[e + 1] << 8 | p[e + 2] << 16 | p[e + 3] << 24 | p[e + 4] << 32 | p[e + 5] << 40 | p[e + 6] << 48 | p[e + 7] << 56)
+        c[9] := (p[f] | p[f + 1] << 8 | p[f + 2] << 16 | p[f + 3] << 24 | p[f + 4] << 32 | p[f + 5] << 40 | p[f + 6] << 48 | p[f + 7] << 56)
+        if kind < 3 {
+            alloc g := a - two
+            alloc j := d + two
+            c[3] := (p[g] | p[g + 1] << 8 | p[g + 2] << 16 | p[g + 3] << 24 | p[g + 4] << 32 | p[g + 5] << 40 | p[g + 6] << 48 | p[g + 7] << 56)
+            c[10] := (p[j] | p[j + 1] << 8 | p[j + 2] << 16 | p[j + 3] << 24 | p[j + 4] << 32 | p[j + 5] << 40 | p[j + 6] << 48 | p[j + 7] << 56)
+        }
+    }
+    alloc how := four(kind, v, bits)
+    if how & 4 != 0 {
+        for i in 0..3 {
+            alloc g := o - (7 - i) * line
+            alloc j := o + (4 + i) * line
+            c[i] := (p[g] | p[g + 1] << 8 | p[g + 2] << 16 | p[g + 3] << 24 | p[g + 4] << 32 | p[g + 5] << 40 | p[g + 6] << 48 | p[g + 7] << 56)
+            c[11 + i] := (p[j] | p[j + 1] << 8 | p[j + 2] << 16 | p[j + 3] << 24 | p[j + 4] << 32 | p[j + 5] << 40 | p[j + 6] << 48 | p[j + 7] << 56)
+        }
+        how := how | flatter(bits)
+    }
+    if how & 11 == 0 { return none }
+    alloc t := c[5]
+    p[a] := t & 255
+    p[a + 1] := t >> 8 & 255
+    p[a + 2] := t >> 16 & 255
+    p[a + 3] := t >> 24 & 255
+    p[a + 4] := t >> 32 & 255
+    p[a + 5] := t >> 40 & 255
+    p[a + 6] := t >> 48 & 255
+    p[a + 7] := t >> 56 & 255
+    t := c[6]
+    p[b] := t & 255
+    p[b + 1] := t >> 8 & 255
+    p[b + 2] := t >> 16 & 255
+    p[b + 3] := t >> 24 & 255
+    p[b + 4] := t >> 32 & 255
+    p[b + 5] := t >> 40 & 255
+    p[b + 6] := t >> 48 & 255
+    p[b + 7] := t >> 56 & 255
+    t := c[7]
+    p[o] := t & 255
+    p[o + 1] := t >> 8 & 255
+    p[o + 2] := t >> 16 & 255
+    p[o + 3] := t >> 24 & 255
+    p[o + 4] := t >> 32 & 255
+    p[o + 5] := t >> 40 & 255
+    p[o + 6] := t >> 48 & 255
+    p[o + 7] := t >> 56 & 255
+    t := c[8]
+    p[d] := t & 255
+    p[d + 1] := t >> 8 & 255
+    p[d + 2] := t >> 16 & 255
+    p[d + 3] := t >> 24 & 255
+    p[d + 4] := t >> 32 & 255
+    p[d + 5] := t >> 40 & 255
+    p[d + 6] := t >> 48 & 255
+    p[d + 7] := t >> 56 & 255
+    if how & 10 == 0 { return none }
+    alloc e := a - line
+    alloc f := o + two
+    t := c[4]
+    p[e] := t & 255
+    p[e + 1] := t >> 8 & 255
+    p[e + 2] := t >> 16 & 255
+    p[e + 3] := t >> 24 & 255
+    p[e + 4] := t >> 32 & 255
+    p[e + 5] := t >> 40 & 255
+    p[e + 6] := t >> 48 & 255
+    p[e + 7] := t >> 56 & 255
+    t := c[9]
+    p[f] := t & 255
+    p[f + 1] := t >> 8 & 255
+    p[f + 2] := t >> 16 & 255
+    p[f + 3] := t >> 24 & 255
+    p[f + 4] := t >> 32 & 255
+    p[f + 5] := t >> 40 & 255
+    p[f + 6] := t >> 48 & 255
+    p[f + 7] := t >> 56 & 255
+    if how & 8 == 0 { return none }
+    for i in 1..4 {
+        alloc g := o - (7 - i) * line
+        alloc j := o + (2 + i) * line
+        t := c[i]
+        p[g] := t & 255
+        p[g + 1] := t >> 8 & 255
+        p[g + 2] := t >> 16 & 255
+        p[g + 3] := t >> 24 & 255
+        p[g + 4] := t >> 32 & 255
+        p[g + 5] := t >> 40 & 255
+        p[g + 6] := t >> 48 & 255
+        p[g + 7] := t >> 56 & 255
+        t := c[9 + i]
+        p[j] := t & 255
+        p[j + 1] := t >> 8 & 255
+        p[j + 2] := t >> 16 & 255
+        p[j + 3] := t >> 24 & 255
+        p[j + 4] := t >> 32 & 255
+        p[j + 5] := t >> 40 & 255
+        p[j + 6] := t >> 48 & 255
+        p[j + 7] := t >> 56 & 255
+    }
+    return none
+}
+# Four rows of four samples from k on in c become four columns.
+proc turned(k) {
+    alloc a := c[k]
+    alloc b := c[k + 1]
+    alloc d := c[k + 2]
+    alloc e := c[k + 3]
+    alloc t0 := a & PAIR | (b & PAIR) << 16
+    alloc t1 := a >> 16 & PAIR | b & PAIR_HIGH
+    alloc t2 := d & PAIR | (e & PAIR) << 16
+    alloc t3 := d >> 16 & PAIR | e & PAIR_HIGH
+    c[k] := t0 & LOW | t2 << 32
+    c[k + 1] := t1 & LOW | t3 << 32
+    c[k + 2] := t0 >> 32 & LOW | t2 & LOW_HIGH
+    c[k + 3] := t1 >> 32 & LOW | t3 & LOW_HIGH
+    return none
+}
+alloc first := 0                            # what turned() would take out of p6 to p4: the samples before them, which stay
+alloc last := 0
+proc four_upright(p, o, line, kind, v, bits) {
+    alloc a := o - 8
+    alloc b := o
+    for i in 3..7 {
+        c[i] := (p[a] | p[a + 1] << 8 | p[a + 2] << 16 | p[a + 3] << 24 | p[a + 4] << 32 | p[a + 5] << 40 | p[a + 6] << 48 | p[a + 7] << 56)
+        c[i + 4] := (p[b] | p[b + 1] << 8 | p[b + 2] << 16 | p[b + 3] << 24 | p[b + 4] << 32 | p[b + 5] << 40 | p[b + 6] << 48 | p[b + 7] << 56)
+        a += line
+        b += line
+    }
+    turned(3)
+    turned(7)
+    alloc how := four(kind, v, bits)
+    if how & 4 != 0 {
+        # p7 to p4 lie in 12 to 15 for a moment, since c has no place in front of p6
+        a := o - 16
+        b := o + 8
+        alloc p7 := (p[a] | p[a + 1] << 8 | p[a + 2] << 16 | p[a + 3] << 24 | p[a + 4] << 32 | p[a + 5] << 40 | p[a + 6] << 48 | p[a + 7] << 56)
+        a += line
+        alloc p6 := (p[a] | p[a + 1] << 8 | p[a + 2] << 16 | p[a + 3] << 24 | p[a + 4] << 32 | p[a + 5] << 40 | p[a + 6] << 48 | p[a + 7] << 56)
+        a += line
+        alloc p5 := (p[a] | p[a + 1] << 8 | p[a + 2] << 16 | p[a + 3] << 24 | p[a + 4] << 32 | p[a + 5] << 40 | p[a + 6] << 48 | p[a + 7] << 56)
+        a += line
+        alloc p4 := (p[a] | p[a + 1] << 8 | p[a + 2] << 16 | p[a + 3] << 24 | p[a + 4] << 32 | p[a + 5] << 40 | p[a + 6] << 48 | p[a + 7] << 56)
+        c[11] := p7
+        c[12] := p6
+        c[13] := p5
+        c[14] := p4
+        turned(11)
+        first := c[11]
+        c[0] := c[12]
+        c[1] := c[13]
+        c[2] := c[14]
+        for i in 11..15 {
+            c[i] := (p[b] | p[b + 1] << 8 | p[b + 2] << 16 | p[b + 3] << 24 | p[b + 4] << 32 | p[b + 5] << 40 | p[b + 6] << 48 | p[b + 7] << 56)
+            b += line
+        }
+        turned(11)
+        last := c[14]
+        how := how | flatter(bits)
+    }
+    if how & 11 == 0 { return none }
+    if how & 8 != 0 {
+        turned(11)
+        b := o + 8
+        for i in 11..15 {
+            alloc t := c[i]
+            p[b] := t & 255
+            p[b + 1] := t >> 8 & 255
+            p[b + 2] := t >> 16 & 255
+            p[b + 3] := t >> 24 & 255
+            p[b + 4] := t >> 32 & 255
+            p[b + 5] := t >> 40 & 255
+            p[b + 6] := t >> 48 & 255
+            p[b + 7] := t >> 56 & 255
+            b += line
+        }
+        c[14] := c[2]
+        c[13] := c[1]
+        c[12] := c[0]
+        c[11] := first
+        turned(11)
+        a := o - 16
+        for i in 11..15 {
+            alloc t := c[i]
+            p[a] := t & 255
+            p[a + 1] := t >> 8 & 255
+            p[a + 2] := t >> 16 & 255
+            p[a + 3] := t >> 24 & 255
+            p[a + 4] := t >> 32 & 255
+            p[a + 5] := t >> 40 & 255
+            p[a + 6] := t >> 48 & 255
+            p[a + 7] := t >> 56 & 255
+            a += line
+        }
+    }
+    turned(3)
+    turned(7)
+    a := o - 8
+    b := o
+    for i in 3..7 {
+        alloc t := c[i]
+        p[a] := t & 255
+        p[a + 1] := t >> 8 & 255
+        p[a + 2] := t >> 16 & 255
+        p[a + 3] := t >> 24 & 255
+        p[a + 4] := t >> 32 & 255
+        p[a + 5] := t >> 40 & 255
+        p[a + 6] := t >> 48 & 255
+        p[a + 7] := t >> 56 & 255
+        t := c[i + 4]
+        p[b] := t & 255
+        p[b + 1] := t >> 8 & 255
+        p[b + 2] := t >> 16 & 255
+        p[b + 3] := t >> 24 & 255
+        p[b + 4] := t >> 32 & 255
+        p[b + 5] := t >> 40 & 255
+        p[b + 6] := t >> 48 & 255
+        p[b + 7] := t >> 56 & 255
+        a += line
+        b += line
+    }
+    return none
+}
+
+# Four numbers, to each of which 0x4000 was added: cut to what there can be, 0 to `most`.
+proc cut_to(v, most) {
+    alloc there := v >> 14 & ONES
+    alloc over := (v & 0x3FFF3FFF3FFF3FFF) + (0x3FFF - most) * ONES >> 14 & ONES
+    return (v | (over << 16) - over) & most * ONES & (there << 16) - there
+}
+
+# Smooth four places. Returns how much of c has changed: 0 nothing, 1 p1 to q1, 2 p2 to q2. And 4: so many are flat that flatter()
+# has to look further.
+alloc flat_all := 0
+proc four(kind, v, bits) {
+    alloc p1 := c[5]
+    alloc p0 := c[6]
+    alloc q0 := c[7]
+    alloc q1 := c[8]
+    # where they differ by little: most + d and most - d are both not negative
+    alloc most := limits[v]
+    alloc dp := p1 - p0
+    alloc dq := q1 - q0
+    alloc smooth := most + dp & most - dp & most + dq & most - dq
+    # twice the difference of p0 and q0, and half of that of p1 and q1, with any signs
+    alloc e := p0 - q0
+    alloc twice := e + e
+    alloc d := p1 - q1
+    alloc sum := sums[v]
+    alloc much := sum - (MIDDLE + d >> 1 & HALVES)
+    smooth := smooth & much + twice & much - twice
+    much := sum - (MIDDLE - d >> 1 & HALVES)
+    smooth := smooth & much + twice & much - twice
+    alloc p2 := 0
+    alloc q2 := 0
+    alloc p3 := 0
+    alloc q3 := 0
+    alloc flat := 0
+    if kind > 0 {
+        p2 := c[4]
+        q2 := c[9]
+        d := p2 - p1
+        smooth := smooth & most + d & most - d
+        d := q2 - q1
+        smooth := smooth & most + d & most - d
+        if kind < 3 {
+            p3 := c[3]
+            q3 := c[10]
+            d := p3 - p2
+            smooth := smooth & most + d & most - d
+            d := q3 - q2
+            smooth := smooth & most + d & most - d
+        }
+        smooth := smooth >> 14 & ONES
+        if smooth == 0 { return 0 }
+        most := MIDDLE + (ONES << bits - 8)
+        flat := most + dp & most - dp & most + dq & most - dq
+        d := p2 - p0
+        flat := flat & most + d & most - d
+        d := q2 - q0
+        flat := flat & most + d & most - d
+        if kind < 3 {
+            d := p3 - p0
+            flat := flat & most + d & most - d
+            d := q3 - q0
+            flat := flat & most + d & most - d
+        }
+        flat := flat >> 14 & smooth
+    } else {
+        smooth := smooth >> 14 & ONES
+        if smooth == 0 { return 0 }
+    }
+    alloc how := 0
+    if flat != smooth {
+        # p0 and q0 come nearer to each other, by f; where it is not steep p1 and q1 do too
+        alloc some := flat ^ smooth
+        some := (some << 16) - some
+        most := roughs[v]
+        alloc calm := (most + dp & most - dp & most + dq & most - dq) >> 14 & ONES
+        alloc top := (1 << bits) - 1
+        alloc half := (1 << bits - 1) * ONES
+        alloc f := half
+        if calm != ONES {
+            f := cut_to(MIDDLE + half + p1 - q1, top)
+            f := f ^ (f ^ half) & (calm << 16) - calm
+        }
+        f := cut_to(MIDDLE + f - e - twice, top)
+        alloc f1 := f + 4 * ONES >> 3 & 0x1FFF * ONES
+        f1 -= f1 >> bits - 3 & ONES
+        alloc f2 := f + 3 * ONES >> 3 & 0x1FFF * ONES
+        f2 -= f2 >> bits - 3 & ONES
+        half := half >> 3
+        c[6] := p0 ^ (p0 ^ cut_to(MIDDLE - half + p0 + f2, top)) & some
+        c[7] := q0 ^ (q0 ^ cut_to(MIDDLE + half + q0 - f1, top)) & some
+        some := some & (calm << 16) - calm
+        if some != 0 {
+            f1 := f1 + ONES >> 1 & 0x1FFF * ONES
+            half := half >> 1
+            c[5] := p1 ^ (p1 ^ cut_to(MIDDLE - half + p1 + f1, top)) & some
+            c[8] := q1 ^ (q1 ^ cut_to(MIDDLE + half + q1 - f1, top)) & some
+        }
+        how := 1
+    }
+    if flat == 0 { return how }
+    alloc some := (flat << 16) - flat
+    alloc all := 0x1FFF * ONES
+    if kind == 3 {                          # each becomes the mean of the 5 around it, more of the near ones
+        alloc s := 3 * p2 + 2 * (p1 + p0) + q0 + 4 * ONES
+        c[5] := c[5] ^ (c[5] ^ s >> 3 & all) & some
+        s := s - p2 - p2 + q0 + q1
+        c[6] := c[6] ^ (c[6] ^ s >> 3 & all) & some
+        s := s - p2 - p1 + q1 + q2
+        c[7] := c[7] ^ (c[7] ^ s >> 3 & all) & some
+        s := s - p1 - p0 + q2 + q2
+        c[8] := c[8] ^ (c[8] ^ s >> 3 & all) & some
+        return 1
+    }
+    if kind == 2 {
+        flat_all := flat
+        how := how | 4
+        was5 := p1
+        was6 := p0
+        was7 := q0
+        was8 := q1
+    }
+    # each becomes the mean of the 7 around it and itself
+    alloc s := 3 * p3 + p2 + p2 + p1 + p0 + q0 + 4 * ONES
+    c[4] := p2 ^ (p2 ^ s >> 3 & all) & some
+    s := s - p3 - p2 + p1 + q1
+    c[5] := c[5] ^ (c[5] ^ s >> 3 & all) & some
+    s := s - p3 - p1 + p0 + q2
+    c[6] := c[6] ^ (c[6] ^ s >> 3 & all) & some
+    s := s - p3 - p0 + q0 + q3
+    c[7] := c[7] ^ (c[7] ^ s >> 3 & all) & some
+    s := s - p2 - q0 + q1 + q3
+    c[8] := c[8] ^ (c[8] ^ s >> 3 & all) & some
+    s := s - p1 - q1 + q2 + q3
+    c[9] := q2 ^ (q2 ^ s >> 3 & all) & some
+    was4 := p2
+    was9 := q2
+    return how | 2
+}
+alloc was4 := 0                             # the samples as they were
+alloc was5 := 0
+alloc was6 := 0
+alloc was7 := 0
+alloc was8 := 0
+alloc was9 := 0
+
+# Where even p6 to q6 are flat each becomes the mean of the 13 around it. Gives 8 if there is such a place. The top one of the four
+# has no room for 16 samples of 12 bits: half of each is added there, two by two.
+proc flatter(bits) {
+    alloc p6 := c[0]
+    alloc p5 := c[1]
+    alloc p4 := c[2]
+    alloc p3 := c[3]
+    alloc p2 := was4
+    alloc p1 := was5
+    alloc p0 := was6
+    alloc q0 := was7
+    alloc q1 := was8
+    alloc q2 := was9
+    alloc q3 := c[10]
+    alloc q4 := c[11]
+    alloc q5 := c[12]
+    alloc q6 := c[13]
+    alloc most := MIDDLE + (ONES << bits - 8)
+    alloc d := p4 - p0
+    alloc flat := most + d & most - d
+    d := p5 - p0
+    flat := flat & most + d & most - d
+    d := p6 - p0
+    flat := flat & most + d & most - d
+    d := q4 - q0
+    flat := flat & most + d & most - d
+    d := q5 - q0
+    flat := flat & most + d & most - d
+    d := q6 - q0
+    flat := (flat & most + d & most - d) >> 14 & flat_all
+    if flat == 0 { return 0 }
+    alloc some := (flat << 16) - flat
+    if bits == 12 { return flatter_wide(some) }
+    alloc all := 0xFFF * ONES
+    alloc s := 7 * p6 + 2 * (p5 + p4) + p3 + p2 + p1 + p0 + q0 + 8 * ONES
+    c[1] := p5 ^ (p5 ^ s >> 4 & all) & some
+    s := s - p6 - p6 + p3 + q1
+    c[2] := p4 ^ (p4 ^ s >> 4 & all) & some
+    s := s - p6 - p5 + p2 + q2
+    c[3] := p3 ^ (p3 ^ s >> 4 & all) & some
+    s := s - p6 - p4 + p1 + q3
+    c[4] := c[4] ^ (c[4] ^ s >> 4 & all) & some
+    s := s - p6 - p3 + p0 + q4
+    c[5] := c[5] ^ (c[5] ^ s >> 4 & all) & some
+    s := s - p6 - p2 + q0 + q5
+    c[6] := c[6] ^ (c[6] ^ s >> 4 & all) & some
+    s := s - p6 - p1 + q1 + q6
+    c[7] := c[7] ^ (c[7] ^ s >> 4 & all) & some
+    s := s - p5 - p0 + q2 + q6
+    c[8] := c[8] ^ (c[8] ^ s >> 4 & all) & some
+    s := s - p4 - q0 + q3 + q6
+    c[9] := c[9] ^ (c[9] ^ s >> 4 & all) & some
+    s := s - p3 - q1 + q4 + q6
+    c[10] := q3 ^ (q3 ^ s >> 4 & all) & some
+    s := s - p2 - q2 + q5 + q6
+    c[11] := q4 ^ (q4 ^ s >> 4 & all) & some
+    s := s - p1 - q3 + q6 + q6
+    c[12] := q5 ^ (q5 ^ s >> 4 & all) & some
+    return 8
+}
+alloc t := list_repeat(0, 28)
+proc flatter_wide(some) {                   # for samples with 12 bits: two and two
+    alloc old := [c[0], c[1], c[2], c[3], was4, was5, was6, was7, was8, was9, c[10], c[11], c[12], c[13]]
+    for i in 1..13 {
+        alloc even := 8 * (ONES & PAIR)
+        alloc odd := 8 * (ONES & PAIR)
+        for k in -6..7 {
+            alloc v := old[within(0, 13, i + k)]
+            alloc f := k >= -1 and k <= 1 ? 2 : 1
+            even += (v & PAIR) * f
+            odd += (v >> 16 & PAIR) * f
+        }
+        alloc v := even >> 4 & PAIR | (odd >> 4 & PAIR) << 16
+        c[i] := c[i] ^ (c[i] ^ v) & some
+    }
+    return 8
+}
+
+# --- lines that ring ------------------------------------------------------------------------------------
+#
+# A sample comes nearer to others along the line that it is part of, and a little to those beside it, as long as they
+# differ by little. Again four samples at a time.
+
+alloc PARTS_OF := [840, 420, 280, 210, 168, 140, 120, 105]
+alloc WAYS := [[-1, 1, -2, 2], [0, 1, -1, 2], [0, 1, 0, 2], [0, 1, 1, 2], [1, 1, 2, 2], [1, 0, 2, 1], [1, 0, 2, 0], [1, 0, 2, -1]]    # two steps along each direction
+alloc WAYS_HALF := [[0, 1, 2, 3, 4, 5, 6, 7], [1, 2, 2, 2, 3, 4, 6, 0], [7, 0, 2, 4, 5, 6, 6, 6], [0, 1, 2, 3, 4, 5, 6, 7]]     # the same for colours
+
+# Which way do the lines in 8 x 8 bright samples run? Gives the direction and how clear it is: direction | clearness << 3.
+# For each of eight directions the samples are added up along its lines. The more the sums differ, the more the
+# lines are like that: the squares of the sums tell.
+alloc along := list_repeat(0, 32)           # the sums of the directions 0, 1, 3, 4, 5 and 7, four in each Int, and four Ints for each
+alloc cost := list_repeat(0, 8)
+proc direction(p, o, line, shift) {
+    alloc mask := 0xFF * ONES
+    for i in 0..32 { along[i] := 0 }
+    for i in 0..8 { cost[i] := 0 }
+    alloc down := 0                         # sums of columns
+    alloc down2 := 0
+    alloc a2 := 0                           # the row before
+    alloc b2 := 0
+    alloc at := o
+    for y in 0..8 {
+        alloc next := at + 8
+        alloc a := (p[at] | p[at + 1] << 8 | p[at + 2] << 16 | p[at + 3] << 24 | p[at + 4] << 32 | p[at + 5] << 40 | p[at + 6] << 48 | p[at + 7] << 56) >> shift & mask
+        alloc b := (p[next] | p[next + 1] << 8 | p[next + 2] << 16 | p[next + 3] << 24 | p[next + 4] << 32 | p[next + 5] << 40 | p[next + 6] << 48 | p[next + 7] << 56) >> shift & mask
+        at += line
+        down += a
+        down2 += b
+        alloc a1 := (a & PAIR) + (a >> 16 & PAIR)           # two and two
+        alloc b1 := (b & PAIR) + (b >> 16 & PAIR)
+        alloc sum := a1 + b1
+        sum := (sum & LOW) + (sum >> 32)
+        cost[2] += sum * sum * 105
+        alloc k := y >> 2
+        alloc up := (y & 3) * 16
+        alloc rest := 48 - up
+        # in turned order: the last one first
+        alloc c := (a1 | a1 >> 16) & LOW | (b1 | b1 >> 16) << 32
+        alloc d := c >> 48 | (c >> 32 & 0xFFFF) << 16 | (c >> 16 & 0xFFFF) << 32 | (c & 0xFFFF) << 48
+        alloc e := a >> 48 | (a >> 32 & 0xFFFF) << 16 | (a >> 16 & 0xFFFF) << 32 | (a & 0xFFFF) << 48
+        alloc f := b >> 48 | (b >> 32 & 0xFFFF) << 16 | (b >> 16 & 0xFFFF) << 32 | (b & 0xFFFF) << 48
+        along[k] += a << up
+        along[k + 1] += b << up | a >> 16 >> rest
+        along[k + 2] += b >> 16 >> rest
+        along[k + 4] += c << up
+        along[k + 5] += c >> 16 >> rest
+        along[k + 12] += d << up
+        along[k + 13] += d >> 16 >> rest
+        along[k + 16] += f << up
+        along[k + 17] += e << up | f >> 16 >> rest
+        along[k + 18] += e >> 16 >> rest
+        if y & 1 == 0 {
+            a2 := a
+            b2 := b
+        } else {
+            a2 += a
+            b2 += b
+            up := (y >> 1) * 16
+            rest := 48 - up
+            along[28] += a2 << up
+            along[29] += b2 << up | a2 >> 16 >> rest
+            along[30] += b2 >> 16 >> rest
+            along[20] += a2 << rest
+            along[21] += b2 << rest | a2 >> 16 >> up
+            along[22] += b2 >> 16 >> up
+        }
+    }
+    for i in 0..4 {
+        alloc v := down & 0xFFFF
+        alloc u := down2 & 0xFFFF
+        cost[6] += (v * v + u * u) * 105
+        down := down >> 16
+        down2 := down2 >> 16
+    }
+    for way in 0..8 {
+        if way & 3 == 2 { continue }
+        alloc total := 0
+        alloc x := way * 4
+        if way & 1 == 0 {                   # 15 lines, of 1 to 8 to 1 samples
+            for i in 0..15 {
+                alloc v := along[x + (i >> 2)] >> (i & 3) * 16 & 0xFFFF
+                total += v * v * PARTS_OF[i < 8 ? i : 14 - i]
+            }
+        } else {                            # 11 lines, of 2, 4, 6, five times 8, 6, 4 and 2 samples
+            for i in 0..11 {
+                alloc v := along[x + (i >> 2)] >> (i & 3) * 16 & 0xFFFF
+                total += v * v * PARTS_OF[i < 3 ? i * 2 + 1 : (i > 7 ? 21 - i * 2 : 7)]
+            }
+        }
+        cost[way] := total
+    }
+    alloc best := 0
+    alloc way := 0
+    for i in 0..8 {
+        if cost[i] > best {
+            best := cost[i]
+            way := i
+        }
+    }
+    return way | best - cost[way + 4 & 7] >> 10 << 3
+}
+proc log_of(v) {
+    alloc n := 0
+    loop v >> n + 1 > 0 { n += 1 }
+    return n
+}
+
+# Take the ringing out of the planes. from is a copy of them as they were; both have the same rows.
+proc rings(h, planes, from, lines, many, ssx, ssy, bits, info, cdefs, cdef_line) {
+    alloc shift := bits - 8
+    alloc cols := int(h.cols)
+    alloc rows := int(h.rows)
+    alloc r := 0
+    loop r < rows {
+        alloc c := 0
+        loop c < cols {
+            alloc k := int(cdefs[(r >> 4) * cdef_line + (c >> 4)])
+            if k == 255 {
+                c := (c >> 4) + 1 << 4
+                continue
+            }
+            alloc o := (r * cols + c) * 8 + 4
+            if info[o] & info[o + 8] & info[o + cols * 8] & info[o + cols * 8 + 8] & 1 == 0 {
+                alloc bright := int(h.cdef_y[k])
+                alloc colours := int(h.cdef_uv[k])
+                alloc way := bright | colours > 0 ? direction(from[0], r * 4 * lines[0] + c * 8, lines[0], shift) : 0
+                alloc clear := way >> 3
+                way := way & 7
+                for i in 0..many {
+                    alloc s := i == 0 ? bright : colours
+                    if s == 0 { continue }
+                    alloc first := s >> 2 << shift
+                    alloc second := (s & 3) + (s & 3 == 3 ? 1 : 0) << shift
+                    alloc damp := int(h.cdef_damp) + shift
+                    alloc odd := first >> shift & 1
+                    if i == 0 {
+                        alloc n := clear >> 6 > 0 ? least(log_of(clear >> 6), 12) : 0
+                        first := clear > 0 ? first * (4 + n) + 8 >> 4 : 0
+                        odd := first >> shift & 1
+                        if first > 0 or second > 0 { ring(planes[0], from[0], lines[0], r * 4, c * 4, 2, 8, cols * 4, rows * 4, first, second, s >> 2 == 0 ? 0 : way, damp, odd) }
+                    } else { ring(planes[i], from[i], lines[i], r * 4 >> ssy, c * 4 >> ssx, 2 >> ssx, 8 >> ssy, cols * 4 >> ssx, rows * 4 >> ssy, first, second, first == 0 ? 0 : int(WAYS_HALF[ssx * 2 + ssy][way]), damp - 1, odd) }
+                }
+            }
+            c += 2
+        }
+        r += 2
+    }
+    return none
+}
+
+# One block: `many` times four samples wide, and t rows. first, second: how strongly along the line and beside it.
+alloc LARGE := 0x3000300030003000           # stands where there is no sample: so far from all others that it counts for nothing
+alloc FITS := 0x3FFF3FFF3FFF3FFF
+alloc room := bytes_repeat(0, 32 * 12)
+alloc steps := list_repeat(0, 6)            # how far the others are, in bytes
+proc ring(to, plane, line, y, x, many, t, wide, high, first, second, way, damp, odd) {
+    alloc edge := y == 0 or x == 0 or y + t >= high or x + many * 4 >= wide
+    if edge { with_room(plane, line, y, x, many, t, wide, high) }
+    alloc p := edge ? room : plane
+    alloc next := edge ? 32 : int(line)
+    alloc from := edge ? 2 * 32 + 8 : y * next + x * 2
+    alloc at := y * line + x * 2
+    for k in 0..3 {
+        alloc list := WAYS[way + (k == 0 ? 0 : (k == 1 ? 2 : 6)) & 7]
+        steps[k * 2] := list[0] * next + list[1] * 2
+        steps[k * 2 + 1] := list[2] * next + list[3] * 2
+    }
+    alloc both := first > 0 and second > 0
+    alloc begin := first > 0 ? 0 : 2
+    alloc end := second > 0 ? 6 : 2
+    alloc much := first * ONES + MIDDLE
+    alloc much2 := second * ONES + MIDDLE
+    alloc by := first > 0 ? int(most_of(0, damp - log_of(first))) : 0
+    alloc by2 := second > 0 ? int(most_of(0, damp - log_of(second))) : 0
+    alloc left := (0x3FFF >> by) * ONES
+    alloc left2 := (0x3FFF >> by2) * ONES
+    alloc near := odd == 1 ? 3 : 4
+    alloc far := odd == 1 ? 3 : 2
+    for j in 0..t {
+        alloc o := from + j * next
+        alloc q := at + j * line
+        for i in 0..many {
+            alloc v := (p[o] | p[o + 1] << 8 | p[o + 2] << 16 | p[o + 3] << 24 | p[o + 4] << 32 | p[o + 5] << 40 | p[o + 6] << 48 | p[o + 7] << 56)
+            alloc sum := 0
+            alloc minus := 0
+            for k in begin..end {
+                alloc step := steps[k]
+                alloc strong := k < 2 ? much : much2
+                alloc shift := k < 2 ? by : by2
+                alloc mask := k < 2 ? left : left2
+                alloc f := k < 2 ? (k == 0 ? near : far) : 2 - (k & 1)
+                # the one before and the one behind: how much they differ, without a sign, and where they are below
+                alloc u := o + step
+                alloc d := (p[u] | p[u + 1] << 8 | p[u + 2] << 16 | p[u + 3] << 24 | p[u + 4] << 32 | p[u + 5] << 40 | p[u + 6] << 48 | p[u + 7] << 56) + MIDDLE - v
+                alloc below := d >> 14 & ONES ^ ONES
+                alloc z := (below << 14) - below
+                d := ((d ^ z) & FITS) + below
+                # not more than strong - (d >> shift), and that not below 0
+                alloc r := strong - (d >> shift & mask)
+                alloc g := r >> 14 & ONES
+                r := r & (g << 14) - g
+                g := d + MIDDLE - r >> 14 & ONES
+                d := d ^ (d ^ r) & (g << 14) - g
+                sum += d * f
+                minus += (d & z) * f
+                u := o - step
+                d := (p[u] | p[u + 1] << 8 | p[u + 2] << 16 | p[u + 3] << 24 | p[u + 4] << 32 | p[u + 5] << 40 | p[u + 6] << 48 | p[u + 7] << 56) + MIDDLE - v
+                below := d >> 14 & ONES ^ ONES
+                z := (below << 14) - below
+                d := ((d ^ z) & FITS) + below
+                r := strong - (d >> shift & mask)
+                g := r >> 14 & ONES
+                r := r & (g << 14) - g
+                g := d + MIDDLE - r >> 14 & ONES
+                d := d ^ (d ^ r) & (g << 14) - g
+                sum += d * f
+                minus += (d & z) * f
+            }
+            sum := sum + FIT - minus - minus
+            sum := sum + 7 * ONES + (sum >> 13 & ONES) >> 4 & 0xFFF * ONES
+            sum := both ? limited(p, o, v, sum + MIDDLE + v - 0x200 * ONES) : sum + v - 0x200 * ONES
+            to[q] := sum & 255
+            to[q + 1] := sum >> 8 & 255
+            to[q + 2] := sum >> 16 & 255
+            to[q + 3] := sum >> 24 & 255
+            to[q + 4] := sum >> 32 & 255
+            to[q + 5] := sum >> 40 & 255
+            to[q + 6] := sum >> 48 & 255
+            to[q + 7] := sum >> 56 & 255
+            o += 8
+            q += 8
+        }
+    }
+    return none
+}
+# Four samples, with 0x4000 added, are not to be above or below all of those that they were made from.
+proc limited(p, o, v, sum) {
+    alloc top := v
+    alloc low := v
+    for k in 0..12 {
+        alloc u := k < 6 ? o + steps[k] : o - steps[k - 6]
+        alloc n := (p[u] | p[u + 1] << 8 | p[u + 2] << 16 | p[u + 3] << 24 | p[u + 4] << 32 | p[u + 5] << 40 | p[u + 6] << 48 | p[u + 7] << 56)
+        alloc g := low + MIDDLE - n >> 14 & ONES
+        low := low ^ (low ^ n) & (g << 16) - g
+        g := n >> 13 & ONES
+        n := n & ~((g << 16) - g)
+        g := n + MIDDLE - top >> 14 & ONES
+        top := top ^ (top ^ n) & (g << 16) - g
+    }
+    alloc g := sum - top >> 14 & ONES
+    sum := sum ^ (sum ^ top + MIDDLE) & (g << 16) - g
+    g := sum - low >> 14 & ONES ^ ONES
+    return (sum ^ (sum ^ low + MIDDLE) & (g << 16) - g) & FITS
+}
+# The block and two samples more on each side, in `room`, 32 bytes to a row.
+proc with_room(p, line, y, x, many, t, wide, high) {
+    for i in 0..48 {
+        alloc o := i * 8
+        room[o] := 0
+        room[o + 1] := 0x30
+        room[o + 2] := 0
+        room[o + 3] := 0x30
+        room[o + 4] := 0
+        room[o + 5] := 0x30
+        room[o + 6] := 0
+        room[o + 7] := 0x30
+    }
+    alloc x0 := x == 0 ? 0 : x - 2
+    alloc x1 := int(least(x + many * 4 + 2, wide))
+    for yy in (y == 0 ? 0 : y - 2)..int(least(y + t + 2, high)) { bytes_copy(p, yy * line + x0 * 2, room, (yy - y + 2) * 32 + 8 + (x0 - x) * 2, (x1 - x0) * 2) }
+    return none
+}
+
+# --- pictures that are stored narrower ---------------------------------------------------------------------
+
+proc cut(a, b) { return a < 0 ? 0 - (0 - a) // b : a // b }
+
+# The rows of a plane, `narrow` samples wide (with `there` of them to be read), made `wide` samples wide.
+proc widened(out, p, line, narrow, there, wide, high, to_line, room, bits) {
+    alloc step := ((narrow << 14) + wide // 2) // wide
+    alloc wrong := wide * step - (narrow << 14)
+    alloc first := cut(0 - (wide - narrow << 13) + wide // 2, wide) + 128 - cut(wrong, 2) & 16383
+    alloc top := (1 << bits) - 1
+    for y in 0..high {
+        for x in 0..wide {
+            alloc at := first + x * step - 16384
+            alloc f := (at & 16383) >> 8
+            alloc sum := 64
+            for k in 0..8 { sum += get(p, y * line + within(0, there - 1, (at >> 14) + k - 3) * 2) * tables.WIDER[f * 8 + k] }
+            put(out, y * to_line + x * 2, within(0, top, sum >> 7))
+        }
+    }
+    return none
+}
+
+# --- what the coarse numbers took away -------------------------------------------------------------------------
+#
+# The film says for each part of a plane, 64 to 256 samples wide and high, what brings it nearer to what it was: a
+# filter with seven factors across and seven down (of Wiener's kind), or one that is guided by the picture itself, smooth where
+# it is smooth. Rows 64 high (bright ones) are done by themselves, and take the two rows above and below from the picture as it was
+# before the ringing was taken out.
+
+alloc SRC := 1024                           # bytes in a row of `src`,
+alloc BESIDE := 512                         # and Ints in one of the others
+alloc src := bytes_repeat(0, SRC * 72)      # the samples of a piece, and three more on each side: its first one is at INSIDE
+alloc INSIDE := 3 * SRC + 8
+
+# A plane, `wide` x `high` samples. p is what goes in, `before` the same before the ringing was taken out.
+proc restored(to, p, before, line, wide, high, sy, units, across, down, size, bits) {
+    bytes_copy(p, 0, to, 0, length(p))
+    alloc y0 := 0
+    loop y0 < high {
+        alloc stripe := (y0 << sy) + 8 >> 6
+        alloc begin := (stripe << 6) - 8 >> sy
+        alloc end := begin + (64 >> sy)
+        if end > high { end := high }
+        alloc row := least(down - 1, (y0 + (8 >> sy)) // size)
+        for col in 0..across {
+            alloc unit := units[row * across + col]
+            if unit == false { continue }
+            alloc x0 := int(col * size)
+            alloc wide_here := int(col == across - 1 ? wide - x0 : size)
+            alloc high_here := int(end - y0)
+            alloc at := int(y0 * line + x0 * 2)
+            for y in y0 - 3..end + 3 {
+                alloc yy := within(0, high - 1, y)
+                alloc old := yy < begin or yy > begin + (64 >> sy) - 1
+                if yy < begin { yy := most_of(begin - 2, yy) } elif old { yy := least(begin + (64 >> sy) + 1, yy) }
+                fetch(old ? before : p, yy * line, (y - y0 + 3) * SRC + 8, x0, wide_here, wide)
+            }
+            if unit[0] == 1 { wiener(to, at, line, wide_here, high_here, int(unit[1]), int(unit[2]), int(unit[3]), int(unit[4]), int(unit[5]), int(unit[6]), bits) } else { guided(to, at, line, wide_here, high_here, int(unit[1]), int(unit[2]), int(unit[3]), bits) }
+        }
+        y0 := end
+    }
+    return none
+}
+proc fetch(p, from, o, x0, w, wide) {       # a row, with the last sample again where the picture ends
+    alloc left := x0 == 0 ? 0 : 3
+    alloc right := x0 + w + 3 > wide ? wide - x0 - w : 3
+    bytes_copy(p, from + (x0 - left) * 2, src, o - left * 2, (left + w + right) * 2)
+    for i in left..3 {
+        src[o - 2 - i * 2] := src[o - left * 2]
+        src[o - 1 - i * 2] := src[o + 1 - left * 2]
+    }
+    alloc last := o + (w + right) * 2
+    for i in 0..3 - right {
+        src[last + i * 2] := src[last - 2]
+        src[last + i * 2 + 1] := src[last - 1]
+    }
+    return none
+}
+
+alloc TWO := 0x100000001
+alloc evens := list_repeat(0, 128 * 72)     # after the first step: the samples 0 and 2 of four, and 1 and 3
+alloc odds := list_repeat(0, 128 * 72)
+proc wiener(to, at, line, w, high, d0, d1, d2, a0, a1, a2, bits) {
+    alloc a3 := 128 - 2 * (a0 + a1 + a2)
+    alloc d3 := 128 - 2 * (d0 + d1 + d2)
+    alloc shift := bits == 12 ? 5 : 3
+    alloc offset := 1 << bits + 6 - shift
+    alloc limit := (1 << bits + 8 - shift) - 1
+    alloc not_fit := ~(limit * TWO)
+    alloc add := ((1 << shift - 1) + (offset + 0x10000 << shift)) * TWO
+    alloc many := w + 3 >> 2
+    for y in 0..high + 6 {
+        alloc o := y * SRC + 8
+        alloc q := y * 128
+        alloc end := q + many
+        loop q < end {
+            alloc c0 := o - 6
+            alloc c1 := o - 4
+            alloc c2 := o - 2
+            alloc c4 := o + 2
+            alloc c5 := o + 4
+            alloc c6 := o + 6
+            alloc x := (src[c0] | src[c0 + 1] << 8 | src[c0 + 2] << 16 | src[c0 + 3] << 24 | src[c0 + 4] << 32 | src[c0 + 5] << 40 | src[c0 + 6] << 48 | src[c0 + 7] << 56) + (src[c6] | src[c6 + 1] << 8 | src[c6 + 2] << 16 | src[c6 + 3] << 24 | src[c6 + 4] << 32 | src[c6 + 5] << 40 | src[c6 + 6] << 48 | src[c6 + 7] << 56)
+            alloc y := (src[c1] | src[c1 + 1] << 8 | src[c1 + 2] << 16 | src[c1 + 3] << 24 | src[c1 + 4] << 32 | src[c1 + 5] << 40 | src[c1 + 6] << 48 | src[c1 + 7] << 56) + (src[c5] | src[c5 + 1] << 8 | src[c5 + 2] << 16 | src[c5 + 3] << 24 | src[c5 + 4] << 32 | src[c5 + 5] << 40 | src[c5 + 6] << 48 | src[c5 + 7] << 56)
+            alloc z := (src[c2] | src[c2 + 1] << 8 | src[c2 + 2] << 16 | src[c2 + 3] << 24 | src[c2 + 4] << 32 | src[c2 + 5] << 40 | src[c2 + 6] << 48 | src[c2 + 7] << 56) + (src[c4] | src[c4 + 1] << 8 | src[c4 + 2] << 16 | src[c4 + 3] << 24 | src[c4 + 4] << 32 | src[c4 + 5] << 40 | src[c4 + 6] << 48 | src[c4 + 7] << 56)
+            alloc m := (src[o] | src[o + 1] << 8 | src[o + 2] << 16 | src[o + 3] << 24 | src[o + 4] << 32 | src[o + 5] << 40 | src[o + 6] << 48 | src[o + 7] << 56)
+            alloc v := (x & PAIR) * a0 + (y & PAIR) * a1 + (z & PAIR) * a2 + (m & PAIR) * a3 + add >> shift & 0x3FFFF * TWO ^ 0x10000 * TWO
+            alloc u := (x >> 16 & PAIR) * a0 + (y >> 16 & PAIR) * a1 + (z >> 16 & PAIR) * a2 + (m >> 16 & PAIR) * a3 + add >> shift & 0x3FFFF * TWO ^ 0x10000 * TWO
+            if (v | u) & not_fit != 0 {
+                v := cut_two(v ^ 0x10000 * TWO, limit)
+                u := cut_two(u ^ 0x10000 * TWO, limit)
+            }
+            evens[q] := v
+            odds[q] := u
+            o += 8
+            q += 1
+        }
+    }
+    shift := bits == 12 ? 9 : 11
+    add := ((1 << shift - 1) + (0x2000 << shift) - offset * 128) * TWO
+    alloc most := (1 << bits) - 1
+    alloc not_samples := ~(most * ONES)
+    for y in 0..high {
+        alloc o := at + y * line
+        alloc q := y * 128 + 384
+        alloc end := q + many
+        loop q < end {
+            alloc v := (evens[q - 384] + evens[q + 384]) * d0 + (evens[q - 256] + evens[q + 256]) * d1 + (evens[q - 128] + evens[q + 128]) * d2 + evens[q] * d3 + add >> shift & PAIR
+            alloc u := (odds[q - 384] + odds[q + 384]) * d0 + (odds[q - 256] + odds[q + 256]) * d1 + (odds[q - 128] + odds[q + 128]) * d2 + odds[q] * d3 + add >> shift & PAIR
+            v := v | u << 16
+            if (v ^ FIT) & not_samples != 0 { v := cut_to(v + FIT, most) } else { v := v ^ FIT }
+            to[o] := v & 255
+            to[o + 1] := v >> 8 & 255
+            to[o + 2] := v >> 16 & 255
+            to[o + 3] := v >> 24 & 255
+            to[o + 4] := v >> 32 & 255
+            to[o + 5] := v >> 40 & 255
+            to[o + 6] := v >> 48 & 255
+            to[o + 7] := v >> 56 & 255
+            o += 8
+            q += 1
+        }
+    }
+    return none
+}
+# Two numbers, to each of which 0x10000 was added, cut to what there can be: 0 to limit.
+proc cut_two(v, limit) {
+    alloc a := within(0, limit, (v & LOW) - 0x10000)
+    alloc b := within(0, limit, (v >> 32) - 0x10000)
+    return a | b << 32
+}
+
+# How much a sample keeps of itself, of 256, by how much the samples around it differ: smoothed if they differ by little.
+alloc KEEPS := [z == 0 ? 1 : (z == 255 ? 256 : ((z << 8) + z // 2) // (z + 1)) for z in 0..256]
+alloc squares := list_repeat(0, BESIDE * 72)     # two samples in each
+alloc plain := list_repeat(0, BESIDE * 72)
+alloc of_squares := list_repeat(0, BESIDE)       # the sums of a column
+alloc of_plain := list_repeat(0, BESIDE)
+alloc around := [list_repeat(0, BESIDE * 72), list_repeat(0, BESIDE * 72)]     # for each sample how much it keeps, and what is added << 32
+alloc smooth0 := list_repeat(0, BESIDE)
+alloc smooth1 := list_repeat(0, BESIDE)
+proc guided(to, at, line, w, high, set, w0, w1, bits) {
+    alloc r0 := int(tables.GUIDED[set * 4])
+    alloc r1 := int(tables.GUIDED[set * 4 + 2])
+    alloc many := (w + 1 >> 1) + 4
+    for y in 0..high + 6 {
+        alloc o := y * SRC
+        for q in y * BESIDE..y * BESIDE + many {
+            alloc a := src[o] | src[o + 1] << 8
+            alloc b := src[o + 2] | src[o + 3] << 8
+            plain[q] := a | b << 32
+            squares[q] := a * a | b * b << 32
+            o += 4
+        }
+    }
+    if r0 > 0 { box(0, w, high, many, 2, int(tables.GUIDED[set * 4 + 1]), bits) }
+    if r1 > 0 { box(1, w, high, many, 1, int(tables.GUIDED[set * 4 + 3]), bits) }
+    alloc w2 := 128 - w0 - w1
+    alloc top := (1 << bits) - 1
+    alloc s0 := around[0]
+    alloc s1 := around[1]
+    for y in 0..high {
+        alloc m := (y + 1) * BESIDE + 1         # this sample in `around`; there is one more on each side
+        alloc from := (y + 3) * SRC + 8
+        if r0 > 0 {
+            if y & 1 == 0 {
+                alloc c := m - BESIDE
+                alloc d := m + BESIDE
+                alloc last := s0[c - 1] + s0[d - 1]
+                alloc here := s0[c] + s0[d]
+                alloc o := from
+                for x in 0..w {
+                    alloc next := s0[c + x + 1] + s0[d + x + 1]
+                    alloc v := (last + next) * 5 + here * 6
+                    smooth0[x] := (v & LOW) * (src[o] | src[o + 1] << 8) + (v >> 32) + 256 >> 9
+                    last := here
+                    here := next
+                    o += 2
+                }
+            } else {
+                alloc o := from
+                for x in 0..w {
+                    alloc v := (s0[m + x - 1] + s0[m + x + 1]) * 5 + s0[m + x] * 6
+                    smooth0[x] := (v & LOW) * (src[o] | src[o + 1] << 8) + (v >> 32) + 128 >> 8
+                    o += 2
+                }
+            }
+        }
+        if r1 > 0 {
+            alloc c := m - BESIDE
+            alloc d := m + BESIDE
+            alloc last_ends := s1[c - 1] + s1[d - 1]
+            alloc last := s1[m - 1]
+            alloc ends := s1[c] + s1[d]
+            alloc here := s1[m]
+            alloc o := from
+            for x in 0..w {
+                alloc next_ends := s1[c + x + 1] + s1[d + x + 1]
+                alloc next := s1[m + x + 1]
+                alloc v := (last_ends + next_ends) * 3 + (ends + last + here + next) * 4
+                smooth1[x] := (v & LOW) * (src[o] | src[o + 1] << 8) + (v >> 32) + 256 >> 9
+                last_ends := ends
+                ends := next_ends
+                last := here
+                here := next
+                o += 2
+            }
+        }
+        alloc o := from
+        alloc q := at + y * line
+        for x in 0..w {
+            alloc u := (src[o] | src[o + 1] << 8) << 4
+            alloc v := w1 * u + w0 * (r0 > 0 ? smooth0[x] : u) + w2 * (r1 > 0 ? smooth1[x] : u) + 1024 >> 11
+            v := v < 0 ? 0 : (v > top ? top : v)
+            to[q] := v & 255
+            to[q + 1] := v >> 8
+            o += 2
+            q += 2
+        }
+    }
+    return none
+}
+# Look at the samples around each one, r on each side. For r 2 only every second row is needed.
+proc box(pass, w, high, many, r, eps, bits) {
+    alloc out := around[pass]
+    alloc n := (2 * r + 1) * (2 * r + 1)
+    alloc factor := ((1 << 20) + n * n * eps // 2) // (n * n * eps)
+    alloc part := (4096 + n // 2) // n
+    alloc shift := bits - 8
+    alloc half := 1 << shift >> 1
+    alloc half2 := 1 << 2 * shift >> 1
+    alloc y := 0
+    loop y < high + 2 {
+        alloc c := (y + 2) * BESIDE
+        for q in 0..many {
+            alloc a := squares[c + q] + squares[c + q - BESIDE] + squares[c + q + BESIDE]
+            alloc b := plain[c + q] + plain[c + q - BESIDE] + plain[c + q + BESIDE]
+            if r == 2 {
+                a += squares[c + q - 2 * BESIDE] + squares[c + q + 2 * BESIDE]
+                b += plain[c + q - 2 * BESIDE] + plain[c + q + 2 * BESIDE]
+            }
+            of_squares[q] := a
+            of_plain[q] := b
+        }
+        # Two samples from x on, which is -2 at first: what lies at -2 is not needed.
+        alloc o := y * BESIDE - 1
+        for q in 1..many - 1 {
+            alloc a0 := of_squares[q - 1]
+            alloc a1 := of_squares[q]
+            alloc a2 := of_squares[q + 1]
+            alloc b0 := of_plain[q - 1]
+            alloc b1 := of_plain[q]
+            alloc b2 := of_plain[q + 1]
+            alloc a := a1 + (a0 >> 32 | (a1 & LOW) << 32) + (a1 >> 32 | (a2 & LOW) << 32)
+            alloc b := b1 + (b0 >> 32 | (b1 & LOW) << 32) + (b1 >> 32 | (b2 & LOW) << 32)
+            if r == 2 {
+                a += a0 + a2
+                b += b0 + b2
+            }
+            for i in 0..2 {
+                alloc v := b & LOW
+                alloc d := v + half >> shift
+                alloc p := ((a & LOW) + half2 >> 2 * shift) * n - d * d
+                alloc z := p <= 0 ? 0 : p * factor + (1 << 19) >> 20
+                alloc keep := KEEPS[z > 255 ? 255 : z]
+                if o >= 0 { out[o] := keep | ((256 - keep) * v * part + 2048 >> 12) << 32 }
+                a := a >> 32
+                b := b >> 32
+                o += 1
+            }
+        }
+        y += r
+    }
+    return none
+}
