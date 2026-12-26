@@ -452,8 +452,9 @@ IRQ/IntrWait stubs & LZ77/Huff/RL/Affine/MidiKey2Freq SWIs + optional
 Direct Sound DMA FIFO + PSG APU, SRAM/Flash64/Flash128/EEPROM, clock and
 sensors, `"OGAS"` save states), `asm.omg` & `gba_asm.omg` (two-pass SM83 and
 ARM/THUMB assemblers), `demo.omg` & `gba_demo.omg` (bundled playable
-games **"STAR BOY"** for GBC and **"HYPER STAR ADVANCE"** for GBA), and
-`png.omg` (standalone PNG encoder).
+games **"STAR BOY"** for GBC and **"HYPER STAR ADVANCE"** for GBA),
+`png.omg` (standalone PNG encoder) and `roms.omg` (games in ZIP files; only the
+handheld's program uses it so far).
 
 ```sh
 bin/omg --build tools/gb/omggb.omg omggb
