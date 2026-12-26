@@ -8,7 +8,7 @@
 # A segment is a file that is only in memory, as with memfd_create, and a program that
 # has it shows that file. So fork, exec and the end of a program need nothing of their
 # own here. It stays when nobody has it, until somebody removes it; if it is removed while
-# somebody has it, it goes with the last one.
+# somebody has it, it goes with the last one. How it is found, and by whom, is in ipc.omg.
 
 alloc SHM_EXEC         := 0x8000
 alloc SHM_REMAP        := 0x4000
@@ -17,78 +17,42 @@ alloc SHM_READ_ONLY    := 0x1000
 alloc SHM_HUGE         := 0x800
 alloc SHM_LOCKED       := 0x400           # in what IPC_STAT says about the mode
 alloc SHM_REMOVED      := 0x200
-
-alloc IPC_NEW          := 0x200           # IPC_CREAT and IPC_EXCL
-alloc IPC_ONLY_NEW     := 0x400
-alloc IPC_INFO_SIZE    := 112             # struct shmid64_ds
+alloc SHM_TELL_SIZE    := 112             # struct shmid64_ds
 
 alloc SEGMENTS_MOST    := 4096            # in the system, as on Linux
 alloc SEGMENT_LARGEST  := 1 << 40
 
 alloc Segment := __layout({
-    next: "Segment",
-    id: 8,
-    key: 8,                                 # 0: found by its number only
+    id: 8, key: 8, mode: 8,                 # as Ipc; the mode with SHM_LOCKED and SHM_REMOVED
+    uid: 8, gid: 8, made_uid: 8, made_gid: 8,
+    changed: 8,
     file: 8,
     size: 8,                                # as asked for, not rounded
-    mode: 8,                                # with SHM_LOCKED and SHM_REMOVED
-    uid: 8, gid: 8,                         # who it belongs to
-    made_uid: 8, made_gid: 8,
     made_by: 8, last: 8,                    # the programs that made it, and had or left it last
-    taken: 8, left: 8, changed: 8           # when, in seconds
+    taken: 8, left: 8                       # when, in seconds
 })
 
-alloc segments         := 0               # in the order they were made. All with fs_enter
-alloc segment_count    := 0
-alloc segment_id       := 0               # the number for the next one
-
-proc segment_find(id) {
-    alloc s := Segment(segments)
-    loop s != 0 and s.id != id { s := Segment(s.next) }
-    return s
-}
-
+# All of this happens with fs_enter.
 proc segment_of(f) {
-    alloc s := Segment(segments)
-    loop s != 0 and s.file != f { s := Segment(s.next) }
-    return s
+    alloc place := 0
+    loop place < IpcKind(ipc_kind(IPC_SEGMENTS)).room {
+        alloc s := Segment(ipc_at(IPC_SEGMENTS, place))
+        if s != 0 {
+            if s.file == f { return s }
+        }
+        place += 1
+    }
+    return 0
 }
 
-proc segment_now() { return __udiv(wall_ns(), 1_000_000_000) }
 proc segment_pid(p) { return __peek64(__peek64(p + P_LEAD) + P_PID) }
 
 # How many times it is shown in the memory of programs.
 proc segment_users(s) { return __peek64(Segment(s).file + OF_MAPS) }
 
-# May the program do with it what `want` says, in one of the three places of a mode?
-proc segment_may(p, s, want) {
-    s := Segment(s)
-    alloc me := __peek64(p + P_EUID)
-    alloc mode := s.mode
-    if me == s.uid or me == s.made_uid {
-        mode := mode >> 6
-    } elif user_in_group(p, s.gid) != 0 or user_in_group(p, s.made_gid) != 0 {
-        mode := mode >> 3
-    }
-    want := (want >> 6) | (want >> 3) | want
-    return (want & (-1 ^ mode) & 7) == 0 or user_can(p, CAP_IPC_OWNER)
-}
-
-proc segment_is_mine(p, s) {
-    alloc me := __peek64(p + P_EUID)
-    return me == Segment(s).uid or me == Segment(s).made_uid or user_can(p, CAP_SYS_ADMIN)
-}
-
 # Nobody can find it any more, and its memory is given back.
 proc segment_free(s) {
-    alloc at := Segment(segments)
-    if at == s {
-        segments := Segment(s).next
-    } else {
-        loop at.next != s { at := Segment(at.next) }
-        at.next := Segment(s).next
-    }
-    segment_count -= 1
+    ipc_take_out(IPC_SEGMENTS, s)
     of_put(Segment(s).file)
     return kfree(s)
 }
@@ -101,7 +65,7 @@ proc segment_left(f) {
     }
     alloc p := proc_current()
     if p != 0 { s.last := segment_pid(p) }
-    s.left := segment_now()
+    s.left := ipc_now()
     if segment_users(s) == 0 and (s.mode & SHM_REMOVED) != 0 { segment_free(s) }
     return 0
 }
@@ -114,27 +78,18 @@ proc sys_shmget(p, key, size, flags) {
 }
 
 proc segment_get(p, key, size, flags) {
-    if key != 0 {
-        alloc s := Segment(segments)
-        loop s != 0 and s.key != key { s := Segment(s.next) }
-        if s != 0 {
-            if (flags & IPC_NEW) != 0 and (flags & IPC_ONLY_NEW) != 0 {
-                return 0 - EEXIST
-            }
-            if __ult(s.size, size) {
-                return 0 - EINVAL
-            }
-            return segment_may(p, s, flags) ? s.id : 0 - EACCES
+    alloc known := Segment(ipc_known(IPC_SEGMENTS, key, flags))
+    if known < 0 {
+        return known
+    }
+    if known != 0 {
+        if __ult(known.size, size) {
+            return 0 - EINVAL
         }
-        if (flags & IPC_NEW) == 0 {
-            return 0 - ENOENT
-        }
+        return ipc_may(p, known, flags) ? known.id : 0 - EACCES
     }
     if size == 0 or __ult(SEGMENT_LARGEST, size) {
         return 0 - EINVAL
-    }
-    if segment_count >= SEGMENTS_MOST {
-        return 0 - ENOSPC
     }
     if (flags & SHM_HUGE) != 0 {
         return 0 - ENOMEM                       # as on Linux when no large pages were set aside
@@ -149,27 +104,14 @@ proc segment_get(p, key, size, flags) {
         return f
     }
     s.file := f
-    s.key := key
     s.size := size
-    s.mode := flags & 0x1FF
-    s.uid := __peek64(p + P_EUID)
-    s.gid := __peek64(p + P_EGID)
-    s.made_uid := s.uid
-    s.made_gid := s.gid
     s.made_by := segment_pid(p)
-    s.changed := segment_now()
-    loop segment_find(segment_id) != 0 { segment_id := (segment_id + 1) & 0x7FFFFFFF }
-    s.id := segment_id
-    segment_id := (segment_id + 1) & 0x7FFFFFFF
-    if segments == 0 {
-        segments := s
-    } else {
-        alloc at := Segment(segments)
-        loop at.next != 0 { at := Segment(at.next) }
-        at.next := s
+    alloc id := ipc_add(p, IPC_SEGMENTS, s, key, flags)
+    if id < 0 {
+        of_put(f)
+        kfree(s)
     }
-    segment_count += 1
-    return s.id
+    return id
 }
 
 proc sys_shmat(p, id, at, flags) {
@@ -205,15 +147,15 @@ proc sys_shmat(p, id, at, flags) {
     alloc space := __peek64(p + P_AS)
     alloc held := maps_enter(space)
     fs_enter()
-    alloc s := Segment(segment_find(to_int(id)))
+    alloc s := Segment(ipc_find(IPC_SEGMENTS, to_int(id)))
     alloc r := 0 - EINVAL
     if s != 0 {
         r := 0 - EACCES
-        if segment_may(p, s, want) { r := map_place(space, at, __peek64(s.file + OF_LEN), access, how, s.file, 0) }
+        if ipc_may(p, s, want) { r := map_place(space, at, __peek64(s.file + OF_LEN), access, how, s.file, 0) }
         if r == 0 - EEXIST { r := 0 - EINVAL }
         if r > 0 {
             s.last := segment_pid(p)
-            s.taken := segment_now()
+            s.taken := ipc_now()
         }
     }
     fs_leave()
@@ -252,10 +194,6 @@ proc sys_shmdt(p, at) {
     return r
 }
 
-alloc IPC_REMOVE       := 0
-alloc IPC_SET          := 1
-alloc IPC_STAT         := 2
-alloc IPC_INFO         := 3
 alloc SHM_LOCK         := 11
 alloc SHM_UNLOCK       := 12
 alloc SHM_STAT         := 13              # by its place in the list and not its number
@@ -286,44 +224,39 @@ proc segment_control(p, id, what, uat) {
             __poke64(buf + 32, SEGMENT_LARGEST >> 12)
         } else {
             size := 48
-            __poke32(buf, segment_count)
-            alloc s := Segment(segments)
-            loop s != 0 {
+            __poke32(buf, ipc_count(IPC_SEGMENTS))
+            alloc place := 0
+            loop place <= ipc_last(IPC_SEGMENTS) {
+                alloc s := Segment(ipc_at(IPC_SEGMENTS, place))
+                place += 1
+                if s == 0 { continue }
                 __poke64(buf + 8, __peek64(buf + 8) + (__peek64(s.file + OF_LEN) >> 12))
-                __poke64(buf + 16, __peek64(buf + 16) + __peek64(s.file + OF_DIRTY) + __peek64(s.file + OF_CLEAN))
-                s := Segment(s.next)
+                __poke64(buf + 16, __peek64(buf + 16) + segment_there(s))
             }
         }
         if copy_to_user(space, uat, buf, size) == 0 { return 0 - EFAULT }
-        return max2(segment_count - 1, 0)
+        return ipc_last(IPC_SEGMENTS)
     }
     if what > SHM_STAT_ANY or (what > IPC_INFO and what < SHM_LOCK) {
         return 0 - EINVAL
     }
     if what == IPC_SET {
-        if copy_from_user(space, buf, uat, IPC_INFO_SIZE) == 0 { return 0 - EFAULT }
+        if copy_from_user(space, buf, uat, SHM_TELL_SIZE) == 0 { return 0 - EFAULT }
     }
-    alloc s := Segment(segments)
-    if what == SHM_STAT or what == SHM_STAT_ANY {
-        loop s != 0 and id > 0 {
-            s := Segment(s.next)
-            id -= 1
-        }
-    } else {
-        s := Segment(segment_find(id))
-    }
+    alloc by_place := what == SHM_STAT or what == SHM_STAT_ANY
+    alloc s := Segment(by_place ? ipc_at(IPC_SEGMENTS, id) : ipc_find(IPC_SEGMENTS, id))
     if s == 0 {
         return 0 - EINVAL
     }
     if what == IPC_STAT or what == SHM_STAT or what == SHM_STAT_ANY {
-        if what != SHM_STAT_ANY and segment_may(p, s, 0x124) == 0 {
+        if what != SHM_STAT_ANY and ipc_may(p, s, 0x124) == 0 {
             return 0 - EACCES
         }
         segment_tell(s, buf)
-        if copy_to_user(space, uat, buf, IPC_INFO_SIZE) == 0 { return 0 - EFAULT }
+        if copy_to_user(space, uat, buf, SHM_TELL_SIZE) == 0 { return 0 - EFAULT }
         return what == IPC_STAT ? 0 : s.id
     }
-    if segment_is_mine(p, s) == 0 {
+    if ipc_is_mine(p, s) == 0 {
         return 0 - EPERM
     }
     if what == IPC_REMOVE {
@@ -331,13 +264,7 @@ proc segment_control(p, id, what, uat) {
         s.key := 0
         if segment_users(s) == 0 { segment_free(s) }
     } elif what == IPC_SET {
-        if __peek32(buf + 4) > 0xFFFF or __peek32(buf + 8) > 0xFFFF {
-            return 0 - EINVAL
-        }
-        s.uid := __peek32(buf + 4)
-        s.gid := __peek32(buf + 8)
-        s.mode := (s.mode & (-512)) | (__peek32(buf + 20) & 0x1FF)
-        s.changed := segment_now()
+        return ipc_put(s, buf)
     } elif what == SHM_LOCK {
         s.mode := s.mode | SHM_LOCKED           # nothing is ever put out to a disk
     } else {
@@ -349,13 +276,8 @@ proc segment_control(p, id, what, uat) {
 # struct shmid64_ds
 proc segment_tell(s, buf) {
     s := Segment(s)
-    __memset(buf, 0, IPC_INFO_SIZE)
-    __poke32(buf, s.key)
-    __poke32(buf + 4, s.uid)
-    __poke32(buf + 8, s.gid)
-    __poke32(buf + 12, s.made_uid)
-    __poke32(buf + 16, s.made_gid)
-    __poke32(buf + 20, s.mode)
+    __memset(buf, 0, SHM_TELL_SIZE)
+    ipc_tell(s, buf)
     __poke64(buf + 48, s.size)
     __poke64(buf + 56, s.taken)
     __poke64(buf + 64, s.left)
@@ -363,4 +285,26 @@ proc segment_tell(s, buf) {
     __poke32(buf + 80, s.made_by)
     __poke32(buf + 84, s.last)
     return __poke64(buf + 88, segment_users(s))
+}
+
+# How many pages of it are in memory: those that somebody has written to.
+proc segment_there(s) {
+    alloc f := Segment(s).file
+    return __peek64(f + OF_DIRTY) + __peek64(f + OF_CLEAN)
+}
+
+# Its line in /proc/sysvipc/shm.
+proc segment_text(t, s) {
+    s := Segment(s)
+    ipc_word(t, s.size, 21)
+    ipc_word(t, s.made_by, 5)
+    ipc_word(t, s.last, 5)
+    text_char(t, 32)
+    ipc_word(t, segment_users(s), 5)
+    ipc_owners_text(t, s)
+    ipc_word(t, s.taken, 10)
+    ipc_word(t, s.left, 10)
+    ipc_word(t, s.changed, 10)
+    ipc_word(t, segment_there(s) << 12, 21)
+    return ipc_word(t, 0, 21)
 }
