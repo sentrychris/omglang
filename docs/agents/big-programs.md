@@ -537,7 +537,10 @@ same meaning of a line);
 `syssock.omg`, `sockmsg.omg` and `sockopt.omg` give it to programs. An address is 16 bytes in memory, passed as
 a pointer, and an IPv4 address starts with `::ffff:` (`addr_v4`,
 `addr_set_v4`); only ARP, DHCP and the settings have IPv4 addresses as numbers.
-All of it runs under `net_lock`, and nothing sleeps while it holds that. TLS stays in programs:
+All of it runs under `net_lock`, and nothing sleeps while it holds that. When the computer sleeps, `net_rest` turns the card
+off and `net_wake` on again (`net.omg`). `pit_ticks` and `cycles_awake` leave that time out,
+and so does TCP; what others have granted for a time goes by `net_life`, which counts it.
+TLS stays in programs:
 `tools/os/programs/fetch.omg` uses `tools/browser/net.omg`. In
 `tests/run.sh os-net` an OMG program is the other end of the network cable
 (`peer_frag linux` can be that for a real Linux too, to see whether its checks are right),
