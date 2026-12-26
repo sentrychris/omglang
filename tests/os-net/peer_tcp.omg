@@ -31,6 +31,9 @@ alloc NONE := to_bytes([])
 alloc MSS_SCALE := to_bytes([2, 4]) + w.be16(SEG) + to_bytes([1, 3, 3, 0])       # times 1
 alloc MSS_SACK := MSS_SCALE + to_bytes([1, 1, 4, 2])        # and selective acks
 
+# Whether our segments have time stamps, and how far our clock is ahead of time_ms.
+alloc stamping := {on: false, ahead: 0}
+
 alloc net := w.listen(20000)
 
 proc check(name, good, detail) {
@@ -72,7 +75,16 @@ alloc ports := {next: 30000}
 proc make(port) {
     ports.next += 1
     alloc iss := u32(0xFFFFFF00 + ports.next * 7)       # soon wraps around
-    return {port: port, me: ports.next, seq: iss, ack: 0, window: 65535, scale: 0, mss: 536, their_window: 0, iss: iss}
+    return {port: port, me: ports.next, seq: iss, ack: 0, window: 65535, scale: 0, mss: 536, their_window: 0, iss: iss, stamps: stamping.on, stamp: none, echo: 0}
+}
+
+# These options behind a time stamp, if c has them. What goes back is the stamp of the
+# last segment, or c.echo if that is not 0.
+proc with_stamp(c, options) {
+    if not c.stamps { return options }
+    alloc back := c.echo
+    if back == 0 and c.stamp != none { back := c.stamp[0] }
+    return to_bytes([1, 1, 8, 10]) + w.be32(u32(time_ms() + stamping.ahead)) + w.be32(back) + options
 }
 
 # Send a segment of c with exactly these numbers.
@@ -81,7 +93,7 @@ proc raw(c, flags, seq, ack, data) {
 }
 
 proc raw_options(c, flags, seq, ack, options, data) {
-    return net.send_ip(w.ip(ME, OS_IP, w.P_TCP, w.tcp(ME, OS_IP, c.me, c.port, u32(seq), u32(ack), flags, c.window, options, data)))
+    return net.send_ip(w.ip(ME, OS_IP, w.P_TCP, w.tcp(ME, OS_IP, c.me, c.port, u32(seq), u32(ack), flags, c.window, with_stamp(c, options), data)))
 }
 
 proc send(c, flags, data) {
@@ -95,6 +107,7 @@ proc next(c, ms) {
     alloc r := net.expect(proc(r) { return r.kind == "tcp" and r.dport == c.me and r.sport == c.port }, ms)
     if r != none {
         c.their_window := r.window << c.scale
+        if c.stamps { c.stamp := read_options(r.options).stamp }
         if r.bad != "" {
             check("every segment is well formed", false, r.bad)
         }
@@ -103,13 +116,14 @@ proc next(c, ms) {
 }
 
 proc send_syn(c, options) {
-    return net.send_ip(w.ip(ME, OS_IP, w.P_TCP, w.tcp(ME, OS_IP, c.me, c.port, c.seq, 0, SYN, c.window, options, NONE)))
+    return net.send_ip(w.ip(ME, OS_IP, w.P_TCP, w.tcp(ME, OS_IP, c.me, c.port, c.seq, 0, SYN, c.window, with_stamp(c, options), NONE)))
 }
 
 # Read the options of a segment. `sacks` are the blocks it has, each a list of
-# two numbers; the others are 0, -1 or false when they are not there.
+# two numbers, and `stamp` is a list with the time stamp and the one that it brings back;
+# the others are 0, -1, false or none when they are not there.
 proc read_options(b) {
-    alloc o := {mss: 0, scale: -1, sack: false, sacks: []}
+    alloc o := {mss: 0, scale: -1, sack: false, sacks: [], stamp: none}
     alloc i := 0
     loop i < length(b) and b[i] != 0 {
         if b[i] == 1 {
@@ -119,6 +133,7 @@ proc read_options(b) {
         if b[i] == 2 { o.mss := w.r16(b, i + 2) }
         if b[i] == 3 { o.scale := b[i + 2] }
         if b[i] == 4 { o.sack := true }
+        if b[i] == 8 { o.stamp := [w.r32(b, i + 2), w.r32(b, i + 6)] }
         if b[i] == 5 {
             for k in 0..(b[i + 1] - 2) // 8 {
                 append(o.sacks, [w.r32(b, i + 2 + k * 8), w.r32(b, i + 6 + k * 8)])
@@ -231,8 +246,15 @@ proc sack_option(blocks) {
     return b
 }
 
+# How many parts there is room for.
+proc most_parts(c) {
+    if c.stamps { return 3 }
+    return 4
+}
+
 # The option that tells what v has.
 proc sacks_of(v) {
+    alloc c := v.c
     alloc runs := []
     for p in v.parts {
         if length(runs) > 0 and runs[length(runs) - 1][1] == p[0] {
@@ -247,7 +269,7 @@ proc sacks_of(v) {
     for first in [true, false] {
         for q in runs {
             alloc has := v.latest != none and diff(v.latest, q[0]) >= 0 and diff(v.latest, q[1]) < 0
-            if has == first and length(blocks) < 4 { append(blocks, q) }
+            if has == first and length(blocks) < most_parts(c) { append(blocks, q) }
         }
     }
     return sack_option(blocks)
@@ -943,7 +965,7 @@ proc test_sack_told() {
     check("tells what has come behind a gap, the latest first", r != none and r.ack == s and blocks(r) == [[4000, 4500], [2500, 3000], [1000, 1500]], f"{blocks(r)}")
     raw(c, ACK, s + 2600, c.ack, data[2600:2700])
     r := next(c, w.LONG)
-    check("and what has come twice", blocks(r) == [[2600, 2700], [2500, 3000], [4000, 4500], [1000, 1500]], f"{blocks(r)}")
+    check("and what has come twice", blocks(r) == [[2600, 2700], [2500, 3000], [4000, 4500], [1000, 1500]][:most_parts(c)], f"{blocks(r)}")
     raw(c, ACK, s + 3000, c.ack, data[3000:4000])
     r := next(c, w.LONG)
     check("joins what belongs together", blocks(r) == [[2500, 4500], [1000, 1500]], f"{blocks(r)}")
@@ -1097,7 +1119,7 @@ proc test_sack_lies() {
     data := echo_row(c, 8)
     for i in 0..400 {
         alloc blocks := []
-        for k in 0..1 + rand(4) {
+        for k in 0..1 + rand(most_parts(c)) {
             alloc from := c.ack + rand(40000) - 20000
             append(blocks, [from, from + [rand(3000), SEG * rand(9), rand(0x7FFFFFFF)][rand(3)]])
         }
@@ -1156,7 +1178,7 @@ proc test_bad_line(total, options, name) {
     proc seg(seq, d) {
         alloc o := NONE
         if c.options.sack { o := sacks_of(v) }
-        return out(w.eth(net.me.os_mac, w.PEER_MAC, TYPE, w.ip(ME, OS_IP, w.P_TCP, w.tcp(ME, OS_IP, c.me, c.port, u32(seq), c.ack, ACK, 65535, o, d))))
+        return out(w.eth(net.me.os_mac, w.PEER_MAC, TYPE, w.ip(ME, OS_IP, w.P_TCP, w.tcp(ME, OS_IP, c.me, c.port, u32(seq), c.ack, ACK, 65535, with_stamp(c, o), d))))
     }
 
     loop (length(v.got) < total or una < total) and time_ms() - start < 60000 {
@@ -1204,7 +1226,7 @@ proc test_fuzz(count) {
     for n in 0..count {
         alloc flags := [ACK, ACK, ACK | PSH, SYN, ACK | FIN, RST, SYN | ACK][rand(7)]
         alloc options := [NONE, MSS_SCALE, MSS_SACK, sack_option([[c.ack + rand(3000), c.ack + rand(3000)]])][rand(4)]
-        alloc t := w.tcp(ME, OS_IP, c.me, c.port, u32(c.seq + rand(3000) - 1500), c.ack, flags, rand(65536), options, w.pattern(rand(200), 1))
+        alloc t := w.tcp(ME, OS_IP, c.me, c.port, u32(c.seq + rand(3000) - 1500), c.ack, flags, rand(65536), with_stamp(c, options), w.pattern(rand(200), 1))
         for i in 0..rand(4) {
             # The ports stay, or most would only be refused.
             t[4 + rand(length(t) - 4)] := rand(256)
@@ -1227,6 +1249,94 @@ proc test_fuzz(count) {
     drain(200)
     check(f"another connection lives through {count} random segments", alive(other), "it did not")
     finish(other)
+    return none
+}
+
+# === Time Stamps ============================================================
+
+proc test_stamps() {
+    alloc c := open(MSS_SACK)
+    if not check("has time stamps for who has them", c != none and c.options.stamp != none, "it has none") {
+        return false
+    }
+    alloc now := u32(time_ms() + stamping.ahead)
+    alloc d := diff(now, c.options.stamp[1])
+    check("and brings ours back", d >= 0 and d < 5000, f"{c.options.stamp}, and it is {now}")
+    alloc data := echo_row(c, 3)
+    alloc bare := 0
+    alloc most := 0
+    alloc got := NONE
+    alloc first := c.stamp[0]
+    loop length(got) < length(data) {
+        alloc r := next(c, w.LONG)
+        if r == none { break }
+        if c.stamp == none { bare += 1 }
+        if length(r.data) > most { most := length(r.data) }
+        if r.seq == c.ack {
+            got := got + r.data
+            c.ack := u32(c.ack + length(r.data))
+        }
+        raw(c, ACK, c.seq, c.ack, NONE)
+    }
+    check("in every segment, and they still fit", got == data and bare == 0 and most == SEG, f"{length(got)} bytes, {bare} without, up to {most}")
+    check("its clock goes on", diff(c.stamp[0], first) >= 0 and diff(c.stamp[0], first) < 60000, f"from {first} to {c.stamp[0]}")
+    finish(c)
+    c := open(MSS_SACK)
+    c.stamps := false
+    check("does not mind when they are missing later", alive(c), "it does")
+    finish(c)
+    return true
+}
+
+# Nothing is answered until the first segment comes again. Then we say that we have it:
+# the copy that comes now if `lost`, or else the one from before, which was only late.
+# Returns how many others it sends again in the next tenth of a second.
+proc after_silence(lost) {
+    alloc c := open(MSS_SACK)
+    alloc data := echo_row(c, 8)
+    alloc first := none
+    alloc again := none
+    alloc end := c.ack
+    alloc start := time_ms()
+    loop again == none and time_ms() - start < w.LONG {
+        alloc r := next(c, 100)
+        if r == none or length(r.data) == 0 { continue }
+        if diff(r.seq, end) >= 0 { end := u32(r.seq + length(r.data)) }
+        if r.seq == c.ack {
+            if first == none { first := {stamp: c.stamp[0], end: u32(r.seq + length(r.data))} } else { again := c.stamp[0] }
+        }
+    }
+    if again == none { return {n: -1, good: false} }
+    c.ack := first.end
+    c.echo := first.stamp
+    if lost { c.echo := again }
+    raw(c, ACK, c.seq, c.ack, NONE)
+    alloc n := 0
+    start := time_ms()
+    loop time_ms() - start < 100 {
+        alloc r := next(c, 20)
+        if r != none and length(r.data) > 0 and diff(r.seq, end) < 0 { n += 1 }
+    }
+    c.echo := 0
+    alloc got := read(c, length(data) - SEG, w.LONG)
+    alloc good := got == data[SEG:] and alive(c)
+    finish(c)
+    return {n: n, good: good}
+}
+
+proc test_stamps_late() {
+    alloc r := in_time(proc() {
+        alloc r := after_silence(false)
+        r.good := r.good and r.n == 0
+        return r
+    })
+    check("does not send the rest again when the answer was only late", r.good, f"it sent {r.n}")
+    r := in_time(proc() {
+        alloc r := after_silence(true)
+        r.good := r.good and r.n > 0
+        return r
+    })
+    check("but it does when the answer is for the second copy", r.good, f"it sent {r.n}")
     return none
 }
 
@@ -1341,6 +1451,24 @@ proc main() {
             test_bad_line(400000, MSS_SCALE, "")
             test_bad_line(400000, MSS_SACK, ", with selective acknowledgements")
             test_fuzz(4000)
+            # The same with time stamps, which begin again from 0 after two seconds.
+            stamping.on := true
+            stamping.ahead := 0x100000000 - time_ms() - 2000
+            SEG -= 12
+            emit "with time stamps"
+            if test_stamps() {
+                test_stamps_late()
+                test_resend()
+                test_sack_told()
+                test_sack_heard()
+                test_sack_lies()
+                test_late()
+                test_bad_line(400000, MSS_SCALE, ", with time stamps")
+                test_bad_line(400000, MSS_SACK, ", with both")
+                test_fuzz(2000)
+            }
+            stamping.on := false
+            SEG += 12
             test_path()
         }
     } else {
