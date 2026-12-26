@@ -12,7 +12,7 @@
 #
 # FOLDER is where it may write. With --quick the user who does things at random
 # takes fewer steps. With --random SEED STEPS there is only that one, for a longer
-# hunt. --games writes two games into FOLDER, and --heard FILE says whether their
+# hunt. --games writes three games into FOLDER, and --heard FILE says whether their
 # tone is in what the sound server has written down.
 
 import "std/test" as test
@@ -20,6 +20,7 @@ import "std/json" as json
 import "../../tools/apps/gameboy/cartridge.omg" as cartridge
 import "../../tools/apps/gameboy/engine.omg" as engine
 import "../../tools/gb/blend.omg" as blend
+import "../../tools/gb/cable.omg" as cable
 import "../../tools/gb/history.omg" as history
 import "../../tools/apps/gameboy/keep.omg" as keeping
 import "../../tools/apps/gameboy/keys.omg" as keys
@@ -67,6 +68,7 @@ proc empty(p) {
 
 alloc PUZZLE := made.game("PUZZLE", 1)
 alloc OTHER := made.game("OTHER", 2)
+alloc TALK := made.talk("TALK")
 
 # --- patches ----------------------------------------------------------------------------------
 
@@ -716,12 +718,193 @@ proc starts_with(d, text, out) {
     for k in d.kids { starts_with(k, text, out) }
     return out
 }
+# --- two players --------------------------------------------------------------------------------
+
+# A console that does nothing but go on.
+class Still {
+    proc init() {
+        self.clock := 5000
+        self.stop := 5000
+        self.news := []
+    }
+    proc get_clock() { return self.clock }
+    proc cable_plug(me) { return none }
+    proc cable_news() {
+        alloc out := self.news
+        self.news := []
+        return out
+    }
+    proc cable_other(mode, line) { return none }
+    proc cable_begin(kind, data, start, cycles) { return 0x42 }
+    proc cable_answer(data) { return none }
+    proc cable_waits() { return false }
+    proc cable_ahead() { return 4096 }
+    proc cable_quiet() { return self.clock }
+    proc cable_slept() { return 0 }
+    proc frame_go(limit) {
+        if self.clock < limit { self.clock := limit < self.stop ? limit : self.stop }
+        return self.clock >= self.stop
+    }
+}
+# The line to another player, whose console is a Still. It answers at once.
+class Other {
+    proc init(advance) {
+        self.open := true
+        self.goes := true
+        self.words := []
+        self.back := to_bytes([])
+        self.cable := cable.Cable(1, proc(b) {
+            self.back := self.back + b
+            return none
+        })
+        self.cable.on_word := proc(b) {
+            append(self.words, b)
+            return none
+        }
+        self.core := Still()
+        self.cable.insert(self.core, advance, "other")
+    }
+    proc put(b) { return self.cable.take(b) }
+    proc get(ms) {
+        if self.goes and self.cable.on {
+            if self.core.clock >= self.core.stop { self.core.stop += 70224 }
+            self.cable.go()
+        }
+        alloc out := self.back
+        self.back := to_bytes([])
+        if length(out) == 0 { now[0] := now[0] + ms }
+        return out
+    }
+    proc close() {
+        self.open := false
+        return none
+    }
+}
+
+proc test_second() {
+    alloc dir := fresh_folder("second")
+    alloc p := made.make(dir + "/puzzle.gb", PUZZLE)
+    alloc e := new_engine(dir + "/state", 44100)
+    e.open(p, false)
+    pass(e, 500)
+    e.press("a", true)
+    pass(e, 100)
+    e.press("a", false)
+    pass(e, 1000)
+    holds("the first one has a save", file_exists(dir + "/puzzle.sav"))
+
+    # joined
+    alloc o := Other(false)
+    e.join(o, 0)
+    pass(e, 100)
+    same("both are there", [e.joined(), o.cable.on, o.cable.met, o.cable.other.name], [true, true, true, "puzzle"])
+    e.speaker.dry := 0
+    alloc from := e.pictures
+    pass(e, 10_000)
+    holds(f"{e.pictures - from} pictures in 10 seconds", between(e.pictures - from, 594, 600))
+    same("and the sound never runs dry", [e.speaker.dry, e.waits], [0, false])
+    holds("the other one is where this one is", between(o.cable.time() - e.machine.cable.time(), -4200, 4200))
+    append(o.core.news, ["start", o.core.clock, 0, 7, 4096])
+    pass(e, 100)
+    from := e.pictures
+    same("nobody can go back in time, or load a state", [e.back_by(1), e.save(1), e.load(1), e.undo(), e.joined()], [false, true, false, false, true])
+    o.cable.word(to_bytes([0, 1]))
+    pass(e, 100)
+    same("the other one can press buttons here", [e.down, gb.read_mem(0xC002)], [["a"], 1])
+    o.cable.word(to_bytes([0, 0]))
+    o.cable.word(to_bytes([99, 1]))
+    o.cable.word(to_bytes([1]))
+    pass(e, 100)
+    e.press_other("start", true)
+    e.press_other("nothing", true)
+    same("and this one there", [e.down, o.words], [[], [to_bytes([3, 1])]])
+    alloc was := frame()
+    e.restart()
+    pass(e, 1000)
+    same("started again, and still joined", [frame() < was, between(frame(), 40, 61), e.joined(), o.cable.on, e.waits], [true, true, true, true, false])
+
+    # the other one stops
+    o.goes := false
+    pass(e, 3000)
+    from := e.pictures
+    pass(e, 1000)
+    same("this one waits, and says so", [e.pictures, e.waits], [from, true])
+    e.hold(true)
+    pass(e, 500)
+    e.hold(false)
+    o.goes := true
+    pass(e, 1000)
+    holds("then it goes on", between(e.pictures - from, 50, 65) and not e.waits)
+
+    # another game here, one for another console there
+    e.open(made.make(dir + "/other.gb", OTHER), false)
+    pass(e, 500)
+    same("another game", [e.joined(), o.cable.other.name, e.trouble], [true, "other", ""])
+    o.cable.insert(o.core, true, "advance")
+    pass(e, 500)
+    same("a game for another console", [e.joined(), e.trouble], [false, "The other player has a game for another console."])
+    from := e.pictures
+    pass(e, 1000)
+    holds("this one goes on alone", between(e.pictures - from, 57, 62))
+    o.cable.insert(o.core, false, "old")
+    pass(e, 500)
+    same("and a fitting one again", e.joined(), true)
+    o.goes := false
+    pass(e, 200)
+    o.open := false
+    from := e.pictures
+    pass(e, 1000)
+    same("the other one goes away", [e.joined(), e.line, e.trouble], [false, none, "The other player is gone."])
+    holds("... in the middle of a picture", between(e.pictures - from, 57, 62))
+    alloc strange := Other(false)
+    e.join(strange, 0)
+    pass(e, 100)
+    strange.back := strange.back + to_bytes([77, 77])
+    pass(e, 100)
+    same("nonsense comes", [e.line, strange.open, e.trouble], [none, false, "The other player's game does not fit to this one."])
+    e.close()
+
+    # the save of the second one
+    alloc first := keeping.Keep(dir + "/state")
+    first.set("volume", 30)
+    alloc kept := first.second()
+    kept.set("volume", 70)
+    kept.set("mix", 2)
+    same("the second one has the settings of the first and leaves them alone", [kept.get("volume", 0, proc(v) { return true }), first.settings, keeping.Keep(dir + "/state").settings], [70, {volume: 30}, {volume: 30}])
+    alloc s := new_engine(dir + "/none", 44100)
+    s.keep := kept
+    s.first := first
+    s.open(p, true)
+    same("it begins with a copy of the save", [s.machine.battery(), file_exists(dir + "/puzzle.sa2")], [made.read(dir + "/puzzle.sav"), false])
+    pass(s, 5000)
+    s.press("a", true)
+    pass(s, 100)
+    s.press("a", false)
+    pass(s, 4000)
+    s.close()
+    # the first one has saved twice, one of them with the button that the other one pressed
+    same("and writes its own", [made.read(dir + "/puzzle.sav")[2], made.read(dir + "/puzzle.sa2")[2]], [1, 2])
+    s.open(p, false)
+    same("which it has the next time", s.machine.battery()[2], 2)
+    s.close()
+    # when the first one could not write into the folder of the game
+    file_remove(dir + "/puzzle.sa2")
+    alloc mine := made.read(dir + "/puzzle.sav")
+    mine[2] := 77
+    now[0] := now[0] + 5000
+    first.store(s.id, "battery.sav", mine)
+    file_remove(dir + "/puzzle.sav")
+    s.open(p, false)
+    same("the save of the first one is with its own things", s.machine.battery()[2], 77)
+    s.close()
+}
+
 proc spot(win, role, name) {
     alloc d := find_in(win.describe(), role, name)
     if d == none { raise(f"there is no {role} {name} in\n{win.outline()}") }
     return d
 }
-alloc CODES := {x: 53, z: 52, a: 38, s: 39, r: 27, q: 24, w: 25, up: 111, down: 116, left: 113, right: 114, enter: 36, tab: 23, space: 65, backspace: 22, shift: 50}
+alloc CODES := {x: 53, z: 52, a: 38, s: 39, r: 27, q: 24, w: 25, up: 111, down: 116, left: 113, right: 114, enter: 36, tab: 23, space: 65, o: 32, backspace: 22, shift: 50}
 proc hold_down(win, text, held) {
     alloc code := has_key(CODES, text) ? CODES[text] : 99
     win.handle(["press", text, held, code])
@@ -779,11 +962,12 @@ proc go_by(m, ms) {
     }
     return none
 }
-proc open_window(home, w, h) {
+proc open_window(home, w, h) { return open_with(home, w, h, none, none) }
+proc open_with(home, w, h, helper, line) {
     alloc win := ui.Window(pages.NAME, w, h)
     win.clock := proc() { return now[0] }
     alloc e := new_engine(home + "/state", 44100)
-    alloc p := pages.Pages(win, {engine: e, keep: e.keep, home: home})
+    alloc p := pages.Pages(win, {engine: e, keep: line == none ? e.keep : e.keep.second(), home: home, helper: helper, line: line})
     win.show(p.root)
     p.start("")
     win.tick()
@@ -1272,6 +1456,66 @@ proc test_random(steps, start) {
 
 ui.apply(1.0, "light")
 # A tone of 440 Hz changes its sign 880 times in a second.
+# The menus and the keys of two players.
+proc test_two() {
+    alloc home := fresh_folder("two")
+    make_dir(home + "/Games")
+    alloc p := made.make(home + "/Games/Puzzle.gb", PUZZLE)
+    alloc m := open_with(home, 720, 535, [home + "/not there"], none)
+    alloc win := m.win
+    alloc e := m.engine
+    m.open(p)
+    go_by(m, 500)
+    hold_down(win, "o", 0)
+    let_go(win, "o")
+    same("alone these keys do nothing", [e.down, m.says.text], [[], ""])
+    choose(win, ["Play", "Two players", "A window for the second player"])
+    holds(f"a second window that does not come: {m.says.text}", str_find(m.says.text, "The second window does not open") == 0 and m.guest == none)
+    alloc o := Other(false)
+    e.join(o, 0)
+    go_by(m, 200)
+    same("joined", [e.joined(), m.how.text], [true, "Two players"])
+    hold_down(win, "o", 0)
+    let_go(win, "o")
+    hold_down(win, "x", 0)
+    same("keys of both", [o.words, e.down], [[to_bytes([0, 1]), to_bytes([0, 0])], ["a"]])
+    let_go(win, "x")
+    press(win, "f5")
+    for key in ["f8", "Ctrl+f", "tab", "r"] {
+        m.say("")
+        press(win, key)
+        same(f"not for one alone: {key}", m.says.text, "Not while two play together.")
+    }
+    press(win, "space")
+    press(win, ".")
+    same("nor one picture after the other", [m.paused, m.says.text], [true, "Not while two play together."])
+    press(win, "space")
+    go_by(m, 200)
+    choose(win, ["Play", "Two players", "Keys of the second player..."])
+    same("the keys can be changed", spot(win, "button", "A").value, "O")
+    press(win, "escape")
+    choose(win, ["Play", "Two players", "Pull out the cable"])
+    go_by(m, 200)
+    same("alone again", [e.joined(), o.open, m.how.text, m.says.text], [false, false, "", "The cable is out."])
+    hold_down(win, "tab", 0)
+    same("and faster", m.how.text, "Fast forward")
+    let_go(win, "tab")
+    win.on_close()
+
+    alloc first := Other(false)
+    m := open_with(home, 720, 535, [home + "/not there"], first)
+    m.open(p)
+    go_by(m, 500)
+    same("the window of the second one", [m.win.title, m.how.text, first.cable.on, m.muted], ["Puzzle - OMG Boy, player 2", "Mute, Two players", true, true])
+    hold_down(m.win, "o", 0)
+    same("has the usual keys only", [m.engine.down, first.words], [[], []])
+    let_go(m.win, "o")
+    first.open := false
+    go_by(m, 200)
+    same("and the first one goes away", [m.how.text, m.says.text], ["Mute", "The other player is gone."])
+    m.win.on_close()
+}
+
 proc heard(b) {
     alloc n := (length(b) - 44) // 4
     alloc last := 0
@@ -1296,6 +1540,7 @@ alloc quick := length(args) > 2 and args[2] == "--quick"
 if length(args) > 2 and args[2] == "--games" {
     made.make(folder + "/Puzzle.gb", PUZZLE)
     made.make(folder + "/Other.gb", OTHER)
+    made.make(folder + "/Talk.gb", TALK)
     exit(0)
 } elif length(args) > 3 and args[2] == "--heard" {
     emit heard(made.read(args[3]))
@@ -1312,7 +1557,9 @@ if length(args) > 2 and args[2] == "--random" {
     test_machine()
     test_time(quick)
     test_saves()
+    test_second()
     test_window()
+    test_two()
     test_frame()
     test_random(quick ? 150 : 1000, 6)
 }
