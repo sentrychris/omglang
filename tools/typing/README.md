@@ -66,6 +66,28 @@ The first letters of the syllables are enough for words (`nh`). When
 a word is taken that is shorter than what was typed, the list goes on with
 the rest. Signs are written in their Chinese form (，。？).
 
+**Chinese as in Taiwan and Hong Kong**, in traditional characters: with the
+same letters (`tw-pinyin`), or with zhuyin (`tw`), also called bopomofo, where
+its signs are on the keyboards of Taiwan ("Dachen"). `[` and `]` write 「 and 」
+on both, and `{` and `}` 『 and 』.
+
+With zhuyin a syllable is up to three signs and then its tone: `su3` is ㄋㄧˇ and
+`cl3` ㄏㄠˇ, together 你好. The text appears as soon as the tone is there, and
+changes with what follows. It stays open until Enter, so another word can be
+chosen anywhere in it.
+
+| Key | |
+| --- | - |
+| Space, 6, 3, 4, 7 | the first tone, ˊ, ˇ, ˋ and ˙ |
+| Down; Space after a tone | a list: what begins at the caret, or at the end of the text what ends there |
+| 1 to 9; Up, Down, Space or Enter | in the list: takes that one |
+| Left, Right, Home, End | to another place in the text |
+| Backspace, Delete | take a sign or a syllable away |
+| Enter, or a comma, a full stop and the like (with Shift) | writes the text |
+| Escape | closes the list, and then forgets the text |
+
+The number pad writes digits. So do all keys after a click on 中 in the bar.
+
 **Japanese** (`jp`, or `jp-us` for an American keyboard): letters become
 hiragana, in all the usual spellings (`shi`, `si`), and the space bar turns
 those into a text with kanji.
@@ -105,25 +127,34 @@ the browser writes nothing there (`notes` in `files.omg`).
 ## How often is it right?
 
 The text that is offered first, compared with what was meant, December
-2026 (`tests/typing/measure.omg`; `samples.py` beside it makes the texts):
+2026 (`tests/typing/measure.omg`; `samples.py` beside it finds the texts):
 
 | | Texts | Right as a whole | Characters right |
 | - | - | - | - |
 | Chinese, a newspaper | 1,200 | 43 % | 86.4 % |
 | Chinese, reviews in shops | 2,400 | 48 % | 87.8 % |
+| Zhuyin, the help of LibreOffice for Taiwan | 1,199 | 69 % | 95.1 % |
+| Zhuyin, texts of programs for Taiwan | 1,200 | 72 % | 94.9 % |
+| Traditional by pinyin, the help of LibreOffice | 1,199 | 40 % | 85.2 % |
+| Traditional by pinyin, texts of programs | 1,200 | 46 % | 85.7 % |
 | Japanese, manual pages | 1,500 | 75 % | 97.3 % |
 | Japanese, 205 lines that Mozc gets right | 205 | 74 % | |
 
 A conversion took 1 to 3 milliseconds on a cloud machine. The texts are
 pieces of 4 to 20 characters in Chinese and 7 to 30 in Japanese, without
 anything before them, and programs said how they sound, which is not
-always right either.
+always right either. For the texts of Taiwan our own words said it, so there
+words that we do not know count for less than they should.
 
 The Chinese sentence is a guess by how common each word is, with no
 regard to which words stand together, so it takes a wrong one of two that
 sound alike about once in eight characters; for single words the list has
 the rest. Pairs of words from the project open-gram made it three points
 better, but its licence would have applied to the file.
+
+The tones make the difference: with them there are 1,330 syllables instead of
+410. The words for Taiwan come from two lists. The one of McBopomofo alone had
+94.3 and 93.9 % right by zhuyin, and 82.8 and 83.0 % by pinyin.
 
 Vietnamese has nothing to guess. All 6,631 words of the dictionary
 hunspell-vi were typed with their keys in three orders, in Telex and in VNI.
@@ -143,12 +174,13 @@ Nobody who writes these languages every day has tried them yet.
 | [`vietnamese.omg`](vietnamese.omg) | Vietnamese: reads the keys of a word again after each, and knows what is a syllable |
 | [`ethiopic.omg`](ethiopic.omg), [`tamil.omg`](tamil.omg) | Tables of keys, and which of them go together |
 | [`pinyin.omg`](pinyin.omg) | Chinese: every way to cut the letters into syllables, and the cheapest row of words |
+| [`zhuyin.omg`](zhuyin.omg) | Chinese by zhuyin: the same with syllables that are known, and a text that stays open |
 | [`kana.omg`](kana.omg), [`romaji.omg`](romaji.omg) | Japanese: letters to syllables, the cheapest row of words, and its parts |
 | [`files.omg`](files.omg) | Finds the words, and keeps the user's own; the Chinese and Japanese [voices](../speech/README.md) look theirs up with it |
 | [`names.omg`](names.omg) | Emoji and signs, and what they are called; the [voice](../speech/README.md) asks it too |
 | [`signs.omg`](signs.omg) | Looks for them by these names: a method for one sign |
-| [`make_pinyin.omg`](make_pinyin.omg), [`make_kana.omg`](make_kana.omg), [`make_signs.omg`](make_signs.omg) | Write the files in `data/`, and say from what and how |
-| [`data/`](data/LICENSES.txt) | `pinyin.words` (1.3 MB, 130,000 words), `kana.words` (6.9 MB, 345,000 words) and `signs.words` (3.9 MB), and whose they are |
+| [`make_pinyin.omg`](make_pinyin.omg), [`make_zhuyin.omg`](make_zhuyin.omg), [`make_kana.omg`](make_kana.omg), [`make_signs.omg`](make_signs.omg) | Write the files in `data/`, and say from what and how |
+| [`data/`](data/LICENSES.txt) | `pinyin.words` (1.3 MB, 130,000 words), `zhuyin.words` (2.3 MB, 198,000 words), `kana.words` (6.9 MB, 345,000 words) and `signs.words` (3.9 MB), and whose they are |
 
 The Japanese words and their costs are those of
 [Mozc](https://github.com/google/mozc), the free part of Google's input
@@ -189,15 +221,17 @@ name there, a keyboard in `METHODS` in
 
 ## Limits
 
-- Chinese is simplified, and by pinyin only: no traditional characters,
-  no Zhuyin, Cangjie or strokes.
+- Chinese is typed by its sound in Mandarin: nothing for Cantonese, and not by
+  the look of a character (Cangjie, strokes). The traditional characters are
+  those of Taiwan, also for Hong Kong, where a few are written another way
+  (裏 for 裡).
 - Japanese is typed in Latin letters only, not in the kana that are
   printed on the keys, and Korean only on Dubeolsik, without Hanja.
 - Vietnamese has no switch for the other place of the tone (hoà), and a word
   that is written already cannot be given a tone.
 - No guesses before a word is complete, and no words added by hand.
-- Characters have the shapes that are usual in China, also in Japanese
-  texts: there is one font for all three.
+- Characters have the shapes that are usual in China, also in texts of Taiwan
+  and Japan: there is one font for all of them.
 - The list of signs has them in one row, not by kinds, and says no more
   than their names. People of two colours in one emoji cannot be chosen,
   only typed with `u+`. A page of the web does not hear of Ctrl+. while a
