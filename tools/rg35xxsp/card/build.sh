@@ -95,7 +95,7 @@ kernel() {
 # This Cortex-A53 needs two repairs from the tools: 835769 and 843419.
 arm=(clang --target=aarch64-linux-gnu -O3 -w -mcpu=cortex-a53 -mfix-cortex-a53-835769 -fomit-frame-pointer -static
     -DOMG_SDL2_HAL='"omg_bare_hal.h"' -I"$here/.." -Wl,--fix-cortex-a53-843419)
-for f in fopen fclose fflush fread fwrite fsync openat renameat fstatat; do arm+=("-Wl,--wrap=$f"); done
+for f in fopen fclose fflush fread fwrite fsync openat renameat fstatat unlinkat; do arm+=("-Wl,--wrap=$f"); done
 libs=(-lm -lpthread -lutil)
 
 program() {
@@ -126,6 +126,10 @@ image() {
 
     # Only the beginning of the card holds something.
     local out="$dir/OMG OS card" sum
+    if ! cmp -s -i 134217728 -n $((bytes - 134217728)) "$img" /dev/zero; then
+        echo "build.sh: $img holds something beyond its first 128 MiB" >&2
+        exit 1
+    fi
     rm -rf "$out"; mkdir "$out"
     head -c 134217728 "$img" > "$dir/head.img"
     head -c "$(($("$omg" "$here/card.omg" end "$dir/head.img") * 1048576))" "$dir/head.img" > "$out/card.img"

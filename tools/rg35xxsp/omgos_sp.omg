@@ -25,8 +25,12 @@ alloc CHAR_H := 11
 
 alloc AUDIO_RATE := 44100
 alloc FRAME_US_NUM := 16743        # 59.7275 FPS (Game Boy / GBA exact frame period)
-alloc SRAM_AUTOSAVE_FRAMES := 180  # Auto-flush dirty battery SRAM every ~3 s
-alloc SRAM_AUTOSAVE_PAUSE_MS := 10000  # but some games use it as working memory all the time
+# When what a game saves goes to the card: once it has written nothing for a moment,
+# so that no save is cut in half. Some games never stop, their save memory is also
+# their working memory.
+alloc SAVE_QUIET_MS := 500
+alloc SAVE_PAUSE_MS := 3000
+alloc SAVE_NEVER_QUIET_MS := 10000
 alloc BATT_REFRESH_MS := 10000     # Refresh sysfs battery every 10 s
 
 alloc DMG_PAL_NAMES := [
@@ -364,6 +368,9 @@ alloc cur_sav_path := ""
 alloc cur_sav_before := false         # the save as it was when the game was started
 alloc cur_sav_last := false           # what is in the file now
 alloc cur_sav_ms := 0             # when it was written last
+alloc cur_sav_due := false        # the game has saved something that is not there yet
+alloc cur_sav_since := 0          # since when
+alloc cur_sav_wrote := 0          # when the game wrote the last of it
 alloc cur_sram_enabled := false
 alloc cur_palette := 0
 alloc cur_turbo_toggle := false
@@ -379,10 +386,12 @@ alloc cur_pace_frames := 0
 alloc in_game_toast := ""
 alloc in_game_toast_until := 0
 
-# Faults of the emulators (emu_failed): in a row, and how many the log has
+# Faults of the emulators (emu_failed): since emu_faults_ms, and in this game
 alloc EMU_FAULTS_MOST := 60
+alloc EMU_FAULTS_MS := 10000
 alloc emu_faults := 0
-alloc emu_faults_said := 0
+alloc emu_faults_ms := 0
+alloc emu_faults_all := 0
 alloc qm_sel := 0
 alloc qm_toast := ""
 alloc qm_toast_until := 0
@@ -654,6 +663,15 @@ proc write_bytes_file(path, data) {
 # A file that must not be lost with the power: written beside the old one, which
 # is there until the new one is whole. On the handheld file_rename() is more than a
 # rename, which on a card can be cut off in the middle too (omg_bare_first.h).
+# Where the card is gone or full, writing says so, and on the handheld tries again.
+proc make_save_dir() {
+    try {
+        make_dir(save_dir)
+    } except {
+    }
+    return none
+}
+
 proc write_safely(path, data) {
     write_bytes_file(path + ".new", data)
     file_rename(path + ".new", path)
@@ -2167,7 +2185,6 @@ proc emu_step_frame_opts(render_video, render_audio) {
         } else {
             gb.step_frame_opts(render_video, render_audio)
         }
-        emu_faults := 0
     } except err {
         emu_failed(err)
     }
@@ -2176,17 +2193,26 @@ proc emu_step_frame_opts(render_video, render_audio) {
 
 # A fault in an emulator costs one picture and not the game: the next one goes on where
 # this one stopped. What the game has saved goes to the card at once, and the log says
-# what it was. A whole second of nothing but faults ends the game.
+# what it was. Nobody knows what the game does after it, so the save as it was then
+# stays beside the new ones. Many faults within ten seconds end the game.
 proc emu_failed(why) {
+    alloc now := time_ms()
+    if now - emu_faults_ms > EMU_FAULTS_MS {
+        emu_faults_ms := now
+        emu_faults := 0
+    }
     emu_faults += 1
-    if emu_faults_said < 10 {
-        emu_faults_said += 1
+    emu_faults_all += 1
+    if emu_faults_all <= 10 {
         emit f"THE EMULATOR FAILED in {cur_rom_key}: {why}"
     }
     if emu_faults == 1 {
         set_game_toast("Emulator fault, going on")
+        flush_game_sram()
+    }
+    if emu_faults_all == 1 and cur_sav_last != false {
         try {
-            flush_game_sram()
+            write_safely(cur_sav_path + ".before-fault", cur_sav_last)
         } except {
         }
     }
@@ -2364,8 +2390,29 @@ proc load_game_sram() {
     return none
 }
 
+# After each picture.
+proc look_at_game_sram(now) {
+    if emu_sram_dirty() {
+        emu_clear_sram_dirty()
+        if not cur_sav_due {
+            cur_sav_due := true
+            cur_sav_since := now
+        }
+        cur_sav_wrote := now
+        if now - cur_sav_since < SAVE_NEVER_QUIET_MS {
+            return none
+        }
+    } else if not cur_sav_due or now - cur_sav_wrote < SAVE_QUIET_MS {
+        return none
+    }
+    if now - cur_sav_ms >= SAVE_PAUSE_MS {
+        flush_game_sram()
+    }
+    return none
+}
+
 proc flush_game_sram() {
-    if cur_sav_path == "" or not emu_sram_dirty() {
+    if cur_sav_path == "" or not (cur_sav_due or emu_sram_dirty()) {
         return false
     }
     alloc data := emu_get_sram()
@@ -2375,10 +2422,11 @@ proc flush_game_sram() {
     # Some games write the same again and again.
     if data == cur_sav_last {
         emu_clear_sram_dirty()
+        cur_sav_due := false
         return false
     }
+    make_save_dir()
     try {
-        make_dir(save_dir)
         # The save as it was when the game was started stays beside the new one.
         if cur_sav_before != false {
             write_safely(cur_sav_path + ".bak", cur_sav_before)
@@ -2388,9 +2436,11 @@ proc flush_game_sram() {
         cur_sav_last := data
         cur_sav_ms := time_ms()
         emu_clear_sram_dirty()
+        cur_sav_due := false
         cur_sram_enabled := true
         return true
     } except {
+        cur_sav_ms := time_ms()
         return false
     }
 }
@@ -2746,8 +2796,8 @@ proc cycle_in_game_palette() {
 
 proc save_state_to_slot(slot_num, in_menu) {
     alloc path := state_file_path(slot_num)
+    make_save_dir()
     try {
-        make_dir(save_dir)
         alloc data := emu_save_state()
         write_safely(path, data)
         refresh_save_slots()
@@ -2816,10 +2866,7 @@ proc toggle_qm_audio() {
 }
 
 proc qm_save_screenshot() {
-    try {
-        make_dir(save_dir)
-    } except {
-    }
+    make_save_dir()
     loop file_exists(join_path(save_dir, f"{cur_rom_key}_shot_{cur_shot_num}.png")) {
         cur_shot_num += 1
     }
@@ -3177,6 +3224,7 @@ proc load_rom_entry(entry) {
     cur_sav_before := false
     cur_sav_last := false
     cur_sav_ms := 0
+    cur_sav_due := false
     alloc init_sram := emu_get_sram()
     cur_sram_enabled := (init_sram != false and length(init_sram) > 0) or file_exists(cur_sav_path)
     if cur_sram_enabled {
@@ -3191,7 +3239,7 @@ proc launch_and_play_rom(entry) {
     }
     emit f"game {cur_rom_key}"
     emu_faults := 0
-    emu_faults_said := 0
+    emu_faults_all := 0
     clear_held_keys()
     in_game_toast := ""
     in_game_toast_until := 0
@@ -3209,7 +3257,6 @@ proc launch_and_play_rom(entry) {
     cur_fps_frames := 0
     cur_fps_last_ms := cur_pace_origin
 
-    alloc sram_tick := 0
     alloc turbo_burst := 4
     if active_gba { turbo_burst := 3 }
     alloc skip_next := false
@@ -3234,6 +3281,8 @@ proc launch_and_play_rom(entry) {
                 if not was {
                     if k == "f1" {
                         open_menu := true
+                    } else if k == "lid" {
+                        flush_game_sram()
                     } else if k == "escape" {
                         playing := false
                     } else if k == "p" {
@@ -3296,17 +3345,14 @@ proc launch_and_play_rom(entry) {
             alloc b := 0
             loop b < turbo_burst - 1 {
                 emu_step_frame_opts(false, false)
-                sram_tick += 1
                 b += 1
             }
             emu_step_frame_opts(true, false)
-            sram_tick += 1
             cur_fps_frames += turbo_burst
             present_emu_frame()
         } else if auto_frameskip and skip_next and skipped_consec == 0 {
             # Skip at most 1 video frame while preserving 100% smooth audio & full 60 Hz logic
             emu_step_frame_opts(false, true)
-            sram_tick += 1
             cur_fps_frames += 1
             submit_emu_audio()
             skipped_consec := 1
@@ -3314,7 +3360,6 @@ proc launch_and_play_rom(entry) {
         } else {
             alloc t_frame0 := time_ms()
             emu_step_frame_opts(true, true)
-            sram_tick += 1
             cur_fps_frames += 1
             present_emu_frame()
             alloc dt_frame := time_ms() - t_frame0
@@ -3334,10 +3379,7 @@ proc launch_and_play_rom(entry) {
             cur_fps_last_ms := now_fps
         }
 
-        if sram_tick >= SRAM_AUTOSAVE_FRAMES and now_fps - cur_sav_ms >= SRAM_AUTOSAVE_PAUSE_MS {
-            sram_tick := 0
-            flush_game_sram()
-        }
+        look_at_game_sram(now_fps)
 
         # Audio-driven 59.73 FPS pacing with wall-clock fallback (zero try/except in loop!)
         if au != 0 and not muted and not cur_turbo {

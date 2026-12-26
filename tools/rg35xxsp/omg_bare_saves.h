@@ -13,17 +13,24 @@
  * A card can take long for that, and games save while they run. So the program
  * writes X.new into memory only (__wrap_openat), and a thread does all that has to
  * do with the card, one save after the other. Who wants to read such a file
- * meanwhile waits for the thread. When it fails the screen says so. */
+ * meanwhile waits for the thread.
+ *
+ * What the card does not take stays in memory and is tried again until it does, or
+ * until something newer has the same name; who reads the file gets that. The screen
+ * says so as long as it lasts. */
 #define BARE_SAVES BARE_CARD "/save/omgos"
 #define BARE_WHOLE "OMGWHOLE"
 
 #define BARE_JOBS 4
+#define BARE_AGAIN 2000000              /* us until a save that failed is tried again */
+#define BARE_LAST_TRIES 6000000         /* so long at the end */
 static struct {
     pthread_mutex_t lock;
     pthread_cond_t wake, done;
     pthread_t thread;
-    int runs, count, failed;
-    struct { char to[512]; uint8_t *data; size_t n; } job[BARE_JOBS];   /* the first is at work */
+    int runs, count;
+    /* wrong: why it failed the last time; again: when to try it, in us */
+    struct { char to[512]; uint8_t *data; size_t n; int busy, wrong; int64_t again; } job[BARE_JOBS];
     int mem;                            /* the file that the program writes now */
     char mem_for[520];
 } bare_keep = { .lock = PTHREAD_MUTEX_INITIALIZER, .wake = PTHREAD_COND_INITIALIZER, .done = PTHREAD_COND_INITIALIZER, .mem = -1 };
@@ -33,6 +40,7 @@ extern int memfd_create(const char *name, unsigned how);
 extern int __real_renameat(int from_at, const char *from, int to_at, const char *to);
 extern int __real_fstatat(int at, const char *path, struct stat *st, int how);
 extern int __real_openat(int at, const char *path, int how, ...);
+extern int __real_unlinkat(int at, const char *path, int how);
 
 /* CRC-32 as in zip. */
 static uint32_t bare_sum(const uint8_t *p, size_t n) {
@@ -80,24 +88,58 @@ static int bare_write_over(const char *to, const uint8_t *p, size_t n) {
     return wrong ? -1 : 0;
 }
 
+static int bare_is_whole(const uint8_t *p, size_t n) {
+    uint32_t said[2];
+    if (n <= 16 || memcmp(p + n - 16, BARE_WHOLE, 8) != 0) return 0;
+    memcpy(said, p + n - 8, 8);
+    return said[0] == n - 16 && said[1] == bare_sum(p, n - 16);
+}
+
+/* What is left of the save before: X.new is whole when X may be half written, and is
+ * then the only good one. Afterwards nobody needs X.new any more. 0, or what went
+ * wrong; `how` is what was found: 0 nothing, 1 it was finished, 2 X was not touched,
+ * 3 nobody can read it: it is kept under another name, somebody may still want it. */
+static int bare_keep_finish(const char *to, int *how) {
+    char from[520], aside[520];
+    size_t n = 0;
+    snprintf(from, sizeof from, "%s.new", to);
+    snprintf(aside, sizeof aside, "%s.lost", to);
+    *how = 0;
+    int fd = open(from, O_RDONLY | O_CLOEXEC);
+    if (fd < 0 && errno == ENOENT) return 0;
+    uint8_t *p = fd < 0 ? NULL : bare_read_all(fd, &n);
+    int wrong = p ? 0 : errno;
+    if (fd >= 0) close(fd);
+    if (p) {
+        *how = bare_is_whole(p, n) ? 1 : 2;
+        if (*how == 1 && bare_write_over(to, p, n - 16) != 0) wrong = errno;
+        free(p);
+        return wrong;
+    }
+    if (wrong != EIO) return wrong;
+    *how = 3;
+    return rename(from, aside) == 0 ? 0 : errno;
+}
+
 /* 0, or what went wrong. `p` has room for the mark. */
 static int bare_keep_now(const char *to, uint8_t *p, size_t n) {
     int64_t begin = bare_us();
     char from[520];
     uint32_t size = (uint32_t)n, sum = bare_sum(p, n);
-    int wrong = 0;
+    int how, wrong = bare_card_gone();
     snprintf(from, sizeof from, "%s.new", to);
     memcpy(p + n, BARE_WHOLE, 8);
     memcpy(p + n + 8, &size, 4);
     memcpy(p + n + 12, &sum, 4);
-    if (bare_write_over(from, p, n + 16) != 0 || bare_write_over(to, p, n) != 0 || unlink(from) != 0) wrong = errno;
+    if (!wrong) wrong = bare_keep_finish(to, &how);
+    if (!wrong && bare_write_over(from, p, n + 16) != 0) {
+        wrong = errno;
+        if (wrong == ENOENT && (mkdir(BARE_CARD "/save", 0755) == 0 || errno == EEXIST) && mkdir(BARE_SAVES, 0755) == 0)
+            wrong = bare_write_over(from, p, n + 16) != 0 ? errno : 0;
+    }
+    if (!wrong && (bare_write_over(to, p, n) != 0 || unlink(from) != 0)) wrong = errno;
     if (wrong) bare_say("%s IS NOT SAVED: %s", to, strerror(wrong));
     else bare_say("saved %s, the card took %lld ms", to, (long long)(bare_us() - begin) / 1000);
-    pthread_mutex_lock(&bare.lock);
-    if (wrong) snprintf(bare.alarm, sizeof bare.alarm, "NOT SAVED: %s", strerror(wrong));
-    else bare.alarm[0] = 0;
-    bare.hud_new = 1;
-    pthread_mutex_unlock(&bare.lock);
     return wrong;
 }
 
@@ -107,61 +149,129 @@ static void bare_keep_repair(void) {
     struct dirent *e;
     if (!d) return;
     while ((e = readdir(d))) {
-        char from[600], to[600];
-        size_t n = strlen(e->d_name), size = 0;
+        char from[600], to[500];
+        size_t n = strlen(e->d_name);
+        int how;
         if (n < 5 || n > 400 || strcmp(e->d_name + n - 4, ".new") != 0) continue;
-        snprintf(from, sizeof from, "%s/%s", BARE_SAVES, e->d_name);
         snprintf(to, sizeof to, "%s/%.*s", BARE_SAVES, (int)(n - 4), e->d_name);
-        int fd = open(from, O_RDONLY | O_CLOEXEC);
-        uint8_t *p = fd < 0 ? NULL : bare_read_all(fd, &size);
-        if (fd >= 0) close(fd);
-        uint32_t said[2] = { 0, 0 };
-        if (p && size >= 16) memcpy(said, p + size - 8, 8);
-        if (p && size > 16 && memcmp(p + size - 16, BARE_WHOLE, 8) == 0 && said[0] == size - 16 && said[1] == bare_sum(p, size - 16)) {
-            if (bare_write_over(to, p, size - 16) == 0 && unlink(from) == 0) bare_say("the last save was cut off: finished %s", to);
-            else bare_say("cannot finish %s: %s", to, strerror(errno));
-        } else {
-            /* The old one was not touched yet. */
-            bare_say("the last save was cut off early: %s stays as it was before", to);
-            unlink(from);
-        }
-        free(p);
+        snprintf(from, sizeof from, "%s.new", to);
+        int wrong = bare_keep_finish(to, &how);
+        if (!wrong && how != 3 && unlink(from) != 0) wrong = errno;
+        if (wrong) bare_say("cannot finish %s: %s", to, strerror(wrong));
+        else if (how == 1) bare_say("the last save was cut off: finished %s", to);
+        else if (how == 2) bare_say("the last save was cut off early: %s stays as it was before", to);
+        else bare_say("nobody can read %s: it is %s.lost now", from, to);
     }
     closedir(d);
+}
+
+/* With the lock: the newest job for this file; -1: none. */
+static int bare_keep_exact(const char *path) {
+    for (int i = bare_keep.count - 1; i >= 0; i--)
+        if (strcmp(path, bare_keep.job[i].to) == 0) return i;
+    return -1;
+}
+
+static void bare_keep_drop(int i) {
+    free(bare_keep.job[i].data);
+    bare_keep.count--;
+    memmove(&bare_keep.job[i], &bare_keep.job[i + 1], sizeof bare_keep.job[0] * (size_t)(bare_keep.count - i));
+}
+
+static const char *bare_card_words(int wrong) {
+    switch (wrong) {
+    case ENOENT: case EIO: case ENODEV: case ENXIO: case ENOMEDIUM: return "the card does not answer";
+    case ENOSPC: return "the card is full";
+    case EROFS: return "the card can only be read";
+    default: return strerror(wrong);
+    }
+}
+
+/* With the lock: what the screen says about it. */
+static void bare_keep_tell(void) {
+    int wrong = 0;
+    for (int i = 0; i < bare_keep.count; i++) if (bare_keep.job[i].wrong) wrong = bare_keep.job[i].wrong;
+    pthread_mutex_lock(&bare.lock);
+    if (wrong) snprintf(bare.alarm, sizeof bare.alarm, "NOT SAVED: %s", bare_card_words(wrong));
+    else if (strncmp(bare.alarm, "NOT SAVED", 9) == 0) bare.alarm[0] = 0;
+    bare.hud_new = 1;
+    pthread_mutex_unlock(&bare.lock);
+}
+
+/* With the lock, for when only time helps. */
+static void bare_keep_pause(void) {
+    pthread_mutex_unlock(&bare_keep.lock);
+    usleep(50000);
+    pthread_mutex_lock(&bare_keep.lock);
 }
 
 static void *bare_keeper(void *none) {
     (void)none;
     pthread_mutex_lock(&bare_keep.lock);
     for (;;) {
-        while (!bare_keep.count) pthread_cond_wait(&bare_keep.wake, &bare_keep.lock);
+        int i = 0;
+        while (i < bare_keep.count && bare_keep.job[i].again > bare_us()) i++;
+        if (i == bare_keep.count) {
+            if (i) bare_keep_pause();
+            else pthread_cond_wait(&bare_keep.wake, &bare_keep.lock);
+            continue;
+        }
+        bare_keep.job[i].busy = 1;
+        char to[sizeof bare_keep.job[0].to];
+        strcpy(to, bare_keep.job[i].to);
+        uint8_t *data = bare_keep.job[i].data;
+        size_t n = bare_keep.job[i].n;
         pthread_mutex_unlock(&bare_keep.lock);
-        int wrong = bare_keep_now(bare_keep.job[0].to, bare_keep.job[0].data, bare_keep.job[0].n);
+        int wrong = bare_keep_now(to, data, n);
         pthread_mutex_lock(&bare_keep.lock);
-        free(bare_keep.job[0].data);
-        bare_keep.count--;
-        memmove(&bare_keep.job[0], &bare_keep.job[1], sizeof bare_keep.job[0] * (size_t)bare_keep.count);
-        if (wrong) bare_keep.failed = wrong;
+        for (i = 0; !bare_keep.job[i].busy; i++) { }        /* others may have gone */
+        bare_keep.job[i].busy = 0;
+        bare_keep.job[i].wrong = wrong;
+        bare_keep.job[i].again = bare_us() + BARE_AGAIN;
+        int newer = bare_keep_exact(to);
+        if (wrong && newer != i) bare_keep.job[newer].wrong = wrong;
+        if (!wrong || newer != i) bare_keep_drop(i);
+        bare_keep_tell();
         pthread_cond_broadcast(&bare_keep.done);
     }
     return none;
 }
 
-/* Which job is about this file; -1: none. X.new and X.bak belong to X. */
-static int bare_keep_find(const char *path) {
-    for (int i = 0; i < bare_keep.count; i++)
-        if (!path || strncmp(path, bare_keep.job[i].to, strlen(bare_keep.job[i].to)) == 0) return i;
-    return -1;
-}
-
-/* NULL: for all of them. */
+/* Wait until what is on its way to this file is there, or until it failed once. X.new
+ * and X.bak belong to X. */
 static void bare_keep_wait(const char *path) {
     pthread_mutex_lock(&bare_keep.lock);
-    while (bare_keep_find(path) >= 0) pthread_cond_wait(&bare_keep.done, &bare_keep.lock);
+    for (;;) {
+        int i = 0;
+        while (i < bare_keep.count && (bare_keep.job[i].wrong ||
+               (path && strncmp(path, bare_keep.job[i].to, strlen(bare_keep.job[i].to)) != 0))) i++;
+        if (i == bare_keep.count) break;
+        pthread_cond_wait(&bare_keep.done, &bare_keep.lock);
+    }
     pthread_mutex_unlock(&bare_keep.lock);
 }
 
-static void bare_keep_end(void) { bare_keep_wait(NULL); }
+/* At the end of the program: what failed gets a few more tries. */
+static void bare_keep_end(void) {
+    int64_t end = bare_us() + BARE_LAST_TRIES;
+    pthread_mutex_lock(&bare_keep.lock);
+    for (int i = 0; i < bare_keep.count; i++) bare_keep.job[i].again = 0;
+    while (bare_keep.count && bare_us() < end) bare_keep_pause();
+    pthread_mutex_unlock(&bare_keep.lock);
+    bare_keep_wait(NULL);
+    if (bare_keep.count) bare_say("%d SAVES ARE LOST: the card does not take them", bare_keep.count);
+}
+
+/* A file in memory with what could not be saved; -1: the card has the newest. */
+static int bare_keep_open(const char *path) {
+    int fd = -1;
+    pthread_mutex_lock(&bare_keep.lock);
+    int i = bare_keep_exact(path);
+    if (i >= 0 && (fd = memfd_create("save", 1)) >= 0 &&
+        (bare_write_all(fd, bare_keep.job[i].data, bare_keep.job[i].n) != 0 || lseek(fd, 0, SEEK_SET) != 0)) { close(fd); fd = -1; }
+    pthread_mutex_unlock(&bare_keep.lock);
+    return fd;
+}
 
 int __wrap_openat(int at, const char *path, int how, ...) {
     va_list more;
@@ -180,7 +290,8 @@ int __wrap_openat(int at, const char *path, int how, ...) {
     }
     if (fd < 0) {
         if (at == AT_FDCWD) bare_keep_wait(path);
-        fd = __real_openat(at, path, how, allowed);
+        if (at == AT_FDCWD && (how & O_ACCMODE) == O_RDONLY) fd = bare_keep_open(path);
+        if (fd < 0) fd = __real_openat(at, path, how, allowed);
     }
     bare_files.took += bare_us() - wall;
     bare_files.cpu += bare_cpu() - cpu;
@@ -190,7 +301,7 @@ int __wrap_openat(int at, const char *path, int how, ...) {
 /* A save that is on its way is there: nobody has to wait to hear that. */
 int __wrap_fstatat(int at, const char *path, struct stat *st, int how) {
     pthread_mutex_lock(&bare_keep.lock);
-    int i = at == AT_FDCWD ? bare_keep_find(path) : -1, same = i >= 0 && strcmp(path, bare_keep.job[i].to) == 0;
+    int i = at == AT_FDCWD ? bare_keep_exact(path) : -1, same = i >= 0;
     if (same) {
         memset(st, 0, sizeof *st);
         st->st_mode = S_IFREG | 0644;
@@ -199,6 +310,28 @@ int __wrap_fstatat(int at, const char *path, struct stat *st, int how) {
     }
     pthread_mutex_unlock(&bare_keep.lock);
     return same ? 0 : __real_fstatat(at, path, st, how);
+}
+
+/* Also what has not got to the card yet, and the X.new of a try that failed. */
+int __wrap_unlinkat(int at, const char *path, int how) {
+    int had = 0;
+    if (at == AT_FDCWD && !(how & AT_REMOVEDIR)) {
+        pthread_mutex_lock(&bare_keep.lock);
+        for (int i; (i = bare_keep_exact(path)) >= 0; had = 1) {
+            if (bare_keep.job[i].busy) pthread_cond_wait(&bare_keep.done, &bare_keep.lock);
+            else bare_keep_drop(i);
+        }
+        if (had) bare_keep_tell();
+        pthread_cond_broadcast(&bare_keep.done);
+        pthread_mutex_unlock(&bare_keep.lock);
+    }
+    if (had) {
+        char from[600];
+        snprintf(from, sizeof from, "%s.new", path);
+        __real_unlinkat(at, from, 0);
+    }
+    int r = __real_unlinkat(at, path, how);
+    return r != 0 && had && errno == ENOENT ? 0 : r;
 }
 
 int __wrap_renameat(int from_at, const char *from, int to_at, const char *to) {
@@ -225,19 +358,26 @@ int __wrap_renameat(int from_at, const char *from, int to_at, const char *to) {
         pthread_mutex_lock(&bare_keep.lock);
         int i;
         for (;;) {
-            for (i = 1; i < bare_keep.count; i++)       /* newer than one that did not begin yet */
-                if (strcmp(to, bare_keep.job[i].to) == 0) break;
-            if (i < bare_keep.count || bare_keep.count < BARE_JOBS) break;
+            i = bare_keep_exact(to);
+            if (i >= 0 && !bare_keep.job[i].busy) break;            /* this one is newer */
+            i = bare_keep.count;
+            if (i < BARE_JOBS) break;
+            for (i = 0; i < bare_keep.count && bare_keep.job[i].wrong; i++) { }
+            if (i == bare_keep.count) { wrong = bare_keep.job[0].wrong; break; }
             pthread_cond_wait(&bare_keep.done, &bare_keep.lock);
         }
-        if (i < bare_keep.count) free(bare_keep.job[i].data);
-        else i = bare_keep.count++;
-        strcpy(bare_keep.job[i].to, to);
-        bare_keep.job[i].data = p;
-        bare_keep.job[i].n = size;
-        wrong = bare_keep.failed;           /* of the time before: the program tries again */
-        bare_keep.failed = 0;
-        pthread_cond_signal(&bare_keep.wake);
+        if (wrong) {
+            free(p);                    /* no room, and the card takes nothing: the program tries again */
+        } else {
+            if (i < bare_keep.count) free(bare_keep.job[i].data);
+            else bare_keep.job[bare_keep.count++].wrong = 0;
+            strcpy(bare_keep.job[i].to, to);
+            bare_keep.job[i].data = p;
+            bare_keep.job[i].n = size;
+            bare_keep.job[i].busy = 0;
+            bare_keep.job[i].again = 0;
+            pthread_cond_signal(&bare_keep.wake);
+        }
         pthread_mutex_unlock(&bare_keep.lock);
     } else if (p) {
         wrong = bare_keep_now(to, p, size);

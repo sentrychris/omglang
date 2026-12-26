@@ -188,6 +188,18 @@ BARE_FILES(size_t, fread, (void *to, size_t size, size_t n, FILE *f), (to, size,
 BARE_FILES(size_t, fwrite, (const void *from, size_t size, size_t n, FILE *f), (from, size, n, f))
 BARE_FILES(int, fsync, (int fd), (fd))
 
+/* Without a card its place is nothing, or an empty directory in memory: what is
+ * written there is gone with the power. */
+static int bare_card_gone(void) {
+    struct stat card, root;
+    if (stat(BARE_CARD, &card) != 0) return ENOMEDIUM;
+    return stat("/", &root) == 0 && root.st_dev == card.st_dev ? ENOMEDIUM : 0;
+}
+
+static void bare_card_alarm(void) {
+    if (bare_card_gone()) strcpy(bare.alarm, "NO CARD: NOTHING IS SAVED");
+}
+
 #include "omg_bare_saves.h"
 #include "omg_bare_measure.h"
 
@@ -270,7 +282,7 @@ static int bare_boot_number(void) {
 }
 
 __attribute__((constructor)) static void omg_first_program(int argc, char **argv) {
-    if (getpid() != 1) return;
+    if (getpid() != 1) { bare_card_alarm(); return; }
     bare_begin();
     int c = open("/dev/console", O_RDWR | O_CLOEXEC);
     if (c >= 0) { dup2(c, 0); dup2(c, 1); dup2(c, 2); }
@@ -296,6 +308,7 @@ __attribute__((constructor)) static void omg_first_program(int argc, char **argv
     }
 
     for (int tries = 0; tries < 3; tries++) {
+        if (tries && have_card) bare_keep_repair();     /* the program may have stopped while it saved */
         pid_t child = fork();
         if (child == 0) {
             setsid();
@@ -305,6 +318,7 @@ __attribute__((constructor)) static void omg_first_program(int argc, char **argv
              * not know that word. */
             char *alone[] = { argv[0], NULL };
             if (argc > 1) execv(argv[0], alone);
+            bare_card_alarm();
             return;                         /* and main() begins */
         }
         int64_t begin = bare_us(), noted = 0;
