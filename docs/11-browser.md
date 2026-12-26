@@ -268,7 +268,7 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `picker.omg` | 300 | The panel in which the user chooses files. |
 | `blobs.omg` | 310 | `Blob`, `File` and `FileReader` for scripts. |
 | `loader.omg` | 360 | Modules: fetching them, and the names a page gives them. |
-| `js/` | 20,300 | The JavaScript engine, thirteen files. See [JavaScript](#javascript). |
+| `js/` | 23,100 | The JavaScript engine, fifteen files. See [JavaScript](#javascript). |
 | `util.omg`, `../lib/utf8.omg` | 420 | Helpers for strings and bytes. |
 
 A page goes through them in this order:
@@ -878,23 +878,24 @@ that cannot be assigned to (which strict code is told),
 symbols, `Proxy` and `Reflect`, `Map`, `Set` and the weak ones, typed
 arrays and `DataView`, promises, `JSON`, `Date`, `with`, labelled
 statements, and regular expressions with look-behind, named groups
-and the `s`, `u` and `y` flags, run by a backtracking matcher of
+and the `d`, `s`, `u` and `y` flags, run by a backtracking matcher of
 their own (`lib_regexp.omg`). What it does not have is listed
 [below](#what-is-not-there).
 
 | File | Lines | What it is |
 | ---- | ----- | ---------- |
 | `parse.omg` | 2,420 | From the text of a script to a tree. |
-| `compile.omg` | 2,790 | From the tree to code for the stack machine. |
-| `core.omg` | 6,160 | Values, objects, the loop that runs the code, the collector. |
-| `lib_base.omg` | 1,820 | `Object`, `Function`, `Symbol`, the errors, `JSON`, `Reflect`, `Proxy`. |
+| `compile.omg` | 2,890 | From the tree to code for the stack machine. |
+| `core.omg` | 6,330 | Values, objects, the loop that runs the code, the collector. |
+| `lib_base.omg` | 1,830 | `Object`, `Function`, `Symbol`, the errors, `JSON`, `Reflect`, `Proxy`. |
 | `lib_array.omg`, `lib_string.omg` | 3,110 | `Array`; `String`, `Number`, `Math`. |
-| `lib_regexp.omg` | 1,860 | Regular expressions. |
-| `lib_coll.omg`, `lib_typed.omg` | 1,870 | `Map`, `Set` and the weak ones, `Date`; `ArrayBuffer`, typed arrays, `DataView`, `TextEncoder`. |
+| `lib_regexp.omg` | 1,950 | Regular expressions. |
+| `lib_coll.omg`, `lib_typed.omg` | 1,970 | `Map`, `Set` and the weak ones, `Date`; `ArrayBuffer`, typed arrays, `DataView`, `TextEncoder`. |
 | `lib_iter.omg` | 320 | What every iterator can do: `map`, `filter`, `take` and so on. |
+| `lib_new.omg` | 560 | What came since 2023, such as `toSorted()`, `Object.groupBy()` and sets that are compared, and what is there for old pages. |
 | `lib_promise.omg` | 850 | Promises, `async`, timers and the queue of small tasks. |
 | `lib_module.omg` | 550 | Modules: which name of one is which variable of another, and the order in which they run. |
-| `engine.omg`, `run.omg` | 280 | The engine as one module to import; the command-line program. |
+| `engine.omg`, `run.omg` | 300 | The engine as one module to import; the command-line program. |
 
 ### The page, for scripts
 
@@ -1253,8 +1254,9 @@ suite is under [What has been run](#what-has-been-run).
 
 ## What is not there
 
-- **In JavaScript**: no `BigInt`, no `Intl`, no `hasIndices` for a regular expression. An
-  array has no holes, a string counts characters and not UTF-16
+- **In JavaScript**: no `BigInt`, no `Intl`, no resizable or shared
+  `ArrayBuffer`; in regular expressions no `v` flag, no `\p{...}` beyond
+  a few and no flags for a part (`(?i:...)`). An array has no holes, a string counts characters and not UTF-16
   units, and dates are in UTC. A proxy of a function traps calls and
   `new` only. `eval` runs its text at the top level and does not see
   the variables of the function that calls it. An error is known by its line, not by its column.
