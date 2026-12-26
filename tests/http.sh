@@ -192,26 +192,26 @@ http_suite() {
         *) fail "an answer given later arrives later" "took: $took s" ;;
     esac
     # Twenty requests that each take 800 ms. One at a time that is 16
-    # seconds; a server that holds them all at once needs about one.
-    started=$SECONDS
+    # seconds; a server that holds them all at once needs about one. Each
+    # curl measures its own: to start twenty of them can take longer.
     pids=""
     for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-        curl -s -m 15 "$base/later/800" > "$HTTP_W/later.$i" 2>/dev/null &
+        curl -s -m 15 -o "$HTTP_W/later.$i" -w '%{time_total}\n' "$base/later/800" > "$HTTP_W/took.$i" 2>/dev/null &
         pids="$pids $!"
     done
     # A request with nothing to wait for is not kept waiting by them.
     assert_eq "a quick request is not held up by slow ones" "hello, quick" "$(http_body -m 2 "$base/hello/quick")"
     ok=0
     wait $pids 2>/dev/null
-    took=$((SECONDS - started))
     for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
         [ "$(tr -d '\r' < "$HTTP_W/later.$i")" = "after 800" ] && ok=$((ok + 1))
     done
     assert_eq "twenty slow requests at once are all answered" "20" "$ok"
-    if [ "$took" -le 10 ]; then
+    took=$(cat "$HTTP_W"/took.* | tr -d '\r' | tr ',' '.' | sort -n | tail -n 1)
+    if [ "${took%%.*}" -lt 5 ]; then
         pass "and take the time of one, not of twenty"
     else
-        fail "and take the time of one, not of twenty" "took: $took s"
+        fail "and take the time of one, not of twenty" "the last took: $took s"
     fi
     # A client that dawdles over its request head.
     http_raw "$HTTP_PORT" slow > "$HTTP_W/slow.out" <<'EOF' &
