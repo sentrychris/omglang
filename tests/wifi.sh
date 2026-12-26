@@ -1,0 +1,110 @@
+#!/bin/bash
+# tests/wifi.sh: wireless networks (tools/wifi), without a radio and without a kernel.
+#
+# The access points are those of tests/fixtures/wifi/ap.omg, and time only goes on when nothing
+# is left to do, so an hour is a second. What the whole system does with an adapter that is
+# imitated is in tests/os-wifi.sh. tools/wifi/README.md says what was tried with a real access
+# point program.
+
+set -u
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+require_native_toolchain
+cd "$REPO_ROOT"
+
+WF_W="$TMPDIR_TEST/wifi"
+mkdir -p "$WF_W"
+
+section "Wi-Fi: ciphers and keys"
+
+for wf_p in vectors networks serving point; do
+    build_for_test "tests/wifi/$wf_p.omg" "$WF_W/$wf_p" > "$WF_W/$wf_p.log" 2>&1 || fail "$wf_p.omg builds" "$(tail -n 5 "$WF_W/$wf_p.log")"
+done
+build_for_test tools/wifi/wifi.omg "$WF_W/omg-wifi" > "$WF_W/omg-wifi.log" 2>&1 || fail "omg-wifi builds" "$(tail -n 5 "$WF_W/omg-wifi.log")"
+while IFS= read -r wf_line; do
+    case "${wf_line%$'\r'}" in
+        "ok "*) pass "${wf_line#ok }" ;;
+        *) fail "a cipher or a key" "$wf_line" ;;
+    esac
+done < <("$WF_W/vectors" 2>&1)
+
+section "Wi-Fi: into networks, out of them, and back"
+
+"$WF_W/networks" "$WF_W/known.json" 2>&1 | tr -d '\r' > "$WF_W/networks.out"
+# A part of the output for each situation.
+wf_part() { awk -v name="--- $1" '$0 == name { on = 1; next } /^--- / { on = 0 } on' "$2"; }
+while IFS= read -r wf_name; do
+    assert_eq "$wf_name" "$(wf_part "$wf_name" tests/wifi/networks.expected)" "$(wf_part "$wf_name" "$WF_W/networks.out")"
+done < <(sed -n 's/^--- //p' tests/wifi/networks.expected)
+assert_eq "and nothing else happens" "" "$(diff <(grep '^---' tests/wifi/networks.expected) <(grep '^---' "$WF_W/networks.out"))"
+
+if [ "$(omg_default_target)" != windows-x64 ]; then
+section "Wi-Fi: the service and the command"
+
+mkdir -p "$WF_W/root/run"
+wf_do() {
+    echo "\$ omg-wifi $*"
+    timeout 60 "$WF_W/omg-wifi" "$@" --root "$WF_W/root" 2>&1
+}
+# wf_until <text>: until the command says that.
+wf_until() {
+    local i
+    for i in $(seq 100); do
+        "$WF_W/omg-wifi" --root "$WF_W/root" 2>&1 | grep -q "$1" && return
+        sleep 0.1
+    done
+    echo "it never says: $1"
+}
+{
+    wf_do
+    "$WF_W/serving" "$WF_W/root" > "$WF_W/serving.out" 2>&1 &
+    wf_pid=$!
+    for wf_i in $(seq 100); do [ -S "$WF_W/root/run/wifi" ] && break; sleep 0.1; done
+    wf_do
+    echo "== an adapter whose firmware is missing, and then is there"
+    touch "$WF_W/root/plugged"
+    wf_until "needs a file"
+    wf_do | sed "s#$WF_W##"
+    printf 'Home|wpa2|6|-50|a good password\nCafe|open|1|-70|\nOld|wpa3|11|-80|short\n' > "$WF_W/root/points"
+    touch "$WF_W/root/firmware"
+    wf_until "None of the networks"
+    echo "== somebody who does not sit at the computer"
+    wf_do
+    wf_do off
+    echo x | wf_do join Home
+    touch "$WF_W/root/may"
+    echo "== joining"
+    wf_do
+    echo "not the password" | wf_do join Home
+    echo "a good password" | wf_do join Home
+    wf_do join Hotel
+    wf_do join Cafe
+    wf_do join Home
+    wf_do known
+    wf_do
+    echo "== off and on"
+    wf_do off
+    wf_do
+    wf_do on
+    wf_until "Connected with Home"
+    echo "== forget"
+    wf_do forget Home
+    wf_do forget Hotel
+    wf_until "Connected with Cafe"
+    wf_do known
+    wf_do leave
+    wf_do | head -n 2
+    echo "== unplugged and plugged in again"
+    rm "$WF_W/root/plugged"
+    wf_until "There is no adapter"
+    wf_do join Cafe
+    touch "$WF_W/root/plugged"
+    wf_until "Connected with Cafe"
+    wf_do --wrong
+    kill "$wf_pid"
+    wait "$wf_pid" 2>/dev/null
+} > "$WF_W/service.out" 2>&1
+assert_eq "what it says, and to whom" "" "$(diff tests/wifi/service.expected "$WF_W/service.out")"
+assert_eq "frames get through when the computer is in a network" "true false true false true false true false true false true" \
+    "$(sed -n 's/^carrier //p' "$WF_W/serving.out" | xargs)"
+assert_eq "only root can read the passwords" "-rw-------" "$(ls -l "$WF_W/root/networks.json" | cut -c1-10)"
+fi

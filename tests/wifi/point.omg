@@ -1,0 +1,129 @@
+;;;omg
+# point PORT NAME KIND PASSWORD CHANNEL: an access point of tests/fixtures/wifi/ap.omg in the
+# air of an adapter that waits at this port (tests/fixtures/os/usb_wifi.omg). Behind it is a
+# router, 192.168.7.1, which gives out addresses and answers pings.
+#
+# What it hears on its standard input it does: off, on, throw, renew, move N, password TEXT,
+# and end. It prints what happens.
+
+import "std/str" as str
+import "../../tools/wifi/lib/jobs.omg" as jobs
+import "../fixtures/wifi/ap.omg" as ap
+import "../fixtures/os/wifi_air.omg" as wifi
+import "../os-net/wire.omg" as wire
+
+alloc ROUTER := 0xC0A80701
+alloc FIRST := 0xC0A80732
+alloc ALL := 0xFFFFFFFF
+
+alloc st := {jobs: jobs.Jobs(), h: none, came: to_bytes([]), id: 0, waits: {}, given: {}, pings: 0}
+
+class Air {
+    proc init() { }
+    proc at(ms, what) { return st.jobs.at(ms, what) }
+    proc send(a, f, then) {
+        st.id += 1
+        if then != none { st.waits[f"{st.id}"] := then }
+        return say(wifi.FRAME, st.id, wifi.little(2407 + 5 * a.channel, 2) + to_bytes([4, 256 - 45]) + f)
+    }
+}
+proc say(kind, id, body) {
+    alloc b := wifi.little(5 + length(body), 4) + to_bytes([kind]) + wifi.little(id, 4) + body
+    alloc at := 0
+    loop at < length(b) { at += tcp_write(st.h, b, at) }
+    return none
+}
+
+proc heard(a) {
+    alloc more := tcp_read(st.h, 65536)
+    if length(more) == 0 { exit(0) }
+    alloc b := st.came + more
+    alloc at := 0
+    loop at + 4 <= length(b) {
+        alloc n := wifi.from_little(b, at, 4)
+        if at + 4 + n > length(b) { break }
+        alloc [kind, id, body] := [b[at + 4], wifi.from_little(b, at + 5, 4), b[at + 9:at + 4 + n]]
+        at += 4 + n
+        if kind == wifi.ANSWER and has_key(st.waits, f"{id}") {
+            alloc then := st.waits[f"{id}"]
+            dict_delete(st.waits, f"{id}")
+            then(body[0] == 1)
+        }
+        if kind == wifi.FRAME {
+            alloc here := a.on and wifi.from_little(body, 0, 2) == 2407 + 5 * a.channel
+            say(wifi.ANSWER, id, to_bytes([here and body[4:][4:10] == a.address ? 1 : 0]))
+            if here { a.heard(body[4:]) }
+        }
+    }
+    st.came := b[at:]
+    return none
+}
+
+# --- the router ---
+
+proc routes(a, from, e) {
+    alloc r := wire.parse(e)
+    if r == none { return none }
+    alloc key := from + to_bytes([])
+    if r.kind == "udp" and r.dport == 67 {
+        alloc what := wire.dhcp_options(r.data)["53"][0]
+        if what != 1 and what != 3 { return none }
+        alloc q := {xid: wire.r32(r.data, 4), src: from, data: r.data}
+        alloc b := wire.dhcp_answer(ROUTER, q, q.xid, what == 1 ? 2 : 5, FIRST, wire.lease_options(ROUTER, 3600, 1800, 3000))
+        if what == 3 { emit "an address is given out" }
+        return a.ethernet(wire.eth(from, wire.PEER_MAC, wire.T_IP, wire.ip(ROUTER, ALL, wire.P_UDP, wire.udp(ROUTER, ALL, 67, 68, b))))
+    }
+    if e[12:14] == to_bytes([8, 6]) and wire.r16(e, 20) == 1 and wire.r32(e, 38) == ROUTER {
+        return a.ethernet(wire.eth(from, wire.PEER_MAC, wire.T_ARP, wire.arp(2, wire.PEER_MAC, ROUTER, from, wire.r32(e, 28))))
+    }
+    if e[12:14] == to_bytes([8, 0]) and wire.r32(e, 30) == ROUTER and e[23] == wire.P_ICMP and e[34] == 8 {
+        alloc more := e[34:14 + wire.r16(e, 16)]
+        st.pings += 1
+        alloc sender := wire.r32(e, 26)
+        return a.ethernet(wire.eth(from, wire.PEER_MAC, wire.T_IP, wire.ip(ROUTER, sender, wire.P_ICMP, wire.icmp(0, 0, wire.r16(more, 4), wire.r16(more, 6), more[8:]))))
+    }
+    return none
+}
+
+proc does(a, line) {
+    alloc words := str.split(line, " ")
+    alloc what := words[0]
+    if what == "off" or what == "on" { a.switch(what == "on") }
+    if what == "throw" { a.throw_out(2, false) }
+    if what == "forge" { a.throw_out(7, true) }
+    if what == "renew" {
+        a.renew(true)
+        st.jobs.at(300, proc() { return a.renew(false) })
+    }
+    if what == "move" { a.move(int(words[1])) }
+    if what == "password" { a.o.password := line[9:] }
+    if what == "end" { exit(0) }
+    emit f"{line}: done"
+    return none
+}
+
+proc main() {
+    st.h := tcp_connect("127.0.0.1", int(args[1]))
+    alloc a := ap.AccessPoint(Air(), {name: args[2], kind: args[3], password: args[4], channel: int(args[5])})
+    a.on_ethernet := proc(from, e) { return routes(a, from, e) }
+    alloc stdin := file_open("/dev/stdin", "rb")
+    alloc told := 0
+    alloc typed := ""
+    loop true {
+        alloc [ready, _] := tcp_poll([st.h, stdin], [], st.jobs.wait())
+        if st.h in ready { heard(a) }
+        if stdin in ready {
+            alloc more := tcp_read(stdin, 4096)
+            if length(more) == 0 { exit(0) }
+            alloc lines := str.split(typed + bytes_to_string(more), "\n")
+            typed := lines[length(lines) - 1]
+            for l in lines[:length(lines) - 1] { does(a, l) }
+        }
+        st.jobs.tick()
+        loop told < length(a.log) {
+            emit a.log[told]
+            told += 1
+        }
+    }
+}
+main()
