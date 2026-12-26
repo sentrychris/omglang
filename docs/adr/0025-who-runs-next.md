@@ -30,6 +30,10 @@ A desktop with a few programs, each with some threads and pipes, runs into all o
    changed when it is 5 ms ahead of the next one, or 1 ms if that has just become ready.
 3. **One queue for all cores.** All of it is under the kernel's one lock (decision 6)
    anyway. `sched_setaffinity` is kept to by passing over tasks that may not run here.
+   Tasks that have to share a core because of it fall behind those that have one for
+   themselves, so each core knows how far the clocks are there. Who wakes up is let in 10
+   ms behind the clock of the cores that it may use, and those more than 100 ms behind all
+   others are brought back to them together.
 4. **Waits have an end in nanoseconds.** The processor's own timer (LAPIC) is set for
    the next one. Where that is needed for the ticks, on a computer without the old 8254
    timer and with one core, the end is the next tick.

@@ -8,6 +8,13 @@
 # that time afterwards, but a little of it: a program that answers a key goes before one
 # that has been computing.
 #
+# With several cores the clocks do not go on together. Two programs that may only run on
+# one core get half of it each, while a third has another one for itself, and soon it is
+# far ahead. So each core knows how far the clocks are there (CO_TURN), and whoever wakes
+# up is compared with those that it has to share a core with. Those behind are brought
+# back near the others now and then (turn_catch_up): with nobody to share with, being
+# behind means nothing, and later it would be an advantage over others for as long.
+#
 # The tasks that are ready are in a queue by their turn. Those that sleep until some
 # time are in one of two others, by the tick of the clock or by the cycle. Each is a
 # binary heap: the first is known at once, and the others are half sorted. So it
@@ -27,9 +34,11 @@ alloc TURN_CREDIT_US    := 10_000         # what somebody who has slept may be b
 alloc TURN_AHEAD_US     := 5_000          # who runs may get so far ahead of the next one
 alloc TURN_NEWS_US      := 1_000          # and when that one has just become ready
 alloc TURN_LONGEST_US   := 100_000        # more was a machine that stood still
+alloc TURN_BEHIND_US    := 100_000        # who is further behind than that catches up
 
 alloc turn_queues       := 0
-alloc turn_now          := 0              # where the clocks of the tasks are that run
+alloc turn_now          := 0              # where the clocks of the tasks are that run: the
+                                          # one that is furthest
 alloc turn_news         := 0              # an interrupt has made somebody ready
 alloc turn_bound        := 0              # tasks that may not run on every core
 
@@ -143,6 +152,66 @@ proc turn_charge(row, slot, now) {
     __poke64(s + TASK_CYCLES, __peek64(s + TASK_CYCLES) + ran)
     ran := min2(ran, TURN_LONGEST_US * tsc_per_us)
     __poke64(s + TASK_TURN, __peek64(s + TASK_TURN) + __lsr(ran * __peek64(s + TASK_COST), 16))
+    if turn_now - __peek64(s + TASK_TURN) > TURN_BEHIND_US * tsc_per_us { turn_catch_up(slot) }
+    return 0
+}
+
+# The clock of the task that a core runs next, or goes on with because nobody else is
+# ready, is where all are there: it was the one behind the others.
+proc turn_reached(row, turn) {
+    if turn - __peek64(row + CO_TURN) > 0 { __poke64(row + CO_TURN, turn) }
+    if turn - turn_now > 0 { turn_now := turn }
+    return 0
+}
+
+# Where the clocks are for a task that may run on these cores. On the one where they are
+# furthest nobody has an advantage over it, nor it over them.
+proc turn_among(cores) {
+    if cores == 0 {
+        return turn_now
+    }
+    alloc most := turn_now
+    alloc some := 0
+    alloc c := 0
+    loop c < core_count {
+        alloc turn := __peek64(core_row(c) + CO_TURN)
+        if (__lsr(cores, c) & 1) != 0 and (some == 0 or turn - most > 0) {
+            most := turn
+            some := 1
+        }
+        c += 1
+    }
+    return most
+}
+
+# A task that runs is far behind. If it could run on any core, it did not have to share
+# one, or it would not be. Else all that have the same cores are put forward together, so
+# that nothing changes among them.
+proc turn_catch_up(slot) {
+    alloc by := turn_now - __peek64(sched_slot_ptr(slot) + TASK_TURN)
+    alloc cores := __peek64(sched_slot_ptr(slot) + TASK_CORES)
+    if cores == 0 {
+        return turn_move(slot, by)
+    }
+    alloc i := 1
+    loop i < sched_top {
+        alloc s := sched_slot_ptr(i)
+        alloc state := __peek64(s + TASK_STATE)
+        if __peek64(s + TASK_CORES) == cores and (state == TASK_READY or state == TASK_RUNNING) { turn_move(i, by) }
+        i += 1
+    }
+    return 0
+}
+
+# Change a task's clock, also while it is in the queue.
+proc turn_move(slot, by) {
+    alloc s := sched_slot_ptr(slot)
+    alloc turn := __peek64(s + TASK_TURN) + by
+    __poke64(s + TASK_TURN, turn)
+    if __peek64(s + TASK_QUEUE) == QUEUE_READY + 1 {
+        queue_drop(slot)
+        queue_put(QUEUE_READY, slot, turn)
+    }
     return 0
 }
 
@@ -150,7 +219,7 @@ proc turn_charge(row, slot, now) {
 proc turn_ready(slot) {
     queue_drop(slot)
     alloc s := sched_slot_ptr(slot)
-    alloc least := turn_now - TURN_CREDIT_US * tsc_per_us
+    alloc least := turn_among(__peek64(s + TASK_CORES)) - TURN_CREDIT_US * tsc_per_us
     if __peek64(s + TASK_TURN) - least < 0 { __poke64(s + TASK_TURN, least) }
     __poke64(s + TASK_STATE, TASK_READY)
     if sched_in_irq != 0 { turn_news := 1 }         # see sched_irq_leave
@@ -227,11 +296,14 @@ proc turn_like(slot, other) {
     return turn_set_cores(slot, __peek64(from + TASK_CORES))
 }
 
-# The cores that a task may run on, a bit for each, or 0 for all.
+# The cores that a task may run on, a bit for each, or 0 for all. It is as far before or
+# behind the others there as it was where it comes from.
 proc turn_set_cores(slot, cores) {
     alloc s := sched_slot_ptr(slot)
-    turn_bound += (cores != 0) - (__peek64(s + TASK_CORES) != 0)
-    return __poke64(s + TASK_CORES, cores)
+    alloc was := __peek64(s + TASK_CORES)
+    turn_bound += (cores != 0) - (was != 0)
+    __poke64(s + TASK_CORES, cores)
+    return cores == was ? 0 : turn_move(slot, turn_among(cores) - turn_among(was))
 }
 
 # For the self-test: whether each queue is in order, and has those in it that belong

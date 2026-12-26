@@ -248,42 +248,132 @@ proc hardly_idle() {
     return counted(0) > counted(1) * 15
 }
 
-# How many of 60 short sleeps on the first core end much too late.
-proc sleeps_late() {
-    set_cores(0, first)
-    alloc late := 0
-    alloc i := 0
-    loop i < 60 {
-        alloc t := now()
-        sleep(5)
-        if now() - t > 9_000_000 { late := late + 1 }
-        i := i + 1
+# Count until `end`, and write down for each millisecond since `begin` how far that is.
+proc busy_with_notes(notes, begin, end) {
+    alloc n := 0
+    alloc t := now()
+    loop t < end {
+        n := n + 1
+        __poke64(notes + (t - begin) // 1_000_000 * 8, n)
+        t := now()
     }
-    set_cores(0, cores)
-    return late
+    return quit(0)
 }
 
-# Somebody who mostly sleeps does not have to wait for those that compute. A virtual
-# machine on a busy computer stands still now and then, also when nobody computes in it.
-proc sleeper_first() {
-    __memset(shared, 0, 256)
-    alloc alone := sleeps_late()
-    alloc end := now() + 700_000_000
+# How far that was at a time: what the last note before it says.
+proc noted(notes, ms) {
+    loop ms > 0 and __peek64(notes + ms * 8) == 0 { ms := ms - 1 }
+    return __peek64(notes + ms * 8)
+}
+
+# Somebody who mostly sleeps does not have to wait for those that compute: of the
+# short sleeps hardly one ends more than 4 ms late. Late is what others have computed since, and
+# not what the clock says: a virtual machine on a busy computer stands still now and then.
+#
+# With `beside`, somebody else computes as well, who may use all cores and takes one of the
+# others: 1 is as nice as these, and 2 has the policy idle. That one gets far more or far
+# less time than those that have to share a core, and it must not count for them.
+proc sleeper_first(beside) {
+    alloc long := 700
+    alloc notes := __syscall(9, 0, 16384, 3, 33, -1, 0)
+    alloc begin := now()
+    alloc end := begin + long * 1_000_000
     alloc pids := shared + 1024
     alloc i := 0
     loop i < 2 {
         alloc pid := new_child()
         if pid == 0 {
             set_cores(0, first)
-            busy(i, end)
+            busy_with_notes(notes + i * 8192, begin, end)
         }
         __poke64(pids + i * 8, pid)
         i := i + 1
     }
-    alloc late := sleeps_late()
+    if beside != 0 {
+        alloc pid := new_child()
+        if pid == 0 {
+            if beside == 2 { set_policy(0, 5, 0) }
+            busy(8, end)
+        }
+        __poke64(pids + 16, pid)
+    }
+    set_cores(0, first)
+    alloc woke := box + 2048
+    i := 0
+    loop i < 60 {
+        __poke32(woke + i * 8, (now() - begin) // 1_000_000 + 5)
+        sleep(5)
+        __poke32(woke + i * 8 + 4, (now() - begin) // 1_000_000)
+        i := i + 1
+    }
+    set_cores(0, cores)
     wait_for(__peek64(pids), 0)
     wait_for(__peek64(pids + 8), 0)
-    return late < 15 + alone * 2
+    if beside != 0 { wait_for(__peek64(pids + 16), 0) }
+    # What one of them can do in a millisecond.
+    alloc most := 0
+    i := 1
+    loop i < long {
+        alloc did := noted(notes, i) - noted(notes, i - 1)
+        if did > most { most := did }
+        i := i + 1
+    }
+    alloc late := 0
+    alloc seen := 0                         # those that others computed beside
+    i := 0
+    loop i < 60 {
+        alloc due := __peek32(woke + i * 8)
+        alloc then := __peek32(woke + i * 8 + 4)
+        if then >= long { then := long - 1 }
+        if due < then or due == then and then < long - 1 {
+            seen := seen + 1
+            alloc did := noted(notes, then) - noted(notes, due) + noted(notes + 8192, then) - noted(notes + 8192, due)
+            if did > 4 * most { late := late + 1 }
+        }
+        i := i + 1
+    }
+    call(11, notes, 16384, 0)
+    return most > 0 and seen > 0 and late * 4 < seen
+}
+
+# Two share a core for a while, and a third has another one. Then it comes to one of the
+# two, and they get about the same: what was before does not count.
+proc afterwards() {
+    __memset(shared, 0, 256)
+    alloc middle := now() + 500_000_000
+    alloc pids := shared + 1024
+    alloc i := 0
+    loop i < 3 {
+        alloc pid := new_child()
+        if pid == 0 {
+            alloc n := 0
+            if i < 2 { set_cores(0, first) }
+            loop now() < middle { n := n + 1 }
+            if i == 1 { quit(0) }
+            set_cores(0, first)
+            busy(i, middle + 600_000_000)
+        }
+        __poke64(pids + i * 8, pid)
+        i := i + 1
+    }
+    i := 0
+    loop i < 3 {
+        wait_for(__peek64(pids + i * 8), 0)
+        i := i + 1
+    }
+    return counted(0) * 2 < counted(2) * 3 and counted(2) * 2 < counted(0) * 3
+}
+
+# Whether it is so in five of six tries: a computer that is busy can spoil one, and now and
+# then it is also so without anybody's doing.
+proc mostly_afterwards() {
+    alloc good := 0
+    alloc tries := 0
+    loop tries < 6 and good < 5 and tries - good < 2 {
+        good := good + afterwards()
+        tries := tries + 1
+    }
+    return good == 5
 }
 
 proc tried(name, what) {
@@ -294,7 +384,7 @@ proc tried(name, what) {
         if what == 1 { good := a_third() }
         if what == 2 { good := hardly_19() }
         if what == 3 { good := hardly_idle() }
-        if what == 4 { good := sleeper_first() }
+        if what >= 4 { good := sleeper_first(what - 4) }
         tries := tries + 1
     }
     return got(name, good)
@@ -305,7 +395,10 @@ proc test_turns() {
     tried("with 5 more it gets a third", 1)
     tried("with 19 hardly anything", 2)
     tried("the policy idle too", 3)
-    return tried("who sleeps comes first", 4)
+    tried("who sleeps comes first", 4)
+    tried("also when another one computes elsewhere", 5)
+    tried("and when that has the policy idle", 6)
+    return got("who had to share has no advantage later", mostly_afterwards())
 }
 
 proc main() {
