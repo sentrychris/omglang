@@ -199,6 +199,16 @@ EOF
         printf ';;;omg\nsleep_ms(400)\nemit "slept"\n' > "$TMPDIR_TEST/sleepy.omg"
         profile_out=$("$OMG_NATIVE" --profile "$TMPDIR_TEST/sleepy.omg" 2>&1 | tr -d '\r')
         assert_contains "a program that waits goes on waiting" "slept" "$profile_out"
+        if [ -n "$OMG_WINDOWS" ]; then
+            # The thread that looks was once ended while the program stood still
+            # for it: one time in ten nobody was left to let it go on.
+            printf ';;;omg\nalloc t := time_ms()\nloop time_ms() - t < 3 { }\n' > "$TMPDIR_TEST/soon.omg"
+            profile_out=0
+            for each in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do
+                timeout 20 "$OMG_NATIVE" --profile "$TMPDIR_TEST/soon.omg" >/dev/null 2>&1 && profile_out=$((profile_out + 1))
+            done
+            assert_eq "a program that is watched comes to its end" 30 "$profile_out"
+        fi
         ;;
     *)
         assert_contains "omg --profile says that it cannot be done here" "only for programs that run as machine code" \
