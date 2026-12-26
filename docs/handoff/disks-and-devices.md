@@ -17,32 +17,21 @@ Keep saying that until somebody has, and do not call any hardware supported.
 | Disks of Windows and Linux (NTFS, BitLocker, ext4, btrfs, LUKS, LVM), reading only | [guide](../../tools/os/foreign/README.md), ADR 30 |
 | FAT, exFAT, FUSE, SATA, NVMe, xHCI, HD Audio, disks with 4096-byte sectors | [tools/os](../../tools/os/README.md) |
 
-## What comes with the pull request that has this page
+Also there, or in the pull requests that are open on 2026-12-26:
 
-- OMG OS from a stick, for a try on a real PC ([guide](../../tools/os/stick/README.md), ADR 38).
-- USB on PCs from before xHCI: EHCI, OHCI, UHCI
-  ([tools/os](../../tools/os/README.md#usb-controllers)).
+| What | Read |
+| ---- | ---- |
+| OMG OS from a stick, for a try on a real PC | [guide](../../tools/os/stick/README.md), ADR 38 |
+| USB on PCs from before xHCI: EHCI, OHCI, UHCI | [tools/os](../../tools/os/README.md#usb-controllers) |
+| Sound over USB, volume keys, `/dev/bus/usb` | [tools/os](../../tools/os/README.md) |
+| Files of cameras (PTP) and phones (MTP), also in the file manager | [tools/usb](../../tools/usb/README.md), [folders](../../tools/folders/README.md), [file manager](../../tools/apps/files/README.md) |
+| Printers on USB without a driver (IPP over USB) | [tools/print](../../tools/print/README.md) |
+| Scanning on the network and on USB (eSCL), item G44 | [tools/scan](../../tools/scan/README.md) |
 
-Sound over USB, volume keys, and USB devices for programs (cameras, phones) come with the
-kernel's pull request before it.
-
-## What is finished and may not be on main
-
-Branch `claude/project-thread-e5yw0n` is a store and must not be merged as it is: the parents of
-its commits are the branches, and its `handover/` has scripts and translations that go with them.
-Fetch it, then `git branch NAME COMMIT`.
-
-| Branch | Commit | On top of | What it is |
-| ------ | ------ | --------- | ---------- |
-| `jpeg-eighth` | 126eb1013 | main | Large JPEGs at an eighth of their size. One commit, also given to the films |
-| `usb-folders` | 29b1a3575 | network folders 1c6ae7e67 | `omg-folder open usb://1-6`: only the last commit counts, the one below it is tools/usb |
-| desktop part | `handover/usb-desktop` | the same | Cameras and phones in the file manager: patches and the order to apply them |
-| `usb-print-next` | 044eac61a | network folders, printing | Printers on USB without a driver (IPP over USB). Then run `handover/usb-print/system.py` |
-| `scan` | 6a0c935c8 | `usb-print-next` | Scanning (eSCL) on the network and on USB, with a window |
-
-Each has a README there with its commits, which of them to drop, and what was tested. They need
-`tools/folders`, `tools/print`, help pages and `tools/lang` first. `handover/fill.py` puts the
-translations back into the .po files when a rebase has shaken them.
+No camera, phone, printer or scanner was ever near the last three. The imitated ones behave oddly in
+the ways that libmtp, libgphoto2, ipp-usb and sane-airscan make allowances for. When a real one
+does something new, teach it to the imitation first: `tests/fixtures/os/usb_media.omg` and
+`usb_printer.omg`, `tests/print/printer.omg`, `tests/scan/scanner.omg`.
 
 ## Making the stick's files
 
@@ -100,6 +89,13 @@ Nobody but the owner of a stick writes to it, and it is not a release: both were
   it, and packets that a hub or a half-done piece still holds when a transfer is stopped.
 - Do not commit cryptsetup's test disks (GPL) or programs of Ubuntu that the checks by hand use.
 
+- Cameras and phones: never believe the number of a file after an error or after a card was changed.
+  Phones without Android's additions take a file only as a whole, when it is closed, so an
+  original may go only after `close` has said yes. A folder with something in it that the device
+  does not describe is not empty.
+- Printers say no with HTTP 200, and scanners with 409, which means busy or no paper: ask for the
+  state. One cable has a few lanes, and nobody can hang up on it (`tools/print/usb/lane.omg`).
+
 ## Traps in tests
 
 - A disk started from UEFI in QEMU: give the variables a writable copy as pflash. With `-bios`
@@ -123,5 +119,6 @@ Nobody but the owner of a stick writes to it, and it is not a release: both were
 3. Sound over USB on the older controllers (transfers that keep time: `eh_open` and the others
    refuse kind 1), and interrupts for them instead of asking a hundred times a second.
 4. USB 3 hubs, Intel VMD, updates from the network.
-5. Left out on purpose: writing to NTFS and to disks of Linux, shrinking partitions of others,
+5. Scanners that want a password, copying (scan, then print), old printers that need a driver.
+6. Left out on purpose: writing to NTFS and to disks of Linux, shrinking partitions of others,
    installing beside another system on an MBR disk.
