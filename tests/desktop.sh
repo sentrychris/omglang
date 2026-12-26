@@ -85,6 +85,9 @@ else
 
     assert_eq "where a new window goes" "$(cat tests/desktop/places.expected)" \
         "$("$OMG_NATIVE" tests/desktop/places.omg 2>&1)"
+    mkdir -p "$DT/shown/sys/class/graphics/fb0" "$DT/shown/dev/input"
+    assert_eq "parts of the picture get to their places on the screen" "$(printf '[0, 0]\n0')" \
+        "$("$OMG_NATIVE" tests/desktop/presents.omg "$DT/shown" 2>&1)"
 
     # this one waits most of the time
     dt_run silent "$DT/server" &
@@ -174,6 +177,10 @@ else
     # byte 1664 * y + 4 * x: the bare screen, the window, the end of the last row
     assert_eq "the picture is where the screen is" "a56e3bff 40802000 499136" \
         "$(dt_bytes $((1664 * 5 + 20))) $(dt_bytes $((1664 * 120 + 800))) $(wc -c < "$DT/dev/fb0")"
+
+    # Its pixels are not packed, so the first one is at byte 49, red first.
+    assert_eq "a picture of it is saved" "PNG 400 300 3b6ea5" \
+        "$(head -c 4 "$DT/screen.png" | tail -c 3)$(od -An -tu2 --endian=big -j 18 -N 2 "$DT/screen.png" | tr -s ' ')$(od -An -tu2 --endian=big -j 22 -N 2 "$DT/screen.png" | tr -s ' ') $(od -An -tx1 -j 49 -N 3 "$DT/screen.png" | tr -d ' ')"
 
     # One that was killed leaves its socket there, and the next one of the
     # same number has to get past it.
