@@ -575,6 +575,8 @@ if [ "$(br fonts)" = "found" ]; then
         "$(tr -d '\r' < tests/browser/want/js-matches.txt)" "$(br_page tests/browser/pages/js/matches.html)"
     assert_eq "capitals of single languages, names of languages, normal forms, which name comes first, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-letters.txt)" "$(br_page tests/browser/pages/js/letters.html)"
+    assert_eq "innerText of 157 small pages and 795 made up at random, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-inner.txt)" "$(br_page tests/browser/pages/js/inner.html)"
     assert_eq "URL, links and location, as in Chromium" "$(tr -d '\r' < tests/browser/want/js-addresses.txt)" \
         "$(br_page --proxy 127.0.0.1:$BR_PORT http://www.example.com/page/addresses.html)"
     assert_eq "XMLHttpRequest: its events, its answers and its mistakes, as in Chromium" "$(tr -d '\r' < tests/browser/want/js-older.txt)" \
