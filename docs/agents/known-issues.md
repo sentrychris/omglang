@@ -114,8 +114,6 @@ Planned work, with its order and size, is in
 
 - HTTP server: TLS, HTTP/2, WebSockets, compression, more than one
   core.
-- Video: smooth playback above 640x360, fragmented MP4, macOS.
-- Browser: text in SVG, WebP, HTTP/2, animations, `@font-face`, IPv6; BigInt,
+- Video: smooth playback above 640x360, fragmented MP4.
+- Browser: text in SVG, HTTP/2, animations, `@font-face`, IPv6; BigInt,
   Intl.
-
-A machine-code back end for ARM64 or macOS is not planned.
