@@ -1,0 +1,203 @@
+# tools/os/kernel/supply.omg
+#
+# /sys/class/power_supply: the batteries and the mains (raw-mode x86-64). The kernel does
+# not know them, a program does (acpidev.omg), and hands over for each what Linux has in
+# the file "uevent" of its directory:
+#
+#   POWER_SUPPLY_NAME=BAT0
+#   POWER_SUPPLY_TYPE=Battery
+#   POWER_SUPPLY_STATUS=Discharging
+#   POWER_SUPPLY_CAPACITY=87
+#
+# On Linux each of these lines is a file of its own as well, "type", "status" and
+# "capacity", and so it is here.
+
+alloc SUPPLY_MOST      := 16
+alloc SUPPLY_NAME      := 32              # the longest name, with a zero
+
+alloc Supply := __layout({
+    next: "Supply",
+    len: 8,                     # of the text, which is behind this
+    name: [1, SUPPLY_NAME]
+})
+
+alloc supply_all       := 0
+alloc supply_count     := 0
+
+proc supply_text(s) { return s + __sizeof(Supply) }
+
+# How long the first word or name at `at` is: up to `stop`, the end of the line or the text.
+proc supply_word(at, stop) {
+    alloc n := 0
+    loop __peek8(at + n) != stop and __peek8(at + n) != 10 and __peek8(at + n) != 0 { n += 1 }
+    return n
+}
+
+# "BAT0", and from the next line on what it says; there is always a zero at the end.
+# Nothing more: it is gone.
+proc supply_set(at) {
+    alloc n := supply_word(at, 32)
+    if n == 0 or n >= SUPPLY_NAME { return 0 - EINVAL }
+    alloc i := 0
+    loop i < n {
+        # Letters, digits, "-", ".", "_" and ":", but no "." at the beginning: it is a name of a directory.
+        alloc c := __peek8(at + i)
+        alloc good := (c >= 48 and c <= 58) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 or c == 45
+        if good == 0 and (c != 46 or i == 0) { return 0 - EINVAL }
+        i += 1
+    }
+    alloc text := at + n
+    if __peek8(text) == 10 { text += 1 } elif __peek8(text) != 0 { return 0 - EINVAL }
+    alloc len := cstr_len(text)
+    alloc fresh := 0
+    if len > 0 {
+        fresh := Supply(kmalloc(__sizeof(Supply) + len + 1))
+        if fresh == 0 { return 0 - ENOMEM }
+        __memcpy(fresh.name, at, n)
+        __poke8(fresh.name + n, 0)
+        __memcpy(supply_text(fresh), text, len + 1)
+        fresh.len := len
+    }
+    alloc flags := hal_irq_save()
+    # In place of the one with this name, or behind all others.
+    alloc from := __addr(supply_all)
+    loop __peek64(from) != 0 {
+        if supply_is(__peek64(from), at, n) != 0 { break }
+        from := __peek64(from)                  # where its `next` is
+    }
+    alloc old := Supply(__peek64(from))
+    if fresh != 0 and old == 0 and supply_count >= SUPPLY_MOST {
+        hal_irq_restore(flags)
+        kfree(fresh)
+        return 0 - ENOSPC
+    }
+    alloc next := old == 0 ? 0 : old.next
+    if fresh != 0 {
+        fresh.next := next
+        next := fresh
+        supply_count += 1
+    }
+    __poke64(from, next)
+    if old != 0 { supply_count -= 1 }
+    hal_irq_restore(flags)
+    return kfree(old) * 0
+}
+
+proc supply_is(s, name, n) {
+    s := Supply(s)
+    return __memcmp(s.name, name, n) == 0 and __peek8(s.name + n) == 0
+}
+
+# All of them are gone, with the program that knew them.
+proc supply_none() {
+    alloc flags := hal_irq_save()
+    alloc s := Supply(supply_all)
+    supply_all := 0
+    supply_count := 0
+    hal_irq_restore(flags)
+    loop s != 0 {
+        alloc next := s.next
+        kfree(s)
+        s := next
+    }
+    return 0
+}
+
+# === As Files ===============================================================
+
+# These with interrupts off, for as long as what they return is used.
+proc supply_nth(i) {
+    alloc s := Supply(supply_all)
+    loop s != 0 and i > 0 {
+        s := s.next
+        i -= 1
+    }
+    return s
+}
+
+# The place of the one with the name at `name`, `n` bytes long, or -1.
+proc supply_find(name, n) {
+    alloc flags := hal_irq_save()
+    alloc s := Supply(supply_all)
+    alloc i := 0
+    loop s != 0 {
+        if supply_is(s, name, n) != 0 { break }
+        s := s.next
+        i += 1
+    }
+    hal_irq_restore(flags)
+    return s == 0 ? -1 : i
+}
+
+proc supply_name(i, out) {
+    alloc flags := hal_irq_save()
+    alloc s := Supply(supply_nth(i))
+    if s != 0 { cstr_copy(out, s.name, SUPPLY_NAME) }
+    hal_irq_restore(flags)
+    return s != 0
+}
+
+# Line number `i` of its text that is a file: where its name starts there, or 0. The name of
+# the battery itself is none.
+proc supply_line(s, i) {
+    alloc at := supply_text(s)
+    loop __peek8(at) != 0 {
+        if cstr_starts_omg(at, "POWER_SUPPLY_") and cstr_starts_omg(at, "POWER_SUPPLY_NAME=") == 0 {
+            if i == 0 { return at + 13 }
+            i -= 1
+        }
+        at += supply_word(at, 0)
+        if __peek8(at) == 10 { at += 1 }
+    }
+    return 0
+}
+
+proc supply_small(c) { return c >= 65 and c <= 90 ? c + 32 : c }
+
+# File number `f` in the directory of battery `i`: its name, or 0 when there are no more.
+proc supply_file(i, f, out) {
+    if f == 0 { return cstr_copy_omg(out, "uevent", 16) * 0 + DIRENT_FILE }
+    alloc flags := hal_irq_save()
+    alloc s := supply_nth(i)
+    alloc at := s == 0 ? 0 : supply_line(s, f - 1)
+    if at != 0 {
+        alloc n := min2(supply_word(at, 61), 63)
+        __poke8(out + n, 0)
+        loop n > 0 {
+            n -= 1
+            __poke8(out + n, supply_small(__peek8(at + n)))
+        }
+    }
+    hal_irq_restore(flags)
+    return at == 0 ? 0 : DIRENT_FILE
+}
+
+# What is in the file `name` of battery `i`.
+proc supply_say(t, i, name) {
+    alloc room := text_room(t, PAGE_SIZE)       # all that there can be: with interrupts on
+    if room == 0 { return 0 - ENOMEM }
+    alloc r := 0 - ENOENT
+    alloc flags := hal_irq_save()
+    alloc s := Supply(supply_nth(i))
+    if s != 0 and cstr_eq_omg(name, "uevent") {
+        text_bytes(t, supply_text(s), s.len)
+        r := 0
+    } elif s != 0 {
+        alloc f := 0
+        alloc at := supply_line(s, 0)
+        loop at != 0 {
+            alloc n := 0
+            loop __peek8(name + n) != 0 and __peek8(name + n) == supply_small(__peek8(at + n)) { n += 1 }
+            if __peek8(name + n) == 0 and __peek8(at + n) == 61 {
+                text_bytes(t, at + n + 1, supply_word(at + n + 1, 0))
+                text_char(t, 10)
+                r := 0
+                break
+            }
+            f += 1
+            at := supply_line(s, f)
+        }
+    }
+    hal_irq_restore(flags)
+    return r
+}

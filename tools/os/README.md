@@ -283,6 +283,9 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/notify.omg`](kernel/notify.omg) | Telling programs what happens to files (inotify) |
 | [`tools/os/kernel/pty.omg`](kernel/pty.omg) | Pseudo-terminals: echo, line editing, Ctrl+C, Ctrl+Z and Ctrl+D between a terminal emulator and the programs in it |
 | [`tools/os/kernel/dev.omg`](kernel/dev.omg) | The names in `/dev`, and the simple devices |
+| [`tools/os/kernel/rawio.omg`](kernel/rawio.omg) | Registers of devices for programs that look after hardware: `/dev/port`, `/dev/mem` and the configuration of PCI devices |
+| [`tools/os/kernel/acpidev.omg`](kernel/acpidev.omg) | `/dev/acpi`: buttons, events and the lock of the firmware, for the program that runs the procs in its tables |
+| [`tools/os/kernel/supply.omg`](kernel/supply.omg) | `/sys/class/power_supply`: batteries and mains, as that program tells |
 | [`tools/os/kernel/screen.omg`](kernel/screen.omg) | The screen as a file, and who has it: the console or a program |
 | [`tools/os/kernel/memfs.omg`](kernel/memfs.omg) | `/dev/shm`: files that are only in memory |
 | [`tools/os/kernel/fuse.omg`](kernel/fuse.omg) | Volumes that a program looks after, and waiting for what it says |
@@ -297,6 +300,8 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/counters.omg`](kernel/counters.omg) | And about what has happened there how often, for `netstat -s`, `nstat` and `ss -s` |
 | [`tools/os/kernel/sysctl.omg`](kernel/sysctl.omg) | The settings of the network that root can change in `/proc/sys/net` |
 | [`tools/os/kernel/listing.omg`](kernel/listing.omg) | The directories of all these files |
+| [`tools/os/kernel/sysfs.omg`](kernel/sysfs.omg) | Directories in `/sys` with an entry for each table of the firmware, battery and PCI device |
+| [`tools/os/kernel/pcilist.omg`](kernel/pcilist.omg) | What `lspci` reads: the files of each PCI device, and how much memory it has |
 | [`tools/os/kernel/local.omg`](kernel/local.omg) | Sockets between programs on the same machine |
 | [`tools/os/kernel/rights.omg`](kernel/rights.omg) | Open files that programs hand to each other through these, and who has sent something |
 | [`tools/os/kernel/local_msg.omg`](kernel/local_msg.omg) | Those of these sockets that keep messages apart |
@@ -530,6 +535,8 @@ With HD Audio or a sound card on USB a program plays sound by writing samples to
 - 170 milliseconds fit into it. Then a write waits, or fails with `EAGAIN` if the file was opened with `O_NONBLOCK`; `poll` says when there is room again. `SNDCTL_DSP_GETODELAY` tells how much has not been heard yet, and so does `delay` in `/proc/asound/card0/pcm0p/sub0/status`, for programs that cannot use `ioctl`.
 - Closing it does not wait, and what is left is still played. There is no recording and no `/dev/mixer`. The Sound Blaster 16 plays only the kernel's own notes, so without one of the others the file does not exist.
 - Each card has a file: the first is `/dev/dsp`, the next `/dev/dsp1`, up to four. `/proc/asound/cards` lists them. A card keeps its number while it is there; one that is plugged in gets the lowest that is free. When one is pulled out while a program plays on it, `write` fails with `ENODEV`, and the program has to open another. The sound server does that for all the others. More about [cards on USB](#headsets-and-loudspeakers-on-usb).
+
+Programs can look after hardware, as root. `/dev/port` and `/dev/mem` have the registers of devices, as on Linux: a read or write of 1, 2, 4 or 8 bytes is one access of this size, and the memory of programs and the kernel is not in there. `/sys/bus/pci/devices` has the PCI devices, so that Debian's `lspci` works unmodified, and `/sys/firmware/acpi/tables` the tables of the firmware. The procs in these tables, which know how the lid, the battery and the keys of a notebook are wired, are not run by the kernel but by a program (`tools/power`). `/dev/acpi` is for this program: it says when somebody presses the power button and when an event comes that the program has asked for, and takes what `/sys/class/power_supply` is to say about batteries. The top of [`acpidev.omg`](kernel/acpidev.omg) has the details. When nobody has it open, the power button switches the machine off.
 
 `/dev/watchdog` restarts the machine when nobody has written to it for a minute, as on Linux. It runs from the moment that a program opens it, only one can, and it stops when the last thing written before the file is closed is a `V`. For a system [on trial](update/README.md) it runs from the start.
 

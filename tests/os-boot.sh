@@ -333,7 +333,13 @@ for osb_p in uthreads uepoll ufine ucpu ushares ulocks urest unames ufds ufifo u
     osb_add+=(--add "$OSB_W/$osb_p=bin/$osb_p")
 done
 osb_build=$("$OSB_W/build_os" "${osb_add[@]}" "$OSB_W/same" 2>&1)
-assert_contains "and with threads, and calls that programs seldom make" "30 files" "$osb_build"
+assert_contains "and with threads, and calls that programs seldom make" "34 files" "$osb_build"
+
+# With one that looks after hardware, for that of osb_part_acpi.
+{ cat tests/fixtures/os/rawlib.omg; tail -n +2 tests/fixtures/os/ufirmware.omg; } > "$OSB_W/ufirmware.omg"
+"$OMG_NATIVE" --build --raw "$OSB_W/ufirmware.omg" "$OSB_W/ufirmware" >/dev/null 2>&1
+osb_build=$("$OSB_W/build_os" --add "$OSB_W/ufirmware=bin/ufirmware" "$OSB_W/firmware" 2>&1)
+assert_contains "and with a program for hardware on it" "11 files" "$osb_build"
 
 # And with a program that takes the place of /bin/init, for the one of osb_first.
 { cat tests/fixtures/os/rawlib.omg; tail -n +2 tests/fixtures/os/uinit.omg; } > "$OSB_W/uinit.omg"
@@ -2972,6 +2978,19 @@ osb_type "shutdown"
 osb_wait '^\[OMG-OS\] This machine did not switch itself off'
 assert_eq "and says when it cannot switch itself off" "0" "$?"
 osb_stop
+
+osb_start firmware "$OSB_W/firmware.img" -snapshot -M pc -fw_cfg "name=opt/omgos/cmdline,string=console=serial"
+osb_wait '^\[OMG-OS\] Desktop ready'
+osb_type "ufirmware"
+osb_wait '^\[TERM\] press$' && osb_monitor "system_powerdown"
+osb_wait '^\[TERM\] plug$' && osb_monitor "device_add e1000,id=one"
+osb_wait '^\[TERM\] plug another$' && osb_monitor "device_add e1000,id=two"
+osb_wait '^\[TERM\] events done$'
+osb_log="$OSB_LOG"
+assert_eq "a program can look after hardware: registers, tables, events, batteries" \
+    "$(cat tests/fixtures/os/ufirmware.expected)" "$(osb_shown ufirmware)"
+osb_monitor "system_powerdown"
+osb_off "and when it has ended, the power button is the kernel's again"
 }
 
 # === Network cards ==========================================================
