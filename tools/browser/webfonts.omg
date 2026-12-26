@@ -1,0 +1,507 @@
+;;;omg
+
+# tools/browser/webfonts.omg
+#
+# The font that a text is written in: those that a page brings along (@font-face, and
+# `new FontFace()` in scripts), those of the system, and which of them has each letter.
+#
+#     webfonts.declare(rules, added)     # which fonts the page has, see below
+#     alloc f := webfonts.pick(families, size, look)
+#     font.measure(f, cps, 0, n)         # f is what the procs of draw/font.omg take
+#     webfonts.take_wanted()             # what has to be fetched for the texts laid out so far
+#     webfonts.settle(face, got)         # here it is, or false
+#     webfonts.turn()                    # another number whenever texts may look otherwise
+#
+# A family of a page may have many files: for bold and leaning letters, for wide and narrow
+# ones, and for some characters each (unicode-range). The first three are chosen once for a
+# text, by the rules of CSS Fonts 4 ("font matching"), and the last for each letter. A file
+# is only fetched when there is a letter to be written in it. Until it has come the next
+# font that has the letter stands in.
+
+import "descriptors.omg" as descriptors
+import "grammar.omg" as grammar
+import "url.omg" as url
+import "util.omg" as u
+import "../draw/font.omg" as font
+
+# How a text wants to look. `slope` is in degrees, 14 for italic; `sliding` what
+# font-variation-settings says, or "normal"; `makes_bold` and `makes_lean` whether that may be
+# made up when a font lacks it (font-synthesis); `optical` is font-optical-sizing.
+alloc PLAIN := {weight: 400, slope: 0, width: 100, sliding: "normal", makes_bold: true, makes_lean: true, optical: true}
+
+alloc BOLD := 600                # from here on letters are bold
+alloc SPACE := 32
+alloc MOST_KEPT := 400           # fonts at a size
+
+alloc families := {}             # name in small letters -> its faces, the last one counts first
+alloc by_id := {}                # the faces that rules have declared, in their order
+alloc known := ""                # what they were made from
+alloc wanted := []
+alloc made := {}                 # what pick() worked out before
+alloc turns := 1
+alloc heard := proc(face) { return false }    # who wants to know that a face has another state
+
+proc turn() { return turns }
+
+proc listen(f) { heard := f }
+
+# What a face holds that needs no fetching, because it stands in the page or is known from
+# before: "later" when it does. It is asked in the middle of a layout.
+alloc at_hand := proc(face) { return "later" }
+
+proc begin(f) { at_hand := f }
+
+proc is_waiting() { return length(wanted) > 0 }
+
+# Texts may look otherwise from now on.
+proc change() {
+    turns += 1
+    made := {}
+}
+
+# --- the faces of a page --------------------------------------------------------------------------
+
+# A face from what a rule or a script says of it: `says` has the texts of
+# descriptors.text() by name, `base` is what addresses start from, `family` the name.
+proc face_of(says, base, family) {
+    return understand({
+        says: says, base: base, family: family,
+        sources: descriptors.sources(has_key(says, "src") ? says["src"] : ""), at: 0,
+        state: "unloaded",       # "loading", "loaded" or "error"
+        face: false,             # what draw/font.omg has read
+        object: 0                # the FontFace of scripts, see fontset.omg
+    })
+}
+
+# What is said of the face has another meaning now.
+proc understand(face) {
+    alloc says := face.says
+    proc said(name, usual) { return has_key(says, name) ? says[name] : usual }
+    alloc weight := said("font-weight", "normal")
+    alloc slope := said("font-style", "normal")
+    alloc width := said("font-stretch", "normal")
+    alloc ranges := said("unicode-range", false)
+    alloc spans := [descriptors.span("font-weight", weight), descriptors.span("font-style", slope), descriptors.span("font-stretch", width)]
+    face.weight := spans[0]
+    face.slope := spans[1]
+    face.width := spans[2]
+    face.ranged := length([1 for span in spans if span[0] != span[1]]) > 0
+    # what nobody has said is up to the font
+    face.free := {wght: weight == "auto" or not has_key(says, "font-weight"), slnt: slope == "auto" or not has_key(says, "font-style"), wdth: width in ["auto", "normal"]}
+    face.ranges := ranges == false ? false : descriptors.ranges(ranges)
+    face.adjust := descriptors.share(said("size-adjust", "100%"))
+    face.asc := descriptors.share(said("ascent-override", "normal"))
+    face.desc := descriptors.share(said("descent-override", "normal"))
+    face.gap := descriptors.share(said("line-gap-override", "normal"))
+    face.sliding := said("font-variation-settings", "normal")
+    return face
+}
+
+# The name of a family in a style, as it is looked for
+proc key_of(name) { return u.lower(descriptors.meant(name)) }
+
+# The page has these rules, each {says: texts as they stand in the sheet, base}, and the faces
+# `added` by scripts. Those that it had before stay as they are.
+proc declare(rules, added) {
+    alloc now := {}
+    alloc ids := []
+    for rule in rules {
+        alloc says := {}
+        for name, said in rule.says {
+            alloc text := name in descriptors.FACE ? descriptors.text(name, said) : false
+            if text != false {
+                says[name] := text
+            }
+        }
+        if not has_key(says, "font-family") or not has_key(says, "src") {
+            continue
+        }
+        alloc id := rule.base + "\n" + list_join([f"{name}: {text}" for name, text in says], "\n")
+        loop has_key(now, id) {
+            id += "\n"           # (two may say the same)
+        }
+        now[id] := has_key(by_id, id) ? by_id[id] : face_of(says, rule.base, descriptors.meant(says["font-family"]))
+        append(ids, id)
+    }
+    by_id := now
+    others := added
+    arrange()
+    alloc is_known := f"{list_join(ids, "\n\n")}\n{list_join([f"{face.object}" for face in added], " ")}"
+    if is_known != known {
+        known := is_known
+        change()
+    }
+}
+
+alloc others := []               # the faces of scripts
+
+# All that there are: first those of rules
+proc listed() { return [face for id, face in by_id] + others }
+
+proc of_rules() { return [face for id, face in by_id] }
+
+proc arrange() {
+    alloc out := {}
+    for face in listed() {
+        alloc name := u.lower(face.family)
+        if not has_key(out, name) {
+            out[name] := []
+        }
+        append(out[name], face)
+    }
+    families := out
+}
+
+# A script says other things of a face.
+proc changed(face) {
+    understand(face)
+    arrange()
+    change()
+}
+
+proc forget() {
+    families := {}
+    by_id := {}
+    others := []
+    known := ""
+    wanted := []
+    heard := proc(face) { return false }
+    change()
+}
+
+# The faces of a family that fit a look best and have one of these characters, in their
+# order; false when the page has no such family.
+proc suited(name, look, cps) {
+    alloc key := key_of(name)
+    if grammar.is_said_in_quotes(name) or not has_key(families, key) {
+        return false
+    }
+    return [face for face in fitting(families[key], look)[::-1] if length([1 for cp in cps if is_in(face, cp)]) > 0]
+}
+
+# --- which of them fit best --------------------------------------------------------------------------
+
+# How far a face with the widths from a to b is from the width r; `ends` has the smallest
+# and the largest that the family has. What lies on the wrong side is further than all of
+# them on the right one.
+proc width_off(r, span, ends) {
+    alloc [a, b] := span
+    if a <= r and r <= b {
+        return 0
+    }
+    if r > 100 {
+        return a > r ? a - r : u.max(r, ends[1]) - b
+    }
+    return b < r ? r - b : a - u.min(r, ends[0])
+}
+
+proc weight_off(r, span, ends) {
+    alloc [a, b] := span
+    if a <= r and r <= b {
+        return 0
+    }
+    if r >= 400 and r <= 500 {
+        # first up to 500, then lighter ones, then bolder ones
+        return a > r and a <= 500 ? a - r : b < r ? 500 - b : a - u.min(r, ends[0])
+    }
+    if r < 400 {
+        return b < r ? r - b : a - u.min(r, ends[0])
+    }
+    return a > r ? a - r : u.max(r, ends[1]) - b
+}
+
+proc slope_off(r, span, ends) {
+    alloc [a, b] := span
+    if a <= r and r <= b {
+        return 0
+    }
+    if r < 0 {
+        return slope_off(0 - r, [0 - b, 0 - a], [0 - ends[1], 0 - ends[0]])
+    }
+    if r >= LEANING {
+        return a > r ? a - r : u.max(r, ends[1]) - b
+    }
+    return b >= 0 and b < r ? r - b : a > r ? a : u.max(r, ends[1]) - b
+}
+
+alloc LEANING := 14
+
+# The faces of a family for a look, the ones that count first in front: all have the same
+# weights, widths and slopes. When others fit just as well, the ones declared last are it.
+proc fitting(faces, look) {
+    proc ends(name) {
+        alloc low := faces[0][name][0]
+        alloc high := faces[0][name][1]
+        for face in faces {
+            low := u.min(low, face[name][0])
+            high := u.max(high, face[name][1])
+        }
+        return [low, high]
+    }
+    alloc [widths, slopes, weights] := [ends("width"), ends("slope"), ends("weight")]
+    alloc best := []
+    alloc off := false
+    for face in faces {
+        alloc its := [width_off(look.width, face.width, widths), slope_off(look.slope, face.slope, slopes), weight_off(look.weight, face.weight, weights)]
+        if off != false and (its[0] > off[0] or its[0] == off[0] and (its[1] > off[1] or its[1] == off[1] and its[2] > off[2])) {
+            continue
+        }
+        if length(best) > 0 and (its != off or face.weight != best[0].weight or face.slope != best[0].slope or face.width != best[0].width) {
+            best := []
+        }
+        off := its
+        append(best, face)
+    }
+    return best[::-1]
+}
+
+proc is_in(face, cp) {
+    if face.ranges == false {
+        return true
+    }
+    for [a, b] in face.ranges {
+        if cp >= a and cp <= b {
+            return true
+        }
+    }
+    return false
+}
+
+proc clamped(v, span) { return u.max(span[0], u.min(span[1], v)) }
+
+# The numbers in "\"wght\" 500, \"wdth\" 80"
+proc settings(said, out) {
+    if said != "normal" {
+        for part in type_of(said) == 5 ? said[1] : u.split(said, ",") {
+            part := u.trim(part)
+            out[part[1:5]] := descriptors.amount(part[7:])[0]
+        }
+    }
+    return out
+}
+
+# A face at a size, in the look that is wanted as far as it has it.
+proc sized(face, px, look) {
+    px *= face.adjust
+    alloc its := face.face
+    if length(its.axes) > 0 {
+        alloc values := {
+            wght: face.free.wght ? look.weight : clamped(look.weight, face.weight), wdth: face.free.wdth ? look.width : clamped(look.width, face.width),
+            slnt: 0 - (face.free.slnt ? look.slope : clamped(look.slope, face.slope))
+        }
+        if look.optical {
+            values["opsz"] := px
+        }
+        its := font.at(its, settings(look.sliding, settings(face.sliding, values)))
+    }
+    proc slides(tag) { return face.free[tag] and length([1 for axis in its.axes if axis[0] == tag]) > 0 }
+    alloc bold := look.makes_bold and not face.ranged and look.weight >= BOLD and face.weight[1] < BOLD and not slides("wght")
+    alloc lean := look.makes_lean and not face.ranged and look.slope != 0 and face.slope[1] == 0 and not slides("slnt")
+    alloc f := font.sized(its, px, bold, lean)
+    if face.asc == false and face.desc == false and face.gap == false {
+        return f
+    }
+    alloc asc := face.asc == false ? f.asc : floor(face.asc * px + 0.5)
+    alloc desc := face.desc == false ? f.desc : floor(face.desc * px + 0.5)
+    alloc gap := face.gap == false ? f.line - f.asc - f.desc : floor(face.gap * px + 0.5)
+    return {**f, asc: asc, desc: desc, line: asc + desc + gap}
+}
+
+# --- the font of a text -------------------------------------------------------------------------------
+
+# What a text with these families is written in: something for the procs of draw/font.omg,
+# with `far`, the characters that another font has, each with that font.
+proc pick(names, px, look) {
+    alloc key := f"{list_join(names, ",")}|{px}|{look.weight}|{look.slope}|{look.width}|{look.sliding}|{look.makes_bold}{look.makes_lean}{look.optical}"
+    if has_key(made, key) {
+        return made[key]
+    }
+    if length(made) > MOST_KEPT {
+        made := {}
+    }
+    made[key] := compose(names, px, look, true)
+    return made[key]
+}
+
+# A quiet look: the font that there is by now, for who only wants to know how large its
+# letters are.
+proc glance(names, px) { return compose(names, px, PLAIN, false) }
+
+proc compose(names, px, look, asks) {
+    alloc bold := look.weight >= BOLD
+    alloc lean := look.slope != 0
+    alloc chain := []                # each [faces, fonts for them], or one font of the system
+    alloc first := false             # the font that says how high a line is
+    for name in names {
+        # (serif without quotes is no name)
+        alloc key := key_of(name)
+        if not grammar.is_said_in_quotes(name) and has_key(families, key) {
+            alloc faces := fitting(families[key], look)
+            append(chain, [faces, [false for face in faces]])
+            for i, face in faces {
+                if first == false and face.state != "error" and is_in(face, SPACE) {
+                    if font_for(chain[length(chain) - 1], i, px, look, asks) {
+                        first := chain[length(chain) - 1][1][i]
+                    }
+                    if face.state != "error" {
+                        break
+                    }
+                }
+            }
+        } else {
+            alloc got := font.family(name, bold, lean)
+            if got != false {
+                alloc f := font.sized(got[0], px, got[1] and look.makes_bold, got[2] and look.makes_lean)
+                append(chain, f)
+                first := first == false ? f : first
+            }
+        }
+    }
+    if first == false {
+        # nothing of all this: the one that pages have that ask for none
+        first := font.pick(["serif"], px, bold, lean)
+        if first == false {
+            return false
+        }
+        append(chain, first)
+    }
+    alloc far := {**{}}
+    return {
+        **first,
+        far: far,
+        others: proc(cp) {
+            alloc got := look_for(chain, cp == 0xA0 ? SPACE : cp, first, px, look, asks)
+            if got[0].face != first.face or got[0].px != first.px {
+                far[cp] := got[0]
+            }
+            return got
+        },
+        adv: list_repeat(-1, 128), advx: {}, gl: list_repeat(false, 128), glx: {}
+    }
+}
+
+# Is there a font for the face link[0][i]? It is asked for when nobody has yet.
+proc font_for(link, i, px, look, asks) {
+    alloc face := link[0][i]
+    if link[1][i] != false {
+        return true
+    }
+    if face.state == "loaded" {
+        link[1][i] := sized(face, px, look)
+        return true
+    }
+    if asks and face.state == "unloaded" {
+        face.state := "loading"
+        heard(face)
+        alloc got := at_hand(face)
+        if type_of(got) != 4 {
+            settle(face, got)
+            return got != false and font_for(link, i, px, look, asks)
+        }
+        append(wanted, face)
+    }
+    return false
+}
+
+# [the font that draws this character, the number of its outline there]
+proc look_for(chain, cp, first, px, look, asks) {
+    alloc waits := false
+    for link in chain {
+        if type_of(link) == 6 {
+            alloc g := font.glyph_index(link.face, cp)
+            if g != 0 {
+                return [link, g]
+            }
+            continue
+        }
+        for i, face in link[0] {
+            if not is_in(face, cp) {
+                continue
+            }
+            if font_for(link, i, px, look, asks) {
+                alloc g := font.glyph_index(link[1][i].face, cp)
+                if g != 0 {
+                    return [link[1][i], g]
+                }
+            } elif face.state != "error" {
+                waits := true
+            }
+        }
+    }
+    alloc face := first.face
+    if cp == 0x202F or cp == 0x2007 {
+        return [first, font.glyph_index(face, SPACE)]
+    }
+    if cp == 0x2011 {
+        return [first, font.glyph_index(face, 45)]
+    }
+    alloc other := font.fallback_for(cp, false)
+    if other != false {
+        return [font.sized(other, px, first.bold, first.italic), font.glyph_index(other, cp)]
+    }
+    # none has it: an empty box, but not while one that may have it is on its way
+    return [first, waits ? font.glyph_index(face, SPACE) : 0]
+}
+
+# --- fetching them -------------------------------------------------------------------------------------
+
+proc ask(face) {
+    if face.state == "unloaded" {
+        face.state := "loading"
+        append(wanted, face)
+        heard(face)
+    }
+}
+
+proc take_wanted() {
+    alloc out := wanted
+    wanted := []
+    return out
+}
+
+# What a face is to be made of next: ["url", address] or ["local", name]; false when there is
+# nothing more to be tried.
+proc next_source(face) {
+    if face.at >= length(face.sources) {
+        return false
+    }
+    alloc one := face.sources[face.at]
+    face.at += 1
+    return one[0] == "local" ? one : ["url", url.resolve(face.base, one[1])]
+}
+
+# A font has come, or there will be none.
+proc settle(face, got) {
+    face.face := got
+    face.state := got == false ? "error" : "loaded"
+    heard(face)
+}
+
+# Nobody has fetched it, because the page was stopped.
+proc put_off(face) {
+    face.at := 0
+    face.state := "unloaded"
+    heard(face)
+}
+
+alloc ENDINGS := [["bolditalic", true, true], ["boldoblique", true, true], ["bold", true, false], ["italic", false, true], ["oblique", false, true]]
+
+# The font of the system with exactly this name, such as "Liberation Serif Bold" or
+# "LiberationSerif-Bold", or false.
+proc local(name) {
+    alloc stem := u.replace(u.replace(u.lower(name), " ", ""), "-", "")
+    alloc bold := false
+    alloc lean := false
+    for [ending, b, i] in ENDINGS {
+        if u.ends_with(stem, ending) and not bold and not lean {
+            stem := stem[:length(stem) - length(ending)]
+            bold := b
+            lean := i
+        }
+    }
+    if u.ends_with(stem, "regular") {
+        stem := stem[:length(stem) - 7]
+    }
+    alloc got := font.own_family(stem, bold, lean)
+    return got == false or got[1] or got[2] ? false : got[0]
+}

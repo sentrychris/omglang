@@ -282,6 +282,8 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `menus.omg` | 200 | Which lines a menu has, and which of them are chosen. |
 | `counters.omg` | 920 | Numbers of lists and other counters, how they are written, quotation marks. |
 | `clips.omg` | 400 | Outlines that boxes are cut along. |
+| `webfonts.omg`, `descriptors.omg` | 790 | The fonts that a page brings along: what `@font-face` says of them, and which of them, or of the system's, has each letter of a text. |
+| `fontset.omg` | 510 | The same fonts for scripts: `FontFace`, `document.fonts`. |
 | `../draw/font.omg`, `shape.omg` | 1,930 | TrueType files: finding them, reading them, turning outlines into pixels. |
 | `../draw/image.omg`, `jpeg.omg`, `webp.omg` | 4,270 | PNG, JPEG, GIF and WebP decoders. |
 | `paint.omg`, `../draw/canvas.omg` | 4,070 | From boxes to a list of things to draw, and drawing them. |
@@ -306,7 +308,7 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `posts.omg` | 410 | Values that a page sends, and copies of them: `structuredClone()`, `MessageChannel`, `BroadcastChannel`, `postMessage()`. |
 | `happen.omg` | 580 | The kinds of events, what each of them carries, and how a script makes one. |
 | `subtle.omg` | 990 | `crypto.subtle`: the keys of scripts and what they may be used for. |
-| `around.omg` | 690 | What a window has around its document: `navigator`, `screen`, `performance`, `matchMedia()`, `document.fonts` and more. |
+| `around.omg` | 690 | What a window has around its document: `navigator`, `screen`, `performance`, `matchMedia()` and more. |
 | `rects.omg` | 110 | `DOMRect`: where something is, as scripts are told. |
 | `rows.omg` | 250 | Tables for scripts: rows, cells, `insertRow()` and the like. |
 | `checks.omg` | 650 | What is wrong with a field: `required`, `pattern`, `min`, dates, addresses. |
@@ -684,7 +686,7 @@ comes out a little different from other browsers.
 | | |
 | - | - |
 | Boxes | `display` (block, inline, inline-block, list-item, none, flex, inline-flex, grid, the table values, contents), `position` (static, relative, absolute, fixed, sticky), `float`, `clear`, `width`, `height`, their `min-` and `max-`, `box-sizing`, `margin`, `padding`, `border` and its parts, `inset` and `top` to `left`, `z-index`, `overflow`, `overscroll-behavior`, `scrollbar-width`, `visibility`, `aspect-ratio`, `clip-path` (`inset()`, `circle()`, `ellipse()`, `polygon()`, `rect()`, `xywh()`), `clip`, `pointer-events` |
-| Text | `font` and its parts, `line-height`, `color`, `text-align`, `text-indent`, `text-decoration`, `text-transform`, `letter-spacing`, `white-space`, `word-break`, `line-break`, `overflow-wrap`, `hyphens` (`auto` is as `manual`), `text-overflow`, `-webkit-line-clamp`, `vertical-align` |
+| Text | `font` and its parts (`font-variant` changes nothing), `font-stretch`, `font-synthesis`, `font-optical-sizing`, `font-variation-settings`, `line-height`, `color`, `text-align`, `text-indent`, `text-decoration`, `text-transform`, `letter-spacing`, `white-space`, `word-break`, `line-break`, `overflow-wrap`, `hyphens` (`auto` is as `manual`), `text-overflow`, `-webkit-line-clamp`, `vertical-align` |
 | Paint | `background` and `mask` with any number of layers and all their parts (pictures; `linear-`, `radial-` and `conic-gradient()`, repeating ones too, mixed `in` any space; `background-clip: text`; `mask-composite`), `border-radius` (each corner, also as an ellipse), `outline`, `box-shadow`, `text-shadow`, `filter` and `backdrop-filter` (every function but `url()`), `opacity`, `object-fit`, `object-position`, `image-rendering` |
 | Moves | `transform` (every function; what turns a box out of the page is seen from straight ahead, without perspective), `translate`, `rotate`, `scale`, `transform-origin`, `backface-visibility` |
 | Drawings | what SVG adds: `fill`, `stroke` and its parts, `clip-path: url()`, `mask`, `filter: url()`, `marker` and the others, from attributes and from style sheets |
@@ -867,9 +869,46 @@ that folder only.
 
 There is no hinting, and the browser does not use the kerning that
 `font.omg` can read. Fonts whose outlines are in the CFF format (most
-`.otf` files) are drawn too, with `cff.omg`. Of a font with a sliding
-weight the browser draws the usual one: `font.at` can give the others, but
-the browser does not ask it yet.
+`.otf` files) are drawn too, with `cff.omg`.
+
+### Fonts that a page brings along
+
+`webfonts.omg` has the faces that `@font-face` and `new FontFace()`
+declare. TrueType, OpenType, WOFF and WOFF2 files can be read; of the
+addresses under `src` the first is taken whose `format()` and `tech()`
+the browser knows and whose file is good, and `local()` finds a font of the
+system by its full name.
+
+A family may have many faces. The rules of CSS Fonts 4 choose among them:
+first by width, then by slope, then by weight, and what a face says of
+itself may be a span (`font-weight: 100 900`). If several say the same, the
+last one counts. Among those that are left each letter goes to one that has it in its
+`unicode-range`, and if none has, to the next family. A file is fetched when a
+letter is to be written in it and not before, so of a font in twenty pieces
+a page in English costs one. In the meantime the next font that has the letter stands in,
+whatever `font-display` says.
+
+A font with axes (`wght`, `wdth`, `slnt`, `opsz` and others) is drawn just as
+the style wants it, within the span that the face names;
+`font-variation-settings` has the last word. Without such axes bold and
+leaning letters are made from the plain ones, unless `font-synthesis` forbids
+it or the face is a bold one itself. `size-adjust` and the three `-override`s hold.
+
+Where `line-height` is `normal`, a line is as high as its fonts say, each
+part rounded to whole pixels, and higher when a letter comes from a font
+that needs more room.
+
+Fonts are asked for as other browsers do: with the origin of the
+page, and those of another site can only be used when their server says so
+(`Access-Control-Allow-Origin`). `font-src` of a `Content-Security-Policy`
+is obeyed. A page is loaded, for its scripts, when its fonts are there.
+
+Different from Chromium: a font that stands in the page itself (`data:`) or is known
+from before is there at once, not a moment later; a face keeps its
+`FontFace` when some other rule of its sheet changes; what a script changes
+of a face in use can be seen at once. There are no ligatures, so fonts that write
+a picture for a word (such as Material Icons) show the word; no colours in fonts;
+no `font-size-adjust`, `font-feature-settings` and `font-palette`.
 
 ## Pictures
 
@@ -1611,8 +1650,7 @@ suite is under [What has been run](#what-has-been-run).
   transitions; no `word-spacing`, `tab-size`, `caret-color`, `zoom`, colour or
   style of a line under text; not the units `lh`, `cap` and `cqw` and their
   relatives; no perspective; what is scaled up is enlarged as a
-  picture, letters too; no `@font-face` (letters come from the system's fonts);
-  no `border-image`; a background with `fixed` moves with its box; no
+  picture, letters too; no `border-image`; a background with `fixed` moves with its box; no
   `subgrid`, no text in columns (`column-count`), no vertical writing;
   `scroll-behavior`, `scroll-snap-type` and `scroll-margin` change
   nothing, scripts cannot scroll a text area or the lines of a menu, and

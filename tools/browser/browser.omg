@@ -59,6 +59,8 @@ import "charsets.omg" as charsets
 import "../lib/utf8.omg" as utf8
 import "../lib/clock.omg" as local
 import "../draw/font.omg" as font
+import "../draw/woff.omg" as woff
+import "webfonts.omg" as webfonts
 import "../draw/canvas.omg" as gfx
 import "html.omg" as html
 import "tree.omg" as tree
@@ -118,6 +120,7 @@ alloc sx := 0
 alloc sy := 0
 alloc doc_w := 0
 alloc doc_h := 0
+alloc fonts := {}              # key -> what woff.face() has read, or false
 alloc pictures := {}           # see picture_key: -> [w, h, data], or false for one that failed
 alloc details := {}            # uid -> the <details> of a <summary>
 alloc next_uid := 1
@@ -927,6 +930,7 @@ proc show_document(bytes, charset, address, policy, says, boxes) {
     tripped := ""
     js_on := false
     dom.leave()
+    webfonts.forget()
     sheet_cache := {}
     js_down := false
     rolling := {}
@@ -1174,11 +1178,17 @@ proc add_sheet(bytes, address, media, depth, policy, layer, set) {
     }
     css.set_base(address)
     css.add_sheet(bytes, 1, media, layer)
+    if policy != false {
+        heard[address] := policy
+    }
     return all
 }
 
+alloc heard := {}              # address of a sheet -> what others may hear of it, when it asks for a font
+
 proc load_styles() {
     css.reset()
+    heard := {}
     css.set_window(view_w(), view_h())
     css.set_scripts(may_script())
     if may_script() {
@@ -1192,6 +1202,7 @@ proc load_styles() {
         dom.tell_links(false)
     }
     css.set_base(base_url)
+    webfonts.declare(css.font_faces(), js_on ? dom.added_fonts() : [])
     shadow_styles(true)
     unstyled := halt
     return true
@@ -1499,8 +1510,86 @@ proc is_near(node) {
 # Where the page stands, for those that wait.
 proc place_of_page() { return f"{sx} {sy} {rolled_n} {laid_out}" }
 
+# Fetch the fonts that the page has for the texts on it. What is written in them may need
+# others in turn: another font has other letters.
+proc load_fonts() {
+    alloc rounds := 0
+    loop rounds < 8 and not halt and pending == false and running {
+        alloc list := webfonts.take_wanted()
+        if length(list) == 0 {
+            break
+        }
+        for face in list {
+            alloc got := get_font(face, false)
+            if got == false and (halt or pending != false or not running) {
+                webfonts.put_off(face)
+            } else {
+                webfonts.settle(face, got)
+            }
+        }
+        webfonts.change()
+        # (the styles too: how wide a "ch" is depends on the font)
+        reflow()
+        rounds += 1
+    }
+}
+
+# What the font file of a face holds, as draw/font.omg has it, or false. With `at_once` nothing
+# is fetched: "later" when that would have to be.
+proc get_font(face, at_once) {
+    loop not halt and pending == false and running {
+        alloc was := face.at
+        alloc one := webfonts.next_source(face)
+        if one == false {
+            return false
+        }
+        if one[0] == "local" {
+            alloc here := webfonts.local(one[1])
+            if here != false {
+                return here
+            }
+            continue
+        }
+        alloc where := one[1]
+        if where == "" {
+            continue
+        }
+        alloc w := ask_for("font", false)
+        w.mode := "cors"
+        w.credentials := "same-origin"
+        if has_key(heard, face.base) {
+            w.source := url.parse(face.base)
+            w.policy := heard[face.base]
+        }
+        alloc key := f"{site.is_web(w.page) ? site.origin(w.page) : url.without_frag(page_url)} {csp.about("font")} {where}"
+        if not has_key(fonts, key) {
+            if not u.starts_with(where, "data:") and not u.starts_with(where, "blob:") {
+                if at_once {
+                    face.at := was
+                    return "later"
+                }
+                set_status(f"Loading {where}")
+                tick()
+            }
+            alloc r := fetch(where, w)
+            if r.error == "stopped" {
+                return false
+            }
+            fonts[key] := r.status >= 200 and r.status < 300 ? woff.face(r.body) : false
+            if verbose {
+                emit f"font {where[:90]}: {r.status}, {length(r.body)} bytes, {fonts[key] != false}"
+            }
+        }
+        if fonts[key] != false {
+            return fonts[key]
+        }
+    }
+    return at_once ? "later" : false
+}
+
 # Fetch the pictures of the page, showing them as they come.
 proc load_pictures() {
+    load_fonts()
     pictures_due := false
     alloc changed := false
     alloc last := time_ms()
@@ -2096,7 +2185,7 @@ proc complete(again, scroll_to) {
         dom.finish_load()
         in_script -= 1
         js_refresh()
-        if pictures_due {
+        if pictures_due or webfonts.is_waiting() {
             load_pictures()
         }
         if not again and pending == false {
@@ -4409,7 +4498,7 @@ proc tick() {
     if js_on and busy == false and in_script == 0 and in_after == false {
         js_pump()
     }
-    if pictures_due and not js_on and whole and busy == false and in_after == false {
+    if (pictures_due or webfonts.is_waiting()) and not js_on and whole and busy == false and in_after == false {
         in_after := true
         load_pictures()
         set_status("")
@@ -4660,7 +4749,7 @@ proc js_settle() {
     # a script that has measured something has had the page laid out already
     js_refresh()
     keep_focus()
-    if pictures_due and halt == false and pending == false {
+    if (pictures_due or webfonts.is_waiting()) and halt == false and pending == false {
         load_pictures()
         if busy == false {
             set_status("")
@@ -5198,6 +5287,15 @@ proc js_look() {
     js_after()
 }
 
+# A script has given the page a font, or taken one away.
+proc js_fonts() {
+    if not unstyled {
+        webfonts.declare(css.font_faces(), dom.added_fonts())
+        layout_stale := true
+    }
+    js_after()
+}
+
 # A place for the localStorage of an origin, see profile.omg.
 proc js_storage(origin, make) { return profile.storage(origin, make) }
 
@@ -5206,7 +5304,7 @@ proc js_host() {
             history: js_history, history_length: js_history_length, name_window: js_name_window, window_name: js_window_name, reflow: js_reflow, sheet_text: js_sheet_text, restyle: js_restyle_host, rect: js_rect,
             view: js_view, scroll: js_scroll, show: show, rolled: js_rolled, roll: js_roll, title: js_set_title, cookie_get: js_cookie_get,
             cookie_set: js_cookie_set, storage: js_storage, log: js_log, alert: js_alert, focus: js_focus,
-            activate: js_activate, submit: js_submit, complain: complain, hit: js_hit, picture: js_picture, bring: js_bring, hide: js_hide, look: js_look, held: js_held, state: js_state}
+            activate: js_activate, submit: js_submit, complain: complain, hit: js_hit, picture: js_picture, bring: js_bring, hide: js_hide, look: js_look, fonts: js_fonts, held: js_held, state: js_state}
 }
 
 # --- start --------------------------------------------------------------------------------------
@@ -5324,6 +5422,7 @@ proc main() {
     }
     saving.set_folder(into != "" or shot != "" or dump ? into : saving.usual())
     JS_HOST := js_host()
+    webfonts.begin(proc(face) { return get_font(face, true) })
     css.lend(states.mark)
     mouse.begin({tell: js_event, live: js_live, view: proc() { return {x: sx, y: sy, top: BAR, keys: mods} }})
     css.set_may_count(proc(text, node) { return csp.may_run("attribute", text, node) })
@@ -5350,6 +5449,9 @@ proc main() {
                 continue
             }
             alloc w := dom.wait_ms()
+            if w < 0 and webfonts.is_waiting() and js_settle() {
+                continue              # (a script waits for a font)
+            }
             if w < 0 or time_ms() + w > until {
                 break
             }
