@@ -1,0 +1,356 @@
+# tools/os/kernel/guest.omg
+#
+# OMG OS as a guest on somebody's computer (raw-mode x86-64): it was started from a
+# stick, all of it is in memory, and it does not change the computer. See
+# docs/adr/0038.
+#
+# What that means is decided here and nowhere else: guest_may_write. The only disks
+# that take anything are the one in memory and, on the stick that the system was
+# started from, the volume that the firmware read it from. disk_io and disk_drive
+# (disk.omg) ask for every write, whoever wants it, and the drivers for disks inside a
+# computer ask once more before they make a command of it. The firmware's variables and
+# the clock on the mainboard are left alone too (efi.omg, walltime.omg), and programs do
+# not get a disk past its driver, neither on USB (usb_files.omg) nor by the registers of
+# what drives it (rawio.omg).
+#
+# This file also has what a loader for UEFI has to say that BootInfo has no room for,
+# and the disk in memory.
+
+# === What the Loader Says ===================================================
+#
+# A page behind the one with BootInfo. efi/loader.omg fills it in; a BIOS leaves
+# something else there, without the first eight bytes.
+
+alloc MORE_INFO        := DIRECT_BASE + 0x7000
+alloc MORE_MAGIC       := 0x45524F4D5F474D4F            # "OMG_MORE"
+alloc MI_STACK         := 0x08            # where the stack is, if not where a BIOS has it,
+alloc MI_STACK_TOP     := 0x10            # and its end
+alloc MI_LOG           := 0x18            # two places to keep the log in: klog.omg
+alloc MI_LOG_2         := 0x20
+alloc MI_GUEST         := 0x28            # 1: we are a guest
+alloc MI_LBA           := 0x30            # the volume on the stick: its first sector,
+alloc MI_SECTORS       := 0x38            # and how many there are, or 0 if nobody knows
+alloc MI_IMAGE         := 0x40            # the disk in memory: how many bytes it has,
+alloc MI_PIECE         := 0x48            # and how many each piece of it
+alloc MI_WORDS         := 0x100           # 256 bytes for the command line
+alloc MI_FIRST         := 0x200           # what the first sector of the volume said, 512 bytes
+alloc MI_PIECES        := 0x400           # where each piece is, 0 if it is all zeros
+alloc MI_PIECES_MAX    := 384
+
+alloc more_there       := 0
+alloc guest_on         := 0
+
+proc more_init() {
+    more_there := __peek64(MORE_INFO) == MORE_MAGIC
+    guest_on := 0
+    if more_there != 0 { guest_on := __peek64(MORE_INFO + MI_GUEST) != 0 }
+    return 0
+}
+
+proc more_of(field) {
+    if more_there == 0 {
+        return 0
+    }
+    return __peek64(MORE_INFO + field)
+}
+
+# === Who May Be Written To ==================================================
+
+# For drivers of disks that are part of a computer: none of them is ever the stick.
+proc guest_keeps() {
+    return guest_on
+}
+
+# Whether `count` sectors from `lba` on may be written to on disk d.
+proc guest_may_write(d, lba, count) {
+    if guest_on == 0 {
+        return 1
+    }
+    alloc kind := __peek64(d + DK_KIND)
+    if kind == DISK_MEMORY or kind == DISK_CRYPT {
+        return 1                                # that one asks for the disk below it
+    }
+    if kind != DISK_USB or guest_is_stick(d) == 0 {
+        return 0
+    }
+    alloc first := more_of(MI_LBA)
+    alloc sectors := more_of(MI_SECTORS)
+    return lba >= first and count > 0 and lba + count <= first + sectors
+}
+
+# Whether anything on it can be written to, for those who ask before they begin.
+proc disk_is_kept(d) {
+    if guest_on == 0 {
+        return 0
+    }
+    if __peek64(d + DK_KIND) == DISK_CRYPT { return 1 }     # ours is never encrypted
+    return __peek64(d + DK_KIND) != DISK_MEMORY and guest_is_stick(d) == 0
+}
+
+# Is what begins at `lba` on disk d the volume that we were started from?
+proc guest_is_ours(d, lba) {
+    return guest_on != 0 and lba == more_of(MI_LBA) and guest_is_stick(d) != 0
+}
+
+# The same for a volume, or a whole disk. A stick can have others beside ours.
+proc volume_is_kept(d, lba) {
+    if disk_is_kept(d) != 0 {
+        return 1
+    }
+    return guest_on != 0 and __peek64(d + DK_KIND) != DISK_MEMORY and guest_is_ours(d, lba) == 0
+}
+
+# Is this the stick? It is on USB, and has the volume that the firmware read us from:
+# at the same place, with the same first sector, where every volume has a number of its
+# own. The answer is kept with the disk. If there are two copies of one stick, the first
+# is it.
+alloc GUEST_STICK      := 1
+alloc GUEST_OTHER      := 2
+
+proc guest_is_stick(d) {
+    alloc known := __peek64(d + DK_GUEST)
+    if known != 0 {
+        return known == GUEST_STICK
+    }
+    if __peek64(d + DK_KIND) != DISK_USB or more_of(MI_SECTORS) == 0 {
+        return 0
+    }
+    alloc b := kcalloc(512)
+    if b == 0 {
+        return 0
+    }
+    alloc born := __peek64(d + DK_BORN)
+    if disk_io(d, 0, more_of(MI_LBA), 1, b) == 0 {
+        kfree(b)
+        return 0
+    }
+    alloc same := guest_same_volume(b, MORE_INFO + MI_FIRST)
+    kfree(b)
+    alloc flags := hal_irq_save()
+    alloc i := 0
+    loop i < disk_count {
+        alloc other := disk_ptr(i)
+        if other != d and disk_present(other) != 0 and __peek64(other + DK_GUEST) == GUEST_STICK { same := 0 }
+        i += 1
+    }
+    if __peek64(d + DK_BORN) != born {
+        same := 0                               # another disk has the row by now
+    } else {
+        __poke64(d + DK_GUEST, same != 0 ? GUEST_STICK : GUEST_OTHER)
+    }
+    hal_irq_restore(flags)
+    if same != 0 {
+        disk_say(d)
+        ser_line(omg_cstr("[OMG-OS] This is the stick that the system was started from"))
+    }
+    return same
+}
+
+# Two first sectors of a volume. Systems keep a mark in one byte of it while it is in
+# use, at 0x25 on FAT16 and at 0x41 on FAT32.
+proc guest_same_volume(a, b) {
+    if __peek16(a + 510) != 0xAA55 {
+        return 0
+    }
+    alloc i := 0
+    loop i < 512 {
+        if __peek8(a + i) != __peek8(b + i) and i != 0x25 and i != 0x41 {
+            return 0
+        }
+        i += 1
+    }
+    return 1
+}
+
+
+# === Registers of Its Disks =================================================
+#
+# A program with all rights reaches the registers of devices (rawio.omg), and one of ours
+# needs them: the firmware's own methods for battery, lid and sleep write there
+# (tools/power). On somebody's computer it may, but not to what drives a disk, neither to
+# its registers nor to where they are, and not to the clock on the mainboard.
+
+alloc PCI_STORAGE      := 1               # classes: disks inside,
+alloc PCI_SYSTEM       := 8               # and here, with subclass 5, cards and eMMC
+alloc PCI_SYSTEM_SD    := 5
+alloc SIG_MCFG         := 0x4746434D      # "MCFG": the configuration as memory
+alloc KEEP_ROW         := 24              # 1 for ports, 0 for memory; the first; the end
+alloc KEEP_MOST        := 168             # in a page
+
+alloc keep_rows        := 0
+alloc keep_count       := 0
+alloc keep_all         := 0               # there are more: nothing may be written to at all
+
+proc keep_add(ports, from, to) {
+    if keep_count == KEEP_MOST {
+        keep_all := 1
+        return 0
+    }
+    alloc row := keep_rows + keep_count * KEEP_ROW
+    __poke64(row, ports)
+    __poke64(row + 8, from)
+    __poke64(row + 16, to)
+    keep_count += 1
+    return 0
+}
+
+proc keep_drives_disks(ent) {
+    alloc cls := __peek8(ent + PCI_OFF_CLASS)
+    return cls == PCI_STORAGE or (cls == PCI_SYSTEM and __peek8(ent + PCI_OFF_SUBCLASS) == PCI_SYSTEM_SD)
+}
+
+# Once, before the drivers for disks begin.
+proc keep_init() {
+    if guest_on == 0 {
+        return 0
+    }
+    keep_rows := kcalloc(KEEP_ROW * KEEP_MOST)
+    if keep_rows == 0 {
+        kernel_panic("no memory for a guest")
+    }
+    keep_add(1, 0x1F0, 0x1F8)                   # IDE, where it always was
+    keep_add(1, 0x3F6, 0x3F7)
+    keep_add(1, 0x170, 0x178)
+    keep_add(1, 0x376, 0x377)
+    keep_add(1, 0x71, 0x72)                     # the memory of the clock
+    keep_add(1, 0x73, 0x74)
+    keep_add(1, 0xCFC, 0xD00)                   # the configuration: reg_config looks closer
+    alloc i := 0
+    loop i < pci_dev_count {
+        alloc ent := pci_entry_ptr(i)
+        if keep_drives_disks(ent) != 0 { keep_bars(ent) }
+        i += 1
+    }
+    return 0
+}
+
+proc keep_bars(ent) {
+    alloc n := 0
+    loop n < 6 {
+        alloc reg := PCI_REG_BAR0 + n * 4
+        alloc lo := pci_ent_read32(ent, reg)
+        alloc wide := (lo & 1) == 0 and (lo & 6) == 4 and n < 5
+        alloc from := (lo & 1) != 0 ? lo & 0xFFFC : lo & 0xFFFFFFF0
+        if wide != 0 { from := from | (pci_ent_read32(ent, reg + 4) << 32) }
+        if from != 0 and lo != 0xFFFFFFFF {
+            # Which bits of the address can be set says how long it is. The device must
+            # not answer at that place meanwhile.
+            alloc flags := hal_irq_save()
+            alloc cmd := pci_ent_read32(ent, PCI_REG_COMMAND) & 0xFFFF
+            pci_ent_write32(ent, PCI_REG_COMMAND, cmd & (0xFFFF ^ (PCI_CMD_IO | PCI_CMD_MEMORY)))
+            pci_ent_write32(ent, reg, 0xFFFFFFFF)
+            alloc bits := pci_ent_read32(ent, reg) & 0xFFFFFFF0
+            pci_ent_write32(ent, reg, lo)
+            pci_ent_write32(ent, PCI_REG_COMMAND, cmd)
+            hal_irq_restore(flags)
+            alloc size := bits == 0 ? 1 << 32 : bits & (0 - bits)
+            keep_add(lo & 1, from, from + size)
+        }
+        n += wide != 0 ? 2 : 1
+    }
+    return 0
+}
+
+# Whether a program may write `size` bytes at the port, or the place in memory, `at`.
+proc guest_may_poke(ports, at, size) {
+    if guest_on == 0 {
+        return 1
+    }
+    if keep_all != 0 {
+        return 0
+    }
+    alloc i := 0
+    loop i < keep_count {
+        alloc row := keep_rows + i * KEEP_ROW
+        if __peek64(row) == ports and at < __peek64(row + 16) and at + size > __peek64(row + 8) {
+            return 0
+        }
+        i += 1
+    }
+    if ports != 0 {
+        return 1
+    }
+    # The configuration of devices is in memory as well: 4 KiB for each.
+    alloc t := acpi_find(SIG_MCFG, 0)
+    if t == 0 {
+        return 1
+    }
+    alloc e := t + ACPI_HDR + 8
+    loop e + 16 <= t + __peek32(t + 4) {
+        alloc page := __lsr(at - __peek64(e), 12)
+        if at >= __peek64(e) and __lsr(page, 8) >= __peek8(e + 10) and __lsr(page, 8) <= __peek8(e + 11) {
+            i := 0
+            loop i < pci_dev_count {
+                alloc ent := pci_entry_ptr(i)
+                if page == (__peek8(ent + PCI_OFF_BUS) << 8 | __peek8(ent + PCI_OFF_DEV) << 3 | __peek8(ent + PCI_OFF_FN)) and keep_drives_disks(ent) != 0 {
+                    return 0
+                }
+                i += 1
+            }
+        }
+        e += 16
+    }
+    return 1
+}
+
+# === The Disk in Memory =====================================================
+#
+# The loader has read all of the system's disk, in pieces that lie anywhere below
+# 4 GiB and are not in the list of free memory. Here every 4 KiB of the disk have a
+# place in a table: the address of their page, or 0 as long as they are zeros. Those
+# get a page when somebody writes to them.
+
+alloc mdisk_table      := 0
+alloc mdisk_sectors    := 0
+
+proc mdisk_init() {
+    alloc bytes := more_of(MI_IMAGE)
+    alloc piece := more_of(MI_PIECE)
+    if guest_on == 0 or bytes <= 0 or piece < PAGE_SIZE or (piece & (PAGE_SIZE - 1)) != 0 {
+        return 0
+    }
+    alloc pages := __lsr(bytes, 12)
+    if pages > MI_PIECES_MAX * __lsr(piece, 12) {
+        return 0
+    }
+    mdisk_table := pmm_alloc_pages(__lsr(pages * 8 + PAGE_SIZE - 1, 12))
+    if mdisk_table == 0 {
+        return 0
+    }
+    alloc i := 0
+    loop i < pages {
+        alloc at := __peek64(MORE_INFO + MI_PIECES + __udiv(i << 12, piece) * 8)
+        if at != 0 { __poke64(mdisk_table + i * 8, phys_to_virt(at + __umod(i << 12, piece))) }
+        i += 1
+    }
+    mdisk_sectors := pages << 3
+    return disk_add(DISK_MEMORY, 0, 0, mdisk_sectors, omg_cstr("memory"))
+}
+
+# With the lock of the disk, and within its size.
+proc mdisk_rw(writing, lba, count, buf) {
+    loop count > 0 {
+        alloc skip := lba & 7
+        alloc n := min2(8 - skip, count)
+        alloc entry := mdisk_table + __lsr(lba, 3) * 8
+        alloc page := __peek64(entry)
+        if writing != 0 and page == 0 {
+            page := pmm_alloc_page()
+            if page == 0 {
+                return 0
+            }
+            __poke64(entry, page)
+        }
+        if writing != 0 {
+            __memcpy(page + skip * 512, buf, n * 512)
+        } elif page != 0 {
+            __memcpy(buf, page + skip * 512, n * 512)
+        } else {
+            __memset(buf, 0, n * 512)
+        }
+        lba += n
+        buf += n * 512
+        count -= n
+    }
+    return 1
+}

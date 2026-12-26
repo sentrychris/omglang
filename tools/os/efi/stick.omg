@@ -1,0 +1,1298 @@
+# tools/os/efi/stick.omg
+#
+# Starting OMG OS from a stick on a computer that belongs to another system, as a guest
+# (../kernel/guest.omg and docs/adr/0038). This is part of loader.omg, and does something
+# only in the file that build_os.omg makes with --guest.
+#
+# The stick is an ordinary one with files on it, which any system can read:
+#
+#   \EFI\BOOT\BOOTX64.EFI   this, with the kernel
+#   \OMGOS\SYSTEM.BIN       the disk of the system, packed: ../stick/pack.omg
+#   \OMGOS\OPTIONS.TXT      words for the kernel's command line, if there is that file
+#   \REPORT\001 and so on   what each start has found
+#
+# Everything is read through the firmware, into memory, so what comes after needs no
+# driver of ours to get at its files. And what the firmware says about the computer is
+# written down before anything can go wrong with it.
+#
+# What is not written down: numbers that belong to one computer only (serial numbers,
+# UUIDs, the key of a Windows licence, which some have in an ACPI table), names of
+# files, and nothing at all from other disks.
+
+alloc FILES_LOW        := 0x11D26459964E5B22    # EFI_SIMPLE_FILE_SYSTEM_PROTOCOL
+alloc FILES_HIGH       := 0x3B7269C9A000398E
+alloc FS_OPEN          := 8             # its one proc: the topmost directory
+alloc F_OPEN           := 8             # in the protocol of a file
+alloc F_DELETE         := 24
+alloc F_CLOSE          := 16
+alloc F_READ           := 32
+alloc F_WRITE          := 40
+alloc F_SEEK           := 56
+alloc F_FLUSH          := 80
+alloc F_TO_READ        := 1             # how a file is opened
+alloc F_TO_WRITE       := 3
+alloc F_TO_MAKE        := (1 << 63) | 3
+alloc F_DIRECTORY      := 16
+
+alloc SBLOCK_LOW       := 0x11D26459964E5B21    # EFI_BLOCK_IO_PROTOCOL
+alloc SBLOCK_HIGH      := 0x3B7269C9A000398E
+alloc SB_MEDIA         := 8
+alloc SB_READ          := 24
+alloc SM_ID            := 0
+alloc SM_BLOCK         := 12
+alloc SM_LAST          := 24
+
+alloc SST_VENDOR       := 24            # in the system table: who made the firmware,
+alloc SST_REVISION     := 32            # and its version
+alloc SST_CONIN        := 48
+alloc SIN_KEY          := 8
+alloc SRT_TIME         := 24            # in the runtime services table
+alloc SBS_FREE_PAGES   := 48            # in the boot services table
+alloc ALLOC_AT         := 2             # AllocateAddress
+alloc MEM_RESERVED     := 0             # the kernel sees it as taken
+
+# What pack.omg writes in front of the pieces.
+alloc SI_MAGIC         := 0x4B43495453474D4F    # "OMGSTICK"
+alloc SI_IMAGE         := 16            # how large the disk is, in bytes
+alloc SI_PIECE         := 24            # and a piece of it
+alloc SI_COUNT         := 32
+alloc SI_ROWS          := 64            # for each piece: bytes in the file, how, CRC-32
+alloc SI_HEAD          := 8192
+alloc HOW_ZEROS        := 0
+alloc HOW_PLAIN        := 1
+alloc HOW_LZ4          := 2
+
+# From kernel/guest.omg and klog.omg.
+alloc G_MAGIC          := 0x45524F4D5F474D4F
+alloc G_STACK          := 0x08
+alloc G_STACK_TOP      := 0x10
+alloc G_LOG            := 0x18
+alloc G_GUEST          := 0x28
+alloc G_LBA            := 0x30
+alloc G_SECTORS        := 0x38
+alloc G_IMAGE          := 0x40
+alloc G_PIECE          := 0x48
+alloc G_WORDS          := 0x100
+alloc G_WORDS_MAX      := 256
+alloc G_FIRST          := 0x200
+alloc G_PIECES         := 0x400
+alloc G_PIECES_MAX     := 384
+alloc G_LOG_MAGIC      := 0x474F4C2D474D4F21
+alloc G_LOG_NUMBER     := 8
+alloc G_LOG_COUNT      := 16
+alloc G_LOG_TEXT       := 4096
+alloc G_LOG_ROOM       := 0x1FF000
+alloc G_LOG_BYTES      := 0x200000
+
+alloc TRY_MOST         := 999
+alloc GUEST_TRIAL      := 240           # seconds until it starts again if nothing works
+alloc MENU_WAITS       := 10            # seconds
+alloc MENU_WAITS_LONG  := 60            # after two tries that went wrong
+alloc NOTES_ROOM       := 0x80000
+alloc PIECE_MOST       := 0x400000
+
+alloc s_root           := 0             # the topmost directory of the stick, 0: not from a stick
+alloc s_number         := 0             # which try this is
+alloc s_notes          := 0             # text for the report, how much there is, and how much
+alloc s_noted          := 0             # of it is on the stick
+alloc s_written        := 0
+alloc s_file           := 0             # the report, open
+alloc s_path           := 0             # a page for paths
+alloc s_crc            := 0             # the table for CRC-32
+alloc s_systab         := 0
+
+# === Notes ==================================================================
+#
+# Text that is written to the report, and to the screen as well with say_too.
+
+proc note_char(ch) {
+    if s_noted < NOTES_ROOM {
+        __poke8(s_notes + s_noted, ch)
+        s_noted += 1
+    }
+    return 0
+}
+
+proc note_text(p) {
+    loop __peek8(p) != 0 {
+        note_char(__peek8(p))
+        p += 1
+    }
+    return 0
+}
+
+proc note(omg_s) {
+    return note_text(omg_s + 32)
+}
+
+# Windows' own editor shows lines like that everywhere.
+proc note_nl() {
+    note_char(13)
+    return note_char(10)
+}
+
+proc note_line(omg_s) {
+    note(omg_s)
+    return note_nl()
+}
+
+proc note_dec(n) {
+    if __ult(9, n) {
+        note_dec(__udiv(n, 10))
+    }
+    return note_char(48 + __umod(n, 10))
+}
+
+proc note_2(n) {
+    if n < 10 { note_char(48) }
+    return note_dec(n)
+}
+
+proc note_hex(n, digits) {
+    if digits > 1 or __lsr(n, 4) != 0 {
+        note_hex(__lsr(n, 4), digits - 1)
+    }
+    alloc d := n & 15
+    if d > 9 { d += 39 }
+    return note_char(48 + d)
+}
+
+# `n` characters that may be anything, and what is behind the last one is spaces.
+proc note_some(p, n) {
+    loop n > 0 and (__peek8(p + n - 1) == 32 or __peek8(p + n - 1) == 0) {
+        n -= 1
+    }
+    alloc i := 0
+    loop i < n {
+        alloc ch := __peek8(p + i)
+        if ch < 32 or ch > 126 { ch := 46 }
+        note_char(ch)
+        i += 1
+    }
+    return 0
+}
+
+# Both, for what somebody in front of the computer should see too.
+proc tell(omg_s) {
+    say(omg_s)
+    return note(omg_s)
+}
+
+proc tell_dec(n) {
+    say_dec(n)
+    return note_dec(n)
+}
+
+proc tell_nl() {
+    say_nl()
+    return note_nl()
+}
+
+# === Files ==================================================================
+
+# A path, and `number` as three digits where it has a "#", as the firmware wants it.
+proc wide(omg_s, number) {
+    alloc p := omg_s + 32
+    alloc to := s_path
+    loop __peek8(p) != 0 {
+        alloc ch := __peek8(p)
+        p += 1
+        if ch == 35 {
+            __poke16(to, 48 + __umod(__udiv(number, 100), 10))
+            __poke16(to + 2, 48 + __umod(__udiv(number, 10), 10))
+            ch := 48 + __umod(number, 10)
+            to += 4
+        }
+        __poke16(to, ch)
+        to += 2
+    }
+    __poke16(to, 0)
+    return s_path
+}
+
+# Returns the protocol of the file, or 0.
+proc file_get(omg_s, number, how, attributes) {
+    alloc out := s_path + 2048
+    __poke64(out, 0)
+    if s_root == 0 or __wincall5(__peek64(s_root + F_OPEN), s_root, out, wide(omg_s, number), how, attributes) != 0 {
+        return 0
+    }
+    return __peek64(out)
+}
+
+proc file_shut(f) {
+    if f != 0 { __wincall1(__peek64(f + F_CLOSE), f) }
+    return 0
+}
+
+proc file_there(omg_s, number) {
+    alloc f := file_get(omg_s, number, F_TO_READ, 0)
+    file_shut(f)
+    return f != 0
+}
+
+proc file_make(omg_s, number, attributes) {
+    alloc f := file_get(omg_s, number, F_TO_MAKE, attributes)
+    if attributes != 0 {
+        file_shut(f)
+        return f != 0
+    }
+    return f
+}
+
+# Returns how many bytes came, or -1. Some firmware has trouble with much at once.
+proc file_take(f, at, nbytes) {
+    alloc size := s_path + 2056
+    alloc done := 0
+    loop done < nbytes {
+        alloc part := nbytes - done
+        if part > 0x100000 { part := 0x100000 }
+        __poke64(size, part)
+        if __wincall3(__peek64(f + F_READ), f, size, at + done) != 0 {
+            return -1
+        }
+        if __peek64(size) == 0 {
+            break
+        }
+        done += __peek64(size)
+    }
+    return done
+}
+
+proc file_put(f, at, nbytes) {
+    alloc size := s_path + 2056
+    alloc done := 0
+    loop done < nbytes {
+        alloc part := nbytes - done
+        if part > 0x10000 { part := 0x10000 }
+        __poke64(size, part)
+        if __wincall3(__peek64(f + F_WRITE), f, size, at + done) != 0 or __peek64(size) == 0 {
+            return 0
+        }
+        done += __peek64(size)
+    }
+    return 1
+}
+
+# A whole file at once: `nbytes` from `at`.
+proc file_save(omg_s, number, at, nbytes) {
+    alloc f := file_make(omg_s, number, 0)
+    if f == 0 {
+        return 0
+    }
+    alloc ok := file_put(f, at, nbytes)
+    file_shut(f)
+    return ok
+}
+
+# What has been noted since the last time, onto the stick.
+proc notes_save() {
+    if s_file == 0 or s_written == s_noted {
+        return 0
+    }
+    if file_put(s_file, s_notes + s_written, s_noted - s_written) == 0 {
+        say("[BOOT] The report cannot be written to the stick")
+        say_nl()
+        s_file := 0
+        return 0
+    }
+    __wincall1(__peek64(s_file + F_FLUSH), s_file)
+    s_written := s_noted
+    return 1
+}
+
+# give_up in firmware.omg calls this with what it says.
+proc notes_last(omg_s) {
+    note("It ends here: ")
+    note_line(omg_s)
+    return notes_save()
+}
+
+# === What the Last Try Has Said =============================================
+
+# Two pieces of memory for the kernel's log (kernel/klog.omg), at places where the next
+# start looks for them. If there is something in one of them from the time before, it
+# goes to the report of that time. When the stick takes nothing, because it is full or
+# has a switch against writing, it stays where it is, for the start after this one.
+alloc LOG_NONE         := 0
+alloc LOG_SAVED        := 1
+alloc LOG_KEPT         := 2
+
+proc logs_find(more) {
+    alloc how := LOG_NONE
+    alloc got := 0
+    alloc at := 0x10000000
+    loop at < 0x40000000 {
+        __poke64(e_out, at)
+        alloc ours := __wincall4(__peek64(e_boot + BS_ALLOC_PAGES), ALLOC_AT, MEM_RESERVED, G_LOG_BYTES >> 12, e_out) == 0
+        if ours and __peek64(at) == G_LOG_MAGIC and how == LOG_NONE {
+            how := log_save(at)
+            ours := how != LOG_KEPT             # it stays reserved, so the kernel leaves it alone too
+        }
+        if ours {
+            __poke64(at, 0)
+            if got < 2 {
+                __memset(at, 0, G_LOG_TEXT)
+                __poke64(more + G_LOG + got * 8, at)
+                got += 1
+            } else {
+                __wincall2(__peek64(e_boot + SBS_FREE_PAGES), at, G_LOG_BYTES >> 12)
+            }
+        }
+        at += 0x04000000
+    }
+    return how
+}
+
+# These two pieces are not to be in the caches of the processor from the start of the
+# kernel on: it can stop before it has page tables of its own, and a restart loses what
+# is only there. "jump" in build_os.omg writes out what is in the caches already.
+proc logs_uncached(tables, more) {
+    alloc i := 0
+    loop i < 2 {
+        alloc at := __peek64(more + G_LOG + i * 8)
+        if at != 0 {
+            alloc entry := tables + 0x2000 + __lsr(at, 21) * 8
+            __poke64(entry, __peek64(entry) | 0x18)
+        }
+        i += 1
+    }
+    return 0
+}
+
+proc log_save(at) {
+    alloc number := __peek64(at + G_LOG_NUMBER)
+    alloc count := __peek64(at + G_LOG_COUNT)
+    if number < 1 or number > TRY_MOST or count < 1 or __lsr(count, 32) != 0 {
+        return LOG_NONE
+    }
+    # There can be a second one from the time before that.
+    if file_there("\\REPORT\\#\\1-FIRMW.TXT", number) == 0 or file_there("\\REPORT\\#\\LAST-LOG.TXT", number) != 0 {
+        return LOG_NONE
+    }
+    alloc text := at + G_LOG_TEXT
+    alloc n := count
+    if n > G_LOG_ROOM {
+        # The end of it, which begins somewhere in the middle.
+        n := G_LOG_ROOM
+    }
+    alloc f := file_make("\\REPORT\\#\\LAST-LOG.TXT", number, 0)
+    alloc from := __umod(count - n, G_LOG_ROOM)
+    alloc first := G_LOG_ROOM - from
+    if first > n { first := n }
+    alloc ok := f != 0 and file_put(f, text + from, first) and file_put(f, text, n - first)
+    if ok { ok := __wincall1(__peek64(f + F_FLUSH), f) == 0 }
+    if ok {
+        file_shut(f)
+    } elif f != 0 {
+        __wincall1(__peek64(f + F_DELETE), f)       # and closes it
+    }
+    tell("The kernel's log of try ")
+    tell_dec(number)
+    tell(ok ? " was still in memory, and is on the stick now" : " is still in memory, but the stick has no room for it or cannot be written to")
+    tell_nl()
+    return ok ? LOG_SAVED : LOG_KEPT
+}
+
+# === What the Firmware Says =================================================
+
+proc note_field(omg_name, table, at) {
+    # Text in a table of SMBIOS: which one of those behind it.
+    alloc nr := 0
+    if at < __peek8(table + 1) { nr := __peek8(table + at) }
+    note("  ")
+    note(omg_name)
+    note(": ")
+    alloc p := table + __peek8(table + 1)
+    loop nr > 1 and __peek8(p) != 0 {
+        loop __peek8(p) != 0 {
+            p += 1
+        }
+        p += 1
+        nr -= 1
+    }
+    if nr == 1 {
+        alloc n := 0
+        loop n < 128 and __peek8(p + n) != 0 {
+            n += 1
+        }
+        note_some(p, n)
+    }
+    return note_nl()
+}
+
+# Who made the computer, and which one it is. The serial numbers that are there too stay
+# where they are.
+proc note_machine(table, size) {
+    alloc t := table
+    alloc left := 512
+    loop left > 0 and t + 4 < table + size and __peek8(t + 1) >= 4 {
+        alloc kind := __peek8(t)
+        if kind == 0 {
+            note_line("BIOS")
+            note_field("maker", t, 4)
+            note_field("version", t, 5)
+            note_field("date", t, 8)
+        } elif kind == 1 {
+            note_line("Computer")
+            note_field("maker", t, 4)
+            note_field("model", t, 5)
+            note_field("version", t, 6)
+            note_field("family", t, 26)
+        } elif kind == 2 {
+            note_line("Mainboard")
+            note_field("maker", t, 4)
+            note_field("model", t, 5)
+            note_field("version", t, 6)
+        } elif kind == 3 {
+            note("Case of kind ")
+            note_dec(__peek8(t + 5) & 0x7F)
+            note_nl()
+        } elif kind == 4 {
+            note_line("Processor")
+            note_field("name", t, 16)
+        } elif kind == 127 {
+            break
+        }
+        t += __peek8(t + 1)
+        loop t < table + size and __peek16(t) != 0 {
+            t += 1
+        }
+        t += 2
+        left -= 1
+    }
+    return 0
+}
+
+proc note_guid(at) {
+    note_hex(__peek32(at), 8)
+    note_char(45)
+    note_hex(__peek16(at + 4), 4)
+    note_char(45)
+    note_hex(__peek16(at + 6), 4)
+    note_char(45)
+    alloc i := 8
+    loop i < 16 {
+        note_hex(__peek8(at + i), 2)
+        if i == 9 { note_char(45) }
+        i += 1
+    }
+    return 0
+}
+
+proc note_tables() {
+    alloc at := __peek64(s_systab + ST_TABLE)
+    alloc left := __peek64(s_systab + ST_TABLES)
+    note_nl()
+    note_line("Tables of the firmware")
+    alloc old := 0
+    alloc newer := 0
+    loop left > 0 {
+        note("  ")
+        note_guid(at)
+        note(" at 0x")
+        note_hex(__peek64(at + 16), 1)
+        note_nl()
+        if __peek64(at) == 0x4A2C9794F2FD1544 { newer := __peek64(at + 16) }
+        if __peek64(at) == 0x11D32D88EB9D2D31 { old := __peek64(at + 16) }
+        at += 24
+        left -= 1
+    }
+    note_nl()
+    if newer != 0 {
+        return note_machine(__peek64(newer + 16), __peek32(newer + 12))
+    }
+    if old != 0 {
+        return note_machine(__peek32(old + 24), __peek16(old + 22))
+    }
+    return note_line("The firmware does not say which computer this is")
+}
+
+# "SecureBoot", 1 when only signed programs may start. We would not be here then.
+proc note_secure() {
+    alloc rt := __peek64(s_systab + ST_RUNTIME)
+    alloc guid := s_path + 2100
+    __poke64(guid, 0x11D293CA8BE4DF61)
+    __poke64(guid + 8, (0x8C2B0398 << 32) | 0xE0000DAA)
+    __poke64(guid + 24, 1)
+    __poke64(guid + 32, 0)
+    alloc r := __wincall5(__peek64(rt + RT_GET), wide("SecureBoot", 0), guid, 0, guid + 24, guid + 32)
+    note("Secure Boot: ")
+    if r != 0 {
+        return note_line("not known to the firmware")
+    }
+    if __peek8(guid + 32) != 0 {
+        return note_line("on")
+    }
+    return note_line("off")
+}
+
+proc note_time() {
+    alloc rt := __peek64(s_systab + ST_RUNTIME)
+    alloc t := s_path + 2100
+    __memset(t, 0, 32)
+    if __wincall2(__peek64(rt + SRT_TIME), t, 0) != 0 {
+        return note_line("The firmware does not know what time it is")
+    }
+    note("The clock of the computer says ")
+    note_dec(__peek16(t))
+    note_char(45)
+    note_2(__peek8(t + 2))
+    note_char(45)
+    note_2(__peek8(t + 3))
+    note_char(32)
+    note_2(__peek8(t + 4))
+    note_char(58)
+    note_2(__peek8(t + 5))
+    note_char(58)
+    note_2(__peek8(t + 6))
+    return note_nl()
+}
+
+proc note_cpu() {
+    alloc r := s_path + 2200
+    __cpuid(0, 0, r)
+    alloc most := __peek32(r)
+    note("Processor: ")
+    note_some(r + 4, 4)
+    note_some(r + 12, 4)
+    note_some(r + 8, 4)
+    note_char(32)
+    __cpuid(0x80000000, 0, r)
+    if __ult(0x80000003, __peek32(r)) {
+        alloc i := 0
+        loop i < 3 {
+            __cpuid(0x80000002 + i, 0, r + 16 + i * 16)
+            i += 1
+        }
+        note_some(r + 16, 48)
+    }
+    note_nl()
+    for_leaf(1, 0)
+    if most >= 7 { for_leaf(7, 0) }
+    if most >= 0x0D { for_leaf(0x0D, 0) }
+    if most >= 0x15 { for_leaf(0x15, 0) }
+    if most >= 0x16 { for_leaf(0x16, 0) }
+    if most >= 0x1A { for_leaf(0x1A, 0) }
+    for_leaf(0x80000001, 0)
+    for_leaf(0x80000007, 0)
+    for_leaf(0x80000008, 0)
+    note("  cr4 when we came: 0x")
+    note_hex(s_cr4, 1)
+    return note_nl()
+}
+
+alloc s_cr4            := 0
+
+proc for_leaf(leaf, sub) {
+    alloc r := s_path + 2200
+    __cpuid(leaf, sub, r)
+    note("  cpuid ")
+    note_hex(leaf, 8)
+    alloc i := 0
+    loop i < 4 {
+        note_char(32)
+        note_hex(__peek32(r + i * 4), 8)
+        i += 1
+    }
+    return note_nl()
+}
+
+# Every way to show something that the firmware knows, and what the screens say about
+# themselves, without their serial numbers.
+proc note_screens() {
+    alloc guid := e_out + 32
+    note_nl()
+    note_line("Screens")
+    __poke32(guid, 0x9042A9DE)
+    __poke32(guid + 4, 0x4A3823DC)
+    __poke32(guid + 8, 0xDE7AFB96)
+    __poke32(guid + 12, 0x6A5180D0)
+    if __wincall5(__peek64(e_boot + BS_LOCATE_ALL), BY_PROTOCOL, guid, 0, e_out, e_out + 8) != 0 {
+        return note_line("  none")
+    }
+    alloc outputs := __peek64(e_out)
+    alloc handles := __peek64(e_out + 8)
+    alloc k := 0
+    loop k < outputs {
+        __poke64(e_out + 16, 0)
+        __wincall3(__peek64(e_boot + BS_HANDLE), __peek64(handles + k * 8), guid, e_out + 16)
+        alloc gop := __peek64(e_out + 16)
+        k += 1
+        if gop == 0 {
+            continue
+        }
+        alloc mode := __peek64(gop + GOP_MODE)
+        note("  Output ")
+        note_dec(k)
+        note(", now mode ")
+        note_dec(__peek32(mode + GM_CURRENT))
+        note(", memory at 0x")
+        note_hex(__peek64(mode + GM_FB), 1)
+        note_nl()
+        alloc i := 0
+        loop i < __peek32(mode + GM_MAX) {
+            if __wincall4(__peek64(gop + GOP_QUERY), gop, i, e_out + 24, e_out + 16) == 0 {
+                alloc info := __peek64(e_out + 16)
+                note("    ")
+                note_dec(i)
+                note(": ")
+                note_dec(__peek32(info + GI_WIDTH))
+                note_char(120)
+                note_dec(__peek32(info + GI_HEIGHT))
+                note(", a line of ")
+                note_dec(__peek32(info + GI_LINE))
+                note(", format ")
+                note_dec(__peek32(info + GI_FORMAT))
+                note_nl()
+            }
+            i += 1
+        }
+    }
+    return 0
+}
+
+proc note_memory() {
+    # The size first, and then some more, because asking can change it.
+    alloc at := alloc_low(0x40000)
+    if at == 0 {
+        return 0
+    }
+    alloc sizes := s_path + 2300
+    __poke64(sizes, 0x40000)
+    __poke64(sizes + 16, 48)
+    alloc r := __wincall5(__peek64(e_boot + BS_MEMORY_MAP), sizes, at, sizes + 8, sizes + 16, sizes + 24)
+    note_nl()
+    note_line("Memory: from, pages, kind (UEFI's number), attributes")
+    alloc step := __peek64(sizes + 16)
+    alloc off := 0
+    loop r == 0 and step >= 40 and off + step <= __peek64(sizes) {
+        alloc d := at + off
+        off += step
+        note("  ")
+        note_hex(__peek64(d + 8), 12)
+        note_char(32)
+        note_dec(__peek64(d + 24))
+        note_char(32)
+        note_dec(__peek32(d))
+        note_char(32)
+        note_hex(__peek64(d + 32), 1)
+        note_nl()
+    }
+    __wincall2(__peek64(e_boot + SBS_FREE_PAGES), at, 0x40)
+    return 0
+}
+
+# --- ACPI ---
+
+# A table with nothing in it that is about one computer only. MSDM and SLIC have the key
+# of its Windows, and others can have anything.
+proc table_is_public(sig) {
+    alloc names := "FACPAPICDSDTSSDTMCFGHPETDMARIVRSECDTBOOTLPITBGRTWDATWAETDBG2DBGPSPCRSRATSLITPPTTCSRTFPDTWSMTPSDTFACS" + 32
+    alloc i := 0
+    loop __peek8(names + i) != 0 {
+        if __peek32(names + i) == sig { return 1 }
+        i += 4
+    }
+    return 0
+}
+
+proc table_put(f, phys) {
+    alloc sig := __peek32(phys)
+    alloc size := __peek32(phys + 4)
+    note("  ")
+    note_some(phys, 4)
+    note(" at 0x")
+    note_hex(phys, 8)
+    note(", ")
+    note_dec(size)
+    note(" bytes, by ")
+    note_some(phys + 10, 6)
+    note_char(32)
+    note_some(phys + 16, 8)
+    if size < 36 or size > 0x400000 {
+        return note_line(", which cannot be")
+    }
+    if table_is_public(sig) == 0 {
+        return note_line(", left out of ACPI.BIN")
+    }
+    alloc sum := 0
+    alloc i := 0
+    loop i < size {
+        sum += __peek8(phys + i)
+        i += 1
+    }
+    if (sum & 0xFF) != 0 and sig != 0x53434146 { note(", with a wrong sum") }
+    note_nl()
+    if f != 0 { file_put(f, phys, size) }
+    return 0
+}
+
+# All tables one behind the other, each with its size in it.
+proc note_acpi(rsdp) {
+    note_nl()
+    note("ACPI: the first structure is at 0x")
+    note_hex(rsdp, 1)
+    note_nl()
+    if rsdp == 0 {
+        return 0
+    }
+    alloc root := __peek32(rsdp + 16)
+    alloc each := 4
+    if __peek8(rsdp + 15) >= 2 and __peek64(rsdp + 24) != 0 {
+        root := __peek64(rsdp + 24)
+        each := 8
+    }
+    if root == 0 {
+        return 0
+    }
+    alloc f := file_make("\\REPORT\\#\\ACPI.BIN", s_number, 0)
+    alloc n := __udiv(__peek32(root + 4) - 36, each)
+    alloc i := 0
+    loop i < n and i < 256 {
+        alloc t := __peek32(root + 36 + i * each)
+        if each == 8 { t := __peek64(root + 36 + i * 8) }
+        i += 1
+        if t == 0 {
+            continue
+        }
+        table_put(f, t)
+        if __peek32(t) == 0x50434146 {
+            # This one says where that with the devices is.
+            alloc dsdt := __peek32(t + 40)
+            if __peek32(t + 4) >= 148 and __peek64(t + 140) != 0 { dsdt := __peek64(t + 140) }
+            if dsdt != 0 { table_put(f, dsdt) }
+        }
+    }
+    file_shut(f)
+    return 0
+}
+
+# --- PCI ---
+
+proc pci_get(bus, dev, fun, reg) {
+    # The firmware uses the same two ports, and it can come in between.
+    __cli()
+    __outl(0xCF8, 0x80000000 | (bus << 16) | (dev << 11) | (fun << 8) | (reg & 0xFC))
+    alloc v := __inl(0xCFC) & 0xFFFFFFFF
+    __sti()
+    return v
+}
+
+proc note_pci() {
+    note_nl()
+    note_line("PCI: place, maker:device, class, revision, whose it is, addresses")
+    alloc bus := 0
+    loop bus < 256 {
+        alloc dev := 0
+        loop dev < 32 {
+            alloc fun := 0
+            alloc most := 1
+            loop fun < most {
+                alloc id := pci_get(bus, dev, fun, 0)
+                if (id & 0xFFFF) != 0xFFFF and (id & 0xFFFF) != 0 {
+                    alloc kind := __lsr(pci_get(bus, dev, fun, 12), 16) & 0xFF
+                    if fun == 0 and (kind & 0x80) != 0 { most := 8 }
+                    note_pci_one(bus, dev, fun, id, kind & 0x7F)
+                }
+                fun += 1
+            }
+            dev += 1
+        }
+        bus += 1
+    }
+    return 0
+}
+
+proc note_pci_one(bus, dev, fun, id, kind) {
+    alloc sort := pci_get(bus, dev, fun, 8)
+    note("  ")
+    note_hex(bus, 2)
+    note_char(58)
+    note_hex(dev, 2)
+    note_char(46)
+    note_dec(fun)
+    note_char(32)
+    note_hex(id & 0xFFFF, 4)
+    note_char(58)
+    note_hex(__lsr(id, 16), 4)
+    note_char(32)
+    note_hex(__lsr(sort, 8), 6)
+    note_char(32)
+    note_hex(sort & 0xFF, 2)
+    if kind == 0 {
+        alloc sub := pci_get(bus, dev, fun, 0x2C)
+        note_char(32)
+        note_hex(sub & 0xFFFF, 4)
+        note_char(58)
+        note_hex(__lsr(sub, 16), 4)
+        alloc reg := 0x10
+        loop reg < 0x28 {
+            note_char(32)
+            note_hex(pci_get(bus, dev, fun, reg), 8)
+            reg += 4
+        }
+        note(" command ")
+        note_hex(pci_get(bus, dev, fun, 4) & 0xFFFF, 4)
+    } elif kind == 1 {
+        note(" leads to bus ")
+        note_hex(__lsr(pci_get(bus, dev, fun, 0x18), 8) & 0xFF, 2)
+    }
+    return note_nl()
+}
+
+# --- All of It ---
+
+proc note_all(rsdp) {
+    note_line("OMG OS, started from a stick. This is what the firmware says about the computer.")
+    note("Try ")
+    note_dec(s_number)
+    note_nl()
+    note_time()
+    note("UEFI ")
+    note_dec(__lsr(__peek32(s_systab + 8), 16))
+    note_char(46)
+    note_dec(__peek16(s_systab + 8))
+    note(", firmware by ")
+    alloc p := __peek64(s_systab + SST_VENDOR)
+    alloc i := 0
+    loop p != 0 and i < 100 {
+        alloc ch := __peek16(p + i * 2)
+        if ch == 0 {
+            break
+        }
+        if ch < 32 or ch > 126 { ch := 46 }
+        note_char(ch)
+        i += 1
+    }
+    note(", version 0x")
+    note_hex(__peek32(s_systab + SST_REVISION), 1)
+    note_nl()
+    note_secure()
+    note_cpu()
+    note_tables()
+    notes_save()
+    note_screens()
+    note_memory()
+    notes_save()
+    note_acpi(rsdp)
+    notes_save()
+    note_pci()
+    note_nl()
+    return notes_save()
+}
+
+# === The Volume on the Stick ================================================
+
+# Where it is, and its first sector, for the kernel to know the stick by.
+proc stick_place(more, handle) {
+    alloc b := interface_of(handle, SBLOCK_LOW, SBLOCK_HIGH)
+    if b == 0 {
+        return note_line("The firmware does not say where the stick is")
+    }
+    alloc media := __peek64(b + SB_MEDIA)
+    alloc each := __peek32(media + SM_BLOCK)
+    alloc page := alloc_low(65536)
+    if each < 512 or each > 4096 or page == 0 {
+        return 0
+    }
+    if __wincall5(__peek64(b + SB_READ), b, __peek32(media + SM_ID), 0, each, page) != 0 {
+        return note_line("The first sector of the stick cannot be read")
+    }
+    __memcpy(more + G_FIRST, page, 512)
+    alloc first := 0
+    alloc node := partition_node(device_path(handle))
+    if node != 0 { first := __peek64(node + HD_START) }
+    alloc times := __udiv(each, 512)
+    __poke64(more + G_LBA, first * times)
+    __poke64(more + G_SECTORS, (__peek64(media + SM_LAST) + 1) * times)
+    note("The stick: ")
+    note_dec(__peek64(more + G_SECTORS))
+    note(" sectors from ")
+    note_dec(first * times)
+    note(" on, ")
+    note_some(page + 3, 8)
+    return note_nl()
+}
+
+# === The Disk of the System =================================================
+
+proc crc_table() {
+    s_crc := alloc_low(4096)
+    alloc i := 0
+    loop i < 256 and s_crc != 0 {
+        alloc c := i
+        alloc k := 0
+        loop k < 8 {
+            c := (c & 1) != 0 ? (c >> 1) ^ 0xEDB88320 : c >> 1
+            k += 1
+        }
+        __poke32(s_crc + i * 4, c)
+        i += 1
+    }
+    return s_crc
+}
+
+proc crc_of(p, n) {
+    alloc c := 0xFFFFFFFF
+    alloc end := p + n
+    loop p < end {
+        c := (c >> 8) ^ __peek32(s_crc + ((c ^ __peek8(p)) & 0xFF) * 4)
+        p += 1
+    }
+    return c ^ 0xFFFFFFFF
+}
+
+# LZ4's blocks: so many bytes as they are, then so many from further back. Returns
+# whether exactly `room` bytes came out.
+proc unpack(from, size, to, room) {
+    alloc end := from + size
+    alloc out := to
+    alloc last := to + room
+    loop from < end {
+        alloc token := __peek8(from)
+        from += 1
+        alloc n := token >> 4
+        if n == 15 {
+            alloc more := 255
+            loop more == 255 and from < end {
+                more := __peek8(from)
+                from += 1
+                n += more
+            }
+        }
+        if n > end - from or n > last - out {
+            return 0
+        }
+        __memcpy(out, from, n)
+        out += n
+        from += n
+        if from >= end {
+            break                               # the last one has nothing behind it
+        }
+        if end - from < 2 {
+            return 0
+        }
+        alloc back := __peek16(from)
+        from += 2
+        n := (token & 15) + 4
+        if n == 19 {
+            alloc more := 255
+            loop more == 255 and from < end {
+                more := __peek8(from)
+                from += 1
+                n += more
+            }
+        }
+        if back == 0 or back > out - to or n > last - out {
+            return 0
+        }
+        if back >= n {
+            __memcpy(out, out - back, n)
+            out += n
+        } else {
+            alloc stop := out + n
+            loop out < stop {
+                __poke8(out, __peek8(out - back))
+                out += 1
+            }
+        }
+    }
+    return out == last
+}
+
+proc system_load(more) {
+    alloc f := file_get("\\OMGOS\\SYSTEM.BIN", 0, F_TO_READ, 0)
+    if f == 0 {
+        give_up("\\OMGOS\\SYSTEM.BIN is not on the stick")
+    }
+    alloc head := alloc_low(SI_HEAD)
+    alloc packed := alloc_low(PIECE_MOST + 65536)
+    if head == 0 or packed == 0 or crc_table() == 0 {
+        give_up("no memory below 4 GiB")
+    }
+    if file_take(f, head, SI_HEAD) != SI_HEAD or __peek64(head) != SI_MAGIC {
+        give_up("\\OMGOS\\SYSTEM.BIN is damaged")
+    }
+    alloc piece := __peek64(head + SI_PIECE)
+    alloc count := __peek64(head + SI_COUNT)
+    if piece < 4096 or piece > PIECE_MOST or count < 1 or count > G_PIECES_MAX {
+        give_up("\\OMGOS\\SYSTEM.BIN is damaged")
+    }
+    tell("[BOOT] Reading the system from the stick")
+    tell_nl()
+    alloc total := 0
+    alloc shown := 0
+    alloc t0 := __rdtsc()
+    alloc i := 0
+    loop i < count {
+        alloc row := head + SI_ROWS + i * 16
+        alloc size := __peek32(row)
+        alloc how := __peek32(row + 4)
+        if how != HOW_ZEROS {
+            if size > piece + 65536 {
+                give_up("\\OMGOS\\SYSTEM.BIN is damaged")
+            }
+            alloc room := alloc_kept(piece)
+            if room == 0 {
+                give_up("this computer has too little memory below 4 GiB")
+            }
+            if file_take(f, packed, size) != size {
+                give_up("\\OMGOS\\SYSTEM.BIN cannot be read to its end")
+            }
+            if crc_of(packed, size) != __peek32(row + 8) {
+                give_up("\\OMGOS\\SYSTEM.BIN has changed: copy it to the stick again")
+            }
+            if how == HOW_PLAIN and size == piece {
+                __memcpy(room, packed, piece)
+            } elif unpack(packed, size, room, piece) == 0 {
+                give_up("\\OMGOS\\SYSTEM.BIN is damaged")
+            }
+            __poke64(more + G_PIECES + i * 8, room)
+            total += size
+        }
+        i += 1
+        if __udiv(i * 20, count) != shown {
+            shown := __udiv(i * 20, count)
+            say(".")
+        }
+    }
+    say_nl()
+    file_shut(f)
+    note("[BOOT] ")
+    note_dec(total)
+    note(" bytes in ")
+    note_dec(__lsr(__rdtsc() - t0, 20))
+    note(" Mi cycles of the processor")
+    note_nl()
+    __poke64(more + G_IMAGE, __peek64(head + SI_IMAGE))
+    __poke64(more + G_PIECE, piece)
+    __wincall2(__peek64(e_boot + SBS_FREE_PAGES), packed, (PIECE_MOST + 65536) >> 12)
+    return 1
+}
+
+# Pages below 4 GiB that the kernel does not see as free, or 0.
+proc alloc_kept(nbytes) {
+    __poke64(e_out, 0xFFFFFFFF)
+    if __wincall4(__peek64(e_boot + BS_ALLOC_PAGES), ALLOC_BELOW, MEM_RESERVED, __lsr(nbytes + 4095, 12), e_out) != 0 {
+        return 0
+    }
+    return __peek64(e_out)
+}
+
+# === The Command Line =======================================================
+
+proc words_add(more, p, n) {
+    alloc at := more + G_WORDS
+    alloc used := 0
+    loop __peek8(at + used) != 0 {
+        used += 1
+    }
+    if used > 0 and used < G_WORDS_MAX - 1 {
+        __poke8(at + used, 32)
+        used += 1
+    }
+    alloc i := 0
+    loop i < n and used < G_WORDS_MAX - 1 {
+        alloc ch := __peek8(p + i)
+        if ch < 33 or ch > 126 { ch := 32 }
+        __poke8(at + used, ch)
+        used += 1
+        i += 1
+    }
+    __poke8(at + used, 0)
+    return 0
+}
+
+proc words_say(more, omg_s) {
+    alloc n := 0
+    loop __peek8(omg_s + 32 + n) != 0 {
+        n += 1
+    }
+    return words_add(more, omg_s + 32, n)
+}
+
+proc words_file(more) {
+    alloc f := file_get("\\OMGOS\\OPTIONS.TXT", 0, F_TO_READ, 0)
+    if f == 0 {
+        return 0
+    }
+    alloc n := file_take(f, s_path + 3000, 200)
+    file_shut(f)
+    if n > 0 { words_add(more, s_path + 3000, n) }
+    return 0
+}
+
+# === Asking =================================================================
+
+proc stick_key() {
+    alloc keys := __peek64(s_systab + SST_CONIN)
+    __poke64(e_out, 0)
+    if keys == 0 {
+        return 0
+    }
+    if __wincall2(__peek64(keys + SIN_KEY), keys, e_out) != 0 {
+        return 0
+    }
+    return __peek16(e_out + 2)
+}
+
+# Which way to start: 1 as usual, 2 with as little as possible. `usual` is what happens
+# when nobody says anything.
+proc stick_menu(usual) {
+    say_nl()
+    say("  OMG OS, from this stick")
+    say_nl()
+    say_nl()
+    say("  It writes to nothing but the stick. The disks of this computer stay as they are.")
+    say_nl()
+    say("  What it finds out about the computer is in the directory REPORT on the stick.")
+    say_nl()
+    say_nl()
+    say("  1  Start")
+    say_nl()
+    say("  2  Start with as little as possible, if 1 does not work")
+    say_nl()
+    say("  3  Do not start: go back to the computer's own menu")
+    say_nl()
+    say_nl()
+    alloc wait := usual == 3 ? MENU_WAITS_LONG : MENU_WAITS
+    if usual == 2 {
+        say("  The last try did not get as far as the desktop.")
+        say_nl()
+    } elif usual == 3 {
+        say("  The last two tries did not get as far as the desktop.")
+        say_nl()
+    }
+    say("  By itself it does ")
+    say_dec(usual)
+    say(" after ")
+    say_dec(wait)
+    say(" seconds")
+    say_nl()
+    alloc left := wait * 20
+    loop left > 0 {
+        alloc k := stick_key()
+        if k >= 49 and k <= 51 {
+            return k - 48
+        }
+        if k == 13 {
+            break
+        }
+        __wincall1(__peek64(e_boot + BS_STALL), 50_000)
+        left -= 1
+    }
+    return usual
+}
+
+# How many tries right before this one did not get as far as the desktop, up to 2. Those
+# that somebody did not want do not count.
+proc tries_failed() {
+    alloc failed := 0
+    alloc i := s_number - 1
+    loop i > 0 and failed < 2 {
+        if file_there("\\REPORT\\#\\3-WORKS.TXT", i) != 0 {
+            break
+        }
+        if file_there("\\REPORT\\#\\NOT-RUN.TXT", i) == 0 { failed += 1 }
+        i -= 1
+    }
+    return failed
+}
+
+# === From loader.omg ========================================================
+
+# Before anything else. `more` is where the page for the kernel is put together.
+proc stick_begin(more, frame, rsdp) {
+    s_systab := __peek64(frame + EF_SYSTAB)
+    s_cr4 := __peek64(frame + EF_CR4)
+    s_path := alloc_low(4096)
+    s_notes := alloc_low(NOTES_ROOM)
+    alloc loaded := loaded_image(e_image)
+    if s_path == 0 or s_notes == 0 or loaded == 0 {
+        give_up("no memory below 4 GiB")
+    }
+    alloc handle := __peek64(loaded + LI_DEVICE)
+    alloc volume := interface_of(handle, FILES_LOW, FILES_HIGH)
+    __poke64(e_out, 0)
+    if volume != 0 { __wincall2(__peek64(volume + FS_OPEN), volume, e_out) }
+    s_root := __peek64(e_out)
+    if s_root == 0 {
+        give_up("the firmware does not give us the files on the stick")
+    }
+    e_giving_up := notes_last
+
+    # The first number that is free, and how the one before it went.
+    file_make("\\REPORT", 0, F_DIRECTORY)
+    s_number := 1
+    loop s_number < TRY_MOST and file_there("\\REPORT\\#", s_number) != 0 {
+        s_number += 1
+    }
+    alloc usual := 1 + tries_failed()
+    file_make("\\REPORT\\#", s_number, F_DIRECTORY)
+    s_file := file_make("\\REPORT\\#\\1-FIRMW.TXT", s_number, 0)
+    if s_file == 0 {
+        say("[BOOT] The stick cannot be written to, so there is no report")
+        say_nl()
+    }
+    logs_find(more)
+    note_all(rsdp)
+    stick_place(more, handle)
+    notes_save()
+
+    alloc choice := stick_menu(usual)
+    note("Chosen: ")
+    note_dec(choice)
+    note_nl()
+    notes_save()
+    if choice == 3 {
+        file_shut(file_make("\\REPORT\\#\\NOT-RUN.TXT", s_number, 0))
+        __wincall4(__peek64(e_boot + BS_EXIT), e_image, 0, 0, 0)
+    }
+    __poke64(more + G_GUEST, 1)
+    words_say(more, "guest=")
+    words_number(more, s_number)
+    if choice == 2 { words_say(more, "cpus=1 disks=off net=off sound=off selftest=none") }
+    words_file(more)
+    system_load(more)
+    return notes_save()
+}
+
+# A number right behind what is there.
+proc words_number(more, n) {
+    alloc at := more + G_WORDS
+    loop __peek8(at) != 0 {
+        at += 1
+    }
+    __poke8(at, 48 + __umod(__udiv(n, 100), 10))
+    __poke8(at + 1, 48 + __umod(__udiv(n, 10), 10))
+    __poke8(at + 2, 48 + __umod(n, 10))
+    return __poke8(at + 3, 0)
+}
+
+# Right before the firmware is left: nothing can be written to the stick through it any
+# more after this. The logs count from here.
+proc stick_end(more) {
+    if s_root == 0 {
+        return 0
+    }
+    note("[BOOT] Leaving the firmware. The kernel's command line: ")
+    note_text(more + G_WORDS)
+    note_nl()
+    notes_save()
+    file_shut(s_file)
+    s_file := 0
+    file_shut(s_root)
+    e_giving_up := 0
+    alloc i := 0
+    loop i < 2 {
+        alloc at := __peek64(more + G_LOG + i * 8)
+        if at != 0 {
+            __poke64(at + G_LOG_NUMBER, s_number)
+            __poke64(at + G_LOG_COUNT, 0)
+            __poke64(at, G_LOG_MAGIC)
+        }
+        i += 1
+    }
+    return 0
+}
