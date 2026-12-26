@@ -262,6 +262,7 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `faces.omg` | 360 | Which interface each element has, which properties stand on it, and those that are an attribute under another name. |
 | `lists.omg` | 140 | Lists of nodes, most of which follow what happens to the page. |
 | `children.omg` | 510 | What scripts do to children and texts (`appendChild` to `replaceChildren`, `splitText`), and why it cannot be done. |
+| `inner.omg` | 560 | `innerText`: the text of an element as a page shows it. |
 | `attrs.omg` | 560 | Attributes for scripts: reading and changing them, those with a namespace, attribute nodes. |
 | `watch.omg` | 330 | `MutationObserver`: who hears of which change. |
 | `walk.omg` | 370 | `TreeWalker` and `NodeIterator`. |
@@ -985,6 +986,13 @@ element. The errors have the words that Chromium gives them, since
 programs show them to people. An observer hears of its records when the
 running script has ended, as a promise does, and while the page is still
 being read, after each piece of it.
+
+`innerText` (`inner.omg`) is the text as a reader sees it: without what is
+hidden, with one space where a line shows one, a new line for each block and
+row of a table, a tab between cells, and the capitals that `text-transform`
+makes. It needs the styles, but no layout, and what was found out about a
+block is kept until the page changes, so that a script can ask a thousand
+links one after another.
 
 Sixty times a second at most, and only when somebody asks for it, the
 page has a turn for the next picture (`frames.omg`): the functions given
