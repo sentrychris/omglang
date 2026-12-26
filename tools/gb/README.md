@@ -78,6 +78,11 @@ Export **HYPER STAR ADVANCE** as a genuine standalone `.gba` ROM with valid Nint
 
 ## Desktop GUI
 
+The desktop of OMG OS has a program of its own for these emulators,
+[`tools/apps/gameboy`](../apps/gameboy/README.md): games side by side, going back in time,
+keys that can be changed. `omggb` is for the terminal, for tests and for the link cable, and
+its window needs nothing but itself.
+
 Interactive launches open with OMG Boy's built-in desktop interface (`tools/gb/ui.omg`), featuring a dark-mode top menu bar, live bottom status bar (system badge, ROM title, status pills, active save slot, toast notifications, and live FPS), integer or aspect-fit viewport scaling, and interactive modals. Pass `--no-ui` to launch a raw borderless game-only window instead, or press `F11` at any time to toggle the menu bar.
 
 ### Menus
@@ -345,3 +350,5 @@ Everything under `tools/gb/` is written in pure OMG with zero third-party depend
 | `tools/gb/gba_demo.omg` | Source and asset generator for **HYPER STAR ADVANCE**, a playable 240×160 GBA Mode 1 space arcade shooter featuring an 8bpp affine spiral nebula vortex, affine banking/barrel-rolling starfighter, alpha-blended shield, Direct Sound DMA PCM groove + PSG soundtrack, ARM↔THUMB HUD renderer, and SRAM high-score saving. |
 | `tools/gb/roms.omg` | The games in a file or a ZIP file: which there are, for which system, and their bytes. The handheld's program uses it. |
 | `tools/gb/png.omg` | Standalone 8-bit truecolor RGB PNG encoder (zlib stored DEFLATE + Adler-32 + CRC-32) used for `--screenshot` and `F12` captures at both `160×144` and `240×160`. |
+| `tools/gb/patch.omg` | IPS, UPS and BPS changes to a game, as translations come: `patch.apply(rom, bytes)`, in memory only |
+| `tools/gb/history.omg` | The last minutes of a game as saved states, of which only the differences are kept, to go back in |

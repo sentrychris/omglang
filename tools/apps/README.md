@@ -23,3 +23,4 @@ so they look and work alike.
 | [`films/`](films/README.md) | a film player for MP4, MOV, Matroska and WebM files, with subtitles |
 | [`music/`](music/README.md) | a music player for MP3, FLAC, Ogg, Opus, M4A, WAV and AIFF files |
 | [`software/`](software/README.md) | finding, installing, updating and removing programs |
+| [`gameboy/`](gameboy/README.md) | plays games for the Game Boy, Game Boy Color and Game Boy Advance |
