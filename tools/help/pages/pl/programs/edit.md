@@ -1,4 +1,4 @@
-<!-- Translated from English page 2e9cc0fd. -->
+<!-- Translated from English page 42d7c2e2. -->
 
 # Edytor tekstu
 
@@ -31,3 +31,9 @@ zapiszesz go przez `Ctrl+S`.
 
 To, czego szukasz, jest wzorcem: `.` to dowolna litera, `[0-9]+` to liczba, a `\.` to
 kropka.
+
+## Pliki ze starszych komputerów
+
+Starszy program może zapisywać w innym zestawie znaków niż UTF-8, na przykład Windows-1251.
+Edytor sam ustala, w którym, pokazuje go na dole i zapisuje plik w tym samym. Jeśli litery są
+błędne, należy wybrać „Znaki” w menu „Plik”, a tam zestaw, w którym są poprawne.

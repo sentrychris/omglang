@@ -1,4 +1,4 @@
-<!-- Translated from English page 2e9cc0fd. -->
+<!-- Translated from English page 42d7c2e2. -->
 
 # Editor de texto
 
@@ -30,3 +30,10 @@ archivo mismo solo cambia cuando lo guarda con `Ctrl+S`.
 - `Ctrl+B`: al otro paréntesis
 
 Lo que se busca es un patrón: `.` es cualquier letra, `[0-9]+` un número y `\.` un punto.
+
+## Archivos de ordenadores antiguos
+
+Un programa antiguo puede escribir con otro juego de caracteres que no es UTF-8, como
+Windows-1251. El editor averigua cuál es, lo muestra abajo y guarda el archivo con el mismo.
+Si las letras están mal, elija «Caracteres» en el menú «Archivo», y allí el juego con el que
+se ven bien.

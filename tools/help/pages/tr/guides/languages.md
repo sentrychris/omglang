@@ -1,4 +1,4 @@
-<!-- Translated from English page 78ca654a. -->
+<!-- Translated from English page 259e975d. -->
 
 # Diller ve klavyeler
 
@@ -42,3 +42,8 @@ dilinizdedir.
 
 Arapça ve İbranice her yerde sağdan sola yazılır, Türkçe bir metnin ortasında da. Onların bir satırı sağdan başlar ve sola giden ok orada
 ileri gider.
+
+## Çince ve Korece adları bulma
+
+Masaüstü Çince olduğunda `wenjian` 文件 adını bulur, ilk harfler olan `wj` de: program listesinde,
+başka listelerde ve dosya ararken. Korecede `ㅍㅇ` 파일 adını bulur.

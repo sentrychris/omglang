@@ -1,4 +1,4 @@
-<!-- Translated from English page 2e9cc0fd. -->
+<!-- Translated from English page 42d7c2e2. -->
 
 # Éditeur de texte
 
@@ -31,3 +31,10 @@ plantage. Le fichier lui-même ne change que lorsque vous l’enregistrez avec `
 
 Ce que vous cherchez est un motif : `.` est n’importe quelle lettre, `[0-9]+` un nombre et
 `\.` un point.
+
+## Fichiers d’ordinateurs plus anciens
+
+Un programme ancien écrit parfois dans un autre jeu de caractères qu’UTF-8, par exemple
+Windows-1251. L’éditeur trouve lequel, l’affiche en bas et enregistre le fichier dans le
+même. Si les lettres sont fausses, choisissez « Caractères » dans le menu « Fichier », puis
+le jeu avec lequel elles sont correctes.

@@ -1,4 +1,4 @@
-<!-- Translated from English page 2e9cc0fd. -->
+<!-- Translated from English page 42d7c2e2. -->
 
 # Editor de texto
 
@@ -30,3 +30,10 @@ arquivo em si só muda quando você o salva com `Ctrl+S`.
 - `Ctrl+B`: para o outro parêntese
 
 O que você procura é um padrão: `.` é qualquer letra, `[0-9]+` um número e `\.` um ponto.
+
+## Arquivos de computadores antigos
+
+Um programa antigo pode gravar em outro conjunto de caracteres que não é UTF-8, como
+Windows-1251. O editor descobre qual, mostra-o embaixo e salva o arquivo no mesmo. Se as
+letras estiverem erradas, escolha “Caracteres” no menu “Arquivo”, e ali o conjunto em que
+elas ficam certas.

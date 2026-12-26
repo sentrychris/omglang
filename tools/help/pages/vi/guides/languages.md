@@ -1,4 +1,4 @@
-<!-- Translated from English page 78ca654a. -->
+<!-- Translated from English page 259e975d. -->
 
 # Ngôn ngữ và bàn phím
 
@@ -41,3 +41,8 @@ Trên trang “Bàn phím”, chọn đúng những gì in trên các phím củ
 
 Tiếng Ả Rập và tiếng Do Thái được viết từ phải sang trái ở mọi nơi, cả ở giữa một văn bản tiếng Việt. Một dòng của chúng bắt đầu từ bên phải, và mũi
 tên sang trái đi tới trong dòng đó.
+
+## Tìm tên tiếng Trung và tiếng Hàn
+
+Khi màn hình làm việc dùng tiếng Trung, `wenjian` tìm ra 文件, và `wj`, tức các chữ cái đầu, cũng vậy: trong danh
+sách chương trình, trong các danh sách khác và khi tìm tập tin. Trong tiếng Hàn, `ㅍㅇ` tìm ra 파일.

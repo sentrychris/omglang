@@ -1,4 +1,4 @@
-<!-- Translated from English page 2e9cc0fd. -->
+<!-- Translated from English page 42d7c2e2. -->
 
 # Teksteditor
 
@@ -30,3 +30,9 @@ Het bestand zelf verandert pas als u het bewaart met `Ctrl+S`.
 - `Ctrl+B`: naar het andere haakje
 
 Waarnaar u zoekt, is een patroon: `.` is elke letter, `[0-9]+` een getal en `\.` een punt.
+
+## Bestanden van oudere computers
+
+Een ouder programma schrijft soms een andere tekenset dan UTF-8, zoals Windows-1251. De
+editor zoekt uit welke, laat die onderaan zien en slaat het bestand weer zo op. Kloppen de
+letters niet, kies dan ‘Tekens’ in het menu ‘Bestand’, en daar de set waarin ze kloppen.
