@@ -26,6 +26,10 @@ server.
   subtitles must be those of the moment.
 - **Subtitles** of all formats, files beside the film, languages.
 - **Colours**, beside the formulas of the standards.
+- **Several processors.** `crew_test.omg` gives the same orders to a decoding process
+  that works alone and to one with helpers, and compares every picture: whole films,
+  jumps, damaged films, a film whose pictures get another size, and helpers that are
+  killed.
 - **The window**, with keys and mouse, and somebody who presses anything in it, 300
   times. After every step it is compared with one that is drawn anew, and the
   colour in its middle must be that of the picture that belongs to the moment.
@@ -40,11 +44,15 @@ export OMG_FONTS=tools/draw/fonts
 ./films_test FOLDER --broken SEED FILES
 ./films_test FOLDER --leftovers SEED FILES
 python3 tests/video/mkv/make.py MANY 1 2000; ./films_test FOLDER --matroska MANY/
+OMG_FILMS_CREW=3 ./films_test FOLDER --engine SEED STEPS     # three processes decode
+bin/omg --build tests/films/crew_test.omg crew_test
+./crew_test FOLDER ROUNDS SEED
 ```
 
 `FOLDER` is where the test may write. Before this was checked in: 18,000 steps with the
 engine, 12,000 in the window, 40,200 damaged films, 16,000 with damaged pictures and
-2,000 Matroska files at random.
+2,000 Matroska files at random. With helpers: 1,600 rounds of jumps, as many damaged
+films, 800 killed helpers, and 4,500 steps with the engine.
 Where omg builds through C, the suite builds without optimisation and passes `--quick`,
 which makes them shorter.
 

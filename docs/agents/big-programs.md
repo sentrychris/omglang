@@ -88,9 +88,11 @@ read by the built one and back).
   MOV, also in pieces) and `mkv.omg` (Matroska, WebM). `words.omg` reads
   subtitles, `tools/audio/packets.omg` the sound of a track, `colour.omg` makes
   pixels of a picture. `h264.omg` (H.264 Baseline, Main and High decoder, 8-bit
-  4:2:0 progressive, bit-exact with ffmpeg), `aac.omg` (AAC-LC), `play.omg` (a
-  simple player in one file), `mp4info.omg` and `aacinfo.omg` (checksums per
-  picture or per block of sound).
+  4:2:0 progressive, bit-exact with ffmpeg), `team.omg` (the same on several
+  processors: copies of the program that share the pictures; whatever changes the
+  books of `h264.omg` has to do so in all of them alike, also for pictures that they do
+  not decode), `aac.omg` (AAC-LC), `play.omg` (a simple player in one file),
+  `mp4info.omg` and `aacinfo.omg` (checksums per picture or per block of sound).
 - Uses byte lists heavily; `bytes_copy` for motion compensation. The loops over
   samples take eight at a time, and they are fast only if the compiler joins the
   eight loads and stores: it does if it is certain that the list is a byte list and

@@ -17,8 +17,8 @@ mkdir -p "$FI_W/files" "$FI_W/home" "$FI_W/run"
 
 section "Film player (tools/apps/films)"
 
-assert_eq "omg --check finds nothing wrong" "" \
-    "$("$OMG_NATIVE" --check tools/apps/films/films.omg 2>&1; "$OMG_NATIVE" --check tests/films/films_test.omg 2>&1)"
+assert_eq "omg --check finds nothing wrong" "" "$(
+    for f in tools/apps/films/films.omg tests/films/films_test.omg tests/films/crew_test.omg; do "$OMG_NATIVE" --check "$f" 2>&1; done)"
 if build_for_test tests/films/films_test.omg "$FI_W/films_test" >/dev/null 2>&1; then
     pass "the tests build"
 else
@@ -32,6 +32,22 @@ if [ -n "$fi_summary" ]; then
 else
     fail "files, subtitles, playing, the window and random users" "$(printf '%s\n' "$fi_out" | tail -n 25 | cut -c 1-1500)"
 fi
+
+# One film decoded by several processes at once. Windows cannot copy programs, so
+# there one does it.
+section "Film player: on several processors"
+
+"$OMG_NATIVE" --build tests/films/crew_test.omg "$FI_W/crew_test" >/dev/null 2>&1 || fail "crew_test builds"
+fi_out=$("$FI_W/crew_test" "$FI_W/files" $([ -n "$QUICK" ] && echo 12 || echo 60) 2>&1 | tr -d '\r')
+case "$fi_out" in
+    "PASS [crew]"*) pass "jumps, damaged films, other sizes and killed helpers: the same pictures as from one" ;;
+    *) fail "jumps, damaged films, other sizes and killed helpers: the same pictures as from one" "$(printf '%s\n' "$fi_out" | tail -n 25 | cut -c 1-1500)" ;;
+esac
+fi_out=$(env -u OMG_SCALE -u OMG_THEME OMG_FONTS=tools/draw/fonts OMG_FILMS_CREW=3 HOME="$FI_W/home" "$FI_W/films_test" "$FI_W/files" --engine 4 $([ -n "$QUICK" ] && echo 60 || echo 300) 2>&1 | tr -d '\r')
+case "$fi_out" in
+    "PASS [films]"*) pass "somebody who does anything to a film that three decode" ;;
+    *) fail "somebody who does anything to a film that three decode" "$(printf '%s\n' "$fi_out" | tail -n 25 | cut -c 1-1500)" ;;
+esac
 
 if [ "$(omg_default_target)" != linux-x64 ]; then
     echo "  (the program on a desktop is not run here: that needs Linux on x86-64)"
