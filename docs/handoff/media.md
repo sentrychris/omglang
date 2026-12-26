@@ -52,9 +52,8 @@ What it lacks, most useful first:
    Then several processors, as `team.omg` does for H.264.
 2. **Films made at random**, which found nearly all mistakes in the other decoders. The parts that no film
    went through are listed in [tests/video/README.md](../../tests/video/README.md#av1).
-3. **The light of HDR films**, which look grey now; the same is needed for VP9 with 10 bits.
-4. **AVIF photos**: a picture of AV1 in a box like that of HEIC.
-5. The licence of the makers' patents asks that its text lies beside the program
+3. **AVIF photos**: a picture of AV1 in a box like that of HEIC.
+4. The licence of the makers' patents asks that its text lies beside the program
    ([Patents](../10-video.md#patents)). Whether OMG does that is for its owner to decide.
 
 ## Traps
@@ -110,7 +109,7 @@ for the line `Cpus_allowed_list` in `/proc/self/status`, which the kernel does n
 
 1. The decision about H.265; what AV1 lacks.
 2. The film player in the languages of the desktop, with help.
-3. VP9 with 10 bits (films in HDR), VP8 and VP9 on several processors.
+3. VP9 with 10 bits (`tools/video/hdr.omg` has the light of HDR films already), VP8 and VP9 on several processors.
 4. The upper half of HE-AAC: such files play, but dull. DTS. Chapters. Subtitles that are pictures.
 5. Colour profiles of photos in the picture viewer; animated WebP and PNG beyond the first picture.
 6. Ligatures for icon fonts, colour fonts, hinting.

@@ -109,7 +109,7 @@ that costs nothing.
 
 - H.265, which newer cameras and phones write. The player says so and
   plays the sound.
-- VP9 with 10 bits a sample. AV1 with 10 bits plays, but HDR films look grey.
+- VP9 with 10 bits a sample. AV1 with 10 bits plays, also HDR films, as a usual screen can show them.
 - AV1 at full speed when it is large: see [how fast it is](../../../docs/10-video.md#how-fast-it-is).
 - DTS, which some films from discs have for sound; the upper half of HE-AAC.
 - Subtitles that are pictures (those of DVD and Blu-ray); the movements and shapes
