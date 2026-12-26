@@ -8,9 +8,12 @@
 #
 # Deflate is a stream of bits: runs of bytes copied as they are, or
 # symbols under a Huffman code, each either a byte or "copy n bytes
-# from d bytes back". The codes are read through a table that has
-# one entry for every possible next `max` bits, so a symbol costs one
-# look-up.
+# from d bytes back".
+#
+# This is where a page, a picture or a clone of a repository spends its
+# time, so it is written for the compiler: what the inner loop reads and
+# writes are byte lists that are made here, and it takes them eight or
+# four bytes at a time.
 
 alloc LEN_BASE := [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
 alloc LEN_EXTRA := [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
@@ -18,77 +21,124 @@ alloc DIST_BASE := [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 2
 alloc DIST_EXTRA := [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
 alloc ORDER := [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
 
-alloc fixed_lit := false
-alloc fixed_dist := false
+# --- The tables of a code -------------------------------------------------
 
-# The look-up table for a code given the length of each symbol's
-# code: [table, bits]; each entry is symbol * 16 + length, or 0 where
-# no code leads. false when the lengths make no code.
-proc table_of(lengths, n) {
+# A code is read through a table with an entry for all that the next 10 (9 for
+# distances, 7 for the lengths of codes) bits can be. A longer code leads from
+# there to a second table for the rest of its bits. An entry has four bytes:
+# how many bits the code has, with what it is in the upper two; the number of
+# extra bits; and a number of 16 bits.
+alloc LIT_BITS := 10
+alloc DIST_BITS := 9
+alloc SHORT_BITS := 7
+alloc PLAIN := 0                       # the number is the symbol
+alloc BASE := 1                        # the number is where a length or distance begins
+alloc END := 2
+alloc ON := 3                          # the number is where the second table begins, and in
+                                       # place of the extra bits is the mask for its bits
+alloc NOTHING := 63                    # no code leads there: more bits than there can be
+
+# What the symbols mean.
+alloc SYMBOLS := 0
+alloc LITERALS := 1
+alloc DISTANCES := 2
+
+alloc fixed_lit := to_bytes([])
+alloc fixed_dist := to_bytes([])
+
+# The table for the code whose symbols have the lengths lens[from:from + n].
+# An empty one when the lengths make no code.
+proc _codes(lens, from, n, bits, meaning) {
     alloc count := list_repeat(0, 16)
-    alloc maxlen := 0
-    alloc i := 0
-    loop i < n {
-        alloc l := lengths[i]
-        count[l] += 1
-        if l > maxlen {
-            maxlen := l
-        }
-        i += 1
+    for i in from..from + n {
+        count[lens[i]] += 1
     }
-    if maxlen == 0 {
-        return [[0, 0], 1]
-    }
+    count[0] := 0
     alloc next := list_repeat(0, 16)
     alloc code := 0
-    alloc bits := 1
-    loop bits <= maxlen {
-        code := (code + count[bits - 1]) << 1
-        if bits == 1 {
-            code := 0
-        }
-        next[bits] := code
-        bits += 1
-    }
-    alloc size := 1 << maxlen
-    alloc table := list_repeat(0, size)
-    i := 0
-    loop i < n {
-        alloc len := lengths[i]
-        if len != 0 {
-            alloc c := next[len]
-            next[len] := c + 1
-            if c >= (1 << len) {
-                return false
+    alloc longest := 0
+    alloc first := 1 << bits           # the first of the entries that lead on
+    for len in 1..16 {
+        code := code + count[len - 1] << 1
+        next[len] := code
+        if count[len] > 0 {
+            longest := len
+            if code + count[len] > 1 << len {
+                return to_bytes([])
             }
-            # the code arrives lowest bit first: turn it round
-            alloc r := 0
-            alloc k := 0
-            loop k < len {
-                r := (r << 1) | ((c >> k) & 1)
-                k += 1
-            }
-            alloc step := 1 << len
-            alloc e := (i << 4) | len
-            loop r < size {
-                table[r] := e
-                r += step
+            if len > bits and first == 1 << bits {
+                first := code >> len - bits
             }
         }
-        i += 1
     }
-    return [table, maxlen]
+    alloc size := 1 << bits
+    alloc more := longest > bits ? longest - bits : 0
+    alloc table := bytes_repeat(NOTHING, (size + ((size - first) << more)) * 4)
+    for i in 0..n {
+        alloc len := lens[from + i]
+        if len == 0 {
+            continue
+        }
+        alloc c := next[len]
+        next[len] := c + 1
+        alloc kind := PLAIN
+        alloc extra := 0
+        alloc number := i
+        if meaning == LITERALS and i >= 256 {
+            if i == 256 {
+                kind := END
+            } elif i < 286 {
+                kind := BASE
+                extra := LEN_EXTRA[i - 257]
+                number := LEN_BASE[i - 257]
+            } else {
+                continue
+            }
+        } elif meaning == DISTANCES {
+            if i >= 30 {
+                continue
+            }
+            kind := BASE
+            extra := DIST_EXTRA[i]
+            number := DIST_BASE[i]
+        }
+        # the code arrives lowest bit first: turn it round
+        alloc r := 0
+        for k in 0..len {
+            r := r << 1 | c >> k & 1
+        }
+        alloc at := r
+        alloc step := 1 << len
+        alloc end := size
+        if len > bits {
+            alloc second := size + ((c >> len - bits) - first << more)
+            alloc link := (r & size - 1) * 4
+            table[link] := ON << 6
+            table[link + 1] := (1 << more) - 1
+            table[link + 2] := second & 255
+            table[link + 3] := second >> 8
+            at := second + (r >> bits)
+            step := 1 << len - bits
+            end := second + (1 << more)
+        }
+        loop at < end {
+            table[at * 4] := kind << 6 | len
+            table[at * 4 + 1] := extra
+            table[at * 4 + 2] := number & 255
+            table[at * 4 + 3] := number >> 8
+            at += step
+        }
+    }
+    return table
 }
+
+# --- Unpacking ------------------------------------------------------------
 
 # Unpack the deflate stream in `src` starting at byte `pos`. `hint`
 # is how large the result is expected to be (0 when unknown).
 # Returns [bytes, where the stream ended], or false if it is broken.
 proc inflate(src, pos, hint) {
-    alloc r := _run(src, pos, hint, none, none, false)
-    if r == false {
-        return false
-    }
-    return [length(r[0]) == r[1] ? r[0] : r[0][:r[1]], r[3]]
+    return _run({src: src, at: pos, more: none}, hint, none, false)
 }
 
 # The same for what does not fit into memory. `more()` gives the next bytes
@@ -97,112 +147,134 @@ proc inflate(src, pos, hint) {
 # afterwards. Returns [bytes, position], where whatever follows the stream
 # begins, or false if it is broken.
 proc stream(src, pos, more, take) {
-    alloc r := _run(src, pos, ROOM, more, take, false)
-    return r == false ? false : [r[2], r[3]]
+    return _run({src: src, at: pos, more: more}, ROOM, take, false)
 }
 
 alloc WINDOW := 32768                  # how far back a copy can reach
 alloc ROOM := 262_144
-alloc AHEAD := 65536                   # what is read at once
+alloc AHEAD := 65536                   # what is taken from the source at once
 alloc HEAD := 1024                     # more than what stands before the data of a block
+alloc SLACK := 8                       # behind the end of `out`, for writing eight bytes at once
+alloc MASK := 0xFF_FFFF_FFFF_FFFF
 
-# What is left of the bytes from p on, and more. The eight before them stay,
-# since some may be in `bb` and turn out to belong to what follows.
-proc _refill(src, p, more) {
-    alloc out := src[p > 8 ? p - 8 : 0:]
-    loop length(out) < AHEAD {
-        alloc b := more()
-        if length(b) == 0 {
-            break
+# Moves what is left of w[from:to] to its start and puts what follows in the
+# source behind it. Returns how much is there then; less than HEAD only at the
+# end of the source.
+proc _fill(w, from, to, s) {
+    alloc have := to - from
+    bytes_copy(w, from, w, 0, have)
+    loop have < HEAD or s.at < length(s.src) and have < length(w) {
+        alloc at := s.at | 0           # an Int for certain, and so is all that is counted from it
+        alloc some := length(s.src) - at
+        if some <= 0 {
+            if s.more == none {
+                break
+            }
+            alloc more := s.more
+            s.src := more()
+            s.at := 0
+            if length(s.src) == 0 {
+                s.more := none
+                break
+            }
+            continue
         }
-        out := out + b
+        if some > length(w) - have {
+            some := length(w) - have
+        }
+        bytes_copy(s.src, at, w, have, some)
+        s.at := at + some
+        have += some
     }
-    return out
+    return have
 }
 
 # Room for `add` more bytes after the first `op` in `out`: a longer list.
 proc _grown(out, op, add) {
-    alloc bigger := bytes_repeat(0, (op + add) * 2)
+    alloc bigger := bytes_repeat(0, (op + add) * 2 + SLACK)
     bytes_copy(out, 0, bigger, 0, op)
     return bigger
 }
 
-# `more` and `take` are as for stream(). With `part`, no more than `hint`
-# bytes are wanted, and they may end anywhere: where the data is broken too.
-proc _run(src, pos, hint, more, take, part) {
-    alloc n := length(src)
-    alloc cap := hint
-    if cap < 1024 {
-        cap := (n - pos) * 4 + 1024
-    }
-    alloc out := bytes_repeat(0, cap)
+# `s` is the source: {src, at: where to go on in it, more}. With `part`, no more
+# than `hint` bytes are wanted, and they may end anywhere, where the data is broken
+# too: the result is then [bytes, how many of them count].
+proc _run(s, hint, take, part) {
+    # Without a hint, what is there says something about what will come out.
+    # With one it does not: what follows in `src` may be much more than this
+    # stream.
+    hint |= 0
+    alloc there := length(s.src) - (s.at | 0)
+    alloc cap := hint > 0 ? hint : there * 4 + 1024
+    alloc out := bytes_repeat(0, cap + SLACK)
     alloc op := 0
+    alloc kept := 0                    # so much at the start of `out` was given away already
+    # The source goes through w, eight bytes at a time into bb. The lowest bn
+    # bits of bb are taken; what stands above them is right as well, so it does
+    # not matter that it is written there again.
+    alloc ahead := AHEAD
+    if s.more == none {
+        ahead := there
+        if hint > 0 and hint + hint // 8 < ahead {
+            ahead := hint + hint // 8
+        }
+        ahead := ahead < 2 * HEAD ? 2 * HEAD : ahead > AHEAD ? AHEAD : ahead
+    }
+    alloc w := bytes_repeat(0, ahead)
+    alloc p := 0
+    alloc n := 0
+    alloc dry := false                 # nothing more comes into w
     alloc bb := 0
     alloc bn := 0
-    alloc p := pos
     alloc final := false
-    alloc kept := 0                    # so much at the start of `out` was given away already
     loop not final {
-        if more != none and p + HEAD > n {
-            src := _refill(src, p, more)
-            p := p > 8 ? 8 : p
-            n := length(src)
-            if n < HEAD {
-                more := none
-            }
+        if p + HEAD > n and not dry {
+            p -= bn >> 3               # what was taken ahead goes back
+            bn &= 7
+            n := _fill(w, p, n, s)
+            p := 0
+            dry := n < HEAD
         }
         loop bn < 24 and p < n {
-            bb |= src[p] << bn
+            bb |= w[p] << bn
             bn += 8
             p += 1
         }
         if bn < 3 {
-            return part ? [out, op, src, p] : false
+            return part ? [out, op] : false
         }
         final := (bb & 1) == 1
-        alloc kind := (bb >> 1) & 3
+        alloc kind := bb >> 1 & 3
         bb >>= 3
         bn -= 3
+        if kind == 3 {
+            return part ? [out, op] : false
+        }
         if kind == 0 {
             # bytes as they are: back to a whole byte first
-            alloc drop := bn & 7
-            bb >>= drop
-            bn -= drop
             p -= bn // 8
             bb := 0
             bn := 0
             if p + 4 > n {
-                return part ? [out, op, src, p] : false
+                return part ? [out, op] : false
             }
-            alloc len := src[p] | (src[p + 1] << 8)
+            alloc len := w[p] | w[p + 1] << 8
             p += 4
-            if take == none {
-                if part {
-                    alloc fits := n - p < cap - op ? n - p : cap - op
-                    if len > fits {
-                        bytes_copy(src, p, out, op, fits)
-                        return [out, op + fits, src, p]
-                    }
-                } elif p + len > n {
-                    return false
-                }
-                if op + len > cap {
-                    out := _grown(out, op, len)
-                    cap := length(out)
-                }
-                bytes_copy(src, p, out, op, len)
-                op += len
-                p += len
-                continue
+            if take == none and op + len > cap {
+                out := _grown(out, op, len)
+                cap := length(out) - SLACK
             }
             loop len > 0 {
-                if p == n and more != none {
-                    src := _refill(src, p, more)
-                    p := p > 8 ? 8 : p
-                    n := length(src)
-                }
                 if p == n {
-                    return part ? [out, op, src, p] : false
+                    if dry {
+                        return part ? [out, op] : false
+                    }
+                    n := _fill(w, 0, 0, s)
+                    p := 0
+                    dry := n < HEAD
+                    if n == 0 {
+                        return part ? [out, op] : false
+                    }
                 }
                 if op == cap {
                     take(out, kept, op)
@@ -217,152 +289,153 @@ proc _run(src, pos, hint, more, take, part) {
                 if some > cap - op {
                     some := cap - op
                 }
-                bytes_copy(src, p, out, op, some)
+                bytes_copy(w, p, out, op, some)
                 op += some
                 p += some
                 len -= some
             }
             continue
         }
-        if kind == 3 {
-            return part ? [out, op, src, p] : false
-        }
-        alloc lt := false
-        alloc dt := false
+        alloc lt := to_bytes([])
+        alloc dt := to_bytes([])
         if kind == 1 {
-            if fixed_lit == false {
-                alloc fl := list_repeat(8, 288)
-                alloc fi := 144
-                loop fi < 256 {
-                    fl[fi] := 9
-                    fi += 1
+            if length(fixed_lit) == 0 {
+                alloc fl := bytes_repeat(8, 288)
+                for i in 144..256 {
+                    fl[i] := 9
                 }
-                loop fi < 280 {
-                    fl[fi] := 7
-                    fi += 1
+                for i in 256..280 {
+                    fl[i] := 7
                 }
-                fixed_lit := table_of(fl, 288)
-                fixed_dist := table_of(list_repeat(5, 30), 30)
+                fixed_lit := _codes(fl, 0, 288, LIT_BITS, LITERALS)
+                fixed_dist := _codes(bytes_repeat(5, 30), 0, 30, DIST_BITS, DISTANCES)
             }
             lt := fixed_lit
             dt := fixed_dist
         } else {
-            loop bn < 14 and p < n {
-                bb |= src[p] << bn
-                bn += 8
-                p += 1
-            }
             alloc hlit := (bb & 0x1F) + 257
-            alloc hdist := ((bb >> 5) & 0x1F) + 1
-            alloc hclen := ((bb >> 10) & 0x0F) + 4
+            alloc hdist := (bb >> 5 & 0x1F) + 1
+            alloc hclen := (bb >> 10 & 0x0F) + 4
             bb >>= 14
             bn -= 14
-            alloc cl := list_repeat(0, 19)
-            alloc ci := 0
-            loop ci < hclen {
+            if bn < 0 {
+                return part ? [out, op] : false
+            }
+            alloc cl := bytes_repeat(0, 19)
+            for i in 0..hclen {
                 loop bn < 3 and p < n {
-                    bb |= src[p] << bn
+                    bb |= w[p] << bn
                     bn += 8
                     p += 1
                 }
-                cl[ORDER[ci]] := bb & 7
+                cl[ORDER[i]] := bb & 7
                 bb >>= 3
                 bn -= 3
-                ci += 1
             }
-            alloc ct := table_of(cl, 19)
-            if ct == false {
-                return part ? [out, op, src, p] : false
+            if bn < 0 {
+                return part ? [out, op] : false
             }
-            alloc ctab := ct[0]
-            alloc cmask := (1 << ct[1]) - 1
-            alloc lens := list_repeat(0, hlit + hdist)
+            alloc ct := _codes(cl, 0, 19, SHORT_BITS, SYMBOLS)
+            if length(ct) == 0 {
+                return part ? [out, op] : false
+            }
+            alloc all := hlit + hdist
+            alloc lens := bytes_repeat(0, all)
             alloc li := 0
-            loop li < hlit + hdist {
+            loop li < all {
                 loop bn < 24 and p < n {
-                    bb |= src[p] << bn
+                    bb |= w[p] << bn
                     bn += 8
                     p += 1
                 }
-                alloc ce := ctab[bb & cmask]
-                alloc cbits := ce & 0x0F
-                if cbits == 0 or cbits > bn {
-                    return part ? [out, op, src, p] : false
+                alloc co := (bb & 127) * 4
+                alloc cbits := ct[co] & 63
+                if cbits > bn {
+                    return part ? [out, op] : false
                 }
                 bb >>= cbits
                 bn -= cbits
-                alloc sym := ce >> 4
+                alloc sym := ct[co + 2]
                 if sym < 16 {
                     lens[li] := sym
                     li += 1
+                    continue
+                }
+                alloc rep := 0
+                alloc val := 0
+                if sym == 16 {
+                    if li == 0 {
+                        return part ? [out, op] : false
+                    }
+                    val := lens[li - 1]
+                    rep := 3 + (bb & 3)
+                    bb >>= 2
+                    bn -= 2
+                } elif sym == 17 {
+                    rep := 3 + (bb & 7)
+                    bb >>= 3
+                    bn -= 3
                 } else {
-                    alloc rep := 0
-                    alloc val := 0
-                    if sym == 16 {
-                        if li == 0 {
-                            return part ? [out, op, src, p] : false
-                        }
-                        val := lens[li - 1]
-                        rep := 3 + (bb & 3)
-                        bb >>= 2
-                        bn -= 2
-                    } elif sym == 17 {
-                        rep := 3 + (bb & 7)
-                        bb >>= 3
-                        bn -= 3
-                    } else {
-                        rep := 11 + (bb & 0x7F)
-                        bb >>= 7
-                        bn -= 7
-                    }
-                    if li + rep > hlit + hdist {
-                        return part ? [out, op, src, p] : false
-                    }
-                    loop rep > 0 {
-                        lens[li] := val
-                        li += 1
-                        rep -= 1
-                    }
+                    rep := 11 + (bb & 0x7F)
+                    bb >>= 7
+                    bn -= 7
+                }
+                if li + rep > all or bn < 0 {
+                    return part ? [out, op] : false
+                }
+                loop rep > 0 {
+                    lens[li] := val
+                    li += 1
+                    rep -= 1
                 }
             }
-            lt := table_of(lens, hlit)
-            dt := table_of(lens[hlit:], hdist)
-            if lt == false or dt == false {
-                return part ? [out, op, src, p] : false
+            lt := _codes(lens, 0, hlit, LIT_BITS, LITERALS)
+            dt := _codes(lens, hlit, hdist, DIST_BITS, DISTANCES)
+            if length(lt) == 0 or length(dt) == 0 {
+                return part ? [out, op] : false
             }
         }
-        alloc ltab := lt[0]
-        alloc lmask := (1 << lt[1]) - 1
-        alloc dtab := dt[0]
-        alloc dmask := (1 << dt[1]) - 1
         loop true {
-            if more != none and p + 8 > n {
-                src := _refill(src, p, more)
-                p := p > 8 ? 8 : p
-                n := length(src)
-                if n < AHEAD {
-                    more := none
+            # A literal takes at most 15 bits, a copy 48.
+            if bn < 32 {
+                if p + 16 > n and not dry {
+                    p -= bn >> 3
+                    bn &= 7
+                    n := _fill(w, p, n, s)
+                    p := 0
+                    dry := n < HEAD
+                }
+                if p + 8 <= n {
+                    bb := (bb | (w[p] | w[p + 1] << 8 | w[p + 2] << 16 | w[p + 3] << 24 | w[p + 4] << 32 | w[p + 5] << 40 | w[p + 6] << 48 | w[p + 7] << 56) << bn) & MASK
+                    alloc whole := 55 - bn >> 3
+                    p += whole
+                    bn += whole << 3
+                } else {
+                    loop bn < 48 and p < n {
+                        bb |= w[p] << bn
+                        bn += 8
+                        p += 1
+                    }
                 }
             }
-            loop bn < 48 and p < n {
-                bb |= src[p] << bn
-                bn += 8
-                p += 1
+            alloc o := (bb & 1023) << 2
+            alloc e := lt[o] | lt[o + 1] << 8 | lt[o + 2] << 16 | lt[o + 3] << 24
+            if (e & 0xC0) == 0xC0 {
+                o := (e >> 16) + (bb >> LIT_BITS & (e >> 8 & 255)) << 2
+                e := lt[o] | lt[o + 1] << 8 | lt[o + 2] << 16 | lt[o + 3] << 24
             }
-            alloc e := ltab[bb & lmask]
-            alloc eb := e & 0x0F
-            if eb == 0 or eb > bn {
-                return part ? [out, op, src, p] : false
+            alloc eb := e & 63
+            if eb > bn {
+                return part ? [out, op] : false
             }
             bb >>= eb
             bn -= eb
-            alloc s := e >> 4
-            if s < 256 {
+            if (e & 0xC0) == 0 {
                 if op >= cap {
-                    if part { return [out, op, src, p] }
+                    if part { return [out, op] }
                     if take == none {
                         out := _grown(out, op, 0)
-                        cap := length(out)
+                        cap := length(out) - SLACK
                     } else {
                         take(out, kept, op)
                         bytes_copy(out, op - WINDOW, out, 0, WINDOW)
@@ -370,44 +443,55 @@ proc _run(src, pos, hint, more, take, part) {
                         kept := WINDOW
                     }
                 }
-                out[op] := s
+                out[op] := e >> 16
                 op += 1
                 continue
             }
-            if s == 256 {
+            if (e & 0x80) != 0 {
                 break
             }
-            s -= 257
-            if s >= 29 {
-                return part ? [out, op, src, p] : false
+            if bn < 33 {
+                if p + 8 <= n {
+                    bb := (bb | (w[p] | w[p + 1] << 8 | w[p + 2] << 16 | w[p + 3] << 24 | w[p + 4] << 32 | w[p + 5] << 40 | w[p + 6] << 48 | w[p + 7] << 56) << bn) & MASK
+                    alloc whole := 55 - bn >> 3
+                    p += whole
+                    bn += whole << 3
+                } else {
+                    loop bn < 48 and p < n {
+                        bb |= w[p] << bn
+                        bn += 8
+                        p += 1
+                    }
+                }
             }
-            alloc xb := LEN_EXTRA[s]
-            alloc length_ := LEN_BASE[s] + (bb & ((1 << xb) - 1))
+            alloc xb := e >> 8 & 255
+            alloc len := (e >> 16) + (bb & (1 << xb) - 1)
             bb >>= xb
             bn -= xb
-            alloc de := dtab[bb & dmask]
-            alloc db := de & 0x0F
-            if db == 0 or db > bn {
-                return part ? [out, op, src, p] : false
+            o := (bb & 511) << 2
+            e := dt[o] | dt[o + 1] << 8 | dt[o + 2] << 16 | dt[o + 3] << 24
+            if (e & 0xC0) == 0xC0 {
+                o := (e >> 16) + (bb >> DIST_BITS & (e >> 8 & 255)) << 2
+                e := dt[o] | dt[o + 1] << 8 | dt[o + 2] << 16 | dt[o + 3] << 24
             }
-            bb >>= db
-            bn -= db
-            alloc ds := de >> 4
-            if ds >= 30 {
-                return part ? [out, op, src, p] : false
+            eb := e & 63
+            if eb > bn {
+                return part ? [out, op] : false
             }
-            alloc dxb := DIST_EXTRA[ds]
-            alloc dist := DIST_BASE[ds] + (bb & ((1 << dxb) - 1))
-            bb >>= dxb
-            bn -= dxb
+            bb >>= eb
+            bn -= eb
+            xb := e >> 8 & 255
+            alloc dist := (e >> 16) + (bb & (1 << xb) - 1)
+            bb >>= xb
+            bn -= xb
             if bn < 0 or dist > op {
-                return part ? [out, op, src, p] : false
+                return part ? [out, op] : false
             }
-            if op + length_ > cap {
-                if part { return [out, op, src, p] }
+            if op + len > cap {
+                if part { return [out, op] }
                 if take == none {
-                    out := _grown(out, op, length_)
-                    cap := length(out)
+                    out := _grown(out, op, len)
+                    cap := length(out) - SLACK
                 } else {
                     take(out, kept, op)
                     bytes_copy(out, op - WINDOW, out, 0, WINDOW)
@@ -415,12 +499,24 @@ proc _run(src, pos, hint, more, take, part) {
                     kept := WINDOW
                 }
             }
-            if dist >= length_ {
-                bytes_copy(out, op - dist, out, op, length_)
-                op += length_
+            alloc from := op - dist
+            alloc stop := op + len
+            if dist >= 8 {
+                loop op < stop {
+                    alloc v := out[from] | out[from + 1] << 8 | out[from + 2] << 16 | out[from + 3] << 24 | out[from + 4] << 32 | out[from + 5] << 40 | out[from + 6] << 48 | out[from + 7] << 56
+                    out[op] := v & 255
+                    out[op + 1] := v >> 8 & 255
+                    out[op + 2] := v >> 16 & 255
+                    out[op + 3] := v >> 24 & 255
+                    out[op + 4] := v >> 32 & 255
+                    out[op + 5] := v >> 40 & 255
+                    out[op + 6] := v >> 48 & 255
+                    out[op + 7] := v >> 56 & 255
+                    op += 8
+                    from += 8
+                }
+                op := stop
             } else {
-                alloc from := op - dist
-                alloc stop := op + length_
                 loop op < stop {
                     out[op] := out[from]
                     op += 1
@@ -429,12 +525,21 @@ proc _run(src, pos, hint, more, take, part) {
             }
         }
     }
+    if part { return [out, op] }
     # bytes read ahead and not used belong to whatever follows
     p -= bn // 8
-    if take != none and op > kept {
-        take(out, kept, op)
+    if take != none {
+        if op > kept {
+            take(out, kept, op)
+        }
+        return [w[p:n] + s.src[s.at:], 0]
     }
-    return [out, op, src, p]
+    alloc end := s.at - (n - p)
+    if op < length(out) // 2 {
+        return [out[:op], end]
+    }
+    list_truncate(out, op)
+    return [out, end]
 }
 
 # The content of a zlib stream (as in PNG), or false.
@@ -457,7 +562,7 @@ proc first(src, n) {
         return [[], 0]
     }
     # room for the longest copy that begins before the end
-    alloc r := _run(src, 2, n + 1024, none, none, true)
+    alloc r := _run({src: src, at: 2, more: none}, n + 1024, none, true)
     return [r[0], r[1] < n ? r[1] : n]
 }
 
