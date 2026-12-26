@@ -157,7 +157,7 @@ A clock that shows a year before 2020 (Game Boy) or 2000 (GBA) is taken for
 one that was never set, and the game's clock then runs on from the saved time.
 
 Save states were made at odd moments, loaded into a fresh emulator and played
-on: no difference in 159 of 159 for the pictures of the GBA (its sound is not
+on: no difference in 180 of 180 for the pictures of the GBA (its sound is not
 kept to the last bit), one in 354 for the Game Boy.
 
 ## Damaged files

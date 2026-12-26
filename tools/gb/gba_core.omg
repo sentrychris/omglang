@@ -104,7 +104,8 @@ alloc save_kind := 0           # one of the SAVE_ kinds
 alloc save_size := 0
 alloc save_type_name := "None"
 alloc save_open := false       # the kind is a guess that the first access may change
-alloc save_rest := bytes_repeat(0, 0)   # what the file has beyond the kind that was guessed
+alloc save_known := false      # it cannot be any other
+alloc save_file := bytes_repeat(0, 0)   # the file as it was loaded
 alloc sram_dirty_flag := false
 
 # Flash state machine.
@@ -1083,12 +1084,9 @@ proc set_save_kind(kind) {
     if n > save_size { n := save_size }
     if n > 0 { bytes_copy(old, 0, save_mem, 0, n) }
     # A larger chip than was thought: the rest of the file belongs to it too.
-    alloc more := save_size - n
-    if more > length(save_rest) { more := length(save_rest) }
-    if more > 0 {
-        bytes_copy(save_rest, 0, save_mem, n, more)
-        save_rest := save_rest[more:]
-    }
+    alloc have := length(save_file)
+    if have > save_size { have := save_size }
+    if have > n { bytes_copy(save_file, n, save_mem, n, have - n) }
 }
 
 proc save_read8(addr) {
@@ -8871,9 +8869,10 @@ proc load_rom(rom_bytes) {
     }
 
     save_mem := bytes_repeat(0, 0)
-    save_rest := bytes_repeat(0, 0)
+    save_file := bytes_repeat(0, 0)
     set_save_kind(hdr.save_kind)
-    save_open := not hdr.save_known
+    save_known := hdr.save_known
+    save_open := not save_known
     eeprom_bits := 0
     sram_dirty_flag := false
     has_rtc := hdr.has_rtc
@@ -8944,10 +8943,9 @@ proc set_palette(mode) {
 # What a file has beyond the chip goes back into it: other emulators write the
 # time there, and the chip may turn out to be a larger one.
 proc get_sram() {
-    if length(save_rest) == 0 { return save_mem[:save_size] }
-    alloc out := bytes_repeat(0, save_size + length(save_rest))
+    if length(save_file) <= save_size or save_kind == SAVE_NONE { return save_mem[:save_size] }
+    alloc out := save_file[:]
     bytes_copy(save_mem, 0, out, 0, save_size)
-    bytes_copy(save_rest, 0, out, save_size, length(save_rest))
     return out
 }
 
@@ -8956,20 +8954,18 @@ proc load_sram(data) {
     alloc n := length(src)
     if n == 0 { return save_kind != SAVE_NONE }
     if save_kind == SAVE_NONE and not save_open { return false }
-    save_rest := bytes_repeat(0, 0)
-    if save_open {
-        # A file too large for the kind that was guessed says more than the guess.
-        alloc kind := save_kind
-        if n >= 131072 { kind := SAVE_FLASH128 }
-        else if n >= 65536 and kind != SAVE_FLASH128 { kind := SAVE_FLASH64 }
-        else if kind == SAVE_NONE and (n == 512 or n == 8192) { kind := SAVE_EEPROM }
-        else if kind == SAVE_NONE or (kind == SAVE_EEPROM and n >= 32768) { kind := SAVE_SRAM }
-        if kind != save_kind { set_save_kind(kind) }
+    save_file := src[:]
+    if save_kind == SAVE_NONE {
+        # No text in the ROM: the size of the file tells most.
+        if n >= 131072 { set_save_kind(SAVE_FLASH128) }
+        else if n >= 65536 { set_save_kind(SAVE_FLASH64) }
+        else if n == 512 or n == 8192 { set_save_kind(SAVE_EEPROM) }
+        else { set_save_kind(SAVE_SRAM) }
+    } else if save_kind == SAVE_EEPROM and save_open and n >= 32768 {
+        # The ROM has the text for SRAM too.
+        set_save_kind(SAVE_SRAM)
     }
-    if n > length(save_mem) {
-        n := length(save_mem)
-        save_rest := src[n:]
-    }
+    if n > length(save_mem) { n := length(save_mem) }
     bytes_copy(src, 0, save_mem, 0, n)
     sram_dirty_flag := false
     return true
@@ -9062,7 +9058,7 @@ proc save_state() {
     ss_put_bool(hdr, cpu_halted)
     ss_put_i64(hdr, cpu_cyc)
     ss_put_u32(hdr, bios_last_read)
-    alloc notice := 0
+    alloc notice := 0xFFFFFFFF
     if irq_check_pending { notice := 16 }
     elif irq_at != INF_CYC { notice := irq_at - cpu_cyc }
     ss_put_u32(hdr, notice)
@@ -9298,17 +9294,22 @@ proc load_state(state_bytes) {
     dma_end_pc := -1
     bios_last_read := ss_get_u32(data, pos) pos += 4
     # How far the processor is from noticing an interrupt. Older states have
-    # another number here, which irq_look below makes good.
+    # another number here, or 0 also when there is none, which is made good below.
     alloc notice := ss_get_u32(data, pos) pos += 4
     cpu_branched := false
     irq_check_pending := notice == 16
     irq_at := INF_CYC
-    if notice >= 0 and notice <= 30 { irq_at := cpu_cyc + notice }
+    dma_at := INF_CYC
+    dma_waits := 0
 
     # Interrupts & system
     reg_ie := ss_get_u16(data, pos) & 0x3FFF pos += 2
     reg_if := ss_get_u16(data, pos) & 0x3FFF pos += 2
-    if not irq_check_pending { irq_look(cpu_cyc) }
+    if notice > 0 and notice <= 30 or notice == 0 and (reg_ie & reg_if) != 0 {
+        irq_at := cpu_cyc + notice
+    } else {
+        irq_look(cpu_cyc)
+    }
     reg_ime := data[pos] & 1 pos += 1
     reg_waitcnt := ss_get_u16(data, pos) pos += 2
     reg_postflg := data[pos] & 1 pos += 1
@@ -9525,6 +9526,8 @@ proc load_state(state_bytes) {
         tilt_step := data[pos] & 1 pos += 1
         tilt_seen_x := ss_get_u16(data, pos) & 0xFFF pos += 2
         tilt_seen_y := ss_get_u16(data, pos) & 0xFFF pos += 2
+    } else {
+        save_open := not save_known
     }
 
     # Restore bulk RAM buffers.
