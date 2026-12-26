@@ -19,7 +19,8 @@
 #
 # What's different from native-c.omg:
 #   - JS has GC, so no refcount calls (omg_inc/omg_dec disappear).
-#   - BigInt represents OMG ints (i64 precision past 2^53).
+#   - An Int is a Number, or a BigInt where that is not exact (from 2^53
+#     on). A Float is an OmgFloat, an object with the Number in it.
 #   - Lists are JS arrays, dicts are JS Maps, none is null.
 #   - There is no goto. Jumps become `if`, `while` and `try` again
 #     (see "Jumps" below), and what the instructions do on the operand
@@ -29,6 +30,7 @@
 # end and live in backend.omg.
 
 import "backend.omg" as be
+import "kinds.omg" as kinds
 
 # === JS string escaping ==================================================
 
@@ -140,6 +142,11 @@ alloc JS_BINARY := freeze({
 
 alloc JS_ERROR_KINDS := ["RuntimeError", "SyntaxError", "TypeError", "UndefinedIdentError", "ValueError", "ModuleImportError"]
 
+# An Int, see omg_int_of in omg_rt.js.
+proc int_js(value) {
+    return "" + value + (value > 9007199254740991 or value < -9007199254740991 ? "n" : "")
+}
+
 # The bytecode carries the bits of a Float. A Float is written with the
 # fewest digits that read back as the same number, and JavaScript reads
 # them the same way.
@@ -183,6 +190,7 @@ proc flow_of(code, lo, hi, funcs) {
     alloc sources := list_repeat(0, n + 1)     # forward jumps to it
     alloc earliest := list_repeat(-1, n + 1)   # the first of them
     alloc loop_end := list_repeat(-1, n + 1)   # after the last jump back to it
+    alloc entered := {}                        # what a SWITCH leads to
     alloc tries := []                          # [SETUP_EXCEPT, handler]
     alloc targets := []
     depth[0] := 0
@@ -198,8 +206,9 @@ proc flow_of(code, lo, hi, funcs) {
             }
             alloc next := d - effect[0] + effect[1]
             alloc lev := level[i]
-            if op == "JUMP" or op == "JUMP_IF_FALSE" {
-                alloc t := instr[1] - lo
+            for goal in op == "SETUP_EXCEPT" ? [] : be.goes_to(instr) {
+                alloc t := goal - lo
+                if op == "SWITCH" { entered[t] := true }
                 if t < 0 or t >= n {
                     panic("native-js: a jump out of a proc at instruction " + (lo + i))
                 }
@@ -219,7 +228,8 @@ proc flow_of(code, lo, hi, funcs) {
                 if depth[t] != next {
                     panic("native-js: jumps with different operand stacks to instruction " + (lo + t))
                 }
-            } elif op == "SETUP_EXCEPT" {
+            }
+            if op == "SETUP_EXCEPT" {
                 alloc h := instr[1] - lo
                 depth[h] := next + 1
                 level[h] := lev
@@ -285,7 +295,7 @@ proc flow_of(code, lo, hi, funcs) {
     }
     return {
         depth: depth, level: level, sources: sources, loop_end: loop_end,
-        blocks: blocks,
+        blocks: blocks, entered: entered,
         flagged: raises_after_pop(code, lo, funcs, tries, level, depth)
     }
 }
@@ -337,6 +347,8 @@ alloc X_FIRST := 1    # the position (see below) that has to be set before it, o
 alloc X_LAST := 2     # the one that is set after it: 0 the same as before, -1 unknown
 alloc X_KIND := 3     # one of these:
 alloc X_DEEP := 4     # how many levels of expressions are in it
+alloc X_CAN := 5      # what it can be, as kinds.omg says it; missing for anything
+alloc X_RAW := 6      # there for a Float that is a Number and no OmgFloat yet
 alloc K_CONST := 0    #   a literal, or a variable of the stack
 alloc K_VAR := 1      #   a variable, which something else could change
 alloc K_VALUE := 2    #   anything else
@@ -352,6 +364,54 @@ alloc FILE_STEP := 16777216
 
 proc constant(text) { return [text, 0, 0, K_CONST, 0] }
 
+proc can_be(x) { return length(x) > X_CAN ? x[X_CAN] : kinds.ALL }
+
+proc is_raw(x) { return length(x) > X_RAW }
+
+# A Float in an OmgFloat takes memory each time one comes out of a sum. So what
+# is certainly a Float stays a Number until something needs a value of OMG: in an
+# expression, and in a variable that never holds anything else.
+#
+# The expression as a value of OMG.
+proc as_value(b, x) {
+    if is_raw(x) == false { return x }
+    alloc text := x[X_TEXT]
+    if x[X_KIND] == K_CONST {
+        # A literal is made once, before the program runs.
+        alloc floats := b.ctx["floats"]
+        if has_key(floats, text) == false { floats[text] := "omg_f" + length(floats) }
+        text := floats[text]
+    } else {
+        text := "new OmgFloat(" + bare(text) + ")"
+    }
+    return [text, x[X_FIRST], x[X_LAST], x[X_KIND] == K_CONST ? K_CONST : K_VALUE, x[X_DEEP] + 1, kinds.FLOAT]
+}
+
+# An expression that is certainly an Int or certainly a Float as a Number.
+proc raw_text(x) {
+    alloc text := x[X_TEXT]
+    if is_raw(x) { return text }
+    if can_be(x) == kinds.INT {
+        if x[X_KIND] == K_CONST and text[0] != "_" and text[length(text) - 1] != "n" { return text }
+        return "Number(" + bare(text) + ")"
+    }
+    return text[0] == "(" ? "(" + text + ".v)" : text + ".v"
+}
+
+proc is_number(x) { return can_be(x) == kinds.INT or can_be(x) == kinds.FLOAT }
+
+# Does the variable hold a Number for a Float?
+proc is_raw_variable(b, name) {
+    alloc who := b.ctx["current_func"]
+    if who != "" and kinds.is_global(who, name) { who := "" }
+    alloc known := b.ctx["raw"]
+    alloc key := who + " " + name
+    if has_key(known, key) == false {
+        known[key] := kinds.held(who, name) == kinds.FLOAT and always_set(b, name) and (name in be.INJECTED_GLOBALS) == false
+    }
+    return known[key]
+}
+
 proc set_position(b, at) {
     alloc line := (at - 1) % FILE_STEP
     if b.one_file { return "omg_line = " + line }
@@ -362,6 +422,13 @@ proc set_position(b, at) {
 # that raises errors at position `at` (0 if it does not): [text, first,
 # last, deep].
 proc arguments(b, parts, at) {
+    alloc a := placed(b, parts, at)
+    a[0] := length(a[0]) == 1 ? a[0][0] : list_join(a[0], ", ")
+    return a
+}
+
+# The same with a list of texts.
+proc placed(b, parts, at) {
     alloc first := 0
     alloc last := 0
     alloc deep := 0
@@ -388,26 +455,126 @@ proc arguments(b, parts, at) {
         }
         last := at
     }
-    return [length(texts) == 1 ? texts[0] : list_join(texts, ", "), first, last, deep]
+    return [texts, first, last, deep]
 }
 
-# Takes the `n` topmost expressions from the stack.
-proc take(stack, n) {
+# Takes the `n` topmost expressions from the stack, as values of OMG.
+proc take(b, stack, n) {
     alloc from := length(stack) - n
-    alloc out := stack[from:]
+    alloc out := [as_value(b, x) for x in stack[from:]]
     list_truncate(stack, from)
     return out
 }
 
+proc take_one(b, stack) { return as_value(b, list_pop(stack)) }
+
+# Two numbers with an operator between them, which raises no error.
+proc between(b, stack, sign, kind) {
+    alloc y := list_pop(stack)
+    alloc x := list_pop(stack)
+    alloc a := placed(b, [x, y], 0)
+    append(stack, ["(" + a[0][0] + " " + sign + " " + a[0][1] + ")", a[1], a[2], kind, a[3] + 1])
+}
+
+# The expression x with another text.
+proc with_text(x, text) {
+    alloc out := x[:]
+    out[X_TEXT] := text
+    return out
+}
+
+# Turns the `n` topmost into Numbers.
+proc to_raw(stack, n) {
+    for k in length(stack) - n..length(stack) { stack[k] := with_text(stack[k], raw_text(stack[k])) }
+}
+
+# The topmost is a Float as a Number.
+proc raw_result(stack) {
+    alloc x := stack[length(stack) - 1]
+    loop length(x) <= X_RAW { append(x, kinds.FLOAT) }
+    return true
+}
+
+# Numbers that are known to be such, without a call or with one that works on
+# Numbers. Says whether there was a way.
+alloc SIGNS := freeze({ADD: "+", SUB: "-", MUL: "*", LT: "<", LE: "<=", GT: ">", GE: ">=", EQ: "==", NE: "!="})
+alloc OF_FLOATS := freeze({
+    sin: "Math.sin", cos: "Math.cos", tan: "Math.tan", sqrt: "omg_raw_sqrt", log: "omg_raw_log", pow: "omg_raw_pow", float: ""
+})
+alloc FROM_FLOAT := freeze({int: "omg_raw_int", floor: "omg_raw_floor", ceil: "omg_raw_ceil", round: "omg_raw_round", abs: "Math.abs"})
+
+proc push_number(b, stack, op, arg, at) {
+    alloc n := length(stack)
+    if op == "NEG" {
+        if can_be(stack[n - 1]) != kinds.FLOAT { return false }
+        to_raw(stack, 1)
+        alloc x := list_pop(stack)
+        append(stack, ["(- " + x[X_TEXT] + ")", x[X_FIRST], x[X_LAST], K_VALUE, x[X_DEEP] + 1])
+        return raw_result(stack)
+    }
+    if op == "BUILTIN" {
+        alloc name := arg[0]
+        for k in 1..arg[1] + 1 {
+            if is_number(stack[n - k]) == false { return false }
+        }
+        if name == "pow" and can_be(stack[n - 1]) == kinds.INT and can_be(stack[n - 2]) == kinds.INT { return false }
+        if has_key(OF_FLOATS, name) {
+            to_raw(stack, arg[1])
+            if name == "float" {
+                alloc x := list_pop(stack)
+                append(stack, x[X_KIND] == K_CONST ? [x[X_TEXT], x[X_FIRST], x[X_LAST], K_CONST, 0] : x[:X_CAN])
+            } else {
+                call_raw(b, stack, OF_FLOATS[name], arg[1], name == "sin" or name == "cos" or name == "tan" ? 0 : at)
+            }
+            return raw_result(stack)
+        }
+        if has_key(FROM_FLOAT, name) == false or can_be(stack[n - 1]) != kinds.FLOAT { return false }
+        to_raw(stack, 1)
+        call_raw(b, stack, FROM_FLOAT[name], 1, name == "abs" ? 0 : at)
+        return name == "abs" ? raw_result(stack) : true
+    }
+    if has_key(SIGNS, op) == false and op != "DIV" { return false }
+    alloc x := stack[n - 2]
+    alloc y := stack[n - 1]
+    if is_number(x) == false or is_number(y) == false { return false }
+    alloc floats := can_be(x) == kinds.FLOAT or can_be(y) == kinds.FLOAT
+    if op == "DIV" {
+        to_raw(stack, 2)
+        call_raw(b, stack, "omg_raw_div", 2, at)
+        return raw_result(stack)
+    }
+    if op == "ADD" or op == "SUB" or op == "MUL" {
+        if floats == false { return false }
+        to_raw(stack, 2)
+        between(b, stack, SIGNS[op], K_VALUE)
+        return raw_result(stack)
+    }
+    # An Int that is a BigInt can be compared with a Number.
+    if can_be(x) == kinds.FLOAT { stack[n - 2] := with_text(x, raw_text(x)) }
+    if can_be(y) == kinds.FLOAT { stack[n - 1] := with_text(y, raw_text(y)) }
+    between(b, stack, SIGNS[op] + (floats == false and (op == "EQ" or op == "NE") ? "=" : ""), K_BOOL)
+    return true
+}
+
+proc call_raw(b, stack, name, n, at) {
+    alloc parts := []
+    for k in 0..n { append(parts, stack[length(stack) - n + k]) }
+    list_truncate(stack, length(stack) - n)
+    alloc a := arguments(b, parts, at)
+    append(stack, [name + "(" + a[0] + ")", a[1], a[2], K_VALUE, a[3] + 1])
+}
+
 # A function of the runtime, or a proc, with the `n` topmost expressions.
 proc call_of(b, stack, name, n, at, kind) {
-    alloc a := arguments(b, take(stack, n), at)
+    alloc a := arguments(b, take(b, stack, n), at)
     append(stack, [name + "(" + a[0] + ")", a[1], a[2], kind, a[3] + 1])
 }
 
 # `x` where only true and false will do.
 proc truth(x) {
-    if x[X_KIND] == K_BOOL or x[X_TEXT] == "true" or x[X_TEXT] == "false" { return x[X_TEXT] }
+    if x[X_KIND] == K_BOOL or x[X_TEXT] == "true" or x[X_TEXT] == "false" or can_be(x) == kinds.BOOL { return x[X_TEXT] }
+    if can_be(x) == kinds.INT or is_raw(x) { return "(" + x[X_TEXT] + " !== 0)" }
+    if can_be(x) == kinds.TEXT { return "(" + x[X_TEXT] + " !== \"\")" }
     return "omg_truthy(" + x[X_TEXT] + ")"
 }
 
@@ -444,13 +611,21 @@ proc forget(b, n) {
     }
 }
 
+# Is there certainly a value in a variable wherever the proc works with it? Of
+# those in cells nothing is known: other procs store in them.
+proc always_set(b, name) {
+    alloc who := b.ctx["current_func"]
+    return be.name_is_boxed(name, b.ctx) == false and kinds.always_set(kinds.is_global(who, name) ? "" : who, name)
+}
+
 # The value of a variable. If nothing may have been stored in it yet, that
 # is asked first: OMG_UNSET raises an UndefinedIdentError, as in the VM.
 proc push_variable(b, stack, name, at) {
     alloc js := js_var(name)
     alloc cell := be.name_is_boxed(name, b.ctx) ? "[0]" : ""
-    if has_key(b.is_set, name) {
+    if has_key(b.is_set, name) or always_set(b, name) {
         append(stack, [js + cell, 0, 0, K_VAR, 0])
+        if is_raw_variable(b, name) { raw_result(stack) }
         return none
     }
     b.unset[name] := true
@@ -466,9 +641,18 @@ proc push_equal(b, stack, no) {
     alloc n := length(stack)
     alloc x := stack[n - 2][X_TEXT]
     alloc y := stack[n - 1][X_TEXT]
+    # So it is with these, whatever they are compared with.
+    alloc plain := kinds.INT | kinds.BOOL | kinds.NONE | kinds.TEXT
+    if (can_be(stack[n - 2]) | can_be(stack[n - 1])) & ~plain == 0 {
+        between(b, stack, no ? "!==" : "===", K_BOOL)
+        return none
+    }
     if is_simple(x) or is_simple(y) {
         alloc is_bool := stack[n - 2][X_KIND] == K_BOOL
-        alloc a := arguments(b, take(stack, 2), 0)
+        alloc parts := take(b, stack, 2)
+        x := parts[0][X_TEXT]
+        y := parts[1][X_TEXT]
+        alloc a := arguments(b, parts, 0)
         alloc text := "(" + x + (no ? " !== " : " === ") + y + ")"
         if is_bool and y == "false" { text := no ? x : "!" + x }
         append(stack, [text, a[1], a[2], K_BOOL, a[3] + 1])
@@ -484,6 +668,13 @@ proc is_simple(text) {
 # If the instruction leaves one value and does nothing else, puts it on the
 # stack, as an expression of what was there, and returns true.
 proc push_value(b, stack, i) {
+    if make_value(b, stack, i) == false { return false }
+    alloc x := stack[length(stack) - 1]
+    if length(x) <= X_CAN { append(x, kinds.left_by(b.lo + i)) }
+    return true
+}
+
+proc make_value(b, stack, i) {
     alloc instr := b.code[b.lo + i]
     alloc op := instr[0]
     alloc arg := instr[1]
@@ -492,7 +683,7 @@ proc push_value(b, stack, i) {
         return true
     }
     if op == "PUSH_INT" {
-        append(stack, constant(arg + "n"))
+        append(stack, constant(int_js(arg)))
         return true
     }
     if op == "PUSH_STR" {
@@ -509,8 +700,9 @@ proc push_value(b, stack, i) {
     }
     if op == "PUSH_FLOAT_BITS" {
         append(stack, constant(float_js(arg)))
-        return true
+        return raw_result(stack)
     }
+    if push_number(b, stack, op, arg, position(b, i)) { return true }
     if op == "EQ" or op == "NE" {
         push_equal(b, stack, op == "NE")
         return true
@@ -549,12 +741,12 @@ proc push_value(b, stack, i) {
         return true
     }
     if op == "BUILD_LIST" {
-        alloc a := arguments(b, take(stack, arg), 0)
+        alloc a := arguments(b, take(b, stack, arg), 0)
         append(stack, ["[" + a[0] + "]", a[1], a[2], K_VALUE, a[3] + 1])
         return true
     }
     if op == "BUILD_DICT" {
-        alloc a := arguments(b, take(stack, 2 * arg), 0)
+        alloc a := arguments(b, take(b, stack, 2 * arg), 0)
         alloc text := arg == 0 ? "new Map()" : "omg_dict([" + a[0] + "])"
         append(stack, [text, a[1], a[2], K_VALUE, a[3] + 1])
         return true
@@ -564,9 +756,15 @@ proc push_value(b, stack, i) {
         return true
     }
     if op == "EXPECT" {
+        if kinds.passes(b.lo + i) { return true }
         append(stack, constant("" + arg[1]))
         append(stack, constant("\"" + js_escape(arg[0]) + "\""))
         call_of(b, stack, "omg_expect", 3, position(b, i), K_VALUE)
+        return true
+    }
+    if op == "JOIN" {
+        append(stack, constant(arg[0] + ", " + arg[1] + ", " + arg[2]))
+        call_of(b, stack, "omg_join", 3, position(b, i), K_VALUE)
         return true
     }
     if op == "CALL" and has_key(b.ctx["funcs"], arg) {
@@ -578,12 +776,12 @@ proc push_value(b, stack, i) {
             call_of(b, stack, "omg_call" + arg, arg + 1, position(b, i), K_VALUE)
             return true
         }
-        alloc a := arguments(b, take(stack, arg + 1), position(b, i))
+        alloc a := arguments(b, take(b, stack, arg + 1), position(b, i))
         append(stack, ["omg_call(" + a[0] + ")", a[1], a[2], K_VALUE, a[3] + 1])
         return true
     }
     if op == "CALL_METHOD" {
-        alloc parts := take(stack, arg[1])
+        alloc parts := take(b, stack, arg[1])
         append(stack, constant("\"" + js_escape(arg[0]) + "\""))
         for p in parts { append(stack, p) }
         call_of(b, stack, arg[1] <= 3 ? "omg_method" + arg[1] : "omg_method", arg[1] + 2, position(b, i), K_VALUE)
@@ -610,6 +808,9 @@ proc choice(b, i, test) {
     if no == false { return false }
     alloc x := yes[0]
     alloc y := no[0]
+    alloc raw := (is_raw(x) or is_raw(y)) and can_be(x) == kinds.FLOAT and can_be(y) == kinds.FLOAT
+    x := raw ? with_text(x, raw_text(x)) : as_value(b, x)
+    y := raw ? with_text(y, raw_text(y)) : as_value(b, y)
     if x[X_DEEP] > X_MOST or y[X_DEEP] > X_MOST or test[X_DEEP] > X_MOST { return false }
 
     # The position before each of the two is the one after the test.
@@ -644,7 +845,9 @@ proc choice(b, i, test) {
     } else {
         text := truth(test) + " ? " + ways[0] + " : " + ways[1]
     }
-    return [["(" + text + ")", first, after, is_bool ? K_BOOL : K_VALUE, deep + 1], no[1]]
+    alloc out := ["(" + text + ")", first, after, is_bool ? K_BOOL : K_VALUE, deep + 1, can_be(x) | can_be(y)]
+    if raw { append(out, true) }
+    return [out, no[1]]
 }
 
 proc is_truth(x) {
@@ -662,6 +865,11 @@ proc one_value(b, i, goal) {
         if op == "JUMP" {
             if instr[1] - b.lo != goal { return false }
             break
+        }
+        if has_key(b.flow.entered, i) { return false }
+        if op == "NOP" and b.flow.loop_end[i] < 0 {
+            i := i + 1
+            continue
         }
         if b.flow.loop_end[i] >= 0 or length(stack) < be.stack_effect(instr, b.ctx["funcs"])[0] { return false }
         if op == "JUMP_IF_FALSE" {
@@ -688,11 +896,12 @@ proc one_value(b, i, goal) {
 #   unless  test, at, text: if (!test) text
 #   block   body
 #   if      test, at, body, other: `other` is the else part or false
+#   switch  test, at, cases: [text, values] for each, the first is for all others
 #   loop    body
 #   try     body, caught, other: `caught` are the first lines of the catch
 #
-# `at` is a position to set before the test, or "". All but the first two
-# have a `label`, 0 until something needs it.
+# `at` is a position to set before the test, or "". Those with a body have a
+# `label`, 0 until something needs it.
 
 proc position(b, i) {
     alloc lines := b.ctx["src_lines"]
@@ -734,11 +943,12 @@ proc slot(b, k) {
 proc spill(b, all) {
     alloc k := 0
     for x in b.stack {
+        if is_raw(x) and (all or x[X_KIND] != K_CONST) { x := as_value(b, x) }
         alloc text := "_" + k
         if x[X_TEXT] != text and (all or x[X_KIND] != K_CONST) {
             slot(b, k)
             put_settled(b, x[X_FIRST], x[X_LAST], text + " = " + bare(x[X_TEXT]) + ";")
-            b.stack[k] := constant(text)
+            b.stack[k] := [text, 0, 0, K_CONST, 0, can_be(x)]
         }
         k := k + 1
     }
@@ -756,7 +966,7 @@ proc stack_of_slots(b, n) {
 
 # A statement that is a call with the `n` topmost expressions.
 proc put_call(b, name, n, at) {
-    alloc parts := take(b.stack, n)
+    alloc parts := take(b, b.stack, n)
     spill(b, false)
     alloc a := arguments(b, parts, at)
     put_settled(b, a[1], a[2], name + "(" + a[0] + ");")
@@ -825,7 +1035,7 @@ proc jump_text(b, i, t, always) {
         }
         if s.exit == t {
             leaves(b, s)
-            if s.kind == "loop" and inner_loop { return "break;" }
+            if s.kind == "loop" and inner_loop and b.in_switch == false { return "break;" }
             return "break " + label_of(b, s.node) + ";"
         }
         if s.kind == "loop" { inner_loop := false }
@@ -1046,7 +1256,10 @@ proc write_instruction(b, i) {
         return i + 1
     }
 
+    if op == "SWITCH" { return write_switch(b, i, arg) }
+
     open_scopes(b, i, -1)
+    if op == "NOP" { return i + 1 }
     if push_value(b, b.stack, i) {
         if b.stack[length(b.stack) - 1][X_DEEP] > X_MOST { spill(b, true) }
         return i + 1
@@ -1064,6 +1277,7 @@ proc write_instruction(b, i) {
     }
     if op == "STORE" or op == "STORE_LOCAL" {
         alloc x := list_pop(b.stack)
+        if is_raw_variable(b, arg) { x := with_text(x, raw_text(x)) } else { x := as_value(b, x) }
         spill(b, false)
         alloc js := js_var(arg)
         alloc boxed := be.name_is_boxed(arg, b.ctx)
@@ -1074,7 +1288,7 @@ proc write_instruction(b, i) {
             now_set(b, arg)
             return i + 1
         }
-        if has_key(b.is_set, arg) == false {
+        if has_key(b.is_set, arg) == false and always_set(b, arg) == false {
             if x[X_KIND] != K_CONST {
                 alloc k := slot(b, length(b.stack))
                 put_settled(b, x[X_FIRST], x[X_LAST], k + " = " + bare(x[X_TEXT]) + ";")
@@ -1091,8 +1305,16 @@ proc write_instruction(b, i) {
         put_call(b, "omg_index_set", 3, at)
         return i + 1
     }
+    if op == "SPLIT" {
+        # Each byte has its own place in the program.
+        alloc at_each := [position(b, k - b.lo) for k in arg[3]]
+        alloc places := [(at_each[k] - 1) % FILE_STEP for k in 0..length(at_each)]
+        append(b.stack, constant(arg[0] + ", " + arg[1] + ", " + arg[2] + ", " + (places[0] == places[length(places) - 1] ? "null" : "" + places)))
+        put_call(b, "omg_split", 4, at_each[0])
+        return i + 1
+    }
     if op == "STORE_ATTR" {
-        alloc value := list_pop(b.stack)
+        alloc value := take_one(b, b.stack)
         append(b.stack, constant("\"" + js_escape(arg) + "\""))
         append(b.stack, value)
         put_call(b, "omg_attr_set", 3, at)
@@ -1127,7 +1349,7 @@ proc write_instruction(b, i) {
     }
     b.reached := false
     if op == "RET" {
-        alloc x := list_pop(b.stack)
+        alloc x := take_one(b, b.stack)
         spill(b, false)
         put_settled(b, x[X_FIRST], x[X_LAST], "return omg_leave(" + x[X_TEXT] + ");")
         return i + 1
@@ -1155,6 +1377,36 @@ proc write_instruction(b, i) {
     panic("native-js: opcode '" + op + "' not implemented yet")
 }
 
+# A row of tests of one variable, see rows.omg.
+proc write_switch(b, i, arg) {
+    alloc test := take_one(b, b.stack)
+    if can_be(test) != kinds.INT and be.has_texts(arg) == false { test := with_text(test, "omg_case(" + test[X_TEXT] + ")") }
+    spill(b, true)
+    open_scopes(b, i, -1)
+    alloc at := settle(b, test[X_FIRST], test[X_LAST])
+    alloc cases := []          # [what to do, the values for which]
+    alloc falls := false
+    b.in_switch := true
+    for k in 0..length(arg) // 2 + 1 {
+        alloc text := jump_text(b, i, arg[2 * k] - b.lo, false)
+        if text == "" {
+            text := "break;"
+            falls := true
+        }
+        alloc value := k == 0 ? "" : type_of(arg[2 * k - 1]) == 2 ? int_js(arg[2 * k - 1]) : "\"" + js_escape(arg[2 * k - 1]) + "\""
+        if k == 0 {
+            append(cases, [text, []])
+            continue
+        }
+        alloc same := [c for c in cases if c[0] == text]
+        if length(same) == 0 { append(cases, [text, [value]]) } else { append(same[0][1], value) }
+    }
+    b.in_switch := false
+    put(b, {kind: "switch", test: test[X_TEXT], at: at, cases: cases})
+    b.reached := falls
+    return i + 1
+}
+
 # A call that ends the proc gives up the frame of the proc before it, when
 # all arguments are there: `omg_leave` takes the frame off and returns what
 # it is given. A proc that calls itself goes back to its start instead,
@@ -1162,7 +1414,7 @@ proc write_instruction(b, i) {
 proc write_tail_call(b, i, fname) {
     alloc params := b.ctx["funcs"][fname][0]
     alloc n := length(params)
-    alloc parts := take(b.stack, n)
+    alloc parts := take(b, b.stack, n)
     spill(b, false)
     if fname == b.ctx["current_func"] {
         b.again := true
@@ -1263,13 +1515,26 @@ proc print_nodes(out, pads, n, nodes, skip) {
             be.buf_add(out, pad + "if (!" + node.test + ") " + node.text + "\n")
         } elif kind == "if" {
             print_if(out, pads, n, node)
+        } elif kind == "switch" {
+            if node.at != "" { be.buf_add(out, pad + statements(node.at) + "\n") }
+            be.buf_add(out, pad + "switch (" + bare(node.test) + ") {\n")
+            for k in 1..length(node.cases) + 1 {
+                alloc c := node.cases[k % length(node.cases)]
+                for value in c[1] { be.buf_add(out, pad + "    case " + value + ":\n") }
+                if k == length(node.cases) { be.buf_add(out, pad + "    default:\n") }
+                be.buf_add(out, pad_of(pads, n + 2) + c[0] + "\n")
+            }
+            be.buf_add(out, pad + "}\n")
         } elif kind == "block" and node.label == 0 {
             print_nodes(out, pads, n, node.body, false)
         } else {
             alloc label := node.label == 0 ? "" : "L" + node.label + ": "
             if kind == "block" {
+                # Those around a switch, one for each place it leads to, would
+                # go far to the right.
+                alloc first := length(node.body) == 0 ? "" : node.body[0].kind
                 be.buf_add(out, pad + label + "{\n")
-                print_nodes(out, pads, n + 1, node.body, false)
+                print_nodes(out, pads, first == "switch" or (first == "block" and node.body[0].label != 0) ? n : n + 1, node.body, false)
             } elif kind == "loop" {
                 # A test at the start that leaves the loop is its condition.
                 alloc test := "true"
@@ -1352,7 +1617,7 @@ proc body_of(lo, hi, ctx, is_set, file) {
         file: file, one_file: one_file,
         stack: [], nodes: [], scopes: [],
         is_set: {}, trail: [], unset: {},
-        reached: true, at: 0,
+        reached: true, in_switch: false, at: 0,
         slots: 0, labels: 0, again: false, catches: false
     }
     for name in is_set { now_set(b, name) }
@@ -1408,6 +1673,7 @@ proc emit_function(out, name, ctx) {
 
     # A parameter that a proc in this one uses moves to a cell.
     for p in params {
+        if is_raw_variable(b, p) { be.buf_add(out, pad + js_var(p) + " = " + js_var(p) + ".v;\n") }
         if has_key(info["boxed_set"], p) { be.buf_add(out, pad + js_var(p) + " = [" + js_var(p) + "];\n") }
     }
     # A captured variable starts as the cell the proc was made with; an
@@ -1437,6 +1703,11 @@ proc generate(code, funcs, src_files, src_lines, runtime_js, source_path) {
     alloc globals := be.collect_globals(code)
     alloc func_index := be.build_func_index(funcs)
     alloc func_info := be.analyze_all_functions(code, funcs, globals)
+    alloc top_end := 0
+    loop top_end < length(code) and code[top_end][0] != "HALT" { top_end := top_end + 1 }
+    if top_end < length(code) { top_end := top_end + 1 }
+    kinds.start(code, funcs, func_info, top_end, be.collect_jump_targets(code, 0, length(code)))
+    code := kinds.shorter(top_end, src_lines, true)
 
     alloc out := be.buf_new()
     be.buf_add(out, "// Generated by src/backends/native-js.omg from " + source_path + "\n")
@@ -1451,28 +1722,30 @@ proc generate(code, funcs, src_files, src_lines, runtime_js, source_path) {
     }
     be.buf_add(out, "];\n\n")
 
-    # Top-level globals. The analysis may have promoted additional
-    # names to globals while bucketing each function's references, so
-    # this comes after analyze_all_functions.
-    alloc some := false
-    for name in dict_keys(globals) {
-        if name != "args" and name != "module_file" and name != "current_dir" {
-            be.buf_add(out, "let " + js_var(name) + " = OMG_UNSET;\n")
-            some := true
-        }
-    }
-    if some { be.buf_add(out, "\n") }
-
     alloc ctx := {
         code: code,
         funcs: funcs,
         func_index: func_index,
         func_info: func_info,
         src_lines: src_lines,
+        floats: {},                 # the Floats in the program and their names
+        raw: {},                    # see is_raw_variable
         current_func: "",
         current_captured_set: {},
         current_boxed_set: {}
     }
+    # Top-level globals. The analysis may have promoted additional
+    # names to globals while bucketing each function's references, so
+    # this comes after analyze_all_functions.
+    alloc some := false
+    for name in dict_keys(globals) {
+        if name != "args" and name != "module_file" and name != "current_dir" {
+            be.buf_add(out, "let " + js_var(name) + " = " + (is_raw_variable({ctx: ctx}, name) ? "0" : "OMG_UNSET") + ";\n")
+            some := true
+        }
+    }
+    if some { be.buf_add(out, "\n") }
+
     alloc names := dict_keys(funcs)
     for name in names { emit_function(out, name, ctx) }
 
@@ -1497,13 +1770,14 @@ proc generate(code, funcs, src_files, src_lines, runtime_js, source_path) {
     if length(names) > 0 { be.buf_add(out, "\n") }
 
     # The program itself, up to HALT.
-    alloc top_end := 0
-    loop top_end < length(code) and code[top_end][0] != "HALT" { top_end := top_end + 1 }
-    if top_end < length(code) { top_end := top_end + 1 }
     ctx["current_func"] := ""
     ctx["current_captured_set"] := {}
     ctx["current_boxed_set"] := {}
     alloc b := body_of(0, top_end, ctx, be.INJECTED_GLOBALS, 0)
+    for text, name in ctx["floats"] {
+        be.buf_add(out, "const " + name + " = new OmgFloat(" + text + ");\n")
+    }
+    if length(ctx["floats"]) > 0 { be.buf_add(out, "\n") }
     be.buf_add(out, "function omg_main() {\n")
     if b.catches { be.buf_add(out, "    const _depth = omg_depth;\n") }
     declare(out, "    ", b, [])

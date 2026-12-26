@@ -162,7 +162,9 @@ and from `omg --emit-js`: a function in
 [src/runtime/omg_rt.js](../src/runtime/omg_rt.js), named `omg_` and the name
 of the builtin, and a line in the table `JS_BUILTINS` in
 [src/backends/native-js.omg](../src/backends/native-js.omg) that says how
-many arguments it takes.
+many arguments it takes. An Int comes as a Number, or as a BigInt beyond
+±(2^53 - 1), and has to be given back like that: `omg_mul(v, v)` does it for
+you, and `omg_int_of` makes an Int of any BigInt. A Float is an `OmgFloat`.
 
 ### Step E — Rebuild and verify
 

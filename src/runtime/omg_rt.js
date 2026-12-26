@@ -9,9 +9,11 @@
 // or run in a browser.
 //
 // Value representation:
-//   ints    → JS BigInt  (so OMG's i64 semantics survive bitwise ops
-//                         past 2^53; arithmetic stays exact)
-//   floats  → JS Number  (OMG floats are IEEE-754 f64; same as JS)
+//   ints    → JS Number, as long as they are from -(2^53 - 1) to
+//             2^53 - 1, where every whole number is exact, and JS BigInt
+//             beyond that. An Int is never in the other form, and never
+//             the Number -0.
+//   floats  → OmgFloat   (OMG floats are IEEE-754 f64; `v` is the Number)
 //   strings → JS string
 //   bools   → JS boolean
 //   lists   → JS Array
@@ -19,23 +21,34 @@
 //   none    → null
 //   procs   → OmgProc
 //
-// We tag the few cases JS can't distinguish on its own (Number vs
-// BigInt is the only one that needs care; everything else falls out
-// of `typeof`). Most ops accept either int (BigInt) or float
-// (Number) and dispatch off `typeof`.
+// Ints are what programs work with most, so they are the ones without an
+// object around them: an engine keeps such a Number in a register, and
+// needs memory for every BigInt.
 
 'use strict';
 
 // === Type discrimination ===================================================
 
-function omg_is_int(v)    { return typeof v === 'bigint'; }
-function omg_is_float(v)  { return typeof v === 'number'; }
+class OmgFloat {
+    constructor(v) { this.v = v; }
+}
+
+function omg_is_int(v)    { return typeof v === 'number' || typeof v === 'bigint'; }
+function omg_is_float(v)  { return v instanceof OmgFloat; }
 function omg_is_str(v)    { return typeof v === 'string'; }
 function omg_is_bool(v)   { return typeof v === 'boolean'; }
 function omg_is_list(v)   { return Array.isArray(v); }
 function omg_is_dict(v)   { return v instanceof Map; }
 function omg_is_none(v)   { return v === null; }
 function omg_is_closure(v){ return v instanceof OmgProc; }
+
+const _OMG_SAFE = 9007199254740991;
+
+// A BigInt as an Int.
+function omg_int_of(b) {
+    const n = Number(b);
+    return n <= _OMG_SAFE && n >= -_OMG_SAFE ? n : b;
+}
 
 // === Byte lists ============================================================
 //
@@ -48,21 +61,13 @@ class OmgBytes {
     constructor(a, n) { this.a = a; this.n = n; }
 }
 
-// The BigInt of every byte value, so that reading an item makes none.
-const _omg_byte_ints = [];
-for (let i = 0; i < 256; i++) _omg_byte_ints.push(BigInt(i));
-
 function omg_bytes_from(u8) { return new OmgBytes(Uint8Array.from(u8), u8.length); }
 
 // The value as something a byte list can hold, or an error.
 function omg_byte_check(v) {
-    if (typeof v !== 'bigint') {
-        omg_panic('TypeError', 'a byte list holds whole numbers from 0 to 255, not ' + omg_to_string(v));
-    }
-    if (v < 0n || v > 255n) {
-        omg_panic('ValueError', 'a byte list holds whole numbers from 0 to 255, not ' + v);
-    }
-    return Number(v);
+    if (v >= 0 && v <= 255 && typeof v === 'number') return v;
+    omg_panic(omg_is_int(v) ? 'ValueError' : 'TypeError',
+        'a byte list holds whole numbers from 0 to 255, not ' + omg_to_string(v));
 }
 
 function omg_bytes_push(b, c) {
@@ -76,14 +81,12 @@ function omg_bytes_push(b, c) {
 
 // A byte list's items as a plain list.
 function omg_bytes_to_list(b) {
-    const out = new Array(b.n);
-    for (let i = 0; i < b.n; i++) out[i] = _omg_byte_ints[b.a[i]];
-    return out;
+    return Array.from(b.a.subarray(0, b.n));
 }
 
 function omg_bytes_repeat(item, count) {
-    if (typeof count !== 'bigint') omg_panic('TypeError', 'bytes_repeat() expects (int, int)');
-    if (count < 0n) omg_panic('ValueError', 'bytes_repeat() count must be non-negative, got ' + count);
+    if (!omg_is_int(count)) omg_panic('TypeError', 'bytes_repeat() expects (int, int)');
+    if (count < 0) omg_panic('ValueError', 'bytes_repeat() count must be non-negative, got ' + count);
     const c = omg_byte_check(item);
     const n = Number(count);
     const a = new Uint8Array(n);
@@ -93,14 +96,14 @@ function omg_bytes_repeat(item, count) {
 
 function omg_bytes_copy(src, from, dst, to, count) {
     if (!(src instanceof OmgBytes) || !(dst instanceof OmgBytes) ||
-        typeof from !== 'bigint' || typeof to !== 'bigint' || typeof count !== 'bigint') {
+        !omg_is_int(from) || !omg_is_int(to) || !omg_is_int(count)) {
         omg_panic('TypeError', 'bytes_copy() expects (byte list, int, byte list, int, int)');
     }
-    if (count < 0n) omg_panic('ValueError', 'bytes_copy() count must be non-negative, got ' + count);
-    if (from < 0n || from > BigInt(src.n) || count > BigInt(src.n) - from) {
+    if (count < 0) omg_panic('ValueError', 'bytes_copy() count must be non-negative, got ' + count);
+    if (from < 0 || from > src.n || count > src.n - Number(from)) {
         omg_panic('IndexError', 'bytes_copy(): ' + count + ' bytes from index ' + from + ' do not fit in a byte list of ' + src.n);
     }
-    if (to < 0n || to > BigInt(dst.n) || count > BigInt(dst.n) - to) {
+    if (to < 0 || to > dst.n || count > dst.n - Number(to)) {
         omg_panic('IndexError', 'bytes_copy(): ' + count + ' bytes to index ' + to + ' do not fit in a byte list of ' + dst.n);
     }
     const f = Number(from), t = Number(to), n = Number(count);
@@ -157,11 +160,19 @@ function omg_value_to_bytes(value, classes) {
     function put(v, depth) {
         if (v === null || v === undefined) return byte(0);
         if (typeof v === 'boolean') return byte(v ? 2 : 1);
-        if (typeof v === 'bigint') { byte(3); return num(v < 0n ? (-1n - v) * 2n + 1n : v * 2n); }
-        if (typeof v === 'number') {
+        if (typeof v === 'number' && Math.abs(v) < 2251799813685248) {
+            byte(3);
+            return num(v < 0 ? (-1 - v) * 2 + 1 : v * 2);
+        }
+        if (omg_is_int(v)) {
+            v = BigInt(v);
+            byte(3);
+            return num(v < 0n ? (-1n - v) * 2n + 1n : v * 2n);
+        }
+        if (v instanceof OmgFloat) {
             byte(4);
             room(8);
-            new DataView(a.buffer).setFloat64(n, v, true);
+            new DataView(a.buffer).setFloat64(n, v.v, true);
             n += 8;
             return;
         }
@@ -222,15 +233,15 @@ function omg_bytes_to_value(v, classes) {
         const what = at < end ? a[at++] : 255;
         if (what === 3) {
             const u = num();
-            if (typeof u === 'number') return BigInt(u % 2 ? -1 - (u - 1) / 2 : u / 2);
-            return u & 1n ? -1n - (u >> 1n) : u >> 1n;
+            if (typeof u === 'number') return u % 2 ? -1 - (u - 1) / 2 : u / 2;
+            return omg_int_of(u & 1n ? -1n - (u >> 1n) : u >> 1n);
         }
         if (what === 5) return str();
         if (what === 0) return null;
         if (what === 1 || what === 2) return what === 2;
         if (what === 4 && end - at >= 8) {
             at += 8;
-            return new DataView(a.buffer, a.byteOffset).getFloat64(at - 8, true);
+            return new OmgFloat(new DataView(a.buffer, a.byteOffset).getFloat64(at - 8, true));
         }
         if (what === 7) { const n = len(); at += n; return new OmgBytes(a.slice(at - n, at), n); }
         if (what === 10) {
@@ -259,11 +270,10 @@ function omg_bytes_to_value(v, classes) {
 const OMG_I64_MIN = -9223372036854775808n;
 const OMG_I64_MAX =  9223372036854775807n;
 
+// The BigInt that came out of `what` as an Int, if it has 64 bits.
 function omg_check_i64(v, what) {
-    if (v < OMG_I64_MIN || v > OMG_I64_MAX) {
-        omg_overflow(what);
-    }
-    return v;
+    if (v < OMG_I64_MIN || v > OMG_I64_MAX) omg_overflow(what);
+    return omg_int_of(v);
 }
 function omg_overflow(what) { omg_panic('ValueError', 'integer overflow in ' + what); }
 
@@ -308,23 +318,25 @@ function _omg_str_cmp(a, b) {
 // An Int as it is; anything else is a TypeError with this message. For
 // what does not convert its arguments.
 function omg_want_int(v, message) {
-    if (typeof v !== 'bigint') omg_panic('TypeError', message);
+    if (!omg_is_int(v)) omg_panic('TypeError', message);
     return v;
 }
 
+// A Number without a fraction as an Int. `what` begins the message if there
+// is no such Int.
+function _omg_whole(r, what) {
+    if (r <= _OMG_SAFE && r >= -_OMG_SAFE) return r + 0;       // -0 is 0
+    if (!(r >= -9223372036854775808 && r < 9223372036854775808)) {
+        omg_panic('ValueError', what + ' ' + r + ' is outside the i64 range');
+    }
+    return BigInt(r);
+}
+
 function omg_as_int(v) {
-    if (typeof v === 'bigint') return v;
-    if (typeof v === 'boolean') return v ? 1n : 0n;
-    if (typeof v === 'number') {
-        if (!Number.isFinite(v)) {
-            throw new OmgError('ValueError',
-                'cannot convert non-finite float to int: ' + v);
-        }
-        if (v < -9223372036854775808 || v >= 9223372036854775808) {
-            throw new OmgError('ValueError',
-                'float ' + v + ' is outside the i64 range');
-        }
-        return BigInt(Math.trunc(v));
+    if (typeof v === 'number' || typeof v === 'bigint') return v;
+    if (typeof v === 'boolean') return v ? 1 : 0;
+    if (v instanceof OmgFloat) {
+        return omg_raw_int(v.v);
     }
     if (typeof v === 'string') {
         // Match Rust's Value::as_int and omg_rt.h's omg_as_int:
@@ -333,12 +345,13 @@ function omg_as_int(v) {
             throw new OmgError('TypeError',
                 "Invalid literal for int(): '" + v + "'");
         }
+        if (v.length < 16) return Number(v) + 0;
         const n = BigInt(v);
         if (n < OMG_I64_MIN || n > OMG_I64_MAX) {
             throw new OmgError('TypeError',
                 "Invalid literal for int(): '" + v + "'");
         }
-        return n;
+        return omg_int_of(n);
     }
     if (Array.isArray(v) || v instanceof OmgBytes) {
         throw new OmgError('TypeError',
@@ -366,7 +379,9 @@ function omg_parse_float(s) {
     return word[1] === '-' ? -Infinity : Infinity;
 }
 
+// The Number that a value is as a Float.
 function omg_as_float(v) {
+    if (v instanceof OmgFloat) return v.v;
     if (typeof v === 'number') return v;
     if (typeof v === 'bigint') return Number(v);
     if (typeof v === 'boolean') return v ? 1 : 0;
@@ -387,8 +402,8 @@ function omg_as_float(v) {
 function omg_truthy(v) {
     if (v === null) return false;
     if (typeof v === 'boolean') return v;
-    if (typeof v === 'bigint') return v !== 0n;
     if (typeof v === 'number') return v !== 0;
+    if (v instanceof OmgFloat) return v.v !== 0;
     if (typeof v === 'string') return v.length > 0;
     if (Array.isArray(v)) return v.length > 0;
     if (v instanceof Map) return v.size > 0;
@@ -566,10 +581,8 @@ function omg_to_string(v, seen) {
     if (v === null) return '';
     if (typeof v === 'boolean') return v ? 'true' : 'false';
     if (typeof v === 'string') return v;
-    if (typeof v === 'bigint') return v.toString();
-    if (typeof v === 'number') {
-        return omg_float_text(v);
-    }
+    if (typeof v === 'number' || typeof v === 'bigint') return v.toString();
+    if (v instanceof OmgFloat) return omg_float_text(v.v);
     if (Array.isArray(v)) {
         // `seen` holds the containers on the current path, so a list
         // that contains itself prints as [...] instead of recursing
@@ -637,15 +650,16 @@ if (typeof process !== 'undefined') {
 
 //
 // The first lines of these are for two Ints, which is nearly always what
-// they get; an engine puts so little into the code that calls it.
+// they get; an engine puts so little into the code that calls it. Where the
+// Number that comes out is within _OMG_SAFE, it is exact.
 
 function omg_add(a, b) {
-    if (typeof a === 'bigint' && typeof b === 'bigint') {
+    if (typeof a === 'number' && typeof b === 'number') {
         const r = a + b;
-        if (r >= OMG_I64_MIN && r <= OMG_I64_MAX) return r;
-        omg_overflow('addition');
+        if (r <= _OMG_SAFE && r >= -_OMG_SAFE) return r;
+    } else if (a instanceof OmgFloat && b instanceof OmgFloat) {
+        return new OmgFloat(a.v + b.v);
     }
-    if (typeof a === 'number' && typeof b === 'number') return a + b;
     return _omg_add_others(a, b);
 }
 
@@ -668,44 +682,54 @@ function _omg_add_others(a, b) {
     } else if (b instanceof OmgBytes && Array.isArray(a)) {
         return a.concat(omg_bytes_to_list(b));
     }
-    if (typeof a === 'number' || typeof b === 'number') {
-        return omg_as_float(a) + omg_as_float(b);
+    if (a instanceof OmgFloat || b instanceof OmgFloat) {
+        return new OmgFloat(omg_as_float(a) + omg_as_float(b));
     }
-    return omg_check_i64(omg_as_int(a) + omg_as_int(b), 'addition');
+    return omg_check_i64(BigInt(omg_as_int(a)) + BigInt(omg_as_int(b)), 'addition');
 }
 
 function omg_sub(a, b) {
-    if (typeof a === 'bigint' && typeof b === 'bigint') {
+    if (typeof a === 'number' && typeof b === 'number') {
         const r = a - b;
-        if (r >= OMG_I64_MIN && r <= OMG_I64_MAX) return r;
-        omg_overflow('subtraction');
+        if (r <= _OMG_SAFE && r >= -_OMG_SAFE) return r;
+    } else if (a instanceof OmgFloat && b instanceof OmgFloat) {
+        return new OmgFloat(a.v - b.v);
     }
-    if (typeof a === 'number' || typeof b === 'number') {
-        return omg_as_float(a) - omg_as_float(b);
+    return _omg_sub_others(a, b);
+}
+
+function _omg_sub_others(a, b) {
+    if (a instanceof OmgFloat || b instanceof OmgFloat) {
+        return new OmgFloat(omg_as_float(a) - omg_as_float(b));
     }
-    return omg_check_i64(omg_as_int(a) - omg_as_int(b), 'subtraction');
+    return omg_check_i64(BigInt(omg_as_int(a)) - BigInt(omg_as_int(b)), 'subtraction');
 }
 
 function omg_mul(a, b) {
-    if (typeof a === 'bigint' && typeof b === 'bigint') {
+    if (typeof a === 'number' && typeof b === 'number') {
         const r = a * b;
-        if (r >= OMG_I64_MIN && r <= OMG_I64_MAX) return r;
-        omg_overflow('multiplication');
+        if (r <= _OMG_SAFE && r >= -_OMG_SAFE) return r + 0;       // -0 is 0
+    } else if (a instanceof OmgFloat && b instanceof OmgFloat) {
+        return new OmgFloat(a.v * b.v);
     }
-    if (typeof a === 'number' || typeof b === 'number') {
-        return omg_as_float(a) * omg_as_float(b);
-    }
-    return omg_check_i64(omg_as_int(a) * omg_as_int(b), 'multiplication');
+    return _omg_mul_others(a, b);
 }
 
-// `/`: true division. Always returns a Number (float), matching Python 3
-// and the Rust VM. BigInt operands are widened. Use `//` (omg_floor_div)
-// for integer division.
+function _omg_mul_others(a, b) {
+    if (a instanceof OmgFloat || b instanceof OmgFloat) {
+        return new OmgFloat(omg_as_float(a) * omg_as_float(b));
+    }
+    return omg_check_i64(BigInt(omg_as_int(a)) * BigInt(omg_as_int(b)), 'multiplication');
+}
+
+function _omg_by_zero() { omg_panic('ZeroDivisionError', 'integer division or modulo by zero'); }
+
+// `/`: true division, always a Float. `//` (omg_floor_div) is the one for
+// whole numbers.
 function omg_div(a, b) {
     // Both operands have to be numbers before a zero counts.
     const ad = omg_as_float(a), bd = omg_as_float(b);
-    if (bd === 0) omg_panic('ZeroDivisionError', 'integer division or modulo by zero');
-    return ad / bd;
+    return new OmgFloat(omg_raw_div(ad, bd));
 }
 
 // The largest whole Float not above the true quotient. The rounded one
@@ -725,47 +749,63 @@ function _omg_f64_floor_div(a, b) {
 }
 
 function omg_floor_div(a, b) {
-    if (typeof a === 'number' || typeof b === 'number') {
-        const ad = omg_as_float(a), bd = omg_as_float(b);
-        if (bd === 0) omg_panic('ZeroDivisionError', 'integer division or modulo by zero');
-        return _omg_f64_floor_div(ad, bd);
+    // Below 2^51 the rounded quotient is not above a whole number that the
+    // true one is below.
+    if (typeof a === 'number' && typeof b === 'number' && b !== 0 && a < 2251799813685248 && a > -2251799813685248) {
+        return Math.floor(a / b) + 0;                              // -0 is 0
     }
-    const x = omg_as_int(a), y = omg_as_int(b);
-    if (y === 0n) omg_panic('ZeroDivisionError', 'integer division or modulo by zero');
+    return _omg_floor_div_others(a, b);
+}
+
+function _omg_floor_div_others(a, b) {
+    if (a instanceof OmgFloat || b instanceof OmgFloat) {
+        const ad = omg_as_float(a), bd = omg_as_float(b);
+        if (bd === 0) _omg_by_zero();
+        return new OmgFloat(_omg_f64_floor_div(ad, bd));
+    }
+    const x = BigInt(omg_as_int(a)), y = BigInt(omg_as_int(b));
+    if (y === 0n) _omg_by_zero();
     let q = x / y;
     if ((x % y !== 0n) && ((x < 0n) !== (y < 0n))) q -= 1n;
     return omg_check_i64(q, 'division');
 }
 
 function omg_mod(a, b) {
-    if (typeof a === 'number' || typeof b === 'number') {
+    if (typeof a === 'number' && typeof b === 'number' && b !== 0) {
+        const r = a % b;
+        return r === 0 ? 0 : (r < 0) !== (b < 0) ? r + b : r;
+    }
+    return _omg_mod_others(a, b);
+}
+
+function _omg_mod_others(a, b) {
+    if (a instanceof OmgFloat || b instanceof OmgFloat) {
         const ad = omg_as_float(a), bd = omg_as_float(b);
-        if (bd === 0) omg_panic('ZeroDivisionError', 'integer division or modulo by zero');
+        if (bd === 0) _omg_by_zero();
         // The remainder with the sign of the divisor. A zero is 0.0.
         const r = ad % bd;
-        if (r === 0) return 0;
-        return (r < 0) !== (bd < 0) ? r + bd : r;
+        return new OmgFloat(r === 0 ? 0 : (r < 0) !== (bd < 0) ? r + bd : r);
     }
-    const x = omg_as_int(a), y = omg_as_int(b);
-    if (y === 0n) omg_panic('ZeroDivisionError', 'integer division or modulo by zero');
+    const x = BigInt(omg_as_int(a)), y = BigInt(omg_as_int(b));
+    if (y === 0n) _omg_by_zero();
     let r = x % y;
     if (r !== 0n && ((r < 0n) !== (y < 0n))) r += y;
-    return r;
+    return omg_int_of(r);
 }
 
 function omg_neg(a) {
-    if (typeof a === 'number') return -a;
-    return omg_check_i64(-omg_as_int(a), 'negation');
+    if (typeof a === 'number') return 0 - a;
+    if (a instanceof OmgFloat) return new OmgFloat(-a.v);
+    return omg_check_i64(-BigInt(omg_as_int(a)), 'negation');
 }
 
 // === Comparisons ===========================================================
 
 function omg_values_equal(a, b) {
-    // Cross-type numeric: int↔float compare by exact mathematical value.
-    if ((typeof a === 'bigint' && typeof b === 'number') ||
-        (typeof a === 'number' && typeof b === 'bigint')) {
-        return a == b;
-    }
+    // Numbers are equal by their exact value, an Int and a Float as well.
+    if (a instanceof OmgFloat) a = a.v;
+    if (b instanceof OmgFloat) b = b.v;
+    if (omg_is_int(a) && omg_is_int(b)) return a == b;
     if (a instanceof OmgBytes || b instanceof OmgBytes) {
         // A byte list equals a byte list, or a list, that holds the
         // same numbers.
@@ -780,7 +820,7 @@ function omg_values_equal(a, b) {
         const l = (a instanceof OmgBytes) ? b : a;
         if (!Array.isArray(l) || l.length !== y.n) return false;
         for (let i = 0; i < y.n; i++) {
-            if (!omg_values_equal(_omg_byte_ints[y.a[i]], l[i])) return false;
+            if (!omg_values_equal(y.a[i], l[i])) return false;
         }
         return true;
     }
@@ -809,108 +849,194 @@ function omg_values_equal(a, b) {
 }
 
 function omg_eq(a, b) {
-    if (typeof a === 'bigint' && typeof b === 'bigint') return a === b;
+    if (typeof a === 'number' && typeof b === 'number') return a === b;
     if (typeof a === 'string' && typeof b === 'string') return a === b;
     return omg_values_equal(a, b);
 }
 function omg_ne(a, b) { return !omg_eq(a, b); }
 
 function omg_compare(a, b) {
-    const ta = typeof a, tb = typeof b;
-    if (ta === 'string' && tb === 'string') {
-        return _omg_str_cmp(a, b);
-    }
-    if ((ta === 'bigint' || ta === 'number') &&
-        (tb === 'bigint' || tb === 'number')) {
-        if ((ta === 'number' && Number.isNaN(a)) ||
-            (tb === 'number' && Number.isNaN(b))) {
-            return NaN;
-        }
-        if (a < b) return -1;
-        if (a > b) return 1;
-        return 0;
-    }
+    if (typeof a === 'string' && typeof b === 'string') return _omg_str_cmp(a, b);
+    if (a instanceof OmgFloat) a = a.v;
+    if (b instanceof OmgFloat) b = b.v;
+    if (omg_is_int(a) && omg_is_int(b)) return a < b ? -1 : a > b ? 1 : a == b ? 0 : NaN;
     omg_panic('TypeError', 'cannot order-compare these values');
 }
 
 function omg_lt(a, b) {
-    if (typeof a === 'bigint' && typeof b === 'bigint') return a < b;
+    if (typeof a === 'number' && typeof b === 'number') return a < b;
+    if (a instanceof OmgFloat && b instanceof OmgFloat) return a.v < b.v;
     return omg_compare(a, b) < 0;
 }
 function omg_le(a, b) {
-    if (typeof a === 'bigint' && typeof b === 'bigint') return a <= b;
+    if (typeof a === 'number' && typeof b === 'number') return a <= b;
+    if (a instanceof OmgFloat && b instanceof OmgFloat) return a.v <= b.v;
     return omg_compare(a, b) <= 0;
 }
 function omg_gt(a, b) {
-    if (typeof a === 'bigint' && typeof b === 'bigint') return a > b;
+    if (typeof a === 'number' && typeof b === 'number') return a > b;
+    if (a instanceof OmgFloat && b instanceof OmgFloat) return a.v > b.v;
     return omg_compare(a, b) > 0;
 }
 function omg_ge(a, b) {
-    if (typeof a === 'bigint' && typeof b === 'bigint') return a >= b;
+    if (typeof a === 'number' && typeof b === 'number') return a >= b;
+    if (a instanceof OmgFloat && b instanceof OmgFloat) return a.v >= b.v;
     return omg_compare(a, b) >= 0;
 }
 
+// === Floats as Numbers ======================================================
+//
+// Generated code keeps a Float that it knows to be one as a Number. These take
+// and give such.
+
+function omg_raw_div(a, b) {
+    if (b === 0) _omg_by_zero();
+    return a / b;
+}
+function omg_raw_sqrt(x) {
+    if (x < 0) omg_panic('ValueError', 'sqrt() of a negative number');
+    return Math.sqrt(x);
+}
+function omg_raw_log(x) {
+    if (x <= 0) omg_panic('ValueError', 'log() requires a positive number');
+    return Math.log(x);
+}
+function omg_raw_pow(x, y) {
+    /* C's pow() gives 1 here, JavaScript's gives NaN. */
+    return x === 1 || (x === -1 && Math.abs(y) === Infinity) ? 1 : Math.pow(x, y);
+}
+function omg_raw_int(x) {
+    if (!Number.isFinite(x)) omg_panic('ValueError', 'cannot convert non-finite float to int: ' + x);
+    return _omg_whole(Math.trunc(x), 'float');
+}
+function omg_raw_floor(x) { return _omg_whole(Math.floor(x), 'floor() result'); }
+function omg_raw_ceil(x) { return _omg_whole(Math.ceil(x), 'ceil() result'); }
+function omg_raw_round(x) {
+    // Ties go to the even neighbour. A tie is a fractional part of exactly one
+    // half; Math.round sends each of them towards +infinity.
+    if (!Number.isFinite(x)) omg_panic('ValueError', 'round() of a non-finite float: ' + x);
+    const t = Math.trunc(x);
+    return _omg_whole(Math.abs(x - t) !== 0.5 ? Math.round(x) : t % 2 === 0 ? t : t + Math.sign(x), 'round() result');
+}
+
+// What a `switch` among whole numbers works with: a Float is equal to an Int of
+// the same value.
+function omg_case(v) {
+    if (typeof v === 'number' || !(v instanceof OmgFloat)) return v;
+    return Number.isInteger(v.v) ? omg_int_of(BigInt(v.v)) : v;
+}
+
 // === Bitwise ===============================================================
+//
+// The operators of JavaScript take the low 32 bits of a Number. An Int up to
+// _OMG_SAFE is two of those: what is above is Math.floor(v / 2^32), with the
+// sign, and v itself is cut to what is below.
 
-function _reject_float(v, op) {
-    if (typeof v === 'number') {
-        omg_panic('TypeError', "operator '" + op + "' is not defined for floats");
+const _OMG_2_32 = 4294967296;
+
+// The operands of `op` as BigInts.
+function _omg_big_operand(v, op) {
+    if (v instanceof OmgFloat) omg_panic('TypeError', "operator '" + op + "' is not defined for floats");
+    return BigInt(omg_as_int(v));
+}
+
+function _omg_joined(high, low) {
+    const r = high * _OMG_2_32 + (low >>> 0);
+    return r >= -_OMG_SAFE ? r : BigInt(r);                        // it can be -(2^53)
+}
+
+function omg_band(a, b) {
+    if (typeof a === 'number' && typeof b === 'number') {
+        if ((a | 0) === a && (b | 0) === b) return a & b;
+        return _omg_joined(Math.floor(a / _OMG_2_32) & Math.floor(b / _OMG_2_32), a & b);
     }
+    return omg_int_of(_omg_big_operand(a, '&') & _omg_big_operand(b, '&'));
+}
+function omg_bor(a, b) {
+    if (typeof a === 'number' && typeof b === 'number') {
+        if ((a | 0) === a && (b | 0) === b) return a | b;
+        return _omg_joined(Math.floor(a / _OMG_2_32) | Math.floor(b / _OMG_2_32), a | b);
+    }
+    return omg_int_of(_omg_big_operand(a, '|') | _omg_big_operand(b, '|'));
+}
+function omg_bxor(a, b) {
+    if (typeof a === 'number' && typeof b === 'number') {
+        if ((a | 0) === a && (b | 0) === b) return a ^ b;
+        return _omg_joined(Math.floor(a / _OMG_2_32) ^ Math.floor(b / _OMG_2_32), a ^ b);
+    }
+    return omg_int_of(_omg_big_operand(a, '^') ^ _omg_big_operand(b, '^'));
+}
+function omg_bnot(a) {
+    if (typeof a === 'number' && a !== _OMG_SAFE) return -1 - a;
+    return omg_int_of(~_omg_big_operand(a, '~'));
 }
 
-function omg_band(a, b) { _reject_float(a, '&'); _reject_float(b, '&');
-                          return omg_as_int(a) & omg_as_int(b); }
-function omg_bor (a, b) { _reject_float(a, '|'); _reject_float(b, '|');
-                          return omg_as_int(a) | omg_as_int(b); }
-function omg_bxor(a, b) { _reject_float(a, '^'); _reject_float(b, '^');
-                          return omg_as_int(a) ^ omg_as_int(b); }
-function omg_shl (a, b) {
-    _reject_float(a, '<<'); _reject_float(b, '<<');
-    const ai = omg_as_int(a), bi = omg_as_int(b);
-    if (bi < 0n || bi >= 64n) omg_panic('ValueError', 'shift count out of range: ' + bi);
-    return BigInt.asIntN(64, ai << bi);
+function _omg_shift_count(b, op) {
+    if (b instanceof OmgFloat) omg_panic('TypeError', "operator '" + op + "' is not defined for floats");
+    const n = omg_as_int(b);
+    if (n < 0 || n >= 64) omg_panic('ValueError', 'shift count out of range: ' + n);
+    return n;
 }
-function omg_shr (a, b) {
-    _reject_float(a, '>>'); _reject_float(b, '>>');
-    const ai = omg_as_int(a), bi = omg_as_int(b);
-    if (bi < 0n || bi >= 64n) omg_panic('ValueError', 'shift count out of range: ' + bi);
-    return ai >> bi;
+
+// 2^n for the shifts that can stay Numbers.
+const _omg_powers = [];
+for (let i = 0; i < 53; i++) _omg_powers.push(2 ** i);
+
+function omg_shl(a, b) {
+    if (typeof a === 'number' && b >= 0 && b < 53 && typeof b === 'number') {
+        const r = a * _omg_powers[b];
+        if (r <= _OMG_SAFE && r >= -_OMG_SAFE) return r;
+    }
+    const big = _omg_big_operand(a, '<<'), n = _omg_shift_count(b, '<<');
+    return omg_int_of(BigInt.asIntN(64, big << BigInt(n)));
 }
-function omg_bnot(a) { _reject_float(a, '~'); return ~omg_as_int(a); }
+function omg_shr(a, b) {
+    if (typeof a === 'number' && b >= 0 && b < 64 && typeof b === 'number') {
+        if (b < 32 && (a | 0) === a) return a >> b;
+        return b < 53 ? Math.floor(a / _omg_powers[b]) : a < 0 ? -1 : 0;
+    }
+    const big = _omg_big_operand(a, '>>'), n = _omg_shift_count(b, '>>');
+    return omg_int_of(big >> BigInt(n));
+}
 
 // === Indexing / slicing ====================================================
 
 function _norm_idx(i, n, what) {
-    let r = (i < 0n) ? i + BigInt(n) : i;
-    if (r < 0n || r >= BigInt(n)) {
+    let r = Number(i);
+    if (r < 0) r += n;
+    if (r < 0 || r >= n) {
         omg_panic('IndexError', 'index ' + i + ' out of range for length ' + n);
     }
-    return Number(r);
+    return r;
 }
 
 function omg_index(base, idx) {
-    if (typeof idx === 'bigint' && Array.isArray(base)) {
-        let i = Number(idx);
-        if (i < 0) i += base.length;
-        if (i >= 0 && i < base.length) return base[i];
+    if (typeof idx === 'number') {
+        if (Array.isArray(base)) {
+            const i = idx < 0 ? idx + base.length : idx;
+            if (i >= 0 && i < base.length) return base[i];
+        } else if (base instanceof OmgBytes) {
+            const i = idx < 0 ? idx + base.n : idx;
+            if (i >= 0 && i < base.n) return base.a[i];
+        }
     }
     return _omg_index_others(base, idx);
 }
 
 function _omg_index_others(base, idx) {
     if (typeof base === 'string') {
-        if (typeof idx !== 'bigint') omg_panic('TypeError', 'string index must be int');
+        if (!omg_is_int(idx)) omg_panic('TypeError', 'string index must be int');
         const letters = _omg_letters(base) || base;
         return letters[_norm_idx(idx, letters.length, 'string')];
     }
     if (Array.isArray(base)) {
-        if (typeof idx !== 'bigint') omg_panic('TypeError', 'list index must be int');
+        if (!omg_is_int(idx)) omg_panic('TypeError', 'list index must be int');
         const r = _norm_idx(idx, base.length, 'list');
         return base[r];
     }
     if (base instanceof OmgBytes) {
-        if (typeof idx !== 'bigint') omg_panic('TypeError', 'list index must be int');
-        return _omg_byte_ints[base.a[_norm_idx(idx, base.n, 'list')]];
+        if (!omg_is_int(idx)) omg_panic('TypeError', 'list index must be int');
+        return base.a[_norm_idx(idx, base.n, 'list')];
     }
     if (base instanceof Map) {
         const key = (typeof idx === 'string') ? idx : omg_to_string(idx);
@@ -921,9 +1047,8 @@ function _omg_index_others(base, idx) {
 }
 
 function omg_index_set(base, idx, val) {
-    if (typeof idx === 'bigint' && Array.isArray(base)) {
-        let i = Number(idx);
-        if (i < 0) i += base.length;
+    if (typeof idx === 'number' && Array.isArray(base)) {
+        const i = idx < 0 ? idx + base.length : idx;
         if (i >= 0 && i < base.length) {
             base[i] = val;
             return;
@@ -934,13 +1059,13 @@ function omg_index_set(base, idx, val) {
 
 function _omg_index_set_others(base, idx, val) {
     if (Array.isArray(base)) {
-        if (typeof idx !== 'bigint') omg_panic('TypeError', 'list index must be int');
+        if (!omg_is_int(idx)) omg_panic('TypeError', 'list index must be int');
         const r = _norm_idx(idx, base.length, 'list');
         base[r] = val;
         return;
     }
     if (base instanceof OmgBytes) {
-        if (typeof idx !== 'bigint') omg_panic('TypeError', 'list index must be int');
+        if (!omg_is_int(idx)) omg_panic('TypeError', 'list index must be int');
         const r = _norm_idx(idx, base.n, 'list');
         base.a[r] = omg_byte_check(val);
         return;
@@ -952,6 +1077,41 @@ function _omg_index_set_others(base, idx, val) {
         return;
     }
     omg_panic('TypeError', 'cannot assign to index of value');
+}
+
+// `many` bytes from b[at + first] on as one Int, and an Int into them; `high`:
+// the highest byte comes first. That is what a row of reads or stores of single
+// bytes becomes. b is a byte list and `at` an Int for certain.
+function omg_join(b, at, first, many, high) {
+    if (typeof at !== 'number' || at < 0 || at + first + many > b.n) {
+        let r = 0;
+        for (let k = 0; k < many; k++) {
+            r = omg_bor(r, omg_shl(omg_index(b, omg_add(at, first + k)), 8 * (high ? many - 1 - k : k)));
+        }
+        return r;
+    }
+    const a = b.a, i = at + first;
+    if (many === 2) return high ? a[i] << 8 | a[i + 1] : a[i] | a[i + 1] << 8;
+    if (many === 4) return _omg_4_bytes(a, i, high) >>> 0;
+    const upper = _omg_4_bytes(a, high ? i : i + 4, high), lower = _omg_4_bytes(a, high ? i + 4 : i, high) >>> 0;
+    if (upper >= -2097152 && upper < 2097152) return _omg_joined(upper, lower);
+    return BigInt(upper) << 32n | BigInt(lower);
+}
+function _omg_4_bytes(a, i, high) {
+    return high ? a[i] << 24 | a[i + 1] << 16 | a[i + 2] << 8 | a[i + 3]
+        : a[i] | a[i + 1] << 8 | a[i + 2] << 16 | a[i + 3] << 24;
+}
+// `lines` has the line of each store when they are not on the same one.
+function omg_split(b, at, v, first, many, high, lines) {
+    const inside = typeof at === 'number' && at >= 0 && at + first + many <= b.n;
+    if (many === 8 || typeof v !== 'number' || !inside) {
+        for (let k = 0; k < many; k++) {
+            if (lines !== null) omg_line = lines[k];
+            omg_index_set(b, omg_add(at, first + k), omg_band(omg_shr(v, 8 * (high ? many - 1 - k : k)), 255));
+        }
+        return;
+    }
+    for (let k = 0, i = at + first; k < many; k++) b.a[i + k] = v >> 8 * (high ? many - 1 - k : k);
 }
 
 function omg_slice(base, start_v, end_v) {
@@ -1046,22 +1206,22 @@ function omg_attr_set(base, name, val) {
 
 function omg_length(v) {
     if (typeof v === 'string') {
-        return BigInt((_omg_letters(v) || v).length);
+        return (_omg_letters(v) || v).length;
     }
-    if (Array.isArray(v)) return BigInt(v.length);
-    if (v instanceof Map)  return BigInt(v.size);
-    if (v instanceof OmgBytes) return BigInt(v.n);
+    if (Array.isArray(v)) return v.length;
+    if (v instanceof Map)  return v.size;
+    if (v instanceof OmgBytes) return v.n;
     omg_panic('TypeError', 'length() expects list, string or dict (type mismatch)');
 }
 
 function omg_chr(n) {
-    if (typeof n !== 'bigint') {
+    if (!omg_is_int(n)) {
         omg_panic('TypeError', 'chr() expects an integer');
     }
-    if (n < 0n || n > 0x10FFFFn || (n >= 0xD800n && n <= 0xDFFFn)) {
+    if (n < 0 || n > 0x10FFFF || (n >= 0xD800 && n <= 0xDFFF)) {
         omg_panic('ValueError', 'chr() code point out of range: ' + n);
     }
-    return String.fromCodePoint(Number(n));
+    return String.fromCodePoint(n);
 }
 function omg_ascii(s) {
     if (typeof s !== 'string' || s.length === 0) {
@@ -1072,101 +1232,68 @@ function omg_ascii(s) {
     if (s.length !== cpLen) {
         omg_panic('TypeError', 'ascii() expects a one-character string');
     }
-    return BigInt(cp);
+    return cp;
 }
-function omg_int(v)   { return v === null ? 0n : omg_as_int(v); }
-function omg_float(v) { return v === null ? 0  : omg_as_float(v); }
+function omg_int(v)   { return v === null ? 0 : omg_as_int(v); }
+function omg_float(v) { return v instanceof OmgFloat ? v : new OmgFloat(v === null ? 0 : omg_as_float(v)); }
 function omg_floor(v) {
-    if (typeof v === 'bigint') return v;
-    if (typeof v !== 'number') omg_panic('TypeError', 'floor() expects one number');
-    const r = Math.floor(v);
-    if (!Number.isFinite(r) || r < -9223372036854775808 || r >= 9223372036854775808) {
-        omg_panic('ValueError', 'floor() result ' + r + ' is outside the i64 range');
-    }
-    return BigInt(r);
+    if (omg_is_int(v)) return v;
+    if (!(v instanceof OmgFloat)) omg_panic('TypeError', 'floor() expects one number');
+    return omg_raw_floor(v.v);
 }
 function omg_ceil(v) {
-    if (typeof v === 'bigint') return v;
-    if (typeof v !== 'number') omg_panic('TypeError', 'ceil() expects one number');
-    const r = Math.ceil(v);
-    if (!Number.isFinite(r) || r < -9223372036854775808 || r >= 9223372036854775808) {
-        omg_panic('ValueError', 'ceil() result ' + r + ' is outside the i64 range');
-    }
-    return BigInt(r);
+    if (omg_is_int(v)) return v;
+    if (!(v instanceof OmgFloat)) omg_panic('TypeError', 'ceil() expects one number');
+    return omg_raw_ceil(v.v);
 }
 function omg_round(v) {
-    // Banker's rounding (ties to even), matching the Rust VM. A tie is
-    // a fractional part of exactly one half. Math.round on its own
-    // sends every tie towards +infinity (2.5 -> 3, -3.5 -> -3), which
-    // is the even neighbour only half the time.
-    if (typeof v === 'bigint') return v;
-    if (typeof v !== 'number') omg_panic('TypeError', 'round() expects one number');
-    if (!Number.isFinite(v)) {
-        omg_panic('ValueError', 'round() of a non-finite float: ' + v);
-    }
-    const t = Math.trunc(v);
-    let r;
-    if (Math.abs(v - t) === 0.5) {
-        r = (t % 2 === 0 ? t : t + Math.sign(v));
-    } else {
-        r = Math.round(v);
-    }
-    if (r < -9223372036854775808 || r >= 9223372036854775808) {
-        omg_panic('ValueError', 'round() result ' + r + ' is outside the i64 range');
-    }
-    return BigInt(r);
+    if (omg_is_int(v)) return v;
+    if (!(v instanceof OmgFloat)) omg_panic('TypeError', 'round() expects one number');
+    return omg_raw_round(v.v);
 }
 function omg_abs(v) {
-    if (typeof v === 'bigint') return omg_check_i64(v < 0n ? -v : v, 'abs');
     if (typeof v === 'number') return Math.abs(v);
+    if (typeof v === 'bigint') return omg_check_i64(v < 0 ? -v : v, 'abs');
+    if (v instanceof OmgFloat) return new OmgFloat(Math.abs(v.v));
     omg_panic('TypeError', 'abs() expects a number');
 }
 function omg_sqrt(v) {
-    const x = omg_as_float(v);
-    if (x < 0) omg_panic('ValueError', 'sqrt() of a negative number');
-    return Math.sqrt(x);
+    return new OmgFloat(omg_raw_sqrt(omg_as_float(v)));
+}
+function _omg_pow_step(x, y) {
+    const r = Number(x) * Number(y);
+    return r <= _OMG_SAFE && r >= -_OMG_SAFE ? r : omg_check_i64(BigInt(x) * BigInt(y), 'pow');
 }
 function omg_pow(a, b) {
-    if (typeof a === 'bigint' && typeof b === 'bigint' && b >= 0n) {
-        if (b === 0n || a === 1n) return 1n;
-        if (a === 0n) return 0n;
-        if (a === -1n) return (b & 1n) === 0n ? 1n : -1n;
-        if (b >= 64n) omg_panic('ValueError', 'integer overflow in pow');
-        let res = 1n, base = a, exp = b;
-        while (exp > 0n) {
-            if ((exp & 1n) !== 0n) {
-                res = omg_check_i64(res * base, 'pow');
-            }
-            exp >>= 1n;
-            if (exp > 0n) {
-                base = omg_check_i64(base * base, 'pow');
-            }
+    if (omg_is_int(a) && omg_is_int(b) && b >= 0) {
+        if (b === 0 || a === 1) return 1;
+        if (a === 0) return 0;
+        if (a === -1) return omg_band(b, 1) === 0 ? 1 : -1;
+        if (b >= 64) omg_overflow('pow');
+        let res = 1, base = a;
+        for (let exp = b; ;) {
+            if (exp & 1) res = _omg_pow_step(res, base);
+            exp >>= 1;
+            if (exp === 0) return res;
+            base = _omg_pow_step(base, base);
         }
-        return res;
     }
-    const x = omg_as_float(a), y = omg_as_float(b);
-    /* C's pow() gives 1 here, JavaScript's gives NaN. */
-    if (x === 1 || (x === -1 && Math.abs(y) === Infinity)) return 1;
-    return Math.pow(x, y);
+    return new OmgFloat(omg_raw_pow(omg_as_float(a), omg_as_float(b)));
 }
 function omg_log(v) {
-    const x = omg_as_float(v);
-    if (x <= 0) omg_panic('ValueError', 'log() requires a positive number');
-    return Math.log(x);
+    return new OmgFloat(omg_raw_log(omg_as_float(v)));
 }
-function omg_sin(v) { return Math.sin(omg_as_float(v)); }
-function omg_cos(v) { return Math.cos(omg_as_float(v)); }
-function omg_tan(v) { return Math.tan(omg_as_float(v)); }
+function omg_sin(v) { return new OmgFloat(Math.sin(omg_as_float(v))); }
+function omg_cos(v) { return new OmgFloat(Math.cos(omg_as_float(v))); }
+function omg_tan(v) { return new OmgFloat(Math.tan(omg_as_float(v))); }
 
 function omg_hex(n) {
-    const i = omg_want_int(n, 'hex() expects one integer');
-    if (i < 0n) return '-' + (-i).toString(16);
-    return i.toString(16);
+    return omg_want_int(n, 'hex() expects one integer').toString(16);
 }
 function omg_binary(n, w) {
     const i = omg_want_int(n, 'binary() expects one or two integers');
     if (w === undefined) {
-        return i < 0n ? '-' + (-i).toString(2) : i.toString(2);
+        return i.toString(2);
     }
     // With a width: the two's-complement bits of `n`, truncated to
     // `width` and zero-padded — binary(-1, 8) is "11111111" and
@@ -1175,7 +1302,7 @@ function omg_binary(n, w) {
     const width = Number(omg_want_int(w, 'binary() expects one or two integers'));
     if (width <= 0) omg_panic('ValueError', 'binary() width must be positive');
     if (width > 4096) omg_panic('ValueError', 'binary() width ' + width + ' is too large (max 4096)');
-    return BigInt.asUintN(Math.min(width, 64), i).toString(2).padStart(width, '0');
+    return BigInt.asUintN(Math.min(width, 64), BigInt(i)).toString(2).padStart(width, '0');
 }
 
 // freeze(d): a copy of the dict that cannot be changed.
@@ -1223,8 +1350,8 @@ function omg_dict_delete(d, k) {
 // vector one byte at a time is O(n²); pre-allocating with
 // list_repeat + slot-write makes it O(n)).
 function omg_list_repeat(item, count) {
-    if (typeof count !== 'bigint') omg_panic('TypeError', 'list_repeat() count must be an int');
-    if (count < 0n) omg_panic('ValueError', 'list_repeat() count must be non-negative, got ' + count);
+    if (!omg_is_int(count)) omg_panic('TypeError', 'list_repeat() count must be an int');
+    if (count < 0) omg_panic('ValueError', 'list_repeat() count must be non-negative, got ' + count);
     const n = Number(count);
     const out = new Array(n);
     for (let i = 0; i < n; i++) out[i] = item;
@@ -1255,16 +1382,16 @@ function omg_list_pop(xs, idx) {
         if (len === 0) omg_panic('IndexError', 'pop from empty list');
         if (isBytes) {
             xs.n--;
-            return _omg_byte_ints[xs.a[xs.n]];
+            return xs.a[xs.n];
         }
         return xs.pop();
     }
-    if (typeof idx !== 'bigint') {
+    if (!omg_is_int(idx)) {
         omg_panic('TypeError', 'list_pop() index must be int');
     }
     const i = _norm_idx(idx, len, 'list');
     if (isBytes) {
-        const val = _omg_byte_ints[xs.a[i]];
+        const val = xs.a[i];
         if (i < xs.n - 1) xs.a.copyWithin(i, i + 1, xs.n);
         xs.n--;
         return val;
@@ -1281,14 +1408,14 @@ function omg_list_truncate(xs, n) {
     if (!Array.isArray(xs) && !isBytes) {
         omg_panic('TypeError', 'list_truncate() expects a list');
     }
-    if (typeof n !== 'bigint') {
+    if (!omg_is_int(n)) {
         omg_panic('TypeError', 'list_truncate() length must be int');
     }
-    if (n < 0n) {
+    if (n < 0) {
         omg_panic('ValueError', 'list_truncate() length must be non-negative, got ' + n);
     }
     const len = isBytes ? xs.n : xs.length;
-    if (n < BigInt(len)) {
+    if (n < len) {
         if (isBytes) xs.n = Number(n);
         else xs.length = Number(n);
     }
@@ -1302,23 +1429,18 @@ function omg_str_find(s, sub, start) {
     if (typeof s !== 'string' || typeof sub !== 'string') {
         omg_panic('TypeError', 'str_find() expects strings');
     }
-    let st = 0n;
+    let st = 0;
     if (arguments.length === 3) {
-        if (typeof start !== 'bigint') {
+        if (!omg_is_int(start)) {
             omg_panic('TypeError', 'str_find() start index must be int');
         }
-        st = start;
+        st = Number(start);
     }
     if (_omg_letters(s) === null && _omg_letters(sub) === null) {
-        const n = BigInt(s.length);
-        if (st < 0n) {
-            st = n + st;
-            if (st < 0n) st = 0n;
-        }
-        if (st > n) return -1n;
-        if (sub.length === 0) return st;
-        const idx = s.indexOf(sub, Number(st));
-        return idx === -1 ? -1n : BigInt(idx);
+        const n = s.length;
+        if (st < 0) st = Math.max(n + st, 0);
+        if (st > n) return -1;
+        return sub.length === 0 ? st : s.indexOf(sub, st);
     }
     let cpLen = 0;
     for (let i = 0; i < s.length; i++) {
@@ -1329,14 +1451,11 @@ function omg_str_find(s, sub, start) {
         }
         cpLen++;
     }
-    const n = BigInt(cpLen);
-    if (st < 0n) {
-        st = n + st;
-        if (st < 0n) st = 0n;
-    }
-    if (st > n) return -1n;
+    const n = cpLen;
+    if (st < 0) st = Math.max(n + st, 0);
+    if (st > n) return -1;
     if (sub.length === 0) return st;
-    const target = Number(st);
+    const target = st;
     let utf16Start = 0;
     let cp = 0;
     while (cp < target && utf16Start < s.length) {
@@ -1349,7 +1468,7 @@ function omg_str_find(s, sub, start) {
         cp++;
     }
     const found = s.indexOf(sub, utf16Start);
-    if (found === -1) return -1n;
+    if (found === -1) return -1;
     let delta = 0;
     for (let i = utf16Start; i < found; i++) {
         const cu = s.charCodeAt(i);
@@ -1359,7 +1478,7 @@ function omg_str_find(s, sub, start) {
         }
         delta++;
     }
-    return BigInt(target + delta);
+    return target + delta;
 }
 
 function omg_list_join(parts, sep) {
@@ -1395,13 +1514,13 @@ function omg_float_bits(s) {
     if (f === null) omg_panic('ValueError', "float_bits(): invalid literal '" + s + "'");
     const buf = new ArrayBuffer(8);
     new DataView(buf).setFloat64(0, f, true);
-    return new DataView(buf).getBigInt64(0, true);
+    return omg_int_of(new DataView(buf).getBigInt64(0, true));
 }
 function omg_bits_to_float(i) {
     const bi = omg_want_int(i, 'bits_to_float() expects one integer');
     const buf = new ArrayBuffer(8);
-    new DataView(buf).setBigInt64(0, bi, true);
-    return new DataView(buf).getFloat64(0, true);
+    new DataView(buf).setBigInt64(0, BigInt(bi), true);
+    return new OmgFloat(new DataView(buf).getFloat64(0, true));
 }
 
 // === Exit / process control ================================================
@@ -1446,7 +1565,7 @@ const _omg_separator = _omg_on_windows ? '\\' : '/';
 // `held` whether it is such a name, of which a link is not followed.
 function _omg_path_arg(path, expects) {
     if (typeof path === 'string') return { at: path, held: false };
-    if (!Array.isArray(path) || path.length !== 2 || typeof path[0] !== 'bigint' || typeof path[1] !== 'string') {
+    if (!Array.isArray(path) || path.length !== 2 || !omg_is_int(path[0]) || typeof path[1] !== 'string') {
         omg_panic('TypeError', expects);
     }
     const h = _omg_handles.get(Number(path[0])), name = path[1];
@@ -1489,7 +1608,7 @@ function omg_open_dir(path) {
     } catch (e) { omg_panic('ValueError', "cannot open the folder '" + p.at + "': " + ((e && e.message) || 'error')); }
     const fd = _omg_next_fd++;
     _omg_handles.set(fd, h);
-    return BigInt(fd);
+    return fd;
 }
 
 // An empty path names nothing, and neither does one with a zero byte.
@@ -1558,7 +1677,7 @@ function omg_make_dir(path) {
 // chmod(path, mode): set a file's permission bits.
 function omg_chmod(path, mode) {
     _need_fs('chmod');
-    if (typeof mode !== 'bigint') omg_panic('TypeError', 'chmod() expects (path, int)');
+    if (!omg_is_int(mode)) omg_panic('TypeError', 'chmod() expects (path, int)');
     const p = _omg_path_arg(path, 'chmod() expects (path, int)');
     try { _omg_fs.chmodSync(_omg_no_link(p), Number(mode)); }
     catch (e) { omg_panic('ValueError', "cannot chmod '" + p.at + "': " + e.message); }
@@ -1616,13 +1735,13 @@ let _omg_next_fd = 1;
 // the file if this makes one, less what umask holds back.
 function omg_file_open(path, mode, allowed) {
     _need_fs('file_open');
-    if (allowed === undefined) allowed = 0o666n;
-    if (typeof mode !== 'string' || typeof allowed !== 'bigint') {
+    if (allowed === undefined) allowed = 0o666;
+    if (typeof mode !== 'string' || !omg_is_int(allowed)) {
         omg_panic('TypeError', 'file_open() expects (path: str, mode: str, permissions: int)');
     }
     const p = _omg_path_arg(path, 'file_open() expects (path: str, mode: str, permissions: int)');
     path = p.at;
-    if (allowed < 0n || allowed > 0o7777n) omg_panic('ValueError', 'file_open: permissions are 0 to 0o7777');
+    if (allowed < 0 || allowed > 0o7777) omg_panic('ValueError', 'file_open: permissions are 0 to 0o7777');
     const perms = Number(allowed);
     const binary = mode.includes('b');
     const given = /^\/dev\/fd\/([0-9]{1,6})$/.exec(path);
@@ -1692,7 +1811,7 @@ function omg_file_open(path, mode, allowed) {
         omg_panic('ValueError', 'invalid file mode');
     }
     _omg_handles.set(fd, { path, mode, binary, buf, made, pos: (mode === 'a' || mode === 'ab') ? buf.length : 0 });
-    return BigInt(fd);
+    return fd;
 }
 
 function _omg_is_open(fd) {
@@ -1714,12 +1833,12 @@ function _omg_own_stream(own, path, mode, binary) {
     }
     const fd = _omg_next_fd++;
     _omg_handles.set(fd, h);
-    return BigInt(fd);
+    return fd;
 }
 
 // The open file of a handle.
 function _omg_file_of(handle, name) {
-    if (typeof handle !== 'bigint') omg_panic('TypeError', name + '() expects a file handle');
+    if (!omg_is_int(handle)) omg_panic('TypeError', name + '() expects a file handle');
     const h = _omg_handles.get(Number(handle));
     if (!h || (h.folder !== undefined && name !== 'file_close')) omg_panic('ValueError', 'invalid file handle');
     return h;
@@ -1732,9 +1851,9 @@ function omg_file_read(handle, max) {
     if (!h.mode.startsWith('r') && !h.mode.endsWith('+')) omg_panic('ValueError', 'file_read: the file was not opened to read');
     let end = h.buf.length;
     if (max !== undefined) {
-        if (typeof max !== 'bigint') omg_panic('TypeError', 'file_read() expects (handle: int, max_bytes: int)');
-        if (max < 0n) omg_panic('ValueError', 'file_read: max_bytes must be non-negative');
-        if (BigInt(h.pos) + max < BigInt(end)) end = h.pos + Number(max);
+        if (!omg_is_int(max)) omg_panic('TypeError', 'file_read() expects (handle: int, max_bytes: int)');
+        if (max < 0) omg_panic('ValueError', 'file_read: max_bytes must be non-negative');
+        end = Math.min(end, h.pos + Number(max));
     }
     const slice = h.buf.subarray(h.pos, end);
     h.pos = Math.max(h.pos, end);
@@ -1752,11 +1871,11 @@ function _omg_stat(path, what) {
 }
 
 function omg_file_size(path) {
-    return BigInt(_omg_stat(path, 'file_size').size);
+    return _omg_stat(path, 'file_size').size;
 }
 
 function omg_file_mtime(path) {
-    return BigInt(Math.floor(_omg_stat(path, 'file_mtime').mtimeMs));
+    return Math.floor(_omg_stat(path, 'file_mtime').mtimeMs);
 }
 
 // file_info(path): what is at a path, or null when there is nothing. A
@@ -1776,21 +1895,21 @@ function omg_file_info(path, follow) {
     }
     const out = new Map();
     out.set('kind', st.isFile() ? 'file' : st.isDirectory() ? 'dir' : st.isSymbolicLink() ? 'link' : 'other');
-    out.set('size', st.size);
-    out.set('mtime', st.mtimeMs);
-    out.set('mode', st.mode & 0o7777n);
-    out.set('uid', st.uid);
-    out.set('gid', st.gid);
-    out.set('links', st.nlink);
-    out.set('dev', st.dev);
-    out.set('inode', BigInt.asIntN(64, st.ino));
-    out.set('blocks', st.blocks);
-    out.set('atime', st.atimeMs);
-    out.set('ctime', st.ctimeMs);
+    out.set('size', omg_int_of(st.size));
+    out.set('mtime', omg_int_of(st.mtimeMs));
+    out.set('mode', Number(st.mode) & 0o7777);
+    out.set('uid', omg_int_of(st.uid));
+    out.set('gid', omg_int_of(st.gid));
+    out.set('links', omg_int_of(st.nlink));
+    out.set('dev', omg_int_of(st.dev));
+    out.set('inode', omg_int_of(BigInt.asIntN(64, st.ino)));
+    out.set('blocks', omg_int_of(st.blocks));
+    out.set('atime', omg_int_of(st.atimeMs));
+    out.set('ctime', omg_int_of(st.ctimeMs));
     out.set('special', st.isCharacterDevice() ? 'char' : st.isBlockDevice() ? 'block'
         : st.isFIFO() ? 'pipe' : st.isSocket() ? 'socket' : '');
-    out.set('rdev', st.rdev);
-    out.set('block_size', st.blksize);
+    out.set('rdev', omg_int_of(st.rdev));
+    out.set('block_size', omg_int_of(st.blksize));
     return out;
 }
 
@@ -1818,10 +1937,10 @@ function omg_make_link(target, path) {
 // 1970, as file_mtime gives it.
 function omg_file_set_mtime(path, ms) {
     _need_fs('file_set_mtime');
-    if (typeof ms !== 'bigint') omg_panic('TypeError', 'file_set_mtime() expects (path: str, ms: int)');
+    if (!omg_is_int(ms)) omg_panic('TypeError', 'file_set_mtime() expects (path: str, ms: int)');
     const p = _omg_path_arg(path, 'file_set_mtime() expects (path: str, ms: int)');
     // From 1601, where Windows begins to count, to the end of 9999.
-    if (ms < -11644473600000n || ms > 253402300799999n) {
+    if (ms < -11644473600000 || ms > 253402300799999) {
         omg_panic('ValueError', 'file_set_mtime: that is no time for a file');
     }
     try { _omg_set_times(p.at, p.held, null, ms); }
@@ -1835,7 +1954,7 @@ function omg_file_set_mtime(path, ms) {
 // but not a Date.
 function _omg_set_times(at, itself, read, written) {
     const st = (itself ? _omg_fs.lstatSync : _omg_fs.statSync)(at, { bigint: true });
-    const seconds = (ms, ns) => (ms === null ? ns < 0n : ms < 0n) ? new Date(Number(ms === null ? ns / 1000000n : ms))
+    const seconds = (ms, ns) => (ms === null ? ns < 0 : ms < 0) ? new Date(Number(ms === null ? ns / 1000000n : ms))
         : ms === null ? Number(ns) / 1e9 : (Number(ms) + 0.0005) / 1000;
     (itself ? _omg_fs.lutimesSync : _omg_fs.utimesSync)(at, seconds(read, st.atimeNs), seconds(written, st.mtimeNs));
 }
@@ -1849,8 +1968,8 @@ function omg_file_set_times(path, read, written, follow) {
     if (typeof follow !== 'boolean') omg_panic('TypeError', expects);
     for (const ms of [read, written]) {
         if (ms === null) continue;
-        if (typeof ms !== 'bigint') omg_panic('TypeError', expects);
-        if (ms < -11644473600000n || ms > 253402300799999n) {
+        if (!omg_is_int(ms)) omg_panic('TypeError', expects);
+        if (ms < -11644473600000 || ms > 253402300799999) {
             omg_panic('ValueError', 'file_set_times: that is no time for a file');
         }
     }
@@ -1874,7 +1993,7 @@ function omg_make_hard_link(old, path) {
 // Node cannot make a pipe with a name.
 function omg_make_fifo(path, allowed) {
     _need_fs('make_fifo');
-    if (typeof allowed !== 'bigint') omg_panic('TypeError', 'make_fifo() expects (path: str, permissions: int)');
+    if (!omg_is_int(allowed)) omg_panic('TypeError', 'make_fifo() expects (path: str, permissions: int)');
     _omg_path_arg(path, 'make_fifo() expects (path: str, permissions: int)');
     omg_panic('RuntimeError', 'make_fifo is not supported in the JS runtime');
 }
@@ -1883,18 +2002,18 @@ function omg_make_fifo(path, allowed) {
 // program is (0 its input, 1 its output, 2 its errors), or null when it
 // is something else. Node has no other terminals.
 function omg_terminal_size(n) {
-    if (typeof n === 'string' || Array.isArray(n) || (typeof n === 'bigint' && n > 65536n)) {
+    if (typeof n === 'string' || Array.isArray(n) || (omg_is_int(n) && n > 65536)) {
         omg_panic('RuntimeError', 'terminal_size of another terminal is not supported in the JS runtime');
     }
-    if (typeof n !== 'bigint') omg_panic('TypeError', 'terminal_size() expects 0, 1 or 2');
-    if (n < 0n || n > 2n) omg_panic('ValueError', 'terminal_size() expects 0, 1 or 2');
+    if (!omg_is_int(n)) omg_panic('TypeError', 'terminal_size() expects 0, 1 or 2');
+    if (n < 0 || n > 2) omg_panic('ValueError', 'terminal_size() expects 0, 1 or 2');
     if (typeof process === 'undefined' || !process.stdout) return null;
     try {
         const tty = require('tty');
         if (!tty.isatty(Number(n))) return null;
-        const s = n === 1n ? process.stdout : n === 2n ? process.stderr : new tty.WriteStream(0);
+        const s = n === 1 ? process.stdout : n === 2 ? process.stderr : new tty.WriteStream(0);
         const [cols, rows] = s.getWindowSize();
-        return [BigInt(rows), BigInt(cols)];
+        return [rows, cols];
     } catch (_e) { return null; }
 }
 
@@ -1910,12 +2029,12 @@ function omg_disk_space(path) {
     catch (e) { omg_panic('ValueError', "cannot tell the space at '" + p.at + "': " + ((e && e.message) || 'error')); }
     const unit = at.frsize || at.bsize;
     const out = new Map();
-    out.set('total', at.blocks * unit);
-    out.set('used', (at.blocks - at.bfree) * unit);
-    out.set('free', at.bavail * unit);
-    out.set('files', at.files);
-    out.set('files_free', at.ffree);
-    out.set('block_size', unit);
+    out.set('total', omg_int_of(at.blocks * unit));
+    out.set('used', omg_int_of((at.blocks - at.bfree) * unit));
+    out.set('free', omg_int_of(at.bavail * unit));
+    out.set('files', omg_int_of(at.files));
+    out.set('files_free', omg_int_of(at.ffree));
+    out.set('block_size', omg_int_of(unit));
     return out;
 }
 
@@ -1926,9 +2045,9 @@ function omg_user_ids() {
         omg_panic('ValueError', 'user_ids: users have no numbers here');
     }
     const out = new Map();
-    out.set('uid', BigInt(process.geteuid()));
-    out.set('gid', BigInt(process.getegid()));
-    out.set('groups', process.getgroups().map(BigInt));
+    out.set('uid', process.geteuid());
+    out.set('gid', process.getegid());
+    out.set('groups', process.getgroups());
     return out;
 }
 
@@ -1937,11 +2056,11 @@ function omg_user_ids() {
 // points to.
 function omg_file_set_owner(path, uid, gid) {
     _need_fs('file_set_owner');
-    if (typeof uid !== 'bigint' || typeof gid !== 'bigint') {
+    if (!omg_is_int(uid) || !omg_is_int(gid)) {
         omg_panic('TypeError', 'file_set_owner() expects (path: str, uid: int, gid: int)');
     }
     path = _omg_path_arg(path, 'file_set_owner() expects (path: str, uid: int, gid: int)').at;
-    if (uid < -1n || gid < -1n || uid >= 0xFFFFFFFFn || gid >= 0xFFFFFFFFn) {
+    if (uid < -1 || gid < -1 || uid >= 0xFFFFFFFF || gid >= 0xFFFFFFFF) {
         omg_panic('ValueError', 'file_set_owner: there is no such user or group');
     }
     if (_omg_on_windows) omg_panic('ValueError', 'file_set_owner: not on Windows');
@@ -1954,14 +2073,14 @@ function omg_file_set_owner(path, uid, gid) {
 // umask(mask), which sets them and returns the ones before.
 function omg_umask(mask) {
     if (mask !== undefined) {
-        if (typeof mask !== 'bigint') omg_panic('TypeError', 'umask() expects an integer');
-        if (mask < 0n || mask > 0o777n) omg_panic('ValueError', 'umask: the mask is a number from 0 to 0o777');
+        if (!omg_is_int(mask)) omg_panic('TypeError', 'umask() expects an integer');
+        if (mask < 0 || mask > 0o777) omg_panic('ValueError', 'umask: the mask is a number from 0 to 0o777');
     }
-    if (typeof process === 'undefined' || !process.umask) return 0n;
-    if (mask !== undefined) return BigInt(process.umask(Number(mask)));
+    if (typeof process === 'undefined' || !process.umask) return 0;
+    if (mask !== undefined) return process.umask(mask);
     const now = process.umask(0);
     process.umask(now);
-    return BigInt(now);
+    return now;
 }
 
 function omg_file_write(handle, data) {
@@ -1974,10 +2093,10 @@ function omg_file_write(handle, data) {
         } else {
             if (!Array.isArray(data)) omg_panic('TypeError', 'file_write() binary handle expects list');
             chunk = Buffer.from(data.map(v => {
-                if (typeof v !== 'bigint' || v < 0n || v > 255n) {
+                if (typeof v !== 'number' || v < 0 || v > 255) {
                     omg_panic('TypeError', 'file_write() expects bytes 0-255');
                 }
-                return Number(v);
+                return v;
             }));
         }
     } else {
@@ -2001,7 +2120,7 @@ function omg_file_write(handle, data) {
         h.buf = Buffer.concat([h.buf, Buffer.alloc(h.pos - h.buf.length), chunk]);
     }
     h.pos += chunk.length;
-    return BigInt(chunk.length);
+    return chunk.length;
 }
 
 // Put `buf` into an open file, in place of what is there.
@@ -2025,7 +2144,7 @@ function _omg_file_flush(h) {
 // file_sync(handle): wait until the disk has what was written to a file, or
 // the names in a folder.
 function omg_file_sync(handle) {
-    if (typeof handle !== 'bigint') omg_panic('TypeError', 'file_sync() expects a handle');
+    if (!omg_is_int(handle)) omg_panic('TypeError', 'file_sync() expects a handle');
     const h = _omg_handles.get(Number(handle));
     if (!h) omg_panic('ValueError', 'invalid file handle');
     _omg_file_flush(h);
@@ -2051,18 +2170,18 @@ function omg_disk_sync() {
 // file_truncate(handle, size): cut a file to that length, or make it that
 // long with zeros. Where the handle stands stays the same.
 function omg_file_truncate(handle, size) {
-    if (typeof handle !== 'bigint' || typeof size !== 'bigint') {
+    if (!omg_is_int(handle) || !omg_is_int(size)) {
         omg_panic('TypeError', 'file_truncate() expects (handle: int, size: int)');
     }
     const h = _omg_file_of(handle, 'file_truncate');
-    if (size < 0n) omg_panic('ValueError', 'file_truncate: a file has no negative length');
+    if (size < 0) omg_panic('ValueError', 'file_truncate: a file has no negative length');
     if (h.mode === 'r' || h.mode === 'rb') omg_panic('ValueError', 'file_truncate: the file was not opened to write');
     if (h.own !== undefined) {
         try { _omg_fs.ftruncateSync(h.own, Number(size)); }
         catch (e) { omg_panic('ValueError', 'file_truncate: ' + ((e && e.code) || 'error')); }
         return null;
     }
-    if (size > 0x7fffffffn) omg_panic('ValueError', 'file_truncate: too long for the JS runtime');
+    if (size > 0x7fffffff) omg_panic('ValueError', 'file_truncate: too long for the JS runtime');
     const n = Number(size);
     h.buf = n <= h.buf.length ? h.buf.subarray(0, n) : Buffer.concat([h.buf, Buffer.alloc(n - h.buf.length)]);
     return null;
@@ -2078,16 +2197,16 @@ function omg_file_close(handle) {
 
 function omg_file_seek(handle, offset) {
     const h = _omg_file_of(handle, 'file_seek');
-    if (typeof offset !== 'bigint') omg_panic('TypeError', 'file_seek() expects (handle: int, offset: int)');
+    if (!omg_is_int(offset)) omg_panic('TypeError', 'file_seek() expects (handle: int, offset: int)');
     const off = Number(offset);
     if (off < 0) omg_panic('ValueError', 'file_seek() expects a non-negative offset');
     h.pos = off;
-    return BigInt(off);
+    return off;
 }
 
 function omg_file_tell(handle) {
     const h = _omg_file_of(handle, 'file_tell');
-    return BigInt(h.pos);
+    return h.pos;
 }
 
 // === Stdin / process control (node-only) =================================
@@ -2144,11 +2263,11 @@ function omg_subprocess(argv) {
     const args = argv.slice(1);
     const r = spawnSync(cmd, args, { stdio: 'inherit' });
     if (r.error) omg_panic('ValueError', 'subprocess: ' + r.error.message);
-    return BigInt(r.status === null ? 128 + (r.signal === 'SIGINT' ? 2 : 1) : r.status);
+    return r.status === null ? 128 + (r.signal === 'SIGINT' ? 2 : 1) : r.status;
 }
 
 function omg_getpid() {
-    return BigInt(typeof process !== 'undefined' ? process.pid : 0);
+    return typeof process !== 'undefined' ? process.pid : 0;
 }
 
 function omg_executable_path() {
@@ -2343,29 +2462,29 @@ const _omg_builtins = {
 // needing Atomics + SharedArrayBuffer.
 
 function omg_time_ms() {
-    return BigInt(Date.now());
+    return Date.now();
 }
 
 // time_set(ms): JavaScript has no way to set the clock.
 function omg_time_set(ms) {
-    if (typeof ms !== 'bigint') omg_panic('TypeError', 'time_set() expects milliseconds since 1970');
-    if (ms < 0n || ms > 253402300799999n) omg_panic('ValueError', 'time_set: the time is from 1970 to the end of 9999');
+    if (!omg_is_int(ms)) omg_panic('TypeError', 'time_set() expects milliseconds since 1970');
+    if (ms < 0 || ms > 253402300799999) omg_panic('ValueError', 'time_set: the time is from 1970 to the end of 9999');
     omg_panic('RuntimeError', 'time_set is not supported in the JS runtime');
 }
 
 // clock_ms(): milliseconds on a clock that nobody sets, from a moment that
 // means nothing.
 function omg_clock_ms() {
-    return BigInt(Math.floor(performance.now()));
+    return Math.floor(performance.now());
 }
 
 // time_us() and clock_us(): the same two in microseconds. The time of day
 // moves in steps of a millisecond here.
 function omg_time_us() {
-    return BigInt(Date.now()) * 1000n;
+    return Date.now() * 1000;
 }
 function omg_clock_us() {
-    return BigInt(Math.floor(performance.now() * 1000));
+    return Math.floor(performance.now() * 1000);
 }
 
 function omg_clock_adjust(_changes) {
@@ -2373,7 +2492,7 @@ function omg_clock_adjust(_changes) {
 }
 
 function omg_sleep_ms(n) {
-    if (typeof n !== 'bigint') omg_panic('TypeError', 'sleep_ms() expects an int');
+    if (!omg_is_int(n)) omg_panic('TypeError', 'sleep_ms() expects an int');
     const ms = Number(n);
     if (ms <= 0) return null;
     const end = Date.now() + ms;
@@ -2425,17 +2544,17 @@ function omg_process_exec(_argv, _options) {
 // process_nice(pid): how much a process gives way to others. Node knows
 // nothing of process groups.
 function omg_process_nice(pid, nice) {
-    if (typeof pid !== 'bigint' || (nice !== undefined && typeof nice !== 'bigint')) {
+    if (!omg_is_int(pid) || (nice !== undefined && !omg_is_int(nice))) {
         omg_panic('TypeError', 'process_nice() expects (pid: int, nice: int)');
     }
     if (typeof require === 'undefined') omg_panic('RuntimeError', 'process_nice is only available under Node');
-    if (pid > 2147483647n || pid < -2147483647n || pid === -1n) omg_panic('ValueError', 'process_nice: there is no such process');
-    if (pid < 0n) omg_panic('RuntimeError', 'process_nice of a process group is not supported in the JS runtime');
+    if (pid > 2147483647 || pid < -2147483647 || pid === -1) omg_panic('ValueError', 'process_nice: there is no such process');
+    if (pid < 0) omg_panic('RuntimeError', 'process_nice of a process group is not supported in the JS runtime');
     try {
         const os = require('os');
         const before = os.getPriority(Number(pid));
-        if (nice !== undefined) os.setPriority(Number(pid), Number(nice > 19n ? 19n : nice < -20n ? -20n : nice));
-        return BigInt(before);
+        if (nice !== undefined) os.setPriority(Number(pid), nice > 19 ? 19 : nice < -20 ? -20 : nice);
+        return before;
     } catch (e) { omg_panic('ValueError', 'process_nice: ' + ((e && e.info && e.info.code) || (e && e.code) || 'error')); }
 }
 function omg_process_limit(_name, _now, _most) {
@@ -2448,7 +2567,7 @@ function omg_process_stop(_p, _force) {
     omg_panic('RuntimeError', 'process_stop is not supported in the JS runtime');
 }
 function omg_process_event(p, timeout) {
-    if (typeof p !== 'bigint' || typeof timeout !== 'bigint') {
+    if (!omg_is_int(p) || !omg_is_int(timeout)) {
         omg_panic('TypeError', 'process_event() expects (process: int, timeout_ms: int)');
     }
     omg_panic('RuntimeError', 'process_event is not supported in the JS runtime');
@@ -2464,8 +2583,8 @@ function _omg_signal_number(name, what) {
 }
 
 function _omg_send_signal(pid, sig, what) {
-    if (pid === 0n || pid === -1n) omg_panic('ValueError', what + ': 0 and -1 are no processes');
-    if (pid > 0x7fffffffn || pid < -0x7fffffffn) return false;
+    if (pid === 0 || pid === -1) omg_panic('ValueError', what + ': 0 and -1 are no processes');
+    if (pid > 0x7fffffff || pid < -0x7fffffff) return false;
     try { process.kill(Number(pid), sig); }
     catch (e) {
         if (e && e.code === 'ESRCH') return false;
@@ -2477,14 +2596,14 @@ function _omg_send_signal(pid, sig, what) {
 // process_kill(pid, force): ask any process to end, or with a true
 // `force` end it. Returns whether there was one.
 function omg_process_kill(pid, force) {
-    if (typeof pid !== 'bigint') omg_panic('TypeError', 'process_kill() expects (pid: int, force: bool)');
+    if (!omg_is_int(pid)) omg_panic('TypeError', 'process_kill() expects (pid: int, force: bool)');
     if (typeof process === 'undefined' || !process.kill) omg_panic('RuntimeError', 'process_kill is not supported here');
     return _omg_send_signal(pid, omg_truthy(force) ? 9 : 15, 'process_kill');
 }
 
 // process_signal(pid, name): send any signal to any process.
 function omg_process_signal(pid, name) {
-    if (typeof pid !== 'bigint' || typeof name !== 'string') {
+    if (!omg_is_int(pid) || typeof name !== 'string') {
         omg_panic('TypeError', 'process_signal() expects (pid: int, signal: str)');
     }
     if (typeof process === 'undefined' || !process.kill) omg_panic('RuntimeError', 'process_signal is not supported here');
@@ -2517,8 +2636,8 @@ function omg_signals_seen() {
 // terminal_group(): none, as for a program without a terminal.
 function omg_terminal_group(group) {
     if (group === undefined) return null;
-    if (typeof group !== 'bigint') omg_panic('TypeError', 'terminal_group() expects a process group');
-    if (group < 0n || group > 0x7fffffffn) omg_panic('ValueError', 'terminal_group: there is no such process group');
+    if (!omg_is_int(group)) omg_panic('TypeError', 'terminal_group() expects a process group');
+    if (group < 0 || group > 0x7fffffff) omg_panic('ValueError', 'terminal_group: there is no such process group');
     return null;
 }
 function omg_tcp_listen(_host, _port) {
@@ -2570,7 +2689,7 @@ function omg_udp_error(_h) {
     omg_panic('RuntimeError', 'udp_error is not supported in the JS runtime');
 }
 function omg_terminal_settings(which, changes) {
-    if (typeof which !== 'bigint') _omg_path_arg(which, 'terminal_settings() expects 0, 1, 2, a terminal or the path of one');
+    if (!omg_is_int(which)) _omg_path_arg(which, 'terminal_settings() expects 0, 1, 2, a terminal or the path of one');
     if (changes !== undefined && !omg_is_dict(changes)) {
         omg_panic('TypeError', 'terminal_settings() expects (which, changes: dict)');
     }
@@ -2590,7 +2709,7 @@ function omg_tcp_poll(_reads, _writes, _timeout) {
 // (the signal would be delivered between turns, and there are none),
 // so the count stays 0 and Ctrl-C ends the program as it always did.
 function omg_interrupted() {
-    return 0n;
+    return 0;
 }
 
 // A window is opened by OMG's own native runtime; a program run as
@@ -2623,23 +2742,23 @@ function omg_clipboard_set(_win, _text) {
 // type_of(v): what kind of value v is: 0 none, 1 bool, 2 int,
 // 3 float, 4 string, 5 list (a byte list too), 6 dict, 7 proc.
 function omg_type_of(v) {
-    if (v === null || v === undefined) return 0n;
+    if (v === null || v === undefined) return 0;
     switch (typeof v) {
-        case 'boolean': return 1n;
-        case 'bigint': return 2n;
-        case 'number': return 3n;
-        case 'string': return 4n;
+        case 'boolean': return 1;
+        case 'number': case 'bigint': return 2;
+        case 'string': return 4;
     }
-    if (Array.isArray(v) || v instanceof OmgBytes) return 5n;
-    if (v instanceof Map) return 6n;
-    return 7n;
+    if (v instanceof OmgFloat) return 3;
+    if (Array.isArray(v) || v instanceof OmgBytes) return 5;
+    if (v instanceof Map) return 6;
+    return 7;
 }
 
 // A type that is written in the program: v has to be of one of the kinds,
 // which are bits with the numbers of type_of.
 const _omg_kinds = ['None', 'Bool', 'Int', 'Float', 'String', 'List', 'Dict', 'Proc'];
 function omg_expect(v, kinds, what) {
-    const kind = Number(omg_type_of(v));
+    const kind = omg_type_of(v);
     if (((kinds >> kind) & 1) === 0) omg_panic('TypeError', what + ', not ' + _omg_kinds[kind]);
     return v;
 }
@@ -2648,8 +2767,8 @@ function omg_expect(v, kinds, what) {
 // source (crypto.getRandomValues, which browsers and node both have),
 // as a byte list.
 function omg_random_bytes(n) {
-    if (typeof n !== 'bigint') omg_panic('TypeError', 'random_bytes() expects (count: int)');
-    if (n < 0n || n > 1048576n) omg_panic('ValueError', 'random_bytes: the count must be between 0 and 1048576');
+    if (!omg_is_int(n)) omg_panic('TypeError', 'random_bytes() expects (count: int)');
+    if (n < 0 || n > 1048576) omg_panic('ValueError', 'random_bytes: the count must be between 0 and 1048576');
     const buf = new Uint8Array(Number(n));
     const c = globalThis.crypto;
     if (!c || typeof c.getRandomValues !== 'function') {
