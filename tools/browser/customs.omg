@@ -1,0 +1,679 @@
+;;;omg
+
+# tools/browser/customs.omg
+#
+# Custom elements: customElements.define("my-clock", class extends HTMLElement
+# {...}), and what elements of such a name hear. HTML standard, "Custom elements".
+# A part of dom.omg, which tells of what happens to nodes: came(), left(),
+# moved(), adopted(), attribute().
+#
+# An element of such a name that nobody has defined is one like any other. When
+# it is defined, or comes into the page after that, its constructor runs on the
+# element that is there already ("upgrade"): super() gives back that one.
+#
+# What an element hears ("reactions") is kept until the call that did it has done
+# all of its work, and told before the script goes on: so each call of a
+# script that may change the page has a line of its own (open() and close()) for
+# the elements that have something to hear. What nobody's call has done, as when a
+# user types, is told when the scripts that run have ended.
+#
+# On a node:
+#     node.custom     the number of its definition, once its constructor has run
+#     node.failed     its constructor has thrown; it is never tried again. With .unknown it
+#                     is an element like <foo>
+#     node.special         what stands in <button is="...">, or { is: "..." }
+#     node.hears      what it has still to hear: [what, ...]
+
+import "js/core.omg" as c
+import "js/lib_promise.omg" as promise
+import "css.omg" as css
+import "util.omg" as u
+
+alloc X := c.exports()
+alloc H := X["H"]
+alloc I := X["I"]
+alloc U := none
+alloc arg := X["arg"]
+alloc call := X["call"]
+alloc get := X["get"]
+alloc to_str := X["to_str"]
+alloc to_bool := X["to_bool"]
+alloc is_obj := X["is_obj"]
+alloc caught := X["caught"]
+alloc throw_type := X["throw_type"]
+alloc throw_val := X["throw_val"]
+alloc define_hidden := X["define_hidden"]
+
+alloc D := {}                  # what dom.omg lends, see its fill_faces()
+
+# What scripts have defined, by number:
+#     {name, tag, fn, calls: {name of a callback: function}, seen: {attribute: true},
+#      making: [the elements whose constructor runs, or false once super() had it],
+#      form: is it a field of forms?, plain: no shadow tree?, alone: no ElementInternals?}
+# Its functions are held by the object `customElements` (hold()): the collector looks
+# there and not here.
+alloc DEFS := []
+alloc BY_NAME := {}
+alloc BY_FN := {}
+alloc REGISTRY := 0
+alloc BUSY := false            # does define() read a class?
+
+alloc UPGRADE := "upgrade"
+alloc CALLS := ["connectedCallback", "disconnectedCallback", "connectedMoveCallback", "adoptedCallback", "attributeChangedCallback"]
+alloc FORM_CALLS := ["formAssociatedCallback", "formResetCallback", "formDisabledCallback", "formStateRestoreCallback"]
+
+proc begin(lent, registry) {
+    D := lent
+    REGISTRY := registry
+    DEFS := []
+    BY_NAME := {}
+    BY_FN := {}
+    LINES := []
+    LATER := []
+    BUSY := false
+}
+
+# --- which one an element is ----------------------------------------------------------------------
+
+# The number of the definition that fits an element, or -1.
+proc wanted(tag, is_what) {
+    alloc name := is_what != "" ? is_what : tag
+    if not has_key(BY_NAME, name) {
+        return -1
+    }
+    return DEFS[BY_NAME[name]].tag == tag ? BY_NAME[name] : -1
+}
+
+proc wanted_by(node) {
+    if node.t != 1 or has_key(node, "ns") {
+        return -1
+    }
+    return wanted(node.tag, has_key(node, "special") ? node.special : "")
+}
+
+# Does tree.omg have to stop at such an element, because its constructor runs?
+proc stops_at(tag, attrs) { return wanted(tag, has_key(attrs, "is") ? attrs["is"] : "") >= 0 }
+
+# --- who has something to hear ------------------------------------------------------------------
+
+alloc LINES := []              # for each call of a script that goes on: the elements
+alloc LATER := []              # ... and for no call
+
+proc open() { append(LINES, []) }
+
+proc close() {
+    for node in list_pop(LINES) {
+        tell(node)
+    }
+}
+
+proc tell_later() {
+    alloc line := LATER
+    LATER := []
+    for node in line {
+        tell(node)
+    }
+}
+
+proc hears(node, what) {
+    if not has_key(node, "hears") {
+        node.hears := []
+    }
+    append(node.hears, what)
+    if length(LINES) > 0 {
+        append(LINES[length(LINES) - 1], node)
+        return none
+    }
+    if length(LATER) == 0 {
+        promise.queue(X["new_native"](n_tell_later, "", 0))
+    }
+    append(LATER, node)
+}
+
+proc n_tell_later(this, args) {
+    tell_later()
+    return U
+}
+
+# All that `node` has to hear, also what comes while it is told.
+proc tell(node) {
+    loop has_key(node, "hears") and length(node.hears) > 0 {
+        alloc what := list_pop(node.hears, 0)
+        if what[0] == UPGRADE {
+            upgrade(node, what[1])
+        } elif has_key(node, "custom") {
+            alloc given := what[0] == "adoptedCallback" ? [D.wrap(D.node(id)) for id in what[1]] : what[1]
+            try {
+                call(DEFS[node.custom].calls[what[0]], D.wrap(node), given)
+            } except e {
+                promise.report(caught(e))
+            }
+        }
+    }
+    if has_key(node, "hears") {
+        dict_delete(node, "hears")
+    }
+}
+
+# A native function of the page that has a line of its own. The one that does the
+# work stands behind the usual parts of a native function.
+proc n_with_line(this, args) {
+    alloc real := H[X["native_fn"]()][3][6]
+    alloc thrown := false
+    alloc out := U
+    append(LINES, [])
+    try {
+        out := real(this, args)
+    } except e {
+        thrown := [caught(e)]
+    }
+    close()
+    if thrown != false {
+        throw_val(thrown[0])
+    }
+    return out
+}
+
+proc give_line(fn) {
+    if type_of(fn) != 2 or fn == 0 or H[fn][0] != 2 {
+        return none
+    }
+    alloc record := H[fn][3]
+    if record[0] == 1 and length(record) == 6 {
+        append(record, record[1])
+        record[1] := n_with_line
+    }
+}
+
+# The methods that may change the page, by interface. All setters may, too.
+alloc CHANGES := {
+    Node: "insertBefore appendChild replaceChild removeChild normalize cloneNode",
+    Element: "append prepend replaceChildren moveBefore before after replaceWith remove setAttribute setAttributeNS removeAttribute removeAttributeNS toggleAttribute setAttributeNode setAttributeNodeNS removeAttributeNode insertAdjacentElement insertAdjacentText insertAdjacentHTML setHTMLUnsafe attachShadow",
+    CharacterData: "before after replaceWith remove",
+    DocumentType: "before after replaceWith remove",
+    DocumentFragment: "append prepend replaceChildren moveBefore",
+    ShadowRoot: "setHTMLUnsafe",
+    Document: "append prepend replaceChildren moveBefore importNode adoptNode createElement createElementNS write writeln open close execCommand",
+    HTMLElement: "showPopover hidePopover togglePopover",
+    HTMLSlotElement: "assign",
+    HTMLFormElement: "reset",
+    HTMLDialogElement: "show showModal close",
+    HTMLSelectElement: "add remove",
+    HTMLOptionsCollection: "add remove",
+    HTMLTableElement: "createCaption deleteCaption createTHead deleteTHead createTFoot deleteTFoot createTBody insertRow deleteRow",
+    HTMLTableSectionElement: "insertRow deleteRow",
+    HTMLTableRowElement: "insertCell deleteCell",
+    DOMTokenList: "add remove toggle replace",
+    NamedNodeMap: "setNamedItem setNamedItemNS removeNamedItem removeNamedItemNS",
+    CSSStyleDeclaration: "setProperty removeProperty",
+    CustomElementRegistry: "upgrade"
+}
+
+# Done when a script defines its first element: until then nobody hears anything,
+# and no call has to look.
+proc give_lines(prototypes) {
+    for name, proto in prototypes {
+        if type_of(proto) != 2 or proto == 0 {
+            continue
+        }
+        alloc own := H[proto][2]
+        for key in has_key(CHANGES, name) ? u.words(CHANGES[name]) : [] {
+            if has_key(own, key) {
+                give_line(own[key])
+            }
+        }
+        for key, v in own {
+            if type_of(v) == 5 and length(v) == 2 {
+                give_line(v[1])
+            }
+        }
+    }
+}
+
+# --- what dom.omg tells ---------------------------------------------------------------------------
+
+proc has_call(node, name) { return has_key(DEFS[node.custom].calls, name) }
+
+# Go through `node` and all in it, the shadow trees too.
+proc each(node, f) {
+    if node.t == 1 {
+        f(node)
+        if has_key(node, "shadow") {
+            each(node.shadow, f)
+        }
+    } elif node.t != 11 and node.t != 9 {
+        return none
+    }
+    # (nobody hears anything yet, so the children stay the same meanwhile)
+    for k in node.kids {
+        each(k, f)
+    }
+}
+
+# `node`, and what is in it, stands in the page now; or in another document, where
+# nothing is made anew.
+proc came(node, is_page) { each(node, is_page ? came_or_made : came_one) }
+
+proc came_one(node) {
+    if has_key(node, "custom") and has_call(node, "connectedCallback") {
+        hears(node, ["connectedCallback", []])
+    }
+}
+
+proc came_or_made(node) {
+    came_one(node)
+    try_upgrade(node)
+}
+
+# ... does not any more
+proc left(node) { each(node, left_one) }
+
+proc left_one(node) {
+    if has_key(node, "custom") and has_call(node, "disconnectedCallback") {
+        hears(node, ["disconnectedCallback", []])
+    }
+}
+
+# ... stands at another place of it (moveBefore)
+proc moved(node) {
+    each(node, proc(one) {
+        if has_key(one, "custom") and has_call(one, "connectedMoveCallback") {
+            hears(one, ["connectedMoveCallback", []])
+        } else {
+            left_one(one)
+            came_one(one)
+        }
+    })
+}
+
+# ... belongs to another document. `from` and `to` are their numbers.
+proc adopted(node, from, to) {
+    each(node, proc(one) {
+        if has_key(one, "custom") and has_call(one, "adoptedCallback") {
+            hears(one, ["adoptedCallback", [from, to]])
+        }
+    })
+}
+
+# Has the page seen to it already that no script may make this one again?
+proc try_upgrade(node) {
+    if has_key(node, "custom") or has_key(node, "failed") {
+        return none
+    }
+    alloc def := wanted_by(node)
+    if def >= 0 {
+        hears(node, [UPGRADE, def])
+    }
+}
+
+# A copy of a node of the page, or what a text has made: what is in it will be made what it is.
+proc copied(node) { each(node, try_upgrade) }
+
+# An attribute has another value: `old` and `new` are texts, or 0 for none.
+proc attribute(node, local, old, new, space) {
+    if has_key(node, "custom") {
+        attribute_for(DEFS[node.custom], node, local, old, new, space)
+    }
+}
+
+proc attribute_for(def, node, local, old, new, space) {
+    if has_key(def.seen, local) {
+        hears(node, ["attributeChangedCallback", [local, old, new, space]])
+    }
+}
+
+# --- the constructor ------------------------------------------------------------------------------------
+
+proc wrong_element() { throw_type("custom element constructors must call super() first and must not return a different object") }
+
+# Let the constructor of definition `number` make `node` what it is.
+proc upgrade(node, number) {
+    if has_key(node, "custom") or has_key(node, "failed") {
+        return none
+    }
+    alloc def := DEFS[number]
+    node.failed := true                      # until it is done
+    for key, value in node.attrs {
+        attribute_for(def, node, D.local_of(node, key), 0, value, D.space_of(node, key))
+    }
+    if D.is_there(node) and has_key(def.calls, "connectedCallback") {
+        hears(node, ["connectedCallback", []])
+    }
+    append(def.making, node)
+    alloc wrong := false
+    try {
+        if def.plain and has_key(node, "shadow") {
+            D.error("NotSupportedError", "The element already has a ShadowRoot though it is disabled by disabledFeatures static field.")
+        }
+        if X["construct"](def.fn, [], def.fn) != D.wrap(node) {
+            wrong_element()
+        }
+    } except e {
+        wrong := [caught(e)]
+    }
+    list_pop(def.making)
+    if wrong != false {
+        node.hears := []
+        promise.report(wrong[0])
+        return none
+    }
+    dict_delete(node, "failed")
+    node.custom := number
+    D.is_made(node)
+}
+
+# document.createElement(): a new element of definition `number`. `what` is how an
+# error begins. An element that could not be made is one that nobody knows.
+proc make(number, tag, prefix, what) {
+    alloc def := DEFS[number]
+    if def.tag != def.name {
+        alloc built_in := D.element(tag)
+        built_in.special := def.name
+        upgrade(built_in, number)
+        return built_in
+    }
+    try {
+        alloc h := X["construct"](def.fn, [], def.fn)
+        alloc node := D.node_of(h)
+        if node == false or node.t != 1 or has_key(node, "ns") {
+            throw_type(what + "The result must implement HTMLElement interface")
+        }
+        alloc why := what_is_wrong(node, tag)
+        if why != "" {
+            D.error("NotSupportedError", what + why)
+        }
+        if prefix != "" {
+            node.prefix := prefix
+        }
+        return node
+    } except e {
+        promise.report(caught(e))
+    }
+    alloc node := D.element(tag)
+    if prefix != "" {
+        node.prefix := prefix
+    }
+    node.failed := true
+    node.unknown := true
+    return node
+}
+
+proc what_is_wrong(node, tag) {
+    if length(node.attrs) > 0 {
+        return "The result must not have attributes"
+    }
+    if length(node.kids) > 0 {
+        return "The result must not have children"
+    }
+    if D.parent(node) != false {
+        return "The result must not have a parent"
+    }
+    return node.tag == tag ? "" : "The result must have the same localName"
+}
+
+# The parser has read the start tag of `node`, which stands nowhere yet, and has no
+# attributes for its constructor. True when it has become what it is.
+proc make_parsed(node, number) {
+    alloc def := DEFS[number]
+    if def.tag != def.name {
+        node.special := def.name
+        upgrade(node, number)
+        return has_key(node, "custom")
+    }
+    append(def.making, node)
+    alloc wrong := false
+    try {
+        if D.node_of(X["construct"](def.fn, [], def.fn)) != node {
+            D.error("NotSupportedError", "The result must have the same localName")
+        }
+        alloc why := what_is_wrong(node, node.tag)
+        if why != "" {
+            D.error("NotSupportedError", why)
+        }
+    } except e {
+        wrong := [caught(e)]
+    }
+    list_pop(def.making)
+    if wrong != false {
+        promise.report(wrong[0])
+        return false
+    }
+    node.custom := number
+    D.is_made(node)
+    return true
+}
+
+# new HTMLElement(), as what super() does in a class: the constructor of each
+# interface of HTML. native_data() is its name.
+proc n_html_element(this, args) {
+    alloc face := X["native_data"]()
+    alloc what := f"Failed to construct '{face}': "
+    alloc fn := X["new_target"]()
+    if type_of(fn) == 0 {
+        throw_type(what + "Please use the 'new' operator, this DOM object constructor cannot be called as a function.")
+    }
+    if not has_key(BY_FN, fn) {
+        throw_type(what + "Illegal constructor")
+    }
+    alloc number := BY_FN[fn]
+    alloc def := DEFS[number]
+    if def.name == def.tag and face != "HTMLElement" {
+        throw_type(what + "Illegal constructor: autonomous custom elements must extend HTMLElement")
+    }
+    if def.name != def.tag and face != D.face_of(def.tag) {
+        throw_type(what + "Illegal constructor: localName does not match the HTML element interface")
+    }
+    alloc proto := get(fn, "prototype")
+    alloc n := length(def.making)
+    if n == 0 {
+        alloc node := D.element(def.tag)
+        if def.name != def.tag {
+            node.special := def.name
+        }
+        node.custom := number
+        D.is_made(node)
+        alloc made := D.wrap(node)
+        if is_obj(proto) {
+            H[made][1] := proto
+        }
+        return made
+    }
+    alloc node := def.making[n - 1]
+    if node == false {
+        throw_type(what + "This instance is already constructed")
+    }
+    def.making[n - 1] := false
+    alloc h := D.wrap(node)
+    if is_obj(proto) {
+        H[h][1] := proto
+    }
+    return h
+}
+
+# --- customElements -------------------------------------------------------------------------------------
+
+alloc DEFINE := "Failed to execute 'define' on 'CustomElementRegistry': "
+
+proc needs(what, args, n) {
+    if length(args) < n {
+        throw_type(f"Failed to execute '{what}' on 'CustomElementRegistry': {n} argument{n == 1 ? "" : "s"} required, but only {length(args)} present.")
+    }
+}
+
+proc is_function(v) { return type_of(v) == 2 and v != 0 and H[v][0] == 2 }
+
+# Can it be used with `new`? (Of our own functions those that have a prototype.)
+proc can_construct(fn) {
+    alloc record := H[fn][3]
+    if record[0] == 1 {
+        return X["has_own"](fn, "prototype") or type_of(record[4]) != 2
+    }
+    return record[0] == 2 ? can_construct(record[1]) : record[1][4] & 15 == 0
+}
+
+proc texts_in(v) {
+    if not is_obj(v) {
+        throw_type(DEFINE + "The provided value cannot be converted to a sequence.")
+    }
+    return [to_str(item) for item in X["iter_list"](v)]
+}
+
+proc n_define(this, args) {
+    needs("define", args, 2)
+    alloc name := to_str(args[0])
+    alloc fn := args[1]
+    alloc given := arg(args, 2)
+    if not is_function(fn) {
+        throw_type(DEFINE + "parameter 2 is not of type 'Function'.")
+    }
+    alloc tag := name
+    if type_of(given) != 0 and not (type_of(given) == 2 and given == 0) {
+        if not is_obj(given) {
+            throw_type(DEFINE + "The provided value is not of type 'ElementDefinitionOptions'.")
+        }
+        alloc of_what := get(given, "extends")
+        if type_of(of_what) != 0 and not (type_of(of_what) == 2 and of_what == 0) {
+            tag := to_str(of_what)
+        }
+    }
+    if not can_construct(fn) {
+        throw_type(DEFINE + "constructor argument is not a constructor")
+    }
+    if not css.is_own_name(name) {
+        D.error("SyntaxError", f"{DEFINE}\"{name}\" is not a valid custom element name")
+    }
+    if has_key(BY_NAME, name) {
+        D.error("NotSupportedError", f"{DEFINE}the name \"{name}\" has already been used with this registry")
+    }
+    if has_key(BY_FN, fn) {
+        D.error("NotSupportedError", DEFINE + "this constructor has already been used with this registry")
+    }
+    if tag != name {
+        if css.is_own_name(tag) {
+            D.error("NotSupportedError", f"{DEFINE}\"{tag}\" is a valid custom element name")
+        }
+        if D.face_of(tag) == "HTMLUnknownElement" {
+            D.error("NotSupportedError", f"{DEFINE}\"{tag}\" is an HTMLUnknownElement")
+        }
+    }
+    if BUSY {
+        D.error("NotSupportedError", DEFINE + "an element definition is already being processed")
+    }
+    alloc def := {name: name, tag: tag, fn: fn, calls: {}, seen: {}, making: [], form: false, plain: false, alone: false}
+    BUSY := true
+    try {
+        read_class(def, fn)
+    } except e {
+        BUSY := false
+        throw_val(caught(e))
+    }
+    BUSY := false
+    alloc number := length(DEFS)
+    append(DEFS, def)
+    BY_NAME[name] := number
+    BY_FN[fn] := number
+    define_hidden(REGISTRY, "@@def:" + name, X["new_array"]([fn] + [f for key, f in def.calls]))
+    D.is_used()
+    # those that are in the page already: all are found before anybody hears of it
+    open()
+    each(D.document(), try_upgrade)
+    if X["has_own"](REGISTRY, "@@soon:" + name) {
+        promise.resolve_promise(get(REGISTRY, "@@soon:" + name), fn)
+        X["delete_prop"](REGISTRY, "@@soon:" + name)
+    }
+    close()
+    return U
+}
+
+proc read_class(def, fn) {
+    alloc proto := get(fn, "prototype")
+    if not is_obj(proto) {
+        throw_type(DEFINE + "constructor prototype is not an object")
+    }
+    read_calls(def, proto, CALLS)
+    if has_key(def.calls, "attributeChangedCallback") {
+        alloc seen := get(fn, "observedAttributes")
+        if type_of(seen) != 0 {
+            for name in texts_in(seen) {
+                def.seen[name] := true
+            }
+        }
+    }
+    alloc off := get(fn, "disabledFeatures")
+    if type_of(off) != 0 {
+        alloc names := texts_in(off)
+        def.plain := "shadow" in names
+        def.alone := "internals" in names
+    }
+    def.form := to_bool(get(fn, "formAssociated"))
+    if def.form {
+        read_calls(def, proto, FORM_CALLS)
+    }
+}
+
+proc read_calls(def, proto, names) {
+    for name in names {
+        alloc fn := get(proto, name)
+        if type_of(fn) == 0 {
+            continue
+        }
+        if not X["is_callable"](fn) {
+            throw_type(f"{DEFINE}\"{name}\" is not a function")
+        }
+        def.calls[name] := fn
+    }
+}
+
+proc n_get(this, args) {
+    needs("get", args, 1)
+    alloc name := to_str(args[0])
+    return has_key(BY_NAME, name) ? DEFS[BY_NAME[name]].fn : U
+}
+
+proc n_get_name(this, args) {
+    needs("getName", args, 1)
+    if not is_function(args[0]) {
+        throw_type("Failed to execute 'getName' on 'CustomElementRegistry': parameter 1 is not of type 'Function'.")
+    }
+    return has_key(BY_FN, args[0]) ? DEFS[BY_FN[args[0]]].name : 0
+}
+
+# customElements.whenDefined(name): a promise, the same one until then
+proc n_when_defined(this, args) {
+    alloc out := promise.new_promise()
+    alloc name := ""
+    try {
+        needs("whenDefined", args, 1)
+        name := to_str(args[0])
+        if not css.is_own_name(name) {
+            D.error("SyntaxError", f"Failed to execute 'whenDefined' on 'CustomElementRegistry': \"{name}\" is not a valid custom element name")
+        }
+    } except e {
+        promise.reject_promise(out, caught(e))
+        return out
+    }
+    if has_key(BY_NAME, name) {
+        promise.resolve_promise(out, DEFS[BY_NAME[name]].fn)
+        return out
+    }
+    alloc key := "@@soon:" + name
+    if X["has_own"](REGISTRY, key) {
+        return get(REGISTRY, key)
+    }
+    define_hidden(REGISTRY, key, out)
+    return out
+}
+
+proc n_upgrade(this, args) {
+    needs("upgrade", args, 1)
+    alloc node := D.node_of(args[0])
+    if node == false {
+        throw_type("Failed to execute 'upgrade' on 'CustomElementRegistry': parameter 1 is not of type 'Node'.")
+    }
+    if D.is_alive(node) {
+        each(node, try_upgrade)
+    }
+    return U
+}
+
+alloc METHODS := {define: [n_define, 2], get: [n_get, 1], getName: [n_get_name, 1], whenDefined: [n_when_defined, 1], upgrade: [n_upgrade, 1]}
