@@ -17,7 +17,7 @@ import "known.omg" as known
 import "security.omg" as security
 
 alloc SOONEST := 4000                   # ms between two times that we look for a network,
-alloc LATEST := 60000                   # and twice as long each time, up to this
+alloc LATEST := 30000                   # and twice as long each time, up to this
 alloc AGAIN := 2000                     # so long an access point that has refused us is left alone
 alloc AGAIN_MOST := 120000              # at first and at most
 alloc WRONG := [10000, 60000, 600000]   # and a network whose password was wrong
@@ -58,13 +58,15 @@ class Keeper {
         self.state := networks.on ? "none" : "off"      # "looking", "joining", "in", "left", "rests"
         self.net := none                # the access point that we are at, or on our way to,
         self.entry := none              # and what is known of its network
-        self.why := ""                  # what went wrong last
+        self.why := ""                  # what went wrong last,
+        self.how := ""                  # and what kind of thing that is: "password", "away", "refused"
         self.wanted := none             # what somebody waits for: {id, name, password, hidden, tried, then}
         self.trouble := {}              # by address or network: {until, count}
         self.pause := SOONEST
         self.next := none
         self.turn := 0                  # goes up when what was begun does not count any more
         self.since := 0
+        self.asked := 0                 # when we began to look around: only who was heard since then is here
         self.roams := false
         self.checks := 0
     }
@@ -79,7 +81,7 @@ class Keeper {
         return {
             state: self.state, id: shows ? self.entry.id : "", name: shows ? self.entry.name : "",
             strength: self.state == "in" ? self.station.net == none ? -100 : self.station.net.strength : 0,
-            channel: self.state == "in" ? self.net.channel : 0, kind: shows and self.net != none ? security.kind(self.net) : "", why: self.why,
+            channel: self.state == "in" ? self.net.channel : 0, kind: shows and self.net != none ? security.kind(self.net) : "", why: self.why, how: self.how,
         }
     }
 
@@ -117,6 +119,12 @@ class Keeper {
         self.wanted := {id: id, name: known.text_of(name), bytes: name, password: password, hidden: hidden, old: old, tried: [], then: then}
         return self._go()
     }
+    proc _fine() { return self._wrong("", "") }
+    proc _wrong(why, how) {
+        self.why := why
+        self.how := how
+        return none
+    }
     proc _enough(why, how) {
         alloc w := self.wanted
         self.wanted := none
@@ -128,14 +136,14 @@ class Keeper {
         self._out()
         self._enough("somebody has left the network", "refused")
         if self.state in ["off", "rests"] { return none }
-        self.why := ""
+        self._fine()
         return self._be("left")
     }
     proc forget(id) {
         alloc was := self.known.forget(id)
         if self.entry != none and self.entry.id == id and self.state in ["in", "joining"] and self.wanted == none {
             self._out()
-            self.why := ""
+            self._fine()
             self._go()
         }
         return was
@@ -144,7 +152,7 @@ class Keeper {
     proc switch(yes) {
         if yes == self.known.on and (self.state == "off") != yes and self.state != "left" { return none }
         self.known.switch(yes)
-        self.why := ""
+        self._fine()
         if self.state == "rests" { return none }
         if yes { return self._go() }
         self._out()
@@ -188,6 +196,7 @@ class Keeper {
         self.net := none
         self.entry := none
         self.roams := false
+        if self.state in ["in", "joining"] { self.state := "looking" }
         if was { self.on.carrier(false) }
         return none
     }
@@ -204,6 +213,7 @@ class Keeper {
         alloc turn := self.turn
         # Whoever is in a network stays there until the other one is found.
         if self.state != "in" { self._be("looking") }
+        self.asked := jobs.now()
         alloc names := self.wanted != none ? [self.wanted.bytes] : [bytes.from_hex(n.id) for n in self.known.networks if n.hidden]
         return self.station.look(names[:4], proc() { return turn == self.turn ? self._found() : none })
     }
@@ -213,13 +223,19 @@ class Keeper {
             alloc n := self._best()
             if n != none { return self._join(n, self.known.find(known.id_of(n.name))) }
             self._be("none")
-            self.next := self.jobs.at(self.pause, proc() { return self._go() })
+            # One that we only leave alone for a moment is not left alone for longer.
+            alloc ms := self.pause
+            for k in dict_keys(self.trouble) {
+                alloc left := self.trouble[k].until - jobs.now()
+                if left > 0 and left < ms { ms := left }
+            }
+            self.next := self.jobs.at(ms, proc() { return self._go() })
             self.pause := self.pause * 2 > LATEST ? LATEST : self.pause * 2
             return none
         }
         alloc last := w.tried == [] ? none : w.tried[length(w.tried) - 1]
         for n in self.station.around() {
-            if known.id_of(n.name) != w.id or n.address in [t.address for t in w.tried] { continue }
+            if n.at < self.asked or known.id_of(n.name) != w.id or n.address in [t.address for t in w.tried] { continue }
             alloc why := fault(n)
             alloc kind := security.kind(n)
             alloc password := w.password
@@ -237,7 +253,7 @@ class Keeper {
     }
     # What somebody wanted does not work. Back to what there was.
     proc _give_up(why, how) {
-        self.why := why
+        self._wrong(why, how)
         self._enough(why, how)
         if self.state == "in" { return self.on.changed() }
         return self._go()
@@ -249,17 +265,18 @@ class Keeper {
         for n in self.known.networks { if n.used > last { last := n.used } }
         for n in self.station.around() {
             alloc entry := self.known.find(known.id_of(n.name))
-            if entry == none or not _fits(n, entry) or self._waits(entry.id) or self._waits(known.id_of(n.address)) { continue }
+            if entry == none or n.at < self.asked or not _fits(n, entry) or self._waits(entry.id) or self._waits(known.id_of(n.address)) { continue }
             alloc points := n.strength + (entry.used == last ? FAMILIAR : 0)
             if best == none or points > most { [best, most] := [n, points] }
         }
         return best
     }
-    proc _waits(key) { return has_key(self.trouble, key) and self.trouble[key].until > clock_ms() }
+    proc _waits(key) { return has_key(self.trouble, key) and self.trouble[key].until > jobs.now() }
 
     proc _join(n, entry) {
         self.net := n
         self.entry := entry
+        self._fine()
         if not self.roams { self._be("joining") }
         alloc secret := {}
         if entry.protected {
@@ -274,9 +291,9 @@ class Keeper {
         alloc e := self.entry
         alloc w := self.wanted
         if w != none { self.known.keep(e.id, e.name, e.password, e.protected, e.least, e.hidden) } else { self.known.use(e.id) }
-        self.why := self.known.trouble
+        self._wrong(self.known.trouble, "")
         self.pause := SOONEST
-        self.since := clock_ms()
+        self.since := jobs.now()
         self.checks := 0
         if has_key(self.trouble, e.id) { dict_delete(self.trouble, e.id) }
         alloc roamed := self.roams
@@ -296,7 +313,7 @@ class Keeper {
         self._not_again()
         if was { self.on.carrier(false) }
         self.roams := false
-        self.why := why
+        self._wrong(why, how)
         self.net := none
         if w != none and not was {
             append(w.tried, {address: n.address, why: why, how: how})
@@ -306,11 +323,11 @@ class Keeper {
         }
         if how == "password" {
             alloc t := self._count(e.id)
-            t.until := clock_ms() + WRONG[t.count > length(WRONG) ? length(WRONG) - 1 : t.count - 1]
-        } elif not was or clock_ms() - self.since < STEADY {
+            t.until := jobs.now() + WRONG[t.count > length(WRONG) ? length(WRONG) - 1 : t.count - 1]
+        } elif not was or jobs.now() - self.since < STEADY {
             alloc t := self._count(known.id_of(n.address))
             alloc ms := AGAIN << (t.count > 7 ? 7 : t.count - 1)
-            t.until := clock_ms() + (ms > AGAIN_MOST ? AGAIN_MOST : ms)
+            t.until := jobs.now() + (ms > AGAIN_MOST ? AGAIN_MOST : ms)
         } elif has_key(self.trouble, known.id_of(n.address)) { dict_delete(self.trouble, known.id_of(n.address)) }
         self.entry := none
         self.state := "looking"
@@ -334,10 +351,11 @@ class Keeper {
         self.checks += 1
         if self.checks % CHECKS != 1 { return none }
         alloc turn := self.turn
+        self.asked := jobs.now()
         return self.station.look(self.entry.hidden ? [self.net.name] : [], proc() {
             if turn != self.turn or self.station.net == none { return none }
             for n in self.station.around() {
-                if known.id_of(n.name) != self.entry.id or not _fits(n, self.entry) or self._waits(known.id_of(n.address)) { continue }
+                if n.at < self.asked or known.id_of(n.name) != self.entry.id or not _fits(n, self.entry) or self._waits(known.id_of(n.address)) { continue }
                 if n.address == self.net.address or n.strength < self.station.net.strength + STRONGER { return none }
                 # Nobody has to know: it is the same network.
                 self.roams := true
