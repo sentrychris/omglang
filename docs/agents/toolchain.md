@@ -415,7 +415,8 @@ bytes, for the target `linux-x64`, `linux-arm64` or `windows-x64`.
 - **Debug information** (`omg --build --debug`): `debug_wanted(true, dir)`
   before `generate*` sets `x_debug`. Then `x_enter`/`x_leave` note where
   a frame is there and where not (`x_frames`), `gen_debug` notes each
-  proc with its variables, and `elf_with_sections` adds the sections, for
+  proc with its variables, and `elf_with_sections` adds the sections (without
+  `--debug` only the names of the procs, and nothing for `omg foo.omg`), for
   Windows `pe_image` itself;
   [`dwarf.omg`](../../src/backends/dwarf.omg) writes what is in them and
   knows nothing of the rest. The code does not change, and neither does
