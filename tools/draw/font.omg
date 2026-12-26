@@ -131,6 +131,11 @@ proc parse(b, index) {
         asc := u16(b, t["OS/2"] + 74)
         desc := 0 - u16(b, t["OS/2"] + 76)
     }
+    alloc rows := [asc, desc, gap]
+    if has_key(t, "OS/2") and sizes["OS/2"] >= 78 and u16(b, t["OS/2"]) != 0xFFFF and (u16(b, t["OS/2"] + 62) & 128) != 0 {
+        # a font may ask that other ones are taken: see at_size()
+        rows := [s16(b, t["OS/2"] + 68), s16(b, t["OS/2"] + 70), s16(b, t["OS/2"] + 72)]
+    }
     # The table that says which outline belongs to which character:
     # the widest one this understands.
     alloc cm := t["cmap"]
@@ -180,6 +185,7 @@ proc parse(b, index) {
         asc: asc,
         desc: desc,
         gap: gap,
+        rows: rows,
         cmap: best,
         fmt: best_fmt,
         kern: has_key(t, "kern") ? t["kern"] : 0,
@@ -190,6 +196,7 @@ proc parse(b, index) {
         ga: list_repeat(-1, 128),
         gx: {},
         sizes: {},
+        high: -1,                                # see x_height()
         tables: t,
         axes: axes,
         slide: false,                            # how points move, when it is not the usual look
@@ -248,6 +255,7 @@ proc look(face, place) {
         asc: face.asc + line("hasc"),
         desc: face.desc + line("hdsc"),
         gap: face.gap + line("hlgp"),
+        rows: [face.rows[0] + line("hasc"), face.rows[1] + line("hdsc"), face.rows[2] + line("hlgp")],
         kerner: false,
         pairs: [],
         pairx: {},
@@ -1078,6 +1086,18 @@ proc raster(face, g, scale, shear, bold, shift, times) {
     return bold ? shape.thicker(map) : map
 }
 
+# How high an "x" is, in units.
+proc x_height(face) {
+    if face.high < 0 {
+        alloc t := face.tables
+        face.high := has_key(t, "OS/2") and u16(face.b, t["OS/2"]) in [2, 3, 4, 5] ? s16(face.b, t["OS/2"] + 86) : 0
+        if face.high <= 0 {
+            face.high := glyph(sized(face, 100, false, false), 120)[1] * face.units / 100.0
+        }
+    }
+    return face.high
+}
+
 # --- a font at a size -------------------------------------------------------------
 
 # The font `face` at `px` pixels, perhaps made bold or leaning by force.
@@ -1102,9 +1122,12 @@ proc at_size(face, px, bold, italic, fine) {
     if italic {
         shear := 0.2
     }
-    alloc asc := floor(face.asc * scale + 0.5)
-    alloc desc := floor((0 - face.desc) * scale + 0.5)
-    alloc line := floor((face.asc - face.desc + face.gap) * scale + 0.5)
+    # (in the browser the font has a say in which numbers count, and each is rounded
+    # for itself, as others do)
+    alloc [over, under, gap] := fine ? [face.asc, face.desc, face.gap] : face.rows
+    alloc asc := floor(over * scale + 0.5)
+    alloc desc := floor((0 - under) * scale + 0.5)
+    alloc line := fine ? floor((over - under + gap) * scale + 0.5) : asc + desc + floor(gap * scale + 0.5)
     if line < asc + desc {
         line := asc + desc
     }
@@ -1116,6 +1139,7 @@ proc at_size(face, px, bold, italic, fine) {
         bold: bold,
         italic: italic,
         fine: fine,
+        others: none,                            # who else is asked for a character, see locate()
         asc: asc,                                # above the baseline, whole pixels
         desc: desc,                              # below it
         line: line,                              # from one baseline to the next
@@ -1180,7 +1204,16 @@ proc fallback_for(cp, fine) {
 # [the font to draw cp with, its outline number]: the font itself when
 # it has the character, otherwise another that does, otherwise the
 # font's own "missing" box (outline 0).
+#
+# A font whose letters come from several files has a procedure in `others`,
+# which gives that for each character, or false.
 proc locate(f, cp) {
+    if f.others != none {
+        alloc other := f.others(cp)
+        if other != false {
+            return other
+        }
+    }
     alloc face := f.face
     alloc g := glyph_index(face, cp)
     if g != 0 {
@@ -1204,14 +1237,16 @@ proc advance_slow(f, cp) {
         return 0
     }
     alloc a := 0
+    alloc bold := f.bold
     try {
         alloc at := locate(f, cp)
+        bold := at[0].bold
         a := units_advance(at[0].face, at[1]) * at[0].scale
     } except e { }                               # a damaged font
     if not f.fine {
         a := floor(a + 0.5)
     }
-    if f.bold and a > 0 {
+    if bold and f.fine and a > 0 {
         a += 1
     }
     return a
@@ -1575,6 +1610,25 @@ proc family_face(stem, bold, italic) {
     return [regular, false, false]
 }
 
+# The same for a family that is there under this very name.
+proc own_family(stem, bold, italic) {
+    scan()
+    return family_face(stem, bold, italic)
+}
+
+# The font of the system for one name of a family, as [face, make it bold,
+# make it lean], or false.
+proc family(name, bold, italic) {
+    scan()
+    for stem in stems_for(str.to_lower(name)) {
+        alloc got := family_face(stem, bold, italic)
+        if got != false {
+            return got
+        }
+    }
+    return false
+}
+
 alloc SANS := ["arial", "liberationsans", "arimo", "notosans", "dejavusans", "freesans", "ubuntu", "roboto", "opensans", "cantarell", "tahoma", "verdana"]
 alloc SERIF := ["times", "liberationserif", "tinos", "notoserif", "dejavuserif", "freeserif", "georgia"]
 alloc MONO := ["consola", "cour", "liberationmono", "cousine", "dejavusansmono", "notosansmono", "freemono", "ubuntumono", "lucon"]
@@ -1633,12 +1687,7 @@ proc pick(families, px, bold, italic) {
     } else {
         scan()
         for name in families {
-            for stem in stems_for(str.to_lower(name)) {
-                got := family_face(stem, bold, italic)
-                if got != false {
-                    break
-                }
-            }
+            got := family(name, bold, italic)
             if got != false {
                 break
             }
