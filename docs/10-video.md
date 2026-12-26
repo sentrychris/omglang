@@ -36,6 +36,7 @@ five that give it sound, then the video tools built on them.
 - [Decoding AAC](#decoding-aac)
 - [How fast it is](#how-fast-it-is)
 - [How it is tested](#how-it-is-tested)
+- [Patents](#patents)
 - [What is not there](#what-is-not-there)
 
 ## A window
@@ -890,6 +891,27 @@ side under Wine. They have not been run on a machine with real
 loudspeakers, or on Windows itself: that sound and picture are in step
 to the ear is measured (the picture is within a few milliseconds of
 the count) but not heard.
+
+## Patents
+
+Many formats for pictures and sound use inventions that somebody has patented, and some
+owners want to be paid for programs that read these formats. The decoders here were
+written for OMG from the descriptions of the formats. That says nothing about patents,
+and neither does the licence of OMG. This is what we found in December 2026. It is no
+advice, and patents differ from country to country, so ask somebody who knows the law
+before you sell or give away a product with these decoders.
+
+| Format | What is said about it |
+| ------ | --------------------- |
+| H.264 | [Via LA](https://www.via-la.com/licensing-programs/avc-h-264/) sells licences for programs too. For each company the first 100,000 decoders and encoders a year cost nothing, the next ones 0.20 dollars each. A [list that volunteers keep](https://meta.wikimedia.org/wiki/Have_the_patents_for_H.264_MPEG-4_AVC_expired_yet%3F) says that the last patents have ended everywhere but in Brazil, Malaysia and the United States, there in 2030 and 2031 |
+| VP8, VP9 | Google, which made them, [gives its own patents away](https://www.webmproject.org/license/additional/) for the programs that Google distributes. OMG's decoders are other programs. [Sisvel](https://sisvel.com/licensing-programmes/audio-and-video-coding-decoding/video-coding-platform) sells licences for patents of 18 other owners that it says VP9 needs |
+| AAC | Via LA sells licences for it too. By [Wikipedia](https://en.wikipedia.org/wiki/Advanced_Audio_Coding#Licensing_and_patents) those who make decoders need one, and the last patent on its list for the plain format ends in 2028. Others say that the patents for AAC-LC, the only kind that is decoded here, have [ended in the United States](https://en.wikipedia.org/wiki/Fraunhofer_FDK_AAC) |
+| AC-3, E-AC-3 | The last patents are reported to have ended in [March 2017](https://gigazine.net/gsc_news/en/20170321-ac-3-patent-expired) and in [January 2026](https://www.phoronix.com/news/Dolby-Digital-Plus-E-AC3-2026) |
+| MP3 | Its owners [stopped selling licences](https://www.iis.fraunhofer.de/en/ff/amm/consumer-electronics/mp3.html) in April 2017 |
+
+Some systems leave such decoders out: Fedora [took H.264, H.265 and VC-1 out](https://www.phoronix.com/news/Fedora-Disable-Bad-VA-API)
+of its graphics drivers in 2022. Each decoder here is a few files of its own, and
+`tools/video/decoder.omg` and `tools/audio/packets.omg` are the places that name them.
 
 ## What is not there
 
