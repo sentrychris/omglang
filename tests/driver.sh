@@ -142,7 +142,8 @@ fi
 
 section "Driver: omg --profile"
 
-# busy() has nearly all of the time, half of it in the runtime for has_key.
+# busy() has nearly all of the time, half of it in the runtime for has_key. It
+# has to be busy for long enough: a sample may take 16 ms to come on Windows.
 cat > "$TMPDIR_TEST/hot.omg" <<'EOF'
 ;;;omg
 proc busy(n, d) {
@@ -156,7 +157,7 @@ proc between(n) {
     alloc hits := busy(n, {"7": 1})
     return hits
 }
-emit args[1] + " " + between(3000000)
+emit args[1] + " " + between(30000000)
 exit(3)
 EOF
 case "$(omg_default_target)" in
@@ -164,7 +165,7 @@ case "$(omg_default_target)" in
         profile_out=$("$OMG_NATIVE" --profile --stacks "$TMPDIR_TEST/stacks.txt" "$TMPDIR_TEST/hot.omg" hello 2> "$TMPDIR_TEST/report.txt")
         profile_code=$?
         [ "$profile_code" = 3 ] || cat "$TMPDIR_TEST/report.txt"
-        assert_eq "the program's output and exit code are its own" "3 hello 3000" "$profile_code $(printf '%s' "$profile_out" | tr -d '\r')"
+        assert_eq "the program's output and exit code are its own" "3 hello 30000" "$profile_code $(printf '%s' "$profile_out" | tr -d '\r')"
         tr -d '\r' < "$TMPDIR_TEST/report.txt" > "$TMPDIR_TEST/report"
         # The busiest proc, its share, and the busiest line.
         assert_eq "the report names the busy proc and its line" "busy most, line 5" \
