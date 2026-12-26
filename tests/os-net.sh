@@ -326,7 +326,7 @@ for osn_p in usys udns; do
     osn_build=$("$OMG_NATIVE" --build --raw "tests/os-net/$osn_p.omg" "$OSN_W/$osn_p" 2>&1)
     assert_contains "and $osn_p, which makes its own system calls" "built:" "$osn_build"
 done
-for osn_p in umsg uicmp urights upackets unet uroute ulong ugroup ucalls uleave ushut uscript uready ucaps uopts ueffects uurgent udiag ucounts usettings uraw ustamps uports uways uframes ucard uhear ufire; do
+for osn_p in umsg uicmp urights upackets unet uroute ulong ugroup ucalls uleave ushut uscript uready ucaps uopts ueffects uurgent udiag ucounts usettings uraw ustamps uports uways uframes ucard utun uchange uscope uwild uhear ufire; do
     { cat tests/fixtures/os/rawlib.omg; tail -n +2 "tests/os-net/$osn_p.omg"; } > "$OSN_W/$osn_p.omg"
     osn_build=$("$OMG_NATIVE" --build --raw "$OSN_W/$osn_p.omg" "$OSN_W/$osn_p" 2>&1)
     assert_contains "and $osn_p too" "built:" "$osn_build"
@@ -356,7 +356,7 @@ osn_build=$("$OMG_NATIVE" --build tools/unix/firewall.omg "$OSN_W/firewall-comma
 assert_contains "the command firewall builds" "built:" "$osn_build"
 osn_build=$("$OSN_W/build_os" --add "$osn_ca" --add "$OSN_W/firewall-command=bin/firewall" --add tools/desktop/usr/lib/firewall=usr/lib/firewall \
     --add "$OSN_W/http_server=bin/http_server" --add "$OSN_W/usock=bin/usock" \
-    --add "$OSN_W/usys=bin/usys" --add "$OSN_W/umsg=bin/umsg" --add "$OSN_W/uicmp=bin/uicmp" --add "$OSN_W/urights=bin/urights" --add "$OSN_W/upackets=bin/upackets" --add "$OSN_W/unet=bin/unet" --add "$OSN_W/uroute=bin/uroute" --add "$OSN_W/ulong=bin/ulong" --add "$OSN_W/ugroup=bin/ugroup" --add "$OSN_W/ucalls=bin/ucalls" --add "$OSN_W/uleave=bin/uleave" --add "$OSN_W/ushut=bin/ushut" --add "$OSN_W/uscript=bin/uscript" --add "$OSN_W/uready=bin/uready" --add "$OSN_W/ucaps=bin/ucaps" --add "$OSN_W/uopts=bin/uopts" --add "$OSN_W/ueffects=bin/ueffects" --add "$OSN_W/uurgent=bin/uurgent" --add "$OSN_W/udiag=bin/udiag" --add "$OSN_W/ucounts=bin/ucounts" --add "$OSN_W/usettings=bin/usettings" --add "$OSN_W/uraw=bin/uraw" --add "$OSN_W/ustamps=bin/ustamps" --add "$OSN_W/uports=bin/uports" --add "$OSN_W/uways=bin/uways" --add "$OSN_W/uframes=bin/uframes" --add "$OSN_W/ucard=bin/ucard" --add "$OSN_W/uhear=bin/uhear" --add "$OSN_W/udns=bin/udns" --add "$OSN_W/motd=etc/motd" \
+    --add "$OSN_W/usys=bin/usys" --add "$OSN_W/umsg=bin/umsg" --add "$OSN_W/uicmp=bin/uicmp" --add "$OSN_W/urights=bin/urights" --add "$OSN_W/upackets=bin/upackets" --add "$OSN_W/unet=bin/unet" --add "$OSN_W/uroute=bin/uroute" --add "$OSN_W/ulong=bin/ulong" --add "$OSN_W/ugroup=bin/ugroup" --add "$OSN_W/ucalls=bin/ucalls" --add "$OSN_W/uleave=bin/uleave" --add "$OSN_W/ushut=bin/ushut" --add "$OSN_W/uscript=bin/uscript" --add "$OSN_W/uready=bin/uready" --add "$OSN_W/ucaps=bin/ucaps" --add "$OSN_W/uopts=bin/uopts" --add "$OSN_W/ueffects=bin/ueffects" --add "$OSN_W/uurgent=bin/uurgent" --add "$OSN_W/udiag=bin/udiag" --add "$OSN_W/ucounts=bin/ucounts" --add "$OSN_W/usettings=bin/usettings" --add "$OSN_W/uraw=bin/uraw" --add "$OSN_W/ustamps=bin/ustamps" --add "$OSN_W/uports=bin/uports" --add "$OSN_W/uways=bin/uways" --add "$OSN_W/uframes=bin/uframes" --add "$OSN_W/ucard=bin/ucard" --add "$OSN_W/utun=bin/utun" --add "$OSN_W/uchange=bin/uchange" --add "$OSN_W/uscope=bin/uscope" --add "$OSN_W/uwild=bin/uwild" --add "$OSN_W/uhear=bin/uhear" --add "$OSN_W/udns=bin/udns" --add "$OSN_W/motd=etc/motd" \
     --add "$OSN_W/network=etc/network" \
     --add "$OSN_W/www/page.txt=www/page.txt" --add "$OSN_W/www/big.bin=www/big.bin" "$OSN_W/programs-disk" 2>&1)
 assert_contains "a disk image with programs builds" "OMG-OS Image Build Complete" "$osn_build"
@@ -439,6 +439,17 @@ osn_alone() {
     osn_wait "$run.log" '^\[TERM\] frame done\|^\[TERM\] uframes .* ended'
     osn_type "ucard"
     osn_wait "$run.log" '^\[TERM\] card done\|^\[TERM\] ucard .* ended'
+    osn_type "utun"
+    osn_wait "$run.log" '^\[TERM\] tun done\|^\[TERM\] utun .* ended'
+    osn_type "uchange"
+    osn_wait "$run.log" '^\[TERM\] chg done\|^\[TERM\] uchange .* ended'
+    # The rules of a new system turn away what comes in, and Linux has none.
+    osn_type "firewall allow any"
+    osn_wait "$run.log" '^\[NET\] firewall: 3 rules'
+    osn_type "uscope"
+    osn_wait "$run.log" '^\[TERM\] scope done\|^\[TERM\] uscope .* ended'
+    osn_type "uwild 2"
+    osn_wait "$run.log" '^\[TERM\] wild done\|^\[TERM\] uwild .* ended'
     echo quit >&8 2>/dev/null
     exec 8>&-
     wait "$qemu"
@@ -870,6 +881,16 @@ assert_eq "programs that listen to all frames, with filters and rings in memory,
 
 assert_eq "programs learn the same about a card as on Linux (ethtool, /sys/class/net)" \
     "$(cat tests/os-net/ucard.expected)" "$(sed -n 's/^\[TERM\] card /card /p' "$OSN_W/alone.log" | tr -d '\r')"
+assert_eq "programs make cards of their own, and read and write their packets, as on Linux (/dev/net/tun)" \
+    "$(cat tests/os-net/utun.expected)" "$(sed -n 's/^\[TERM\] tun /tun /p' "$OSN_W/alone.log" | tr -d '\r')"
+assert_eq "programs change cards, addresses, routes, rules and neighbours, and hear of it, as on Linux" \
+    "$(cat tests/os-net/uchange.expected)" "$(sed -n 's/^\[TERM\] chg /chg /p' "$OSN_W/alone.log" | tr -d '\r')"
+assert_eq "addresses that every line has (fe80::) belong to one card, as on Linux" \
+    "$(cat tests/os-net/uscope.expected)" "$(sed -n 's/^\[TERM\] scope /scope /p' "$OSN_W/alone.log" | tr -d '\r')"
+assert_eq "wild messages, calls and packets do no harm to the network" "wild speaks to itself 100 100" \
+    "$(sed -n 's/^\[TERM\] wild speaks/wild speaks/p' "$OSN_W/alone.log" | tr -d '\r'; grep '^\[PANIC\]\|^\[FAULT\]' "$OSN_W/alone.log" | head -n 3)"
+assert_eq "and what they have made gives its memory back" "wild round 1" \
+    "$(sed -n 's/^\[TERM\] \(wild round 1\): .* than after the first \(.*\)$/\1 \2/p' "$OSN_W/alone.log" | tr -d '\r' | awk '$4 < 256 { print $1, $2, $3 }')"
 
 section "OMG-OS: a program that listens to what is for other machines"
 osn_report peer_hear e1000
