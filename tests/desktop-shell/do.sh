@@ -98,5 +98,25 @@ p = "paint"' ;;
         [ "$3" = both ] && echo " 1 [USB            ]: USB-Audio - Test Headset" >> "$DIR/cards/new"
         : >> "$DIR/cards/dev/dsp"; : >> "$DIR/cards/dev/dsp1"
         mv "$DIR/cards/new" "$DIR/cards/proc/asound/cards" ;;
+    # an adapter for wireless networks: "adapter in", "adapter out" and "adapter ready", with
+    # its file; and which networks there are, see tests/wifi/serving.omg
+    adapter)
+        : > "$DIR/trouble/may"
+        case $3 in
+            in) : > "$DIR/trouble/plugged" ;;
+            out) rm "$DIR/trouble/plugged" ;;
+            ready) : > "$DIR/trouble/firmware" ;;
+        esac ;;
+    air)
+        : > "$DIR/air.new"
+        for name in "${@:3}"; do
+            case $name in
+                Home) echo 'Home|wpa2|6|-52|a good password' ;;
+                Changed) echo 'Home|wpa2|6|-52|another password' ;;
+                Cafe) echo 'Cafe|open|1|-70|' ;;
+                Office) echo 'Office|wpa3|11|-80|not to be told' ;;
+            esac >> "$DIR/air.new"
+        done
+        mv "$DIR/air.new" "$DIR/trouble/points" ;;
     kill) kill -9 "$(cat "$DIR/pid")" ;;
 esac

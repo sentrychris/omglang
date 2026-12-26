@@ -1,0 +1,416 @@
+;;;omg
+
+# tools/desktop/wireless.omg
+#
+# Wireless networks to look at and to choose from, for any window made with
+# tools/ui: the bar of the desktop and the settings show the same ones.
+#
+#     import "wireless.omg" as wireless
+#
+#     page := wireless.Networks()        # a widget
+#     wireless.look(clock_ms())          # about once a second, and when
+#                                        # one of handles() has something
+#     wireless.search(clock_ms())        # as often, while somebody looks at it
+#
+# All of it goes through one connection to the service omg-wifi (tools/wifi).
+# Where that does not run `now` is none, and look() tries again now and then.
+
+import "std/dict" as dict
+import "std/list" as list
+import "std/math" as math
+import "../ui/ui.omg" as ui
+import "../ui/icons.omg" as icons
+import "../ui/theme.omg" as theme
+import "../wifi/client.omg" as client
+
+alloc FIRST_WAIT := 1000            # ms until it tries again
+alloc LAST_WAIT := 60000
+alloc SEARCH := 10000               # ms between two searches, while somebody looks
+
+# `now` is what the service says of itself and `networks` the ones that it hears: both are
+# described in tools/wifi/service.omg. `heard`: it has searched at least once. `busy` is
+# the network that was asked for here, and `answer` what came of it, {id, how, why}.
+alloc st := {
+    c: none, now: none, networks: [], heard: false, searching: false, searched: none, busy: "", answer: none,
+    refused: "",                    # why there is no list of networks
+    next: 0, wait: FIRST_WAIT, views: [],
+    root: ""                        # in front of /run/wifi, for tests
+}
+
+# --- pictures ---------------------------------------------------------------------------
+
+# A dot and three bows over it. Those above the strength are pale.
+proc bow(r) {
+    alloc out := []
+    for i in 0..9 {
+        alloc a := (i - 4) * math.PI / 17
+        append(out, 8 + r * sin(a))
+        append(out, 12.6 - r * cos(a))
+    }
+    return ["line", out]
+}
+alloc DOT := ["disc", 8, 12.4, 1.3]
+alloc BOWS := [bow(4.0), bow(7.0), bow(10.0)]
+for i in 0..5 {
+    alloc there := i > 0 ? i - 1 : 0
+    icons.ICONS[f"wifi-{i}"] := [DOT, *BOWS[:there], ["pale", BOWS[there:]]]
+}
+icons.ICONS["wifi-off"] := [["pale", [DOT, *BOWS]], ["line", [2.6, 2.4, 13.4, 13.6]]]
+icons.ICONS["wifi-none"] := [["pale", [DOT, *BOWS]]]
+
+proc icon_for(n) {
+    if n.state == "off" { return "wifi-off" }
+    return n.state == "in" ? f"wifi-{client.bars(n.strength)}" : "wifi-none"
+}
+
+# --- the connection ---------------------------------------------------------------------
+
+# For tests: a directory in front of /run/wifi.
+proc setup(root) {
+    st.root := root
+    return none
+}
+
+proc handles() { return st.c == none ? [] : [st.c.h] }
+
+# Is there an adapter, or was there one that did not work?
+proc there() { return st.now != none and st.now.adapter != "" }
+
+# What there is to hear about. `now` is clock_ms().
+proc look(now) {
+    if st.c == none {
+        if now < st.next { return none }
+        return enter(now)
+    }
+    loop st.c != none and length(tcp_poll([st.c.h], [], 0)[0]) > 0 {
+        if not st.c.read() { leave(now) }
+    }
+    return none
+}
+
+proc enter(now) {
+    try {
+        st.c := client.Client(st.root)
+    } except e {
+        # one that takes long to fail must not be asked all the time
+        st.next := now + st.wait
+        st.wait := st.wait * 2 > LAST_WAIT ? LAST_WAIT : st.wait * 2
+        return none
+    }
+    st.wait := FIRST_WAIT
+    st.c.changed := proc() {
+        st.now := st.c.now
+        if st.now.state in ["absent", "starting", "off", "rests"] {
+            st.networks := []
+            st.heard := false
+            st.searched := none
+        }
+        return tell()
+    }
+    return none
+}
+
+proc leave(now) {
+    st.c.close()
+    st.c := none
+    st.now := none
+    st.networks := []
+    st.heard := false
+    st.searching := false
+    st.searched := none
+    st.busy := ""
+    st.answer := none
+    st.next := now + st.wait
+    return tell()
+}
+
+proc tell() {
+    for v in st.views { v.update() }
+    return none
+}
+
+# Look around for networks, but not all the time: whoever does that hears less of the
+# network that they are in.
+proc search(now) {
+    if st.c == none or st.now == none or st.searching or st.now.state in ["absent", "starting", "off", "rests", "joining"] { return none }
+    if st.searched != none and now - st.searched < SEARCH { return none }
+    st.searching := true
+    return st.c.ask({"do": "look"}, proc(m) {
+        # Not everybody may ask.
+        alloc said := has_key(m, "networks")
+        st.networks := said ? m.networks : []
+        st.refused := said ? "" : sentence(m.why)
+        if not said or m.done {
+            st.searching := false
+            st.heard := true
+            st.searched := clock_ms()
+        }
+        return tell()
+    })
+}
+# What the list says is not so any more.
+proc again() {
+    st.searched := none
+    return search(clock_ms())
+}
+
+# --- changing it ------------------------------------------------------------------------
+
+proc ask(question, then) { return st.c == none ? none : st.c.ask(question, then) }
+
+# A password only where one was typed: a network that is known has its own.
+proc join(id, password, hidden) {
+    alloc q := {"do": "join", "id": id, "hidden": hidden}
+    if password != "" { q.password := password }
+    st.busy := id
+    st.answer := none
+    ask(q, proc(m) {
+        st.busy := ""
+        st.answer := m.ok ? none : {id: id, how: m.how, why: m.why}
+        again()
+        return tell()
+    })
+    return tell()
+}
+proc simply(what, id) {
+    return ask(id == "" ? {"do": what} : {"do": what, "id": id}, proc(m) {
+        st.answer := m.ok ? none : {id: id, how: m.how, why: m.why}
+        again()
+        return tell()
+    })
+}
+proc switch(yes) { return simply(yes ? "on" : "off", "") }
+
+# --- in words ---------------------------------------------------------------------------
+
+# "the password is wrong" as a sentence.
+proc sentence(text) {
+    if text == "" { return "" }
+    return upper(text[0]) + text[1:] + (text[length(text) - 1] == "." ? "" : ".")
+}
+proc upper(c) { return c >= "a" and c <= "z" ? "ABCDEFGHIJKLMNOPQRSTUVWXYZ"[str_find("abcdefghijklmnopqrstuvwxyz", c)] : c }
+
+proc strength_text(dbm) { return ["very weak", "weak", "fair", "good", "very good"][client.bars(dbm)] }
+
+# [how it is, is that bad]
+proc state_text(n) {
+    if n == none { return ["The service for wireless networks does not run.", true] }
+    alloc s := n.state
+    if n.adapter == "" { return ["No adapter for wireless networks is plugged in.", false] }
+    if has_key(n, "firmware") { return [f"{n.adapter}: this adapter needs a file of its maker, which is not on this computer: {n.firmware}", true] }
+    if s == "absent" { return [f"{n.adapter}: this adapter does not work. {sentence(n.why)}", true] }
+    if s == "starting" { return ["The adapter is being switched on…", false] }
+    if s == "off" { return ["Switched off", false] }
+    if s == "in" { return [f"Connected with {n.name}, the signal is {strength_text(n.strength)}", false] }
+    if s == "joining" { return [f"Connecting with {n.name}…", false] }
+    if st.busy != "" { return ["Looking for that network…", false] }
+    if n.why != "" { return [n.about == none ? f"Not connected. {sentence(n.why)}" : f"Not connected. {n.about.name}: {n.why}", true] }
+    return [s == "looking" ? "Looking for networks that you know…" : "Not connected", false]
+}
+
+# The list may be from a moment ago.
+proc is_in(n) { return st.now != none and st.now.state == "in" and st.now.id == n.id }
+
+proc note_of(n) {
+    if is_in(n) { return "Connected" }
+    if n.id == st.busy { return "Connecting…" }
+    if n.known { return "Known" }
+    return n.kind == "open" ? "Open" : ""
+}
+
+# --- the widget -------------------------------------------------------------------------
+
+# The note of a network is said as well.
+class Found extends ui.List {
+    proc cells_of(i) {
+        alloc note := self.items[i].note
+        return note == "" ? [] : [{role: "text", name: note, value: "", states: [], rect: self.part_rect(i), kids: []}]
+    }
+}
+
+# All that can be done: a switch, how it is, the networks, and what belongs to the one that is
+# chosen. Networks that hide their name are joined by typing it.
+class Networks extends ui.Column {
+    proc init() {
+        self.shows := []               # the networks in the list, as they are shown
+        self.which := ""               # the one that is chosen, by its id, "" for none
+        self.asked := none             # the answer that the message is about
+        # one that waits for another password is chosen as soon as it is there
+        self.first := st.now != none and st.now.how == "password" and st.now.about != none ? st.now.about.id : ""
+        self.other := false            # typing the name of one that hides it
+        self.switch := ui.Switch("Wi-Fi", true, proc(on) { return switch(on) })
+        self.state := ui.set(ui.Label(""), {name: "State", wrap: true, widest: 300})
+        self.list := ui.set(Found("Networks", [], proc(l) { return self.choose(l.at < 0 ? "" : self.shows[l.at].id) }), {height: 162})
+        self.list.on_open := proc(l) { return self.go() }
+        self.called := ui.set(ui.Field("Name", "", proc(f) { return self.update() }), {limit: 32, on_enter: proc(f) { return self.go() }})
+        self.password := ui.set(ui.Field("Password", "", proc(f) { return self.typed() }), {limit: 64, secret: true, on_enter: proc(f) { return self.go() }})
+        self.open := ui.Check("Show the password", false, proc(on) {
+            self.password.secret := not on
+            return self.password.damage()
+        })
+        self.fields := ui.form([self.called, self.password])
+        self.called_what := self.fields.rows[0][0]
+        self.about := ui.set(ui.paragraph(""), {color: "muted", kind: "small", widest: 300})
+        self.wrong := ui.set(ui.paragraph(""), {color: "danger", kind: "small", widest: 300, name: "Problem"})
+        self.yes := ui.set(ui.Button("Connect", proc() { return self.go() }), {primary: true})
+        self.no := ui.Button("Disconnect", proc() { return simply("leave", "") })
+        self.drop := ui.Button("Forget", proc() { return simply("forget", self.which) })
+        self.hidden := ui.set(ui.Button("Another network…", proc() { return self.want_other() }), {flat: true, tip: "One that hides its name"})
+        super.init([self.switch, self.state, self.list, self.about, self.fields, self.open, self.wrong, ui.Row([self.yes, self.no, self.drop, self.hidden])])
+        self.gap := 8
+        append(st.views, self)
+        self.update()
+    }
+
+    # It is not shown any more.
+    proc forget() {
+        st.views := [v for v in st.views if v.id != self.id]
+        self.password.set_text("")
+        return none
+    }
+
+    proc chosen() {
+        for n in self.shows { if n.id == self.which { return n } }
+        return none
+    }
+
+    proc choose(id) {
+        if id == self.which and not self.other { return none }
+        self.which := id
+        self.other := false
+        self.clear()
+        self.update()
+        # by a click: then what comes next is typing
+        if self.password.shown and self.win != none and not self.win.by_key { self.win.set_focus(self.password) }
+        return none
+    }
+    proc want_other() {
+        self.other := true
+        self.which := ""
+        self.list.set_at(-1)
+        self.called.set_text("")
+        self.clear()
+        self.update()
+        return self.win.set_focus(self.called)
+    }
+    proc clear() {
+        self.password.set_text("")
+        self.password.secret := true
+        self.open.set_on(false)
+        self.wrong.set_text("")
+        self.asked := st.answer
+        return none
+    }
+    proc typed() {
+        self.wrong.set_text("")
+        self.asked := st.answer
+        return self.update()
+    }
+
+    # Connect with what is chosen, or with the one whose name was typed.
+    proc go() {
+        if not self.yes.shown or not self.yes.usable() { return none }
+        if self.other {
+            alloc id := hex_of(self.called.text())
+            self.which := id
+            return join(id, self.password.text(), true)
+        }
+        return join(self.which, self.password.shown ? self.password.text() : "", false)
+    }
+
+    # Those that we are in or know first, then the strongest. While the pointer is on the list
+    # nothing in it moves, and what is chosen does not go away.
+    proc sorted() {
+        alloc new := {}
+        for n in st.networks { new[n.id] := n }
+        alloc out := []
+        if self.list.hot_row >= 0 {
+            for n1 in self.shows {
+                append(out, has_key(new, n1.id) ? new[n1.id] : n1)
+                if has_key(new, n1.id) { dict_delete(new, n1.id) }
+            }
+        } else {
+            alloc n2 := self.chosen()
+            if n2 != none and not has_key(new, n2.id) and self.password.text() != "" { new[n2.id] := n2 }
+        }
+        proc rank(n) { return (is_in(n) ? 0 : (n.known ? 1 : 2)) * 10 - client.bars(n.strength) }
+        alloc rest := [n for n in st.networks if has_key(new, n.id)]
+        for id in dict_keys(new) { if not (id in [n.id for n in rest]) { append(rest, new[id]) } }
+        return out + list.sort_by(rest, proc(a, b) { return rank(a) - rank(b) })
+    }
+
+    proc update() {
+        alloc n := st.now
+        alloc on := n != none and n.on
+        alloc works := n != none and not (n.state in ["absent", "starting", "off", "rests"])
+        self.switch.show(there())
+        self.switch.set_on(on)
+        alloc [says, bad] := state_text(n)
+        # not the same thing twice, here and beside the field for the password
+        if bad and st.answer != none and works and st.answer.id == self.which { [says, bad] := ["Not connected", false] }
+        self.state.color := bad ? "danger" : "text"
+        self.state.set_text(says)
+
+        self.shows := works ? self.sorted() : []
+        if works and self.which != "" and self.chosen() == none and not self.other { self.which := "" }
+        if self.first != "" and self.which == "" and length([s for s in self.shows if s.id == self.first]) > 0 {
+            self.which := self.first
+            self.first := ""
+        }
+        self.list.empty := st.refused != "" ? st.refused : (st.heard ? "No network is within reach" : "Looking around…")
+        self.list.set_items([{text: s.name, icon: f"wifi-{client.bars(s.strength)}", note: note_of(s)} for s in self.shows])
+        alloc at := -1
+        for i, s1 in self.shows { if s1.id == self.which { at := i } }
+        self.list.set_at(at)
+        self.list.show(works)
+
+        # what came of what was asked for
+        if st.answer != self.asked {
+            self.asked := st.answer
+            self.wrong.set_text(st.answer != none and (st.answer.id == self.which or st.answer.id == "") ? sentence(st.answer.why) : "")
+        }
+        alloc c := self.other ? none : self.chosen()
+        if self.other and self.which != "" and n != none and n.state == "in" and n.id == self.which {
+            self.other := false            # it worked
+            c := self.chosen()
+        }
+        alloc busy := st.busy != ""
+        alloc refused := st.answer != none and st.answer.id == self.which and st.answer.how == "password" or
+            n != none and n.how == "password" and n.about != none and n.about.id == self.which
+        # what is about to go or to rest may have the keyboard
+        alloc had := length([k for k in [self.called, self.password, self.open, self.yes, self.no, self.drop, self.hidden] if k.focused()]) > 0
+        alloc can := works and (self.other or c != none and c.fault == "" and not is_in(c))
+        alloc asks := can and (self.other or c.kind != "open" and (not c.known or refused))
+        if not asks and not busy and self.password.text() != "" { self.password.set_text("") }
+        self.called.show(can and self.other)
+        self.called_what.show(self.called.shown)
+        self.password.show(asks)
+        self.fields.show(asks)
+        self.open.show(asks)
+        self.yes.show(can)
+        self.yes.set_text(busy ? "Connecting…" : "Connect")
+        self.yes.enable(not busy and (not asks or self.other and self.called.text() != "" or self.password.text() != ""))
+        self.no.show(works and c != none and is_in(c))
+        self.drop.show(works and c != none and (c.known or is_in(c)))
+        self.hidden.show(works and not self.other)
+        self.about.set_text(self.about_text(c))
+        self.about.show(self.about.text != "")
+        self.wrong.show(works and self.wrong.text != "")
+        if had and self.win.focused == none { self.win.set_focus(works ? self.list : self.switch) }
+        return none
+    }
+
+    proc about_text(c) {
+        if self.other { return "For a network that does not say its name. Leave the password empty if it has none." }
+        if c == none { return "" }
+        if c.fault != "" { return f"This computer cannot use it: {c.fault}." }
+        if c.kind == "open" { return "Without protection: whoever is near can hear what programs do not encrypt themselves." }
+        return ""
+    }
+}
+
+proc hex_of(text) {
+    alloc out := ""
+    for b in string_bytes(text) { out += "0123456789abcdef"[b >> 4] + "0123456789abcdef"[b & 15] }
+    return out
+}
