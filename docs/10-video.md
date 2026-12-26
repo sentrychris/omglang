@@ -11,8 +11,13 @@ Everything between the file and the screen and loudspeakers is OMG.
 The MP4 reader, the H.264 decoder and the AAC decoder are OMG programs,
 and the window and the sound are opened by the runtime, itself OMG,
 speaking to the system directly. No library is linked in and no other
-program is started: `play` is one executable of about 1.9 MB, and
+program is started: `play` is one executable of about 1.3 MB, and
 `--target windows-x64` gives the same thing for Windows from Linux.
+
+It is an example, and small on purpose. To watch films there is
+[OMG Films](../tools/apps/films/README.md), with buttons, a time line,
+subtitles, Matroska files and more kinds of sound, which is built on the
+same readers and decoders.
 
 This page covers the builtins that give a program a window and the
 five that give it sound, then the video tools built on them.
@@ -23,7 +28,9 @@ five that give it sound, then the video tools built on them.
 - [How the sound gets to the loudspeakers](#how-the-sound-gets-to-the-loudspeakers)
 - [The player](#the-player)
 - [Reading an MP4 file](#reading-an-mp4-file)
+- [Films of any kind](#films-of-any-kind)
 - [Decoding H.264](#decoding-h264)
+- [Colours](#colours)
 - [Decoding AAC](#decoding-aac)
 - [How fast it is](#how-fast-it-is)
 - [How it is tested](#how-it-is-tested)
@@ -373,23 +380,25 @@ decoding took 23.4 ms a picture, drawing 7.3 ms
 interpreter (`--vm`) it works, but far too slowly for anything larger
 than a postage stamp.
 
-The player is 830 lines. Without the timing it is a few modules put
+The player is 840 lines. Without the timing it is a few modules put
 together:
 
 ```omg
 import "mp4.omg" as mp4
 import "h264.omg" as h264
+import "colour.omg" as colour
 
 alloc m := mp4.open("clip.mp4")
 h264.set_config(m.config)
 alloc info := h264.info()
+colour.choose_for(info)
 alloc win := window_open("clip", info.width, info.height)
 alloc rgb := list_repeat(0, info.width * info.height)
 alloc i := 0
 loop i < m.count {
     alloc pic := h264.decode(mp4.read_sample(m, i))
     if pic != false {
-        h264.to_rgb(pic, rgb)
+        colour.numbers(pic.y, pic.u, pic.v, info.coded_width, info.crop_left, info.crop_top, info.width, info.height, rgb)
         window_draw(win, rgb, info.width)
         h264.release(pic)
     }
@@ -433,6 +442,11 @@ byte list, `mp4.read_sound(m, i)` one of the sound track;
 size does not matter. A file with sound and no video opens too, with
 `codec` `""` and `count` 0.
 
+That is the simple way. `mp4.look(path)` tells of all the tracks of a file,
+several with sound and those with subtitles too, how a phone was held, and what
+shape a pixel has; `mp4.index(m, track)` then reads the tables of one. Both read
+files in pieces, as web sites send them (moof boxes).
+
 `tools/video/mp4info.omg` prints what a file holds, and with `--frames`
 decodes it and prints a checksum for every picture:
 
@@ -446,9 +460,41 @@ $ omg tools/video/mp4info.omg tests/video/sound.mp4
 checksum for every block, or with `--pcm out.raw` the samples
 themselves, to listen to or to compare with another decoder's.
 
+## Films of any kind
+
+`tools/video/film.omg` opens MP4, MOV, Matroska and WebM files in one way, and
+hands out what is in them as packets: a time, how long it is shown, the bytes.
+
+```omg
+import "film.omg" as film
+
+alloc f := film.open("holiday.mkv")
+for t in f.tracks { emit f"{t.id}: {t.kind} {t.format} {t.language}" }
+f.want([1, 2])                      # packets of these tracks
+f.seek(60000)                       # from about a minute on
+loop true {
+    alloc p := f.next()
+    if p == false { break }
+    emit f"{p.track} at {p.at} us, {length(p.data)} bytes"
+}
+f.close()
+```
+
+| File | What it does |
+| ---- | ------------ |
+| `film.omg` | the above. Its first lines list what a track and a packet hold |
+| `mkv.omg` | Matroska and WebM: a tree of elements, in which the packets of all tracks lie one after the other. It is read from front to back, and a jump uses the list of places that most files have |
+| `words.omg` | subtitles: SubRip, WebVTT, SubStation, and those of MP4 files; from a file or a track |
+| [`tools/audio/packets.omg`](../tools/audio/README.md) | the sound of a track: AAC, MP3, Opus, Vorbis, FLAC, Apple Lossless, and samples that are not packed |
+
+Times are in microseconds and begin where the film does, whatever the file counts
+from. What lies before 0 is only needed by what comes after it. No reader believes
+a file: sizes are held against what is there, and a broken file is read as far as
+it makes sense or refused with an error.
+
 ## Decoding H.264
 
-`tools/video/h264.omg`, 6,300 lines, decodes the three profiles of
+`tools/video/h264.omg`, 6,400 lines, decodes the three profiles of
 H.264 that video is usually made in: Baseline, Main and High. That
 covers what cameras, phones, screen recorders and `ffmpeg` write by
 default, as long as it is progressive (not interlaced) and 8 bits a
@@ -461,8 +507,7 @@ sample in 4:2:0, which is nearly always.
 | `decode(sample)` | Decode one sample of an MP4 file. Returns a picture, or `false`. |
 | `decode_stream(bytes)` | Decode a raw `.h264` stream. Returns a list of pictures, in the order they are shown. |
 | `droppable(sample)` | `true` when no other picture is built from this one, so a player in a hurry may skip it. |
-| `info()` | `{width, height, coded_width, coded_height, crop_left, crop_top, profile, level}` |
-| `to_rgb(pic, out)` | Fill `out` with the picture as `window_draw` takes it. |
+| `info()` | `{width, height, coded_width, coded_height, crop_left, crop_top, profile, level, pixel, colours, full}`; the last three are the shape of a pixel and what [colours](#colours) the numbers mean |
 | `checksum(pic)` | The number `ffmpeg -f framecrc` prints for the same picture. |
 | `release(pic)` | Hand a picture back, so its memory is used again. |
 
@@ -511,6 +556,31 @@ sections:
 
 All of it is integer arithmetic, and the standard pins down every
 step, so there is one right answer for every pixel.
+
+Where a loop goes over the samples of a picture, it takes eight at a time: eight
+bytes are read into one Int, and one addition or shift works on all of them, with
+the bits in between masked out. The six-tap filter, the means of two predictions,
+the smoothing of edges and the prediction from neighbours are written like that. The
+compiler makes one load out of `b[i] | b[i + 1] << 8 | ... | b[i + 7] << 56`, and
+one store out of eight, so this is still ordinary OMG.
+
+## Colours
+
+A decoded picture is brightness in one plane and colour in two planes of a quarter
+of its size. `tools/video/colour.omg` makes the red, green and blue of it:
+
+| Proc | Does |
+| ---- | ---- |
+| `choose_for(info)` | Take the formula that the film names: BT.709 for HD, BT.601 for older television, and some rarer ones. If it names none, BT.709 from 1280 columns or 577 rows on, as other players take it. |
+| `show(y, u, v, stride, x, y0, w, h, out, ow, oh)` | The part `w` x `h` at (`x`, `y0`) of a picture in any other size, as a byte list with blue, green, red and 0 for each pixel, which is how window servers take it. |
+| `show_whole(b, w, h, out, ow, oh)` | The same for all of a picture whose planes follow one another in one byte list. |
+| `numbers(...)` | The same without another size, as `window_draw` takes it. |
+
+A smaller picture is made of the means of what lies in each pixel, a larger one by
+going evenly from one pixel to the next. In its own size eight pixels are worked out at
+once: 1280x720 takes 3.1 ms on the computer [below](#how-fast-it-is), 5.4 ms if it is
+shown in 1022x574, and 13.3 ms in 1920x1080. All 16.7 million colours that there can be are
+at most 0.66 of 255 from what the formula says; 0.5 of that is rounding.
 
 ## Decoding AAC
 
@@ -561,68 +631,36 @@ the tables, so it gives the same samples through every back end.
 
 ## How fast it is
 
-Built with `omg --build`, on one core of a 2.3 GHz Xeon server, in
-milliseconds a picture (`play --fast` prints these):
+Built with `omg --build`, on one core of a cloud machine with a 2.1 GHz Xeon, in
+milliseconds a picture (`play --fast` prints these; the best of three runs):
 
-| Video | Decoding | Converting and drawing | Pictures a second |
-| ----- | -------- | ---------------------- | ----------------- |
-| 176x144 | 0.5 | 1.0 | 620 |
-| 320x240, a Mandelbrot zoom (hard to compress) | 2.7 | 2.8 | 180 |
-| 640x480 | 3.5 | 4.4 | 126 |
-| 1280x720 | 11 | 13 | 42 |
+| Video | Decoding, hard | Decoding, easy | Converting and drawing | ffmpeg decoding, hard and easy |
+| ----- | -------------- | -------------- | ---------------------- | ------------------------------ |
+| 640x360 | 5.3 | 2.9 | 2 | 1.1, 0.6 |
+| 960x540 | 11 | 6.4 | 5 | 2.3, 1.5 |
+| 1280x720 | 18 | 11 | 9 | 3.9, 2.4 |
+| 1920x1080 | 39 | 26 | 19 | 8.3, 5.2 |
 
-Those are clips made for the purpose, in the Baseline profile. Files
-from the web are harder work: more of each picture moves, and a B
-picture is predicted twice. Five such files, all High profile at 30
-pictures a second:
+These are films of five seconds in the High profile, as `ffmpeg -c:v libx264 -crf
+23` makes them: the hard ones from its source `mandelbrot`, which has fine detail
+all over and moves everywhere, the easy ones from `testsrc2`. Before December 2026,
+with one sample at a time and the compiler of then, the same films took 2.1 to 2.6
+times as long.
 
-| Video | Decoding | Converting and drawing | Pictures a second |
-| ----- | -------- | ---------------------- | ----------------- |
-| 640x360 | 6.6 | 3.3 | 100 |
-| 640x360, an animated film | 9.0 | 3.1 | 82 |
-| 960x540 | 24 | 7.6 | 32 |
-| 1280x720 | 32 | 13 | 22 |
-| 1920x1080 | 108 | 36 | 6.9 |
+`play` does everything in one process, so 1280x720 is about its limit at 30 pictures
+a second. [OMG Films](../tools/apps/films/README.md) decodes in another one. In
+1920x1080 it shows all of the easy film and three pictures in four of the hard one.
 
-So video up to about 640x360 plays at its proper speed, every picture
-shown, with time to spare. At 960x540 there is hardly any to spare:
-the player shows nine pictures in ten or more and stays with the
-sound. At 1280x720 it keeps time, and its sound, by showing nearly
-half of the pictures, which is watchable and not smooth. Full HD is
-beyond it: the pictures fall behind and the sound is given up.
-
-For scale: ffmpeg decodes the same files 13 to 23 times faster on one
-core, with inner loops written by hand in assembly. The OMG decoder is ordinary
-OMG; nothing in it is special to the compiler. Four things in the
-language and its back end made it this fast, and they help every OMG
-program that loops over numbers ([04-pipeline.md](04-pipeline.md)
-shows the code). Reading and writing list elements, and shifts, are
-compiled in line instead of as calls into the runtime: that made
-decoding 2.4 times as fast and converting 5 times. Each proc has a
-fast version that takes its numbers to be Ints until one is not, which
-leaves out most of the checking. That step took four instructions in
-ten out of the decoder, and yet only 10 to 25 percent off its time: a
-modern processor runs such checks alongside the real work, nearly for
-nothing. The samples of a picture are kept in
-[byte lists](03-language-tour.md#byte-lists), one byte each as in the
-file, where a list spends sixteen. And a block that is taken unchanged
-from an earlier picture is copied by one call of `bytes_copy`, not a
-sample at a time. A 1280x720 picture was 22 MB of list and is 1.4 MB
-now; the player needs a third of the memory it did (105 MB for the
-1280x720 file above, 310 MB before), and decoding the five files takes
-between a sixth and a third less time.
-
-What the time goes on now is the number of instructions, not memory,
-and no one place has much of it. Under a profiler the largest in
-1280x720 video, with a sixth of the decoder's instructions, is
-averaging two blocks of samples, which is how a position a quarter of
-a sample along is made and how the two predictions of a picture that
-is predicted twice are joined; smoothing the edges of blocks, working
-out the samples between samples, and reading the bits follow with
-less than a tenth each. And
-for a picture that is easy to decode, such as those of the first
-table, converting it for the window and drawing it now takes as long
-as decoding it.
+ffmpeg, on one core too, is four to five times as fast, with inner loops written by
+hand in assembly for instructions that work on 32 bytes at once. The OMG decoder is
+ordinary OMG; nothing in it is special to the compiler. What in the language and its
+back end made it this fast helps every OMG program that loops over numbers
+([04-pipeline.md](04-pipeline.md) shows the code): reading and writing lists and
+shifts are compiled in line; each proc has a fast version that takes its numbers to be
+Ints until one is not; the samples are kept in
+[byte lists](03-language-tour.md#byte-lists), one byte each as in the file, where a
+list spends sixteen; eight of them that are read side by side are one load; and a block
+that is taken unchanged from an earlier picture is copied by `bytes_copy`.
 
 Sound costs little next to that. A second of stereo at 48000 Hz
 decodes in 22 to 26 ms, so playing it takes a fortieth of one core.
@@ -647,6 +685,12 @@ built from them, fades, both ways of deriving motion, the encoder's
 alternative quantisation weights, every speed setting of the encoder
 from `ultrafast` to `placebo`), and five files from the web, 640x360 to
 1920x1080. All matched ffmpeg on every picture.
+
+Since then 160 more clips, with settings picked at random, are compared after every
+change of the decoder, and seven of them are checked in: 179 small mistakes were put
+into the decoder one at a time, and these seven noticed every one that the 160 did
+([how](../tests/video/README.md)). The rest of the mistakes, 20, changed nothing that
+can be seen, or are in what x264 never writes.
 
 All of those came from one encoder, x264. Three things it never writes
 are therefore decoded by code that has not met a stream: weights sent
@@ -693,24 +737,18 @@ the count) but not heard.
   profiles that hardly any encoder uses (slice groups, data
   partitioning, switching slices).
 - **Speed for large pictures.** See [above](#how-fast-it-is): beyond
-  about 960x540 the player shows half of the pictures or fewer, and
-  beyond 1280x720 it cannot keep the sound. To watch a larger file
-  smoothly, make it smaller first:
-  `ffmpeg -i in.mp4 -vf scale=640:-2 -an out.mp4`.
-- **Other codecs** (H.265, AV1, VP9). `mp4.open` reads the file and
+  1280x720 `play` shows only a part of the pictures, and gives up the sound when
+  they fall too far behind it. OMG Films gets to 1920x1080.
+- **Other codecs** (H.265, VP8, VP9, AV1). `film.open` reads the file and
   names the codec; nothing decodes it.
-- **Other sound.** MP3, AC-3 and Opus tracks are named and not played.
-  Of AAC, the Main, SSR and LTP profiles are refused by name. HE-AAC,
+- **Other sound.** AC-3 and DTS tracks are named and not played, and `play` knows
+  only AAC. Of AAC, the Main, SSR and LTP profiles are refused by name. HE-AAC,
   which low bit rate files use, carries its top octave in an extra
   layer that is not decoded: such a file plays, at half its sampling
-  rate, sounding dull, and the player says so.
+  rate, sounding dull.
 - **Sound without a sound server.** On Linux the runtime speaks to
   PulseAudio or PipeWire; a machine with neither (bare ALSA) plays
   the pictures only.
-- **Sound for pictures that are too large.** Sound cannot slow down,
-  so where the pictures cannot keep up (1280x720 and beyond, on the
-  machine above) the player ends up without it.
-- **Fragmented MP4 files** (the kind streaming sites send in pieces).
 - **macOS.** The window and sound builtins speak to an X server and to
   PulseAudio, or to Windows. There is neither on a Mac.
 - On Windows the video stops while the window is being dragged or

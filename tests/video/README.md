@@ -55,6 +55,26 @@ To check a clip of your own the same way:
 omg tools/video/mp4info.omg your.mp4 --frames
 ```
 
+## Clips at random
+
+`clips/` has seven clips with settings of the encoder picked at random: profile,
+kinds of motion search, B pictures, weights, slices, filters, sizes that are cropped,
+quality from very low to very high. There were 160, all decoded to the pictures of
+ffmpeg. To choose from them, 179 small mistakes were put into `h264.omg`, one at a
+time: a number in a line picked at random was changed a little. The 160 clips noticed
+159 of them, and so do these seven. Of the other 20 most change nothing (0 and 1 are the
+same as a border for "less than nothing"), and some are in what x264 never writes.
+
+The same can be done after a large change of the decoder: make many clips, compare all
+of them, and see which mistakes nobody would notice.
+
+## Matroska files at random
+
+`mkv/make.py FOLDER FROM TO` writes Matroska files that use what the format allows, and
+beside each what a reader has to find in it. Eight are checked in, and
+[`../films/films_test.omg`](../films/README.md) reads them. 2,000 others
+were read right before it was checked in.
+
 ## Sound
 
 | File | What it is |

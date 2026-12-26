@@ -84,15 +84,23 @@ read by the built one and back).
 
 ## Video and sound: `tools/video/`
 
-- `mp4.omg` (MP4 index and samples; no fragmented MP4), `h264.omg`
-  (H.264 Baseline, Main and High decoder, 8-bit 4:2:0 progressive,
-  bit-exact with ffmpeg), `aac.omg` (AAC-LC), `play.omg` (the player:
-  window, sound, keys), `mp4info.omg` and `aacinfo.omg` (checksums per
+- `film.omg` opens any film and hands out packets; behind it `mp4.omg` (MP4 and
+  MOV, also in pieces) and `mkv.omg` (Matroska, WebM). `words.omg` reads
+  subtitles, `tools/audio/packets.omg` the sound of a track, `colour.omg` makes
+  pixels of a picture. `h264.omg` (H.264 Baseline, Main and High decoder, 8-bit
+  4:2:0 progressive, bit-exact with ffmpeg), `aac.omg` (AAC-LC), `play.omg` (a
+  simple player in one file), `mp4info.omg` and `aacinfo.omg` (checksums per
   picture or per block of sound).
-- Uses byte lists heavily; `bytes_copy` for motion compensation.
+- Uses byte lists heavily; `bytes_copy` for motion compensation. The loops over
+  samples take eight at a time, and they are fast only if the compiler joins the
+  eight loads and stores: it does if it is certain that the list is a byte list and
+  the place an Int, all of it on one line, no offset negative. What comes out of a
+  dict is never certain, so planes and tables are lists of the module that begin as
+  `bytes_repeat(0, 0)`, or parameters.
 - Checking a change: decoding is exact, so `mp4info.omg --frames`
   must match ffmpeg's frame CRCs. Fixtures and their checksums are in
-  `tests/video/`; `tests/run.sh video` runs them, plus the window and
+  `tests/video/`, whose README says how to make random clips and how to see
+  whether they would notice a mistake; `tests/run.sh video` runs them, plus the window and
   sound when Xvfb and PulseAudio exist.
 - A window without a screen: `Xvfb :99 -screen 0 1024x768x24 &`, then
   `DISPLAY=:99 ./play clip.mp4`. Sound without speakers: a PulseAudio
@@ -362,6 +370,20 @@ The music player ([`music/`](../../tools/apps/music/README.md)):
   are music. Its endings also go into `tools/apps/files/kinds.omg`, and its type
   into `music.desktop`.
 - Suites: `tests/run.sh music audio`.
+
+The film player ([`films/`](../../tools/apps/films/README.md)):
+
+- `engine.omg` keeps pictures, sound and subtitles together and has no window. The
+  sound is the clock, so it is written without gaps. A packet is unpacked once and
+  never again: what comes out depends on those before it.
+- The pictures come from a process of its own (`decode.omg`), through a pipe that
+  holds 64 KB: once a picture has begun to come it is waited for.
+- Its tests have films that say by themselves which picture and which sample belongs
+  to a moment, and a clock of their own (`decode.clock`): run `films_test FOLDER
+  --engine SEED STEPS` and `--random SEED STEPS` after a change.
+- A new picture goes to the window with `win.show_pixels`. Whatever lies over it has
+  to be known: a layer of the toolkit is, a widget is not (`screen.under`).
+- Suites: `tests/run.sh films video`.
 
 The installer ([`installer/`](../../tools/apps/installer/README.md)) is
 only the window. `omg-install --talk` does the work as root and must
