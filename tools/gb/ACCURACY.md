@@ -123,7 +123,8 @@ least 99 of 100 dots, give or take a few steps of brightness.
 | Game Boy and Game Boy Color | 932 | 940 | SameBoy |
 | Game Boy Advance | 179 | 209 | mGBA |
 
-Then with random buttons, a new choice every 8 pictures at the same clock, and every dot
+Then with random buttons ([`tests/gb/beside`](../../tests/gb/beside/README.md) has the
+programs for it), a new choice every 8 pictures at the same clock, and every dot
 counted that is more than three steps of 31 off (Game Boy) or more than one (Advance):
 
 | | The same | Of | Beside |
