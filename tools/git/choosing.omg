@@ -1,0 +1,612 @@
+;;;omg
+
+# tools/git/choosing.omg: choosing parts of changes (`git add -p` and the like)
+#
+# The user is shown one part of a change after the other and says which ones
+# are meant. What was chosen in a file becomes a patch, and that is applied as
+# `git apply` does it (applying.omg). When something is to be taken back, the
+# patch is applied backwards.
+
+import "../unix/lib/cmd.omg" as cmd
+import "../unix/lib/pattern.omg" as pattern
+import "applying.omg" as applying
+import "changes.omg" as changes
+import "colours.omg" as colours
+import "config.omg" as config
+import "difference.omg" as difference
+import "index.omg" as index
+import "locks.omg" as locks
+import "message.omg" as message
+import "packs.omg" as packs
+import "patch.omg" as patch
+import "paths.omg" as paths
+import "repo.omg" as repo
+import "say.omg" as say
+import "spaces.omg" as spaces
+import "work.omg" as work
+import "std/process" as process
+
+# question: what is asked about each part. doing: what then happens to it, in
+# help texts. back: whether the change is taken back, not made. index, files:
+# where that happens. turned: whether the change is shown from the files to
+# what they would be.
+alloc WAYS := {
+    "stage": {question: "Stage {}", doing: "staged", back: false, index: true, files: false, turned: false},
+    "stash": {question: "Stash {}", doing: "stashed", back: false, index: true, files: false, turned: false},
+    "unstage": {question: "Unstage {}", doing: "unstaged", back: true, index: true, files: false, turned: false},
+    "into index": {question: "Apply {} to index", doing: "applied", back: false, index: true, files: false, turned: true},
+    "discard": {question: "Discard {} from worktree", doing: "discarded", back: true, index: false, files: true, turned: false},
+    "discard both": {question: "Discard {} from index and worktree", doing: "discarded", back: true, index: true, files: true, turned: false},
+    "into both": {question: "Apply {} to index and worktree", doing: "applied", back: false, index: true, files: true, turned: true},
+    "into files": {question: "Apply {} to worktree", doing: "applied", back: false, index: false, files: true, turned: true}
+}
+
+alloc NAMES := {"hunk": "this hunk", "mode": "mode change", "gone": "deletion", "new": "addition"}
+alloc SHOWN := 20                      # so many parts are listed at a time
+
+# Lets the user choose from `list` (changes.omg). `save`: whether the index is
+# written after each file; otherwise the caller has it loaded and writes it.
+# False if there was nothing to choose from.
+proc choose(list, name, save) {
+    alloc way := WAYS[name]
+    colours.start("diff", none)
+    colours.start("interactive", none)
+    alloc files := []
+    alloc binary := 0
+    for c in list {
+        if c.status == "U" {
+            say.err(f"ignoring unmerged: {c.path}\n")
+            continue
+        }
+        if c.inner != none and not c.inner.moved { continue }
+        for part in patch.parts(c) {
+            alloc f := read(part, way)
+            if f.binary { binary += 1 } else { append(files, f) }
+        }
+    }
+    if length(files) == 0 {
+        say.err(binary > 0 ? "Only binary files changed.\n" : "No changes.\n")
+        return false
+    }
+    for f in files { if not one_file(f, way, save) { break } }
+    return true
+}
+
+# The same for commands that compare with a tree (or with the index, for none),
+# which the user has called `word`. `where`: "index", "files" or "both".
+proc from_tree(tree, word, where, spec) {
+    if tree == none { return choose(changes.in_work(spec), "discard", true) }
+    alloc list := where == "index" ? changes.in_index(tree, spec) : changes.since(tree, spec)
+    if word in ["HEAD", "@"] { return choose(list, where == "index" ? "unstage" : where == "both" ? "discard both" : "discard", true) }
+    return choose([difference.turned(c) for c in list], "into " + where, true)
+}
+
+# --- the parts of a change ----------------------------------------------------------------------------
+
+# {head: lines before the first hunk, parts, binary}. A part is {kind, a, b:
+# after how many lines of the old and the new text it begins, lines: with their
+# signs, title: what stands behind the "@@", use: none until it is decided}.
+proc read(c, way) {
+    alloc o := patch.usual()
+    o.before := way.turned ? "b/" : "a/"
+    o.after := way.turned ? "a/" : "b/"
+    alloc was := colours.is_on("diff")
+    colours.stop("diff")
+    alloc lines := patch.split(cmd.caught(proc() { patch.put(c, o) }))
+    colours.st.on["diff"] := was
+    alloc f := {path: c.path, head: [], modes: [], parts: [], head_shown: none, binary: false, kind: c.old_mode == 0 ? "new" : c.new_mode == 0 ? "gone" : "hunk"}
+    alloc i := 0
+    loop i < length(lines) and not is_title(lines[i]) {
+        alloc text := bytes_to_string(lines[i][:13])
+        if text == "Binary files " { f.binary := true }
+        append(text[:9] == "old mode " or text[:9] == "new mode " ? f.modes : f.head, lines[i])
+        i += 1
+    }
+    if f.binary and length(f.modes) == 0 { return f }
+    f.binary := false
+    if length(f.modes) > 0 { append(f.parts, {kind: "mode", a: 0, b: 0, lines: [], shown: none, title: none, use: none}) }
+    loop i < length(lines) {
+        alloc at := numbers(lines[i])
+        alloc p := {kind: f.kind, a: at.a, b: at.b, lines: [], shown: none, title: at.title, use: none}
+        i += 1
+        loop i < length(lines) and not is_title(lines[i]) {
+            append(p.lines, lines[i])
+            i += 1
+        }
+        append(f.parts, p)
+    }
+    if was { colour_all(f) }
+    # an empty file that comes or goes
+    if length(f.parts) == 0 { append(f.parts, {kind: f.kind, a: 0, b: 0, lines: [], shown: none, title: none, use: none}) }
+    return f
+}
+
+# Gives each part its lines as they are shown, in `shown`: in colours, and after
+# interactive.diffFilter, a program that makes them nicer to read.
+proc colour_all(f) {
+    alloc rules := spaces.rules(f.path)
+    alloc how := config.get("interactive.difffilter", "")
+    alloc all := [*[l for l in f.head], *f.modes]
+    all := [cmd.caught(proc() { patch.meta(repo.trimmed(bytes_to_string(l))) }) for l in all]
+    for p in f.parts {
+        p.shown := [cmd.caught(proc() { put_line(l, rules) }) for l in p.lines]
+        append(all, cmd.caught(proc() { put_title(p) }))
+        all := [*all, *p.shown]
+    }
+    if how == "" { return none }
+    cmd.flush()
+    alloc r := process.run(["/bin/sh", "-c", how], {input: joined(all), stderr: ">>/dev/fd/2", bytes: true})
+    if r.code != 0 { say.die(f"failed to run '{how}'") }
+    alloc lines := patch.split(r.stdout)
+    if length(lines) != length(all) { say.die("mismatched output from interactive.diffFilter: there has to be one line for each line") }
+    f.head_shown := lines[:length(f.head)]
+    alloc at := length(f.head) + length(f.modes)
+    for p in f.parts {
+        p.shown := lines[at + 1:at + 1 + length(p.lines)]
+        at += 1 + length(p.lines)
+    }
+}
+
+proc is_title(line) { return length(line) > 3 and line[0] == 64 and line[1] == 64 and line[2] == 32 }
+
+# "@@ -5,7 +5,8 @@ proc": where both sides begin, counted from 0.
+proc numbers(line) {
+    alloc text := bytes_to_string(line)
+    alloc end := str_find(text, " @@", 3)
+    alloc out := []
+    for word in [text[4:str_find(text, " +", 4)], text[str_find(text, " +", 4) + 2:end]] {
+        alloc comma := str_find(word, ",")
+        alloc from := int(comma < 0 ? word : word[:comma])
+        append(out, comma >= 0 and word[comma + 1:] == "0" ? from : from - 1)
+    }
+    return {a: out[0], b: out[1], title: line[length(string_bytes(text[:end])) + 3:]}
+}
+
+# How many lines of the old and the new text these are.
+proc counted(lines) {
+    alloc a := 0
+    alloc b := 0
+    for l in lines {
+        if l[0] != 43 and l[0] != 92 { a += 1 }
+        if l[0] != 45 and l[0] != 92 { b += 1 }
+    }
+    return [a, b]
+}
+
+proc title_of(p) {
+    alloc [a, b] := counted(p.lines)
+    return f"@@ -{patch.place(p.a + 1, a)} +{patch.place(p.b + 1, b)} @@"
+}
+
+# A part for each place in it where something changes. The lines between two of
+# them belong to both.
+proc split(p) {
+    alloc out := []
+    alloc before := []                 # what has not changed since the last one
+    alloc before_shown := []
+    alloc now := none
+    alloc a := p.a
+    alloc b := p.b
+    alloc last := 32
+    for i, l in p.lines {
+        alloc shown := p.shown == none ? l : p.shown[i]
+        alloc is_same := l[0] == 32 or l[0] == 92 and last == 32
+        if is_same {
+            append(before, l)
+            append(before_shown, shown)
+            if now != none {
+                append(now.lines, l)
+                append(now.shown, shown)
+            }
+        } else {
+            if last == 32 {
+                alloc [n, _] := counted(before)
+                now := {kind: p.kind, a: a - n, b: b - n, lines: [*before], shown: [*before_shown], title: length(out) == 0 ? p.title : string_bytes("\n"), use: none}
+                append(out, now)
+                before := []
+                before_shown := []
+            }
+            append(now.lines, l)
+            append(now.shown, shown)
+        }
+        if l[0] != 43 and l[0] != 92 { a += 1 }
+        if l[0] != 45 and l[0] != 92 { b += 1 }
+        if l[0] != 92 { last := l[0] == 32 ? 32 : 43 }
+    }
+    if p.shown == none { for part in out { part.shown := none } }
+    return length(out) == 0 ? [p] : out
+}
+
+# --- asking -----------------------------------------------------------------------------------------------
+
+# Goes through a file. False if the user wants no more of it at all.
+proc one_file(f, way, save) {
+    alloc parts := f.parts
+    if f.head_shown != none { for l in f.head_shown { cmd.put(l) } } else { for l in f.head { patch.meta(repo.trimmed(bytes_to_string(l))) } }
+    alloc at := 0
+    alloc more := true
+    # the next one from i on, in steps of `by`, that is not decided, or -1
+    proc open(i, by) {
+        loop i >= 0 and i < length(parts) {
+            if parts[i].use == none { return i }
+            i += by
+        }
+        return -1
+    }
+    loop at >= 0 {
+        alloc p := parts[at]
+        alloc before := open(at - 1, -1)
+        alloc after := open(at + 1, 1)
+        put_part(f, p)
+        alloc pieces := p.kind == "hunk" ? split(p) : [p]
+        alloc keys := []
+        for [yes, key] in [[before >= 0, "k"], [at > 0, "K"], [after >= 0, "j"], [at < length(parts) - 1, "J"], [length(parts) > 1, "g"], [length(parts) > 1, "/"], [length(pieces) > 1, "s"], [p.kind == "hunk" or p.kind == "new", "e"]] {
+            if yes { append(keys, key) }
+        }
+        alloc question := asked(way.question, NAMES[p.kind])
+        alloc said := answer(f"({at + 1}/{length(parts)}) {question} [{list_join(["y", "n", "q", "a", "d", *keys, "?"], ",")}]? ", true)
+        if said == none { break }
+        said := repo.trimmed(said)
+        if said == "" { continue }
+        alloc key := said[0]
+        alloc rest := repo.trimmed(said[1:])
+        # after the last one those before it that are still open; -1 when all are decided
+        proc on() { at := after < 0 ? open(0, 1) : after }
+        proc all_from(yes) {
+            for i in at..length(parts) { if parts[i].use == none { parts[i].use := yes } }
+            at := open(0, 1)
+        }
+        if key in ["Y", "N", "A", "D", "Q"] { key := config.small(key) }
+        match key {
+            case "y" {
+                p.use := true
+                on()
+            }
+            case "n" {
+                p.use := false
+                on()
+            }
+            case "a" { all_from(true) }
+            case "d" { all_from(false) }
+            case "q" {
+                all_from(false)
+                more := false
+                at := -1
+            }
+            case "K" { if at > 0 { at -= 1 } else { wrong("No previous hunk") } }
+            case "J" { if at < length(parts) - 1 { at += 1 } else { wrong("No next hunk") } }
+            case "k" { if before >= 0 { at := before } else { wrong("No previous hunk") } }
+            case "j" { if after >= 0 { at := after } else { wrong("No next hunk") } }
+            case "g" { if length(parts) > 1 { at := go_to(parts, at, rest) } else { wrong("No other hunks to goto") } }
+            case "/" { if length(parts) > 1 { at := search(parts, at, rest) } else { wrong("No other hunks to search") } }
+            case "s" {
+                if length(pieces) > 1 {
+                    cmd.line(colours.paint("interactive.header", f"Split into {length(pieces)} hunks."))
+                    f.parts := [*parts[:at], *pieces, *parts[at + 1:]]
+                    parts := f.parts
+                } else { wrong("Sorry, cannot split this hunk") }
+            }
+            case "e" {
+                if not ("e" in keys) { wrong("Sorry, cannot edit this hunk") } elif edit(f, at, way) {
+                    p.use := true
+                    on()
+                }
+            }
+            else { put_help(way, keys) }
+        }
+    }
+    cmd.flush()
+    alloc text := patch_of(f, way)
+    if text != none { carry(text, way, save) }
+    cmd.line("")
+    return more
+}
+
+proc asked(text, word) {
+    alloc at := str_find(text, "{}")
+    return text[:at] + word + text[at + 2:]
+}
+
+proc wrong(text) {
+    cmd.flush()
+    cmd.to_stderr(colours.paint("interactive.error", text) + "\n")
+}
+
+# What the user types, none at the end of the input. `one`: a single key is
+# enough if the user wants it so.
+proc answer(question, one) {
+    cmd.text(colours.paint("interactive.prompt", question))
+    cmd.flush()
+    if not one or not cmd.is_terminal(0) or not config.yes("interactive.singlekey", false) {
+        alloc text := stdin_readline()
+        return text == false ? none : text
+    }
+    alloc key := false
+    stdin_set_raw(true)
+    try {
+        loop key == false {
+            key := stdin_read_key()
+            if key == false { sleep_ms(10) }
+        }
+    } finally { stdin_set_raw(false) }
+    if key == "\x03" { say.leave(130) }
+    if key == "\x04" { return none }
+    cmd.line(length(key) == 1 and key >= " " ? key : "")
+    return length(key) == 1 ? key : "?"
+}
+
+# A line as in a diff.
+proc put_line(line, rules) {
+    if line[0] == 92 { return patch.put_note(repo.trimmed(bytes_to_string(line)), "diff.context") }
+    alloc sign := line[0] == 43 ? "+" : line[0] == 45 ? "-" : " "
+    patch.put_line(sign, line[1:], sign == "+" ? "diff.new" : sign == "-" ? "diff.old" : "diff.context", sign == "+" ? rules : none, false)
+}
+
+proc put_title(p) {
+    cmd.text(colours.paint("diff.frag", title_of(p)))
+    if p.title != none and length(p.title) > 1 {
+        cmd.text(colours.of("diff.context") + " " + (colours.is_on("diff") ? colours.END : "") + colours.of("diff.func"))
+        alloc n := length(p.title)
+        cmd.put(p.title[1:p.title[n - 1] == 10 ? n - 1 : n])
+        cmd.text((colours.is_on("diff") ? colours.END : "") + "\n")
+    } else { cmd.text("\n") }
+}
+
+proc put_part(f, p) {
+    if p.kind == "mode" {
+        for l in f.modes { patch.meta(repo.trimmed(bytes_to_string(l))) }
+        return none
+    }
+    if length(p.lines) == 0 { return none }
+    put_title(p)
+    if p.shown != none { for l in p.shown { cmd.put(l) } } else {
+        alloc rules := spaces.rules(f.path)
+        for l in p.lines { put_line(l, rules) }
+    }
+}
+
+proc put_help(way, keys) {
+    alloc texts := [
+        ["y", f"this one is to be {way.doing}"], ["n", "not this one"], ["q", "not this one, and no others: that is all"], ["a", "this one and all that follow in this file"], ["d", "not this one, and no others in this file"],
+        ["j", "decide later, go to the next one that is open"], ["J", "decide later, go to the next one"], ["k", "decide later, go back to the last one that is open"], ["K", "decide later, go back to the one before"],
+        ["g", "go to one of them: its number, or a list to choose from"], ["/", "go to the next one in which this pattern is found"], ["s", "make several smaller ones of this one"], ["e", "change it in an editor first"], ["?", "this text"]
+    ]
+    for [key, text] in texts { if key in ["y", "n", "q", "a", "d", "?"] or key in keys { cmd.line(colours.paint("interactive.help", f"{key} - {text}")) } }
+}
+
+# The list of all, or the number that was given.
+proc go_to(parts, at, said) {
+    said := repo.trimmed(said)
+    alloc from := at - SHOWN // 2 > 0 ? at - SHOWN // 2 : 0
+    loop said == "" {
+        alloc end := from + SHOWN < length(parts) ? from + SHOWN : length(parts)
+        for i in from..end { cmd.line((parts[i].use == none ? " " : parts[i].use ? "+" : "-") + f"{patch.padded(f"{i + 1}", 2)}: " + in_short(parts[i])) }
+        from := end
+        said := answer(from < length(parts) ? "go to which hunk (<ret> to see more)? " : "go to which hunk? ", false)
+        if said == none { return at }
+        said := repo.trimmed(said)
+        if from >= length(parts) and said == "" { return at }
+    }
+    alloc n := config.number(said)
+    if n == none { wrong(f"Invalid number: '{said}'") } elif n < 1 or n > length(parts) { wrong(f"Sorry, only {length(parts)} hunk{length(parts) == 1 ? "" : "s"} available.") } else { return n - 1 }
+    return at
+}
+
+# Where it is, and the first line that changes.
+proc in_short(p) {
+    alloc text := " " + title_of(p)[3:]
+    text := text[:length(text) - 2]
+    loop length(text) < 20 { text += " " }
+    for l in p.lines { if l[0] == 43 or l[0] == 45 {
+        text += bytes_to_string(l[:length(l) - 1])
+        break
+    } }
+    return text[:80]
+}
+
+proc search(parts, at, said) {
+    if said == "" {
+        said := answer("search for regex? ", false)
+        if said == none or said == "" { return at }
+    }
+    alloc re := none
+    try { re := pattern.compile([string_bytes(said)], {extended: true}) } except e {
+        wrong(f"Malformed search regexp {said}: {cmd.why(e)}")
+        return at
+    }
+    alloc i := at
+    loop true {
+        for l in [string_bytes(title_of(parts[i])), *parts[i].lines] { if pattern.find(re, length(l) > 0 and l[length(l) - 1] == 10 ? l[:length(l) - 1] : l, 0) != none { return i } }
+        i := (i + 1) % length(parts)
+        if i == at {
+            wrong("No hunk matches the given pattern")
+            return at
+        }
+    }
+}
+
+# Takes back in the files what is different between two trees.
+proc take_back(old, new) {
+    alloc o := patch.usual()
+    o.before := "a/"
+    o.after := "b/"
+    o.binary := true
+    o.whole_ids := true
+    alloc was := colours.is_on("diff")
+    colours.stop("diff")
+    alloc text := cmd.caught(proc() { for c in changes.between_trees(old, new, paths.everything()) { patch.put(c, o) } })
+    colours.st.on["diff"] := was
+    if not carry(text, WAYS["discard"], false) { say.die("Cannot remove worktree changes") }
+}
+
+# --- changing a part ----------------------------------------------------------------------------------------
+
+# Lets the user change it in an editor. False if nothing came of it.
+proc edit(f, at, way) {
+    alloc p := f.parts[at]
+    alloc path := repo.file("addp-hunk-edit.diff")
+    alloc old := p.lines
+    alloc mark := message.sign()
+    alloc [gone, new] := way.back ? ["+", "-"] : ["-", "+"]
+    loop true {
+        alloc h := file_open(path, "wb")
+        try {
+            file_write(h, string_bytes(f"{mark} This part of the change can be changed here before it is {way.doing}.\n{title_of(p)}\n"))
+            for l in p.lines { file_write(h, l) }
+            file_write(h, string_bytes(f"{mark} ---\n{mark} A line with '{gone}' that is to stay as it is: put a blank in place of the '{gone}'.\n{mark} A line with '{new}' that is not wanted: delete it.\n{mark} Lines that begin with {mark} are left out.\n{mark} Delete all lines, and this part is as it was before.\n"))
+        } finally { file_close(h) }
+        if message.edit(path, message.editor()) {
+            alloc lines := []
+            for l in patch.split(packs.whole(path)) {
+                if l[0] == ascii(mark) or is_title(l) { continue }
+                # editors take the blank away from an empty line
+                append(lines, l[0] == 10 ? string_bytes(" \n") : l)
+            }
+            if length(lines) == 0 { return false }
+            p.lines := lines
+            p.shown := none
+            alloc was := p.use
+            p.use := true
+            alloc text := patch_of(f, way)
+            p.use := was
+            if text != none and fits(text, way, way.files ? false : true, 0) { return true }
+            say.error(f"'git apply{way.files ? "" : " --cached"}' failed")
+            p.lines := old
+        }
+        alloc said := ""
+        loop said == "" or not (said[0] in ["y", "Y", "n", "N"]) {
+            said := answer("Your edited hunk does not apply. Edit again (saying \"no\" discards!) [y/n]? ", true)
+            if said == none { return false }
+            said := repo.trimmed(said)
+        }
+        if said[0] == "n" or said[0] == "N" { return false }
+    }
+}
+
+# --- making the changes ----------------------------------------------------------------------------------------
+
+# What was chosen, as a patch, or none when that is nothing. Two parts that
+# stand next to each other have lines in common.
+proc patch_of(f, way) {
+    alloc hunks := []
+    alloc is_any := false
+    alloc with_modes := false
+    alloc side := way.back ? 1 : 0
+    for p in f.parts {
+        if p.use != true { continue }
+        is_any := true
+        if p.kind == "mode" { with_modes := true }
+        if length(p.lines) == 0 { continue }
+        alloc from := way.back ? p.b : p.a
+        alloc last := length(hunks) == 0 ? none : hunks[length(hunks) - 1]
+        alloc lines := p.lines
+        if last != none and from < last.from + counted(last.lines)[side] {
+            alloc n := last.from + counted(last.lines)[side] - from
+            alloc i := 0
+            loop n > 0 and i < length(lines) {
+                if lines[i][0] == 32 { n -= 1 } elif lines[i][0] != 92 { return none }
+                i += 1
+            }
+            last.lines := [*last.lines, *lines[i:]]
+        } else { append(hunks, {from: from, lines: [*lines]}) }
+    }
+    if not is_any { return none }
+    alloc out := []
+    for i, l in f.head {
+        if length(hunks) == 0 and f.kind == "hunk" and i > 0 { break }
+        append(out, l)
+        if i == 0 and with_modes { out := [*out, *f.modes] }
+    }
+    alloc more := 0
+    for h in hunks {
+        alloc [a, b] := counted(h.lines)
+        alloc at := way.back ? [h.from - more, h.from] : [h.from, h.from + more]
+        append(out, string_bytes(f"@@ -{patch.place(at[0] + 1, a)} +{patch.place(at[1] + 1, b)} @@\n"))
+        out := [*out, *h.lines]
+        more += b - a
+    }
+    return joined(out)
+}
+
+proc joined(list) {
+    alloc size := 0
+    for b in list { size += length(b) }
+    alloc out := bytes_repeat(0, size)
+    alloc at := 0
+    for b in list {
+        bytes_copy(b, 0, out, at, length(b))
+        at += length(b)
+    }
+    return out
+}
+
+proc settings(way, cached) {
+    alloc o := applying.usual()
+    o.cached := cached
+    o.reverse := way.back
+    o.blanks := "nowarn"
+    o.prefix := ""                     # the names begin at the root, wherever the user is
+    return o
+}
+
+proc fits(text, way, cached, loud) {
+    alloc o := settings(way, cached)
+    o.loud := loud
+    alloc a := applying.Applier(o, {faults: 0, mended: 0})
+    try {
+        index.load()
+        a.add(text, "")
+        return a.check()
+    } except e {
+        if loud >= 0 { say.error(cmd.why(e)) }
+        return false
+    }
+}
+
+proc carry(text, way, save) {
+    alloc into_index := way.index
+    if way.index and way.files and not fits(text, way, true, 0) {
+        if not fits(text, way, false, 0) { return false }
+        wrong("The selected hunks do not apply to the index!")
+        alloc said := answer("Apply them to the worktree anyway? ", true) ?? ""
+        if said == "" or not (said[0] in ["y", "Y"]) {
+            wrong("Nothing was applied.\n")
+            return false
+        }
+        into_index := false
+    }
+    alloc lock := none
+    if into_index and save {
+        lock := index.take_lock()
+        index.forget()
+        index.load()
+    }
+    alloc good := true
+    for cached in [*(into_index ? [true] : []), *(way.files ? [false] : [])] {
+        alloc a := applying.Applier(settings(way, cached), {faults: 0, mended: 0})
+        a.add(text, "")
+        if a.check() { a.write() } else { good := false }
+    }
+    if lock != none { if good { index.save(lock, work.still_same) } else { locks.drop(lock) } }
+    if not good { say.error("'git apply" + (into_index ? " --cached" : "") + "' failed") }
+    return good
+}
+
+# All changes as one patch, for the user to change in an editor (`add -e`).
+proc whole_in_editor(list) {
+    alloc path := repo.file("ADD_EDIT.patch")
+    colours.stop("diff")
+    alloc o := patch.usual()
+    o.before := "a/"
+    o.after := "b/"
+    o.context := 7
+    locks.plain(path, cmd.caught(proc() { for c in list { if c.status != "U" { patch.put(c, o) } } }))
+    if not message.edit(path, message.editor()) { say.die("editing patch failed") }
+    alloc text := packs.whole(path)
+    if length(text) == 0 { say.die("Empty patch. Aborted.") }
+    alloc how := settings(WAYS["stage"], true)
+    how.recount := true
+    how.blanks := "warn"
+    if applying.run([[text, path]], how, none) != 0 { say.die(f"could not apply '{path}'") }
+    file_remove(path)
+}

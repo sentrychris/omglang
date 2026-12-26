@@ -1,0 +1,399 @@
+;;;omg
+
+# tools/git/commands/tools.omg: difftool, mergetool
+#
+# Changes and conflicts, looked at with a program of the user's choice.
+
+import "../../unix/lib/cmd.omg" as cmd
+import "../changes.omg" as changes
+import "../choosing.omg" as choosing
+import "../config.omg" as config
+import "../difference.omg" as by_file
+import "../index.omg" as index
+import "../locks.omg" as locks
+import "../merging.omg" as merging
+import "../modes.omg" as modes
+import "../options.omg" as options
+import "../outer.omg" as outer
+import "../patch.omg" as patch
+import "../paths.omg" as paths
+import "../programs.omg" as programs
+import "../repo.omg" as repo
+import "../say.omg" as say
+import "../store.omg" as store
+import "../work.omg" as work
+import "difference.omg" as difference
+
+alloc DIFF := "difftool [-d | --dir-diff] [-t <tool> | -x <command> | -g] [-y | --prompt] [--symlinks]\n    [--trust-exit-code] [--tool-help] [<options of git diff>] [<commit> [<commit>]] [--] [<path>...]"
+alloc MERGE := "mergetool [-t <tool> | -g] [-y | --prompt] [-O <file>] [--tool-help] [<file>...]"
+
+# What the user can give with -t.
+proc tool_help(kind) {
+    alloc here := []
+    alloc away := []
+    for name in cmd.sorted(dict_keys(programs.KNOWN), proc(a, b) { return a < b }) {
+        alloc p := programs.find(name, kind)
+        if p == none { continue }
+        alloc about := has_key(p, "own") and p.own != none ? "as you have set it up" : programs.KNOWN[name].about + (programs.KNOWN[name].window ? " (needs a desktop)" : "")
+        append(p.file == none or p.file == "" or programs.is_here(p.file) ? here : away, f"    {patch.padded_after(name, 12)}{about}")
+    }
+    cmd.line(f"These programs can be given with `git {kind}tool --tool=<tool>`:\n{list_join(here, "\n")}")
+    if length(away) > 0 { cmd.line(f"\nGit knows these too, but they are not installed here:\n{list_join(away, "\n")}") }
+    cmd.line(f"\nAny other one: git config {kind}tool.<name>.cmd '<command>', with \"$LOCAL\", \"$REMOTE\"" + (kind == "merge" ? ", \"$BASE\"\nand \"$MERGED\" for the files" : "\nfor the files"))
+}
+
+# The program that is meant: the one on the command line, the one in the
+# settings, or one that is there. {tool: as programs.find gives it, guessed}
+proc choose(given, gui, kind) {
+    alloc name := given
+    if name == none and gui { name := config.get(kind == "diff" ? "diff.guitool" : "merge.guitool", none) }
+    if name == none { name := kind == "diff" ? config.get("diff.tool", config.get("merge.tool", none)) : config.get("merge.tool", none) }
+    alloc guessed := name == none
+    if guessed {
+        name := programs.guess(kind)
+        if name == none { say.die(f"no program is set up for this: git config {kind}.tool <tool>, see git {kind}tool --tool-help") }
+        say.err(f"No {kind}.tool is set up, so {name} is taken. See `git {kind}tool --tool-help`.\n")
+    }
+    alloc p := programs.find(name, kind)
+    if p == none { say.die(f"unknown {kind} tool '{name}'") }
+    if p.file != none and p.file != "" { if not programs.is_here(p.file) { say.die(f"the {kind} tool {name} is not here as '{p.file}'") } }
+    return {tool: p, guessed: guessed}
+}
+
+proc wants_window(o, kind) {
+    alloc said := config.small(config.get(f"{kind}tool.guidefault", kind == "diff" ? config.get("mergetool.guidefault", "false") : "false"))
+    return o ?? (said == "auto" ? (env_get("DISPLAY") ?? "") != "" : config.truth(said) == true)
+}
+
+# Starts it with the files {LOCAL, REMOTE, BASE, MERGED}. Returns its code.
+proc start(p, places, env) {
+    if p.own != none { return outer.shell(p.own, {**env, **places}) }
+    alloc list := has_key(places, "BASE") and places["BASE"] != "" ? p.words : p.two
+    alloc words := []
+    for w in list {
+        for name in ["LOCAL", "REMOTE", "BASE", "MERGED"] { w := store.replaced(w, name, places[name]) }
+        append(words, w)
+    }
+    return p.file == "" ? outer.run(config.get("core.editor", none) ?? env_get("VISUAL") ?? env_get("EDITOR") ?? "vi", words, env) : outer.exec(p.file, words, env)
+}
+
+# --- difftool ----------------------------------------------------------------------------------------
+
+proc difftool(words) {
+    alloc s := {given: none, extra: none, gui: none, prompt: none, whole: false, links: none, trust: none}
+    alloc rest := []
+    alloc i := 0
+    loop i < length(words) {
+        alloc w := words[i]
+        proc value(short, long) {
+            if w == short or w == long {
+                i += 1
+                if i >= length(words) { say.die(f"option `{long[2:]}' requires a value") }
+                return words[i]
+            }
+            if length(w) > 2 and w[:2] == short { return w[2:] }
+            return w[:length(long) + 1] == long + "=" ? w[length(long) + 1:] : none
+        }
+        if w == "--" {
+            rest := [*rest, *words[i:]]
+            break
+        }
+        alloc tool := value("-t", "--tool")
+        alloc extra := tool == none ? value("-x", "--extcmd") : none
+        if tool != none { s.given := tool } elif extra != none { s.extra := extra } else {
+            match w {
+                case "-h" { options.print_usage(DIFF) }
+                case "--tool-help" { return tool_help("diff") }
+                case "-d" { s.whole := true }
+                case "--dir-diff" { s.whole := true }
+                case "-g" { s.gui := true }
+                case "--gui" { s.gui := true }
+                case "--no-gui" { s.gui := false }
+                case "-y" { s.prompt := false }
+                case "--no-prompt" { s.prompt := false }
+                case "--prompt" { s.prompt := true }
+                case "--symlinks" { s.links := true }
+                case "--no-symlinks" { s.links := false }
+                case "--trust-exit-code" { s.trust := true }
+                case "--no-trust-exit-code" { s.trust := false }
+                else { append(rest, w) }
+            }
+        }
+        i += 1
+    }
+    if s.given == "" { say.die("no <tool> given for --tool=<tool>") }
+    if s.extra == "" { say.die("no <cmd> given for --extcmd=<cmd>") }
+    alloc files := false
+    for w in rest { if w == "--no-index" { files := true } elif w == "--" { break } }
+    if not repo.find() and not files { say.die("difftool needs a repository, or --no-index with two files") }
+    alloc trust := s.trust ?? config.yes("difftool.trustexitcode", false)
+    alloc asks := s.prompt ?? config.yes("difftool.prompt", config.yes("mergetool.prompt", true))
+    outer.st.all := proc(list) {
+        list := [c for c in list if c.status != "U"]
+        if length(list) == 0 { return none }
+        alloc p := s.extra != none ? {name: s.extra, own: s.extra + " \"$LOCAL\" \"$REMOTE\"", file: none} : choose(s.given, wants_window(s.gui, "diff"), "diff").tool
+        if s.whole { folders(list, p, s) } else { one_by_one(list, p, asks, trust) }
+    }
+    difference.diff(rest)
+}
+
+proc one_by_one(list, p, asks, trust) {
+    for i, c in list {
+        if asks {
+            cmd.text(f"\nViewing ({i + 1}/{length(list)}): '{c.path}'\n")
+            alloc said := choosing.answer(f"Launch '{p.name}' [Y/n]? ", false)
+            if said == none { return none }
+            if config.small(said[:1]) == "n" { continue }
+        }
+        alloc places := {"LOCAL": outer.old_side(c), "REMOTE": outer.new_side(c), "MERGED": c.path, "BASE": c.path}
+        alloc code := start(p, places, {GIT_DIFF_PATH_COUNTER: f"{i + 1}", GIT_DIFF_PATH_TOTAL: f"{length(list)}"})
+        outer.clean()
+        # from 126 on the program was not even started
+        if code != 0 and (trust or code >= 126) { say.die(f"the diff tool ended with code {code}, stopping at {c.path}") }
+    }
+}
+
+# Two folders with everything that has changed, for one look at all of it.
+proc folders(list, p, s) {
+    alloc top := outer.folder("git-difftool")
+    alloc left := top + "/left/"
+    alloc right := top + "/right/"
+    make_dir(left)
+    make_dir(right)
+    alloc links := s.links ?? config.yes("core.symlinks", true)
+    alloc copies := []                 # [path, content]: files of the user that were copied
+    proc put(dir, path, mode, id, b) {
+        alloc whole := dir + path
+        make_dir(repo.above(whole))
+        if mode == modes.OTHER { b := string_bytes(f"Subproject commit {id}\n") }
+        b := outer.as_file(path, mode, id, b)
+        locks.plain(whole, b)
+        if mode == modes.PROGRAM { chmod(whole, 0o755) }
+        return b
+    }
+    for c in list {
+        if c.old_mode != 0 { put(left, c.from, c.old_mode, c.old, c.old_mode == modes.OTHER ? none : changes.old_content(c)) }
+        if c.new_mode == 0 { continue }
+        alloc id := changes.new_id(c)
+        if c.new_mode != modes.OTHER and modes.is_file(c.new_mode) and (c.work or outer.is_in_work(c.path, c.new_mode, id)) {
+            # what the user changes there is to be changed here
+            alloc whole := repo.in_work(c.path)
+            if links {
+                make_dir(repo.above(right + c.path))
+                make_link(whole, right + c.path)
+            } else {
+                alloc b := cmd.needed(whole)
+                make_dir(repo.above(right + c.path))
+                locks.plain(right + c.path, b)
+                if c.new_mode == modes.PROGRAM { chmod(right + c.path, 0o755) }
+                append(copies, [c.path, b])
+            }
+        } else { put(right, c.path, c.new_mode, id, c.new_mode == modes.OTHER ? none : changes.new_content(c)) }
+    }
+    alloc code := start(p, {"LOCAL": left, "REMOTE": right, "MERGED": right, "BASE": ""}, {GIT_DIFFTOOL_DIRDIFF: "true"})
+    for [path, before] in copies {
+        alloc now := none
+        try { now := cmd.needed(right + path) } except e { continue }
+        if now == before { continue }
+        if cmd.needed(repo.in_work(path)) == before {
+            alloc h := file_open(repo.in_work(path), "wb")
+            file_write(h, now)
+            file_close(h)
+        } else {
+            say.warning(f"'{path}' was changed here and in '{right + path}'. It stays as it is here, and the folder stays too.")
+            outer.st.dirs := []
+        }
+    }
+    outer.clean()
+    if code != 0 { cmd.st.code := code }
+}
+
+# --- mergetool ---------------------------------------------------------------------------------------
+
+proc mergetool(words) {
+    repo.need_work()
+    alloc o := options.read(words, "t,tool= tool-help g,gui y prompt O=", MERGE)
+    if o.tool_help == true { return tool_help("merge") }
+    index.load()
+    alloc spec := paths.read(o.rest)
+    alloc list := []
+    for path in index.merging() { if paths.fits(spec, path) { append(list, path) } }
+    if length(list) == 0 {
+        cmd.line("No files need merging")
+        return none
+    }
+    alloc order := o.O ?? config.get("diff.orderfile", none)
+    if order != none { list := by_file.in_order(list, order, proc(p) { return p }) }
+    alloc c := choose(o.tool, wants_window(o.gui, "merge"), "merge")
+    alloc asks := o.y == true ? false : o.prompt ?? (config.truth(config.get("mergetool.prompt", c.guessed ? "true" : "false")) == true)
+    cmd.line("Merging:\n" + list_join([patch.name(p) for p in list], "\n"))
+    alloc failed := false
+    for i, path in list {
+        cmd.line("")
+        alloc how := merge_one(path, c.tool, asks)
+        if how == "done" { continue }
+        failed := true
+        if how == "stop" { break }
+        if i + 1 < length(list) and not is_yes("Go on with the other files [y/n]? ") { break }
+    }
+    if failed { cmd.st.code := 1 }
+}
+
+# Asks until it is yes or no. The end of the input is no.
+proc is_yes(question) {
+    loop true {
+        alloc said := choosing.answer(question, false)
+        if said == none { return false }
+        alloc c := config.small(said[:1])
+        if c == "y" { return true }
+        if c == "n" { return false }
+    }
+}
+
+# Asks for one of the letters, none at the end of the input.
+proc letter(question, letters) {
+    loop true {
+        alloc said := choosing.answer(question, false)
+        if said == none { return none }
+        alloc c := config.small(said[:1])
+        if c != "" and c in letters { return c }
+    }
+}
+
+# "done", "failed" or "stop".
+proc merge_one(path, tool, asks) {
+    index.forget()
+    alloc a := index.at_stage(path, 2)
+    alloc b := index.at_stage(path, 3)
+    alloc base := index.at_stage(path, 1)
+    proc told(kind) {
+        cmd.line(f"{kind} conflict in '{path}':")
+        cmd.line("  here ({local}): " + about(a, base))
+        cmd.line("  from there ({remote}): " + about(b, base))
+    }
+    if a == none and b == none { return "failed" }
+    for e in [a, b] { if e != none { if e.mode == modes.OTHER { return choose_side(path, a, b, "Submodule", told) } } }
+    if a == none or b == none {
+        told("Deletion")
+        alloc said := letter(base == none ? "Keep the (c)reated file, (d)elete it, or (a)bort? " : "Keep the (m)odified file, (d)elete it, or (a)bort? ", base == none ? ["c", "d", "a"] : ["m", "d", "a"])
+        if said == none or said == "a" { return "stop" }
+        if said == "d" {
+            work.remove(path)
+            settle(path, none)
+            return "done"
+        }
+        # the file itself may have been changed since
+        if work.info(path) == none { work.write(index.entry(path, (a ?? b).mode, (a ?? b).id, 0)) }
+        settle(path, a ?? b)
+        return "done"
+    }
+    if a.mode == modes.LINK or b.mode == modes.LINK { return choose_side(path, a, b, "Link", told) }
+    told("Merge")
+    if asks { if choosing.answer(f"Return starts {tool.name}: ", false) == none { return "stop" } }
+    return with_tool(path, tool, a, b, base)
+}
+
+proc about(e, base) {
+    if e == none { return "deleted" }
+    if e.mode == modes.LINK { return f"a link to '{bytes_to_string(store.read(e.id, "blob"))}'" }
+    if e.mode == modes.OTHER { return f"commit {e.id} of a submodule" }
+    return base == none ? "a new file" : base.id == e.id ? "the file as it was" : "a changed file"
+}
+
+# Something of which only one side can stay.
+proc choose_side(path, a, b, kind, told) {
+    told(kind)
+    alloc said := letter("Take the one from (l)ocal or from (r)emote, or (a)bort? ", ["l", "r", "a"])
+    if said == none or said == "a" { return "stop" }
+    alloc e := said == "l" ? a : b
+    if e == none {
+        work.remove(path)
+        settle(path, none)
+        return "done"
+    }
+    if e.mode == modes.OTHER {
+        alloc lock := index.take_lock()
+        index.forget()
+        index.load()
+        index.put(index.entry(path, e.mode, e.id, 0))
+        index.save(lock, work.still_same)
+        return "done"
+    }
+    work.write(index.entry(path, e.mode, e.id, 0))
+    settle(path, e)
+    return "done"
+}
+
+# The index takes the file as it is now, or that it is gone.
+proc settle(path, e) {
+    alloc lock := index.take_lock()
+    index.forget()
+    index.load()
+    if e == none { index.remove(path) } else { work.put_into_index(path, work.info(path), e) }
+    index.save(lock, work.still_same)
+}
+
+proc with_tool(path, tool, a, b, base) {
+    alloc whole := repo.in_work(path)
+    if work.info(path) == none { work.write(index.entry(path, a.mode, a.id, 0)) }
+    # "dir/name.txt" gets the neighbours "dir/name_LOCAL_123.txt" and so on, so
+    # that a program sees what kind of file it is
+    alloc name := repo.last_part(path)
+    alloc dot := length(name) - 1
+    loop dot > 0 and name[dot] != "." { dot -= 1 }
+    alloc stem := dot > 0 ? name[:dot] : name
+    alloc end := dot > 0 ? name[dot:] : ""
+    alloc apart := config.yes("mergetool.writetotemp", false)
+    alloc dir := apart ? outer.folder("git-mergetool") + "/" : "./" + path[:length(path) - length(name)]
+    proc place(what) { return f"{dir}{stem}_{what}_{getpid()}{end}" }
+    alloc places := {"LOCAL": place("LOCAL"), "REMOTE": place("REMOTE"), "BASE": place("BASE"), "MERGED": path}
+    alloc backup := place("BACKUP")
+    proc file(p) { return apart ? p : repo.in_work(p) }
+    alloc before := cmd.needed(whole)
+    locks.plain(file(backup), before)
+    alloc texts := [base == none ? to_bytes([]) : store.read(base.id, "blob"), store.read(a.id, "blob"), store.read(b.id, "blob")]
+    if config.yes(f"mergetool.{tool.name}.hideresolved", config.yes("mergetool.hideresolved", false)) {
+        # what both sides agree on, or only one has touched, is the same in both
+        alloc sides := [merging.texts_merged(path, texts, ["", "", ""], {**merging.usual(), favour: side}, 0).text for side in ["ours", "theirs"]]
+        texts := [texts[0], *sides]
+    }
+    for i, what in ["BASE", "LOCAL", "REMOTE"] {
+        alloc e := [base ?? a, a, b][i]
+        locks.plain(file(places[what]), outer.as_file(path, e.mode, e.id, texts[i]))
+    }
+    alloc old := file_info(whole)
+    alloc shown := base == none and tool.own == none ? {**places, "BASE": ""} : places
+    alloc code := start(tool, shown, {})
+    alloc trusted := config.yes(f"mergetool.{tool.name}.trustexitcode", tool.trusted)
+    # many programs say nothing with their code: then the file tells
+    alloc good := trusted ? code == 0 : code < 126
+    if good and not trusted {
+        alloc now := none
+        try { now := file_info(whole) } except e { }
+        alloc touched := now != none
+        if now != none { touched := now.mtime != old.mtime or now.size != old.size or cmd.needed(whole) != before }
+        good := touched or is_yes(f"'{path}' was not changed. Is the merge done [y/n]? ")
+    }
+    alloc keep := config.yes("mergetool.keeptemporaries", false)
+    if not good {
+        say.err(f"The merge of {path} did not work out\n")
+        # as it was before
+        if work.info(path) == none or cmd.needed(whole) != before {
+            alloc h := file_open(whole, "wb")
+            file_write(h, before)
+            file_close(h)
+        }
+        if not keep { for what in ["BASE", "LOCAL", "REMOTE"] { drop(file(places[what])) } }
+        drop(file(backup))
+        outer.clean()
+        return "failed"
+    }
+    if config.yes("mergetool.keepbackup", true) { locks.plain(whole + ".orig", before) }
+    drop(file(backup))
+    for what in ["BASE", "LOCAL", "REMOTE"] { drop(file(places[what])) }
+    outer.clean()
+    settle(path, a)
+    return "done"
+}
+
+proc drop(path) { try { file_remove(path) } except e { } }

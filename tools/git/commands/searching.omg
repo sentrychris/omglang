@@ -1,0 +1,595 @@
+;;;omg
+
+# tools/git/commands/searching.omg: grep
+
+import "../../unix/lib/cmd.omg" as cmd
+import "../../unix/lib/pattern.omg" as pattern
+import "../along.omg" as along
+import "../attributes.omg" as attributes
+import "../colours.omg" as colours
+import "../config.omg" as config
+import "../files.omg" as files
+import "../ignored.omg" as ignored
+import "../index.omg" as index
+import "../modes.omg" as modes
+import "../names.omg" as names
+import "../options.omg" as options
+import "../packs.omg" as packs
+import "../patch.omg" as patch
+import "../paths.omg" as paths
+import "../repo.omg" as repo
+import "../say.omg" as say
+import "../store.omg" as store
+import "../submodules.omg" as submodules
+import "../trees.omg" as trees
+import "../words.omg" as words_of
+import "../work.omg" as work
+
+alloc USAGE := "grep [<options>] [-e] <pattern> [<rev>...] [[--] <path>...]"
+
+alloc OPTIONS := "cached index untracked exclude-standard recurse-submodules v,invert-match i,ignore-case w,word-regexp a,text textconv I r,recursive max-depth= " +
+    "E,extended-regexp G,basic-regexp F,fixed-strings P,perl-regexp n,line-number column h H full-name l,files-with-matches name-only L,files-without-match z,null o,only-matching c,count color: " +
+    "break heading C,#,context= B,before-context= A,after-context= threads= tree-name= p,show-function W,function-context f= e= and or not ( ) q,quiet all-match O: m,max-count="
+
+# Words that take the next one, so that "(" behind them is no bracket.
+alloc TAKES := ["-e", "-f", "-m", "-A", "-B", "-C", "-O"]
+
+proc grep(words) {
+    # brackets stand alone, and belong to the patterns
+    alloc list := []
+    for i, w in words { append(list, (w == "(" or w == ")") and not (i > 0 and words[i - 1] in TAKES) ? "--" + w : w) }
+    alloc o := options.read_first(list, OPTIONS, USAGE)
+    alloc rest := [w == "--(" or w == "--)" ? w[2:] : w for w in o.rest]
+    if o.index != false { repo.need() } else { repo.find() }
+    alloc deep := o.index != false and along.way(o.recurse_submodules, "submodule.recurse") == "yes"
+    if deep and o.untracked == true { say.die("--untracked not supported with --recurse-submodules") }
+
+    alloc s := {o: o, any: false, found: false, again: none}
+    s.fold := o.ignore_case == true
+    s.kind := kind_of(o)
+    alloc terms := terms_of(o)
+    alloc alone := []
+    if length(terms) == 0 {
+        if length(rest) > 0 and rest[0] == "--" { rest := rest[1:] }
+        if length(rest) == 0 { say.die("no pattern given") }
+        terms := [["is", lines_in(string_bytes(rest[0]))]]
+        alone := ["-e", rest[0]]
+        rest := rest[1:]
+    }
+    s.tree := tree_of(terms)
+    s.plain := s.tree[0] == "is" and o.invert_match != true
+    s.texts := []
+    all_texts(s.tree, s.texts)
+    s.re := compiled(s, s.texts, false)
+    # for a look at all of a text at once, which may find more but not less
+    s.quick := compiled(s, s.texts, true)
+    compile_all(s, s.tree)
+
+    s.number := o.line_number ?? config.yes("grep.linenumber", false)
+    s.column := o.column ?? config.yes("grep.column", false)
+    s.names := o.H != false and o.h != true
+    for g in o.given { if g[0] == "h" { s.names := not g[1] } elif g[0] == "H" { s.names := g[1] } }
+    s.whole_names := o.full_name ?? config.yes("grep.fullname", false)
+    s.list := o.files_with_matches == true or o.name_only == true
+    s.list_none := o.files_without_match == true
+    alloc around := o.context == none or o.context == false ? 0 : options.number(o.context, "context")
+    s.before := o.before_context == none ? around : options.number(o.before_context, "before-context")
+    s.after := o.after_context == none ? around : options.number(o.after_context, "after-context")
+    s.most := o.max_count == none ? -1 : options.number(o.max_count, "max-count")
+    s.function := o.function_context == true
+    s.around := s.before > 0 or s.after > 0 or s.function
+    if o.only_matching == true and o.invert_match != true { s.around := false }
+    colours.start("grep", o.color == true ? "always" : o.color == false ? "never" : o.color)
+    s.matched := colours.is_on("grep") or o.only_matching == true or s.column
+
+    if deep { s.again := [*again(o, terms), *alone] }
+
+    # names of commits and trees, then paths
+    alloc starts := []
+    alloc dash := false
+    for i, w in rest { if w == "--" { dash := true } }
+    loop length(rest) > 0 and rest[0] != "--" and o.untracked != true {
+        alloc id := repo.st.dir == none ? none : names.find(rest[0], "tree")
+        if id == none {
+            if dash { say.die(f"unable to resolve revision: {rest[0]}") }
+            break
+        }
+        append(starts, [rest[0], id])
+        rest := rest[1:]
+    }
+    if length(rest) > 0 and rest[0] == "--" { rest := rest[1:] } elif not dash {
+        for w in rest { if not exists(w) and w[:1] != ":" and str_find(w, "*") < 0 { names.unknown(w) } }
+    }
+    if o.index == false and (o.cached == true or length(starts) > 0) { say.die("options '--no-index' and '--cached' cannot be used together") }
+    if o.untracked == true and o.cached == true { say.die("options '--untracked' and '--cached' cannot be used together") }
+    s.spec := paths.read_near(rest)
+    s.deep := o.max_depth == none ? -1 : options.number(o.max_depth, "max-depth")
+    s.tops := length(rest) == 0 ? [repo.st.prefix] : [top_of(p) for p in s.spec.items]
+
+    if o.index == false { below(s, rest) } elif length(starts) > 0 {
+        for [name, id] in starts { in_tree(s, name, id) }
+    } else {
+        if o.cached != true { repo.need_work() }
+        index.load()
+        alloc last := none
+        alloc more := []
+        if o.untracked == true {
+            if o.exclude_standard == false { ignored.only_extra(none) }
+            more := [p for p in files.others(s.spec, {all: true, ignored: "", empty: false}).new if deep_enough(s, p) and p[length(p) - 1] != "/"]
+        }
+        alloc next := 0
+        for e in index.list() {
+            loop next < length(more) and more[next] < e.path {
+                in_file(s, more[next])
+                next += 1
+            }
+            if deep and e.mode == modes.OTHER and e.stage == 0 { in_other(s, e.path, [], "") }
+            if not modes.is_plain(e.mode) or e.path == last or not wanted(s, e.path) { continue }
+            if o.cached != true and (e.bits & index.SKIP) != 0 { continue }
+            if o.cached == true or (e.bits & index.UNCHANGED) != 0 {
+                if e.stage != 0 { continue }
+                search(s, e.path, "", store.read(e.id, "blob"))
+            } else { in_file(s, e.path) }
+            last := e.path
+        }
+        for p in more[next:] { in_file(s, p) }
+    }
+    cmd.st.code := s.found ? 0 : 1
+}
+
+proc exists(word) {
+    try { return file_info(repo.whole(word)) != none } except e { return false }
+}
+
+proc top_of(p) { return p.path }
+
+proc wanted(s, path) { return (s.spec.all or paths.fits(s.spec, path)) and deep_enough(s, path) }
+
+# --max-depth: how many folders below what was named.
+proc deep_enough(s, path) {
+    if s.deep < 0 { return true }
+    path := repo.st.above + path
+    for top in s.tops {
+        if path[:length(top)] != top { continue }
+        alloc rest := path[length(top):]
+        if rest[:1] == "/" { rest := rest[1:] }
+        alloc n := 0
+        for c in rest { if c == "/" { n += 1 } }
+        if n <= s.deep { return true }
+    }
+    return false
+}
+
+# === what is looked for =====================================================================
+
+proc kind_of(o) {
+    alloc kind := none
+    for g in o.given { if g[0] in ["extended-regexp", "basic-regexp", "fixed-strings", "perl-regexp"] { kind := g[1] ? g[0] : none } }
+    if kind != none { return kind == "extended-regexp" or kind == "perl-regexp" ? "extended" : kind == "basic-regexp" ? "basic" : "fixed" }
+    alloc said := config.small(config.get("grep.patterntype", "default"))
+    if said == "default" or said == "" { return config.yes("grep.extendedregexp", false) ? "extended" : "basic" }
+    return said == "perl" ? "extended" : said
+}
+
+proc lines_in(b) {
+    alloc out := []
+    alloc from := 0
+    for i, c in b { if c == 10 {
+        append(out, b[from:i])
+        from := i + 1
+    } }
+    append(out, b[from:])
+    return out
+}
+
+# The patterns with the words between them, as they came.
+proc terms_of(o) {
+    alloc out := []
+    for [name, value] in o.given {
+        match name {
+            case "e" { append(out, ["is", lines_in(string_bytes(value))]) }
+            case "f" {
+                alloc b := none
+                try { b := value == "-" ? cmd.all_of("-") : packs.whole(repo.whole(value)) } except e { say.die(f"cannot open '{value}': {cmd.why(e)}") }
+                append(out, ["is", cmd.lines_of(b)])
+            }
+            case "and" { append(out, ["and"]) }
+            case "or" { append(out, ["or"]) }
+            case "not" { append(out, ["not"]) }
+            case "(" { append(out, ["("]) }
+            case ")" { append(out, [")"]) }
+        }
+    }
+    return out
+}
+
+# "not" holds closest, then "and"; "or" may be left out.
+proc tree_of(terms) {
+    alloc p := {at: 0}
+    proc next() { return p.at < length(terms) ? terms[p.at][0] : "" }
+    alloc any := {of: none}
+    proc one() {
+        match next() {
+            case "is" {
+                p.at += 1
+                return terms[p.at - 1]
+            }
+            case "not" {
+                p.at += 1
+                if next() == "" { say.die("--not not followed by pattern expression") }
+                return ["not", one()]
+            }
+            case "(" {
+                p.at += 1
+                alloc of := any.of
+                alloc x := of()
+                if next() != ")" { say.die("unmatched parenthesis") }
+                p.at += 1
+                return x
+            }
+        }
+        say.die(p.at == 0 or next() == "" ? "incomplete pattern expression group" : "not a pattern expression " + next())
+    }
+    proc both() {
+        alloc x := one()
+        loop next() == "and" {
+            p.at += 1
+            if next() == "" { say.die("--and not followed by pattern expression") }
+            x := ["and", x, one()]
+        }
+        return x
+    }
+    any.of := proc() {
+        alloc list := [both()]
+        loop next() != "" and next() != ")" {
+            if next() == "or" { p.at += 1 }
+            append(list, both())
+        }
+        # patterns side by side are looked for together
+        alloc texts := []
+        alloc other := []
+        for x in list { if x[0] == "is" { texts := [*texts, *x[1]] } else { append(other, x) } }
+        if length(other) == 0 { return ["is", texts, list] }
+        return ["or", length(texts) == 0 ? other : [["is", texts], *other], list]
+    }
+    alloc of := any.of
+    alloc x := of()
+    if p.at < length(terms) { say.die("incomplete pattern expression group") }
+    return x
+}
+
+proc all_texts(x, out) {
+    match x[0] {
+        case "is" { for t in x[1] { append(out, t) } }
+        case "or" { for y in x[1] { all_texts(y, out) } }
+        case "and" {
+            all_texts(x[1], out)
+            all_texts(x[2], out)
+        }
+        case "not" { }
+    }
+}
+
+proc compiled(s, texts, lines) {
+    if length(texts) == 0 { return none }
+    alloc ways := {extended: s.kind == "extended", fixed: s.kind == "fixed", fold: s.fold, words: s.o.word_regexp == true and not lines}
+    if lines { ways["lines"] := true }
+    try { return pattern.compile(texts, ways) } except e {
+        alloc text := f"{e}"
+        say.die(f"command line, '{bytes_to_string(texts[0])}': {text[str_find(text, ": ") + 2:]}")
+    }
+}
+
+alloc made := {}                       # the parts of the tree with their expressions
+
+proc compile_all(s, x) {
+    match x[0] {
+        case "is" { append(x, compiled(s, x[1], false)) }
+        case "or" { for y in x[1] { compile_all(s, y) } }
+        case "and" {
+            compile_all(s, x[1])
+            compile_all(s, x[2])
+        }
+        case "not" { compile_all(s, x[1]) }
+    }
+    if s.o.all_match == true and length(x) > 2 and (x[0] == "is" or x[0] == "or") and not has_key(made, "all") {
+        # each of them has to be somewhere in the file
+        alloc list := x[2]
+        made["all"] := []
+        for y in list {
+            if y[0] == "is" { append(made["all"], ["is", y[1], compiled(s, y[1], false)]) } else { append(made["all"], y) }
+        }
+    }
+}
+
+proc holds(x, line) {
+    match x[0] {
+        case "is" { return pattern.found(x[length(x) - 1], line) }
+        case "not" { return not holds(x[1], line) }
+        case "and" { return holds(x[1], line) and holds(x[2], line) }
+        case "or" {
+            for y in x[1] { if holds(y, line) { return true } }
+            return false
+        }
+    }
+}
+
+# === where ==================================================================================
+
+proc in_file(s, path) {
+    alloc about := work.info(path)
+    if about == none { return none }
+    if about.kind != "file" { return none }
+    alloc b := none
+    try { b := packs.whole(repo.in_work(path)) } except e {
+        say.error(f"'{path}': {cmd.why(e)}")
+        return none
+    }
+    search(s, path, "", b)
+}
+
+proc in_tree(s, name, id) {
+    alloc tree := names.peel(id, "tree")
+    if tree == none { say.die(f"unable to grep from object of type {store.kind(id)}") }
+    alloc prefix := (s.o.tree_name ?? name) + ":"
+    trees.walk(tree, "", false, s.again == none ? paths.chooser(s.spec) : none, proc(path, mode, blob) {
+        if s.again != none and mode == modes.OTHER { in_other(s, path, [blob], prefix) }
+        if modes.is_plain(mode) and wanted(s, path) { search(s, path, prefix, store.read(blob, "blob")) }
+    })
+}
+
+# In the files of a submodule: a program of its own looks there.
+proc in_other(s, path, tree, prefix) {
+    if not paths.may(s.spec, path + "/") or not deep_enough(s, path + "/x") { return none }
+    alloc about := submodules.by_path(path)
+    if about == none or submodules.dir_of(path) == none { return none }
+    if not submodules.is_active(about) { return none }
+    alloc r := submodules.look_into(path, ["grep", *s.again, *(length(tree) == 0 ? [] : [f"--tree-name={prefix[:length(prefix) - 1]}"]), *tree], s.spec)
+    if r.code > 1 { say.leave(r.code) }
+    if r.code == 0 { s.found := true }
+    if length(r.stdout) > 0 {
+        between(s)
+        cmd.put(r.stdout)
+        s.any := true
+    }
+    if s.o.quiet == true and s.found { say.leave(0) }
+}
+
+# The options for it. What came from files or from the keyboard is known now.
+proc again(o, terms) {
+    alloc out := ["--recurse-submodules", "--color=" + (colours.is_on("grep") ? "always" : "never")]
+    alloc next := 0
+    for [name, value] in o.given {
+        if name == "recurse-submodules" or name == "color" or name == "tree-name" { continue }
+        if not (name in ["e", "f", "and", "or", "not", "(", ")"]) {
+            out := [*out, *options.words_of(name, value)]
+            continue
+        }
+        alloc t := terms[next]
+        next += 1
+        if t[0] == "is" { out := length(t[1]) == 0 ? [*out, "-f", "/dev/null"] : [*out, "-e", list_join([bytes_to_string(l) for l in t[1]], "\n")] } else { append(out, name == "(" or name == ")" ? name : "--" + name) }
+    }
+    return out
+}
+
+# --no-index: whatever is in the folders.
+proc below(s, words) {
+    s.tops := []
+    alloc root := repo.st.cwd
+    proc look(dir, shown, depth) {
+        for name in cmd.sorted(read_dir(dir), proc(a, b) { return a < b }) {
+            alloc about := file_info(dir + "/" + name, false)
+            if about == none { continue }
+            if about.kind == "dir" {
+                if name != ".git" and (s.deep < 0 or depth < s.deep) { look(dir + "/" + name, shown + name + "/", depth + 1) }
+            } elif about.kind == "file" { search(s, shown + name, "", packs.whole(dir + "/" + name)) }
+        }
+    }
+    s.whole_names := true
+    for w in length(words) == 0 ? ["."] : words {
+        alloc whole := repo.whole(w)
+        alloc shown := whole == root ? "" : whole[:length(root) + 1] == root + "/" ? whole[length(root) + 1:] : w
+        if is_dir(whole) { look(whole, shown == "" ? "" : shown + "/", 0) } else { search(s, shown, "", packs.whole(whole)) }
+    }
+}
+
+# === one text ===============================================================================
+
+proc search(s, path, prefix, b) {
+    alloc o := s.o
+    alloc invert := o.invert_match == true
+    alloc binary := false
+    alloc kind := none
+    if o.text != true {
+        alloc said := repo.st.dir == none ? none : attributes.get(path, "diff")
+        if o.textconv == true and type_of(said) == 4 {
+            alloc program := config.get(f"diff.{said}.textconv", none)
+            if program != none {
+                b := words_of.converted(program, b) ?? b
+                said := true
+            }
+        }
+        kind := said
+    }
+    if s.plain { if not pattern.found(s.quick, b) and length(b) > 0 {
+        if s.list_none { put_name(s, path, prefix, "\n") }
+        return none
+    } }
+    if o.text != true {
+        binary := kind == false ? true : kind == none ? patch.is_binary(b) : false
+        if binary and o.I == true { return none }
+    }
+    alloc lines := patch.split(b)
+    if made != {} { if not has_all(lines) {
+        if s.list_none { put_name(s, path, prefix, "\n") }
+        return none
+    } }
+    alloc hits := 0
+    alloc show := {last: 0, owed: 0, path: path, prefix: prefix, lines: lines, find: none, began: false}
+    if o.show_function == true or s.function { show.find := patch.finder(path) }
+    alloc quiet := o.quiet == true or s.list or s.list_none or o.count == true
+    for i, whole in lines {
+        alloc n := length(whole)
+        alloc line := n > 0 and whole[n - 1] == 10 ? whole[:n - 1] : whole
+        if s.most >= 0 and hits >= s.most and show.owed == 0 { break }
+        if (s.most < 0 or hits < s.most) and holds(s.tree, line) != invert {
+            hits += 1
+            s.found := s.found or not s.list_none
+            if o.quiet == true and not s.list_none {
+                cmd.st.code := 0
+                say.leave(0)
+            }
+            if s.list {
+                put_name(s, path, prefix, o.null == true ? "\0" : "\n")
+                return none
+            }
+            if s.list_none { return none }
+            if quiet { continue }
+            if binary {
+                if s.any and s.o["break"] == true { cmd.text("\n") }
+                s.any := true
+                cmd.line(f"Binary file {colours.paint("grep.filename", name_of(s, path, prefix))} matches")
+                return none
+            }
+            put_hit(s, show, i, line)
+        } elif show.owed > 0 and not quiet {
+            put_line(s, show, i, line, "-", none)
+            show.owed -= 1
+        }
+    }
+    if s.list_none {
+        s.found := true
+        put_name(s, path, prefix, o.null == true ? "\0" : "\n")
+    } elif o.count == true and hits > 0 {
+        if s.names { cmd.text(colours.paint("grep.filename", name_of(s, path, prefix)) + (o.null == true ? "\0" : sign(":"))) }
+        cmd.line(f"{hits}")
+    }
+}
+
+proc has_all(lines) {
+    if not has_key(made, "all") { return true }
+    for x in made["all"] {
+        alloc any := false
+        for l in lines {
+            alloc n := length(l)
+            if holds(x, n > 0 and l[n - 1] == 10 ? l[:n - 1] : l) {
+                any := true
+                break
+            }
+        }
+        if not any { return false }
+    }
+    return true
+}
+
+proc name_of(s, path, prefix) {
+    alloc name := s.whole_names ? repo.st.above + path : repo.from_here(path)
+    return prefix + (s.o.null == true ? name : patch.name(name))
+}
+
+proc put_name(s, path, prefix, end) {
+    s.found := true
+    if s.o.quiet == true { return none }
+    cmd.text(colours.paint("grep.filename", name_of(s, path, prefix)) + end)
+}
+
+proc sign(c) { return colours.paint("grep.separator", c) }
+
+# --- lines that are shown -------------------------------------------------------------------
+
+proc is_blank(line) {
+    for c in line { if not (c == 32 or (c >= 9 and c <= 13)) { return false } }
+    return true
+}
+
+proc is_head(show, i) { return patch.heading(show.lines[i], show.find) != none }
+
+proc put_hit(s, show, i, line) {
+    alloc o := s.o
+    alloc from := i
+    alloc head := -1
+    if s.function {
+        # from the line that names the proc, with what is written right above it
+        loop from > 0 and from + 1 > show.last + 1 and not is_head(show, from) { from -= 1 }
+        if is_head(show, from) {
+            head := from
+            loop from > 0 and from > show.last and not is_blank(show.lines[from - 1]) and not is_head(show, from - 1) { from -= 1 }
+        }
+        if from < show.last { from := show.last }
+        if from > i { from := i }
+    } elif s.around {
+        from := i - s.before < show.last ? show.last : i - s.before
+        if from < 0 { from := 0 }
+    }
+    if o.show_function == true and not s.function {
+        # the proc that this is in, unless that was said already
+        alloc k := from - 1
+        loop k >= show.last and k >= 0 and not is_head(show, k) { k -= 1 }
+        if k >= show.last and k >= 0 { put_line(s, show, k, bare(show.lines[k]), "=", none) }
+    }
+    for k in from..i { put_line(s, show, k, bare(show.lines[k]), o.show_function == true and is_head(show, k) or k == head ? "=" : "-", none) }
+    alloc hit := s.matched and s.re != none ? pattern.find(s.re, line, 0) : none
+    if o.only_matching == true and o.invert_match != true {
+        loop hit != none {
+            if hit[1] > hit[0] { put_line(s, show, i, line, ":", hit) }
+            alloc next := hit[1] > hit[0] ? hit[1] : hit[1] + 1
+            if next > length(line) { break }
+            hit := pattern.find(s.re, line, next)
+        }
+        return none
+    }
+    put_line(s, show, i, line, ":", hit)
+    show.owed := s.after
+    if s.function {
+        # up to the next proc, without the blank lines before that
+        alloc end := i + 1
+        loop end < length(show.lines) and not is_head(show, end) { end += 1 }
+        if end < length(show.lines) { loop end > i + 1 and is_blank(show.lines[end - 1]) { end -= 1 } }
+        show.owed := end - i - 1
+    }
+}
+
+proc bare(line) {
+    alloc n := length(line)
+    return n > 0 and line[n - 1] == 10 ? line[:n - 1] : line
+}
+
+# What stands between two files.
+proc between(s) {
+    if s.any and s.o["break"] == true { cmd.text("\n") } elif s.any and s.around { cmd.line(sign("--")) }
+}
+
+proc put_line(s, show, i, line, mark, hit) {
+    alloc o := s.o
+    if show.last == 0 {
+        between(s)
+        if o.heading == true and s.names { put_name(s, show.path, show.prefix, o.null == true ? "\0" : "\n") }
+    } elif s.around and i > show.last { cmd.line(sign("--")) }
+    s.any := true
+    if o.heading != true and s.names { cmd.text(colours.paint("grep.filename", name_of(s, show.path, show.prefix)) + (o.null == true ? "\0" : sign(mark))) }
+    if s.number { cmd.text(colours.paint("grep.linenumber", f"{i + 1}") + sign(mark)) }
+    if s.column and mark == ":" { cmd.text(colours.paint("grep.column", f"{hit == none ? 1 : hit[0] + 1}") + sign(mark)) }
+    show.last := i + 1
+    if o.only_matching == true and hit != none {
+        cmd.text(colours.of("grep.match"))
+        cmd.put(line[hit[0]:hit[1]])
+        cmd.text(colours.end("grep.match") + "\n")
+        return none
+    }
+    if colours.is_on("grep") and hit != none and o.invert_match != true {
+        alloc at := 0
+        loop hit != none {
+            if hit[1] > hit[0] {
+                cmd.put(line[at:hit[0]])
+                cmd.text(colours.of("grep.match"))
+                cmd.put(line[hit[0]:hit[1]])
+                cmd.text(colours.end("grep.match"))
+                at := hit[1]
+            }
+            alloc next := hit[1] > hit[0] ? hit[1] : hit[1] + 1
+            hit := next > length(line) ? none : pattern.find(s.re, line, next)
+        }
+        cmd.put(line[at:])
+    } else { cmd.put(line) }
+    cmd.text("\n")
+}

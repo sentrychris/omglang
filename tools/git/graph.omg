@@ -1,0 +1,336 @@
+;;;omg
+
+# tools/git/graph.omg: lines beside the commits that show how they hang together
+#
+#   *   the merge
+#   |\
+#   | * on a branch
+#   * | meanwhile
+#   |/
+#   * before
+#
+# Each line of work has a lane, two columns wide. Below a commit its lane goes
+# on to its first parent, and the other parents of a merge get lanes of their
+# own. When a lane ends, those on its right move to the left, one column in
+# each row, until all stand where they belong.
+
+import "colours.omg" as colours
+import "config.omg" as config
+import "say.omg" as say
+import "store.omg" as store
+
+# What the next row is about.
+alloc REST := 0                        # all lanes go straight on
+alloc GAP := 1                         # the last commit had fewer rows than it needed
+alloc WIDER := 2                       # makes room for a merge of many
+alloc COMMIT := 3
+alloc FORK := 4                        # below a merge
+alloc MOVE := 5                        # lanes move to the left
+
+alloc WHEEL := ["31", "32", "33", "34", "35", "36", "1;31", "1;32", "1;33", "1;34", "1;35", "1;36"]
+
+# As the signs that a terminal wants. log.graphColors has a list of others.
+proc wheel() {
+    if not config.has("log.graphcolors") { return [f"\x1b[{x}m" for x in WHEEL] }
+    alloc out := []
+    for word in store.split(config.get("log.graphcolors", ""), ",") {
+        alloc code := colours.code(word)
+        if code == none { say.warning(f"ignored invalid color '{word}' in log.graphColors") } else { append(out, code) }
+    }
+    return length(out) == 0 ? [""] : out
+}
+
+class Graph {
+    proc init() {
+        self.row := REST
+        self.last_row := REST
+        self.lanes := []               # [id, colour] above the commit
+        self.next := []                # and below it
+        self.places := []              # column to the lane that it leads to, -1 for none
+        self.places_before := []
+        self.wide := 0
+        self.wheel := wheel()
+        self.colour := length(self.wheel) - 1
+        self.id := ""
+        self.parents := []
+        self.at := 0                   # the lane of the commit
+        self.at_before := 0
+        self.left := 0                 # 0 if the first parent is further left, else 1
+        self.more := 0                 # how many lanes a merge adds
+        self.more_before := 0
+        self.step := 0
+    }
+
+    # The next commit, with those parents that will be shown.
+    proc take(id, parents) {
+        self.id := id
+        self.parents := parents
+        self.at_before := self.at
+        self.lay_out()
+        self.step := 0
+        # `last_row` is about rows that were drawn, and so it stays
+        self.row := self.row != REST ? GAP : self.needs_room() ? WIDER : COMMIT
+    }
+
+    proc go(row) {
+        self.last_row := self.row
+        self.row := row
+    }
+
+    proc lane_of(list, id) {
+        for i, lane in list { if lane[0] == id { return i } }
+        return -1
+    }
+
+    proc lay_out() {
+        self.lanes := self.next
+        self.next := []
+        alloc count := length(self.lanes)
+        self.places := list_repeat(-1, 2 * (count + length(self.parents)) + 2)
+        self.wide := 0
+        self.more_before := self.more
+        self.more := 0
+        self.left := -1
+        alloc mine := self.lane_of(self.lanes, self.id)
+        alloc is_new := mine < 0
+        if is_new { mine := count }
+        for i in 0..(is_new ? count + 1 : count) {
+            if i != mine {
+                self.lead(self.lanes[i][0], -1)
+                continue
+            }
+            self.at := i
+            for p in self.parents {
+                if length(self.parents) > 1 or is_new { self.colour := (self.colour + 1) % length(self.wheel) }
+                self.lead(p, i)
+            }
+            # its lane ends here, but the commit itself needs a place
+            if length(self.parents) == 0 { self.wide += 2 }
+        }
+        self.trim()
+    }
+
+    proc trim() { loop length(self.places) > 1 and self.places[length(self.places) - 1] < 0 { list_pop(self.places) } }
+
+    # A lane goes on to `id`. `from` is the lane of the commit when it is one
+    # of its parents.
+    proc lead(id, from) {
+        alloc to := self.lane_of(self.next, id)
+        if to < 0 {
+            to := length(self.next)
+            alloc known := self.lane_of(self.lanes, id)
+            append(self.next, [id, known >= 0 ? self.lanes[known][1] : self.colour])
+        }
+        alloc column := self.wide
+        if length(self.parents) > 1 and from >= 0 and self.left < 0 {
+            # the first parent of a merge: straight on, or in a lane further left
+            alloc by := from - to
+            self.left := by > 0 ? 0 : 1
+            self.more := length(self.parents) + self.left - 2
+            if self.left == 0 { column := self.wide - (by > 1 ? 2 * by - 3 : 1) }
+            self.wide += 2 * self.left
+        } elif self.more > 0 and self.wide >= 2 and self.places[self.wide - 2] == to {
+            # two that meet at once share the place
+            column := self.wide - 2
+            self.more := -1
+        } else {
+            self.wide += 2
+        }
+        self.places[column] := to
+    }
+
+    # Rows that are needed before a merge of three or more.
+    proc needs_room() {
+        return length(self.parents) >= 3 and self.at < length(self.lanes) - 1 and self.step < (length(self.parents) + self.left - 3) * 2
+    }
+
+    proc is_settled() {
+        for column, to in self.places { if to >= 0 and to != column // 2 { return false } }
+        return true
+    }
+
+    proc painted(text, colour) { return f"{self.wheel[colour % length(self.wheel)]}{text}{colours.END}" }
+
+    proc sign(text, colour) { return colours.is_on("diff") ? self.painted(text, colour) : text }
+
+    # Whether the row of the commit itself has been drawn.
+    proc is_done() { return self.row == REST }
+
+    # A row above the commit that is to be drawn next, to keep it apart from the
+    # last one.
+    proc gap() {
+        if self.row != COMMIT { return self.draw("*")[0] }
+        alloc out := ""
+        alloc wide := 0
+        for lane in self.lanes {
+            out += self.sign("|", lane[1]) + " "
+            wide += 2
+            if lane[0] == self.id and length(self.parents) > 2 { for k in 0..(length(self.parents) - 2) * 2 - 1 {
+                out += " "
+                wide += 1
+            } }
+        }
+        loop wide < self.wide {
+            out += " "
+            wide += 1
+        }
+        self.last_row := REST
+        return out
+    }
+
+    # The next row: [text, whether it is the one of the commit]. `mark` is the
+    # sign for the commit.
+    proc draw(mark) {
+        alloc out := {text: "", wide: 0}
+        proc put(text, colour) {
+            out.text += colour < 0 ? text : self.sign(text, colour)
+            out.wide += length(text)
+        }
+        alloc is_commit := self.row == COMMIT
+        match self.row {
+            case REST { for lane in self.next {
+                put("|", lane[1])
+                put(" ", -1)
+            } }
+            case GAP {
+                put("...", -1)
+                self.go(self.needs_room() ? WIDER : COMMIT)
+            }
+            case WIDER { self.draw_wider(put) }
+            case COMMIT { self.draw_commit(put, mark) }
+            case FORK { self.draw_fork(put) }
+            case MOVE { self.draw_move(put) }
+        }
+        loop out.wide < self.wide { put(" ", -1) }
+        return [out.text, is_commit]
+    }
+
+    proc settle() { self.go(self.is_settled() ? REST : MOVE) }
+
+    proc draw_wider(put) {
+        alloc behind := false
+        for i, lane in self.lanes {
+            if lane[0] == self.id {
+                behind := true
+                put("|", lane[1])
+                for k in 0..self.step { put(" ", -1) }
+            } elif behind and (self.step > 0 or (self.last_row == FORK and self.at_before < i)) {
+                put("\\", lane[1])
+            } else {
+                put("|", lane[1])
+            }
+            put(" ", -1)
+        }
+        self.step += 1
+        if not self.needs_room() { self.go(COMMIT) }
+    }
+
+    proc draw_commit(put, mark) {
+        alloc behind := false
+        alloc count := length(self.lanes)
+        for i in 0..(self.at == count ? count + 1 : count) {
+            if i == self.at {
+                behind := true
+                put(mark, -1)
+                # the lanes of a merge of many: *-.
+                alloc extra := length(self.parents) + self.left - 3
+                if length(self.parents) > 2 {
+                    for k in 0..extra {
+                        alloc colour := self.next[self.places[(self.at + k + 2) * 2]][1]
+                        put("-", colour)
+                        put(k == extra - 1 ? "." : "-", colour)
+                    }
+                }
+            } else {
+                alloc text := "|"
+                if behind and self.more > 1 {
+                    text := "\\"
+                } elif behind and self.more == 1 {
+                    if self.last_row == FORK and self.more_before > 0 and self.at_before < i { text := "\\" }
+                } elif self.last_row == MOVE and 2 * i + 1 < length(self.places_before) and self.places_before[2 * i + 1] == i and (2 * i >= length(self.places) or self.places[2 * i] < i) {
+                    text := "/"
+                }
+                put(text, self.lanes[i][1])
+            }
+            put(" ", -1)
+        }
+        if length(self.parents) > 1 { self.go(FORK) } else { self.settle() }
+    }
+
+    proc draw_fork(put) {
+        alloc behind := false
+        alloc count := length(self.lanes)
+        alloc reach := -1                  # the colour of the first parent's lane, once it was passed
+        for i in 0..(self.at == count ? count + 1 : count) {
+            if i == self.at {
+                alloc way := self.left
+                for k, p in self.parents {
+                    put(["/", "|", "\\"][way], self.next[self.lane_of(self.next, p)][1])
+                    if way < 2 { way += 1 } elif self.more > 0 or k < length(self.parents) - 1 { put(" ", -1) }
+                }
+                if self.more == 0 { put(" ", -1) }
+                behind := true
+            } elif behind {
+                put(self.more > 0 ? "\\" : "|", self.lanes[i][1])
+                put(" ", -1)
+            } else {
+                put("|", self.lanes[i][1])
+                if self.left != 0 or i != self.at - 1 { put(reach >= 0 ? "_" : " ", reach) }
+            }
+            if i < count and self.lanes[i][0] == self.parents[0] { reach := self.lanes[i][1] }
+        }
+        self.settle()
+    }
+
+    proc draw_move(put) {
+        alloc old := self.places
+        alloc size := length(old)
+        alloc now := list_repeat(-1, size)
+        alloc edge := -1                   # one edge in a row may go further, flat
+        alloc edge_to := -1
+        proc flat(from, to, column) {
+            if edge >= 0 { return none }
+            edge := from
+            edge_to := to
+            alloc k := 2 * to + 3
+            loop k < column - 2 {
+                now[k] := to
+                k += 2
+            }
+        }
+        for column in 0..size {
+            alloc to := old[column]
+            if to < 0 { continue }
+            if to * 2 == column {
+                now[column] := to
+            } elif now[column - 1] < 0 {
+                now[column - 1] := to
+                flat(column, to, column)
+            } elif now[column - 1] != to {
+                # crosses the lane beside it
+                now[column - 2] := to
+                flat(column - 1, to, column)
+            }
+        }
+        self.places_before := now[:]
+        self.places := now
+        if now[size - 1] < 0 { list_pop(now) }
+        alloc was_flat := false
+        for column in 0..length(now) {
+            alloc to := now[column]
+            if to < 0 {
+                put(" ", -1)
+            } elif to * 2 == column {
+                put("|", self.next[to][1])
+            } elif to == edge_to and column != edge - 1 {
+                if column != 2 * to + 3 { now[column] := -1 }
+                was_flat := true
+                put("_", self.next[to][1])
+            } else {
+                if was_flat and column < edge { now[column] := -1 }
+                put("/", self.next[to][1])
+            }
+        }
+        if self.is_settled() { self.go(REST) }
+    }
+}

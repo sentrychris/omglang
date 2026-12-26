@@ -1,0 +1,329 @@
+;;;omg
+
+# tools/git/commands/archives.omg: archive, upload-archive and get-tar-commit-id
+
+import "std/process" as process
+import "../../unix/lib/cmd.omg" as cmd
+import "../addresses.omg" as addresses
+import "../archiving.omg" as archiving
+import "../attributes.omg" as attributes
+import "../commits.omg" as commits
+import "../config.omg" as config
+import "../dates.omg" as dates
+import "../ident.omg" as ident
+import "../modes.omg" as modes
+import "../names.omg" as names
+import "../options.omg" as options
+import "../packs.omg" as packs
+import "../patch.omg" as patch
+import "../paths.omg" as paths
+import "../remotes.omg" as remotes
+import "../repo.omg" as repo
+import "../say.omg" as say
+import "../store.omg" as store
+import "../talking.omg" as talking
+import "../trees.omg" as trees
+import "servers.omg" as servers
+
+alloc USAGE := "archive [<options>] <tree-ish> [<path>...]\narchive --list\narchive --remote <repo> [--exec <cmd>] [<options>] <tree-ish> [<path>...]\narchive --remote <repo> [--exec <cmd>] --list"
+
+alloc SPEC := "format= prefix= add-file= add-virtual-file= o,output= worktree-attributes v,verbose mtime= 0 1 2 3 4 5 6 7 8 9 l,list remote= exec="
+
+# --- forms ------------------------------------------------------------------------------------------
+
+# name: {command: a program that makes it from a .tar, "" for our own gzip, or
+# none, remote: whether others may ask for it}
+proc forms() {
+    alloc out := {tar: {command: none, remote: true}, tgz: {command: "", remote: true}, "tar.gz": {command: "", remote: true}}
+    for key in dict_keys(config.by_name()) {
+        if key[:4] != "tar." { continue }
+        alloc said := config.get(key, none)
+        for end in [".command", ".remote"] {
+            alloc n := length(key) - length(end)
+            if n <= 4 or key[n:] != end { continue }
+            alloc name := key[4:n]
+            if not has_key(out, name) { out[name] := {command: none, remote: false} }
+            if end == ".command" { out[name].command := said == "git archive gzip" ? "" : said } else { out[name].remote := config.yes(key, false) }
+        }
+    }
+    alloc good := {}
+    for name, f in out { if name == "tar" or f.command != none { good[name] := f } }
+    good["zip"] := {command: none, remote: true}
+    return good
+}
+
+proc form_of(name) {
+    alloc best := none
+    for f in dict_keys(forms()) {
+        alloc n := length(name) - length(f)
+        if n > 1 and name[n - 1:] == "." + f and (best == none or length(f) > length(best)) { best := f }
+    }
+    return best
+}
+
+# --- making one -----------------------------------------------------------------------------------------
+
+proc archive(words) {
+    alloc here := repo.find()
+    alloc o := options.read(words, SPEC, USAGE)
+    if o.remote != none { return ask_other(o, words) }
+    if o.exec != none { say.die("Option '--exec' can only be used together with '--remote'") }
+    if o.output != none and o.list != true {
+        alloc path := repo.whole(o.output)
+        alloc h := none
+        try { h := file_open(path, "wb") } except e { say.die(f"could not create archive file '{o.output}': {cmd.why(e)}") }
+        try { make(o, false, proc(b) { file_write(h, b) }) } finally { file_close(h) }
+        return none
+    }
+    make(o, false, proc(b) { cmd.put(b) })
+}
+
+# `far` is whether somebody on another computer asks.
+proc make(o, far, take) {
+    alloc all := forms()
+    if o.list == true {
+        for name, f in all { if not far or f.remote { take(string_bytes(name + "\n")) } }
+        return none
+    }
+    if length(o.rest) == 0 { say.usage(options.shown(USAGE)) }
+    alloc form := o.format ?? (o.output == none or far and o.format == none ? none : form_of(o.output)) ?? "tar"
+    if not has_key(all, form) or far and not all[form].remote { say.die(f"Unknown archive format '{form}'") }
+    repo.need()
+
+    # --- what goes into it ---
+    alloc name := o.rest[0]
+    if far and not config.yes("uploadarchive.allowunreachable", false) {
+        # only names, or everything that is here could be asked for
+        alloc colon := str_find(name, ":")
+        alloc bare := colon < 0 ? name : name[:colon]
+        if names.reference(bare) == none { say.die(f"no such ref: {bare}") }
+    }
+    alloc id := names.find(name, none)
+    if id == none { say.die(f"not a valid object name: {name}") }
+    alloc commit := names.peel(id, "commit")
+    alloc tree := names.peel(id, "tree")
+    if tree == none { say.die(f"not a tree object: {id}") }
+    alloc c := commit == none ? none : commits.read(commit)
+    alloc sec := c == none ? time_ms() // 1000 : ident.read(c.committer).sec
+    if o.mtime != none {
+        sec := dates.understood(o.mtime)
+        if sec == none { say.die(f"invalid date format: {o.mtime}") }
+    }
+    if repo.st.prefix != "" and not far {
+        # from a folder only what is in it, and its names from there
+        tree := trees.find(tree, repo.st.prefix[:length(repo.st.prefix) - 1])
+        if tree == none { say.die("current working directory is untracked") }
+        tree := tree[1]
+    }
+    alloc before := repo.st.prefix
+    repo.st.prefix := ""
+    alloc wanted := o.rest[1:]
+    alloc spec := paths.read(wanted)
+    look_for(tree, wanted, spec)
+
+    # what is said in the tree counts, not in the work folder
+    if o.worktree_attributes != true {
+        attributes.st.alone := true
+        attributes.st.read := proc(path) {
+            alloc e := trees.find(tree, path)
+            return e == none or e[0] == modes.FOLDER ? none : bytes_to_string(store.read(e[1], "blob"))
+        }
+    }
+
+    # --- how it is written ---
+    alloc level := none
+    for g in o.given { if length(g[0]) == 1 and g[0] >= "0" and g[0] <= "9" { level := int(g[0]) } }
+    alloc prefix := ""
+    alloc more := []                   # [prefix, name, bytes, mode] of files that are added
+    for g in o.given {
+        if g[0] == "prefix" { prefix := g[1] } elif g[0] == "add-file" {
+            repo.st.prefix := before
+            alloc path := repo.whole(g[1])
+            repo.st.prefix := ""
+            alloc about := file_info(path)
+            if about == none { say.die(f"File not found: {g[1]}") }
+            if about.kind != "file" { say.die(f"Not a regular file: {g[1]}") }
+            append(more, [prefix, repo.last_part(g[1]), packs.whole(path), about.mode & 0o100 != 0 ? modes.PROGRAM : modes.FILE])
+        } elif g[0] == "add-virtual-file" {
+            alloc text := g[1]
+            alloc colon := -1
+            alloc title := ""
+            if text[:1] == "\"" {
+                alloc i := 1
+                loop i < length(text) and text[i] != "\"" { i += text[i] == "\\" ? 2 : 1 }
+                title := patch.unquoted(text[:i + 1])
+                colon := text[i + 1:i + 2] == ":" ? i + 1 : -1
+            } else {
+                colon := str_find(text, ":")
+                title := colon < 0 ? "" : text[:colon]
+            }
+            if colon < 0 { say.die(f"missing colon: '{text}'") }
+            append(more, [prefix, title, string_bytes(text[colon + 1:]), modes.FILE])
+        }
+    }
+
+    proc fill(a) {
+        a.begin(commit)
+        proc tell(path) { if o.verbose == true and not far { say.err(path + "\n") } }
+        if prefix != "" and prefix[length(prefix) - 1] == "/" {
+            alloc bare := prefix[:length(prefix) - 1]
+            tell(prefix)
+            a.add(bare, modes.FOLDER, tree, none)
+        }
+        archiving.go_through(tree, spec, c, proc(path, mode, id, b) {
+            tell(prefix + path + (mode == modes.FOLDER ? "/" : ""))
+            a.add(prefix + path, mode, id ?? tree, b)
+        })
+        for i, x in more {
+            tell(x[0] + x[1])
+            a.add(x[0] + x[1], x[3], patch.zeros(patch.padded(f"{i + 1}", 40)), x[2])
+        }
+        a.end()
+    }
+
+    if form == "zip" { return fill(archiving.Zip(take, sec, level ?? 6)) }
+    alloc command := all[form].command
+    if command == none { return fill(archiving.Tar(take, sec, mask())) }
+    if command == "" {
+        alloc g := archiving.Gzip(take, level)
+        fill(archiving.Tar(proc(b) { g.add(b) }, sec, mask()))
+        return g.end()
+    }
+    # through a program
+    alloc parts := []
+    fill(archiving.Tar(proc(b) { append(parts, b) }, sec, mask()))
+    cmd.flush()
+    alloc r := process.run(["/bin/sh", "-c", command + (level == none ? "" : f" -{level}")], {input: cmd.join(parts), bytes: true, stderr: ">>/dev/fd/2"})
+    take(r.stdout)
+    if r.code != 0 { say.die(f"'{command}' filter reported error") }
+}
+
+proc mask() {
+    alloc said := config.get("tar.umask", none)
+    if said == "user" { return umask_now() }
+    return said == none ? 0o2 : config.count("tar.umask", 0o2)
+}
+
+proc umask_now() {
+    for line in store.split(read_file("/proc/self/status"), "\n") { if line[:6] == "Umask:" {
+        alloc v := 0
+        for c in line[6:] { if c >= "0" and c <= "7" { v := v * 8 + ascii(c) - 48 } }
+        return v
+    } }
+    return 0o22
+}
+
+# Each path that was asked for has to be there.
+proc look_for(tree, words, spec) {
+    if length(words) == 0 { return none }
+    alloc some := false
+    trees.walk(tree, "", true, none, proc(path, mode, id) {
+        some := true
+        paths.fits(spec, path)
+    })
+    alloc lost := some ? paths.unused(spec) : words[0]
+    if lost != none { say.die(f"pathspec '{lost}' did not match any files") }
+}
+
+# --- from another computer ------------------------------------------------------------------------------
+
+# The words of the command go to the other side, which sends the archive.
+proc ask_other(o, words) {
+    alloc out := none
+    if o.output != none and o.list != true {
+        try { out := file_open(repo.whole(o.output), "wb") } except e { say.die(f"could not create archive file '{o.output}': {cmd.why(e)}") }
+    }
+    alloc a := addresses.parse(remotes.find(o.remote).urls[0])
+    if a.kind == "http" { say.die("operation not supported by protocol") }
+    alloc line := addresses.connect(a, "upload-archive", {program: o.exec, version: 0, v: false}).line
+    # the form follows from the name of the file, which the other side does not get
+    if o.output != none and o.format == none and form_of(o.output) != none { line.put(f"argument --format={form_of(o.output)}\n") }
+    alloc skip := false
+    for i, w in words {
+        if skip {
+            skip := false
+            continue
+        }
+        if w in ["--remote", "--exec", "-o", "--output"] {
+            skip := true
+            continue
+        }
+        if w[:9] == "--remote=" or w[:7] == "--exec=" or w[:9] == "--output=" or w[:2] == "-o" { continue }
+        line.put(f"argument {w}\n")
+    }
+    line.flush()
+    line.send()
+    alloc said := line.text()
+    if said == none { say.die("git archive: expected ACK/NAK, got a flush packet") }
+    if said != "ACK" {
+        if said[:5] == "NACK " { say.die(f"git archive: NACK {said[5:]}") }
+        say.die("git archive: protocol error")
+    }
+    if line.text() != none { say.die("git archive: expected a flush") }
+    alloc read := talking.unwrapped(line, talking.Remarks(false))
+    try {
+        loop true {
+            alloc b := read()
+            if length(b) == 0 { break }
+            if out == none { cmd.put(b) } else { file_write(out, b) }
+        }
+    } except e { say.die(cmd.why(e)) }
+    if out != none { file_close(out) }
+    if line.close() != 0 { say.leave(1) }
+}
+
+alloc UPLOAD := "upload-archive <repository>"
+
+# The other side of --remote.
+proc upload_archive(words) {
+    if length(words) != 1 { say.usage(options.shown(UPLOAD)) }
+    servers.enter(words[0], false)
+    alloc line := servers.here()
+    alloc asked := []
+    loop true {
+        alloc text := line.text()
+        if text == none { break }
+        if text[:9] != "argument " { say.die("'argument' token or flush expected") }
+        append(asked, text[9:])
+        if length(asked) > 64 { say.die("Too many options (>64)") }
+    }
+    line.put("ACK\n")
+    line.flush()
+    line.send()
+    # what goes wrong is told in the same line
+    say.st.instead := proc(text) {
+        line.side(2, string_bytes(text))
+        line.send()
+    }
+    say.st.at_end := proc(code) {
+        if code != 0 { line.side(3, string_bytes("git upload-archive: archiver died with error")) }
+        line.flush()
+        line.send()
+        return 0
+    }
+    alloc o := options.read(asked, SPEC, USAGE)
+    if o.remote != none { say.die("Unexpected option --remote") }
+    if o.exec != none { say.die("Unexpected option --exec") }
+    if o.output != none { say.die("Unexpected option --output") }
+    for g in o.given { if g[0] == "add-file" { say.die("Options '--add-file' and '--remote' cannot be used together") } }
+    make(o, true, proc(b) { line.side(1, b) })
+    line.flush()
+    line.send()
+}
+
+# --- which commit it was ------------------------------------------------------------------------------------
+
+proc tar_commit_id(words) {
+    if length(words) > 0 { say.usage(options.shown("get-tar-commit-id")) }
+    alloc b := to_bytes([])
+    alloc h := file_open("/dev/fd/0", "rb")
+    loop length(b) < 1024 {
+        alloc more := file_read(h, 1024 - length(b))
+        if length(more) == 0 { break }
+        b := b + more
+    }
+    if length(b) < 1024 { say.die("git get-tar-commit-id: EOF before reading tar header") }
+    # the text is "52 comment=" and the id
+    if b[156] != 103 or bytes_to_string(b[512:523]) != "52 comment=" { say.leave(1) }
+    cmd.line(bytes_to_string(b[523:563]))
+}

@@ -1,0 +1,267 @@
+;;;omg
+
+# tools/git/commands/servers.omg: upload-pack, receive-pack, http-backend
+#
+# These are started by the other side: as they are for a repository on the same
+# machine, through ssh for another one.
+
+import "../../lib/inflate.omg" as inflate
+import "../../unix/lib/cmd.omg" as cmd
+import "../config.omg" as config
+import "../ids.omg" as ids
+import "../options.omg" as options
+import "../receiving.omg" as receiving
+import "../refs.omg" as refs
+import "../repo.omg" as repo
+import "../say.omg" as say
+import "../serving.omg" as serving
+import "../store.omg" as store
+import "../talking.omg" as talking
+
+# Finds the repository: the folder itself, the .git in it, or with ".git"
+# behind its name.
+proc enter(path, strict) {
+    if path[:1] == "~" { path := config.spread(path) }
+    alloc whole := repo.whole(path)
+    for end in strict ? [""] : ["/.git", "", ".git/.git", ".git"] {
+        alloc dir := whole + end
+        if not file_exists(dir) { continue }
+        if not is_dir(dir) { dir := repo.led_by(dir) }
+        if not repo.is_repository(dir) { continue }
+        repo.check_owner(dir, none)
+        repo.st.cwd := dir
+        repo.open(dir, none)
+        repo.st.bare := true
+        return none
+    }
+    say.die(f"'{path}' does not appear to be a git repository")
+}
+
+# Standard input and output as a connection.
+proc here() {
+    alloc h := file_open("/dev/fd/0", "rb")
+    alloc line := talking.Line(proc() { return tcp_read(h, 262_144) }, proc(b) {
+        cmd.put(b)
+        cmd.flush()
+    }, none)
+    line.waits := proc() { return length(tcp_poll([h], [], 0)[0]) == 0 }
+    return line
+}
+
+alloc UPLOAD := "git-upload-pack [--[no-]strict] [--timeout=<n>] [--stateless-rpc]
+                [--advertise-refs] <directory>"
+
+proc upload_pack(words) {
+    alloc o := options.read(words, "strict timeout= stateless-rpc advertise-refs http-backend-info-refs", UPLOAD)
+    if length(o.rest) != 1 { say.usage(options.shown(UPLOAD)) }
+    enter(o.rest[0], o.strict == true)
+    alloc line := here()
+    try {
+        serving.serve(line, {stateless: o.stateless_rpc == true, advertise: o.advertise_refs == true or o.http_backend_info_refs == true, version: serving.version()})
+    } except e { say.die(cmd.why(e)) }
+}
+
+alloc RECEIVE := "git-receive-pack <git-dir>"
+
+proc receive_pack(words) {
+    alloc o := options.read(words, "q,quiet stateless-rpc advertise-refs http-backend-info-refs skip-connectivity-check reject-thin-pack-for-testing", RECEIVE)
+    if length(o.rest) != 1 { say.usage(options.shown(RECEIVE)) }
+    enter(o.rest[0], false)
+    alloc line := here()
+    try {
+        receiving.receive(line, {stateless: o.stateless_rpc == true, advertise: o.advertise_refs == true or o.http_backend_info_refs == true, version: serving.version()})
+    } except e { say.die(cmd.why(e)) }
+}
+
+# --- for a web server ------------------------------------------------------------------------------
+
+# A program that a web server starts for each question (RFC 3875): the question is in
+# the environment and in the standard input, the answer goes to the output.
+
+alloc NEVER := "Expires: Fri, 01 Jan 1980 00:00:00 GMT\r\nPragma: no-cache\r\nCache-Control: no-cache, max-age=0, must-revalidate\r\n"
+# What has the sum of its content as its name never changes.
+alloc ALWAYS := "Cache-Control: public, max-age=31536000\r\n"
+
+proc backend(words) {
+    if length(words) > 0 { say.usage("usage: git http-backend\n") }
+    alloc method := env_get("REQUEST_METHOD")
+    if method == none { say.die("No REQUEST_METHOD from server") }
+    if method == "HEAD" { method := "GET" }
+    # whatever goes wrong, whoever asked gets an answer
+    append(say.st.last, proc() { if not head.sent { begin(f"Status: 500 Internal Server Error\r\n{NEVER}") } })
+    alloc root := env_get("GIT_PROJECT_ROOT") ?? ""
+    alloc inside := env_get("PATH_INFO") ?? ""
+    alloc path := ""
+    if root != "" {
+        if inside == "" { say.die("GIT_PROJECT_ROOT is set but PATH_INFO is not") }
+        for part in store.split(inside, "/") { if part == ".." { refuse(403, "Forbidden", f"'{inside}' leads out of the folder") } }
+        path := root + (inside[0] == "/" ? "" : "/") + inside
+    } else {
+        path := env_get("PATH_TRANSLATED") ?? ""
+        if path == "" { say.die("No GIT_PROJECT_ROOT or PATH_TRANSLATED from server") }
+    }
+
+    alloc [dir, tail] := divided(path)
+    if dir == none { refuse(404, "Not Found", f"Request not supported: '{path}'") }
+    alloc wants := tail == "/git-upload-pack" or tail == "/git-receive-pack" ? "POST" : "GET"
+    if method != wants { refuse(env_get("SERVER_PROTOCOL") == "HTTP/1.1" ? 405 : 400, env_get("SERVER_PROTOCOL") == "HTTP/1.1" ? "Method Not Allowed" : "Bad Request", "", f"Allow: {wants == "GET" ? "GET, HEAD" : "POST"}\r\n") }
+    alloc found := is_dir(dir)
+    if found { found := repo.is_repository(dir) or repo.is_repository(dir + "/.git") or file_exists(dir + "/.git") }
+    if not found { refuse(404, "Not Found", f"Not a git repository: '{dir}'") }
+    enter(dir, false)
+    if env_get("GIT_HTTP_EXPORT_ALL") == none and not file_exists(repo.st.dir + "/git-daemon-export-ok") { refuse(404, "Not Found", f"Repository not exported: '{dir}'") }
+
+    alloc out := {service: none}
+    if tail == "/info/refs" {
+        for p in store.split(env_get("QUERY_STRING") ?? "", "&") { if p[:8] == "service=" { out.service := p[8:] } }
+        if out.service == none { return names() }
+        alloc name := allowed(out.service)
+        begin(f"{NEVER}Content-Type: application/x-git-{name}-advertisement\r\n")
+        if serving.version() != 2 {
+            alloc line := here()
+            line.put(f"# service=git-{name}\n")
+            line.flush()
+            line.send()
+        }
+        return hand_on([name, "--stateless-rpc", "--advertise-refs", repo.st.dir], false)
+    }
+    if wants == "POST" {
+        alloc name := allowed(tail[1:])
+        if env_get("CONTENT_TYPE") != f"application/x-git-{name}-request" { refuse(415, "Unsupported Media Type", f"Expected POST with Content-Type 'application/x-git-{name}-request', but received '{env_get("CONTENT_TYPE") ?? ""}' instead.") }
+        begin(f"{NEVER}Content-Type: application/x-git-{name}-result\r\n")
+        return hand_on([name, "--stateless-rpc", repo.st.dir], true)
+    }
+
+    # the files themselves, for one who does not speak the protocol
+    if not config.yes("http.getanyfile", true) { refuse(403, "Forbidden", "Unsupported service: getanyfile") }
+    if tail == "/HEAD" {
+        alloc to := refs.raw("HEAD")
+        return answer(has_key(to, "to") ? f"ref: {to.to}\n" : f"{to.id}\n", "text/plain")
+    }
+    if tail == "/objects/info/packs" {
+        alloc text := ""
+        alloc folder := store.st.dirs[0] + "/pack"
+        if is_dir(folder) { for f in read_dir(folder) { if f[length(f) - 5:] == ".pack" { text += f"P {f}\n" } } }
+        return answer(text + "\n", "text/plain; charset=utf-8")
+    }
+    alloc file := repo.st.common + tail
+    if not file_exists(file) or is_dir(file) { refuse(404, "Not Found", f"Cannot open '{file}'") }
+    alloc kind := tail[:14] == "/objects/info/" ? "text/plain" : tail[length(tail) - 5:] == ".pack" ? "application/x-git-packed-objects" : tail[length(tail) - 4:] == ".idx" ? "application/x-git-packed-objects-toc" : "application/x-git-loose-object"
+    begin(f"{kind == "text/plain" ? NEVER : ALWAYS}Content-Length: {file_info(file, true).size}\r\nContent-Type: {kind}\r\n")
+    alloc h := file_open(file, "rb")
+    loop true {
+        alloc b := tcp_read(h, 262144)
+        if length(b) == 0 { break }
+        cmd.put(b)
+    }
+    file_close(h)
+}
+
+# The folder of the repository, and what is wanted of it; [none, none] if that is
+# nothing that anybody may have.
+proc divided(path) {
+    for tail in ["/HEAD", "/info/refs", "/objects/info/alternates", "/objects/info/http-alternates", "/objects/info/packs", "/git-upload-pack", "/git-receive-pack"] {
+        alloc at := length(path) - length(tail)
+        if at > 0 and path[at:] == tail { return [path[:at], tail] }
+    }
+    alloc from := -1
+    for i in 0..length(path) - 8 { if path[i:i + 9] == "/objects/" { from := i } }
+    if from <= 0 { return [none, none] }
+    alloc rest := path[from + 9:]
+    alloc fine := false
+    if length(rest) == 41 and rest[2] == "/" { fine := ids.is_id(rest[:2] + rest[3:]) } elif rest[:10] == "pack/pack-" {
+        alloc end := rest[50:]
+        fine := (end == ".pack" or end == ".idx") and ids.is_id(rest[10:50])
+    }
+    return fine ? [path[:from], path[from:]] : [none, none]
+}
+
+alloc head := {sent: false}
+
+# What stands before an empty line and the answer itself.
+proc begin(text) {
+    head.sent := true
+    cmd.text(text + "\r\n")
+    cmd.flush()
+}
+
+proc answer(text, kind) {
+    begin(f"{NEVER}Content-Length: {length(string_bytes(text))}\r\nContent-Type: {kind}\r\n")
+    cmd.text(text)
+}
+
+proc refuse(code, words, why, more := "") {
+    begin(f"Status: {code} {words}\r\n{more}{code == 415 ? "" : NEVER}")
+    if code == 415 { cmd.text(why + "\n") } elif why != "" { say.err(why + "\n") }
+    say.leave(0)
+}
+
+# "git-upload-pack": the name of what may be used, or the end.
+proc allowed(service) {
+    alloc name := service[:4] == "git-" ? service[4:] : ""
+    if name != "upload-pack" and name != "receive-pack" { refuse(403, "Forbidden", f"Unsupported service: '{service}'") }
+    # whoever wants to change something has to have a name
+    alloc usual := name == "upload-pack" or (env_get("REMOTE_USER") ?? "") != ""
+    if not config.yes("http." + (name == "upload-pack" ? "uploadpack" : "receivepack"), usual) { refuse(403, "Forbidden", f"Service not enabled: '{name}'") }
+    return name
+}
+
+# The names as a file, with what a tag leads to.
+proc names() {
+    alloc text := ""
+    for r in refs.list("refs/") {
+        text += f"{r[1]}\t{r[0]}\n"
+        alloc p := refs.peeled(r[1])[1]
+        if p != r[1] { text += f"{p}\t{r[0]}^{{}}\n" }
+    }
+    answer(text, "text/plain")
+}
+
+# Another git does the work, with what was sent as its input.
+proc hand_on(words, body) {
+    alloc user := env_get("REMOTE_USER") ?? ""
+    alloc who := user == "" ? "anonymous" : user
+    alloc place := env_get("REMOTE_ADDR") ?? ""
+    alloc env := {}
+    if env_get("GIT_COMMITTER_NAME") == none { env["GIT_COMMITTER_NAME"] := who }
+    if env_get("GIT_COMMITTER_EMAIL") == none { env["GIT_COMMITTER_EMAIL"] := f"{who}@http.{place == "" ? "(none)" : place}" }
+    alloc p := process_start([executable_path(), *words], {stdin: body ? "pipe" : "null", env: env})
+    if body {
+        try { sent_to(p.stdin) } except e { say.err(cmd.why(e) + "\n") }
+        tcp_close(p.stdin)
+    }
+    cmd.st.code := process_wait(p.process, -1)
+}
+
+proc sent_to(to) {
+    alloc h := file_open("/dev/fd/0", "rb")
+    alloc left := config.number(env_get("CONTENT_LENGTH") ?? "") ?? -1
+    alloc more := proc() {
+        if left == 0 { return to_bytes([]) }
+        alloc b := tcp_read(h, left < 0 or left > 262144 ? 262144 : left)
+        if left > 0 { left -= length(b) }
+        return b
+    }
+    alloc packed := env_get("HTTP_CONTENT_ENCODING") ?? ""
+    if packed == "gzip" or packed == "x-gzip" {
+        alloc parts := []
+        loop true {
+            alloc b := more()
+            if length(b) == 0 { break }
+            append(parts, b)
+        }
+        alloc b := inflate.gunzip(cmd.join(parts))
+        if b == false { raise("the request is damaged") }
+        return written(to, b)
+    }
+    loop true {
+        alloc b := more()
+        if length(b) == 0 { return none }
+        written(to, b)
+    }
+}
+
+proc written(to, b) {
+    alloc at := 0
+    loop at < length(b) { at += tcp_write(to, b, at) }
+}

@@ -1,0 +1,507 @@
+;;;omg
+
+# tools/git/hunks.omg: reads patches, those of git and those of `diff -u`
+#
+# Any text can be around a patch, so a mail with one in it is good, too. For
+# each file there is
+#
+#   old, new        its names, none for one that is not there
+#   old_mode, new_mode     0 when nothing was said
+#   born, gone      whether it is made or taken away; none is "not known"
+#   what            "rename", "copy", "rewrite" or ""
+#   score           how much of it stayed the same, in percent
+#   old_id, new_id  the beginning of the ids of its content, or ""
+#   parts           [{old_at, old_count, new_at, new_count, lines}]: `lines` are
+#                   [sign, bytes, where it stands in the patch]
+#   binary          whether it has no lines; then `fore` and `back` are the
+#                   data, {way: "literal" or "delta", data}, or none
+#   git             whether it was written by git, which says more
+
+import "../lib/inflate.omg" as inflate
+import "../unix/lib/patches.omg" as patches
+import "ids.omg" as ids
+import "patch.omg" as patch
+import "store.omg" as store
+
+proc begins(line, sign) {
+    if length(line) < length(sign) { return false }
+    return line[:length(sign)] == string_bytes(sign)
+}
+
+proc text_of(line) {
+    alloc n := length(line)
+    return bytes_to_string(n > 0 and line[n - 1] == 10 ? line[:n - 1] : line)
+}
+
+# The same of a line at the top of a file's part: a return at its end does not
+# belong to a name.
+proc title_of(line) {
+    alloc text := text_of(line)
+    return text != "" and text[length(text) - 1] == "\r" ? text[:length(text) - 1] : text
+}
+
+# A name without its first `count` folders, none if it has not as many.
+proc stripped(name, count) {
+    alloc i := 0
+    loop count > 0 {
+        alloc at := str_find(name, "/", i)
+        if at < 0 { return none }
+        i := at + 1
+        count -= 1
+    }
+    loop i > 0 and i < length(name) and name[i] == "/" { i += 1 }
+    return i >= length(name) ? none : name[i:]
+}
+
+proc is_digit(c) { return c >= "0" and c <= "9" }
+
+# "@@ -1,2 +3,4 @@": {old_at, old_count, new_at, new_count}, or none
+proc ranges(line) {
+    if not begins(line, "@@ -") { return none }
+    alloc text := text_of(line)
+    alloc a := patches.pair(text[4:])
+    if a == none { return none }
+    if a[2][:2] != " +" { return none }
+    alloc b := patches.pair(a[2][2:])
+    if b == none { return none }
+    if b[2][:3] != " @@" { return none }
+    return {old_at: a[0], old_count: a[1] ?? 1, new_at: b[0], new_count: b[1] ?? 1, title: b[2][3:]}
+}
+
+class Reader {
+    # strip: how many folders to take from names, none to find out (1 for what
+    # git has written). root: a folder to put in front of them, "" or with "/".
+    # recount: do not believe the numbers. prefix: where the user stands.
+    proc init(bytes, how) {
+        self.lines := patch.split(bytes)
+        self.n := length(self.lines)
+        self.k := 0
+        self.how := how
+        self.strip := how.strip
+    }
+
+    proc bad(text) { raise(text) }
+
+    proc named(name) { return name == none ? none : self.how.root + name }
+
+    # All that is left: a list.
+    proc all() {
+        alloc out := []
+        loop self.k < self.n {
+            alloc p := self.next()
+            if p == none { break }
+            append(out, p)
+        }
+        return out
+    }
+
+    proc fresh() {
+        return {old: none, new: none, old_mode: 0, new_mode: 0, born: none, gone: none, what: "", score: 0, old_id: "", new_id: "", parts: [], binary: false, fore: none, back: none, git: false}
+    }
+
+    # The next file, or none.
+    proc next() {
+        loop self.k < self.n {
+            alloc line := self.lines[self.k]
+            if length(line) < 6 {
+                self.k += 1
+                continue
+            }
+            if line[0] == 64 { if ranges(line) != none { self.bad(f"patch fragment without header at line {self.k + 1}: {text_of(line)}") } }
+            alloc p := none
+            if begins(line, "diff --git ") { p := self.git_head() } elif begins(line, "--- ") and self.k + 2 < self.n {
+                if begins(self.lines[self.k + 1], "+++ ") and ranges(self.lines[self.k + 2]) != none { p := self.plain_head() }
+            }
+            if p == none {
+                self.k += 1
+                continue
+            }
+            self.body(p)
+            return p
+        }
+        return none
+    }
+
+    # === heads ==================================================================
+
+    # The name in "diff --git a/x b/x", if both are the same.
+    proc common_name(text, strip) {
+        proc same(a, b) {
+            alloc x := stripped(a, strip)
+            return x != none and x == stripped(b, strip) ? x : none
+        }
+        if text[:1] == "\"" {
+            alloc q := patches.quoted(text)
+            if q == none { return none }
+            return same(q[0], patch.unquoted(q[1][:1] == " " ? q[1][1:] : q[1]))
+        }
+        alloc at := str_find(text, " ")
+        loop at >= 0 {
+            alloc x := same(text[:at], patch.unquoted(text[at + 1:]))
+            if x != none { return x }
+            at := str_find(text, " ", at + 1)
+        }
+        return none
+    }
+
+    proc mode(text) {
+        alloc v := 0
+        alloc i := 0
+        loop i < length(text) and text[i] >= "0" and text[i] <= "7" {
+            v := v * 8 + ascii(text[i]) - 48
+            i += 1
+        }
+        if i == 0 or i < length(text) and str_find(" \t\r", text[i]) < 0 { self.bad(f"invalid mode on line {self.k + 1}: {text}") }
+        return v
+    }
+
+    # What stands behind "--- ", "+++ ": a name that ends with a tab at most.
+    proc name(text, strip) {
+        if text[:1] == "\"" {
+            alloc q := patches.quoted(text)
+            if q != none { return stripped(q[0], strip) }
+        }
+        alloc tab := str_find(text, "\t")
+        return stripped(tab < 0 ? text : text[:tab], strip)
+    }
+
+    proc check_name(p, side, text, strip) {
+        alloc before := side == "old" ? p.old : p.new
+        alloc absent := (side == "old" ? p.born : p.gone) == true
+        alloc is_null := text == "/dev/null" or text[:10] == "/dev/null\t"
+        if absent {
+            if not is_null { self.bad(f"git apply: bad git-diff - expected /dev/null, got {self.name(text, 0)} on line {self.k + 1}") }
+            return none
+        }
+        if is_null { return before }
+        alloc name := self.named(self.name(text, strip))
+        if before != none and name != before { self.bad(f"git apply: bad git-diff - inconsistent {side} filename on line {self.k + 1}") }
+        return name
+    }
+
+    proc git_head() {
+        alloc p := self.fresh()
+        p.git := true
+        p.born := false
+        p.gone := false
+        alloc strip := self.strip ?? 1
+        alloc inner := strip > 0 ? strip - 1 : 0
+        alloc first := self.k
+        alloc usual := self.named(self.common_name(title_of(self.lines[self.k])[11:], strip))
+        self.k += 1
+        loop self.k < self.n {
+            alloc line := self.lines[self.k]
+            if length(line) == 0 or line[length(line) - 1] != 10 { break }
+            alloc text := title_of(line)
+            if begins(line, "@@ -") { break }
+            if begins(line, "--- ") { p.old := self.check_name(p, "old", text[4:], strip) } elif begins(line, "+++ ") { p.new := self.check_name(p, "new", text[4:], strip) } elif begins(line, "old mode ") { p.old_mode := self.mode(text[9:]) } elif begins(line, "new mode ") { p.new_mode := self.mode(text[9:]) } elif begins(line, "deleted file mode ") {
+                p.gone := true
+                p.old := usual
+                p.old_mode := self.mode(text[18:])
+            } elif begins(line, "new file mode ") {
+                p.born := true
+                p.new := usual
+                p.new_mode := self.mode(text[14:])
+            } elif begins(line, "copy from ") {
+                p.what := "copy"
+                p.old := self.named(self.name(text[10:], inner))
+            } elif begins(line, "copy to ") {
+                p.what := "copy"
+                p.new := self.named(self.name(text[8:], inner))
+            } elif begins(line, "rename from ") or begins(line, "rename old ") {
+                p.what := "rename"
+                p.old := self.named(self.name(text[(text[7] == "f" ? 12 : 11):], inner))
+            } elif begins(line, "rename to ") or begins(line, "rename new ") {
+                p.what := "rename"
+                p.new := self.named(self.name(text[(text[7] == "t" ? 10 : 11):], inner))
+            } elif begins(line, "similarity index ") or begins(line, "dissimilarity index ") {
+                alloc n := patches.number(text[(text[0] == "s" ? 17 : 20):])
+                p.score := n == none or n[0] > 100 ? 0 : n[0]
+                if text[0] == "d" { p.what := "rewrite" }
+            } elif begins(line, "index ") {
+                alloc rest := text[6:]
+                alloc dots := str_find(rest, "..")
+                if dots > 0 and dots <= 40 {
+                    alloc end := str_find(rest, " ")
+                    if end < 0 { end := length(rest) }
+                    if ids.is_hex(rest[:dots]) and ids.is_hex(rest[dots + 2:end]) and end - dots - 2 <= 40 {
+                        p.old_id := rest[:dots]
+                        p.new_id := rest[dots + 2:end]
+                        if end < length(rest) { p.old_mode := self.mode(rest[end + 1:]) }
+                    }
+                }
+            } else { break }
+            self.k += 1
+        }
+        if self.k == first + 1 { return none }         # only a line that looked like one
+        if p.old == none and p.new == none {
+            if usual == none { self.bad(f"git diff header lacks filename information when removing {strip} leading pathname component{strip == 1 ? "" : "s"} (line {self.k + 1})") }
+            p.old := usual
+            p.new := usual
+        }
+        if p.born != true and p.old == none or p.gone != true and p.new == none { self.bad(f"git diff header lacks filename information (line {self.k + 1})") }
+        if p.born == true { p.old := none }
+        if p.gone == true { p.new := none }
+        return p
+    }
+
+    # How many folders "a/x" has too many, seen from where the user is.
+    proc guess(name) {
+        if name == "/dev/null" { return none }
+        if str_find(name, "/") < 0 { return 0 }
+        alloc prefix := self.how.prefix
+        if prefix != "" {
+            if name[:length(prefix)] == prefix { return length(store.split(prefix, "/")) - 1 }
+            alloc rest := name[str_find(name, "/") + 1:]
+            if rest[:length(prefix)] == prefix { return length(store.split(prefix, "/")) }
+        }
+        return none
+    }
+
+    # "--- a/x  date", "+++ b/x  date"
+    proc plain_head() {
+        alloc p := self.fresh()
+        alloc a := patches.name_and_date(text_of(self.lines[self.k])[4:])
+        alloc b := patches.name_and_date(text_of(self.lines[self.k + 1])[4:])
+        if self.strip == none {
+            alloc x := self.guess(a[0]) ?? self.guess(b[0])
+            if x != none and x == (self.guess(b[0]) ?? x) { self.strip := x }
+        }
+        alloc strip := self.strip ?? 1
+        if a[0] == "/dev/null" {
+            p.born := true
+            p.gone := false
+            p.new := stripped(b[0], strip)
+        } elif b[0] == "/dev/null" {
+            p.born := false
+            p.gone := true
+            p.old := stripped(a[0], strip)
+        } else {
+            # of "x.orig" and "x" the shorter one is meant
+            alloc old := stripped(a[0], strip)
+            alloc name := stripped(b[0], strip)
+            if name == none or old != none and name[:length(old)] == old { name := old }
+            if patches.is_absent(a[0], a[1]) {
+                p.born := true
+                p.gone := false
+                p.new := name
+            } elif patches.is_absent(b[0], b[1]) {
+                p.born := false
+                p.gone := true
+                p.old := name
+            } else {
+                p.old := name
+                p.new := name
+            }
+        }
+        if p.old == none and p.new == none { self.bad(f"unable to find filename in patch at line {self.k + 1}") }
+        p.old := self.named(p.old)
+        p.new := self.named(p.new)
+        self.k += 2
+        return p
+    }
+
+    # === what follows ============================================================
+
+    proc body(p) {
+        alloc old := 0
+        alloc new := 0
+        alloc same := 0
+        loop self.k < self.n {
+            if not begins(self.lines[self.k], "@@ -") { break }
+            alloc h := self.part()
+            append(p.parts, h)
+            for l in h.lines { if l[0] == 45 { old += 1 } elif l[0] == 43 { new += 1 } else { same += 1 } }
+        }
+        if p.parts != [] {
+            if old + same > 0 {
+                if p.born == true { self.bad(f"new file {p.new} depends on old contents") }
+                p.born := false
+            } elif length(p.parts) > 1 { p.born := p.born ?? false }
+            if new + same > 0 {
+                if p.gone == true { self.bad(f"deleted file {p.old} still has contents") }
+                p.gone := false
+            }
+            return none
+        }
+        if self.k < self.n {
+            alloc line := self.lines[self.k]
+            if begins(line, "GIT binary patch\n") {
+                self.k += 1
+                p.binary := true
+                p.fore := self.data()
+                if p.fore == none { self.bad(f"unrecognized binary patch at line {self.k}") }
+                p.back := self.data()
+                return none
+            }
+            for word in ["Binary files ", "Files "] {
+                alloc text := text_of(line)
+                if begins(line, word) and text[length(text) - 7:] == " differ" {
+                    self.k += 1
+                    p.binary := true
+                    return none
+                }
+            }
+        }
+        if p.old != p.new or p.old_mode != p.new_mode and p.new_mode != 0 or p.what != "" { return none }
+        p.nothing := self.k + 1
+    }
+
+    # One hunk.
+    proc part() {
+        alloc h := ranges(self.lines[self.k])
+        if h == none { self.bad(f"corrupt patch at line {self.k + 1}") }
+        h.lines := []
+        self.k += 1
+        if self.how.recount { self.count_again(h) }
+        alloc old := h.old_count
+        alloc new := h.new_count
+        loop old > 0 or new > 0 {
+            if self.k >= self.n { self.bad(f"corrupt patch at line {self.k + 1}") }
+            alloc line := self.lines[self.k]
+            if line[length(line) - 1] != 10 { self.bad(f"corrupt patch at line {self.k + 1}") }
+            alloc sign := line[0]
+            if sign == 10 or sign == 32 {
+                # some programs take away the blank of an empty line
+                if old == 0 or new == 0 { self.bad(f"corrupt patch at line {self.k + 1}") }
+                old -= 1
+                new -= 1
+                append(h.lines, [32, sign == 10 ? line : line[1:], self.k + 1])
+            } elif sign == 45 and old > 0 {
+                old -= 1
+                append(h.lines, [45, line[1:], self.k + 1])
+            } elif sign == 43 and new > 0 {
+                new -= 1
+                append(h.lines, [43, line[1:], self.k + 1])
+            } elif sign == 92 and length(h.lines) > 0 and length(line) >= 12 { self.unended(h) } else { self.bad(f"corrupt patch at line {self.k + 1}") }
+            self.k += 1
+        }
+        if self.k < self.n {
+            if begins(self.lines[self.k], "\\ ") and length(self.lines[self.k]) >= 12 and length(h.lines) > 0 {
+                self.unended(h)
+                self.k += 1
+            }
+        }
+        return h
+    }
+
+    # "\ No newline at end of file" is about the line before.
+    proc unended(h) {
+        alloc l := h.lines[length(h.lines) - 1]
+        if length(l[1]) > 0 and l[1][length(l[1]) - 1] == 10 { l[1] := l[1][:length(l[1]) - 1] }
+    }
+
+    # For patches that somebody has edited by hand.
+    proc count_again(h) {
+        alloc old := 0
+        alloc new := 0
+        alloc k := self.k
+        loop k < self.n {
+            alloc line := self.lines[k]
+            alloc sign := line[0]
+            if sign == 32 or sign == 10 {
+                old += 1
+                new += 1
+            } elif sign == 45 {
+                if begins(line, "-- \n") or begins(line, "--- ") { break }
+                old += 1
+            } elif sign == 43 { new += 1 } elif sign != 92 {
+                if sign == 64 or sign == 100 { break }
+                self.bad(f"recount: unexpected line: {text_of(line)}")
+            }
+            k += 1
+        }
+        h.old_count := old
+        h.new_count := new
+    }
+
+    # "literal 12" and lines with 85 signs for the numbers, up to an empty one.
+    proc data() {
+        if self.k >= self.n { return none }
+        alloc text := text_of(self.lines[self.k])
+        alloc way := text[:6] == "delta " ? "delta" : text[:8] == "literal " ? "literal" : none
+        if way == none { return none }
+        alloc size := patches.number(text[length(way) + 1:])
+        if size == none { return none }
+        self.k += 1
+        alloc out := to_bytes([])
+        loop true {
+            if self.k >= self.n { self.bad(f"corrupt binary patch at line {self.k + 1}: ") }
+            alloc line := self.lines[self.k]
+            self.k += 1
+            if length(line) == 1 { break }
+            if not self.unpack(out, line) { self.bad(f"corrupt binary patch at line {self.k}: {text_of(line)}") }
+        }
+        alloc whole := false
+        if length(out) > 0 { whole := inflate.zlib(out, size[0]) }
+        if whole == false or length(whole) != size[0] { self.bad(f"corrupt binary patch at line {self.k}: ") }
+        return {way: way, data: whole}
+    }
+
+    # The first sign says how many bytes there are, five more stand for four each.
+    proc unpack(out, line) {
+        alloc n := length(line) - 1
+        alloc c := line[0]
+        alloc count := c >= 65 and c <= 90 ? c - 64 : c >= 97 and c <= 122 ? c - 70 : 0
+        if count == 0 or n < 6 or (n - 1) % 5 != 0 or count > (n - 1) // 5 * 4 or count + 3 < (n - 1) // 5 * 4 { return false }
+        alloc i := 1
+        loop i < n {
+            alloc v := 0
+            for k in i..i + 5 {
+                alloc x := VALUES[line[k]]
+                if x == 255 { return false }
+                v := v * 85 + x
+            }
+            if v > 0xFFFFFFFF { return false }
+            for k in 0..4 {
+                if count > 0 { append(out, v >> (24 - 8 * k) & 255) }
+                count -= 1
+            }
+            i += 5
+        }
+        return true
+    }
+}
+
+proc values() {
+    alloc out := bytes_repeat(255, 256)
+    for i, c in patch.SIGNS { out[c] := i }
+    return out
+}
+
+alloc VALUES := values()
+
+# The same patch the other way round.
+proc turned(p) {
+    alloc out := {**p}
+    out.old := p.new
+    out.new := p.old
+    # a mode that was said without another one is that of both sides
+    if p.new_mode != 0 or p.gone == true {
+        out.old_mode := p.new_mode
+        out.new_mode := p.old_mode
+    }
+    out.born := p.gone
+    out.gone := p.born
+    out.old_id := p.new_id
+    out.new_id := p.old_id
+    out.fore := p.back
+    out.back := p.fore
+    out.parts := [{old_at: h.new_at, old_count: h.new_count, new_at: h.old_at, new_count: h.old_count, lines: backwards(h.lines), title: h.title, was: h} for h in p.parts]
+    return out
+}
+
+# "-" is "+" then, and stands before it.
+proc backwards(lines) {
+    alloc out := []
+    alloc held := []
+    for l in lines {
+        if l[0] == 45 { append(held, [43, l[1], l[2]]) } elif l[0] == 43 { append(out, [45, l[1], l[2]]) } else {
+            for h in held { append(out, h) }
+            held := []
+            append(out, l)
+        }
+    }
+    for h in held { append(out, h) }
+    return out
+}

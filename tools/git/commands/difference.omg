@@ -1,0 +1,401 @@
+;;;omg
+
+# tools/git/commands/difference.omg: diff, and its parts for scripts
+
+import "../../unix/lib/cmd.omg" as cmd
+import "../options.omg" as options
+import "../changes.omg" as changes
+import "../combined.omg" as combined
+import "../commits.omg" as commits
+import "../difference.omg" as difference
+import "../ids.omg" as ids
+import "../index.omg" as index
+import "../locks.omg" as locks
+import "../modes.omg" as modes
+import "../merges.omg" as merges
+import "../names.omg" as names
+import "../outer.omg" as outer
+import "../patch.omg" as patch
+import "../paths.omg" as paths
+import "../repo.omg" as repo
+import "../say.omg" as say
+import "../store.omg" as store
+import "../talk.omg" as talk
+import "../trees.omg" as trees
+import "../work.omg" as work
+import "history.omg" as history
+
+alloc MORE := "cached staged merge-base index 1,base 2,ours 3,theirs 0,none c,combined cc"
+
+alloc USAGE := "diff [<options>] [<commit>] [--] [<path>...]\ndiff [<options>] --cached [--merge-base] [<commit>] [--] [<path>...]\ndiff [<options>] [--merge-base] <commit> [<commit>...] <commit> [--] [<path>...]\ndiff [<options>] <commit>...<commit> [--] [<path>...]\ndiff [<options>] <blob> <blob>\ndiff [<options>] --no-index [--] <path> <path>"
+
+proc finish(list, d) {
+    if d.exit_code and cmd.st.code & 1 == 0 and difference.differs(list, d) { cmd.st.code += 1 }
+}
+
+# Notes how the files look now, so that the next one is quicker.
+proc remember_index() {
+    if not index.st.touched and not index.st.changed { return none }
+    alloc lock := none
+    try { lock := locks.attempt(repo.index_file()) } except e { return none }
+    if lock != none { index.save(lock, work.still_same) }
+}
+
+proc diff(words) {
+    alloc no_index := false
+    for w in words {
+        if w == "--no-index" { no_index := true }
+        if w == "--" { break }
+    }
+    if no_index or not repo.find() {
+        alloc o := options.read([w for w in words if w != "--no-index"], f"{MORE} {difference.SPEC}", USAGE)
+        alloc d := difference.read(o, "patch")
+        d.outer := o.ext_diff != false
+        if length(o.rest) != 2 {
+            if not no_index { say.warning("Not a git repository. Use --no-index to compare two paths outside a working tree") }
+            say.err("usage: git diff --no-index [<options>] <path> <path>\n")
+            say.leave(129)
+        }
+        return outside(o.rest[0], o.rest[1], d)
+    }
+    alloc o := options.read(words, f"{MORE} {difference.SPEC}", USAGE)
+    alloc d := difference.read(o, "patch")
+    d.outer := o.ext_diff != false
+    alloc cached := o.cached == true or o.staged == true
+    # what is a commit, and what a file
+    alloc rest := o.rest
+    alloc list := o.dash >= 0 ? rest[:o.dash] : rest
+    alloc files := o.dash >= 0 ? rest[o.dash:] : []
+    alloc found := []
+    for i, w in list {
+        alloc dots := str_find(w, "..")
+        alloc r := none
+        if dots >= 0 and w != ".." {
+            alloc three := w[dots:dots + 3] == "..."
+            alloc a := names.find(dots == 0 ? "HEAD" : w[:dots], "commit")
+            alloc second := w[dots + (three ? 3 : 2):]
+            alloc b := names.find(second == "" ? "HEAD" : second, "commit")
+            if a != none and b != none {
+                if three {
+                    alloc bases := commits.bases(names.peel(a, "commit"), [names.peel(b, "commit")])
+                    if length(bases) == 0 { say.die(f"{w}: no merge base") }
+                    if length(bases) > 1 { say.warning(f"{w}: multiple merge bases, using {bases[0]}") }
+                    a := bases[0]
+                }
+                append(found, {id: a, mode: 0, path: none})
+                append(found, {id: b, mode: 0, path: none})
+                continue
+            }
+        } elif w[:1] == "^" and names.find(w[1:], "") != none {
+            found := [{id: names.find(w[1:], ""), mode: 0, path: none}, *found]
+            continue
+        } else {
+            r := names.look(w, "")
+        }
+        if r == none {
+            if o.dash >= 0 { say.die(f"bad revision '{w}'") }
+            files := list[i:]
+            for f in files { if f[:1] != ":" and str_find(f, "*") < 0 and not there(f) { names.unknown(f) } }
+            break
+        }
+        append(found, r)
+    }
+    if o.follow == true and length(files) != 1 { say.die("--follow requires exactly one pathspec") }
+    d.follow := o.follow == true
+    alloc spec := paths.read(files)
+    alloc kinds := [store.kind(f.id) for f in found]
+    alloc out := []
+    alloc merged := []
+    alloc origin := none               # the tree with the old side, none for the index
+    if length(found) == 2 and (kinds[0] == "blob" or kinds[1] == "blob") {
+        if kinds[0] != kinds[1] { say.die("unable to diff a blob and a tree") }
+        alloc a := found[0]
+        alloc b := found[1]
+        alloc c := changes.by_modes(b.path ?? b.id, a.mode == 0 ? modes.FILE : a.mode, a.id, b.mode == 0 ? modes.FILE : b.mode, b.id)
+        c.from := a.path ?? a.id
+        if a.id != b.id or c.old_mode != c.new_mode { out := [c] }
+        d.renames := false
+    } elif length(found) == 1 and kinds[0] == "blob" {
+        repo.need_work()
+        if length(files) != 1 { say.usage("usage: git " + USAGE + "\n") }
+        alloc path := spec.items[0].path
+        alloc about := work.info(path)
+        alloc c := changes.by_modes(path, found[0].mode == 0 ? modes.FILE : found[0].mode, found[0].id, work.mode_of(about, none), ids.NONE)
+        c.work := true
+        out := [c]
+        difference.name_sides(d, "o", "w")
+    } elif length(found) > 2 {
+        # the first against all others, as for a merge
+        alloc c := commits.read(names.peel(found[0].id, "commit"))
+        alloc others := [names.peel(f.id, "commit") for f in found[1:]]
+        merged := combined.of_merge({tree: c.tree, parents: others}, spec, d)
+        combined.put(merged, d.o, true)
+        return finish(merged, d)
+    } elif length(found) == 2 {
+        alloc a := names.peel(found[0].id, "tree")
+        if o.merge_base == true { a := commits.read(commits.bases(names.peel(found[0].id, "commit"), [names.peel(found[1].id, "commit")])[0]).tree }
+        alloc b := names.peel(found[1].id, "tree")
+        out := difference.chosen(followed(d.trees ? changes.with_folders(a, b, spec) : changes.between_trees(a, b, spec), a, b, d), d, proc() { return changes.unchanged(a) })
+        difference.put(out, d, difference.columns())
+        return finish(out, d)
+    } else {
+        if not cached { repo.need_work() }
+        alloc tree := ""
+        if length(found) == 1 {
+            tree := names.peel(found[0].id, "tree")
+            if o.merge_base == true {
+                alloc head := names.find("HEAD", "commit")
+                alloc bases := commits.bases(names.peel(found[0].id, "commit"), [head])
+                if length(bases) == 0 { say.die("no merge base found") }
+                tree := commits.read(bases[0]).tree
+            }
+        } elif cached {
+            alloc head := names.find("HEAD", "commit")
+            tree := head == none ? "" : commits.read(head).tree
+        }
+        if cached or length(found) == 1 { origin := tree }
+        difference.name_sides(d, origin == none ? "i" : "c", cached ? "i" : "w")
+        if cached { out := changes.index_against(tree, spec, d.visible) } elif length(found) == 1 {
+            out := changes.since(tree, spec)
+        } else {
+            alloc side := o.base == true ? 1 : o.ours == true ? 2 : o.theirs == true ? 3 : outer.st.all != none ? 2 : 0
+            for c in changes.work_against(spec, d.visible) {
+                if c.status != "U" {
+                    append(out, c)
+                    continue
+                }
+                if side > 0 {
+                    append(out, c)
+                    alloc e := index.at_stage(c.path, side)
+                    alloc about := work.info(c.path)
+                    if e != none and about != none and about.kind != "dir" {
+                        alloc x := changes.by_modes(c.path, e.mode, e.id, work.mode_of(about, e), ids.NONE)
+                        x.work := true
+                        append(out, x)
+                    }
+                    continue
+                }
+                alloc m := being_merged(c.path)
+                if m == none or not d.patch { append(out, c) } else { append(merged, m) }
+            }
+        }
+    }
+    out := difference.chosen(out, d, proc() { return changes.unchanged(origin) })
+    if length(merged) > 0 {
+        # both kinds in the order of their names
+        alloc i := 0
+        for m in merged {
+            loop i < length(out) and out[i].path < m.path {
+                patch.put(out[i], d.o)
+                i += 1
+            }
+            combined.put([m], d.o, true)
+        }
+        for c in out[i:] { patch.put(c, d.o) }
+        out := [*out, *merged]
+    } elif not d.quiet {
+        difference.put(out, d, difference.columns())
+    }
+    remember_index()
+    finish(out, d)
+}
+
+# --follow: a single file that is new may have had another name.
+proc followed(list, a, b, d) {
+    if not d.follow or length(list) != 1 or list[0].status != "A" or a == "" { return list }
+    for x in changes.with_names(changes.between_trees(a, b, paths.everything()), d.least, false, d.limit, true, []) { if x.path == list[0].path and x.status == "R" { return [x] } }
+    return list
+}
+
+# A file whose merge did not work out, for the difference with two signs.
+proc being_merged(path) {
+    alloc a := index.at_stage(path, 2)
+    alloc b := index.at_stage(path, 3)
+    alloc about := work.info(path)
+    if a == none or b == none or about == none or about.kind == "dir" { return none }
+    return {path: path, modes: [a.mode, b.mode], olds: [a.id, b.id], letters: ["M", "M"], mode: work.mode_of(about, a), id: ids.NONE, content: proc() { return work.content(path, about) }}
+}
+
+proc there(path) { try { return file_info(repo.whole(path)) != none } except e { return false } }
+
+# Two files or folders that belong to no repository.
+proc outside(a, b, d) {
+    alloc out := []
+    difference.name_sides(d, "1", "2")
+    proc blob(path) {
+        alloc about := path == "/dev/null" ? none : path == "-" ? {kind: "file", mode: 0o644} : file_info(repo.whole(path))
+        if about == none and path != "/dev/null" { say.err(f"error: Could not access '{path}'\n") }
+        if about == none and path != "/dev/null" { say.leave(128) }
+        if about == none { return [0, ids.NONE] }
+        alloc content := path == "-" ? cmd.all_of("-") : about.kind == "link" ? string_bytes(link_target(repo.whole(path))) : cmd.needed(repo.whole(path))
+        return [modes.of(about), store.pretend("blob", content)]
+    }
+    proc one(x, y) {
+        alloc [m, i] := blob(x)
+        alloc [n, j] := blob(y)
+        if m == n and i == j { return none }
+        alloc c := changes.by_modes(y == "/dev/null" ? x : y, m, i, n, j)
+        c.from := x == "/dev/null" ? y : x
+        append(out, c)
+    }
+    proc folder(x, y) {
+        alloc all := {}
+        for dir in [x, y] { for name in read_dir(repo.whole(dir)) { all[name] := true } }
+        for name in cmd.sorted(dict_keys(all), proc(p, q) { return p < q }) {
+            alloc p := cmd.under(x, name)
+            alloc q := cmd.under(y, name)
+            if is_dir(repo.whole(p)) and is_dir(repo.whole(q)) { folder(p, q) } elif is_dir(repo.whole(p)) or is_dir(repo.whole(q)) {
+                alloc left := is_dir(repo.whole(p))
+                for name in read_dir(repo.whole(left ? p : q)) { one(left ? p + "/" + name : "/dev/null", left ? "/dev/null" : q + "/" + name) }
+            } else { one(there(p) ? p : "/dev/null", there(q) ? q : "/dev/null") }
+        }
+    }
+    if a != "-" and b != "-" and is_dir(repo.whole(a)) and is_dir(repo.whole(b)) { folder(a, b) } else {
+        # a file and a folder: the file of that name in it
+        if b != "-" and is_dir(repo.whole(b)) { b := cmd.under(b, cmd.base(a)) } elif a != "-" and is_dir(repo.whole(a)) { a := cmd.under(a, cmd.base(b)) }
+        one(a, b)
+    }
+    # whole paths lose their first slash
+    for c in out {
+        if c.from[:1] == "/" and c.from != "/dev/null" { c.from := c.from[1:] }
+        if c.path[:1] == "/" and c.path != "/dev/null" { c.path := c.path[1:] }
+    }
+    d.exit_code := true
+    d.renames := false
+    out := difference.chosen(out, d, none)
+    if not d.quiet { difference.put(out, d, difference.columns()) }
+    finish(out, d)
+}
+
+# --- for scripts ---------------------------------------------------------------------------------
+
+proc diff_tree(words) {
+    repo.need()
+    patch.taste.ignored := true
+    alloc o := options.read(words, f"r,recursive root stdin m,each-parent c,combined cc combined-all-paths diff-merges= remerge-diff dd commit-id pretty: format= v,verbose merge-base always s2 {difference.SPEC}", "diff-tree [--stdin] [-m] [-s] [-v] [--no-commit-id] [--pretty] [-t] [-r] [-c | --cc] [--root] [--merge-base] [<common-diff-options>] <tree-ish> [<tree-ish>] [<path>...]")
+    alloc way := merges.wanted(o, "none")
+    alloc d := difference.read(o, way == "dense" or way == "again" ? "patch" : "raw")
+    if (o.pretty != none or o.format != none or o.verbose == true) and o.stdin != true and length(o.rest) == 1 {
+        # with what the commit says, as show has it
+        alloc kind := d.patch or d.stat or d.numbers or d.short or d.summary or d.names != "" ? [] : ["--raw", "--no-abbrev"]
+        return history.show([*(o.verbose == true ? ["--pretty"] : []), *kind, *[w for w in words if w != "-v" and w != "-r"]])
+    }
+    if o.renames == none and o.find_renames == none and not d.copies { d.renames := false }
+    d.o.raw_whole := o.abbrev != true
+    alloc list := o.dash >= 0 ? o.rest[:o.dash] : o.rest
+    alloc ids_found := []
+    alloc files := o.dash >= 0 ? o.rest[o.dash:] : []
+    for i, w in list {
+        alloc id := names.find(w, "tree")
+        if id == none {
+            if o.dash >= 0 or length(ids_found) == 0 { names.unknown(w) }
+            files := list[i:]
+            break
+        }
+        append(ids_found, id)
+    }
+    # in scripts paths count from the top
+    alloc prefix := repo.st.prefix
+    repo.st.prefix := ""
+    alloc spec := paths.read(files)
+    repo.st.prefix := prefix
+    if o.follow == true and length(files) != 1 { say.die("--follow requires exactly one pathspec") }
+    d.follow := o.follow == true
+    alloc deep := o.recursive == true or o.trees == true or d.patch or d.stat or d.numbers or d.short or d.summary
+
+    proc show(a, b) {
+        alloc out := []
+        if deep and o.trees != true { out := changes.between_trees(a, b, spec) } elif deep {
+            out := changes.with_folders(a, b, spec)
+        } else {
+            # only what is in the topmost folder
+            alloc left := {}
+            for e in (a == "" ? [] : trees.list(a)) { left[e[0]] := e }
+            for e in (b == "" ? [] : trees.list(b)) {
+                alloc x := has_key(left, e[0]) ? left[e[0]] : none
+                dict_delete(left, e[0])
+                if x != none and x[1] == e[1] and x[2] == e[2] { continue }
+                append(out, changes.by_modes(e[0], x == none ? 0 : x[1], x == none ? ids.NONE : x[2], e[1], e[2]))
+            }
+            for name, e in left { append(out, changes.by_modes(name, e[1], e[2], 0, ids.NONE)) }
+            out := [c for c in changes.sorted(out) if spec.all or paths.fits(spec, c.path) or paths.may(spec, c.path + "/")]
+        }
+        return difference.chosen(followed(out, a, b, d), d, proc() { return changes.unchanged(a) })
+    }
+    # a merge against all of its parents at once
+    proc all(c) {
+        alloc files := combined.of_merge(c, spec, d)
+        alloc counted := d.stat or d.numbers or d.short or d.summary ? show(commits.read(c.parents[0]).tree, c.tree) : []
+        if o.commit_id != false { cmd.text(c.id + d.o.ending) }
+        difference.put(counted, {**d, patch: false, raw: false, names: false, letters: false}, difference.columns())
+        if length(files) == 0 { return none }
+        combined.put_list(files, d)
+        if d.patch {
+            if length(counted) > 0 or d.raw or d.names or d.letters { cmd.text(d.o.ending) }
+            combined.put(files, d.o, way == "dense")
+        }
+    }
+    proc one(id) {
+        alloc c := commits.read(names.peel(id, "commit"))
+        if length(c.parents) == 0 and o.root != true { return none }
+        proc title() { if o.commit_id != false { cmd.text(c.id + d.o.ending) } }
+        if length(c.parents) > 1 {
+            match way {
+                case "none" { return none }
+                case "again" {
+                    alloc [list, told] := merges.made_again(c, spec, d)
+                    if length(list) == 0 and length(told) == 0 { return none }
+                    title()
+                    return difference.put(list, {**d, o: {**d.o, told: told}}, difference.columns())
+                }
+                case "all" { return all(c) }
+                case "dense" { return all(c) }
+                else { }
+            }
+        }
+        for p in length(c.parents) == 0 ? [none] : way == "first" ? c.parents[:1] : c.parents {
+            alloc out := show(p == none ? "" : commits.read(p).tree, c.tree)
+            if length(out) == 0 { continue }
+            title()
+            difference.put(out, d, difference.columns())
+            finish(out, d)
+        }
+    }
+    if o.stdin == true {
+        return talk.each(false, proc(line) { one(store.split(line, " ")[0]) })
+    }
+    if length(ids_found) == 1 { return one(ids_found[0]) }
+    if length(ids_found) != 2 { say.usage("usage: git diff-tree [<options>] <tree-ish> [<tree-ish>] [<path>...]\n") }
+    alloc out := show(names.peel(ids_found[0], "tree"), names.peel(ids_found[1], "tree"))
+    difference.put(out, d, difference.columns())
+    finish(out, d)
+}
+
+proc diff_index(words) {
+    repo.need()
+    patch.taste.ignored := true
+    alloc o := options.read(words, f"cached m,missing merge-base {difference.SPEC}", "diff-index [-m] [--cached] [--merge-base] [<common-diff-options>] <tree-ish> [<path>...]")
+    alloc d := difference.read(o, "raw")
+    if o.renames == none and o.find_renames == none and not d.copies { d.renames := false }
+    d.o.raw_whole := o.abbrev != true
+    if length(o.rest) == 0 { say.usage("usage: git diff-index [-m] [--cached] [--merge-base] [<common-diff-options>] <tree-ish> [<path>...]\n") }
+    alloc id := names.find(o.rest[0], "tree")
+    if id == none { names.unknown(o.rest[0]) }
+    alloc tree := names.peel(id, "tree")
+    alloc spec := paths.read(o.rest[1:])
+    alloc out := difference.chosen(o.cached == true ? changes.index_against(tree, spec, d.visible) : changes.since(tree, spec), d, proc() { return changes.unchanged(tree) })
+    if not d.quiet { difference.put(out, d, difference.columns()) }
+    finish(out, d)
+}
+
+proc diff_files(words) {
+    repo.need_work()
+    patch.taste.ignored := true
+    alloc o := options.read(words, f"q,skip-missing 1,base 2,ours 3,theirs 0,none c,combined cc {difference.SPEC}", "diff-files [-q] [-0 | -1 | -2 | -3 | -c | --cc] [<common-diff-options>] [<path>...]")
+    alloc d := difference.read(o, "raw")
+    if o.renames == none and o.find_renames == none and not d.copies { d.renames := false }
+    d.o.raw_whole := o.abbrev != true
+    alloc out := difference.chosen(changes.work_against(paths.read(o.rest), d.visible), d, proc() { return changes.unchanged(none) })
+    if not d.quiet { difference.put(out, d, difference.columns()) }
+    finish(out, d)
+}

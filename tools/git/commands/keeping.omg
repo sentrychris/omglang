@@ -1,0 +1,274 @@
+;;;omg
+
+# tools/git/commands/keeping.omg: credential, credential-store, credential-cache
+#
+# `git credential` asks the helpers for a name and a password as git itself does.
+# The two others are such helpers: the first keeps them in a file that only its
+# user can read, the second in the memory of a program, for some minutes.
+
+import "../../unix/lib/cmd.omg" as cmd
+import "../config.omg" as config
+import "../locks.omg" as locks
+import "../options.omg" as options
+import "../say.omg" as say
+import "../secrets.omg" as secrets
+import "../store.omg" as store
+import "../talk.omg" as talk
+
+alloc CREDENTIAL := "credential (fill|approve|reject)"
+
+proc given() {
+    alloc c := secrets.empty()
+    # an empty line is the end, since who asks may wait for the answer
+    alloc lines := talk.Lines(false)
+    alloc text := ""
+    loop true {
+        alloc line := lines.text()
+        if line == none or line == "" or line == "\r" { break }
+        text += line + "\n"
+    }
+    secrets.read(c, text, " from stdin")
+    return c
+}
+
+proc credential(words) {
+    if length(words) != 1 { say.usage(options.shown(CREDENTIAL)) }
+    if not (words[0] in ["fill", "approve", "reject"]) { say.usage(options.shown(CREDENTIAL)) }
+    alloc c := given()
+    match words[0] {
+        case "fill" {
+            secrets.fill(c)
+            cmd.text(secrets.written(c))
+        }
+        case "approve" { secrets.approve(c) }
+        case "reject" { secrets.reject(c) }
+    }
+}
+
+# Whether what is kept is what is asked for: `c` may leave things open.
+proc is_that(c, kept, word_too) {
+    for f in word_too ? ["protocol", "host", "path", "username", "password"] : ["protocol", "host", "path", "username"] {
+        if c[f] != none and c[f] != kept[f] { return false }
+    }
+    return true
+}
+
+# --- in a file ------------------------------------------------------------------------------------
+
+alloc STORE := "credential-store [<options>] <action>"
+
+# An address in each line: https://ada:word@example.org
+proc lines(path) {
+    if not file_exists(path) { return [] }
+    alloc text := ""
+    try { text := bytes_to_string(cmd.all_of(path)) } except e { say.die(f"unable to open {path}: {cmd.why(e)}") }
+    return [l for l in store.split(text, "\n") if l != ""]
+}
+
+proc line_of(c) { return f"{c.protocol}://{secrets.encoded(c.username, true)}:{secrets.encoded(c.password, true)}@{encoded_host(c.host ?? "")}{c.path == none ? "" : "/" + encoded_host(c.path)}" }
+
+# As in secrets.encoded, but the signs stay that have a meaning in an address.
+proc encoded_host(text) {
+    alloc out := ""
+    for x in text { out += str_find("!*'();@&=+$,/?#[]", x) >= 0 ? x : secrets.encoded(x, true) }
+    return out
+}
+
+proc credential_store(words) {
+    alloc o := options.read(words, "file=", STORE)
+    if length(o.rest) != 1 { say.usage(options.shown(STORE)) }
+    umask(0o077)
+    alloc files := [o.file]
+    if o.file == none {
+        alloc more := (env_get("XDG_CONFIG_HOME") ?? "") != "" ? env_get("XDG_CONFIG_HOME") : config.home() + "/.config"
+        files := [config.home() + "/.git-credentials", more + "/git/credentials"]
+        if config.home() == "" { say.die("unable to set up default path; use --file") }
+    }
+    alloc c := given()
+    alloc verb := o.rest[0]
+    if verb == "get" {
+        for f in files { for l in lines(f) {
+            alloc k := secrets.from_address(l)
+            if k == none { continue }
+            if secrets.is_full(k) and is_that(c, k, false) {
+                cmd.text(f"username={k.username}\npassword={k.password}\n")
+                return none
+            }
+        } }
+    } elif verb == "store" {
+        if c.protocol == none or c.host == none and c.path == none or not secrets.is_full(c) { return none }
+        # where one was before, else the first
+        alloc into := files[0]
+        for f in files { if file_exists(f) {
+            into := f
+            break
+        } }
+        change(into, c, line_of(c))
+    } elif verb == "erase" {
+        if c.protocol == none and c.host == none and c.path == none and c.username == none { return none }
+        for f in files { if file_exists(f) { change(f, c, none) } }
+    }
+}
+
+# Without those that `c` stands for; `line` comes first.
+proc change(path, c, line) {
+    alloc out := line == none ? [] : [line]
+    alloc had := lines(path)
+    for l in had {
+        alloc k := secrets.from_address(l)
+        if k != none { if is_that(c, k, line == none) { continue } }
+        append(out, l)
+    }
+    if line == none and length(out) == length(had) { return none }
+    alloc lock := none
+    # somebody else may write just now
+    for i in 0..10 {
+        try { lock := locks.attempt(path) } except e { say.die(f"unable to write {path}: {cmd.why(e)}") }
+        if lock != none { break }
+        sleep_ms(100)
+    }
+    if lock == none { say.die(f"unable to get credential storage lock in 1000 ms: File exists") }
+    locks.write(lock, list_join([l + "\n" for l in out], ""))
+    locks.keep(lock)
+}
+
+# --- in memory ------------------------------------------------------------------------------------
+
+alloc CACHE := "credential-cache [<options>] <action>"
+
+proc usual_place() {
+    alloc old := config.home() + "/.git-credential-cache"
+    if config.home() != "" and is_dir(old) { return old + "/socket" }
+    alloc cache := (env_get("XDG_CACHE_HOME") ?? "") != "" ? env_get("XDG_CACHE_HOME") : config.home() + "/.cache"
+    return cache + "/git/credential/socket"
+}
+
+proc credential_cache(words) {
+    alloc o := options.read(words, "timeout= socket=", CACHE)
+    if length(o.rest) != 1 { say.usage(options.shown(CACHE)) }
+    alloc verb := o.rest[0]
+    if not (verb in ["get", "store", "erase", "exit"]) { return none }
+    alloc time := 900
+    if o.timeout != none {
+        time := config.number(o.timeout)
+        if time == none {
+            say.error("option `timeout' expects a numerical value")
+            say.leave(129)
+        }
+    }
+    alloc place := o.socket ?? usual_place()
+    alloc text := verb == "exit" ? "" : secrets.written(given())
+    alloc h := none
+    try { h := tcp_connect("unix:" + place, 0) } except e {
+        if verb != "store" { return none }
+        h := started(place)
+    }
+    try {
+        send(h, f"action={verb}\ntimeout={time}\n{text}\n")
+        alloc said := []
+        loop true {
+            alloc b := tcp_read(h, 65536)
+            if length(b) == 0 { break }
+            append(said, b)
+        }
+        cmd.put(cmd.join(said))
+    } finally { tcp_close(h) }
+}
+
+proc send(h, text) {
+    alloc b := string_bytes(text)
+    alloc at := 0
+    loop at < length(b) { at += tcp_write(h, b, at) }
+}
+
+# What anybody could open would be no secret.
+proc check_folder(dir) {
+    if not is_dir(dir) { return none }
+    if (file_info(dir).mode & 0o077) != 0 { say.die(f"others can read what is in {dir}: no passwords are kept there\nchmod 0700 {dir}") }
+}
+
+# Starts the program that keeps them, and waits until it can be asked.
+proc started(place) {
+    check_folder(locks.folder(place))
+    try {
+        alloc p := process_start([executable_path(), "credential-cache--daemon", place], {stdin: "null", stdout: "pipe", stderr: "null", group: true, ignore: ["HUP"], dir: "/"})
+        alloc b := tcp_read(p.stdout, 16)
+        tcp_close(p.stdout)
+        if length(b) == 0 { say.die("the cache of passwords did not start") }
+        return tcp_connect("unix:" + place, 0)
+    } except e { say.die(f"unable to connect to cache daemon: {cmd.why(e)}") }
+}
+
+proc cache_daemon(words) {
+    alloc rest := options.read(words, "debug", "credential-cache--daemon [--debug] <socket_path>").rest
+    if length(rest) != 1 { say.usage("usage: git credential-cache--daemon [--debug] <socket_path>\n") }
+    alloc place := rest[0]
+    if place[:1] != "/" { say.die("socket directory must be an absolute path") }
+    umask(0o077)
+    alloc dir := locks.folder(place)
+    if not is_dir(dir) { make_dir(dir) }
+    check_folder(dir)
+    if file_exists(place) { file_remove(place) }
+    alloc l := tcp_listen("unix:" + place, 0)
+    cmd.text("ok\n")
+    cmd.flush()
+    # nobody waits for the end of this one
+    file_close(1)
+    alloc kept := []
+    alloc end := clock_ms() + 30000
+    alloc on := true
+    loop on {
+        alloc now := clock_ms()
+        kept := [k for k in kept if k.until > now]
+        for k in kept { if k.until > end { end := k.until } }
+        if length(kept) == 0 and now >= end { break }
+        alloc wait := end - now
+        for k in kept { if k.until - now < wait { wait := k.until - now } }
+        if length(tcp_poll([l], [], wait < 1 ? 1 : wait)[0]) == 0 { continue }
+        alloc h := tcp_accept(l)
+        try {
+            alloc r := asked(h)
+            match r.action {
+                case "get" { for k in kept { if is_that(r.c, k.c, false) {
+                    alloc extra := ""
+                    for f in ["password_expiry_utc", "oauth_refresh_token"] { if k.c[f] != none { extra += f"{f}={k.c[f]}\n" } }
+                    send(h, f"username={k.c.username}\npassword={k.c.password}\n{extra}")
+                    break
+                } } }
+                case "store" { if r.c.protocol != none and secrets.is_full(r.c) {
+                    kept := [k for k in kept if not is_that(r.c, k.c, false)]
+                    append(kept, {c: r.c, until: clock_ms() + r.timeout * 1000})
+                    end := 0
+                } }
+                case "erase" { kept := [k for k in kept if not is_that(r.c, k.c, true)] }
+                case "exit" { on := false }
+            }
+        } except e { }
+        if not on { file_remove(place) }
+        tcp_close(h)
+    }
+    if on { file_remove(place) }
+}
+
+# What somebody wants, up to an empty line. They get five seconds.
+proc asked(h) {
+    alloc b := to_bytes([])
+    alloc until := clock_ms() + 5000
+    loop length(b) < 65536 {
+        alloc left := until - clock_ms()
+        if left <= 0 or length(tcp_poll([h], [], left)[0]) == 0 { raise("too slow") }
+        alloc more := tcp_read(h, 65536)
+        if length(more) == 0 { break }
+        b := b + more
+        if length(b) > 1 { if b[length(b) - 1] == 10 and b[length(b) - 2] == 10 { break } }
+    }
+    alloc out := {action: "", timeout: 0, c: secrets.empty()}
+    alloc text := bytes_to_string(b)
+    alloc one := str_find(text, "\n")
+    alloc two := one < 0 ? -1 : str_find(text, "\n", one + 1)
+    if two < 0 { return out }
+    out.action := text[7:one]
+    out.timeout := config.number(text[one + 9:two]) ?? 0
+    secrets.read(out.c, text[two + 1:], "")
+    return out
+}

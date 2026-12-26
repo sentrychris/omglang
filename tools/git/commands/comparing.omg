@@ -1,0 +1,312 @@
+;;;omg
+
+# tools/git/commands/comparing.omg: show-branch and range-diff
+
+import "../../unix/lib/cmd.omg" as cmd
+import "../colours.omg" as colours
+import "../commits.omg" as commits
+import "../config.omg" as config
+import "../dates.omg" as dates
+import "../difference.omg" as difference
+import "../names.omg" as names
+import "../notes.omg" as notes
+import "../options.omg" as options
+import "../patch.omg" as patch
+import "../paths.omg" as paths
+import "../refs.omg" as refs
+import "../repo.omg" as repo
+import "../say.omg" as say
+import "../series.omg" as series
+import "../store.omg" as store
+import "../walk.omg" as walk
+import "../wild.omg" as wild
+
+# --- show-branch -----------------------------------------------------------------------------
+#
+# Each branch has a column, and each commit a line with a sign in the columns
+# of those that have it.
+
+alloc SHOW := "show-branch [-a | --all] [-r | --remotes] [--topo-order | --date-order]
+                [--current] [--color[=<when>] | --no-color] [--sparse]
+                [--more=<n> | --list | --independent | --merge-base]
+                [--no-name | --sha1-name] [--topics]
+                [(<rev> | <glob>)...]
+show-branch (-g | --reflog)[=<n>[,<base>]] [--list] [<ref>]"
+
+alloc MOST := 60                       # each one has a bit in a number
+alloc TINTS := ["red", "green", "yellow", "blue", "magenta", "cyan", "bold red", "bold green", "bold yellow", "bold blue", "bold magenta", "bold cyan"]
+
+proc show_branch(words) {
+    repo.need()
+    if length(words) == 0 { for w in config.all("showbranch.default") { append(words, w) } }
+    alloc o := options.read(words, "a,all r,remotes color: more: list no-name name current sha1-name merge-base independent topo-order topics sparse date-order g,reflog:", SHOW)
+    alloc tips := []                   # {name, id, note, is_head}
+    alloc branch := refs.head_branch()
+    proc add(name, id, note) {
+        if length(tips) >= MOST { say.die(f"cannot handle more than {MOST} revs.") }
+        append(tips, {name: name, id: id, note: note, is_head: false})
+    }
+    proc add_ref(full, id) {
+        id := names.peel(id, "commit")
+        if id == none { return none }
+        alloc cut := full[:11] == "refs/heads/" ? 11 : full[:13] == "refs/remotes/" ? 13 : full[:10] == "refs/tags/" ? 10 : 5
+        for t in tips { if t.name == full[cut:] { return none } }
+        add(full[cut:], id, none)
+        if full == branch { tips[length(tips) - 1].is_head := true }
+    }
+    if o.reflog != none and o.reflog != false { add_log(o, add) } else {
+        for word in o.rest {
+            if str_find(word, "*") >= 0 or str_find(word, "?") >= 0 or str_find(word, "[") >= 0 {
+                alloc before := length(tips)
+                for [full, id] in refs.list("refs/") { if is_like(word, full) { add_ref(full, id) } }
+                if length(tips) == before { say.error(f"no matching refs with {word}") }
+                continue
+            }
+            alloc id := names.find(word, "commit")
+            if id != none { id := names.peel(id, "commit") }
+            if id == none { say.die(f"bad sha1 reference {word}") }
+            add(word, id, none)
+            if branch != none and names.reference(word) == branch { tips[length(tips) - 1].is_head := true }
+        }
+        if length(o.rest) == 0 or o.all == true or o.remotes == true {
+            if o.remotes != true or o.all == true { for [full, id] in refs.list("refs/heads/") { add_ref(full, id) } }
+            if o.all == true or o.remotes == true { for [full, id] in refs.list("refs/remotes/") { if full[length(full) - 5:] != "/HEAD" { add_ref(full, id) } } }
+        }
+        if o.current == true and branch != none and refs.id(branch) != none { if length([1 for t in tips if t.is_head]) == 0 { add_ref(branch, refs.id(branch)) } }
+    }
+    if length(tips) == 0 {
+        say.err("No revs to be shown.\n")
+        return none
+    }
+    if o.merge_base == true {
+        alloc list := length(tips) == 1 ? [tips[0].id] : commits.bases(tips[0].id, [t.id for t in tips[1:]])
+        for id in list { cmd.line(id) }
+        if length(list) == 0 { cmd.st.code := 1 }
+        return none
+    }
+    alloc ids := [t.id for t in tips]
+    if o.independent == true {
+        alloc apart := commits.apart(ids)
+        alloc told := {}
+        for id in ids { if id in apart and not has_key(told, id) {
+            told[id] := true
+            cmd.line(id)
+        } }
+        return none
+    }
+    alloc more := o.list == true ? -1 : o.more == none or o.more == false ? 0 : o.more == true ? 1 : options.number(o.more, "more")
+    colours.start("showbranch", o.color == true ? "always" : o.color == false ? "never" : o.color)
+    proc tinted(i, sign) {
+        if not colours.is_on("showbranch") or sign == " " { return sign }
+        return colours.code(TINTS[i % length(TINTS)]) + sign + colours.END
+    }
+    alloc many := length(tips) > 1
+    if many or more < 0 {
+        for i, t in tips {
+            alloc text := t.note ?? subject(t.id)
+            if more < 0 { cmd.line((t.is_head ? "*" : " ") + f" [{t.name}] {text}") } else { cmd.line(patch.many(" ", i) + tinted(i, t.is_head ? "*" : "!") + f" [{t.name}] {text}") }
+        }
+        if more < 0 { return none }
+        cmd.line(patch.many("-", length(tips)))
+    }
+    alloc found := reach(ids, more)
+    alloc list := walk.Walk(walk.usual()).sorted(found.list, o.date_order == true ? "date" : "topo")
+    alloc called := name_all(tips, list)
+    alloc all := (1 << length(tips)) - 1
+    alloc is_past := false             # the commit that all of them have has been shown
+    for c in list {
+        alloc bits := found.bits[c.id]
+        if bits == all { is_past := true }
+        if many {
+            if o.topics == true and not is_past and (bits & 1) != 0 { continue }
+            if o.sparse != true and length(c.parents) > 1 and not (c.id in ids) and count(bits) == 1 { continue }
+            alloc line := ""
+            for i, t in tips { line += tinted(i, bits >> i & 1 == 0 ? " " : length(c.parents) > 1 ? "-" : t.is_head ? "*" : "+") }
+            cmd.text(line + " ")
+        }
+        cmd.line((o.no_name == true ? "" : o.sha1_name == true ? f"[{names.short(c.id)}] " : f"[{called[c.id]}] ") + subject(c.id))
+        if is_past {
+            more -= 1
+            if more < 0 { break }
+        }
+    }
+}
+
+proc subject(id) {
+    alloc text := commits.subject(commits.read(id))
+    return text[:8] == "[PATCH] " ? text[8:] : text
+}
+
+proc count(bits) {
+    alloc n := 0
+    loop bits != 0 {
+        bits := bits & (bits - 1)
+        n += 1
+    }
+    return n
+}
+
+# "t*" means names that end like this: refs/heads/topic, but not refs/heads/x/topic
+# unless that is asked for with as many "/".
+proc is_like(form, full) {
+    alloc deep := length([1 for c in form if c == "/"])
+    alloc parts := store.split(full, "/")
+    if length(parts) - 1 < deep { return false }
+    alloc tail := list_join(parts[length(parts) - 1 - deep:], "/")
+    return wild.fits(string_bytes(form), string_bytes(tail), false, false)
+}
+
+# The commits behind these, each with a bit for every one that has it. Goes
+# back to where all of them meet, and `more` further.
+proc reach(ids, more) {
+    alloc bits := {}
+    alloc queue := commits.Newest()
+    alloc all := (1 << length(ids)) - 1
+    alloc seen := {}
+    alloc open := {}                   # in the queue, and not in all of them
+    proc mark(id, b) {
+        alloc now := has_key(bits, id) ? bits[id] : 0
+        if (now | b) == now { return none }
+        bits[id] := now | b
+        if bits[id] == all { if has_key(open, id) { dict_delete(open, id) } } else { open[id] := true }
+        queue.put(commits.read(id))
+    }
+    for i, id in ids { mark(id, 1 << i) }
+    alloc past := 0
+    loop queue.size() > 0 {
+        if length(open) == 0 and past > more { break }
+        alloc c := queue.take()
+        if has_key(open, c.id) { dict_delete(open, c.id) }
+        if bits[c.id] == all and not has_key(seen, c.id) { past += 1 }
+        seen[c.id] := c
+        for p in c.parents { mark(p, bits[c.id]) }
+    }
+    alloc list := []
+    for _, c in seen { append(list, c) }
+    # the newest first, and of those of one time what was found last
+    return {bits: bits, list: cmd.sorted([list[length(list) - 1 - i] for i, _ in list], proc(a, b) { return a.date > b.date })}
+}
+
+# "main~3", "topic^2~1": how to get to each commit, from the first of the tips
+# that leads to it, by first parents if that is possible.
+proc name_all(tips, list) {
+    alloc out := {}
+    alloc steps := {}                  # [name, how many first parents after it]
+    for t in tips { if not has_key(steps, t.id) { steps[t.id] := [t.name, 0] } }
+    proc spelled(s) { return s[1] == 0 ? s[0] : s[1] == 1 ? s[0] + "^" : f"{s[0]}~{s[1]}" }
+    proc along(c) {
+        if not has_key(steps, c.id) { return none }
+        loop length(c.parents) > 0 {
+            alloc p := c.parents[0]
+            if has_key(steps, p) { break }
+            steps[p] := [steps[c.id][0], steps[c.id][1] + 1]
+            c := commits.read(p)
+        }
+    }
+    for c in list { along(c) }
+    # then what only leads there through the others of a merge
+    alloc is_new := true
+    loop is_new {
+        is_new := false
+        for c in list { if has_key(steps, c.id) { for i, p in c.parents { if i > 0 and not has_key(steps, p) {
+            steps[p] := [f"{spelled(steps[c.id])}^{i + 1}", 0]
+            is_new := true
+        } } } }
+        if is_new { for c in list { along(c) } }
+    }
+    return {id: spelled(s) for id, s in steps}
+}
+
+# With --reflog: where one branch has been.
+proc add_log(o, add) {
+    alloc said := o.reflog == true ? "" : o.reflog
+    alloc comma := str_find(said, ",")
+    alloc n := comma < 0 ? said : said[:comma]
+    alloc base := comma < 0 ? "" : said[comma + 1:]
+    alloc most := n == "" ? 4 : config.number(n)
+    if most == none { say.die(f"unrecognized reflog param '{said}'") }
+    if most < 1 { most := 4 }
+    if length(o.rest) > 1 { say.die("--reflog option needs one branch name") }
+    alloc word := length(o.rest) == 1 ? o.rest[0] : refs.head_branch() ?? "HEAD"
+    alloc full := names.reference(word)
+    if full == none { say.die(length(o.rest) == 0 ? "no branches given, and HEAD is not valid" : f"no such ref {word}") }
+    alloc log := refs.log(full)
+    alloc at := 0                      # how far back the newest one is
+    if base != "" {
+        alloc number := config.number(base)
+        if number != none { at := number } else {
+            alloc time := dates.limit(base) // 1000
+            loop at < length(log) and seconds(log[length(log) - 1 - at].who) > time { at += 1 }
+        }
+    }
+    loop most > 0 and at < length(log) {
+        alloc e := log[length(log) - 1 - at]
+        add(f"{word}@{{{at}}}", e.new, f"({dates.relative(seconds(e.who))}) {e.message == "" ? "(none)" : e.message}")
+        at += 1
+        most -= 1
+    }
+}
+
+proc seconds(who) {
+    alloc parts := store.split(who, " ")
+    return int(parts[length(parts) - 2])
+}
+
+# --- range-diff --------------------------------------------------------------------------------
+
+alloc RANGE := "range-diff [<options>] <old-base>..<old-tip> <new-base>..<new-tip>
+range-diff [<options>] <old-tip>...<new-tip>
+range-diff [<options>] <base> <old-tip> <new-tip>"
+
+proc range_diff(words) {
+    repo.need()
+    alloc o := options.read(words, "creation-factor= dual-color left-only right-only notes: " + difference.SPEC, RANGE)
+    alloc list := o.dash >= 0 ? o.rest[:o.dash] : o.rest
+    alloc rest := o.dash >= 0 ? o.rest[o.dash:] : []
+    proc is_name(word) { return names.find(word, "commit") != none }
+    alloc both := none
+    alloc used := 0
+    alloc dots := length(list) == 0 ? -1 : str_find(list[0], "...")
+    if length(list) >= 3 and is_name(list[0]) and is_name(list[1]) and is_name(list[2]) {
+        both := [f"{list[0]}..{list[1]}", f"{list[0]}..{list[2]}"]
+        used := 3
+    } elif length(list) >= 2 and is_range(list[0]) and is_range(list[1]) {
+        both := [list[0], list[1]]
+        used := 2
+    } elif dots >= 0 {
+        alloc a := dots == 0 ? "HEAD" : list[0][:dots]
+        alloc b := dots + 3 == length(list[0]) ? "HEAD" : list[0][dots + 3:]
+        both := [f"{b}..{a}", f"{a}..{b}"]
+        used := 1
+    }
+    if both == none or o.dash >= 0 and used < length(list) {
+        say.err("fatal: need two commit ranges\n\n")
+        say.usage(options.shown(RANGE))
+    }
+    if o.left_only == true and o.right_only == true { say.die("options '--left-only' and '--right-only' cannot be used together") }
+    notes.choose([g[1] for g in o.given if g[0] == "notes"])
+    alloc spec := paths.read_near([*list[used:], *rest])
+    alloc how := series.usual()
+    alloc [old, new] := [series_of(word, spec) for word in both]
+    alloc d := difference.read(o, "patch")
+    how.o := d.o
+    how.stat := d.stat
+    how.patch := not d.silent and (o.patch == true or not d.stat)
+    if o.abbrev != none and o.abbrev != false and o.abbrev != true { how.least := difference.smallest(options.number(o.abbrev, "abbrev")) } elif o.abbrev == false { how.least := 40 }
+    how.old := o.right_only != true
+    how.new := o.left_only != true
+    how.twice := o.dual_color != false
+    series.pair(old, new, o.creation_factor == none ? series.USUAL_COST : options.number(o.creation_factor, "creation-factor"))
+    series.put(old, new, how)
+}
+
+proc is_range(word) { return str_find(word, "..") > 0 and str_find(word, "...") < 0 or word[:2] == ".." and length(word) > 2 or length(word) > 2 and (word[length(word) - 2:] == "^!" or str_find(word, "^-") > 0) }
+
+# The commits that a range means, as texts.
+proc series_of(word, spec) {
+    alloc w := walk.usual()
+    w.paths := spec
+    alloc walker := walk.Walk(w)
+    if not walk.add_word(walker, word) { say.die(f"bad revision '{word}'") }
+    return series.read(walker, difference.read(options.read([], difference.SPEC, ""), "patch"))
+}

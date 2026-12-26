@@ -1,0 +1,164 @@
+;;;omg
+
+# tools/git/adding.omg: the menu of `git add -i`
+#
+# A small table shows what has changed, in the index and in the files, and the
+# user picks what is to happen to which of them.
+
+import "../unix/lib/cmd.omg" as cmd
+import "changes.omg" as changes
+import "choosing.omg" as choosing
+import "colours.omg" as colours
+import "commits.omg" as commits
+import "files.omg" as files
+import "index.omg" as index
+import "locks.omg" as locks
+import "menu.omg" as menu
+import "patch.omg" as patch
+import "paths.omg" as paths
+import "refs.omg" as refs
+import "work.omg" as work
+
+alloc COMMANDS := [
+    ["status", "show which files have changed"],
+    ["update", "take whole files into the index as they are now"],
+    ["revert", "put files in the index back to how they are in HEAD"],
+    ["add untracked", "take files into the index that git does not know yet"],
+    ["patch", "choose parts of the changes in a file"],
+    ["diff", "show what is in the index and not in HEAD"],
+    ["quit", "end this"],
+    ["help", "this text"]
+]
+
+alloc HEAD := "           staged     unstaged path"
+
+# `save`: whether the index is written after each step; otherwise the caller
+# has it loaded and writes it.
+proc run(spec, save) {
+    colours.start("diff", none)
+    colours.start("interactive", none)
+    put_table(gather(spec))
+    loop true {
+        alloc at := menu.one([c[0] for c in COMMANDS], "What now> ")
+        if at == none or at == 6 {
+            cmd.line("Bye.")
+            return none
+        }
+        if at == -1 { continue }
+        if save {
+            index.forget()
+            index.load()
+        }
+        match at {
+            case 0 { put_table(gather(spec)) }
+            case 1 { update(spec, save) }
+            case 2 { revert(spec, save) }
+            case 3 { add(spec, save) }
+            case 4 { some_parts(spec, save) }
+            case 5 { show(spec) }
+            else { for [name, text] in COMMANDS { cmd.line(colours.paint("interactive.help", menu.filled(name, 13) + " - " + text)) } }
+        }
+    }
+}
+
+proc head_tree() {
+    alloc id := refs.id("HEAD")
+    return id == none ? "" : commits.read(id).tree
+}
+
+# What has changed, by path: {path, staged, loose}, two changes or none.
+proc gather(spec) {
+    alloc all := {}
+    for c in changes.in_index(head_tree(), spec) { all[c.path] := {path: c.path, staged: c, loose: none} }
+    for c in changes.in_work(spec) {
+        if c.inner != none and not c.inner.moved { continue }
+        if has_key(all, c.path) { all[c.path].loose := c } else { all[c.path] := {path: c.path, staged: none, loose: c} }
+    }
+    return [all[path] for path in cmd.sorted(dict_keys(all), proc(a, b) { return a < b })]
+}
+
+proc numbers(c, nothing) {
+    if c == none { return nothing }
+    if c.status == "U" { return "unmerged" }
+    alloc n := patch.count(c, patch.usual())
+    return n.binary ? "binary" : f"+{n.added}/-{n.gone}"
+}
+
+proc row(x) { return f"{patch.padded(numbers(x.staged, "unchanged"), 12)} {patch.padded(numbers(x.loose, "nothing"), 12)} " }
+
+proc put_table(list) {
+    if length(list) > 0 { cmd.line(colours.paint("interactive.header", HEAD)) }
+    for i, x in list { cmd.line(f" {patch.padded(f"{i + 1}", 2)}: {row(x)}{x.path}") }
+    cmd.line("")
+}
+
+proc pick(list, question, at_once) {
+    return [list[i] for i in menu.some([x.path for x in list], [row(x) for x in list], HEAD, question, at_once)]
+}
+
+# Does something to the index, and writes it if that is wanted.
+proc change(save, work_on) {
+    if not save { return work_on() }
+    alloc lock := index.take_lock()
+    index.forget()
+    index.load()
+    try { work_on() } except e {
+        locks.drop(lock)
+        raise(e)
+    }
+    index.save(lock, work.still_same)
+}
+
+proc told(what, n) { cmd.line(f"{what} {n} path{n == 1 ? "" : "s"}\n") }
+
+proc update(spec, save) {
+    alloc some := pick([x for x in gather(spec) if x.loose != none], "Update>> ", false)
+    if length(some) == 0 { return cmd.line("") }
+    change(save, proc() {
+        for x in some {
+            alloc about := work.info(x.path)
+            if about == none or about.kind == "dir" and work.other_head(x.path) == none { index.remove(x.path) } else { work.put_into_index(x.path, about, index.find(x.path)) }
+        }
+    })
+    told("updated", length(some))
+}
+
+proc revert(spec, save) {
+    alloc some := pick([x for x in gather(spec) if x.staged != none], "Revert>> ", false)
+    if length(some) == 0 { return cmd.line("") }
+    alloc before := {f[0]: f for f in changes.files_of(head_tree(), paths.everything())}
+    change(save, proc() {
+        for x in some {
+            index.remove(x.path)
+            if has_key(before, x.path) { index.put(index.entry(x.path, before[x.path][1], before[x.path][2], 0)) } else { cmd.line(f"note: {x.path} is untracked now.") }
+        }
+    })
+    told("reverted", length(some))
+}
+
+proc add(spec, save) {
+    alloc fresh := files.others(spec, {all: true, ignored: "", empty: false}).new
+    if length(fresh) == 0 { return cmd.line("No untracked files.\n") }
+    alloc some := [fresh[i] for i in menu.some(fresh, ["" for _ in fresh], "", "Add untracked>> ", false)]
+    if length(some) == 0 { return cmd.line("") }
+    change(save, proc() { for path in some { work.put_into_index(path, work.info(path), none) } })
+    told("added", length(some))
+}
+
+proc some_parts(spec, save) {
+    alloc all := [x for x in gather(spec) if x.loose != none and x.loose.status != "U"]
+    alloc list := [x for x in all if numbers(x.loose, "") != "binary"]
+    if length(list) == 0 { return cmd.line((length(all) > 0 ? "Only binary files changed." : "No changes.") + "\n") }
+    alloc some := pick(list, "Patch update>> ", false)
+    if length(some) > 0 { choosing.choose([x.loose for x in some], "stage", save) } else { cmd.line("") }
+}
+
+proc show(spec) {
+    alloc list := [x for x in gather(spec) if x.staged != none]
+    if length(list) == 0 { return cmd.line("No changes.\n") }
+    alloc o := patch.usual()
+    o.before := "a/"
+    o.after := "b/"
+    for x in pick(list, "Review diff>> ", true) { patch.put(x.staged, o) }
+    cmd.line("")
+}

@@ -1,0 +1,464 @@
+;;;omg
+
+# tools/git/commands/noting.omg: notes
+
+import "../../unix/lib/cmd.omg" as cmd
+import "../commits.omg" as commits
+import "../config.omg" as config
+import "../ids.omg" as ids
+import "../locks.omg" as locks
+import "../message.omg" as message
+import "../names.omg" as names
+import "../notes.omg" as notes
+import "../options.omg" as options
+import "../packs.omg" as packs
+import "../refs.omg" as refs
+import "../repo.omg" as repo
+import "../say.omg" as say
+import "../store.omg" as store
+import "../three.omg" as three
+import "history.omg" as history
+
+alloc TEXT := "m,message= F,file= c,reedit-message= C,reuse-message= allow-empty separator: stripspace"
+alloc USAGE := "notes [--ref <notes-ref>] [list [<object>]]
+notes [--ref <notes-ref>] add [-f] [--allow-empty] [--[no-]separator|--separator=<paragraph-break>] [--[no-]stripspace] [-m <msg> | -F <file> | (-c | -C) <object>] [<object>]
+notes [--ref <notes-ref>] copy [-f] <from-object> <to-object>
+notes [--ref <notes-ref>] append [--allow-empty] [--[no-]separator|--separator=<paragraph-break>] [--[no-]stripspace] [-m <msg> | -F <file> | (-c | -C) <object>] [<object>]
+notes [--ref <notes-ref>] edit [--allow-empty] [<object>]
+notes [--ref <notes-ref>] show [<object>]
+notes [--ref <notes-ref>] merge [-v | -q] [-s <strategy>] <notes-ref>
+notes merge --commit [-v | -q]
+notes merge --abort [-v | -q]
+notes [--ref <notes-ref>] remove [<object>...]
+notes [--ref <notes-ref>] prune [-n] [-v]
+notes [--ref <notes-ref>] get-ref"
+
+proc run(words) {
+    repo.need()
+    alloc o := options.read_first(words, "ref=", USAGE)
+    alloc ref := o.ref == none ? notes.current() : notes.whole(o.ref)
+    alloc verb := length(o.rest) == 0 ? "list" : o.rest[0]
+    alloc rest := o.rest[1:]
+    match verb {
+        case "list" { list(ref, rest) }
+        case "add" { add(ref, rest) }
+        case "copy" { copy(ref, rest) }
+        case "append" { change(ref, rest, "append") }
+        case "edit" { change(ref, rest, "edit") }
+        case "show" { show(ref, rest) }
+        case "merge" { merge(ref, rest) }
+        case "remove" { remove(ref, rest) }
+        case "prune" { prune(ref, rest) }
+        case "get-ref" {
+            options.read(rest, "", "notes get-ref")
+            cmd.line(ref)
+        }
+        else {
+            say.error(f"unknown subcommand: `{verb}'")
+            say.usage(options.shown(USAGE))
+        }
+    }
+}
+
+# --- helpers ----------------------------------------------------------------------------------------------------
+
+proc at_most(rest, n, usage) {
+    if length(rest) > n {
+        say.error("too many arguments")
+        say.usage(options.shown(usage))
+    }
+}
+
+proc object(word) {
+    alloc id := names.find(word, none)
+    if id == none { say.die(f"failed to resolve '{word}' as a valid ref.") }
+    return id
+}
+
+# The book for a command that changes it.
+proc to_change(ref, verb) {
+    if ref[:11] != notes.HOME { say.die(f"refusing to {verb} notes in {ref} (outside of refs/notes/)") }
+    return notes.open(ref)
+}
+
+proc put(id, blob) { cmd.line(f"{blob} {id}") }
+
+proc missing(id) {
+    say.error(f"no note found for object {id}.")
+    say.leave(1)
+}
+
+proc list(ref, words) {
+    alloc usage := "notes [list [<object>]]"
+    alloc o := options.read(words, "", usage)
+    at_most(o.rest, 1, usage)
+    alloc book := notes.open(ref)
+    if length(o.rest) == 0 {
+        for id in notes.names(book) { put(id, book.all[id]) }
+        return none
+    }
+    alloc id := object(o.rest[0])
+    alloc blob := notes.get(book, id)
+    if blob == none { missing(id) }
+    cmd.line(blob)
+}
+
+proc show(ref, words) {
+    alloc usage := "notes show [<object>]"
+    alloc o := options.read(words, "", usage)
+    at_most(o.rest, 1, usage)
+    alloc id := object(length(o.rest) == 0 ? "HEAD" : o.rest[0])
+    alloc blob := notes.get(notes.open(ref), id)
+    if blob == none { missing(id) }
+    cmd.put(store.read(blob, "blob"))
+}
+
+# --- writing one --------------------------------------------------------------------------------------------------
+
+# {text: bytes or none when none was given, edit: whether an editor is wanted}
+proc given(o) {
+    alloc parts := []                  # [bytes, whether blanks may be tidied]
+    alloc edit := false
+    for g in o.given {
+        alloc [name, value] := g
+        if value == false { continue }
+        if name == "message" { append(parts, [string_bytes(value), true]) } elif name == "file" {
+            alloc b := none
+            if value == "-" { b := cmd.all_of("-") } else { try { b := packs.whole(value) } except e { say.die(f"could not open or read '{value}': {cmd.why(e)}") } }
+            append(parts, [b, true])
+        } elif name == "reuse-message" or name == "reedit-message" {
+            alloc id := object(value)
+            alloc thing := store.look(id)
+            if thing[0] != "blob" { say.die(f"cannot read note data from non-blob object '{value}'.") }
+            append(parts, [thing[1], false])
+            if name == "reedit-message" { edit := true }
+        }
+    }
+    if length(parts) == 0 { return {text: none, edit: true} }
+    alloc between := o.separator == false ? "" : o.separator == none or o.separator == true ? "\n" : o.separator
+    if between != "" and between[length(between) - 1] != "\n" { between += "\n" }
+    if o.separator == "" { between := "\n" }
+    alloc out := to_bytes([])
+    for i, p in parts {
+        if length(out) > 0 { out := out + string_bytes(between) }
+        out := out + p[0]
+        if p[1] and o.stripspace != false or o.stripspace == true { out := string_bytes(message.cleaned(bytes_to_string(out), "whitespace")) } elif i + 1 < length(parts) and length(out) > 0 and out[length(out) - 1] != 10 { out := out + "\n" }
+    }
+    return length(out) == 0 ? {text: none, edit: true} : {text: out, edit: edit}
+}
+
+# Lets the user write it. `old` is what stands there already.
+proc edited(id, old) {
+    alloc path := message.file_of("NOTES_EDITMSG")
+    alloc about := "\nWrite/edit the notes for the following object:\n\n" + described(id)
+    alloc h := file_open(path, "wb")
+    try {
+        if old != none { file_write(h, old) }
+        file_write(h, string_bytes("\n" + message.remarks(about)))
+    } finally { file_close(h) }
+    if not message.edit(path, message.editor()) { say.die("please supply the note contents using either -m or -F option") }
+    alloc text := message.cleaned(read_file(path), "strip")
+    file_remove(path)
+    return string_bytes(text)
+}
+
+# The commit as show prints it, with the numbers of what it changed.
+proc described(id) {
+    if store.kind(id) != "commit" { return "" }
+    alloc r := cmd.caught(proc() { history.show(["--stat", "--no-notes", "--no-color", id]) })
+    return bytes_to_string(r)
+}
+
+proc keep(book, id, text, action, empty) {
+    if length(text) > 0 or empty {
+        notes.put(book, id, store.write("blob", text))
+        notes.save(book, f"Notes added by 'git notes {action}'")
+    } else {
+        say.err(f"Removing note for object {id}\n")
+        if notes.get(book, id) == none { return none }
+        notes.put(book, id, none)
+        notes.save(book, f"Notes removed by 'git notes {action}'")
+    }
+}
+
+proc add(ref, words) {
+    alloc usage := "notes add [<options>] [<object>]"
+    alloc o := options.read(words, "f,force " + TEXT, usage)
+    at_most(o.rest, 1, usage)
+    alloc id := object(length(o.rest) == 0 ? "HEAD" : o.rest[0])
+    alloc book := to_change(ref, "add")
+    alloc old := notes.get(book, id)
+    alloc g := given(o)
+    if old != none and o.force != true {
+        if g.text != none {
+            say.error(f"Cannot add notes. Found existing notes for object {id}. Use '-f' to overwrite existing notes")
+            say.leave(1)
+        }
+        return change(ref, words, "edit")
+    }
+    if old != none { say.err(f"Overwriting existing notes for object {id}\n") }
+    if g.edit { g.text := edited(id, g.text ?? (old == none ? none : store.read(old, "blob"))) }
+    keep(book, id, g.text, "add", o.allow_empty == true)
+}
+
+proc change(ref, words, action) {
+    alloc usage := f"notes {action} [<options>] [<object>]"
+    if action == "edit" { usage := "notes edit [<object>]" }
+    alloc o := options.read(words, TEXT, usage)
+    at_most(o.rest, 1, usage)
+    alloc g := given(o)
+    if g.text != none and action == "edit" { say.err("-m, -F, -c and -C are no longer for 'edit'.\nUse them with 'git notes add -f'.\n") }
+    alloc id := object(length(o.rest) == 0 ? "HEAD" : o.rest[0])
+    alloc book := to_change(ref, action)
+    alloc blob := notes.get(book, id)
+    alloc old := blob == none ? none : store.read(blob, "blob")
+    if g.edit { g.text := edited(id, g.text ?? (action == "edit" ? old : none)) }
+    if action == "append" and old != none and length(old) > 0 {
+        alloc between := o.separator == false ? "" : o.separator == none or o.separator == true or o.separator == "" ? "\n" : o.separator
+        if between != "" and between[length(between) - 1] != "\n" { between += "\n" }
+        if length(g.text) == 0 { g.text := old } else { g.text := cmd.join([old, string_bytes(between), g.text]) }
+    }
+    keep(book, id, g.text, action, o.allow_empty == true)
+}
+
+proc copy(ref, words) {
+    alloc usage := "notes copy [<options>] <from-object> <to-object>\nnotes copy --stdin [<from-object> <to-object>]..."
+    alloc o := options.read(words, "f,force stdin for-rewrite=", usage)
+    if o.stdin == true or o.for_rewrite != none {
+        at_most(o.rest, 0, usage)
+        alloc pairs := []
+        loop true {
+            alloc line := stdin_readline()
+            if line == false { break }
+            alloc parts := [p for p in store.split(repo.trimmed(line), " ") if p != ""]
+            if length(parts) < 2 { say.die(f"malformed input line: '{repo.trimmed(line)}'.") }
+            append(pairs, [object(parts[0]), object(parts[1])])
+        }
+        if o.for_rewrite != none { return notes.go_along(pairs, o.for_rewrite, none, "notes copy") }
+        alloc book := to_change(ref, "copy")
+        alloc bad := false
+        for p in pairs {
+            alloc blob := notes.get(book, p[0])
+            if notes.get(book, p[1]) != none and o.force != true {
+                say.error(f"failed to copy notes from '{p[0]}' to '{p[1]}'")
+                bad := true
+            } elif blob != none { notes.put(book, p[1], blob) } else { notes.put(book, p[1], none) }
+        }
+        if bad { say.leave(1) }
+        notes.save(book, "Notes added by 'git notes copy'")
+        return none
+    }
+    if length(o.rest) == 0 {
+        say.error("too few arguments")
+        say.usage(options.shown(usage))
+    }
+    at_most(o.rest, 2, usage)
+    alloc from := object(o.rest[0])
+    alloc to := object(length(o.rest) > 1 ? o.rest[1] : "HEAD")
+    alloc book := to_change(ref, "copy")
+    if notes.get(book, to) != none {
+        if o.force != true {
+            say.error(f"Cannot copy notes. Found existing notes for object {to}. Use '-f' to overwrite existing notes")
+            say.leave(1)
+        }
+        say.err(f"Overwriting existing notes for object {to}\n")
+    }
+    alloc blob := notes.get(book, from)
+    if blob == none {
+        say.error(f"missing notes on source object {from}. Cannot copy.")
+        say.leave(1)
+    }
+    notes.put(book, to, blob)
+    notes.save(book, "Notes added by 'git notes copy'")
+}
+
+# --- taking away ----------------------------------------------------------------------------------------------------
+
+proc remove(ref, words) {
+    alloc o := options.read(words, "ignore-missing stdin", "notes remove [<object>]")
+    alloc book := to_change(ref, "remove")
+    alloc list := length(o.rest) == 0 and o.stdin != true ? ["HEAD"] : o.rest
+    if o.stdin == true { list := [*list, *[repo.trimmed(l) for l in message.lines_of(bytes_to_string(cmd.all_of("-")))]] }
+    alloc lost := false
+    alloc some := false
+    for word in list {
+        alloc id := names.find(word, none)
+        if id == none {
+            say.error(f"Failed to resolve '{word}' as a valid ref.")
+            lost := true
+            continue
+        }
+        if notes.get(book, id) == none {
+            say.err(f"Object {word} has no note\n")
+            if o.ignore_missing != true { lost := true }
+            continue
+        }
+        say.err(f"Removing note for object {word}\n")
+        notes.put(book, id, none)
+        some := true
+    }
+    if lost { say.leave(1) }
+    if some { notes.save(book, "Notes removed by 'git notes remove'") }
+}
+
+proc prune(ref, words) {
+    alloc usage := "notes prune [<options>]"
+    alloc o := options.read(words, "n,dry-run v,verbose", usage)
+    at_most(o.rest, 0, usage)
+    alloc book := to_change(ref, "prune")
+    alloc some := false
+    for id in cmd.sorted(notes.names(book), proc(a, b) { return a > b }) {
+        if store.has(id) { continue }
+        if o.dry_run == true or o.verbose == true { cmd.line(id) }
+        if o.dry_run != true {
+            notes.put(book, id, none)
+            some := true
+        }
+    }
+    if some { notes.save(book, "Notes removed by 'git notes prune'") }
+}
+
+# --- joining two books ----------------------------------------------------------------------------------------------------
+#
+# What is in conflict is in files in NOTES_MERGE_WORKTREE, all else is in a
+# commit (NOTES_MERGE_PARTIAL) that no reference has yet (NOTES_MERGE_REF
+# says which one shall).
+
+alloc MERGE := "notes merge [<options>] <notes-ref>\nnotes merge --commit [<options>]\nnotes merge --abort [<options>]"
+alloc WAYS := ["manual", "ours", "theirs", "union", "cat_sort_uniq"]
+
+proc file(name) { return repo.file("NOTES_MERGE_" + name) }
+
+proc clear() {
+    for name in ["PARTIAL", "REF"] { if file_exists(file(name)) { file_remove(file(name)) } }
+    if is_dir(file("WORKTREE")) { for name in read_dir(file("WORKTREE")) { file_remove(file("WORKTREE") + "/" + name) } }
+}
+
+proc merge(ref, words) {
+    alloc o := options.read(words, "v,verbose q,quiet s,strategy= commit abort", MERGE)
+    if o.strategy != none and (o.commit == true or o.abort == true) or o.commit == true and o.abort == true {
+        say.error("cannot mix --commit, --abort or -s/--strategy")
+        say.usage(options.shown(MERGE))
+    }
+    if (o.commit == true or o.abort == true) != (length(o.rest) == 0) or length(o.rest) > 1 {
+        say.error(length(o.rest) == 0 ? "must specify a notes ref to merge" : "too many arguments")
+        say.usage(options.shown(MERGE))
+    }
+    if o.abort == true { return clear() }
+    if o.commit == true { return conclude() }
+    alloc loud := 2
+    for g in o.given { if g[0] == "verbose" { loud += 1 } elif g[0] == "quiet" { loud -= 1 } }
+    alloc other := notes.whole(o.rest[0])
+    alloc way := o.strategy
+    if way != none and not (way in WAYS) {
+        say.error(f"unknown -s/--strategy: {way}")
+        say.usage(options.shown(MERGE))
+    }
+    if way == none {
+        for key in ["notes." + ref[length(notes.HOME):] + ".mergestrategy", "notes.mergestrategy"] {
+            if way == none and config.has(key) {
+                way := config.get(key, "")
+                if not (way in WAYS) { say.die(f"unknown notes merge strategy {way}") }
+            }
+        }
+    }
+    way := way ?? "manual"
+    alloc text := f"Merged notes from {other} into {ref}"
+
+    alloc ours := refs.id(ref)
+    alloc theirs := refs.id(other)
+    if ours == none and theirs == none { say.die(f"Cannot merge empty notes ref ({other}) into empty notes ref ({ref})") }
+    if theirs == none { return none }
+    proc land(id) { refs.set(ref, id, ours ?? ids.NONE, "notes: " + text) }
+    if ours == none { return land(theirs) }
+    alloc bases := commits.bases(ours, [theirs])
+    alloc base := length(bases) == 0 ? none : bases[0]
+    if base == theirs {
+        if loud >= 2 { cmd.line("Already up to date.") }
+        return none
+    }
+    if base == ours {
+        if loud >= 2 { cmd.line("Fast-forward") }
+        return land(theirs)
+    }
+
+    alloc old := base == none ? {all: {}} : notes.at(other, base)
+    alloc a := notes.at(ref, ours)
+    alloc b := notes.at(other, theirs)
+    alloc conflicts := []
+    for id in cmd.sorted(dict_keys({**old.all, **b.all}), proc(x, y) { return x < y }) {
+        alloc was := has_key(old.all, id) ? old.all[id] : none
+        alloc now := has_key(b.all, id) ? b.all[id] : none
+        alloc mine := notes.get(a, id)
+        if now == was or now == mine { continue }
+        if mine == was {
+            notes.put(a, id, now)
+            continue
+        }
+        # both have changed it
+        match way {
+            case "ours" { if loud >= 2 { cmd.line(f"Using local notes for {id}") } }
+            case "theirs" {
+                if loud >= 2 { cmd.line(f"Using remote notes for {id}") }
+                notes.put(a, id, now)
+            }
+            case "union" {
+                if loud >= 2 { cmd.line(f"Concatenating local and remote notes for {id}") }
+                if now != none { notes.put(a, id, notes.joined(mine, now, "concatenate")) }
+            }
+            case "cat_sort_uniq" {
+                if loud >= 2 { cmd.line(f"Concatenating unique lines in local and remote notes for {id}") }
+                if now != none { notes.put(a, id, notes.joined(mine, now, "cat_sort_uniq")) }
+            }
+            else { append(conflicts, [id, was, mine, now]) }
+        }
+    }
+    if length(conflicts) == 0 { return land(notes.commit_of(a, [ours, theirs], text)) }
+
+    # --- for the user to solve ---
+    if file_exists(file("PARTIAL")) {
+        if loud >= 2 { cmd.line(f"Auto-merging notes for {conflicts[0][0]}") }
+        say.die("You have not concluded your previous notes merge (" + shown(repo.st.dir + "/NOTES_MERGE_*") + " exists).\nEnd it first, with 'git notes merge --commit' or 'git notes merge --abort'.")
+    }
+    if not is_dir(file("WORKTREE")) { make_dir(file("WORKTREE")) }
+    text += "\n\nConflicts:\n"
+    for c in conflicts {
+        alloc [id, was, mine, now] := c
+        text += f"\t{id}\n"
+        if loud >= 2 { cmd.line(f"Auto-merging notes for {id}") }
+        alloc whole := none
+        if mine == none or now == none {
+            if loud >= 1 { cmd.line(f"CONFLICT (delete/modify): Notes for object {id} deleted in {mine == none ? ref : other} and modified in {mine == none ? other : ref}. Version from {mine == none ? other : ref} left in tree.") }
+            whole := store.read(mine ?? now, "blob")
+        } else {
+            if loud >= 1 { cmd.line(f"CONFLICT ({was == none ? "add/add" : "content"}): Merge conflict in notes for object {id}") }
+            whole := three.merge(was == none ? to_bytes([]) : store.read(was, "blob"), store.read(mine, "blob"), store.read(now, "blob"), {**three.usual(), names: [ref, "", other]}).text
+        }
+        alloc h := file_open(file("WORKTREE") + "/" + id, "wb")
+        try { file_write(h, whole) } finally { file_close(h) }
+        notes.put(a, id, none)
+    }
+    alloc partial := notes.commit_of(a, [ours, theirs], text)
+    locks.plain(file("PARTIAL"), partial + "\n")
+    locks.plain(file("REF"), f"ref: {ref}\n")
+    say.err(f"Automatic notes merge failed. Fix conflicts in {shown(repo.st.dir + "/NOTES_MERGE_WORKTREE")} and end the merge with 'git notes merge --commit', or give it up with 'git notes merge --abort'.\n")
+    say.leave(1)
+}
+
+# A file of the repository as seen from the work folder.
+proc shown(path) {
+    alloc top := (repo.st.work ?? "") + "/"
+    return repo.st.work != none and path[:length(top)] == top ? path[length(top):] : path
+}
+
+proc conclude() {
+    if not file_exists(file("PARTIAL")) { say.die("failed to read ref NOTES_MERGE_PARTIAL") }
+    alloc partial := commits.read(repo.trimmed(read_file(file("PARTIAL"))))
+    alloc ref := repo.trimmed(read_file(file("REF")))[5:]
+    alloc book := notes.at(ref, partial.id)
+    for name in read_dir(file("WORKTREE")) { if ids.is_id(name) { notes.put(book, name, store.write("blob", packs.whole(file("WORKTREE") + "/" + name))) } }
+    alloc text := bytes_to_string(partial.message)
+    alloc id := commits.write(notes.tree_of(book), partial.parents, partial.author, partial.committer, partial.message, "", [])
+    refs.set(ref, id, partial.parents[0], "notes: " + message.subject(text))
+    clear()
+}

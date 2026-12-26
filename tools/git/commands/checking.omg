@@ -1,0 +1,276 @@
+;;;omg
+
+# tools/git/commands/checking.omg: fsck
+#
+# Reads every object, looks whether it is what its name says and whether it is
+# written as it should be, and whether all is there that something leads to.
+
+import "../../lib/digests.omg" as digests
+import "../../unix/lib/cmd.omg" as cmd
+import "../commits.omg" as commits
+import "../ids.omg" as ids
+import "../index.omg" as index
+import "../locks.omg" as locks
+import "../modes.omg" as modes
+import "../names.omg" as names
+import "../options.omg" as options
+import "../packs.omg" as packs
+import "../refs.omg" as refs
+import "../repo.omg" as repo
+import "../say.omg" as say
+import "../sound.omg" as sound
+import "../store.omg" as store
+import "../trees.omg" as trees
+import "../depths.omg" as depths
+import "../reaching.omg" as reaching
+
+# The numbers that are added up to the one it ends with.
+alloc BROKEN := 1
+alloc MISSING := 2
+alloc PACK := 4
+alloc NAMES := 8
+
+alloc FSCK := "fsck [--tags] [--root] [--unreachable] [--cache] [--no-reflogs] [--[no-]full] [--strict] [--verbose] [--lost-found] [--[no-]dangling] [--[no-]progress] [--connectivity-only] [<object>...]"
+
+class Check {
+    proc init(o) {
+        self.o := o
+        self.code := 0
+        self.kinds := {}               # of all that is there
+        self.used := {}                # what another one leads to: its kind as far as that is known
+        self.ends := {id: true for id in depths.ends()}
+        self.starts := {}              # what a name leads to
+        self.bad := {}                 # is there, but cannot be read
+        self.judge := sound.Judge("fsck", o.strict == true)
+    }
+
+    proc is_here(id) { return has_key(self.kinds, id) or not has_key(self.bad, id) and store.has(id) }
+
+    proc error(code, text) {
+        self.code := self.code | code
+        say.error(text)
+    }
+
+    # --- objects ---
+
+    proc one(id, kind, b, where) {
+        self.kinds[id] := kind
+        alloc real := ids.of(kind, b)
+        if real != id { return self.error(BROKEN, f"{real}: hash-path mismatch, found at: {where}") }
+        if self.o.verbose == true { say.err(f"Checking {kind} {id}\n") }
+        for x in self.judge.look(kind, b, id) { self.tell(id, kind, x) }
+        try { for x in leads(id, kind, b, self.ends) { if not has_key(self.used, x[1]) { self.used[x[1]] := x[0] } } } except e { }
+        if self.o.root == true and kind == "commit" { if length(commits.read(id).parents) == 0 { cmd.line(f"root {id}") } }
+        if self.o.tags == true and kind == "tag" {
+            alloc lines := sound.head(b)[0]
+            if length(lines) > 2 { cmd.line(f"tagged {lines[1][5:]} {lines[0][7:]} ({lines[2][4:]}) in {id}") }
+        }
+    }
+
+    proc tell(id, kind, x) {
+        say.err(f"{x[0] == "error" ? "error" : "warning"} in {kind} {id}: {x[1]}: {x[2]}\n")
+        if x[0] == "error" { self.code := self.code | BROKEN }
+    }
+
+    # .gitmodules and the like, wherever they are in the history
+    proc special() {
+        for x in self.judge.last(proc(id) {
+            if not self.is_here(id) { return none }
+            alloc kind := store.kind(id)
+            return [kind, kind == "blob" ? store.read(id, kind) : none]
+        }) { self.tell(x[0], "blob", x[1:]) }
+    }
+
+    proc loose(dir) {
+        for sub in store.folders(dir) { for name in read_dir(f"{dir}/{sub}") {
+            alloc path := f"{dir}/{sub}/{name}"
+            if length(name) != 38 or not ids.is_hex(name) {
+                if name[:8] != "tmp_obj_" { self.error(0, f"bad sha1 file: {path}") }
+                continue
+            }
+            alloc id := sub + name
+            alloc r := none
+            try { r := store.unpacked(packs.whole(path), id) } except e {
+                self.bad[id] := true
+                self.error(BROKEN, f"{id}: object corrupt or missing: {path}")
+                continue
+            }
+            self.one(id, r[0], r[1], path)
+        } }
+    }
+
+    proc pack(p) {
+        alloc whole := true
+        try {
+            p.open_index()
+            alloc h := file_open(p.path + ".pack", "rb")
+            alloc s := digests.of("sha1")
+            alloc left := file_info(p.path + ".pack").size - 20
+            loop left > 0 {
+                alloc b := file_read(h, left < 1_048_576 ? left : 1_048_576)
+                if length(b) == 0 { break }
+                s.add(b, 0, length(b))
+                left -= length(b)
+            }
+            whole := s.end() == file_read(h, 20)
+            file_close(h)
+        } except e {
+            return self.error(PACK, f"{p.path}.pack: {cmd.why(e)}")
+        }
+        if not whole { self.error(PACK, f"{p.path}.pack: the sum at its end is another one") }
+        for x in p.in_order() {
+            alloc id := p.name(x[1])
+            if has_key(self.kinds, id) { continue }
+            try {
+                alloc r := p.read(x[0], store.look)
+                self.one(id, r[0], r[1], p.path + ".pack")
+            } except e {
+                self.bad[id] := true
+                self.error(BROKEN, f"{id}: object corrupt or missing: {p.path}.pack: {cmd.why(e)}")
+            }
+        }
+    }
+
+    # --- names ---
+
+    proc start(id, name, kind) {
+        if id == ids.NONE { return none }
+        if not self.is_here(id) { return self.error(MISSING, f"{name}: invalid {kind} {id}") }
+        self.starts[id] := true
+    }
+
+    proc names() {
+        alloc any := false
+        for r in refs.list("refs/") {
+            any := true
+            self.start(r[1], r[0], "sha1 pointer")
+            if r[0][:11] == "refs/heads/" and (has_key(self.kinds, r[1]) ? self.kinds[r[1]] != "commit" : false) { self.error(NAMES, f"{r[0]}: not a commit") }
+        }
+        alloc head := refs.raw("HEAD")
+        if head == none { self.error(NAMES, "Invalid HEAD") } elif has_key(head, "to") {
+            if head.to[:11] != "refs/heads/" { self.error(NAMES, f"HEAD points to something strange ({head.to})") } elif refs.id("HEAD") == none { say.err(f"notice: HEAD points to an unborn branch ({head.to[11:]})\n") }
+        } elif has_key(head, "id") {
+            any := true
+            self.start(head.id, "HEAD", "sha1 pointer")
+        } else { self.error(NAMES, "Invalid HEAD") }
+        if not any { say.err("notice: No default references\n") }
+        if self.o.reflogs != false {
+            for dir in reaching.places() {
+                alloc top := dir + "/logs/"
+                for f in reaching.files_in(dir + "/logs") { for l in store.split(read_file(f), "\n") { if length(l) > 81 {
+                    self.start(l[:40], f[length(top):], "reflog entry")
+                    self.start(l[41:81], f[length(top):], "reflog entry")
+                } } }
+            }
+        }
+        if repo.st.work != none or self.o.cache == true {
+            index.load()
+            for e in index.list() { if e.mode != modes.OTHER {
+                self.starts[e.id] := true
+                if not has_key(self.used, e.id) { self.used[e.id] := "blob" }
+            } }
+        }
+    }
+
+    # --- what is missing, and what nobody needs ---
+
+    # Goes from the names to all they lead to. Returns what was reached.
+    proc reach(from) {
+        alloc seen := {}
+        alloc open := []
+        for id in from {
+            seen[id] := true
+            append(open, id)
+        }
+        loop length(open) > 0 {
+            alloc id := list_pop(open)
+            if not self.is_here(id) { continue }
+            alloc kind := has_key(self.kinds, id) ? self.kinds[id] : store.kind(id)
+            if kind == none or kind == "blob" { continue }
+            alloc list := []
+            try { list := leads(id, kind, store.read(id, kind), self.ends) } except e { continue }
+            for [what, to] in list { if not has_key(seen, to) {
+                seen[to] := true
+                if self.is_here(to) { append(open, to) } else {
+                    cmd.line(f"broken link from {right(kind)} {id}\n              to {right(what)} {to}")
+                    self.code := self.code | MISSING
+                }
+            } }
+        }
+        return seen
+    }
+
+    proc result() {
+        alloc o := self.o
+        alloc from := dict_keys(self.starts)
+        alloc gone := false
+        for id in dict_keys(self.used) { if not self.is_here(id) { gone := true } }
+        alloc seen := gone or o.unreachable == true or o.connectivity_only == true ? self.reach(from) : none
+        if seen != none { for id in in_order(dict_keys(seen)) { if not self.is_here(id) {
+            cmd.line(f"missing {has_key(self.used, id) ? self.used[id] : "blob"} {id}")
+            self.code := self.code | MISSING
+        } } }
+        if o.connectivity_only == true { for id in store.every() { if not has_key(self.kinds, id) { self.kinds[id] := none } } }
+        for id in in_order(dict_keys(self.kinds)) {
+            if has_key(self.starts, id) { continue }
+            if seen != none { if has_key(seen, id) { continue } }
+            if o.unreachable == true {
+                cmd.line(f"unreachable {self.kinds[id] ?? store.kind(id)} {id}")
+                if o.lost_found != true { continue }
+            }
+            if has_key(self.used, id) { continue }
+            if o.unreachable != true and o.dangling != false { cmd.line(f"dangling {self.kinds[id] ?? store.kind(id)} {id}") }
+            if o.lost_found == true { keep(id, self.kinds[id] ?? store.kind(id)) }
+        }
+    }
+}
+
+proc right(word) { return "       "[:7 - length(word)] + word }
+proc in_order(list) { return cmd.sorted(list, proc(a, b) { return a < b }) }
+
+# What an object leads to: [kind, id]. Commits in `ends` have nothing before them.
+proc leads(id, kind, b, ends) { return [x for x in all_leads(id, kind, b, ends) if ids.is_id(x[1])] }
+
+proc all_leads(id, kind, b, ends) {
+    match kind {
+        case "commit" {
+            alloc out := []
+            for l in sound.head(b)[0] {
+                if l[:5] == "tree " { append(out, ["tree", l[5:]]) } elif l[:7] == "parent " { if not has_key(ends, id) { append(out, ["commit", l[7:]]) } } else { break }
+            }
+            return out
+        }
+        case "tag" {
+            alloc lines := sound.head(b)[0]
+            return [[lines[1][5:], lines[0][7:]]]
+        }
+        case "tree" { return [[e[1] == modes.FOLDER ? "tree" : "blob", e[2]] for e in trees.parsed(b) if e[1] != modes.OTHER] }
+    }
+    return []
+}
+
+# What nothing leads to gets a file that can be found: .git/lost-found
+proc keep(id, kind) {
+    alloc path := f"{repo.st.common}/lost-found/{kind == "commit" ? "commit" : "other"}/{id}"
+    if not is_dir(repo.above(path)) { make_dir(repo.above(path)) }
+    locks.plain(path, kind == "blob" ? store.read(id, "blob") : id + "\n")
+}
+
+proc fsck(words) {
+    repo.need()
+    alloc o := options.read(words, "v,verbose unreachable dangling tags root cache reflogs full connectivity-only strict lost-found progress name-objects", FSCK)
+    alloc c := Check(o)
+    if o.connectivity_only != true {
+        for i, dir in store.st.dirs { if i == 0 or o.full != false { c.loose(dir) } }
+        for p in store.packed() { if o.full != false or repo.above(p.path) == store.st.dirs[0] + "/pack" { c.pack(p) } }
+        c.special()
+    }
+    if length(o.rest) > 0 {
+        for w in o.rest {
+            alloc id := names.find(w, "")
+            if id == none { c.error(0, f"invalid parameter: expected sha1, got '{w}'") } else { c.start(id, w, "object") }
+        }
+    } else { c.names() }
+    c.result()
+    cmd.st.code := c.code
+}

@@ -1,0 +1,538 @@
+;;;omg
+
+# tools/git/unpacking.omg: taking in a pack that somebody sends
+#
+# A pack names nothing: what its objects are called is only known once each has
+# been unpacked, and those that are deltas put together. That is done here,
+# and it is also the check that everything arrived whole. The names go into
+# the index beside the pack. A small pack is taken apart instead, into a file
+# for each object.
+
+import "../lib/deflate.omg" as deflate
+import "../lib/digests.omg" as digests
+import "../lib/inflate.omg" as inflate
+import "../lib/sum32.omg" as sum32
+import "ids.omg" as ids
+import "locks.omg" as locks
+import "meters.omg" as meters
+import "packs.omg" as packs
+import "say.omg" as say
+import "store.omg" as store
+
+alloc KEEP := 200_000_000          # so many bytes of objects stay in memory
+
+proc usual() {
+    return {
+        more: none,                # gives the next bytes, or none of them at the end
+        idle: none,                # says whether nothing is waiting: then the pack may be over, though the connection is not
+        dir: none,                 # the folder where the pack is to be
+        few: 0,                    # with fewer objects than that they become files of their own
+        outside: false,            # whether deltas may belong to what we have
+        links: false,              # whether all that the objects name has to be there
+        ends: {},                  # but not what is before these commits
+        each: none,                # hears of each object: each(kind, content, id)
+        judge: none,               # a sound.Judge that looks at all of them before they are kept
+        tell: false, put: none,    # whether to show how far it is, and where
+        keep: true,                # whether to keep it at all
+        index_only: none           # the pack stands already: where its index is to be
+    }
+}
+
+class Taker {
+    proc init(o) {
+        self.o := o
+        self.b := to_bytes([])         # what was read and not used yet
+        self.p := 0                    # where the rest of it begins
+        self.start := 0                # where b[0] is in the pack
+        self.ended := false
+        self.sum := digests.of("sha1")
+        self.last := to_bytes([])      # the last 20 bytes, which are not in the sum
+        self.path := ""
+        self.file := none
+        self.count := 0
+        self.kept := 0
+        self.want := {}                # name: the deltas that belong to it
+        self.any_want := false
+        self.linked := {}
+        self.back := none              # reads what was written
+        self.meter := none
+        self.deltas := 0
+        self.added := 0
+        self.loose := false            # whether each becomes a file of its own
+        self.arrived := []
+        self.weight := 0
+    }
+
+    # --- reading ----
+
+    # Sees to it that there are `n` bytes, if there are so many.
+    proc need(n) {
+        alloc have := length(self.b) - self.p
+        if have >= n or self.ended { return none }
+        alloc parts := [self.b[self.p:]]
+        alloc more := self.o.more
+        alloc idle := self.o.idle
+        loop have < n {
+            if idle != none and length(self.last) == 20 and have >= 20 { if idle() { if self.sum.now() == self.last {
+                self.ended := true
+                break
+            } } }
+            alloc c := more()
+            if length(c) == 0 {
+                self.ended := true
+                break
+            }
+            file_write(self.file, c)
+            if self.meter != none { self.meter.add_bytes(length(c)) }
+            self.count_in(c)
+            append(parts, c)
+            have += length(c)
+        }
+        self.start += self.p
+        self.b := packs.joined(parts, have)
+        self.p := 0
+    }
+
+    proc count_in(c) {
+        alloc all := length(self.last) == 0 ? c : self.last + c
+        alloc n := length(all) - 20
+        if n > 0 { self.sum.add(all, 0, n) }
+        self.last := n > 0 ? all[n:] : all
+    }
+
+    proc broken(why) { raise("the pack is broken: " + why) }
+
+    # The next object: its head, and what is compressed.
+    proc one(i) {
+        self.need(64)
+        alloc from := self.p
+        alloc b := self.b
+        alloc p := from
+        if p + 2 > length(b) { self.broken("it ends too early") }
+        alloc c := b[p]
+        p += 1
+        alloc kind := c >> 4 & 7
+        alloc size := c & 15
+        alloc shift := 4
+        loop c >= 128 {
+            c := b[p]
+            p += 1
+            size |= (c & 127) << shift
+            shift += 7
+        }
+        alloc at := self.start + from
+        self.places[i] := at
+        self.kinds[i] := kind
+        if kind == packs.BY_PLACE {
+            c := b[p]
+            p += 1
+            alloc back := c & 127
+            loop c >= 128 {
+                c := b[p]
+                p += 1
+                back := back + 1 << 7 | c & 127
+            }
+            alloc base := self.which(at - back, i)
+            if base < 0 { self.broken(f"the delta at {at} belongs to nothing") }
+            self.next[i] := self.first[base]
+            self.first[base] := i
+        } elif kind == packs.BY_NAME {
+            alloc name := ids.at(b, p)
+            p += 20
+            if not has_key(self.want, name) { self.want[name] := [] }
+            append(self.want[name], i)
+            self.any_want := true
+        } elif kind < 1 or kind > 4 { self.broken(f"there is something unknown at {at}") }
+        self.data[i] := at + p - from
+        self.sizes[i] := size
+        # As a rule it is not much longer than before.
+        alloc head := p - from
+        alloc most := head + size + size // 1000 + 80
+        alloc r := false
+        loop true {
+            self.need(most)
+            r := inflate.inflate(self.b, self.p + head + 2, size)
+            if r != false { if r[1] + 4 <= length(self.b) { break } }
+            if self.ended { self.broken(f"what is at {at} cannot be unpacked") }
+            most := 2 * most + 4096
+        }
+        if length(r[0]) != size { self.broken(f"what is at {at} has the wrong length") }
+        alloc end := r[1] + 4
+        self.crcs[i] := sum32.add(0, self.b, self.p, end)
+        self.p := end
+        if self.kept + size < KEEP {
+            self.contents[i] := r[0]
+            self.kept += size
+        }
+        if kind <= 4 { self.name(i, kind, r[0]) } else { self.deltas += 1 }
+    }
+
+    # Which object begins at that place, among the first `n`.
+    proc which(at, n) {
+        alloc places := self.places
+        alloc lo := 0
+        alloc hi := n
+        loop lo < hi {
+            alloc mid := (lo + hi) // 2
+            if places[mid] < at { lo := mid + 1 } else { hi := mid }
+        }
+        return lo < n and places[lo] == at ? lo : -1
+    }
+
+    # Now it is known what this one is.
+    proc name(i, kind, content) {
+        alloc word := packs.KINDS[kind]
+        alloc raw := ids.sum([string_bytes(f"{word} {length(content)}\0"), content])
+        bytes_copy(raw, 0, self.names, 20 * i, 20)
+        if self.o.links and kind != 3 { self.follow(kind, content, ids.at(raw, 0)) }
+        alloc each := self.o.each
+        if each != none { each(word, content, ids.at(raw, 0)) }
+        if self.o.judge != none { for x in self.o.judge.look(word, content, ids.at(raw, 0)) { self.found(ids.at(raw, 0), x) } }
+        if self.loose {
+            append(self.arrived, [word, content, ids.at(raw, 0)])
+            self.weight += length(content)
+            if self.weight > KEEP { self.put_apart() }
+        }
+        return raw
+    }
+
+    proc put_apart() {
+        for x in self.arrived { store.write(x[0], x[1]) }
+        self.arrived := []
+        self.weight := 0
+    }
+
+    # Everything that it names has to be there in the end.
+    proc follow(kind, b, id) {
+        alloc linked := self.linked
+        alloc n := length(b)
+        alloc p := 0
+        if kind == 2 {
+            loop p < n {
+                alloc other := b[p] == 49 and b[p + 1] == 54       # 160000: a commit of another repository
+                loop b[p] != 0 { p += 1 }
+                if p + 21 > n { self.broken("a folder in it is too short") }
+                if not other { linked[ids.at(b, p + 1)] := true }
+                p += 21
+            }
+            return none
+        }
+        loop p < n and b[p] != 10 {
+            alloc end := p
+            loop end < n and b[end] != 10 { end += 1 }
+            if (b[p] == 116 or b[p] == 111) and end >= p + 45 and b[p + 4 + (b[p] == 111 ? 2 : 0)] == 32 {
+                # "tree " or "object "
+                linked[bytes_to_string(b[end - 40:end])] := true
+            } elif b[p] == 112 and end == p + 47 and not has_key(self.o.ends, id) { linked[bytes_to_string(b[end - 40:end])] := true }
+            p := end + 1
+        }
+    }
+
+    # The content of what stands there: an object, or a delta.
+    proc content(i) {
+        if self.contents[i] != none { return self.contents[i] }
+        if self.back == none { self.back := file_open(self.path, "rb") }
+        file_seek(self.back, self.data[i])
+        alloc end := i + 1 < self.count ? self.places[i + 1] : self.end
+        alloc r := inflate.inflate(file_read(self.back, end - self.data[i]), 2, self.sizes[i])
+        if r == false { self.broken("it was changed while we looked at it") }
+        return r[0]
+    }
+
+    # Puts together all deltas that belong to this one, and those that belong
+    # to them.
+    proc resolve(i, kind, content) {
+        alloc stack := [[i, content, self.belongs(i), 0]]
+        loop length(stack) > 0 {
+            alloc top := stack[length(stack) - 1]
+            if top[3] >= length(top[2]) {
+                list_pop(stack)
+                continue
+            }
+            alloc k := top[2][top[3]]
+            top[3] := top[3] + 1
+            alloc made := none
+            try { made := packs.applied(top[1], self.content(k)) } except e { self.broken("a delta does not fit") }
+            self.contents[k] := none
+            self.kinds[k] := kind
+            self.name(k, kind, made)
+            self.solved += 1
+            if self.meter != none { self.meter.step(1) }
+            # the last one of a row needs the one before no more
+            if top[3] >= length(top[2]) { list_pop(stack) }
+            alloc more := self.belongs(k)
+            if length(more) > 0 { append(stack, [k, made, more, 0]) }
+        }
+    }
+
+    proc belongs(i) {
+        alloc out := []
+        alloc k := self.first[i]
+        loop k >= 0 {
+            append(out, k)
+            k := self.next[k]
+        }
+        if self.any_want {
+            alloc id := ids.at(self.names, 20 * i)
+            if has_key(self.want, id) {
+                out := [*out, *self.want[id]]
+                dict_delete(self.want, id)
+            }
+        }
+        return out
+    }
+
+    # What some deltas belong to is not in the pack, but we have it: then it
+    # is added, so that the pack can stand alone.
+    proc complete() {
+        file_seek(self.file, self.end)
+        for id in dict_keys(self.want) {
+            if not has_key(self.want, id) { continue }
+            alloc r := self.o.outside ? store.look(id) : none
+            if r == none { continue }
+            alloc i := self.count
+            alloc head := packs.head(packs.NUMBERS[r[0]], length(r[1]))
+            alloc b := head + deflate.zlib_with(r[1], 16)
+            file_write(self.file, b)
+            for list in [self.places, self.data, self.sizes, self.crcs, self.kinds, self.first, self.next, self.contents] { append(list, 0) }
+            self.places[i] := self.end
+            self.data[i] := self.end + length(head)
+            self.sizes[i] := length(r[1])
+            self.crcs[i] := sum32.add(0, b, 0, length(b))
+            self.kinds[i] := packs.NUMBERS[r[0]]
+            self.first[i] := -1
+            self.next[i] := -1
+            self.contents[i] := none
+            self.names += ids.raw(id)
+            self.count += 1
+            self.added += 1
+            self.end += length(b)
+            self.resolve(i, self.kinds[i], r[1])
+        }
+        if length(self.want) > 0 { raise(f"the pack has deltas that belong to {dict_keys(self.want)[0]}, which is not there") }
+        if self.added == 0 { return none }
+        # another number of objects, and so another sum
+        file_seek(self.file, 8)
+        alloc n := to_bytes([])
+        packs.put_four(n, self.count)
+        file_write(self.file, n)
+        alloc h := file_open(self.path, "rb")
+        alloc s := digests.of("sha1")
+        alloc left := self.end
+        loop left > 0 {
+            alloc b := file_read(h, left < 1_048_576 ? left : 1_048_576)
+            s.add(b, 0, length(b))
+            left -= length(b)
+        }
+        file_close(h)
+        self.last := s.end()
+        file_seek(self.file, self.end)
+        file_write(self.file, self.last)
+    }
+
+    # Returns {count, name: of the pack or none, deltas}
+    proc run() {
+        alloc o := self.o
+        if not is_dir(o.dir) { make_dir(o.dir) }
+        self.path := f"{o.dir}/tmp_pack_{getpid()}.pack"
+        self.file := file_open(self.path, "wb", 0o444)
+        try { return self.all() } finally {
+            if self.back != none { file_close(self.back) }
+            if self.file != none { file_close(self.file) }
+            if file_exists(self.path) { file_remove(self.path) }
+        }
+    }
+
+    proc all() {
+        alloc o := self.o
+        self.need(12)
+        if length(self.b) == 0 { raise("no pack came") }
+        if length(self.b) < 12 { self.broken("it ends too early") }
+        if bytes_to_string(self.b[:4]) != "PACK" { raise("what came is no pack") }
+        alloc version := packs.four(self.b, 4)
+        if version != 2 and version != 3 { raise(f"the pack has version {version}, which nobody here knows") }
+        self.count := packs.four(self.b, 8)
+        self.p := 12
+        alloc n := self.count
+        self.places := list_repeat(0, n)
+        self.data := list_repeat(0, n)
+        self.sizes := list_repeat(0, n)
+        self.crcs := list_repeat(0, n)
+        self.kinds := list_repeat(0, n)
+        self.first := list_repeat(-1, n)
+        self.next := list_repeat(-1, n)
+        self.contents := list_repeat(none, n)
+        self.names := bytes_repeat(0, 20 * n)
+        self.solved := 0
+        self.loose := o.keep and n < o.few and o.index_only == none
+        self.meter := o.tell ? meters.Meter(n < o.few ? "Unpacking objects" : "Receiving objects", n, o.put) : none
+        for i in 0..n {
+            self.one(i)
+            if self.meter != none { self.meter.step(1) }
+        }
+        # the sum of all of it is at the end
+        self.need(20)
+        self.end := self.start + self.p
+        if length(self.b) - self.p < 20 { self.broken("it ends too early") }
+        if length(self.b) - self.p > 20 { self.broken("there is something behind it") }
+        if self.sum.end() != self.last { self.broken("its sum is not right") }
+        self.b := to_bytes([])
+        if self.meter != none { self.meter.end() }
+
+        self.meter := o.tell and n >= o.few and self.deltas > 0 ? meters.Meter("Resolving deltas", self.deltas, o.put) : none
+        for i in [i for i in 0..n if self.kinds[i] <= 4] {
+            if self.first[i] >= 0 or self.any_want { if self.has_more(i) { self.resolve(i, self.kinds[i], self.content(i)) } }
+            self.contents[i] := none
+        }
+        if length(self.want) > 0 { self.complete() }
+        if self.solved < self.deltas { self.broken("some of its deltas belong to nothing") }
+        if self.meter != none { self.meter.end() }
+        if o.links { self.check_links() }
+        if o.judge != none { self.look_at_files() }
+        self.put_apart()
+        if not o.keep or self.loose { return {count: self.count, name: none, deltas: self.deltas} }
+
+        alloc name := ids.at(self.last, 0)
+        if o.index_only != none {
+            write_index(o.index_only, self.names, self.places, self.crcs, self.last, none)
+            return {count: self.count, name: name, deltas: self.deltas}
+        }
+        alloc path := f"{o.dir}/pack-{name}"
+        locks.settle(self.file)
+        file_close(self.file)
+        self.file := none
+        if file_exists(path + ".idx") { return {count: self.count, name: name, deltas: self.deltas} }
+        write_index(path + ".idx", self.names, self.places, self.crcs, self.last, proc() { file_rename(self.path, path + ".pack") })
+        store.again()
+        return {count: self.count, name: name, deltas: self.deltas}
+    }
+
+    # A judge has found something: that is the end if it is bad.
+    proc found(id, x) {
+        alloc text := f"{x[0] == "error" ? "error" : "warning"}: object {id}: {x[1]}: {x[2]}\n"
+        if self.o.put != none { self.o.put(text) } else { say.err(text) }
+        if x[0] == "error" { raise("fsck error in packed object") }
+    }
+
+    # The files that git reads by itself can have come before the folder that
+    # says what they are called.
+    proc look_at_files() {
+        if not self.o.judge.has_files() { return none }
+        alloc here := {x[2]: x for x in self.arrived}
+        alloc pack := none
+        if not self.loose {
+            pack := packs.Pack(self.path[:length(self.path) - 5])
+            alloc [first, rest] := index_of(self.names, self.places, self.crcs, self.last)
+            pack.use_index(first + rest)
+        }
+        for x in self.o.judge.last(proc(id) {
+            if has_key(here, id) { return here[id] }
+            alloc i := pack == none ? -1 : pack.find(ids.raw(id))
+            if i >= 0 { return pack.read(pack.place(i), store.look) }
+            return store.has(id) ? store.look(id) : none
+        }) { self.found(x[0], x[1:]) }
+        if pack != none { pack.close() }
+    }
+
+    proc has_more(i) { return self.first[i] >= 0 or has_key(self.want, ids.at(self.names, 20 * i)) }
+
+    proc check_links() {
+        alloc here := {}
+        for i in 0..self.count { here[ids.at(self.names, 20 * i)] := true }
+        for id in dict_keys(self.linked) {
+            if not has_key(here, id) and not store.has(id) { raise(f"object {id} is missing in what came") }
+        }
+    }
+}
+
+# Writes the index of a pack: the names in order, where each object is, and the
+# sum of its bytes. `sum` is that of the pack. In two pieces.
+proc index_of(names, places, crcs, sum) {
+    alloc n := length(places)
+    alloc order := in_order(names, n)
+    alloc far := []
+    alloc out := bytes_repeat(0, 8 + 1024 + 28 * n)
+    bytes_copy(to_bytes([0xFF, 0x74, 0x4F, 0x63, 0, 0, 0, 2]), 0, out, 0, 8)
+    proc put(at, v) {
+        out[at] := v >> 24 & 255
+        out[at + 1] := v >> 16 & 255
+        out[at + 2] := v >> 8 & 255
+        out[at + 3] := v & 255
+    }
+    alloc counts := list_repeat(0, 256)
+    for i in order { counts[names[20 * i]] := counts[names[20 * i]] + 1 }
+    alloc all := 0
+    for c in 0..256 {
+        all += counts[c]
+        put(8 + 4 * c, all)
+    }
+    for k, i in order {
+        bytes_copy(names, 20 * i, out, 1032 + 20 * k, 20)
+        put(1032 + 20 * n + 4 * k, crcs[i])
+        if places[i] < 0x80000000 { put(1032 + 24 * n + 4 * k, places[i]) } else {
+            put(1032 + 24 * n + 4 * k, 0x80000000 | length(far))
+            append(far, places[i])
+        }
+    }
+    alloc rest := to_bytes([])
+    for v in far {
+        packs.put_four(rest, v >> 32)
+        packs.put_four(rest, v & 0xFFFFFFFF)
+    }
+    rest += sum
+    alloc s := digests.of("sha1")
+    s.add(out, 0, length(out))
+    s.add(rest, 0, length(rest))
+    return [out, rest + s.end()]
+}
+
+# `before` is done when the index is written but nobody can see it yet: then
+# the pack gets its name.
+proc write_index(path, names, places, crcs, sum, before) {
+    alloc [first, rest] := index_of(names, places, crcs, sum)
+    alloc temporary := f"{path}.tmp{getpid()}"
+    alloc h := file_open(temporary, "wb", 0o444)
+    try {
+        file_write(h, first)
+        file_write(h, rest)
+        locks.settle(h)
+    } finally { file_close(h) }
+    if before != none { before() }
+    file_rename(temporary, path)
+}
+
+# Which of the names comes first, second, ...: sorted by their first 7 bytes,
+# which are a number, in baskets by the first two.
+proc in_order(names, n) {
+    alloc keys := list_repeat(0, n)
+    alloc start := list_repeat(0, 65537)
+    for i in 0..n {
+        alloc p := 20 * i
+        alloc k := names[p] << 48 | names[p + 1] << 40 | names[p + 2] << 32 | names[p + 3] << 24 | names[p + 4] << 16 | names[p + 5] << 8 | names[p + 6]
+        keys[i] := k
+        start[(k >> 40) + 1] := start[(k >> 40) + 1] + 1
+    }
+    for c in 0..65536 { start[c + 1] := start[c + 1] + start[c] }
+    alloc from := start[:]
+    alloc out := list_repeat(0, n)
+    for i in 0..n {
+        alloc c := keys[i] >> 40
+        alloc at := start[c]
+        start[c] := at + 1
+        # its place among those that begin the same way
+        loop at > from[c] and is_less(names, keys, i, out[at - 1]) {
+            out[at] := out[at - 1]
+            at -= 1
+        }
+        out[at] := i
+    }
+    return out
+}
+
+proc is_less(names, keys, i, j) {
+    if keys[i] != keys[j] { return keys[i] < keys[j] }
+    for k in 7..20 { if names[20 * i + k] != names[20 * j + k] { return names[20 * i + k] < names[20 * j + k] } }
+    return false
+}
+
+proc take(o) { return store.plainly(proc() { return Taker(o).run() }) }

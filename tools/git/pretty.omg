@@ -1,0 +1,620 @@
+;;;omg
+
+# tools/git/pretty.omg: a commit as people read it
+#
+# In one of the usual forms, or in one of their own, as "%h %an, %ar: %s".
+
+import "../lib/charset.omg" as charset
+import "../lib/width.omg" as width
+import "../unix/lib/cmd.omg" as cmd
+import "colours.omg" as colours
+import "commits.omg" as commits
+import "config.omg" as config
+import "dates.omg" as dates
+import "ident.omg" as ident
+import "ids.omg" as ids
+import "mail.omg" as mail
+import "mailmap.omg" as mailmap
+import "names.omg" as names
+import "notes.omg" as notes
+import "refs.omg" as refs
+import "say.omg" as say
+import "store.omg" as store
+import "trailers.omg" as trailers
+import "wild.omg" as wild
+
+# How commits are shown. `names` is whether what leads to them is shown too.
+alloc st := {form: "medium", own: none, date: "", names: "", marks: none, short: false, ends: true, end: "\n", mark: ">", parents: false, notes: false, mailmap: true, entry: none, least: none, children: none, sources: none, show_source: false,
+    tabs: -1, sizes: false, coding: none, only: [], never: [], usually_never: [], every: false}
+
+alloc FORMS := ["oneline", "short", "medium", "full", "fuller", "reference", "email", "mboxrd", "raw"]
+
+# Takes what --pretty or --format say.
+proc set(text) {
+    st.own := none
+    if text[:7] == "format:" {
+        st.form := "own"
+        st.own := text[7:]
+        st.ends := false
+        return none
+    }
+    if text == "" or text[:8] == "tformat:" or str_find(text, "%") >= 0 {
+        st.form := "own"
+        st.own := text[:8] == "tformat:" ? text[8:] : text
+        st.ends := true
+        return none
+    }
+    alloc alias := config.get("pretty." + text, none)
+    for f in FORMS { if f[:length(text)] == text {
+        st.form := f
+        st.ends := true
+        return none
+    } }
+    if alias != none { return set(alias) }
+    say.die(f"invalid --pretty format: {text}")
+}
+
+proc short(id) { return names.cut(id, st.least ?? names.least()) }
+
+# --- what leads to a commit ------------------------------------------------------------------
+
+# Whether what --decorate-refs, --decorate-refs-exclude and the settings say
+# is for a name.
+proc is_wanted(name) {
+    proc fits(forms) {
+        for form in forms {
+            if form != "HEAD" and form[:5] != "refs/" { form := "refs/" + form }
+            if form == name or wild.fits(string_bytes(wild.has_signs(form) ? form : form + (form[length(form) - 1] == "/" ? "*" : "/*")), string_bytes(name), false, false) { return true }
+        }
+        return false
+    }
+    if fits(st.never) { return false }
+    if length(st.only) > 0 { return fits(st.only) }
+    if fits(st.usually_never) { return false }
+    return st.every or length(st.never) + length(st.usually_never) > 0 or fits(["HEAD", "refs/heads", "refs/remotes", "refs/stash", "refs/tags"])
+}
+
+# Commit to the names of it: [part of the colours, name].
+proc marks() {
+    if st.marks != none { return st.marks }
+    st.marks := {}
+    proc add(id, part, name) {
+        if has_key(st.marks, id) { append(st.marks[id], [part, name]) } else { st.marks[id] := [[part, name]] }
+    }
+    alloc head := refs.id("HEAD")
+    if head != none and is_wanted("HEAD") { add(head, "head", "HEAD") }
+    alloc all := refs.list("refs/")
+    alloc i := length(all) - 1
+    loop i >= 0 {
+        alloc [name, id] := all[i]
+        i -= 1
+        alloc part := name[:11] == "refs/heads/" ? "branch" : name[:13] == "refs/remotes/" ? "remotebranch" : name[:10] == "refs/tags/" ? "tag" : name == "refs/stash" ? "stash" : "none"
+        if not is_wanted(name) { continue }
+        alloc end := id
+        loop store.kind(end) == "tag" { end := commits.read_tag(end).id }
+        if end != id and part == "tag" { add(id, part, name) }
+        add(end, part, name)
+    }
+    if not store.st.plain { for id in dict_keys(store.st.swaps ?? {}) { add(id, "grafted", "replaced") } }
+    for id in dict_keys(commits.grafts()) { add(id, "grafted", "grafted") }
+    return st.marks
+}
+
+proc names_of(id, whole) {
+    if not has_key(marks(), id) { return [] }
+    alloc branch := refs.head_branch()
+    alloc out := []
+    alloc list := st.marks[id]
+    alloc at_head := list[0][0] == "head"
+    alloc shown := branch != none and length([1 for m in list if m[1] == branch]) > 0
+    for m in list {
+        alloc title := whole or not (m[0] in ["branch", "remotebranch", "tag"]) ? m[1] : refs.short(m[1])
+        if m[0] == "head" and shown {
+            append(out, ["head", "HEAD", ["branch", whole ? branch : refs.short(branch)]])
+            continue
+        }
+        if at_head and m[1] == branch { continue }
+        append(out, [m[0], m[0] == "tag" ? "tag: " + title : title, none])
+    }
+    return out
+}
+
+# " (HEAD -> main, tag: v1)", or without the brackets. Coloured if wanted.
+proc decoration(id, whole, open, close, between, coloured) {
+    alloc list := names_of(id, whole)
+    if length(list) == 0 { return "" }
+    alloc sign := coloured ? colours.of("diff.commit") : ""
+    alloc end := sign == "" ? "" : colours.END
+    proc tinted(part, text) {
+        if not coloured { return text }
+        # "tag: " and the name have their colour each
+        alloc before := part == "tag" and text[:5] == "tag: " ? 5 : 0
+        return (before > 0 ? colours.paint("decorate.tag", text[:before]) : "") + colours.paint("decorate." + part, text[before:])
+    }
+    alloc out := open == "" ? "" : sign + open + end
+    for i, n in list {
+        if i > 0 { out += sign + between + end }
+        out += tinted(n[0], n[1])
+        if n[2] != none { out += sign + " -> " + end + tinted(n[2][0], n[2][1]) }
+    }
+    return out + (close == "" ? "" : sign + close + end)
+}
+
+# --- parts -----------------------------------------------------------------------------------
+
+# Some messages do not end with a new line.
+proc last_end(c) { return length(c.message) > 0 and c.message[length(c.message) - 1] != 10 ? "" : "\n" }
+
+proc lines_of(b) { return [bytes_to_string(l) for l in cmd.lines_of(b)] }
+
+proc trimmed(line) {
+    alloc end := length(line)
+    loop end > 0 and (line[end - 1] == " " or line[end - 1] == "\t" or line[end - 1] == "\r") { end -= 1 }
+    return line[:end]
+}
+
+# [subject, lines of the rest without blank ones at both ends]
+proc halves(c) {
+    alloc all := [trimmed(l) for l in lines_of(c.message)]
+    alloc i := 0
+    loop i < length(all) and all[i] == "" { i += 1 }
+    alloc from := i
+    loop i < length(all) and all[i] != "" { i += 1 }
+    alloc subject := list_join([plain(l) for l in all[from:i]], " ")
+    loop i < length(all) and all[i] == "" { i += 1 }
+    alloc end := length(all)
+    loop end > i and all[end - 1] == "" { end -= 1 }
+    return [subject, all[i:end]]
+}
+
+proc plain(line) {
+    alloc at := 0
+    loop at < length(line) and (line[at] == " " or line[at] == "\t") { at += 1 }
+    return line[at:]
+}
+
+proc person(line) {
+    alloc p := ident.read(line)
+    if st.mailmap {
+        alloc now := mailmap.now(p.name, p.email)
+        p.name := now[0]
+        p.email := now[1]
+    }
+    return p
+}
+
+proc date(p) { return dates.text(p.sec, p.zone, st.date) }
+
+# --- the usual forms ----------------------------------------------------------------------------
+
+# Writes a commit. `sign` stands before its name (as "<" for a side), `first`
+# says whether it is the first one.
+# The name by which a commit was found, if those were asked for.
+proc source(id) { return st.sources != none and has_key(st.sources, id) ? st.sources[id] : "" }
+
+proc put(c, sign, head_more) {
+    if st.coding == none { return put_plain(c, sign, head_more) }
+    cmd.put(coded(cmd.caught(proc() { put_plain(c, sign, head_more) })))
+}
+
+# --encoding, or the setting: into what everything is turned; "none" leaves
+# the commits as they are.
+proc choose_coding(said) {
+    alloc name := said ?? config.get("i18n.logoutputencoding", "")
+    if config.small(name) == "none" {
+        commits.st.as_is := true
+        commits.st.known := {}
+    }
+    if config.small(name) in ["", "none", "utf-8", "utf8"] { return none }
+    st.coding := charset.open(name)
+    if st.coding == none { say.warning(f"unknown encoding '{name}', the messages stay in UTF-8") }
+}
+
+proc coded(text) {
+    if st.coding == none { return text }
+    alloc out := to_bytes([])
+    alloc points := charset.to_points(charset.open("utf-8"), text)
+    alloc at := 0
+    loop at < length(points) {
+        at := charset.encode(st.coding, points, at, out)
+        # with a letter that is not in there it stays as it is
+        if at < length(points) { return text }
+    }
+    charset.finish(st.coding, out)
+    return out
+}
+
+proc put_plain(c, sign, head_more) {
+    if st.form == "own" {
+        rest(proc() { cmd.text(own(st.own, c, sign) + (st.ends and st.own != "" ? st.end : "")) })
+        return none
+    }
+    alloc id := st.short ? short(c.id) : c.id
+    alloc parents := ""
+    if st.parents { for p in c.parents { parents += " " + (st.short ? short(p) : p) } }
+    if st.children != none and has_key(st.children, c.id) { for x in st.children[c.id] { parents += " " + (st.short ? short(x) : x) } }
+    alloc tail := (st.show_source ? "\t" + source(c.id) : "") + (st.names == "" ? "" : decoration(c.id, st.names == "full", " (", ")", ", ", true))
+    if st.form == "oneline" {
+        cmd.text(colours.of("diff.commit") + (sign == "" ? "" : sign + " ") + id + parents + colours.end("diff.commit") + tail + (head_more == none ? "" : " " + head_more) + " ")
+        rest(proc() { cmd.text((head_more == none ? halves(c)[0] : st.entry.message) + (head_more == none ? st.end : "\n")) })
+        if st.notes {
+            alloc text := notes.text_of(c.id)
+            if text != "" { cmd.text(text[1:] + "\n") }
+        }
+        return none
+    }
+    if st.form == "reference" {
+        alloc p := person(c.author)
+        rest(proc() { cmd.text(f"{short(c.id)} ({halves(c)[0]}, {dates.text(p.sec, p.zone, st.date == "" ? "short" : st.date)}){st.end}") })
+        return none
+    }
+    if st.form == "email" or st.form == "mboxrd" {
+        alloc prefix := config.get("format.subjectprefix", "PATCH")
+        return put_mail(c, prefix == "" ? "" : f"[{prefix}] ", "")
+    }
+    cmd.text(colours.of("diff.commit") + "commit " + (sign == "" ? "" : sign + " ") + id + parents + colours.end("diff.commit") + tail + "\n")
+    if head_more != none {
+        cmd.text(f"Reflog: {head_more[:length(head_more) - 1]} ({st.entry.who_text})\nReflog message: {st.entry.message}\n")
+    }
+    rest(proc() {
+        put_top(c)
+        put_words(c)
+    })
+    if st.notes and st.form != "short" {
+        cmd.text(notes.text_of(c.id))
+    }
+}
+
+# What stands behind the name of a commit; --log-size says before how many
+# bytes it has.
+proc rest(show) {
+    if not st.sizes { return show() }
+    alloc b := cmd.caught(show)
+    # the end of the line belongs to it where there are more lines
+    alloc one := st.form == "own" or st.form == "oneline"
+    cmd.text(f"log size {length(b) - (one and length(b) > 0 and b[length(b) - 1] == 10 ? 1 : 0)}\n")
+    cmd.put(b)
+}
+
+# Who and when.
+proc put_top(c) {
+    alloc a := person(c.author)
+    if st.form == "raw" {
+        cmd.text(f"tree {c.tree}\n")
+        for p in has_key(c, "true_parents") ? c.true_parents : c.parents { cmd.text(f"parent {p}\n") }
+        cmd.text(f"author {c.author}\ncommitter {c.committer}\n")
+        # the text is UTF-8 here, whatever the commit says of itself
+        if c.encoding != "" and c.raw == none { cmd.text(f"encoding {c.encoding}\n") }
+        for line in c.more { cmd.text(line + "\n") }
+    } else {
+        if length(c.parents) > 1 { cmd.text("Merge: " + list_join([short(p) for p in c.parents], " ") + "\n") }
+        alloc wide := st.form == "fuller" ? "    " : ""
+        cmd.text(f"Author: {wide}{a.name} <{a.email}>\n")
+        if st.form == "medium" { cmd.text(f"Date:   {date(a)}\n") }
+        if st.form == "fuller" { cmd.text(f"AuthorDate: {date(a)}\n") }
+        if st.form == "full" or st.form == "fuller" {
+            alloc b := person(c.committer)
+            cmd.text(f"Commit: {wide}{b.name} <{b.email}>\n")
+            if st.form == "fuller" { cmd.text(f"CommitDate: {date(b)}\n") }
+        }
+    }
+    cmd.text("\n")
+}
+
+proc put_words(c) {
+    if st.form == "short" {
+        cmd.text(f"    {halves(c)[0]}\n")
+    } else {
+        alloc all := lines_of(c.message)
+        alloc end := length(all)
+        loop end > 0 and trimmed(all[end - 1]) == "" { end -= 1 }
+        alloc i := 0
+        loop i < end and trimmed(all[i]) == "" { i += 1 }
+        for line in all[i:end] {
+            line := trimmed(line)
+            cmd.text(f"    {spread(line)}\n")
+        }
+    }
+}
+
+# A commit as a mail. `more` are further lines for its top.
+proc put_mail(c, prefix, more) {
+    alloc p := person(c.author)
+    alloc [subject, rest] := halves(c)
+    cmd.text(f"From {c.id} Mon Sep 17 00:00:00 2001\n" + mail.person_line("From", p.name, p.email) + f"Date: {dates.text(p.sec, p.zone, "rfc")}\n")
+    cmd.text(mail.subject_line(prefix, subject) + (mail.plain_text(c.message) ? "" : mail.EIGHT) + more + "\n")
+    for line in rest {
+        if st.form == "mboxrd" {
+            alloc at := 0
+            loop line[at:at + 1] == ">" { at += 1 }
+            if line[at:at + 5] == "From " { line := ">" + line }
+        }
+        cmd.text(line + "\n")
+    }
+}
+
+# Tabs in a message become blanks, so that columns stay columns.
+proc spread(line) {
+    alloc size := st.tabs >= 0 ? st.tabs : st.form in ["medium", "full", "fuller"] ? 8 : 0
+    if size == 0 or str_find(line, "\t") < 0 { return line }
+    alloc out := ""
+    alloc at := 0
+    for c in line {
+        if c == "\t" {
+            loop true {
+                out += " "
+                at += 1
+                if at % size == 0 { break }
+            }
+        } else {
+            out += c
+            at += width.of(ascii(c))
+        }
+    }
+    return out
+}
+
+# --- one's own form --------------------------------------------------------------------------------
+
+proc columns(text) {
+    alloc n := 0
+    alloc in_colour := false
+    for c in text {
+        if c == "\x1b" { in_colour := true } elif in_colour { if c == "m" { in_colour := false } } else { n += width.of(ascii(c)) }
+    }
+    return n
+}
+
+proc file_name(subject) {
+    alloc out := ""
+    alloc gap := false
+    for c in subject {
+        if (c >= "a" and c <= "z") or (c >= "A" and c <= "Z") or (c >= "0" and c <= "9") or c == "." or c == "_" {
+            if gap and out != "" { out += "-" }
+            gap := false
+            if c == "." and out[length(out) - 1:] == "." { continue }
+            out += c
+        } else { gap := true }
+    }
+    loop out != "" and (out[length(out) - 1] == "." or out[length(out) - 1] == "-") { out := out[:length(out) - 1] }
+    return out
+}
+
+proc own(form, c, sign) {
+    alloc out := ""
+    alloc n := length(form)
+    alloc i := 0
+    alloc half := none
+    alloc fill := none                 # {side, count, cut, to} for the next one
+    alloc auto := false                # %C(auto)
+
+    proc parts() {
+        if half == none { half := halves(c) }
+        return half
+    }
+
+    proc of_person(p, what) {
+        match what {
+            case "n" { return p.name }
+            case "N" { return p.name }
+            case "e" { return p.email }
+            case "E" { return p.email }
+            case "l" { return p.email[:str_find(p.email + "@", "@")] }
+            case "L" { return p.email[:str_find(p.email + "@", "@")] }
+            case "d" { return date(p) }
+            case "D" { return dates.text(p.sec, p.zone, "rfc") }
+            case "r" { return dates.relative(p.sec) }
+            case "t" { return f"{p.sec}" }
+            case "i" { return dates.text(p.sec, p.zone, "iso") }
+            case "I" { return dates.text(p.sec, p.zone, "iso-strict") }
+            case "s" { return dates.text(p.sec, p.zone, "short") }
+            case "h" { return dates.text(p.sec, p.zone, "human") }
+        }
+        return none
+    }
+
+    proc mapped(line) {
+        alloc p := ident.read(line)
+        alloc now := mailmap.now(p.name, p.email)
+        p.name := now[0]
+        p.email := now[1]
+        return p
+    }
+
+    # What stands for the signs from i on: [text, next place], none if nothing.
+    proc one(i) {
+        if i >= n { return none }
+        alloc x := form[i]
+        match x {
+            case "%" { return ["%", i + 1] }
+            case "n" { return ["\n", i + 1] }
+            case "H" { return [auto ? colours.paint("diff.commit", c.id) : c.id, i + 1] }
+            case "h" { return [auto ? colours.paint("diff.commit", short(c.id)) : short(c.id), i + 1] }
+            case "T" { return [c.tree, i + 1] }
+            case "t" { return [short(c.tree), i + 1] }
+            case "P" { return [list_join(c.parents, " "), i + 1] }
+            case "p" { return [list_join([short(p) for p in c.parents], " "), i + 1] }
+            case "s" { return [parts()[0], i + 1] }
+            case "f" { return [file_name(parts()[0]), i + 1] }
+            case "b" { return [length(parts()[1]) == 0 ? "" : list_join(parts()[1], "\n") + last_end(c), i + 1] }
+            case "B" {
+                alloc all := lines_of(c.message)
+                alloc from := 0
+                loop from < length(all) and trimmed(all[from]) == "" { from += 1 }
+                return [length(all) == from ? "" : list_join(all[from:], "\n") + last_end(c), i + 1]
+            }
+            case "e" { return [c.encoding, i + 1] }
+            case "m" { return [st.mark, i + 1] }
+            case "d" { return [decoration(c.id, st.names == "full", " (", ")", ", ", auto), i + 1] }
+            case "S" { return [source(c.id), i + 1] }
+            case "D" { return [decoration(c.id, st.names == "full", "", "", ", ", auto), i + 1] }
+            case "N" {
+                return [list_join([bytes_to_string(x[1]) for x in notes.all_of(c.id)], ""), i + 1]
+            }
+            case "x" {
+                if i + 2 < n and ids.is_hex(form[i + 1:i + 3]) {
+                    alloc b := string_bytes(form[i + 1:i + 3])
+                    return [bytes_to_string([ids.value(b[0]) << 4 | ids.value(b[1])]), i + 3]
+                }
+                return none
+            }
+            case "g" {
+                if st.entry == none { return ["", i + 2] }
+                alloc y := form[i + 1:i + 2]
+                alloc p := ident.read(st.entry.who)
+                if y == "D" { return [st.entry.full_name, i + 2] }
+                if y == "d" { return [st.entry.name, i + 2] }
+                if y == "s" { return [st.entry.message, i + 2] }
+                if y == "n" or y == "N" { return [p.name, i + 2] }
+                if y == "e" or y == "E" { return [p.email, i + 2] }
+                return none
+            }
+            case "G" {
+                alloc y := form[i + 1:i + 2]
+                return [y == "?" ? "N" : y == "T" ? "undefined" : "", i + 2]
+            }
+            case "S" { return ["", i + 1] }
+            case "C" {
+                for name in [["reset", "\x1b[m"], ["red", "\x1b[31m"], ["green", "\x1b[32m"], ["blue", "\x1b[34m"]] {
+                    if form[i + 1:i + 1 + length(name[0])] != name[0] { continue }
+                    auto := false
+                    return [colours.is_on("diff") ? name[1] : "", i + 1 + length(name[0])]
+                }
+                if form[i + 1:i + 2] == "(" {
+                    alloc end := str_find(form, ")", i)
+                    if end < 0 { return none }
+                    alloc what := form[i + 2:end]
+                    alloc on := colours.is_on("diff")
+                    if what[:7] == "always," {
+                        on := true
+                        what := what[7:]
+                    } elif what[:5] == "auto," { what := what[5:] } elif what == "auto" {
+                        auto := on
+                        return [on and out != "" ? colours.END : "", end + 1]
+                    }
+                    auto := false
+                    alloc code := colours.code(what)
+                    if code == none { say.die(f"unable to parse --pretty format") }
+                    return [on ? code : "", end + 1]
+                }
+                return none
+            }
+            case "a" {
+                alloc p := form[i + 1:i + 2] == "N" or form[i + 1:i + 2] == "E" or form[i + 1:i + 2] == "L" ? mapped(c.author) : ident.read(c.author)
+                alloc t := of_person(p, form[i + 1:i + 2])
+                return t == none ? none : [t, i + 2]
+            }
+            case "c" {
+                alloc p := form[i + 1:i + 2] == "N" or form[i + 1:i + 2] == "E" or form[i + 1:i + 2] == "L" ? mapped(c.committer) : ident.read(c.committer)
+                alloc t := of_person(p, form[i + 1:i + 2])
+                return t == none ? none : [t, i + 2]
+            }
+            case "(" {
+                alloc end := str_find(form, ")", i)
+                if end < 0 { return none }
+                alloc what := form[i + 1:end]
+                if what == "trailers" { return [trailers.shown(c.message, "", none), end + 1] }
+                if what[:9] == "trailers:" {
+                    alloc text := trailers.shown(c.message, what[9:], proc(form) { return own(form, c, "") })
+                    return type_of(text) == 5 ? none : [text, end + 1]
+                }
+                if what == "decorate" { return [decoration(c.id, st.names == "full", " (", ")", ", ", auto), end + 1] }
+                return none
+            }
+        }
+        return none
+    }
+
+    # %<(20,trunc), %>(20), %><(20), %>>(20) and with "|" up to a column
+    proc filler(i) {
+        alloc side := form[i]
+        alloc at := i + 1
+        if form[at:at + 1] == "<" or form[at:at + 1] == ">" {
+            side += form[at]
+            at += 1
+        }
+        alloc to := form[at:at + 1] == "|"
+        if to { at += 1 }
+        if form[at:at + 1] != "(" { return none }
+        alloc end := str_find(form, ")", at)
+        if end < 0 { return none }
+        alloc words := store.split(form[at + 1:end], ",")
+        if not names.is_number(plain(words[0])) { return none }
+        return [{side: side, count: int(plain(words[0])), cut: length(words) > 1 ? plain(words[1]) : "", to: to}, end + 1]
+    }
+
+    proc filled(text) {
+        alloc f := fill
+        fill := none
+        alloc wide := f.count
+        if f.to {
+            alloc last := out
+            loop str_find(last, "\n") >= 0 { last := last[str_find(last, "\n") + 1:] }
+            wide -= columns(last)
+        }
+        alloc have := columns(text)
+        if have > wide {
+            if f.side == ">>" {
+                # takes from the blanks before it
+                loop have > wide and out[length(out) - 1:] == " " {
+                    out := out[:length(out) - 1]
+                    wide += 1
+                }
+            }
+            if f.cut == "" or have <= wide { return text }
+            alloc keep := wide - 2
+            if keep < 0 { keep := 0 }
+            if f.cut == "ltrunc" { return ".." + text[length(text) - keep:] }
+            if f.cut == "mtrunc" { return text[:keep // 2] + ".." + text[length(text) - (keep - keep // 2):] }
+            return text[:keep] + ".."
+        }
+        alloc left := f.side == "<" ? 0 : f.side == "><" ? (wide - have) // 2 : wide - have
+        proc blanks(k) {
+            alloc s := ""
+            for i in 0..k { s += " " }
+            return s
+        }
+        return blanks(left) + text + blanks(wide - have - left)
+    }
+
+    loop i < n {
+        alloc x := form[i]
+        i += 1
+        if x != "%" {
+            out += x
+            continue
+        }
+        if i < n and (form[i] == "<" or form[i] == ">") {
+            alloc f := filler(i)
+            if f != none {
+                fill := f[0]
+                i := f[1]
+                continue
+            }
+        }
+        if i < n and form[i:i + 2] == "w(" {
+            alloc end := str_find(form, ")", i)
+            if end >= 0 {
+                # wrapping is not done, but its sign is no text either
+                i := end + 1
+                continue
+            }
+        }
+        alloc before := ""
+        if i < n and (form[i] == "+" or form[i] == "-" or form[i] == " ") {
+            before := form[i]
+            i += 1
+        }
+        alloc r := one(i)
+        if r == none {
+            out += "%" + before
+            continue
+        }
+        i := r[1]
+        if before == "+" and r[0] != "" { out += "\n" }
+        if before == " " and r[0] != "" { out += " " }
+        if before == "-" and r[0] == "" { loop out[length(out) - 1:] == "\n" { out := out[:length(out) - 1] } }
+        out += fill == none ? r[0] : filled(r[0])
+    }
+    return out
+}

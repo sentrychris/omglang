@@ -1,0 +1,381 @@
+;;;omg
+
+# tools/git/refs.omg: the names of commits: branches, tags, HEAD
+#
+# Each is a small file with the name of an object, or with "ref: " and another
+# name. Many together are in the file packed-refs. What a name meant before is
+# in logs/.
+
+import "../unix/lib/cmd.omg" as cmd
+import "config.omg" as config
+import "ident.omg" as ident
+import "ids.omg" as ids
+import "locks.omg" as locks
+import "repo.omg" as repo
+import "say.omg" as say
+import "store.omg" as store
+
+alloc st := {packed: none, stamp: none}
+
+# --- names ------------------------------------------------------------------
+
+# Whether somebody may give a reference that name.
+proc is_valid(name) {
+    if name == "" or name == "@" or name[0] == "/" or name[length(name) - 1] == "/" or name[length(name) - 1] == "." { return false }
+    alloc last := ""
+    for i, c in name {
+        alloc n := ascii(c)
+        if n <= 32 or n == 127 or c == "~" or c == "^" or c == ":" or c == "?" or c == "*" or c == "[" or c == "\\" { return false }
+        if c == "." and (last == "." or last == "/" or last == "") { return false }
+        if c == "/" and last == "/" { return false }
+        if c == "{" and last == "@" { return false }
+        last := c
+    }
+    for part in store.split(name, "/") { if length(part) >= 5 and part[length(part) - 5:] == ".lock" { return false } }
+    return true
+}
+
+proc is_branch_name(name) { return name != "" and name[0] != "-" and name != "HEAD" and is_valid("refs/heads/" + name) }
+
+# "main" for "refs/heads/main".
+proc short(name) {
+    for p in ["refs/heads/", "refs/tags/", "refs/remotes/"] { if name[:length(p)] == p { return name[length(p):] } }
+    return name[:5] == "refs/" ? name[5:] : name
+}
+
+# Names that each work folder has for itself.
+proc is_own(name) { return name[:5] != "refs/" or name[:12] == "refs/bisect/" or name[:14] == "refs/worktree/" or name[:15] == "refs/rewritten/" }
+
+# [folder, name] of where it is kept: "main-worktree/HEAD" and
+# "worktrees/x/HEAD" are those of the first work folder and of another one.
+# Names that all of them share are not found that way.
+proc place_of(name) {
+    if name[:14] == "main-worktree/" { return [repo.st.common, name[14:]] }
+    if name[:10] == "worktrees/" {
+        alloc slash := str_find(name, "/", 10)
+        if slash > 0 {
+            return [repo.st.common + "/" + name[:slash], name[slash + 1:]]
+        }
+    }
+    return [is_own(name) ? repo.st.dir : repo.st.common, name]
+}
+
+proc path_of(name) { return list_join(place_of(name), "/") }
+
+proc log_of(name) { return list_join(place_of(name), "/logs/") }
+
+# --- reading ----------------------------------------------------------------
+
+# All that is in packed-refs: name to [id, what a tag leads to or none].
+proc packed() {
+    alloc path := repo.st.common + "/packed-refs"
+    alloc about := none
+    try { about := file_info(path, true) } except e { }
+    alloc stamp := about == none ? "" : f"{about.inode} {about.size} {about.mtime}"
+    if st.packed != none and st.stamp == stamp { return st.packed }
+    alloc out := {}
+    if about != none {
+        alloc last := none
+        for line in store.split(read_file(path), "\n") {
+            if line == "" or line[0] == "#" { continue }
+            if line[0] == "^" { if last != none { out[last][1] := line[1:41] } } elif length(line) > 41 {
+                last := line[41:]
+                out[last] := [line[:40], none]
+            }
+        }
+    }
+    st.packed := out
+    st.stamp := stamp
+    return out
+}
+
+# What stands under that name: {id} or {to: another name}, or none.
+proc raw(name) {
+    alloc path := path_of(name)
+    alloc about := none
+    try { about := file_info(path) } except e { }
+    if about != none and about.kind == "link" {
+        alloc to := link_target(path)
+        if to[:5] == "refs/" { return {to: to} }
+        about := none
+        try { about := file_info(path, true) } except e { }
+    }
+    if about != none and about.kind != "dir" {
+        alloc text := repo.trimmed(read_file(path))
+        if text[:4] == "ref:" {
+            alloc at := 4
+            loop at < length(text) and text[at] == " " { at += 1 }
+            return {to: text[at:]}
+        }
+        if ids.is_id(text[:40]) and (length(text) == 40 or text[40] == "\t" or text[40] == " " or text[40] == "\n") { return {id: text[:40]} }
+        return {broken: true}
+    }
+    alloc list := packed()
+    return has_key(list, name) ? {id: list[name][0]} : none
+}
+
+# The name at the end of the chain, and its object: none if there is none yet.
+proc follow(name) {
+    for i in 0..6 {
+        alloc r := raw(name)
+        if r == none { return [name, none] }
+        if has_key(r, "broken") { return [name, none] }
+        if has_key(r, "id") { return [name, r.id] }
+        name := r.to
+    }
+    return [name, none]
+}
+
+proc id(name) { return follow(name)[1] }
+
+proc exists(name) { return raw(name) != none }
+
+# The branch that HEAD stands for, "refs/heads/main", or none if it stands for
+# a commit alone.
+proc head_branch() {
+    alloc r := raw("HEAD")
+    return r != none and has_key(r, "to") ? r.to : none
+}
+
+# [name, id] of all below `prefix` ("refs/heads/"), in order.
+proc list(prefix) {
+    alloc out := {}
+    for name, value in packed() { if name[:length(prefix)] == prefix { out[name] := value[0] } }
+    proc walk(root, dir) {
+        alloc path := root + "/" + dir
+        alloc names := []
+        try { names := read_dir(path) } except e { return none }
+        for n in names {
+            alloc name := dir + n
+            if is_dir(root + "/" + name) {
+                walk(root, name + "/")
+            } elif name[:length(prefix)] == prefix and not (length(n) > 5 and n[length(n) - 5:] == ".lock") {
+                alloc to := id(name)
+                if to != none {
+                    out[name] := to
+                } else {
+                    alloc r := raw(name)
+                    if r != none and has_key(r, "broken") { say.warning(f"ignoring broken ref {name}") }
+                    dict_delete(out, name)
+                }
+            }
+        }
+    }
+    # only the folder that they can be in
+    alloc dir := prefix
+    loop dir != "" and dir[length(dir) - 1] != "/" { dir := dir[:length(dir) - 1] }
+    walk(repo.st.common, dir)
+    if repo.st.dir != repo.st.common {
+        for own in ["refs/bisect/", "refs/worktree/", "refs/rewritten/"] { if own[:length(prefix)] == prefix { walk(repo.st.dir, own) } }
+    }
+    return cmd.sorted([[name, value] for name, value in out], proc(a, b) { return a[0] < b[0] })
+}
+
+# --- what was before --------------------------------------------------------
+
+proc keeps_log(name) {
+    if file_exists(log_of(name)) { return true }
+    alloc said := config.get("core.logallrefupdates", none)
+    if said == "always" { return true }
+    if not config.yes("core.logallrefupdates", not repo.st.bare) { return false }
+    return place_of(name)[1] == "HEAD" or name[:11] == "refs/heads/" or name[:13] == "refs/remotes/" or name[:11] == "refs/notes/"
+}
+
+proc note(name, old, new, message) {
+    if message == none or not keeps_log(name) { return none }
+    alloc path := log_of(name)
+    alloc dir := locks.folder(path)
+    if not is_dir(dir) { make_dir(dir) }
+    clear_folder(path)
+    alloc line := ""
+    alloc blank := false
+    for c in message { if c == "\n" or c == "\t" or c == " " { blank := true } else {
+        if blank and line != "" { line += " " }
+        blank := false
+        line += c
+    } }
+    alloc h := file_open(path, "ab")
+    try { file_write(h, string_bytes(f"{old} {new} {ident.loosely()}" + (line == "" ? "" : "\t" + line) + "\n")) } finally { file_close(h) }
+}
+
+# The notes about a name, the oldest first: {old, new, who, message}.
+proc log(name) {
+    alloc path := log_of(name)
+    if not file_exists(path) or is_dir(path) { return [] }
+    alloc out := []
+    for line in store.split(read_file(path), "\n") {
+        if length(line) < 82 { continue }
+        alloc tab := str_find(line, "\t")
+        append(out, {old: line[:40], new: line[41:81], who: line[82:tab < 0 ? length(line) : tab], message: tab < 0 ? "" : line[tab + 1:]})
+    }
+    return out
+}
+
+proc write_log(name, list) {
+    alloc text := ""
+    for e in list { text += f"{e.old} {e.new} {e.who}" + (e.message == "" ? "" : "\t" + e.message) + "\n" }
+    locks.save(log_of(name), text)
+}
+
+# --- changing ---------------------------------------------------------------
+
+# Folders with nothing in them, where a file is to be.
+proc clear_folder(path) {
+    if not is_dir(path) { return none }
+    for name in read_dir(path) { clear_folder(path + "/" + name) }
+    try { remove_dir(path) } except e { }
+}
+
+proc clear_above(path, root) {
+    alloc dir := locks.folder(path)
+    loop length(dir) > length(root) and dir[:length(root)] == root {
+        try { remove_dir(dir) } except e { return none }
+        dir := locks.folder(dir)
+    }
+}
+
+# Why a name cannot be made beside those that are there: "a" and "a/b" cannot
+# both be. none if it can.
+proc clash(name, gone) {
+    alloc at := str_find(name, "/", 5)
+    loop at >= 0 {
+        alloc part := name[:at]
+        if exists(part) and not has_key(gone, part) { return f"'{part}' exists; cannot create '{name}'" }
+        at := str_find(name, "/", at + 1)
+    }
+    for r in list(name + "/") { if not has_key(gone, r[0]) { return f"'{r[0]}' exists; cannot create '{name}'" } }
+    return none
+}
+
+# Gives a name another object. `old` is what it has to be now, ids.NONE if it
+# must not be there yet, or none if that does not matter. Returns what went
+# wrong, or none.
+proc change(name, new, old, message) {
+    alloc r := follow(name)
+    alloc end := r[0]
+    alloc now := r[1]
+    if old != none and (now ?? ids.NONE) != old {
+        if now == none { return f"cannot lock ref '{name}': unable to resolve reference '{name}'" }
+        if old == ids.NONE { return f"cannot lock ref '{name}': reference already exists" }
+        return f"cannot lock ref '{name}': is at {now} but expected {old}"
+    }
+    if now == none and end[:5] == "refs/" {
+        alloc why := clash(end, {})
+        if why != none { return f"cannot lock ref '{name}': {why}" }
+    }
+    if end[:11] == "refs/heads/" and now != new and store.kind(new) != "commit" { return f"cannot update ref '{end}': trying to write non-commit object {new} to branch '{end}'" }
+    alloc path := path_of(end)
+    clear_folder(path)
+    alloc lock := none
+    try { lock := locks.attempt(path) } except e { return f"cannot lock ref '{name}': Unable to create '{path}.lock': {cmd.why(e)}" }
+    if lock == none { return f"cannot lock ref '{name}': Unable to create '{path}.lock': File exists." }
+    alloc before := now ?? ids.NONE
+    # the branch that HEAD stands for is noted in both places
+    if end == name and name != "HEAD" and head_branch() == name { note("HEAD", before, new, message) }
+    if end != name or now != new { note(name, before, new, message) }
+    if end != name and now != new { note(end, before, new, message) }
+    if now == new and file_exists(path) {
+        locks.drop(lock)
+        return none
+    }
+    locks.write(lock, new + "\n")
+    locks.settle(lock.h)
+    locks.keep(lock)
+    return none
+}
+
+# The same, and the end of the program if it does not work.
+proc set(name, new, old, message) {
+    alloc why := change(name, new, old, message)
+    if why != none { say.die(why) }
+}
+
+# Makes one name stand for another.
+proc point(name, to, message) {
+    alloc before := id(name) ?? ids.NONE
+    locks.save(path_of(name), f"ref: {to}\n")
+    alloc after := id(to)
+    if message != none and after != none { note(name, before, after, message) }
+}
+
+# HEAD stands for a commit from now on, not for a branch.
+proc detach(new, message) {
+    alloc before := id("HEAD") ?? ids.NONE
+    locks.save(path_of("HEAD"), new + "\n")
+    note("HEAD", before, new, message)
+}
+
+# Takes names away, with what they were before.
+proc remove(names) {
+    alloc list := packed()
+    alloc hit := false
+    for name in names { if has_key(list, name) { hit := true } }
+    if hit {
+        alloc gone := {}
+        for name in names { gone[name] := true }
+        write_packed([[name, *value] for name, value in list if not has_key(gone, name)])
+    }
+    for name in names {
+        alloc path := path_of(name)
+        if file_exists(path) and not is_dir(path) { file_remove(path) }
+        alloc root := is_own(name) ? repo.st.dir : repo.st.common
+        # refs/heads stays, also when it is empty
+        alloc top := str_find(name, "/", 5)
+        if top > 0 { clear_above(path, root + "/" + name[:top]) }
+        alloc log := log_of(name)
+        if file_exists(log) and not is_dir(log) { file_remove(log) }
+        if top > 0 { clear_above(log, root + "/logs/" + name[:top]) }
+    }
+}
+
+# Writes packed-refs: [name, id, what the tag leads to] for each.
+proc write_packed(list) {
+    alloc out := ["# pack-refs with: peeled fully-peeled sorted \n"]
+    for r in cmd.sorted(list, proc(a, b) { return a[0] < b[0] }) {
+        append(out, f"{r[1]} {r[0]}\n")
+        if r[2] != none { append(out, f"^{r[2]}\n") }
+    }
+    locks.save(repo.st.common + "/packed-refs", list_join(out, ""))
+    st.packed := none
+}
+
+# What a tag leads to in the end, for any object: [kind, id].
+proc peeled(id) {
+    loop true {
+        alloc kind := store.kind(id)
+        if kind != "tag" { return [kind, id] }
+        alloc b := store.read(id, "tag")
+        id := bytes_to_string(b[7:47])
+    }
+}
+
+# Puts all names in packed-refs, and takes their files away. `all` is false
+# for tags only and what was there before.
+proc pack(all, prune) {
+    alloc before := packed()
+    alloc out := []
+    alloc moved := []
+    for r in list("refs/") {
+        alloc [name, value] := r
+        alloc loose := file_exists(path_of(name))
+        alloc ours := not is_own(name) and not has_key(raw(name), "to")
+        if has_key(before, name) and not loose {
+            append(out, [name, *before[name]])
+        } elif ours and (all or name[:10] == "refs/tags/" or has_key(before, name)) {
+            alloc end := peeled(value)
+            append(out, [name, value, end[1] == value ? none : end[1]])
+            append(moved, [name, value])
+        }
+    }
+    write_packed(out)
+    if not prune { return none }
+    for m in moved {
+        # only if nobody changed it in the meantime
+        alloc path := path_of(m[0])
+        alloc lock := locks.attempt(path)
+        if lock == none { continue }
+        if repo.trimmed(read_file(path)) == m[1] { file_remove(path) }
+        locks.drop(lock)
+        clear_above(path, repo.st.common + "/" + m[0][:str_find(m[0], "/", 5)])
+    }
+}

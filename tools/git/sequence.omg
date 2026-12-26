@@ -1,0 +1,247 @@
+;;;omg
+
+# tools/git/sequence.omg: taking changes over to the branch that one is on, or
+# taking them back: what cherry-pick, revert and rebase have in common
+#
+# A change is what one commit did to its parent. It is taken over with a merge
+# in which the parent is the base, taken back with one in which the commit is.
+
+import "../unix/lib/cmd.omg" as cmd
+import "changes.omg" as changes
+import "commits.omg" as commits
+import "committing.omg" as committing
+import "config.omg" as config
+import "dates.omg" as dates
+import "hooks.omg" as hooks
+import "ident.omg" as ident
+import "index.omg" as index
+import "locks.omg" as locks
+import "merging.omg" as merging
+import "message.omg" as message
+import "names.omg" as names
+import "paths.omg" as paths
+import "refs.omg" as refs
+import "repo.omg" as repo
+import "say.omg" as say
+import "solved.omg" as solved
+import "switching.omg" as switching
+import "trailers.omg" as trailers
+import "work.omg" as work
+
+# action: the command. commit: whether to make one. origin: whether to say
+# where it is from (-x). parent: which one of a merge, from 1, or 0. how: the
+# settings of the merge. forward: whether HEAD may just move on to the commit.
+# empty: takes what was empty from the start. keep: takes what is empty now.
+# drop: leaves out what is empty now. nameless: takes an empty message. short:
+# how to name the commit that is taken back. tell: whether to say what was
+# done. note: for the log of the branch, before ": subject". amend: whether the
+# commit takes the place of HEAD. text: makes the message out of the commit's.
+# parents: other ones than HEAD. same_date: the committer's time is that of the
+# author; no_date: the author's time is now. nothing: a commit that stands for
+# no commit at all, onto which a first one is taken. solve: whether what is
+# solved as last time goes into the index (solved.look).
+proc usual(action) {
+    return {
+        action: action, commit: true, edit: false, signoff: false, origin: false, parent: 0, how: merging.usual(), forward: false,
+        empty: false, keep: false, drop: false, nameless: false, cleanup: none, short: false, tell: true, note: action, amend: false, text: none, parents: none,
+        same_date: false, no_date: false, nothing: none, solve: none
+    }
+}
+
+# "abc1234 (subject)", as sides of a conflict are named.
+proc named(c) { return f"{names.short(c.id)} ({commits.subject(c)})" }
+
+# "abc1234 (subject, 2023-11-14)"
+proc cited(c) {
+    alloc p := ident.read(c.committer)
+    return f"{names.short(c.id)} ({commits.subject(c)}, {dates.text(p.sec, p.zone, "short")})"
+}
+
+alloc MERGE_HINT := "Solve the conflicts in the files, then use 'git add <file>' or\n'git rm <file>' for each of them, and commit."
+
+proc has_advice() { return config.yes("advice.resolveconflict", true) }
+
+# Whether everything is committed; says what stands in the way.
+proc is_clean(o, tree) {
+    if length(index.merging()) > 0 {
+        alloc doing := o.action == "revert" ? "Reverting" : o.action == "rebase" ? "Rebasing" : "Cherry-picking"
+        say.error(f"{doing} is not possible because you have unmerged files.")
+        if has_advice() { say.hint(MERGE_HINT) }
+        return false
+    }
+    if length(changes.in_index(tree, paths.everything())) > 0 {
+        say.error(f"your local changes would be overwritten by {o.action}.")
+        if config.yes("advice.commitbeforemerge", true) { say.hint("commit your changes or stash them to proceed.") }
+        return false
+    }
+    return true
+}
+
+# What the message of a commit is that takes back another one.
+proc taking_back(c, parent, o) {
+    alloc subject := commits.subject(c)
+    alloc text := ""
+    if o.short { text := f"{message.sign()} *** SAY WHY WE ARE REVERTING ON THE TITLE LINE ***\n" } elif subject[:8] == "Revert \"" and subject[length(subject) - 1] == "\"" and subject[:16] != "Revert \"Revert \"" {
+        text := f"Reapply \"{subject[8:]}\n"
+    } else { text := f"Revert \"{subject}\"\n" }
+    text += f"\nThis reverts commit {o.short ? cited(c) : c.id}"
+    if length(c.parents) > 1 { text += f", reversing\nchanges made to {o.short ? cited(commits.read(parent)) : parent}" }
+    return text + ".\n"
+}
+
+# Takes the change of a commit over ("pick") or back ("revert"). Returns how
+# that went:
+#   {how: "made", id}      there is a new commit
+#   {how: "forward", id}   HEAD is that commit now
+#   {how: "left", id}      only the files and the index were changed (-n)
+#   {how: "dropped"}       nothing of it was new, it was left out
+#   {how: "empty"}         nothing of it was new, the user has to decide
+#   {how: "conflict"}      the user has to go on
+#   {how: "wrong"}         it was not possible, nothing has happened
+proc take(kind, id, o) {
+    alloc c := commits.read(id)
+    alloc head := refs.id("HEAD")
+    alloc lock := index.take_lock()
+    index.forget()
+    index.load()
+    alloc tree := head == none ? "" : commits.read(head).tree
+    if not o.commit {
+        if length(index.merging()) > 0 {
+            say.error("your index file is unmerged.")
+            locks.drop(lock)
+            return {how: "wrong"}
+        }
+        tree := index.write_tree()
+    } elif not is_clean(o, tree) {
+        locks.drop(lock)
+        return {how: "wrong"}
+    }
+
+    alloc parent := none
+    if length(c.parents) > 1 {
+        if o.parent == 0 { say.error(f"commit {id} is a merge but no -m option was given.") }
+        if o.parent > length(c.parents) { say.error(f"commit {id} does not have parent {o.parent}") }
+        if o.parent == 0 or o.parent > length(c.parents) {
+            locks.drop(lock)
+            return {how: "wrong"}
+        }
+        parent := c.parents[o.parent - 1]
+    } elif o.parent > 1 {
+        say.error(f"commit {id} does not have parent {o.parent}")
+        locks.drop(lock)
+        return {how: "wrong"}
+    } elif length(c.parents) == 1 { parent := c.parents[0] }
+
+    if o.forward and kind == "pick" and (parent == head or parent == none and head == o.nothing) and length(c.parents) < 2 {
+        alloc p := switching.plan(tree, c.tree)
+        if not switching.is_free(p) {
+            switching.complain(p, "merge", "merge")
+            say.err("Aborting\n")
+            locks.drop(lock)
+            return {how: "wrong"}
+        }
+        switching.go(p)
+        index.save(lock, work.still_same)
+        refs.set("HEAD", id, head, o.action + ": fast-forward")
+        return {how: "forward", id: id}
+    }
+
+    # --- the message ---
+    alloc text := c.message
+    if kind == "revert" { text := taking_back(c, parent, o) } elif o.origin { text := trailers.with_line(bytes_to_string(text), f"(cherry picked from commit {id})") }
+    if o.text != none { text := o.text(c, text) }
+    if o.signoff { text := trailers.with_line(type_of(text) == 4 ? text : bytes_to_string(text), message.signature()) }
+
+    # --- the files ---
+    alloc before := parent == none ? "" : commits.read(parent).tree
+    alloc other := parent == none ? "(empty tree)" : f"parent of {named(c)}"
+    alloc how := {**o.how}
+    how.names := kind == "revert" ? ["HEAD", named(c), other] : ["HEAD", other, named(c)]
+    alloc r := kind == "revert" ? merging.merge(c.tree, tree, before, how) : merging.merge(before, tree, c.tree, how)
+    if not merging.land(r, tree, "merge", "merge") {
+        say.err("Aborting\n")
+        locks.drop(lock)
+        return {how: "wrong"}
+    }
+    index.save(lock, work.still_same)
+    if o.action != "rebase" or not r.clean { merging.tell(r) }
+    locks.plain(repo.file("MERGE_MSG"), text)
+    alloc mark := kind == "revert" ? "REVERT_HEAD" : "CHERRY_PICK_HEAD"
+    if o.action != "rebase" and (kind == "pick" ? o.commit : o.commit != r.clean) { locks.plain(repo.file(mark), id + "\n") }
+    if not r.clean {
+        committing.add_conflicts(o.cleanup)
+        say.error(f"could not {kind == "revert" ? "revert" : "apply"} {names.short(id)}... {commits.subject(c)}")
+        if config.yes("advice.mergeconflict", true) { say.hint(what_now(o)) }
+        solved.look(o.solve)
+        return {how: "conflict"}
+    }
+    if not o.commit { return {how: "left", id: none} }
+
+    # --- the commit ---
+    alloc is_empty := r.tree == tree
+    if is_empty and not o.amend {
+        alloc was := c.tree == (length(c.parents) == 0 ? "" : commits.read(c.parents[0]).tree)
+        alloc allowed := o.keep or o.empty and was
+        if not allowed and o.drop and not was {
+            clear_marks()
+            say.err(f"dropping {id} {commits.subject(c)} -- patch contents already upstream\n")
+            return {how: "dropped"}
+        }
+        if not allowed { return {how: "empty"} }
+    }
+    if o.edit { return {how: "edit", empty: is_empty} }
+    alloc new := commit(o, {tree: r.tree, head: head, author: kind == "revert" ? none : c.author, text: text})
+    return new == none ? {how: "nameless"} : {how: "made", id: new}
+}
+
+# Makes the commit without asking anybody. `x`: {tree, head, author: the line
+# or none for the user, text}. none if the message is empty.
+proc commit(o, x) {
+    alloc text := x.text
+    if hooks.find("prepare-commit-msg") != none {
+        alloc path := message.file_of("COMMIT_EDITMSG")
+        locks.plain(path, text)
+        if hooks.run("prepare-commit-msg", [".git/COMMIT_EDITMSG", "message"], "", {GIT_EDITOR: ":"}) != 0 { say.leave(1) }
+        text := cmd.needed(path)
+    }
+    alloc cleanup := o.cleanup ?? config.get("commit.cleanup", none)
+    if cleanup != none and cleanup != "verbatim" { text := message.cleaned(type_of(text) == 4 ? text : bytes_to_string(text), cleanup == "default" ? "strip" : cleanup) }
+    if not o.nameless and message.cleaned(type_of(text) == 4 ? text : bytes_to_string(text), "whitespace") == "" { return none }
+    alloc old := o.amend ? commits.read(x.head) : none
+    alloc author := x.author ?? ident.line(ident.of("author", none))
+    alloc parents := o.parents ?? (old != none ? old.parents : x.head == none ? [] : [x.head])
+    if o.no_date {
+        alloc p := ident.read(author)
+        author := ident.line({name: p.name, email: p.email, sec: dates.now(), zone: dates.zone_here(dates.now())})
+    }
+    if o.same_date {
+        alloc p := ident.read(author)
+        committing.st.committer := ident.line({**ident.of("committer", none), sec: p.sec, zone: p.zone})
+    }
+    alloc new := committing.make(x.tree, parents, author, text, o.note, [])
+    committing.st.committer := none
+    clear_marks()
+    if file_exists(repo.file("MERGE_RR")) { solved.look(o.solve) }
+    hooks.run("post-commit", [], "", {GIT_EDITOR: ":"})
+    if o.tell { committing.tell(new, {dated: true}) }
+    return new
+}
+
+proc clear_marks() {
+    for name in ["CHERRY_PICK_HEAD", "REVERT_HEAD", "MERGE_MSG"] {
+        alloc path := repo.file(name)
+        if file_exists(path) { file_remove(path) }
+    }
+}
+
+# What a rebase says when it stops.
+alloc REBASE := "Solve the conflicts, then \"git add\" or \"git rm\" the files\nand go on with \"git rebase --continue\".\nTo leave this commit out, use \"git rebase --skip\".\nTo have everything back as it was, use \"git rebase --abort\"."
+
+proc what_now(o) {
+    alloc help := env_get("GIT_CHERRY_PICK_HELP")
+    if help != none { return help }
+    if not o.commit { return "Solve the conflicts, then \"git add\" or \"git rm\" the files." }
+    if o.action == "rebase" { return REBASE }
+    alloc a := "git " + o.action
+    return f"Solve the conflicts, then \"git add\" or \"git rm\" the files\nand go on with \"{a} --continue\".\nTo leave this commit out, use \"{a} --skip\".\nTo have everything back as it was, use \"{a} --abort\"."
+}

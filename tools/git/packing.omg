@@ -1,0 +1,369 @@
+;;;omg
+
+# tools/git/packing.omg: writing a pack
+#
+# What is in a pack already goes into the new one as it is, compressed, if it
+# can: whole, or as a delta when what it belongs to goes along. For the rest a
+# delta is looked for, first to the version before or after it, then to those
+# with a similar name and size. See gitformat-pack.
+
+import "../lib/deflate.omg" as deflate
+import "../lib/digests.omg" as digests
+import "../lib/sum32.omg" as sum32
+import "../unix/lib/cmd.omg" as cmd
+import "config.omg" as config
+import "delta.omg" as delta
+import "ids.omg" as ids
+import "locks.omg" as locks
+import "meters.omg" as meters
+import "packs.omg" as packs
+import "store.omg" as store
+import "unpacking.omg" as unpacking
+
+alloc WINDOW := 10                 # with so many others each one is compared
+alloc DEPTH := 50                  # so many deltas may stand behind each other
+alloc LEAST := 50                  # what is smaller is not worth it
+alloc MOST := 512_000_000          # nor is what is larger
+alloc ROOM := 262_144              # what is collected before it is written
+alloc PLACES := 16                 # how hard the bytes are compressed, see deflate.omg
+
+proc usual() {
+    alloc level := config.level("pack.compression")
+    return {
+        window: WINDOW, depth: DEPTH, level: level < 0 ? PLACES : deflate.places(level), reuse: true, reuse_whole: true,
+        by_place: true,            # whether deltas name what they belong to by its place
+        outside: none,             # says of a name whether the reader has it: then deltas may belong to it
+        with_index: false,         # whether an index is wanted too
+        tell: none, put: none      # whether to show how far it is, and where
+    }
+}
+
+# An object on its way into the pack.
+#   how: "raw" as it is in another pack, "delta", or "whole"
+#   base: the one that its delta belongs to
+proc item(x) {
+    return {id: x.id, kind: x.kind, path: x.path, near: x.near, size: 0, pack: none, at: 0, head: none, how: "whole", base: none, delta: none, place: -1, crc: 0, outside: false, done: false}
+}
+
+class Packer {
+    proc init(list, o) {
+        self.o := o
+        self.items := [item(x) for x in list]
+        self.by_id := {}
+        self.others := {}              # what is not in the pack but may be a base
+        self.tables := []              # [item, content, table], the last used at the end
+        for x in self.items { self.by_id[x.id] := x }
+        self.reused := 0
+        self.reused_deltas := 0
+        self.deltas := 0
+        self.place := 0
+        self.crc := 0
+        self.sum := digests.of("sha1")
+        self.wait := []
+        self.waiting := 0
+    }
+
+    proc meter(title, total) { return self.o.tell == true ? meters.Meter(title, total, self.o.put) : none }
+
+    # --- what there is already ----
+
+    proc find(x) {
+        alloc p := store.in_pack(x.id)
+        if p == none {
+            alloc r := store.about(x.id)
+            if r == none { raise(f"object {x.id} is not there") }
+            x.kind := r[0]
+            x.size := r[1]
+            return none
+        }
+        x.pack := p[0]
+        x.at := p[1]
+        x.head := p[0].head(p[1])
+        if x.head.kind <= 4 {
+            x.kind := packs.KINDS[x.head.kind]
+            x.size := x.head.size
+            if self.o.reuse_whole { x.how := "raw" }
+            return none
+        }
+        alloc base := x.head.name ?? p[0].name(p[0].at_place(x.head.base)[0])
+        if self.o.reuse {
+            alloc b := self.known(base)
+            if b != none { if not self.leads_to(b, x) {
+                x.how := "raw"
+                x.base := b
+                x.size := -1               # only looked for if somebody asks
+                x.done := true
+                return none
+            } }
+        }
+        alloc r := store.about(x.id)
+        x.kind := r[0]
+        x.size := r[1]
+    }
+
+    # What can be a base: something in this pack, or what the reader has.
+    proc known(id) {
+        if has_key(self.by_id, id) { return self.by_id[id] }
+        if self.o.outside == none { return none }
+        if has_key(self.others, id) { return self.others[id] }
+        alloc outside := self.o.outside
+        if not outside(id) or not store.has(id) { return none }
+        alloc x := item({id: id, kind: "", path: "", near: []})
+        alloc r := store.about(id)
+        x.kind := r[0]
+        x.size := r[1]
+        x.outside := true
+        self.others[id] := x
+        return x
+    }
+
+    # Whether the chain of deltas from `a` passes `b`.
+    proc leads_to(a, b) {
+        loop a != none {
+            if a.id == b.id { return true }
+            a := a.base
+        }
+        return false
+    }
+
+    proc depth(x) {
+        alloc n := 0
+        loop x.base != none {
+            x := x.base
+            n += 1
+        }
+        return n
+    }
+
+    proc size(x) {
+        if x.size < 0 { x.size := store.about(x.id)[1] }
+        return x.size
+    }
+
+    # --- looking for deltas ----
+
+    # What is needed to make deltas from `x`: [item, content, table]
+    proc table(x) {
+        for i, t in self.tables { if t[0].id == x.id {
+            append(self.tables, list_pop(self.tables, i))
+            return t
+        } }
+        alloc b := store.look(x.id)[1]
+        alloc t := [x, b, delta.table(b)]
+        append(self.tables, t)
+        if length(self.tables) > self.o.window + 2 { list_pop(self.tables, 0) }
+        return t
+    }
+
+    # Tries to make `x` out of `base`. What it has already is only given up
+    # for something shorter.
+    proc attempt(x, content, base) {
+        if base.id == x.id or base.kind != x.kind { return none }
+        # both stand whole in one pack: somebody has tried it
+        if x.pack != none and base.pack == x.pack and x.how == "raw" and base.head.kind <= 4 { return none }
+        alloc size := self.size(base)
+        if size < x.size // 32 or size > MOST or self.leads_to(base, x) { return none }
+        alloc depth := self.depth(base) + 1
+        if depth > self.o.depth { return none }
+        alloc most := x.delta != none ? length(x.delta) - 1 : x.size // 2 - 20
+        if most <= 0 { return none }
+        # the deeper, the shorter it has to be
+        if x.delta == none and self.o.depth > 0 { most := most * (self.o.depth - depth + 1) // self.o.depth }
+        if most < 8 { return none }
+        alloc d := delta.between(self.table(base)[2], content, most)
+        if d == none { return none }
+        x.delta := d
+        x.base := base
+        x.how := "delta"
+    }
+
+    proc search() {
+        # those that are neither a delta nor too small nor too large
+        alloc open := [x for x in self.items if x.base == none and x.size >= LEAST and x.size <= MOST]
+        if self.o.window <= 0 or self.o.depth <= 0 or length(open) == 0 { return none }
+        alloc meter := self.meter("Compressing objects", length(open))
+        alloc left := []
+        # As a rule the newest version stands whole, and an older one is made
+        # out of the one after it. For somebody who has the oldest it is the
+        # other way round.
+        if self.o.outside != none { open := [open[length(open) - 1 - i] for i in 0..length(open)] }
+        for x in open {
+            alloc content := none
+            x.done := true
+            for id in x.near {
+                alloc base := self.known(id)
+                if base == none { continue }
+                if not base.done and not base.outside { continue }
+                if content == none { content := store.look(x.id)[1] }
+                self.attempt(x, content, base)
+            }
+            if x.delta == none { append(left, [x, last_letters(x.path)]) } elif meter != none { meter.step(1) }
+        }
+        # the others next to those with the same kind of name, the largest first
+        alloc ORDER := {commit: 0, tag: 1, tree: 2, blob: 3}
+        left := cmd.sorted(left, proc(a, b) {
+            if a[0].kind != b[0].kind { return ORDER[a[0].kind] < ORDER[b[0].kind] }
+            if a[1] != b[1] { return a[1] < b[1] }
+            return a[0].size > b[0].size
+        })
+        for i, pair in left {
+            alloc x := pair[0]
+            alloc content := none
+            alloc k := i - 1
+            loop k >= 0 and k >= i - self.o.window {
+                alloc base := left[k][0]
+                if base.kind != x.kind { break }
+                if x.pack == none or base.pack != x.pack or base.how != "raw" or x.how != "raw" {
+                    if content == none { content := self.table(x)[1] }
+                    self.attempt(x, content, base)
+                }
+                k -= 1
+            }
+            if meter != none { meter.step(1) }
+        }
+        if meter != none { meter.end() }
+    }
+
+    # --- writing ----
+
+    proc out(b) {
+        append(self.wait, b)
+        self.waiting += length(b)
+        self.place += length(b)
+        if self.o.with_index { self.crc := sum32.add(self.crc, b, 0, length(b)) }
+        if self.waiting >= ROOM { self.give() }
+    }
+
+    proc give() {
+        alloc all := length(self.wait) == 1 ? self.wait[0] : packs.joined(self.wait, self.waiting)
+        self.wait := []
+        self.waiting := 0
+        self.sum.add(all, 0, length(all))
+        alloc write := self.write
+        write(all)
+    }
+
+    proc put(x) {
+        if x.place >= 0 or x.outside { return none }
+        # what it belongs to comes before it
+        if x.base != none { self.put(x.base) }
+        x.place := self.place
+        self.crc := 0
+        self.write_item(x)
+        x.crc := self.crc
+    }
+
+    proc write_item(x) {
+        if x.how == "raw" { self.reused += 1 }
+        if x.base == none {
+            if x.how == "raw" { self.out(packs.head(packs.NUMBERS[x.kind], x.head.size)) } else {
+                alloc r := store.look(x.id)
+                self.out(packs.head(packs.NUMBERS[r[0]], length(r[1])))
+                self.out(deflate.zlib_with(r[1], self.o.level))
+                return none
+            }
+        } else {
+            self.deltas += 1
+            alloc size := x.how == "raw" ? x.head.size : length(x.delta)
+            if self.o.by_place and not x.base.outside {
+                self.out(packs.head(packs.BY_PLACE, size))
+                self.out(way_back(x.place - x.base.place))
+            } else {
+                self.out(packs.head(packs.BY_NAME, size))
+                self.out(ids.raw(x.base.id))
+            }
+            if x.how == "delta" {
+                self.out(deflate.zlib_with(x.delta, self.o.level))
+                x.delta := none
+                return none
+            }
+            self.reused_deltas += 1
+        }
+        # the bytes as they are in the other pack
+        alloc from := x.head.at
+        alloc end := x.pack.at_place(x.at)[1]
+        loop from < end {
+            alloc to := end - from > 4 * ROOM ? from + 4 * ROOM : end
+            self.out(x.pack.bytes_of(from, to))
+            from := to
+        }
+    }
+
+    # `write(bytes)` gets the pack. Returns its sum, the last 20 bytes of it.
+    proc run(write) {
+        self.write := write
+        alloc meter := self.meter("Counting objects", length(self.items))
+        for x in self.items {
+            self.find(x)
+            if meter != none { meter.step(1) }
+        }
+        if meter != none { meter.end() }
+        self.search()
+        self.tables := []
+        meter := self.meter("Writing objects", length(self.items))
+        alloc start := string_bytes("PACK")
+        packs.put_four(start, 2)
+        packs.put_four(start, length(self.items))
+        self.out(start)
+        alloc before := 0
+        for x in self.items {
+            self.put(x)
+            if meter != none {
+                meter.add_bytes(self.place - before)
+                before := self.place
+                meter.step(1)
+            }
+        }
+        if self.waiting > 0 { self.give() }
+        alloc sum := self.sum.end()
+        write(sum)
+        if meter != none { meter.end() }
+        return sum
+    }
+}
+
+# How far back something is, in pieces of 7 bits, the highest first, where
+# each piece but the last has one more than it says.
+proc way_back(n) {
+    alloc list := [n & 127]
+    n >>= 7
+    loop n > 0 {
+        n -= 1
+        append(list, n & 127 | 128)
+        n >>= 7
+    }
+    return to_bytes([list[length(list) - 1 - i] for i in 0..length(list)])
+}
+
+# What puts "a.c" and "x/a.c" next to each other, and near them other ".c".
+proc last_letters(path) {
+    alloc b := string_bytes(path)
+    alloc n := length(b)
+    alloc k := n < 16 ? n : 16
+    return bytes_to_string(to_bytes([(b[n - 1 - i] & 0x80) != 0 ? 63 : b[n - 1 - i] for i in 0..k]))
+}
+
+# "Total 12 (delta 3), reused 5 (delta 1)"
+proc told(p) { return f"Total {length(p.items)} (delta {p.deltas}), reused {p.reused} (delta {p.reused_deltas}), pack-reused 0\n" }
+
+# Writes a pack with its index, as PATH-NAME.pack. Returns {name, packer}.
+proc keep(list, o, path) {
+    o := {**o, with_index: true, by_place: true}
+    alloc p := Packer(list, o)
+    alloc temporary := f"{path}-tmp{getpid()}"
+    alloc h := file_open(temporary, "wb", 0o444)
+    alloc sum := none
+    try {
+        sum := p.run(proc(b) { file_write(h, b) })
+        locks.settle(h)
+    } finally {
+        file_close(h)
+        if sum == none { file_remove(temporary) }
+    }
+    alloc name := ids.at(sum, 0)
+    alloc n := length(p.items)
+    alloc raw := bytes_repeat(0, 20 * n)
+    for i, x in p.items { bytes_copy(ids.raw(x.id), 0, raw, 20 * i, 20) }
+    unpacking.write_index(f"{path}-{name}.idx", raw, [x.place for x in p.items], [x.crc for x in p.items], sum, proc() { file_rename(temporary, f"{path}-{name}.pack") })
+    return {name: name, packer: p}
+}

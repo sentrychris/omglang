@@ -1,0 +1,181 @@
+;;;omg
+
+# tools/git/titles.omg: what a merge says about itself:
+#
+#   Merge branch 'topic' into next
+#
+#   * topic:
+#     the subjects of its commits
+
+import "commits.omg" as commits
+import "config.omg" as config
+import "ident.omg" as ident
+import "names.omg" as names
+import "refs.omg" as refs
+import "store.omg" as store
+import "walk.omg" as walk
+import "wild.omg" as wilds
+import "../unix/lib/cmd.omg" as cmd
+
+# What is merged, by the word of the user: {id: the commit, kind: "branch",
+# "remote", "tag", "commit", "HEAD" or "", name, of: the repository it is from,
+# "." or the commit by itself, tag: the text of a tag or none}. none if there is no such commit.
+proc thing(word) {
+    alloc id := names.find(word, "commit")
+    alloc whole := id
+    if id != none { id := names.peel(id, "commit") }
+    if id == none { return none }
+    alloc text := word
+    alloc full := names.reference(word)
+    alloc kind := kind_of(full)
+    alloc early := false
+    if kind == "" {
+        # "topic~3" and "topic^"
+        alloc end := length(word)
+        alloc cut := str_find(word, "~")
+        if cut > 0 {
+            alloc count := word[cut + 1:]
+            if count == "" or names.is_number(count) {
+                end := cut
+                early := count == "" or int(count) > 0
+            }
+        } else {
+            loop end > 0 and word[end - 1] == "^" { end -= 1 }
+            early := end < length(word)
+        }
+        if end < length(word) and refs.exists("refs/heads/" + word[:end]) {
+            kind := "branch"
+            text := word[:end]
+        }
+    }
+    if kind == "" { kind := "commit" }
+    return {id: id, kind: kind, name: f"'{text}'" + (early and kind == "branch" ? " (early part)" : ""), of: kind == "commit" ? f"commit '{text}'" : ".", tag: text_of_tag(whole, word), word: word, full: whole}
+}
+
+proc kind_of(full) {
+    if full == none { return "" }
+    return full[:11] == "refs/heads/" ? "branch" : full[:10] == "refs/tags/" ? "tag" : full[:13] == "refs/remotes/" ? "remote" : ""
+}
+
+proc text_of_tag(id, word) {
+    alloc full := names.reference(word)
+    alloc tag := full != none and refs.id(full) != none and store.kind(refs.id(full)) == "tag" ? refs.id(full) : id
+    if store.kind(tag) != "tag" { return none }
+    alloc text := bytes_to_string(commits.read_tag(tag).message)
+    alloc sign := str_find(text, "-----BEGIN ")
+    return sign >= 0 ? text[:sign] : text
+}
+
+# The same out of a line that fetch has written: "branch 'topic' of URL".
+proc fetched(id, text) {
+    alloc kind := ""
+    for k in [["branch", "branch "], ["tag", "tag "], ["remote", "remote-tracking branch "]] { if text[:length(k[1])] == k[1] {
+        kind := k[0]
+        text := text[length(k[1]):]
+    } }
+    alloc at := str_find(text, " of ")
+    alloc name := kind == "" ? "" : at < 0 ? text : text[:at]
+    alloc of := kind == "" ? text : at < 0 ? "." : text[at + 4:]
+    alloc whole := id
+    id := names.peel(id, "commit")
+    return {id: id, kind: kind == "" ? "HEAD" : kind, name: name, of: of, tag: store.kind(whole) == "tag" ? text_of_tag(whole, whole) : none, word: whole, full: whole}
+}
+
+# "'a', 'b' and 'c'"
+proc joined(one, many, list) {
+    if length(list) == 1 { return one + " " + list[0] }
+    return f"{many} {list_join(list[:length(list) - 1], ", ")} and {list[length(list) - 1]}"
+}
+
+# "Merge branch 'topic' into next". `into` is the short name of the branch.
+proc title(things, into) {
+    alloc order := []
+    alloc from := {}
+    for t in things {
+        if not has_key(from, t.of) {
+            append(order, t.of)
+            from[t.of] := []
+        }
+        append(from[t.of], t)
+    }
+    alloc parts := []
+    for of in order {
+        alloc some := []
+        alloc heads := [t for t in from[of] if t.kind == "HEAD" or t.kind == "commit"]
+        if length(heads) == length(from[of]) {
+            append(parts, of)
+            continue
+        }
+        if length(heads) > 0 { append(some, "HEAD") }
+        for [kind, one, many] in [["branch", "branch", "branches"], ["remote", "remote-tracking branch", "remote-tracking branches"], ["tag", "tag", "tags"]] {
+            alloc list := [t.name for t in from[of] if t.kind == kind]
+            if length(list) > 0 { append(some, joined(one, many, list)) }
+        }
+        append(parts, list_join(some, ", ") + (of == "." ? "" : " of " + of))
+    }
+    return "Merge " + list_join(parts, "; ") + (is_plain(into) ? "" : " into " + into)
+}
+
+# Whether merges into that branch do not say so.
+proc is_plain(into) {
+    alloc forms := ["main", "master"]
+    if config.has("merge.suppressdest") {
+        forms := []
+        for form in config.all("merge.suppressdest") { if form == none or form == "" { forms := [] } else { append(forms, form) } }
+    }
+    for form in forms { if wilds.fits(string_bytes(form), string_bytes(into), true, false) { return true } }
+    return false
+}
+
+# The whole message. `o`: {title: whether it is wanted, log: how many commits
+# are listed, 0 for none, into, credit: whether people are named, head}.
+proc message(things, o) {
+    alloc out := o.title ? title(things, o.into) + "\n" : ""
+    for t in things { if t.tag != none { out += "\n" + t.tag + (t.tag != "" and t.tag[length(t.tag) - 1] != "\n" ? "\n" : "") } }
+    if o.log == 0 { return out }
+    alloc authors := {}
+    alloc committers := {}
+    alloc lists := ""
+    for t in things {
+        alloc list := []
+        alloc count := 0
+        alloc walker := walk.Walk(walk.usual())
+        walker.add(t.id, false, 0)
+        if o.head != none { walker.add(o.head, true, 0) }
+        loop true {
+            alloc c := walker.next()
+            if c == none { break }
+            if length(c.parents) > 1 {
+                count_person(committers, c.committer)
+                continue
+            }
+            if count == 0 { count_person(committers, c.committer) }
+            count_person(authors, c.author)
+            count += 1
+            if count > o.log { continue }
+            alloc subject := commits.subject(c)
+            append(list, subject == "" ? c.id : subject)
+        }
+        alloc name := t.kind == "HEAD" ? t.of : t.kind == "tag" ? "tag " + t.name : t.name
+        if t.of != "." and t.kind != "HEAD" { name += " of " + t.of }
+        lists += f"\n* {bare(name)}:" + (count > o.log ? f" ({count} commits)" : "") + "\n"
+        for s in list { lists += "  " + s + "\n" }
+        if count > o.log { lists += "  ...\n" }
+    }
+    if o.credit { out += credit(authors, "By", ident.of("author", none).name) + credit(committers, "Via", ident.of("committer", none).name) }
+    return out + lists
+}
+
+proc bare(name) { return name[0] == "'" and name[length(name) - 1] == "'" ? name[1:length(name) - 1] : name }
+
+proc count_person(people, line) {
+    alloc name := ident.read(line).name
+    people[name] := (has_key(people, name) ? people[name] : 0) + 1
+}
+
+proc credit(people, word, me) {
+    alloc list := cmd.sorted([[n, count] for n, count in people], proc(a, b) { return a[1] == b[1] ? a[0] < b[0] : a[1] > b[1] })
+    if length(list) == 0 or length(list) == 1 and list[0][0] == me { return "" }
+    alloc text := length(list) == 1 ? list[0][0] : f"{list[0][0]} ({list[0][1]}) and " + (length(list) == 2 ? f"{list[1][0]} ({list[1][1]})" : "others")
+    return f"\n{config.get("core.commentchar", "#")} {word} {text}"
+}

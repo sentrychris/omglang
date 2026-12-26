@@ -1,0 +1,768 @@
+;;;omg
+
+# tools/git/commands/entries.omg: commands for scripts that look at the index
+# and at trees, and change them: ls-files, ls-tree, write-tree, read-tree,
+# update-index, checkout-index, merge-file, check-ignore, check-attr
+
+import "../../unix/lib/cmd.omg" as cmd
+import "../attributes.omg" as attributes
+import "../changes.omg" as changes
+import "../commits.omg" as commits
+import "../config.omg" as config
+import "../files.omg" as files
+import "../follow.omg" as follow
+import "../guard.omg" as guard
+import "../ids.omg" as ids
+import "../ignored.omg" as ignored
+import "../index.omg" as index
+import "../locks.omg" as locks
+import "../modes.omg" as modes
+import "../names.omg" as names
+import "../options.omg" as options
+import "../packs.omg" as packs
+import "../patch.omg" as patch
+import "../paths.omg" as paths
+import "../refs.omg" as refs
+import "../repo.omg" as repo
+import "../say.omg" as say
+import "../store.omg" as store
+import "../submodules.omg" as submodules
+import "../switching.omg" as switching
+import "../talk.omg" as talk
+import "../three.omg" as three
+import "../trees.omg" as trees
+import "../work.omg" as work
+
+proc before(a, b) { return a < b }
+
+# What the index knows of the file itself, for ls-files --debug.
+proc details(e) {
+    proc at(i) { return packs.four(e.stat, i) }
+    alloc bits := e.stage << 12 | e.bits & (index.UNCHANGED | index.COMING | index.SKIP)
+    return f"  ctime: {at(0)}:{at(4)}\n  mtime: {at(8)}:{at(12)}\n  dev: {at(16)}\tino: {at(20)}\n  uid: {at(28)}\tgid: {at(32)}\n  size: {at(36)}\tflags: {hex(bits)}\n"
+}
+
+# --- ls-files --------------------------------------------------------------------------------
+
+proc ls_files(words) {
+    repo.need()
+    alloc o := options.read(words, "z t v f deduplicate c,cached d,deleted m,modified o,others i,ignored s,stage k,killed directory eol empty-directory u,unmerged resolve-undo x,exclude= X,exclude-from= exclude-per-directory= exclude-standard full-name recurse-submodules error-unmatch with-tree= abbrev: debug sparse format=",
+        "ls-files [<options>] [<file>...]")
+    # without names only what is below here
+    alloc spec := paths.read_near(o.rest)
+    alloc end := o.z == true ? "\0" : "\n"
+    alloc tags := o.t == true or o.v == true or o.f == true
+    alloc stages := o.stage == true or o.unmerged == true
+    alloc deep := o.recurse_submodules == true
+    if deep and (o.deleted == true or o.others == true or o.unmerged == true or o.killed == true or o.modified == true or o.resolve_undo == true or o.with_tree != none) { say.die("ls-files --recurse-submodules unsupported mode") }
+    if deep and o.error_unmatch == true { say.die("ls-files --recurse-submodules does not support --error-unmatch") }
+    alloc cached := o.cached == true or stages or not (o.deleted == true or o.others == true or o.modified == true or o.killed == true or o.resolve_undo == true)
+    if o.others == true or o.deleted == true or o.modified == true or o.killed == true { if repo.st.work == none { repo.need_work() } }
+    for word in options.all(o, "exclude") { ignored.st.extra := [*ignored.st.extra, *ignored.typed(word)] }
+    for name in options.all(o, "exclude-from") { ignored.st.extra := [*ignored.st.extra, *ignored.lines(repo.whole(name), name)] }
+    if o.ignored == true and o.others != true and o.cached != true { say.die("ls-files -i must be used with either -o or -c") }
+    if o.exclude_standard != true { ignored.only_extra(o.exclude_per_directory) }
+    alloc size := o.abbrev == none or o.abbrev == false ? 40 : o.abbrev == true ? 0 : options.number(o.abbrev, "abbrev")
+
+    proc shown(path) {
+        alloc name := o.full_name == true ? repo.st.above + path : repo.from_here(path)
+        return end == "\0" ? name : patch.name(name)
+    }
+    alloc last := {text: none}
+    proc put(tag, e, path) {
+        alloc text := ""
+        if tags { text := (o.v == true and e != none and (e.bits & index.UNCHANGED) != 0 ? config.small(tag) : tag) + " " }
+        if o.format != none and e != none {
+            text := formed(o.format, e, shown(path))
+        } else {
+            if stages and e != none { text += f"{modes.text(e.mode)} {size >= 40 ? e.id : size == 0 ? names.short(e.id) : names.cut(e.id, size)} {e.stage}\t" }
+            if o.eol == true { text += ends(path, e) }
+            text += shown(path)
+        }
+        if o.deduplicate == true and text == last.text { return none }
+        last.text := text
+        cmd.text(text + end)
+        if o.debug == true and e != none { cmd.text(details(e)) }
+    }
+
+    if o.others == true or o.killed == true {
+        alloc how := o.directory == true ? {all: false, ignored: o.ignored == true ? "whole" : "", empty: o.empty_directory != false} : {all: true, ignored: o.ignored == true ? "too" : "", empty: false}
+        alloc found := files.others(spec, how)
+        if o.others == true { for p in o.ignored == true ? found.ignored : found.new { put("?", none, p) } }
+        if o.killed == true { for p in found.new { if index.find(p) != none or in_the_way(p) { put("K", none, p) } } }
+    }
+    alloc more := {}
+    if o.with_tree != none {
+        alloc tree := names.find(o.with_tree, "tree")
+        if tree == none { say.die(f"tree-ish {o.with_tree} not found.") }
+        for f in changes.files_of(names.peel(tree, "tree"), spec) { if index.find(f[0]) == none { more[f[0]] := index.entry(f[0], f[1], f[2], 0) } }
+    }
+    if cached or o.deleted == true or o.modified == true {
+        alloc list := index.list()
+        if length(more) > 0 { list := cmd.sorted([*list, *[e for _, e in more]], proc(a, b) { return a.path < b.path or a.path == b.path and a.stage < b.stage }) }
+        for e in list {
+            if deep and e.mode == modes.OTHER and submodules.dir_of(e.path) != none {
+                if not paths.may(spec, e.path + "/") { continue }
+                alloc r := submodules.look_into(e.path, ["ls-files", *options.again(o, [])], spec)
+                if r.code != 0 { say.die(f"failed to recurse into submodule '{e.path}'") }
+                cmd.put(r.stdout)
+                continue
+            }
+            if not paths.fits(spec, e.path) { continue }
+            if o.ignored == true and o.others != true and not ignored.is_ignored(e.path, false) { continue }
+            if cached and (o.unmerged != true or e.stage != 0) {
+                put(e.stage != 0 ? "M" : (e.bits & index.SKIP) != 0 ? "S" : "H", e, e.path)
+            }
+            if o.deleted == true or o.modified == true {
+                if (e.bits & index.SKIP) != 0 { continue }
+                alloc about := work.info(e.path)
+                alloc gone := about == none or work.is_behind_link(e.path) or about.kind == "dir" and e.mode != modes.OTHER
+                if o.deleted == true and gone { put("R", e, e.path) }
+                if o.modified == true and (gone or e.stage != 0 or work.compared(e)[0] != "same") { put("C", e, e.path) }
+            }
+        }
+    }
+    if o.resolve_undo == true {
+        index.load()
+        for path in cmd.sorted(dict_keys(index.st.solved), proc(a, b) { return a < b }) {
+            if not paths.fits(spec, path) { continue }
+            for i, v in index.st.solved[path] { if v != none { cmd.text(f"{modes.text(v[0])} {size >= 40 ? v[1] : size == 0 ? names.short(v[1]) : names.cut(v[1], size)} {i + 1}\t{shown(path)}{end}") } }
+        }
+    }
+    if o.error_unmatch == true {
+        alloc bad := paths.all_unused(spec)
+        for w in bad { say.error(f"pathspec '{w}' did not match any file(s) known to git") }
+        if length(bad) > 0 {
+            say.err("Did you forget to 'git add'?\n")
+            cmd.st.code := 1
+        }
+    }
+}
+
+# A file that stands where a folder of the index should be, or the other way.
+proc in_the_way(path) {
+    if index.has_folder(path) { return true }
+    alloc at := str_find(path, "/")
+    loop at >= 0 {
+        if index.find(path[:at]) != none { return true }
+        at := str_find(path, "/", at + 1)
+    }
+    return false
+}
+
+# "i/lf    w/crlf  attr/text=auto \t": the ends of lines.
+proc ends(path, e) {
+    proc kind(b) {
+        alloc h := work.ends(b)
+        if h.binary { return "-text" }
+        return h.crlf > 0 ? (h.lf > 0 ? "mixed" : "crlf") : h.lf > 0 ? "lf" : "none"
+    }
+    alloc i := e == none or not modes.is_file(e.mode) ? "" : kind(store.read(e.id, "blob"))
+    alloc w := ""
+    alloc about := work.info(path)
+    if about != none and about.kind == "file" { w := kind(packs.whole(repo.in_work(path))) }
+    alloc all := attributes.of(path)
+    alloc a := ""
+    if has_key(all, "text") { a := all.text == true ? "text" : all.text == false ? "-text" : type_of(all.text) == 4 ? "text=" + all.text : "" }
+    if has_key(all, "eol") and type_of(all.eol) == 4 { a += (a == "" ? "text " : " ") + "eol=" + all.eol }
+    proc wide(text, n) {
+        loop length(text) < n { text += " " }
+        return text
+    }
+    return f"i/{wide(i, 5)} w/{wide(w, 5)} attr/{wide(a, 17)}\t"
+}
+
+proc formed(form, e, path) {
+    alloc out := ""
+    alloc i := 0
+    loop i < length(form) {
+        if form[i:i + 2] == "%%" {
+            out += "%"
+            i += 2
+            continue
+        }
+        if form[i:i + 2] == "%x" and ids.is_hex(form[i + 2:i + 4]) {
+            out += chr(ids.value(ascii(form[i + 2])) * 16 + ids.value(ascii(form[i + 3])))
+            i += 4
+            continue
+        }
+        if form[i:i + 2] != "%(" {
+            out += form[i]
+            i += 1
+            continue
+        }
+        alloc close := str_find(form, ")", i)
+        if close < 0 { say.die(f"bad ls-files format: element '{form[i:]}' does not end in ')'") }
+        alloc name := form[i + 2:close]
+        i := close + 1
+        match name {
+            case "objectmode" { out += modes.text(e.mode) }
+            case "objectname" { out += e.id }
+            case "objecttype" { out += modes.kind(e.mode) }
+            case "objectsize" { out += e.mode == modes.OTHER ? "-" : f"{store.about(e.id)[1]}" }
+            case "stage" { out += f"{e.stage}" }
+            case "path" { out += path }
+            else { say.die(f"bad ls-files format: %({name})") }
+        }
+    }
+    return out
+}
+
+# --- ls-tree ------------------------------------------------------------------------------------
+
+alloc LSTREE := "ls-tree [<options>] <tree-ish> [<path>...]"
+
+proc ls_tree(words) {
+    repo.need()
+    alloc o := options.read(words, "d r t z l,long name-only name-status object-only full-name full-tree format= abbrev:", LSTREE)
+    if length(o.rest) == 0 { say.usage(options.shown(LSTREE)) }
+    alloc id := names.find(o.rest[0], "tree")
+    if id == none { say.die(f"Not a valid object name {o.rest[0]}") }
+    alloc top := names.peel(id, "tree")
+    if top == none { say.die("not a tree object") }
+    alloc end := o.z == true ? "\0" : "\n"
+    alloc size := o.abbrev == none or o.abbrev == false ? 40 : o.abbrev == true ? 0 : options.number(o.abbrev, "abbrev")
+    proc cut(id) { return size >= 40 ? id : size == 0 ? names.short(id) : names.cut(id, size) }
+    alloc wanted := [w for w in o.rest[1:]]
+    alloc prefix := o.full_tree == true ? "" : repo.st.prefix
+    for i, w in wanted {
+        alloc slash := w[length(w) - 1:] == "/"
+        alloc path := repo.tidy("/" + prefix + w)[1:]
+        wanted[i] := path + (slash and path != "" ? "/" : "")
+    }
+    if length(wanted) == 0 and prefix != "" { wanted := [prefix] }
+
+    proc put(path, mode, id) {
+        alloc name := o.full_name == true or o.full_tree == true ? path : repo.from_here(path)
+        name := end == "\0" ? name : patch.name(name)
+        alloc kind := modes.kind(mode)
+        if o.format != none {
+            alloc text := o.format
+            alloc n := kind == "blob" ? f"{store.about(id)[1]}" : "-"
+            for [key, value] in [["%(objectmode)", modes.text(mode)], ["%(objecttype)", kind], ["%(objectname)", cut(id)], ["%(objectsize)", n], ["%(path)", name], ["%x09", "\t"], ["%x00", "\0"], ["%%", "%"]] { text := store.replaced(text, key, value) }
+            return cmd.text(text + end)
+        }
+        if o.name_only == true or o.name_status == true { return cmd.text(name + end) }
+        if o.object_only == true { return cmd.text(cut(id) + end) }
+        cmd.text(f"{modes.text(mode)} {kind} {cut(id)}{o.long == true ? " " + patch.padded(kind == "blob" ? f"{store.about(id)[1]}" : "-", 7) : ""}\t{name}{end}")
+    }
+    # 0: nothing of it, 1: the thing itself, 2: something in the folder
+    proc judge(path, is_folder) {
+        if length(wanted) == 0 { return 1 }
+        alloc best := 0
+        for w in wanted {
+            if w == "" { return 1 }
+            alloc plain := w[length(w) - 1] == "/" ? w[:length(w) - 1] : w
+            if path == plain { best := w != plain and is_folder and best == 0 ? 2 : best == 2 ? 2 : 1 } elif path[:length(plain) + 1] == plain + "/" { return 1 } elif is_folder and plain[:length(path) + 1] == path + "/" { best := 2 }
+        }
+        return best
+    }
+    proc walk(tree, before) {
+        for e in trees.list(tree) {
+            alloc path := before + e[0]
+            alloc folder := e[1] == modes.FOLDER
+            alloc how := judge(path, folder)
+            if how == 0 { continue }
+            if folder {
+                alloc deeper := how == 2 or o.r == true
+                if not deeper or o.t == true or o.d == true and o.r == true { if how == 1 or o.t == true { put(path, e[1], e[2]) } }
+                if deeper { walk(e[2], path + "/") }
+                continue
+            }
+            if o.d != true and how == 1 { put(path, e[1], e[2]) }
+        }
+    }
+    walk(top, "")
+}
+
+# --- trees and the index -----------------------------------------------------------------------------
+
+proc write_tree(words) {
+    repo.need()
+    alloc o := options.read(words, "missing-ok prefix=", "write-tree [--missing-ok] [--prefix=<prefix>/]")
+    index.load()
+    if length(index.merging()) > 0 {
+        for e in index.list() { if e.stage != 0 { say.err(f"{e.path}: unmerged ({e.id})\n") } }
+        say.die("git-write-tree: error building trees")
+    }
+    if o.missing_ok != true { for e in index.list() { if e.mode != modes.OTHER and (e.bits & index.COMING) == 0 and not store.has(e.id) {
+        say.error(f"invalid object {modes.text(e.mode)} {e.id} for '{e.path}'")
+        say.die("git-write-tree: error building trees")
+    } } }
+    alloc id := index.write_tree()
+    if o.prefix != none and o.prefix != "" {
+        alloc name := o.prefix[length(o.prefix) - 1] == "/" ? o.prefix[:length(o.prefix) - 1] : o.prefix
+        alloc r := trees.find(id, name)
+        if r == none { say.die(f"git-write-tree: prefix {o.prefix} not found") }
+        id := r[1]
+    }
+    cmd.line(id)
+}
+
+alloc READ := "read-tree [(-m [--trivial] [--aggressive] | --reset | --prefix=<prefix>)\n                [-u | -i]] [--index-output=<file>] [--no-sparse-checkout]\n                (--empty | <tree-ish1> [<tree-ish2> [<tree-ish3>]])"
+
+proc stop_for(p) {
+    for [path, why] in p.stuck { say.error(f"submodule '{path}' cannot follow: {why}") }
+    if not switching.is_free(p) { say.leave(128) }
+}
+
+proc read_tree(words) {
+    repo.need()
+    alloc o := options.read(words, "empty v,verbose m trivial aggressive reset prefix= u i exclude-per-directory= n,dry-run q,quiet index-output= sparse-checkout recurse-submodules:", READ)
+    alloc merges := o.m == true or o.reset == true or o.prefix != none
+    if (o.m == true ? 1 : 0) + (o.reset == true ? 1 : 0) + (o.prefix != none ? 1 : 0) > 1 { say.die("Which one? -m, --reset, or --prefix?") }
+    if (o.u == true or o.i == true) and not merges { say.die(f"{o.u == true ? "-u" : "-i"} is meaningless without -m, --reset, or --prefix") }
+    alloc list := []
+    for w in o.rest {
+        alloc id := names.find(w, "tree")
+        if id == none { say.die(f"Not a valid object name {w}") }
+        append(list, names.peel(id, "tree") ?? say.die(f"failed to unpack tree object {w}"))
+    }
+    if length(list) == 0 and o.empty != true and not merges { say.warning("read-tree: emptying the index with no arguments is deprecated; use --empty") }
+    if length(list) > 0 and o.empty == true { say.die("passing trees as arguments contradicts --empty") }
+    alloc lock := index.take_lock()
+    index.load()
+    follow.wish(o.recurse_submodules)
+    follow.start(o.reset == true)
+    alloc dry := o.dry_run == true
+    if o.m == true and length(index.merging()) > 0 { say.die("You need to resolve your current index first") }
+    if o.empty == true or length(list) == 0 { index.clear() } elif o.prefix != none {
+        alloc top := o.prefix != "" and o.prefix[length(o.prefix) - 1] != "/" ? o.prefix + "/" : o.prefix
+        for id in list { trees.walk(id, top, false, none, proc(path, mode, id) {
+            if index.find(path) != none {
+                say.error(f"Entry '{path}' overlaps with '{path}'.  Cannot bind.")
+                say.leave(128)
+            }
+            alloc e := index.entry(path, modes.usual(mode), id, 0)
+            index.put(e)
+            if o.u == true and not dry { work.write(e) }
+        }) }
+    } elif not merges {
+        index.clear()
+        for id in list { for f in changes.files_of(id, paths.everything()) { index.put(index.entry(f[0], f[1], f[2], 0)) } }
+    } elif o.reset == true {
+        if o.u == true and not dry { switching.force(list[length(list) - 1]) } else { index.read_tree(list[length(list) - 1]) }
+    } elif length(list) == 1 {
+        alloc p := o.i == true ? none : switching.plan(index.write_tree(), list[0])
+        if p != none { if length(p.local) > 0 { stop_reading(p.local[0], "not uptodate") } }
+        if o.u == true {
+            if length(p.untracked) > 0 { say.error(f"Untracked working tree file '{p.untracked[0]}' would be overwritten by merge.") }
+            stop_for(p)
+            if not dry { switching.go(p) }
+        } else { index.read_tree(list[0]) }
+    } elif length(list) == 2 {
+        alloc p := switching.plan(list[0], list[1])
+        if length(p.local) > 0 { stop_reading(p.local[0], "not uptodate") }
+        if o.u == true {
+            if length(p.untracked) > 0 { say.error(f"Untracked working tree file '{p.untracked[0]}' would be overwritten by merge.") }
+            stop_for(p)
+            if not dry { switching.go(p) }
+        } else {
+            for path in p.remove { index.remove(path) }
+            for e in p.write { index.put(e) }
+        }
+    } else { three_trees(list, dry ? {**o, u: false} : o) }
+    if dry {
+        locks.drop(lock)
+        return none
+    }
+    if o.index_output != none {
+        locks.plain(repo.whole(o.index_output), index.packed())
+        locks.drop(lock)
+        return none
+    }
+    index.save(lock, work.still_same)
+}
+
+proc stop_reading(path, why) {
+    say.error(f"Entry '{path}' {why}. Cannot merge.")
+    say.leave(128)
+}
+
+# The base, ours and theirs, file by file and without looking into them: what
+# is not plain stays in the index as three stages.
+proc three_trees(list, o) {
+    alloc all := {}
+    for i, id in list[:3] { for f in changes.files_of(id, paths.everything()) {
+        if not has_key(all, f[0]) { all[f[0]] := [none, none, none] }
+        all[f[0]][i] := f
+    } }
+    proc same(a, b) { return a == none or b == none ? a == none and b == none : a[1] == b[1] and a[2] == b[2] }
+    for path, v in all {
+        alloc [base, ours, theirs] := v
+        alloc new := none
+        alloc plain := true
+        if ours != none and same(ours, theirs) { new := ours } elif base != none and same(base, theirs) and ours != none { new := ours } elif base != none and same(base, ours) and theirs != none { new := theirs } elif base == none and (ours == none or theirs == none) { new := ours ?? theirs } elif o.aggressive == true and base != none and (ours == none and (theirs == none or same(base, theirs)) or theirs == none and same(base, ours)) { } else { plain := false }
+        if o.trivial == true and not plain {
+            say.error("Merge requires file-level merging")
+            say.leave(128)
+        }
+        alloc old := index.find(path)
+        if old != none and ours != none and (old.mode != ours[1] or old.id != ours[2]) { stop_reading(path, "would be overwritten by merge") }
+        if plain and new != none and old != none and old.mode == new[1] and old.id == new[2] { continue }
+        if old != none and (not plain or new == none or not same(new, ours)) and not switching.is_clean(old) { stop_reading(path, "not uptodate") }
+        index.remove(path)
+        if not plain {
+            for i, f in v { if f != none { index.put(index.entry(path, f[1], f[2], i + 1)) } }
+            continue
+        }
+        if new == none {
+            if o.u == true { work.remove(path) }
+            continue
+        }
+        alloc e := index.entry(path, new[1], new[2], 0)
+        if o.u == true { work.write(e) }
+        index.put(e)
+    }
+}
+
+alloc UPDATE := "update-index [<options>] [--] [<file>...]"
+
+proc update_index(words) {
+    repo.need()
+    alloc o := {quiet: false, add: false, remove: false, replace: true, missing: false, unmerged: false, zeros: false, verbose: false, chmod: none, mark: none, skip: none, gone: false, info_only: false}
+    alloc lock := index.take_lock()
+    index.load()
+    alloc i := 0
+    alloc bad := {any: false}
+    alloc open := true
+
+    proc said(text) { if o.verbose { cmd.line(text) } }
+    proc wrong(path, why) {
+        say.error(why)
+        say.die(f"Unable to process path {path}")
+    }
+    proc one(word) {
+        alloc path := repo.tidy("/" + repo.st.prefix + word)[1:]
+        if not guard.is_safe(path, 0) {
+            say.err(f"Ignoring path {word}\n")
+            return none
+        }
+        alloc e := index.find(path)
+        if o.mark != none or o.skip != none {
+            if e == none { say.die(f"Unable to mark file {path}") }
+            if o.mark != none { e.bits := o.mark ? e.bits | index.UNCHANGED : e.bits & ~index.UNCHANGED }
+            if o.skip != none { e.bits := o.skip ? e.bits | index.SKIP : e.bits & ~index.SKIP }
+            index.st.changed := true
+            return none
+        }
+        if o.gone {
+            index.remove(path)
+            said(f"remove '{path}'")
+            return none
+        }
+        alloc about := work.info(path)
+        if about == none or work.is_behind_link(path) {
+            if not o.remove { if e != none or not index.is_merging(path) { wrong(path, f"{path}: does not exist and --remove not passed") } }
+            index.remove(path)
+            said(f"remove '{path}'")
+            return none
+        }
+        if about.kind == "dir" and work.other_head(path) == none {
+            if o.remove and e != none { return index.remove(path) }
+            wrong(path, f"{path}: is a directory - add individual files instead")
+        }
+        if e == none and not index.is_merging(path) and not o.add { wrong(path, f"{path}: cannot add to the index - missing --add option?") }
+        alloc new := work.put_into_index(path, about, e)
+        if o.chmod != none { new.mode := o.chmod == "+x" ? modes.PROGRAM : modes.FILE }
+        said(f"add '{path}'")
+        if o.chmod != none { said(f"chmod {o.chmod} '{path}'") }
+    }
+    proc info(text, id, path) {
+        alloc mode := modes.read(text)
+        if mode < 0 or not ids.is_id(id) or not guard.is_safe(path, mode) { say.die(f"git update-index: --cacheinfo cannot add {path}") }
+        if index.find(path) == none and not o.add {
+            say.error(f"{path}: cannot add to the index - missing --add option?")
+            say.die(f"git update-index: --cacheinfo cannot add {path}")
+        }
+        index.remove(path)
+        index.put(index.entry(path, modes.usual(mode), id, 0))
+        said(f"add '{path}'")
+    }
+
+    loop i < length(words) {
+        alloc w := words[i]
+        i += 1
+        if not open or w[:1] != "-" or w == "-" {
+            one(w)
+            continue
+        }
+        alloc eq := str_find(w, "=")
+        alloc value := eq < 0 ? none : w[eq + 1:]
+        proc next() {
+            if value != none { return value }
+            i += 1
+            if i > length(words) { say.die(f"option '{w}' requires a value") }
+            return words[i - 1]
+        }
+        match eq < 0 ? w : w[:eq] {
+            case "--" { open := false }
+            case "-q" { o.quiet := true }
+            case "--add" { o.add := true }
+            case "--remove" { o.remove := true }
+            case "--replace" { o.replace := true }
+            case "--ignore-missing" { o.missing := true }
+            case "--unmerged" { o.unmerged := true }
+            case "--ignore-submodules" { }
+            case "--info-only" { o.info_only := true }
+            case "--verbose" { o.verbose := true }
+            case "-z" { o.zeros := true }
+            case "--force-remove" { o.gone := true }
+            case "--assume-unchanged" { o.mark := true }
+            case "--no-assume-unchanged" { o.mark := false }
+            case "--skip-worktree" { o.skip := true }
+            case "--no-skip-worktree" { o.skip := false }
+            case "--refresh" { if not refresh(o, false) { bad.any := true } }
+            case "--really-refresh" { if not refresh(o, true) { bad.any := true } }
+            case "--again" { again(one) }
+            case "-g" { again(one) }
+            case "--chmod" {
+                o.chmod := next()
+                if o.chmod != "+x" and o.chmod != "-x" {
+                    say.error("option 'chmod' expects \"+x\" or \"-x\"")
+                    say.leave(129)
+                }
+            }
+            case "--cacheinfo" {
+                alloc text := next()
+                alloc parts := store.split(text, ",")
+                if length(parts) >= 3 { info(parts[0], parts[1], list_join(parts[2:], ",")) } else {
+                    if i + 1 >= length(words) { say.die("option 'cacheinfo' expects <mode>,<sha1>,<path>") }
+                    info(text, words[i], words[i + 1])
+                    i += 2
+                }
+            }
+            case "--index-info" {
+                for line in store.split(bytes_to_string(cmd.all_of("-")), o.zeros ? "\0" : "\n") { if line != "" { from_line(line, o) } }
+            }
+            case "--stdin" {
+                talk.each(o.zeros, proc(line) { one(o.zeros ? line : patch.unquoted(line)) })
+            }
+            case "--clear-resolve-undo" { index.st.solved := {} }
+            case "--unresolve" {
+                for word in words[i:] { index.unsolve(paths.one(word).path) }
+                i := length(words)
+            }
+            case "--index-version" { index.st.version := int(next()) }
+            else {
+                say.error(f"unknown {w[1:2] == "-" ? "option" : "switch"} '{w[1:2] == "-" ? w[2:] : w[1:2]}'")
+                say.usage(options.shown(UPDATE))
+            }
+        }
+    }
+    index.save(lock, work.still_same)
+    if bad.any { cmd.st.code := 1 }
+}
+
+proc refresh(o, really) {
+    alloc good := true
+    alloc last := ""
+    for e in index.list() {
+        if e.stage != 0 {
+            if o.unmerged or e.path == last { continue }
+            last := e.path
+            if not o.quiet { cmd.line(f"{e.path}: needs merge") }
+            good := false
+            continue
+        }
+        if really and (e.bits & index.UNCHANGED) != 0 { e.bits := e.bits & ~index.UNCHANGED }
+        alloc how := work.compared(e)[0]
+        if how == "same" or how == "gone" and o.missing { continue }
+        if not o.quiet { cmd.line(f"{e.path}: needs update") }
+        good := false
+    }
+    return good
+}
+
+# Those that differ from HEAD already.
+proc again(one) {
+    alloc head := refs.id("HEAD")
+    for c in changes.in_index(head == none ? "" : commits.read(head).tree, paths.everything()) { if index.find(c.path) != none { one(repo.from_here(c.path)) } }
+}
+
+# "100644 ID 0\tpath", "100644 ID\tpath" or "0 0..0\tpath" to take it out.
+proc from_line(line, o) {
+    alloc tab := str_find(line, "\t")
+    alloc head := tab < 0 ? [] : store.split(line[:tab], " ")
+    if length(head) == 3 and not ids.is_id(head[1]) and ids.is_id(head[2]) { head := [head[0], head[2]] }
+    if length(head) < 2 or not ids.is_id(head[1]) or modes.read(head[0]) < 0 { say.die(f"malformed index info {line}") }
+    alloc path := o.zeros ? line[tab + 1:] : patch.unquoted(line[tab + 1:])
+    if not guard.is_safe(path, modes.read(head[0])) {
+        say.err(f"Ignoring path {path}\n")
+        return none
+    }
+    alloc stage := length(head) > 2 ? int(head[2]) : 0
+    if modes.read(head[0]) == 0 { return index.remove(path) }
+    if stage == 0 { index.remove(path) }
+    index.put(index.entry(path, modes.usual(modes.read(head[0])), head[1], stage))
+}
+
+proc checkout_index(words) {
+    repo.need_work()
+    alloc o := options.read(words, "a,all f,force q,quiet n,no-create u,index z stdin temp prefix= stage= ignore-skip-worktree-bits", "checkout-index [<options>] [--] [<file>...]")
+    alloc lock := o.index == true ? index.take_lock() : none
+    index.load()
+    alloc stage := o.stage == none or o.stage == "all" ? 0 : options.number(o.stage, "stage")
+    alloc list := [repo.tidy("/" + repo.st.prefix + w)[1:] for w in o.rest]
+    if o.stdin == true { for line in store.split(bytes_to_string(cmd.all_of("-")), o.z == true ? "\0" : "\n") { if line != "" { append(list, repo.tidy("/" + repo.st.prefix + (o.z == true ? line : patch.unquoted(line)))[1:]) } } }
+    alloc named := []
+    alloc temp := o.temp == true or o.stage == "all"
+    if o.all == true { list := o.stage == "all" ? index.merging() : [e.path for e in index.list() if e.stage == stage and (o.ignore_skip_worktree_bits == true or (e.bits & index.SKIP) == 0)] }
+    for path in list {
+        alloc e := o.stage == "all" ? index.at_stage(path, 1) ?? index.at_stage(path, 2) ?? index.at_stage(path, 3) : index.at_stage(path, stage)
+        if e == none {
+            if o.quiet != true { say.err(f"git checkout-index: {path} " + (index.is_merging(path) ? (stage == 0 ? "is unmerged" : f"does not exist at stage {stage}") : "is not in the cache") + "\n") }
+            cmd.st.code := 1
+            continue
+        }
+        if temp {
+            # ".merge_file_x path", or the three sides of a conflict and the path
+            alloc made := []
+            for n in o.stage == "all" ? [1, 2, 3] : [stage] {
+                alloc e := index.at_stage(path, n)
+                if e == none {
+                    append(made, ".")
+                    continue
+                }
+                alloc file := f".merge_file_{getpid()}_{length(named)}"
+                append(named, file)
+                locks.plain(repo.whole(file), work.smudge(path, store.read(e.id, "blob"), e.id))
+                append(made, file)
+            }
+            cmd.text(list_join(made, " ") + "\t" + (o.z == true ? path + "\0" : patch.name(repo.relative(path, repo.st.prefix)) + "\n"))
+            continue
+        }
+        if o.prefix != none {
+            alloc whole := repo.whole(o.prefix + path)
+            make_dir(locks.folder(whole))
+            alloc b := work.smudge(path, store.read(e.id, "blob"), e.id)
+            locks.plain(whole, b)
+            if e.mode == modes.PROGRAM { chmod(whole, 0o755) }
+            continue
+        }
+        alloc how := e.stage == 0 ? (e.bits & index.SKIP) != 0 ? work.really(e) : work.compared(e)[0] : work.info(path) == none ? "gone" : "changed"
+        if (e.bits & index.SKIP) != 0 and o.ignore_skip_worktree_bits != true {
+            say.err(f"git checkout-index: {path} is left out on purpose (skip-worktree); --ignore-skip-worktree-bits writes it all the same\n")
+            cmd.st.code := 1
+            continue
+        }
+        if how == "same" { continue }
+        if how == "gone" and o.no_create == true { continue }
+        if how != "gone" and o.force != true {
+            if o.quiet != true { say.err(f"{path} already exists, no checkout\n") }
+            cmd.st.code := 1
+            continue
+        }
+        work.write(e)
+    }
+    if lock != none { index.save(lock, work.still_same) }
+}
+
+# --- questions about paths -----------------------------------------------------------------------------
+
+proc check_ignore(words) {
+    repo.need_work()
+    alloc o := options.read(words, "q,quiet v,verbose stdin z n,non-matching index", "check-ignore [<options>] <pathname>...\ncheck-ignore [<options>] --stdin")
+    if o.stdin == true and length(o.rest) > 0 { say.die("cannot specify pathnames with --stdin") }
+    if o.stdin != true and length(o.rest) == 0 { say.die("no path specified") }
+    if o.z == true and o.stdin != true { say.die("-z only makes sense with --stdin") }
+    if o.quiet == true and o.verbose == true { say.die("cannot have both --quiet and --verbose") }
+    if o.non_matching == true and o.verbose != true { say.die("--non-matching is only valid with --verbose") }
+    if o.quiet == true and o.stdin != true and length(o.rest) != 1 { say.die("--quiet is only valid with a single pathname") }
+    alloc end := o.z == true ? "\0" : "\n"
+    alloc any := false
+    proc one(word) {
+        alloc whole := repo.whole(word)
+        if whole[:length(repo.st.work)] != repo.st.work { say.die(f"{word}: '{word}' is outside repository at '{repo.st.work}'") }
+        alloc path := whole[length(repo.st.work) + 1:]
+        alloc hit := none
+        if path != "" and (o.index == false or index.find(path) == none and not index.has_folder(path)) {
+            alloc about := work.info(path)
+            hit := ignored.deciding(path, word[length(word) - 1] == "/" or about != none and about.kind == "dir")
+            if hit != none and hit.off and o.verbose != true { hit := none }
+        }
+        if hit != none { any := true }
+        if o.quiet == true or hit == none and o.non_matching != true { return none }
+        alloc name := end == "\0" ? word : patch.name(word)
+        if o.verbose != true { cmd.text(name + end) } elif end == "\0" {
+            cmd.text(hit == none ? f"\0\0\0{word}\0" : f"{hit.file}\0{hit.at}\0{hit.line}\0{word}\0")
+        } else { cmd.text(hit == none ? f"::\t{name}\n" : f"{hit.file}:{hit.at}:{hit.line}\t{name}\n") }
+    }
+    if o.stdin == true { talk.each(o.z == true, proc(line) { one(o.z == true ? line : patch.unquoted(line)) }) } else { for word in o.rest { one(word) } }
+    if not any { cmd.st.code := 1 }
+}
+
+proc check_attr(words) {
+    repo.need()
+    alloc o := options.read(words, "a,all cached stdin z source=", "check-attr [--source <tree-ish>] [-a | --all | <attr>...] [--] <pathname>...\ncheck-attr --stdin [-z] [--source <tree-ish>] [-a | --all | <attr>...]")
+    alloc asked := []
+    alloc list := []
+    if o.all == true { list := o.rest } elif o.stdin == true { asked := o.rest } elif o.dash >= 0 {
+        asked := o.rest[:o.dash]
+        list := o.rest[o.dash:]
+    } else {
+        asked := o.rest[:1]
+        list := o.rest[1:]
+    }
+    if o.all != true and length(asked) == 0 {
+        say.error("No attribute specified")
+        say.usage(options.shown("check-attr [--source <tree-ish>] [-a | --all | <attr>...] [--] <pathname>...\ncheck-attr --stdin [-z] [--source <tree-ish>] [-a | --all | <attr>...]"))
+    }
+    if o.stdin != true and length(list) == 0 {
+        say.error("No file specified")
+        say.usage(options.shown("check-attr [--source <tree-ish>] [-a | --all | <attr>...] [--] <pathname>...\ncheck-attr --stdin [-z] [--source <tree-ish>] [-a | --all | <attr>...]"))
+    }
+    if o.source != none {
+        alloc id := names.find(o.source, none)
+        alloc tree := id == none ? none : names.peel(id, "tree")
+        if tree == none { say.die(f"{o.source}: not a valid tree-ish source") }
+        attributes.st.alone := true
+        attributes.st.read := proc(path) {
+            alloc e := trees.find(tree, path)
+            return e == none or e[0] == modes.FOLDER ? none : bytes_to_string(store.read(e[1], "blob"))
+        }
+    } elif o.cached == true { attributes.st.alone := true }
+    proc one(word) {
+        alloc all := attributes.of(repo.tidy("/" + repo.st.prefix + word)[1:])
+        for name in o.all == true ? cmd.sorted(dict_keys(all), before) : asked {
+            alloc v := has_key(all, name) ? all[name] : none
+            if o.all == true and v == none { continue }
+            alloc text := v == none ? "unspecified" : v == true ? "set" : v == false ? "unset" : v
+            if o.z == true { cmd.text(f"{word}\0{name}\0{text}\0") } else { cmd.line(f"{patch.name(word)}: {name}: {text}") }
+        }
+    }
+    if o.stdin == true { talk.each(o.z == true, proc(line) { one(o.z == true ? line : patch.unquoted(line)) }) } else { for word in list { one(word) } }
+}
+
+# --- merge-file -----------------------------------------------------------------------------------------
+
+proc merge_file(words) {
+    alloc inside := repo.find()
+    alloc o := options.read(words, "p,stdout object-id diff3 zdiff3 ours theirs union marker-size= q,quiet L=", "merge-file [<options>] [-L <name1> [-L <orig> [-L <name2>]]] <file1> <orig-file> <file2>")
+    alloc labels := options.all(o, "L")
+    if length(o.rest) != 3 or length(labels) > 3 { say.usage(options.shown("merge-file [<options>] [-L <name1> [-L <orig> [-L <name2>]]] <file1> <orig-file> <file2>")) }
+    alloc how := {**three.usual(), names: [length(labels) > i ? labels[i] : o.rest[i] for i in 0..3], words: true}
+    if inside { how.style := config.get("merge.conflictstyle", "merge") }
+    for g in o.given { if g[1] == true { if g[0] in ["diff3", "zdiff3"] { how.style := g[0] } elif g[0] in ["ours", "theirs", "union"] { how.favour := g[0] } } }
+    if o.marker_size != none { how.size := options.number(o.marker_size, "marker-size") }
+    alloc texts := []
+    for w in o.rest {
+        if o.object_id == true {
+            alloc id := names.find(w, "blob")
+            if id == none { say.die(f"object '{w}' does not exist") }
+            append(texts, store.read(id, "blob"))
+            continue
+        }
+        try { append(texts, packs.whole(repo.whole(w))) } except e {
+            say.error(f"Could not stat {w}: No such file or directory")
+            say.leave(255)
+        }
+    }
+    for i, b in texts { if patch.is_binary(b) {
+        say.error(f"Cannot merge binary files: {o.rest[i]}")
+        say.leave(255)
+    } }
+    alloc r := three.merge(texts[1], texts[0], texts[2], how)
+    if o.object_id == true and o.stdout != true { cmd.line(store.write("blob", r.text)) } elif o.stdout == true { cmd.put(r.text) } else { locks.plain(repo.whole(o.rest[0]), r.text) }
+    if r.conflicts > 0 { cmd.st.code := r.conflicts > 127 ? 127 : r.conflicts }
+}

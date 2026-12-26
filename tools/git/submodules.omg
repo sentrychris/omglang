@@ -1,0 +1,398 @@
+;;;omg
+
+# tools/git/submodules.omg: repositories inside of a repository
+#
+# The tree of a commit has the id of a commit where the other repository is,
+# and the file ".gitmodules" says where it comes from. What belongs to the
+# other one is in .git/modules/NAME here. Everything that happens inside of it
+# is done by another git, started there.
+
+import "std/process" as process
+import "../unix/lib/cmd.omg" as cmd
+import "commits.omg" as commits
+import "config.omg" as config
+import "guard.omg" as guard
+import "ids.omg" as ids
+import "index.omg" as index
+import "locks.omg" as locks
+import "modes.omg" as modes
+import "paths.omg" as paths
+import "refs.omg" as refs
+import "repo.omg" as repo
+import "say.omg" as say
+import "store.omg" as store
+import "trees.omg" as trees
+import "work.omg" as work
+
+# ignore: what counts as no change of one: "none", "untracked" files in it,
+#   everything that is "dirty" but has no commit yet, or "all"
+# asked: whether that holds for all of them, whatever the settings say about one
+alloc st := {list: none, ignore: "dirty", asked: true}
+
+proc file() { return repo.in_work(".gitmodules") }
+
+proc forget() { st.list := none }
+
+# --- what .gitmodules says ------------------------------------------------------------------------------------
+
+proc text() {
+    if repo.st.work != none { if work.info(".gitmodules") != none { return file_info(file()).kind == "file" ? read_file(file()) : "" } }
+    alloc e := index.st.items == none and repo.st.work == none ? none : index.at_stage(".gitmodules", 0)
+    if e != none { return text_in([e.mode, e.id]) }
+    alloc head := refs.id("HEAD")
+    return head == none or repo.st.work != none ? "" : text_in(trees.find(commits.read(head).tree, ".gitmodules"))
+}
+
+# The same for a version of it, [mode, id].
+proc text_in(v) { return v == none ? "" : modes.is_file(v[0]) ? bytes_to_string(store.read(v[1], "blob")) : "" }
+
+# {name, path, url, branch, update, ignore, fetch, shallow} of each.
+proc known() {
+    if st.list == none { st.list := read_from(text()) }
+    return st.list
+}
+
+proc read_from(text) {
+    alloc by := {}
+    for s in config.parse(text, ".gitmodules") {
+        if s.name[:10] != "submodule." { continue }
+        alloc [section, key] := config.split(s.name)
+        alloc name := section[10:]
+        if not guard.is_module_name(name) {
+            say.warning(f"ignoring suspicious submodule name: {name}")
+            continue
+        }
+        if not has_key(by, name) { by[name] := {name: name, path: none, url: none, branch: none, update: none, ignore: none, fetch: none, shallow: none} }
+        alloc key := key == "fetchrecursesubmodules" ? "fetch" : key
+        if not (key in ["path", "url", "branch", "update", "ignore", "fetch", "shallow"]) { continue }
+        alloc value := s.value ?? "true"
+        if (key == "path" or key == "url") and guard.is_option(value) {
+            say.warning(f"ignoring '{s.name}' which may be interpreted as a command-line option: {value}")
+            continue
+        }
+        if key == "update" and value[:1] == "!" { say.die(f"invalid value for '{s.name}'") }
+        by[name][key] := value
+    }
+    return [s for _, s in by]
+}
+
+proc by_path(path) {
+    for s in known() { if s.path == path { return s } }
+    return none
+}
+
+proc by_name(name) {
+    for s in known() { if s.name == name { return s } }
+    return none
+}
+
+# Whether the user wants this one here.
+proc is_active(s) {
+    alloc said := config.get(f"submodule.{s.name}.active", none)
+    if said != none { return config.truth(said) == true }
+    if config.has("submodule.active") { return paths.fits(paths.read([w for w in config.all("submodule.active") if w != none]), s.path) }
+    return config.has(f"submodule.{s.name}.url")
+}
+
+# Where its repository is kept.
+proc home(name) { return repo.st.common + "/modules/" + name }
+
+proc is_here(path) { return work.info(path + "/.git") != none and not work.is_behind_link(path + "/.git") }
+
+# The folder of the repository at a path, or none.
+proc dir_of(path) {
+    alloc at := repo.in_work(path) + "/.git"
+    if not file_exists(at) { return none }
+    if is_dir(at) { return repo.is_repository(at) ? at : none }
+    alloc text := repo.trimmed(read_file(at))
+    if text[:8] != "gitdir: " { return none }
+    alloc to := text[8:]
+    to := repo.tidy(to[:1] == "/" ? to : repo.in_work(path) + "/" + to)
+    return repo.is_repository(to) ? to : none
+}
+
+# The same, and also when it was taken out of the work folder: it is kept then.
+proc kept(path) {
+    alloc dir := dir_of(path)
+    if dir != none { return dir }
+    alloc s := by_path(path)
+    return s != none and repo.is_repository(home(s.name)) ? home(s.name) : none
+}
+
+# From one folder to another: "../../lib".
+proc way(from, to) {
+    alloc out := repo.relative(to, from == "/" ? "/" : from + "/")
+    return out == "./" ? "." : out
+}
+
+# Lets a folder and the repository that belongs to it know of each other.
+proc connect(path, home) {
+    alloc whole := repo.real(repo.in_work(path))
+    home := repo.real(home)
+    locks.plain(whole + "/.git", f"gitdir: {way(whole, home)}\n")
+    config.put(home + "/config", "core.worktree", way(home, whole))
+    work.forget(path)
+}
+
+# Moves a repository that is still in its folder to .git/modules.
+proc absorb(path, shown, quiet) {
+    alloc inner := repo.in_work(path) + "/.git"
+    if not is_dir(inner) { return none }
+    if not repo.is_repository(inner) { return none }
+    alloc s := by_path(path)
+    if s == none { say.die(f"could not lookup name for submodule '{path}'") }
+    alloc to := home(s.name)
+    if is_dir(to) { say.die(f"could not migrate git directory from '{inner}' to '{to}'") }
+    if is_dir(inner + "/worktrees") { say.die(f"relocate_gitdir for submodule '{path}' with more than one worktree not supported") }
+    if not is_dir(repo.above(to)) { make_dir(repo.above(to)) }
+    if not quiet { say.err(f"Migrating git directory of '{shown}' from\n'{inner}' to\n'{to}'\n") }
+    file_rename(inner, to)
+    connect(path, to)
+}
+
+# The end when .gitmodules has changes that are not in the index: they would go
+# into it together with ours.
+proc need_settled() {
+    alloc e := index.find(".gitmodules")
+    if e == none { return none }
+    if work.compared(e)[0] == "changed" { say.die("please stage your changes to .gitmodules or stash them to proceed") }
+}
+
+# After one has another path; true when .gitmodules has changed.
+proc moved(from, to) {
+    alloc s := by_path(from)
+    alloc dir := repo.in_work(to) + "/.git"
+    if file_exists(dir) and not is_dir(dir) and s != none { if is_dir(home(s.name)) { connect(to, home(s.name)) } }
+    if work.info(".gitmodules") == none { return false }
+    if s == none {
+        say.warning(f"Could not find section in .gitmodules where path={from}")
+        return false
+    }
+    config.put(file(), f"submodule.{s.name}.path", to)
+    forget()
+    return true
+}
+
+# After one is gone; the same.
+proc dropped(path) {
+    if work.info(".gitmodules") == none { return false }
+    alloc s := by_path(path)
+    if s == none {
+        say.warning(f"Could not find section in .gitmodules where path={path}")
+        return false
+    }
+    config.rename(file(), "submodule." + s.name, none)
+    forget()
+    return true
+}
+
+# --- git in there ---------------------------------------------------------------------------------------------
+
+alloc OWN := ["GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_DIR", "GIT_WORK_TREE", "GIT_OBJECT_DIRECTORY", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX", "GIT_NAMESPACE", "GIT_SHALLOW_FILE", "GIT_REFLOG_ACTION", "GIT_QUARANTINE_PATH"]
+
+# Runs this program in the folder of one, with what the user gave with -c. What
+# it writes is kept, unless `o` says where it goes.
+proc ask(path, words, o) {
+    return process.run(words_of(words), {dir: repo.in_work(path), env: free(), **o})
+}
+
+proc words_of(words) {
+    alloc out := [executable_path()]
+    for g in config.st.given { out := [*out, "-c", g.value == none ? g.name : f"{g.name}={g.value}"] }
+    return [*out, *words]
+}
+
+# The environment without what belongs to this repository.
+proc free() {
+    alloc env := {}
+    for name in OWN { env[name] := none }
+    return env
+}
+
+# A command that shows paths, for the files in one: with their names and with
+# the pathspecs as they are up here.
+proc look_into(path, words, spec) {
+    alloc env := {**free(), GIT_LITERAL_PATHSPECS: none, GIT_GLOB_PATHSPECS: none, GIT_NOGLOB_PATHSPECS: none, GIT_ICASE_PATHSPECS: none}
+    return ask(path, [f"--above={repo.st.above}{path}/", f"--standing={repo.st.above == "" ? repo.st.prefix : repo.st.standing}", *words, "--", *paths.words_for(spec)], {env: env, stderr: ">>/dev/fd/2", bytes: true})
+}
+
+# The same, with everything on the screen; returns the number that it ends with.
+proc let(path, words) {
+    cmd.flush()
+    return ask(path, words, {stdout: ">>/dev/fd/1", stderr: ">>/dev/fd/2"}).code
+}
+
+# One line that it says, or none.
+proc line(path, words) {
+    alloc r := ask(path, words, {stderr: "null"})
+    return r.code != 0 ? none : repo.trimmed(r.stdout)
+}
+
+# --- whether something was done in one ------------------------------------------------------------------------
+
+# The words of a command for the repository `dir` of one.
+proc into(dir, words) { return [f"--git-dir={dir}", *words] }
+
+# How two commits of one stand to each other: {dir, lost: whether one of them
+# is not there, forward: the second one comes after the first, back: before it}.
+proc between(path, old, new) {
+    alloc out := {dir: kept(path), lost: true, forward: false, back: false}
+    if out.dir == none { return out }
+    for id in [old, new] { if id != ids.NONE and not has_commit(out.dir, id) { return out } }
+    out.lost := false
+    if old == ids.NONE or new == ids.NONE or old == new { return out }
+    alloc base := repo.trimmed(ask("", into(out.dir, ["merge-base", old, new]), {stderr: "null"}).stdout)
+    out.forward := base == old
+    out.back := base == new
+    return out
+}
+
+proc has_commit(dir, id) { return ask("", into(dir, ["cat-file", "-e", id + "^{commit}"]), {stderr: "null"}).code == 0 }
+
+# "  > subject" for each that is new, "  < subject" for each that is gone.
+proc commits_between(path, old, new) {
+    alloc r := ask("", into(kept(path), ["log", "--first-parent", "--left-right", "--no-color", "--format=  %m %s", old == ids.NONE ? new : new == ids.NONE ? old : f"{old}...{new}", "--"]), {})
+    return [l for l in store.split(r.stdout, "\n") if l != ""]
+}
+
+# The version of one that has both `a` and `b`, which come from `base`: {id,
+# or none; why: what stands in the way; both: ["id subject"], merges of the two
+# that somebody has made already}.
+proc merged(path, base, a, b) {
+    alloc out := {id: none, why: "", both: [], kind: "CONFLICT (submodule)"}
+    alloc dir := kept(path)
+    if dir == none {
+        out.why := "not checked out"
+        out.kind := "CONFLICT (submodule not initialized)"
+        return out
+    }
+    for id in [base, a, b] { if id != none and not has_commit(dir, id) {
+        out.why := "commits not present"
+        out.kind := "CONFLICT (submodule history not available)"
+        return out
+    } }
+    if base == none {
+        out.why := "no merge base"
+        out.kind := "CONFLICT (submodule lacks merge base)"
+        return out
+    }
+
+    proc has(id, older) { return id == older or ask("", into(dir, ["merge-base", "--is-ancestor", older, id]), {stderr: "null"}).code == 0 }
+
+    if not has(a, base) or not has(b, base) {
+        out.why := "commits don't follow merge-base"
+        out.kind := "CONFLICT (submodule may have rewinds)"
+        return out
+    }
+    if has(a, b) { out.id := a } elif has(b, a) { out.id := b }
+    if out.id != none { return out }
+
+    proc after(id) { return [l for l in store.split(ask("", into(dir, ["rev-list", "--merges", "--topo-order", "--reverse", "--ancestry-path", "--all", "^" + id]), {stderr: "null"}).stdout, "\n") if l != ""] }
+
+    alloc second := {}
+    for id in after(b) { second[id] := true }
+    alloc found := []
+    # the first ones only: whatever comes after them has both as well
+    for id in after(a) { if has_key(second, id) {
+        alloc first := true
+        for f in found { if first and has(id, f) { first := false } }
+        if first { append(found, id) }
+    } }
+    for id in found { append(out.both, repo.trimmed(ask("", into(dir, ["log", "-1", "--no-color", "--format=%h %s", id]), {}).stdout)) }
+    if length(found) > 0 { out.kind := "CONFLICT (submodule with possible resolution)" }
+    return out
+}
+
+# What the user wants to know about one: see `st`.
+proc ignored(path) {
+    if st.asked { return st.ignore }
+    alloc s := by_path(path)
+    alloc said := s == none ? none : config.get(f"submodule.{s.name}.ignore", s.ignore)
+    if said != none {
+        if not (said in ["none", "untracked", "dirty", "all"]) { say.die(f"bad --ignore-submodules argument: {said}") }
+        return said
+    }
+    return st.ignore
+}
+
+# {moved, modified, untracked} for an entry of the index, or none when nothing
+# counts. `moved`: it has another commit than the entry says.
+proc state(e, moved) {
+    alloc how := ignored(e.path)
+    if how == "all" { return none }
+    alloc out := {moved: moved, modified: false, untracked: false}
+    if how != "dirty" and dir_of(e.path) != none {
+        alloc r := ask(e.path, ["status", "--porcelain=2", *(how == "untracked" ? ["-uno"] : [])], {})
+        if r.code != 0 { say.die(f"'git status --porcelain=2' failed in submodule {e.path}") }
+        for l in store.split(r.stdout, "\n") {
+            if l == "" { continue }
+            if l[0] == "?" { out.untracked := true } elif l[0] == "u" { out.modified := true } else {
+                # one inside of it that has only untracked files in it
+                alloc sub := l[5:9]
+                if sub[0] == "S" and sub[1] == "." and sub[2] == "." and sub[3] == "U" and l[2:4] == ".M" { out.untracked := true } else { out.modified := true }
+            }
+        }
+    }
+    return moved or out.modified or out.untracked ? out : none
+}
+
+# `text` is what the user or a setting says about this.
+proc choose(text, asked) {
+    if text == "" or text == true { text := "all" }
+    if text == false { text := "none" }
+    if not (text in ["none", "untracked", "dirty", "all"]) { say.die(f"bad --ignore-submodules argument: {text}") }
+    st.ignore := text
+    st.asked := asked
+}
+
+# --- the addresses --------------------------------------------------------------------------------------------
+
+# The name of the repository that this one comes from.
+proc usual_remote() {
+    alloc branch := refs.head_branch()
+    if branch != none {
+        alloc said := config.get(f"branch.{refs.short(branch)}.remote", none)
+        if said != none { return said }
+    }
+    alloc list := config.parts("remote")
+    return length(list) == 1 ? list[0] : "origin"
+}
+
+proc is_relative(url) { return url[:2] == "./" or url[:3] == "../" }
+
+# "../lib" counts from where this repository comes from.
+proc whole(url, quiet) {
+    if not is_relative(url) { return url }
+    alloc name := f"remote.{usual_remote()}.url"
+    alloc base := config.get(name, none)
+    if base == none {
+        if not quiet { say.warning(f"could not look up configuration '{name}'. This repository itself counts as the one it was cloned from.") }
+        base := repo.st.work ?? repo.st.dir
+    }
+    return joined(base, url)
+}
+
+proc joined(base, url) {
+    loop length(base) > 1 and base[length(base) - 1] == "/" { base := base[:length(base) - 1] }
+    # one that is relative itself stays that
+    if not (str_find(base, ":") >= 0) and base[:1] != "/" and not is_relative(base) { base := "./" + base }
+    alloc colon := false
+    loop true {
+        if url[:3] == "../" {
+            url := url[3:]
+            alloc at := length(base) - 1
+            loop at >= 0 and base[at] != "/" { at -= 1 }
+            if at >= 0 { base := base[:at] } else {
+                # "host:lib"
+                at := length(base) - 1
+                loop at >= 0 and base[at] != ":" { at -= 1 }
+                if at < 0 { say.die(f"cannot strip one component off url '{base}'") }
+                base := base[:at]
+                colon := true
+            }
+        } elif url[:2] == "./" { url := url[2:] } else { break }
+    }
+    alloc out := base + (colon ? ":" : "/") + url
+    loop length(out) > 1 and out[length(out) - 1] == "/" { out := out[:length(out) - 1] }
+    return out[:2] == "./" ? out[2:] : out
+}

@@ -1,0 +1,572 @@
+;;;omg
+
+# tools/git/index.omg: what the next commit will have in it
+#
+# The file .git/index has an entry for each file: its path, what it is, the
+# object with its content, and what the system said about the file when it was
+# read, so that one that has not changed since need not be read again. After a
+# merge that did not work out a path can have up to three entries, the stages
+# 1 (what both began with), 2 (ours) and 3 (theirs).
+
+import "../unix/lib/cmd.omg" as cmd
+import "../lib/digests.omg" as digests
+import "config.omg" as config
+import "guard.omg" as guard
+import "ids.omg" as ids
+import "locks.omg" as locks
+import "modes.omg" as modes
+import "packs.omg" as packs
+import "repo.omg" as repo
+import "say.omg" as say
+import "trees.omg" as trees
+
+alloc UNCHANGED := 0x8000              # the user promised that it does not change
+alloc EXTENDED := 0x4000
+alloc SKIP := 0x40000000               # not in the work folder, on purpose
+alloc COMING := 0x20000000             # will be added, content not known yet
+
+# `items` has the entries by path, those of a merge under path + "\0" + stage.
+# `order` is the list of them as it stands in the file, none when it has to be
+# made again. `stamp` is when the file was written. `solved` has the entries of
+# a merge that are gone because somebody has solved it, so that this can be
+# taken back: {path: [the base, ours, theirs]}, each [mode, id] or none.
+# `looked` is told when it was read; `is_away(path)` says of something new that
+# it is not to be in the work folder. sparse.omg sets both. `trust`: how much of
+# what a filesystem says of a file is compared.
+alloc st := {items: none, order: none, stamp: 0, version: 2, merging: 0, changed: false, solved: {}, looked: none, is_away: none, trust: none}
+
+proc key(path, stage) { return stage == 0 ? path : f"{path}\0{stage}" }
+
+proc clear() {
+    st.items := {}
+    st.order := []
+    st.merging := 0
+    st.solved := {}
+    st.changed := true
+}
+
+# The next question reads the file again.
+proc forget() { st.items := none }
+
+proc load() {
+    if st.items != none { return none }
+    load_from(repo.index_file())
+    if st.looked != none {
+        alloc f := st.looked
+        f()
+    }
+}
+
+proc load_from(path) {
+    st.items := {}
+    st.order := []
+    st.stamp := 0
+    st.version := 2
+    st.merging := 0
+    st.solved := {}
+    st.changed := false
+    if not file_exists(path) { return none }
+    st.stamp := file_mtime(path)
+    alloc b := checked(path)
+    st.version := packs.four(b, 4)
+    alloc [list, p] := entries_of(b)
+    alloc rest := none
+    loop p + 8 <= length(b) - 20 {
+        alloc size := packs.four(b, p + 4)
+        # what begins with a small letter must be understood
+        match bytes_to_string(b[p:p + 4]) {
+            case "REUC" { read_solved(b[p + 8:p + 8 + size]) }
+            case "link" { rest := b[p + 8:p + 8 + size] }
+            case "sdir" { }
+            else { if b[p] < 65 or b[p] > 90 { say.die(f"index uses {bytes_to_string(b[p:p + 4])} extension, which we do not understand") } }
+        }
+        p += 8 + size
+    }
+    if rest != none { list := joined(list, rest, repo.above(path)) }
+    st.order := rest == none ? list : none
+    for e in list {
+        if e.stage != 0 { st.merging += 1 }
+        st.items[key(e.path, e.stage)] := e
+    }
+    open_folders(list)
+}
+
+# The bytes of an index whose sum is right. It can be left out.
+proc checked(path) {
+    alloc b := packs.whole(path)
+    if length(b) < 32 or packs.four(b, 0) != 0x44495243 { say.die("index file corrupt") }
+    alloc s := digests.of("sha1")
+    s.add(b, 0, length(b) - 20)
+    alloc sum := s.end()
+    alloc empty := true
+    for i in 0..20 {
+        if b[length(b) - 20 + i] != 0 { empty := false }
+    }
+    if not empty { for i in 0..20 { if b[length(b) - 20 + i] != sum[i] { say.die("index file corrupt") } } }
+    return b
+}
+
+# [the entries, where they end]
+proc entries_of(b) {
+    alloc version := packs.four(b, 4)
+    if version < 2 or version > 4 { say.die(f"bad index version {version}") }
+    alloc list := []
+    alloc p := 12
+    alloc last := to_bytes([])
+    for i in 0..packs.four(b, 8) {
+        alloc from := p
+        alloc bits := b[p + 60] << 8 | b[p + 61]
+        alloc e := {path: "", mode: packs.four(b, p + 24), id: ids.at(b, p + 40), stage: bits >> 12 & 3, stat: b[p:p + 40], bits: bits & UNCHANGED}
+        p += 62
+        if (bits & EXTENDED) != 0 {
+            e.bits |= (b[p] << 8 | b[p + 1]) << 16
+            p += 2
+        }
+        if version == 4 {
+            # so many signs less of the last path, and these behind it
+            alloc c := b[p]
+            p += 1
+            alloc cut := c & 127
+            loop c >= 128 {
+                c := b[p]
+                p += 1
+                cut := cut + 1 << 7 | c & 127
+            }
+            alloc start := p
+            loop b[p] != 0 { p += 1 }
+            last := last[:length(last) - cut] + b[start:p]
+            p += 1
+            e.path := bytes_to_string(last)
+        } else {
+            alloc start := p
+            p += bits & 0xFFF
+            loop b[p] != 0 { p += 1 }
+            e.path := bytes_to_string(b[start:p])
+            p := from + ((p - from + 8) & ~7)
+        }
+        append(list, e)
+    }
+    return [list, p]
+}
+
+# Another git can have the index in two parts (core.splitIndex): a large one
+# that seldom changes, sharedindex.<its sum>, and what is new since then.
+# `link` says which one, which of its entries are gone, and which have another
+# content: those come first in `list`, without a path. It is read here and
+# written as one file.
+proc joined(list, link, dir) {
+    alloc name := ids.at(link, 0)
+    if name == ids.NONE { return list }
+    alloc path := f"{dir}/sharedindex.{name}"
+    if not file_exists(path) { say.die(f"{path}: cannot be read, but the index needs it") }
+    alloc large := entries_of(checked(path))[0]
+    if length(link) == 20 { return [*large, *list] }
+    alloc [gone, p] := bits_of(link, 20)
+    alloc other := bits_of(link, p)[0]
+    alloc out := []
+    alloc k := 0
+    for i, e in large {
+        if has_key(other, f"{i}") {
+            alloc new := list[k]
+            k += 1
+            new.path := e.path
+            e := new
+        }
+        if not has_key(gone, f"{i}") { append(out, e) }
+    }
+    return [*out, *list[k:]]
+}
+
+# A row of bits as gitformat-bitmap has it: words of 64 bits, and before them
+# one that says how many words of only zeros or ones there are and how many
+# others follow. Returns [{the places of the ones}, where it ends].
+proc bits_of(b, p) {
+    alloc out := {}
+    alloc end := p + 8 + 8 * packs.four(b, p + 4)
+    alloc at := 0
+    p += 8
+    loop p < end {
+        # bit 0 is what the first words have, then 32 bits and 31 bits of counts
+        alloc high := packs.four(b, p)
+        alloc low := packs.four(b, p + 4)
+        p += 8
+        alloc same := (high & 1) << 31 | low >> 1
+        if (low & 1) != 0 { for i in at..at + 64 * same { out[f"{i}"] := true } }
+        at += 64 * same
+        for _ in 0..high >> 1 {
+            for i in 0..64 { if (b[p + 7 - i // 8] >> (i % 8) & 1) != 0 { out[f"{at + i}"] := true } }
+            p += 8
+            at += 64
+        }
+    }
+    return [out, end + 4]
+}
+
+# Another git can have one entry for a folder that is not in the work folder.
+# Here each of its files gets one.
+proc open_folders(all) {
+    alloc any := false
+    for e in all { if e.mode == modes.FOLDER { any := true } }
+    if not any { return none }
+    st.items := {}
+    st.order := none
+    proc take(e) { st.items[key(e.path, e.stage)] := e }
+    for e in all {
+        if e.mode != modes.FOLDER { take(e) } else {
+            trees.walk(e.id, e.path, false, none, proc(path, mode, id) {
+                alloc x := entry(path, modes.usual(mode), id, 0)
+                x.bits := SKIP
+                take(x)
+            })
+        }
+    }
+}
+
+# The paths, each with three modes as text, 0 where there was no file, and then
+# the names of the files that there were.
+proc read_solved(b) {
+    alloc p := 0
+    proc word() {
+        alloc from := p
+        loop p < length(b) and b[p] != 0 { p += 1 }
+        p += 1
+        return bytes_to_string(b[from:p - 1])
+    }
+    loop p < length(b) {
+        alloc path := word()
+        alloc found := [modes.read(word()) for _ in 0..3]
+        alloc three := []
+        for mode in found {
+            if mode != 0 and p + 20 > length(b) { say.die("index file corrupt") }
+            append(three, mode == 0 ? none : [mode, ids.at(b, p)])
+            if mode != 0 { p += 20 }
+        }
+        st.solved[path] := three
+    }
+}
+
+proc packed_solved() {
+    alloc parts := []
+    for path in cmd.sorted(dict_keys(st.solved), proc(a, b) { return a < b }) {
+        alloc three := st.solved[path]
+        append(parts, string_bytes(path + "\0" + list_join([v == none ? "0" : modes.text(v[0]) for v in three], "\0") + "\0"))
+        for v in three { if v != none { append(parts, ids.raw(v[1])) } }
+    }
+    alloc size := 0
+    for p in parts { size += length(p) }
+    alloc head := string_bytes("REUC")
+    packs.put_four(head, size)
+    return [head, *parts]
+}
+
+# All entries in order.
+proc list() {
+    load()
+    if st.order == none {
+        alloc keys := cmd.sorted(dict_keys(st.items), proc(a, b) { return a < b })
+        st.order := [st.items[k] for k in keys]
+    }
+    return st.order
+}
+
+# The entry of a path, none if there is none or if it is being merged.
+proc find(path) {
+    load()
+    return has_key(st.items, path) ? st.items[path] : none
+}
+
+proc at_stage(path, stage) {
+    load()
+    alloc k := key(path, stage)
+    return has_key(st.items, k) ? st.items[k] : none
+}
+
+proc is_merging(path) {
+    if st.merging == 0 { return false }
+    return at_stage(path, 1) != none or at_stage(path, 2) != none or at_stage(path, 3) != none
+}
+
+# The paths that are being merged, in order.
+proc merging() {
+    alloc out := []
+    load()
+    if st.merging == 0 { return out }
+    for e in list() { if e.stage != 0 and (length(out) == 0 or out[length(out) - 1] != e.path) { append(out, e.path) } }
+    return out
+}
+
+proc has_folder(path) {
+    # the first entry that is not before "path/"
+    alloc all := list()
+    alloc want := path + "/"
+    alloc lo := first_from(want)
+    return lo < length(all) and all[lo].path[:length(want)] == want
+}
+
+proc first_from(path) {
+    alloc all := list()
+    alloc lo := 0
+    alloc hi := length(all)
+    loop lo < hi {
+        alloc mid := (lo + hi) // 2
+        if all[mid].path < path { lo := mid + 1 } else { hi := mid }
+    }
+    return lo
+}
+
+proc remove(path) {
+    load()
+    for stage in 0..4 { remove_stage(path, stage) }
+}
+
+proc remove_stage(path, stage) {
+    alloc k := key(path, stage)
+    if has_key(st.items, k) {
+        alloc was := st.items[k]
+        dict_delete(st.items, k)
+        st.order := none
+        st.changed := true
+        if stage != 0 {
+            st.merging -= 1
+            if not has_key(st.solved, path) { st.solved[path] := [none, none, none] }
+            st.solved[path][stage - 1] := [was.mode, was.id]
+        }
+    }
+}
+
+# Adds or replaces. A file takes the place of a folder of that name and the
+# other way round.
+proc put(e) {
+    guard.need(e.path, e.mode)
+    load()
+    if e.stage == 0 {
+        if st.merging > 0 { for stage in 1..4 { remove_stage(e.path, stage) } }
+        if not has_key(st.items, e.path) {
+            alloc at := str_find(e.path, "/")
+            loop at >= 0 {
+                if has_key(st.items, e.path[:at]) { remove_stage(e.path[:at], 0) }
+                at := str_find(e.path, "/", at + 1)
+            }
+        }
+    } else {
+        remove_stage(e.path, 0)
+    }
+    alloc k := key(e.path, e.stage)
+    if not has_key(st.items, k) {
+        st.order := none
+        if e.stage != 0 { st.merging += 1 }
+    } elif st.order != none {
+        # the same place in the list
+        alloc i := first_from(e.path)
+        loop st.order[i].path == e.path and st.order[i].stage != e.stage { i += 1 }
+        st.order[i] := e
+    }
+    st.items[k] := e
+    st.changed := true
+}
+
+# Makes a conflict again that somebody has solved. False if there was none.
+proc unsolve(path) {
+    load()
+    if not has_key(st.solved, path) { return false }
+    alloc three := st.solved[path]
+    remove(path)
+    for i, v in three { if v != none { put(entry(path, v[0], v[1], i + 1)) } }
+    dict_delete(st.solved, path)
+    return true
+}
+
+# Takes everything below a folder out: for a file that comes in its place.
+proc remove_below(path) {
+    for e in list()[first_from(path + "/"):] {
+        if e.path[:length(path) + 1] != path + "/" { break }
+        remove_stage(e.path, e.stage)
+    }
+}
+
+proc entry(path, mode, id, stage) { return {path: path, mode: mode, id: id, stage: stage, stat: bytes_repeat(0, 40), bits: 0} }
+
+# --- what the system says about a file ----------------------------------------
+
+proc remember(e, info) {
+    alloc out := to_bytes([])
+    packs.put_four(out, info.ctime // 1000)
+    packs.put_four(out, info.ctime % 1000 * 1_000_000)
+    packs.put_four(out, info.mtime // 1000)
+    packs.put_four(out, info.mtime % 1000 * 1_000_000)
+    packs.put_four(out, info.dev & 0xFFFFFFFF)
+    packs.put_four(out, info.inode & 0xFFFFFFFF)
+    packs.put_four(out, e.mode)
+    packs.put_four(out, info.uid)
+    packs.put_four(out, info.gid)
+    packs.put_four(out, info.size & 0xFFFFFFFF)
+    e.stat := out
+}
+
+# Whether it looks as it did then.
+proc looks_same(e, info) {
+    alloc s := e.stat
+    if st.trust == none {
+        st.trust := config.small(config.get("core.checkstat", "default")) == "minimal" ? "size" : config.yes("core.trustctime", true) ? "all" : "times"
+    }
+    # programs in between, or other systems on the same disk, change the rest
+    if st.trust == "size" { return packs.four(s, 36) == info.size & 0xFFFFFFFF and packs.four(s, 8) == info.mtime // 1000 & 0xFFFFFFFF }
+    if packs.four(s, 36) != info.size & 0xFFFFFFFF or packs.four(s, 20) != info.inode & 0xFFFFFFFF { return false }
+    if packs.four(s, 8) * 1000 + packs.four(s, 12) // 1_000_000 != info.mtime { return false }
+    if st.trust == "all" and packs.four(s, 0) * 1000 + packs.four(s, 4) // 1_000_000 != info.ctime { return false }
+    return packs.four(s, 28) == info.uid and packs.four(s, 32) == info.gid
+}
+
+# Whether the file may have been written again in the same moment in which it
+# was read: then its time does not tell.
+proc is_fresh(e) { return packs.four(e.stat, 8) * 1000 + packs.four(e.stat, 12) // 1_000_000 >= st.stamp }
+
+# --- writing ------------------------------------------------------------------
+
+proc take_lock() { return locks.take(repo.index_file(), "index") }
+
+# Its bytes. A new file has version 2, or 3 when that is needed.
+proc packed() {
+    alloc all := list()
+    alloc version := st.version == 4 ? 4 : 2
+    for e in all { if version == 2 and e.bits >> 16 != 0 { version := 3 } }
+    alloc parts := []
+    alloc head := to_bytes([68, 73, 82, 67])
+    packs.put_four(head, version)
+    packs.put_four(head, length(all))
+    append(parts, head)
+    alloc last := to_bytes([])
+    for e in all {
+        alloc path := string_bytes(e.path)
+        alloc more := e.bits >> 16
+        alloc n := length(path)
+        alloc size := 62 + (more != 0 ? 2 : 0)
+        alloc same := 0
+        alloc cut := none
+        if version == 4 {
+            loop same < n and same < length(last) and path[same] == last[same] { same += 1 }
+            cut := by_sevens(length(last) - same)
+            size += length(cut) + n - same + 1
+        } else {
+            size := (size + n + 8) & ~7
+        }
+        alloc b := bytes_repeat(0, size)
+        bytes_copy(e.stat, 0, b, 0, 40)
+        b[24] := e.mode >> 24 & 255
+        b[25] := e.mode >> 16 & 255
+        b[26] := e.mode >> 8 & 255
+        b[27] := e.mode & 255
+        bytes_copy(ids.raw(e.id), 0, b, 40, 20)
+        alloc bits := e.bits & UNCHANGED | e.stage << 12 | (n < 0xFFF ? n : 0xFFF) | (more != 0 ? EXTENDED : 0)
+        b[60] := bits >> 8
+        b[61] := bits & 255
+        alloc at := 62
+        if more != 0 {
+            b[62] := more >> 8 & 255
+            b[63] := more & 255
+            at := 64
+        }
+        if version == 4 {
+            bytes_copy(cut, 0, b, at, length(cut))
+            bytes_copy(path, same, b, at + length(cut), n - same)
+            last := path
+        } else {
+            bytes_copy(path, 0, b, at, n)
+        }
+        append(parts, b)
+    }
+    if length(st.solved) > 0 { for b in packed_solved() { append(parts, b) } }
+    alloc size := 0
+    for p in parts { size += length(p) }
+    alloc out := bytes_repeat(0, size + 20)
+    alloc at := 0
+    for p in parts {
+        bytes_copy(p, 0, out, at, length(p))
+        at += length(p)
+    }
+    alloc s := digests.of("sha1")
+    s.add(out, 0, size)
+    bytes_copy(s.end(), 0, out, size, 20)
+    return out
+}
+
+proc by_sevens(v) {
+    alloc out := [v & 127]
+    v := v >> 7
+    loop v > 0 {
+        v -= 1
+        out := [v & 127 | 128, *out]
+        v := v >> 7
+    }
+    return to_bytes(out)
+}
+
+# Writes it and gives the lock back. What `is_same(entry)` finds changed
+# although it looks the same gets a size that is wrong on purpose, so that
+# nobody believes it later.
+proc save(lock, is_same) {
+    if is_same != none and st.stamp > 0 {
+        for e in list() {
+            if e.stage == 0 and packs.four(e.stat, 8) > 0 and is_fresh(e) and packs.four(e.stat, 36) > 0 and not is_same(e) {
+                e.stat := e.stat[:]
+                for i in 36..40 { e.stat[i] := 0 }
+            }
+        }
+    }
+    locks.write(lock, packed())
+    locks.keep(lock)
+    st.stamp := file_mtime(repo.index_file())
+    st.changed := false
+}
+
+# --- from and to trees ----------------------------------------------------------
+
+# Writes the trees for all of it. Returns the name of the topmost. Something
+# that is being merged has no place in a tree: none then.
+proc write_tree() {
+    alloc all := [e for e in list() if (e.bits & COMING) == 0]
+    if st.merging > 0 { return none }
+    # what is in the folder all[from].path[:depth], up to `end`
+    proc folder(from, end, depth) {
+        alloc things := []
+        alloc i := from
+        loop i < end {
+            alloc path := all[i].path
+            alloc slash := str_find(path, "/", depth)
+            if slash < 0 {
+                append(things, [path[depth:], all[i].mode, all[i].id])
+                i += 1
+            } else {
+                alloc head := path[:slash + 1]
+                alloc j := i + 1
+                loop j < end and all[j].path[:slash + 1] == head { j += 1 }
+                append(things, [path[depth:slash], modes.FOLDER, folder(i, j, slash + 1)])
+                i := j
+            }
+        }
+        return trees.write(things)
+    }
+    return folder(0, length(all), 0)
+}
+
+# Fills it with what is in a tree. What it knew about the same content stays,
+# and also which files are not in the work folder.
+proc read_tree(id) {
+    load()
+    alloc before := st.items
+    alloc is_away := st.is_away
+    clear()
+    trees.walk(id, "", false, none, proc(path, mode, id) {
+        alloc e := entry(path, modes.usual(mode), id, 0)
+        guard.need(path, e.mode)
+        if has_key(before, path) {
+            alloc old := before[path]
+            if old.id == id and old.mode == e.mode {
+                e.stat := old.stat
+                e.bits := old.bits & ~COMING
+            } else { e.bits := old.bits & SKIP }
+        } elif is_away != none { if is_away(path) { e.bits := SKIP } }
+        st.items[path] := e
+    })
+    st.order := none
+}

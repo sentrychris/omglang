@@ -1,0 +1,442 @@
+;;;omg
+
+# tools/git/listing.omg: branches, tags and other names, chosen, put in order
+# and shown in a form that somebody typed, "%(refname:short) %(subject)"
+
+import "../unix/lib/cmd.omg" as cmd
+import "colours.omg" as colours
+import "commits.omg" as commits
+import "config.omg" as config
+import "dates.omg" as dates
+import "ident.omg" as ident
+import "ids.omg" as ids
+import "mailmap.omg" as mailmap
+import "names.omg" as names
+import "options.omg" as options
+import "patch.omg" as patch
+import "pretty.omg" as pretty
+import "refs.omg" as refs
+import "say.omg" as say
+import "status.omg" as status
+import "store.omg" as store
+import "trailers.omg" as trailers
+import "wild.omg" as wild
+import "worktrees.omg" as worktrees
+
+# --- choosing -------------------------------------------------------------------------------
+
+alloc SPEC := "contains? no-contains? with? without? merged? no-merged? points-at= sort= format= color: i,ignore-case omit-empty column: n,count= "
+
+# What the options about choosing say, for `fits`. An option without a value
+# takes the next word, or HEAD.
+alloc st := {users: none}               # branch to the work folder that has it
+
+proc choice(o) {
+    alloc c := {with: [], without: [], merged: [], unmerged: [], at: none, fold: o.ignore_case == true}
+    proc commit(v) {
+        alloc word := v == true ? "HEAD" : v
+        alloc id := names.find(word, "commit")
+        if id == none { say.error(f"malformed object name {word}") }
+        if id == none { say.leave(129) }
+        return names.peel(id, "commit")
+    }
+    for g in o.given {
+        if g[1] == false and g[0] != "merged" { continue }
+        match g[0] {
+            case "contains" { append(c.with, commit(g[1])) }
+            case "with" { append(c.with, commit(g[1])) }
+            case "no-contains" { append(c.without, commit(g[1])) }
+            case "without" { append(c.without, commit(g[1])) }
+            case "merged" { append(g[1] == false ? c.unmerged : c.merged, commit(g[1] == false ? true : g[1])) }
+            case "no-merged" { append(c.unmerged, commit(g[1])) }
+            case "points-at" { c.at := names.find(g[1], "") }
+        }
+    }
+    return c
+}
+
+proc is_choosing(c) { return length(c.with) + length(c.without) + length(c.merged) + length(c.unmerged) > 0 or c.at != none }
+
+# Whether an object is one of those that are meant.
+proc fits(id, c) {
+    if c.at != none and id != c.at and refs.peeled(id)[1] != c.at { return false }
+    if length(c.with) + length(c.without) + length(c.merged) + length(c.unmerged) == 0 { return true }
+    alloc commit := commits.behind(id)
+    if commit == none { return false }
+    if length(c.with) > 0 {
+        alloc any := false
+        for x in c.with { if x == commit or commits.is_before(x, commit) { any := true } }
+        if not any { return false }
+    }
+    for x in c.without { if x == commit or commits.is_before(x, commit) { return false } }
+    if length(c.merged) > 0 {
+        alloc any := false
+        for x in c.merged { if x == commit or commits.is_before(commit, x) { any := true } }
+        if not any { return false }
+    }
+    for x in c.unmerged { if x == commit or commits.is_before(commit, x) { return false } }
+    return true
+}
+
+# "v1*" against "v1.0"; with a "/" in it, or for whole names, folders count.
+proc named(forms, name, fold) {
+    if length(forms) == 0 { return true }
+    for f in forms { if wild.fits(string_bytes(f), string_bytes(name), false, fold) { return true } }
+    return false
+}
+
+# As a whole path: "*" stays between two "/".
+proc path_fits(form, name, fold) { return wild.fits(string_bytes(form), string_bytes(name), true, fold) }
+
+# --- the order --------------------------------------------------------------------------------
+
+# Which of these ends the name has around the place `at`, where it is another
+# one than the name it is compared with: the one that begins first, and of
+# those the longest. -1 for none.
+proc ending(name, at, ends) {
+    alloc best := -1
+    alloc from := length(name) + 1
+    for k, end in ends {
+        alloc n := length(end)
+        for i in (at > n ? at - n : 0)..=at {
+            if name[i:i + n] != end { continue }
+            if i < from or i == from and n > length(ends[best]) {
+                from := i
+                best := k
+            }
+            break
+        }
+    }
+    return best
+}
+
+# "v1.10" comes after "v1.9", and with versionsort.suffix = -rc "v1.0-rc1"
+# before "v1.0": those are in the order of the settings.
+proc by_version(a, b) {
+    alloc ends := config.all("versionsort.suffix")
+    if length(ends) == 0 { ends := config.all("versionsort.prereleasesuffix") }
+    if length(ends) > 0 and a != b {
+        alloc at := 0
+        loop at < length(a) and at < length(b) and a[at] == b[at] { at += 1 }
+        ends := [e ?? "" for e in ends]
+        alloc x := ending(a, at, ends)
+        alloc y := ending(b, at, ends)
+        if x != y { return x < 0 ? 1 : y < 0 ? -1 : x < y ? -1 : 1 }
+    }
+    alloc i := 0
+    alloc j := 0
+    loop i < length(a) and j < length(b) {
+        alloc x := a[i]
+        alloc y := b[j]
+        if config.is_digit(x) and config.is_digit(y) {
+            alloc m := i
+            loop m < length(a) and config.is_digit(a[m]) { m += 1 }
+            alloc n := j
+            loop n < length(b) and config.is_digit(b[n]) { n += 1 }
+            alloc p := int(a[i:m])
+            alloc q := int(b[j:n])
+            if p != q { return p < q ? -1 : 1 }
+            i := m
+            j := n
+            continue
+        }
+        if x != y { return x < y ? -1 : 1 }
+        i += 1
+        j += 1
+    }
+    alloc left := length(a) - i - (length(b) - j)
+    return left < 0 ? -1 : left > 0 ? 1 : 0
+}
+
+# Sorts [name, id] pairs by "-committerdate" and the like; the last key counts
+# most.
+proc in_order(list, keys, fold) {
+    alloc rows := [{r: r, values: []} for r in list]
+    alloc how := []
+    for key in keys {
+        alloc back := key[:1] == "-"
+        if back { key := key[1:] }
+        alloc version := key[:8] == "version:" or key[:2] == "v:"
+        if version { key := key[str_find(key, ":") + 1:] }
+        append(how, {back: back, version: version})
+        for row in rows {
+            alloc v := value(key, row.r, true)
+            append(row.values, type_of(v) == 4 and fold ? config.small(v) : v)
+        }
+    }
+    proc compare(a, b) {
+        alloc i := length(how) - 1
+        loop i >= 0 {
+            alloc x := a.values[i]
+            alloc y := b.values[i]
+            alloc c := how[i].version ? by_version(x, y) : x < y ? -1 : x > y ? 1 : 0
+            if c != 0 { return how[i].back ? -c : c }
+            i -= 1
+        }
+        return a.r[0] < b.r[0] ? -1 : a.r[0] > b.r[0] ? 1 : 0
+    }
+    return [row.r for row in cmd.sorted(rows, proc(a, b) { return compare(a, b) < 0 })]
+}
+
+# --- one value ---------------------------------------------------------------------------------
+
+alloc cache := {id: none, kind: "", c: none, tag: none, size: 0}
+
+proc about(id) {
+    if cache.id != id {
+        cache.id := id
+        cache.kind := store.kind(id) ?? "missing"
+        cache.c := cache.kind == "commit" ? commits.read(id) : none
+        cache.tag := cache.kind == "tag" ? commits.read_tag(id) : none
+    }
+    return cache
+}
+
+proc shortened(name, how) {
+    if how == "" { return name }
+    if how == "short" or how == "short:strict" { return refs.short(name) }
+    alloc eq := str_find(how, "=")
+    alloc n := eq > 0 ? config.number(how[eq + 1:]) : none
+    if n == none { say.die(f"unrecognized %(refname) argument: {how}") }
+    alloc parts := store.split(name, "/")
+    alloc k := length(parts)
+    if how[:1] == "r" {
+        # rstrip=2: from the end
+        alloc keep := n < 0 ? -n : k - n
+        return list_join(parts[:keep < 1 ? 1 : keep], "/")
+    }
+    alloc cut := n < 0 ? k + n : n
+    if cut < 0 { cut := 0 }
+    return cut >= k ? "" : list_join(parts[cut:], "/")
+}
+
+proc dated(line, how) {
+    if line == "" { return "" }
+    alloc p := ident.read(line)
+    return dates.text(p.sec, p.zone, how == "" ? "" : how)
+}
+
+# What a field says for a name: a text, or a number when it is for sorting.
+proc value(field, r, sorting) {
+    alloc [full, id] := r
+    alloc colon := str_find(field, ":")
+    alloc name := colon < 0 ? field : field[:colon]
+    alloc how := colon < 0 ? "" : field[colon + 1:]
+    if name[:1] == "*" {
+        # about what a tag stands for
+        if about(id).kind != "tag" { return "" }
+        return value(field[1:], [full, refs.peeled(id)[1]], sorting)
+    }
+    match name {
+        case "refname" { return length(r) > 2 and how != "" ? r[2] : shortened(full, how) }
+        case "objectname" { return how == "short" ? names.short(id) : how[:6] == "short=" ? names.cut(id, int(how[6:])) : id }
+        case "objecttype" { return about(id).kind }
+        case "objectsize" {
+            alloc size := store.about(id)[1]
+            return sorting ? size : f"{size}"
+        }
+        case "HEAD" { return refs.head_branch() == full or (length(r) > 2 and refs.head_branch() == none) ? "*" : " " }
+        case "symref" {
+            alloc raw := refs.raw(full)
+            return raw != none and has_key(raw, "to") ? shortened(raw.to, how) : ""
+        }
+        case "upstream" { return followed(full, how) }
+        case "push" { return followed(full, how) }
+        case "worktreepath" {
+            if st.users == none { st.users := worktrees.by_branch() }
+            return has_key(st.users, full) ? st.users[full] : ""
+        }
+    }
+    alloc a := about(id)
+    if a.kind != "commit" and a.kind != "tag" { return sorting and str_find(name, "date") >= 0 ? 0 : "" }
+    alloc c := a.c
+    if str_find(name, "date") >= 0 {
+        alloc line := name == "authordate" ? (c == none ? "" : c.author) : name == "committerdate" ? (c == none ? "" : c.committer) : name == "taggerdate" ? (a.tag == none ? "" : a.tag.tagger) : c != none ? c.committer : a.tag.tagger
+        if sorting { return line == "" ? 0 : ident.read(line).sec }
+        return dated(line, how)
+    }
+    for role in ["author", "committer", "tagger", "creator"] {
+        if name[:length(role)] != role { continue }
+        alloc line := role == "author" ? (c == none ? "" : c.author) : role == "committer" ? (c == none ? "" : c.committer) : role == "tagger" ? (a.tag == none ? "" : a.tag.tagger) : c != none ? c.committer : a.tag.tagger
+        if line == "" { return "" }
+        alloc p := ident.read(line)
+        if str_find("," + how + ",", ",mailmap,") >= 0 {
+            alloc now := mailmap.now(p.name, p.email)
+            p.name := now[0]
+            p.email := now[1]
+        }
+        match name[length(role):] {
+            case "" { return line }
+            case "name" { return p.name }
+            case "email" { return str_find("," + how + ",", ",localpart,") >= 0 ? p.email[:str_find(p.email + "@", "@")] : str_find("," + how + ",", ",trim,") >= 0 ? p.email : f"<{p.email}>" }
+        }
+    }
+    alloc text := {message: a.kind == "commit" ? c.message : a.tag.message, encoding: a.kind == "commit" ? c.encoding : "", id: id}
+    match name {
+        case "tree" { return c == none ? "" : how == "short" ? names.short(c.tree) : c.tree }
+        case "parent" { return c == none ? "" : list_join([how == "short" ? names.short(p) : p for p in c.parents], " ") }
+        case "numparent" { return c == none ? "" : sorting ? length(c.parents) : f"{length(c.parents)}" }
+        case "object" { return a.tag == none ? "" : a.tag.id }
+        case "type" { return a.tag == none ? "" : a.tag.kind }
+        case "tag" { return a.tag == none ? "" : a.tag.name }
+        case "subject" { return how == "sanitize" ? pretty.file_name(pretty.halves(text)[0]) : pretty.halves(text)[0] }
+        case "body" {
+            alloc rest := pretty.halves(text)[1]
+            return length(rest) == 0 ? "" : list_join(rest, "\n") + "\n"
+        }
+        case "contents" {
+            if how == "" { return bytes_to_string(text.message) }
+            if how == "subject" { return pretty.halves(text)[0] }
+            if how == "size" { return f"{length(text.message)}" }
+            if how == "signature" { return "" }
+            if how == "body" {
+                alloc rest := pretty.halves(text)[1]
+                return length(rest) == 0 ? "" : list_join(rest, "\n") + "\n"
+            }
+            if how[:8] == "trailers" and how[8:9] in ["", ":"] { return of_trailers(text, how[9:]) }
+            if how[:6] == "lines=" {
+                alloc list := pretty.lines_of(text.message)
+                alloc n := int(how[6:])
+                return list_join(list[:n], "\n    ")
+            }
+        }
+        case "trailers" { return of_trailers(text, how) }
+        case "encoding" { return text.encoding }
+    }
+    say.die(f"unknown field name: {name}")
+}
+
+proc of_trailers(text, how) {
+    alloc out := trailers.shown(text.message, how, proc(form) { return pretty.own(form, text, "") })
+    if type_of(out) == 5 { say.die(f"unknown %(trailers) argument: {out[0]}") }
+    return out
+}
+
+proc followed(full, how) {
+    if full[:11] != "refs/heads/" { return "" }
+    alloc up := names.upstream(refs.short(full))
+    if up == none or up.ref == none { return "" }
+    if how == "" { return up.ref }
+    if how == "remotename" { return up.remote }
+    if how == "remoteref" { return up.branch }
+    if how[:5] == "track" {
+        alloc s := status.against(full)
+        if how == "trackshort" { return s == none or s.gone ? "" : s.ahead > 0 and s.behind > 0 ? "<>" : s.ahead > 0 ? ">" : s.behind > 0 ? "<" : "=" }
+        if s == none { return "" }
+        alloc text := s.gone ? "gone" : s.ahead > 0 and s.behind > 0 ? f"ahead {s.ahead}, behind {s.behind}" : s.ahead > 0 ? f"ahead {s.ahead}" : s.behind > 0 ? f"behind {s.behind}" : ""
+        return text == "" or str_find(how, "nobracket") >= 0 ? text : f"[{text}]"
+    }
+    return shortened(up.ref, how)
+}
+
+# --- a whole form ---------------------------------------------------------------------------------
+
+# "%(if)%(HEAD)%(then)...%(else)...%(end)" and "%(align:20)...%(end)" can stand
+# in each other.
+proc shown(form, r) { return quoted_form(form, r, "") }
+
+# A value as a word of another language: "shell", "perl", "python" or "tcl".
+proc as_word(text, how) {
+    if how == "" { return text }
+    alloc out := ""
+    if how == "tcl" {
+        for c in text { out += c in ["[", "]", "$", "\\", "\"", "\{", "\}"] ? "\\" + c : c == "\n" ? "\\n" : c == "\t" ? "\\t" : c }
+        return "\"" + out + "\""
+    }
+    for c in text { out += how == "shell" ? (c == "'" ? "'\\''" : c == "!" ? "'\\!'" : c) : c == "'" or c == "\\" ? "\\" + c : c == "\n" and how == "python" ? "\\n" : c }
+    return "'" + out + "'"
+}
+
+proc quoted_form(form, r, how) {
+    alloc stack := [{kind: "", text: "", ok: true}]
+    proc put(text) { stack[length(stack) - 1].text += text }
+    alloc i := 0
+    alloc n := length(form)
+    loop i < n {
+        alloc c := form[i]
+        if c != "%" {
+            put(c)
+            i += 1
+            continue
+        }
+        if form[i + 1:i + 2] == "%" {
+            put("%")
+            i += 2
+            continue
+        }
+        if form[i + 1:i + 2] != "(" {
+            # %00
+            if i + 2 < n and ids.is_hex(form[i + 1:i + 3]) {
+                alloc b := string_bytes(form[i + 1:i + 3])
+                put(bytes_to_string([ids.value(b[0]) << 4 | ids.value(b[1])]))
+                i += 3
+                continue
+            }
+            put(c)
+            i += 1
+            continue
+        }
+        alloc end := str_find(form, ")", i)
+        if end < 0 { say.die(f"malformed format string {form[i:]}") }
+        alloc field := form[i + 2:end]
+        i := end + 1
+        alloc top := stack[length(stack) - 1]
+        if field[:5] == "color" {
+            alloc code := colours.code(field[6:])
+            if code == none { say.die(f"unrecognized color: %({field})") }
+            put(colours.is_on("branch") ? (field == "color:reset" ? "\x1b[m" : code) : "")
+        } elif field[:5] == "align" {
+            append(stack, {kind: "align", text: "", how: field[6:], ok: true})
+        } elif field == "if" or field[:3] == "if:" {
+            append(stack, {kind: "if", text: "", test: field[3:], ok: true, before: "", done: false})
+        } elif field == "then" {
+            alloc said := top.text
+            if top.test[:7] == "equals=" { top.yes := said == top.test[7:] } elif top.test[:10] == "notequals=" { top.yes := said != top.test[10:] } else {
+                top.yes := false
+                for x in said { if x != " " and x != "\n" { top.yes := true } }
+            }
+            top.text := ""
+            top.kept := ""
+        } elif field == "else" {
+            top.kept := top.text
+            top.text := ""
+            top.done := true
+        } elif field == "end" {
+            if length(stack) < 2 { say.die("format: %(end) atom used without corresponding atom") }
+            list_pop(stack)
+            if top.kind == "align" {
+                alloc wide := 0
+                alloc side := "left"
+                for w in store.split(top.how, ",") {
+                    if w == "left" or w == "right" or w == "middle" { side := w } elif w[:9] == "position=" { side := w[9:] } elif w[:6] == "width=" { wide := int(w[6:]) } elif names.is_number(w) { wide := int(w) }
+                }
+                alloc have := pretty.columns(top.text)
+                alloc gap := wide > have ? wide - have : 0
+                alloc left := side == "left" ? 0 : side == "right" ? gap : gap // 2
+                alloc text := patch.many(" ", left) + top.text + patch.many(" ", gap - left)
+                put(length(stack) > 1 ? text : as_word(text, how))
+            } else {
+                put(top.done ? (top.yes ? top.kept : top.text) : top.yes ? top.text : "")
+            }
+        } else { put(length(stack) > 1 ? value(field, r, false) : as_word(value(field, r, false), how)) }
+    }
+    return stack[0].text
+}
+
+# Which keys were asked for: the options, or the setting.
+proc keys(o, setting) {
+    alloc list := options.all(o, "sort")
+    if length(list) > 0 { return list }
+    alloc said := [k for k in config.all(setting) if k != none]
+    return length(said) > 0 ? said : ["refname"]
+}
+
+# 1536 as "1.50 KiB".
+proc human(size) {
+    for [name, unit] in [["GiB", 1 << 30], ["MiB", 1 << 20], ["KiB", 1 << 10]] { if size > unit {
+        alloc whole := size // unit
+        alloc rest := (size - whole * unit) * 100 // unit
+        return f"{whole}.{rest < 10 ? "0" : ""}{rest} {name}"
+    } }
+    return size == 1 ? "1 byte" : f"{size} bytes"
+}

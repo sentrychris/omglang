@@ -1,0 +1,190 @@
+;;;omg
+
+# tools/git/commands/pulling.omg: pull
+#
+# It is fetch, and then merge or rebase with what came.
+
+import "../../unix/lib/cmd.omg" as cmd
+import "../along.omg" as along
+import "../commits.omg" as commits
+import "../config.omg" as config
+import "../index.omg" as index
+import "../names.omg" as names
+import "../options.omg" as options
+import "../refs.omg" as refs
+import "../remotes.omg" as remotes
+import "../repo.omg" as repo
+import "../say.omg" as say
+import "../status.omg" as status
+import "joining.omg" as joining
+import "plumbing.omg" as plumbing
+import "rebasing.omg" as rebasing
+
+alloc PULL := "pull [<options>] [<repository> [<refspec>...]]"
+
+# Options for merge and rebase, and those for fetch.
+alloc MERGING := "n stat summary compact-summary log: signoff squash commit edit e cleanup= ff ff-only verify verify-signatures autostash s,strategy= X,strategy-option= S,gpg-sign: allow-unrelated-histories"
+alloc FETCHING := "all a,append upload-pack= f,force t,tags p,prune j,jobs= dry-run k,keep depth= shallow-since= shallow-exclude= deepen= unshallow update-shallow refmap= o,server-option= 4,ipv4 6,ipv6 negotiation-tip= show-forced-updates set-upstream recurse-submodules:"
+
+proc pull(words) {
+    repo.need_work()
+    alloc o := options.read(words, f"v,verbose q,quiet progress r,rebase: {MERGING} {FETCHING}", PULL)
+    alloc action := env_get("GIT_REFLOG_ACTION") ?? "pull" + list_join([" " + w for w in words], "")
+    alloc branch := refs.head_branch()
+    alloc short := branch == none ? none : refs.short(branch)
+
+    # --- merge or rebase? ---
+    alloc way := none
+    if o.rebase != none { way := o.rebase == true ? "true" : o.rebase == false ? "false" : o.rebase } else {
+        if short != none { way := config.get(f"branch.{short}.rebase", none) }
+        way := way ?? config.get("pull.rebase", none)
+    }
+    alloc rebase := none
+    if way != none {
+        rebase := way in ["merges", "m"] ? "merges" : way in ["interactive", "i"] ? "interactive" : config.truth(way) == true ? "yes" : config.truth(way) == false ? "" : none
+        if rebase == none and o.rebase != none {
+            say.error(f"invalid value for '--rebase': '{way}'")
+            say.leave(129)
+        }
+        if rebase == none { say.die(f"invalid value for 'pull.rebase': '{way}'") }
+    }
+    alloc ff := none
+    for g in o.given { if g[0] == "ff-only" and g[1] == true { ff := "--ff-only" } elif g[0] == "ff" { ff := g[1] ? "--ff" : "--no-ff" } }
+    if ff == none and o.rebase == none {
+        alloc said := config.get("pull.ff", none)
+        if said != none {
+            ff := said == "only" ? "--ff-only" : config.truth(said) == true ? "--ff" : config.truth(said) == false ? "--no-ff" : say.die(f"invalid value for 'pull.ff': '{said}'")
+        }
+    }
+    if ff == "--ff-only" and o.rebase == none and rebase != none { rebase := "" }
+
+    # --- may it begin? ---
+    index.load()
+    if length(index.merging()) > 0 { joining.unfinished("Pulling") }
+    if status.has("MERGE_HEAD") { say.die("You have not concluded your merge (MERGE_HEAD exists)." + (config.yes("advice.resolveconflict", true) ? "\nPlease, commit your changes before you merge." : "")) }
+    alloc head := refs.id("HEAD")
+    alloc stash := o.autostash ?? config.yes("rebase.autostash", false)
+    if rebase != none and rebase != "" and not stash {
+        if head == none and length(index.list()) > 0 { say.die("Updating an unborn branch with changes added to the index.") }
+        if head != none { if not rebasing.is_clean("pull with rebase", "Please commit or stash them.") { say.leave(128) } }
+    }
+
+    # --- fetch ---
+    alloc deep := (along.way(o.recurse_submodules, "submodule.recurse") ?? "no") != "no"
+    alloc list := ["fetch", *passed(o, FETCHING), "--update-head-ok", *o.rest]
+    if o.quiet == true { list := [list[0], "-q", *list[1:]] } elif o.verbose == true { list := [list[0], "-v", *list[1:]] }
+    if o.progress != none { list := [list[0], o.progress ? "--progress" : "--no-progress", *list[1:]] }
+    # with nobody to ask there is nothing to fetch, but still something to say
+    alloc nobody := length(o.rest) == 0 and o.all != true and length(remotes.all()) == 0
+    if not nobody { if run(list, action) != 0 { say.leave(1) } }
+    if o.dry_run == true { return none }
+    alloc now := refs.id("HEAD")
+    if head != none and now != head {
+        # the branch that is checked out was fetched itself: the files follow
+        say.warning(f"fetch updated the current branch head.\nfast-forwarding your working tree from\ncommit {head}.")
+        if run(["read-tree", "-m", "-u", head, now], action) != 0 { say.die(f"Cannot fast-forward your working tree.\nWhat was there before is commit {head}.") }
+        head := now
+    }
+    alloc things := nobody ? [] : joining.fetched()
+    if length(things) == 0 { nothing(o, short, rebase) }
+    if head == none {
+        if length(things) > 1 { say.die("Cannot merge multiple branches into empty head.") }
+        say.leave(run(["merge", *(o.quiet == true ? ["-q"] : []), "FETCH_HEAD"], action))
+    }
+    if rebase != none and rebase != "" and length(things) > 1 { say.die("Cannot rebase onto multiple branches.") }
+
+    # --- does one lead to the other? ---
+    alloc forward := true
+    for t in things { if not commits.is_before(head, t.id) { forward := false } }
+    alloc behind := true
+    for t in things { if not commits.is_before(t.id, head) { behind := false } }
+    alloc apart := not behind and (not forward or length(things) > 1)
+    if ff == "--ff-only" and apart {
+        if config.yes("advice.diverging", true) { say.hint("Both sides have commits that the other has not, so HEAD cannot just move\nforward. Join them with 'git merge --no-ff' or 'git rebase'.") }
+        say.die("Not possible to fast-forward, aborting.")
+    }
+    if rebase == none and ff == none and apart {
+        say.hint("Your branch and the one that was fetched both have commits that the other\nhas not. Say how to join them, once with --no-rebase, --rebase or\n--ff-only, or for every time with one of these:\n\n  git config pull.rebase false  # merge\n  git config pull.rebase true   # rebase\n  git config pull.ff only       # only if nothing has to be joined\n\nWith 'git config --global' it holds for all repositories.")
+        say.die("Need to specify how to reconcile divergent branches.")
+    }
+
+    # --- merge ---
+    alloc quiet := o.quiet == true ? ["-q"] : o.verbose == true ? ["-v"] : []
+    alloc more := passed(o, MERGING)
+    # the files of submodules follow the commits that are named now
+    proc done(code, how) {
+        if code == 0 and deep { code := run(["submodule", *(o.quiet == true ? ["--quiet"] : []), "update", "--recursive", how], action) }
+        say.leave(code)
+    }
+    if rebase == none or rebase == "" {
+        if ff != none and o.ff == none and o.ff_only == none { append(more, ff) }
+        done(run(["merge", *quiet, *more, "FETCH_HEAD"], action), "--checkout")
+    }
+    # --- or rebase ---
+    if deep { if length(along.named([head], [t.id for t in things])) > 0 { say.die("cannot rebase with locally recorded submodule modifications") } }
+    if forward and length(things) == 1 { done(run(["merge", *quiet, "--ff-only", *(stash ? ["--autostash"] : []), "FETCH_HEAD"], action), "--rebase") }
+    alloc onto := things[0].id
+    alloc from := onto
+    alloc kept := kept_here(o, short)
+    if kept != none and refs.id(kept) != none { from := plumbing.fork_point(kept, head) ?? onto }
+    more := []
+    if o.signoff == true { append(more, "--signoff") }
+    if o.stat == true { append(more, "--stat") } elif o.stat == false or o.n == true { append(more, "-n") }
+    for s in options.all(o, "strategy") { append(more, "--strategy=" + s) }
+    for x in options.all(o, "strategy-option") { append(more, "-X" + x) }
+    if o.verify == false { append(more, "--no-verify") }
+    if o.autostash != none { append(more, o.autostash ? "--autostash" : "--no-autostash") }
+    if rebase == "merges" { append(more, "--rebase-merges") } elif rebase == "interactive" { append(more, "--interactive") }
+    done(run(["rebase", *quiet, *more, "--onto", onto, from], action), "--rebase")
+}
+
+# The options of one kind that were given, as they are handed on.
+proc passed(o, spec) {
+    alloc t := options.table(spec)
+    alloc out := []
+    for g in o.given {
+        alloc [name, value] := g
+        if not has_key(t.long, name) { continue }
+        alloc dash := length(name) == 1 ? "-" : "--"
+        append(out, value == true ? dash + name : value == false ? "--no-" + name : length(name) == 1 ? "-" + name + value : f"--{name}={value}")
+    }
+    return out
+}
+
+proc run(words, action) {
+    cmd.flush()
+    alloc p := process_start([executable_path(), *words], {dir: repo.st.work, env: {GIT_REFLOG_ACTION: action}})
+    return process_wait(p.process, -1)
+}
+
+# Where the branch that is pulled is kept here: its older versions tell what is
+# ours.
+proc kept_here(o, short) {
+    if length(o.rest) > 2 { return none }
+    if length(o.rest) < 2 {
+        if short == none { return none }
+        alloc up := names.upstream("refs/heads/" + short)
+        if up == none { return none }
+        return length(o.rest) == 1 and o.rest[0] != up.remote ? none : up.ref
+    }
+    alloc r := remotes.find(o.rest[0])
+    alloc rule := remotes.rule(o.rest[1])
+    return remotes.kept_as(r, rule.from[:5] == "refs/" ? rule.from : "refs/heads/" + rule.from)
+}
+
+# There is nothing to merge: says why.
+proc nothing(o, short, rebase) {
+    alloc what := rebase != none and rebase != "" ? "rebase against" : "merge with"
+    alloc remote := length(o.rest) > 0 ? o.rest[0] : none
+    if length(o.rest) > 1 { say.err(f"There are no candidates for {rebase != none and rebase != "" ? "rebasing against" : "merging"} among the refs that you just fetched.\nWhat you gave as a refspec matched nothing there.\n") } elif remote != none and short != none and config.get(f"branch.{short}.remote", none) != remote {
+        say.err(f"Which branch of the remote '{remote}' is to be pulled? It has to be named,\nas your branch follows another remote.\n")
+    } elif short == none or length(config.all(f"branch.{short}.merge")) == 0 {
+        say.err(short == none ? "You are not currently on a branch.\n" : "There is no tracking information for the current branch.\n")
+        say.err(f"Please specify which branch you want to {what}.\nSee git-pull(1) for details.\n\n    git pull <remote> <branch>\n\n")
+        if short != none {
+            alloc list := remotes.all()
+            say.err(f"To have it follow a branch from now on:\n\n    git branch --set-upstream-to={length(list) == 1 ? list[0] : "<remote>"}/<branch> {short}\n\n")
+        }
+    } else { say.err(f"Your configuration specifies to merge with the ref '{config.get(f"branch.{short}.merge", "")}'\nfrom the remote, but no such ref was fetched.\n") }
+    say.leave(1)
+}

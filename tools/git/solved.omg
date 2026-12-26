@@ -1,0 +1,401 @@
+;;;omg
+
+# tools/git/solved.omg: conflicts that have been solved once (`git rerere`)
+#
+# Whoever puts the same branches together again meets the same conflicts
+# again. With rerere.enabled the way in which the user has solved one is kept,
+# and used when it comes back. Each conflict has a folder rr-cache/ID with
+#
+#   preimage    the file with the conflict in it
+#   postimage   the file as the user has made it
+#   thisimage   the file with the conflict when it was last seen
+#
+# In a preimage the marks of a conflict have no names, the text that both come
+# from is left out, and the two sides are in the order of their bytes: so it
+# does not matter which branch is merged into which. ID is the digest of all
+# sides, with a zero byte after each. The same conflict in a file that is
+# different in other places gets files with a number: preimage.1, postimage.1.
+#
+# MERGE_RR has the files whose conflicts nobody has solved yet: "ID", a point
+# and the number if there is one, a tab, the path, and a zero byte.
+
+import "../unix/lib/cmd.omg" as cmd
+import "attributes.omg" as attributes
+import "config.omg" as config
+import "dates.omg" as dates
+import "ids.omg" as ids
+import "index.omg" as index
+import "locks.omg" as locks
+import "merging.omg" as merging
+import "modes.omg" as modes
+import "packs.omg" as packs
+import "patch.omg" as patch
+import "paths.omg" as paths
+import "repo.omg" as repo
+import "say.omg" as say
+import "store.omg" as store
+import "three.omg" as three
+import "work.omg" as work
+
+proc cache() { return repo.st.common + "/rr-cache" }
+
+# Whether solutions are kept. When nobody has said so, it depends on whether
+# there is a place for them.
+proc is_on() {
+    alloc on := config.yes("rerere.enabled", none)
+    if on == none { return is_dir(cache()) }
+    if on and not is_dir(cache()) { make_dir(cache()) }
+    return on
+}
+
+# --- the text of a conflict ------------------------------------------------------------------------
+
+# Whether a line is a mark: `size` times the same sign, and then a blank for a
+# name, or the end of the line where no name is wanted.
+proc is_mark(line, sign, size) {
+    if length(line) <= size { return false }
+    for i in 0..size { if line[i] != sign { return false } }
+    alloc next := line[size]
+    if sign == 60 or sign == 62 { return next == 32 }
+    return patch.is_space(next)
+}
+
+proc mark(sign, size) { return to_bytes([*list_repeat(sign, size), 10]) }
+
+proc is_before(a, b) {
+    alloc n := length(a) < length(b) ? length(a) : length(b)
+    for i in 0..n { if a[i] != b[i] { return a[i] < b[i] } }
+    return length(a) < length(b)
+}
+
+# One conflict, from the line after its first mark on: {text, one, two, next},
+# or none when it does not end as it should. There may be others inside.
+proc conflict(lines, i, size) {
+    alloc sides := [[], [], []]
+    alloc side := 0
+    loop i < length(lines) {
+        alloc line := lines[i]
+        i += 1
+        if is_mark(line, 60, size) {
+            alloc inside := conflict(lines, i, size)
+            if inside == none { return none }
+            append(sides[side], inside.text)
+            i := inside.next
+        } elif is_mark(line, 124, size) {
+            if side != 0 { return none }
+            side := 1
+        } elif is_mark(line, 61, size) {
+            if side == 2 { return none }
+            side := 2
+        } elif is_mark(line, 62, size) {
+            if side != 2 { return none }
+            alloc one := three.joined(sides[0])
+            alloc two := three.joined(sides[2])
+            if is_before(two, one) { [one, two] := [two, one] }
+            return {text: three.joined([mark(60, size), one, mark(61, size), two, mark(62, size)]), one: one, two: two, next: i}
+        } else { append(sides[side], line) }
+    }
+    return none
+}
+
+# What a file with conflicts looks like in a preimage: {text, id}. `id` is ""
+# when it has none, and none stands for marks that do not fit together.
+proc in_order(path, data) {
+    alloc said := attributes.get(path, "conflict-marker-size")
+    alloc size := type_of(said) == 4 ? config.number(said) ?? 7 : 7
+    if size <= 0 { size := 7 }
+    alloc lines := patch.split(data)
+    alloc out := []
+    alloc all := []
+    alloc zero := to_bytes([0])
+    alloc i := 0
+    loop i < length(lines) {
+        if not is_mark(lines[i], 60, size) {
+            append(out, lines[i])
+            i += 1
+            continue
+        }
+        alloc c := conflict(lines, i + 1, size)
+        if c == none { return none }
+        append(out, c.text)
+        for part in [c.one, zero, c.two, zero] { append(all, part) }
+        i := c.next
+    }
+    return {text: three.joined(out), id: length(all) == 0 ? "" : ids.at(ids.sum(all), 0)}
+}
+
+# The same for a file in the work folder. It says what is wrong with it.
+proc in_work(path) {
+    alloc data := none
+    try { data := packs.whole(repo.in_work(path)) } except e {
+        say.error(f"could not open '{path}': {cmd.why(e)}")
+        return none
+    }
+    alloc c := in_order(path, data)
+    if c == none { say.error(f"could not parse conflict hunks in '{path}'") }
+    return c
+}
+
+# --- what is kept ------------------------------------------------------------------------------------
+
+proc place(id, number, what) { return f"{cache()}/{id}/{what}" + (number == 0 ? "" : f".{number}") }
+
+proc has(id, number, what) { return file_exists(place(id, number, what)) }
+
+# The numbers there are for a conflict.
+proc numbers(id) {
+    alloc dir := f"{cache()}/{id}"
+    if not is_dir(dir) { return [] }
+    alloc out := []
+    for name in read_dir(dir) {
+        for what in ["preimage", "postimage"] {
+            alloc n := name == what ? 0 : name[:length(what) + 1] == what + "." ? config.number(name[length(what) + 1:]) : none
+            if n != none and not (n in out) { append(out, n) }
+        }
+    }
+    return cmd.sorted(out, proc(a, b) { return a < b })
+}
+
+proc drop_texts(id, number) { for what in ["preimage", "postimage"] { if has(id, number, what) { file_remove(place(id, number, what)) } } }
+
+proc forget_one(id, number) {
+    drop_texts(id, number)
+    if has(id, number, "thisimage") { file_remove(place(id, number, "thisimage")) }
+}
+
+proc drop_empty(id) {
+    alloc dir := f"{cache()}/{id}"
+    if is_dir(dir) and length(read_dir(dir)) == 0 { remove_dir(dir) }
+}
+
+# The files that wait for a solution: {path: {id, number}}.
+proc waiting() {
+    alloc out := {}
+    alloc path := repo.file("MERGE_RR")
+    if not file_exists(path) { return out }
+    for line in store.split(bytes_to_string(packs.whole(path)), "\0") {
+        if line == "" { continue }
+        alloc tab := str_find(line, "\t")
+        alloc id := tab < 0 ? "" : line[:tab]
+        alloc number := 0
+        alloc point := str_find(id, ".")
+        if point >= 0 {
+            number := config.number(id[point + 1:]) ?? -1
+            id := id[:point]
+        }
+        if not ids.is_id(id) or number < 0 { say.die("corrupt MERGE_RR") }
+        out[line[tab + 1:]] := {id: id, number: number}
+    }
+    return out
+}
+
+proc in_line(list) { return cmd.sorted(dict_keys(list), proc(a, b) { return a < b }) }
+
+proc keep_waiting(lock, list) {
+    alloc out := ""
+    for path in in_line(list) { out += list[path].id + (list[path].number == 0 ? "" : f".{list[path].number}") + f"\t{path}\0" }
+    locks.write(lock, out)
+    locks.keep(lock)
+}
+
+proc take_lock() { return locks.take(repo.file("MERGE_RR"), "MERGE_RR") }
+
+# The paths of the index that are in conflict, with whether both sides have a
+# file there: only those can be solved again.
+proc in_conflict() {
+    alloc out := {}
+    for path in index.merging() {
+        alloc a := index.at_stage(path, 2)
+        alloc b := index.at_stage(path, 3)
+        out[path] := a != none and b != none and modes.is_file(a.mode) and modes.is_file(b.mode)
+    }
+    return out
+}
+
+# --- doing it ------------------------------------------------------------------------------------------
+
+# Looks at all files with conflicts: keeps new conflicts, keeps solutions of
+# those from before, and solves what has been solved already. `into_index`
+# says whether files that are solved now go into the index, none stands for
+# what the settings say.
+proc look(into_index) {
+    if not is_on() { return none }
+    into_index := into_index ?? config.yes("rerere.autoupdate", false)
+    alloc lock := take_lock()
+    alloc list := waiting()
+    index.forget()
+    alloc open := in_conflict()
+    for path in in_line(open) {
+        if not open[path] { continue }
+        alloc now := in_work(path)
+        if has_key(list, path) and (now == none or now.id != "") {
+            drop_texts(list[path].id, list[path].number)
+            dict_delete(list, path)
+        }
+        if now == none or now.id == "" { continue }
+        list[path] := {id: now.id, number: -1}
+        alloc dir := f"{cache()}/{now.id}"
+        if not is_dir(dir) { make_dir(dir) }
+    }
+    alloc solved := []
+    for path in in_line(list) { if not one(path, list[path], into_index, solved) { dict_delete(list, path) } }
+    if length(solved) > 0 { put_into_index(solved) }
+    keep_waiting(lock, list)
+}
+
+# Whether the file still waits.
+proc one(path, c, into_index, solved) {
+    alloc now := in_work(path)
+    if c.number >= 0 and now != none and now.id == "" {
+        locks.plain(place(c.id, c.number, "postimage"), packs.whole(repo.in_work(path)))
+        say.err(f"Recorded resolution for '{path}'.\n")
+        return false
+    }
+    for n in numbers(c.id) {
+        if not has(c.id, n, "preimage") or not has(c.id, n, "postimage") { continue }
+        alloc text := replayed(path, now, c.id, n)
+        if text == none { continue }
+        locks.plain(repo.in_work(path), text)
+        if c.number >= 0 and c.number != n { drop_texts(c.id, c.number) }
+        if into_index { append(solved, path) } else { say.err(f"Resolved '{path}' using previous resolution.\n") }
+        return false
+    }
+    if now == none { return true }
+    if c.number < 0 {
+        alloc taken := numbers(c.id)
+        c.number := 0
+        loop c.number in taken { c.number += 1 }
+    }
+    locks.plain(place(c.id, c.number, "preimage"), now.text)
+    if has(c.id, c.number, "postimage") { file_remove(place(c.id, c.number, "postimage")) }
+    say.err(f"Recorded preimage for '{path}'\n")
+    return true
+}
+
+# The file with the solution from before in it, or none when it does not fit.
+proc replayed(path, now, id, n) {
+    if now == none or now.id == "" { return none }
+    locks.plain(place(id, n, "thisimage"), now.text)
+    alloc r := solution(path, now.text, id, n)
+    if r == none { return none }
+    try { file_set_mtime(place(id, n, "postimage"), time_ms()) } except e { say.warning(f"failed utime() on '{place(id, n, "postimage")}': {cmd.why(e)}") }
+    return r
+}
+
+# What was changed to solve it, done to `text`.
+proc solution(path, text, id, n) {
+    alloc r := merging.texts_merged(path, [packs.whole(place(id, n, "preimage")), text, packs.whole(place(id, n, "postimage"))], ["", "", ""], merging.usual(), 0)
+    return r.conflicts == 0 ? r.text : none
+}
+
+proc put_into_index(list) {
+    alloc lock := index.take_lock()
+    index.forget()
+    for path in list {
+        work.put_into_index(path, work.info(path), index.at_stage(path, 2))
+        say.err(f"Staged '{path}' using previous resolution.\n")
+    }
+    index.save(lock, work.still_same)
+}
+
+# --- what the user asks for ----------------------------------------------------------------------------
+
+proc waiting_paths() { return in_line(waiting()) }
+
+# The user has given up: what nobody has solved is forgotten.
+proc clear() {
+    if not is_on() { return none }
+    alloc lock := take_lock()
+    alloc list := waiting()
+    for path in in_line(list) {
+        alloc c := list[path]
+        if not has(c.id, c.number, "postimage") {
+            forget_one(c.id, c.number)
+            drop_empty(c.id)
+        }
+    }
+    file_remove(repo.file("MERGE_RR"))
+    locks.drop(lock)
+}
+
+# The files that the user has to look at.
+proc remaining() {
+    alloc out := {**waiting()}
+    alloc open := in_conflict()
+    for path, can in open { if not can { out[path] := none } }
+    for path in dict_keys(out) { if not has_key(open, path) { dict_delete(out, path) } }
+    return in_line(out)
+}
+
+# The solutions of these files were wrong.
+proc forget(spec) {
+    if not is_on() { return none }
+    alloc lock := take_lock()
+    alloc list := waiting()
+    index.forget()
+    index.load()
+    for path in dict_keys(index.st.solved) { if paths.fits(spec, path) { index.unsolve(path) } }
+    for path in in_line(in_conflict()) { if paths.fits(spec, path) { forget_file(path, list) } }
+    keep_waiting(lock, list)
+}
+
+proc forget_file(path, list) {
+    alloc texts := []
+    for stage in 1..=3 {
+        alloc e := index.at_stage(path, stage)
+        append(texts, e == none ? to_bytes([]) : store.read(e.id, "blob"))
+    }
+    alloc how := merging.usual()
+    alloc c := in_order(path, merging.texts_merged(path, texts, ["ours", "base", "theirs"], how, 0).text)
+    if c == none or c.id == "" { return say.error(f"could not parse conflict hunks in '{path}'") }
+    for n in numbers(c.id) {
+        if not has(c.id, n, "postimage") or not has(c.id, n, "preimage") { continue }
+        if solution(path, c.text, c.id, n) == none { continue }
+        file_remove(place(c.id, n, "postimage"))
+        for what in ["thisimage", "preimage"] { locks.plain(place(c.id, n, what), c.text) }
+        say.err(f"Updated preimage for '{path}'\nForgot resolution for '{path}'\n")
+        list[path] := {id: c.id, number: n}
+        return none
+    }
+    say.error(f"no remembered resolution for '{path}'")
+}
+
+# What the user has changed in the files that wait.
+proc differences() {
+    alloc list := waiting()
+    for path in in_line(list) {
+        alloc a := patch.split(packs.whole(place(list[path].id, list[path].number, "preimage")))
+        alloc b := none
+        try { b := patch.split(packs.whole(repo.in_work(path))) } except e { say.die(f"unable to generate diff for '{path}'") }
+        cmd.text(f"--- a/{path}\n+++ b/{path}\n")
+        alloc o := patch.usual()
+        o.headings := false
+        patch.put_hunks(path, a, b, patch.between(a, b, o), o)
+    }
+}
+
+# Forgets what is old: solutions that nobody has needed for 60 days, and
+# conflicts that nobody has solved within 15.
+proc clear_old() {
+    if not is_dir(cache()) { return none }
+    alloc solved := limit("gc.rerereresolved", 60)
+    alloc open := limit("gc.rerereunresolved", 15)
+    alloc lock := take_lock()
+    for id in read_dir(cache()) {
+        if not ids.is_id(id) { continue }
+        for n in numbers(id) {
+            alloc is_solved := has(id, n, "postimage")
+            alloc about := file_info(place(id, n, is_solved ? "postimage" : "preimage"))
+            if about != none and about.mtime < (is_solved ? solved : open) { forget_one(id, n) }
+        }
+        drop_empty(id)
+    }
+    locks.drop(lock)
+}
+
+# A setting with a number of days, or a date.
+proc limit(key, usual) {
+    alloc said := config.get(key, f"{usual}")
+    alloc days := config.number(said)
+    return days == none ? dates.limit(said) : time_ms() - days * 86_400_000
+}

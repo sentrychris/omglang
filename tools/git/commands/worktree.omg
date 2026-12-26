@@ -1,0 +1,505 @@
+;;;omg
+
+# tools/git/commands/worktree.omg: more than one work folder
+
+import "std/files" as files
+import "std/process" as process
+import "../../unix/lib/cmd.omg" as cmd
+import "../branching.omg" as branching
+import "../config.omg" as config
+import "../dates.omg" as dates
+import "../hooks.omg" as hooks
+import "../ids.omg" as ids
+import "../index.omg" as index
+import "../locks.omg" as locks
+import "../modes.omg" as modes
+import "../names.omg" as names
+import "../options.omg" as options
+import "../patch.omg" as patch
+import "../refs.omg" as refs
+import "../repo.omg" as repo
+import "../say.omg" as say
+import "../worktrees.omg" as worktrees
+
+alloc ADD := "worktree add [-f] [--detach] [--checkout] [--lock [--reason <string>]]
+                 [--orphan] [(-b | -B) <new-branch>] <path> [<commit-ish>]"
+alloc LIST := "worktree list [-v | --porcelain [-z]]"
+alloc LOCK := "worktree lock [--reason <string>] <worktree>"
+alloc MOVE := "worktree move <worktree> <new-path>"
+alloc PRUNE := "worktree prune [-n] [-v] [--expire <expire>]"
+alloc REMOVE := "worktree remove [-f] <worktree>"
+alloc REPAIR := "worktree repair [<path>...]"
+alloc UNLOCK := "worktree unlock <worktree>"
+alloc USAGE := list_join([ADD, LIST, LOCK, MOVE, PRUNE, REMOVE, REPAIR, UNLOCK], "\n")
+
+proc run(words) {
+    repo.need()
+    if length(words) == 0 {
+        say.error("need a subcommand")
+        say.usage(options.shown(USAGE))
+    }
+    alloc rest := words[1:]
+    match words[0] {
+        case "add" { add(rest) }
+        case "list" { list(rest) }
+        case "lock" { lock(rest) }
+        case "move" { move(rest) }
+        case "prune" { prune(rest) }
+        case "remove" { remove(rest) }
+        case "repair" { repair(rest) }
+        case "unlock" { unlock(rest) }
+        case "-h" { options.print_usage(USAGE) }
+        else {
+            if words[0][:1] == "-" { options.read(words, "", USAGE) }
+            say.error(f"unknown subcommand: `{words[0]}'")
+            say.usage(options.shown(USAGE))
+        }
+    }
+}
+
+# A path as the user wrote it, from where they are.
+proc from_here(path) { return repo.tidy(path[:1] == "/" ? path : repo.st.cwd + "/" + path) }
+
+# --- a new one ------------------------------------------------------------------------------------------------
+
+proc add(words) {
+    alloc o := options.read(words, "f,force b= B= orphan d,detach checkout lock reason= q,quiet track: guess-remote", ADD)
+    if o.b != none and o.B != none or (o.detach == true and (o.b != none or o.B != none)) { say.die("options '-b', '-B', and '--detach' cannot be used together") }
+    if o.detach == true and o.orphan == true { say.die("options '--orphan' and '--detach' cannot be used together") }
+    if o.orphan == true and o.track != none { say.die("options '--orphan' and '--track' cannot be used together") }
+    if o.orphan == true and o.checkout == false { say.die("'--orphan' and '--no-checkout' cannot be used together") }
+    if o.orphan == true and length(o.rest) == 2 { say.die("'--orphan' and '<commit-ish>' cannot be used together") }
+    if o.reason != none and o.lock != true { say.die("the option '--reason' requires '--lock'") }
+    if length(o.rest) < 1 or length(o.rest) > 2 { say.usage(options.shown(ADD)) }
+    alloc path := from_here(o.rest[0])
+    alloc start := length(o.rest) == 2 ? o.rest[1] : "HEAD"
+    if start == "-" { start := "@{-1}" }
+    alloc branch := o.b ?? o.B
+    alloc plain := branch == none and o.detach != true
+    alloc force := options.count(o, "force")
+    alloc orphan := o.orphan == true
+    if branch != none { branching.check_name(branch) }
+    if o.B != none and force == 0 { unused(o.B) }
+    if orphan {
+        if branch == none { branch := repo.last_part(path) }
+    } elif length(o.rest) < 2 {
+        alloc found := none
+        if plain {
+            alloc name := repo.last_part(path)
+            if refs.id("refs/heads/" + name) != none { found := name } else {
+                branch := name
+                if o.guess_remote ?? config.yes("worktree.guessremote", false) { found := far(name) }
+            }
+        }
+        if found != none { start := found } else { orphan := nothing_yet(force > 0, o.track != none) }
+    } elif plain and is_commit(start) == none {
+        alloc found := far(start)
+        if found != none {
+            branch := start
+            start := found
+        }
+    }
+    if not orphan and is_commit(start) == none {
+        if length(o.rest) < 2 { say.hint("For a work folder with a new branch that has no commits yet:\n\n    git worktree add --orphan " + (branch == none ? "" : f"-b {branch} ") + o.rest[0] + "\n") }
+        say.die(f"invalid reference: {start}")
+    }
+    if o.quiet != true { say.err(f"Preparing worktree ({what(start, branch, o.B != none, o.detach == true)})\n") }
+    free_place(path, o.rest[0], force, "add")
+    if orphan {
+        branching.check_name(branch)
+        if refs.exists("refs/heads/" + branch) and o.B == none { say.die(f"a branch named '{branch}' already exists") }
+    } elif branch != none {
+        cmd.flush()
+        alloc more := [*(o.B == none ? [] : ["--force"]), *(o.quiet == true ? ["--quiet"] : []), *(o.track == none ? [] : [o.track == false ? "--no-track" : o.track == true ? "--track" : f"--track={o.track}"])]
+        if process.run([executable_path(), "branch", *more, branch, start], {stdout: ">>/dev/fd/1", stderr: ">>/dev/fd/2"}).code != 0 { say.leave(255) }
+    } elif o.track != none { say.die("--[no-]track can only be used if a new branch is created") }
+    alloc full := "refs/heads/" + (branch ?? start)
+    if o.detach == true or (not orphan and refs.id(full) == none) { full := none }
+    if full != none and force == 0 and not orphan { unused(refs.short(full)) }
+    make(path, o.rest[0], {branch: full, id: orphan ? none : is_commit(branch ?? start), quiet: o.quiet == true, files: o.checkout != false and not orphan, lock: o.lock == true ? o.reason ?? "added with --lock" : none})
+}
+
+proc is_commit(text) {
+    alloc r := names.look(text, "commit")
+    return r == none ? none : names.peel(r.id, "commit")
+}
+
+proc unused(name) {
+    alloc user := worktrees.user_of("refs/heads/" + name, false)
+    if user != none { say.die(f"'{name}' is already used by worktree at '{user}'") }
+}
+
+proc far(name) {
+    alloc r := branching.elsewhere(name)
+    return r == none ? none : refs.short(r.ref)
+}
+
+proc what(start, branch, again, detached) {
+    if branch != none {
+        alloc old := again ? refs.id("refs/heads/" + branch) : none
+        return old == none ? f"new branch '{branch}'" : f"resetting branch '{branch}'; was at {names.short(old)}"
+    }
+    if not detached and refs.id("refs/heads/" + start) != none { return f"checking out '{start}'" }
+    return f"detached HEAD {names.short(is_commit(start))}"
+}
+
+# Whether there is no commit yet that a branch could begin with.
+proc nothing_yet(force, follows) {
+    if refs.id("HEAD") != none or length(refs.list("refs/heads/")) > 0 { return false }
+    if follows { say.die("options '--orphan' and '--track' cannot be used together") }
+    if length(refs.list("refs/remotes/")) == 0 and length(config.parts("remote")) > 0 and not force {
+        say.die("there are no commits here, but there is a remote. Fetch from it first,\nor use 'add -f' to begin without it")
+    }
+    if length(refs.list("refs/remotes/")) > 0 { return false }
+    say.err("No possible source branch, inferring '--orphan'\n")
+    return true
+}
+
+# The end, unless there may be a work folder at a path.
+proc free_place(path, shown, force, verb) {
+    if file_exists(path) { if not is_dir(path) or length(read_dir(path)) > 0 { say.die(f"'{shown}' already exists") } }
+    for w in worktrees.all() {
+        if w.path != repo.real(path) { continue }
+        if w.name != "" and force > (w.locked == none ? 0 : 1) {
+            clear(w)
+            return none
+        }
+        if w.locked != none { say.die(f"'{shown}' is a missing but locked worktree;\n'{verb} -f -f' takes its place, 'unlock' and then 'prune' or 'remove' forgets it") }
+        say.die(f"'{shown}' is a missing but already registered worktree;\n'{verb} -f' takes its place, 'prune' or 'remove' forgets it")
+    }
+}
+
+# `o`: {branch: the whole name or none, id: the commit or none, quiet, files, lock}
+proc make(path, shown, o) {
+    alloc top := worktrees.admin()
+    if not is_dir(top) { make_dir(top) }
+    alloc name := folder_name(repo.last_part(path))
+    alloc n := 0
+    alloc dir := none
+    loop dir == none {
+        alloc at := f"{top}/{name}" + (n == 0 ? "" : f"{n}")
+        if not file_exists(at) { try {
+            make_dir(at)
+            dir := at
+        } except e { if not file_exists(at) { raise(e) } } }
+        n += 1
+    }
+    # so that nobody tidies it away before it is ready
+    locks.plain(dir + "/locked", "initializing\n")
+    alloc made := not file_exists(path)
+    try {
+        make_dir(path)
+        alloc whole := repo.real(path)
+        locks.plain(dir + "/gitdir", whole + "/.git\n")
+        locks.plain(whole + "/.git", f"gitdir: {dir}\n")
+        locks.plain(dir + "/commondir", "../..\n")
+        locks.plain(dir + "/HEAD", ids.NONE + "\n")
+        if config.yes("extensions.worktreeconfig", false) { take_settings(dir) }
+        alloc head := f"worktrees/{repo.last_part(dir)}/HEAD"
+        if o.branch != none { refs.point(head, o.branch, none) } else { locks.plain(dir + "/HEAD", o.id + "\n") }
+        if o.id != none { refs.note(head, ids.NONE, o.id, "") }
+        alloc about := {dir: whole, env: {GIT_DIR: dir, GIT_WORK_TREE: whole, GIT_INDEX_FILE: none}, stdout: ">>/dev/fd/1", stderr: ">>/dev/fd/2"}
+        alloc free := {dir: whole, env: {GIT_DIR: none, GIT_WORK_TREE: none, GIT_INDEX_FILE: none}, stdout: ">>/dev/fd/2", stderr: ">>/dev/fd/2"}
+        cmd.flush()
+        if o.files {
+            if process.run([executable_path(), "reset", "--hard", *(o.quiet ? ["--quiet"] : [])], about).code != 0 { raise("the files could not be written") }
+        }
+        locks.plain(dir + "/locked", o.lock == none ? "" : o.lock == "" ? "" : o.lock + "\n")
+        if o.lock == none { file_remove(dir + "/locked") }
+        if o.files {
+            alloc hook := hooks.find("post-checkout")
+            if hook != none { cmd.st.code := process.run([hook, ids.NONE, o.id, "1"], free).code }
+        }
+    } except e {
+        # half a work folder is of no use
+        if is_dir(dir) { files.remove_tree(dir) }
+        if made and is_dir(path) { files.remove_tree(path) } elif file_exists(path + "/.git") { file_remove(path + "/.git") }
+        say.die(f"could not make '{shown}': {cmd.why(e)}")
+    }
+}
+
+# A name that may be part of the name of a branch.
+proc folder_name(text) {
+    alloc out := ""
+    for i, c in text {
+        alloc bad := c <= " " or c == "\x7f" or c in ["~", "^", ":", "?", "*", "[", "\\"] or (c == "." and (i == 0 or text[i - 1:i] == ".")) or (c == "{" and i > 0 and text[i - 1:i] == "@")
+        out += bad ? "-" : c
+    }
+    if length(out) > 5 and out[length(out) - 5:] == ".lock" { out := out[:length(out) - 5] + "-lock" }
+    if out != "" and out[length(out) - 1] == "." { out := out[:length(out) - 1] + "-" }
+    return out == "" ? "worktree" : out
+}
+
+# With extensions.worktreeConfig each work folder has settings of its own; a
+# new one begins with those of this one, but not with where its files are.
+proc take_settings(dir) {
+    alloc from := repo.st.dir + "/config.worktree"
+    if file_exists(from) {
+        alloc to := dir + "/config.worktree"
+        locks.plain(to, read_file(from))
+        config.unset(to, "core.worktree", none)
+        config.unset(to, "core.bare", none)
+    }
+    if file_exists(repo.st.dir + "/info/sparse-checkout") {
+        make_dir(dir + "/info")
+        locks.plain(dir + "/info/sparse-checkout", read_file(repo.st.dir + "/info/sparse-checkout"))
+    }
+}
+
+# --- which there are ------------------------------------------------------------------------------------------
+
+proc list(words) {
+    alloc o := options.read(words, "porcelain v,verbose expire= z", LIST)
+    if length(o.rest) > 0 { say.usage(options.shown(LIST)) }
+    if o.verbose == true and o.porcelain == true { say.die("options '--verbose' and '--porcelain' cannot be used together") }
+    if o.z == true and o.porcelain != true { say.die("the option '-z' requires '--porcelain'") }
+    alloc limit := o.expire == none ? worktrees.FAR : dates.limit(o.expire) // 1000
+    alloc all := worktrees.all()
+    for w in all { if w.gone != none and o.expire != none { w.gone := worktrees.lost(w.name, limit) } }
+    if o.porcelain == true {
+        alloc end := o.z == true ? "\0" : "\n"
+        proc said(text) { return o.z == true ? text : patch.name(text) }
+        for w in all {
+            alloc text := f"worktree {w.path}{end}"
+            if w.bare { text += "bare" + end } else {
+                text += f"HEAD {w.id ?? ids.NONE}{end}"
+                text += (w.ref == none ? "detached" : "branch " + w.ref) + end
+            }
+            if w.locked != none { text += "locked" + (w.locked == "" ? "" : " " + said(w.locked)) + end }
+            if w.gone != none { text += "prunable " + w.gone + end }
+            cmd.text(text + end)
+        }
+        return none
+    }
+    alloc wide := 0
+    for w in all { if length(w.path) > wide { wide := length(w.path) } }
+    alloc ids_wide := 0
+    alloc shorts := [w.id == none ? "0000000" : names.short(w.id) for w in all]
+    for s in shorts { if length(s) > ids_wide { ids_wide := length(s) } }
+    for i, w in all {
+        alloc text := w.path + blanks(wide - length(w.path) + 2)
+        if w.bare { text += "(bare)" } else {
+            text += shorts[i] + blanks(ids_wide - length(shorts[i]) + 1)
+            text += w.ref == none ? "(detached HEAD)" : f"[{refs.short(w.ref)}]"
+        }
+        proc more(word, why) { return o.verbose == true and why != "" ? f"\n\t{word}: {why}" : " " + word }
+        if w.locked != none { text += more("locked", w.locked) }
+        if w.gone != none { text += more("prunable", w.gone) }
+        cmd.line(text)
+    }
+}
+
+proc blanks(n) { return list_join(list_repeat(" ", n), "") }
+
+# --- what happens to one --------------------------------------------------------------------------------------
+
+# The one that the user means: by its path, or by the end of its path when
+# only one ends like that.
+proc meant(word) {
+    alloc all := worktrees.all()
+    alloc found := []
+    for w in all { if length(w.path) > length(word) and w.path[length(w.path) - length(word) - 1:] == "/" + word { append(found, w) } }
+    if length(found) == 1 { return found[0] }
+    alloc path := repo.real(from_here(word))
+    for w in all { if w.path == path or repo.real(w.path) == path { return w } }
+    return none
+}
+
+# The same for a command that needs another one than the first.
+proc other(word) {
+    alloc w := meant(word)
+    if w == none { say.die(f"'{word}' is not a working tree") }
+    if w.name == "" { say.die(f"'{word}' is a main working tree") }
+    return w
+}
+
+proc lock(words) {
+    alloc o := options.read(words, "reason=", LOCK)
+    if length(o.rest) != 1 { say.usage(options.shown(LOCK)) }
+    alloc w := lockable(o.rest[0])
+    if w.locked != none { say.die(f"'{o.rest[0]}' is already locked" + (w.locked == "" ? "" : f", reason: {w.locked}")) }
+    alloc why := o.reason ?? ""
+    locks.plain(w.dir + "/locked", why == "" ? "" : why + "\n")
+}
+
+proc lockable(word) {
+    alloc w := meant(word)
+    if w == none { say.die(f"'{word}' is not a working tree") }
+    if w.name == "" { say.die("The main working tree cannot be locked or unlocked") }
+    return w
+}
+
+proc unlock(words) {
+    alloc o := options.read(words, "", UNLOCK)
+    if length(o.rest) != 1 { say.usage(options.shown(UNLOCK)) }
+    alloc w := lockable(o.rest[0])
+    if w.locked == none { say.die(f"'{o.rest[0]}' is not locked") }
+    file_remove(w.dir + "/locked")
+}
+
+proc need_unlocked(w, force, verb) {
+    if w.locked == none or force > 1 { return none }
+    say.die(f"cannot {verb} a locked working tree" + (w.locked == "" ? ";" : f", lock reason: {w.locked}") + f"\nuse '{verb} -f -f' to override or unlock first")
+}
+
+# Whether the folder and what is kept about it lead to each other. `missing`
+# says that the folder may be gone.
+proc need_whole(w, verb, missing) {
+    alloc why := none
+    alloc file := w.path + "/.git"
+    if not file_exists(w.path) { if not missing { why := f"'{w.path}' does not exist" } } elif not file_exists(file) { why := f"'{file}' does not exist" } elif is_dir(file) { why := f"'{file}' is not a .git file" } else {
+        alloc to := worktrees.content(file)
+        if to[:8] != "gitdir: " { why := f"'{file}' is not a .git file" } else {
+            alloc at := to[8:]
+            if repo.real(at[:1] == "/" ? at : w.path + "/" + at) != repo.real(w.dir) { why := f"'{w.path}' does not point back to '{w.dir}'" }
+        }
+    }
+    if why != none { say.die(f"validation failed, cannot {verb} working tree: {why}") }
+}
+
+proc need_no_inner(w) {
+    alloc bad := false
+    if is_dir(w.dir + "/modules") { bad := length(read_dir(w.dir + "/modules")) > 0 }
+    if not bad and file_exists(w.dir + "/index") {
+        index.load_from(w.dir + "/index")
+        for e in index.list() { if e.mode == modes.OTHER { bad := true } }
+        index.forget()
+    }
+    if bad { say.die("working trees containing submodules cannot be moved or removed") }
+}
+
+proc move(words) {
+    alloc o := options.read(words, "f,force", MOVE)
+    if length(o.rest) != 2 { say.usage(options.shown(MOVE)) }
+    alloc w := other(o.rest[0])
+    alloc to := from_here(o.rest[1])
+    if is_dir(to) { to := to + "/" + repo.last_part(w.path) }
+    alloc force := options.count(o, "force")
+    if file_exists(to) { say.die(f"target '{to}' already exists") }
+    free_place(to, o.rest[1], force, "move")
+    need_no_inner(w)
+    need_unlocked(w, force, "move")
+    need_whole(w, "move", false)
+    try { file_rename(w.path, to) } except e { say.die(f"failed to move '{w.path}' to '{to}': {cmd.why(e)}") }
+    locks.plain(w.dir + "/gitdir", repo.real(to) + "/.git\n")
+}
+
+proc remove(words) {
+    alloc o := options.read(words, "f,force", REMOVE)
+    if length(o.rest) != 1 { say.usage(options.shown(REMOVE)) }
+    alloc w := other(o.rest[0])
+    alloc force := options.count(o, "force")
+    need_unlocked(w, force, "remove")
+    need_whole(w, "remove", true)
+    if file_exists(w.path) {
+        if force == 0 {
+            need_no_inner(w)
+            alloc r := process.run([executable_path(), "status", "--porcelain", "--ignore-submodules=none"], {dir: w.path, env: {GIT_DIR: w.path + "/.git", GIT_WORK_TREE: w.path, GIT_INDEX_FILE: none}})
+            if r.code != 0 { say.die(f"failed to run 'git status' on '{o.rest[0]}'") }
+            if r.stdout != "" { say.die(f"'{o.rest[0]}' contains modified or untracked files, use --force to delete it") }
+        }
+        try { files.remove_tree(w.path) } except e {
+            say.error(f"failed to delete '{w.path}': {cmd.why(e)}")
+            cmd.st.code := 255
+        }
+    }
+    clear(w)
+}
+
+# Forgets one.
+proc clear(w) {
+    try { files.remove_tree(w.dir) } except e {
+        say.error(f"failed to delete '{w.dir}': {cmd.why(e)}")
+        cmd.st.code := 255
+    }
+    try { if length(read_dir(worktrees.admin())) == 0 { remove_dir(worktrees.admin()) } } except e { }
+}
+
+proc prune(words) {
+    alloc o := options.read(words, "n,dry-run v,verbose expire=", PRUNE)
+    if length(o.rest) > 0 { say.usage(options.shown(PRUNE)) }
+    clear_lost(o.expire == none ? worktrees.FAR : dates.limit(o.expire) // 1000, o.dry_run == true, o.verbose == true or o.dry_run == true)
+}
+
+proc clear_lost(limit, dry, tell) {
+    if not is_dir(worktrees.admin()) { return none }
+    proc drop(name, why) {
+        if tell { say.err(f"Removing worktrees/{name}: {why}\n") }
+        if not dry { clear({dir: worktrees.admin() + "/" + name}) }
+    }
+    alloc paths := {}
+    paths[worktrees.main_one().path] := ""
+    alloc list := cmd.sorted(read_dir(worktrees.admin()), proc(a, b) { return a < b })
+    for name in list {
+        alloc why := worktrees.lost(name, limit)
+        if why != none {
+            drop(name, why)
+            continue
+        }
+        # two that say that they are the same folder
+        alloc path := repo.above(worktrees.content(f"{worktrees.admin()}/{name}/gitdir") ?? "/")
+        if has_key(paths, path) { if not file_exists(f"{worktrees.admin()}/{name}/locked") { drop(name, paths[path] == "" ? "duplicate of main working tree" : "duplicate entry") } } else { paths[path] := name }
+    }
+}
+
+# --- after somebody moved things ------------------------------------------------------------------------------
+
+# A folder that was moved knows where the repository is, and the other way round.
+proc repair(words) {
+    alloc o := options.read(words, "", REPAIR)
+    proc tell(path, what) { say.err(f"repair: {what}: {path}\n") }
+    for word in (length(o.rest) == 0 ? ["."] : o.rest) {
+        alloc path := repo.real(from_here(word))
+        if path == worktrees.main_one().path { continue }
+        if not file_exists(path) {
+            say.error(f"not a valid path: {word}")
+            cmd.st.code := 1
+            continue
+        }
+        alloc file := path + "/.git"
+        if length(o.rest) == 0 and not file_exists(file) { continue }
+        alloc why := none
+        if not file_exists(file) { why := ".git is not a file" } elif is_dir(file) { why := ".git is not a file" }
+        alloc text := why == none ? worktrees.content(file) : ""
+        if why == none and text[:8] != "gitdir: " { why := ".git file broken" }
+        alloc dir := none
+        if why == none {
+            dir := text[8:]
+            if dir[:1] != "/" { dir := path + "/" + dir }
+            # the repository was moved too: the name of the folder tells which it is
+            if not is_dir(dir) { dir := worktrees.admin() + "/" + repo.last_part(dir) }
+            if not is_dir(dir) or not file_exists(dir + "/commondir") { why := ".git file broken" }
+        }
+        if why != none {
+            say.error(f"unable to locate repository; {why}: {file}")
+            cmd.st.code := 1
+            continue
+        }
+        dir := repo.real(dir)
+        alloc now := worktrees.content(dir + "/gitdir")
+        if now == file { continue }
+        tell(dir + "/gitdir", now == none ? "gitdir unreadable" : "gitdir incorrect")
+        locks.plain(dir + "/gitdir", file + "\n")
+    }
+    if not is_dir(worktrees.admin()) { return none }
+    for name in read_dir(worktrees.admin()) {
+        alloc dir := worktrees.admin() + "/" + name
+        alloc file := worktrees.content(dir + "/gitdir")
+        if file == none or file == "" { continue }
+        alloc path := repo.above(file)
+        if not file_exists(path) { continue }
+        if not is_dir(path) or is_dir(file) {
+            say.error(f"{is_dir(path) ? ".git is not a file" : "not a directory"}: {path}")
+            cmd.st.code := 1
+            continue
+        }
+        alloc text := worktrees.content(file)
+        if text != none and text[:8] == "gitdir: " {
+            alloc to := text[8:]
+            if to[:1] != "/" { to := path + "/" + to }
+            if is_dir(to) and repo.real(to) == repo.real(dir) { continue }
+            if is_dir(to) { tell(path, ".git file incorrect") } else { tell(path, ".git file broken") }
+        } else { tell(path, ".git file broken") }
+        locks.plain(file, f"gitdir: {dir}\n")
+    }
+}

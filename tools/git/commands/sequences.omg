@@ -1,0 +1,374 @@
+;;;omg
+
+# tools/git/commands/sequences.omg: cherry-pick and revert
+#
+# Several commits at once are a list of things to do, .git/sequencer/todo. The
+# first line is the one that is being worked on; when it cannot go on by
+# itself, the list stays until --continue, --skip, --abort or --quit.
+
+import "../../unix/lib/cmd.omg" as cmd
+import "../commits.omg" as commits
+import "../committing.omg" as committing
+import "../config.omg" as config
+import "../index.omg" as index
+import "../locks.omg" as locks
+import "../names.omg" as names
+import "../options.omg" as options
+import "../refs.omg" as refs
+import "../repo.omg" as repo
+import "../say.omg" as say
+import "../sequence.omg" as sequence
+import "../status.omg" as status
+import "../store.omg" as store
+import "basics.omg" as basics
+import "history.omg" as history
+import "joining.omg" as joining
+import "moving.omg" as moving
+
+alloc PICK := "cherry-pick [--edit] [-n] [-m <parent-number>] [-s] [-x] [--ff]
+                [-S[<keyid>]] <commit>...
+cherry-pick (--continue | --skip | --abort | --quit)"
+alloc REVERT := "revert [--[no-]edit] [-n] [-m <parent-number>] [-s] [-S[<keyid>]] <commit>...
+revert (--continue | --skip | --abort | --quit)"
+alloc COMMON := "n,no-commit e,edit s,signoff m,mainline= S,gpg-sign: rerere-autoupdate strategy= X,strategy-option= cleanup= quit continue abort skip"
+# what chooses commits, without the letters that mean something else here
+alloc CHOICE := "max-count= skip-commits= since= after= until= before= max-age= min-age= author= committer= grep= all-match invert-grep i,regexp-ignore-case E,extended-regexp basic-regexp " +
+    "F,fixed-strings P,perl-regexp merges min-parents= max-parents= first-parent topo-order date-order author-date-order reverse all reflog single-worktree branches: tags: remotes: glob= exclude= not " +
+    "full-history dense sparse show-pulls remove-empty simplify-merges simplify-by-decoration parents children left-right left-only right-only ancestry-path: cherry-pick cherry-mark cherry boundary walk: ignore-missing stdin"
+
+alloc DIR := "sequencer"
+
+proc cherry_pick(words) { start("cherry-pick", words, options.read(words, f"{COMMON} x r ff allow-empty allow-empty-message keep-redundant-commits {CHOICE}", PICK), PICK) }
+
+proc revert(words) { start("revert", words, options.read(words, f"{COMMON} reference {CHOICE}", REVERT), REVERT) }
+
+proc fail(action) { say.die(f"{action} failed") }
+
+proc start(action, words, o, usage) {
+    repo.need_work()
+    alloc verb := none
+    for name in ["quit", "continue", "abort", "skip"] { if o[name] == true {
+        if verb != none {
+            say.error(f"--{verb} is incompatible with --{name}")
+            say.leave(129)
+        }
+        verb := name
+    } }
+    if verb != none {
+        for name in ["no-commit", "signoff", "mainline", "strategy", "strategy-option", "x", "ff"] {
+            for g in o.given { if g[0] == name and g[1] != false { say.die(f"{action}: --{name} cannot be used with --{verb}") } }
+        }
+        if length(o.rest) > 0 { say.usage(options.shown(usage)) }
+    }
+    if o.gpg_sign != none and o.gpg_sign != false { say.die("signing commits is not there") }
+    if o.mainline != none { if not names.is_number(o.mainline) or int(o.mainline) < 1 {
+        say.error("option `mainline' expects a number greater than zero")
+        say.leave(129)
+    } }
+    alloc how := sequence.usual(action)
+    how.commit := o.no_commit != true
+    how.signoff := o.signoff == true
+    if o.mainline != none { how.parent := int(o.mainline) }
+    how.cleanup := o.cleanup
+    how.solve := o.rerere_autoupdate
+    if o.cleanup != none and not (o.cleanup in ["default", "strip", "whitespace", "verbatim", "scissors"]) { say.die(f"Invalid cleanup mode {o.cleanup}") }
+    how.program := o.strategy ?? "ort"
+    how.settings := options.all(o, "strategy-option")
+    how.said := o.edit
+    if action == "revert" {
+        how.short := o.reference ?? config.yes("revert.reference", false)
+        # the reason belongs into it, and only the user knows that
+        how.edit := o.edit ?? cmd.is_terminal(0)
+    } else {
+        how.edit := o.edit == true
+        how.origin := o.x == true
+        how.forward := o.ff == true
+        how.empty := o.allow_empty == true or o.keep_redundant_commits == true
+        how.keep := o.keep_redundant_commits == true
+        how.nameless := o.allow_empty_message == true
+        if how.forward { for [name, given] in [["signoff", how.signoff], ["no-commit", not how.commit], ["x", how.origin], ["edit", how.edit]] { if given {
+            say.die(f"cherry-pick: {name == "x" ? "-x" : "--" + name} cannot be used with --ff")
+        } } }
+    }
+    use(how)
+    match verb ?? "" {
+        case "quit" {
+            committing.clear_list()
+            committing.clear_merge(true)
+        }
+        case "continue" { go_on(how) }
+        case "abort" { abort(how) }
+        case "skip" { skip(how) }
+        else {
+            if length(o.rest) == 0 and o.all != true and o.branches == none and o.stdin != true { say.usage(options.shown(usage)) }
+            alloc [list, single] := chosen(action, o)
+            if single { one([action == "revert" ? "revert" : "pick", list[0]], how) } else { several(list, how) }
+        }
+    }
+}
+
+# The settings of the merge that were asked for.
+proc use(how) {
+    joining.choose(how.how, how.settings)
+    if not (how.program in ["ort", "recursive", "resolve"]) { say.die(f"the strategy {how.program} is not there") }
+}
+
+# The commits that the words mean, in the order in which they are taken, and
+# whether it is just one.
+proc chosen(action, o) {
+    index.load()
+    if length(index.merging()) > 0 {
+        sequence.is_clean({action: action}, "")
+        fail(action)
+    }
+    for w in o.rest {
+        alloc id := str_find(w, "..") < 0 and w[:1] != "^" ? names.find(w, "") : none
+        if id == none { continue }
+        alloc c := names.peel(id, "commit")
+        if c == none {
+            say.error(f"{w}: can't {action} a {store.kind(id)}")
+            fail(action)
+        }
+    }
+    alloc bare := length(o.rest) == 1 and length([g for g in o.given if has_key(CHOICES, g[0])]) == 0
+    o.skip := o.skip_commits
+    o.dash := length(o.rest)
+    alloc [walker, _] := history.walk_for(o, [], none)
+    alloc list := []
+    if walker.any_not or not bare and length([g for g in o.given if has_key(CHOICES, g[0]) and g[0] in ["all", "branches", "tags", "remotes", "glob"]]) > 0 {
+        loop true {
+            alloc c := walker.next()
+            if c == none { break }
+            append(list, c.id)
+        }
+        # what is taken over goes from the oldest on, what is taken back from the newest
+        if action != "revert" { list := [list[length(list) - 1 - i] for i in 0..length(list)] }
+        bare := false
+    } else {
+        for id in walker.starts {
+            alloc c := commits.read(id)
+            alloc n := length(c.parents)
+            if walker.o.least_parents > n or walker.o.most_parents >= 0 and walker.o.most_parents < n { continue }
+            append(list, id)
+        }
+    }
+    if length(list) == 0 {
+        say.error("empty commit set passed")
+        fail(action)
+    }
+    return [list, bare]
+}
+
+alloc CHOICES := {[store.split(store.split(w, "=")[0], ":")[0]]: true for w in store.split(CHOICE, " ")}
+
+# --- one after the other ---------------------------------------------------------------------------
+
+# Does one thing. It does not come back when the user has to go on.
+proc one(step, how) {
+    alloc r := sequence.take(step[0], step[1], how)
+    if r.how != "wrong" { note_place() }
+    match r.how {
+        case "wrong" { fail(how.action) }
+        case "conflict" { say.leave(1) }
+        case "edit" { finish(how, r["empty"] ? ["--allow-empty", "--edit"] : ["--edit"]) }
+        case "empty" { finish(how, ["--no-edit"]) }
+        case "nameless" { finish(how, ["--no-edit"]) }
+        else { }
+    }
+}
+
+# Lets the command "commit" make it, which asks the user, or says why not.
+proc finish(how, words) {
+    committing.st.action := how.action
+    if how.cleanup != none { append(words, "--cleanup=" + how.cleanup) }
+    if how.nameless { append(words, "--allow-empty-message") }
+    index.forget()
+    basics.commit(["-n", *words])
+    committing.st.action := none
+}
+
+proc file(name) { return repo.file(DIR + "/" + name) }
+proc is_going_on() { return file_exists(file("todo")) }
+
+proc several(list, how) {
+    if is_going_on() {
+        alloc doing := status.first_line(DIR + "/todo")[:4] == "pick" ? "cherry-pick" : "revert"
+        say.error(f"{doing} is already in progress")
+        if config.yes("advice.sequencerinuse", true) { say.hint(f"try \"git {doing} (--continue | {status.has("CHERRY_PICK_HEAD") or status.has("REVERT_HEAD") ? "--skip | " : ""}--abort | --quit)\"") }
+        fail(how.action)
+    }
+    alloc head := refs.id("HEAD")
+    if head == none {
+        say.error(how.action == "revert" ? "can't revert as initial commit" : "can't cherry-pick into empty head")
+        fail(how.action)
+    }
+    if not is_dir(repo.file(DIR)) { make_dir(repo.file(DIR)) }
+    locks.plain(file("head"), head + "\n")
+    keep_options(how)
+    note_place()
+    alloc verb := how.action == "revert" ? "revert" : "pick"
+    work_off([[verb, id] for id in list], how)
+}
+
+proc work_off(steps, how) {
+    for i, step in steps {
+        keep_steps(steps[i:])
+        one(step, how)
+        note_place()
+    }
+    committing.clear_list()
+}
+
+proc keep_steps(steps) {
+    alloc text := ""
+    for step in steps { text += f"{step[0]} {names.short(step[1])} {commits.subject(commits.read(step[1]))}\n" }
+    locks.save(file("todo"), text)
+}
+
+proc read_steps(how) {
+    alloc out := []
+    for i, line in store.split(read_file(file("todo")), "\n") {
+        if line == "" or line[0] == "#" { continue }
+        alloc words := store.split(line, " ")
+        alloc kind := words[0] == "p" or words[0] == "pick" ? "pick" : words[0] == "revert" ? "revert" : none
+        alloc id := kind == none or length(words) < 2 ? none : names.find(words[1], "commit")
+        if id == none {
+            say.error(f"invalid line {i + 1}: {line}")
+            say.error(f"unusable instruction sheet: '{repo.relative_file(file("todo"))}'")
+            fail(how.action)
+        }
+        if (kind == "revert") != (how.action == "revert") {
+            say.error(f"cannot {how.action} during a {kind == "revert" ? "revert" : "cherry-pick"}.")
+            fail(how.action)
+        }
+        append(out, [kind, names.peel(id, "commit")])
+    }
+    return out
+}
+
+# Where HEAD was after the last one: --abort only goes back when it is there
+# still.
+proc note_place() { if is_dir(repo.file(DIR)) { locks.plain(file("abort-safety"), (refs.id("HEAD") ?? "") + "\n") } }
+
+proc keep_options(how) {
+    alloc path := file("opts")
+    proc put(name, value) { config.set(path, "options." + name, value, proc(old) { return false }) }
+    if not how.commit { put("no-commit", "true") }
+    if how.said != none { put("edit", how.said ? "true" : "false") }
+    if how.empty { put("allow-empty", "true") }
+    if how.nameless { put("allow-empty-message", "true") }
+    if how.keep { put("keep-redundant-commits", "true") }
+    if how.signoff { put("signoff", "true") }
+    if how.origin { put("record-origin", "true") }
+    if how.forward { put("allow-ff", "true") }
+    if how.parent != 0 { put("mainline", f"{how.parent}") }
+    if how.program != "ort" { put("strategy", how.program) }
+    for x in how.settings { put("strategy-option", x) }
+    if how.solve != none { put("allow-rerere-auto", how.solve ? "true" : "false") }
+    if how.cleanup != none { put("default-msg-cleanup", how.cleanup) }
+}
+
+proc read_options(how) {
+    if not file_exists(file("opts")) { return none }
+    for s in config.parse(read_file(file("opts")), file("opts")) {
+        alloc value := s.value
+        alloc yes := config.truth(value ?? "true") == true
+        match s.name {
+            case "options.no-commit" { how.commit := not yes }
+            case "options.edit" {
+                how.edit := yes
+                how.said := yes
+            }
+            case "options.allow-empty" { how.empty := yes }
+            case "options.allow-empty-message" { how.nameless := yes }
+            case "options.keep-redundant-commits" { how.keep := yes }
+            case "options.signoff" { how.signoff := yes }
+            case "options.record-origin" { how.origin := yes }
+            case "options.allow-ff" { how.forward := yes }
+            case "options.mainline" { how.parent := int(value) }
+            case "options.strategy" { how.program := value }
+            case "options.strategy-option" { append(how.settings, value) }
+            case "options.allow-rerere-auto" { how.solve := yes }
+            case "options.default-msg-cleanup" { how.cleanup := value }
+            else { }
+        }
+    }
+    use(how)
+}
+
+# --- going on --------------------------------------------------------------------------------------------
+
+proc is_marked() { return status.has("CHERRY_PICK_HEAD") or status.has("REVERT_HEAD") }
+
+proc none_going_on(how) {
+    say.error("no cherry-pick or revert in progress")
+    fail(how.action)
+}
+
+proc commit_marked(how) {
+    alloc edit := how.said ?? cmd.is_terminal(0)
+    # without the list of conflicts at the end of the message
+    committing.st.action := none
+    index.forget()
+    basics.commit(edit ? ["-n", "--edit"] : ["-n", "--no-edit", "--cleanup=strip"])
+}
+
+proc go_on(how) {
+    if not is_going_on() {
+        if not is_marked() { none_going_on(how) }
+        return commit_marked(how)
+    }
+    read_options(how)
+    alloc steps := read_steps(how)
+    if is_marked() { commit_marked(how) }
+    index.forget()
+    index.load()
+    if not sequence.is_clean(how, commits.read(refs.id("HEAD")).tree) { fail(how.action) }
+    note_place()
+    work_off(steps[1:], how)
+}
+
+# Whether HEAD is where the last thing has left it.
+proc is_in_place() { return status.first_line(DIR + "/abort-safety") == (refs.id("HEAD") ?? "") }
+
+proc skip(how) {
+    alloc mark := how.action == "revert" ? "REVERT_HEAD" : "CHERRY_PICK_HEAD"
+    if not status.has(mark) {
+        if not is_going_on() or (status.first_line(DIR + "/todo")[:4] == "pick") != (how.action == "cherry-pick") {
+            say.error(f"no {how.action} in progress")
+            fail(how.action)
+        }
+        if not is_in_place() {
+            say.error("there is nothing to skip")
+            if config.yes("advice.resolveconflict", true) { say.hint(f"have you committed already?\ntry \"git {how.action} --continue\"") }
+            fail(how.action)
+        }
+    }
+    go_back(refs.id("HEAD"))
+    if is_going_on() {
+        read_options(how)
+        alloc steps := read_steps(how)
+        note_place()
+        work_off(steps[1:], how)
+    }
+}
+
+# The files of a commit again, without what was begun.
+proc go_back(id) {
+    moving.reset(["--merge", id])
+    index.forget()
+}
+
+proc abort(how) {
+    if not file_exists(file("head")) {
+        if not is_marked() { none_going_on(how) }
+        if refs.id("HEAD") == none {
+            say.error("cannot abort from a branch yet to be born")
+            fail(how.action)
+        }
+        return go_back(refs.id("HEAD"))
+    }
+    alloc id := status.first_line(DIR + "/head")
+    if not is_in_place() { say.warning("You seem to have moved HEAD. Not rewinding, check your HEAD!") } else { go_back(id) }
+    committing.clear_list()
+}

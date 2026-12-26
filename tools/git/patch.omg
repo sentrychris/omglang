@@ -1,0 +1,1020 @@
+;;;omg
+
+# tools/git/patch.omg: changes as people read them, and as `patch` takes them
+
+import "../lib/deflate.omg" as deflate
+import "../lib/width.omg" as width
+import "../unix/lib/cmd.omg" as cmd
+import "../unix/lib/pattern.omg" as pattern
+import "attributes.omg" as attributes
+import "changes.omg" as changes
+import "colours.omg" as colours
+import "config.omg" as config
+import "delta.omg" as delta
+import "ids.omg" as ids
+import "languages.omg" as languages
+import "lines.omg" as lines
+import "modes.omg" as modes
+import "moves.omg" as moves
+import "names.omg" as names
+import "repo.omg" as repo
+import "say.omg" as say
+import "spaces.omg" as spaces
+import "store.omg" as store
+import "submodules.omg" as submodules
+import "trees.omg" as trees
+import "words.omg" as words
+
+# `space` says which white space counts: "" all, "w" none, "b" not how much,
+# "e" not at the end of a line, "c" not a return there.
+# The way to search for changed lines that somebody chose by name.
+proc way_of(name) {
+    match config.small(name) {
+        case "myers" { return "" }
+        case "default" { return "" }
+        case "minimal" { return "minimal" }
+        case "histogram" { return "histogram" }
+        case "patience" { return "patience" }
+    }
+    say.die("option diff-algorithm accepts \"myers\", \"minimal\", \"patience\" and \"histogram\"")
+}
+
+# How repositories inside of this one are shown: "short", "log" or "diff".
+proc inner_form(text, who) {
+    if text in ["short", "log", "diff"] { return text }
+    if who == "--submodule" { say.die(f"failed to parse --submodule option parameter: '{text}'") }
+    say.warning(f"Unknown value for '{who}' config variable: '{text}'")
+    return "short"
+}
+
+# Commands for scripts do not care for what somebody likes to read, and
+# patches for others look the same whoever sends them.
+alloc taste := {ignored: false, prefixes: true}
+
+proc wish(name, usual) { return taste.ignored ? usual : config.get(name, usual) }
+
+proc wished_count(name, usual) {
+    if taste.ignored { return usual }
+    alloc n := config.count(name, usual)
+    if n < 0 { say.die(f"unable to parse '{name}': it is less than nothing") }
+    return n
+}
+
+proc usual() {
+    alloc plain := taste.prefixes and config.truth(wish("diff.noprefix", "false")) == true
+    return {context: wished_count("diff.context", 3), between: wished_count("diff.interhunkcontext", 0), way: way_of(wish("diff.algorithm", "default")), space: "", blank_lines: true, by_indent: config.yes("diff.indentheuristic", true),
+        text: false, binary: false, whole_ids: false, before: plain ? "" : taste.prefixes ? wish("diff.srcprefix", "a/") : "a/", after: plain ? "" : taste.prefixes ? wish("diff.dstprefix", "b/") : "b/", function: false, words: "", word_kind: none,
+        inner: inner_form(wish("diff.submodule", "short"), "diff.submodule"), relative: none, swapped: false, no_old: false, only_new: false, ending: "\n", bars: wished_count("diff.statgraphwidth", 0), names: wished_count("diff.statnamewidth", 0), bare_blanks: config.yes("diff.suppressblankempty", false), careless: [], anchors: [], least: none, reverse: false, prefix: "", raw_whole: false, told: {}, all_paths: false, headings: true, places: true, find: none,
+        blanks_in: blanks_in(config.get("diff.wserrorhighlight", "default"))}
+}
+
+# In which lines mistakes with blanks are shown: "old,context", "all", "none".
+proc blanks_in(text) {
+    alloc out := []
+    for word in store.split(text, ",") {
+        match word {
+            case "none" { out := [] }
+            case "default" { out := ["new"] }
+            case "all" { out := ["new", "old", "context"] }
+            case "new" { append(out, word) }
+            case "old" { append(out, word) }
+            case "context" { append(out, word) }
+            else {
+                say.error(f"unknown value after ws-error-highlight={word}")
+                say.leave(129)
+            }
+        }
+    }
+    return out
+}
+
+# --- names -------------------------------------------------------------------------------
+
+alloc quoting := {all: none}
+
+# A name in quotes with \ in it when it has signs that would confuse; others
+# stay as they are.
+proc quoted(name, always) {
+    if quoting.all == none { quoting.all := config.yes("core.quotepath", true) }
+    alloc b := string_bytes(name)
+    alloc odd := false
+    for c in b { if c < 32 or c == 34 or c == 92 or c == 127 or (c > 127 and quoting.all) { odd := true } }
+    if not odd { return always ? f"\"{name}\"" : name }
+    alloc out := to_bytes([34])
+    alloc signs := {"7": 97, "8": 98, "9": 116, "10": 110, "11": 118, "12": 102, "13": 114, "34": 34, "92": 92}
+    for c in b {
+        if has_key(signs, f"{c}") {
+            append(out, 92)
+            append(out, signs[f"{c}"])
+        } elif c < 32 or c == 127 or (c > 127 and quoting.all) {
+            append(out, 92)
+            append(out, 48 + (c >> 6))
+            append(out, 48 + (c >> 3 & 7))
+            append(out, 48 + (c & 7))
+        } else {
+            append(out, c)
+        }
+    }
+    append(out, 34)
+    return bytes_to_string(out)
+}
+
+proc name(path) { return quoted(path, false) }
+
+# The other way round: "a\\303\\244" in quotes is a name with an umlaut. What
+# has no quotes stays as it is.
+proc unquoted(text) {
+    alloc b := string_bytes(text)
+    alloc n := length(b)
+    if n < 2 or b[0] != 34 { return text }
+    alloc out := to_bytes([])
+    alloc i := 1
+    loop i < n and b[i] != 34 {
+        if b[i] != 92 {
+            append(out, b[i])
+            i += 1
+            continue
+        }
+        i += 1
+        if i >= n { break }
+        if b[i] >= 48 and b[i] <= 51 and i + 2 < n {
+            append(out, (b[i] - 48) * 64 + (b[i + 1] - 48) * 8 + b[i + 2] - 48)
+            i += 3
+            continue
+        }
+        alloc at := str_find("abtnvfr", chr(b[i]))
+        append(out, at >= 0 ? 7 + at : b[i])
+        i += 1
+    }
+    return bytes_to_string(out)
+}
+
+# "a/" and a name, together in quotes.
+proc with(prefix, path, o) {
+    if o.relative != none { path := repo.relative(path, o.relative) }
+    return quoted(prefix + path, false)
+}
+
+proc id_text(id, o) { return o.whole_ids ? id : names.cut(id, o.least ?? names.least()) }
+
+# The same in raw lines, which commands for scripts give whole.
+proc raw_id(id, o) { return o.raw_whole and o.least == none ? id : names.cut(id, o.least ?? names.least()) }
+
+# --- lines ----------------------------------------------------------------------------------
+
+# The lines of a text, each with its end.
+proc split(b) {
+    alloc out := []
+    alloc n := length(b)
+    alloc from := 0
+    for i, c in b { if c == 10 {
+        append(out, b[from:i + 1])
+        from := i + 1
+    } }
+    if from < n { append(out, b[from:]) }
+    return out
+}
+
+proc is_space(c) { return c == 32 or (c >= 9 and c <= 13) }
+
+# What counts of a line.
+proc essence(b, space) {
+    if space == "" { return bytes_to_string(b) }
+    alloc n := length(b)
+    alloc end := n > 0 and b[n - 1] == 10 ? n - 1 : n
+    if space == "c" {
+        # only together with the end of the line, which does not count either
+        return bytes_to_string(b[:end > 0 and end < n and b[end - 1] == 13 ? end - 1 : end])
+    }
+    loop end > 0 and is_space(b[end - 1]) { end -= 1 }
+    if space == "e" { return bytes_to_string(b[:end]) }
+    alloc out := to_bytes([])
+    alloc gap := false
+    for i in 0..end {
+        if is_space(b[i]) { gap := true } else {
+            if gap and space == "b" { append(out, 32) }
+            gap := false
+            append(out, b[i])
+        }
+    }
+    return bytes_to_string(out)
+}
+
+# The changes between two texts that are given as lines.
+proc between(a, b, o) {
+    alloc known := {}
+    alloc lists := []
+    alloc next := 1
+    for text in [a, b] {
+        alloc list := []
+        for line in text {
+            alloc key := essence(line, o.space)
+            if has_key(known, key) { append(list, known[key]) } else {
+                known[key] := next
+                append(list, next)
+                next += 1
+            }
+        }
+        append(lists, list)
+    }
+    alloc bare := has_key(o, "context") and o.context == 0 and not o.function
+    alloc way := o.way
+    if way == "anchored" {
+        # the numbers of the lines that must not seem to move
+        way := {}
+        for i, line in a { for text in o.anchors { if line[:length(text)] == text { way[f"{lists[0][i]}"] := true } } }
+    }
+    alloc list := bare ? lines.bare_changes(lists[0], lists[1], a, b, way, o.by_indent) : lines.changes(lists[0], lists[1], a, b, way, o.by_indent)
+    if has_key(o, "blank_lines") and (not o.blank_lines or length(o.careless) > 0) { return marked(list, a, b, o) }
+    return list
+}
+
+# Marks the changes that do not count as `idle`: those of empty lines, and
+# those whose lines all fit one of the patterns of -I.
+proc marked(list, a, b, o) {
+    proc empty(line) { return o.space == "" ? length(line) <= 1 : is_blank(line) }
+    proc fits(line) {
+        alloc n := length(line)
+        if n > 0 and line[n - 1] == 10 { line := line[:n - 1] }
+        for re in o.careless { if pattern.found(re, line) { return true } }
+        return false
+    }
+    proc all(c, good) {
+        for i in c.a..c.a + c.gone { if not good(a[i]) { return false } }
+        for i in c.b..c.b + c.new { if not good(b[i]) { return false } }
+        return true
+    }
+    for c in list { if not o.blank_lines and all(c, empty) or length(o.careless) > 0 and all(c, fits) { c.idle := true } }
+    return list
+}
+
+proc gap(c, next) { return next.a - c.a - c.gone }
+
+proc is_binary(b) {
+    for c in b[:8000] { if c == 0 { return true } }
+    return false
+}
+
+proc is_blank(line) {
+    for c in line { if not is_space(c) { return false } }
+    return true
+}
+
+# Changes that stand near each other are shown together. Returns the first and
+# the last one of the next hunk from `at` on, or none. One that does not count
+# is only shown when it is near to another one, or between two others.
+proc next_hunk(list, at, o) {
+    alloc n := length(list)
+    alloc most := 2 * o.context + o.between
+    proc idle(c) { return has_key(c, "idle") }
+    # not before the last of those at the beginning that has nothing near behind
+    alloc first := at
+    loop first < n and idle(list[first]) {
+        first += 1
+        if first == n or gap(list[first - 1], list[first]) >= o.context { at := first }
+    }
+    if at >= n { return none }
+    # so far it goes for sure, and how many lines came since that do not count
+    alloc end := at
+    alloc passed := 0
+    for k in at + 1..n {
+        alloc c := list[k]
+        alloc near := gap(list[k - 1], c)
+        if near > most { break }
+        alloc close := near < o.context
+        if not close and end != k - 1 and gap(list[end], c) + passed > most { break }
+        if not idle(c) or close and end == k - 1 {
+            end := k
+            passed := 0
+        } else { passed += c.new }
+    }
+    return [at, end]
+}
+
+# All of them, as lists of changes.
+proc hunks(list, o) {
+    alloc out := []
+    alloc next := next_hunk(list, 0, o)
+    loop next != none {
+        append(out, list[next[0]:next[1] + 1])
+        next := next_hunk(list, next[1] + 1, o)
+    }
+    return out
+}
+
+# --- which proc a line is in ------------------------------------------------------------------
+
+alloc finders := {}
+
+# What is known about names of procs: {re, not} pairs of a setting, or none for
+# the usual, a line that begins with a letter.
+proc finder(path) {
+    alloc kind := attributes.get(path, "diff")
+    if type_of(kind) != 4 { return none }
+    if not has_key(finders, kind) {
+        alloc said := config.get(f"diff.{kind}.xfuncname", none)
+        alloc extended := said != none
+        said := said ?? config.get(f"diff.{kind}.funcname", none) ?? languages.of(kind)
+        if languages.of(kind) == said { extended := true }
+        finders[kind] := none
+        if said != none and said != "" {
+            finders[kind] := [{off: line[:1] == "!", re: pattern.compile([string_bytes(line[:1] == "!" ? line[1:] : line)], {extended: extended})} for line in store.split(said, "\n")]
+        }
+    }
+    return finders[kind]
+}
+
+# The text behind "@@" if this line names a proc, or none.
+proc heading(line, find) {
+    alloc n := length(line)
+    if n > 0 and line[n - 1] == 10 { n -= 1 }
+    if find == none {
+        if n == 0 { return none }
+        alloc c := line[0]
+        if not ((c >= 97 and c <= 122) or (c >= 65 and c <= 90) or c == 95 or c == 36) { return none }
+    } else {
+        line := line[:n]
+        alloc hit := false
+        for f in find {
+            alloc at := pattern.find(f.re, line, 0)
+            if at == none { continue }
+            if f.off { return none }
+            alloc parts := pattern.groups(f.re, line, at[0], at[1])
+            if length(parts) > 1 and parts[1] != none and parts[1][0] >= 0 { line := line[parts[1][0]:parts[1][1]] } else { line := line[at[0]:at[1]] }
+            n := length(line)
+            hit := true
+            break
+        }
+        if not hit { return none }
+    }
+    if n > 80 { n := 80 }
+    loop n > 0 and is_space(line[n - 1]) { n -= 1 }
+    return line[:n]
+}
+
+# --- writing them ---------------------------------------------------------------------------
+
+proc place(from, count) { return count == 1 ? f"{from}" : f"{count == 0 ? from - 1 : from},{count}" }
+
+# What stands in front of new, old and other lines, when it is not as usual.
+alloc fronts := {empty: false}
+
+proc write_with(new, old, context) {
+    for [usual, sign] in [["+", new], ["-", old], [" ", context]] { if sign != usual { fronts[usual] := sign } else { dict_delete(fronts, usual) } }
+}
+
+alloc NO_END := string_bytes("\\ No newline at end of file\n")
+
+# One line with its sign, and colours if there are any. `rules` are those of
+# spaces.omg if blanks that nobody meant are to be seen; `is_end` is for one
+# of the empty lines that a file has got at its end.
+proc put_line(sign, line, part, rules, is_end) {
+    if moves.st.looks { return moves.note(sign, line) }
+    if moves.st.tells { part := moves.part(sign, part) }
+    if has_key(fronts, sign) { sign := fronts[sign] }
+    if part == "diff.context" and length(line) == 1 and line[0] == 10 and fronts["empty"] == true { return cmd.put(line) }
+    alloc n := length(line)
+    alloc ends := n > 0 and line[n - 1] == 10
+    if not colours.is_on("diff") {
+        cmd.put(string_bytes(sign))
+        cmd.put(line)
+        if not ends { cmd.put(string_bytes("\n")) }
+    } else {
+        alloc end := ends ? n - 1 : n
+        # a return at the end is left as it is, unless it is one of the mistakes
+        if end > 0 and line[end - 1] == 13 and ends and (rules == none or rules.cr or is_end) { end -= 1 }
+        alloc colour := is_end ? colours.of("diff.whitespace") : colours.of(part)
+        if rules == none or is_end {
+            cmd.text(colour + sign)
+            cmd.put(line[:end])
+            cmd.text(colours.END)
+        } else {
+            cmd.text(colour + sign + colours.END)
+            put_marked(line[:end], colour, spaces.faults(line, rules))
+        }
+        cmd.put(line[end:])
+        if not ends { cmd.text("\n") }
+    }
+    if not ends { if colours.is_on("diff") { cmd.text(colours.of("diff.context") + "\\ No newline at end of file" + colours.END + "\n") } else { cmd.put(NO_END) } }
+}
+
+proc put_marked(line, colour, found) {
+    alloc at := 0
+    proc piece(sign, to) {
+        if to > at {
+            cmd.text(sign ?? "")
+            cmd.put(line[at:to])
+            if sign != none { cmd.text(colours.END) }
+        }
+        at := to > at ? to : at
+    }
+    for p in found.places { if p[0] < found.good {
+        piece(none, p[0])
+        piece(colours.of("diff.whitespace"), p[1])
+    } }
+    piece(none, found.begin)
+    piece(colour, found.good)
+    piece(colours.of("diff.whitespace"), length(line))
+}
+
+proc put_plain(sign, line) { put_line(sign, line, "diff.context", none, false) }
+
+proc has_heading(a, find, from, end) {
+    for i in from..end { if heading(a[i], find) != none { return true } }
+    return false
+}
+
+# The first line of the proc in which a change is, with what stands right
+# above it, if that is before `from`.
+proc begin_of_proc(c, a, b, find, from) {
+    alloc at := c.a
+    if at >= length(a) {
+        # whole procs at the end need nothing from above
+        if has_heading(b, find, c.b, length(b)) { return from }
+        at := length(a) - 1
+    }
+    loop at >= 0 and heading(a[at], find) == none { at -= 1 }
+    if at < 0 { return 0 }
+    loop at > 0 and not is_blank(a[at - 1]) and heading(a[at - 1], find) == none { at -= 1 }
+    return at < from ? at : from
+}
+
+# And the line behind it, if that is after `end`.
+proc end_of_proc(c, a, find, end) {
+    alloc at := c.a + c.gone
+    loop at < length(a) and heading(a[at], find) == none { at += 1 }
+    if at < length(a) { loop at > 0 and is_blank(a[at - 1]) { at -= 1 } }
+    return at > end ? at : end
+}
+
+# The hunks for two texts in lines.
+proc put_hunks(path, a, b, list, o) {
+    alloc find := o.find ?? finder(path)
+    alloc n := length(a)
+    alloc m := length(b)
+    alloc title := none
+    alloc looked := 0
+    alloc now := next_hunk(list, 0, o)
+    alloc shown := 0
+    alloc rules := spaces.rules(path)
+    alloc seen := {old: none, new: none, context: none}
+    fronts["empty"] := o.bare_blanks
+    for kind in o.blanks_in { seen[kind] := rules }
+    # from which line on an empty one is one too many at the end
+    alloc more := rules.last and colours.is_on("diff") ? spaces.empty_end(b) : 0
+    alloc before := more > 0 ? spaces.empty_end(a) : 0
+    alloc end_a := more > before ? n - before : n + 1
+    alloc end_new := more > before ? m - more : m + 1
+    loop now != none {
+        alloc first := list[now[0]]
+        alloc last := list[now[1]]
+        alloc from := first.a - o.context
+        alloc end := last.a + last.gone + o.context
+        if o.function {
+            from := begin_of_proc(first, a, b, find, from)
+            # changes that do not count are shown when they are in the same proc
+            loop now[0] > shown and list[now[0] - 1].a + list[now[0] - 1].gone > from {
+                now[0] -= 1
+                first := list[now[0]]
+                alloc top := begin_of_proc(first, a, b, find, first.a - o.context)
+                if top < from { from := top }
+            }
+            end := end_of_proc(last, a, find, end)
+            # and what else changes in the same proc
+            loop now[1] + 1 < length(list) {
+                alloc next := list[now[1] + 1]
+                alloc top := next.a < n ? next.a : n - 1
+                if top - o.context > end and has_heading(a, find, end + 1, top + 1) { break }
+                last := next
+                now[1] += 1
+                end := end_of_proc(last, a, find, last.a + last.gone + o.context)
+            }
+        }
+        alloc group := list[now[0]:now[1] + 1]
+        shown := now[1] + 1
+        now := next_hunk(list, now[1] + 1, o)
+        if from < 0 { from := 0 }
+        if end > n { end := n }
+        alloc shift := first.b - first.a
+        # a change before it that does not count can be missing here
+        alloc from_b := from + shift < 0 ? 0 : from + shift
+        alloc end_b := end + last.b + last.new - last.a - last.gone
+        alloc i := from - 1
+        loop o.headings and i >= looked {
+            alloc t := heading(a[i], find)
+            if t != none {
+                title := t
+                break
+            }
+            i -= 1
+        }
+        looked := from
+        if moves.st.looks { moves.gap() }
+        cmd.text(colours.paint("diff.frag", o.places ? f"@@ -{o.only_new ? "?,?" : place(from + 1, end - from)} +{place(from_b + 1, end_b - from_b)} @@" : "@@"))
+        if title != none and length(title) > 0 {
+            alloc off := colours.is_on("diff") ? colours.END : ""
+            cmd.text(colours.of("diff.context") + " " + off + colours.of("diff.func"))
+            cmd.put(title)
+            cmd.text(off)
+        }
+        cmd.text("\n")
+        if o.words != "" {
+            words.put_hunk(a, b, group, from_b, end_b, o)
+            continue
+        }
+        # lines that are the same are those of the new text, whatever blanks
+        # they had before
+        alloc at := from_b
+        for c in group {
+            for k in at..c.b { put_line(" ", b[k], "diff.context", seen.context, false) }
+            if not o.only_new { for k in c.a..c.a + c.gone { put_line("-", a[k], "diff.old", seen.old, false) } }
+            for k in c.b..c.b + c.new { put_line("+", b[k], "diff.new", seen.new, seen.new != none and k + 1 >= end_new and spaces.is_empty(b[k]) and c.a + c.gone - (end == from ? 1 : 0) >= end_a) }
+            at := c.b + c.new
+        }
+        for k in at..end_b { put_line(" ", b[k], "diff.context", seen.context, false) }
+    }
+}
+
+proc meta(text) { put_note(text, "diff.meta") }
+
+# A tab tells programs where a name with blanks ends.
+proc meta_name(sign, name, tab) { cmd.text(colours.paint("diff.meta", sign + name) + (tab ? "\t\n" : "\n")) }
+
+proc put_note(text, colour) { cmd.text(colours.paint(colour, text) + "\n") }
+
+# --- binary patches ---
+
+alloc SIGNS := string_bytes("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~")
+
+# The new content, or what makes it out of the old one if that is shorter.
+proc put_binary(b, old) {
+    alloc small := deflate.zlib(b)
+    alloc size := length(b)
+    alloc how := "literal"
+    if length(b) > 0 and length(old) > 0 {
+        alloc d := delta.between(delta.table(old), b, length(b))
+        if d != none {
+            alloc less := deflate.zlib(d)
+            if length(less) < length(small) {
+                small := less
+                size := length(d)
+                how := "delta"
+            }
+        }
+    }
+    small[1] := 1                      # the head that git writes
+    cmd.text(f"{how} {size}\n")
+    alloc at := 0
+    loop at < length(small) {
+        alloc piece := small[at:at + 52]
+        at += 52
+        alloc n := length(piece)
+        alloc out := to_bytes([n <= 26 ? n + 64 : n + 70])
+        alloc i := 0
+        loop i < n {
+            alloc v := 0
+            for k in 0..4 { v := v << 8 | (i + k < n ? piece[i + k] : 0) }
+            alloc five := [0, 0, 0, 0, 0]
+            for k in 0..5 {
+                five[4 - k] := SIGNS[v % 85]
+                v := v // 85
+            }
+            for c in five { append(out, c) }
+            i += 4
+        }
+        append(out, 10)
+        cmd.put(out)
+    }
+    cmd.text("\n")
+}
+
+# --- a whole file ---
+
+# What turns a file into text for people, by the setting diff.X.textconv.
+proc readable(path, b) {
+    alloc kind := attributes.get(path, "diff")
+    if type_of(kind) != 4 { return none }
+    alloc program := config.get(f"diff.{kind}.textconv", "")
+    if program == "" { return none }
+    return words.converted(program, b)
+}
+
+proc treats_as_binary(path, a, b, o) {
+    if o.text { return false }
+    alloc kind := attributes.get(path, "diff")
+    if kind == true { return false }
+    if kind == false { return true }
+    if type_of(kind) == 4 {
+        alloc said := config.get(f"diff.{kind}.binary", none)
+        if said != none { return config.truth(said) == true }
+    }
+    return is_binary(a) or is_binary(b)
+}
+
+# The patch for one change.
+proc put(c, o) {
+    alloc new := changes.new_id(c)
+    if o.inner != "short" and (c.old_mode == modes.OTHER or c.new_mode == modes.OTHER) {
+        if c.status == "T" {
+            # a file on one of the sides
+            for part in parts(c) { put(part, o) }
+        } else { put_inner(c, new, o) }
+        return none
+    }
+    if c.status == "U" {
+        cmd.text(f"* Unmerged path {name(c.path)}\n")
+        return none
+    }
+    if c.status == "T" {
+        for part in parts(c) { put(part, o) }
+        return none
+    }
+    alloc told := has_key(o.told, c.path) ? o.told[c.path] : []
+    if c.status == "same" {
+        meta(f"diff --git {with(o.before, c.from, o)} {with(o.after, c.path, o)}")
+        for line in told { meta("remerge " + line) }
+        return none
+    }
+    alloc a := changes.old_content(c)
+    alloc b := changes.new_content(c)
+    alloc from := with(o.before, c.from, o)
+    alloc to := with(o.after, c.path, o)
+    alloc head := [f"diff --git {from} {to}"]
+    if c.old_mode == 0 { append(head, f"new file mode {modes.text(c.new_mode)}") } elif c.new_mode == 0 { append(head, f"deleted file mode {modes.text(c.old_mode)}") } elif c.old_mode != c.new_mode {
+        append(head, f"old mode {modes.text(c.old_mode)}")
+        append(head, f"new mode {modes.text(c.new_mode)}")
+    }
+    if c.status == "R" or c.status == "C" {
+        alloc what := c.status == "R" ? "rename" : "copy"
+        append(head, f"similarity index {c.score * 100 // changes.ALL}%")
+        append(head, f"{what} from {with("", c.from, o)}")
+        append(head, f"{what} to {with("", c.path, o)}")
+    }
+    alloc anew := has_key(c, "rewrite") and c.status == "M"
+    if anew { append(head, f"dissimilarity index {c.rewrite * 100 // changes.ALL}%") }
+    for line in told { append(head, "remerge " + line) }
+    alloc known := length(head)
+    if c.old != new or changes.is_dirty(c) {
+        alloc full := {**o}
+        if o.binary and treats_as_binary(c.path, a, b, o) { full.whole_ids := true }
+        if c.old != new { append(head, f"index {id_text(c.old, full)}..{id_text(new, full)}" + (c.old_mode == c.new_mode ? " " + modes.text(c.new_mode) : "")) }
+        alloc text_a := readable(c.from, a)
+        alloc text_b := readable(c.path, b)
+        if text_a != none or text_b != none {
+            a := c.old_mode == 0 ? a : text_a ?? a
+            b := c.new_mode == 0 ? b : text_b ?? b
+        } elif treats_as_binary(c.path, a, b, o) {
+            for h in head { meta(h) }
+            if o.no_old and c.new_mode == 0 { return none }
+            if o.binary {
+                cmd.text("GIT binary patch\n")
+                put_binary(b, a)
+                put_binary(a, b)
+            } else {
+                cmd.text(f"Binary files {c.old_mode == 0 ? "/dev/null" : from} and {c.new_mode == 0 ? "/dev/null" : to} differ\n")
+            }
+            return none
+        }
+        a := split(a)
+        b := split(b)
+        if o.no_old and c.new_mode == 0 {
+            for h in head { meta(h) }
+            return none
+        }
+        alloc list := anew ? [{a: 0, gone: length(a), b: 0, new: length(b)}] : between(a, b, o)
+        if next_hunk(list, 0, o) != none {
+            for h in head { meta(h) }
+            meta_name("--- ", c.old_mode == 0 ? "/dev/null" : from, blank_in(c.from) and c.old_mode != 0)
+            meta_name("+++ ", c.new_mode == 0 ? "/dev/null" : to, blank_in(c.path) and c.new_mode != 0)
+            put_hunks(c.path, a, b, list, anew ? {**o, only_new: o.no_old, words: ""} : o)
+            return none
+        }
+        # nothing that counts, or only empty files
+        if o.space != "" or not o.blank_lines or length(o.careless) > 0 { if known == 1 { return none } }
+    }
+    for h in head { meta(h) }
+}
+
+# Of a file that became another kind of thing one goes and the other comes.
+# A repository inside of this one: which commits it has more or less, or what
+# they change.
+proc put_inner(c, new, o) {
+    alloc path := shown(c.path, o)
+    if c.inner != none {
+        if c.inner.untracked { cmd.text(f"Submodule {path} contains untracked content\n") }
+        if c.inner.modified { cmd.text(f"Submodule {path} contains modified content\n") }
+    }
+    alloc between := submodules.between(c.path, c.old, new)
+    if c.old != new {
+        alloc why := c.old_mode == 0 ? "(new submodule)" : c.new_mode == 0 ? "(submodule deleted)" : between.lost ? "(commits not present)" : ""
+        meta(f"Submodule {path} {id_text(c.old, o)}{between.forward or between.back ? ".." : "..."}{id_text(new, o)}" + (why != "" ? " " + why : (between.back ? " (rewind)" : "") + ":"))
+        if o.inner == "log" and why == "" { for l in submodules.commits_between(c.path, c.old, new) { cmd.text(l[2:3] == ">" ? colours.paint("diff.new", l) + "\n" : colours.paint("diff.old", l) + "\n") } }
+    }
+    if o.inner == "diff" and between.dir != none and not between.lost {
+        alloc prefix := c.path + "/"
+        alloc sides := [c.old_mode == 0 ? trees.EMPTY : c.old, *(changes.is_dirty(c) ? [] : [c.new_mode == 0 ? trees.EMPTY : new])]
+        cmd.put(submodules.ask(c.path, ["diff", "--submodule=diff", colours.is_on("diff") ? "--color=always" : "--color=never", *(o.reverse ? ["-R", f"--src-prefix={o.after}{prefix}", f"--dst-prefix={o.before}{prefix}"] : [f"--src-prefix={o.before}{prefix}", f"--dst-prefix={o.after}{prefix}"]), f"-U{o.context}", *(o.reverse ? [sides[length(sides) - 1], *(length(sides) > 1 ? [sides[0]] : [])] : sides), "--"], {bytes: true}).stdout)
+    }
+}
+
+proc parts(c) {
+    if c.status != "T" { return [c] }
+    return [{**c, status: "D", new_mode: 0, new: ids.NONE, work: false}, {**c, status: "A", old_mode: 0, old: ids.NONE}]
+}
+
+proc blank_in(path) { return str_find(path, " ") >= 0 }
+
+# --- how much has changed --------------------------------------------------------------------
+
+# {added, gone, binary, sizes} for a change.
+proc count(c, o) {
+    alloc a := changes.old_content(c)
+    alloc b := changes.new_content(c)
+    if c.status == "U" { return {added: 0, gone: 0, binary: false, sizes: [0, 0], unmerged: true} }
+    alloc out := {added: 0, gone: 0, binary: false, sizes: [length(a), length(b)], unmerged: false}
+    if treats_as_binary(c.path, a, b, o) {
+        if c.old == changes.new_id(c) { return out }
+        out.binary := true
+        return out
+    }
+    if c.old == c.new and c.old != ids.NONE { return out }
+    a := split(a)
+    b := split(b)
+    alloc list := has_key(c, "rewrite") and c.status == "M" ? [{a: 0, gone: length(a), b: 0, new: length(b)}] : between(a, b, o)
+    alloc now := next_hunk(list, 0, o)
+    loop now != none {
+        for x in list[now[0]:now[1] + 1] {
+            out.gone += x.gone
+            out.added += x.new
+        }
+        now := next_hunk(list, now[1] + 1, o)
+    }
+    return out
+}
+
+# Whether a change is still one when only lines count that count.
+proc is_real(c, o) {
+    if o.space == "" and o.blank_lines and length(o.careless) == 0 or c.status != "M" or c.old_mode != c.new_mode { return true }
+    alloc n := count(c, o)
+    return n.binary or n.unmerged or n.added + n.gone > 0
+}
+
+# "old => new" with what both have in common outside of braces.
+proc moved(from, to) {
+    if from == to { return name(to) }
+    if quoted(from, false) != from or quoted(to, false) != to { return f"{name(from)} => {name(to)}" }
+    alloc a := string_bytes(from)
+    alloc b := string_bytes(to)
+    alloc head := 0
+    alloc i := 0
+    loop i < length(a) and i < length(b) and a[i] == b[i] {
+        i += 1
+        if a[i - 1] == 47 { head := i }
+    }
+    alloc tail := 0
+    i := 1
+    alloc most := head > 0 ? 1 : 0                 # one "/" can belong to both
+    loop length(a) - i >= head - most and length(b) - i >= head - most and length(a) - i >= 0 and length(b) - i >= 0 and a[length(a) - i] == b[length(b) - i] {
+        if a[length(a) - i] == 47 { tail := i }
+        i += 1
+    }
+    alloc middle_a := length(a) - tail > head ? from_bytes(a[head:length(a) - tail]) : ""
+    alloc middle_b := length(b) - tail > head ? from_bytes(b[head:length(b) - tail]) : ""
+    if head + tail == 0 { return f"{from} => {to}" }
+    return from_bytes(a[:head]) + "{" + middle_a + " => " + middle_b + "}" + from_bytes(a[length(a) - tail:])
+}
+
+proc from_bytes(b) { return bytes_to_string(b) }
+
+proc digits(n) { return length(f"{n}") }
+
+proc columns(text) {
+    alloc n := 0
+    for c in text { n += width.of(ascii(c)) }
+    return n
+}
+
+proc some(n, word) { return n == 1 ? f"{n} {word}" : f"{n} {word}s" }
+
+# " 3 files changed, 5 insertions(+), 2 deletions(-)"
+proc summary(files, added, gone) {
+    if files == 0 { return " 0 files changed" }
+    alloc out := f" {some(files, "file")} changed"
+    if added > 0 or gone == 0 { out += f", {some(added, "insertion")}(+)" }
+    if gone > 0 or added == 0 { out += f", {some(gone, "deletion")}(-)" }
+    return out
+}
+
+# The table of --stat. `wide` is how many columns there are.
+proc put_stat(list, o, wide, name_wide, most, compact) {
+    alloc rows := []
+    alloc added := 0
+    alloc gone := 0
+    alloc files := 0
+    for c in list {
+        alloc n := count(c, o)
+        if n.added + n.gone == 0 and not n.binary and not is_real(c, o) { continue }
+        alloc title := c.status == "R" or c.status == "C" ? moved(shown(c.from, o), shown(c.path, o)) : name(shown(c.path, o))
+        if compact {
+            alloc more := in_short(c)
+            if more != "" { title += f" ({more})" }
+        }
+        if n.unmerged {
+            append(rows, [title, n])
+            continue
+        }
+        files += 1
+        if not n.binary {
+            added += n.added
+            gone += n.gone
+        }
+        append(rows, [title, n])
+    }
+    if length(rows) == 0 { return none }
+    alloc longest := 0
+    alloc largest := 0
+    alloc number := 0
+    alloc binary := 0
+    alloc shown_rows := most > 0 and length(rows) > most ? rows[:most] : rows
+    for r in shown_rows {
+        if columns(r[0]) > longest { longest := columns(r[0]) }
+        if r[1].unmerged {
+            continue
+        } elif r[1].binary {
+            # "Bin 12 -> 345 bytes"
+            alloc w := 14 + digits(r[1].sizes[0]) + digits(r[1].sizes[1])
+            if number < 3 { number := 3 }
+            if w > binary { binary := w }
+        } elif r[1].added + r[1].gone > largest { largest := r[1].added + r[1].gone }
+    }
+    if digits(largest) > number { number := digits(largest) }
+    # names and bars share the line: bars get three eighths at least
+    alloc bars := largest + 4 > binary ? largest : binary - 4
+    if o.bars > 0 and o.bars < bars { bars := o.bars }
+    if name_wide == 0 { name_wide := o.names }
+    alloc names_wide := name_wide > 0 and name_wide < longest ? name_wide : longest
+    alloc room := wide
+    if room < 16 + 6 + number { room := 16 + 6 + number }
+    if names_wide + number + 6 + bars > room {
+        alloc share := room * 3 // 8 - number - 6
+        if bars > share { bars := share < 6 ? 6 : share }
+        if names_wide > room - number - 6 - bars { names_wide := room - number - 6 - bars } else { bars := room - number - 6 - names_wide }
+    }
+    proc scaled(v) { return v == 0 ? 0 : largest <= bars ? v : 1 + v * (bars - 1) // largest }
+    for r in shown_rows {
+        alloc title := r[0]
+        alloc w := columns(title)
+        alloc lead := ""
+        if w > names_wide {
+            lead := "..."
+            alloc keep := names_wide - 3
+            if keep < 0 { keep := 0 }
+            loop columns(title) > keep { title := title[1:] }
+            alloc slash := str_find(title, "/")
+            if slash >= 0 { title := title[slash:] }
+            w := columns(title) + 3
+        }
+        loop w < names_wide {
+            title += " "
+            w += 1
+        }
+        alloc n := r[1]
+        cmd.text(f" {lead}{title} | ")
+        if n.unmerged {
+            cmd.text("Unmerged\n")
+            continue
+        }
+        if n.binary {
+            cmd.text(padded("Bin", number))
+            if n.sizes[0] != n.sizes[1] or n.sizes[0] > 0 { cmd.text(f" {colours.paint("diff.old", f"{n.sizes[0]}")} -> {colours.paint("diff.new", f"{n.sizes[1]}")} bytes") }
+            cmd.text("\n")
+            continue
+        }
+        alloc total := n.added + n.gone
+        alloc plus := n.added
+        alloc minus := n.gone
+        if largest > bars {
+            alloc all := scaled(plus + minus)
+            if all < 2 and plus > 0 and minus > 0 { all := 2 }
+            if plus < minus {
+                plus := scaled(plus)
+                minus := all - plus
+            } else {
+                minus := scaled(minus)
+                plus := all - minus
+            }
+        }
+        cmd.text(padded(f"{total}", number) + (total > 0 ? " " : ""))
+        cmd.text(colours.paint("diff.new", many("+", plus)) + colours.paint("diff.old", many("-", minus)) + "\n")
+    }
+    if length(shown_rows) < length(rows) { cmd.text(" ...\n") }
+    cmd.text(summary(files, added, gone) + "\n")
+}
+
+# What is new about a file besides its content.
+proc in_short(c) {
+    if c.status == "A" { return c.new_mode == modes.LINK ? "new +l" : c.new_mode == modes.PROGRAM ? "new +x" : "new" }
+    if c.status == "D" { return "gone" }
+    if c.old_mode == modes.LINK and c.new_mode != modes.LINK { return "mode -l" }
+    if c.old_mode != modes.LINK and c.new_mode == modes.LINK { return "mode +l" }
+    if c.old_mode == modes.FILE and c.new_mode == modes.PROGRAM { return "mode +x" }
+    return c.old_mode == modes.PROGRAM and c.new_mode == modes.FILE ? "mode -x" : ""
+}
+
+proc shown(path, o) { return o.relative == none ? path : repo.relative(path, o.relative) }
+
+proc many(sign, n) {
+    alloc out := ""
+    for i in 0..n { out += sign }
+    return out
+}
+
+proc padded_after(text, n) { return text + many(" ", n - length(text)) }
+
+proc padded(text, n) { return many(" ", n - length(text)) + text }
+
+proc put_short(list, o) {
+    alloc added := 0
+    alloc gone := 0
+    alloc files := 0
+    for c in list {
+        alloc n := count(c, o)
+        if n.added + n.gone == 0 and not n.binary and not is_real(c, o) { continue }
+        if n.unmerged { continue }
+        files += 1
+        if not n.binary {
+            added += n.added
+            gone += n.gone
+        }
+    }
+    if files > 0 { cmd.text(summary(files, added, gone) + "\n") }
+}
+
+# "3\t1\tname"
+proc put_numbers(list, o) {
+    for c in list {
+        alloc n := count(c, o)
+        if n.added + n.gone == 0 and not n.binary and not is_real(c, o) { continue }
+        if n.unmerged {
+            cmd.text(f"0\t0\t{o.ending == "\0" ? c.path : name(shown(c.path, o))}{o.ending}")
+            continue
+        }
+        cmd.text(n.binary ? "-\t-\t" : f"{n.added}\t{n.gone}\t")
+        if o.ending == "\0" {
+            cmd.text(c.status == "R" or c.status == "C" ? f"\0{c.from}\0{c.path}\0" : f"{c.path}\0")
+        } else {
+            cmd.text((c.status == "R" or c.status == "C" ? moved(shown(c.from, o), shown(c.path, o)) : name(shown(c.path, o))) + "\n")
+        }
+    }
+}
+
+# " create mode 100644 name" and the like.
+proc put_summary(list, o) {
+    for c in list {
+        if c.status == "A" { cmd.text(f" create mode {modes.text(c.new_mode)} {name(shown(c.path, o))}\n") }
+        if c.status == "D" { cmd.text(f" delete mode {modes.text(c.old_mode)} {name(shown(c.path, o))}\n") }
+        if c.status == "R" or c.status == "C" {
+            cmd.text(f" {c.status == "R" ? "rename" : "copy"} {moved(shown(c.from, o), shown(c.path, o))} ({c.score * 100 // changes.ALL}%)\n")
+            if c.old_mode != c.new_mode { cmd.text(f" mode change {modes.text(c.old_mode)} => {modes.text(c.new_mode)}\n") }
+        }
+        alloc anew := has_key(c, "rewrite")
+        if anew { cmd.text(f" rewrite {name(shown(c.path, o))} ({c.rewrite * 100 // changes.ALL}%)\n") }
+        if (c.status == "M" or c.status == "T") and c.old_mode != c.new_mode { cmd.text(f" mode change {modes.text(c.old_mode)} => {modes.text(c.new_mode)}{anew ? "" : " " + name(shown(c.path, o))}\n") }
+    }
+}
+
+proc letter(c) {
+    if c.status != "R" and c.status != "C" and not has_key(c, "rewrite") { return c.status }
+    alloc n := f"{(has_key(c, "rewrite") ? c.rewrite : c.score) * 100 // changes.ALL}"
+    return c.status + padded(n, 3)
+}
+
+proc put_names(list, o, with_letter) {
+    for c in list {
+        if not with_letter {
+            cmd.text((o.ending == "\0" ? shown(c.path, o) : name(shown(c.path, o))) + o.ending)
+            continue
+        }
+        alloc sign := zeros(letter(c))
+        alloc tab := o.ending == "\0" ? "\0" : "\t"
+        alloc a := o.ending == "\0" ? shown(c.from, o) : name(shown(c.from, o))
+        alloc b := o.ending == "\0" ? shown(c.path, o) : name(shown(c.path, o))
+        cmd.text(sign + tab + (c.status == "R" or c.status == "C" ? a + tab : "") + b + o.ending)
+    }
+}
+
+proc zeros(text) {
+    alloc out := ""
+    for c in text { out += c == " " ? "0" : c }
+    return out
+}
+
+# ":100644 100755 1234567 89abcde M\tname"
+proc put_raw(list, o) {
+    for c in list {
+        alloc tab := o.ending == "\0" ? "\0" : "\t"
+        alloc a := o.ending == "\0" ? shown(c.from, o) : name(shown(c.from, o))
+        alloc b := o.ending == "\0" ? shown(c.path, o) : name(shown(c.path, o))
+        cmd.text(f":{modes.text(c.old_mode)} {modes.text(c.new_mode)} {raw_id(c.old, o)} {raw_id(c.new, o)} {zeros(letter(c))}{tab}" + (c.status == "R" or c.status == "C" ? a + tab : "") + b + o.ending)
+    }
+}

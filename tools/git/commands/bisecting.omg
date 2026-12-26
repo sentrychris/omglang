@@ -1,0 +1,538 @@
+;;;omg
+
+# tools/git/commands/bisecting.omg: bisect
+#
+# Finds the commit that broke something: the person says of some commits whether
+# they are good or bad, and is given the one in the middle to try next.
+#
+# What is known is kept in the names refs/bisect/bad, good-<id> and skip-<id>,
+# and in files: BISECT_START (where the person was), BISECT_LOG, BISECT_TERMS
+# (other words for bad and good) and BISECT_NAMES (only commits that changed these).
+
+import "../../unix/lib/cmd.omg" as cmd
+import "../commits.omg" as commits
+import "../halving.omg" as halving
+import "../index.omg" as index
+import "../locks.omg" as locks
+import "../names.omg" as names
+import "../options.omg" as options
+import "../paths.omg" as paths
+import "../refs.omg" as refs
+import "../repo.omg" as repo
+import "../say.omg" as say
+import "../store.omg" as store
+import "../walk.omg" as walk
+import "difference.omg" as difference
+import "history.omg" as history
+import "moving.omg" as moving
+
+alloc USAGE := "bisect [help|start|bad|good|new|old|terms|skip|next|reset|visualize|view|replay|log|run]"
+alloc HELP := "usage: git " + USAGE + "\n\n" +
+    "git bisect start [--term-new=<word> --term-old=<word>] [--no-checkout] [--first-parent] [<bad> [<good>...]] [--] [<path>...]\n" +
+    "    begins, perhaps with one commit that is bad and some that are good\n" +
+    "git bisect (bad|new) [<rev>]\n    this one has the mistake (or what is new)\n" +
+    "git bisect (good|old) [<rev>...]\n    these do not have it\n" +
+    "git bisect terms [--term-good | --term-bad]\n    which words are used for old and new\n" +
+    "git bisect skip [(<rev>|<range>)...]\n    these cannot be tried\n" +
+    "git bisect next\n    goes to the next one to try\n" +
+    "git bisect reset [<commit>]\n    ends it, and goes back to where it began\n" +
+    "git bisect (visualize|view)\n    shows the commits that are left\n" +
+    "git bisect replay <logfile>\n    does again what a log says\n" +
+    "git bisect log\n    shows what was said so far\n" +
+    "git bisect run <cmd> [<arg>...]\n    lets a program try them: 0 is good, 125 cannot say, others up to 127 are bad\n"
+
+# What going on ended with.
+alloc NEXT := 0
+alloc FOUND := -10
+alloc BASE := -11
+
+proc file(name) { return repo.file(name) }
+proc there(name) { return file_exists(file(name)) }
+proc text_of(name) { return there(name) ? repo.trimmed(read_file(file(name))) : "" }
+proc note(text) {
+    alloc h := file_open(file("BISECT_LOG"), "ab")
+    file_write(h, string_bytes(text))
+    file_close(h)
+}
+proc told(id) { return f"[{id}] {commits.subject(commits.read(id))}" }
+
+# {bad, good}: the words, and whether somebody chose them.
+proc terms() {
+    alloc list := there("BISECT_TERMS") ? store.split(read_file(file("BISECT_TERMS")), "\n") : []
+    return length(list) < 2 ? {bad: "bad", good: "good", known: false} : {bad: list[0], good: list[1], known: true}
+}
+
+proc set_terms(bad, good) { locks.plain(file("BISECT_TERMS"), f"{bad}\n{good}\n") }
+
+proc check_term(word, other) {
+    if word in ["help", "start", "skip", "next", "reset", "visualize", "view", "replay", "log", "run", "terms"] { fail(f"can't use the builtin command '{word}' as a term") }
+    if not refs.is_valid("refs/bisect/" + word) { fail(f"'{word}' is not a valid term") }
+    if word == other { fail("please use two different terms") }
+}
+
+proc fail(text) {
+    say.error(text)
+    say.leave(1)
+}
+
+proc bisect(words) {
+    if length(words) == 0 { say.usage(options.shown(USAGE)) }
+    repo.need()
+    alloc rest := words[1:]
+    alloc t := terms()
+    match words[0] {
+        case "help" { cmd.text(HELP) }
+        case "-h" { cmd.text(HELP) }
+        case "start" { end(start(rest)) }
+        case "terms" { show_terms(rest, t) }
+        case "skip" { end(skip(rest, t)) }
+        case "next" { end(next(t)) }
+        case "reset" { reset(rest) }
+        case "visualize" { view(rest) }
+        case "view" { view(rest) }
+        case "replay" { end(replay(rest)) }
+        case "log" {
+            if not there("BISECT_LOG") { fail("We are not bisecting.") }
+            cmd.text(read_file(file("BISECT_LOG")))
+        }
+        case "run" { end(run(rest, t)) }
+        else {
+            alloc state := words[0]
+            if not (state in ["bad", "good", "new", "old", t.bad, t.good]) { say.usage(options.shown(USAGE)) }
+            end(judge(state, rest, t))
+        }
+    }
+}
+
+proc end(code) { cmd.st.code := code < 0 ? 0 : code }
+
+# The files that it is only about.
+proc only() {
+    alloc list := unquoted(text_of("BISECT_NAMES"))
+    return length(list) > 0 and list[0] == "--" ? list[1:] : list
+}
+
+# === beginning and ending ===================================================================
+
+proc start(words) {
+    repo.need_work()
+    alloc bad := none
+    alloc good := none
+    alloc no_checkout := repo.st.bare
+    alloc first := false
+    alloc list := []
+    alloc files := []
+    alloc dash := "--" in words
+    alloc i := 0
+    loop i < length(words) {
+        alloc w := words[i]
+        i += 1
+        alloc eq := str_find(w, "=")
+        alloc name := eq < 0 ? w : w[:eq]
+        if w == "--" {
+            files := words[i - 1:]
+            break
+        } elif w == "--no-checkout" { no_checkout := true } elif w == "--first-parent" { first := true } elif name in ["--term-good", "--term-old", "--term-bad", "--term-new"] {
+            alloc value := eq < 0 ? (i < length(words) ? words[i] : "") : w[eq + 1:]
+            if eq < 0 { i += 1 }
+            if name in ["--term-good", "--term-old"] { good := value } else { bad := value }
+        } elif w[:2] == "--" {
+            fail(f"unrecognized option: '{w}'")
+        } else {
+            alloc id := names.find(w, "commit")
+            id := id == none ? none : names.peel(id, "commit")
+            if id == none {
+                if dash { say.die(f"'{w}' does not appear to be a valid revision") }
+                files := words[i - 1:]
+                break
+            }
+            append(list, id)
+        }
+    }
+    alloc known := bad != none or good != none
+    if length(list) > 0 { known := true }
+    bad := bad ?? "bad"
+    good := good ?? "good"
+    check_term(bad, good)
+    check_term(good, bad)
+
+    alloc head := refs.id("HEAD")
+    if head == none { fail("bad HEAD - I need a HEAD") }
+    alloc from := text_of("BISECT_START")
+    if from != "" {
+        # it begins again, from where it began before
+        if not no_checkout { go(from) }
+    } else {
+        alloc branch := refs.head_branch()
+        from := branch == none ? head : refs.short(branch)
+    }
+    clean()
+    locks.plain(file("BISECT_START"), from + "\n")
+    if first { locks.plain(file("BISECT_FIRST_PARENT"), "\n") }
+    if no_checkout { refs.set("BISECT_HEAD", refs.id("HEAD"), none, "") }
+    locks.plain(file("BISECT_NAMES"), list_join([" " + quoted(f) for f in files], "") + "\n")
+    if known { set_terms(bad, good) }
+    alloc t := terms()
+    for k, id in list { mark(k == 0 ? t.bad : t.good, id, t, false) }
+    note("git bisect start" + list_join([" " + quoted(w) for w in words], "") + "\n")
+    alloc code := go_on(t)
+    if code > 0 { clean() }
+    return code
+}
+
+proc quoted(w) { return "'" + store.replaced(w, "'", "'\\''") + "'" }
+
+# The words of a line that `quoted` wrote.
+proc unquoted(line) {
+    alloc out := []
+    alloc word := none
+    alloc i := 0
+    loop i < length(line) {
+        alloc c := line[i]
+        if c == "'" {
+            alloc to := str_find(line, "'", i + 1)
+            if to < 0 { to := length(line) }
+            word := (word ?? "") + line[i + 1:to]
+            i := to
+        } elif c == "\\" and i + 1 < length(line) {
+            i += 1
+            word := (word ?? "") + line[i]
+        } elif c == " " {
+            if word != none { append(out, word) }
+            word := none
+        } else { word := (word ?? "") + c }
+        i += 1
+    }
+    if word != none { append(out, word) }
+    return out
+}
+
+proc go(where) {
+    index.forget()
+    moving.checkout(["-q", "--ignore-other-worktrees", where, "--"])
+}
+
+proc clean() {
+    refs.remove([r[0] for r in refs.list("refs/bisect/")])
+    for name in ["BISECT_HEAD", "BISECT_EXPECTED_REV", "BISECT_ANCESTORS_OK", "BISECT_LOG", "BISECT_NAMES", "BISECT_RUN", "BISECT_TERMS", "BISECT_FIRST_PARENT", "BISECT_START"] {
+        if there(name) { file_remove(file(name)) }
+    }
+}
+
+proc reset(words) {
+    alloc to := none
+    if length(words) == 0 {
+        to := text_of("BISECT_START")
+        if to == "" { return cmd.line("We are not bisecting.") }
+    } else {
+        if length(words) > 1 { say.usage(options.shown("bisect reset [<commit>]")) }
+        to := words[0]
+        alloc id := names.find(to, "commit")
+        if id == none { fail(f"'{to}' is not a valid commit") }
+    }
+    if not there("BISECT_HEAD") {
+        index.forget()
+        moving.checkout(["--ignore-other-worktrees", to, "--"])
+    }
+    clean()
+}
+
+proc show_terms(words, t) {
+    if not t.known { fail("no terms defined") }
+    if length(words) == 0 {
+        cmd.line(f"Your current terms are {t.good} for the old state\nand {t.bad} for the new state.")
+    } elif words[0] in ["--term-good", "--term-old"] { cmd.line(t.good) } elif words[0] in ["--term-bad", "--term-new"] { cmd.line(t.bad) } else {
+        fail(f"invalid argument {words[0]} for 'git bisect terms'.\nPossible are --term-good, --term-old, --term-bad and --term-new.")
+    }
+}
+
+# === what the person says ===================================================================
+
+proc need_start() {
+    if text_of("BISECT_START") != "" { return none }
+    say.err("You need to start by \"git bisect start\"\n\n")
+    if not cmd.is_terminal(0) { say.leave(1) }
+    if not is_yes("Do you want me to do it for you [Y/n]? ") { say.leave(1) }
+    start([])
+}
+
+proc is_yes(question) {
+    cmd.flush()
+    say.err(question)
+    alloc h := file_open("/dev/tty", "rb")
+    alloc b := file_read(h, 80)
+    file_close(h)
+    alloc a := repo.trimmed(bytes_to_string(b))
+    return a == "" or a[0] == "y" or a[0] == "Y"
+}
+
+# Writes down what was said of a commit.
+proc mark(state, id, t, line) {
+    refs.set(state == t.bad ? "refs/bisect/" + state : f"refs/bisect/{state}-{id}", id, none, "")
+    note(f"# {state}: {told(id)}\n" + (line ? f"git bisect {state} {id}\n" : ""))
+}
+
+proc judge(state, words, t) {
+    need_start()
+    t := terms()
+    if state != "skip" {
+        if t.known {
+            if state != t.bad and state != t.good { fail(f"Invalid command: you're currently in a {t.bad}/{t.good} bisect") }
+        } else {
+            if state == "bad" or state == "good" { set_terms("bad", "good") } else { set_terms("new", "old") }
+            t := terms()
+        }
+    }
+    if state == t.bad and length(words) > 1 { fail(f"'git bisect {t.bad}' can take only one argument.") }
+    alloc list := []
+    if length(words) == 0 {
+        alloc id := refs.id(there("BISECT_HEAD") ? "BISECT_HEAD" : "HEAD")
+        append(list, id)
+    }
+    for w in words {
+        alloc id := names.find(w, "commit")
+        id := id == none ? none : names.peel(id, "commit")
+        if id == none { fail(f"Bad rev input: {w}") }
+        append(list, id)
+    }
+    alloc expected := text_of("BISECT_EXPECTED_REV")
+    for id in list {
+        mark(state, id, t, true)
+        if id != expected { for name in ["BISECT_ANCESTORS_OK", "BISECT_EXPECTED_REV"] { if there(name) { file_remove(file(name)) } } }
+    }
+    return go_on(t)
+}
+
+proc skip(words, t) {
+    alloc list := []
+    for w in words {
+        if str_find(w, "..") < 0 {
+            append(list, w)
+            continue
+        }
+        alloc walker := walk.Walk(walk.usual())
+        if not walk.add_word(walker, w) { say.die(f"bad revision '{w}'") }
+        loop true {
+            alloc c := walker.next()
+            if c == none { break }
+            append(list, c.id)
+        }
+    }
+    return judge("skip", list, t)
+}
+
+proc replay(words) {
+    if length(words) != 1 { fail("no logfile given") }
+    alloc text := none
+    try { text := read_file(repo.whole(words[0])) } except e { fail(f"cannot read file '{words[0]}' for replaying") }
+    if text_of("BISECT_START") != "" { reset([]) }
+    alloc t := terms()
+    for line in store.split(text, "\n") {
+        alloc parts := unquoted(repo.trimmed(line))
+        if length(parts) > 0 { if parts[0] == "git-bisect" { parts := ["git", "bisect", *parts[1:]] } }
+        if length(parts) < 3 { continue }
+        if parts[0] != "git" or parts[1] != "bisect" { continue }
+        alloc rest := parts[3:]
+        if parts[2] == "start" {
+            alloc out := cmd.caught(proc() { start(rest) })
+            t := terms()
+        } elif parts[2] == "terms" { continue } else {
+            if not t.known {
+                if parts[2] in ["bad", "good"] { set_terms("bad", "good") } elif parts[2] in ["new", "old"] { set_terms("new", "old") }
+                t := terms()
+            }
+            if not (parts[2] in [t.bad, t.good, "skip"]) { fail(f"'{line}'?? what are you talking about?") }
+            for w in rest { mark(parts[2], names.commit(w), t, true) }
+        }
+    }
+    return go_on(t)
+}
+
+# === what comes next ========================================================================
+
+# {bad, good: [ids], skip: {id: true}}
+proc known(t) {
+    alloc out := {bad: refs.id("refs/bisect/" + t.bad), good: [], skip: {}}
+    for r in refs.list("refs/bisect/") {
+        alloc name := r[0][12:]
+        if name[:length(t.good) + 1] == t.good + "-" { append(out.good, r[1]) } elif name[:5] == "skip-" { out.skip[r[1]] := true }
+    }
+    return out
+}
+
+# Goes on once a good and a bad one are known, and says what is missing before that.
+proc go_on(t) {
+    alloc k := known(t)
+    if k.bad != none and length(k.good) > 0 { return next(t) }
+    alloc text := ""
+    if k.bad == none and length(k.good) == 0 { text := f"status: waiting for both {t.good} and {t.bad} commits" } elif k.bad == none { text := f"status: waiting for {t.bad} commit, {length(k.good)} {t.good} commit{length(k.good) == 1 ? "" : "s"} known" } else { text := f"status: waiting for {t.good} commit(s), {t.bad} commit known" }
+    note(f"# {text}\n")
+    cmd.line(text)
+    return NEXT
+}
+
+proc next(t) {
+    alloc k := known(t)
+    if k.bad == none or length(k.good) == 0 {
+        if k.bad != none {
+            say.err(f"warning: bisecting only with a {t.bad} commit\n")
+            if cmd.is_terminal(0) { if not is_yes("Are you sure [Y/n]? ") { return 1 } }
+        } else {
+            alloc begin := text_of("BISECT_START") == "" ? "Begin with \"git bisect start\".\nThen it needs at least one " : "It needs at least one "
+            fail(f"{begin}{t.bad} and one {t.good} commit:\n\"git bisect {t.bad}\" and \"git bisect {t.good}\" name them.")
+        }
+    }
+    alloc code := find(k, t)
+    if code == FOUND { note(f"# first {t.bad} commit: {told(k.bad)}\n") } elif code == 2 {
+        note("# only skipped commits left to test\n")
+        for id in left(k, t) { note(f"# possible first {t.bad} commit: {told(id)}\n") }
+    }
+    return code
+}
+
+proc walk_between(k) {
+    alloc o := walk.usual()
+    o.first_parent := there("BISECT_FIRST_PARENT")
+    alloc files := only()
+    if length(files) > 0 { o.paths := paths.read(files) }
+    alloc walker := walk.Walk(o)
+    walker.add(k.bad, false, 0)
+    for id in k.good { walker.add(id, true, 0) }
+    walker.any_not := true
+    walker.start()
+    return walker
+}
+
+# All that could be the first bad one.
+proc left(k, t) {
+    alloc walker := walk_between(k)
+    return [c.id for c in walker.list if (walker.flags[c.id] & walk.SAME) == 0]
+}
+
+proc find(k, t) {
+    if length(k.good) > 0 {
+        alloc code := check_bases(k, t)
+        if code != none { return code }
+    }
+    alloc r := halving.find(walk_between(k), k.skip != {})
+    alloc list := [x for x in r.list if not has_key(k.skip, x.id)]
+    if length(r.list) == 0 {
+        if r.all == 0 and length(only()) > 0 {
+            say.err("No testable commit found.\nMaybe you started with bad path arguments?\n")
+            return 4
+        }
+        cmd.line(f"{k.bad} was both {t.good} and {t.bad}")
+        return 1
+    }
+    alloc best := length(list) == 0 ? none : list[0]
+    if best != none and length(list) < length(r.list) and has_key(k.skip, r.list[0].id) {
+        alloc at := halving.away(length(list))
+        best := list[at].id != k.bad ? list[at] : at > 0 ? list[at - 1] : list[0]
+    }
+    if best == none or best.id == k.bad {
+        if length(list) < length(r.list) {
+            cmd.line(f"There are only 'skip'ped commits left to test.\nThe first {t.bad} commit could be any of:")
+            for x in r.list { if has_key(k.skip, x.id) { cmd.line(x.id) } }
+            if best != none { cmd.line(best.id) }
+            cmd.line("We cannot bisect more!")
+            return 2
+        }
+        cmd.line(f"{k.bad} is the first {t.bad} commit")
+        difference.diff_tree(["--pretty", "--stat", "--summary", "--cc", k.bad])
+        return FOUND
+    }
+    alloc after := r.all - r.list[0].weight - 1
+    alloc steps := halving.steps(r.all)
+    cmd.line(f"Bisecting: {after} revision{after == 1 ? "" : "s"} left to test after this (roughly {steps} step{steps == 1 ? "" : "s"})")
+    try_out(best.id)
+    return NEXT
+}
+
+proc try_out(id) {
+    locks.plain(file("BISECT_EXPECTED_REV"), id + "\n")
+    if there("BISECT_HEAD") { refs.set("BISECT_HEAD", id, none, "") } else { go(id) }
+    cmd.line(told(id))
+}
+
+# When a good commit is not behind the bad one, what both come from must be good
+# as well, or the mistake was mended and not made. none when all is well.
+proc check_bases(k, t) {
+    if there("BISECT_ANCESTORS_OK") or there("BISECT_FIRST_PARENT") { return none }
+    alloc all := true
+    for id in k.good { if not commits.is_before(id, k.bad) { all := false } }
+    if not all {
+        for base in commits.bases(k.bad, k.good) {
+            if base == k.bad {
+                alloc some := list_join(k.good, " ")
+                if there("BISECT_EXPECTED_REV") and text_of("BISECT_EXPECTED_REV") == k.bad {
+                    if t.bad == "bad" and t.good == "good" { say.err(f"The merge base {k.bad} is bad.\nThis means the bug has been fixed between {k.bad} and [{some}].\n") } elif t.bad == "new" and t.good == "old" { say.err(f"The merge base {k.bad} is new.\nThe property has changed between {k.bad} and [{some}].\n") } else { say.err(f"The merge base {k.bad} is {t.bad}.\nThis means the first '{t.good}' commit is between {k.bad} and [{some}].\n") }
+                    return 3
+                }
+                say.err(f"Some {t.good} revs are not ancestors of the {t.bad} rev.\nSo there is no first {t.bad} one between them. Are {t.good} and {t.bad} the wrong way round?\n")
+                return 1
+            }
+            if base in k.good { continue }
+            if has_key(k.skip, base) {
+                say.warning(f"the merge base between {k.bad} and [{list_join(k.good, " ")}] must be skipped.\nThe first {t.bad} commit may then be one before {base}. The search goes on between {base} and {k.bad}.")
+                continue
+            }
+            cmd.line("Bisecting: a merge base must be tested")
+            try_out(base)
+            return BASE
+        }
+    }
+    locks.plain(file("BISECT_ANCESTORS_OK"), "")
+    return none
+}
+
+# === looking, and letting a program do it ===================================================
+
+proc view(words) {
+    alloc t := terms()
+    alloc k := known(t)
+    if k.bad == none { fail(f"At least one {t.bad} and one {t.good} commit are needed first:\n\"git bisect {t.bad}\" and \"git bisect {t.good}\" name them.") }
+    if length(words) > 0 { if words[0] == "log" or words[0] == "gitk" { words := words[1:] } }
+    history.log([*words, k.bad, *["^" + id for id in k.good], "--", *only()])
+}
+
+proc run(words, t) {
+    alloc k := known(t)
+    if k.bad == none or length(k.good) == 0 { fail(f"At least one {t.bad} and one {t.good} commit are needed first:\n\"git bisect {t.bad}\" and \"git bisect {t.good}\" name them.") }
+    if length(words) == 0 { fail("bisect run failed: no command provided.") }
+    alloc text := list_join([quoted(w) for w in words], " ")
+    proc once() {
+        cmd.line(f"running {text}")
+        cmd.flush()
+        alloc p := process_start(["/bin/sh", "-c", text], {dir: repo.st.work ?? repo.st.dir})
+        return process_wait(p.process, -1)
+    }
+    alloc first := true
+    loop true {
+        alloc code := once()
+        if first and (code == 126 or code == 127) {
+            # is it the program that is wrong? On a good one it must not say this
+            alloc here := refs.id("HEAD")
+            go(k.good[0])
+            alloc again := once()
+            go(here)
+            if again == code { fail(f"bogus exit code {code} for {t.good} revision") }
+        }
+        first := false
+        if code < 0 or code >= 128 { fail(f"bisect run failed: exit code {code} from {text} is < 0 or >= 128") }
+        alloc state := code == 0 ? t.good : code == 125 ? "skip" : t.bad
+        alloc r := judge(state, [], t)
+        if r == FOUND {
+            cmd.line("bisect found first " + t.bad + " commit")
+            return NEXT
+        }
+        if r == 2 {
+            say.error("bisect run cannot continue any more")
+            return r
+        }
+        if r == BASE { continue }
+        if r != NEXT {
+            say.error(f"bisect run failed: 'git bisect {state}' exited with error code {r}")
+            return r
+        }
+    }
+}

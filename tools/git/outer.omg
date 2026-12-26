@@ -1,0 +1,136 @@
+;;;omg
+
+# tools/git/outer.omg: other programs that show changes
+#
+# One that shows a patch in its own way (GIT_EXTERNAL_DIFF, the settings
+# diff.external and diff.X.command) gets each change as two files: what is
+# not in the work folder as it is needed is written into a folder below /tmp
+# for as long as the program runs.
+
+import "std/files" as files
+import "../unix/lib/cmd.omg" as cmd
+import "attributes.omg" as attributes
+import "changes.omg" as changes
+import "config.omg" as config
+import "ids.omg" as ids
+import "index.omg" as index
+import "locks.omg" as locks
+import "modes.omg" as modes
+import "patch.omg" as patch
+import "repo.omg" as repo
+import "say.omg" as say
+import "work.omg" as work
+
+# all: who gets the whole list instead of the screen (difftool): f(changes).
+# dirs: the folders that were made and are still there.
+alloc st := {all: none, dirs: []}
+
+append(say.st.last, proc() { clean() })
+
+proc clean() {
+    for dir in st.dirs { try { files.remove_tree(dir) } except e { } }
+    st.dirs := []
+}
+
+# A new folder that only this user can look into.
+proc folder(name) {
+    alloc base := env_get("TMPDIR") ?? ""
+    if base == "" { base := "/tmp" }
+    alloc more := ""
+    for b in random_bytes(8) { more += "abcdefghijklmnopqrstuvwxyz234567"[b & 31] }
+    alloc dir := f"{base}/{name}-{more}"
+    try {
+        make_dir(dir)
+        chmod(dir, 0o700)
+    } except e { say.die(f"cannot make a folder in {base}: {cmd.why(e)}") }
+    append(st.dirs, dir)
+    return dir
+}
+
+# The program for a path, or none.
+proc program_for(path) {
+    alloc kind := attributes.get(path, "diff")
+    if type_of(kind) == 4 {
+        alloc own := config.get(f"diff.{kind}.command", "")
+        if own != "" { return own }
+    }
+    alloc usual := env_get("GIT_EXTERNAL_DIFF") ?? config.get("diff.external", "")
+    return usual == "" ? none : usual
+}
+
+# Shows the changes, each with the program that is meant for it. `else_show`
+# shows the others.
+proc put(list, o, else_show) {
+    alloc n := 0
+    for c in list {
+        alloc program := program_for(c.path)
+        if program == none {
+            else_show(c)
+            continue
+        }
+        n += 1
+        alloc code := run(program, [patch.shown(c.from ?? c.path, o), *(c.status == "U" ? [] : words_for(c, o))], {GIT_DIFF_PATH_COUNTER: f"{n}", GIT_DIFF_PATH_TOTAL: f"{length(list)}"})
+        clean()
+        if code != 0 { say.die(f"external diff died, stopping at {c.path}") }
+    }
+}
+
+# File, name and mode for each side, and for a file with a new name that name
+# and what is known of it.
+proc words_for(c, o) {
+    alloc left := old_side(c)
+    alloc right := new_side(c)
+    alloc out := [left, c.old_mode == 0 ? "." : c.old, c.old_mode == 0 ? "." : modes.text(c.old_mode), right, c.new_mode == 0 ? "." : changes.new_id(c), c.new_mode == 0 ? "." : modes.text(c.new_mode)]
+    if c.work and c.new_mode != 0 { out[4] := ids.NONE }
+    if c.status == "R" or c.status == "C" {
+        alloc what := c.status == "R" ? "rename" : "copy"
+        alloc new := changes.new_id(c)
+        out := [*out, patch.shown(c.path, o), f"similarity index {c.score * 100 // changes.ALL}%\n{what} from {patch.name(c.from)}\n{what} to {patch.name(c.path)}\n" + (new == c.old ? "" : f"index {patch.id_text(c.old, o)}..{patch.id_text(new, o)}{c.old_mode == c.new_mode ? " " + modes.text(c.new_mode) : ""}\n")]
+    }
+    return out
+}
+
+# Starts a program through the shell and waits. Returns its code.
+proc run(program, words, env) { return wait_for(["/bin/sh", "-c", f"{program} \"$@\"", program, *words], env) }
+
+# The same for a whole line of the shell, which finds what it needs in the
+# environment, and for a program that is not looked for by the shell.
+proc shell(line, env) { return wait_for(["/bin/sh", "-c", line], env) }
+
+proc exec(file, words, env) { return wait_for([file, *words], env) }
+
+proc wait_for(words, env) {
+    cmd.flush()
+    try { return process_wait(process_start(words, {dir: repo.st.work ?? repo.st.cwd, env: env}).process, -1) } except e {
+        say.error(f"cannot start '{words[0]}': {cmd.why(e)}")
+        return 127
+    }
+}
+
+# --- files with the content ----------------------------------------------------------------
+
+proc old_side(c) { return c.old_mode == 0 ? "/dev/null" : file_for(c.from, c.old_mode, c.old, proc() { return changes.old_content(c) }) }
+
+proc new_side(c) {
+    if c.new_mode == 0 { return "/dev/null" }
+    if c.work and c.new_mode != modes.OTHER { return c.path }
+    return file_for(c.path, c.new_mode, changes.new_id(c), proc() { return changes.new_content(c) })
+}
+
+proc file_for(path, mode, id, content) {
+    if is_in_work(path, mode, id) { return path }
+    alloc whole := folder("git-blob") + "/" + repo.last_part(path)
+    locks.plain(whole, as_file(path, mode, id, content()))
+    return whole
+}
+
+# What a file in the work folder would have in it.
+proc as_file(path, mode, id, b) { return modes.is_file(mode) and repo.st.work != none ? work.smudge(path, b, id) : b }
+
+# Whether the file in the work folder is just that.
+proc is_in_work(path, mode, id) {
+    if repo.st.work == none or not modes.is_file(mode) { return false }
+    alloc e := index.find(path)
+    if e == none { return false }
+    return e.id == id and e.mode == mode and work.info(path) != none and work.really(e) == "same"
+}

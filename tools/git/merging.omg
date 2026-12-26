@@ -1,0 +1,707 @@
+;;;omg
+
+# tools/git/merging.omg: two trees that both come from a third
+#
+# Nothing in the work folder is needed for it or touched. The result is a tree
+# with what could be put together; where that did not work the files in it have
+# marks, and `stages` has the versions of all three. What the user should hear
+# is in `notes`.
+#
+# A file that one side has given another name and the other side has changed is
+# one file, and so is one that somebody put into a folder that the other side
+# has given another name. These rules, and what is said about them, are those
+# that Elijah Newren found for git's merge "ort": people know the messages.
+#
+# Words in here: side 1 is ours, side 2 theirs. A version is [mode, id] or
+# none. A node is what is known about a path: {v: the versions of the base, of
+# ours and theirs, from: the names that they had, odd: something about its
+# name could not be decided}.
+
+import "../unix/lib/cmd.omg" as cmd
+import "attributes.omg" as attributes
+import "changes.omg" as changes
+import "commits.omg" as commits
+import "config.omg" as config
+import "index.omg" as index
+import "locks.omg" as locks
+import "modes.omg" as modes
+import "names.omg" as names
+import "patch.omg" as patch
+import "paths.omg" as paths
+import "repo.omg" as repo
+import "store.omg" as store
+import "submodules.omg" as submodules
+import "switching.omg" as switching
+import "three.omg" as three
+import "trees.omg" as trees
+import "work.omg" as work
+
+# How a merge is to be made. `names` are ours, the base and theirs as the user
+# knows them.
+proc usual() {
+    alloc said := config.get("merge.renames", config.get("diff.renames", "true"))
+    alloc folders := config.get("merge.directoryrenames", "conflict")
+    return {
+        names: ["HEAD", "base", "theirs"], style: config.get("merge.conflictstyle", "merge"), favour: "", space: "", way: "", renames: config.truth(said) != false,
+        least: changes.ALL // 2, limit: config.count("merge.renamelimit", config.count("diff.renamelimit", 7000)),
+        renormal: config.yes("merge.renormalize", false), folders: config.truth(folders) == none ? "conflict" : config.truth(folders) ? "yes" : "no", depth: 0
+    }
+}
+
+# --- trees -------------------------------------------------------------------------------------
+
+# Merges three trees, "" for none. Returns {tree, clean, stages: [{path, v}],
+# notes: [{paths, kind, text}], inner: [{path, id}]}: submodules in which the user has to merge
+# the commit `id`.
+proc merge(base, ours, theirs, o) {
+    alloc m := {o: o, nodes: {}, notes: {}, clean: true, stages: {}, result: {}, live: {}, inner: [], left: [none, {}, {}], tree: [base, ours, theirs]}
+    alloc sides := [none, changes.between_trees(base, ours, paths.everything()), changes.between_trees(base, theirs, paths.everything())]
+    for s in 1..3 { for c in sides[s] {
+        alloc n := node(m, c.path)
+        if n.v[0] == none and c.old_mode != 0 {
+            alloc v := [c.old_mode, c.old]
+            n.v := [v, n.v[1] ?? v, n.v[2] ?? v]
+        }
+        n.v[s] := c.new_mode == 0 ? none : [c.new_mode, c.new]
+        n.changed := true
+    } }
+    if o.renames { follow_names(m, sides) }
+    if o.renormal { for path, n in m.nodes { renormalize(path, n.v) } }
+    alloc all := dict_keys(m.nodes)
+    all := cmd.sorted(all, proc(a, b) { return a > b })
+    # from the last to the first, so that what is in a folder comes before it
+    for path in all { decide(m, path) }
+    alloc out := {}
+    for path, v in m.result { out[path] := v }
+    return {tree: changed_tree(ours, out), clean: m.clean, stages: [{path: p, v: m.stages[p]} for p in in_order(dict_keys(m.stages))], notes: told(m), inner: m.inner}
+}
+
+# Where both sides have changed a file: the three texts as they would be if they
+# were added today, so that a change of .gitattributes or of a filter in
+# between is no change of the lines.
+proc renormalize(path, v) {
+    alloc base := v[0]
+    if base == none { return none }
+    if v[1] != none { if v[1][1] == base[1] { return none } }
+    if v[2] != none { if v[2][1] == base[1] { return none } }
+    for x in v { if x != none { if not modes.is_file(x[0]) { return none } } }
+    for i, x in v { if x != none {
+        alloc b := store.read(x[1], "blob")
+        alloc now := work.clean(path, work.smudge(path, b, x[1]))
+        if now != b { v[i] := [x[0], store.write("blob", now)] }
+    } }
+}
+
+proc in_order(list) { return cmd.sorted(list, proc(a, b) { return a < b }) }
+
+proc node(m, path) {
+    if not has_key(m.nodes, path) { m.nodes[path] := {v: [none, none, none], from: [path, path, path], odd: false, changed: false, gone: false, moved: false} }
+    return m.nodes[path]
+}
+
+# A message about one or more paths. `kind` is what programs know it by.
+proc note(m, list, kind, text) {
+    alloc path := list[0]
+    if not has_key(m.notes, path) { m.notes[path] := [] }
+    append(m.notes[path], {paths: list, kind: kind, text: text})
+}
+
+proc told(m) {
+    alloc out := []
+    for path in in_order(dict_keys(m.notes)) { out := [*out, *m.notes[path]] }
+    return out
+}
+
+proc same(a, b) { return a == none or b == none ? a == none and b == none : a[0] == b[0] and a[1] == b[1] }
+
+proc branch(m, s) { return s == 1 ? m.o.names[0] : m.o.names[2] }
+
+# A tree in which some paths are different: path to version, or to none.
+proc changed_tree(tree, wanted) {
+    if length(dict_keys(wanted)) == 0 { return tree == "" ? trees.EMPTY : tree }
+
+    proc folder(id, list) {
+        # `list` has [rest of the path, version]
+        alloc things := {}
+        for t in trees.list(id) { things[t[0]] := t }
+        alloc below := {}
+        for w in list {
+            alloc slash := str_find(w[0], "/")
+            if slash < 0 {
+                if w[1] == none { if has_key(things, w[0]) and things[w[0]][1] != modes.FOLDER { dict_delete(things, w[0]) } } else { things[w[0]] := [w[0], w[1][0], w[1][1]] }
+                continue
+            }
+            alloc name := w[0][:slash]
+            if not has_key(below, name) { below[name] := [] }
+            append(below[name], [w[0][slash + 1:], w[1]])
+        }
+        for name, part in below {
+            alloc old := has_key(things, name) and things[name][1] == modes.FOLDER ? things[name][2] : ""
+            alloc made := folder(old, part)
+            if made == "" {
+                if old != "" { dict_delete(things, name) }
+            } else { things[name] := [name, modes.FOLDER, made] }
+        }
+        alloc rest := [t for name, t in things]
+        return length(rest) == 0 ? "" : trees.write(rest)
+    }
+    alloc made := folder(tree, [[path, v] for path, v in wanted])
+    return made == "" ? trees.write([]) : made
+}
+
+# --- other names -------------------------------------------------------------------------------
+
+proc parent(path) {
+    alloc at := length(path) - 1
+    loop at >= 0 and path[at] != "/" { at -= 1 }
+    return at < 0 ? "" : path[:at]
+}
+
+proc last_part(path) {
+    alloc at := length(path) - 1
+    loop at >= 0 and path[at] != "/" { at -= 1 }
+    return path[at + 1:]
+}
+
+proc follow_names(m, sides) {
+    alloc with_folders := m.o.depth == 0 and m.o.folders != "no"
+    alloc gone := [none, {}, {}]       # folders that a side has no more, in which the other put something
+    if with_folders { for s in 1..3 { gone[s] := left_folders(m, sides, s) } }
+    alloc moves := [none, {}, {}]      # old name to new one
+    for s in 1..3 { moves[s] := moved(m, sides[s], s, gone[s]) }
+    if with_folders {
+        alloc folders := [none, moved_folders(m, moves[1], gone[1]), moved_folders(m, moves[2], gone[2])]
+        for dir in dict_keys(folders[1]) {
+            if has_key(folders[2], dir) {
+                dict_delete(folders[1], dir)
+                dict_delete(folders[2], dir)
+            }
+        }
+        for s in 1..3 { go_along(m, sides[s], s, moves[s], folders[3 - s], folders[s]) }
+    }
+    alloc all := {**moves[1]}
+    for old, new in moves[2] { all[old] := new }
+    for old in in_order(dict_keys(all)) { follow(m, old, moves) }
+}
+
+# The folders that a side has no more, and into which the other has put
+# something new.
+proc left_folders(m, sides, s) {
+    alloc out := {}
+    for c in sides[3 - s] {
+        if c.old_mode != 0 or m.nodes[c.path].v[s] != none { continue }
+        alloc dir := parent(c.path)
+        if dir != "" and is_left(m, s, dir) { out[dir] := true }
+    }
+    return out
+}
+
+# Whether the base has a folder that side s does not have.
+proc is_left(m, s, dir) {
+    if not has_key(m.left[s], dir) {
+        alloc before := trees.find(m.tree[0], dir)
+        alloc now := trees.find(m.tree[s], dir)
+        m.left[s][dir] := before != none and before[0] == modes.FOLDER and (now == none or now[0] != modes.FOLDER)
+    }
+    return m.left[s][dir]
+}
+
+proc is_below(path, dirs) {
+    alloc dir := parent(path)
+    loop dir != "" {
+        if has_key(dirs, dir) { return true }
+        dir := parent(dir)
+    }
+    return false
+}
+
+# Old to new names of the files that a side has moved. When nothing depends on
+# any of them nobody looks, and those on which nothing depends are only found
+# if their content is the same.
+proc moved(m, list, s, dirs) {
+    alloc out := {}
+    proc counts(c) { return c.status == "D" and (not same(m.nodes[c.path].v[3 - s], m.nodes[c.path].v[0]) or is_below(c.path, dirs)) }
+    if length([c for c in list if counts(c)]) == 0 { return out }
+    alloc some := changes.with_names([c for c in list if c.status == "D" or c.status == "A"], changes.ALL, false, m.o.limit, false, [])
+    alloc rest := []
+    alloc any := false
+    for c in some {
+        if c.status == "R" { out[c.from] := c.path } elif c.status == "A" { append(rest, c) } elif counts(c) {
+            append(rest, c)
+            any := true
+        }
+    }
+    if any and m.o.least < changes.ALL { for c in changes.with_names(rest, m.o.least, false, m.o.limit, false, []) { if c.status == "R" { out[c.from] := c.path } } }
+    return out
+}
+
+# Old to new names of folders: where most of the files went.
+proc moved_folders(m, moves, dirs) {
+    alloc counts := {}
+    for old, new in moves {
+        alloc a := parent(old)
+        alloc b := parent(new)
+        alloc first := true
+        loop has_key(dirs, a) or is_below(a, dirs) {
+            if a != b and (first or has_key(dirs, a)) {
+                if not has_key(counts, a) { counts[a] := {} }
+                counts[a][b] := (has_key(counts[a], b) ? counts[a][b] : 0) + 1
+            }
+            # the folder above went the same way if this one kept its own name
+            if b == "" or last_part(a) != last_part(b) { break }
+            a := parent(a)
+            b := parent(b)
+            first := false
+        }
+    }
+    alloc out := {}
+    for dir, places in counts {
+        alloc best := none
+        alloc most := 0
+        alloc twice := false
+        for place, n in places {
+            if n > most {
+                most := n
+                best := place
+                twice := false
+            } elif n == most { twice := true }
+        }
+        if twice {
+            note(m, [dir], "CONFLICT(directory rename unclear split)", f"CONFLICT (directory rename split): Unclear where to rename {dir} to; it was renamed to multiple other directories, with no destination getting a majority of the files.")
+            m.clean := false
+        } else { out[dir] := best }
+    }
+    return out
+}
+
+# What side s put into folders that the other side has moved goes along.
+# `own` are the folders that it has moved itself.
+proc go_along(m, list, s, moves, folders, own) {
+    if length(dict_keys(folders)) == 0 { return none }
+    alloc new_names := {}
+    for old, new in moves { new_names[new] := old }
+    alloc plans := []
+    alloc targets := {}
+    for c in list {
+        if c.new_mode == 0 { continue }
+        alloc old := has_key(new_names, c.path) ? new_names[c.path] : none
+        if old == none and c.old_mode != 0 { continue }
+        alloc dir := parent(c.path)
+        loop dir != "" and not has_key(folders, dir) { dir := parent(dir) }
+        if dir == "" { continue }
+        alloc to := folders[dir]
+        if has_key(own, to) {
+            note(m, [dir, c.path, to], "Directory rename skipped since directory was renamed on both sides", f"WARNING: Avoiding applying {dir} -> {to} rename to {c.path}, because {to} itself was renamed.")
+            continue
+        }
+        alloc path := (to == "" ? "" : to + "/") + c.path[length(dir) + 1:]
+        append(plans, [c.path, path, old])
+        if has_key(targets, path) { append(targets[path], c.path) } else { targets[path] := [c.path] }
+    }
+    alloc said := {}
+    for p in plans {
+        alloc [path, new, old] := p
+        alloc from := list_join(targets[new], ", ")
+        if trees.find(m.tree[s], new) != none {
+            m.clean := false
+            if not has_key(said, new) { note(m, [new, *targets[new]], "CONFLICT (file in way of directory rename)", f"CONFLICT (implicit dir rename): Existing file/dir at {new} in the way of implicit directory rename(s) putting the following path(s) there: {from}.") }
+            said[new] := true
+            continue
+        }
+        if length(targets[new]) > 1 {
+            m.clean := false
+            if not has_key(said, new) { note(m, [new, *targets[new]], "CONFLICT(directory rename collision)", f"CONFLICT (implicit dir rename): Cannot map more than one path to {new}; implicit directory renames tried to put these paths there: {from}") }
+            said[new] := true
+            continue
+        }
+        alloc a := node(m, path)
+        alloc b := node(m, new)
+        b.v[s] := a.v[s]
+        b.from[s] := path
+        a.v[s] := none
+        b.moved := true
+        if same(a.v[0], none) and same(a.v[3 - s], none) { a.gone := true }
+        if old != none { moves[old] := new }
+        alloc here := branch(m, s)
+        alloc there := branch(m, 3 - s)
+        if m.o.folders == "conflict" {
+            b.odd := true
+            note(m, [new, path], "CONFLICT (directory rename suggested)", old == none ? f"CONFLICT (file location): {path} added in {here} inside a directory that was renamed in {there}, suggesting it should perhaps be moved to {new}." : f"CONFLICT (file location): {old} renamed to {path} in {here}, inside a directory that was renamed in {there}, suggesting it should perhaps be moved to {new}.")
+        } else {
+            note(m, [new, path], "Path updated due to directory rename", old == none ? f"Path updated: {path} added in {here} inside a directory that was renamed in {there}; moving it to {new}." : f"Path updated: {old} renamed to {path} in {here}, inside a directory that was renamed in {there}; moving it to {new}.")
+        }
+    }
+}
+
+# Brings together what belongs to a file that one side or both have moved.
+proc follow(m, old, moves) {
+    alloc a := node(m, old)
+    alloc base := a.v[0]
+    if has_key(moves[1], old) and has_key(moves[2], old) {
+        alloc one := moves[1][old]
+        alloc two := moves[2][old]
+        if one == two {
+            alloc b := node(m, one)
+            b.v[0] := base
+            b.moved := true
+            a.gone := true
+            return none
+        }
+        alloc x := node(m, one)
+        alloc y := node(m, two)
+        alloc r := content(m, old, base, x.v[1], y.v[2], [old, one, two], 1)
+        alloc not_text := not r.clean and same(r.v, x.v[1])
+        x.v[1] := r.v
+        if not not_text { y.v[2] := r.v }
+        a.odd := true
+        x.odd := true
+        y.odd := true
+        note(m, [old, one, two], "CONFLICT (rename/rename)", f"CONFLICT (rename/rename): {old} renamed to {one} in {branch(m, 1)} and to {two} in {branch(m, 2)}.")
+        return none
+    }
+    alloc s := has_key(moves[1], old) ? 1 : 2
+    alloc other := 3 - s
+    alloc new := moves[s][old]
+    alloc b := node(m, new)
+    b.moved := true
+    alloc in_the_way := b.v[other] != none
+    alloc deleted := a.v[other] == none
+    alloc other_kind := not deleted and modes.is_file(a.v[other][0]) != modes.is_file(b.v[s][0])
+    if other_kind { in_the_way := false }
+    if in_the_way and not deleted {
+        alloc from := s == 1 ? [old, new, old] : [old, old, new]
+        alloc r := content(m, old, base, s == 1 ? b.v[1] : a.v[1], s == 1 ? a.v[2] : b.v[2], from, 1)
+        b.v[s] := r.v
+        if not r.clean { note(m, [new, old], "CONFLICT (rename involved in collision)", f"CONFLICT (rename involved in collision): rename of {old} -> {new} has content conflicts AND collides with another path; this may result in nested conflict markers.") }
+    } elif in_the_way {
+        b.odd := true
+        note(m, [new, old], "CONFLICT (rename/delete)", f"CONFLICT (rename/delete): {old} renamed to {new} in {branch(m, s)}, but deleted in {branch(m, other)}.")
+    } else {
+        b.v[0] := base
+        b.from[0] := old
+        if other_kind {
+            # what stands under the old name now is something else
+            a.v[0] := none
+            a.moved := true
+            return none
+        }
+        if deleted {
+            b.odd := true
+            note(m, [new, old], "CONFLICT (rename/delete)", f"CONFLICT (rename/delete): {old} renamed to {new} in {branch(m, s)}, but deleted in {branch(m, other)}.")
+        } else {
+            b.v[other] := a.v[other]
+            b.from[other] := old
+        }
+    }
+    a.gone := true
+}
+
+# --- one path ------------------------------------------------------------------------------------
+
+# Notes what the path is to be, and what is above it.
+proc set(m, path, v) {
+    m.result[path] := v
+    if v == none { return none }
+    alloc dir := parent(path)
+    loop dir != "" and not has_key(m.live, dir) {
+        m.live[dir] := true
+        dir := parent(dir)
+    }
+}
+
+proc conflict(m, path, versions) {
+    m.clean := false
+    m.stages[path] := versions
+}
+
+# "name~HEAD", where nothing else is.
+proc beside(m, path, s) {
+    alloc name := path + "~"
+    for c in branch(m, s) { name += c == "/" ? "_" : c }
+    alloc out := name
+    alloc n := 0
+    loop has_key(m.nodes, out) or trees.find(m.tree[1], out) != none or trees.find(m.tree[2], out) != none {
+        out := f"{name}_{n}"
+        n += 1
+    }
+    alloc made := node(m, out)
+    made.gone := true
+    return out
+}
+
+proc decide(m, path) {
+    alloc n := m.nodes[path]
+    if n.gone {
+        # nothing of the old name stays
+        if not has_key(m.result, path) and trees_file(m, path) { set(m, path, none) }
+        return none
+    }
+    alloc [base, a, b] := n.v
+    alloc v := n.moved or n.odd ? false : settled(n)
+    alloc blocked := has_key(m.live, path)
+    if blocked and v != none and (a != none or b != none) {
+        # a folder stands there: the file has to go somewhere else
+        alloc at := trees.find(m.tree[1], path)
+        alloc s := at != none and at[0] == modes.FOLDER ? 2 : 1
+        set(m, path, none)
+        alloc new := beside(m, path, s)
+        note(m, [new, path], "CONFLICT (file/directory)", f"CONFLICT (file/directory): directory in the way of {path} from {branch(m, s)}; moving it to {new} instead.")
+        path := new
+    }
+    if v != false {
+        set(m, path, v)
+        if blocked and v != none { conflict(m, path, n.v) }
+        return none
+    }
+    if a != none and b != none {
+        if a[0] & 0o170000 != b[0] & 0o170000 { return two_kinds(m, path, n) }
+        alloc r := content(m, path, base, a, b, n.from, 0)
+        set(m, path, r.v)
+        if not r.clean {
+            alloc what := r.v[0] == modes.OTHER ? "submodule" : base == none ? "add/add" : "content"
+            note(m, [path], "CONFLICT (contents)", f"CONFLICT ({what}): Merge conflict in {path}")
+        }
+        if not r.clean or blocked or n.odd { conflict(m, path, n.v) }
+        return none
+    }
+    if base != none and (a != none or b != none) {
+        # changed by one, deleted by the other
+        alloc s := a != none ? 1 : 2
+        v := a ?? b
+        if not (n.odd and v[1] == base[1]) {
+            note(m, [path], "CONFLICT (modify/delete)", f"CONFLICT (modify/delete): {path} deleted in {branch(m, 3 - s)} and modified in {branch(m, s)}.  Version {branch(m, s)} of {path} left in tree.")
+        }
+        set(m, path, m.o.depth > 0 ? base : v)
+        conflict(m, path, n.v)
+        return none
+    }
+    if a != none or b != none {
+        set(m, path, a ?? b)
+        if blocked or n.odd { conflict(m, path, n.v) }
+        return none
+    }
+    set(m, path, none)
+    if n.odd and base != none and not blocked { conflict(m, path, n.v) }
+}
+
+proc trees_file(m, path) {
+    alloc there := trees.find(m.tree[1], path)
+    return there != none and there[0] != modes.FOLDER
+}
+
+# What it is when only one side has changed it, or both have done the same;
+# false when that is not so.
+proc settled(n) {
+    alloc [base, a, b] := n.v
+    if same(a, b) or same(a, base) { return b }
+    if same(b, base) { return a }
+    return false
+}
+
+# A file on one side, a link or another repository on the other: both stay.
+proc two_kinds(m, path, n) {
+    alloc [base, a, b] := n.v
+    if m.o.depth > 0 {
+        set(m, path, base)
+        conflict(m, path, n.v)
+        return none
+    }
+    alloc first := modes.is_file(a[0])
+    alloc second := not first and modes.is_file(b[0])
+    if not first and not second {
+        first := true
+        second := true
+    }
+    alloc path_a := first ? beside(m, path, 1) : path
+    alloc path_b := second ? beside(m, path, 2) : path
+    note(m, [path, *(first ? [path_a] : []), *(second ? [path_b] : [])], "CONFLICT (distinct modes)", f"CONFLICT (distinct types): {path} had different types on each side; renamed {first and second ? "both" : "one"} of them so each can be recorded somewhere.")
+    if first and second { set(m, path, none) }
+    proc is_kind(v) { return base != none and base[0] & 0o170000 == v[0] & 0o170000 }
+    set(m, path_a, a)
+    conflict(m, path_a, [is_kind(a) ? base : none, a, none])
+    set(m, path_b, b)
+    conflict(m, path_b, [is_kind(b) ? base : none, none, b])
+}
+
+# --- one file ---------------------------------------------------------------------------------------
+
+# Merges versions of a file: {v, clean}. `from` are the names that it had,
+# `longer` is by how much its marks are longer than usual.
+proc content(m, path, base, a, b, from, longer) {
+    alloc o := m.o
+    alloc clean := true
+    alloc mode := b[0]
+    if a[0] != b[0] and (base == none or a[0] != base[0]) {
+        mode := a[0]
+        clean := base != none and b[0] == base[0]
+    }
+    if a[1] == b[1] or (base != none and a[1] == base[1]) { return {v: [mode, b[1]], clean: clean} }
+    if base != none and b[1] == base[1] { return {v: [mode, a[1]], clean: clean} }
+    if not modes.is_file(a[0]) {
+        if o.depth > 0 and base != none { return {v: [mode, base[1]], clean: false} }
+        if a[0] == modes.OTHER {
+            alloc r := submodules.merged(path, base == none ? none : base[1], a[1], b[1])
+            if r.id != none {
+                note(m, [path], "Fast forwarding submodule", f"Note: Fast-forwarding submodule {path} to {r.id}")
+                return {v: [mode, r.id], clean: clean}
+            }
+            alloc text := f"Failed to merge submodule {path}"
+            if r.why != "" { text += f" ({r.why})" }
+            if length(r.both) > 0 { text += f", but {length(r.both) == 1 ? "there is a merge that has" : "there are merges that have"} both:" }
+            for l in r.both { text += "\n    " + l }
+            note(m, [path], r.kind, text)
+            append(m.inner, {path: path, id: b[1]})
+        } elif o.favour == "theirs" { return {v: [mode, b[1]], clean: clean} } elif o.favour == "ours" { return {v: [mode, a[1]], clean: clean} }
+        return {v: [mode, a[1]], clean: false}
+    }
+    alloc texts := [base == none or not modes.is_file(base[0]) ? to_bytes([]) : store.read(base[1], "blob"), store.read(a[1], "blob"), store.read(b[1], "blob")]
+    alloc labels := [o.names[0], o.names[1], o.names[2]]
+    if from[0] != from[1] or from[1] != from[2] { labels := [f"{labels[0]}:{from[1]}", f"{labels[1]}:{from[0]}", f"{labels[2]}:{from[2]}"] }
+    alloc r := texts_merged(path, texts, labels, o, longer + 2 * o.depth)
+    if r.binary { note(m, [path], "CONFLICT (binary)", f"warning: Cannot merge binary files: {path} ({labels[0]} vs. {labels[2]})") }
+    note(m, [path], "Auto-merging", f"Auto-merging {path}")
+    return {v: [mode, store.write("blob", r.text)], clean: clean and r.conflicts == 0}
+}
+
+# Merges texts of a file as its attributes say: {text, conflicts, binary}.
+# `labels` are the names of ours, the base and theirs.
+proc texts_merged(path, texts, labels, o, longer) {
+    alloc said := attributes.of(path)
+    alloc how := has_key(said, "merge") ? said["merge"] : none
+    alloc size := 7
+    if has_key(said, "conflict-marker-size") and type_of(said["conflict-marker-size"]) == 4 { size := config.number(said["conflict-marker-size"]) ?? 7 }
+    if how == none { how := config.get("merge.default", "text") } elif how == true { how := "text" } elif how == false { how := "binary" }
+    alloc program := config.get(f"merge.{how}.driver", none)
+    if o.depth > 0 and program != none and config.has(f"merge.{how}.recursive") {
+        how := config.get(f"merge.{how}.recursive", "text")
+        program := config.get(f"merge.{how}.driver", none)
+    }
+    if program != none { return by_program(program, path, texts, labels, size + longer) }
+    alloc binary := how == "binary"
+    for t in texts { if patch.is_binary(t) { binary := true } }
+    if binary {
+        if o.depth > 0 { return {text: texts[0], conflicts: 0, binary: false} }
+        if o.favour == "ours" or o.favour == "theirs" { return {text: texts[o.favour == "ours" ? 1 : 2], conflicts: 0, binary: false} }
+        return {text: texts[1], conflicts: 1, binary: true}
+    }
+    alloc x := three.usual()
+    x.names := labels
+    x.style := o.style
+    x.favour := how == "union" ? "union" : o.favour
+    x.size := size + longer
+    x.space := o.space
+    x.way := o.way
+    alloc r := three.merge(texts[0], texts[1], texts[2], x)
+    return {text: r.text, conflicts: r.conflicts, binary: false}
+}
+
+# A program that the user has chosen for such files, as in "merge-it %O %A %B".
+proc by_program(program, path, texts, labels, size) {
+    alloc files := []
+    for t in texts {
+        alloc name := f"{repo.st.dir}/.merge_file_{getpid()}_{length(files)}"
+        alloc h := file_open(name, "wb")
+        try { file_write(h, t) } finally { file_close(h) }
+        append(files, name)
+    }
+    alloc line := ""
+    alloc i := 0
+    alloc parts := {"O": files[0], "A": files[1], "B": files[2], "L": f"{size}", "P": quoted(path), "S": quoted(labels[1]), "X": quoted(labels[0]), "Y": quoted(labels[2]), "%": "%"}
+    loop i < length(program) {
+        if program[i] == "%" and i + 1 < length(program) and has_key(parts, program[i + 1]) {
+            line += parts[program[i + 1]]
+            i += 2
+        } else {
+            line += program[i]
+            i += 1
+        }
+    }
+    try {
+        cmd.flush()
+        alloc dir := repo.st.work ?? repo.st.dir
+        alloc p := process_start(["/bin/sh", "-c", line], {dir: dir})
+        alloc code := process_wait(p.process, -1)
+        return {text: cmd.needed(files[1]), conflicts: code == 0 ? 0 : 1, binary: false}
+    } finally { for f in files { try { file_remove(f) } except e { } } }
+}
+
+proc quoted(text) {
+    alloc out := "'"
+    for c in text { out += c == "'" ? "'\\''" : c }
+    return out + "'"
+}
+
+# --- commits ---------------------------------------------------------------------------------------------
+
+# Merges two commits. `bases` are what they come from, or none to look for
+# that. When there are several, they are merged first.
+proc merge_commits(ours, theirs, bases, o) {
+    alloc found := bases ?? commits.bases(ours, [theirs])
+    alloc n := length(found)
+    alloc how := {**o}
+    how.names := [o.names[0], n == 0 ? "empty tree" : n == 1 ? names.short(found[0]) : "merged common ancestors", o.names[2]]
+    return merge(one_of(found, o), commits.read(ours).tree, commits.read(theirs).tree, how)
+}
+
+# The tree that several commits have in common, "" when there are none.
+proc one_of(found, o) {
+    if length(found) == 0 { return "" }
+    # the oldest first
+    alloc i := length(found) - 1
+    alloc now := found[i]
+    loop i > 0 {
+        i -= 1
+        alloc deeper := {**o, depth: o.depth + 1, names: ["Temporary merge branch 1", "", "Temporary merge branch 2"], favour: ""}
+        alloc r := merge_commits(now, found[i], none, deeper)
+        alloc c := commits.read(now)
+        now := store.pretend("commit", string_bytes(f"tree {r.tree}\nparent {now}\nparent {found[i]}\nauthor {c.author}\ncommitter {c.committer}\n\n"))
+    }
+    return commits.read(now).tree
+}
+
+# --- into the work folder ----------------------------------------------------------------------------------
+
+# Writes what a merge has given over the files of the tree `head`. `what` and
+# `then` are for the message when files of the user stand in the way. False if
+# they do: nothing has happened then. The caller has the lock of the index.
+proc land(r, head, what, then) {
+    alloc p := switching.plan(head, r.tree)
+    if not switching.is_free(p) {
+        switching.complain(p, what, then)
+        return false
+    }
+    switching.go(p)
+    for s in r.stages {
+        # what is to be solved is here even if a sparse checkout leaves it out
+        alloc e := index.find(s.path)
+        if e != none { if (e.bits & index.SKIP) != 0 { work.write(e) } }
+        index.remove(s.path)
+        for i, v in s.v { if v != none { index.put(index.entry(s.path, v[0], v[1], i + 1)) } }
+    }
+    # with the marks of the conflicts in it: `git diff AUTO_MERGE` shows what
+    # the user has done since
+    locks.plain(repo.file("AUTO_MERGE"), r.tree + "\n")
+    return true
+}
+
+# Writes what is not in the tree `head` but in the index into the files, also
+# where a sparse checkout leaves them out: for those who want such changes to
+# be in the files only.
+proc bring(head) {
+    for x in changes.in_index(head, paths.everything()) {
+        alloc e := index.find(x.path)
+        if e == none { continue }
+        if (e.bits & index.SKIP) == 0 { continue }
+        work.write(e)
+        e.bits := e.bits & ~index.SKIP
+    }
+}
+
+# The notes, for the user.
+proc tell(r) {
+    for n in r.notes { cmd.text(n.text + "\n") }
+    if length(r.inner) == 0 { return none }
+    cmd.line("What is in a submodule can only be put together in the submodule:")
+    for s in r.inner { cmd.line(f"  in {s.path}: merge {s.id[:10]}, or check out a commit that has both") }
+    cmd.line(f"  then here: git add {list_join([s.path for s in r.inner], " ")}")
+}

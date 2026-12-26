@@ -1,0 +1,642 @@
+;;;omg
+
+# tools/git/commands/getting.omg: fetch, ls-remote, pull
+
+import "../../unix/lib/cmd.omg" as cmd
+import "../addresses.omg" as addresses
+import "../along.omg" as along
+import "../bundles.omg" as bundles
+import "../commits.omg" as commits
+import "../config.omg" as config
+import "../dates.omg" as dates
+import "../depths.omg" as depths
+import "../fetching.omg" as fetching
+import "../ids.omg" as ids
+import "../locks.omg" as locks
+import "../names.omg" as names
+import "../options.omg" as options
+import "../refs.omg" as refs
+import "../remotes.omg" as remotes
+import "../repo.omg" as repo
+import "../say.omg" as say
+import "../store.omg" as store
+import "../wild.omg" as wild
+import "../worktrees.omg" as worktrees
+
+# --- what is told about each name ------------------------------------------------------------------------------
+
+# "heads/", "tags/" and "remotes/" go without saying.
+proc plain(name) {
+    for before in ["refs/heads/", "refs/tags/", "refs/remotes/"] { if name[:length(before)] == before { return name[length(before):] } }
+    return name
+}
+
+proc filled(text, wide) { return length(text) >= wide ? text : text + list_join([" " for _ in length(text)..wide], "") }
+
+# An address as it is shown: without "/" and ".git" at its end.
+proc place(url) {
+    alloc end := length(url)
+    loop end > 0 and url[end - 1] == "/" { end -= 1 }
+    if end > 5 and url[end - 4:end] == ".git" { end -= 4 }
+    return url[:end]
+}
+
+# Lines about names: "From" stands before the first of them.
+class Report {
+    proc init(url, map, o) {
+        self.url := url
+        self.o := o
+        self.begun := false
+        alloc id := 7
+        alloc wide := 10
+        for m in map {
+            for x in [m.id, m.to == none ? none : refs.id(m.to)] { if x != none { if store.has(x) { if length(names.short(x)) > id { id := length(names.short(x)) } } } }
+            if m.to == none or m.name == "HEAD" or m.to == "" { continue }
+            if not o.verbose and refs.id(m.to) == m.id { continue }
+            alloc n := length(plain(m.name))
+            if 21 + n + 4 + length(plain(m.to)) < 80 and n > wide { wide := n }
+        }
+        self.id := 2 * id + 3
+        self.wide := wide
+    }
+
+    proc line(sign, what, from, to, why) {
+        if self.o.quiet and sign != "!" { return none }
+        if not self.begun {
+            self.begun := true
+            say.err(f"From {self.url}\n")
+        }
+        say.err(f" {sign} {filled(what, self.id)} {filled(plain(from), self.wide)} -> {plain(to)}{why == "" ? "" : "  (" + why + ")"}\n")
+    }
+}
+
+# --- which names ----------------------------------------------------------------------------------------------------
+
+# What the server has to tell about, for these rules.
+proc beginnings(rules, more) {
+    alloc out := {}
+    for r in rules {
+        if r.no { continue }
+        alloc star := str_find(r.from, "*")
+        if star >= 0 { out[r.from[:star]] := true } elif not ids.is_id(r.from) {
+            for before in ["", "refs/", "refs/tags/", "refs/heads/", "refs/remotes/"] { out[before + (r.from == "" ? "HEAD" : r.from)] := true }
+            out[f"refs/remotes/{r.from}/HEAD"] := true
+        }
+    }
+    for x in more { out[x] := true }
+    return dict_keys(out)
+}
+
+# One line for each name that comes: {name, id, to, force, merge}. `merge` is
+# "yes" if it is for the next merge, "no", or "quiet" when nothing is noted.
+proc taken_by(list, r, must) {
+    alloc out := []
+    if r.star {
+        for name, x in list { if name != "HEAD" {
+            alloc to := remotes.applied(r, name)
+            if to != none { append(out, {name: name, id: x.id, to: to == "" ? none : to, force: r.force, merge: "no"}) }
+        } }
+        return out
+    }
+    alloc from := r.from == "" ? "HEAD" : r.from
+    alloc name := ids.is_id(from) ? from : remotes.complete(list, from)
+    if name == none {
+        if must { say.die(f"couldn't find remote ref {from}") }
+        return out
+    }
+    alloc to := r.to
+    if to == "" { to := none }
+    if to != none and to[:5] != "refs/" {
+        # "master:x" makes a branch out of a branch, a tag out of a tag
+        to := to[:6] == "heads/" or to[:5] == "tags/" or to[:8] == "remotes/" ? "refs/" + to : name[:10] == "refs/tags/" ? "refs/tags/" + to : name[:13] == "refs/remotes/" ? "refs/remotes/" + to : "refs/heads/" + to
+    }
+    if to != none and not refs.is_valid(to) { say.die(f"Not a valid ref name: '{to}'") }
+    return [{name: name, id: ids.is_id(from) ? from : list[name].id, to: to, force: r.force, merge: "no"}]
+}
+
+proc whole_map(remote, rules, list, o) {
+    alloc out := []
+    alloc follow := false              # tags come along when something is kept here
+    if length(rules) > 0 {
+        for r in rules { if not r.no {
+            for m in taken_by(list, r, true) { if not remotes.is_left_out(rules, m.name) { append(out, {**m, merge: "yes"}) } }
+            if r.to != none and r.to != "" { follow := true }
+        } }
+        # what is kept here under a name of its own is renewed too
+        alloc more := []
+        alloc keep := o.refmap == none ? remote.fetch : [remotes.rule(t) for t in o.refmap if t != ""]
+        for m in out { if not remotes.is_left_out(keep, m.name) { for r in keep { if not r.no {
+            alloc to := remotes.applied(r, m.name)
+            if to != none and to != "" and to != m.to { append(more, {**m, to: to, force: r.force, merge: "quiet"}) }
+        } } } }
+        out := [*out, *more]
+    } else {
+        alloc branch := refs.head_branch()
+        alloc short := branch == none ? "" : refs.short(branch)
+        alloc merge := branch != none and config.get(f"branch.{short}.remote", none) == remote.name ? config.all(f"branch.{short}.merge") : []
+        if length(remote.fetch) == 0 and length(merge) == 0 {
+            if not has_key(list, "HEAD") { say.die("couldn't find remote ref HEAD") }
+            return [[{name: "HEAD", id: list["HEAD"].id, to: none, force: false, merge: "yes"}], false]
+        }
+        for i, r in remote.fetch { if not r.no {
+            for m in taken_by(list, r, false) { if not remotes.is_left_out(remote.fetch, m.name) { append(out, m) } }
+            if r.to != none and r.to != "" { follow := true }
+            if i == 0 and not (branch != none and config.has(f"branch.{short}.merge")) and length(out) > 0 and not r.star { out[0].merge := "yes" }
+        } }
+        for name in merge {
+            alloc whole := remotes.complete(list, name)
+            if whole == none { continue }
+            alloc hit := false
+            for m in out { if m.name == whole {
+                m.merge := "yes"
+                hit := true
+            } }
+            if not hit { append(out, {name: whole, id: list[whole].id, to: none, force: false, merge: "yes"}) }
+        }
+    }
+    if o.tags == "all" { for m in taken_by(list, remotes.rule("refs/tags/*:refs/tags/*"), false) { append(out, m) } }
+    # each only once
+    alloc seen := {}
+    alloc once := []
+    for m in out {
+        if m.to == none {
+            append(once, m)
+            continue
+        }
+        if has_key(seen, m.to) {
+            if seen[m.to].name != m.name { say.die(f"Cannot fetch both {seen[m.to].name} and {m.name} to {m.to}") }
+            continue
+        }
+        seen[m.to] := m
+        append(once, m)
+    }
+    return [once, follow]
+}
+
+# Tags that belong to something that is here, or comes.
+proc tags_for(list, map) {
+    alloc coming := {m.id: true for m in map}
+    alloc have := {m.to: true for m in map if m.to != none}
+    alloc out := []
+    for name, x in list {
+        if name[:10] != "refs/tags/" or has_key(have, name) or refs.id(name) != none { continue }
+        alloc end := x.peeled ?? x.id
+        if has_key(coming, end) or store.is_kept(end) { append(out, {name: name, id: x.id, to: name, force: false, merge: "no"}) }
+    }
+    return out
+}
+
+# --- fetch --------------------------------------------------------------------------------------------------------------
+
+alloc FETCH := "fetch [<options>] [<repository> [<refspec>...]]
+fetch [<options>] <group>
+fetch --multiple [<options>] [(<repository> | <group>)...]
+fetch --all [<options>]"
+alloc FETCH_SPEC := "v,verbose q,quiet all set-upstream a,append atomic upload-pack= f,force m,multiple t,tags n j,jobs= prefetch p,prune P,prune-tags recurse-submodules: recurse-submodules-default= submodule-prefix= dry-run porcelain write-fetch-head k,keep u,update-head-ok progress depth= shallow-since= shallow-exclude= deepen= unshallow refetch update-shallow refmap= o,server-option= 4,ipv4 6,ipv6 negotiation-tip= filter= auto-maintenance auto-gc show-forced-updates write-commit-graph stdin no-tags"
+
+proc fetch(words) {
+    repo.need()
+    alloc o := options.read(words, FETCH_SPEC, FETCH)
+    addresses.take(o)
+    say.leave(with_options(o, "fetch" + list_join([" " + addresses.shown(w) for w in words], "")))
+}
+
+# The options for a connection that several commands have.
+proc how_deep(o) {
+    alloc get := fetching.usual()
+    alloc n := 0
+    for x in [o.depth, o.deepen, o.unshallow] { if x != none and x != false { n += 1 } }
+    if o.depth != none and o.deepen != none { say.die("options '--deepen' and '--depth' cannot be used together") }
+    if o.depth != none and o.unshallow == true { say.die("options '--depth' and '--unshallow' cannot be used together") }
+    if o.depth != none {
+        if not names.is_number(o.depth) or int(o.depth) < 1 { say.die(f"depth {o.depth} is not a positive number") }
+        get.depth := int(o.depth)
+    }
+    if o.deepen != none {
+        if o.deepen[:1] == "-" { say.die("negative depth in --deepen is not supported") }
+        get.depth := int(o.deepen)
+        get.more := true
+    }
+    if o.unshallow == true {
+        if length(depths.ends()) == 0 { say.die("--unshallow on a complete repository does not make sense") }
+        get.depth := depths.ALL
+    }
+    if o.shallow_since != none {
+        alloc at := dates.understood(o.shallow_since)
+        if at == none { say.die(f"invalid date: {o.shallow_since}") }
+        get.since := at
+    }
+    get.without := options.all(o, "shallow-exclude")
+    if o.filter != none { say.warning("parts of a repository cannot be left out yet: everything is fetched") }
+    get.quiet := o.quiet == true
+    get.tell := o.quiet != true and (o.progress == true or o.progress == none and cmd.is_terminal(2))
+    return get
+}
+
+# The same, and then what submodules need.
+proc with_options(o, noted) {
+    alloc way := along.way(o.recurse_submodules, "fetch.recursesubmodules")
+    if way == "no" or not along.has_any() { return get_all(o, noted) }
+    alloc old := along.tips()
+    alloc code := get_all(o, noted)
+    if code != 0 { return code }
+    alloc new := along.tips()
+    # what has no name yet stands in FETCH_HEAD
+    if file_exists(repo.file("FETCH_HEAD")) and o.dry_run != true { for l in store.split(read_file(repo.file("FETCH_HEAD")), "\n") { if l != "" {
+        alloc id := commits.behind(store.split(l, "\t")[0])
+        if id != none { append(new, id) }
+    } } }
+    alloc words := []
+    for name in ["quiet", "dry-run", "force", "update-head-ok"] { if o[options.key(name)] == true { append(words, "--" + name) } }
+    for name in ["prune", "prune-tags", "tags"] { if o[options.key(name)] != none { append(words, (o[options.key(name)] ? "--" : "--no-") + name) } }
+    for _ in 0..options.count(o, "verbose") { append(words, "-v") }
+    return along.fetch(old, new, {way: way, usual: o.recurse_submodules_default ?? "on-demand", words: words, quiet: o.quiet == true, prefix: o.submodule_prefix ?? ""})
+}
+
+proc get_all(o, noted) {
+    alloc get := how_deep(o)
+    alloc how := {
+        get: get, verbose: o.verbose == true, quiet: o.quiet == true, dry: o.dry_run == true, append: o.append == true, force: o.force == true,
+        prune: o.prune, prune_tags: o.prune_tags, tags: o.tags == true ? "all" : o.tags == false or o.n == true ? "none" : none,
+        head_ok: o.update_head_ok == true, note: o.write_fetch_head != false and o.dry_run != true, shallow: o.update_shallow == true,
+        refmap: o.refmap == none ? none : options.all(o, "refmap"), upload: o.upload_pack, noted: env_get("GIT_REFLOG_ACTION") ?? noted, follow: o.set_upstream == true, aside: o.prefetch == true, telling: o.show_forced_updates ?? config.yes("fetch.showforcedupdates", true), warned: false
+    }
+    alloc lines := o.stdin == true ? [l for l in store.split(bytes_to_string(cmd.all_of("-")), "\n") if l != ""] : []
+    alloc rest := o.rest
+    alloc many := o.all == true or o.multiple == true
+    if o.all == true {
+        if length(rest) > 0 { say.die("fetch --all does not take a repository argument") }
+        rest := [n for n in remotes.all() if not config.yes(f"remote.{n}.skipdefaultupdate", false) and not config.yes(f"remote.{n}.skipfetchall", false)]
+        if length(rest) == 0 { return 0 }
+        many := length(rest) > 1
+    } elif length(rest) == 1 and config.has("remotes." + rest[0]) or o.multiple == true {
+        alloc list := []
+        for name in rest { if config.has("remotes." + name) { for t in config.all("remotes." + name) { list := [*list, *[w for w in store.split(t ?? "", " ") if w != ""]] } } else { append(list, name) } }
+        rest := list
+        many := true
+    }
+    if many {
+        alloc code := 0
+        alloc given := []
+        for g in o.given {
+            alloc [word, value] := g
+            if word in ["all", "multiple", "jobs", "append", "stdin", "recurse-submodules", "recurse-submodules-default", "submodule-prefix"] { continue }
+            alloc dash := length(word) == 1 ? "-" : "--"
+            append(given, value == true ? dash + word : value == false ? "--no-" + word : length(word) == 1 ? "-" + word + value : f"--{word}={value}")
+        }
+        if how.note and not how.append { locks.plain(repo.file("FETCH_HEAD"), "") }
+        # each in a process of its own: one that cannot be reached does not keep
+        # us from the others
+        for name in rest {
+            if not how.quiet { cmd.line(f"Fetching {name}") }
+            cmd.flush()
+            alloc p := process_start([executable_path(), "--git-dir=" + repo.st.dir, *(repo.st.work == none ? [] : ["--work-tree=" + repo.st.work]), "fetch", "--append", "--no-recurse-submodules", *given, name], {})
+            if process_wait(p.process, -1) != 0 {
+                say.error(f"could not fetch {name}")
+                code := 1
+            }
+        }
+        return code
+    }
+    alloc name := length(rest) > 0 ? rest[0] : remotes.usual()
+    alloc remote := remotes.find(name)
+    if not remote.known and length(rest) == 0 and not is_there(name) {
+        say.warning("nothing was fetched: this repository knows no other one (git remote add origin <address>)")
+        return 0
+    }
+    return run(remote, read_rules([*rest[1:], *lines]), how)
+}
+
+# "tag v1.0" is two words.
+proc read_rules(words) {
+    alloc out := []
+    alloc i := 0
+    loop i < length(words) {
+        alloc w := words[i]
+        i += 1
+        if w == "tag" {
+            if i == length(words) { say.die("You need to specify a tag name.") }
+            w := f"refs/tags/{words[i]}:refs/tags/{words[i]}"
+            i += 1
+        }
+        alloc r := remotes.rule(w)
+        if not remotes.is_fine(r) { say.die(f"invalid refspec '{w}'") }
+        append(out, r)
+    }
+    return out
+}
+
+proc open(remote, url, service, program, quiet) {
+    alloc a := addresses.parse(url)
+    if a.kind == "file" {
+        if bundles.is_one(repo.whole(a.path)) {
+            if service != "upload-pack" { say.die(f"'{a.path}' is a bundle: nothing can be pushed to it") }
+            return bundles.Bundle(repo.whole(a.path), a.path)
+        }
+        if not is_there(a.path) { say.die(f"'{a.path}' does not appear to be a git repository\nfatal: Could not read from remote repository.\n\nIs its address right, and are you allowed to read it?") }
+    }
+    return fetching.Session(a, {service: service, program: program ?? (service == "upload-pack" ? remote.upload : remote.receive), quiet: quiet})
+}
+
+proc is_there(path) {
+    for end in ["/.git", "", ".git/.git", ".git"] { if file_exists(repo.whole(path) + end) { return true } }
+    return false
+}
+
+# Gets what the rules say from one repository. Returns the number to end with.
+# --prefetch: everything gets its place below refs/prefetch/, where nobody
+# works with it, so that a later fetch finds most of it here.
+proc aside(rules) {
+    alloc out := []
+    for r in rules {
+        if r.no { append(out, r) } elif r.from[:10] != "refs/tags/" and (r.to ?? "") != "" {
+            append(out, remotes.rule(f"+{r.from}:refs/prefetch/{r.to[:5] == "refs/" ? r.to[5:] : r.to}"))
+        }
+    }
+    return out
+}
+
+proc run(remote, rules, how) {
+    if how.aside {
+        rules := aside(rules)
+        remote.fetch := aside(remote.fetch)
+        if length(remote.fetch) + length(rules) == 0 { return 0 }
+    }
+    alloc url := remote.urls[0]
+    how.tags := how.tags ?? remote.tags
+    if how.note and not how.append { locks.plain(repo.file("FETCH_HEAD"), "") }
+    alloc s := open(remote, url, "upload-pack", how.upload, how.quiet)
+    alloc branch := refs.head_branch()
+    alloc merge := branch == none ? [] : config.all(f"branch.{refs.short(branch)}.merge")
+    alloc used := length(rules) > 0 ? rules : remote.fetch
+    alloc list := s.list(beginnings(length(used) == 0 ? [remotes.rule("HEAD")] : used, [*(how.tags == "none" ? [] : ["refs/tags/"]), *(length(rules) > 0 ? [] : merge)]))
+    alloc [map, follow] := whole_map(remote, rules, list, how)
+    follow := follow and how.tags == none
+    if follow { map := [*map, *tags_for(list, map)] }
+    if not how.head_ok { for m in map { if m.to != none and m.to[:11] == "refs/heads/" and m.merge != "quiet" {
+        alloc user := worktrees.user_of(m.to, false)
+        if user != none and refs.id(m.to) != none { say.die(f"refusing to fetch into branch '{m.to}' checked out at '{user}'") }
+    } } }
+
+    alloc wants := missing(map, how.get)
+    alloc got := {ends: [], inner: [], refused: []}
+    if length(wants) > 0 { got := s.get(wants, {**how.get, tags: follow, few: how.get.few, shallow: how.shallow}) }
+    if follow and length(wants) > 0 {
+        alloc more := tags_for(list, map)
+        alloc still := [m.id for m in more if not store.has(m.id)]
+        if length(still) > 0 {
+            alloc again := s
+            if s.version != 2 {
+                s.close()
+                again := open(remote, url, "upload-pack", how.upload, how.quiet)
+                again.list(["refs/tags/"])
+            }
+            again.get(still, {**fetching.usual(), quiet: how.quiet, shallow: how.shallow})
+            if s.version != 2 { again.close() }
+        }
+        map := [*map, *more]
+    }
+    s.close()
+
+    alloc shown := place(addresses.shown(url))
+    alloc report := Report(shown, map, how)
+    alloc code := 0
+    alloc prune := how.prune ?? remote.prune
+    alloc prune_tags := (how.prune_tags ?? remote.prune_tags) and (length(rules) == 0 or how.prune_tags == true)
+    if prune {
+        alloc by := [r for r in used if r.to != none]
+        if prune_tags { append(by, remotes.rule("refs/tags/*:refs/tags/*")) } elif how.tags == "all" and length(rules) > 0 { }
+        cut(by, list, report, how.dry)
+    }
+
+    alloc notes := []
+    for turn in ["yes", "no", "quiet"] {
+        for m in map {
+            if m.merge != turn { continue }
+            if m.to != none { if length(got.refused) > 0 and is_cut_off(m.id, got.refused) {
+                say.warning(f"rejected {m.to} because shallow roots are not allowed to be updated")
+                continue
+            } }
+            alloc end := m.to == none ? none : put(m, report, how)
+            if end == false { code := 1 }
+            if m.merge == "quiet" { continue }
+            alloc what := plain(m.name)
+            alloc kind := m.name[:11] == "refs/heads/" ? "branch " : m.name[:10] == "refs/tags/" ? "tag " : m.name[:13] == "refs/remotes/" ? "remote-tracking branch " : ""
+            alloc text := m.name == "HEAD" ? shown : f"{kind}'{what}' of {shown}"
+            append(notes, f"{m.id}\t{m.merge == "yes" and store.kind(refs.peeled(m.id)[1]) == "commit" ? "" : "not-for-merge"}\t{text}\n")
+            if m.to == none and how.note { report.line("*", kind == "" or ids.is_id(m.name) ? "branch" : kind[:length(kind) - 1], m.name, "FETCH_HEAD", "") }
+        }
+    }
+    if how.note {
+        alloc file := repo.file("FETCH_HEAD")
+        alloc before := how.append and file_exists(file) ? read_file(file) : ""
+        locks.plain(file, before + list_join(notes, ""))
+    }
+    if how.follow { follow_first(remote, map, branch) }
+    return code
+}
+
+# What has to be fetched: names of which we have not everything.
+proc missing(map, get) {
+    alloc all := dict_keys({m.id: true for m in map})
+    if get.depth > 0 or get.since != none or length(get.without) > 0 {
+        # If nothing is new, it is only about more or less of the same.
+        alloc new := dict_keys({m.id: true for m in map if m.to == none or refs.id(m.to ?? "HEAD") != m.id})
+        return length(new) > 0 ? new : all
+    }
+    alloc have := {r[1]: true for r in refs.list("refs/")}
+    alloc out := [id for id in all if not has_key(have, id)]
+    return length(out) == 0 or fetching.is_whole(out) ? [] : out
+}
+
+# Whether the history of a commit ends where only theirs does.
+proc is_cut_off(id, ends) {
+    alloc last := {x: true for x in depths.by_steps([id], depths.ALL).last}
+    for e in ends { if has_key(last, e) { return true } }
+    return false
+}
+
+# Gives a name here its new value. false if that was not possible.
+proc put(m, report, how) {
+    alloc old := refs.id(m.to)
+    alloc force := m.force or how.force
+    if old == m.id {
+        if how.verbose { report.line("=", "[up to date]", m.name, m.to, "") }
+        return true
+    }
+    alloc tag := m.to[:10] == "refs/tags/"
+    alloc sign := " "
+    alloc what := ""
+    alloc why := ""
+    alloc note := ""
+    if old == none {
+        sign := "*"
+        what := m.name[:10] == "refs/tags/" ? "[new tag]" : m.name[:11] == "refs/heads/" ? "[new branch]" : "[new ref]"
+        note := m.name[:10] == "refs/tags/" ? "storing tag" : m.name[:11] == "refs/heads/" ? "storing head" : "storing ref"
+    } elif tag {
+        if not force {
+            report.line("!", "[rejected]", m.name, m.to, "would clobber existing tag")
+            return false
+        }
+        sign := "t"
+        what := "[tag update]"
+        note := "updating tag"
+    } elif store.kind(old) != "commit" or store.kind(m.id) != "commit" {
+        what := f"{names.short(old)}..{names.short(m.id)}"
+        note := "updating"
+    } elif force and not how.telling or commits.is_before(old, m.id) {
+        what := f"{names.short(old)}..{names.short(m.id)}"
+        note := "fast-forward"
+        if not (how.telling or how.quiet or how.warned) {
+            say.warning("nobody looked whether updates were forced (--no-show-forced-updates)")
+            how.warned := true
+        }
+    } elif force {
+        sign := "+"
+        what := f"{names.short(old)}...{names.short(m.id)}"
+        why := "forced update"
+        note := "forced-update"
+    } else {
+        report.line("!", "[rejected]", m.name, m.to, "non-fast-forward")
+        return false
+    }
+    if not how.dry {
+        alloc wrong := refs.change(m.to, m.id, old ?? ids.NONE, f"{how.noted}: {note}")
+        if wrong != none {
+            say.error(wrong)
+            report.line("!", what, m.name, m.to, "unable to update local ref")
+            return false
+        }
+    }
+    report.line(sign, what, m.name, m.to, why)
+    return true
+}
+
+# Takes the names away that are there no longer. Returns how many.
+proc cut(rules, list, report, dry) {
+    alloc gone := stale(rules, list)
+    if not dry and length(gone) > 0 { refs.remove(gone) }
+    for name in gone { report.line("-", "[deleted]", "(none)", name, "") }
+    for x in hanging(gone) { say.err(f"   ({x} {dry ? "will become" : "has become"} dangling)\n") }
+    return length(gone)
+}
+
+proc stale(rules, list) {
+    alloc out := []
+    for r in refs.list("refs/") {
+        if has_key(refs.raw(r[0]) ?? {}, "to") { continue }
+        alloc any := false
+        alloc there := false
+        for rule in rules {
+            alloc from := remotes.reversed(rule, r[0])
+            if from == none { continue }
+            any := true
+            if has_key(list, from) { there := true }
+        }
+        if any and not there { append(out, r[0]) }
+    }
+    return out
+}
+
+# Names that stood for those that have gone.
+proc hanging(gone) {
+    alloc out := []
+    for dir in [repo.st.common + "/refs/remotes"] { if is_dir(dir) { for name in read_dir(dir) {
+        alloc full := f"refs/remotes/{name}/HEAD"
+        if file_exists(repo.st.common + "/" + full) {
+            alloc r := refs.raw(full)
+            if has_key(r ?? {}, "to") { if r.to in gone { append(out, full) } }
+        }
+    } } }
+    return out
+}
+
+proc follow_first(remote, map, branch) {
+    if branch == none { return say.warning("could not set upstream of HEAD to a branch when it does not point to any branch.") }
+    alloc first := [m for m in map if m.merge == "yes"]
+    if length(first) != 1 { return say.warning("multiple branches detected, incompatible with --set-upstream") }
+    if first[0].name[:11] != "refs/heads/" { return say.warning("not setting upstream for a remote remote-tracking branch") }
+    alloc file := repo.st.common + "/config"
+    config.put(file, f"branch.{refs.short(branch)}.remote", remote.name)
+    config.put(file, f"branch.{refs.short(branch)}.merge", first[0].name)
+}
+
+# --- ls-remote ---------------------------------------------------------------------------------------------------------
+
+alloc LS := "ls-remote [--heads] [--tags] [--refs] [--upload-pack=<exec>]
+              [-q | --quiet] [--exit-code] [--get-url] [--sort=<key>]
+              [--symref] [<repository> [<patterns>...]]"
+
+proc ls_remote(words) {
+    repo.find()
+    alloc o := options.read(words, "q,quiet upload-pack,exec= t,tags h,heads b,branches refs get-url sort= exit-code symref o,server-option=", LS)
+    addresses.take(o)
+    alloc name := length(o.rest) > 0 ? o.rest[0] : remotes.usual()
+    alloc remote := remotes.find(name)
+    if not remote.known and length(o.rest) == 0 { say.die("No remote configured to list refs from.") }
+    alloc url := remote.urls[0]
+    if o.get_url == true { return cmd.line(url) }
+    alloc heads := o.heads == true or o.branches == true
+    alloc s := open(remote, url, "upload-pack", o.exec, o.quiet == true)
+    alloc starts := [*(heads ? ["refs/heads/"] : []), *(o.tags == true ? ["refs/tags/"] : [])]
+    alloc list := s.list(starts)
+    s.close()
+    if length(o.rest) == 0 and o.quiet != true { say.err(f"From {url}\n") }
+    alloc lines := []
+    for full, x in list {
+        if (heads or o.tags == true) and not (heads and full[:11] == "refs/heads/" or o.tags == true and full[:10] == "refs/tags/") { continue }
+        if o.refs == true and full[:5] != "refs/" { continue }
+        for pair in o.refs == true or x.peeled == none ? [[full, x.id]] : [[full, x.id], [full + "^{}", x.peeled]] {
+            if length(o.rest) > 1 { if not fits(o.rest[1:], pair[0]) { continue } }
+            append(lines, [pair[0], pair[1], x.to])
+        }
+    }
+    if o.sort != none {
+        alloc back := o.sort[:1] == "-"
+        alloc key := back ? o.sort[1:] : o.sort
+        alloc by := key[:8] == "version:" or key[:2] == "v:" ? "version" : key == "objectname" ? "id" : "name"
+        lines := cmd.sorted(lines, proc(a, b) {
+            if back {
+                alloc x := a
+                a := b
+                b := x
+            }
+            return by == "id" and a[1] != b[1] ? a[1] < b[1] : by == "version" ? is_older(a[0], b[0]) : a[0] < b[0]
+        })
+    }
+    for l in lines {
+        if o.symref == true and l[2] != none { cmd.line(f"ref: {l[2]}\t{l[0]}") }
+        cmd.line(f"{l[1]}\t{l[0]}")
+    }
+    if length(lines) == 0 and o.exit_code == true { cmd.st.code := 2 }
+}
+
+# "v1*" means refs/tags/v1.0 too.
+proc fits(forms, name) {
+    for f in forms { if wild.fits(string_bytes("*/" + f), string_bytes("/" + name), false, false) { return true } }
+    return false
+}
+
+# v1.9 before v1.10
+proc is_older(a, b) {
+    alloc i := 0
+    alloc j := 0
+    loop i < length(a) and j < length(b) {
+        if config.is_digit(a[i]) and config.is_digit(b[j]) {
+            alloc x := i
+            alloc y := j
+            loop x < length(a) and config.is_digit(a[x]) { x += 1 }
+            loop y < length(b) and config.is_digit(b[y]) { y += 1 }
+            alloc n := int(a[i:x])
+            alloc m := int(b[j:y])
+            if n != m { return n < m }
+            i := x
+            j := y
+            continue
+        }
+        if a[i] != b[j] { return a[i] < b[j] }
+        i += 1
+        j += 1
+    }
+    return length(a) - i < length(b) - j
+}

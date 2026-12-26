@@ -1,0 +1,224 @@
+;;;omg
+
+# tools/git/commands/replacing.omg: replace
+#
+# An object never changes, for its name comes from its content. But a name in
+# refs/replace/ can say that another object is to be read in its place. That
+# way old commits can be mended, or get other parents, without new names for
+# all that came after them.
+#
+# This command itself sees the objects as they are (PLAIN in main.omg).
+
+import "../../unix/lib/cmd.omg" as cmd
+import "../commits.omg" as commits
+import "../ids.omg" as ids
+import "../locks.omg" as locks
+import "../message.omg" as message
+import "../modes.omg" as modes
+import "../names.omg" as names
+import "../options.omg" as options
+import "../packs.omg" as packs
+import "../patch.omg" as patch
+import "../refs.omg" as refs
+import "../repo.omg" as repo
+import "../say.omg" as say
+import "../sound.omg" as sound
+import "../store.omg" as store
+import "../trees.omg" as trees
+import "../wild.omg" as wild
+
+alloc FOLDER := "refs/replace/"
+alloc USAGE := "replace [-f] <object> <replacement>
+replace [-f] --edit <object>
+replace [-f] --graft <commit> [<parent>...]
+replace [-f] --convert-graft-file
+replace -d <object>...
+replace [--format=<format>] [-l [<pattern>]]"
+
+proc replace(words) {
+    repo.need()
+    alloc o := options.read(words, "l,list d,delete e,edit g,graft convert-graft-file f,force raw format=", USAGE)
+    alloc ways := [w for w in [["list", o.list], ["delete", o.delete], ["edit", o.edit], ["graft", o.graft], ["convert", o.convert_graft_file]] if w[1] == true]
+    if length(ways) > 1 {
+        say.error("only one of -l, -d, -e, -g and --convert-graft-file can be used")
+        say.leave(129)
+    }
+    alloc way := length(ways) == 1 ? ways[0][0] : length(o.rest) == 0 ? "list" : "swap"
+    alloc n := length(o.rest)
+    if way != "list" and o.format != none { say.die("--format cannot be used when not listing") }
+    if o.force == true and way in ["list", "delete"] { say.die("-f only makes sense when writing a replacement") }
+    if o.raw == true and way != "edit" { say.die("--raw only makes sense with --edit") }
+    proc count(fine) {
+        if fine { return none }
+        say.err(f"fatal: {way == "delete" ? "-d needs at least one argument" : way == "graft" ? "-g needs at least one argument" : way == "edit" ? "-e needs exactly one argument" : way == "list" ? "only one pattern can be given with -l" : "bad number of arguments"}\n\n")
+        say.usage(options.shown(USAGE))
+    }
+    alloc force := o.force == true
+    alloc why := none
+    match way {
+        case "list" {
+            count(n < 2)
+            return put_list(n == 1 ? o.rest[0] : none, o.format ?? "short")
+        }
+        case "delete" {
+            count(n > 0)
+            for word in o.rest { if not delete(word) { cmd.st.code := 1 } }
+            return none
+        }
+        case "edit" {
+            count(n == 1)
+            why := edit(o.rest[0], o.raw == true, force)
+        }
+        case "graft" {
+            count(n > 0)
+            why := graft(o.rest[0], o.rest[1:], force)
+        }
+        case "convert" {
+            count(n == 0)
+            why := convert(force)
+        }
+        else {
+            count(n == 2)
+            alloc from := names.find(o.rest[0], "")
+            alloc to := names.find(o.rest[1], "")
+            why := from == none or to == none ? f"failed to resolve '{o.rest[from == none ? 0 : 1]}' as a valid ref" : swap(from, to, o.rest, force)
+        }
+    }
+    if why != none {
+        say.error(why)
+        say.leave(255)
+    }
+}
+
+# Lets `to` stand in for `from`. What went wrong, or none.
+proc swap(from, to, words, force) {
+    if from == to { return f"new object is the same as the old one: '{from}'" }
+    if not force and store.kind(from) != store.kind(to) {
+        return f"Objects must be of the same type:\n'{words[0]}' is a {store.kind(from)} and '{words[1]}' a {store.kind(to)}."
+    }
+    if not force and refs.id(FOLDER + from) != none { return f"replace ref '{FOLDER}{from}' already exists" }
+    return refs.change(FOLDER + from, to, none, "")
+}
+
+proc delete(word) {
+    alloc id := names.find(word, "")
+    if id == none {
+        say.error(f"failed to resolve '{word}' as a valid ref")
+        return false
+    }
+    if refs.id(FOLDER + id) == none {
+        say.error(f"replace ref '{id}' not found")
+        return false
+    }
+    refs.remove([FOLDER + id])
+    cmd.line(f"Deleted replace ref '{id}'")
+    return true
+}
+
+proc put_list(form, format) {
+    if not (format in ["short", "medium", "long"]) {
+        say.error(f"invalid replace format '{format}'\nvalid formats are 'short', 'medium' and 'long'")
+        say.leave(255)
+    }
+    for [name, to] in refs.list(FOLDER) {
+        alloc from := name[length(FOLDER):]
+        if form != none and not wild.fits(string_bytes(form), string_bytes(from), false, false) { continue }
+        match format {
+            case "short" { cmd.line(from) }
+            case "medium" { cmd.line(f"{from} -> {to}") }
+            else { cmd.line(f"{from} ({store.kind(from)}) -> {to} ({store.kind(to)})") }
+        }
+    }
+}
+
+# Gives a commit other parents.
+proc graft(word, parents, force) {
+    alloc id := names.find(word, "")
+    if id == none { return f"not a valid object name: '{word}'" }
+    id := names.peel(id, "commit")
+    if id == none { return f"could not parse {word}" }
+    alloc c := commits.read(id)
+    alloc list := []
+    for p in parents {
+        alloc found := names.find(p, "")
+        if found == none { return f"not a valid object name: '{p}'" }
+        alloc end := names.peel(found, "commit")
+        if end == none { return f"could not parse {p} as a commit" }
+        append(list, end)
+    }
+    # signatures would not be true any more, and tags of merges belong to parents
+    alloc more := []
+    alloc inside := ""
+    alloc lost := []
+    for line in c.more {
+        if line[:1] != " " { inside := line[:7] == "gpgsig " or line[:14] == "gpgsig-sha256 " ? "sign" : line[:9] == "mergetag " ? "tag" : "" }
+        if line[:16] == "mergetag object " { append(lost, line[16:]) }
+        if inside == "" { append(more, line) }
+    }
+    if length(more) + length(lost) < length(c.more) and length(lost) == 0 { say.warning(f"the commit '{word}' is signed, and the one in its place will not be") }
+    for t in lost { if not (t in list) { return f"with --graft the commit '{word}' would lose its mergetag '{t}'; use --edit" } }
+    if length(lost) > 0 { more := [l for l in c.more if l[:7] != "gpgsig "] }
+    alloc [author, committer, message] := c.raw ?? [c.author, c.committer, c.message]
+    alloc made := commits.write(c.tree, list, author, committer, message, c.encoding, more)
+    if made == id { return f"new commit is the same as the old one: '{id}'" }
+    return swap(id, made, [word, made], force)
+}
+
+# The older way to say the same: lines "COMMIT PARENT..." in info/grafts.
+proc convert(force) {
+    alloc path := repo.st.common + "/info/grafts"
+    if not file_exists(path) { return f"could not open {path}" }
+    alloc bad := []
+    for line in store.split(read_file(path), "\n") {
+        if line == "" or line[0] == "#" { continue }
+        alloc parts := [w for w in store.split(repo.trimmed(line), " ") if w != ""]
+        alloc why := graft(parts[0], parts[1:], force)
+        if why != none { if why[:18] == "new commit is the " { say.warning(f"graft for '{parts[0]}' unnecessary") } else {
+            say.error(why)
+            append(bad, "\t" + line)
+        } }
+    }
+    if length(bad) > 0 { return "could not convert the following graft(s):\n" + list_join(bad, "\n") }
+    file_remove(path)
+    return none
+}
+
+# --- in the editor ---
+
+proc edit(word, raw, force) {
+    alloc id := names.find(word, "")
+    if id == none { return f"not a valid object name: '{word}'" }
+    alloc kind := store.kind(id)
+    if kind == none { return f"unable to get object type for {id}" }
+    if not force and refs.id(FOLDER + id) != none { return f"replace ref '{FOLDER}{id}' already exists" }
+    alloc is_list := kind == "tree" and not raw
+    alloc path := repo.file("REPLACE_EDITOBJ")
+    alloc old := store.read(id, kind)
+    if is_list {
+        alloc text := ""
+        for e in trees.list(id) { text += f"{modes.text(e[1])} {modes.kind(e[1])} {e[2]}\t{patch.name(e[0])}\n" }
+        locks.plain(path, text)
+    } else { locks.plain(path, old) }
+    if not message.edit(path, message.editor()) { return "editing object file failed" }
+    alloc new := packs.whole(path)
+    file_remove(path)
+    alloc made := none
+    if is_list {
+        alloc things := []
+        for line in store.split(bytes_to_string(new), "\n") {
+            if line == "" { continue }
+            alloc tab := str_find(line, "\t")
+            alloc head := tab < 0 ? [] : store.split(line[:tab], " ")
+            if length(head) != 3 or not ids.is_id(head[2]) { say.die(f"input format error: {line}") }
+            append(things, [patch.unquoted(line[tab + 1:]), modes.read(head[0]), head[2]])
+        }
+        made := trees.write(things)
+    } else {
+        for x in sound.Judge("fsck", false).look(kind, new, id) { if x[0] == "error" {
+            say.error(f"object fails fsck: {x[1]}: {x[2]}")
+            say.die("refusing to create malformed object")
+        } }
+        made := store.write(kind, new)
+    }
+    return swap(id, made, [word, made], force)
+}

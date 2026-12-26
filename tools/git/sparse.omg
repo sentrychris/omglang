@@ -1,0 +1,406 @@
+;;;omg
+
+# tools/git/sparse.omg: a work folder with only a part of the files
+#
+# The file info/sparse-checkout of a work folder says which files are to be
+# there. The others are in the index all the same, with a mark that they are
+# not in the work folder on purpose.
+#
+# Its lines are written like those of .gitignore, only that they say what is
+# wanted. Usually they name whole folders, and then a file is found without
+# trying every line ("cone"):
+#
+#   /*           the files at the top
+#   !/*/         but no folders,
+#   /a/          except this one,
+#   !/a/*/       with its files only,
+#   /a/b/        and this one with all that is in it
+
+import "std/files" as files
+import "../unix/lib/cmd.omg" as cmd
+import "config.omg" as config
+import "files.omg" as others
+import "index.omg" as index
+import "locks.omg" as locks
+import "modes.omg" as modes
+import "paths.omg" as paths
+import "patterns.omg" as patterns
+import "repo.omg" as repo
+import "say.omg" as say
+import "store.omg" as store
+import "work.omg" as work
+
+# What is known of the work folder repo.st.dir: `rules` as read() makes them,
+# none before somebody asks. `on` is none then too.
+alloc st := {dir: none, on: none, rules: none}
+
+proc file() { return repo.st.dir + "/info/sparse-checkout" }
+
+proc start() {
+    if st.dir == repo.st.dir and st.on != none { return none }
+    st.dir := repo.st.dir
+    st.on := repo.st.dir != none and config.yes("core.sparsecheckout", false) and file_exists(file())
+    st.rules := none
+}
+
+# The next question reads everything again.
+proc forget() { st.on := none }
+
+proc is_on() {
+    start()
+    return st.on
+}
+
+proc is_cone() { return config.yes("core.sparsecheckoutcone", true) }
+
+proc rules() {
+    start()
+    if st.rules == none { st.rules := read(lines(), is_cone()) }
+    return st.rules
+}
+
+proc lines() { return [l for l in store.split(read_file(file()), "\n") if l != ""] }
+
+# --- the rules -----------------------------------------------------------------------------------
+
+# From the lines of the file: {cone, list, whole, parents, folders, known}.
+# With `cone` `folders` are wanted with all that is below, `parents` with
+# their files; `whole` is true when every folder is wanted. Without it `list`
+# has the patterns and `known` what was found out about folders.
+proc read(lines, cone) {
+    alloc r := {cone: cone, list: [], whole: false, parents: {}, folders: {}, known: {}}
+    for line in lines {
+        alloc p := patterns.read(line)
+        if p == none { continue }
+        append(r.list, p)
+        if not r.cone { continue }
+        alloc wrong := take(r, p)
+        if wrong != none {
+            say.warning(wrong)
+            say.warning("disabling cone pattern matching")
+            r.cone := false
+        }
+    }
+    return r
+}
+
+# One line for whole folders. Returns what is wrong with it, or none.
+proc take(r, p) {
+    alloc text := p.off ? p.line[1:] : p.line
+    if text == "/*" and not p.off {
+        r.whole := true
+        return none
+    }
+    if text == "/*/" and p.off {
+        r.whole := false
+        return none
+    }
+    alloc bare := bytes_to_string(p.text)
+    if text[:1] != "/" or not p.folder or str_find(text, "**") >= 0 { return f"unrecognized pattern: '{shown(text, p)}'" }
+    if length(bare) > 2 and bare[length(bare) - 2:] == "/*" and bare[length(bare) - 3:] != "\\/*" {
+        # "!/a/*/": of the folder just named only the files
+        alloc name := plain(bare[:length(bare) - 2])
+        if not p.off or not has_key(r.folders, name) { return f"unrecognized negative pattern: '{shown(text, p)}'" }
+        dict_delete(r.folders, name)
+        r.parents[name] := true
+        return none
+    }
+    if p.off { return f"unrecognized negative pattern: '{shown(text, p)}'" }
+    if has_signs(bare) { return f"unrecognized pattern: '{shown(text, p)}'" }
+    alloc name := plain(bare)
+    r.folders[name] := true
+    for above in above_all(name) { r.parents[above] := true }
+    return none
+}
+
+proc shown(text, p) { return p.folder ? text[:length(text) - 1] : text }
+
+# Whether there are signs in it that stand for others.
+proc has_signs(text) {
+    alloc i := 0
+    loop i < length(text) {
+        if text[i] == "\\" { i += 1 } elif text[i] in ["*", "?", "["] { return true }
+        i += 1
+    }
+    return false
+}
+
+# "a\*b" is the folder "a*b".
+proc plain(text) {
+    alloc out := ""
+    alloc i := 0
+    loop i < length(text) {
+        if text[i] == "\\" and i + 1 < length(text) { i += 1 }
+        out += text[i]
+        i += 1
+    }
+    return out
+}
+
+# "a", "a/b" for "a/b/c".
+proc above_all(path) {
+    alloc out := []
+    alloc at := str_find(path, "/")
+    loop at >= 0 {
+        append(out, path[:at])
+        at := str_find(path, "/", at + 1)
+    }
+    return out
+}
+
+proc folder_of(path) {
+    alloc at := length(path) - 1
+    loop at >= 0 and path[at] != "/" { at -= 1 }
+    return at < 0 ? "" : path[:at]
+}
+
+# Whether a file is wanted by these rules.
+proc fits(r, path) {
+    if r.cone {
+        if r.whole { return true }
+        alloc dir := folder_of(path)
+        return dir == "" or is_open(r, dir)
+    }
+    return says(r, path, false) ?? is_in(r, folder_of(path))
+}
+
+# Whether the files of a folder are wanted, by rules that name whole folders.
+proc is_open(r, dir) {
+    if not has_key(r.known, dir) {
+        alloc yes := has_key(r.parents, dir) or has_key(r.folders, dir)
+        if not yes { for above in above_all(dir) { if has_key(r.folders, above) { yes := true } } }
+        r.known[dir] := yes
+    }
+    return r.known[dir]
+}
+
+# What the patterns say to a folder also goes for what is in it, if they say
+# nothing to that.
+proc is_in(r, dir) {
+    if dir == "" { return false }
+    if not has_key(r.known, dir) { r.known[dir] := says(r, dir, true) ?? is_in(r, folder_of(dir)) }
+    return r.known[dir]
+}
+
+proc says(r, path, is_folder) {
+    alloc above := folder_of(path)
+    alloc name := string_bytes(above == "" ? path : path[length(above) + 1:])
+    alloc whole := string_bytes(path)
+    alloc i := length(r.list) - 1
+    loop i >= 0 {
+        if patterns.fits(r.list[i], whole, name, is_folder, false) { return not r.list[i].off }
+        i -= 1
+    }
+    return none
+}
+
+# --- the work folder --------------------------------------------------------------------------------
+
+proc wanted(path) { return not is_on() or fits(rules(), path) }
+
+# Whether a new file does not come into the work folder. One that is there
+# already is looked at like any other.
+proc is_away(path) { return is_on() and not wanted(path) and work.info(path) == none }
+
+# Writes the file of an entry if it is to be here, and marks the entry if not.
+proc write(e) {
+    if is_away(e.path) { e.bits |= index.SKIP } else {
+        work.write(e)
+        e.bits := e.bits & ~index.SKIP
+    }
+}
+
+# Whether commands that change the index leave this path alone, because it is
+# not here.
+proc is_outside(path) {
+    alloc e := index.find(path)
+    return e != none and leaves_out(e) or not wanted(path)
+}
+
+proc leaves_out(e) { return (e.bits & index.SKIP) != 0 or not wanted(e.path) }
+
+# Files that are here after all count as here, whatever was said about them.
+proc look() {
+    if not is_on() or config.yes("sparse.expectfilesoutsideofpatterns", false) { return none }
+    alloc gone := {}
+    for e in index.list() {
+        if (e.bits & index.SKIP) == 0 { continue }
+        alloc dir := folder_of(e.path)
+        if dir != "" {
+            if not has_key(gone, dir) { gone[dir] := work.info(dir) == none }
+            if gone[dir] { continue }
+        }
+        if work.info(e.path) != none { e.bits := e.bits & ~index.SKIP }
+    }
+}
+
+# Makes the files that are here those that are wanted. Files that were changed
+# stay; with `loud` that is said. Returns whether all is as it should be.
+proc settle(loud) {
+    if not is_on() { return true }
+    return arrange(proc(path) { return wanted(path) }, loud)
+}
+
+proc arrange(is_wanted, loud) {
+    alloc left := []
+    alloc merging := []
+    for e in index.list()[:] {
+        if e.stage != 0 {
+            if length(merging) == 0 or merging[length(merging) - 1] != e.path { append(merging, e.path) }
+            continue
+        }
+        alloc skip := (e.bits & index.SKIP) != 0
+        if is_wanted(e.path) {
+            if skip {
+                work.write(e)
+                e.bits := e.bits & ~index.SKIP
+                index.st.changed := true
+            }
+        } elif not skip {
+            alloc how := (e.bits & index.COMING) != 0 ? "changed" : work.really(e)
+            if e.mode == modes.OTHER and how != "gone" {
+                # another repository with files stays without a word
+                try { remove_dir(repo.in_work(e.path)) } except x { continue }
+            }
+            if how == "same" { work.remove(e.path) } elif how != "gone" {
+                append(left, e.path)
+                continue
+            }
+            e.bits |= index.SKIP
+            index.st.changed := true
+        }
+    }
+    if loud { tell(left, merging) }
+    return length(left) == 0 and length(merging) == 0
+}
+
+proc tell(left, merging) {
+    if length(left) > 0 { say.warning("these files have changes, so they stay although the sparse checkout leaves them out:\n\t" + list_join(left, "\n\t")) }
+    if length(merging) > 0 { say.warning("these files are being merged, so they stay whatever the sparse checkout says:\n\t" + list_join(merging, "\n\t")) }
+    if length(left) + length(merging) > 0 { say.err("Later `git sparse-checkout reapply` brings the work folder in order.\n") }
+}
+
+# Tells that paths were left alone because they are not here.
+proc refuse(list) {
+    if length(list) == 0 { return none }
+    say.err("Left as they are, because the sparse checkout does not have them here:\n" + list_join(list, "\n") + "\n")
+    if config.yes("advice.updatesparsepath", true) {
+        say.hint("--sparse changes them all the same, and `git sparse-checkout add` brings\nfolders here. This advice goes away with\n\"git config advice.updateSparsePath false\"")
+    }
+    cmd.st.code := 1
+}
+
+# How many of a hundred files are here, none if all are to be.
+proc share() {
+    if not is_on() { return none }
+    alloc all := index.list()
+    if length(all) == 0 { return none }
+    alloc away := 0
+    for e in all { if (e.bits & index.SKIP) != 0 { away += 1 } }
+    return 100 - 100 * away // length(all)
+}
+
+# --- choosing --------------------------------------------------------------------------------------------
+
+# The lines for whole folders.
+proc lines_for(folders) {
+    alloc chosen := {}
+    for f in folders { chosen[f] := true }
+    alloc parents := {}
+    alloc whole := []
+    for f in cmd.sorted(dict_keys(chosen), proc(a, b) { return a < b }) {
+        alloc above := above_all(f)
+        # what is in a folder that comes with all of it need not be named
+        alloc is_in := false
+        for a in above { if has_key(chosen, a) { is_in := true } }
+        if is_in { continue }
+        append(whole, f)
+        for a in above { parents[a] := true }
+    }
+    alloc out := ["/*", "!/*/"]
+    for f in cmd.sorted(dict_keys(parents), proc(a, b) { return a < b }) { out := [*out, f"/{literal(f)}/", f"!/{literal(f)}/*/"] }
+    for f in whole { append(out, f"/{literal(f)}/") }
+    return out
+}
+
+# "a*b" is written "a\*b".
+proc literal(text) {
+    alloc out := ""
+    for c in text { out += c in ["*", "?", "[", "\\"] ? "\\" + c : c }
+    return out
+}
+
+# The folders that the rules name.
+proc folders_of(r) { return cmd.sorted(dict_keys(r.folders), proc(a, b) { return a < b }) }
+
+# From now on this work folder has these lines, none for those that are there.
+proc choose(lines, cone) {
+    if lines != none { locks.save(file(), list_join(lines, "\n") + "\n") }
+    set_up(true, cone)
+}
+
+# Says in the settings of this work folder whether only a part is here.
+proc set_up(on, cone) {
+    if not config.yes("extensions.worktreeconfig", false) { have_own_settings() }
+    alloc own := repo.st.dir + "/config.worktree"
+    config.put(own, "core.sparseCheckout", on ? "true" : "false")
+    config.put(own, "core.sparseCheckoutCone", cone ? "true" : "false")
+    if not cone { config.put(own, "index.sparse", "false") }
+    settings_again()
+}
+
+proc settings_again() {
+    config.load(repo.st.dir, repo.st.common)
+    forget()
+}
+
+# Each work folder gets settings of its own. What only the first one is meant
+# by goes to those of that one.
+proc have_own_settings() {
+    alloc all := repo.st.common + "/config"
+    alloc first := repo.st.common + "/config.worktree"
+    for s in config.parse(config.text_of(all) ?? "", all) {
+        if s.name == "core.worktree" or (s.name == "core.bare" and config.truth(s.value) == true) {
+            config.put(first, s.name, s.value ?? "true")
+            config.unset(all, s.name, none)
+        }
+    }
+    config.put(all, "extensions.worktreeConfig", "true")
+}
+
+# Brings the work folder in order after that. The caller has the lock of the
+# index and saves it.
+proc apply() {
+    look()
+    settle(true)
+    if is_cone() and rules().cone { tidy() }
+}
+
+# Folders that are not wanted and have nothing in them but ignored files go.
+proc tidy() {
+    alloc r := rules()
+    if r.whole { return none }
+    alloc tops := {}
+    for e in index.list() {
+        alloc top := none
+        for dir in above_all(e.path) { if not is_open(r, dir) {
+            top := dir
+            break
+        } }
+        if top == none { continue }
+        if not has_key(tops, top) { tops[top] := true }
+        if e.stage != 0 or (e.bits & index.SKIP) == 0 { tops[top] := false }
+    }
+    for top, away in tops {
+        if not away or (top + "/") == repo.st.prefix[:length(top) + 1] { continue }
+        alloc about := work.info(top)
+        if about == none or work.is_behind_link(top) { continue }
+        if about.kind != "dir" { continue }
+        if length(others.others(paths.read([":(top,literal)" + top]), {all: true, ignored: "", empty: false}).new) > 0 {
+            say.warning(f"'{top}/' is not part of the sparse checkout, but stays because of its untracked files")
+        } else { files.remove_tree(repo.in_work(top)) }
+    }
+}
+
+index.st.looked := look
+index.st.is_away := is_away
