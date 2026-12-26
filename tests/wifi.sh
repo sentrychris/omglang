@@ -27,6 +27,15 @@ while IFS= read -r wf_line; do
     esac
 done < <("$WF_W/vectors" 2>&1)
 
+section "Wi-Fi: the files of makers"
+
+# Their licence is for the unchanged file, and only with its text beside it.
+wf_sum() { { sha256sum < "$1" 2> /dev/null || shasum -a 256 < "$1"; } | cut -c 1-64; }
+assert_eq "that for the MT7601U is as its maker gave it away" \
+    "4511b1d840e22aea2bf5fdca419c91c0d94cbfb291b9ac4f8be6d9100d1a7046" "$(wf_sum tools/wifi/firmware/mt7601u.bin)"
+assert_eq "and so is its licence" \
+    "8568352b57f3574f9d5b2753cdb7c6e5eb2b79e82fbb9c9ba6566947467ef508" "$(wf_sum tools/wifi/firmware/mt7601u-LICENSE.txt)"
+
 section "Wi-Fi: into networks, out of them, and back"
 
 "$WF_W/networks" "$WF_W/known.json" 2>&1 | tr -d '\r' > "$WF_W/networks.out"

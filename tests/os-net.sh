@@ -448,10 +448,8 @@ for osn_p in tools/wifi/raw/tap.omg:omg-tap tools/usb/raw/talk.omg:omg-usb-talk;
     osn_build=$("$OMG_NATIVE" --build --raw "${osn_p%:*}" "$OSN_W/${osn_p#*:}" 2>&1)
     assert_contains "${osn_p%:*} builds" "built:" "$osn_build"
 done
-# As long as a real one: 45064 bytes, 1024 bytes, and what they are does not matter here.
-{ printf '\x08\xb0\0\0\0\x04\0\0'; head -c 46112 /dev/urandom; } > "$OSN_W/mt7601u.bin"
 osn_build=$("$OSN_W/build_os" --size 32 --add "$OSN_W/sh=bin/sh" --add "$OSN_W/mkdir=bin/mkdir" --add "$OSN_W/sleep=bin/sleep" --add "$OSN_W/grep=bin/grep" --add "$OSN_W/omg-wifi=bin/omg-wifi" --add "$OSN_W/omg-tap=bin/omg-tap" --add "$OSN_W/omg-usb-talk=bin/omg-usb-talk" \
-    --add "$OSN_W/mt7601u.bin=usr/lib/firmware/mt7601u.bin" --add tests/os-net/wifi.sh=check/wifi.sh "$OSN_W/wifi-disk" 2>&1)
+    --add tools/wifi/firmware=usr/lib/firmware --add tests/os-net/wifi.sh=check/wifi.sh "$OSN_W/wifi-disk" 2>&1)
 assert_contains "and one for Wi-Fi" "OMG-OS Image Build Complete" "$osn_build"
 
 # osn_address: the machine for tests/os-net/peer_addr.omg, which says when it

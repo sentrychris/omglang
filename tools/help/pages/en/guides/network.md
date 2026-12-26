@@ -20,8 +20,7 @@ of the settings has the same list, and in the terminal it is [omg-wifi](../comma
 
 - The computer knows only adapters with the chip MT7601U so far. **Nobody has tried one with
   a real radio yet**, so please tell us how it went.
-- This chip needs a file of its maker that does not come with OMG OS. The page "Network"
-  says where the file is, and has a button to hand it in.
+- This chip needs a file of its maker. OMG OS has it, so there is nothing to do.
 - WPA2 and WPA3 with a password work, and networks without one. Those of companies, where
   each person has a name and a password, do not yet, and WEP never will: it protects nothing.
 - When a cable is in the computer too, the cable is used.
