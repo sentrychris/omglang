@@ -1,4 +1,4 @@
-<!-- Translated from English page 799f1e04. -->
+<!-- Translated from English page 16745eee. -->
 
 # Dosyalar
 
@@ -14,6 +14,9 @@ tuşunu basılı tutun.
 - **Hiçbir şey kaybolmaz**: değiştirilen ya da atılan çöp kutusuna gider, `Ctrl+Z` son elli
   işi geri alır. Yalnızca “Kalıcı olarak sil” ve “Çöp kutusunu boşalt” geri alınamaz, ikisi
   de önce sorar.
+- **Kameralar ve telefonlar** takılı oldukları sürece soldadır. Bir tıklama dosyalarını
+  gösterir. Önce telefonun kilidini açın ve telefonda kablonun dosya aktarmak için olduğunu
+  seçin.
 - **Arşivler** iki tıklamayla açılır. “Sıkıştır” bir arşiv yapar.
 
 ## Tuşlar

@@ -33,6 +33,19 @@ password.
 
 [USB sticks](../programs/sticks.md) erases a stick and encrypts it.
 
+## Cameras and phones
+
+Plug it in with a USB cable, and choose "Show its files" in the message that comes up, or
+its name at the left in Files. A phone has to be unlocked, and it asks what the cable is
+for: choose the transfer of files, whatever your phone calls it. Copy your pictures from
+there into your own folder, like any other files.
+
+The pictures of most cameras and phones are in the folder `DCIM`. Phones also take files,
+most cameras do not. If you have copied something to a phone, choose "Eject" in the menu of
+its name before you pull it out.
+
+There is no bin on these devices: Files asks before it deletes something there for good.
+
 ## Backups
 
 A disk can break, and a computer can be stolen. [Backups](../programs/backup.md) keeps older versions of

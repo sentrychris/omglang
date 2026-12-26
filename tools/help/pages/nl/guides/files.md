@@ -1,4 +1,4 @@
-<!-- Translated from English page 204f2ce8. -->
+<!-- Translated from English page 037999ab. -->
 
 # Bestanden en mappen
 
@@ -29,6 +29,20 @@ van Windows (NTFS) en Linux (ext4, btrfs) kunnen alleen worden gelezen. Als een 
 versleuteld is, vraagt het bureaublad naar zijn wachtwoord.
 
 [Usb-sticks](../programs/sticks.md) wist een stick en versleutelt hem.
+
+## Camera’s en telefoons
+
+Sluit het apparaat aan met een USB-kabel en kies "Bestanden erop tonen" in de melding die
+verschijnt, of de naam links in Bestanden. Een telefoon moet ontgrendeld zijn en vraagt waar de
+kabel voor is: kies het overzetten van bestanden, hoe uw telefoon dat ook noemt. Kopieer uw foto’s
+van daar naar uw eigen map, zoals alle andere bestanden.
+
+De foto’s van de meeste camera’s en telefoons staan in de map `DCIM`. Telefoons nemen ook bestanden
+aan, de meeste camera’s niet. Hebt u iets naar een telefoon gekopieerd, kies dan "Uitwerpen" in het
+menu van de naam voordat u hem loskoppelt.
+
+Op deze apparaten is geen prullenbak: het programma vraagt het eerst voordat het daar iets
+definitief verwijdert.
 
 ## Back-ups
 

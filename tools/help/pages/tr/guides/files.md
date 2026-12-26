@@ -1,4 +1,4 @@
-<!-- Translated from English page 204f2ce8. -->
+<!-- Translated from English page 037999ab. -->
 
 # Dosyalar ve klasörler
 
@@ -29,6 +29,19 @@ Windows (NTFS) ve Linux (ext4, btrfs) dosyaları yalnızca okunabilir. Bellek ş
 parolasını sorar.
 
 [USB bellekler](../programs/sticks.md) programı bir belleği siler ve şifreler.
+
+## Kameralar ve telefonlar
+
+Aygıtı bir USB kablosuyla takın ve çıkan iletide "İçindeki dosyaları göster" seçeneğini ya da Dosyalar
+programında soldaki adını seçin. Telefonun kilidi açık olmalıdır ve kablonun ne için olduğunu sorar:
+telefonunuz ona ne ad verirse versin dosya aktarımını seçin. Resimlerinizi oradan, diğer dosyalar gibi
+kendi klasörünüze kopyalayın.
+
+Çoğu kameranın ve telefonun resimleri `DCIM` klasöründedir. Telefonlara dosya da konabilir, çoğu
+kameraya konamaz. Bir telefona bir şey kopyaladıysanız çıkarmadan önce adının menüsünden "Çıkar"
+seçeneğini seçin.
+
+Bu aygıtlarda çöp kutusu yoktur: program orada bir şeyi kalıcı olarak silmeden önce sorar.
 
 ## Yedekler
 

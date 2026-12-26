@@ -3,7 +3,7 @@
 Shows folders, copies and moves files, and has the bin.
 
 Two clicks open something. The places at the left are your home folder, the disk,
-sticks, cameras and phones, and the bin. What several files have in common can be done with all of
+sticks and the bin. What several files have in common can be done with all of
 them: hold `Ctrl` or `Shift` while you click.
 
 - **Dragging** moves something, and copies it to another disk; the words beside

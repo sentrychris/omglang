@@ -1,4 +1,4 @@
-<!-- Translated from English page 799f1e04. -->
+<!-- Translated from English page 16745eee. -->
 
 # Dateien
 
@@ -14,6 +14,9 @@ Halten Sie `Ctrl` oder `Shift`, während Sie klicken.
 - **Nichts geht verloren**: Was ersetzt oder weggeworfen wird, kommt in den Papierkorb, und
   `Ctrl+Z` nimmt die letzten fünfzig Dinge zurück. Nur „Endgültig löschen“ und „Papierkorb
   leeren“ lassen sich nicht zurücknehmen, und beide fragen vorher.
+- **Kameras und Telefone** stehen links, solange sie angeschlossen sind. Ein Klick zeigt
+  ihre Dateien. Entsperren Sie ein Telefon vorher und wählen Sie dort, dass das Kabel
+  Dateien übertragen soll.
 - **Archive** werden mit zwei Klicks entpackt. „Komprimieren“ macht eines.
 
 ## Tasten

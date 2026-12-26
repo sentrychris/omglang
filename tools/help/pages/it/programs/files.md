@@ -1,4 +1,4 @@
-<!-- Translated from English page 799f1e04. -->
+<!-- Translated from English page 16745eee. -->
 
 # File
 
@@ -14,6 +14,8 @@ premuto `Ctrl` o `Shift` mentre fa clic.
 - **Nulla va perso**: ciò che viene sostituito o buttato va nel cestino, e `Ctrl+Z` annulla
   le ultime cinquanta cose. Solo «Elimina per sempre» e «Svuota il cestino» non si possono
   annullare, e tutti e due chiedono prima.
+- **Fotocamere e telefoni** sono a sinistra finché sono collegati. Un clic mostra i loro
+  file. Prima sblocchi il telefono e scelga lì che il cavo serve a trasferire file.
 - **Gli archivi** si estraggono con due clic. «Comprimi» ne crea uno.
 
 ## Tasti

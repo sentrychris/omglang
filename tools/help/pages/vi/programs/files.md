@@ -1,4 +1,4 @@
-<!-- Translated from English page 799f1e04. -->
+<!-- Translated from English page 16745eee. -->
 
 # Tệp
 
@@ -14,6 +14,8 @@ thùng rác. Việc gì áp dụng được cho nhiều tệp thì có thể là
 - **Không gì bị mất**: những gì bị thay thế hay vứt đi đều vào thùng rác, và `Ctrl+Z` hoàn
   tác năm mươi việc gần nhất. Chỉ “Xóa vĩnh viễn” và “Đổ thùng rác” là không hoàn tác được,
   và cả hai đều hỏi trước.
+- **Máy ảnh và điện thoại** nằm ở bên trái khi còn được cắm. Nhấp vào để xem các tệp trong
+  đó. Hãy mở khóa điện thoại trước, rồi chọn trên điện thoại rằng cáp dùng để truyền tệp.
 - **Tệp nén** được giải nén bằng cách nhấp đúp. “Nén” tạo ra một tệp nén.
 
 ## Phím

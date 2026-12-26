@@ -1,4 +1,4 @@
-<!-- Translated from English page 799f1e04. -->
+<!-- Translated from English page 16745eee. -->
 
 # Pliki
 
@@ -14,6 +14,8 @@ kosz. To, co dotyczy kilku plików, można zrobić ze wszystkimi naraz: przytrzy
 - **Nic nie ginie**: to, co zastąpione lub wyrzucone, trafia do kosza, a `Ctrl+Z` cofa
   ostatnie pięćdziesiąt rzeczy. Tylko „Usuń na zawsze” i „Opróżnij kosz” nie da się cofnąć i
   oba najpierw pytają.
+- **Aparaty i telefony** są po lewej, dopóki są podłączone. Kliknięcie pokazuje ich pliki.
+  Najpierw odblokuj telefon i wybierz w nim, że kabel służy do przesyłania plików.
 - **Archiwa** rozpakowuje się dwoma kliknięciami. „Kompresuj” tworzy archiwum.
 
 ## Klawisze

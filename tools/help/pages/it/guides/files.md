@@ -1,4 +1,4 @@
-<!-- Translated from English page 204f2ce8. -->
+<!-- Translated from English page 037999ab. -->
 
 # File e cartelle
 
@@ -30,6 +30,20 @@ Windows (NTFS) e Linux (ext4, btrfs) si possono solo leggere. Se una chiavetta �
 desktop chiede la sua password.
 
 [Chiavette USB](../programs/sticks.md) cancella una chiavetta e la cifra.
+
+## Fotocamere e telefoni
+
+Colleghi l’apparecchio con un cavo USB e scelga "Mostra i suoi file" nel messaggio che compare, o
+il suo nome a sinistra in File. Un telefono deve essere sbloccato, e chiede a che cosa serve il
+cavo: scelga il trasferimento di file, comunque lo chiami il Suo telefono. Copi da lì le Sue
+immagini nella Sua cartella, come qualsiasi altro file.
+
+Le immagini della maggior parte delle fotocamere e dei telefoni sono nella cartella `DCIM`. I
+telefoni accettano anche file, la maggior parte delle fotocamere no. Se ha copiato qualcosa su un
+telefono, scelga "Espelli" nel menu del suo nome prima di scollegarlo.
+
+Su questi apparecchi non c’è un cestino: il programma chiede prima di eliminare qualcosa per
+sempre.
 
 ## Backup
 

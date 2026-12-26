@@ -1,4 +1,4 @@
-<!-- Translated from English page 799f1e04. -->
+<!-- Translated from English page 16745eee. -->
 
 # Bestanden
 
@@ -14,6 +14,9 @@ ingedrukt terwijl u klikt.
 - **Er gaat niets verloren**: wat vervangen of weggegooid wordt, gaat naar de prullenbak, en
   `Ctrl+Z` maakt de laatste vijftig dingen ongedaan. Alleen ‘Definitief verwijderen’ en
   ‘Prullenbak legen’ zijn niet ongedaan te maken, en allebei vragen ze het eerst.
+- **Camera’s en telefoons** staan links zolang ze zijn aangesloten. Een klik laat hun
+  bestanden zien. Ontgrendel een telefoon eerst, en kies daar dat de kabel voor het
+  overzetten van bestanden is.
 - **Archieven** worden uitgepakt met twee klikken. ‘Comprimeren’ maakt er een.
 
 ## Toetsen
