@@ -2736,9 +2736,8 @@ function omg_call_builtin(name, args) {
     }
     const fn = Object.prototype.hasOwnProperty.call(_omg_builtins, name) ? _omg_builtins[name] : null;
     if (!fn) omg_panic('TypeError', 'unknown builtin: ' + name);
-    // The functions say how many arguments they take; these take one
-    // more when it is given.
-    const spare = _omg_builtins_spare.has(name) ? 1 : 0;
+    // The functions say how many arguments they take, when they get all.
+    const spare = _omg_builtins_spare.get(name) || 0;
     const most = fn.length;
     if (args.length > most || args.length < most - spare) {
         omg_panic('TypeError', name + '() does not take ' + args.length + ' argument(s)');
@@ -2746,7 +2745,13 @@ function omg_call_builtin(name, args) {
     return fn(...args);
 }
 _omg_builtins.call_builtin = omg_call_builtin;
-const _omg_builtins_spare = new Set(['binary', 'bytes_to_value', 'file_info', 'file_read', 'list_pop', 'str_find', 'tcp_connect', 'tcp_write', 'umask', 'value_to_bytes']);
+// How many of them may be left out, where that is any.
+const _omg_builtins_spare = new Map([
+    ['binary', 1], ['bytes_to_value', 1], ['file_info', 1], ['file_open', 1], ['file_read', 1],
+    ['file_set_times', 1], ['list_pop', 1], ['process_limit', 2], ['process_nice', 1],
+    ['signal_action', 1], ['str_find', 1], ['tcp_connect', 1], ['tcp_write', 1],
+    ['terminal_group', 1], ['terminal_settings', 1], ['umask', 1], ['value_to_bytes', 1]
+]);
 
 // === Procs and calls ======================================================
 
