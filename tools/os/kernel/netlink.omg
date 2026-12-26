@@ -7,7 +7,10 @@
 #
 # To the rest of the kernel it is a local socket that keeps messages apart
 # (local_msg.omg): the answer to what is sent lies in its own queue before the call is
-# over. LS_ROUTE says that it is one of these.
+# over. LS_ROUTE says that it is one of these: its type, and above that its protocol.
+#
+# Protocol 0 is about cards, addresses and routes, and is below. Number 4 is about sockets:
+# sockdiag.omg.
 #
 # Only questions have an answer. Nothing can be changed this way, and nobody is told
 # when something changes.
@@ -50,19 +53,28 @@ proc sock_is_netlink(s) {
     return __peek64(s + LS_ROUTE) != 0
 }
 
-# Of the many kinds only the one for the network, number 0.
+# As the program has opened it.
+proc link_type(s) {
+    return __peek64(s + LS_ROUTE) & 15
+}
+
+proc link_proto(s) {
+    return __lsr(__peek64(s + LS_ROUTE), 8)
+}
+
+# Of the many kinds only these two.
 proc netlink_open(p, type, proto) {
     if (type & 15) != SOCK_RAW and (type & 15) != SOCK_DGRAM {
         return 0 - ESOCKTNOSUPPORT
     }
-    if proto != 0 {
+    if proto != 0 and proto != NETLINK_SOCKETS {
         return 0 - EPROTONOSUPPORT
     }
     alloc s := local_new(SOCK_DGRAM)
     if s == 0 {
         return 0 - ENOMEM
     }
-    __poke64(s + LS_ROUTE, type & 15)
+    __poke64(s + LS_ROUTE, (type & 15) | (proto << 8))
     __memset(s + LS_NAME, 0, 12)
     __poke16(s + LS_NAME, AF_NETLINK)
     __poke64(s + LS_NAME_LEN, 12)
@@ -86,10 +98,10 @@ proc netlink_addr(p, uaddr, len) {
     return 0
 }
 
-proc netlink_port_taken(port) {
+proc netlink_port_taken(proto, port) {
     alloc s := local_list
     loop s != 0 {
-        if __peek64(s + LS_ROUTE) != 0 and __peek32(s + LS_NAME + 4) == port {
+        if sock_is_netlink(s) and link_proto(s) == proto and __peek32(s + LS_NAME + 4) == port {
             return 1
         }
         s := __peek64(s + LS_ALL)
@@ -104,10 +116,10 @@ proc netlink_take_port(p, s, port) {
     if __peek32(s + LS_NAME + 4) != 0 {
         if port != __peek32(s + LS_NAME + 4) { r := 0 - EINVAL }
     } elif port != 0 {
-        if netlink_port_taken(port) { r := 0 - EADDRINUSE } else { __poke32(s + LS_NAME + 4, port) }
+        if netlink_port_taken(link_proto(s), port) { r := 0 - EADDRINUSE } else { __poke32(s + LS_NAME + 4, port) }
     } else {
         port := prog_pid(p)
-        loop netlink_port_taken(port) {
+        loop netlink_port_taken(link_proto(s), port) {
             port := 0x80000000 | (rng_next() & 0x7FFFFFFF)
         }
         __poke32(s + LS_NAME + 4, port)
@@ -136,6 +148,7 @@ proc netlink_connect(p, s, uaddr, len) {
             return 0 - EFAULT
         }
         if __peek16(at) == 0 {
+            __poke64(s + LS_PASS, __peek64(s + LS_PASS) & ~LP_MET)
             return 0
         }
     }
@@ -147,6 +160,7 @@ proc netlink_connect(p, s, uaddr, len) {
         return 0 - ECONNREFUSED
     }
     if __peek32(s + LS_NAME + 4) == 0 { netlink_take_port(p, s, 0) }
+    __poke64(s + LS_PASS, __peek64(s + LS_PASS) | LP_MET)
     return 0
 }
 
@@ -209,6 +223,18 @@ proc nl_num(q, v, size) {
         __poke64(t + T_LEN, __peek64(t + T_LEN) + size)
     }
     return 0
+}
+
+# Room for `n` bytes of the message, all 0, that is good until something is added. 0 when
+# there is no memory.
+proc nl_space(q, n) {
+    alloc t := __peek64(q + NK_TEXT)
+    alloc at := text_room(t, n)
+    if at != 0 {
+        __memset(at, 0, n)
+        __poke64(t + T_LEN, __peek64(t + T_LEN) + n)
+    }
+    return at
 }
 
 # Start a message of this type. nl_end puts its length in.
@@ -298,7 +324,7 @@ proc netlink_ask(p, q, msg, len) {
     }
     alloc t := text_new(NL_PART + 1096)
     if t == 0 {
-        return netlink_lost(q)
+        return netlink_lost(__peek64(q + NK_SOCK))
     }
     __poke64(q + NK_TEXT, t)
     __poke64(q + NK_SEQ, __peek32(msg + 8))
@@ -306,7 +332,17 @@ proc netlink_ask(p, q, msg, len) {
     alloc all := (flags & NLM_DUMP) != 0
     __poke64(q + NK_FLAGS, all * NLM_MULTI)
     alloc r := 0
-    if type >= RTM_LINK and (flags & NLM_REQUEST) != 0 { r := netlink_answer(p, q, msg, len, type, all) }
+    if type >= RTM_LINK and (flags & NLM_REQUEST) != 0 {
+        if link_proto(__peek64(q + NK_SOCK)) == NETLINK_SOCKETS {
+            r := diag_answer(p, q, msg, len, type, all)
+        } else {
+            r := netlink_answer(p, q, msg, len, type, all)
+        }
+    }
+    if r == 2 {
+        flags := 0
+        r := 0
+    }
     if r == 1 {
         r := 0
         if all {
@@ -323,16 +359,16 @@ proc netlink_ask(p, q, msg, len) {
         nl_num(q, r, 4)
         if r == 0 { len := NLMSG_HDR }
         text_bytes(t, msg, len)
+        nl_num(q, 0, (0 - len) & 3)
         nl_end(q)
     }
     nl_flush(q)
     # Whoever reads finds out that something is missing.
-    if __peek64(q + NK_LOST) != 0 { netlink_lost(q) }
+    if __peek64(q + NK_LOST) != 0 { netlink_lost(__peek64(q + NK_SOCK)) }
     return text_free(t)
 }
 
-proc netlink_lost(q) {
-    alloc s := __peek64(q + NK_SOCK)
+proc netlink_lost(s) {
     __poke64(s + LS_ERROR, 0 - NET_ENOBUFS)
     sched_wake(s)
     return poll_wake_at(s)
