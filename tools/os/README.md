@@ -789,6 +789,12 @@ tests/run.sh os-boot
 
 It drives one machine like a person would (boot, self-test, commands typed on the emulated keyboard, a file that is still there after `reboot`, `shutdown`), checks that tasks which misbehave are stopped and nothing else, that the console is on the screen, runs compiled OMG programs on a second machine (input, memory, three at once, and ones that reach for the kernel's memory) and on a third (files and directories, a full disk, and `omg` compiling a program that then runs), cuts machines off in the middle of writing and looks at their disks from outside, boots five differently built machines (32 MiB, 5 GiB, every CPU feature, a Q35 board with no sound card and a disk the kernel has no driver for, a PC without the 8254 timer), does the same with SATA and NVMe disks (the self-test, a file that survives a reboot, the right disk among several, a disk that reports errors), types on a USB keyboard and moves a USB mouse, unplugs one, starts from a USB stick and pulls it out and plugs it in again, starts the same image from UEFI on a board with nothing old on it, makes the kernel panic, and checks that a deliberately broken kernel is reported as a failure.
 
+Processors of other kinds than QEMU's, imitated by Bochs (~75 seconds; without Bochs, only one more machine in QEMU):
+
+```sh
+tests/run.sh os-processors
+```
+
 ### Boot Self-Test
 
 The kernel tests itself on every boot and prints one line per check on COM1, then a verdict. A check is skipped when what it needs is missing, such as a sound card:
