@@ -82,11 +82,6 @@ Translations were not read by native speakers.
 
 ## Known faults
 
-- In about 1 of 20 runs of `ustorm` (random system calls, part `storm` of `os-boot`) on a busy
-  computer, opening `/proc/sys/vm/drop_caches` afterwards says "not there", and
-  `overcommit_memory` too, while `/proc/meminfo` opens. The caches stay, and the check "all of
-  their memory comes back" can fail by about 20 KiB. It is no leak. The cause is not known;
-  look at `link_follow` and `dev_find` first.
 - `sftp-server` cannot shorten a file to another length than 0 and cannot set the time of reading:
   the language has no calls for that yet (item L39).
 - With two processors the kernel's one lock limits servers: nginx with new connections does 480
