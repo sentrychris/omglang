@@ -10,9 +10,9 @@ bin/omg --build tools/apps/films/films.omg omg-films
 ./omg-films --full holiday.mkv        # on all of the screen
 ```
 
-- **Pictures** in H.264, which is what cameras, phones and most files have, in
-  the colours the film names, turned as the phone was held, in any size of the
-  window.
+- **Pictures** in H.264, which is what cameras, phones and most files have, and in
+  VP8 and VP9, as films from the web, in the colours the film names, turned as the
+  phone was held, in any size of the window.
 - **Sound** in AAC, AC-3 and E-AC-3 (Dolby Digital), MP3, Opus, Vorbis, FLAC, Apple
   Lossless or not packed at all. More than two channels are mixed to two.
   The button with three lines has the other sound tracks of a film.
