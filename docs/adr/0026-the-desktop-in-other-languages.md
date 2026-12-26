@@ -66,5 +66,4 @@ user begins with that of the login screen.
   somebody who reads the screen.
 - Programs take a new language when they start; only the shell, the login
   screen and the settings change while they run.
-- Commands, the terminal, the voice and what programs write into files stay
-  English.
+- Commands, the terminal and what programs write into files stay English.

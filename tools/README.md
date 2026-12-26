@@ -19,7 +19,7 @@ tools/
 ├── site/        a static-site generator, an HTTP server, an example web app and a sample site
 ├── video/       an MP4 reader, an H.264 decoder and a video player
 ├── desktop/     the OMG desktop: its window server, the shell with bar, launcher and messages, a screen reader
-├── speech/      a voice that reads English aloud, and `omg-say`
+├── speech/      a voice that reads aloud in eighteen languages, and `omg-say`
 ├── typing/      input methods: Chinese, Japanese, Korean, Vietnamese, Amharic; emoji by their names
 ├── lang/        the desktop in 18 languages: texts, dates, numbers, and how to add one
 ├── browser/     a web browser: HTTP, TLS, HTML, CSS, layout, fonts, pictures

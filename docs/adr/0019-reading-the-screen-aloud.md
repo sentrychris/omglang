@@ -60,6 +60,9 @@ the toolkit**, so no program has to know of them either.
   The suite `reader` compares every line.
 - Reading a page or a long text on from the middle takes all of it in
   one property, up to the size that the server allows.
-- Other languages need their own words, rules and sounds; the parts are
-  separate, but there is only English.
+- Other languages need their own words, rules and sounds. There are
+  seventeen besides English: Chinese and Japanese need a dictionary of 5.5 MB,
+  Arabic and Hebrew a list of words with the vowels that nobody writes; a
+  language that has no voice is read in English, and windows and pages say
+  which language they are in.
 - Orca does not work with programs of ours on a Linux desktop.
