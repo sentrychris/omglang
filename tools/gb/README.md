@@ -1,8 +1,8 @@
 # OMG Boy (`omggb`)
 
-A hardware-accurate **Game Boy (DMG)**, **Game Boy Color (GBC)**, and **Game Boy Advance (GBA)** emulator written entirely in OMG — Sharp SM83 + ARM7TDMI CPUs, MMU/MBC1–5 + RTC, GBA Flash/SRAM/EEPROM/GPIO RTC, scanline PPUs (GB/GBC + GBA Modes 0–5, Affine, Windows & Blending), stereo APUs (GB PSG + GBA Direct Sound DMA FIFOs), HLE GBA BIOS, SM83 & ARM/THUMB assemblers, PNG encoder, TCP Game Link Cable, and a full desktop GUI frontend with menus, file browser, and live status bar — with zero external libraries.
+A **Game Boy (DMG)**, **Game Boy Color (GBC)**, and **Game Boy Advance (GBA)** emulator written entirely in OMG — Sharp SM83 + ARM7TDMI CPUs, MMU/MBC1–5 + RTC, GBA Flash/SRAM/EEPROM/GPIO RTC, scanline PPUs (GB/GBC + GBA Modes 0–5, Affine, Windows & Blending), stereo APUs (GB PSG + GBA Direct Sound DMA FIFOs), HLE GBA BIOS, SM83 & ARM/THUMB assemblers, PNG encoder, TCP Game Link Cable, and a full desktop GUI frontend with menus, file browser, and live status bar — with zero external libraries.
 
-Compiled with `omg --build`, `omggb` produces a single standalone ~3.8 MB native executable that runs both bundled games at **60 FPS with stereo audio** interactively, and headlessly at **1,400–1,500+ FPS** for **STAR BOY** (GBC) and **420–435+ FPS** for **HYPER STAR ADVANCE** (GBA).
+Compiled with `omg --build`, `omggb` produces a single standalone native executable of about 7 MB that runs both bundled games at **60 FPS with stereo audio** interactively, and without a window, on one core of a 2.3 GHz Xeon, at about **2,700 FPS** for **STAR BOY** (GBC) and **830 FPS** for **HYPER STAR ADVANCE** (GBA).
 
 ---
 
@@ -158,8 +158,8 @@ Status notifications (palette/color mode changes, save/load confirmations, scree
 ### Game Boy (DMG) & Game Boy Color (GBC)
 
 - **Sharp SM83 CPU:** Full 256 base + 256 `CB`-prefixed opcodes, HALT bug, `EI` one-instruction delay, GBC double-speed `KEY1` switching, and accurate interrupt priorities.
-- **Mappers & RTC:** `ROM ONLY`, `MBC1`, `MBC2`, `MBC3` (with persistent Real-Time Clock), and `MBC5`.
-- **PPU (160×144):** Scanline renderer with BG, Window, 10-sprite-per-line OAM, GBC VRAM banking, 15-bit RGB555 CRAM palettes with LCD gamma correction, and GDMA/HDMA.
+- **Cartridges:** `ROM ONLY`, `MBC1`, `MBC2`, `MBC3` and `HuC3` (with clocks that go on while the game is off), `MBC5` (with rumble), `MBC7` (tilt), `HuC1`, `MMM01` and `MBC1` collections, and the Game Boy Camera without its lens.
+- **PPU (160×144):** Draws line by line, and in pieces where a game changes a register in the middle of a line, with BG, Window, 10-sprite-per-line OAM, GBC VRAM banking, 15-bit RGB555 CRAM palettes with LCD gamma correction, and GDMA/HDMA.
 - **APU (44,100 Hz stereo):** All 4 channels (sweep pulse, pulse, Wave RAM, LFSR noise) with stereo panning and DC-blocking high-pass filter.
 
 ### Game Boy Advance (GBA)
@@ -168,17 +168,19 @@ Status notifications (palette/color mode changes, save/load confirmations, scree
 - **PPU (240×160, 15-bit RGB555):** All 6 hardware video modes — tiled **Modes 0–2** (regular & rotating/scaling **Affine** backgrounds), bitmap **Modes 3–5**, 128 OAM regular & affine sprites (1D/2D tile mapping, double-size, mosaic), **WIN0 / WIN1 / OBJWIN** windowing, and **Color Special Effects** (alpha blending, semi-transparent sprites, brightness increase/decrease).
 - **Audio (44,100 Hz stereo):** Dual **Direct Sound** FIFO A & FIFO B channels driven by **DMA1/DMA2** and **Timer 0/1**, mixed with all 4 legacy Game Boy **PSG** channels (including 64-sample dual-bank Wave RAM).
 - **DMA, Timers & HLE BIOS:** All 4 DMA channels (immediate, VBlank, HBlank, Direct Sound FIFO), 4 prescaled/cascading 16-bit timers, and a built-in **HLE BIOS** (`SoftReset`, `RegisterRamReset`, `Halt`, `IntrWait`, `VBlankIntrWait`, `Div`, `Sqrt`, `ArcTan`, `CpuSet`, `CpuFastSet`, `BgAffineSet`, `ObjAffineSet`, `BitUnPack`, `LZ77`, `Huffman`, `RL`, `Diff8`/`16`, `MidiKey2Freq`) — or boot a real 16 KB GBA BIOS with `--bios <path>`.
-- **Save Media & RTC:** Automatic SDK-tag detection (plus lazy SRAM fallback for homebrew) for **SRAM 32 KB**, **Flash 64 KB**, **Flash 128 KB** (2-bank switching), **EEPROM** (512 B / 8 KB), and **Seiko S-3511A GPIO Real-Time Clock (RTC)**.
+- **Save Media & RTC:** Automatic SDK-tag detection (plus lazy SRAM fallback for homebrew) for **SRAM 32 KB**, **Flash 64 KB**, **Flash 128 KB** (2-bank switching), **EEPROM** (512 B / 8 KB), and the hardware some Game Paks carry: a clock, a light sensor, a gyroscope, a tilt sensor and rumble.
+
+What passes, what does not and what is missing: [ACCURACY.md](ACCURACY.md).
 
 ---
 
 ## Battery Saves (`.sav`) & Save States
 
 - **Battery-Backed Saves (`.sav`):**
-  - On **GB/GBC**, enabled automatically for cartridges declaring battery-backed RAM (`MBC1+RAM+BATTERY`, `MBC2+BATTERY`, `MBC3+TIMER+RAM+BATTERY`, `MBC5+RAM+BATTERY`).
+  - On **GB/GBC**, enabled automatically for cartridges declaring battery-backed RAM (`MBC1+RAM+BATTERY`, `MBC2+BATTERY`, `MBC3+TIMER+RAM+BATTERY`, `MBC5+RAM+BATTERY` and the rarer ones). The clock stands behind the memory, as in other emulators.
   - On **GBA**, enabled automatically for ROMs using **SRAM 32K**, **Flash 64K**, **Flash 128K**, or **EEPROM** (as well as homebrew that writes to `0x0E000000` SRAM).
   - `omggb` computes `<rom_without_ext>.sav` (stripping `.gb`, `.gbc`, `.sgb`, or `.gba`), auto-loads an existing `.sav` at startup, auto-saves dirty save data every ~3 seconds (180 frames), and flushes on clean exit (`Escape`, closing the window, or `Ctrl-C`).
-- **Save States (`.state1` – `.state5`):** Atomic validated binary snapshots — `"OGBS"` v1 for GB/GBC and `"OGAS"` v1 for GBA — capturing full CPU, registers, timers, interrupts, mappers/DMA, PPU, APU, RAMs, and save media. Select a slot with `1`–`5`, save with `F5`, and restore with `F8`.
+- **Save States (`.state1` – `.state5`):** Atomic validated binary snapshots — `"OGBS"` v3 for GB/GBC and `"OGAS"` v2 for GBA (v1 still loads) — capturing full CPU, registers, timers, interrupts, mappers/DMA, PPU, APU, RAMs, and save media. Select a slot with `1`–`5`, save with `F5`, and restore with `F8`.
 
 ---
 
@@ -265,7 +267,7 @@ Example headless `--frames 60 --crc --screenshot` output (GBA):
 
 ```text
 screenshot: hyperstar.png (240x160, 115433 bytes)
-frames=60 fb_crc=0xae3b2c8c audio_crc=0x5465568b serial=none fps=425.5
+frames=60 fb_crc=0xae3b2c8c audio_crc=0x1a4329be serial=none fps=821.9
 ```
 
 ### Complete Option Reference
@@ -296,14 +298,42 @@ frames=60 fb_crc=0xae3b2c8c audio_crc=0x5465568b serial=none fps=425.5
 
 ---
 
+## Using the cores in another program
+
+`core.omg` and `gba_core.omg` need no window: a program loads a ROM
+(`init(bytes)`, GBA `load_rom(bytes)`), calls
+`step_frame_opts(render_video, render_audio)` 59.7 times a second and takes
+the picture from `get_fb()` and the sound from `get_audio()` (GBA:
+`get_audio_buf()`), of which `get_audio_len()` values are new. `omggb.omg`
+and `tests/gb/run_rom.omg` are the examples. Without a picture or a sound a
+frame costs less, and the game goes on just the same.
+
+Some cartridges have more than buttons. All of these may be left alone:
+
+| Call | Core | What it is for |
+| ---- | ---- | -------------- |
+| `get_rumble()` | both | How much the motor ran since the last call, 0 to 100 |
+| `set_tilt(x, y)` | both | How the device leans to the right and towards the player, -100 to 100. Until the first call the D-pad (GB) or L and R (GBA) lean it |
+| `set_gyro(z)` | GBA | How fast it turns to the right, -100 to 100 |
+| `set_light(percent)` | GBA | How bright it is around it, 0 to 100 |
+
+`get_sram()` and `load_sram(bytes)` are the content of a `.sav` file. Set the
+computer's clock first: a year before 2020 (GB) or 2000 (GBA) counts as a
+clock that was never set.
+
+Compiled through C, `clang -O3` makes a clearly faster program of the cores
+than `gcc`, which does not turn their large branches into tables.
+
+---
+
 ## Architecture
 
 Everything under `tools/gb/` is written in pure OMG with zero third-party dependencies:
 
 | File | Role |
 | ---- | ---- |
-| `tools/gb/core.omg` | Hardware-accurate DMG + GBC emulation core in a single hot-path module: full Sharp SM83 CPU (all 256 base + 256 `CB` opcodes, HALT bug, EI delay, GBC double-speed `KEY1`), MMU + MBC1/2/3/5 + MBC3 RTC, falling-edge `DIV`/`TIMA` timer, scanline PPU (BG/Window/10-sprite OAM, GBC VRAM banking, 15-bit RGB555 CRAM palettes with LCD correction, GDMA/HDMA), 4-channel stereo APU at 44,100 Hz (sweep pulse, pulse, Wave RAM, LFSR noise + DC-blocking high-pass filter), serial link hooks, `"OGBS"` save states, and IEEE 802.3 CRC-32 helpers. |
-| `tools/gb/gba_core.omg` | Complete commercial-ROM-capable Game Boy Advance emulation core in a single hot-path module: full 32-bit ARM + 16-bit THUMB ARM7TDMI CPU with banked modes & interworking, event-driven scheduler, full memory bus with BIOS protection & open bus, scanline PPU supporting Modes 0–5, regular & affine BGs/sprites, Mosaic, WIN0/WIN1/OBJWIN, and alpha/brightness blending, 4 DMA channels, 4 prescaled/cascading timers, Direct Sound FIFO A/B + legacy PSG stereo APU at 44,100 Hz, built-in HLE BIOS (plus 16 KB real BIOS loading), SRAM/Flash64/Flash128/EEPROM + Seiko S-3511A GPIO RTC, atomic `"OGAS"` v1 save states, and CRC-32 helpers. |
+| `tools/gb/core.omg` | DMG + GBC emulation core in a single hot-path module ([how exact it is](ACCURACY.md)): full Sharp SM83 CPU (all 256 base + 256 `CB` opcodes, HALT bug, EI delay, GBC double-speed `KEY1`), MMU, cartridge chips and their clocks, falling-edge `DIV`/`TIMA` timer, scanline PPU (BG/Window/10-sprite OAM, GBC VRAM banking, 15-bit RGB555 CRAM palettes with LCD correction, GDMA/HDMA), 4-channel stereo APU at 44,100 Hz (sweep pulse, pulse, Wave RAM, LFSR noise + DC-blocking high-pass filter), serial link hooks, `"OGBS"` save states, and IEEE 802.3 CRC-32 helpers. |
+| `tools/gb/gba_core.omg` | Game Boy Advance emulation core in a single hot-path module ([how exact it is](ACCURACY.md)): full 32-bit ARM + 16-bit THUMB ARM7TDMI CPU with banked modes & interworking, event-driven scheduler, full memory bus with BIOS protection & open bus, scanline PPU supporting Modes 0–5, regular & affine BGs/sprites, Mosaic, WIN0/WIN1/OBJWIN, and alpha/brightness blending, 4 DMA channels, 4 prescaled/cascading timers, Direct Sound FIFO A/B + legacy PSG stereo APU at 44,100 Hz, built-in HLE BIOS (plus 16 KB real BIOS loading), SRAM/Flash64/Flash128/EEPROM, clock and sensors of Game Paks, atomic `"OGAS"` save states, and CRC-32 helpers. |
 | `tools/gb/omggb.omg` | Unified interactive, headless, and TCP-linked emulator frontend for DMG, GBC, and GBA: CLI parser, auto-detection, GB/GBC & GBA header inspectors, unified core dispatch, live ROM/BIOS/mode hot-loading, battery `.sav` persistence, 5-slot save states, 59.73 FPS audio-clock & wall-clock frame pacing, 8-button GB/GBC & 10-button GBA dual-key normalized joypad + `keyup` handling, turbo fast-forward, desktop GUI event/render wiring (`--no-ui` fallback), and GB/GBC non-blocking 2-byte TCP Game Link Cable networking. |
 | `tools/gb/ui.omg` | Zero-dependency desktop GUI engine for `omggb`: built-in 7×11 bitmap font, procedural pixel icons & live 4-color DMG palette swatches, specialized 1×/2×/3×/4× + LUT viewport blitter, 6 dynamic dropdown menus (`File`, `Emulation`, `State`, `Video`, `Audio`, `Help`), live status bar, cross-platform File Browser modal (drive pills, search filter, `Ctrl+V` path paste), and ROM Info / Controls / About modals. |
 | `tools/gb/asm.omg` | Two-pass Sharp SM83 (Game Boy) macro assembler supporting full instruction set, local `.labels`, expressions, `equ`/`org`/`db`/`dw`/`ds`, and automatic Nintendo logo + header/global ROM checksum patching. |

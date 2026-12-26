@@ -372,13 +372,14 @@ checked in `tools/os/install/talk.omg` or below. Suite: `installer`.
 `Load BIOS` file browser, 5-slot save-state menus, DMG palette swatches,
 ROM Info/Controls/About modals, status bar, integer/LUT viewport blitter),
 `core.omg` (full Sharp SM83 CPU — all 512 opcodes, `DAA`, `EI` delay,
-`HALT` bug, GBC double speed — MBC0/1/2/3+RTC/5, Timer, DMA/GDMA/HDMA,
-DMG+GBC scanline PPU, 4-channel stereo 44.1 kHz APU, `"OGBS"` save states),
+`HALT` bug, GBC double speed — cartridge chips with clocks, tilt, rumble
+and camera, Timer, DMA/GDMA/HDMA, DMG+GBC PPU, 4-channel stereo 44.1 kHz
+APU, `"OGBS"` save states),
 `gba_core.omg` (full ARM7TDMI ARM+THUMB CPU, built-in HLE BIOS with
 IRQ/IntrWait stubs & LZ77/Huff/RL/Affine/MidiKey2Freq SWIs + optional
 `--bios`, 4 DMAs, 4 Timers, Modes 0–5 PPU with affine/sprites/windows/blending,
-Direct Sound DMA FIFO + PSG APU, SRAM/Flash64/Flash128/EEPROM/RTC,
-`"OGAS"` save states), `asm.omg` & `gba_asm.omg` (two-pass SM83 and
+Direct Sound DMA FIFO + PSG APU, SRAM/Flash64/Flash128/EEPROM, clock and
+sensors, `"OGAS"` save states), `asm.omg` & `gba_asm.omg` (two-pass SM83 and
 ARM/THUMB assemblers), `demo.omg` & `gba_demo.omg` (bundled playable
 games **"STAR BOY"** for GBC and **"HYPER STAR ADVANCE"** for GBA), and
 `png.omg` (standalone PNG encoder).
@@ -394,7 +395,11 @@ bin/omg --build tools/gb/omggb.omg omggb
 Suites: `tests/run.sh gb` (SM83 hardware test ROMs via `tests/gb/verify.omg`
 + STAR BOY + two-process TCP Game Link Cable) and `tests/run.sh gba`
 (ARM/THUMB hardware test ROMs via `tests/gb/verify_gba.omg` + HYPER STAR
-ADVANCE + `omggb` GBA CLI/auto-detect). Docs: `tools/gb/README.md`.
+ADVANCE + `omggb` GBA CLI/auto-detect). What passes of the free test ROMs
+is in `tools/gb/ACCURACY.md`; `tests/gb/test_roms.py` runs those for the
+Game Boy (they are not in the repository), and `tests/gb/run_rom.omg` plays
+any ROM without a window and writes its pictures and sound. A change to a
+core must not lose any of them. Docs: `tools/gb/README.md`.
 
 ## Bare-metal 64-bit x86-64 operating system: `tools/os/`
 
