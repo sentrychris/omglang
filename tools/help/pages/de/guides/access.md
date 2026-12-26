@@ -1,4 +1,4 @@
-<!-- Translated from English page ee15dd56. -->
+<!-- Translated from English page d6fada8d. -->
 
 # Sehen, Hören und Hände
 
@@ -31,7 +31,7 @@ sie tippen, die Zeile, in die Sie gehen, Nachrichten. Ein Passwort wird nie vorg
 - `Ctrl+Alt+Home`, `Ctrl+Alt+End`: der Name des Fensters; die Meldungen darin
 - `Ctrl+Alt+Page Up`, `Ctrl+Alt+Page Down`: schneller, langsamer
 
-Die Stimme spricht nur Englisch, und für Braillezeilen gibt es noch nichts.
+Die Stimme spricht alle Sprachen der Oberfläche: ein Fenster in der Sprache der Oberfläche, eine Webseite in ihrer eigenen. Arabisch und Hebräisch werden ohne die meisten Vokale geschrieben, dort rät sie, wie seltene Wörter klingen. Andere Sprachen kann sie noch nicht lesen, und für Braillezeilen gibt es noch nichts.
 
 Auf einem neuen Computer hilft sie auch bei den ersten Schritten: Drücken Sie die Tasten, wenn
 OMG OS nach Ihrem Namen fragt.
