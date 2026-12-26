@@ -154,17 +154,24 @@ head -c 3000000 "$W/data" > "$W/part"
 assert_eq "sftp goes on where it stopped" "$SUM" "$(echo "reget $W/data $W/part" | within 60 "$W/bin/sftp" -q -b - $OPTIONS -P "$HERE" -i "$W/one" 127.0.0.1 > "$W/out" 2>&1; md5sum < "$W/part")"
 
 section "SSH: other connections through this one"
-"$W/bin/ssh" $OPTIONS -p "$HERE" -i "$W/one" -o ServerAliveInterval=1 -N -L "0:127.0.0.1:$HERE" -L "127.0.0.1:$((HERE ^ 1)):127.0.0.1:$HERE" -R "0:127.0.0.1:$HERE" -D "$((HERE ^ 2))" 127.0.0.1 < /dev/null > "$W/forward" 2>&1 &
+# The neighbours of the port assigned to sshd may already be in use.
+# Let the kernel choose for the local forwards and the proxy as well.
+"$W/bin/ssh" $OPTIONS -p "$HERE" -i "$W/one" -o ServerAliveInterval=1 -o ExitOnForwardFailure=yes -v -N \
+    -L "0:127.0.0.1:$HERE" -L "127.0.0.1:0:127.0.0.1:$HERE" -R "0:127.0.0.1:$HERE" -D "127.0.0.1:0" \
+    127.0.0.1 < /dev/null > "$W/forward.log" 2>&1 &
 FORWARD=$!
 SSH_PIDS="$SSH_PIDS $FORWARD"
 tries=0
-until grep -q 'over there leads to' "$W/forward" || [ $tries -ge 100 ]; do sleep 0.1; tries=$((tries + 1)); done
-sleep 0.3
+until grep -q 'over there leads to' "$W/forward.log" || [ $tries -ge 100 ] || ! kill -0 "$FORWARD" 2>/dev/null; do sleep 0.1; tries=$((tries + 1)); done
+# The local listeners are set up before the reply for -R. Ignore the
+# optional IPv6 address of the first -L.
+mapfile -t listeners < <(sed -n 's/^ssh: waiting at 127\.0\.0\.1:\([0-9]*\)$/\1/p' "$W/forward.log")
+assert_eq "both local forwards and the proxy are listening" 3 "${#listeners[@]}"
 ssh_by() { within 30 "$W/bin/ssh" $OPTIONS -o HostKeyAlias=main -o StrictHostKeyChecking=accept-new -p "$1" -i "$W/one" 127.0.0.1 "echo by $2" < /dev/null 2> /dev/null; }
-assert_eq "a port here that leads there" "by L" "$(ssh_by $((HERE ^ 1)) L)"
-assert_eq "a port there that leads here" "by R" "$(ssh_by "$(sed -n 's/.*port \([0-9]*\) over there.*/\1/p' "$W/forward")" R)"
-assert_eq "a proxy" "SSH-2.0-OMG_1.0" "$(within 30 "$W/helper" socks $((HERE ^ 2)) localhost "$HERE")"
-assert_contains "a port where nobody is" "refused" "$(within 30 "$W/helper" socks $((HERE ^ 2)) 127.0.0.1 1)"
+assert_eq "a port here that leads there" "by L" "$(ssh_by "${listeners[1]:-0}" L)"
+assert_eq "a port there that leads here" "by R" "$(ssh_by "$(sed -n 's/.*port \([0-9]*\) over there.*/\1/p' "$W/forward.log")" R)"
+assert_eq "a proxy" "SSH-2.0-OMG_1.0" "$(within 30 "$W/helper" socks "${listeners[2]:-0}" localhost "$HERE")"
+assert_contains "a port where nobody is" "refused" "$(within 30 "$W/helper" socks "${listeners[2]:-0}" 127.0.0.1 1)"
 kill $FORWARD
 wait $FORWARD 2> /dev/null
 printf 'Host first\n HostName 127.0.0.1\n Port %s\nHost second\n HostName 127.0.0.1\n Port %s\n ProxyJump first\nHost *\n IdentityFile %s\n UserKnownHostsFile %s\n BatchMode yes\n' \
