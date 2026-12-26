@@ -1,0 +1,487 @@
+;;;omg
+# tools/power/machine.omg
+#
+# What a computer knows about its battery, its cable, its lid and its buttons, put
+# together from its tables (aml.omg), its controller (controller.omg) and what the kernel
+# tells about them (/dev/acpi, tools/os/kernel/acpidev.omg).
+#
+#     machine.start(hardware, heard)      read the tables, find the devices
+#     machine.hear("event 23")            what the kernel has said
+#     machine.turn()                      now and then: ms until it wants to be called again
+#
+# After each of them `machine.st` has it all as it is now: `mains` (true, false, or none for
+# a computer that has no cable to tell of), `lid` ("open", "closed", none) and `batteries`.
+# What becomes of it is up to `heard(what, value)`, which hears of these:
+#
+#     "lid" "open"      "lid" "closed"
+#     "button" "power"  "button" "sleep"
+#     "supply" [name, text]     what belongs into /sys/class/power_supply, see supplies.omg;
+#                               the text is "" for one that is gone
+#
+# `hardware` is a dict of procs, so that all of this can be tried on a notebook that is
+# made up (tests/power): tables(), mem_read(at, size), mem_write(at, size, v), port_read,
+# port_write, pci_read(place, at, size) and pci_write with a place like "0000:00:1f.0",
+# tell(text) to the kernel, now() and sleep(ms), say(text). `seconds` is how long a loop in
+# the tables may run, 30 unless it says something else, and `often` how many ms are between
+# two looks at a battery that says nothing by itself.
+
+import "std/dict" as dict
+import "std/str" as str
+import "aml.omg" as aml
+import "numbers.omg" as num
+import "values.omg" as val
+import "controller.omg" as controller
+import "supplies.omg" as supplies
+
+alloc AGAIN            := 3600000         # ms until the same trouble is worth a line in the log
+alloc OFTEN            := 10000
+alloc SOON             := 2000            # a battery needs a moment to know about the cable
+
+alloc POWER_BUTTON     := "PNP0C0C"
+alloc SLEEP_BUTTON     := "PNP0C0E"
+alloc LID              := "PNP0C0D"
+alloc BATTERY          := "PNP0C0A"
+alloc MAINS            := "ACPI0003"
+alloc CONTROLLER       := "PNP0C09"
+alloc PCI              := ["PNP0A03", "PNP0A08"]
+
+alloc st := {}
+
+proc nothing(hardware, heard) {
+    return {
+        hw: hardware, heard: heard,
+        mains: none, lid: none, batteries: [], cables: [], lids: [],
+        kinds: {},                        # what a device is for us, by its path
+        events: {},                       # the method for an event of the kernel, by its number
+        ec: none, ec_node: none, ec_event: -1, ec_shared: false,
+        told: [],                         # what devices have said while a method ran
+        places: {},                       # of PCI devices, by path
+        texts: {},                        # what /sys/class/power_supply has now
+        said: {},                         # when what trouble was told
+        next: 0
+    }
+}
+
+# === What the Tables Can Reach ==============================================
+
+# Ports that belong to the system, which Linux and Windows keep from the tables as well: a
+# table that sets the clock's or the interrupt controller's registers means those of 1995.
+alloc OURS := [
+    [0x00, 0x0F], [0x20, 0x21], [0x40, 0x43], [0x48, 0x4B], [0x70, 0x71], [0x74, 0x76],
+    [0x81, 0x83], [0x87, 0x87], [0x89, 0x8B], [0x8F, 0x91], [0x93, 0x94], [0x96, 0x97],
+    [0xA0, 0xA1], [0xC0, 0xDF], [0x4D0, 0x4D1], [0xCF8, 0xCFF]
+]
+
+proc is_ours(at, size) {
+    for [from, to] in OURS { if at <= to and at + size > from { return true } }
+    return false
+}
+
+proc port_read(at, size) {
+    if not is_ours(at, size) { return st.hw.port_read(at, size) }
+    alloc v := 0
+    for i in 0..size { if not is_ours(at + i, 1) { v := v | (st.hw.port_read(at + i, 1) << (i * 8)) } }
+    return v
+}
+
+proc port_write(at, size, v) {
+    if not is_ours(at, size) { return st.hw.port_write(at, size, v) }
+    for i in 0..size { if not is_ours(at + i, 1) { st.hw.port_write(at + i, 1, (v >> (i * 8)) & 0xFF) } }
+    return none
+}
+
+proc say(text) {
+    alloc now := st.hw.now()
+    if has_key(st.said, text) and now - st.said[text] < AGAIN { return none }
+    st.said[text] := now
+    return st.hw.say(text)
+}
+
+# Around everything that the controller is asked, if its table wants that.
+proc with_controller(what) {
+    if st.ec == none { raise("AE_NOT_EXIST") }
+    if not st.ec_shared { return what() }
+    aml.firmware_lock()
+    try { return what() } finally { aml.firmware_unlock() }
+}
+
+proc read(space, node, at, size) {
+    if space == 0 { return st.hw.mem_read(at, size) }
+    if space == 1 { return port_read(at, size) }
+    if space == 2 { return st.hw.pci_read(place_of(node), at, size) }
+    if space == 3 {
+        return with_controller(proc() {
+            alloc v := 0
+            for i in 0..size { v := v | (controller.read(st.ec, at + i) << (i * 8)) }
+            return v
+        })
+    }
+    raise("AE_SUPPORT")
+}
+
+proc write(space, node, at, size, v) {
+    if space == 0 { return st.hw.mem_write(at, size, v) }
+    if space == 1 { return port_write(at, size, v) }
+    if space == 2 { return st.hw.pci_write(place_of(node), at, size, v) }
+    if space == 3 {
+        return with_controller(proc() {
+            for i in 0..size { controller.write(st.ec, at + i, (v >> (i * 8)) & 0xFF) }
+            return none
+        })
+    }
+    raise("AE_SUPPORT")
+}
+
+# The lock that the firmware takes too. It has it for some microseconds.
+proc lock() {
+    alloc begun := st.hw.now()
+    loop not st.hw.tell("lock") {
+        if st.hw.now() - begun > 1000 { raise("AE_TIME") }
+        st.hw.sleep(1)
+    }
+    return none
+}
+proc unlock() { return st.hw.tell("unlock") }
+
+# Which PCI device the registers of this region are of. Its tables only say where a device
+# is on its bus; which bus that is the bridges above it know.
+proc place_of(region) {
+    alloc k := aml.path_of(region)
+    if has_key(st.places, k) { return st.places[k] }
+    alloc n := region.up
+    loop n != none and val.kind(n) != val.DEVICE { n := n.up }
+    alloc way := []
+    alloc top := n
+    loop top != none and not is_one_of(top, PCI) {
+        if val.kind(top) == val.DEVICE and has_key(top.kids, "_ADR") { append(way, number_of(top, "_ADR", 0)) }
+        top := top.up
+    }
+    alloc seg := top == none ? 0 : number_of(top, "_SEG", 0)
+    alloc bus := top == none ? 0 : number_of(top, "_BBN", 0)
+    # A region of the bus itself is one of its first device.
+    if way == [] { way := [0] }
+    for adr in way[::-1][:-1] {
+        alloc bridge := place(seg, bus, adr)
+        if (st.hw.pci_read(bridge, 0x0E, 1) & 0x7F) == 1 { bus := st.hw.pci_read(bridge, 0x19, 1) }
+    }
+    st.places[k] := place(seg, bus, way[0])
+    return st.places[k]
+}
+
+proc place(seg, bus, adr) {
+    return str.to_lower(f"{num.hexadecimal(seg, 4)}:{num.hexadecimal(bus, 2)}:{num.hexadecimal(adr >> 16, 2)}.{adr & 7}")
+}
+
+# === The Devices ============================================================
+
+# What the thing with this name below a device says: none if there is nothing of that name,
+# or it cannot say.
+proc ask(n, name, given := []) {
+    if not has_key(n.kids, name) { return none }
+    try {
+        return aml.ask(aml.find(aml.path_of(n) + "." + name), given)
+    } except e {
+        say(f"{str_of(e)}, from {aml.path_of(n)}.{name}")
+        return none
+    }
+}
+
+# What was raised, without the kind in front of it.
+proc str_of(e) {
+    alloc t := f"{e}"
+    return t[:14] == "RuntimeError: " ? t[14:] : t
+}
+
+proc number_of(n, name, other) {
+    alloc v := ask(n, name)
+    return type_of(v) == 2 ? v : other
+}
+
+# "PNP0C0A" from the number that tables have for it.
+proc id_text(v) {
+    if type_of(v) != 2 { return val.kind(v) == val.TEXT ? bytes_to_string(v.b) : "" }
+    alloc n := ((v & 0xFF) << 24) | ((v >> 8 & 0xFF) << 16) | ((v >> 16 & 0xFF) << 8) | (v >> 24 & 0xFF)
+    alloc out := ""
+    for shift in [26, 21, 16] { out := out + chr(64 + (n >> shift & 31)) }
+    for shift in [12, 8, 4, 0] { out := out + "0123456789ABCDEF"[n >> shift & 15] }
+    return out
+}
+
+# What sort of device it is: _HID, and _CID for what it is like.
+proc is_one_of(n, ids) {
+    if val.kind(n) != val.DEVICE { return false }
+    if id_text(ask(n, "_HID")) in ids { return true }
+    alloc like := ask(n, "_CID")
+    if val.kind(like) != val.PACKAGE { return id_text(like) in ids }
+    for x in like.items { if id_text(x) in ids { return true } }
+    return false
+}
+
+# Its name as Linux has it: without the "_" that fill it up, and once.
+proc name_of(n) {
+    alloc name := n.name
+    loop length(name) > 1 and name[-1] == "_" { name := name[:-1] }
+    alloc all := [b.name for b in st.batteries] + [c.name for c in st.cables]
+    alloc more := 2
+    alloc out := name
+    loop out in all {
+        out := f"{name}-{more}"
+        more += 1
+    }
+    return out
+}
+
+proc start(hardware, heard) {
+    for k, v in nothing(hardware, heard) { st[k] := v }
+    aml.start({
+        read: read, write: write, sleep: hardware.sleep, say: say, lock: lock, unlock: unlock,
+        note: proc(node, v) { return append(st.told, [aml.path_of(node), v]) }
+    }, {spaces: [0, 1, 2, 3], seconds: dict.get(hardware, "seconds", 30)})
+    alloc ecdt := none
+    for t in hardware.tables() {
+        alloc sig := bytes_to_string(t[:4])
+        if sig == "ECDT" { ecdt := t }
+        if sig != "DSDT" and sig != "SSDT" and sig != "PSDT" { continue }
+        try { aml.load(t) } except e { say(f"{str_of(e)}, in the table {sig}") }
+    }
+    find_controller(ecdt)
+    aml.ready()
+    for n in aml.devices() { begin(n) }
+    find_events()
+    look(true)
+    follow()
+    return none
+}
+
+proc begin(n) {
+    alloc kind := none
+    for id in [BATTERY, MAINS, LID, POWER_BUTTON, SLEEP_BUTTON] { if kind == none and is_one_of(n, [id]) { kind := id } }
+    if kind == none or (aml.status_of(n) & 1) == 0 { return none }
+    st.kinds[aml.path_of(n)] := kind
+    if kind == BATTERY { append(st.batteries, {node: n, name: name_of(n), there: false, info: none, state: none, failed: 0}) }
+    if kind == MAINS { append(st.cables, {node: n, name: name_of(n), on: none}) }
+    if kind == LID { append(st.lids, n) }
+    return none
+}
+
+# Where the controller is a table of its own says, for those who need it early, or the
+# device among the others.
+proc find_controller(ecdt) {
+    if ecdt != none and length(ecdt) > 65 {
+        alloc command := val.bytes_number(ecdt, 40, 8)
+        alloc data := val.bytes_number(ecdt, 52, 8)
+        alloc end := 65
+        loop end < length(ecdt) and ecdt[end] != 0 { end += 1 }
+        st.ec_node := aml.find(bytes_to_string(ecdt[65:end]))
+        if ecdt[36] == 1 and ecdt[48] == 1 and data > 0 and command > 0 {
+            st.ec := controller.new(st.hw, data, command)
+            st.ec_event := ecdt[64]
+        }
+    }
+    for n in aml.devices() {
+        if st.ec_node != none { break }
+        if is_one_of(n, [CONTROLLER]) and (st.ec != none or has_key(n.kids, "_CRS")) { st.ec_node := n }
+    }
+    if st.ec_node == none { return none }
+    st.ec_shared := number_of(st.ec_node, "_GLK", 0) != 0
+    alloc event := event_number(ask(st.ec_node, "_GPE"))
+    if event >= 0 { st.ec_event := event }
+    if st.ec != none { return none }
+    alloc ports := ports_in(ask(st.ec_node, "_CRS"))
+    if length(ports) >= 2 and (aml.status_of(st.ec_node) & 1) != 0 {
+        st.ec := controller.new(st.hw, ports[0], ports[1])
+    } else {
+        say(f"AE_NOT_FOUND, the ports of {aml.path_of(st.ec_node)}")
+    }
+    return none
+}
+
+# The ports in a list of resources.
+proc ports_in(v) {
+    alloc out := []
+    if val.kind(v) != val.BUFFER { return out }
+    alloc [b, at] := [v.b, 0]
+    loop at + 3 <= length(b) {
+        if b[at] >= 0x80 {
+            at += 3 + val.bytes_number(b, at + 1, 2)
+            continue
+        }
+        alloc [kind, size] := [b[at] >> 3, b[at] & 7]
+        if kind == 0x0F { break }
+        if kind == 8 and size >= 7 and at + 4 <= length(b) { append(out, val.bytes_number(b, at + 2, 2)) }
+        if kind == 9 and size >= 3 and at + 3 <= length(b) { append(out, val.bytes_number(b, at + 1, 2) & 0x3FF) }
+        at += 1 + size
+    }
+    return out
+}
+
+# An event is a number, or a package of a block of events and the number in it. We only
+# know the first block, the one of the FADT, which the kernel looks after.
+proc event_number(v) {
+    if type_of(v) == 2 { return v }
+    if val.kind(v) == val.PACKAGE and length(v.items) == 2 and type_of(v.items[1]) == 2 {
+        alloc block := v.items[0]
+        if type_of(block) == 6 and aml.shown(block)[:5] == "\\_GPE" { return v.items[1] }
+    }
+    return -1
+}
+
+# The methods \_GPE._L1B, for one that goes on asking until somebody has looked after it,
+# and _E1B. What can only wake the computer up stays quiet while it is awake, as in Linux,
+# or it could go on asking for ever; but the lid and the buttons are wanted.
+proc find_events() {
+    alloc waking := []
+    for n in aml.devices() {
+        if not has_key(n.kids, "_PRW") or dict.get(st.kinds, aml.path_of(n), "") in [LID, POWER_BUTTON, SLEEP_BUTTON] { continue }
+        alloc v := ask(n, "_PRW")
+        if val.kind(v) == val.PACKAGE and length(v.items) > 0 { append(waking, event_number(v.items[0])) }
+    }
+    alloc all := aml.find("\\_GPE")
+    for name, n in all.kids {
+        if name[0] != "_" or not (name[1] in "LE") or val.kind(n) != val.METHOD { continue }
+        alloc number := val.text_number(string_bytes(name[2:]), 16, 4)
+        if num.hexadecimal(number, 2) != name[2:] or (number in waking and number != st.ec_event) { continue }
+        st.events[number] := {kind: name[1] == "L" ? "level" : "edge", node: n}
+    }
+    if st.ec != none and st.ec_event >= 0 {
+        # Its events are answered by asking it, whatever else there is.
+        st.events[st.ec_event] := {kind: "edge", node: none}
+    }
+    for number, e in st.events { st.hw.tell(f"{e.kind} {number}") }
+    return none
+}
+
+# === What Happens ===========================================================
+
+proc hear(line) {
+    if line[:7] == "button " { return st.heard("button", line[7:]) }
+    if line[:6] != "event " { return none }
+    alloc number := int(line[6:])
+    if not has_key(st.events, number) { return none }
+    alloc e := st.events[number]
+    try {
+        if e.node == none { answer_controller() } else { run(e.node) }
+    } finally { st.hw.tell(f"done {number}") }
+    follow()
+    return none
+}
+
+proc run(n) {
+    try { aml.ask(n) } except e { say(f"{str_of(e)}, from {aml.path_of(n)}") }
+    return none
+}
+
+# The controller says what has happened as a number, and for each the table has a method.
+proc answer_controller() {
+    alloc most := 64
+    try {
+        loop most > 0 and with_controller(proc() { return controller.asks(st.ec) }) {
+            alloc q := with_controller(proc() { return controller.question(st.ec) })
+            if q == 0 { break }
+            alloc name := "_Q" + num.hexadecimal(q, 2)
+            if has_key(st.ec_node.kids, name) { run(aml.find(aml.path_of(st.ec_node) + "." + name)) }
+            most -= 1
+        }
+    } except e { say(f"{str_of(e)}, from {aml.path_of(st.ec_node)}") }
+    return none
+}
+
+# What devices have said while a method ran. Looking after that can make them say more; but
+# there are tables where a battery says that it has changed each time it is asked, and what
+# is left after some rounds waits until the next turn.
+proc follow() {
+    alloc rounds := 4
+    loop st.told != [] and rounds > 0 {
+        alloc all := []
+        for x in st.told { if not (x in all) { append(all, x) } }
+        st.told := []
+        for [path, v] in all { heed(path, v) }
+        rounds -= 1
+    }
+    return none
+}
+
+proc heed(path, v) {
+    alloc kind := dict.get(st.kinds, path, none)
+    if kind == BATTERY {
+        for b in st.batteries { if aml.path_of(b.node) == path { look_at_battery(b, v == 0x81 or v < 0x80) } }
+    } elif kind == MAINS {
+        look(false)
+        st.next := st.hw.now() + SOON
+    } elif kind == LID {
+        look_at_lid()
+    } elif kind == POWER_BUTTON and v == 0x80 {
+        st.heard("button", "power")
+    } elif kind == SLEEP_BUTTON and v == 0x80 {
+        st.heard("button", "sleep")
+    }
+    return none
+}
+
+# How long until this wants to be called again, in ms.
+proc turn() {
+    alloc now := st.hw.now()
+    if now >= st.next {
+        # An event of the controller can be lost, and some have none at all.
+        if st.ec != none { answer_controller() }
+        follow()
+        look(false)
+        follow()
+    }
+    alloc left := st.next - st.hw.now()
+    return left < 0 ? 0 : left
+}
+
+proc look(anew) {
+    st.next := st.hw.now() + dict.get(st.hw, "often", OFTEN)
+    look_at_cables()
+    look_at_lid()
+    for b in st.batteries { look_at_battery(b, anew) }
+    return none
+}
+
+proc look_at_cables() {
+    for c in st.cables {
+        alloc v := ask(c.node, "_PSR")
+        # Who does not answer is as it was: this comes and goes with some controllers.
+        if type_of(v) == 2 and v != 0xFF { c.on := v != 0 }
+    }
+    alloc known := [c.on for c in st.cables if c.on != none]
+    st.mains := known == [] ? none : (true in known)
+    for c in st.cables { show(c.name, supplies.cable(c)) }
+    return none
+}
+
+proc look_at_lid() {
+    alloc now := none
+    for n in st.lids {
+        alloc v := ask(n, "_LID")
+        if type_of(v) == 2 { now := v != 0 ? "open" : "closed" }
+    }
+    if now == none or now == st.lid { return none }
+    alloc first := st.lid == none
+    st.lid := now
+    if not first or now == "closed" { st.heard("lid", now) }
+    return none
+}
+
+proc look_at_battery(b, anew) {
+    # 16: there is one in its place. Without _STA nobody has said so.
+    alloc status := has_key(b.node.kids, "_STA") ? ask(b.node, "_STA") : 0
+    alloc there := type_of(status) == 2 ? (status & 16) != 0 : b.there
+    if there and (anew or not b.there or b.info == none) {
+        b.info := supplies.info_of(ask(b.node, "_BIX"), true) ?? supplies.info_of(ask(b.node, "_BIF"), false)
+    }
+    b.there := there
+    alloc state := there ? supplies.state_of(ask(b.node, "_BST")) : none
+    b.failed := there and state == none ? b.failed + 1 : 0
+    if state != none or not there or b.failed > 3 { b.state := state }
+    show(b.name, there and b.info != none ? supplies.battery(b, st.mains) : "")
+    return none
+}
+
+proc show(name, text) {
+    if dict.get(st.texts, name, "") == text { return none }
+    st.texts[name] := text
+    return st.heard("supply", [name, text])
+}
