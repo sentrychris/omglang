@@ -13,14 +13,15 @@ emulators of `tools/gb`.
 
 ## A card that starts the handheld by itself
 
-**State on 2026-12-26:** it has run on one real RG35XXSP: screen, buttons, sound
-and games work with the small Linux kernel. With the emulators of that day
-Pokemon Red took 2 to 3.5 ms for a picture, Pokemon Emerald about 24 ms, which is
-too slow (a picture may take 16.7 ms). The next version crashed there within
-seconds, with single flipped bits in memory; the cause is most likely the memory's
-voltage (below). The repair, and everything newer, was tried only in QEMU with
-a model of the handheld (`card/qemu`). So was charging: nobody has done that with
-this card in a real one.
+**State on 2026-12-26:** it runs on a real RG35XXSP with the small Linux kernel:
+screen, buttons, sound and games. Pokemon Emerald was played there for nine
+minutes at 1416 MHz and 37 to 45 degrees. A picture took 4.0 to 5.2 ms of work at
+normal speed, the longest 9 ms; it may take 16.7 ms. Before that it had crashed
+within seconds, because the memory got too little voltage (below).
+
+Nobody has tried on a real one yet: Game Boy Color games, charging with this card
+in, and a start with a handheld that has the other kind of memory (LPDDR4). These
+were only tried in QEMU with a model of the handheld (`card/qemu`).
 
 What is on it, in the order in which it runs:
 
