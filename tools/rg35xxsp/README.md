@@ -14,10 +14,11 @@ emulators of `tools/gb`.
 ## A card that starts the handheld by itself
 
 **State on 2026-12-26:** it runs on a real RG35XXSP with the small Linux kernel:
-screen, buttons, sound and games. Pokemon Emerald was played there for nine
-minutes at 1416 MHz and 37 to 45 degrees. A picture took 4.0 to 5.2 ms of work at
-normal speed, the longest 9 ms; it may take 16.7 ms. Before that it had crashed
-within seconds, because the memory got too little voltage (below).
+screen, buttons, sound and games. It was on for nine minutes without a crash, about
+five of them in Pokemon Emerald, at 1416 MHz and 37 to 45 degrees. A picture took
+4.0 to 5.2 ms of work at normal speed, the longest 9 ms; it may take 16.7 ms. Before
+that it had crashed within seconds, because the memory got too little voltage
+(below).
 
 Nobody has tried on a real one yet: Game Boy Color games, charging with this card
 in, and a start with a handheld that has the other kind of memory (LPDDR4). These
