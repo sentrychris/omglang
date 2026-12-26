@@ -3921,6 +3921,73 @@ assert_eq "people may use displays and not a mouse, and what is written and pres
 assert_eq "nothing else went wrong" "" "$(grep 'PANIC\|BUG' "$OSB_LOG")"
 }
 
+# A printer that does not exist, through the kernel and the service for printers on USB. The
+# suite `print` has the same without a kernel.
+osb_part_usbprint() {
+section "OMG-OS: a printer on USB"
+if ! "$OSB_QEMU" -device help 2>/dev/null | grep -q '"usb-redir"'; then
+    if [ -n "${OMG_OS_REQUIRE_QEMU:-}" ]; then
+        fail "QEMU has usb-redir" "OMG_OS_REQUIRE_QEMU is set and this QEMU cannot do that"
+    else
+        echo "  (skipped: this QEMU has no usb-redir)"
+    fi
+    return
+fi
+local d="$OSB_W/usbprint" part port try paper pid
+mkdir -p "$d/paper"
+for part in tests/fixtures/os/usb_thing tests/print/printer tests/print/usb_test tools/print/usb/usb_printers; do
+    "$OMG_NATIVE" --build "$part.omg" "$d/${part##*/}" >/dev/null 2>&1
+done
+"$OMG_NATIVE" --build --raw tools/usb/raw/talk.omg "$d/omg-usb-talk" >/dev/null 2>&1
+"$OMG_NATIVE" --build --raw tools/usb/raw/news.omg "$d/omg-usb-news" >/dev/null 2>&1
+osb_build=$("$OSB_W/build_os" --size 64 --add "$d/usb_test=bin/usb_test" --add "$d/usb_printers=bin/omg-usb-printers" \
+    --add "$d/omg-usb-talk=bin/omg-usb-talk" --add "$d/omg-usb-news=bin/omg-usb-news" "$d/os" 2>&1)
+assert_contains "the disk with the programs for printers on USB builds" "14 files" "$osb_build"
+for try in 1 2 3 4 5; do
+    port=$((20000 + RANDOM % 20000))
+    "$d/printer" "$port" "$d/paper" office > "$d/printer.txt" 2>&1 &
+    paper=$!
+    sleep 0.5
+    grep -q ready "$d/paper/log" 2>/dev/null && break
+done
+osb_start usbprint "$d/os.img" -snapshot -M q35 -smp 4 -device qemu-xhci,id=usb \
+    -fw_cfg "name=opt/omgos/cmdline,string=console=serial" \
+    -chardev "socket,id=paper,path=$d/usb.sock,server=on,wait=off" -device usb-redir,chardev=paper,bus=usb.0
+osb_wait '^\[OMG-OS\] Console ready'
+osb_type "usb_test real /bin/omg-usb-printers alt:full"
+timeout $((OSB_TIMEOUT * 4)) "$d/usb_thing" "$d/usb.sock" "printer:port=$port:alt:full" > "$d/thing.txt" 2>&1 &
+pid=$!
+osb_wait '^\[TERM\] pull it out'
+kill "$pid" 2>/dev/null
+wait "$pid" 2>/dev/null
+osb_wait '^\[TERM\] the service ends'
+osb_stop
+kill "$paper"
+wait "$paper" 2>/dev/null
+assert_eq "it is found, asked by several programs at once, printed on and pulled out" \
+"it is there for others
+it is found
+what it says about itself
+eight programs ask at the same time
+questions of all lengths
+several questions on one connection
+old and wrong questions
+a page that is not there
+a document arrives as it was
+while others ask
+it is printed
+after eight that hung up
+the next document is whole
+pull it out
+it is not there any more when it is pulled out
+the service ends" \
+    "$(tr -d '\r' < "$OSB_LOG" | sed -n 's/^\[TERM\] //p' | sed -n '/^it is there/,/^the service ends/p')"
+"$d/usb_test" document "$d/document"
+assert_eq "both documents have come through the cable as they were" "yes yes" \
+    "$(for part in $(sed -n 's/^it has all of document \([0-9]*\),.*/\1/p' "$d/paper/log"); do cmp -s "$d/document" "$d/paper/$part" && echo yes || echo no; done | xargs)"
+assert_eq "and nobody has done what one must not do" "" "$(cat "$d/paper/log" "$d/thing.txt" | grep "WRONG\|broken\|rror"; grep 'PANIC\|BUG' "$OSB_LOG")"
+}
+
 # === Encrypted disks ========================================================
 # osb_password <count> <password>: type it when the computer asks for the <count>th time.
 osb_password() {
@@ -4268,7 +4335,7 @@ osb_stop
 }
 
 osb_part() { "osb_part_$1"; }
-side_by_side osb_part ${OS_BOOT:-main programs spawn storm maps threads calls clock screen first terminal files machines sata nvme virtio vscsi usb oldusb sticks liar fat large foreign gpt install choose update beside crypt cryptupdate power acpi rest network cores uefi sound usbsound usbfiles phones braille panic broken}
+side_by_side osb_part ${OS_BOOT:-main programs spawn storm maps threads calls clock screen first terminal files machines sata nvme virtio vscsi usb oldusb sticks liar fat large foreign gpt install choose update beside crypt cryptupdate power acpi rest network cores uefi sound usbsound usbfiles phones usbprint braille panic broken}
 assert_eq "no line was waited for in vain" "" "$(cat "$OSB_W/in-vain" 2>/dev/null)"
 
 trap - PIPE
