@@ -3,9 +3,11 @@
 # the power button of the computer.
 #
 #   omg-power             how they are now
+#   omg-power sleep       have the computer rest, as root
 #   omg-power --service   look after them: run by the first program, as root
 #             --every 10  so many seconds are between two looks at the battery, which does
-#                         not always say when it has changed
+#                         not always say when it has changed; while the computer rests
+#                         it is 60 times as long, or 6 times when the battery is low
 #
 # The service finds out from the computer's tables where they are (machine.omg), and passes
 # on what they say: to every program in /sys/class/power_supply, as on Linux, and to those
@@ -13,26 +15,46 @@
 #
 #   {"mains": false, "lid": "open", "percent": 71, "used": true}    now, and at each change
 #   {"button": "power"}                                             somebody has pressed it
+#   {"sleep": "soon"}                                               the computer will rest,
+#   {"awake": true, "rested": true}                                 and that is over, or there
+#                                                                   was no rest after all
 #
 # `mains` is null where there is no cable to tell of, `lid` and `percent` where there is
-# no lid and no battery.
+# no lid and no battery. Whoever listens can also say something:
 #
-# When the power button is pressed the computer is switched off, and also just before its
-# battery is empty.
+#   {"wait": true}        before the computer rests, wait for this program's
+#   {"ready": true}       but not longer than two seconds
+#   {"do": "sleep"}       have the computer rest: for root. The answer is {"ok": true}, or
+#                         {"ok": false, "why": "..."}
+#
+# The computer rests when its lid is closed or somebody presses the button for that. The
+# power button switches it off, and so does this program just before the battery is empty.
+# The file /etc/power.toml can have it otherwise:
+#
+#   lid = "sleep"         or "nothing"
+#   button = "off"        or "sleep" or "nothing"
 
+import "std/dict" as dict
 import "std/json" as json
+import "std/str" as str
+import "std/toml" as toml
 import "../init/control.omg" as control
 import "aml.omg" as aml
 import "hardware.omg" as hardware
 import "machine.omg" as machine
+import "sleep.omg" as sleep
 import "supplies.omg" as supplies
 
 alloc SOCKET           := "/run/power"
 alloc EVENTS           := "/dev/acpi"
+alloc SETTINGS         := "/etc/power.toml"
+alloc CHOICES          := {lid: ["sleep", "nothing"], button: ["off", "sleep", "nothing"]}
 alloc EMPTY            := 2               # per cent: so little that it has to be switched off
+alloc LOW              := 10              # and so little that it is looked at more often
 alloc MOST             := 32              # programs that listen
+alloc LONGEST          := 1000            # characters in what one of them says
 
-alloc st := {listeners: [], said: "", full_enough: false, leaving: false}
+alloc st := {every: 10, listeners: [], said: "", known: "", full_enough: false, leaving: false}
 
 # === The Service ============================================================
 
@@ -44,24 +66,34 @@ proc now() {
     }
 }
 
+# What somebody has written into the file, or what we would do.
+proc wanted(name) {
+    alloc choices := CHOICES[name]
+    if not file_exists(SETTINGS) { return choices[0] }
+    try {
+        alloc h := file_open(SETTINGS, "r")
+        alloc v := choices[0]
+        try { v := dict.get(toml.parse(file_read(h)), name, v) } finally { file_close(h) }
+        if v in choices { return v }
+        emit f"{SETTINGS}: {name} can be {choices}"
+    } except e { emit f"{SETTINGS}: {e}" }
+    return choices[0]
+}
+
 # To everybody who listens. Who does not read is let go.
-proc tell(line) {
-    alloc left := []
-    for h in st.listeners {
-        try {
-            if tcp_write(h, line) == length(line) {
-                append(left, h)
-                continue
-            }
-        } except e { }
-        tcp_close(h)
+proc tell(message) {
+    alloc line := json.stringify(message) + "\n"
+    for l in st.listeners {
+        alloc gone := true
+        try { gone := tcp_write(l.h, line) != length(line) } except e { }
+        if gone { hang_up(l) }
     }
-    st.listeners := left
     return none
 }
 
 proc switch_off(why) {
     if st.leaving { return none }
+    sleep.wake()
     st.leaving := true
     emit f"{why}: the computer is switched off"
     try {
@@ -78,21 +110,32 @@ proc heard(what, value) {
         try { machine.st.hw.tell(f"supply {value[0]}\n{value[1]}") } except e { machine.say(f"{value[0]}: {e}") }
     } elif what == "lid" {
         emit f"the lid is {value}"
-    } elif what == "button" {
-        emit f"the {value} button was pressed"
-        tell(json.stringify({button: value}) + "\n")
-        if value == "power" { switch_off("The power button was pressed") }
-    }
+        sleep.lid(value, wanted("lid") == "sleep")
+    } elif what == "button" { pressed(value) }
     return none
 }
 
-# What is new since the last time.
+proc pressed(button) {
+    emit f"the {button} button was pressed"
+    if sleep.phase() == "resting" { return sleep.wake() }
+    if sleep.just_awake() { return none }
+    tell({button: button})
+    alloc what := button == "sleep" ? "sleep" : wanted("button")
+    if what == "off" { switch_off("The power button was pressed") }
+    if what == "sleep" { sleep.want("button") }
+    return none
+}
+
+# What is new since the last time. Nobody listens while the computer rests.
 proc changes() {
     alloc n := now()
-    alloc line := json.stringify(n) + "\n"
-    if line == st.said { return none }
-    st.said := line
-    tell(line)
+    alloc line := json.stringify(n)
+    if sleep.phase() != "resting" and line != st.said {
+        st.said := line
+        tell(n)
+    }
+    if line == st.known { return none }
+    st.known := line
     # One that says it is empty from the beginning may just be old, and would never let
     # anybody start this computer.
     if n.percent == none or n.percent > EMPTY { st.full_enough := true }
@@ -100,36 +143,77 @@ proc changes() {
     return none
 }
 
+# In how many seconds the battery wants to be looked at while the computer rests. The lid as
+# well: a controller can forget to say that it has been opened.
+proc next_look() {
+    alloc n := now()
+    if n.percent == none and n.lid == none { return 0 }
+    return st.every * (n.percent != none and n.percent <= LOW ? 6 : 60)
+}
+
+proc kernel(text) {
+    try { return machine.st.hw.tell(text) } except e { return false }
+}
+
+# What the kernel has said.
+proc hear(line) {
+    if line == "sleep" { return sleep.want("kernel") }
+    if line == "key" {
+        # Something in a bag can press keys through a closed lid.
+        machine.look(false)
+        if machine.st.lid != "closed" { sleep.wake() }
+        return none
+    }
+    if line == "time" {
+        machine.look(false)
+        changes()
+        return sleep.looked()
+    }
+    return machine.hear(line)
+}
+
 proc serve(every) {
+    st.every := every
     alloc events := none
     try { events := file_open(EVENTS, "rb+") } except e {
         emit "this computer has no tables that tell of a battery or a lid"
         return none
     }
+    sleep.start({
+        kernel: kernel, now: hardware.time_since_start, say: machine.say, look: next_look,
+        asked: proc() { return [l.h for l in st.listeners if l.waits] },
+        tell: proc(message) {
+            # Afterwards everybody wants to know how things are now.
+            if has_key(message, "awake") {
+                st.said := ""
+                machine.at_once()
+            }
+            return tell(message)
+        }
+    })
     machine.start({**hardware.new(events), often: every * 1000}, heard)
-    if machine.st.kinds == {} {
-        # Then the kernel looks after the power button, as before.
-        emit "there is no battery, no lid and no button in the tables of this computer"
-        file_close(events)
-        return none
-    }
     for path, kind in machine.st.kinds { emit f"{path}: {NAMES[kind]}" }
     if machine.st.ec_node != none { emit f"{aml.path_of(machine.st.ec_node)}: the controller, event {machine.st.ec_event}" }
     if file_exists(SOCKET) { file_remove(SOCKET) }
     alloc door := tcp_listen("unix:" + SOCKET, 0)
     chmod(SOCKET, 0o666)
     loop true {
-        alloc wait := machine.turn()
+        # Without a device to look at, only somebody who says something is waited for.
+        alloc wait := -1
+        if sleep.phase() != "resting" and machine.st.kinds != {} { wait := machine.turn() }
         changes()
-        alloc [ready, _] := tcp_poll([events, door, *st.listeners], [], wait)
+        alloc then := sleep.turn()
+        if sleep.phase() == "resting" { wait := -1 } elif then >= 0 and (wait < 0 or then < wait) { wait := then }
+        # It did not rest, and that has to be told.
+        if st.said == "" { changes() }
+        alloc [ready, _] := tcp_poll([events, door, *[l.h for l in st.listeners]], [], wait)
         for h in ready {
             if h == events {
-                for line in lines(tcp_read(events, 64)) { machine.hear(line) }
-                changes()
+                for line in lines(tcp_read(events, 64)) { hear(line) }
             } elif h == door {
                 try { welcome(tcp_accept(door)) } except e { emit f"{e}" }
             } else {
-                hang_up(h)
+                for l in st.listeners { if l.h == h { listen(l) } }
             }
         }
     }
@@ -154,33 +238,78 @@ proc welcome(h) {
         return none
     }
     tcp_nonblocking(h, true)
-    append(st.listeners, h)
-    try { tcp_write(h, st.said) } except e { }
+    alloc who := tcp_peer_user(h)
+    append(st.listeners, {h: h, begun: "", waits: false, root: who != none and who.uid == 0})
+    if st.said != "" { try { tcp_write(h, st.said + "\n") } except e { } }
     return none
 }
 
-# Nobody has anything to say to us: it is the end, or nonsense.
-proc hang_up(h) {
-    st.listeners := [x for x in st.listeners if x != h]
-    tcp_close(h)
+proc hang_up(l) {
+    st.listeners := [x for x in st.listeners if x.h != l.h]
+    sleep.ready(l.h)
+    tcp_close(l.h)
+    return none
+}
+
+# One of them has said something: a line, a part of one, or that it is the end.
+proc listen(l) {
+    try {
+        alloc b := tcp_read(l.h, LONGEST)
+        if length(b) == 0 { return hang_up(l) }
+        alloc text := l.begun + bytes_to_string(b)
+        for line in lines(string_bytes(text)) { request(l, json.parse(line)) }
+        l.begun := str.split(text, "\n")[-1]
+        if length(l.begun) > LONGEST { hang_up(l) }
+    } except e { hang_up(l) }
+    return none
+}
+
+proc request(l, m) {
+    if dict.get(m, "wait", false) == true { l.waits := true }
+    if dict.get(m, "ready", false) == true { sleep.ready(l.h) }
+    if dict.get(m, "do", "") == "sleep" {
+        tcp_write(l.h, json.stringify(l.root ? {ok: true} : {ok: false, why: "only root can have the computer rest"}) + "\n")
+        if l.root { sleep.want("asked") }
+    }
     return none
 }
 
 # === The Command ============================================================
 
+proc connect() {
+    try { return {h: tcp_connect("unix:" + SOCKET, 0), text: ""} } except e {
+        exit_with_error("omg-power: the service for this does not run")
+    }
+}
+
+# The next message that has this in it.
+proc wait_for(c, name) {
+    loop true {
+        loop "\n" in c.text {
+            alloc line := str.split(c.text, "\n")[0]
+            c.text := c.text[length(line) + 1:]
+            alloc m := json.parse(line)
+            if has_key(m, name) { return m }
+        }
+        alloc b := tcp_read(c.h, 4096)
+        if length(b) == 0 { exit_with_error("omg-power: the service has ended") }
+        c.text := c.text + bytes_to_string(b)
+    }
+}
+
+proc rest() {
+    alloc c := connect()
+    tcp_write(c.h, "{\"do\": \"sleep\"}\n")
+    alloc answer := wait_for(c, "ok")
+    if not answer.ok { exit_with_error("omg-power: " + answer.why) }
+    # That comes when the computer goes on.
+    if not wait_for(c, "awake").rested { exit_with_error("omg-power: the computer could not rest: see the log of the service `power`") }
+    return none
+}
+
 proc show() {
-    alloc h := none
-    try { h := tcp_connect("unix:" + SOCKET, 0) } except e {
-        exit_with_error("omg-power: this computer has no battery, or its service does not run")
-    }
-    alloc text := ""
-    loop not ("\n" in text) {
-        alloc b := tcp_read(h, 4096)
-        if length(b) == 0 { break }
-        text := text + bytes_to_string(b)
-    }
-    tcp_close(h)
-    alloc n := json.parse(text)
+    alloc n := wait_for(connect(), "percent")
+    if n.percent == none and n.mains == none and n.lid == none { emit "this computer has no battery, no cable and no lid that can tell how they are" }
     if n.percent != none { emit f"battery: {n.percent}%" + (n.used ? ", in use" : "") }
     if n.mains != none { emit "mains: " + (n.mains ? "connected" : "not connected") }
     if n.lid != none { emit "lid: " + n.lid }
@@ -190,12 +319,13 @@ proc show() {
 proc main() {
     alloc given := args[1:]
     if given == [] { return show() }
+    if given == ["sleep"] { return rest() }
     alloc every := 10
     if length(given) == 3 and given[1] == "--every" {
         try { every := int(given[2]) } except e { every := 0 }
         given := given[:1]
     }
-    if given != ["--service"] or every < 1 { exit_with_error("usage: omg-power [--service [--every SECONDS]]") }
+    if given != ["--service"] or every < 1 { exit_with_error("usage: omg-power [sleep | --service [--every SECONDS]]") }
     return serve(every)
 }
 

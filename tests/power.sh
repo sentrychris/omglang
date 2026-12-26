@@ -8,6 +8,7 @@
 #                         acpiexec -b 'execute \MAIN' language.aml
 #   batteries.expected    Linux 6.8 in QEMU, from the uevent files in /sys/class/power_supply
 #   notebook.expected     written by the test and read by a person: nobody has this notebook
+#   sleeping.expected     the same
 
 set -u
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -40,7 +41,7 @@ pw_same() {
     fi
 }
 
-for pw_t in run batteries notebook hurt; do pw_build $pw_t; done
+for pw_t in run batteries notebook hurt sleeping; do pw_build $pw_t; done
 
 pw_same "the machine language of the tables, as Intel's interpreter has it" \
     tests/power/language.expected "$PW_W/run" --strict tests/power/language.aml
@@ -52,3 +53,5 @@ pw_same "a notebook: cable, batteries, lid, buttons, a controller that forgets o
     tests/power/notebook.expected "$PW_W/notebook" tests/power/notebook.aml
 assert_eq "1,000 damaged tables do no harm" "1000 rounds" \
     "$("$PW_W/hurt" tests/power/notebook.aml 0 1000 2>&1 | tr -d '\r' | head -n 20)"
+pw_same "when the computer rests, who is waited for before, and when it goes on" \
+    tests/power/sleeping.expected "$PW_W/sleeping"
