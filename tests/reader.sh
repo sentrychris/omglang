@@ -25,6 +25,10 @@
 #             room on it (tools/apps/space), a battery
 #   spy       what other programs cannot find out, and programs that say
 #             nonsense about themselves
+#   braille, braille-web, braille-term     a text, a page and a terminal for
+#             somebody with a Braille display, which does not exist
+#             (tests/braille/things.omg); the first two without a voice, and
+#             everything is done with the keys of the display
 #
 # The voice itself is tried once (speaking.omg): the sound server ends while
 # it speaks, and there is another one later.
@@ -81,8 +85,17 @@ rd_run() {
     chmod +x "$at/sh" "$at/more"
     sed -e "s|DIR|$at|g" -e "s|BIN|$RD/bin|g" -e "s|PAGE|$REPO_ROOT/tests/reader/page.html|" \
         -e "s|TODAY|$(date -u '+%A, %-d %B %Y')|" -e "s|LASTMONTH|$(date -u -d "$(date -u +%Y-%m-15) -1 month" '+%B %Y')|" "tests/reader/$1.script" > "$at/script"
+    local usb=()
+    if [[ "$1" = braille* ]]; then
+        mkdir "$at/usb"
+        cp "$RD/bin/stand_in" "$at/usb/talk"
+        usb=(--usb "$at/usb")
+        mv "$at/script" "$at/steps"
+        "$RD/bin/user" script "$at/steps" "$at/usb" "$RD/bin/user" > "$at/script"
+        touch "$at/heard"
+    fi
     HOME="$at/home" SHELL="$at/sh" XDG_RUNTIME_DIR="$at/run" XDG_DATA_HOME="$at/data" XDG_DATA_DIRS=/nowhere OMG_LANGUAGE="${language:-}" PULSE_SERVER="unix:$at/none" OMG_TROUBLE="$at/trouble" USER=ada TZ=UTC \
-        timeout 200 "$RD/bin/omg-desktop" --script "$at/script" --reader "$RD/bin/omg-reader --log $at/heard --patience 5000" --run "${@:2}" > "$at/log" 2>&1
+        timeout 200 "$RD/bin/omg-desktop" --script "$at/script" "${usb[@]}" --reader "$RD/bin/omg-reader --log $at/heard --patience 5000" --run "${@:2}" > "$at/log" 2>&1
     # the time is another one every time, and a file takes another room on
     # each kind of disk
     { cat "$at/heard"; desktop_log "$at/log"; } 2>&1 |
@@ -153,6 +166,8 @@ else
         rd_build songs tests/reader/songs.omg &
         rd_build soundd tools/desktop/sound/soundd.omg &
         rd_build speaking tests/reader/speaking.omg &
+        rd_build stand_in tests/braille/stand_in.omg &
+        rd_build user tests/braille/user.omg &
         wait)"
     cp tests/desktop-shell/do.sh "$RD/bin/"
 
@@ -178,6 +193,9 @@ else
     rd_run trouble "$RD/bin/omg-shell" &
     language=de rd_run tongues "$RD/bin/settings" &
     reader=false rd_run foreign "$RD/bin/browser" "$REPO_ROOT/tests/reader/foreign.html" &
+    reader=false rd_run braille "$RD/bin/edit" "$RD/braille/letter" &
+    reader=false language=de rd_run braille-web "$RD/bin/browser" "$REPO_ROOT/tests/reader/page.html" &
+    rd_run braille-term "$RD/bin/term" &
     wait
     rd_check toolkit "every control says what it is, and what happens to it"
     rd_check shell "the launcher, the bar and messages; the reader's own keys"
@@ -198,6 +216,10 @@ else
     rd_check tongues "the reader speaks the language of the desktop, also when that changes"
     rd_check foreign "a page in another language, and words of a third one in it"
     rd_check trouble "a program that hangs, a full disk, what is on it, a battery"
+    rd_check braille "a text, read and written on a Braille display"
+    assert_eq "... and what was written is in the file" "all is well. Or 12? little " "$(sed -n 3p "$RD/braille/letter")"
+    rd_check braille-web "a page on a display with two rows, in German"
+    rd_check braille-term "a terminal with voice and display"
     rd_check spy "programs that say nonsense are only named"
     [ -z "${READER_KEEP:-}" ] || cp "$RD/spy/spied" tests/reader/spied.expected
     assert_eq "only the reader is told what the user does" "$(cat tests/reader/spied.expected)" "$(cat "$RD/spy/spied" 2>&1)"

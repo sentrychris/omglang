@@ -1,7 +1,29 @@
 # The tests of Braille
 
-`tests/braille.sh` builds and runs `braille_test.omg`, which tests the
-translation of texts in [`tools/braille/`](../../tools/braille/README.md).
+`tests/braille.sh` tests [`tools/braille/`](../../tools/braille/README.md)
+with these programs:
+
+| | |
+| - | - |
+| `braille_test.omg` | from texts to cells, in 19 languages |
+| `typing_test.omg` | back from cells to texts, at once and cell by cell as somebody writes them |
+| `parts_test.omg` | the row that a display shows a piece of, what its keys mean, and devices that send nonsense |
+| `display_test.omg` | whole displays of two kinds, on Linux |
+
+What the desktop does with a display is in the suite `reader`: its scripts
+`braille`, `braille-web` and `braille-term` are written for `user.omg`,
+which presses the keys of a display and says what must be on it.
+
+None of these displays exists. `things.omg` has them: what they say of
+themselves, what they take and what their keys send, from the standard
+for Braille displays on USB (HID, page 0x41) and, for those that speak as
+Baum's do, from what QEMU imitates. They can be small, have several rows,
+answer late, send too much or make no sense. `stand_in.omg` puts one where
+`omg-usb-talk` would be, and in a virtual computer the fixture
+`tests/fixtures/os/usb_redir.omg` plugs one in. **No real display has been
+tried.**
+
+## Where the cells come from
 
 A line in `CODE.txt` is a text, ` | `, and its cells: `Straße | ⠎⠞⠗⠁⠮⠑`.
 English and German are contracted (Grade 2, Vollschrift); `en-plain.txt`
