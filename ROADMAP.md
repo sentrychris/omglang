@@ -101,7 +101,7 @@ These serve every milestone and wait for none.
 | Helpful | Several errors at once with their lines, a profiler, debug information on Linux | Debug information on Windows (L33) | A language server in OMG that shares the compiler's front end |
 | Safe | Optional types; names and kinds of values checked before running | Types in the toolchain and `std/` (L37) | |
 | Low level | Raw mode with named layouts | The kernel uses them throughout | One language from kernel to application |
-| Fast | `omg foo.omg` runs machine code; loops keep their variables in registers; work on all processors | What that left over (L29), smaller programs (L35) | |
+| Fast | `omg foo.omg` runs machine code; the compiler knows what variables hold; work on all processors | Smaller programs (L35), machine code for 64-bit ARM (L41) | |
 | Shared | 20 modules | Packages (L16) | |
 
 ## Not planned

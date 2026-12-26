@@ -48,6 +48,17 @@ requests have the rest.
 - What a shell needs for job control, signals that a program hears, IPv6,
   and paths that are names in an open folder
   ([ADR 22](docs/adr/0022-names-in-an-open-folder.md)).
+- An expression may go over several lines, behind an operator and between
+  parentheses; numbers and texts can be laid out inside of a text,
+  `f"{price:.2}"`; parameters can have default values
+  ([ADR 27](docs/adr/0027-default-values-of-parameters.md)) (#167).
+- Calls that commands were missing: a program can become another one, set
+  its limits and its `nice`, wait until the disk has everything, cut files
+  to a length, give them a second name and other times, make named pipes,
+  set a terminal, send single packets, enter groups of machines, and set the
+  clock. `files.save` replaces a file as a whole, so that a power cut leaves
+  the old one or the new one (#167).
+- Raw mode can be translated to C, for x86-64 and 64-bit ARM (#167).
 - Archives: the commands `gzip`, `gunzip`, `zcat`, `tar`, `zip` and `unzip`
   ([`tools/unix`](tools/unix/README.md#archives)), and the file manager
   unpacks and makes them. `.xz`, `.bz2` and `.zst`, alone or around a tar,
@@ -166,6 +177,16 @@ requests have the rest.
 
 ### Changed
 
+- Programs are faster: against the version before, `sha256` takes 53% of the
+  time, `errors` 71%, `dicts` 75%, `sort` 92%. The compiler knows what
+  most variables hold, a row of `if op == 1 … elif op == 2 …` is a jump
+  table, and loops outside of a proc are as fast as in one
+  ([figures](https://github.com/sentrychris/omglang/pull/167)).
+- `fib(25)` in the playground takes 1.1 seconds instead of 17: OMG becomes
+  JavaScript with loops and expressions of its own, and `omg` in it has
+  2.8 MB instead of 25.1 (#167).
+- A program's own proc goes before a builtin of the same name, and two procs
+  of one name in a file are a SyntaxError (#167).
 - Values that hold each other are given back
   ([ADR 18](docs/adr/0018-values-that-hold-each-other.md)), and in machine
   code a caught error leaves nothing in memory. 200,000 pairs of parent and
@@ -189,12 +210,19 @@ requests have the rest.
   benchmarks or the editor extension. `main` is always tested on all
   three systems, and a run there is no longer cut short by the next
   merge.
-
 - Connections between two programs on OMG OS carry about seven times as
   much: 73 MiB/s instead of 10 in QEMU, with calls of 64 KiB (#168).
 
 ### Fixed
 
+- `sin`, `cos` and `tan` are right for numbers of any size on x86-64, and
+  numbers with many digits are read as the nearest one there is (#167).
+- `omg` compiled a second program in the same process with addresses of the
+  first one. The installer of OMG OS was built that way; no effect was seen
+  (#167).
+- On OMG OS a program whose folder was on a stick that was pulled out stood
+  in `/` afterwards. Now its folder is gone, as on Linux. Programs tied to one
+  core no longer wait behind those that compute (#167).
 - What is typed right after the key with the logo goes to the launcher, and
   not to the window in front while the launcher opens. The key that locks the
   screen locks it at once, so that a password typed too early reaches no
