@@ -14,6 +14,7 @@
 #     ./omggb game.gbc                # Run a .gb, .gbc, or .gba ROM
 #     ./omggb --demo-gba --frames 60 --crc --screenshot hs.png
 
+import "cable.omg" as cable
 import "core.omg" as gb
 import "demo.omg" as demo
 import "gba_core.omg" as gba
@@ -135,13 +136,12 @@ alloc ui_state := {
 alloc held_keys := {}
 alloc btn_state := list_repeat(false, 10)
 
-# TCP Game Link Cable state (2-byte framed protocol: [0x01, out], [0x02, reply]).
+# The link cable to another omggb, see cable.omg.
 alloc link_listener := false
-alloc link_sock := false
-alloc link_rx := to_bytes([])
-alloc link_waiting_reply := false
-alloc link_wait_start := 0
-alloc link_peer_addr := ""
+alloc link_line := false        # the connection
+alloc link_cable := false       # and what goes over it
+alloc link_told := false        # the user knows that the other one has another console
+alloc frame_begun := false      # a frame waits for the other one
 
 # === Formatting & Path Helpers ===============================================
 
@@ -363,13 +363,29 @@ proc escape_ascii_inline(bs) {
 
 # === Unified Emulator Core Dispatch ==========================================
 
+# False when the frame is not complete yet, because the other end of the link cable has
+# to come after: then this is to be called again.
 proc emu_step_frame() {
-    if active_gba {
-        gba.step_frame()
-    } else {
-        gb.step_frame()
+    alloc core := active_gba ? gba : gb
+    if link_cable == false {
+        frame_begun := false
+        core.step_frame()
+        return true
     }
-    return none
+    if not frame_begun { core.frame_begin(true, true) }
+    frame_begun := true
+    alloc until := time_ms() + 10
+    loop not link_cable.go() {
+        pump_link(2)
+        if link_cable == false {
+            loop not core.frame_go(1 << 60) { }
+            break
+        }
+        if time_ms() >= until { return false }
+    }
+    core.frame_end()
+    frame_begun := false
+    return true
 }
 
 proc emu_get_fb() {
@@ -521,8 +537,8 @@ proc print_help() {
     emit "  --screenshot <out.png>     Save final PNG after headless run (default 60 frames)"
     emit "  --crc                      Print deterministic framebuffer/audio/serial CRC & FPS"
     emit "  --serial                   Print bytes sent on the GB/GBC serial port after headless run"
-    emit "  --link-host <port>         Host GB/GBC TCP Game Link Cable on 127.0.0.1:<port>"
-    emit "  --link-connect <h:p>       Connect GB/GBC TCP Game Link Cable to <host>:<port>"
+    emit "  --link-host <port>         Wait for the other end of a link cable on 127.0.0.1:<port>"
+    emit "  --link-connect <h:p>       Plug a link cable into the one that waits at <host>:<port>"
     emit "  -h, --help                 Show this help message"
     emit ""
     emit "Controls:"
@@ -873,7 +889,7 @@ proc update_window_title() {
         return none
     }
     alloc title := f"OMG Boy — {disp_title} [{current_mode_tag()}]"
-    if link_sock != false {
+    if link_cable != false and link_cable.on {
         title += " [LINK]"
     }
     if paused {
@@ -929,7 +945,7 @@ proc build_ui_state() {
     ui_state.turbo := turbo
     ui_state.muted := muted
     ui_state.audio_ok := au != 0 or (muted and not audio_failed)
-    ui_state.link_connected := link_sock != false
+    ui_state.link_connected := link_cable != false and link_cable.on
     ui_state.link_listening := link_listener != false
     ui_state.hw_mode := hwm
     ui_state.palette_idx := palette_idx
@@ -982,287 +998,85 @@ proc update_fps_counter(delta_frames) {
     return none
 }
 
-# === TCP Game Link Cable =====================================================
+# === Link Cable ==============================================================
 
-proc link_attach(sock) {
-    link_sock := sock
-    tcp_nonblocking(link_sock, true)
-    list_truncate(link_rx, 0)
-    link_waiting_reply := false
-    link_wait_start := 0
-    try {
-        link_peer_addr := tcp_peer(link_sock)
-    } except {
-        link_peer_addr := "peer"
-    }
-    gb.set_link_mode(true)
-    if win_open {
-        set_toast(f"Link Connected ({link_peer_addr})")
-    }
+proc link_attach(sock, me) {
+    link_line := cable.Line(sock)
+    link_cable := cable.Cable(me, link_line.put)
+    link_told := false
+    link_insert()
     return none
+}
+
+# The game in this console, for the other one: after each that was loaded.
+proc link_insert() {
+    if link_cable == false { return none }
+    frame_begun := false
+    return link_cable.insert(active_gba ? gba : gb, active_gba, disp_title)
 }
 
 proc link_disconnect(reason) {
-    if link_sock != false {
-        try {
-            tcp_close(link_sock)
-        } except {
-        }
-        link_sock := false
+    if link_cable != false {
+        link_cable.remove()
+        link_line.close()
     }
-    list_truncate(link_rx, 0)
-    link_waiting_reply := false
-    link_wait_start := 0
-    link_peer_addr := ""
-    if not active_gba {
-        gb.set_link_mode(false)
-    }
-    if win_open and reason != "" {
-        set_toast(reason)
-    }
+    link_cable := false
+    link_line := false
+    if win_open and reason != "" { set_toast(reason) }
     return none
 }
 
-proc link_send_packet(ptype, payload) {
-    if link_sock == false {
-        return false
-    }
-    alloc pkt := to_bytes([ptype & 0xFF, payload & 0xFF])
-    alloc off := 0
-    alloc tries := 0
-    loop off < 2 and link_sock != false {
-        alloc sent := 0
-        try {
-            sent := tcp_write(link_sock, pkt, off)
-        } except {
-            link_disconnect("Link Disconnected")
-            return false
-        }
-        if sent > 0 {
-            off += sent
-        } else {
-            tries += 1
-            if tries > 20 {
-                link_disconnect("Link Write Timeout")
-                return false
-            }
-            try {
-                tcp_poll([], [link_sock], 5)
-            } except {
-                link_disconnect("Link Disconnected")
-                return false
-            }
-        }
-    }
-    return link_sock != false
-}
-
-proc link_drain_rx() {
-    alloc peer_closed := false
-    loop link_sock != false {
-        alloc chunk := false
-        try {
-            chunk := tcp_read(link_sock, 64)
-        } except {
-            peer_closed := true
-            break
-        }
-        if chunk == false {
-            break
-        }
-        if length(chunk) == 0 {
-            peer_closed := true
-            break
-        }
-        for b in chunk {
-            append(link_rx, b)
-        }
-    }
-
-    alloc rx_len := length(link_rx)
-    alloc pos := 0
-    loop pos + 1 < rx_len and link_sock != false {
-        alloc ptype := link_rx[pos]
-        alloc payload := link_rx[pos + 1]
-        pos += 2
-        if ptype == 0x01 {
-            # Peer initiated master transfer -> exchange with local slave SB/SC.
-            alloc my_b := gb.serial_receive(payload)
-            if not peer_closed {
-                link_send_packet(0x02, my_b)
-            }
-        } else if ptype == 0x02 {
-            # Peer replied to our master transfer.
-            if link_waiting_reply {
-                gb.serial_complete_master(payload)
-                link_waiting_reply := false
-            }
-        }
-    }
-
-    if peer_closed {
-        link_disconnect("Link Disconnected")
-        return none
-    }
-    if link_sock == false {
-        return none
-    }
-
-    alloc cur_len := length(link_rx)
-    if pos > 0 {
-        if pos >= cur_len {
-            list_truncate(link_rx, 0)
-        } else {
-            alloc rem := cur_len - pos
-            bytes_copy(link_rx, pos, link_rx, 0, rem)
-            list_truncate(link_rx, rem)
-        }
-    }
-    return none
-}
-
+# Waits up to 3 seconds for the other one, when there is no window that could tell.
 proc link_init(is_headless) {
-    if active_gba {
-        return none
-    }
     if opt_link_host_port > 0 {
         try {
             link_listener := tcp_listen("127.0.0.1", opt_link_host_port)
-            tcp_nonblocking(link_listener, true)
         } except err {
             exit_with_error(f"omggb: --link-host {opt_link_host_port} failed: {err}")
         }
-        if is_headless {
-            # Wait briefly for peer to connect before stepping headless frames.
-            alloc deadline := time_ms() + 3000
-            loop link_sock == false and time_ms() < deadline and interrupted() == 0 {
-                alloc ready := [[], []]
-                try {
-                    ready := tcp_poll([link_listener], [], 25)
-                } except {
-                    break
-                }
-                if length(ready[0]) > 0 {
-                    alloc peer := false
-                    try {
-                        peer := tcp_accept(link_listener)
-                    } except {
-                        peer := false
-                    }
-                    if peer != false {
-                        link_attach(peer)
-                        break
-                    }
-                }
-            }
-        }
+        if is_headless { link_accept(3000) }
     } else if opt_link_connect_port > 0 {
         alloc deadline := time_ms() + 3000
         alloc last_err := "connection refused"
-        alloc connected := false
-        loop time_ms() < deadline and interrupted() == 0 {
+        loop link_cable == false {
+            if time_ms() >= deadline or interrupted() != 0 {
+                exit_with_error(f"omggb: failed to connect to {opt_link_connect_host}:{opt_link_connect_port}: {last_err}")
+            }
             try {
-                alloc s := tcp_connect(opt_link_connect_host, opt_link_connect_port)
-                link_attach(s)
-                connected := true
-                break
+                link_attach(tcp_connect(opt_link_connect_host, opt_link_connect_port, 3000), 1)
             } except err {
                 last_err := f"{err}"
                 sleep_ms(25)
             }
         }
-        if not connected {
-            exit_with_error(f"omggb: failed to connect to {opt_link_connect_host}:{opt_link_connect_port}: {last_err}")
-        }
     }
     return none
 }
 
-proc pump_link(headless_wait_ms) {
-    if active_gba {
+proc link_accept(wait_ms) {
+    if link_listener == false or link_cable != false { return none }
+    try {
+        if length(tcp_poll([link_listener], [], wait_ms)[0]) > 0 { link_attach(tcp_accept(link_listener), 0) }
+    } except err { set_toast("Link Failed") }
+    return none
+}
+
+# Takes what the other one has sent, and waits for that as long as `wait_ms` says.
+proc pump_link(wait_ms) {
+    link_accept(0)
+    if link_cable == false { return none }
+    alloc was_on := link_cable.on
+    try {
+        link_cable.take(link_line.get(wait_ms))
+    } except err {
+        link_disconnect("Link Lost")
         return none
     }
-    # Accept incoming link peer non-blocking when hosting.
-    if link_listener != false and link_sock == false {
-        alloc ready := [[], []]
-        try {
-            ready := tcp_poll([link_listener], [], 0)
-        } except {
-            try {
-                tcp_close(link_listener)
-            } except {
-            }
-            link_listener := false
-        }
-        if link_listener != false and length(ready[0]) > 0 {
-            alloc peer := false
-            try {
-                peer := tcp_accept(link_listener)
-            } except {
-                peer := false
-            }
-            if peer != false {
-                link_attach(peer)
-            }
-        }
-    }
-
-    if link_sock == false {
-        return none
-    }
-
-    link_drain_rx()
-    if link_sock == false {
-        return none
-    }
-
-    # Send outgoing master serial byte if core has one pending.
-    alloc pending := gb.serial_pending_out()
-    if pending >= 0 and not link_waiting_reply {
-        if link_send_packet(0x01, pending) {
-            link_waiting_reply := true
-            link_wait_start := time_ms()
-        }
-    }
-
-    if link_waiting_reply and link_sock != false {
-        alloc wait_cap := 5
-        if headless_wait_ms > 0 {
-            wait_cap := 100
-        }
-        alloc w0 := time_ms()
-        loop link_waiting_reply and link_sock != false {
-            alloc ready := [[], []]
-            try {
-                ready := tcp_poll([link_sock], [], 5)
-            } except {
-                link_disconnect("Link Disconnected")
-                break
-            }
-            if length(ready[0]) > 0 {
-                link_drain_rx()
-            }
-            if not link_waiting_reply or link_sock == false {
-                break
-            }
-            if time_ms() - w0 >= wait_cap {
-                break
-            }
-        }
-        if link_waiting_reply and time_ms() - link_wait_start >= 100 {
-            gb.serial_complete_master(0xFF)
-            link_waiting_reply := false
-        }
-    } else if headless_wait_ms > 0 and link_sock != false {
-        alloc ready := [[], []]
-        try {
-            ready := tcp_poll([link_sock], [], headless_wait_ms)
-        } except {
-            link_disconnect("Link Disconnected")
-        }
-        if link_sock != false and length(ready[0]) > 0 {
-            link_drain_rx()
-        }
+    if not link_line.open { link_disconnect("Link Disconnected") }
+    elif link_cable.on and not was_on { set_toast(f"Link Connected ({link_cable.other.name})") }
+    elif link_cable.unlike() and not link_told {
+        link_told := true
+        set_toast("Link: the other one has another console")
     }
     return none
 }
@@ -1270,10 +1084,7 @@ proc pump_link(headless_wait_ms) {
 proc link_shutdown() {
     link_disconnect("")
     if link_listener != false {
-        try {
-            tcp_close(link_listener)
-        } except {
-        }
+        try { tcp_close(link_listener) } except { }
         link_listener := false
     }
     return none
@@ -1407,6 +1218,11 @@ proc action_save_state() {
 
 proc action_load_state() {
     alloc path := f"{base_path}.state{save_slot}"
+    if link_cable != false and link_cable.on {
+        # The other console can't go back.
+        set_toast("Not While Linked")
+        return none
+    }
     if not file_exists(path) {
         refresh_slots_exist()
         set_toast(f"Slot {save_slot} Empty")
@@ -1417,12 +1233,7 @@ proc action_load_state() {
         alloc data := file_read(fh)
         file_close(fh)
         if emu_load_state(data) {
-            if active_gba {
-                clear_joypad_buttons()
-            } else if link_sock == false {
-                gb.set_link_mode(false)
-            }
-            link_waiting_reply := false
+            if active_gba { clear_joypad_buttons() }
             pace_origin := time_ms()
             pace_frames := 0
             reset_audio_stall_tracker()
@@ -1548,12 +1359,11 @@ proc action_toggle_turbo() {
 }
 
 proc action_reset() {
+    alloc was := link_cable == false ? 0 : link_cable.time()
     emu_reset()
+    frame_begun := false
+    if link_cable != false { link_cable.again(was) }
     clear_joypad_buttons()
-    if not active_gba and link_sock != false {
-        gb.set_link_mode(true)
-        link_waiting_reply := false
-    }
     pace_origin := time_ms()
     pace_frames := 0
     reset_audio_stall_tracker()
@@ -1683,12 +1493,6 @@ proc hot_load_rom_bytes(rom_bytes, rom_path, mode_override, default_base) {
         return [false, f"Failed to load ROM: {err}"]
     }
 
-    alloc link_was_active := false
-    if target_gba and (link_sock != false or link_listener != false) {
-        link_shutdown()
-        link_was_active := true
-    }
-
     active_gba := target_gba
     active_gbc := new_gbc
     orig_hdr := new_hdr
@@ -1700,10 +1504,6 @@ proc hot_load_rom_bytes(rom_bytes, rom_path, mode_override, default_base) {
         fb_w := 160
         fb_h := 144
         turbo_burst := 4
-        if link_sock != false {
-            gb.set_link_mode(true)
-            link_waiting_reply := false
-        }
     }
 
     opt_rom_path := rom_path
@@ -1760,6 +1560,7 @@ proc hot_load_rom_bytes(rom_bytes, rom_path, mode_override, default_base) {
     if rom_path != "" {
         push_recent_rom(rom_path)
     }
+    link_insert()
 
     if win_open {
         if not opt_no_ui {
@@ -1768,11 +1569,7 @@ proc hot_load_rom_bytes(rom_bytes, rom_path, mode_override, default_base) {
             ui.invalidate()
             ui_needs_redraw := true
         }
-        if link_was_active {
-            set_toast(f"Link Closed (GBA) - Loaded: {disp_title}")
-        } else {
-            set_toast(f"Loaded: {disp_title}")
-        }
+        set_toast(f"Loaded: {disp_title}")
         update_window_title()
     }
     return [true, ""]
@@ -1841,6 +1638,7 @@ proc hot_load_bios_file(path) {
     if active_gba {
         flush_battery_sram()
         gba.reset()
+        link_insert()
         clear_all_input()
         paused := false
         pace_origin := time_ms()
@@ -2329,22 +2127,12 @@ proc run_headless() {
     }
 
     alloc serial_all := to_bytes([])
-    alloc link_wait := 0
-    if opt_link_host_port > 0 or opt_link_connect_port > 0 {
-        link_wait := 5
-    }
-
     alloc t0 := time_ms()
     alloc f := 0
     loop f < n_frames and interrupted() == 0 {
-        if not active_gba and (link_sock != false or link_listener != false) {
-            pump_link(0)
-        }
-        emu_step_frame()
+        pump_link(0)
+        if not emu_step_frame() { continue }
         if not active_gba {
-            if link_sock != false or link_listener != false {
-                pump_link(link_wait)
-            }
             alloc sout := gb.serial_take_out()
             if length(sout) > 0 {
                 for b in sout {
@@ -2445,8 +2233,8 @@ proc run_interactive() {
         open_audio_device(true)
     }
 
-    if link_sock != false {
-        set_toast(f"Link Connected ({link_peer_addr})")
+    if link_cable != false {
+        set_toast("Link Connected")
     } else if link_listener != false {
         set_toast(f"Link Listening :{opt_link_host_port}")
     }
@@ -2484,7 +2272,7 @@ proc run_interactive() {
         if turbo and not eff_paused {
             alloc burst := 0
             loop burst < turbo_burst and not quit and turbo and not is_effectively_paused() {
-                emu_step_frame()
+                if not emu_step_frame() { break }
                 pump_link(0)
                 sram_tick += 1
                 burst += 1
@@ -2494,7 +2282,8 @@ proc run_interactive() {
             present_frame()
             poll_window_events()
         } else {
-            emu_step_frame()
+            # Without a picture the loop goes on to look at the keys.
+            if not emu_step_frame() { continue }
             pump_link(0)
             sram_tick += 1
             if not step_once {
@@ -2732,9 +2521,6 @@ proc main() {
     alloc init_base := spec[3]
     alloc will_be_gba := is_gba_system_for(rom_bytes, rom_path, init_mode)
 
-    if will_be_gba and (opt_link_host_port > 0 or opt_link_connect_port > 0) {
-        exit_with_error("omggb: TCP Game Link Cable is currently supported for GB/GBC ROMs only")
-    }
     if not will_be_gba and opt_bios_path != "" {
         exit_with_error("omggb: --bios is only supported for GBA ROMs")
     }

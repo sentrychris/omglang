@@ -1,6 +1,6 @@
 # OMG Boy (`omggb`)
 
-A **Game Boy (DMG)**, **Game Boy Color (GBC)**, and **Game Boy Advance (GBA)** emulator written entirely in OMG — Sharp SM83 + ARM7TDMI CPUs, MMU/MBC1–5 + RTC, GBA Flash/SRAM/EEPROM/GPIO RTC, scanline PPUs (GB/GBC + GBA Modes 0–5, Affine, Windows & Blending), stereo APUs (GB PSG + GBA Direct Sound DMA FIFOs), HLE GBA BIOS, SM83 & ARM/THUMB assemblers, PNG encoder, TCP Game Link Cable, and a full desktop GUI frontend with menus, file browser, and live status bar — with zero external libraries.
+A **Game Boy (DMG)**, **Game Boy Color (GBC)**, and **Game Boy Advance (GBA)** emulator written entirely in OMG — Sharp SM83 + ARM7TDMI CPUs, MMU/MBC1–5 + RTC, GBA Flash/SRAM/EEPROM/GPIO RTC, scanline PPUs (GB/GBC + GBA Modes 0–5, Affine, Windows & Blending), stereo APUs (GB PSG + GBA Direct Sound DMA FIFOs), HLE GBA BIOS, SM83 & ARM/THUMB assemblers, PNG encoder, link cable over TCP, and a full desktop GUI frontend with menus, file browser, and live status bar — with zero external libraries.
 
 Compiled with `omg --build`, `omggb` produces a single standalone native executable of about 3.5 MB that runs both bundled games at **60 FPS with stereo audio** interactively, and without a window, on one core of a 2.3 GHz Xeon, at about **6,100 FPS** for **STAR BOY** (GBC) and **2,500 FPS** for **HYPER STAR ADVANCE** (GBA).
 
@@ -189,34 +189,34 @@ What passes, what does not and what is missing: [ACCURACY.md](ACCURACY.md).
 
 ---
 
-## TCP Game Link Cable Multiplayer (GB / GBC)
+## Link Cable (GB, GBC and GBA)
 
-Two `omggb` instances running GB/GBC ROMs can connect their serial ports (`SB` / `SC`) over TCP to emulate a physical Game Link Cable on localhost (`--link-host` binds `127.0.0.1`). *(TCP Game Link Cable is currently supported for GB/GBC ROMs only.)*
-
-**Player 1 (Host):**
+Two `omggb` programs can be joined by a link cable, for games with two players:
 
 ```sh
-./omggb game.gbc --link-host 8765
+./omggb game.gbc --link-host 8765                   # player 1
+./omggb game.gbc --link-connect 127.0.0.1:8765      # player 2
 ```
 
-**Player 2 (Client):**
+The title bar shows `[LINK]` as soon as both are there. With `--frames N` each waits up to
+3 seconds for the other one.
 
-```sh
-./omggb game.gbc --link-connect 127.0.0.1:8765
-```
+The two consoles run in step: each counts its clocks from the moment when the cable was
+plugged in, tells the other one how far it has come, and waits when it would get too far
+ahead for a transfer to come at its time. So a transfer takes as long as on the consoles,
+however slow the connection is, and both windows stand still while one of them does.
 
-- In interactive mode, `--link-host` accepts incoming peer connections without blocking the window and displays `[LINK]` in the title bar once connected.
-- In headless mode (`--frames N`), `--link-host` waits up to 3 seconds for a peer to connect and `--link-connect` retries for up to 3 seconds so two scripts launched together synchronize cleanly.
-- If a connected peer stalls or disconnects mid-transfer, master transfers time out gracefully to open-bus `0xFF` so the emulator never freezes.
+- Both need a game for the same kind of console, but not the same game.
+- On the GBA the first player (`--link-host`) is the one with the plug that begins the
+  transfers. All modes for two consoles work, and the one for several players with two of
+  them. Three and four players do not.
+- While the cable is in, no saved state can be loaded: the other console would not go back.
+- When the other program ends, the game goes on as with the cable pulled out.
+- `--link-host` listens on `127.0.0.1` only. What comes over the cable is checked, but not
+  encrypted.
 
-### Wire Protocol
-
-Transfers use a minimal 2-byte framed protocol over a non-blocking TCP stream:
-
-| Byte 0 (Type) | Byte 1 (Payload) | Meaning |
-| ------------- | ---------------- | ------- |
-| `0x01` | `0x00..0xFF` | Master-clocked serial transfer byte (`SB` shifted out by master) |
-| `0x02` | `0x00..0xFF` | Slave reply byte (`SB` shifted out by slave, or `0xFF` if not armed) |
+[`cable.omg`](cable.omg) does all of this for both cores and any program that has a way to
+send bytes; its first lines describe how it is used and the messages.
 
 ---
 
@@ -297,8 +297,8 @@ frames=60 fb_crc=0xae3b2c8c audio_crc=0x049d2e84 serial=none fps=2500.0
 | `--screenshot <out.png>` | Save final native-resolution PNG after headless run (defaults to `60` frames) |
 | `--crc` | Print `frames= fb_crc= audio_crc= serial= fps=` summary after headless run |
 | `--serial` | Print GB/GBC serial port output (`SB`/`SC`) as text or hex after headless run |
-| `--link-host <port>` | Listen on `127.0.0.1:<port>` for a GB/GBC TCP Game Link Cable peer |
-| `--link-connect <host:port>` | Connect to a GB/GBC TCP Game Link Cable host |
+| `--link-host <port>` | Wait for the other end of a [link cable](#link-cable-gb-gbc-and-gba) on `127.0.0.1:<port>` |
+| `--link-connect <host:port>` | Plug a link cable into the program that waits there |
 | `-h`, `--help` | Display usage, options, and controls |
 
 ---
@@ -345,15 +345,16 @@ Everything under `tools/gb/` is written in pure OMG with zero third-party depend
 
 | File | Role |
 | ---- | ---- |
-| `tools/gb/core.omg` | DMG + GBC emulation core in a single hot-path module ([how exact it is](ACCURACY.md)): full Sharp SM83 CPU (all 256 base + 256 `CB` opcodes, HALT bug, EI delay, GBC double-speed `KEY1`), MMU, cartridge chips and their clocks, falling-edge `DIV`/`TIMA` timer, scanline PPU (BG/Window/10-sprite OAM, GBC VRAM banking, 15-bit RGB555 CRAM palettes with LCD correction, GDMA/HDMA), 4-channel stereo APU at 44,100 Hz (sweep pulse, pulse, Wave RAM, LFSR noise + DC-blocking high-pass filter), serial link hooks, `"OGBS"` save states, and IEEE 802.3 CRC-32 helpers. |
-| `tools/gb/gba_core.omg` | Game Boy Advance emulation core in a single hot-path module ([how exact it is](ACCURACY.md)): full 32-bit ARM + 16-bit THUMB ARM7TDMI CPU with banked modes & interworking, event-driven scheduler, full memory bus with BIOS protection & open bus, scanline PPU supporting Modes 0–5, regular & affine BGs/sprites, Mosaic, WIN0/WIN1/OBJWIN, and alpha/brightness blending, 4 DMA channels, 4 prescaled/cascading timers, Direct Sound FIFO A/B + legacy PSG stereo APU at 44,100 Hz, built-in HLE BIOS (plus 16 KB real BIOS loading), SRAM/Flash64/Flash128/EEPROM, clock and sensors of Game Paks, atomic `"OGAS"` save states, and CRC-32 helpers. |
-| `tools/gb/omggb.omg` | Unified interactive, headless, and TCP-linked emulator frontend for DMG, GBC, and GBA: CLI parser, auto-detection, GB/GBC & GBA header inspectors, unified core dispatch, live ROM/BIOS/mode hot-loading, battery `.sav` persistence, 5-slot save states, 59.73 FPS audio-clock & wall-clock frame pacing, 8-button GB/GBC & 10-button GBA dual-key normalized joypad + `keyup` handling, turbo fast-forward, desktop GUI event/render wiring (`--no-ui` fallback), and GB/GBC non-blocking 2-byte TCP Game Link Cable networking. |
+| `tools/gb/core.omg` | DMG + GBC emulation core in a single hot-path module ([how exact it is](ACCURACY.md)): full Sharp SM83 CPU (all 256 base + 256 `CB` opcodes, HALT bug, EI delay, GBC double-speed `KEY1`), MMU, cartridge chips and their clocks, falling-edge `DIV`/`TIMA` timer, scanline PPU (BG/Window/10-sprite OAM, GBC VRAM banking, 15-bit RGB555 CRAM palettes with LCD correction, GDMA/HDMA), 4-channel stereo APU at 44,100 Hz (sweep pulse, pulse, Wave RAM, LFSR noise + DC-blocking high-pass filter), the port for a link cable, `"OGBS"` save states, and IEEE 802.3 CRC-32 helpers. |
+| `tools/gb/gba_core.omg` | Game Boy Advance emulation core in a single hot-path module ([how exact it is](ACCURACY.md)): full 32-bit ARM + 16-bit THUMB ARM7TDMI CPU with banked modes & interworking, event-driven scheduler, full memory bus with BIOS protection & open bus, scanline PPU supporting Modes 0–5, regular & affine BGs/sprites, Mosaic, WIN0/WIN1/OBJWIN, and alpha/brightness blending, 4 DMA channels, 4 prescaled/cascading timers, Direct Sound FIFO A/B + legacy PSG stereo APU at 44,100 Hz, built-in HLE BIOS (plus 16 KB real BIOS loading), SRAM/Flash64/Flash128/EEPROM, clock and sensors of Game Paks, the port for a link cable, atomic `"OGAS"` save states, and CRC-32 helpers. |
+| `tools/gb/omggb.omg` | Unified interactive, headless, and TCP-linked emulator frontend for DMG, GBC, and GBA: CLI parser, auto-detection, GB/GBC & GBA header inspectors, unified core dispatch, live ROM/BIOS/mode hot-loading, battery `.sav` persistence, 5-slot save states, 59.73 FPS audio-clock & wall-clock frame pacing, 8-button GB/GBC & 10-button GBA dual-key normalized joypad + `keyup` handling, turbo fast-forward, desktop GUI event/render wiring (`--no-ui` fallback), and the [link cable](#link-cable-gb-gbc-and-gba) to another `omggb`. |
 | `tools/gb/ui.omg` | Zero-dependency desktop GUI engine for `omggb`: built-in 7×11 bitmap font, procedural pixel icons & live 4-color DMG palette swatches, specialized 1×/2×/3×/4× + LUT viewport blitter, 6 dynamic dropdown menus (`File`, `Emulation`, `State`, `Video`, `Audio`, `Help`), live status bar, cross-platform File Browser modal (drive pills, search filter, `Ctrl+V` path paste), and ROM Info / Controls / About modals. |
 | `tools/gb/asm.omg` | Two-pass Sharp SM83 (Game Boy) macro assembler supporting full instruction set, local `.labels`, expressions, `equ`/`org`/`db`/`dw`/`ds`, and automatic Nintendo logo + header/global ROM checksum patching. |
 | `tools/gb/gba_asm.omg` | Two-pass ARM7TDMI (ARM + THUMB) assembler & GBA ROM builder supporting full ARM/THUMB mnemonics, `.arm`/`.thumb`/`.pool`/`.align`, literal pools, local `.labels`, and automatic 156-byte GBA Nintendo logo + header complement checksum generation. |
 | `tools/gb/demo.omg` | Source and asset generator for **STAR BOY**, a playable dual DMG+GBC arcade game with custom 8×8 pixel art, scrolling starfield, Window HUD, HRAM OAM DMA, and a 4-channel VBlank chiptune soundtrack. |
 | `tools/gb/gba_demo.omg` | Source and asset generator for **HYPER STAR ADVANCE**, a playable 240×160 GBA Mode 1 space arcade shooter featuring an 8bpp affine spiral nebula vortex, affine banking/barrel-rolling starfighter, alpha-blended shield, Direct Sound DMA PCM groove + PSG soundtrack, ARM↔THUMB HUD renderer, and SRAM high-score saving. |
 | `tools/gb/png.omg` | Standalone 8-bit truecolor RGB PNG encoder (zlib stored DEFLATE + Adler-32 + CRC-32) used for `--screenshot` and `F12` captures at both `160×144` and `240×160`. |
+| `tools/gb/cable.omg` | The link cable between two programs, in step to the clock: `cable.Cable(0, send)`, and `go()` in place of the core's own frame |
 | `tools/gb/patch.omg` | IPS, UPS and BPS changes to a game, as translations come: `patch.apply(rom, bytes)`, in memory only |
 | `tools/gb/blend.omg` | Mixes what a game shows in every other picture only, as the slow screens of the consoles did: `blend.next(fb, dots, blend.FLICKER)` |
 | `tools/gb/cheats.omg` | Codes of GameShark, Game Genie, Action Replay, CodeBreaker and Xploder: `cheats.All(cheats.read(text), "gba")`, and `run(peek, poke)` after every picture |

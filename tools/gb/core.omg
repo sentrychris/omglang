@@ -240,6 +240,8 @@ alloc cam_at := NEVER       # the camera is ready
 alloc wy_at := NEVER        # WY is compared with the line again
 alloc end_at := 0           # where cpu_run stops
 alloc frame_t := 0          # where the frame began
+alloc frame_stop := 0       # and where it ends when no picture comes
+alloc frame_over := false
 
 # === Interrupts, Joypad, Serial, Timer =======================================
 
@@ -254,8 +256,6 @@ alloc reg_sb := 0x00
 alloc reg_sc := 0x7E
 alloc serial_active := false
 alloc serial_bits := 8
-alloc serial_link_mode := false
-alloc serial_pending_byte := -1
 alloc serial_out_log := to_bytes([])
 
 alloc div_zero := 0         # when the 16-bit counter behind DIV was 0
@@ -1979,7 +1979,7 @@ proc timer_reset_div(late) {
     apu_plan_div()
     tima_t := now
     plan_timer()
-    if serial_active { serial_div_reset(d) }
+    if serial_active and (reg_sc & 1) != 0 { serial_div_reset(d) }
     plan_events()
 }
 
@@ -3149,7 +3149,10 @@ proc ppu_event() {
             if drawing and not lcd_keep { blank_fb() }
         }
         # The frame ends here, unless it has only just begun.
-        if now - frame_t >= 456 { end_at := now }
+        if now - frame_t >= 456 {
+            end_at := now
+            frame_over := true
+        }
         ppu_st := PPU_LINE
         ppu_at := line_t + 457
     } else if st == PPU_153_A {
@@ -4186,15 +4189,19 @@ proc serial_event() {
     if not serial_active {
         return none
     }
-    append(serial_out_log, reg_sb & 0xFF)
-    serial_active := false
-    if serial_link_mode {
-        serial_pending_byte := reg_sb & 0xFF
-    } else {
-        reg_sb := 0xFF
-        reg_sc &= 0x7F
-        raise_irq(0x08)
+    if cable_waiting {
+        # Nothing goes on before the other one has answered.
+        cable_late := true
+        end_at := now
+        return none
     }
+    if (reg_sc & 1) != 0 and length(serial_out_log) < 65536 { append(serial_out_log, reg_sb & 0xFF) }
+    serial_active := false
+    reg_sb := cable_got
+    cable_got := 0xFF
+    reg_sc &= 0x7F
+    if cable_on { cable_mark() }
+    raise_irq(0x08)
 }
 
 proc serial_write_sc(val) {
@@ -4207,6 +4214,140 @@ proc serial_write_sc(val) {
     serial_bits := 8
     plan_serial()
     plan_events()
+    cable_forget()
+    if cable_on {
+        cable_mark()
+        cable_armed := now
+        if serial_active {
+            if (reg_sc & 2) != 0 and not cable_fast {
+                cable_fast := true
+                append(cable_out, ["port", now, 1, 0])
+            }
+            cable_waiting := true
+            append(cable_out, ["start", now, 0, reg_sb & 0xFF, ser_at - now])
+        }
+        end_at := now
+    }
+}
+
+# --- a cable to another console, see cable.omg ---
+
+alloc cable_on := false
+alloc cable_out := []            # what the other one has to be told: [what, when, ...]
+alloc cable_waiting := false     # it has not answered to a transfer of ours yet
+alloc cable_late := false        # ... which would be over
+alloc cable_got := 0xFF          # what it sends in this transfer
+alloc cable_was := []            # how the port was: [since when, SC, SB], the oldest first
+alloc cable_armed := 0           # the last write to SC
+alloc cable_fast := false        # this one uses the fast clock of a GBC, or seems to
+alloc cable_quick := false       # ... and the other one
+
+proc cable_forget() {
+    cable_waiting := false
+    cable_late := false
+    cable_got := 0xFF
+    return none
+}
+
+# `me` is 0 or 1, or -1 to pull the cable out.
+proc cable_plug(me) {
+    cable_out := []
+    if cable_waiting { cable_answer(-1) }
+    cable_on := me >= 0
+    cable_was := []
+    cable_quick := false
+    if cable_on {
+        cable_mark()
+        cable_armed := now
+        if is_gbc and not cable_fast { cable_fast := cable_looks_fast() }
+        if cable_fast { append(cable_out, ["port", now, 1, 0]) }
+    }
+    return none
+}
+# Is there `ld a, 0x83` or `ld a, 3` in the game, and soon after it `ldh [2], a`? The other
+# one has to know before the first fast transfer, or that comes late.
+proc cable_looks_fast() {
+    alloc r := rom
+    alloc n := length(r)
+    alloc i := 0x150
+    loop i < n - 1 {
+        if r[i] == 0xE0 and r[i + 1] == 2 {
+            for k in i - 8..i - 1 { if r[k] == 0x3E and (r[k + 1] & 0x7F) == 3 { return true } }
+        }
+        i += 1
+    }
+    return false
+}
+proc cable_mark() {
+    if length(cable_was) >= 64 { cable_was := cable_was[32:] }
+    append(cable_was, [now, reg_sc, reg_sb & 0xFF])
+    return none
+}
+proc cable_news() {
+    alloc out := cable_out
+    cable_out := []
+    return out
+}
+proc cable_other(mode, line) {
+    cable_quick := mode == 1
+    return none
+}
+# The other one has begun a transfer at `start`, which this one can have passed. What
+# this one sent then, or -1 (ones, as without a cable) if it gave a clock itself. A
+# port that is off sends zeros, says SameBoy.
+proc cable_begin(kind, data, start, cycles) {
+    alloc was := cable_was[0]
+    for i, w in cable_was {
+        if w[0] > start { break }
+        was := w
+    }
+    if (was[1] & 0x80) == 0 { return 0 }
+    if (was[1] & 1) != 0 or serial_active { return -1 }
+    if cable_armed <= start and (reg_sc & 0x81) == 0x80 {
+        cable_got := data & 0xFF
+        serial_active := true
+        ser_at := start + cycles
+        if ser_at <= now { ser_at := now + 1 }
+        plan_events()
+    }
+    return was[2]
+}
+# ... and its answer to one of ours, -1 for none.
+proc cable_answer(data) {
+    if not cable_waiting { return none }
+    cable_waiting := false
+    cable_got := data < 0 ? 0xFF : data & 0xFF
+    if cable_late {
+        cable_late := false
+        ser_at := now
+        plan_events()
+    }
+    return none
+}
+proc cable_waits() { return cable_waiting }
+proc cable_slept() { return 0 }
+# When the transfer is over.
+proc cable_end() { return cable_late ? now : ser_at }
+# So far may this one be ahead of the other. While it waits for a transfer that is as
+# long as one takes, so that it comes at its time.
+proc cable_ahead() {
+    if cable_quick and (reg_sc & 0x81) == 0x80 { return 60 }
+    return 4096
+}
+# Before this clock it does not begin a transfer, whatever happens but one from the other
+# side: a CPU that sleeps has to be woken first.
+proc cable_quiet() {
+    if not halted or (attn & 0x1F) != 0 or (reg_ie & 2) != 0 or cable_late { return now }
+    alloc t := frame_stop
+    if ser_at < t { t := ser_at }
+    if (reg_ie & 4) != 0 and tmr_at < t { t := tmr_at }
+    if wake_at < t { t := wake_at }
+    if (reg_lcdc & 0x80) != 0 {
+        # The picture is over at the start of line 144. Buttons come after it.
+        alloc lines := (143 - reg_ly + 154) % 154
+        if now + lines * 456 < t { t := now + lines * 456 }
+    }
+    return t > now ? t : now
 }
 
 # === OAM DMA & HDMA ==========================================================
@@ -4484,6 +4625,7 @@ proc io_write(addr, val) {
     }
     if addr == 0xFF01 {
         reg_sb := val
+        if cable_on { cable_mark() }
         return none
     }
     if addr == 0xFF02 {
@@ -5266,7 +5408,7 @@ proc cpu_stop() {
         apu_plan_div()
         tima_t := div_zero
         plan_timer()
-        plan_serial()
+        if not serial_active or (reg_sc & 1) != 0 { plan_serial() }
         if (attn & 0x1F) == 0 {
             # The way back to the normal speed takes a dot more than machine cycles.
             wake_at := now + 0x20009
@@ -5804,7 +5946,10 @@ proc reset() {
     if is_gbc { reg_sc := 0x7F } else { reg_sc := 0x7E }
     serial_active := false
     serial_bits := 8
-    serial_pending_byte := -1
+    cable_forget()
+    cable_was := [[0, reg_sc, 0]]
+    cable_armed := 0
+    cable_fast := false
     list_truncate(serial_out_log, 0)
 
     # The boot program has just ended. When it does so is known exactly, and
@@ -6079,6 +6224,17 @@ proc step_cycles(max_tcycles) {
 # Runs until the picture of a frame is complete, or for the length of a frame
 # when the LCD is off.
 proc step_frame_opts(render_video, render_audio) {
+    frame_begin(render_video, render_audio)
+    frame_go(NEVER)
+    return frame_end()
+}
+
+proc get_clock() { return now }
+
+# The same in parts, for two consoles that are joined by a cable: after frame_begin(),
+# frame_go(limit) runs until the clock of get_clock() says `limit` or there is something
+# to be told to the other one. When it gives true, frame_end() is next.
+proc frame_begin(render_video, render_audio) {
     opt_render_video := not (not render_video)
     opt_render_audio := not (not render_audio)
     audio_len := 0
@@ -6087,10 +6243,20 @@ proc step_frame_opts(render_video, render_audio) {
     if opt_render_audio { apu_gains() }
     # A frame lasts until the picture is finished, which ends it, or as long while
     # the LCD is off. The line more keeps those two apart.
-    end_at := now + 70224
-    if (reg_lcdc & 0x80) != 0 { end_at += 456 }
+    frame_stop := now + 70224
+    if (reg_lcdc & 0x80) != 0 { frame_stop += 456 }
+    frame_over := false
     drawing := (opt_render_video or sgb_wait > 0) and not lcd_new
+}
+
+proc frame_go(limit) {
+    if frame_over { return true }
+    end_at := limit < frame_stop ? limit : frame_stop
     cpu_run()
+    return frame_over or now >= frame_stop
+}
+
+proc frame_end() {
     apu_sync()
     apu_flush()
     if opt_render_video and not frame_vblank_hit {
@@ -6268,47 +6434,13 @@ proc clear_sram_dirty() {
     sram_dirty_flag := false
 }
 
-# === Serial / Link Cable API =================================================
+# === Serial API ==============================================================
 
-proc set_link_mode(enabled) {
-    serial_link_mode := not (not enabled)
-    if not serial_link_mode and serial_pending_byte >= 0 {
-        reg_sb := 0xFF
-        reg_sc &= 0x7F
-        raise_irq(0x08)
-        serial_pending_byte := -1
-    }
-}
-
+# What was sent since the last call, whether somebody was there or not.
 proc serial_take_out() {
     alloc out := serial_out_log[:]
     list_truncate(serial_out_log, 0)
     return out
-}
-
-proc serial_receive(byte_val) {
-    if (reg_sc & 0x81) == 0x80 {
-        alloc prev := reg_sb & 0xFF
-        reg_sb := byte_val & 0xFF
-        reg_sc &= 0x7F
-        raise_irq_outside(0x08)
-        return prev
-    }
-    return 0xFF
-}
-
-proc serial_pending_out() {
-    return serial_pending_byte
-}
-
-proc serial_complete_master(reply_byte) {
-    if serial_pending_byte >= 0 {
-        reg_sb := reply_byte & 0xFF
-        reg_sc &= 0x7F
-        raise_irq_outside(0x08)
-        serial_pending_byte := -1
-        serial_active := false
-    }
 }
 
 # === Save States ("OGBS" v4) =================================================
@@ -6414,7 +6546,8 @@ proc state_fields() {
     reg_sc := st1(reg_sc)
     serial_active := stb(serial_active)
     serial_bits := st1(serial_bits)
-    serial_pending_byte := st(serial_pending_byte, 4)
+    st(-1, 4)                          # older versions had a byte for the cable here
+    if st_mode == ST_LOAD { cable_forget() }
     ser_at := stt(ser_at)
     div_zero := stt(div_zero)
     tima_t := stt(tima_t)
