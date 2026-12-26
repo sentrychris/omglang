@@ -763,7 +763,7 @@ section "OMG-OS: how fast the processor counts"
 # The kernel's own code for that, with made-up measurements.
 {
     cat tests/raw/lib.omg
-    sed -n '/^# === Which Measurement Is Right/,/^# === Reading It/p' tools/os/kernel/timing.omg
+    sed -n '/^# === Which Measurement Is Right/,/^# === When It Stands Still/p' tools/os/kernel/timing.omg
     cat tests/os/timing.omg
 } > "$OS_W/timing.omg"
 timing_out=$("$OMG_NATIVE" --build --raw --target linux-x64 "$OS_W/timing.omg" "$OS_W/timing" 2>&1)
