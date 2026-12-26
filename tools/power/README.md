@@ -24,7 +24,7 @@ On every model of a computer these things are wired differently. So whoever made
   `mains` and `lid` are `null` on a computer that has none, and `percent` where there is no battery.
 - The power button switches the computer off, after all services have ended. While the computer sleeps, it only wakes it up.
 - So does a battery that is down to 2 %. One that has never said more than that since the computer was started does not count: it may just be old.
-- When the lid is closed, somebody presses the sleep button, or root says `omg-power sleep`, the computer sleeps: see below.
+- When the lid is closed, somebody chooses "Sleep" in the launcher, presses the sleep button, or root says `omg-power sleep`, the computer sleeps: see below.
 - A computer without ACPI has nothing of all this. The service ends there, and in 1.8 MB of memory it waits on one that has tables but no battery.
 
 `/etc/power.toml` can have some of it otherwise. The first of each is what happens without the file:
@@ -55,6 +55,8 @@ Programs that listen at `/run/power` get two more lines:
 | `{"ready": true}` | After each `"soon"`: now I am ready. Two seconds later it begins anyway |
 | `{"do": "sleep"}` | Sleep, please. Only root may. The answer is `{"ok": true}` or `{"ok": false, "why": "..."}` |
 
+The [login service](../login/README.md) listens during a session. It sends `wait` on each connection and `ready` once the window server has covered a screen that needs a password. It also forwards the launcher's request to sleep. The bar listens for changes on its own connection. Both connect again if the service restarts.
+
 `echo mem > /sys/power/state` does the same, as on Linux, and comes back when the computer is awake again.
 
 ## The parts
@@ -62,6 +64,7 @@ Programs that listen at `/run/power` get two more lines:
 | File | What it does |
 | ---- | ------------ |
 | [`power.omg`](power.omg) | The service and the command: who hears of what, when to switch off |
+| [`client.omg`](client.omg) | Reads changes for the login service and the bar |
 | [`sleep.omg`](sleep.omg) | When the computer sleeps, who is asked before, and when it goes on |
 | [`machine.omg`](machine.omg) | Finds the devices in the tables, answers events, keeps what they say |
 | [`supplies.omg`](supplies.omg) | What a battery says in the words of Linux, and what to do about wrong numbers |

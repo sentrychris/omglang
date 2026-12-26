@@ -32,7 +32,8 @@ fi
 
 mkdir -p "$LG/bin" "$LG/files" "$LG/service/bin" "$LG/screen/bin"
 export OMG_FONTS="$REPO_ROOT/tools/draw/fonts" TZ=UTC
-unset XDG_CONFIG_HOME LANG OMG_LOGIN
+# The host's sound server would add a Volume button to the bar.
+unset XDG_CONFIG_HOME LANG OMG_LOGIN OMG_POWER PULSE_SERVER
 
 for part in tools/login/login tools/login/greeter; do
     assert_eq "omg --check finds nothing wrong in $part" "" "$("$OMG_NATIVE" --check "$part.omg" 2>&1)"
@@ -45,6 +46,7 @@ lg_build() {
 assert_eq "all programs build" "" "$(
     lg_build users_test tests/login/users_test.omg &
     lg_build asker tests/login/asker.omg &
+    lg_build power tests/login/power.omg &
     lg_build typist tests/login/typist.omg &
     lg_build piped tests/login/piped.omg &
     lg_build admin tools/unix/admin.omg &
@@ -132,6 +134,7 @@ lg_wrapper "$LG/guest" omg-greeter <<< "echo \"somebody is asked who they are\";
 lg_wrapper "$LG/guest" omg-shell <<EOF
 echo "shell: \$USER \${HOME#$LG}, \$OMG_SESSION"
 [ "\$(bash "$LG/next" "$LG/guest" shell)" = 1 ] && exit 3
+"$LG/bin/power" "$LG/guest/bar" guest
 touch "$LG/guest/done"
 exec sleep 100
 EOF
@@ -217,7 +220,11 @@ assert_eq "nobody needs a password for USB sticks" "root --talk --for 1000:1000"
 assert_eq "a system from a stick has a guest, who is logged in at once" "shell: guest /guest/root/home/guest, first" "$(grep "shell:\|asked" "$LG/guest/log" | head -n 1)"
 assert_eq "a shell that has crashed knows that it is not the first" "shell: guest /guest/root/home/guest, again" "$(grep "shell:\|asked" "$LG/guest/log" | sed 1d)"
 assert_contains "without a password" "guest::" "$(cat "$LG/guest/root/etc/shadow")"
+assert_eq "the guest can sleep without a password to unlock the screen" "guest ready" "$(cat "$LG/guest/bar.guest" 2>&1)"
 lg_same screen "a new system asks who uses it, and lets them in"
+assert_eq "the desktop sleeps only after locking and can do it again after a restart of the service" \
+    "menu ready
+lid ready" "$(cat "$LG/screen/bar.menu" "$LG/screen/bar.lid" 2>&1)"
 assert_eq "a Braille display at the login screen turns no voice on" "reader = false" \
     "$(grep -h '^reader' "$LG/screen/root/home/linus/.config/omg/desktop.toml" "$LG/screen/root/etc/login/omg/desktop.toml" 2>&1 | sort -u)"
 assert_eq "home directories are for their owners" "700 700" \

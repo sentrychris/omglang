@@ -75,6 +75,14 @@ screen locked. When the window server itself ends, which Ctrl+Alt+Backspace
 does at any time, the session ends with it, and what comes next is the
 login screen. What is typed until then goes nowhere.
 
+Before sleep the [power service](../power/README.md) tells the login service,
+which asks the window server to lock at once. The server starts with
+`--login` and identifies itself on the login socket by its process number.
+Only that connection can confirm that the screen has been covered. The
+login service then says it is ready. The power service waits at most two
+seconds. The screen stays locked on waking or if sleep was cancelled.
+A guest without a password has no lock to set.
+
 ## In the session
 
 | Name | |
@@ -84,6 +92,7 @@ login screen. What is typed until then goes nowhere.
 | `DISPLAY`, `XAUTHORITY` | the window server, and the file with its secret |
 | `PULSE_SERVER` | the sound server, where there is one |
 | `OMG_LOGIN` | the socket of the login service |
+| `OMG_POWER` | the socket of the power service, normally `/run/power` |
 | `OMG_SESSION` | `first`, or `again` for a shell that is started again after a crash |
 
 ```sh

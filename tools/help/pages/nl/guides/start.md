@@ -1,4 +1,4 @@
-<!-- Translated from English page 819b29d5. -->
+<!-- Translated from English page 26e62cf3. -->
 
 # Eerste stappen
 
@@ -20,6 +20,7 @@ naam, of wat u wilt doen, zoals ‘foto’ of ‘film’, en druk op `Enter`.
 - [Het netwerk](network.md): hoe u erop komt, en wie mag bellen
 - [Mensen en wachtwoorden](people.md): meer mensen op één computer
 - [De terminal](terminal.md): opdrachten typen, vanaf het begin
+- [Eenmalige of terugkerende taken plannen](times.md)
 - [Programma’s schrijven](programming.md): in OMG, op deze computer
 - [Wat waar is](system.md): de mappen van het systeem, diensten, logboeken
 - [Installeren](install.md): OMG OS op een eigen schijf
@@ -36,8 +37,14 @@ naam, of wat u wilt doen, zoals ‘foto’ of ‘film’, en druk op `Enter`.
 
 ## Stoppen
 
-De knop onder in de starter meldt u af, vergrendelt het scherm, start de computer opnieuw of zet hem uit. Eerst
-worden alle vensters gesloten, en u krijgt een vraag over vensters die nog iets te zeggen hebben.
+De knop onder in de starter biedt “Vergrendelen” en, als de
+[energiedienst](../commands/omg-power.md) draait, “Slaapstand”. In beide gevallen
+blijven uw vensters open. Als u een wachtwoord hebt, hebt u dat weer nodig wanneer de
+computer wakker wordt.
+
+Wanneer u zich afmeldt of de computer opnieuw start of uitschakelt, krijgen alle
+vensters eerst het verzoek om te sluiten. Als een venster uw toestemming nodig heeft,
+vraagt het daar om.
 
 ## Deze hulp
 

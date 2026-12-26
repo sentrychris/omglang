@@ -42,6 +42,7 @@ desktop.
 | ------ | - |
 | `--window` | Show the screen in a window |
 | `--screen` | Use the whole screen of the machine: `/dev/fb0`, and the mouse and keyboard in `/dev/input` |
+| `--login` | Listen for requests to lock before sleep. Only the [login service](../login/README.md) starts the server this way |
 | | With neither, the picture stays in memory, which is for tests |
 | `--size WxH` | How large the screen is, 1024x768 unless said otherwise. With `--screen` the machine decides |
 | `--layout NAME` | What is printed on the keys: `us`, `gb`, `de` and [many more](#keyboards). One in the [settings](#settings) goes before |
@@ -303,16 +304,20 @@ out, both end.
   asks for it below the list, and a click on one that was used before
   joins it. A message says when a password that was right is not any more.
 - **The battery** is in the bar of a computer that has one, with how full
-  it is; a click says for how long that lasts. It comes from the files
-  that Linux has for it (`/sys/class/power_supply`).
+  it is. A click says how long that lasts. On OMG OS the [power service](../power/README.md)
+  reports the charge and the cable as they change. The files in
+  `/sys/class/power_supply` give the rate and work on their own on Linux.
 - **The background** has a menu too, for the programs and the settings.
 - **The launcher** lists the installed programs. Type a part of a name,
   or of what the program is for, and press Enter. The right button pins
   a program to the bar. The button below is for leaving: log out, and on
   a machine that [`tools/init`](../init/README.md) has started also
   restart and switch off, and restart into Windows or another system that
-  [the firmware](../os/firmware/README.md) of the computer knows. All windows are asked to close first; the user
-  is asked about those that are still there after five seconds.
+  [the firmware](../os/firmware/README.md) of the computer knows. For these
+  the windows are asked to close first, and after five seconds the user
+  is asked about those that are still there. While the power service runs,
+  "Sleep" beside "Switch off" keeps the windows open. A screen with a
+  password locks before sleep, even when it was the lid that asked.
 - **Messages** come up in the corner above the bar for six seconds, and
   stay while the mouse is on them. They wait while a window fills the
   whole screen. A program that ends with an error leaves one too.
@@ -512,10 +517,8 @@ Tests: `tests/run.sh desktop-shell`.
   they answer. One that opens its window with `window_open` is noticed
   when it was told to close and then sends nothing at all for five
   seconds, but not while somebody types into it.
-- OMG OS does not know about batteries yet, so there the bar shows none and
-  nobody is warned. On Linux it was tried with made-up files only, never on
-  a real laptop. When the battery is empty nothing is switched off by
-  itself.
+- The bar and the lock before sleep have tests with made-up files and a
+  stand-in for the power service on Linux. Nobody has tried a real laptop.
 - As on X11, every program that is let in can see the titles of all
   windows, read the clipboard, and ask for a window to be closed.
 - One screen, at one size that is set at the start, 96 dots to an inch.

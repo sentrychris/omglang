@@ -1,4 +1,4 @@
-<!-- Translated from English page 819b29d5. -->
+<!-- Translated from English page 26e62cf3. -->
 
 # Pierwsze kroki
 
@@ -18,6 +18,7 @@ zrobić, na przykład „zdjęcie” lub „film”, i naciśnij `Enter`.
 - [Sieć](network.md): jak się w niej znaleźć i kto może się łączyć
 - [Osoby i hasła](people.md): kilka osób przy jednym komputerze
 - [Terminal](terminal.md): wpisywanie poleceń, od samego początku
+- [Planowanie zadań jednorazowych i cyklicznych](times.md)
 - [Pisanie programów](programming.md): w OMG, na tym komputerze
 - [Co gdzie jest](system.md): foldery systemu, usługi, dzienniki
 - [Instalowanie](install.md): OMG OS na własnym dysku
@@ -34,8 +35,12 @@ zrobić, na przykład „zdjęcie” lub „film”, i naciśnij `Enter`.
 
 ## Kończenie
 
-Przycisk na dole listy programów wylogowuje, blokuje ekran, uruchamia komputer ponownie albo go wyłącza. Najpierw
-zamykane są wszystkie okna, a o te, które mają coś do powiedzenia, pojawi się pytanie.
+Przycisk na dole listy programów daje do wyboru „Zablokuj”, a gdy działa [usługa
+zasilania](../commands/omg-power.md), także „Uśpij”. W obu przypadkach okna pozostają
+otwarte. Jeśli masz hasło, po obudzeniu komputera trzeba je podać ponownie.
+
+Przy wylogowaniu, ponownym uruchomieniu lub wyłączeniu komputera wszystkie okna najpierw
+dostają polecenie zamknięcia. Jeśli któreś wymaga potwierdzenia, zapyta o nie.
 
 ## Ta pomoc
 

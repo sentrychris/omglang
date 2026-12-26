@@ -33,6 +33,9 @@ larger changes are listed; the pull requests have the rest.
   size exceeded" in Chrome on Windows.
 - The file manager and Disk space leave no finished program behind in the
   list of processes after a copy, a search or a count.
+- The desktop offers Sleep beside Switch off. It keeps windows open and
+  locks the screen for people with a password. The bar hears of changes
+  to the battery and cable from the power service.
 
 ## 0.2.0 (2026-12-26)
 

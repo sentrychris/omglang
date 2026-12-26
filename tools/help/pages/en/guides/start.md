@@ -38,9 +38,12 @@ opens it too. Type a part of a name, or what you want to do, such as "photo" or
 
 ## Leaving
 
-The button at the bottom of the launcher logs out, locks the screen, starts the
-computer again or switches it off. All windows are asked to close first, and you
-are asked about those that have something to say.
+The button at the bottom of the launcher has "Lock" and, on a computer with
+the [power service](../commands/omg-power.md), "Sleep". Both leave your windows
+open. If you have a password, you need it again when the computer wakes.
+
+When you log out, restart or switch off, all windows are asked to close first,
+and you are asked about those that have something to say.
 
 ## This help
 

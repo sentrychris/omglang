@@ -1,4 +1,4 @@
-<!-- Translated from English page 819b29d5. -->
+<!-- Translated from English page 26e62cf3. -->
 
 # İlk adımlar
 
@@ -19,6 +19,7 @@ Klavyenizdeki logolu tuş da listeyi açar. Bir adın bir parçasını ya da yap
 - [Ağ](network.md): nasıl bağlanılır, kim arayabilir
 - [Kişiler ve parolalar](people.md): bir bilgisayarda birkaç kişi
 - [Terminal](terminal.md): komut yazmak, en baştan
+- [Bir defalık veya yinelenen görevleri zamanlama](times.md)
 - [Program yazmak](programming.md): OMG ile, bu bilgisayarda
 - [Ne nerede](system.md): sistemin klasörleri, hizmetler, günlükler
 - [Kurmak](install.md): kendi diskinde OMG OS
@@ -35,8 +36,13 @@ Klavyenizdeki logolu tuş da listeyi açar. Bir adın bir parçasını ya da yap
 
 ## Çıkmak
 
-Program listesinin altındaki düğme oturumu kapatır, ekranı kilitler, bilgisayarı yeniden başlatır ya da kapatır.
-Önce bütün pencereler kapatılır; söyleyecek bir şeyi olanlar size sorulur.
+Program listesinin altındaki düğmeden “Kilitle” seçeneğini, [güç
+hizmeti](../commands/omg-power.md) çalışıyorsa “Uyku” seçeneğini de seçebilirsiniz. Her
+iki durumda da pencereler açık kalır. Parolanız varsa bilgisayar uyandığında yeniden
+girmeniz gerekir.
+
+Oturumu kapattığınızda, bilgisayarı yeniden başlattığınızda veya kapattığınızda önce tüm
+pencerelerin kapanması istenir. Onayınız gerekiyorsa size sorulur.
 
 ## Bu yardım
 
