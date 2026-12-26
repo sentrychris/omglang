@@ -79,6 +79,7 @@ import "url.omg" as url
 import "io.omg" as io
 import "net.omg" as net
 import "site.omg" as site
+import "sources.omg" as sources
 import "csp.omg" as csp
 import "cookies.omg" as cookies
 import "profile.omg" as profile
@@ -144,6 +145,7 @@ alloc fields_due := false      # the user may have changed what is in a field
 alloc laid_out := 0            # how often a page was laid out: the mouse may be over something else now
 alloc mouse_was := []          # and where it was, on which page, when that was last looked at
 alloc pictures_due := false    # and since its pictures were last looked for
+alloc waited_at := ""          # where the page stood when some were too far away (place_of_page)
 alloc console_out := false     # --console: what scripts log goes to the terminal
 alloc sheet_cache := {}        # see sheet_key: -> [bytes, where they came from, referrer policy], for this page
 alloc js_down := false         # the element the mouse went down on
@@ -664,6 +666,14 @@ proc reflow() {
     return true
 }
 
+# Pictures have come: the styles are what they were, unless a script has changed
+# something meanwhile.
+proc lay_out_again() {
+    style_fresh := not js_on or not dom.is_dirty()
+    reflow()
+    style_fresh := false
+}
+
 # --- what style sheets ask about the user and about fields
 
 # Now these elements are in the state `name` ("hover"), and no others.
@@ -703,6 +713,7 @@ proc style_again(due) {
         style_fresh := true
         reflow()
         style_fresh := false
+        pictures_due := true         # what was hidden may be there now
     } elif much == 1 {
         repaint()
     }
@@ -1150,6 +1161,8 @@ proc add_sheet(bytes, address, media, depth, policy, layer, set) {
 
 proc load_styles() {
     css.reset()
+    css.set_window(view_w(), view_h())
+    css.set_scripts(may_script())
     if may_script() {
         # what a page says to browsers without scripts is not for this one
         css.add_sheet(string_bytes("noscript { display: none !important }"), 0, -1, false)
@@ -1229,25 +1242,18 @@ proc collect_styles(node, out) {
     return true
 }
 
-# The address of the picture an <img> wants.
-proc picture_address(node) {
-    alloc src := ""
-    if has_key(node.attrs, "src") {
-        src := u.trim(node.attrs["src"])
-    }
-    if (src == "" or u.starts_with(src, "data:image/gif") or u.starts_with(src, "data:image/svg")) and has_key(node.attrs, "data-src") {
-        src := u.trim(node.attrs["data-src"])
-    }
-    if src == "" and has_key(node.attrs, "srcset") {
-        alloc parts := u.words(node.attrs["srcset"])
-        if length(parts) > 0 {
-            src := parts[0]
+# Which file an <img> is to show, on a page without scripts, as sources.choose()
+# says it. Some pages have scripts that put the address of the real picture in the
+# place of an empty one; they get no scripts here.
+proc wanted_picture(node, before) {
+    if has_key(node.attrs, "data-src") {
+        alloc src := has_key(node.attrs, "src") ? u.trim(node.attrs["src"]) : ""
+        if src == "" or u.starts_with(src, "data:image/gif") or u.starts_with(src, "data:image/svg") {
+            return {where: in_page(node.attrs["data-src"]), dense: 1, by: false}
         }
     }
-    if src == "" {
-        return ""
-    }
-    return in_page(src)
+    alloc one := sources.choose(node, before)
+    return one == false ? false : {**one, where: in_page(one.where)}
 }
 
 # Pictures are kept for the site they were fetched for. Another one could
@@ -1267,8 +1273,8 @@ proc get_picture(where, w) {
     alloc t0 := time_ms()
     alloc r := fetch(where, w)
     alloc t1 := time_ms()
-    if r.status == 200 and length(r.body) > 0 {
-        im := pics.decode(r.body)
+    if r.status != 0 and length(r.body) > 0 {
+        im := pics.decode(r.body)        # (some servers send one with "404 Not Found")
     }
     if verbose {
         alloc shown := where
@@ -1284,11 +1290,62 @@ proc get_picture(where, w) {
     return im
 }
 
-# The <img> of a page, but for what it has for browsers without scripts.
+# Have an <img> show the file `one`, see sources.choose(): "load" when it does,
+# "error" when that is no picture, "" when it was stopped. Is it to be `known`
+# already? Then true or false, and nothing is fetched.
+proc show_picture(node, one, known) {
+    alloc w := ask_for("picture", node)
+    alloc key := picture_key(one.where, w)
+    if known and (not has_key(pictures, key) or pictures[key] == false) {
+        return false
+    }
+    alloc im := get_picture(one.where, w)
+    if im == false {
+        if not has_key(pictures, key) {
+            return ""
+        }
+        lacks_picture(node, "broken")
+        return "error"
+    }
+    if has_key(node, "gone") {
+        dict_delete(node, "gone")
+    }
+    if not has_key(node, "img") or node.img_at != one.where or node.dense != one.dense {
+        node.img := im
+        node.img_at := one.where
+        node.dense := one.dense
+        layout_stale := true
+    }
+    return known ? true : "load"
+}
+
+# There is none: `why` is "broken" or "none", see missing_picture() in layout.omg.
+# False: it may still come.
+proc lacks_picture(node, why) {
+    if has_key(node, "img") {
+        dict_delete(node, "img")
+        dict_delete(node, "img_at")
+        layout_stale := true
+    }
+    if (has_key(node, "gone") ? node.gone : false) != why {
+        if why == false {
+            dict_delete(node, "gone")
+        } else {
+            node.gone := why
+        }
+        layout_stale := true
+    }
+}
+
+# The <img> of a page and its <input type="image">, but for what it has for
+# browsers without scripts, each with the nodes before it if it stands in a
+# <picture>.
 proc shown_pictures(node, out) {
-    for k in node.kids {
+    for i, k in node.kids {
         if k.t == 1 and k.tag == "img" {
-            append(out, k)
+            append(out, [k, node.t == 1 and node.tag == "picture" ? node.kids[:i] : []])
+        } elif k.t == 1 and k.tag == "input" and forms.kind_of(k) == "image" {
+            append(out, [k, []])
         } elif k.t == 1 and (k.tag != "noscript" or not may_script()) {
             shown_pictures(k, out)
         }
@@ -1296,41 +1353,93 @@ proc shown_pictures(node, out) {
     return out
 }
 
+# How large pictures are without any style may be written at a <source>.
+proc size_pictures() {
+    for [node, before] in shown_pictures(doc, []) {
+        if length(before) > 0 {
+            alloc one := sources.choose(node, before)
+            if one != false and one.by != false {
+                node.sized_by := one.by
+            } elif has_key(node, "sized_by") {
+                dict_delete(node, "sized_by")
+            }
+        }
+    }
+}
+
+# Is it time to fetch a picture that wants to wait (loading="lazy")? It is when
+# it is not far from what can be seen.
+alloc NEAR := 1250
+
+proc is_near(node) {
+    uid_of(node)
+    alloc r := root == false ? false : paint.rect_of(root, node)
+    return r != false and r[0] < sx + view_w() + NEAR and r[0] + r[2] > sx - NEAR and r[1] < sy + view_h() + NEAR and r[1] + r[3] > sy - NEAR
+}
+
+# Where the page stands, for those that wait.
+proc place_of_page() { return f"{sx} {sy} {rolled_n} {laid_out}" }
+
 # Fetch the pictures of the page, showing them as they come.
 proc load_pictures() {
     pictures_due := false
-    alloc nodes := shown_pictures(doc, [])
     alloc changed := false
     alloc last := time_ms()
     alloc count := 0
-    for node in nodes {
+    waited_at := ""
+    for [node, before] in shown_pictures(doc, []) {
         if halt or pending != false or not running or count >= 400 {
             break
         }
         if not has_key(node, "style") or css.get(node.style, "display") == "none" {
             continue
         }
-        alloc where := picture_address(node)
-        if where == "" {
+        alloc known := js_on and node.tag == "img"      # to scripts, see images.omg
+        alloc one := known ? dom.picture_due(node) : wanted_picture(node, before)
+        if not known and (one == false or one.where == "") {
+            lacks_picture(node, one == false ? "none" : "broken")
+            changed := changed or layout_stale
+            continue
+        }
+        if one == false or not known and (has_key(node, "img") and node.img_at == one.where and node.dense == one.dense or has_key(node, "tried") and node.tried == one.where) {
+            continue
+        }
+        if known and one.lazy and not is_near(node) {
+            waited_at := place_of_page()
             continue
         }
         count += 1
-        alloc w := ask_for("picture", node)
-        if not has_key(pictures, picture_key(where, w)) {
-            set_status(f"Loading {where}")
+        if not has_key(pictures, picture_key(one.where, ask_for("picture", node))) {
+            set_status(f"Loading {one.where}")
             tick()
         }
-        alloc im := get_picture(where, w)
-        if im != false and (not has_key(node, "img_at") or node.img_at != where) {
-            node.img := im
-            node.img_at := where
-            changed := true
+        alloc how := show_picture(node, one, false)
+        if known {
+            dom.picture_came(node, one, how)
+        } elif how != "" {
+            node.tried := how == "error" ? one.where : ""
+            if js_on {
+                dom.tell_later(node, how)
+            }
         }
+        changed := changed or how != ""
         if changed and time_ms() - last > 700 {
-            reflow()
+            lay_out_again()
             tick()
             changed := false
             last := time_ms()
+        }
+    }
+    if waited_at != "" {
+        waited_at := place_of_page()
+    }
+    if halt {
+        # nothing more comes, so their words are shown
+        for [node, before] in shown_pictures(doc, []) {
+            if not has_key(node, "img") {
+                lacks_picture(node, "broken")
+                changed := true
+            }
         }
     }
     # and those that style sheets put in the text or before items of lists
@@ -1345,7 +1454,7 @@ proc load_pictures() {
         changed := true
     }
     if changed {
-        reflow()
+        lay_out_again()
     }
     # pictures that style sheets put behind things
     alloc rounds := 0
@@ -1830,6 +1939,9 @@ proc complete(again, scroll_to) {
     if not js_on {
         forms.settle(forms.survey(doc))
     }
+    if not js_on {
+        size_pictures()
+    }
     if not is_laid_out or halt {
         reflow()
     }
@@ -1844,6 +1956,9 @@ proc complete(again, scroll_to) {
     tick()
     alloc t_pics := time_ms()
     load_pictures()
+    if js_on {
+        dom.page_is_shown()
+    }
     if verbose {
         emit f"pictures {time_ms() - t_pics} ms"
     }
@@ -4018,8 +4133,16 @@ proc resized(w, h) {
     gfx.resize(W, H)
     popup := false
     note := false
+    css.set_window(view_w(), view_h())
+    if doc != false and not js_on {
+        size_pictures()
+    }
     reflow()
+    pictures_due := true             # other files may be the right ones now
     dirty := true
+    if js_on and not js_dead {
+        dom.pictures_again([it[0] for it in shown_pictures(doc, [])])
+    }
     if js_live() {
         in_script += 1
         dom.fire_window("resize", {}, "UIEvent")
@@ -4142,6 +4265,12 @@ proc tick() {
     }
     if js_on and busy == false and in_script == 0 and in_after == false {
         js_pump()
+    }
+    if pictures_due and not js_on and whole and busy == false and in_after == false {
+        in_after := true
+        load_pictures()
+        set_status("")
+        in_after := false
     }
     js_settle()
     settle_states()
@@ -4369,6 +4498,10 @@ proc js_after() {
 
 # Lay out what scripts changed, before it is drawn or pointed at.
 proc js_settle() {
+    if waited_at != "" and waited_at != place_of_page() {
+        pictures_due := true
+        js_stale := js_on
+    }
     if js_stale == false or in_after or busy or in_script > 0 {
         return false
     }
@@ -4881,11 +5014,30 @@ proc js_hit(x, y) {
     return js_target(x, y + BAR)
 }
 
-proc js_picture(node) {
-    if has_key(node, "img") and node.img != false {
-        return [node.img[0], node.img[1]]
+# How large the picture of an <img> is.
+proc js_picture(node) { return pics.whole_size(node) }
+
+proc js_bring(node, one, known) {
+    if not known {
+        set_status(f"Loading {one.where}")
     }
-    return [0, 0]
+    alloc how := show_picture(node, one, known)
+    if not known {
+        set_status("")
+    }
+    js_after()
+    return how
+}
+
+proc js_hide(node, why) {
+    lacks_picture(node, why)
+    js_after()
+}
+
+# There may be pictures to fetch for what can be seen.
+proc js_look() {
+    pictures_due := true
+    js_after()
 }
 
 # A place for the localStorage of an origin, see profile.omg.
@@ -4896,7 +5048,7 @@ proc js_host() {
             history: js_history, history_length: js_history_length, name_window: js_name_window, window_name: js_window_name, reflow: js_reflow, restyle: js_restyle_host, rect: js_rect,
             view: js_view, scroll: js_scroll, show: show, rolled: js_rolled, roll: js_roll, title: js_set_title, cookie_get: js_cookie_get,
             cookie_set: js_cookie_set, storage: js_storage, log: js_log, alert: js_alert, focus: js_focus,
-            activate: js_activate, submit: js_submit, complain: complain, hit: js_hit, picture: js_picture, held: js_held, state: js_state}
+            activate: js_activate, submit: js_submit, complain: complain, hit: js_hit, picture: js_picture, bring: js_bring, hide: js_hide, look: js_look, held: js_held, state: js_state}
 }
 
 # --- start --------------------------------------------------------------------------------------
