@@ -58,7 +58,7 @@ wait $br_pid
 assert_eq "a login in one running browser is one in the other" "shown=1; other=1" "$(cat "$BR_W/waits.txt")"
 
 # one waits with a login that ends with the browser, another one forgets everything
-br_lives() { "$BR_W/browser" --console --dump --wait "$1" --proxy 127.0.0.1:$BR_PORT --profile "$BR_W/two" "$2" 2>&1 | tr -d '\r' | sed '/^<html>/,$d'; }
+br_lives() { "$BR_W/browser" --console --dump --wait "$1" --proxy 127.0.0.1:$BR_PORT --profile "$BR_W/two" "$2" 2>&1 | tr -d '\r' | sed '/^<!DOCTYPE/,$d;/^<html>/,$d'; }
 br_lives 8000 "$(br_site one.test $'\nSet-Cookie: ends=1\nSet-Cookie: stays=1; Max-Age=100' 'localStorage.a = 1; console.log(document.cookie)
 const t = setInterval(() => { if (!document.cookie) { console.log("nothing", localStorage.length); clearInterval(t) } }, 20)')" \
     > "$BR_W/waits.txt" &

@@ -205,8 +205,9 @@ assert_eq "which servers are only asked over HTTPS (RFC 6797)" "49 questions, 0 
     "$(br https tests/browser/https.txt)"
 assert_eq "the HTML parser builds the expected tree" \
     "$(tr -d '\r' < tests/browser/want/dom.txt)" "$(br dom tests/browser/pages/dom.html)"
-assert_eq "... and those of Chromium for drawings in pages" "130 trees, 0 wrong" \
-    "$(br trees tests/browser/trees.txt)"
+assert_eq "... and those of Chromium for the texts of html5lib-tests" "1692 trees, 0 wrong" \
+    "$(br trees tests/browser/trees/html5lib.txt)"
+assert_eq "... and for texts made up at random" "1000 trees, 0 wrong" "$(br trees tests/browser/trees/random.txt)"
 assert_eq "sums and colours in style sheets come to what they do in Chromium" "352 values, 0 wrong" \
     "$(br values tests/browser/values.txt)"
 assert_eq "the same rules win as in Chromium" "92 style sheets, 0 wrong" \
@@ -422,7 +423,7 @@ assert_eq "the scripts print the same while memory is collected at every chance"
 # without what the browser itself says about a file it could not get.
 br_page() {
     "$BR_W/browser" --console --dump --wait 3000 "$@" 2>&1 | tr -d '\r' |
-        sed '/^<html>/,$d' |
+        sed '/^<!DOCTYPE/,$d;/^<html>/,$d' |
         grep -v '^Could not \(load the \|fetch\)\|^The rules of this page do not\|^Failed to load module\|^Ignored an import map\|^An import map has\|^A script has no'
 }
 if [ "$(br fonts)" = "found" ]; then
@@ -499,6 +500,8 @@ load" "$(br_page --downloads "$BR_W/broken-off" --proxy 127.0.0.1:$BR_PORT http:
         "$(tr -d '\r' < tests/browser/want/js-handlers.txt)" "$(br_page tests/browser/pages/js/handlers.html)"
     assert_eq "what a page hears of its style sheets, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-arrive.txt)" "$(br_page "$BR_AT/page/arrive.html")"
+    assert_eq "a page that is read while its scripts run, document.write(), as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-read.txt)" "$(br_page --proxy 127.0.0.1:$BR_PORT http://www.example.com/page/read.html)"
     # elements and listeners that scripts hold in every way there is,
     # while timers make and drop thousands of others
     assert_eq "what scripts still hold is there after timers made garbage" \
@@ -518,7 +521,7 @@ $(br_page --collect-always tests/browser/pages/js/webs.html)
 $(br_page --collect-always tests/browser/pages/js/handlers.html)
 $(br_page --collect-always "$BR_AT/page/net.html")"
     assert_eq "with --no-js the scripts of a page do not run" "" \
-        "$("$BR_W/browser" --no-js --console --dump tests/browser/pages/js/dom.html 2>&1 | tr -d '\r' | sed '/^<html>/,$d')"
+        "$("$BR_W/browser" --no-js --console --dump tests/browser/pages/js/dom.html 2>&1 | tr -d '\r' | sed '/^<!DOCTYPE/,$d;/^<html>/,$d')"
 
     section "Browser: what it remembers"
     source tests/browser/memory.sh
