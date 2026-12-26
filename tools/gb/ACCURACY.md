@@ -100,6 +100,19 @@ what looking can tell, not a proof.
 The sound of 117 Game Boy games was compared with SameBoy's as well: 109 are
 close.
 
+The sound of the 209 Game Boy Advance games was compared with mGBA's, each half
+second on its own. Of the 156 that make a sound, 109 have a middle correlation
+above 0.95. The ones below that we looked at played the same sounds at other
+moments. In a few games mGBA puts out other volumes where ours follows the
+description of the hardware.
+
+Random notes on the four channels that come from the Game Boy, 200 seconds for
+each, were compared with mGBA too. Volume, length and noise agree. So does the
+wave, except after its two halves were played in a row: mGBA then has the memory
+turned, ours has not. The sweep differs where mGBA lets a channel go on after its
+length has run out, and where it changes the frequency though the shift is 0.
+Which tones a real console makes in these cases we have not heard.
+
 ## Cartridges and saves
 
 The chips were compared by sending the same random orders to them in both
