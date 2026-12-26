@@ -376,6 +376,12 @@ every run, so the back ends leave out the tests that it answers.
   that are put together into a number or made of one. Every instruction stays
   where it was, and what nothing leads to any more becomes `NOP`.
 
+- Behind the test of `x: Int` at the start of a proc x is an Int, whatever the
+  callers give. Where they can give something else, `start` makes two variables
+  of the parameter, in the program itself: `x`, which only the test looks at,
+  and `__sure_x`, which everything after it works with. That is done for
+  numbers and Bools; a parameter that another proc captures stays one.
+
 **Whoever adds a way for a value to get somewhere has to say so here.** A new
 opcode without a case in `body()` makes it give up on the program (`lost`):
 slow, but right. A new builtin counts as one that keeps what it is given and
