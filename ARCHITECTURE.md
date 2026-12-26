@@ -11,14 +11,14 @@ details have pages of their own, linked below; this one is the map.
  language        std/ ────┤                  19 modules, plain OMG
                           │
  toolchain       src/omg.omg                 one program, written in OMG
-                   compiler ─► bytecode ─┬─► x86-64        runs it now; ELF, PE, or a bare image
-                                         ├─► VM            the REPL, and systems without x86-64
+                   compiler ─► bytecode ─┬─► machine code  runs it now; for Linux, Windows, macOS, or a bare image
+                                         ├─► VM            the REPL, and processors that are neither x86-64 nor ARM
                                          ├─► C             other systems
                                          └─► JavaScript    browsers and node
                           │
  runtimes        x64/*.omg (raw-mode OMG)    omg_rt.h     omg_rt.js
                           │
- systems         Linux, Windows     macOS, ARM (through C)     OMG OS (tools/os/)
+ systems         Linux, Windows, macOS     others (through C)     OMG OS (tools/os/)
 ```
 
 Everything above the last line is OMG, except the two runtimes for C and

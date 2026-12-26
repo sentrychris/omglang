@@ -101,7 +101,7 @@ These serve every milestone and wait for none.
 | Helpful | Several errors at once with their lines, a profiler, debug information on Linux | Debug information on Windows (L33) | A language server in OMG that shares the compiler's front end |
 | Safe | Optional types; names and kinds of values checked before running | Types in the toolchain and `std/` (L37) | |
 | Low level | Raw mode with named layouts | The kernel uses them throughout | One language from kernel to application |
-| Fast | `omg foo.omg` runs machine code; the compiler knows what variables hold; work on all processors | Smaller programs (L35), machine code for 64-bit ARM (L41) | |
+| Fast | `omg foo.omg` runs machine code, on x86-64 and 64-bit ARM; programs without what they do not use; the compiler knows what variables hold; work on all processors | | |
 | Shared | 20 modules | Packages (L16) | |
 
 ## Not planned
@@ -109,6 +109,7 @@ These serve every milestone and wait for none.
 - Holding back small writes to files in the x86-64 runtime. Measured: a
   million of them take 0.4 seconds, and what is held back is lost when a
   program is killed.
-- A machine-code back end for ARM or macOS. The C route covers them.
+- Machine code for Macs from Intel's time, and for Windows on ARM. The C
+  route covers them.
 - New features in `rust/`. It is the seed for rebuilding from source
   alone.

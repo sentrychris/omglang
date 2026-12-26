@@ -420,7 +420,7 @@ raw-mode OMG kernel modules in `kernel/` (`hal.omg`, `klog.omg`,
 `usb_net.omg`, `usb_rndis.omg`, `fs.omg`, `fs_test.omg`, `fat.omg`, `mount.omg`, `memfs.omg`, `blockdev.omg`, `e1000.omg`,
 `igb.omg`, `realtek.omg`, `virtio_net.omg`, `card.omg`, `net.omg`, `ip.omg`, `icmp.omg`, `ip6.omg`, `nd.omg`, `frag.omg`,
 `tcp.omg`, `tcp_loss.omg`, `dns.omg`, `net_test.omg`, `dhcp.omg`,
-`netcfg.omg`, `firewall.omg`, `omg_vm.omg`, `vt.omg`, `apps_ext.omg`, `gui.omg`,
+`netcfg.omg`, `firewall.omg`, `vt.omg`, `draw.omg`, `console.omg`,
 `net_cmds.omg`, `uvm.omg`, `maps.omg`, `proc.omg`, `limits.omg`, `threads.omg`, `futex.omg`, `timers.omg`,
 `cputime.omg`, `users.omg`, `signal.omg`,
 `handlers.omg`, `locks.omg`, `jobs.omg`, `pipe.omg`, `pty.omg`, `dev.omg`, `events.omg`,
@@ -429,16 +429,7 @@ raw-mode OMG kernel modules in `kernel/` (`hal.omg`, `klog.omg`,
 `sockopt.omg`, `netif.omg`, `netlink.omg`, `linux.omg`, `linux_rest.omg`, `shares.omg`,
 `main.omg`) via
 `native-x64.generate_bare()`, formats a persistent
-OMGFS 3 partition pre-loaded with 17 files, packs the same kernel
-OMGFS 3 partition pre-loaded with 15 files, packs the same kernel
-`netcfg.omg`, `vt.omg`, `draw.omg`, `console.omg`,
-`net_cmds.omg`, `uvm.omg`, `proc.omg`, `users.omg`, `signal.omg`,
-`handlers.omg`, `jobs.omg`, `pipe.omg`, `pty.omg`, `dev.omg`, `events.omg`,
-`screen.omg`, `sound.omg`, `text.omg`, `procfs.omg`, `listing.omg`, `local.omg`,
-`syscall.omg`, `syssock.omg`, `linux.omg`,
-`main.omg`) via
-`native-x64.generate_bare()`, formats a persistent
-OMGFS 2 partition with 8 files on it, packs the same kernel
+OMGFS 3 partition with a few files on it, packs the same kernel
 with the UEFI loader (`efi/loader.omg`, raw mode too) into a `BOOTX64.EFI`
 on a FAT16 partition, and writes bootable
 `.img` (QEMU / real hardware) and Microsoft Fixed `.vhd` (VirtualBox /
@@ -450,12 +441,8 @@ interrupt flag, see `docs/adr/0006-several-cores.md`: use `hal_irq_save`,
 `hal_irq_restore`, `hal_irq_off` and `hal_irq_on`, never `__cli` and `__sti`), E820 PMM + coalescing heap, real CPUID + PIT/RDTSC MHz
 calibration, PCI bus scanner, HD Audio and Sound Blaster 16 sound with a
 4-voice synthesizer (+ PC speaker fallback), PS/2 and USB (xHCI) keyboards
-and mice, CMOS RTC, ATA PIO, AHCI (SATA), NVMe and USB disks + OMGFS, an in-kernel
-OMG-VM 2.0 interpreter (36 builtins incl. arrays & live `gfx_*` canvas), and a
-hardware-accelerated dirty-rect 64-bit `1024×768×32bpp` desktop with 4
-wallpaper themes and 10 built-in apps (`Terminal`, `OMG Edit`, `Files`,
-`SysMon`, `Paint`, `Snake`, `OMG Synth`, `OMG Calc`, `OMG 3D`, `OMG App
-Canvas`).
+and mice, CMOS RTC, ATA PIO, AHCI (SATA), NVMe and USB disks + OMGFS,
+and a console on the screen. The desktop and its applications are programs.
 
 ```sh
 bin/omg tools/os/build_os.omg omgos                    # builds omgos.img + omgos.vhd
@@ -464,7 +451,7 @@ powershell -File tools/os/run-vbox.ps1 -VhdPath omgos.vhd  # boot in VirtualBox 
 ```
 
 Suite: `tests/run.sh os` (binary verification of MBR, Stage 2, kernel,
-OMGFS 3 + all 17 files, the UEFI partition, `image.omg`, VHD checksum, `run-qemu.sh -device sb16`
+OMGFS 3 and its files, the UEFI partition, `image.omg`, VHD checksum, `run-qemu.sh -device sb16`
 & custom `--kernel`; set `OMG_OS_LIVE_BOOT=1` on Windows with VirtualBox
 for a live headless boot + COM1 self-test check covering CPUID/MHz, PCI,
 PIT preemption, SB16 DMA, `fib.omg` & `sysinfo.omg`, and PNG capture).
