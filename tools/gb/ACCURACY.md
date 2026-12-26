@@ -262,9 +262,15 @@ the picture in the first one after the LCD was switched on.
 
 Of the free games above, 46 say in their header that they know the adapter.
 After 300, 600 and 900 pictures the colours are SameBoy's in the 29 that had
-sent any, but for the edges of two games where the frame covers the picture.
+sent any.
 16 had sent none; those are shown in the palette the player has chosen, with
 the same shades. One stops on a grey Game Boy in both emulators.
+
+29 of the 46 had sent a frame by then. Together with the picture it is
+SameBoy's in 25, dot by dot, as soon as SameBoy has faded it in; we show it at
+once. The other four are among those that send no colours, so that the
+picture and what is seen through holes in the frame differ. 120 random frames
+(tiles, places, palettes, tables sent again, changed colours) are all the same.
 
 ## Old games in the colours of a Game Boy Color
 
@@ -341,7 +347,7 @@ game.
 
 - The link cable of the GBA, and four players on the Game Boy. The port of the GBA
   is there, with nothing plugged in.
-- The frame that a Super Game Boy draws around the picture, and over its edges
-  in a few games; its sounds and its programs for the Super Nintendo.
+- The sounds of the Super Game Boy, its programs for the Super Nintendo, and the
+  way in which one frame fades into the next.
 - Infrared.
 - The first Game Boy's fault with the sprite table (OAM bug).
