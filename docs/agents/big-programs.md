@@ -522,6 +522,19 @@ news for readers or for writers. A call that waits for something other than a di
 and returns what it has done so far or `CALL_AGAIN` (`signal.omg`), or a
 signal would not get through to the program.
 
+Time is `timing.omg` (`clock_raw_ns`, a straight line over the time stamp
+counter that is compared with the ticks), `pmtimer.omg` (how fast that counter
+goes, by the timer of ACPI), `walltime.omg` (`clock_ns`, `wall_ns`), `adjtime.omg`
+(steering it) and `vdso.omg` (the page from which programs read it without a
+system call). A clock may never go back, on no core and neither between a page and a
+call, so whoever changes how one goes calls `vdso_close()` first: it says up to
+where programs can have read. `pit_ticks` can go up by 100 at once, or not at all
+for a while, so it is compared with `>=`, and `clock_tick_of(ns)` says which
+tick a moment of `clock_ns` is. After a change run `tests/os/timing.omg` (`tests/os.sh`
+has the command) and the parts `clock` and `rest` of `os-boot`.
+`tests/fixtures/os/uvdso.omg` also runs on Linux, but `uvdso all` and `uvdso set`
+only in a virtual machine: they set the clock.
+
 The console is `kernel/vt.omg` (the screen and the escape sequences, with no
 drawing in it), `console.omg`, which has the commands and draws the characters
 that have changed, and `draw.omg` for the letters. It is all the kernel shows:
