@@ -204,7 +204,7 @@ lg_same files "people and groups are added, changed and removed"
 assert_eq "nobody else can read the passwords" "600 644 644" \
     "$(cd "$LG/files/etc" && stat -c %a shadow passwd group | tr '\n' ' ' | sed 's/ $//')"
 assert_eq "and the files of Windows and Linux on the computer's own disks" \
-    '[{name: nvme0n1p3, title: Windows (536 GB)}, {name: nvme0n1p4, title: backup (21 GB)}, {name: sdb, title: Linux (1.0 TB)}, {name: sde, title: Windows, encrypted (1.0 TB)}, {name: sdf, title: Linux, encrypted (1.0 TB)}, {name: sdg, title: Linux (1.0 TB)}, {name: sdh, title: fedora (1.0 TB)}]
+    '[{name: nvme0n1p3, system: Windows, encrypted: false, size: 536870912000}, {name: nvme0n1p4, system: backup, encrypted: false, size: 21474836480}, {name: sdb, system: Linux, encrypted: false, size: 1073741824000}, {name: sde, system: Windows, encrypted: true, size: 1073741824000}, {name: sdf, system: Linux, encrypted: true, size: 1073741824000}, {name: sdg, system: Linux, encrypted: false, size: 1073741824000}, {name: sdh, system: fedora, encrypted: false, size: 1073741824000}]
 7 of them closed again' "$("$LG/bin/users_test" disks 2>&1)"
 assert_eq "it finds the sticks that are plugged in" '[/media/MY STICK, /media/back\slash, /media/LARGE]' "$("$LG/bin/users_test" sticks 2>&1)"
 lg_same service "the service does what it may do, and nothing else"
