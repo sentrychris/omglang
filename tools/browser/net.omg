@@ -21,6 +21,7 @@
 
 import "util.omg" as u
 import "hosts.omg" as hosts
+import "logins.omg" as logins
 import "mimes.omg" as mimes
 import "url.omg" as url
 import "cookies.omg" as cookies
@@ -755,6 +756,7 @@ proc fetch_data(address, p) {
 #   upgrade          "all" when they want everything over HTTPS, "own" for
 #                    links, which are upgraded to the page's own server only
 #   integrity        checksums, of which the answer has to have one
+#   login            a name and a password for the server, when it asks
 #   save             proc(status, headers): whether this is to be saved. Then
 #                    the answer has no body, but `rest` to read it from
 proc ask(kind, page) {
@@ -764,11 +766,19 @@ proc ask(kind, page) {
     }
     return {
         kind: kind, page: from, source: from, method: "GET", body: false, headers: [],
-        may: false, save: false, upgrade: "", integrity: "", sandbox: [],
+        may: false, save: false, login: false, upgrade: "", integrity: "", sandbox: [],
         policy: site.USUAL, mode: kind == "data" ? "cors" : "no-cors",
         credentials: kind == "data" ? "same-origin" : "include", redirect: "follow", ask_first: false
     }
 }
+
+# Asks the user for a name and a password: a proc(p, wrong, name) that gives
+# both or false. `wrong` when the server did not take what it was given.
+alloc ask_user := false
+
+proc set_ask_user(ask) { ask_user := ask }
+
+alloc MOST_TURNS := 6                # how often a server may ask for logins that are known
 
 # Why something is not fetched that the page's own rules rule out.
 alloc NOT_ALLOWED := "the rules of the page itself do not allow it"
@@ -864,12 +874,16 @@ proc fetch(address, w) {
         if p == false {
             return failure(address, "this is not an address the browser understands")
         }
-        if url.has_user(p) {
+        alloc given := logins.in_address(p)
+        if given != false {
             if w.kind != "page" and w.kind != "data" or hops > 1 and w.mode == "cors" and (cross or not site.same_origin(page, p)) {
                 return failure(address, "there is a name or a password in this address")
             }
             address := url.without_user(address)
             p := url.parse(address)
+        }
+        if given == false and hops == 1 {
+            given := w.login
         }
         if secured(w, p) {
             address := url.to_string(p)
@@ -920,31 +934,78 @@ proc fetch(address, w) {
         if from != "" {
             append(more, ["Referer", from])
         }
-        # Cookies go along when the user is on the same site, or goes to
-        # this one.
+        # Cookies and passwords go along when the user is on the same site,
+        # or goes to this one.
         alloc near := page == false or site.same_site(page, p)
-        if with_cookies {
-            alloc how := near ? "near" : (w.kind != "page" ? "far" : (method == "GET" or method == "HEAD" ? "visit" : "post"))
-            alloc cookie := cookies.header(p, how, false)
-            if cookie != "" {
-                append(more, ["Cookie", cookie])
+        alloc how := near ? "near" : (w.kind != "page" ? "far" : (method == "GET" or method == "HEAD" ? "visit" : "post"))
+        alloc by_name := with_cookies and (how == "near" or how == "visit") and length([h for h in headers if u.lower(h[0]) == "authorization"]) == 0
+        if cross and w.kind == "data" {
+            given := false               # a script cannot log the user in elsewhere
+        }
+        # The address has a login of its own: that is for when the server asks.
+        alloc login := by_name and given == false ? logins.for_address(p) : false
+        alloc r := none
+        alloc turns := 0                 # without asking the user
+        alloc wrong := false             # what the user has given did not do
+        loop true {
+            alloc all := [*more]
+            if with_cookies {
+                alloc cookie := cookies.header(p, how, false)
+                if cookie != "" {
+                    append(all, ["Cookie", cookie])
+                }
             }
-        }
-        for [name, value] in more {
-            if not site.is_token(name) or not site.is_value(value) {
-                return failure(address, f"the header {name} is not one")
+            if login != false {
+                append(all, ["Authorization", logins.header(login, p, method)])
             }
-        }
-        alloc r := talk(p, method, body, more, w.save)
-        if r.err != "" {
-            return failure(address, r.err)
-        }
-        if p.scheme == "https" and has_key(r.headers, "strict-transport-security") and (near or w.kind == "page") {
-            https.hear(p, r.headers["strict-transport-security"])
-        }
-        if with_cookies {
-            for line in r.cookies {
-                cookies.set(p, line, false, near or w.kind == "page")
+            for [name, value] in all {
+                if not site.is_token(name) or not site.is_value(value) {
+                    return failure(address, f"the header {name} is not one")
+                }
+            }
+            r := talk(p, method, body, all, w.save)
+            if r.err != "" {
+                return failure(address, r.err)
+            }
+            if p.scheme == "https" and has_key(r.headers, "strict-transport-security") and (near or w.kind == "page") {
+                https.hear(p, r.headers["strict-transport-security"])
+            }
+            if with_cookies {
+                for line in r.cookies {
+                    cookies.set(p, line, false, near or w.kind == "page")
+                }
+            }
+            if r.status != 401 or not by_name or not has_key(r.headers, "www-authenticate") {
+                break
+            }
+            alloc asks := logins.best(r.headers["www-authenticate"])
+            if asks == false {
+                break
+            }
+            turns += 1
+            if login != false and logins.is_of(login, asks) {
+                if asks.way == "digest" and asks.stale and turns < MOST_TURNS {
+                    logins.renew(login, asks)
+                    continue
+                }
+                logins.drop(login)
+                wrong := true
+            }
+            alloc known := logins.for_realm(p, asks)
+            if given != false {
+                login := logins.keep(p, asks, given[0], given[1])
+                given := false
+            } elif known != false and turns < MOST_TURNS {
+                login := logins.goes_for(logins.renew(known, asks), p)
+            } else {
+                alloc said := w.kind == "page" and ask_user != false ? ask_user(p, wrong, wrong ? login.name : "") : false
+                if io.is_stopped() {
+                    return failure(address, "stopped")
+                }
+                if said == false {
+                    break
+                }
+                login := logins.keep(p, asks, said[0], said[1])
             }
         }
         if asking {

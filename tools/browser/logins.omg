@@ -1,0 +1,242 @@
+;;;omg
+
+# tools/browser/logins.omg
+#
+# Names and passwords that a server asks for itself, before it shows any page
+# (HTTP authentication, RFC 9110, 11): the ways Basic (RFC 7617) and Digest
+# (RFC 7616). Who is asked, and when, is in net.omg.
+#
+# What was given is kept until the window closes, never on the disk. It goes
+# along without being asked for again wherever the server has asked before,
+# and in the folders below that.
+
+import "std/bytes" as bytes
+import "std/crypto" as crypto
+import "hosts.omg" as hosts
+import "md5.omg" as md5
+import "url.omg" as url
+import "util.omg" as u
+
+alloc MOST := 100                    # logins that are kept, and folders of each
+alloc MOST_FOLDERS := 10
+
+# {origin, folders, realm, way, name, password, and what goes with the way},
+# the latest last
+alloc known := []
+
+# For another window. With Digest each request has a number, which two windows
+# would both use, so there the server is to ask once more.
+proc all() { return [l.way == "digest" ? {**l, folders: []} : l for l in known] }
+
+proc take(list) { known := list }
+
+proc clear() { known := [] }
+
+# --- what a server asks ----------------------------------------------------------------------
+
+# "Digest realm=\"a, b\", nonce=x, Basic realm=c" -> [{way: "digest",
+# realm: "a, b", nonce: "x"}, {way: "basic", realm: "c"}].
+proc challenges(text) {
+    alloc out := []
+    alloc n := length(text)
+    alloc i := 0
+    loop true {
+        loop i < n and text[i] in [" ", "\t", ","] {
+            i += 1
+        }
+        if i == n {
+            return out
+        }
+        alloc start := i
+        loop i < n and not (text[i] in [" ", "\t", ",", "="]) {
+            i += 1
+        }
+        alloc word := u.lower(text[start:i])
+        loop i < n and text[i] in [" ", "\t"] {
+            i += 1
+        }
+        if i == n or text[i] != "=" {
+            append(out, {way: word})
+            continue
+        }
+        i += 1
+        loop i < n and text[i] in [" ", "\t"] {
+            i += 1
+        }
+        alloc value := []
+        if i < n and text[i] == "\"" {
+            i += 1
+            loop i < n and text[i] != "\"" {
+                if text[i] == "\\" and i + 1 < n {
+                    i += 1
+                }
+                append(value, text[i])
+                i += 1
+            }
+            i += 1
+        } else {
+            loop i < n and text[i] != "," {
+                append(value, text[i])
+                i += 1
+            }
+        }
+        if length(out) > 0 and word != "" and word != "way" {
+            out[length(out) - 1][word] := text[u.min(i, n) - 1] == "\"" ? list_join(value, "") : u.trim(list_join(value, ""))
+        }
+    }
+}
+
+# The best of the ways in a header WWW-Authenticate that the browser knows:
+# {way, realm ...}, or false.
+proc best(text) {
+    alloc plain := false
+    for c in challenges(text) {
+        c.realm := has_key(c, "realm") ? c.realm : ""
+        if c.way == "basic" and plain == false {
+            plain := {way: "basic", realm: c.realm}
+        } elif c.way == "digest" and has_key(c, "nonce") and c.nonce != "" {
+            alloc how := has_key(c, "algorithm") ? u.lower(c.algorithm) : "md5"
+            if not (how in ["md5", "md5-sess", "sha-256", "sha-256-sess"]) {
+                continue
+            }
+            return {
+                way: "digest", realm: c.realm, nonce: c.nonce, how: how, named: has_key(c, "algorithm"),
+                opaque: has_key(c, "opaque") ? c.opaque : "",
+                auth: has_key(c, "qop") and "auth" in [u.trim(q) for q in u.split(u.lower(c.qop), ",")],
+                stale: has_key(c, "stale") and u.lower(c.stale) == "true",
+                hides: has_key(c, "userhash") and u.lower(c.userhash) == "true", count: 0
+            }
+        }
+    }
+    return plain
+}
+
+# --- what was given --------------------------------------------------------------------------
+
+# The folder that an address is in: "/a/b?c" -> "/a/".
+proc folder_of(p) {
+    alloc end := length(p.path)
+    loop end > 0 and p.path[end - 1] != "/" {
+        end -= 1
+    }
+    return p.path[:end]
+}
+
+# The login that goes along to `p` without being asked for, or false.
+proc for_address(p) {
+    alloc here := folder_of(p)
+    alloc origin := url.origin(p)
+    alloc found := false
+    alloc size := -1
+    for l in known {
+        if l.origin == origin {
+            for f in l.folders {
+                if length(f) > size and u.starts_with(here, f) {
+                    found := l
+                    size := length(f)
+                }
+            }
+        }
+    }
+    return found
+}
+
+# The login for what `c` asks (see best), whichever folder it was given in.
+proc for_realm(p, c) {
+    alloc origin := url.origin(p)
+    for l in known {
+        if l.origin == origin and is_of(l, c) {
+            return l
+        }
+    }
+    return false
+}
+
+proc is_of(l, c) { return l.realm == c.realm and l.way == c.way }
+
+# `p` is asked for with it as well.
+proc goes_for(l, p) {
+    alloc here := folder_of(p)
+    if length([f for f in l.folders if u.starts_with(here, f)]) == 0 {
+        l.folders := [here, *[f for f in l.folders if not u.starts_with(f, here)]][:MOST_FOLDERS]
+    }
+    return l
+}
+
+proc keep(p, c, name, password) {
+    alloc l := for_realm(p, c)
+    if l == false {
+        l := {**c, origin: url.origin(p), folders: []}
+        known := [*(length(known) < MOST ? known : known[1:]), l]
+    }
+    l.name := name
+    l.password := password
+    return goes_for(renew(l, c), p)
+}
+
+# The server did not take it.
+proc drop(l) {
+    known := [x for x in known if not (x.origin == l.origin and is_of(x, l) and x.name == l.name and x.password == l.password)]
+}
+
+# The server has a new number for the same login.
+proc renew(l, c) {
+    for k, v in c {
+        l[k] := v
+    }
+    return l
+}
+
+# --- what the server gets to see ---------------------------------------------------------------
+
+# The name and the password in an address, or false.
+proc in_address(p) {
+    return url.has_user(p) ? [bytes_to_string(hosts.unescape_bytes(p.user)), bytes_to_string(hosts.unescape_bytes(p.pass))] : false
+}
+
+proc quoted(s) { return "\"" + u.replace(u.replace(s, "\\", "\\\\"), "\"", "\\\"") + "\"" }
+
+# The value of the header Authorization for a request.
+proc header(l, p, method) {
+    if l.way == "basic" {
+        return "Basic " + bytes.base64_encode(string_bytes(f"{l.name}:{l.password}"))
+    }
+    l.count += 1
+    return digest(l, method, p.path + p.query, list_join([hex_byte(b) for b in random_bytes(8)], ""))
+}
+
+proc hex_byte(b) { return "0123456789abcdef"[b >> 4] + "0123456789abcdef"[b & 15] }
+
+# `mine` is a number that nobody has used before.
+proc digest(l, method, target, mine) {
+    alloc hash := u.starts_with(l.how, "md5") ? proc(s) { return md5.hex_of(string_bytes(s)) } : crypto.sha256_hex
+    alloc secret := hash(f"{l.name}:{l.realm}:{l.password}")
+    if u.ends_with(l.how, "-sess") {
+        secret := hash(f"{secret}:{l.nonce}:{mine}")
+    }
+    alloc digits := []
+    for i in 0..8 {
+        append(digits, "0123456789abcdef"[l.count >> (28 - 4 * i) & 15])
+    }
+    alloc nth := list_join(digits, "")
+    alloc what := hash(f"{method}:{target}")
+    alloc answer := hash(l.auth ? f"{secret}:{l.nonce}:{nth}:{mine}:auth:{what}" : f"{secret}:{l.nonce}:{what}")
+    alloc out := [
+        "username=" + quoted(l.hides ? hash(f"{l.name}:{l.realm}") : l.name), "realm=" + quoted(l.realm),
+        "nonce=" + quoted(l.nonce), "uri=" + quoted(target)
+    ]
+    if l.named {
+        append(out, "algorithm=" + {"md5": "MD5", "md5-sess": "MD5-sess", "sha-256": "SHA-256", "sha-256-sess": "SHA-256-sess"}[l.how])
+    }
+    append(out, "response=" + quoted(answer))
+    if l.opaque != "" {
+        append(out, "opaque=" + quoted(l.opaque))
+    }
+    if l.hides {
+        append(out, "userhash=true")
+    }
+    if l.auth {
+        append(out, f"qop=auth, nc={nth}, cnonce={quoted(mine)}")
+    }
+    return "Digest " + list_join(out, ", ")
+}
