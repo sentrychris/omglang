@@ -484,6 +484,10 @@ if [ "$(br fonts)" = "found" ]; then
     assert_eq "what they see of six pages that change and scroll at random, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-views.txt)" \
         "$(br_page --wait 9000 --page-only --size 1280x720 tests/browser/pages/js/views.html)"
+    assert_eq "copies of 67 values (structuredClone), and what cannot be copied, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-copies.txt)" "$(br_page tests/browser/pages/js/copies.html)"
+    assert_eq "messages through ports, to the window and to all of one name, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-ports.txt)" "$(br_page tests/browser/pages/js/ports.html)"
     assert_eq "the rows and cells of tables, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-tables.txt)" "$(br_page tests/browser/pages/js/tables.html)"
     assert_eq "what is wrong with 700 fields of forms, as in Chromium" \
