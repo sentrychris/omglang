@@ -85,6 +85,11 @@ section "Video: VP8 and VP9 decoders (tools/video/vp8.omg, vp9.omg)"
 # libvpx gives for their pictures (tests/video/README.md). Then damaged ones, and
 # all of VP8 again without the pictures that no other one needs.
 assert_eq "omg --check finds nothing wrong" "" "$("$OMG_NATIVE" --check tests/video/web_test.omg 2>&1)"
+# The loops of the three decoders are only quick while the compiler knows for certain
+# what their variables hold, in the program that decodes for the player.
+assert_eq "nothing makes their busiest loops slow" "" "$("$OMG_NATIVE" tests/video/certain.omg tools/apps/films/decode.omg \
+    filter_luma filter_chroma cb_bin mc_h mc_v mc_avg mc_copy mc_four mc_down mc_two mc_j set_motion \
+    smooth six add_flat guess eight_across eight_down four numbers quickly fetch build take_columns take_rows 2>&1 | tr -d '\r')"
 web_want="PASS [vp8]: 27 films, 180 pictures, 12 of them left out
 PASS [vp9]: 31 films, 175 pictures"
 # web_films COMMAND...: what the test program says of both kinds of films
