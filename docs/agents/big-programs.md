@@ -525,8 +525,10 @@ local sockets, `upackets.omg` for the kinds of those that keep messages apart, `
 questions about the cards and the tables in `/proc/net`, `uroute.omg` for the
 questions of `ip` and `getifaddrs`, `ulong.omg` for datagrams that are longer than a packet, `ucounts.omg` for the counters
 in `/proc/net/snmp`, `usettings.omg` for the settings in `/proc/sys/net`,
-`uraw.omg` for raw sockets and `uframes.omg` for those that see whole frames
-(`AF_PACKET`); what Linux 6.8 says to them is in the `.expected` files.
+`uraw.omg` for raw sockets, `uframes.omg` for those that see whole frames
+(`AF_PACKET`) and `ucard.omg` for what ethtool and `/sys/class/net` say; what Linux 6.8
+says to them is in the `.expected` files. `uhear.omg` and `peer_hear.omg` look whether a
+card shows a program what is for other machines.
 
 The filesystem, OMGFS 3, is described in `tools/os/OMGFS.md`, and is there three
 times: in the kernel (`kernel/fstree.omg`, `fsfree.omg`, `fsents.omg`,
