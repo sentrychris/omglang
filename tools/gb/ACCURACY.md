@@ -290,6 +290,24 @@ same rules, not that the rules are right. Where these come from:
 
 A register that changes in the middle of a line counts for the whole line.
 
+## Cheats
+
+[`cheats.omg`](cheats.omg) reads codes as GBATEK and Pan Docs describe them. To
+check that, 22,500 random cheats for the Advance, encrypted and not, were put on in
+libmgba too, and memory and ROM compared after one round: 22,466 did the same.
+The device was found by itself in all but three, each a single line that two of them
+read in two ways. The other differences are of two kinds: a change of the ROM
+inside a question, which mGBA leaves out when it counts lines, and questions for less
+and more, which have a sign in GBATEK and none in mGBA. An ELSE belongs to the
+question it stands in, and a question without an end reaches to the last line; mGBA
+does both otherwise, so such cheats were left out of the comparison.
+3,000 random codes for the Game Boy were read as SameBoy reads them.
+
+Refused, with a message: codes for the button of the device, those that make a game
+slower, and those that change the device's keys (DEADFACE), whose table neither
+description has. No code for a commercial game was tried, because we have no such
+game.
+
 ## Not there
 
 - The link cable of the GBA, and four players on the Game Boy. The port of the GBA

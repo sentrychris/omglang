@@ -322,6 +322,7 @@ Some cartridges have more than buttons. All of these may be left alone:
 | `set_gyro(z)` | GBA | How fast it turns to the right, -100 to 100 |
 | `set_light(percent)` | GBA | How bright it is around it, 0 to 100 |
 | `set_time_zone(seconds)` | GBA | How far the clocks on the wall are ahead of `time_ms()`, for the clock in a cartridge. Games for the Game Boy only see how much time has passed |
+| `cheat_peek(address, width)`, `cheat_poke(address, width, value)`, `cheat_rom(places)` | both | What `cheats.omg` needs: memory as the game sees it, and changes of the ROM that can be taken back |
 | `set_sgb(on)` | GB | Whether games that are loaded from now on get the adapter for the Super Nintendo, if they know it. Many black and white games have colours for it. Off until the first call |
 | `has_sgb()` | GB | Whether the game that runs has it |
 | `show_sgb_colours(on)` | GB | Whether its colours are shown, or those of `set_palette`; on at the start |
@@ -353,4 +354,5 @@ Everything under `tools/gb/` is written in pure OMG with zero third-party depend
 | `tools/gb/gba_demo.omg` | Source and asset generator for **HYPER STAR ADVANCE**, a playable 240×160 GBA Mode 1 space arcade shooter featuring an 8bpp affine spiral nebula vortex, affine banking/barrel-rolling starfighter, alpha-blended shield, Direct Sound DMA PCM groove + PSG soundtrack, ARM↔THUMB HUD renderer, and SRAM high-score saving. |
 | `tools/gb/png.omg` | Standalone 8-bit truecolor RGB PNG encoder (zlib stored DEFLATE + Adler-32 + CRC-32) used for `--screenshot` and `F12` captures at both `160×144` and `240×160`. |
 | `tools/gb/patch.omg` | IPS, UPS and BPS changes to a game, as translations come: `patch.apply(rom, bytes)`, in memory only |
+| `tools/gb/cheats.omg` | Codes of GameShark, Game Genie, Action Replay, CodeBreaker and Xploder: `cheats.All(cheats.read(text), "gba")`, and `run(peek, poke)` after every picture |
 | `tools/gb/history.omg` | The last minutes of a game as saved states, of which only the differences are kept, to go back in |
