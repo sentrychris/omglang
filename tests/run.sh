@@ -83,6 +83,7 @@ BESIDE=(
     os-unix
     os-install
     os-sticks
+    os-stick
     os-backup
     os-self
     os-net
