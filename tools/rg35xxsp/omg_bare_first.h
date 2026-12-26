@@ -189,6 +189,7 @@ BARE_FILES(size_t, fwrite, (const void *from, size_t size, size_t n, FILE *f), (
 BARE_FILES(int, fsync, (int fd), (fd))
 
 #include "omg_bare_saves.h"
+#include "omg_bare_measure.h"
 
 static struct {
     int64_t last_cpu, last_wall, last_took, last_files, begin;
@@ -289,6 +290,7 @@ __attribute__((constructor)) static void omg_first_program(int argc, char **argv
         bare_last_time(base);
         bare_keep_repair();
         sync();
+        bare_measure(argv[0]);
     } else {
         bare_say("THE CARD WAS NOT FOUND. A photo of this screen helps.");
     }

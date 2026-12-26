@@ -9,6 +9,7 @@
 #include <sys/soundcard.h>
 
 #define BARE_WHICH "with its own kernel"
+#define BARE_NAME "own"
 
 /* === Screen =============================================================== */
 

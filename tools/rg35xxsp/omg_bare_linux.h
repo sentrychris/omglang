@@ -9,6 +9,7 @@
 #include <sound/asound.h>
 
 #define BARE_WHICH "first card"
+#define BARE_NAME "linux"
 
 /* === Screen =============================================================== */
 
