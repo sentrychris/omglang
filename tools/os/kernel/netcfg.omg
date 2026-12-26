@@ -56,6 +56,7 @@ alloc ADDR_ASKING       := 1               # by DHCP
 alloc ADDR_CHECKING     := 2               # whether somebody has it
 alloc ADDR_TAKEN        := 3               # somebody has the one in the file
 alloc ADDR_OK           := 4
+alloc ADDR_BY_PROGRAM   := 5
 alloc addr_state        := 0
 alloc addr_rival        := 0               # as arp_rival, when that was last reported
 alloc addr_card         := 0               # net_card_no of the card that this is about
@@ -387,7 +388,7 @@ proc addr_taken(ip) {
     alloc tries := 0
     loop tries < 3 and arp_rival == 0 {
         net_acquire()
-        arp_send(1, 0, ip)
+        arp_send(1, 0, ip, NET_IFACE, 0)
         net_release()
         alloc until := pit_ticks + 20
         loop pit_ticks < until and arp_rival == 0 {
@@ -400,15 +401,15 @@ proc addr_taken(ip) {
 }
 
 # Use the address that has just been checked.
-proc addr_use(ip, mask, gateway, dns) {
+proc addr_use(ip, mask, gateway, dns, made) {
     addr_rival := 0
     addr_state := ADDR_OK
-    return ip_configure(ip, mask, gateway, dns)
+    return ip_configure(ip, mask, gateway, dns, made)
 }
 
 proc addr_give_up(why) {
     if net_ip != 0 {
-        ip_configure(0, 0, 0, 0)
+        ip_configure(0, 0, 0, 0, 0)
         ser_puts("[NET] address given up: ")
         ser_puts(why)
         ser_nl()
@@ -423,13 +424,18 @@ proc addr_link_up() {
     return net_link_up() != 0 and addr_card == net_card_no
 }
 
+# Whether all is as it was: the file has not changed, and no program has taken over.
+proc addr_goes_on() {
+    return cfg_changed() == 0 and net_hands_off == 0
+}
+
 # Wait for this many ticks (-1: no limit), but no longer than until the file has
-# changed, or if `link` is 1 the link is gone or somebody should look whether it is still
+# changed or a program takes over, or if `link` is 1 the link is gone or somebody should look whether it is still
 # the same. Returns 0 in these cases.
 proc addr_wait(ticks, link) {
     alloc until := pit_ticks + ticks
     loop ticks < 0 or pit_ticks < until {
-        if cfg_changed() != 0 or (link != 0 and (addr_link_up() == 0 or dhcp_look != 0)) {
+        if addr_goes_on() == 0 or (link != 0 and (addr_link_up() == 0 or dhcp_look != 0)) {
             return 0
         }
         if arp_rival != 0 and arp_rival != addr_rival and pit_ticks >= addr_said + 1000 {
@@ -455,7 +461,7 @@ proc addr_by_hand() {
     alloc ip := __peek64(cfg_now + CFG_IP)
     loop net_link_up() == 0 {
         addr_card := net_card_no
-        if cfg_changed() != 0 {
+        if addr_goes_on() == 0 {
             return 0
         }
         sched_sleep(20)
@@ -465,16 +471,17 @@ proc addr_by_hand() {
         say_taken(ip)
         return addr_wait(1000, 1)
     }
-    loop __peek64(cfg_now + CFG_IP) == ip {
+    loop __peek64(cfg_now + CFG_IP) == ip and net_hands_off == 0 {
         # Again without a check when only the rest has changed, or the cable was
         # out for a while, so that connections live on.
-        addr_use(ip, __peek64(cfg_now + CFG_MASK), __peek64(cfg_now + CFG_GATEWAY), __peek64(cfg_now + CFG_DNS))
+        addr_use(ip, __peek64(cfg_now + CFG_MASK), __peek64(cfg_now + CFG_GATEWAY), __peek64(cfg_now + CFG_DNS), MADE_BOOT)
         say_address(0)
         dhcp_look := 0
         addr_wait(-1, 1)
-        loop net_link_up() == 0 and cfg_changed() == 0 {
+        loop net_link_up() == 0 and addr_goes_on() {
             sched_sleep(20)
         }
+        if net_hands_off { return 0 }
         if addr_card != net_card_no {
             return addr_give_up("another card is in use")
         }
@@ -482,7 +489,27 @@ proc addr_by_hand() {
             cfg_take()
         }
     }
-    return addr_give_up("/etc/network has changed")
+    return net_hands_off ? 0 : addr_give_up("/etc/network has changed")
+}
+
+# A program looks after the address of the network card now, as dhclient or somebody with the
+# command ip. That is so until /etc/network says something new, or there is another card.
+# Then what it has set goes.
+proc addr_by_program() {
+    addr_state := ADDR_BY_PROGRAM
+    ser_puts("[NET] a program looks after the address")
+    ser_nl()
+    loop cfg_changed() == 0 and net_card_no == addr_card { sched_sleep(50) }
+    net_acquire()
+    alloc a := a4_of(NET_IFACE)
+    loop a != 0 {
+        a4_drop(a)
+        a := a4_of(NET_IFACE)
+    }
+    net_hands_off := 0
+    net_release()
+    addr_state := ADDR_NONE
+    return 0
 }
 
 proc daemon_address() {
@@ -498,7 +525,9 @@ proc daemon_address() {
             cfg_take()
         }
         addr_card := net_card_no
-        if __peek64(cfg_now + CFG_IP) != 0 {
+        if net_hands_off {
+            addr_by_program()
+        } elif __peek64(cfg_now + CFG_IP) != 0 {
             addr_by_hand()
         } elif net_link_up() == 0 {
             addr_state := ADDR_NONE
@@ -538,18 +567,21 @@ proc net_status(text) {
     } else {
         status_line(text, "link down")
     }
+    alloc theirs := addr_state == ADDR_BY_PROGRAM
     if cfg_now != 0 {
-        if __peek64(cfg_now + CFG_IP) != 0 {
+        if theirs {
+            status_line(text, "from program")
+        } elif __peek64(cfg_now + CFG_IP) != 0 {
             status_line(text, "from file")
         } else {
             status_line(text, "from dhcp")
         }
     }
-    if addr_state == ADDR_NONE     { status_line(text, "state none") }
+    if addr_state == ADDR_NONE or (theirs and net_ip == 0) { status_line(text, "state none") }
     if addr_state == ADDR_ASKING   { status_line(text, "state asking") }
     if addr_state == ADDR_CHECKING { status_line(text, "state checking") }
     if addr_state == ADDR_TAKEN    { status_line(text, "state taken") }
-    if addr_state == ADDR_OK       { status_line(text, "state ok") }
+    if addr_state == ADDR_OK or (theirs and net_ip != 0) { status_line(text, "state ok") }
     if net_ip != 0 {
         alloc at := status_line(text, "address ")
         at += fmt_ip(at, net_ip)
@@ -559,9 +591,10 @@ proc net_status(text) {
             bits += 1
         }
         fmt_dec(at + 1, bits)
-        if net_gateway != 0 { fmt_ip(status_line(text, "gateway "), net_gateway) }
+        alloc gateway := theirs ? r4_gateway() : net_gateway
+        if gateway != 0 { fmt_ip(status_line(text, "gateway "), gateway) }
         if net_dns != 0 { fmt_ip(status_line(text, "dns "), net_dns) }
-        if __peek64(cfg_now + CFG_IP) == 0 {
+        if __peek64(cfg_now + CFG_IP) == 0 and theirs == 0 {
             fmt_dec(status_line(text, "lease "), __udiv(max2(dhcp_expires - net_life(), 0), pit_hz))
         }
     }
@@ -588,7 +621,7 @@ proc net_status6(text) {
     loop i < A6_MAX * 2 {
         alloc e := a6_table + __umod(i, A6_MAX) * A6_SIZE
         alloc st := __peek64(e + A6_STATE)
-        if st != 0 and (__peek64(e + A6_FROM) == FROM_SELF) == (i >= A6_MAX) {
+        if st != 0 and __peek64(e + A6_CARD) == NET_IFACE and (__peek64(e + A6_FROM) == FROM_SELF) == (i >= A6_MAX) {
             alloc at := status_line(text, "address6 ")
             at += fmt_addr(at, e + A6_ADDR)
             __poke8(at, 47)

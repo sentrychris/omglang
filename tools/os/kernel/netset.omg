@@ -1,0 +1,1099 @@
+# tools/os/kernel/netset.omg
+#
+# Programs change the network (raw-mode x86-64): they switch cards on and off, and set
+# addresses, routes and rules. `ip` and programs for VPNs do it with messages of netlink
+# (netlink_change), older ones like ifconfig and route with ioctl (netif.omg). Only for
+# programs with CAP_NET_ADMIN, which the callers have checked.
+#
+# Linux is the reference, also for which mistake gets which number:
+# tests/os-net/uchange.omg.
+#
+# What is changed at the network card counts until /etc/network or the server for addresses
+# say something new. Whoever takes away the address that is from there looks after it from
+# then on himself (net_hands_off), until /etc/network is written or there is another card.
+
+alloc NLM_REPLACE      := 0x100
+alloc NLM_EXCLUSIVE    := 0x200
+alloc NLM_CREATE       := 0x400
+alloc NLM_APPEND       := 0x800
+
+alloc ENOTUNIQ         := 76
+alloc ENETDOWN         := 100
+
+proc num_at(at) { return __peek32(at + 4) }
+
+# One message: RTM_* plus RTM_NEW or RTM_DELETE. Returns 0 or an error.
+proc netlink_change(q, msg, len, type) {
+    if net_ready == 0 {
+        return 0 - EOPNOTSUPP
+    }
+    alloc what := type & -4
+    alloc gone := type & 3
+    alloc flags := __peek16(msg + 6)
+    alloc body := msg + NLMSG_HDR
+    alloc six := __peek8(body) == AF_INET6
+    if gone > RTM_DELETE {
+        # RTM_SETLINK: a new link that must be there
+        if type != RTM_LINK + 3 { return 0 - EOPNOTSUPP }
+        flags := flags & ~(NLM_CREATE | NLM_EXCLUSIVE)
+        gone := 0
+    }
+    net_acquire()
+    nl_words := 0
+    nl_where := 0
+    news_port := __peek32(q + NK_PORT)
+    news_seq := __peek64(q + NK_SEQ)
+    if (flags & NLM_ECHO) != 0 { news_echo := __peek64(q + NK_SOCK) }
+    alloc r := 0 - EOPNOTSUPP
+    if what == RTM_LINK {
+        r := gone ? link_delete(msg, len) : link_change(msg, len, flags, type != RTM_LINK)
+    } elif what == RTM_ADDR and len >= NLMSG_HDR + 8 {
+        if six { r := gone ? address6_delete(msg, len) : address6_new(msg, len, flags) } else { r := gone ? address4_delete(msg, len) : address4_new(msg, len, flags) }
+    } elif what == RTM_ROUTE and len >= NLMSG_HDR + 12 {
+        r := six ? route6_change(msg, len, flags, gone) : route4_change(msg, len, flags, gone)
+    } elif what == RTM_RULE and len >= NLMSG_HDR + 12 {
+        r := rule_change(msg, len, flags, gone)
+    } elif what == RTM_NEIGH and len >= NLMSG_HDR + 12 {
+        r := neighbour_change(msg, len, flags, gone)
+    } elif what == RTM_ADDR or what == RTM_ROUTE or what == RTM_RULE or what == RTM_NEIGH {
+        r := 0 - EINVAL
+    }
+    __poke64(q + NK_WORDS, nl_words)
+    __poke64(q + NK_WHERE, nl_where)
+    news_port := 0
+    news_seq := 0
+    news_echo := 0
+    lo_settle()
+    net_release()
+    return r
+}
+
+# === Cards ==================================================================
+
+# All cards that somebody has given this number at once, as in `ip link set group 5 down`.
+proc links_change(msg, len, group, gone) {
+    alloc card := iface_after(0)
+    alloc r := 0
+    alloc some := 0
+    if gone and group == 0 {
+        return 0 - EPERM
+    }
+    loop card != 0 and r == 0 {
+        alloc after := iface_after(card)
+        alloc f := Iface(iface_at(card))
+        if f.group == group {
+            some := 1
+            if gone {
+                r := f.tun == 0 ? 0 - EOPNOTSUPP : tun_delete(f)
+            } else {
+                r := link_apply(f, msg, len)
+            }
+        }
+        card := after
+    }
+    return gone and some == 0 ? 0 - ENODEV : r
+}
+
+proc link_delete(msg, len) {
+    alloc iface := nl_which_link(msg, len)
+    alloc group := nl_find(msg, len, 16, 27, 4)
+    if iface == 0 - EINVAL and group != 0 { return links_change(msg, len, num_at(group), 1) }
+    if iface < 0 {
+        return iface
+    }
+    alloc f := Iface(iface_at(iface))
+    if f.tun == 0 {
+        return 0 - EOPNOTSUPP
+    }
+    return tun_delete(f)
+}
+
+# `only` 1: it says that the card is there.
+proc link_change(msg, len, flags, only) {
+    alloc iface := nl_which_link(msg, len)
+    alloc group := nl_find(msg, len, 16, 27, 4)
+    if iface == 0 - EINVAL and only == 0 and len >= NLMSG_HDR + 16 and (flags & NLM_CREATE) == 0 {
+        return group != 0 ? links_change(msg, len, num_at(group), 0) : 0 - ENODEV
+    }
+    if iface == 0 - EINVAL or (iface < 0 and (flags & NLM_CREATE) == 0) {
+        return iface
+    }
+    if iface < 0 {
+        # Programs make them through /dev/net/tun. Of the other kinds there is none here.
+        alloc kind := nl_find(msg, len, 16, 18, 8)
+        if kind != 0 and __peek16(kind + 6) == 1 and __peek32(kind + 8) == 0x6E7574 {
+            return nl_says(0 - EOPNOTSUPP, "tun/tap creation via rtnetlink is not supported.")
+        }
+        return nl_says(0 - EOPNOTSUPP, "Unknown device type")
+    }
+    if (flags & NLM_EXCLUSIVE) != 0 {
+        return 0 - EEXIST
+    }
+    if (flags & NLM_REPLACE) != 0 and nl_find(msg, len, 16, 18, 4) != 0 {
+        return 0 - EOPNOTSUPP
+    }
+    return link_apply(iface_at(iface), msg, len)
+}
+
+proc link_apply(f, msg, len) {
+    f := Iface(f)
+    alloc told := 0
+    alloc r := 0
+    alloc mac := nl_find(msg, len, 16, 1, 1)
+    if mac != 0 { r := link_mac(f, mac + 4, __peek16(mac) - 4) }
+    alloc mtu := nl_find(msg, len, 16, 4, 4)
+    if mtu != 0 and r == 0 { r := link_mtu(f, num_at(mtu)) }
+    alloc group := nl_find(msg, len, 16, 27, 4)
+    if group != 0 and r == 0 {
+        f.group := num_at(group)
+        told := 1
+    }
+    if __peek32(msg + NLMSG_HDR + 4) != 0 and r == 0 {
+        alloc b := kcalloc(IFACE_NAME)
+        if b == 0 {
+            return NET_ENOBUFS
+        }
+        if nl_text(msg, len, 16, 3, b, IFACE_NAME) >= 0 { r := link_name(f, b) }
+        kfree(b)
+    }
+    alloc alias := nl_find(msg, len, 16, 20, 0)
+    if alias != 0 and r == 0 {
+        r := link_alias(f, alias + 4, __peek16(alias) - 4)
+        if r == 0 - ERANGE { nl_where := alias - msg }
+        told := 1
+    }
+    alloc change := __peek32(msg + NLMSG_HDR + 12)
+    alloc want := __peek32(msg + NLMSG_HDR + 8)
+    if r == 0 and (want != 0 or change != 0) {
+        if change == 0 { change := 0xFFFFFFFF }
+        if (change & IFF_UP) != 0 { r := link_switch(f, want & IFF_UP) }
+    }
+    alloc queue := nl_find(msg, len, 16, 13, 4)
+    if queue != 0 and r == 0 {
+        if num_at(queue) != f.queue {
+            f.queue := num_at(queue)
+            tell_link(f.number, 0)
+        }
+    }
+    alloc carrier := nl_find(msg, len, 16, 33, 1)
+    if carrier != 0 and r == 0 { r := link_carrier(f, __peek8(carrier + 4)) }
+    if told and r == 0 { tell_state(f) }
+    return r
+}
+
+proc link_switch(f, on) {
+    f := Iface(f)
+    if f.number == IFACE_LO and on == 0 {
+        return 0 - EOPNOTSUPP               # the machine cannot do without itself
+    }
+    return iface_switch(f.number, on != 0)
+}
+
+proc link_carrier(f, on) {
+    f := Iface(f)
+    return f.tun == 0 ? 0 - EOPNOTSUPP : iface_carry(f, on, 0)
+}
+
+# What somebody calls it besides its name. With nothing in it that is over.
+proc link_alias(f, at, n) {
+    f := Iface(f)
+    if n >= 256 {
+        return nl_says(0 - ERANGE, "Attribute failed policy validation")
+    }
+    alloc new := 0
+    if n > 0 {
+        new := kcalloc(n + 1)
+        if new == 0 { return 0 - ENOMEM }
+        __memcpy(new, at, n)
+    }
+    kfree(f.alias)
+    f.alias := new
+    return 0
+}
+
+proc iface_mtu_least(f) { return Iface(f).number == IFACE_LO ? 0 : 68 }
+
+proc iface_mtu_most(f) {
+    f := Iface(f)
+    if f.number == IFACE_LO { return 0x7FFFFFFF }
+    return f.tun == 0 ? IP_MTU : (f.maced ? 65521 : 65535)
+}
+
+# How long a packet through this card may be.
+proc link_mtu(f, mtu) {
+    f := Iface(f)
+    if mtu == f.mtu {
+        return 0
+    }
+    alloc least := iface_mtu_least(f)
+    alloc most := iface_mtu_most(f)
+    if to_int(mtu) < least { return nl_says(0 - EINVAL, "mtu less than device minimum") }
+    if mtu > most { return nl_says(0 - EINVAL, "mtu greater than device maximum") }
+    if f.number == IFACE_LO and mtu != LO_MTU {
+        return 0 - EOPNOTSUPP
+    }
+    f.mtu := mtu
+    way_forget()
+    tell_link(f.number, 0)
+    return 0
+}
+
+proc link_mac(f, mac, n) {
+    f := Iface(f)
+    if f.maced == 0 or f.tun == 0 {
+        return 0 - EOPNOTSUPP
+    }
+    if n < 6 {
+        return 0 - EINVAL
+    }
+    if (__peek8(mac) & 1) != 0 or (__peek32(mac) == 0 and __peek16(mac + 4) == 0) {
+        return 0 - EADDRNOTAVAIL
+    }
+    __memcpy(f.mac, mac, 6)
+    tell_link(f.number, 0)
+    return 0
+}
+
+# Another name for it, which can be one like "vpn%d".
+proc link_name(f, name) {
+    f := Iface(f)
+    if cstr_eq(name, f.name) {
+        return 0
+    }
+    alloc r := iface_name_ok(name) ? iface_name_fill(name) : 0 - EINVAL
+    if r < 0 {
+        return r
+    }
+    if iface_named(name) != 0 {
+        return 0 - EEXIST
+    }
+    # Much here is called eth0 and lo for good.
+    if f.tun == 0 {
+        return 0 - EOPNOTSUPP
+    }
+    # The addresses are called like the card, unless somebody has given them other names.
+    alloc a := a4_list
+    loop a != 0 {
+        if a.card == f.number and cstr_eq(a.label, f.name) { cstr_copy(a.label, name, IFACE_NAME) }
+        a := a.next
+    }
+    cstr_copy(f.name, name, IFACE_NAME)
+    tell_link(f.number, 0)
+    a := a4_list
+    loop a != 0 {
+        if a.card == f.number { tell_address4(a, RTM_ADDR) }
+        a := a.next
+    }
+    return 0
+}
+
+# === Addresses ==============================================================
+
+# How long an address is good, by IFA_CACHEINFO: 0, or that this makes no sense.
+proc address_times(at, out_prefer, out_until) {
+    alloc prefer := at == 0 ? 0xFFFFFFFF : __peek32(at + 4)
+    alloc valid := at == 0 ? 0xFFFFFFFF : __peek32(at + 8)
+    if valid == 0 or prefer > valid {
+        return 0 - EINVAL
+    }
+    __poke64(out_prefer, nd_until(prefer))
+    __poke64(out_until, nd_until(valid))
+    return 0
+}
+
+alloc set_prefer       := 0
+alloc set_until        := 0
+
+# The settings have nothing to do with it any more.
+proc address_takes_over(a) {
+    a := Addr4(a)
+    if a.settings != 0 {
+        a.settings := 0
+        net_hands_off := 1
+        alloc r := r4_main.first
+        loop r != 0 {
+            r.settings := 0
+            r := r.next
+        }
+    }
+    return 0
+}
+
+# A program has given a card this address. If it is the network card, and the settings had none
+# for it so far, then from now on the program looks after it.
+proc address_is_there(a) {
+    a4_begin(a)
+    if Addr4(a).card != NET_IFACE {
+        return 0
+    }
+    alloc other := a4_list
+    loop other != 0 {
+        if other.settings != 0 { return 0 }
+        other := other.next
+    }
+    net_hands_off := 1
+    return 0
+}
+
+proc address4_new(msg, len, flags) {
+    alloc body := msg + NLMSG_HDR
+    alloc bits := __peek8(body + 1)
+    alloc local := nl_find(msg, len, 8, 2, 4)
+    if bits > 32 {
+        return nl_says(0 - EINVAL, "ipv4: Invalid prefix length")
+    }
+    if local == 0 {
+        return nl_says(0 - EINVAL, "ipv4: Local address is not supplied")
+    }
+    alloc card := __peek32(body + 4)
+    if iface_is(card) == 0 {
+        return nl_says(0 - ENODEV, "ipv4: Device not found")
+    }
+    alloc r := address_times(nl_find(msg, len, 8, 6, 16), __addr(set_prefer), __addr(set_until))
+    if r < 0 {
+        return nl_says(r, "ipv4: address lifetime invalid")
+    }
+    alloc ip := get_be32(local + 4)
+    alloc peer := nl_find(msg, len, 8, 1, 4)
+    alloc everybody := nl_find(msg, len, 8, 4, 4)
+    alloc said := nl_find(msg, len, 8, 8, 4)
+    alloc metric := nl_find(msg, len, 8, 9, 4)
+    alloc name := kcalloc(IFACE_NAME)
+    if name == 0 {
+        return NET_ENOBUFS
+    }
+    alloc named := nl_text(msg, len, 8, 3, name, IFACE_NAME) >= 0
+    alloc to := peer == 0 ? ip : get_be32(peer + 4)
+    alloc a := Addr4(a4_add(card, ip, to, bits, everybody == 0 ? 0 : get_be32(everybody + 4), __peek8(body + 3), named ? name : 0))
+    kfree(name)
+    alloc bits_said := said == 0 ? __peek8(body + 2) : num_at(said)
+    if a == 0 - EEXIST {
+        # It is there: only how long it is good can change.
+        if (flags & NLM_EXCLUSIVE) != 0 or (flags & NLM_REPLACE) == 0 {
+            return nl_says(0 - EEXIST, "ipv4: Address already assigned")
+        }
+        a := a4_list
+        loop a.card != card or a.ip != ip or a.bits != bits { a := a.next }
+        address_takes_over(a)
+        a.prefer := set_prefer
+        a.until := set_until
+        if metric != 0 { a4_metric(a, num_at(metric)) }
+        return tell_address4(a, RTM_ADDR)
+    }
+    if a < 0 {
+        return a
+    }
+    a.prefer := set_prefer
+    a.until := set_until
+    a.flags := a.flags | (bits_said & A4_NO_ROUTE)
+    if metric != 0 { a.metric := num_at(metric) }
+    return address_is_there(a)
+}
+
+# Its route gets another metric.
+proc a4_metric(a, metric) {
+    a := Addr4(a)
+    if a.metric == metric {
+        return 0
+    }
+    alloc net := a.peer & a.mask
+    alloc r := r4_main.first
+    alloc old := a.metric
+    a.metric := metric
+    if (a.flags & A4_SECOND) == 0 { r4_address_on(a, 0) }
+    loop r != 0 {
+        alloc after := r.next
+        if r.net == net and r.bits == a.bits and r.made == MADE_KERNEL and r.card == a.card and r.metric == old { r4_gone(r4_main, r) }
+        r := Route4(after)
+    }
+    return 0
+}
+
+# Each thing that the message says about it has to be so.
+proc address4_delete(msg, len) {
+    alloc body := msg + NLMSG_HDR
+    alloc card := __peek32(body + 4)
+    if iface_is(card) == 0 {
+        return nl_says(0 - ENODEV, "ipv4: Device not found")
+    }
+    alloc local := nl_find(msg, len, 8, 2, 4)
+    alloc peer := nl_find(msg, len, 8, 1, 4)
+    alloc label := kcalloc(IFACE_NAME)
+    if label == 0 {
+        return NET_ENOBUFS
+    }
+    alloc named := nl_text(msg, len, 8, 3, label, IFACE_NAME) >= 0
+    alloc a := a4_list
+    loop a != 0 {
+        alloc its := a.card == card
+        if local != 0 { its := its and a.ip == get_be32(local + 4) }
+        if named { its := its and cstr_eq(a.label, label) != 0 }
+        if peer != 0 { its := its and a.bits == __peek8(body + 1) and ((a.peer ^ get_be32(peer + 4)) & a.mask) == 0 }
+        if its { break }
+        a := a.next
+    }
+    kfree(label)
+    if a == 0 {
+        return nl_says(0 - EADDRNOTAVAIL, "ipv4: Address not found")
+    }
+    if a.card == IFACE_LO and a.ip == 0x7F000001 {
+        return 0 - EOPNOTSUPP
+    }
+    address_takes_over(a)
+    a4_drop(a)
+    return 0
+}
+
+# --- With IPv6 --------------------------------------------------------------
+
+# The address in a message, or 0.
+proc address6_in(msg, len) {
+    alloc at := nl_find(msg, len, 8, 2, 16)
+    if at == 0 { at := nl_find(msg, len, 8, 1, 16) }
+    return at == 0 ? 0 : at + 4
+}
+
+proc address6_new(msg, len, flags) {
+    alloc body := msg + NLMSG_HDR
+    alloc a := address6_in(msg, len)
+    if a == 0 {
+        return 0 - EINVAL
+    }
+    alloc said := nl_find(msg, len, 8, 8, 4)
+    alloc metric := nl_find(msg, len, 8, 9, 4)
+    alloc peer := nl_find(msg, len, 8, 1, 16)
+    peer := peer == 0 or addr_same(peer + 4, a) ? 0 : peer + 4
+    alloc r := address_times(nl_find(msg, len, 8, 6, 16), __addr(set_prefer), __addr(set_until))
+    if r < 0 {
+        return r
+    }
+    return address6_set(__peek32(body + 4), a, peer, __peek8(body + 1), said == 0 ? __peek8(body + 2) : num_at(said), metric == 0 ? 0 : num_at(metric), flags)
+}
+
+# With set_prefer and set_until. `peer` is 0 or who is at the other end.
+proc address6_set(card, a, peer, bits, said, metric, flags) {
+    if bits > 128 {
+        return nl_says(0 - EINVAL, "ipv6: Invalid prefix length")
+    }
+    if iface_is(card) == 0 {
+        return nl_says(0 - ENODEV, "ipv6: Unable to find the interface")
+    }
+    if iface_has6(card) == 0 {
+        return 0 - EACCES
+    }
+    if __peek8(a) == 0xFF {
+        return nl_says(0 - EADDRNOTAVAIL, "ipv6: Cannot assign multicast address without \"IFA_F_MCAUTOJOIN\" flag")
+    }
+    if addr_is_none(a) or addr_is_v4(a) or addr_same(a, ip6_self) {
+        return nl_says(0 - EADDRNOTAVAIL, "ipv6: Invalid address")
+    }
+    alloc e := a6_find_at(a, card)
+    if e != 0 {
+        if (flags & NLM_EXCLUSIVE) != 0 or (flags & NLM_REPLACE) == 0 {
+            return nl_says(0 - EEXIST, "ipv6: address already assigned")
+        }
+        __poke64(e + A6_PREFER, set_prefer)
+        __poke64(e + A6_UNTIL, set_until)
+        alloc another := peer != 0 and addr_same(e + A6_PEER, peer) == 0
+        if another {
+            rt6_peer_off(e)
+            addr_copy(e + A6_PEER, peer)
+        }
+        tell_address6(e, RTM_ADDR)
+        return another ? rt6_peer_on(e) : 0
+    }
+    e := a6_add_at(card, a, bits, FROM_PROGRAM, set_until, set_prefer, said & IFA_UNASKED)
+    if e == 0 {
+        return NET_ENOBUFS
+    }
+    __poke64(e + A6_FLAGS, said & (A4_NO_ROUTE | IFA_UNASKED))
+    __poke64(e + A6_METRIC, metric)
+    if peer != 0 { addr_copy(e + A6_PEER, peer) }
+    rt6_groups_on(card)
+    a6_begin(e)
+    return 0
+}
+
+proc address6_delete(msg, len) {
+    alloc a := address6_in(msg, len)
+    alloc card := __peek32(msg + NLMSG_HDR + 4)
+    if a == 0 {
+        return 0 - EINVAL
+    }
+    return address6_gone(card, a, __peek8(msg + NLMSG_HDR + 1))
+}
+
+proc address6_gone(card, a, bits) {
+    if bits > 128 {
+        return nl_says(0 - EINVAL, "ipv6: Invalid prefix length")
+    }
+    if iface_is(card) == 0 {
+        return nl_says(0 - ENODEV, "ipv6: Unable to find the interface")
+    }
+    alloc e := a6_find_at(a, card)
+    if e != 0 { if __peek64(e + A6_BITS) != bits { e := 0 } }
+    if e == 0 {
+        return nl_says(0 - EADDRNOTAVAIL, "ipv6: address not found")
+    }
+    a6_drop(e)
+    return 0
+}
+
+# === Routes =================================================================
+
+# What a message or an ioctl says about a route, for IPv4 or IPv6. -1 is what it does not
+# say.
+alloc Wish := __layout({
+    table: 8, bits: 8, kind: 8, scope: 8, made: 8, flags: 8,
+    net: [1, 16], hop: [1, 16], from: [1, 16],
+    has_hop: 8, has_from: 8,
+    card: 8, metric: 8, mtu: 8
+})
+
+proc wish_new() {
+    alloc w := Wish(kcalloc(__sizeof(Wish)))
+    if w != 0 {
+        w.table := R4_MAIN
+        w.metric := -1
+        w.scope := -1
+        w.kind := GOES_ON
+    }
+    return w
+}
+
+# From a message. Returns 0 or an error.
+proc wish_read(w, msg, len, six) {
+    w := Wish(w)
+    alloc body := msg + NLMSG_HDR
+    alloc size := six ? 16 : 4
+    w.bits := __peek8(body + 1)
+    if w.bits > size * 8 { return nl_says(0 - EINVAL, "Invalid prefix length") }
+    if __peek8(body + 2) != 0 { return 0 - EINVAL }
+    w.table := __peek8(body + 4)
+    alloc at := nl_find(msg, len, 12, 15, 4)
+    if at != 0 { w.table := num_at(at) }
+    if w.table == 0 { w.table := R4_MAIN }
+    w.made := __peek8(body + 5)
+    w.scope := __peek8(body + 6)
+    w.kind := __peek8(body + 7)
+    w.flags := __peek32(body + 8)
+    at := nl_find(msg, len, 12, 1, size)
+    if at != 0 { wish_addr(w.net, at + 4, six) }
+    at := nl_find(msg, len, 12, 5, size)
+    if at != 0 {
+        wish_addr(w.hop, at + 4, six)
+        w.has_hop := six ? addr_is_none(at + 4) == 0 : __peek32(at + 4) != 0
+    }
+    at := nl_find(msg, len, 12, 7, size)
+    if at != 0 {
+        wish_addr(w.from, at + 4, six)
+        w.has_from := 1
+    }
+    at := nl_find(msg, len, 12, 4, 4)
+    if at != 0 { w.card := num_at(at) }
+    at := nl_find(msg, len, 12, 6, 4)
+    if at != 0 { w.metric := num_at(at) }
+    if nl_find(msg, len, 12, 9, 8) != 0 or nl_find(msg, len, 12, 30, 4) != 0 {
+        return 0 - EOPNOTSUPP               # several ways at once
+    }
+    at := nl_find(msg, len, 12, 8, 4)
+    if at != 0 { w.mtu := nested_num(at, 2) }
+    return 0
+}
+
+proc wish_addr(to, at, six) { return six ? addr_copy(to, at) : addr_set_v4(to, get_be32(at)) }
+
+# The number of attribute `type` in the ones that are inside the one at `at`, or 0.
+proc nested_num(at, type) {
+    alloc end := at + __peek16(at)
+    at += 4
+    loop end - at >= 8 {
+        alloc n := __peek16(at)
+        if n < 4 or n > end - at { return 0 }
+        if (__peek16(at + 2) & 0x3FFF) == type and n >= 8 { return num_at(at) }
+        at += (n + 3) & (-4)
+    }
+    return 0
+}
+
+proc route4_change(msg, len, flags, gone) {
+    alloc w := Wish(wish_new())
+    if w == 0 {
+        return NET_ENOBUFS
+    }
+    alloc r := wish_read(w, msg, len, 0)
+    if r == 0 { r := gone ? route4_delete(w) : route4_new(w, flags) }
+    kfree(w)
+    return r
+}
+
+# Whether this is a route that a wish means: whatever the wish says about it is so.
+proc route4_is(r, w) {
+    r := Route4(r)
+    w := Wish(w)
+    if r.bits != w.bits or r.net != addr_v4(w.net) { return 0 }
+    if w.metric >= 0 and w.metric != 0 and r.metric != w.metric { return 0 }
+    if w.kind != 0 and r.kind != w.kind { return 0 }
+    if w.scope != 255 and w.scope >= 0 and r.scope != w.scope { return 0 }
+    if w.made != 0 and r.made != w.made { return 0 }
+    if w.has_from and r.from_ip != addr_v4(w.from) { return 0 }
+    if w.has_hop and r.hop != addr_v4(w.hop) { return 0 }
+    return w.card == 0 or r.card == w.card
+}
+
+proc route4_delete(w) {
+    w := Wish(w)
+    alloc t := Table4(r4_table(w.table, 0))
+    if t == 0 {
+        return nl_says(0 - ESRCH, "FIB table does not exist")
+    }
+    if (addr_v4(w.net) & ~mask_of(w.bits) & 0xFFFFFFFF) != 0 {
+        return nl_says(0 - EINVAL, "Invalid prefix for given prefix length")
+    }
+    alloc r := t.shown
+    loop r != 0 {
+        if route4_is(r, w) {
+            r4_gone(t, r)
+            return 0
+        }
+        r := r.later
+    }
+    return 0 - ESRCH
+}
+
+# The card and the scope of the router in a wish, or an error. The router has to be right on
+# a line that we are at.
+proc route4_hop(w) {
+    w := Wish(w)
+    alloc hop := addr_v4(w.hop)
+    if w.scope >= SCOPE_LINK {
+        return 0 - EINVAL
+    }
+    if (w.flags & NEXT_ON_LINE) != 0 {
+        if __lsr(hop, 28) >= 14 or net_is_ours(hop) { return 0 - EINVAL }
+        if iface_is(w.card) == 0 { return 0 - ENODEV }
+        return iface_is_up(w.card) ? w.card : 0 - ENETDOWN
+    }
+    alloc r := Route4(0)
+    if w.table != R4_MAIN and r4_table(w.table, 0) != 0 { r := Route4(r4_in(r4_table(w.table, 0), hop, w.card, 1)) }
+    if r == 0 { r := Route4(r4_in(r4_local, hop, w.card, 1)) }
+    if r == 0 { r := Route4(r4_in(r4_main, hop, w.card, 1)) }
+    if r == 0 {
+        # As on Linux a card without a network leads to every router that is named with it.
+        if w.card != 0 and a4_of(w.card) != 0 and iface_mac_len(w.card) == 0 and iface_is_up(w.card) { return w.card }
+        return nl_says(0 - ENETUNREACH, "Nexthop has invalid gateway")
+    }
+    # One that is this machine itself says that they are right on the line of its address.
+    return r.kind > GOES_HERE ? nl_says(0 - EINVAL, "Nexthop has invalid gateway") : r.card
+}
+
+proc route4_new(w, flags) {
+    w := Wish(w)
+    alloc net := addr_v4(w.net)
+    if w.kind == 0 or w.kind > GOES_BACK or w.scope == 255 {
+        return 0 - EINVAL
+    }
+    if (net & ~mask_of(w.bits) & 0xFFFFFFFF) != 0 {
+        return nl_says(0 - EINVAL, "Invalid prefix for given prefix length")
+    }
+    if w.kind == GOES_HERE or w.kind == GOES_ALL {
+        return 0 - EOPNOTSUPP               # only addresses make those
+    }
+    if w.kind == 4 or w.kind == 5 {
+        return 0 - EINVAL
+    }
+    if w.kind > GOES_ALL {
+        if w.has_hop or w.card != 0 { return 0 - EINVAL }
+    } elif w.has_hop {
+        alloc card := route4_hop(w)
+        if card < 0 { return card }
+        w.card := card
+    } else {
+        if (w.flags & NEXT_ON_LINE) != 0 { return 0 - EINVAL }
+        if iface_is(w.card) == 0 { return 0 - ENODEV }
+        if iface_is_up(w.card) == 0 { return nl_says(0 - ENETDOWN, "Device for nexthop is not up") }
+    }
+    if w.has_from and net_is_ours(addr_v4(w.from)) == 0 {
+        return nl_says(0 - EINVAL, "Invalid prefsrc address")
+    }
+    if r4_many >= R4_MOST {
+        return NET_ENOBUFS
+    }
+    alloc metric := w.metric < 0 ? 0 : w.metric
+    alloc t := Table4(r4_table(w.table, (flags & NLM_CREATE) != 0))
+    if t == 0 {
+        return (flags & NLM_CREATE) != 0 ? NET_ENOBUFS : 0 - ENOENT
+    }
+    alloc r := Route4(r4_new(w.kind, net, w.bits, w.card, w.scope, w.made))
+    if r == 0 {
+        return NET_ENOBUFS
+    }
+    r.metric := metric
+    r.hop := w.has_hop ? addr_v4(w.hop) : 0
+    r.direct := w.has_hop and net_is_ours(r.hop)
+    r.mtu := w.mtu
+    r.flags := w.flags & NEXT_ON_LINE
+    if w.has_from { r4_set_from(r, addr_v4(w.from)) }
+    # Is there one for the same network with the same metric?
+    alloc old := t.first
+    alloc same := Route4(0)
+    alloc first := Route4(0)
+    loop old != 0 {
+        if old.bits == r.bits and old.net == r.net and old.metric == metric {
+            if first == 0 { first := old }
+            if old.kind == r.kind and old.scope == r.scope and old.made == r.made and old.hop == r.hop and old.card == r.card and old.from_ip == r.from_ip and old.mtu == r.mtu { same := old }
+        }
+        old := old.next
+    }
+    if first != 0 {
+        alloc bad := 0
+        if (flags & NLM_EXCLUSIVE) != 0 {
+            bad := 0 - EEXIST
+        } elif (flags & NLM_REPLACE) != 0 {
+            if same != 0 {
+                bad := same == first ? 1 : 0 - EEXIST
+            } else {
+                r.settings := 0
+                r4_join(t, r, 1)
+                r4_drop(t, first)
+                tell_route4(t, r, RTM_ROUTE)
+                return 0
+            }
+        } elif same != 0 {
+            bad := 0 - EEXIST
+        }
+        if bad != 0 {
+            kfree(r)
+            return bad == 1 ? 0 : bad
+        }
+    } elif (flags & NLM_CREATE) == 0 {
+        kfree(r)
+        return 0 - ENOENT
+    }
+    r4_join(t, r, (flags & NLM_APPEND) == 0)
+    tell_route4(t, r, RTM_ROUTE)
+    return 0
+}
+
+# --- With IPv6 --------------------------------------------------------------
+
+proc route6_change(msg, len, flags, gone) {
+    alloc w := Wish(wish_new())
+    if w == 0 {
+        return NET_ENOBUFS
+    }
+    alloc r := wish_read(w, msg, len, 1)
+    if r == 0 { ip6_cut(w.net, w.bits) }
+    if r == 0 { r := gone ? route6_delete(w) : route6_new(w, flags) }
+    kfree(w)
+    return r
+}
+
+proc route6_delete(w) {
+    w := Wish(w)
+    alloc t := Table6(rt6_table(w.table, 0))
+    alloc r := Route6(t == 0 ? 0 : t.first)
+    loop r != 0 {
+        alloc its := r.bits == w.bits and addr_same(r.net, w.net)
+        if w.metric > 0 and r.metric != w.metric { its := 0 }
+        if w.made != 0 and r.made != w.made { its := 0 }
+        if w.has_hop { if r.has_hop == 0 or addr_same(r.hop, w.hop) == 0 { its := 0 } }
+        if w.card != 0 and r.card != w.card { its := 0 }
+        if its {
+            rt6_gone(t, r)
+            return 0
+        }
+        r := r.next
+    }
+    if w.table == R4_MAIN and (w.card == 0 or w.card == NET_IFACE) and net_present != 0 { return nd_unroute(w.net, w.bits, w.has_hop ? w.hop : 0, w.metric) }
+    return 0 - ESRCH
+}
+
+proc route6_new(w, flags) {
+    w := Wish(w)
+    if w.kind == GOES_HERE or w.kind == GOES_ALL or w.kind == 4 {
+        return 0 - EOPNOTSUPP
+    }
+    if w.kind > GOES_BACK {
+        return 0 - EINVAL
+    }
+    if w.kind > GOES_ALL {
+        w.card := IFACE_LO
+    } elif w.has_hop and w.card == 0 {
+        # Who only says where the router is wants the card that leads there.
+        if ip6_is_link_local(w.hop) { return nl_says(0 - EINVAL, "Egress device not specified") }
+        if ip6_is_ours(w.hop) { return nl_says(0 - EINVAL, "Gateway can not be a local address") }
+        if rt6_look(w.hop, 0) < 0 { return 0 - EHOSTUNREACH }
+        if to6_hop != w.hop { return 0 - EHOSTUNREACH }
+        w.card := to6_card
+    } elif w.card == 0 or iface_is(w.card) == 0 {
+        return 0 - ENODEV
+    } elif w.has_hop {
+        if ip6_is_ours(w.hop) { return nl_says(0 - EINVAL, "Gateway can not be a local address") }
+        if ip6_is_link_local(w.hop) == 0 and (w.flags & NEXT_ON_LINE) == 0 {
+            if rt6_look(w.hop, w.card) < 0 { return 0 - EHOSTUNREACH }
+            if to6_hop != w.hop { return 0 - EHOSTUNREACH }
+        }
+    }
+    if iface_has6(w.card) == 0 {
+        return 0 - EACCES
+    }
+    if iface_is_up(w.card) == 0 {
+        return 0 - ENETDOWN
+    }
+    if w.has_from and ip6_is_ours(w.from) == 0 {
+        return 0 - EINVAL
+    }
+    if rt6_many >= R4_MOST {
+        return NET_ENOBUFS
+    }
+    alloc t := Table6(rt6_table(w.table, 1))
+    if t == 0 {
+        return NET_ENOBUFS
+    }
+    alloc metric := w.metric <= 0 ? METRIC_FAR : w.metric
+    alloc r := t.first
+    loop r != 0 {
+        if r.bits == w.bits and r.metric == metric and addr_same(r.net, w.net) { break }
+        r := r.next
+    }
+    if r != 0 and (flags & NLM_EXCLUSIVE) != 0 {
+        return 0 - EEXIST
+    }
+    if r == 0 and (flags & NLM_CREATE) == 0 and (flags & NLM_REPLACE) != 0 {
+        return 0 - ENOENT
+    }
+    alloc new := Route6(rt6_new(w.kind, w.net, w.bits, w.card, metric, w.made))
+    if new == 0 {
+        return NET_ENOBUFS
+    }
+    if w.has_hop {
+        addr_copy(new.hop, w.hop)
+        new.has_hop := 1
+    }
+    if w.has_from {
+        addr_copy(new.from, w.from)
+        new.has_from := 1
+    }
+    new.mtu := w.mtu
+    new.flags := w.flags & NEXT_ON_LINE
+    if r != 0 and (flags & NLM_REPLACE) != 0 { rt6_drop(t, r) }
+    rt6_join(t, new)
+    tell_route6(t, new, RTM_ROUTE)
+    return 0
+}
+
+# === Rules ==================================================================
+
+proc rule_change(msg, len, flags, gone) {
+    alloc body := msg + NLMSG_HDR
+    alloc six := __peek8(body) == AF_INET6
+    if six == 0 and __peek8(body) != AF_INET {
+        return 0 - EAFNOSUPPORT
+    }
+    alloc u := Rule(kcalloc(__sizeof(Rule)))
+    if u == 0 {
+        return NET_ENOBUFS
+    }
+    alloc r := rule_read(u, msg, len, six)
+    if r == 0 and gone == 0 {
+        alloc order := nl_find(msg, len, 12, 6, 4)
+        r := rule_add(u, order != 0, flags)
+        if r == 0 { return 0 }                  # it is one of them now
+    } elif r == 0 {
+        r := rule_delete(u, msg, len)
+    }
+    kfree(u)
+    return r
+}
+
+# What a message says about a rule.
+proc rule_read(u, msg, len, six) {
+    u := Rule(u)
+    alloc body := msg + NLMSG_HDR
+    alloc size := six ? 16 : 4
+    alloc more := six ? 0 : 96
+    u.six := six
+    u.tos := __peek8(body + 3)
+    u.table := __peek8(body + 4)
+    u.action := __peek8(body + 7)
+    u.others := (__peek32(body + 8) & 2) != 0
+    alloc at := nl_find(msg, len, 12, 15, 4)
+    if at != 0 { u.table := num_at(at) }
+    alloc bits := __peek8(body + 1)
+    at := nl_find(msg, len, 12, 1, size)
+    if bits > size * 8 or __peek8(body + 2) > size * 8 { return 0 - EINVAL }
+    if bits != 0 {
+        if at == 0 { return 0 - EINVAL }
+        wish_addr(u.to, at + 4, six)
+        u.to_bits := bits + more
+    }
+    bits := __peek8(body + 2)
+    at := nl_find(msg, len, 12, 2, size)
+    if bits != 0 {
+        if at == 0 { return 0 - EINVAL }
+        wish_addr(u.from, at + 4, six)
+        u.from_bits := bits + more
+    }
+    at := nl_find(msg, len, 12, 6, 4)
+    if at != 0 { u.order := num_at(at) }
+    at := nl_find(msg, len, 12, 10, 4)
+    if at != 0 {
+        u.mark := num_at(at)
+        u.mask := 0xFFFFFFFF
+    }
+    at := nl_find(msg, len, 12, 16, 4)
+    if at != 0 { u.mask := num_at(at) }
+    at := nl_find(msg, len, 12, 21, 1)
+    if at != 0 { u.made := __peek8(at + 4) }
+    at := nl_find(msg, len, 12, 14, 4)
+    u.least := at == 0 ? -1 : to_int(num_at(at))
+    at := nl_find(msg, len, 12, 4, 4)
+    if at != 0 { u.goto := num_at(at) }
+    u.user := -1
+    u.user_last := -1
+    at := nl_find(msg, len, 12, 20, 8)
+    if at != 0 {
+        u.user := num_at(at)
+        u.user_last := num_at(at + 4)
+        if u.user > u.user_last { return 0 - EINVAL }
+    }
+    nl_text(msg, len, 12, 3, u.came, IFACE_NAME)
+    nl_text(msg, len, 12, 17, u.card, IFACE_NAME)
+    return 0
+}
+
+proc rule_add(u, ordered, flags) {
+    u := Rule(u)
+    if u.action == 0 or (u.action > RULE_NOTHING and u.action < RULE_NOWHERE) or u.action > RULE_FORBIDDEN {
+        return 0 - EINVAL
+    }
+    if u.action == RULE_GOTO and u.goto <= u.order {
+        return nl_says(0 - EINVAL, "Backward goto not supported")
+    }
+    alloc o := rules_list
+    if ordered == 0 {
+        # Before the second of those that are there.
+        alloc seen := 0
+        loop o != 0 {
+            if o.six == u.six {
+                seen += 1
+                if seen == 2 {
+                    u.order := max2(o.order - 1, 0)
+                    break
+                }
+            }
+            o := o.next
+        }
+    }
+    o := rules_list
+    loop o != 0 {
+        if (flags & NLM_EXCLUSIVE) != 0 and rule_same(o, u) { return 0 - EEXIST }
+        o := o.next
+    }
+    if u.action == RULE_TABLE and u.table == 0 {
+        if u.six { return nl_says(0 - EINVAL, "Invalid table") }
+        # Any that is not there yet.
+        u.table := 1
+        loop r4_table(u.table, 0) != 0 { u.table := u.table + 1 }
+    }
+    if u.action == RULE_TABLE {
+        if (u.six ? rt6_table(u.table, 1) : r4_table(u.table, 1)) == 0 { return NET_ENOBUFS }
+    }
+    rules_touched := 1
+    rule_join(u)
+    return tell_rule(u, RTM_RULE)
+}
+
+# Linux does not look at whether one is for all others.
+proc rule_same(a, b) {
+    a := Rule(a)
+    b := Rule(b)
+    if a.six != b.six or a.order != b.order or a.table != b.table or a.action != b.action or a.made != b.made or a.tos != b.tos { return 0 }
+    if a.mark != b.mark or a.mask != b.mask or a.user != b.user or a.user_last != b.user_last or to_int(a.least) != to_int(b.least) { return 0 }
+    if a.to_bits != b.to_bits or a.from_bits != b.from_bits or cstr_eq(a.card, b.card) == 0 or cstr_eq(a.came, b.came) == 0 { return 0 }
+    return addr_same(a.to, b.to) and addr_same(a.from, b.from)
+}
+
+# The first that is as the message says.
+proc rule_delete(u, msg, len) {
+    u := Rule(u)
+    alloc o := rules_list
+    loop o != 0 {
+        alloc its := o.six == u.six
+        if u.action != 0 and o.action != u.action { its := 0 }
+        if u.table != 0 and o.table != u.table { its := 0 }
+        if nl_find(msg, len, 12, 6, 4) != 0 and o.order != u.order { its := 0 }
+        if u.mark != 0 and o.mark != u.mark { its := 0 }
+        if nl_find(msg, len, 12, 16, 4) != 0 and o.mask != u.mask { its := 0 }
+        if u.tos != 0 and o.tos != u.tos { its := 0 }
+        if u.least >= 0 and to_int(o.least) != u.least { its := 0 }
+        if __peek8(u.card) != 0 and cstr_eq(o.card, u.card) == 0 { its := 0 }
+        if __peek8(u.came) != 0 and cstr_eq(o.came, u.came) == 0 { its := 0 }
+        if u.user >= 0 and (o.user != u.user or o.user_last != u.user_last) { its := 0 }
+        if u.to_bits != 0 and (o.to_bits != u.to_bits or addr_same(o.to, u.to) == 0) { its := 0 }
+        if u.from_bits != 0 and (o.from_bits != u.from_bits or addr_same(o.from, u.from) == 0) { its := 0 }
+        if its {
+            if o.order == 0 and o.table == R4_LOCAL { return 0 - EOPNOTSUPP }  # we would not know ourselves
+            rules_touched := 1
+            tell_rule(o, RTM_RULE + RTM_DELETE)
+            return rule_drop(o)
+        }
+        o := o.next
+    }
+    return 0 - ENOENT
+}
+
+# === Neighbours =============================================================
+
+# Who sets one by hand has one that stays until it is taken away.
+proc neighbour_change(msg, len, flags, gone) {
+    alloc body := msg + NLMSG_HDR
+    alloc six := __peek8(body) == AF_INET6
+    alloc card := __peek32(body + 4)
+    alloc at := nl_find(msg, len, 12, 1, six ? 16 : 4)
+    if at == 0 {
+        return nl_says(0 - EINVAL, "Network address not specified")
+    }
+    if iface_is(card) == 0 {
+        return 0 - ENODEV
+    }
+    if card == IFACE_LO { return 0 - EINVAL }
+    alloc some := iface_mac_len(card) == 0      # everybody is at the other end of it
+    alloc mac := nl_find(msg, len, 12, 2, 0)
+    if some {
+        __memset(nd_scratch, 0, 16)
+        mac := nd_scratch - 4
+    } elif mac != 0 and __peek16(mac) < 10 {
+        return nl_says(0 - EINVAL, "Invalid link address")
+    }
+    alloc state := __peek16(body + 8)
+    alloc ip := six ? 0 : get_be32(at + 4)
+    alloc e := six ? n6_find(at + 4, card) : arp_find(ip, card)
+    if gone {
+        if e == 0 { return 0 - ENOENT }
+        if six { n6_fail(e) } else { arp_fail(e) }
+        return 0
+    }
+    if e == 0 and (flags & NLM_CREATE) == 0 { return 0 - ENOENT }
+    if e != 0 and (flags & NLM_EXCLUSIVE) != 0 { return 0 - EEXIST }
+    if mac == 0 {
+        return e == 0 and state != 0 ? nl_says(0 - EINVAL, "No link layer address given") : 0
+    }
+    if six {
+        if e == 0 { e := n6_new(at + 4, card) }
+        __memset(e + N6_MAC, 0, 6)              # so that it is told, once
+        n6_learned(e, mac + 4, 1)
+        if (state & NUD_PERMANENT) != 0 { __poke64(e + N6_AT, ND_FOREVER) }
+        tell_neigh6(e, RTM_NEIGH)
+        return 0
+    }
+    if some and e == 0 {
+        # As on Linux there is one entry for all of them.
+        ip := 0
+        e := arp_find(0, card)
+    }
+    if e == 0 { e := arp_new(ip, card) }
+    arp_known(e, mac + 4, (state & NUD_PERMANENT) != 0 ? ND_FOREVER : pit_ticks + ARP_KEEP_TICKS)
+    return 0
+}

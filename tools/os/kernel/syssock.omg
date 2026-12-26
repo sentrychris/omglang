@@ -23,10 +23,11 @@ alloc AF_UNSPEC         := 0
 alloc AF_INET           := 2
 alloc AF_INET6          := 10
 
-# At the end of the program's buffer: an address, and the port in the 8 bytes
-# behind it.
+# At the end of the program's buffer: an address, and in the 8 bytes each behind it the port,
+# and the card if the address only means something on the line there.
 alloc SOCK_ADDR         := 4064
 alloc SOCK_PORT         := 4080
+alloc SOCK_SCOPE        := 4088
 
 alloc MSG_DONTWAIT      := 64
 
@@ -110,8 +111,8 @@ proc sock_bring(p, uva, how) {
     return uvm_bring(__peek64(p + P_AS), uva, how)
 }
 
-# Read a struct sockaddr_in or sockaddr_in6 to SOCK_ADDR and SOCK_PORT. With `any`
-# an IPv6 socket takes the first kind too. Returns 0 or an error.
+# Read a struct sockaddr_in or sockaddr_in6 to SOCK_ADDR, SOCK_PORT and SOCK_SCOPE. With
+# `any` an IPv6 socket takes the first kind too. Returns 0 or an error.
 proc sock_addr_get(p, d, uaddr, len, any) {
     alloc buf := __peek64(p + P_BUF)
     alloc addr := buf + SOCK_ADDR
@@ -124,6 +125,7 @@ proc sock_addr_get(p, d, uaddr, len, any) {
     }
     alloc family := __peek16(buf)
     __poke64(buf + SOCK_PORT, get_be16(buf + 2))
+    __poke64(buf + SOCK_SCOPE, 0)
     if sock_is_six(d) and (family != AF_INET or any == 0) {
         if len < 24 {
             return 0 - EINVAL
@@ -132,16 +134,7 @@ proc sock_addr_get(p, d, uaddr, len, any) {
             return 0 - EAFNOSUPPORT
         }
         addr_copy(addr, buf + 8)
-        alloc card := __peek32(buf + 24)
-        if ip6_is_link_local(addr) and card != NET_IFACE {
-            return 0 - EINVAL               # every network has these addresses
-        }
-        if addr6_needs_card(addr) and card != NET_IFACE {
-            # Only to send to a group there is a usual one. A stream has no groups
-            # anyway, and whoever wanted one says so.
-            if any == 0 and sock_is_stream(d) == 0 { return 0 - EINVAL }
-            if card != 0 { return 0 - ENETUNREACH }
-        }
+        if len >= 28 and addr6_needs_card(addr) { __poke64(buf + SOCK_SCOPE, __peek32(buf + 24)) }
         return 0
     }
     if len < 16 {
@@ -169,8 +162,29 @@ proc sock_addr_self(p, d, addr) {
     return 0
 }
 
-# Give the program an address, if it wants one, cut to the room it has.
-proc sock_addr_put(p, d, uaddr, ulen, addr, port) {
+# An address that is on every line comes with the number of a card, and from then on the
+# socket belongs to that. Without a number it must belong to one already. Before it is bound,
+# or, with `calls`, before it has another side. Returns 0 or an error.
+proc sock_be_at(sk, addr, scope, calls) {
+    alloc card := __peek64(sk + SK_CARD)
+    if addr_is_v4(addr) or addr6_needs_card(addr) == 0 {
+        return 0
+    }
+    if calls and scope != 0 and card != 0 and card != scope {
+        return 0 - EINVAL
+    }
+    if scope != 0 { card := scope }
+    if calls and card == 0 { card := sk_group_card(sk, addr) }
+    if card == 0 {
+        return 0 - EINVAL
+    }
+    __poke64(sk + SK_CARD, card)
+    return 0
+}
+
+# Give the program an address, if it wants one, cut to the room it has. `card` goes with it
+# if it is one that every line has.
+proc sock_addr_put(p, d, uaddr, ulen, addr, port, card) {
     if uaddr == 0 {
         return 0
     }
@@ -190,7 +204,7 @@ proc sock_addr_put(p, d, uaddr, ulen, addr, port) {
         size := 28
         __poke16(buf, AF_INET6)
         addr_copy(buf + 8, addr)
-        if addr6_needs_card(addr) { __poke32(buf + 24, NET_IFACE) }
+        if addr6_needs_card(addr) { __poke32(buf + 24, card) }
     } else {
         __poke16(buf, AF_INET)
         put_be32(buf + 4, addr_v4(addr))
@@ -402,6 +416,11 @@ proc sys_bind(p, fd, uaddr, len) {
     }
     alloc sk := __peek64(d + FD_FILE)
     alloc addr := __peek64(p + P_BUF) + SOCK_ADDR
+    alloc kind := __peek64(sk + SK_KIND)
+    alloc six := sock_is_six(d)
+    if six and kind == SK_RAW and addr_is_v4(addr) and addr_is_none(addr) == 0 {
+        return 0 - EADDRNOTAVAIL
+    }
     if sk_hears(__peek64(sk + SK_SPEAKS), addr) == 0 {
         return 0 - EINVAL                   # an IPv4 address, but only for IPv6
     }
@@ -409,23 +428,64 @@ proc sys_bind(p, fd, uaddr, len) {
     if many != 0 and sock_is_stream(d) and addr_is_v4(addr) == 0 {
         return 0 - EINVAL
     }
-    if sk_may_take(sk, addr) == 0 {
+    alloc port := __peek64(addr + 16)
+    if six and kind == SK_PING {
+        return ping6_bind(sk, addr, port, __peek32(__peek64(p + P_BUF) + 24))
+    }
+    alloc fits := six or sk_may_take(sk, addr)
+    if fits and (kind == SK_UDP or kind == SK_TCP) {
+        if port != 0 and port < setting(Setting.guarded) and user_can(p, CAP_NET_BIND_SERVICE) == 0 {
+            return 0 - EACCES               # whoever calls these expects the system
+        }
+    }
+    if six {
+        if kind != SK_RAW and __peek64(sk + SK_LPORT) != 0 {
+            return 0 - EINVAL
+        }
+        r := sock_be_at(sk, addr, __peek64(addr + 24), 0)
+        if r < 0 {
+            return r
+        }
+        alloc card := __peek64(sk + SK_CARD)
+        if card != 0 and addr_is_none(addr) == 0 and iface_is(card) == 0 {
+            return 0 - ENODEV
+        }
+        fits := sk_may_take(sk, addr) and (kind != SK_RAW or addr_is_v4(addr) == 0)
+    }
+    if fits == 0 {
         return 0 - EADDRNOTAVAIL
     }
-    alloc port := __peek64(addr + 16)
-    if __peek64(sk + SK_KIND) == SK_RAW {
+    if kind == SK_RAW {
         return raw_bind(sk, addr)
     }
-    if __peek64(sk + SK_KIND) == SK_PING {
+    if kind == SK_PING {
         return udp_bind(sk, addr, port)
-    }
-    if port != 0 and port < setting(Setting.guarded) and user_can(p, CAP_NET_BIND_SERVICE) == 0 {
-        return 0 - EACCES                   # whoever calls these expects the system
     }
     if sock_is_stream(d) {
         return stream_bind(sk, addr, port)
     }
     return udp_bind(sk, addr, port)
+}
+
+# Linux is stricter with these: what comes as the number of a card must be one, also beside an
+# address that needs none, and it only belongs to the card if all is well.
+proc ping6_bind(sk, addr, port, scope) {
+    alloc near := addr6_needs_card(addr)
+    if addr_is_many(addr) or (near and scope == 0) {
+        return 0 - EINVAL
+    }
+    alloc card := scope != 0 ? scope : __peek64(sk + SK_CARD)
+    if card != 0 and iface_is(card) == 0 {
+        return 0 - ENODEV
+    }
+    if sk_may_be(sk, addr, card) == 0 {
+        return 0 - EADDRNOTAVAIL
+    }
+    alloc was := __peek64(sk + SK_CARD)
+    if near { __poke64(sk + SK_CARD, scope) }
+    alloc r := udp_bind(sk, addr, port)
+    if r < 0 { __poke64(sk + SK_CARD, was) }
+    return r
 }
 
 proc sys_listen(p, fd, backlog) {
@@ -457,7 +517,7 @@ proc sys_getsockname(p, fd, uaddr, ulen) {
     if sock_is_packet(d) {
         return packet_name_of(p, sk, uaddr, ulen)
     }
-    return sock_addr_put(p, d, uaddr, ulen, sk + SK_LADDR, tk(sk, SK_LPORT))
+    return sock_addr_put(p, d, uaddr, ulen, sk + SK_LADDR, tk(sk, SK_LPORT), tk(sk, SK_CARD))
 }
 
 proc sys_getpeername(p, fd, uaddr, ulen) {
@@ -484,10 +544,10 @@ proc sys_getpeername(p, fd, uaddr, ulen) {
         if tk(sk, TK_STATE) < TS_ESTABLISHED {
             return 0 - ENOTCONN
         }
-    } elif addr_is_none(sk + SK_RADDR) {
-        return 0 - ENOTCONN
+    } elif addr_is_none(sk + SK_RADDR) or __peek64(sk + SK_RPORT) == 0 {
+        return 0 - ENOTCONN                 # as on Linux one without a port has none
     }
-    return sock_addr_put(p, d, uaddr, ulen, sk + SK_RADDR, tk(sk, SK_RPORT))
+    return sock_addr_put(p, d, uaddr, ulen, sk + SK_RADDR, tk(sk, SK_RPORT), tk(sk, SK_CARD))
 }
 
 # === Calling and Being Called ===============================================
@@ -534,8 +594,18 @@ proc sock_connect(p, d, uaddr, len) {
         }
         return 0 - ENETUNREACH
     }
+    alloc was := __peek64(sk + SK_CARD)
     if sock_is_stream(d) == 0 {
-        return udp_connect(sk, addr, port)
+        r := sock_be_at(sk, addr, __peek64(addr + 24), 1)
+        if r == 0 { r := udp_connect(sk, addr, port) }
+        if r < 0 { __poke64(sk + SK_CARD, was) }
+        return r
+    }
+    if tk(sk, TK_STATE) == TS_CLOSED and addr_is_many(addr) == 0 {
+        r := sock_be_at(sk, addr, __peek64(addr + 24), 1)
+        if r < 0 {
+            return r
+        }
     }
     # As on Linux, the connect after one that came back too early gets the answer.
     alloc again := __peek64(d + FD_POS) & SOCK_CALLS
@@ -616,7 +686,7 @@ proc sys_accept(p, fd, uaddr, ulen, flags) {
         return sk
     }
     sock_into(fd_ptr(p, new), sk, SOCK_STREAM)
-    alloc r := sock_addr_put(p, d, uaddr, ulen, sk + SK_RADDR, tk(sk, SK_RPORT))
+    alloc r := sock_addr_put(p, d, uaddr, ulen, sk + SK_RADDR, tk(sk, SK_RPORT), tk(sk, SK_CARD))
     if r < 0 {
         fd_drop(p, new)
         return r

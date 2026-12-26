@@ -1,0 +1,167 @@
+# tools/os/kernel/rules.omg
+#
+# Which table of routes counts for which packet (raw-mode x86-64). At first there are only
+# the rules that every Linux begins with: everybody looks in the table of our own addresses,
+# then in the main one, then in one that is empty. As long as that is so, routes.omg and
+# routes6.omg only look in the main one. A program for a VPN adds rules, so that its own
+# packets go out as before and all others through it.
+#
+# Everything here is under net_lock.
+
+alloc RULE_MOST        := 1024
+
+alloc Rule := __layout({
+    next: "Rule",
+    order: 8,                               # the lowest number first
+    six: 8,                                 # 1: for IPv6
+    table: 8,
+    action: 4, made: 4,                     # RULE_*, MADE_*
+    others: 4,                              # 1: it is for all packets that do not fit
+    tos: 4,
+    to: [1, 16], to_bits: 8,                # the first bits of an address: in IPv4's case it
+    from: [1, 16], from_bits: 8,            # is one as in ip.omg, and `to_bits` 96 more
+    mark: 4, mask: 4,                       # of the socket. `mask` 0: any
+    user: 8, user_last: 8,                  # -1: any
+    card: [1, IFACE_NAME],                  # only for sockets that use this card,
+    came: [1, IFACE_NAME],                  # or packets that came in there
+    least: 8,                               # not a route for a network with fewer bits, or
+                                            # as few as that. -1: any
+    goto: 8                                 # RULE_GOTO: where to go on
+})
+
+alloc RULE_TABLE       := 1
+alloc RULE_GOTO        := 2
+alloc RULE_NOTHING     := 3
+alloc RULE_NOWHERE     := 6
+alloc RULE_NO_HOST     := 7
+alloc RULE_FORBIDDEN   := 8
+
+alloc rules_list       := Rule(0)
+alloc rules_many       := 0               # how many there are besides the usual ones, for
+alloc rules6_many      := 0               # IPv4 and for IPv6
+alloc rules_touched    := 0               # 1: there have ever been others
+alloc rules_stop       := Route4(0)       # what a rule finds that lets nothing through
+alloc rules_stop6      := Route6(0)
+
+# About the packet or the socket that a way is looked for: its mark, who has it, and from
+# which address, 0 when that is still open.
+alloc ask_mark         := 0
+alloc ask_user         := 0
+alloc ask_from         := 0
+alloc rules_from       := 0               # and a place for one
+
+proc rules_init() {
+    rules_stop := Route4(kcalloc(__sizeof(Route4)))
+    rules_stop6 := Route6(kcalloc(__sizeof(Route6)))
+    rules_from := kcalloc(16)
+    return rules_stop != 0 and rules_stop6 != 0 and rules_from != 0 and rules_usual(0) and rules_usual(1)
+}
+
+proc rules_usual(six) {
+    alloc a := rule_new(six, 0, R4_LOCAL)
+    alloc b := rule_new(six, 32766, R4_MAIN)
+    alloc c := six ? 1 : rule_new(0, 32767, R4_DEFAULT)
+    rules_many := 0
+    rules6_many := 0
+    return a != 0 and b != 0 and c != 0
+}
+
+proc rule_new(six, order, table) {
+    alloc u := Rule(kcalloc(__sizeof(Rule)))
+    if u == 0 {
+        return 0
+    }
+    u.order := order
+    u.six := six
+    u.table := table
+    u.action := RULE_TABLE
+    u.made := MADE_KERNEL
+    u.user := -1
+    u.user_last := -1
+    u.least := -1
+    return rule_join(u)
+}
+
+# Behind those with the same number.
+proc rule_join(u) {
+    u := Rule(u)
+    alloc at := __addr(rules_list)
+    loop __peek64(at) != 0 {
+        if Rule(__peek64(at)).order > u.order { break }
+        at := __peek64(at) + Rule.next
+    }
+    u.next := __peek64(at)
+    __poke64(at, u)
+    if u.six { rules6_many += 1 } else { rules_many += 1 }
+    way_forget()
+    return u
+}
+
+# The first one with a number, or 0.
+proc rule_numbered(six, order) {
+    alloc u := rules_list
+    loop u != 0 {
+        if u.six == six and u.order == order { return u }
+        u := u.next
+    }
+    return 0
+}
+
+proc rule_drop(u) {
+    u := Rule(u)
+    alloc at := __addr(rules_list)
+    loop __peek64(at) != u { at := __peek64(at) + Rule.next }
+    __poke64(at, u.next)
+    # Without one of the usual ones it is never again as at the start.
+    if u.six { rules6_many += 1 } else { rules_many += 1 }
+    way_forget()
+    return kfree(u)
+}
+
+proc rule_fits(u, to, card) {
+    u := Rule(u)
+    alloc from := ask_from == 0 ? addr_any : ask_from
+    alloc yes := u.to_bits == 0 or ip6_common(u.to, to) >= u.to_bits
+    if u.from_bits != 0 and ip6_common(u.from, from) < u.from_bits { yes := 0 }
+    if ((ask_mark ^ u.mark) & u.mask) != 0 { yes := 0 }
+    if u.tos != 0 and u.tos != net_tos { yes := 0 }
+    if u.user >= 0 and (ask_user < u.user or ask_user > u.user_last) { yes := 0 }
+    if __peek8(u.card) != 0 and (card == 0 or iface_named(u.card) != card) { yes := 0 }
+    if __peek8(u.came) != 0 and iface_named(u.came) != IFACE_LO { yes := 0 }     # it is from us
+    return yes != (u.others != 0)
+}
+
+# The first route that one of the rules leads to, for the address at `to`: a Route4, or with
+# `six` a Route6, or 0.
+proc rules_find(six, to, card, near) {
+    alloc u := rules_list
+    alloc from := 0
+    loop u != 0 {
+        if u.six == six and u.order >= from and rule_fits(u, to, card) {
+            if u.action == RULE_GOTO {
+                if rule_numbered(six, u.goto) != 0 { from := u.goto }
+            } elif u.action > RULE_NOTHING {
+                if six {
+                    rules_stop6.kind := u.action
+                    return rules_stop6
+                }
+                rules_stop.kind := u.action
+                return rules_stop
+            } elif u.action == RULE_TABLE and u.table != R4_LOCAL {
+                alloc t := six ? rt6_table(u.table, 0) : r4_table(u.table, 0)
+                alloc r := 0
+                if t != 0 { r := six ? rt6_in(t, to, card) : r4_in(t, addr_v4(to), card, near) }
+                if r != 0 {
+                    alloc kind := six ? Route6(r).kind : Route4(r).kind
+                    alloc bits := six ? Route6(r).bits : Route4(r).bits
+                    if kind != GOES_BACK and to_int(u.least) < bits { return r }
+                }
+            }
+        }
+        u := u.next
+    }
+    return 0
+}
+
+proc rules_look(ip, card, near) { return rules_find(0, addr_set_v4(rules_stop.from, ip), card, near) }
+proc rules_look6(a, card) { return rules_find(1, a, card, 0) }

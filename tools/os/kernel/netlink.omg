@@ -13,8 +13,8 @@
 # sockdiag.omg. Number 15 has no questions: whoever listens to its group 1 is told when a USB
 # device comes or goes (usb_tree.omg), as udev and what is made with its library want it.
 #
-# Only questions have an answer. Nothing can be changed this way, and nobody is told
-# when something else changes.
+# With protocol 0 programs also change things (netset.omg), and whoever listens to the groups
+# from 1 on is told what has changed, by whomever: news.omg.
 
 alloc AF_NETLINK       := 16
 
@@ -26,14 +26,18 @@ alloc RTM_ADDR         := 20              # addresses
 alloc RTM_ROUTE        := 24
 alloc RTM_NEIGH        := 28              # neighbours
 alloc RTM_RULE         := 32              # which table is asked for whom
+alloc RTM_NEW          := 0
+alloc RTM_DELETE       := 1
 alloc RTM_GET          := 2
 alloc RTM_LAST         := 126
 
 alloc NLM_REQUEST      := 1
 alloc NLM_MULTI        := 2               # there are more
 alloc NLM_ACK          := 4
+alloc NLM_ECHO         := 8               # the asker wants the news about it himself
 alloc NLM_DUMP         := 0x300           # all there are
 alloc NLM_CAPPED       := 0x100           # in an answer: only the start of the question is in it
+alloc NLM_WORDS        := 0x200           # and what is wrong comes after it, in words
 alloc NLMSG_ERROR      := 2
 alloc NLMSG_DONE       := 3
 alloc NLMSG_HDR        := 16
@@ -46,7 +50,10 @@ alloc NK_SEQ           := 16
 alloc NK_FLAGS         := 24
 alloc NK_START         := 32
 alloc NK_LOST          := 40              # 1: there was no memory for some of it
-alloc NK_SIZE          := 48
+alloc NK_PORT          := 48              # the port of the program that asks
+alloc NK_WORDS         := 56              # what is wrong, in the words of Linux, or 0
+alloc NK_WHERE         := 64              # and at which byte of the question, or 0
+alloc NK_SIZE          := 72
 
 alloc NL_PART          := 3000            # send what there is when it is longer: programs
                                           # have room for 4096 bytes and more
@@ -140,8 +147,7 @@ proc netlink_bind(p, s, uaddr, len) {
     alloc at := __peek64(p + P_BUF) + 64
     alloc groups := __peek32(at + 8)
     r := netlink_take_port(p, s, __peek32(at + 4))
-    if r == 0 { __poke32(s + LS_NAME + 8, groups) }
-    return r
+    return r == 0 ? netlink_groups(p, s, (__peek64(s + LS_GROUPS) & ~0xFFFFFFFF) | groups) : r
 }
 
 # Only the kernel can be at the other end.
@@ -199,6 +205,7 @@ proc netlink_send(p, s, at, n, list, uaddr, addr_len) {
     }
     alloc r := pieces_copy(p, at, n, list, b, size, 0)
     __poke64(q + NK_SOCK, s)
+    __poke64(q + NK_PORT, __peek32(s + LS_NAME + 4))
     alloc m := b
     # When the answers do not fit any more, the rest of the questions is not looked at.
     loop r == 0 and b + size - m >= NLMSG_HDR and __peek64(q + NK_LOST) == 0 {
@@ -248,14 +255,14 @@ proc nl_begin(q, type) {
     nl_num(q, type, 2)
     nl_num(q, __peek64(q + NK_FLAGS), 2)
     nl_num(q, __peek64(q + NK_SEQ), 4)
-    return nl_num(q, __peek32(__peek64(q + NK_SOCK) + LS_NAME + 4), 4)
+    return nl_num(q, __peek32(q + NK_PORT), 4)
 }
 
 proc nl_end(q) {
     alloc t := __peek64(q + NK_TEXT)
     alloc start := __peek64(q + NK_START)
     if __peek64(t + T_FAILED) == 0 { __poke32(__peek64(t + T_BYTES) + start, __peek64(t + T_LEN) - start) }
-    if __peek64(t + T_LEN) > NL_PART { nl_flush(q) }
+    if __peek64(t + T_LEN) > NL_PART and __peek64(q + NK_SOCK) != 0 { nl_flush(q) }
     return 0
 }
 
@@ -272,6 +279,20 @@ proc nl_attr_num(q, type, v, size) {
     nl_num(q, type, 2)
     nl_num(q, v, size)
     return nl_num(q, 0, (0 - size) & 3)
+}
+
+# An attribute that has others in it: they come between the two calls.
+proc nl_nest(q, type) {
+    alloc start := __peek64(__peek64(q + NK_TEXT) + T_LEN)
+    nl_num(q, 4, 2)
+    nl_num(q, type, 2)
+    return start
+}
+
+proc nl_nest_end(q, start) {
+    alloc t := __peek64(q + NK_TEXT)
+    if __peek64(t + T_FAILED) == 0 { __poke16(__peek64(t + T_BYTES) + start, __peek64(t + T_LEN) - start) }
+    return 0
 }
 
 proc nl_attr_ip(q, type, ip) {
@@ -320,17 +341,84 @@ proc netlink_give(s, bytes, size) {
 
 # === News ===================================================================
 
-# Interrupts are off for these two. The first program that listens, behind `s`, or 0.
-proc netlink_listener(s) {
+# Interrupts are off for these two. The first program from `s` on that listens to this group
+# of a protocol, or 0.
+proc netlink_listener(s, proto, group) {
     loop s != 0 {
-        if sock_is_netlink(s) and link_proto(s) == NETLINK_NEWS and (__peek32(s + LS_NAME + 8) & 1) != 0 { return s }
+        if sock_is_netlink(s) and link_proto(s) == proto and (__lsr(__peek64(s + LS_GROUPS), group - 1) & 1) != 0 { return s }
         s := __peek64(s + LS_ALL)
     }
     return 0
 }
 
-proc netlink_listens() {
-    return netlink_listener(local_list)
+proc netlink_listens(proto, group) {
+    return netlink_listener(local_list, proto, group)
+}
+
+# Which groups a socket listens to: a bit for each, from the first on.
+proc netlink_groups(p, s, groups) {
+    if groups != 0 and link_proto(s) != NETLINK_NEWS and link_proto(s) != 0 and user_can(p, CAP_NET_ADMIN) == 0 { return 0 - EPERM }
+    if groups != 0 { __poke64(s + LS_PASS, __peek64(s + LS_PASS) | LP_LISTENED) }
+    __poke64(s + LS_GROUPS, groups)
+    __poke32(s + LS_NAME + 8, groups)
+    return 0
+}
+
+# --- Options ----------------------------------------------------------------
+
+alloc SOL_NETLINK      := 270
+alloc NETLINK_PKTINFO  := 3
+
+# The bit in LS_PASS for one that is switched on or off, or 0.
+proc netlink_bit(name) {
+    if name == NETLINK_PKTINFO { return LP_GROUP }
+    if name == 4 { return LP_FAILURES }
+    if name == 5 { return LP_UNTOLD }
+    if name == 8 { return LP_ELSEWHERE }
+    if name == 10 { return LP_SHORT }
+    if name == 11 { return LP_REASONS }
+    return name == 12 ? LP_STRICT : 0
+}
+
+# How many groups there are.
+proc netlink_most(s) { return link_proto(s) == 0 ? 36 : 32 }
+
+proc netlink_option(p, s, level, name, v, len, ok) {
+    if level != SOL_NETLINK { return 0 - ENOPROTOOPT }
+    if len < 4 { v := 0 } elif ok == 0 { return 0 - EFAULT }
+    if name == 1 or name == 2 {             # listen to a group, or no longer
+        if link_proto(s) == NETLINK_SOCKETS and user_can(p, CAP_NET_ADMIN) == 0 { return 0 - EPERM }
+        __poke64(s + LS_PASS, __peek64(s + LS_PASS) | LP_LISTENED)
+        if v <= 0 or v > netlink_most(s) { return 0 - EINVAL }
+        alloc groups := __peek64(s + LS_GROUPS) | (1 << (v - 1))
+        if name == 2 { groups := groups ^ (1 << (v - 1)) }
+        return netlink_groups(p, s, groups)
+    }
+    alloc bit := netlink_bit(name)
+    if bit == 0 { return 0 - ENOPROTOOPT }
+    if bit == LP_ELSEWHERE and user_can(p, CAP_NET_BROADCAST) == 0 { return 0 - EPERM }
+    alloc flags := hal_irq_save()
+    __poke64(s + LS_PASS, (__peek64(s + LS_PASS) & ~bit) | (v != 0) * bit)
+    hal_irq_restore(flags)
+    return 0
+}
+
+proc netlink_ask_option(p, s, level, name, uval, room, ulen) {
+    if level != SOL_NETLINK { return 0 - ENOPROTOOPT }
+    if name == 9 {                          # which groups it listens to, 32 in each number
+        alloc some := (__peek64(s + LS_PASS) & LP_LISTENED) != 0 ? netlink_most(s) : 0
+        alloc at := 0
+        loop at * 8 < some and room - at >= 4 {
+            if num_give(p, uval + at, __lsr(__peek64(s + LS_GROUPS), at * 8) & 0xFFFFFFFF, 4) == 0 { return 0 - EFAULT }
+            at += 4
+        }
+        return num_give(p, ulen, __lsr(some + 31, 5) * 4, 4) != 0 ? 0 : 0 - EFAULT
+    }
+    alloc bit := netlink_bit(name)
+    if bit == 0 or bit == LP_ELSEWHERE { return 0 - ENOPROTOOPT }
+    if room < 4 { return 0 - EINVAL }
+    alloc on := (__peek64(s + LS_PASS) & bit) != 0
+    return num_give(p, ulen, 4, 4) != 0 and num_give(p, uval, on, 4) != 0 ? 0 : 0 - EFAULT
 }
 
 # A program says which news it wants, or with 0 that it wants all.
@@ -353,38 +441,42 @@ proc netlink_filter(p, s, buf, len) {
     return buf == 0 and before == 0 ? 0 - ENOENT : 0
 }
 
-# Give all who listen this text, or with 0 tell them that they have missed something.
-proc netlink_news(t) {
-    alloc s := netlink_listens()
-    alloc size := 0
-    if t != 0 and __peek64(t + T_FAILED) == 0 { size := __peek64(t + T_LEN) }
+# Give all who listen this text, or with 0 tell them that they have missed something. The
+# socket `but` gets nothing.
+proc netlink_news(proto, group, t, but) {
+    alloc s := netlink_listens(proto, group)
+    if t != 0 { if __peek64(t + T_FAILED) != 0 { t := 0 } }
     loop s != 0 {
-        alloc m := 0
-        alloc part := size
-        if size != 0 {
-            alloc filter := __peek64(s + LS_FILTER)
-            if filter != 0 { part := min2(size, bpf_run_on(filter, __peek64(t + T_BYTES), size, netlink_words, 0)) }
-            if part == 0 {
-                s := netlink_listener(__peek64(s + LS_ALL))
-                continue
-            }
-            if msg_has_room(s, s, part) { m := kmalloc(LM_DATA + part) }
-        }
-        if m != 0 {
-            __memset(m, 0, LM_DATA)
-            __memcpy(m + LM_DATA, __peek64(t + T_BYTES), part)
-            __poke64(m + LM_LEN, part)
-            __poke16(m + LM_NAME, AF_NETLINK)
-            __poke32(m + LM_NAME + 8, 1)        # to group 1
-            __poke64(m + LM_NAME_LEN, 12)
-            __poke64(m + NT_KNOWN, 1)
-            msg_append(s, m)
-        } else {
-            netlink_lost(s)
-        }
-        s := netlink_listener(__peek64(s + LS_ALL))
+        if s != but { netlink_tell(s, group, t) }
+        s := netlink_listener(__peek64(s + LS_ALL), proto, group)
     }
     return 0
+}
+
+# Interrupts are off.
+proc netlink_tell(s, group, t) {
+    if t == 0 {
+        return netlink_lost(s)
+    }
+    alloc size := __peek64(t + T_LEN)
+    alloc filter := __peek64(s + LS_FILTER)
+    if filter != 0 { size := min2(size, bpf_run_on(filter, __peek64(t + T_BYTES), size, netlink_words, 0)) }
+    if size == 0 {
+        return 0
+    }
+    alloc m := msg_has_room(s, s, size) ? kmalloc(LM_DATA + size) : 0
+    if m == 0 {
+        return netlink_lost(s)
+    }
+    __memset(m, 0, LM_DATA)
+    __memcpy(m + LM_DATA, __peek64(t + T_BYTES), size)
+    __poke64(m + LM_LEN, size)
+    __poke16(m + LM_NAME, AF_NETLINK)
+    if group > 0 and group <= 32 { __poke32(m + LM_NAME + 8, 1 << (group - 1)) }
+    __poke32(m + LM_GROUP, group)
+    __poke64(m + LM_NAME_LEN, 12)
+    __poke64(m + NT_KNOWN, 1)
+    return msg_append(s, m)
 }
 
 # === Questions ==============================================================
@@ -404,7 +496,10 @@ proc netlink_ask(p, q, msg, len) {
     __poke64(q + NK_TEXT, t)
     __poke64(q + NK_SEQ, __peek32(msg + 8))
     __poke64(q + NK_LOST, 0)
+    __poke64(q + NK_WORDS, 0)
     alloc all := (flags & NLM_DUMP) != 0
+    # In changes these bits mean something else (netset.omg).
+    if link_proto(__peek64(q + NK_SOCK)) == 0 and (type & 3) != RTM_GET { all := 0 }
     __poke64(q + NK_FLAGS, all * NLM_MULTI)
     alloc r := 0
     if type >= RTM_LINK and (flags & NLM_REQUEST) != 0 {
@@ -429,12 +524,19 @@ proc netlink_ask(p, q, msg, len) {
         nl_flush(q)
     }
     if r < 0 or (flags & NLM_ACK) != 0 {
-        __poke64(q + NK_FLAGS, (r == 0) * NLM_CAPPED)
+        alloc pass := __peek64(__peek64(q + NK_SOCK) + LS_PASS)
+        alloc short := r == 0 or (pass & LP_SHORT) != 0
+        alloc words := (pass & LP_REASONS) != 0 ? __peek64(q + NK_WORDS) : 0
+        __poke64(q + NK_FLAGS, short * NLM_CAPPED | (words != 0) * NLM_WORDS)
         nl_begin(q, NLMSG_ERROR)
         nl_num(q, r, 4)
-        if r == 0 { len := NLMSG_HDR }
+        if short { len := NLMSG_HDR }
         text_bytes(t, msg, len)
         nl_num(q, 0, (0 - len) & 3)
+        if words != 0 {
+            nl_attr(q, 1, omg_cstr(words), cstr_len(omg_cstr(words)) + 1)
+            if __peek64(q + NK_WHERE) != 0 { nl_attr_num(q, 2, __peek64(q + NK_WHERE), 4) }
+        }
         nl_end(q)
     }
     nl_flush(q)
@@ -443,7 +545,18 @@ proc netlink_ask(p, q, msg, len) {
     return text_free(t)
 }
 
+# The words for what is wrong with the change that is just being made: they go to programs that
+# want them (NETLINK_EXT_ACK), as ip does. They are those of Linux.
+alloc nl_words         := 0
+alloc nl_where         := 0
+
+proc nl_says(r, words) {
+    nl_words := words
+    return r
+}
+
 proc netlink_lost(s) {
+    if (__peek64(s + LS_PASS) & LP_UNTOLD) != 0 { return 0 }
     __poke64(s + LS_ERROR, 0 - NET_ENOBUFS)
     sched_wake(s)
     return poll_wake_at(s)
@@ -461,7 +574,7 @@ proc netlink_answer(p, q, msg, len, type, all) {
         if user_can(p, CAP_NET_ADMIN) == 0 {
             return 0 - EPERM
         }
-        return 0 - EOPNOTSUPP
+        return netlink_change(q, msg, len, type)
     }
     alloc family := __peek8(msg + NLMSG_HDR)
     alloc four := family != AF_INET6
@@ -474,10 +587,10 @@ proc netlink_answer(p, q, msg, len, type, all) {
     if all {
         net_acquire()
         if type == RTM_LINK {
-            alloc iface := 1
-            loop iface <= iface_count() {
+            alloc iface := iface_after(0)
+            loop iface != 0 {
                 nl_link(q, iface)
-                iface += 1
+                iface := iface_after(iface)
             }
         } elif type == RTM_ADDR {
             if four { nl_addresses(q) }
@@ -489,8 +602,8 @@ proc netlink_answer(p, q, msg, len, type, all) {
             if four { nl_neighbours(q) }
             if six { nl_neighbours6(q) }
         } elif type == RTM_RULE {
-            if four { nl_rules(q, AF_INET) }
-            if six { nl_rules(q, AF_INET6) }
+            if four { nl_rules(q, 0) }
+            if six { nl_rules(q, 1) }
         } else {
             r := 0 - EOPNOTSUPP
         }
@@ -522,16 +635,22 @@ proc nl_find(msg, len, own, type, least) {
 
 # --- Cards ------------------------------------------------------------------
 
-proc nl_link(q, iface) {
-    nl_begin(q, RTM_LINK)
+proc nl_link(q, iface) { return nl_link_as(q, iface, RTM_LINK, 0) }
+
+# The same for a message of that type, which says that these flags have changed.
+proc nl_link_as(q, iface, type, changed) {
+    nl_begin(q, type)
+    alloc f := Iface(iface_at(iface))
     alloc flags := iface_flags(iface)
-    alloc up := (flags & IFF_RUNNING) != 0
-    if up { flags := flags | IFF_LOWER_UP }
+    if f.leaving { flags := flags & ~IFF_RUNNING }
+    alloc up := (flags & IFF_RUNNING) != 0 or (f.tun != 0 and f.carrier != 0 and f.leaving == 0)
+    if f.lately { flags := flags | IFF_RUNNING }
+    if up and (flags & IFF_UP) != 0 { flags := flags | IFF_LOWER_UP }
     nl_num(q, 0, 2)
-    nl_num(q, iface_type(iface), 2)
+    nl_num(q, f.type, 2)
     nl_num(q, iface, 4)
     nl_num(q, flags, 4)
-    nl_num(q, 0, 4)
+    nl_num(q, changed, 4)
     alloc b := kcalloc(200)
     if b == 0 {
         __poke64(q + NK_LOST, 1)
@@ -539,83 +658,104 @@ proc nl_link(q, iface) {
     }
     iface_name(iface, b)
     nl_attr(q, 3, b, cstr_len(b) + 1)           # IFLA_IFNAME
-    nl_attr_num(q, 13, IFACE_QUEUE, 4)          # IFLA_TXQLEN
+    nl_attr_num(q, 13, f.queue, 4)              # IFLA_TXQLEN
     alloc state := 0                            # not known, as on Linux for lo
     if iface != IFACE_LO { state := 2 + up * 4 }
+    if f.tun != 0 { state := up and (flags & IFF_UP) != 0 ? 0 : 2 }
     nl_attr_num(q, 16, state, 1)                # IFLA_OPERSTATE: 2 is down, 6 is up
     nl_attr_num(q, 17, 0, 1)                    # IFLA_LINKMODE
-    nl_attr_num(q, 4, iface_mtu(iface), 4)      # IFLA_MTU
-    nl_attr_num(q, 27, 0, 4)                    # IFLA_GROUP
+    nl_attr_num(q, 4, f.mtu, 4)                 # IFLA_MTU
+    nl_attr_num(q, 27, f.group, 4)              # IFLA_GROUP
     nl_attr_num(q, 30, packet_curious(iface), 4) # IFLA_PROMISCUITY
     nl_attr_num(q, 33, up, 1)                   # IFLA_CARRIER
     __memset(b, 0, 200)
-    cstr_copy_omg(b, "noqueue", 16)
-    if iface != IFACE_LO { cstr_copy_omg(b, "pfifo", 16) }
+    # On Linux a card has none before it is switched on for the first time, nor when it goes.
+    alloc fresh := f.tun != 0 and (f.used == 0 or type != RTM_LINK)
+    cstr_copy_omg(b, iface == IFACE_LO ? "noqueue" : (fresh ? "noop" : "pfifo_fast"), 16)
     nl_attr(q, 6, b, cstr_len(b) + 1)           # IFLA_QDISC
     __memset(b, 0, 200)
-    if iface != IFACE_LO { __memcpy(b, net_mac, 6) }
-    nl_attr(q, 1, b, 6)                         # IFLA_ADDRESS
-    if iface != IFACE_LO { __memset(b, 0xFF, 6) }
-    nl_attr(q, 2, b, 6)                         # IFLA_BROADCAST
+    if iface_mac_len(iface) != 0 {
+        __memcpy(b, iface_mac(iface), 6)
+        nl_attr(q, 1, b, 6)                     # IFLA_ADDRESS
+        __memset(b, iface == IFACE_LO ? 0 : 0xFF, 6)
+        nl_attr(q, 2, b, 6)                     # IFLA_BROADCAST
+    }
     # Packets in and out, bytes in and out, errors in and out, dropped in and out.
     __memset(b, 0, 200)
-    if iface == IFACE_LO {
-        __poke64(b, lo_packets)
-        __poke64(b + 8, lo_packets)
-        __poke64(b + 16, lo_bytes)
-        __poke64(b + 24, lo_bytes)
-    } else {
-        __poke64(b, net_rx_frames)
-        __poke64(b + 8, net_tx_frames)
-        __poke64(b + 16, net_rx_bytes)
-        __poke64(b + 24, net_tx_bytes)
-        __poke64(b + 32, net_rx_errors)
-        __poke64(b + 56, net_tx_dropped)
+    alloc i := 0
+    loop i < 8 {
+        __poke64(b + i * 8, iface_count(iface, i))
+        i += 1
     }
     nl_attr(q, 23, b, 192)                      # IFLA_STATS64
-    alloc i := 0
+    i := 0
     loop i < 24 {
         __poke32(b + i * 4, __peek64(b + i * 8))
         i += 1
     }
     nl_attr(q, 7, b, 96)                        # IFLA_STATS
     kfree(b)
+    if f.alias != 0 { nl_attr(q, 20, f.alias, cstr_len(f.alias) + 1) }      # IFLA_IFALIAS
+    nl_attr_num(q, 61, 0, 4)                    # IFLA_ALLMULTI
+    nl_attr_num(q, 50, iface_mtu_least(f), 4)   # IFLA_MIN_MTU
+    nl_attr_num(q, 51, iface_mtu_most(f), 4)    # IFLA_MAX_MTU
+    nl_attr_num(q, 31, 1, 4)                    # IFLA_NUM_TX_QUEUES
+    nl_attr_num(q, 32, 1, 4)                    # IFLA_NUM_RX_QUEUES
+    # IFLA_AF_SPEC, AF_INET6, IFLA_INET6_ADDR_GEN_MODE: where its address for its own line comes
+    # from, its Ethernet address or, if it has none, from nowhere.
+    alloc spec := nl_nest(q, 26)
+    alloc six := nl_nest(q, AF_INET6)
+    nl_attr_num(q, 8, f.maced ? 0 : 3, 1)
+    nl_nest_end(q, six)
+    nl_nest_end(q, spec)
+    if f.tun != 0 { tun_about(q, f) }
     return nl_end(q)
 }
 
-# By its number or by its name.
-proc nl_one_link(q, msg, len) {
+# The card that a message is about, by its number or by its name. Returns its number or an
+# error.
+proc nl_which_link(msg, len) {
     if len < NLMSG_HDR + 16 {
         return 0 - EINVAL
     }
     alloc iface := __peek32(msg + NLMSG_HDR + 4)
-    alloc name := nl_find(msg, len, 16, 3, 1)
     if iface == 0 {
-        if name == 0 {
-            return 0 - EINVAL
-        }
-        alloc n := min2(__peek16(name) - 4, 15)
-        alloc b := kcalloc(16)
+        alloc b := kcalloc(IFACE_NAME)
         if b == 0 {
             return NET_ENOBUFS
         }
-        __memcpy(b, name + 4, n)
-        iface := iface_named(b)
+        iface := 0 - EINVAL
+        if nl_text(msg, len, 16, 3, b, IFACE_NAME) >= 0 {
+            iface := iface_named(b)
+            if iface == 0 { iface := 0 - ENODEV }
+        }
         kfree(b)
+        return iface
     }
-    if iface < 1 or iface > iface_count() {
-        return 0 - ENODEV
+    return iface_is(iface) ? iface : 0 - ENODEV
+}
+
+# The text in an attribute, to `out` with room for `room` bytes. Returns its length or -1.
+proc nl_text(msg, len, own, type, out, room) {
+    alloc at := nl_find(msg, len, own, type, 1)
+    if at == 0 {
+        return -1
     }
-    nl_link(q, iface)
-    return 1
+    alloc n := min2(__peek16(at) - 4, room - 1)
+    __memcpy(out, at + 4, n)
+    __poke8(out + n, 0)
+    return cstr_len(out)
+}
+
+proc nl_one_link(q, msg, len) {
+    net_acquire()
+    alloc iface := nl_which_link(msg, len)
+    if iface > 0 { nl_link(q, iface) }
+    net_release()
+    return iface < 0 ? iface : 1
 }
 
 # --- Addresses --------------------------------------------------------------
-
-alloc SCOPE_EVERYWHERE := 0
-alloc SCOPE_SITE       := 200
-alloc SCOPE_LINK       := 253
-alloc SCOPE_HOST       := 254
 
 proc mask_bits(mask) {
     alloc bits := 0
@@ -636,71 +776,80 @@ proc seconds_left(until) {
     if until == ND_FOREVER {
         return 0xFFFFFFFF
     }
-    return max2(__udiv(max2(until - net_life(), 0), pit_hz), 0)
+    return __udiv(max2(until - net_life(), 0) + pit_hz - 1, pit_hz)
+}
+
+proc nl_address4(q, a, type) {
+    a := Addr4(a)
+    alloc left := seconds_left(a.until)
+    alloc prefer := seconds_left(a.prefer)
+    if a.settings != 0 and __peek64(cfg_now + CFG_IP) == 0 {
+        left := __udiv(max2(dhcp_expires - net_life(), 0), pit_hz)
+        prefer := left
+    }
+    alloc flags := (a.flags & ~A4_FOREVER) | (left == 0xFFFFFFFF) * A4_FOREVER | (prefer == 0) * IFA_OLD
+    nl_begin(q, type)
+    nl_num(q, AF_INET, 1)
+    nl_num(q, a.bits, 1)
+    nl_num(q, flags & 255, 1)
+    nl_num(q, a.scope, 1)
+    nl_num(q, a.card, 4)
+    nl_attr_ip(q, 1, a.peer)                    # IFA_ADDRESS
+    nl_attr_ip(q, 2, a.ip)                      # IFA_LOCAL
+    if a.everybody != 0 { nl_attr_ip(q, 4, a.everybody) }
+    if __peek8(a.label) != 0 { nl_attr(q, 3, a.label, cstr_len(a.label) + 1) }  # IFA_LABEL
+    nl_attr_num(q, 8, flags, 4)                 # IFA_FLAGS
+    if a.metric != 0 { nl_attr_num(q, 9, a.metric, 4) }     # IFA_RT_PRIORITY
+    nl_lifetime(q, prefer, left)
+    return nl_end(q)
 }
 
 proc nl_addresses(q) {
-    alloc iface := 1
-    loop iface <= iface_count() {
-        alloc ip := iface_ip(iface)
-        if ip != 0 {
-            alloc left := 0xFFFFFFFF
-            if iface != IFACE_LO and __peek64(cfg_now + CFG_IP) == 0 { left := __udiv(max2(dhcp_expires - pit_ticks, 0), pit_hz) }
-            alloc flags := (left == 0xFFFFFFFF) * IFA_LASTS
-            alloc scope := SCOPE_EVERYWHERE
-            if iface == IFACE_LO { scope := SCOPE_HOST }
-            nl_begin(q, RTM_ADDR)
-            nl_num(q, AF_INET, 1)
-            nl_num(q, mask_bits(iface_mask(iface)), 1)
-            nl_num(q, flags, 1)
-            nl_num(q, scope, 1)
-            nl_num(q, iface, 4)
-            nl_attr_ip(q, 1, ip)                # IFA_ADDRESS and IFA_LOCAL
-            nl_attr_ip(q, 2, ip)
-            if iface != IFACE_LO { nl_attr_ip(q, 4, iface_broadcast(iface)) }
-            alloc b := kcalloc(16)
-            if b != 0 {
-                iface_name(iface, b)
-                nl_attr(q, 3, b, cstr_len(b) + 1)       # IFA_LABEL
-                kfree(b)
-            }
-            nl_attr_num(q, 8, flags, 4)         # IFA_FLAGS
-            nl_lifetime(q, left, left)
-            nl_end(q)
-        }
-        iface += 1
+    alloc a := a4_list
+    loop a != 0 {
+        nl_address4(q, a, RTM_ADDR)
+        a := a.next
     }
     return 0
 }
 
-proc nl_address6(q, addr, bits, iface, flags, prefer, until) {
+# `peer` is who is at the other end, :: if it does not say, and `metric` what its route costs.
+proc nl_address6(q, addr, bits, iface, flags, prefer, until, type, peer, metric) {
     alloc scope := SCOPE_EVERYWHERE
     alloc reach := addr6_scope(addr)
     if reach == 0x10 { scope := SCOPE_HOST }
     if reach == 0x20 { scope := SCOPE_LINK }
     if reach == 0x40 { scope := SCOPE_SITE }
-    nl_begin(q, RTM_ADDR)
+    nl_begin(q, type)
     nl_num(q, AF_INET6, 1)
     nl_num(q, bits, 1)
-    nl_num(q, flags, 1)
+    nl_num(q, flags & 255, 1)
     nl_num(q, scope, 1)
     nl_num(q, iface, 4)
-    nl_attr(q, 1, addr, 16)
+    alloc alone := addr_is_none(peer)
+    if alone == 0 { nl_attr(q, 2, addr, 16) }   # IFA_LOCAL
+    nl_attr(q, 1, alone ? addr : peer, 16)      # IFA_ADDRESS
+    if metric != 0 { nl_attr_num(q, 9, metric, 4) }
     nl_lifetime(q, prefer, until)
     nl_attr_num(q, 8, flags, 4)
     return nl_end(q)
 }
 
-# Those for this network only come last.
+# One of those in nd.omg.
+proc nl_entry6(q, e, type) {
+    return nl_address6(q, e + A6_ADDR, __peek64(e + A6_BITS), __peek64(e + A6_CARD), addr6_flags(e), seconds_left(__peek64(e + A6_PREFER)), seconds_left(__peek64(e + A6_UNTIL)), type, e + A6_PEER, __peek64(e + A6_METRIC))
+}
+
 proc nl_addresses6(q) {
-    nl_address6(q, ip6_self, 128, IFACE_LO, IFA_LASTS, 0xFFFFFFFF, 0xFFFFFFFF)
-    alloc i := 0
-    loop net_present != 0 and ip6_on != 0 and i < A6_MAX * 2 {
-        alloc e := a6_table + (i & (A6_MAX - 1)) * A6_SIZE
-        if __peek64(e + A6_STATE) != 0 and (__peek64(e + A6_FROM) == FROM_SELF) == (i >= A6_MAX) {
-            nl_address6(q, e + A6_ADDR, __peek64(e + A6_BITS), NET_IFACE, addr6_flags(e), seconds_left(__peek64(e + A6_PREFER)), seconds_left(__peek64(e + A6_UNTIL)))
+    nl_address6(q, ip6_self, 128, IFACE_LO, IFA_LASTS, 0xFFFFFFFF, 0xFFFFFFFF, RTM_ADDR, addr_any, 0)
+    alloc card := iface_after(0)
+    loop card != 0 {
+        alloc e := a6_after(card, 0)
+        loop e != 0 {
+            nl_entry6(q, e, RTM_ADDR)
+            e := a6_after(card, e)
         }
-        i += 1
+        card := iface_after(card)
     }
     return 0
 }
@@ -709,90 +858,95 @@ proc nl_addresses6(q) {
 
 alloc ROUTE_TABLE      := 254             # the main one
 
-# Who made it: the kernel for a network that a card is in, or the settings.
-alloc MADE_KERNEL      := 2
-alloc MADE_BOOT        := 3
-alloc MADE_ROUTER      := 9
-alloc MADE_DHCP        := 16
-
 alloc ROUTE_ONE        := 0x200           # not from the table, but for one address
+alloc ROUTE_SAY_TABLE  := 0x1000          # in a question
 alloc ROUTE_TO_ALL     := 0x10000000
 alloc ROUTE_HERE       := 0x80000000      # the machine gets it itself
 
 # In the second byte of `bits` is how many bits of the address it comes from count.
 proc nl_route(q, family, bits, made, scope, type, flags) {
-    nl_begin(q, RTM_ROUTE)
+    return nl_route_in(q, RTM_ROUTE, family, bits, ROUTE_TABLE, made, scope, type, flags)
+}
+
+proc nl_route_in(q, message, family, bits, table, made, scope, type, flags) {
+    nl_begin(q, message)
     nl_num(q, family, 1)
     nl_num(q, bits, 2)
     nl_num(q, 0, 1)
-    nl_num(q, ROUTE_TABLE, 1)
+    nl_num(q, table < 256 ? table : 252, 1)     # RT_TABLE_COMPAT: see RTA_TABLE
     nl_num(q, made, 1)
     nl_num(q, scope, 1)
     nl_num(q, type, 1)
     nl_num(q, flags, 4)
-    return nl_attr_num(q, 15, ROUTE_TABLE, 4)   # RTA_TABLE
+    return nl_attr_num(q, 15, table, 4)         # RTA_TABLE
+}
+
+# RTA_METRICS with RTAX_MTU, if the route has said how long packets can be.
+proc nl_route_mtu(q, mtu) {
+    if mtu == 0 {
+        return 0
+    }
+    nl_num(q, 12, 2)
+    nl_num(q, 8, 2)
+    return nl_attr_num(q, 2, mtu, 4)
+}
+
+# What is wrong with its card. To this machine it goes all the same.
+proc nl_next_flags(flags, card, kind) {
+    return flags | (card != 0 and kind != GOES_HERE and iface_carrier(card) == 0) * NEXT_NO_CARD
+}
+
+proc nl_route4(q, t, r, message) {
+    r := Route4(r)
+    nl_route_in(q, message, AF_INET, r.bits, Table4(t).number, r.made, r.scope, r.kind, nl_next_flags(r.flags, r.card, r.kind))
+    if r.bits != 0 { nl_attr_ip(q, 1, r.net) }          # RTA_DST
+    if r.metric != 0 { nl_attr_num(q, 6, r.metric, 4) } # RTA_PRIORITY
+    nl_route_mtu(q, r.mtu)
+    if r.from_ip != 0 { nl_attr_ip(q, 7, r.from_ip) }   # RTA_PREFSRC
+    if r.hop != 0 { nl_attr_ip(q, 5, r.hop) }           # RTA_GATEWAY
+    if r.card != 0 { nl_attr_num(q, 4, r.card, 4) }     # RTA_OIF
+    return nl_end(q)
 }
 
 proc nl_routes(q) {
-    if net_ip == 0 {
-        return 0
+    alloc t := r4_tables
+    loop t != 0 {
+        alloc r := t.shown
+        loop r != 0 {
+            nl_route4(q, t, r, RTM_ROUTE)
+            r := r.later
+        }
+        t := t.next
     }
-    if net_gateway != 0 {
-        alloc made := MADE_BOOT
-        if __peek64(cfg_now + CFG_IP) == 0 { made := MADE_DHCP }
-        nl_route(q, AF_INET, 0, made, SCOPE_EVERYWHERE, 1, 0)
-        nl_attr_ip(q, 5, net_gateway)           # RTA_GATEWAY
-        nl_attr_num(q, 4, NET_IFACE, 4)         # RTA_OIF
-        nl_end(q)
-    }
-    nl_route(q, AF_INET, mask_bits(net_mask), MADE_KERNEL, SCOPE_LINK, 1, 0)
-    nl_attr_ip(q, 1, net_ip & net_mask)         # RTA_DST
-    nl_attr_ip(q, 7, net_ip)                    # RTA_PREFSRC
-    nl_attr_num(q, 4, NET_IFACE, 4)
+    return 0
+}
+
+proc nl_route6(q, t, r, message) {
+    r := Route6(r)
+    nl_route_in(q, message, AF_INET6, r.bits, Table6(t).number, r.made, SCOPE_EVERYWHERE, r.kind, nl_next_flags(r.flags, r.card, r.kind))
+    if r.bits != 0 { nl_attr(q, 1, r.net, 16) }
+    nl_route_mtu(q, r.mtu)
+    if r.has_from { nl_attr(q, 7, r.from, 16) }
+    nl_attr_num(q, 6, r.metric, 4)
+    if r.has_hop { nl_attr(q, 5, r.hop, 16) }
+    nl_attr_num(q, 4, r.card == 0 ? IFACE_LO : r.card, 4)
+    nl_route_life(q, r.until == 0 ? ND_FOREVER : r.until)
+    nl_attr_num(q, 20, 0, 1)                    # RTA_PREF: a router like the others
     return nl_end(q)
 }
 
 proc nl_routes6(q) {
-    if net_present == 0 or ip6_on == 0 {
-        return 0
-    }
-    __memset(nd_scratch, 0, 16)
-    put_be16(nd_scratch, 0xFE80)                # everybody on the same cable
-    nl_route(q, AF_INET6, 64, MADE_KERNEL, SCOPE_EVERYWHERE, 1, 0)
-    nl_attr(q, 1, nd_scratch, 16)
-    nl_attr_num(q, 6, 256, 4)                   # RTA_PRIORITY
-    nl_attr_num(q, 4, NET_IFACE, 4)
-    nl_route_life(q, ND_FOREVER)
-    nl_end(q)
-    alloc i := 0
-    loop i < P6_MAX {
-        alloc e := p6_table + i * P6_SIZE
-        if __peek64(e + P6_BITS) != 0 and __peek64(e + P6_UNTIL) > net_life() {
-            nl_route(q, AF_INET6, __peek64(e + P6_BITS), MADE_KERNEL, SCOPE_EVERYWHERE, 1, 0)
-            nl_attr(q, 1, e + P6_ADDR, 16)
-            nl_attr_num(q, 6, 256, 4)
-            nl_attr_num(q, 4, NET_IFACE, 4)
-            nl_route_life(q, __peek64(e + P6_UNTIL))
-            nl_end(q)
+    rt6_lend()
+    alloc t := rt6_tables
+    loop t != 0 {
+        alloc r := t.first
+        loop r != 0 {
+            nl_route6(q, t, r, RTM_ROUTE)
+            r := r.next
         }
-        i += 1
+        t := t.next
     }
-    i := 0
-    loop i < R6_MAX {
-        alloc e := r6_table + i * R6_SIZE
-        if __peek64(e + R6_UNTIL) > net_life() {
-            alloc made := MADE_BOOT
-            if __peek64(e + R6_FROM) == FROM_ROUTER { made := MADE_ROUTER }
-            nl_route(q, AF_INET6, 0, made, SCOPE_EVERYWHERE, 1, 0)
-            nl_attr(q, 5, e + R6_ADDR, 16)
-            nl_attr_num(q, 6, 1024, 4)
-            nl_attr_num(q, 4, NET_IFACE, 4)
-            nl_route_life(q, __peek64(e + R6_UNTIL))
-            nl_end(q)
-        }
-        i += 1
-    }
-    return 0
+    return rt6_unlend()
 }
 
 # RTA_CACHEINFO: how many use it, since when, and for how many hundredths of a second it
@@ -828,9 +982,23 @@ proc nl_one_route(p, q, msg, len, family) {
     # Rules could send every user another way, so Linux says for whom it has looked.
     alloc user := nl_find(msg, len, 12, 25, 4)
     alloc uid := user != 0 ? __peek32(user + 4) : __peek64(p + P_UID)
+    alloc mark := nl_find(msg, len, 12, 16, 4)
+    alloc card := nl_find(msg, len, 12, 4, 4)
+    alloc from := nl_find(msg, len, 12, 2, size)
     net_acquire()
+    ask_user := uid
+    ask_mark := mark != 0 ? __peek32(mark + 4) : 0
+    alloc oif := card != 0 ? __peek32(card + 4) : 0
     alloc r := 1
-    if family == AF_INET { r := nl_way(q, ip, uid) } else { r := nl_way6(q, to + 4) }
+    if oif != 0 and iface_is(oif) == 0 {
+        r := 0 - ENODEV
+    } elif family == AF_INET {
+        r := nl_way(q, ip, uid, oif, from == 0 ? 0 : get_be32(from + 4), (__peek32(msg + NLMSG_HDR + 8) & ROUTE_SAY_TABLE) != 0)
+    } else {
+        r := nl_way6(q, to + 4, oif, from == 0 ? 0 : from + 4)
+    }
+    ask_user := 0
+    ask_mark := 0
     net_release()
     return r
 }
@@ -840,34 +1008,62 @@ alloc WAY_OTHER        := 1               # to another machine
 alloc WAY_HERE         := 2               # to this one
 alloc WAY_ALL          := 3               # to all on the cable
 
-proc nl_way(q, ip, uid) {
+# `says` 1: the asker wants to know in which table it is.
+proc nl_way(q, ip, uid, card, src, says) {
     alloc type := WAY_OTHER
-    alloc iface := NET_IFACE
+    alloc iface := card
     alloc hop := 0
-    alloc from := net_ip
+    alloc from := src
     alloc flags := ROUTE_ONE
-    if __lsr(ip, 24) == 127 or ip == net_ip or ip == 0 {
+    alloc table := ROUTE_TABLE
+    alloc mtu := 0
+    if src != 0 and net_is_ours(src) == 0 {
+        return NET_ENETUNREACH
+    }
+    if src != 0 { ask_from := addr_set_v4(dg_from, src) }
+    # As long as there are only the usual rules Linux has our addresses in the main table.
+    alloc own := rules_touched ? R4_LOCAL : R4_MAIN
+    if net_is_ours(ip) or ip == 0 {
         type := WAY_HERE
         iface := IFACE_LO
         flags := flags | ROUTE_HERE
-        from := ip
-        if ip == 0 { from := iface_ip(IFACE_LO) }
-    } elif net_ip == 0 {
-        return NET_ENETUNREACH
-    } elif ip == IP_BROADCAST or ip == iface_broadcast(NET_IFACE) {
-        type := WAY_ALL
-        flags := flags | ROUTE_HERE | ROUTE_TO_ALL
-    } elif ((ip ^ net_ip) & net_mask) != 0 {
-        hop := net_gateway
-        if hop == 0 {
-            return NET_ENETUNREACH
+        if from == 0 { from := ip == 0 ? 0x7F000001 : addr_v4(net_source_for(addr_set_v4(dg_from, ip))) }
+        table := own
+    } else {
+        alloc r := r4_look(ip, card, 0)
+        if r == 0 and from == 0 { from := addr_v4(r4_source(ip, card)) }
+        if net_is_broadcast(ip) and (r == 0 or ip != IP_BROADCAST) {
+            type := WAY_ALL
+            flags := flags | ROUTE_HERE | ROUTE_TO_ALL
+            if ip != IP_BROADCAST {
+                alloc all := Route4(r4_in(r4_local, ip, 0, 0))
+                to_card := all == 0 ? NET_IFACE : all.card
+                table := own
+            }
+        } elif r < 0 {
+            ask_from := 0
+            return r
+        } elif to_hop != ip {
+            hop := to_hop
+        }
+        iface := to_card
+        if type == WAY_OTHER or ip == IP_BROADCAST {
+            table := 0                          # it is only said to be at this card
+            if to_route != 0 {
+                mtu := to_route.mtu
+                table := r4_table_of(to_route)
+            }
         }
     }
-    nl_route(q, AF_INET, 32, 0, SCOPE_EVERYWHERE, type, flags)
+    ask_from := 0
+    nl_route_in(q, RTM_ROUTE, AF_INET, 32 | (src != 0) * 0x2000, says ? table : ROUTE_TABLE, 0, SCOPE_EVERYWHERE, type, flags)
     nl_attr_ip(q, 1, ip)
+    if src != 0 { nl_attr_ip(q, 2, src) }       # RTA_SRC
     if hop != 0 { nl_attr_ip(q, 5, hop) }
     nl_attr_num(q, 4, iface, 4)
-    nl_attr_ip(q, 7, from)
+    if src == 0 { nl_attr_ip(q, 7, from) }
+    nl_route_mtu(q, mtu)
+    if ask_mark != 0 { nl_attr_num(q, 16, ask_mark, 4) }
     nl_attr_num(q, 25, uid, 4)                  # RTA_UID
     nl_route_life(q, ND_FOREVER)
     nl_end(q)
@@ -875,63 +1071,110 @@ proc nl_way(q, ip, uid) {
 }
 
 # Here Linux says from where instead of ROUTE_ONE: from any address, all of its bits.
-proc nl_way6(q, to) {
+proc nl_way6(q, to, card, src) {
     alloc type := WAY_OTHER
     alloc iface := NET_IFACE
     alloc hop := 0
     alloc made := MADE_KERNEL
-    alloc metric := 256
-    alloc from := ip6_source_for(to)
+    alloc metric := METRIC_NEAR
+    alloc mtu := 0
+    alloc table := R4_MAIN
+    # Linux says which address of ours it would take, even if the question names one.
+    alloc from := to
     if ip6_is_ours(to) != 0 {
+        table := R4_LOCAL
         type := WAY_HERE
         iface := IFACE_LO
         metric := 0
     } else {
-        hop := nd_next_hop(to)
-        if hop == 0 or addr_is_none(from) {
+        ask_from := src
+        alloc r := rt6_look(to, card)
+        ask_from := 0
+        if r < 0 {
+            return r
+        }
+        from := to6_from != 0 ? to6_from : ip6_source_on(to, to6_card)
+        if addr_is_none(from) {
             return NET_ENETUNREACH
         }
-        if addr_same(hop, to) {
-            hop := 0
-        } else {
+        iface := to6_card
+        if to6_route != 0 {
+            made := to6_route.made
+            metric := to6_route.metric
+            table := rt6_table_of(to6_route)
+            mtu := to6_route.mtu
+        } elif to6_hop != to {
             made := MADE_ROUTER
-            metric := 1024
+            metric := METRIC_FAR
         }
+        if to6_hop != to { hop := to6_hop }
     }
-    nl_route(q, AF_INET6, 128 | (128 << 8), made, SCOPE_EVERYWHERE, type, 0)
+    nl_route_in(q, RTM_ROUTE, AF_INET6, 128 | (128 << 8), table, made, SCOPE_EVERYWHERE, type, 0)
     nl_attr(q, 1, to, 16)
-    nl_attr(q, 2, addr_any, 16)                 # RTA_SRC
+    nl_attr(q, 2, src == 0 ? addr_any : src, 16)        # RTA_SRC
     if hop != 0 { nl_attr(q, 5, hop, 16) }
     nl_attr_num(q, 4, iface, 4)
     nl_attr(q, 7, from, 16)
     nl_attr_num(q, 6, metric, 4)
+    nl_route_mtu(q, mtu)
+    if ask_mark != 0 { nl_attr_num(q, 16, ask_mark, 4) }
     nl_route_life(q, ND_FOREVER)
+    nl_attr_num(q, 20, 0, 1)
     nl_end(q)
     return 1
 }
 
 # --- Rules ------------------------------------------------------------------
-#
-# Nobody can add any, so there are those that every Linux begins with: first the table with
-# the machine's own addresses, then the usual one, then one that is empty.
 
-proc nl_rules(q, family) {
-    nl_rule(q, family, 0, 255)
-    nl_rule(q, family, 32766, ROUTE_TABLE)
-    return family == AF_INET ? nl_rule(q, family, 32767, 253) : 0
+proc nl_rules(q, six) {
+    alloc u := rules_list
+    loop u != 0 {
+        if u.six == six { nl_rule(q, u, RTM_RULE) }
+        u := u.next
+    }
+    return 0
 }
 
-proc nl_rule(q, family, order, table) {
-    nl_begin(q, RTM_RULE)
-    nl_num(q, family, 4)                        # for all addresses and kinds of service
-    nl_num(q, table, 1)
+# One of its two addresses.
+proc nl_rule_addr(q, type, a, bits, six) {
+    if bits == 0 {
+        return 0
+    }
+    return six ? nl_attr(q, type, a, 16) : nl_attr_ip(q, type, addr_v4(a))
+}
+
+proc nl_rule(q, u, message) {
+    u := Rule(u)
+    alloc less := (u.six == 0) * 96
+    nl_begin(q, message)
+    nl_num(q, u.six ? AF_INET6 : AF_INET, 1)
+    nl_num(q, max2(u.to_bits - less, 0), 1)
+    nl_num(q, max2(u.from_bits - less, 0), 1)
+    nl_num(q, u.tos, 1)
+    alloc table := u.action == RULE_TABLE ? u.table : 0
+    nl_num(q, table < 256 ? table : 252, 1)
     nl_num(q, 0, 2)
-    nl_num(q, 1, 1)                             # FR_ACT_TO_TBL
-    nl_num(q, 0, 4)
+    nl_num(q, u.action, 1)
+    # FIB_RULE_INVERT, and FIB_RULE_UNRESOLVED: there is no such rule to go to.
+    alloc lost := u.action == RULE_GOTO and rule_numbered(u.six, u.goto) == 0
+    nl_num(q, (u.others != 0) * 2 | lost * 4, 4)
     nl_attr_num(q, 15, table, 4)                # FRA_TABLE
-    nl_attr_num(q, 14, 0xFFFFFFFF, 4)           # FRA_SUPPRESS_PREFIXLEN: no routes are left out
-    nl_attr_num(q, 21, MADE_KERNEL, 1)          # FRA_PROTOCOL
-    if order != 0 { nl_attr_num(q, 6, order, 4) }
+    nl_attr_num(q, 14, u.least, 4)              # FRA_SUPPRESS_PREFIXLEN: -1 leaves out no routes
+    nl_attr_num(q, 21, u.made, 1)               # FRA_PROTOCOL
+    if u.action == RULE_GOTO { nl_attr_num(q, 4, u.goto, 4) }
+    if __peek8(u.came) != 0 { nl_attr(q, 3, u.came, cstr_len(u.came) + 1) }     # FRA_IIFNAME
+    if __peek8(u.card) != 0 { nl_attr(q, 17, u.card, cstr_len(u.card) + 1) }    # FRA_OIFNAME
+    if u.order != 0 { nl_attr_num(q, 6, u.order, 4) }
+    if u.mark != 0 { nl_attr_num(q, 10, u.mark, 4) }    # FRA_FWMARK
+    if u.mark != 0 or u.mask != 0 { nl_attr_num(q, 16, u.mask, 4) }
+    if u.user >= 0 {                            # FRA_UID_RANGE
+        nl_num(q, 12, 2)
+        nl_num(q, 20, 2)
+        nl_num(q, u.user, 4)
+        nl_num(q, u.user_last, 4)
+    }
+    nl_rule_addr(q, 1, u.to, u.to_bits, u.six)
+    nl_rule_addr(q, 2, u.from, u.from_bits, u.six)
     return nl_end(q)
 }
 
@@ -942,48 +1185,61 @@ alloc NUD_REACHABLE    := 2
 alloc NUD_STALE        := 4
 alloc NUD_DELAY        := 8
 alloc NUD_PROBE        := 16
+alloc NUD_PERMANENT    := 0x80            # a program has set it
 
-proc nl_neighbour(q, family, state, flags) {
-    nl_begin(q, RTM_NEIGH)
+alloc NUD_FAILED       := 0x20
+
+proc nl_neighbour(q, message, family, card, state, flags) {
+    nl_begin(q, message)
     nl_num(q, family, 4)
-    nl_num(q, NET_IFACE, 4)
+    nl_num(q, card, 4)
     nl_num(q, state, 2)
     nl_num(q, flags, 1)
     return nl_num(q, 1, 1)
 }
 
+# An entry of ARP.
+proc nl_neighbour4(q, e, message) {
+    alloc st := __peek64(e + ARP_STATE)
+    alloc state := NUD_INCOMPLETE
+    if st == ARP_FAILED { state := NUD_FAILED }
+    if st == ARP_KNOWN { state := __peek64(e + ARP_TIME) == ND_FOREVER ? NUD_PERMANENT : NUD_REACHABLE }
+    nl_neighbour(q, message, AF_INET, __peek64(e + ARP_CARD), state, 0)
+    nl_attr_ip(q, 1, __peek64(e + ARP_IP))              # NDA_DST
+    if st == ARP_KNOWN { nl_attr(q, 2, e + ARP_MAC, iface_mac_len(__peek64(e + ARP_CARD))) }    # NDA_LLADDR
+    return nl_end(q)
+}
+
 proc nl_neighbours(q) {
     alloc i := 0
-    loop net_present != 0 and i < ARP_MAX {
+    loop i < ARP_MAX {
         alloc e := arp_table + i * ARP_STRIDE
-        alloc st := __peek64(e + ARP_STATE)
-        if st != 0 {
-            nl_neighbour(q, AF_INET, 1 + (st == 2), 0)
-            nl_attr_ip(q, 1, __peek64(e + ARP_IP))      # NDA_DST
-            if st == 2 { nl_attr(q, 2, e + ARP_MAC, 6) }        # NDA_LLADDR
-            nl_end(q)
-        }
+        if __peek64(e + ARP_STATE) != 0 { nl_neighbour4(q, e, RTM_NEIGH) }
         i += 1
     }
     return 0
 }
 
+proc nl_neighbour6(q, e, message) {
+    alloc st := __peek64(e + N6_STATE)
+    alloc state := NUD_INCOMPLETE
+    if st == N6_SURE     { state := NUD_REACHABLE }
+    if st == N6_OLD      { state := NUD_STALE }
+    if st == N6_WAITING  { state := NUD_DELAY }
+    if st == N6_CHECKING { state := NUD_PROBE }
+    if st == N6_FAILED   { state := NUD_FAILED }
+    if n6_stays(e)       { state := NUD_PERMANENT }
+    nl_neighbour(q, message, AF_INET6, __peek64(e + N6_CARD), state, (r6_find(e + N6_ADDR) != 0) * 0x80)
+    nl_attr(q, 1, e + N6_ADDR, 16)
+    if st != N6_ASKING and st != N6_FAILED { nl_attr(q, 2, e + N6_MAC, iface_mac_len(__peek64(e + N6_CARD))) }
+    return nl_end(q)
+}
+
 proc nl_neighbours6(q) {
     alloc i := 0
-    loop net_present != 0 and ip6_on != 0 and i < N6_MAX {
+    loop i < N6_MAX {
         alloc e := n6_table + i * N6_SIZE
-        alloc st := __peek64(e + N6_STATE)
-        if st != 0 {
-            alloc state := NUD_INCOMPLETE
-            if st == N6_SURE     { state := NUD_REACHABLE }
-            if st == N6_OLD      { state := NUD_STALE }
-            if st == N6_WAITING  { state := NUD_DELAY }
-            if st == N6_CHECKING { state := NUD_PROBE }
-            nl_neighbour(q, AF_INET6, state, (r6_find(e + N6_ADDR) != 0) * 0x80)
-            nl_attr(q, 1, e + N6_ADDR, 16)
-            if st != N6_ASKING { nl_attr(q, 2, e + N6_MAC, 6) }
-            nl_end(q)
-        }
+        if __peek64(e + N6_STATE) != 0 { nl_neighbour6(q, e, RTM_NEIGH) }
         i += 1
     }
     return 0
