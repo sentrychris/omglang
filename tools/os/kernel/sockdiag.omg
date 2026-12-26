@@ -1,0 +1,880 @@
+# tools/os/kernel/sockdiag.omg
+#
+# Lists of sockets for a program that asks on a netlink socket of protocol 4, as on Linux
+# (NETLINK_SOCK_DIAG, raw-mode x86-64). ss does that: it can say which sockets it wants,
+# gets what TCP knows about each of them, and may end a connection (ss -K).
+#
+# There can be more sockets than answers fit into the queue of the one who asks. So the
+# question is kept (Query), and goes on whenever half of the queue has been read. Sockets
+# are told in the order in which they were made. One that comes or goes meanwhile is in
+# the list or is not, but no other one is missed or told twice.
+#
+# Not there: control groups, sockets of DCCP, SCTP and MPTCP, because OMG OS has none of
+# them, and the oldest form of the question (TCPDIAG_GETSOCK), which nothing uses any more.
+
+alloc NETLINK_SOCKETS  := 4
+
+alloc DIAG_OLD         := 18              # and 19: what was asked before there were families
+alloc DIAG_ASK         := 20
+alloc DIAG_END         := 21              # end this connection
+alloc DIAG_FAMILIES    := 46              # numbers of families from here on are wrong
+
+# The question of each family, and what an answer has in front of its attributes.
+alloc INET_ASK         := 56
+alloc INET_SAY         := 72
+alloc UNIX_ASK         := 24
+alloc UNIX_SAY         := 16
+alloc LINK_ASK         := 20
+alloc LINK_SAY         := 28
+
+# Attributes of the question, and of an answer about the network. The bit for number n in
+# what a program wants to know (ext) is 1 << (n - 1).
+alloc ASK_CODE         := 1
+alloc ASK_PROTO        := 3
+alloc SAY_MEMORY       := 1
+alloc SAY_INFO         := 2
+alloc SAY_CONG         := 4
+alloc SAY_TOS          := 5
+alloc SAY_CLASS        := 6
+alloc SAY_SK_MEMORY    := 7
+alloc SAY_SHUT         := 8
+alloc SAY_PROTO        := 10
+alloc SAY_ONLY_6       := 11
+alloc SAY_MARK         := 15
+alloc SAY_PRIORITY     := 17
+alloc SAY_OPTIONS      := 22
+
+# The same for sockets between programs. The bit for number n is 1 << n, but for the last.
+alloc SAY_NAME         := 0
+alloc SAY_FILE         := 1
+alloc SAY_PEER         := 2
+alloc SAY_WAITING      := 3
+alloc SAY_LENGTHS      := 4
+alloc SAY_LS_MEMORY    := 5
+alloc SAY_LS_SHUT      := 6
+alloc SAY_LS_USER      := 7
+alloc WANT_LS_USER     := 0x40
+
+# What a little program that chooses sockets can do.
+alloc CODE_NOTHING     := 0
+alloc CODE_JUMP        := 1
+alloc CODE_FROM_LEAST  := 2               # a port,
+alloc CODE_FROM_MOST   := 3
+alloc CODE_TO_LEAST    := 4
+alloc CODE_TO_MOST     := 5
+alloc CODE_ANY_PORT    := 6               # one that the program did not choose itself,
+alloc CODE_FROM        := 7               # an address, maybe with a port,
+alloc CODE_TO          := 8
+alloc CODE_CARD        := 9
+alloc CODE_MARK        := 10
+alloc CODE_FROM_IS     := 11
+alloc CODE_TO_IS       := 12
+alloc CODE_GROUP       := 13              # a control group
+
+alloc DIAG_AT_ONCE     := 64              # sockets that are told before we look at the queue
+
+alloc ESTALE           := 116
+
+# The numbers of these three states are for bits.
+alloc STATE_CLOSED     := 7
+alloc STATE_LISTENS    := 10
+alloc STATE_BOUND      := 13              # closed, but it has a port
+
+# Listening sockets come first, then those that only have a port, then the others.
+alloc TURN_LISTENS     := 0
+alloc TURN_BOUND       := 1
+alloc TURN_OTHERS      := 2
+
+# A question. What the program sent, without the header, lies behind it.
+alloc Query := __layout({
+    family: 1,
+    kind: 1,                                # SK_*, 0: no such protocol. Unused by the others
+    want: 4,                                # which attributes
+    states: 4,                              # a bit for each
+    admin: 1,                               # the program may know about marks
+    busy: 1,                                # somebody is putting the answer together
+    turn: 1,                                # TURN_*
+    seq: 4,                                 # its number, for the answers
+    after: 8,                               # the number of the last socket that was told
+    code: 8,                                # the program that chooses, or 0
+    code_len: 4,
+    here: [8, 2],                             # addresses, IPv4 as in the rest of the kernel
+    there: [8, 2]
+})
+
+# === Questions ==============================================================
+
+# As netlink_answer, but 2 stands for: the answer has begun, and it ends itself.
+proc diag_answer(p, q, msg, len, type, all) {
+    alloc size := len - NLMSG_HDR
+    if type < DIAG_OLD or type > DIAG_END or (type >= DIAG_ASK and size < 2) {
+        return 0 - EINVAL
+    }
+    if type < DIAG_ASK {
+        return 0 - EOPNOTSUPP
+    }
+    alloc family := __peek8(msg + NLMSG_HDR)
+    if family >= DIAG_FAMILIES {
+        return 0 - EINVAL
+    }
+    alloc least := 0
+    if family == AF_INET or family == AF_INET6 { least := INET_ASK }
+    if family == AF_LOCAL { least := UNIX_ASK }
+    if family == AF_NETLINK { least := LINK_ASK }
+    if least == 0 {
+        return 0 - ENOENT
+    }
+    if type == DIAG_END and least != INET_ASK {
+        return 0 - EOPNOTSUPP
+    }
+    if size < least {
+        return 0 - EINVAL
+    }
+    if family == AF_NETLINK and all == 0 {
+        return 0 - EOPNOTSUPP
+    }
+    alloc s := __peek64(q + NK_SOCK)
+    all := all and type == DIAG_ASK
+    if all and __peek64(s + LS_ASK) != 0 {
+        return 0 - EBUSY                        # one after the other
+    }
+    alloc a := Query(kcalloc(__sizeof(Query) + size))
+    if a == 0 {
+        return NET_ENOBUFS
+    }
+    __memcpy(a + __sizeof(Query), msg + NLMSG_HDR, size)
+    a.family := family
+    a.admin := user_can(p, CAP_NET_ADMIN)
+    a.seq := __peek64(q + NK_SEQ)
+    alloc r := 0
+    if least == INET_ASK { r := diag_read(a, size, all) }
+    if least == UNIX_ASK {
+        a.states := __peek32(a + __sizeof(Query) + 4)
+        a.want := __peek32(a + __sizeof(Query) + 12)
+        a.after := __lsr(-1, 1)                 # the newest comes first there
+    }
+    if least == LINK_ASK {
+        a.want := __peek32(a + __sizeof(Query) + 8)
+        a.after := __lsr(-1, 1)
+    }
+    if r == 0 and all {
+        __poke64(s + LS_ASK, a)
+        diag_go_on(s)
+        return 2
+    }
+    if r == 0 and least == UNIX_ASK {
+        r := diag_one_local(a, q)
+    } elif r == 0 {
+        net_acquire()
+        r := diag_one(p, a, q, type == DIAG_END)
+        net_release()
+    }
+    kfree(a)
+    return r
+}
+
+# The rest of a question about the network.
+proc diag_read(a, size, all) {
+    a := Query(a)
+    alloc ask := a + __sizeof(Query)
+    alloc proto := __peek8(ask + 1)
+    a.want := __peek8(ask + 2)
+    a.states := __peek32(ask + 4)
+    if a.family == AF_INET6 {
+        addr_copy(a + Query.here, ask + 12)
+        addr_copy(a + Query.there, ask + 28)
+    } else {
+        addr_set_v4(a + Query.here, get_be32(ask + 12))
+        addr_set_v4(a + Query.there, get_be32(ask + 28))
+    }
+    alloc at := ask + INET_ASK
+    alloc end := ask + size
+    loop end - at >= 4 {
+        alloc n := __peek16(at)
+        if n < 4 or n > end - at {
+            break
+        }
+        alloc type := __peek16(at + 2) & 0x3FFF
+        if type == ASK_PROTO {
+            if n != 8 {
+                return 0 - EINVAL
+            }
+            proto := __peek32(at + 4)
+        }
+        if type == ASK_CODE {
+            a.code := at + 4
+            a.code_len := n - 4
+        }
+        at += (n + 3) & (-4)
+    }
+    if proto == IP_TCP { a.kind := SK_TCP }
+    if proto == IP_UDP { a.kind := SK_UDP }
+    if proto == IP_RAW { a.kind := SK_RAW }
+    if all and a.code != 0 {
+        return code_check(a.code, a.code_len, a.admin)
+    }
+    return 0
+}
+
+# === One After the Other ====================================================
+
+# Give the program that asked as much as fits into its queue, or all that is left.
+proc diag_go_on(s) {
+    alloc a := Query(diag_take(s, 0))
+    if a == 0 {
+        return 0
+    }
+    alloc q := kcalloc(NK_SIZE)
+    alloc t := text_new(NL_PART + 1096)
+    alloc over := q == 0 or t == 0
+    if over == 0 {
+        __poke64(q + NK_TEXT, t)
+        __poke64(q + NK_SOCK, s)
+        __poke64(q + NK_SEQ, a.seq)
+        __poke64(q + NK_FLAGS, NLM_MULTI)
+        loop over == 0 and a != 0 {
+            over := 1
+            if a.family == AF_INET or a.family == AF_INET6 {
+                if a.kind != 0 { over := diag_sockets(a, q) }
+            } else {
+                over := diag_locals(a, q)
+            }
+            nl_flush(q)
+            if __peek64(q + NK_LOST) != 0 { over := 1 }
+            if over == 0 { a := Query(diag_take(s, a)) }
+        }
+        if over and __peek64(q + NK_LOST) == 0 {
+            alloc r := 0
+            if a.family == AF_NETLINK {
+                alloc proto := __peek8(a + __sizeof(Query) + 1)
+                if proto >= 32 and proto != 255 { r := 0 - ENOENT }
+            } elif a.family != AF_LOCAL and a.kind == 0 {
+                r := 0 - ENOENT
+            }
+            nl_begin(q, NLMSG_DONE)
+            nl_num(q, r, 4)
+            nl_end(q)
+            nl_flush(q)
+        }
+    }
+    if over {
+        # Without the end of the list it is told that something is missing.
+        alloc lost := q == 0 or t == 0
+        if lost == 0 { lost := __peek64(q + NK_LOST) }
+        __poke64(s + LS_ASK, 0)
+        kfree(a)
+        if lost { netlink_lost(s) }
+    }
+    if t != 0 { text_free(t) }
+    return kfree(q)
+}
+
+# The question that this socket still has, for one who goes on with it. 0 when there is
+# none, somebody else is at it, or enough waits to be read. Who has it already gives it
+# back with that: seeing that the queue is full and letting go is one step, so whoever
+# reads the queue empty goes on.
+proc diag_take(s, mine) {
+    alloc flags := hal_irq_save()
+    alloc a := Query(__peek64(s + LS_ASK))
+    if a != 0 {
+        if mine == 0 and a.busy != 0 {
+            a := 0
+        } else {
+            a.busy := __peek64(s + LS_HELD) <= __lsr(LM_ROOM, 1)
+            if a.busy == 0 { a := 0 }
+        }
+    }
+    hal_irq_restore(flags)
+    return a
+}
+
+# === Sockets of the Network =================================================
+
+proc diag_is_six(sk) {
+    return (tk(sk, SK_SPEAKS) & SPEAKS_6) != 0
+}
+
+# Linux's number for its state.
+proc diag_state(sk) {
+    if tk(sk, SK_KIND) == SK_TCP {
+        return ti_state(sk)
+    }
+    return addr_is_none(sk + SK_RADDR) ? STATE_CLOSED : 1
+}
+
+# Nobody has it any more, and it only waits for the other side or for late packets.
+proc diag_is_late(sk) {
+    alloc st := tk(sk, TK_STATE)
+    return tk(sk, SK_KIND) == SK_TCP and (st == TS_TIME_WAIT or (st == TS_FIN_WAIT2 and tk(sk, TK_DETACHED) != 0))
+}
+
+# Under the lock of the network. Returns 1 at the end of the list.
+proc diag_sockets(a, q) {
+    a := Query(a)
+    net_acquire()
+    alloc n := 0
+    loop a.turn <= TURN_OTHERS and n < DIAG_AT_ONCE {
+        alloc sk := sk_first()
+        loop sk != 0 and n < DIAG_AT_ONCE {
+            if tk(sk, SK_SERIAL) > a.after and tk(sk, SK_KIND) == a.kind and diag_is_six(sk) == (a.family == AF_INET6) {
+                if diag_wants(a, sk) {
+                    diag_tell(a, q, sk)
+                    n += 1
+                }
+                a.after := tk(sk, SK_SERIAL)
+            }
+            sk := sk_after(sk)
+        }
+        if n < DIAG_AT_ONCE {
+            a.turn := a.turn + 1
+            a.after := 0
+        }
+    }
+    net_release()
+    return a.turn > TURN_OTHERS
+}
+
+# In this turn. As on Linux the ports of the question do not count for those that only
+# have one.
+proc diag_wants(a, sk) {
+    a := Query(a)
+    alloc state := diag_state(sk)
+    alloc turn := TURN_OTHERS
+    alloc from := get_be16(a + __sizeof(Query) + 8)
+    alloc to := get_be16(a + __sizeof(Query) + 10)
+    if a.kind == SK_TCP and state == STATE_LISTENS {
+        turn := TURN_LISTENS
+        if to != 0 { return 0 }
+    } elif a.kind == SK_TCP and state == STATE_CLOSED {
+        turn := TURN_BOUND
+        state := STATE_BOUND
+        from := 0
+        to := 0
+        if tk(sk, SK_LPORT) == 0 or (tk(sk, TK_CALLED) != 0 and (tk(sk, SK_OPTIONS) & SKO_OUR_PORT) == 0) { return 0 }
+    } elif a.kind == SK_UDP and tk(sk, SK_LPORT) == 0 {
+        return 0
+    }
+    if turn != a.turn or (__lsr(a.states, state) & 1) == 0 {
+        return 0
+    }
+    if (from != 0 and from != tk(sk, SK_LPORT)) or (to != 0 and to != tk(sk, SK_RPORT)) {
+        return 0
+    }
+    return a.code == 0 or code_run(a.code, a.code_len, sk)
+}
+
+# Exactly one, by its addresses and ports. UDP has them the other way round when it is asked
+# about one, and says so if it is another one than before.
+proc diag_one(p, a, q, kill) {
+    a := Query(a)
+    alloc ask := a + __sizeof(Query)
+    alloc from := get_be16(ask + 8)
+    alloc to := get_be16(ask + 10)
+    alloc here := a + Query.here
+    alloc there := a + Query.there
+    alloc sk := 0
+    if a.kind == SK_TCP {
+        sk := tcp_find(here, from, there, to)
+        if sk == 0 { sk := tcp_find_listener(here, from, there, to) }
+    } elif a.kind == SK_UDP {
+        sk := kill ? udp_find(there, to, here, from) : udp_find(here, from, there, to)
+    } elif a.kind == SK_RAW {
+        sk := diag_find_raw(__peek8(ask + 3), here, there, a.family == AF_INET6)
+    }
+    if sk == 0 {
+        return 0 - ENOENT
+    }
+    alloc cookie := __peek64(ask + 48)
+    if cookie != -1 and cookie != tk(sk, SK_SERIAL) and a.kind != SK_RAW {
+        return a.kind == SK_TCP ? 0 - ENOENT : 0 - ESTALE
+    }
+    if kill == 0 {
+        diag_tell(a, q, sk)
+        return 1
+    }
+    if user_can(p, CAP_NET_ADMIN) == 0 {
+        return 0 - EPERM
+    }
+    if a.kind == SK_TCP { return tcp_abort(sk) }
+    __poke64(sk + UK_ERROR, NET_ECONNABORTED)
+    sk_forget_way(sk)
+    net_event_at(sk)
+    return 0
+}
+
+# A socket without an address, or a question without one, fits all.
+proc diag_find_raw(proto, here, there, six) {
+    alloc sk := sk_port_first(proto)
+    loop sk != 0 {
+        if tk(sk, SK_KIND) == SK_RAW and tk(sk, SK_PROTO) == proto and diag_is_six(sk) == six {
+            alloc at := addr_is_none(sk + SK_LADDR) or addr_same(sk + SK_LADDR, here)
+            alloc to := addr_is_none(sk + SK_RADDR) or addr_is_none(there) or addr_same(sk + SK_RADDR, there)
+            if at and to { return sk }
+        }
+        sk := sk_port_next(sk)
+    }
+    return 0
+}
+
+# --- An Answer --------------------------------------------------------------
+
+proc diag_address(at, addr, six) {
+    if six {
+        addr_copy(at, addr)
+    } elif addr_is_v4(addr) {
+        __poke32(at, __peek32(addr + 12))
+    }
+    return 0
+}
+
+proc diag_ms(tick) {
+    return __udiv(max2(tick - pit_ticks, 0) * 1000, pit_hz)
+}
+
+proc diag_tell(a, q, sk) {
+    a := Query(a)
+    nl_begin(q, DIAG_ASK)
+    alloc at := nl_space(q, INET_SAY)
+    if at == 0 {
+        return nl_end(q)
+    }
+    alloc six := diag_is_six(sk)
+    alloc tcp := tk(sk, SK_KIND) == SK_TCP
+    alloc state := diag_state(sk)
+    alloc late := diag_is_late(sk)
+    alloc called := tcp and state == 3          # only our answer to the call is on its way
+    __poke8(at, six ? AF_INET6 : AF_INET)
+    __poke8(at + 1, state)
+    put_be16(at + 4, tk(sk, SK_KIND) == SK_RAW ? tk(sk, SK_PROTO) : tk(sk, SK_LPORT))
+    put_be16(at + 6, tk(sk, SK_RPORT))
+    diag_address(at + 8, sk + SK_LADDR, six)
+    diag_address(at + 24, sk + SK_RADDR, six)
+    __poke32(at + 40, tk(sk, SK_CARD))
+    __poke64(at + 44, tk(sk, SK_SERIAL))
+    if tcp { diag_timer(sk, at, state, late) }
+    if late == 0 and called == 0 {
+        __poke32(at + 56, tcp ? tab_unread(sk) : tk(sk, SK_RX_BYTES))
+        if tcp { __poke32(at + 60, state == STATE_LISTENS ? tk(sk, TK_BACKLOG) : tab_unsent(sk)) }
+        __poke32(at + 64, owner_uid(tk(sk, SK_USER)))
+        __poke32(at + 68, tk(sk, SK_NUMBER))
+        diag_attributes(a, q, sk, six, tcp, state)
+    }
+    if a.admin != 0 { nl_attr_num(q, SAY_MARK, tk(sk, SK_SAID + SD_MARK), 4) }
+    return nl_end(q)
+}
+
+# Which timer runs, how often it did, and how many milliseconds are left.
+proc diag_timer(sk, at, state, late) {
+    alloc timer := 0
+    alloc again := 0
+    alloc tick := 0
+    if state == STATE_LISTENS or state == STATE_CLOSED {
+        return 0
+    }
+    if late {
+        timer := 3
+        tick := tk(sk, TK_END_AT)
+    } elif tk(sk, TK_RTX_AT) != 0 {
+        timer := tk(sk, TK_SND_WND) == 0 and state != 2 and state != 3 ? 4 : 1
+        again := tk(sk, TK_RTX_TRIES)
+        tick := tk(sk, TK_RTX_AT)
+    } elif tk(sk, TK_LOSS_AT) != 0 or tk(sk, TK_PROBE_AT) != 0 {
+        timer := 1
+        tick := tk(sk, TK_LOSS_AT) != 0 ? tk(sk, TK_LOSS_AT) : tk(sk, TK_PROBE_AT)
+    } elif (tk(sk, SK_OPTIONS) & SKO_KEEP) != 0 {
+        timer := 2
+        again := tk(sk, TK_KEEP_ASKED)
+        tick := tcp_keep_at(sk)
+    }
+    __poke8(at + 2, timer)
+    __poke8(at + 3, min2(again, 255))
+    if timer != 0 { __poke32(at + 52, diag_ms(tick)) }
+    return 0
+}
+
+# Whether its program, or the other side, has ended a direction: 1: reading, 2: writing.
+proc diag_shut(sk) {
+    alloc shut := tk(sk, SK_SHUT)
+    if tk(sk, SK_KIND) == SK_TCP {
+        if tk(sk, TK_STATE) == TS_CLOSED {
+            return tk(sk, TK_CALLED) != 0 ? 3 : shut
+        }
+        shut := (shut & 1) | (tk(sk, TK_EOF) != 0) | (tk(sk, TK_FIN) != 0) * 2
+    }
+    return shut
+}
+
+proc diag_attributes(a, q, sk, six, tcp, state) {
+    a := Query(a)
+    alloc want := a.want << 1                   # now the bit for number n is 1 << n
+    nl_attr_num(q, SAY_SHUT, diag_shut(sk), 1)
+    if (want & (1 << SAY_TOS)) != 0 { nl_attr_num(q, SAY_TOS, six ? 0 : tk(sk, SK_TOS), 1) }
+    if six and (want & (1 << SAY_CLASS)) != 0 { nl_attr_num(q, SAY_CLASS, tk(sk, SK_TOS), 1) }
+    if six and (state == STATE_LISTENS or state == STATE_CLOSED) {
+        nl_attr_num(q, SAY_ONLY_6, tk(sk, SK_SPEAKS) == SPEAKS_6 and tk(sk, SK_KIND) != SK_RAW, 1)
+    }
+    if (want & (1 << SAY_CLASS)) != 0 { nl_attr_num(q, SAY_PRIORITY, tk(sk, SK_SAID + SD_PRIORITY), 4) }
+    alloc has := tk(sk, SK_OPTIONS)
+    alloc bits := ((has & SKO_SAY_WHY) != 0) | tcp * 2 | ((has & SKO_FREE) != 0) * 4 | ((has & SKO_NOT_US) == 0) * 16
+    bits := bits | ((has & SKO_CLEAR) != 0) * 32 | (six == 0 and (has & SKO_ONLY_MINE) == 0) * 64
+    bits := bits | ((has & SKO_LATE_PORT) != 0) * 256
+    nl_attr_num(q, SAY_OPTIONS, bits, 2)
+    if tk(sk, SK_KIND) == SK_RAW { nl_attr_num(q, SAY_PROTO, tk(sk, SK_PROTO), 1) }
+    if (want & (1 << SAY_MEMORY)) != 0 {
+        nl_num(q, 20, 2)
+        nl_num(q, SAY_MEMORY, 2)
+        nl_num(q, tk(sk, tcp ? TK_RX_LEN : SK_RX_BYTES), 4)
+        nl_num(q, tcp ? tk(sk, TK_TX_LEN) : 0, 4)
+        nl_num(q, 0, 8)
+    }
+    if (want & (1 << SAY_SK_MEMORY)) != 0 {
+        nl_num(q, 40, 2)
+        nl_num(q, SAY_SK_MEMORY, 2)
+        alloc memory := nl_space(q, 36)
+        if memory != 0 { ask_memory(sk, memory) }
+    }
+    if tcp and (want & (1 << SAY_INFO)) != 0 {
+        nl_num(q, TCP_INFO_SIZE + 4, 2)
+        nl_num(q, SAY_INFO, 2)
+        alloc info := nl_space(q, TCP_INFO_SIZE)
+        if info != 0 { ti_fill(sk, info) }
+    }
+    if tcp and (want & (1 << SAY_CONG)) != 0 {
+        if tk(sk, TK_RENO) != 0 { nl_attr(q, SAY_CONG, omg_cstr("reno"), 5) } else { nl_attr(q, SAY_CONG, omg_cstr("cubic"), 6) }
+    }
+    return 0
+}
+
+# === Little Programs That Choose ============================================
+
+# A step is four bytes: what to look at, how many bytes to go on when it is so, and how many
+# when it is not (2). What it compares with lies behind it. Whoever arrives at the end has
+# found one, whoever goes further has not.
+
+# Every step must be whole, and every jump end at one.
+proc code_check(code, size, admin) {
+    if size < 4 {
+        return 0 - EINVAL
+    }
+    alloc at := code
+    alloc left := size
+    loop left > 0 {
+        if left < 4 {
+            return 0 - EINVAL
+        }
+        alloc what := __peek8(at)
+        alloc yes := __peek8(at + 1)
+        alloc no := __peek16(at + 2)
+        alloc least := code_least(at, left)
+        if what == CODE_MARK and admin == 0 {
+            return 0 - EPERM
+        }
+        if least == 0 or least > left {
+            return 0 - EINVAL
+        }
+        if what != CODE_NOTHING {
+            if no < least or no > left + 4 or (no & 3) != 0 {
+                return 0 - EINVAL
+            }
+            if no < left and code_has_step(code, size, left - no) == 0 {
+                return 0 - EINVAL
+            }
+        }
+        if yes < least or yes > left + 4 or (yes & 3) != 0 {
+            return 0 - EINVAL
+        }
+        at += yes
+        left -= yes
+    }
+    return left == 0 ? 0 : 0 - EINVAL
+}
+
+# How long the step is at least, or 0 if it is none.
+proc code_least(at, left) {
+    alloc what := __peek8(at)
+    if what == CODE_NOTHING or what == CODE_JUMP or what == CODE_ANY_PORT {
+        return 4
+    }
+    if what == CODE_FROM or what == CODE_TO {
+        if left < 12 {
+            return 0
+        }
+        alloc family := __peek8(at + 4)
+        alloc bytes := family == AF_INET6 ? 16 : (family == AF_INET ? 4 : 0)
+        if (bytes == 0 and family != 0) or __peek8(at + 5) > bytes * 8 {
+            return 0
+        }
+        return 12 + bytes
+    }
+    if what == CODE_MARK or what == CODE_GROUP {
+        return 12
+    }
+    return what <= CODE_TO_IS ? 8 : 0
+}
+
+# Whether one starts that many bytes before the end.
+proc code_has_step(code, size, left) {
+    loop size >= left {
+        if size == left {
+            return 1
+        }
+        alloc yes := __peek8(code + 1)
+        if yes < 4 or (yes & 3) != 0 {
+            return 0
+        }
+        code += yes
+        size -= yes
+    }
+    return 0
+}
+
+proc code_run(at, left, sk) {
+    loop left > 0 {
+        alloc step := code_step(at, sk) != 0 ? __peek8(at + 1) : __peek16(at + 2)
+        at += step
+        left -= step
+    }
+    return left == 0
+}
+
+proc code_step(at, sk) {
+    alloc what := __peek8(at)
+    alloc from := tk(sk, SK_KIND) == SK_RAW ? tk(sk, SK_PROTO) : tk(sk, SK_LPORT)
+    alloc to := tk(sk, SK_RPORT)
+    if what == CODE_NOTHING { return 1 }
+    if what == CODE_JUMP { return 0 }
+    if what == CODE_ANY_PORT { return diag_is_late(sk) or (tk(sk, SK_OPTIONS) & SKO_OUR_PORT) == 0 }
+    if what == CODE_FROM { return code_place(at + 4, sk + SK_LADDR, from, diag_is_six(sk)) }
+    if what == CODE_TO { return code_place(at + 4, sk + SK_RADDR, to, diag_is_six(sk)) }
+    if what == CODE_CARD { return __peek32(at + 4) == tk(sk, SK_CARD) }
+    if what == CODE_MARK { return (tk(sk, SK_SAID + SD_MARK) & __peek32(at + 8)) == __peek32(at + 4) }
+    if what == CODE_GROUP { return 0 }
+    alloc port := __peek16(at + 6)              # that of the empty step behind it
+    if what == CODE_FROM_LEAST { return from >= port }
+    if what == CODE_FROM_MOST { return from <= port }
+    if what == CODE_TO_LEAST { return to >= port }
+    if what == CODE_TO_MOST { return to <= port }
+    return (what == CODE_FROM_IS ? from : to) == port
+}
+
+# A family or 0, how many bits of the address count, a port or -1, and the address.
+proc code_place(want, addr, port, six) {
+    if __peek32(want + 4) != 0xFFFFFFFF and __peek32(want + 4) != port {
+        return 0
+    }
+    alloc family := __peek8(want)
+    alloc bits := __peek8(want + 1)
+    if family == AF_INET6 {
+        return six and bits_same(addr, want + 8, bits)
+    }
+    if family == AF_INET and six and addr_is_v4(addr) == 0 {
+        return 0
+    }
+    return bits_same(addr + 12, want + 8, bits)
+}
+
+# Whether the first so many bits are the same.
+proc bits_same(a, b, bits) {
+    loop bits >= 8 {
+        if __peek8(a) != __peek8(b) {
+            return 0
+        }
+        a += 1
+        b += 1
+        bits -= 8
+    }
+    return bits == 0 or __lsr(__peek8(a) ^ __peek8(b), 8 - bits) == 0
+}
+
+# === Sockets Between Programs, and Those for Netlink ========================
+
+# The newest comes first. Each is told with interrupts off, because it can be closed at any
+# other moment. Returns 1 at the end of the list.
+proc diag_locals(a, q) {
+    a := Query(a)
+    alloc links := a.family == AF_NETLINK
+    alloc n := 0
+    loop n < DIAG_AT_ONCE {
+        alloc flags := hal_irq_save()
+        alloc s := local_list
+        loop s != 0 {
+            if __peek64(s + LS_NUMBER) < a.after and sock_is_netlink(s) == links {
+                if links ? link_wanted(a, s) : (__lsr(a.states, local_state(s)) & 1) { break }
+            }
+            s := __peek64(s + LS_ALL)
+        }
+        if s != 0 {
+            a.after := __peek64(s + LS_NUMBER)
+            if links { diag_tell_link(a, q, s) } else { diag_tell_local(a, q, s) }
+        }
+        hal_irq_restore(flags)
+        if s == 0 {
+            return 1
+        }
+        n += 1
+    }
+    return 0
+}
+
+# One, by its number.
+proc diag_one_local(a, q) {
+    a := Query(a)
+    alloc ask := a + __sizeof(Query)
+    alloc number := __peek32(ask + 8)
+    alloc cookie := __peek64(ask + 16)
+    if number == 0 {
+        return 0 - EINVAL
+    }
+    alloc r := 0 - ENOENT
+    alloc flags := hal_irq_save()
+    alloc s := local_list
+    loop s != 0 {
+        if __peek64(s + LS_NUMBER) == number and sock_is_netlink(s) == 0 and (__peek64(s + LS_PASS) & LP_WAITS) == 0 {
+            r := 0 - ESTALE
+            if cookie == -1 or cookie == number {
+                diag_tell_local(a, q, s)
+                r := 1
+            }
+        }
+        s := __peek64(s + LS_ALL)
+    }
+    hal_irq_restore(flags)
+    return r
+}
+
+# Linux's number for its state.
+proc local_state(s) {
+    if __peek64(s + LS_STATE) == LS_LISTENS {
+        return STATE_LISTENS
+    }
+    alloc met := __peek64(s + LS_STATE) == LS_CONNECTED or __peek64(s + LS_PEER) != 0 or (__peek64(s + LS_PASS) & LP_MET) != 0
+    return met ? 1 : STATE_CLOSED
+}
+
+# As diag_shut.
+proc local_shut(s) {
+    if local_is_stream(s) == 0 {
+        return __peek64(s + LS_SHUT)
+    }
+    if __peek64(s + LS_STATE) != LS_CONNECTED {
+        return 0
+    }
+    alloc rx := __peek64(s + LS_RX)
+    alloc tx := __peek64(s + LS_TX)
+    alloc reads := __peek64(rx + PIPE_WRITERS) == 0 or __peek64(rx + PIPE_READERS) == 0
+    alloc writes := __peek64(tx + PIPE_WRITERS) == 0 or __peek64(tx + PIPE_READERS) == 0
+    return reads + writes * 2
+}
+
+# With interrupts off, as those below.
+proc diag_tell_local(a, q, s) {
+    a := Query(a)
+    nl_begin(q, DIAG_ASK)
+    alloc at := nl_space(q, UNIX_SAY)
+    if at == 0 {
+        return nl_end(q)
+    }
+    alloc waits := (__peek64(s + LS_PASS) & LP_WAITS) != 0      # no program has it yet
+    alloc state := local_state(s)
+    __poke8(at, AF_LOCAL)
+    __poke8(at + 1, __peek64(s + LS_TYPE))
+    __poke8(at + 2, state)
+    __poke32(at + 4, waits ? 0 : __peek64(s + LS_NUMBER))
+    __poke64(at + 8, __peek64(s + LS_NUMBER))
+    alloc want := a.want
+    alloc name_len := __peek64(s + LS_NAME_LEN)
+    if (want & (1 << SAY_NAME)) != 0 and name_len > 2 { nl_attr(q, SAY_NAME, s + LS_NAME + 2, name_len - 2) }
+    alloc f := File(__peek64(s + LS_FILE))
+    if (want & (1 << SAY_FILE)) != 0 and f != 0 {
+        nl_num(q, 12, 2)
+        nl_num(q, SAY_FILE, 2)
+        nl_num(q, f.ent < 0 ? number_made(f) : f.ent + 1, 4)    # as stat says it
+        nl_num(q, f.ent < 0 ? 1 : (fs_node(f.vol, 0) >> NODE_SHIFT) + 1, 4)
+    }
+    alloc peer := __peek64(s + LS_PEER)
+    if (want & (1 << SAY_PEER)) != 0 and (peer != 0 or __peek64(s + LS_STATE) == LS_CONNECTED) {
+        nl_attr_num(q, SAY_PEER, peer_number(peer), 4)
+    }
+    if (want & (1 << SAY_WAITING)) != 0 and state == STATE_LISTENS {
+        nl_num(q, 4 + __peek64(s + LS_WAITING) * 4, 2)
+        nl_num(q, SAY_WAITING, 2)
+        alloc c := __peek64(s + LS_QUEUE)
+        loop c != 0 {
+            nl_num(q, peer_number(__peek64(c + LS_PEER)), 4)
+            c := __peek64(c + LS_NEXT)
+        }
+    }
+    if (want & (1 << SAY_LENGTHS)) != 0 {
+        nl_num(q, 12, 2)
+        nl_num(q, SAY_LENGTHS, 2)
+        nl_num(q, state == STATE_LISTENS ? __peek64(s + LS_WAITING) : local_unread(s), 4)
+        nl_num(q, state == STATE_LISTENS ? __peek64(s + LS_BACKLOG) : local_unsent(s), 4)
+    }
+    if (want & (1 << SAY_LS_MEMORY)) != 0 { diag_local_memory(q, SAY_LS_MEMORY, s) }
+    if (want & WANT_LS_USER) != 0 { nl_attr_num(q, SAY_LS_USER, waits ? 0 : owner_uid(__peek64(s + LS_USER)), 4) }
+    nl_attr_num(q, SAY_LS_SHUT, local_shut(s), 1)
+    return nl_end(q)
+}
+
+# 0 while no program has accepted it.
+proc peer_number(s) {
+    if s == 0 or (__peek64(s + LS_PASS) & LP_WAITS) != 0 {
+        return 0
+    }
+    return __peek64(s + LS_NUMBER)
+}
+
+proc local_has_pipes(s) {
+    return local_is_stream(s) and __peek64(s + LS_STATE) == LS_CONNECTED
+}
+
+proc local_unread(s) {
+    if local_is_stream(s) == 0 {
+        return msg_waiting(s)
+    }
+    return local_has_pipes(s) ? pipe_used(__peek64(s + LS_RX)) : 0
+}
+
+proc local_unsent(s) {
+    return local_has_pipes(s) ? pipe_used(__peek64(s + LS_TX)) : 0
+}
+
+# As ask_memory.
+proc diag_local_memory(q, type, s) {
+    nl_num(q, 40, 2)
+    nl_num(q, type, 2)
+    alloc at := nl_space(q, 36)
+    if at != 0 {
+        alloc said := s + LS_SAID
+        __poke32(at, local_is_stream(s) ? local_unread(s) : __peek64(s + LS_HELD))
+        __poke32(at + 4, sock_buffer(said, 1))
+        __poke32(at + 8, local_unsent(s))
+        __poke32(at + 12, sock_buffer(said, 0))
+    }
+    return 0
+}
+
+proc link_wanted(a, s) {
+    alloc proto := __peek8(a + __sizeof(Query) + 1)
+    return proto == 255 or proto == link_proto(s)
+}
+
+# Which groups of news it wants to hear is left out: there is no news yet.
+proc diag_tell_link(a, q, s) {
+    a := Query(a)
+    nl_begin(q, DIAG_ASK)
+    alloc at := nl_space(q, LINK_SAY)
+    if at == 0 {
+        return nl_end(q)
+    }
+    __poke8(at, AF_NETLINK)
+    __poke8(at + 1, link_type(s))
+    __poke8(at + 2, link_proto(s))
+    __poke8(at + 3, (__peek64(s + LS_PASS) & LP_MET) != 0 ? 1 : STATE_CLOSED)
+    __poke32(at + 4, __peek32(s + LS_NAME + 4))
+    __poke32(at + 16, __peek64(s + LS_NUMBER))
+    __poke64(at + 20, __peek64(s + LS_NUMBER))
+    if (a.want & 1) != 0 { diag_local_memory(q, 0, s) }
+    if (a.want & 8) != 0 { nl_attr_num(q, 4, __peek64(s + LS_ASK) != 0, 4) }
+    return nl_end(q)
+}
