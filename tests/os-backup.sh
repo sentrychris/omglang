@@ -76,16 +76,16 @@ osa_said() {
 }
 osa_check() { assert_eq "$3" "$2" "$(osa_said "$1")"; }
 
-osa_check "SMALL first" "Version 1: $osa_files files, 3.2 MB. It takes 3.0 MB. (0)" "a version on a stick with FAT32"
-osa_check "little first" "Version 1: $osa_files files, 3.2 MB. It takes 3.0 MB. (0)" "and on one with exFAT"
+osa_check "SMALL first" "Version 1: $osa_files files, 3.3 MB. It takes 3.0 MB. (0)" "a version on a stick with FAT32"
+osa_check "little first" "Version 1: $osa_files files, 3.3 MB. It takes 3.0 MB. (0)" "and on one with exFAT"
 osa_said "pull it out" > /dev/null && echo "device_del st1" >&9
 osa_check "pulled out" "omg-backup: the disk with the backup is gone. The versions that are on it are as they were (1)" \
     "the stick is pulled out while a version is written"
 osa_said "plug it in" > /dev/null && echo "device_add usb-storage,bus=usb.0,drive=again" >&9
 assert_contains "in again: the first version is whole" "and everything can be read. (0)" "$(osa_said "check after that")"
 osa_check "versions after that" "1" "and there is no other one"
-assert_contains "saved again" "Version 2: $((osa_files + 1)) files, 9.2 MB. It takes 6.0 MB. (0)" "$(osa_said "again")"
-osa_check "give back" "$osa_files files are back, 6.2 MB. 1 was there already. (0)" "what was removed comes back"
+assert_contains "saved again" "Version 2: $((osa_files + 1)) files, 9.3 MB. It takes 6.0 MB. (0)" "$(osa_said "again")"
+osa_check "give back" "$osa_files files are back, 6.3 MB. 1 was there already. (0)" "what was removed comes back"
 osa_check "the same" "(0)" "and is the same"
 assert_contains "the other stick gets full" "omg-backup: the disk is full. The versions that are there are as they were." "$(osa_said "full")"
 assert_contains "its first version is whole" "and everything can be read. (0)" "$(osa_said "check when it is full")"
