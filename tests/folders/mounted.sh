@@ -114,6 +114,7 @@ no_memory
 
 mkdir -p "$D/usb"
 on_usb() { # KIND
+    rm -f "$D/usb.log"
     "$BIN/usb-folder" "$D/usb" "$1" "$BIN/usb-stand_in" > "$D/usb.log" 2>&1 &
     USB=$!
     until_ 10 says ready "$D/usb.log" || echo "FAILED a $1 is mounted: $(tail -1 "$D/usb.log")"
