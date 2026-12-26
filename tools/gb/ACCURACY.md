@@ -380,7 +380,7 @@ SameBoys with SameBoy's cable. Five pictures of each side were compared, 50 of a
 | gbcshell, Blarble 1290 | up to 50 | none |
 | S World 2 | 0 to 5,884 | 1, by a few dots |
 | Super Connard | 10, to a printer | 8, all of one side |
-| Robotech | 0 or 1 | 19, and as many without a cable |
+| Robotech | 0 or 1 | 19: starting a game crashes it, in SameBoy too, and then it shows garbage |
 
 Super Connard looks for a printer, on both consoles in the same moment. In SameBoy one
 of the two then hears zeros, which is what a printer says, and goes on sending; here
