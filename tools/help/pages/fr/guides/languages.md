@@ -1,4 +1,4 @@
-<!-- Translated from English page 78ca654a. -->
+<!-- Translated from English page 259e975d. -->
 
 # Langues et claviers
 
@@ -48,3 +48,8 @@ langue de votre clavier : « chat », « différent de », « euro ».
 
 L’arabe et l’hébreu s’écrivent partout de droite à gauche, même au milieu d’un texte français. Une
 ligne dans ces langues commence à droite, et la flèche vers la gauche y avance.
+
+## Trouver des noms chinois et coréens
+
+Quand le bureau est en chinois, `wenjian` trouve 文件, et `wj` aussi, les premières lettres : dans le
+lanceur, dans les listes et dans la recherche de fichiers. En coréen, `ㅍㅇ` trouve 파일.

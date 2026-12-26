@@ -45,3 +45,8 @@ in the language of your keyboard: "cat", "not equal", "euro".
 
 Arabic and Hebrew are written from right to left everywhere, also in the middle of an
 English text. A line of theirs begins on the right, and the arrow to the left goes on in it.
+
+## Finding Chinese and Korean names
+
+When the desktop is in Chinese, `wenjian` finds 文件, and so does `wj`, the first letters:
+in the launcher, in lists, and where you search for files. In Korean `ㅍㅇ` finds 파일.

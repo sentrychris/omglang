@@ -1,4 +1,4 @@
-<!-- Translated from English page 2e9cc0fd. -->
+<!-- Translated from English page 42d7c2e2. -->
 
 # Trình soạn thảo văn bản
 
@@ -30,3 +30,9 @@ khi bạn lưu bằng `Ctrl+S`.
 - `Ctrl+B`: đến dấu ngoặc còn lại
 
 Thứ bạn tìm là một mẫu: `.` là một chữ bất kỳ, `[0-9]+` là một số, và `\.` là một dấu chấm.
+
+## Tập tin từ máy tính cũ
+
+Một chương trình cũ có thể ghi bằng bảng mã khác UTF-8, chẳng hạn Windows-1251. Trình soạn
+thảo tự tìm ra đó là bảng mã nào, hiện nó ở dưới cùng và lưu tập tin lại như vậy. Nếu chữ bị
+sai, hãy chọn “Bảng mã” trong trình đơn “Tệp”, rồi chọn bảng mã mà chữ hiển thị đúng.
