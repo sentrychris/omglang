@@ -250,9 +250,13 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `paint.omg`, `../draw/canvas.omg` | 4,070 | From boxes to a list of things to draw, and drawing them. |
 | `backdrop.omg` | 320 | What is behind the text of a box: its layers of pictures and gradients, its shadows. |
 | `../draw/gradients.omg`, `shadows.omg`, `filters.omg` | 750 | Colours that run into one another, shadows of boxes, blurring and changing the colours of what is drawn. |
-| `dom.omg` | 10,230 | The page as scripts know it: `document`, elements, events, timers, requests. |
+| `dom.omg` | 10,170 | The page as scripts know it: `document`, elements, events, timers, requests. |
 | `faces.omg` | 360 | Which interface each element has, which properties stand on it, and those that are an attribute under another name. |
 | `lists.omg` | 140 | Lists of nodes, most of which follow what happens to the page. |
+| `children.omg` | 510 | What scripts do to children and texts (`appendChild` to `replaceChildren`, `splitText`), and why it cannot be done. |
+| `attrs.omg` | 560 | Attributes for scripts: reading and changing them, those with a namespace, attribute nodes. |
+| `watch.omg` | 330 | `MutationObserver`: who hears of which change. |
+| `walk.omg` | 370 | `TreeWalker` and `NodeIterator`. |
 | `rows.omg` | 250 | Tables for scripts: rows, cells, `insertRow()` and the like. |
 | `checks.omg` | 650 | What is wrong with a field: `required`, `pattern`, `min`, dates, addresses. |
 | `forms.omg` | 380 | What a form sends: which fields count, their values, and how all of it is written for the server. |
@@ -914,6 +918,19 @@ element stands among its sisters and which ones have an `id` is
 remembered, so that going through 20,000 elements, or adding them, takes
 less than half a second.
 
+Every change of the tree goes through a few procs in `dom.omg`
+(`settle()` puts nodes somewhere, `take_out()` and `empty()` take them
+away, `set_words()` changes a text), whoever asks for it: a method of a
+node, `innerHTML`, or the parser. They tell those who have to know:
+`watch.omg`, which writes a record for each `MutationObserver` that
+watches this place, and `walk.omg`, whose iterators stand beside a node
+that may go away. Before a script's change is made, `children.omg` looks
+at whether it can be: a node cannot go into itself, a document has one
+element. The errors have the words that Chromium gives them, since
+programs show them to people. An observer hears of its records when the
+running script has ended, as a promise does, and while the page is still
+being read, after each piece of it.
+
 Scripts run when the whole document has been parsed: first those that
 stand where they are to run, in the order the document has them, then,
 with `document.readyState` at "interactive", modules and those with
@@ -1223,8 +1240,8 @@ suite is under [What has been run](#what-has-been-run).
   Setting `arguments[0]` does not change the parameter. Many programs that
   the standard calls wrong are run all the same.
 - **For scripts in a page**: no canvas, WebSocket, workers, service
-  workers or IndexedDB. A `MutationObserver` is never told anything,
-  and custom elements are noted but not made. There is no
+  workers or IndexedDB. Custom elements are noted but not made. There are
+  no documents of XML: `DOMParser` reads them as HTML. There is no
   `rejectionhandled` event. Requests are carried out one at a
   time while the page waits. There are no `storage` events: a page does
   not hear what another window puts into `localStorage`. Windows cannot

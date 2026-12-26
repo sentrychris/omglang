@@ -472,6 +472,12 @@ if [ "$(br fonts)" = "found" ]; then
         "$(tr -d '\r' < tests/browser/want/js-faces.txt)" "$(br_page tests/browser/pages/js/faces.html)"
     assert_eq "lists of nodes follow what happens to the page, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-lists.txt)" "$(br_page tests/browser/pages/js/lists.html)"
+    assert_eq "what scripts do to children, texts and attributes, and what goes wrong, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-changes.txt)" "$(br_page tests/browser/pages/js/changes.html)"
+    assert_eq "what MutationObserver, TreeWalker and NodeIterator see of 210 changes, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-grown.txt)" "$(br_page tests/browser/pages/js/grown.html)"
+    assert_eq "what somebody hears who watches a page that is being read, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-heard.txt)" "$(br_page tests/browser/pages/js/heard.html)"
     assert_eq "the rows and cells of tables, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-tables.txt)" "$(br_page tests/browser/pages/js/tables.html)"
     assert_eq "what is wrong with 700 fields of forms, as in Chromium" \
