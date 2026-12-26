@@ -2,24 +2,18 @@
 
 # tools/browser/js/lib_regexp.omg
 #
-# The standard library of the JavaScript engine: regular expressions.
+# The standard library of the JavaScript engine: RegExp, and what the methods of
+# strings do with one. pattern.omg reads patterns, matcher.omg finds what they
+# stand for.
 #
-# A pattern is read into a tree, the tree is written out as a small
-# program, and the program is run by a matcher that tries the first
-# way and comes back for the others (backtracking), as the language
-# says a match is to be found.
-#
-# The text being searched is a list of code points (a byte list when
-# it is all ASCII, which costs nothing to get), so positions are the
-# same as in strings.
-#
-# What is there: | () (?:) (?<name>) (?=) (?!) (?<=) (?<!) [] [^] . ^ $
-# \b \B \d \w \s and their opposites, * + ? {n,m} and the lazy forms,
-# back references by number and name, the escapes, \p{L} and a few
-# more classes of letters, and the flags g i m s u y.
-# Not there: most of \p{...}, and the v flag.
+# What the standard says is said in calls of methods that a page may have
+# changed: "abc".replace(re, ...) asks re[Symbol.replace], which asks re.flags and
+# calls re.exec() again and again. Almost no page changes any of that. So each of
+# these has two ways here: a quick one for a regular expression as it was made
+# (is_plain()), and the one of the standard, word for word, for all others.
 
 import "core.omg" as c
+import "matcher.omg" as matcher
 
 alloc X := c.exports()
 alloc H := X["H"]
@@ -28,8 +22,8 @@ alloc arg := X["arg"]
 alloc def := X["def"]
 alloc def_ctor := X["def_ctor"]
 alloc def_getter := X["def_getter"]
-alloc define_hidden := X["define_hidden"]
 alloc get := X["get"]
+alloc get_elem := X["get_elem"]
 alloc put := X["put"]
 alloc new_obj := X["new_obj"]
 alloc new_object := X["new_object"]
@@ -37,1459 +31,190 @@ alloc new_array := X["new_array"]
 alloc new_iter_object := X["new_iter_object"]
 alloc throw_type := X["throw_type"]
 alloc throw_syntax := X["throw_syntax"]
-alloc throw_error := X["throw_error"]
 alloc to_str := X["to_str"]
+alloc to_bool := X["to_bool"]
 alloc to_integer := X["to_integer"]
+alloc is_obj := X["is_obj"]
+alloc is_nullish := X["is_nullish"]
 alloc is_callable := X["is_callable"]
 alloc class_of := X["class_of"]
 alloc call := X["call"]
 alloc native_data := X["native_data"]
+alloc str_join := X["str_join"]
 
 alloc U := none
 
-# The instructions of a pattern's program.
-alloc R_CHAR := 0              # c
-alloc R_ANY := 1               # any character but a line end
-alloc R_ANYNL := 2             # any character
-alloc R_CLASS := 3             # k: one of the classes
-alloc R_SPLIT := 4             # a b: try from a, and if that fails from b
-alloc R_JMP := 5               # a
-alloc R_SAVE := 6              # k: note the position in capture slot k
-alloc R_BOL := 7
-alloc R_EOL := 8
-alloc R_MBOL := 9              # ^ with the m flag
-alloc R_MEOL := 10
-alloc R_WORDB := 11
-alloc R_NWORDB := 12
-alloc R_BACKREF := 13          # k
-alloc R_LOOK := 14             # kind end: 0 (?= 1 (?! 2 (?<= 3 (?<!
-alloc R_MATCH := 15
-alloc R_MARK := 16             # r: note the position at the start of a turn of a loop
-alloc R_CHECK := 17            # r: fail if the turn matched nothing
-alloc R_CHARI := 18            # c: a character, whatever its case
+alloc FL_G := matcher.FL_G
+alloc FL_Y := matcher.FL_Y
+alloc FL_D := matcher.FL_D
+alloc BIT := matcher.BIT
 
-# Flags.
-alloc FL_G := 1
-alloc FL_I := 2
-alloc FL_M := 4
-alloc FL_S := 8
-alloc FL_U := 16
-alloc FL_Y := 32
-alloc FL_D := 64
+alloc CTOR := 0
+alloc MADE := {}               # {flags and source: what objects with them hold, see fill()}
+alloc KEPT := {}               # what RegExp.prototype had at the start
+alloc LAST := false            # what has matched last: [the text, the places], for RegExp.$1
 
-# --- reading a pattern --------------------------------------------------------------------
+# For checks.omg.
+proc compile(source, flags) { return matcher.compile(source, flags) }
+proc search(prog, text, from, sticky) { return matcher.search(prog, text, from, sticky) }
 
-alloc PT := []                 # the pattern, as code points
-alloc PN := 0
-alloc PP := 0
-alloc PFLAGS := 0
-alloc NGROUPS := 0             # capturing groups, counted before the reading
-alloc GROUP_AT := 0            # ... and while reading
-alloc NAMES := false           # name of a group to its number
-alloc SRC := ""
-
-proc bad(msg) {
-    throw_syntax("Invalid regular expression: /" + SRC + "/: " + msg)
-}
-
-proc lower_cp(cp) {
-    if cp < 128 {
-        if cp >= 65 and cp <= 90 {
-            return cp + 32
-        }
-        return cp
-    }
-    if cp >= 192 and cp <= 222 and cp != 215 {
-        return cp + 32
-    }
-    if (cp >= 913 and cp <= 939) or (cp >= 1040 and cp <= 1071) {
-        return cp + 32
-    }
-    if cp >= 1024 and cp <= 1039 {
-        return cp + 80
-    }
-    if cp >= 256 and cp <= 383 and (cp & 1) == 0 and cp != 304 and cp != 312 {
-        return cp + 1
-    }
-    return cp
-}
-
-proc upper_cp(cp) {
-    if cp < 128 {
-        if cp >= 97 and cp <= 122 {
-            return cp - 32
-        }
-        return cp
-    }
-    if cp >= 224 and cp <= 254 and cp != 247 {
-        return cp - 32
-    }
-    if (cp >= 945 and cp <= 971 and cp != 962) or (cp >= 1072 and cp <= 1103) {
-        return cp - 32
-    }
-    if cp >= 1104 and cp <= 1119 {
-        return cp - 80
-    }
-    if cp >= 256 and cp <= 383 and (cp & 1) == 1 and cp != 305 and cp != 313 {
-        return cp - 1
-    }
-    return cp
-}
-
-alloc DIGIT := [48, 57]
-alloc WORD := [48, 57, 65, 90, 95, 95, 97, 122]
-alloc SPACE := [9, 13, 32, 32, 160, 160, 5760, 5760, 8192, 8202, 8232, 8233, 8239, 8239, 8287, 8287, 12288, 12288, 65279, 65279]
-alloc LETTER := [65, 90, 97, 122, 170, 170, 181, 181, 186, 186, 192, 214, 216, 246, 248, 705, 880, 1023, 1024, 1327,
-    1329, 1366, 1377, 1415, 1488, 1514, 1569, 1610, 1646, 1747, 2308, 2361, 3585, 3632, 4352, 4607, 7680, 8191,
-    12353, 12438, 12449, 12538, 13312, 19893, 19968, 40959, 44032, 55203, 63744, 64255, 65313, 65338, 65345, 65370]
-alloc UPPER := [65, 90, 192, 214, 216, 222, 913, 939, 1024, 1071]
-alloc LOWER := [97, 122, 181, 181, 223, 246, 248, 255, 945, 974, 1072, 1119]
-alloc NUMBER := [48, 57, 178, 179, 185, 185, 188, 190, 1632, 1641, 1776, 1785, 2406, 2415, 65296, 65305]
-alloc PUNCT := [33, 35, 37, 42, 44, 47, 58, 59, 63, 64, 91, 93, 95, 95, 123, 123, 125, 125, 161, 161, 167, 167,
-    171, 171, 182, 183, 187, 187, 191, 191, 8208, 8231, 8240, 8259, 12289, 12291, 12296, 12305]
-
-# The ranges of everything not in `ranges`.
-proc negated(ranges) {
-    # sort and merge first
-    alloc pairs := []
-    alloc i := 0
-    loop i < length(ranges) {
-        append(pairs, [ranges[i], ranges[i + 1]])
-        i := i + 2
-    }
-    alloc n := length(pairs)
-    alloc a := 1
-    loop a < n {
-        alloc x := pairs[a]
-        alloc b := a - 1
-        loop b >= 0 and pairs[b][0] > x[0] {
-            pairs[b + 1] := pairs[b]
-            b := b - 1
-        }
-        pairs[b + 1] := x
-        a := a + 1
-    }
-    alloc out := []
-    alloc next := 0
-    for p in pairs {
-        if p[0] > next {
-            append(out, next)
-            append(out, p[0] - 1)
-        }
-        if p[1] + 1 > next {
-            next := p[1] + 1
-        }
-    }
-    if next <= 0x10FFFF {
-        append(out, next)
-        append(out, 0x10FFFF)
-    }
-    return out
-}
-
-proc add_all(out, ranges) {
-    for r in ranges {
-        append(out, r)
-    }
-    return out
-}
-
-# \p{Name}: PP is just after the p or P.
-proc property_class(negate) {
-    if PP >= PN or PT[PP] != 123 {
-        bad("Invalid property name")
-    }
-    alloc start := PP + 1
-    alloc end := start
-    loop end < PN and PT[end] != 125 {
-        end := end + 1
-    }
-    alloc name := ""
-    alloc i := start
-    loop i < end {
-        name := name + bytes_to_string([PT[i]])
-        i := i + 1
-    }
-    PP := end + 1
-    alloc eq := str_find(name, "=")
-    if eq >= 0 {
-        name := name[eq + 1:]
-    }
-    alloc r := []
-    if name == "L" or name == "Letter" or name == "Alphabetic" or name == "Alpha" {
-        r := LETTER
-    } elif name == "Lu" or name == "Uppercase_Letter" or name == "Uppercase" {
-        r := UPPER
-    } elif name == "Ll" or name == "Lowercase_Letter" or name == "Lowercase" {
-        r := LOWER
-    } elif name == "N" or name == "Nd" or name == "Number" or name == "Decimal_Number" {
-        r := NUMBER
-    } elif name == "P" or name == "Punctuation" {
-        r := PUNCT
-    } elif name == "Z" or name == "Zs" or name == "White_Space" or name == "Separator" {
-        r := SPACE
-    } elif name == "Latin" {
-        r := [65, 90, 97, 122, 170, 170, 186, 186, 192, 214, 216, 246, 248, 696, 7680, 7935]
-    } elif name == "Greek" {
-        r := [880, 1023, 7936, 8191]
-    } elif name == "Cyrillic" {
-        r := [1024, 1327]
-    } elif name == "Han" {
-        r := [11904, 12031, 12293, 12295, 13312, 19893, 19968, 40959, 63744, 64255]
-    } elif name == "Hiragana" {
-        r := [12353, 12447]
-    } elif name == "Katakana" {
-        r := [12449, 12543]
-    } elif name == "Emoji" or name == "Extended_Pictographic" or name == "Emoji_Presentation" {
-        r := [169, 169, 174, 174, 8252, 8252, 8265, 8265, 8482, 8482, 8596, 8601, 9728, 10175, 11013, 11093, 126976, 129791]
-    } elif name == "M" or name == "Mn" or name == "Mark" {
-        r := [768, 879, 1155, 1161, 6832, 6911, 7616, 7679, 8400, 8447, 65056, 65071]
-    } elif name == "S" or name == "Symbol" or name == "Sm" or name == "Sc" {
-        r := [36, 36, 43, 43, 60, 62, 94, 94, 96, 96, 124, 124, 126, 126, 162, 169, 172, 172, 174, 177, 180, 180, 184, 184, 215, 215, 247, 247, 8352, 8399, 8592, 9215]
-    } elif name == "Any" {
-        r := [0, 0x10FFFF]
-    } elif name == "ASCII" {
-        r := [0, 0x7F]
-    } else {
-        bad("Invalid property name")
-    }
-    if negate {
-        return negated(r)
-    }
-    return r
-}
-
-proc hex_digits(count) {
-    alloc v := 0
-    alloc i := 0
-    loop i < count {
-        if PP >= PN {
-            return -1
-        }
-        alloc ch := PT[PP]
-        alloc d := -1
-        if ch >= 48 and ch <= 57 {
-            d := ch - 48
-        } elif (ch | 32) >= 97 and (ch | 32) <= 102 {
-            d := (ch | 32) - 87
-        }
-        if d < 0 {
-            return -1
-        }
-        v := v * 16 + d
-        PP := PP + 1
-        i := i + 1
-    }
-    return v
-}
-
-# An escape that stands for one character; PP is after the backslash.
-# Gives the code point, or -1 when it is one of the class escapes.
-proc char_escape(in_class) {
-    alloc ch := PT[PP]
-    PP := PP + 1
-    if ch == 110 {
-        return 10
-    }
-    if ch == 114 {
-        return 13
-    }
-    if ch == 116 {
-        return 9
-    }
-    if ch == 118 {
-        return 11
-    }
-    if ch == 102 {
-        return 12
-    }
-    if ch == 48 and (PP >= PN or PT[PP] < 48 or PT[PP] > 57) {
-        return 0
-    }
-    if ch == 98 and in_class {
-        return 8
-    }
-    if ch == 120 {
-        alloc save := PP
-        alloc v := hex_digits(2)
-        if v < 0 {
-            PP := save
-            return 120
-        }
-        return v
-    }
-    if ch == 117 {
-        alloc save2 := PP
-        if PP < PN and PT[PP] == 123 {
-            PP := PP + 1
-            alloc v2 := 0
-            alloc any := false
-            loop PP < PN and PT[PP] != 125 {
-                alloc d := hex_digits(1)
-                if d < 0 {
-                    bad("Invalid Unicode escape")
-                }
-                v2 := v2 * 16 + d
-                any := true
-            }
-            if PP >= PN or any == false {
-                bad("Invalid Unicode escape")
-            }
-            PP := PP + 1
-            return v2
-        }
-        alloc v3 := hex_digits(4)
-        if v3 < 0 {
-            PP := save2
-            return 117
-        }
-        if v3 >= 0xD800 and v3 < 0xDC00 and PP + 1 < PN and PT[PP] == 92 and PT[PP + 1] == 117 {
-            alloc save3 := PP
-            PP += 2
-            alloc lo := hex_digits(4)
-            if lo >= 0xDC00 and lo < 0xE000 {
-                return 0x10000 + ((v3 - 0xD800) << 10) + (lo - 0xDC00)
-            }
-            PP := save3
-        }
-        return v3
-    }
-    if ch == 99 {
-        if PP < PN {
-            alloc l := PT[PP] | 0x20
-            if l >= 97 and l <= 122 {
-                PP += 1
-                return l & 0x1F
-            }
-        }
-        PP -= 1
-        return 92
-    }
-    return ch
-}
-
-# [ ... ]: PP is after the [. Gives a class node.
-proc read_class() {
-    alloc negate := false
-    if PP < PN and PT[PP] == 94 {
-        negate := true
-        PP := PP + 1
-    }
-    alloc ranges := []
-    alloc first := true
-    loop true {
-        if PP >= PN {
-            bad("Unterminated character class")
-        }
-        alloc ch := PT[PP]
-        if ch == 93 and (first == false or true) {
-            PP := PP + 1
-            break
-        }
-        first := false
-        alloc lo := -1
-        if ch == 92 {
-            PP := PP + 1
-            if PP >= PN {
-                bad("\\ at end of pattern")
-            }
-            alloc e := PT[PP]
-            if e == 100 {
-                add_all(ranges, DIGIT)
-                PP := PP + 1
-            } elif e == 68 {
-                add_all(ranges, negated(DIGIT))
-                PP := PP + 1
-            } elif e == 119 {
-                add_all(ranges, WORD)
-                PP := PP + 1
-            } elif e == 87 {
-                add_all(ranges, negated(WORD))
-                PP := PP + 1
-            } elif e == 115 {
-                add_all(ranges, SPACE)
-                PP := PP + 1
-            } elif e == 83 {
-                add_all(ranges, negated(SPACE))
-                PP := PP + 1
-            } elif (e == 112 or e == 80) and (PFLAGS & FL_U) != 0 {
-                PP := PP + 1
-                add_all(ranges, property_class(e == 80))
-            } else {
-                lo := char_escape(true)
-            }
-        } else {
-            lo := ch
-            PP := PP + 1
-        }
-        if lo < 0 {
-            continue
-        }
-        alloc hi := lo
-        if PP + 1 < PN and PT[PP] == 45 and PT[PP + 1] != 93 {
-            alloc save := PP
-            PP := PP + 1
-            alloc h := PT[PP]
-            if h == 92 {
-                PP := PP + 1
-                alloc e2 := PT[PP]
-                if e2 == 100 or e2 == 68 or e2 == 119 or e2 == 87 or e2 == 115 or e2 == 83 {
-                    # a-\d: the dash is a dash
-                    PP := save
-                    h := -1
-                } else {
-                    h := char_escape(true)
-                }
-            } else {
-                PP := PP + 1
-            }
-            if h >= 0 {
-                if h < lo {
-                    bad("Range out of order in character class")
-                }
-                hi := h
-            }
-        }
-        append(ranges, lo)
-        append(ranges, hi)
-    }
-    return [2, ranges, negate]
-}
-
-proc read_name() {
-    # PP is after the <
-    alloc name := ""
-    loop PP < PN and PT[PP] != 62 {
-        name := name + bytes_to_string([PT[PP]])
-        PP := PP + 1
-    }
-    if PP >= PN or name == "" {
-        bad("Invalid capture group name")
-    }
-    PP := PP + 1
-    return name
-}
-
-proc read_number() {
-    alloc v := -1
-    loop PP < PN and PT[PP] >= 48 and PT[PP] <= 57 {
-        if v < 0 {
-            v := 0
-        }
-        if v < 100000 {
-            v := v * 10 + PT[PP] - 48
-        }
-        PP := PP + 1
-    }
-    return v
-}
-
-proc read_atom() {
-    alloc ch := PT[PP]
-    PP := PP + 1
-    if ch == 46 {
-        return [1]
-    }
-    if ch == 40 {
-        if PP < PN and PT[PP] == 63 {
-            alloc k := 0
-            if PP + 1 < PN {
-                k := PT[PP + 1]
-            }
-            if k == 58 {
-                PP := PP + 2
-                alloc inner := read_alt()
-                expect_close()
-                return [5, inner, -1]
-            }
-            if k == 61 or k == 33 {
-                PP := PP + 2
-                alloc la := read_alt()
-                expect_close()
-                if k == 61 {
-                    return [12, 0, la]
-                }
-                return [12, 1, la]
-            }
-            if k == 60 and PP + 2 < PN and (PT[PP + 2] == 61 or PT[PP + 2] == 33) {
-                alloc kind := 2
-                if PT[PP + 2] == 33 {
-                    kind := 3
-                }
-                PP := PP + 3
-                alloc lb := read_alt()
-                expect_close()
-                return [12, kind, lb]
-            }
-            if k == 60 {
-                PP := PP + 2
-                alloc name := read_name()
-                GROUP_AT := GROUP_AT + 1
-                alloc gi := GROUP_AT
-                if NAMES == false {
-                    NAMES := {}
-                }
-                NAMES[name] := has_key(NAMES, name) ? NAMES[name] + [gi] : [gi]
-                alloc ng := read_alt()
-                expect_close()
-                return [5, ng, gi]
-            }
-            bad("Invalid group")
-        }
-        GROUP_AT := GROUP_AT + 1
-        alloc gi2 := GROUP_AT
-        alloc g := read_alt()
-        expect_close()
-        return [5, g, gi2]
-    }
-    if ch == 91 {
-        return read_class()
-    }
-    if ch == 94 {
-        return [7]
-    }
-    if ch == 36 {
-        return [8]
-    }
-    if ch == 92 {
-        if PP >= PN {
-            bad("\\ at end of pattern")
-        }
-        alloc e := PT[PP]
-        if e == 100 {
-            PP := PP + 1
-            return [2, DIGIT, false]
-        }
-        if e == 68 {
-            PP := PP + 1
-            return [2, DIGIT, true]
-        }
-        if e == 119 {
-            PP := PP + 1
-            return [2, WORD, false]
-        }
-        if e == 87 {
-            PP := PP + 1
-            return [2, WORD, true]
-        }
-        if e == 115 {
-            PP := PP + 1
-            return [2, SPACE, false]
-        }
-        if e == 83 {
-            PP := PP + 1
-            return [2, SPACE, true]
-        }
-        if e == 98 {
-            PP := PP + 1
-            return [9]
-        }
-        if e == 66 {
-            PP := PP + 1
-            return [10]
-        }
-        if (e == 112 or e == 80) and (PFLAGS & FL_U) != 0 {
-            PP := PP + 1
-            return [2, property_class(e == 80), false]
-        }
-        if e == 107 and PP + 1 < PN and PT[PP + 1] == 60 {
-            PP := PP + 2
-            return [13, read_name()]
-        }
-        if e >= 49 and e <= 57 {
-            alloc save := PP
-            alloc num := read_number()
-            if num <= NGROUPS {
-                return [11, num]
-            }
-            PP := save
-            # \8 and \9, or an octal escape
-            if e >= 56 {
-                PP := PP + 1
-                return [0, e]
-            }
-            alloc v := 0
-            alloc count := 0
-            loop PP < PN and PT[PP] >= 48 and PT[PP] <= 55 and count < 3 and v * 8 + PT[PP] - 48 < 256 {
-                v := v * 8 + PT[PP] - 48
-                PP := PP + 1
-                count := count + 1
-            }
-            return [0, v]
-        }
-        return [0, char_escape(false)]
-    }
-    if ch == 42 or ch == 43 or ch == 63 {
-        bad("Nothing to repeat")
-    }
-    return [0, ch]
-}
-
-proc expect_close() {
-    if PP >= PN or PT[PP] != 41 {
-        bad("Unterminated group")
-    }
-    PP := PP + 1
-    return true
-}
-
-# {n}, {n,} or {n,m} at PP (which is at the {): [min, max], or false
-# when it is no such thing (then the { is a plain character).
-proc read_braces() {
-    alloc save := PP
-    PP := PP + 1
-    alloc lo := read_number()
-    if lo < 0 {
-        PP := save
-        return false
-    }
-    alloc hi := lo
-    if PP < PN and PT[PP] == 44 {
-        PP := PP + 1
-        hi := read_number()
-    }
-    if PP >= PN or PT[PP] != 125 {
-        PP := save
-        return false
-    }
-    PP := PP + 1
-    if hi >= 0 and hi < lo {
-        bad("numbers out of order in {} quantifier")
-    }
-    return [lo, hi]
-}
-
-proc read_seq() {
-    alloc items := []
-    loop PP < PN {
-        alloc ch := PT[PP]
-        if ch == 124 or ch == 41 {
-            break
-        }
-        alloc atom := read_atom()
-        if PP < PN {
-            alloc q := PT[PP]
-            alloc lo := -1
-            alloc hi := -1
-            if q == 42 {
-                lo := 0
-                PP := PP + 1
-            } elif q == 43 {
-                lo := 1
-                PP := PP + 1
-            } elif q == 63 {
-                lo := 0
-                hi := 1
-                PP := PP + 1
-            } elif q == 123 {
-                alloc br := read_braces()
-                if br != false {
-                    lo := br[0]
-                    hi := br[1]
-                }
-            }
-            if lo >= 0 {
-                alloc greedy := true
-                if PP < PN and PT[PP] == 63 {
-                    greedy := false
-                    PP := PP + 1
-                }
-                atom := [6, atom, lo, hi, greedy]
-            }
-        }
-        append(items, atom)
-    }
-    if length(items) == 1 {
-        return items[0]
-    }
-    return [3, items]
-}
-
-proc read_alt() {
-    alloc first := read_seq()
-    if PP >= PN or PT[PP] != 124 {
-        return first
-    }
-    alloc alts := [first]
-    loop PP < PN and PT[PP] == 124 {
-        PP := PP + 1
-        append(alts, read_seq())
-    }
-    return [4, alts]
-}
-
-# --- writing the program ----------------------------------------------------------------
-
-alloc P := []
-alloc CLASSES := []
-alloc NREGS := 0
-
-proc nullable(n) {
-    alloc k := n[0]
-    if k == 0 or k == 1 or k == 2 {
-        return false
-    }
-    if k == 3 {
-        for it in n[1] {
-            if nullable(it) == false {
-                return false
-            }
-        }
-        return true
-    }
-    if k == 4 {
-        for a in n[1] {
-            if nullable(a) {
-                return true
-            }
-        }
-        return false
-    }
-    if k == 5 {
-        return nullable(n[1])
-    }
-    if k == 6 {
-        return n[2] == 0 or nullable(n[1])
-    }
-    return true
-}
-
-proc make_class(ranges, negate) {
-    alloc icase := (PFLAGS & FL_I) != 0
-    alloc table := list_repeat(false, 128)
-    alloc high := []
-    alloc i := 0
-    loop i < length(ranges) {
-        alloc lo := ranges[i]
-        alloc hi := ranges[i + 1]
-        alloc cc := lo
-        loop cc <= hi and cc < 128 {
-            table[cc] := true
-            if icase {
-                if cc >= 65 and cc <= 90 {
-                    table[cc + 32] := true
-                } elif cc >= 97 and cc <= 122 {
-                    table[cc - 32] := true
-                }
-            }
-            cc := cc + 1
-        }
-        if hi >= 128 {
-            if lo < 128 {
-                lo := 128
-            }
-            append(high, lo)
-            append(high, hi)
-        }
-        i := i + 2
-    }
-    append(CLASSES, [table, high, negate, icase])
-    return length(CLASSES) - 1
-}
-
-proc emit_node(n) {
-    alloc k := n[0]
-    if k == 0 {
-        if (PFLAGS & FL_I) != 0 and lower_cp(n[1]) != upper_cp(n[1]) {
-            append(P, R_CHARI)
-            append(P, lower_cp(n[1]))
-        } else {
-            append(P, R_CHAR)
-            append(P, n[1])
-        }
-    } elif k == 1 {
-        if (PFLAGS & FL_S) != 0 {
-            append(P, R_ANYNL)
-        } else {
-            append(P, R_ANY)
-        }
-    } elif k == 2 {
-        append(P, R_CLASS)
-        append(P, make_class(n[1], n[2]))
-    } elif k == 3 {
-        for it in n[1] {
-            emit_node(it)
-        }
-    } elif k == 4 {
-        alloc ends := []
-        alloc alts := n[1]
-        alloc i := 0
-        loop i < length(alts) {
-            if i + 1 < length(alts) {
-                append(P, R_SPLIT)
-                append(P, length(P) + 2)
-                append(P, 0)
-                alloc fix := length(P) - 1
-                emit_node(alts[i])
-                append(P, R_JMP)
-                append(P, 0)
-                append(ends, length(P) - 1)
-                P[fix] := length(P)
-            } else {
-                emit_node(alts[i])
-            }
-            i := i + 1
-        }
-        for e in ends {
-            P[e] := length(P)
-        }
-    } elif k == 5 {
-        if n[2] >= 0 {
-            append(P, R_SAVE)
-            append(P, n[2] * 2)
-            emit_node(n[1])
-            append(P, R_SAVE)
-            append(P, n[2] * 2 + 1)
-        } else {
-            emit_node(n[1])
-        }
-    } elif k == 6 {
-        alloc body := n[1]
-        alloc lo := n[2]
-        alloc hi := n[3]
-        alloc greedy := n[4]
-        alloc j := 0
-        loop j < lo {
-            emit_node(body)
-            j := j + 1
-            if length(P) > 200000 {
-                bad("too large")
-            }
-        }
-        if hi < 0 {
-            alloc top := length(P)
-            append(P, R_SPLIT)
-            append(P, 0)
-            append(P, 0)
-            alloc sp := length(P) - 2
-            alloc guard := nullable(body)
-            alloc reg := 0
-            if guard {
-                reg := NREGS
-                NREGS := NREGS + 1
-                append(P, R_MARK)
-                append(P, reg)
-            }
-            alloc start := sp + 2
-            emit_node(body)
-            if guard {
-                append(P, R_CHECK)
-                append(P, reg)
-            }
-            append(P, R_JMP)
-            append(P, top)
-            if greedy {
-                P[sp] := start
-                P[sp + 1] := length(P)
-            } else {
-                P[sp] := length(P)
-                P[sp + 1] := start
-            }
-        } elif hi > lo {
-            alloc outs := []
-            alloc m := lo
-            loop m < hi {
-                append(P, R_SPLIT)
-                append(P, 0)
-                append(P, 0)
-                alloc sp2 := length(P) - 2
-                if greedy {
-                    P[sp2] := length(P)
-                    append(outs, sp2 + 1)
-                } else {
-                    P[sp2 + 1] := length(P)
-                    append(outs, sp2)
-                }
-                emit_node(body)
-                m := m + 1
-                if length(P) > 200000 {
-                    bad("too large")
-                }
-            }
-            for o in outs {
-                P[o] := length(P)
-            }
-        }
-    } elif k == 7 {
-        if (PFLAGS & FL_M) != 0 {
-            append(P, R_MBOL)
-        } else {
-            append(P, R_BOL)
-        }
-    } elif k == 8 {
-        if (PFLAGS & FL_M) != 0 {
-            append(P, R_MEOL)
-        } else {
-            append(P, R_EOL)
-        }
-    } elif k == 9 {
-        append(P, R_WORDB)
-    } elif k == 10 {
-        append(P, R_NWORDB)
-    } elif k == 11 {
-        append(P, R_BACKREF)
-        append(P, n[1])
-    } elif k == 12 {
-        append(P, R_LOOK)
-        append(P, n[1])
-        append(P, 0)
-        alloc fix2 := length(P) - 1
-        emit_node(n[2])
-        append(P, R_MATCH)
-        P[fix2] := length(P)
-    } elif k == 13 {
-        if NAMES == false or has_key(NAMES, n[1]) == false {
-            bad("Invalid named reference")
-        }
-        # (of several with one name only one can have matched)
-        for number in NAMES[n[1]] {
-            append(P, R_BACKREF)
-            append(P, number)
-        }
-    }
-    return true
-}
-
-alloc CACHE := {}
-alloc NCACHE := 0
-
-proc parse_flags(flags) {
-    alloc f := 0
-    for ch in flags {
-        alloc bit := 0
-        if ch == "g" {
-            bit := FL_G
-        } elif ch == "i" {
-            bit := FL_I
-        } elif ch == "m" {
-            bit := FL_M
-        } elif ch == "s" {
-            bit := FL_S
-        } elif ch == "u" or ch == "v" {
-            bit := FL_U
-        } elif ch == "y" {
-            bit := FL_Y
-        } elif ch == "d" {
-            bit := FL_D
-        } else {
-            throw_syntax("Invalid flags supplied to RegExp constructor '" + flags + "'")
-        }
-        if (f & bit) != 0 {
-            throw_syntax("Invalid flags supplied to RegExp constructor '" + flags + "'")
-        }
-        f := f | bit
-    }
-    return f
-}
-
-# The program of a pattern: [program, classes, groups, names, flags,
-# loop registers, first character or -1].
-proc compile(source, flags) {
-    alloc key := flags + "/" + source
-    if has_key(CACHE, key) {
-        return CACHE[key]
-    }
-    SRC := source
-    PFLAGS := parse_flags(flags)
-    PT := []
-    for ch in source {
-        append(PT, ascii(ch))
-    }
-    PN := length(PT)
-    # count the groups first: \3 is a back reference only if there are three
-    NGROUPS := 0
-    alloc i := 0
-    alloc in_class := false
-    loop i < PN {
-        alloc cc := PT[i]
-        if cc == 92 {
-            i := i + 1
-        } elif in_class {
-            if cc == 93 {
-                in_class := false
-            }
-        } elif cc == 91 {
-            in_class := true
-        } elif cc == 40 {
-            if i + 1 < PN and PT[i + 1] == 63 {
-                if i + 2 < PN and PT[i + 2] == 60 and i + 3 < PN and PT[i + 3] != 61 and PT[i + 3] != 33 {
-                    NGROUPS := NGROUPS + 1
-                }
-            } else {
-                NGROUPS := NGROUPS + 1
-            }
-        }
-        i := i + 1
-    }
-    PP := 0
-    GROUP_AT := 0
-    NAMES := false
-    alloc tree := read_alt()
-    if PP < PN {
-        if PT[PP] == 41 {
-            bad("Unmatched ')'")
-        }
-        bad("Unexpected character")
-    }
-    P := []
-    CLASSES := []
-    NREGS := 0
-    append(P, R_SAVE)
-    append(P, 0)
-    emit_node(tree)
-    append(P, R_SAVE)
-    append(P, 1)
-    append(P, R_MATCH)
-    alloc first := -1
-    if P[2] == R_CHAR {
-        first := P[3]
-    }
-    alloc prog := [P, CLASSES, GROUP_AT, NAMES, PFLAGS, NREGS, first]
-    if NCACHE > 2000 {
-        CACHE := {}
-        NCACHE := 0
-    }
-    CACHE[key] := prog
-    NCACHE := NCACHE + 1
-    P := []
-    CLASSES := []
-    PT := []
-    return prog
-}
-
-# --- running a program ---------------------------------------------------------------------
-
-alloc RI := []                 # the text, as code points
-alloc RN := 0
-alloc RC := []                 # the captures: start and end of each group, -1 for none
-alloc RG := []                 # the loop registers
-alloc RCLS := []
-alloc RSTK := []               # what to come back to: kind, a, b
-alloc RSP := 0
-alloc STEPS := 0
-alloc LAST_TEXT := ""
-alloc LAST_INPUT := []
-
-proc is_word_at(i) {
-    if i < 0 or i >= RN {
-        return false
-    }
-    alloc ch := RI[i]
-    return (ch >= 97 and ch <= 122) or (ch >= 65 and ch <= 90) or (ch >= 48 and ch <= 57) or ch == 95
-}
-
-proc in_class(cls, cp) {
-    alloc r := false
-    if cp < 128 {
-        r := cls[0][cp]
-    } else {
-        alloc high := cls[1]
-        alloc n := length(high)
-        alloc i := 0
-        loop i < n {
-            if cp >= high[i] and cp <= high[i + 1] {
-                r := true
-                break
-            }
-            i := i + 2
-        }
-        if r == false and cls[3] {
-            alloc l := lower_cp(cp)
-            alloc u := upper_cp(cp)
-            if l != cp or u != cp {
-                i := 0
-                loop i < n {
-                    if (l >= high[i] and l <= high[i + 1]) or (u >= high[i] and u <= high[i + 1]) {
-                        r := true
-                        break
-                    }
-                    i := i + 2
-                }
-                if r == false and l < 128 {
-                    r := cls[0][l]
-                }
-            }
-        }
-    }
-    return r != cls[2]
-}
-
-# Run program p from instruction pc at position pos. Gives where the
-# match ends, or -1. With must_end at 0 or more, only a match ending
-# there counts (a look behind).
-proc rx_run(p, pc, pos, must_end, icase) {
-    alloc inp := RI
-    alloc n := RN
-    alloc caps := RC
-    alloc stk := RSTK
-    alloc base := RSP
-    alloc sp := RSP
-    alloc cap := length(stk)
-    alloc steps := 0
-    loop true {
-        alloc op := p[pc]
-        alloc ok := true
-        if op == 0 {
-            if pos < n and inp[pos] == p[pc + 1] {
-                pos := pos + 1
-                pc := pc + 2
-            } else {
-                ok := false
-            }
-        } elif op == 3 {
-            if pos < n {
-                alloc cp := inp[pos]
-                alloc cls := RCLS[p[pc + 1]]
-                alloc hit := false
-                if cp < 128 {
-                    hit := cls[0][cp] != cls[2]
-                } else {
-                    hit := in_class(cls, cp)
-                }
-                if hit {
-                    pos := pos + 1
-                    pc := pc + 2
-                } else {
-                    ok := false
-                }
-            } else {
-                ok := false
-            }
-        } elif op == 4 {
-            if sp + 3 > cap {
-                append(stk, 0)
-                append(stk, 0)
-                append(stk, 0)
-                cap := cap + 3
-            }
-            stk[sp] := 0
-            stk[sp + 1] := p[pc + 2]
-            stk[sp + 2] := pos
-            sp := sp + 3
-            pc := p[pc + 1]
-        } elif op == 5 {
-            pc := p[pc + 1]
-        } elif op == 6 {
-            alloc slot := p[pc + 1]
-            if sp + 3 > cap {
-                append(stk, 0)
-                append(stk, 0)
-                append(stk, 0)
-                cap := cap + 3
-            }
-            stk[sp] := 1
-            stk[sp + 1] := slot
-            stk[sp + 2] := caps[slot]
-            sp := sp + 3
-            caps[slot] := pos
-            pc := pc + 2
-        } elif op == 1 {
-            if pos < n and inp[pos] != 10 and inp[pos] != 13 and inp[pos] != 8232 and inp[pos] != 8233 {
-                pos := pos + 1
-                pc := pc + 1
-            } else {
-                ok := false
-            }
-        } elif op == 2 {
-            if pos < n {
-                pos := pos + 1
-                pc := pc + 1
-            } else {
-                ok := false
-            }
-        } elif op == 15 {
-            if must_end < 0 or pos == must_end {
-                RSP := base
-                return pos
-            }
-            ok := false
-        } elif op == 18 {
-            if pos < n and lower_cp(inp[pos]) == p[pc + 1] {
-                pos := pos + 1
-                pc := pc + 2
-            } else {
-                ok := false
-            }
-        } elif op == 7 {
-            if pos == 0 {
-                pc := pc + 1
-            } else {
-                ok := false
-            }
-        } elif op == 8 {
-            if pos == n {
-                pc := pc + 1
-            } else {
-                ok := false
-            }
-        } elif op == 9 {
-            if pos == 0 or inp[pos - 1] == 10 or inp[pos - 1] == 13 or inp[pos - 1] == 8232 or inp[pos - 1] == 8233 {
-                pc := pc + 1
-            } else {
-                ok := false
-            }
-        } elif op == 10 {
-            if pos == n or inp[pos] == 10 or inp[pos] == 13 or inp[pos] == 8232 or inp[pos] == 8233 {
-                pc := pc + 1
-            } else {
-                ok := false
-            }
-        } elif op == 11 {
-            if is_word_at(pos - 1) != is_word_at(pos) {
-                pc := pc + 1
-            } else {
-                ok := false
-            }
-        } elif op == 12 {
-            if is_word_at(pos - 1) == is_word_at(pos) {
-                pc := pc + 1
-            } else {
-                ok := false
-            }
-        } elif op == 13 {
-            alloc k := p[pc + 1]
-            alloc s := caps[k * 2]
-            alloc e := caps[k * 2 + 1]
-            if s >= 0 and e >= 0 {
-                alloc len := e - s
-                if pos + len > n {
-                    ok := false
-                } else {
-                    alloc j := 0
-                    loop j < len {
-                        alloc a := inp[s + j]
-                        alloc b := inp[pos + j]
-                        if a != b and (icase == false or lower_cp(a) != lower_cp(b)) {
-                            ok := false
-                            break
-                        }
-                        j := j + 1
-                    }
-                    if ok {
-                        pos := pos + len
-                    }
-                }
-            }
-            if ok {
-                pc := pc + 2
-            }
-        } elif op == 14 {
-            alloc kind := p[pc + 1]
-            RSP := sp
-            alloc found := false
-            if kind <= 1 {
-                alloc snapshot := false
-                if kind == 1 {
-                    snapshot := caps[:]
-                }
-                found := rx_run(p, pc + 3, pos, -1, icase) >= 0
-                if kind == 1 {
-                    alloc ci := 0
-                    loop ci < length(caps) {
-                        caps[ci] := snapshot[ci]
-                        ci := ci + 1
-                    }
-                }
-            } else {
-                alloc from := pos
-                loop from >= 0 and found == false {
-                    found := rx_run(p, pc + 3, from, pos, icase) >= 0
-                    from := from - 1
-                }
-            }
-            stk := RSTK
-            cap := length(stk)
-            if found == (kind == 0 or kind == 2) {
-                pc := p[pc + 2]
-            } else {
-                ok := false
-            }
-        } elif op == 16 {
-            alloc reg := p[pc + 1]
-            if sp + 3 > cap {
-                append(stk, 0)
-                append(stk, 0)
-                append(stk, 0)
-                cap := cap + 3
-            }
-            stk[sp] := 2
-            stk[sp + 1] := reg
-            stk[sp + 2] := RG[reg]
-            sp := sp + 3
-            RG[reg] := pos
-            pc := pc + 2
-        } elif op == 17 {
-            if RG[p[pc + 1]] == pos {
-                ok := false
-            } else {
-                pc := pc + 2
-            }
-        }
-        if ok == false {
-            steps := steps + 1
-            if steps > 20000000 {
-                RSP := base
-                throw_error("a regular expression took too long (it keeps trying the same text in other ways)")
-            }
-            loop true {
-                if sp == base {
-                    RSP := base
-                    return -1
-                }
-                sp := sp - 3
-                alloc kind2 := stk[sp]
-                if kind2 == 0 {
-                    pc := stk[sp + 1]
-                    pos := stk[sp + 2]
-                    break
-                }
-                if kind2 == 1 {
-                    caps[stk[sp + 1]] := stk[sp + 2]
-                } else {
-                    RG[stk[sp + 1]] := stk[sp + 2]
-                }
-            }
-        }
-    }
-}
-
-# Make `text` the input of the matcher.
-proc set_input(text) {
-    if text == LAST_TEXT and length(LAST_INPUT) > 0 {
-        RI := LAST_INPUT
-        RN := length(RI)
-        return true
-    }
-    alloc b := string_bytes(text)
-    if length(b) == length(text) {
-        RI := b
-    } else {
-        alloc out := []
-        for ch in text {
-            append(out, ascii(ch))
-        }
-        RI := out
-    }
-    RN := length(RI)
-    LAST_TEXT := text
-    LAST_INPUT := RI
-    return true
-}
-
-# Search `text` with program `prog` from position `from`. Gives the
-# captures (a list: start, end, start of group 1, ...) or false.
-alloc LAST := false            # what has matched last: [the text, the captures], for RegExp.$1
-
-proc search(prog, text, from, sticky) {
-    set_input(text)
-    alloc p := prog[0]
-    alloc ncap := (prog[2] + 1) * 2
-    RC := list_repeat(-1, ncap)
-    RG := list_repeat(-1, prog[5] + 1)
-    RCLS := prog[1]
-    alloc icase := (prog[4] & FL_I) != 0
-    alloc first := prog[6]
-    alloc n := RN
-    alloc inp := RI
-    alloc start := from
-    loop start <= n {
-        if first >= 0 and sticky == false {
-            loop start < n and inp[start] != first {
-                start := start + 1
-            }
-            if start >= n {
-                return false
-            }
-        }
-        RSP := 0
-        alloc end := rx_run(p, 0, start, -1, icase)
-        if end >= 0 {
-            LAST := [text, RC]
-            return RC
-        }
-        if sticky {
-            return false
-        }
-        alloc i := 0
-        loop i < ncap {
-            RC[i] := -1
-            i := i + 1
-        }
-        start := start + 1
-    }
-    return false
+proc found(prog, text, from, sticky) {
+    alloc caps := matcher.search(prog, text, from, sticky)
+    if caps != false {
+        LAST := [text, caps]
+    }
+    return caps
 }
 
 # --- RegExp ---------------------------------------------------------------------------------
 
-# The source with every bare "/" written "\/", as .source shows it.
-proc escape_slashes(source) {
-    alloc found := false
-    for ch in source {
-        if ch == "/" {
-            found := true
-        }
+# The source as .source shows it: so that it could stand between two "/".
+proc shown_source(source) {
+    if source == "" {
+        return "(?:)"
     }
-    if found == false {
-        return source
-    }
-    alloc out := ""
-    alloc esc := false
-    alloc in_class := false
-    for ch2 in source {
-        if esc {
-            esc := false
-        } elif ch2 == "\\" {
-            esc := true
-        } elif ch2 == "[" {
+    alloc parts := []
+    alloc from := 0
+    alloc [after_backslash, in_class] := [false, false]
+    for i, ch in source {
+        alloc with := ""
+        if ch == "/" and not after_backslash and not in_class {
+            with := "\\/"
+        } elif ch in "\n\r\u{2028}\u{2029}" {
+            with := (after_backslash ? "" : "\\") + (ch == "\n" ? "n" : ch == "\r" ? "r" : ch == "\u{2028}" ? "u2028" : "u2029")
+        } elif ch == "[" and not after_backslash {
             in_class := true
-        } elif ch2 == "]" {
+        } elif ch == "]" and not after_backslash {
             in_class := false
-        } elif ch2 == "/" and in_class == false {
-            out := out + "\\"
         }
-        out := out + ch2
+        if with != "" {
+            append(parts, source[from:i])
+            append(parts, with)
+            from := i + 1
+        }
+        after_backslash := ch == "\\" and not after_backslash
+    }
+    return from == 0 ? source : str_join([*parts, source[from:]], "")
+}
+
+# In the object: [source as shown, flags, program, source].
+proc regex_new(source, flags) {
+    alloc h := new_obj(9, I[16])
+    H[h][2]["lastIndex"] := 0.0
+    H[h][5] := {lastIndex: 1}
+    fill(h, source, flags)
+    return h
+}
+
+proc fill(h, source, flags) {
+    alloc key := flags + "/" + source
+    if not has_key(MADE, key) {
+        if length(MADE) > 2000 {
+            MADE := {}
+        }
+        alloc prog := matcher.compile(source, flags)
+        MADE[key] := [shown_source(source), flags_text(prog[4]), prog, source]
+    }
+    H[h][3] := MADE[key]
+}
+
+# The flags in the order that .flags has.
+proc flags_text(bits) {
+    alloc out := ""
+    for ch, bit in BIT {
+        if (bits & bit) != 0 {
+            out += ch
+        }
     }
     return out
 }
 
-proc regex_new(source, flags) {
-    alloc prog := compile(source, flags)
-    alloc h := new_obj(9, I[16])
-    H[h][3] := [source, flags, prog]
-    H[h][2]["lastIndex"] := 0.0
-    H[h][5] := {lastIndex: 1}
-    return h
+# Whether a method of strings has to take v for a regular expression.
+proc is_regexp(v) {
+    if not is_obj(v) or class_of(v) == 7 {
+        return false
+    }
+    alloc says := get(v, "@@match")
+    return type_of(says) != 0 ? to_bool(says) : class_of(v) == 9
+}
+
+proc source_and_flags(pat, fl, like_one) {
+    alloc [source, flags] := [pat, fl]
+    if class_of(pat) == 9 {
+        source := H[pat][3][3]
+        flags := type_of(fl) == 0 ? H[pat][3][1] : fl
+    } elif like_one {
+        source := get(pat, "source")
+        flags := type_of(fl) == 0 ? get(pat, "flags") : fl
+    }
+    source := type_of(source) == 0 ? "" : to_str(source)
+    return [source, type_of(flags) == 0 ? "" : to_str(flags)]
 }
 
 proc n_regexp(this, args) {
-    alloc pat := arg(args, 0)
-    alloc fl := arg(args, 1)
-    alloc source := ""
-    alloc flags := ""
-    if class_of(pat) == 9 {
-        source := H[pat][3][0]
-        flags := H[pat][3][1]
-    } elif type_of(pat) != 0 {
-        source := to_str(pat)
+    alloc [pat, fl] := [arg(args, 0), arg(args, 1)]
+    alloc like_one := is_regexp(pat)
+    if type_of(X["new_target"]()) == 0 and like_one and type_of(fl) == 0 and get(pat, "constructor") == CTOR {
+        return pat
     }
-    if type_of(fl) != 0 {
-        flags := to_str(fl)
-    }
-    if source == "" {
-        source := "(?:)"
-    }
-    return regex_new(escape_slashes(source), flags)
+    alloc [source, flags] := source_and_flags(pat, fl, like_one)
+    return regex_new(source, flags)
 }
 
-proc this_rx(this) {
+# re.compile(), which only old pages use.
+proc n_compile(this, args) {
+    this_rx(this, "compile")
+    alloc [pat, fl] := [arg(args, 0), arg(args, 1)]
+    if class_of(pat) == 9 and type_of(fl) != 0 {
+        throw_type("Cannot supply flags when constructing one RegExp from another")
+    }
+    alloc [source, flags] := source_and_flags(pat, fl, false)
+    fill(this, source, flags)
+    set_last(this, 0)
+    return this
+}
+
+proc this_rx(this, name) {
     if class_of(this) != 9 {
-        throw_type("RegExp method called on something that is no regular expression")
+        throw_type(f"Method RegExp.prototype.{name} called on incompatible receiver {X["show"](this)}")
     }
     return H[this][3]
 }
 
-# The array exec() gives for the captures `caps` found in `text`.
+proc this_obj(this, name) {
+    if not is_obj(this) or class_of(this) == 7 {
+        throw_type(name == "flags" ? "RegExp.prototype.flags getter called on non-object " + to_str(this) : f"Method RegExp.prototype.{name} called on incompatible receiver {to_str(this)}")
+    }
+}
+
+# Is it as it was made, with a prototype on which nobody has changed what matters?
+proc is_plain(re, method) {
+    alloc o := H[re]
+    if o[0] != 9 or o[1] != I[16] or length(o[2]) != 1 {
+        return false
+    }
+    alloc p := H[I[16]][2]
+    return p["exec"] == KEPT["exec"] and p["flags"] == KEPT["flags"] and p[method] == KEPT[method] and p["constructor"] == CTOR
+}
+
+# --- lastIndex ----------------------------------------------------------------------------
+
+proc set_last(re, n) {
+    alloc o := H[re]
+    if o[0] == 9 and (o[4] & 3) == 0 {
+        o[2]["lastIndex"] := n * 1.0
+    } elif put(re, "lastIndex", n * 1.0) == false {
+        throw_type("Cannot assign to read only property 'lastIndex' of object '[object RegExp]'")
+    }
+}
+
+proc last_of(re) {
+    alloc n := to_integer(get(re, "lastIndex"))
+    return n < 0 ? 0 : n
+}
+
+# --- exec() -------------------------------------------------------------------------------
+
 # What the named groups have matched, as an object.
 proc by_name(names, items) {
     alloc g := new_object()
@@ -1505,34 +230,29 @@ proc by_name(names, items) {
     return g
 }
 
-proc match_object(x, text, caps) {
+# The texts of the groups.
+proc texts_of(text, caps) {
     alloc items := []
-    alloc i := 0
-    alloc n := length(caps)
-    loop i < n {
-        if caps[i] >= 0 and caps[i + 1] >= 0 {
-            append(items, text[caps[i]:caps[i + 1]])
-        } else {
-            append(items, U)
-        }
-        i := i + 2
+    for i in 0..length(caps) // 2 {
+        append(items, caps[2 * i] >= 0 and caps[2 * i + 1] >= 0 ? text[caps[2 * i]:caps[2 * i + 1]] : U)
     }
+    return items
+}
+
+# The array exec() gives for the places `caps` found in `text`.
+proc match_object(x, text, caps) {
+    alloc items := texts_of(text, caps)
     alloc h := new_array(items)
     alloc p := H[h][2]
+    alloc names := x[2][3]
     p["index"] := caps[0] * 1.0
     p["input"] := text
-    alloc names := x[2][3]
-    if names == false {
-        p["groups"] := U
-    } else {
-        p["groups"] := by_name(names, items)
-    }
+    p["groups"] := names == false ? U : by_name(names, items)
     if (x[2][4] & FL_D) != 0 {
         alloc places := []
-        i := 0
-        loop i < n {
-            append(places, caps[i] >= 0 and caps[i + 1] >= 0 ? new_array([caps[i] * 1.0, caps[i + 1] * 1.0]) : U)
-            i := i + 2
+        for i in 0..length(caps) // 2 {
+            alloc both := [caps[2 * i] * 1.0, caps[2 * i + 1] * 1.0]
+            append(places, both[0] >= 0.0 and both[1] >= 0.0 ? new_array(both) : U)
         }
         p["indices"] := new_array(places)
         H[p["indices"]][2]["groups"] := names == false ? U : by_name(names, places)
@@ -1540,325 +260,436 @@ proc match_object(x, text, caps) {
     return h
 }
 
-# One exec(): the captures or false, lastIndex kept as the flags say.
+# One exec(): the places or false, lastIndex kept as the flags say.
 proc exec_raw(re, x, text) {
     alloc flags := x[2][4]
     alloc moving := (flags & (FL_G | FL_Y)) != 0
-    alloc from := 0
-    if moving {
-        from := to_integer(get(re, "lastIndex"))
-        if from < 0 {
-            from := 0
-        }
-        if from > length(text) {
-            H[re][2]["lastIndex"] := 0.0
-            return false
-        }
+    alloc from := last_of(re)
+    if not moving {
+        return found(x[2], text, 0, false)
     }
-    alloc caps := search(x[2], text, from, (flags & FL_Y) != 0)
-    if caps == false {
-        if moving {
-            H[re][2]["lastIndex"] := 0.0
-        }
-        return false
-    }
-    if moving {
-        H[re][2]["lastIndex"] := caps[1] * 1.0
-    }
+    alloc caps := from > length(text) ? false : found(x[2], text, from, (flags & FL_Y) != 0)
+    set_last(re, caps == false ? 0 : caps[1])
     return caps
 }
 
 proc n_exec(this, args) {
-    alloc x := this_rx(this)
+    alloc x := this_rx(this, "exec")
     alloc text := to_str(arg(args, 0))
     alloc caps := exec_raw(this, x, text)
-    if caps == false {
-        return 0
+    return caps == false ? 0 : match_object(x, text, caps)
+}
+
+# exec() of a page or ours: the array (or whatever it gives) or 0.
+proc exec_of(re, text) {
+    alloc f := get(re, "exec")
+    if is_callable(f) and (f != KEPT["exec"] or class_of(re) != 9) {
+        alloc r := call(f, re, [text])
+        if type_of(r) != 2 {
+            throw_type("RegExp exec method returned something other than an Object or null")
+        }
+        return r
     }
-    return match_object(x, text, caps)
+    return n_exec(re, [text])
 }
 
 proc n_test(this, args) {
-    alloc x := this_rx(this)
-    return exec_raw(this, x, to_str(arg(args, 0))) != false
+    this_obj(this, "test")
+    alloc text := to_str(arg(args, 0))
+    if is_plain(this, "test") {
+        return exec_raw(this, H[this][3], text) != false
+    }
+    return exec_of(this, text) != 0
 }
 
 proc n_rx_to_string(this, args) {
-    alloc x := this_rx(this)
-    return f"/{x[0]}/{x[1]}"
+    this_obj(this, "toString")
+    return f"/{to_str(get(this, "source"))}/{to_str(get(this, "flags"))}"
 }
 
 proc n_source(this, args) {
     if class_of(this) != 9 {
+        not_the_prototype(this, "source")
         return "(?:)"
     }
     return H[this][3][0]
 }
 
-proc n_flags(this, args) {
-    if class_of(this) != 9 {
-        return ""
+proc not_the_prototype(this, name) {
+    if this != I[16] {
+        throw_type(f"RegExp.prototype.{name} getter called on non-RegExp object")
     }
-    alloc f := H[this][3][2][4]
-    alloc out := ""
-    if (f & FL_D) != 0 {
-        out += "d"
-    }
-    if (f & FL_G) != 0 {
-        out += "g"
-    }
-    if (f & FL_I) != 0 {
-        out += "i"
-    }
-    if (f & FL_M) != 0 {
-        out += "m"
-    }
-    if (f & FL_S) != 0 {
-        out += "s"
-    }
-    if (f & FL_U) != 0 {
-        out += "u"
-    }
-    if (f & FL_Y) != 0 {
-        out += "y"
-    }
-    return out
 }
 
-proc has_flag(this, bit) {
+alloc FLAG_NAMES := {
+    hasIndices: "d", global: "g", ignoreCase: "i", multiline: "m", dotAll: "s", unicode: "u", unicodeSets: "v", sticky: "y"
+}
+
+proc n_flags(this, args) {
+    this_obj(this, "flags")
+    if class_of(this) == 9 and H[this][1] == I[16] and length(H[this][2]) == 1 {
+        return H[this][3][1]
+    }
+    return str_join([ch for name, ch in FLAG_NAMES if to_bool(get(this, name))], "")
+}
+
+# .global and the others: which one is in the data of the proc.
+proc n_has_flag(this, args) {
+    alloc name := native_data()
     if class_of(this) != 9 {
+        not_the_prototype(this, name)
         return U
     }
-    return (H[this][3][2][4] & bit) != 0
+    return (H[this][3][2][4] & BIT[FLAG_NAMES[name]]) != 0
 }
 
-proc n_global(this, args) {
-    return has_flag(this, FL_G)
-}
+# --- Symbol.match, matchAll, replace, search and split -------------------------------------------
 
-proc n_ignore_case(this, args) {
-    return has_flag(this, FL_I)
-}
-
-proc n_multiline(this, args) {
-    return has_flag(this, FL_M)
-}
-
-proc n_dot_all(this, args) {
-    return has_flag(this, FL_S)
-}
-
-proc n_unicode(this, args) {
-    return has_flag(this, FL_U)
-}
-
-proc n_has_indices(this, args) { return has_flag(this, FL_D) }
-
-proc n_sticky(this, args) {
-    return has_flag(this, FL_Y)
-}
-
-# --- what strings do with one -----------------------------------------------------------------
-
-proc as_regex(v, flags) {
-    if class_of(v) == 9 {
-        return v
-    }
-    if type_of(v) == 0 {
-        return regex_new("(?:)", flags)
-    }
-    return regex_new(to_str(v), flags)
-}
-
-# All the matches of a global pattern in text: a list of capture lists.
+# All the matches of a global pattern in text: the places of each.
 proc all_matches(re, x, text) {
     alloc out := []
-    alloc prog := x[2]
-    alloc sticky := (prog[4] & FL_Y) != 0
+    alloc sticky := (x[2][4] & FL_Y) != 0
     alloc from := 0
-    alloc n := length(text)
-    loop from <= n {
-        alloc caps := search(prog, text, from, sticky)
+    set_last(re, 0)
+    loop from <= length(text) {
+        alloc caps := found(x[2], text, from, sticky)
         if caps == false {
             break
         }
-        append(out, caps[:])
-        if caps[1] == caps[0] {
-            from := caps[1] + 1
-        } else {
-            from := caps[1]
-        }
+        append(out, caps)
+        from := caps[1] == caps[0] ? caps[1] + 1 : caps[1]
     }
-    H[re][2]["lastIndex"] := 0.0
     return out
 }
 
-proc str_match(pattern, text) {
-    alloc re := as_regex(pattern, "")
-    alloc x := H[re][3]
-    if (x[2][4] & FL_G) == 0 {
-        alloc caps := exec_raw(re, x, text)
-        if caps == false {
-            return 0
+proc flags_of(re) { return to_str(get(re, "flags")) }
+
+# The next place to look at after an empty match.
+proc step_on(re, matched) {
+    if matched == "" {
+        set_last(re, last_of(re) + 1)
+    }
+}
+
+proc n_match(this, args) {
+    this_obj(this, "@@match")
+    alloc text := to_str(arg(args, 0))
+    alloc items := []
+    if is_plain(this, "@@match") {
+        alloc x := H[this][3]
+        if (x[2][4] & FL_G) == 0 {
+            alloc caps := exec_raw(this, x, text)
+            return caps == false ? 0 : match_object(x, text, caps)
         }
-        return match_object(x, text, caps)
-    }
-    alloc found := all_matches(re, x, text)
-    if length(found) == 0 {
-        return 0
-    }
-    alloc items := []
-    for m in found {
-        append(items, text[m[0]:m[1]])
-    }
-    return new_array(items)
-}
-
-proc str_match_all(pattern, text) {
-    alloc re := as_regex(pattern, "g")
-    alloc x := H[re][3]
-    if (x[2][4] & FL_G) == 0 {
-        throw_type("String.prototype.matchAll called with a non-global RegExp argument")
-    }
-    alloc items := []
-    for m in all_matches(re, x, text) {
-        append(items, match_object(x, text, m))
-    }
-    return new_iter_object([3, items, 0, "RegExp String Iterator"])
-}
-
-proc str_search(pattern, text) {
-    alloc re := as_regex(pattern, "")
-    alloc caps := search(H[re][3][2], text, 0, false)
-    if caps == false {
-        return -1.0
-    }
-    return caps[0] * 1.0
-}
-
-alloc EXPAND := false          # expand() of lib_string.omg
-
-proc set_expand(f) {
-    EXPAND := f
-    return true
-}
-
-proc str_replace(re, text, rep, all) {
-    alloc x := H[re][3]
-    alloc found := []
-    if (x[2][4] & FL_G) != 0 {
-        found := all_matches(re, x, text)
+        items := [text[m[0]:m[1]] for m in all_matches(this, x, text)]
     } else {
-        if all {
-            throw_type("replaceAll must be called with a global RegExp")
+        if not ("g" in flags_of(this)) {
+            return exec_of(this, text)
         }
-        alloc caps := exec_raw(re, x, text)
-        if caps != false {
-            found := [caps[:]]
-        }
-    }
-    if length(found) == 0 {
-        return text
-    }
-    alloc is_fn := is_callable(rep)
-    alloc rs := ""
-    if is_fn == false {
-        rs := to_str(rep)
-    }
-    alloc names := x[2][3]
-    alloc parts := []
-    alloc pos := 0
-    for m in found {
-        alloc groups := []
-        alloc i := 0
-        loop i < length(m) {
-            if m[i] >= 0 and m[i + 1] >= 0 {
-                append(groups, text[m[i]:m[i + 1]])
-            } else {
-                append(groups, U)
+        set_last(this, 0)
+        loop true {
+            alloc r := exec_of(this, text)
+            if r == 0 {
+                break
             }
-            i := i + 2
+            append(items, to_str(get(r, "0")))
+            step_on(this, items[-1])
+            X["turn"]()
         }
-        alloc named := false
-        if names != false {
-            named := by_name(names, groups)
-        }
-        alloc with := ""
-        if is_fn {
-            alloc fargs := groups + [m[0] * 1.0, text]
-            if named != false {
-                append(fargs, named)
-            }
-            with := to_str(call(rep, U, fargs))
-        } else {
-            with := EXPAND(rs, text, groups, m[0], named)
-        }
-        if m[0] > pos {
-            append(parts, text[pos:m[0]])
-        }
-        append(parts, with)
-        pos := m[1]
     }
-    if pos < length(text) {
-        append(parts, text[pos:])
-    }
-    return X["str_join"](parts, "")
+    return length(items) == 0 ? 0 : new_array(items)
 }
 
-proc str_split(re, text, limit) {
-    alloc x := H[re][3]
-    alloc prog := x[2]
-    alloc out := []
+# The constructor that a method makes another regular expression with.
+proc maker_of(re) {
+    alloc f := get(re, "constructor")
+    if type_of(f) == 0 {
+        return CTOR
+    }
+    if not is_obj(f) {
+        throw_type("The .constructor property is not an object")
+    }
+    alloc s := get(f, "@@species")
+    return is_nullish(s) ? CTOR : s
+}
+
+proc n_match_all(this, args) {
+    this_obj(this, "@@matchAll")
+    alloc text := to_str(arg(args, 0))
+    alloc maker := maker_of(this)
+    alloc flags := flags_of(this)
+    alloc re := X["construct"](maker, [this, flags], maker)
+    set_last(re, last_of(this))
+    # an iterator that asks a proc; the regular expression stands in the list so
+    # that the collector sees it
+    alloc it := [8, none, proc() { return none }, false, re]
+    it[1] := next_match(it, text, "g" in flags)
+    return tagged(new_iter_object(it))
+}
+
+proc tagged(h) {
+    X["define_hidden"](h, "@@toStringTag", "RegExp String Iterator")
+    return h
+}
+
+proc next_match(it, text, global) {
+    alloc over := false
+    return proc() {
+        if over {
+            return X["DONE"]
+        }
+        alloc r := exec_of(it[4], text)
+        over := r == 0 or not global
+        if r == 0 {
+            return X["DONE"]
+        }
+        if global {
+            step_on(it[4], to_str(get(r, "0")))
+        }
+        return r
+    }
+}
+
+proc n_search(this, args) {
+    this_obj(this, "@@search")
+    alloc text := to_str(arg(args, 0))
+    if is_plain(this, "@@search") {
+        alloc prog := H[this][3][2]
+        alloc caps := found(prog, text, 0, (prog[4] & FL_Y) != 0)
+        return caps == false ? -1.0 : caps[0] * 1.0
+    }
+    alloc before := get(this, "lastIndex")
+    if not X["same_value"](before, 0.0) {
+        set_last(this, 0)
+    }
+    alloc r := exec_of(this, text)
+    if not X["same_value"](get(this, "lastIndex"), before) {
+        put(this, "lastIndex", before)
+    }
+    return r == 0 ? -1.0 : get(r, "index")
+}
+
+# The text a replacement ("$1 and $&") stands for.
+# m: [text of the match, groups...], at: where it was found, named: the object with
+# the named groups or false.
+proc expand(rep, text, m, at, named) {
+    alloc i := str_find(rep, "$")
+    if i < 0 {
+        return rep
+    }
+    alloc parts := []
+    alloc from := 0
+    alloc n := length(rep)
+    loop i >= 0 and i + 1 < n {
+        alloc d := rep[i + 1]
+        alloc with := U
+        alloc used := 2
+        match d {
+            case "$" { with := "$" }
+            case "&" { with := m[0] }
+            case "`" { with := text[:at] }
+            case "'" { with := at + length(m[0]) < length(text) ? text[at + length(m[0]):] : "" }
+            case "<" {
+                alloc end := named == false ? -1 : str_find(rep, ">", i + 2)
+                if end > 0 {
+                    alloc v := get(named, rep[i + 2:end])
+                    with := type_of(v) == 0 ? "" : to_str(v)
+                    used := end + 1 - i
+                }
+            }
+            else {
+                alloc number := digit_at(rep, i + 1)
+                alloc second := number < 0 ? -1 : digit_at(rep, i + 2)
+                if second >= 0 and number * 10 + second < length(m) and number * 10 + second > 0 {
+                    number := number * 10 + second
+                    used := 3
+                }
+                if number > 0 and number < length(m) {
+                    with := type_of(m[number]) == 0 ? "" : m[number]
+                }
+            }
+        }
+        if type_of(with) == 0 {
+            i := str_find(rep, "$", i + 1)
+            continue
+        }
+        append(parts, rep[from:i])
+        append(parts, with)
+        from := i + used
+        i := from < n ? str_find(rep, "$", from) : -1
+    }
+    append(parts, from < n ? rep[from:] : "")
+    return str_join(parts, "")
+}
+
+proc digit_at(text, i) {
+    alloc ch := i < length(text) ? ascii(text[i]) : 0
+    return ch >= 48 and ch <= 57 ? ch - 48 : -1
+}
+
+proc n_replace(this, args) {
+    this_obj(this, "@@replace")
+    alloc text := to_str(arg(args, 0))
+    alloc rep := arg(args, 1)
+    alloc asks := is_callable(rep)
+    if not asks {
+        rep := to_str(rep)
+    }
+    alloc parts := []
+    alloc at := 0                      # so far the text is done
+    if is_plain(this, "@@replace") {
+        alloc x := H[this][3]
+        alloc all := []
+        if (x[2][4] & FL_G) != 0 {
+            all := all_matches(this, x, text)
+        } else {
+            alloc caps := exec_raw(this, x, text)
+            all := caps == false ? [] : [caps]
+        }
+        if length(all) == 0 {
+            return text
+        }
+        alloc names := x[2][3]
+        alloc simple := not asks and not ("$" in rep)
+        for caps in all {
+            if caps[0] > at {
+                append(parts, text[at:caps[0]])
+            }
+            at := caps[1]
+            if simple {
+                append(parts, rep)
+                continue
+            }
+            alloc m := texts_of(text, caps)
+            append(parts, one_replaced(rep, asks, text, m, caps[0], names == false ? U : by_name(names, m)))
+        }
+    } else {
+        alloc all := []
+        alloc flags := flags_of(this)
+        if "g" in flags {
+            set_last(this, 0)
+        }
+        loop true {
+            alloc r := exec_of(this, text)
+            if r != 0 {
+                append(all, r)
+            }
+            if r == 0 or not ("g" in flags) {
+                break
+            }
+            step_on(this, to_str(get(r, "0")))
+            X["turn"]()
+        }
+        for r in all {
+            alloc n := to_integer(get(r, "length"))
+            alloc m := [to_str(get(r, "0"))]
+            alloc place := to_integer(get(r, "index"))
+            place := place < 0 ? 0 : place > length(text) ? length(text) : place
+            X["room_for_items"](n)
+            for i in 1..n {
+                alloc v := get_elem(r, i * 1.0)
+                append(m, type_of(v) == 0 ? U : to_str(v))
+            }
+            alloc named := get(r, "groups")
+            if not asks and type_of(named) != 0 {
+                named := X["to_object"](named)
+            }
+            alloc with := one_replaced(rep, asks, text, m, place, named)
+            if place >= at {
+                append(parts, text[at:place])
+                append(parts, with)
+                at := place + length(m[0])
+            }
+        }
+    }
+    if at < length(text) {
+        append(parts, text[at:])
+    }
+    return str_join(parts, "")
+}
+
+# named: an object, or undefined.
+proc one_replaced(rep, asks, text, m, place, named) {
+    if not asks {
+        return expand(rep, text, m, place, type_of(named) == 0 ? false : named)
+    }
+    alloc args := [*m, place * 1.0, text]
+    if type_of(named) != 0 {
+        append(args, named)
+    }
+    X["turn"]()
+    return to_str(call(rep, U, args))
+}
+
+proc n_split(this, args) {
+    this_obj(this, "@@split")
+    alloc text := to_str(arg(args, 0))
     alloc n := length(text)
+    alloc plain := is_plain(this, "@@split")
+    alloc re := this
+    if not plain {
+        alloc maker := maker_of(this)
+        alloc flags := flags_of(this)
+        re := X["construct"](maker, [this, "y" in flags ? flags : flags + "y"], maker)
+    }
+    alloc limit := type_of(arg(args, 1)) == 0 ? 0xFFFFFFFF : X["to_uint32"](args[1])
+    alloc out := []
     if limit == 0 {
         return new_array(out)
     }
     if n == 0 {
-        if search(prog, text, 0, true) == false {
-            append(out, text)
-        }
-        return new_array(out)
+        alloc hit := plain ? found(H[re][3][2], text, 0, true) != false : exec_of(re, text) != 0
+        return new_array(hit ? [] : [text])
     }
-    alloc last := 0
+    alloc last := 0                    # where the piece begins
     alloc from := 0
     loop from < n {
-        alloc caps := search(prog, text, from, false)
-        if caps == false or caps[0] >= n {
-            break
+        alloc [at, end, groups] := [from, 0, none]
+        if plain {
+            alloc caps := found(H[re][3][2], text, from, false)
+            if caps == false or caps[0] >= n {
+                break
+            }
+            [at, end] := caps[:2]
+            groups := end == last or length(caps) == 2 ? [] : texts_of(text, caps)[1:]
+        } else {
+            set_last(re, from)
+            alloc r := exec_of(re, text)
+            X["turn"]()
+            if r == 0 {
+                from += 1
+                continue
+            }
+            end := last_of(re)
+            end := end > n ? n : end
+            if end != last {
+                alloc many := to_integer(get(r, "length"))
+                X["room_for_items"](many)
+                groups := [get_elem(r, i * 1.0) for i in 1..many]
+            }
         }
-        alloc s := caps[0]
-        alloc e := caps[1]
-        if e == last {
+        if end == last {
             # nothing matched where the last piece ended: look further on
-            from := s + 1
+            from := at + 1
             continue
         }
-        append(out, text[last:s])
+        append(out, text[last:at])
+        for each in groups {
+            if length(out) < limit {
+                append(out, each)
+            }
+        }
         if length(out) >= limit {
             return new_array(out)
         }
-        alloc i := 2
-        loop i < length(caps) {
-            if caps[i] >= 0 and caps[i + 1] >= 0 {
-                append(out, text[caps[i]:caps[i + 1]])
-            } else {
-                append(out, U)
-            }
-            if length(out) >= limit {
-                return new_array(out)
-            }
-            i := i + 2
-        }
-        last := e
-        from := e
+        last := end
+        from := end
     }
-    append(out, text[last:])
+    append(out, last < n ? text[last:] : "")
     return new_array(out)
 }
 
-proc fns() {
-    return [str_match, str_match_all, str_replace, str_search, str_split]
-}
+# --- old things -----------------------------------------------------------------------------
 
 # RegExp.$1 and the others, which old pages ask after a match.
 proc n_last(this, args) {
@@ -1918,35 +749,41 @@ proc is_letter_or_digit(cp) { return cp >= 48 and cp <= 57 or cp >= 65 and cp <=
 
 proc hex2(n) { return "0123456789abcdef"[n >> 4] + "0123456789abcdef"[n & 15] }
 
+proc n_itself(this, args) { return this }
+
 proc setup() {
-    CACHE := {}
-    NCACHE := 0
-    LAST_TEXT := ""
-    LAST_INPUT := []
-    alloc rp := I[16]
-    alloc ctor := def_ctor("RegExp", n_regexp, 2, rp)
-    def(rp, "exec", n_exec, 1)
-    def(rp, "test", n_test, 1)
-    def(rp, "toString", n_rx_to_string, 0)
-    def_getter(rp, "source", n_source)
-    def_getter(rp, "flags", n_flags)
-    def_getter(rp, "global", n_global)
-    def_getter(rp, "ignoreCase", n_ignore_case)
-    def_getter(rp, "multiline", n_multiline)
-    def_getter(rp, "dotAll", n_dot_all)
-    def_getter(rp, "unicode", n_unicode)
-    def_getter(rp, "sticky", n_sticky)
-    def_getter(rp, "hasIndices", n_has_indices)
+    matcher.forget()
+    MADE := {}
     LAST := false
+    alloc rp := I[16]
+    CTOR := def_ctor("RegExp", n_regexp, 2, rp)
+    def_getter(CTOR, "@@species", n_itself)
+    def(rp, "exec", n_exec, 1)
+    for name in ["dotAll", "flags", "global", "hasIndices", "ignoreCase", "multiline", "source", "sticky", "unicode", "unicodeSets"] {
+        if name == "flags" or name == "source" {
+            def_getter(rp, name, name == "flags" ? n_flags : n_source)
+        } else {
+            X["define_accessor"](rp, name, 0, X["new_native_with"](n_has_flag, "get " + name, 0, name))
+            X["hide"](rp, name)
+        }
+    }
+    def(rp, "compile", n_compile, 2)
+    def(rp, "toString", n_rx_to_string, 0)
+    def(rp, "test", n_test, 1)
+    for name, [f, count] in {"match": [n_match, 1], matchAll: [n_match_all, 1], replace: [n_replace, 2], search: [n_search, 1], split: [n_split, 2]} {
+        X["define_hidden"](rp, "@@" + name, X["new_native"](f, f"[Symbol.{name}]", count))
+    }
+    KEPT := {**H[rp][2]}
+    c.add_roots(proc() { return [CTOR, KEPT] })
     alloc names := {**OLD}
     for i in 1..10 {
         names[f"${i}"] := i
     }
     for name, which in names {
-        X["define_accessor"](ctor, name, 0, X["new_native_with"](n_last, "get " + name, 0, which))
-        X["define_accessor"](ctor, name, 1, X["new_native_with"](n_nothing, "set " + name, 1, 0))
+        X["define_accessor"](CTOR, name, 0, X["new_native_with"](n_last, "get " + name, 0, which))
+        X["define_accessor"](CTOR, name, 1, X["new_native_with"](n_nothing, "set " + name, 1, 0))
+        X["hide"](CTOR, name)
     }
-    def(ctor, "escape", n_escape, 1)
+    def(CTOR, "escape", n_escape, 1)
     c.set_regex_hook(regex_new)
-    return true
 }

@@ -9,9 +9,9 @@ console.log(b.hasOwnProperty(1), Object.keys(b).join());            // false 0,3
 // A string is a list of code points, not of UTF-16 units.
 console.log("😀".length, "😀".charCodeAt(0));                         // 2 55357
 
-// There are no big integers, and a regular expression is not asked
-// for its Symbol.replace or Symbol.split.
-console.log(typeof BigInt, typeof /a/[Symbol.replace]);             // function function
+// There are no big integers, and "." is one of the characters that a
+// string counts, also without the flag u.
+console.log(typeof BigInt, /^.$/.test("😀"));                        // function false
 
 // Memory is collected between two pieces of work, never in the middle
 // of one, and as soon as a hundred thousand objects were made since
