@@ -30,6 +30,7 @@ audio.close(song)
 | `m4a.omg`, with `alac.omg` | MP4 files with AAC-LC or Apple Lossless, and bare AAC (`.aac`). The AAC decoder and the MP4 reader are those of the film player (`tools/video`) |
 | `wav.omg` | WAV and AIFF: whole and floating point numbers, A-law and mu-law |
 | `tags.omg` | title, artists, album, genre, year, number, cover, loudness: ID3, APE, the comments of FLAC, Vorbis and Opus, MP4, RIFF and AIFF |
+| `packets.omg` | the sound track of a film, packet by packet (`tools/video/film.omg` hands them out) |
 | `source.omg` | a file or a list of bytes, read in parts |
 | `mix.omg` | more than two channels for two loudspeakers |
 | `sums.omg`, `waves.omg` | sines, roots and the transform that several formats share |
