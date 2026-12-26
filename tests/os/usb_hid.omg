@@ -1,0 +1,322 @@
+# Does the driver for USB keyboards and mice find the keys, buttons and axes in what a
+# device says about its reports, and does it stay where it may be when that is nonsense?
+# tests/os.sh puts tools/os/kernel/usb_hid.omg in front of this file, with the numbers from
+# usb.omg, xhci.omg and events.omg, and usb_around.omg, and builds a Linux program of it.
+#
+#     usb_hid ROUNDS SEED
+#
+# First come descriptions in the shape that real devices have, each with some reports. A
+# line says what the driver took it for, and which keys went down (+), were repeated (=)
+# and came up (-). Then come as many as wanted with random damage.
+
+alloc UR_DESCRIPTOR    := 6
+alloc CHAN_CONSOLE     := 0
+alloc MOST             := 1024            # bytes of a description here
+
+alloc pit_ticks        := 0
+alloc xhci_first       := 0
+alloc kbd_caps         := 0
+alloc mouse_x          := 0
+alloc mouse_y          := 0
+alloc mouse_wheel      := 0
+alloc mouse_btns_usb   := 0
+
+alloc edge             := 0               # behind it is a page that nobody may touch
+alloc said             := 0               # how long the description is
+alloc down             := 0               # a byte for each key
+alloc at_place         := 0               # where the controller is in the ring
+alloc mice             := 0               # rounds that came to a mouse, and to special keys
+alloc specials         := 0
+alloc events           := 0
+
+proc interrupt() { return 0 }
+proc mouse_max_x() { return 1023 }
+proc mouse_max_y() { return 767 }
+proc usb_endpoint_command(dev, kind, number, value) { return pick(9) > 0 ? CC_OK : CC_STALL }
+proc usb_nth(n) { return n == 0 and __peek64(__peek64(controller + HC_DEVS) + 8) != 0 ? device : 0 }
+
+proc ring_next(ring) { return __peek64(ring + XR_TRBS) }
+
+proc mouse_set(x, y, wheel) {
+    if honest != 0 {
+        put(" to ")
+        put_int(x)
+        put(",")
+        put_int(y)
+        put(" wheel ")
+        put_int(wheel)
+        put(" buttons ")
+        put_int(mouse_btns_usb)
+    }
+    return 0
+}
+
+proc mouse_place(x, y, wheel) {
+    if x < 0 or x > PLACE_MAX or y < 0 or y > PLACE_MAX { wrong("a place that is not on the screen") }
+    if honest != 0 { put(" at") }
+    return mouse_set(x, y, wheel)
+}
+
+proc kbd_key(code, extended, released) { return ev_key(code + extended * 128, released) }
+
+proc ev_key(key, released) {
+    if key < 1 or key > 255 { return wrong("a key that cannot be") }
+    alloc was := __peek8(down + key)
+    if released != 0 and was == 0 { return 0 }
+    __poke8(down + key, released == 0)
+    events += 1
+    if honest != 0 {
+        put(released != 0 ? " -" : (was != 0 ? " =" : " +"))
+        put_int(key)
+    }
+    return 0
+}
+
+proc usb_open_interrupt(dev, endpoint, packet, interval, ring) {
+    if endpoint < 3 or endpoint > 31 { wrong("an endpoint that cannot be") }
+    return honest != 0 or pick(10) > 0
+}
+
+proc usb_control(dev, to, request, value, index, n, buf) {
+    if honest == 0 and pick(12) == 0 { return -1 }
+    if request != UR_DESCRIPTOR { return n }
+    if n > said { n := said }
+    return honest != 0 or pick(8) > 0 ? n : pick(n + 1)
+}
+
+# The device sends `n` bytes from `from`.
+proc send(from, n) {
+    alloc ue := __peek64(device + UD_ENDPOINTS)
+    if ue == 0 { return 0 }
+    alloc trb := __peek64(ue + UE_RING + XR_TRBS) + at_place * 16
+    alloc room := __peek64(ue + UE_ASK)
+    if (__peek32(trb + 8) & 0x1FFFF) != room or __peek64(trb) + room > place_of + place_len { return wrong("a buffer in another place") }
+    if n > room { n := room }
+    __memcpy(__peek64(trb), from, n)
+    hid_on_transfer(device, __peek64(ue + UE_NUM), trb, n == room ? CC_OK : CC_SHORT, room - n)
+    at_place := __umod(at_place + 1, __peek64(ue + UE_RING + XR_SIZE) - 1)
+    return 0
+}
+
+# Plug in a device with one interface, which has the description in front of `edge`.
+proc plug(kind, length) {
+    fresh_memory()
+    __memset(device, 0, UD_SIZE)
+    __memset(down, 0, 256)
+    __poke64(device + UD_HC, controller)
+    __poke64(controller + HC_BUF, edge - length - USB_ANSWER)
+    said := length
+    at_place := 0
+    mouse_x := 500
+    mouse_y := 300
+    mouse_btns_usb := 0
+    __poke64(__peek64(controller + HC_DEVS) + 8, device)
+    alloc r := hid_add(device, 0, kind, 1, honest != 0 ? 64 : (pick(4) == 0 ? pick(3000) : 8 << pick(4)), 8, length)
+    __poke64(controller + HC_BUF, edge - 3 * PAGE_SIZE)
+    return r
+}
+
+proc unplug() {
+    __poke64(__peek64(controller + HC_DEVS) + 8, 0)
+    hid_forget(device)
+    hid_free(device)
+    alloc i := 0
+    loop i < 256 {
+        if __peek8(down + i) != 0 {
+            wrong("a key is still down")
+            __poke8(down + i, 0)
+        }
+        i += 1
+    }
+    if given != 0 { wrong("not all memory is given back") }
+    return 0
+}
+
+# === Descriptions as They Are ===============================================
+
+proc from_hex(text, to) {
+    alloc n := 0
+    loop __peek8(text) != 0 and __peek8(text) != 32 {
+        __poke8(to + n, (hid_digit(__peek8(text)) << 4) | hid_digit(__peek8(text + 1)))
+        text += 2
+        n += 1
+    }
+    return n
+}
+
+# `reports` are those that it sends, with a space behind each. "." is the time that a held
+# key takes to repeat, and "!" a transfer that goes wrong.
+proc device_says(name, kind, described, reports) {
+    alloc work := edge - 2 * PAGE_SIZE
+    alloc n := from_hex(described + STR_DATA, work)
+    __memcpy(edge - n, work, n)
+    alloc r := plug(kind, n)
+    put(name)
+    put(r > 0 ? ":" : ": nothing for us")
+    alloc what := __peek64(device + UD_KIND)
+    if (what & USB_IS_KEYBOARD) != 0 { put(" keyboard") }
+    if (what & USB_IS_POINTER) != 0 { put(" mouse") }
+    if (what & USB_IS_KEYS) != 0 { put(" keys") }
+    put(",")
+    alloc text := reports + STR_DATA
+    loop __peek8(text) != 0 {
+        if __peek8(text) == 33 {
+            put(" !")
+            hid_on_transfer(device, __peek64(__peek64(device + UD_ENDPOINTS) + UE_NUM), 0, 4, 0)
+            text += 2
+        } elif __peek8(text) == 46 {
+            pit_ticks += KEY_REPEAT_FIRST
+            hid_tick()
+            text += 2
+        } else {
+            alloc length := from_hex(text, work)
+            send(work, length)
+            text += length * 2 + 1
+        }
+    }
+    put(" |")
+    unplug()
+    put("\n")
+    corpus_add(described + STR_DATA)
+    return 0
+}
+
+# Those above, for the damage.
+alloc corpus           := 0
+alloc corpus_at        := 0
+alloc corpora          := 0
+
+proc corpus_add(text) {
+    alloc n := from_hex(text, corpus + corpus_at + 2)
+    __poke16(corpus + corpus_at, n)
+    corpus_at += 2 + n
+    corpora += 1
+    return 0
+}
+
+proc devices() {
+    # A bit for each key. This one says "mute" only for a moment.
+    device_says("a headset", 0, "050C0901A1011500250109E909EA75019502810209E29501810695058101C0",
+        "01 00 02 . . 00 04 00 04 ")
+    # The number of a key, two at once, and the keys for power in a report of their own.
+    device_says("the second interface of a keyboard", 0, "050C0901A101850175109502150126FF0219012AFF028100C005010980A1018502750195031981298315002501810295058101C0",
+        "01E9000000 01E900CD00 01CD000000 0202 0100000000 0200 0123020000 ")
+    # The numbers of keys in a list of its own, four bits each.
+    device_says("a remote control", 0, "050C0901A101150125047504950109E909EA09B509B6814095018103C0",
+        "01 00 03 04 00 05 ")
+    # A receiver: the mouse, the special keys and power, on one interface.
+    device_says("a wireless receiver", 0x0102, "05010902A10185020901A1000509190129101500250195107501810205011601F826FF07750C95020930093181061581257F7508950109388106050C0A380295018106C0C0050C0901A101850375109502150126FF0219012AFF028100C005010980A10185047502950115012503098209810983816075068103C0",
+        "02010005D0FF01 03EA000000 020000000000 0300000000 0401 0400 ")
+    device_says("a mouse with keys that nobody describes", 0x0102, "0600FF0901A101150026FF00750895088102C0", "0105FD ")
+    device_says("a keyboard with the volume among its keys", 0x0101, "", "0000800000000000 . 02007F0000000000 . 0200040000000000 ! ")
+    # Louder is the 16th, and those behind it are something else.
+    device_says("a keyboard with 24 special keys", 0, "050C0901A1011500250109B509B609B709CD09E209EA0A83010A8A010A92010A94010A96010A21020A23020A24020A250209E90A26020A27020A2A0209B809B309B409B009B1750195188102C0",
+        "008000 000000 000001 000002 000080 000000 0100C0 ! ")
+    device_says("a game pad", 0, "05010905A10105091901290315002501950375018102950175058101050109300931150026FF00750895028102C0", "")
+    # More keys at once than anybody has fingers.
+    device_says("a keyboard with all keys down", 0, "050C0901A1011500250109E209E909EA09CD09B509B609B709B80A92010A94010A8A010A230275019510810295048103C0", "FF07 0000 ")
+    return 0
+}
+
+# === Damage =================================================================
+
+proc damage(b, length) {
+    alloc n := 1 + pick(6)
+    loop n > 0 {
+        alloc how := pick(12)
+        alloc at := pick(length)
+        if how < 8 {
+            alloc v := pick(256)
+            if how < 2 { v := pick(16) }
+            if how == 2 { v := __peek8(b + at) ^ (1 << pick(8)) }
+            if how == 3 { v := 255 }
+            __poke8(b + at, v)
+        } elif how < 11 {
+            alloc size := min2(pick(40), length - at)
+            alloc to := pick(length + 1)
+            if to + size <= MOST {
+                __memcpy(b + MOST, b + at, size)
+                __memcpy(b + to, b + MOST, size)
+                length := max2(length, to + size)
+            }
+        } elif length > 20 {
+            length -= pick(length - 10)
+        }
+        n -= 1
+    }
+    return length
+}
+
+proc damaged(work) {
+    alloc which := pick(corpora)
+    alloc at := corpus
+    loop which > 0 {
+        at += 2 + __peek16(at)
+        which -= 1
+    }
+    alloc n := __peek16(at)
+    __memcpy(work, at + 2, n)
+    if n > 0 and pick(8) > 0 { n := damage(work, n) }
+    __memcpy(edge - n, work, n)
+    alloc r := plug(pick(4) == 0 ? 0x0101 + pick(2) : pick(3), n)
+    if r > 0 {
+        alloc ue := __peek64(device + UD_ENDPOINTS)
+        if (__peek64(ue + UE_KIND) & USB_IS_POINTER) != 0 { mice += 1 }
+        if __peek64(ue + UE_SPECIALS) != 0 { specials += 1 }
+        alloc i := 0
+        loop i < 30 {
+            alloc length := pick(__peek64(ue + UE_ASK) + 1)
+            alloc k := 0
+            loop k < length and k < MOST {
+                __poke8(work + k, pick(3) == 0 ? pick(256) : pick(5))
+                k += 1
+            }
+            send(work, k)
+            pit_ticks += pick(60)
+            hid_tick()
+            if pick(20) == 0 { hid_on_transfer(device, 1 + pick(31), pick(1 << 30), pick(40), pick(100)) }
+            alloc halted := __peek64(ue + UE_HALTED)
+            hid_look_after(device)
+            if halted != 0 and __peek64(ue + UE_HALTED) == 0 { at_place := 0 }      # a new beginning
+            if __peek64(ue + UE_HALTED) != 0 { break }
+            i += 1
+        }
+    }
+    return unplug()
+}
+
+proc main(stack) {
+    heap := room(1 << 21, 3)
+    pages := room(1 << 25, 0)
+    device := room(PAGE_SIZE, 3)
+    controller := room(PAGE_SIZE, 3)
+    down := room(PAGE_SIZE, 3)
+    corpus := room(PAGE_SIZE, 3)
+    edge := room(8 * PAGE_SIZE, 3) + 7 * PAGE_SIZE
+    __syscall(10, edge, PAGE_SIZE, 0, 0, 0, 0)
+    alloc table := room(PAGE_SIZE, 3)
+    __poke64(controller + HC_DEVS, table)
+    __poke64(table + 8, device)
+    xhci_first := controller
+
+    alloc rounds := number(__peek64(stack + 16))
+    seed := number(__peek64(stack + 24))
+    honest := 1
+    devices()
+    honest := 0
+    events := 0
+    alloc work := room(2 * PAGE_SIZE, 3)
+    loop rounds > 0 {
+        damaged(work)
+        rounds -= 1
+    }
+    put_int(mice)
+    put(" mice, ")
+    put_int(specials)
+    put(" with special keys, ")
+    put_int(events)
+    put(" keys, ")
+    put_int(faults)
+    put(" faults\n")
+    return 0
+}

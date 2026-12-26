@@ -670,7 +670,7 @@ fi
     grep -h '^alloc \(UD_\|USB_\(FULL\|LOW\|HIGH\|ANSWER\|IS_SOUND\)\|XR_\|TRB_\|CC_\|HC_\)' \
         tools/os/kernel/usb.omg tools/os/kernel/xhci.omg
     sed -n '/^proc ring_reset/,/^}/p; /^proc trb_put/,/^}/p' tools/os/kernel/xhci.omg
-    cat tools/os/kernel/pcm.omg tools/os/kernel/usb_sound.omg tests/os/usb_sound.omg
+    cat tools/os/kernel/pcm.omg tools/os/kernel/usb_sound.omg tests/os/usb_around.omg tests/os/usb_sound.omg
 } > "$OS_W/usb_sound.omg"
 sound_out=$("$OMG_NATIVE" --build --raw --target linux-x64 "$OS_W/usb_sound.omg" "$OS_W/usb_sound" 2>&1)
 if [ "$(file_magic "$OS_W/usb_sound")" != 7f454c46 ]; then
@@ -683,6 +683,29 @@ else
     assert_eq "sound cards on USB: what is found in what they say" "$(cat tests/fixtures/os/usb_sound.expected)" \
         "$(printf '%s\n' "$sound_out" | sed '$d')"
     assert_contains "and nothing goes wrong when that is damaged" " transfers, 0 faults" "$sound_out"
+fi
+
+# === USB Keyboards and Mice =================================================
+section "OMG-OS: finding keys, buttons and axes in reports"
+
+{
+    cat tests/raw/lib.omg
+    grep -h '^alloc \(UD_\|USB_\(ANSWER\|IS_\)\|XR_\|TRB_\|CC_\|HC_\|CHAN_USB\|XH_SLOT\|UR_CLEAR\|PLACE_MAX\)' \
+        tools/os/kernel/usb.omg tools/os/kernel/xhci.omg tools/os/kernel/events.omg
+    sed -n '/^proc ring_reset/,/^}/p; /^proc trb_put/,/^}/p' tools/os/kernel/xhci.omg
+    sed '/^# === Self-Test/,$d' tools/os/kernel/usb_hid.omg
+    cat tests/os/usb_around.omg tests/os/usb_hid.omg
+} > "$OS_W/usb_hid.omg"
+hid_out=$("$OMG_NATIVE" --build --raw --target linux-x64 "$OS_W/usb_hid.omg" "$OS_W/usb_hid" 2>&1)
+if [ "$(file_magic "$OS_W/usb_hid")" != 7f454c46 ]; then
+    fail "tests/os/usb_hid.omg builds" "$hid_out"
+elif [ "$(uname -s)-$(uname -m)" != Linux-x86_64 ]; then
+    pass "tests/os/usb_hid.omg builds (not run here)"
+else
+    hid_out=$("$OS_W/usb_hid" 50000 1 2>&1)
+    assert_eq "keyboards, mice and headsets, as they describe themselves" "$(cat tests/fixtures/os/usb_hid.expected)" \
+        "$(printf '%s\n' "$hid_out" | sed '$d')"
+    assert_contains "and nothing goes wrong when that is damaged" " keys, 0 faults" "$hid_out"
 fi
 
 

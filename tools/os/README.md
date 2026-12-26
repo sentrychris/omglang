@@ -209,7 +209,7 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/virtio_rng.omg`](kernel/virtio_rng.omg) | Random numbers from the host of a virtual machine, taken in once at the start |
 | [`tools/os/kernel/xhci.omg`](kernel/xhci.omg) | USB controllers (xHCI): starting them, taking them over from the firmware, their rings and ports |
 | [`tools/os/kernel/usb.omg`](kernel/usb.omg) | USB devices: the task `sys/usbd` finds them, also behind hubs, gives them an address, asks what they are, and notices when they are unplugged |
-| [`tools/os/kernel/usb_hid.omg`](kernel/usb_hid.omg) | USB keyboards (boot protocol, key repeat, Caps Lock light) and mice and tablets (from their report descriptors) |
+| [`tools/os/kernel/usb_hid.omg`](kernel/usb_hid.omg) | USB keyboards (boot protocol, key repeat, Caps Lock light), mice and tablets, and the keys for volume, playing and the like on keyboards and headsets (from their report descriptors) |
 | [`tools/os/kernel/usb_disk.omg`](kernel/usb_disk.omg) | USB sticks and disks (bulk-only transport, SCSI commands): retries, starting over when the two sides disagree, giving up when it is silent, and being pulled out |
 | [`tools/os/kernel/usb_net.omg`](kernel/usb_net.omg) | Network adapters on USB and phones that share their connection: which standard one follows (ECM, NCM or RNDIS), its transfers, news about its cable, and putting right what went wrong |
 | [`tools/os/kernel/usb_rndis.omg`](kernel/usb_rndis.omg) | The messages of RNDIS, which phones want to be set up with |
@@ -566,7 +566,9 @@ A headset, a loudspeaker or an adapter with a socket for headphones can be plugg
 
 The driver takes the setting of a device that is nearest to 48,000 frames a second of 16-bit stereo. When a device has other rates only, or more bits or channels, it makes what the device wants. If the device's clock is not the computer's, the device says how much it wants and gets that.
 
-Not there: microphones, the volume keys of a headset, devices that know only version 3.0, and those that say how fast they are only through what they record.
+Its keys for the volume work like those of a keyboard.
+
+Not there: microphones, devices that know only version 3.0, and those that say how fast they are only through what they record.
 
 **Nobody has tried a real one.** The tests use QEMU's loudspeaker (`-device qemu-xhci -device usb-audio,audiodev=snd0`) and a program that imitates others, whose descriptions have the shape that real devices have and which check every sample they get. Please tell us how it goes with yours.
 
