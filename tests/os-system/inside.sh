@@ -37,9 +37,9 @@ until_said 'button "note.txt.*\[open\]'
 say editor
 
 until grep -q written /home/ada/note.txt; do sleep 0.2; done
-say saved
 ps -e -o user=,comm= > /check/running
 ls -l /home /run/user /home/ada/note.txt > /check/owners
+say saved
 until_said 'button "Text editor - Help" \[open\]'
 man -f ls > /check/man
 say helped
