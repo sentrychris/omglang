@@ -52,9 +52,9 @@ if [ -n "$OMG_WINDOWS" ]; then
 fi
 
 # What `omg --build` writes when no --target is given: linux-x64,
-# linux-arm64 or windows-x64 where omg writes machine code itself, c where
-# it goes through a C compiler (macOS, and any omg that was itself built
-# through C). Its help text says which.
+# linux-arm64, windows-x64 or macos-arm64 where omg writes machine code
+# itself, c where it goes through a C compiler (other systems, and any omg
+# that was itself built through C). Its help text says which.
 omg_default_target() {
     "$OMG_NATIVE" --help 2>/dev/null | sed -n 's/.*(default here: \(.*\)).*/\1/p' | tr -d '\r'
 }

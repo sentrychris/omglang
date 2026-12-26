@@ -15,19 +15,21 @@
 # Windows (run this from Git Bash, or use scripts/build.ps1 from
 # PowerShell) it rebuilds omg.exe.
 #
-# On Linux on 64-bit ARM the same happens, for a bin/omg that is not
-# checked in: any other omg writes the first one.
+# On Linux on 64-bit ARM and on macOS on Apple's processors the same
+# happens, for a bin/omg that is not checked in: any other omg writes the
+# first one, or it comes from a release.
 #
 #     omg --build src/omg.omg omg-arm64 --target linux-arm64
+#     omg --build src/omg.omg omg-mac --target macos-arm64
 #
-# On every other system (macOS, ...) the build goes through C and
-# needs a C compiler installed as `cc`:
+# On every other system (macOS on Intel's processors, ...) the build goes
+# through C and needs a C compiler installed as `cc`:
 #
 #     omg --emit-c src/omg.omg omg.c     # OMG -> C
 #     cc -O3 omg.c -o bin/omg -lm        # C -> executable
 #
-# `scripts/build.sh --target c` takes that route on Linux and Windows
-# too. A binary built through C, or for ARM, is for this machine; don't
+# `scripts/build.sh --target c` takes that route on the others too. A
+# binary built through C, or for ARM or macOS, is for this machine; don't
 # commit it back.
 #
 # The only question is which `omg` does the building:
@@ -57,12 +59,13 @@ case "$(uname -s)" in
     *) WINDOWS= ;;
 esac
 
-# What to build for. There is machine code for Linux and Windows;
-# everything else goes through C.
+# What to build for. There is machine code for Linux, Windows and macOS on
+# Apple's processors; everything else goes through C.
 TARGET=c
 case "$(uname -sm)" in
     "Linux x86_64") TARGET=linux-x64 ;;
     "Linux aarch64") TARGET=linux-arm64 ;;
+    "Darwin arm64") TARGET=macos-arm64 ;;
     MINGW*x86_64|MSYS*x86_64) TARGET=windows-x64 ;;
 esac
 if [ "$1" = "--target" ]; then
@@ -143,9 +146,9 @@ elif [ -x "$RUST_OMG" ]; then
     OMG=("$RUST_OMG" --rust "$SRC_DIR/omg.omg")
 else
     echo "There is no $OMG_BIN that runs on this host ($(uname -sm))."
-    echo "On Linux on ARM let another computer write a first one, and on other"
-    echo "systems make it from generated C: docs/01-quickstart.md, \"Linux on"
-    echo "ARM\" and \"Other systems\"."
+    echo "On Linux on ARM and on macOS take one from a release, or let another"
+    echo "computer write it; on other systems make it from generated C:"
+    echo "docs/01-quickstart.md, \"Linux on ARM\", \"macOS\" and \"Other systems\"."
     echo "(Or build the frozen Rust runtime: rust/README.md.)"
     exit 1
 fi

@@ -38,7 +38,7 @@ fi
 # Where omg writes the executable itself there is a stronger statement:
 # rebuilding again gives the same file, byte for byte.
 case "$(omg_default_target)" in
-    linux-x64|linux-arm64|windows-x64)
+    linux-*|windows-*|macos-*)
         cp "$OMG_NATIVE" "$TMPDIR_TEST/omg-rebuilt-once"
         "$REPO_ROOT/scripts/build.sh" >/dev/null 2>&1
         if cmp -s "$OMG_NATIVE" "$TMPDIR_TEST/omg-rebuilt-once"; then
