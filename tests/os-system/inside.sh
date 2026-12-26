@@ -134,7 +134,15 @@ say heard
 # The music player: three files that are one pattern. Then longer ones, and
 # the keys for music, which the shell of her desktop hears.
 music() { ada /bin/sh -c 'HOME=/home/ada XDG_RUNTIME_DIR=/run/user/1000 /bin/music "$@"' music "$@"; }
-until_music() { until [ "$(music --status | cut -d ' ' -f 1,2,4-)" = "$1" ]; do sleep 0.2; done; }
+# It says once what there is instead, or nobody could tell from the log.
+until_music() {
+    tries=0
+    until [ "$(music --status | cut -d ' ' -f 1,2,4-)" = "$1" ]; do
+        sleep 0.2
+        tries=$((tries + 1))
+        [ $tries = 50 ] && say "the music is not \"$1\" but \"$(music --status 2>&1)\""
+    done
+}
 music --play /check/songs
 until_music "paused 1/3 Pattern - Part 1"
 music --play /check/silence
