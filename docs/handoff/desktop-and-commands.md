@@ -67,6 +67,9 @@ State on 2026-12-26. The guides beside the programs say how things work:
   battery and cable through `OMG_POWER`. Without the service there is no
   Sleep item and the files in `/sys/class/power_supply` still work.
   `tests/run.sh login` uses a stand-in that starts late and restarts.
+  On its second boot, `os-system` asks the power service to sleep, wakes
+  the guest with Shift on a USB keyboard, enters the password and opens
+  the launcher.
 
 **Commands**
 - Compare after every change: `tests/unix/compare.py` makes up calls and asks
