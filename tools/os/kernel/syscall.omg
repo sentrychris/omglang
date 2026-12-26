@@ -88,6 +88,7 @@ alloc O_DIRECTORY      := 65536
 alloc O_NOFOLLOW       := 131072
 alloc O_NOATIME        := 262144          # for the owner; when a file was read is not kept anyway
 alloc O_CLOEXEC        := 524288
+alloc O_PATH           := 0x200000        # only its name counts: see link_open
 
 alloc S_IFREG          := 0x81A4          # a file, rw-r--r--
 alloc S_IFREG_READ     := 0x8124          # one of text.omg, r--r--r--
@@ -128,6 +129,10 @@ proc sys_open(p, upath, flags, mode) {
     alloc path := path_get_as(p, upath, new_only == 0 and (flags & O_NOFOLLOW) == 0)
     if path < 0 {
         return path
+    }
+    if (flags & (O_PATH | O_NOFOLLOW)) == (O_PATH | O_NOFOLLOW) {
+        alloc link := link_open(p, path, flags)
+        if link != 0 - EINVAL { return link }   # it is one
     }
     if list_find(path) != 0 {
         return list_open(p, path, flags)
@@ -345,6 +350,7 @@ proc sys_read(p, fd, ubuf, n) {
     if kind == FD_DIR or kind == FD_LIST {
         return 0 - EISDIR
     }
+    if kind == FD_LINK or kind == FD_MADE_LINK { return 0 - EBADF }
     if as_could_be(ubuf, n) == 0 {
         return 0 - EFAULT
     }
@@ -743,6 +749,11 @@ proc sys_stat(p, upath, ustat, last) {
     if path < 0 {
         return path
     }
+    return stat_path(p, path, ustat, last)
+}
+
+# The same for a path that the kernel has, in a buffer of PATH_MAX bytes.
+proc stat_path(p, path, ustat, last) {
     alloc r := link_follow(p, path, last)
     if r < 0 {
         return r
@@ -822,12 +833,16 @@ proc file_stat(p, d, ustat) {
         alloc path := __peek64(__peek64(d + FD_FILE) + TF_PATH)
         return stat_put(p, ustat, procfs_mode(path) | (procfs_owner(path) << 16), text_end(d), time_now(), 0, path_number(path))
     }
+    if kind == FD_MADE_LINK {
+        cstr_copy(__peek64(p + P_BUF), __peek64(d + FD_FILE), PATH_MAX)
+        return stat_path(p, __peek64(p + P_BUF), ustat, 0)
+    }
     if kind == FD_LIST {
         alloc list := __peek64(d + FD_FILE)
         __poke64(p + P_NAMES, list_links(list) - 1)
         return stat_put(p, ustat, list_mode(list) | (procfs_owner(list) << 16), 0, time_now(), 0, path_number(list))
     }
-    alloc f := fd_object(d)
+    alloc f := kind == FD_LINK ? __peek64(d + FD_FILE) : fd_object(d)
     if f == 0 and kind != FD_DIR {
         alloc mode := S_IFCHR
         alloc owner := user_owner(p)
@@ -1256,9 +1271,7 @@ proc sys_statfs(p, upath, ustat) {
         return made
     }
     if made != 0 {
-        if cstr_starts_omg(path, "/proc") != 0 { return statfs_made(p, 0x9FA0, ustat) }
-        if cstr_starts_omg(path, "/sys") != 0 { return statfs_made(p, 0x62656572, ustat) }
-        return statfs_made(p, 0x01021994, ustat)
+        return statfs_made(p, statfs_kind(path), ustat)
     }
     fs_enter()
     alloc r := fs_find(__peek64(p + P_CWD), path)
@@ -1273,12 +1286,14 @@ proc sys_fstatfs(p, fd, ustat) {
         return 0 - EBADF
     }
     alloc v := fs_vol
-    if __peek64(d + FD_KIND) == FD_DISK { v := __peek64(__peek64(d + FD_FILE) + OF_VOL) }
+    if __peek64(d + FD_KIND) == FD_DISK or __peek64(d + FD_KIND) == FD_LINK { v := __peek64(__peek64(d + FD_FILE) + OF_VOL) }
     fs_enter()
     if __peek64(d + FD_KIND) == FD_DIR { v := fs_vol_of(__peek64(d + FD_FILE)) }
     alloc r := 0 - EIO
     if __peek64(d + FD_KIND) == FD_TEXT {
-        r := statfs_made(p, 0x9FA0, ustat)
+        r := statfs_made(p, statfs_kind(__peek64(__peek64(d + FD_FILE) + TF_PATH)), ustat)
+    } elif __peek64(d + FD_KIND) == FD_LIST {
+        r := statfs_made(p, statfs_kind(__peek64(d + FD_FILE)), ustat)
     } elif v != 0 and v == maps_none {
         r := statfs_made(p, 0x01021994, ustat)      # from memfd_create
     } elif v != 0 {
@@ -1286,6 +1301,12 @@ proc sys_fstatfs(p, fd, ustat) {
     }
     fs_leave()
     return r
+}
+
+# What Linux would have at this path: /proc, /sys or /dev.
+proc statfs_kind(path) {
+    if cstr_starts_omg(path, "/proc") != 0 { return 0x9FA0 }
+    return cstr_starts_omg(path, "/sys") != 0 ? 0x62656572 : 0x01021994
 }
 
 # What the kernel makes itself, such as /proc, takes no room on any disk. `kind`
@@ -1549,6 +1570,11 @@ proc sys_readlink(p, upath, ubuf, n) {
     if r < 0 {
         return r
     }
+    return link_give(p, buf, 0, ubuf, n)
+}
+
+# Where a link leads, for the program: the one at `path`, or the open one `link` of a disk.
+proc link_give(p, path, link, ubuf, n) {
     if n <= 0 {
         return 0 - EINVAL
     }
@@ -1556,12 +1582,56 @@ proc sys_readlink(p, upath, ubuf, n) {
     if target == 0 {
         return 0 - ENOMEM
     }
-    r := link_leads_to(p, buf, target)
+    alloc r := 0
+    if link != 0 {
+        r := fs_link_text(fs_node(__peek64(link + OF_VOL), __peek64(link + OF_ENT)), target)
+    } else {
+        r := link_leads_to(p, path, target)
+    }
     if r > n { r := n }
     if r >= 0 {
         if copy_to_user(__peek64(p + P_AS), ubuf, target, r) == 0 { r := 0 - EFAULT }
     }
     kfree(target)
+    return r
+}
+
+# readlinkat, which can also be asked about a link that is open.
+proc sys_readlinkat(p, fd, upath, ubuf, n) {
+    alloc d := to_int(fd) == AT_FDCWD or user_path_is_empty(p, upath) == 0 ? 0 : fd_ptr(p, to_int(fd))
+    if d == 0 { return at_call(p, fd, 89, upath, ubuf, n) }
+    alloc file := __peek64(d + FD_FILE)
+    if __peek64(d + FD_KIND) == FD_LINK { return link_give(p, 0, file, ubuf, n) }
+    if __peek64(d + FD_KIND) != FD_MADE_LINK { return 0 - ENOENT }
+    cstr_copy(__peek64(p + P_BUF), file, PATH_MAX)
+    return link_give(p, __peek64(p + P_BUF), 0, ubuf, n)
+}
+
+# O_PATH with O_NOFOLLOW opens a link itself, to look at it. What systemd is made with goes
+# through every path like that. `path` is in P_BUF. -EINVAL if it is no link.
+proc link_open(p, path, flags) {
+    alloc copy := kmalloc(PATH_MAX)
+    if copy == 0 { return 0 - ENOMEM }
+    alloc r := 0 - EINVAL
+    if link_read(p, path, copy) >= 0 {          # one that the kernel makes, by its whole path
+        cstr_copy(copy, path, PATH_MAX)
+        r := (flags & O_DIRECTORY) != 0 ? 0 - ENOTDIR : fd_open(p, FD_MADE_LINK, flags, copy)
+        if r >= 0 { return r }
+    }
+    kfree(copy)
+    if r != 0 - EINVAL or cstr_starts_omg(path, "/proc/") != 0 { return r }
+
+    # It stays the same one when it gets another name, or none.
+    fs_enter()
+    alloc node := fs_find_as(__peek64(p + P_CWD), path, 0)
+    if fs_node_kind(node) == ENT_LINK {
+        r := (flags & O_DIRECTORY) != 0 ? 0 - ENOTDIR : of_get(fs_vol_of(node), node & NODE_MASK)
+    }
+    fs_leave()
+    if r < 0 { return r }
+    alloc link := r
+    r := fd_open(p, FD_LINK, flags, link)
+    if r < 0 { of_put(link) }
     return r
 }
 
