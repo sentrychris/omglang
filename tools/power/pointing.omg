@@ -1,0 +1,167 @@
+;;;omg
+# tools/power/pointing.omg
+#
+# Touchpads, as the computer's tables tell of them, for the program that drives them
+# (tools/touchpad). Those of newer notebooks are on a bus of the board, I2C, on which nobody
+# can look who is there: only the tables know the bus, the number of the touchpad on it, and
+# where in it the description of the touchpad is.
+#
+#     pointing.found()    {"touchpads": [...], "windows": [[from, to], ...]}
+#
+# A touchpad, or a touch screen, which looks the same here:
+#
+#   name        "\_SB_.PC00.I2C1.ETPD"
+#   id          "ASUE140D"
+#   address     its number on the bus
+#   speed       in bits a second
+#   register    where its description is, or null if the tables do not say
+#   bus         the controller: {name, id, place, memory, fast, slow}. `place` is where it is on
+#               the PCI bus ("0000:00:15.1"), or null for one that is not on it: that has its
+#               registers at `memory`, [address, length]. `fast` and `slow` are how long its
+#               signals have to be on this board, [high, low, hold] in ticks of its clock at
+#               400 and at 100 kHz, or null
+#
+# `windows` is the memory where the registers of PCI devices can be: some firmware leaves it
+# to the system to find a place for the controller.
+#
+# Both are switched on before this answers (_PS0 and _PR0 in the tables).
+
+import "aml.omg" as aml
+import "machine.omg" as machine
+import "values.omg" as val
+
+alloc HID_OVER_I2C     := ["PNP0C50", "ACPI0C50"]
+alloc BRIDGES          := ["PNP0A08", "PNP0A03"]
+
+# 3CDFF6F7-4267-4555-AD05-B30A3D8938DE, by which a table knows what we ask for: the number of
+# the register with the description (HID over I2C Protocol Specification, 5.1).
+alloc ABOUT_HID := [0xF7, 0xF6, 0xDF, 0x3C, 0x67, 0x42, 0x55, 0x45, 0xAD, 0x05, 0xB3, 0x0A, 0x3D, 0x89, 0x38, 0xDE]
+
+proc found() {
+    alloc out := []
+    for n in aml.devices() {
+        if not machine.is_one_of(n, HID_OVER_I2C) or (aml.status_of(n) & 1) == 0 { continue }
+        # What is wrong with one of them must not keep us from the others.
+        try {
+            alloc t := touchpad(n)
+            if t != none { append(out, t) }
+        } except e { machine.say(f"{e}, from {aml.path_of(n)}") }
+    }
+    return {touchpads: out, windows: out == [] ? [] : windows()}
+}
+
+proc touchpad(n) {
+    alloc at := bus_address(machine.ask(n, "_CRS"))
+    if at == none {
+        machine.say(f"AE_NOT_FOUND, the bus of {aml.path_of(n)}")
+        return none
+    }
+    alloc bus := aml.find(at.bus)
+    # Nearly always it is the device above.
+    if bus == none { bus := n.up }
+    switch_on(bus)
+    switch_on(n)
+    alloc register := none
+    if has_key(n.kids, "_DSM") {
+        register := machine.ask(n, "_DSM", [val.buffer(to_bytes(ABOUT_HID)), 1, 1, val.package([])])
+    }
+    return {
+        name: aml.path_of(n), id: machine.id_text(machine.ask(n, "_HID")),
+        address: at.address, speed: at.speed, register: type_of(register) == 2 ? register & 0xFFFF : none,
+        bus: {
+            name: aml.path_of(bus), id: machine.id_text(machine.ask(bus, "_HID")),
+            place: has_key(bus.kids, "_ADR") ? machine.device_place(bus) : none,
+            memory: memory_of(machine.ask(bus, "_CRS")),
+            fast: three(machine.ask(bus, "FMCN")), slow: three(machine.ask(bus, "SSCN"))
+        }
+    }
+}
+
+proc switch_on(n) {
+    alloc needs := machine.ask(n, "_PR0")
+    if val.kind(needs) == val.PACKAGE {
+        for x in needs.items { if val.kind(x) == val.POWER { aml.try_call(x, "_ON_") } }
+    }
+    return aml.try_call(n, "_PS0")
+}
+
+proc three(v) {
+    if val.kind(v) != val.PACKAGE or length(v.items) != 3 { return none }
+    for x in v.items { if type_of(x) != 2 or x < 0 or x > 0xFFFF { return none } }
+    return v.items[:]
+}
+
+# === Lists of Resources =====================================================
+#
+# _CRS gives a buffer with one entry after the other (ACPI Specification, 6.4). Those with bit 7
+# in their first byte have their length in the next two, the others in the first.
+
+proc entries(v) {
+    alloc out := []
+    if val.kind(v) != val.BUFFER { return out }
+    alloc [b, at] := [v.b, 0]
+    loop at < length(b) {
+        alloc size := b[at] & 7
+        alloc from := at + 1
+        if b[at] >= 0x80 {
+            if at + 3 > length(b) { break }
+            size := val.bytes_number(b, at + 1, 2)
+            from := at + 3
+        } elif b[at] >> 3 == 0x0F { break }
+        if from + size > length(b) { break }
+        append(out, {kind: b[at] >= 0x80 ? b[at] : b[at] >> 3, b: b[from:from + size]})
+        at := from + size
+    }
+    return out
+}
+
+# {bus, address, speed} of the first that is on an I2C bus.
+proc bus_address(v) {
+    for e in entries(v) {
+        if e.kind != 0x8E or length(e.b) < 15 or e.b[2] != 1 { continue }
+        # Behind the kind a length says where the name of the bus begins.
+        alloc name := 9 + val.bytes_number(e.b, 7, 2)
+        alloc end := name
+        loop end < length(e.b) and e.b[end] != 0 { end += 1 }
+        if name >= end { continue }
+        return {
+            bus: bytes_to_string(e.b[name:end]),
+            speed: val.bytes_number(e.b, 9, 4), address: val.bytes_number(e.b, 13, 2) & 0x3FF
+        }
+    }
+    return none
+}
+
+# [address, length] of the first piece of memory.
+proc memory_of(v) {
+    for e in entries(v) {
+        if e.kind == 0x86 and length(e.b) >= 9 { return [val.bytes_number(e.b, 1, 4), val.bytes_number(e.b, 5, 4)] }
+        if e.kind == 0x85 and length(e.b) >= 17 { return [val.bytes_number(e.b, 1, 4), val.bytes_number(e.b, 13, 4)] }
+        alloc w := window(e)
+        if w != none { return [w[0], w[1] - w[0] + 1] }
+    }
+    return none
+}
+
+# [from, to] of an entry that is a range of memory, in 32 or 64 bits.
+proc window(e) {
+    alloc [size, from] := e.kind == 0x87 ? [4, 3] : (e.kind == 0x8A ? [8, 3] : (e.kind == 0x8B ? [8, 5] : [0, 0]))
+    if size == 0 or length(e.b) < from + size * 5 or e.b[0] != 0 { return none }
+    alloc low := val.bytes_number(e.b, from + size, size)
+    alloc count := val.bytes_number(e.b, from + size * 4, size)
+    if low < 0 or count <= 0 { return none }
+    return [low, low + count - 1]
+}
+
+proc windows() {
+    alloc out := []
+    for n in aml.devices() {
+        if not machine.is_one_of(n, BRIDGES) { continue }
+        for e in entries(machine.ask(n, "_CRS")) {
+            alloc w := window(e)
+            # Below 1 MiB is what PCs had in 1985.
+            if w != none and w[0] >= 0x100000 { append(out, w) }
+        }
+    }
+    return out
+}
