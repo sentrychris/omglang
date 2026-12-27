@@ -81,7 +81,7 @@ off until somebody wants it.
 | Logo + `+`, `-` | The magnifier: the screen up to eight times as large. What is seen moves along with the pointer, and with what the keyboard is at. The logo key and the wheel do it too, Logo + `0` ends it |
 | Logo + Alt + S | The [screen reader](reader/README.md), which has keys of its own |
 | Shift, Ctrl and Alt one after the other | Pressed alone they count for the next key, pressed twice until the third time |
-| The number pad as a mouse | While Num Lock is off. 5 is a click, `+` two of them, `0` holds the button down and `.` lets go; `/ * -` say which button |
+| The number pad as a mouse | While Num Lock is off, as it is at the start for whoever has chosen this. For everybody else it is on. 5 is a click, `+` two of them, `0` holds the button down and `.` lets go; `/ * -` say which button |
 | Keys that bounce | A key that goes down again too soon does not count |
 
 Everything can be done without a mouse. What the shell shows is reached

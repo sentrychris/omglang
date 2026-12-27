@@ -20,11 +20,19 @@ of the settings has the same list, and in the terminal it is [omg-wifi](../comma
 
 - The computer knows two kinds so far: the Intel Wireless-AC 9461, 9462 and 9560 inside of
   notebooks with an 11th-generation Intel processor, and adapters on USB with the chip
-  MT7601U. **Nobody has tried either with a real radio yet**, so please tell us how it went.
+  MT7601U. **A real 9461 has joined one
+  network so far**, the hotspot of a phone; nobody has tried an adapter on USB. Please tell us
+  how it went with yours.
 - Both need a file of their maker. OMG OS has it, so there is nothing to do.
 - WPA2 and WPA3 with a password work, and networks without one. Those of companies, where
   each person has a name and a password, do not yet, and WEP never will: it protects nothing.
 - When a cable is in the computer too, the cable is used.
+
+**The password is right, and the computer does not get in.** Tick "Show the password" and
+look at it. "Keyboard" beside it says which keys the computer thinks you have: with another
+keyboard `@`, `"` and `#` are elsewhere. Some networks, in blocks of flats and hotels, only let
+in devices that they know. The page "Network" of the settings shows the MAC address that you
+enter there, in their app or on their page.
 
 ## Who may call
 

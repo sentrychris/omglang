@@ -25,9 +25,17 @@ larger changes are listed; the pull requests have the rest.
 - K27. OMG OS has a driver for the wireless cards Intel Wireless-AC 9461,
   9462 and 9560 inside of notebooks with an 11th-generation Intel
   processor, on 2.4 and 5 GHz. It was tested with a card that a program
-  imitates and compared with Linux's driver on the same card. Nobody has
-  tried a real one yet. Root can drive other PCI devices from a program
+  imitates and compared with Linux's driver on the same card. A real 9461
+  has joined the hotspot of a phone, and not the network of a building
+  that it was tried with too. Root can drive other PCI devices from a program
   too, by `/dev/bus/pci`.
+- Num Lock is on when the desktop starts, so the number pad writes digits.
+  It was off, and in a field for a password nobody saw that. Where the
+  number pad moves the pointer it still starts off.
+- Beside the password of a Wi-Fi network stands which keyboard is in use,
+  and another one can be chosen there. The page Network of the settings
+  shows the MAC address of the adapter. The log says of each try to join
+  how far it got, without the name of the network.
 - A Wi-Fi network that hides its name could be joined once and was not
   found again, when the answer to the question for its name was the last
   thing the computer had heard of it.

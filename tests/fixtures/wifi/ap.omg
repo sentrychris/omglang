@@ -16,6 +16,7 @@ import "std/bytes" as bytes
 import "../../../tools/lib/aes.omg" as aes
 import "../../../tools/wifi/lib/ccmp.omg" as ccmp
 import "../../../tools/wifi/lib/frames.omg" as frames
+import "../../../tools/browser/sha.omg" as sha
 import "../../../tools/wifi/lib/sae.omg" as sae
 import "../../../tools/wifi/lib/security.omg" as security
 import "../os/wifi_air.omg" as wifi
@@ -25,10 +26,13 @@ alloc COUNTRY := to_bytes([68, 69, 32, 1, 13, 20])          # Germany, channels 
 class AccessPoint {
     # `o`: name, password ("" for none), kind ("open", "wpa2", "wpa3", "wpa2/wpa3"), channel,
     # and if they shall not be as usual: address, hidden, direct (the newer way of WPA3 only),
-    # tokens (wants one first), silent (does not answer), full (takes nobody).
+    # tokens (wants one first), silent (does not answer), full (takes nobody), rates (their
+    # numbers, all of them), hows (the ways to join that it offers, also some that it does not
+    # know here), able (its abilities), roams (what it says to those that know 802.11r), names_key
+    # (says in the first message of the handshake which main key it means).
     proc init(air, o) {
         self.air := air
-        self.o := {address: to_bytes([2, 0, 0, 0, 1, o.channel]), hidden: false, direct: false, tokens: false, silent: false, full: false, kind: "wpa2", password: "", **o}
+        self.o := {address: to_bytes([2, 0, 0, 0, 1, o.channel]), hidden: false, direct: false, tokens: false, silent: false, full: false, kind: "wpa2", password: "", rates: none, hows: none, able: none, roams: false, names_key: false, **o}
         self.name := string_bytes(self.o.name)
         self.address := self.o.address
         self.channel := self.o.channel
@@ -50,13 +54,15 @@ class AccessPoint {
         if self.o.kind == "open" { return none }
         alloc hows := self.o.kind == "wpa2" ? [security.PSK] : (self.o.kind == "wpa3" ? [security.SAE] : [security.PSK, security.SAE])
         alloc able := self.o.kind == "wpa2" ? 0 : (self.o.kind == "wpa3" ? 0xC0 : 0x80)
+        if self.o.hows != none { hows := self.o.hows }
+        if self.o.able != none { able := self.o.able }
         alloc b := bytes.u16_le(1) + security.OURS + to_bytes([4, 1, 0]) + security.OURS + to_bytes([4]) + bytes.u16_le(length(hows))
         for h in hows { b := b + security.OURS + to_bytes([h]) }
         b := b + bytes.u16_le(able)
         return able == 0 ? b : b + to_bytes([0, 0]) + security.OURS + to_bytes([security.PROOFS])
     }
     # Those that everybody has to know have the highest bit set.
-    proc _rates() { return frames.element(frames.E_RATES, to_bytes(self.channel < 15 ? [0x82, 0x84, 0x8B, 0x96, 12, 18, 24, 36] : [0x8C, 18, 0x98, 36, 0xB0, 72, 96, 108])) }
+    proc _rates() { return frames.element(frames.E_RATES, to_bytes(self.o.rates != none ? self.o.rates : self.channel < 15 ? [0x82, 0x84, 0x8B, 0x96, 12, 18, 24, 36] : [0x8C, 18, 0x98, 36, 0xB0, 72, 96, 108])) }
     proc _elements(kind, name) {
         alloc b := frames.element(frames.E_SSID, name) + self._rates()
         if self.channel < 15 { b := b + frames.element(frames.E_CHANNEL, to_bytes([self.channel])) }
@@ -66,7 +72,8 @@ class AccessPoint {
         if self.moves != none { b := b + frames.element(37, to_bytes([1, self.moves[0], self.moves[1]])) }
         alloc rsn := self._rsn()
         if rsn != none { b := b + frames.element(frames.E_RSN, rsn) }
-        if self.channel < 15 { b := b + frames.element(frames.E_MORE_RATES, to_bytes([48, 72, 96, 108])) }
+        if self.channel < 15 and self.o.rates == none { b := b + frames.element(frames.E_MORE_RATES, to_bytes([48, 72, 96, 108])) }
+        if self.o.roams { b := b + frames.element(54, to_bytes([0x12, 0x34, 1])) }
         if self.o.direct { b := b + frames.element(frames.E_RSNX, to_bytes([0x20])) }
         return b + frames.element(frames.E_VENDOR, frames.WMM + to_bytes([1, 1, 0, 0, 3, 164, 0, 0, 39, 164, 0, 0, 66, 67, 94, 0, 98, 50, 47, 0]))
     }
@@ -267,7 +274,13 @@ class AccessPoint {
 
     proc _first(c) {
         c.random := random_bytes(32)
-        return self._message(c, security.PAIR | security.ACK, c.random, to_bytes([]))
+        alloc name := to_bytes([])
+        if self.o.names_key {
+            alloc about := string_bytes("PMK Name") + self.address + c.address
+            name := (c.how == security.PSK ? security.sha1_with(c.main, about) : sha.hmac("sha256", c.main, about))[:16]
+            name := frames.element(frames.E_VENDOR, security.OURS + to_bytes([4]) + name)
+        }
+        return self._message(c, security.PAIR | security.ACK, c.random, name)
     }
     proc _version(c) { return c.how == security.PSK ? 2 : (c.how == security.PSK_NEW ? 3 : 0) }
     # What the station uses for its proofs, with the keys of this side.
@@ -324,7 +337,7 @@ class AccessPoint {
             if self.o.direct { b := b + frames.element(frames.E_RSNX, to_bytes([0x20])) }
         }
         b := b + frames.element(frames.E_VENDOR, security.OURS + to_bytes([1, self.which, 0]) + self.group)
-        if self.o.kind != "wpa2" { b := b + frames.element(frames.E_VENDOR, security.OURS + to_bytes([9, 3 + self.which, 0]) + bytes_repeat(0, 6) + self.proofs) }
+        if security.read(self._rsn()).able & security.CAN_PROTECT != 0 { b := b + frames.element(frames.E_VENDOR, security.OURS + to_bytes([9, 3 + self.which, 0]) + bytes_repeat(0, 6) + self.proofs) }
         if length(b) % 8 != 0 or length(b) < 16 {
             append(b, 0xDD)
             loop length(b) % 8 != 0 or length(b) < 16 { append(b, 0) }

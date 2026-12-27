@@ -16,7 +16,7 @@ Connected with Home.
 
 It drives the adapter, speaks IEEE 802.11 with the access points and does the encryption, all in ordinary OMG with checked memory, and none of it is in the kernel: [ADR 0037](../../docs/adr/0037-wifi-as-a-program.md) says why.
 
-**Nobody has tried it with a real adapter or card yet.** It was written and tested with ones that programs imitate. The radio of the adapter was connected with the access point that Linux has (`hostapd`), also a program, and with one of our own for the tests. A real chip and real air are less patient. If you try it, `/var/log/wifi.log` says how far it got.
+**One real card has been tried, on one evening:** a Wireless-AC 9461 in an Asus X1500EA, on 27 December 2026. It heard 67 access points on both bands and joined the hotspot of a phone, with WPA2 on 2.4 GHz. It did not get into the network of the building, four times, and nobody knows yet whose fault that was; [how a try went](#how-a-try-went) was added to the log because of it. **Nobody has tried a real adapter on USB.** Everything else was written and tested with cards and adapters that programs imitate. The radio of the adapter was connected with the access point that Linux has (`hostapd`), also a program, and with one of our own for the tests.
 
 ## What works
 
@@ -115,9 +115,35 @@ What is not there:
 
 When something goes wrong the service begins again, after five seconds at first and then less and less often. `/var/log/wifi.log` is all that somebody far away gets to see, so it has what they would ask for: the kinds of the card and of its radio, how many access points it hears 15 seconds after the start, why a network could not be joined, and for a fault the registers 0, 0x24, 8 and 0x10 of the card, how far its two processors have come, or the numbers that its program leaves behind and the last six orders.
 
+### How a try went
+
+Each time that the computer has tried to join a network there is a line like this one:
+
+```
+network 1, channel 6, -50 dBm, wpa2 (2 4, for all 4, able 28), we take 2, rates 12 24: 2 auth 0.2: 0, 4 taken: 0, 4 key 1, another key, 5 arrived, 1004 key 1, another key, 1005 arrived, 2004 key 1, another key, 2005 arrived, 3004 key 1, another key, not in
+```
+
+It has no name, no address and nothing about the password. Networks have numbers, in the order in which they were tried since the service began.
+
+| | |
+| --- | --- |
+| `wpa2 (2 4, for all 4, able 28)` | What the access point offers: the ways to join (2 is WPA2, 4 the same with 802.11r, 6 with SHA-256, 8 is WPA3), the cipher for everybody (4 is CCMP), and its abilities as a hexadecimal number |
+| `we take 2` | The way that we chose, `with proofs` when management frames are protected |
+| `rates 12 24` | The rates that everybody has to know, in Mbit/s. Our messages before we are in go at the lowest of them |
+| `2 auth 0.2: 0` | After 2 ms: login of kind 0 (3 is WPA3), its second message, and the answer 0, which is yes |
+| `402 again` | The access point has not answered for 400 ms, and we ask again |
+| `4 taken: 0` | The access point has taken us in, or another number why it has not |
+| `4 key 1` | The first message of the handshake. `our key` or `another key` after it: some access points say which main key they mean, and it is ours or not. When it is not, the password is another one, or the network has one for each device |
+| `5 arrived`, `5 lost` | Our answer, and whether the access point has acknowledged it |
+| `6 key 3` | The third message: the access point has found our proof right |
+| `7000 thrown out: 15` | It has sent us away, with its reason |
+| `in`, `not in` | How it ended |
+
+An access point that says `key 1` again and again while our answers arrive finds our proof wrong. That is a wrong password, or a network that wants to know each device first and does the same with those that it does not know. The settings show the address of the adapter, on the page Network, for whoever has to tell it to such a network.
+
 ## Tests
 
-`tests/run.sh wifi` takes less than a minute. It checks the ciphers against the numbers in the standards, and sends the station through some twenty situations among access points that are programs: wrong passwords, one that is switched off, goes to another channel or has new keys or another password, somebody who calls theirs the same, up to 70 per cent of all frames lost. A thousand networks are made up at random to see whether anything breaks.
+`tests/run.sh wifi` takes less than a minute. It checks the ciphers against the numbers in the standards, and sends the station through some twenty situations among access points that are programs: wrong passwords, one that is switched off, goes to another channel or has new keys or another password, somebody who calls theirs the same, up to 70 per cent of all frames lost, a building with fifteen access points of one name and none of the slow rates. A thousand networks are made up at random to see whether anything breaks.
 
 The same situations run a second time with the driver for Intel's cards and [a card that a program imitates](../../tests/fixtures/wifi/intel_chip.omg), and then what goes wrong with such a card: the radio is switched off, its program stops or hangs, it is another card or another file.
 
