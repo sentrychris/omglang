@@ -54,6 +54,7 @@ Programs that listen at `/run/power` get two more lines:
 | `{"wait": true}` | Once: do not begin without me |
 | `{"ready": true}` | After each `"soon"`: now I am ready. Two seconds later it begins anyway |
 | `{"do": "sleep"}` | Sleep, please. Only root may. The answer is `{"ok": true}` or `{"ok": false, "why": "..."}` |
+| `{"do": "touchpads"}` | Which touchpads do the tables tell of? Only root may ask. They are switched on, and the answer has the bus and the address of each: `{"touchpads": [...], "windows": [...]}`. For the [driver](../touchpad/README.md) |
 
 The [login service](../login/README.md) listens during a session. It sends `wait` on each connection and `ready` once the window server has covered a screen that needs a password. It also forwards the launcher's request to sleep. The bar listens for changes on its own connection. Both connect again if the service restarts.
 
@@ -67,6 +68,7 @@ The [login service](../login/README.md) listens during a session. It sends `wait
 | [`client.omg`](client.omg) | Reads changes for the login service and the bar |
 | [`sleep.omg`](sleep.omg) | When the computer sleeps, who is asked before, and when it goes on |
 | [`machine.omg`](machine.omg) | Finds the devices in the tables, answers events, keeps what they say |
+| [`pointing.omg`](pointing.omg) | Finds touchpads, their bus and its controller, and switches them on |
 | [`supplies.omg`](supplies.omg) | What a battery says in the words of Linux, and what to do about wrong numbers |
 | [`controller.omg`](controller.omg) | The embedded controller, the small computer in a notebook that knows most of it |
 | [`hardware.omg`](hardware.omg) | Tables, ports, registers and events, as the kernel has them |
