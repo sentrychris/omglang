@@ -163,6 +163,16 @@ matching each child number to the next block and its header. Compare the
 owner, commit and changed flags, then check the leaf against every `low`
 (inclusive) and `high` (exclusive). A key is shown as file number/place.
 
+The [file tests](../../tests/os/files.omg) also cover the first pass over files
+left without names after a restart. We reproduced two errors in `fs_reap_one`.
+If the first tree read failed, cleanup could stop with blocks still allocated.
+If the entry could not be loaded for lack of memory, cleanup could erase it
+without checking it. Both lookups now return the error and keep the marker.
+The disk task retries on another turn. After four failed reads it leaves the
+marker for a remount or the next request for deferred cleanup. Running out of
+memory does not use up those retries. These tests do not explain the original
+startup warning.
+
 ```sh
 OMG_TEST_LOGS="$PWD/machine-logs" OS_BOOT=update OMG_OS_REQUIRE_QEMU=1 tests/run.sh os-boot
 ```
