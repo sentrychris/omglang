@@ -71,6 +71,11 @@ Translations were not read by native speakers.
   firewall rule in order, leaving out the optional `once` or `N times` at the
   end. The separate `os-net` test makes a known call and checks the refusal.
   QEMU's `hostfwd` takes one call at a time; test many from inside.
+- If both comparisons of `tests/os-net/usys.omg` differ at "a family
+  that does not exist", run the same raw executable outside the container,
+  once without arguments and once with `6`. Docker returned `-1` (EPERM)
+  here. On the same WSL kernel outside Docker both runs returned `-97`
+  (EAFNOSUPPORT) and all 131 and 253 lines matched the guest.
 - The clock test starts three servers on separate ports. Check that only the
   one set 90 seconds fast is dropped. On a busy machine the measured gap
   rounded to 90.1 seconds even though the right one was dropped.
