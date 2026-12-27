@@ -100,7 +100,7 @@ faults() {
 
 special() {
     local bad=0 name
-    for name in hash sizes holes links full refused names versions large; do
+    for name in hash sizes holes links full refused reap-read reap-memory reap-repeated names versions large; do
         part "special cases" "the special cases are done" ./files special "$name" || bad=1
     done
     done_with "special cases" "$bad"

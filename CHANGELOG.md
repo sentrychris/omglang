@@ -6,6 +6,9 @@ larger changes are listed; the pull requests have the rest.
 
 ## Unreleased
 
+- OMGFS retries cleanup of files left without names after a restart
+  if it cannot read the tree or allocate memory for a file record.
+  It keeps the work on disk if reads continue to fail.
 - On a damaged OMGFS volume, a search that crossed into another block
   could return an entry before the requested key. It now reports a disk
   error and records the path through the tree on the first such failure.

@@ -73,7 +73,7 @@ New decisions: 44.
 
 | Item | Size | State | What, and when it is done |
 | ---- | ---- | ----- | ------------------------- |
-| K54 | M | open | **OMGFS at startup.** One [update guest](docs/handoff/disks-and-devices.md#a-damaged-tree-at-startup) reported keys outside a block's range while init was making the first accounts. Use the first logged path and both disk images on recurrence. The separate check on stepping between leaves still leaves the cause of the startup warning open |
+| K54 | M | open | **OMGFS at startup.** One [update guest](docs/handoff/disks-and-devices.md#a-damaged-tree-at-startup) reported keys outside a block's range while init was making the first accounts. Use the first logged path and both disk images on recurrence. The cause remains unknown after separate fixes to leaf traversal and cleanup after a restart |
 | K51 | M | open | **Load, beside Linux.** stress-ng, fio and pgbench on OMG OS and on Linux in the same machine. The lists and runners are described in [kernel](docs/handoff/kernel.md); no run was made |
 | K52 | M | open | **Calls that Linux has and OMG OS not**: about 25 small ones ([list](docs/handoff/kernel.md)), extended attributes, `io_uring`, landlock, futexes with priority inheritance, seccomp filters that ask another program, times of reading |
 | K48 | M | open | **Deep idle states, the processor's frequency, keys for the brightness**, so that a notebook lasts longer. Only worth it with a real one |
