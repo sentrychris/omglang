@@ -7,7 +7,7 @@ larger changes are listed; the pull requests have the rest.
 ## Unreleased
 
 - K57. OMG OS did not get to its desktop on the first laptop it was
-  tried on (Asus X1500E, Core i5-1135G7). Four mistakes are repaired:
+  tried on (Asus X1500E, Core i5-1135G7). Five mistakes are repaired:
   - The desktop crashed again and again where the graphics card has its
     memory above 4 GiB.
   - Where the old 8254 timer runs far too slowly, the kernel took the
@@ -19,6 +19,9 @@ larger changes are listed; the pull requests have the rest.
     get the setting of the first one.
   - A core that stays off made a system on a stick start again after a
     minute. Now it only stays off.
+  - On a computer whose clock was years slow, the login gave up on the
+    window server at once when the clock was set. It now waits by a
+    clock that nobody sets.
 - On Windows, `run-vbox.ps1` leaves a VirtualBox machine with the chosen
   name alone. Start it again in VirtualBox Manager or use `-VmName` to
   give a new machine a different name. Headless tests pick a fresh name.
