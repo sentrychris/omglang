@@ -4,16 +4,27 @@
 # same but for the keys.
 
 import "../../tools/wifi/lib/frames.omg" as frames
+import "../../tools/wifi/lib/intel.omg" as intel
 import "../../tools/wifi/lib/jobs.omg" as jobs
 import "../../tools/wifi/lib/keeper.omg" as keeper
 import "../../tools/wifi/lib/known.omg" as known
 import "../../tools/wifi/lib/station.omg" as station
 import "../fixtures/wifi/ap.omg" as ap
+import "../fixtures/wifi/intel_card.omg" as intel_card
 
 alloc US := to_bytes([2, 0, 0, 0, 0, 9])
 alloc ROUTER := to_bytes([2, 0, 0, 0, 0, 1])
 
-alloc st := {now: 1000, jobs: none, seed: 1}
+alloc st := {now: 1000, jobs: none, seed: 1, intel: none}
+
+# From now on the computer has the wireless card of tests/fixtures/wifi/intel_card.omg and the
+# driver for it, with this file of its maker.
+proc use_intel(path) {
+    alloc h := file_open(path, "rb")
+    st.intel := file_read(h)
+    file_close(h)
+    return none
+}
 
 # For a program that has the ordinary clock and only wants the air.
 proc real_time() {
@@ -49,14 +60,13 @@ class Air {
     proc send(a, f, then) {
         alloc r := self.radio
         return st.jobs.at(1, proc() {
-            alloc there := r != none and r.on != none and r.channel == a.channel and self.strength(a) > -95 and _arrives(f, self.lost)
-            if there { r.on.heard(f, a.channel, self.strength(a)) }
-            return then == none ? none : then(there and f[4:10] == US)
+            alloc there := r != none and self.strength(a) > -95 and _arrives(f, self.lost)
+            there := there and r.hears(f, a.channel, self.strength(a))
+            return then == none ? none : then(there)
         })
     }
     # From us.
-    proc sent(f, then) {
-        alloc channel := self.radio.channel
+    proc sent(channel, f, then) {
         return st.jobs.at(1, proc() {
             alloc there := false
             for p in self.points {
@@ -75,6 +85,7 @@ class Radio {
         self.air := air
         self.address := US
         self.channels := [i for i in 1..14]
+        self.looks := false
         self.channel := 1
         self.on := none
         air.radio := self
@@ -87,28 +98,92 @@ class Radio {
         })
     }
     proc network(net) { return none }
+    proc joined(id) { return none }
     proc send(f, rate, then) {
         self.sent += 1
-        return self.air.sent(f, then)
+        return self.air.sent(self.channel, f, then)
     }
     proc full() { return false }
+    # Returns whether it says that the frame has arrived.
+    proc hears(f, channel, strength) {
+        if self.on == none or self.channel != channel { return false }
+        self.on.heard(f, channel, strength)
+        return f[4:10] == US
+    }
+    proc wait() { return -1 }
+    proc tick() { return none }
+}
+
+# The other radio: a card, its driver, and what the air needs of them.
+class IntelAir {
+    proc init(air) { self.air := air }
+    proc send(c, channel, rate, f, then) { return self.air.sent(channel, f, then) }
+}
+class IntelRadio {
+    proc init(air, on) {
+        self.asked := false
+        self.card := intel_card.Card(intel.MEMORY, st.jobs, IntelAir(air), {firmware: st.intel, address: US, log: on.heard_card}, proc() {
+            if self.asked { return none }
+            self.asked := true
+            return st.jobs.at(0, proc() {
+                self.asked := false
+                return self.driver.interrupted()
+            })
+        })
+        air.radio := self
+        self.driver := intel.Radio(self.card, st.intel, on)
+    }
+    proc hears(f, channel, strength) { return self.card.chip.heard(f, channel, strength) }
 }
 
 # A world: its own time, and `lost` per cent of all frames do not arrive.
 class World {
     proc init(lost, file) {
         st.now := 1000
+        self.trouble := none            # what the driver says of its card
+        self.orders := []               # and what the card says of the driver
         st.jobs := jobs.Jobs()
         jobs.use_clock(proc() { return st.now })
         self.air := Air(lost)
         self.log := []                  # what the keeper says
+        self.began := st.now
         self.got := []                  # frames that came for the computer
         self.last := ""
         self.known := known.Known(file)
-        self.station := station.Station(Radio(self.air), self)
+        self.station := none
+        self.keeper := none
+        self.card := none
+        self.radio := st.intel == none ? Radio(self.air) : self._intel()
+        self.station := station.Station(self.radio, self)
         self.keeper := keeper.Keeper(self.station, self.known, self)
         self.began := st.now
     }
+    proc _intel() {
+        alloc r := IntelRadio(self.air, self)
+        self.card := r.card
+        self.radio := r.driver
+        self.is_ready := false
+        self.radio.start()
+        if not self.run(5000, proc() { return self.is_ready }) {
+            emit f"  the card does not get ready: {self.trouble}"
+            for line in self.orders { emit f"    {line}" }
+        }
+        return self.radio
+    }
+    # From the driver and from the card.
+    proc ready() {
+        self.is_ready := true
+        return none
+    }
+    proc broken(why) {
+        self.trouble := why
+        return self.note(f"the card does not work: {why}")
+    }
+    proc heard_card(line) {
+        append(self.orders, line)
+        return str_find(line, "complaint") == 0 ? self.note(line) : none
+    }
+
     proc point(o, strength) {
         alloc a := ap.AccessPoint(self.air, o)
         append(self.air.points, [a, strength])
@@ -146,11 +221,13 @@ class World {
         loop st.now < end {
             if until != none and until() { return true }
             alloc step := end - st.now
-            for w in [st.jobs.wait(), self.station.wait(), self.keeper.wait()] { if w >= 0 and w < step { step := w } }
+            alloc all := [x for x in [st.jobs, self.radio, self.station, self.keeper] if x != none]
+            for x in all {
+                alloc w := x.wait()
+                if w >= 0 and w < step { step := w }
+            }
             st.now += step
-            st.jobs.tick()
-            self.station.tick()
-            self.keeper.tick()
+            for x in all { x.tick() }
         }
         return until != none and until()
     }
@@ -170,6 +247,7 @@ class World {
         self.run(60000, proc() { return length(said) > 0 })
         return length(said) == 0 ? "no answer" : (said[0].ok ? "ok" : f"{said[0].how}: {said[0].why}")
     }
+    proc sent() { return self.card == none ? self.radio.sent : self.card.chip.sent }
     # What has happened since the last time, with the time in seconds.
     proc tell() {
         for l in self.log { emit f"  {l[0] // 1000}.{(l[0] % 1000) // 100} s  {l[1]}" }

@@ -1,0 +1,139 @@
+;;;omg
+# The wireless card of ../wifi/intel_chip.omg for a machine in QEMU:
+#
+#     pci_wifi PORT AIR FIRMWARE [off] [quiet] [registers]
+#
+# QEMU has no device whose inside is another program, so it has to be built with the one in
+# pci_wire.c, which connects to PORT. AIR is the port of the air, as for usb_wifi.omg. `off`:
+# the radio is switched off. What the driver tells it is written to stdout unless it is to be
+# quiet, with `registers` everything that the driver writes to them.
+
+import "std/bytes" as bytes
+import "../../../tools/wifi/lib/jobs.omg" as jobs
+import "../wifi/intel_chip.omg" as chip
+import "wifi_air.omg" as wifi
+
+alloc READ := 1
+alloc WRITE := 2
+alloc TAKE := 3
+alloc PUT := 4
+alloc INTERRUPT := 5
+
+# The computer that the card is in.
+class Wire {
+    proc init(h) {
+        self.h := h
+        self.b := to_bytes([])
+        self.later := []                # what came while we waited for something else
+        self.over := false
+    }
+    proc say(what, at, n, b) {
+        alloc m := bytes.u32_le(what) + bytes.u32_le(n) + bytes.u64_le(at) + b
+        alloc from := 0
+        loop from < length(m) { from += tcp_write(self.h, m, from) }
+        return none
+    }
+    # The next message, [what, address, length, bytes].
+    proc next() {
+        loop true {
+            if length(self.b) >= 16 {
+                alloc [what, n, at] := [bytes.read_u32_le(self.b, 0), bytes.read_u32_le(self.b, 4), bytes.read_u64_le(self.b, 8)]
+                alloc all := what == READ ? 16 : 16 + n
+                if length(self.b) >= all {
+                    alloc m := [what, at, n, self.b[16:all]]
+                    self.b := self.b[all:]
+                    return m
+                }
+            }
+            alloc more := tcp_read(self.h, 262144)
+            if length(more) == 0 {
+                self.over := true
+                return [0, 0, 0, more]
+            }
+            self.b := length(self.b) == 0 ? more : self.b + more
+        }
+    }
+    proc take(at, n) {
+        self.say(TAKE, at, n, to_bytes([]))
+        loop true {
+            alloc m := self.next()
+            if self.over { return bytes_repeat(0, n) }
+            if m[0] == TAKE { return m[3] }
+            append(self.later, m)
+        }
+    }
+    proc put(at, b) { return self.say(PUT, at, length(b), b) }
+    proc interrupt() { return self.say(INTERRUPT, 0, 0, to_bytes([])) }
+}
+
+class Air {
+    proc init(port) {
+        self.air := wifi.Air(port)
+        self.next := 1
+        self.waits := {}
+    }
+    proc send(c, channel, rate, f, then) {
+        alloc id := self.next
+        self.next += 1
+        alloc n := self.air.send(id, mhz(channel), rate, -30, f)
+        if n == 0 { return then(false) }
+        self.waits[id] := [then, n]
+        return none
+    }
+    proc turn(c, h) {
+        for m in self.air.take(h) {
+            if m[1] == wifi.ANSWER and has_key(self.waits, m[2]) {
+                alloc w := self.waits[m[2]]
+                w[1] -= 1
+                if m[3][0] == 1 or w[1] == 0 {
+                    dict_delete(self.waits, m[2])
+                    w[0](m[3][0] == 1)
+                }
+            }
+            if m[1] == wifi.FRAME {
+                alloc at := wifi.from_little(m[3], 0, 2)
+                alloc strong := m[3][3] > 127 ? m[3][3] - 256 : m[3][3]
+                self.air.say(m[0], wifi.ANSWER, m[2], to_bytes([c.heard(m[3][4:], channel_at(at), strong) ? 1 : 0]))
+            }
+        }
+        return none
+    }
+}
+proc mhz(channel) { return channel < 15 ? 2407 + 5 * channel : 5000 + 5 * channel }
+proc channel_at(mhz) { return mhz < 5000 ? (mhz - 2407) // 5 : (mhz - 5000) // 5 }
+
+proc main() {
+    if length(args) < 4 {
+        emit "usage: pci_wifi PORT AIR FIRMWARE [off] [quiet] [registers]"
+        exit(2)
+    }
+    alloc h := file_open(args[3], "rb")
+    alloc firmware := file_read(h)
+    file_close(h)
+    alloc quiet := "quiet" in args[4:]
+    alloc air := Air(int(args[2]))
+    alloc door := tcp_listen("127.0.0.1", int(args[1]))
+    emit f"the air is at {tcp_local(air.air.listener)}, the card at {tcp_local(door)}"
+    alloc wire := Wire(tcp_accept(door))
+    alloc clock := jobs.Jobs()
+    alloc began := clock_ms()
+    alloc c := chip.Chip(wire, clock, air, {firmware: firmware, radio_on: not ("off" in args[4:]), registers: "registers" in args[4:], log: proc(line) {
+        if not quiet or str_find(line, "complaint") == 0 { emit f"{clock_ms() - began} {line}" }
+        return none
+    }})
+    loop not wire.over {
+        alloc ms := clock.wait()
+        alloc r := length(wire.later) > 0 or length(wire.b) >= 16 ? [wire.h] : tcp_poll([wire.h] + air.air.handles(), [], ms)[0]
+        clock.tick()
+        for one in r { if one != wire.h { air.turn(c, one) } }
+        if not (wire.h in r) { continue }
+        alloc m := length(wire.later) > 0 ? list_pop(wire.later, 0) : wire.next()
+        if m[0] == READ {
+            alloc v := c.read(m[1], m[2])
+            wire.say(READ, m[1], m[2], to_bytes([v >> (8 * i) & 255 for i in 0..m[2]]))
+        } elif m[0] == WRITE { c.write(m[1], wifi.from_little(m[3], 0, m[2]), m[2]) }
+    }
+    emit f"switched off: {c.sent} frames sent, {c.got} heard, {length(c.complaints)} complaints"
+}
+
+main()
