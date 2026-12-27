@@ -1,0 +1,704 @@
+;;;omg
+# A wireless card inside of a computer that does not exist: an Intel Wireless-AC 9461 as far as
+# drivers use it, with the small processor on it and what its firmware answers. Linux's own
+# driver (iwlwifi) takes it for one: ../../wifi/README.md says how that was tried. In tests it
+# is in the same program as our driver (intel_card.omg).
+#
+#     alloc c := chip.Chip(host, clock, air, {firmware: bytes of the file, log: ..., registers: true})
+#
+# `host` is the computer: take(at, n) and put(at, bytes) are its memory, interrupt() interrupts
+# it. `clock` has at(ms, what). `air` has send(chip, channel, rate, frame, then), which calls
+# then(true or false) when it is known whether somebody has acknowledged the frame.
+#
+# A real one is pickier than this. But it complains (`complaints`, and a line on the log) when
+# a driver does what a real one would not survive, and a test looks for those.
+
+import "std/bytes" as bytes
+import "../os/wifi_air.omg" as wifi
+
+# Registers.
+alloc CONFIG := 0x000
+alloc INT := 0x008
+alloc INT_MASK := 0x00C
+alloc RESET := 0x020
+alloc CONTROL := 0x024
+alloc REVISION := 0x028
+alloc CONTEXT := 0x040
+alloc LINK := 0x250
+alloc MAILBOX_SET := 0x088
+alloc TABLE := 0x0A0                # where interrupts are written down in the computer's memory
+alloc RADIO := 0x09C
+alloc OTP := 0x380
+alloc STRAP := 0x388
+alloc MEMORY_AT := 0x40C
+alloc MEMORY := 0x41C
+alloc MORE_WRITE := 0x444           # behind these four are many more registers
+alloc MORE_READ := 0x448
+alloc MORE_IN := 0x44C
+alloc MORE_OUT := 0x450
+alloc DOORBELL := 0x460
+alloc BUFFERS := 0x1C80
+
+# Of those.
+alloc RUN := 0x05C44
+alloc HEARS := 0x09820
+alloc HEARS_STATUS := 0x09808
+
+alloc I_ALIVE := 1
+alloc I_RADIO := 1 << 7
+alloc I_ERROR := 1 << 25
+alloc I_HEARD := 1 << 31
+
+alloc GONE := 0x55550000            # behind the last packet of a buffer
+
+alloc CHANNELS := [
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
+    36, 40, 44, 48, 52, 56, 60, 64, 68, 72, 76, 80, 84, 88, 92, 96, 100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140, 144,
+    149, 153, 157, 161, 165, 169, 173, 177, 181,
+]
+
+# How long an order is that this firmware takes, where others take another one. By group and
+# number.
+alloc SIZES := {
+    "1.08": 32, "5.08": 32, "1.28": 148, "1.2b": 28, "1.18": 48, "1.19": 4, "5.17": 36, "3.05": 24, "1.0d": 1940, "1.0c": 12,
+    "1.0e": 8, "1.98": 4, "1.9b": 8, "2.01": 8, "4.04": 20, "1.77": 4, "1.c8": 28, "1.d2": 60, "2.03": 4, "c.00": 4, "c.02": 4, "1.1e": 8,
+}
+
+proc hex(b) { return bytes.to_hex(b) }
+
+class Chip {
+    proc init(host, clock, air, o) {
+        self.host := host
+        self.clock := clock
+        self.air := air
+        self.o := {firmware: none, address: to_bytes([2, 0x94, 0x61, 0, 0, 1]), radio_on: true, registers: false, log: none, **o}
+        self.complaints := []
+        self.csr := bytes_repeat(0, 0x4000)
+        self.more := {}
+        self.sent := 0
+        self.got := 0
+        self.life := 0                  # counts resets: what belongs to an earlier life is over
+        self._reset()
+    }
+
+    proc _reset() {
+        self.life += 1
+        alloc [config, link] := [self.get(CONFIG), self.get(LINK)]
+        self.csr := bytes_repeat(0, 0x4000)
+        self.put(CONFIG, config)
+        self.put(LINK, link)
+        self.put(REVISION, 0x354)
+        self.put(RADIO, 0x00108000)
+        self.put(CONTROL, self.o.radio_on ? 0x08000000 : 0)
+        # The first four bytes of its address back to front, and then the other two.
+        alloc a := self.o.address
+        self.put(OTP, a[3] | (a[2] << 8) | (a[1] << 16) | (a[0] << 24))
+        self.put(OTP + 4, a[5] | (a[4] << 8))
+        self.more := {}
+        self.pending := 0
+        self.table := 0
+        self.table_at := 0
+        self.running := false
+        self.alive := false
+        self.context := none
+        self.queues := {}
+        self.read_at := 0               # of the free buffers
+        self.write_at := 0
+        self.outbox := []
+        self.flushing := false
+        self.ready := false
+        self.phys := {}                 # what the driver has set up
+        self.macs := {}
+        self.bindings := {}
+        self.stations := {}
+        self.scan := none
+        self.held := []                 # frames that wait until the chip is back from other channels
+        self.everybody := false
+        return none
+    }
+
+    proc complain(what) {
+        append(self.complaints, what)
+        return self.log("complaint: " + what)
+    }
+    proc log(line) { return self.o.log == none ? none : self.o.log(line) }
+    # Later, if it has not been switched off until then.
+    proc _at(ms, what) {
+        alloc life := self.life
+        return self.clock.at(ms, proc() { return life == self.life ? what() : none })
+    }
+
+    # --- registers ------------------------------------------------------------------
+
+    proc get(at) { return bytes.read_u32_le(self.csr, at) }
+    proc put(at, v) { return bytes.write_u32_le(self.csr, at, v & 0xFFFFFFFF) }
+
+    proc read(at, n) {
+        if at == INT { return self.pending }
+        if at == MORE_OUT { return self._more_read(self.get(MORE_READ)) }
+        if at == MEMORY { return 0 }
+        if n == 4 { return self.get(at) }
+        return wifi.from_little(self.csr, at, n)
+    }
+    proc write(at, v, n) {
+        if self.o.registers { self.log(f"{at:x} := {v:x} ({n})") }
+        if n == 8 {
+            self.write(at, v & 0xFFFFFFFF, 4)
+            return self.write(at + 4, v >> 32 & 0xFFFFFFFF, 4)
+        }
+        if at == INT {
+            self.pending := self.pending & ~v
+            return none
+        }
+        if at == RESET and v & 0x80 != 0 { return self._reset() }
+        if at == REVISION or at == RADIO { return none }
+        alloc old := self.get(at & ~3)
+        for i in 0..n { self.csr[at + i] := v >> (8 * i) & 255 }
+        v := self.get(at & ~3)
+        at := at & ~3
+        if at == INT_MASK { return self._tell() }
+        if at == RESET {
+            if v & 0x200 != 0 { self.put(at, v | 0x100) }
+        } elif at == CONTROL {
+            # Its clock runs when it is switched on. The switch for the radio is not ours.
+            alloc clock := v & 4 != 0 ? 1 : 0
+            self.put(at, v & ~0x08000001 | clock | (self.o.radio_on ? 0x08000000 : 0))
+        } elif at == CONFIG {
+            if v & 0x08000000 != 0 { self.put(at, v & ~0x08000000 | 0x02000000) }
+        } elif at == TABLE {
+            if v & 0x80000000 != 0 {
+                self.table := (v & 0xFFFFF) << 12
+                self.table_at := 0
+            } else { self.table := 0 }
+        } elif at == MORE_IN { self._more_write(self.get(MORE_WRITE), v) }
+        elif at == DOORBELL { self._doorbell(v >> 16 & 511, v & 0xFFFF) }
+        elif at == BUFFERS {
+            if v & 7 != 0 { self.complain(f"buffers up to {v}, which is no multiple of 8") }
+            if not self.running { return self.complain("buffers for a card that does not run") }
+            self.write_at := v & 511
+            if not self.ready {
+                self.ready := true
+                self._say_alive()
+            }
+            self._flush()
+        }
+        return none
+    }
+    proc _reach(at) {
+        if at >> 24 != 3 { self.complain(f"register {at:x} is asked for one byte, not four") }
+        if self.get(CONTROL) & 1 == 0 { self.complain(f"register {at & 0xFFFFFF:x} while its clock stands still") }
+        return at & 0xFFFFF
+    }
+    proc _more_read(at) {
+        # The one that drivers look at first of all says that it cannot tell yet.
+        if at & 0xFFFFF == 0x3440 and self.get(CONTROL) & 1 == 0 { return 0xA5A5A5A0 }
+        at := self._reach(at)
+        if at == HEARS_STATUS { return has_key(self.more, f"{HEARS}") and self.more[f"{HEARS}"] == 0 or not self.running ? 0x80000000 : 0 }
+        return has_key(self.more, f"{at}") ? self.more[f"{at}"] : 0
+    }
+    proc _more_write(at, v) {
+        at := self._reach(at)
+        self.more[f"{at}"] := v
+        if at == RUN and v == 1 { return self._boot() }
+        return none
+    }
+
+    # --- interrupts -----------------------------------------------------------------
+
+    proc _raise(what) {
+        self.pending := self.pending | what
+        return self._tell()
+    }
+    proc _tell() {
+        alloc now := self.pending & self.get(INT_MASK)
+        if now == 0 { return none }
+        if self.table != 0 {
+            self.host.put(self.table + 4 * self.table_at, bytes.u32_le(now & 255 | (now >> 24 & 255) << 8))
+            self.table_at := (self.table_at + 1) % 1024
+            self.pending := self.pending & ~now
+        }
+        return self.host.interrupt()
+    }
+    # Somebody switches the radio off or on, with a key of the laptop.
+    proc switch(on) {
+        self.o.radio_on := on
+        self.put(CONTROL, self.get(CONTROL) & ~0x08000000 | (on ? 0x08000000 : 0))
+        return self._raise(I_RADIO)
+    }
+    # Its firmware gives up.
+    proc crash() {
+        self.running := false
+        return self._raise(I_ERROR)
+    }
+
+    # --- its firmware ---------------------------------------------------------------
+
+    proc _boot() {
+        if self.running { return self.complain("it is started twice") }
+        alloc at := self.get(CONTEXT) | (self.get(CONTEXT + 4) << 32)
+        alloc c := self.host.take(at, 1792)
+        alloc flags := bytes.read_u32_le(c, 8)
+        if bytes.read_u16_le(c, 4) != 448 { return self.complain(f"what it is told at the start has {bytes.read_u16_le(c, 4)} words") }
+        if flags >> 4 & 15 != 9 or flags >> 9 & 15 != 4 or flags & 0x100 == 0 { self.complain(f"it is started with the flags {flags:x}") }
+        self.context := {free: bytes.read_u64_le(c, 24), used: bytes.read_u64_le(c, 32), status: bytes.read_u64_le(c, 40)}
+        self.queues["0"] := {ring: bytes.read_u64_le(c, 48), size: 8 << c[56], at: 0, counts: 0, station: -1}
+        self.log(f"start: revision {bytes.read_u16_le(c, 0):x}, flags {flags:x}, {self.queues["0"].size} places for orders")
+        if not self._loaded(c) { return none }
+        self.running := true
+        self._at(20, proc() {
+            self.alive := true
+            return self._raise(I_ALIVE)
+        })
+        return none
+    }
+    # Whether its firmware is where it was told, byte for byte: three groups of pieces.
+    proc _loaded(c) {
+        if self.o.firmware == none { return true }
+        alloc groups := [[]]
+        for s in pieces(self.o.firmware) {
+            if s[0] == 0xFFFFCCCC or s[0] == 0xAAAABBBB { append(groups, []) } else { append(groups[-1], s[1]) }
+        }
+        for i, name in ["LMAC", "UMAC", "paging"] {
+            alloc table := 192 + [512, 0, 1024][i]
+            for k, piece in groups[i] {
+                alloc at := bytes.read_u64_le(c, table + 8 * k)
+                if at == 0 or self.host.take(at, length(piece)) != piece {
+                    self.complain(f"piece {k} of its firmware ({name}) is not there")
+                    return false
+                }
+            }
+            if bytes.read_u64_le(c, table + 8 * length(groups[i])) != 0 { self.complain(f"{name} has too many pieces") }
+        }
+        self.log(f"firmware: {length(groups[0])} + {length(groups[1])} + {length(groups[2])} pieces, all as they should be")
+        return true
+    }
+    proc _say_alive() {
+        alloc one := bytes_repeat(0, 16) + bytes.u32_le(0x4C0000) + bytes_repeat(0, 28)
+        alloc umac := bytes_repeat(0, 8) + bytes.u32_le(0xC0880000) + bytes_repeat(0, 4)
+        return self._tells(0, 1, to_bytes([0xFE, 0xCA, 0, 0]) + one + one + umac + bytes_repeat(0, 28))
+    }
+
+    # --- to the computer ------------------------------------------------------------
+
+    proc _tells(group, code, body) { return self._packet(group, code, 0x8000, body) }
+    proc _packet(group, code, number, body) {
+        append(self.outbox, bytes.u32_le(4 + length(body)) + to_bytes([code, group]) + bytes.u16_le(number) + body)
+        if self.flushing { return none }
+        self.flushing := true
+        self._at(0, proc() {
+            self.flushing := false
+            return self._flush()
+        })
+        return none
+    }
+    # What fits into one buffer goes there together, each at a multiple of 64.
+    proc _flush() {
+        if not self.ready { return none }
+        alloc any := false
+        loop length(self.outbox) > 0 and self.read_at & 511 != self.write_at {
+            alloc entry := bytes.read_u64_le(self.host.take(self.context.free + 8 * (self.read_at & 511), 8), 0)
+            alloc b := list_pop(self.outbox, 0)
+            loop length(self.outbox) > 0 and (length(b) + 63) // 64 * 64 + length(self.outbox[0]) <= 4096 {
+                b := b + bytes_repeat(0, -length(b) & 63) + list_pop(self.outbox, 0)
+            }
+            b := b + bytes_repeat(0, -length(b) & 63)
+            if length(b) < 4096 { b := b + bytes.u32_le(GONE) }
+            if entry >> 12 == 0 { self.complain(f"there is no buffer at {self.read_at & 511}") } else { self.host.put(entry & ~0xFFF, b) }
+            self.host.put(self.context.used + 4 * (self.read_at & 511), bytes.u32_le(entry & 0xFFF))
+            self.read_at := self.read_at + 1 & 0xFFF
+            self.host.put(self.context.status, bytes.u16_le(self.read_at))
+            any := true
+        }
+        if length(self.outbox) > 1000 {
+            self.complain("nobody takes what it says")
+            self.outbox := []
+        }
+        return any ? self._raise(I_HEARD) : none
+    }
+
+    # --- queues ---------------------------------------------------------------------
+
+    proc _doorbell(which, to) {
+        if not has_key(self.queues, f"{which}") { return self.complain(f"queue {which} does not exist") }
+        alloc q := self.queues[f"{which}"]
+        if not self.alive { return self.complain("an order before it is alive") }
+        if to - q.at & 255 > q.size { self.complain(f"{to - q.at & 255} at once in queue {which}") }
+        loop q.at != to & 255 {
+            alloc at := q.at
+            alloc d := self.host.take(q.ring + 256 * (at & q.size - 1), 256)
+            alloc parts := []
+            alloc n := bytes.read_u16_le(d, 0) & 31
+            if n == 0 or n > 25 { return self.complain(f"{n} parts at {at} of queue {which}") }
+            for i in 0..n {
+                alloc size := bytes.read_u16_le(d, 2 + 10 * i)
+                if i == 0 and size > 20 { self.complain(f"the first part has {size} bytes") }
+                append(parts, self.host.take(bytes.read_u64_le(d, 4 + 10 * i), size))
+            }
+            q.at := at + 1 & 255
+            alloc b := bytes.concat(parts)
+            if which == 0 { self._order(b, at) } else { self._frame(which, q, b, at, n, [length(p) for p in parts]) }
+        }
+        return none
+    }
+    # What a queue is told before each frame: how many words it has, and how much to read for it.
+    proc _count(q, at) { return bytes.read_u16_le(self.host.take(q.counts + 2 * (at & q.size - 1), 2), 0) }
+
+    # --- orders ---------------------------------------------------------------------
+
+    proc _order(b, at) {
+        if length(b) < 8 { return self.complain("an order that is too short") }
+        alloc [code, group, number, n, version] := [b[0], b[1], bytes.read_u16_le(b, 2), bytes.read_u16_le(b, 4), b[7]]
+        alloc key := f"{group:x}.{code:02x}"
+        alloc body := b[8:]
+        self.log(f"order {key} v{version} {length(body)}: {hex(body)}")
+        if number != at { self.complain(f"order {key} has the number {number:x} at {at}") }
+        if n != length(body) { self.complain(f"order {key} says that it has {n} bytes, and has {length(body)}") }
+        if has_key(SIZES, key) and SIZES[key] != length(body) { self.complain(f"order {key} has {length(body)} bytes, not {SIZES[key]}") }
+        if group == 0 {
+            self.complain(f"order {key} is in group 0")
+            return self.crash()
+        }
+        alloc answer := self._does(key, body)
+        return self.running ? self._packet(group, code, number, answer) : none
+    }
+    proc _does(key, b) {
+        if key == "2.03" {
+            self.more["init"] := true
+            return bytes.u32_le(0)
+        }
+        if key == "c.00" {
+            if not has_key(self.more, "init") { self.complain("the end of what it was not told to begin") }
+            self._at(30, proc() { return self._tells(0, 4, to_bytes([])) })
+            return bytes.u32_le(0)
+        }
+        if key == "c.02" { return self._about() }
+        if key == "2.00" { return bytes_repeat(0, 32) + bytes.u32_le(1) + bytes.concat([bytes.u32_le(0x8000) for i in 0..17]) + bytes_repeat(0, 144) }
+        if key == "1.c8" { return bytes.u32_le(0) + (b[0:2] == bytes.u16_le(0x5A5A) ? bytes.u16_le(0x3030) : b[0:2]) + bytes_repeat(0, 6) + b[2:3] + bytes_repeat(0, 3) + self._channels() }
+        if key == "1.08" { return self._phy(b) }
+        if key == "1.28" { return self._mac(b) }
+        if key == "1.2b" { return self._bind(b) }
+        if key == "1.18" { return self._station(b) }
+        if key == "1.19" { return self._station_gone(b[0]) }
+        if key == "5.17" { return self._queue(b) }
+        if key == "1.0d" { return self._look(b) }
+        if key == "1.0e" { return self._look_ends(2) }
+        if key == "3.05" { return self._protect(b) }
+        if key == "1.1e" { return self._flush_station(b) }
+        if key == "1.d0" { self.everybody := b[3] == 1 }
+        return bytes.u32_le(0)
+    }
+
+    # What was burned into it.
+    proc _about() {
+        # Which bands and standards, and that it has one antenna.
+        return bytes.u32_le(0) + bytes.u16_le(0x0A1D) + to_bytes([0, 1]) + bytes.u32_le(0x2F) + bytes.u32_le(1) + bytes.u32_le(1) +
+            bytes.u32_le(1) + self._channels() + bytes_repeat(0, 4 * (110 - length(CHANNELS)))
+    }
+    proc _channels() {
+        alloc out := bytes.u32_le(length(CHANNELS))
+        for c in CHANNELS {
+            # May be used, may be spoken on first, 20 MHz.
+            alloc v := c <= 11 ? 0x309 : (c <= 13 ? 0x301 : (c >= 36 and c <= 64 or c >= 100 and c <= 144 ? 0x701 : 0))
+            out := out + bytes.u32_le(v)
+        }
+        return out
+    }
+
+    proc _once(there, key, what, action) {
+        if action == 1 and has_key(there, key) { self.complain(f"{what} {key} is added twice") }
+        if action != 1 and not has_key(there, key) { self.complain(f"{what} {key} does not exist (action {action})") }
+        return none
+    }
+    # A channel.
+    proc _phy(b) {
+        alloc [key, action] := [f"{b[0]}", b[4]]
+        self._once(self.phys, key, "channel", action)
+        if action == 3 {
+            for k in dict_keys(self.bindings) { if self.bindings[k].phy == key { self.complain(f"channel {key} is taken away while it is in use") } }
+            dict_delete(self.phys, key)
+            return bytes.u32_le(0)
+        }
+        alloc channel := bytes.read_u32_le(b, 8)
+        if not (channel in CHANNELS) or (channel < 15) != (b[12] == 1) { self.complain(f"there is no channel {channel} in band {b[12]}") }
+        self.phys[key] := channel
+        return bytes.u32_le(0)
+    }
+    # Who we are in a network.
+    proc _mac(b) {
+        alloc [key, action] := [f"{b[0]}", b[4]]
+        self._once(self.macs, key, "place in a network", action)
+        if action == 3 {
+            for k in dict_keys(self.stations) { if self.stations[k].mac == key { self.complain("a place in a network goes away before its station") } }
+            for k in dict_keys(self.bindings) { if self.bindings[k].mac == key { self.complain("a place in a network goes away while it has a channel") } }
+            dict_delete(self.macs, key)
+            return bytes.u32_le(0)
+        }
+        self.macs[key] := {address: b[16:22], network: b[24:30], filter: bytes.read_u32_le(b, 52), in_it: bytes.read_u32_le(b, 100) != 0}
+        return bytes.u32_le(0)
+    }
+    proc _bind(b) {
+        alloc [key, action] := [f"{b[0]}", b[4]]
+        self._once(self.bindings, key, "binding", action)
+        if action == 3 {
+            dict_delete(self.bindings, key)
+            return bytes.u32_le(0)
+        }
+        alloc one := {mac: f"{b[8]}", phy: f"{b[20]}"}
+        if not has_key(self.macs, one.mac) or not has_key(self.phys, one.phy) { self.complain("a binding of what does not exist") }
+        self.bindings[key] := one
+        return bytes.u32_le(0)
+    }
+    proc _station(b) {
+        alloc [key, change] := [f"{b[16]}", b[0] == 1]
+        self._once(self.stations, key, "station", change ? 2 : 1)
+        if not change {
+            alloc mac := f"{b[4]}"
+            if not has_key(self.macs, mac) { self.complain("a station of no network") }
+            self.stations[key] := {mac: mac, address: b[8:14]}
+        }
+        return bytes.u32_le(1)
+    }
+    proc _station_gone(which) {
+        self._once(self.stations, f"{which}", "station", 3)
+        dict_delete(self.stations, f"{which}")
+        for k in dict_keys(self.queues) {
+            if self.queues[k].station == which { self.complain(f"station {which} goes away before its queue {k}") }
+        }
+        return bytes.u32_le(0)
+    }
+    proc _queue(b) {
+        alloc what := b[0]
+        alloc mask := bytes.read_u32_le(b, 4)
+        alloc station := 0
+        loop station < 32 and mask >> station & 1 == 0 { station += 1 }
+        if what == 1 {
+            alloc tid := b[8]
+            for k in dict_keys(self.queues) {
+                if self.queues[k].station == station and self.queues[k].tid == tid {
+                    dict_delete(self.queues, k)
+                    return bytes_repeat(0, 8)
+                }
+            }
+            self.complain(f"there is no queue for {tid} of station {station}")
+            return bytes_repeat(0, 8)
+        }
+        if what != 0 { return bytes_repeat(0, 8) }
+        if not has_key(self.stations, f"{station}") { self.complain("a queue for no station") }
+        alloc which := 1
+        loop has_key(self.queues, f"{which}") { which += 1 }
+        self.queues[f"{which}"] := {size: 8 << b[16], counts: bytes.read_u64_le(b, 20), ring: bytes.read_u64_le(b, 28), at: 0, station: station, tid: b[8]}
+        return bytes.u16_le(which) + bytes_repeat(0, 6)
+    }
+    proc _flush_station(b) {
+        alloc out := to_bytes([])
+        alloc n := 0
+        for k in dict_keys(self.queues) {
+            alloc q := self.queues[k]
+            if q.station != b[0] { continue }
+            n += 1
+            out := out + bytes.u16_le(q.tid) + bytes.u16_le(int(k)) + bytes.u16_le(q.at) + bytes.u16_le(q.at)
+        }
+        return bytes.u16_le(b[0]) + bytes.u16_le(n) + out + bytes_repeat(0, 128 - length(out))
+    }
+    # Stay on the channel for a while, because we join.
+    proc _protect(b) {
+        if b[4] == 1 {
+            self._at(1, proc() { return self._tells(3, 0xFB, b[0:4] + bytes.u32_le(1) + bytes.u32_le(1) + b[8:12]) })
+            self._at(bytes.read_u32_le(b, 12), proc() { return self._tells(3, 0xFB, b[0:4] + bytes.u32_le(1) + bytes.u32_le(0) + b[8:12]) })
+        }
+        return bytes.u32_le(0)
+    }
+
+    # --- looking for networks -------------------------------------------------------
+
+    proc _look(b) {
+        if self.scan != none { self.complain("it is looking already") }
+        alloc flags := bytes.read_u16_le(b, 8)
+        alloc list := []
+        for i in 0..b[45] {
+            alloc at := 48 + 8 * i
+            if not (b[at + 4] in CHANNELS) or (b[at + 4] < 15) != (b[at + 5] == 1) { self.complain(f"no channel {b[at + 4]} in band {b[at + 5]}") }
+            append(list, [b[at + 4], bytes.read_u32_le(b, at)])
+        }
+        # The question, in parts: the header, what is for each band, and what is for both.
+        alloc part := proc(i) {
+            alloc at := 596 + 4 * i
+            alloc from := 596 + 20 + bytes.read_u16_le(b, at)
+            return b[from:from + bytes.read_u16_le(b, at + 2)]
+        }
+        alloc names := []
+        for i in 0..20 {
+            alloc at := 1132 + 34 * i
+            append(names, b[at + 2:at + 2 + b[at + 1]])
+        }
+        self.scan := {uid: b[0:4], left: list, passive: flags & 0x800 != 0, names: names, head: part(0), low: part(1), high: part(2), both: part(4), channel: 0, told: flags & 4 != 0, count: length(list), away: 0, most: bytes.read_u32_le(b, 20), home: bytes.read_u32_le(b, 28)}
+        if self._at_home() and self.scan.most == 0 { self.complain("it is to look for networks and may not come back") }
+        self._at(1, proc() {
+            self._parts(true)
+            return self._next()
+        })
+        return bytes.u32_le(0)
+    }
+    # Whether there is an access point that waits for us.
+    proc _at_home() {
+        for k in dict_keys(self.macs) { if self.macs[k].in_it { return true } }
+        return false
+    }
+    # It tells that access point when it goes, and when it is back.
+    proc _parts(goes) {
+        for k in dict_keys(self.macs) {
+            alloc m := self.macs[k]
+            if not m.in_it { continue }
+            for b in dict_keys(self.bindings) {
+                if self.bindings[b].mac != k { continue }
+                self.sent += 1
+                self.air.send(self, self.phys[self.bindings[b].phy], 0, to_bytes([0x48, goes ? 0x11 : 0x01, 0, 0]) + m.network + m.address + m.network + to_bytes([0, 0]), proc(there) { return none })
+            }
+        }
+        return none
+    }
+    proc _home() {
+        self._parts(false)
+        for h in self.held { h() }
+        self.held := []
+        return none
+    }
+    proc _next() {
+        alloc s := self.scan
+        if s == none { return none }
+        if length(s.left) == 0 { return self._look_ends(1) }
+        # Nobody speaks first where it might not be allowed to.
+        alloc [channel, asks] := s.left[0]
+        alloc may := not s.passive and channel <= 11
+        alloc stays := may ? 30 : 110
+        if s.channel != 0 and s.away + stays > s.most and self._at_home() {
+            s.channel := 0
+            s.away := 0
+            self._home()
+            return self._at(s.home, proc() {
+                if self.scan != s { return none }
+                self._parts(true)
+                return self._next()
+            })
+        }
+        list_pop(s.left, 0)
+        s.channel := channel
+        s.away += stays
+        if may {
+            for i in 0..20 {
+                if asks >> i & 1 == 0 { continue }
+                alloc f := s.head[:24] + to_bytes([0, length(s.names[i])]) + s.names[i] + (channel < 15 ? s.low : s.high) + s.both
+                self.sent += 1
+                self.air.send(self, channel, channel < 15 ? 0 : 4, f, proc(there) { return none })
+            }
+        }
+        self._at(stays, proc() { return self.scan == s ? self._next() : none })
+        return none
+    }
+    proc _look_ends(how) {
+        alloc s := self.scan
+        if s == none { return bytes.u32_le(0) }
+        self.scan := none
+        if s.told { self._tells(0, 0xB5, s.uid + to_bytes([s.count, how, 0, s.channel]) + bytes_repeat(0, 8)) }
+        self._tells(0, 0x0F, s.uid + to_bytes([0, 1, how, 0]) + bytes_repeat(0, 8))
+        self._home()
+        return bytes.u32_le(0)
+    }
+
+    # --- frames that go out ---------------------------------------------------------
+
+    # The channel of a station's network, or 0.
+    proc _channel_of(station) {
+        if not has_key(self.stations, f"{station}") { return 0 }
+        alloc mac := self.stations[f"{station}"].mac
+        for k in dict_keys(self.bindings) { if self.bindings[k].mac == mac { return self.phys[self.bindings[k].phy] } }
+        return 0
+    }
+    proc _frame(which, q, b, at, n, sizes) {
+        if b[0] != 0x1C { return self.complain(f"order {b[0]:x} in queue {which}") }
+        alloc number := bytes.read_u16_le(b, 2)
+        if number != (which << 8 | at) { self.complain(f"a frame has the number {number:x} at {at} of queue {which}") }
+        alloc [size, extra, flags, rate] := [bytes.read_u16_le(b, 4), bytes.read_u16_le(b, 6), bytes.read_u32_le(b, 8), bytes.read_u32_le(b, 20)]
+        alloc f := b[24:]
+        alloc head := wifi.header_length(f)
+        if head == 0 { return self.complain("a frame with no header") }
+        if extra >> 8 & 31 != head // 2 { self.complain(f"a header of {head} bytes is said to have {(extra >> 8 & 31) * 2}") }
+        if head % 4 != 0 {
+            if extra & 0x2000 == 0 { self.complain("a gap behind the header that it is not told about") }
+            f := f[:head] + f[head + 2:]
+        }
+        if length(f) != size { self.complain(f"a frame of {length(f)} bytes says it has {size}") }
+        alloc count := self._count(q, at)
+        alloc words := (size + 3) // 4 | ((2 + 10 * n + 63) // 64 - 1 << 12)
+        if count != words { self.complain(f"its count is {count:x}, not {words:x}") }
+        alloc channel := self._channel_of(q.station)
+        if channel == 0 { return self.complain("a frame of a station without a channel") }
+        if flags & 1 != 0 {
+            alloc kind := rate >> 8 & 7
+            if rate >> 14 & 3 == 0 { self.complain(f"rate {rate:x} without an antenna") }
+            if kind > 1 or kind == 0 and (rate & 7 > 3 or channel > 14) { self.complain(f"there is no rate {rate:x} on channel {channel}") }
+            rate := kind == 0 ? rate & 3 : 4 + (rate & 7)
+        } else { rate := channel > 14 ? 4 : 0 }
+        if f[1] & 0x40 != 0 and flags & 2 == 0 { self.complain("a key that it does not have") }
+        self.sent += 1
+        self.log(f"frame {which} {at}: flags {flags:x}, rate {rate}, parts {n}, {hex(f[:head])}")
+        alloc go := proc() {
+            return self.air.send(self, channel, rate, f, proc(there) {
+                alloc body := to_bytes([1, 0, 0, there ? 0 : 15]) + b[20:24] + bytes_repeat(0, 16) + bytes_repeat(0, 4) + f[22:24] +
+                    bytes.u16_le(size) + to_bytes([0, q.station << 4 | q.tid & 15]) + f[0:2] + bytes.u16_le(which) + bytes.u16_le(0) +
+                    bytes.u16_le(there or f[4] & 1 != 0 ? 0x01 : 0x83) + bytes.u16_le(number) + bytes.u32_le(at + 1 & 255)
+                return self._life_of(q, which) ? self._packet(0, 0x1C, number, body) : none
+            })
+        }
+        if self.scan != none and self.scan.channel != 0 { return append(self.held, go) }
+        return go()
+    }
+    proc _life_of(q, which) { return has_key(self.queues, f"{which}") and self.queues[f"{which}"] == q }
+
+    # --- frames that come in --------------------------------------------------------
+
+    # Returns whether it acknowledges the frame.
+    proc heard(f, channel, strength) {
+        if not self.running or not self.ready { return false }
+        alloc mine := f[4:10] == self.o.address
+        alloc all := f[4] & 1 != 0
+        alloc kind := f[0] & 0x0C
+        alloc news := f[0] == 0x80 or f[0] == 0x50
+        alloc passes := false
+        alloc on := false
+        if self.scan != none and self.scan.channel != 0 { passes := channel == self.scan.channel and news } else {
+            for k in dict_keys(self.bindings) {
+                alloc m := self.macs[self.bindings[k].mac]
+                if self.phys[self.bindings[k].phy] != channel { continue }
+                on := true
+                if mine and f[10:16] == m.network { passes := true }
+                if all and f[10:16] == m.network and (news or m.filter & 4 != 0 and (kind == 0 or f[4] == 255 or self.everybody)) { passes := true }
+                if news and m.filter & 64 != 0 { passes := true }
+            }
+        }
+        if not passes { return mine and on }
+        self.got += 1
+        alloc head := wifi.header_length(f)
+        if head == 0 { return mine }
+        alloc gap := head % 4 != 0
+        alloc body := gap ? f[:head] + to_bytes([0, 0]) + f[head:] : f
+        alloc status := 3 | (f[1] & 0x40 != 0 ? 7 << 8 : 0)
+        alloc about := bytes.u16_le(length(body)) + to_bytes([0, head // 2 | (gap ? 0x20 : 0), 0, 0, 0, channel < 15 ? 0x40 : 0]) + bytes_repeat(0, 4) + bytes.u32_le(status) + bytes_repeat(0, 4) +
+            bytes_repeat(0, 8) + bytes.u32_le(channel < 15 ? 0x4000 : 0x4100) + to_bytes([-strength, 0, channel, 0]) + bytes_repeat(0, 12)
+        self._tells(0, 0xC1, about + body)
+        return mine
+    }
+}
+
+# The pieces of its firmware, as [where to, bytes], out of the file of its maker: after 88 bytes
+# there is one thing after the other, its kind, its length, and it.
+proc pieces(file) {
+    alloc out := []
+    alloc at := 88
+    loop at + 8 <= length(file) {
+        alloc [kind, n] := [bytes.read_u32_le(file, at), bytes.read_u32_le(file, at + 4)]
+        if kind == 19 { append(out, [bytes.read_u32_le(file, at + 8), file[at + 12:at + 8 + n]]) }
+        at += 8 + (n + 3) // 4 * 4
+    }
+    return out
+}
