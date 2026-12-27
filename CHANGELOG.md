@@ -22,6 +22,15 @@ larger changes are listed; the pull requests have the rest.
   - On a computer whose clock was years slow, the login gave up on the
     window server at once when the clock was set. It now waits by a
     clock that nobody sets.
+- K27. OMG OS has a driver for the wireless cards Intel Wireless-AC 9461,
+  9462 and 9560 inside of notebooks with an 11th-generation Intel
+  processor, on 2.4 and 5 GHz. It was tested with a card that a program
+  imitates and compared with Linux's driver on the same card. Nobody has
+  tried a real one yet. Root can drive other PCI devices from a program
+  too, by `/dev/bus/pci`.
+- A Wi-Fi network that hides its name could be joined once and was not
+  found again, when the answer to the question for its name was the last
+  thing the computer had heard of it.
 - On Windows, `run-vbox.ps1` leaves a VirtualBox machine with the chosen
   name alone. Start it again in VirtualBox Manager or use `-VmName` to
   give a new machine a different name. Headless tests pick a fresh name.

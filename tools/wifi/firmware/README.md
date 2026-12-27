@@ -3,25 +3,30 @@
 | File | What it is | Licence |
 | ---- | ---------- | ------- |
 | `mt7601u.bin` | What the processor inside the MediaTek MT7601U runs, version 34, 45,412 bytes | [`mt7601u-LICENSE.txt`](mt7601u-LICENSE.txt), Copyright (c) 2013, Ralink, A MediaTek Company |
+| `iwlwifi-QuZ-a0-jf-b0-77.ucode` | What the processors inside an Intel Wireless-AC 9461, 9462 or 9560 in a Tiger Lake run, version 77 of its interface (74.3cda2a2c.0), 1,323,380 bytes | [`iwlwifi-LICENSE.txt`](iwlwifi-LICENSE.txt), Copyright (c) 2006-2021, Intel Corporation |
 
-**These two are not under the MIT licence of OMG.** Nobody of OMG wrote them. Both are
+**These are not under the MIT licence of OMG.** Nobody of OMG wrote them. All are
 unchanged from [linux-firmware](https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/tree/),
 the collection of such files for Linux, as of 24 December 2026 (commit
-`6569e83cfaab540272bc7ae4a28957a00e9f8d1a`): `mediatek/mt7601u.bin`, and the licence that
+`6569e83cfaab540272bc7ae4a28957a00e9f8d1a`): `mediatek/mt7601u.bin` and
+`intel/iwlwifi/iwlwifi-QuZ-a0-jf-b0-77.ucode`, and the licences that
 [`WHENCE`](https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/tree/WHENCE)
-there names for it, `LICENSES/LICENCE.ralink-a-mediatek-company-firmware`.
+there names for them, `LICENSES/LICENCE.ralink-a-mediatek-company-firmware` and
+`LICENSES/LICENCE.iwlwifi-firmware`.
 
-The licence lets everybody use the file and pass it on, for these conditions:
+Both licences say the same in nearly the same words. They let everybody use the file and pass
+it on, for these conditions:
 
 - not changed in any way. `tests/run.sh wifi` compares its SHA-256;
 - the copyright notice and the disclaimer go with it. So whoever passes on the file, a disk of
-  OMG OS or a program that has it inside passes on `mt7601u-LICENSE.txt` too. On the disk both are
-  in `/usr/lib/firmware`, and the archive of a release has the text once more;
-- the names of Ralink and its suppliers do not advertise anything made with it;
+  OMG OS or a program that has it inside passes on its licence too. On the disk they are
+  in `/usr/lib/firmware`, and the archive of a release has the texts once more;
+- the names of Ralink, Intel and their suppliers do not advertise anything made with it;
 - nobody takes it apart to see how it works. No test and no tool here does: it goes into the
-  chip as it is, and only the 32 bytes in front that say how long its parts are get read.
+  chip as it is, and only what says how long its parts are, where they go and which orders it
+  knows gets read, as every driver has to.
 
-It also has a licence for the maker's patents, as far as the file needs them alone or together
+They also have a licence for the maker's patents, as far as the file needs them alone or together
 with an operating system under a licence that the Open Source Initiative has approved. OMG OS is
 under such a one, the MIT licence.
 

@@ -33,7 +33,9 @@ Translations were not read by native speakers.
 
 ## Wi-Fi: what the next person needs
 
-- The only chip is the MT7601U (cheap USB sticks, 2.4 GHz). The driver follows OpenBSD's `mtw(4)`,
+- There are two drivers. That for Intel's Wireless-AC 9461 inside of notebooks came on 27 December
+  2026, after this page was written: [`tools/wifi/README.md`](../../tools/wifi/README.md) has all of it.
+  The other is for the MT7601U (cheap USB sticks, 2.4 GHz). It follows OpenBSD's `mtw(4)`,
   whose ISC licence and notice must stay. Nothing was copied from Linux's GPL driver.
 - The chip needs a file of its maker, `mt7601u.bin`. OMG OS brings it along since 26 December 2026, by
   decision of the owner: its licence allows passing it on unchanged, together with the licence.

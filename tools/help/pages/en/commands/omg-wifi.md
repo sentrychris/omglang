@@ -30,13 +30,13 @@ The same is in the bar of the desktop, and on the page "Network" of the
 
 ## Which adapters
 
-Only those for USB with the chip MT7601U so far, and **nobody has tried one with a real
-radio yet**: it was only tested with adapters that a program imitates. Wireless cards inside
-a computer do not work.
+Inside the computer the Intel Wireless-AC 9461, 9462 and 9560, in notebooks with an
+11th-generation Intel processor. On USB those with the chip MT7601U. **Nobody has tried
+either with a real radio yet**: they were only tested with ones that a program imitates.
 
-This chip needs a file of its maker, `mt7601u.bin`. It comes with OMG OS, in
-`/usr/lib/firmware`, and the licence of the maker lies beside it. When you have another
-version that you would rather use, hand it in:
+They need a file of their maker, `iwlwifi-QuZ-a0-jf-b0-77.ucode` or `mt7601u.bin`. Both come
+with OMG OS, in `/usr/lib/firmware`, and the licences of the makers lie beside them. When you
+have another version of the second that you would rather use, hand it in:
 
     omg-wifi firmware mt7601u.bin
 
