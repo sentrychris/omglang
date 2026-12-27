@@ -1,0 +1,112 @@
+;;;omg
+# A program that is the driver of a PCI device, by way of tools/lib/pci.omg and
+# /dev/bus/pci. The device is QEMU's "edu", made for learning to write drivers: it turns the
+# bits of a number around, works out factorials, copies memory and interrupts.
+#
+#   upci           all that can be done
+#   upci hold      have it, and never give it back
+#   upci again     take it over from one that was killed, which left it in the middle of work
+
+import "../../../tools/lib/pci.omg" as pci
+import "std/bytes" as bytes
+
+alloc SIZE := 1 << 20
+alloc INSIDE := 0x40000                 # where it keeps what it copies
+
+proc edu() {
+    for d in pci.devices() { if d.vendor == 0x1234 and d.device == 0x11E8 { return d } }
+    return none
+}
+
+proc fails(what) {
+    try {
+        what()
+        return "that worked"
+    } except e { return "no" }
+}
+
+# Whether it interrupts within ten seconds.
+proc wakes(c) {
+    alloc [r, w] := tcp_poll([c.handle], [], 10000)
+    return length(r) == 1
+}
+proc quiet(c) { return length(tcp_poll([c.handle], [], 50)[0]) == 0 }
+
+# Copy n bytes between its own memory and ours. It has numbers of 64 bits, and takes them in
+# halves.
+proc copy(c, from, to, n, command) {
+    for one in [[0x80, from], [0x88, to], [0x90, n], [0x98, command]] {
+        c.write(0, one[0], one[1] & 0xFFFFFFFF)
+        c.write(0, one[0] + 4, one[1] >> 32)
+    }
+    return none
+}
+
+proc hold(d) {
+    alloc c := pci.Card(d.name, SIZE)
+    c.put(0, bytes_repeat(7, 4096))
+    copy(c, c.memory, INSIDE, 4096, 1 | 4)
+    emit "held"
+    loop true { tcp_poll([], [], 1000) }
+}
+
+proc all(d) {
+    alloc c := pci.Card(d.name, SIZE)
+    c.write(0, 0x64, 0xFFFF)            # what the one before has left behind
+    emit f"kind {hex(c.read(0, 0))}, class {hex(d.kind)}"
+    emit f"interrupts {c.interrupts}, memory {c.memory > 0 and c.memory % 4096 == 0}"
+    emit f"nobody else gets it: {fails(proc() { return pci.Card(d.name, 0) })}"
+    c.write(0, 4, 0x12345678)
+    emit f"turned around {hex(c.read(0, 4))}"
+
+    c.heard()
+    emit f"quiet {quiet(c)}"
+    c.write(0, 0x60, 5)
+    emit f"wakes {wakes(c)}, for {c.read(0, 0x24)}"
+    c.write(0, 0x64, 5)
+    emit f"heard {c.heard() > 0}, quiet {quiet(c)}"
+
+    c.write(0, 0x20, 0x80)
+    c.write(0, 8, 10)
+    emit f"wakes {wakes(c)}, 10! is {c.read(0, 8)}"
+    c.write(0, 0x64, 1)
+    c.heard()
+
+    # Into it, and out of it to another place.
+    alloc text := to_bytes([i * 7 & 255 for i in 0..4096])
+    c.put(8192, text)
+    copy(c, c.memory + 8192, INSIDE, 4096, 1 | 4)
+    emit f"copied in {wakes(c)}"
+    c.write(0, 0x64, 0x100)
+    c.heard()
+    copy(c, INSIDE, c.memory + 65536, 4096, 1 | 2 | 4)
+    emit f"copied out {wakes(c)}, the same {c.take(65536, 4096) == text}, nothing beside it {c.take(65536 + 4096, 16) == bytes_repeat(0, 16)}"
+    c.write(0, 0x64, 0x100)
+    c.heard()
+
+    emit f"behind the end {length(c.take(SIZE, 4))} bytes, {fails(proc() { return c.put(SIZE, text) })}"
+    emit f"more than one can have {fails(proc() { return c.take(SIZE - 8, 4096)[4095] })}"
+    emit f"an address register that it has not {fails(proc() { return c.read(3, 0) })}"
+    emit f"not at a multiple {fails(proc() { file_seek(c.handle, 2)
+        return file_read(c.handle, 4) })}"
+    emit f"memory twice {fails(proc() { file_seek(c.handle, pci.FACTS + 16)
+        return file_write(c.handle, bytes.u64_le(4096)) })}"
+    emit f"a device with a driver {fails(proc() { return pci.Card("0000:00:00.0", 0) })}"
+    c.close()
+    c := pci.Card(d.name, 4096)
+    emit f"again {hex(c.read(0, 0))}, new memory {c.take(0, 4096) == bytes_repeat(0, 4096)}"
+    c.close()
+    return none
+}
+
+alloc d := edu()
+alloc mode := length(args) > 1 ? args[1] : ""
+if d == none { emit "there is no such device" } elif mode == "hold" { hold(d) } else {
+    if mode == "again" {
+        # Whoever was killed is gone a moment later.
+        alloc until := clock_ms() + 10000
+        loop clock_ms() < until and fails(proc() { return pci.Card(d.name, 0).close() }) == "no" { tcp_poll([], [], 20) }
+    }
+    all(d)
+}
+emit "pci done"
