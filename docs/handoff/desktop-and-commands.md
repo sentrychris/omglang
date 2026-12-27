@@ -1,6 +1,6 @@
 # Handoff: desktop, commands, users, documents, git
 
-State on 2026-12-26. The guides beside the programs say how things work:
+State on 2026-12-27. The guides beside the programs say how things work:
 [desktop](../../tools/desktop/README.md), [toolkit](../../tools/ui/README.md),
 [drawing](../../tools/draw/README.md), [login](../../tools/login/README.md),
 [commands](../../tools/unix/README.md), [shell](../../tools/shell/README.md),
@@ -39,6 +39,16 @@ State on 2026-12-26. The guides beside the programs say how things work:
   helper) that writes lines into a pipe. The window never waits for a file on
   a far disk.
 - Times: `time_ms()` can jump back. Every timeout has to cope with it.
+- [Crash notices](../../tools/desktop/shell/crashes.omg) start with the
+  reports already in `/var/log/crash` marked as seen. The shell checks
+  the directory once a second. Ordinary OMG has no inotify call, so it
+  reads the names when the directory changes and every ten seconds in
+  case two changes had the same time. The [service](../../tools/crash/README.md)
+  renames a finished report to `.txt`. Check both the user in the name
+  and the owner of the file. Some belong to root alone. Leave the text
+  for Logs to read. In `tests/run.sh desktop-shell`, `reports` uses the
+  service and opens the report with Logo + M, Tab and Enter. `parts`
+  tries both orders of a child's exit and the report becoming ready.
 
 **Services that run as root**
 - They never open a file of a user, not even after looking what it is:
@@ -104,8 +114,8 @@ State on 2026-12-26. The guides beside the programs say how things work:
 
 Most useful first. None of it is begun unless it says so.
 
-1. **A word when a program crashed.** `/var/log/crash` gets a file for each
-   crash: watch it with inotify, tell the person, and open the report.
+1. **Pages in the settings** for the date and its server, the firewall,
+   the name of the computer and SSH (G48).
 2. **Signatures in git**, through `gpg` or `ssh-keygen -Y` as programs of
    their own. Until then the settings that ask for them are ignored
    ([what else git lacks](../../tools/git/README.md)).

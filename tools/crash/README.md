@@ -20,6 +20,8 @@ The reports are text files in `/var/log/crash`, and the log viewer shows them to
 
 The number behind a file is the place in it, for `addr2line` and the like. A report of a program can be read by its user and by root, because what the program was started with can be private.
 
+The [desktop](../desktop/README.md) offers to open a new report of one of your programs in Logs. It shows only the name of the program until you choose "Open report". It skips reports that were there when the desktop started and any that only root can read.
+
 `omg-crash read FILE` says the same about a core file, also about one from Linux. OMG OS writes such files when it is told to, see [Programs](../os/README.md#programs).
 
 ## How it works
@@ -56,4 +58,4 @@ programs = 50   # and so many of programs; 0: none are made
 - Of a stack only the 64 KiB that were used last are looked at, and at most 200 callers.
 - With the service running, `ulimit -c unlimited` alone leaves no core file. `programs = 0` and a restart, or `echo core > /proc/sys/kernel/core_pattern`, give that back.
 
-Tests: `tests/run.sh crash`, and the part `panic` of `tests/run.sh os-boot`.
+The tests are `tests/run.sh crash desktop-shell` and the part `panic` of `tests/run.sh os-boot`.

@@ -19,6 +19,32 @@ case $2 in
         printf '[Desktop Entry]\nType=Application\nName=Busy\nExec=%s/hang Work 208040 %s/wake\n' "$BIN" "$DIR" > "$DIR/data/applications/hang.desktop"
         settings <<< 'pinned = ["hang"]' ;;
     wake) : > "$DIR/wake" ;;
+    # The service writes a report of a program that the shell did not start.
+    report)
+        at="$DIR/trouble/var/log/crash"
+        prefix="$at/2026-12-26-110000-$(id -u)"
+        echo unfinished > "$prefix-first.27.part"
+        echo unfinished > "$prefix-second.28.txt.new"
+        echo somebody > "$at/2026-12-26-110000-$(($(id -u) + 1))-other.29.txt"
+        echo hidden > "$prefix-hidden.30.txt.new"
+        chmod 000 "$prefix-hidden.30.txt.new"
+        mv "$prefix-hidden.30.txt.new" "$prefix-hidden.30.txt"
+        ln -s "$DIR/core" "$prefix-link.31.txt"
+        mkfifo "$prefix-pipe.32.txt"
+        if [ "$(id -u)" = 0 ]; then
+            echo private > "$prefix-private.33.txt.new"
+            chown 65534 "$prefix-private.33.txt.new" && mv "$prefix-private.33.txt.new" "$prefix-private.33.txt"
+        fi
+        exec "$BIN/omg-crash" --root "$DIR/trouble" --program 24 "$(id -u)" "$(id -g)" 1 1798286400 < "$DIR/core" ;;
+    logs)
+        if [ "$3" = "$DIR/trouble/var/log/crash/2026-12-26-120000-$(id -u)-stopped.24.txt" ]; then
+            grep '^Program:' "$3" > "$DIR/opened"
+        fi
+        exec "$BIN/logs" --folder "$DIR/empty" "$3" ;;
+    publish)
+        at="$DIR/trouble/var/log/crash/2026-12-26-110000-$(id -u)-second.28.txt"
+        mv "$at.new" "$at" ;;
+    prune) rm "$DIR/trouble/var/log/crash/2026-12-26-110000-$(id -u)-second.28.txt" ;;
     memory)
         # VmRSS is an estimate. Its error can exceed the 100 KiB we look
         # for after 40 windows. Count the pages where Linux allows it.
