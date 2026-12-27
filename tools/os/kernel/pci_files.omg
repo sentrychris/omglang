@@ -1,0 +1,318 @@
+# tools/os/kernel/pci_files.omg
+#
+# Devices on the PCI bus for programs that are their drivers (raw-mode x86-64).
+# /dev/bus/pci/0000:02:00.0 is one of them, by the name that it has in
+# /sys/bus/pci/devices. One program at a time can have it open, one that may do everything
+# (CAP_SYS_RAWIO), and it is a file with several parts. Part N begins at N << 40, as in the
+# files of Linux's VFIO, so that a program needs nothing but reading and writing:
+#
+#   0 to 5   the memory of the device behind its address registers. A read or write of 1, 2,
+#            4 or 8 bytes at a multiple of that is one access of this size. More bytes are
+#            accesses of 4
+#   8        memory of the computer that the device can read and write by itself. There is
+#            none until the program has asked for it
+#   9        numbers of 8 bytes each:
+#              0   how many interrupts have come. poll says that there is something to read
+#                  when one has come since this was read
+#              8   1 if the device can interrupt, 0 if one has to look now and then
+#              16  how many bytes part 8 has. Writing it asks for that many, once
+#              24  where part 8 is for the device
+#
+# The device has to be told by its driver where that memory is, and nothing stops a wrong
+# number here: a computer without a unit that translates what devices ask for would let it
+# write anywhere. So this is for root only, and only for devices that no driver of the kernel
+# is for: wireless cards, and those that say that they are of no class.
+#
+# When the program ends, however it does, the device cannot reach the memory of the computer
+# any more, and only then others get that memory.
+
+alloc FD_DRIVEN        := 34              # FD_FILE: a Driven
+alloc DEV_DRIVEN       := 1 << 18         # plus the row in the table of devices
+
+alloc DRIVEN_PART      := 40              # bits of a place within a part
+alloc DRIVEN_MEMORY    := 8
+alloc DRIVEN_FACTS     := 9
+alloc DRIVEN_MOST      := 16 << 20        # bytes of memory for one device
+alloc PCI_CAP_POWER    := 0x01
+
+# One for each device that a program has ever opened. They stay: an interrupt may be on its
+# way at any time.
+alloc Driven := __layout({
+    next: "Driven",
+    ent: 8,
+    users: 8,                               # the descriptor, and calls that are not over
+    open: 8,
+    row: 8,                                 # for its interrupts: msi.omg
+    count: 8, news: 8,
+    bars: [8, 6],                           # where the kernel has them, once somebody has asked
+    memory: 8, size: 8
+})
+
+alloc driven_first     := Driven(0)
+
+# === Which Devices ==========================================================
+
+proc driven_may(ent) {
+    alloc cls := __peek8(ent + PCI_OFF_CLASS)
+    if (__peek8(ent + PCI_OFF_HDRTYPE) & 0x7F) != 0 { return 0 }
+    alloc sub := __peek8(ent + PCI_OFF_SUBCLASS)
+    return cls == 0x0D or cls == 0xFF or cls == 0x02 and sub == 0x80 or cls == 0 and sub != 1
+}
+
+# The device that a name behind "/dev/bus/pci/" means: DEV_DRIVEN and more, or an error.
+proc driven_find(name) {
+    if cstr_len(name) != 12 { return 0 - ENOENT }
+    alloc i := pci_named(name)
+    if i < 0 { return 0 - ENOENT }
+    return driven_may(pci_entry_ptr(i)) != 0 ? DEV_DRIVEN + i : 0 - ENOENT
+}
+
+proc driven_is_dev(dev) {
+    return dev >= DEV_DRIVEN and dev < 2 * DEV_DRIVEN
+}
+
+proc driven_dev(f) {
+    return DEV_DRIVEN + __udiv(Driven(f).ent - pci_table, PCI_ENTRY_SIZE)
+}
+
+# === Open and Closed ========================================================
+
+proc driven_of(ent) {
+    alloc f := driven_first
+    loop f != 0 and f.ent != ent { f := f.next }
+    return f
+}
+
+proc driven_open(p, dev, flags) {
+    if user_can(p, CAP_SYS_RAWIO) == 0 { return 0 - EPERM }
+    alloc ent := pci_entry_ptr(dev - DEV_DRIVEN)
+    if ent == 0 { return 0 - ENODEV }
+    alloc new := Driven(kcalloc(__sizeof(Driven)))
+    if new == 0 { return 0 - ENOMEM }
+    alloc save := hal_irq_save()
+    alloc f := Driven(driven_of(ent))
+    if f == 0 {
+        f := new
+        new := 0
+        f.ent := ent
+        f.next := driven_first
+        driven_first := f
+    }
+    alloc free := f.users == 0
+    if free != 0 {
+        f.users := 1
+        f.open := 1
+        f.news := 0
+        f.count := 0
+    }
+    hal_irq_restore(save)
+    kfree(new)
+    if free == 0 { return 0 - EBUSY }
+    driven_wake(ent)
+    if f.row == 0 { f.row := msi_attach(ent, -1, 0, driven_on_irq, f) }
+    alloc cmd := pci_ent_read32(ent, PCI_REG_COMMAND) & 0xFFFF
+    pci_open_way(ent)
+    # Without messages nobody would quiet its line, and others are on it.
+    pci_ent_write32(ent, PCI_REG_COMMAND, cmd | PCI_CMD_MEMORY | PCI_CMD_MASTER | PCI_CMD_INTX_OFF)
+    alloc fd := fd_open(p, FD_DRIVEN, flags, f)
+    if fd < 0 { driven_close(f) }
+    return fd
+}
+
+# Out of the states in which a device saves power. Some have forgotten by then where they are.
+proc driven_wake(ent) {
+    alloc at := pci_capability(ent, PCI_CAP_POWER)
+    if at == 0 { return 0 }
+    alloc state := pci_ent_read32(ent, at + 4) & 0xFFFF
+    if (state & 3) == 0 { return 0 }
+    alloc was := kmalloc(6 * 8)
+    if was == 0 { return 0 }
+    alloc i := 0
+    loop i < 6 {
+        __poke64(was + i * 8, pci_ent_read32(ent, PCI_REG_BAR0 + i * 4))
+        i += 1
+    }
+    pci_ent_write32(ent, at + 4, state & 0x7FFC)
+    sched_wait(CHAN_NONE, 3)
+    i := 0
+    loop i < 6 {
+        if pci_ent_read32(ent, PCI_REG_BAR0 + i * 4) != __peek64(was + i * 8) {
+            pci_ent_write32(ent, PCI_REG_BAR0 + i * 4, __peek64(was + i * 8))
+        }
+        i += 1
+    }
+    return kfree(was)
+}
+
+# Interrupts are off.
+proc driven_on_irq(file) {
+    alloc f := Driven(file)
+    f.count += 1
+    if f.open != 0 {
+        f.news := 1
+        poll_wake_at(f)
+    }
+    return 1
+}
+
+proc driven_close(file) {
+    alloc f := Driven(file)
+    f.open := 0
+    return driven_leave(f)
+}
+
+# Another thread may close the file while a call uses it.
+proc driven_enter(file) {
+    alloc f := Driven(file)
+    alloc save := hal_irq_save()
+    alloc yes := f.open != 0
+    if yes != 0 { f.users += 1 }
+    hal_irq_restore(save)
+    return yes
+}
+
+proc driven_leave(file) {
+    alloc f := Driven(file)
+    alloc save := hal_irq_save()
+    alloc last := f.users == 1
+    if last == 0 { f.users -= 1 }
+    hal_irq_restore(save)
+    if last == 0 { return 0 }
+    # From here on it does not write to memory any more. What it had written before is there
+    # when it has answered: neither of the two overtakes the other on the bus.
+    alloc cmd := pci_ent_read32(f.ent, PCI_REG_COMMAND) & 0xFFFF
+    pci_ent_write32(f.ent, PCI_REG_COMMAND, cmd & (PCI_CMD_MASTER ^ 0xFFFF))
+    pci_ent_read32(f.ent, PCI_REG_COMMAND)
+    if f.memory != 0 { dma_free(f.memory, f.size) }
+    f.memory := 0
+    f.size := 0
+    f.users := 0
+    return 0
+}
+
+proc driven_ready(file) {
+    return Driven(file).news != 0 ? POLL_IN | POLL_OUT : POLL_OUT
+}
+
+# === Reading and Writing ====================================================
+
+proc driven_move(p, file, pos, ubuf, n, writing) {
+    if driven_enter(file) == 0 { return 0 - EBADF }
+    alloc r := driven_part(p, Driven(file), __lsr(pos, DRIVEN_PART), pos & ((1 << DRIVEN_PART) - 1), ubuf, n, writing)
+    driven_leave(file)
+    return r
+}
+
+proc driven_part(p, file, part, at, ubuf, n, writing) {
+    alloc f := Driven(file)
+    if part == DRIVEN_FACTS { return driven_facts(p, f, at, ubuf, n, writing) }
+    alloc base := 0
+    alloc size := 0
+    if part == DRIVEN_MEMORY {
+        base := f.memory
+        size := f.size
+    } elif part < 6 {
+        base := driven_bar(f, part)
+        size := base == 0 ? 0 : __peek64(pci_size_at(f.ent, part))
+        # What lies above 4 GiB is mapped only so far.
+        if base != 0 and pci_bar_high(f.ent, part) != 0 { size := min2(size, PCI_BAR_MOST) }
+    }
+    if base == 0 { return 0 - ENXIO }
+    if at >= size { return writing != 0 ? 0 - ENOSPC : 0 }
+    n := min2(n, size - at)
+    alloc one := (n == 1 or n == 2 or n == 4 or n == 8) and (at & (n - 1)) == 0
+    if part != DRIVEN_MEMORY and one == 0 and ((at | n) & 3) != 0 { return 0 - EINVAL }
+    alloc space := __peek64(p + P_AS)
+    alloc buf := __peek64(p + P_BUF)
+    alloc done := 0
+    loop done < n and __peek64(p + P_KILL) == 0 {
+        alloc some := min2(n - done, PAGE_SIZE)
+        if writing != 0 {
+            if copy_from_user(space, buf, ubuf + done, some) == 0 { return done > 0 ? done : 0 - EFAULT }
+        }
+        if part == DRIVEN_MEMORY {
+            if writing != 0 { __memcpy(base + at + done, buf, some) } else { __memcpy(buf, base + at + done, some) }
+        } elif one != 0 {
+            driven_access(base + at, buf, n, writing)
+        } else {
+            alloc i := 0
+            loop i < some {
+                driven_access(base + at + done + i, buf + i, 4, writing)
+                i += 4
+            }
+        }
+        if writing == 0 {
+            if copy_to_user(space, ubuf + done, buf, some) == 0 { return done > 0 ? done : 0 - EFAULT }
+        }
+        done += some
+    }
+    return done
+}
+
+proc driven_access(at, buf, size, writing) {
+    if writing == 0 {
+        if size == 1 { __poke8(buf, __peek8(at)) }
+        if size == 2 { __poke16(buf, __peek16(at)) }
+        if size == 4 { __poke32(buf, __peek32(at)) }
+        if size == 8 { __poke64(buf, __peek64(at)) }
+        return 0
+    }
+    if size == 1 { __poke8(at, __peek8(buf)) }
+    if size == 2 { __poke16(at, __peek16(buf)) }
+    if size == 4 { __poke32(at, __peek32(buf)) }
+    if size == 8 { __poke64(at, __peek64(buf)) }
+    return 0
+}
+
+proc pci_bar_high(ent, n) {
+    return n < 5 and (pci_ent_read32(ent, PCI_REG_BAR0 + n * 4) & 7) == 4 and pci_ent_read32(ent, PCI_REG_BAR0 + n * 4 + 4) != 0
+}
+
+proc driven_bar(file, n) {
+    alloc f := Driven(file)
+    if pci_sizes == 0 { return 0 }
+    if f.bars[n] == 0 and __peek64(pci_size_at(f.ent, n)) != 0 { f.bars[n] := pci_bar(f.ent, n) }
+    return f.bars[n]
+}
+
+proc driven_facts(p, file, at, ubuf, n, writing) {
+    alloc f := Driven(file)
+    alloc space := __peek64(p + P_AS)
+    alloc buf := __peek64(p + P_BUF)
+    if at >= 32 { return writing != 0 ? 0 - ENOSPC : 0 }
+    if (at & 7) != 0 or n < 8 { return 0 - EINVAL }
+    if writing != 0 {
+        if at != 16 or n != 8 { return 0 - EINVAL }
+        if copy_from_user(space, buf, ubuf, 8) == 0 { return 0 - EFAULT }
+        return driven_give(f, __peek64(buf))
+    }
+    n := min2(n & (0 - 8), 32 - at)
+    alloc save := hal_irq_save()
+    __poke64(buf, f.count)
+    if at == 0 { f.news := 0 }
+    hal_irq_restore(save)
+    __poke64(buf + 8, f.row != 0)
+    __poke64(buf + 16, f.size)
+    __poke64(buf + 24, f.memory == 0 ? 0 : virt_to_phys(f.memory))
+    return copy_to_user(space, ubuf, buf + at, n) == 0 ? 0 - EFAULT : n
+}
+
+proc driven_give(file, size) {
+    alloc f := Driven(file)
+    if size <= 0 or size > DRIVEN_MOST { return 0 - EINVAL }
+    size := (size + PAGE_SIZE - 1) & (0 - PAGE_SIZE)
+    alloc memory := dma_alloc(size)
+    if memory == 0 { return 0 - ENOMEM }
+    alloc save := hal_irq_save()
+    alloc had := f.memory
+    if had == 0 {
+        f.memory := memory
+        f.size := size
+    }
+    hal_irq_restore(save)
+    if had != 0 {
+        dma_free(memory, size)
+        return 0 - EBUSY
+    }
+    return 8
+}

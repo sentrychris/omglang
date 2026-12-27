@@ -345,6 +345,7 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/sysctl.omg`](kernel/sysctl.omg) | The settings of the network that root can change in `/proc/sys/net` |
 | [`tools/os/kernel/listing.omg`](kernel/listing.omg) | The directories of all these files |
 | [`tools/os/kernel/sysfs.omg`](kernel/sysfs.omg) | Directories in `/sys` with an entry for each table of the firmware, battery and PCI device |
+| [`tools/os/kernel/pci_files.omg`](kernel/pci_files.omg) | PCI devices for programs that are their drivers: registers, memory that the device can reach, and interrupts, all by reading and writing `/dev/bus/pci/0000:02:00.0` |
 | [`tools/os/kernel/pcilist.omg`](kernel/pcilist.omg) | What `lspci` reads: the files of each PCI device, and how much memory it has |
 | [`tools/os/kernel/local.omg`](kernel/local.omg) | Sockets between programs on the same machine |
 | [`tools/os/kernel/rights.omg`](kernel/rights.omg) | Open files that programs hand to each other through these, and who has sent something |
