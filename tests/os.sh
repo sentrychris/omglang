@@ -948,6 +948,7 @@ else
     files_out=$(tests/os/files.sh "$FILES_W" 2>&1)
     assert_contains "thousands of random changes, and all is as in the model" "ok random changes" "$files_out"
     assert_contains "and so with the tree alone" "ok random changes of the tree" "$files_out"
+    assert_contains "the next leaf fits the bounds of every block above it" "ok bounds of the next leaf" "$files_out"
     assert_contains "after a power cut at any moment there is one of the last states" "ok power cuts" "$files_out"
     assert_contains "after an error of the disk it goes on from the last of them" "ok errors of the disk" "$files_out"
     assert_contains "when there is no memory nothing is lost" "ok no memory" "$files_out"
