@@ -70,6 +70,10 @@ more than 3,000 checks. All run on pull requests that
 touch the system. Where a program calls the kernel, Linux is the
 reference: the same file runs on both and must print the same.
 
+On Windows, [a separate VirtualBox check](docs/handoff/desktop-and-commands.md#virtualbox-on-windows)
+covered importing the full desktop as an OVA, creating a user and opening
+Terminal as that user after a restart. A physical x86-64 PC remains untested.
+
 | Subsystem | Level | Evidence | Largest gap |
 | --------- | ----: | -------- | ----------- |
 | Starting from BIOS and UEFI | 4 | `os-boot` starts machines of 32 MiB to 5 GiB both ways and reads the verdict of the kernel's self-test | Not with Secure Boot |

@@ -1472,6 +1472,14 @@ fi
 qemu_src=$(cat tools/os/run-qemu.sh)
 assert_contains "tools/os/run-qemu.sh configures HD Audio (-device intel-hda)" "-device intel-hda -device hda-output" "$qemu_src"
 
+if [ -n "$OMG_WINDOWS" ]; then
+    if vbox_out=$(powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests/os/vbox.ps1 2>&1); then
+        pass "the VirtualBox launcher leaves other machines and their files alone"
+    else
+        fail "the VirtualBox launcher leaves other machines and their files alone" "$vbox_out"
+    fi
+fi
+
 # === Optional Live Hypervisor Boot Check (OMG_OS_LIVE_BOOT=1) ================
 if [ "${OMG_OS_LIVE_BOOT:-0}" = "1" ] && [ -n "$OMG_WINDOWS" ]; then
     vbox_found=0
