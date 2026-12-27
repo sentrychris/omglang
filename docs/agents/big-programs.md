@@ -747,6 +747,24 @@ writing to it (ADR 38, and its README). Things to know before you change the ker
   now. So what devices say is kept, and looked at when nothing runs any
   more (`follow` in `machine.omg`), or it goes round in circles.
 
+## Touchpads: `tools/touchpad/`
+
+`omg-touchpad`, a service that drives the touchpads of notebooks
+([its README](../../tools/touchpad/README.md),
+[decision](../adr/0044-touchpads-as-a-program.md)). Suite:
+`tests/run.sh touchpad`.
+
+- Touchpads of ELAN send one finger in each message, so a movement of two
+  fingers is several messages (`frames.omg`), and only the first of them
+  says how many there are.
+- A write of settings has the length that the description gives, with the
+  bits that mean nothing. One byte less, and a touchpad may ignore it.
+- Some do not answer at all when they have nothing to say. That is no
+  error, and buttons have to be let go meanwhile (`turn` in `pad.omg`).
+- `tests/touchpad/hurt.omg` damages descriptions at random: run it with
+  more rounds after a change to `reports.omg`.
+- No descriptions of real touchpads are in the repository.
+
 ## Reports of crashes: `tools/crash/`
 
 `omg-crash`, a service that makes a report of what the last kernel has left

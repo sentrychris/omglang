@@ -63,6 +63,13 @@ larger changes are listed; the pull requests have the rest.
 - L45. On macOS, `omg --profile` could end the program if it interrupted
   a library call. The profiler now counts that time without trying to
   read OMG's stack inside the library.
+- D2. OMG OS has a driver for the touchpads of newer notebooks, which are
+  on I2C: moving, tapping, dragging, clicking, and scrolling with two
+  fingers. It was tested with controllers and touchpads that programs
+  imitate, one of which Linux's own drivers take for a touchpad of ELAN.
+  Nobody has tried a real one yet. The command `omg-touchpad` says which
+  ones there are. Root can move the mouse from a program by writing to
+  `/dev/input/event1`.
 - A list that folds out where it has no room beside its field lies under
   the pointer at once. A click that took longer than a quarter of a second
   then chose whatever was there. Now only a pull or the next click chooses

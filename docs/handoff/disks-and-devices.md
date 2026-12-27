@@ -62,7 +62,9 @@ Nobody but the owner of a stick writes to it, and it is not a release: both were
   1,013 real ones, not with sound.
 - Firmware that ignores `\EFI\BOOT\BOOTX64.EFI` on a fixed disk; x2APIC left on; ACPI tables with
   wrong checksums or above 4 GiB; 5-level page tables left on.
-- No driver at all: touchpads on I2C, disks behind Intel RST/VMD or RAID, USB 3 hubs at their full
+- Touchpads on I2C: only tried with [imitated ones](../../tools/touchpad/README.md#trying-it).
+  `LOGS\TOUCHPAD.TXT` in the report has the description and the first messages of a real one.
+- No driver at all: disks behind Intel RST/VMD or RAID, USB 3 hubs at their full
   speed, UASP, sound over HDMI, sound over USB on EHCI, OHCI and UHCI.
 
 ## Rules that are easy to break
@@ -152,7 +154,7 @@ in `fsfree.omg`.
 ## What comes next
 
 1. A try on a real PC from the stick, and repairing what its report shows.
-2. Touchpads on I2C (needs ACPI's methods to find them; QEMU cannot imitate the controller).
+2. What real touchpads do otherwise than the imitated ones, and a page for them in the settings.
 3. Sound over USB on the older controllers (transfers that keep time: `eh_open` and the others
    refuse kind 1), and interrupts for them instead of asking a hundred times a second.
 4. USB 3 hubs, Intel VMD, updates from the network.
