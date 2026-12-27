@@ -28,6 +28,12 @@ larger changes are listed; the pull requests have the rest.
   imitates and compared with Linux's driver on the same card. A real 9461
   has joined the hotspot of a phone and the network of a building. Root
   can drive other PCI devices from a program too, by `/dev/bus/pci`.
+- The screen no longer locks at once when the clock is set forward. The
+  window server took the jump for hours without a key pressed. It now
+  measures time with a clock that nobody sets, and so do the timers of all
+  windows, which stood still when the clock was set back, the restart of
+  the program that unlocks the screen, and the wait for windows to close
+  when somebody logs out.
 - Num Lock is on when the desktop starts, so the number pad writes digits.
   It was off, and in a field for a password nobody saw that. Where the
   number pad moves the pointer it still starts off.

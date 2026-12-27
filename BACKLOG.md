@@ -108,6 +108,7 @@ server, types and clicks, and compares pictures.
 | G52 | S | open | **Files and time**: the file manager follows changes with inotify; the last step of an archive, and counting in Disk space, leave the window; `mv`, `cp`, `install`, `tar` and `zip` say it when `file_close` fails; a window for tasks at set times |
 | G53 | M | open | **Texts that are English only**: errors of TLS, the installer without a window, the password of an encrypted disk at the start, the browser's dialogs for passwords and files |
 | G54 | M | open | **Films**: AV1 on several processors, and leaving out pictures that no other one needs; AVIF photos; VP9 with 10 bits; the upper half of HE-AAC; chapters; subtitles that are pictures ([media](docs/handoff/media.md)) |
+| G55 | S | open | **Waiting by the time of day** goes wrong when somebody sets the clock. The window server, the toolkit and the locked screen go by `clock_ms()` now; `grep -rn 'time_ms()' tools/desktop tools/apps tools/login` shows who does not. Set forward, a message of the shell goes at once, a program that was asked to end is ended without its time, and the place in a song jumps; the shell and the sound server already expect that it is set back, nobody has looked at that in the reader and the applications. `clock_ms()` starts near 0 with the computer, so a 0 that means "long ago" has to change with it (`st.last` in `shell/backups.omg`) |
 | G27 | S | mostly finished | **`lex`, `yacc` and `m4`**, if somebody misses them |
 
 ## Installing

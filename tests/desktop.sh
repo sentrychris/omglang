@@ -81,6 +81,9 @@ else
 
     assert_eq "omg --check finds nothing wrong" "" \
         "$("$OMG_NATIVE" --check tools/desktop/server/server.omg 2>&1; "$OMG_NATIVE" --check tests/desktop/protocol.omg 2>&1)"
+    # The time of day jumps when the clock is set. The screen was locked by that once.
+    assert_eq "the server, its programs and their windows wait by a clock that nobody sets" "" \
+        "$(grep -n 'time_ms()' tools/desktop/server/*.omg tools/desktop/x11.omg tools/desktop/shell/lock.omg tools/ui/window.omg tools/ui/xdnd.omg)"
     dt_build server tools/desktop/server/server.omg
     dt_build echo tests/desktop/echo.omg
     dt_build protocol tests/desktop/protocol.omg
