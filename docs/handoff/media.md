@@ -58,6 +58,13 @@ and is given away needs the text as well.
 
 ## Traps
 
+**Sound in QEMU.** The first boot in `os-system` records the mix through
+`hda-output,use-timer=off` when the card offers it. QEMU 11 removed the
+option. With the codec timer on, a late WAV writer can
+lose a buffer after the card has read it. QEMU's `-trace hda_audio_overrun`
+shows when. The recording must still contain at least 95% of each pattern
+in order. The separate driver checks in `os-boot` use the default timer.
+
 **Speed of loops.** `b[o] | b[o + 1] << 8 | ... | b[o + 7] << 56` on one line becomes one load, and eight
 stores in a row one store, but only if the compiler is certain that `b` is a byte list, that
 `o` is an Int, and that no offset is negative. `tests/video/certain.omg PROGRAM PROC...` says what it is
