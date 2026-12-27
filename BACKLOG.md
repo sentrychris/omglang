@@ -44,7 +44,7 @@ If you do only one thing in a lane, do this one:
 | T | T28 | The browser runs what strangers write with all rights of the user |
 
 **Numbers.** New items take the next free one: L47, K57, D4, G55, I12, T33, P2.
-New decisions: 44.
+New decisions: 45.
 
 ## What only a person can do
 
@@ -85,7 +85,7 @@ New decisions: 44.
 | Item | Size | State | What, and when it is done |
 | ---- | ---- | ----- | ------------------------- |
 | K50 | M | the first chip is finished | **Wi-Fi, faster and with more chips.** 802.11n with block acknowledgement (now 54 Mbit/s at most), then RTL8188EU, AR9271 or MT7612U, and lower rights for the service ([decision](docs/adr/0037-wifi-as-a-program.md)) |
-| D2 | M | open | **Touchpads on I2C**, which most notebooks have. Needs ACPI's methods to find them; QEMU cannot imitate the controller |
+| D2 | S | the driver is finished | **Touchpads on I2C**, which most notebooks have ([guide](tools/touchpad/README.md)). Nobody has tried it with a real one. Then: a page in the settings for what `/etc/touchpad.toml` says, scrolling to the sides, controllers of other makers, touch screens |
 | D3 | M | open | **USB that is still missing**: hubs of USB 3 at their speed, UASP, sound on controllers from before xHCI, recording. And disks behind Intel's VMD |
 
 ## Desktop
