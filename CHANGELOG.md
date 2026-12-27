@@ -6,6 +6,9 @@ larger changes are listed; the pull requests have the rest.
 
 ## Unreleased
 
+- On Windows, `run-vbox.ps1` leaves a VirtualBox machine with the chosen
+  name alone. Start it again in VirtualBox Manager or use `-VmName` to
+  give a new machine a different name. Headless tests pick a fresh name.
 - A shell that asked for its size as soon as it started could see zero
   rows and zero columns. Terminal and `admin` now set the size before
   the program starts.

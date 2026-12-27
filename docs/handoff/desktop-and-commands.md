@@ -6,11 +6,23 @@ State on 2026-12-27. The guides beside the programs say how things work:
 [commands](../../tools/unix/README.md), [shell](../../tools/shell/README.md),
 [help](../../tools/help/README.md). Here is what they do not say.
 
+## VirtualBox on Windows
+
+On 2026-12-27 a full desktop disk from `d4981ac7` went into an OVA
+before its first boot. VirtualBox 7.2.8 imported it on Windows. On the
+imported copy, create a user, shut down with the ACPI power button and
+start it again. Open Terminal from the launcher and check `whoami` and
+`pwd`. Both gave the saved user and home directory after the restart.
+This used BIOS, one CPU, 2 GiB of RAM, VBoxVGA and a 2 GiB SATA disk.
+
+For a VHD, [the Windows launcher](../../tools/os/README.md#2-boot-in-oracle-virtualbox-windows)
+keeps interactive machines. Use a fresh name for each new one. The
+optional live check in `tests/os.sh` uses a temporary VM and a small
+console disk. It does not exercise account creation.
+
 ## What nobody has tried
 
-- Anything of this on a real computer. Seen in QEMU, partly in VirtualBox
-  without hardware virtualization: with it, or on Windows, VirtualBox was
-  never tried.
+- The desktop on a physical x86-64 computer.
 - A real keyboard, and any keyboard layout by somebody who writes with it.
 - The battery and disk warnings, sleep and the locked screen on waking on a real laptop.
 - Real printers for PDF pages; they were sent to made-up printers only.

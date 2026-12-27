@@ -62,13 +62,26 @@ Both programs run on OMG OS too: `omg tools/os/build_os.omg` there makes a disk 
 
 ### 2. Boot in Oracle VirtualBox (Windows)
 
-Launch an interactive graphical VM (`128 MiB` RAM, VBoxVGA, PS/2 keyboard/mouse, PIIX4 IDE, and **Sound Blaster 16** hardware audio via `--audio-controller sb16`):
+If you have an **OVA**, choose **File → Import Appliance** in VirtualBox,
+select the file and start the imported machine. An unused full desktop disk
+asks who will use the computer. Create your account there.
+
+If you have a **VHD**, the launcher makes a VM with 512 MiB of RAM, VBoxVGA,
+a PS/2 keyboard and mouse, PIIX4 IDE and Sound Blaster 16 audio.
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File tools/os/run-vbox.ps1 -VhdPath omgos.vhd
 ```
 
-Run an automated headless boot verification capturing COM1 serial telemetry and a framebuffer PNG screenshot (uses `--audio-driver null` with `--audio-controller sb16` so SB16 ISA DMA IRQs remain live in headless mode, and automatically powers off and unregisters the temporary VM without touching `omgos.vhd`):
+The machine stays in VirtualBox Manager as `OMG-OS-Live`. Start it there
+next time. To run another disk, use `-VmName` with a new name. The launcher
+leaves an existing machine alone.
+
+For a boot check, `-Headless` gives the temporary VM a unique name by
+default. It records the serial output and a screenshot with the options
+below, then removes the VM and keeps the disk. Choose unused filenames
+for both outputs. The guest can write to the disk, so use a copy if
+you need to preserve its contents.
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File tools/os/run-vbox.ps1 `

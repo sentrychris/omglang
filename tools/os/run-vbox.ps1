@@ -73,60 +73,55 @@ function Get-VmState {
     return "unknown"
 }
 
-function Remove-VmAndCloseMedium {
-    param([string]$VBoxExe, [string]$Name, [string]$AbsVhd)
-    $state = Get-VmState -VBoxExe $VBoxExe -Name $Name
+function Remove-LaunchVm {
+    param([string]$VBoxExe, [string]$Uuid, $PreviousDisks)
+    $state = Get-VmState -VBoxExe $VBoxExe -Name $Uuid
     if ($state -ne "missing") {
         if ($state -eq "running" -or $state -eq "paused" -or $state -eq "starting") {
-            Invoke-VBox -VBoxExe $VBoxExe -VBoxArgs @("controlvm", $Name, "poweroff") -IgnoreError | Out-Null
+            Invoke-VBox -VBoxExe $VBoxExe -VBoxArgs @("controlvm", $Uuid, "poweroff") -IgnoreError | Out-Null
             for ($i = 0; $i -lt 30; $i++) {
                 Start-Sleep -Milliseconds 250
-                $st = Get-VmState -VBoxExe $VBoxExe -Name $Name
+                $st = Get-VmState -VBoxExe $VBoxExe -Name $Uuid
                 if ($st -eq "poweroff" -or $st -eq "aborted" -or $st -eq "missing") {
                     break
                 }
             }
         }
-        # Detach disk BEFORE unregistervm --delete so the external .vhd file is NEVER deleted!
-        $detached = $false
-        $normVhd = if ($AbsVhd) { $AbsVhd.Replace('\', '/').ToLowerInvariant() } else { "" }
-        for ($attempt = 0; $attempt -lt 5; $attempt++) {
-            $res = Invoke-VBox -VBoxExe $VBoxExe -VBoxArgs @(
-                "storageattach", $Name,
-                "--storagectl", "IDE",
-                "--port", "0", "--device", "0",
-                "--type", "hdd",
-                "--medium", "none"
-            ) -IgnoreError
-            $info = Invoke-VBox -VBoxExe $VBoxExe -VBoxArgs @("showvminfo", $Name, "--machinereadable") -IgnoreError
-            $detachOk = ($res.Code -eq 0) -or ($res.Output -match 'No storage device attached')
-            if ($detachOk -and $info.Code -eq 0) {
-                $stillRefsVhd = $false
-                if ($normVhd) {
-                    $normOut = $info.Output.Replace('\', '/').ToLowerInvariant()
-                    if ($normOut.Contains($normVhd)) {
-                        $stillRefsVhd = $true
-                    }
+        # Only delete a VM if we know its disk is detached. Machine-readable
+        # paths have escaped backslashes. Check the slot and UUID directly.
+        $detached = $null -eq $PreviousDisks
+        $newDisk = $null
+        if (!$detached) {
+            $info = Invoke-VBox -VBoxExe $VBoxExe -VBoxArgs @("showvminfo", $Uuid, "--machinereadable") -IgnoreError
+            if ($info.Code -eq 0 -and $info.Output -match '(?m)^"IDE-ImageUUID-0-0"="([0-9a-f-]{36})"\r?$') {
+                $diskId = $Matches[1]
+                if ($PreviousDisks.Output -notmatch [regex]::Escape($diskId)) {
+                    $newDisk = $diskId
                 }
-                if ($info.Output -match '(?m)^"IDE-0-0"="[^"]+\.vhd"$') {
-                    $stillRefsVhd = $true
-                }
-                if (-not $stillRefsVhd) {
+            }
+            for ($attempt = 0; $attempt -lt 5; $attempt++) {
+                Invoke-VBox -VBoxExe $VBoxExe -VBoxArgs @(
+                    "storageattach", $Uuid, "--storagectl", "IDE", "--port", "0",
+                    "--device", "0", "--type", "hdd", "--medium", "none"
+                ) -IgnoreError | Out-Null
+                $info = Invoke-VBox -VBoxExe $VBoxExe -VBoxArgs @("showvminfo", $Uuid, "--machinereadable") -IgnoreError
+                if ($info.Code -eq 0 -and $info.Output -match '(?m)^"IDE-0-0"="none"\r?$' -and
+                    $info.Output -notmatch '-ImageUUID-') {
                     $detached = $true
                     break
                 }
+                Start-Sleep -Milliseconds 250
             }
-            Start-Sleep -Milliseconds 250
         }
         if ($detached) {
-            Invoke-VBox -VBoxExe $VBoxExe -VBoxArgs @("unregistervm", $Name, "--delete") -IgnoreError | Out-Null
+            Invoke-VBox -VBoxExe $VBoxExe -VBoxArgs @("unregistervm", $Uuid, "--delete") | Out-Null
+            if ($newDisk) {
+                Invoke-VBox -VBoxExe $VBoxExe -VBoxArgs @("closemedium", "disk", $newDisk) -IgnoreError | Out-Null
+            }
         } else {
-            Write-Warning "Failed to confirm VHD detach from VM '$Name'; unregistering WITHOUT --delete to protect '$AbsVhd'."
-            Invoke-VBox -VBoxExe $VBoxExe -VBoxArgs @("unregistervm", $Name) -IgnoreError | Out-Null
+            Write-Warning "Cannot confirm that the disk was detached. Keeping the files for VM '$Uuid'."
+            Invoke-VBox -VBoxExe $VBoxExe -VBoxArgs @("unregistervm", $Uuid) | Out-Null
         }
-    }
-    if ($AbsVhd) {
-        Invoke-VBox -VBoxExe $VBoxExe -VBoxArgs @("closemedium", "disk", $AbsVhd) -IgnoreError | Out-Null
     }
 }
 
@@ -145,15 +140,15 @@ function Resolve-OutPath {
 
 function Resolve-VhdPath {
     param([string]$PathStr)
-    if (Test-Path $PathStr) {
-        return (Resolve-Path $PathStr).Path
+    if (Test-Path -LiteralPath $PathStr -PathType Leaf) {
+        return (Resolve-Path -LiteralPath $PathStr).Path
     }
     if (-not [System.IO.Path]::IsPathRooted($PathStr)) {
         $repoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
         foreach ($base in @($repoRoot, $PSScriptRoot)) {
             $cand = Join-Path $base $PathStr
-            if (Test-Path $cand) {
-                return (Resolve-Path $cand).Path
+            if (Test-Path -LiteralPath $cand -PathType Leaf) {
+                return (Resolve-Path -LiteralPath $cand).Path
             }
         }
     }
@@ -162,28 +157,37 @@ function Resolve-VhdPath {
 
 $vbox = Find-VBoxManage
 $absVhd = Resolve-VhdPath $VhdPath
+$vmId = [guid]::NewGuid().ToString()
+# An interactive VM is kept after the launcher exits. Its name alone
+# never gives a later invocation permission to stop or replace it.
+if ($Headless -and !$PSBoundParameters.ContainsKey("VmName")) {
+    $VmName = "OMG-OS-Test-$vmId"
+}
+if ((Get-VmState -VBoxExe $vbox -Name $VmName) -ne "missing") {
+    throw "VirtualBox already has a VM named '$VmName'. Start it in VirtualBox Manager or choose a different -VmName."
+}
 $absSerial = Resolve-OutPath $SerialLog
 $absShot = Resolve-OutPath $Screenshot
-
-if ($absSerial -and (Test-Path $absSerial)) {
-    Remove-Item -Path $absSerial -Force
+if ($absShot -and $absSerial -eq $absShot) {
+    throw "Use different paths for the serial log and screenshot."
 }
-if ($absShot -and (Test-Path $absShot)) {
-    Remove-Item -Path $absShot -Force
+foreach ($path in @($absSerial, $absShot)) {
+    if ($path -and (Test-Path -LiteralPath $path)) {
+        throw "Output already exists. Choose an unused path instead of '$path'."
+    }
 }
 
-# Clean any stale VM/medium registration first.
-Remove-VmAndCloseMedium -VBoxExe $vbox -Name $VmName -AbsVhd $absVhd
-
-# Create fresh 64-bit OMG-OS VM.
-Invoke-VBox -VBoxExe $vbox -VBoxArgs @("createvm", "--name", $VmName, "--ostype", "Other_64", "--register") | Out-Null
-$vmCreated = $true
+# Only a successful create gives us a VM to clean up. Use its UUID even
+# if the name changes or another VM gets the same name in the meantime.
+Invoke-VBox -VBoxExe $vbox -VBoxArgs @("createvm", "--name", $VmName, "--uuid", $vmId, "--ostype", "Other_64", "--register") | Out-Null
+$keepVm = $false
+$previousDisks = $null
 
 try {
     $audioDriver = if ($Headless) { "null" } else { "default" }
 
     Invoke-VBox -VBoxExe $vbox -VBoxArgs @(
-        "modifyvm", $VmName,
+        "modifyvm", $vmId,
         "--memory", "512",
         "--vram", "16",
         "--graphicscontroller", "vboxvga",
@@ -204,15 +208,18 @@ try {
 
     if ($absSerial) {
         Invoke-VBox -VBoxExe $vbox -VBoxArgs @(
-            "modifyvm", $VmName,
+            "modifyvm", $vmId,
             "--uart1", "0x3F8", "4",
             "--uartmode1", "file", $absSerial
         ) | Out-Null
     }
 
-    Invoke-VBox -VBoxExe $vbox -VBoxArgs @("storagectl", $VmName, "--name", "IDE", "--add", "ide", "--controller", "PIIX4") | Out-Null
+    Invoke-VBox -VBoxExe $vbox -VBoxArgs @("storagectl", $vmId, "--name", "IDE", "--add", "ide", "--controller", "PIIX4") | Out-Null
+    # A failed command may already have attached the disk. Remember which
+    # disks were registered before it so cleanup leaves those alone.
+    $previousDisks = Invoke-VBox -VBoxExe $vbox -VBoxArgs @("list", "hdds")
     Invoke-VBox -VBoxExe $vbox -VBoxArgs @(
-        "storageattach", $VmName,
+        "storageattach", $vmId,
         "--storagectl", "IDE",
         "--port", "0", "--device", "0",
         "--type", "hdd",
@@ -221,17 +228,17 @@ try {
 
     if (-not $Headless) {
         Write-Host "Starting VirtualBox GUI for '$VmName' ($absVhd)..."
-        Invoke-VBox -VBoxExe $vbox -VBoxArgs @("startvm", $VmName, "--type", "gui") | Out-Null
-        $vmCreated = $false   # Keep interactive VM alive!
+        Invoke-VBox -VBoxExe $vbox -VBoxArgs @("startvm", $vmId, "--type", "gui") | Out-Null
+        $keepVm = $true
         exit 0
     }
 
     Write-Host "Starting VirtualBox headless VM '$VmName' ($absVhd) for up to ${WaitSec}s..."
-    Invoke-VBox -VBoxExe $vbox -VBoxArgs @("startvm", $VmName, "--type", "headless") | Out-Null
+    Invoke-VBox -VBoxExe $vbox -VBoxArgs @("startvm", $vmId, "--type", "headless") | Out-Null
 
     $deadline = (Get-Date).AddSeconds($WaitSec)
     while ((Get-Date) -lt $deadline) {
-        $st = Get-VmState -VBoxExe $vbox -Name $VmName
+        $st = Get-VmState -VBoxExe $vbox -Name $vmId
         if ($st -eq "poweroff" -or $st -eq "aborted") {
             Write-Host "VM '$VmName' exited cleanly (state=$st)."
             break
@@ -239,15 +246,15 @@ try {
         Start-Sleep -Milliseconds 300
     }
 
-    $stateNow = Get-VmState -VBoxExe $vbox -Name $VmName
+    $stateNow = Get-VmState -VBoxExe $vbox -Name $vmId
     if ($absShot -and $stateNow -eq "running") {
-        Invoke-VBox -VBoxExe $vbox -VBoxArgs @("controlvm", $VmName, "screenshotpng", $absShot) | Out-Null
+        Invoke-VBox -VBoxExe $vbox -VBoxArgs @("controlvm", $vmId, "screenshotpng", $absShot) | Out-Null
         Write-Host "Captured framebuffer screenshot: $absShot"
     } elseif ($absShot) {
         Write-Warning "Skipping screenshot because VM '$VmName' is in state '$stateNow'."
     }
 } finally {
-    if ($Headless -and $vmCreated) {
-        Remove-VmAndCloseMedium -VBoxExe $vbox -Name $VmName -AbsVhd $absVhd
+    if (!$keepVm) {
+        Remove-LaunchVm -VBoxExe $vbox -Uuid $vmId -PreviousDisks $previousDisks
     }
 }
