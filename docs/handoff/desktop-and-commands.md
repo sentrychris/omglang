@@ -81,6 +81,9 @@ State on 2026-12-26. The guides beside the programs say how things work:
   GNU's commands of the machine too. For the shell, `tests/shell/compare.omg
   random` against dash; for vi, `tests/vi/compare.py` against vim; for git,
   `tests/git.sh --system`.
+- In the zip test, create the time marker by redirection. `touch` writes
+  the clock time, which can be ahead of the timestamp Linux assigns a
+  directory created a moment later. Keep checking all six times.
 - `file_close` raises an error when the last bytes did not arrive. `mv`, `cp`,
   `install`, `tar` and `zip` were not looked through for that yet.
 - Never start a suite with `&` from a script: what it starts then ignores
