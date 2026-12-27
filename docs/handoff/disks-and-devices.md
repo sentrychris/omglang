@@ -65,7 +65,7 @@ with Secure Boot off. What its owner said in the window "First try", and what th
 | Processor, memory | 8 of 8 cores, 15 GiB. The old 8254 timer counts wrongly and is not used |
 | Screen | 1920 x 1080, as the firmware set it. The graphics card's own speed is not used |
 | Keyboard | Works |
-| Touchpad | ELAN1200 (04F3:309F) on Intel's I2C controller 00:15.1: moving, clicks left and right, dragging. Scrolling is not in the report. The firmware had given the controller no place in memory, so the driver chose one |
+| Touchpad | ELAN1200 (04F3:309F) on Intel's I2C controller 00:15.1: moving, clicks left and right, dragging, and scrolling with two fingers. The firmware had given the controller no place in memory, so the driver chose one |
 | Wi-Fi | Intel Wireless-AC 9461 (kind 351): joined a phone's hotspot (2.4 GHz) and a building's network (5 GHz, channel 52), both with WPA2. The speed was not measured |
 | Clock | 360 days slow after the start, right once the network was there |
 | Sound | Left and right heard, codec 10EC0897 |
@@ -176,7 +176,7 @@ in `fsfree.omg`.
 ## What comes next
 
 1. Installing on a real PC, and tries from the stick on others.
-2. Touchpads of other makers, scrolling on the real one, and a page for them in the settings.
+2. Touchpads of other makers, and a page for them in the settings.
 3. Sound over USB on the older controllers (transfers that keep time: `eh_open` and the others
    refuse kind 1), and interrupts for them instead of asking a hundred times a second.
 4. USB 3 hubs, Intel VMD, updates from the network.

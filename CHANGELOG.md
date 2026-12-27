@@ -66,9 +66,9 @@ larger changes are listed; the pull requests have the rest.
   on I2C: moving, tapping, dragging, clicking, and scrolling with two
   fingers. It was tested with controllers and touchpads that programs
   imitate, one of which Linux's own drivers take for a touchpad of ELAN.
-  A real one, the ELAN1200 of an Asus X1500E, moves, clicks and drags. The
-  command `omg-touchpad` says which ones there are. Root can move the mouse from a program by writing to
-  `/dev/input/event1`.
+  A real one, the ELAN1200 of an Asus X1500E, moves, clicks, drags and
+  scrolls. The command `omg-touchpad` says which ones there are. Root can
+  move the mouse from a program by writing to `/dev/input/event1`.
 - A list that folds out where it has no room beside its field lies under
   the pointer at once. A click that took longer than a quarter of a second
   then chose whatever was there. Now only a pull or the next click chooses

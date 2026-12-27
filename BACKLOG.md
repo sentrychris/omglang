@@ -85,7 +85,7 @@ New decisions: 45.
 | Item | Size | State | What, and when it is done |
 | ---- | ---- | ----- | ------------------------- |
 | K50 | M | the first chip is finished | **Wi-Fi, faster and with more chips.** 802.11n with block acknowledgement (now 54 Mbit/s at most), then RTL8188EU, AR9271 or MT7612U, and lower rights for the service ([decision](docs/adr/0037-wifi-as-a-program.md)) |
-| D2 | S | the driver is finished | **Touchpads on I2C**, which most notebooks have ([guide](tools/touchpad/README.md)). One real one works, an ELAN1200; whether it scrolls there was not recorded. Then: a page in the settings for what `/etc/touchpad.toml` says, scrolling to the sides, controllers of other makers, touch screens |
+| D2 | S | the driver is finished | **Touchpads on I2C**, which most notebooks have ([guide](tools/touchpad/README.md)). One real one works, an ELAN1200. Then: a page in the settings for what `/etc/touchpad.toml` says, scrolling to the sides, controllers of other makers, touch screens |
 | D3 | M | open | **USB that is still missing**: hubs of USB 3 at their speed, UASP, sound on controllers from before xHCI, recording. And disks behind Intel's VMD |
 
 ## Desktop
