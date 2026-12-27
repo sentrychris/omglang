@@ -21,6 +21,8 @@ passed on its second attempt. For a failure on a different host, see the
 For the work since then see [errors in the standard library](handoff/language.md),
 [sleep and the lock screen](handoff/desktop-and-commands.md) and
 [unplugging a phone](handoff/disks-and-devices.md).
+Investigate [the OMGFS warning at startup](handoff/disks-and-devices.md#a-damaged-tree-at-startup)
+first in the kernel lane (K54). It happened once in QEMU and remains unexplained.
 
 After the handoff, L44 put the error kinds of ADR 42 to use in the
 standard library and the tools. See [the language handoff](handoff/language.md)

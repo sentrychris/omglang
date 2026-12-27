@@ -48,7 +48,10 @@ command: use it for programs that wait for others.
 What a suite writes is deleted at the end. With `OMG_TEST_LOGS=DIR` the logs
 of those that fail are copied to `DIR` first, for OMG OS what each machine said
 on its serial line. CI keeps them for two weeks: `os-boot-logs-1` on the page of
-the run.
+the run. If the ordinary update reports a filesystem warning or fails a disk
+check, `os-boot/` also holds the [two test disks](../docs/handoff/disks-and-devices.md#a-damaged-tree-at-startup)
+`update-before.img.gz` and `update-after.img.gz`. CI puts `update-good.log`
+beside them. When running just one suite, look for the log under `alone/`.
 
 ### Tests of OMG OS on a crowded computer
 

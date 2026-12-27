@@ -2399,6 +2399,38 @@ osb_update_repair() {
     fi
 }
 
+# The first error can come while init makes the accounts, long before a
+# command fails. Look through both boots and check the disks with QEMU gone.
+osb_check_update_disks() {
+    local log="$OSB_W/update-good.log" first phase disk report dest
+    local failures=$FAIL_COUNT
+    if [ ! -s "$log" ] || ! first=$(awk '/^\[FS\] / { sub(/\r$/, ""); print; exit }' "$log"); then
+        fail "read the serial log of the ordinary update" "$log"
+    elif [ -n "$first" ]; then
+        fail "no filesystem warning in either boot of the ordinary update" "$first"
+    else
+        pass "no filesystem warning in either boot of the ordinary update"
+    fi
+    for phase in before after; do
+        disk="$OSB_W/update/disk.img"
+        if [ "$phase" = after ]; then disk="$OSB_W/update/good.img"; fi
+        if report=$("$OSB_W/image" check "$disk" 2>&1) && [[ "$report" == *", 0 problems" ]]; then
+            pass "the filesystem is sound $phase the ordinary update"
+        else
+            fail "the filesystem is sound $phase the ordinary update" "$report"
+        fi
+    done
+
+    # Only these two test disks. The directory also holds the signing key.
+    if [ "$FAIL_COUNT" -gt "$failures" ] && [ -n "${OMG_TEST_LOGS:-}" ]; then
+        dest="$OMG_TEST_LOGS/os-boot"
+        mkdir -p "$dest" &&
+            gzip -1c "$OSB_W/update/disk.img" > "$dest/update-before.img.gz" &&
+            gzip -1c "$OSB_W/update/good.img" > "$dest/update-after.img.gz" ||
+            echo "Could not save both update disks in $dest" >&2
+    fi
+}
+
 osb_part_update() {
 section "OMG-OS: updates that can be undone"
 osb_d="$OSB_W/update"
@@ -2436,6 +2468,7 @@ osb_update_crash > "$OSB_W/update-crash.res" &
 if [ -n "$osb_ovmf" ]; then osb_update_dead > "$OSB_W/update-dead.res"; fi
 osb_update_repair > "$OSB_W/update-repair.res"
 wait
+osb_check_update_disks
 osb_report update-good 8
 osb_report update-crash 6
 osb_report update-cut 7

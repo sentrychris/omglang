@@ -100,6 +100,35 @@ Nobody but the owner of a stick writes to it, and it is not a release: both were
 - Printers say no with HTTP 200, and scanners with 409, which means busy or no paper: ask for the
   state. One cable has a few lanes, and nobody can hang up on it (`tools/print/usb/lane.omg`).
 
+## A damaged tree at startup
+
+K54 is open. On 2026-12-27 [one QEMU run on `3acc266d`](https://github.com/sentrychris/omglang/actions/runs/52039075096/job/160903314135)
+reported keys outside the range of a tree block nine times before init failed to open
+`/etc/group.new`. Neither service had started. Later the kernel could not finish writing
+the tree and stopped writes. Only **after reboot** did it report that blocks being given
+back were free already. Start with the first warning in `update-good.log`.
+
+Other guests started from copies of the same image without that warning. Only the logs
+survived. Three fresh runs of the update tests passed locally. Another 280 boots from
+snapshots of one fresh image reached `init: update: done` without the warning, 160 of
+them with pauses in QEMU. Those boots only tested startup. The cause is unknown.
+
+```sh
+OMG_TEST_LOGS="$PWD/machine-logs" OS_BOOT=update OMG_OS_REQUIRE_QEMU=1 tests/run.sh os-boot
+```
+
+This command saves the serial log under `machine-logs/alone/` on failure.
+CI puts it under `machine-logs/os-boot/`. On a filesystem warning or a failed disk
+check, both runs save the disks under `machine-logs/os-boot/`.
+`update-before.img.gz` holds the unbooted test disk and `update-after.img.gz` the
+copy used by the ordinary update, after QEMU stopped. Unpack each to a separate
+file and run `bin/omg tools/os/image.omg check FILE`. Keep the originals. Boot
+copies of the first one with the options in `osb_updating` and `osb_sata` in
+[`tests/os-boot.sh`](../../tests/os-boot.sh). Compare the child bounds in
+`tree_down` and `tree_next_leaf` with the contents of the block. Check which tree
+`fs_reap_one` and `tree_write` were working on before looking at the later error
+in `fsfree.omg`.
+
 ## Traps in tests
 
 - A disk started from UEFI in QEMU: give the variables a writable copy as pflash. With `-bios`
