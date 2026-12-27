@@ -146,6 +146,23 @@ survived. Three fresh runs of the update tests passed locally. Another 280 boots
 snapshots of one fresh image reached `init: update: done` without the warning, 160 of
 them with pauses in QEMU. Those boots only tested startup. The cause is unknown.
 
+There is a separate way to get a wrong answer from a damaged tree. In a tree
+with leaves `[10, 20]` and `[30, 40]`, move their separator from 30 to 40.
+Before the fix, a seek for 35 returned 30. Going straight to the same leaf
+reported damage. We have no evidence that the update guest had this fault.
+
+Both ways into a leaf now check its first and last keys against every block
+above it. [The tree tests](../../tests/os/tree.omg) change one separator,
+commit the tree with valid checksums, close it and open it again. They cover
+both bounds, including a bound that only the grandparent supplies.
+
+On the first range error outside the self-test, find the lines starting
+with `[FS] Tree` in the serial log. `descent` means a lookup from the root.
+`after` gives the last key of the previous leaf. Read down from the root,
+matching each child number to the next block and its header. Compare the
+owner, commit and changed flags, then check the leaf against every `low`
+(inclusive) and `high` (exclusive). A key is shown as file number/place.
+
 ```sh
 OMG_TEST_LOGS="$PWD/machine-logs" OS_BOOT=update OMG_OS_REQUIRE_QEMU=1 tests/run.sh os-boot
 ```
@@ -157,8 +174,8 @@ check, both runs save the disks under `machine-logs/os-boot/`.
 copy used by the ordinary update, after QEMU stopped. Unpack each to a separate
 file and run `bin/omg tools/os/image.omg check FILE`. Keep the originals. Boot
 copies of the first one with the options in `osb_updating` and `osb_sata` in
-[`tests/os-boot.sh`](../../tests/os-boot.sh). Compare the child bounds in
-`tree_down` and `tree_next_leaf` with the contents of the block. Check which tree
+[`tests/os-boot.sh`](../../tests/os-boot.sh). Compare the bounds in the log
+with the contents of the blocks. Check which tree
 `fs_reap_one` and `tree_write` were working on before looking at the later error
 in `fsfree.omg`.
 

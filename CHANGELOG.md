@@ -46,6 +46,9 @@ larger changes are listed; the pull requests have the rest.
 - A Wi-Fi network that hides its name could be joined once and was not
   found again, when the answer to the question for its name was the last
   thing the computer had heard of it.
+- On a damaged OMGFS volume, a search that crossed into another block
+  could return an entry before the requested key. It now reports a disk
+  error and records the path through the tree on the first such failure.
 - On Windows, `run-vbox.ps1` leaves a VirtualBox machine with the chosen
   name alone. Start it again in VirtualBox Manager or use `-VmName` to
   give a new machine a different name. Headless tests pick a fresh name.
