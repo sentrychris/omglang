@@ -16,7 +16,7 @@ mkdir -p "$WF_W"
 
 section "Wi-Fi: ciphers and keys"
 
-for wf_p in vectors networks serving point; do
+for wf_p in vectors networks intel serving point; do
     build_for_test "tests/wifi/$wf_p.omg" "$WF_W/$wf_p" > "$WF_W/$wf_p.log" 2>&1 || fail "$wf_p.omg builds" "$(tail -n 5 "$WF_W/$wf_p.log")"
 done
 build_for_test tools/wifi/wifi.omg "$WF_W/omg-wifi" > "$WF_W/omg-wifi.log" 2>&1 || fail "omg-wifi builds" "$(tail -n 5 "$WF_W/omg-wifi.log")"
@@ -35,18 +35,35 @@ assert_eq "that for the MT7601U is as its maker gave it away" \
     "4511b1d840e22aea2bf5fdca419c91c0d94cbfb291b9ac4f8be6d9100d1a7046" "$(wf_sum tools/wifi/firmware/mt7601u.bin)"
 assert_eq "and so is its licence" \
     "8568352b57f3574f9d5b2753cdb7c6e5eb2b79e82fbb9c9ba6566947467ef508" "$(wf_sum tools/wifi/firmware/mt7601u-LICENSE.txt)"
+WF_INTEL=tools/wifi/firmware/iwlwifi-QuZ-a0-jf-b0-77.ucode
+assert_eq "that for Intel's cards too" "6b9013d1c9987042ad6a62e28a8e142c8a1f0348d783176a290be549d8902262" "$(wf_sum "$WF_INTEL")"
+assert_eq "with its licence" "16d5040c7cf851fc693b7542e20870935b99802533ea1bfd231c377a2305e5c5" "$(wf_sum tools/wifi/firmware/iwlwifi-LICENSE.txt)"
+
+# Each has a clock of its own, so they do not disturb each other.
+"$WF_W/networks" "$WF_W/known.json" > "$WF_W/networks.raw" 2>&1 &
+"$WF_W/networks" "$WF_W/known-intel.json" "$WF_INTEL" > "$WF_W/networks-intel.raw" 2>&1 &
+"$WF_W/intel" "$WF_INTEL" > "$WF_W/intel.raw" 2>&1 &
+wait
+# wf_compare <name>: a part of the output for each situation.
+wf_part() { awk -v name="--- $1" '$0 == name { on = 1; next } /^--- / { on = 0 } on' "$2"; }
+wf_compare() {
+    local name
+    tr -d '\r' < "$WF_W/$1.raw" > "$WF_W/$1.out"
+    # Windows has no permissions of this kind, and says 0666 of every file.
+    if [ -n "$OMG_WINDOWS" ]; then sed -i 's/permissions 438$/permissions 384/' "$WF_W/$1.out"; fi
+    while IFS= read -r name; do
+        assert_eq "$name" "$(wf_part "$name" "tests/wifi/$1.expected")" "$(wf_part "$name" "$WF_W/$1.out")"
+    done < <(sed -n 's/^--- //p' "tests/wifi/$1.expected")
+    assert_eq "and nothing else happens" "" "$(diff <(grep '^---' "tests/wifi/$1.expected") <(grep '^---' "$WF_W/$1.out"))"
+}
 
 section "Wi-Fi: into networks, out of them, and back"
+wf_compare networks
 
-"$WF_W/networks" "$WF_W/known.json" 2>&1 | tr -d '\r' > "$WF_W/networks.out"
-# Windows has no permissions of this kind, and says 0666 of every file.
-if [ -n "$OMG_WINDOWS" ]; then sed -i 's/permissions 438$/permissions 384/' "$WF_W/networks.out"; fi
-# A part of the output for each situation.
-wf_part() { awk -v name="--- $1" '$0 == name { on = 1; next } /^--- / { on = 0 } on' "$2"; }
-while IFS= read -r wf_name; do
-    assert_eq "$wf_name" "$(wf_part "$wf_name" tests/wifi/networks.expected)" "$(wf_part "$wf_name" "$WF_W/networks.out")"
-done < <(sed -n 's/^--- //p' tests/wifi/networks.expected)
-assert_eq "and nothing else happens" "" "$(diff <(grep '^---' tests/wifi/networks.expected) <(grep '^---' "$WF_W/networks.out"))"
+# The driver for Intel's cards, and a card that looks for networks by itself.
+section "Wi-Fi: the same with a card inside the computer"
+wf_compare networks-intel
+wf_compare intel
 
 if [ "$(omg_default_target)" != windows-x64 ]; then
 section "Wi-Fi: the service and the command"
