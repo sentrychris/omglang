@@ -54,9 +54,14 @@ The window "First try" goes through all of it: screen, keyboard, touchpad, sound
 network, USB, battery, programs, switching off. A mouse with a cable is good to
 have, because the touchpads of most newer laptops do not work yet.
 
-Not supported yet: Wi-Fi, Bluetooth, the touchpads of most newer laptops, touch
-screens, cameras, fingerprints, sound over HDMI, the graphics card's own speed,
-and disks behind Intel's RST or VMD.
+Wi-Fi works with few cards, and nobody has tried it with a real one before: the
+Intel Wireless-AC 9461, 9462 and 9560 in laptops with an 11th-generation Intel
+processor. Without a mouse: press the logo key, type wi-fi, press Enter, go down
+to Network, and from there with Tab to the list of networks.
+
+Not supported yet: other Wi-Fi, Bluetooth, the touchpads of most newer laptops,
+touch screens, cameras, fingerprints, sound over HDMI, the graphics card's own
+speed, and disks behind Intel's RST or VMD.
 
 
 What is on this stick
