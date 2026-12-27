@@ -417,7 +417,8 @@ assert_eq "what is done at a set time is done as her" "    ada
     not who there is" "$(oss_file var/log/cron/ada.log | sed -n '/job 1/,/^[0-9]/p' | grep '^ ')"
 assert_eq "that goes on when she logs out, and nothing else does" "still there; a minute; /bin/sh" \
     "$(oss_file home/ada/still); $(oss_file home/ada/minutes | head -n 1); $(oss_file check/left | awk '$2 != "sleep" { print $2 }' | sort -u | tr '\n' ' ' | sed 's/ $//')"
-# The rules, not how often each was used: QEMU lets in what this network says.
+# The host network can send packets during the test. Remove just the
+# optional hit count that firewall prints after a numbered rule.
 assert_eq "nobody can call it, until somebody may" "  1  in allow ping from network
   2  in allow udp 5353 from network
   3  in refuse
@@ -426,7 +427,7 @@ What no rule is about is allowed.
   2  in allow ping from network
   3  in allow udp 5353 from network
   4  in refuse
-What no rule is about is allowed." "$(oss_file check/firewall)"
+What no rule is about is allowed." "$(oss_file check/firewall | sed -E '/^ *[0-9]+  /s/  +(once|[0-9]+ times)$//')"
 assert_contains "the time service says that the clock is right" "The clock is right, to within" "$(oss_file check/time)"
 oss_now=$((oss_now - $(oss_file check/now)))
 assert_eq "and it is, although it was a day slow at the start" "yes" "$([ "${oss_now#-}" -lt 60 ] && echo yes || echo "$oss_now s off")"
