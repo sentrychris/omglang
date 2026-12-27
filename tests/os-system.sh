@@ -112,10 +112,11 @@ assert_eq "the disk is built" "0" "$?"
 [ -e "$OSS_W/os.img" ] || { echo "$oss_said" | tail -n 20; kill "$OSS_PRINTER"; end_suite; }
 # Where a program or a file of others is, the licence that lets us give it away has to be too.
 for path in tools/wifi/firmware/mt7601u.bin:usr/lib/firmware/mt7601u.bin tools/wifi/firmware/mt7601u-LICENSE.txt:usr/lib/firmware/mt7601u-LICENSE.txt \
+    tools/wifi/firmware/iwlwifi-QuZ-a0-jf-b0-77.ucode:usr/lib/firmware/iwlwifi-QuZ-a0-jf-b0-77.ucode tools/wifi/firmware/iwlwifi-LICENSE.txt:usr/lib/firmware/iwlwifi-LICENSE.txt \
     tools/video/AV1-PATENTS.txt:usr/share/licenses/av1/PATENTS.txt; do
     oss_image get "$OSS_W/os.img" "${path#*:}" "$OSS_W/got" > /dev/null 2>&1 && cmp "${path%:*}" "$OSS_W/got" || echo "${path#*:}"
 done > "$OSS_W/missing" 2>&1
-assert_eq "the file for the Wi-Fi chip and the licences are on it, unchanged" "" "$(cat "$OSS_W/missing")"
+assert_eq "the files for Wi-Fi chips and the licences are on it, unchanged" "" "$(cat "$OSS_W/missing")"
 
 mkfifo "$OSS_W/monitor"
 

@@ -16,13 +16,15 @@ Connected with Home.
 
 It drives the adapter, speaks IEEE 802.11 with the access points and does the encryption, all in ordinary OMG with checked memory, and none of it is in the kernel: [ADR 0037](../../docs/adr/0037-wifi-as-a-program.md) says why.
 
-**Nobody has tried it with a real adapter yet.** It was written and tested with an adapter that a program imitates. Its radio was connected with the access point that Linux has (`hostapd`), also a program, and with one of our own for the tests. A real chip and real air are less patient. If you try it, `/var/log/wifi.log` says how far it got.
+**Nobody has tried it with a real adapter or card yet.** It was written and tested with ones that programs imitate. The radio of the adapter was connected with the access point that Linux has (`hostapd`), also a program, and with one of our own for the tests. A real chip and real air are less patient. If you try it, `/var/log/wifi.log` says how far it got.
 
 ## What works
 
 | | |
 | --- | --- |
-| Adapters | USB sticks with the chip MediaTek MT7601U, which are small and cheap. 2.4 GHz only, and for now with the rates of 802.11g: up to 54 Mbit/s in the air, although the chip could do more (802.11n). Cards inside a notebook do not work: they reach into the memory of the computer, which only a driver in the kernel may ask them to do |
+| Inside the computer | Intel Wireless-AC 9461, 9462 and 9560 in notebooks with a processor of the 11th generation ("Tiger Lake", the device 8086:a0f0). 2.4 and 5 GHz. The same device can also be a Wi-Fi 6 AX201, which has another radio and does not work yet: `omg-wifi` says so then |
+| On USB | Sticks with the chip MediaTek MT7601U, which are small and cheap. 2.4 GHz only. When one is plugged in as the system starts, it is used and not the card inside |
+| How fast | With the rates of 802.11a and g for now: up to 54 Mbit/s in the air. Both could do more (802.11n, and Intel's cards 802.11ac) |
 | Networks | Open, WPA2 and WPA3 with a password, WPA2 and WPA3 mixed. "WPA/WPA2" as well, where only the frames for everybody use the old cipher. Networks that hide their name |
 | Not | WEP and the first WPA, which protect nobody. Networks that want a name and a password for each person (802.1X, "enterprise"). "Enhanced open" (OWE). Being an access point |
 
@@ -30,7 +32,7 @@ The computer joins by itself the networks that it was in before, the strongest f
 
 ## The file of the maker
 
-The chip has no program of its own: it has to be given one each time it is switched on. That file, `mt7601u.bin`, belongs to MediaTek, whose licence lets everybody pass it on unchanged. OMG OS has it in `/usr/lib/firmware`, with the text of that licence: [`firmware/`](firmware/README.md) says where both come from and what the conditions are.
+These chips have no program of their own: they have to be given one each time they are switched on. The files, `mt7601u.bin` for the one on USB and `iwlwifi-QuZ-a0-jf-b0-77.ucode` for Intel's cards, belong to MediaTek and Intel, whose licences let everybody pass them on unchanged. OMG OS has them in `/usr/lib/firmware`, with the texts of those licences: [`firmware/`](firmware/README.md) says where they come from and what the conditions are.
 
 Whoever would rather have another version of it, or has built a system without it, can hand one in: in the settings under Network when the file is missing, or with
 
@@ -63,12 +65,16 @@ Other programs talk to the service on the socket `/run/wifi`, with a line of JSO
 - With WPA3, and with WPA2 where the access point can do that, the frames that throw somebody out of a network are protected too (802.11w).
 - A network without a password is what it says: whoever is near can hear what programs do not encrypt themselves.
 - What comes through the air is taken apart by a program with checked memory. A mistake there ends the service, which starts again, and not the computer. The service runs as root, because it has to open the device and make a network card. It could give up more than it does.
+- A card inside the computer reads and writes the memory by itself, where the service tells it to. The service only tells it about the piece that the kernel has set aside for the two, but nothing holds the card to that: a card, or a program in it, that is broken or bad can reach all of the memory, as on every system that does not use the computer's IOMMU.
 
 ## How it works
 
 ```
 access point ))) adapter -USB- omg-usb-talk - omg-wifi - omg-tap - kernel: eth0, TCP/IP
+access point ))) card -PCI- omg-wifi - omg-tap - kernel: eth0, TCP/IP
 ```
+
+The way to a card is `/dev/bus/pci` ([`tools/lib/pci.omg`](../lib/pci.omg)): its registers, a piece of memory that both can reach, and a wait until it interrupts. When the service ends, however it ends, the kernel takes the card off the memory.
 
 | File | What it does |
 | ---- | ------------ |
@@ -85,6 +91,7 @@ access point ))) adapter -USB- omg-usb-talk - omg-wifi - omg-tap - kernel: eth0,
 | [`lib/rates.omg`](lib/rates.omg) | How fast to send |
 | [`lib/adapter.omg`](lib/adapter.omg) | An adapter from the device to the network card, and which chips there are |
 | [`lib/mt7601.omg`](lib/mt7601.omg) | The MediaTek MT7601U. How it is switched on follows the driver `mtw` of OpenBSD |
+| [`lib/intel.omg`](lib/intel.omg) | Intel's cards. What they are told and when follows the drivers `iwx` of OpenBSD and `iwlwifi` of Linux, the parts under a BSD licence |
 | [`lib/firmware.omg`](lib/firmware.omg), [`firmware/`](firmware/README.md) | Where the files of the makers are, and those that come with OMG OS |
 | [`lib/work.omg`](lib/work.omg), [`lib/jobs.omg`](lib/jobs.omg) | Orders for a chip one after the other, and things to do later |
 | [`raw/tap.omg`](raw/tap.omg) | The network card, `wlan0`: a few system calls that the language has no name for |
@@ -93,10 +100,46 @@ Nothing in it waits. Every part says what it wants to hear of and how long it ca
 
 The kernel knows nothing of radio. It sees a network card that a program has made (`/dev/net/tun`), and one more call says that this card is the computer's connection to the outside: see [the guide of the kernel](../os/README.md).
 
-To add a chip, write a radio as `station.omg` describes it and add it to `CHIPS` in `adapter.omg`.
+To add a chip, write a radio as `station.omg` describes it and add it to `CHIPS` in `adapter.omg`, or to `CARDS` when it is on PCI.
+
+### Intel's cards
+
+The program inside such a card does a good part of the work. It goes through the channels by itself when it is told to look for networks, comes back in between when we are in one, stays with an access point, sends a frame again until it has arrived, and knows what is allowed in which country. So a radio can say that it `looks` by itself, and then `station.omg` leaves that to it. It could do the ciphers too. Here `omg-wifi` does them, for these cards as for the others.
+
+What is not there:
+
+- 802.11n and 802.11ac, and with them the higher rates.
+- Saving power. The card stays awake, which a notebook on its battery will feel. While the computer sleeps it is in no network.
+- Limits for the transmitter that the maker of a computer has put into its tables (ACPI: SAR, PPAG). The limits for each country, which the card knows itself, hold.
+- The file for a card in an Ice Lake (10th generation) does not come with OMG OS, and its device numbers are not in the list, because nobody has asked yet. The driver knows which file that would be.
+
+When its program stops because something was wrong, the log has numbers for that and the last six orders, and the service begins again.
 
 ## Tests
 
 `tests/run.sh wifi` takes less than a minute. It checks the ciphers against the numbers in the standards, and sends the station through some twenty situations among access points that are programs: wrong passwords, one that is switched off, goes to another channel or has new keys or another password, somebody who calls theirs the same, up to 70 per cent of all frames lost. A thousand networks are made up at random to see whether anything breaks.
 
+The same situations run a second time with the driver for Intel's cards and [a card that a program imitates](../../tests/fixtures/wifi/intel_chip.omg), and then what goes wrong with such a card: the radio is switched off, its program stops or hangs, it is another card or another file.
+
 `tests/run.sh os-net` has a machine with an adapter that [a program imitates](../../tests/fixtures/os/usb_wifi.omg) through QEMU's `usb-redir`, and `tests/run.sh os-system` one where somebody joins a network on the whole system. Linux's own driver for the chip works with that imitation too, which is how we know that it is a fair one.
+
+### The imitated Intel card in a virtual computer
+
+QEMU has no such card, and none whose inside is another program. [`pci_wire.c`](../../tests/fixtures/os/pci_wire.c) is one. It has to be built into QEMU, so no test runs with it by itself. In the source of QEMU 9.2:
+
+```sh
+cp tests/fixtures/os/pci_wire.c QEMU/hw/misc/
+echo "system_ss.add(files('pci_wire.c'))" >> QEMU/hw/misc/meson.build
+```
+
+Then three programs belong together: the card, an access point, and QEMU, where the card is the fourth function of a device, as in a notebook:
+
+```sh
+pci_wifi 7201 7202 tools/wifi/firmware/iwlwifi-QuZ-a0-jf-b0-77.ucode    # tests/fixtures/os/pci_wifi.omg
+point 7202 Home wpa2/wpa3 "a good password" 36                          # tests/wifi/point.omg
+qemu-system-x86_64 -M q35 ... -device qemu-xhci,addr=14.0,multifunction=on -device pci-wire,addr=14.3,port=7201
+```
+
+In December 2026 this was run with OMG OS and with Linux 7.3.11, whose own driver takes the card for a Wireless-AC 9461 and works with it. What both drivers wrote to it, all orders and registers, was compared, and where ours differed without a reason it was corrected. Linux tells newer cards about networks with newer orders, and this one too. OpenBSD uses the older ones with the same file, and so do we. For the comparison Linux was made to use them as well, by one line (`iwl_mvm_has_mld_api`).
+
+An imitation knows what its author knew. It cannot tell whether a real card needs something that neither driver says why it does.

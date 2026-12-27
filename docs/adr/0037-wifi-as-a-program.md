@@ -57,8 +57,7 @@ taken, and used first.
 
 ## Consequences
 
-- Cards inside notebooks (PCIe) do not work, which is most of them. They need a driver that
-  sets up memory for them. The part above it would be the same.
+- Cards inside notebooks (PCIe) did not work at first, which is most of them. See below.
 - Each frame goes through three programs. In QEMU without KVM that was 0.6 MB/s.
   The cipher alone does 22 MB/s on one core at 2.1 GHz, which is enough for the 7 MB/s of
   802.11g. Nobody has measured the whole way on a real computer.
@@ -66,3 +65,18 @@ taken, and used first.
 - Nobody has tried it with a real adapter. The chip was imitated by a program, which
   Linux's driver takes for a real one, and the other side was the access point that Linux
   has.
+
+## Later: cards inside the computer
+
+On 27 December 2026 Intel's Wireless-AC 9461 was added, for a notebook that has neither a
+cable nor anything else. It stayed a program. The kernel learned a second thing, which has
+nothing to do with radio: root can drive a PCI device that the kernel has no driver for, by
+its files in `/dev/bus/pci` (registers, a piece of memory for both, and interrupts:
+[`pci_files.omg`](../../tools/os/kernel/pci_files.omg)). It is what Linux has as VFIO, without
+the part that keeps the device inside its memory (the IOMMU). So a mistake in the driver that
+gives the card a wrong address can still destroy anything, as in a driver of the kernel. But
+only the few lines that make addresses can do that, and none of them reads what strangers send.
+
+Such a card does part of the work by itself. It looks for networks on all channels, and stays
+with an access point. The "radio" can say so, and the part above leaves that to it. The
+ciphers stay in the program.

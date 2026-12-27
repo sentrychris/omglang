@@ -132,8 +132,8 @@ that comes out in QEMU.
   build ([ADR 43](adr/0043-h265-is-left-out-of-builds.md)), the licence of
   AV1's patents lies beside the decoder
   ([Patents](10-video.md#patents)), and MediaTek's file for the Wi-Fi chip
-  comes with OMG OS, because
-  [its licence allows that](../tools/wifi/firmware/README.md).
+  and Intel's for its cards come with OMG OS, because
+  [their licences allow that](../tools/wifi/firmware/README.md).
 - **The key for updates**, as above, and any later version.
 
 ## What is not on `main`

@@ -18,9 +18,10 @@ the networks that are here; choose yours, type its password, and the computer jo
 then on by itself. "Forget" makes it forget the network and the password. The page "Network"
 of the settings has the same list, and in the terminal it is [omg-wifi](../commands/omg-wifi.md).
 
-- The computer knows only adapters with the chip MT7601U so far. **Nobody has tried one with
-  a real radio yet**, so please tell us how it went.
-- This chip needs a file of its maker. OMG OS has it, so there is nothing to do.
+- The computer knows two kinds so far: the Intel Wireless-AC 9461, 9462 and 9560 inside of
+  notebooks with an 11th-generation Intel processor, and adapters on USB with the chip
+  MT7601U. **Nobody has tried either with a real radio yet**, so please tell us how it went.
+- Both need a file of their maker. OMG OS has it, so there is nothing to do.
 - WPA2 and WPA3 with a password work, and networks without one. Those of companies, where
   each person has a name and a password, do not yet, and WEP never will: it protects nothing.
 - When a cable is in the computer too, the cable is used.

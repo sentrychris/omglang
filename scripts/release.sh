@@ -223,12 +223,12 @@ os_folder "omg-os-$VERSION" "The whole system: the kernel, the desktop, its prog
 \`omg\` itself. When it starts for the first time it asks who will use it.
 
 \`LICENSE\` is for what was written for OMG. What comes from others is not under it but
-under its own licence, which lies beside it on the disk. \`licenses/\` here has two of them:
-that of MediaTek, whose file for a Wi-Fi chip is in \`/usr/lib/firmware\`, and that of the
-makers of AV1, whose patents the film player may use."
-# Both are on the disk too. They want to be with whatever is given away.
+under its own licence, which lies beside it on the disk. \`licenses/\` here has three of them:
+those of MediaTek and Intel, whose files for Wi-Fi chips are in \`/usr/lib/firmware\`, and that of
+the makers of AV1, whose patents the film player may use."
+# They are on the disk too. They want to be with whatever is given away.
 mkdir "$WORK/omg-os-$VERSION/licenses"
-cp tools/video/AV1-PATENTS.txt tools/wifi/firmware/mt7601u-LICENSE.txt "$WORK/omg-os-$VERSION/licenses/"
+cp tools/video/AV1-PATENTS.txt tools/wifi/firmware/mt7601u-LICENSE.txt tools/wifi/firmware/iwlwifi-LICENSE.txt "$WORK/omg-os-$VERSION/licenses/"
 mkdir -p "$WORK/whole"
 bin/omg tools/os/build_system.omg "$WORK/whole/omgos" >/dev/null
 mv "$WORK/whole/omgos.vhd" "$WORK/omg-os-$VERSION/"

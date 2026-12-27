@@ -1,7 +1,10 @@
-/* A PCI device whose inside is another program, over TCP. Little-endian messages:
+/* A device for QEMU 9.2: a card on PCI whose inside is another program, over TCP, such as
+ * pci_wifi.omg. tools/wifi/README.md says how to build QEMU with it. Little-endian messages:
  * u32 what, u32 length, u64 address, then `length` bytes where noted.
- *   to the program:   1 read BAR0 (length, no bytes), 2 write BAR0 (bytes), 3 answer to a DMA read (bytes)
- *   from the program: 1 answer to a read (bytes), 3 DMA read (no bytes), 4 DMA write (bytes), 5 interrupt
+ *   to the program:   1 read BAR0 (length, no bytes), 2 write BAR0 (bytes), 3 answer to a DMA
+ *                     read (bytes)
+ *   from the program: 1 answer to a read (bytes), 3 DMA read (no bytes), 4 DMA write (bytes),
+ *                     5 interrupt
  */
 #include "qemu/osdep.h"
 #include "hw/pci/pci.h"
