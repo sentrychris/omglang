@@ -1,0 +1,214 @@
+;;;omg
+# tools/touchpad/controller.omg
+#
+# The controller of an I2C bus in notebooks: two wires on the board, with some small devices
+# on them that have a number each. Intel's chipsets and processors have had several of these
+# since 2013, and AMD's too, and all are the same design with the same registers, DW_apb_i2c
+# of Synopsys.
+#
+#     alloc c := controller.Controller(world, base, {fast: [high, low, hold], slow: ..., speed: 400000})
+#     c.write(0x15, bytes)                 send these to device 0x15
+#     c.read(0x15, bytes, 30)              send these, and read 30 bytes of what it answers
+#
+# `world` is how the registers are reached: read32(address), write32(address, value), now() in
+# ms and sleep(ms). What goes wrong is an error of the kind I2cError.
+#
+# Nothing here needs an interrupt. What the controller has to do goes into a queue in it, and
+# when that is empty before the end of a message it holds the bus until there is more. So it
+# makes no difference when another program has the processor for a while.
+
+alloc CONTROL          := 0x00
+alloc TARGET           := 0x04
+alloc DATA             := 0x10
+alloc SLOW_HIGH        := 0x14            # how long the clock is high and low, at 100 kHz
+alloc SLOW_LOW         := 0x18
+alloc FAST_HIGH        := 0x1C            # and at 400 kHz
+alloc FAST_LOW         := 0x20
+alloc INTERRUPTS       := 0x30            # which of them interrupt
+alloc NEWS             := 0x34            # what has happened, whether it interrupts or not
+alloc FORGET           := 0x40            # reading it forgets that
+alloc FORGET_ABORT     := 0x54
+alloc ENABLE           := 0x6C
+alloc STATUS           := 0x70
+alloc WAITING          := 0x78            # how many bytes are there to be read
+alloc HOLD             := 0x7C            # how long data stays after the clock went low
+alloc WHY              := 0x80            # why it has given up
+alloc ENABLED          := 0x9C
+alloc SHAPE            := 0xF4            # how large its queues are
+alloc KIND             := 0xFC
+
+alloc DESIGNWARE       := 0x44570140
+
+alloc MASTER           := 0x001 | 0x040 | 0x020   # we talk first, it is no device itself, and a
+alloc SLOW             := 0x002                   # message can go on in the other direction
+alloc FAST             := 0x004
+
+alloc ROOM             := 0x02            # in STATUS: the queue is not full,
+alloc BUSY             := 0x20            # and it is at work
+
+alloc GIVEN_UP         := 0x40            # in NEWS
+
+alloc READ             := 0x100           # in DATA, with the byte: read one instead,
+alloc STOP             := 0x200           # this is the last one,
+alloc AGAIN            := 0x400           # and say the address again before it
+
+alloc NOBODY           := 0x001           # in WHY: no device has this number
+
+alloc PATIENCE         := 100             # ms without anything happening
+
+# Longer than any of these clocks would need, for a board whose tables do not say: Intel's
+# go from 100 to 216 MHz, and this is right for the quickest.
+alloc FAST_ANY         := [191, 345, 65]
+alloc SLOW_ANY         := [928, 1080, 65]
+
+class Controller {
+    proc init(world, base, how) {
+        self.world := world
+        self.base := base
+        self.target := -1
+        self.depth := 16
+        self.speed := how.speed > 100000 ? 400000 : 100000
+        self.times := {fast: how.fast ?? FAST_ANY, slow: how.slow ?? SLOW_ANY}
+        self.begin()
+    }
+
+    proc get(register) { return self.world.read32(self.base + register) }
+    proc put(register, v) { return self.world.write32(self.base + register, v) }
+
+    proc begin() {
+        alloc kind := self.get(KIND)
+        if kind != DESIGNWARE { raise("I2cError", f"there is no controller at {self.base:x}: {kind:x}") }
+        self.enable(false)
+        alloc [high, low, hold] := self.times.slow
+        self.put(SLOW_HIGH, high)
+        self.put(SLOW_LOW, low)
+        alloc [fast_high, fast_low, fast_hold] := self.times.fast
+        self.put(FAST_HIGH, fast_high)
+        self.put(FAST_LOW, fast_low)
+        self.put(HOLD, self.speed == 400000 ? fast_hold : hold)
+        self.put(INTERRUPTS, 0)
+        self.put(CONTROL, MASTER | (self.speed == 400000 ? FAST : SLOW))
+        alloc shape := self.get(SHAPE)
+        alloc [to_read, to_write] := [(shape >> 8 & 0xFF) + 1, (shape >> 16 & 0xFF) + 1]
+        self.depth := to_read < to_write ? to_read : to_write
+        if self.depth < 2 { self.depth := 2 }
+        self.target := -1
+        return none
+    }
+
+    proc enable(on) {
+        alloc begun := self.world.now()
+        self.put(ENABLE, on ? 1 : 0)
+        loop true {
+            # First the time, or somebody who had to wait for the processor sees no answer.
+            alloc late := self.world.now() - begun > PATIENCE
+            if (self.get(ENABLED) & 1) == (on ? 1 : 0) { return none }
+            if late { raise("I2cError", on ? "the controller cannot be switched on" : "the controller cannot be switched off") }
+            self.world.sleep(1)
+        }
+    }
+
+    # Until it has nothing left to do.
+    proc settle() {
+        alloc begun := self.world.now()
+        loop true {
+            alloc late := self.world.now() - begun > PATIENCE
+            if (self.get(STATUS) & BUSY) == 0 { return none }
+            if late { self.give_up("the bus does not come to rest") }
+            self.world.sleep(1)
+        }
+    }
+
+    # Whom we talk to can only be changed while it is off.
+    proc turn_to(address) {
+        if self.target == address { return none }
+        self.settle()
+        self.enable(false)
+        self.put(TARGET, address)
+        self.get(FORGET)
+        self.enable(true)
+        self.target := address
+        return none
+    }
+
+    # Break off whatever it is at, which lets go of the bus, and switch it off, which empties its
+    # queues.
+    proc give_up(why) {
+        self.target := -1
+        try {
+            if (self.get(STATUS) & BUSY) != 0 {
+                self.put(ENABLE, 3)
+                self.world.sleep(1)
+            }
+            self.enable(false)
+        } except { }
+        raise("I2cError", why)
+    }
+
+    proc look() {
+        if (self.get(NEWS) & GIVEN_UP) == 0 { return none }
+        alloc why := self.get(WHY)
+        self.get(FORGET_ABORT)
+        self.give_up((why & NOBODY) != 0 ? f"device {self.target:x} does not answer" : f"device {self.target:x} has broken off, {why:x}")
+    }
+
+    proc push(what) {
+        alloc begun := self.world.now()
+        loop true {
+            alloc late := self.world.now() - begun > PATIENCE
+            if (self.get(STATUS) & ROOM) != 0 { return self.put(DATA, what) }
+            self.look()
+            if late { self.give_up("the bus stands still") }
+        }
+    }
+
+    # --- messages -------------------------------------------------------------------
+
+    proc write(address, bytes) {
+        self.turn_to(address)
+        for i, b in bytes { self.push(b | (i == length(bytes) - 1 ? STOP : 0)) }
+        # Whether the device has taken it is known only at the end.
+        self.settle()
+        return self.look()
+    }
+
+    proc read(address, bytes, count) {
+        self.turn_to(address)
+        for b in bytes { self.push(b) }
+        alloc out := bytes_repeat(0, count)
+        self.take(out, bytes == [] ? 0 : AGAIN)
+        self.settle()
+        return out
+    }
+
+    # Fills `out`. No more bytes are asked for than there is room for in the queue of those that
+    # have come. `first` is what the first of them needs.
+    proc take(out, first) {
+        alloc count := length(out)
+        alloc [asked, got] := [0, 0]
+        alloc heard := self.world.now()
+        loop got < count {
+            loop asked < count and asked - got < self.depth {
+                alloc what := READ | (asked == 0 ? first : 0) | (asked == count - 1 ? STOP : 0)
+                # When nothing has been sent before, there is as much room as there is for answers.
+                if first == 0 { self.put(DATA, what) } else { self.push(what) }
+                asked += 1
+            }
+            # A byte takes 9 signals. When it is half a millisecond until all are here, somebody
+            # else may as well have the processor.
+            if (asked - got) * 18000 > self.speed { self.world.sleep(1) }
+            alloc now := self.world.now()
+            alloc n := self.get(WAITING)
+            if n > count - got { n := count - got }
+            for i in 0..n { out[got + i] := self.get(DATA) & 0xFF }
+            got += n
+            if n > 0 {
+                heard := now
+            } else {
+                self.look()
+                if now - heard > PATIENCE { self.give_up(f"device {self.target:x} has stopped in the middle") }
+            }
+        }
+        return none
+    }
+}

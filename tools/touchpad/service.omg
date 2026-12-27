@@ -1,0 +1,155 @@
+;;;omg
+# tools/touchpad/service.omg
+#
+# The touchpads of the computer, as omg-power has found them in its tables
+# (tools/power/pointing.omg): switches on what they need, looks after them, and tries again
+# when one does not answer.
+#
+#     alloc s := service.Service(world, settings, act)
+#     s.found({touchpads, windows})    what the tables say. From now on they are asked
+#     s.turn()                         now and then. Says after how many ms again, or -1
+#     s.typed()                        somebody has pressed a key
+#     s.again()                        begin anew with all: the computer has slept
+#     s.shown()                        how they are: a list of {name, id, works, what}
+#
+# `act` and `settings`: see hand.omg. `world` is the computer: what lpss.omg wants, and now()
+# and say(text).
+
+import "controller.omg" as controller
+import "hid.omg" as hid
+import "lpss.omg" as lpss
+import "pad.omg" as pad
+
+alloc WAITS            := [2, 5, 15, 30, 60]      # seconds from one try to the next
+
+class Service {
+    proc init(world, settings, act) {
+        self.world := world
+        self.settings := settings
+        self.act := act
+        self.list := []
+        self.windows := []
+        self.buses := {}                  # controllers that are at work, by name,
+        self.places := {}                 # and where they were the last time
+        self.answered := false            # whether found() was there
+    }
+
+    proc found(m) {
+        self.answered := true
+        self.windows := m.windows
+        self.list := []
+        alloc seen := []
+        for t in m.touchpads {
+            # Tables made for several models can have two names for the same one.
+            alloc at := [t.bus.name, t.address]
+            if at in seen { continue }
+            append(seen, at)
+            append(self.list, {about: t, pad: none, next: 0, tries: 0, why: ""})
+        }
+        return none
+    }
+
+    proc again() {
+        self.buses := {}
+        for t in self.list {
+            if t.pad != none { t.pad.rest() }
+            t.pad := none
+            t.next := 0
+            t.tries := 0
+        }
+        return none
+    }
+
+    proc typed() {
+        for t in self.list { if t.pad != none { t.pad.typed() } }
+        return none
+    }
+
+    proc shown() {
+        alloc out := []
+        for t in self.list {
+            alloc what := t.why
+            if t.pad != none { what := t.pad.is_mouse ? "works as a mouse" : f"works, {int(t.pad.frames.width + 0.5)} x {int(t.pad.frames.height + 0.5)} mm" }
+            append(out, {name: t.about.name, id: t.about.id, works: t.pad != none, what: what})
+        }
+        return out
+    }
+
+    proc turn() {
+        alloc wait := -1
+        for t in self.list {
+            alloc due := self.look_after(t)
+            if due >= 0 and (wait < 0 or due < wait) { wait := due }
+        }
+        return wait
+    }
+
+    proc look_after(t) {
+        if t.next == none { return -1 }
+        alloc now := self.world.now()
+        if now < t.next { return t.next - now }
+        try {
+            if t.pad == none { self.open(t) }
+            alloc wait := t.pad.turn()
+            t.next := self.world.now() + wait
+            return wait
+        } except e: I2cError | HidError {
+            return self.failed(t, e)
+        } except e: NoPadError {
+            self.world.say(f"{t.about.name}: {e[length("NoPadError: "):]}")
+            t.pad := none
+            t.why := "is no touchpad"
+            t.next := none
+            return -1
+        }
+    }
+
+    proc failed(t, e) {
+        alloc why := e[str_find(e, ": ") + 2:]
+        # The same each minute would only fill the log.
+        if why != t.why { self.world.say(f"{t.about.name}: {why}") }
+        t.why := why
+        if t.pad != none {
+            try { t.pad.rest() } except e2: I2cError { }
+            t.pad := none
+        }
+        # The controller begins anew as well.
+        self.buses := {name: b for name, b in self.buses if name != t.about.bus.name}
+        alloc wait := WAITS[t.tries < length(WAITS) ? t.tries : length(WAITS) - 1] * 1000
+        t.tries += 1
+        t.next := self.world.now() + wait
+        return wait
+    }
+
+    proc open(t) {
+        alloc a := t.about
+        alloc d := hid.Device(self.bus(a), {address: a.address, register: a.register}, self.world)
+        alloc p := pad.Pad(d, self.world, self.settings, self.act)
+        try { p.begin() } finally {
+            # Whoever has to find out what is wrong with one sees only this.
+            if t.tries == 0 {
+                self.world.say(f"{a.name}: {d.vendor:04X}:{d.product:04X}, described with {pad.as_hex(d.described)}")
+                self.world.say(f"{a.name}: its messages: {pad.as_hex(d.about)}")
+            }
+        }
+        self.world.say(f"{a.name}: works" + (p.is_mouse ? " as a mouse" : f", {p.frames.width:.1f} x {p.frames.height:.1f} mm"))
+        t.pad := p
+        t.why := ""
+        t.tries := 0
+        return none
+    }
+
+    # Several devices can be on one bus.
+    proc bus(a) {
+        alloc b := a.bus
+        if not has_key(self.buses, b.name) {
+            alloc base := none
+            if b.place != none { base := lpss.open(self.world, b.place, self.windows) } elif b.memory != none { base := b.memory[0] }
+            if base == none { raise("I2cError", f"nobody says where the registers of {b.name} are") }
+            if not has_key(self.places, b.name) or self.places[b.name] != base { self.world.say(f"{b.name}: the controller is at 0x{base:x}") }
+            self.places[b.name] := base
+            self.buses[b.name] := controller.Controller(self.world, base, {fast: b.fast, slow: b.slow, speed: a.speed})
+        }
+        return self.buses[b.name]
+    }
+}

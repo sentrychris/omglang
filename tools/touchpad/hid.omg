@@ -1,0 +1,169 @@
+;;;omg
+# tools/touchpad/hid.omg
+#
+# Talks with an input device on an I2C bus: "HID over I2C Protocol Specification", version 1.0,
+# of Microsoft, which every touchpad of a notebook with Windows follows.
+#
+#     alloc d := hid.Device(bus, {address: 0x15, register: 1}, world)
+#     d.begin()                    switches it on and reads what it says about itself
+#     d.vendor, d.product          its numbers,
+#     d.described, d.about         both descriptions, as it gave them, and
+#     d.fields                     what its messages mean: see reports.omg
+#     d.next()                     {report, b}, the next message, or none
+#     d.feature(5)                 what it has set there: the bytes of this report, and
+#     d.set_feature(5, bytes)      change it
+#
+# `bus` is a Controller (controller.omg), `world` has now() and sleep(ms). `register` can be
+# none, when the tables of the computer do not say it. What goes wrong is an I2cError when
+# nobody has answered, and a HidError for an answer that makes no sense.
+#
+# A device says with a line of its own that it has a message. That line ends at another chip,
+# whose registers are different in each generation of processors; so we do not look at it and
+# just ask for the next message. A device that has none answers with the length 0, and some
+# give the last one again.
+
+import "reports.omg" as reports
+
+alloc DESCRIPTION      := 30              # bytes
+alloc USUAL            := [0x01, 0x20]    # the registers where it is nearly always
+
+alloc RESET            := 0x01            # commands
+alloc GET_REPORT       := 0x02
+alloc SET_REPORT       := 0x03
+alloc SET_POWER        := 0x08
+
+alloc FEATURE          := 0x30            # with GET_REPORT and SET_REPORT
+
+alloc ELAN             := 0x04F3
+
+alloc AWAKE_AFTER      := 60              # ms. Some are deaf for as long as that when they wake up
+alloc RESET_TAKES      := 100
+alloc RESET_LONGEST    := 1000
+alloc MOST             := 4096            # no message, and no description, is as long as that
+
+proc word(b, at) { return b[at] | (b[at + 1] << 8) }
+
+# The same error once more: one that was caught is the text "I2cError: ...".
+proc again(e) { raise("I2cError", e[length("I2cError: "):]) }
+
+class Device {
+    proc init(bus, where, world) {
+        self.bus := bus
+        self.address := where.address
+        self.register := where.register
+        self.world := world
+        self.fields := {input: [], output: [], feature: [], lengths: {}}
+        self.numbered := false
+        self.vendor := 0
+        self.product := 0
+        self.described := to_bytes([])
+        self.about := self.described
+    }
+
+    # The first message after a while may only wake it up.
+    proc patiently(what) {
+        try { return what() } except e: I2cError { }
+        self.world.sleep(1)
+        return what()
+    }
+
+    proc begin() {
+        alloc d := self.describe()
+        self.vendor := word(d, 20)
+        self.product := word(d, 22)
+        self.described := d
+        alloc [size, at] := [word(d, 4), word(d, 6)]
+        self.input := {at: word(d, 8), most: word(d, 10)}
+        self.commands := word(d, 16)
+        self.data := word(d, 18)
+        if size == 0 or size > MOST or self.input.most < 2 or self.input.most > MOST {
+            raise("HidError", "its description makes no sense")
+        }
+        self.power(true)
+        self.world.sleep(AWAKE_AFTER)
+        self.command(0, RESET, [])
+        self.world.sleep(RESET_TAKES)
+        # It says that it is done with a message of the length 0. And after that some sleep
+        # again; but those of Elan are confused by being told twice.
+        if self.vendor != ELAN { self.power(true) }
+        self.read_fields(at, size)
+        return none
+    }
+
+    proc describe() {
+        alloc places := self.register == none ? USUAL : [self.register]
+        for i, at in places {
+            alloc d := none
+            try {
+                d := self.patiently(proc() { return self.bus.read(self.address, [at & 0xFF, at >> 8], DESCRIPTION) })
+            } except e: I2cError {
+                if i == length(places) - 1 { again(e) }
+                continue
+            }
+            if word(d, 0) == DESCRIPTION and word(d, 2) == 0x0100 {
+                self.register := at
+                return d
+            }
+        }
+        raise("HidError", "there is no description of it")
+    }
+
+    # Until it is done with its reset it may answer nonsense, or nothing.
+    proc read_fields(at, size) {
+        alloc begun := self.world.now()
+        loop true {
+            alloc late := self.world.now() - begun > RESET_LONGEST
+            try {
+                self.about := self.bus.read(self.address, [at & 0xFF, at >> 8], size)
+                self.fields := reports.parse(self.about)
+            } except e: I2cError {
+                if late { again(e) }
+            }
+            if self.fields.input != [] { break }
+            if late { raise("HidError", "it does not say what its messages mean") }
+            self.world.sleep(RESET_TAKES)
+        }
+        for list in [self.fields.input, self.fields.output, self.fields.feature] {
+            for f in list { if f.report != 0 { self.numbered := true } }
+        }
+        return none
+    }
+
+    proc command(low, what, more) {
+        alloc b := [self.commands & 0xFF, self.commands >> 8, low, what] + more
+        return self.patiently(proc() { return self.bus.write(self.address, b) })
+    }
+
+    proc power(on) { return self.command(on ? 0 : 1, SET_POWER, []) }
+
+    # For it to be quiet, and to use less of the battery.
+    proc sleep() { return self.power(false) }
+
+    # Report numbers from 15 on do not fit where they belong, and follow in a byte of their own.
+    proc number(report) { return [FEATURE | (report < 15 ? report : 15), report < 15 ? [] : [report]] }
+
+    proc feature(report) {
+        alloc size := reports.length_of(self.fields, "feature", report)
+        alloc [low, more] := self.number(report)
+        alloc head := 2 + (self.numbered ? 1 : 0)
+        alloc ask := [self.commands & 0xFF, self.commands >> 8, low, GET_REPORT] + more + [self.data & 0xFF, self.data >> 8]
+        alloc b := self.bus.read(self.address, ask, head + size)
+        alloc n := word(b, 0)
+        if n < head or n > head + size or (self.numbered and b[2] != report) { raise("HidError", f"it does not say what it has set in {report}") }
+        return b[head:n] + bytes_repeat(0, head + size - n)
+    }
+
+    proc set_feature(report, b) {
+        alloc [low, more] := self.number(report)
+        alloc size := 2 + (self.numbered ? 1 : 0) + length(b)
+        return self.command(low, SET_REPORT, more + [self.data & 0xFF, self.data >> 8, size & 0xFF, size >> 8] + (self.numbered ? [report] : []) + b)
+    }
+
+    proc next() {
+        alloc b := self.bus.read(self.address, [], self.input.most)
+        alloc n := word(b, 0)
+        # 0 is "nothing", and right after a reset "I am done with it". Some say 65535.
+        if n <= (self.numbered ? 3 : 2) or n > self.input.most { return none }
+        return self.numbered ? {report: b[2], b: b[3:n]} : {report: 0, b: b[2:n]}
+    }
+}
