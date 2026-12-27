@@ -231,8 +231,15 @@ oss_shows() {
     return 1
 }
 
-# QEMU writes what the machine plays into a file.
-oss_start bios "${oss_stick[@]}" "${oss_dots[@]}" -device intel-hda -device hda-output,audiodev=snd0 \
+# Let the WAV writer pull samples from the emulated card. With two separate
+# timers, a busy host can fill QEMU's intermediate buffer and lose it all
+# after the card has already reported those frames as played.
+# Newer versions of QEMU no longer offer this choice.
+oss_codec=hda-output,audiodev=snd0
+if "$OSS_QEMU" -device hda-output,help 2>&1 | grep -q 'use-timer='; then
+    oss_codec+=,use-timer=off
+fi
+oss_start bios "${oss_stick[@]}" "${oss_dots[@]}" -device intel-hda -device "$oss_codec" \
     -audiodev "wav,id=snd0,path=$OSS_W/heard.wav,out.frequency=48000" -rtc "base=$(date -u -d '-1 day' +%Y-%m-%dT%H:%M:%S)"
 oss_check login "a new system asks who uses it"
 if [ ${#oss_dots[@]} -gt 0 ]; then
