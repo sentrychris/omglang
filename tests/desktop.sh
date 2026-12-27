@@ -89,8 +89,8 @@ else
     dt_build pulse tests/desktop/pulse.omg
     assert_contains "which programs do not answer, by a clock that jumps" "PASS [pulse]" "$("$DT/pulse" 2>&1)"
 
-    assert_contains "an unlock from before sleep arriving after wake" "PASS [sleep]" \
-        "$("$OMG_NATIVE" tests/desktop/sleep.omg 2>&1)"
+    assert_contains "a lock at startup and an unlock from before sleep arriving after wake" "PASS [sleep]" \
+        "$("$OMG_NATIVE" tests/desktop/sleep.omg "$DT/seat" 2>&1)"
 
     assert_eq "where a new window goes" "$(cat tests/desktop/places.expected)" \
         "$("$OMG_NATIVE" tests/desktop/places.omg 2>&1)"

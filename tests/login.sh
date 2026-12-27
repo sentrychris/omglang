@@ -146,6 +146,10 @@ n=\$(bash "$LG/next" "$LG/screen" desktop)
 [ -f "$REPO_ROOT/tests/login/desk-\$n.script" ] || { touch "$LG/screen/done"; exec sleep 100; }
 sed -e "s|SAID|$LG/screen/said|; s|BAR|$LG/screen/bar|; s|BIN|$LG/bin|; s|PASSWD|$LG/screen/root/etc/passwd|; s|LOCKED|$LG/screen/locked-linus-locked|; s|HEARD|$LG/screen/heard-\$n|; s|TYPED|$LG/screen/typed|; s|CELLS|$LG/screen/cells|" "$REPO_ROOT/tests/login/desk-\$n.script" > "$LG/screen/script-\$n"
 rm -f "$LG/screen/said" "$LG/screen/bar"
+if [ "\$n" = 6 ]; then
+    rm -f "$LG/screen/locked-linus-locked"
+    "$LG/bin/power" "$LG/screen/bar" startup || exit 1
+fi
 exec "$LG/bin/omg-desktop" --display "\$3" --script "$LG/screen/script-\$n" --reader "$LG/bin/omg-reader --log $LG/screen/heard-\$n" "\${@:4}"
 EOF
 lg_wrapper "$LG/screen" omg-greeter <<< "exec '$LG/bin/omg-greeter' --outline '$LG/screen/said'"
