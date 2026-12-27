@@ -34,6 +34,9 @@ Use a Git checkout. Some checks run Git commands in the project itself.
 In a container, use an init process (for example, Docker's `--init`) so that
 children left by a command that times out are reaped. Tests of signals and
 of the music player check that the processes have gone away.
+If using a wrapper, check the signal dispositions it passes to the
+tests. A Python wrapper that called `exec` with SIGXFSZ still ignored
+changed the list of ignored signals in the Linux reference for `usignals`.
 For the kernel comparisons use a Linux host that allows the system calls
 being compared. A container can deny a call before Linux checks its arguments.
 
