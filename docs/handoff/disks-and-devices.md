@@ -97,6 +97,10 @@ Nobody but the owner of a stick writes to it, and it is not a release: both were
   `/proc/mounts` and `umount`. After a failed unmount, look again for a folder
   of **any** user before taking the empty directory away. The `folders` suite
   forces this order of events. `OS_BOOT=phones tests/run.sh os-boot` tries it in QEMU.
+- The `lively` test phone takes a picture and later removes it. Keep its
+  number for both events. A file copied to the phone in between can have
+  the newest number, as in the 20 MB transfer in `tests/folders/mounted.sh`.
+  [The fixture test](../../tests/usb/lively.omg) forces that order without a timer.
 - Printers say no with HTTP 200, and scanners with 409, which means busy or no paper: ask for the
   state. One cable has a few lanes, and nobody can hang up on it (`tools/print/usb/lane.omg`).
 
