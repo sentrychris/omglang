@@ -67,7 +67,9 @@ Translations were not read by native speakers.
 
 ## Traps
 
-- `tests/run.sh os-net` hears the computer it runs on: compare rules of the firewall, not its counts.
+- `tests/run.sh os-system` hears traffic from the host network. Compare every
+  firewall rule in order, leaving out the optional `once` or `N times` at the
+  end. The separate `os-net` test makes a known call and checks the refusal.
   QEMU's `hostfwd` takes one call at a time; test many from inside.
 - The clock test starts three servers on separate ports. Check that only the
   one set 90 seconds fast is dropped. On a busy machine the measured gap
