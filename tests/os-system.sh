@@ -106,6 +106,7 @@ echo "servers = [\"10.0.2.2:$(sed -n 's/^port //p' "$OSS_W/server.out")\"]" > "$
 oss_said=$("$OMG_NATIVE" tools/os/build_system.omg --omg "$OMG_NATIVE" --add "$OSS_W/time.toml=etc/time.toml" \
     --add "$OSS_W/address=check/printer" --add "$OSS_W/pattern=check/pattern" --add "$OSS_W/songs=check/songs" --add "$OSS_W/silence=check/silence" --add tests/films/film.mkv=check/film.mkv --add "$OSS_W/sleep=check/sleep-long" --add "$OSS_W/as=check/as" --add "$OSS_W/hang=check/hang" --add "$OSS_W/eat=check/eat" --add tests/pdf/files/paper.pdf=check/paper.pdf --add "$OSS_W/form.pdf=check/form.pdf" --add tests/os-system/inside.sh=check/inside.sh --add tests/unix/files.sh=check/files.sh \
     --add tests/os-system/check.toml=etc/services/check.toml --add tests/os-system/desktop.toml=etc/services/desktop.toml \
+    --add tests/crash/stopped=check/stopped \
     "$OSS_W/os" 2>&1)
 assert_eq "the disk is built" "0" "$?"
 [ -e "$OSS_W/os.img" ] || { echo "$oss_said" | tail -n 20; kill "$OSS_PRINTER"; end_suite; }
@@ -309,6 +310,12 @@ oss_keys slash c h e c k slash s l e e p minus l o n g spc 9 9 9 ret
 oss_check sleeping "a program runs there"
 oss_keys ctrl-c i d spc shift-dot spc slash c h e c k slash r o o t ret e x i t ret
 oss_check "ada again" "Ctrl+C stops it, and not the shell"
+oss_check "crash notice" "the desktop offers the report of Ada's program"
+oss_keys meta_l-m
+oss_check "crash choices" "the keyboard reaches the crash notice"
+oss_keys tab ret
+oss_check "crash report" "Open report brings up Logs"
+oss_keys ctrl-q
 oss_check hang "a program opens a window"
 oss_keys h x
 oss_check silent "when it hangs, Ada is told"
@@ -432,6 +439,9 @@ assert_contains "the time service says that the clock is right" "The clock is ri
 oss_now=$((oss_now - $(oss_file check/now)))
 assert_eq "and it is, although it was a day slow at the start" "yes" "$([ "${oss_now#-}" -lt 60 ] && echo yes || echo "$oss_now s off")"
 assert_eq "who the shell in the terminal was" "uid=0(root) gid=0(root) groups=0(root)" "$(oss_file check/root)"
+assert_eq "Logs was given the report of that crash and Ada can read it" "Program: /check/stopped" "$(oss_file check/report)"
+assert_eq "the report is private and has the program's user and group" "-rw------- 1000 1000" \
+    "$(oss_file check/report-owner | awk '{ print $1, $3, $4 }')"
 if [ ${#oss_stick[@]} -gt 0 ]; then
     assert_eq "a USB stick is of who is logged in" "root ada" "$(oss_file check/stick | awk '{ print $3 }' | tr '\n' ' ' | sed 's/ $//')"
     assert_eq "what she copies and moves there and back is whole" "-rw------- copied moved copy back secret x ada.txt copied" \
