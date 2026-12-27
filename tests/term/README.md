@@ -15,9 +15,10 @@
   meant to be seen, look at the pictures, which the test program saves in
   the folder it is given, and put the new numbers there.
 - **The whole window** with programs that only pretend, and on Linux with
-  real ones: a shell, a program that is told of another size, 100 kB
-  pasted at once, and `tools/nano.omg`, in which a file is changed and
-  saved.
+  real ones. The shell reads its size as its first command. The window
+  collects its exit code even when the tab closes first. When another
+  program lent the terminal, that program gets the exit code. The tests
+  also change the size, paste 100 kB at once and save a file in `tools/nano.omg`.
 - **Somebody who does anything**, with a program that writes anything,
   2,000 times. Every fifth time the picture that was drawn piece by piece
   is compared with one drawn at once. For a longer hunt:

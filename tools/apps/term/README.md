@@ -58,6 +58,7 @@ marked as such, titles, the shape of the caret, and pictures that are held
 back until they are complete (mode 2026). Lines and blocks for frames are
 drawn to the size of the cell, so that they always meet.
 
+The terminal has its rows and columns set before the program starts.
 When the window changes, lines that were too long are put together again
 and broken anew. Only the second screen is not, because programs draw that
 one again.

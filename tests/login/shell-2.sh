@@ -9,7 +9,7 @@ typist "Password of ada: " engine -- admin /bin/echo no
 sleep 0.6
 echo "--- typing, Ctrl+C and another size"
 typist "Password of ada: " Difference "ready" hello "got hello" SIZE "size 30 100" "^C" "interrupted" "" -- \
-    admin /bin/bash --norc -c 'trap "echo interrupted; read x; exit" INT; echo ready; read x; trap "echo size \$(stty size)" WINCH; echo "got $x"; while :; do sleep 0.05; done'
+    admin /bin/bash --norc -c 'stty size; trap "echo interrupted; read x; exit" INT; echo ready; read x; trap "echo size \$(stty size)" WINCH; echo "got $x"; while :; do sleep 0.05; done'
 echo "--- much at once"
 typist "Password of ada: " Difference -- admin /bin/sh -c 'seq 1 30000 | cksum; seq 1 30000' | awk 'NR < 3; { n++ } END { print n, $0 }'
 echo "--- without a terminal"
