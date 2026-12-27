@@ -93,6 +93,7 @@ BESIDE=(
     tryout
     calculator
     power
+    touchpad
     crash
     archives
     keep

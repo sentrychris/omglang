@@ -1,0 +1,131 @@
+;;;omg
+# tools/touchpad/lpss.omg
+#
+# Switches on the controller of an I2C bus that is a PCI device of an Intel chipset ("Serial IO"),
+# and says where its registers are:
+#
+#     lpss.open(world, "0000:00:15.1", windows)       the address
+#
+# The firmware leaves this to the system more often than not: the device can be asleep, held in
+# reset, or without a place in memory for its registers. Then it gets one here, in one of the
+# `windows` ([from, to]) that the computer's tables name for PCI devices, where nobody else is.
+#
+# `world`: read32, write32, pci_read(place, at, size), pci_write(place, at, size, v), sleep(ms), and
+# taken(), the memory that other devices have, as [from, to].
+
+alloc COMMAND          := 0x04
+alloc ANSWERS          := 0x02            # in COMMAND: at its registers
+alloc STATUS           := 0x06
+alloc HAS_LIST         := 0x10            # in STATUS: of what it can do,
+alloc LIST             := 0x34            # which begins there
+alloc PLACE            := 0x10
+alloc POWER            := 0x01            # in the list: how it is switched on
+
+alloc RESETS           := 0x204           # behind the registers of the bus are Intel's own
+alloc RUNS             := 0x07
+alloc ABILITIES        := 0x2FC           # bits 4 to 7: 0 for I2C, others for SPI and serial ports
+
+alloc SIZE             := 0x1000
+alloc STEP             := 0x10000
+
+proc open(world, place, windows) {
+    alloc id := world.pci_read(place, 0, 4)
+    if id == 0xFFFFFFFF or id == 0 { raise("I2cError", f"there is no device {place} on the PCI bus") }
+    wake(world, place)
+    alloc base := place_now(world, place)
+    if base == 0 { base := settle(world, place, windows) }
+    world.pci_write(place, COMMAND, 2, world.pci_read(place, COMMAND, 2) | ANSWERS)
+    # What a program before us has begun is forgotten.
+    world.write32(base + RESETS, 0)
+    world.sleep(1)
+    world.write32(base + RESETS, RUNS)
+    world.sleep(1)
+    return base
+}
+
+# From D3, asleep, to D0. It needs 10 ms for that.
+proc wake(world, place) {
+    if (world.pci_read(place, STATUS, 2) & HAS_LIST) == 0 { return none }
+    alloc at := world.pci_read(place, LIST, 1) & 0xFC
+    alloc most := 48                      # a list that leads back to itself has no end
+    loop at >= 0x40 and most > 0 {
+        if world.pci_read(place, at, 1) == POWER {
+            alloc now := world.pci_read(place, at + 4, 2)
+            if (now & 3) != 0 {
+                # Asleep it can forget where its registers are.
+                alloc was := [world.pci_read(place, i, 4) for i in [PLACE, PLACE + 4]]
+                world.pci_write(place, at + 4, 2, now & 0xFFFC)
+                world.sleep(20)
+                if (world.pci_read(place, PLACE, 4) & 0xFFFFFFF0) == 0 {
+                    world.pci_write(place, PLACE, 4, was[0])
+                    world.pci_write(place, PLACE + 4, 4, was[1])
+                }
+            }
+            return none
+        }
+        at := world.pci_read(place, at + 1, 1) & 0xFC
+        most -= 1
+    }
+    return none
+}
+
+proc is_wide(world, place) { return (world.pci_read(place, PLACE, 4) & 6) == 4 }
+
+proc place_now(world, place) {
+    alloc base := world.pci_read(place, PLACE, 4) & 0xFFFFFFF0
+    if is_wide(world, place) { base := base | (world.pci_read(place, PLACE + 4, 4) << 32) }
+    return base
+}
+
+# Give it a place. The windows can have in them what no table tells of, so a place counts only
+# when the controller answers there.
+proc settle(world, place, windows) {
+    alloc taken := world.taken()
+    alloc tried := 0
+    # Those above 4 GiB first: they are large and nearly empty.
+    alloc high := [w for w in windows if w[0] >= 0x100000000 and is_wide(world, place)]
+    for [from, to] in high + [w for w in windows if w[1] < 0x100000000] {
+        for base in free_places(from, to, taken) {
+            if answers_at(world, place, base) { return base }
+            tried += 1
+        }
+    }
+    world.pci_write(place, PLACE, 4, 0)
+    if is_wide(world, place) { world.pci_write(place, PLACE + 4, 4, 0) }
+    raise("I2cError", f"the controller {place} has no place in memory, and none of {tried} others was right")
+}
+
+proc answers_at(world, place, base) {
+    alloc was := world.pci_read(place, COMMAND, 2)
+    world.pci_write(place, COMMAND, 2, was & (0xFFFF ^ ANSWERS))
+    world.pci_write(place, PLACE, 4, base & 0xFFFFFFFF)
+    if is_wide(world, place) { world.pci_write(place, PLACE + 4, 4, base >> 32) }
+    world.pci_write(place, COMMAND, 2, was | ANSWERS)
+    if place_now(world, place) == base {
+        world.write32(base + RESETS, 0)
+        world.write32(base + RESETS, RUNS)
+        world.sleep(1)
+        # These registers are there with every such device.
+        alloc abilities := world.read32(base + ABILITIES)
+        if abilities != 0xFFFFFFFF and (abilities & 0xF0) == 0 and (world.read32(base + RESETS) & RUNS) == RUNS { return true }
+    }
+    world.pci_write(place, COMMAND, 2, was & (0xFFFF ^ ANSWERS))
+    return false
+}
+
+# Some places in a window that nobody has: just below its end, and just above and below what
+# others have. Firmware puts what it does not tell of anywhere, but seldom at both.
+proc free_places(from, to, taken) {
+    alloc out := []
+    proc try_place(base) {
+        base := base & (0 - STEP)
+        if base < from or base + STEP - 1 > to or base in out { return none }
+        for [a, b] in taken { if base <= b and base + STEP > a { return none } }
+        return append(out, base)
+    }
+    try_place(to + 1 - STEP)
+    for [a, b] in taken { if a <= to and b >= from { try_place(b + STEP) } }
+    try_place(from + STEP - 1)
+    for [a, b] in taken { if a <= to and b >= from { try_place(a - STEP) } }
+    return out[:8]
+}

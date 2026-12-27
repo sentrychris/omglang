@@ -1,0 +1,206 @@
+;;;omg
+# tools/touchpad/pad.omg
+#
+# One touchpad, from the first word to it to what a mouse would say:
+#
+#     alloc p := pad.Pad(device, world, settings, act)
+#     p.begin()              makes it tell where the fingers are, not what a mouse would do
+#     p.turn()               asks it for news. Says after how many ms again
+#     p.typed(), p.rest()    somebody types; nobody is to press a button any more
+#
+# `device` is a hid.Device, `settings` and `act` are for hand.omg, and `world` has now(),
+# sleep(ms) and say(text). begin() and turn() raise I2cError and HidError; one that is no
+# touchpad and no mouse, but a touch screen or a keyboard, is a NoPadError.
+
+import "std/str" as str
+import "frames.omg" as frames
+import "hand.omg" as hand
+import "reports.omg" as reports
+
+alloc MOST_FINGERS     := 0x000D0055      # how many it can follow at once
+alloc PROOF            := 0xFF0000C5      # that its maker has had it tested, for Windows
+alloc MODE             := 0x000D0052      # what it tells: 0 what a mouse does, 3 fingers,
+alloc TELLS_FINGERS    := 0x000D0057      # whether it does
+alloc TELLS_BUTTONS    := 0x000D0058
+alloc SLOWER           := 0x000D0060      # and whether that may take longer, for the battery
+
+alloc WANTED           := {}
+for [use, v] in [[MODE, 3], [TELLS_FINGERS, 1], [TELLS_BUTTONS, 1], [SLOWER, 0]] { WANTED[use] := v }
+
+alloc X                := 0x00010030      # of a mouse
+alloc Y                := 0x00010031
+alloc WHEEL            := 0x00010038
+alloc LEFT             := 0x00090001
+
+alloc SOON             := 3               # ms until the next question while fingers are there,
+alloc LATER            := 8               # when they have gone,
+alloc SELDOM           := 25              # and when there has not been any news for
+alloc QUIET            := 2000            # so long. After news the next question comes at once:
+alloc MOST_AT_ONCE     := 8               # there can be more. But not without end
+
+alloc GONE             := 100             # ms after which fingers are no longer there of
+alloc QUESTIONS        := 5               # which nothing is heard, in so many answers at least
+
+alloc PATIENCE         := 2000            # so long it may not answer at all
+alloc REMINDS          := 1000            # ms between two tries to have it tell of fingers
+alloc REPEATS          := 8               # a mouse that says the same again has moved again, but
+                                          # not for ever
+alloc SHOWN            := 24              # the first messages are for the log
+
+class Pad {
+    proc init(device, world, settings, act) {
+        self.device := device
+        self.world := world
+        self.act := act
+        self.settings := settings
+        self.is_mouse := false
+        self.last := none
+        self.same := 0
+        self.heard := world.now()         # the last news,
+        self.answered := world.now()      # and the last answer
+        self.empty := 0
+        self.at_once := 0                 # questions without a pause
+        self.reminded := [0, 0]           # how often, and when
+        self.shown := 0
+    }
+
+    proc begin() {
+        self.device.begin()
+        alloc fields := self.device.fields
+        self.frames := frames.Frames(fields)
+        self.hand := hand.Hand(self.frames.width, self.frames.height, self.settings, self.act)
+        self.mouse := [f for f in fields.input if f.kind == reports.MOUSE]
+        self.is_mouse := not self.frames.works()
+        if self.is_mouse {
+            alloc others := [f for f in fields.input if f.kind in [0x000D0002, 0x000D0004]]
+            if others != [] or [f for f in self.mouse if f.use == X] == [] { raise("NoPadError", "it is no touchpad") }
+            self.world.say("it does not tell of fingers, only what a mouse would do")
+        } else {
+            self.ask_for_fingers()
+        }
+        self.heard := self.world.now()
+        self.answered := self.heard
+        return none
+    }
+
+    # Settings that belong together are in one report, and go there together.
+    proc ask_for_fingers() {
+        alloc all := self.device.fields.feature
+        # Some tell of fingers only to those who have read this, as Windows does.
+        for use in [MOST_FINGERS, PROOF] {
+            alloc its := [f.report for f in all if f.use == use]
+            if its != [] { self.try_to("read", its[0], proc() { return self.device.feature(its[0]) }) }
+        }
+        alloc done := []
+        for f in all {
+            if not has_key(WANTED, f.use) or f.report in done { continue }
+            append(done, f.report)
+            alloc together := [g for g in all if g.report == f.report]
+            alloc b := none
+            # What else is in there is to stay as it is.
+            if [1 for g in together if not has_key(WANTED, g.use) and g.use != 0] != [] {
+                b := self.try_to("read", f.report, proc() { return self.device.feature(f.report) })
+            }
+            b := b ?? bytes_repeat(0, reports.length_of(self.device.fields, "feature", f.report))
+            # Elan has two places for the mode. As with Linux, only the first is for us.
+            alloc given := []
+            for g in together {
+                if not has_key(WANTED, g.use) or g.use in given { continue }
+                append(given, g.use)
+                reports.put_value(g, b, WANTED[g.use])
+            }
+            self.try_to("set", f.report, proc() { return self.device.set_feature(f.report, b) })
+        }
+        return none
+    }
+
+    proc try_to(what, report, does) {
+        try { return does() } except e: I2cError | HidError {
+            self.world.say(f"cannot {what} its report {report}: {e}")
+        }
+        return none
+    }
+
+    proc typed() { return self.is_mouse ? none : self.hand.typed(self.world.now()) }
+
+    proc rest() { return self.is_mouse ? self.act(0, 0, 0, 0) : self.hand.lift(self.world.now()) }
+
+    proc turn() {
+        alloc m := none
+        alloc begun := self.world.now()
+        try {
+            m := self.device.next()
+            self.answered := self.world.now()
+        } except e: I2cError {
+            # It may sleep, or be one that is silent when it has nothing to say. That one still
+            # answers other questions.
+            if begun - self.answered > PATIENCE {
+                self.device.describe()
+                self.answered := self.world.now()
+            }
+        }
+        alloc now := self.world.now()
+        alloc again := m != none and self.last != none and m.report == self.last.report and m.b == self.last.b
+        self.same := again ? self.same + 1 : 0
+        alloc is_from_mouse := m != none and [f for f in self.mouse if f.report == m.report] != []
+        if m != none and (not again or (is_from_mouse and self.same < REPEATS)) {
+            self.heard := now
+            self.empty := 0
+            self.last := m
+            self.show(m)
+            if is_from_mouse { self.as_mouse(m, now) } else { self.as_fingers(m, now) }
+            # Many have a message for each finger, and all of them come every few ms. Who waits
+            # after each falls behind.
+            self.at_once += 1
+            if self.at_once < MOST_AT_ONCE { return 0 }
+            self.at_once := 0
+            return 1
+        }
+        self.at_once := 0
+        if m == none { self.empty += 1 }
+        alloc quiet := now - self.heard
+        alloc wait := quiet < GONE ? SOON : (quiet < QUIET ? LATER : SELDOM)
+        if self.is_mouse { return wait }
+        if now - self.heard > GONE and self.empty >= QUESTIONS {
+            self.frames.forget()
+            self.hand.lift(now)
+        }
+        alloc due := self.hand.turn(now)
+        return due >= 0 and due < wait ? due : wait
+    }
+
+    proc as_fingers(m, now) {
+        alloc f := self.frames.take(m.report, m.b)
+        return f == none ? none : self.hand.frame(f, now)
+    }
+
+    # Touchpads begin as a mouse, and some become one again.
+    proc as_mouse(m, now) {
+        alloc [often, since] := self.reminded
+        if not self.is_mouse and often < 5 and now - since > REMINDS {
+            self.reminded := [often + 1, now]
+            self.world.say("it says what a mouse would do: asked again to tell of fingers")
+            self.ask_for_fingers()
+        }
+        alloc [dx, dy, wheel, buttons] := [0, 0, 0, 0]
+        for f in self.mouse {
+            if f.report != m.report { continue }
+            alloc v := reports.value(f, m.b) ?? 0
+            if f.moves and f.use == X { dx := v }
+            if f.moves and f.use == Y { dy := v }
+            if f.moves and f.use == WHEEL { wheel := v }
+            if f.use >= LEFT and f.use < LEFT + 3 and v != 0 { buttons := buttons | (1 << (f.use - LEFT)) }
+        }
+        return self.act(dx, dy, wheel, buttons)
+    }
+
+    proc show(m) {
+        if self.shown >= SHOWN { return none }
+        self.shown += 1
+        return self.world.say(f"message {m.report}: {as_hex(m.b)}")
+    }
+}
+
+proc as_hex(b) {
+    return str.join([f"{x:02x}" for x in b], " ")
+}

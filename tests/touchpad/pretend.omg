@@ -1,0 +1,458 @@
+;;;omg
+# tests/touchpad/pretend.omg: a notebook that does not exist, for tools/touchpad: a clock that
+# goes on by 1 us with each access and when somebody waits, a PCI device that is Intel's
+# controller for I2C, and on its bus a touchpad.
+#
+#     alloc world := pretend.new({...})        what it is like: see USUAL
+#     pretend.pc.touchpad                      the touchpad
+#
+# What a driver must not do with real ones is an entry in pc.faults: more in a queue than fits,
+# a byte that is not there, a change of the address while the controller is on.
+
+alloc pc := {}
+
+alloc USUAL := {
+    address: 0x15, register: 1,           # where the touchpad and its description are
+    base: 0x6001148000,                   # of the controller, 0 when the firmware has not
+    asleep: false,                        # given it a place. In D3, and it forgets its place
+    forgets: false,
+    depth: 64,                            # of its queues
+    dies: 0,                              # after so many us the controller does nothing more
+    vendor: 0x04F3, product: 0x309F,
+    fingers: 1,                           # in a message
+    most: 0,                              # length of its longest message, 0 for what it needs
+    numbered: true,                       # its messages have numbers
+    size: [1040, 730],                    # in 0.1 mm
+    steps: [3200, 2198],
+    sleepy: 0,                            # so many first messages it does not hear when it sleeps
+    reset_takes: 30,                      # ms
+    nothing: "zeros",                     # what it says when it has nothing to say: "zeros",
+                                          # "ones", "again", "deaf"
+    needs_proof: false,                   # tells of fingers only to who has read that
+    stubborn: 0,                          # does not listen to so many orders to tell of fingers
+    kind: "touchpad",                     # or "mouse", "screen"
+    lines: [6000, 9000]                   # how long the clock of the bus is up and down, in ns
+}
+
+alloc WORDS := {}
+
+proc new(how) {
+    for k, v in {
+        us: 0, how: {**USUAL, **how}, faults: [], said: [], config: bytes_repeat(0, 256), regs: {},
+        on: false, reset: 0, sent: [], came: [], busy_until: 0, at: "idle", aborted: false, why: 0, gave_up: 0,
+        speed: 0
+    } { pc[k] := v }
+    alloc c := pc.config
+    put(c, 0, 4, 0xA0E98086)
+    put(c, 4, 2, 0)
+    put(c, 6, 2, 0x10)
+    c[0x34] := 0x80
+    c[0x80] := 1
+    put(c, 0x84, 2, pc.how.asleep ? 3 : 0)
+    put(c, 0x10, 4, 4 | (pc.how.base & 0xFFFFF000))
+    put(c, 0x14, 4, pc.how.base >> 32)
+    pc.touchpad := Touchpad(pc.how)
+    return {
+        read32: read32, write32: write32, pci_read: pci_read, pci_write: pci_write,
+        taken: proc() { return [[0x6001100000, 0x600110FFFF], [0x80800000, 0x80903FFF]] },
+        now: now, sleep: proc(ms) {
+            pc.us += ms * 1000 + 60
+            work()
+            return none
+        },
+        say: proc(text) { return append(pc.said, text) }
+    }
+}
+
+proc now() { return pc.us // 1000 }
+proc fault(what) { return what in pc.faults ? none : append(pc.faults, what) }
+proc put(b, at, size, v) {
+    for i in 0..size { b[at + i] := (v >> (i * 8)) & 0xFF }
+    return none
+}
+proc get(b, at, size) {
+    alloc v := 0
+    for i in 0..size { v := v | (b[at + i] << (i * 8)) }
+    return v
+}
+
+# === PCI ====================================================================
+
+proc pci_read(place, at, size) {
+    if place != "0000:00:15.1" { return (1 << (size * 8)) - 1 }
+    return get(pc.config, at, size)
+}
+
+proc pci_write(place, at, size, v) {
+    if place != "0000:00:15.1" { return none }
+    if at == 0x10 { v := (v & 0xFFFFF000) | 4 }
+    if at == 0x84 and (get(pc.config, 0x84, 2) & 3) != 0 and (v & 3) == 0 and pc.how.forgets {
+        put(pc.config, 0x10, 4, 4)
+        put(pc.config, 0x14, 4, 0)
+    }
+    return put(pc.config, at, size, v)
+}
+
+proc register(at) {
+    alloc base := get(pc.config, 0x10, 4) & 0xFFFFF000 | get(pc.config, 0x14, 4) << 32
+    if base == 0 or at < base or at >= base + 4096 or (pc.config[4] & 2) == 0 or (pc.config[0x84] & 3) != 0 { return -1 }
+    return at - base
+}
+
+# === The Controller =========================================================
+#
+# DW_apb_i2c, as its manual has it. `sent` are the orders in the queue, `came` the bytes that
+# the touchpad has given. An order takes 9 clocks.
+
+proc read32(at) {
+    pc.us += 1
+    work()
+    alloc r := register(at)
+    if r < 0 { return 0xFFFFFFFF }
+    if r == 0x204 { return pc.reset }
+    if r == 0x2FC { return 0x04 }
+    if pc.reset != 7 { return 0xFFFFFFFF }
+    if r == 0xFC { return 0x44570140 }
+    if r == 0xF4 { return (pc.how.depth - 1) << 16 | (pc.how.depth - 1) << 8 | 0xEE }
+    if r == 0x9C { return pc.on ? 1 : 0 }
+    if r == 0x70 { return (pc.at != "idle" or pc.sent != [] ? 0x21 : 0) | (length(pc.sent) < pc.how.depth ? 2 : 0) | (pc.sent == [] ? 4 : 0) | (pc.came != [] ? 8 : 0) }
+    if r == 0x78 { return length(pc.came) }
+    if r == 0x34 { return pc.aborted ? 0x40 : 0 }
+    if r == 0x80 { return pc.why }
+    if r == 0x40 or r == 0x54 {
+        pc.aborted := false
+        pc.why := 0
+        return 0
+    }
+    if r == 0x10 {
+        if pc.came == [] {
+            fault("read a byte that is not there")
+            return 0
+        }
+        return list_pop(pc.came, 0)
+    }
+    return has_key(pc.regs, r) ? pc.regs[r] : 0
+}
+
+proc write32(at, v) {
+    pc.us += 1
+    work()
+    alloc r := register(at)
+    if r < 0 { return fault("wrote where nothing is") }
+    if r == 0x204 {
+        pc.reset := v
+        if v == 0 { switch_off() }
+        return none
+    }
+    if pc.reset != 7 { return fault("wrote while it is held in reset") }
+    if r == 0x6C {
+        if (v & 1) != 0 and not pc.on { pc.on := true }
+        if (v & 2) != 0 { hang_up() }
+        if (v & 1) == 0 { switch_off() }
+        return none
+    }
+    if r == 0x10 {
+        if not pc.on { return fault("sent something while it is off") }
+        # It takes nothing until somebody has looked why it has given up.
+        if pc.aborted { return none }
+        if length(pc.sent) >= pc.how.depth { return fault("more orders than fit") }
+        if pc.sent == [] and pc.busy_until < pc.us { pc.busy_until := pc.us }
+        return append(pc.sent, v)
+    }
+    if pc.on and r in [0x00, 0x04, 0x14, 0x18, 0x1C, 0x20, 0x7C] { return fault(f"changed {r:x} while it is on") }
+    pc.regs[r] := v
+    return none
+}
+
+proc switch_off() {
+    hang_up()
+    pc.on := false
+    pc.sent := []
+    pc.came := []
+    return none
+}
+
+proc hang_up() {
+    if pc.at != "idle" { pc.touchpad.stop() }
+    pc.at := "idle"
+    pc.sent := []
+    return none
+}
+
+# How long a byte takes in us.
+proc byte_time() {
+    alloc fast := (pc.regs[0] & 6) == 4
+    pc.speed := fast ? 400 : 100
+    return fast ? 23 : 90
+}
+
+proc work() {
+    if not pc.on or pc.aborted or (pc.how.dies > 0 and pc.us > pc.how.dies) { return none }
+    loop pc.sent != [] and pc.busy_until + byte_time() <= pc.us {
+        alloc order := list_pop(pc.sent, 0)
+        alloc reads := (order & 0x100) != 0
+        pc.busy_until += byte_time()
+        alloc wanted := reads ? "reads" : "writes"
+        if pc.at != wanted or (order & 0x400) != 0 {
+            pc.busy_until += byte_time()
+            if (pc.regs[4] & 0x3FF) != pc.how.address or not pc.touchpad.start(reads) { return abort(1) }
+            pc.at := wanted
+        }
+        if reads {
+            if length(pc.came) >= pc.how.depth { fault("bytes were lost: nobody has read them") } else { append(pc.came, pc.touchpad.give()) }
+        } elif not pc.touchpad.hear(order & 0xFF) { return abort(8) }
+        if (order & 0x200) != 0 {
+            pc.touchpad.stop()
+            pc.at := "idle"
+        }
+    }
+    return none
+}
+
+proc abort(why) {
+    pc.aborted := true
+    pc.why := why
+    pc.gave_up += 1
+    if pc.at != "idle" { pc.touchpad.stop() }
+    pc.at := "idle"
+    pc.sent := []
+    return none
+}
+
+# === The Touchpad ===========================================================
+
+class Touchpad {
+    proc init(how) {
+        self.how := how
+        self.awake := how.sleepy == 0
+        self.sleepy := how.sleepy
+        self.mode := 0
+        self.switches := 0
+        self.proven := false
+        self.stubborn := how.stubborn
+        self.ready_at := 0
+        self.heard := []
+        self.gives := to_bytes([])
+        self.given := 0
+        self.queue := []
+        self.last := to_bytes([])
+        self.log := []                    # commands
+        self.gone := false
+        self.about := how.kind == "touchpad" ? described(how) : (how.kind == "mouse" ? a_mouse(how.numbered) : a_screen())
+        alloc needs := 2 + (how.numbered ? 1 : 0) + (how.kind == "touchpad" ? 5 * how.fingers + 4 : 4)
+        self.most := how.most > 0 ? how.most : needs
+    }
+
+    # --- the bus
+
+    proc start(reads) {
+        if self.gone { return false }
+        if self.sleepy > 0 and not self.awake {
+            # It wakes up from being called, and hears only the next.
+            self.sleepy -= 1
+            if self.sleepy == 0 { self.awake := true }
+            return false
+        }
+        if pc.us < self.ready_at { return false }
+        if reads {
+            if self.heard == [] and self.queue == [] and self.how.nothing == "deaf" { return false }
+            self.gives := self.answer()
+            self.given := 0
+        }
+        self.heard := []
+        return true
+    }
+
+    proc hear(b) {
+        append(self.heard, b)
+        return true
+    }
+
+    proc give() {
+        self.given += 1
+        return self.given <= length(self.gives) ? self.gives[self.given - 1] : 0
+    }
+
+    proc stop() {
+        if length(self.heard) >= 4 and word(self.heard, 0) == 5 { self.command(self.heard[2:]) }
+        self.heard := []
+        return none
+    }
+
+    # --- what it is asked
+
+    proc answer() {
+        alloc h := self.heard
+        if h == [] { return self.message() }
+        alloc at := word(h, 0)
+        if at == self.how.register { return self.description() }
+        if at == 2 { return self.about }
+        if at == 5 and length(h) >= 6 and h[3] == 2 { return self.feature(h[2:]) }
+        append(self.log, f"asked for {h}")
+        return to_bytes([0xFF, 0xFF])
+    }
+
+    proc description() {
+        alloc b := bytes_repeat(0, 30)
+        alloc words := [30, 0x0100, length(self.about), 2, 3, self.most, 4, 0, 5, 6, self.how.vendor, self.how.product, 1]
+        for i, w in words { put(b, i * 2, 2, w) }
+        return b
+    }
+
+    proc message() {
+        if self.queue != [] {
+            self.last := list_pop(self.queue, 0)
+            return self.last
+        }
+        if self.how.nothing == "again" { return self.last }
+        return bytes_repeat(self.how.nothing == "ones" ? 0xFF : 0, self.most)
+    }
+
+    # [report, data] of a question or an order. Numbers from 15 on have a byte of their own.
+    proc which(c) {
+        alloc more := (c[0] & 15) == 15
+        return [more ? c[2] : c[0] & 15, c[(more ? 5 : 4):]]
+    }
+
+    proc feature(c) {
+        alloc [report, _] := self.which(c)
+        alloc data := none
+        if report == 2 { data := [5] }
+        if report == 6 {
+            data := bytes_to_list(bytes_repeat(0x5A, 256))
+            self.proven := true
+        }
+        if report == 3 { data := [self.mode, 0] }
+        if report == 5 { data := [self.switches, 0] }
+        # What it has set besides, which is not to be lost.
+        if report == 21 { data := [0x31 , 0x42] }
+        append(self.log, f"read {report}")
+        if data == none { return to_bytes([0, 0]) }
+        alloc size := 2 + (self.how.numbered ? 1 : 0) + length(data)
+        return to_bytes([size & 0xFF, size >> 8] + (self.how.numbered ? [report] : []) + data)
+    }
+
+    proc command(c) {
+        if c[1] == 1 {
+            append(self.log, "reset")
+            self.ready_at := pc.us + self.how.reset_takes * 1000
+            self.mode := 0
+            self.switches := 0
+            self.queue := [to_bytes([0, 0])]
+            self.last := to_bytes([])
+        }
+        if c[1] == 8 { append(self.log, (c[0] & 3) == 0 ? "on" : "asleep") }
+        if c[1] == 3 {
+            alloc [report, data] := self.which(c)
+            alloc head := self.how.numbered ? 3 : 2
+            append(self.log, f"set {report}: {data[head:]}")
+            if word(data, 0) != length(data) { append(self.log, f"says that these are {word(data, 0)} bytes") }
+            if report == 3 {
+                if self.stubborn > 0 { self.stubborn -= 1 } elif self.proven or not self.how.needs_proof { self.mode := data[head] }
+            }
+            if report == 5 { self.switches := data[head] }
+            if report in [3, 5] and length(data) != head + 2 { append(self.log, f"has {length(data) - head} bytes and not 2") }
+        }
+        return none
+    }
+
+    # --- what somebody does with it
+
+    # fingers: [[id, x, y] or [id, x, y, "palm"], ...], in mm. Those that are lifted now:
+    # [id, x, y, "up"]. As a mouse it tells what moved.
+    proc touch(fingers, pressed) {
+        if self.mode != 3 {
+            return self.say(1, [pressed ? 1 : 0, 3, 0xFE, 0])
+        }
+        alloc n := length(fingers)
+        alloc slots := self.how.fingers
+        alloc from := 0
+        loop from == 0 or from < n {
+            alloc b := []
+            for i in 0..slots {
+                alloc f := from + i < n ? fingers[from + i] : [0, 0, 0, "up"]
+                alloc what := length(f) > 3 ? f[3] : ""
+                alloc x := int(f[1] * 10.0 / self.how.size[0] * self.how.steps[0])
+                alloc y := int(f[2] * 10.0 / self.how.size[1] * self.how.steps[1])
+                b := b + [(what == "palm" ? 0 : 1) | (what == "up" ? 0 : 2) | (f[0] << 4), x & 0xFF, x >> 8, y & 0xFF, y >> 8]
+            }
+            alloc time := pc.us // 100 & 0xFFFF
+            self.say(4, b + [time & 0xFF, time >> 8, from == 0 ? n : 0, pressed ? 1 : 0])
+            from += slots
+        }
+        return none
+    }
+
+    proc say(report, b) {
+        alloc all := (self.how.numbered ? [report] : []) + b
+        return append(self.queue, to_bytes([length(all) + 2, 0] + all))
+    }
+}
+
+proc bytes_to_list(b) { return [x for x in b] }
+proc word(b, at) { return b[at] | (b[at + 1] << 8) }
+
+# === Descriptions ===========================================================
+#
+# In the language of HID. Each item: what it is and how many bytes follow.
+
+proc two(v) { return [v & 0xFF, v >> 8] }
+
+proc a_mouse(numbered) {
+    return to_bytes([
+        0x05, 0x01, 0x09, 0x02, 0xA1, 0x01] + (numbered ? [0x85, 0x01] : []) + [0x09, 0x01, 0xA1, 0x00,     # a mouse, message 1
+        0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x03, 0x81, 0x02,     # three buttons
+        0x95, 0x05, 0x81, 0x03,
+        0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x03, 0x81, 0x06,
+        0xC0, 0xC0
+    ])
+}
+
+proc a_screen() {
+    return to_bytes([
+        0x05, 0x0D, 0x09, 0x04, 0xA1, 0x01, 0x85, 0x04, 0x09, 0x22, 0xA1, 0x02,
+        0x09, 0x42, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02, 0x95, 0x07, 0x81, 0x03,
+        0x05, 0x01, 0x26, 0xFF, 0x0F, 0x75, 0x10, 0x95, 0x01, 0x09, 0x30, 0x81, 0x02, 0x09, 0x31, 0x81, 0x02,
+        0xC0, 0xC0
+    ])
+}
+
+# As the touchpads of Elan have it: a mouse, then a touchpad, then what can be set.
+proc described(how) {
+    alloc out := how.numbered ? bytes_to_list(a_mouse(true)) : []
+    proc number(n) { return how.numbered ? [0x85, n] : [] }
+    out := out + [0x05, 0x0D, 0x09, 0x05, 0xA1, 0x01] + number(4)
+    for i in 0..how.fingers {
+        out := out + [
+            0x05, 0x0D, 0x09, 0x22, 0xA1, 0x02,
+            0x15, 0x00, 0x25, 0x01, 0x09, 0x47, 0x09, 0x42, 0x95, 0x02, 0x75, 0x01, 0x81, 0x02,              # sure, touches
+            0x95, 0x02, 0x81, 0x03,
+            0x25, 0x0F, 0x75, 0x04, 0x95, 0x01, 0x09, 0x51, 0x81, 0x02,                                      # its number
+            0x05, 0x01, 0x15, 0x00, 0x26] + two(how.steps[0]) + [0x75, 0x10, 0x55, 0x0E, 0x65, 0x11,        # 0.01 cm
+            0x09, 0x30, 0x35, 0x00, 0x46] + two(how.size[0]) + [0x95, 0x01, 0x81, 0x02,
+            0x26] + two(how.steps[1]) + [0x46] + two(how.size[1]) + [0x09, 0x31, 0x81, 0x02, 0xC0]
+    }
+    out := out + [
+        0x05, 0x0D, 0x55, 0x0C, 0x66, 0x01, 0x10, 0x47, 0xFF, 0xFF, 0x00, 0x00, 0x27, 0xFF, 0xFF, 0x00, 0x00,
+        0x75, 0x10, 0x95, 0x01, 0x09, 0x56, 0x81, 0x02,                                                      # when it was
+        0x55, 0x00, 0x65, 0x00, 0x45, 0x00, 0x09, 0x54, 0x25, 0x7F, 0x75, 0x08, 0x81, 0x02,                  # how many fingers
+        0x05, 0x09, 0x09, 0x01, 0x25, 0x01, 0x75, 0x01, 0x81, 0x02, 0x95, 0x07, 0x81, 0x03                   # the button
+    ]
+    if how.numbered {
+        out := out + [
+            0x05, 0x0D, 0x85, 0x02, 0x09, 0x55, 0x09, 0x59, 0x75, 0x04, 0x95, 0x02, 0x25, 0x0F, 0xB1, 0x02,
+            0x06, 0x00, 0xFF, 0x85, 0x06, 0x09, 0xC5, 0x15, 0x00, 0x26, 0xFF, 0x00, 0x75, 0x08, 0x96, 0x00, 0x01, 0xB1, 0x02
+        ]
+    }
+    out := out + [0xC0]
+    if not how.numbered { return to_bytes(out) }
+    return to_bytes(out + [
+        0x05, 0x0D, 0x09, 0x0E, 0xA1, 0x01, 0x85, 0x03, 0x09, 0x22, 0xA1, 0x00,
+        0x09, 0x52, 0x15, 0x00, 0x25, 0x0A, 0x75, 0x08, 0x95, 0x02, 0xB1, 0x02, 0xC0,                        # fingers or mouse
+        0x09, 0x22, 0xA1, 0x00, 0x85, 0x05, 0x09, 0x57, 0x09, 0x58, 0x25, 0x01, 0x75, 0x01, 0x95, 0x02, 0xB1, 0x02,
+        0x95, 0x0E, 0xB1, 0x03, 0xC0,                                                                        # as with Elan 14 spare bits
+        0x85, 0x15, 0x09, 0x60, 0x75, 0x01, 0x95, 0x01, 0xB1, 0x02, 0x95, 0x07, 0xB1, 0x03,                  # number 21
+        0x06, 0x00, 0xFF, 0x09, 0x01, 0x75, 0x08, 0x95, 0x01, 0x26, 0xFF, 0x00, 0xB1, 0x02,
+        0xC0
+    ])
+}

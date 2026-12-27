@@ -1,0 +1,243 @@
+;;;omg
+# tools/touchpad/touchpad.omg
+#
+#     omg-touchpad              which touchpads the computer has, and whether they work
+#     omg-touchpad --service    looks after them: a service of OMG OS does that
+#
+# The touchpad of a newer notebook is on a small bus of its board. This program drives the
+# controller of the bus (controller.omg) and the touchpad on it (hid.omg), finds out what the
+# fingers do (frames.omg) and what they mean (hand.omg), and tells the kernel what a mouse
+# would say: whoever reads /dev/input/event1 sees one.
+#
+# A touchpad that is a PS/2 mouse, or one on USB, does not need it.
+#
+# /etc/touchpad.toml can have some of it otherwise. This is what happens without the file:
+#
+#     tap = true         # a short touch is a click
+#     natural = true     # what is on the screen goes where the fingers go
+#     speed = 5          # from 1 to 10
+#     typing = true      # what touches it while somebody types does not count
+
+import "std/bytes" as bytes
+import "std/dict" as dict
+import "std/json" as json
+import "std/str" as str
+import "std/toml" as toml
+import "../power/client.omg" as client
+import "../power/hardware.omg" as hardware
+import "hand.omg" as hand
+import "service.omg" as service
+
+alloc SETTINGS         := "/etc/touchpad.toml"
+alloc POWER            := "/run/power"
+alloc STATE            := "/run/touchpad"
+alloc MOUSE            := "/dev/input/event1"
+alloc KEYBOARD         := "/dev/input/event0"
+alloc PCI              := "/sys/bus/pci/devices"
+
+alloc PATIENCE         := 120000          # ms until we believe that there is no omg-power
+
+alloc RECORD           := 24              # bytes of an event, as on Linux
+alloc EV_SYN           := 0
+alloc EV_KEY           := 1
+alloc EV_REL           := 2
+alloc REL_WHEEL        := 8
+alloc BTN_LEFT         := 0x110
+
+# Shift, Ctrl, Alt and the key with the logo: they go together with a click.
+alloc HELD             := [29, 42, 54, 56, 97, 100, 125, 126]
+
+# === Settings ===============================================================
+
+proc settings() {
+    alloc out := {**hand.USUAL}
+    if not file_exists(SETTINGS) { return out }
+    try {
+        alloc h := file_open(SETTINGS, "r")
+        alloc text := ""
+        try { text := file_read(h) } finally { file_close(h) }
+        alloc given := toml.parse(text)
+        for name, usual in hand.USUAL {
+            alloc v := dict.get(given, name, usual)
+            alloc fits := name == "speed" ? type_of(v) == 2 and v >= 1 and v <= 10 : type_of(v) == type_of(usual)
+            if fits { out[name] := v } else { emit f"{SETTINGS}: {name} " + (name == "speed" ? "goes from 1 to 10" : "can be true or false") }
+        }
+    } except e { emit f"{SETTINGS}: {e}" }
+    return out
+}
+
+# === The Computer ===========================================================
+
+proc world() {
+    alloc hw := hardware.new(none)
+    return {
+        read32: proc(at) { return hw.mem_read(at, 4) }, write32: proc(at, v) { return hw.mem_write(at, 4, v) },
+        pci_read: hw.pci_read, pci_write: hw.pci_write, taken: taken,
+        now: hw.now, sleep: hw.sleep, say: hw.say
+    }
+}
+
+# The memory that PCI devices have, [from, to], and what bridges pass on.
+proc taken() {
+    alloc hw := hardware.new(none)
+    alloc out := []
+    for place in read_dir(PCI) {
+        if (hw.pci_read(place, 0x0E, 1) & 0x7F) == 1 {
+            alloc [low, high] := [hw.pci_read(place, 0x20, 2), hw.pci_read(place, 0x22, 2)]
+            if low <= high { append(out, [(low & 0xFFF0) << 16, (high & 0xFFF0) << 16 | 0xFFFFF]) }
+            alloc [from, to] := [hw.pci_read(place, 0x24, 2), hw.pci_read(place, 0x26, 2)]
+            if from <= to { append(out, [hw.pci_read(place, 0x28, 4) << 32 | (from & 0xFFF0) << 16, hw.pci_read(place, 0x2C, 4) << 32 | (to & 0xFFF0) << 16 | 0xFFFFF]) }
+            continue
+        }
+        alloc h := file_open(f"{PCI}/{place}/resource", "r")
+        alloc text := ""
+        try { text := file_read(h) } finally { file_close(h) }
+        for line in str.split(text, "\n") {
+            alloc parts := str.split(line, " ")
+            if length(parts) != 3 { continue }
+            alloc [from, to, kind] := [number(p) for p in parts]
+            if to > from and (kind & 0x200) != 0 { append(out, [from, to]) }
+        }
+    }
+    return out
+}
+
+# "0x000000fe" as these files have it.
+proc number(text) {
+    alloc n := 0
+    for b in bytes.from_hex(text[2:]) { n := n << 8 | b }
+    return n
+}
+
+# === What the Kernel is Told ================================================
+
+class Mouse {
+    proc init() {
+        self.h := file_open(MOUSE, "rb+")
+        self.down := 0
+    }
+
+    proc act(dx, dy, wheel, buttons) {
+        alloc out := to_bytes([])
+        proc add(kind, code, value) {
+            alloc b := bytes_repeat(0, RECORD)
+            b[16] := kind
+            b[18] := code & 0xFF
+            b[19] := code >> 8
+            for i in 0..4 { b[20 + i] := (value >> (i * 8)) & 0xFF }
+            out := out + b
+            return none
+        }
+        if dx != 0 { add(EV_REL, 0, dx) }
+        if dy != 0 { add(EV_REL, 1, dy) }
+        if wheel != 0 { add(EV_REL, REL_WHEEL, wheel) }
+        # 1 is the left button, 2 the right one and 4 the one in the middle, here and there.
+        for i in 0..3 {
+            alloc bit := 1 << i
+            if (buttons & bit) != (self.down & bit) { add(EV_KEY, BTN_LEFT + i, (buttons & bit) != 0 ? 1 : 0) }
+        }
+        if length(out) == 0 { return none }
+        self.down := buttons
+        add(EV_SYN, 0, 0)
+        return tcp_write(self.h, out)
+    }
+}
+
+# Whether a key went down in these records.
+proc has_typed(b) {
+    for i in 0..length(b) // RECORD {
+        alloc at := i * RECORD
+        alloc code := b[at + 18] | (b[at + 19] << 8)
+        if b[at + 16] == EV_KEY and b[at + 20] != 0 and code < 248 and not (code in HELD) { return true }
+    }
+    return false
+}
+
+# === The Service ============================================================
+
+proc serve() {
+    alloc mouse := none
+    try { mouse := Mouse() } except e {
+        exit_with_error(f"omg-touchpad: this system has no {MOUSE}: {e}")
+    }
+    alloc keyboard := none
+    try { keyboard := file_open(KEYBOARD, "rb") } except e { }
+    alloc st := {asked: false, shown: none, since: clock_ms()}
+    alloc pads := service.Service(world(), settings(), proc(dx, dy, wheel, buttons) { return mouse.act(dx, dy, wheel, buttons) })
+    alloc feed := client.Feed(POWER, false)
+
+    proc hear(m) {
+        if has_key(m, "touchpads") {
+            emit "the tables of the computer: " + json.stringify(m)
+            pads.found(m)
+        }
+        if dict.get(m, "rested", false) { pads.again() }
+        return none
+    }
+
+    loop true {
+        feed.turn(hear)
+        alloc there := feed.handles() != []
+        if not there { st.asked := false }
+        # Which there are does not change while the computer runs.
+        if there and not st.asked and st.shown == none { st.asked := feed.send({do: "touchpads"}) }
+        alloc wait := pads.turn()
+        if pads.shown() != (st.shown ?? []) or (st.shown == none and pads.answered) {
+            st.shown := pads.shown()
+            show(st.shown)
+        }
+        if st.shown == [] {
+            emit "there is no touchpad on a bus of the board"
+            return none
+        }
+        if st.shown == none and clock_ms() - st.since > PATIENCE {
+            emit "omg-power does not say which touchpads there are"
+            return none
+        }
+        if (not there or st.shown == none) and (wait < 0 or wait > 1000) { wait := 1000 }
+        alloc listens := feed.handles() + (keyboard == none or pads.list == [] ? [] : [keyboard])
+        if listens == [] {
+            sleep_ms(wait)
+        } else {
+            alloc ready := tcp_poll(listens, [], wait)[0]
+            if keyboard != none and keyboard in ready {
+                alloc b := tcp_read(keyboard, 64 * RECORD)
+                if length(b) == 0 {
+                    file_close(keyboard)
+                    keyboard := none
+                } elif has_typed(b) { pads.typed() }
+            }
+        }
+    }
+}
+
+# For the command. A whole file at once, or none.
+proc show(list) {
+    try {
+        alloc h := file_open(STATE + ".new", "w")
+        try { file_write(h, json.stringify(list) + "\n") } finally { file_close(h) }
+        file_rename(STATE + ".new", STATE)
+    } except e { emit f"{STATE}: {e}" }
+    return none
+}
+
+# === The Command ============================================================
+
+proc tell() {
+    if not file_exists(STATE) { exit_with_error("omg-touchpad: the service for this does not run") }
+    alloc h := file_open(STATE, "r")
+    alloc list := none
+    try { list := json.parse(file_read(h)) } finally { file_close(h) }
+    if list == [] { emit "this computer has no touchpad that needs this. One on PS/2 or USB works without" }
+    for t in list { emit f"{t.id == "" ? t.name : t.id}: " + (t.works ? t.what : (t.what == "" ? "is being looked for" : "does not work: " + t.what)) }
+    return none
+}
+
+proc main() {
+    alloc given := args[1:]
+    if given == [] { return tell() }
+    if given != ["--service"] { exit_with_error("usage: omg-touchpad [--service]") }
+    return serve()
+}
+
+main()
