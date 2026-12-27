@@ -51,6 +51,13 @@ State on 2026-12-27. The guides beside the programs say how things work:
   tries both orders of a child's exit and the report becoming ready.
   In QEMU, `os-system` follows an ordinary user's crash through the
   [kernel and service](kernel.md#what-a-crash-leaves-behind-k49) to Logs.
+- Start a shell with `process_start(argv, {pty: [rows, columns]})`.
+  Starting it first and resizing later can give the first `stty size`
+  in the shell `0 0`. The [terminal tests](../../tests/term/README.md)
+  take that first reading. The window collects its own children's exit
+  codes and restores the default handling of `CHLD` at startup. When
+  the login service gives `Program` a terminal it has already opened,
+  the service owns the process and needs the exit code for `admin`.
 
 **Services that run as root**
 - They never open a file of a user, not even after looking what it is:
