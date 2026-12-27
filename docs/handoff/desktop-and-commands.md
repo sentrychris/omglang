@@ -49,6 +49,8 @@ State on 2026-12-27. The guides beside the programs say how things work:
   for Logs to read. In `tests/run.sh desktop-shell`, `reports` uses the
   service and opens the report with Logo + M, Tab and Enter. `parts`
   tries both orders of a child's exit and the report becoming ready.
+  In QEMU, `os-system` follows an ordinary user's crash through the
+  [kernel and service](kernel.md#what-a-crash-leaves-behind-k49) to Logs.
 
 **Services that run as root**
 - They never open a file of a user, not even after looking what it is:

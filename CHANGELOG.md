@@ -6,6 +6,12 @@ larger changes are listed; the pull requests have the rest.
 
 ## Unreleased
 
+- G46. When a program crashes, the desktop offers to open its report
+  in Logs. The message names the program. Only the owner sees the
+  offer, and the details stay in the report.
+- K56. The crash service was getting root's user and group numbers
+  even for an ordinary program. It now gets the program's own numbers.
+  Reports reserved for root stay private.
 - K55. A socket timeout on OMG OS could end early when several timer
   interrupts were late. The kernel now checks the same monotonic clock
   programs use before ending the wait.

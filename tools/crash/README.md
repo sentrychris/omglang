@@ -54,7 +54,10 @@ programs = 50   # and so many of programs; 0: none are made
 
 - Nobody has tried it on a real computer. Whether memory keeps what it had while the computer restarts is up to its firmware. In QEMU it does, with SeaBIOS and with OVMF.
 - The memory holds 16 KiB of the log. What came before that is in `/var/log/kernel.log`, up to the last second or so.
-- Programs that `omg --build` makes have no names in them, so there are only addresses. That is also so for code that a program writes itself while it runs, as Java and Node.js do, and there the list of callers may end early.
+- Linux executables from `omg --build` carry the names of their procs.
+  After `strip` removes the names, a report may have only addresses.
+  For code that a program writes while it runs, as Java and Node.js do,
+  the list of callers may also end early.
 - Of a stack only the 64 KiB that were used last are looked at, and at most 200 callers.
 - With the service running, `ulimit -c unlimited` alone leaves no core file. `programs = 0` and a restart, or `echo core > /proc/sys/kernel/core_pattern`, give that back.
 

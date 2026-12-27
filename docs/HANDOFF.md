@@ -19,7 +19,7 @@ before taking a lane.
 passed on its second attempt. For a failure on a different host, see the
 [test setup](../tests/README.md#running) and the [kernel comparisons](handoff/kernel.md).
 For the work since then see [errors in the standard library](handoff/language.md),
-[sleep and the lock screen](handoff/desktop-and-commands.md) and
+[sleep, the lock screen and crash notices](handoff/desktop-and-commands.md) and
 [unplugging a phone](handoff/disks-and-devices.md). The network suite now
 checks [both directions of the web connection](handoff/network.md#the-browser-in-the-guest)
 in QEMU, including the browser itself.
