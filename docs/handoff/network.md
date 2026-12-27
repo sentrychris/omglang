@@ -24,8 +24,9 @@ with Linux, for slow lines and for Wi-Fi with a real hostapd, with a README.
 
 ## What nobody has tried
 
-Everything was tried in QEMU without KVM, or on Linux. **Never on real hardware**: no network
-card, no USB adapter, no Wi-Fi radio, no printer, no phone, no real IPv6 network, no Windows, Mac or
+Everything was tried in QEMU without KVM, or on Linux. On real hardware only [one laptop's
+Wi-Fi card](disks-and-devices.md#the-first-laptop) was, for minutes. **Never tried**: a network
+card with a cable, a USB adapter, a printer, no phone, no real IPv6 network, no Windows, Mac or
 NAS on the other side. Drivers for cards that QEMU does not have (I210 to I350, I217 to I219,
 8168, 8169) were written from data sheets and OpenBSD's drivers and have never run.
 The cryptography of SSH, SMB, Wi-Fi and TLS is ours and no outsider has reviewed it.

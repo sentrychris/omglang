@@ -88,7 +88,7 @@ Tests: `tests/run.sh power`, and the part `acpi` of `os-boot`.
 
 ## Limits
 
-- **No real computer has run it.** It was tested with the tables of five notebooks (Asus, Dell, Lenovo, a ThinkPad and a Toshiba) and a controller made of software, and in QEMU. On a real one something may be missing.
+- **One real computer has run it**, an Asus X1500E: the cable and the battery are read, the events of its controller arrive, and it switches off. The lid is found, but was not tried, nor was sleep. Beyond that it was tested with the tables of five notebooks (Asus, Dell, Lenovo, a ThinkPad and a Toshiba) and a controller made of software, and in QEMU.
 - Events that arrive through a pin of the chipset (GPIO), as on tablets, are not heard. The battery is still looked at every ten seconds.
 - Batteries behind SMBus or I2C are not known.
 - Asleep, a notebook uses more than with S3, the deeper sleep of older firmware: the memory, the graphics card and the disks stay on, and so does the light behind a black screen. How much more nobody has measured.

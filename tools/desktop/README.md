@@ -523,7 +523,8 @@ Tests: `tests/run.sh desktop-shell`.
   when it was told to close and then sends nothing at all for five
   seconds, but not while somebody types into it.
 - The bar and the lock before sleep have tests with made-up files and a
-  stand-in for the power service on Linux. Nobody has tried a real laptop.
+  stand-in for the power service on Linux. On one real laptop the bar showed
+  its battery; the lock before sleep was not tried there.
 - As on X11, every program that is let in can see the titles of all
   windows, read the clipboard, and ask for a window to be closed.
 - One screen, at one size that is set at the start, 96 dots to an inch.

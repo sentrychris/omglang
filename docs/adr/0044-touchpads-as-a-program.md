@@ -51,5 +51,6 @@ chipset, and programs cannot wait for one.
 - A touch does not wake a sleeping computer. A key, the lid and the power button do.
 - Another controller, or a touchpad with a language of its own, is another file here and does
   not touch the kernel.
-- It has been tried with imitated devices only, among them one that Linux's own drivers take
-  for a touchpad of ELAN. Real ones will show what those did not.
+- It was written with imitated devices only, among them one that Linux's own drivers take for a
+  touchpad of ELAN. The first real one, an ELAN1200, then worked at the first try, on
+  27 December 2026. Those of other makers will show what these did not.

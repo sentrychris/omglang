@@ -35,6 +35,7 @@ Some of it can be otherwise, in the file `/etc/touchpad.toml`:
 
 After a change, `admin service restart touchpad` reads the file again.
 
-**Nobody has tried a real touchpad with this yet**, only ones that a program imitates.
+**One real touchpad has been tried so far**, the ELAN1200 of an Asus X1500E: moving, clicking and
+dragging work. The others were only tested with ones that a program imitates.
 
 See also [omg-power](omg-power.md), which finds them, and [service](service.md).

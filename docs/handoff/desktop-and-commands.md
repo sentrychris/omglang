@@ -22,7 +22,8 @@ console disk. It does not exercise account creation.
 
 ## What nobody has tried
 
-- The desktop on a physical x86-64 computer.
+- The desktop on a physical x86-64 computer, except for a few minutes on
+  [one laptop](disks-and-devices.md#the-first-laptop).
 - A real keyboard, and any keyboard layout by somebody who writes with it.
 - The battery and disk warnings, sleep and the locked screen on waking on a real laptop.
 - Real printers for PDF pages; they were sent to made-up printers only.

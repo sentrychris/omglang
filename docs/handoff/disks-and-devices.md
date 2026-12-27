@@ -1,8 +1,9 @@
 # Handing over: disks, sticks, USB and the first try on a real PC
 
-State on 2026-12-26. What is written elsewhere is only linked here. **Nobody has run OMG OS on a
-real x86-64 PC.** All of it was tried in QEMU 8.2 without KVM, and where it says so on Linux 6.8.
-Keep saying that until somebody has, and do not call any hardware supported.
+State on 2026-12-26, with [the first laptop](#the-first-laptop) added a day later. What is written
+elsewhere is only linked here. **One real x86-64 PC has run OMG OS, from a stick.** All else was tried
+in QEMU 8.2 without KVM, and where it says so on Linux 6.8. Say so, and do not call any hardware
+supported.
 
 ## What is on main
 
@@ -53,16 +54,37 @@ report is on the stick in `\REPORT\NNN\`. Reading one:
 
 Nobody but the owner of a stick writes to it, and it is not a release: both were decided.
 
+## The first laptop
+
+An Asus X1500E (X1500EA) with a Core i5-1135G7, on 27 December 2026, started from a stick by its UEFI
+with Secure Boot off. What its owner said in the window "First try", and what the report shows:
+
+| Part | On this laptop |
+| ---- | -------------- |
+| Start | The first try did not get to the desktop: [K57](../../CHANGELOG.md) lists the five repairs. Now it is there after 6 seconds, logged in |
+| Processor, memory | 8 of 8 cores, 15 GiB. The old 8254 timer counts wrongly and is not used |
+| Screen | 1920 x 1080, as the firmware set it. The graphics card's own speed is not used |
+| Keyboard | Works |
+| Touchpad | ELAN1200 (04F3:309F) on Intel's I2C controller 00:15.1: moving, clicks left and right, dragging. Scrolling is not in the report. The firmware had given the controller no place in memory, so the driver chose one |
+| Wi-Fi | Intel Wireless-AC 9461 (kind 351): joined a phone's hotspot (2.4 GHz) and a building's network (5 GHz, channel 52), both with WPA2. The speed was not measured |
+| Clock | 360 days slow after the start, right once the network was there |
+| Sound | Left and right heard, codec 10EC0897 |
+| Battery, cable | Read, and followed for 18 minutes. It lost 6% in 8 minutes in which nothing much ran: see K48 |
+| USB | The stick; the camera and Bluetooth are seen and have no driver |
+| Disk | An NVMe disk (Intel SSDPEKNU512GZ) and its partitions are read. From a stick nothing is written to it, so **writing and installing are untried** |
+| Switching off | Works. Sleep and the lid were not tried |
+
 ## What a real PC may show first
 
 - Slow devices behind EHCI's translating hub (keyboards on Intel PCs from 2009 to about 2013):
   only tried with [an imitation](../../tests/os/usb_old.omg). If keys stay silent, begin there.
 - xHCI on Intel PCs where the ports have to be switched over from EHCI (`xhci_route_ports`).
-- Any real HD Audio codec. The search for a way through was checked with the descriptions of
+- Other HD Audio codecs than the one above. The search for a way through was checked with the descriptions of
   1,013 real ones, not with sound.
 - Firmware that ignores `\EFI\BOOT\BOOTX64.EFI` on a fixed disk; x2APIC left on; ACPI tables with
   wrong checksums or above 4 GiB; 5-level page tables left on.
-- Touchpads on I2C: only tried with [imitated ones](../../tools/touchpad/README.md#trying-it).
+- Touchpads on I2C other than the one above: only tried with
+  [imitated ones](../../tools/touchpad/README.md#trying-it).
   `LOGS\TOUCHPAD.TXT` in the report has the description and the first messages of a real one.
 - No driver at all: disks behind Intel RST/VMD or RAID, USB 3 hubs at their full
   speed, UASP, sound over HDMI, sound over USB on EHCI, OHCI and UHCI.
@@ -153,8 +175,8 @@ in `fsfree.omg`.
 
 ## What comes next
 
-1. A try on a real PC from the stick, and repairing what its report shows.
-2. What real touchpads do otherwise than the imitated ones, and a page for them in the settings.
+1. Installing on a real PC, and tries from the stick on others.
+2. Touchpads of other makers, scrolling on the real one, and a page for them in the settings.
 3. Sound over USB on the older controllers (transfers that keep time: `eh_open` and the others
    refuse kind 1), and interrupts for them instead of asking a hundred times a second.
 4. USB 3 hubs, Intel VMD, updates from the network.

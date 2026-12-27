@@ -83,9 +83,11 @@ running pages with fewer rights (T28) are still ahead.*
 - **Done when** someone has booted it on hardware and written down which.
 
 *Items: T9, K27, K48, D2, D3. Done: K4, K6, K8, K10, K13, K15, K22, K23, K25,
-K44, K47, all of it seen in QEMU only. [A stick](tools/os/stick/README.md) for the
-first try is ready. T9 needs a person with a machine. One handheld with an ARM
-processor has run it ([handheld](docs/handoff/handheld.md)).*
+K44, K47, seen in QEMU. [One laptop](docs/handoff/disks-and-devices.md#the-first-laptop)
+has run it from [a stick](tools/os/stick/README.md), with its touchpad and its
+Wi-Fi; nobody has installed it on a real disk. T9 needs people with other
+machines. One handheld with an ARM processor has run it
+([handheld](docs/handoff/handheld.md)).*
 
 ### 7. Something people can install
 
