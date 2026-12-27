@@ -81,6 +81,19 @@ the clock again. Keep 0 for a call that cannot wait and 1 for no limit.
 The `os` suite tries delayed ticks. `os-net` compares socket calls over IPv4
 and IPv6 with the Linux results.
 
+### The browser in the guest
+
+With OpenSSL installed, `tests/run.sh os-net` builds the same browser as
+the desktop and runs it with `--dump --ca-file /etc/ca.pem` in QEMU.
+Two local servers offer the same HTML. Its script writes the full address
+into a paragraph. Only the trusted port should appear there. The other
+server must give a certificate error. Both commands exit successfully
+because the browser can also print an error page.
+
+The same guest serves files to the host with `http_server`. These are the
+two checks for [milestone 5](../../ROADMAP.md#5-on-the-network-reached-in-qemu).
+They use neither a public site nor a physical network card.
+
 ## Traps
 
 - `tests/run.sh os-system` hears traffic from the host network. Compare every
@@ -107,8 +120,9 @@ and IPv6 with the Linux results.
 
 ## Known faults
 
-- `sftp-server` cannot shorten a file to another length than 0 and cannot set the time of reading:
-  the language has no calls for that yet (item L39).
+- `sftp-server` can shorten a file only to zero and sets only the modification
+  time. Its `change` proc still needs to use `file_truncate` and `file_set_times`,
+  both available in the language.
 - With two processors the kernel's one lock limits servers: nginx with new connections does 480
   in a second where Linux does 805. With one processor OMG OS is not slower.
 

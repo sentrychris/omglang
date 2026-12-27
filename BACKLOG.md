@@ -79,7 +79,6 @@ New decisions: 44.
 | K48 | M | open | **Deep idle states, the processor's frequency, keys for the brightness**, so that a notebook lasts longer. Only worth it with a real one |
 | K40 | L | reading is finished | **Disks of other systems**: writing to them, unlocking BitLocker with the chip in the computer, btrfs over several disks, XFS, APFS |
 | K30 | S | open | **The screen at its own size, also from a BIOS.** Started from UEFI, OMG OS has the size that the screen says it has. Started from a BIOS it has 1024x768: there the size has to come from EDID through VBE |
-| K33 | S | reading and writing is finished | **Formatting exFAT** |
 
 ### Drivers
 
@@ -116,7 +115,7 @@ server, types and clicks, and compares pictures.
 
 | Item | Size | State | What, and when it is done |
 | ---- | ---- | ----- | ------------------------- |
-| I11 | S | open | **Programs for everybody**: `omg-pkg --prefix /opt` through `admin`, and in the window; sources over https, Windows and macOS were not tried |
+| I11 | S | open | **Programs for everybody.** Install with `omg-pkg --prefix /opt` through `admin` and from the Software window. Test package sources over HTTPS |
 
 ## Tests and tooling
 
