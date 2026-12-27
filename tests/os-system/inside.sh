@@ -90,6 +90,10 @@ if [ -n "$again" ]; then
     say "greeter ended"
     until_said 'textbox "Search" = set'
     say "launcher after sleep"
+    # The clock was hours slow, and is set. She has not been away for that long.
+    date -s "@$(($(date +%s) + 7200))" > /dev/null
+    sleep 5
+    if ps -e -o comm= | grep -q -x omg-greeter; then say "clock set, locked"; else say "clock set, open"; fi
     exit
 fi
 echo '* * * * * echo a minute >> ~/minutes' | ada crontab -
