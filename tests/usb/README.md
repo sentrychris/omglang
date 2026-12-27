@@ -8,6 +8,7 @@ and a phone that do not exist (`tests/fixtures/os/usb_media.omg`).
 | `stand_in.omg` | One of those devices together with what stands in for `omg-usb-talk`. With `rough=SEED` transfers fail at random, with `gone=N` it is pulled out after N of them, with `anew=N` it starts again then |
 | `files_test.omg` | Asks for everything that a filesystem can ask for, or does things at random as three programs at once and compares what is there with what has to be there. `odd NAME` is a device that misbehaves in one way, and what must not come of it (`ODD` in the file) |
 | `folder.omg` | Shows the files of such a device in a directory, as `omg-folder` does, for `tests/folders/mounted.sh`. Needs root and `/dev/fuse` |
+| `lively.omg` | Puts a file on the phone between the two events for its own photo. Checks which file disappears, even if a program already removed the photo |
 
 ```sh
 bin/omg tests/usb/files_test.omg phone:apart:slow

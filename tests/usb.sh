@@ -19,6 +19,8 @@ fi
 
 WORK="$TMPDIR_TEST/usb"
 mkdir -p "$WORK"
+assert_eq "a phone removes its own picture even after another file arrives" "ok" \
+    "$("$OMG_NATIVE" tests/usb/lively.omg 2>&1)"
 for prog in files_test stand_in; do
     "$OMG_NATIVE" --build "tests/usb/$prog.omg" "$WORK/$prog" >/dev/null 2>&1 || fail "$prog.omg builds"
 done
