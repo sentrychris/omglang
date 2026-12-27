@@ -18,6 +18,11 @@
 # Every open file has a queue of its own. When a program does not read for so
 # long that its queue is full, the queue is emptied and starts again with
 # SYN_DROPPED, as on Linux.
+#
+# What root writes to event1, in the same records, is as if the mouse had done it, as on
+# Linux: for touchpads and others that a program looks after (tools/touchpad). It counts
+# with the EV_SYN behind it. Buttons that a program has pressed come up when it closes the
+# file or ends.
 
 alloc EVENT_SIZE       := 24
 alloc EV_SYN           := 0
@@ -37,8 +42,13 @@ alloc EQ_SOURCE        := 8               # DEV_KEYBOARD or DEV_MOUSE
 alloc EQ_HEAD          := 16              # where the next record goes
 alloc EQ_TAIL          := 24              # the next one to read
 alloc EQ_READY         := 32              # behind the last EV_SYN: up to here it can be read
-alloc EQ_RING          := 40
-alloc EQ_SIZE          := 3112            # EQ_RING + EQ_MAX * EVENT_SIZE
+alloc EQ_HOLDS         := 40              # buttons that are down because of what was written here
+alloc EQ_HOLDS_NEXT    := 48              # and what is not behind an EV_SYN yet
+alloc EQ_DX            := 56
+alloc EQ_DY            := 64
+alloc EQ_WHEEL         := 72
+alloc EQ_RING          := 80
+alloc EQ_SIZE          := 3152            # EQ_RING + EQ_MAX * EVENT_SIZE
 
 alloc ev_queues        := 0
 alloc ev_time          := 0               # of the records being made, in milliseconds
@@ -239,6 +249,7 @@ proc ev_close(q) {
             other := __peek64(other + EQ_NEXT)
         }
     }
+    if __peek64(q + EQ_HOLDS) != 0 { ev_told(0, 0, 0) }
     hal_irq_restore(save)
     return kfree(q)
 }
@@ -279,4 +290,74 @@ proc ev_read(p, d, ubuf, n) {
         return 0 - EFAULT
     }
     return got
+}
+
+# === What a Program Says for the Mouse ======================================
+
+# More than a hand can move a mouse in one record is a mistake of the program, and must not
+# make the sums overflow.
+alloc EV_FAR           := 100_000
+
+# One record. It is for others only when its EV_SYN has come.
+proc ev_take(q, r) {
+    alloc kind := __peek16(r + 16)
+    alloc code := __peek16(r + 18)
+    alloc value := __peek32(r + 20)
+    if value >= 0x80000000 { value -= 0x100000000 }
+    if kind == EV_KEY and code >= BTN_LEFT and code < BTN_LEFT + 3 {
+        alloc bit := 1 << (code - BTN_LEFT)
+        alloc was := __peek64(q + EQ_HOLDS_NEXT)
+        return __poke64(q + EQ_HOLDS_NEXT, value != 0 ? was | bit : was & (bit ^ 7))
+    }
+    if kind == EV_REL and value > 0 - EV_FAR and value < EV_FAR {
+        alloc at := 0
+        if code == 0 { at := q + EQ_DX }
+        if code == 1 { at := q + EQ_DY }
+        if code == REL_WHEEL { at := q + EQ_WHEEL }
+        if at != 0 { __poke64(at, max2(0 - EV_FAR, min2(EV_FAR, __peek64(at) + value))) }
+        return 0
+    }
+    if kind != EV_SYN or code != SYN_REPORT { return 0 }
+    __poke64(q + EQ_HOLDS, __peek64(q + EQ_HOLDS_NEXT))
+    alloc dx := __peek64(q + EQ_DX)
+    alloc dy := __peek64(q + EQ_DY)
+    alloc wheel := __peek64(q + EQ_WHEEL)
+    __poke64(q + EQ_DX, 0)
+    __poke64(q + EQ_DY, 0)
+    __poke64(q + EQ_WHEEL, 0)
+    return ev_told(dx, dy, wheel)
+}
+
+# The mouse has moved by this much, says a program. The buttons are those of all of them.
+proc ev_told(dx, dy, wheel) {
+    alloc holds := 0
+    alloc q := ev_queues
+    loop q != 0 {
+        holds := holds | __peek64(q + EQ_HOLDS)
+        q := __peek64(q + EQ_NEXT)
+    }
+    mouse_btns_told := holds
+    mouse_set(mouse_x + dx, mouse_y + dy, wheel)
+    return sched_wake(CHAN_CONSOLE)
+}
+
+# Whole records, as many as there are.
+proc ev_write(p, d, ubuf, n) {
+    alloc q := __peek64(d + FD_FILE)
+    if n < EVENT_SIZE or __peek64(q + EQ_SOURCE) != DEV_MOUSE { return 0 - EINVAL }
+    # On Linux the owner of the file decides. Here those who sit at the computer may read it,
+    # and a program of theirs must not press buttons on a locked screen.
+    if user_is_root(p) == 0 { return 0 - EPERM }
+    n := min2(n, PAGE_SIZE)
+    n -= __umod(n, EVENT_SIZE)
+    alloc buf := __peek64(p + P_BUF)
+    if copy_from_user(__peek64(p + P_AS), buf, ubuf, n) == 0 { return 0 - EFAULT }
+    alloc save := hal_irq_save()
+    alloc i := 0
+    loop i < n {
+        ev_take(q, buf + i)
+        i += EVENT_SIZE
+    }
+    hal_irq_restore(save)
+    return n
 }
