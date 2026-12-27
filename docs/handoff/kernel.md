@@ -121,10 +121,18 @@ Files of the kernel
   `/sys/fs/pstore` under Linux's names. A panic starts again after `/proc/sys/kernel/panic` seconds.
 - `tools/crash/crash.omg` (`omg-crash`, `show N`, `read FILE`) makes reports in `/var/log/crash`:
   `DATE-kernel.txt`, `DATE-hang.txt`, `DATE-UID-NAME.PID.txt`. They begin with `When:`, `Why:` and
-  `Program:`, appear by renaming a `.part`, and those of programs belong to the program's user.
-- Not built: a notice in the desktop. A program could watch the directory with inotify
-  (`IN_MOVED_TO`), say "NAME has stopped", and open the report. Programs of `omg --build` have no
-  names of procs in the file; a `.symtab` from the compiler would put them into the reports.
+  `Program:`. A `.part` holds the data needed to make a program's report.
+  The service renames `.txt.new` to `.txt` when the report is ready.
+  For a program that changed user, the report may belong to root alone.
+- The [desktop shell](desktop-and-commands.md) checks for new reports
+  and offers to open the current user's in Logs (G46). Linux executables
+  from `omg --build` carry proc names in `.symtab` unless stripped.
+- K56. Expand the arguments of a `core_pattern` pipe before
+  `dump_as_root`. Otherwise `%u` and `%g` are both 0 even for ordinary
+  programs. Switch only around `dump_start`. The service uses `%d`
+  separately to keep protected reports for root. In `os-system` the
+  program [stopped](../../tests/crash/README.md) runs as Ada. Check the
+  report passed to Logs, its permissions and who can read it.
 
 ## What comes next, in this order
 

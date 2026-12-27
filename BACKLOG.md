@@ -39,11 +39,11 @@ If you do only one thing in a lane, do this one:
 | L | L37 | Types in the libraries that many programs import let `omg --check` catch mistakes before those programs run |
 | K | K54, T9, then K51 | Investigate the disk warning at startup. T9 needs somebody with a real PC |
 | D | K27 | The same, for network cards |
-| G | G46 | The system writes down what crashed and the desktop does not tell the user yet |
+| G | G48 | The name of the computer, the clock, the firewall and SSH still need settings a user can change in a window |
 | I | I9 | No update can be published without a key |
 | T | T28 | The browser runs what strangers write with all rights of the user |
 
-**Numbers.** New items take the next free one: L47, K56, D4, G55, I12, T33, P2.
+**Numbers.** New items take the next free one: L47, K57, D4, G55, I12, T33, P2.
 New decisions: 44.
 
 ## What only a person can do
@@ -98,7 +98,6 @@ server, types and clicks, and compares pictures.
 
 | Item | Size | State | What, and when it is done |
 | ---- | ---- | ----- | ------------------------- |
-| G46 | S | open | **A word when a program crashed.** `/var/log/crash` gets a report for each crash: watch it, tell the person, open the report |
 | G48 | S | open | **Pages in the settings** for the date and its server, the firewall, the name of the computer, and SSH |
 | G31 | M | begun, on `claude/project-thread-mxjy9a` | **Windows without copying.** Each picture of a program goes through a socket and is copied twice, which allows 14 whole pictures in a second on a screen of 3840x2160 ([measured](docs/engineering/2026-12-25-fine-screens.md)). First step, tried and left out because it touches every program that draws: pictures as byte lists, for which `window_draw` is ready. Second: memory that a program and the window server share (MIT-SHM in X11). Done when a film fills such a screen at its own speed |
 | G41 | M | open | **What the Game Boy emulators still lack**: the exact timing of the Advance's cartridges (232 of mGBA's checks fail, mGBA itself fails 252), two rare cartridges, infrared ([list](tools/gb/ACCURACY.md)). In the window, status and lists speak English only |
