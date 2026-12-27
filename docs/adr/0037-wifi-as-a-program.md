@@ -62,7 +62,7 @@ taken, and used first.
   The cipher alone does 22 MB/s on one core at 2.1 GHz, which is enough for the 7 MB/s of
   802.11g. Nobody has measured the whole way on a real computer.
 - Linux's tools for wireless networks (`iw`, `nmcli`) find nothing here.
-- Nobody has tried it with a real adapter. The chip was imitated by a program, which
+- Nobody has tried it with a real adapter on USB. The chip was imitated by a program, which
   Linux's driver takes for a real one, and the other side was the access point that Linux
   has.
 

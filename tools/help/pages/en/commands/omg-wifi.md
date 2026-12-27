@@ -31,8 +31,9 @@ The same is in the bar of the desktop, and on the page "Network" of the
 ## Which adapters
 
 Inside the computer the Intel Wireless-AC 9461, 9462 and 9560, in notebooks with an
-11th-generation Intel processor. On USB those with the chip MT7601U. **Nobody has tried
-either with a real radio yet**: they were only tested with ones that a program imitates.
+11th-generation Intel processor. On USB those with the chip MT7601U. **A real 9461 has
+joined one network so far**, the hotspot of a phone. The others were only tested with ones
+that a program imitates.
 
 They need a file of their maker, `iwlwifi-QuZ-a0-jf-b0-77.ucode` or `mt7601u.bin`. Both come
 with OMG OS, in `/usr/lib/firmware`, and the licences of the makers lie beside them. When you

@@ -783,7 +783,7 @@ the kernel a network card ([its README](../../tools/wifi/README.md),
   acknowledged our proof twice and did not go on. Frames get lost, and a
   network with a wrong password is left alone for up to ten minutes.
 - A key is put in once, or its numbers begin again and give the frames away.
-- Nobody has tried it with a real adapter. `tests/fixtures/os/usb_wifi.omg`
+- Nobody has tried it with a real adapter on USB. `tests/fixtures/os/usb_wifi.omg`
   imitates one so well that Linux's driver works with it. When a driver does
   what a real chip would not survive, it writes a line with `complaint:`.
 - `client.omg` is for all programs that want to know or do something, also
