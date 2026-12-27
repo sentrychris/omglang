@@ -81,6 +81,19 @@ the clock again. Keep 0 for a call that cannot wait and 1 for no limit.
 The `os` suite tries delayed ticks. `os-net` compares socket calls over IPv4
 and IPv6 with the Linux results.
 
+### TCP time stamps in the opening exchange
+
+In [one QEMU run](https://github.com/sentrychris/omglang/actions/runs/52086282472/job/161054374596)
+only the first echo check in [`ustamps`](../../tests/os-net/ustamps.omg)
+differed from Linux. The log did not include the packets. The test kept
+the last stamp from each side, so it compared the reply to the caller's
+final ACK. That ACK can already have a later stamp.
+
+In a replay with a SYN stamped 100 and a final ACK stamped 109, the old
+check rejected an echo of 100 and accepted 109. Compare the SYN-ACK's
+echo with the SYN while both are in hand. Keep the final ACK for the
+checks that measure elapsed time. The Linux reference stays the same.
+
 ### The browser in the guest
 
 With OpenSSL installed, `tests/run.sh os-net` builds the same browser as
