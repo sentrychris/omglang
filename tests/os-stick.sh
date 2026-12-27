@@ -369,7 +369,8 @@ ost_desktop() {
     mcopy -s -i "$OST_P/$n.stick@@1M" "$OST_P/files/"* ::/
     ost_disk "$OST_P/$n.two" "HIS DISK" gpt EBD0A0A2-B9E5-4433-87C0-68B6B72699C7
     sha256sum "$OST_P/$n.two" > "$OST_P/before"
-    ost_start "$n" -M q35 -m 2048 -drive "if=none,id=two,format=raw,file=$OST_P/$n.two" -device nvme,serial=NOBODYSBUSINESS,drive=two \
+    # Its clock is years slow, so it is set while the login waits for the window server.
+    ost_start "$n" -M q35 -m 2048 -rtc base=2022-05-16T02:54:20 -drive "if=none,id=two,format=raw,file=$OST_P/$n.two" -device nvme,serial=NOBODYSBUSINESS,drive=two \
         -device intel-hda -audiodev none,id=quiet -device hda-duplex,audiodev=quiet
     ost_choose 1
     for ((i = 0; i < OST_TIMEOUT * 2; i++)); do
@@ -419,6 +420,8 @@ ost_desktop() {
     assert_contains "and the disk that is there" "nvme0n1  QEMU NVMe Ctrl, 64 MiB, sectors of 512, never written to" "$(cat "$OST_P/report/001/4-FOUND.TXT")"
     assert_contains "and the sound card" "HD Audio" "$(cat "$OST_P/report/001/4-FOUND.TXT")"
     assert_eq "and what services said" "yes" "$([ -s "$OST_P/report/001/LOGS/INIT.TXT" ] && echo yes)"
+    assert_contains "and that the clock was set" "the clock was before the time at which it was used last" "$(cat "$OST_P/report/001/LOGS/TIMED.TXT")"
+    assert_eq "for which the login did not give up" "" "$(grep -a 'does not come up' "$OST_P/report/001/LOGS/DESKTOP.TXT")"
     assert_eq "but not whose computer it is" "" "$(grep -rlia 'NOBODYSBUSINESS\|HIS DISK\|OLD.TXT\|52:54:00:12' "$OST_P/report")"
     assert_eq "the disk of the computer is the same, byte for byte" "" "$(sha256sum -c "$OST_P/before" 2>&1 | grep -v ': OK$')"
     assert_eq "nothing of it needs to be repaired: the stick was put down well" "0" "$(dd if="$OST_P/$n.stick" of="$OST_P/volume" bs=1M skip=1 conv=sparse status=none; fsck.vfat -n "$OST_P/volume" > "$OST_P/fsck.log" 2>&1; echo $?)"

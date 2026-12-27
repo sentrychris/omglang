@@ -39,6 +39,9 @@ for part in tools/login/login tools/login/greeter; do
     assert_eq "omg --check finds nothing wrong in $part" "" "$("$OMG_NATIVE" --check "$part.omg" 2>&1)"
 done
 
+# The time of day jumps when the clock is set, which happens while a computer starts.
+assert_eq "the login waits by a clock that nobody sets" "" "$(grep -n 'time_ms()' tools/login/login.omg)"
+
 # lg_build <name> <source> [option]
 lg_build() {
     "$OMG_NATIVE" --build ${3:-} "$2" "$LG/bin/$1" > "$LG/$1.log" 2>&1 || cat "$LG/$1.log"
