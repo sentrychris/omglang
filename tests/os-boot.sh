@@ -3842,6 +3842,44 @@ assert_eq "the same with USB 3" \
 assert_eq "nothing else went wrong" "" "$(grep 'PANIC\|BUG' "$OSB_LOG")"
 }
 
+osb_part_pci() {
+section "OMG-OS: a program that is the driver of a PCI device"
+if ! "$OSB_QEMU" -device help 2>/dev/null | grep -q '"edu"'; then
+    if [ -n "${OMG_OS_REQUIRE_QEMU:-}" ]; then
+        fail "QEMU has the device edu" "OMG_OS_REQUIRE_QEMU is set and this QEMU does not have it"
+    else
+        echo "  (skipped: this QEMU has no device edu)"
+    fi
+    return
+fi
+local pid
+"$OMG_NATIVE" --build tests/fixtures/os/upci.omg "$OSB_W/upci" >/dev/null 2>&1
+osb_build=$("$OSB_W/build_os" --add "$OSB_W/upci=bin/upci" "$OSB_W/pci-os" 2>&1)
+assert_contains "the disk with a driver that is a program builds" "11 files" "$osb_build"
+osb_start pci "$OSB_W/pci-os.img" -snapshot -M q35 -smp 2 \
+    -fw_cfg "name=opt/omgos/cmdline,string=console=serial" \
+    -device pcie-root-port,id=rp1,chassis=1 -device pcie-pci-bridge,id=br1,bus=rp1 \
+    -device edu,bus=br1,addr=3
+osb_wait '^\[OMG-OS\] Console ready'
+osb_type "upci"
+osb_wait '^\[TERM\] pci done'
+osb_type "upci hold&"
+osb_wait '^\[TERM\] held'
+osb_type "ps"
+osb_wait '^\[TERM\] [0-9][0-9]* .* upci'
+pid=$(tr -d '\r' < "$OSB_LOG" | sed -n 's/^\[TERM\] \([0-9][0-9]*\) .* upci$/\1/p' | tail -n 1)
+osb_type "kill $pid"
+osb_type "upci again"
+osb_wait '^\[TERM\] pci done' 2
+osb_stop
+tr -d '\r' < "$OSB_LOG" | sed -n 's/^\[TERM\] //p' > "$OSB_W/pci.said"
+assert_eq "registers, interrupts and memory that both can reach, and what is refused" \
+    "$(cat tests/fixtures/os/upci.expected)" "$(sed -n '/^kind /,/^pci done/p; /^pci done/q' "$OSB_W/pci.said")"
+assert_eq "the same after a program that was killed while it had the device" \
+    "$(cat tests/fixtures/os/upci.expected)" "$(sed '1,/^pci done/d' "$OSB_W/pci.said" | sed -n '/^kind /,/^pci done/p')"
+assert_eq "nothing else went wrong" "" "$(grep 'PANIC\|BUG' "$OSB_LOG")"
+}
+
 # Cameras and phones that do not exist, through the kernel: tests/usb.sh has the same without it.
 osb_part_phones() {
 section "OMG-OS: files of cameras and phones"
@@ -4368,7 +4406,7 @@ osb_stop
 }
 
 osb_part() { "osb_part_$1"; }
-side_by_side osb_part ${OS_BOOT:-main programs spawn storm maps threads calls clock screen first terminal files machines sata nvme virtio vscsi usb oldusb sticks liar fat large foreign gpt install choose update beside crypt cryptupdate power acpi rest network cores uefi sound usbsound usbfiles phones usbprint braille panic broken}
+side_by_side osb_part ${OS_BOOT:-main programs spawn storm maps threads calls clock screen first terminal files machines sata nvme virtio vscsi usb oldusb sticks liar fat large foreign gpt install choose update beside crypt cryptupdate power acpi rest network cores uefi sound usbsound usbfiles pci phones usbprint braille panic broken}
 assert_eq "no line was waited for in vain" "" "$(cat "$OSB_W/in-vain" 2>/dev/null)"
 
 trap - PIPE
