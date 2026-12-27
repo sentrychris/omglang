@@ -16,8 +16,9 @@ one that was published. What was mended after it stands in [CHANGELOG.md](../CHA
 
 After the handoff, L44 put the error kinds of ADR 42 to use in the
 standard library and the tools. See [the language handoff](handoff/language.md)
-for the change to handlers and the next work. The release tag still points
-to the earlier code.
+for the change to handlers and the next work. L45 covers [sampling a library
+on macOS](handoff/language.md#profiling-on-macos). The release tag still
+points to the earlier code.
 
 ## Start here
 

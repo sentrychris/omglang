@@ -197,7 +197,8 @@ EOF
         profile_out=$("$OMG_NATIVE" --profile "$TMPDIR_TEST/broken.omg" 2>&1)
         assert_eq "a program that does not compile has no report" "1 SyntaxError" "$? ${profile_out%%:*}"
         printf ';;;omg\nsleep_ms(400)\nemit "slept"\n' > "$TMPDIR_TEST/sleepy.omg"
-        profile_out=$("$OMG_NATIVE" --profile "$TMPDIR_TEST/sleepy.omg" 2>&1 | tr -d '\r')
+        profile_out=$("$OMG_NATIVE" --profile "$TMPDIR_TEST/sleepy.omg" 2>&1)
+        assert_eq "the waiting program exits normally" 0 "$?"
         assert_contains "a program that waits goes on waiting" "slept" "$profile_out"
         if [ -n "$OMG_WINDOWS" ]; then
             # The thread that looks was once ended while the program stood still

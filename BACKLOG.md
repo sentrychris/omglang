@@ -68,7 +68,6 @@ New decisions: 44.
 | L31 | S | open | **Dead keys in windows of the runtime.** On other X servers `´` and `e` make `e` in a program that uses `window_open`. Windows of the toolkit have them, and so does everything on the desktop of OMG |
 | L33 | S | Windows is finished, for gdb | **Debug information for macOS**, and lines for the runtime's own procs. Visual Studio's debugger reads another format and was not tried |
 | L38 | S | open | **Workers on Windows**, where a program cannot be copied: a new one that is given its work. And a profiler that sees into shared libraries |
-| L45 | S | open | **`omg --profile` on macOS can end the program.** Seen once on GitHub's machine: a program that sleeps ended after 1 ms, without a word. Likely cause and what to do: [language](docs/handoff/language.md#next-in-this-order). Done when a program that sleeps and one that writes much survive a thousand profiles there |
 
 ## OMG OS
 

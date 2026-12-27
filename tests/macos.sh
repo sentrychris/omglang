@@ -2,8 +2,8 @@
 # Machine code for macOS on Apple's processors, on Linux: the language's tests, those
 # of programs that start others, and omg itself, in a stand-in for macOS
 # (tests/macos/machrun.c). It needs a C compiler for 64-bit ARM, and on other
-# processors qemu-aarch64. On a Mac all other suites run such programs, so there only
-# the signature is looked at, which only macOS can do.
+# processors qemu-aarch64. On a Mac check the signature and exercise the
+# profiler against real system libraries.
 
 set -u
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -16,6 +16,53 @@ MAC_W="$TMPDIR_TEST/macos"
 mkdir -p "$MAC_W"
 mac_build() { "$OMG_NATIVE" --build "$1" "$2" --target macos-arm64; }
 
+# Use the real profiler on a Mac. In the stand-in only the profiled
+# process needs the emulator, so start it from the host's profile.watch.
+mac_profile() {
+    local code out kind=-shared
+    if [ "$(uname -s)" = Darwin ]; then kind=-dynamiclib; fi
+    if ! "$mac_cc" "$kind" -fPIC tests/macos/profile.S -o "$MAC_W/lib.dylib" > "$MAC_W/log" 2>&1; then
+        fail "the library that borrows x20 builds" "$(cat "$MAC_W/log")"
+        return
+    fi
+    cat > "$MAC_W/work.omg" <<'EOF'
+;;;omg
+proc busy(n) {
+    alloc total := 0
+    for i in 0..n { total += i % 2 }
+    return total
+}
+proc caller() { return 1 + busy(8000000) }
+if caller() != 4000001 { exit(1) }
+alloc lib := ffi_open(args[1])
+emit ffi_call(ffi_sym(lib, "profile_work"), "i64:", [])
+ffi_close(lib)
+EOF
+    if [ "$(uname -s)" = Darwin ]; then
+        out=$("$OMG_NATIVE" --profile --stacks "$MAC_W/stacks" "$MAC_W/work.omg" "$MAC_W/lib.dylib" 2> "$MAC_W/log")
+        code=$?
+    else
+        {
+            echo '#!/bin/bash'
+            printf 'exec '
+            printf '%q ' "${MAC_RUN[@]}" "$MAC_W/bin/omg" "$MAC_W/bin/omg"
+            echo '"$@"'
+        } > "$MAC_W/child"
+        chmod +x "$MAC_W/child"
+        cat > "$MAC_W/watch.omg" <<EOF
+;;;omg
+import "$REPO_ROOT/src/profile.omg" as prof
+exit(prof.watch([args[1], "--profiled", args[2], args[3]], args[4]))
+EOF
+        out=$("$OMG_NATIVE" "$MAC_W/watch.omg" "$MAC_W/child" "$MAC_W/work.omg" "$MAC_W/lib.dylib" "$MAC_W/stacks" 2> "$MAC_W/log")
+        code=$?
+    fi
+    [ "$code" = 0 ] || cat "$MAC_W/log"
+    assert_eq "sampling a library that uses x20 leaves the program running" "0 42" "$code $out"
+    assert_contains "the library was sampled" "(a library or the system)" "$(cat "$MAC_W/stacks" 2>/dev/null)"
+    assert_contains "calls in the program still have their callers" "caller;busy" "$(cat "$MAC_W/stacks" 2>/dev/null)"
+}
+
 mac_build examples/hello_world.omg "$MAC_W/hello" > "$MAC_W/log" 2>&1
 assert_eq "omg writes a program for macOS" "cffaedfe" "$(file_magic "$MAC_W/hello")"
 
@@ -24,6 +71,20 @@ if [ "$(uname -s)" = Darwin ]; then
     cp "$MAC_W/hello" "$MAC_W/again"
     mac_build examples/hello_world.omg "$MAC_W/again" > "$MAC_W/log" 2>&1
     [ "$(uname -m)" != arm64 ] || assert_eq "one that is written over another runs" "Hello, World!" "$("$MAC_W/again" 2>&1)"
+    if [ "$(omg_default_target)" = macos-arm64 ]; then
+        if command -v cc >/dev/null; then
+            mac_cc=cc
+            mac_profile
+        fi
+        mac_profiles=3
+        if [ "${GITHUB_ACTIONS:-}" = true ]; then mac_profiles=1000; fi
+        mac_profiles=${OMG_MAC_PROFILES:-$mac_profiles}
+        if OMG_NATIVE="$OMG_NATIVE" bash tests/macos/profile-stress.sh "$mac_profiles"; then
+            pass "$mac_profiles profiles each of a program that sleeps and one that writes"
+        else
+            fail "repeated profiles on macOS" "see the failed iteration above"
+        fi
+    fi
     return 0 2>/dev/null || exit 0
 fi
 
@@ -94,6 +155,7 @@ mac_build src/omg.omg "$MAC_W/bin/omg" > "$MAC_W/log" 2>&1
 mac_smoke="$(cat tests/smoke/regressions.expected)"
 assert_eq "it runs a program" "$mac_smoke" "$(mac "$MAC_W/bin/omg" tests/smoke/regressions.omg 2>&1)"
 assert_eq "and on the VM" "$mac_smoke" "$(mac "$MAC_W/bin/omg" --vm tests/smoke/regressions.omg 2>&1)"
+mac_profile
 mkdir -p "$MAC_W/there"
 for mac_target in macos-arm64 linux-x64; do
     "$OMG_NATIVE" --build tests/smoke/regressions.omg "$MAC_W/regressions" --target $mac_target > "$MAC_W/log" 2>&1
