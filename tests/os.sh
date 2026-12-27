@@ -795,6 +795,8 @@ section "OMG-OS: how fast the processor counts"
     cat tests/raw/lib.omg
     sed -n '/^# === Which Measurement Is Right/,/^# === When It Stands Still/p' tools/os/kernel/timing.omg
     sed -n '/^# === Looking at It/,$p' tools/os/kernel/pmtimer.omg
+    sed -n '/^proc sock_until(/,/^}/p' tools/os/kernel/syssock.omg
+    sed -n '/^proc wait_left(/,/^}/p' tools/os/kernel/signal.omg
     cat tests/os/timing.omg
 } > "$OS_W/timing.omg"
 timing_out=$("$OMG_NATIVE" --build --raw --target linux-x64 "$OS_W/timing.omg" "$OS_W/timing" 2>&1)

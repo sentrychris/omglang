@@ -43,7 +43,7 @@ If you do only one thing in a lane, do this one:
 | I | I9 | No update can be published without a key |
 | T | T28 | The browser runs what strangers write with all rights of the user |
 
-**Numbers.** New items take the next free one: L47, K55, D4, G55, I12, T33, P2.
+**Numbers.** New items take the next free one: L47, K56, D4, G55, I12, T33, P2.
 New decisions: 44.
 
 ## What only a person can do
