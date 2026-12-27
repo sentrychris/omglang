@@ -7,7 +7,7 @@ $ omg-touchpad
 ELAN1200: works, 102 x 70 mm
 ```
 
-**One real touchpad has been tried:** the ELAN1200 (04F3:309F) of an Asus X1500E, on 27 December 2026, for 20 minutes. Moving, clicking left and right, and dragging worked. Whether it scrolled was not recorded. Everything else was tested with controllers and touchpads that programs imitate, which is what [Trying it](#trying-it) is about.
+**One real touchpad has been tried:** the ELAN1200 (04F3:309F) of an Asus X1500E, on 27 December 2026, for 20 minutes. Moving, clicking left and right, dragging, and scrolling with two fingers worked. Everything else was tested with controllers and touchpads that programs imitate, which is what [Trying it](#trying-it) is about.
 
 Older touchpads are a mouse on PS/2, some others one on USB, and need none of this. Newer ones are on I2C, a bus with two wires on the board that chips of Intel's and AMD's drive. They speak the protocol of USB keyboards and mice there ("HID over I2C"), and tell where each finger is ("precision touchpad"). What that means for the pointer is left to the system.
 
@@ -54,7 +54,7 @@ typing = true      # what touches it while somebody types does not count
 
 ## Trying it
 
-[`tests/touchpad.sh`](../../tests/touchpad.sh) needs no touchpad and no OMG OS. [`pretend.omg`](../../tests/touchpad/pretend.omg) imitates the controller with its registers and a touchpad behind it, and complains about everything that a driver must not do. [`driver.omg`](../../tests/touchpad/driver.omg) has 17 kinds: with one finger in each message or with all, ones that are slow, silent, say everything twice, forget what they were told or are only a mouse, a touch screen, nobody at all, and controllers that are asleep, have no place for their registers or stop in the middle. [`hurt.omg`](../../tests/touchpad/hurt.omg) damages their descriptions at random.
+[`tests/touchpad.sh`](../../tests/touchpad.sh) needs no touchpad and no OMG OS. [`pretend.omg`](../../tests/touchpad/pretend.omg) imitates the controller with its registers and a touchpad behind it, and complains about everything that a driver must not do. [`driver.omg`](../../tests/touchpad/driver.omg) has 19 kinds: with one finger in each message or with all, ones that are slow, silent, say everything twice, forget what they were told or are only a mouse, a touch screen, nobody at all, and controllers that are asleep, have no place for their registers, are out of reach or stop in the middle. [`hurt.omg`](../../tests/touchpad/hurt.omg) damages their descriptions at random.
 
 Beyond that it was compared with Linux, by hand, in a virtual computer. QEMU has neither the controller nor a touchpad for it. [`i2c_pad.c`](../../tests/fixtures/os/i2c_pad.c) is both. It has to be built into QEMU, so no test runs with it by itself. In the source of QEMU 8.2:
 

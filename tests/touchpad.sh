@@ -39,7 +39,7 @@ tp_same() {
 
 tp_same "which ones are in the tables, where they are, and what is switched on for them" \
     tables tests/touchpad/notebook.aml
-tp_same "17 kinds of touchpads on a controller that is watched, odd and broken ones too" driver
+tp_same "19 kinds of touchpads on a controller that is watched, odd and broken ones too" driver
 tp_same "moving, clicking, dragging, scrolling, palms, and typing" hand
 tp_same "3,000 damaged descriptions do no harm" hurt 0 3000
 
