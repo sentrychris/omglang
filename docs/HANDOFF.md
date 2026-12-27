@@ -11,8 +11,16 @@ are not have a [list of their own](#what-is-not-on-main).
 **Written 2026-12-26, on the day of version
 [0.2.0](https://github.com/sentrychris/omglang/releases/tag/v0.2.0)**, the first
 one that was published. What was mended after it stands in [CHANGELOG.md](../CHANGELOG.md) under
-"Unreleased". Nothing is half merged. Work starts at the top of the
-[backlog](../BACKLOG.md), in any lane.
+"Unreleased". Start at the top of the [backlog](../BACKLOG.md) and
+check the [open pull requests](https://github.com/sentrychris/omglang/pulls)
+before taking a lane.
+
+**2026-12-27.** The handover [run on `8d1ba893e`](https://github.com/sentrychris/omglang/actions/runs/52018309886)
+passed on its second attempt. For a failure on a different host, see the
+[test setup](../tests/README.md#running) and the [kernel comparisons](handoff/kernel.md).
+For the work since then see [errors in the standard library](handoff/language.md),
+[sleep and the lock screen](handoff/desktop-and-commands.md) and
+[unplugging a phone](handoff/disks-and-devices.md).
 
 After the handoff, L44 put the error kinds of ADR 42 to use in the
 standard library and the tools. See [the language handoff](handoff/language.md)
