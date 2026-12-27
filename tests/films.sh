@@ -66,21 +66,23 @@ for _ in $(seq 100); do
     sleep 0.02
 done
 # The last picture is C8C8C8. In the window it is in the middle, and later in
-# the corner of the screen too, which the window did not cover. The film is over
-# a moment after that picture comes.
+# the corner of the screen too, which the window did not cover. The player
+# leaves full screen at the end, which can be later than the last picture.
 cat > "$FI_W/films.script" <<END
 run $FI_W/films $REPO_ROOT/tests/films/film.mkv
 wait A small film - Films
 until pixel 512 300 C8C8C8
-sleep 1000
+until file $FI_W/said-films slider "Place in the film" = 0:03
+until file $FI_W/said-films button "Play"
 key f
 until pixel 5 600 C8C8C8
 key escape
 until pixel 5 600 3B6EA5
 key space
-sleep 1000
+until file $FI_W/said-films button "Pause"
 until pixel 512 300 C8C8C8
-sleep 1000
+until file $FI_W/said-films slider "Place in the film" = 0:03
+until file $FI_W/said-films button "Play"
 key alt+f4
 gone A small film - Films
 run $FI_W/films $REPO_ROOT/tests/films/films_test.omg
@@ -92,7 +94,7 @@ quit
 END
 assert_eq "a film from the beginning to the end, all of the screen, once more, and closed" "done" "$(
     env -u OMG_SCALE -u OMG_THEME OMG_FONTS=tools/draw/fonts HOME="$FI_W/home" XDG_RUNTIME_DIR="$FI_W/run" PULSE_SERVER="unix:$FI_W/sound" \
-        OMG_FILMS_STATE="$FI_W/state" "$FI_W/server" --script "$FI_W/films.script" 2>&1 | grep -v '^DISPLAY=')"
+        OMG_FILMS_STATE="$FI_W/state" OMG_OUTLINE="$FI_W/said" "$FI_W/server" --script "$FI_W/films.script" 2>&1 | grep -v '^DISPLAY=')"
 assert_eq "no process is left" "" "$(pgrep -f -- "$FI_W/films ")"
 kill $fi_sound
 wait $fi_sound 2>/dev/null
