@@ -163,6 +163,10 @@ wf_says() {
     wait "$wf_pid" 2>/dev/null
 } > "$WF_W/service.out" 2>&1
 assert_eq "what it says, and to whom" "" "$(diff tests/wifi/service.expected "$WF_W/service.out")"
+assert_eq "its log has how much the radio hears, and why it was in no network" \
+    "An adapter: cannot join \"Home\": the password is wrong
+An adapter: hears 3 access points, 0 of them on 5 GHz, the best with -50 dBm" \
+    "$(grep 'cannot join \"Home\"\|: hears' "$WF_W/serving.out" | sort -u)"
 assert_eq "frames get through when the computer is in a network" "true false true false true false true false true false true false true false true" \
     "$(sed -n 's/^carrier //p' "$WF_W/serving.out" | xargs)"
 assert_eq "the access point hears each time that the computer goes to sleep" "2" "$(grep -c '^Cafe: .*is in, leaves$' "$WF_W/serving.out")"

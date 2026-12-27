@@ -113,7 +113,7 @@ What is not there:
 - Limits for the transmitter that the maker of a computer has put into its tables (ACPI: SAR, PPAG). The limits for each country, which the card knows itself, hold.
 - The file for a card in an Ice Lake (10th generation) does not come with OMG OS, and its device numbers are not in the list, because nobody has asked yet. The driver knows which file that would be.
 
-When its program stops because something was wrong, the log has numbers for that and the last six orders, and the service begins again.
+When something goes wrong the service begins again, after five seconds at first and then less and less often. `/var/log/wifi.log` is all that somebody far away gets to see, so it has what they would ask for: the kinds of the card and of its radio, how many access points it hears 15 seconds after the start, why a network could not be joined, and for a fault the registers 0, 0x24, 8 and 0x10 of the card, how far its two processors have come, or the numbers that its program leaves behind and the last six orders.
 
 ## Tests
 
