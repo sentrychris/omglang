@@ -412,8 +412,15 @@ done
 # Two servers for https. /etc/ca.pem says that the first one can be trusted.
 osn_tls=""
 osn_ca="$OSN_W/motd=etc/no-ca"
+osn_browser=()
 if command -v openssl >/dev/null 2>&1; then
     osn_ca="$OSN_W/good.pem=etc/ca.pem"
+    # Both serve the same page. Only a browser that ran its script will
+    # find the address in the paragraph, including the port it spoke to.
+    echo '<p>loading</p><script>document.querySelector("p").textContent=location.href</script>' > "$OSN_W/www/hello.html"
+    osn_build=$("$OMG_NATIVE" --build tools/browser/browser.omg "$OSN_W/browser" 2>&1)
+    assert_contains "the browser builds for the guest" "built:" "$osn_build"
+    osn_browser=(--size 64 --add "$OSN_W/browser=bin/browser" --add tools/draw/fonts/Inter-Regular.ttf=usr/share/fonts/Inter-Regular.ttf)
     for osn_p in good bad; do
         openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30 \
             -keyout "$OSN_W/$osn_p.key" -out "$OSN_W/$osn_p.pem" -subj "/CN=$osn_p" \
@@ -432,7 +439,7 @@ if command -v openssl >/dev/null 2>&1; then
 fi
 osn_build=$("$OMG_NATIVE" --build tools/unix/firewall.omg "$OSN_W/firewall-command" 2>&1)
 assert_contains "the command firewall builds" "built:" "$osn_build"
-osn_build=$("$OSN_W/build_os" --add "$osn_ca" --add "$OSN_W/firewall-command=bin/firewall" --add tools/desktop/usr/lib/firewall=usr/lib/firewall \
+osn_build=$("$OSN_W/build_os" "${osn_browser[@]}" --add "$osn_ca" --add "$OSN_W/firewall-command=bin/firewall" --add tools/desktop/usr/lib/firewall=usr/lib/firewall \
     --add "$OSN_W/http_server=bin/http_server" --add "$OSN_W/usock=bin/usock" \
     --add "$OSN_W/usys=bin/usys" --add "$OSN_W/umsg=bin/umsg" --add "$OSN_W/uicmp=bin/uicmp" --add "$OSN_W/urights=bin/urights" --add "$OSN_W/upackets=bin/upackets" --add "$OSN_W/unet=bin/unet" --add "$OSN_W/uroute=bin/uroute" --add "$OSN_W/ulong=bin/ulong" --add "$OSN_W/ugroup=bin/ugroup" --add "$OSN_W/ucalls=bin/ucalls" --add "$OSN_W/uleave=bin/uleave" --add "$OSN_W/ushut=bin/ushut" --add "$OSN_W/uscript=bin/uscript" --add "$OSN_W/uready=bin/uready" --add "$OSN_W/ucaps=bin/ucaps" --add "$OSN_W/uopts=bin/uopts" --add "$OSN_W/ueffects=bin/ueffects" --add "$OSN_W/uurgent=bin/uurgent" --add "$OSN_W/udiag=bin/udiag" --add "$OSN_W/ucounts=bin/ucounts" --add "$OSN_W/usettings=bin/usettings" --add "$OSN_W/uraw=bin/uraw" --add "$OSN_W/ustamps=bin/ustamps" --add "$OSN_W/uports=bin/uports" --add "$OSN_W/uways=bin/uways" --add "$OSN_W/uframes=bin/uframes" --add "$OSN_W/ucard=bin/ucard" --add "$OSN_W/utun=bin/utun" --add "$OSN_W/uchange=bin/uchange" --add "$OSN_W/uscope=bin/uscope" --add "$OSN_W/uwild=bin/uwild" --add "$OSN_W/uoutside=bin/uoutside" --add "$OSN_W/uhear=bin/uhear" --add "$OSN_W/udns=bin/udns" --add "$OSN_W/motd=etc/motd" \
     --add "$OSN_W/network=etc/network" \
@@ -845,6 +852,14 @@ osn_programs() {
         osn_wait "$log" '^\[TERM\] .* files, '
         osn_type "fetch https://10.0.2.2:$osn_https_bad/page.txt"
         osn_wait "$log" '^\[TERM\] fetch .* ended, exit code 1'
+        # Run in the background so the console reports each exit, even
+        # when the result is a page explaining why it could not load.
+        n=0
+        for port in "$osn_https_good" "$osn_https_bad"; do
+            osn_type "browser --dump --ca-file /etc/ca.pem https://10.0.2.2:$port/hello.html &"
+            n=$((n + 1))
+            osn_times "$n" "$log" '^\[TERM\] browser (pid [0-9]*) ended, exit code [0-9]' || break
+        done
     fi
     echo quit >&8 2>/dev/null
     exec 8>&-
@@ -982,6 +997,23 @@ if [ -n "$osn_tls" ]; then
         "$(osn_said 'Status 200, 50020 bytes in ') $(osn_said ' *tls.txt  *50020 B')"
     assert_eq "but not from a server that nobody vouches for" "1" \
         "$(osn_said 'fetch: the secure connection to 10.0.2.2 failed: its certificate')"
+    assert_eq "both browsers finish on OMG OS" "2" "$(osn_said 'browser (pid [0-9]*) ended, exit code 0')"
+    # Leave out the typed URL and fetch's earlier error. Join the lines
+    # the console wrapped, separately for each invocation.
+    osn_dump() {
+        sed -n "/browser --dump .*:$1\\/hello\\.html &/,/browser (pid .* ended/{
+            /browser --dump /d
+            s/^\\[TERM\\] //p
+        }" "$OSN_LOG" | tr -d '\r\n'
+    }
+    osn_loaded=$(osn_dump "$osn_https_good")
+    osn_refused=$(osn_dump "$osn_https_bad")
+    assert_eq "only the trusted HTTPS page runs its script in the browser" \
+        "<p>https://10.0.2.2:$osn_https_good/hello.html</p>" "$(grep -o '<p>https://[^<]*</p>' <<< "$osn_loaded$osn_refused")"
+    assert_contains "the error page names the refused URL" ">https://10.0.2.2:$osn_https_bad/hello.html</p>" "$osn_refused"
+    # The terminal drops trailing spaces, even where it wraps a line.
+    osn_why="its certificate was issued by bad,"
+    assert_contains "the browser refuses the other server for its certificate" "${osn_why// /}" "${osn_refused// /}"
     # shellcheck disable=SC2086
     kill $osn_tls 2>/dev/null
 else
