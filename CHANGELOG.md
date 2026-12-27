@@ -63,6 +63,10 @@ larger changes are listed; the pull requests have the rest.
 - L45. On macOS, `omg --profile` could end the program if it interrupted
   a library call. The profiler now counts that time without trying to
   read OMG's stack inside the library.
+- A list that folds out where it has no room beside its field lies under
+  the pointer at once. A click that took longer than a quarter of a second
+  then chose whatever was there. Now only a pull or the next click chooses
+  something. A panel with such a list in it stays open.
 - OMG OS: the computer goes to sleep also when a program has an alarm that
   rings all the time. Before, that could be refused after five seconds.
 - Unplugging a camera or phone on OMG OS could leave an empty folder in
