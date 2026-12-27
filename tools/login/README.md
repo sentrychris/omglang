@@ -78,6 +78,8 @@ login screen. What is typed until then goes nowhere.
 Before sleep the [power service](../power/README.md) tells the login service,
 which asks the window server to lock at once. The server starts with
 `--login` and identifies itself on the login socket by its process number.
+It waits for the reply before opening the display. If the lid closed and
+opened again during startup, the reply still calls for a password.
 Only that connection can confirm that the screen has been covered. The
 login service then says it is ready. The power service waits at most two
 seconds. The screen stays locked on waking or if sleep was cancelled.

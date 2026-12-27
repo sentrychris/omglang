@@ -60,6 +60,10 @@ State on 2026-12-26. The guides beside the programs say how things work:
   The login service then sends `{"ready": true}`. A user without a password
   needs no lock. The [power service](../../tools/power/README.md) waits at
   most two seconds, even if a listener is stuck.
+- The server asks the login service about a pending lock before opening
+  the display. Keep that lock through a wake or cancellation during
+  startup. In `tests/run.sh login` the power service sends both messages
+  and waits for login to reconnect before the window server starts.
 - The server holds the lock itself until wake or cancellation. It drops
   any old greeter so its password and any late answer go away with it.
   On wake the shell starts a fresh greeter as it does after a crash.
