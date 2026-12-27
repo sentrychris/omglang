@@ -2,7 +2,7 @@
 
 `omg-install` puts OMG OS on a disk of the computer it runs on, or into an image file. After that the disk starts by itself, from a BIOS and from UEFI.
 
-It has been tested in QEMU only, not on a real computer. Try it on one whose disk may be lost.
+It is tested in QEMU, and was used on one real computer, [a laptop](../../../docs/handoff/disks-and-devices.md#the-first-laptop). Try it on one whose disk may be lost.
 
 ## On OMG OS
 

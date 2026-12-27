@@ -115,10 +115,10 @@ that comes out in QEMU.
 
 ## What only a person can do
 
-- **Try OMG OS on more real computers, and install it on one.** Nearly
+- **Try OMG OS on more real computers.** Nearly
   everything about it was seen in QEMU, and parts in VirtualBox.
-  [One laptop](handoff/disks-and-devices.md#the-first-laptop) has run it from
-  a stick, and the Anbernic RG35XXSP started from our card and played
+  [One laptop](handoff/disks-and-devices.md#the-first-laptop) has it
+  installed, and the Anbernic RG35XXSP started from our card and played
   games. No printer, headset, camera, Braille display or network cable of
   the real world was ever used.
 - **Have the cryptography and the login looked at by somebody outside.**

@@ -41,8 +41,8 @@ every file with what is live. To go back, revert the commit there.
 ## What may be said there
 
 - Only what is on main, and only what was tested. No figure that nobody measured.
-- OMG OS was seen in QEMU only. The one real machine is the handheld RG35XXSP.
-  Nobody has started it on a real PC, and nobody outside has reviewed its security.
+- OMG OS runs on one real PC, [a laptop](disks-and-devices.md#the-first-laptop), and on the
+  handheld RG35XXSP. All else was seen in QEMU. Nobody outside has reviewed its security.
 - No games that are sold, no pictures of them and no names. STAR BOY and HYPER
   STAR ADVANCE are the project's own.
 - Short sentences that somebody understands who has never written a compiler.

@@ -71,8 +71,13 @@ with Secure Boot off. What its owner said in the window "First try", and what th
 | Sound | Left and right heard, codec 10EC0897 |
 | Battery, cable | Read, and followed for 18 minutes. It lost 6% in 8 minutes in which nothing much ran: see K48 |
 | USB | The stick; the camera and Bluetooth are seen and have no driver |
-| Disk | An NVMe disk (Intel SSDPEKNU512GZ) and its partitions are read. From a stick nothing is written to it, so **writing and installing are untried** |
+| Disk | An NVMe disk (Intel SSDPEKNU512GZ) and its partitions are read. From the stick of the first tries nothing is written to it. It is what the system was installed on, see below |
 | Switching off | Works. Sleep and the lid were not tried |
+
+**Installed** on the evening of the same day, from commit `85700d69`. Its owner says that it works
+perfectly: films, games in the emulator, the other programs, and the web in the browser. No
+report was made of the installed system. So nobody has looked at its logs yet, or at how it does over
+weeks, after an update, or when the battery runs empty while it writes.
 
 ## What a real PC may show first
 
@@ -175,7 +180,8 @@ in `fsfree.omg`.
 
 ## What comes next
 
-1. Installing on a real PC, and tries from the stick on others.
+1. A report from the first installed laptop after some weeks, sleep and an update there, and tries
+   from the stick on other PCs.
 2. Touchpads of other makers, and a page for them in the settings.
 3. Sound over USB on the older controllers (transfers that keep time: `eh_open` and the others
    refuse kind 1), and interrupts for them instead of asking a hundred times a second.
