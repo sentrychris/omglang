@@ -19,7 +19,7 @@ look() {
     echo "On the screen:"
     tail -c 1500 $said
     # What the window that this is about has said (also in tests/sticks and tests/installer)
-    for more in /tmp/said-ada-locked /tmp/said-sticks /tmp/said-files /tmp/said-installer /tmp/said-documents; do
+    for more in /tmp/said-ada-locked /tmp/said-sticks /tmp/said-files /tmp/said-installer /tmp/said-documents /tmp/said-films; do
         [ -e $more ] && echo "$more:" && tail -c 1500 $more
     done
     tail -n 5 /var/log/desktop.log
@@ -322,10 +322,15 @@ until_said 'button "Volume" = 50%'
 volume 100
 
 # A film, first in its window and then on all of the screen
-ada /bin/sh -c 'HOME=/home/ada XDG_RUNTIME_DIR=/run/user/1000 exec /bin/films /check/film.mkv' > /check/film.out 2>&1 &
+ada /bin/env HOME=/home/ada XDG_RUNTIME_DIR=/run/user/1000 OMG_OUTLINE=/tmp/said /bin/films /check/film.mkv > /check/film.out 2>&1 &
 film=$!
 until_said 'button "A small film - Films".*\[open\]'
 say film
+# The last picture can be on the screen while the sound is still playing.
+# At the end Films leaves full screen, so wait for that before pressing F.
+until grep -q 'slider "Place in the film" = 0:03' /tmp/said-films 2> /dev/null &&
+      grep -q 'button "Play"' /tmp/said-films 2> /dev/null; do sleep 0.2; done
+say "playback ended"
 wait $film
 say "film closed"
 

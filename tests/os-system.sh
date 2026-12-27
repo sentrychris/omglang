@@ -339,7 +339,7 @@ oss_check film "a film is played"
 # the last of its pictures has one colour but for a corner
 oss_colour '\xc8\xc8\xc8'
 assert_eq "until its last picture" "0" "$?"
-sleep 1
+oss_check "playback ended" "the player has reached the end and stopped"
 oss_keys f
 assert_eq "on all of the screen" "" "$(oss_pixel 5 600 c8c8c8)"
 oss_keys q

@@ -24,6 +24,10 @@ counts in `os-system` with the recording check. The players report what the
 sound server acknowledged. The recording measures what came out of the
 emulated card. Each boot has its own QEMU log.
 
+The last picture can appear before playback ends. Films returns to its
+window when it finishes. In `films` and `os-system`, wait for both the
+final position and the Play button in the window outline before pressing F.
+
 Both players have their texts in all 18 languages and a page of help. All of it is on `main`.
 
 ## H.265 and HEIC
