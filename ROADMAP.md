@@ -85,7 +85,7 @@ running pages with fewer rights (T28) are still ahead.*
 *Items: T9, K27, K48, D2, D3. Done: K4, K6, K8, K10, K13, K15, K22, K23, K25,
 K44, K47, seen in QEMU. [One laptop](docs/handoff/disks-and-devices.md#the-first-laptop)
 has run it from [a stick](tools/os/stick/README.md), with its touchpad and its
-Wi-Fi; nobody has installed it on a real disk. T9 needs people with other
+Wi-Fi, and has it installed on its disk now. T9 needs people with other
 machines. One handheld with an ARM processor has run it
 ([handheld](docs/handoff/handheld.md)).*
 

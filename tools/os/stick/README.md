@@ -13,7 +13,7 @@ makes `omgos-stick.zip`, the files for a stick that has a FAT32 file system alre
 is for whoever starts it, with the keys for the start menu, Secure Boot, and what is not
 supported. The decisions are in [ADR 38](../../../docs/adr/0038-a-guest-from-a-stick.md).
 
-It has started in QEMU only, never on a real computer.
+It has started on [one real computer](../../../docs/handoff/disks-and-devices.md#the-first-laptop), and otherwise in QEMU only.
 
 ## What is on it
 

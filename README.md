@@ -22,8 +22,8 @@ the way up to writing OMG's own compiler **in OMG**.
 It is also what [OMG OS](tools/os/README.md) is written in: an operating
 system for PCs, from the boot sector to the web browser, that runs the
 same programs as Linux does. Nearly all of it was only seen running in QEMU;
-[one laptop](docs/handoff/disks-and-devices.md#the-first-laptop) has run it
-from a stick. [STATUS](STATUS.md) says how far each part is.
+[one laptop](docs/handoff/disks-and-devices.md#the-first-laptop) runs it,
+installed on its disk. [STATUS](STATUS.md) says how far each part is.
 
 You can try it without installing anything: the
 [playground](https://versyx.digital/omglang/playground/) runs OMG in

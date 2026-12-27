@@ -6,8 +6,10 @@ larger changes are listed; the pull requests have the rest.
 
 ## Unreleased
 
-- K57. OMG OS did not get to its desktop on the first laptop it was
-  tried on (Asus X1500E, Core i5-1135G7). Five mistakes are repaired:
+- OMG OS is installed on [the first real PC](docs/handoff/disks-and-devices.md#the-first-laptop),
+  a laptop, with its touchpad and its Wi-Fi.
+- K57. It did not get to its desktop there at first (Asus X1500E, Core
+  i5-1135G7). Five mistakes are repaired:
   - The desktop crashed again and again where the graphics card has its
     memory above 4 GiB.
   - Where the old 8254 timer runs far too slowly, the kernel took the

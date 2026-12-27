@@ -167,7 +167,7 @@ Other disks are only read, to see whether they hold OMGFS and how they are divid
 
 ### 5. Install It on a Disk
 
-`Install OMG OS` in the list of programs, or `admin omg-install` in the terminal, puts the system on another disk of the computer, which then starts by itself, from a BIOS and from UEFI. It shows all disks and what is on them, and **everything on the chosen one is lost**, unless you let it use only the space that is free there. Then it lives [beside Windows or Linux](install/README.md#beside-another-system), and the computer asks at the start which one you want. Nobody has tried that on a real computer yet, so make a backup first. On Linux the same program makes an image file of any size. [`install/README.md`](install/README.md) says how it works and what keeps the other disks safe. Installing has been tested in QEMU only.
+`Install OMG OS` in the list of programs, or `admin omg-install` in the terminal, puts the system on another disk of the computer, which then starts by itself, from a BIOS and from UEFI. It shows all disks and what is on them, and **everything on the chosen one is lost**, unless you let it use only the space that is free there. Then it lives [beside Windows or Linux](install/README.md#beside-another-system), and the computer asks at the start which one you want. Nobody has tried that on a real computer yet, so make a backup first. On Linux the same program makes an image file of any size. [`install/README.md`](install/README.md) says how it works and what keeps the other disks safe. Installing is tested in QEMU, and was done on [one real laptop](../../docs/handoff/disks-and-devices.md#the-first-laptop).
 
 An installed disk has room for two systems. `admin omg-update FILE` puts a new one beside the one that is running, which starts once and has to prove itself; if it does not, the old one comes back by itself. A disk that does not start any more is repaired from a stick. See [`update/README.md`](update/README.md).
 
@@ -521,7 +521,7 @@ Random numbers for the network and for programs come from ChaCha20. Its key take
 
 The kernel reads the ACPI tables that the firmware leaves in memory. A table is used only when it lies where the kernel can read it, has a sensible length, and adds up to its checksum. To switch the machine off, the kernel needs two numbers from the package `\_S5`. That package is in the part of the tables that is a program (AML), which a full ACPI system would run. The kernel does not: it looks for the bytes of the package. So a machine whose firmware has to prepare something before it goes off may not do so properly.
 
-The power button shuts the system down as `shutdown` does. All of this is tested in QEMU, on its PC and Q35 boards and on one without ACPI tables. **It has not been tried on a real machine.**
+The power button shuts the system down as `shutdown` does. All of this is tested in QEMU, on its PC and Q35 boards and on one without ACPI tables. [One real laptop](../../docs/handoff/disks-and-devices.md#the-first-laptop) switches off, too; no other real machine has been tried.
 
 ### Processor Cores
 

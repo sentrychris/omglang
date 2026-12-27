@@ -12,10 +12,10 @@ has tried, and what comes next.
   clang, Go, Rust, gdb, strace, tmux, ffmpeg, Redis, nginx, PostgreSQL, Node.js 22, OpenJDK 21,
   tcpdump, nmap. Those files are too large, or GPL, so no suite has them. The Open POSIX test suite
   (1,640 programs) differs in one: access times stay as with `noatime`.
-- **Nothing of this has run on a real PC by us.** Everything was seen in QEMU, some in Bochs. In
-  particular nobody has tried on real machines: the protection against Meltdown, Spectre 2 and MDS
-  (`apart.omg`, `guesses.omg`; no emulator can show that nothing leaks), sleep, battery and lid
-  (`tools/power`), whether the kernel's last words survive the firmware of a real PC
+- **One real PC runs this**, [a laptop](disks-and-devices.md#the-first-laptop). All else was seen in
+  QEMU, some in Bochs. In particular nobody has tried on real machines: whether the protection
+  against Meltdown, Spectre 2 and MDS holds (`apart.omg`, `guesses.omg`; no emulator can show that
+  nothing leaks), sleep and the lid (`tools/power`), whether the kernel's last words survive the firmware of a real PC
   (`laststop.omg`), and headsets on USB (`usb_sound.omg`). The kernel for ARM has run on one
   handheld ([its page](handheld.md)); its sound moved to `pcm.omg` after that and played without
   gaps in the emulated one only.
@@ -136,8 +136,8 @@ Files of the kernel
 
 ## What comes next, in this order
 
-1. The first try on a real PC, from a stick, with nothing written to its disks. Then look at the
-   last words, sleep and sound there.
+1. On [the first laptop](disks-and-devices.md#the-first-laptop), which runs it: the last words and
+   sleep.
 2. stress-ng beside Linux: the lists and runners were ready, the runs on OMG OS were not made. Then
    fio and pgbench.
 3. Small calls that are missing: 78 getdents, 153 to 156, 163, 167 to 171, 216, 236 to 239, 251,
