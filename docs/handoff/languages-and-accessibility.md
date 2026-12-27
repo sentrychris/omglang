@@ -2,7 +2,7 @@
 
 Written on 2026-12-26, when the work went to other hands. It covers text in
 every direction, the screen reader and its voice, Braille displays, input
-methods, the desktop in 18 languages, the help window, and packages with the
+methods, the desktop in 19 languages including English, the help window, and packages with the
 Software program. How each part works stands in its own guide; this page has
 what the guides do not say.
 
@@ -67,7 +67,6 @@ Say so whenever these parts are described.
 - **Nobody who is blind** has used the screen reader, and nobody who reads
   Braille has seen the output. No real Braille display was ever plugged in;
   the tests imitate two kinds (`tests/braille/things.omg`).
-- `omg-pkg` on Windows and macOS.
 - The texts of the film player, Wi-Fi, batteries and sound cards came last. They were
   looked at on the screen in three languages, not in all as the others.
 
@@ -110,7 +109,9 @@ display or a screen reader every day, and one reader for each language.
 - Built programs contain the path of their source, so `omg-pkg` builds in a
   fixed directory to get the same bytes. Changing `archive.pack` or
   `tools/lib/deflate.omg` changes the hashes of newly packed archives.
-- File names on OMG OS have at most 63 bytes; packages keep to that.
+- [OMGFS 3](../../tools/os/OMGFS.md) allows 255 bytes in a name.
+  [Packages](../../tools/pkg/names.omg) keep their own limits of 40 bytes
+  for a package or program and 56 for each part of a path.
 - The whole system takes about 460 MiB. Its disk has 640 MiB, and the installer
   wants about 1.1 GB, because it keeps room for a second system. Tests that
   install need disks larger than that: on a smaller one the installer does not

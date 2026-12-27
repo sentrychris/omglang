@@ -61,18 +61,21 @@ runs the commands of `tools/unix/` in the shell of OMG OS.*
 
 *Reached. The old desktop is out of the kernel (K11). Done: the window
 server, the drawing library, the toolkit, the shell, sound, the
-applications and commands, 18 languages, a screen reader, printing,
-documents and films (G1 to G40). It goes on with G31 and G46 to G54.*
+applications and commands, 19 languages including English, a screen
+reader, printing, documents and films. See the [desktop backlog](BACKLOG.md#desktop)
+for the work left on these.*
 
-### 5. On the network
+### 5. On the network (reached in QEMU)
 
 - A network card, IP, DHCP, DNS and TCP.
 - **Done when** the web browser of `tools/browser/` opens an HTTPS page
   on OMG OS, and another machine opens a page that OMG OS serves.
 
-*Items: K27, K50, T24, T28. Done: K9, K24, K32, K37 to K39, G30, G32, G35, T8,
-T10 to T23. The second half is reached: a test reads pages that OMG OS serves.
-The first was not tried.*
+*The [network suite](tests/os-net.sh) does both. The browser on OMG OS
+opens a local HTTPS page, runs its script and refuses the same page from
+an untrusted server. Linux reads files from the web server on OMG OS.
+This tests the browser without a window. Real network cards (K27) and
+running pages with fewer rights (T28) are still ahead.*
 
 ### 6. Real machines
 
@@ -101,8 +104,8 @@ These serve every milestone and wait for none.
 
 | Theme | Now | Next | Later |
 | ----- | --- | ---- | ----- |
-| Correct | Fuzzing and sanitizers in every run; nothing stays in memory that nobody holds | Memory after a caught error in C builds (L22) | |
-| Helpful | Several errors at once with their lines, a profiler, debug information on Linux and Windows, and error kinds in the standard library (L44) | Tracebacks through nested handlers (L46), debug information on macOS (L33) | A language server in OMG that shares the compiler's front end |
+| Correct | Fuzzing and sanitizers in CI. Machine code gives back memory after caught errors in the `memory` suite | Memory after a caught error in C builds (L22) | |
+| Helpful | Several errors at once with their lines, a profiler, debug information on Linux and Windows, error kinds in the standard library (L44) and a [TypeScript language server](vscode/server/src/server.ts) for VS Code | Tracebacks through nested handlers (L46), debug information on macOS (L33) | A language server in OMG that shares the compiler's front end |
 | Safe | Optional types, also in `std/`; names and kinds of values checked before running; `bin/` that anybody can check | Types in the toolchain and `tools/lib` (L37) | |
 | Low level | Raw mode with named layouts | The kernel uses them throughout | One language from kernel to application |
 | Fast | `omg foo.omg` runs machine code, on x86-64 and 64-bit ARM; programs without what they do not use; the compiler knows what variables hold; work on all processors | | |
