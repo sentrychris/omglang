@@ -32,7 +32,7 @@ The same is in the bar of the desktop, and on the page "Network" of the
 
 Inside the computer the Intel Wireless-AC 9461, 9462 and 9560, in notebooks with an
 11th-generation Intel processor. On USB those with the chip MT7601U. **A real 9461 has
-joined one network so far**, the hotspot of a phone. The others were only tested with ones
+joined two networks so far**, a phone's and a building's. The others were only tested with ones
 that a program imitates.
 
 They need a file of their maker, `iwlwifi-QuZ-a0-jf-b0-77.ucode` or `mt7601u.bin`. Both come

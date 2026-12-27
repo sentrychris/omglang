@@ -43,15 +43,15 @@ If you do only one thing in a lane, do this one:
 | I | I9 | No update can be published without a key |
 | T | T28 | The browser runs what strangers write with all rights of the user |
 
-**Numbers.** New items take the next free one: L47, K57, D4, G55, I12, T33, P2.
+**Numbers.** New items take the next free one: L47, K58, D4, G55, I12, T33, P2.
 New decisions: 45.
 
 ## What only a person can do
 
 | Item | What |
 | ---- | ---- |
-| T9 | **Say which hardware works.** Start OMG OS from [a stick](tools/os/stick/README.md), which writes nothing to the computer, and keep the report it makes. Then a page of machines, filled in only by people who tried them |
-| K27 | **Cards of real machines.** Drivers for Realtek's RTL8168 family, Intel's from the 82574 to the I210 and I350, adapters and phones on USB (ECM, NCM, RNDIS), Wi-Fi sticks with the MT7601U, and Intel's Wireless-AC 9461 to 9560 inside of notebooks. QEMU has one card of each wired family, the Wi-Fi chips were only imitated, except for one 9461 that joined a phone's hotspot and not a building's network ([how to read its log](tools/wifi/README.md#how-a-try-went)). [The README](tools/os/README.md) lists what nobody has tried. Not there: 2.5 Gbit/s, other Wi-Fi chips |
+| T9 | **Say which hardware works.** So far [one laptop](docs/handoff/disks-and-devices.md#the-first-laptop). Start OMG OS from [a stick](tools/os/stick/README.md), which writes nothing to the computer, and keep the report it makes. Then a page of machines, filled in only by people who tried them |
+| K27 | **Cards of real machines.** Drivers for Realtek's RTL8168 family, Intel's from the 82574 to the I210 and I350, adapters and phones on USB (ECM, NCM, RNDIS), Wi-Fi sticks with the MT7601U, and Intel's Wireless-AC 9461 to 9560 inside of notebooks. QEMU has one card of each wired family, the Wi-Fi chips were only imitated, except for one 9461 that has joined two networks ([how to read its log](tools/wifi/README.md#how-a-try-went)). [The README](tools/os/README.md) lists what nobody has tried. Not there: 2.5 Gbit/s, other Wi-Fi chips |
 | K29 | **A review of its security by somebody else.** Passwords, the login service, `admin`, the checks on system calls, and all cryptography (TLS, SSH, SMB, WPA, LUKS2, packages) were attacked only by those who wrote them and by another thread of this project |
 | I9 | **Who signs updates.** The key of the project has to be made and kept by a person. With it, updates from the network and a job that makes them |
 | G47 | **Readers for 18 languages, and users of the screen reader.** No native speaker has read the translations, heard the voices or written with the input methods; nobody blind has used the reader, and no real Braille display was plugged in |
@@ -76,7 +76,7 @@ New decisions: 45.
 | K54 | M | open | **OMGFS at startup.** One [update guest](docs/handoff/disks-and-devices.md#a-damaged-tree-at-startup) reported keys outside a block's range while init was making the first accounts. Reproduce it, find how the tree went wrong and add a regression test for the fix |
 | K51 | M | open | **Load, beside Linux.** stress-ng, fio and pgbench on OMG OS and on Linux in the same machine. The lists and runners are described in [kernel](docs/handoff/kernel.md); no run was made |
 | K52 | M | open | **Calls that Linux has and OMG OS not**: about 25 small ones ([list](docs/handoff/kernel.md)), extended attributes, `io_uring`, landlock, futexes with priority inheritance, seccomp filters that ask another program, times of reading |
-| K48 | M | open | **Deep idle states, the processor's frequency, keys for the brightness**, so that a notebook lasts longer. Only worth it with a real one |
+| K48 | M | open | **Deep idle states, the processor's frequency, keys for the brightness**, so that a notebook lasts longer. Only worth it with a real one. [The first laptop](docs/handoff/disks-and-devices.md#the-first-laptop) lost 6% of its battery in 8 minutes in which it did next to nothing |
 | K40 | L | reading is finished | **Disks of other systems**: writing to them, unlocking BitLocker with the chip in the computer, btrfs over several disks, XFS, APFS |
 | K30 | S | open | **The screen at its own size, also from a BIOS.** Started from UEFI, OMG OS has the size that the screen says it has. Started from a BIOS it has 1024x768: there the size has to come from EDID through VBE |
 
@@ -85,7 +85,7 @@ New decisions: 45.
 | Item | Size | State | What, and when it is done |
 | ---- | ---- | ----- | ------------------------- |
 | K50 | M | the first chip is finished | **Wi-Fi, faster and with more chips.** 802.11n with block acknowledgement (now 54 Mbit/s at most), then RTL8188EU, AR9271 or MT7612U, and lower rights for the service ([decision](docs/adr/0037-wifi-as-a-program.md)) |
-| D2 | S | the driver is finished | **Touchpads on I2C**, which most notebooks have ([guide](tools/touchpad/README.md)). Nobody has tried it with a real one. Then: a page in the settings for what `/etc/touchpad.toml` says, scrolling to the sides, controllers of other makers, touch screens |
+| D2 | S | the driver is finished | **Touchpads on I2C**, which most notebooks have ([guide](tools/touchpad/README.md)). One real one works, an ELAN1200; whether it scrolls there was not recorded. Then: a page in the settings for what `/etc/touchpad.toml` says, scrolling to the sides, controllers of other makers, touch screens |
 | D3 | M | open | **USB that is still missing**: hubs of USB 3 at their speed, UASP, sound on controllers from before xHCI, recording. And disks behind Intel's VMD |
 
 ## Desktop

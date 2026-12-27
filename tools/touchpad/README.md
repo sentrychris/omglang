@@ -4,10 +4,10 @@
 
 ```
 $ omg-touchpad
-ELAN1200: works, 104 x 73 mm
+ELAN1200: works, 102 x 70 mm
 ```
 
-**Nobody has tried a real touchpad with it yet.** It was tested with controllers and touchpads that programs imitate, which is what [Trying it](#trying-it) is about.
+**One real touchpad has been tried:** the ELAN1200 (04F3:309F) of an Asus X1500E, on 27 December 2026, for 20 minutes. Moving, clicking left and right, and dragging worked. Whether it scrolled was not recorded. Everything else was tested with controllers and touchpads that programs imitate, which is what [Trying it](#trying-it) is about.
 
 Older touchpads are a mouse on PS/2, some others one on USB, and need none of this. Newer ones are on I2C, a bus with two wires on the board that chips of Intel's and AMD's drive. They speak the protocol of USB keyboards and mice there ("HID over I2C"), and tell where each finger is ("precision touchpad"). What that means for the pointer is left to the system.
 
@@ -76,7 +76,7 @@ qemu-system-x86_64 -M q35 ... -acpitable file=tests/fixtures/os/i2c_pad.aml \
 
 In December 2026 this was run with Linux 6.8 and with OMG OS. The drivers of Linux take it for a touchpad and read it, and this program sends the same orders. The desktop of OMG OS was used with the touchpad alone, also from a stick and after a sleep. An imitation knows what its author knew: it cannot tell what a real one needs besides.
 
-The tables of one real notebook (Asus X1500E, from the report of its first try) were read here: its touchpad, bus and controller are found.
+The first real one was the touchpad of an Asus X1500E. Its firmware gives the controller no place for its registers and leaves that to the system, which the imitation had foreseen. While a finger moves the touchpad sends a message every 7 ms, with one finger in each. Among the first 24 of each of two starts one step was twice as long; whether a message was lost there or never made is not known.
 
 ## What is not there
 

@@ -52,8 +52,8 @@ What to look at
 
 The window "First try" goes through all of it: screen, keyboard, touchpad, sound,
 network, USB, battery, programs, switching off. A mouse with a cable is good to
-have: the touchpads of newer laptops have a driver, but nobody has tried it with
-a real one before.
+have: the touchpads of newer laptops have a driver, but only one real touchpad
+has been tried with it.
 
 Wi-Fi works with few cards, and only one real one has been tried so far: the
 Intel Wireless-AC 9461, 9462 and 9560 in laptops with an 11th-generation Intel

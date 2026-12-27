@@ -16,7 +16,7 @@ Connected with Home.
 
 It drives the adapter, speaks IEEE 802.11 with the access points and does the encryption, all in ordinary OMG with checked memory, and none of it is in the kernel: [ADR 0037](../../docs/adr/0037-wifi-as-a-program.md) says why.
 
-**One real card has been tried, on one evening:** a Wireless-AC 9461 in an Asus X1500EA, on 27 December 2026. It heard 67 access points on both bands and joined the hotspot of a phone, with WPA2 on 2.4 GHz. It did not get into the network of the building, four times, and nobody knows yet whose fault that was; [how a try went](#how-a-try-went) was added to the log because of it. **Nobody has tried a real adapter on USB.** Everything else was written and tested with cards and adapters that programs imitate. The radio of the adapter was connected with the access point that Linux has (`hostapd`), also a program, and with one of our own for the tests.
+**One real card has been tried, on one evening:** a Wireless-AC 9461 in an Asus X1500EA, on 27 December 2026. It heard 67 access points on both bands and joined the hotspot of a phone, with WPA2 on 2.4 GHz. The network of the building refused it four times. Two hours later it let it in at once, on 5 GHz. Num Lock was on by then, the keyboard could be chosen beside the password and the password be shown, but which of these it was nobody knows; [how a try went](#how-a-try-went) was added to the log because of it. No speed was measured. **Nobody has tried a real adapter on USB.** Everything else was written and tested with cards and adapters that programs imitate. The radio of the adapter was connected with the access point that Linux has (`hostapd`), also a program, and with one of our own for the tests.
 
 ## What works
 

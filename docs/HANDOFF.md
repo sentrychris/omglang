@@ -115,11 +115,12 @@ that comes out in QEMU.
 
 ## What only a person can do
 
-- **Try OMG OS on a real computer.** Everything about it was seen in QEMU,
-  and parts in VirtualBox. No network card, printer, headset, camera,
-  Braille display or battery of the real world was ever used. The one
-  exception is the Anbernic RG35XXSP, which started from our card and
-  played games.
+- **Try OMG OS on more real computers, and install it on one.** Nearly
+  everything about it was seen in QEMU, and parts in VirtualBox.
+  [One laptop](handoff/disks-and-devices.md#the-first-laptop) has run it from
+  a stick, and the Anbernic RG35XXSP started from our card and played
+  games. No printer, headset, camera, Braille display or network cable of
+  the real world was ever used.
 - **Have the cryptography and the login looked at by somebody outside.**
   TLS, SSH, LUKS2, passwords and packages were compared with OpenSSL,
   OpenSSH, cryptsetup and public test vectors, and attacked only by those

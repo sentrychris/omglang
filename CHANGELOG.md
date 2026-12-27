@@ -26,9 +26,8 @@ larger changes are listed; the pull requests have the rest.
   9462 and 9560 inside of notebooks with an 11th-generation Intel
   processor, on 2.4 and 5 GHz. It was tested with a card that a program
   imitates and compared with Linux's driver on the same card. A real 9461
-  has joined the hotspot of a phone, and not the network of a building
-  that it was tried with too. Root can drive other PCI devices from a program
-  too, by `/dev/bus/pci`.
+  has joined the hotspot of a phone and the network of a building. Root
+  can drive other PCI devices from a program too, by `/dev/bus/pci`.
 - Num Lock is on when the desktop starts, so the number pad writes digits.
   It was off, and in a field for a password nobody saw that. Where the
   number pad moves the pointer it still starts off.
@@ -67,8 +66,8 @@ larger changes are listed; the pull requests have the rest.
   on I2C: moving, tapping, dragging, clicking, and scrolling with two
   fingers. It was tested with controllers and touchpads that programs
   imitate, one of which Linux's own drivers take for a touchpad of ELAN.
-  Nobody has tried a real one yet. The command `omg-touchpad` says which
-  ones there are. Root can move the mouse from a program by writing to
+  A real one, the ELAN1200 of an Asus X1500E, moves, clicks and drags. The
+  command `omg-touchpad` says which ones there are. Root can move the mouse from a program by writing to
   `/dev/input/event1`.
 - A list that folds out where it has no room beside its field lies under
   the pointer at once. A click that took longer than a quarter of a second
