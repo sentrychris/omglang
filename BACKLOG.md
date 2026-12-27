@@ -37,13 +37,13 @@ If you do only one thing in a lane, do this one:
 | Lane | Next | Why |
 | ---- | ---- | --- |
 | L | L37 | Types in the libraries that many programs import let `omg --check` catch mistakes before those programs run |
-| K | T9, then K51 | Nobody has seen OMG OS on a real PC. What that shows comes before everything else in this lane |
+| K | K54, T9, then K51 | Investigate the disk warning at startup. T9 needs somebody with a real PC |
 | D | K27 | The same, for network cards |
 | G | G46 | The system writes down what crashed and the desktop does not tell the user yet |
 | I | I9 | No update can be published without a key |
 | T | T28 | The browser runs what strangers write with all rights of the user |
 
-**Numbers.** New items take the next free one: L47, K54, D4, G55, I12, T33, P2.
+**Numbers.** New items take the next free one: L47, K55, D4, G55, I12, T33, P2.
 New decisions: 44.
 
 ## What only a person can do
@@ -73,6 +73,7 @@ New decisions: 44.
 
 | Item | Size | State | What, and when it is done |
 | ---- | ---- | ----- | ------------------------- |
+| K54 | M | open | **OMGFS at startup.** One [update guest](docs/handoff/disks-and-devices.md#a-damaged-tree-at-startup) reported keys outside a block's range while init was making the first accounts. Reproduce it, find how the tree went wrong and add a regression test for the fix |
 | K51 | M | open | **Load, beside Linux.** stress-ng, fio and pgbench on OMG OS and on Linux in the same machine. The lists and runners are described in [kernel](docs/handoff/kernel.md); no run was made |
 | K52 | M | open | **Calls that Linux has and OMG OS not**: about 25 small ones ([list](docs/handoff/kernel.md)), extended attributes, `io_uring`, landlock, futexes with priority inheritance, seccomp filters that ask another program, times of reading |
 | K48 | M | open | **Deep idle states, the processor's frequency, keys for the brightness**, so that a notebook lasts longer. Only worth it with a real one |
