@@ -6,6 +6,9 @@ larger changes are listed; the pull requests have the rest.
 
 ## Unreleased
 
+- A shell that asked for its size as soon as it started could see zero
+  rows and zero columns. Terminal and `admin` now set the size before
+  the program starts.
 - G46. When a program crashes, the desktop offers to open its report
   in Logs. The message names the program. Only the owner sees the
   offer, and the details stay in the report.
