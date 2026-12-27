@@ -73,6 +73,9 @@ Files of the kernel
 - For `os-boot`, use a Linux host where the fixtures can make their system calls. A container's
   seccomp filter can return `EPERM` when `ulocal` asks for an unknown socket family. The host
   may use swap. `uinfo` checks the figures on Linux and expects zero swap on OMG OS.
+  On WSL 2 with kernel 6.6.87.2, `uareas` counted 37,040 mappings where the guest
+  counted 37,000, and `unotify` reported deletion earlier, without a final
+  `close-write`. Both differences remained outside Docker. Check against Linux 6.8.
 - In `os`, the tests of filesystems use a guard page after each allocation. Keep the addresses
   of freed pages inaccessible. `fence_drop` in `tests/os/around.omg` maps those pages afresh
   so a long run on Linux does not use up `vm.max_map_count`.

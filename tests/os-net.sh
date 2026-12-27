@@ -684,8 +684,10 @@ for osn_p in 0 0 90000; do
     "$OSN_W/server" "$osn_p" > "$OSN_W/time.out" 2>&1 &
     osn_timers="${osn_timers:-} $!"
     osn_wait "$OSN_W/time.out" '^port '
-    osn_times="$osn_times, \"10.0.2.2:$(sed -n 's/^port //p' "$OSN_W/time.out")\""
-    mv "$OSN_W/time.out" "$OSN_W/time.${osn_times##*:}"
+    osn_time_port=$(sed -n 's/^port //p' "$OSN_W/time.out")
+    osn_times="$osn_times, \"10.0.2.2:$osn_time_port\""
+    if [ "$osn_p" = 90000 ]; then osn_wrong_server="10.0.2.2:$osn_time_port"; fi
+    mv "$OSN_W/time.out" "$OSN_W/time.$osn_time_port"
 done
 echo "servers = [${osn_times#, }]" > "$OSN_W/time.toml"
 osn_build=$("$OSN_W/build_os" --add "$OSN_W/timed=bin/timed" --add "$OSN_W/date=bin/setdate" --add "$OSN_W/time.toml=etc/time.toml" "$OSN_W/clock-disk" 2>&1)
@@ -1001,7 +1003,12 @@ osn_clock_says() { tr -d '\r' < "$OSN_W/clock.log" | sed -n 's/^\[TERM\] //p' | 
 assert_eq "date -s sets the clock" "2037-02-03 00:00" "$(osn_clock_says '^20..-..-.. ..:..:..$' | sed -n '1s/:..$//p')"
 assert_eq "the time service sets it right" "the clock was N days fast, set it" "$(osn_clock_says '^the clock was' | sed 's/[0-9][0-9]*/N/')"
 assert_contains "and it is right then" "The clock is right, to within" "$(osn_clock_says '^The clock is right')"
-assert_eq "a server that says something else than the others is not believed" "1" "$(osn_clock_says 'not used$' | grep -c -- '-90.0 s')"
+# Identify the outlier by its address. On a busy host the offset can round
+# to -90.1 s. Use the same two seconds of leeway as for the clock below.
+assert_eq "only the server with the wrong time is not believed" "$osn_wrong_server" \
+    "$(osn_clock_says 'not used$' | awk '{print $1}')"
+assert_eq "its clock is about 90 seconds fast" "yes" \
+    "$(osn_clock_says 'not used$' | awk '$4 == "s" && $3 >= -92 && $3 <= -88 {print "yes"}')"
 osn_clock_off=$(($(date -u -d "$(osn_clock_says '^20..-..-.. ..:..:..$' | sed -n 2p)" +%s) - $(cat "$OSN_W/clock.now")))
 assert_eq "date says what it is on this computer" "yes" "$([ "${osn_clock_off#-}" -le 2 ] && echo yes || echo "$osn_clock_off s off")"
 assert_eq "no task was stopped and nothing panicked" "" \
