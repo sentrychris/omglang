@@ -34,6 +34,21 @@ private helpers. In the tools and the formatter, `raise()` after cleanup
 keeps the original kind and message. `std/workers` still reports which
 item failed in a new RuntimeError.
 
+### Profiling on macOS
+
+L45. A library may use x20 for its own work until it returns. Interrupting
+[one that puts 1 there](../../tests/macos/profile.S) used to crash the
+profiler in the ARM64 stand-in. The signal handler now checks the interrupted
+address against both the runtime and the code that `native_start` installs,
+then checks the stack bounds. Outside OMG it records the time and address
+without reading a stack. Keep the bounds in the profiler's own block because
+starting the program clears the runtime globals.
+
+`tests/run.sh macos` also checks that the caller of an OMG proc still shows
+up. On a Mac, `OMG_MAC_PROFILES=1000 tests/run.sh macos` repeats the two
+cases from the backlog, sleeping and writing 256 KiB, checking each exit,
+the output and the report. This is the count on GitHub.
+
 ### Nested handlers
 
 L46. In a copy of [error_passed_on.omg](../../tests/conformance/fail/error_passed_on.omg),
@@ -65,12 +80,6 @@ Smaller things that are known and not repaired:
 - `omg FILE` does not give back a text or a byte list of 256 KiB and more that only the program's end
   frees.
 - `pty_write` to a closed terminal raises in machine code and returns -1 through C.
-- `omg --profile` on macOS can end the program without a word (L45). It was seen once in CI, in a
-  program that sleeps. The likely cause, tried by nobody: the handler of the profiler's signal
-  (`os_profile_tick` in `src/runtime/x64/linux.omg`) takes register x20 of the code that it
-  interrupts for OMG's stack and reads from there. Inside a function of the system's library x20
-  can hold anything. Take the stack from x20 only when the interrupted address is in OMG's own
-  code, or remember it before each call of the library.
 
 ## What nobody has tried
 

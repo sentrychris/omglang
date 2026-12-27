@@ -12,6 +12,9 @@ larger changes are listed; the pull requests have the rest.
   caught only `RuntimeError` for those cases need to change. The tools
   and the formatter now keep the original error when passing it on after
   cleanup.
+- L45. On macOS, `omg --profile` could end the program if it interrupted
+  a library call. The profiler now counts that time without trying to
+  read OMG's stack inside the library.
 - OMG OS: the computer goes to sleep also when a program has an alarm that
   rings all the time. Before, that could be refused after five seconds.
 - Unplugging a camera or phone on OMG OS could leave an empty folder in
