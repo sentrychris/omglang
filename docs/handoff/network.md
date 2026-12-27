@@ -69,6 +69,9 @@ Translations were not read by native speakers.
 
 - `tests/run.sh os-net` hears the computer it runs on: compare rules of the firewall, not its counts.
   QEMU's `hostfwd` takes one call at a time; test many from inside.
+- The clock test starts three servers on separate ports. Check that only the
+  one set 90 seconds fast is dropped. On a busy machine the measured gap
+  rounded to 90.1 seconds even though the right one was dropped.
 - A machine on a busy computer loses ticks and stands still for a second. Wait 10 s for what must
   come, never count for a fixed time, and wait for the guest, not for this computer's clock.
 - Writing `RCTL` of QEMU's e1000 makes it deaf for a second. QEMU 8.2 and 10.2 have other
