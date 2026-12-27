@@ -54,6 +54,22 @@ random() {
     done_with "random changes of the tree" "$bad"
 }
 
+bounds() {
+    local levels upper out
+    for levels in 2 3; do
+        for upper in 0 1; do
+            if ! out=$(./tree bounds "$levels" "$upper" 2>&1) ||
+                [[ $out != *"misplaced separator detected" ]] ||
+                [ "$(grep -c '^\[FS\] Tree ' <<< "$out")" != 1 ] ||
+                [[ $out != *"[FS] Tree after "* ]]; then
+                echo "tree bounds $levels $upper: $out"
+                return 1
+            fi
+        done
+    done
+    echo "ok bounds of the next leaf"
+}
+
 cuts() {
     local bad=0 i
     for ((i = 1; i <= TIMES; i++)); do
@@ -110,7 +126,7 @@ each_other() {
     done_with "both read the same" "$bad"
 }
 
-(random; each_other) > one.txt 2>&1 &
+(random; bounds; each_other) > one.txt 2>&1 &
 cuts > two.txt 2>&1 &
 special > three.txt 2>&1 &
 faults > four.txt 2>&1
