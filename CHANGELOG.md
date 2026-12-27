@@ -6,6 +6,9 @@ larger changes are listed; the pull requests have the rest.
 
 ## Unreleased
 
+- K55. A socket timeout on OMG OS could end early when several timer
+  interrupts were late. The kernel now checks the same monotonic clock
+  programs use before ending the wait.
 - L44. Programs can catch `ValueError` for malformed JSON, CSV, regular
   expressions, hex and Base64, `TypeError` for unsupported types, and
   `IndexError` for a read or write outside a byte buffer. Handlers that

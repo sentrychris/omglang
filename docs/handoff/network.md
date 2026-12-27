@@ -65,6 +65,22 @@ Translations were not read by native speakers.
 - Certificates are always checked: there is no `-k`. Passwords are never in arguments or logs.
 - What a program does not do, it refuses with a message, as `sshd` does with unknown words.
 
+### Socket timeouts
+
+In [one QEMU run](https://github.com/sentrychris/omglang/actions/runs/52045828669/job/160925058112)
+`umsg` measured 49 ms for a 60 ms read. The old kernel reproduces this in
+[`tests/os/timing.omg`](../../tests/os/timing.omg) when the wait begins 21 ms
+after the last timer interrupt. The next interrupt accounts for seven ticks,
+including two from before the call. The fixed kernel still waits at 49 and
+59 ms and ends the wait at 60 ms in that test.
+
+K55 keeps the socket options in ticks of 10 ms. For a finite wait, `sock_until`
+and `sock_linger` now give `wait_left` a deadline on `clock_ns()`. Only the
+remaining time is rounded up to ticks for the scheduler. Each wake checks
+the clock again. Keep 0 for a call that cannot wait and 1 for no limit.
+The `os` suite tries delayed ticks. `os-net` compares socket calls over IPv4
+and IPv6 with the Linux results.
+
 ## Traps
 
 - `tests/run.sh os-system` hears traffic from the host network. Compare every
