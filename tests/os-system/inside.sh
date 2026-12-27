@@ -185,6 +185,25 @@ say sleeping
 while ps -e -o comm= | grep -q -x admin; do sleep 0.2; done
 say "ada again"
 
+# The same small program as in os-boot, this time as Ada. Follow its
+# report through the real service, the notification and the Logs window.
+ada /check/stopped
+until_said 'alert "stopped has ended unexpectedly"'
+until_said 'button "Open report"'
+say "crash notice"
+until_said 'button "Not now" \[focused\]'
+say "crash choices"
+until_said 'button "Logs" .*\[open\]'
+ps -e -o user=,args= | grep '^ada  */bin/logs ' > /check/viewer
+for report in /var/log/crash/*-1000-stopped.*.txt; do
+    if grep -F -q "logs $report" /check/viewer; then
+        ada /bin/grep '^Program:' "$report" > /check/report
+        ls -ln "$report" > /check/report-owner
+    fi
+done
+say "crash report"
+while ps -e -o comm= | grep -q -x logs; do sleep 0.2; done
+
 # A program that hangs, and then a disk that is nearly full: she is told of
 # both. One after the other, because the logo key and M go to the last one.
 ada /check/hang Busy 208040 /home/ada/never &
