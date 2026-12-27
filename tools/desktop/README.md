@@ -334,6 +334,11 @@ out, both end.
     runs on another computer (`ssh -X`; the window names another process,
     `_NET_WM_PID`, than the one that holds the connection), only its
     windows are closed.
+  - When [a report of a crash](../crash/README.md) is ready, "Open report"
+    shows it in Logs. To open it without a mouse, press Logo + M, Tab
+    and then Enter. "Not now" puts it away. The shell only
+    announces new reports of this user's programs that the user can read.
+    It leaves the command line and the rest of the report out of the message.
   - A disk that is nearly full, that of the user's files or that of the
     system: once when less than a tenth of it is free and less than 2 GB,
     and once more when less than a fiftieth is and less than 200 MB, or
@@ -475,7 +480,7 @@ lists and menus.
 | `shell/desk.omg` | The windows of all programs, and starting programs |
 | `shell/apps.omg` | Which programs are installed |
 | `shell/pictures.omg` | Their pictures |
-| `shell/silent.omg`, `disk.omg`, `battery.omg`, `memory.omg` | What to do about programs that do not answer, a full disk, an empty battery, no memory |
+| `shell/silent.omg`, `crashes.omg`, `disk.omg`, `battery.omg`, `memory.omg` | What to do about programs that do not answer or crash, a full disk, an empty battery, no memory |
 | `shell/sticks.omg`, `phones.omg` | What to offer when an encrypted stick, a camera or a phone is plugged in |
 | `shell/capture.omg` | Pictures of the screen, with the key Print |
 | `shell/bar.omg`, `volume.omg`, `wireless.omg`, `calendar.omg`, `launcher.omg`, `background.omg`, `messages.omg` | What there is to see |
@@ -490,8 +495,8 @@ lists and menus.
 - With `--outline FILE` it writes down what a screen reader would say
   about its windows, whenever that changes. The tests wait for that
   instead of comparing pictures. With `OMG_TROUBLE=FOLDER` it looks there
-  for how full the disk, the battery and memory are, for the networks and for what is on USB,
-  and not at the computer
+  for how full the disk, the battery and memory are, for crash reports,
+  for the networks and for what is on USB
   (`tests/desktop-shell/do.sh` writes the files).
 - On Linux, at 1024 x 768 with nothing to do, it used less than a
   hundredth of a second of processor time in ten seconds, the server

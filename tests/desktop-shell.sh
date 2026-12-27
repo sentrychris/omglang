@@ -21,6 +21,7 @@
 #   typing    writing with an input method
 #   language  German, and Arabic with everything on the other side
 #   crash     the shell is killed and comes back
+#   reports   new crash reports and the button that opens them in Logs
 #   leave     out of the desktop, with a window that does not close
 #   silent    a program that does not answer: waiting, and ending it
 #   trouble   a disk that fills up, a battery that runs down, and no memory left
@@ -66,6 +67,12 @@ ds_run() {
         echo "OnlyShowIn=GNOME;" >> "$at/etc/autostart/others.desktop"
         sed 's/ours/unwanted/g' "$at/etc/autostart/ours.desktop" > "$at/etc/autostart/unwanted.desktop"
         printf '[Desktop Entry]\nHidden=true\n' > "$at/home/.config/autostart/unwanted.desktop"
+    fi
+    if [ "$1" = reports ]; then
+        mkdir -p "$at/trouble/var/log/crash" "$at/empty"
+        echo old > "$at/trouble/var/log/crash/2026-12-26-105959-$(id -u)-old.23.txt"
+        gzip -dc tests/crash/stopped.core.gz > "$at/core"
+        ds_app logs Logs "Read the report" "$DS/bin/do.sh $at logs %f" ""
     fi
     printf '#!/bin/sh\necho $$ > "%s/pid"\nexec "%s/bin/omg-shell" --outline "%s/said"\n' "$at" "$DS" "$at" > "$at/session"
     chmod +x "$at/session"
@@ -121,6 +128,8 @@ else
     assert_eq "all programs build" "" "$(
         ds_build omg-desktop tools/desktop/server/server.omg &
         ds_build omg-shell tools/desktop/shell/shell.omg &
+        ds_build omg-crash tools/crash/crash.omg &
+        ds_build logs tools/apps/logs/logs.omg &
         ds_build notify-send tools/desktop/notify-send.omg &
         ds_build echo tests/desktop/echo.omg &
         ds_build parts tests/desktop-shell/parts.omg &
@@ -143,7 +152,7 @@ else
     : > "$DS/bin/omg-folder"
 
     mkdir -p "$DS/usr/lib/services"
-    XDG_DATA_HOME="$REPO_ROOT/tools/desktop/usr/share" "$DS/bin/parts" "$DS" > "$DS/parts.all" 2>&1
+    OMG_TROUBLE="$DS/absent" XDG_DATA_HOME="$REPO_ROOT/tools/desktop/usr/share" "$DS/bin/parts" "$DS" > "$DS/parts.all" 2>&1
     sed "s|$DS|DIR|g" "$DS/parts.all" > "$DS/parts.out"
     ds_check parts "programs, settings and zones of time"
 
@@ -151,7 +160,7 @@ else
     assert_eq "every program has an entry and a picture" "all of them" \
         "$("$OMG_NATIVE" tests/desktop-shell/entries.omg "$DS/icons" 2>&1)"
 
-    for name in launcher bar messages settings follow volume wireless songs keyboards typing language keys crash leave silent trouble phones print memory; do ds_run $name & done
+    for name in launcher bar messages settings follow volume wireless songs keyboards typing language keys crash reports leave silent trouble phones print memory; do ds_run $name & done
     wait
     ds_check launcher "the launcher finds programs and starts them"
     ds_check bar "the bar shows windows, and its menus and the logo key work"
@@ -168,6 +177,7 @@ else
     ds_check language "the desktop turns into German, and into Arabic from right to left"
     ds_check keys "all of it without a mouse, and keys one after the other"
     ds_check crash "the shell comes back after a crash and knows the windows"
+    ds_check reports "new crash reports can be opened in Logs, only by the right user"
     ds_check leave "logging out asks about a window that does not close"
     ds_check silent "a program that does not answer can be ended"
     ds_check trouble "a disk that is nearly full, a battery that is nearly empty, and no memory left"
