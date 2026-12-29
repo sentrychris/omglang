@@ -1,0 +1,363 @@
+;;;omg
+
+# tools/lib/cms.omg
+#
+# Signatures as documents and mails carry them (CMS, RFC 5652, which was PKCS #7), and the
+# certificates that belong to them. A signature is here beside what it is for, or around it.
+#
+#     alloc s := cms.read(b)                       # {kind, content, certs, signers}
+#     alloc c := cms.cert_of(s.signers[0], s.certs)             # as x509.omg reads it, or none
+#     cms.problem(s.signers[0], c, s.kind, cms.of_bytes(message))    # "" when it is right
+#     alloc b := cms.make(cms.of_bytes(message), key, [its certificate, those above it])
+#     cms.new_cert(key, {name: "Ada Lovelace", mail: ""}, from, to)
+#
+# Whether to believe a certificate is another question: see leads().
+#
+# The arithmetic is that of the browser (tools/browser/pairs.omg, which says how much of it
+# can be seen from outside while it works with a secret key).
+
+import "../browser/ciphers.omg" as ciphers
+import "../browser/pairs.omg" as pairs
+import "../browser/pk.omg" as pk
+import "../browser/x509.omg" as x509
+import "asn1.omg" as asn1
+import "clock.omg" as clock
+import "curve25519.omg" as curve25519
+
+alloc DATA := "1.2.840.113549.1.7.1"
+alloc SIGNED := "1.2.840.113549.1.7.2"
+alloc STAMP := "1.2.840.113549.1.9.16.1.4"         # what a service says about the time (RFC 3161)
+
+# Attributes of a signature.
+alloc KIND := "1.2.840.113549.1.9.3"
+alloc DIGEST := "1.2.840.113549.1.9.4"
+alloc TIME := "1.2.840.113549.1.9.5"
+alloc CERT := "1.2.840.113549.1.9.16.2.12"
+alloc CERT_2 := "1.2.840.113549.1.9.16.2.47"
+alloc STAMPED := "1.2.840.113549.1.9.16.2.14"
+
+alloc HASHES := {"1.3.14.3.2.26": "sha1", "2.16.840.1.101.3.4.2.1": "sha256", "2.16.840.1.101.3.4.2.2": "sha384", "2.16.840.1.101.3.4.2.3": "sha512"}
+alloc METHODS := {
+    "1.2.840.113549.1.1.1": ["rsa", ""], "1.2.840.113549.1.1.5": ["rsa", "sha1"], "1.2.840.113549.1.1.11": ["rsa", "sha256"],
+    "1.2.840.113549.1.1.12": ["rsa", "sha384"], "1.2.840.113549.1.1.13": ["rsa", "sha512"], "1.2.840.113549.1.1.10": ["pss", "sha1"],
+    "1.2.840.10045.2.1": ["ecdsa", ""], "1.2.840.10045.4.1": ["ecdsa", "sha1"], "1.2.840.10045.4.3.2": ["ecdsa", "sha256"],
+    "1.2.840.10045.4.3.3": ["ecdsa", "sha384"], "1.2.840.10045.4.3.4": ["ecdsa", "sha512"], "1.3.101.112": ["ed25519", ""]
+}
+
+# --- reading ----------------------------------------------------------------------------------
+
+proc read(b) {
+    alloc top := asn1.inside(b, asn1.first(b), 0x30)
+    if length(top) < 2 or asn1.oid(b, top[0]) != SIGNED or top[1].tag != 0xA0 { raise(asn1.BROKEN) }
+    alloc all := asn1.inside(b, asn1.kids(b, top[1])[0], 0x30)
+    alloc inner := asn1.inside(b, all[2], 0x30)
+    alloc out := {kind: asn1.oid(b, inner[0]), content: none, certs: [], signers: []}
+    if length(inner) > 1 {
+        alloc v := asn1.kids(b, inner[1])[0]
+        # before CMS it could be anything
+        out.content := (v.tag & 31) == 4 ? asn1.octets(b, v) : asn1.held(b, v)
+    }
+    for e in all[3:] {
+        if e.tag == 0xA0 { for c in asn1.kids(b, e) { if c.tag == 0x30 { append(out.certs, asn1.whole(b, c)) } } }
+        if e.tag == 0x31 { for s in asn1.kids(b, e) { append(out.signers, _signer(b, asn1.inside(b, s, 0x30))) } }
+    }
+    return out
+}
+proc _signer(b, parts) {
+    alloc s := {issuer: none, serial: none, key: none, hash: "", attrs: {}, signed: none, method: ["", "", 0], sig: none, more: {}}
+    if parts[1].tag == 0x30 {
+        alloc [issuer, serial] := asn1.kids(b, parts[1])
+        s.issuer := asn1.whole(b, issuer)
+        s.serial := asn1.held(b, serial)
+    } else { s.key := asn1.octets(b, parts[1]) }
+    s.hash := _hash_at(b, parts[2])
+    alloc i := 3
+    if parts[i].tag == 0xA0 {
+        s.attrs := _attributes(b, parts[i])
+        # what is signed is a set, and here it stands with another tag
+        s.signed := asn1.der(0x31, asn1.held(b, parts[i]))
+        i += 1
+    }
+    s.method := _method(b, parts[i], s.hash)
+    s.sig := asn1.octets(b, parts[i + 1])
+    if length(parts) > i + 2 and parts[i + 2].tag == 0xA1 { s.more := _attributes(b, parts[i + 2]) }
+    return s
+}
+proc _hash_at(b, e) {
+    alloc id := asn1.oid(b, asn1.kids(b, e)[0])
+    return has_key(HASHES, id) ? HASHES[id] : ""
+}
+# [kind, hash, how long the salt is]
+proc _method(b, e, hash) {
+    alloc parts := asn1.kids(b, e)
+    alloc id := asn1.oid(b, parts[0])
+    if not has_key(METHODS, id) { return ["", "", 0] }
+    alloc [kind, own] := METHODS[id]
+    if kind != "pss" { return [kind, own == "" ? hash : own, 0] }
+    alloc salt := 20
+    if length(parts) > 1 {
+        for p in asn1.kids(b, parts[1]) {
+            if p.tag == 0xA0 { own := _hash_at(b, asn1.kids(b, p)[0]) }
+            if p.tag == 0xA1 {
+                # the mask is made with the same hash, or it is not known here
+                alloc mask := asn1.kids(b, asn1.kids(b, p)[0])
+                if length(mask) < 2 or _hash_at(b, mask[1]) != own { own := "" }
+            }
+            if p.tag == 0xA2 { salt := asn1.small(b, asn1.kids(b, p)[0]) }
+        }
+    }
+    return salt < 0 or salt > 512 ? ["", "", 0] : [kind, own, salt]
+}
+# {its number: [each value as bytes, ...]}
+proc _attributes(b, e) {
+    alloc out := {}
+    for a in asn1.kids(b, e) {
+        alloc [id, values] := asn1.inside(b, a, 0x30)
+        alloc name := asn1.oid(b, id)
+        # one that stands there twice could be read in two ways
+        if has_key(out, name) { raise(asn1.BROKEN) }
+        out[name] := [asn1.whole(b, v) for v in asn1.kids(b, values)]
+    }
+    return out
+}
+# What the only value of an attribute holds, or none.
+proc attribute(attrs, id) { return has_key(attrs, id) and length(attrs[id]) == 1 ? asn1.octets(attrs[id][0], asn1.first(attrs[id][0])) : none }
+
+# --- checking ---------------------------------------------------------------------------------
+
+# A message, of which the hashes are taken only once.
+proc of_bytes(b) {
+    alloc had := {}
+    return {
+        bytes: proc() { return b },
+        hash: proc(alg) {
+            if not has_key(had, alg) { had[alg] := ciphers.hash(alg, b) }
+            return had[alg]
+        }
+    }
+}
+
+# Which of these certificates the signature was made with.
+proc cert_of(s, ders) {
+    for der in ders {
+        alloc c := x509.parse(der)
+        if c == false { continue }
+        if s.issuer != none ? c.issuer == s.issuer and c.serial == s.serial : s.key != none and key_name(c) == s.key { return c }
+    }
+    return none
+}
+# The number of its key, as other certificates name it: what it says itself, or none.
+proc key_name(c) {
+    alloc e := extension(c, "2.5.29.14")
+    return e == none ? none : asn1.octets(e, asn1.first(e))
+}
+proc extension(c, id) {
+    alloc b := c.tbs
+    for e in asn1.kids(b, asn1.first(b)) {
+        if e.tag != 0xA3 { continue }
+        for x in asn1.kids(b, asn1.kids(b, e)[0]) {
+            alloc parts := asn1.kids(b, x)
+            if asn1.oid(b, parts[0]) == id { return asn1.octets(b, parts[length(parts) - 1]) }
+        }
+    }
+    return none
+}
+
+# Is it right? "" for yes. "other": the message is not what was signed, "wrong": the signature
+# is not from this key, "unknown": it is made in a way that nobody knows here.
+proc problem(s, c, kind, message) {
+    alloc [how, alg, salt] := s.method
+    if c == none or how == "" or s.hash == "" or alg == "" and how != "ed25519" { return "unknown" }
+    try {
+        if s.signed == none { return _fits(c, how, alg, salt, message.bytes(), s.sig) }
+        alloc said := attribute(s.attrs, KIND)
+        if said != none {
+            alloc b := s.attrs[KIND][0]
+            if asn1.oid(b, asn1.first(b)) != kind { return "wrong" }
+        }
+        if attribute(s.attrs, DIGEST) != message.hash(s.hash) { return "other" }
+        if not _names(s, c) { return "wrong" }
+        return _fits(c, how, alg, salt, s.signed, s.sig)
+    } except e { return "wrong" }
+}
+# Where the signature says itself which certificate it was made with, it has to be this one.
+proc _names(s, c) {
+    for id in [CERT_2, CERT] {
+        if not has_key(s.attrs, id) { continue }
+        alloc b := s.attrs[id][0]
+        alloc one := asn1.kids(b, asn1.kids(b, asn1.kids(b, asn1.first(b))[0])[0])
+        alloc alg := id == CERT ? "sha1" : "sha256"
+        if one[0].tag == 0x30 { alg := _hash_at(b, list_pop(one, 0)) }
+        return alg != "" and asn1.octets(b, one[0]) == ciphers.hash(alg, c.der)
+    }
+    return true
+}
+proc _fits(c, how, alg, salt, message, sig) {
+    alloc fine := false
+    match how {
+        case "ed25519" {
+            if c.key_alg != "1.3.101.112" { return "wrong" }
+            fine := length(c.key) == 32 and length(sig) == 64 and curve25519.verify(c.key, message, sig)
+        }
+        case "ecdsa" {
+            if c.key_alg != "ec" { return "wrong" }
+            if c.curve == "" { return "unknown" }
+            alloc [r, x] := x509.ecdsa_numbers(sig)
+            fine := pk.ecdsa_verify(c.curve, c.key, ciphers.hash(alg, message), r, x)
+        }
+        else {
+            if c.key_alg != "rsa" { return "wrong" }
+            alloc key := {n: pk.without_zeros(c.rsa_n), e: pk.without_zeros(c.rsa_e)}
+            if length(key.n) > 2048 { return "unknown" }
+            # some leave out the zeros in front
+            if length(sig) < length(key.n) { sig := bytes_repeat(0, length(key.n) - length(sig)) + sig }
+            fine := how == "rsa" ? pairs.old_check(key, alg, message, sig) : pairs.pss_check(key, alg, message, sig, salt)
+        }
+    }
+    return fine ? "" : "wrong"
+}
+# Could somebody have made another message for it? That is so with SHA-1, and with short keys.
+proc is_weak(s, c) { return s.hash == "sha1" or s.method[1] == "sha1" or c != none and x509.short_key(c) }
+
+# What a service says about the time of a signature: {time: [year, month, ...], cert}, or none
+# when there is nothing of that, or when it is not right.
+proc stamp(s) {
+    if not has_key(s.more, STAMPED) { return none }
+    try { return stamp_in(s.more[STAMPED][0], of_bytes(s.sig)) } except e { return none }
+}
+proc stamp_in(b, message) {
+    alloc t := read(b)
+    if t.kind != STAMP or t.content == none or length(t.signers) != 1 { return none }
+    alloc c := cert_of(t.signers[0], t.certs)
+    if problem(t.signers[0], c, t.kind, of_bytes(t.content)) != "" { return none }
+    if c.eku == false or not "1.3.6.1.5.5.7.3.8" in c.eku { return none }
+    alloc said := asn1.inside(t.content, asn1.first(t.content), 0x30)
+    alloc [alg, hash] := asn1.kids(t.content, said[2])
+    alloc name := _hash_at(t.content, alg)
+    if name == "" or asn1.held(t.content, hash) != message.hash(name) { return none }
+    return {time: asn1.moment(t.content, said[4]), cert: c, certs: t.certs}
+}
+
+# --- who it is, and who says so --------------------------------------------------------------------
+
+# A name in a certificate: {name, organisation, mail, country}, "" for what is not there.
+proc person(c) { return _person(c.subject) }
+proc issuer(c) { return _person(c.issuer) }
+proc _person(b) {
+    alloc out := {name: "", organisation: "", mail: "", country: ""}
+    alloc kinds := {"2.5.4.3": "name", "2.5.4.10": "organisation", "1.2.840.113549.1.9.1": "mail", "2.5.4.6": "country"}
+    try {
+        for set in asn1.kids(b, asn1.first(b)) {
+            for pair in asn1.kids(b, set) {
+                alloc [id, v] := asn1.kids(b, pair)
+                alloc kind := asn1.oid(b, id)
+                if has_key(kinds, kind) and out[kinds[kind]] == "" { out[kinds[kind]] := asn1.text(b, v) }
+            }
+        }
+    } except e { }
+    return out
+}
+# How people can compare it over the telephone.
+proc fingerprint(der) {
+    alloc digits := "0123456789ABCDEF"
+    return list_join([digits[v >> 4] + digits[v & 15] for v in ciphers.hash("sha256", der)], "")
+}
+
+alloc STEPS := 50                  # signatures that are checked at most to find a way up
+
+# From the certificate `c` up to one that is among `known`: {to: that one, way: all between}, or none.
+# `at` is when it had to be valid, in seconds since 1970.
+proc leads(c, ders, known, at) {
+    for k in known { if k == c.der { return {to: c, way: []} } }
+    alloc all := [x for x in [x509.parse(der) for der in [*known, *ders[:50]]] if x != false]
+    return _up(c, all, length([k for k in known if x509.parse(k) != false]), at, [], [STEPS])
+}
+proc _up(c, all, known, at, way, left) {
+    if length(way) > 8 or length(c.issuer) <= 2 { return none }
+    for i, by in all {
+        if by.subject != c.issuer or by.der == c.der or left[0] <= 0 or not _may_vouch(by, length(way), at) { continue }
+        left[0] -= 1
+        if not x509.signed_by(c, by) { continue }
+        if i < known { return {to: by, way: way} }
+        alloc found := _up(by, all, known, at, [*way, by], left)
+        if found != none { return found }
+    }
+    return none
+}
+proc _may_vouch(c, below, at) {
+    return c.ca and (c.usage < 0 or (c.usage & 4) != 0) and (c.path_len < 0 or c.path_len >= below) and not c.unknown and c.limits == false and is_valid(c, at) and not x509.short_key(c)
+}
+proc is_valid(c, at) { return at >= c.not_before and at <= c.not_after }
+# Is it one for documents or mails, or only for other things, such as a web server?
+proc is_for_people(c) {
+    # signing (0x80), or that it cannot be denied later (0x40)
+    if c.usage >= 0 and (c.usage & 0xC0) == 0 { return false }
+    if c.eku == false { return true }
+    for id in ["2.5.29.37.0", "1.3.6.1.5.5.7.3.4", "1.3.6.1.5.5.7.3.36", "1.3.6.1.5.5.7.3.2", "1.2.840.113583.1.1.5", "1.3.6.1.4.1.311.10.3.12"] { if id in c.eku { return true } }
+    return false
+}
+
+# --- making one ------------------------------------------------------------------------------------
+
+# A signature that stands beside the message. `ders`: the certificate of the key, then
+# those that vouch for it.
+proc make(message, key, ders) {
+    alloc c := x509.parse(ders[0])
+    if c == false { raise(asn1.BROKEN) }
+    alloc sha256 := asn1.seq([asn1.id("2.16.840.1.101.3.4.2.1")])
+    alloc attrs := [
+        _attribute(KIND, asn1.id(DATA)), _attribute(DIGEST, asn1.octet_string(message.hash("sha256"))),
+        _attribute(CERT_2, asn1.seq([asn1.seq([asn1.seq([asn1.octet_string(ciphers.hash("sha256", c.der))])])]))
+    ]
+    alloc signed := asn1.set(attrs)
+    alloc [method, sig] := sign(key, signed)
+    alloc said := asn1.der(0xA0, signed[asn1.first(signed).from:])
+    alloc all := to_bytes([])
+    for d in ders { all += d }
+    return asn1.seq([asn1.id(SIGNED), asn1.der(0xA0, asn1.seq([
+        asn1.count(1), asn1.set([sha256]), asn1.seq([asn1.id(DATA)]), asn1.der(0xA0, all),
+        asn1.set([asn1.seq([asn1.count(1), asn1.seq([c.issuer, asn1.der(2, c.serial)]), sha256, said, method, asn1.octet_string(sig)])])
+    ]))])
+}
+proc _attribute(id, value) { return asn1.seq([asn1.id(id), asn1.set([value])]) }
+
+# [what kind of signature it is, the signature], always with SHA-256.
+proc sign(key, message) {
+    if has_key(key, "curve") {
+        alloc both := pairs.ec_sign(key, "sha256", message)
+        alloc half := length(both) // 2
+        return [asn1.seq([asn1.id("1.2.840.10045.4.3.2")]), asn1.seq([asn1.number(both[:half]), asn1.number(both[half:])])]
+    }
+    alloc sig := pairs.old_sign(key, "sha256", message)
+    if sig == false { raise("this key cannot sign") }
+    return [asn1.seq([asn1.id("1.2.840.113549.1.1.11"), asn1.nothing()]), sig]
+}
+
+proc new_key() { return pairs.new_ec("p256") }
+# A certificate that nobody else vouches for: it says who has the key. who: {name, mail}, `from` and
+# `to` in seconds since 1970.
+proc new_cert(key, who, from, to) {
+    proc part(id, v) { return asn1.der(0x31, asn1.seq([asn1.id(id), v])) }
+    alloc parts := [part("2.5.4.3", asn1.utf8_text(who.name))]
+    if who.mail != "" { append(parts, part("1.2.840.113549.1.9.1", asn1.der(0x16, string_bytes(who.mail)))) }
+    alloc name := asn1.seq(parts)
+    alloc serial := random_bytes(16)
+    serial[0] := serial[0] & 0x7F | 0x40
+    alloc public := pairs.to_spki(key)
+    alloc method := has_key(key, "curve") ? asn1.seq([asn1.id("1.2.840.10045.4.3.2")]) : asn1.seq([asn1.id("1.2.840.113549.1.1.11"), asn1.nothing()])
+    alloc number := ciphers.hash("sha1", public)
+    proc extra(id, critical, v) { return asn1.seq([asn1.id(id), *(critical ? [to_bytes([1, 1, 255])] : []), asn1.octet_string(v)]) }
+    alloc extras := [
+        extra("2.5.29.19", true, asn1.seq([])), extra("2.5.29.15", true, to_bytes([3, 2, 6, 0xC0])), extra("2.5.29.14", false, asn1.octet_string(number)),
+        extra("2.5.29.37", false, asn1.seq([asn1.id("1.3.6.1.5.5.7.3.4"), asn1.id("1.3.6.1.5.5.7.3.36")]))
+    ]
+    if who.mail != "" { append(extras, extra("2.5.29.17", false, asn1.seq([asn1.der(0x81, string_bytes(who.mail))]))) }
+    alloc tbs := asn1.seq([
+        asn1.der(0xA0, asn1.count(2)), asn1.number(serial), method, name, asn1.seq([_time(from), _time(to)]), name, public, asn1.der(0xA3, asn1.seq(extras))
+    ])
+    return asn1.seq([tbs, method, asn1.bit_string(sign(key, tbs)[1])])
+}
+proc _time(sec) {
+    alloc t := clock.fields(sec, 0, "")
+    return asn1.time([t.year, t.month, t.day, t.hour, t.minute, t.second])
+}
