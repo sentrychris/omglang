@@ -309,7 +309,11 @@ TYPIST_MS=90000 adas /check/typist assword engine -- /bin/omg-pkg install --ever
 adas /bin/sh -c 'cd /home/ada/program/hi && sed -i "s/0.1.0/0.2.0/" omg.toml && sed -i "s/Hello/Hello again/" main.omg && omg-pkg publish ../source' > /dev/null 2>&1
 adas /bin/env OMG_OUTLINE=/tmp/said /bin/software &
 until grep -q 'option "hi"' /tmp/said-software 2> /dev/null; do sleep 0.2; done
-until_said 'button "Software" .*\[open\]'
+# It looks for new versions when it starts. Until that is done, there is nothing to
+# update, and Tab passes over the button for looking again.
+until grep -q '0\.2\.0' /home/ada/.cache/omg/packages/lists/* 2> /dev/null; do sleep 0.2; done
+until grep -q 'button "Look for new programs and versions"$' /tmp/said-software; do sleep 0.2; done
+until_said 'button "Software" .*\[pressed\]'
 say software
 until grep -q 'dialog "Install hi for everybody"' /tmp/said-software; do sleep 0.2; done
 say "software password"
