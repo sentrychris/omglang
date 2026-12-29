@@ -13600,7 +13600,12 @@ static OmgCo *omg_co_task = NULL;       /* the task that runs */
  * upwards, and behind them the stack, which grows down. Free ones are kept; the first word
  * has the next. On Windows the stack is that of a fiber, which goes on with the next
  * coroutine when it has ended one. */
+#ifdef _WIN32
+/* Its procs take more of it, without -O twice as much. Only what is used is memory. */
+#define OMG_CO_STACK ((size_t)1 << 21)
+#else
 #define OMG_CO_STACK ((size_t)1 << 20)
+#endif
 #define OMG_CO_STACK_KEPT ((size_t)1 << 18)     /* at its end, for functions that do not look */
 #define OMG_CO_WARM ((size_t)1 << 15)
 static char *omg_stacks = NULL;
