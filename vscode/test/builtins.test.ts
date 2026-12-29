@@ -46,7 +46,8 @@ test('every builtin is documented in full', () => {
 
 test('every keyword has a hover', () => {
     const documented = KEYWORD_DOCS.map((k) => k.word).sort();
-    assert.deepEqual(documented, [...KEYWORD_LIST].sort());
+    // (`defer` is a name everywhere but in front of a statement)
+    assert.deepEqual(documented, [...KEYWORD_LIST, 'defer'].sort());
 });
 
 test('the grammar colours exactly the builtins', () => {

@@ -148,7 +148,7 @@ test('syntax errors match the compiler, message and line', { skip: !haveOmg }, (
                 continue;
             }
             if (!verdict.message || /^(ModuleImportError|Traceback)/.test(verdict.message)) continue;
-            const semantic = /is already declared|which gets its own value later|outside of|expects \d+ argument|used in a nested proc|can only be used/.test(verdict.message);
+            const semantic = /is already declared|which gets its own value later|outside of a proc|expects \d+ argument|used in a nested proc|can only be used|kind of an error is a name/.test(verdict.message);
             if (semantic) {
                 // Compile errors past the parser: ours come from the analysis.
                 if (ours) mismatches.push('compiler: ' + verdict.message + '\nwe say a syntax error: ' + ours.message + '\n' + mutated);
