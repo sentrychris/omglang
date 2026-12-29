@@ -5096,6 +5096,7 @@ static int omg_pk_put(OmgPacked *b, Value v, const OmgList *known, int depth) {
         case OMG_FLOAT: {
             uint64_t bits;
             memcpy(&bits, &v.v.f, 8);
+            if (v.v.f != v.v.f) bits = UINT64_C(0x7ff8000000000000);
             omg_pk_byte(b, 4);
             unsigned char *p = omg_pk_room(b, 8);
             for (int i = 0; i < 8; i++) p[i] = (unsigned char)(bits >> (8 * i));

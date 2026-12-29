@@ -189,6 +189,7 @@ function omg_value_to_bytes(value, classes) {
             byte(4);
             room(8);
             new DataView(a.buffer).setFloat64(n, v.v, true);
+            if (v.v !== v.v) a.set([0, 0, 0, 0, 0, 0, 0xf8, 0x7f], n);
             n += 8;
             return;
         }
