@@ -1,0 +1,455 @@
+;;;omg
+
+# tools/lsp/problems.omg
+#
+# What is wrong with a file: the errors of the compiler in its own words, what
+# would fail when the program runs, and what is there for nothing.
+#
+# A problem is a dict: `from` and `to` (bytes of the file), `severity` ("error",
+# "warning" or "hint"), `code`, `message`, and if there is any, `related`
+# ([[path, from, to, text]]) and `fix` ({title, from, to, text}).
+#
+# Most are found by the walk through each chunk (analysis.omg) and stay with it.
+# Here come those that need more than one chunk or more than one file.
+
+import "std/path" as path
+import "../../src/compiler.omg" as cc
+import "../../src/diagnostics.omg" as dg
+import "analysis.omg" as analysis
+import "lexer.omg" as lexer
+import "tree.omg" as tree
+import "words.omg" as words
+
+alloc MOST := 200               # of one file
+alloc MOST_ERRORS := 50         # in one statement that cannot be read, and in one file
+
+# Codes of problems that stand on their own. The others can come from what is
+# missing or half read in a statement with an error, and are not shown as long
+# as there is one in the file.
+alloc CERTAIN := freeze({
+    "unreachable": true, "no-effect": true, "foreign-keyword": true, "builtin-arity": true, "builtin-as-value": true,
+    "shadows-builtin": true, "import-not-found": true, "import-cycle": true, "import-broken": true, "frozen-write": true,
+    "unknown-member": true, "glued-number": true
+})
+
+# --- a name like it ---
+
+# How many slips are between two words: a letter too much, too few, another one
+# or two that have changed places. Above `most` it does not matter how many.
+proc slips(a: Bytes, b: Bytes, most: Int): Int {
+    alloc m := length(a)
+    alloc n := length(b)
+    if abs(m - n) > most { return most + 1 }
+    alloc before := []
+    alloc last := [j for j in 0..=n]
+    for i in 1..=m {
+        alloc row := [i]
+        alloc least := i
+        for j in 1..=n {
+            alloc d := last[j - 1] + (a[i - 1] == b[j - 1] ? 0 : 1)
+            if last[j] + 1 < d { d := last[j] + 1 }
+            if row[j - 1] + 1 < d { d := row[j - 1] + 1 }
+            if i > 1 and j > 1 and a[i - 1] == b[j - 2] and a[i - 2] == b[j - 1] and before[j - 2] + 1 < d { d := before[j - 2] + 1 }
+            append(row, d)
+            if d < least { least := d }
+        }
+        if least > most { return most + 1 }
+        before := last
+        last := row
+    }
+    return last[n]
+}
+
+# The one of `names` that is nearest to `name`: [it or "", how many slips].
+proc nearest(name: String, names, best: String, most: Int): List {
+    alloc letters := string_bytes(name)
+    for one in names {
+        if one == name or abs(length(one) - length(letters)) > 2 { continue }
+        alloc d := slips(letters, string_bytes(one), most)
+        if d <= most and (best == "" or d < most) {
+            best := one
+            most := d
+        }
+    }
+    return [best, most]
+}
+# What somebody meant who wrote a name that is not there: [a sentence, the name].
+proc suggestion(file, near: List): [String] {
+    alloc [name, is_call, scopes] := near
+    if has_key(words.FOREIGN, name) { return [" " + words.FOREIGN[name], ""] }
+    alloc best := ""
+    alloc most := length(name) <= 3 ? 1 : 2
+    [best, most] := nearest(name, file.globals, best, most)
+    for names in scopes { [best, most] := nearest(name, names, best, most) }
+    if is_call {
+        [best, most] := nearest(name, ["panic", "raise"], best, most)
+        # Builtins only as a last resort.
+        if best == "" { [best, most] := nearest(name, words.BUILTINS, best, most) }
+    }
+    return best == "" ? ["", ""] : [f" Did you mean '{best}'?", best]
+}
+
+# --- of one file ---
+
+# Where a symbol, a name of the file or the first proc of a name is declared: [from, to].
+proc place_of(file, what): [Int]? {
+    alloc sym := what
+    if type_of(what) == 5 {
+        if not has_key(file.globals, what[1]) { return none }
+        alloc g := file.globals[what[1]]
+        if what[0] == "first_proc" {
+            alloc zero := file.doc.chunks[g.proc_at].start
+            return [zero + g.proc_node[3][1], zero + g.proc_node[3][2]]
+        }
+        sym := g.sym
+    }
+    return [sym.chunk.start + sym.start, sym.chunk.start + sym.end]
+}
+
+proc finished(file, chunk, p: Dict): Dict {
+    alloc zero := chunk.start
+    alloc doc := file.doc
+    alloc message := p.what
+    if type_of(message) == 5 {
+        alloc parts := []
+        for part in p.what {
+            if type_of(part) == 4 { append(parts, part) } else {
+                alloc at := place_of(file, part)
+                append(parts, at == none ? "?" : "" + (doc.line_of(at[0]) + 1))
+            }
+        }
+        message := list_join(parts, "")
+    }
+    alloc out := {from: zero + p.start, to: zero + p.end, severity: p.severity, code: p.code}
+    if has_key(p, "near") {
+        alloc [sentence, name] := suggestion(file, p.near)
+        message += sentence
+        if name != "" { out.fix := {title: f"Change to '{name}'", from: out.from, to: out.to, text: name} }
+    }
+    if has_key(p, "related") {
+        out.related := []
+        for [what, text] in p.related {
+            alloc at := place_of(file, what)
+            if at != none { append(out.related, [file.path, at[0], at[1], text]) }
+        }
+    }
+    if has_key(p, "fix") { out.fix := fix_for(doc, p.fix, out.from, out.to) }
+    out.message := message
+    return out
+}
+
+proc is_space(c: Int): Bool { return c == 32 or c == 9 }
+
+proc fix_for(doc, what: String, from: Int, to: Int): Dict? {
+    alloc b: Bytes := doc.b
+    if what == "declare" { return {title: "Declare with alloc", from: from, to: from, text: "alloc "} }
+    if what == "assign" {
+        # The `alloc` that stands before the name goes.
+        alloc i := from
+        loop i > 0 and is_space(b[i - 1]) { i -= 1 }
+        if i == from or i < 5 or doc.text_of(i - 5, i) != "alloc" { return none }
+        return {title: "Assign instead of declaring again", from: i - 5, to: from, text: ""}
+    }
+    # An import goes with its whole line.
+    loop from > 0 and is_space(b[from - 1]) { from -= 1 }
+    if from > 0 and b[from - 1] != 10 { return none }
+    loop to < length(b) and b[to] != 10 { to += 1 }
+    return {title: "Remove unused import", from: from, to: to < length(b) ? to + 1 : to, text: ""}
+}
+
+# Code at the left margin behind something that ends the program, and imports
+# that nothing uses.
+proc of_whole(file, out: List) {
+    alloc doc := file.doc
+    alloc dead := none
+    alloc from := -1
+    alloc to := 0
+    for chunk in doc.chunks {
+        alloc ends := file.found(chunk).ends
+        alloc s := chunk.statements
+        if length(s) == 0 { continue }
+        if dead == none {
+            if ends == none { continue }
+            dead := ends[1]
+            if ends[0] + 1 >= length(s) { continue }
+            from := chunk.start + s[ends[0] + 1][1]
+        } elif from < 0 {
+            from := chunk.start + s[0][1]
+        }
+        to := chunk.start + s[-1][2]
+    }
+    if from >= 0 {
+        append(out, {from: from, to: to, severity: "hint", code: "unreachable", message: f"Unreachable code: nothing after `{dead}` runs."})
+    }
+    for name in file.globals {
+        alloc sym := file.globals[name].sym
+        if sym.kind == "import" and name[0] != "_" and not file.is_read(name) {
+            alloc zero := sym.chunk.start
+            append(out, {
+                from: zero + sym.from, to: zero + sym.to, severity: "hint", code: "unused", message: f"The import '{name}' is never used.",
+                fix: fix_for(doc, "remove", zero + sym.from, zero + sym.to)
+            })
+        }
+    }
+}
+
+# --- errors that stop the compiler ---
+
+# The hints that `omg` has for the errors of one chunk. They are found from the words
+# of the text, which are read once, up to the last of the errors.
+class Hints {
+    proc init(file, chunk, errors: [Dict]) {
+        alloc doc := file.doc
+        self.doc := doc
+        self.zero := chunk.start
+        alloc header := doc.header
+        lexer.begin(doc.b, 0, self.zero == 0 and header != none ? header[2] : self.zero, length(doc.b))
+        alloc [kinds, names, starts, ends] := lexer.tokens()
+        alloc last := 0
+        for e in errors { if self.zero + e.mark > last { last := self.zero + e.mark } }
+        loop (length(starts) == 0 or starts[-1] <= last) and (length(kinds) == 0 or kinds[-1] != "EOF") { lexer.more() }
+        self.tokens := [[kind, names[i], doc.line_of(starts[i]) + 1, starts[i], ends[i]] for i, kind in kinds]
+        if length(kinds) == 0 or kinds[-1] != "EOF" { append(self.tokens, ["EOF", "", 0, length(doc.b), length(doc.b)]) }
+    }
+
+    # For an error the hint and the bracket that is open there: [text or none,
+    # [from, to] or none].
+    proc of(e: Dict): List {
+        alloc doc := self.doc
+        alloc tokens := self.tokens
+        alloc at := self.zero + e.mark
+        # The last word that starts at the error or before it.
+        alloc j := 0
+        alloc past := length(tokens)
+        loop past - j > 1 {
+            alloc middle := (j + past) // 2
+            if tokens[middle][3] <= at and tokens[middle][2] > 0 { j := middle } else { past := middle }
+        }
+        alloc error := {what: e.what, at: at, end: self.zero + e.end, line: doc.line_of(at) + 1}
+        alloc open := none
+        alloc at_end := tokens[j][0] == "EOF"
+        if at_end or dg.begins(e.what, "Expected '") or dg.begins(e.what, "Unexpected token") {
+            open := dg.open_bracket(doc.b, doc.starts, tokens, j)
+        }
+        alloc hint := none
+        try { hint := dg.hint_for(error, doc.b, tokens, j, open) } except err { }
+        if open != none and not (at_end or open[2] != error.line and e.what[:12] in ["Expected '}'", "Expected ')'", "Expected ']'"]) { open := none }
+        return [hint ?? e.hint, open == none ? none : [open[3], open[4]]]
+    }
+}
+
+# An error as an editor gets it, with places from the start of the chunk.
+proc syntax_error(chunk, e: Dict, hints): Dict {
+    alloc message := "SyntaxError: " + e.what
+    if message[-8:] == "starting" { message += " here" }
+    alloc out := {from: e.start, to: e.end, severity: "error", code: "syntax"}
+    if hints != none and not (has_key(e, "hint") and e.what[:12] == "Unterminated") {
+        alloc [hint, open] := hints.of(e)
+        if open != none { out.open := [open[0] - chunk.start, open[1] - chunk.start] }
+        if hint != none { message += "\n" + hint }
+    } elif e.hint != none { message += "\n" + e.hint }
+    out.message := message
+    return out
+}
+
+proc same_error(a: Dict, b: Dict): Bool { return a.what == b.what and a.start == b.start }
+
+# All of them, with the one of the compiler among them. Where a quote is missing
+# every other string is read as code: nobody wants to see all that comes of it.
+proc syntax_errors(file): [Dict] {
+    alloc out := []
+    alloc first := file.doc.compiler_error()
+    alloc size := length(file.doc.b)
+    for chunk in file.doc.chunks {
+        if length(chunk.errors) == 0 { continue }
+        alloc errors := chunk.errors[:MOST_ERRORS]
+        if first != none and first[0].start == chunk.start {
+            alloc there := false
+            for e in errors { if same_error(e, first[1]) { there := true } }
+            if not there { errors := [*errors, first[1]] }
+        }
+        # A chunk that has not changed has the same errors as before.
+        if chunk.told == none or length(chunk.told) != length(errors) {
+            alloc hints := Hints(file, chunk, errors)
+            chunk.told := [syntax_error(chunk, e, hints) for e in errors]
+        }
+        for e in chunk.told {
+            alloc from := chunk.start + e.from
+            alloc to := chunk.start + e.to
+            if to <= from { to := from < size ? from + 1 : size }
+            alloc one := {**e, from: from, to: to}
+            if has_key(e, "open") { one.related := [[file.path, chunk.start + e.open[0], chunk.start + e.open[1], "This is not closed."]] }
+            append(out, one)
+        }
+        if length(out) > MOST_ERRORS { break }
+    }
+    return out
+}
+
+# --- what other files have to say ---
+
+proc across_problem(out: List, severity: String, code: String, what: String, from: Int, to: Int) {
+    append(out, {severity: severity, code: code, what: what, start: from, end: to})
+}
+
+# `import` statements that lead nowhere, in a circle or to a file with an error.
+proc of_imports(space, file, statements: List, out: List) {
+    for s in statements {
+        alloc [_, from, to] := s[4]
+        alloc raw := s[3]
+        alloc name := space.import_path(file.path, raw)
+        if name == none { continue }
+        alloc target := space.get(name)
+        if target == none {
+            alloc hint := "Import paths are relative to the importing file."
+            if cc.cc_is_std_import(raw) {
+                hint := f"Standard library imports look for '{raw[-4:] == ".omg" ? raw : raw + ".omg"}' in `std/` or `bin/std/`."
+            } elif cc.cc_is_package_import(raw) {
+                hint := "Packages are in the folder `packages` beside the omg.toml of the project; `omg-pkg install` fetches them."
+            }
+            across_problem(out, "error", "import-not-found", f"ModuleImportError: cannot read '{name}'. {hint}", from, to)
+        } elif space.leads_to(name, file.path, {}) and space.leads_to(name, file.path, {}, true) {
+            across_problem(out, "error", "import-cycle", f"ModuleImportError: recursive import of '{name}'. That file imports this one back.", from, to)
+        } else {
+            alloc first := target.doc.compiler_error()
+            if first != none {
+                alloc [chunk, e] := first
+                alloc line := target.doc.line_of(chunk.start + e.mark) + 1
+                across_problem(out, "error", "import-broken", f"{path.basename(name)} does not compile: {e.what} on line {line}.", from, to)
+            }
+        }
+    }
+}
+
+proc wrong_count(want: [Int], call: List, label: String, out: List) {
+    alloc got := length(call[4])
+    if analysis.takes(want, got) { return none }
+    across_problem(out, "warning", "arity", f"{label} takes {analysis.arity_text(want)}, got {got}. This raises a TypeError when it runs.", call[3][1], call[6])
+}
+
+# What one chunk does with the names of other files, and with what is known
+# only from the values. It stays with the chunk, as [the age of all files, the
+# problems]: while somebody types, what was true a moment ago is good enough. That is
+# meant by `until`, the time (clock_ms) when an answer has to be there. What
+# cannot be known by then is left out, because the caller asks once more, without a
+# time (0): a text that was just opened can import a hundred files.
+proc across(space, file, chunk, until: Int): List {
+    alloc found := file.found(chunk)
+    if found.across != none and (until > 0 or found.across[0] == space.age) { return found.across[1] }
+    if until > 0 and clock_ms() > until { return [] }
+    alloc out := []
+    of_imports(space, file, found.imports, out)
+    if not file.raw {
+        alloc infer := space.infer
+        for [from, to, target, _, _, write] in found.targets {
+            if target[0] != "member" or target[1][0] == "self" { continue }
+            alloc container := infer.value(chunk, target[1], 0)
+            if container == none { continue }
+            alloc name := target[2]
+            if container.k == "module" {
+                if write {
+                    across_problem(out, "warning", "frozen-write", "Imported modules are read-only: this raises a FrozenWriteError.", from, to)
+                } else {
+                    alloc globals := container.file.globals
+                    if has_key(globals, name) and globals[name].exported != none { continue }
+                    alloc base := path.basename(container.file.path)
+                    # What is broken there may be just this.
+                    if container.file.doc.broken() { continue }
+                    across_problem(out, "warning", "unknown-member", has_key(globals, name) ?
+                        f"{base} declares '{name}' inside a block, so it is not exported. Only top-level `proc`, `class` and `alloc` statements are." :
+                        f"{base} has no top-level proc, class or alloc named '{name}'. This raises a KeyError.", from, to)
+                }
+            } elif container.k == "dict" and container.frozen and write {
+                across_problem(out, "warning", "frozen-write", "This dict is frozen: writing to it raises a FrozenWriteError.", from, to)
+            }
+        }
+        for call in found.calls {
+            alloc v := infer.value(chunk, call[3], 0)
+            if v == none { continue }
+            if v.k == "proc" {
+                alloc sym := v.sym
+                alloc label := sym.node[0] == "anon_func" ? "this proc" : (sym.kind == "method" ? "method '" : "proc '") + sym.name + "'"
+                wrong_count(analysis.arity(tree.params_of(sym.node)), call, label, out)
+            } elif v.k == "class" {
+                alloc [method, certain] := infer.constructor(v.members, 0)
+                if certain { wrong_count(analysis.arity(method == none ? [] : method.params), call, f"class '{v.members.sym.name}'", out) }
+            } elif v.k == "instance" {
+                alloc method := infer.method(v.members, "__call__", 0)
+                if method != none { wrong_count(analysis.arity(method.params), call, f"'{v.members.sym.name}.__call__'", out) }
+            }
+        }
+    }
+    found.across := [space.age, out]
+    return out
+}
+
+# What `omg --check` would say about the values (kinds.omg). A count of arguments
+# that is wrong has been noticed here too, with a better place: `known` are the
+# problems of the chunk that are found already.
+proc of_kinds(chunk, known: List, out: List) {
+    if chunk.kinds == none { return none }
+    alloc said := {}
+    alloc counts := [p.start for p in known if p.code == "arity" or p.code == "builtin-arity"]
+    for root in chunk.kinds {
+        for [from, to, text] in chunk.kinds[root] {
+            alloc key := f"{from} {text}"
+            if has_key(said, key) or is_count(text) and any_in(counts, from, to) { continue }
+            said[key] := true
+            append(out, {from: chunk.start + from, to: chunk.start + to, severity: "warning", code: "kinds", message: text})
+        }
+    }
+}
+
+# --- all together ---
+# "f() takes 2 arguments, not 3"
+proc is_count(text: String): Bool { return str_find(text, " argument") >= 0 and str_find(text, " takes ") >= 0 and str_find("0123456789", text[-1:]) >= 0 }
+proc any_in(places: [Int], from: Int, to: Int): Bool {
+    for at in places { if at >= from and at <= to { return true } }
+    return false
+}
+
+proc by_place(items: [Dict]): [Dict] {
+    # Few of them, and nearly in order.
+    alloc out := []
+    for p in items {
+        alloc i := length(out)
+        loop i > 0 and out[i - 1].from > p.from { i -= 1 }
+        if i == length(out) { append(out, p) } else { out := [*out[:i], p, *out[i:]] }
+    }
+    return out
+}
+
+# The problems of a file. `settings` has `unused` and `undefinedNames`, which
+# leave some out. `until` is for what other files say (see `across`).
+proc of_file(space, file, settings: Dict, until: Int): [Dict] {
+    alloc doc := file.doc
+    alloc out := []
+    for chunk in doc.chunks {
+        for w in chunk.warnings {
+            append(out, {from: chunk.start + w.start, to: chunk.start + w.end, severity: "warning", code: "glued-number", message: w.what + (w.hint == none ? "" : "\n" + w.hint)})
+        }
+    }
+    alloc broken := doc.broken()
+    if broken { for e in syntax_errors(file) { append(out, e) } }
+    alloc rest := []
+    for chunk in doc.chunks {
+        # What is said about half a statement helps nobody.
+        if length(chunk.errors) > 0 { continue }
+        alloc known := [*file.found(chunk).problems, *across(space, file, chunk, until)]
+        for p in known { if shown(p.code, broken, settings) { append(rest, finished(file, chunk, p)) } }
+        if settings.kinds and not broken { of_kinds(chunk, known, rest) }
+        if length(rest) > MOST { break }
+    }
+    if not broken {
+        alloc more := []
+        of_whole(file, more)
+        for p in more { if shown(p.code, false, settings) { append(rest, p) } }
+    }
+    return by_place([*out, *rest])[:MOST]
+}
+
+proc shown(code: String, broken: Bool, settings: Dict): Bool {
+    if broken and not has_key(CERTAIN, code) { return false }
+    if not settings.unused and (code == "unused" or code == "unreachable") { return false }
+    return settings.undefinedNames or code != "undefined-name"
+}
