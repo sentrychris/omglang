@@ -1147,6 +1147,50 @@ false
     done
 fi
 
+# A password as somebody types it, in a terminal: arrows and other keys that send
+# several characters are not in it, and the question goes to the terminal also where
+# the output goes into a file.
+if [ "$(uname -s)" = Linux ] || [ "$(uname -s)" = Darwin ]; then
+    cat > "$TMPDIR_TEST/secret_asks.omg" <<'EOF'
+;;;omg
+import "std/term" as term
+emit [term.secret("Password:")]
+EOF
+    cat > "$TMPDIR_TEST/secret_types.omg" <<'EOF'
+;;;omg
+alloc [_, omg, way, program, out] := args
+for keys in [["ab\x1b[Dc\r"], ["\x1b[3~x\x1bOPy\x1b[1;5C\r"], ["a", "\x1b", "[b\r"], ["\x1b[", "15", "~z\r"], ["\u{fc}\u{fc}\x7f\x1b[[An\r"], ["wrong\x15right\r"], ["\x04"]] {
+    alloc h := pty_spawn(["sh", "-c", f"'{omg}' {way} '{program}' > '{out}'"])
+    alloc seen := ""
+    alloc end := clock_ms() + 20000
+    proc more() {
+        tcp_poll([h], [], 200)
+        alloc text := pty_read(h)
+        if text == false { return false }
+        seen := seen + text
+        return clock_ms() < end
+    }
+    loop str_find(seen, "Password: ") < 0 and more() { }
+    for some in keys {
+        pty_write(h, some)
+        if length(keys) > 1 { sleep_ms(300) }
+    }
+    loop more() { }
+    pty_close(h)
+    emit read_file(out)[:-1] + " " + (seen == "Password: \r\n" ? "asked" : seen)
+}
+EOF
+    for way in "" --vm; do
+        assert_eq "term.secret takes keys as they are meant${way:+ ($way)}" "[abc] asked
+[xy] asked
+[a[b] asked
+[z] asked
+[ün] asked
+[right] asked
+[] asked" "$("$OMG_NATIVE" "$TMPDIR_TEST/secret_types.omg" "$OMG_NATIVE" "$way" "$TMPDIR_TEST/secret_asks.omg" "$TMPDIR_TEST/secret_out" 2>&1)"
+    done
+fi
+
 # A path as long as Linux takes: 4,095 bytes. It is relative, and with the
 # current directory before it, it would be too long. macOS takes 1,023.
 cat > "$TMPDIR_TEST/long_path.omg" <<'EOF'
