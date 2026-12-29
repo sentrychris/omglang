@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # The JavaScript engine beside Node: scripts made up at random have to print the same.
 #   tests/browser/node/run.sh KIND FROM TO [COUNT]
-# KIND is programs, calls, written or read (see the head of each .js here), FROM and TO
-# are seeds, COUNT is how many cases a script has (300). It prints the cases that
-# differ, and leaves the scripts and both answers in $TMPDIR/beside-node/KIND.
+# KIND is programs, calls, objects, things, dates, written or read (see the head of
+# each .js here), FROM and TO are seeds, COUNT is how many cases a script has (300).
+# It prints the cases that differ, and leaves the scripts and both answers in
+# $TMPDIR/beside-node/KIND.
 # Not part of the suites: an odd seed can hit what Node does in its own way.
 cd "$(dirname "$0")/../../.." || exit 1
-[ $# -ge 3 ] || { sed -n '2,8s/^# \{0,1\}//p' "$0"; exit 1; }
+[ $# -ge 3 ] || { sed -n '2,9s/^# \{0,1\}//p' "$0"; exit 1; }
 kind=$1 from=$2 to=$3 count=${4:-300}
 dir=${TMPDIR:-/tmp}/beside-node/$kind
 mkdir -p "$dir"
