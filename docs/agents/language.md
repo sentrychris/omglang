@@ -1054,6 +1054,8 @@ name of one of its procs.
 | `floor(x)`, `ceil(x)`, `round(x)` | Int. `round` is half to even: `round(2.5)` is 2 |
 | `sqrt(x)`, `log(x)`, `sin(x)`, `cos(x)`, `tan(x)` | Float (natural log, radians) |
 | `pow(a, b)` | Int when both are Ints and `b >= 0`, else Float |
+| `add_wrap(a, b)`, `sub_wrap(a, b)`, `mul_wrap(a, b)` | the low 64 bits of `a + b`, `a - b`, `a * b`, as a signed Int; never a ValueError. Two Ints only: a Bool or a Float is a TypeError |
+| `mul_high(a, b)` | the upper 64 bits of the product of 128 bits, with `a` and `b` read as unsigned (`-1` is 2⁶⁴ - 1). For signed numbers take `b` away once if `a < 0`, and `a` once if `b < 0`, with `sub_wrap` |
 
 ### Lists, byte lists and dicts
 

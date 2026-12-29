@@ -1926,6 +1926,34 @@ function omg_float_bits(s) {
     new DataView(buf).setFloat64(0, f, true);
     return omg_int_of(new DataView(buf).getBigInt64(0, true));
 }
+// Whole numbers that wrap round, as registers do. mul_high: the upper 64 bits of the
+// product of both without a sign.
+function _omg_wraps(name, a, b) {
+    if (!omg_is_int(a) || !omg_is_int(b)) omg_panic('TypeError', name + '() expects two integers');
+}
+function omg_add_wrap(a, b) {
+    if (typeof a === 'number' && typeof b === 'number') return omg_int_of(a + b);
+    _omg_wraps('add_wrap', a, b);
+    return omg_int_of(BigInt.asIntN(64, BigInt(a) + BigInt(b)));
+}
+function omg_sub_wrap(a, b) {
+    if (typeof a === 'number' && typeof b === 'number') return omg_int_of(a - b);
+    _omg_wraps('sub_wrap', a, b);
+    return omg_int_of(BigInt.asIntN(64, BigInt(a) - BigInt(b)));
+}
+function omg_mul_wrap(a, b) {
+    if (typeof a === 'number' && typeof b === 'number') {
+        const r = a * b;
+        if (r <= _OMG_SAFE && r >= -_OMG_SAFE) return r + 0;       // -0 is 0
+    }
+    _omg_wraps('mul_wrap', a, b);
+    return omg_int_of(BigInt.asIntN(64, BigInt(a) * BigInt(b)));
+}
+function omg_mul_high(a, b) {
+    _omg_wraps('mul_high', a, b);
+    return omg_int_of(BigInt.asIntN(64, (BigInt.asUintN(64, BigInt(a)) * BigInt.asUintN(64, BigInt(b))) >> 64n));
+}
+
 function omg_bits_to_float(i) {
     const bi = omg_want_int(i, 'bits_to_float() expects one integer');
     const buf = new ArrayBuffer(8);
@@ -2874,6 +2902,10 @@ const _omg_builtins = {
     bytes_to_string: omg_bytes_to_string,
     float_bits: omg_float_bits,
     bits_to_float: omg_bits_to_float,
+    add_wrap: omg_add_wrap,
+    sub_wrap: omg_sub_wrap,
+    mul_wrap: omg_mul_wrap,
+    mul_high: omg_mul_high,
     panic: omg_panic_user,
     raise: omg_panic_user,
     exit: omg_exit,
