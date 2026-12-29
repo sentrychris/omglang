@@ -1,0 +1,364 @@
+;;;omg
+
+# What nobody would think of: random typing in files of the repository, compared
+# with a server that has never seen the text before and with the compiler; messages with
+# random mistakes; and thousands of keystrokes, which must not cost memory.
+
+import "std/files" as files
+import "std/json" as json
+import "std/path" as path
+import "std/str" as str
+import "../../src/compiler.omg" as cc
+import "../../tools/lsp/document.omg" as document
+import "../../tools/lsp/problems.omg" as problems
+import "../../tools/lsp/space.omg" as space
+import "client.omg" as client
+import "features_test.omg" as features
+
+# Always the same row of numbers for the same seed.
+class Dice {
+    proc init(seed: Int) { self.seed := seed }
+    proc below(n: Int): Int {
+        self.seed := (self.seed * 1103515245 + 12345) & 0x7fffffff
+        return n <= 0 ? 0 : (self.seed >> 8) % n
+    }
+    proc of(list: List) { return list[self.below(length(list))] }
+}
+
+# What is typed, besides pieces of the text itself.
+alloc PIECES := freeze({pieces: ["{", "}", "(", ")", "[", "]", "\"", "f\"", "\n", " ", "x", "alloc ", "proc ", "if ", "else", "0x", "'", "=", ":=", ".", ",", "/*", "*/", "#", "return ", "\\u",
+                                 "1", "..", "|>", "{{", "class ", "self", "self.", "static ", "case ", "except", "é", "😀", "\nproc f(a) {\n", "?", ":", "finally", "import \"", "not ", "in ", "\r\n", "\\"]})
+
+# A random change of a text: [from, to, what comes there], in characters.
+proc change_of(dice, text: String): List {
+    alloc size := length(text)
+    alloc from := dice.below(size + 1)
+    alloc what := dice.below(4)
+    if what == 0 { return [from, min_of(from + 1 + dice.below(3), size), ""] }
+    if what == 1 { return [from, from, dice.of(PIECES.pieces)] }
+    if what == 2 { return [from, min_of(from + 1 + dice.below(30), size), dice.of(PIECES.pieces)] }
+    alloc other := dice.below(size)
+    return [from, from, text[other:min_of(other + dice.below(40), size)]]
+}
+proc in_line_end(text: String, at: Int): Bool { return at > 0 and text[at - 1:at + 1] == "\r\n" }
+proc halves(text: String): Bool { return str_find(str.replace_all(text, "\r\n", ""), "\r") >= 0 }
+proc min_of(a: Int, b: Int): Int { return a < b ? a : b }
+
+# Files to change, none of them long.
+proc sources(folders: [String], most: Int): [String] {
+    alloc out := []
+    for folder in folders { for f in files.walk(folder) { if f[-4:] == ".omg" and file_info(f).size < most { append(out, f) } } }
+    return out
+}
+
+# --- the compiler ---
+
+# The first syntax error of the compiler, or "".
+proc compiled(text: String): String {
+    cc.compile_reset()
+    try { cc.parse_program("F", cc.tokenize(text, "F")) } except e { return e[length("RuntimeError: SyntaxError: "):str_find(e, " in F")] }
+    return ""
+}
+proc ours(d): String {
+    alloc e := d.compiler_error()
+    return e == none ? "" : f"{e[1].what} on line {d.line_of(e[0].start + e[1].mark) + 1}"
+}
+# Where two readings of a text differ.
+proc difference(a, b): String {
+    if length(a.chunks) != length(b.chunks) { return f"{length(a.chunks)} and {length(b.chunks)} pieces" }
+    for i, c in a.chunks {
+        for key in ["start", "end", "line", "statements", "errors", "warnings", "comments", "exact", "cut", "lexical"] {
+            if c[key] != b.chunks[i][key] { return f"{key} of piece {i}" }
+        }
+    }
+    return ""
+}
+# The first error is the compiler's, and a text that has changed is read as a new one is.
+proc reading(t, seed: Int, ms: Int, keep: String) {
+    alloc dice := Dice(seed)
+    alloc names := sources(["std", "tests/conformance", "tools/lsp", "tools/dev", "examples"], 60000)
+    alloc until := clock_ms() + ms
+    alloc many := 0
+    alloc wrong := []
+    loop clock_ms() < until and length(wrong) < 5 {
+        alloc name := dice.of(names)
+        alloc text := read_file(name)
+        alloc d := document.Document(string_bytes(text))
+        for _ in 0..6 {
+            alloc [from, to, new] := change_of(dice, text)
+            alloc start := length(string_bytes(text[:from]))
+            d.replace(start, start + length(string_bytes(text[from:to])), string_bytes(new))
+            text := text[:from] + new + text[to:]
+            # The compiler counts lines wrong behind this one (tests/lsp/README.md).
+            if str_find(text, "\\\n") >= 0 or str_find(text, "\\\r\n") >= 0 { break }
+            many += 1
+            alloc want := compiled(text)
+            alloc other := difference(d, document.Document(string_bytes(text)))
+            if want != ours(d) or other != "" {
+                append(wrong, f"{name}: compiler {json.stringify(want)}, here {json.stringify(ours(d))} {other}")
+                features.write_text(f"{keep}/wrong{length(wrong)}.omg", text)
+                break
+            }
+        }
+    }
+    t.eq(wrong, [], f"seed {seed}: {many} texts, the first error of each and what is read again")
+    return many
+}
+
+# The places of the names and the keywords in a text.
+proc words_of(text: String): [[Int]] {
+    alloc out := []
+    alloc i := 0
+    loop i < length(text) {
+        alloc j := i
+        loop j < length(text) and (text[j] == "_" or str.is_alnum(text[j])) { j += 1 }
+        if j > i { append(out, [i, j]) }
+        i := j > i ? j : i + 1
+    }
+    return out
+}
+alloc LINES := freeze({lines: ["break", "continue", "return 1", "emit self", "super.x()", "static ", "raise(\"A\", \"b\")", "alloc x := 1", "alloc x: Int := 1", "proc x() {}", "proc init() {}",
+                               "alloc k := proc(a) { return a }", "class Q { alloc x := 1 proc y() {} }", "class Int {}", "x := 2", "[a, b] := [1, 2]", "import \"std/str\" as str"]})
+
+# A text that can still be read, more often than not, but need not compile:
+# another name somewhere, a line less, twice the same or a new one.
+proc other_words(dice, text: String): String {
+    alloc what := dice.below(5)
+    if what <= 1 {
+        alloc words := words_of(text)
+        alloc [to, from] := [dice.of(words), dice.of(words)]
+        return text[:to[0]] + text[from[0]:from[1]] + text[to[1]:]
+    }
+    alloc lines := str.split(text, "\n")
+    alloc i := dice.below(length(lines))
+    return list_join([*lines[:i], *(what == 2 ? [] : [what == 3 ? lines[i] : dice.of(LINES.lines)]), *lines[what == 2 ? i + 1 : i:]], "\n")
+}
+# There is an error among the problems of a program if and only if it does not compile.
+proc programs(t, seed: Int, ms: Int, keep: String) {
+    alloc dice := Dice(seed)
+    # The compiler does not look into what can never run, as behind `if false`; an editor should.
+    alloc names := [n for n in sources(["std", "tests/conformance", "examples"], 20000) if str_find(read_file(n), "if false") < 0]
+    alloc until := clock_ms() + ms
+    alloc many := 0
+    alloc refused := 0
+    alloc wrong := []
+    loop clock_ms() < until and length(wrong) < 5 {
+        alloc name := client.absolute(dice.of(names))
+        alloc text := read_file(name)
+        # In raw mode there are other rules.
+        if str_find(text, "__peek") >= 0 { continue }
+        alloc known := space.Space()
+        for _ in 0..4 {
+            alloc now := other_words(dice, text)
+            many += 1
+            # A name of its own: the compiler remembers which files have types.
+            name := f"{path.dirname(name)}/other{many}.omg"
+            cc.compile_reset()
+            # That does not forget a default value which could not be read.
+            loop length(cc.cc_waiting) > 0 { list_pop(cc.cc_waiting) }
+            alloc want := ""
+            try { cc.compile_parts(now, name) } except e { want := e }
+            if want != "" { refused += 1 }
+            known.begin()
+            known.open(name, string_bytes(now))
+            alloc found := [p.message for p in problems.of_file(known, known.get(name), {unused: true, undefinedNames: true, kinds: false}, 0) if p.severity == "error"]
+            known.close(name)
+            if (want == "") != (length(found) == 0) {
+                append(wrong, f"{name}: compiler {json.stringify(want)}, here {found}")
+                features.write_text(f"{keep}/program{length(wrong)}.omg", now)
+            }
+        }
+    }
+    t.eq(wrong, [], f"seed {seed}: {many} programs, {refused} of them with an error")
+    return many
+}
+
+# --- the server ---
+
+# The same questions to a server that has seen all the changes and to one that
+# gets each text for the first time.
+proc typing(t, program: String, dir: String, seed: Int, ms: Int) {
+    alloc dice := Dice(seed)
+    alloc names := sources(["std", "tests/conformance", "tools/lsp", "examples"], 25000)
+    alloc options := {initializationOptions: {diagnostics: {kinds: false}}}
+    alloc one := client.Client(program, dir)
+    alloc other := client.Client(program, dir)
+    one.begin(options)
+    other.begin(options)
+    alloc until := clock_ms() + ms
+    alloc asked := 0
+    alloc wrong := []
+    loop clock_ms() < until and length(wrong) < 5 {
+        alloc name := client.absolute(dice.of(names))
+        alloc text := read_file(name)
+        alloc doc := {uri: client.address(name)}
+        one.tell("textDocument/didOpen", {textDocument: {**doc, version: 1, text: text}})
+        alloc colours := one.ask("textDocument/semanticTokens/full", {textDocument: doc})
+        for version in 2..10 {
+            alloc changes := []
+            for _ in 0..1 + dice.below(3) {
+                alloc [from, to, new] := change_of(dice, text)
+                # For an editor \r\n is one thing, of which there is no half.
+                if halves(text[:from] + new + text[to:]) or in_line_end(text, from) or in_line_end(text, to) { continue }
+                append(changes, {range: {start: client.place(text, from), end: client.place(text, to)}, text: new})
+                text := text[:from] + new + text[to:]
+            }
+            one.tell("textDocument/didChange", {textDocument: {**doc, version: version}, contentChanges: changes})
+            other.tell("textDocument/didOpen", {textDocument: {**doc, version: version, text: text}})
+
+            alloc told := one.ask("textDocument/semanticTokens/full/delta", {textDocument: doc, previousResultId: colours.resultId})
+            for e in told.edits { colours.data := [*colours.data[:e.start], *e.data, *colours.data[e.start + e.deleteCount:]] }
+            colours.resultId := told.resultId
+            alloc here := {position: client.place(text, dice.below(length(text) + 1))}
+            alloc options := {options: {tabSize: 4, insertSpaces: true}}
+            alloc differs := ""
+            if colours.data != other.ask("textDocument/semanticTokens/full", {textDocument: doc}).data { differs := "semanticTokens" }
+            for [method, more] in [["documentSymbol", {}], ["foldingRange", {}], ["documentLink", {}], ["formatting", options], ["completion", here], ["hover", here],
+                                   ["signatureHelp", here], ["definition", here], ["documentHighlight", here], ["prepareRename", here], ["codeAction", {range: {start: here.position, end: here.position}, context: {diagnostics: []}}]] {
+                alloc params := {textDocument: doc, **more}
+                alloc [a, b] := [one.ask("textDocument/" + method, params), other.ask("textDocument/" + method, params)]
+                if method == "completion" { [a, b] := [without_numbers(a), without_numbers(b)] }
+                asked += 1
+                if a != b { differs += f" {method} at {json.stringify(here.position)}" }
+            }
+            proc known(server): Bool { return server.wait_for(doc.uri, proc(_) { return server.versions[doc.uri] == version }) }
+            if not known(one) or not known(other) { differs += " no problems" }
+            elif one.problems[doc.uri] != other.problems[doc.uri] {
+                # Some come only when nobody types.
+                one.quiet(500)
+                other.quiet(500)
+                if one.problems[doc.uri] != other.problems[doc.uri] { differs += " problems" }
+            }
+            other.tell("textDocument/didClose", {textDocument: doc})
+            if differs != "" {
+                append(wrong, f"{name}: {differs}")
+                features.write_text(f"{dir}/typed{length(wrong)}.omg", text)
+                break
+            }
+        }
+        one.tell("textDocument/didClose", {textDocument: doc})
+        if clock_ms() >= until { break }
+    }
+    t.eq(wrong, [], f"seed {seed}: {asked} questions about texts that were typed")
+    t.eq([one.stop(), other.stop()], [0, 0], "both end")
+    t.eq(one.complaints + other.complaints, "", "and have nothing to complain about")
+    return asked
+}
+proc without_numbers(answer) {
+    if answer == none { return none }
+    for i in (type_of(answer) == 6 ? answer.items : answer) { if has_key(i, "data") { dict_delete(i, "data") } }
+    return answer
+}
+
+# --- nonsense ---
+
+alloc METHODS := freeze({names: [
+    "textDocument/completion", "textDocument/hover", "textDocument/signatureHelp", "textDocument/definition", "textDocument/references", "textDocument/documentHighlight",
+    "textDocument/prepareRename", "textDocument/rename", "textDocument/documentSymbol", "textDocument/foldingRange", "textDocument/documentLink", "textDocument/codeAction",
+    "textDocument/formatting", "textDocument/rangeFormatting", "textDocument/semanticTokens/full", "textDocument/semanticTokens/full/delta", "textDocument/semanticTokens/range",
+    "workspace/symbol", "completionItem/resolve", "workspace/didChangeConfiguration", "textDocument/didChange", "textDocument/didOpen", "textDocument/didSave", "textDocument/didClose",
+    "workspace/didChangeWatchedFiles", "workspace/didChangeWorkspaceFolders", "initialized", "initialize", "$/cancelRequest", "what"
+]})
+
+proc nonsense(t, program: String, dir: String, seed: Int, ms: Int) {
+    alloc dice := Dice(seed)
+    alloc server := client.Client(program, dir)
+    server.begin({})
+    alloc page := features.Page(server, "main.omg", features.MAIN)
+    alloc uri := server.uri("main.omg")
+    # Something that is in no place where it belongs.
+    proc value(depth: Int) {
+        alloc what := dice.below(depth > 2 ? 9 : 12)
+        if what == 0 { return none }
+        if what == 1 { return dice.of([true, false]) }
+        if what == 2 { return dice.of([-1, 0, 1, 7, 1 << 31, 1 << 62, 2.5]) }
+        if what == 3 { return dice.of(["", "a", "file:///", "file://%zz/%", "é😀", "file://" + dir, "..", "utf-8"]) }
+        if what == 4 { return uri }
+        if what == 5 { return {line: dice.below(70), character: dice.below(30)} }
+        if what == 6 { return {start: {line: dice.below(70), character: dice.below(30)}, end: {line: dice.below(70), character: dice.below(30)}} }
+        if what == 7 { return {uri: dice.of([uri, uri, server.uri("none.omg"), 5]), version: dice.below(9), text: dice.of(["emit 1\n", features.SHAPES, 3])} }
+        if what == 8 { return {range: value(2), text: dice.of(["", "x", "{", "\n", features.SHAPES])} }
+        if what == 9 { return [value(depth + 1) for _ in 0..dice.below(4)] }
+        alloc out := {}
+        for _ in 0..dice.below(4) { out[dice.of(KEYS.keys)] := value(depth + 1) }
+        return out
+    }
+    alloc until := clock_ms() + ms
+    alloc many := 0
+    alloc silent := []
+    loop clock_ms() < until and length(silent) == 0 {
+        many += 1
+        alloc method := dice.of(METHODS.names)
+        # Like a real one, with something wrong in it.
+        alloc params := {textDocument: {uri: uri, version: 2, text: features.MAIN}, position: {line: dice.below(60), character: dice.below(30)}, context: {includeDeclaration: true, diagnostics: []},
+                         range: {start: {line: 1, character: 0}, end: {line: 40, character: 0}}, newName: "other", query: "a", options: {tabSize: 4, insertSpaces: true},
+                         contentChanges: [{text: features.MAIN}], changes: [{uri: uri, type: 2}], event: {added: [], removed: []}, settings: {omg: {diagnostics: {}}}, id: 5}
+        alloc wrong := dice.of(KEYS.keys)
+        if dice.below(4) > 0 { params[wrong] := value(0) }
+        if dice.below(4) == 0 and has_key(params, "textDocument") and type_of(params.textDocument) == 6 { params.textDocument[dice.of(["uri", "version", "text"])] := value(1) }
+        if dice.below(20) == 0 { params := value(0) }
+        if dice.below(5) == 0 {
+            # Bytes that are wrong, too.
+            alloc b := string_bytes(json.stringify({jsonrpc: "2.0", method: method, params: params}))
+            for _ in 0..1 + dice.below(4) { b[dice.below(length(b))] := dice.below(256) }
+            server.wire.send_bytes(b)
+        } elif str_find(method, "did") >= 0 or method == "initialized" or method[:1] == "$" {
+            server.tell(method, params)
+        } else {
+            alloc number := server.send(method, params)
+            try { server.hear(number) } except e { append(silent, f"{method} {json.stringify(params)}: {e}") }
+        }
+    }
+    t.eq(silent, [], f"seed {seed}: {many} messages that make no sense")
+    # And it still knows what it does.
+    server.tell("workspace/didChangeConfiguration", {settings: {omg: {}}})
+    server.tell("textDocument/didOpen", {textDocument: {uri: uri, version: 9, text: features.MAIN}})
+    t.check(str_find(page.on("length").hover(), "length(x)") >= 0, "the server goes on as before")
+    t.eq(server.stop(), 0, "and ends")
+    return many
+}
+alloc KEYS := freeze({keys: ["textDocument", "position", "range", "context", "newName", "query", "options", "contentChanges", "changes", "event", "settings", "id", "uri", "version", "text",
+                             "line", "character", "start", "end", "data", "label", "diagnostics", "added", "removed", "previousResultId", "capabilities", "only", "tabSize"]})
+
+# --- memory ---
+
+# How many KB of memory a program has, or 0 where nobody can tell.
+proc memory_of(pid: Int): Int {
+    if not file_exists(f"/proc/{pid}/status") { return 0 }
+    alloc text := read_file(f"/proc/{pid}/status")
+    alloc at := str_find(text, "VmRSS:")
+    if at < 0 { return 0 }
+    alloc out := 0
+    for c in text[at + 6:str_find(text, "kB", at)] { if c >= "0" and c <= "9" { out := out * 10 + int(c) } }
+    return out
+}
+proc memory(t, program: String, dir: String, keys: Int) {
+    alloc server := client.Client(program, dir)
+    server.begin({})
+    alloc name := client.absolute("tools/lsp/features.omg")
+    alloc doc := {uri: client.address(name)}
+    alloc text := read_file(name)
+    server.tell("textDocument/didOpen", {textDocument: {**doc, version: 1, text: text}})
+    alloc at := client.spot(text, "\n    alloc ", 5, 3)
+    alloc words := "alloc fresh := [length(file.path), \"some text\"] "
+    alloc before := 0
+    alloc after := 0
+    for i in 0..keys {
+        alloc n := i % (2 * length(words))
+        alloc here := n < length(words) ? n : 2 * length(words) - 1 - n
+        alloc from := {line: at.line, character: at.character + here}
+        alloc change := n < length(words) ? {range: {start: from, end: from}, text: words[here:here + 1]} : {range: {start: from, end: {line: at.line, character: from.character + 1}}, text: ""}
+        server.tell("textDocument/didChange", {textDocument: {**doc, version: i + 2}, contentChanges: [change]})
+        if i % 10 == 9 {
+            server.ask("textDocument/semanticTokens/full/delta", {textDocument: doc, previousResultId: "1"})
+            server.ask("textDocument/completion", {textDocument: doc, position: from})
+        }
+        if i == keys // 3 { before := memory_of(server.start.pid) }
+    }
+    server.ask("textDocument/documentSymbol", {textDocument: doc})
+    after := memory_of(server.start.pid)
+    t.check(after - before < 25000, f"{keys} keystrokes: {before // 1000} MB after a third of them and {after // 1000} MB after all")
+    t.eq(server.stop(), 0, "the end")
+    t.eq(server.complaints, "", "nothing to complain about")
+    return [before, after]
+}
