@@ -242,7 +242,7 @@ echo "command=\"echo what I want\" $(cat "$W/one.pub")" > "$W/keys/mine"
 assert_eq "the command of the computer counts before that of a key" "only this" "$($T -p "$PORT" 127.0.0.1 id < /dev/null 2> /dev/null)"
 cat "$W/one.pub" > "$W/keys/mine"
 kill $SSH_PID
-for wrong in "Nonsense yes" "PermitEmptyPasswords yes" "PermitRootLogin maybe" "MaxAuthTries many" "Port 99999" "Match User ada"; do
+for wrong in "Nonsense yes" "PermitEmptyPasswords yes" "PermitRootLogin maybe" "MaxAuthTries many" "Port 99999" "Match User ada" "DenyUsers ada eve@10.0.0.1" "DenyGroups a,b"; do
     echo "$wrong" > "$W/wrong.conf"
     assert_eq "a setting that makes no sense: $wrong" "1" "$("$W/bin/sshd" -t -f "$W/wrong.conf" -h "$W/host" > "$W/out" 2>&1; echo $?)"
 done
