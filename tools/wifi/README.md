@@ -93,6 +93,7 @@ The way to a card is `/dev/bus/pci` ([`tools/lib/pci.omg`](../lib/pci.omg)): its
 | [`lib/adapter.omg`](lib/adapter.omg) | An adapter from the device to the network card, and which chips there are |
 | [`lib/mt7601.omg`](lib/mt7601.omg) | The MediaTek MT7601U. How it is switched on follows the driver `mtw` of OpenBSD |
 | [`lib/intel.omg`](lib/intel.omg) | Intel's cards. What they are told and when follows the drivers `iwx` of OpenBSD and `iwlwifi` of Linux, the parts under a BSD licence |
+| [`lib/limits.omg`](lib/limits.omg) | How strongly an Intel card may send in this computer |
 | [`lib/firmware.omg`](lib/firmware.omg), [`firmware/`](firmware/README.md) | Where the files of the makers are, and those that come with OMG OS |
 | [`lib/work.omg`](lib/work.omg), [`lib/jobs.omg`](lib/jobs.omg) | Orders for a chip one after the other, and things to do later |
 | [`raw/tap.omg`](raw/tap.omg) | The network card, `wlan0`: a few system calls that the language has no name for |
@@ -111,12 +112,20 @@ The program inside such a card does a good part of the work. It goes through the
 
 Cards and access points can disagree about this, so there are two ways back. If ten frames get no answer and nothing has come for 20 seconds, the station joins once more and does without 802.11n at this access point. If the card itself fails twice while it does 802.11n, the service does without it until the next start.
 
+An antenna in a notebook lies on somebody's lap. So the maker of the computer measures how strongly the card may send there, and writes that into the tables of the firmware (ACPI, methods `WRDS` and `WGDS`). The card does not know it and the driver has to tell it. `omg-wifi` asks [`omg-power`](../power/README.md), which can read those tables, before it starts such a card, and what they say is in the log:
+
+```
+Intel wireless card: the maker of the computer limits the transmitter: 14.375 to 14.5 dBm on 2.4 GHz, 11.375 to 13 dBm on 5 GHz, other ones in some countries
+```
+
+The other line that is possible there is that the maker has set no limits. Those for each country, which the card knows itself, hold as well. If `omg-power` has said nothing after ten seconds, the card starts without limits, and gets them when they come. Nobody has measured whether a real card keeps to them, and we could not.
+
 What is not there:
 
 - 802.11ac, which Intel's cards could do, and more than two channels at once. Two channels on 2.4 GHz are left out on purpose: there they are in the way of nearly everybody.
 - Sending many at a time where management frames are protected, as always with WPA3. The card asks for it by itself, and only our program has the key for the question. So sending is slower there; receiving is not. This is what we expect of a real card; nobody has seen it.
 - Saving power. The card stays awake, which a notebook on its battery will feel. While the computer sleeps it is in no network.
-- Limits for the transmitter that the maker of a computer has put into its tables (ACPI: SAR, PPAG). The limits for each country, which the card knows itself, hold.
+- Other tables of the maker of the computer. `PPAG` would let the card send more than usual, and Linux only follows it on computers of some makers. `EWRD` has more sets of limits for programs that know where the computer lies. Linux also looks for the limits in variables of the firmware, where some newer computers have them; we do not.
 - The file for a card in an Ice Lake (10th generation) does not come with OMG OS, and its device numbers are not in the list, because nobody has asked yet. The driver knows which file that would be.
 
 When something goes wrong the service begins again, after five seconds at first and then less and less often. `/var/log/wifi.log` is all that somebody far away gets to see, so it has what they would ask for: the kinds of the card and of its radio, how many access points it hears 15 seconds after the start, why a network could not be joined, and for a fault the registers 0, 0x24, 8 and 0x10 of the card, how far its two processors have come, or the numbers that its program leaves behind and the last six orders.
@@ -161,7 +170,7 @@ The rates are those of the last frames. `twice` came a second time although we h
 
 `tests/run.sh wifi` takes less than a minute. It checks the ciphers against the numbers in the standards, and sends the station through some twenty situations among access points that are programs: wrong passwords, one that is switched off, goes to another channel or has new keys or another password, somebody who calls theirs the same, up to 70 per cent of all frames lost, a building with fifteen access points of one name and none of the slow rates. A thousand networks are made up at random to see whether anything breaks.
 
-The same situations run a second time with the driver for Intel's cards and [a card that a program imitates](../../tests/fixtures/wifi/intel_chip.omg), and then what goes wrong with such a card: the radio is switched off, its program stops or hangs, it is another card or another file. With 802.11n: one and two channels, an access point that changes that, goes to another channel or band, or names two channels that do not belong together, frames that come out of order, late or never, one that acknowledges everything and passes nothing on, and a card that does not send any more.
+The same situations run a second time with the driver for Intel's cards and [a card that a program imitates](../../tests/fixtures/wifi/intel_chip.omg), and then what goes wrong with such a card: the radio is switched off, its program stops or hangs, it is another card or another file. With 802.11n: one and two channels, an access point that changes that, goes to another channel or band, or names two channels that do not belong together, frames that come out of order, late or never, one that acknowledges everything and passes nothing on, and a card that does not send any more. The limits for the transmitter come from [tables of a computer that nobody has built](../../tests/wifi/limits.asl).
 
 `tests/run.sh os-net` has a machine with an adapter that [a program imitates](../../tests/fixtures/os/usb_wifi.omg) through QEMU's `usb-redir`, and `tests/run.sh os-system` one where somebody joins a network on the whole system. Linux's own driver for the chip works with that imitation too, which is how we know that it is a fair one.
 
@@ -183,5 +192,7 @@ qemu-system-x86_64 -M q35 ... -device qemu-xhci,addr=14.0,multifunction=on -devi
 ```
 
 In December 2026 this was run with OMG OS and with Linux 7.3.11, whose own driver takes the card for a Wireless-AC 9461 and works with it. What both drivers wrote to it, all orders and registers, was compared, and where ours differed without a reason it was corrected. Linux tells newer cards about networks with newer orders, and this one too. OpenBSD uses the older ones with the same file, and so do we. For the comparison Linux was made to use them as well, by one line (`iwl_mvm_has_mld_api`). With 802.11n both give the same orders in the same order now. The comparison showed one that we had wrong: that many frames come at a time is told to this file with an order of its own (`O_HEAP`), and the older way is for older files.
+
+With `-acpitable file=pci_wifi.aml`, made from [`pci_wifi.asl`](../../tests/fixtures/os/pci_wifi.asl), the computer has limits for the transmitter of this card. Linux and OMG OS tell them to the card with the same 44 and 32 bytes.
 
 An imitation knows what its author knew. It cannot tell whether a real card needs something that neither driver says why it does.

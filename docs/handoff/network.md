@@ -50,6 +50,10 @@ Translations were not read by native speakers.
   the rates of 802.11g (54 Mbit/s). Next: how fast the real 9461 is (`omg-wifi` says it, and the line
   `after a minute` in the log), then other chips (RTL8188EU, AR9271, MT7612U), lower rights for the
   service, OWE.
+- Intel's cards are told how strongly the maker of the computer lets them send, since the same day
+  (`lib/limits.omg`; `omg-power` reads it from the tables). Tried in QEMU with made-up numbers. The
+  first laptop has such tables, but its report does not show the numbers in them: its `wifi.log`
+  will say whether there are limits.
 - "The password is wrong" is only said when the access point has acknowledged our proof twice and
   did not go on. A first failure does not count, or the computer ends in a weaker network and
   stays there.

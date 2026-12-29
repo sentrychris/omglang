@@ -16,7 +16,7 @@ mkdir -p "$WF_W"
 
 section "Wi-Fi: ciphers and keys"
 
-for wf_p in vectors networks intel serving point; do
+for wf_p in vectors networks intel limits serving point; do
     build_for_test "tests/wifi/$wf_p.omg" "$WF_W/$wf_p" > "$WF_W/$wf_p.log" 2>&1 || fail "$wf_p.omg builds" "$(tail -n 5 "$WF_W/$wf_p.log")"
 done
 build_for_test tools/wifi/wifi.omg "$WF_W/omg-wifi" > "$WF_W/omg-wifi.log" 2>&1 || fail "omg-wifi builds" "$(tail -n 5 "$WF_W/omg-wifi.log")"
@@ -43,6 +43,7 @@ assert_eq "with its licence" "16d5040c7cf851fc693b7542e20870935b99802533ea1bfd23
 "$WF_W/networks" "$WF_W/known.json" > "$WF_W/networks.raw" 2>&1 &
 "$WF_W/networks" "$WF_W/known-intel.json" "$WF_INTEL" > "$WF_W/networks-intel.raw" 2>&1 &
 "$WF_W/intel" "$WF_INTEL" > "$WF_W/intel.raw" 2>&1 &
+"$WF_W/limits" tests/wifi/limits.aml > "$WF_W/limits.raw" 2>&1 &
 wait
 # wf_compare <name>: a part of the output for each situation.
 wf_part() { awk -v name="--- $1" '$0 == name { on = 1; next } /^--- / { on = 0 } on' "$2"; }
@@ -64,6 +65,7 @@ wf_compare networks
 section "Wi-Fi: the same with a card inside the computer"
 wf_compare networks-intel
 wf_compare intel
+wf_compare limits
 
 if [ "$(omg_default_target)" != windows-x64 ]; then
 section "Wi-Fi: the service and the command"
@@ -82,16 +84,38 @@ wf_until() {
     done
     echo "it never says: $1"
 }
-# wf_says <text> <count>: until the service, or who tells it about the computer, has said that
-# so many times. Ten seconds are enough: a computer goes to sleep whenever it likes.
+# wf_says <text> <count> [file]: until the service, or who tells it about the computer, has said
+# that so many times. Ten seconds are enough: a computer goes to sleep whenever it likes.
 wf_says() {
     local i
-    for i in $(seq 100); do
-        [ "$(grep -c "$1" "$WF_W/serving.out")" -ge "$2" ] && return
+    for i in $(seq "${wf_patience:-100}"); do
+        [ "$(grep -c "$1" "${3:-$WF_W/serving.out}")" -ge "$2" ] && return
         sleep 0.1
     done
     echo "it never says $1 for the $2. time"
 }
+# A card inside the computer, and what the tables of the computer say about it. Once the service
+# for that comes a little later than this one, and once much later. That takes ten seconds,
+# beside the others.
+wf_inside() {
+    local dir="$WF_W/$1" out="$WF_W/$1.out" pid wf_patience=400
+    mkdir -p "$dir/run"
+    { echo good; head -c 300000 /dev/zero; } > "$dir/adapter.bin"
+    touch "$dir/plugged"
+    echo '{"limits": {"WRDS": [1, [7, 1]]}}' > "$dir/inside"
+    "$WF_W/serving" "$dir" > "$out" 2>&1 &
+    pid=$!
+    wf_says "$2" 1 "$out"
+    touch "$dir/power"
+    wf_says "ready" 1 "$out"
+    wf_says "^limits" 1 "$out"
+    kill "$pid"
+    wait "$pid" 2>/dev/null
+}
+wf_inside soon ": found" > "$WF_W/soon.log" 2>&1 &
+wf_soon=$!
+wf_inside late "ready" > "$WF_W/late.log" 2>&1 &
+wf_late=$!
 {
     wf_do
     "$WF_W/serving" "$WF_W/root" > "$WF_W/serving.out" 2>&1 &
@@ -176,5 +200,17 @@ assert_eq "and what each try was like, with a number for the network and no name
 assert_eq "frames get through when the computer is in a network" "true false true false true false true false true false true false true false true" \
     "$(sed -n 's/^carrier //p' "$WF_W/serving.out" | xargs)"
 assert_eq "the access point hears each time that the computer goes to sleep" "2" "$(grep -c '^Cafe: .*is in, leaves$' "$WF_W/serving.out")"
+wait "$wf_soon" "$wf_late"
+wf_asks='{"wait": true}
+{"do":"wireless","place":"0000:00:14.3"}'
+assert_eq "a card in the computer does not send before it knows how strongly it may" "An adapter: found
+$wf_asks
+limits: {WRDS: [1, [7, 1]]}
+An adapter: ready" "$(sed 's/^power: //' "$WF_W/soon.log" "$WF_W/soon.out")"
+assert_eq "but not for ever, and it can hear that later" "An adapter: found
+An adapter: omg-power does not say how strongly it may send in this computer
+An adapter: ready
+$wf_asks
+limits: {WRDS: [1, [7, 1]]}" "$(sed 's/^power: //' "$WF_W/late.log" "$WF_W/late.out")"
 assert_eq "only root can read the passwords" "-rw-------" "$(ls -l "$WF_W/root/networks.json" | cut -c1-10)"
 fi
