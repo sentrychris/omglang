@@ -377,6 +377,19 @@ out, both end.
 | Alt+Tab, Alt+F4, Alt+F10 | As [above](#the-window-server): these are the server's |
 | Tab, arrows, Enter, Escape | Everything in the bar, the launcher and the menus |
 
+### Who listens and looks
+
+- While any program records, there is a red microphone in the bar, with the names of
+  the programs. A click shows them, each with a button that ends it, and how loud the
+  microphone is. The names come from the [sound server](sound/README.md#microphones),
+  through which every recording goes: a program can choose its name, but not
+  whether it is there.
+- While a webcam is in use, there is a red camera. The kernel says so in
+  `/sys/bus/usb/devices/…/driver`: a program has the camera's interface. It is looked
+  at once a second, and which program it is the bar does not know.
+- On other systems than OMG OS the camera is not shown, because there a driver has it
+  all the time.
+
 ### Settings
 
 There is [a window](../apps/settings/README.md) for them. They are in
@@ -500,7 +513,7 @@ lists and menus.
 | `shell/silent.omg`, `crashes.omg`, `disk.omg`, `battery.omg`, `memory.omg` | What to do about programs that do not answer or crash, a full disk, an empty battery, no memory |
 | `shell/sticks.omg`, `phones.omg` | What to offer when an encrypted stick, a camera or a phone is plugged in |
 | `shell/capture.omg` | Pictures of the screen, with the key Print |
-| `shell/bar.omg`, `volume.omg`, `light.omg`, `wireless.omg`, `calendar.omg`, `launcher.omg`, `background.omg`, `messages.omg` | What there is to see |
+| `shell/bar.omg`, `volume.omg`, `light.omg`, `watched.omg`, `wireless.omg`, `calendar.omg`, `launcher.omg`, `background.omg`, `messages.omg` | What there is to see |
 
 - The shell can crash without harm: the server starts it again, and it
   finds the windows in the server's lists.
