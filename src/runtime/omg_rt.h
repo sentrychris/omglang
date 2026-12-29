@@ -1157,6 +1157,20 @@ static int omg_parse_float(const char *s, size_t len, double *out) {
     return 1;
 }
 
+/* A value in an error: "an Int", "none". */
+static const char *omg_a_kind(Value v) {
+    switch (v.tag) {
+        case OMG_INT: return "an Int";
+        case OMG_FLOAT: return "a Float";
+        case OMG_BOOL: return "a Bool";
+        case OMG_STR: return "a String";
+        case OMG_LIST: case OMG_BYTES: return "a List";
+        case OMG_DICT: return "a Dict";
+        case OMG_CLOSURE: return "a Proc";
+        default: return "none";
+    }
+}
+
 /* Coerce `v` to int64. Mirrors `Value::as_int` in rust/src/value.rs:
  * accept ints, bools, finite in-range floats (truncated toward zero),
  * and numeric strings (parsed). Reject lists, dicts, closures, none,
@@ -1183,23 +1197,12 @@ static inline int64_t omg_as_int(Value v) {
             size_t slen = v.v.s->len;
             int64_t n;
             if (!omg_parse_int(s, slen, &n)) {
-                omg_panicf("TypeError", "Invalid literal for int(): '%.*s'", (int)slen, s);
+                omg_panicf("TypeError", "cannot make an Int of '%.*s'", (int)slen, s);
             }
             return n;
         }
-        case OMG_LIST:
-        case OMG_BYTES:
-            omg_panic("TypeError",
-                      "cannot convert list to int (use length() instead)");
-        case OMG_DICT:
-            omg_panic("TypeError", "cannot convert dict to int");
-        case OMG_CLOSURE:
-            omg_panic("TypeError", "cannot convert function to int");
-        case OMG_NONE:
-            omg_panic("TypeError", "cannot convert none to int");
-        case OMG_UNSET:
         default:
-            omg_panic("TypeError", "cannot convert value to int");
+            omg_panicf("TypeError", "%s is not a number", omg_a_kind(v));
     }
     return 0; /* unreachable */
 }
@@ -1218,23 +1221,12 @@ OMG_NOINLINE static double omg_as_double_slow(Value v) {
             double d;
             if (!omg_parse_float(s, slen, &d)) {
                 omg_panicf("TypeError",
-                           "Invalid literal for float(): '%.*s'", (int)slen, s);
+                           "cannot make a Float of '%.*s'", (int)slen, s);
             }
             return d;
         }
-        case OMG_LIST:
-        case OMG_BYTES:
-            omg_panic("TypeError",
-                      "cannot convert list to float (use length() instead)");
-        case OMG_DICT:
-            omg_panic("TypeError", "cannot convert dict to float");
-        case OMG_CLOSURE:
-            omg_panic("TypeError", "cannot convert function to float");
-        case OMG_NONE:
-            omg_panic("TypeError", "cannot convert none to float");
-        case OMG_UNSET:
         default:
-            omg_panic("TypeError", "cannot convert value to float");
+            omg_panicf("TypeError", "%s is not a number", omg_a_kind(v));
     }
     return 0.0; /* unreachable */
 }
@@ -1663,7 +1655,7 @@ OMG_NOINLINE static int omg_compare_slow(Value a, Value b) {
         int c = omg_cmp_int_double(b.v.i, a.v.f);
         return c == OMG_CMP_UNORDERED ? OMG_CMP_UNORDERED : -c;
     }
-    omg_panic("TypeError", "cannot order-compare these values");
+    omg_panicf("TypeError", "%s and %s have no order", omg_a_kind(a), omg_a_kind(b));
     return 0; /* unreachable */
 }
 
@@ -3109,6 +3101,16 @@ static OmgClosure *omg_method_of(OmgDict *d, const char *key, size_t klen, uint6
     return d->entries[i].val.v.c;
 }
 
+/* What the class of an object is called, or NULL. */
+static const char *omg_class_name(OmgDict *d) {
+    if (!d->has_class) return NULL;
+    int i = omg_dict_find_nh(d, "__class__", 9, OMG_HASH_CLASS);
+    if (i < 0 || d->entries[i].val.tag != OMG_DICT) return NULL;
+    d = d->entries[i].val.v.d;
+    i = omg_dict_find_n(d, "__name__", 8);
+    return i >= 0 && d->entries[i].val.tag == OMG_STR ? d->entries[i].val.v.s->data : NULL;
+}
+
 /* The code of a bound method: `captured` is the object and the method. */
 static Value omg_bound_call(Value *captured, int cap_count, int argc,
                             Value a0, Value a1, Value a2, Value a3,
@@ -3159,6 +3161,8 @@ static Value omg_dict_get_nh(OmgDict *d, const char *key, size_t klen, uint64_t 
     if (idx < 0) {
         OmgClosure *m = omg_method_of(d, key, klen, h);
         if (m) return omg_bind(d, m);
+        const char *of = omg_class_name(d);
+        if (of) omg_panicf("KeyError", "%s has no field or method '%.*s'", of, (int)klen, key);
         omg_panicf("KeyError", "\"Key '%.*s' not found\"", (int)klen, key);
     }
     /* Caller takes ownership; dict's slot keeps its own. */
@@ -3196,7 +3200,7 @@ static Value omg_unwrap_callable(Value callee) {
             }
             if (!m) {
                 omg_dec(callee);
-                omg_panic("TypeError", "cannot call non-function value");
+                omg_panic("TypeError", "a Dict is not a proc and cannot be called");
             }
             next = omg_bind(d, m);
         }
@@ -3963,12 +3967,10 @@ OMG_NOINLINE static Value omg_index_slow(Value base, Value idx) {
         omg_bytes_done(idx, k);
         return found;
     }
-    {
-        /* Same wording as the Rust VM ("<value> is not indexable"). */
-        char vbuf[64];
-        if (base.tag == OMG_NONE) omg_panic("TypeError", "none is not indexable");
-        omg_panicf("TypeError", "%s is not indexable", omg_value_to_cstr(base, vbuf, sizeof(vbuf)));
+    if (base.tag == OMG_LIST || base.tag == OMG_STR || base.tag == OMG_BYTES) {
+        omg_panicf("TypeError", "%s is indexed with an Int, not with %s", omg_a_kind(base), omg_a_kind(idx));
     }
+    omg_panicf("TypeError", "%s cannot be indexed", omg_a_kind(base));
     return omg_none(); /* unreachable */
 }
 
@@ -4054,7 +4056,10 @@ OMG_NOINLINE static void omg_store_index_slow(Value base, Value idx, Value v) {
         omg_dict_set_val(base.v.d, idx, v);
         return;
     }
-    omg_panic("TypeError", "cannot index-assign this value");
+    if (base.tag == OMG_LIST || base.tag == OMG_BYTES) {
+        omg_panicf("TypeError", "a List is indexed with an Int, not with %s", omg_a_kind(idx));
+    }
+    omg_panicf("TypeError", "%s cannot be %s", omg_a_kind(base), base.tag == OMG_STR ? "changed" : "indexed");
 }
 
 static inline void omg_store_index(Value base, Value idx, Value v) {
@@ -4080,8 +4085,7 @@ static inline void omg_store_index(Value base, Value idx, Value v) {
  * name, so it passes the length and the hash. */
 static Value omg_attr_nh(Value base, const char *name, size_t klen, uint64_t h) {
     if (base.tag == OMG_DICT) return omg_dict_get_nh(base.v.d, name, klen, h);
-    omg_panicf("TypeError", "%s has no attribute '%s'",
-               base.tag == OMG_STR ? "string" : "value", name);
+    omg_panicf("TypeError", "%s has no field or method '%s'", omg_a_kind(base), name);
     return omg_none(); /* unreachable */
 }
 
@@ -4097,7 +4101,7 @@ static void omg_store_attr_nh(Value base, const char *name, size_t klen, uint64_
         omg_dict_set_nh(base.v.d, name, klen, h, v);
         return;
     }
-    omg_panicf("TypeError", "cannot set attribute '%s' on this value", name);
+    omg_panicf("TypeError", "%s has no fields: '%s' cannot be set", omg_a_kind(base), name);
 }
 
 /* `length(x)` — extended for lists. (Dicts are deliberately *not*
@@ -4113,7 +4117,7 @@ static Value omg_length(Value v) {
         case OMG_DICT: return omg_int((int64_t)omg_dict_len(v.v.d));
         default: break;
     }
-    omg_panic("TypeError", "length() expects list, string or dict (type mismatch)");
+    omg_panicf("TypeError", "%s has no length and nothing to go through", omg_a_kind(v));
     return omg_none(); /* unreachable */
 }
 
@@ -11283,8 +11287,9 @@ static OMG_NOINLINE void omg_ffi_cb_exec_inner(
         omg_capn = callee.v.c->cap_count;
         if (callee.v.c->name) omg_call_name = callee.v.c->name;
     } else {
+        const char *kind = omg_a_kind(callee);
         omg_dec(callee);
-        omg_panic("TypeError", "cannot call non-function value");
+        omg_panicf("TypeError", "%s is not a proc and cannot be called", kind);
     }
 
     Value ca[6];
