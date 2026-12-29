@@ -298,6 +298,12 @@ out, both end.
   that plays; the wheel over it changes the first by 5 %. With several
   sound cards it also says on which to play. It is not there on a
   computer without a sound card.
+- **The brightness** of the screen is in the bar, with a sun, where the
+  [power service](../power/README.md#the-light-of-the-screen) can change it.
+  A click shows a slider, and the wheel over it changes it by 5 %. The keys
+  of the notebook for it work without the desktop, and the number is shown
+  for a moment. The light goes off when a minute has gone since the screen
+  was locked, or since it would have been, where nobody has a password.
 - **Wireless networks** are in the bar while a [service](../wifi/README.md)
   has an adapter for them. The icon shows how strong the network is that
   the computer is in. A click lists what is there; one with a password
@@ -360,6 +366,7 @@ out, both end.
 | The key with the logo | The launcher |
 | Logo + 1 to 9 | That button of the bar; they are the keys, whatever they write |
 | Quieter, louder, mute (the keys with loudspeakers) | The volume for everything |
+| Darker, brighter (the keys with a sun) | How bright the screen is |
 | Play, stop, next, previous (the keys for music) | They are for the [music player](../apps/music/README.md), whatever is in front, or for the first program whose `.desktop` file has `X-OMG-MusicKeys=true`: it is run with `--toggle`, `--pause`, `--next` or `--previous` |
 | Print | A picture of the screen, in the folder `Pictures`; a message says so, and a click on it opens the picture. With the key with the logo as well it is the same |
 | Alt + Print | One of the window in front, with its frame and what lies over it |
@@ -493,7 +500,7 @@ lists and menus.
 | `shell/silent.omg`, `crashes.omg`, `disk.omg`, `battery.omg`, `memory.omg` | What to do about programs that do not answer or crash, a full disk, an empty battery, no memory |
 | `shell/sticks.omg`, `phones.omg` | What to offer when an encrypted stick, a camera or a phone is plugged in |
 | `shell/capture.omg` | Pictures of the screen, with the key Print |
-| `shell/bar.omg`, `volume.omg`, `wireless.omg`, `calendar.omg`, `launcher.omg`, `background.omg`, `messages.omg` | What there is to see |
+| `shell/bar.omg`, `volume.omg`, `light.omg`, `wireless.omg`, `calendar.omg`, `launcher.omg`, `background.omg`, `messages.omg` | What there is to see |
 
 - The shell can crash without harm: the server starts it again, and it
   finds the windows in the server's lists.
