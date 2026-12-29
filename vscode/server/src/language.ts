@@ -165,7 +165,7 @@ export const KEYWORD_DOCS: readonly KeywordDoc[] = [
         details:
             'It is carried out at the end of the block, before a `return`, `break` or `continue` leaves it, and when an error does. Of several the last one comes first. The statement is worked out then, with the values that its variables have at that time.\n\n' +
             'In a loop it is carried out at the end of each turn, at the top level of a file when the file ends. `defer` is a word only in front of a statement; a proc or a variable can have that name.',
-        example: 'proc work() {\n    emit "open"\n    defer emit "close"\n    emit "read"\n    return 1\n}\nemit work()                   # → open, read, close, 1'
+        example: 'alloc log := []\nproc work() {\n    append(log, "open")\n    defer append(log, "close")\n    append(log, "read")\n}\nwork()\nemit log                      # → [open, read, close]'
     },
     {
         word: 'class',
