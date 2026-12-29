@@ -21,7 +21,7 @@ look() {
     echo "On the screen:"
     tail -c 1500 $said
     # What the window that this is about has said (also in tests/sticks and tests/installer)
-    for more in /tmp/said-ada-locked /tmp/said-sticks /tmp/said-files /tmp/said-installer /tmp/said-documents /tmp/said-writer /tmp/said-films /tmp/said-software /tmp/said-settings /tmp/said-planned /tmp/said-mail /tmp/said-calendar /tmp/said-contacts; do
+    for more in /tmp/said-ada-locked /tmp/said-sticks /tmp/said-files /tmp/said-installer /tmp/said-documents /tmp/said-writer /tmp/said-sheets /tmp/said-films /tmp/said-software /tmp/said-settings /tmp/said-planned /tmp/said-mail /tmp/said-calendar /tmp/said-contacts; do
         [ -e $more ] && echo "$more:" && tail -c 1500 $more
     done
     tail -n 5 /var/log/desktop.log
@@ -241,6 +241,17 @@ while cmp -s /check/letter.docx /home/ada/letter.docx; do sleep 0.2; done
 say "letter written"
 while ps -e -o comm= | grep -q -x writer; do sleep 0.2; done
 say "letter closed"
+
+# She adds up what is in a table and saves it.
+ada /bin/cp /check/shop.xlsx /home/ada/shop.xlsx
+ada /bin/env OMG_OUTLINE=/tmp/said /bin/omg-sheets /home/ada/shop.xlsx &
+until_said 'button "shop.xlsx - Spreadsheet".*\[open\]'
+until grep -q 'cell "B2 4"' /tmp/said-sheets 2> /dev/null; do sleep 0.2; done
+say table
+while cmp -s /check/shop.xlsx /home/ada/shop.xlsx; do sleep 0.2; done
+say "table written"
+while ps -e -o comm= | grep -q -x omg-sheets; do sleep 0.2; done
+say "table closed"
 
 # The file manager copies a file, which a second process does, and takes it back.
 ada /bin/sh -c 'mkdir /home/ada/Letters; echo "Dear Bob" > "/home/ada/Letters/to Bob.txt"'
