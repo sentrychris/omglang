@@ -1,0 +1,77 @@
+<!-- Made from tools/doc/std.toml and the comments of the modules by tools/doc/omg-doc.omg. -->
+
+# The standard library
+
+These modules come with OMG. A program imports what it needs, under a name of its choice:
+
+```omg
+;;;omg
+import "std/str" as str
+import "std/list" as list
+
+emit str.wrap("The quick brown fox jumps over the lazy dog.", 20)[0]    # The quick brown fox
+emit list.sort(["pear", "apple", "fig"])                                # ["apple", "fig", "pear"]
+```
+
+What needs no import, the builtins such as `length`, `append` or `read_file`, is in
+[the language reference](../agents/language.md#builtins).
+
+Every example on these pages is run by the tests. `EXPRESSION    # VALUE` means that the
+expression gives this value, and `EXPRESSION    # ValueError` that it raises an error of
+this kind. In the pages a module has the name of its file: `str.trim` is `trim` of
+`std/str`.
+
+## Texts, numbers and collections
+
+| Module | What it is for |
+| --- | --- |
+| [`std/str`](str.md) | Working with text. |
+| [`std/list`](list.md) | Searching, sorting and rebuilding lists. |
+| [`std/dict`](dict.md) | Rebuilding dicts, and asking them for what may not be there. |
+| [`std/set`](set.md) | Sets: things without an order that matters, each at most once. |
+| [`std/heap`](heap.md) | Queues in which the most urgent comes first, and the largest few of many. |
+| [`std/math`](math.md) | More to calculate with. |
+| [`std/random`](random.md) | Numbers, choices and words that nobody can foresee. |
+| [`std/regex`](regex.md) | Searching texts for a pattern. |
+| [`std/bytes`](bytes.md) | Binary encoding, endianness, and byte-list toolkit. |
+
+## Files, programs and the terminal
+
+| Module | What it is for |
+| --- | --- |
+| [`std/files`](files.md) | Reading and writing files, and folders with everything in them. |
+| [`std/path`](path.md) | Taking paths of files apart and putting them together. |
+| [`std/cli`](cli.md) | What a program is told on the command line. |
+| [`std/term`](term.md) | Colours, tables and questions in a terminal. |
+| [`std/process`](process.md) | Run other programs, feed them, and keep what they say. |
+| [`std/test`](test.md) | Checks for your own programs. |
+
+## Dates
+
+| Module | What it is for |
+| --- | --- |
+| [`std/time`](time.md) | Dates, times of day and time zones. |
+| [`std/zones`](zones.md) | The rules of the world's time zones, for `std/time`. |
+
+## Data from elsewhere
+
+| Module | What it is for |
+| --- | --- |
+| [`std/json`](json.md) | RFC 8259 JSON parser, serializer, and pretty-printer. |
+| [`std/csv`](csv.md) | RFC 4180 CSV / TSV parser and serializer. |
+| [`std/toml`](toml.md) | Pure-OMG TOML configuration parser and serializer. |
+| [`std/url`](url.md) | Addresses of the web, taken apart and put together. |
+| [`std/crypto`](crypto.md) | Cryptographic hashing, HMAC, CRC-32, FNV-1a, and constant-time equality. |
+
+## Windows
+
+| Module | What it is for |
+| --- | --- |
+| [`std/ui`](ui.md) | Programs with windows: buttons, texts, lists, tables, menus and dialogs. |
+
+## Several things at once, and other languages
+
+| Module | What it is for |
+| --- | --- |
+| [`std/workers`](workers.md) | Spread work over the processors of the machine. |
+| [`std/ffi`](ffi.md) | Calling libraries that are written in C, and the memory they work with. |
