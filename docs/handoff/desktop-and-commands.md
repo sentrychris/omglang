@@ -170,6 +170,5 @@ Most useful first. None of it is begun unless it says so.
 
 1. `lex`, `yacc` and `m4`; more than one window and colours in `vi`; notes and
    signing in PDF documents.
-2. What waits by the time of day (G55).
-3. What git still lacks ([the list](../../tools/git/README.md#what-is-not-there)):
+2. What git still lacks ([the list](../../tools/git/README.md#what-is-not-there)):
    first the commit graph, which makes `log` fast in large repositories.
