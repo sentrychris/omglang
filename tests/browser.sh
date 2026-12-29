@@ -936,10 +936,10 @@ if [ -z "$OMG_WINDOWS" ] && command -v openssl >/dev/null 2>&1; then
     br_tls "a server that asks for a client certificate gets none, politely" \
         "$(br_ok "TLS 1.3, ChaCha20-Poly1305")" ec -tls1_3 -verify 1
     br_tls "a server with only RSA key exchange is refused" \
-        "failed: the secure connection to 127.0.0.1 failed: the server refused: no cipher or version in common" rsa \
+        "failed: the secure connection to 127.0.0.1 failed: the server refused: we have no version or cipher in common that it takes for safe" rsa \
         -tls1_2 -cipher AES128-GCM-SHA256
     br_tls "a server with only TLS 1.1 is refused" \
-        "failed: the secure connection to 127.0.0.1 failed: the server refused: no TLS version in common" rsa \
+        "failed: the secure connection to 127.0.0.1 failed: the server refused: we have no version or cipher in common that it takes for safe" rsa \
         -tls1_1 -cipher DEFAULT@SECLEVEL=0
 
     # A server says that it is only to be asked over HTTPS, also in the next
