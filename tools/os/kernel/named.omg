@@ -8,7 +8,8 @@
 #     gets another name. fd_ptr does not know it: what a file has in it is not to be had by it.
 #   - Numbers that stay with a file as long as it is there, for programs that keep them, such as
 #     servers of files and backups (name_to_handle_at, open_by_handle_at). OMGFS uses the
-#     number of a file only once, so the handle is that and nothing else.
+#     number of a file only once, but after a power cut those of files that were lost come again.
+#     So the handle also has a part of the moment in which the file was made.
 #   - One more name for a file that is open (linkat with AT_EMPTY_PATH).
 #   - Files that are made without a name in a directory (O_TMPFILE). They are gone when nobody
 #     has them open any more, whatever happens, or get a name when all is in them.
@@ -100,11 +101,12 @@ proc named_is_link(d) {
 }
 
 # The descriptor that a call has with AT_EMPTY_PATH and an empty path, which stands for what
-# is open there. Or 0 when the path counts.
+# is open there. Or 0 when the path counts, or -EBADF.
 proc named_by_fd(p, fd, upath, how) {
     if (how & AT_EMPTY_PATH) == 0 or to_int(fd) == AT_FDCWD { return 0 }
     if user_path_is_empty(p, upath) == 0 { return 0 }
-    return fd_any(p, fd)
+    alloc d := fd_any(p, fd)
+    return d == 0 ? 0 - EBADF : d
 }
 
 # === Opening What Is at a Node ==============================================
@@ -158,6 +160,12 @@ proc node_is_there(node) {
 
 # === Numbers That Stay ======================================================
 
+# What tells a file from an earlier one with its number. With the lock of the filesystem.
+proc node_age(node) {
+    alloc e := Ent(ent_get(fs_vol_of(node), node & NODE_MASK))
+    return e == 0 ? 0 : (e.born ^ __lsr(e.born, 32)) & 0xFFFFFFFF
+}
+
 # struct file_handle: how many bytes, what kind they are of, and the bytes.
 alloc HANDLE_FRONT     := 8
 alloc HANDLE_MOST      := 128
@@ -178,12 +186,14 @@ proc sys_name_to_handle(p, fd, upath, uhandle, umount, how) {
     alloc space := __peek64(p + P_AS)
     alloc disk := __peek64(st)
     alloc number := __peek64(st + 8)
+    alloc age := 0
     if (how & AT_HANDLE_FID) == 0 {
         if disk < 1 or disk > VOL_MAX or number > NODE_MASK { return 0 - EOPNOTSUPP }
         fs_enter()
         alloc v := fs_vol_of((disk - 1) << NODE_SHIFT)
         alloc has := v != 0
         if has { has := __peek64(v + V_TREE) != 0 }
+        if has { age := node_age(fs_node(v, number - 1)) }
         fs_leave()
         if has == 0 { return 0 - EOPNOTSUPP }
     }
@@ -194,7 +204,7 @@ proc sys_name_to_handle(p, fd, upath, uhandle, umount, how) {
     __poke32(st, HANDLE_LEN)
     __poke32(st + 4, fits ? HANDLE_KIND : 0xFF)
     __poke64(st + 8, number)
-    __poke32(st + 16, 0)
+    __poke32(st + 16, age)
     __poke32(st + 24, mount_id(disk))
     if copy_to_user(space, umount, st + 24, 4) == 0 { return 0 - EFAULT }
     if copy_to_user(space, uhandle, st, HANDLE_FRONT + (fits ? HANDLE_LEN : 0)) == 0 { return 0 - EFAULT }
@@ -212,7 +222,8 @@ proc sys_open_by_handle(p, fd, uhandle, flags) {
     if n == 0 or n > HANDLE_MOST { return 0 - EINVAL }
     if copy_from_user(space, buf, uhandle, HANDLE_FRONT + n) == 0 { return 0 - EFAULT }
     alloc number := __peek64(buf + 8)
-    alloc known := __peek32(buf + 4) == HANDLE_KIND and n == HANDLE_LEN and __peek32(buf + 16) == 0
+    alloc known := __peek32(buf + 4) == HANDLE_KIND and n == HANDLE_LEN
+    alloc age := __peek32(buf + 16)
     alloc top := dir_keep(p)
     if to_int(fd) != AT_FDCWD {
         alloc d := fd_ptr(p, fd)
@@ -228,6 +239,7 @@ proc sys_open_by_handle(p, fd, uhandle, flags) {
     alloc has := v != 0
     if has { has := __peek64(v + V_TREE) != 0 }
     alloc node := has ? fs_node(v, number - 1) : -1
+    if node >= 0 and node_age(node) != age { node := -1 }
     fs_leave()
     return node < 0 ? 0 - ESTALE : node_open(p, node, -1, flags)
 }
