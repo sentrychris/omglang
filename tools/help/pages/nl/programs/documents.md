@@ -1,4 +1,4 @@
-<!-- Translated from English page 7dcbaa66. -->
+<!-- Translated from English page 8c1bbcd8. -->
 
 # Documenten
 
@@ -16,7 +16,8 @@ Toont pdf-bestanden: boeken, formulieren, dia’s, alles wat gemaakt is om er ov
 - `Alt+Left`: terug naar waar u was voor u een link volgde
 - `F5`: een presentatie, de ene pagina na de andere op het hele scherm; `Escape` beëindigt haar
 - `Ctrl+P`: drukt het af, zie [Afdrukken](print.md)
-- `Ctrl+S`: slaat op wat u hebt ingevuld; `Ctrl+Shift+S` slaat een kopie op
+- `Ctrl+H`, `Ctrl+U`, `Ctrl+K`: markeert de woorden die u hebt geselecteerd, onderstreept ze, haalt ze door
+- `Ctrl+S`: slaat op wat u hebt ingevuld of geschreven; `Ctrl+Shift+S` slaat een kopie op
 
 Elk document opent op de pagina waar u het verliet. Als zijn bestand verandert, toont het venster het
 nieuwe.
@@ -31,12 +32,40 @@ vinkt een vakje aan, `Enter` beëindigt een regel. `Ctrl+Z` maakt ongedaan wat u
 Er staat niets in het bestand tot u het opslaat. Het venster vraagt het u voor het sluit met iets dat niet
 is opgeslagen. U kunt een formulier ook afdrukken zonder het op te slaan.
 
-Sommen worden niet uitgerekend: vul ze zelf in. Een knop die een formulier over het internet verstuurt,
-doet hier niets. Sla het formulier op en verstuur het bestand.
+Getallen en datums zien eruit zoals de maker ze wil. Schrijf ze zoals u wilt: het venster zegt wat er mis
+is als het er een niet kan lezen. Gewone sommen worden uitgerekend terwijl u typt. Als een formulier
+andere heeft, zegt het venster dat u ze zelf moet invullen.
+
+Een knop die een formulier over het internet verstuurt, doet hier niets. Sla het formulier op en verstuur
+het bestand.
 
 Als iemand het document heeft ondertekend, vraagt het venster het u voor de eerste wijziging, omdat de
 handtekening daarna misschien niet meer telt. Sommige makers staan niet toe dat hun formulieren worden
 ingevuld; het venster zegt dat dan.
+
+## Notities
+
+Selecteer woorden met de muis en druk op `Ctrl+H`. De knop met de pen heeft meer: een blaadje met een
+notitie, woorden die u op de pagina schrijft, en tekenen. Hij verandert ook de kleuren. Klik op een
+notitie om haar te kiezen, en druk op `Enter` om haar te lezen of op `Delete` om haar te verwijderen.
+
+Een lijst van alle notities staat aan de zijkant. Ze blijven in het document als u het opslaat, zodat
+anderen ze ook zien.
+
+## Ondertekenen
+
+‘Ondertekenen…’ in het menu ‘Bestand’ zet uw handtekening in het document. Klik waar ze hoort, of druk op
+`Enter`. De eerste keer maakt u uw handtekening: een naam en een wachtwoord. Als een
+certificaatautoriteit u er een als bestand heeft gegeven (`.p12` of `.pfx`), gebruik dan die. Bewaar er
+een kopie van, en het wachtwoord: niemand kan ze u teruggeven.
+
+Als iemand een document heeft ondertekend, zegt een regel boven de pagina wie, en of de handtekening
+klopt. Achter ‘Handtekeningen…’ ziet u wanneer het is ondertekend, wat daarna is gewijzigd, en het
+document zoals het toen was.
+
+Iedereen kan elke naam in een handtekening schrijven. Elke handtekening heeft een nummer: vraag de
+persoon ernaar, bijvoorbeeld per telefoon, en vergelijk de twee. Zeg dan dat u deze handtekening kent. Of
+iemand zijn handtekening heeft ingetrokken, wordt niet gecontroleerd.
 
 ## Veilig te openen
 
@@ -46,7 +75,8 @@ adres toont.
 
 ## Wat het nog niet kan
 
-Het schrijft geen notities, en kan niet ondertekenen.
+Het verandert niet wat er op de pagina’s staat, of welke pagina’s er zijn. Sleutels op kaarten kunnen
+niet worden gebruikt om te ondertekenen.
 
 In een terminal schrijft [pdftotext](../commands/pdftotext.md) de tekst van een document, zegt
 [pdfinfo](../commands/pdfinfo.md) wat erover bekend is, en maakt [pdftoppm](../commands/pdftoppm.md)
