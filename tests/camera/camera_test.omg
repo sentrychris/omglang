@@ -1,0 +1,221 @@
+;;;omg
+# Everything that tools/camera/lib/camera.omg does, with a camera that does not exist:
+#
+#     camera_test STAND_IN KIND...        see stand_in.omg; prints what is wrong, or "ok"
+#     camera_test --damaged SEED ROUNDS   descriptors and pictures with something wrong in them
+#     camera_test --pixels                the CRC-32 of the pixels of each kind of picture
+#
+# With a real omg-usb-talk in place of STAND_IN, and KIND@/dev/bus/usb/001/002, the camera is
+# that of tests/fixtures/os/usb_thing.omg, on OMG OS in QEMU.
+
+import "../../tools/camera/lib/camera.omg" as camera
+import "../../tools/camera/lib/pixels.omg" as pixels
+import "../fixtures/os/webcam_picture.omg" as pictures
+import "../../tools/camera/lib/uvc.omg" as uvc
+import "../fixtures/os/usb_webcam.omg" as webcam
+import "std/bytes" as bytes
+import "std/crypto" as crypto
+import "std/str" as str
+
+alloc faults := 0
+proc wrong(what) {
+    faults += 1
+    emit f"WRONG: {what}"
+}
+
+# Go on until `finished()`, for at most `ms`.
+proc wait(cam, ms, finished) {
+    alloc until := clock_ms() + ms
+    loop not cam.over and not finished() {
+        alloc [r, w, left] := cam.wants()
+        alloc mine := until - clock_ms()
+        if mine <= 0 { return false }
+        alloc [a, b] := tcp_poll(r, w, left < 0 or left > mine ? mine : left)
+        cam.turn(a, b)
+    }
+    return finished()
+}
+
+proc starts_again(kind) { return str.contains(kind, "halts") }
+proc has(kind, mood) { return mood in str.split(kind, ":")[1:] }
+
+# Through QEMU's controller some pictures get lost when the computer is slow.
+alloc real := length(args) > 2 and str.contains(args[2], "@")
+
+proc try_one(kind, path) {
+    alloc got := {ready: false, pictures: [], trouble: "", lost: ""}
+    alloc cam := none
+    cam := camera.Camera({name: "", talk: [args[1]], device: {path: path, configuration: 1}}, {
+        ready: proc() { got.ready := true },
+        picture: proc(p) { append(got.pictures, p) },
+        trouble: proc(why) { got.trouble := why },
+        lost: proc(why) { got.lost := why },
+    })
+    wait(cam, 3000, proc() { return got.ready or got.lost != "" })
+    if got.lost != "" {
+        emit got.lost
+        return none
+    }
+    if not got.ready { return wrong("it is not ready") }
+    alloc sizes := [f"{s.width}x{s.height}@{round(s.rate)}" for s in cam.sizes()]
+    if sizes != ["640x480@30", "320x240@30", "160x120@30"] { wrong(f"its sizes: {sizes}") }
+
+    # Two sizes one after the other, the second one while the first is still coming.
+    for [w, h, rate] in [[320, 240, 15], [150, 130, 10]] {
+        got.pictures := []
+        cam.start(w, h, rate)
+        alloc fine := wait(cam, 6000, proc() { return length(got.pictures) >= 5 or got.trouble != "" })
+        if got.trouble != "" {
+            emit got.trouble
+            break
+        }
+        if not fine {
+            if cam.over { emit got.lost } else { wrong("no pictures") }
+            return cam.end()
+        }
+        look(kind, got.pictures, w > 200 ? [320, 240] : [160, 120])
+        if abs(cam.rate - rate) > 0.1 and not has(kind, "full=2") { wrong(f"{cam.rate} pictures a second") }
+    }
+
+    if not cam.over { knobs(kind, cam, got) }
+    # Nothing comes any more when it is to stop.
+    if not cam.over and got.trouble == "" {
+        cam.stop()
+        wait(cam, 300, proc() { return false })
+        got.pictures := []
+        wait(cam, 300, proc() { return false })
+        if length(got.pictures) > 0 { wrong("it goes on") }
+        cam.start(640, 480, 5)
+        cam.stop()
+        cam.start(160, 120, 30)
+        if not wait(cam, 6000, proc() { return length(got.pictures) >= 3 }) { wrong("it does not begin again") } else { look(kind, got.pictures, [160, 120]) }
+    }
+    cam.end()
+    return none
+}
+
+proc look(kind, list, size) {
+    alloc last := 0
+    alloc before := -1
+    for p in list {
+        if [p.width, p.height] != size { wrong(f"a picture of {p.width} x {p.height}") }
+        if p.number <= last { wrong(f"picture {p.number} after {last}") }
+        last := p.number
+        alloc im := pixels.read(p.kind, p.data, p.from, p.width, p.height)
+        if im == false {
+            wrong("a picture that cannot be read")
+            continue
+        }
+        if [im[0], im[1]] != size { wrong("a picture with another size inside") }
+        alloc n := pictures.number_of(im, p.kind == "jpeg" ? 12 : 4)
+        if n < 0 { wrong("a picture that looks different") }
+        # what has begun again shows the first one again
+        if n >= 0 and not starts_again(kind) and (n - 7) // 1000 != (p.number - 1) % 32 { wrong(f"picture {p.number} shows {n}") }
+        # as long as the bit stays, or parts of them are damaged, some are left out
+        if before >= 0 and p.number != before + 1 and not has(kind, "stays") and not has(kind, "bumpy") and not real { wrong("one is missing") }
+        before := p.number
+    }
+    return none
+}
+
+proc knobs(kind, cam, got) {
+    alloc done := false
+    cam.look(proc() { done := true })
+    wait(cam, 2000, proc() { return done })
+    alloc said := [f"{k.name} {k.least}..{k.most}/{k.step}={k.now}({k.usual})" for k in cam.knobs]
+    if said != ["brightness -64..64/1=0(0)", "contrast 0..95/1=32(32)", "mains 0..2/1=1(1)", "white-auto 0..1/1=1(1)", "white 2800..6500/10=4600(4600)", "exposure-auto 0..1/1=1(1)", "exposure 3..2047/1=250(250)"] { wrong(f"what can be set: {said}") }
+    alloc told := []
+    # too much, below 0, and not one of the steps
+    for [name, v, becomes] in [["brightness", 99, 64], ["brightness", -40, -40], ["white", 3004, 3000], ["exposure-auto", 0, 0], ["exposure", 1000, 1000], ["zoom", 1, none]] {
+        done := false
+        cam.set(name, v, proc(ok) {
+            done := true
+            append(told, ok)
+        })
+        wait(cam, 2000, proc() { return done })
+        alloc k := cam.knob(name)
+        if (k == none ? none : k.now) != becomes { wrong(f"{name} is {k == none ? "none" : k.now}") }
+    }
+    if told != [true, true, true, true, true, false] { wrong(f"setting them: {told}") }
+    # It is darker now.
+    got.pictures := []
+    if got.trouble != "" { return none }
+    if wait(cam, 8000, proc() { return length(got.pictures) >= 12 }) {
+        alloc p := got.pictures[-1]
+        alloc im := pixels.read(p.kind, p.data, p.from, p.width, p.height)
+        alloc white := im[2][(p.width * (p.height // 4) + p.width // 16) * 4]
+        if abs(white - 215) > 6 { wrong(f"white is {white}") }
+    } elif got.trouble != "" or got.lost != "" {
+        emit cam.over ? got.lost : got.trouble
+        return none
+    } else { wrong("no pictures any more") }
+    done := false
+    cam.set("brightness", 0, proc(ok) { done := true })
+    wait(cam, 2000, proc() { return done })
+    return none
+}
+
+# --- without a camera ---
+
+alloc dice := 1
+proc roll(n) {
+    dice := (dice * 1103515245 + 12345) & 0x7FFFFFFF
+    return (dice >> 8) % n
+}
+
+proc damaged(rounds) {
+    alloc read := 0
+    for round in 0..rounds {
+        alloc thing := webcam.Webcam()
+        for mood in ["bulk", "old", "new", "jpeg", "plain", "narrow", "infrared"] { if roll(4) == 0 { thing.mood(mood) } }
+        alloc said := bytes.concat([thing.about(0x100)] + thing.configs)
+        for i in 0..roll(6) { said[roll(length(said))] := [0, 1, 2, 255, 128, roll(256)][roll(6)] }
+        if roll(4) == 0 { said := said[:roll(length(said))] }
+        for c in uvc.cameras(said, roll(3)) { for s in c.streams {
+            read += 1
+            uvc.choices(s)
+            alloc got := uvc.best(s, roll(2000), roll(2000), roll(60), roll(2) == 0 ? none : roll(100_000_000))
+            if got == none { continue }
+            alloc [size, time] := got
+            alloc b := uvc.wish(c.version, size, time)
+            for i in 0..roll(20) { b[roll(length(b))] := roll(256) }
+            alloc a := uvc.granted(roll(5) == 0 ? b[:roll(length(b))] : b, size)
+            if a == none { continue }
+            alloc how := s.bulk != none ? uvc.listening_bulk(s, a.payload, a.most, true) : uvc.listening(uvc.settings_for(s, a.payload)[0], a.most, true)
+            if how.packets < 0 or how.packets > 128 or how.transfers < 1 or how.transfers > 32 or how.size < 1 or how.packet < 1 or how.size > 1 << 22 or how.most < 1 { wrong(f"round {round}: {how}") }
+        } }
+        alloc [w, h] := [2 * (1 + roll(20)), 2 * (1 + roll(20))]
+        alloc long := roll(2) == 0 ? w * h * 2 + 8 : roll(w * h * 2 + 8)
+        alloc b := to_bytes([roll(256) for i in 0..long])
+        for kind in ["yuy2", "uyvy", "nv12", "i420", "yv12", "grey", "jpeg"] {
+            alloc im := pixels.read(kind, b, roll(9), w, h)
+            if im != false and (im[0] != w or im[1] != h or length(im[2]) != w * h * 4) { wrong(f"round {round}: a picture of {im[0]} x {im[1]}") }
+        }
+    }
+    emit f"{faults} faults, {read > rounds // 4 ? "many" : read} cameras could be used"
+    return none
+}
+
+# Bytes of every value, 34 x 26. ffmpeg's pixels are at most 1 away from these.
+proc all_pixels() {
+    alloc b := to_bytes([(i * 37 + i // 256 * 11) & 255 for i in 0..34 * 26 * 2 + 3])
+    for kind in ["yuy2", "uyvy", "nv12", "i420", "yv12", "grey"] { emit f"{kind} {hex(crypto.crc32(pixels.read(kind, b, 3, 34, 26)[2]))}" }
+    return none
+}
+
+if args[1] == "--damaged" {
+    dice := int(args[2])
+    damaged(int(args[3]))
+    exit(0)
+}
+if args[1] == "--pixels" {
+    all_pixels()
+    exit(0)
+}
+
+for what in args[2:] {
+    alloc before := faults
+    alloc kind := str.split(what, "@")[0]
+    try_one(kind, str.split(what, "@")[-1])
+    if faults == before { emit f"{kind}: ok" } else { emit f"{kind}: {faults - before} faults" }
+}
