@@ -33,12 +33,14 @@ if [ -n "$(omg_c_compiler)" ] && [ "$(omg_default_target)" != c ]; then
     cyc_run "through C" "$CYC_W/through_c"
 fi
 
-# Only machine code has coroutines so far.
 cyc_standing="standing inside failed told_to_end values own owner group_of_waiting at_once"
-if [ "$(omg_default_target)" != c ]; then
-    "$OMG_NATIVE" --build "$CYC_STANDING" "$CYC_W/standing" >/dev/null 2>&1
-    assert_eq "and what coroutines hold" "$(printf '%s: freed\n' $cyc_standing)"$'\n[]' "$("$CYC_W/standing" 2>&1 | tr -d '\r')"
-fi
+for cyc_target in $(omg_default_target) c; do
+    [ "$cyc_target" != c ] || [ -n "$(omg_c_compiler)" ] || continue
+    "$OMG_NATIVE" --build "$CYC_STANDING" "$CYC_W/standing_$cyc_target" --target "$cyc_target" >/dev/null 2>&1
+    assert_eq "and what coroutines hold ($cyc_target)" "$(printf '%s: freed\n' $cyc_standing)"$'\n[]' \
+        "$("$CYC_W/standing_$cyc_target" 2>&1 | tr -d '\r')"
+    [ "$(omg_default_target)" != c ] || break
+done
 
 cyc_webs="[416624, 1240, 5691]"
 "$OMG_NATIVE" --build "$CYC_WEBS" "$CYC_W/webs" >/dev/null 2>&1
