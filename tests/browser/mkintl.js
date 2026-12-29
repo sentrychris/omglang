@@ -4,15 +4,18 @@
 //
 // FOLDER has the packages of Unicode's Common Locale Data Repository (CLDR), version
 // 48.2.0, from npm, each unpacked in a folder of its name without "cldr-": core, bcp47,
-// dates-full, numbers-full, localenames-full, units-full, misc-full, cal-buddhist-full and
-// cal-persian-full.
+// dates-full, numbers-full, localenames-full, units-full, misc-full, and cal-*-full for each
+// of buddhist, chinese, coptic, dangi, ethiopic, hebrew, indian, islamic, japanese, persian
+// and roc.
 //
 // What it writes are texts, packed with Brotli and written as Base64. A text has a line for
-// each fact: its key and the values, with tabs between them. There are two texts for each
-// language, one with what most pages need ("de") and one with names of languages, countries,
-// currencies, units and time zones ("de+"). A line "= de-AT<tab>de" begins what is different
-// in Austria. A key without values is not there although the language around it has it. Three
-// more texts are not about one language: "core", "tags" (how languages are named) and "zones".
+// each fact: its key and the values, with tabs between them. There are three texts for each
+// language: what most pages need ("de"), names of languages, countries, currencies, units
+// and time zones ("de+"), and calendars besides our own ("de*"). A line "= de-AT<tab>de"
+// begins what is different in Austria. A key without values is not there although the
+// language around it has it. Four more texts are not about one language: "core", "tags"
+// (how languages are named), "zones", and "others", what most languages say of the other
+// calendars.
 "use strict";
 const fs = require("fs"), zlib = require("zlib"), path = require("path");
 const from = process.env.CLDR || process.argv[2];
@@ -91,11 +94,60 @@ const FIELDS = ["year", "quarter", "month", "week", "day", "hour", "minute", "se
 const PERIODS = ["midnight", "am", "noon", "pm", "morning1", "morning2", "afternoon1", "afternoon2", "evening1", "evening2", "night1", "night2"];
 const WIDTHS = { w: "wide", a: "abbreviated", s: "short", n: "narrow" };
 
+// The calendars besides our own, and what each takes from which other: names from ours, and
+// patterns from "generic", but for the Chinese, whose patterns are its own.
+const CALENDARS = [["generic", "dates-full"], ...["buddhist", "chinese", "coptic", "dangi", "ethiopic", "ethiopic-amete-alem", "hebrew", "indian", "islamic", "japanese", "persian", "roc"].map(c => [c, "cal-" + c.replace("-amete-alem", "") + "-full"])];
+const NEXT = { generic: "", dangi: "chinese", "ethiopic-amete-alem": "ethiopic" };
+// What there is for dates as ISO 8601 writes them, in all languages. It is not in the packages
+// from npm: this is from root.txt of ICU 78.
+const ISO = {
+    "time": "HH:mm:ss zzzz|HH:mm:ss z|HH:mm:ss|HH:mm",
+    "date": "y MMMM d, EEEE|y MMMM d|y MMM d|y-MM-dd",
+    "join": "{1} {0}|{1} {0}|{1} {0}|{1} {0}",
+    "some": "Bh|h B|Bhm|h:mm B|Bhms|h:mm:ss B|E|ccc|EBhm|E h:mm B|EBhms|E h:mm:ss B|EHm|E HH:mm|EHms|E HH:mm:ss|Ed|d, E|Ehm|E h:mm a|Ehms|E h:mm:ss a|Gy|G y|GyMMM|G y MMM|GyMMMEd|G y MMM d, E|GyMMMd|G y MMM d|GyMd|G y-MM-dd|H|HH|Hm|HH:mm|Hms|HH:mm:ss|Hmsv|HH:mm:ss v|Hmv|HH:mm v|M|L|MEd|MM-dd, E|MMM|LLL|MMMEd|MMM d, E|MMMMW|MMMM 'week' W|MMMMd|MMMM d|MMMd|MMM d|Md|MM-dd|d|d|h|h a|hm|h:mm a|hms|h:mm:ss a|hmsv|h:mm:ss a v|hmv|h:mm a v|ms|mm:ss|y|y|yM|y-MM|yMEd|y-MM-dd, E|yMMM|y MMM|yMMMEd|y MMM d, E|yMMMM|y MMMM|yMMMd|y MMM d|yMd|y-MM-dd|yQQQ|y QQQ|yQQQQ|y QQQQ|yw|Y 'week' w",
+    "more": "{1} {0}|{1} {0}|{0} ({2}: {1})|{0} ({2}: {1})|{0} ({2}: {1})|{0} {1}|{0} ({2}: {1})|{0} ({2}: {1})|{0} ({2}: {1})|{0} ({2}: {1})|{0} {1}",
+    "span": "{0} – {1}",
+    "span.Bh": "B|h B – h B|h|h–h B",
+    "span.Bhm": "B|h:mm B – h:mm B|h|h:mm–h:mm B|m|h:mm–h:mm B",
+    "span.Gy": "G|G y – G y|y|y–y",
+    "span.GyM": "G|G y-MM – G y-MM|M|G y-MM – y-MM|y|G y-MM – y-MM",
+    "span.GyMEd": "G|G y-MM-dd, E – G y-MM-dd, E|M|G y-MM-dd, E – y-MM-dd, E|d|G y-MM-dd, E – y-MM-dd, E|y|G y-MM-dd, E – y-MM-dd, E",
+    "span.GyMMM": "G|G y MMM – G y MMM|M|G y MMM–MMM|y|G y MMM – y MMM",
+    "span.GyMMMEd": "G|G y MMM d, E – G y MMM d, E|M|G y MMM d, E – MMM d, E|d|G y MMM d, E – MMM d, E|y|G y MMM d, E – y MMM d, E",
+    "span.GyMMMd": "G|G y MMM d – G y MMM d|M|G y MMM d – MMM d|d|G y MMM d–d|y|G y MMM d – y MMM d",
+    "span.GyMd": "G|G y-MM-dd – G y-MM-dd|M|G y-MM-dd – y-MM-dd|d|G y-MM-dd – y-MM-dd|y|G y-MM-dd – y-MM-dd",
+    "span.H": "H|HH–HH",
+    "span.Hm": "H|HH:mm–HH:mm|m|HH:mm–HH:mm",
+    "span.Hmv": "H|HH:mm–HH:mm v|m|HH:mm–HH:mm v",
+    "span.Hv": "H|HH–HH v",
+    "span.M": "M|MM–MM",
+    "span.MEd": "M|MM-dd, E – MM-dd, E|d|MM-dd, E – MM-dd, E",
+    "span.MMM": "M|LLL–LLL",
+    "span.MMMEd": "M|MMM d, E – MMM d, E|d|MMM d, E – MMM d, E",
+    "span.MMMd": "M|MMM d – MMM d|d|MMM d–d",
+    "span.Md": "M|MM-dd – MM-dd|d|MM-dd – MM-dd",
+    "span.d": "d|d–d",
+    "span.h": "a|h a – h a|h|h–h a",
+    "span.hm": "a|h:mm a – h:mm a|h|h:mm–h:mm a|m|h:mm–h:mm a",
+    "span.hmv": "a|h:mm a – h:mm a v|h|h:mm–h:mm a v|m|h:mm–h:mm a v",
+    "span.hv": "a|h a – h a v|h|h–h a v",
+    "span.y": "y|y–y",
+    "span.yM": "M|y-MM – y-MM|y|y-MM – y-MM",
+    "span.yMEd": "M|y-MM-dd, E – y-MM-dd, E|d|y-MM-dd, E – y-MM-dd, E|y|y-MM-dd, E – y-MM-dd, E",
+    "span.yMMM": "M|y MMM–MMM|y|y MMM – y MMM",
+    "span.yMMMEd": "M|y MMM d, E – MMM d, E|d|y MMM d, E – MMM d, E|y|y MMM d, E – y MMM d, E",
+    "span.yMMMM": "M|y MMMM–MMMM|y|y MMMM – y MMMM",
+    "span.yMMMd": "M|y MMM d – MMM d|d|y MMM d–d|y|y MMM d – y MMM d",
+    "span.yMd": "M|y-MM-dd – y-MM-dd|d|y-MM-dd – y-MM-dd|y|y-MM-dd – y-MM-dd"
+};
+
 const core = n => read("core/supplemental/" + n + ".json").supplemental;
 const metaZones = core("metaZones").metaZones, zoneInfo = {};
 (function walk(o, name) {
     for (const k in o) if (Array.isArray(o[k])) zoneInfo[name + k] = o[k]; else walk(o[k], name + k + "/");
 })(metaZones.metazoneInfo.timezone, "");
+// Morocco went back to the time of Greenwich in 2026. CLDR 48.2 is older than that.
+for (const id of ["Africa/Casablanca", "Africa/El_Aaiun"]) if (zoneInfo[id][zoneInfo[id].length - 1].usesMetazone._to) zoneInfo[id].push({ usesMetazone: { _mzone: "Europe_Western", _from: "2026-09-20 01:00" } });
 const regions = core("currencyData").currencyData.region;
 const CURRENCIES = [...new Set(Object.values(regions).flat().flatMap(e => Object.keys(e).filter(c => !e[c]._to)).concat("ANG BGN CUC HRK SLL SVC XDR XSU ZWL".split(" ")))].sort();
 const USED = new Set(Object.values(zoneInfo).map(l => l[l.length - 1].usesMetazone).filter(m => !m._to).map(m => m._mzone));
@@ -132,23 +184,33 @@ function facts(tag) {
     for (const k in lists) put(main, "list" + k.slice("listPattern-type-standard".length - (k.includes("standard") ? 0 : "standard".length)).replace(/^-?/, "."), [lists[k]["2"], lists[k].start, lists[k].middle, lists[k].end]);
 
     // dates
-    const g = get("dates-full", "ca-gregorian", "dates", "calendars", "gregorian");
-    dates(g, "");
-    if (tag.split("-")[0] == "th") dates(get("cal-buddhist-full", "ca-buddhist", "dates", "calendars", "buddhist"), "buddhist.");
-    if (tag.split("-")[0] == "fa") dates(get("cal-persian-full", "ca-persian", "dates", "calendars", "persian"), "persian.");
+    const gregorian = main;
+    dates(get("dates-full", "ca-gregorian", "dates", "calendars", "gregorian"), "");
+    const others = new Map(); CALENDARS.forEach(([name, folder]) => dates(get(folder, "ca-" + name, "dates", "calendars", name), name + "."));
     function dates(g, cal) {
-        if (!g.months) return;
+        if (!g.months) throw new Error("no calendar " + cal + " in " + tag);
+        const main = cal ? others : gregorian;
         const day = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
         for (const [name, o, keys] of [["month", g.months, Object.keys(g.months.format.wide)], ["day", g.days, day], ["period", g.dayPeriods, PERIODS]]) for (const w in WIDTHS) {
             const f = o.format[WIDTHS[w]], s = o["stand-alone"][WIDTHS[w]];
             if (!f) continue;
             put(main, cal + name + "." + w, keys.map(k => f[k])); if (keys.some(k => s[k] !== f[k])) put(main, cal + name + ".alone." + w, keys.map(k => s[k]));
         }
-        for (const [w, k] of [["w", "eraNames"], ["a", "eraAbbr"], ["n", "eraNarrow"]]) put(main, cal + "era." + w, Object.keys(g.eras[k]).filter(e => !e.includes("alt")).map(e => g.eras[k][e]));
-        const four = o => ["full", "long", "medium", "short"].map(k => typeof o[k] == "string" ? o[k] : o[k]._value);
-        put(main, cal + "date", four(g.dateFormats)); put(main, cal + "time", four(g.timeFormats)); put(main, cal + "join", four(g.dateTimeFormats));
-        if (g["dateTimeFormats-atTime"]) put(main, cal + "at", four(g["dateTimeFormats-atTime"].standard));
-        const av = g.dateTimeFormats.availableFormats; put(main, cal + "some", Object.keys(av).filter(k => !k.includes("count") && !k.includes("alt")).flatMap(k => [k, av[k]]));
+        for (const [w, k] of [["w", "eraNames"], ["a", "eraAbbr"], ["n", "eraNarrow"]]) if (g.eras) {
+            const list = []; for (const e in g.eras[k]) if (!e.includes("alt")) list[e] = g.eras[k][e];
+            if (cal == "japanese.") put(main, cal + "past." + w, list.splice(0, 232)); // before 1868
+            put(main, cal + "era." + w, Array.from(list));
+        }
+        // the names of the 60 years, and what a month is called that comes twice in a year
+        if (g.cyclicNameSets) put(main, cal + "years", Object.values(g.cyclicNameSets.years.format.abbreviated));
+        if (g.monthPatterns) { const m = g.monthPatterns; put(main, cal + "again", [m.numeric.all.leap, ...["format", "stand-alone"].flatMap(k => ["wide", "abbreviated", "narrow"].map(w => m[k][w].leap))]); }
+        const four = o => ["full", "long", "medium", "short"].map(k => typeof o[k] == "string" ? o[k] : o[k]._value + "|" + o[k]._numbers);
+        put(main, cal + "date", four(g.dateFormats)); put(main, cal + "time", four(g.timeFormats));
+        put(main, cal + "join", four(g.dateTimeFormats));
+        // ICU puts date and time together as in our calendar, whatever calendar it is; four languages have a way of their own
+        if (!cal) put(main, "at", four(g["dateTimeFormats-atTime"].standard));
+        else if (cal == "generic." && /^(kk|lv|pa|pl)(-|$)/.test(tag)) put(main, cal + "at", four(g.dateTimeFormats));
+        const av = g.dateTimeFormats.availableFormats; put(main, cal + "some", Object.keys(av).filter(k => !k.includes("count") && !k.includes("alt")).sort().flatMap(k => [k, av[k]]));
         const iv = g.dateTimeFormats.intervalFormats; put(main, cal + "span", iv.intervalFormatFallback);
         for (const k in iv) if (k != "intervalFormatFallback") put(main, cal + "span." + k, Object.keys(iv[k]).filter(f => !f.includes("alt")).flatMap(f => [f, iv[k][f]]));
         const ap = g.dateTimeFormats.appendItems; put(main, cal + "more", ["Era", "Year", "Quarter", "Month", "Week", "Day-Of-Week", "Day", "Hour", "Minute", "Second", "Timezone"].map(k => ap[k]));
@@ -186,7 +248,7 @@ function facts(tag) {
     list("region", get("localenames-full", "territories", "localeDisplayNames", "territories"), k => /^([A-Z]{2}|\d{3})$/.test(k));
     list("script", get("localenames-full", "scripts", "localeDisplayNames", "scripts"), k => SCRIPTS.has(k));
     if (shown.types && shown.types.calendar) put(names, "calendar", Object.entries(shown.types.calendar).flat());
-    return [main, names];
+    return [main, names, others];
 }
 
 // Languages whose names are told: those with two letters, and of the others these.
@@ -218,24 +280,75 @@ const up = s => { const p = parents[s] || s.split("-").slice(0, -1).join("-"); r
 
 const text = map => [...map].map(([k, v]) => k + "\t" + v).join("\n");
 const texts = {};
-const sections = {};
+const sections = {}, known = {};
+const steps = s => s ? 1 + steps(up(s)) : 0;
+const orders = {}, root = facts("und");
 for (const lang of LANGUAGES) {
     const need = new Set();
     for (const t of TAGS) if (t.split("-")[0] == lang) for (let s = section(t); s && !need.has(s); s = up(s)) need.add(s);
-    const order = [...need].sort((a, b) => depth(a) - depth(b) || (a < b ? -1 : 1));
-    function depth(s) { let n = 0; for (; s; s = up(s)) n++; return n; }
-    const known = {}, out = [[], []];
-    for (const s of order) {
-        known[s] = facts(s); sections[s] = up(s);
+    orders[lang] = [...need].sort((a, b) => steps(a) - steps(b) || (a < b ? -1 : 1));
+    for (const s of orders[lang]) { known[s] = facts(s); [0, 2].forEach(i => ordered(known[s][i], (up(s) ? known[up(s)] : root)[i])); sections[s] = up(s); }
+    for (const s of orders[lang]) known[s][3] = CALENDARS.map(([cal]) => [cal + ".time", times(s, cal)]);
+    for (const s of orders[lang]) for (const [k, v] of known[s].pop()) { known[s][2].set(k, v); known[s][2].delete(k.replace(".time", ".join")); }
+    for (const s of orders[lang]) known[s][2] = differ(known[s][0], known[s][2]);
+}
+
+// Of two patterns that suit equally well the first one is taken, and ICU has those first that a language says
+// itself, then those of the one above it, and at last those that all have.
+function ordered(map, above) {
+    for (const [k, v] of map) if (/(^|\.)some$/.test(k)) {
+        const own = twos(v), theirs = above.has(k) ? twos(above.get(k)) : new Map(), first = [...own].filter(([a, b]) => theirs.get(a) !== b);
+        map.set(k, [...first, ...[...theirs].filter(([a, b]) => own.get(a) === b)].flat().join("\t"));
+    }
+}
+function twos(v) { const l = v.split("\t"), o = new Map(); for (let i = 0; i < l.length; i += 2) o.set(l[i], l[i + 1]); return o; }
+
+// How a part of a language writes the time beside the dates of another calendar. ICU keeps the patterns for dates and
+// times of a calendar together, so they are those of the part that the dates come from: with the Chinese
+// calendar "02:36" in Canada as in France, and not "02 h 36".
+function times(s, cal) {
+    const here = known[s] || root, above = s && (known[up(s)] || root), dates = f => f[2].get(cal + ".date") + f[2].get(cal + ".join");
+    return above && dates(here) === dates(above) ? times(up(s), cal) : here[0].get("time");
+}
+
+// Of what a language says about the other calendars, that which is not as in the calendar that
+// know.omg asks next.
+function differ(ours, others) {
+    const own = new Map(), as = k => ours.get(k) || ours.get(k.replace(".alone", ""));
+    for (const [cal] of CALENDARS) for (const [k, v] of others) {
+        if (!k.startsWith(cal + ".")) continue;
+        const key = k.slice(cal.length + 1), next = cal in NEXT ? NEXT[cal] : /^(month|day|period)/.test(key) ? "" : cal == "chinese" ? "none" : "generic";
+        const theirs = next ? others.get(next + "." + key) : as(key);
+        if (key == "some" && next && theirs) {
+            const more = twos(v), less = twos(theirs);
+            for (const x of less.keys()) if (!more.has(x)) throw new Error("no " + x + " in " + cal);
+            const list = [...more].filter(([a, b]) => less.get(a) != b).flat(); if (list.length) own.set(k, list.join("\t"));
+        } else if (v !== theirs) own.set(k, v);
+    }
+    return own;
+}
+
+// What most languages say of the other calendars.
+const common = new Map();
+{
+    const said = {}; for (const l in orders) for (const [k, v] of known[orders[l][0]][2]) { const o = said[k] = said[k] || {}; o[v] = (o[v] || 0) + 1; }
+    for (const k in said) { const o = said[k], best = Object.keys(o).sort((a, b) => o[b] - o[a])[0], none = LANGUAGES.length - Object.values(o).reduce((a, b) => a + b); if (o[best] > 1 && o[best] >= none) common.set(k, best); }
+}
+for (const lang of LANGUAGES) {
+    const out = [[], [], []];
+    for (const s of orders[lang]) {
         const above = known[up(s)];
         known[s].forEach((map, i) => {
-            const own = new Map([...map].filter(([k, v]) => !above || above[i].get(k) !== v));
-            if (above) for (const k of above[i].keys()) if (!map.has(k)) own.set(k, "");
+            const over = above ? above[i] : i == 2 ? common : null;
+            const own = new Map([...map].filter(([k, v]) => !over || over.get(k) !== v));
+            if (over) for (const k of over.keys()) if (!map.has(k)) own.set(k, "");
             out[i].push("= " + s + "\t" + up(s) + (own.size ? "\n" + text(own) : ""));
         });
     }
-    texts[lang] = out[0].join("\n"); texts[lang + "+"] = out[1].join("\n");
+    ["", "+", "*"].forEach((x, i) => texts[lang + x] = out[i].join("\n"));
 }
+for (const k in ISO) common.set("iso8601." + k, ISO[k].replace(/\|/g, "\t"));
+texts.others = text(common);
 
 // what holds for countries and languages
 const all = new Map(), put = (k, ...v) => all.set(k, v.join("\t"));
@@ -252,7 +365,8 @@ const cals = core("calendarPreferenceData").calendarPreferenceData; for (const r
 const rules = (name, o) => { for (const l in o) if (LANGUAGES.includes(l) || l == "pt-PT") put(name + "." + l, ...FORMS.map(f => (o[l]["pluralRule-count-" + f] || "").replace(/@.*/, "").trim())); };
 rules("plural", core("plurals")["plurals-type-cardinal"]); rules("ordinal", core("ordinals")["plurals-type-ordinal"]);
 const pairs = core("pluralRanges").plurals || core("pluralRanges")["plurals"]; for (const l in pairs) if (LANGUAGES.includes(l)) put("range." + l, Object.entries(pairs[l]).map(([k, v]) => k.replace(/pluralRange-start-(\w+)-end-(\w+)/, "$1 $2") + " " + v).join("\t"));
-const parts = core("dayPeriods").dayPeriodRuleSet; for (const l in parts) if (LANGUAGES.includes(l)) put("periods." + l, Object.entries(parts[l]).map(([k, v]) => k + " " + (v._at || v._from + " " + v._before)).join("\t"));
+const parts = core("dayPeriods").dayPeriodRuleSet; for (const l in parts) if (LANGUAGES.includes(l) || TAGS.includes(l)) put("periods." + l, Object.entries(parts[l]).map(([k, v]) => k + " " + (v._at || v._from + " " + v._before)).join("\t"));
+put("eras.japanese", ...Object.values(core("calendarData").calendarData.japanese.eras).map(e => { const [y, m, d] = e._start.split("-").map(Number); return y * 10000 + m * 100 + d; }));
 const systems = core("numberingSystems").numberingSystems; for (const n in systems) if (systems[n]._type == "numeric") put("digits." + n, [...systems[n]._digits].join(""));
 const cents = core("currencyData").currencyData.fractions; for (const c in cents) if (cents[c]._digits != "2") put("cents." + c, cents[c]._digits);
 put("currencies", CURRENCIES.join(" "));
