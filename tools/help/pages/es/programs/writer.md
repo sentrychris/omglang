@@ -1,4 +1,4 @@
-<!-- Translated from English page 42234efd. -->
+<!-- Translated from English page 694a5e80. -->
 
 # Procesador de textos
 
@@ -28,8 +28,12 @@ texto sin formato. Las páginas se ven tal como salen de la impresora. «Guardar
 - `Ctrl+Shift+V`: pega solo el texto, sin su aspecto
 - `F9`: los títulos, a un lado. Elija uno para ir allí
 - `Ctrl+F10`: signos para espacios y párrafos
+- `Ctrl+Shift+M`: un comentario sobre lo seleccionado, o sobre la palabra donde está el cursor
+- `Ctrl+Shift+E`: lo que cambie a partir de ahora será solo una sugerencia
+- `F8`, `Shift+F8`: el comentario o la sugerencia siguiente, y el anterior
+- `Shift+F9`: todos los comentarios y sugerencias, a un lado
 - `Ctrl++`, `Ctrl+-`: más grande, más pequeño
-- `F6`: del texto a las herramientas, y de vuelta
+- `F6`: del texto a lo que hay a su alrededor, una cosa tras otra, y de vuelta
 - `Escape`: de vuelta al texto, desde una nota al pie o desde la parte superior de la página
 
 ## Estilos
@@ -67,11 +71,27 @@ anchas. `Tab` en la última celda añade una fila.
 ella preguntan dónde está: en la línea como una letra, o junto al texto. Escriba allí también qué
 muestra, para los lectores que no pueden verla.
 
+## Comentarios y sugerencias
+
+«Comentario nuevo…» en el menú «Revisar» dice algo sobre el texto sin cambiarlo. Los comentarios están a
+un lado. Se pueden responder, y «Resuelto» es para los que ya no necesitan nada más.
+
+«Sugerir cambios» en el mismo menú es para textos sobre los que decide otra persona. Lo que escribe
+queda entonces subrayado, lo que quita queda tachado, y una línea en el borde de la página muestra
+dónde. Quien recibe el documento va de una sugerencia a la siguiente con `F8` y elige «Aceptar» o
+«Rechazar». Funciona con letras, párrafos y filas de tablas. Los cambios de aspecto se hacen enseguida.
+
+Los comentarios nunca se imprimen. Cuando hay sugerencias, la ventana pregunta si el papel debe
+mostrarlas o quedar como si las hubiera aceptado todas. Las sugerencias que otro programa ha ocultado se
+ven aquí.
+
+«Su nombre…» es el nombre que aparece junto a todo esto.
+
 ## Documentos de otros programas
 
-Otros programas pueden hacer cosas que este no: comentarios, cambios que alguien ha propuesto, dibujos.
-Cuando un documento tiene algo de eso, una línea sobre la página lo dice, y «Qué es…» lo
-enumera. Sigue en el archivo hasta que lo guarde.
+Otros programas pueden hacer cosas que este no: dibujos, gráficos, campos para rellenar. Cuando un
+documento tiene algo de eso, una línea sobre la página lo dice, y «Qué es…» lo enumera. Sigue en el
+archivo hasta que lo guarde.
 
 Cuando se fuera a perder algo, la ventana lo nombra antes de guardar. Guarde entonces una copia con otro
 nombre, y el primer archivo queda como está.
@@ -93,5 +113,5 @@ entonces si quiere conservarlo.
 
 ## Lo que todavía no puede hacer
 
-No revisa la ortografía. No tiene comentarios, y no apunta quién cambió qué. Los documentos anteriores a
-2007 (`.doc`) y los documentos con contraseña no se pueden abrir.
+No revisa la ortografía. Los documentos anteriores a 2007 (`.doc`) y los documentos con contraseña no se
+pueden abrir.
